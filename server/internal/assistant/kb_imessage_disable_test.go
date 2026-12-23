@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/builtinext"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/extmgr"
@@ -28,6 +30,9 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
+
+// archiveSwitchDeadline is a settings change's deadline that runs out against a store or fence held on purpose.
+const archiveSwitchDeadline = 100 * time.Millisecond
 
 // The node is synthetic; no Messages database or external account is opened.
 type archiveSwitchNode struct {
@@ -118,11 +123,7 @@ func (d *delayedArchiveReply) unblock() { d.stop.Do(func() { close(d.release) })
 
 func waitArchiveSwitch(t *testing.T, ch <-chan struct{}, label string) {
 	t.Helper()
-	select {
-	case <-ch:
-	case <-time.After(10 * time.Second):
-		t.Fatalf("timed out waiting for %s", label)
-	}
+	recvWithin(t, ch, 10*time.Second, "timed out waiting for "+label)
 }
 
 type archiveSwitchRig struct {
@@ -144,8 +145,9 @@ type archiveDropBegin struct {
 	release     sync.Once
 }
 
+// archiveSwitchStore holds the faults of the rig's store (over): its imessage.ai reads and writes, its reservation writes.
 type archiveSwitchStore struct {
-	*memStore
+	over               *memOver
 	writes             chan bool
 	failAfterWrite     atomic.Bool
 	failAIRead         atomic.Bool
@@ -157,14 +159,14 @@ type archiveSwitchStore struct {
 	releaseOnce        sync.Once
 }
 
-func (s *archiveSwitchStore) Setting(ctx context.Context, key string, out any) (bool, error) {
+func (s *archiveSwitchStore) setting(ctx context.Context, key string, out any) (bool, error) {
 	if key == "imessage.ai" && s.failAIRead.Load() {
 		return false, errors.New("synthetic settings read failure")
 	}
-	return s.memStore.Setting(ctx, key, out)
+	return s.over.memStore.Setting(ctx, key, out)
 }
 
-func (s *archiveSwitchStore) PutSetting(ctx context.Context, key string, value any) error {
+func (s *archiveSwitchStore) putSetting(ctx context.Context, key string, value any) error {
 	if key == "imessage.archive_reservations" && s.stallReservation.Load() {
 		s.stallOnce.Do(func() { close(s.reservationEntered) })
 		select {
@@ -173,7 +175,7 @@ func (s *archiveSwitchStore) PutSetting(ctx context.Context, key string, value a
 			return ctx.Err()
 		}
 	}
-	if err := s.memStore.PutSetting(ctx, key, value); err != nil {
+	if err := s.over.memStore.PutSetting(ctx, key, value); err != nil {
 		return err
 	}
 	if on, ok := value.(bool); key == "imessage.ai" && ok {
@@ -204,12 +206,15 @@ func newArchiveSwitchRig(t *testing.T, remote, holdReply, oldPeer bool, drop ...
 }
 
 func newArchiveSwitchRigMode(t *testing.T, remote bool, mode string, oldPeer bool, drop ...*archiveDropBegin) *archiveSwitchRig {
-	needsIMessageModule(t)
 	t.Helper()
+	if _, ok := builtinext.LookupProgram(imessagewire.ID); !ok {
+		t.Skip("Messages is not built in")
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	node := &archiveSwitchNode{entered: make(chan struct{}), release: make(chan struct{})}
-	store := &archiveSwitchStore{memStore: &memStore{}, writes: make(chan bool, 32),
+	store := &archiveSwitchStore{writes: make(chan bool, 32),
 		reservationEntered: make(chan struct{}), reservationRelease: make(chan struct{})}
+	store.over = &memOver{memStore: &memStore{}, setting: store.setting, putSetting: store.putSetting}
 	var ext Extensions
 	var srv *httptest.Server
 	if remote {
@@ -264,12 +269,12 @@ func newArchiveSwitchRigMode(t *testing.T, remote bool, mode string, oldPeer boo
 	if remote {
 		hub = srv.URL
 	}
-	bh := NewBusHub(BusOptions{Hub: hub, Token: "synthetic"})
-	s := New(Options{Hub: bh, Store: func() Store { return store }, KB: &knowledge.Options{Dir: t.TempDir()}})
+	bh := NewBusHub(BusOptions{Hub: hub, Token: "synthetic", Backoff: 10 * time.Millisecond})
+	s := New(Options{Hub: bh, Store: func() Store { return store.over }, KB: &knowledge.Options{Dir: t.TempDir()}})
 	s.inbox.init()
 	bh.svc = s
 	h := extmgr.New(extmgr.Options{Dir: t.TempDir(), Config: &extmgr.Config{IMessage: &imessagewire.Config{Machine: "example"}},
-		Store: store, Devices: node, Assistant: bh.Answer, AssistantEvent: bh.TellLocal})
+		Store: store.over, Devices: node, Assistant: bh.Answer, AssistantEvent: bh.TellLocal})
 	delayed := &delayedArchiveReply{Extensions: h, mode: mode, returned: make(chan struct{}), release: make(chan struct{})}
 	ext = h
 	if mode != "" {
@@ -311,7 +316,9 @@ func newArchiveSwitchRigMode(t *testing.T, remote bool, mode string, oldPeer boo
 	})
 	waitArchiveSwitch(t, h.Started(), "manager startup")
 	status := httptest.NewRecorder()
-	h.ServeHTTP(status, httptest.NewRequest(http.MethodGet, "/api/v1/imessage", nil))
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/imessage", nil)
+	req.Header.Set(assistantwire.RoleHeader, "full")
+	h.ServeHTTP(status, req)
 	if status.Code != http.StatusOK {
 		t.Fatalf("status: %d %s", status.Code, status.Body.String())
 	}
@@ -319,7 +326,19 @@ func newArchiveSwitchRigMode(t *testing.T, remote bool, mode string, oldPeer boo
 	if err != nil {
 		t.Fatal(err)
 	}
-	return &archiveSwitchRig{ctx: ctx, node: node, delayed: delayed, h: h, s: s, bus: bh, e: &kb.Engine{Store: st}, store: store}
+	r := &archiveSwitchRig{ctx: ctx, node: node, delayed: delayed, h: h, s: s, bus: bh, e: &kb.Engine{Store: st}, store: store}
+	r.readyArchive(t)
+	return r
+}
+
+// The standard program publishes archive availability asynchronously at startup and after a sharing hold.
+func (r *archiveSwitchRig) readyArchive(t *testing.T) {
+	waitFor(t, "the Messages archive source", func() bool {
+		raw, _, err := r.h.AppCall(r.ctx, assistantwire.AppCall{AppID: assistantwire.AppConnectors, Method: assistantwire.ConnectorsArchives})
+		var sources assistantwire.Archives
+		return err == nil && json.Unmarshal(raw, &sources) == nil && slices.ContainsFunc(sources.Archives, func(a assistantwire.ArchiveSource) bool { return a.ID == imessagewire.ID })
+	})
+	r.s.knowledge.SetArchivedAt(imessagewire.ID, time.Time{})
 }
 
 func (r *archiveSwitchRig) startArchive() <-chan struct{} {
@@ -333,6 +352,7 @@ func (r *archiveSwitchRig) setAsync(ctx context.Context, on bool) <-chan *httpte
 	go func() {
 		w := httptest.NewRecorder()
 		req := httptest.NewRequest(http.MethodPut, "/api/v1/imessage/settings", bytes.NewBufferString(fmt.Sprintf(`{"ai":%t}`, on))).WithContext(ctx)
+		req.Header.Set(assistantwire.RoleHeader, "full")
 		r.h.ServeHTTP(w, req)
 		response <- w
 	}()
@@ -341,12 +361,7 @@ func (r *archiveSwitchRig) setAsync(ctx context.Context, on bool) <-chan *httpte
 
 func waitArchiveSetting(t *testing.T, response <-chan *httptest.ResponseRecorder, on bool) {
 	t.Helper()
-	var w *httptest.ResponseRecorder
-	select {
-	case w = <-response:
-	case <-time.After(10 * time.Second):
-		t.Fatal("settings response timed out")
-	}
+	w := recvWithin(t, response, 10*time.Second, "settings response timed out")
 	var got struct {
 		AI bool `json:"ai"`
 	}
@@ -418,7 +433,7 @@ func TestIMessageDisableDuringArchiveRead(t *testing.T) {
 				t.Fatalf("enabled read: chat=%+v cursor=%s error=%v", chat, cursor, err)
 			}
 			if tc.reenable {
-				r.s.knowledge.SetArchivedAt("imessage", time.Time{})
+				r.readyArchive(t)
 				waitArchiveSwitch(t, r.startArchive(), "new generation retry")
 				chat, exists = r.e.Store.Chat(kb.ChatID("imessage", "0123456789ab"))
 				cursor, err = os.ReadFile(filepath.Join(r.e.Store.Dir, "cursors", "imessage.json"))
@@ -439,16 +454,11 @@ func TestIMessageUncertainOffRetiresPendingPage(t *testing.T) {
 	r.store.failAIRead.Store(true) // stop background reconciliation from hiding the transition being tested
 	r.store.failAfterWrite.Store(true)
 	response := r.setAsync(r.ctx, false)
-	select {
-	case w := <-response:
-		if w.Code == http.StatusOK {
-			t.Fatalf("an uncertain settings write returned success: %s", w.Body.String())
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("uncertain off did not return")
+	if w := recvWithin(t, response, 10*time.Second, "uncertain off did not return"); w.Code == http.StatusOK {
+		t.Fatalf("an uncertain settings write returned success: %s", w.Body.String())
 	}
 	var saved bool
-	if ok, err := r.store.memStore.Setting(r.ctx, "imessage.ai", &saved); !ok || err != nil || saved {
+	if ok, err := r.store.over.memStore.Setting(r.ctx, "imessage.ai", &saved); !ok || err != nil || saved {
 		t.Fatalf("the synthetic off was not persisted: saved=%v found=%v err=%v", saved, ok, err)
 	}
 	// Even after a subsequent on, the page admitted before the failed off is retired.
@@ -505,24 +515,15 @@ func TestIMessageCancelledRetireWhileReservationStoreIsBusy(t *testing.T) {
 				beginDone <- err
 			}()
 			waitArchiveSwitch(t, r.store.reservationEntered, "stalled reservation store")
-			deadline, cancel := context.WithTimeout(r.ctx, 300*time.Millisecond)
+			deadline, cancel := context.WithTimeout(r.ctx, archiveSwitchDeadline)
 			response := r.setAsync(deadline, tc.enable)
-			select {
-			case w := <-response:
-				if w.Code == http.StatusOK {
-					t.Fatalf("a timed-out settings change returned success: %s", w.Body.String())
-				}
-			case <-time.After(10 * time.Second):
-				t.Fatal("settings change ignored its deadline")
+			if w := recvWithin(t, response, 10*time.Second, "settings change ignored its deadline"); w.Code == http.StatusOK {
+				t.Fatalf("a timed-out settings change returned success: %s", w.Body.String())
 			}
 			cancel()
 			r.store.waitAIContext.Store(false)
 			r.store.releaseReservation()
-			select {
-			case <-beginDone:
-			case <-time.After(10 * time.Second):
-				t.Fatal("stalled reservation did not return")
-			}
+			recvWithin(t, beginDone, 10*time.Second, "stalled reservation did not return")
 			// End the synthetic reservation without changing its generation.
 			if _, handled, err := r.h.AppCall(r.ctx, assistantwire.AppCall{AppID: assistantwire.AppConnectors,
 				Method: assistantwire.ConnectorsArchiveEnd, Params: raw}); !handled || err != nil {
@@ -564,36 +565,18 @@ func TestIMessageDisableWaitsForAdmittedCommit(t *testing.T) {
 			r.node.unblock()
 			archived := r.startArchive()
 			waitArchiveSwitch(t, entered, "commit entry")
-			ctx, cancel := context.WithTimeout(r.ctx, 300*time.Millisecond)
+			ctx, cancel := context.WithTimeout(r.ctx, archiveSwitchDeadline)
 			response := r.setAsync(ctx, false)
-			select {
-			case <-r.store.writes:
-			case <-time.After(10 * time.Second):
-				t.Fatal("disable did not reach persistence")
-			}
-			select {
-			case w := <-response:
-				assertArchivePending(t, w)
-			case <-time.After(10 * time.Second):
-				t.Fatal("cancelled disable did not return")
-			}
+			recvWithin(t, r.store.writes, 10*time.Second, "disable did not reach persistence")
+			assertArchivePending(t, recvWithin(t, response, 10*time.Second, "cancelled disable did not return"))
 			cancel()
 			// Retry while the same admitted page is still committing; it may finish before the successful response.
 			response = r.setAsync(r.ctx, false)
-			select {
-			case <-r.store.writes:
-			case <-time.After(10 * time.Second):
-				t.Fatal("disable retry did not reach persistence")
-			}
-			secondCtx, secondCancel := context.WithTimeout(r.ctx, 300*time.Millisecond)
+			recvWithin(t, r.store.writes, 10*time.Second, "disable retry did not reach persistence")
+			secondCtx, secondCancel := context.WithTimeout(r.ctx, archiveSwitchDeadline)
 			second := r.setAsync(secondCtx, true)
-			select {
-			case w := <-second:
-				if w.Code != http.StatusRequestTimeout {
-					t.Fatalf("cancelled settings request: %d %s", w.Code, w.Body.String())
-				}
-			case <-time.After(5 * time.Second):
-				t.Fatal("a settings request did not stop waiting after cancellation")
+			if w := recvWithin(t, second, 5*time.Second, "a settings request did not stop waiting after cancellation"); w.Code != http.StatusRequestTimeout {
+				t.Fatalf("cancelled settings request: %d %s", w.Code, w.Body.String())
 			}
 			secondCancel()
 			observed := make(chan bool, 1)
@@ -610,13 +593,8 @@ func TestIMessageDisableWaitsForAdmittedCommit(t *testing.T) {
 			}()
 			releaseOnce.Do(func() { close(release) })
 			waitArchiveSwitch(t, archived, "admitted page completion")
-			select {
-			case ok := <-observed:
-				if !ok {
-					t.Fatal("successful response preceded commit completion or cursor publication")
-				}
-			case <-time.After(10 * time.Second):
-				t.Fatal("disable retry did not return")
+			if !recvWithin(t, observed, 10*time.Second, "disable retry did not return") {
+				t.Fatal("successful response preceded commit completion or cursor publication")
 			}
 			chat, ok := r.e.Store.Chat(kb.ChatID("imessage", "0123456789ab"))
 			if !ok || chat.Messages != 1 {
@@ -642,11 +620,7 @@ func TestIMessageDisableAndForgetDoNotDeadlock(t *testing.T) {
 	archived := r.startArchive()
 	waitArchiveSwitch(t, entered, "admitted commit")
 	off := r.setAsync(r.ctx, false)
-	select {
-	case <-r.store.writes:
-	case <-time.After(10 * time.Second):
-		t.Fatal("disable did not reach persistence")
-	}
+	recvWithin(t, r.store.writes, 10*time.Second, "disable did not reach persistence")
 	forgotten := make(chan error, 1)
 	go func() {
 		_, err := r.s.knowledge.Forget(r.ctx, "imessage")
@@ -655,34 +629,25 @@ func TestIMessageDisableAndForgetDoNotDeadlock(t *testing.T) {
 	releaseOnce.Do(func() { close(release) })
 	waitArchiveSetting(t, off, false)
 	waitArchiveSwitch(t, archived, "archive after disable")
-	select {
-	case err := <-forgotten:
-		if err != nil {
-			t.Fatalf("forget failed after the archive released its lock: %v", err)
-		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("disable and forget deadlocked")
+	if err := recvWithin(t, forgotten, 10*time.Second, "disable and forget deadlocked"); err != nil {
+		t.Fatalf("forget failed after the archive released its lock: %v", err)
 	}
 }
 
 func TestIMessageArchiveFailureRetriesWithoutAdvancingCursor(t *testing.T) {
 	r := newArchiveSwitchRig(t, false, false, false)
 	checkpoint := filepath.Join(r.e.Store.Dir, "cursors", "imessage.json")
-	if err := os.MkdirAll(checkpoint, 0o700); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, os.MkdirAll(checkpoint, 0o700))
 	r.node.unblock()
 	waitArchiveSwitch(t, r.startArchive(), "failed archive page")
 	chat, ok := r.e.Store.Chat(kb.ChatID("imessage", "0123456789ab"))
 	if !ok || chat.Messages != 1 {
 		t.Fatalf("expected the committed message before the checkpoint failure: %+v", chat)
 	}
-	if err := os.Remove(checkpoint); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, os.Remove(checkpoint))
 	waitArchiveSetting(t, r.setAsync(r.ctx, false), false)
 	waitArchiveSetting(t, r.setAsync(r.ctx, true), true)
-	r.s.knowledge.SetArchivedAt("imessage", time.Time{})
+	r.readyArchive(t)
 	waitArchiveSwitch(t, r.startArchive(), "checkpoint retry")
 	chat, ok = r.e.Store.Chat(kb.ChatID("imessage", "0123456789ab"))
 	cursor, err := os.ReadFile(checkpoint)
@@ -720,14 +685,9 @@ func TestIMessageFailedIngestJournalStaysReservedUntilRecovered(t *testing.T) {
 	if _, err := os.Stat(r.e.Store.Path(kb.KindChat, chatID, ".ingest.json")); err != nil {
 		t.Fatalf("expected an unfinished ingest journal: %v", err)
 	}
-	deadline, cancel := context.WithTimeout(r.ctx, 300*time.Millisecond)
+	deadline, cancel := context.WithTimeout(r.ctx, archiveSwitchDeadline)
 	response := r.setAsync(deadline, false)
-	select {
-	case w := <-response:
-		assertArchivePending(t, w)
-	case <-time.After(10 * time.Second):
-		t.Fatal("disable did not respect its deadline")
-	}
+	assertArchivePending(t, recvWithin(t, response, 10*time.Second, "disable did not respect its deadline"))
 	cancel()
 	if err := os.Chmod(messages, 0o700); err != nil {
 		t.Fatal(err)
@@ -743,7 +703,7 @@ func TestIMessageFailedIngestJournalStaysReservedUntilRecovered(t *testing.T) {
 	}
 	waitArchiveSetting(t, r.setAsync(r.ctx, false), false)
 	waitArchiveSetting(t, r.setAsync(r.ctx, true), true)
-	r.s.knowledge.SetArchivedAt("imessage", time.Time{})
+	r.readyArchive(t)
 	waitArchiveSwitch(t, r.startArchive(), "recovered page retry")
 	chat, ok = r.e.Store.Chat(chatID)
 	cursor, err := os.ReadFile(checkpoint)
@@ -814,7 +774,7 @@ func TestIMessageMultipleBatchesResumeAtLastCommittedCursor(t *testing.T) {
 	if cursor, err := os.ReadFile(checkpoint); err != nil || string(cursor) != `{"cursor":"5"}` || !firstOK || !otherOK || first.Messages != 1 || other.Messages != 1 {
 		t.Fatalf("retired page changed committed data: cursor=%s err=%v first=%+v other=%+v", cursor, err, first, other)
 	}
-	r.s.knowledge.SetArchivedAt("imessage", time.Time{})
+	r.readyArchive(t)
 	waitArchiveSwitch(t, r.startArchive(), "second page retry")
 	first, firstOK = r.e.Store.Chat(kb.ChatID("imessage", "0123456789ab"))
 	if cursor, err := os.ReadFile(checkpoint); err != nil || string(cursor) != `{"cursor":"9"}` || !firstOK || first.Messages != 2 {
@@ -842,7 +802,7 @@ func TestIMessageCancelledArchiveReadCanRetry(t *testing.T) {
 	waitArchiveSetting(t, r.setAsync(r.ctx, false), false)
 	waitArchiveSetting(t, r.setAsync(r.ctx, true), true)
 	r.node.unblock()
-	r.s.knowledge.SetArchivedAt("imessage", time.Time{})
+	r.readyArchive(t)
 	waitArchiveSwitch(t, r.startArchive(), "cancelled read retry")
 	chat, ok := r.e.Store.Chat(kb.ChatID("imessage", "0123456789ab"))
 	cursor, err := os.ReadFile(filepath.Join(r.e.Store.Dir, "cursors", "imessage.json"))
@@ -881,14 +841,9 @@ func TestIMessageLostBeginAcknowledgementFailsClosedAndRecovers(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(r.e.Store.Dir, "cursors", "imessage.json")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("unacknowledged reservation advanced the cursor: %v", err)
 	}
-	deadline, cancel := context.WithTimeout(r.ctx, 300*time.Millisecond)
+	deadline, cancel := context.WithTimeout(r.ctx, archiveSwitchDeadline)
 	response := r.setAsync(deadline, false)
-	select {
-	case w := <-response:
-		assertArchivePending(t, w)
-	case <-time.After(10 * time.Second):
-		t.Fatal("disable did not respect its deadline")
-	}
+	assertArchivePending(t, recvWithin(t, response, 10*time.Second, "disable did not respect its deadline"))
 	cancel()
 	drop.release.Do(func() { close(drop.reconnect) })
 	connected, stop := context.WithTimeout(r.ctx, 10*time.Second)

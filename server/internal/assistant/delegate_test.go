@@ -5,12 +5,10 @@ package assistant
 import (
 	"context"
 	"encoding/json"
-	"os"
 	"regexp"
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -47,7 +45,7 @@ func TestDelegateResult(t *testing.T) {
 		{"holding off", mergeQuestion(), `{"decision":"answer","answers":{"CI 过了，现在合并 PR 吗？":"先不合并"},"reason":"等用户看"}`, "先不合并", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			res := delegateResult(tc.ix, delegateOutOf(t, tc.out), now)
+			res := delegateResult(tc.ix, delegateOutOf(t, tc.out), now, "；")
 			q := tc.ix.Questions[0].Question
 			if tc.answer != "" {
 				if !res.Answer || res.Answers[q] != tc.answer || res.Reason == "" || res.Ask != nil {
@@ -66,7 +64,7 @@ func TestDelegateResult(t *testing.T) {
 	// A card that lasts longer is due in 24 hours.
 	long := branchQuestion()
 	long.ExpiresAt = now.Add(72 * time.Hour)
-	if res := delegateResult(long, delegateOut{Decision: "ask"}, now); !res.Ask.Deadline.Equal(now.Add(24 * time.Hour).UTC()) {
+	if res := delegateResult(long, delegateOut{Decision: "ask"}, now, "；"); !res.Ask.Deadline.Equal(now.Add(24 * time.Hour).UTC()) {
 		t.Fatalf("deadline %v", res.Ask.Deadline)
 	}
 }
@@ -137,51 +135,6 @@ func TestDelegatedAnswerToTheAgent(t *testing.T) {
 	golden(t, "agent_answer.delegated", renderDelegatedAnswer([]agentAnswerItem{{"用哪个方案？", "用 D4"}}, "D4 是 Agent 推荐的，和任务不冲突", ""))
 }
 
-// "Answering questions" is a category of its own: by default on the triage's connection with Opus when that connection serves Claude
-// models, the triage's model on another vendor's; a model the user picks for it wins, and the triage does not move.
-func TestDelegateModel(t *testing.T) {
-	for _, tc := range []struct{ triage, want string }{
-		{"claude-haiku-5-5", "claude-opus-5-5"},
-		{"gpt-5-mini", "gpt-5-mini"},
-	} {
-		f := newFakeHub()
-		f.ownModels = true
-		key := t.TempDir() + "/key"
-		if err := os.WriteFile(key, []byte("k"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		f.hello.Models.AI = ai.Config{BaseURL: "http://127.0.0.1:1", APIKeyFile: key, Model: tc.triage}
-		s := newTestService(t, f)
-		ctx := context.Background()
-		b, err := s.models().ResolveModel(ctx, "agent.delegate")
-		if err != nil || b.Model != tc.want || b.Provider != "legacy.triage" {
-			t.Fatalf("%s: agent.delegate %+v %v, want %s", tc.triage, b, err, tc.want)
-		}
-		if b, _ := s.models().ResolveModel(ctx, "agent.triage"); b.Model != tc.triage {
-			t.Fatalf("agent.triage moved: %+v", b)
-		}
-		p, err := s.models().ModelPurpose(ctx, "agent.delegate", s.models().ModelProviders(ctx))
-		if err != nil || p.CategoryID != "agent.delegate" || len(p.Fields) == 0 || p.Effective.Model != tc.want {
-			t.Fatalf("%s: settings show %+v %v", tc.triage, p, err)
-		}
-		// "Inherited From" says what it runs on: the triage's connection, and the model actually on it.
-		if want := "跟「信息筛选」同一个接入（hub 分拣 API），模型 " + tc.want; p.InheritedFrom != want {
-			t.Fatalf("%s: inherited from %q, want %q", tc.triage, p.InheritedFrom, want)
-		}
-		setModel(t, s, "agent.delegate", ModelBinding{Model: "claude-sonnet-5-5"})
-		if b, _ := s.models().ResolveModel(ctx, "agent.delegate"); b.Model != "claude-sonnet-5-5" {
-			t.Fatalf("the user's pick: %+v", b)
-		}
-		if p, _ := s.models().ModelPurpose(ctx, "agent.delegate", s.models().ModelProviders(ctx)); p.InheritedFrom != "跟「信息筛选」同一个接入（hub 分拣 API）" {
-			t.Fatalf("%s: a model of the user's: inherited from %q", tc.triage, p.InheritedFrom)
-		}
-		setModel(t, s, "agent.delegate", ModelBinding{Provider: "launcher.claude", Model: "claude-sonnet-5-5"})
-		if p, _ := s.models().ModelPurpose(ctx, "agent.delegate", s.models().ModelProviders(ctx)); p.InheritedFrom != "" {
-			t.Fatalf("%s: a connection of the user's: inherited from %q", tc.triage, p.InheritedFrom)
-		}
-	}
-}
-
 // styleQuestion asks how to write new tests, the way the agent's card lists it: one option with a description.
 func styleQuestion() proto.Interaction {
 	return proto.Interaction{ID: "ix_3", MachineID: "box", SessionID: "s1", Kind: proto.IxQuestion,
@@ -214,7 +167,7 @@ func TestDelegateResultTakesAnOptionWrittenOut(t *testing.T) {
 			q := tc.ix.Questions[0].Question
 			out := delegateOut{Decision: "answer", Reason: "和现有的一致", Answers: map[string]json.RawMessage{}}
 			out.Answers[q], _ = json.Marshal(tc.answer)
-			res := delegateResult(tc.ix, out, now)
+			res := delegateResult(tc.ix, out, now, "；")
 			if tc.want != "" {
 				if !res.Answer || res.Answers[q] != tc.want || res.Ask != nil {
 					t.Fatalf("got %+v, want the answer %q", res, tc.want)
@@ -395,7 +348,7 @@ func TestDelegateP0RedLinesRemainStrictlyBlocked(t *testing.T) {
 				t.Fatalf("s.Delegate must hard-block P0 question %q: res=%+v err=%v calls=%d", q, res, err, len(f.delegateAsked)-before)
 			}
 			out := delegateOut{Decision: "answer", Reason: "model tried to say yes", Answers: map[string]json.RawMessage{q: json.RawMessage(`"Yes"`)}}
-			if r := delegateResult(ix, out, now); r.Answer {
+			if r := delegateResult(ix, out, now, "；"); r.Answer {
 				t.Fatalf("picksRisky allowed affirmative answer for P0 question %q: %+v", q, r)
 			}
 		})
@@ -409,7 +362,7 @@ func TestDelegateP0RedLinesRemainStrictlyBlocked(t *testing.T) {
 			Questions: []proto.Question{{Question: "Which shard?", Options: []proto.QuestionOption{{Label: "4 shards", Action: "approve_plan"}, {Label: "2 shards"}}}},
 			CreatedAt: now.UTC(), ExpiresAt: now.Add(30 * time.Minute).UTC(),
 		}
-		if res := delegateResult(ix, delegateOut{Decision: "answer", Reason: "pick", Answers: map[string]json.RawMessage{"Which shard?": json.RawMessage(`"4 shards"`)}}, now); res.Answer {
+		if res := delegateResult(ix, delegateOut{Decision: "answer", Reason: "pick", Answers: map[string]json.RawMessage{"Which shard?": json.RawMessage(`"4 shards"`)}}, now, "；"); res.Answer {
 			t.Fatalf("delegateResult allowed option with Action: %+v", res)
 		}
 	})
@@ -422,6 +375,9 @@ func TestDelegateP0RedLinesRemainStrictlyBlocked(t *testing.T) {
 			func() proto.Interaction { ix := baseAsk("Which shard?"); ix.DecisionClass = "future_class"; return ix }(),
 			{ID: "ix_web_pub", MachineID: "box", SessionID: "agy-lead-1", Kind: proto.IxQuestion, ToolName: assistantwire.ArtifactToolName,
 				Questions: []proto.Question{{Question: "Publish page?", Options: []proto.QuestionOption{{Label: "Publish"}}}}},
+			{ID: "artstate_pub_1", MachineID: "box", SessionID: "agy-lead-1", Kind: proto.IxQuestion, ToolName: assistantwire.ArtifactToolName,
+				OutwardWrite: true, ToolInput: json.RawMessage(`{"kind":"state_write","pending_id":"st_1","artifact_id":"art_1","op":"set","scope":"public-read","key":"status"}`),
+				Questions: []proto.Question{{Question: "Update public page data?", Options: []proto.QuestionOption{{Label: "Update public data"}, {Label: "Don't change"}}}}},
 		} {
 			before := len(f.delegateAsked)
 			res, err := s.Delegate(context.Background(), DelegateParams{Interaction: ix})

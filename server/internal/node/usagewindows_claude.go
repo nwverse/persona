@@ -11,9 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
-	"sort"
-	"strconv"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -22,9 +20,9 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
-	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota"
+	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota/orchestrator"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 // Claude Code subscription usage via the local CLI (#12412, docs/server/usage-windows.md).
@@ -41,20 +39,24 @@ import (
 //      reports `rate_limits_available: true` with no windows (for example `rate_limits: null` in a fresh process),
 //      reading `usage_report.rate_limits` first and falling back to `/usage`'s printed text.
 //
+// Each probe's claude signs in the way one started in that directory does: the settings it passes carry that
+// directory's own sign-in vocabulary (`guestSettingsKeys` of its `settings.json`: the `env` a launcher keeps its
+// gateway, proxy and certificates in, its login keys and model), because `--setting-sources ""` leaves them out
+// (#25907). A directory that keeps its routing there otherwise answered no windows and fell back to the default
+// credential store while a live session of that launcher used the same directory.
+//
 // Each config directory is probed at most once per claudeUsageMinInterval, and after the first poll only when Claude
-// Code was active in that directory or a previously observed window has reset. A fresh status-line file
-// (`usage/claude*.json`) still wins over a CLI reading for the same account.
+// Code was active in that directory or a previously observed window has reset. A directory that answered no windows is
+// re-read only at the usagequota.ClaudeIdleBackoff interval even while it is active: activity there cannot make a probe that cannot sign
+// in succeed, and a round costs one process per directory. A fresh status-line file (`usage/claude*.json`) still wins
+// over a CLI reading for the same account.
 
 const (
 	claudeUsagePollParallel = 4
 	claudeUsagePollTimeout  = 45 * time.Second // each CLI invocation, covering slow login shells and launcher wrappers
 	claudeUsageExitGrace    = 5 * time.Second  // for the control probe's claude to exit on end of input (about 0.5 s)
 	claudeUsageMinInterval  = 5 * time.Minute  // minimum interval between probes for one config dir
-	claudeUsageIdleBackoff  = 30 * time.Minute // retry interval when an idle dir had no subscription windows
-	claudeUsageStatusFresh  = 15 * time.Minute // status-line drop newer than this wins over a CLI probe
-	claudeResetSlack        = 2 * time.Hour    // clock skew slack when inferring year/day for text reset times
 	claudeUsagePrefix       = "claude-cli:"
-	claudeUsageSettingsJSON = `{"disableAllHooks":true}`
 	claudeUsageBeginMarker  = "__PERSONA_CLAUDE_USAGE_BEGIN__"
 	claudeUsageEndMarker    = "__PERSONA_CLAUDE_USAGE_END__"
 )
@@ -67,10 +69,6 @@ var (
 	claudeUsageNow = time.Now
 
 	errClaudeControlUnsupported = errors.New("claude control get_usage unsupported")
-
-	claudeUsageLineRE   = lazyre.New(`^Current (session|week(?: \(([^)]+)\))?):\s*([0-9.]+)% used(?:\s*·\s*resets (.+))?$`)
-	claudeUsageCountsRE = lazyre.New(`(?: · )?Last [0-9]+[a-z]+ · [0-9][0-9,]* requests? · [0-9][0-9,]* sessions?`)
-	claudeUsageDeniedRE = lazyre.New(`(?i)\b(401|403)\b|not (logged|signed) in|signed out|sign-in (has )?expired|unauthorized|forbidden|authentication (failed|required)|invalid (access )?token`)
 )
 
 type claudeUsageProbe struct {
@@ -82,22 +80,18 @@ type claudeUsageProbe struct {
 
 // usageWindowClaudeDirs lists existing Claude Code config directories to poll, deduplicated by real path.
 func (n *Node) usageWindowClaudeDirs() []string {
-	deadline := time.Now().Add(n.dirProbes.listBudget())
+	resolve := n.claudeDirResolver()
 	seen := map[string]bool{}
 	var out []string
 	for _, dir := range n.claudeConfigDirs() {
 		if dir == "" {
 			continue
 		}
-		real, ok := n.dirReadable(dir, deadline)
-		if !ok {
-			continue // starting Claude here would create an unused config directory or stall on an unreadable mount
+		// Starting Claude elsewhere would create an unused config directory or stall on an unreadable mount.
+		if real, err := resolve(dir); err == nil && !seen[real] {
+			seen[real] = true
+			out = append(out, dir)
 		}
-		if seen[real] {
-			continue
-		}
-		seen[real] = true
-		out = append(out, dir)
 	}
 	return out
 }
@@ -152,7 +146,10 @@ func (n *Node) collectClaudeCLIUsage(ctx context.Context, dirs []string, prevPro
 				configDir = t.dir
 			}
 			env := claudeUsageEnv(configDir)
-			acct, ok, modelTurn := readClaudeCLIUsage(ctx, configDir, env, !t.noPrintFallback)
+			// The directory's own settings, not the env's: a default ~/.claude probed with CLAUDE_CONFIG_DIR unset is
+			// still read from its own settings.json.
+			settings := claudeUsageSettings(t.dir, n.home)
+			acct, ok, modelTurn := readClaudeCLIUsage(ctx, configDir, env, settings, !t.noPrintFallback)
 			if ctx.Err() != nil {
 				return nil // canceled by disable/shutdown; do not record a probe timestamp
 			}
@@ -171,8 +168,10 @@ func (n *Node) collectClaudeCLIUsage(ctx context.Context, dirs []string, prevPro
 				},
 			}
 			if ok && len(acct.Windows) > 0 {
+				local := readClaudeLocalPlan(claudeGlobalConfigPath(n.home, configDir))
+				applyClaudeLocalPlan(&acct, local)
 				source := claudeUsagePrefix + codexUsageKey(t.real)
-				res.account = proto.UsageNodeAccount{UsageAccount: acct, SourceKey: source}
+				res.account = proto.UsageNodeAccount{UsageAccount: acct, AccountKey: local.accountKey, SourceKey: source}
 			}
 			results[i] = res
 			return nil
@@ -194,51 +193,15 @@ func (n *Node) collectClaudeCLIUsage(ctx context.Context, dirs []string, prevPro
 }
 
 func shouldProbeClaudeDir(now time.Time, prev claudeUsageProbe, seen, active, singleDirStatusFresh bool) bool {
-	if singleDirStatusFresh {
-		return false
-	}
-	if !seen {
-		return true
-	}
-	if now.Sub(prev.at) < claudeUsageMinInterval {
-		return false
-	}
-	if active {
-		return true
-	}
-	if !prev.nextReset.IsZero() && !now.Before(prev.nextReset) {
-		return true
-	}
-	if !prev.hasWindows && now.Sub(prev.at) >= claudeUsageIdleBackoff {
-		return true
-	}
-	return false
+	return usagequota.ShouldProbeClaudeDir(now, prev.at, prev.hasWindows, prev.nextReset, seen, active, singleDirStatusFresh)
 }
 
 func hasFreshClaudeStatusFile(found map[string]proto.UsageNodeAccount, now time.Time) bool {
-	for k, a := range found {
-		if isClaudeStatusKey(k) && len(a.Windows) > 0 && now.Sub(a.SampledAt) <= claudeUsageStatusFresh {
-			return true
-		}
-	}
-	return false
+	return usagequota.HasFreshClaudeStatusFile(found, now)
 }
 
-func isClaudeStatusKey(k string) bool { return strings.HasPrefix(k, "claude:") }
-
-func isClaudeStreamKey(k string) bool { return strings.HasPrefix(k, "claude-stream:") }
-
 func earliestWindowReset(wins []proto.UsageWindow) time.Time {
-	var earliest time.Time
-	for _, w := range wins {
-		if w.ResetsAt == nil {
-			continue
-		}
-		if earliest.IsZero() || w.ResetsAt.Before(earliest) {
-			earliest = *w.ResetsAt
-		}
-	}
-	return earliest
+	return usagequota.EarliestReset(wins)
 }
 
 var claudeActiveRealPath = realPath
@@ -261,7 +224,7 @@ func (n *Node) claudeDirActiveSince(dir, real string, since time.Time) bool {
 			}
 		}
 	}
-	if _, ok := n.dirReadable(dir, time.Now().Add(n.dirProbes.listBudget())); !ok {
+	if _, ok := n.dirReadable(dir, time.Now().Add(n.dirProbes.ListBudget())); !ok {
 		return false
 	}
 	if st, err := os.Stat(filepath.Join(dir, "history.jsonl")); err == nil && st.ModTime().After(since) {
@@ -303,6 +266,27 @@ func claudeUsageEnv(configDir string) []string {
 	return env
 }
 
+// claudeUsageSettings is the --settings JSON the probe's claude gets for the config directory dir: hooks off, since a
+// background poll runs none, plus the sign-in vocabulary of that directory's own settings.json (guestSettingsKeys: its
+// env, login keys and model, env merged by name). `--setting-sources ""` keeps the rest of that file out and always
+// leaves flag settings in, so what a launcher keeps its routing in reaches this claude without its hooks, plugins,
+// permissions or status line reaching the poll (#25907, #3862, docs/lessons/agents.md). A missing or malformed file
+// changes nothing beyond hooks off, the way Claude Code starts without it too. The caller writes the result 0600 and
+// never into argv: that env can hold a launcher's token.
+func claudeUsageSettings(dir, home string) []byte {
+	s := map[string]any{"disableAllHooks": true}
+	if dir != "" {
+		if own, err := readLauncherSettings(filepath.Join(dir, "settings.json"), dir, home); err == nil {
+			keepGuestSettings(s, own)
+		}
+	}
+	b, err := json.Marshal(s)
+	if err != nil { // only a value json cannot render: hooks off alone then
+		return []byte(`{"disableAllHooks":true}`)
+	}
+	return b
+}
+
 // claudeUsageShellScript builds the interactive login-shell command that runs the built-in `claude` launcher (matching
 // shell functions, aliases, and PATH wrappers) with explicit CLAUDE_CONFIG_DIR handling and output framing markers.
 func claudeUsageShellScript(configDir string, withEndMarker bool) string {
@@ -327,6 +311,13 @@ func defaultClaudeUsageCommand(ctx context.Context, configDir string, env []stri
 	}
 	script := claudeUsageShellScript(configDir, withEndMarker)
 	cmd := exec.CommandContext(ctx, shell, append([]string{"-ic", script, "persona"}, args...)...)
+	if runtime.GOOS == "windows" {
+		command := commandInProfile("& 'claude'", configDir, powerShellQuote) + localShellArgs(args)
+		if withEndMarker {
+			command += "; $personaUsageExit = $LASTEXITCODE; [Console]::Out.WriteLine(" + powerShellQuote("\n"+claudeUsageEndMarker+"\n") + "); $global:LASTEXITCODE = $personaUsageExit"
+		}
+		cmd = loginShell(ctx, command)
+	}
 	cmd.Env = env
 	return cmd, nil
 }
@@ -335,10 +326,10 @@ func defaultClaudeUsageCommand(ctx context.Context, configDir string, env []stri
 // request, falling back to `claude -p /usage --output-format json --verbose` when the CLI rejects `get_usage` as
 // unsupported or reports `rate_limits_available: true` with no windows (for example `rate_limits: null` in a fresh
 // process). Each subprocess step gets its own claudeUsagePollTimeout derived from ctx so slow wrappers can complete
-// both steps while disable/shutdown cancels immediately.
-func readClaudeCLIUsage(ctx context.Context, configDir string, env []string, allowPrintFallback bool) (proto.UsageAccount, bool, bool) {
+// both steps while disable/shutdown cancels immediately. settings is claudeUsageSettings of that directory.
+func readClaudeCLIUsage(ctx context.Context, configDir string, env []string, settings []byte, allowPrintFallback bool) (proto.UsageAccount, bool, bool) {
 	ctrlCtx, cancelCtrl := context.WithTimeout(ctx, claudeUsagePollTimeout)
-	acct, available, err := readClaudeControlUsage(ctrlCtx, configDir, env)
+	acct, available, err := readClaudeControlUsage(ctrlCtx, configDir, env, settings)
 	cancelCtrl()
 	fallbackPlan := acct.Plan
 	if err == nil {
@@ -356,7 +347,7 @@ func readClaudeCLIUsage(ctx context.Context, configDir string, env []string, all
 	}
 	printCtx, cancelPrint := context.WithTimeout(ctx, claudeUsagePollTimeout)
 	defer cancelPrint()
-	printAcct, ok, modelTurn := readClaudePrintUsage(printCtx, configDir, env)
+	printAcct, ok, modelTurn := readClaudePrintUsage(printCtx, configDir, env, settings)
 	if ok && printAcct.Plan == "" && fallbackPlan != "" {
 		printAcct.Plan = fallbackPlan
 		printAcct.Name = claudeAccountName(fallbackPlan)
@@ -364,12 +355,16 @@ func readClaudeCLIUsage(ctx context.Context, configDir string, env []string, all
 	return printAcct, ok, modelTurn
 }
 
-func readClaudeControlUsage(ctx context.Context, configDir string, env []string) (proto.UsageAccount, bool, error) {
+func readClaudeControlUsage(ctx context.Context, configDir string, env []string, settings []byte) (proto.UsageAccount, bool, error) {
 	tmp, err := os.MkdirTemp("", "persona-claude-usage-")
 	if err != nil {
 		return proto.UsageAccount{}, false, err
 	}
 	defer os.RemoveAll(tmp)
+	settingsPath, err := writeTempFile(tmp, "settings.json", string(settings))
+	if err != nil {
+		return proto.UsageAccount{}, false, err
+	}
 
 	cmd, err := claudeUsageCommand(ctx, configDir, env, []string{
 		"-p",
@@ -379,7 +374,7 @@ func readClaudeControlUsage(ctx context.Context, configDir string, env []string)
 		"--tools", "",
 		"--strict-mcp-config",
 		"--setting-sources", "",
-		"--settings", claudeUsageSettingsJSON,
+		"--settings", settingsPath,
 		"--no-session-persistence",
 	}, false)
 	if err != nil {
@@ -499,166 +494,182 @@ func sendClaudeControl(in io.Writer, reader *bufio.Reader, reqID string, req map
 	}
 }
 
-type claudeRateLimitWindow struct {
-	Utilization *float64        `json:"utilization"`
-	ResetsAt    json.RawMessage `json:"resets_at"`
-}
-
-type claudeRateLimitRow struct {
-	Kind     string          `json:"kind"`
-	Percent  *float64        `json:"percent"`
-	ResetsAt json.RawMessage `json:"resets_at"`
-	Scope    *struct {
-		Model *struct {
-			DisplayName string `json:"display_name"`
-		} `json:"model"`
-	} `json:"scope"`
-}
-
-type claudeRateLimitsPayload struct {
-	FiveHour       *claudeRateLimitWindow `json:"five_hour"`
-	SevenDay       *claudeRateLimitWindow `json:"seven_day"`
-	SevenDayOpus   *claudeRateLimitWindow `json:"seven_day_opus"`
-	SevenDaySonnet *claudeRateLimitWindow `json:"seven_day_sonnet"`
-	ModelScoped    []struct {
-		DisplayName string          `json:"display_name"`
-		Utilization *float64        `json:"utilization"`
-		ResetsAt    json.RawMessage `json:"resets_at"`
-	} `json:"model_scoped"`
-	Limits []claudeRateLimitRow `json:"limits"`
-}
-
-// parseClaudeGetUsage parses the response body of Claude Code's `get_usage` control request.
-// available is false when Claude Code explicitly reports `rate_limits_available: false` (for example an API key or
-// signed-out profile), distinguishing "no subscription windows" from a malformed response (ok == false).
 func parseClaudeGetUsage(data []byte, fallbackPlan string, now time.Time) (acct proto.UsageAccount, available, ok bool) {
-	var resp struct {
-		SubscriptionType    string                   `json:"subscription_type"`
-		RateLimitsAvailable *bool                    `json:"rate_limits_available"`
-		RateLimits          *claudeRateLimitsPayload `json:"rate_limits"`
-	}
-	if json.Unmarshal(data, &resp) != nil || resp.RateLimitsAvailable == nil {
-		return proto.UsageAccount{}, false, false
-	}
-	if !*resp.RateLimitsAvailable {
-		return proto.UsageAccount{}, false, true
-	}
-	plan := normalizeClaudePlan(resp.SubscriptionType)
-	if plan == "" {
-		plan = normalizeClaudePlan(fallbackPlan)
-	}
-	acct = proto.UsageAccount{
-		Provider:  "claude",
-		Name:      claudeAccountName(plan),
-		Plan:      plan,
-		SampledAt: now.UTC(),
-	}
-	if resp.RateLimits == nil {
-		return acct, true, true
-	}
-	acct.Windows = parseClaudeRateLimitsPayload(resp.RateLimits, now)
-	return acct, true, true
+	return usagequota.ParseClaudeGetUsage(data, fallbackPlan, now)
 }
 
-func parseClaudeRateLimitsPayload(rl *claudeRateLimitsPayload, now time.Time) []proto.UsageWindow {
-	if rl == nil {
-		return nil
-	}
-	type slot struct {
-		minutes int
-		model   string
-	}
-	seen := map[slot]bool{}
-	var wins []proto.UsageWindow
-	add := func(minutes int, model string, pct *float64, rawResets json.RawMessage) {
-		if pct == nil || minutes <= 0 {
-			return
-		}
-		model = strings.TrimSpace(model)
-		k := slot{minutes, strings.ToLower(model)}
-		if seen[k] {
-			return
-		}
-		seen[k] = true
-		w := proto.UsageWindow{
-			Label:         proto.WindowLabel(minutes),
-			WindowMinutes: minutes,
-			UsedPercent:   clampPercent(*pct),
-			Model:         model,
-		}
-		if t, ok := transcript.ParseResetsAt(rawResets); ok {
-			w.ResetsAt = &t
-		}
-		wins = append(wins, w)
-	}
+// The .claude.json stat-sensitive read cache and size gate live in
+// node/agentexec/usagequota/orchestrator/claude_plan_file.go (W10-1b6, #33387).
+// This root record keeps the historical white-box fields for node call sites;
+// readClaudeLocalPlan maps the orchestrator record onto it.
 
-	if rl.FiveHour != nil {
-		add(5*60, "", rl.FiveHour.Utilization, rl.FiveHour.ResetsAt)
+// claudeLocalPlan is the non-secret subscription tier and hashed account key read from Claude Code's local global
+// config (.claude.json).
+type claudeLocalPlan struct {
+	plan            string
+	fromDisplayName bool
+	accountKey      string
+}
+
+// claudeGlobalConfigPath returns the path to Claude Code's non-secret global config (.claude.json) for configDir
+// ("" means the default ~/.claude profile, whose global config lives at ~/.claude.json).
+func claudeGlobalConfigPath(home, configDir string) string {
+	return usagequota.ClaudeGlobalConfigPath(home, configDir)
+}
+
+// claudeConfigPathForDir resolves the .claude.json path for a discovered Claude config directory dir when enriching
+// a single unnamed status-line drop. For non-default directories it always returns <dir>/.claude.json. For the
+// default ~/.claude directory, Claude Code uses ~/.claude.json when CLAUDE_CONFIG_DIR is unset and
+// ~/.claude/.claude.json when CLAUDE_CONFIG_DIR=~/.claude is set explicitly (fork_resume_test.go):
+//   - If plain Claude on this node is explicitly pinned to CLAUDE_CONFIG_DIR=~/.claude (via session scope, inherited
+//     CLAUDE_CONFIG_DIR, or claude_start_dir), return ~/.claude/.claude.json.
+//   - Otherwise, if both ~/.claude.json and ~/.claude/.claude.json exist (or another explicit default-path profile is
+//     recorded via launchers/sessions/cdirs alongside ~/.claude.json), two distinct profiles share ~/.claude so an
+//     unnamed drop is ambiguous: return "" instead of guessing.
+//   - If only ~/.claude/.claude.json exists, return ~/.claude/.claude.json; otherwise return ~/.claude.json.
+func (n *Node) claudeConfigPathForDir(dir string) string {
+	if dir == "" {
+		return ""
 	}
-	if rl.SevenDay != nil {
-		add(7*24*60, "", rl.SevenDay.Utilization, rl.SevenDay.ResetsAt)
+	defaultUserDir := realPath(filepath.Join(n.home, ".claude"))
+	if realPath(dir) != defaultUserDir {
+		return claudeGlobalConfigPath(n.home, dir)
 	}
-	for _, ms := range rl.ModelScoped {
-		if name := strings.TrimSpace(ms.DisplayName); name != "" {
-			add(7*24*60, name, ms.Utilization, ms.ResetsAt)
+	defaultFile := claudeGlobalConfigPath(n.home, "")
+	explicitFile := claudeGlobalConfigPath(n.home, dir)
+	if n.explicitPlainClaudeDefaultDir(defaultUserDir) {
+		return explicitFile
+	}
+	hasDefault := isRegularFile(defaultFile)
+	hasExplicit := isRegularFile(explicitFile)
+	if hasExplicit {
+		if hasDefault {
+			return ""
 		}
+		return explicitFile
 	}
-	if rl.SevenDayOpus != nil {
-		add(7*24*60, "Opus", rl.SevenDayOpus.Utilization, rl.SevenDayOpus.ResetsAt)
+	if n.hasExplicitClaudeDefaultProfile(defaultUserDir) {
+		if hasDefault {
+			return ""
+		}
+		return explicitFile
 	}
-	if rl.SevenDaySonnet != nil {
-		add(7*24*60, "Sonnet", rl.SevenDaySonnet.Utilization, rl.SevenDaySonnet.ResetsAt)
+	return defaultFile
+}
+
+func (n *Node) explicitPlainClaudeDefaultDir(defaultUserDir string) bool {
+	matchesDefault := func(raw string) bool {
+		raw = strings.TrimSpace(raw)
+		if raw == "" || raw == "default" {
+			return false
+		}
+		return realPath(proto.ExpandHome(raw, n.home)) == defaultUserDir
 	}
-	// Fallback to the server's limits[] rows (for example Enterprise seats where five_hour/seven_day are omitted).
-	for _, row := range rl.Limits {
-		switch row.Kind {
-		case "session":
-			add(5*60, "", row.Percent, row.ResetsAt)
-		case "weekly_all":
-			add(7*24*60, "", row.Percent, row.ResetsAt)
-		case "weekly_scoped":
-			if row.Scope != nil && row.Scope.Model != nil {
-				if name := strings.TrimSpace(row.Scope.Model.DisplayName); name != "" {
-					add(7*24*60, name, row.Percent, row.ResetsAt)
-				}
+	if n.sessionScope != nil && matchesDefault(n.sessionScope.claude) {
+		return true
+	}
+	if matchesDefault(os.Getenv("CLAUDE_CONFIG_DIR")) {
+		return true
+	}
+	if d := n.claudeStartDir.Load(); d != nil && matchesDefault(*d) {
+		return true
+	}
+	return false
+}
+
+func (n *Node) hasExplicitClaudeDefaultProfile(defaultUserDir string) bool {
+	matchesDefault := func(raw string) bool {
+		raw = strings.TrimSpace(raw)
+		if raw == "" || raw == "default" {
+			return false
+		}
+		return realPath(proto.ExpandHome(raw, n.home)) == defaultUserDir
+	}
+	if n.state != nil {
+		n.state.mu.Lock()
+		for _, s := range n.state.Sessions {
+			if matchesDefault(s.ConfigDir) {
+				n.state.mu.Unlock()
+				return true
+			}
+		}
+		n.state.mu.Unlock()
+	}
+	if d := n.cdirs; d != nil {
+		d.mu.Lock()
+		for _, dir := range d.explicit {
+			if matchesDefault(dir) {
+				d.mu.Unlock()
+				return true
+			}
+		}
+		for _, dir := range d.byPID {
+			if matchesDefault(dir) {
+				d.mu.Unlock()
+				return true
+			}
+		}
+		d.mu.Unlock()
+	}
+	n.managed.mu.Lock()
+	for id, l := range n.managed.byID {
+		if l.Withheld {
+			if pulled, ok := n.managed.full[id]; ok && pulled.Rev == l.Rev {
+				l = pulled
+			}
+		}
+		for _, kv := range launcherEnvVars(l.Env) {
+			if kv[0] == "CLAUDE_CONFIG_DIR" && matchesDefault(kv[1]) {
+				n.managed.mu.Unlock()
+				return true
 			}
 		}
 	}
-	wins = liveWindows(wins, now)
-	sort.SliceStable(wins, func(i, j int) bool {
-		if wins[i].WindowMinutes != wins[j].WindowMinutes {
-			return wins[i].WindowMinutes < wins[j].WindowMinutes
-		}
-		return wins[i].Model < wins[j].Model
-	})
-	return wins
+	n.managed.mu.Unlock()
+	return false
+}
+
+// readClaudeLocalPlan reads non-secret subscription tier and opaque account UUID metadata from Claude Code's local
+// .claude.json oauthAccount block without reading any credentials, tokens, or emails. The raw account UUID is hashed
+// immediately into an opaque SHA-256 AccountKey. Missing, unreadable, oversized, or malformed files degrade silently.
+// The stat-sensitive cache and size gate live in the orchestrator leaf; the root keeps the swappable cap and the
+// white-box record shape.
+func readClaudeLocalPlan(path string) claudeLocalPlan {
+	got := orchestrator.ReadClaudeLocalPlan(path)
+	return claudeLocalPlan{plan: got.Plan(), fromDisplayName: got.FromDisplayName(), accountKey: got.AccountKey()}
+}
+
+// parseClaudeLocalPlan extracts the non-secret subscription tier and opaque hashed account key from .claude.json bytes.
+func parseClaudeLocalPlan(data []byte) claudeLocalPlan {
+	p := usagequota.ParseClaudeLocalPlan(data)
+	return claudeLocalPlan{plan: p.Plan, fromDisplayName: p.FromDisplayName, accountKey: p.AccountKey}
+}
+
+// applyClaudeLocalPlan fills or refines a Claude UsageAccount's Plan and Name from non-secret local config metadata.
+// An explicit planDisplayName (e.g. "Ultra") or a more specific tier within the same family (e.g. "max 20x" over "max")
+// updates the account's plan and display name, without downgrading an already more specific same-family tier.
+func applyClaudeLocalPlan(acct *proto.UsageAccount, local claudeLocalPlan) {
+	usagequota.ApplyClaudeLocalPlan(acct, local.plan, local.fromDisplayName, local.accountKey)
 }
 
 func normalizeClaudePlan(raw string) string {
-	s := strings.ToLower(strings.TrimSpace(raw))
-	s = strings.TrimPrefix(s, "claude ")
-	s = strings.TrimSpace(s)
-	switch s {
-	case "", "none", "unknown":
-		return ""
-	default:
-		return s
-	}
+	return usagequota.NormalizeClaudePlan(raw)
 }
 
 func claudeAccountName(plan string) string {
-	if plan == "" {
-		return "Claude"
-	}
-	return "Claude " + strings.ToUpper(plan[:1]) + plan[1:]
+	return usagequota.ClaudeAccountName(plan)
 }
 
-func readClaudePrintUsage(ctx context.Context, configDir string, env []string) (proto.UsageAccount, bool, bool) {
+func readClaudePrintUsage(ctx context.Context, configDir string, env []string, settings []byte) (proto.UsageAccount, bool, bool) {
 	tmp, err := os.MkdirTemp("", "persona-claude-usage-")
 	if err != nil {
 		return proto.UsageAccount{}, false, false
 	}
 	defer os.RemoveAll(tmp)
+	settingsPath, err := writeTempFile(tmp, "settings.json", string(settings))
+	if err != nil {
+		return proto.UsageAccount{}, false, false
+	}
 
 	cmd, err := claudeUsageCommand(ctx, configDir, env, []string{
 		"-p", "/usage",
@@ -667,7 +678,7 @@ func readClaudePrintUsage(ctx context.Context, configDir string, env []string) (
 		"--tools", "",
 		"--strict-mcp-config",
 		"--setting-sources", "",
-		"--settings", claudeUsageSettingsJSON,
+		"--settings", settingsPath,
 		"--no-session-persistence",
 	}, true)
 	if err != nil {
@@ -690,68 +701,7 @@ func readClaudePrintUsage(ctx context.Context, configDir string, env []string) (
 
 // extractClaudeUsageOutput strips interactive login-shell rc banners and exit lines outside our framing markers.
 func extractClaudeUsageOutput(data []byte) []byte {
-	if _, after, ok := bytes.Cut(data, []byte(claudeUsageBeginMarker)); ok {
-		data = after
-	}
-	if before, _, ok := bytes.Cut(data, []byte(claudeUsageEndMarker)); ok {
-		data = before
-	}
-	return bytes.TrimSpace(data)
-}
-
-type claudePrintItem struct {
-	Type          string          `json:"type"`
-	IsError       bool            `json:"is_error"`
-	Result        string          `json:"result"`
-	TotalCostUSD  float64         `json:"total_cost_usd"`
-	DurationAPIMS float64         `json:"duration_api_ms"`
-	Message       json.RawMessage `json:"message"`
-	UsageReport   *struct {
-		Session *struct {
-			TotalCostUSD       float64 `json:"total_cost_usd"`
-			TotalAPIDurationMS float64 `json:"total_api_duration_ms"`
-		} `json:"session"`
-		RateLimits *claudeRateLimitsPayload `json:"rate_limits"`
-	} `json:"usage_report"`
-}
-
-// parseClaudePrintJSON finds a JSON array or one or more JSON objects emitted by `claude -p /usage --output-format json`,
-// skipping any plain-text banner lines printed by a launcher wrapper before or after the JSON payload.
-func parseClaudePrintJSON(trimmed []byte) (items []claudePrintItem, found bool) {
-	for i := 0; i < len(trimmed); {
-		line := bytes.TrimLeft(trimmed[i:], " \t\r")
-		offset := len(trimmed) - len(line)
-		if len(line) > 0 {
-			switch line[0] {
-			case '[':
-				var arr []claudePrintItem
-				dec := json.NewDecoder(bytes.NewReader(trimmed[offset:]))
-				if dec.Decode(&arr) == nil && len(arr) > 0 {
-					for _, it := range arr {
-						if it.Type != "" || it.UsageReport != nil {
-							return arr, true
-						}
-					}
-				}
-			case '{':
-				var obj claudePrintItem
-				dec := json.NewDecoder(bytes.NewReader(trimmed[offset:]))
-				if dec.Decode(&obj) == nil && (obj.Type != "" || obj.UsageReport != nil) {
-					items = append(items, obj)
-					if step := int(dec.InputOffset()); step > 0 {
-						i = offset + step
-						continue
-					}
-				}
-			}
-		}
-		nl := bytes.IndexByte(trimmed[i:], '\n')
-		if nl < 0 {
-			break
-		}
-		i += nl + 1
-	}
-	return items, len(items) > 0
+	return usagequota.ExtractClaudeUsageOutput(data)
 }
 
 // parseClaudePrintUsage reads the output of `claude -p /usage --output-format json --verbose`: structured
@@ -759,383 +709,5 @@ func parseClaudePrintJSON(trimmed []byte) (items []claudePrintItem, found bool) 
 // If the output indicates a billed model turn ran (an assistant `message` or nonzero API cost/duration), it rejects
 // the response and reports modelTurn=true so the caller stops using the `-p /usage` fallback for that directory.
 func parseClaudePrintUsage(data []byte, now time.Time) (acct proto.UsageAccount, ok bool, modelTurn bool) {
-	trimmed := extractClaudeUsageOutput(data)
-	if len(trimmed) == 0 {
-		return proto.UsageAccount{}, false, false
-	}
-	if items, found := parseClaudePrintJSON(trimmed); found {
-		var resultText string
-		var isErr bool
-		var structured []proto.UsageWindow
-		for _, item := range items {
-			if item.TotalCostUSD > 0 || item.DurationAPIMS > 0 {
-				return proto.UsageAccount{}, false, true
-			}
-			if item.Type == "assistant" {
-				msg := bytes.TrimSpace(item.Message)
-				if len(msg) > 0 && !bytes.Equal(msg, []byte("null")) {
-					return proto.UsageAccount{}, false, true
-				}
-			}
-			if item.UsageReport != nil {
-				if s := item.UsageReport.Session; s != nil && (s.TotalCostUSD > 0 || s.TotalAPIDurationMS > 0) {
-					return proto.UsageAccount{}, false, true
-				}
-				if item.UsageReport.RateLimits != nil && len(structured) == 0 {
-					structured = parseClaudeRateLimitsPayload(item.UsageReport.RateLimits, now)
-				}
-			}
-			if item.Type == "result" {
-				isErr = item.IsError
-				resultText = item.Result
-			}
-		}
-		if isErr {
-			return proto.UsageAccount{}, false, false
-		}
-		if len(structured) > 0 {
-			return proto.UsageAccount{
-				Provider:  "claude",
-				Name:      "Claude",
-				Windows:   structured,
-				SampledAt: now.UTC(),
-			}, true, false
-		}
-		if resultText != "" {
-			a, ok := parseClaudeUsageText(resultText, now)
-			return a, ok, false
-		}
-		return proto.UsageAccount{}, false, false
-	}
-	a, ok := parseClaudeUsageText(string(trimmed), now)
-	return a, ok, false
-}
-
-// parseClaudeUsageText parses human-readable `/usage` lines into a Claude UsageAccount.
-func parseClaudeUsageText(text string, now time.Time) (proto.UsageAccount, bool) {
-	clean := strings.TrimSpace(terminalEscapes.ReplaceAllString(text, ""))
-	if clean == "" {
-		return proto.UsageAccount{}, false
-	}
-	lines := strings.Split(clean, "\n")
-	for _, line := range lines {
-		// Strip local request counts ("Last 7d · 403 requests · 18 sessions") before checking for HTTP 401/403.
-		stripped := claudeUsageCountsRE.ReplaceAllString(line, "")
-		if claudeUsageDeniedRE.MatchString(stripped) {
-			return proto.UsageAccount{}, false
-		}
-	}
-
-	type slot struct {
-		minutes int
-		model   string
-	}
-	seen := map[slot]bool{}
-	var wins []proto.UsageWindow
-	for _, line := range lines {
-		m := claudeUsageLineRE.FindStringSubmatch(strings.TrimSpace(line))
-		if m == nil {
-			continue
-		}
-		used, err := strconv.ParseFloat(m[3], 64)
-		if err != nil {
-			continue
-		}
-		minutes := 5 * 60
-		span := 5 * time.Hour
-		model := ""
-		if m[1] != "session" {
-			minutes = 7 * 24 * 60
-			span = 7 * 24 * time.Hour
-			scope := strings.TrimSpace(m[2])
-			if cut, ok := strings.CutSuffix(strings.ToLower(scope), " only"); ok && cut != "" {
-				scope = strings.TrimSpace(scope[:len(cut)])
-			}
-			if scope != "" && !strings.EqualFold(scope, "all models") {
-				model = scope
-			}
-		}
-		k := slot{minutes, strings.ToLower(model)}
-		if seen[k] {
-			continue
-		}
-		seen[k] = true
-		w := proto.UsageWindow{
-			Label:         proto.WindowLabel(minutes),
-			WindowMinutes: minutes,
-			UsedPercent:   clampPercent(used),
-			Model:         model,
-		}
-		if t, ok := parseClaudeResetTime(m[4], now, span); ok {
-			u := t.UTC()
-			w.ResetsAt = &u
-		}
-		wins = append(wins, w)
-	}
-	wins = liveWindows(wins, now)
-	if len(wins) == 0 {
-		return proto.UsageAccount{}, false
-	}
-	sort.SliceStable(wins, func(i, j int) bool {
-		if wins[i].WindowMinutes != wins[j].WindowMinutes {
-			return wins[i].WindowMinutes < wins[j].WindowMinutes
-		}
-		return wins[i].Model < wins[j].Model
-	})
-	return proto.UsageAccount{
-		Provider:  "claude",
-		Name:      "Claude",
-		Windows:   wins,
-		SampledAt: now.UTC(),
-	}, true
-}
-
-// parseClaudeResetTime parses `/usage` reset strings such as "Nov 21 at 6:30pm (UTC)", "Oct 9, 2:59pm (America/New_York)",
-// "3pm (UTC)", or RFC 3339 timestamps. When no zone is named, it uses now's location.
-func parseClaudeResetTime(s string, now time.Time, span time.Duration) (time.Time, bool) {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return time.Time{}, false
-	}
-	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
-		return t, true
-	}
-	loc := now.Location()
-	if i := strings.LastIndex(s, "("); i >= 0 && strings.HasSuffix(s, ")") {
-		if l, err := time.LoadLocation(strings.TrimSpace(s[i+1 : len(s)-1])); err == nil {
-			loc = l
-		}
-		s = strings.TrimSpace(s[:i])
-	}
-	s = strings.ReplaceAll(strings.ReplaceAll(s, "AM", "am"), "PM", "pm")
-	ref := now.In(loc)
-	latest := ref.Add(span + claudeResetSlack)
-
-	for _, layout := range []string{
-		"Jan 2 at 3:04pm", "Jan 2 at 3pm", "Jan 2, 2006 at 3:04pm", "Jan 2, 2006 at 3pm",
-		"Jan 2, 3:04pm", "Jan 2, 3pm", "Jan 2, 2006, 3:04pm", "Jan 2, 2006, 3pm",
-	} {
-		t, err := time.ParseInLocation(layout, s, loc)
-		if err != nil {
-			continue
-		}
-		if t.Year() != 0 {
-			return t, true
-		}
-		var past time.Time
-		for y := ref.Year() - 1; y <= ref.Year()+1; y++ {
-			d := time.Date(y, t.Month(), t.Day(), t.Hour(), t.Minute(), 0, 0, loc)
-			if !d.Before(ref.Add(-24*time.Hour)) && !d.After(latest) {
-				return d, true
-			}
-			if d.Before(ref) {
-				past = d
-			}
-		}
-		if !past.IsZero() {
-			return past, true
-		}
-		return time.Time{}, false
-	}
-	for _, layout := range []string{"3:04pm", "3pm"} {
-		c, err := time.ParseInLocation(layout, s, loc)
-		if err != nil {
-			continue
-		}
-		for d := 0; d <= 2; d++ {
-			t := time.Date(ref.Year(), ref.Month(), ref.Day()+d, c.Hour(), c.Minute(), 0, 0, loc)
-			if t.Hour() != c.Hour() || t.Minute() != c.Minute() {
-				continue
-			}
-			if !t.Before(ref) {
-				if !t.After(latest) {
-					return t, true
-				}
-				break
-			}
-		}
-		for d := 0; d >= -2; d-- {
-			t := time.Date(ref.Year(), ref.Month(), ref.Day()+d, c.Hour(), c.Minute(), 0, 0, loc)
-			if t.Hour() == c.Hour() && t.Minute() == c.Minute() && t.Before(ref) {
-				return t, true
-			}
-		}
-		return time.Time{}, false
-	}
-	return time.Time{}, false
-}
-
-// dedupeClaudeUsage reconciles CLI readings (`claude-cli:*`) with status-line drops (`claude:*`) and live stream
-// readings (`claude-stream:*`, #12855) that describe the same Claude account on this machine. A fresh status-line file
-// wins over a CLI probe; once it ages past claudeUsageStatusFresh, a newer CLI reading takes over. A drop that names its
-// account (persona_account) hands that name to the reading that takes its place, so the account keeps one named row;
-// it gives way only to a reading that stays, so when a fresh drop or one at least as new as the reading replaces that
-// reading, the named drop keeps its place and its name, whatever the drops' file names (the manager then joins it with
-// the newer drop only on a reset second they share exactly). A reading that matches the drops of two
-// named accounts takes neither's place nor name, as the manager keeps such a reading apart
-// (docs/server/usage-windows.md "Account details"). When a CLI reading
-// and a stream reading describe the same account (even when reset timestamps differ by a few seconds), they are merged
-// in the snapshot view so the newer sample's windows win while preserving plan metadata and live per-model windows.
-func dedupeClaudeUsage(accounts map[string]proto.UsageNodeAccount, now time.Time) {
-	var statusKeys, streamKeys, cliKeys []string
-	for k := range accounts {
-		switch {
-		case isClaudeStatusKey(k):
-			statusKeys = append(statusKeys, k)
-		case isClaudeStreamKey(k):
-			streamKeys = append(streamKeys, k)
-		case strings.HasPrefix(k, claudeUsagePrefix):
-			cliKeys = append(cliKeys, k)
-		}
-	}
-	if len(cliKeys) == 0 || (len(statusKeys) == 0 && len(streamKeys) == 0) {
-		return
-	}
-	slices.Sort(statusKeys)
-	slices.Sort(streamKeys)
-	slices.Sort(cliKeys)
-	for _, ck := range cliKeys {
-		cliAcct, ok := accounts[ck]
-		if !ok {
-			continue
-		}
-		seats := namedDropsOf(accounts, statusKeys, cliAcct.UsageAccount)
-		var outlived []string // named drops the reading replaces once no drop has replaced the reading
-		kept := true
-		for _, sk := range statusKeys {
-			stAcct, ok := accounts[sk]
-			if !ok {
-				continue
-			}
-			if !sameClaudeAccount(stAcct.UsageAccount, cliAcct.UsageAccount) {
-				continue
-			}
-			if now.Sub(stAcct.SampledAt) <= claudeUsageStatusFresh {
-				delete(accounts, ck)
-				kept = false
-				break
-			}
-			named := stAcct.Details != nil && stAcct.Details.Email != ""
-			if named && seats > 1 {
-				continue // two named accounts share these resets: the reading cannot say which one it is
-			}
-			if cliAcct.SampledAt.After(stAcct.SampledAt) {
-				if named {
-					outlived = append(outlived, sk)
-					continue
-				}
-				delete(accounts, sk)
-			} else {
-				delete(accounts, ck)
-				kept = false
-				break
-			}
-		}
-		if kept && len(outlived) > 0 { // the newer reading is this account's: it takes the named drop's place and its name
-			cliAcct.Details = accounts[outlived[len(outlived)-1]].Details
-			accounts[ck] = cliAcct
-			for _, sk := range outlived {
-				delete(accounts, sk)
-			}
-		}
-	}
-	for _, ck := range cliKeys {
-		cliAcct, ok := accounts[ck]
-		if !ok {
-			continue
-		}
-		for _, sk := range streamKeys {
-			streamAcct, ok := accounts[sk]
-			if !ok {
-				continue
-			}
-			if !sameClaudeAccount(streamAcct.UsageAccount, cliAcct.UsageAccount) {
-				continue
-			}
-			if streamAcct.SampledAt.After(cliAcct.SampledAt) {
-				accounts[sk] = mergeClaudeUsageAccount(streamAcct, cliAcct, now)
-				delete(accounts, ck)
-				break
-			}
-			cliAcct = mergeClaudeUsageAccount(cliAcct, streamAcct, now)
-			accounts[ck] = cliAcct
-			delete(accounts, sk)
-		}
-	}
-}
-
-// mergeClaudeUsageAccount combines two readings of the same Claude account, taking primary's sample time and live
-// windows while preserving plan metadata and non-overlapping live windows (such as per-model weekly allowances) from
-// secondary.
-func mergeClaudeUsageAccount(primary, secondary proto.UsageNodeAccount, now time.Time) proto.UsageNodeAccount {
-	merged := primary
-	if merged.Plan == "" && secondary.Plan != "" {
-		merged.Plan = secondary.Plan
-		merged.Name = secondary.Name
-	}
-	if merged.Details == nil { // the name a drop handed on (dedupeClaudeUsage) stays with the account
-		merged.Details = secondary.Details
-	}
-	type slot struct {
-		minutes int
-		model   string
-	}
-	seen := map[slot]bool{}
-	wins := make([]proto.UsageWindow, 0, len(primary.Windows)+len(secondary.Windows))
-	for _, w := range liveWindows(primary.Windows, now) {
-		seen[slot{w.WindowMinutes, strings.ToLower(w.Model)}] = true
-		wins = append(wins, w)
-	}
-	for _, w := range liveWindows(secondary.Windows, now) {
-		k := slot{w.WindowMinutes, strings.ToLower(w.Model)}
-		if seen[k] {
-			continue
-		}
-		seen[k] = true
-		wins = append(wins, w)
-	}
-	sort.SliceStable(wins, func(i, j int) bool {
-		if wins[i].WindowMinutes != wins[j].WindowMinutes {
-			return wins[i].WindowMinutes < wins[j].WindowMinutes
-		}
-		return wins[i].Model < wins[j].Model
-	})
-	merged.Windows = wins
-	return merged
-}
-
-// namedDropsOf counts the accounts (by email, without case) whose status-line drops name them and describe the same
-// account as reading a (sameClaudeAccount).
-func namedDropsOf(accounts map[string]proto.UsageNodeAccount, statusKeys []string, a proto.UsageAccount) int {
-	emails := map[string]bool{}
-	for _, sk := range statusKeys {
-		st, ok := accounts[sk]
-		if ok && st.Details != nil && st.Details.Email != "" && sameClaudeAccount(st.UsageAccount, a) {
-			emails[strings.ToLower(st.Details.Email)] = true
-		}
-	}
-	return len(emails)
-}
-
-// sameClaudeAccount reports whether two Claude readings share at least one plan window whose reset lands within 5s.
-func sameClaudeAccount(a, b proto.UsageAccount) bool {
-	const resetTolerance = 5 * time.Second
-	for _, wa := range a.Windows {
-		if wa.Model != "" || wa.ResetsAt == nil {
-			continue
-		}
-		for _, wb := range b.Windows {
-			if wb.Model != "" || wb.ResetsAt == nil || wa.WindowMinutes != wb.WindowMinutes {
-				continue
-			}
-			diff := wa.ResetsAt.Sub(*wb.ResetsAt)
-			if diff < 0 {
-				diff = -diff
-			}
-			if diff <= resetTolerance {
-				return true
-			}
-		}
-	}
-	return false
+	return usagequota.ParseClaudePrintUsage(data, now)
 }

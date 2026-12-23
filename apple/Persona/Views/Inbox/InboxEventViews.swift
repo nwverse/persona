@@ -1,6 +1,7 @@
 import BeautifulUI
 import MarkdownUI
 import PersonaWire
+import PersonaModuleAPI
 import SwiftUI
 
 // Inbox phase 1 (docs/assistant/inbox.md): what an event adds to the inbox's screens — the row's mark and the detail's
@@ -463,8 +464,12 @@ struct InboxSuggestionCard: View {
                     .font(Theme.Font.labelStrong).foregroundStyle(Theme.ai).lineLimit(1)
                 Spacer(minLength: 0)
                 if let at = s.at {
-                    Text(LarkTime.short(at)).font(Theme.Font.caption).foregroundStyle(.secondary).fixedSize()
+                    Text(WhenText.text(of: at)).font(Theme.Font.caption).foregroundStyle(.secondary).fixedSize()
                 }
+            }
+            if let publisher = s.replyPublisher {
+                Text("Suggested by \(publisher)")
+                    .font(Theme.Font.caption).foregroundStyle(.secondary).lineLimit(1)
             }
             if let notice = model.notice {
                 Label(notice, systemImage: Theme.Icon.info).font(Theme.Font.captionMedium).foregroundStyle(Theme.caution).lineLimit(1)
@@ -804,13 +809,10 @@ struct InboxChainSection: View {
                     InboxBlockTitle(title: String(localized: "Timeline [Inbox Event Views 49991a]"))
                     Spacer(minLength: 0)
                     if count > 3 {
-                        Button(all ? String(localized: "Collapse") : String(localized: "Show all (\(count))")) {
+                        // Show All N / Show Less, N the timeline's whole length (3.10.1 `.all`, #23900).
+                        DisclosureButton(kind: .all(count), open: all, identifier: "inbox.chain.all") {
                             withAnimation(Theme.Motion.layout) { all.toggle() }
                         }
-                        .font(Theme.Font.captionMedium)
-                        .lineLimit(1)
-                        .buttonStyle(.borderless)
-                        .accessibilityIdentifier("inbox.chain.all")
                     }
                 }
                 ForEach(InboxEventText.chainRows(chain, expanded: all)) { e in
@@ -846,7 +848,8 @@ struct InboxChainSection: View {
                 // An entry that goes somewhere and has messages too: they open here with the chevron.
                 if target.navigates && unfolds(e) {
                     Button { toggle(e) } label: {
-                        ThemedIcon(open ? Theme.Icon.collapse : Theme.Icon.expand)
+                        // The entry's › opens where it goes: its fold is the in-place ⌄ / ⌃ (3.10.1).
+                        DisclosureChevron(open: open, style: .besideNavigation)
                             .font(Theme.Font.labelHeavy).foregroundStyle(.secondary)
                             .scaledFrame(width: Theme.Size.tapTarget, alignment: .trailing)
                             .contentShape(.rect)
@@ -885,7 +888,7 @@ struct InboxChainSection: View {
             }
             switch target {
             case .inline:
-                ThemedIcon(open ? Theme.Icon.collapse : Theme.Icon.expand).font(Theme.Font.labelHeavy).foregroundStyle(.tertiary)
+                DisclosureChevron(open: open).font(Theme.Font.labelHeavy).foregroundStyle(Theme.accent)
             case .nothing:
                 EmptyView()
             default:
@@ -1115,10 +1118,10 @@ struct InboxSourcePage: View {
     @Environment(AppModel.self) private var model
     @State private var slot: InboxItemSlotModel
 
-    init(route: InboxSourceRoute, accounts: [MailAccount]) {
+    init(route: InboxSourceRoute, accounts: [MailAccount], app: AppModel) {
         self.route = route
         self.accounts = accounts
-        _slot = State(initialValue: InboxItemSlotModel(item: route.item))
+        _slot = State(initialValue: InboxItemSlotModel(item: route.item, app: app))
     }
 
     private var item: InboxItem { route.item }
@@ -1129,6 +1132,7 @@ struct InboxSourcePage: View {
             switch selection {
             case .chat(let conversation):
                 LarkChatView(conversation: conversation, manager: model.linkManager(item.manager))
+                    .environment(\.inboxQuotePlacement, SecondaryLayout<InboxDetailPlacement>(model.hub).choice(.replyQuote))
             case .slot(let plain):
                 InboxItemSlotContent(item: item, slot: slot) { content(plain) }
             }
@@ -1175,14 +1179,19 @@ struct InboxEventPage: View {
     var item: InboxItem
     var accounts: [MailAccount]
     var draft: () -> Void
+    var showsSource: Bool
+    var showsHandOff: Bool
     @State private var suggestion: InboxSuggestionModel
     @State private var editing = false
     @State private var line: InboxTree?
 
-    init(item: InboxItem, accounts: [MailAccount], draft: @escaping () -> Void) {
+    init(item: InboxItem, accounts: [MailAccount], draft: @escaping () -> Void,
+         showsSource: Bool = true, showsHandOff: Bool = true) {
         self.item = item
         self.accounts = accounts
         self.draft = draft
+        self.showsSource = showsSource
+        self.showsHandOff = showsHandOff
         _suggestion = State(initialValue: InboxSuggestionModel.live(item.id, manager: item.manager))
     }
 
@@ -1191,6 +1200,16 @@ struct InboxEventPage: View {
             VStack(alignment: .leading, spacing: Theme.Space.l) {
                 header
                 InboxEventBlocks(item: item, model: suggestion, showsSummary: true, showsConversation: true, edit: { editing = true })
+                if item.doc == nil, item.connector == nil, item.moment == nil, item.larkConversation == nil,
+                   let mail = item.mailSummary {
+                    VStack(alignment: .leading, spacing: Theme.Space.s) {
+                        InboxBlockTitle(title: String(localized: "Original Email"))
+                        MailReaderView(item: item, summary: mail, accounts: accounts, embedded: true)
+                            .card(padding: Theme.Space.l)
+                    }
+                    .accessibilityElement(children: .contain)
+                    .accessibilityIdentifier("inbox.mail.inline")
+                }
                 InboxLineSection(tree: line)
             }
             .padding(.horizontal, Theme.Space.page)
@@ -1202,7 +1221,8 @@ struct InboxEventPage: View {
         .textLookupSurface("inbox") // its words look up on a tap (#10977)
         .safeAreaInset(edge: .bottom, spacing: 0) {
             InboxHandOffBar(item: item, draft: canDraft ? draft : nil,
-                            draftTitle: item.agentDraft == nil ? nil : String(localized: "View Draft"))
+                            draftTitle: item.agentDraft == nil ? nil : String(localized: "View Draft"),
+                            showsHandOff: showsHandOff)
         }
         .themedPage()
         .inboxLine(item, tree: $line)
@@ -1229,11 +1249,13 @@ struct InboxEventPage: View {
                 Chip(text: threadChip.text, look: threadChip.look, compact: true)
             }
             Spacer(minLength: 0)
-            NavigationLink(value: InboxSourceRoute(item: item, position: nil, uid: nil)) {
-                Label("View original", systemImage: Theme.Icon.openDocument).font(Theme.Font.captionMedium).lineLimit(1).fixedSize()
+            if showsSource {
+                NavigationLink(value: InboxSourceRoute(item: item, position: nil, uid: nil)) {
+                    Label("View original", systemImage: Theme.Icon.openDocument).font(Theme.Font.captionMedium).lineLimit(1).fixedSize()
+                }
+                .buttonStyle(.borderless)
+                .accessibilityIdentifier("inbox.viewSource")
             }
-            .buttonStyle(.borderless)
-            .accessibilityIdentifier("inbox.viewSource")
         }
     }
 

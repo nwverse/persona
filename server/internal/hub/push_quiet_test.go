@@ -1,3 +1,5 @@
+//go:build !hub_shard || hub_push
+
 package hub
 
 import (
@@ -6,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -193,7 +196,7 @@ func TestPushGradingGatesWebSocketAndWebPush(t *testing.T) {
 		{assistantwire.LevelP2, interceptReasonP2},
 	} {
 		out, err := h.deliverNotify(notifyRequest{Title: "Held " + tc.level, Body: "b", Level: levelActive, PushLevel: tc.level}, "box", "", "manager-a")
-		if err != nil || out["sent"] != false || out["held"] != true || out["reason"] != tc.reason {
+		if err != nil || out.Sent || !out.Held || out.Reason != tc.reason {
 			t.Fatalf("deliverNotify %s = %+v, %v", tc.level, out, err)
 		}
 		if msg, ok := readWS(); ok {
@@ -202,7 +205,7 @@ func TestPushGradingGatesWebSocketAndWebPush(t *testing.T) {
 		f.none(t)
 	}
 	p0Out, err := h.deliverNotify(notifyRequest{Title: "Urgent", Body: "act now", ID: "k1", Level: levelActive, PushLevel: assistantwire.LevelP0}, "box", "", "manager-a")
-	if err != nil || p0Out["sent"] != true {
+	if err != nil || !p0Out.Sent {
 		t.Fatalf("deliverNotify P0 = %+v, %v", p0Out, err)
 	}
 	if msg, ok := readWS(); !ok || msg["type"] != "notify" || msg["title"] != "Urgent" {
@@ -214,7 +217,7 @@ func TestPushGradingGatesWebSocketAndWebPush(t *testing.T) {
 
 	// 12h dedup: repeated P1 under same relatedKey skips WS + Web Push.
 	dupOut, err := h.deliverNotify(notifyRequest{Title: "Urgent repeat", Body: "later", ID: "k1", Level: levelActive, PushLevel: assistantwire.LevelP1}, "box", "", "manager-a")
-	if err != nil || dupOut["sent"] != false || dupOut["held"] != true || dupOut["reason"] != interceptReasonDedup {
+	if err != nil || dupOut.Sent || !dupOut.Held || dupOut.Reason != interceptReasonDedup {
 		t.Fatalf("dedup deliverNotify = %+v, %v", dupOut, err)
 	}
 	if msg, ok := readWS(); ok {
@@ -306,5 +309,68 @@ func TestPushGradingHelloAndLiveBroadcast(t *testing.T) {
 	}
 	if err := json.Unmarshal(<-c.out, &msg); err != nil || msg["type"] != "push_grading" || msg["enabled"] != true {
 		t.Fatalf("broadcast = %+v, err=%v", msg, err)
+	}
+}
+
+// What reaches APNs: the manager's push level picks the card's interruption level, and quiet hours still hush every
+// one of them to passive without a sound (the existing downgrade is kept).
+func TestCardPushInterruptionOnAPNs(t *testing.T) {
+	h, f := testLive(t)
+	disablePushGradingForTest(t, h.push)
+	day := time.Date(2026, 11, 6, 14, 0, 0, 0, time.UTC)
+	var clock atomic.Int64
+	clock.Store(day.UnixNano())
+	h.push.now = func() time.Time { return time.Unix(0, clock.Load()).UTC() }
+	if err := h.push.setPrefs("phone", NotifyPrefs{Input: true, Done: DoneOff,
+		Quiet: QuietHours{Enabled: true, Start: "23:00", End: "07:00", TZ: "UTC"}}); err != nil {
+		t.Fatal(err)
+	}
+	send := []struct {
+		ix    proto.Interaction
+		level string
+		want  string
+	}{
+		{proto.Interaction{ID: "ix_perm", MachineID: "m", SessionID: "s", Kind: proto.IxPermission, Summary: "run rm"}, "", interruptionTimeSensitive},
+		{proto.Interaction{ID: "ix_q", MachineID: "m", SessionID: "s", Kind: proto.IxQuestion, Summary: "pick one"}, "", interruptionActive},
+		{proto.Interaction{ID: "ix_plan", MachineID: "m", SessionID: "s", Kind: proto.IxPlan, Summary: "plan"}, assistantwire.LevelP0, interruptionActive},
+		{proto.Interaction{ID: "ix_esc", MachineID: "m", SessionID: "s", Kind: proto.IxPermission, Summary: "escalated"}, assistantwire.LevelP1, interruptionActive},
+		{proto.Interaction{ID: "ix_bg", MachineID: "m", SessionID: "s", Kind: proto.IxQuestion, Summary: "fyi"}, assistantwire.LevelP2, interruptionPassive},
+	}
+	for i, s := range send {
+		h.notifyInteractionAt(assistantwire.AssistantID, s.ix, "box", false, s.level, "")
+		a := apsOf(t, f.calls(t, i+1)[i])
+		if a["interruption-level"] != s.want || a["sound"] != "default" {
+			t.Fatalf("%s by day: %v, want %s", s.ix.ID, a, s.want)
+		}
+	}
+	// Inside the window even a blocking approval arrives passive and silent.
+	clock.Store(day.Add(12 * time.Hour).UnixNano())
+	h.notifyInteraction(assistantwire.AssistantID, proto.Interaction{ID: "ix_night", MachineID: "m", SessionID: "s", Kind: proto.IxPermission, Summary: "run rm"}, "box", false)
+	if a := apsOf(t, f.calls(t, len(send)+1)[len(send)]); a["interruption-level"] != interruptionPassive || a["sound"] != nil {
+		t.Fatalf("a permission inside quiet hours: %v", a)
+	}
+}
+
+// An assistant push the manager marked P2 itself (an informational summary) is passive; one whose level the hub
+// derived, or a P0 / P1 one, names no level and stays active as before.
+func TestSummaryPushInterruption(t *testing.T) {
+	h, f := gradingHub(t)
+	disablePushGradingForTest(t, h.push)
+	send := []struct {
+		level string
+		want  any
+	}{
+		{assistantwire.LevelP2, interruptionPassive},
+		{"", nil},
+		{assistantwire.LevelP1, nil},
+		{assistantwire.LevelP0, nil},
+	}
+	for i, s := range send {
+		if err := h.deliverPush(gradingNotification(s.level, "key-"+s.level, "summary "+s.level)); err != nil {
+			t.Fatal(err)
+		}
+		if a := apsOf(t, f.calls(t, i+1)[i]); a["interruption-level"] != s.want || a["sound"] != "default" {
+			t.Fatalf("an assistant push at %q: %v, want %v", s.level, a, s.want)
+		}
 	}
 }

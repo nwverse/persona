@@ -62,13 +62,21 @@ func (m Module) Register(h modapi.Host) error {
 		orchestration = todos.WorkspaceOrchestration()
 		governance = todos.WorkspaceGovernance()
 	}
-	if err := addWorkspaceRoutes(h, config, configRoutes(config)); err != nil {
+	if err := addWorkspaceRoutes(h, config, config, configRoutes(config)); err != nil {
 		return err
 	}
-	if err := addWorkspaceRoutes(h, orchestration, orchestrationRoutes(orchestration)); err != nil {
+	if err := addWorkspaceRoutes(h, config, orchestration, orchestrationRoutes(orchestration)); err != nil {
 		return err
 	}
-	if err := addWorkspaceRoutes(h, governance, governanceRoutes(governance)); err != nil {
+	if err := addWorkspaceRoutes(h, config, governance, governanceRoutes(governance)); err != nil {
+		return err
+	}
+	okr := newOKRStore(h.Records())
+	okr.directionsRequired = true
+	if config != nil {
+		okr.directions = config
+	}
+	if err := addWorkspaceRoutes(h, config, okr, okrRoutes(okr)); err != nil {
 		return err
 	}
 	var tools []modapi.MCPTool
@@ -81,6 +89,7 @@ func (m Module) Register(h modapi.Host) error {
 	if governance != nil {
 		tools = append(tools, governanceTools(governance, h.Prompts())...)
 	}
+	tools = append(tools, okrTools(okr, h.Prompts())...)
 	for _, tool := range tools {
 		if err := h.AddMCPTool(tool); err != nil {
 			return err
@@ -89,7 +98,11 @@ func (m Module) Register(h modapi.Host) error {
 	if err := h.AddSetting(ownerWordsTriageSetting(h.Prompts())); err != nil {
 		return err
 	}
-	// The module owns the loop. Each round reads the current opt-in (docs/assistant/owner-utterances.md "Triage").
+	if err := h.AddSetting(ownerWordsTriageEverySetting(h.Prompts())); err != nil {
+		return err
+	}
+	// The module owns the loop. Each check reads the current opt-in and interval (docs/assistant/owner-utterances.md
+	// "Triage").
 	words := h.OwnerUtterances()
 	if words != nil {
 		if err := h.AddBackgroundJob(ownerWordsTriageJob, words.RunOwnerUtteranceTriage); err != nil {

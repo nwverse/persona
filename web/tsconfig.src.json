@@ -15,13 +15,16 @@
   "include": [
     "src",
     "public-share",
+    "public-review",
     "vite.config.ts",
     "vite.public.config.ts",
+    "vite.review.config.ts",
     "compat-bootstrap.ts",
     "core-only.ts",
     "hold-lazy-imports.ts",
     "i18n-catalogs.ts",
     "page-tokens.ts",
+    "source-offsets.ts",
     "test-scheduling.ts",
     "third-party-licenses.ts",
     "scripts/browser-extension-zip.ts"

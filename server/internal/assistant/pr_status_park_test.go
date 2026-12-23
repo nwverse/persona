@@ -10,41 +10,59 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
-func TestParkWaitsOnRecordedSource(t *testing.T) {
-	const source = "https://github.com/example/app/pull/12"
-	for _, tc := range []struct {
-		name, kind, waiting, url string
-		ready, want              bool
-	}{
-		{"recorded source", "merge_review", parkSomeoneElse, source, true, true},
-		{"canonical object", "merge_review", parkSomeoneElse, "https://GitHub.com/Example/App/pull/12/?tab=checks#discussion", true, true},
-		{"different repository", "merge_review", parkSomeoneElse, "https://github.com/example/other/pull/12", true, false},
-		{"different number", "merge_review", parkSomeoneElse, "https://github.com/example/app/pull/120", true, false},
-		{"different provider", "merge_review", parkSomeoneElse, "https://git.example.org/example/app/-/merge_requests/12", true, false},
-		{"missing source", "merge_review", parkSomeoneElse, "", true, false},
-		{"path is not the object", "merge_review", parkSomeoneElse, source + "/files", true, false},
-		{"source embedded in another URL", "merge_review", parkSomeoneElse, "https://example.org/redirect/" + source, true, false},
-		{"not ready", "merge_review", parkSomeoneElse, source, false, false},
-		{"person reply", "person_reply", parkSomeoneElse, "", false, false},
-		{"external event", "external_event", parkExternalEvent, source, false, false},
-		{"date", "date", parkDate, "", false, false},
-		{"inconsistent kind", "merge_review", parkExternalEvent, source, true, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			r := &TaskReview{
-				WaitingOn: tc.waiting, Reason: "PR #12: " + source,
-				Evidence: &ParkEvidence{Kind: tc.kind, URL: tc.url, Ready: tc.ready},
-			}
-			if got := parkWaitsOnPR(r, source); got != tc.want {
-				t.Fatalf("recorded source match = %v, want %v", got, tc.want)
-			}
-		})
+func TestMaintenanceCompactionKeepsExternalPRPark(t *testing.T) {
+	s, f, task := newSupervisedService(t)
+	holdDigest(s)
+	ctx := t.Context()
+	args := externalPRParkArgs(externalPRSource)
+	args["evidence"].(map[string]any)["pr_event"] = "terminal_or_review"
+	if _, err := reviewErr(s, task.ID, args); err != nil {
+		t.Fatal(err)
 	}
-	if !parkWaitsOnPR(&TaskReview{WaitingOn: parkSomeoneElse, Reason: "Waiting for PR #12"}, source) {
-		t.Fatal("a legacy park lost its reason-based compatibility")
+	if _, err := s.updateTaskRuntime(ctx, task.ID, func(_ Todo, stage *todoStage) (bool, error) {
+		stage.Phase = assistantwire.TaskPhaseWaiting
+		stage.WaitState = &assistantwire.TaskWaitState{WaitingOn: assistantwire.WaitExternal, Target: assistantwire.TaskWaitTarget{Kind: assistantwire.WaitTargetPR, Ref: externalPRSource}}
+		return true, nil
+	}); err != nil {
+		t.Fatal(err)
 	}
+	row := turnRow(proto.StatusDone, 1, "")
+	row.Agent = "agy"
+	nodeListed(s, f, row)
+	work := workMark(s, task.ID)
+	started := time.Now().UTC()
+	row.Status, row.State = proto.StatusWorking, proto.StateWorking
+	row.Compaction = &proto.Compaction{State: proto.CompactionRunning, StartedAt: started}
+	nodeListed(s, f, row)
+	drain := make(chan struct{})
+	s.inOrder(func() { close(drain) })
+	<-drain
+	if !workMark(s, task.ID).Equal(work) || todoNow(s, task.ID).Supervision.parking() == nil {
+		t.Fatal("compaction started task work or cleared the park")
+	}
+	finished := started.Add(time.Second)
+	row = turnRow(proto.StatusDone, 2, "")
+	row.Agent, row.UpdatedAt = "agy", finished
+	row.Compaction = &proto.Compaction{State: proto.CompactionDone, StartedAt: started, FinishedAt: &finished}
+	f.setItems(proto.Item{ID: "compact-end", Kind: "turn_duration", TS: finished})
+	nodeListed(s, f, row)
+	sweeps(t, s, task.ID, 1)
+	stillTurns(t, "maintenance compaction", turnCounts{}, s, task.ID, f)
+	if got := todoNow(s, task.ID); got.Supervision.parking() == nil || got.WaitState == nil || slices.Contains(pendingKinds(s, task.ID), sigIdle) || pendingReviewSignal(s, task.ID) {
+		t.Fatal("compaction completion changed the park or queued a task signal")
+	}
+	s.deploy.forge = &statusForge{status: TodoPRStatus{State: "merged"}}
+	s.sweepPRStatuses(ctx, finished)
+	if got := todoNow(s, task.ID); got.Supervision.State != reviewPending || !pendingReviewSignal(s, task.ID) {
+		t.Fatalf("merge did not wake the parked task: %s", got.Supervision.State)
+	}
+	row.Status, row.State = proto.StatusWorking, proto.StateWorking
+	row.UpdatedAt = finished.Add(time.Second)
+	nodeListed(s, f, row)
+	startTaken(t, s, task.ID, work)
 }
 
 func TestPRStatusRecordedWaitUsesEvidence(t *testing.T) {
@@ -93,23 +111,22 @@ func TestPRStatusRecordedWaitUsesEvidence(t *testing.T) {
 type parkedResponseForge struct {
 	fakeForge
 	beforeResponse func()
+	state          string
 }
 
 func (f *parkedResponseForge) PRStatus(context.Context, string, int) (TodoPRStatus, error) {
-	if f.beforeResponse != nil {
-		f.beforeResponse()
-		f.beforeResponse = nil
+	if park := f.beforeResponse; park != nil {
+		f.beforeResponse, f.state = nil, "open" // park's own admission check still sees the PR open
+		park()
+		f.state = "merged" // the in-flight response and every later sweep see it merged
 	}
-	return TodoPRStatus{State: "merged"}, nil
+	return TodoPRStatus{State: f.state}, nil
 }
 
 func TestPRStatusRecordedWaitRejectsInFlightReplacement(t *testing.T) {
 	const source = "https://github.com/example/app/pull/12"
-	for _, repark := range []bool{false, true} {
-		name := "first park while request is in flight"
-		if repark {
-			name = "same source parked again while request is in flight"
-		}
+	for i, name := range []string{"first park while request is in flight", "same source parked again while request is in flight"} {
+		repark := i == 1
 		t.Run(name, func(t *testing.T) {
 			s, _, task := newSupervisedService(t)
 			holdDigest(s)
@@ -124,8 +141,7 @@ func TestPRStatusRecordedWaitRejectsInFlightReplacement(t *testing.T) {
 			if repark {
 				park()
 			}
-			f := &parkedResponseForge{beforeResponse: park}
-			s.deploy.forge = f
+			s.deploy.forge = &parkedResponseForge{beforeResponse: park}
 			now := time.Now()
 			s.sweepPRStatuses(ctx, now)
 			got := todoNow(s, task.ID)
@@ -253,7 +269,7 @@ func TestPRStatusRecordedSourceDoesNotDisplaceOtherPolledPRs(t *testing.T) {
 
 func TestPRStatusRecordedWaitRecoversAfterLedgerFailure(t *testing.T) {
 	database := &ledgerDown{DB: taskRecoveryDatabase(t)}
-	s, _, task := newSupervisedServiceOn(t, database)
+	s, _, task := newSupervisedServiceOn(t, overrideDB(database.DB, database))
 	holdDigest(s)
 	ctx := context.Background()
 	const source = "https://github.com/example/app/pull/12"
@@ -274,7 +290,7 @@ func TestPRStatusRecordedWaitRecoversAfterLedgerFailure(t *testing.T) {
 		t.Fatalf("failed ledger write lost the saved observation or published a wake: %+v", before)
 	}
 	database.down.Store(false)
-	again, _ := restartedOn(t, database)
+	again, _ := restartedOn(t, overrideDB(database.DB, database))
 	quietDigest(again) // the recovered review hands work back and goes at once (#22427): keep it pending to read it
 	if err := again.ensureTodosLoaded(ctx); err != nil {
 		t.Fatal(err)
@@ -292,7 +308,7 @@ func TestPRStatusRecordedWaitRecoversAfterLedgerFailure(t *testing.T) {
 	if !slices.Equal(pendingKinds(again, task.ID), []string{sigReview}) {
 		t.Fatalf("a repeated terminal observation queued another logical wake: %v", pendingKinds(again, task.ID))
 	}
-	rows, err := database.ListTodoSupervision(ctx)
+	rows, err := database.DB.ListTodoSupervision(ctx)
 	if err != nil || len(rows) != 1 || rows[0].State != reviewPending {
 		t.Fatalf("recovered review was not persisted: %+v, %v", rows, err)
 	}
@@ -353,7 +369,7 @@ func TestRuntimeProviderWaitSkipsHistoricalReference(t *testing.T) {
 			WaitingOn: assistantwire.WaitExternal, Target: assistantwire.TaskWaitTarget{Kind: assistantwire.WaitTargetPR, Ref: reference},
 		},
 	}
-	stage.refreshRuntimeFromProviders(now, "checks pending", assistantwire.CompletionModeLanded, false, map[string]bool{reference: true})
+	stage.refreshRuntimeFromProviders(now, runtimeInputs{gate: func() string { return deliveryGateMerged }, excluded: map[string]bool{reference: true}}, source)
 	if stage.Phase != assistantwire.TaskPhaseReviewing || stage.WaitState != nil || stage.Delivery.State != deliveryMerged {
 		t.Fatalf("a reference was treated as pending delivery: phase=%s wait=%+v delivery=%+v", stage.Phase, stage.WaitState, stage.Delivery)
 	}

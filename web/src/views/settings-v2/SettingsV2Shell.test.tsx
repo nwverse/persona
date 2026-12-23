@@ -23,16 +23,22 @@ vi.hoisted(() => {
   })) as typeof window.matchMedia;
 });
 
-import { registerModule, resetModulesForTest } from "../../core/module-host";
-import { MODULE_SWITCH_KEY } from "../../core/module-switch";
-import { initI18n } from "../../i18n";
+import { resetModulesForTest } from "../../core/module-host";
+import { forgetModuleSwitches, MODULE_SWITCH_KEY } from "../../core/module-switch";
+import { initI18n, setLanguagePreference } from "../../i18n";
+import { setAssistantTokenSpeedShown } from "../../lib/assistant-token-speed";
 import { loadPages } from "../../lib/lazy-page";
-import { clearBinding, getConfigured, isShortcutsHeld, resetAllBindings } from "../../lib/shortcuts";
+import { chooseManager, resetManagerChoice, setRosterDefault } from "../../lib/manager-choice";
+import { getConfigured, isShortcutsHeld } from "../../lib/shortcuts";
+import { clearBinding, resetAllBindings } from "../../lib/shortcuts-edit";
 import { readSettingsFocusMode, writeSettingsFocusMode } from "../../lib/settings/focus-mode";
 import { readSettingsScrollMode, writeSettingsScrollMode } from "../../lib/settings/scroll-mode";
-import { SURFACE_STYLE_KEY, TEXT_SIZE_KEY } from "../../ui/look";
+import { keepStartPage } from "../../lib/start-page";
+import { setAccentChoice, setSurfaceStyle, setTextSize, setUiPreset, SURFACE_STYLE_KEY, TEXT_SIZE_KEY } from "../../ui/look";
+import { setTheme } from "../theme";
+import { SEARCH_INDEX } from "../settings/search";
 import { categoryHint, categoryLabel, detectModifiedCategories, groupLabel, searchV2Settings, V2_CATEGORIES, V2_GROUPS } from "./registry";
-import { SettingsV2Shell } from "./SettingsV2Shell";
+import { SETTINGS_V2_TOC_RAIL_MIN_WIDTH, SettingsV2Shell } from "./SettingsV2Shell";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -83,6 +89,7 @@ beforeEach(async () => {
   mediaState.phone = false;
   mediaState.reduced = false;
   localStorage.clear();
+  forgetModuleSwitches();
   writeSettingsScrollMode(false);
   writeSettingsFocusMode(false);
   await initI18n("en");
@@ -101,8 +108,10 @@ afterEach(async () => {
   act(() => root.unmount());
   appShell.remove();
   resetModulesForTest();
+  resetManagerChoice();
   resetAllBindings();
   localStorage.clear();
+  forgetModuleSwitches();
   writeSettingsScrollMode(false);
   writeSettingsFocusMode(false);
   history.replaceState(null, "", "/settings");
@@ -112,10 +121,11 @@ afterEach(async () => {
 });
 
 describe("Settings v2 information architecture", () => {
-  it.each(["en", "zh-Hans", "ja"])("keeps 4 balanced groups x 18 concise categories with zero compound labels or collisions in %s", async (lang) => {
+  it.each(["en", "zh-Hans", "ja"])("keeps 19 categories in four groups with zero compound labels or collisions in %s", async (lang) => {
     await initI18n(lang);
     expect(V2_GROUPS).toHaveLength(4);
-    expect(V2_CATEGORIES).toHaveLength(18);
+    expect(V2_CATEGORIES).toHaveLength(19);
+    expect(V2_CATEGORIES.filter(({ group }) => group === "system").map(({ id }) => id)).toEqual(["devices", "hub", "labs"]);
 
     const groupNames = new Set(V2_GROUPS.map((g) => groupLabel(g)));
     expect(groupNames.size).toBe(4);
@@ -124,7 +134,10 @@ describe("Settings v2 information architecture", () => {
     for (const cat of V2_CATEGORIES) {
       const label = categoryLabel(cat);
       const hint = categoryHint(cat);
-      expect(label).not.toMatch(/[&与]/);
+      // Issue #28440: Capabilities › Skills was explicitly consolidated into "Skills & Tools" / "技能与工具".
+      if (cat.id !== "skills") {
+        expect(label).not.toMatch(/[&与]/);
+      }
       expect(hint.length).toBeGreaterThan(0);
       expect(hint).not.toBe(label);
       expect(groupNames.has(label), `collision with group name: ${label}`).toBe(false);
@@ -159,7 +172,7 @@ describe("Settings v2 shell behavior", () => {
     expect(appShell.hasAttribute("data-settings-focused")).toBe(false);
     expect(host.querySelectorAll("[data-settings-nav-group]")).toHaveLength(4);
     const navTabs = [...host.querySelectorAll<HTMLButtonElement>("[data-settings-v2-tab]")];
-    expect(navTabs).toHaveLength(18);
+    expect(navTabs).toHaveLength(19);
     // Sidebar items expose each category's concise mental-model summary on hover (categoryHint, never repeating label).
     for (const cat of V2_CATEGORIES) {
       const tab = host.querySelector<HTMLButtonElement>(`[data-settings-v2-tab="${cat.id}"]`)!;
@@ -254,9 +267,23 @@ describe("Settings v2 shell behavior", () => {
     expect(sidebarHead!.querySelector("[data-settings-back-home]")?.textContent).toContain(expectedBack);
   });
 
-  it("shows right-rail TOC on 2-3 group pages (Shortcuts) at non-fullscreen desktop width (840px)", async () => {
-    installMockObservers(840);
+  it("shows right-rail TOC on 2-3 group pages (Shortcuts) at >= 840px and hides it below 840px to prevent clipping", async () => {
+    installMockObservers(SETTINGS_V2_TOC_RAIL_MIN_WIDTH - 1);
     history.replaceState(null, "", "/settings?tab=shortcuts");
+    await act(async () => {
+      root.render(
+        <Suspense fallback={null}>
+          <SettingsV2Shell onToggleSidebar={() => {}} />
+        </Suspense>,
+      );
+    });
+    await flush();
+    expect(host.querySelector('[data-settings-toc="rail"]')).toBeNull();
+
+    act(() => root.unmount());
+    root = createRoot(host);
+
+    installMockObservers(SETTINGS_V2_TOC_RAIL_MIN_WIDTH);
     await act(async () => {
       root.render(
         <Suspense fallback={null}>
@@ -269,8 +296,21 @@ describe("Settings v2 shell behavior", () => {
     expect(appShell.hasAttribute("data-settings-focused")).toBe(false);
     const rail = host.querySelector('[data-settings-toc="rail"]');
     expect(rail).not.toBeNull();
+    const main = host.querySelector("[data-settings-toc-main]")!;
+    expect(main.className).toContain("flex-1");
+    expect(main.className).not.toContain("w-full");
     const tocItems = [...rail!.querySelectorAll("button")].map((b) => b.textContent);
     expect(tocItems.length).toBeGreaterThanOrEqual(2);
+
+    const globalRow = host.querySelector<HTMLElement>('[data-settings-row="shortcut-jump"]')!;
+    const globalGroup = globalRow.closest<HTMLElement>("[data-settings-advanced]")!;
+    expect(globalGroup.querySelector('[data-group-title] button[aria-expanded]')?.getAttribute("aria-expanded")).toBe("false");
+    const globalTitle = globalGroup.querySelector("[data-group-title]")!.textContent;
+    const globalTocItem = [...rail!.querySelectorAll<HTMLButtonElement>("button")].find((button) => button.textContent === globalTitle)!;
+    await act(async () => globalTocItem.click());
+    await flush();
+    expect(globalGroup.querySelector('[data-group-title] button[aria-expanded]')?.getAttribute("aria-expanded")).toBe("true");
+    expect(globalRow.closest("[inert]")).toBeNull();
   });
 
   it("renders polished Appearance controls, auto-registers SSOT right-rail TOC, and supports ?safe_ui=1", async () => {
@@ -338,7 +378,146 @@ describe("Settings v2 shell behavior", () => {
     expect(filterBtn.getAttribute("aria-pressed")).toBe("true");
     const filteredTabs = [...host.querySelectorAll<HTMLElement>("[data-settings-v2-tab]")].map((el) => el.dataset.settingsV2Tab);
     expect(filteredTabs).toContain("appearance");
-    expect(filteredTabs.length).toBeLessThan(18);
+    expect(filteredTabs.length).toBeLessThan(19);
+  });
+
+  it("reveals the matching folded scope and terminal reference from Settings search", async () => {
+    history.replaceState(null, "", "/settings?tab=shortcuts");
+    await act(async () => {
+      root.render(
+        <Suspense fallback={null}>
+          <SettingsV2Shell onToggleSidebar={() => {}} />
+        </Suspense>,
+      );
+    });
+    await flush();
+
+    const searchLabel = (anchor: string) => SEARCH_INDEX.find((item) => item.tab === "shortcuts" && item.anchor === anchor)!.group;
+    const searchFor = async (query: string) => {
+      const input = host.querySelector<HTMLInputElement>("[data-settings-search-input]")!;
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, query);
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      await flush();
+      const result = [...host.querySelectorAll<HTMLButtonElement>(".sv2-search-result")]
+        .find((button) => button.textContent === `Shortcuts›${query}`);
+      expect(result).not.toBeUndefined();
+      await act(async () => result!.click());
+      await flush();
+    };
+
+    await searchFor(searchLabel("shortcut-help"));
+    expect(location.hash).toBe("#shortcut-help");
+    const helpRow = host.querySelector<HTMLElement>('[data-settings-row="shortcut-help"]')!;
+    const globalGroup = helpRow.closest<HTMLElement>("[data-settings-advanced]")!;
+    expect(globalGroup.querySelector('[data-group-title] button[aria-expanded]')?.getAttribute("aria-expanded")).toBe("true");
+    expect(helpRow.closest("[inert]")).toBeNull();
+
+    await searchFor(searchLabel("shortcuts-terminal"));
+    expect(location.hash).toBe("#shortcuts-terminal");
+    const terminalRow = host.querySelector<HTMLElement>('[data-settings-row="shortcut-terminal-find"]')!;
+    const terminalGroup = host.querySelector<HTMLElement>('[data-settings-group="shortcuts-terminal"]')!;
+    expect(terminalGroup.querySelector('[data-group-title] button[aria-expanded]')?.getAttribute("aria-expanded")).toBe("true");
+    expect(terminalRow.closest("[inert]")).toBeNull();
+  });
+
+  it("reopens a manually folded group when the same anchored search result is picked again", async () => {
+    history.replaceState(null, "", "/settings?tab=appearance");
+    await act(async () => {
+      root.render(
+        <Suspense fallback={null}>
+          <SettingsV2Shell onToggleSidebar={() => {}} />
+        </Suspense>,
+      );
+    });
+    await flush();
+
+    const item = searchV2Settings("Continuous scroll view").items.find(
+      (result) => result.category === "appearance" && result.anchor === "scroll-mode",
+    )!;
+    const searchFor = async () => {
+      const input = host.querySelector<HTMLInputElement>("[data-settings-search-input]")!;
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, item.title);
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      await flush();
+      const result = [...host.querySelectorAll<HTMLButtonElement>(".sv2-search-result")]
+        .find((button) => button.textContent === `Appearance›${item.title}`);
+      expect(result).not.toBeUndefined();
+      await act(async () => result!.click());
+      await flush();
+    };
+    const group = () => host.querySelector<HTMLElement>('[data-settings-group="icons-nav"]')!;
+    const row = () => host.querySelector<HTMLElement>('[data-settings-row="scroll-mode"]')!;
+    const toggle = () => group().querySelector<HTMLButtonElement>('[data-group-title] button[aria-expanded]')!;
+    const expectOpen = (open: boolean) => {
+      expect(toggle().getAttribute("aria-expanded")).toBe(String(open));
+      expect(row().closest("[inert]") !== null).toBe(!open);
+    };
+
+    const fold = async () => {
+      await act(async () => toggle().click());
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 500));
+      });
+      await flush();
+      expectOpen(false);
+    };
+
+    await searchFor();
+    expect(location.hash).toBe("#scroll-mode");
+    expectOpen(true);
+
+    await fold();
+
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-settings-focus-mode-toggle]")!.click());
+    await flush();
+    expectOpen(false);
+
+    await searchFor();
+    expect(location.hash).toBe("#scroll-mode");
+    expectOpen(true);
+
+    await fold();
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-settings-v2-tab="general"]')!.click());
+    await flush();
+    expect(location.hash).toBe("");
+
+    await searchFor();
+    expect(location.hash).toBe("#scroll-mode");
+    expectOpen(true);
+  });
+
+  it("reveals every shortcut catalog when Modified only selects Shortcuts", async () => {
+    clearBinding("jump");
+    history.replaceState(null, "", "/settings?tab=shortcuts");
+    await act(async () => {
+      root.render(
+        <Suspense fallback={null}>
+          <SettingsV2Shell onToggleSidebar={() => {}} />
+        </Suspense>,
+      );
+    });
+    await flush();
+
+    const groups = ["jump", "terminal-chat", "sidebar-grouping", "terminal-find"].map((id) =>
+      host.querySelector<HTMLElement>(`[data-settings-row="shortcut-${id}"]`)!.closest<HTMLElement>("[data-settings-advanced]")!,
+    );
+    expect(groups[0]!.querySelector('[data-group-title] button[aria-expanded]')?.getAttribute("aria-expanded")).toBe("true");
+    for (const group of groups.slice(1)) {
+      expect(group.querySelector('[data-group-title] button[aria-expanded]')?.getAttribute("aria-expanded")).toBe("false");
+    }
+
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-settings-modified-filter]")!.click());
+    await flush();
+    expect(host.querySelector("[data-settings-modified-filter]")?.getAttribute("aria-pressed")).toBe("true");
+    expect(host.querySelector('[data-settings-v2-tab="shortcuts"]')).not.toBeNull();
+    for (const group of groups) {
+      expect(group.querySelector('[data-group-title] button[aria-expanded]')?.getAttribute("aria-expanded")).toBe("true");
+      expect(group.querySelector(".rounded-card")!.closest("[inert]")).toBeNull();
+    }
   });
 
   it("defaults to paginated mode and lazily mounts sections in optional continuous-scroll mode", async () => {
@@ -367,7 +546,7 @@ describe("Settings v2 shell behavior", () => {
     const stream = host.querySelector("[data-settings-v2-stream]");
     expect(stream).not.toBeNull();
     expect(host.querySelectorAll("[data-settings-v2-stream-group]")).toHaveLength(4);
-    expect(host.querySelectorAll("[data-settings-v2-stream-section]")).toHaveLength(18);
+    expect(host.querySelectorAll("[data-settings-v2-stream-section]")).toHaveLength(19);
 
     // Progressive mounting: only initial category ('appearance') is mounted; off-screen 'shortcuts' stays placeholder
     expect(host.querySelector('[data-settings-v2-stream-section="appearance"]')?.getAttribute("data-settings-v2-mounted")).toBe("true");
@@ -388,50 +567,79 @@ describe("Settings v2 shell behavior", () => {
     expect(host.querySelector("[data-settings-v2-stream]")).toBeNull();
   });
 
-  it("opens enabled module subpages in-place under Modules with a Back to Modules button", async () => {
-    registerModule({
-      id: "weekly-review",
-      title: () => "Weekly Review",
-      description: () => "Weekly review module",
-      settingsTabs: [
-        {
-          key: "weekly-review",
-          label: () => "Weekly Review",
-          hint: () => "Weekly review schedule",
-          icon: "book",
-          group: "assistant",
-        },
-      ],
-      load: async () => ({
-        settings: {
-          "weekly-review": () => <div data-testid="weekly-review-subpage">Weekly review settings</div>,
-        },
-      }),
-    });
+  async function openSettings(url: string) {
+    history.replaceState(null, "", url);
+    await act(async () => root.render(<SettingsV2Shell onToggleSidebar={() => {}} />));
+  }
 
-    history.replaceState(null, "", "/settings?tab=modules");
-    await act(async () => {
-      root.render(
-        <Suspense fallback={null}>
-          <SettingsV2Shell onToggleSidebar={() => {}} />
-        </Suspense>,
-      );
-    });
-    await flush();
+  async function leaveSettings() {
+    history.replaceState(null, "", "/persona");
+    await act(async () => root.render(null));
+  }
 
-    const entry = host.querySelector<HTMLButtonElement>('[data-settings-row="module-entry-weekly-review"]');
-    expect(entry).not.toBeNull();
-    await act(async () => entry!.click());
-    await flush();
+  it("reopens the last desktop category without pushing history or losing Safe UI", async () => {
+    await openSettings("/settings");
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-settings-v2-tab="shortcuts"]')!.click());
+    await leaveSettings();
+    const length = history.length;
+    await openSettings("/settings/?safe_ui=1");
+    expect(location.pathname + location.search).toBe("/settings?tab=shortcuts&safe_ui=1");
+    expect(history.length).toBe(length);
+    expect(host.querySelector('[data-settings-row="shortcuts-all"]')).not.toBeNull();
+  });
 
-    expect(host.querySelector("[data-settings-subpage-back]")).not.toBeNull();
-    expect(host.querySelector('[data-testid="weekly-review-subpage"]')).not.toBeNull();
+  it.each([
+    ["?tab=models&view=uses", '[data-models-page="uses"]'],
+    ["?tab=hub&page=recovery", '[data-settings-v2-page="hub-recovery"]'],
+    ["?tab=automation&sub=admission", '[data-settings-v2-page="automation-admission"]'],
+  ])("restores the page shown by %s", async (search, selector) => {
+    setRosterDefault("assistant");
+    vi.stubGlobal("fetch", async () => new Response(null, { status: 404 }));
+    await openSettings(`/settings${search}`);
+    expect(host.querySelector(selector)).not.toBeNull();
+    await leaveSettings();
+    await openSettings("/settings");
+    expect(host.querySelector(selector)).not.toBeNull();
+  });
 
-    // Back button returns to Modules root
-    await act(async () => host.querySelector<HTMLButtonElement>("[data-settings-subpage-back]")!.click());
-    await flush();
-    expect(host.querySelector("[data-settings-subpage-back]")).toBeNull();
-    expect(host.querySelector('[data-settings-row="module-entry-weekly-review"]')).not.toBeNull();
+  it.each(["/settings?tab=general", "/settings/appearance", "/settings#theme", "/settings?page=recovery"])(
+    "leaves the explicit destination %s alone", async (destination) => {
+      await openSettings("/settings?tab=shortcuts");
+      await leaveSettings();
+      await openSettings(destination);
+      expect(location.pathname + location.search + location.hash).toBe(destination);
+      expect(host.querySelector('[data-settings-row="shortcuts-all"]')).toBeNull();
+    },
+  );
+
+  it("does not reopen another assistant's integration after leaving Settings", async () => {
+    await openSettings("/settings?tab=integrations&integration=builtin:mail");
+    await leaveSettings();
+    chooseManager("work");
+    await openSettings("/settings");
+    expect(location.search).toBe("?tab=integrations");
+  });
+
+  it("remembers the settled integration, never a conflicting link or sign-in return", async () => {
+    await openSettings("/settings/connectors/mail?code=auth&state=nonce");
+    await leaveSettings();
+    await openSettings("/settings?tab=integrations&manager=work&integration=ext:demo@other");
+    await leaveSettings();
+    await openSettings("/settings");
+    expect(location.search).toBe("?tab=integrations&integration=builtin%3Amail");
+  });
+
+  it("stays on the phone index after backing out of a restored page", async () => {
+    mediaState.phone = true;
+    await openSettings("/settings?tab=shortcuts");
+    await leaveSettings();
+    await openSettings("/settings");
+    expect(host.querySelector('[data-settings-row="shortcuts-all"]')).not.toBeNull();
+    await act(async () => host.querySelector<HTMLButtonElement>("header button")!.click());
+    expect(host.querySelector("[data-settings-v2-mobile-list]")).not.toBeNull();
+    await leaveSettings();
+    await openSettings("/settings");
+    expect(host.querySelector("[data-settings-v2-mobile-list]")).not.toBeNull();
   });
 
   it("renders crisp mobile category list and detail back stack on narrow viewports", async () => {
@@ -463,6 +671,62 @@ describe("Settings v2 shell behavior", () => {
     expect(header?.className).toContain("h-14");
   });
 
+  it.each([
+    ["theme", "appearance", () => setTheme("dark"), () => setTheme("system")],
+    ["accent", "appearance", () => setAccentChoice("rose"), () => setAccentChoice("default")],
+    ["surface", "appearance", () => setSurfaceStyle("liquid-glass"), () => setSurfaceStyle("default")],
+    ["preset", "appearance", () => setUiPreset("compact"), () => setUiPreset("default")],
+    ["text size", "appearance", () => setTextSize("large"), () => setTextSize("standard")],
+    ["token speed", "appearance", () => setAssistantTokenSpeedShown(true), () => setAssistantTokenSpeedShown(false)],
+    ["scroll mode", "appearance", () => writeSettingsScrollMode(true), () => writeSettingsScrollMode(false)],
+    ["language", "general", () => setLanguagePreference("ja", vi.fn()), () => setLanguagePreference("system", vi.fn())],
+    ["start page", "general", () => keepStartPage("tasks"), () => keepStartPage("")],
+    ["shortcuts", "shortcuts", () => clearBinding("jump"), resetAllBindings],
+  ] as const)("tracks %s through the preference writer and reset", (_, category, change, reset) => {
+    expect([...detectModifiedCategories()]).toEqual([]);
+    change();
+    expect([...detectModifiedCategories()]).toEqual([category]);
+    reset();
+    expect([...detectModifiedCategories()]).toEqual([]);
+  });
+
+  it.each([
+    ["persona.theme", "system", "sepia", "appearance"],
+    ["persona.accent", "default", "rose", "appearance"],
+    ["persona.surface-style", "default", "liquid-glass", "appearance"],
+    ["persona.uiPreset", "default", "compact", "appearance"],
+    ["persona.text-size", "standard", "large", "appearance"],
+    ["persona.assistantTokenSpeed", "0", "true", "appearance"],
+    ["persona.settings.scroll-mode", "true", "1", "appearance"],
+    ["persona.language", "system", "future-locale", "general"],
+    ["persona.startPage", "", "p:example/removed", "general"],
+    ["persona.shortcuts", "", '{"jump":"Mod+Shift+O"}', "shortcuts"],
+  ])("recognizes existing %s choices without rewriting them", (key, unchanged, saved, category) => {
+    localStorage.setItem(key, unchanged);
+    expect([...detectModifiedCategories()]).toEqual([]);
+    localStorage.setItem(key, saved);
+    expect([...detectModifiedCategories()]).toEqual([category]);
+    expect(localStorage.getItem(key)).toBe(saved);
+    localStorage.removeItem(key);
+    expect([...detectModifiedCategories()]).toEqual([]);
+  });
+
+  it("keeps non-storage indicators when saved preferences cannot be read", () => {
+    vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => { throw new Error("blocked"); });
+    expect([...detectModifiedCategories({ notes: "saved" }, true)]).toEqual(["integrations", "memory"]);
+  });
+
+  it("shows the Appearance dot only while continuous scrolling is enabled", async () => {
+    await openSettings("/settings?tab=appearance");
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-settings-modified-filter]")!.click());
+    const dot = () => host.querySelector('[data-settings-v2-tab="appearance"] .sv2-modified-dot');
+    expect(dot()).toBeNull();
+    await act(async () => writeSettingsScrollMode(true));
+    expect(dot()).not.toBeNull();
+    await act(async () => writeSettingsScrollMode(false));
+    expect(dot()).toBeNull();
+  });
+
   it("detects modified categories from real surface-style, text-size, and modules.off storage keys", () => {
     expect([...detectModifiedCategories()]).toEqual([]);
 
@@ -483,14 +747,30 @@ describe("Settings v2 shell behavior", () => {
 
     localStorage.removeItem(TEXT_SIZE_KEY);
     localStorage.setItem(MODULE_SWITCH_KEY, JSON.stringify(["weekly-review"]));
-    expect(detectModifiedCategories().has("modules")).toBe(true);
+    forgetModuleSwitches();
+    expect(detectModifiedCategories().has("integrations")).toBe(true);
     expect(detectModifiedCategories().has("appearance")).toBe(false);
   });
 
-  it.each(["settings_v2", "tasks_kernel"])("marks Labs modified when %s is explicitly turned off", (field) => {
+  it("marks Integrations modified when the recording defaults were customized", () => {
+    expect(detectModifiedCategories({ meeting_attendance_default: "off" }).has("integrations")).toBe(false);
+    expect(detectModifiedCategories({ meeting_attendance_default: "listener" }).has("integrations")).toBe(true);
+  });
+
+  it("marks Automation modified when stale-todo supervision differs from its defaults", () => {
+    expect(detectModifiedCategories({ stale_todo_enabled: true }).has("automation")).toBe(false);
+    expect(detectModifiedCategories({ stale_todo_after_minutes: 1440 }).has("automation")).toBe(false);
+    expect(detectModifiedCategories({ stale_todo_enabled: false }).has("automation")).toBe(true);
+    expect(detectModifiedCategories({ stale_todo_brief_after_minutes: 1000 }).has("automation")).toBe(true);
+    expect(detectModifiedCategories({ stale_todo_owner_after_minutes: 20000 }).has("automation")).toBe(true);
+  });
+
+  it("ignores retired settings_v2, todos_v2, and tasks_kernel flags when detecting modified Labs settings", () => {
     expect(detectModifiedCategories({}).has("labs")).toBe(false);
-    expect(detectModifiedCategories({ [field]: true }).has("labs")).toBe(false);
-    expect(detectModifiedCategories({ [field]: false }).has("labs")).toBe(true);
+    expect(detectModifiedCategories({ settings_v2: true }).has("labs")).toBe(false);
+    expect(detectModifiedCategories({ settings_v2: false }).has("labs")).toBe(false);
+    expect(detectModifiedCategories({ todos_v2: true, tasks_kernel: true }).has("labs")).toBe(false);
+    expect(detectModifiedCategories({ todos_v2: false, tasks_kernel: false }).has("labs")).toBe(false);
   });
 
   it("does not steal Cmd+K or Ctrl+K into the search box while recording a shortcut chord", async () => {
@@ -576,7 +856,7 @@ describe("Settings v2 shell behavior", () => {
 
     // Filter turns off automatically, hidden section mounts in the DOM, and sidebar highlights shortcuts.
     expect(host.querySelector<HTMLButtonElement>("[data-settings-modified-filter]")?.getAttribute("aria-pressed")).toBe("false");
-    expect(host.querySelectorAll("[data-settings-v2-stream-section]")).toHaveLength(18);
+    expect(host.querySelectorAll("[data-settings-v2-stream-section]")).toHaveLength(19);
     expect(host.querySelector('[data-settings-v2-stream-section="shortcuts"]')?.getAttribute("data-settings-v2-mounted")).toBe("true");
     expect(host.querySelector('[data-settings-v2-tab="shortcuts"]')?.getAttribute("aria-current")).toBe("page");
   });
@@ -641,6 +921,7 @@ describe("Settings v2 shell behavior", () => {
 
     expect(location.search).toBe("?tab=memory");
     expect(host.querySelector('[data-settings-v2-tab="memory"]')?.getAttribute("aria-current")).toBe("page");
+    expect(JSON.parse(localStorage.getItem("persona.settings.lastPage")!)).toMatchObject({ href: "/settings?tab=memory" });
 
     await act(async () => host.querySelector<HTMLButtonElement>("[data-settings-scroll-mode-toggle]")!.click());
     await flush();
@@ -648,5 +929,94 @@ describe("Settings v2 shell behavior", () => {
     expect(location.search).toBe("?tab=memory");
     expect(host.querySelector("[data-settings-page-title]")?.textContent).toBe("Memory");
     expect(host.querySelector('[data-settings-v2-tab="memory"]')?.getAttribute("aria-current")).toBe("page");
+  });
+
+  it("hides duplicate outer Modified-only and Fullscreen header chips on single-page Interface Layout while preserving them elsewhere and in continuous scroll", async () => {
+    history.replaceState(null, "", "/settings?tab=interface-layout");
+    await act(async () => {
+      root.render(
+        <Suspense fallback={null}>
+          <SettingsV2Shell onToggleSidebar={() => {}} />
+        </Suspense>,
+      );
+    });
+    await flush();
+
+    // Single-page Interface Layout omits outer duplicate Modified-only and Fullscreen chips
+    expect(host.querySelector("[data-settings-modified-filter]")).toBeNull();
+    expect(host.querySelector("[data-settings-focus-mode-toggle]")).toBeNull();
+    expect(host.querySelector("[data-settings-scroll-mode-toggle]")).not.toBeNull();
+    expect(host.querySelector('[data-interface-layout-wrap="true"]')).not.toBeNull();
+
+    // Navigating to another category restores outer chips
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-settings-v2-tab="appearance"]')!.click());
+    await flush();
+    expect(host.querySelector("[data-settings-modified-filter]")).not.toBeNull();
+    expect(host.querySelector("[data-settings-focus-mode-toggle]")).not.toBeNull();
+
+    // Continuous scroll mode keeps all header chips even when starting from interface-layout
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-settings-v2-tab="interface-layout"]')!.click());
+    await flush();
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-settings-scroll-mode-toggle]")!.click());
+    await act(async () => vi.dynamicImportSettled());
+    await flush();
+    expect(host.querySelector("[data-settings-modified-filter]")).not.toBeNull();
+    expect(host.querySelector("[data-settings-focus-mode-toggle]")).not.toBeNull();
+  });
+
+  it("keeps the outer Modified-only chip reachable on single-page Interface Layout while the filter is active", async () => {
+    localStorage.setItem("sidebar.pages", JSON.stringify({ hidden: ["inbox"] }));
+    history.replaceState(null, "", "/settings?tab=appearance");
+    await act(async () => {
+      root.render(
+        <Suspense fallback={null}>
+          <SettingsV2Shell onToggleSidebar={() => {}} />
+        </Suspense>,
+      );
+    });
+    await flush();
+
+    await act(async () => host.querySelector<HTMLButtonElement>("[data-settings-modified-filter]")!.click());
+    await flush();
+    expect(host.querySelector("[data-settings-modified-filter]")?.getAttribute("aria-pressed")).toBe("true");
+
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-settings-v2-tab="interface-layout"]')!.click());
+    await flush();
+
+    const filterBtn = host.querySelector<HTMLButtonElement>("[data-settings-modified-filter]");
+    expect(filterBtn).not.toBeNull();
+    expect(filterBtn!.getAttribute("aria-pressed")).toBe("true");
+    expect(host.querySelector('[data-interface-layout-wrap="true"]')).not.toBeNull();
+
+    await act(async () => filterBtn!.click());
+    await flush();
+    expect(host.querySelector("[data-settings-modified-filter]")).toBeNull();
+  });
+
+  it("keeps the outer Fullscreen focus chip reachable on single-page Interface Layout while focus mode is active", async () => {
+    writeSettingsFocusMode(true);
+    history.replaceState(null, "", "/settings?tab=appearance");
+    await act(async () => {
+      root.render(
+        <Suspense fallback={null}>
+          <SettingsV2Shell onToggleSidebar={() => {}} />
+        </Suspense>,
+      );
+    });
+    await flush();
+    expect(appShell.hasAttribute("data-settings-focused")).toBe(true);
+
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-settings-v2-tab="interface-layout"]')!.click());
+    await flush();
+
+    const focusBtn = host.querySelector<HTMLButtonElement>("[data-settings-focus-mode-toggle]");
+    expect(focusBtn).not.toBeNull();
+    expect(focusBtn!.getAttribute("aria-pressed")).toBe("true");
+
+    await act(async () => focusBtn!.click());
+    await flush();
+    expect(readSettingsFocusMode()).toBe(false);
+    expect(appShell.hasAttribute("data-settings-focused")).toBe(false);
+    expect(host.querySelector("[data-settings-focus-mode-toggle]")).toBeNull();
   });
 });

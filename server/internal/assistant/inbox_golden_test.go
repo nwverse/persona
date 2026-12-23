@@ -64,8 +64,8 @@ func TestInboxDraftUsesEditedAboutMe(t *testing.T) {
 	setSettings(t, h.Service, func(v *Settings) { v.Notes = &edited })
 	it := goldenItems(t)["dm"]
 	h.Service.inbox.items[it.ID] = it
-	if _, err := h.Service.draftReply(ctx, it.ID, ""); err != nil {
-		t.Fatal(err)
+	if _, err := h.Service.draftReply(ctx, it.ID, ""); err != nil || len(it.HandedDrafts) != 1 || it.HandedDrafts[0] != "好的" { // kept for the ledger (#28305)
+		t.Fatal(err, it.HandedDrafts)
 	}
 	system := onlyCall(t, calls()).System
 	if !strings.Contains(system, "notes edited in the app") || strings.Contains(system, "config file notes") {
@@ -205,7 +205,7 @@ func TestGoldenExternalInboxRouting(t *testing.T) {
 			h.f.hello.Locale = locale
 			target := externalTarget{ID: "todo_sample", Kind: "todo"}
 			input := externalTriageInput{Candidates: []externalCandidateBrief{{
-				externalTarget: target, Title: "Deploy", Scope: "Release the example", Status: "open",
+				ExternalInboxTarget: target, Title: "Deploy", Scope: "Release the example", Status: "open",
 			}}, Summaries: []string{"New review"}}
 			if _, err := h.Service.askExternalInboxTriage(t.Context(), input); err != nil {
 				t.Fatal(err)

@@ -15,7 +15,10 @@ import { aboutMeSaves } from "../settings/about-me-saves";
 import { MemoryDialog, MemoryRow } from "../settings/AssistantMemory";
 import { ConfigurationManager } from "../settings/ConfigurationManager";
 import { DirectionNotes, directionNotesDeps } from "../settings/DirectionNotes";
-import { Group, Row, RowFailed, settingsFieldClass, Switch } from "../settings/SettingsParts";
+import { MemoryDreams } from "../settings/MemoryDreams";
+import { MemoryQualityControls } from "../settings/MemoryQualityControls";
+import { Group, Row, RowFailed, settingsFieldClass, SettingsHint, Switch } from "../settings/SettingsParts";
+import { SETTINGS_TOC_REVEAL_EVENT } from "../settings/SettingsToc";
 
 const STANDING_MEMORY_BYTES = [4096, 8192, 16384] as const;
 
@@ -68,7 +71,14 @@ function MemoryPageInner({
   const [dreamingBusy, setDreamingBusy] = useState(false);
   const [standingBusy, setStandingBusy] = useState(false);
   const [lessonsBusy, setLessonsBusy] = useState(false);
+  const [qualityVersion, setQualityVersion] = useState(0);
+  const [dreamActivity, setDreamActivity] = useState(false);
   const [notesSaves] = useState(() => aboutMeSaves(manager, owner));
+  const mountedRef = useRef(true);
+  const curationGroupRef = useRef<HTMLSpanElement>(null);
+  const dreamingBusyRef = useRef(false);
+  const standingBusyRef = useRef(false);
+  const lessonsBusyRef = useRef(false);
   const profileAbort = useRef<AbortController | null>(null);
   const memoryAbort = useRef<AbortController | null>(null);
 
@@ -84,103 +94,145 @@ function MemoryPageInner({
   const [directionNotes] = useState(() => directionNotesDeps(scopedApi));
 
   const loadProfile = useCallback(() => {
+    if (!mountedRef.current) return;
     profileAbort.current?.abort();
     const ac = new AbortController();
     profileAbort.current = ac;
     setProfileError("");
     scopedApi<MemoryProfileState>("/assistant", { signal: ac.signal }).then(
       (r) => {
-        if (!ac.signal.aborted) setInfo(r);
+        if (!ac.signal.aborted && mountedRef.current) setInfo(r);
       },
       (e) => {
-        if (!ac.signal.aborted && !isAbort(e)) setProfileError(errorText(e));
+        if (!ac.signal.aborted && mountedRef.current && !isAbort(e)) setProfileError(errorText(e));
       },
     );
   }, [scopedApi]);
 
   const loadMemory = useCallback(async () => {
+    if (!mountedRef.current) return;
     memoryAbort.current?.abort();
     const ac = new AbortController();
     memoryAbort.current = ac;
+    setMemoryError("");
     try {
       const r = await scopedApi<{ files?: MemoryFile[] }>("/assistant/memory?view=cards", { signal: ac.signal });
-      if (ac.signal.aborted) return;
+      if (ac.signal.aborted || !mountedRef.current) return;
       setFiles(r.files ?? []);
       setMemoryError("");
     } catch (e) {
-      if (ac.signal.aborted || isAbort(e)) return;
+      if (ac.signal.aborted || !mountedRef.current || isAbort(e)) return;
       setMemoryError(errorText(e));
       setFiles((cur) => cur ?? []);
     }
   }, [scopedApi]);
 
   useEffect(() => {
+    mountedRef.current = true;
     loadProfile();
     void loadMemory();
     return () => {
+      mountedRef.current = false;
+      dreamingBusyRef.current = false;
+      standingBusyRef.current = false;
+      lessonsBusyRef.current = false;
       profileAbort.current?.abort();
       memoryAbort.current?.abort();
     };
   }, [loadProfile, loadMemory]);
 
+  const revealCurationSaveFailure = () => {
+    curationGroupRef.current
+      ?.closest<HTMLElement>('[data-settings-group="memory-dreaming"]')
+      ?.dispatchEvent(new Event(SETTINGS_TOC_REVEAL_EVENT));
+  };
+
   const setMemoryDreaming = async (on: boolean) => {
+    if (dreamingBusyRef.current || !mountedRef.current) return;
+    dreamingBusyRef.current = true;
+    const prev = info?.memory_dreaming;
     setDreamingBusy(true);
     setInfo((cur) => (cur ? { ...cur, memory_dreaming: on } : cur));
     try {
       const r = await scopedApi<MemoryProfileState>("/assistant", { method: "PUT", json: { memory_dreaming: on } });
+      if (!mountedRef.current) return;
       if ((r.manager && r.manager !== manager) || r.memory_dreaming !== on) {
         throw new Error(t("settings-assistantsettings.memory_dreaming_unconfirmed"));
       }
       setInfo((cur) => (cur ? { ...cur, memory_dreaming: r.memory_dreaming } : cur));
       void refreshAssistant().catch(() => {});
     } catch (e) {
-      setInfo((cur) => (cur ? { ...cur, memory_dreaming: !on } : cur));
+      if (!mountedRef.current) return;
+      revealCurationSaveFailure();
+      setInfo((cur) => (cur ? { ...cur, memory_dreaming: prev ?? !on } : cur));
       toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
     } finally {
-      setDreamingBusy(false);
+      dreamingBusyRef.current = false;
+      if (mountedRef.current) setDreamingBusy(false);
     }
   };
 
   const setStandingBytes = async (bytes: number) => {
+    if (standingBusyRef.current || !mountedRef.current) return;
+    standingBusyRef.current = true;
     setStandingBusy(true);
     try {
       const r = await scopedApi<MemoryProfileState>("/assistant", {
         method: "PUT",
         json: { memory_extension_standing_bytes: bytes },
       });
+      if (!mountedRef.current) return;
       if ((r.manager && r.manager !== manager) || r.memory_extension_standing_bytes !== bytes) {
         throw new Error(t("settings-assistantsettings.standing_memory_unconfirmed"));
       }
       setInfo((cur) => (cur ? { ...cur, memory_extension_standing_bytes: r.memory_extension_standing_bytes } : cur));
       void refreshAssistant().catch(() => {});
     } catch (e) {
+      if (!mountedRef.current) return;
+      revealCurationSaveFailure();
       toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
     } finally {
-      setStandingBusy(false);
+      standingBusyRef.current = false;
+      if (mountedRef.current) setStandingBusy(false);
     }
   };
 
   const setTaskLessons = async (on: boolean) => {
+    if (lessonsBusyRef.current || !mountedRef.current) return;
+    lessonsBusyRef.current = true;
+    const prev = info?.task_lessons;
     setLessonsBusy(true);
     setInfo((cur) => (cur ? { ...cur, task_lessons: on } : cur));
     try {
       const r = await scopedApi<MemoryProfileState>("/assistant", { method: "PUT", json: { task_lessons: on } });
-      setInfo((cur) => (cur ? { ...cur, task_lessons: r.task_lessons ?? on } : cur));
+      if (!mountedRef.current) return;
+      if ((r.manager && r.manager !== manager) || r.task_lessons !== on) {
+        throw new Error(t("settings-assistantsettings.task_lessons_unconfirmed"));
+      }
+      setInfo((cur) => (cur ? { ...cur, task_lessons: r.task_lessons } : cur));
+      void refreshAssistant().catch(() => {});
     } catch (e) {
-      setInfo((cur) => (cur ? { ...cur, task_lessons: !on } : cur));
+      if (!mountedRef.current) return;
+      revealCurationSaveFailure();
+      setInfo((cur) => (cur ? { ...cur, task_lessons: prev ?? !on } : cur));
       toast(t("settings-assistantsettings.save_failed", { error: errorText(e) }), "error");
     } finally {
-      setLessonsBusy(false);
+      lessonsBusyRef.current = false;
+      if (mountedRef.current) setLessonsBusy(false);
     }
   };
 
   const entries = useMemo(() => memoryEntries(files ?? []), [files]);
+  const openEntry = useMemo(
+    () => (open ? (entries.find((e) => e.file.name === open.file.name) ?? open) : null),
+    [entries, open],
+  );
   const readOnly = Boolean(info?.manager && info.manager !== manager);
   const hasMemoryOptions =
     typeof info?.memory_dreaming === "boolean" ||
     typeof info?.memory_extension_standing_bytes === "number" ||
     typeof info?.task_lessons === "boolean";
-  const hideDirections = info?.tasks_kernel === true && moduleOn("task-workspace");
+  const hideDirections = info?.tasks_kernel === true && moduleOn("task-workspace", undefined, manager);
   const originalNotes = info?.notes ?? info?.notes_effective ?? "";
   const usingHubNotes = Boolean(info && info.notes === undefined && originalNotes);
 
@@ -225,37 +277,63 @@ function MemoryPageInner({
           <div className="px-4 py-4">
             <Loading />
           </div>
-        ) : memoryError && entries.length === 0 ? (
-          <RowFailed
-            text={t("settings-assistantsettings.memory_load_failed", { error: memoryError })}
-            retry={t("settings-assistantsettings.retry")}
-            onRetry={() => void loadMemory()}
-          />
-        ) : entries.length === 0 ? (
-          <p className="px-4 py-3.5 text-label leading-relaxed text-ink-3">
-            {t("settings-assistantsettings.memory_empty")}
-          </p>
         ) : (
-          entries.map((entry) => <MemoryRow key={entry.file.name} e={entry} onOpen={() => setOpen(entry)} />)
+          <>
+            {memoryError && (
+              <RowFailed
+                text={t("settings-assistantsettings.memory_load_failed", { error: memoryError })}
+                retry={t("settings-assistantsettings.retry")}
+                onRetry={() => void loadMemory()}
+              />
+            )}
+            {entries.length === 0 ? (
+              !memoryError && (
+                <p className="px-4 py-3.5 text-label leading-relaxed text-ink-3">
+                  {t("settings-assistantsettings.memory_empty")}
+                </p>
+              )
+            ) : (
+              entries.map((entry) => <MemoryRow key={entry.file.name} e={entry} onOpen={() => setOpen(entry)} />)
+            )}
+          </>
         )}
       </Group>
 
       {hasMemoryOptions && info && (
-        <Group anchor="memory-dreaming" title={t("settings-v2.section_memory_curation")}>
+        <Group
+          anchor="memory-dreaming"
+          title={t("settings-v2.section_memory_curation")}
+          collapsible
+          reveal={dreamActivity}
+        >
+          <span ref={curationGroupRef} hidden />
           {typeof info.memory_dreaming === "boolean" && (
-            <Row
-              anchor="memory-dreaming-switch"
-              label={t("settings-assistantsettings.memory_dreaming")}
-              hint={t("settings-assistantsettings.memory_dreaming_hint")}
-              wrapHint
-            >
-              <Switch
-                on={info.memory_dreaming}
-                disabled={dreamingBusy || readOnly}
-                onChange={(on) => void setMemoryDreaming(on)}
+            <>
+              <Row
+                anchor="memory-dreaming-switch"
                 label={t("settings-assistantsettings.memory_dreaming")}
+                hint={t("settings-assistantsettings.memory_dreaming_hint")}
+                wrapHint
+              >
+                <Switch
+                  on={info.memory_dreaming}
+                  disabled={dreamingBusy || readOnly}
+                  onChange={(on) => void setMemoryDreaming(on)}
+                  label={t("settings-assistantsettings.memory_dreaming")}
+                />
+              </Row>
+              <MemoryDreams
+                manager={manager}
+                owner={owner}
+                saving={dreamingBusy}
+                readOnly={readOnly}
+                refreshKey={qualityVersion}
+                embedded
+                onActivityChange={setDreamActivity}
+                onMemoryChanged={() => void loadMemory()}
               />
-            </Row>
+              <SettingsHint>{t("settings-assistantsettings.memory_dreaming_footer")}</SettingsHint>
+            </>
           )}
           {typeof info.memory_extension_standing_bytes === "number" && (
             <Row
@@ -303,13 +381,20 @@ function MemoryPageInner({
         </Group>
       )}
 
+      <MemoryQualityControls
+        manager={manager}
+        owner={owner}
+        readOnly={readOnly}
+        onSettingsChanged={() => setQualityVersion((version) => version + 1)}
+      />
+
       {!hideDirections && <DirectionNotes deps={directionNotes} onOpenPermissions={onOpenPermissions} />}
 
-      {open && (
+      {openEntry && (
         <MemoryDialog
           scopedApi={scopedApi}
-          key={open.file.name}
-          entry={open}
+          key={openEntry.file.name}
+          entry={openEntry}
           onClose={() => setOpen(null)}
           onChanged={() => void loadMemory()}
         />

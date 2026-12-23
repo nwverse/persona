@@ -1,111 +1,316 @@
-import { registerSnapshotTaskpool } from './support/session-snapshot-taskpool.mjs';
+import './support/client-model-host.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { registerHooks, stripTypeScriptTypes } from 'node:module';
-import { readFileSync, existsSync } from 'node:fs';
-import { stopClientTimers, testFixture } from './support/test-resources.mjs';
+import { stripTypeScriptTypes } from 'node:module';
+import { readFileSync } from 'node:fs';
+import { stopClientTimers, testFixture, waitForRequest } from './support/test-resources.mjs';
+import { registerSidebarGroupHost } from './support/sidebar-group-host.mjs';
 
-registerHooks({
-  resolve(specifier, context, next) {
-    if (context.parentURL?.endsWith('/ClientModel.ets') && specifier === '../core/PhoneInterfaceStyle')
-      return {url:new URL('../core/PhoneInterfaceStyle.ts',context.parentURL).href,shortCircuit:true};
-    if ((context.parentURL?.endsWith('/Compatibility.ets') || context.parentURL?.endsWith('/ClientModel.ets')) && specifier === '../core/ChatForwardWire')
-      return {url:new URL('../core/ChatForwardWire.ts',context.parentURL).href,shortCircuit:true};
-    if (context.parentURL?.endsWith('/ClientModel.ets') && specifier === '../core/Markdown')
-      return {url:new URL('../core/Markdown.ts',context.parentURL).href,shortCircuit:true};
-    if (specifier === '@kit.ArkTS') return {url:'client-boundary:'+specifier,shortCircuit:true};
-    if (specifier === '../core/SessionSnapshot' || context.parentURL?.endsWith('/SessionSnapshot.ts') && specifier === './TranscriptCache' || context.parentURL?.endsWith('/BotmuxSettings.ts') && specifier === './BotmuxPresentation') return {url: new URL(specifier + '.ts', context.parentURL).href, shortCircuit: true};
-    if (specifier === '@kit.ArkTS') return {url:'client-boundary:'+specifier,shortCircuit:true};
-    if (context.parentURL?.endsWith('/ClientModel.ets')) {
-      if (['./Wire', './ClientBootstrap', './AssistantView', './DemoRepository', './NavigationContext', './ChatDraftStore', './HubRepository', './MutationStore', './Compatibility', './InteractionDecision', '../core/ClientLocale', '../core/Domain', '../core/AgentEvents', '../core/ConversationPlan', '../core/ScopePolicy', '../core/StorageOwnership', '../core/MessageContent', '../core/MessageImageGallery', '../core/TranscriptCache', '../core/BackgroundActivity', '../core/ChatSendFeedback', '../core/DictationLanguage', './AgentAttention', './SessionArchive', './SessionRelations', '../core/WorkPresentation', '../core/HubModules', '../core/HubCompat', '../core/XiaoYiActions', '../core/NextSuggestions', '../core/RewindEdit', '../core/CountsView', '../core/NotificationSettings', '../core/TokenUsage', '../core/QuestionReads', '../core/AssistantSearch', '../core/SidebarNavigation', '../core/IntegrationsV2', '../core/LabsSettings', '../core/MultiComputerLaunch', '../core/ClaudeTakeover', '../core/MeshPairing', '../core/HubRoutePreferences', '../core/AssistantWatches', '../core/SupervisionFleet', '../core/OfflineArchiveSearch', '../core/OfflineOutboxQueue', '../core/TurnChanges', '../core/BotmuxSettings', '../core/ConversationOrder'].includes(specifier)) {
-        const base = new URL(specifier, context.parentURL);
-        return {url: base.href + (existsSync(new URL(base.href + '.ts')) ? '.ts' : '.ets'), shortCircuit: true};
-      }
-      return {url: 'client-boundary:' + specifier, shortCircuit: true};
-    }
-    if (context.parentURL?.endsWith('/AssistantView.ets')) {
-      if (specifier === '@kit.ArkTS') return {url:'client-boundary:'+specifier,shortCircuit:true};
-      if (specifier.startsWith('.')) { const base=new URL(specifier,context.parentURL); return {url:base.href+(existsSync(new URL(base.href+'.ts'))?'.ts':'.ets'),shortCircuit:true}; }
-    }
-    if (context.parentURL?.endsWith('/DemoRepository.ets') || context.parentURL?.endsWith('/DemoTransport.ets') || context.parentURL?.endsWith('/HubRepository.ets') || context.parentURL?.endsWith('/MutationStore.ets')) {
-      if (['./Wire','./TodoViewWire','./IDsWire','./HubRepository','./InteractionDecision','./MutationStore','./DemoTransport'].includes(specifier)) return {url:new URL(specifier+'.ets',context.parentURL).href,shortCircuit:true};
-      if (specifier==='../core/StorageOwnership' || specifier==='../core/DemoRichMediaFixtures' || specifier==='../core/ClientLocale' || specifier==='../core/SupervisionFleet') return {url:new URL(specifier+'.ts',context.parentURL).href,shortCircuit:true};
-      return {url:'client-boundary:'+specifier,shortCircuit:true};
-    }
-    if (context.parentURL?.endsWith('/InboxWorkspace.ets') || context.parentURL?.endsWith('/TodoWorkspace.ets') || context.parentURL?.endsWith('/TodoHubView.ets') || context.parentURL?.endsWith('/TodoViewWire.ets') || context.parentURL?.endsWith('/TodoPhoneSections.ets') || context.parentURL?.endsWith('/PhoneTodoDetailEditor.ets') ||
-      context.parentURL?.endsWith('/MessageImage.ets') || context.parentURL?.endsWith('/RemoteDocument.ets')) {
-      if (specifier === '@kit.ArkTS' || specifier === '../platform/HubTransport') return {url:'client-boundary:'+specifier,shortCircuit:true};
-      if (specifier === '../core/ConnectorThread' || specifier === '../core/InboxActions' || specifier === '../core/InboxFolders' || specifier === '../core/OutboundSenders' || specifier === '../core/TasksKernel' || specifier === '../core/TodoScopeFilter' || specifier === '../core/TodoDueBuckets') return {url:new URL(specifier+'.ts',context.parentURL).href,shortCircuit:true};
-      if (specifier.startsWith('.')) return {url:new URL(specifier.endsWith('.ets') || specifier.endsWith('.ts') ? specifier : specifier + '.ets',context.parentURL).href,shortCircuit:true};
-    }
-    if((context.parentURL?.endsWith('/SessionArchive.ets') || context.parentURL?.endsWith('/SessionRelations.ets')||context.parentURL?.endsWith('/NavigationContext.ets')||context.parentURL?.endsWith('/ChatDraftStore.ets')||context.parentURL?.endsWith('/Compatibility.ets'))&&specifier==='./Wire')return {url:new URL('./Wire.ets',context.parentURL).href,shortCircuit:true};
-    if(context.parentURL?.endsWith('/QuestionWorkspace.ets') && specifier==='./Wire')return {url:new URL('./Wire.ets',context.parentURL).href,shortCircuit:true};
-    if (context.parentURL?.endsWith('.ets') && (specifier === '../core/OutboundSenders' || specifier === '../core/ItemsLoadRecovery' || specifier === '../core/SupervisionFleet')) return {url:new URL(specifier+'.ts',context.parentURL).href,shortCircuit:true};
-    if(context.parentURL?.endsWith('/AgentAttention.ets') || context.parentURL?.endsWith('/AgentViews.ets') || context.parentURL?.endsWith('/InteractionDecision.ets')&&specifier.startsWith('.'))return {url:new URL(specifier+'.ets',context.parentURL).href,shortCircuit:true};
-    return next(specifier, context);
-  },
-  load(url, context, next) {
-    if (url.startsWith('client-boundary:')) return {format: 'module', shortCircuit: true, source: `
-      export const hilog={info(){}};
-      export class HttpFailure extends Error { constructor(status=0,codeOrUnknown=false,unknownOrPending=false,pending=false,userMessage='') { super(typeof codeOrUnknown==='string' && codeOrUnknown ? codeOrUnknown : 'synthetic failure'); this.status=status; this.code=typeof codeOrUnknown==='string' && codeOrUnknown ? codeOrUnknown : 'request_failed'; this.userMessage=userMessage; this.resultUnknown=typeof codeOrUnknown==='string'?unknownOrPending:codeOrUnknown; this.resultPending=typeof codeOrUnknown==='string'?pending:unknownOrPending; } }
-      export class HubTransport {constructor(config){globalThis.clientTestTransports?.push(config);} async request(...args){return globalThis.clientTestRequest(...args);} close(){} } export class EndpointConfig {constructor(baseUrl='',hubId='',token='',pin='',managerId='',alternateUrls=[]){Object.assign(this,{baseUrl,hubId,token,pin,managerId,alternateUrls});}} export class CredentialVault {}
-      export class LocalStore { data=new Map(); revision(){return 0;} accepts(){return true;} async put(k,v) {this.data.set(k,v);} async get(k) { return this.data.get(k)||''; } async remove(k){this.data.delete(k);} allowHub() {} async purgeHub(hub) {for(const key of this.data.keys())if(globalThis.clientIsHubStateKey(key,hub))this.data.delete(key);} }
-      export class HubRepository {} export class TranscriptModel { async open() {} close() {} } export class SessionWorkspace {}
-      export class SshTunnel { initialize(){} stop(){} async bind(client){this.client=client;} async acquire(){if(globalThis.clientSshAcquire)return globalThis.clientSshAcquire(this.client);return undefined;} async forget(){} }
-      export class KnowledgeRecording { static async forgetProfile(){} }
-      export const dictationPreference = {choice:"auto",last:"",load(){},remember(){}};
-      export const deviceLook = {async forgetHub(){}};
-      export class Pairing {
-        static async selectRoutes(candidates, _hubId, _manual, admit) {
-          const primary = candidates[0].url;
-          const url = globalThis.clientPairingAddress ? await globalThis.clientPairingAddress(primary) : primary;
-          if (!admit()) throw new Error('request_updated');
-          return { winner: candidates.find(candidate => candidate.url === url), attempts: [] };
-        }
-      } export class PairingTarget {} export class MutationRecord {} export class MutationStore { static forgetHub() {} }
-      export class ChatAttachments { static allowHub() {} static async forgetHub() {} static suppressStoredSnapshot(...args) {globalThis.clientAttachmentSuppressed?.push(args);} static async commitStoredSnapshot(...args) {globalThis.clientAttachmentCommits?.push(args);if(globalThis.clientAttachmentCommitGate)await globalThis.clientAttachmentCommitGate();} }
-      export function clearImagePreviews() {}
-      export const common = {};
-      export const bundleManager = { BundleFlag: { GET_BUNDLE_INFO_DEFAULT: 0 }, getBundleInfoForSelfSync: () => ({ versionCode: 1000000 }) };
-      export const preferences = { async getPreferences(){ return { getSync:()=>'', putSync(){}, async flush(){} }; } };
-      export const replyTranslationStore = { pauseAll(){}, resumeAll(){}, resetAll(){}, async loadLocalPrefs(){}, toggle(){}, retry(){}, async setDefaultReplyMode(){}, async fetchRemotePrefs(){ return { enabled:false, target:'zh-Hans', mail:true }; }, async saveRemotePrefs(){ return true; } };
-      export class ReplyTranslationOwner { constructor(scopeKey='', callDirect=async()=>({}), deviceId=async()=>'') { this.scopeKey=scopeKey; this.callDirect=callDirect; this.deviceId=deviceId; } }
-      export const url = {URL:{parseURL:value=>new URL(value)}};
-      export const util = {TextEncoder:class {static create(){return new this();}encodeInto(value){return new TextEncoder().encode(value);}},generateRandomUUID:()=> 'synthetic-operation-'+(++globalThis.clientTestUUID)};
-      export const tr = key => key; export const Strings = {refresh(){}}; export const i18n = {getSystemLanguage(){return 'zh-CN';},System:{setAppPreferredLanguage(value){globalThis.clientLanguageChanges?.push(value);}}};
-      export const segment = encodeURIComponent;
-      export const withSourceContext = text => text;
-      export const messageDisplay = text => text;
-      export const nativeNotifications = {async clear(){},features(){return ['elicitation'];}};
-      export const nativeLiveView = {async initialize(){},async receiveFleetEvent(){},async syncFromModel(){},async stopNow(){},setForeground(){}};
-      export function decodeContinuationState(){return undefined;}
-      export async function clearWidgetSnapshot(){}
-      export function scheduleWidgetSnapshotSync(){}
-      export const conversationTopicsStore = { forgetHub(){}, invalidate(){}, reconnect(){} };
-      export function parseReplyTokenUsage(){ return undefined; }
-      export class IndexedArchiveStore { allowHub(){} hubEpoch(){return 0;} scopeFor(h,m,e=0){return JSON.stringify([h,m,e]);} isOpen(){return false;} isScopeCurrent(){return true;} async open(){} async close(){} async purgeHub(){} async clearOnDemo(){} async search(){return [];} async indexConversations(){} async indexMessages(){} async indexKnowledge(){} }
-      export class LocalAiBridge { allowHub(){} async initialize(){} async release(){} async purgeHub(){} async indexImage(){return false;} async searchImages(){return [];} async answerFromArchive(){return {query:'',answer:'',engine:'extractive_fallback',citations:[],promptBytes:0,redactionCount:0,rejectedCrossScopeCount:0,truncated:false};} getDiagnostics(){return {localChatModelSupported:false,ragSupported:false,retrievalSupported:false,visionSearchSupported:false,activeRagEngine:'extractive_fallback',indexedImageCount:0,lastError:''};} }
-      export class ConfidentialVault { probeCapability(){return {capability:'SystemCapability.Security.ConfidentialSpace',capabilitySupported:false,enclaveAppConfigured:false,assetStoreReady:false,mode:'asset_store_fallback',lastProbeError:''};} async remove(){} async redactForLocalInference(_h,t){return {redactedText:t,redactionCount:0,categories:[],mode:'asset_store_fallback',enclaveUsed:false,fallbackReason:''};} }
-      export const nativePushKit = { diagnosticsSnapshot(){return {status:'idle',registered:false,hasToken:false,maskedToken:'',tokenLength:0,tokenFingerprint:'',lastCheckedAtMs:0,messageCount:0};}, async inspectToken(){return {status:'unavailable',registered:false,hasToken:false,maskedToken:'',tokenLength:0,tokenFingerprint:'',lastCheckedAtMs:0,messageCount:0};}, getTokenForCopy(){return '';} };
-    `};
-    if (url.endsWith('.ets')) return {format:'module', shortCircuit:true, source:stripTypeScriptTypes(readFileSync(new URL(url),'utf8').replace(/@ObservedV2\s*/g,'').replace(/@Trace\s+/g,''))};
-    return next(url, context);
-  }
-});
-registerSnapshotTaskpool();
-const {isHubStateKey}=await import('../entry/src/main/ets/core/StorageOwnership.ts');globalThis.clientIsHubStateKey=isHubStateKey;
 const contextReference=JSON.stringify({kind:'todo',id:'source',title:'Source'});
-globalThis.clientTestUUID=0;
 const { ClientModel } = await import('../entry/src/main/ets/models/ClientModel.ets');
 const createClient = testFixture(ClientModel, stopClientTimers);
 const { HubProfile, ResourceRow, Decision, ChatMessage } = await import('../entry/src/main/ets/models/Wire.ets');
 const { HttpFailure } = await import('client-boundary:../platform/HubTransport');
 const { InboxWorkspace } = await import('../entry/src/main/ets/models/InboxWorkspace.ets');
 const createInboxWorkspace = testFixture(InboxWorkspace, workspace => workspace.close());
-const { TodoWorkspace } = await import('../entry/src/main/ets/models/TodoWorkspace.ets');
+const { TodoWorkspace, taskManagerEntries, todoWorkspaceSource } = await import('../entry/src/main/ets/models/TodoWorkspace.ets');
+const { resolveTasksCapability } = await import('../entry/src/main/ets/core/TasksKernel.ts');
 const createTodoWorkspace = testFixture(TodoWorkspace, workspace => workspace.close());
 
 const {clientLocale,setClientLanguage}=await import('../entry/src/main/ets/core/ClientLocale.ts');
+
+function chatTotalFixture(manager = 'work') {
+  const model = createClient();
+  model.profile = new HubProfile('one');
+  model.profile.hubId = 'local';
+  model.profile.manager = manager;
+  model.rosterDefaultId = 'work';
+  model.connected = true;
+  const state = { reads: [], calls: [], refreshes: 0, events: [] };
+  model.queueRefresh = () => { state.refreshes++; };
+  model.observeEvents((_raw, type) => state.events.push(type));
+  model.repository = {
+    transport: {},
+    sessions: async () => [],
+    machines: async () => [],
+    async call(path) {
+      if (!path.startsWith('/api/v1/assistant?') && path !== '/api/v1/assistant') return {};
+      state.calls.push(path);
+      return state.reads.shift() ?? { manager: 'work' };
+    }
+  };
+  const snapshot = (count, manager = 'work') => ({ manager, sidebar: { unarchived_chat_count: count } });
+  const push = (count, manager = 'work') => model.event(JSON.stringify({ type: 'assistant_settings', ...snapshot(count, manager) }));
+  return { model, state, snapshot, push };
+}
+
+test('All Chats takes the unfiltered total from directory and settings reads, including zero and older hubs', async () => {
+  const { model, state, snapshot } = chatTotalFixture();
+  assert.equal(model.allChatsTotal(), '');
+  state.reads.push(snapshot(104));
+  await model.refresh();
+  assert.deepEqual(state.calls, ['/api/v1/assistant']);
+  assert.equal(model.conversations.length, 0);
+  assert.equal(model.allChatsTotal(), '104');
+  state.reads.push(snapshot(0));
+  await model.refreshAssistantSettings();
+  assert.equal(model.allChatsTotal(), '0');
+  state.reads.push({ manager: 'work', conversations: [{ id: 'one' }] });
+  await model.refreshAssistantSettings();
+  assert.equal(model.allChatsTotal(), '');
+  state.reads.push(snapshot(9), {});
+  await model.refreshAssistantSettings();
+  assert.equal(model.allChatsTotal(), '9');
+  await model.refreshAssistantSettings();
+  assert.equal(model.allChatsTotal(), '');
+});
+
+test('All Chats count-only messages never wake settings observers, refetch or change unrelated preferences', async () => {
+  const { model, state, snapshot, push } = chatTotalFixture();
+  const rev = model.assistantSettingsRevision, change = model.todoRead.change;
+  model.timelineHighlights = true;
+  model.event(JSON.stringify({ type: 'assistant_settings', event_seq: 51, ...snapshot(19) }));
+  assert.equal(model.allChatsTotal(), '19');
+  push(780);
+  push(0);
+  assert.equal(model.allChatsTotal(), '0');
+  assert.deepEqual(state.calls, []);
+  assert.deepEqual(state.events, []);
+  assert.equal(state.refreshes, 0);
+  assert.equal(model.assistantSettingsRevision, rev);
+  assert.equal(model.todoRead.change, change);
+  assert.equal(model.timelineHighlights, true);
+  model.event(JSON.stringify({ type: 'assistant_settings', manager: 'work', settings: { timeline_highlights: false } }));
+  assert.equal(model.timelineHighlights, false);
+  assert.equal(model.allChatsTotal(), '0');
+  assert.equal(state.refreshes, 1);
+  assert.deepEqual(state.events, ['assistant_settings']);
+  assert.deepEqual(state.calls, ['/api/v1/assistant?manager=work']);
+});
+
+test('All Chats ignores malformed or foreign pushes, and an invalid snapshot does not invent zero', async () => {
+  const { model, state, snapshot, push } = chatTotalFixture('');
+  push(12);
+  push(3, 'other');
+  push(4, '');
+  for (const bad of [-1, 2.5, false, '7', undefined, null, Number.MAX_SAFE_INTEGER + 1]) push(bad);
+  for (const sidebar of [null, 1, [], {}]) model.event(JSON.stringify({ type: 'assistant_settings', manager: 'work', sidebar }));
+  assert.equal(model.allChatsTotal(), '12');
+  assert.deepEqual(state.calls, []);
+  state.reads.push(snapshot(8, 'other'));
+  await model.refreshAssistantSettings();
+  assert.equal(model.allChatsTotal(), '12');
+  for (const bad of [-1, 0.1, true, '0', null, Number.MAX_SAFE_INTEGER + 1]) {
+    push(14);
+    state.reads.push(snapshot(bad));
+    await model.refreshAssistantSettings();
+    assert.equal(model.allChatsTotal(), '');
+  }
+  model.rosterDefaultId = '';
+  push(2);
+  assert.equal(model.allChatsTotal(), '');
+});
+
+test('All Chats protects live totals against both phases of a slow directory and late settings reads', async () => {
+  const { model, state, snapshot, push } = chatTotalFixture();
+  const sessions = deferred(), early = deferred();
+  model.repository.sessions = () => sessions.promise;
+  state.reads.push(snapshot(16));
+  const first = model.refresh();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(model.allChatsTotal(), '16');
+  push(0);
+  sessions.resolve([]);
+  await first;
+  assert.equal(model.allChatsTotal(), '0');
+  state.reads.push(early.promise);
+  const second = model.refresh();
+  push(17);
+  early.resolve(snapshot(5));
+  await second;
+  assert.equal(model.allChatsTotal(), '17');
+  const settings = deferred();
+  state.reads.push(settings.promise);
+  const last = model.refreshAssistantSettings();
+  push(17); // The same value is still a newer observation.
+  settings.resolve({ ...snapshot(8), timeline_highlights: true });
+  await last;
+  assert.equal(model.allChatsTotal(), '17');
+  assert.equal(model.timelineHighlights, true);
+});
+
+test('All Chats orders concurrent directory and settings responses by request, then accepts a fresh read', async () => {
+  const { model, state, snapshot } = chatTotalFixture();
+  const old = deferred();
+  state.reads.push(old.promise, snapshot(98));
+  const first = model.refresh();
+  await model.refreshAssistantSettings();
+  old.resolve(snapshot(7));
+  await first;
+  assert.equal(model.allChatsTotal(), '98');
+  const other = deferred();
+  state.reads.push(other.promise, snapshot(0));
+  const second = model.refreshAssistantSettings();
+  await model.refresh();
+  other.resolve(snapshot(4));
+  await second;
+  assert.equal(model.allChatsTotal(), '0');
+  state.reads.push(snapshot(11));
+  await model.refreshAssistantSettings();
+  assert.equal(model.allChatsTotal(), '11');
+});
+
+test('All Chats separates default managers, accounts, connections and replaced transports', async () => {
+  for (const swap of [
+    m => { m.profile.manager = 'second'; },
+    m => { m.profile.id = 'two'; },
+    m => { m.profile.hubId = 'remote'; },
+    m => { m.generation++; },
+    m => { m.rosterDefaultId = 'second'; }
+  ]) {
+    const { model, state, snapshot, push } = chatTotalFixture('');
+    push(30);
+    const old = deferred();
+    state.reads.push(old.promise);
+    const read = model.refreshAssistantSettings();
+    swap(model);
+    assert.equal(model.allChatsTotal(), '');
+    old.resolve(snapshot(2));
+    await read;
+    assert.equal(model.allChatsTotal(), '');
+    push(0, model.profile.manager || model.rosterDefaultId);
+    assert.equal(model.allChatsTotal(), '0');
+  }
+  const { model, state, snapshot, push } = chatTotalFixture();
+  push(66);
+  const old = deferred();
+  state.reads.push(old.promise);
+  const read = model.refresh();
+  model.repository.transport = {};
+  old.resolve(snapshot(2));
+  await read;
+  assert.equal(model.allChatsTotal(), '66');
+});
+
+function collaborationRolesFixture(initial, manager = 'work') {
+  const model = createClient();
+  model.profile = new HubProfile('synthetic-hub');
+  model.profile.manager = manager;
+  model.rosterDefaultId = manager || 'work';
+  model.connected = true;
+  model.queueRefresh = () => {};
+  const state = { flag: initial, reads: [], calls: [] };
+  const reply = () => state.flag === undefined ? { manager: 'work' } : { manager: 'work', collaboration_roles: state.flag };
+  model.repository = {
+    async call(path, method, body, _operation, admit, _ack, _verify, _empty, _max, headers) {
+      assert.ok(!admit || admit());
+      state.calls.push({ path, method, body, headers });
+      if (path.startsWith('/api/v1/model-roles')) {
+        return state.reads.shift() ?? { revision: 3, roles: { review: { description: 'Review a draft' } } };
+      }
+      if (method === 'PUT') {
+        assert.equal(typeof body.collaboration_roles, 'boolean');
+        if (body.expected_collaboration_roles !== state.flag) throw new HttpFailure(409, 'configuration_conflict');
+        state.flag = body.collaboration_roles;
+        const accepted = reply();
+        if (state.delayWrite) await state.delayWrite;
+        return accepted;
+      }
+      return reply();
+    }
+  };
+  return { model, state };
+}
+
+test('collaboration roles use a per-assistant CAS and never query role routes while off or unsupported', async () => {
+  for (const initial of [undefined, false]) {
+    const { model, state } = collaborationRolesFixture(initial);
+    assert.equal(model.collaborationRolesEnabled, false);
+    await model.loadCollaborationRoles();
+    await model.refreshAssistantSettings();
+    assert.equal(model.collaborationRolesSupported, typeof initial === 'boolean');
+    await model.loadCollaborationRoles(true);
+    assert.equal(await model.deleteCollaborationRole('review', 3), false);
+    assert.equal(await model.saveCollaborationRole('review', {
+      revision: 3, previousId: 'review', displayName: '', description: '', prompt: '', inherit: false, candidates: []
+    }), false);
+    assert.equal(state.calls.filter(({ path }) => path.startsWith('/api/v1/model-roles')).length, 0);
+
+    assert.equal(await model.setCollaborationRoles(true), initial === false);
+    if (initial === undefined) {
+      assert.equal(state.calls.some(({ method }) => method === 'PUT'), false);
+      continue;
+    }
+    const added = state.calls.find(({ method }) => method === 'PUT');
+    assert.deepEqual(added, {
+      path: '/api/v1/assistant?manager=work',
+      method: 'PUT', body: { collaboration_roles: true, expected_collaboration_roles: false },
+      headers: { 'X-Persona-Manager': 'work' }
+    });
+    await model.loadCollaborationRoles();
+    assert.equal(model.collaborationRoleCatalog.roles[0].id, 'review');
+    assert.equal(await model.setCollaborationRoles(false), true);
+    assert.equal(model.collaborationRoleCatalog, null);
+    const afterOff = state.calls.length;
+    await model.loadCollaborationRoles(true);
+    assert.ok(state.calls.slice(afterOff).every(({ path }) => !path.startsWith('/api/v1/model-roles')));
+    assert.equal(await model.setCollaborationRoles(true), true);
+    await model.loadCollaborationRoles();
+    assert.equal(model.collaborationRoleCatalog.roles[0].id, 'review');
+  }
+});
+
+test('assistant settings events scope collaboration roles and invalidate in-flight catalogue reads on disable', async () => {
+  const { model, state } = collaborationRolesFixture(true, '');
+  await model.refreshAssistantSettings();
+  assert.equal(model.collaborationRolesEnabledFor('work'), true);
+  assert.equal(model.collaborationRolesEnabledFor('other'), false);
+  let finish;
+  state.reads.push(new Promise((resolve) => { finish = resolve; }));
+  const pending = model.loadCollaborationRoles();
+  state.flag = false;
+  const beforeForeignEvent = state.calls.length;
+  model.event(JSON.stringify({ type: 'assistant_settings', manager: 'other' }));
+  assert.equal(state.calls.length, beforeForeignEvent);
+  model.event(JSON.stringify({ type: 'assistant_settings', manager: 'work' }));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(model.collaborationRolesEnabled, false);
+  finish({ revision: 3, roles: { review: { description: 'Review a draft' } } });
+  await pending;
+  assert.equal(model.collaborationRoleCatalog, null);
+  assert.equal(model.collaborationRoleLoading, false);
+});
+
+test('collaboration roles CAS conflict re-reads settings without overwriting the server value', async () => {
+  const { model, state } = collaborationRolesFixture(false);
+  await model.refreshAssistantSettings();
+  state.flag = true;
+  assert.equal(await model.setCollaborationRoles(true), false);
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(model.collaborationRolesConflict, true);
+  assert.equal(model.collaborationRolesEnabled, true);
+  assert.equal(state.calls.filter(({ method }) => method === 'PUT').length, 1);
+  assert.ok(state.calls.every(({ path }) => !path.startsWith('/api/v1/model-roles')));
+});
+
+test('a delayed collaboration roles CAS response cannot restore an already disabled catalogue', async () => {
+  const { model, state } = collaborationRolesFixture(false);
+  await model.refreshAssistantSettings();
+  let finish;
+  state.delayWrite = new Promise((resolve) => { finish = resolve; });
+  const pending = model.setCollaborationRoles(true);
+  assert.equal(state.flag, true);
+  state.flag = false;
+  model.event(JSON.stringify({ type: 'assistant_settings', manager: 'work' }));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(model.collaborationRolesEnabled, false);
+  finish();
+  assert.equal(await pending, false);
+  assert.equal(model.collaborationRolesEnabled, false);
+  await model.loadCollaborationRoles(true);
+  assert.ok(state.calls.every(({ path }) => !path.startsWith('/api/v1/model-roles')));
+});
+
 function fixture() {
   setClientLanguage('default');
   const model = createClient();
@@ -119,6 +324,242 @@ function fixture() {
   model.loadChat=async()=>{};
   return {model,writes};
 }
+
+test('delegated answers and side chats preserve machine, runtime session, and display row identities', () => {
+  const { model } = fixture();
+  const row = (machine, id, session) => ResourceRow.from({ machine_id: machine, id, session_id: session }, 'session');
+  const first = row('a', 'first', 'b:c');
+  const second = row('a:b', 'second', 'c');
+  const alias = row('a:b', 'different-display-id', 'c');
+  model.sessions = [first, second, alias];
+  model.capabilities = (candidate) => ({ canSend: candidate === second });
+  assert.equal(model.canChangeDelegatedAnswer({ machineId: 'a', sessionId: 'b:c' }), false);
+  assert.equal(model.canChangeDelegatedAnswer({ machineId: 'a:b', sessionId: 'c' }), true);
+
+  const side = createClient();
+  model.connected = false;
+  model.sideViews.add(side);
+  for (const manager of ['personal', 'new-manager']) {
+    model.profile.manager = manager;
+    side.selected = row('a:b', 'different-display-id', 'c');
+    side.selected.title = 'old';
+    model.syncSideViews();
+    assert.equal(side.selected, alias);
+  }
+});
+
+test('conversation lookups preserve the first exact or legacy machine match across roster replacements', () => {
+  const { model } = fixture();
+  const row = machine => ResourceRow.from({ machine_id: machine, id: 'display', session_id: 'runtime' }, 'conversation');
+  const foreign = row('foreign'), exact = row('chosen'), legacy = row('');
+  model.conversations = [foreign, legacy, exact];
+  assert.equal(model.revisionConversationRow(exact), legacy);
+  assert.equal(model.revisionConversationRow(legacy), foreign);
+  model.conversations = [foreign, exact, legacy];
+  assert.equal(model.revisionConversationRow(exact), exact);
+  assert.equal(model.revisionConversationRow(row('absent')), legacy);
+  model.conversations = [foreign, exact];
+  assert.equal(model.revisionConversationRow(row('absent')), undefined);
+});
+
+test('the hub dispatches scoped history errors to current and live side transcript readers', () => {
+  const { model } = fixture();
+  const active = [], side = [], retired = [];
+  model.transcript = { receive: frame => active.push(frame) };
+  model.sideViews.add({ retired: false, transcript: { receive: frame => side.push(frame) } });
+  model.sideViews.add({ retired: true, transcript: { receive: frame => retired.push(frame) } });
+  const scoped = { type: 'error', machine_id: 'machine-one', session_id: 'chat-one', code: 'bad_gateway' };
+  model.event(JSON.stringify(scoped));
+  model.event(JSON.stringify({ type: 'error', machine_id: 'machine-one' }));
+  model.event(JSON.stringify({ type: 'error', session_id: 'chat-one' }));
+  assert.deepEqual(active, [scoped]);
+  assert.deepEqual(side, [scoped]);
+  assert.deepEqual(retired, []);
+});
+
+test('Topics goes through the real repository PATCH to the announced public owner', async () => {
+  const { HubRepository } = await import('../entry/src/main/ets/models/HubRepository.ets');
+  const { model } = fixture();
+  model.profile.hubId = 'example-hub';
+  model.hydrateSessionListAfterHello = async () => {};
+  model.flushNotification = async () => {};
+  model.drainAutoSendOfflineQueue = async () => {};
+  const owner = { kind: 'hub_public', hub_scope: 'example-hub', manager_id: 'layout-carrier' };
+  const path = '/api/v1/navigation/placements';
+  const id = 'core/conversation.topics';
+  const region_id = 'core/conversation.header';
+  const entry = { id, visibility: 'more', binding: { hosts: ['harmony'] } };
+  const layout = { owner, revision: 'before', baseline: [], overrides: [] };
+  const recommendation = { digest: 'current-digest', baseline: [{ scope: 'global', region_id, entries: [entry] }] };
+  const target = { scope: 'harmony:compact', region_id, id };
+  const receipt = { layout: { ...layout, revision: 'after', baseline: [{ scope: target.scope, region_id, entries: [entry] }],
+    overrides: [{ scope: target.scope, region_id, entries: [{ id, visibility: 'hidden' }] }] } };
+  const requests = [];
+  const transport = {
+    hello() {},
+    async request(requestPath, method, body) {
+      requests.push({ path: requestPath, method, body });
+      return JSON.stringify(method === 'GET' ? { layout, recommendation } : receipt);
+    },
+  };
+  model.repository = new HubRepository({ managerId: 'personal' }, model.local, () => {}, 'personal', transport);
+  const greet = (fields = {}) => model.event(JSON.stringify({ type: 'hello', hub_id: owner.hub_scope, ...fields }));
+  greet({ features: ['ui_placements_v1'], ui_placements_owner: owner });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(model.publicPlacementEditorStatus, 'ready');
+  await model.editConversationHeader('compact', id, 'hidden');
+  assert.deepEqual(requests, [
+    { path, method: 'GET', body: '' },
+    { path, method: 'PATCH', body: JSON.stringify({ owner, revision: layout.revision, operations: [
+      { op: 'adopt_recommendation', revision: layout.revision, recommendation_digest: recommendation.digest,
+        confirmed: [{ target, leaf: 'binding' }] },
+      { op: 'set_visibility', target, visibility: 'hidden' },
+    ] }) },
+  ]);
+  assert.deepEqual(model.publicPlacementRead.layout, receipt.layout);
+  greet();
+  await model.editConversationHeader('regular', id, 'hidden');
+  assert.equal(model.publicPlacementEditorStatus, 'legacy');
+  assert.equal(requests.length, 2);
+});
+
+test('model style uses the same negotiated public path for GET, set and restore and stops writing on downgrade', async () => {
+  const { HubRepository } = await import('../entry/src/main/ets/models/HubRepository.ets');
+  const { model } = fixture();
+  model.profile.hubId = 'example-hub';
+  model.hydrateSessionListAfterHello = async () => {};
+  model.flushNotification = async () => {};
+  model.drainAutoSendOfflineQueue = async () => {};
+  const owner = { kind: 'hub_public', hub_scope: model.profile.hubId, manager_id: 'layout-carrier' };
+  const view = 'ui_placements_entry_presentation_v1', path = '/api/v1/navigation/placements';
+  const id = 'core/composer.model', region_id = 'core/composer.actions', scope = 'harmony:regular';
+  const target = { scope, region_id, id };
+  const baseline = [{ scope: 'global', region_id, entries: [{ id, visibility: 'pinned', binding: { hosts: ['harmony'] } }] }];
+  const layout = { owner, revision: 'initial', baseline, overrides: [] };
+  const recommendation = { digest: 'styles', baseline, entry_choices: [{ ...target, variants: ['full', 'compact'] }] };
+  const requests = [];
+  model.repository = new HubRepository({ managerId: 'personal' }, model.local, () => {}, 'personal', {
+    hello() {},
+    async request(url, method, body) {
+      requests.push([url, method, body && JSON.parse(body)]);
+      if (method === 'GET') return JSON.stringify({ layout, recommendation });
+      const set = JSON.parse(body).operations[0].op === 'set_entry_variant';
+      return JSON.stringify({ layout: { ...layout, revision: set ? 'changed' : 'restored',
+        overrides: set ? [{ scope, region_id, entries: [{ id, variant: 'compact' }] }] : [] } });
+    },
+  });
+  const greet = async features => {
+    model.event(JSON.stringify({ type: 'hello', hub_id: owner.hub_scope, features, ui_placements_owner: owner }));
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  await greet(['ui_placements_v1', view]);
+  await model.editComposerModelVariant('compact', 'compact');
+  await model.editComposerModelVariant('regular', 'compact');
+  await model.editComposerModelVariant('regular', 'restore');
+  assert.equal(model.publicPlacementRead.layout.revision, 'restored');
+  await greet(['ui_placements_v1']);
+  await model.editComposerModelVariant('regular', 'compact');
+  const negotiated = path + '?view=' + view;
+  assert.deepEqual(requests, [
+    [negotiated, 'GET', ''],
+    [negotiated, 'PATCH', { owner, revision: 'initial', operations: [{ op: 'set_entry_variant', target, variant: 'compact' }] }],
+    [negotiated, 'PATCH', { owner, revision: 'changed', operations: [{ op: 'clear_override', target, leaf: 'entry_variant' }] }],
+    [path, 'GET', ''],
+  ]);
+});
+
+test('private placement requests follow the active assistant generation and keep the public owner separate', async () => {
+  const { HubRepository } = await import('../entry/src/main/ets/models/HubRepository.ets');
+  const { model } = fixture();
+  const hub = 'example-hub', publicPath = '/api/v1/navigation/placements?view=ui_placements_entry_presentation_v1';
+  const privatePath = id => '/api/v1/managers/' + id + '/navigation/placements';
+  const publicOwner = { kind: 'hub_public', hub_scope: hub, manager_id: 'carrier' };
+  const privateOwner = id => ({ kind: 'assistant_private', hub_scope: hub, manager_id: id });
+  const id = 'saved-prompt/fill_draft/shared-id';
+  const region = 'core/composer.saved-prompts';
+  const privateRecommendation = { digest: 'prompts-now', baseline: [{ scope: 'global', region_id: region, entries: [
+    { id, visibility: 'more', binding: { hosts: ['harmony'] } },
+  ] }] };
+  const state = (owner, revision) => ({
+    layout: { owner, revision, baseline: [], overrides: [] },
+    recommendation: owner.kind === 'assistant_private' ? privateRecommendation : { digest: 'public', baseline: [] },
+  });
+  model.profile.hubId = hub;
+  model.profiles = [model.profile];
+  model.foreground = false;
+  model.hydrateSessionListAfterHello = async () => {};
+  model.flushNotification = async () => {};
+  model.drainAutoSendOfflineQueue = async () => {};
+  const requests = [];
+  const oldRead = deferred(), oldWrite = deferred(), writeStarted = deferred();
+  const install = (answerPrivate, answerWrite = () => Promise.reject(new Error('unexpected patch'))) => {
+    model.managers = ['personal', 'work'].map(id => ResourceRow.from({ id, online: true, ui_placements_v1: true }, 'manager'));
+    model.repository = new HubRepository({ managerId: model.profile.manager }, model.local, () => {}, 'personal', {
+      hello() {}, close() {},
+      async request(path, method, body) {
+        requests.push({ path, method, body: body && JSON.parse(body) });
+        if (path === publicPath) return JSON.stringify(state(publicOwner, 'public-revision'));
+        return JSON.stringify(await (method === 'GET' ? answerPrivate() : answerWrite()));
+      },
+    });
+  };
+  const greet = (supported = true) => model.event(JSON.stringify({ type: 'hello', hub_id: hub, ...supported && {
+    ui_placements_owner: publicOwner, features: ['ui_placements_v1', 'ui_placements_entry_presentation_v1'],
+  } }));
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  const open = async (manager, revision) => {
+    const selecting = model.selectManager(manager);
+    assert.equal(model.privatePlacementRead, undefined, 'selection clears the snapshot synchronously');
+    await selecting;
+    install(async () => state(privateOwner(manager), revision), () => {
+      writeStarted.resolve();
+      return oldWrite.promise;
+    });
+    greet();
+    await tick();
+    assert.equal(model.activePrivatePlacements().layout.revision, revision);
+  };
+
+  install(() => oldRead.promise);
+  greet();
+  await open('work', 'work-first');
+  await open('personal', 'personal-new');
+  oldRead.resolve(state(privateOwner('personal'), 'personal-old'));
+  await tick();
+  assert.equal(model.activePrivatePlacements().layout.revision, 'personal-new');
+  const write = model.editSavedPromptPlacement('compact', id, 'pinned');
+  await Promise.race([writeStarted.promise, write]);
+  const target = { scope: 'harmony:compact', region_id: region, id };
+  assert.deepEqual(requests.at(-1), { path: privatePath('personal'), method: 'PATCH', body: {
+    owner: privateOwner('personal'), revision: 'personal-new', operations: [
+      { op: 'adopt_recommendation', revision: 'personal-new', recommendation_digest: 'prompts-now',
+        confirmed: [{ target, leaf: 'binding' }] },
+      { op: 'set_visibility', target, visibility: 'pinned' },
+    ],
+  } });
+  await open('work', 'work-new');
+  await open('personal', 'personal-current');
+  oldWrite.resolve({ layout: state(privateOwner('personal'), 'old-patch-receipt').layout });
+  await write;
+  assert.equal(model.activePrivatePlacements().layout.revision, 'personal-current');
+  assert.equal(model.publicPlacementRead.layout.revision, 'public-revision');
+
+  const before = requests.length;
+  model.event(JSON.stringify({ type: 'ui_placements_changed', owner: privateOwner('work') }));
+  model.event(JSON.stringify({ type: 'assistant_saved_prompts', manager: 'work' }));
+  await tick();
+  assert.equal(requests.length, before);
+  model.event(JSON.stringify({ type: 'assistant_saved_prompts', manager: 'personal' }));
+  await tick();
+  assert.deepEqual(requests.slice(before).map(item => item.path), [privatePath('personal')]);
+
+  greet(false);
+  await model.editSavedPromptPlacement('compact', id, 'hidden');
+  assert.equal(model.privatePlacementEditorStatus, 'legacy');
+  assert.equal(model.activePrivatePlacements(), undefined);
+  assert.equal(requests.length, before + 1);
+});
+
 test('an accepted hub hello selects picture limits by the destination session agent', () => {
   const model = createClient();
   model.profile.hubId = 'hub-a';
@@ -236,6 +677,7 @@ test('opening a transcript starts its history read without waiting for Hub decis
   model.repository.decisions=()=>decisions.promise;
   model.transcriptKey=model.target();
   let reads=0;
+  model.transcriptOwner=()=>true;
   model.transcript={latest(){reads++;return history.promise;},close(){}};
   const loading=model.showConversation(model.selected);
   assert.equal(reads,1);
@@ -263,6 +705,19 @@ test('a cached transcript preview publishes only into the selection that request
   model.selected = first;
   await model.restoreCachedTranscript(first);
   assert.deepEqual(seen, [['Local preview']]);
+});
+
+test('only a locally staged message notifies its composer, before transport starts', async () => {
+  const {model} = fixture();
+  const events = [];
+  const staged = () => { events.push('staged'); throw new Error('view detached'); };
+  model.repository.send = async () => { events.push('transport'); return {ok:true}; };
+  model.prepareMessageText = () => 'x'.repeat(100001);
+  assert.equal(await model.send(undefined, undefined, staged), false);
+  assert.deepEqual(events, []);
+  model.prepareMessageText = text => text;
+  assert.equal(await model.send(undefined, undefined, staged), true);
+  assert.deepEqual(events, ['staged', 'transport']);
 });
 
 test('send feedback belongs to the current input and distinguishes acceptance, transcript echo and actual reply', async () => {
@@ -355,6 +810,22 @@ test('the Beautiful work header starts only after the accepted send has its own 
   assert.equal(model.sendFeedbackWorkHeader(),false);
 });
 
+test('a folded child request joins its parent chat and keeps the child as its answer target', () => {
+  const { model } = fixture();
+  const mid = model.selected.machine, sid = model.selected.session;
+  const raw = [
+    { id: 'own', kind: 'permission', machine_id: mid, session_id: sid },
+    { id: 'child', kind: 'question', machine_id: mid, session_id: 'child-session', folded_under: sid, session_title: 'Port the card' },
+    { id: 'remote-child', kind: 'plan', machine_id: 'other-mac', session_id: 'remote', folded_under: sid, folded_under_machine_id: mid },
+    { id: 'elsewhere', kind: 'permission', machine_id: mid, session_id: 'child-session', folded_under: 'another-parent' },
+    { id: 'unfolded', kind: 'permission', machine_id: mid, session_id: 'child-session' }
+  ];
+  model.decisionRefreshSequence = 1;
+  model.replacePendingDecisions(raw, model.selected, model.target(), model.connectionGeneration(), model.scope(), 1);
+  assert.deepEqual(model.pendingDecisions.map(r => [r.id, r.machine, r.session]),
+    [['own', mid, sid], ['child', mid, 'child-session'], ['remote-child', 'other-mac', 'remote']]);
+});
+
 test('a follow-up during Agent approvals sends once to the active session and leaves every request unanswered', async () => {
   const { model, writes } = fixture();
   delete model.canSend;
@@ -424,6 +895,7 @@ test('the phone drawer reads current non-quiet open to-dos before opening the li
   const {model} = fixture();
   const reads = [], repo = {todos() { const result = deferred(); reads.push(result); return result.promise; }};
   const row = (id, extra={}) => ResourceRow.from({id,manager:'personal',...extra},'todo');
+  model.repository = repo;
   const refresh = () => model.refreshPhoneList('todo', repo, model.generation, model.scope(), false);
   const first = refresh(), concurrent = refresh();
   assert.equal(reads.length, 1);
@@ -466,12 +938,14 @@ function heldFixture() {
 
 function heldDeleteView(model, translate = key => key) {
   const source = readFileSync(new URL('../entry/src/main/ets/components/Conversation.ets',import.meta.url),'utf8');
-  assert.match(source,/onClick\(\(\) => this\.confirmHeldDelete\(message\)\)\.id\('chat\.held\.cancel\.'/);
+  const hostSource = readFileSync(new URL('../entry/src/main/ets/components/ConversationInteractionHost.ets',import.meta.url),'utf8');
+  assert.match(source,/onCancelHeld:\s*\(target:\s*ChatMessage\):\s*void\s*=>\s*this\.confirmHeldDelete\(target\)/);
+  assert.match(hostSource,/onClick\(\(\) => this\.onCancelHeld\(this\.message\)\)\s*\.id\('chat\.held\.cancel\.'/);
   const method = source.match(/^  private confirmHeldDelete\(message: ChatMessage\): void \{[\s\S]*?^  \}/m);
   assert.ok(method);
   const View = new Function('tr','return '+stripTypeScriptTypes('class HeldView { '+method[0]+' }'))(translate);
   const view = new View();
-  view.model=model; view.sendCurrent=()=>true; view.revisionVisibilityRevision=1;
+  view.model=model; view.sendCurrent=()=>true; view.messages={revisionVisibilityRevision:1};
   view.getUIContext=()=>({showAlertDialog:dialog=>{view.dialog=dialog;}});
   return view;
 }
@@ -502,7 +976,7 @@ test('held Agent native delete confirmation rechecks manager state, ownership an
     if(change==='row')update([held('x','failed','Not sent.')]);
     if(change==='removed')update([]);
     if(change==='reconnect')model.generation++;
-    if(change==='hidden-and-shown')view.revisionVisibilityRevision++;
+    if(change==='hidden-and-shown')view.messages.revisionVisibilityRevision++;
     if(change==='route')view.sendCurrent=()=>false;
     if(change==='read-only')update([entry],{read_only:true});
     if(change==='model')view.model=heldFixture().model;
@@ -1560,8 +2034,20 @@ test('demo answer and stop acknowledgements refresh the selected roster and reta
  assert.equal(model.sessions.find(row=>row.id===review.id).data().status,'interrupted');assert.equal(model.draft,'Keep this draft');assert.equal(model.sourceContext,'Keep this source');
 });
 
-test('the demo todo workspace projects its waiting agent and opens the linked plan',async()=>{
- const model=createClient();model.useDemo();const workspace=createTodoWorkspace();await workspace.open(model);
+test('the demo advertises Core Tasks alongside Personal To-dos and serves the waiting task', async () => {
+  const model = createClient();
+  model.useDemo();
+  assert.equal(todoWorkspaceSource(model), 'personal_todos');
+  assert.equal(resolveTasksCapability({ roster: taskManagerEntries(model), targetManager: 'demo' }).canWrite, true);
+  const detail = await model.repo().call('/api/v1/tasks/demo-todo-release');
+  assert.equal(detail.task.phase, 'needs_you');
+  assert.equal(detail.task.agents[0].session_id, 'demo-agent-review');
+});
+
+test('the legacy todo workspace projects its waiting agent and opens the linked plan',async()=>{
+ const model=createClient();model.useDemo();
+ model.managers = [ResourceRow.from({ id: 'demo', online: true }, 'manager')];
+ const workspace=createTodoWorkspace();await workspace.open(model);
  const waiting=workspace.items.find(todo=>todo.id==='demo-todo-release');assert.ok(waiting);assert.equal(workspace.state(waiting),'needs_you');
  await workspace.openRow(waiting);
  const agent=waiting.activeAgents()[0];assert.ok(agent);assert.equal(agent.sessionId,'demo-agent-review');
@@ -2152,6 +2638,287 @@ test('unchanged paged sessions avoid snapshot rewrites while changed chats and f
   assert.ok(JSON.parse(await model.local.get('snapshot:'+model.scope())).conversations.some(r=>r.title==='Renamed'));
 });
 
+test('the sidebar move button saves unavailable page slots within the navigation limit', async t => {
+  const { DEFAULT_HARMONY_SIDEBAR_KEYS: defaults, SIDEBAR_PAGES_MAX: limit } = await import('../entry/src/main/ets/core/SidebarNavigation.ts');
+  const { HubRepository } = await import('../entry/src/main/ets/models/HubRepository.ets');
+  const editorFile = '../entry/src/main/ets/components/SidebarLayoutSettings.ets';
+  const hooks = registerSidebarGroupHost();
+  let SidebarLayoutSettings, sidebarPageTitle;
+  try { ({ SidebarLayoutSettings, sidebarPageTitle } = await import(editorFile)); }
+  finally { hooks.deregister(); }
+  // Execute the row's actual button binding. ArkUI supplies the row key and index on device.
+  const props = readFileSync(new URL(editorFile, import.meta.url), 'utf8').match(/\bLayoutMoveButtons\((\{[\s\S]*?\})\)/)?.[1];
+  assert.ok(props, 'the sidebar row must mount move buttons');
+  const bindButtons = new Function('sidebarPageTitle', 'key', 'index', 'return ' + stripTypeScriptTypes(`(${props})`));
+
+  const foreign = 'p:calendar/week';
+  const first = ['home', foreign, 'agents', 'health', 'projects'];
+  const rest = defaults.filter(key => !first.includes(key));
+  const full = Array.from({ length: limit }, (_, i) => 'p:calendar/view' + i);
+  for (const [name, order, expected] of [
+    ['foreign, omitted and hidden slots', [...first, ...rest], ['projects', foreign, 'agents', 'health', 'home', ...rest]],
+    ['full saved list', full, [...full.slice(0, limit - defaults.length), 'projects', 'agents', 'home', ...defaults.slice(3)]]
+  ]) await t.test(name, async t => {
+    const pages = { order, shown: ['agents'], hidden: ['health'], more: false, assign: { [foreign]: 'u:1' },
+      groups: [{ id: 'u:1', title: 'Work' }], future_page_field: { compact: false } };
+    const model = createClient();
+    model.profile = new HubProfile('test-hub'); model.connected = true; model.features = ['navigation_sidebar_visibility_v1'];
+    const writes = [];
+    model.repository = new HubRepository({ hubId: model.profile.id, managerId: 'assistant' }, model.local, () => {}, 'assistant', {
+      async request(path, method, body) { writes.push([path, method, JSON.parse(body)]); return body; }
+    });
+    model.applyNavigationConfig({ pages, sidebar_omitted: ['agents'], start: 'kb' });
+    const editor = Object.assign(new SidebarLayoutSettings(), { model });
+    const save = t.mock.method(model, 'saveNavigationPatch'); // call through and await the button handler's fire-and-forget save
+    assert.deepEqual(editor.rows.pages.slice(0, 2), ['home', 'projects']);
+    const key = editor.rows.pages[0];
+    const buttons = bindButtons.call(editor, sidebarPageTitle, key, 0);
+    assert.equal(buttons.canMoveUp, false); assert.equal(buttons.canMoveDown, true);
+    buttons.onMove(-1);
+    assert.equal(save.mock.callCount(), 0);
+    buttons.onMove(1);
+    assert.equal(save.mock.callCount(), 1);
+    assert.equal(await save.mock.calls[0].result, true);
+    assert.deepEqual(writes, [['/api/v1/navigation', 'PUT', { pages: { ...pages, order: expected } }]]);
+    assert.deepEqual(model.sidebarPagesConfig().order, expected);
+    assert.deepEqual(model.sidebarOmitted(), ['agents']);
+  });
+});
+
+test('a roster refresh cannot undo the group reread after a refused edit', async t => {
+  const { HubRepository } = await import('../entry/src/main/ets/models/HubRepository.ets');
+  const hooks = registerSidebarGroupHost();
+  let ConversationGroupActions, SidebarGroupList, ScheduledChatOrigins;
+  try {
+    ({ ConversationGroupActions } = await import('../entry/src/main/ets/models/AllChatActions.ets'));
+    ({ SidebarGroupList } = await import('../entry/src/main/ets/components/SidebarConversationGroups.ets'));
+    ({ ScheduledChatOrigins } = await import('../entry/src/main/ets/models/AssistantRecentChats.ets'));
+  } finally { hooks.deregister(); }
+
+  for (const phase of ['early publication', 'final publication']) await t.test(phase, async () => {
+    const model = createClient(), manager = 'desk', machine = 'computer';
+    model.profile = new HubProfile('test-hub'); model.profile.manager = manager; model.connected = true;
+    model.features = ['sessions_list'];
+    const chat = (id, tags, title = id) => ({ session_id: id, machine_id: machine, tags, title });
+    const profile = (tag, rows) => ({ manager, machine_id: machine, conversation_groups_conditional: true,
+      conversation_groups: [{ tag, color: 'blue' }], conversations: rows });
+    const steady = chat('confirmed', ['plans', 'steady']);
+    const initial = profile('planning', [chat('member', ['planning', 'keep']), chat('other', ['note']), steady]);
+    const delayed = profile('planning', [{ ...chat('member', ['planning', 'keep'], 'Roster title'), unread: true },
+      chat('other', ['note']), chat('confirmed', ['stale']), chat('added', ['from roster'])]);
+    const winner = profile('plans', [chat('member', ['plans', 'keep']), steady]);
+    let current = initial, hold = false;
+    const assistant = deferred(), releaseAssistant = deferred(), machines = deferred(), releaseMachines = deferred();
+    const scoped = [], writes = [];
+    const transport = { async request(path, method, body, id, _max, _timeout, headers) {
+      if (method !== 'GET') {
+        writes.push({ path, method, body: JSON.parse(body), id, manager: headers?.['X-Persona-Manager'] });
+        throw new HttpFailure(409, 'conversation_groups_changed', false);
+      }
+      if (path === '/api/v1/assistant') {
+        if (headers?.['X-Persona-Manager']) { scoped.push(headers['X-Persona-Manager']); return JSON.stringify(current); }
+        const bytes = JSON.stringify(hold ? delayed : current);
+        if (hold) { assistant.resolve(); await releaseAssistant.promise; }
+        return bytes;
+      }
+      if (path.startsWith('/api/v1/sessions?')) return JSON.stringify({ sessions: [], total: 0, revision: 'r1' });
+      if (path === '/api/v1/machines' && hold) { machines.resolve(); await releaseMachines.promise; }
+      return '{}';
+    } };
+    const repo = new HubRepository({ hubId: model.profile.id, managerId: manager }, model.local, () => {}, manager, transport);
+    model.repository = repo;
+    await model.refresh();
+    const actions = new ConversationGroupActions(), sidebar = new SidebarGroupList(), history = new ScheduledChatOrigins([], []);
+    const bind = async () => { actions.bind(model); await new Promise(resolve => setImmediate(resolve)); };
+    const display = () => {
+      const { recent } = sidebar.project(model, model.conversations, history, actions, -1);
+      return { groups: sidebar.sections.map(s => [s.group.tag, s.rows.map(r => r.value.session)]), recent: recent.map(r => r.session) };
+    };
+    await bind();
+    assert.deepEqual(display(), { groups: [['planning', ['member']]], recent: ['confirmed', 'other'] });
+    hold = true;
+    const refresh = model.refresh();
+    try {
+      await waitForRequest(assistant.promise, refresh);
+      if (phase === 'final publication') { releaseAssistant.resolve(); await waitForRequest(machines.promise, refresh); }
+      current = winner;
+      assert.equal(await actions.ungroup(actions.actionSnapshot(), 'planning'), 'request_updated');
+      await bind();
+      const expected = { groups: [['plans', ['confirmed', 'member']]], recent: ['added', 'other'] };
+      assert.deepEqual(display(), { ...expected, recent: phase === 'final publication' ? expected.recent : ['other'] });
+      assert.deepEqual(scoped, [manager, manager]);
+      assert.equal(writes.length, 1);
+      const { id, ...write } = writes[0];
+      assert.deepEqual(write, { path: '/api/v1/assistant/conversation-groups', method: 'PUT', manager,
+        body: { conversation_groups: [], expected_conversation_groups: initial.conversation_groups } });
+      assert.equal(repo.mutations.record(id).state, 'failed');
+      releaseAssistant.resolve(); await waitForRequest(machines.promise, refresh);
+      if (phase === 'early publication') assert.deepEqual(display(), expected, 'first roster publication');
+      releaseMachines.resolve(); await refresh;
+      assert.deepEqual(display(), expected, 'final roster publication');
+      assert.deepEqual(model.conversations.map(row => row.readData()), [
+        { ...delayed.conversations[0], tags: ['plans', 'keep'] }, delayed.conversations[1], steady, delayed.conversations[3]]);
+      // A subsequent ordinary refresh is not fenced by the earlier group read.
+      hold = false; current = profile('plans', [chat('member', ['later']), chat('other', ['plans', 'note'])]);
+      await model.refresh();
+      assert.deepEqual(display(), { groups: [['plans', ['other']]], recent: ['member'] });
+    } finally { releaseAssistant.resolve(); releaseMachines.resolve(); await refresh; }
+    assert.equal(writes.length, 1, 'display recovery must never repeat the refused write');
+    assert.equal(repo.mutations.record(writes[0].id).state, 'failed');
+  });
+});
+
+// Exercise both publications of ClientModel.refresh(), the actual group actions, and their shared repository journal.
+const groupChat = (session_id, tags, fields = {}) => ({ session_id, machine_id: 'computer', title: session_id, tags, ...fields });
+const groupProfile = (conversations, names = ['A', 'B', 'C']) => ({ manager: 'desk', machine_id: 'computer',
+  conversation_groups_conditional: true, conversation_groups: names.map(tag => ({ tag, color: 'blue' })), conversations });
+const turn = () => new Promise(resolve => setImmediate(resolve));
+function heldGroupReply() {
+  const started = deferred(), release = deferred();
+  return { started: started.promise, release: release.resolve, read: async () => { started.resolve(); return release.promise; } };
+}
+async function groupRosterFixture(rows) {
+  const { HubRepository } = await import('../entry/src/main/ets/models/HubRepository.ets');
+  const hooks = registerSidebarGroupHost();
+  let api;
+  try { api = await import('../entry/src/main/ets/models/AllChatActions.ets'); } finally { hooks.deregister(); }
+  const model = createClient(); model.profile = new HubProfile('test-hub'); model.profile.manager = 'desk';
+  model.connected = true; model.features = ['sessions_list'];
+  const state = { ordinary: () => groupProfile(rows), scoped: () => groupProfile(rows), change: () => ({ ok: true, changed: true }),
+    sessions: () => ({ sessions: [], total: 0, revision: 'r1' }), machines: () => ({ machines: [] }), scopedReads: 0, writes: [] };
+  const transport = { async request(path, method, body, id, _max, _timeout, headers) {
+    const manager = headers?.['X-Persona-Manager'];
+    if (method !== 'GET') {
+      state.writes.push({ path, method, body: JSON.parse(body), id, manager }); return JSON.stringify(await state.change());
+    }
+    if (path === '/api/v1/assistant') {
+      if (manager) { assert.equal(manager, 'desk'); state.scopedReads++; return JSON.stringify(await state.scoped()); }
+      return JSON.stringify(await state.ordinary());
+    }
+    if (path.startsWith('/api/v1/sessions?')) return JSON.stringify(await state.sessions());
+    if (path === '/api/v1/machines') return JSON.stringify(await state.machines());
+    return '{}';
+  } };
+  const repo = new HubRepository({ hubId: model.profile.id, managerId: 'desk' }, model.local, () => {}, 'desk', transport);
+  model.repository = repo;
+  const actions = new api.ConversationGroupActions(), bind = async () => { actions.bind(model); await turn(); };
+  const ready = async () => { await model.refresh(); await bind(); assert.ok(actions.actionSnapshot()); };
+  const live = () => model.conversations.map(row => row.readData());
+  const cached = async () => JSON.parse(await model.local.get('snapshot:' + model.scope())).conversations.map(row => JSON.parse(row.raw));
+  return { model, state, actions, repo, live, cached, bind, ready, target: row => new api.ChatActionTarget(model, row) };
+}
+
+test('a group gesture keeps the clicked owner when two roster rows share machine and session', async () => {
+  const local = groupChat('same', ['A'], { manager: 'desk', title: 'Desk chat' });
+  const other = groupChat('same', ['A'], { manager_id: 'other', title: 'Other chat' });
+  const { model, state, actions, ready, target } = await groupRosterFixture([local, other]); await ready();
+  const clicked = target(model.conversations.find(row => row.title === other.title));
+  const result = await actions.move(actions.actionSnapshot(), clicked, 'B');
+  assert.deepEqual({ result, writes: state.writes.map(w => [w.manager, w.path]) }, { result: 'request_updated', writes: [] });
+  assert.deepEqual(model.conversations.map(row => row.readData()), [local, other]);
+  assert.equal(await actions.move(actions.actionSnapshot(), target(model.conversations[0]), 'B'), '');
+  assert.deepEqual(state.writes.map(w => [w.manager, w.path]), [['desk', '/api/v1/assistant/conversations/same/group']]);
+  assert.deepEqual(model.conversations[1].readData(), other);
+});
+
+test('a move receipt does not replace roster evidence or the offline copy with predicted tags', async t => {
+  for (const evidence of ['ordinary tag', 'later group', 'later group after scoped read']) await t.test(evidence, async () => {
+    const { model, state, actions, repo, live, cached, bind, ready, target } = await groupRosterFixture([groupChat('s', ['A'])]);
+    await ready();
+    const broad = heldGroupReply(), machines = heldGroupReply(), received = deferred();
+    const peerMoved = evidence !== 'ordinary tag';
+    const reported = groupChat('s', [peerMoved ? 'C' : 'A', 'note'], { title: 'Roster title', unread: true });
+    const winner = { ...reported, tags: [peerMoved ? 'C' : 'B', 'note'] };
+    // The ordinary response was sampled before the write, or a peer moved the chat again after the receipt.
+    state.ordinary = !peerMoved ? async () => { const sample = structuredClone(reported); await broad.read(); return groupProfile([sample]); } : broad.read;
+    state.machines = machines.read;
+    const refresh = model.refresh();
+    try {
+      await waitForRequest(broad.started, refresh);
+      if (evidence === 'later group after scoped read') {
+        state.scoped = () => groupProfile([groupChat('s', ['A', 'original'])]); assert.equal(await actions.refresh(actions.owner), true);
+      }
+      const readsBeforeWrite = state.scopedReads;
+      state.change = () => { received.resolve(); return { ok: true, changed: true }; };
+      const move = actions.move(actions.actionSnapshot(), target(model.conversations[0]), 'B');
+      await waitForRequest(received.promise, move); assert.equal(await move, '');
+      broad.release(groupProfile([reported])); await waitForRequest(machines.started, refresh);
+      const early = live(); machines.release({}); await refresh;
+      const surfaces = [early, live(), await cached()];
+      const facts = surface => surface.map(({ tags, ...fields }) => ({ ...fields, ordinary: tags.filter(tag => !['A', 'B', 'C'].includes(tag)),
+        peerGroup: peerMoved && tags.includes('C') }));
+      assert.deepEqual(surfaces.map(facts), Array.from({ length: 3 }, () => facts([reported])), 'first, final and saved roster');
+      state.scoped = () => groupProfile([winner]); await bind();
+      assert.deepEqual(live(), [winner]); assert.equal(state.scopedReads, readsBeforeWrite + 1);
+      assert.deepEqual(state.writes.map(w => [w.method, w.path, w.manager, w.body]), [['PUT', '/api/v1/assistant/conversations/s/group', 'desk',
+        { group: 'B', expected_conversation_groups: groupProfile([]).conversation_groups }]]);
+      assert.equal(repo.mutations.record(state.writes[0].id).state, 'done');
+    } finally { broad.release(groupProfile([reported])); machines.release({}); await refresh; }
+  });
+});
+
+test('a roster publication between the conflict reread and its reply is not a local membership edit', async () => {
+  const { model, state, actions, repo, live, cached, ready } = await groupRosterFixture([groupChat('s', ['A'])]); await ready();
+  const broad = heldGroupReply(), scoped = heldGroupReply(), machines = heldGroupReply();
+  const stale = groupChat('s', ['B'], { title: 'Roster title', unread: true }), winner = { ...stale, tags: ['C', 'note'] };
+  const sample = groupProfile([stale]); state.ordinary = async () => { await broad.read(); return sample; }; state.machines = machines.read;
+  const refresh = model.refresh(); let reread;
+  try {
+    await waitForRequest(broad.started, refresh);
+    state.change = () => { throw new HttpFailure(409, 'conversation_groups_changed', false); };
+    assert.equal(await actions.ungroup(actions.actionSnapshot(), 'A'), 'request_updated');
+    state.scoped = async () => { const sampled = groupProfile([groupChat('s', winner.tags)]); await scoped.read(); return sampled; };
+    reread = actions.refresh(actions.owner); await waitForRequest(scoped.started, reread);
+    broad.release(); await waitForRequest(machines.started, refresh); assert.deepEqual(live(), [stale]);
+    scoped.release(); assert.equal(await reread, true); const afterScoped = live();
+    machines.release({}); await refresh;
+    assert.deepEqual([afterScoped, live(), await cached()], [[winner], [winner], [winner]]);
+    assert.equal(state.writes.length, 1); assert.equal(repo.mutations.record(state.writes[0].id).state, 'failed');
+  } finally { broad.release(); scoped.release(); machines.release({}); await refresh; await reread; }
+});
+
+test('a scoped observation of a cold row waits for roster identity without inserting a missing chat', async () => {
+  const { model, state, actions, live, cached, ready } = await groupRosterFixture([]); await ready();
+  const broad = heldGroupReply(), machines = heldGroupReply(); state.ordinary = broad.read; state.machines = machines.read;
+  const refresh = model.refresh(), stale = groupChat('new', ['A'], { title: 'First title', unread: true });
+  try {
+    await waitForRequest(broad.started, refresh);
+    state.scoped = () => groupProfile([groupChat('new', ['C', 'note']), groupChat('absent', ['C'])]);
+    assert.equal(await actions.refresh(actions.owner), true); assert.deepEqual(live(), []);
+    broad.release(groupProfile([stale])); await waitForRequest(machines.started, refresh); const early = live();
+    machines.release({}); await refresh;
+    const expected = [{ ...stale, tags: ['C', 'note'] }]; assert.deepEqual([early, live(), await cached()], [expected, expected, expected]);
+    assert.equal(state.writes.length, 0);
+  } finally { broad.release(groupProfile([stale])); machines.release({}); await refresh; }
+});
+
+test('a rename rereads membership even when no local row predicted the rename', async () => {
+  const { state, actions, live, bind, ready } = await groupRosterFixture([groupChat('s', ['note'])]); await ready();
+  const winner = groupChat('s', ['New', 'note']);
+  state.scoped = () => groupProfile([winner], ['New', 'B', 'C']);
+  assert.equal(await actions.rename(actions.actionSnapshot(), 'A', 'New'), '');
+  await bind(); assert.deepEqual({ reads: state.scopedReads, rows: live() }, { reads: 2, rows: [winner] });
+  assert.equal(state.writes.length, 1); assert.equal(state.writes[0].path, '/api/v1/assistant/conversation-groups/rename');
+});
+
+test('a cold assistant response survives a failed session page unless a newer roster takes ownership', async t => {
+  for (const superseded of [false, true]) await t.test(superseded ? 'new roster' : 'no successor', async () => {
+    const { model, state, live } = await groupRosterFixture([]), broad = heldGroupReply(), sessions = heldGroupReply();
+    state.ordinary = broad.read; state.sessions = async () => { await sessions.read(); throw new HttpFailure(500, 'sessions_unavailable', false); };
+    const refresh = model.refresh(), late = groupChat('old', ['A']), newer = groupChat('new', ['B']);
+    try {
+      await waitForRequest(broad.started, refresh); sessions.release(); await refresh;
+      assert.ok(model.connected); assert.deepEqual(live(), []);
+      if (superseded) {
+        state.sessions = () => ({ sessions: [], total: 0, revision: 'r2' }); state.ordinary = () => groupProfile([newer]);
+        await model.refresh(); assert.deepEqual(live(), [newer]);
+      }
+      broad.release(groupProfile([late])); await turn();
+      assert.deepEqual(live(), [superseded ? newer : late]); assert.equal(state.writes.length, 0);
+    } finally { sessions.release(); broad.release(groupProfile([late])); await refresh; }
+  });
+});
+
 test('a local workspace name survives saving without changing the paired Hub name or another profile', async () => {
   const model = new ClientModel();
   const first = new HubProfile('one', 'Original'), second = new HubProfile('two', 'Original');
@@ -2223,6 +2990,42 @@ test('Codex takeover uses a fresh plan, confirms an active turn, and never sends
   }
 });
 
+test('generic takeover stays fail-closed for descriptor driver kind until the driver transport lands', async () => {
+  const {model} = fixture();
+  const row = model.selected;
+  const calls = [];
+  model.repository.call = async (path, method) => { calls.push([path, method]); return {}; };
+
+  // A descriptor-declared generic driver takeover must not be advertised through
+  // the Codex-only takeOverSession() transport (W7-2 adds the driver route).
+  row.raw = JSON.stringify({
+    agent: 'acme/bot',
+    driver: { family: 'acme/bot', takeover: { supported: true, kind: 'driver' } },
+    capabilities: { read: true, takeover: { running: false, can_resume: true } }
+  });
+  assert.equal(model.takeoverOffered(), false);
+  assert.equal(model.takeoverCanResume(), false);
+  assert.equal(await model.takeOverSession(false, async () => true, () => true), undefined);
+  assert.deepEqual(calls, []);
+
+  // The wired Codex transport remains advertised and usable.
+  row.raw = JSON.stringify({
+    agent: 'codex', source_kind: 'codex_history',
+    capabilities: { read: true, takeover: { running: false, can_resume: true } }
+  });
+  assert.equal(model.takeoverOffered(), true);
+  assert.equal(model.takeoverCanResume(), true);
+
+  // A descriptor explicitly kinded driver but supported via the codex family is
+  // still not routed through the generic Codex offer unless kind is codex.
+  row.raw = JSON.stringify({
+    agent: 'codex',
+    driver: { family: 'codex', takeover: { supported: true, kind: 'driver' } },
+    capabilities: { read: true, takeover: { running: false, can_resume: true } }
+  });
+  assert.equal(model.takeoverOffered(), false);
+});
+
 test('the Codex start catalog exposes a named default and forwards the exact chosen ID', async () => {
   const {HubRepository} = await import('../entry/src/main/ets/models/HubRepository.ets');
   const {SessionModelCatalog} = await import('../entry/src/main/ets/models/Wire.ets');
@@ -2255,6 +3058,7 @@ test('a cold archived deep link restores its own family, including after the act
   const root={...child,session_id:'root',parent_session_id:''};
   model.selected=ResourceRow.from(child,'session'); model.selected.group=model.profile.id;
   model.features=['agent_session_archives'];
+  model.transcriptOwner=()=>true;
   model.transcript={latest:async()=>{}}; model.transcriptKey=model.target();
   const reads=[];
   model.repository={
@@ -2512,7 +3316,7 @@ test('opening an unseen session marks it seen optimistically via WS seen frame w
   await model.select(unread);
   assert.equal(model.sessions[0].state, 'idle', 'optimistic local update clears unread immediately');
   assert.equal(unread.state, 'unread', 'caller row remains immutable');
-  assert.deepEqual(wsFrames, [{ type: 'seen', machine_id: 'm1', session_id: 's-ws' }]);
+  assert.deepEqual(wsFrames, [{ type: 'seen', machine_id: 'm1', session_id: 's-ws', observed_at: '2026-12-01T00:00:00Z' }]);
   assert.equal(httpCalls.length, 0, 'WS send avoids immediate duplicate HTTP POST');
 
   // When WS send returns false, falls back immediately to POST /api/v1/sessions/{machine}/{session}/seen.
@@ -2531,7 +3335,7 @@ test('opening an unseen session marks it seen optimistically via WS seen frame w
   model.sessions = [jf];
   await model.select(jf);
   assert.equal(model.sessions[0].data().work.just_finished, false, 'optimistic update clears just_finished');
-  assert.deepEqual(httpCalls, [{ path: '/api/v1/sessions/m1/s-http/seen', method: 'POST', body: {} }]);
+  assert.deepEqual(httpCalls, [{ path: '/api/v1/sessions/m1/s-http/seen', method: 'POST', body: { observed_at: '2026-12-01T00:00:00Z' } }]);
   model.clearPendingSeen();
 });
 
@@ -2544,22 +3348,44 @@ test('chat export keeps tool names and arguments for both tool wire shapes', asy
   assert.equal(workExportText({ text: 'raw' }, [], 'Work'), 'Work\nraw');
 });
 
-test('ClientModel manages todosV2 default, CAS 409 conflict + X-Persona-Manager, SLA prefs, labs_seen, and WS events', async () => {
+test('GA assistant snapshots never expose a Core Tasks switch or send a disable request', async () => {
+  const model = createClient();
+  model.connected = true;
+  model.profile.manager = 'work';
+  model.rosterDefaultId = 'work';
+  model.managers = [ResourceRow.from({ id: 'work', online: true, tasks_contracts_v1: true }, 'manager')];
+  const calls = [];
+  model.repository = {
+    async call(path, method, body) {
+      calls.push({ path, method, body });
+      return { manager: 'work', tasks_kernel: true, labs_seen: body.labs_seen || [] };
+    }
+  };
+  const assistant = await model.refreshAssistantSettings();
+  assert.equal(assistant.tasks_kernel, true);
+  assert.equal(typeof model.setTasksKernel, 'undefined');
+  assert.equal(todoWorkspaceSource(model), 'core_tasks');
+  assert.equal(resolveTasksCapability({ roster: taskManagerEntries(model), targetManager: 'work' }).canWrite, false);
+  model.event(JSON.stringify({ type: 'assistant_settings', manager: 'work', settings: { tasks_kernel: false } }));
+  assert.equal(todoWorkspaceSource(model), 'core_tasks');
+  await model.markLabsSeen(['timeline_highlights']);
+  assert.deepEqual(calls.filter(call => call.method !== 'GET'), [
+    { path: '/api/v1/assistant?manager=work', method: 'PUT', body: { labs_seen: ['timeline_highlights'] } }
+  ]);
+});
+
+test('ClientModel saves scoped preferences independently of legacy workspace grouping and handles live updates', async () => {
   const model = createClient();
   model.connected = true;
   model.profile = Object.assign(model.profile || {}, { id: 'hub-1', manager: 'work' });
   model.features = ['todo_view', 'todo_seen'];
   const calls = [];
   let assistantDoc = { manager: 'work' };
-  let failConflict = false;
   const repo = {
     async call(path, method = 'GET', body = {}, _op = '', _admit, _ack, _cb, _empty, _bytes, extraHeaders = {}) {
       calls.push({ path, method, body, extraHeaders });
       if (method === 'GET' && path.startsWith('/api/v1/assistant')) return { ...assistantDoc };
       if (method === 'PUT' && path.startsWith('/api/v1/assistant')) {
-        if (failConflict) {
-          throw new HttpFailure(409, 'configuration_conflict');
-        }
         assistantDoc = { ...assistantDoc, ...body };
         return { ...assistantDoc };
       }
@@ -2570,44 +3396,30 @@ test('ClientModel manages todosV2 default, CAS 409 conflict + X-Persona-Manager,
   model.repository = repo;
   model.queueRefresh = () => {};
 
-  // Server omitting todos_v2 defaults todosV2 to true and unsupported flag
-  assert.equal(model.todosV2, true);
   await model.refreshAssistantSettings();
-  assert.equal(model.todosV2Supported, false);
-  assert.equal(model.todosV2, true);
   assert.equal(calls.at(-1).extraHeaders['X-Persona-Manager'], 'work');
 
-  // Supported server + CAS toggle sends expected_todos_v2 & X-Persona-Manager
-  assistantDoc = { manager: 'work', todos_v2: true };
-  await model.refreshAssistantSettings();
-  assert.equal(model.todosV2Supported, true);
-  assert.equal(await model.setTodosV2(false), true);
-  assert.deepEqual(calls.at(-1).body, { todos_v2: false, expected_todos_v2: true });
+  const patch = { todos_v2_auto_seen: 'subtasks', todos_v2_pending_review_sla_hours: 12 };
+  assert.equal(await model.saveTodosV2AttentionPrefs(patch), true);
+  assert.deepEqual(calls.at(-1).body, patch);
   assert.equal(calls.at(-1).extraHeaders['X-Persona-Manager'], 'work');
-  assert.equal(model.todosV2, false);
-
-  // 409 configuration_conflict reverts toggle, sets conflict state, preserves notice, and releases todosV2Saving
-  failConflict = true;
-  assert.equal(await model.setTodosV2(true), false);
-  assert.equal(model.todosV2, false);
-  assert.equal(model.todosV2Conflict, true);
-  assert.equal(model.todosV2Saving, false);
-  assert.equal(model.todosV2Error, 'labs_conflict_notice');
-  failConflict = false;
-
-  // Save SLA attention pref + labs_seen
-  assert.equal(await model.saveTodosV2AttentionPrefs({ todos_v2_auto_seen: 'subtasks', todos_v2_pending_review_sla_hours: 12 }), true);
+  // Preferences remain readable and writable even when the Hub omits or disables the retired todos_v2 boolean.
+  const withoutFlag = { ...assistantDoc };
+  delete withoutFlag.todos_v2;
+  assistantDoc = withoutFlag;
+  await model.refreshAssistantSettings();
+  assert.equal(await model.saveTodosV2AttentionPrefs({ todos_v2_fold_children: true }), true);
+  assert.deepEqual(calls.at(-1).body, { todos_v2_fold_children: true });
   assert.equal(model.todosV2Prefs.todos_v2_auto_seen, 'subtasks');
   assert.equal(model.todosV2Prefs.todos_v2_pending_review_sla_hours, 12);
-  assert.equal(await model.markLabsSeen(['todos_v2']), true);
-  assert.deepEqual(model.labsSeen, ['todos_v2']);
+  assert.equal(await model.markLabsSeen(['timeline_highlights']), true);
+  assert.deepEqual(model.labsSeen, ['timeline_highlights']);
 
-  // Live WS assistant_settings & assistant_labs_seen updates
-  model.event(JSON.stringify({ type: 'assistant_settings', manager: 'work', settings: { manager: 'work', todos_v2: true, todos_v2_fold_children: false } }));
-  assert.equal(model.todosV2, true);
+  // Live WS assistant_settings & assistant_labs_seen updates without todos_v2 boolean
+  model.event(JSON.stringify({ type: 'assistant_settings', manager: 'work', settings: { manager: 'work', todos_v2_fold_children: false } }));
   assert.equal(model.todosV2Prefs.todos_v2_fold_children, false);
-  model.event(JSON.stringify({ type: 'assistant_labs_seen', manager: 'work', labs_seen: ['todos_v2', 'other'] }));
-  assert.deepEqual(model.labsSeen, ['todos_v2', 'other']);
+  model.event(JSON.stringify({ type: 'assistant_labs_seen', manager: 'work', labs_seen: ['timeline_highlights', 'other'] }));
+  assert.deepEqual(model.labsSeen, ['timeline_highlights', 'other']);
 });
 
 test('ClientModel.updateHubAddresses enforces https://-only, max 8 alternates, canonical trailing slash, and refreshes active transport', async () => {
@@ -2707,5 +3519,261 @@ test('ClientModel.updateHubAddresses and selectProfile support LAN http:// alter
     delete globalThis.clientTestTransports;
     delete globalThis.clientPairingAddress;
     delete globalThis.clientTestRequest;
+  }
+});
+
+test('background refresh preserves selected main conversation group and 5-element key, and openMain sets group on new main chat (#25821)', async () => {
+  const { model } = fixture();
+  model.connected = true;
+  model.profile.id = 'hub-main-25821';
+  model.profile.manager = 'personal';
+  model.features = [];
+
+  const mainRow = ResourceRow.from({ id: 'conv-main', title: 'Persona', machine_id: 'mac-1', session_id: 'conv-main', state: 'working' }, 'conversation');
+  mainRow.group = model.profile.id;
+  mainRow.manager = model.profile.manager;
+  model.selected = mainRow;
+  const initialKey = model.selected.key();
+  assert.deepEqual(JSON.parse(initialKey), ['hub-main-25821', 'conversation', 'personal', 'mac-1', 'conv-main']);
+
+  let snapshotCalls = 0;
+  model.repository.sessions = async () => [];
+  model.repository.machines = async () => [];
+  model.repository.call = async (path) => {
+    if (path === '/api/v1/assistant') {
+      snapshotCalls++;
+      return {
+        main: 'conv-main',
+        machine_id: 'mac-1',
+        conversations: [
+          { id: 'conv-main', title: 'Persona', machine_id: 'mac-1', state: 'working' },
+          { id: 'conv-side', title: 'Side chat', machine_id: 'mac-1', state: 'idle' }
+        ]
+      };
+    }
+    return {};
+  };
+
+  await model.refresh();
+  assert.equal(snapshotCalls, 1);
+  assert.equal(model.conversations.length, 2);
+  for (const row of model.conversations) {
+    assert.equal(row.group, 'hub-main-25821', `conversation ${row.id} must carry profile.id as group`);
+  }
+  assert.equal(model.selected.group, 'hub-main-25821');
+  assert.equal(model.selected.key(), initialKey, 'background refresh must preserve the 5-element selected.key()');
+
+  // openMain() creating a brand-new main chat must also stamp row.group = profile.id.
+  const fresh = fixture().model;
+  fresh.connected = true;
+  fresh.profile.id = 'hub-new-25821';
+  fresh.profile.manager = 'personal';
+  fresh.features = [];
+  let created = false;
+  fresh.repository.sessions = async () => [];
+  fresh.repository.machines = async () => [];
+  fresh.repository.newConversation = async () => {
+    created = true;
+    const row = ResourceRow.from({ id: 'conv-fresh', machine_id: 'mac-2', session_id: 'conv-fresh' }, 'conversation');
+    row.manager = 'personal';
+    return row;
+  };
+  fresh.repository.call = async (path) => {
+    if (path === '/api/v1/assistant') {
+      return created
+        ? { main: 'conv-fresh', machine_id: 'mac-2', conversations: [{ id: 'conv-fresh', machine_id: 'mac-2', state: 'idle' }] }
+        : { main: '', machine_id: 'mac-2', conversations: [] };
+    }
+    return {};
+  };
+  fresh.select = async (row) => { fresh.selected = row; };
+  const opened = await fresh.openMain();
+  assert.equal(opened.group, 'hub-new-25821');
+  assert.deepEqual(JSON.parse(opened.key()), ['hub-new-25821', 'conversation', 'personal', 'mac-2', 'conv-fresh']);
+});
+
+test('W1b operationBlocked matches an unresolved /todos journal record against the /tasks action', () => {
+  const model = createClient();
+  model.unresolvedWrites = [
+    { id: 'j-accept', path: '/api/v1/todos/t1/accept?manager=work', method: 'POST', state: 'unknown' },
+    { id: 'j-handoff', path: '/api/v1/todos/t3/handoff', method: 'POST', state: 'pending' },
+    { id: 'j-patch', path: '/api/v1/todos/t4', method: 'PATCH', state: 'unknown' },
+    { id: 'j-session', path: '/api/v1/sessions/m/s/messages', method: 'POST', state: 'pending' }
+  ];
+  assert.equal(model.operationBlocked('/api/v1/tasks/t1/accept?manager=work'), true);
+  assert.equal(model.operationBlocked('/api/v1/tasks/t3/handoffs'), true);
+  assert.equal(model.operationBlocked('/api/v1/tasks/t4'), true);
+  // Canonical /tasks journal blocks the legacy spelling too.
+  model.unresolvedWrites = [{ id: 'j-retry', path: '/api/v1/tasks/t7/retry', method: 'POST', state: 'pending' }];
+  assert.equal(model.operationBlocked('/api/v1/todos/t7/retry'), true);
+  // Unrelated task / non-migrated path is not blocked.
+  assert.equal(model.operationBlocked('/api/v1/tasks/t99/accept'), false);
+  assert.equal(model.operationBlocked('/api/v1/sessions/m/s/other'), false);
+  assert.equal(model.operationBlocked('/api/v1/todos'), false);
+});
+
+test('Wave 63 R2: quiet PUT mutual lock, missing-field ack rollback, and 404 cache invalidation', async () => {
+  const model = createClient();
+  const cache = new Map();
+  model.profile = new HubProfile('w63-hub');
+  model.profile.hubId = 'local';
+  model.profile.manager = 'work';
+  model.connected = true;
+  model.demo = false;
+  model.generation = 1;
+  model.local = {
+    get: async (k) => cache.get(k) || '',
+    put: async (k, v) => { cache.set(k, v); },
+    remove: async (k) => { cache.delete(k); }
+  };
+  let resolveQuiet;
+  let putCalls = 0;
+  let nextResp = new Promise((r) => { resolveQuiet = r; });
+  model.repository = {
+    transport: { send: () => false },
+    call: async (path, method) => {
+      if (path === '/api/v1/agents/display-settings' && method === 'PUT') {
+        putCalls++;
+        return nextResp;
+      }
+      if (path === '/api/v1/agents/display-settings') {
+        throw new HttpFailure(404, 'not_found');
+      }
+      return {};
+    }
+  };
+  model.refresh = async () => {};
+
+  // Mutual exclusion: broad-hide PUT is rejected while quiet PUT is in flight; busy flag releases cleanly.
+  const quietP = model.setHideBackgroundUnread(true);
+  assert.equal(model.unreadQuietSaving, true);
+  assert.equal(await model.setHideAgentIntroducedUnread(true), false);
+  assert.equal(putCalls, 1);
+
+  // Older Hub returns 200 OK omitting hide_background_unread -> rolls back, marks unsupported, returns false.
+  resolveQuiet({});
+  assert.equal(await quietP, false);
+  assert.equal(model.unreadQuietSaving, false);
+  assert.equal(model.hideBackgroundUnread, false);
+  assert.equal(model.hideBackgroundUnreadSupported, false);
+
+  // Supported state -> refreshAgentsDisplay 404 overwrites persisted cache with '{}'.
+  const displayKey = model.agentsDisplayKey('w63-hub');
+  model.hideBackgroundUnreadSupported = true;
+  model.hideBackgroundUnread = true;
+  await model.persistAgentsDisplayCache('w63-hub');
+  assert.ok(cache.get(displayKey)?.includes('hide_background_unread'));
+  await model.refreshAgentsDisplay(model.repository, model.connectionGeneration(), model.scope());
+  assert.equal(model.hideBackgroundUnreadSupported, false);
+  assert.equal(cache.get(displayKey), '{}');
+
+  // R3 (Astra R2-P2-05) & R4 (Astra R3-P2-02): raw wire ack rejects lossy normalized echoes & verifies cache.
+  nextResp = { unread_quiet_prefixes: [] };
+  assert.equal(await model.setUnreadQuietPrefixes(['Build:']), false);
+  assert.deepEqual(model.unreadQuietPrefixes, []);
+  assert.equal(model.unreadQuietPrefixesSupported, true);
+  assert.deepEqual(JSON.parse(cache.get(displayKey)).unread_quiet_prefixes, []);
+
+  nextResp = { unread_quiet_prefixes: ['Build:', 123] };
+  assert.equal(await model.setUnreadQuietPrefixes(['Build:']), false);
+  assert.deepEqual(model.unreadQuietPrefixes, ['Build:']);
+  assert.deepEqual(JSON.parse(cache.get(displayKey)).unread_quiet_prefixes, ['Build:']);
+
+  nextResp = { unread_settle_hours: 24.4 };
+  assert.equal(await model.setUnreadSettleHours(24), false);
+  assert.equal(model.unreadSettleHours, 24);
+  assert.equal(JSON.parse(cache.get(displayKey)).unread_settle_hours, 24);
+
+  nextResp = { unread_settle_hours: -1 };
+  assert.equal(await model.setUnreadSettleHours(0), false);
+  assert.equal(model.unreadSettleHours, 0);
+  assert.equal(JSON.parse(cache.get(displayKey)).unread_settle_hours, 0);
+
+  nextResp = { unread_quiet_origins: ['unknown_origin'] };
+  assert.equal(await model.setUnreadQuietOrigins([]), false);
+  assert.deepEqual(model.unreadQuietOrigins, []);
+  assert.deepEqual(JSON.parse(cache.get(displayKey)).unread_quiet_origins, []);
+
+  nextResp = { hide_background_unread: false };
+  assert.equal(await model.setHideBackgroundUnread(true), false);
+  assert.equal(model.hideBackgroundUnread, false);
+  assert.equal(JSON.parse(cache.get(displayKey)).hide_background_unread, false);
+
+  // Unknown origin is rejected without issuing a PUT.
+  const callsBeforeOrigin = putCalls;
+  assert.equal(await model.setUnreadQuietOrigins(['unknown_origin']), false);
+  assert.equal(putCalls, callsBeforeOrigin);
+
+  // markSessionSeenOnOpen: individually tracked fake timers assert exact 4000ms delay, cancellation, and T2 skip.
+  const origSetTimeout = globalThis.setTimeout;
+  const origClearTimeout = globalThis.clearTimeout;
+  const fakeTimers = [];
+  let nextTimerId = 1;
+  let httpSeenCalls = 0;
+  let refreshed = 0;
+  let resolveRefreshDone;
+  let refreshDone = new Promise((r) => { resolveRefreshDone = r; });
+  globalThis.setTimeout = (fn, delay) => {
+    const id = nextTimerId++;
+    fakeTimers.push({ id, fn, delay, cleared: false });
+    return id;
+  };
+  globalThis.clearTimeout = (id) => {
+    const entry = fakeTimers.find((t) => t.id === id);
+    if (entry) entry.cleared = true;
+  };
+  try {
+    model.repository.transport = { send: () => true };
+    model.repository.call = async (path, method) => {
+      if (path.endsWith('/seen') && method === 'POST') {
+        httpSeenCalls++;
+        return { ok: true, recorded: false };
+      }
+      return {};
+    };
+    model.refresh = async () => { refreshed++; resolveRefreshDone(); };
+    const t1Row = new ResourceRow();
+    t1Row.kind = 'session';
+    t1Row.machine = 'm1';
+    t1Row.session = 's1';
+    t1Row.id = 's1';
+    t1Row.state = 'unread';
+    t1Row.raw = JSON.stringify({ machine_id: 'm1', session_id: 's1', state: 'unread', updated_at: '2026-12-19T06:00:00Z' });
+    model.sessions = [t1Row];
+    model.markSessionSeenOnOpen(t1Row);
+    const firstTimer = fakeTimers[0];
+    assert.equal(firstTimer.delay, 4000);
+
+    // Replacing open cancels prior timer.
+    model.sessions = [t1Row];
+    model.markSessionSeenOnOpen(t1Row);
+    assert.equal(firstTimer.cleared, true);
+    const secondTimer = fakeTimers[1];
+    assert.equal(secondTimer.delay, 4000);
+
+    const t2Row = new ResourceRow();
+    t2Row.kind = 'session';
+    t2Row.machine = 'm1';
+    t2Row.session = 's1';
+    t2Row.id = 's1';
+    t2Row.state = 'unread';
+    t2Row.raw = JSON.stringify({ machine_id: 'm1', session_id: 's1', state: 'unread', updated_at: '2026-12-19T06:05:00Z' });
+    model.sessions = [t2Row];
+    secondTimer.fn();
+    assert.equal(httpSeenCalls, 0, 'stale T1 HTTP fallback must be skipped after T2 arrives');
+
+    // When no T2 arrived and HTTP /seen returns recorded: false, client refreshes deterministically.
+    refreshDone = new Promise((r) => { resolveRefreshDone = r; });
+    model.sessions = [t1Row];
+    model.markSessionSeenOnOpen(t1Row);
+    const thirdTimer = fakeTimers[2];
+    assert.equal(thirdTimer.delay, 4000);
+    thirdTimer.fn();
+    await refreshDone;
+    assert.equal(httpSeenCalls, 1);
+    assert.equal(refreshed, 1);
+  } finally {
+    globalThis.setTimeout = origSetTimeout;
+    globalThis.clearTimeout = origClearTimeout;
   }
 });

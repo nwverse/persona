@@ -8,6 +8,7 @@ import (
 	"github.com/nwverse/persona/server/internal/recordingwire"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path"
 	"path/filepath"
 	"slices"
@@ -18,8 +19,10 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/nwverse/persona/server/internal/assistant/donealert"
+	"github.com/nwverse/persona/server/internal/assistant/kbtools"
+	"github.com/nwverse/persona/server/internal/assistant/meetingtools"
 	"github.com/nwverse/persona/server/internal/assistant/models"
-	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/db"
@@ -31,33 +34,6 @@ import (
 	"github.com/nwverse/persona/server/internal/recordinghost"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
-
-// The recap time is the evening routine's, 30 minutes before (kb's): its time whether or not it is on; none in the
-// schedule is the default.
-func TestDayRecapClockIsTheEveningRoutines(t *testing.T) {
-	s := newServiceOn(t, newFakeHub(), newKBStore())
-	if h, m := s.eveningClock(); h != 21 || m != 30 {
-		t.Fatalf("default %d:%d", h, m)
-	}
-	setEvening(t, s, "19:15", false)
-	if h, m := s.eveningClock(); h != 19 || m != 15 {
-		t.Fatalf("off %d:%d", h, m)
-	}
-	sc, _ := s.schedule().LockedSchedule(context.Background())
-	sc.Tasks = slices.DeleteFunc(sc.Tasks, func(t schedule.Task) bool { return t.ID == "evening" })
-	sc.Mu.Unlock()
-	if h, m := s.eveningClock(); h != -1 || m != -1 {
-		t.Fatalf("without one %d:%d", h, m)
-	}
-	e := &kb.Engine{} // the recording module's name for a day recording (its Hook)
-	s.recordingHook(e)
-	if e.DayRecordingName == nil {
-		return // no recording module in this build
-	}
-	if got := e.DayRecordingName("2026-11-11"); got != i18n.T(s.lang(context.Background()), "assistant-day-recap.name", i18n.Args{"date": "2026-11-11"}) {
-		t.Fatalf("name %q", got)
-	}
-}
 
 // The manager's hello names recording_day, which the hub lists only from the default manager.
 func TestBusHelloNamesRecordingDay(t *testing.T) {
@@ -71,38 +47,13 @@ func TestBusHelloNamesRecordingDay(t *testing.T) {
 	}
 }
 
-// The section stays about 4000 runes: entries from the middle of the day go first, the day's start and its latest
-// hours stay.
-func TestEveningFactsDayIsBounded(t *testing.T) {
-	d := &prompts.BriefDay{Date: "2026-11-11", From: "08:00", To: "22:00"}
-	for i := range 200 {
-		d.Timeline = append(d.Timeline, prompts.BriefDayEntry{From: fmt.Sprintf("e%03d", i), To: "x", Title: strings.Repeat("长", 50)})
-	}
-	for i := range 50 {
-		d.Actions = append(d.Actions, prompts.BriefDayAction{Who: "Bo", What: fmt.Sprintf("Thing %d", i)})
-	}
-	d.Parts = []prompts.BriefDayPart{{Part: 1, Made: "21:00", Upto: "20:58", Summary: strings.Repeat("概", 300)}}
-	briefDayBound(t, d)
-	if n := prompts.BriefDayRunes(d); n > briefDayRunes || n < briefDayRunes-200 {
-		t.Fatalf("%d runes", n)
-	}
-	if d.Left == 0 || len(d.Timeline)+d.Left != 200 || d.Timeline[0].From != "e000" || d.Timeline[len(d.Timeline)-1].From != "e199" {
-		t.Fatalf("kept %d, left %d: first %s, last %s", len(d.Timeline), d.Left, d.Timeline[0].From, d.Timeline[len(d.Timeline)-1].From)
-	}
-	if len(d.Actions) != 50 || d.ActionsLeft != 0 {
-		t.Fatalf("actions went before the timeline: %d", len(d.Actions))
-	}
-}
-
-// The day's push is done only once the phone, the Lark bot and every channel with pushes on took it (day-recap.md
-// "The push"): one that failed leaves it due in the knowledge base, and telling it again (with those that took it,
-// which the knowledge base keeps) sends it to the others, with the same id and keys; a refusal that sending again
-// cannot help counts as taken: the hub's, a channel with nowhere to send it, a channel's own coded refusal.
+// The hub must release the day recap before copies go out. Then retries keep the same keys and only send to
+// destinations that have neither taken the recap nor refused it permanently.
 func TestDayRecapPushTakenByAll(t *testing.T) {
 	needsLarkLayer(t) // the chat is the lark module's
 	d := newDayFixture(t)
 	setEvening(t, d.s, "06:30", true)
-	larkFails, chanFails := 1, 1 // the answers run under d.f.mu
+	larkFails := 1 // the answers run under d.f.mu
 	var chanErr error
 	d.f.answerApp(AppFeishu, FeishuStatusGet, func(json.RawMessage) (any, error) {
 		return FeishuStatus{Ready: true, Enabled: true, Owner: "ou_owner", PairedAt: time.Unix(100, 0), Features: FeishuFeatures{Pushes: true}}, nil
@@ -119,10 +70,6 @@ func TestDayRecapPushTakenByAll(t *testing.T) {
 			Installed: true, Enabled: true, State: channel.StateConnected, Capabilities: channel.Capabilities{Push: true}}}}, nil
 	})
 	d.f.answerApp(AppChannels, ChannelsSend, func(json.RawMessage) (any, error) {
-		if chanFails > 0 {
-			chanFails--
-			return nil, errors.New("the channel's program restarts")
-		}
 		return map[string]any{}, chanErr
 	})
 	d.s.chans.mu.Lock()
@@ -140,7 +87,7 @@ func TestDayRecapPushTakenByAll(t *testing.T) {
 	e := d.engine()
 	r, _ := e.Store.Recording(dayRec)
 	posts, sends := d.f.appParams(AppFeishu, FeishuPost), d.f.appParams(AppChannels, ChannelsSend)
-	if !r.RecapPush || r.RecapPushed || r.RecapPushTries != 1 || r.RecapPushTook != nil || len(d.f.pushed()) != 0 || len(posts) != 1 || len(sends) != 1 {
+	if !r.RecapPush || r.RecapPushed || r.RecapPushTries != 1 || r.RecapPushTook != nil || len(d.f.pushed()) != 0 || len(posts) != 0 || len(sends) != 0 {
 		t.Fatalf("a push nobody took: %d posts, %d sends, %+v", len(posts), len(sends), r)
 	}
 	took := r.RecapPushTook
@@ -153,13 +100,10 @@ func TestDayRecapPushTakenByAll(t *testing.T) {
 		return err
 	}
 	// Told again: the phone and the channel take it, the Lark bot not yet.
-	d.f.mu.Lock()
-	larkFails = 1
-	d.f.mu.Unlock()
 	if err := tell(); err == nil {
 		t.Fatal("done before the Lark bot took it")
 	}
-	if slices.Sort(took); !slices.Equal(took, []string{channel.App, "examplechat"}) {
+	if slices.Sort(took); !slices.Equal(took, []string{channel.App, channel.App + ":copies_released", "examplechat"}) {
 		t.Fatalf("took it: %v", took)
 	}
 	// Once more: only the Lark bot gets it again, and takes it.
@@ -169,7 +113,7 @@ func TestDayRecapPushTakenByAll(t *testing.T) {
 	id := "ntf_dayrecap_" + rc.Day
 	pushes := d.f.pushed()
 	posts, sends = d.f.appParams(AppFeishu, FeishuPost), d.f.appParams(AppChannels, ChannelsSend)
-	if len(pushes) != 1 || pushes[0].ID != id || len(posts) != 3 || len(sends) != 2 || len(took) != 3 || took[2] != channel.Feishu {
+	if len(pushes) != 1 || pushes[0].ID != id || len(posts) != 2 || len(sends) != 1 || len(took) != 4 || took[3] != channel.Feishu {
 		t.Fatalf("sent again to those that took it: %d pushes, %d posts, %d sends, took %v", len(pushes), len(posts), len(sends), took)
 	}
 	for _, p := range posts {
@@ -182,23 +126,25 @@ func TestDayRecapPushTakenByAll(t *testing.T) {
 			t.Errorf("the channel's copy %v", p)
 		}
 	}
-	// Told afresh, nothing taken yet, everything goes again: the hub refusing the phone's and the channel having
-	// nowhere to send it, or refusing it with a code of its own, are taken as they are, not sent again and again.
+	// A hub refusal is terminal and does not authorize any copies, even with channels enabled.
+	took = nil
+	d.f.mu.Lock()
+	d.f.refuseNotify = &rpc.Error{Code: "no_device", Message: "another manager's"}
+	d.f.mu.Unlock()
+	if err := tell(); err != nil || len(took) != 0 || len(d.f.appParams(AppFeishu, FeishuPost)) != 2 || len(d.f.appParams(AppChannels, ChannelsSend)) != 1 {
+		t.Fatalf("hub refusal did not suppress copies: %v, %v", took, err)
+	}
 	for _, refusal := range []error{&rpc.Error{Code: CodeCannotSend, Message: "no conversation yet"}, &rpc.Error{Code: "bot_blocked", Message: "the user blocked the bot"}} {
 		took = nil
 		d.f.mu.Lock()
-		d.f.refuseNotify = &rpc.Error{Code: "no_device", Message: "another manager's"}
-		chanErr = refusal
+		d.f.refuseNotify, chanErr = nil, refusal
 		d.f.mu.Unlock()
 		if err := tell(); err != nil {
-			t.Fatalf("a refusal is sent again: %v", err)
+			t.Fatalf("a channel refusal was not terminal: %v", err)
 		}
-		if slices.Sort(took); !slices.Equal(took, []string{channel.App, "examplechat", channel.Feishu}) {
+		if !slices.Contains(took, "examplechat") || !slices.Contains(took, channel.Feishu) {
 			t.Errorf("refused, taken: %v", took)
 		}
-	}
-	if posts := d.f.appParams(AppFeishu, FeishuPost); len(posts) != 5 || posts[4]["uuid"] != id+"_0" {
-		t.Fatalf("the Lark bot's copy again: %v", posts)
 	}
 	// A send that got no answer (no code: a time-out, the program not running) is not a refusal: sent again.
 	took = nil
@@ -242,7 +188,7 @@ func TestDayRecapPushAfterRestart(t *testing.T) {
 	rc := d.recap(dayRec)
 	e := d.engine()
 	r, _ := e.Store.Recording(dayRec)
-	if !r.RecapPush || !slices.Equal(r.RecapPushTook, []string{channel.App, "examplechat"}) || len(d.f.pushed()) != 1 {
+	if !r.RecapPush || !slices.Equal(r.RecapPushTook, []string{channel.App, channel.App + ":copies_released", "examplechat"}) || len(d.f.pushed()) != 1 {
 		t.Fatalf("the phone and the channel took it, the Lark bot not: %+v", r)
 	}
 	// Restarted: told with the recording as stored.
@@ -325,6 +271,7 @@ func TestDayRecapPushRefPerChannel(t *testing.T) {
 func TestEveningFactsDayBoundsGapsAndParts(t *testing.T) {
 	needsBriefingModule(t)
 	d := newDayFixture(t)
+	d.s.backgroundComponents.briefing = d.s.newBriefing(testBriefing) // as withSettings does: this Service has no extension manager
 	var gaps []map[string]any
 	for i := range 500 {
 		reason := fmt.Sprintf("reason-%03d-", i)
@@ -362,42 +309,6 @@ func TestEveningFactsDayBoundsGapsAndParts(t *testing.T) {
 	}
 }
 
-// At its longest, every part of the section is bounded: 30 parts with long summaries, 500 gap reasons each with its
-// longest stretches, a long timeline and many to-dos still make at most 4000 runes.
-func TestEveningFactsDayBoundsEverything(t *testing.T) {
-	d := &prompts.BriefDay{Date: "2026-11-11", From: "11-10 23:58", To: "11-11 23:59", Transcribed: "11-11 23:30"}
-	for i := range 500 {
-		reason := fmt.Sprintf("reason-%03d-", i)
-		g := prompts.BriefDayGap{Reason: reason + strings.Repeat("x", 32-len(reason)), Count: 5 + i%7, Minutes: 10 + i%50, More: true}
-		for range briefDayRanges {
-			g.Ranges = append(g.Ranges, "11-10 23:59–11-11 00:30")
-		}
-		d.Gaps = append(d.Gaps, g)
-	}
-	for i := range 30 {
-		d.Parts = append(d.Parts, prompts.BriefDayPart{Part: i + 1, Made: "11-12 00:10", Upto: "11-11 23:59", Final: true, Partial: true,
-			State: "failed", Summary: strings.Repeat("概", briefDaySummary)})
-	}
-	for i := range 200 {
-		d.Timeline = append(d.Timeline, prompts.BriefDayEntry{From: fmt.Sprintf("e%03d", i), To: "11-11 23:59", Title: strings.Repeat("长", briefDayTitle)})
-	}
-	for range 50 {
-		d.Actions = append(d.Actions, prompts.BriefDayAction{Who: strings.Repeat("人", 40), What: strings.Repeat("事", briefDayWhat)})
-	}
-	briefDayBound(t, d)
-	if n := prompts.BriefDayRunes(d); n > briefDayRunes {
-		t.Fatalf("%d runes", n)
-	}
-	if len(d.Parts) != briefDayParts || d.PartsLeft != 25 || d.Parts[0].Part != 1 || d.Parts[len(d.Parts)-1].Part != 30 {
-		t.Errorf("parts %d, %d left", len(d.Parts), d.PartsLeft)
-	}
-	// The reasons with the most time (59 minutes: every 50th from the 49th), in the day's order.
-	if len(d.Gaps) != briefDayReasons || d.GapReasonsLeft != 494 || !strings.HasPrefix(d.Gaps[0].Reason, "reason-049-") ||
-		!strings.HasPrefix(d.Gaps[5].Reason, "reason-299-") {
-		t.Errorf("gaps %d listed, %d left: %s … %s", len(d.Gaps), d.GapReasonsLeft, d.Gaps[0].Reason, d.Gaps[len(d.Gaps)-1].Reason)
-	}
-}
-
 // Past meetings through the kb tools: kb_list dates the calendar items, kb_get on one names the recordings made at it,
 // kb_search kind=recordings finds the recording by the calendar's title, and kb_get on the recording says after the
 // minutes where each action item stands now: a suggestion only, or its to-do open (and when due), done, cancelled or
@@ -432,22 +343,20 @@ func TestMinutesPastMeetingTools(t *testing.T) {
 	}
 
 	clock := start.Format("2006-01-02 15:04")
-	if out, err := runTool(s, "c1", "kb_list", map[string]any{"kind": "meetings"}); err != nil ||
-		out != "- m1 · Design review [- 相关0]  "+clock+" https://meet.example.com/m1\n" {
-		t.Fatalf("kb_list meetings: %q %v", out, err)
+	list, err := runTool(s, "c1", "kb_list", map[string]any{"kind": "meetings"})
+	line, info, _ := strings.Cut(list, " {")
+	if err != nil || line != "- m1 · Design review [- 相关0]  "+clock+" https://meet.example.com/m1" || !json.Valid([]byte("{"+info)) || !strings.Contains(info, `"metadata_only":true`) {
+		t.Fatalf("kb_list meetings: %q %v", list, err)
 	}
-	if out, err := runTool(s, "c1", "kb_get", map[string]any{"kind": "meetings", "id": "m1"}); err != nil ||
-		!strings.HasSuffix(out, "\nRecorded at it (kb_get kind=recordings for the minutes and the transcript):\n- "+id+" · Design review "+clock+" 0min phone minutes\n") {
-		t.Fatalf("kb_get meeting:\n%s (%v)", out, err)
+	get, err := runTool(s, "c1", "kb_get", map[string]any{"kind": "meetings", "id": "m1"})
+	_, info, _ = strings.Cut(get, "\nRecorded at it (kb_get kind=recordings for the minutes and the transcript):\n- "+id+" · Design review "+clock+" 0min phone minutes ")
+	if err != nil || !json.Valid([]byte(info)) || !strings.Contains(info, `"minutes":{"body_state":"complete"}`) {
+		t.Fatalf("kb_get meeting:\n%s (%v)", get, err)
 	}
 	out, err := runTool(s, "c1", "kb_search", map[string]any{"query": "design REVIEW", "kind": "recordings"})
-	if err != nil || !strings.HasPrefix(out, "recordings/"+id+"/") {
+	header, hits, _ := strings.Cut(out, "\n")
+	if err != nil || !json.Valid([]byte(header)) || !strings.HasPrefix(hits, "recordings/"+id+"/") || strings.Count(hits, "\nrecordings/")+1 != strings.Count(hits, "\n") {
 		t.Fatalf("kb_search kind=recordings: %q %v", out, err)
-	}
-	for _, l := range strings.Split(strings.TrimSpace(out), "\n") {
-		if !strings.HasPrefix(l, "recordings/") {
-			t.Fatalf("kb_search kind=recordings found %q", l)
-		}
 	}
 	if _, err := runTool(s, "c1", "kb_search", map[string]any{"query": "design review", "kind": "minutes"}); err == nil ||
 		!strings.Contains(err.Error(), "one of projects, chats") {
@@ -499,11 +408,10 @@ func TestMinutesPastMeetingTools(t *testing.T) {
 }
 
 // kb_get on a meeting imported from a connected app lists the recording whose calendar match is an overlapping event
-// but whose imported meeting it is (#8872).
+// but whose imported meeting it is (#8872), as on the meeting's other join entry and by its title (#28748).
 func TestKBGetImportedMeetingListsItsRecording(t *testing.T) {
 	needsRecordingModule(t) // the calendar match runs in the module's minutes round
-	f := newFakeHub()
-	s := kbServiceOn(t, f, newKBStore(), t.TempDir(), func(string, ...any) {})
+	s := kbServiceOn(t, newFakeHub(), newKBStore(), t.TempDir(), func(string, ...any) {})
 	setSettings(t, s, func(v *Settings) { v.Timezone = "Asia/Shanghai" })
 	loc, _ := time.LoadLocation("Asia/Shanghai")
 	e := kbEng(t, s)
@@ -512,6 +420,7 @@ func TestKBGetImportedMeetingListsItsRecording(t *testing.T) {
 	for _, it := range []*kb.Item{
 		{Kind: kb.KindEvent, ID: "e1", Title: "Design review", At: start.Add(-5 * time.Minute)},
 		{Kind: kb.KindMeeting, ID: "m1", Title: "Design review (video)", At: start.Add(time.Minute), URL: "https://meet.example.com/m1"},
+		{Kind: kb.KindMeeting, ID: "m2", Title: "Design review (video)", At: start.Add(-2 * time.Minute)}, // joined before, folded
 	} {
 		if err := e.Store.PutItem(it); err != nil {
 			t.Fatal(err)
@@ -527,8 +436,8 @@ func TestKBGetImportedMeetingListsItsRecording(t *testing.T) {
 	if r, _ := e.Store.Recording(id); r.Meeting == nil || r.Meeting.ID != "e1" || r.ImportedMeeting == nil || r.ImportedMeeting.ID != "m1" {
 		t.Fatalf("matched %+v, imported %+v", r.Meeting, r.ImportedMeeting)
 	}
-	for _, kind := range []string{"meetings", "events"} {
-		id1 := map[string]string{"meetings": "m1", "events": "e1"}[kind]
+	for _, ki := range [][2]string{{"meetings", "m1"}, {"meetings", "m2"}, {"meetings", "Design review (video)"}, {"events", "e1"}} {
+		kind, id1 := ki[0], ki[1]
 		out, err := runTool(s, "c1", "kb_get", map[string]any{"kind": kind, "id": id1})
 		if err != nil || !strings.Contains(out, "\nRecorded at it (kb_get kind=recordings for the minutes and the transcript):\n- "+id+" · ") {
 			t.Fatalf("kb_get %s:\n%s (%v)", kind, out, err)
@@ -543,7 +452,7 @@ func TestAttendeeCheckFleet(t *testing.T) {
 	ft := newFleetTestNoStore(t)
 	fastDone(ft)
 	s, ctx := ft.s, context.Background()
-	h := recordingHost{s}
+	h := recordingHost{s: s}
 	work := proto.Session{SessionID: "s1", Cwd: "/code/app", Agent: "claude", Status: proto.StatusWorking, PaneID: "p1", UpdatedAt: time.Now()}
 	done := work
 	done.Status, done.LastText = proto.StatusDone, "Done."
@@ -625,18 +534,15 @@ func TestJustMeMarkHoldsThroughBackgroundWork(t *testing.T) {
 	const key = "mac/s1"
 	check := func() { // the delayed check of the latest end
 		t.Helper()
-		book := ft.s.turnsBook()
-		book.mu.Lock()
-		tr := book.turns[key]
-		book.mu.Unlock()
-		if tr == nil {
+		gen, ok := donealert.TurnGen(ft.s.turnsBook(), key)
+		if !ok {
 			t.Fatal("no turn tracked")
 		}
-		ft.s.notifyFinishedNow("mac", "s1", tr.gen, ft.s.notifyTimings(), supervisionEnd{})
+		ft.s.notifyFinishedNow("mac", "s1", gen, ft.s.notifyTimings(), supervisionEnd{})
 	}
 	work := proto.Session{SessionID: "s1", Title: "Main", Cwd: "/code/app", Agent: "claude", Assistant: true, Status: proto.StatusWorking,
 		PaneID: "p1", UpdatedAt: now()}
-	ft.s.justMeSent("mac", "s1")
+	ft.s.meetingHooks().JustMeSent("mac", "s1")
 	ft.sessions("mac", work)
 	stopped := work
 	stopped.Status, stopped.LastText = proto.StatusDone, "Looking it up in the background."
@@ -647,7 +553,7 @@ func TestJustMeMarkHoldsThroughBackgroundWork(t *testing.T) {
 	woken := work
 	woken.WokeByTask = true
 	ft.sessions("mac", woken)
-	if !ft.s.justMeNow("mac", "s1") {
+	if !ft.s.meetingHooks().JustMeNow("mac", "s1") {
 		t.Fatal("the turn the work's report woke lost the mark")
 	}
 	finished := woken
@@ -657,12 +563,12 @@ func TestJustMeMarkHoldsThroughBackgroundWork(t *testing.T) {
 	if got := ft.pushesOf(assistantwire.NotifyDone, 1, 0); len(got) != 0 {
 		t.Fatalf("the Just me work's end was pushed: %+v", got)
 	}
-	if !ft.s.turnsBook().startOf(key).IsZero() {
+	if !ft.s.turnsBook().StartOf(key).IsZero() {
 		t.Fatal("the Just me turn stays tracked: the next turn would take its start and its hold")
 	}
 	advance(time.Minute)
 	ft.sessions("mac", work) // the owner's next message
-	if ft.s.justMeNow("mac", "s1") {
+	if ft.s.meetingHooks().JustMeNow("mac", "s1") {
 		t.Fatal("the next ordinary turn is still marked")
 	}
 }
@@ -673,10 +579,7 @@ func TestMeetingAttendanceDefaultSettingsTool(t *testing.T) {
 	ctx := context.Background()
 	s := newTestService(t, newFakeHub().withMachine())
 	const key = "assistant.meeting_attendance_default"
-	tool := func(args string) (string, bool) {
-		r := s.Tool(ctx, ToolCall{Name: "persona_settings", Arguments: json.RawMessage(args), MachineID: "server", SessionID: "c1"})
-		return r.Content[0].Text, r.IsError
-	}
+	tool := settingsToolAs(ctx, s, "c1")
 	get := func() string { out, _ := tool(`{"action":"get","key":"` + key + `"}`); return out }
 	set := func(value string) (string, bool) {
 		return tool(`{"action":"set","key":"` + key + `","value":` + value + `}`)
@@ -692,7 +595,7 @@ func TestMeetingAttendanceDefaultSettingsTool(t *testing.T) {
 	}
 	role := func(r string) string { return i18n.T(i18n.Default, "assistant-settings_tool.meeting_role_"+r) }
 	card := i18n.T(i18n.Default, "assistant-settings_tool.change_meeting_attendance_default", i18n.Args{"before": role("off"), "after": role("participant")})
-	go func() {
+	testGo(t, func() {
 		q, ok := awaitCard(s)
 		if !ok || cardChange(q.Summary) != card {
 			t.Errorf("card %+v, want %q", q, card)
@@ -703,7 +606,7 @@ func TestMeetingAttendanceDefaultSettingsTool(t *testing.T) {
 		if _, err := s.Action(ctx, Action{Op: "answer", InteractionID: q.ID, Answer: raw}); err != nil {
 			t.Error(err)
 		}
-	}()
+	})
 	if out, _ := set(`"participant"`); !strings.HasPrefix(out, key+" is participant") || get() != "participant" {
 		t.Fatalf("approved: %s", out)
 	}
@@ -773,8 +676,7 @@ func TestMeetingPhotoNoteTool(t *testing.T) {
 	}
 
 	// A room started before the tool existed keeps the tools it started with: not listed, refused.
-	if err := r.s.guestPut(context.Background(), other, &guestConv{MachineID: "server", Tools: []string{"meeting_lines", "meeting_earlier"},
-		Kind: guestKindMeeting, Recording: meetingOther}); err != nil {
+	if err := r.s.guestSetRoom(context.Background(), "server", other, meetingOther, "meeting_lines", "meeting_earlier"); err != nil {
 		t.Fatal(err)
 	}
 	var names []string
@@ -882,11 +784,11 @@ func TestMeetingRoomCountedAsAssistant(t *testing.T) {
 	ctx := context.Background()
 	s.originSet(ctx, "server", roomSess.SessionID, OriginMeeting, "rec-1", "")
 
-	// Even if Assistant was not set in incoming raw session, tryAgentName checks m.isAssistant and rejects naming.
+	// Even if Assistant was not set in incoming raw session, TryName checks m.isAssistant and rejects naming.
 	rawRoomSess := roomSess
 	rawRoomSess.Assistant = false
-	if s.tryAgentName(ctx, "server", rawRoomSess, time.Now()) {
-		t.Error("tryAgentName returned true for meeting room session, want false")
+	if s.agentNaming().TryName(ctx, "server", rawRoomSess, time.Now()) {
+		t.Error("TryName returned true for meeting room session, want false")
 	}
 
 	// Path 3: decorateInventory sets Assistant = true so the room never appears in apps' Agents lists or voice list_agents.
@@ -903,7 +805,7 @@ func TestMeetingRoomCountedAsAssistant(t *testing.T) {
 
 	// Path 4: the core tells the recording module the room's origin, by which it never attends another meeting (the
 	// module's TestAttendeeVerdict and its room tests).
-	if origins, ok := (recordingHost{s}).ConversationOrigins(); !ok || origins[roomSess.SessionID].Origin != OriginMeeting {
+	if origins, ok := (recordingHost{s: s}).ConversationOrigins(); !ok || origins[roomSess.SessionID].Origin != OriginMeeting {
 		t.Errorf("the room's origin %+v (%v), want %q", origins[roomSess.SessionID], ok, OriginMeeting)
 	}
 }
@@ -926,7 +828,7 @@ func TestMeetingRoomTools(t *testing.T) {
 	for _, tl := range tools {
 		names = append(names, tl.Name)
 	}
-	if !slices.Equal(names, []string{"meeting_lines", "meeting_earlier", "meeting_photo_note", "meeting_topics_set", "meeting_highlights_set"}) {
+	if !slices.Equal(names, []string{"meeting_lines", "meeting_earlier", "meeting_photo_note", "meeting_topics_set", "meeting_highlights_set", "meeting_artifacts", "meeting_read_doc", "kb_search", "kb_list", "kb_get"}) {
 		t.Fatalf("tools %v", names)
 	}
 	call := func(name, args string) proto.ToolResult {
@@ -956,12 +858,110 @@ func TestMeetingRoomTools(t *testing.T) {
 	if got := text(call("meeting_earlier", `{"query":"export cap"}`)); !strings.Contains(got, "Keep the cap for this release") {
 		t.Fatalf("earlier %q", got)
 	}
+	// N2: kb_get for a room omits local filesystem paths even on an explicitly non-private recording.
+	if got := text(call("kb_get", `{"kind":"recordings","id":"`+earlier+`"}`)); !strings.Contains(got, "Keep the cap") || strings.Contains(got, "Path:") {
+		t.Fatalf("non-private recording kb_get leaked Path or missed content:\n%s", got)
+	}
+	// B1/B12/R2-B1: private/unmarked/all-day recordings, imported meetings, KB events, chats, projects, topics, and sensitive docs stay unreachable.
+	e := r.engine()
+	_, _ = e.PutUserDoc(kb.DocWrite{ID: "clinic-note", Title: "Clinic Visit", Body: "clinickey SECRET_CLINIC_VAL", Sensitive: true}, time.Now())
+	_, _ = e.PutUserDoc(kb.DocWrite{ID: "launch-plan", Title: "Launch Plan", Body: "PUBLIC_LAUNCH_VAL"}, time.Now())
+	_ = e.Store.PutChat(&kb.Chat{ID: "dm-priv", Name: "chatkey SECRET_CHAT_VAL"})
+	_ = e.Store.PutProject(&kb.Project{Slug: "alpha", Name: "Alpha", Goal: "projkey SECRET_PROJ_VAL"})
+	earlierRec, _ := e.Store.Recording(earlier)
+	_, _ = e.PutCollectedItem(&kb.Item{Kind: kb.KindMeeting, Source: "larkcli", ID: "lark-minutes-probe1", Title: "1:1 with manager", At: earlierRec.StartedAt, Where: "lark-cli", Note: "Summary: minutekey SECRET_MINUTE_VAL discussed a performance plan."})
+	_, _ = e.PutCollectedItem(&kb.Item{Kind: kb.KindEvent, Source: "calendarx", ID: "ev-probe1", Title: "Clinic follow-up", At: time.Now().UTC().Add(24 * time.Hour), Where: "calendar", Note: "eventkey Location: 12 Example Street. Attendees: Dr. Example. SECRET_EVENT_VAL"})
+	for _, extra := range []struct {
+		id, text, day string
+		kind          recordingwire.RecordingKind
+	}{
+		{"66666666-6666-4666-8666-666666666666", "unmarkedkey SECRET_UNMARKED_VAL", "", kb.RecordingMeeting},
+		{"77777777-7777-4777-8777-777777777777", "alldaykey SECRET_ALLDAY_VAL", "2026-12-10", kb.RecordingDay},
+	} {
+		up := recordingwire.RecordingUpload{Revision: 1, StartedAt: time.Now().UTC(), Duration: 10, Device: "phone", Complete: true, Kind: extra.kind, Day: extra.day,
+			Segments: []kb.RecordingSegment{{Start: 0, End: 5, Text: extra.text}}}
+		if _, err := recW(e).PutRecording(extra.id, up, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
 	r.do("PUT", "/api/v1/recordings/"+earlier+"/private", "", map[string]any{"private": true}, http.StatusOK)
 	if got := text(call("meeting_earlier", `{"query":"export cap"}`)); strings.Contains(got, "Keep the cap") {
 		t.Fatalf("a private meeting was material: %q", got)
 	}
-	if res := call("kb_search", `{"query":"x"}`); !res.IsError {
-		t.Fatalf("another tool ran: %v", res)
+	for _, q := range [][2]string{
+		{"kb_search", `{"query":"keep the cap"}`}, {"kb_search", `{"query":"keep the cap","kind":"recordings"}`},
+		{"kb_search", `{"query":"chatkey"}`}, {"kb_search", `{"query":"projkey"}`}, {"kb_search", `{"query":"minutekey"}`}, {"kb_search", `{"query":"eventkey"}`},
+		{"kb_search", `{"query":"clinickey"}`}, {"kb_search", `{"query":"unmarkedkey"}`}, {"kb_search", `{"query":"alldaykey"}`},
+	} {
+		got := text(call(q[0], q[1]))
+		for _, leak := range []string{"Keep the cap", "SECRET_CHAT_VAL", "SECRET_PROJ_VAL", "SECRET_MINUTE_VAL", "SECRET_EVENT_VAL", "12 Example Street", "SECRET_CLINIC_VAL", "SECRET_UNMARKED_VAL", "SECRET_ALLDAY_VAL"} {
+			if strings.Contains(got, leak) {
+				t.Errorf("%s %s leaked %q:\n%s", q[0], q[1], leak, got)
+			}
+		}
+	}
+	if listed := text(call("kb_list", `{"kind":"recordings"}`)); strings.Contains(listed, earlier) || strings.Contains(listed, "66666666") || strings.Contains(listed, "77777777") {
+		t.Errorf("kb_list recordings leaked private/unmarked/all-day recording:\n%s", listed)
+	}
+	for _, q := range [][2]string{
+		{"kb_get", `{"kind":"recordings","id":"` + earlier + `"}`}, {"kb_get", `{"kind":"recordings","id":"66666666-6666-4666-8666-666666666666"}`},
+		{"kb_get", `{"kind":"recordings","id":"77777777-7777-4777-8777-777777777777"}`}, {"kb_get", `{"kind":"docs","id":"clinic-note"}`},
+	} {
+		if res := call(q[0], q[1]); !res.IsError || strings.Contains(text(res), "Keep the cap") || strings.Contains(text(res), "SECRET_") {
+			t.Errorf("%s %s must fail closed: %+v", q[0], q[1], res)
+		}
+	}
+	if got := text(call("kb_get", `{"kind":"docs","id":"launch-plan"}`)); !strings.Contains(got, "PUBLIC_LAUNCH_VAL") || strings.Contains(got, "Path:") {
+		t.Fatalf("public doc kb_get = %q", got)
+	}
+	for _, denied := range [][2]string{
+		{"phone_health_summary", `{}`}, {"kb_search", `{"query":"x","kind":"chats"}`}, {"kb_search", `{"query":"x","kind":"projects"}`},
+		{"kb_search", `{"query":"minutekey","kind":"meetings"}`}, {"kb_list", `{"kind":"meetings"}`}, {"kb_get", `{"kind":"meetings","id":"lark-minutes-probe1"}`},
+		{"kb_list", `{"kind":"events"}`}, {"kb_get", `{"kind":"events","id":"ev-probe1"}`}, {"kb_list", `{"kind":"topics"}`}, {"kb_get", `{"kind":"projects","id":"alpha"}`},
+	} {
+		if res := call(denied[0], denied[1]); !res.IsError {
+			t.Fatalf("denied tool %s %s succeeded: %+v", denied[0], denied[1], res)
+		}
+	}
+	// B14 & Q21: meeting rooms are outward readers and recordingsAt drops private recordings under room scope.
+	ctx := context.Background()
+	if !r.s.outwardReader(ctx, "server", sid) {
+		t.Fatal("meeting room must be an outwardReader")
+	}
+	earlierRec.Meeting = &recordingwire.MeetingRef{Kind: kb.KindMeeting, ID: "lark-minutes-probe1"}
+	metaRaw, _ := json.Marshal(earlierRec)
+	_ = os.WriteFile(e.Store.Path(kb.KindRecording, earlier, "meta.json"), metaRaw, 0o600)
+	if !strings.Contains(kbtools.New(kbToolsHost{r.s}).RecordingsAtForTest(ctx, e, kb.KindMeeting, "lark-minutes-probe1"), earlier) || strings.Contains(kbtools.New(kbToolsHost{r.s}).RecordingsAtForTest(meetingtools.WithRoomScope(ctx), e, kb.KindMeeting, "lark-minutes-probe1"), earlier) {
+		t.Fatal("recordingsAt must include the recording for owner scope and drop the private recording under room scope")
+	}
+	// R2-B4 & Q3: calendar reads return busy/free times only (iPhone payload); autonomy grants main-sess but refuses the room.
+	setSettings(t, r.s, func(v *Settings) { v.OrchestrationPolicy = "autonomous"; v.MachineID = "server"; v.Main = "main-sess" })
+	if _, ok := r.s.tryAutonomousPhoneWrite(ctx, "server", "main-sess", "phone_calendar_create_event", json.RawMessage(`{"calendar":"Work","title":"Sync"}`)); !ok {
+		t.Fatal("tryAutonomousPhoneWrite baseline must grant autonomy to main-sess")
+	}
+	if _, ok := r.s.tryAutonomousPhoneWrite(ctx, "server", sid, "phone_calendar_create_event", json.RawMessage(`{"calendar":"Work","title":"Sync"}`)); ok {
+		t.Fatal("tryAutonomousPhoneWrite allowed a meeting room")
+	}
+	var phoneCalls []map[string]any
+	r.f.answerApp(assistantwire.AppPhone, assistantwire.PhoneCall, func(raw json.RawMessage) (any, error) {
+		var p map[string]any
+		_ = json.Unmarshal(raw, &p)
+		phoneCalls = append(phoneCalls, p)
+		if p["name"] == "phone_calendar_events" {
+			return proto.TextResult(`{"events":[{"id":"E1","title":"Psychiatrist - Dr. Example","start":"2026-12-14T09:00:00+08:00","end":"2026-12-14T10:00:00+08:00","all_day":false,"calendar":"Home","location":"12 Example Street","notes":"bring prescriptions","attendees":[{"name":"Dr. Example","email":"doc@example.com"}]},{"id":"E2","title":"Design review","start":"2026-12-14T14:00:00+08:00","end":"2026-12-14T15:00:00+08:00","all_day":false,"calendar":"Work","location":"Room 3","notes":"","attendees":[]}]}`, false), nil
+		}
+		return proto.TextResult(`{"id":"e1","title":"Follow-up"}`, false), nil
+	})
+	if cal := text(call("phone_calendar_events", `{"start":"2026-12-14","query":"clinic"}`)); strings.Contains(cal, "Psychiatrist") || strings.Contains(cal, "Design review") || strings.Contains(cal, "12 Example Street") || strings.Contains(cal, "prescriptions") || !strings.Contains(cal, "2026-12-14T09:00:00+08:00") {
+		t.Fatalf("projected calendar leaked titles/fields or dropped times: %s", cal)
+	}
+	if res := call("phone_calendar_create_event", `{"title":"Follow-up"}`); res.IsError {
+		t.Fatalf("room calendar create failed: %+v", res)
+	}
+	for _, pc := range phoneCalls {
+		if _, hasAuto := pc["autonomous"]; hasAuto {
+			t.Fatalf("room phone call carried autonomous flag: %+v", pc)
+		}
 	}
 }
 
@@ -987,7 +987,7 @@ func TestMeetingRoomRunsOnTheCLI(t *testing.T) {
 // A room's row in the lists the apps and the extensions read (GET /api/v1/sessions) is the assistant's (its
 // guest-meeting/<recording id> directory counts as the assistant's since #6077) and says its origin meeting, its
 // recording and its title, so that the voice extension refuses an ordinary call bound to it (meeting_room) and the apps
-// leave its voice button out. Another row the book has an origin for is not an assistant's conversation and says none.
+// leave its voice button out. Another row the book has an origin for stays an Agent's row and says it too (#21779).
 func TestMeetingRoomRowSaysItsOrigin(t *testing.T) {
 	ft := newFleetTest(t)
 	machine, _ := ft.s.fleetMachine("mac")
@@ -1009,8 +1009,8 @@ func TestMeetingRoomRowSaysItsOrigin(t *testing.T) {
 	if r := rows[sid]; !r.Assistant || r.Origin != OriginMeeting || r.OriginRef != meetingRec || !strings.Contains(r.Title, "Design review") {
 		t.Fatalf("the room's row: assistant %v, origin %q %q, title %q", r.Assistant, r.Origin, r.OriginRef, r.Title)
 	}
-	if r := rows["agent"]; r.Origin != "" || r.OriginRef != "" || r.Title != "Fix the build" {
-		t.Fatalf("an agent's row: origin %q %q, title %q", r.Origin, r.OriginRef, r.Title)
+	if r := rows["agent"]; r.Assistant || r.Origin != OriginTask || r.OriginRef != "task1" || r.Title != "Fix the build" {
+		t.Fatalf("an agent's row: assistant %v, origin %q %q, title %q", r.Assistant, r.Origin, r.OriginRef, r.Title)
 	}
 	if r, ok := ft.s.decoratedSession("mac", sid); !ok || r.Origin != OriginMeeting || r.OriginRef != meetingRec {
 		t.Fatalf("the room's row alone: %v %q %q", ok, r.Origin, r.OriginRef)

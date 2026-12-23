@@ -52,8 +52,6 @@ func TestTodoRowsToAnExtension(t *testing.T) {
 		"I can't sleep since the new dose, please book the clinic"
 	health := identity.HealthDir("/home/owner")
 	todoStores(t, func(t *testing.T, e *todoEnv, database *db.DB) {
-		// The legacy view carries live run questions into the list text used below.
-		setTodosV2Enabled(t, e.s, false)
 		ctx := context.Background()
 		// Universal-main supervision requires the fixture's supervisor to be the actual main conversation (#5732).
 		setSettings(t, e.s, func(v *Settings) { v.Main = "conv1" })
@@ -103,7 +101,7 @@ func TestTodoRowsToAnExtension(t *testing.T) {
 		}
 		e.s.putWork(ctx, db.SessionWork{MachineID: "server", SessionID: "h6", TurnAt: time.Now().UTC(),
 			Work: proto.WorkState{Line: did, Closeout: &proto.Closeout{Status: "not_done", Did: []string{did}}}})
-		if out, err := reviewErr(e.s, deciding, map[string]any{"verdict": "needs_user", "why_owner": "priority",
+		if out, err := reviewErr(e.s, deciding, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "verdict": "needs_user", "why_owner": "priority",
 			"reason": "Which dose schedule to chart", "recommend": "Morning", "cost_of_waiting": "a day",
 			"options": []map[string]string{{"label": "Morning", "leads_to": "a"}, {"label": "Night", "leads_to": "b"}}}); err != nil {
 			t.Fatalf("review: %v %s", err, out)
@@ -116,6 +114,12 @@ func TestTodoRowsToAnExtension(t *testing.T) {
 		if _, err := e.s.putTaskBrief(ctx, briefRecord{Request: &BriefRequest{Text: asked, At: time.Now().UTC(), Conversation: "h0"},
 			StartedBy: briefByOwner, Conversation: "h0", Goal: clinic}, handed.ID); err != nil {
 			t.Fatal(err)
+		}
+		if database != nil {
+			for id, sid := range map[string]string{asking: "h1", step: "h4", plain: "s1"} {
+				storeTodoViewState(t, database, id, db.TodoStateRecord{Lifecycle: "open", ExecutionState: "waiting_agent_input",
+					AskID: "run:server/" + sid + "@" + at.Format(time.RFC3339Nano), WaitActor: "owner"})
+			}
 		}
 		if database != nil { // the owner answers each asking run's card: a decision of its to-do
 			for _, c := range []struct{ sid, q, a string }{{"h1", scopeAsk, scopeAnswer}, {"s1", form, "The blue one"}} {
@@ -440,7 +444,7 @@ func TestTodoItemRoutesRejudgeAfterCopy(t *testing.T) {
 				e.s.todoItemCopyHook = func(id string) {
 					if !fired && id == plainUntold {
 						fired = true
-						e.must("PUT", "/api/v1/todos/"+id+"/agents/server/s9", "")
+						e.linkUnlisted(id, "server", "s9")
 					}
 				}
 				w = e.doAs(roleExtension, "GET", "/api/v1/todos/"+plainUntold, "")
@@ -487,7 +491,7 @@ func TestTodoItemRoutesRejudgeAfterCopy(t *testing.T) {
 				e.s.editWriteHook = func(id string) {
 					if !fired && id == plainPatchUntold {
 						fired = true
-						e.must("PUT", "/api/v1/todos/"+id+"/agents/server/s9", "")
+						e.linkUnlisted(id, "server", "s9")
 					}
 				}
 				w = e.doAs(roleExtension, "PATCH", "/api/v1/todos/"+plainPatchUntold, `{"notes":"express"}`)
@@ -517,9 +521,9 @@ func TestLeaderReportEventsRespectHealthSpaceVerdict(t *testing.T) {
 	plainTask := e.leaderTask("Renew the passport", "conv_lead_a")
 	e.must("PUT", "/api/v1/todos/"+plainTask+"/agents/server/s1", "")
 	untoldPlain := e.leaderTask("Sort the invoices", "conv_lead_a")
-	e.must("PUT", "/api/v1/todos/"+untoldPlain+"/agents/server/u1", "")
+	e.linkUnlisted(untoldPlain, "server", "u1")
 	untoldHealth := e.leaderTask("Check blood panel", "conv_lead_a")
-	e.must("PUT", "/api/v1/todos/"+untoldHealth+"/agents/server/h9", "")
+	e.linkUnlisted(untoldHealth, "server", "h9")
 
 	e.review(hiddenTask, reviewNeedsUser, scopeAsk)
 	e.review(plainTask, reviewAccepted, "All paperwork verified")
@@ -578,7 +582,7 @@ func TestTodoPiecesErrorsHideHiddenTodosFromExtensions(t *testing.T) {
 		e.must("PATCH", "/api/v1/todos/"+hiddenPiece, `{"part_of":"`+hiddenRoot+`"}`)
 
 		untoldTarget := e.create("Pending run").ID
-		e.must("PUT", "/api/v1/todos/"+untoldTarget+"/agents/server/s9", "")
+		e.linkUnlisted(untoldTarget, "server", "s9")
 
 		errMsg := func(w *httptest.ResponseRecorder) string {
 			var res struct{ Error string }
@@ -618,7 +622,7 @@ func TestTodoPiecesErrorsHideHiddenTodosFromExtensions(t *testing.T) {
 			}
 		}
 
-		// Moving a visible sibling that a hidden sibling waits on still refuses, without naming the hidden waiter.
+		// A visible to-do a hidden one waits for leaves its request freely (#26743): the hidden one keeps waiting, unnamed.
 		mixedRoot := e.create("Mixed request").ID
 		visibleSib := e.create("Visible sibling").ID
 		hiddenWaiter := e.create("Hidden waiter").ID
@@ -626,13 +630,10 @@ func TestTodoPiecesErrorsHideHiddenTodosFromExtensions(t *testing.T) {
 		e.must("PATCH", "/api/v1/todos/"+hiddenWaiter, `{"part_of":"`+mixedRoot+`","after":["`+visibleSib+`"]}`)
 		e.must("PUT", "/api/v1/todos/"+hiddenWaiter+"/agents/server/h1", "")
 		w := e.doAs(roleExtension, "PATCH", "/api/v1/todos/"+visibleSib, `{"part_of":""}`)
-		if w.Code != http.StatusBadRequest {
+		if w.Code != http.StatusOK || todoNow(e.s, visibleSib).PartOf != "" || len(todoNow(e.s, hiddenWaiter).After) != 1 {
 			t.Errorf("extension moving waited-on sibling: %d %s", w.Code, w.Body)
 		}
-		noneOf(t, "extension moving waited-on sibling", w.Body.Bytes(), hiddenWaiter, mixedRoot)
-		if got := todoNow(e.s, visibleSib).PartOf; got != mixedRoot {
-			t.Errorf("visibleSib left request despite hidden waiter: %q", got)
-		}
+		noneOf(t, "extension moving waited-on sibling", w.Body.Bytes(), hiddenWaiter)
 
 		// Positive control: extension links visible to-dos, and device still gets full piece error details.
 		if w := e.doAs(roleExtension, "PATCH", "/api/v1/todos/"+visibleOwn, `{"part_of":"`+visibleRoot+`","after":["`+visibleA+`"]}`); w.Code != http.StatusOK {
@@ -740,11 +741,12 @@ func TestTodoUntoldToAnExtensionIsRetryable(t *testing.T) {
 		e.must("PUT", "/api/v1/todos/"+plain+"/agents/server/s1", "")
 		hidden := e.create("Log the week").ID
 		e.must("PUT", "/api/v1/todos/"+hidden+"/agents/server/h1", "")
-		// Two runs the computer does not list (a device may link one): neither link keeps a directory.
+		// Two runs the computer does not list (linked while it was off, or dropped from its list since): neither link
+		// keeps a directory.
 		letters := e.create("Sort the letters").ID
-		e.must("PUT", "/api/v1/todos/"+letters+"/agents/server/s9", "")
+		e.linkUnlisted(letters, "server", "s9")
 		diary := e.create("Write it down").ID
-		e.must("PUT", "/api/v1/todos/"+diary+"/agents/server/h9", "")
+		e.linkUnlisted(diary, "server", "h9")
 		for _, id := range []string{letters, diary} {
 			if v := e.s.todoVerdicts(context.Background(), []string{id}, nil, nil)[id]; v != todoUntold {
 				t.Fatalf("the verdict of a to-do whose run is not listed: %d, want untold", v)
@@ -808,23 +810,17 @@ func TestTodoUntoldToAnExtensionIsRetryable(t *testing.T) {
 	})
 }
 
-// feedFailStore is a store whose read of the to-dos' history conversations fails while fail is set: a store-wide error.
-type feedFailStore struct {
-	*memStore
-	fail atomic.Bool
-}
-
-func (s *feedFailStore) FeedConversations(ctx context.Context, refs, kinds []string) (map[string][]string, error) {
-	if s.fail.Load() {
-		return nil, errors.New("the store is not answering")
-	}
-	return s.memStore.FeedConversations(ctx, refs, kinds)
-}
-
 // A store that cannot tell the to-dos' history answers an extension 503 on the list and on a to-do's routes, not a
 // list without them nor 404; a to-do its run's link tells of the space is 404 still, a device's list as before.
 func TestTodoStoreErrorToAnExtensionIs503(t *testing.T) {
-	st := &feedFailStore{memStore: &memStore{}}
+	var fail atomic.Bool // the store's read of the to-dos' history conversations fails while it is set: a store-wide error
+	st := &memOver{memStore: &memStore{}}
+	st.feedConversations = func(ctx context.Context, refs, kinds []string) (map[string][]string, error) {
+		if fail.Load() {
+			return nil, errors.New("the store is not answering")
+		}
+		return st.memStore.FeedConversations(ctx, refs, kinds)
+	}
 	e := newTodoEnv(t, st)
 	e.sessions("server", scopeListed()...)
 	plain := e.create("Renew the passport").ID
@@ -835,7 +831,7 @@ func TestTodoStoreErrorToAnExtensionIs503(t *testing.T) {
 		t.Fatalf("an extension's list while the store answers: %v partial %v", ids, partial)
 	}
 
-	st.fail.Store(true)
+	fail.Store(true)
 	if w := e.doAs(roleExtension, "GET", "/api/v1/todos", ""); w.Code != http.StatusServiceUnavailable {
 		t.Errorf("an extension's list while the store cannot tell: %d %s", w.Code, w.Body)
 	}
@@ -853,7 +849,7 @@ func TestTodoStoreErrorToAnExtensionIs503(t *testing.T) {
 		t.Errorf("a device's list while the store cannot tell: %d %s", w.Code, w.Body)
 	}
 
-	st.fail.Store(false)
+	fail.Store(false)
 	if ids, partial, _ := extList(t, e); !ids[plain] || ids[hidden] || partial {
 		t.Errorf("an extension's list once the store answers again: %v partial %v", ids, partial)
 	}

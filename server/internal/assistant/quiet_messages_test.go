@@ -34,9 +34,9 @@ func postQuietHTTP(s *Service, id, body string, headers map[string]string) *http
 }
 
 func TestQuietMessagesHTTPBasicMainAliasAndOwnerDrain(t *testing.T) {
-	st := newCountingRelayStore()
+	st, _ := newCountingRelayStore()
 	s, f := newQuietServiceOn(t, st)
-	now := time.Date(2026, 12, 4, 8, 0, 0, 0, time.UTC)
+	now := time.Now().UTC().Truncate(time.Hour) // relay_later.go prunes on the real clock (#29507)
 	s.quietMessages.SetClock(func() time.Time { return now })
 
 	f.setSessions("server",
@@ -139,9 +139,9 @@ func TestQuietMessagesHTTPBasicMainAliasAndOwnerDrain(t *testing.T) {
 }
 
 func TestQuietMessagesDedupWhileQueuedPreservesQueuedAt(t *testing.T) {
-	st := newCountingRelayStore()
+	st, _ := newCountingRelayStore()
 	s, f := newQuietServiceOn(t, st)
-	now := time.Date(2026, 12, 4, 9, 0, 0, 0, time.UTC)
+	now := time.Now().UTC().Truncate(time.Hour)
 	s.quietMessages.SetClock(func() time.Time { return now })
 	f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
 
@@ -168,9 +168,9 @@ func TestQuietMessagesDedupWhileQueuedPreservesQueuedAt(t *testing.T) {
 }
 
 func TestQuietMessagesExternalSubQuotaNeverCrowdsOutInternal(t *testing.T) {
-	st := newCountingRelayStore()
+	st, _ := newCountingRelayStore()
 	s, f := newQuietServiceOn(t, st)
-	now := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
+	now := time.Now().UTC().Truncate(time.Hour)
 	s.quietMessages.SetClock(func() time.Time { return now })
 	f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
 
@@ -266,9 +266,9 @@ func TestQuietMessagesExternalSubQuotaNeverCrowdsOutInternal(t *testing.T) {
 }
 
 func TestQuietMessagesRateLimitPairAndCaller(t *testing.T) {
-	st := newCountingRelayStore()
+	st, _ := newCountingRelayStore()
 	s, f := newQuietServiceOn(t, st)
-	now := time.Date(2026, 12, 4, 11, 0, 0, 0, time.UTC)
+	now := time.Now().UTC().Truncate(time.Hour)
 	s.quietMessages.SetClock(func() time.Time { return now })
 	f.setSessions("server",
 		proto.Session{SessionID: "c1", MachineID: "server", Assistant: true, Status: proto.StatusIdle},
@@ -314,7 +314,7 @@ func TestQuietMessagesRateLimitPairAndCaller(t *testing.T) {
 }
 
 func TestQuietMessagesAuthSpaceIsolationValidationAndTargets(t *testing.T) {
-	st := newCountingRelayStore()
+	st, _ := newCountingRelayStore()
 	s, f := newQuietServiceOn(t, st)
 	const asstDir = "/home/u/.persona/assistant"
 	const healthDir = "/home/u/.persona/health"
@@ -497,7 +497,14 @@ func TestQuietMessagesExtensionDoesNotLeakCategoryHiddenFromSessionTitle(t *test
 }
 
 func TestQuietMessagesStorageFailureFailClosed(t *testing.T) {
-	failStore := &failingRelayStore{memStore: &memStore{}, putErr: errors.New("postgres down")}
+	putErr := errors.New("postgres down")
+	failStore := &memOver{memStore: &memStore{}}
+	failStore.putSetting = func(ctx context.Context, key string, v any) error {
+		if key == relayKey && putErr != nil {
+			return putErr
+		}
+		return failStore.memStore.PutSetting(ctx, key, v)
+	}
 	s, f := newQuietServiceOn(t, failStore)
 	f.setSessions("server", proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
 
@@ -507,20 +514,8 @@ func TestQuietMessagesStorageFailureFailClosed(t *testing.T) {
 	}
 }
 
-type failingRelayStore struct {
-	*memStore
-	putErr error
-}
-
-func (f *failingRelayStore) PutSetting(ctx context.Context, key string, v any) error {
-	if key == relayKey && f.putErr != nil {
-		return f.putErr
-	}
-	return f.memStore.PutSetting(ctx, key, v)
-}
-
 func TestQuietMessagesNodeRPCSkipsLogicalCallerValidation(t *testing.T) {
-	st := newCountingRelayStore()
+	st, _ := newCountingRelayStore()
 	s, f := newQuietServiceOn(t, st)
 	devs := newFleetDevs()
 	devs.add("server", "server")
@@ -551,7 +546,7 @@ func TestQuietMessagesNodeRPCSkipsLogicalCallerValidation(t *testing.T) {
 }
 
 func TestQuietMessagesConcurrentWritesAndDrainRace(t *testing.T) {
-	st := newCountingRelayStore()
+	st, _ := newCountingRelayStore()
 	s, f := newQuietServiceOn(t, st)
 	f.setSessions("server", proto.Session{SessionID: "conv-race", MachineID: "server", Assistant: true, Status: proto.StatusIdle})
 

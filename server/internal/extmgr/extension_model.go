@@ -46,10 +46,27 @@ func (h *Manager) installExtensionPlan(ctx context.Context, id, previewID, diges
 	for _, ref := range refs {
 		consent = append(consent, extension.PreviewRef{PreviewID: ref.PreviewID, Digest: ref.Digest})
 	}
-	if id == "" {
-		return ps.reg.InstallPlan(ctx, previewID, digest, consent, actor)
+	pv := ps.reg.PreviewOf(previewID)
+	guard, err := ps.preparePackageSwap(ctx, ps.packageSwapTargets(id, pv, refs))
+	if err != nil {
+		return nil, err
 	}
-	return ps.reg.UpgradePlan(ctx, id, previewID, digest, consent, actor)
+	if id == "" {
+		p, err := ps.reg.InstallPlan(ctx, previewID, digest, consent, actor)
+		if err != nil {
+			guard.Abort()
+			return nil, err
+		}
+		guard.Complete()
+		return p, nil
+	}
+	p, err := ps.reg.UpgradePlan(ctx, id, previewID, digest, consent, actor)
+	if err != nil {
+		guard.Abort()
+		return nil, err
+	}
+	guard.Complete()
+	return p, nil
 }
 
 // rollbackExtension records a user rollback while the caller holds packageMu.
@@ -61,7 +78,9 @@ func (h *Manager) rollbackExtension(ctx context.Context, id, actor string) (*ext
 	}
 	p, err := ps.reg.Rollback(ctx, id, actor)
 	if err == nil {
-		h.extensionUpgrades().rolledBackByUser(ctx, p.Record.ID, left)
+		u := h.extensionUpgrades()
+		u.rolledBackByUser(ctx, p.Record.ID, left)
+		u.clearBlock(ctx, p.Record.StorageKey()) // an explicit owner rollback resumes the slot
 	}
 	return p, err
 }
@@ -131,6 +150,7 @@ func (h *Manager) writeSwitchError(w http.ResponseWriter, r *http.Request, swErr
 }
 
 type extensionSwitchExpectation struct {
+	revision    string
 	enabled     bool
 	packMembers []string
 	packOff     []string
@@ -244,7 +264,7 @@ func (h *Manager) switchExtensionCore(ctx context.Context, id string, on, cascad
 	}
 	isPack := cur.Full != nil && cur.Full.IsPack()
 	if expected != nil {
-		if cur.Record.Enabled != expected.enabled {
+		if cur.Record.Enabled != expected.enabled || expected.revision != "" && (isPack || switchRevision(cur) != expected.revision) {
 			return nil, &extensionSwitchError{status: http.StatusConflict, code: "stale", err: approval.ErrStale}
 		}
 		if !on {
@@ -265,8 +285,11 @@ func (h *Manager) switchExtensionCore(ctx context.Context, id string, on, cascad
 			}
 		}
 	}
+	if code, err := cur.ReadOnlyError(); err != nil {
+		return nil, &extensionSwitchError{status: http.StatusConflict, code: code, err: err, changeErr: true}
+	}
 	if !isPack {
-		if cur.ReadOnly() || cur.Record.Source == extension.SourceDev {
+		if cur.Record.Source == extension.SourceDev {
 			if err := h.setByUser(ctx, id, on, actor); err != nil {
 				return nil, &extensionSwitchError{status: http.StatusConflict, code: "read_only", err: err, changeErr: true}
 			}

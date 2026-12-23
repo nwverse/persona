@@ -180,6 +180,66 @@ describe('native conversation service', () => {
     assert.deepEqual(calls.map((c) => [c.method, c.params.cascadeId]), NATIVE_METHODS.map((method) => [method, PROBE_CASCADE]))
   })
 
+  it('passes when trajectory methods answer permission_denied for the probe id', async (t) => {
+    const { port, calls } = await service(t, (req, res) => res.writeHead(403).end(JSON.stringify({
+      code: 'permission_denied',
+      message: 'Your location is not eligible for this service at this time. Detected location: ZZ.',
+    })))
+    const { acp } = client(t, line(port))
+    assert.deepEqual(await probeNative(acp, { waitMs: 0 }), { surface: 'native', state: 'ok', detail: '' })
+    assert.deepEqual(calls.map((c) => [c.method, c.params.cascadeId]), NATIVE_METHODS.map((method) => [method, PROBE_CASCADE]))
+  })
+
+  it('passes when agy cannot look up the synthetic probe id on its remote agent proxy', async (t) => {
+    const errorId = '01234567-89ab-cdef-0123-456789abcdef'
+    const messages = [
+      `looking up conversation ${PROBE_CASCADE} on the remote agent proxy: Get "https://example.com/remote:getConversation?conversationId=${PROBE_CASCADE}&pageSize=200&trajectoryVerbosity=CLIENT_TRAJECTORY_VERBOSITY_PROD_UI": Forbidden (error ID: ${errorId})`,
+      `looking up conversation ${PROBE_CASCADE}: Get "https://example.com/remote:getConversation?pageSize=200&conversationId=${PROBE_CASCADE}&trajectoryVerbosity=CLIENT_TRAJECTORY_VERBOSITY_PROD_UI": Forbidden (error ID: ${errorId})`,
+    ]
+    for (const message of messages) {
+      const { port, calls } = await service(t, (req, res) => res.writeHead(503).end(JSON.stringify({ code: 'unavailable', message })))
+      const { acp } = client(t, line(port))
+      assert.deepEqual(await probeNative(acp, { waitMs: 0 }), { surface: 'native', state: 'ok', detail: '' })
+      assert.deepEqual(calls.map((c) => [c.method, c.params.cascadeId]), NATIVE_METHODS.map((method) => [method, PROBE_CASCADE]))
+    }
+  })
+
+  it('keeps unrelated unavailable errors unreachable', async (t) => {
+    const otherId = '11111111-1111-1111-1111-111111111111'
+    const messages = [
+      'service unavailable',
+      `looking up conversation ${PROBE_CASCADE} in local storage: Forbidden`,
+      `looking up conversation ${otherId} on the remote agent proxy: Get "https://example.com/remote:getConversation?conversationId=${otherId}&full=true": Forbidden`,
+    ]
+    for (const message of messages) {
+      const { port } = await service(t, (req, res) => res.writeHead(503).end(JSON.stringify({ code: 'unavailable', message })))
+      const { acp } = client(t, line(port))
+      assert.deepEqual(await probeNative(acp, { waitMs: 0 }), { surface: 'native', state: 'unreachable', detail: `GetCascadeTrajectory: ${message}` })
+    }
+  })
+
+  it('keeps remote lookup text with another error code unreachable', async (t) => {
+    const message = `looking up conversation ${PROBE_CASCADE} on the remote agent proxy: Get "https://example.com/remote:getConversation?conversationId=${PROBE_CASCADE}&pageSize=200&trajectoryVerbosity=CLIENT_TRAJECTORY_VERBOSITY_PROD_UI": Forbidden (error ID: 01234567-89ab-cdef-0123-456789abcdef)`
+    const { port } = await service(t, (req, res) => res.writeHead(500).end(JSON.stringify({ code: 'internal', message })))
+    const { acp } = client(t, line(port))
+    assert.deepEqual(await probeNative(acp, { waitMs: 0 }), { surface: 'native', state: 'unreachable', detail: `GetCascadeTrajectory: ${message}` })
+  })
+
+  it('keeps missing CSRF authentication failures blocking', async (t) => {
+    const message = 'missing CSRF token'
+    const { port } = await service(t, (req, res) => res.writeHead(401).end(JSON.stringify({ code: 'unauthenticated', message })))
+    const { acp } = client(t, line(port))
+    assert.deepEqual(await probeNative(acp, { waitMs: 0 }), { surface: 'native', state: 'unreachable', detail: `GetCascadeTrajectory: ${message}` })
+  })
+
+  it('leaves native deadline error codes unverified', async (t) => {
+    for (const code of ['ETIMEDOUT', 'deadline_exceeded']) {
+      const { acp } = client(t, line(54321))
+      acp.nativeRequest = async () => { throw Object.assign(new Error('native request deadline'), { code }) }
+      assert.equal((await probeNative(acp, { waitMs: 0 })).state, 'unverified')
+    }
+  })
+
   it('names a method agy no longer serves (a plain 404) and fails native requests with the same reason', async (t) => {
     const { port } = await service(t, (req, res) => res.writeHead(404, { 'Content-Type': 'text/plain' }).end('404 page not found\n'))
     const { acp } = client(t, line(port))
@@ -248,6 +308,17 @@ describe('native conversation service', () => {
     assert.equal((await probeNative(acp, { waitMs: 20, pollMs: 5 })).state, 'unverified')
   })
 
+  it('reports native timeout errors as unverified instead of unreachable', async (t) => {
+    const { acp } = client(t, line(54321))
+    acp.nativeRequest = async () => { throw new Error('Antigravity conversation operation timed out') }
+    const result = await probeNative(acp, { waitMs: 0 })
+    assert.equal(result.state, 'unverified')
+    assert.match(result.detail, /^GetCascadeTrajectory: .*timed out/i)
+    const verdict = compatVerdict(VERIFIED_AGY, [result])
+    assert.equal(verdict.ok, true)
+    assert.doesNotMatch(verdict.line, /is not compatible/)
+  })
+
   it('reports an announced port nothing answers on as unreachable', async (t) => {
     const { port } = await service(t, notFound)
     const closed = createServer()
@@ -272,9 +343,11 @@ describe('verdict', () => {
   })
 
   it('notes a version newer than the last smoke-tested one without failing it', () => {
+    assert.equal(VERIFIED_AGY, '1.5.18')
     const verdict = compatVerdict('1.6.0', [ok('native')])
     assert.equal(verdict.ok, true)
     assert.match(verdict.line, new RegExp(`newer than ${VERIFIED_AGY.replaceAll('.', '\\.')}`))
+    assert.doesNotMatch(compatVerdict(VERIFIED_AGY, [ok('native')]).line, /newer/)
     assert.doesNotMatch(compatVerdict('1.5.17', [ok('native')]).line, /newer/)
   })
 
@@ -292,6 +365,51 @@ describe('verdict', () => {
 
 describe('once per agy version', () => {
   const fake = (text) => ({ agentVersion: '1.5.18', proc: {}, readyPromise: Promise.resolve(), ensureStarted: async () => {}, nativeLog: () => text })
+
+  it('a late verdict cannot replace a newer version or remain visible during its probe', async t => {
+    const agyDir = scratch(t)
+    summaries(agyDir)
+    transcript(agyDir, 'a', [STEP])
+    const logs = []
+    const probe = createCompatProbe({ agyDir, log: line => logs.push(line), portWaitMs: 0 })
+    const entered = Promise.withResolvers(), release = Promise.withResolvers()
+    const old = fake('random port at 1234 for HTTP\n')
+    old.nativeRequest = async () => {
+      entered.resolve()
+      await release.promise
+      throw Object.assign(new Error('obsolete method'), { code: INCOMPATIBLE })
+    }
+    const slow = probe.observe(old)
+    await entered.promise
+    const fresh = { ...old, proc: {}, agentVersion: '1.5.19', nativeRequest: async () => ({}) }
+    const current = await probe.observe(fresh)
+    release.resolve()
+    await slow
+    assert.equal(current.ok, true)
+    assert.equal(probe.currentVerdict(), current)
+    assert.deepEqual(logs, [current.line])
+    await probe.observe({ ...fake(''), agentVersion: '1.5.20' })
+    assert.equal(probe.currentVerdict(), undefined, 'an unverified version cannot reuse an earlier verdict')
+  })
+
+  it('reset during ensureStarted excludes the old binary even when its version is reused', async t => {
+    const agyDir = scratch(t)
+    summaries(agyDir)
+    transcript(agyDir, 'a', [STEP])
+    const probe = createCompatProbe({ agyDir, portWaitMs: 0 })
+    const ready = Promise.withResolvers()
+    const old = { ...fake('no port\n'), binaryGen: 0, ensureStarted: () => ready.promise }
+    const pending = probe.verdict(old)
+    probe.reset(1)
+    ready.resolve()
+    assert.equal(await pending, undefined)
+    assert.equal(await probe.observe(old), undefined)
+    const current = await probe.observe({
+      ...fake('random port at 1234 for HTTP\n'), binaryGen: 1, nativeRequest: async () => ({}),
+    })
+    assert.equal(current.ok, true)
+    assert.equal(probe.currentVerdict(), current)
+  })
 
   it('keeps a conclusive verdict for its version and probes a new version again', async (t) => {
     const agyDir = scratch(t)
@@ -356,6 +474,81 @@ describe('once per agy version', () => {
     failing = false
     assert.equal((await probe.verdict(acp)).ok, true)
   })
+
+  it('reset during in-flight observe discards stale verdict without polluting kept or logs (#28498)', async (t) => {
+    const agyDir = scratch(t)
+    summaries(agyDir)
+    transcript(agyDir, 'a', [STEP])
+    const logs = []
+    const probe = createCompatProbe({ agyDir, log: (line) => logs.push(line), portWaitMs: 0 })
+
+    let releaseNative, nativeEntered
+    const entered = new Promise((resolve) => { nativeEntered = resolve })
+    const nativeGate = new Promise((resolve) => { releaseNative = resolve })
+    const staleAcp = {
+      proc: {},
+      agentVersion: '1.5.18',
+      readyPromise: Promise.resolve(),
+      nativeLog: () => 'Language server listening on random port at 54321 for HTTP\n',
+      async nativeRequest() {
+        nativeEntered()
+        await nativeGate
+        const err = new Error('not found')
+        err.code = 'not_found'
+        throw err
+      },
+    }
+
+    const staleFlight = probe.observe(staleAcp)
+    await entered
+    probe.reset()
+    assert.equal(probe.currentVerdict(), undefined)
+
+    releaseNative()
+    await staleFlight
+    assert.equal(probe.currentVerdict(), undefined, 'pre-reset flight must not repopulate kept verdict')
+    assert.equal(logs.length, 0, 'pre-reset flight must not log or pollute lastLine')
+
+    // Pre-reset observe waiting on readyPromise must also not launch after reset().
+    let releaseReady, lateNativeCalls = 0
+    const deferredReady = new Promise((resolve) => { releaseReady = resolve })
+    const delayedAcp = {
+      proc: {},
+      agentVersion: '1.5.18',
+      readyPromise: deferredReady,
+      nativeLog: () => 'Language server listening on random port at 54321 for HTTP\n',
+      async nativeRequest() {
+        lateNativeCalls++
+        const err = new Error('not found')
+        err.code = 'not_found'
+        throw err
+      },
+    }
+    const delayedFlight = probe.observe(delayedAcp)
+    probe.reset()
+    releaseReady()
+    await delayedFlight
+    assert.equal(lateNativeCalls, 0, 'observe queued before reset must not probe after reset')
+    assert.equal(probe.currentVerdict(), undefined)
+
+    // Post-reset verdict runs cleanly and populates currentVerdict.
+    const freshAcp = {
+      proc: {},
+      agentVersion: '1.5.18',
+      readyPromise: Promise.resolve(),
+      ensureStarted: async () => {},
+      nativeLog: () => 'Language server listening on random port at 54321 for HTTP\n',
+      async nativeRequest() {
+        const err = new Error('not found')
+        err.code = 'not_found'
+        throw err
+      },
+    }
+    const fresh = await probe.verdict(freshAcp)
+    assert.equal(fresh.ok, true)
+    assert.equal(probe.currentVerdict(), fresh)
+    assert.equal(logs.length, 1)
+  })
 })
 
 async function runtimeFixture(t, { mode = 'served', version = '1.5.18', table = SUMMARY_TABLE, compatProbe = true, compatCheckWaitMs } = {}) {
@@ -413,6 +606,17 @@ test('without the option the runtime never probes', async (t) => {
   assert.equal((await f.check()).ok, true)
   assert.deepEqual(f.nativeCalls(), [])
   assert.deepEqual(f.logs.filter((line) => /compatib/.test(line)), [])
+})
+
+test('session.start checks the worker version after the binary changes in place', async t => {
+  const f = await runtimeFixture(t, { mode: 'missing' })
+  await assert.rejects(f.check(), { code: INCOMPATIBLE })
+  await until('old worker exits', () => f.logs.some(line => line.includes('exited')))
+  writeFileSync(join(f.home, 'version'), '1.5.19')
+  writeFileSync(join(f.home, 'native-mode'), 'served')
+  const { session } = await f.node.peer.call('session.start', { cwd: f.home })
+  assert.ok(session.session_id)
+  assert.equal(f.starts().length, 2)
 })
 
 test('session.start fails fast with agy_incompatible once compatibility probe concludes an incompatible agy', async (t) => {

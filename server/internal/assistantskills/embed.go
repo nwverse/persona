@@ -57,7 +57,7 @@ type Selection struct {
 	WorkGuide         bool
 	WorkGuideFeatures nodeproto.WorkGuideFeatures
 	MachineOps        bool
-	SettingsV2        bool
+	SettingsSkill     bool
 }
 
 // builtinRule is how one built-in skill shares its name with an extension's skill and the user's (#16265). A built-in
@@ -69,6 +69,8 @@ type builtinRule struct {
 	// yields: while this machine keeps an extension's skill of the same name (PluginDir), the assistant gets that one
 	// and not the built-in (yieldsToExtension).
 	yields bool
+	// missingCommand keeps the name reserved for a grant when this node lacks the built-in command.
+	missingCommand bool
 	// noAsk are the skill's scripts (slash paths inside it) that run without a card on the phone, at the exact path
 	// the node wrote them to and only while that copy is still the node's (NoAskScripts). Such a built-in keeps its
 	// name: a user's skill of that name is never linked over it, so it cannot inherit the rule (reserved).
@@ -102,6 +104,17 @@ var builtinRules = map[string]builtinRule{
 	officeSkillName:     {noAsk: []string{"scripts/office.sh"}, grant: &skillGrant{extension: officeExtension, programs: []string{"office"}}},
 }
 
+// BindBuiltinCommands runs once at node startup after command registration. Only the built-in
+// script needs the local command. A granted package brings its own executable.
+func BindBuiltinCommands(has func(string) bool) {
+	if !has("office") {
+		rule := builtinRules[officeSkillName]
+		rule.missingCommand = true
+		builtinRules[officeSkillName] = rule
+		ForAgents = slices.DeleteFunc(ForAgents, func(name string) bool { return name == officeSkillName })
+	}
+}
+
 // yieldsToExtension says whether the built-in skill name gives way to an extension's skill of exactly that name: the
 // built-in is not put in while one is kept here, and the extension's is copied in instead. Any other built-in name is
 // the built-in's alone, an extension's skill of that name (or of a case variant) is never copied in.
@@ -115,6 +128,9 @@ func reserved(name string) bool { return len(builtinRules[name].noAsk) > 0 }
 
 // wanted says whether the built-in skill name goes in with the connectors signed in.
 func (s Selection) wanted(name string) bool {
+	if builtinRules[name].missingCommand {
+		return false
+	}
 	if yieldsToExtension(name) && slices.Contains(pluginNames(PluginDir()), name) {
 		return false
 	}
@@ -180,7 +196,7 @@ func embeddedBuiltinNames(includeSettings bool) []string {
 
 // assistantBuiltinNames makes the settings guide available without claiming a name already in use.
 func (s Selection) assistantBuiltinNames(mine []string) []string {
-	return embeddedBuiltinNames(s.SettingsV2 && !containsFolded(mine, settingsSkillName) &&
+	return embeddedBuiltinNames(s.SettingsSkill && !containsFolded(mine, settingsSkillName) &&
 		!containsFolded(pluginNames(PluginDir()), settingsSkillName))
 }
 
@@ -295,7 +311,8 @@ func builtinVersion() string { return embeddedBuiltinVersion(false) }
 func embeddedBuiltinVersion(includeSettings bool) string {
 	h := sha256.New()
 	_ = fs.WalkDir(builtin, ".", func(p string, d fs.DirEntry, err error) error {
-		if p == settingsSkillName && !includeSettings {
+		// A node without the command must never reuse a plugin version containing its script.
+		if builtinRules[p].missingCommand || p == settingsSkillName && !includeSettings {
 			return fs.SkipDir
 		}
 		if err == nil && !d.IsDir() {
@@ -472,7 +489,7 @@ func installBuiltins(dir string, mine []string, selection Selection) error {
 	if codexSkillDir(dir) {
 		guideLink = filepath.FromSlash(runtimeGuideLink)
 		settingsLink = filepath.FromSlash(settingsSkillLink)
-		selection.SettingsV2 = selection.SettingsV2 && settingsSkillInstalled(filepath.Dir(filepath.Join(dir, settingsLink)))
+		selection.SettingsSkill = selection.SettingsSkill && settingsSkillInstalled(filepath.Dir(filepath.Join(dir, settingsLink)))
 		if selection.WorkGuide {
 			selection.WorkGuide = WorkGuideInstalled(filepath.Dir(filepath.Join(dir, guideLink)))
 			// Older nodes drop unknown names from their inventory but leave symlinks.
@@ -674,26 +691,38 @@ func copyBuiltin(name, dir string, features nodeproto.WorkGuideFeatures) error {
 	})
 }
 
-// List is the skills the assistant gets on this machine: the user's, then the built-in ones they have none of whose
-// connector, if they need one, is signed in.
-func List(user string, selection Selection) []Skill {
+// sharedSkills selects the name and source once for both the inventory and inspection.
+func sharedSkills(user string, selection Selection) []Skill {
 	out := []Skill{}
 	mine := slices.DeleteFunc(userNames(user), reserved) // Sync does not link those in
 	for _, n := range mine {
-		b, _ := os.ReadFile(filepath.Join(user, n, "SKILL.md"))
-		out = append(out, Skill{Name: n, Description: description(string(b)), Source: "user"})
+		out = append(out, Skill{Name: n, Source: "user"})
 	}
 	for _, n := range selection.assistantBuiltinNames(mine) {
 		if !slices.Contains(mine, n) && selection.wanted(n) {
-			b, _ := fs.ReadFile(builtin, n+"/SKILL.md")
-			out = append(out, Skill{Name: n, Description: description(string(b)), Source: "builtin"})
+			out = append(out, Skill{Name: n, Source: "builtin"})
 		}
 	}
 	for _, n := range pluginNames(PluginDir()) {
 		if grantedPlugin(PluginDir(), n) || !slices.Contains(mine, n) && (yieldsToExtension(n) || !slices.Contains(builtinNames(), n)) {
-			b, _ := os.ReadFile(filepath.Join(PluginDir(), n, "SKILL.md"))
-			out = append(out, Skill{Name: n, Description: description(string(b)), Source: "plugin"})
+			out = append(out, Skill{Name: n, Source: "plugin"})
 		}
+	}
+	return out
+}
+
+// List is the user's, built-in and extension skills the assistant gets on this machine.
+func List(user string, selection Selection) []Skill {
+	out := sharedSkills(user, selection)
+	for i, skill := range out {
+		_, embedded, dir := skill.location(user)
+		var data []byte
+		if embedded != nil {
+			data, _ = fs.ReadFile(embedded, "SKILL.md")
+		} else {
+			data, _ = os.ReadFile(filepath.Join(dir, "SKILL.md"))
+		}
+		out[i].Description = description(string(data))
 	}
 	return out
 }

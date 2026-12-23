@@ -38,6 +38,7 @@ export interface UsageAccountSnapshot {
   provider: "agy";
   name: string;
   plan?: string;
+  account_label?: string;
   account_key?: string;
   sampled_at: string;
   windows: UsageWindow[];
@@ -52,6 +53,7 @@ export interface UsageCliRunResult {
 interface AccountMetadata {
   name: string;
   plan?: string;
+  account_label?: string;
   account_key?: string;
 }
 
@@ -124,7 +126,7 @@ function accountMetadata(status: unknown): AccountMetadata {
   if (!isRecord(status)) return { name: "Antigravity" };
   const user = isRecord(status.userStatus) ? status.userStatus : status;
   const rawEmail = typeof user.email === "string" ? user.email.replace(/[\x00-\x1f\x7f\s]+/g, " ").trim().toLowerCase() : "";
-  const name = cleanLabel(user.email) || cleanLabel(user.name) || "Antigravity";
+  const accountLabel = cleanLabel(user.email) || cleanLabel(user.name);
   const userTier = isRecord(user.userTier) ? user.userTier : undefined;
   const planStatus = isRecord(user.planStatus) && isRecord(user.planStatus.planInfo) ? user.planStatus.planInfo : undefined;
   const rootPlanInfo = isRecord(status.planInfo) ? status.planInfo : undefined;
@@ -135,7 +137,8 @@ function accountMetadata(status: unknown): AccountMetadata {
     cleanLabel(userTier?.id);
   const accountKey = rawEmail ? createHash("sha256").update(`agy:${rawEmail}`).digest("hex") : "";
   return {
-    name,
+    name: plan || "Antigravity",
+    ...(accountLabel ? { account_label: accountLabel } : {}),
     ...(plan ? { plan } : {}),
     ...(accountKey ? { account_key: accountKey } : {}),
   };
@@ -209,27 +212,64 @@ export function usageAccountFromQuota(
   };
 }
 
+function jsonObjectEnd(text: string, start: number): number {
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = start; i < text.length; i++) {
+    const ch = text[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === "\"") inString = false;
+      continue;
+    }
+    if (ch === "\"") inString = true;
+    else if (ch === "{") depth++;
+    else if (ch === "}") {
+      depth--;
+      if (depth === 0) return i + 1;
+    }
+  }
+  return -1;
+}
+
 // `agy usage --json` as the native envelope; agy <1.5.22 fails with .unsupported.
 export function quotaFromUsageCli({ code, stdout = "", stderr = "" }: UsageCliRunResult): QuotaResponseEnvelope {
-  let envelope: Record<string, unknown> | undefined;
-  const trimmed = String(stdout).trim();
-  const candidates = [
-    trimmed,
-    ...trimmed
-      .split("\n")
-      .reverse()
-      .map((line) => line.trim())
-      .filter((line) => line.startsWith("{")),
-  ];
-  for (const line of candidates) {
+  const tryParse = (candidate: string): Record<string, unknown> | undefined => {
     try {
-      const parsed: unknown = JSON.parse(line);
+      const parsed: unknown = JSON.parse(candidate);
       if (isRecord(parsed) && isRecord(parsed.command) && parsed.command.name === "usage") {
-        envelope = parsed;
-        break;
+        return parsed;
       }
     } catch {
       // Skip non-JSON diagnostic lines when scanning CLI stdout.
+    }
+    return undefined;
+  };
+  const trimmed = String(stdout).trim();
+  let envelope = trimmed ? tryParse(trimmed) : undefined;
+  if (!envelope && trimmed) {
+    const lines = trimmed.split("\n");
+    for (let i = lines.length - 1; i >= 0 && !envelope; i--) {
+      const line = (lines[i] ?? "").trim();
+      if (line.startsWith("{")) envelope = tryParse(line);
+    }
+    if (!envelope) {
+      const starts: number[] = [];
+      for (let off = 0, i = 0; i < lines.length; i++) {
+        starts.push(off);
+        off += (lines[i]?.length ?? 0) + 1;
+      }
+      for (let i = lines.length - 1; i >= 0 && !envelope; i--) {
+        const rawLine = lines[i];
+        const start = starts[i];
+        if (!rawLine || start === undefined || !rawLine.startsWith("{") || rawLine.trimEnd().endsWith("}")) continue;
+        const end = jsonObjectEnd(trimmed, start);
+        if (end < 0) continue;
+        const rest = trimmed.slice(end).replace(/^[ \t\r]+/, "");
+        if (!rest || rest[0] === "\n") envelope = tryParse(trimmed.slice(start, end));
+      }
     }
   }
   if (!envelope) {

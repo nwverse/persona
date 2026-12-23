@@ -46,6 +46,7 @@ type Host interface {
 	SealSecret(plain string) (string, error)
 	OpenSecret(sealed string) (string, error)
 	PrimaryApp(ctx context.Context) (appID, secret, domain string)
+	PrimaryTokens(ctx context.Context) larksyncwire.TokenSource
 	Registrar() syncRegistrar
 	RegisteredDomain(region string) string
 	CanWrite(r *http.Request) bool
@@ -174,6 +175,7 @@ type syncBinding struct {
 	GrantedScopes    []string  `json:"granted_scopes,omitempty"`
 	Health           string    `json:"health,omitempty"`
 	LastError        string    `json:"last_error,omitempty"`
+	AuthFailedAt     time.Time `json:"auth_failed_at,omitzero"`
 	LastRunAt        time.Time `json:"last_run_at,omitzero"`
 	NextRunAt        time.Time `json:"next_run_at,omitzero"`
 	LastIMRunAt      time.Time `json:"last_im_run_at,omitzero"`
@@ -188,11 +190,19 @@ type syncBinding struct {
 	// documents wait in the pending-link queue while everything else syncs, so they never set Health; the view lists
 	// them among the binding's missing scopes. A run without such a gap or a new authorization clears them.
 	SkippedScopes []string `json:"skipped_scopes,omitempty"`
+	// UnreadableChats are the chats runs pass over because the platform never hands out their messages (a group in
+	// restricted mode): like SkippedScopes they never set Health, and the view lists them. A chat leaves the list when
+	// a run reads it (the mode was turned off).
+	UnreadableChats []unreadableChat `json:"unreadable_chats,omitempty"`
 	// Failures counts the consecutive failed runs (the circuit, failBackoff).
 	Failures        int                      `json:"failures,omitempty"`
 	OutageSince     time.Time                `json:"outage_since,omitzero"`
 	FullSync        connectorwire.SyncHealth `json:"full_sync,omitzero"`
 	IncrementalSync connectorwire.SyncHealth `json:"incremental_sync,omitzero"`
+	// FullFailed and IncrementalFailed are the steps behind the active failure of FullSync and IncrementalSync that no
+	// run has read to their end since (failedSteps).
+	FullFailed        []string `json:"full_failed,omitempty"`
+	IncrementalFailed []string `json:"incremental_failed,omitempty"`
 	// BackfillVersion records the highest completed one-time data repair version for this binding (backfillVersion).
 	BackfillVersion int `json:"backfill_version,omitempty"`
 	// LinksBackfillVersion records the highest completed one-time dropped-links remediation version (linksBackfillVersion).
@@ -211,6 +221,13 @@ type syncBinding struct {
 	AuthMode        string    `json:"auth_mode,omitempty"`
 	AuthInterval    int       `json:"auth_interval,omitempty"`
 	AuthExpiresAt   time.Time `json:"auth_expires_at,omitzero"`
+	// A meeting's device authorization of the owner (meeting_grant.go, key ownerAskKey): the page the owner opens,
+	// sealed, and whose authorization it is, so a restarted hub polls the same one and a card already sent still works.
+	AuthLinkEnc string `json:"auth_link_enc,omitempty"`
+	AuthOwner   string `json:"auth_owner,omitempty"`
+	// AuthScopes are the scopes that authorization asks for, so a later ask for a scope it lacks starts its own rather
+	// than sharing a page that would not grant it. One kept by an older hub has none: it asked for MeetingScope.
+	AuthScopes []string `json:"auth_scopes,omitempty"`
 }
 
 // pending says whether b is an authorization under way rather than a binding.
@@ -247,31 +264,25 @@ type syncState struct {
 	accounts []syncAccount
 }
 
-func (st *syncState) bot(id string) *syncBot {
-	for i := range st.bots {
-		if st.bots[i].BotID == id {
-			return &st.bots[i]
+func findPtr[T any](items []T, match func(*T) bool) *T {
+	for i := range items {
+		if match(&items[i]) {
+			return &items[i]
 		}
 	}
 	return nil
+}
+
+func (st *syncState) bot(id string) *syncBot {
+	return findPtr(st.bots, func(b *syncBot) bool { return b.BotID == id })
 }
 
 func (st *syncState) binding(key string) *syncBinding {
-	for i := range st.bindings {
-		if st.bindings[i].Key == key {
-			return &st.bindings[i]
-		}
-	}
-	return nil
+	return findPtr(st.bindings, func(b *syncBinding) bool { return b.Key == key })
 }
 
 func (st *syncState) account(id string) *syncAccount {
-	for i := range st.accounts {
-		if st.accounts[i].AccountID == id {
-			return &st.accounts[i]
-		}
-	}
-	return nil
+	return findPtr(st.accounts, func(a *syncAccount) bool { return a.AccountID == id })
 }
 
 // primaryTier is the tier of the primary app.
@@ -309,31 +320,51 @@ func (st *syncState) botScopesVerified(botID string) bool {
 		if len(b.GrantedScopes) == 0 || b.Health == larksyncwire.HealthScopeMissing || len(b.SkippedScopes) > 0 {
 			return false
 		}
-		tier := b.Tier
-		if !larksyncwire.ValidTier(tier) {
-			tier = st.tierOf(botID)
-		}
-		if len(larksyncwire.MissingScopes(tier, b.GrantedScopes)) > 0 {
+		if len(larksyncwire.MissingScopes(st.effectiveTier(b), b.GrantedScopes)) > 0 {
 			return false
 		}
 	}
 	return hasAuthorized
 }
 
+func (st *syncState) deleteBinding(key string) {
+	st.bindings = slices.DeleteFunc(st.bindings, func(b syncBinding) bool { return b.Key == key })
+}
+
+func (st *syncState) approvalOf(botID string) string {
+	if botID == larksyncwire.PrimaryBot {
+		return st.prefs.PrimaryApproval
+	}
+	if b := st.bot(botID); b != nil {
+		return b.Approval
+	}
+	return ""
+}
+
+func (st *syncState) setApproval(botID, redir, approval string) error {
+	if botID == larksyncwire.PrimaryBot {
+		if redir != "" {
+			st.prefs.PrimaryRedirect = redir
+		}
+		st.prefs.PrimaryApproval = approval
+		return nil
+	}
+	b := st.bot(botID)
+	if b == nil {
+		return errNoBot
+	}
+	if redir != "" {
+		b.Redirect = redir
+	}
+	b.Approval = approval
+	return nil
+}
+
 // clearDegradedIfVerified promotes a bot's persisted ApprovalDegraded to ApprovalReady when its authorized
 // bindings prove complete scopes for their tiers. ApprovalAwaiting is left untouched until admin approval.
 func (st *syncState) clearDegradedIfVerified(botID string) {
-	if !st.botScopesVerified(botID) {
-		return
-	}
-	if botID == larksyncwire.PrimaryBot {
-		if st.prefs.PrimaryApproval == larksyncwire.ApprovalDegraded {
-			st.prefs.PrimaryApproval = larksyncwire.ApprovalReady
-		}
-		return
-	}
-	if bot := st.bot(botID); bot != nil && bot.Approval == larksyncwire.ApprovalDegraded {
-		bot.Approval = larksyncwire.ApprovalReady
+	if st.botScopesVerified(botID) && st.approvalOf(botID) == larksyncwire.ApprovalDegraded {
+		_ = st.setApproval(botID, "", larksyncwire.ApprovalReady)
 	}
 }
 
@@ -364,6 +395,19 @@ type Service struct {
 	auth     larksyncwire.UserAuth
 
 	lastPrune time.Time
+
+	// ownerBegin is held while AskOwner joins or starts the owner's authorization, so two asked at once (the meeting's
+	// and the calendar's) never both start one without the other's scopes: the second joins the first, or covers it.
+	// Browser asks take it across the pending lookup and write so concurrent taps can share one page.
+	ownerBegin sync.Mutex
+	// ownerAsk is the meetings' authorization of the owner this hub polls (meeting_grant.go), nil when none.
+	ownerMu  sync.Mutex
+	ownerAsk *ownerAsk
+	ownerSeq int
+	// ownerPoll replaces the wait between polls of the owner's device authorization (tests); ownerJoined runs when a
+	// meeting has joined the authorization under way and the lock is let go (tests).
+	ownerPoll   time.Duration
+	ownerJoined func()
 }
 
 // NewService constructs a Lark user sync service over host.
@@ -409,7 +453,10 @@ var (
 	errNoBot        = i18n.Err("hub-larksync.no_bot")
 	errNoBinding    = i18n.Err("hub-larksync.no_binding")
 	errNoApp        = i18n.Err("hub-larksync.no_app")
-	errRunning      = errors.New("lark sync: the binding is running")
+	// errTokensFromExtension refuses what needs the app secret (registration, device authorization) on an app whose
+	// tokens an extension supplies (docs/extensions/lark-token-providers.md).
+	errTokensFromExtension = i18n.Err("hub-larksync.tokens_from_extension")
+	errRunning             = errors.New("lark sync: the binding is running")
 )
 
 // seal seals plain with the manager's secret.key through Host: every value the sync seals goes through here, kept in
@@ -523,37 +570,39 @@ func (st syncState) clone() syncState {
 	out := st
 	out.bots = slices.Clone(st.bots)
 	for i := range out.bots {
-		if r := out.bots[i].Registration; r != nil {
-			c := *r
-			out.bots[i].Registration = &c
-		}
+		out.bots[i].Registration = clonePtr(out.bots[i].Registration)
 	}
 	out.bindings = slices.Clone(st.bindings)
 	for i := range out.bindings {
 		out.bindings[i].GrantedScopes = slices.Clone(st.bindings[i].GrantedScopes)
 		out.bindings[i].SkippedScopes = slices.Clone(st.bindings[i].SkippedScopes)
 		out.bindings[i].RemindedDays = slices.Clone(st.bindings[i].RemindedDays)
+		out.bindings[i].FullFailed = slices.Clone(st.bindings[i].FullFailed)
+		out.bindings[i].IncrementalFailed = slices.Clone(st.bindings[i].IncrementalFailed)
 	}
 	out.accounts = slices.Clone(st.accounts)
-	if r := st.prefs.PrimaryRegistration; r != nil {
-		c := *r
-		out.prefs.PrimaryRegistration = &c
-	}
-	if h := st.prefs.ScheduleHour; h != nil {
-		v := *h
-		out.prefs.ScheduleHour = &v
-	}
-	if p := st.prefs.IMPoll; p != nil {
-		v := *p
-		out.prefs.IMPoll = &v
-	}
+	out.prefs.PrimaryRegistration = clonePtr(st.prefs.PrimaryRegistration)
+	out.prefs.ScheduleHour = clonePtr(st.prefs.ScheduleHour)
+	out.prefs.IMPoll = clonePtr(st.prefs.IMPoll)
 	return out
+}
+
+func clonePtr[T any](p *T) *T {
+	if p == nil {
+		return nil
+	}
+	c := *p
+	return &c
 }
 
 // app is bot's app as the readers need it: the primary's from bots.feishu (its hub.json fallback included).
 func (s *Service) app(ctx context.Context, st *syncState, botID string) (larksyncwire.App, error) {
 	if botID == larksyncwire.PrimaryBot {
 		id, secret, domain := s.host.PrimaryApp(ctx)
+		if tokens := s.host.PrimaryTokens(ctx); id != "" && tokens != nil {
+			// An extension supplies its tokens: no secret is read or sent, whatever else is configured.
+			return larksyncwire.App{AppID: id, Domain: domain, Tokens: tokens}, nil
+		}
 		if id == "" || secret == "" {
 			return larksyncwire.App{}, errNoApp
 		}

@@ -125,6 +125,35 @@ func (d *DB) CorrectOwnerUtterance(ctx context.Context, c OwnerUtteranceCorrecti
 	})
 }
 
+// RestoreOwnerUtterance takes back the correction of the line id that a sort made on the owner's answer, in one
+// transaction: the line has no correction again, so its triage stands, and its link is link again (the triage's, nil
+// for none). ErrUtteranceMissing when there is no such line (docs/assistant/owner-utterances.md "Sorting with Persona").
+func (d *DB) RestoreOwnerUtterance(ctx context.Context, id int64, link *TaskWordsLink) error {
+	return pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `UPDATE owner_utterances SET corrected = '', corrected_at = NULL WHERE id = $1`, id)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return ErrUtteranceMissing
+		}
+		if _, err := tx.Exec(ctx, `DELETE FROM task_workspace_utterances WHERE utterance_id = $1`, id); err != nil {
+			return err
+		}
+		if link == nil {
+			return nil
+		}
+		return putTaskWordsLink(ctx, tx, *link, false)
+	})
+}
+
+// UnseeTaskWordsTask takes back that the owner has seen the task the triage opened: it is new again (a sort's keep
+// undone).
+func (d *DB) UnseeTaskWordsTask(ctx context.Context, task string) error {
+	_, err := d.pool.Exec(ctx, `UPDATE task_workspace_tasks SET seen_at = NULL WHERE task_id = $1`, task)
+	return err
+}
+
 // PendingOwnerUtterances are the lines still waiting for a triage that arrived at or after since and that the owner has
 // not sorted themselves, newest first, at most limit.
 func (d *DB) PendingOwnerUtterances(ctx context.Context, since time.Time, limit int) ([]OwnerUtteranceRow, error) {
@@ -251,6 +280,7 @@ func (d *DB) PruneTaskWords(ctx context.Context) error {
 // lines it sorts were written, with the Agents' sessions it has now.
 type TriageTask struct {
 	ID, Title, Notes, Project string
+	DirectionID               string // the direction it belongs to (todos.direction_id), "" for none
 	UpdatedAt                 time.Time
 	CreatedAt                 time.Time
 	Finished                  time.Time // when it was done; zero while it is open
@@ -265,9 +295,12 @@ type TriageTaskSession struct {
 
 // TriageTaskSpan is when the lines a batch sorts were written, for the tasks it offers (TriageTasks): From is the
 // earliest line, To the latest (a little after it, for the task a line made then and there), and OpenedSince, when
-// set, when the run began: a window run offers the tasks its earlier batches opened, made after To.
+// set, when the run began: a window run offers the tasks its earlier batches opened, made after To. Direction, when
+// set, keeps only that direction's tasks (todos.direction_id): the ones a line from a session filed under it is offered
+// besides the others (#29256).
 type TriageTaskSpan struct {
 	From, To, OpenedSince time.Time
+	Direction             string
 }
 
 // TriageTasks are the owner's tasks open during span, the most recently updated first, at most limit, each with its
@@ -280,10 +313,10 @@ func (d *DB) TriageTasks(ctx context.Context, span TriageTaskSpan, limit int) ([
 	if !span.OpenedSince.IsZero() {
 		since = &span.OpenedSince
 	}
-	rows, err := d.pool.Query(ctx, `SELECT id, title, notes, project, updated_at, created_at, done_at FROM todos
+	rows, err := d.pool.Query(ctx, `SELECT id, title, notes, project, direction_id, updated_at, created_at, done_at FROM todos
 		WHERE item_type IS DISTINCT FROM 'personal' AND (created_at <= $2 OR created_at >= $3)
-			AND (done_at IS NULL OR done_at > $1)
-		ORDER BY updated_at DESC, id LIMIT $4`, span.From, span.To, since, limit)
+			AND (done_at IS NULL OR done_at > $1) AND ($5 = '' OR direction_id = $5)
+		ORDER BY updated_at DESC, id LIMIT $4`, span.From, span.To, since, limit, span.Direction)
 	if err != nil {
 		return nil, err
 	}
@@ -292,7 +325,7 @@ func (d *DB) TriageTasks(ctx context.Context, span TriageTaskSpan, limit int) ([
 	for rows.Next() {
 		var t TriageTask
 		var done *time.Time
-		if err := rows.Scan(&t.ID, &t.Title, &t.Notes, &t.Project, &t.UpdatedAt, &t.CreatedAt, &done); err != nil {
+		if err := rows.Scan(&t.ID, &t.Title, &t.Notes, &t.Project, &t.DirectionID, &t.UpdatedAt, &t.CreatedAt, &done); err != nil {
 			rows.Close()
 			return nil, err
 		}

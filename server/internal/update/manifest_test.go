@@ -1,11 +1,31 @@
 package update
 
 import (
+	"encoding/json"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 )
+
+func TestReleaseManifestRequiresExplicitCompatibility(t *testing.T) {
+	legacy := []byte(`{"version":"v1","build":202611021530,"protocol":1,"files":{"linux-amd64":{}}}`)
+	manifest, err := ParseManifest(legacy)
+	if err != nil || manifest.MinClientProtocol != 0 || manifest.MinAppBuild != 0 || len(manifest.HubPreflight) != 0 {
+		t.Fatalf("legacy reader: %+v, %v", manifest, err)
+	}
+	if _, err := ParseReleaseManifest(legacy); err == nil {
+		t.Fatal("accepted an undeclared release for publication")
+	}
+	manifest.HubPreflight = json.RawMessage(`{"format":1}`)
+	body, err := json.Marshal(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ParseReleaseManifest(body); err != nil {
+		t.Fatalf("explicit zero floors: %v", err)
+	}
+}
 
 // The manifest carries no min_node_build: nothing ever read it, publish.sh never wrote it, and the "a node older than
 // it updates first" it was meant to express is not how a hub updates (the nodes follow once the new hub confirmed,
@@ -82,5 +102,20 @@ func TestBuildManifestHelperWindowsExePlatform(t *testing.T) {
 	}
 	if _, ok := m.Helpers["persona-iphone-bridge"]["windows-amd64.exe"]; ok {
 		t.Fatalf("Windows helper indexed under .exe platform key: %+v", m.Helpers)
+	}
+}
+
+func TestBuildManifestPersonaScreenHelper(t *testing.T) {
+	dir := t.TempDir()
+	writeGz(t, filepath.Join(dir, "personad-linux-amd64.gz"), []byte("personad"))
+	writeGz(t, filepath.Join(dir, "persona-screen-windows-amd64.exe.gz"), []byte("Windows live-screen helper"))
+
+	m, err := BuildManifest(dir, Manifest{Version: "v1", Build: 202612200000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f, ok := m.HelperFile("persona-screen", "windows-amd64")
+	if !ok || f.Name != "persona-screen-windows-amd64.exe.gz" || f.BinarySHA256 == "" {
+		t.Fatalf("HelperFile(persona-screen, windows-amd64) = %+v, %v", f, ok)
 	}
 }

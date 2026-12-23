@@ -3,6 +3,7 @@
 // workspaces alone, without its heading, and the choice stays in this browser. The Pinned group's rows are dragged into
 // a new order, which goes to the hub's pin list (PUT /pins) that every device lists them by.
 import { act } from "react";
+import { writeSidebarDerivedNav } from "../lib/labs";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { seedAgentsDisplay } from "../lib/agents-display";
@@ -14,7 +15,7 @@ vi.hoisted(() => {
 import { t } from "../i18n";
 import { connect, refresh, reset } from "../lib/store";
 import type { Machine, Session } from "../lib/types";
-import { Sidebar } from "./Sidebar";
+import { Sidebar } from "./shell/navigation/Sidebar";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -76,6 +77,7 @@ const headings = () => machines.map((m) => m.name).filter((name) => [...block().
 
 beforeEach(() => {
   localStorage.clear();
+  writeSidebarDerivedNav(false);
   sessionStorage.clear();
   reset();
   seedAgentsDisplay({ show_botmux: true, configured: true });
@@ -108,6 +110,9 @@ describe("the machine tabs", () => {
       return box(0, 0);
     } });
     Object.defineProperty(HTMLElement.prototype, "scrollBy", { configurable: true, value(o: ScrollToOptions) { scrolls.push(o); } });
+    // the strip's tabs are wider than it (a row that fits has nothing to scroll)
+    Object.defineProperty(HTMLElement.prototype, "scrollWidth", { configurable: true, get(this: HTMLElement) { return this.hasAttribute("data-machine-tabs") ? 260 : 0; } });
+    Object.defineProperty(HTMLElement.prototype, "clientWidth", { configurable: true, get(this: HTMLElement) { return this.hasAttribute("data-machine-tabs") ? 200 : 0; } });
     try {
       await render();
       expect(scrolls).toEqual([]);
@@ -118,6 +123,8 @@ describe("the machine tabs", () => {
     } finally {
       Object.defineProperty(Element.prototype, "getBoundingClientRect", rect);
       delete (HTMLElement.prototype as { scrollBy?: unknown }).scrollBy;
+      delete (HTMLElement.prototype as { scrollWidth?: unknown }).scrollWidth;
+      delete (HTMLElement.prototype as { clientWidth?: unknown }).clientWidth;
     }
   });
 

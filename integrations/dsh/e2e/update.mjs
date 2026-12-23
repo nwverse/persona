@@ -16,6 +16,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { scriptedModel } from '../../runtime-sdk/testing/model.mjs'
 import { checks, startNode, until } from '../../runtime-sdk/testing/node-harness.mjs'
+import { runtimeConnectedPattern } from '../../runtime-sdk/testing/runtime-log.mjs'
 import { PACKAGES, packageHash, readShipped } from '../../runtime-sdk/lib/package.js'
 
 const here = dirname(fileURLToPath(import.meta.url))
@@ -28,7 +29,7 @@ if (!dshCheckout || !personad) {
 }
 const NAME = 'persona-dsh-runtime'
 const keep = process.env.KEEP === '1'
-const root = mkdtempSync(join('/tmp', 'jdsh-upd-'))
+const root = mkdtempSync(join('/tmp', 'persona-dsh-upd-'))
 const dshHome = join(root, 'dsh')
 const work = join(root, 'work')
 const home = join(root, 'home')
@@ -89,7 +90,7 @@ function startDsh() {
   dsh.stdout.on('data', (d) => dshLog.push(String(d)))
   dsh.stderr.on('data', (d) => dshLog.push(String(d)))
 }
-const connectedAs = (version) => new RegExp(`runtime dsh ${version.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')} #\\d+ connected`)
+const connectedAs = (version) => runtimeConnectedPattern('dsh', version)
 const shippedVersion = /RUNTIME_VERSION = '([^']+)'/.exec(readFileSync(join(integrations, 'dsh', 'lib', 'dsh.js'), 'utf8'))[1]
 const nextVersion = `${shippedVersion}-e2e-next`
 

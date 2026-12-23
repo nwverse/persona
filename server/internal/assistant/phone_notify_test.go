@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/northstar"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -76,9 +77,10 @@ func TestPhoneNotifyRecordsDeliveredAssistantAndAgentCalls(t *testing.T) {
 		v.Leaders = []string{"dot-chat"}
 	})
 	before := time.Now().UTC().Add(-time.Second)
+	f.setItems(proto.Item{Seq: 1, Role: "user", Kind: proto.KindText, Text: "Notify me when it is ready", TS: time.Now().UTC().Add(-2 * time.Minute)})
 
-	// 1. Assistant conversation calling phone_notify with an allowed trigger (P0) succeeds -> recorded in both north-star and notification log.
-	res := s.mcpCall(ctx, "server", "dot-chat", "phone_notify", json.RawMessage(`{"title":"Build green","body":"All checks passed","delay_seconds":30,"push_level":"P0"}`), true)
+	// 1. Assistant conversation calling phone_notify with a verified owner_quote succeeds -> recorded in both north-star and notification log.
+	res := s.mcpCall(ctx, "server", "dot-chat", "phone_notify", json.RawMessage(`{"title":"Build green","body":"All checks passed","delay_seconds":30,"push_level":"P0","owner_quote":"Notify me when it is ready"}`), true)
 	if res.IsError {
 		t.Fatalf("assistant phone_notify failed: %+v", res)
 	}
@@ -93,11 +95,11 @@ func TestPhoneNotifyRecordsDeliveredAssistantAndAgentCalls(t *testing.T) {
 		t.Fatalf("delay_seconds not forwarded unchanged: %+v", gotArgs)
 	}
 
-	ns, err := s.northStarAt(ctx, before, time.Now().UTC().Add(time.Second), time.Time{}, time.UTC, time.Time{})
+	ns, err := s.northStar().ReadWindow(ctx, before, time.Now().UTC().Add(time.Second), time.Time{}, time.UTC, time.Time{})
 	if err != nil {
-		t.Fatalf("northStarAt: %v", err)
+		t.Fatalf("ReadWindow: %v", err)
 	}
-	if got := ns.Interruptions.Categories[nsNotifyUser]; got.Count != 1 || got.BySource[nsFromDot] != 1 {
+	if got := ns.Interruptions.Categories[northstar.CategoryNotifyUser]; got.Count != 1 || got.BySource[northstar.FromDot] != 1 {
 		t.Fatalf("after assistant phone_notify, north star notify_user = %+v, want count=1 by_source[dot]=1", got)
 	}
 	items := getTestNotifications(t, s)
@@ -113,17 +115,17 @@ func TestPhoneNotifyRecordsDeliveredAssistantAndAgentCalls(t *testing.T) {
 	}
 
 	// 2. Ordinary coding Agent (assistant == false) calling phone_notify with an allowed trigger (P0) succeeds -> also recorded in both.
-	res = s.mcpCall(ctx, "server", "agent-1", "phone_notify", json.RawMessage(`{"title":"Tests done","body":"Suite finished","push_level":"P0"}`), false)
+	res = s.mcpCall(ctx, "server", "agent-1", "phone_notify", json.RawMessage(`{"title":"Tests done","body":"Suite finished","push_level":"P0","owner_quote":"Notify me when it is ready"}`), false)
 	if res.IsError {
 		t.Fatalf("agent phone_notify failed: %+v", res)
 	}
 	s.waitWorkEvents()
 
-	ns, err = s.northStarAt(ctx, before, time.Now().UTC().Add(time.Second), time.Time{}, time.UTC, time.Time{})
+	ns, err = s.northStar().ReadWindow(ctx, before, time.Now().UTC().Add(time.Second), time.Time{}, time.UTC, time.Time{})
 	if err != nil {
-		t.Fatalf("northStarAt after agent call: %v", err)
+		t.Fatalf("ReadWindow after agent call: %v", err)
 	}
-	if got := ns.Interruptions.Categories[nsNotifyUser]; got.Count != 2 || got.BySource[nsFromDot] != 1 || got.BySource[nsFromSession] != 1 {
+	if got := ns.Interruptions.Categories[northstar.CategoryNotifyUser]; got.Count != 2 || got.BySource[northstar.FromDot] != 1 || got.BySource[northstar.FromOtherSession] != 1 {
 		t.Fatalf("after agent phone_notify, north star notify_user = %+v, want count=2 dot=1 session=1", got)
 	}
 	items = getTestNotifications(t, s)
@@ -146,8 +148,7 @@ func TestPhoneNotifyRecordsDeliveredAssistantAndAgentCalls(t *testing.T) {
 		t.Fatalf("unexpected agent notification record: %+v", *agentRec)
 	}
 
-	// 3. Redacted health conversation records the redacted notice text and space, never raw health text.
-	res = s.mcpCall(ctx, "server", "sleep-chat", "phone_notify", json.RawMessage(`{"title":"Blood pressure","body":"150/95 today","push_level":"P0"}`), true)
+	res = s.mcpCall(ctx, "server", "sleep-chat", "phone_notify", json.RawMessage(`{"title":"Blood pressure","body":"150/95 today","push_level":"P0","owner_quote":"Notify me when it is ready"}`), true)
 	if res.IsError {
 		t.Fatalf("health phone_notify failed: %+v", res)
 	}
@@ -178,11 +179,11 @@ func TestPhoneNotifyRecordsDeliveredAssistantAndAgentCalls(t *testing.T) {
 	if got := len(getTestNotifications(t, s)); got != 3 {
 		t.Fatalf("phone_device_info added a notification record: got %d, want 3", got)
 	}
-	ns, err = s.northStarAt(ctx, before, time.Now().UTC().Add(time.Second), time.Time{}, time.UTC, time.Time{})
+	ns, err = s.northStar().ReadWindow(ctx, before, time.Now().UTC().Add(time.Second), time.Time{}, time.UTC, time.Time{})
 	if err != nil {
-		t.Fatalf("northStarAt after phone_device_info: %v", err)
+		t.Fatalf("ReadWindow after phone_device_info: %v", err)
 	}
-	if got := ns.Interruptions.Categories[nsNotifyUser].Count; got != 3 {
+	if got := ns.Interruptions.Categories[northstar.CategoryNotifyUser].Count; got != 3 {
 		t.Fatalf("phone_device_info incremented notify_user count: got %d, want 3", got)
 	}
 }
@@ -224,16 +225,20 @@ func TestPhoneNotifyDoesNotRecordFailures(t *testing.T) {
 				{MachineID: "server", SessionID: "chat-1", Cwd: "/home/me/.persona/assistant", Assistant: tc.assistant, Title: "Chat"},
 			}
 			f.answerApp(assistantwire.AppPhone, assistantwire.PhoneCall, tc.answer)
+			f.sentItems = map[string][]proto.Item{"chat-1": {{Seq: 1, Role: "user", Kind: proto.KindText, Text: "Notify me when the alert fires", TS: time.Now().UTC().Add(-2 * time.Minute)}}}
 			st := &phoneNotifyTestStore{}
 			s := newServiceOn(t, f, st)
 			setSettings(t, s, func(v *Settings) { v.MachineID = "server" })
 
-			res := s.mcpCall(ctx, "server", "chat-1", "phone_notify", json.RawMessage(`{"title":"Alert","body":"Something happened","push_level":"P0"}`), tc.assistant)
+			res := s.mcpCall(ctx, "server", "chat-1", "phone_notify", json.RawMessage(`{"title":"Alert","body":"Something happened","push_level":"P0","owner_quote":"Notify me when the alert fires"}`), tc.assistant)
 			if !res.IsError {
 				t.Fatalf("expected error result, got %+v", res)
 			}
-			if calls := f.appParams(assistantwire.AppPhone, assistantwire.PhoneCall); len(calls) != 1 {
-				t.Fatalf("phone calls = %d, want 1 (call must reach AppPhone before failing)", len(calls))
+			if again := s.mcpCall(ctx, "server", "chat-1", "phone_notify", json.RawMessage(`{"title":"Alert","body":"Again","owner_quote":"Notify me when the alert fires"}`), tc.assistant); !again.IsError {
+				t.Fatalf("the failed call used the owner's request up: %+v", again)
+			}
+			if calls := f.appParams(assistantwire.AppPhone, assistantwire.PhoneCall); len(calls) != 2 {
+				t.Fatalf("phone calls = %d, want 2 (each call must reach AppPhone before failing)", len(calls))
 			}
 			s.waitWorkEvents()
 
@@ -242,7 +247,7 @@ func TestPhoneNotifyDoesNotRecordFailures(t *testing.T) {
 				t.Fatalf("WorkEvents: %v", err)
 			}
 			for _, e := range events {
-				if e.Kind == notifyEvent {
+				if e.Kind == northstar.NotifyEventKind {
 					t.Fatalf("failed phone_notify recorded north-star event: %+v", e)
 				}
 			}
@@ -323,7 +328,7 @@ func TestPhoneNotifyRefusedInPageRoutineConversation(t *testing.T) {
 		t.Fatalf("WorkEvents: %v", err)
 	}
 	for _, e := range events {
-		if e.Kind == notifyEvent {
+		if e.Kind == northstar.NotifyEventKind {
 			t.Fatalf("refused page routine phone_notify recorded north-star event: %+v", e)
 		}
 	}

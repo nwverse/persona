@@ -1,6 +1,11 @@
 package proto
 
-import "strings"
+import (
+	"regexp"
+	"slices"
+	"strings"
+	"sync"
+)
 
 // MaxModelIDLen bounds a model id Persona passes to an agent (a Bedrock inference-profile ARN is under 200).
 const MaxModelIDLen = 256
@@ -38,6 +43,38 @@ func ValidModelID(id string) bool {
 // alnum: an ASCII letter or digit.
 func alnum(c byte) bool {
 	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9'
+}
+
+// Compiled on first use; a contract depends on the standard library only, so not internal/lazyre.
+var (
+	// gatewayNonChatModel matches obvious non-chat / non-text-generation models
+	// (embeddings, TTS/ASR, image/video generation, moderation, rerankers, legacy base
+	// completions) that multi-model gateways may list alongside chat models on /v1/models.
+	gatewayNonChatModel = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile(`(?i)(?:^|[-_/.:])(?:text-embedding|embeddings?|embed|tts|whisper|transcribe|transcription|speech|audio|realtime|dall-?e|imagen|image|image-?gen|midjourney|flux|sdxl|stable-?diffusion|sora|veo|video|moderation|rerank(?:er)?|babbage|davinci)(?:$|[-_/.:])`)
+	})
+	// bareVersionOrTierLeaf reports whether a slash-separated leaf segment carries no
+	// model name of its own (e.g., "embedding/v1", "tts/hd"), so filtering must inspect
+	// the full identifier rather than only the leaf.
+	bareVersionOrTierLeaf = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile(`(?i)^(?:v?\d+(?:[._-]\d+)*|hd|sd|mini|lite|small|medium|large|latest|preview|default|fast|turbo|base)$`)
+	})
+)
+
+// GatewayChatModelID reports whether id from a gateway's /v1/models list is a
+// valid, usable chat model ID.
+func GatewayChatModelID(id string) bool {
+	id = strings.TrimSpace(id)
+	if id == "" || !ValidModelID(id) {
+		return false
+	}
+	target := id
+	if slash := strings.LastIndexByte(id, '/'); slash >= 0 {
+		if leaf := id[slash+1:]; leaf != "" && !bareVersionOrTierLeaf().MatchString(leaf) {
+			target = leaf
+		}
+	}
+	return !gatewayNonChatModel().MatchString(target)
 }
 
 // OneMillionSuffix is the marker a model id carries when it names the 1M context variant ("claude-opus-5-5[1m]").
@@ -164,4 +201,194 @@ func hasSuffixAtSlash(s, suffix string) bool {
 // isPlaceholder: a bracketed stand-in such as "<synthetic>" rather than a model id.
 func isPlaceholder(s string) bool {
 	return strings.HasPrefix(s, "<") && strings.HasSuffix(s, ">")
+}
+
+// ResolveEffortVariantModel maps an effort-suffixed model ID (such as "gemini-4-neon-medium" or
+// "gemini-4-neon-medium[1m]") together with an explicit effort level in EffortLevels to the concrete sibling variant ID
+// ("gemini-4-neon-xhigh" / "gemini-4-neon-xhigh[1m]"). Returns (trimmedModel, false) when model is empty, an
+// Orchestrator ID, carries no recognized effort suffix, or effort is not a concrete EffortLevels value.
+func ResolveEffortVariantModel(model, effort string) (string, bool) {
+	trimmed := strings.TrimSpace(model)
+	eff := strings.ToLower(strings.TrimSpace(effort))
+	if trimmed == "" || eff == "" || IsOrchestratorModelID(trimmed) || !slices.Contains(EffortLevels, eff) {
+		return trimmed, false
+	}
+	core := TrimModelWindow(trimmed)
+	window := trimmed[len(core):]
+	base, level, ok := SplitModelEffortSuffix(core)
+	if !ok || !slices.Contains(EffortLevels, level) || IsOrchestratorModelID(core) {
+		return trimmed, false
+	}
+	return base + "-" + eff + window, true
+}
+
+// CatalogResolveOptions keeps cross-engine carryover separate from explicit choices.
+type CatalogResolveOptions struct {
+	ClampUnsupported   bool
+	AllowDefaultEffort bool
+	AllowAliasMatch    bool
+}
+
+// CatalogModelMatch describes the offered row and the effort the runtime receives.
+type CatalogModelMatch struct {
+	Matched           bool
+	ConcreteModel     string
+	WireEffort        string
+	EffectiveEffort   string
+	Folded            bool
+	EffortUnsupported bool
+	SupportedEfforts  []string
+}
+
+// SplitModelEffortSuffix recognizes a trailing effort word on a model without its window marker.
+func SplitModelEffortSuffix(id string) (base, effort string, ok bool) {
+	i := strings.LastIndexByte(id, '-')
+	if i > 0 {
+		level := strings.ToLower(id[i+1:])
+		if level != "none" && slices.Contains(EffortWords, level) {
+			return id[:i], level, true
+		}
+	}
+	return "", "", false
+}
+
+// CatalogVariantGroups indexes offered variants by lower-case base and level.
+// Keep the first advertised spelling and never manufacture a sibling.
+func CatalogVariantGroups(catalog []AgentModel) map[string]map[string]string {
+	groups := make(map[string]map[string]string)
+	for _, row := range catalog {
+		core := TrimModelWindow(row.ID)
+		base, level, ok := SplitModelEffortSuffix(core)
+		if row.Custom || !ok || IsOrchestratorModelID(core) || !slices.Contains(EffortLevels, level) {
+			continue
+		}
+		key := strings.ToLower(base)
+		if groups[key] == nil {
+			groups[key] = make(map[string]string)
+		}
+		if groups[key][level] == "" {
+			groups[key][level] = strings.TrimSpace(row.ID)
+		}
+	}
+	return groups
+}
+
+// ClampEffort picks the strongest supported level no higher than the request,
+// falling back to the weakest when all offered levels are higher.
+func ClampEffort(effort string, supported []string) string {
+	if len(supported) == 0 || slices.Contains(supported, effort) {
+		return effort
+	}
+	at := slices.Index(EffortWords, effort)
+	best, bestAt := supported[0], -1
+	weakest, weakestAt := "", -1
+	for _, level := range supported {
+		i := slices.Index(EffortWords, level)
+		if i < 0 {
+			continue
+		}
+		if i <= at && i > bestAt {
+			best, bestAt = level, i
+		}
+		if weakestAt < 0 || i < weakestAt {
+			weakest, weakestAt = level, i
+		}
+	}
+	if bestAt >= 0 {
+		return best
+	}
+	if weakestAt >= 0 {
+		return weakest
+	}
+	return best
+}
+
+// ResolveCatalogModelEffort validates a logical choice against a concrete launcher catalog.
+func ResolveCatalogModelEffort(catalog []AgentModel, model, effort string, opts CatalogResolveOptions) CatalogModelMatch {
+	model = strings.TrimSpace(model)
+	core := TrimModelWindow(model)
+	if core == "" {
+		return CatalogModelMatch{}
+	}
+	window := model[len(core):]
+	effort = strings.ToLower(strings.TrimSpace(effort))
+	explicit := effort != "" && effort != "auto"
+	orch := IsOrchestratorModelID(core)
+	var row *AgentModel
+	for i := range catalog {
+		m := &catalog[i]
+		if m.Custom || strings.TrimSpace(m.ID) == "" {
+			continue
+		}
+		if strings.EqualFold(TrimModelWindow(m.ID), core) {
+			row = m
+			break
+		}
+		if row == nil && !orch && opts.AllowAliasMatch && (SameLauncherModel(core, m.ID) ||
+			SameLauncherModel(core, m.Resolved) || slices.ContainsFunc(m.Aliases, func(a string) bool { return SameLauncherModel(core, a) })) {
+			row = m
+		}
+	}
+	hasExact := row != nil && strings.EqualFold(TrimModelWindow(row.ID), core)
+	base, suffix, hasSuffix := SplitModelEffortSuffix(core)
+	if !hasSuffix || !slices.Contains(EffortLevels, suffix) {
+		base, suffix, hasSuffix = core, "", false
+	}
+	var match CatalogModelMatch
+	var variants map[string]string
+	if !orch && !(hasExact && !hasSuffix && (!explicit || slices.Contains(row.Efforts, effort))) {
+		variants = CatalogVariantGroups(catalog)[strings.ToLower(base)]
+	}
+	if len(variants) > 1 || !hasSuffix && !hasExact && len(variants) == 1 {
+		match.Folded = true
+		for _, level := range EffortLevels {
+			if variants[level] != "" {
+				match.SupportedEfforts = append(match.SupportedEfforts, level)
+			}
+		}
+		switch {
+		case explicit:
+		case hasSuffix:
+			effort = suffix
+		case opts.AllowDefaultEffort:
+			effort = "high"
+			if variants[effort] == "" {
+				effort = match.SupportedEfforts[len(match.SupportedEfforts)-1]
+			}
+			for _, m := range catalog {
+				if _, level, ok := SplitModelEffortSuffix(TrimModelWindow(m.ID)); ok && m.Default && !m.Custom && variants[level] == strings.TrimSpace(m.ID) {
+					effort = level
+					break
+				}
+			}
+		default:
+			return CatalogModelMatch{}
+		}
+	} else if row != nil {
+		match.SupportedEfforts = row.Efforts
+		if orch && explicit {
+			if !opts.ClampUnsupported || !slices.Contains(EffortWords, effort) {
+				return CatalogModelMatch{EffortUnsupported: true}
+			}
+			effort = ""
+		}
+	} else {
+		return CatalogModelMatch{}
+	}
+	if effort != "" && effort != "auto" && (len(match.SupportedEfforts) > 0 && !slices.Contains(match.SupportedEfforts, effort) || !slices.Contains(EffortWords, effort)) {
+		if !opts.ClampUnsupported || !slices.Contains(EffortWords, effort) {
+			return CatalogModelMatch{EffortUnsupported: true, SupportedEfforts: match.SupportedEfforts}
+		}
+		effort = ClampEffort(effort, match.SupportedEfforts)
+	}
+	match.Matched, match.EffectiveEffort = true, effort
+	if match.Folded {
+		match.ConcreteModel = variants[effort]
+	} else {
+		match.ConcreteModel, match.WireEffort = strings.TrimSpace(row.ID), effort
+	}
+	if window != "" && TrimModelWindow(match.ConcreteModel) == match.ConcreteModel {
+		match.ConcreteModel += window
+	}
+	return match
 }

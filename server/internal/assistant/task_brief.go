@@ -1,18 +1,21 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/records"
+	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -176,6 +179,8 @@ type BriefEvent struct {
 	Added         []string      `json:"added,omitempty"`
 	Dropped       []string      `json:"dropped,omitempty"`
 	Approval      *BriefRequest `json:"approval,omitempty"`
+	DecisionID    string        `json:"decision_id,omitempty"`
+	ScopeRevision time.Time     `json:"scope_revision,omitzero"`
 	// Entries are the memory entries a memory event's start carried, SensitiveEntries the sensitive ones among them
 	// (#13532): what the first message took of the user's memory, for the owner to check.
 	Entries          []string `json:"entries,omitempty"`
@@ -316,6 +321,7 @@ type taskBriefBook struct {
 	mu      sync.Mutex
 	cond    *sync.Cond // signalled when a brief's pending durable writes settle; uses mu
 	briefs  map[string]*taskBrief
+	history *records.BriefHistory[taskBrief]
 	links   map[string]taskBriefLink // by to-do id
 	// digestAt: when a briefing last told the briefs, without a store (task_brief_digest.go).
 	digestAt time.Time
@@ -327,22 +333,8 @@ func (b *taskBriefBook) init() {
 	}
 }
 
-// taskBriefStore is what the briefs keep in the database; a store without it keeps them in memory only.
-type taskBriefStore interface {
-	ListTaskBriefs(ctx context.Context) ([]db.TaskBriefRow, []db.TaskBriefTodoRow, error)
-	CreateTaskBrief(ctx context.Context, r db.TaskBriefRow) (bool, error)
-	PutTaskBriefState(ctx context.Context, id string, state json.RawMessage, at time.Time) (bool, error)
-	LinkTaskBriefTodo(ctx context.Context, l db.TaskBriefTodoRow) (bool, error)
-	UnlinkTaskBriefTodo(ctx context.Context, todoID string) error
-}
-
-var _ taskBriefStore = (*db.DB)(nil)
-
-func (s *Service) taskBriefDB() taskBriefStore {
-	if s.todoDB() == nil {
-		return nil
-	}
-	st, _ := s.store().(taskBriefStore)
+func (s *Service) taskBriefDB() records.BriefStore {
+	st, _ := s.todoDB().(records.BriefStore)
 	return st
 }
 
@@ -352,25 +344,24 @@ func (s *Service) loadTaskBriefs(ctx context.Context) error {
 	if st == nil {
 		return nil
 	}
-	rows, links, err := st.ListTaskBriefs(ctx)
+	hot, history, links, err := records.LoadBriefs(ctx, st, func(r db.TaskBriefRow) *taskBrief {
+		tb := &taskBrief{}
+		if json.Unmarshal(r.Brief, &tb.rec) != nil {
+			return nil
+		}
+		_ = json.Unmarshal(r.State, &tb.st)
+		tb.rec.ID = r.ID
+		return tb
+	})
 	if err != nil {
 		return err
 	}
 	b := &s.tbriefs
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.briefs, b.links = map[string]*taskBrief{}, map[string]taskBriefLink{}
-	for _, r := range rows {
-		tb := &taskBrief{}
-		if json.Unmarshal(r.Brief, &tb.rec) != nil {
-			continue
-		}
-		_ = json.Unmarshal(r.State, &tb.st)
-		tb.rec.ID = r.ID
-		b.briefs[r.ID] = tb
-	}
+	b.briefs, b.history, b.links = hot, history, make(map[string]taskBriefLink, len(links))
 	for _, l := range links {
-		if b.briefs[l.BriefID] != nil {
+		if _, cold := history.Header(l.BriefID); cold || hot[l.BriefID] != nil {
 			b.links[l.TodoID] = taskBriefLink{Brief: l.BriefID, Continues: l.Continues, Reason: l.Reason, At: l.LinkedAt}
 		}
 	}
@@ -482,12 +473,12 @@ func (tb *taskBrief) estimateDueToldAt() *time.Time {
 	return told
 }
 
-// roundFor names the current task_plan round on t. A manual reopen starts a new measurement from ReopenedAt;
-// a task_plan continuation has a later dispatch event and therefore already has a new round.
-func (tb *taskBrief) roundFor(t Todo) (id string, start time.Time, ok bool) {
+// RoundFor names the current task_plan round on the to-do todoID. A manual reopen starts a new measurement from
+// reopenedAt; a task_plan continuation has a later dispatch event and therefore already has a new round.
+func (tb *taskBrief) RoundFor(todoID string, reopenedAt *time.Time) (id string, start time.Time, ok bool) {
 	for i := len(tb.st.Log) - 1; i >= 0; i-- {
 		e := tb.st.Log[i]
-		if e.Kind != briefEventDispatch || e.Todo != t.ID || e.RoundID == "" {
+		if e.Kind != briefEventDispatch || e.Todo != todoID || e.RoundID == "" {
 			continue
 		}
 		id, start = e.RoundID, e.At
@@ -496,15 +487,15 @@ func (tb *taskBrief) roundFor(t Todo) (id string, start time.Time, ok bool) {
 	if id == "" {
 		return "", time.Time{}, false
 	}
-	if t.ReopenedAt != nil && t.ReopenedAt.After(start) {
-		start = t.ReopenedAt.UTC()
+	if reopenedAt != nil && reopenedAt.After(start) {
+		start = reopenedAt.UTC()
 		id += "@reopened:" + start.Format(time.RFC3339Nano)
 	}
 	return id, start, true
 }
 
-// completionFor is this round's first active completion report, nil when it has none.
-func (tb *taskBrief) completionFor(roundID, todoID string) *BriefEvent {
+// CompletionFor is this round's first active completion report, nil when it has none.
+func (tb *taskBrief) CompletionFor(roundID, todoID string) *BriefEvent {
 	for i := len(tb.st.Log) - 1; i >= 0; i-- {
 		e := &tb.st.Log[i]
 		if e.Kind == briefEventCompletion && e.RoundID == roundID && e.Todo == todoID {
@@ -591,17 +582,9 @@ func (tb *taskBrief) view() TaskBrief {
 		at := c.At
 		v.ActualMinutes, v.CompletionReported = c.ActualMinutes, &at
 	}
-	v.DoneWhen = slices.Clone(tb.rec.DoneWhen)
+	v.DoneWhen = nonNilSlice(slices.Clone(tb.rec.DoneWhen))
 	v.DistinctFrom = slices.Clone(tb.rec.DistinctFrom)
-	if v.DoneWhen == nil {
-		v.DoneWhen = []string{}
-	}
-	if v.Criteria == nil {
-		v.Criteria = []string{}
-	}
-	if v.Log == nil {
-		v.Log = []BriefEvent{}
-	}
+	v.Criteria, v.Log = nonNilSlice(v.Criteria), nonNilSlice(v.Log)
 	if tb.st.Result != nil {
 		r := *tb.st.Result
 		r.Criteria = slices.Clone(r.Criteria)
@@ -619,7 +602,6 @@ func (s *Service) continuationTodos(id string) []string {
 	b := &s.tbriefs
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.init()
 	out := []string{id}
 	link, ok := b.links[id]
 	if !ok || link.Brief == "" {
@@ -646,8 +628,7 @@ func (s *Service) briefSnapshotByID(id string) (TaskBrief, uint64, bool) {
 	b := &s.tbriefs
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.init()
-	tb := b.briefs[id]
+	tb := s.readBriefLocked(id, nil)
 	if tb == nil {
 		return TaskBrief{}, 0, false
 	}
@@ -662,15 +643,31 @@ func (s *Service) briefSnapshotByID(id string) (TaskBrief, uint64, bool) {
 
 // briefOfTodo is the brief to-do id works for, false when it has none.
 func (s *Service) briefOfTodo(id string) (TaskBrief, bool) {
+	return s.briefFrom(id, nil)
+}
+
+func (s *Service) briefFrom(id string, batch map[string]*taskBrief) (TaskBrief, bool) {
 	b := &s.tbriefs
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.init()
-	tb := b.briefs[b.links[id].Brief]
-	if tb == nil {
+	key := b.links[id].Brief
+	tb := s.readBriefLocked(key, batch)
+	if tb == nil || b.links[id].Brief != key {
 		return TaskBrief{}, false
 	}
 	return tb.view(), true
+}
+
+func (s *Service) readBriefLocked(id string, batch map[string]*taskBrief) *taskBrief {
+	b := &s.tbriefs
+	if batch != nil {
+		return cmp.Or(b.briefs[id], batch[id])
+	}
+	tb, err := b.history.ReadLocked(context.Background(), &b.mu, b.briefs, id)
+	if err != nil {
+		s.logf("read task brief: %v", err)
+	}
+	return tb
 }
 
 // committedBriefOfTodo waits for a pending write before a consumer acts on the contract.
@@ -679,9 +676,6 @@ func (s *Service) committedBriefOfTodo(id string) (TaskBrief, bool) {
 	b.mu.Lock()
 	briefID := b.links[id].Brief
 	b.mu.Unlock()
-	if briefID == "" {
-		return TaskBrief{}, false
-	}
 	brief, _, ok := s.briefSnapshotByID(briefID)
 	return brief, ok
 }
@@ -691,20 +685,18 @@ func (s *Service) briefTodos(id string) []string {
 	b := &s.tbriefs
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.init()
 	var out []string
 	for todo, l := range b.links {
 		if l.Brief == id {
 			out = append(out, todo)
 		}
 	}
-	slices.SortFunc(out, func(x, y string) int {
-		if c := b.links[x].At.Compare(b.links[y].At); c != 0 {
-			return c
-		}
-		return strings.Compare(x, y)
-	})
+	sortBriefTodos(out, b.links)
 	return out
+}
+
+func sortBriefTodos(ids []string, links map[string]taskBriefLink) {
+	slices.SortFunc(ids, func(x, y string) int { return cmp.Or(links[x].At.Compare(links[y].At), strings.Compare(x, y)) })
 }
 
 // briefTip is the to-do that carries brief id's work now: the one that joined it last (a take-over supersedes the
@@ -725,7 +717,6 @@ func (s *Service) briefTip(id string) string {
 func (s *Service) taskLineage(id string) []LineageStep {
 	b := &s.tbriefs
 	b.mu.Lock()
-	b.init()
 	brief := b.links[id].Brief
 	links := map[string]taskBriefLink{}
 	for todo, l := range b.links {
@@ -741,9 +732,11 @@ func (s *Service) taskLineage(id string) []LineageStep {
 // each brief with their links, and the conversations each brief names. Reading them for every to-do would read every
 // link n times (#5995).
 type briefLinks struct {
-	of    map[string]string                   // brief id by to-do id
-	on    map[string]map[string]taskBriefLink // the links on a brief, by brief id and to-do id
-	convs map[string][]string                 // conversations referenced by each brief (record, request, log)
+	history    *records.BriefHistory[taskBrief]
+	hot, batch map[string]*taskBrief
+	Of         map[string]string                   // brief id by to-do id
+	On         map[string]map[string]taskBriefLink // the links on a brief, by brief id and to-do id
+	Convs      map[string][]string                 // conversations referenced by each brief (record, request, log)
 }
 
 func briefConversationsOf(rec briefRecord, log []BriefEvent) []string {
@@ -775,28 +768,28 @@ func (s *Service) briefLinksNow() briefLinks {
 	b := &s.tbriefs
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.init()
-	out := briefLinks{
-		of:    make(map[string]string, len(b.links)),
-		on:    map[string]map[string]taskBriefLink{},
-		convs: map[string][]string{},
+	out := briefLinks{history: b.history, hot: b.briefs,
+		Of:    make(map[string]string, len(b.links)),
+		On:    map[string]map[string]taskBriefLink{},
+		Convs: map[string][]string{},
 	}
 	for todo, l := range b.links {
-		out.of[todo] = l.Brief
+		out.Of[todo] = l.Brief
 		if l.Brief == "" {
 			continue
 		}
-		on := out.on[l.Brief]
-		if on == nil {
-			on = map[string]taskBriefLink{}
-			out.on[l.Brief] = on
+		if out.On[l.Brief] == nil {
+			out.On[l.Brief] = map[string]taskBriefLink{}
+			head, _ := b.history.Header(l.Brief)
+			cs := head.Conversations
 			if tb := b.briefs[l.Brief]; tb != nil {
-				if cs := briefConversationsOf(tb.rec, tb.st.Log); len(cs) > 0 {
-					out.convs[l.Brief] = cs
-				}
+				cs = briefConversationsOf(tb.rec, tb.st.Log)
+			}
+			if len(cs) > 0 {
+				out.Convs[l.Brief] = cs
 			}
 		}
-		on[todo] = l
+		out.On[l.Brief][todo] = l
 	}
 	return out
 }
@@ -806,16 +799,8 @@ func (s *Service) lineageOf(id string, links map[string]taskBriefLink) []Lineage
 	if len(links) == 0 {
 		return nil
 	}
-	ids := make([]string, 0, len(links))
-	for todo := range links {
-		ids = append(ids, todo)
-	}
-	slices.SortFunc(ids, func(x, y string) int {
-		if c := links[x].At.Compare(links[y].At); c != 0 {
-			return c
-		}
-		return strings.Compare(x, y)
-	})
+	ids := slices.Collect(maps.Keys(links))
+	sortBriefTodos(ids, links)
 	// Why a to-do stopped: the reason the one that took over from it gave, else its own end.
 	superseded, by := map[string]taskBriefLink{}, map[string]string{}
 	for _, todo := range ids {
@@ -881,10 +866,10 @@ func (s *Service) withBrief(t Todo) Todo {
 
 // withBriefFrom is withBrief for one to-do of a list, its lineage read from links (briefLinksNow).
 func (s *Service) withBriefFrom(t Todo, links briefLinks) Todo {
-	if v, ok := s.briefOfTodo(t.ID); ok {
+	if v, ok := s.briefFrom(t.ID, links.batch); ok {
 		t.Brief = &v
 		t = withoutRequestEcho(t, v)
-		t.Lineage = s.lineageOf(t.ID, links.on[links.of[t.ID]])
+		t.Lineage = s.lineageOf(t.ID, links.On[links.Of[t.ID]])
 	}
 	return t
 }
@@ -922,7 +907,12 @@ func (s *Service) putTaskBrief(ctx context.Context, rec briefRecord, todoID stri
 	b := &s.tbriefs
 	b.mu.Lock()
 	b.init()
-	if cur := b.briefs[rec.ID]; cur != nil {
+	cur, err := b.history.ReadLocked(ctx, &b.mu, b.briefs, rec.ID)
+	if err != nil {
+		b.mu.Unlock()
+		return TaskBrief{}, err
+	}
+	if cur != nil {
 		tb = cur // written once: one already there stays as it is
 	} else {
 		b.briefs[rec.ID] = tb
@@ -951,16 +941,11 @@ type continuationRollback struct {
 // reconstructed brief first, so the source and take-over remain traceable in both directions (#5732). The rollback
 // owns only its marked event and a terminal review state that event reset; concurrent events and reviews stay intact.
 func (s *Service) continueBriefFor(ctx context.Context, self, supervisor string, previous, todo Todo, reason string, doneWhen []string, expect int) (Supervision, *continuationRollback, error) {
-	if _, ok := s.briefOfTodo(previous.ID); !ok {
-		var criteria []string
-		minutes := 0
-		if previous.Supervision != nil {
-			criteria, minutes = previous.Supervision.DoneWhen, previous.Supervision.ExpectMinutes
-		}
-		s.briefFor(ctx, s.callerOrigin(ctx, previous.Origin), previous, criteria, minutes)
+	brief, err := s.ensureTaskBrief(ctx, previous)
+	if err != nil {
+		return Supervision{}, nil, err
 	}
-	brief, ok := s.briefOfTodo(previous.ID)
-	if !ok {
+	if brief.ID == "" {
 		return Supervision{}, nil, fmt.Errorf("previous task %s has no brief", previous.ID)
 	}
 	snapshots := func() (map[string]*Supervision, map[string]uint64) {
@@ -970,7 +955,7 @@ func (s *Service) continueBriefFor(ctx context.Context, self, supervisor string,
 		out := map[string]*Supervision{}
 		epochs := map[string]uint64{}
 		for _, id := range s.briefTodos(brief.ID) {
-			if t, ok := s.todoNow(id); ok && t.Supervision != nil {
+			if t, ok := s.todoNow(id); ok && t.DoneAt == nil && t.Supervision != nil {
 				out[id] = t.Supervision.clone()
 				epochs[id] = b.roundEpochs[id]
 			}
@@ -1046,9 +1031,9 @@ func (s *Service) linkTaskBrief(ctx context.Context, id, todoID, continues, reas
 	l := taskBriefLink{Brief: id, Continues: continues, Reason: clip(oneLine(reason), 300), At: time.Now().UTC()}
 	b := &s.tbriefs
 	b.mu.Lock()
-	b.init()
 	_, linked := b.links[todoID]
-	known := b.briefs[id] != nil
+	_, cold := b.history.Header(id)
+	known := cold || b.briefs[id] != nil
 	b.mu.Unlock()
 	if linked || !known {
 		return nil
@@ -1125,10 +1110,12 @@ func (s *Service) changeBrief(ctx context.Context, id string, change func(tb *ta
 func (s *Service) changeBriefLocked(ctx context.Context, id string, change func(tb *taskBrief) bool) (TaskBrief, bool, error) {
 	b := &s.tbriefs
 	b.mu.Lock()
-	b.init()
-	tb := b.briefs[id]
+	tb, readErr := b.history.ReadLocked(ctx, &b.mu, b.briefs, id)
 	if tb == nil {
 		b.mu.Unlock()
+		if readErr != nil {
+			return TaskBrief{}, false, readErr
+		}
 		return TaskBrief{}, false, fmt.Errorf("no brief %q", id)
 	}
 	before := tb.st
@@ -1138,6 +1125,7 @@ func (s *Service) changeBriefLocked(ctx context.Context, id string, change func(
 		b.mu.Unlock()
 		return v, false, nil
 	}
+	b.briefs[id] = tb // Pin before unlocking so eviction cannot split a pending write or rollback.
 	tb.revision++
 	s.trevision.changed() // briefs and lineage are in the full to-do list too
 	tb.pending++
@@ -1170,8 +1158,29 @@ func (s *Service) changeBriefLocked(ctx context.Context, id string, change func(
 // goal, its notes as the prompt at hand-over (not the owner's words), when it was made, its conversation and its
 // ledger's criteria. Nothing else is invented, and it is marked reconstructed.
 func (s *Service) ensureTaskBrief(ctx context.Context, t Todo) (TaskBrief, error) {
-	if v, ok := s.briefOfTodo(t.ID); ok {
+	if v, ok := s.committedBriefOfTodo(t.ID); ok {
 		return v, nil
+	}
+	b := &s.tbriefs
+	b.mu.Lock()
+	_, linked := b.links[t.ID]
+	b.mu.Unlock()
+	if linked {
+		return TaskBrief{}, fmt.Errorf("cannot read linked brief for %q", t.ID)
+	}
+	// A closed predecessor can be a header from the agent index.
+	s.todos.mu.RLock()
+	cold := s.todos.history.Cold(t.ID)
+	s.todos.mu.RUnlock()
+	if cold {
+		full, ok, err := s.todo(ctx, t.ID)
+		if err != nil {
+			return TaskBrief{}, err
+		}
+		if !ok {
+			return TaskBrief{}, db.ErrTodoNotFound
+		}
+		t = full
 	}
 	rec := briefRecord{CreatedAt: t.CreatedAt, StartedBy: briefByUnknown, Conversation: t.Origin, Goal: t.Title,
 		Reconstructed: true, Handover: clipMiddle(strings.TrimSpace(t.Notes), briefHandoverMax/2)}
@@ -1181,7 +1190,7 @@ func (s *Service) ensureTaskBrief(ctx context.Context, t Todo) (TaskBrief, error
 	if _, err := s.putTaskBrief(ctx, rec, t.ID); err != nil {
 		return TaskBrief{}, err
 	}
-	v, _ := s.briefOfTodo(t.ID) // the one it is on now: another call may have linked it first
+	v, _ := s.committedBriefOfTodo(t.ID) // the one it is on now: another call may have linked it first
 	return v, nil
 }
 
@@ -1203,23 +1212,26 @@ func (s *Service) backfillBriefs(ctx context.Context, tasks []Todo) {
 	}
 }
 
-// ---- who asked ----
+// briefExternalSupervision opens a message sent in the owner's name by an outside supervisor, not typed by the owner.
+// TEMPORARY: matching this text prefix is a stopgap. The lasting fix (to-do todo_f9448c3be5103da6) is for the outside
+// supervisor to send a structured Source{Kind:"supervision"} with the message, and ownerAsked to read that instead.
+const briefExternalSupervision = "<外部督办>" // i18n-ignore: the literal prefix of that message
 
-// toolCallerKey carries the conversation a model's tool call came from (Tool), for what is made deep inside a tool to
-// say who asked for it. The hub's own calls of a tool (runTool) carry none.
-type toolCallerKey struct{}
-
-type toolCaller struct{ machine, conversation string }
-
-func withToolCaller(ctx context.Context, machine, conversation string) context.Context {
-	return context.WithValue(ctx, toolCallerKey{}, toolCaller{machine, conversation})
+// ownerAsked: the owner themselves started this work. Their message is the request and it is not an outside
+// supervisor's relay.
+func ownerAsked(b TaskBrief) bool {
+	return b.StartedBy == briefByOwner && b.Request != nil &&
+		!strings.HasPrefix(strings.TrimSpace(b.Request.Text), briefExternalSupervision)
 }
 
-// briefOrigin is who started the work conversation is handing out now, read off that conversation on machine: the
-// latest message in it decides. One the owner wrote is the request, verbatim. One Persona or another conversation put
-// there (a supervision message, a notice, a follow-up, a routine's run, a relayed message) means the owner did not
-// ask for this just now: the work is marked as started by the assistant, a leader or a routine, with what it followed,
-// and no older message of the owner's is attributed. A conversation that cannot be read says unknown.
+// ---- who asked ----
+
+// briefOrigin is who started the work conversation is handing out now, read off that conversation on machine.
+// A tagged automatic continuation follows the input that originally started the work, which can be a wake.
+// One the owner wrote is the request, verbatim. One Persona or another conversation put there (a supervision message,
+// a notice, a follow-up, a routine's run, a relayed message) means the owner did not ask for this just now: the work is
+// marked as started by the assistant, a leader or a routine, with what it followed, and no older message of the
+// owner's is attributed. A conversation that cannot be read says unknown.
 func (s *Service) briefOrigin(ctx context.Context, machine, conversation string) briefRecord {
 	rec := briefRecord{StartedBy: briefByUnknown, Conversation: conversation}
 	if machine == "" || conversation == "" {
@@ -1234,52 +1246,45 @@ func (s *Service) briefOrigin(ctx context.Context, machine, conversation string)
 		s.logf("brief: read %s on %s: %v", short(conversation), machine, err)
 		return rec
 	}
-	for i := len(res.Items) - 1; i >= 0; i-- {
-		it := res.Items[i]
-		if it.Role != "user" || it.Kind != proto.KindText || it.Task != nil && !it.Wake {
-			continue // a tool result, a picture, a background task's notice inside the turn
-		}
-		src := prompts.ItemSource(it)
-		if src == nil && it.From == "" && !it.Wake {
-			text := stripContext(it.Text)
-			if text == "" {
-				continue // only context: not what led to anything
-			}
-			rec.Request, rec.StartedBy = ownerRequest(text, it.TS, conversation, it.ID), briefByOwner
-			return rec
-		}
-		rec.StartedBy = briefByAssistant
-		if s.isLeader(ctx, conversation) {
-			rec.StartedBy = briefByLeader
-		}
-		switch {
-		case it.Wake:
-			rec.Trigger = "wake"
-		case src == nil:
-			rec.Trigger, rec.TriggerTitle = "conversation", it.From
-		case src.Kind == proto.SourcePatrol:
-			rec.StartedBy, rec.Trigger, rec.TriggerTitle = briefByRoutine, "routine", src.Title
-		case src.Kind == proto.SourceFollowup:
-			rec.Trigger, rec.TriggerTitle = "followup", src.Title
-		case src.Kind == proto.SourceSupervision:
-			rec.Trigger = "supervision"
-		case src.Kind == proto.SourceConversation:
-			rec.Trigger, rec.TriggerTitle = "conversation", src.Title
-			// The owner's words it carried, as the hub verified them when it was sent (relay_quote.go).
-			if q := s.receivedQuote(ctx, it, src); q != nil {
-				rec.Request = &q.BriefRequest
-			}
-		case src.Kind == proto.SourceMeeting:
-			rec.Trigger, rec.TriggerTitle = "meeting", src.Title
-		default:
-			rec.Trigger, rec.TriggerTitle = "notice", src.Title
-		}
-		if it.Injected != nil && rec.TriggerTitle == "" {
-			rec.TriggerTitle = it.Injected.Line
-		}
-		rec.TriggerTitle = clip(oneLine(rec.TriggerTitle), 120)
+	i, source, words := turnread.SelectBriefInput(res.Items, stripContext)
+	if i < 0 {
 		return rec
 	}
+	it := res.Items[i]
+	if words != "" {
+		rec.Request, rec.StartedBy = ownerRequest(words, it.TS, conversation, it.ID), briefByOwner
+		return rec
+	}
+	rec.StartedBy = briefByAssistant
+	if s.supervisionRoleOf(ctx, conversation).IsLeader() {
+		rec.StartedBy = briefByLeader
+	}
+	switch {
+	case it.Wake:
+		rec.Trigger = "wake"
+	case source == nil:
+		rec.Trigger, rec.TriggerTitle = "conversation", it.From
+	case source.Kind == proto.SourcePatrol:
+		rec.StartedBy, rec.Trigger, rec.TriggerTitle = briefByRoutine, "routine", source.Title
+	case source.Kind == proto.SourceFollowup:
+		rec.Trigger, rec.TriggerTitle = "followup", source.Title
+	case source.Kind == proto.SourceSupervision:
+		rec.Trigger = "supervision"
+	case source.Kind == proto.SourceConversation:
+		rec.Trigger, rec.TriggerTitle = "conversation", source.Title
+		// The owner's words it carried, as the hub verified them when it was sent (relay_quote.go).
+		if q := s.receivedQuote(ctx, it, source); q != nil {
+			rec.Request = &q.BriefRequest
+		}
+	case source.Kind == proto.SourceMeeting:
+		rec.Trigger, rec.TriggerTitle = "meeting", source.Title
+	default:
+		rec.Trigger, rec.TriggerTitle = "notice", source.Title
+	}
+	if it.Injected != nil && rec.TriggerTitle == "" {
+		rec.TriggerTitle = it.Injected.Line
+	}
+	rec.TriggerTitle = clip(oneLine(rec.TriggerTitle), 120)
 	return rec
 }
 
@@ -1289,6 +1294,11 @@ func (s *Service) callerOrigin(ctx context.Context, conversation string) briefRe
 	c, ok := ctx.Value(toolCallerKey{}).(toolCaller)
 	if !ok || c.conversation != conversation {
 		return briefRecord{StartedBy: briefByHub, Conversation: conversation}
+	}
+	if aside, ok := ctx.Value(asideCallerKey{}).(asideCallerRef); ok && aside.source == conversation {
+		rec := s.briefOrigin(ctx, c.machine, aside.session)
+		rec.Conversation = conversation
+		return rec
 	}
 	return s.briefOrigin(ctx, c.machine, conversation)
 }

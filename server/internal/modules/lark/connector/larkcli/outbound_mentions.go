@@ -5,6 +5,7 @@ import (
 	"html"
 	"sort"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -135,7 +136,7 @@ func indexCaseFoldCloseAt(s string, from int) int {
 	return -1
 }
 
-// scanNonFencedOutboundSpans matches assistant/outbound_mentions.go: linear O(N)
+// scanNonFencedOutboundSpans matches assistant/outboundtext/mentions.go: linear O(N)
 // scan for inline code spans (1+ backticks), single-level balanced Markdown
 // HTTP(S) links, bare HTTP(S) URLs, and existing <at ...>...</at> tags.
 func scanNonFencedOutboundSpans(text string, chunkStart, chunkEnd int, dst []outboundSpan) []outboundSpan {
@@ -880,11 +881,21 @@ func rewriteOutboundMentions(text string, mentions []connectorwire.OutboundMenti
 	return b.String()
 }
 
+// prepareChatMembersTimeout bounds the optional ListChatMembersAs lookup during
+// PrepareOutbound so a slow group-roster fetch degrades mention hints cleanly
+// without starving the prepare budget or disabling an otherwise valid option.
+// Variable so tests can tighten it deterministically without sleeping.
+var prepareChatMembersTimeout = 3 * time.Second
+
 // prepareOptionDegradedMentions returns ONLY those structured mentions that
 // cannot be bound natively as <at> tags for opt under opt.OptionKey's own
 // identity. Excluded chats never reach here; DM and unknown-scope options make
-// zero member queries; group options query ListChatMembersAs only when non-ou_
-// mentions are present and strictly fail closed on incomplete/error rosters.
+// zero member queries; group options query ListChatMembersAs only for "bot" or
+// "user" when non-ou_ mentions are present and strictly fail closed on
+// incomplete/error rosters. For "bot_invite" (where the bot is not in the chat
+// yet), this intentionally skips ListChatMembersAs rather than hitting 230002
+// as "bot" or borrowing the "user" roster across permission/visibility
+// boundaries; post-invite SendOutbound resolves mentions strictly as "bot".
 func (c *Connector) prepareOptionDegradedMentions(ctx context.Context, opt connectorwire.OutboundOption, target string, mentions []connectorwire.OutboundMention) []string {
 	if len(mentions) == 0 || opt.Disabled {
 		return nil
@@ -901,7 +912,10 @@ func (c *Connector) prepareOptionDegradedMentions(ctx context.Context, opt conne
 			membersOK bool
 		)
 		if c != nil && c.runner != nil && (opt.OptionKey == "bot" || opt.OptionKey == "user") {
-			if members, err := c.runner.ListChatMembersAs(ctx, opt.OptionKey, target); err == nil && !members.Incomplete {
+			membersCtx, cancel := context.WithTimeout(ctx, prepareChatMembersTimeout)
+			members, err := c.runner.ListChatMembersAs(membersCtx, opt.OptionKey, target)
+			cancel()
+			if err == nil && !members.Incomplete {
 				idx = buildChatMemberIndex(members)
 				membersOK = true
 			}
@@ -966,9 +980,12 @@ func (c *Connector) classifyOutboundChat(ctx context.Context, identity, target s
 // approved non-excluded lark-cli send or inbox reply strictly under identity
 // ("bot" or "user"). It never blocks sending on member-lookup failure, never
 // borrows member rosters across identities, skips member lookups on DM/unknown
-// scope, degrades <at user_id="all"> on DM, and fails closed on incomplete/ambiguous rosters.
+// scope, degrades <at user_id="all"> on DM, and fails closed on incomplete/ambiguous
+// rosters. For an approved "bot_invite" send, SendOutbound invites the bot and
+// invalidates the chat/member cache first, then calls this strictly as "bot"
+// (sharing the same app-scoped open_id namespace as user tokens of auth.AppID).
 func (c *Connector) resolveOutboundTextMentions(ctx context.Context, identity, target, text string, mentions []connectorwire.OutboundMention) string {
-	if text == "" || c == nil || c.runner == nil {
+	if text == "" || c == nil || c.runner == nil || (identity != "bot" && identity != "user") {
 		return text
 	}
 	hasAtAll := hasProseAtAllTag(text)

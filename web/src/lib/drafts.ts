@@ -30,6 +30,8 @@ export type CommentImagePicker = (target: string | (() => string | undefined), f
 /** What "Quote" holds above the input: the quoted words, who said them, when; for a task's card, which task. */
 export interface DraftQuote {
   text: string;
+  /** Internal link to the message the selection came from. */
+  source?: { url: string; label: string };
   from?: string;
   ts?: string;
   task?: QuotedTask;
@@ -69,6 +71,8 @@ export type DraftEvent =
   /** `edit`: it starts editing the last message (#4503); any other replace ends an edit. */
   | { type: "replace"; text: string; edit?: boolean }
   | { type: "append"; text: string }
+  /** Reveal and focus a folded composer when an edit restores attachments without text. */
+  | { type: "focus" }
   /** The words of a send that failed after its box moved on (another conversation, or closed): back in front. */
   | { type: "unsent"; text: string }
   /** A link's prefilled text (lib/link-text.ts): it fills an empty box and goes under a draft, never over it. */
@@ -85,7 +89,7 @@ export function withQuote(draft: string, text: string): string {
 
 /** One quote's words as they go into the message (a task's first line, then the words). */
 function quoteBody(q: DraftQuote): string {
-  const words = q.text.trim();
+  const words = [q.source?.url.startsWith("/") ? `[${q.source.label.replace(/[\[\]]/g, "")}](${q.source.url})` : "", q.text.trim()].filter(Boolean).join("\n\n");
   return q.task ? [taskQuoteLine(q.task), words].filter(Boolean).join("\n\n") : words;
 }
 
@@ -263,6 +267,19 @@ export function restoreQuotes(key: string, sent: readonly DraftQuote[]) {
   putQuotes(key, { ...st, list: [...restored, ...st.list] });
 }
 
+export function moveQuotes(from: string, to: string) {
+  if (from === to || conversationKeyDeleted(to)) return;
+  const source = getQuotes(from);
+  if (!source.list.length) return;
+  const target = getQuotes(to);
+  const merged = [
+    ...source.list.filter((q) => q.comment ? !target.list.some((x) => x.id === q.id) : !target.list.some((x) => !x.comment)),
+    ...target.list,
+  ];
+  putQuotes(from, EMPTY);
+  putQuotes(to, { list: merged, editing: target.editing ?? source.editing, fresh: target.editing ? target.fresh : source.fresh });
+}
+
 export function setCommentImages(key: string, id: string, update: (images: readonly CommentImage[]) => readonly CommentImage[]) {
   const st = getQuotes(key);
   const list = st.list.map((q) => q.id === id && q.comment ? { ...q, images: update(q.images ?? []) } : q);
@@ -361,6 +378,18 @@ export function sendLinkText(key: string, text: string): boolean {
 
 type Listener = (e: DraftEvent) => void;
 const listeners = new Map<string, Set<Listener>>();
+const storageListeners = new Map<string, Set<(text: string) => void>>();
+
+/** Listens for cross-tab localStorage changes to a conversation's stored draft. */
+export function onStoredDraftChange(key: string, l: (text: string) => void): () => void {
+  let set = storageListeners.get(key);
+  if (!set) storageListeners.set(key, (set = new Set()));
+  set.add(l);
+  return () => {
+    set.delete(l);
+    if (set.size === 0) storageListeners.delete(key);
+  };
+}
 
 // The sidebar's rows mark a conversation with something left unsent while its box is not on screen (#5568): they hear
 // of the words a box keeps (`draft:<key>`, read when the box mounts, written through storeDraft), of its quotes, and
@@ -390,13 +419,24 @@ export function onDraftEvent(key: string, l: Listener): () => void {
   };
 }
 
+/** Whether a mounted composer is currently listening for draft events on `key`. */
+export function hasDraftListener(key: string): boolean {
+  return Boolean(listeners.get(key)?.size);
+}
+
 /** Tests only: how many draft keys have a listener set. */
 export function draftListenerKeysForTests() {
   return listeners.size;
 }
 
+function hasDraftContent(raw: string): boolean {
+  if (!raw) return false;
+  const split = splitSkillDraft(raw);
+  return split.skills.length > 0 || readInlineDraft(split.text).some((part) => typeof part !== "string" || part.trim() !== "");
+}
+
 export function storeDraft(key: string, text: string) {
-  if (conversationKeyDeleted(key)) text = "";
+  if (conversationKeyDeleted(key) || !hasDraftContent(text)) text = "";
   const stored = `${DRAFT_PREFIX}${key}`;
   if (text) safeDraftWrite(stored, () => storeValue(stored, text));
   else safeDraftRemove(stored);
@@ -473,7 +513,8 @@ function enforceDraftBound(store: Storage, targetKey: string) {
   const targetId = storedConversationId(targetKey);
   const victims = ids.filter((id) => id !== targetId);
   // The target counts toward the bound even though it cannot be its own victim.
-  for (let i = 0; i < ids.length - MAX_STORED_DRAFTS; i++) dropConversation(store, victims[i]);
+  const drop = Math.min(ids.length - MAX_STORED_DRAFTS, victims.length);
+  for (let i = 0; i < drop; i++) dropConversation(store, victims[i]);
 }
 
 /** Write a draft or quote entry, evicting older unmounted conversations' entries and retrying when storage is full.
@@ -522,7 +563,7 @@ export function storedPageDraft(key: string): string {
 export function storePageDraft(key: string, text: string) {
   const stored = `draft:${key}`;
   // route through the quota-safe path so a full localStorage cannot throw inside the composer
-  if (text) safeDraftWrite(stored, () => storeValue(stored, text));
+  if (hasDraftContent(text)) safeDraftWrite(stored, () => storeValue(stored, text));
   else safeDraftRemove(stored);
 }
 
@@ -537,7 +578,7 @@ export function useLeftDraft(key: string | null): { text: string; quoted: boolea
   return { text, quoted };
 }
 
-/** Sends an event to the composer of `key`. False when none is mounted and it could not be kept (an image). */
+/** Sends an event to the composer of `key`. Images and focus requests need a mounted listener. */
 export function sendDraft(key: string, e: DraftEvent): boolean {
   if (conversationKeyDeleted(key)) return false;
   const ls = listeners.get(key);
@@ -545,7 +586,7 @@ export function sendDraft(key: string, e: DraftEvent): boolean {
     ls.forEach((l) => l(e));
     return true;
   }
-  if (e.type === "image") return false;
+  if (e.type === "image" || e.type === "focus") return false;
   if (e.type === "quote") {
     addQuote(key, { text: e.text, from: e.from, ts: e.ts, task: e.task }, false);
     return true;
@@ -559,8 +600,69 @@ export function sendDraft(key: string, e: DraftEvent): boolean {
   return true;
 }
 
+/** Restores an unsent plain-text message to the conversation's draft and persists it immediately so a pending
+ *  page reload (such as edge sign-in expiry) cannot drop it before a mounted composer debounces. */
+export function recoverUnsentDraft(key: string, text: string): boolean {
+  if (conversationKeyDeleted(key) || !text.trim()) return false;
+  const ls = listeners.get(key);
+  if (ls?.size) {
+    storeDraft(key, withUnsent(storedPageDraft(key), text));
+    ls.forEach((l) => l({ type: "unsent", text }));
+    return true;
+  }
+  return sendDraft(key, { type: "unsent", text });
+}
+
 onConversationDeleted((mid, sid) => {
   const key = `${mid}/${sid}`;
   try { storeDraft(key, ""); } catch { /* Storage can be unavailable. */ }
   try { setQuotes(key, []); } catch { /* Its memory copy was already cleared. */ }
 });
+
+function syncStoredQuotes(id: string) {
+  const prev = quoteStates.get(id);
+  const list = storedQuotes(id);
+  if (!list.length) {
+    if (!prev?.list.length) return;
+    quoteStates.delete(id);
+    quoteListeners.forEach((l) => l());
+    return;
+  }
+  const prevImages = new Map((prev?.list ?? []).filter((q) => q.id && q.images?.length).map((q) => [q.id!, q.images!]));
+  const merged = list.map((q) => (q.id && prevImages.has(q.id) ? { ...q, images: prevImages.get(q.id) } : q));
+  const editing = prev?.editing && merged.some((q) => q.id === prev.editing) ? prev.editing : null;
+  quoteStates.set(id, { list: merged, editing, fresh: editing ? Boolean(prev?.fresh) : false });
+  quoteListeners.forEach((l) => l());
+}
+
+function readStoredDraftRaw(storedKey: string, eventValue: string | null): string {
+  if (eventValue === null) {
+    try {
+      return localStorage.getItem(storedKey) ?? "";
+    } catch {
+      return "";
+    }
+  }
+  return storedValue(storedKey) ?? "";
+}
+
+if (typeof window !== "undefined") {
+  window.addEventListener("storage", (e) => {
+    if (e.key === null) {
+      quoteStates.clear();
+      quoteListeners.forEach((l) => l());
+      storageListeners.forEach((set) => set.forEach((l) => l("")));
+      tellRows();
+      return;
+    }
+    const key = canonicalStorageKey(e.key);
+    if (key.startsWith(DRAFT_PREFIX)) {
+      const id = key.slice(DRAFT_PREFIX.length);
+      const next = conversationKeyDeleted(id) ? "" : readStoredDraftRaw(key, e.newValue);
+      storageListeners.get(id)?.forEach((l) => l(next));
+      tellRows();
+    } else if (key.startsWith(QUOTE_PREFIX)) {
+      syncStoredQuotes(key.slice(QUOTE_PREFIX.length));
+    }
+  });
+}

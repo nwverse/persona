@@ -2,13 +2,14 @@
 // Reuses native ModelsSettings + Models (preserving sub-view switching, purpose/translation jumps,
 // and ProviderWizard/ProviderImport lazy boundaries) with unified 13.5px L2 headings, compact
 // captions, and a consolidated Context Compaction card when the assistant profile exposes it.
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { t } from "../../i18n";
 import { api, credentialOwner, subscribeCredentialOwner } from "../../lib/api";
 import { MANAGER_HEADER } from "../../lib/manager-choice";
-import { Models } from "../SettingsLegacy";
+import { Models } from "../settings/ModelProviders";
 import { AutoCompactSettings, type AutoCompactProfile } from "../settings/AutoCompactSettings";
 import { ConfigurationManager } from "../settings/ConfigurationManager";
+import type { OpenIntegrationHandler } from "../settings/extension-detail-jump";
 import type { ModelsPage } from "../settings/models-pages";
 import { ModelsSettings } from "../settings/ModelsSettings";
 import { AGENT_KINDS, type AgentTab } from "../settings/nav";
@@ -21,6 +22,7 @@ export interface ModelsPageV2Props {
   linkedManager?: string;
   purpose: string | null;
   onNavigate: (cat: V2CategoryId, opts?: { sub?: string | null; view?: ModelsPage; anchor?: string }) => void;
+  onOpenIntegration?: OpenIntegrationHandler;
 }
 
 type AssistantCompactionState = AutoCompactProfile & { manager?: string };
@@ -35,17 +37,18 @@ function hasCompactionFields(info: AssistantCompactionState | null): info is Ass
   );
 }
 
-export function ModelsPageV2({ requested, manager, linkedManager, purpose, onNavigate }: ModelsPageV2Props) {
+export function ModelsPageV2({ requested, manager, linkedManager, purpose, onNavigate, onOpenIntegration }: ModelsPageV2Props) {
   return (
     <div className="sv2-models-page" data-sv2-models-page="">
       <ModelsSettings
         requested={requested}
         onPage={(view) => onNavigate("models", { view })}
-        manager={manager}
+        manager={linkedManager ?? manager}
         providers={<Models />}
         purpose={purpose}
         onPurpose={(id) => onNavigate("models", id ? { sub: id } : { view: "uses" })}
         onProviders={() => onNavigate("models", { view: "connections", anchor: "settings-providers" })}
+        onOpenIntegration={onOpenIntegration}
         onJump={(target) => {
           if (target === "providers") {
             onNavigate("models", { view: "connections", anchor: "settings-providers" });
@@ -75,6 +78,14 @@ function ModelsAutoCompactBlock({ manager }: { manager?: string }) {
 
 function ModelsAutoCompactInner({ manager }: { manager: string }) {
   const [info, setInfo] = useState<AssistantCompactionState | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     let dead = false;
@@ -99,15 +110,26 @@ function ModelsAutoCompactInner({ manager }: { manager: string }) {
       json: patch,
       headers: { [MANAGER_HEADER]: manager },
     });
-    setInfo((cur) => (cur ? { ...cur, ...saved } : saved));
+    if (!saved || typeof saved !== "object" || Array.isArray(saved)) {
+      return saved as unknown as AutoCompactProfile;
+    }
+    if ((saved.manager || info.manager) && saved.manager !== manager) {
+      throw new Error(t("settings-autocompact.wrong_assistant"));
+    }
+    if (mountedRef.current) {
+      const fields = Object.keys(patch) as (keyof AutoCompactProfile)[];
+      const confirmed = Object.fromEntries(fields.map((field) => [field, saved[field]]));
+      setInfo((cur) => (cur ? { ...cur, ...confirmed } : saved));
+    }
     return saved;
   };
 
   return (
     <div className="sv2-models-compaction" data-sv2-models-compaction="">
-      <Group title={t("settings-v2.section_context_compaction")} anchor="auto-compaction">
+      <Group title={t("settings-v2.section_context_compaction")} anchor="auto-compaction" collapsible>
         <div className="sv2-flat-groups" data-sv2-flat-groups="">
           <AutoCompactSettings
+            key={manager}
             profile={info}
             readOnly={Boolean(info.manager && info.manager !== manager)}
             onSave={saveAutoCompact}

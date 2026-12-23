@@ -123,7 +123,7 @@ func TestFindAgentThreeStateMatrix(t *testing.T) {
 		probe.answer = func(context.Context, json.RawMessage) (json.RawMessage, error) {
 			return json.RawMessage(`{"exists":false}`), nil
 		}
-		ft.s.devs = probe
+		ft.s.devs = probe.devs()
 		ft.d.setSessions("mac", nil)
 
 		// Listed connection + node says exists:false -> "no agent".
@@ -212,7 +212,7 @@ func TestSessionStateAndAbsenceSensitiveCallers(t *testing.T) {
 		interruptSettleWait, interruptSettleEvery = 60*time.Millisecond, 15*time.Millisecond
 		t.Cleanup(func() { interruptSettleWait, interruptSettleEvery = oldWait, oldEvery })
 
-		if e.s.interruptLanded(context.Background(), "box", liveID) {
+		if e.s.interruptLanded(context.Background(), "box", proto.Session{SessionID: liveID}) {
 			t.Fatal("interruptLanded returned true when session state was unknown")
 		}
 	})
@@ -461,8 +461,8 @@ func TestTaskPlanContinuesAndManualRetryRefuseWhenAgentStateUnknown(t *testing.T
 			t.Fatal("expected reconciled=false when machine list is unlisted")
 		}
 		var refused retryRefused
-		if !errors.As(err, &refused) || !errors.Is(err, errAgentStateUnknown) {
-			t.Fatalf("expected retryRefused wrapping errAgentStateUnknown, got: %T (%v)", err, err)
+		if !errors.As(err, &refused) || !errors.Is(err, errAgentStateUnknown) || strings.Contains(err.Error(), "continues") {
+			t.Fatalf("expected retryRefused wrapping errAgentStateUnknown, worded without the tasks tool's field: %T (%v)", err, err)
 		}
 	})
 
@@ -475,7 +475,7 @@ func TestTaskPlanContinuesAndManualRetryRefuseWhenAgentStateUnknown(t *testing.T
 		probe.answer = func(context.Context, json.RawMessage) (json.RawMessage, error) {
 			return json.RawMessage(`{"exists":false}`), nil
 		}
-		ft.s.devs = probe
+		ft.s.devs = probe.devs()
 		ft.d.mu.Lock()
 		ft.d.machines["mac"].unlisted = true
 		ft.d.mu.Unlock()

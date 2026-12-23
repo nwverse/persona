@@ -6,9 +6,12 @@ import { describe, expect, it, vi } from "vitest";
 import { t } from "../../i18n";
 import * as api from "../../lib/api";
 import { openFirstScreenGate } from "../../lib/first-screen-gate";
+import { clearRateHistories, emptyRateHistory, saveRateHistory } from "../../lib/token-rate";
+import { StandaloneLayout } from "../shell/chat/composer-layout/host";
+import { RefinedAgentStatusLine } from "../shell/chat/RefinedAgentStatusLine";
 import type { Session } from "../../lib/types";
 import type { UsageAccount } from "../../lib/usage-windows";
-import { AgentStatusLine, sessionQuota, workingLocation } from "./AgentStatusLine";
+import { AgentStatusLine, gitPanelCwd, sessionQuota, workingLocation } from "../shell/chat/AgentStatusLine";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -23,6 +26,25 @@ const quota: UsageAccount = {
 };
 
 describe("Agent status line", () => {
+  it("uses the latest turn average until a generation sample arrives for this session", () => {
+    const host = document.createElement("div");
+    const root = createRoot(host);
+    try {
+      act(() => root.render(<StandaloneLayout scene="agent"><RefinedAgentStatusLine session={session} items={[
+        { id: "user", seq: 1, role: "user", kind: "text", ts: "2026-01-01T10:00:00Z", text: "Prompt" },
+        { id: "answer", seq: 2, role: "assistant", kind: "text", ts: "2026-01-01T10:00:10Z", text: "Answer", usage: [{ out: 272 }] },
+      ]} /></StandaloneLayout>));
+      const sample = { ...emptyRateHistory(), samples: [{ durationMs: 2000, rate: 32.8 }], latestRate: 32.8 };
+      act(() => saveRateHistory("m/other", sample));
+      expect(host.querySelector('[data-speed-source="turn"]')?.textContent).toContain("27.2");
+      act(() => saveRateHistory("m/s", sample));
+      expect(host.querySelector('[data-speed-source="stream"]')?.textContent).toContain("32.8");
+    } finally {
+      act(() => root.unmount());
+      clearRateHistories();
+    }
+  });
+
   it.each(["prop", "session"])("skips the usage subscription for an Assistant identified by its %s", async (kind) => {
     openFirstScreenGate();
     const read = vi.spyOn(api, "api").mockResolvedValue({ accounts: [{ ...quota, sampled_at: new Date().toISOString() }] });
@@ -57,6 +79,50 @@ describe("Agent status line", () => {
     expect(renderToStaticMarkup(<AgentStatusLine session={{ ...session, cwd: "" }} />)).toBe("");
   });
 
+  // #26986: after the agent cd's into a linked worktree, the branch line follows current_branch while the repo/folder
+  // identity stays anchored to the start place; older nodes (no current_* fields) keep the start branch.
+  it("shows the current worktree branch but keeps the start repo identity (#26986)", () => {
+    const moved = {
+      ...session,
+      cwd: "/work/project",
+      repo_root: "/work/project",
+      worktree: "/work/project",
+      branch: "main",
+      current_cwd: "/work/project/.worktrees/feat",
+      current_worktree: "/work/project/.worktrees/feat",
+      current_branch: "me/feat",
+    };
+    expect(workingLocation(moved)).toMatchObject({ name: "project", branch: "me/feat" });
+    expect(gitPanelCwd(moved)).toBe("/work/project/.worktrees/feat");
+
+    const html = renderToStaticMarkup(<AgentStatusLine session={moved} />);
+    expect(html).toContain("me/feat");
+    expect(html).not.toContain(">main<");
+
+    // No current fields: exact legacy behavior.
+    const start = { ...session, repo_root: "/work/project", worktree: "/work/project", branch: "main" };
+    expect(workingLocation(start)?.branch).toBe("main");
+    expect(gitPanelCwd(start)).toBe("/work/topic/src");
+
+    // A current branch without a current cwd still drives the label; the panel falls back to the start cwd.
+    const branchOnly = { ...start, current_branch: "hotfix" };
+    expect(workingLocation(branchOnly)?.branch).toBe("hotfix");
+    expect(gitPanelCwd(branchOnly)).toBe("/work/topic/src");
+  });
+
+  it("does not fall back to the start branch for a detached current worktree (#26986)", () => {
+    const detached = {
+      ...session,
+      repo_root: "/work/project",
+      worktree: "/work/project",
+      branch: "main",
+      current_cwd: "/work/project/.worktrees/detached",
+      current_worktree: "/work/project/.worktrees/detached",
+      // current_branch absent: HEAD is detached there.
+    };
+    expect(workingLocation(detached)?.branch).toBe("");
+  });
+
   it("uses a single unambiguous live subscription for the session's engine", () => {
     const claude = { ...quota, id: "claude", provider: "claude" };
     expect(sessionQuota([quota, claude], session, now)?.windows.map((window) => window.label)).toEqual(["5h"]);
@@ -70,7 +136,7 @@ describe("Agent status line", () => {
     const known = renderToStaticMarkup(<AgentStatusLine session={{ ...agy, context_window: 131_072 }} />);
     expect(known).toContain('role="progressbar"');
     expect(known).toContain('aria-valuenow="25"');
-    expect(known).toContain(t("context.label", { percent: 25 }));
+    expect(known).toContain(t("context.meter_share", { tokens: "32.8K", percent: 25 }));
     const unknown = renderToStaticMarkup(<AgentStatusLine session={{ ...agy, model: "custom", context_window: 0 }} />);
     expect(unknown).toContain(t("context.current_tokens", { tokens: "32.8K" }));
     expect(unknown).not.toMatch(/progressbar|%/);
@@ -93,5 +159,19 @@ describe("Agent status line", () => {
     expect(usageOnly).toContain("2K tok");
 
     expect(renderToStaticMarkup(<AgentStatusLine session={{ ...session, assistant: true }} assistant />)).toBe("");
+  });
+
+  it("locks vertical overflow and pads touch/focus bounds on RefinedAgentStatusLine's sideways scroller (#32047)", () => {
+    const html = renderToStaticMarkup(
+      <StandaloneLayout scene="agent">
+        <RefinedAgentStatusLine
+          session={{ ...session, repo_root: "/work/project", branch: "main", context_tokens: 40_000, context_window: 200_000 }}
+        />
+      </StandaloneLayout>,
+    );
+    expect(html).toContain("data-refined-status-line");
+    expect(html).toMatch(/overflow-x-auto[^"]*overflow-y-hidden/);
+    expect(html).toContain("scrollbar-none");
+    expect(html).toContain("[@media(pointer:coarse)]:py-4");
   });
 });

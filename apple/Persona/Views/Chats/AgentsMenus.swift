@@ -1,3 +1,4 @@
+import PersonaModuleAPI
 import SwiftUI
 
 // The Agents list's menus depend on nothing that changes with each push from the hub: the list is drawn again on
@@ -47,12 +48,17 @@ struct AgentsListMenu: View {
         @ObservationIgnored private var onTerminals: () -> Void = {}
         @ObservationIgnored private var onArchived: () -> Void = {}
         private(set) var showingHidden = false
+        @ObservationIgnored private var onFind: () -> Void = {}
+        @ObservationIgnored private var onNew: () -> Void = {}
+        @ObservationIgnored private var onFilter: (AgentFilter) -> Void = { _ in }
         @ObservationIgnored private var toggleHidden: () -> Void = {}
 
         /// `sections`: the fold ids of what the list shows now.
         func update(sections: [String], foldAll: @escaping ([String]) -> Void, unfoldAll: @escaping () -> Void,
                     onMachines: @escaping () -> Void, onHomeTerminal: @escaping () -> Void = {}, onTerminals: @escaping () -> Void = {}, onArchived: @escaping () -> Void = {},
-                    showingHidden: Bool = false, toggleHidden: @escaping () -> Void = {}) {
+                    showingHidden: Bool = false, toggleHidden: @escaping () -> Void = {},
+                    onFind: @escaping () -> Void = {}, onNew: @escaping () -> Void = {},
+                    onFilter: @escaping (AgentFilter) -> Void = { _ in }) {
             self.sections = sections
             self.foldAll = foldAll
             self.unfoldAll = unfoldAll
@@ -62,6 +68,9 @@ struct AgentsListMenu: View {
             self.onArchived = onArchived
             if self.showingHidden != showingHidden { self.showingHidden = showingHidden }
             self.toggleHidden = toggleHidden
+            self.onFind = onFind
+            self.onNew = onNew
+            self.onFilter = onFilter
         }
 
         func collapse() { foldAll(sections) }
@@ -70,6 +79,9 @@ struct AgentsListMenu: View {
         func homeTerminalPage() { onHomeTerminal() }
         func terminalsPage() { onTerminals() }
         func archivedPage() { onArchived() }
+        func findAgents() { onFind() }
+        func createAgent() { onNew() }
+        func chooseFilter(_ filter: AgentFilter) { onFilter(filter) }
         func toggleHiddenSessions() { toggleHidden() }
     }
 
@@ -105,10 +117,65 @@ struct AgentsListMenu: View {
 
     /// The shell (docs/apple/ios.md「New shell」) shows these inside its Work switch's menu: the items, without a button of their own.
     var inline = false
+    var pinnedControls = false
+
+    private var layout: SecondaryLayout<AgentDirectoryPlacement> { SecondaryLayout(model.hub) }
+    private var canSort: Bool { shownGrouping != .state && shownGrouping != .recent && shownGrouping != .app && shownGrouping != .direction }
+
+    private var groupingPicker: some View {
+        Picker("Group By [Agents Menus 399ee6]", selection: groupingChoice) {
+            ForEach(DevGrouping.offeredNow) { g in Label(g.title, systemImage: g.symbol).tag(g) }
+        }
+    }
+
+    private var sortPicker: some View {
+        Picker("Sort", selection: sortChoice) {
+            ForEach(AgentSort.allCases) { o in Label(o.title, systemImage: o.symbol).tag(o) }
+        }
+    }
+
+    private var stylePicker: some View {
+        #if os(iOS)
+        Picker("Display", selection: display.binding) {
+            ForEach(AgentListDisplay.allCases) { d in Label(d.title, systemImage: d.symbol).tag(d) }
+        }
+        #else
+        Picker("Display", selection: $compact) {
+            Label("Cards", systemImage: Theme.Icon.cardView).tag(false)
+            Label("Compact List [Agents Menus 06829c]", systemImage: Theme.Icon.listView).tag(true)
+        }
+        #endif
+    }
+
+    private var terminalButton: some View {
+        Button { actions.homeTerminalPage() } label: { Label("Terminal", systemImage: Theme.Icon.terminal) }
+            .accessibilityIdentifier("agents.terminal")
+    }
+
+    @ViewBuilder private var promotedControls: some View {
+        if layout.choice(.grouping) == .pinned || layout.choice(.sort) == .pinned
+            || layout.choice(.style) == .pinned || (layout.choice(.shell) == .pinned && model.supportsHomeTerminal) {
+            LarkFlowLayout(spacing: Theme.Space.s, lineSpacing: Theme.Space.xs) {
+                if layout.choice(.grouping) == .pinned { groupingPicker.pickerStyle(.menu) }
+                if layout.choice(.sort) == .pinned, canSort { sortPicker.pickerStyle(.menu) }
+                if layout.choice(.style) == .pinned { stylePicker.pickerStyle(.menu) }
+                if layout.choice(.shell) == .pinned, model.supportsHomeTerminal { terminalButton }
+            }
+            .padding(.horizontal, Theme.Space.page)
+        }
+    }
 
     var body: some View {
         // Only the machines' names and icons: not their live state, which changes with every push. The current
         // assistant's, as the list is its agents.
+        if pinnedControls {
+            promotedControls
+        } else {
+            menu
+        }
+    }
+
+    @ViewBuilder private var menu: some View {
         let scope = model.assistantScope
         let machines = model.machineChoices.filter { scope.has($0.manager, group: $0.group) }
         let chosen = machines.first { $0.id == machineFilter }
@@ -126,22 +193,22 @@ struct AgentsListMenu: View {
             #if DEBUG || PERF_SIGNPOST
             let _ = PerfTrace.body("ListMenu.content")
             #endif
-            Picker("Group By [Agents Menus 399ee6]", selection: groupingChoice) {
-                ForEach(DevGrouping.offeredNow) { g in Label(g.title, systemImage: g.symbol).tag(g) }
+            if layout.shows(.grouping, at: .more, native: .more) { groupingPicker }
+            if layout.shows(.sort, at: .more, native: .more), canSort { sortPicker }
+            if layout.shows(.style, at: .more, native: .more) { stylePicker }
+            if layout.choice(.newAgent) == .more {
+                Button { actions.createAgent() } label: { Label("New Session [Chats View 58e21b]", systemImage: Theme.Icon.compose) }
             }
-            if shownGrouping != .state, shownGrouping != .recent, shownGrouping != .app, shownGrouping != .direction {
-                // By Status is sectioned by state, and the rows in a section are by time already; Recently Used is by time
-                // only, as are By App's sections; By Pinned keeps the hub's order.
-                Picker("Sort", selection: sortChoice) {
-                    ForEach(AgentSort.allCases) { o in Label(o.title, systemImage: o.symbol).tag(o) }
+            if layout.choice(.search) == .more {
+                Button { actions.findAgents() } label: { Label("Search Agents", systemImage: Theme.Icon.search) }
+            }
+            if layout.choice(.filters) == .more {
+                Menu("Agent Filters") {
+                    ForEach(AgentFilter.allCases) { filter in Button(filter.title) { actions.chooseFilter(filter) } }
                 }
             }
             #if os(iOS)
-            // Every grouping draws its agents this way, By Repository too (#3753).
-            Picker("Display", selection: display.binding) {
-                ForEach(AgentListDisplay.allCases) { d in Label(d.title, systemImage: d.symbol).tag(d) }
-            }
-            if unified == nil {
+            if unified == nil, layout.choice(.search) != .hidden {
                 // The web's Filter › Search in, its scopes in its order and words; Full Text is what an untouched app
                 // searches. A submenu of its own whose row names the choice under it: inline, six choices with no
                 // heading would read as the list's. The row's words are two Texts and an Image: a `Label` around them
@@ -156,12 +223,6 @@ struct AgentsListMenu: View {
                     }
                     .pickerStyle(.menu)
                 }
-            }
-            #else
-            // The Mac and Apple Vision Pro keep their rows (#2530): cards or Compact List.
-            Picker("Display", selection: $compact) {
-                Label("Cards", systemImage: Theme.Icon.cardView).tag(false)
-                Label("Compact List [Agents Menus 06829c]", systemImage: Theme.Icon.listView).tag(true)
             }
             #endif
             if shownGrouping != .recent {
@@ -207,12 +268,7 @@ struct AgentsListMenu: View {
                 Button { actions.machinesPage() } label: {
                     Label(String(localized: "Resources"), systemImage: Theme.Icon.machines)
                 }
-                if model.supportsHomeTerminal {
-                    Button { actions.homeTerminalPage() } label: {
-                        Label("Terminal", systemImage: Theme.Icon.terminal)
-                    }
-                    .accessibilityIdentifier("agents.terminal")
-                }
+                if model.supportsHomeTerminal, layout.shows(.shell, at: .more, native: .more) { terminalButton }
                 // Every terminal on the computers, plain ones too (#4754): watch, type, close.
                 Button { actions.terminalsPage() } label: {
                     Label("Terminals", systemImage: Theme.Icon.terminal)
@@ -292,6 +348,7 @@ struct AgentRowMenu: View, Equatable {
     nonisolated var unread = false
     nonisolated var takeoverAvailable = false
     nonisolated var continueAvailable = false
+    nonisolated var pinnedOrder: [SessionKey]? = nil
     /// The same handlers as iOS's `AgentActionMenu` (`ChatsView.rowActions`): the list's sheets and alerts.
     nonisolated let actions: AgentMenuHandlers
 
@@ -300,7 +357,8 @@ struct AgentRowMenu: View, Equatable {
             && a.terminal == b.terminal && a.renamable == b.renamable && a.closable == b.closable
             && a.attachable == b.attachable && a.deletable == b.deletable
             && a.paneActions == b.paneActions && a.interruptible == b.interruptible && a.unread == b.unread
-            && a.takeoverAvailable == b.takeoverAvailable && a.continueAvailable == b.continueAvailable && a.actions === b.actions
+            && a.takeoverAvailable == b.takeoverAvailable && a.continueAvailable == b.continueAvailable
+            && a.pinnedOrder == b.pinnedOrder && a.actions === b.actions
     }
 
     var body: some View {
@@ -390,6 +448,9 @@ struct AgentRowMenu: View, Equatable {
         if paneActions.any {
             Section { AgentNodeMenuItems(items: paneActions, now: now) }
         }
+        if let pinnedOrder {
+            PinnedAgentOrderMenu(key: key, shown: pinnedOrder)
+        }
         if live && closable {
             Button(role: .destructive) { if let s = now() { actions.close(s) } } label: { Label("Close Agent…", systemImage: Theme.Icon.end) }
         }
@@ -404,13 +465,14 @@ struct AgentRowMenu: View, Equatable {
 extension AgentRowMenu {
     /// The menu of a row's agent, its long-press menu (on iOS the only way to it since the row's ⋯ went, #2530). With
     /// the rows' swipes gone there (#1244), Interrupt and Mark as Seen are here too.
-    @MainActor init(_ s: Session, model: AppModel, actions: AgentMenuHandlers) {
+    @MainActor init(_ s: Session, model: AppModel, actions: AgentMenuHandlers, pinnedOrder: [SessionKey]? = nil) {
         self.init(key: s.key, pinned: model.isPinned(s.key), muted: model.isMuted(s), looping: s.loop != nil, live: s.state.isLive,
                   terminal: s.canTerminal, renamable: s.canRename, closable: s.canClose, attachable: s.canAttach, deletable: s.canDelete,
                   paneActions: NodeMenu.paneItems(s),
                   interruptible: (s.state == .working || s.state == .needsYou) && s.canInterrupt, unread: s.needsSeen(muted: model.isMuted(s)),
-                  takeoverAvailable: s.isCodex && !s.canSend && s.capabilities?.takeover?.canResume == true,
-                  continueAvailable: s.isCodex && !s.canSend && s.capabilities?.takeover != nil,
+                  takeoverAvailable: s.offersTakeover,
+                  continueAvailable: s.offersTakeoverContinuation,
+                  pinnedOrder: pinnedOrder,
                   actions: actions)
     }
 }
@@ -419,6 +481,30 @@ extension AgentRowMenu {
 /// iOS aliases the shared definition used by the detail More menu too.
 typealias AgentRowMenu = AgentActionMenu
 #endif
+
+/// Move Up / Move Down for a pinned Agent row in the Agents list (#26887).
+/// Reuses the same labels, icons, and disabled-at-boundary behavior as `ConversationOrderMenu`.
+struct PinnedAgentOrderMenu: View {
+    @Environment(AppModel.self) private var model
+    let key: SessionKey
+    let shown: [SessionKey]
+
+    var body: some View {
+        let sameGroup = shown.filter { $0.group == key.group }
+        if sameGroup.count >= 2, let at = sameGroup.firstIndex(of: key) {
+            Section {
+                Button { model.stepPinnedAgent(key, by: -1, in: shown) } label: {
+                    Label("Move Up", systemImage: Theme.Icon.up)
+                }
+                .disabled(at == sameGroup.startIndex)
+                Button { model.stepPinnedAgent(key, by: 1, in: shown) } label: {
+                    Label("Move Down", systemImage: Theme.Icon.down)
+                }
+                .disabled(at == sameGroup.index(before: sameGroup.endIndex))
+            }
+        }
+    }
+}
 
 /// The ⋯ on a space's header in Agents: `SpaceMenuItems`, equal while what it offers is (the space, its unread agents,
 /// whether it can be renamed); the group's other fields change with every push.

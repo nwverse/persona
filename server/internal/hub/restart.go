@@ -20,6 +20,7 @@ const restartBackIn = 3 * time.Second
 
 // beginStop runs once, when the stop is asked for, before the hub's context ends.
 func (h *Hub) beginStop() {
+	h.slot.Drain() // a release: clients' next requests go to the next slot, the ones under way finish first
 	if h.stopping.Swap(true) {
 		return
 	}
@@ -49,7 +50,7 @@ func (h *Hub) beginStop() {
 	// relays the nodes' bytes, so the next manager, not the hub, asks each node for what came after (devices replay.go). A Store call already under way may finish after the
 	// deadline, but the stop caller does not wait for it and no new machine-entries write starts after it.
 	h.shutdown.step(h, "machine handover", func(ctx context.Context) error {
-		if h.upd != nil && h.upd.cutoverShutdown.Load() != nil {
+		if h.quiesce.switching.Load() {
 			ctx = withQuiesceHeld(ctx)
 		}
 		h.saveDevicesWarm(ctx)
@@ -89,9 +90,7 @@ func (h *Hub) sendLiveText(c *client, machineID, sessionID string) {
 	}
 }
 
-func (h *Hub) forgetLiveText(machineID string) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
+func (h *Hub) forgetLiveTextLocked(machineID string) {
 	for k := range h.deltas {
 		if k[0] == machineID {
 			delete(h.deltas, k)

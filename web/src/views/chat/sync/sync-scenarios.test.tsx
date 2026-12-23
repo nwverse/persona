@@ -49,8 +49,8 @@ vi.mock("../../assistant/Tasks", async () => {
 const store = await import("../../../lib/store");
 const { setToken } = await import("../../../lib/api");
 const { t } = await import("../../../i18n");
-const { ChatView } = await import("../ChatView");
-const { PersonaAssistant } = await import("../../PersonaAssistant");
+const { ChatView } = await import("../../shell/chat/ChatView");
+const { PersonaAssistant } = await import("../../shell/overlays/PersonaAssistant");
 const { navigate, useRoute } = await import("../../../lib/router");
 const { resetOutboxClaimsForTests } = await import("../../../lib/outbox");
 const { resetStalePullsForTests } = await import("../useTranscript");
@@ -94,11 +94,17 @@ afterEach(async () => {
   localStorage.clear();
 });
 
-/** Lets the page do what is due: `ms` of its clock, then a few frames (the store batches its notices per frame). */
+/** Lets the page do what is due: `ms` of its clock, then a few frames (the store batches its notices per frame). Code the
+ *  page loads on demand comes in first (the new-conversation page's start is a chunk of its own, #31254): loading it
+ *  takes real time, which the page's fake clock does not wait for. */
 async function settle(ms = 0) {
+  await act(async () => {
+    await vi.dynamicImportSettled();
+  });
   for (let i = 0; i < 4; i++) {
     await act(async () => {
       await vi.advanceTimersByTimeAsync(i === 0 ? ms : 17);
+      await vi.dynamicImportSettled();
     });
   }
 }

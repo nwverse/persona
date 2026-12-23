@@ -2,18 +2,125 @@ package node
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"net"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 const testGrace = 10 * time.Minute
+
+func TestFinishedHerdrTerminalHonorsManagerDecision(t *testing.T) {
+	n, f, _ := keptAgent(t)
+	reclaimManagerReplies(t, n, testGrace, true)
+	t0 := time.Now()
+	got := rounds(t, n, t0, 0, testGrace)
+	if len(got[1]) != 0 {
+		t.Fatalf("manager denied reclaim but node closed %v", got[1])
+	}
+	closesNothing(t, f)
+	got = rounds(t, n, t0, testGrace+time.Minute)
+	if len(got[0]) != 0 {
+		t.Fatalf("manager query failed but node closed %v", got[0])
+	}
+	closesNothing(t, f)
+	got = rounds(t, n, t0, testGrace+2*time.Minute)
+	if !slices.Equal(got[0], []string{"w1:p1"}) {
+		t.Fatalf("manager allowed reclaim but node closed %v", got[0])
+	}
+}
+
+func reclaimManagerReplies(t *testing.T, n *Node, grace time.Duration, includeError bool) {
+	t.Helper()
+	a, b := net.Pipe()
+	t.Cleanup(func() { a.Close(); b.Close() })
+	n.peer = rpc.New("node", a)
+	manager := rpc.New("manager", b)
+	decisions := make(chan *bool, 3)
+	allowed, denied := true, false
+	decisions <- &denied
+	if includeError {
+		decisions <- nil
+	}
+	decisions <- &allowed
+	manager.OnRequest = func(ctx context.Context, method string, raw json.RawMessage) (any, error) {
+		var q assistantwire.TerminalReclaimQuery
+		if method != assistantwire.NodeTerminalReclaim || json.Unmarshal(raw, &q) != nil ||
+			string(q.SessionID) != sidA || q.GraceSeconds != int64(grace/time.Second) {
+			return nil, errors.New("unexpected reclaim request")
+		}
+		select {
+		case allowed := <-decisions:
+			if allowed == nil {
+				return nil, errors.New("manager could not check retention")
+			}
+			return assistantwire.TerminalReclaimReply{Allowed: *allowed}, nil
+		default:
+			return nil, errors.New("unexpected extra reclaim request")
+		}
+	}
+	go n.peer.Serve(t.Context(), a)
+	go manager.Serve(t.Context(), b)
+}
+
+func TestFinishedHerdrTerminalKeepsPaneWithConflictingSessionBinding(t *testing.T) {
+	n, f, _ := keptAgent(t)
+	bindPane(n, "w1:p1", sidB)
+	got := rounds(t, n, time.Now(), 0, testGrace)
+	if len(got[1]) != 0 {
+		t.Fatalf("closed a pane with conflicting session ownership: %v", got[1])
+	}
+	closesNothing(t, f)
+}
+
+func TestFinishedHerdrTerminalKeepsPaneThatBecameBusyDuringCapture(t *testing.T) {
+	n, f, _ := keptAgent(t)
+	f.after(func(call herdrCall) {
+		if call.Method == "pane.read" && call.Params["source"] == "recent" {
+			f.reply("pane.process_info", map[string]any{"process_info": map[string]any{
+				"foreground_processes": []any{map[string]any{"pid": 1234, "name": "vim", "argv0": "vim"}},
+			}})
+		}
+	})
+	got := rounds(t, n, time.Now(), 0, testGrace)
+	if len(got[1]) != 0 {
+		t.Fatalf("closed a pane that became busy during capture: %v", got[1])
+	}
+	closesNothing(t, f)
+}
+
+func TestFinishedHerdrTerminalSavesTailBeforeClose(t *testing.T) {
+	n, f, _ := keptAgent(t)
+	n.dir = t.TempDir()
+	f.setScreen("w1:p1", "terminal tail")
+	t0 := time.Now()
+	rounds(t, n, t0, 0, testGrace)
+	calls := f.trace("pane.read", "tab.close", "pane.close")
+	if len(calls) < 2 || !strings.Contains(calls[len(calls)-1], ".close") ||
+		!slices.ContainsFunc(calls[:len(calls)-1], func(call string) bool {
+			return strings.Contains(call, `"source":"recent"`)
+		}) {
+		t.Fatalf("expected recent tail read before close: %v", calls)
+	}
+	files, err := filepath.Glob(filepath.Join(n.dir, "finished-terminal-tails", "*.txt"))
+	if err != nil || len(files) != 1 {
+		t.Fatalf("expected one tail file: %v, %v", files, err)
+	}
+	got, err := os.ReadFile(files[0])
+	if err != nil || !strings.Contains(string(got), "terminal tail") {
+		t.Fatalf("unexpected tail %q: %v", got, err)
+	}
+}
 
 // zshInFront answers pane.process_info with a login zsh alone in front.
 func zshInFront(f *fakeHerdr) {
@@ -97,10 +204,10 @@ func TestFinishedTerminalLeavesBusyPanes(t *testing.T) {
 				map[string]any{"pid": 1, "name": "zsh", "argv0": "-zsh"}, map[string]any{"pid": 2, "name": "vim", "argv0": "vim"}}}})
 		}},
 		{"watched", func(n *Node, f *fakeHerdr, cwd string) {
-			n.setTermStream(panePrefix+"w1:p1", &termStream{cancel: func() {}})
+			n.setTermStream(panePrefix+"w1:p1", newTestStream(func() {}, nil))
 		}},
 		{"watched by session", func(n *Node, f *fakeHerdr, cwd string) {
-			n.setTermStream(sidA, &termStream{cancel: func() {}})
+			n.setTermStream(sidA, newTestStream(func() {}, nil))
 		}},
 		{"kept for a retry", func(n *Node, f *fakeHerdr, cwd string) {
 			n.mu.Lock()
@@ -186,50 +293,50 @@ func TestFinishedTerminalGraceOff(t *testing.T) {
 		t.Fatal(got)
 	}
 	closesNothing(t, f)
-	for v, want := range map[string]time.Duration{"": defaultAgentTerminalGrace, "45m": 45 * time.Minute, "0": 0, "nonsense": defaultAgentTerminalGrace} {
-		t.Setenv(agentTerminalGraceEnv, v)
-		if got := agentTerminalGrace(); got != want {
-			t.Errorf("%q: grace = %s, want %s", v, got, want)
-		}
-	}
 }
 
 // After its terminal is closed, the user's Resume brings the Agent back with its conversation in a new tab, which
 // starts marked as an Agent's terminal.
 func TestResumeAfterFinishedTerminalClosedOpensNewTab(t *testing.T) {
-	n, f, cwd := keptAgent(t)
-	f.after(func(c herdrCall) { // herdr lists the pane no more once it is closed
-		if c.Method == "tab.close" || c.Method == "pane.close" {
-			f.reply("session.snapshot", snapshot([]any{map[string]any{"workspace_id": "w1", "label": "proj", "cwd": cwd}}, nil, nil, nil))
-		}
-	})
-	t0 := time.Now()
-	if got := rounds(t, n, t0, 0, testGrace); !slices.Equal(got[1], []string{"w1:p1"}) {
-		t.Fatalf("closed %q", got)
-	}
-	n.claudeStart, n.claudeReady = 200*time.Millisecond, 200*time.Millisecond // the fake shell never runs claude
-	_, _ = request(t, n, "session.start", map[string]any{"resume_session_id": sidA})
-	var created []herdrCall
-	for _, c := range f.calls() {
-		if c.Method == "tab.create" || c.Method == "workspace.create" {
-			created = append(created, c)
-		}
-	}
-	if len(created) == 0 {
-		t.Fatalf("no new tab: %q", f.trace())
-	}
-	env, _ := created[0].Params["env"].(map[string]any)
-	if env["PERSONA_AGENT"] != "1" {
-		t.Errorf("the new tab's shell has no PERSONA_AGENT: %v", created[0].Params)
-	}
-	var typed string
-	for _, c := range f.calls() {
-		if c.Method == "pane.send_input" {
-			typed += str(c.Params["text"])
-		}
-	}
-	if !strings.Contains(typed, "--resume "+sidA) || !strings.Contains(typed, agentMarkEnv+" ") {
-		t.Errorf("typed %q", typed)
+	for name, cause := range map[string]proto.StopCause{"finished": proto.StopUnknown, "idle": proto.StopIdle} {
+		t.Run(name, func(t *testing.T) {
+			n, f, cwd := keptAgent(t)
+			n.bootAt = time.Now().Add(-time.Hour)
+			n.state.put(sidA, sessionState{Pane: "w1:p1", Launcher: "claude", Cwd: cwd, StartedAt: n.bootAt.Add(-time.Hour)})
+			n.state.confirmPaneRun(sidA, "w1:p1", n.bootAt)
+			rev := n.state.stopped(sidA, cause)
+			f.after(func(c herdrCall) { // herdr lists the pane no more once it is closed
+				if c.Method == "tab.close" || c.Method == "pane.close" {
+					f.reply("session.snapshot", snapshot([]any{map[string]any{"workspace_id": "w1", "label": "proj", "cwd": cwd}}, nil, []any{}, []any{}))
+				}
+			})
+			if got := rounds(t, n, time.Now(), 0, testGrace); !slices.Equal(got[1], []string{"w1:p1"}) {
+				t.Fatalf("closed %q", got)
+			}
+			if st, _ := n.state.get(sidA); st.Pane != "" || !st.ReclaimedHerdr || st.StopCause != cause || st.StopCauseAt != rev {
+				t.Fatal("lost stop revision or retained a reclaimed pane")
+			}
+			n.claudeStart, n.claudeReady = 200*time.Millisecond, 200*time.Millisecond // the fake shell never runs claude
+			_, _ = request(t, n, "session.start", map[string]any{"resume_session_id": sidA})
+			calls := f.calls()
+			created := slices.IndexFunc(calls, func(c herdrCall) bool { return c.Method == "tab.create" || c.Method == "workspace.create" })
+			if created < 0 {
+				t.Fatalf("no new tab: %q", f.trace())
+			}
+			env, _ := calls[created].Params["env"].(map[string]any)
+			if env["PERSONA_AGENT"] != "1" {
+				t.Errorf("the new tab's shell has no PERSONA_AGENT: %v", calls[created].Params)
+			}
+			var typed string
+			for _, c := range f.calls() {
+				if c.Method == "pane.send_input" {
+					typed += str(c.Params["text"])
+				}
+			}
+			if !strings.Contains(typed, "--resume "+sidA) || !strings.Contains(typed, agentMarkEnv+" ") {
+				t.Errorf("typed %q", typed)
+			}
+		})
 	}
 }
 

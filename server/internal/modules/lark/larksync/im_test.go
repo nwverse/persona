@@ -267,7 +267,7 @@ func TestSearchAddsSourcesAndFetchesUnlistedMessages(t *testing.T) {
 	f.handle("/open-apis/search/v2/message", func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]string
 		_ = json.NewDecoder(r.Body).Decode(&body)
-		if r.Method != http.MethodPost || body["query"] != "" || body["end_time"] != secs(testNow) {
+		if r.Method != http.MethodPost || body["query"] != "" || body["start_time"] == "" || body["end_time"] == "" {
 			t.Errorf("search %s %v", r.Method, body)
 		}
 		if body["chat_type"] == searchChatTypeP2P {
@@ -341,19 +341,25 @@ func TestRefusedTokenRetriesOnceWithAFreshToken(t *testing.T) {
 	}
 }
 
-// A token still refused after the retry stops the run with an auth *Error; what finished before it is handed back
-// next to it, and nothing after it is read.
+// A token still refused after the retry stops the run with an auth *Error; what finished before it (the documents,
+// then the chats) is handed back next to it, and nothing after it is read: the minutes the message links to are not
+// asked for (the fake fails any path without a handler).
 func TestTokenRefusedStopsTheRunWithAnAuthError(t *testing.T) {
 	clk := &fakeClock{t: testNow}
 	f := newFakeOpen(t, clk)
 	s := newTestSyncer(t, clk)
 	b := binding(f, "primary~a1", larksyncwire.TierFull)
+	emptyDocs(f)
 	f.data("/open-apis/im/v1/chats", map[string]any{"items": []any{map[string]any{"chat_id": "oc_a"}}})
-	f.data("/open-apis/im/v1/messages", map[string]any{"items": []any{textMsg("om_1", "oc_a", "ou_peer", "hi", testNow.Add(-time.Hour))}})
+	f.data("/open-apis/im/v1/messages", map[string]any{"items": []any{
+		textMsg("om_1", "oc_a", "ou_peer", "notes: https://tenant.feishu.cn/minutes/obcnM10000000000", testNow.Add(-time.Hour)),
+	}})
+	var calls atomic.Int32
+	var atSearch []int32
 	f.handle("/open-apis/search/v2/message", func(w http.ResponseWriter, _ *http.Request) {
+		atSearch = append(atSearch, calls.Load())
 		writeCode(w, http.StatusUnauthorized, 0, "unauthorized")
 	})
-	var calls atomic.Int32
 	token := func(context.Context) (string, error) { calls.Add(1); return "tok", nil }
 
 	res, err := s.Run(t.Context(), b, token, nil, newMemIndex())
@@ -361,12 +367,12 @@ func TestTokenRefusedStopsTheRunWithAnAuthError(t *testing.T) {
 	if !errors.As(err, &e) || e.Kind != larksyncwire.ErrKindAuth {
 		t.Fatalf("err = %v, want an auth *Error", err)
 	}
-	// Token calls: the chat list, its messages, the sender's name, and search twice (refused, then retried).
-	if f.count("/open-apis/search/v2/message") != 2 || calls.Load() != 5 {
-		t.Errorf("search tried %d times with %d token calls, want 2 and 5", f.count("/open-apis/search/v2/message"), calls.Load())
+	// Search is tried twice (refused, then retried), with the token func asked once more for the retry.
+	if len(atSearch) != 2 || atSearch[1] != atSearch[0]+1 || calls.Load() != atSearch[1] {
+		t.Errorf("search tried %d times at token calls %v (of %d), want twice, one token call apart, the last call", len(atSearch), atSearch, calls.Load())
 	}
-	if f.count("/open-apis/drive/v1/files") != 0 {
-		t.Error("the run went on after the refused token")
+	if f.count("/open-apis/drive/v1/files") != 1 {
+		t.Error("the documents were not read before the chats")
 	}
 	if len(res.Messages) != 1 || res.Cursors["im:oc_a"] == "" || res.Cursors["search"] != "" {
 		t.Errorf("result = %+v", res)
@@ -380,24 +386,38 @@ func TestTokenRefusedStopsTheRunWithAnAuthError(t *testing.T) {
 	}
 }
 
-// The budget runs out on the syncer's clock: the run stops cleanly as Partial, with the cursors of what finished.
+// chatsTakeTime answers the chat list with chats and makes every later call move the clock by step: the documents,
+// which a full run reads first, take no time.
+func chatsTakeTime(f *fakeOpen, step time.Duration, chats ...string) {
+	emptyDocs(f)
+	items := []any{}
+	for _, c := range chats {
+		items = append(items, map[string]any{"chat_id": c})
+	}
+	f.handle("/open-apis/im/v1/chats", func(w http.ResponseWriter, _ *http.Request) {
+		f.mu.Lock()
+		f.step = step
+		f.mu.Unlock()
+		writeData(w, map[string]any{"items": items})
+	})
+}
+
+// The chats' share of the budget runs out on the syncer's clock: the run stops cleanly as Partial, with the cursors of
+// what finished. With a 50-second budget the chats stop by 40 seconds (fullChatsShare), after one 40-second read.
 func TestBudgetStopsAsPartialWithFinishedCursorsOnly(t *testing.T) {
 	clk := &fakeClock{t: testNow}
 	f := newFakeOpen(t, clk)
-	f.step = 40 * time.Second
 	s := newTestSyncer(t, clk)
 	b := binding(f, "primary~a1", larksyncwire.TierFull)
-	b.Budget = time.Minute
-	f.data("/open-apis/im/v1/chats", map[string]any{"items": []any{
-		map[string]any{"chat_id": "oc_a"}, map[string]any{"chat_id": "oc_b"},
-	}})
+	b.Budget = 50 * time.Second
+	chatsTakeTime(f, 40*time.Second, "oc_a", "oc_b")
 	f.handle("/open-apis/im/v1/messages", func(w http.ResponseWriter, r *http.Request) {
 		if c := r.URL.Query().Get("container_id"); c != "oc_a" {
 			t.Errorf("read %s after the budget ran out", c)
 		}
 		writeData(w, map[string]any{"items": []any{textMsg("om_1", "oc_a", "ou_peer", "hi", testNow.Add(-time.Hour))}})
 	})
-	// Search and the documents are not answered: past the budget they must not be read.
+	// Search is not answered: past the chats' share it must not be read.
 
 	res, err := s.Run(t.Context(), b, staticToken("tok"), nil, newMemIndex())
 	if err != nil {
@@ -406,10 +426,8 @@ func TestBudgetStopsAsPartialWithFinishedCursorsOnly(t *testing.T) {
 	if !res.Partial {
 		t.Fatal("not partial")
 	}
-	// The name book (members.go) keeps what the finished part learned.
-	delete(res.Cursors, larksyncwire.SenderNamesCursor)
-	if res.Cursors["im:oc_a"] == "" || res.Cursors["im:oc_b"] != "" || len(res.Cursors) != 1 {
-		t.Errorf("cursors = %v, want only oc_a's", res.Cursors)
+	if res.Cursors["im:oc_a"] == "" || res.Cursors["im:oc_b"] != "" || res.Cursors["search"] != "" {
+		t.Errorf("cursors = %v, want oc_a's and neither oc_b's nor search's", res.Cursors)
 	}
 	if len(res.Messages) != 1 || len(res.Errors) != 0 {
 		t.Errorf("result = %+v", res)
@@ -421,11 +439,10 @@ func TestBudgetStopsAsPartialWithFinishedCursorsOnly(t *testing.T) {
 func TestBudgetInTheMiddleOfAChatCommitsCompletedPages(t *testing.T) {
 	clk := &fakeClock{t: testNow}
 	f := newFakeOpen(t, clk)
-	f.step = 40 * time.Second
 	s := newTestSyncer(t, clk)
 	b := binding(f, "primary~a1", larksyncwire.TierFull)
-	b.Budget = time.Minute
-	f.data("/open-apis/im/v1/chats", map[string]any{"items": []any{map[string]any{"chat_id": "oc_a"}}})
+	b.Budget = 50 * time.Second // the chats stop by 40 seconds, after page 1
+	chatsTakeTime(f, 40*time.Second, "oc_a")
 	t1 := testNow.Add(-2 * time.Hour)
 	t2 := testNow.Add(-time.Hour)
 	f.handle("/open-apis/im/v1/messages", func(w http.ResponseWriter, r *http.Request) {
@@ -458,7 +475,7 @@ func TestBudgetInTheMiddleOfAChatCommitsCompletedPages(t *testing.T) {
 	f.step = 0
 	b.Budget = 5 * time.Minute
 	emptySearch(f)
-	emptyDocs(f)
+	f.data("/open-apis/im/v1/chats", map[string]any{"items": []any{map[string]any{"chat_id": "oc_a"}}})
 	f.handle("/open-apis/im/v1/messages", func(w http.ResponseWriter, r *http.Request) {
 		if got, want := r.URL.Query().Get("start_time"), strconv.FormatInt(t1.Unix()-300, 10); got != want {
 			t.Errorf("run 2 start_time = %q, want %q", got, want)
@@ -504,9 +521,9 @@ func TestMessageTextByType(t *testing.T) {
 	}{
 		{"text with a mention", msg("text", map[string]string{"text": "hi @_user_1"}, map[string]string{"key": "@_user_1", "name": "Alex"}), "hi @Alex", nil},
 		{"post", msg("post", map[string]any{"zh_cn": map[string]any{"title": "Plan", "content": []any{
-			[]any{map[string]any{"tag": "text", "text": "see "}, map[string]any{"tag": "a", "text": "doc", "href": "https://x.feishu.cn/docx/doxA"}},
+			[]any{map[string]any{"tag": "text", "text": "see "}, map[string]any{"tag": "a", "text": "doc", "href": "https://x.feishu.cn/docx/dox000000000004xxxxxxxxxxxx"}},
 			[]any{map[string]any{"tag": "at", "user_name": "Sam"}, map[string]any{"tag": "img", "image_key": "img_1"}},
-		}}}), "Plan\nsee doc (https://x.feishu.cn/docx/doxA)\n@Sam[image]", []larksyncwire.Attachment{{Ref: "img_1", Kind: "image"}}},
+		}}}), "Plan\nsee doc (https://x.feishu.cn/docx/dox000000000004xxxxxxxxxxxx)\n@Sam[image]", []larksyncwire.Attachment{{Ref: "img_1", Kind: "image"}}},
 		{"image", msg("image", map[string]string{"image_key": "img_2"}), "[image]", []larksyncwire.Attachment{{Ref: "img_2", Kind: "image"}}},
 		{"file", msg("file", map[string]string{"file_key": "file_1", "file_name": "a.pdf"}), "[file a.pdf]", []larksyncwire.Attachment{{Ref: "file_1", Name: "a.pdf", Kind: "file"}}},
 		{"card", msg("interactive", map[string]any{"header": map[string]any{"title": map[string]any{"content": "Alert"}}, "elements": []any{map[string]any{"tag": "div", "text": map[string]any{"content": "disk full"}}}}), "Alert\ndisk full", nil},
@@ -788,12 +805,20 @@ func TestP2PDiscoveryFiltersChatTypePaginatesBackfillsAndNamesPeer(t *testing.T)
 		map[string]any{"chat_id": "oc_busy", "name": "Busy Group", "chat_mode": "group"},
 	}})
 
+	// The 48 hours of backfill are searched a day at a time, newest first; every hit is in the newest day.
+	newestDay := [2]string{secs(testNow.Add(-24 * time.Hour)), secs(testNow)}
+	olderDay := [2]string{secs(testNow.Add(-48 * time.Hour)), secs(testNow.Add(-24 * time.Hour))}
 	var p2pTokens []string
 	f.handle("/open-apis/search/v2/message", func(w http.ResponseWriter, r *http.Request) {
 		var body map[string]string
 		_ = json.NewDecoder(r.Body).Decode(&body)
-		if r.Method != http.MethodPost || body["query"] != "" || body["start_time"] != secs(testNow.Add(-48*time.Hour)) || body["end_time"] != secs(testNow) {
+		window := [2]string{body["start_time"], body["end_time"]}
+		if r.Method != http.MethodPost || body["query"] != "" || window != newestDay && window != olderDay {
 			t.Errorf("search %s %v", r.Method, body)
+		}
+		if window == olderDay {
+			writeData(w, map[string]any{"items": []string{}})
+			return
 		}
 		if body["chat_type"] == searchChatTypeP2P {
 			tok := r.URL.Query().Get("page_token")
@@ -1256,7 +1281,7 @@ func TestModeIMLargeTopicBacklogAdvancesCursorAndNeverStarvesOtherChatsOrSteps(t
 			writeData(w, map[string]any{"items": bigReplies[cid]})
 		case cid == "oc_after":
 			writeData(w, map[string]any{"items": []any{
-				textMsg("om_after_1", "oc_after", "ou_other", "doc: https://my.feishu.cn/file/boxAfter1", afterAt),
+				textMsg("om_after_1", "oc_after", "ou_other", "doc: https://my.feishu.cn/file/boxAfter10000000", afterAt),
 			}})
 		case cid == "oc_p2p_new":
 			writeData(w, map[string]any{"items": []any{
@@ -1278,9 +1303,9 @@ func TestModeIMLargeTopicBacklogAdvancesCursorAndNeverStarvesOtherChatsOrSteps(t
 		textMsg("om_p2p_1", "oc_p2p_new", "ou_friend", "hello dm", p2pAt),
 	}})
 	f.data("/open-apis/drive/v1/metas/batch_query", map[string]any{"metas": []any{
-		map[string]any{"doc_token": "boxAfter1", "doc_type": "file", "title": "notes.md", "latest_modify_time": secs(afterAt), "url": "https://my.feishu.cn/file/boxAfter1"},
+		map[string]any{"doc_token": "boxAfter10000000", "doc_type": "file", "title": "notes.md", "latest_modify_time": secs(afterAt), "url": "https://my.feishu.cn/file/boxAfter10000000"},
 	}})
-	f.handle("/open-apis/drive/v1/files/boxAfter1/download", func(w http.ResponseWriter, _ *http.Request) {
+	f.handle("/open-apis/drive/v1/files/boxAfter10000000/download", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte("linked doc body"))
 	})
 
@@ -1321,7 +1346,7 @@ func TestModeIMLargeTopicBacklogAdvancesCursorAndNeverStarvesOtherChatsOrSteps(t
 	if _, ok := byID1["om_p2p_1"]; !ok {
 		t.Errorf("run 1 starved readP2PDiscovery")
 	}
-	if len(res1.Docs) != 1 || res1.Docs[0].ObjToken != "boxAfter1" || res1.Docs[0].Body != "linked doc body" {
+	if len(res1.Docs) != 1 || res1.Docs[0].ObjToken != "boxAfter10000000" || res1.Docs[0].Body != "linked doc body" {
 		t.Fatalf("run 1 starved readLinkedDocs: docs = %+v", res1.Docs)
 	}
 
@@ -1390,7 +1415,7 @@ func TestModeIMReservedSlicesAndRoundRobinRotation(t *testing.T) {
 		case "oc_slow":
 			if q.Get("page_token") == "" {
 				writeData(w, map[string]any{
-					"items":      []any{textMsg("om_s1", "oc_slow", "ou_a", "slow p1 https://my.feishu.cn/file/boxSlow1", tSlow1)},
+					"items":      []any{textMsg("om_s1", "oc_slow", "ou_a", "slow p1 https://my.feishu.cn/file/boxSlow100000000", tSlow1)},
 					"has_more":   true,
 					"page_token": "p2",
 				})
@@ -1414,7 +1439,7 @@ func TestModeIMReservedSlicesAndRoundRobinRotation(t *testing.T) {
 	f.handle("/open-apis/drive/v1/metas/batch_query", func(w http.ResponseWriter, _ *http.Request) {
 		linkedMetaRan.Store(true)
 		writeData(w, map[string]any{"metas": []any{
-			map[string]any{"doc_token": "boxSlow1", "doc_type": "file", "title": "info.bin", "latest_modify_time": secs(tSlow1)},
+			map[string]any{"doc_token": "boxSlow100000000", "doc_type": "file", "title": "info.bin", "latest_modify_time": secs(tSlow1)},
 		}})
 	})
 
@@ -2069,5 +2094,101 @@ func TestResolveNamesWithFallbackCoversExternalGroupsP2PAndMessageInfo(t *testin
 	}
 	if len(got2.UserNames) != 0 {
 		t.Fatalf("unexpected names: %v", got2.UserNames)
+	}
+}
+
+// A group in restricted mode (it forbids copying and forwarding messages) answers its history with 231203 on every
+// call. The run passes it over as unreadable, without a retry: nothing of it counts and its cursor stays, while the
+// other chats, the minutes linked from them and the documents in Drive are all still read, and the run is complete.
+func TestIMRestrictedChatIsSkippedAndDocumentsStillSync(t *testing.T) {
+	clk := &fakeClock{t: testNow}
+	f := newFakeOpen(t, clk)
+	s := newTestSyncer(t, clk)
+	b := binding(f, "primary~a1", larksyncwire.TierFull)
+	f.data("/open-apis/im/v1/chats", map[string]any{"items": []any{
+		map[string]any{"chat_id": "oc_restricted", "name": "Restricted group", "chat_mode": "group"},
+		map[string]any{"chat_id": "oc_good", "name": "Good", "chat_mode": "group"},
+	}})
+	var restrictedHits atomic.Int32
+	f.handle("/open-apis/im/v1/messages", func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Query().Get("container_id") {
+		case "oc_restricted":
+			restrictedHits.Add(1)
+			writeCode(w, http.StatusBadRequest, codeChatUnreadable,
+				"The chat type is not supported, ext=Chat open Restricted Mode, don't allow copying or forwarding messages")
+		case "oc_good":
+			writeData(w, map[string]any{"items": []any{
+				textMsg("om_g1", "oc_good", "ou_peer", "notes: https://tenant.feishu.cn/minutes/obcnM10000000000.", testNow.Add(-time.Hour)),
+			}})
+		default:
+			t.Errorf("messages of %q", r.URL.Query().Get("container_id"))
+		}
+	})
+	emptySearch(f)
+	f.data("/open-apis/drive/v1/files", map[string]any{"files": []any{
+		map[string]any{"token": "obcnM20000000000", "name": "Standup", "type": "minutes", "url": "https://tenant.feishu.cn/minutes/obcnM20000000000", "modified_time": secs(testNow.Add(-time.Hour))},
+	}})
+	f.data("/open-apis/wiki/v2/spaces", map[string]any{"items": []any{}})
+	for _, tok := range []string{"obcnM10000000000", "obcnM20000000000"} {
+		f.data("/open-apis/minutes/v1/minutes/"+tok, map[string]any{"minute": map[string]any{"title": "Meeting " + tok, "create_time": msgTime(testNow.Add(-2 * time.Hour)), "url": "https://tenant.feishu.cn/minutes/" + tok}})
+		f.handle("/open-apis/minutes/v1/minutes/"+tok+"/transcript", func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte("Speaker 1: hello\n"))
+		})
+	}
+
+	old := msgTime(testNow.Add(-2 * time.Hour))
+	res, err := s.Run(t.Context(), b, staticToken("u-token"), map[string]string{"im:oc_restricted": old}, newMemIndex())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Partial {
+		t.Errorf("partial run, want complete")
+	}
+	if len(res.Messages) != 1 || res.Messages[0].ID != "om_g1" {
+		t.Fatalf("messages = %+v, want only oc_good's", res.Messages)
+	}
+	if _, moved := res.Cursors["im:oc_restricted"]; moved {
+		t.Errorf("the restricted chat's cursor moved: %v", res.Cursors)
+	}
+	if res.Cursors["im:oc_good"] == "" {
+		t.Errorf("oc_good's cursor did not move: %v", res.Cursors)
+	}
+	if got := restrictedHits.Load(); got != 1 {
+		t.Errorf("restricted chat asked %d times, want once (no retry)", got)
+	}
+	if len(res.Errors) != 1 {
+		t.Fatalf("errors = %+v, want only the restricted chat", res.Errors)
+	}
+	if e := res.Errors[0]; e.Resource != "im:oc_restricted" || e.Kind != larksyncwire.ErrKindUnreadable || e.Name != "Restricted group" ||
+		!strings.Contains(e.Detail, "Restricted Mode") {
+		t.Errorf("error = %+v, want oc_restricted unreadable with its name", e)
+	}
+	for _, tok := range []string{"obcnM10000000000", "obcnM20000000000"} {
+		if d, ok := docByKey(res.Docs, larksyncwire.KeyMinute+tok); !ok || d.Body == "" {
+			t.Errorf("minute %s = %+v (found %v), want read despite the restricted chat", tok, d, ok)
+		}
+	}
+}
+
+// A search hit in a restricted group cannot be fetched (231203): the message is skipped like a deleted one, and the
+// search resource does not fail.
+func TestSearchHitInRestrictedChatIsSkipped(t *testing.T) {
+	clk := &fakeClock{t: testNow}
+	f := newFakeOpen(t, clk)
+	s := newTestSyncer(t, clk)
+	b := binding(f, "primary~a1", larksyncwire.TierFull)
+	f.data("/open-apis/im/v1/chats", map[string]any{"items": []any{}})
+	f.data("/open-apis/search/v2/message", map[string]any{"items": []any{"om_hidden"}})
+	f.handle("/open-apis/im/v1/messages/om_hidden", func(w http.ResponseWriter, _ *http.Request) {
+		writeCode(w, http.StatusBadRequest, codeChatUnreadable, "The chat type is not supported")
+	})
+	emptyDocs(f)
+
+	res, err := s.Run(t.Context(), b, staticToken("u-token"), nil, newMemIndex())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Messages) != 0 || len(res.Errors) != 0 {
+		t.Fatalf("messages %+v errors %+v, want the hit skipped without an error", res.Messages, res.Errors)
 	}
 }

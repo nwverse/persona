@@ -25,13 +25,18 @@ const (
 	SelfCheckRecAutoReviewBlocked  SelfCheckRecCode = "auto_review_permission_blocked"
 	SelfCheckRecKeepManualBoundary SelfCheckRecCode = "keep_manual_boundary"
 	SelfCheckRecHealthyDay         SelfCheckRecCode = "healthy_day"
+	SelfCheckRecInstructionBloat   SelfCheckRecCode = "instruction_bloat"
+	SelfCheckRecAutopullInactive   SelfCheckRecCode = "autopull_inactive"
+	SelfCheckRecAutopullQuotaLimit SelfCheckRecCode = "autopull_quota_limit"
 )
 
 // Valid reports whether c is a supported self-check recommendation code.
 func (c SelfCheckRecCode) Valid() bool {
 	switch c {
 	case SelfCheckRecStandingAuthBot, SelfCheckRecModelFallback, SelfCheckRecCardLedgerBugs,
-		SelfCheckRecStalledBacklog, SelfCheckRecAutoReviewBlocked, SelfCheckRecKeepManualBoundary, SelfCheckRecHealthyDay:
+		SelfCheckRecStalledBacklog, SelfCheckRecAutoReviewBlocked, SelfCheckRecKeepManualBoundary,
+		SelfCheckRecHealthyDay, SelfCheckRecInstructionBloat,
+		SelfCheckRecAutopullInactive, SelfCheckRecAutopullQuotaLimit:
 		return true
 	default:
 		return false
@@ -122,6 +127,7 @@ type SelfCheckStalledSummary struct {
 	NeedsUser     int                    `json:"needs_user"`
 	PendingReview int                    `json:"pending_review"`
 	Unattended    int                    `json:"unattended"`
+	Unassigned    int                    `json:"unassigned,omitempty"`
 	Samples       []SelfCheckStalledTask `json:"samples"`
 }
 
@@ -171,6 +177,27 @@ type SelfCheckDayNightSplit struct {
 	NightTokenRatio float64 `json:"night_token_ratio"`
 }
 
+// SelfCheckEfficiency summarizes read-only 24h and 7d output and token efficiency derived from existing todos,
+// terminal auto-review outcomes, and usage totals. AutoReviewEffectivePassRate7d and AutoReviewCoverage7d count valid
+// terminal auto-reviews (clean or blocking), including same-model fallback reviews (surfaced separately via
+// same_model_warning). It never affects SelfCheckReport.Actionable().
+type SelfCheckEfficiency struct {
+	Unknown                       bool     `json:"unknown,omitempty"`
+	TodosCompleted24h             int      `json:"todos_completed_24h"`
+	TodosCompleted7d              int      `json:"todos_completed_7d"`
+	PRDeliverables24h             int      `json:"pr_deliverables_24h"`
+	PRDeliverables7d              int      `json:"pr_deliverables_7d"`
+	UniquePRDeliverables24h       int      `json:"unique_pr_deliverables_24h"`
+	UniquePRDeliverables7d        int      `json:"unique_pr_deliverables_7d"`
+	AutoReviewClean7d             int      `json:"auto_review_clean_7d"`
+	AutoReviewBlocking7d          int      `json:"auto_review_blocking_7d"`
+	AutoReviewFailed7d            int      `json:"auto_review_failed_7d"`
+	AutoReviewCleanRate7d         float64  `json:"auto_review_clean_rate_7d"`
+	AutoReviewEffectivePassRate7d *float64 `json:"auto_review_effective_pass_rate_7d,omitempty"`
+	AutoReviewCoverage7d          *float64 `json:"auto_review_coverage_7d,omitempty"`
+	TokensPerCompletedTodo7d      int64    `json:"tokens_per_completed_todo_7d"`
+}
+
 // SelfCheckThroughput is the read-only, observational 24h/7d throughput dashboard attached to SelfCheckReport.
 // It never affects SelfCheckReport.Actionable().
 type SelfCheckThroughput struct {
@@ -195,6 +222,7 @@ type SelfCheckThroughput struct {
 	TotalTurns7d               int64                        `json:"total_turns_7d"`
 	InterventionsPer1kTurns24h float64                      `json:"interventions_per_1k_turns_24h"`
 	InterventionsPer1kTurns7d  float64                      `json:"interventions_per_1k_turns_7d"`
+	Efficiency                 *SelfCheckEfficiency         `json:"efficiency,omitempty"`
 }
 
 // SelfCheckAutopullOutcome identifies the latest idle-direction autopull sweep outcome or skip reason.
@@ -259,34 +287,131 @@ type SelfCheckAutopullDirection struct {
 	LastReplenishWakeAt     time.Time                `json:"last_replenish_wake_at,omitzero"`
 }
 
+// SelfCheckAutopullQuotaLimitDetail identifies the launcher, model, and optional reset time
+// when autopull is blocked by a quota limit. It never carries raw error text or credentials.
+type SelfCheckAutopullQuotaLimitDetail struct {
+	Launcher string    `json:"launcher,omitempty"`
+	Model    string    `json:"model,omitempty"`
+	ResetAt  time.Time `json:"reset_at,omitzero"`
+}
+
+// SelfCheckStallRecovery exposes counts and delivery times without card content.
+type SelfCheckStallRecovery struct {
+	EvaluatedAt      time.Time `json:"evaluated_at"`
+	Reason           string    `json:"reason"`
+	Guardrails       int       `json:"guardrails"`
+	TerminalCards    int       `json:"terminal_cards"`
+	LastWakeAt       time.Time `json:"last_wake_at,omitzero"`
+	LastEscalationAt time.Time `json:"last_escalation_at,omitzero"`
+}
+
+// SelfCheckIdleCapacity describes the most recent platform idle evaluation.
+type SelfCheckIdleCapacity struct {
+	EvaluatedAt  time.Time `json:"evaluated_at"`
+	Reason       string    `json:"reason"`
+	Candidates   int       `json:"candidates"`
+	Ready        int       `json:"ready"`
+	FreeMachines int       `json:"free_machines"`
+	LastWakeAt   time.Time `json:"last_wake_at,omitzero"`
+	LastTargets  int       `json:"last_targets"`
+}
+
 // SelfCheckAutopullStatus is the read-only, fail-open idle-direction autopull and
 // replenishment observability summary attached to SelfCheckReport.
 // It never affects SelfCheckReport.Actionable().
 type SelfCheckAutopullStatus struct {
-	Enabled             bool                         `json:"enabled"`
-	ReplenishEnabled    bool                         `json:"replenish_enabled"`
-	OrchestrationPolicy string                       `json:"orchestration_policy"`
-	SupervisionMode     string                       `json:"supervision_mode"`
-	Active              bool                         `json:"active"`
-	ReplenishActive     bool                         `json:"replenish_active"`
-	Unknown             bool                         `json:"unknown,omitempty"`
-	LastSweepAt         time.Time                    `json:"last_sweep_at,omitzero"`
-	LastSweepOutcome    SelfCheckAutopullOutcome     `json:"last_sweep_outcome,omitempty"`
-	Directions          []SelfCheckAutopullDirection `json:"directions"`
+	StallRecovery       *SelfCheckStallRecovery            `json:"stall_recovery,omitempty"`
+	IdleCapacity        *SelfCheckIdleCapacity             `json:"idle_capacity,omitempty"`
+	Enabled             bool                               `json:"enabled"`
+	ReplenishEnabled    bool                               `json:"replenish_enabled"`
+	OrchestrationPolicy string                             `json:"orchestration_policy"`
+	SupervisionMode     string                             `json:"supervision_mode"`
+	Active              bool                               `json:"active"`
+	ReplenishActive     bool                               `json:"replenish_active"`
+	Unknown             bool                               `json:"unknown,omitempty"`
+	LastSweepAt         time.Time                          `json:"last_sweep_at,omitzero"`
+	LastSweepOutcome    SelfCheckAutopullOutcome           `json:"last_sweep_outcome,omitempty"`
+	QuotaLimitDetail    *SelfCheckAutopullQuotaLimitDetail `json:"quota_limit_detail,omitempty"`
+	Directions          []SelfCheckAutopullDirection       `json:"directions"`
+}
+
+// SelfCheckBloatSeverity classifies one audited notes or instruction file against its byte thresholds.
+type SelfCheckBloatSeverity string
+
+const (
+	SelfCheckBloatOK       SelfCheckBloatSeverity = "ok"
+	SelfCheckBloatWarn     SelfCheckBloatSeverity = "warn"
+	SelfCheckBloatCritical SelfCheckBloatSeverity = "critical"
+)
+
+// Valid reports whether s is a supported instruction-bloat severity.
+func (s SelfCheckBloatSeverity) Valid() bool {
+	switch s {
+	case SelfCheckBloatOK, SelfCheckBloatWarn, SelfCheckBloatCritical:
+		return true
+	default:
+		return false
+	}
+}
+
+// SelfCheckBloatKind identifies the instruction or notes surface audited for bloat.
+type SelfCheckBloatKind string
+
+const (
+	SelfCheckBloatAssistantNotes        SelfCheckBloatKind = "assistant_notes"
+	SelfCheckBloatDirectionNotes        SelfCheckBloatKind = "direction_notes"
+	SelfCheckBloatRepoInstruction       SelfCheckBloatKind = "repo_instruction"
+	SelfCheckBloatExtensionInstructions SelfCheckBloatKind = "extension_instructions"
+)
+
+// Valid reports whether k is a supported instruction-bloat kind.
+func (k SelfCheckBloatKind) Valid() bool {
+	switch k {
+	case SelfCheckBloatAssistantNotes, SelfCheckBloatDirectionNotes, SelfCheckBloatRepoInstruction,
+		SelfCheckBloatExtensionInstructions:
+		return true
+	default:
+		return false
+	}
+}
+
+// SelfCheckBloatItem reports size-only metrics (never content) for one notes or instruction file surface.
+type SelfCheckBloatItem struct {
+	Kind          SelfCheckBloatKind     `json:"kind"`
+	Target        string                 `json:"target"`
+	Bytes         int64                  `json:"bytes"`
+	Lines         int                    `json:"lines"`
+	WarnBytes     int64                  `json:"warn_bytes"`
+	CriticalBytes int64                  `json:"critical_bytes"`
+	Severity      SelfCheckBloatSeverity `json:"severity"`
+}
+
+// SelfCheckInstructionBloat is the read-only, fail-open size audit of assistant notes, active direction notes,
+// and bound repository root instruction files (AGENTS.md / CLAUDE.md). It never exposes file contents and
+// never affects SelfCheckReport.Actionable().
+type SelfCheckInstructionBloat struct {
+	Unknown          bool                 `json:"unknown,omitempty"`
+	WarnCount        int                  `json:"warn_count"`
+	CriticalCount    int                  `json:"critical_count"`
+	RepoFilesChecked int                  `json:"repo_files_checked"`
+	RepoFilesSkipped int                  `json:"repo_files_skipped,omitempty"`
+	Items            []SelfCheckBloatItem `json:"items"`
 }
 
 // SelfCheckReport is the structured daily self-check payload and its localized summary lines.
 type SelfCheckReport struct {
-	WindowHours     int                       `json:"window_hours"`
-	Since           time.Time                 `json:"since"`
-	Until           time.Time                 `json:"until"`
-	Language        string                    `json:"language"`
-	Interventions   SelfCheckInterventions    `json:"interventions"`
-	Hotspots        SelfCheckHotspots         `json:"hotspots"`
-	Recommendations []SelfCheckRecommendation `json:"recommendations"`
-	Lines           []string                  `json:"lines"`
-	Throughput      *SelfCheckThroughput      `json:"throughput,omitempty"`
-	AutopullStatus  *SelfCheckAutopullStatus  `json:"autopull_status,omitempty"`
+	RuleAudit        *RuleAuditSummary          `json:"rule_audit,omitempty"`
+	WindowHours      int                        `json:"window_hours"`
+	Since            time.Time                  `json:"since"`
+	Until            time.Time                  `json:"until"`
+	Language         string                     `json:"language"`
+	Interventions    SelfCheckInterventions     `json:"interventions"`
+	Hotspots         SelfCheckHotspots          `json:"hotspots"`
+	Recommendations  []SelfCheckRecommendation  `json:"recommendations"`
+	Lines            []string                   `json:"lines"`
+	Throughput       *SelfCheckThroughput       `json:"throughput,omitempty"`
+	AutopullStatus   *SelfCheckAutopullStatus   `json:"autopull_status,omitempty"`
+	InstructionBloat *SelfCheckInstructionBloat `json:"instruction_bloat,omitempty"`
 }
 
 // Actionable reports whether the self-check observed interventions, failing background purposes, stalled tasks,
@@ -304,4 +429,21 @@ func (r SelfCheckReport) Actionable() bool {
 		}
 	}
 	return false
+}
+
+// RuleAuditSummary counts unique sampled replies and their distinct rule violations in one window.
+type RuleAuditSummary struct {
+	Uncertain   int                `json:"uncertain,omitempty"`
+	Sampled     int                `json:"sampled,omitempty"`
+	Compliant   int                `json:"compliant,omitempty"`
+	Violations  int                `json:"violations,omitempty"`
+	TopRepeated []RuleAuditExample `json:"top_repeated,omitempty"`
+	Examples    []RuleAuditExample `json:"examples,omitempty"`
+}
+
+// RuleAuditExample is the latest short explanation for one rule in the window.
+type RuleAuditExample struct {
+	RuleID  LedgerEntryID `json:"rule_id,omitempty"`
+	Count   int           `json:"count,omitempty"`
+	Summary string        `json:"summary,omitempty"`
 }

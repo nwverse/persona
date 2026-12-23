@@ -15,6 +15,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/hub/pushburst"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -187,7 +188,7 @@ func TestWSNotifyInteractionAndAssistant(t *testing.T) {
 	c := &client{device: "test-device", out: make(chan []byte, 4)}
 	h := newTestHub(t)
 	h.clients, h.push = map[*client]struct{}{c: {}}, newPusher(t.TempDir(), nil, t.Logf)
-	connectAssistant(t, h) // notify_user is its tool; the push is the hub's (notify.request)
+	connectAssistant(t, h, &settingsStore{vals: map[string][]byte{"assistant.tasks": []byte(`[{"id":"rt_test","title":"Daily","prompt":"Report","repeat":"interval","every_minutes":15,"enabled":true,"run_machine_id":"test-machine","run_session_id":"test-session"}]`)}}) // notify_user is its tool; the push is the hub's (notify.request)
 	h.onClientMessage(context.Background(), c, []byte(`{"type":"client_hello","features":["ws_notify"]}`))
 	<-c.out
 	ix := proto.Interaction{
@@ -201,7 +202,7 @@ func TestWSNotifyInteractionAndAssistant(t *testing.T) {
 			requireThat(t, got["kind"] == "interaction" && got["interaction_id"] == ix.ID && got["body"] == ix.Summary, "interaction notification: %v", got)
 		}
 	}
-	// Explicit assistant notifications qualifying under the default decision-rights gate (P0) reach every opted-in device, as they do via APNs.
+	// Explicit assistant notifications from an owner-subscribed task qualify under the decision-rights gate and reach every opted-in device.
 	requireNoError(t, h.push.setPrefs(c.device, NotifyPrefs{Input: false, Done: DoneOff}))
 	m := &Machine{cfg: MachineConfig{ID: "test-machine"}}
 	if r := h.callAssistantTool(context.Background(), m, "test-session", "notify_user", json.RawMessage(`{"title":"提醒","body":"任务有新进展","push_level":"P0"}`)); r.IsError {
@@ -224,7 +225,7 @@ func slowNotifySocket(t *testing.T) (phone, hub *websocket.Conn) {
 		accepted <- conn
 	}))
 	t.Cleanup(srv.Close)
-	phone, _, err := websocket.Dial(t.Context(), "ws"+strings.TrimPrefix(srv.URL, "http"), nil)
+	phone, _, err := websocket.Dial(t.Context(), "ws"+strings.TrimPrefix(srv.URL, "http"), &websocket.DialOptions{HTTPHeader: http.Header{"X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}}})
 	requireNoError(t, err)
 	t.Cleanup(func() { _ = phone.CloseNow() })
 	return phone, <-accepted
@@ -280,6 +281,7 @@ func TestWSNotifyMuteWhileDesktop(t *testing.T) {
 	mac := &client{device: "mac-device", desktop: true, out: make(chan []byte, 8)}
 	h := &Hub{clients: map[*client]struct{}{phone: {}}, push: newPusher(t.TempDir(), nil, t.Logf)}
 	disablePushGradingForTest(t, h.push)
+	setGradingClock(h, time.Now()) // the burst caps' clock, moved past their window below
 	h.onClientMessage(context.Background(), phone, []byte(`{"type":"client_hello","features":["ws_notify"]}`))
 	<-phone.out // client_hello_ack
 	requireNoError(t, h.push.setPrefs(phone.device, NotifyPrefs{Input: true, Done: DoneAlways, MuteWhileDesktop: true}))
@@ -302,9 +304,7 @@ func TestWSNotifyMuteWhileDesktop(t *testing.T) {
 	requireEqual(t, got(), "interaction", "no desktop, interaction")
 
 	// A desktop app connected: Needs you and Done stay on the desktop.
-	h.mu.Lock()
-	h.clients[mac] = struct{}{}
-	h.mu.Unlock()
+	addTestClient(h, mac)
 	h.notifyInteraction(assistantwire.AssistantID, ix, "box", false)
 	requireEqual(t, got(), "", "notification while the desktop is online")
 	h.notifyDone(assistantwire.AssistantID, "done", "m", "box", "s", "任务完成", "", pushWants{Kind: "done", Took: time.Hour, Long: time.Minute})
@@ -317,16 +317,13 @@ func TestWSNotifyMuteWhileDesktop(t *testing.T) {
 	requireEqual(t, got(), "assistant", "explicit notification while muted")
 
 	// The desktop goes: alerts come back.
-	h.mu.Lock()
-	delete(h.clients, mac)
-	h.mu.Unlock()
+	removeTestClient(h, mac)
 	h.notifyInteraction(assistantwire.AssistantID, ix, "box", false)
 	requireEqual(t, got(), "interaction", "desktop gone, interaction")
-	h.mu.Lock()
-	h.clients[mac] = struct{}{}
-	h.mu.Unlock()
+	addTestClient(h, mac)
 
 	// Without Mute phone the desktop being online changes nothing.
+	moveGradingClock(h, h.push.now().Add(pushburst.DefaultWindow)) // ix1 rang twice: a third would hit the per-card cap
 	requireNoError(t, h.push.setPrefs(phone.device, NotifyPrefs{Input: true, Done: DoneAlways}))
 	h.notifyInteraction(assistantwire.AssistantID, ix, "box", false)
 	requireEqual(t, got(), "interaction", "not muted, interaction")
@@ -357,7 +354,7 @@ func (h *Hub) notifyReply(owner, machineID, machine, sessionID, title, text stri
 }
 
 func (h *Hub) notifyReplyKeyed(owner, machineID, machine, sessionID, title, text, key string) string {
-	return h.notifyReplyFor(owner, "", machineID, machine, sessionID, title, text, key)
+	return h.notifyReplyFor(owner, "", machineID, machine, sessionID, title, text, key).held
 }
 
 func (h *Hub) notifyDecide(owner, machineID, machine, sessionID, title, text string, todo assistantwire.NotifyTodo) {
@@ -365,7 +362,7 @@ func (h *Hub) notifyDecide(owner, machineID, machine, sessionID, title, text str
 }
 
 func (h *Hub) notifyDecideKeyed(owner, machineID, machine, sessionID, title, text string, todo assistantwire.NotifyTodo, relatedKey string) string {
-	return h.notifyDecideFor(owner, "", machineID, machine, sessionID, title, text, todo, relatedKey)
+	return h.notifyDecideFor(owner, "", machineID, machine, sessionID, title, text, todo, relatedKey).held
 }
 
 func (h *Hub) notifyInteraction(owner string, ix proto.Interaction, machine string, linkCovered bool) {

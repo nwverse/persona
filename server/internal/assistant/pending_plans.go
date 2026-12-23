@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 )
@@ -31,6 +33,15 @@ func (s *Service) automaticReleasePlans(ctx context.Context, conversation string
 	return plans, nil
 }
 
+// Leader dispatches are internal attempts, never owner confirmation cards.
+// Use the persisted reference even after the original session has disappeared.
+func (p *TaskPlan) directWorkerPlan() bool {
+	_, _, leader := parseLeaderRef(p.Conversation)
+	return slices.ContainsFunc(p.Tasks, func(t PlanTask) bool {
+		return cardpolicy.DirectWorker(leader, t.Parent, t.ReuseTodo, t.Continues, t.TodoID)
+	})
+}
+
 // openTaskPlans uses only this manager's store; managers have independent databases.
 func (s *Service) openTaskPlans(ctx context.Context) ([]*TaskPlan, error) {
 	if st := s.store(); st != nil {
@@ -38,13 +49,21 @@ func (s *Service) openTaskPlans(ctx context.Context) ([]*TaskPlan, error) {
 		if !ok {
 			return nil, errors.New("pending plans: store does not support open-plan reads")
 		}
-		rows, err := reader.OpenTaskPlans(ctx)
+		read := reader.OpenTaskPlans
+		if pending, ok := st.(interface {
+			PendingTaskPlans(context.Context) ([]db.TaskPlanRow, error)
+		}); ok {
+			read = pending.PendingTaskPlans
+		}
+		rows, err := read(ctx)
 		if err != nil {
 			return nil, err
 		}
 		out := make([]*TaskPlan, 0, len(rows))
 		for _, row := range rows {
-			out = append(out, planFromRow(row))
+			if p := planFromRow(row); !p.directWorkerPlan() {
+				out = append(out, p)
+			}
 		}
 		return out, nil
 	}
@@ -52,7 +71,7 @@ func (s *Service) openTaskPlans(ctx context.Context) ([]*TaskPlan, error) {
 	defer s.tasks.mu.Unlock()
 	var out []*TaskPlan
 	for _, p := range s.tasks.plans {
-		if p.State != planOpen {
+		if (p.State != planOpen && !hasDeferredPermissions(p)) || p.directWorkerPlan() {
 			continue
 		}
 		cp := *p
@@ -85,8 +104,8 @@ func (s *Service) feedMainPendingPlans(ctx context.Context, tail bool, ids []str
 	}
 	plans := make([]*TaskPlan, 0, len(rows))
 	for _, row := range rows {
-		if row.State == planOpen {
-			plans = append(plans, planFromRow(row))
+		if p := planFromRow(row); (row.State == planOpen || hasDeferredPermissions(p)) && !p.directWorkerPlan() {
+			plans = append(plans, p)
 		}
 	}
 	return s.filterMainPendingPlans(ctx, plans)
@@ -142,9 +161,15 @@ func (s *Service) planWithSpace(ctx context.Context, p *TaskPlan) *TaskPlan {
 	}
 	cp := *p
 	copied := false
+	irreversible := p.State == planOpen && planOwnerStep(p.Tasks) == ownerStepIrreversible
 	s.todos.mu.RLock()
 	for i, task := range p.Tasks {
 		changed := false
+		if irreversible && task.Schedule != "" {
+			// Pending cards read Schedule as an offer to grant future runs. Keep the stored attribution.
+			task.Schedule, task.ScheduleTitle = "", ""
+			changed = true
+		}
 		if task.Placement != nil {
 			norm := task.Placement.normalizedForView()
 			if norm.Status != task.Placement.Status || norm.Choice != task.Placement.Choice || norm.Target != task.Placement.Target {
@@ -185,71 +210,42 @@ func (s *Service) planWithSpace(ctx context.Context, p *TaskPlan) *TaskPlan {
 // planStartPresentation keeps Start These Directly tied to a rule Start can actually remember. The start authorization
 // itself stays in taskPlanFrom/startPlan: this read-time projection only explains their outcome to the clients.
 func (s *Service) planStartPresentation(ctx context.Context, p *TaskPlan) *assistantwire.PlanStartView {
-	if p == nil || p.State != planOpen {
+	if p == nil || p.State != planOpen || p.directWorkerPlan() {
 		return nil
 	}
 	overlaps := s.planOverlaps(ctx, p)
-	confirmedOverlap := make(map[int]bool, len(overlaps))
-	for _, ov := range overlaps {
-		if ov.Certainty == assistantwire.PlanOverlapCertaintyConfirmed {
-			confirmedOverlap[ov.TaskIndex] = true
-		}
-	}
 	orchestrates := s.planSupervisorOrchestrates(ctx, "", p.Conversation, p.Tasks)
-	outbound := s.trackPolicy(ctx, p.Space).ConfirmOutbound || slices.ContainsFunc(p.Tasks, func(task PlanTask) bool {
-		return !task.Skipped && len(task.MemoryTopic) > 0
-	})
-	legacy := false
-	hasRequestGate := false
-	hasContinuation := false
-	var activeTasks []PlanTask
-	for _, task := range p.Tasks {
-		if task.Skipped {
-			continue
-		}
-		activeTasks = append(activeTasks, task)
-		if task.ConfirmOutbound == nil {
-			legacy = true
-		} else if *task.ConfirmOutbound {
-			outbound = true
-		}
-		if task.RequestGate != "" {
-			hasRequestGate = true
-		}
-		if task.continuationNeedsOwner(orchestrates) {
-			hasContinuation = true
-		}
-	}
-	reason := assistantwire.PlanStartReasonStartAuthorization
-	switch {
-	case outbound:
-		reason = assistantwire.PlanStartReasonOutboundConfirmation
-	case planOwnerStep(activeTasks) != "":
-		reason = assistantwire.PlanStartReasonOwnerStep
-	case hasRequestGate:
-		reason = assistantwire.PlanStartReasonRequestGate
-	case hasContinuation:
-		reason = assistantwire.PlanStartReasonContinuation
-	case legacy:
-		// An old plan without the decision cannot be classified without calling the tagging model on every read. Keep its
-		// previous client behavior rather than claiming a known gate or a useful trust offer.
-		if len(overlaps) == 0 {
-			return nil
-		}
-		return &assistantwire.PlanStartView{
-			Reason:   assistantwire.PlanStartReasonStartAuthorization,
-			Overlaps: overlaps,
-		}
-	}
-	start := &assistantwire.PlanStartView{Reason: reason, Overlaps: overlaps}
-	if reason != assistantwire.PlanStartReasonStartAuthorization {
-		return start
-	}
-	covered := s.trustCover(ctx)
+	tasks := make([]cardpolicy.PlanStartTask, len(p.Tasks))
 	for i, task := range p.Tasks {
-		if !task.Skipped && !confirmedOverlap[i] && !task.Readonly && !trustedTask(covered, task) {
-			start.Remember = append(start.Remember, i)
-		}
+		tasks[i] = cardpolicy.NewPlanStartTask(task.Skipped, task.Readonly, task.ConfirmOutbound, task.MemoryTopic,
+			task.OwnerStep, task.RequestGate, task.continuationNeedsOwner(orchestrates))
+	}
+	start := cardpolicy.PlanStartView(tasks, overlaps, s.trackPolicy(ctx, p.Space).ConfirmOutbound)
+	if start != nil && len(start.Remember) != 0 {
+		covered := s.trustCover(ctx)
+		start.Remember = slices.DeleteFunc(start.Remember, func(i int) bool { return trustedTask(covered, p.Tasks[i]) })
 	}
 	return start
+}
+
+func (s *Service) retireOpenPlans(ctx context.Context, rotation string) {
+	st, ok := s.store().(interface {
+		RetireOpenPlans(context.Context, string, time.Time) ([]db.TaskPlanRow, error)
+	})
+	if !ok {
+		return
+	}
+	rows, err := st.RetireOpenPlans(ctx, rotation, time.Now().UTC())
+	if err != nil {
+		s.logf("idle plan retirement unavailable")
+		return
+	}
+	if len(rows) > 0 {
+		s.snapshotStale()
+	}
+	for _, row := range rows {
+		s.logf("event=%s reason=%s plan=%s", taskPlanWithdrawnEvent, db.PlanRetirementReason(rotation), row.ID)
+		s.planPushOver(row.ID)
+		s.publishTaskPlan(ctx, planFromRow(row))
+	}
 }

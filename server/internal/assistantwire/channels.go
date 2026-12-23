@@ -35,6 +35,8 @@ const (
 	// An assistant that does not know it answers "unknown method", so an older one never treats the payload
 	// as one of the owner's messages.
 	MethodFeishuHandoff = "feishu.handoff"
+	// MethodFeishuMenu: FeishuMenu → {}: the owner pressed an entry of the bot's menu (its event key).
+	MethodFeishuMenu = "feishu.menu"
 
 	// EventInteractionAnnounced: InteractionAnnounced, one way: a new card (not a quiet task's).
 	EventInteractionAnnounced = "interaction.announced"
@@ -60,8 +62,9 @@ const (
 	// EventSessionItems / EventSessionDelta until DeviceSessionUnfollow, or until the assistant disconnects.
 	DeviceSessionFollow   = "session.follow"
 	DeviceSessionUnfollow = "session.unfollow"
-	// DeviceSessionSendOnce: the node's session.send params (with client_msg_id) → {}: sent under the apps' once-only
-	// guard — a message id already delivered is not sent again, one whose send was cut off is refused.
+	// DeviceSessionSendOnce: the node's session.send params (with client_msg_id) → its node's answer, or
+	// {"sent_before":true}: sent under the apps' once-only guard — a message id already delivered is not sent again,
+	// one whose send was cut off is refused.
 	DeviceSessionSendOnce = "session.send_once"
 	// DeviceChannelStart is a node-scoped once-only guard for a plugin channel's
 	// first turn. An empty request opens a replay window before the manager pins it.
@@ -79,12 +82,18 @@ const (
 	// The manager and node both use this distinct method, so an older peer cannot
 	// silently ignore the guard. The hub claims the client_msg_id before forwarding.
 	DeviceAssistantAnswerAgain = "assistant.answer_again"
+	// DeviceAssistantResumeTurn is the manager-only, fence-checked cold resume of an owner turn.
+	DeviceAssistantResumeTurn = "assistant.turn_resume"
+	// DeviceAssistantResumeCheck is the node's pre-write fence check back to the manager.
+	DeviceAssistantResumeCheck = "assistant.turn_resume_check"
 	CodeAnswerAgainChanged     = "assistant_answer_again_changed"
 
 	// AppFeishu is the Feishu bot's transport (the open platform, as the paired owner's bot).
 	AppFeishu = "feishu"
 	// FeishuStatusGet: {} → FeishuStatus.
 	FeishuStatusGet = "feishu.status"
+	// FeishuGroupKBScopeGet: {chat_id} → FeishuGroupKBScope: the chat's current read-only KB allowlist (fail-closed when off or empty).
+	FeishuGroupKBScopeGet = "feishu.group_kb_scope"
 	// FeishuPost: {reply_to?, card, fallback?, uuid?, no_detour?} → {message_id}: a card (JSON 2.0) as a reply, else
 	// into the owner's chat; one Feishu refuses goes again as rich text (fallback, Markdown). uuid is the caller's key
 	// for a send that may be made again (a retried morning brief): the same key lands once, and a reply under it is
@@ -214,6 +223,17 @@ type ChannelReceive struct {
 	Action string `json:"action,omitempty"`
 }
 
+type ChannelChatID string
+
+// ChannelAnchor identifies a delivered plugin-channel request in a conversation.
+type ChannelAnchor struct {
+	Contribution string         `json:"contribution"`
+	ReplyTo      string         `json:"reply_to"`
+	ChatID       ChannelChatID  `json:"chat_id,omitempty"`
+	TopicID      ChannelTopicID `json:"topic_id,omitempty"`
+	Sequence     int64          `json:"sequence"`
+}
+
 type ChannelStartID string
 
 type ChannelStartRequest struct {
@@ -247,6 +267,7 @@ type ChannelStartPayload struct {
 	Origin                  string                   `json:"origin,omitempty"`
 	OriginKnown             bool                     `json:"origin_known,omitempty"`
 	IsMain                  bool                     `json:"is_main,omitempty"`
+	IsLeader                bool                     `json:"is_leader,omitempty"`
 	MainCompactWindow       int                      `json:"main_compact_window,omitempty"`
 	FollowsSetting          bool                     `json:"follows_setting,omitempty"`
 	Public                  bool                     `json:"public,omitempty"`
@@ -292,7 +313,8 @@ type FeishuMessage struct {
 	Action string          `json:"action,omitempty"`
 	// From says where the hub took the message from when it is not the owner's private chat or a topic of a group the
 	// owner opted in: FeishuFromElsewhere is the owner's "@bot /ai …" in a group that is not opted in (#6146), the only
-	// thing the hub lets through from one; FeishuFromRead is the owner's "@bot /read …" from any group (#11803). "" for
+	// thing the hub lets through from one; FeishuFromRead is the owner's "@bot /read …" from any group (#11803);
+	// FeishuFromGroupMention is the owner's top-level "@bot …" (empty thread_id) in an opted-in ordinary group. "" for
 	// the usual two.
 	From string `json:"from,omitempty"`
 }
@@ -374,6 +396,11 @@ const FeishuFromElsewhere = "elsewhere"
 // (modules/lark/read.go). The hub lets it through only with the read_group switch on.
 const FeishuFromRead = "read"
 
+// FeishuFromGroupMention is FeishuMessage.From of the owner's top-level "@bot …" (empty thread_id) in an opted-in
+// ordinary group (extmgr/bots_topics.go). The hub verified a structured mention of the bot and opted-in group
+// membership; the assistant anchors the reply under the message with in_thread so Feishu creates a thread for follow-ups.
+const FeishuFromGroupMention = "group_mention"
+
 // FeishuAction is feishu.card_action's params: card.action.trigger's event as Feishu sent it (the owner's press), and
 // the owner's action for the card it presses (InteractionsResolve).
 type FeishuAction struct {
@@ -382,6 +409,16 @@ type FeishuAction struct {
 	// VerifiedOwnerButton is set by the bot manager for an individual accept action after it checks
 	// the official connection, paired owner and allowed chat. The callback event cannot supply it.
 	VerifiedOwnerButton bool `json:"verified_owner_button,omitempty"`
+}
+
+// FeishuEventID is a Lark open-platform event id (header.event_id), shared across redeliveries of the same event.
+type FeishuEventID string
+
+// FeishuMenu is MethodFeishuMenu's params: the event key of the menu entry the owner pressed, and the event's id (the
+// same for a press Feishu delivers again, so it is answered once).
+type FeishuMenu struct {
+	Key     string        `json:"key"`
+	EventID FeishuEventID `json:"event_id,omitempty"`
 }
 
 // ClarificationProof is the bound question returned when a one-time proof is
@@ -489,6 +526,8 @@ type FeishuStatus struct {
 	// the owner's private chat and the group chats the owner opted in. A thread the assistant posts into is checked
 	// against it before the call, so nothing goes to a chat an agent made up.
 	Chats []string `json:"chats,omitempty"`
+	// OwnerChatID identifies the private chat in Chats so a group delivery can exclude it.
+	OwnerChatID FeishuChatID `json:"owner_chat_id,omitempty"`
 	// HomeChat is the home topic group (#6146): the opted-in group the owner marked with "/topics home", else the first
 	// one opted in; "" while none is. It is one of Chats. Where a request from a group that is not opted in opens its topic.
 	HomeChat string `json:"home_chat,omitempty"`

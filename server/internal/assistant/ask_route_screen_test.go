@@ -8,7 +8,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 )
@@ -98,13 +97,15 @@ func TestSupervisedCommandScreenStaysWithItsSupervisor(t *testing.T) {
 	answerOf(t, trustAnswer)
 }
 
-// allow picks a supervised dialog's Yes or No; a dialog that is the user's (a deletion Claude Code cannot rule out, a
-// folder's trust) is refused for ask_escalate, which rings the owner once.
+// A deletion dialog is the user's; it reaches the owner directly and the supervisor cannot allow it.
 func TestSupervisorScreenAllowAndTheUsersDialogs(t *testing.T) {
 	e := newRouteEnv(t, nil, false)
 	no := commandScreen("scr_no", "worker-1")
 	answered := e.raise(no)
 	e.noticeWith("conv1", "interaction_id="+no.ID)
+	if _, err := runJSON(t, e.s, "conv1", "ask_escalate", map[string]any{"todo_id": e.todo.ID, "reason": "Needs owner.", "recommend": "Deny."}); err == nil || !strings.Contains(err.Error(), "prior_decision") {
+		t.Fatalf("owner escalation without decision context: %v", err)
+	}
 	if _, err := runJSON(t, e.s, "conv1", "interaction_answer", map[string]any{"machine": "mac", "session_id": "worker-1",
 		"interaction_id": no.ID, "allow": false, "reason": "not inside the task's directory"}); err != nil {
 		t.Fatal(err)
@@ -116,107 +117,19 @@ func TestSupervisorScreenAllowAndTheUsersDialogs(t *testing.T) {
 	rm := commandScreen("scr_rm", "worker-2")
 	rm.Dialog.Warning, rm.Dialog.Risk = "Dangerous rm operation on possibly-empty variable", screen.RiskDelete
 	rmAnswered := e.raise(rm)
-	e.noticeWith("conv1", "interaction_id="+rm.ID)
+	waitFor(t, "the deletion dialog pushed directly to the owner", func() bool { return e.pushesOf(rm.ID) == 1 })
+	if shown := e.lastShown(rm.ID); shown.Delegating || shown.DecisionClass != proto.DecisionIrreversible || e.s.restoreRoute(t.Context(), rm) {
+		t.Fatalf("direct deletion dialog = %+v", shown)
+	}
 	if _, err := runJSON(t, e.s, "conv1", "interaction_answer", map[string]any{"machine": "mac", "session_id": "worker-2",
-		"interaction_id": rm.ID, "allow": true}); err == nil || !strings.Contains(err.Error(), "ask_escalate") {
+		"interaction_id": rm.ID, "allow": true}); err == nil || !strings.Contains(err.Error(), "only the user") {
 		t.Fatalf("the supervisor allowed a deletion: %v", err)
 	}
-	if e.pushesOf(rm.ID) != 0 {
-		t.Fatal("the user's dialog rang before its supervisor escalated it")
-	}
-	if _, err := runJSON(t, e.s, "conv1", "ask_escalate", map[string]any{"todo_id": e.todo.ID, "reason": "It may delete files."}); err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, "the escalated dialog pushed once", func() bool { return e.pushesOf(rm.ID) == 1 })
 	if err := e.s.resolve(rm.ID, proto.Resolution{Option: "2"}); err != nil {
 		t.Fatal(err)
 	}
 	answerOf(t, rmAnswered)
 	e.settle()
-}
-
-func TestExternalImportsScreenIsUserOnly(t *testing.T) {
-	ix := proto.Interaction{Kind: proto.IxScreen, Dialog: &screen.Dialog{
-		Question: "Allow external CLAUDE.md file imports?",
-		Options: []screen.Option{
-			{Key: "1", Label: " Yes, allow external imports "},
-			{Key: "2", Label: "No, continue without external imports"},
-		},
-	}}
-	if why := userScreen(ix); why != "authorizes the agent's access, which only the user grants" {
-		t.Fatalf("userScreen = %q", why)
-	}
-	if !routable(ix) || terminalQuestion(ix) {
-		t.Fatal("the supervisor must escalate the dialog to the user")
-	}
-}
-
-func TestSupervisedScreenAndUserScreen(t *testing.T) {
-	ix := commandScreen("id", "s")
-	if !supervisedScreen(ix) || !routable(ix) || userScreen(ix) != "" || terminalQuestion(ix) {
-		t.Fatal("a command approval is its supervisor's, not an ordinary terminal question")
-	}
-	for name, change := range map[string]func(*proto.Interaction){
-		"raw":     func(v *proto.Interaction) { v.Dialog = nil },
-		"secret":  func(v *proto.Interaction) { v.Secret = true },
-		"private": func(v *proto.Interaction) { v.Private = true },
-		"form":    func(v *proto.Interaction) { v.Fields = []proto.Field{{}} },
-		"no options": func(v *proto.Interaction) {
-			v.Dialog.Options = []screen.Option{{Key: "1", Label: "Other", Kind: screen.KindTypeSomething}}
-		},
-	} {
-		v, d := ix, *ix.Dialog
-		v.Dialog = &d
-		change(&v)
-		if routable(v) {
-			t.Errorf("%s dialog went to a supervisor", name)
-		}
-	}
-	for name, change := range map[string]func(*screen.Dialog){
-		"delete":  func(d *screen.Dialog) { d.Risk = screen.RiskDelete },
-		"trust":   func(d *screen.Dialog) { d.Options[0].Label = "Yes, I trust this folder" },
-		"outward": func(d *screen.Dialog) { d.Command = "gh pr comment 12 --body done" },
-	} {
-		v, d := ix, *ix.Dialog
-		d.Options = append([]screen.Option(nil), ix.Dialog.Options...)
-		v.Dialog = &d
-		change(&d)
-		if !routable(v) || userScreen(v) == "" {
-			t.Errorf("%s dialog: routable %v, user's %q", name, routable(v), userScreen(v))
-		}
-	}
-}
-
-// The Live Activity and Persona Link's summary leave out an agent whose every pending card its supervisor holds, though
-// its state says needs_you; one with a card of the user's beside it, an unsupervised dialog, or a question the
-// assistant is still deciding on stays counted.
-func TestSupervisorHeldAgentsAreNotTheUsers(t *testing.T) {
-	needs := func(id string) fleetInput {
-		return fleetInput{Machine: "Mac", Session: &proto.Session{MachineID: "mac", SessionID: id, Status: proto.StatusBlocked, State: proto.StateNeedsYou}}
-	}
-	card := func(id, session, kind string, delegating bool) proto.Interaction {
-		return proto.Interaction{ID: id, MachineID: "mac", SessionID: session, Kind: kind, Delegating: delegating}
-	}
-	agents := []fleetInput{needs("held"), needs("mixed"), needs("plain"), needs("deciding"), needs("terminal")}
-	ixs := []proto.Interaction{
-		card("a", "held", proto.IxScreen, true), card("b", "held", proto.IxPermission, true),
-		card("c", "mixed", proto.IxScreen, true), card("d", "mixed", proto.IxQuestion, false),
-		card("e", "plain", proto.IxScreen, false),
-		card("f", "deciding", proto.IxQuestion, true),
-	}
-	st := buildFleet(agents, ixs)
-	if st.NeedsYou != 4 {
-		t.Fatalf("Live Activity needs you = %d, want 4 (all but the supervisor-held agent)", st.NeedsYou)
-	}
-	att := linkAttention(i18n.Default, agents, ixs, map[string]bool{"d": true, "e": true})
-	if att.NeedsYou != 4 {
-		t.Fatalf("Persona Link needs you = %d, want 4", att.NeedsYou)
-	}
-	for _, it := range att.Items {
-		if it.SessionID == "held" {
-			t.Fatalf("the supervisor-held agent is listed: %+v", it)
-		}
-	}
 }
 
 // An out-of-order sequenced snapshot from a concurrent publish must not revert fleet.rep
@@ -285,5 +198,36 @@ func TestFleetTakeSnapshotIgnoresStaleSeq(t *testing.T) {
 	s.fleet.rep.mu.RUnlock()
 	if gotLink2.TodoID != "t2" {
 		t.Fatalf("unsequenced snapshot not applied: link=%+v", gotLink2)
+	}
+}
+
+func TestMissedCardsDeliverThreeBoundedRemindersWithoutPushingOwner(t *testing.T) {
+	for _, tc := range []struct {
+		name, to string
+		leaders  bool
+		ix       proto.Interaction
+	}{
+		{"screen", "conv1", false, commandScreen("ix_scr_missed", "worker-1")},
+		{"quiet_permission", "lead1", true, askPermission("ix_remind3", "worker-1")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newRouteEnv(t, nil, tc.leaders)
+			shorten(t, &askHoldFor, time.Second)
+			pushQuietFor(t, e.s, true)
+			rows := append([]proto.Session(nil), e.agents...)
+			rows[0].Status, rows[0].UpdatedAt = proto.StatusBlocked, time.Now().UTC()
+			e.sessions("mac", rows...)
+			done := e.raise(tc.ix)
+			e.noticeWith(tc.to, "interaction_id="+tc.ix.ID)
+			for step := 1; step <= 4; step++ {
+				e.s.askTick(time.Now().Add(time.Duration(2*step) * askHoldFor))
+				e.settle()
+			}
+			if len(workEventsOf(e.s, "ask_quiet_reminded")) != askRemindMax || len(e.f.noticesTo(tc.to)) != 1+askRemindMax || !e.lastShown(tc.ix.ID).Delegating || e.pushesOf(tc.ix.ID) != 0 {
+				t.Fatalf("reminded=%d notices=%d pushes=%d", len(workEventsOf(e.s, "ask_quiet_reminded")), len(e.f.noticesTo(tc.to)), e.pushesOf(tc.ix.ID))
+			}
+			mustDo(t, e.s.resolve(tc.ix.ID, proto.Resolution{Dismiss: true}))
+			answerOf(t, done)
+		})
 	}
 }

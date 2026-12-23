@@ -64,6 +64,26 @@ out of backups).
     seconds, thermal state and battery at start and end.
   - `app`, `page`, `thermal`, `power`, `battery`, `path`, `socket`, `request_error` (the first of each failing route and
     status in a minute).
+  - `selection_drag`: a text selection's handle was dragged (`DevSelectionProbe`), for a page that scrolls by itself while
+    a handle is held. A touch that starts on one of the system's shown selection handles is sampled about 30 times a
+    second until 1.5 s after the finger lifts, the newest 900 samples kept in a ring (`dropped` counts the rest), and
+    written as one line on the screen in front (`page`): `host` (the page's scroll view: `list`, `stack` or `none`),
+    `duration_ms` and `samples`, each the values `columns` names: `ms` since the touch, `touching`, the finger in the
+    window; the page's scroll view (the outermost one around the handle that scrolls up and down, never a text view
+    that does not scroll or a hidden one): `offset_y`, `content_height`, `view_height`, adjusted insets, its frame in the
+    window (`scroll`) and whether it is `tracking`, `dragging` or `decelerating`; the window's safe area; and the frames
+    (x, y, width, height in the window, or null when not shown) of the handle the finger took (the same one all through
+    the drag), the selection's other handle, the loupe and the tab bar. Only the touch that started the drag, in its
+    own window, moves or ends it; a drag whose window closes, whose touch the system resets, or that runs two minutes
+    is written then. Geometry only: no text of the page or the selection, no view's content, no class name. Every
+    build, while the switch is on.
+  - `hang` and `hang_end` (#28858): the main thread did not answer for a second or more (`DevHangRecorder`). Each `hang`
+    line is one sample of the main thread while it hangs (up to 8, every half second): `blocked_ms` so far, `sample`, the
+    screen (`page`) and `frames`, innermost first, each the binary's name, UUID and offset and the system's symbol where
+    it gives one (the app's own are stripped from a Release build: the binary, UUID and offset symbolicate them with the
+    build's dSYM). `hang_end` gives the whole hang's length. A watchdog kill's MetricKit report has one moment of the
+    main thread; several samples show what a loop goes through. Written at once, not batched: the system may kill the
+    app before the hang ends. Every build, while the switch is on; off, its thread does not exist.
 - **Errors** (`errors.jsonl`): the app's error reports (`ErrorReports`, uncaught exceptions with call stacks), kept here
   too while the switch is on; whether they also go to the hub's `error_reports` is unchanged.
 - **MetricKit** (`metrickit/`): daily `MXMetricPayload`s and `MXDiagnosticPayload`s (crashes, hangs, CPU and disk-write
@@ -77,8 +97,14 @@ Screens are named by the code: the tab (`assistant`, `agents`, `inbox`, `setting
 with `.devScreen(…)` (`chat`, `assistant-chat`, `screen`, `knowledge`).
 
 **Cost while on**: no timer in the background; in front one wakeup a minute rolls the summary. Counters live in memory
-behind a lock and lines are appended in batches on a utility queue (crash reports are written at once). While off, the
-hooks (`DevProbe`, `HubRedirects.finished`) are nil checks.
+behind a lock and lines are appended in batches on a utility queue (crash reports and hangs are written at once). The
+hang recorder's thread asks the main run loop for an answer every half second while the switch is on. While off, the
+hooks (`DevProbe`, `HubRedirects.finished`) are nil checks, the hang recorder has no thread and no window has the
+selection probe's recognizer. While on, that recognizer follows touches without taking them: every touch that starts
+walks its window's shown views once looking for a selection handle (the system's `UITextSelectionHandleView`s; hidden
+views and what is in them are passed over); a touch that is not on a handle fails the recognizer there, and one that is
+runs a 30-a-second display link until the drag's line is written, looking for the loupe at most five times a second
+until it shows. Windows are held weakly, so a window that closes is not kept.
 
 ## Connection tally (iOS)
 
@@ -164,7 +190,7 @@ first screen's budget. The recorder hooks `fetch`, `history`, `popstate`, `error
 the freeze watch itself and puts them back when the switch goes off; it imports nothing from the first screen's modules
 that they do not already export, so its route word list is a copy of `lib/error-reports.ts`'s (`dev-mode.test.ts` keeps
 them equal). A socket already open when the switch is turned on is counted from its next connection. The To-dos view's
-shadow (`web/src/features/todos/model/view-shadow.ts`, a chunk of its own) reads the triage through App's module: the
+shadow (`web/src/features/tasks/todo-view-shadow.ts`, a chunk of its own) reads the triage through App's module: the
 recorder can load before App, so importing `lib/todo-triage.ts` would move it out of App's chunk into one of its own.
 
 ## The desktop app (#9675)
@@ -235,8 +261,8 @@ Version** (`manifest.json`, `README.md`, always).
 ## Send to Agent
 
 The export page's first button. It builds the package and opens **Send To**, the targets of Forward To
-(`ForwardTargets`, the same rows `ForwardFixedRow` / `ForwardSessionRow`): Persona's main chat, the recent targets, each
-computer's live Agents, and search. Picking one opens that chat with the zip as a file card over its box, uploaded to the
+(`ForwardTargets`, the same rows `ForwardFixedRow` / `ForwardSessionRow`): Persona's main chat, then Persona's chats and the
+Agents in the order the app lists them elsewhere (#28723), and search. Picking one opens that chat with the zip as a file card over its box, uploaded to the
 computer the chat runs on as any picked file is (`ComposerAttachments.files`), and a note in the box ("Here are the Persona
 diagnostics from my device (since …). Please find out what is using the battery and what is failing.") unless the box
 already holds words. Nothing is sent until the owner sends it; the Agent reads the zip from that computer. Persona with no
@@ -267,19 +293,21 @@ not one of the API's words is `:id`. `DevModeTests` keeps the Swift list equal t
 
 `apple/Persona/DevMode/`: `DevMode` (the switch, lifecycle, device observers, the minute roll), `DevRecorder` (counting
 and lines), `DevConnections` (the connection tally: its opens and weeks), `DevStore` (files, limits), `DevMetrics`
-(MetricKit), `DevPackage` (the zip), `DevScrub`, `DevModeViews`
+(MetricKit), `DevHangRecorder` (hangs), `DevSelectionProbe` (a selection handle's drag), `DevPackage` (the zip),
+`DevScrub`, `DevModeViews`
 (About's group, Export Diagnostics), `DevSend` (Send To and the hand-off to a chat's box), `MeetingTapesPage` (Replay a
 Meeting Tape; the tapes are `MeetingTapeLibrary`, the player `MeetingReplay` in `apple/Persona/Recording/`). Shared code reports through `apple/Shared/DevProbe.swift`; requests through
 `HubRedirects.finished` in PersonaWire. DEBUG: `-openAbout YES` opens About, `-openAbout export` its export page, `-openAbout debug` About with Diagnostics open and `-openAbout debug-bottom` scrolled to Debug Info's Copy All (#12926).
-Tests: `apple/PersonaTests/DevModeTests.swift`, `apple/PersonaTests/ConnectionTallyTests.swift`.
+Tests: `apple/PersonaTests/DevModeTests.swift`, `apple/PersonaTests/ConnectionTallyTests.swift`,
+`apple/PersonaTests/DevHangRecorderTests.swift`, `apple/PersonaTests/DevSelectionProbeTests.swift`.
 
 ## Code (web)
 
 `web/src/lib/dev-probe.ts` (the switch's key, the WebSocket wrap), `web/src/lib/dev-mode.ts` (recorder, store, hooks),
 `web/src/lib/dev-scrub.ts`, `web/src/lib/dev-package.ts`, `web/src/views/settings/DevModeSettings.tsx` (About Persona's
-rows), `web/src/views/settings/DevExportDialog.tsx` (export, Send To, Download), `web/src/features/todos/model/view-shadow.ts`
+rows), `web/src/views/settings/DevExportDialog.tsx` (export, Send To, Download), `web/src/features/tasks/todo-view-shadow.ts`
 (the To-dos view's shadow). Tests: `web/src/lib/dev-mode.test.ts`, `web/src/views/settings/DevModeSettings.test.tsx`,
-`web/src/features/todos/model/view-shadow.test.ts`.
+`web/src/features/tasks/todo-view-shadow.test.ts`.
 
 ## Code (Android)
 

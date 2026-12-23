@@ -11,7 +11,7 @@ import { AGENT_TEXT } from "../../lib/agent-settings";
 import { ApiError, errorText } from "../../lib/api";
 import { setAgentDetails, useAgentDetails } from "../../lib/context-usage";
 import { useScopedMachines } from "../../lib/current-assistant";
-import { showTurnedOnPage } from "../../lib/sidebar-pages";
+import { showTurnedOnPage } from "../../lib/sidebar-page-more";
 import { setSidebarTerminals, useSidebarTerminals } from "../../lib/sidebar-terminals";
 import { setShellEntry, useHomeShells, useShellEntrySetting } from "../../lib/shell-entry";
 import { setPutInTerminal, usePutInTerminalSetting } from "../../lib/put-in-terminal-pref";
@@ -21,30 +21,36 @@ import { Spinner, toast } from "../../ui/atoms";
 import { Tabs } from "../../ui/Tabs";
 import { AgentOpenRow } from "../settings/AgentOpenSetting";
 import { AgentsDisplayRow } from "../settings/AgentsDisplayRow";
+import { AgentDetailsPreview } from "../settings/AgentSettingPreviews";
 import { AgentSettings } from "../settings/AgentSettings";
+import { DefaultLauncherHealthBanner } from "../DefaultLauncherHealthBanner";
 import { HerdrSessions } from "../settings/HerdrSessions";
 import { HiddenAgentDirs } from "../settings/HiddenAgentDirs";
 import { AGENT_KINDS, type AgentTab, type SettingsSection } from "../settings/nav";
-import { Group, Row, RowFailed, Switch } from "../settings/SettingsParts";
+import { CompactRowHints, Group, Row, RowFailed, Switch } from "../settings/SettingsParts";
+import { SettledFeatureSetting } from "../settings/SettledFeatureSetting";
 import { TerminalModeRow } from "../settings/TerminalModeSetting";
 
 export interface AgentsPageProps {
   section: SettingsSection | null;
+  manager?: string;
 }
 
 function isAgentTab(section: SettingsSection | null): section is AgentTab {
   return section !== null && (AGENT_KINDS as readonly string[]).includes(section);
 }
 
-export function AgentsPage({ section }: AgentsPageProps) {
+export function AgentsPage({ section, manager }: AgentsPageProps) {
   const machines = useScopedMachines();
 
   return (
     <div className="sv2-agents-page" data-sv2-agents-page="">
+      <DefaultLauncherHealthBanner />
       <AgentPreferencesCard />
 
-      <Group title={t("settings-v2.section_list_display")} anchor="agents-display">
+      <Group title={t("settings-v2.section_list_display")} anchor="agents-display" collapsible>
         <AgentsDisplayRow />
+        <SettledFeatureSetting target="agents.highlights" manager={manager} />
       </Group>
 
       <AgentEnginesCard section={section} />
@@ -74,24 +80,31 @@ function AgentPreferencesCard() {
     <Group title={t("settings.agent_preferences")} anchor="agent-preferences">
       <AgentOpenRow />
       <TerminalModeRow />
-      {!workBrowserReady && (
-        <Row label={t("settings.sidebar_terminals")} hint={t("settings.sidebar_terminals_hint")} wrapHint>
-          <Switch on={sidebarTerminals} onChange={setSidebarTerminals} label={t("settings.sidebar_terminals")} />
-        </Row>
-      )}
-      {homeShells && (
-        <Row label={t("settings.sidebar_shell")} hint={t("settings.sidebar_shell_hint")} wrapHint anchor="sidebar-shell">
-          <Switch on={shellEntry} onChange={setShellEntry} label={t("settings.sidebar_shell")} />
-        </Row>
-      )}
+      <CompactRowHints.Provider value={false}>
+        {!workBrowserReady && (
+          <Row label={t("settings-agents.sidebar_terminals")} hint={<>{t("settings.sidebar_terminals_hint")}{" "}{t("settings-agents.sidebar_terminals_off")}</>} wrapHint wrapLabel>
+            <Switch on={sidebarTerminals} onChange={setSidebarTerminals} label={t("settings-agents.sidebar_terminals")} />
+          </Row>
+        )}
+        {homeShells && (
+          <Row label={t("settings-agents.sidebar_shell")} hint={t("settings-agents.sidebar_shell_hint")} wrapHint wrapLabel anchor="sidebar-shell">
+            <Switch on={shellEntry} onChange={setShellEntry} label={t("settings-agents.sidebar_shell")} />
+          </Row>
+        )}
+      </CompactRowHints.Provider>
       {homeShells && (
         <Row label={t("settings.put_in_terminal")} hint={t("settings.put_in_terminal_hint")} wrapHint anchor="put-in-terminal">
           <Switch on={putInTerminal} onChange={setPutInTerminal} label={t("settings.put_in_terminal")} />
         </Row>
       )}
-      <Row label={t("context.details")} hint={t("context.details_hint")} wrapHint anchor="agent-details">
-        <Switch on={agentDetails} onChange={setAgentDetails} label={t("context.details")} />
-      </Row>
+      <CompactRowHints.Provider value={false}>
+        <div>
+          <Row label={t("context.details")} hint={t("context.details_hint")} wrapHint wrapLabel anchor="agent-details">
+            <Switch on={agentDetails} onChange={setAgentDetails} label={t("context.details")} />
+          </Row>
+          <AgentDetailsPreview shown={agentDetails} />
+        </div>
+      </CompactRowHints.Provider>
       <WorkflowBoardRow />
     </Group>
   );
@@ -154,7 +167,7 @@ function AgentEnginesCard({ section }: { section: SettingsSection | null }) {
   }, [section]);
 
   return (
-    <Group title={t("settings-v2.section_cli_engines")} anchor="agent-engines">
+    <Group title={t("settings-v2.section_cli_engines")} anchor="agent-engines" collapsible reveal={isAgentTab(section)}>
       <div className="sv2-engine-bar">
         {/* the engines' settings, one panel at a time; the tabs keep their ids, which Settings search and links go to */}
         <Tabs
@@ -174,7 +187,7 @@ function AgentEnginesCard({ section }: { section: SettingsSection | null }) {
         data-sv2-flat-groups=""
         data-agent-engine-panel={activeAgent}
       >
-        <AgentSettings key={activeAgent} agent={activeAgent} />
+        <AgentSettings key={activeAgent} agent={activeAgent} hideDefaultLauncherHealth />
       </div>
     </Group>
   );

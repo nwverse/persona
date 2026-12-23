@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -24,9 +25,9 @@ func overlayBefore(machine string, list []proto.Session, records map[string]agen
 		key := runtimeListID(machine, list[i].SessionID)
 		seen[key] = true
 		if rec, ok := records[key]; ok && !list[i].Assistant {
-			active := rec.active(list[i], mark)
+			active := rec.Active(list[i], mark)
 			list[i].Archived = rec.Archived && !pending[key] && !active
-			list[i].ArchiveChangedAt = archiveChangedAt(rec.ChangedAt)
+			list[i].ArchiveChangedAt = archiveread.ChangedAt(rec.ChangedAt)
 			if list[i].Archived {
 				list[i].SetArchiveSource(rec.Source)
 			}
@@ -40,7 +41,7 @@ func overlayBefore(machine string, list []proto.Session, records map[string]agen
 	}
 	sort.Strings(keys)
 	for _, key := range keys {
-		list = append(list, archiveRow(records[key]))
+		list = append(list, archiveread.Row(records[key]))
 	}
 	return list
 }
@@ -204,7 +205,7 @@ func TestApartIsWhatTheHubShowed(t *testing.T) {
 	ft.f.hello.ArchivedApart = true
 	ft.f.mu.Unlock()
 	ft.s.fleet.sentMu.Lock()
-	ft.s.fleet.sent, ft.s.fleet.archived = nil, nil // a new connection (FleetUp)
+	ft.s.fleet.sent.Reset()
 	ft.s.fleet.sentMu.Unlock()
 	n = toldSince(ft.f)
 	ft.s.publishList("mac")
@@ -263,7 +264,7 @@ func TestArchivedToldWhenTheyChange(t *testing.T) {
 	step("nothing changed", func() { ft.s.publishList("mac") }, nil)
 	step("a new connection", func() {
 		ft.s.fleet.sentMu.Lock()
-		ft.s.fleet.sent, ft.s.fleet.archived = nil, nil
+		ft.s.fleet.sent.Reset()
 		ft.s.fleet.sentMu.Unlock()
 		ft.s.publishList("mac")
 	}, both)

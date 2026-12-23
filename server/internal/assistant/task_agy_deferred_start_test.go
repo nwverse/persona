@@ -39,13 +39,11 @@ func planAgyLeader(t *testing.T, s *Service) {
 	}
 	input.Tasks[0]["launcher"] = "agy"
 	raw, _ := json.Marshal(input)
-	res, err := s.toolTaskPlan(context.Background(), "conv1", raw)
+	res, err := s.toolTaskPlan(outsideDataTurn(context.Background()), "conv1", raw)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.startPlan(context.Background(), planIDRe.FindString(res), nil, false); err != nil {
-		t.Fatalf("%s: %v", res, err)
-	}
+	startOrAssertAuditedPlan(t, s, res)
 }
 
 func startAgyLeader(t *testing.T, s *Service, f *fakeHub) Todo {
@@ -181,9 +179,9 @@ func TestAgyDeferredStartAdoptedAfterLostAnswerStillActivates(t *testing.T) {
 	}
 }
 
-type deferredStartLinkFailStore struct{ *repositorystore.Store }
+type deferredStartLinkFailStore struct{} // fails a planned task's Agent link: the attempt-checked write since #35162
 
-func (s *deferredStartLinkFailStore) LinkTodoAgentWithSource(context.Context, string, string, string, string, string, string, string, string, string, time.Time, ...*db.TodoRun) ([]string, error) {
+func (s *deferredStartLinkFailStore) LinkTodoAgentForPlanTask(context.Context, string, string, string, string, string, string, string, string, string, bool, time.Time, string, int, string, ...*db.TodoRun) ([]string, error) {
 	return nil, errors.New("injected deferred-start link failure")
 }
 
@@ -193,7 +191,7 @@ func TestAgyDeferredStartCleansUpDefiniteFailures(t *testing.T) {
 			var s *Service
 			var f *fakeHub
 			if failure == "link" {
-				s, f = newQuietServiceOn(t, &deferredStartLinkFailStore{Store: repositorystore.New(todoTestDB(t))})
+				s, f = newQuietServiceOn(t, overrideRepos(repositorystore.New(todoTestDB(t)), &deferredStartLinkFailStore{}))
 			} else {
 				s, f = newQuietService(t)
 				f.failSend = &rpc.Error{Code: "mcp_start_failed", Message: "the MCP server could not start"}
@@ -276,7 +274,7 @@ func planAgyLeaderWith(t *testing.T, s *Service, mutate func(map[string]any)) {
 		mutate(input.Tasks[0])
 	}
 	raw, _ := json.Marshal(input)
-	res, err := s.toolTaskPlan(context.Background(), "conv1", raw)
+	res, err := s.toolTaskPlan(outsideDataTurn(context.Background()), "conv1", raw)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -293,12 +291,9 @@ func TestAgyDeferredStartReadonlyAndExplicitHostLeadersKeepRoleAndBoundaries(t *
 		mutate func(map[string]any)
 	}{
 		{
-			name: "readonly leader",
+			name: "writable leader keeps role and boundaries",
 			mutate: func(task map[string]any) {
-				task["readonly"] = true
-				delete(task, "permission")
-				delete(task, "done_when")
-				task["goal"] = "Audit the repository structure without modifying files."
+				task["goal"] = "Audit the repository structure and hand the edits to workers."
 			},
 		},
 		{
@@ -358,15 +353,15 @@ func TestAgyDeferredStartReadonlyAndExplicitHostLeadersKeepRoleAndBoundaries(t *
 			f.setSessions("box", proto.Session{SessionID: "s1", MachineID: "box", Cwd: "/code/app", Agent: "agy", Launcher: "agy", Status: proto.StatusIdle})
 			worker := planWorker(t, s, f, map[string]any{
 				"launcher": "agy",
-				"readonly": true,
-				"goal":     "Inspect the layout without editing files.",
+				"readonly": false,
+				"goal":     "Inspect the layout and implement the agreed edits.",
 			})
 			workerSession := worker.Agents[0].SessionID
 			waitFor(t, "the worker's first prompt", func() bool { return len(deliveredTo(f, workerSession)) == 1 })
 
 			starts = f.started()
 			if len(starts) != 2 || starts[1]["host"] != proto.HostAgy || starts[1]["defer_mcp"] != true {
-				t.Fatalf("read-only agy worker did not use deferred Companion start: %+v", starts)
+				t.Fatalf("writable agy worker did not use deferred Companion start: %+v", starts)
 			}
 			workerTools := leaderToolNames(s.sessionMCPTools(context.Background(), "box", workerSession, false, false))
 			if !slices.Contains(workerTools, "report_to_supervisor") || !slices.Contains(workerTools, "task_spawn") {
@@ -437,12 +432,79 @@ func TestAgyDeferredStartPreservesTaskInstructionsAndAttachments(t *testing.T) {
 		t.Fatalf("deferred activation dropped task_instructions: sent=%q instructions=%q", sent, instructions)
 	}
 
-	combined := deferredTaskPrompt("Task body.\n\n<attached_images>/tmp/1.png</attached_images>", map[string]any{
-		"task_instructions": "Leader rule.",
-		"task_attachments":  "Attachment note.",
-	})
-	want := "Task body.\n\nLeader rule.\n\nAttachment note.\n\n<attached_images>/tmp/1.png</attached_images>"
-	if combined != want {
-		t.Fatalf("deferredTaskPrompt = %q, want %q", combined, want)
+}
+
+func TestAgyDeferredReadonlyActivationUsesEnforcedMode(t *testing.T) {
+	for _, tc := range []struct {
+		name, requested, want string
+		readonly              bool
+	}{
+		{"protected worker", "plan", proto.ModeDefault, true},
+		{"legacy protected selection", "auto", proto.ModeDefault, true},
+		{"ordinary worker", "auto", "auto", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, f := newQuietService(t)
+			f.setSessions("box", proto.Session{SessionID: "s1", Agent: "agy", Launcher: "agy", Status: proto.StatusIdle})
+			f.answerNode(DeviceSessionSend, func(_ string, raw json.RawMessage) (any, error) {
+				var params map[string]any
+				if err := json.Unmarshal(raw, &params); err != nil {
+					return nil, err
+				}
+				if tc.readonly && params["permission_mode"] != proto.ModeDefault {
+					return nil, &rpc.Error{Code: proto.CodeModesUnsupported, Message: "cannot change mode during a protected send"}
+				}
+				if params["permission_mode"] != tc.want || params["client_msg_id"] != "first" || params["text"] != "review" {
+					t.Errorf("unexpected activation fields: %v", params)
+				}
+				f.agentSent = append(f.agentSent, params)
+				return map[string]any{}, nil
+			})
+			task := PlanTask{Readonly: tc.readonly, deferredStart: &deferredTaskStart{text: "review", clientMsgID: "first", permissionMode: tc.requested}}
+			if err := s.activateDeferredTaskStart(t.Context(), &task, "box", "s1"); err != nil {
+				t.Fatal(err)
+			}
+			if len(deliveredTo(f, "s1")) != 1 {
+				t.Fatal("expected exactly one first prompt")
+			}
+		})
+	}
+}
+
+func TestAgyDeferredReadonlyFirstPrompt(t *testing.T) {
+	for _, byCapability := range []bool{false, true} {
+		name := "legacy"
+		if byCapability {
+			name = "capability"
+		}
+		t.Run(name, func(t *testing.T) {
+			s, f := newQuietService(t)
+			prepareDeferredAgy(f)
+			f.launcherList[1].EnforceReadonly = true
+			sid, index := "s1", 0
+			if byCapability {
+				planAgyLeaderWith(t, s, func(task map[string]any) { task["capability"], task["permission"] = "readonly", "" })
+			} else {
+				startAgyLeader(t, s, f)
+				waitFor(t, "leader activated", func() bool { return len(deliveredTo(f, "s1")) == 1 })
+				worker := planWorker(t, s, f, map[string]any{"launcher": "agy", "readonly": true, "permission": "", "goal": "Check this project without writing any files."})
+				sid, index = worker.Agents[0].SessionID, 1
+			}
+			waitFor(t, "read-only first prompt", func() bool { return len(deliveredTo(f, sid)) == 1 })
+			starts := f.started()
+			if len(starts) != index+1 || starts[index]["enforce_readonly"] != true || starts[index]["defer_mcp"] != true {
+				t.Fatal("task did not request deferred, protected execution")
+			}
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			for _, send := range f.agentSent {
+				if send["session_id"] != sid {
+					continue
+				}
+				if send["client_msg_id"] != starts[index]["client_msg_id"] || send["permission_mode"] != proto.ModeDefault {
+					t.Fatalf("first send changed the delivery identity or tried to change the protected mode from default to %v (requested %v)", send["permission_mode"], starts[index]["permission_mode"])
+				}
+			}
+		})
 	}
 }

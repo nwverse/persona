@@ -88,26 +88,6 @@ func TestTriageCloseoutUsesStructuredOwnerWait(t *testing.T) {
 	}
 }
 
-func TestCloseoutWaitsOnPerson(t *testing.T) {
-	for _, c := range []struct {
-		co   proto.Closeout
-		want bool
-	}{
-		{proto.Closeout{Status: proto.CloseoutBlocked, Unblock: unblockOther, Waiting: "a reviewer"}, true},
-		{proto.Closeout{Status: proto.CloseoutNotDone, Unblock: unblockUser}, true},
-		{proto.Closeout{Status: proto.CloseoutDone, Unblock: unblockUser, Waiting: "the owner's OK", Delivery: deliveryNone}, true},
-		{proto.Closeout{Status: proto.CloseoutDone, Unblock: unblockUser, Waiting: "the owner merges", Delivery: deliveryPR}, false},
-		{proto.Closeout{Status: proto.CloseoutDone, Unblock: unblockUser}, false},
-		{proto.Closeout{Status: proto.CloseoutDone, Unblock: unblockOther, Waiting: "deploy window"}, false},
-		{proto.Closeout{Status: proto.CloseoutNotDone, Unblock: unblockAgent, Waiting: "the job"}, false},
-		{proto.Closeout{Status: proto.CloseoutBlocked, Waiting: "the job"}, false},
-	} {
-		if got := closeoutWaitsOnPerson(c.co); got != c.want {
-			t.Errorf("closeoutWaitsOnPerson(%+v) = %v, want %v", c.co, got, c.want)
-		}
-	}
-}
-
 // Background work keeps a turn from settling, unless the turn's own closeout, read for this very turn, says it stopped
 // on a person (#14899).
 func TestTaskAgentSettledPastBackgroundForAPersonWait(t *testing.T) {
@@ -192,26 +172,18 @@ func TestPersonWaitWithBackgroundGetsItsReceipt(t *testing.T) {
 	}
 }
 
-// A turn judged needs_user while its task already waits on an owner decision is an owner wait (noteOwnerWait), not
-// news for the open decision: no needs_user_external_info for it (#14899).
-func TestNeedsUserTurnDuringNeedsUserIsNoExternalInfo(t *testing.T) {
-	s, f, _, _, _ := setupNeedsUserTaskWithLark(t, nil)
-	before := len(f.notices())
-	f.judge = `{"verdict":"needs_user","reason":"Only the owner can approve the driver upgrade."}`
-	agentTurn(s, f, proto.StatusWorking, "", 0)
-	agentTurn(s, f, proto.StatusDone, "Please approve the driver upgrade?", 0)
-	waitFor(t, "the owner wait", func() bool {
-		for _, n := range f.notices()[before:] {
-			if strings.Contains(n, "Only the owner can approve") {
-				return true
-			}
-		}
-		return false
-	})
-	for _, n := range f.notices()[before:] {
-		if strings.Contains(n, "agent turn box/s1") {
-			t.Fatalf("a needs_user turn also went out as news for the open decision:\n%s", n)
-		}
+func TestNeedsUserTurnKeepsTheOpenDecision(t *testing.T) {
+	s, _, todo, _, _ := setupNeedsUserTaskWithLark(t, nil)
+	holdDigest(s)
+	s.superviseJudged(t.Context(), todo, time.Now(), taskDoneCheck{Verdict: verdictNeedsUser, Reason: "The owner still needs to decide."}, nil)
+	current := todoNow(s, todo.ID)
+	if current.Supervision.State != reviewNeedsUser || current.Supervision.Waits != nil || listedAsk(t, s, todo.ID) == nil {
+		t.Fatal("the owner decision was replaced by a new wait")
+	}
+	s.supervise.mu.Lock()
+	defer s.supervise.mu.Unlock()
+	if _, exists := s.supervise.pending[todo.ID+"|"+sigIdle]; exists {
+		t.Fatal("the open decision generated another idle wake")
 	}
 }
 

@@ -61,8 +61,8 @@ type ownerActionAttributionStore struct {
 // It keeps the plan history and feed conversations production code finds by type assertion, which an ambiguous
 // selector would drop without a compile error.
 var (
-	_ planExecutionHistoryStore = (*ownerActionAttributionStore)(nil)
-	_ feedConversationStore     = (*ownerActionAttributionStore)(nil)
+	_ func(*ownerActionAttributionStore, context.Context, time.Time) ([]db.TaskPlanRow, error) = (*ownerActionAttributionStore).TaskPlansMadeSince
+	_ feedConversationStore                                                                    = (*ownerActionAttributionStore)(nil)
 )
 
 func (st *ownerActionAttributionStore) Setting(ctx context.Context, key string, out any) (bool, error) {
@@ -170,7 +170,7 @@ func TestRecoveredApprovalWithoutLiveCardRecordsCleared(t *testing.T) {
 	entry := putTerminalOccurrenceJournal(t, ft, ix, "cancelled", approvalRestartCancelledText)
 	st := &restoreMem{fleetMem: ft.st}
 	restarted := newRestartedService(t, Options{Hub: ft.f, Store: func() Store { return st }, Logf: testLogf(t), Devices: ft.d})
-	if err := restarted.finishRecoveredApproval(entry); err != nil {
+	if err := restarted.approvals.FinishRecoveredEntry(resolvePortFor(restarted), entry); err != nil {
 		t.Fatal(err)
 	}
 	if got := st.endedAs(ix.ID); got != db.EndedByCleared {
@@ -195,7 +195,7 @@ func TestRecoveredTerminalApprovalKeepsOutcomeAttribution(t *testing.T) {
 			entry := putTerminalOccurrenceJournal(t, ft, ix, tc.status, "The retained terminal outcome is delivered after restart.")
 			st := &restoreMem{fleetMem: ft.st}
 			restarted := newRestartedService(t, Options{Hub: ft.f, Store: func() Store { return st }, Logf: testLogf(t), Devices: ft.d})
-			if err := restarted.finishRecoveredApproval(entry); err != nil {
+			if err := restarted.approvals.FinishRecoveredEntry(resolvePortFor(restarted), entry); err != nil {
 				t.Fatal(err)
 			}
 			if got := st.endedAs(ix.ID); got != tc.wantBy {
@@ -211,25 +211,16 @@ func TestRecoveredTerminalApprovalKeepsOutcomeAttribution(t *testing.T) {
 	}
 }
 
-type preparedAttributionStore struct {
-	*fleetMem
-	finishBy     []string
-	occurrenceBy []string
-}
-
-func (st *preparedAttributionStore) FinishInteraction(ctx context.Context, id, status string, r *proto.Resolution) error {
-	st.finishBy = append(st.finishBy, db.EndedBy(ctx))
-	return st.fleetMem.FinishInteraction(ctx, id, status, r)
-}
-
-func (st *preparedAttributionStore) FinishInteractionOccurrence(ctx context.Context, ix proto.Interaction, status string, r *proto.Resolution) (bool, bool, error) {
-	st.occurrenceBy = append(st.occurrenceBy, db.EndedBy(ctx))
-	return st.fleetMem.FinishInteractionOccurrence(ctx, ix, status, r)
-}
-
 func TestRecoveredLivePreparedApprovalRecordsCleared(t *testing.T) {
 	ft := newFleetTest(t)
-	st := &preparedAttributionStore{fleetMem: ft.st}
+	var finishBy, occurrenceBy []string // who ended each interaction, by each outcome write
+	st := &fleetOver{fleetMem: ft.st, finishInteraction: func(ctx context.Context, id, status string, r *proto.Resolution) error {
+		finishBy = append(finishBy, db.EndedBy(ctx))
+		return ft.st.FinishInteraction(ctx, id, status, r)
+	}, finishOccurrence: func(ctx context.Context, ix proto.Interaction, status string, r *proto.Resolution) (bool, bool, error) {
+		occurrenceBy = append(occurrenceBy, db.EndedBy(ctx))
+		return ft.st.FinishInteractionOccurrence(ctx, ix, status, r)
+	}}
 	ft.s.setStore(func() Store { return st })
 	preparedTestConversation(ft)
 	ix := detachedTestCard("ix_recovery_live_prepared_attribution")
@@ -243,22 +234,22 @@ func TestRecoveredLivePreparedApprovalRecordsCleared(t *testing.T) {
 	if p == nil {
 		t.Fatal("live prepared card was not registered")
 	}
-	if err := ft.s.approvalJournalStarted(context.Background(), ix); err != nil {
+	if err := ft.s.approvals.Started(journalPort(ft.s), context.Background(), ix); err != nil {
 		t.Fatal(err)
 	}
 	// Use the unfinished journal written by the real prepared-card entry point.
 	// Writing a second entry directly to the store after that entry point has
 	// loaded the journal cache would make recovery return "not found" without
 	// exercising either the live card or its terminal history write.
-	entry, found, err := ft.s.approvalJournalRecord(context.Background(), ix)
+	entry, found, err := ft.s.approvals.Record(journalPort(ft.s), context.Background(), ix)
 	if err != nil || !found {
 		t.Fatalf("live prepared journal = found %v, %v", found, err)
 	}
-	if err := ft.s.finishRecoveredApproval(entry); err != nil {
+	if err := ft.s.approvals.FinishRecoveredEntry(resolvePortFor(ft.s), entry); err != nil {
 		t.Fatal(err)
 	}
 	if got := st.endedAs(ix.ID); got != db.EndedByCleared {
-		t.Fatalf("live prepared recovery recorded ended_by %q, want %q; finish calls %q, occurrence calls %q", got, db.EndedByCleared, st.finishBy, st.occurrenceBy)
+		t.Fatalf("live prepared recovery recorded ended_by %q, want %q; finish calls %q, occurrence calls %q", got, db.EndedByCleared, finishBy, occurrenceBy)
 	}
 	select {
 	case <-done:
@@ -282,19 +273,13 @@ func TestRecoveredOutcomePreservesExistingDismissReason(t *testing.T) {
 	}
 }
 
-type codexAttributionStore struct {
-	*fleetMem
-	occurrenceEndedBy []string
-}
-
-func (st *codexAttributionStore) FinishInteractionOccurrence(ctx context.Context, ix proto.Interaction, status string, r *proto.Resolution) (bool, bool, error) {
-	st.occurrenceEndedBy = append(st.occurrenceEndedBy, db.EndedBy(ctx))
-	return st.fleetMem.FinishInteractionOccurrence(ctx, ix, status, r)
-}
-
 func TestCodexSameIDReplacementRecordsCleared(t *testing.T) {
 	ft := newFleetTest(t)
-	st := &codexAttributionStore{fleetMem: ft.st}
+	var occurrenceEndedBy []string // who ended each occurrence written
+	st := &fleetOver{fleetMem: ft.st, finishOccurrence: func(ctx context.Context, ix proto.Interaction, status string, r *proto.Resolution) (bool, bool, error) {
+		occurrenceEndedBy = append(occurrenceEndedBy, db.EndedBy(ctx))
+		return ft.st.FinishInteractionOccurrence(ctx, ix, status, r)
+	}}
 	ft.s.setStore(func() Store { return st })
 	first := proto.Interaction{ID: "ix_codex_same_id", MachineID: "mac", SessionID: "s1", Kind: proto.IxPermission, OutwardWrite: true, CreatedAt: time.Now().UTC()}
 	raw, err := json.Marshal(map[string]any{"interactions": []proto.Interaction{first}})
@@ -309,7 +294,7 @@ func TestCodexSameIDReplacementRecordsCleared(t *testing.T) {
 		t.Fatal(err)
 	}
 	ft.s.syncCodexInteractions("mac", raw)
-	if len(st.occurrenceEndedBy) != 1 || st.occurrenceEndedBy[0] != db.EndedByCleared {
-		t.Fatalf("same-ID Codex replacement recorded ended_by %v, want [%s]", st.occurrenceEndedBy, db.EndedByCleared)
+	if len(occurrenceEndedBy) != 1 || occurrenceEndedBy[0] != db.EndedByCleared {
+		t.Fatalf("same-ID Codex replacement recorded ended_by %v, want [%s]", occurrenceEndedBy, db.EndedByCleared)
 	}
 }

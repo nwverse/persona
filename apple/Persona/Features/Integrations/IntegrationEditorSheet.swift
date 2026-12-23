@@ -313,7 +313,14 @@ private struct ChannelRoutingEditorContent: View {
     let editor: IntegrationEditorState
     let base: IntegrationSettings
 
-    @State private var snapshot: ChannelSettingsSnapshot?
+    @State private var snapshot: ChannelSettingsSnapshot
+
+    init(store: IntegrationsStore, editor: IntegrationEditorState, base: IntegrationSettings) {
+        self.store = store
+        self.editor = editor
+        self.base = base
+        _snapshot = State(initialValue: ChannelSettingsSnapshot(settings: base))
+    }
 
     private var editDisabled: Bool {
         base.readOnly || editor.conflict != nil || editor.activity != .idle
@@ -325,7 +332,7 @@ private struct ChannelRoutingEditorContent: View {
     }
 
     private var effectiveEnabled: Bool {
-        draftPatch.enabled ?? snapshot?.enabled ?? true
+        draftPatch.enabled ?? snapshot.enabled
     }
 
     private var effectiveTargetTag: String {
@@ -336,156 +343,169 @@ private struct ChannelRoutingEditorContent: View {
             case .conversation(let m, let s): return "c:\(m)/\(s)"
             }
         }
-        return snapshot?.savedTarget.tag ?? "main"
+        return snapshot.savedTarget.tag
     }
 
     private var effectiveThreadMode: ChannelThreadMode {
-        draftPatch.threadMode ?? snapshot?.threadMode ?? .channelDefault
+        draftPatch.threadMode ?? snapshot.threadMode ?? .channelDefault
     }
 
     private var effectiveIdleHours: Int {
-        draftPatch.threadIdleHours ?? snapshot?.threadIdleHours ?? 0
+        draftPatch.threadIdleHours ?? snapshot.threadIdleHours ?? 0
     }
 
     var body: some View {
         Group {
-            if let snapshot {
-                Section {
-                    Toggle(isOn: Binding(
-                        get: { effectiveEnabled },
-                        set: { value in
-                            var next = draftPatch
-                            next.enabled = value == snapshot.enabled ? nil : value
-                            commit(next)
-                        }
-                    )) {
-                        Text("Enabled").lineLimit(1)
+            Section {
+                Toggle(isOn: Binding(
+                    get: { effectiveEnabled },
+                    set: { value in
+                        var next = draftPatch
+                        next.enabled = value == snapshot.enabled ? nil : value
+                        commit(next)
                     }
-                    .disabled(editDisabled)
-                    .accessibilityIdentifier("integration-channel-enabled")
-                } header: {
-                    SettingsHeading(snapshot.name)
+                )) {
+                    Text("Enabled").lineLimit(1)
                 }
+                .disabled(editDisabled)
+                .accessibilityIdentifier("integration-channel-enabled")
+            } header: {
+                SettingsHeading(snapshot.name)
+            }
 
-                Section {
-                    Picker(selection: Binding(
-                        get: { effectiveTargetTag },
-                        set: { tag in
-                            guard let destination = ChannelTargetKindSelection.fromTag(tag) else { return }
-                            var next = draftPatch
-                            next.target = destination == snapshot.savedTarget.destination ? nil : destination
-                            commit(next)
-                        }
-                    )) {
-                        Text("Main Chat").tag("main")
-                        Text("New chat (starts with the next message)").tag("new")
-                        ForEach(conversationChoices(snapshot: snapshot)) { choice in
-                            Text(choice.title).lineLimit(1).tag(choice.tag)
-                        }
-                        if case .agent(let agentTitle) = snapshot.savedTarget {
-                            Text(agentTitle?.isEmpty == false ? "Agent · " + agentTitle! : String(localized: "An agent"))
-                                .lineLimit(1)
-                                .tag("agent")
-                        }
-                    } label: {
-                        Text("Send Messages To").lineLimit(1)
+            Section {
+                Picker(selection: Binding(
+                    get: { effectiveTargetTag },
+                    set: { tag in
+                        guard let destination = ChannelTargetKindSelection.fromTag(tag) else { return }
+                        var next = draftPatch
+                        next.target = destination == snapshot.savedTarget.destination ? nil : destination
+                        commit(next)
                     }
-                    .disabled(editDisabled)
-                    .accessibilityIdentifier("integration-channel-target")
+                )) {
+                    Text("Main Chat").tag("main")
+                    Text("New chat (starts with the next message)").tag("new")
+                    ForEach(conversationChoices(snapshot: snapshot)) { choice in
+                        Text(choice.title).lineLimit(1).tag(choice.tag)
+                    }
+                    if case .agent(let agentTitle) = snapshot.savedTarget {
+                        Text(agentTitle?.isEmpty == false ? "Agent · " + agentTitle! : String(localized: "An agent"))
+                            .lineLimit(1)
+                            .tag("agent")
+                    }
+                } label: {
+                    Text("Send Messages To").lineLimit(1)
+                }
+                .disabled(editDisabled)
+                .accessibilityIdentifier("integration-channel-target")
 
-                    if let overrideMode = snapshot.targetOverrideMode {
-                        HStack(alignment: .top, spacing: Theme.Space.s) {
-                            ThemedIcon(Theme.Icon.info)
-                                .foregroundStyle(Theme.accent)
-                            Text(ChannelSettingsSnapshot.targetOverrideDescription(overrideMode))
-                                .font(Theme.Font.label)
-                                .foregroundStyle(.secondary)
+                if let overrideMode = snapshot.targetOverrideMode {
+                    HStack(alignment: .top, spacing: Theme.Space.s) {
+                        ThemedIcon(Theme.Icon.info)
+                            .foregroundStyle(Theme.accent)
+                        Text(ChannelSettingsSnapshot.targetOverrideDescription(overrideMode))
+                            .font(Theme.Font.label)
+                            .foregroundStyle(.secondary)
+                    }
+                    .accessibilityIdentifier("integration-channel-target-override")
+                }
+            } header: {
+                SettingsHeading(String(localized: "Saved Default Destination [Integrations Channel]"))
+            }
+
+            if snapshot.supportsThreadMode || snapshot.supportsThreadIdleHours {
+                Section {
+                    if snapshot.supportsThreadMode {
+                        Picker(selection: Binding(
+                            get: { effectiveThreadMode },
+                            set: { mode in
+                                var next = draftPatch
+                                next.threadMode = mode == snapshot.threadMode ? nil : mode
+                                if mode == .channelDefault {
+                                    next.threadIdleHours = nil
+                                }
+                                commit(next)
+                            }
+                        )) {
+                            ForEach(ChannelThreadMode.all, id: \.self) { mode in
+                                Text(ChannelSettingsSnapshot.threadModeTitle(mode)).tag(mode)
+                            }
+                            if case .unknown = effectiveThreadMode {
+                                Text(ChannelSettingsSnapshot.threadModeTitle(effectiveThreadMode)).tag(effectiveThreadMode)
+                            }
+                        } label: {
+                            Text("Thread Routing [Integrations Channel]").lineLimit(1)
                         }
-                        .accessibilityIdentifier("integration-channel-target-override")
+                        .disabled(editDisabled)
+                        .accessibilityIdentifier("integration-channel-thread-mode")
+                    }
+
+                    if snapshot.showsThreadIdleHours(for: effectiveThreadMode) {
+                        Stepper(value: Binding(
+                            get: { effectiveIdleHours },
+                            set: { hours in
+                                var next = draftPatch
+                                let savedHours = snapshot.threadIdleHours ?? 0
+                                next.threadIdleHours = hours == savedHours ? nil : hours
+                                commit(next)
+                            }
+                        ), in: 0...ChannelSettingsSnapshot.maxThreadIdleHours) {
+                            LabeledContent(String(localized: "Thread Idle Hours [Integrations Channel]")) {
+                                Text(verbatim: "\(effectiveIdleHours)")
+                                    .font(Theme.Font.body.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .disabled(editDisabled)
+                        .accessibilityIdentifier("integration-channel-idle-hours")
                     }
                 } header: {
-                    SettingsHeading(String(localized: "Saved Default Destination [Integrations Channel]"))
-                }
-
-                if snapshot.supportsThreadMode || snapshot.supportsThreadIdleHours {
-                    Section {
+                    SettingsHeading(String(localized: "Threads [Integrations Channel]"))
+                } footer: {
+                    VStack(alignment: .leading, spacing: Theme.Space.xxs) {
                         if snapshot.supportsThreadMode {
-                            Picker(selection: Binding(
-                                get: { effectiveThreadMode },
-                                set: { mode in
-                                    var next = draftPatch
-                                    next.threadMode = mode == snapshot.threadMode ? nil : mode
-                                    commit(next)
-                                }
-                            )) {
-                                Text(ChannelSettingsSnapshot.threadModeTitle(.channelDefault)).tag(ChannelThreadMode.channelDefault)
-                                Text(ChannelSettingsSnapshot.threadModeTitle(.perGroupAndTopic)).tag(ChannelThreadMode.perGroupAndTopic)
-                                Text(ChannelSettingsSnapshot.threadModeTitle(.perTopic)).tag(ChannelThreadMode.perTopic)
-                            } label: {
-                                Text("Thread Routing [Integrations Channel]").lineLimit(1)
-                            }
-                            .disabled(editDisabled)
-                            .accessibilityIdentifier("integration-channel-thread-mode")
+                            Text(ChannelSettingsSnapshot.threadModeDescription(effectiveThreadMode))
                         }
-
-                        if snapshot.supportsThreadIdleHours {
-                            Stepper(value: Binding(
-                                get: { effectiveIdleHours },
-                                set: { hours in
-                                    var next = draftPatch
-                                    next.threadIdleHours = hours == snapshot.threadIdleHours ? nil : hours
-                                    commit(next)
-                                }
-                            ), in: 0...87600) {
-                                LabeledContent(String(localized: "Thread Idle Hours [Integrations Channel]")) {
-                                    Text(verbatim: "\(effectiveIdleHours)")
-                                        .font(Theme.Font.body.monospacedDigit())
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-                            .disabled(editDisabled)
-                            .accessibilityIdentifier("integration-channel-idle-hours")
+                        if snapshot.showsThreadIdleHours(for: effectiveThreadMode) {
+                            Text("0 uses the default 30-day inactivity window. [Integrations Channel]")
                         }
-                    } header: {
-                        SettingsHeading(String(localized: "Threads [Integrations Channel]"))
-                    }
-                }
-
-                if !snapshot.features.isEmpty {
-                    Section {
-                        ForEach(snapshot.features) { feature in
-                            let currentValue = draftPatch.features?[feature.id] ?? feature.enabled
-                            Toggle(isOn: Binding(
-                                get: { currentValue },
-                                set: { on in
-                                    var next = draftPatch
-                                    var map = next.features ?? [:]
-                                    if on == feature.enabled {
-                                        map.removeValue(forKey: feature.id)
-                                    } else {
-                                        map[feature.id] = on
-                                    }
-                                    next.features = map.isEmpty ? nil : map
-                                    commit(next)
-                                }
-                            )) {
-                                VStack(alignment: .leading, spacing: Theme.Space.xxs) {
-                                    Text(feature.title).lineLimit(1)
-                                    if let desc = feature.description, !desc.isEmpty {
-                                        Text(desc).font(Theme.Font.label).foregroundStyle(.secondary)
-                                    }
-                                }
-                            }
-                            .disabled(editDisabled)
-                            .accessibilityIdentifier("integration-channel-feature-\(feature.id)")
-                        }
-                    } header: {
-                        SettingsHeading(String(localized: "Features"))
                     }
                 }
             }
+
+            if !snapshot.features.isEmpty {
+                Section {
+                    ForEach(snapshot.features) { feature in
+                        let currentValue = draftPatch.features?[feature.id] ?? feature.enabled
+                        Toggle(isOn: Binding(
+                            get: { currentValue },
+                            set: { on in
+                                var next = draftPatch
+                                var map = next.features ?? [:]
+                                if on == feature.enabled {
+                                    map.removeValue(forKey: feature.id)
+                                } else {
+                                    map[feature.id] = on
+                                }
+                                next.features = map.isEmpty ? nil : map
+                                commit(next)
+                            }
+                        )) {
+                            VStack(alignment: .leading, spacing: Theme.Space.xxs) {
+                                Text(feature.title).lineLimit(1)
+                                if let desc = feature.description, !desc.isEmpty {
+                                    Text(desc).font(Theme.Font.label).foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                        .disabled(editDisabled)
+                        .accessibilityIdentifier("integration-channel-feature-\(feature.id)")
+                    }
+                } header: {
+                    SettingsHeading(String(localized: "Features"))
+                }
+            }
         }
-        .onAppear { snapshot = ChannelSettingsSnapshot(settings: base) }
         .onChange(of: base) { _, newBase in snapshot = ChannelSettingsSnapshot(settings: newBase) }
     }
 
@@ -535,6 +555,13 @@ private struct ExtensionConfigEditorContent: View {
     @State private var pendingConfirm: PendingConfirmAction?
     @State private var launchers: [LauncherView]?
     @State private var loadingLaunchers = false
+    /// The model lists the form's model and effort pickers read (#26266).
+    @State private var catalogs = ExtensionModelCatalogs()
+
+    private struct CatalogTaskID: Equatable {
+        var manager: String?
+        var refs: [ExtensionModelCatalogRef]
+    }
 
     private struct PendingConfirmAction: Identifiable {
         var id: String
@@ -578,8 +605,16 @@ private struct ExtensionConfigEditorContent: View {
                             machines: scopedMachines,
                             launchers: launchers,
                             loadingLaunchers: loadingLaunchers,
+                            scopeFields: formFields,
+                            catalogs: catalogs,
                             onUpdate: { path, value in
                                 applyEdit(path: path, value: value)
+                            },
+                            onPickModel: { path, picked, scopeFields in
+                                pickModel(picked, at: path, scopeFields: scopeFields)
+                            },
+                            onPickLauncher: { path, picked, scopeFields in
+                                editLauncher(picked, at: path, scopeFields: scopeFields)
                             },
                             onConfirmAction: { id, title, message, action in
                                 pendingConfirm = PendingConfirmAction(id: id, title: title, message: message, onConfirm: action)
@@ -620,6 +655,12 @@ private struct ExtensionConfigEditorContent: View {
         .onChange(of: base) { _, newBase in refreshSchema(from: newBase) }
         .task(id: "\(base.ref.kind.rawValue):\(base.ref.id.rawValue):\(scopedManagerID ?? ""):\(IntegrationsPresentation.hasLauncherPickerField(formFields))") {
             await loadLaunchersIfNeeded()
+        }
+        .onChange(of: scopedManagerID) { catalogs.reset() }
+        // Again when a launcher or computer changes, or the assistant (whose lists the reset dropped).
+        .task(id: CatalogTaskID(manager: scopedManagerID, refs: ExtensionModelFields.referencedCatalogs(fields: formFields, config: activeConfig))) {
+            guard let load = catalogLoader else { return }
+            await catalogs.ensureAll(ExtensionModelFields.referencedCatalogs(fields: formFields, config: activeConfig), load: load)
         }
         .alert(
             pendingConfirm?.title ?? "",
@@ -663,11 +704,73 @@ private struct ExtensionConfigEditorContent: View {
     }
 
     private func applyEdit(path: [String], value: JSONValue?) {
-        let updated = ExtensionConfigMerge.setting(activeConfig, at: path, to: value)
+        commit(ExtensionConfigMerge.setting(activeConfig, at: path, to: value))
+    }
+
+    private func commit(_ updated: [String: JSONValue]) {
         if updated == (base.configuration ?? [:]) {
             Task { await store.send(.discardDraft(editor.ref)) }
         } else {
             Task { await store.send(.edit(editor.ref, .extensionConfiguration(updated))) }
+        }
+    }
+
+    // MARK: Linked model and effort fields (#26266)
+
+    private var catalogLoader: ExtensionModelCatalogs.Loader? {
+        guard let api = model.hub?.api.manager(scopedManagerID) else { return nil }
+        return { ref in try await ExtensionModel.readModelCatalog(api, ref) }
+    }
+
+    /// The settings as the store has them now (a pick that waited for a list must not edit an older copy).
+    private var currentConfig: [String: JSONValue] {
+        if let now = store.viewState.editor, now.ref == editor.ref, case .extensionConfiguration(let draft)? = now.draft { return draft }
+        return store.viewState.editor?.base?.configuration ?? base.configuration ?? [:]
+    }
+
+    private static func scope(of path: [String], in config: [String: JSONValue]) -> [String: JSONValue] {
+        path.count <= 1 ? config : ExtensionConfigMerge.value(in: config, at: Array(path.dropLast()))?.object ?? [:]
+    }
+
+    private static func setting(_ updates: [String: JSONValue?], in parent: [String], of config: [String: JSONValue]) -> [String: JSONValue] {
+        updates.reduce(config) { out, update in ExtensionConfigMerge.setting(out, at: parent + [update.key], to: update.value) }
+    }
+
+    /// Picks a model; the effort fields that follow it lose a level it doesn't take.
+    private func pickModel(_ picked: String?, at path: [String], scopeFields: [ExtensionField]) {
+        guard let name = path.last, let field = scopeFields.first(where: { $0.name == name }) else { return }
+        let config = activeConfig
+        let row = Self.scope(of: path, in: config)
+        let ref = ExtensionModelFields.catalogRef(model: field, in: row, fields: scopeFields)
+        var updates: [String: JSONValue?] = [name: picked.map(JSONValue.string)]
+        for clear in ExtensionModelFields.clearsAfterModelChange(fields: scopeFields, row: row, modelField: name, launcher: ref?.launcher ?? "",
+                                                                 newModel: picked ?? "", catalog: catalogs.entry(ref)?.catalog) {
+            updates.updateValue(nil, forKey: clear)
+        }
+        commit(Self.setting(updates, in: Array(path.dropLast()), of: config))
+    }
+
+    /// Every launcher edit, picked or typed (`ExtensionModelFields.launcherEdit`): the launcher now, and the models
+    /// and efforts that follow it and no longer apply once its list is known, if the row still names it then.
+    private func editLauncher(_ picked: String?, at path: [String], scopeFields: [ExtensionField]) {
+        guard let name = path.last else { return }
+        let parent = Array(path.dropLast())
+        let config = activeConfig
+        let edit = ExtensionModelFields.launcherEdit(picked, field: name, row: Self.scope(of: path, in: config), fields: scopeFields) {
+            catalogs.entry($0)?.catalog
+        }
+        guard !edit.updates.isEmpty else { return }
+        commit(Self.setting(edit.updates, in: parent, of: config))
+        guard let ref = edit.pending, let load = catalogLoader else { return }
+        Task {
+            await catalogs.ensure(ref, load: load)
+            let now = currentConfig
+            let row = Self.scope(of: path, in: now)
+            guard ExtensionModelFields.text(row, name) == ref.launcher, let catalog = catalogs.entry(ref)?.catalog else { return }
+            let later = ExtensionModelFields.clearsAfterLauncherChange(fields: scopeFields, row: row, launcherField: name,
+                                                                       newLauncher: ref.launcher, catalog: catalog)
+            guard !later.isEmpty else { return }
+            commit(Self.setting(Dictionary(uniqueKeysWithValues: later.map { ($0, JSONValue?.none) }), in: parent, of: now))
         }
     }
 }
@@ -681,8 +784,17 @@ private struct ExtensionConfigFieldSlice: View {
     let machines: [Machine]
     let launchers: [LauncherView]?
     let loadingLaunchers: Bool
+    /// The fields of the object it sits in: its model, effort and launcher siblings (#26266).
+    let scopeFields: [ExtensionField]
+    let catalogs: ExtensionModelCatalogs
     let onUpdate: ([String], JSONValue?) -> Void
+    let onPickModel: ([String], String?, [ExtensionField]) -> Void
+    let onPickLauncher: ([String], String?, [ExtensionField]) -> Void
     let onConfirmAction: (String, String, String, @escaping () -> Void) -> Void
+
+    private var scopeValues: [String: JSONValue] {
+        path.count <= 1 ? config : ExtensionConfigMerge.value(in: config, at: Array(path.dropLast()))?.object ?? [:]
+    }
 
     private var currentValue: JSONValue? {
         ExtensionConfigMerge.value(in: config, at: path)
@@ -737,122 +849,20 @@ private struct ExtensionConfigFieldSlice: View {
                         machines: machines,
                         launchers: launchers,
                         loadingLaunchers: loadingLaunchers,
+                        scopeFields: field.fields ?? [],
+                        catalogs: catalogs,
                         onUpdate: onUpdate,
+                        onPickModel: onPickModel,
+                        onPickLauncher: onPickLauncher,
                         onConfirmAction: onConfirmAction
                     )
                 }
 
             case "array":
-                switch IntegrationsPresentation.arrayControlKind(field, value: currentValue) {
-                case .machineSwitches:
-                    ExtensionMachineSwitchControl(
-                        field: field,
-                        value: currentValue,
-                        machines: machines,
-                        disabled: disabled,
-                        fieldID: fieldID,
-                        onUpdate: { onUpdate(path, $0) },
-                        onConfirmMachine: { machineID, machineName, confirm, action in
-                            onConfirmAction("\(path.joined(separator: ".")).\(machineID)", machineName, confirm, action)
-                        }
-                    )
-
-                case .enumMultiSelect:
-                    ExtensionEnumMultiSelectControl(
-                        field: field,
-                        choices: field.items?.enum ?? [],
-                        value: currentValue,
-                        disabled: disabled,
-                        fieldID: fieldID,
-                        onUpdate: { onUpdate(path, $0) }
-                    )
-
-                case .stringList:
-                    ExtensionStringListControl(
-                        field: field,
-                        value: currentValue,
-                        disabled: disabled,
-                        fieldID: fieldID,
-                        onUpdate: { onUpdate(path, $0) }
-                    )
-
-                case .preservedEntries:
-                    ExtensionPreservedEntryListRow(
-                        field: field,
-                        value: currentValue,
-                        fieldID: fieldID
-                    )
-                }
+                arrayControl
 
             default:
-                if let choices = field.enum, !choices.isEmpty {
-                    Picker(selection: Binding(
-                        get: { currentValue?.string ?? "" },
-                        set: { raw in
-                            if raw.isEmpty {
-                                onUpdate(path, nil)
-                            } else if let match = choices.first(where: { $0.id == raw }) {
-                                onUpdate(path, match.value)
-                            }
-                        }
-                    )) {
-                        Text("Not Set").tag("")
-                        ForEach(choices) { choice in
-                            Text(choice.label).lineLimit(1).tag(choice.id)
-                        }
-                    } label: {
-                        Text(field.label).lineLimit(2)
-                    }
-                    .disabled(disabled)
-                    .accessibilityIdentifier(fieldID)
-                } else if field.picksMachine {
-                    let pickerChoices = ExtensionPickerChoice.machines(
-                        field,
-                        current: currentValue?.string,
-                        machines: machines.map { ($0.id, $0.name, $0.os) }
-                    )
-                    ExtensionStringChoicePickerControl(
-                        label: field.label,
-                        choices: pickerChoices,
-                        value: currentValue?.string,
-                        disabled: disabled,
-                        fieldID: fieldID,
-                        onUpdate: { onUpdate(path, $0) }
-                    )
-                } else if field.picksLauncher, let launchers {
-                    let pickerChoices = ExtensionPickerChoice.launchers(
-                        current: currentValue?.string,
-                        launchers: launchers
-                    )
-                    ExtensionStringChoicePickerControl(
-                        label: field.label,
-                        choices: pickerChoices,
-                        value: currentValue?.string,
-                        disabled: disabled,
-                        fieldID: fieldID,
-                        onUpdate: { onUpdate(path, $0) }
-                    )
-                } else {
-                    Text(field.label).font(Theme.Font.labelStrong).foregroundStyle(.secondary)
-                    TextField(
-                        field.default?.string ?? field.label,
-                        text: Binding(
-                            get: { currentValue?.string ?? "" },
-                            set: { text in onUpdate(path, text.isEmpty ? nil : .string(text)) }
-                        )
-                    )
-                    .textInputAutocapitalization(.never)
-                    .autocorrectionDisabled()
-                    .keyboardType(field.format == "uri" ? .URL : field.format == "email" ? .emailAddress : .default)
-                    .disabled(disabled)
-                    .accessibilityIdentifier(fieldID)
-                    if field.picksLauncher, loadingLaunchers {
-                        Text("Loading launchers…")
-                            .font(Theme.Font.label)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-                }
+                stringControl
             }
 
             if let description = field.description, !description.isEmpty {
@@ -862,6 +872,152 @@ private struct ExtensionConfigFieldSlice: View {
             }
         }
         .padding(.vertical, Theme.Space.xxs)
+    }
+
+    @ViewBuilder private var arrayControl: some View {
+        switch IntegrationsPresentation.arrayControlKind(field, value: currentValue) {
+        case .machineSwitches:
+            ExtensionMachineSwitchControl(
+                field: field,
+                value: currentValue,
+                machines: machines,
+                disabled: disabled,
+                fieldID: fieldID,
+                onUpdate: { onUpdate(path, $0) },
+                onConfirmMachine: { machineID, machineName, confirm, action in
+                    onConfirmAction("\(path.joined(separator: ".")).\(machineID)", machineName, confirm, action)
+                }
+            )
+
+        case .enumMultiSelect:
+            ExtensionEnumMultiSelectControl(
+                field: field,
+                choices: field.items?.enum ?? [],
+                value: currentValue,
+                disabled: disabled,
+                fieldID: fieldID,
+                onUpdate: { onUpdate(path, $0) }
+            )
+
+        case .stringList:
+            ExtensionStringListControl(
+                field: field,
+                value: currentValue,
+                disabled: disabled,
+                fieldID: fieldID,
+                onUpdate: { onUpdate(path, $0) }
+            )
+
+        case .preservedEntries:
+            ExtensionPreservedEntryListRow(
+                field: field,
+                value: currentValue,
+                fieldID: fieldID
+            )
+        }
+    }
+
+    @ViewBuilder private var stringControl: some View {
+        if let choices = field.enum, !choices.isEmpty {
+            Picker(selection: Binding(
+                get: { currentValue?.string ?? "" },
+                set: { raw in
+                    if raw.isEmpty {
+                        onUpdate(path, nil)
+                    } else if let match = choices.first(where: { $0.id == raw }) {
+                        onUpdate(path, match.value)
+                    }
+                }
+            )) {
+                Text("Not Set").tag("")
+                ForEach(choices) { choice in
+                    Text(choice.label).lineLimit(1).tag(choice.id)
+                }
+            } label: {
+                Text(field.label).lineLimit(2)
+            }
+            .disabled(disabled)
+            .accessibilityIdentifier(fieldID)
+        } else if field.picksModel {
+            let ref = ExtensionModelFields.catalogRef(model: field, in: scopeValues, fields: scopeFields)
+            ExtensionModelPicker(
+                title: field.label,
+                value: currentValue?.string ?? "",
+                launcher: ref?.launcher ?? "",
+                entry: catalogs.entry(ref),
+                launchers: launchers?.map(\.name),
+                disabled: disabled,
+                identifier: fieldID,
+                onPick: { onPickModel(path, $0, scopeFields) }
+            )
+        } else if field.picksEffort {
+            let ref = ExtensionModelFields.catalogRef(effort: field, in: scopeValues, fields: scopeFields)
+            ExtensionEffortPicker(
+                title: field.label,
+                value: currentValue?.string ?? "",
+                launcher: ref?.launcher ?? "",
+                model: ExtensionModelFields.sibling(field.modelField, in: scopeValues, fields: scopeFields),
+                entry: catalogs.entry(ref),
+                disabled: disabled,
+                identifier: fieldID,
+                onPick: { onUpdate(path, $0.map(JSONValue.string)) }
+            )
+        } else if field.picksMachine {
+            let pickerChoices = ExtensionPickerChoice.machines(
+                field,
+                current: currentValue?.string,
+                machines: machines.map { ($0.id, $0.name, $0.os) }
+            )
+            ExtensionStringChoicePickerControl(
+                label: field.label,
+                choices: pickerChoices,
+                value: currentValue?.string,
+                disabled: disabled,
+                fieldID: fieldID,
+                onUpdate: { onUpdate(path, $0) }
+            )
+        } else if field.picksLauncher, let launchers {
+            let pickerChoices = ExtensionPickerChoice.launchers(
+                current: currentValue?.string,
+                launchers: launchers
+            )
+            // Through the launcher edit, as a typed one: its followers clear what no longer applies (#26266).
+            ExtensionStringChoicePickerControl(
+                label: field.label,
+                choices: pickerChoices,
+                value: currentValue?.string,
+                disabled: disabled,
+                fieldID: fieldID,
+                onUpdate: { onPickLauncher(path, $0?.string, scopeFields) }
+            )
+        } else {
+            Text(field.label).font(Theme.Font.labelStrong).foregroundStyle(.secondary)
+            TextField(
+                field.default?.string ?? field.label,
+                text: Binding(
+                    get: { currentValue?.string ?? "" },
+                    set: { text in
+                        // A launcher typed while the hub's launchers are not in edits as a picked one does.
+                        if field.format == "launcher" {
+                            onPickLauncher(path, text.isEmpty ? nil : text, scopeFields)
+                        } else {
+                            onUpdate(path, text.isEmpty ? nil : .string(text))
+                        }
+                    }
+                )
+            )
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+            .keyboardType(field.format == "uri" ? .URL : field.format == "email" ? .emailAddress : .default)
+            .disabled(disabled)
+            .accessibilityIdentifier(fieldID)
+            if field.picksLauncher, loadingLaunchers {
+                Text("Loading launchers…")
+                    .font(Theme.Font.label)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+        }
     }
 }
 

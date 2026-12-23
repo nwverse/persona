@@ -197,7 +197,7 @@ describe("buildUnifiedNotifications", () => {
         supervision: { supervisor: "dir-release", state: "needs_user", reviews: [{ at: "2026-12-01T12:55:00Z", verdict: "needs_user", reason: "Waiting on permission" }] },
         view: { phase: "needs_you", section: "needs_you", reason: "agent_asks", rank: 0 },
       },
-      // Held for_briefing to-do: still waiting, so not drawn, and must NOT appear as handled.
+      // Deferred owner decision: visible in Needs you, never duplicated in History while pending.
       {
         id: "todo_briefing",
         title: "Defer cleanup",
@@ -378,6 +378,8 @@ describe("runsToFallbackNotifications", () => {
     const mapped = runsToFallbackNotifications(runs);
     expect(mapped.map((n) => n.id)).toEqual(["run:r-ok", "run:r-fail"]);
     expect(mapped[0].kind).toBe("routine_push");
+    expect(mapped[0].run_status).toBeUndefined();
+    expect(runsToFallbackNotifications([{ ...runs[0], phase: "succeeded" }])[0].run_status).toBe("ok");
     expect(mapped[1].body).toBe("machine offline");
   });
 });

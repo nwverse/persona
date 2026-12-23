@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { t } from "../i18n";
 import { lastEditablePrompt, promptsOf, rewindBlock, rewindDone, rewindFailure, rewindSession, rewindTarget } from "./rewind";
 import { ApiError } from "./api";
 import type { Item, Session } from "./types";
@@ -118,7 +119,12 @@ describe("the request", () => {
   it("says when the hub or the device cannot", () => {
     expect(rewindFailure(new ApiError(404, "not found", {}))).toContain("不支持回退");
     expect(rewindFailure(new ApiError(403, "forbidden", {}))).toContain("完整权限");
-    expect(rewindFailure(new ApiError(409, "这台机器上的 personad 太旧", { code: "node_outdated" }))).toContain("太旧");
+    expect(rewindFailure(new ApiError(409, "这台电脑上的 Persona 太旧，还不会回退会话，需要重新部署", { code: "node_outdated" }))).toContain("太旧");
+  });
+
+  it("says when the checkpoints could not be read, so nothing changed (#36558)", () => {
+    const unreadable = new ApiError(409, "could not read the checkpoints: for-each-ref failed", { code: "checkpoints_unreadable" });
+    expect(rewindFailure(unreadable)).toBe(t("rewind.checkpoints_unreadable_failed"));
   });
 
   it("tells whether the files went back", () => {

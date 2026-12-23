@@ -7,7 +7,7 @@
 //     Card 5 (LarkSync relocated from top + Knowledge scope), Card 6 (PolicySummaryRow + Subscriptions).
 //   - L3 Related context: non-empty ConnectedWorkGroup + folded Agents driven in Feishu.
 //   - L4 App credentials & danger zone: folded custom Feishu credentials & lark-cli profile switcher + unified DangerZone with Dialog confirmations.
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { ConnectedWorkGroup, useExternalBindingSummary } from "../../../features/external-sources/ConnectedWorkGroup";
 import { PolicySummaryGroup } from "../../../features/external-sources/PolicySummaryRow";
 import { isExternalSourcesUnsupported } from "../../../features/external-sources/api";
@@ -20,10 +20,10 @@ import {
   type ConnectorTone, type HubConnector,
 } from "../../../lib/connectors";
 import {
-  botStateText, botStatus, botTone, configureBotMeeting, credentialsChanged, credentialsOf, credentialsUpdate,
+  botConfigured, botStateText, botStatus, botTone, configureBotMeeting, credentialsChanged, credentialsOf, credentialsUpdate, secretStored,
   DEFAULT_FEATURES, DEFAULT_NUDGE_AFTER, featureEdit, livePairing, nudgeChoices,
-  nudgeLabel, pairBot, pairingLeft, testBot, unpairBot, updateBot,
-  type BotCredentials, type BotFeatures, type FeishuBotStatus, type MeetingConfigureResult,
+  nudgeLabel, pairBot, pairingLeft, testBot, tokenSourceOf, unpairBot, updateBot,
+  type BotCredentials, type BotFeatures, type FeishuBotStatus, type MeetingConfigureResult, type TokenSource,
 } from "../../../lib/feishu-bot";
 import { ago, safeWebURL } from "../../../lib/format";
 import { ownedAssistant, type ScopedAssistantClient } from "../../../lib/scoped-assistant-api";
@@ -37,7 +37,7 @@ import { BindSteps, ChannelTargetControls } from "./ChannelControls";
 import { LarkCLIDocuments, LarkCLITriage, useActions } from "./ConnectorControls";
 import { SignInSteps } from "./ConnectorSignIn";
 import { LarkSyncSection } from "../LarkSyncSection";
-import { Group, Row, settingsInputClass, SettingsHint, Switch } from "../SettingsParts";
+import { Group, Row, settingsFieldClass, settingsInputClass, SettingsHint, Switch } from "../SettingsParts";
 import { useChannelController } from "./ChannelSection";
 import { ConnectorConnectionBlock } from "./ConnectorSection";
 import {
@@ -47,13 +47,24 @@ import {
 } from "./DetailShell";
 import { FEATURES, STEPS, TopicGroups } from "./FeishuBotControls";
 import { FeishuGroupAccess } from "./FeishuGroupAccess";
+import { MeetingRules } from "./MeetingRules";
+import { MEETING_AUTO_JOIN, projectMeetingAutoJoin } from "./meeting-auto-join-placements";
+import { usePublicUIPlacements } from "../../../lib/ui-placements-client";
+import { PHONE, useMedia } from "../../../lib/viewport";
+import { LarkCLIKeptHint, TokenProviderRows, TokenSourceChoiceRow, UseAnotherApp } from "./FeishuBotTokenSource";
 import { type IntegrationTarget } from "./model";
 import { DangerZone, DisclosureRow, SectionHeading } from "./primitives";
 import { withChannelAccess, type IntegrationDetailModel } from "./detailModel";
 import { useDetailConnectors } from "./useDetailConnectors";
-import { useScopedAssistant } from "./useScopedAssistant";
+import { useScopedAssistant } from "../../../lib/useScopedAssistant";
 
 const SOURCE_REPORT_DELAYS = [0, 1, 2, 5, 10, 15, 30, 60];
+
+function meetingConfigureReason(res: MeetingConfigureResult | null): string {
+  if (!res || res.ok) return "";
+  if (res.issue === "patch_scope") return t("settings-feishubot.meetings_configure_patch_scope");
+  return res.reason ?? "";
+}
 
 const BOT_DOT: Record<"green" | "red" | "orange", string> = {
   green: "bg-green",
@@ -534,6 +545,17 @@ export function FeishuBotDetail({
   const [deletedNotice, setDeletedNotice] = useState("");
   const [configuringMeetings, setConfiguringMeetings] = useState(false);
   const [meetingConfigResult, setMeetingConfigResult] = useState<MeetingConfigureResult | null>(null);
+  // The auto-join rules are an optional placement, hidden until the owner turns them on in Settings › Labs.
+  const rulesPlacements = usePublicUIPlacements();
+  const rulesPhone = useMedia(PHONE);
+  const rulesPlaced = useMemo(() => projectMeetingAutoJoin(rulesPlacements, rulesPhone ? "compact" : "regular"), [rulesPlacements, rulesPhone]);
+  // Where the app's tokens come from (FeishuBotTokenSource.tsx): the choice follows the hub's until the user picks the other.
+  const tokenView = useMemo(() => tokenSourceOf(status), [status]);
+  const [sourceChoice, setSourceChoice] = useState<TokenSource>(tokenView.source);
+  // While an extension supplies the tokens, the app and its platform stay as they are: another app is chosen by switching back
+  // to its App Secret (a test then never moves the bot to another app or ends its pairing).
+  const appLocked = tokenView.source === "extension" && sourceChoice === "extension";
+  useEffect(() => setSourceChoice(tokenView.source), [tokenView.source]);
 
   const runMeetingConfigure = async () => {
     setConfiguringMeetings(true);
@@ -542,8 +564,9 @@ export function FeishuBotDetail({
       setMeetingConfigResult(res);
       if (res.ok) {
         toast(t("settings-feishubot.meetings_configure_ok"), "ok");
-      } else if (res.reason) {
-        toast(res.reason, "error");
+      } else {
+        const msg = meetingConfigureReason(res);
+        if (msg) toast(msg, "error");
       }
     } catch (e) {
       toast(t("settings-feishubot.meetings_configure_failed", { error: errorText(e) }), "error");
@@ -564,7 +587,8 @@ export function FeishuBotDetail({
   const title = target.name ?? status?.bot_name ?? t("settings-feishubot.title");
   const description = target.description ?? t("settings-integrations.feishu_bot_description");
   const pairing = livePairing(status, now);
-  const noApp = Boolean(botEditable && status && !status.has_secret && !credentialsReadOnly);
+  const configured = botConfigured(status);
+  const noApp = Boolean(botEditable && status && !configured && !credentialsReadOnly);
   const serviceReadOnly = showService && !botEditable;
 
   // Determine channel settings link (avoid self-link back to feishu-bot).
@@ -625,8 +649,8 @@ export function FeishuBotDetail({
   const larkcliLacksPerm = Boolean(larkcli && (larkcli.status === "no_permission" || larkcliScopes.length > 0));
   const larkcliNeedsAuth = Boolean(larkcli && isEnabled(larkcli) && larkcli.status === "not_signed_in" && !noApp);
   const botErrorText = error || (status?.enabled && !status.connected && status.error ? status.error : "");
-  const showQuickTest = Boolean(botEditable && status?.has_secret && status.owner);
-  const showQuickPair = Boolean(botEditable && status?.has_secret && !status.owner && !pairing);
+  const showQuickTest = Boolean(botEditable && configured && status?.owner);
+  const showQuickPair = Boolean(botEditable && configured && !status?.owner && !pairing);
   const showQuickScan = Boolean(noApp && !scanStarted);
 
   const hasHeroStrip = Boolean(botErrorText || larkcliLacksPerm || larkcliNeedsAuth || showQuickTest || showQuickPair || showQuickScan);
@@ -706,7 +730,7 @@ export function FeishuBotDetail({
   const showSetupConnection = Boolean(
     connectorError ||
     (noApp && scanStarted) ||
-    (botEditable && status?.has_secret && !status.owner && pairing) ||
+    (botEditable && configured && !status?.owner && pairing) ||
     (!botEditable && larkcli),
   );
 
@@ -729,7 +753,7 @@ export function FeishuBotDetail({
           }}
         />
       )}
-      {botEditable && status?.has_secret && !status.owner && pairing && (
+      {botEditable && configured && !status?.owner && pairing && (
         <Group title={t("settings-feishubot.pairing")}>
           <div className="flex items-end gap-3 px-4 py-3">
             <div className="min-w-0 flex-1">
@@ -737,7 +761,7 @@ export function FeishuBotDetail({
               <div className="mt-1 font-mono text-2xl font-semibold tracking-widest text-ink tabular-nums select-all">{pairing.code}</div>
               <div className="mt-0.5 text-submeta text-ink-3 tabular-nums">{pairingLeft(pairing.expires_at, now)}</div>
             </div>
-            <Button icon="copy" onClick={() => void copyText(pairing.code).then(() => toast(t("settings-feishubot.code_copied"), "ok"))}>
+            <Button icon="copy" onClick={() => void copyText(pairing.code, { done: t("settings-feishubot.code_copied") })}>
               {t("settings-feishubot.copy_code")}
             </Button>
           </div>
@@ -766,19 +790,36 @@ export function FeishuBotDetail({
   const reportDelay = status?.source_report_delay_minutes;
   const fullReply = status?.source_report_full_reply;
   const canConfigureMeetings = Boolean(botEditable && status?.owner && features.meetings !== undefined);
+  const meetingFailureReason = meetingConfigureReason(meetingConfigResult);
   const meetingActionLink = meetingConfigResult
     ? safeWebURL(meetingConfigResult.apply_url || meetingConfigResult.console_url, true)
+    : "";
+  const meetingMaterialLink = meetingConfigResult
+    ? safeWebURL(meetingConfigResult.material_apply_url, true)
     : "";
   const advancedTuningCount = advancedFeatures.length + 1 + (fullReply !== undefined ? 1 : 0) + (reportDelay !== undefined ? 1 : 0) + (canConfigureMeetings ? 1 : 0);
 
   const renderFeatureRow = (f: (typeof FEATURES)[number]) => {
     const off = isFeatureDisabled(f.key, features);
+    // The auto-join rules depend on Join online meetings, so they sit right under it (inactive, saying why, while off),
+    // once the owner turned their optional placement on in Settings › Labs; only then does its description name them.
+    const rules = f.key === "meetings" && botEditable && Boolean(status?.owner) && rulesPlaced.shown;
+    const row = renderFeatureSwitch(f, off, rules ? t("settings-feishubot.feature_meetings_detail_with_rules") : f.detail);
+    if (f.key !== "meetings" || !botEditable || !status?.owner) return row;
+    return (
+      <Fragment key={f.key}>
+        {row}
+        {rulesPlaced.shown && <MeetingRules data-ui-placement={MEETING_AUTO_JOIN} client={client} joinOn={features.meetings ?? false} busy={saving} />}
+      </Fragment>
+    );
+  };
+  const renderFeatureSwitch = (f: (typeof FEATURES)[number], off: boolean, detail: string) => {
     return (
       <div key={f.key} className={cx("flex items-start gap-3 px-4 py-2.5", off && "opacity-50")}>
         <Icon name={f.icon} size={15} className="mt-0.5 shrink-0 text-accent" />
         <div className="min-w-0 flex-1">
           <div className="text-meta text-ink">{f.title}</div>
-          <div className="mt-0.5 text-submeta leading-snug text-ink-3">{f.detail}</div>
+          <div className="mt-0.5 text-submeta leading-snug text-ink-3">{detail}</div>
         </div>
         <Switch
           on={features[f.key] ?? false}
@@ -791,9 +832,9 @@ export function FeishuBotDetail({
   };
 
   const hasTargetControl = Boolean(channelDetail && !channelDetail.read_only && channelDetail.source !== "market" && channelDetail.target);
-  const hasTopics = Boolean(canDeliver && status?.has_secret && status.owner);
+  const hasTopics = Boolean(canDeliver && configured && status?.owner);
 
-  const channelSlot = (channelId && (hasTargetControl || hasTopics || (canDeliver && status?.has_secret) || channelCtl.error)) ? (
+  const channelSlot = (channelId && (hasTargetControl || hasTopics || (canDeliver && configured) || channelCtl.error)) ? (
     <>
       {channelCtl.error && (
         <Group>
@@ -820,7 +861,7 @@ export function FeishuBotDetail({
       {hasTopics && status && <FeishuGroupAccess status={status} saving={saving} client={client} />}
 
       {/* Card 3: Core notifications & interaction (6 core toggles + folded advanced tuning DisclosureRow) */}
-      {canDeliver && status?.has_secret && (
+      {canDeliver && configured && (
         <Group
           anchor="feishu-core-features"
           title={t("settings-integrations.feishu_card_core_features")}
@@ -852,9 +893,9 @@ export function FeishuBotDetail({
                       {t("settings-feishubot.meetings_configure_button")}
                     </Button>
                   </div>
-                  {meetingConfigResult && !meetingConfigResult.ok && meetingConfigResult.reason && (
+                  {meetingConfigResult && !meetingConfigResult.ok && meetingFailureReason && (
                     <div className="mt-2 ml-7 space-y-1.5 text-submeta text-orange">
-                      <div>{meetingConfigResult.reason}</div>
+                      <div>{meetingFailureReason}</div>
                       {meetingActionLink && (
                         <a
                           href={meetingActionLink}
@@ -867,25 +908,41 @@ export function FeishuBotDetail({
                       )}
                     </div>
                   )}
+                  {meetingMaterialLink && (
+                    <div className="mt-2 ml-7 text-submeta text-ink-3">
+                      <a
+                        href={meetingMaterialLink}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 text-accent underline underline-offset-2"
+                      >
+                        {t("settings-feishubot.meetings_configure_material_apply")}
+                      </a>
+                    </div>
+                  )}
                 </div>
               )}
-              <div className="flex items-start gap-3 px-4 py-2.5">
-                <Icon name="clock" size={15} className="mt-0.5 shrink-0 text-accent" />
-                <div className="min-w-0 flex-1">
-                  <div className="text-meta text-ink">{t("settings-feishubot.nudge_title")}</div>
-                  <div className="mt-0.5 text-submeta leading-snug text-ink-3">{t("settings-feishubot.nudge_detail")}</div>
+              <div className="flex flex-col gap-2 px-4 py-2.5 sm:flex-row sm:items-start sm:gap-3">
+                <div className="flex min-w-0 flex-1 items-start gap-3">
+                  <Icon name="clock" size={15} className="mt-0.5 shrink-0 text-accent" />
+                  <div className="min-w-0 flex-1">
+                    <div className="text-meta text-ink">{t("settings-feishubot.nudge_title")}</div>
+                    <div className="mt-0.5 text-submeta leading-snug text-ink-3">{t("settings-feishubot.nudge_detail")}</div>
+                  </div>
                 </div>
-                <select
-                  value={nudgeAfter}
-                  disabled={saving}
-                  aria-label={t("settings-feishubot.nudge_title")}
-                  onChange={(e) => void run(t("settings-feishubot.save_failed"), () => updateBot({ nudge_after: Number(e.target.value) }, client))}
-                  className={cx(settingsInputClass, "w-auto shrink-0")}
-                >
-                  {nudgeChoices(nudgeAfter).map((m) => (
-                    <option key={m} value={m}>{nudgeLabel(m)}</option>
-                  ))}
-                </select>
+                <div className="pl-7 sm:shrink-0 sm:pl-0">
+                  <select
+                    value={nudgeAfter}
+                    disabled={saving}
+                    aria-label={t("settings-feishubot.nudge_title")}
+                    onChange={(e) => void run(t("settings-feishubot.save_failed"), () => updateBot({ nudge_after: Number(e.target.value) }, client))}
+                    className={cx(settingsFieldClass, "w-auto max-sm:w-full")}
+                  >
+                    {nudgeChoices(nudgeAfter).map((m) => (
+                      <option key={m} value={m}>{nudgeLabel(m)}</option>
+                    ))}
+                  </select>
+                </div>
               </div>
               {fullReply !== undefined && (
                 <div className="flex items-start gap-3 px-4 py-2.5">
@@ -904,25 +961,29 @@ export function FeishuBotDetail({
                 </div>
               )}
               {reportDelay !== undefined && (
-                <div className="flex items-start gap-3 px-4 py-2.5">
-                  <Icon name="clock" size={15} className="mt-0.5 shrink-0 text-accent" />
-                  <div className="min-w-0 flex-1">
-                    <div className="text-meta text-ink">{t("settings-feishubot.source_report_delay_title")}</div>
-                    <div className="mt-0.5 text-submeta leading-snug text-ink-3">{t("settings-feishubot.source_report_delay_detail")}</div>
+                <div className="flex flex-col gap-2 px-4 py-2.5 sm:flex-row sm:items-start sm:gap-3">
+                  <div className="flex min-w-0 flex-1 items-start gap-3">
+                    <Icon name="clock" size={15} className="mt-0.5 shrink-0 text-accent" />
+                    <div className="min-w-0 flex-1">
+                      <div className="text-meta text-ink">{t("settings-feishubot.source_report_delay_title")}</div>
+                      <div className="mt-0.5 text-submeta leading-snug text-ink-3">{t("settings-feishubot.source_report_delay_detail")}</div>
+                    </div>
                   </div>
-                  <select
-                    value={reportDelay}
-                    disabled={saving}
-                    aria-label={t("settings-feishubot.source_report_delay_title")}
-                    onChange={(e) => void run(t("settings-feishubot.save_failed"), () => updateBot({ source_report_delay_minutes: Number(e.target.value) }, client))}
-                    className={cx(settingsInputClass, "w-auto min-h-11 shrink-0")}
-                  >
-                    {[...new Set([...SOURCE_REPORT_DELAYS, reportDelay])].sort((a, b) => a - b).map((minutes) => (
-                      <option key={minutes} value={minutes}>
-                        {minutes === 0 ? t("settings-feishubot.source_report_delay_now") : t("settings-feishubot.source_report_delay_minutes", { minutes })}
-                      </option>
-                    ))}
-                  </select>
+                  <div className="pl-7 sm:shrink-0 sm:pl-0">
+                    <select
+                      value={reportDelay}
+                      disabled={saving}
+                      aria-label={t("settings-feishubot.source_report_delay_title")}
+                      onChange={(e) => void run(t("settings-feishubot.save_failed"), () => updateBot({ source_report_delay_minutes: Number(e.target.value) }, client))}
+                      className={cx(settingsFieldClass, "w-auto max-sm:w-full")}
+                    >
+                      {[...new Set([...SOURCE_REPORT_DELAYS, reportDelay])].sort((a, b) => a - b).map((minutes) => (
+                        <option key={minutes} value={minutes}>
+                          {minutes === 0 ? t("settings-feishubot.source_report_delay_now") : t("settings-feishubot.source_report_delay_minutes", { minutes })}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
                 </div>
               )}
             </div>
@@ -1060,6 +1121,9 @@ export function FeishuBotDetail({
 
   const credSummary = [
     status?.app_id ? shortAppID(status.app_id) : "",
+    tokenView.source === "extension"
+      ? tokenView.providerName ? t("settings-feishubot.token_summary", { provider: tokenView.providerName }) : t("settings-feishubot.token_summary_none")
+      : "",
     profileInUse ? t("settings-feishubot.larkcli_profile_using", { name: profileInUse }) : "",
   ].filter(Boolean).join(" · ");
 
@@ -1075,7 +1139,7 @@ export function FeishuBotDetail({
         <Row label="App ID">
           <input
             value={form.appID}
-            disabled={credentialsReadOnly}
+            disabled={credentialsReadOnly || appLocked}
             onChange={(e) => edit({ ...form, appID: e.target.value })}
             placeholder={t("settings-feishubot.required")}
             aria-label="App ID"
@@ -1084,22 +1148,31 @@ export function FeishuBotDetail({
             className={cx(settingsInputClass, "max-w-[240px] font-mono")}
           />
         </Row>
-        <Row label="App Secret">
+        <TokenSourceChoiceRow
+          choice={sourceChoice}
+          onChoice={(next) => { setCredError(""); setSourceChoice(next); }}
+          view={tokenView}
+          disabled={credentialsReadOnly || saving}
+        />
+        {sourceChoice === "secret" && <Row label="App Secret">
           <input
             type="password"
             value={form.appSecret}
             disabled={credentialsReadOnly}
             onChange={(e) => edit({ ...form, appSecret: e.target.value })}
-            placeholder={status?.has_secret ? t("settings-feishubot.secret_saved") : t("settings-feishubot.required")}
+            placeholder={secretStored(status) ? t("settings-feishubot.secret_saved") : t("settings-feishubot.required")}
             aria-label="App Secret"
             autoComplete="new-password"
             className={cx(settingsInputClass, "max-w-[240px]")}
           />
-        </Row>
+        </Row>}
+        {sourceChoice === "secret" && tokenView.source === "extension" && (
+          <SettingsHint>{t("settings-feishubot.token_back_to_secret")}</SettingsHint>
+        )}
         <Row label={t("settings-feishubot.platform")}>
           <select
             value={form.domain}
-            disabled={credentialsReadOnly}
+            disabled={credentialsReadOnly || appLocked}
             onChange={(e) => edit({ ...form, domain: e.target.value })}
             aria-label={t("settings-feishubot.platform")}
             className={cx(settingsInputClass, "max-w-[240px]")}
@@ -1109,12 +1182,35 @@ export function FeishuBotDetail({
             {form.domain !== "feishu" && form.domain !== "lark" && <option value={form.domain}>{form.domain}</option>}
           </select>
         </Row>
+        {appLocked && <SettingsHint>{t("settings-feishubot.token_app_locked")}</SettingsHint>}
+        {appLocked && !credentialsReadOnly && status?.app_id && (
+          <UseAnotherApp
+            appID={status.app_id}
+            owner={status.owner ? status.owner.name || t("settings-feishubot.lark_user") : undefined}
+            client={client}
+            disabled={saving}
+            run={feishuCtl.run}
+          />
+        )}
+        {sourceChoice === "extension" && (
+          <TokenProviderRows
+            view={tokenView}
+            form={form}
+            client={client}
+            savedAppID={status?.app_id ?? ""}
+            paired={Boolean(status?.owner)}
+            larkcli={Boolean(larkcli)}
+            disabled={credentialsReadOnly || saving}
+            run={feishuCtl.run}
+            reloadAll={() => feishuCtl.reloadAll()}
+          />
+        )}
         {credError && <SettingsHint alert>{credError}</SettingsHint>}
-        <div className="flex justify-end px-4 py-2.5">
+        {sourceChoice === "secret" && <div className="flex justify-end px-4 py-2.5">
           <Button
             tone="accent"
             busy={saving && changed}
-            disabled={credentialsReadOnly || !changed || !form.appID.trim() || saving}
+            disabled={credentialsReadOnly || !changed || !form.appID.trim() || saving || (tokenView.source === "extension" && !form.appSecret.trim())}
             onClick={() => {
               setCredError("");
               void run(
@@ -1134,11 +1230,14 @@ export function FeishuBotDetail({
           >
             {t("settings-feishubot.verify_save")}
           </Button>
-        </div>
+        </div>}
         <p className="px-4 py-2 text-submeta leading-relaxed text-ink-3">
-          {t(credentialsReadOnly
-            ? "settings-feishubot.credentials_managed"
-            : "settings-feishubot.credentials_secret_note")}
+          {/* With manager.json still holding a secret, "no App Secret is stored" would be wrong: the caution above says so instead. */}
+          {credentialsReadOnly
+            ? t("settings-feishubot.credentials_managed")
+            : sourceChoice === "extension"
+              ? (tokenView.configSecretIgnored ? "" : t("settings-feishubot.token_extension_secret_note"))
+              : t("settings-feishubot.credentials_secret_note")}
           {larkcli && (
             <>
               <br />
@@ -1169,6 +1268,7 @@ export function FeishuBotDetail({
             )}
           </Row>
         )}
+        <LarkCLIKeptHint larkcli={profile} />
 
         <div className="px-4 py-2.5">
           <div className="mb-1.5 text-label font-medium text-ink-3">{t("settings-feishubot.howto")}</div>
@@ -1184,7 +1284,7 @@ export function FeishuBotDetail({
     </DisclosureRow>
   ) : undefined;
 
-  const canUnpair = Boolean(botEditable && status?.has_secret && status.owner);
+  const canUnpair = Boolean(botEditable && configured && status?.owner);
   const canDeleteData = Boolean(botEditable && larkcli && storesData(larkcli));
   const canDeleteArchive = Boolean(botEditable && larkcli && larkcli.archive !== undefined);
   const showDanger = canUnpair || canDeleteData || canDeleteArchive;

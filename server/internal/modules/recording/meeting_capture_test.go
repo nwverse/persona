@@ -2,6 +2,7 @@ package recording
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -481,4 +482,363 @@ func TestCapturePortStop(t *testing.T) {
 	if active, err := cap.ActiveCaptures(ctx, recordingwire.CaptureKindLark); err != nil || len(active) != 0 {
 		t.Fatalf("expected no active captures left: %+v %v", active, err)
 	}
+}
+
+func TestCaptureCardPersistenceLiveSnapshotAndMinutesPushSuppression(t *testing.T) {
+	h := newHubFixture(t)
+	ctx := context.Background()
+	cap := h.s.Capture()
+
+	started := time.Now().UTC().Add(-3 * time.Minute).Truncate(time.Second)
+	u := larkUpload(1, started, false)
+	u.Transcription = recordingwire.TranscriptionDevice
+	u.SetRoom(recordingwire.AttendanceListener)
+	if _, err := cap.Put(ctx, meetingRec, u); err != nil {
+		t.Fatalf("Put 1: %v", err)
+	}
+
+	// Persist card message and chat IDs, then verify subsequent uploads without them preserve them.
+	if err := cap.UpdateCaptureCard(ctx, meetingRec, "om_card_1", "oc_owner_1"); err != nil {
+		t.Fatalf("UpdateCaptureCard: %v", err)
+	}
+	u2 := larkUpload(2, started, false)
+	u2.Transcription = recordingwire.TranscriptionDevice
+	u2.SetRoom(recordingwire.AttendanceListener)
+	if _, err := cap.Put(ctx, meetingRec, u2); err != nil {
+		t.Fatalf("Put 2: %v", err)
+	}
+
+	actives, err := cap.ActiveCaptures(ctx, recordingwire.CaptureKindLark)
+	if err != nil || len(actives) != 1 || actives[0].Capture.CardMessageID != "om_card_1" || actives[0].Capture.CardChatID != "oc_owner_1" {
+		t.Fatalf("ActiveCaptures did not preserve card IDs: %+v %v", actives, err)
+	}
+
+	// AppendLive adds device-mode captions into live.json, and LiveSnapshot returns topics/highlights/artifacts/card ID.
+	nextPos, err := cap.AppendLive(ctx, meetingRec, 0, []recordingwire.LiveSegment{
+		{Start: 1, End: 4, Text: "Alice: We ship the beta on Friday."},
+	})
+	if err != nil || nextPos != 1 {
+		t.Fatalf("AppendLive = (%d, %v), want (1, nil)", nextPos, err)
+	}
+	if _, err := writersOf(h.engine()).TopicsSet(meetingRec, []recordingwire.LiveTopic{
+		{Title: "Beta launch", State: recordingwire.TopicCurrent, Note: "Friday target"},
+	}, started.Add(time.Minute)); err != nil {
+		t.Fatalf("TopicsSet: %v", err)
+	}
+	if _, _, err := cap.UpsertArtifact(ctx, meetingRec, recordingwire.ArtifactUpsert{
+		ID:     "share:sh1",
+		Kind:   recordingwire.ArtifactDoc,
+		Source: recordingwire.ArtifactSourceMagicShare,
+		Title:  "Launch Checklist",
+		URL:    "https://docs.example.test/docx/launch",
+		Sharer: "Alice",
+	}); err != nil {
+		t.Fatalf("UpsertArtifact: %v", err)
+	}
+
+	snap, err := cap.LiveSnapshot(ctx, meetingRec)
+	if err != nil {
+		t.Fatalf("LiveSnapshot: %v", err)
+	}
+	if snap.CardMessageID != "om_card_1" || snap.LiveLinesCount != 1 || len(snap.Topics) != 1 || len(snap.Artifacts) != 1 {
+		t.Fatalf("unexpected LiveSnapshot: %+v", snap)
+	}
+
+	// Verify minutesWritten routes Lark meeting-bot recordings through the registered Capture minutes handler,
+	// suppresses generic ChannelsPushed (Feishu push), and keeps Notify + non-Feishu ChannelPushTo.
+	var deliveredRec recordingwire.Recording
+	var deliveredMin recordingwire.Minutes
+	cap.RegisterMinutesHandler(recordingwire.CaptureKindLark, func(_ context.Context, r recordingwire.Recording, m recordingwire.Minutes) bool {
+		deliveredRec = r
+		deliveredMin = m
+		return true
+	})
+
+	larkRec := recordingwire.Recording{
+		ID:     recordingwire.ID(meetingRec),
+		Device: recordingwire.DeviceLark,
+		Title:  "Weekly Sync",
+		Conv: &recordingwire.Meeting{
+			Capture: &recordingwire.MeetingCapture{Kind: recordingwire.CaptureKindLark, CardMessageID: "om_card_1"},
+		},
+	}
+	mins := recordingwire.Minutes{Version: 1, Title: "Weekly Sync"}
+	h.s.minutesWritten(ctx, larkRec, mins)
+
+	if deliveredRec.ID != larkRec.ID || deliveredMin.Version != 1 {
+		t.Fatalf("Capture minutes handler not invoked for Lark recording: rec=%+v min=%+v", deliveredRec, deliveredMin)
+	}
+	waitFor(t, "non-Feishu plugin channel push called", func() bool {
+		h.s.mu.Lock()
+		defer h.s.mu.Unlock()
+		return h.s.channelPushToCnt == 1
+	})
+	h.s.mu.Lock()
+	gotChannelsPushed := h.s.channelsPushedCnt
+	h.s.mu.Unlock()
+	if gotChannelsPushed != 0 {
+		t.Fatalf("ChannelsPushed called %d times for Lark recording, want 0 (must not send legacy Feishu card)", gotChannelsPushed)
+	}
+
+	// Phone recordings must still use ChannelsPushed and never call the Lark capture minutes handler.
+	deliveredRec = recordingwire.Recording{}
+	h.s.minutesWritten(ctx, recordingwire.Recording{ID: recordingwire.ID(meetingOther), Device: "phone", Title: "In-person"}, mins)
+	if deliveredRec.ID != "" {
+		t.Fatalf("Capture minutes handler should not be called for phone recordings: %+v", deliveredRec)
+	}
+	h.s.mu.Lock()
+	gotChannelsPushed = h.s.channelsPushedCnt
+	h.s.mu.Unlock()
+	if gotChannelsPushed != 1 {
+		t.Fatalf("ChannelsPushed called %d times for phone recording, want 1", gotChannelsPushed)
+	}
+}
+
+// A capture keeps whom its meeting was recorded for once it is said, and never another: a later upload without it
+// keeps it, and one that says another owner changes nothing. The recordings going on and the live snapshot read it.
+func TestCaptureKeepsWhomItsMeetingIsForOnce(t *testing.T) {
+	h := newHubFixture(t)
+	ctx := context.Background()
+	cap := h.s.Capture()
+	started := time.Now().UTC().Add(-3 * time.Minute).Truncate(time.Second)
+
+	owner := func() (recordingwire.CaptureOwnerID, recordingwire.CaptureOwnerID) {
+		t.Helper()
+		actives, err := cap.ActiveCaptures(ctx, recordingwire.CaptureKindLark)
+		if err != nil || len(actives) != 1 {
+			t.Fatalf("ActiveCaptures = %+v, %v", actives, err)
+		}
+		snap, err := cap.LiveSnapshot(ctx, meetingRec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return actives[0].Capture.Owner, snap.Owner
+	}
+	put := func(rev int64, who recordingwire.CaptureOwnerID) {
+		t.Helper()
+		u := larkUpload(rev, started, false)
+		u.Capture.Owner = who
+		if _, err := cap.Put(ctx, meetingRec, u); err != nil {
+			t.Fatalf("Put %d: %v", rev, err)
+		}
+	}
+
+	put(1, "") // a pick not let in for good yet: not known
+	if a, s := owner(); a != "" || s != "" {
+		t.Fatalf("before it is said: %q, %q", a, s)
+	}
+	put(2, " ou_alice ")
+	for i, who := range []recordingwire.CaptureOwnerID{"", "ou_bob"} {
+		put(int64(3+i), who)
+		if a, s := owner(); a != "ou_alice" || s != "ou_alice" {
+			t.Fatalf("after an upload saying %q: %q, %q; want ou_alice kept", who, a, s)
+		}
+	}
+	// An upload's answer says whom the recording is for, as kept (the meeting bot's session takes it from there), and a
+	// document its room reads is read for that owner.
+	u := larkUpload(5, started, false)
+	u.Capture.Owner = "ou_bob"
+	got, err := cap.Put(ctx, meetingRec, u)
+	if err != nil || got.Meeting == nil || got.Meeting.Capture == nil || got.Meeting.Capture.Owner != "ou_alice" {
+		t.Fatalf("an upload's answer = %+v, %v; want its meeting's capture keeping ou_alice", got.Meeting, err)
+	}
+	var reads []recordingwire.CaptureDocRead
+	cap.RegisterDocReader(recordingwire.CaptureKindLark, func(_ context.Context, in recordingwire.CaptureDocRead) (recordingwire.CaptureDoc, bool, error) {
+		reads = append(reads, in)
+		return recordingwire.CaptureDoc{URL: in.URL, Content: "body"}, true, nil
+	})
+	h.s.RoomToolCall(ctx, meetingRec, toolMeetingReadDoc, json.RawMessage(`{"url":"https://docs.example.com/docx/doc1"}`))
+	if len(reads) != 1 || reads[0].Owner != "ou_alice" || string(reads[0].RecordingID) != meetingRec {
+		t.Fatalf("the room's document was read as %+v, want for recording %s and ou_alice", reads, meetingRec)
+	}
+}
+
+func TestCaptureFeedSpeakingOffSuppliesFinalTextForEchoAndTimeline(t *testing.T) {
+	h := newHubFixture(t)
+	h.tr.set(func(f *fakeTranscriber) {
+		f.live = jobScript{lines: mixedLines, interim: true}
+	})
+	cap := h.s.Capture()
+	ctx := t.Context()
+
+	started := time.Now().Add(-30 * time.Second).UTC().Truncate(time.Second)
+	u := larkUpload(1, started, false)
+	if put, err := cap.Put(ctx, meetingRec, u); err != nil || put.Status != recordingwire.RecordingStored {
+		t.Fatalf("Put: %+v %v", put, err)
+	}
+
+	col := &captureCollector{}
+	feed, err := cap.OpenFeed(ctx, meetingRec, col.callbacks())
+	if err != nil {
+		t.Fatalf("OpenFeed: %v", err)
+	}
+	defer feed.Close()
+
+	if err := feed.Start(&recordingwire.Timeline{Roles: []recordingwire.TimelineRole{{At: 0, Attendance: recordingwire.AttendanceParticipant}}}); err != nil {
+		t.Fatalf("feed.Start: %v", err)
+	}
+	waitFor(t, "ready", func() bool {
+		col.mu.Lock()
+		defer col.mu.Unlock()
+		return len(col.ready) == 1
+	})
+
+	// Stream first line, then open Speaking with empty text (streaming voice start) and supply full text on Speaking(false).
+	sendPCMChunks(t, feed, pcmForSeconds(1.6))
+	waitFor(t, "first line", func() bool {
+		col.mu.Lock()
+		defer col.mu.Unlock()
+		return len(col.lines) == 1
+	})
+	if err := feed.Speaking(true, 1.8, ""); err != nil {
+		t.Fatalf("Speaking(true): %v", err)
+	}
+	sendPCMChunks(t, feed, pcmForSeconds(3.0))
+	waitFor(t, "held lines during speaking", func() bool {
+		return h.runHas(meetingRec, func(r *hubRun) bool { return len(r.held) == 2 })
+	})
+	finalSpoken := "Sure. " + mixedLines[1].text
+	if err := feed.Speaking(false, 3.2, finalSpoken); err != nil {
+		t.Fatalf("Speaking(false): %v", err)
+	}
+	waitFor(t, "echo suppressed using final text supplied on Speaking(false)", func() bool {
+		return slices.Equal(col.lineTexts(), []string{mixedLines[0].text, mixedLines[2].text})
+	})
+
+	m, _, err := writersOf(h.engine()).MeetingRead(meetingRec)
+	if err != nil {
+		t.Fatalf("MeetingRead: %v", err)
+	}
+	if m.Transcription == nil || m.Transcription.Timeline == nil || len(m.Transcription.Timeline.Speaking) != 1 {
+		t.Fatalf("expected 1 spoken span in timeline, got %+v", m.Transcription)
+	}
+	gotSpan := m.Transcription.Timeline.Speaking[0]
+	if gotSpan.Text != finalSpoken || gotSpan.Start != 1.8 || gotSpan.End != 3.2 {
+		t.Fatalf("spoken span = %+v, want Start=1.8 End=3.2 Text=%q", gotSpan, finalSpoken)
+	}
+}
+
+// A feed replaced while it is still attached takes its speak state and its caption with it (#37739): its own detach
+// comes after the replacement and finds another feed, so it cannot clear them. The live view's room part is told
+// once when the replaced feed had said whether it can speak, and not at all when it had not; a same feed attached
+// again keeps its state, and the replaced feed's late detach leaves the new feed's alone.
+func TestCaptureReplacedFeedLeavesNoSpeakState(t *testing.T) {
+	ctx := context.Background()
+	// roomEvents counts the room events a feed's speak state sends, which carry no revisions (the batched events of
+	// meetingLiveFlush, which a stored change of meeting.json may send at any time, all do).
+	roomEvents := func(h *hubFixture) int {
+		n := 0
+		for _, ev := range h.f.liveEventsOf(meetingRec) {
+			if _, batched := ev["revs"]; batched {
+				continue
+			}
+			if changed, _ := ev["changed"].([]any); slices.Contains(changed, any(recordingwire.PartRoom)) {
+				n++
+			}
+		}
+		return n
+	}
+	// open puts the recording in hub mode (once) and opens a started feed: the feed and its peer on the run.
+	open := func(h *hubFixture) (recordingwire.CaptureFeed, audioPeer) {
+		t.Helper()
+		cap := h.s.Capture()
+		if h.s.hubRunOf(meetingRec) == nil {
+			if _, err := cap.Put(ctx, meetingRec, larkUpload(1, time.Now().UTC().Add(-time.Minute), false)); err != nil {
+				t.Fatalf("Put: %v", err)
+			}
+		}
+		f, err := cap.OpenFeed(ctx, meetingRec, (&captureCollector{}).callbacks())
+		if err != nil {
+			t.Fatalf("OpenFeed: %v", err)
+		}
+		t.Cleanup(func() { _ = f.Close() })
+		if err := f.Start(nil); err != nil {
+			t.Fatalf("Start: %v", err)
+		}
+		r := h.s.hubRunOf(meetingRec)
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return f, r.phone
+	}
+	state := func(h *hubFixture) (canSpeak bool, why recordingwire.SpeakUnavailable, interim bool) {
+		r := h.s.hubRunOf(meetingRec)
+		r.mu.Lock()
+		defer r.mu.Unlock()
+		return r.canSpeak, r.speakWhy, r.interim != nil
+	}
+
+	t.Run("speaking feed", func(t *testing.T) {
+		h := newHubFixture(t)
+		f1, p1 := open(h)
+		f1.SetCanSpeak(true)
+		r := h.s.hubRunOf(meetingRec)
+		r.mu.Lock()
+		r.interimLocked(0.5, "a caption of the first feed")
+		r.mu.Unlock()
+
+		before := roomEvents(h)
+		if code := r.attach(p1); code != "" { // the same feed again: nothing of it goes
+			t.Fatalf("attach the same feed: %q", code)
+		}
+		if can, _, interim := state(h); !can || !interim || roomEvents(h) != before {
+			t.Fatalf("the same feed attached again: can speak %v, caption %v, room events %d → %d", can, interim, before, roomEvents(h))
+		}
+
+		f2, p2 := open(h)
+		if can, why := r.speakState(); can || why != "" {
+			t.Fatalf("after the replacement the run says can speak %v (%q)", can, why)
+		}
+		if can, why, interim := state(h); can || why != "" || interim {
+			t.Fatalf("after the replacement: can speak %v, why %q, caption %v", can, why, interim)
+		}
+		if got := roomEvents(h); got != before+1 {
+			t.Fatalf("room events %d → %d, want one for the replaced feed's speak state", before, got)
+		}
+
+		f2.SetSpeakUnavailable(recordingwire.SpeakVoiceOutdated)
+		r.detach(p1, false) // the replaced feed's late detach
+		if can, why := r.speakState(); can || why != recordingwire.SpeakVoiceOutdated {
+			t.Fatalf("the new feed's state after the old one's detach: %v %q", can, why)
+		}
+		if r.phone != p2 {
+			t.Fatal("the old feed's detach took the new feed off the run")
+		}
+	})
+
+	t.Run("refused feed", func(t *testing.T) {
+		h := newHubFixture(t)
+		f1, _ := open(h)
+		f1.SetSpeakUnavailable(recordingwire.SpeakRealtimeRefused)
+		if !h.runHas(meetingRec, func(r *hubRun) bool { return r.fallback }) {
+			t.Fatal("a refused feed starts the fallback")
+		}
+		before := roomEvents(h)
+		open(h)
+		if got := roomEvents(h); got != before+1 {
+			t.Fatalf("room events %d → %d, want one for the replaced feed's refusal", before, got)
+		}
+		if can, why := h.s.hubRunOf(meetingRec).speakState(); can || why != "" {
+			t.Fatalf("the new feed inherits the refusal: %v %q", can, why)
+		}
+		// The hub's sentences end the fallback; the next check must not start it again for a refusal that went.
+		r := h.s.hubRunOf(meetingRec)
+		r.mu.Lock()
+		r.setFallbackLocked(false)
+		r.fallbackCheckLocked(time.Now())
+		fallback := r.fallback
+		r.mu.Unlock()
+		if fallback {
+			t.Fatal("the replaced feed's refusal started the fallback on the new feed")
+		}
+	})
+
+	t.Run("feed that said nothing", func(t *testing.T) {
+		h := newHubFixture(t)
+		open(h)
+		before := roomEvents(h)
+		open(h)
+		if got := roomEvents(h); got != before {
+			t.Fatalf("room events %d → %d, want none: the replaced feed had no speak state", before, got)
+		}
+	})
 }

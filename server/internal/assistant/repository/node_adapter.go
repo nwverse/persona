@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/repositorywire"
+	"github.com/nwverse/persona/server/internal/taskworkspace"
 )
 
 func (r Registry) nodeRepoGet(ctx context.Context, info ProviderInfo, remote string, check bool) (Parsed, error) {
@@ -64,9 +65,9 @@ func (r Registry) NodeReviewStatus(ctx context.Context, repo Identity, url strin
 	}
 	if !registration.Allows(repositorywire.AdapterOpPRGet) {
 		if link.State == "" {
-			return ReviewStatus{}, ErrReviewUnsupported
+			return ReviewStatus{Repository: repo, CanonicalURL: link.CanonicalURL}, ErrReviewUnsupported
 		}
-		return ReviewStatus{State: string(link.State), Title: link.Title}, nil
+		return ReviewStatus{State: string(link.State), Title: link.Title, Repository: repo, CanonicalURL: link.CanonicalURL}, nil
 	}
 	host, _ := RemoteHost(repo.InstanceURL)
 	detail, _, err := callNodeAdapter[repositorywire.AdapterPRGetResult](ctx, r.NodeAdapters, repo.Provider, []string{host}, repositorywire.AdapterOpPRGet,
@@ -82,11 +83,18 @@ func (r Registry) NodeReviewStatus(ctx context.Context, repo Identity, url strin
 		return ReviewStatus{}, err
 	}
 	status.Title = cmp.Or(ObservedLinkTitle(detail.Title), link.Title)
+	status.Repository, status.CanonicalURL = repo, link.CanonicalURL
 	status.Draft, status.Mergeable = detail.Draft, detail.Mergeable
 	status.ReviewState, status.CIState = detail.ReviewState, detail.CIState
 	status.UpdatedAt, _ = time.Parse(time.RFC3339, detail.UpdatedAt)
 	if status.Merged() {
 		status.TerminalAt, _ = time.Parse(time.RFC3339, detail.MergedAt)
+		if detail.CanonicalURL == link.CanonicalURL && detail.Number == link.Number {
+			proof := taskworkspace.MergeProof{Repository: repo, PRURL: detail.CanonicalURL, HeadOID: repositorywire.CommitOID(detail.HeadSHA), ResultOID: repositorywire.CommitOID(detail.MergeCommit), MergedAt: status.TerminalAt}
+			if proof.Valid() {
+				status.MergeProof = &proof
+			}
+		}
 	}
 	return status, nil
 }

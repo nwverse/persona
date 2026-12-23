@@ -40,7 +40,7 @@ The Inbox is the busiest single domain on every side, and most of its changes al
   hook (1045); `assistant/bus.go` the needs-you tell after each handshake (292-298) and the dispatch to `inboxRequest`
   (696); `assistant/tools.go` five names in `toolNames` (38-39) and five `runTool` cases (221-230); `extwire/scopes.go`
   the 31 Inbox scope entries (22-52); `assistant/handler.go` four Inbox methods on `Handler` (99-105), called only from
-  `assistant/inbox_bus.go`.
+  `assistant/inbox_hub.go`.
 - **Ten files outside the Inbox core** (`inbox*.go` less the task bridge's files) **reach its in-memory state**
   (`inboxBook`, `s.inbox`). Five write no item: `assistant/context.go` (`followingInboxItems`, 529-532),
   `assistant/tasks_draft_decisions.go` (88-89, 111-118), `assistant/service.go` (350), and through `b := &s.inbox`
@@ -97,7 +97,7 @@ a communication center. "Inbox" is the user-facing Inbox, not #7563's durable in
   AppInbox calls. No step moves their code, so `docs/design/proposals/inbox-sources-migration.md` ("Order") goes on as
   designed: the issues of P1-P5, M1 and M2 are closed; M3 (Lark) and M4 (mail) remain.
 - **The hub**, which no step changes. It relays the routes, merges, pages and localizes lists, merges deltas, caches
-  answers, and keeps reply and hand-off receipts and the roster's needs-you count. `hub/bus_forward.go` picks Inbox
+  answers, and keeps reply and hand-off receipts and the roster's needs-you count. `hub/bus_broadcast.go` picks Inbox
   answers by path (`strings.HasPrefix(r.URL.Path, "/api/v1/inbox")` at 245, with `/api/v1/translate` beside it);
   comments in `hub/inbox_answers.go`, `hub/inbox_delta.go` and `hub/inbox_forms.go` name it. The answer-only regexes in
   `hub/devicetokens.go` are a security boundary and stay hand-edited.
@@ -380,7 +380,7 @@ repository and the facade; and the client steps wait for the client domain guard
   open PRs add: `inbox_replay` (#6539), `message_send` (#9782, described there, staying in `toolNames` at S5) and
   #4512's three scopes. Two open PRs add files that reach the book, allowed apart with their counts until they land or
   close: `outbound_messages.go` (#9782, a reader) and `tasks_inbox_existing.go` (#9744, the bridge's). In
-  `server/internal/assistant/inbox_listed_keys_test.go`, `TestListedKeys` fills every exported field by reflection and
+  `server/internal/assistant/inboxread/integration/inbox_listed_keys_test.go`, `TestListedKeys` fills every exported field by reflection and
   pins the 43 key paths `listed()` leaves out, with `tier_was` (#4512) and `reply_approval` (#9790, #10580, #10587)
   added ahead of their PRs. `inbox_every_block` follows `inbox_list` in `spec/fixtures/wire/inbox.json`, whose bytes
   stay unchanged, and Android's `WireFixturesTest` decodes it. Deferred: the agreement test with `hub/devicetokens.go`,
@@ -390,7 +390,7 @@ repository and the facade; and the client steps wait for the client domain guard
 
 ### S3. Seams in quiet files
 - **Change:** pure moves in package assistant, in files no open PR touches. `clipRunesTo`
-  (`assistant/inbox_merge.go:50`, also used by the urgent-call files) and `cardLocks` (`assistant/inbox_bus.go:144`,
+  (`assistant/inbox_merge.go:50`, also used by the urgent-call files) and `cardLocks` (`assistant/inbox_hub.go`,
   also used by `assistant/tasks.go`) move to neutral files. The Inbox half of `assistant/extension_context.go`
   (`inboxExtensionCache`, `inboxExtensionContext`) moves to an inbox-prefixed file; `projectExtensionContext` stays for
   `assistant/todo_outcome.go:542`. `assistant/tasks_draft_decisions.go` reads the book through the first two Reader
@@ -722,7 +722,7 @@ history. Each row is what the plan now does; sections 3 and 4 carry the details.
 | D5 | **Task bridge:** stays with tasks as the module "inbox-tasks". S7 renames it and routes the core's calls through inboxTasks; its writes to the book stay under the lock, as today; Links are built only if S9 happens. S7 waits only for its own X6 gate |
 | D6 | **Model purposes:** the table stays central (`modelPurposes` and `modelCategoryIDs` in `assistant/models/models.go`), ordered as the settings page shows it. Renaming inbox.triage is out of scope. If the registry stage ever moves purposes per domain, the whole table moves at once |
 | D7 | **No route manifest.** S6 lands now as one PR with the registry stage's scope step and shows `route_scopes.txt` byte-identical and a duplicate-key panic. Any typed per-route table waits for a registry decision covering every domain; the answer-only regexes in `hub/devicetokens.go` stay hand-edited |
-| D8a | **Web folder:** web/src/features/inbox, with its rules in features/inbox/domain and their adapter in features/inbox/adapt (W1). Later web domains, #10613's web slices among them, use web/src/features/<domain>. *Revised 2026-11-22 in #10613:* domain and adapt folders, not `web/src/features/todos`' layout |
+| D8a | **Web folder:** web/src/features/inbox, with its rules in features/inbox/domain and their adapter in features/inbox/adapt (W1). Later web domains, #10613's web slices among them, use web/src/features/<domain>. *Revised 2026-11-22 in #10613:* use separate domain and adapt folders. See the former To-dos layout (`features/todos`, removed in #27863) for the earlier precedent |
 | D8b | **One `FIRST_SCREEN_BUDGET`.** Structural boundary tests hold the domains (section 3.3); W1 reports the room before and after and never raises the budget |
 | D9 | **Lark:** the Lark chat pages stay in the Inbox as its Lark sub-area, re-decided when source migration M3 lands or the pages become extension UI; the first steps are in section 3.3 |
 | D10a | **Android:** :core:inbox is the Inbox's UI-free home, with the scope in section 3.3: its store and adapt packages, and the Inbox's domain as the Gradle subproject :core:inbox:domain; A1 is only the source scan, A2 creates the module, A3's typealiases are shrink-only, A4 creates the domain subproject with the bar's rules. *Revised 2026-11-22 in #10613:* the domain is a subproject of its own, not a package of the module, made by a step of its own |

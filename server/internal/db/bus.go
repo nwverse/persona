@@ -13,7 +13,7 @@ import (
 // last connected.
 type BusIdentity struct {
 	ID         string
-	Role       string // manager (the only role so far)
+	Role       string // manager or component
 	Name       string
 	CreatedAt  time.Time // when its current token was made
 	Host       string
@@ -39,6 +39,16 @@ func (d *DB) SaveBusIdentity(ctx context.Context, b BusIdentity, tokenHash strin
 	_, err := d.pool.Exec(ctx, `INSERT INTO bus_identities (id, role, name, token_hash) VALUES ($1, $2, $3, $4)
 		ON CONFLICT (id) DO UPDATE SET role = $2, name = $3, token_hash = $4, created_at = now()`, b.ID, b.Role, b.Name, tokenHash)
 	return err
+}
+
+// RotateBusIdentity adds an identity or rotates its token without changing its role.
+// An empty name keeps the existing name, or uses the ID for a new identity.
+func (d *DB) RotateBusIdentity(ctx context.Context, b BusIdentity, tokenHash string) (bool, error) {
+	tag, err := d.pool.Exec(ctx, `INSERT INTO bus_identities (id, role, name, token_hash)
+		VALUES ($1, $2, COALESCE(NULLIF($3, ''), $1), $4)
+		ON CONFLICT (id) DO UPDATE SET name = COALESCE(NULLIF($3, ''), bus_identities.name),
+			token_hash = $4, created_at = now() WHERE bus_identities.role = $2`, b.ID, b.Role, b.Name, tokenHash)
+	return err == nil && tag.RowsAffected() != 0, err
 }
 
 // BusIdentityByHash is the identity whose token hashes to hash; nil when there is none.
@@ -87,6 +97,77 @@ func (d *DB) SeeBusIdentity(ctx context.Context, id string, where *BusIdentity) 
 func (d *DB) RenameBusIdentity(ctx context.Context, id, name string) (bool, error) {
 	tag, err := d.pool.Exec(ctx, `UPDATE bus_identities SET name = $2 WHERE id = $1`, id, name)
 	return err == nil && tag.RowsAffected() > 0, err
+}
+
+// AdvanceBusEpoch atomically advances identity id's monotonic bus_epoch above both its persisted
+// value and floor. ok is false when identity id does not exist (revoked or deleted).
+func (d *DB) AdvanceBusEpoch(ctx context.Context, id string, floor int64) (epoch int64, ok bool, err error) {
+	if floor < 0 {
+		floor = 0
+	}
+	err = d.pool.QueryRow(ctx,
+		`UPDATE bus_identities SET bus_epoch = GREATEST(bus_epoch, $2::bigint) + 1 WHERE id = $1 RETURNING bus_epoch`,
+		id, floor,
+	).Scan(&epoch)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	return epoch, true, nil
+}
+
+// SyncBusEpochFloor raises identity id's persisted bus_epoch to at least floor when a hub advanced
+// epochs locally during quiesce or a transient database outage.
+func (d *DB) SyncBusEpochFloor(ctx context.Context, id string, floor int64) error {
+	if floor <= 0 {
+		return nil
+	}
+	_, err := d.pool.Exec(ctx,
+		`UPDATE bus_identities SET bus_epoch = GREATEST(bus_epoch, $2::bigint) WHERE id = $1 AND bus_epoch < $2::bigint`,
+		id, floor,
+	)
+	return err
+}
+
+// BusWriterEpoch returns identity id's highest persisted manager writer_epoch (0 when absent).
+func (d *DB) BusWriterEpoch(ctx context.Context, id string) (int64, error) {
+	var high int64
+	err := d.pool.QueryRow(ctx, `SELECT writer_epoch FROM bus_identities WHERE id = $1`, id).Scan(&high)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, nil
+	}
+	return high, err
+}
+
+// SyncBusWriterEpoch monotonically persists epoch to bus_identities.writer_epoch for id.
+// Returns (high, true, nil) when epoch >= persisted writer_epoch (advancing the row when higher),
+// or (high, false, nil) when epoch < persisted writer_epoch (stale epoch rejected across hub restarts).
+func (d *DB) SyncBusWriterEpoch(ctx context.Context, id string, epoch int64) (int64, bool, error) {
+	if epoch <= 0 {
+		high, err := d.BusWriterEpoch(ctx, id)
+		return high, true, err
+	}
+	var high int64
+	err := d.pool.QueryRow(ctx,
+		`UPDATE bus_identities SET writer_epoch = $2::bigint WHERE id = $1 AND writer_epoch <= $2::bigint RETURNING writer_epoch`,
+		id, epoch,
+	).Scan(&high)
+	if err == nil {
+		return high, true, nil
+	}
+	if !errors.Is(err, pgx.ErrNoRows) {
+		return 0, false, err
+	}
+	err = d.pool.QueryRow(ctx, `SELECT writer_epoch FROM bus_identities WHERE id = $1`, id).Scan(&high)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return 0, true, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	return high, epoch >= high, nil
 }
 
 // DeleteBusIdentity removes identity id, and its install codes; it reports whether there was one. One transaction, so

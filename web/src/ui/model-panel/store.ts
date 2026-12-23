@@ -6,6 +6,7 @@
 // for other tabs).
 import { useCallback, useMemo, useSyncExternalStore } from "react";
 import { BASE } from "../../lib/base";
+import { isAgyProvider } from "../../lib/agy-account-group";
 import { removeStoredValue, storedValue, storeValue } from "../../lib/compatibility";
 import { uuid } from "../../lib/format";
 import { cleanModelGroupRules, type ModelGroupRule } from "../../lib/model-group-rules";
@@ -14,6 +15,7 @@ import {
   pushRecent,
   removeFavorite,
   resetOverride,
+  sameSetup,
   setOverride,
   updateFavorite,
   type PanelConfig,
@@ -41,7 +43,7 @@ function setupOf(v: unknown): PanelConfig | null {
   const o = v as Record<string, unknown>;
   if (!str(o.provider) || !str(o.model)) return null;
   const speed = storedSpeed(o);
-  return { provider: o.provider, model: o.model, ...(str(o.effort) ? { effort: o.effort } : {}), ...(speed ? { speed } : {}) };
+  return { provider: o.provider, model: o.model, ...(isAgyProvider(o.provider) && str(o.machineId) ? { machineId: o.machineId } : {}), ...(str(o.effort) ? { effort: o.effort } : {}), ...(speed ? { speed } : {}) };
 }
 
 // What a stored value may be; anything else (an older shape, a hand edit) reads as nothing.
@@ -124,7 +126,7 @@ function subscribe(l: () => void): () => void {
 }
 
 /** The records of one scope (read at once, kept in step) and the changes the panel makes to them. */
-export function usePanelStore(scope: PanelScope) {
+export function usePanelStore(scope: PanelScope, machineId?: string) {
   const favorites = useSyncExternalStore(subscribe, () => read<PanelFavorite[]>(scope, "favorites"));
   const recent = useSyncExternalStore(subscribe, () => read<PanelConfig[]>(scope, "recent"));
   const overrides = useSyncExternalStore(subscribe, () => read<PanelOverrides>(scope, "overrides"));
@@ -133,17 +135,24 @@ export function usePanelStore(scope: PanelScope) {
     const next = f(now);
     if (next !== now) write(scope, kind, next);
   }, [scope]);
+  const here = useCallback((config: PanelConfig) => !config.machineId || config.machineId === machineId, [machineId]);
+  const scoped = useCallback((config: PanelConfig) => machineId && isAgyProvider(config.provider) ? { ...config, machineId } : config, [machineId]);
   return useMemo(() => ({
-    favorites,
-    recent,
+    favorites: favorites.filter(here),
+    recent: recent.filter(here),
     overrides,
-    addFavorite: (c: PanelConfig) => change<PanelFavorite[]>("favorites", (l) => addFavorite(l, c, uuid())),
+    claimSaved: (config: PanelConfig) => {
+      const claim = <Entry extends PanelConfig>(entry: Entry) => sameSetup(entry, config) ? { ...entry, machineId } : entry;
+      change<PanelFavorite[]>("favorites", entries => entries.map(claim));
+      change<PanelConfig[]>("recent", entries => entries.map(claim));
+    },
+    addFavorite: (c: PanelConfig) => change<PanelFavorite[]>("favorites", (l) => addFavorite(l, scoped(c), uuid())),
     removeFavorite: (id: string) => change<PanelFavorite[]>("favorites", (l) => removeFavorite(l, id)),
     updateFavorite: (id: string, patch: PanelOverride) => change<PanelFavorite[]>("favorites", (l) => updateFavorite(l, id, patch)),
-    pushRecent: (c: PanelConfig) => change<PanelConfig[]>("recent", (l) => pushRecent(l, c)),
+    pushRecent: (c: PanelConfig) => change<PanelConfig[]>("recent", (l) => pushRecent(l, scoped(c))),
     setOverride: (provider: string, model: string, patch: PanelOverride) => change<PanelOverrides>("overrides", (o) => setOverride(o, provider, model, patch)),
     resetOverride: (provider: string, model: string) => change<PanelOverrides>("overrides", (o) => resetOverride(o, provider, model)),
-  }), [favorites, recent, overrides, change]);
+  }), [favorites, recent, overrides, change, here, scoped]);
 }
 
 // ── the user's own model groups (lib/model-group-rules.ts; docs/web/web.md "The user's own groups") ──
@@ -167,4 +176,62 @@ export function saveModelGroupRules(next: readonly ModelGroupRule[]): void {
 /** The user's own model groups, kept in step with every change, in this tab or another. */
 export function useModelGroupRules(): readonly ModelGroupRule[] {
   return useSyncExternalStore(subscribe, modelGroupRules, () => NO_RULES);
+}
+
+// ── hidden launchers in this browser for one machine (display-only, never deletes config) ──
+
+/** Storage key for launcher IDs hidden in this browser on one machine. */
+export const hiddenLaunchersKey = (scope: PanelScope, machineId: string, base = BASE) =>
+  `persona.modelPanel.${base}.${scope}.hiddenLaunchers.${encodeURIComponent(machineId)}`;
+
+const NO_HIDDEN: readonly string[] = [];
+
+function parseHiddenLaunchers(v: unknown): readonly string[] {
+  if (!Array.isArray(v)) return NO_HIDDEN;
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of v) {
+    if (!str(item) || seen.has(item)) continue;
+    seen.add(item);
+    out.push(item);
+  }
+  return out.length ? out : NO_HIDDEN;
+}
+
+export function hiddenLaunchers(scope: PanelScope, machineId: string): readonly string[] {
+  if (!machineId) return NO_HIDDEN;
+  return readKey(hiddenLaunchersKey(scope, machineId), parseHiddenLaunchers, NO_HIDDEN) as readonly string[];
+}
+
+function saveHiddenLaunchers(scope: PanelScope, machineId: string, next: readonly string[]): void {
+  if (!machineId) return;
+  const clean = parseHiddenLaunchers(next);
+  writeKey(hiddenLaunchersKey(scope, machineId), clean.length ? JSON.stringify(clean) : null);
+}
+
+/** Browser- and machine-scoped hidden launcher IDs for the chat model picker (display-only, restorable). */
+export function useHiddenLaunchers(scope: PanelScope, machineId?: string) {
+  const id = machineId?.trim() ?? "";
+  const hidden = useSyncExternalStore(
+    subscribe,
+    () => (id ? hiddenLaunchers(scope, id) : NO_HIDDEN),
+    () => NO_HIDDEN,
+  );
+  return useMemo(() => ({
+    hidden,
+    hide: (providerId: string) => {
+      if (!id || !providerId) return;
+      const now = hiddenLaunchers(scope, id);
+      if (!now.includes(providerId)) saveHiddenLaunchers(scope, id, [...now, providerId]);
+    },
+    restore: (providerId: string) => {
+      if (!id || !providerId) return;
+      const now = hiddenLaunchers(scope, id);
+      if (now.includes(providerId)) saveHiddenLaunchers(scope, id, now.filter((x) => x !== providerId));
+    },
+    restoreAll: () => {
+      if (!id) return;
+      if (hiddenLaunchers(scope, id).length) saveHiddenLaunchers(scope, id, NO_HIDDEN);
+    },
+  }), [hidden, scope, id]);
 }

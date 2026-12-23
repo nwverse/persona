@@ -51,6 +51,9 @@ func (effortConflictFailure) launchFail() {}
 type effortUnsupportedFailure struct {
 	fail.Refusal
 	runtime   RuntimeName
+	channel   ChannelName
+	model     opt.Option[ModelID]
+	machine   agentref.MachineID
 	effort    Effort
 	supported EffortList
 }
@@ -133,7 +136,7 @@ func FailureKindModelAmbiguous() FailureKind { return FailureKind{failureKind: 3
 // FailureKindEffortConflict indicates the model name carried an effort suffix that disagreed with an explicit effort.
 func FailureKindEffortConflict() FailureKind { return FailureKind{failureKind: 4} }
 
-// FailureKindEffortUnsupported indicates an explicit effort is not supported by the resolved runtime or model.
+// FailureKindEffortUnsupported indicates the resolved runtime or model cannot use the requested effort.
 func FailureKindEffortUnsupported() FailureKind { return FailureKind{failureKind: 5} }
 
 // FailureKindMachineUnavailable indicates the target computer is unknown, offline, or no candidate computer is available.
@@ -289,6 +292,9 @@ func ChannelBlockNotReady() ChannelBlock { return ChannelBlock{channelBlock: 4} 
 // ChannelBlockIncompatible means the runtime and channel share no compatible wire protocol.
 func ChannelBlockIncompatible() ChannelBlock { return ChannelBlock{channelBlock: 5} }
 
+// ChannelBlockUnhealthy means the selected pair has an active failure.
+func ChannelBlockUnhealthy() ChannelBlock { return ChannelBlock{channelBlock: 6} }
+
 // ChannelBlockVisitor is told why a channel was blocked.
 type ChannelBlockVisitor interface {
 	VisitChannelUnknown()
@@ -296,6 +302,7 @@ type ChannelBlockVisitor interface {
 	VisitChannelOutOfScope()
 	VisitChannelNotReady()
 	VisitChannelIncompatible()
+	VisitChannelUnhealthy()
 }
 
 // Accept tells v why a channel failed; the zero ChannelBlock is a defect.
@@ -311,6 +318,8 @@ func (r ChannelBlock) Accept(v ChannelBlockVisitor) {
 		v.VisitChannelNotReady()
 	case 5:
 		v.VisitChannelIncompatible()
+	case 6:
+		v.VisitChannelUnhealthy()
 	default:
 		defect.Raise("launch.ChannelBlock.Accept", "the zero ChannelBlock")
 	}
@@ -438,9 +447,16 @@ func InspectFailure(f Fail) FailureDetail {
 			}},
 		}
 	case effortUnsupportedFailure:
+		model := opt.None[ModelQuery]()
+		if !x.model.IsNone() {
+			model = opt.Some(ModelQuery{modelQuery: unwrapModelID(x.model).modelID})
+		}
 		return FailureDetail{
 			kind:          FailureKindEffortUnsupported(),
+			query:         model,
 			runtime:       opt.Some(x.runtime),
+			channel:       opt.Some(x.channel),
+			machine:       opt.Some(x.machine),
 			requestedEff:  opt.Some(x.effort),
 			supportedEffs: x.supported,
 		}

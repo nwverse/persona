@@ -41,13 +41,32 @@ func (s *Component) routes() {
 		}
 		return e
 	}
+	extHide := func(r *http.Request, e *kb.Engine) (func(bool, string) bool, func(string, string) bool) {
+		if r.Header.Get(assistantwire.RoleHeader) != roleExtension {
+			return nil, nil
+		}
+		h := &grantHider{e: e, grant: s.host.ExtensionGrant(r.Context(), r.Header.Get(assistantwire.ExtensionHeader))}
+		return h.entryHidden, h.hidden
+	}
+	denyHidden := func(w http.ResponseWriter, r *http.Request, e *kb.Engine, kind, id string) (func(string, string) bool, bool) {
+		_, hidden := extHide(r, e)
+		if hidden != nil && hidden(kind, id) {
+			apierr.Write(w, http.StatusNotFound, kb.ErrNotFound)
+			return nil, true
+		}
+		return hidden, false
+	}
 	s.host.RecordingRoutes(engine)
+	s.recordingResidentRoutes(engine)
 	s.kbSelectionRoutes()
+	s.kbOrganizingRoutes()
 	s.host.TaskLessonRoutes(engine)
 	s.kbRecordingRoutes(engine)
 	s.kbRecordingMediaRoutes(engine)
 	s.kbStatsRoutes(engine)
+	s.kbTagsRoutes(engine, kinds, extHide)
 	s.route("GET /api/v1/kb/{kind}", func(w http.ResponseWriter, r *http.Request) {
+		s.kbPressure.noteInteraction(time.Now())
 		e := engine(w, r)
 		kind := r.PathValue("kind")
 		if e == nil {
@@ -63,25 +82,37 @@ func (s *Component) routes() {
 		}
 		// The tags offered are this kind's (all of them, not only the filtered list's): a tag from another kind
 		// filtered to nothing.
-		all := e.List(kind, "")
-		list := all
-		if tag := r.URL.Query().Get("tag"); tag != "" {
-			list = e.List(kind, tag)
+		all, listErr := e.ListContext(r.Context(), kind, "")
+		if listErr != nil {
+			if !kb.IsCanceled(listErr) {
+				apierr.Write(w, http.StatusServiceUnavailable, listErr)
+			}
+			return
 		}
-		if kind == kb.KindDoc && r.Header.Get(assistantwire.RoleHeader) == roleExtension {
-			grant := s.host.ExtensionGrant(r.Context(), r.Header.Get(assistantwire.ExtensionHeader))
-			all = slices.DeleteFunc(slices.Clone(all), func(en kb.Entry) bool {
-				return kbDocHiddenForGrant(grant, en.Sensitive, en.Category)
-			})
-			list = slices.DeleteFunc(slices.Clone(list), func(en kb.Entry) bool {
-				return kbDocHiddenForGrant(grant, en.Sensitive, en.Category)
-			})
-		}
+		hideEntry, hidden := extHide(r, e)
+		all = kb.FilterVisibleSensitive(all, hideEntry)
+		list := kb.ScrubEntryEvidence(kb.Tagged(all, r.URL.Query().Get("tag")), hidden)
 		if list == nil {
 			list = []kb.Entry{}
 		}
 		if kind == kb.KindProject { // each with the parent it shows under and its milestones (#12927)
-			apierr.WriteJSON(w, map[string]any{"items": projectItems(e, list), "tags": kb.KindTags(all, 30)})
+			apierr.WriteJSON(w, map[string]any{"items": projectItems(e, list, hidden), "tags": kb.KindTags(all, 30)})
+			return
+		}
+		if kind == kb.KindTopic { // each with the topic it sits under (the topic tree, Labs)
+			if r.URL.Query().Get("groups") == "1" { // a client drawing the tree: the groups above the listed topics too
+				list = append(slices.Clone(list), kb.FilterEntries(e.TopicGroups(list), hidden)...)
+			}
+			apierr.WriteJSON(w, map[string]any{"items": topicItems(e, list, hidden), "tags": kb.KindTags(all, 30)})
+			return
+		}
+		if kind == kb.KindEvent { // each event with its linked recordings for bidirectional calendar views
+			recs, recErr := e.ListContext(r.Context(), kb.KindRecording, "")
+			if recErr != nil && !kb.IsCanceled(recErr) {
+				recs = nil
+			}
+			recs = kb.FilterVisibleSensitive(recs, hideEntry)
+			apierr.WriteJSON(w, map[string]any{"items": eventItems(recs, list, hidden), "tags": kb.KindTags(all, 30)})
 			return
 		}
 		apierr.WriteJSON(w, map[string]any{"items": list, "tags": kb.KindTags(all, 30)})
@@ -100,17 +131,14 @@ func (s *Component) routes() {
 		apierr.WriteJSON(w, map[string]any{"post": p, "markdown": md})
 	})
 	s.route("GET /api/v1/kb/{kind}/{id}", func(w http.ResponseWriter, r *http.Request) {
+		s.kbPressure.noteInteraction(time.Now())
 		e := engine(w, r)
 		if e == nil {
 			return
 		}
-		if r.PathValue("kind") == kb.KindDoc && r.Header.Get(assistantwire.RoleHeader) == roleExtension {
-			if it, ok := e.Store.Item(kb.KindDoc, r.PathValue("id")); ok && DocSensitive(it.Sensitive, it.Category) {
-				if kbDocHiddenForGrant(s.host.ExtensionGrant(r.Context(), r.Header.Get(assistantwire.ExtensionHeader)), it.Sensitive, it.Category) {
-					apierr.Write(w, http.StatusNotFound, kb.ErrNotFound)
-					return
-				}
-			}
+		hidden, denied := denyHidden(w, r, e, r.PathValue("kind"), r.PathValue("id"))
+		if denied {
+			return
 		}
 		d, err := e.Get(r.PathValue("kind"), r.PathValue("id"), 20000)
 		if errors.Is(err, kb.ErrNotFound) {
@@ -120,6 +148,7 @@ func (s *Component) routes() {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
+		kb.FilterDetail(d, hidden)
 		out := map[string]any{"detail": d}
 		if d.Kind == kb.KindRecording {
 			out["supports_expected_pinned"] = true
@@ -135,14 +164,14 @@ func (s *Component) routes() {
 		// A project's place in the project tree: parent, the way down to it, children, milestones (#12927).
 		if d.Kind == kb.KindProject {
 			if t, ok := e.ProjectTreeOf(d.ID); ok {
-				out["tree"] = t
+				out["tree"] = kb.FilterProjectTree(t, hidden)
 			}
 		}
 		// A project's Agents: the live sessions working in its code directories.
 		if d.Kind == kb.KindProject {
 			if p, ok := e.Store.Project(d.ID); ok && (len(p.Dirs) > 0 || e.HasAgentPlacements(p.Slug)) {
 				var agents []any
-				for _, m := range s.host.Devices(r.Context()) {
+				for _, m := range s.host.DeviceList(r.Context()) {
 					list, _ := s.host.Sessions(r.Context(), m.ID)
 					for _, sess := range list {
 						if sess.Assistant || sess.Status == proto.StatusOffline {
@@ -176,12 +205,16 @@ func (s *Component) routes() {
 		if e == nil {
 			return
 		}
+		hidden, denied := denyHidden(w, r, e, kb.KindChat, r.PathValue("id"))
+		if denied {
+			return
+		}
 		c, ok := e.Store.Chat(r.PathValue("id"))
 		if !ok {
 			apierr.Write(w, http.StatusNotFound, kb.ErrNotFound)
 			return
 		}
-		kc := kbContext(e, c)
+		kc := kbContext(e, c, hidden)
 		projects := []map[string]string{}
 		for _, p := range kc.Projects {
 			projects = append(projects, map[string]string{"name": p.Name, "summary": p.Summary})
@@ -190,8 +223,12 @@ func (s *Component) routes() {
 	})
 	// One day of a chat's archive, for reading a found message in place.
 	s.route("GET /api/v1/kb/chats/{id}/days/{day}", func(w http.ResponseWriter, r *http.Request) {
+		s.kbPressure.noteInteraction(time.Now())
 		e := engine(w, r)
 		if e == nil {
+			return
+		}
+		if _, denied := denyHidden(w, r, e, kb.KindChat, r.PathValue("id")); denied {
 			return
 		}
 		msgs, prev, next, err := e.Day(r.PathValue("id"), r.PathValue("day"))
@@ -206,18 +243,22 @@ func (s *Component) routes() {
 		if e == nil {
 			return
 		}
-		if r.PathValue("kind") == kb.KindDoc && r.Header.Get(assistantwire.RoleHeader) == roleExtension {
-			if it, ok := e.Store.Item(kb.KindDoc, r.PathValue("id")); ok && DocSensitive(it.Sensitive, it.Category) {
-				if kbDocHiddenForGrant(s.host.ExtensionGrant(r.Context(), r.Header.Get(assistantwire.ExtensionHeader)), it.Sensitive, it.Category) {
-					apierr.Write(w, http.StatusNotFound, kb.ErrNotFound)
-					return
-				}
-			}
+		hidden, denied := denyHidden(w, r, e, r.PathValue("kind"), r.PathValue("id"))
+		if denied {
+			return
 		}
 		var u kb.UserUpdate
 		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
-		decoder.DisallowUnknownFields()
-		if err := decoder.Decode(&u); err != nil {
+		var payload json.RawMessage
+		if err := decoder.Decode(&payload); err != nil {
+			apierr.Write(w, http.StatusBadRequest, err)
+			return
+		}
+		if err := DecodeParams("kb_update", payload, &u); err != nil {
+			apierr.Write(w, http.StatusBadRequest, err)
+			return
+		}
+		if err := kb.ValidateTimelineAckPayload(payload); err != nil {
 			apierr.Write(w, http.StatusBadRequest, err)
 			return
 		}
@@ -245,6 +286,12 @@ func (s *Component) routes() {
 			apierr.Write(w, http.StatusForbidden, i18n.Err("assistant-kb_routes.source_settings_forbidden"))
 			return
 		}
+		if u.Refresh && !s.full(r) { // a rewrite now skips the rewrite pacing's cooldown: the owner's call (kb/pacing.go)
+			apierr.Write(w, http.StatusForbidden, i18n.Err("assistant-kb_routes.refresh_forbidden"))
+			return
+		}
+		// Anyone but the owner (an extension's token): a merge or unmerge it makes waits for the rewrite cooldown.
+		u.NotOwner = !s.full(r)
 		ignored := kb.UserUnsupported(r.PathValue("kind"), u) // not applied: said, not dropped silently
 		var undo *kb.UserUpdate
 		if r.PathValue("kind") == kb.KindProject {
@@ -270,15 +317,74 @@ func (s *Component) routes() {
 		if len(ignored) > 0 {
 			out["ignored"] = ignored
 		}
-		if undo != nil { // what puts the parent or milestones back (the app's Undo)
+		if undo = kb.FilterTreeUndo(undo, hidden); undo != nil { // what puts the parent or milestones back (the app's Undo)
 			out["undo"] = undo
 		}
 		if r.PathValue("kind") == kb.KindProject && (u.Parent != nil || u.Milestones != nil || u.Milestone != nil) {
 			if t, ok := e.ProjectTreeOf(id); ok {
-				out["tree"] = t
+				out["tree"] = kb.FilterProjectTree(t, hidden)
 			}
 		}
 		apierr.WriteJSON(w, out)
+	})
+	// A topic's organizing batch: the user's yes, no or undo. Not an extension's (kb_rpc.go); kb.update without an
+	// extension takes the same answers.
+	s.route("PUT /api/v1/kb/topics/{id}/organizing", func(w http.ResponseWriter, r *http.Request) {
+		e := engine(w, r)
+		if e == nil {
+			return
+		}
+		var u struct {
+			Action string `json:"action"` // confirm | reject | undo
+			Batch  string `json:"batch"`
+		}
+		decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&u); err != nil {
+			apierr.Write(w, http.StatusBadRequest, err)
+			return
+		}
+		var res kb.TopicOrganizeResult
+		var err error
+		now := time.Now().UTC()
+		switch {
+		case u.Action == kb.TopicBatchConfirm:
+			res, err = e.ConfirmTopicBatch(r.PathValue("id"), kb.TopicBatchID(u.Batch), now)
+		case u.Action == kb.TopicBatchReject:
+			res, err = e.RejectTopicBatch(r.PathValue("id"), kb.TopicBatchID(u.Batch), now)
+		case u.Action == kb.TopicBatchUndo:
+			res, err = e.UndoTopicBatch(r.PathValue("id"), kb.TopicBatchID(u.Batch), kb.UserWriter, now)
+		default:
+			apierr.Write(w, http.StatusBadRequest, errors.New("action is confirm, reject or undo"))
+			return
+		}
+		if errors.Is(err, kb.ErrNotFound) {
+			apierr.Write(w, http.StatusNotFound, err)
+			return
+		} else if errors.Is(err, kb.ErrInvalidOrganize) {
+			apierr.Write(w, http.StatusBadRequest, err)
+			return
+		} else if errors.Is(err, kb.ErrConflict) { // a topic of the batch waits for a stopped write to be settled
+			apierr.Write(w, http.StatusConflict, err)
+			return
+		} else if err != nil {
+			apierr.Write(w, http.StatusInternalServerError, err)
+			return
+		}
+		apierr.WriteJSON(w, res)
+	})
+	// Every organizing batch kept, newest first: the user's list, those no topic names any more included.
+	s.route("GET /api/v1/kb-organizing", func(w http.ResponseWriter, r *http.Request) {
+		e := engine(w, r)
+		if e == nil {
+			return
+		}
+		batches, err := e.AllTopicBatches()
+		if err != nil {
+			apierr.Write(w, http.StatusInternalServerError, err)
+			return
+		}
+		apierr.WriteJSON(w, map[string]any{"batches": batches})
 	})
 	// Controlled, idempotent periodic summary document write (kb.put_doc HTTP entry).
 	s.route("PUT /api/v1/kb/docs/{id}/content", func(w http.ResponseWriter, r *http.Request) {
@@ -373,6 +479,7 @@ func (s *Component) routes() {
 		}
 	})
 	s.route("GET /api/v1/kb-search", func(w http.ResponseWriter, r *http.Request) {
+		s.kbPressure.noteInteraction(time.Now())
 		e := engine(w, r)
 		if e == nil {
 			return
@@ -384,45 +491,88 @@ func (s *Component) routes() {
 			return
 		}
 		// results=1: entries ranked, a few lines each (the app since 2026-10-31); otherwise the lines as found.
-		isExt := r.Header.Get(assistantwire.RoleHeader) == roleExtension
-		var extGrant DocGrant
+		isExt := r.Header.Get(assistantwire.RoleHeader) == roleExtension || strings.TrimSpace(r.Header.Get(assistantwire.ExtensionHeader)) != ""
+		var searchGrant DocGrant
+		var skipPath func(rel string) bool
 		if isExt {
-			extGrant = s.host.ExtensionGrant(r.Context(), r.Header.Get(assistantwire.ExtensionHeader))
+			searchGrant = s.host.ExtensionGrant(r.Context(), r.Header.Get(assistantwire.ExtensionHeader))
+			skipPath = kb.DocSkipPath(e, func(sensitive bool, category string) bool {
+				return kbDocHiddenForGrant(searchGrant, sensitive, category)
+			})
 		}
 		if r.URL.Query().Get("results") == "1" {
+			type kbSearchResultsResponse struct {
+				Results          []kb.Result `json:"results"`
+				MeetingNoMatched bool        `json:"meeting_no_matched,omitempty"`
+			}
+			filterMeetingNo := func(res []kb.Result) ([]kb.Result, bool) {
+				if kind != kb.KindRecording {
+					return res, false
+				}
+				want := strings.TrimSpace(r.URL.Query().Get("meeting_no"))
+				if want == "" {
+					return res, false
+				}
+				var matched, unlinked []kb.Result
+				for _, item := range res {
+					ok, conflict := e.Store.RecordingMeetingNoMatch(item.Entry.ID, want)
+					switch {
+					case ok:
+						matched = append(matched, item)
+					case !conflict:
+						unlinked = append(unlinked, item)
+					}
+				}
+				if len(matched) > 0 {
+					return matched, true
+				}
+				return unlinked, false
+			}
+			if r.URL.Query().Get("tiered") == "1" {
+				messages := r.URL.Query().Get("messages") != "0"
+				res := e.SearchTieredResultsContext(r.Context(), q, kind, messages, 80, skipPath)
+				res, matched := filterMeetingNo(res)
+				if res == nil {
+					res = []kb.Result{}
+				}
+				apierr.WriteJSON(w, kbSearchResultsResponse{Results: res, MeetingNoMatched: matched})
+				return
+			}
 			var res []kb.Result
 			if kind == "" && !isExt {
-				res = e.Find(q, 80)
+				res = e.FindContext(r.Context(), q, 80)
 			} else { // ranked over every kind (Find's order does not depend on its limit), then filtered
-				res = e.Find(q, math.MaxInt)
+				res = e.FindContext(r.Context(), q, math.MaxInt)
 				if kind != "" {
 					res = slices.DeleteFunc(res, func(x kb.Result) bool { return x.Entry.Kind != kind })
 				}
 				if isExt {
 					res = slices.DeleteFunc(res, func(x kb.Result) bool {
-						return x.Entry.Kind == kb.KindDoc && kbDocHiddenForGrant(extGrant, x.Entry.Sensitive, x.Entry.Category)
+						return kbDocHiddenForGrant(searchGrant, x.Entry.Sensitive, x.Entry.Category) || kbEntityHiddenForGrant(e, searchGrant, x.Entry.Kind, x.Entry.ID)
 					})
 				}
 				res = res[:min(len(res), 80)]
 			}
+			res, matched := filterMeetingNo(res)
+			if r.Context().Err() != nil {
+				return
+			}
 			if res == nil {
 				res = []kb.Result{}
 			}
-			apierr.WriteJSON(w, map[string]any{"results": res})
+			apierr.WriteJSON(w, kbSearchResultsResponse{Results: res, MeetingNoMatched: matched})
 			return
 		}
 		messages := r.URL.Query().Get("messages") != "0"
-		var skipPath func(rel string) bool
-		if isExt {
-			skipPath = DocSkipPath(e, func(sensitive bool, category string) bool {
-				return kbDocHiddenForGrant(extGrant, sensitive, category)
-			})
-		}
 		var hits []kb.Hit
+		var searchErr error
 		if kind == "" {
-			hits = e.SearchFiltered(q, messages, 60, skipPath)
+			hits, searchErr = e.SearchFilteredContext(r.Context(), q, messages, 60, skipPath)
 		} else {
-			hits = e.SearchKindFiltered(q, kind, messages, 60, skipPath)
+			hits, searchErr = e.SearchKindFilteredContext(r.Context(), q, kind, messages, 60, skipPath)
+		}
+		if searchErr != nil || r.Context().Err() != nil {
+			return
 		}
 		if hits == nil {
 			hits = []kb.Hit{}
@@ -439,11 +589,84 @@ type kbProjectItem struct {
 	Milestones []kb.Milestone `json:"milestones,omitempty"`
 }
 
-func projectItems(e *kb.Engine, list []kb.Entry) []kbProjectItem {
+// kbTopicItem is a topic row of GET /api/v1/kb/topics: the entry and the slug of the topic it sits under (none at
+// the top level). Always a string: older iOS and Android clients decode the row's `parent` as one.
+type kbTopicItem struct {
+	kb.Entry
+	Parent string `json:"parent,omitempty"`
+}
+
+func topicItems(e *kb.Engine, list []kb.Entry, hidden func(string, string) bool) []kbTopicItem {
+	parents := e.TopicParentIndex()
+	out := make([]kbTopicItem, 0, len(list))
+	for _, x := range list {
+		out = append(out, kbTopicItem{Entry: x, Parent: kb.VisibleParent(parents[x.ID], kb.KindTopic, hidden)})
+	}
+	return out
+}
+
+// kbEventRecording is a compact recording reference attached to an event row of GET /api/v1/kb/events.
+type kbEventRecording struct {
+	ID             kbwire.EntryRefID   `json:"id"`
+	Name           string              `json:"name"`
+	RecordingKind  string              `json:"recording_kind,omitempty"`
+	StartAt        time.Time           `json:"start_at,omitzero"`
+	EndAt          time.Time           `json:"end_at,omitzero"`
+	Duration       float64             `json:"duration,omitempty"`
+	MinutesVersion int                 `json:"minutes_version,omitempty"`
+	MinutesState   kbwire.MinutesState `json:"minutes_state,omitempty"`
+}
+
+// kbEventItem is an event row of GET /api/v1/kb/events with any linked recordings attached.
+type kbEventItem struct {
+	kb.Entry
+	Recordings []kbEventRecording `json:"recordings,omitempty"`
+}
+
+func eventItems(recs, list []kb.Entry, hidden func(string, string) bool) []kbEventItem {
+	byEvent := map[string][]kbEventRecording{}
+	for _, rec := range recs {
+		if hidden != nil && hidden(kb.KindRecording, rec.ID) {
+			continue
+		}
+		if rec.MeetingRef == nil || rec.MeetingRef.Kind != kbwire.EntryRefKind(kb.KindEvent) {
+			continue
+		}
+		key := kb.SafeID(string(rec.MeetingRef.ID))
+		if key == "" {
+			continue
+		}
+		byEvent[key] = append(byEvent[key], kbEventRecording{
+			ID:             kbwire.EntryRefID(rec.ID),
+			Name:           rec.Name,
+			RecordingKind:  rec.RecordingKind,
+			StartAt:        rec.StartAt,
+			EndAt:          rec.EndAt,
+			Duration:       rec.Duration,
+			MinutesVersion: rec.MinutesVersion,
+			MinutesState:   rec.MinutesState,
+		})
+	}
+	for key := range byEvent {
+		slices.SortFunc(byEvent[key], func(a, b kbEventRecording) int {
+			if c := a.StartAt.Compare(b.StartAt); c != 0 {
+				return c
+			}
+			return strings.Compare(string(a.ID), string(b.ID))
+		})
+	}
+	out := make([]kbEventItem, 0, len(list))
+	for _, x := range list {
+		out = append(out, kbEventItem{Entry: x, Recordings: byEvent[kb.SafeID(x.ID)]})
+	}
+	return out
+}
+
+func projectItems(e *kb.Engine, list []kb.Entry, hidden func(string, string) bool) []kbProjectItem {
 	parents, milestones := e.ProjectTreeIndex()
 	out := make([]kbProjectItem, 0, len(list))
 	for _, x := range list {
-		out = append(out, kbProjectItem{Entry: x, Parent: parents[x.ID], Milestones: milestones[x.ID]})
+		out = append(out, kbProjectItem{Entry: x, Parent: kb.VisibleParent(parents[x.ID], kb.KindProject, hidden), Milestones: milestones[x.ID]})
 	}
 	return out
 }

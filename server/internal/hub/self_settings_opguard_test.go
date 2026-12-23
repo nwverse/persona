@@ -81,6 +81,20 @@ func TestPersonaSettingsOpGuard(t *testing.T) {
 		t.Fatalf("set to what it is: %q %v, %d cards", out, err, len(cards))
 	}
 
+	// Windows has no guard: get says so instead of "on", and set asks nobody.
+	m.mu.Lock()
+	m.info.OS = "windows"
+	m.mu.Unlock()
+	if out, err := tool(`{"action":"get","key":"agents.op_guard"}`); err != nil || !strings.Contains(out, "computer (Computer): not available on Windows") {
+		t.Fatalf("get on Windows: %q %v", out, err)
+	}
+	if _, err := tool(`{"action":"set","key":"agents.op_guard","value":{"machine":"computer","on":false}}`); err == nil || len(cards) != 0 {
+		t.Fatalf("set on Windows: %v, %d cards", err, len(cards))
+	}
+	m.mu.Lock()
+	m.info.OS = "darwin"
+	m.mu.Unlock()
+
 	// Declined on the phone: nothing is written.
 	_, _ = tool(`{"action":"set","key":"agents.op_guard","value":{"machine":"computer","on":false}}`)
 	if len(cards) != 1 || cards[0].ToolName != "persona_settings" || cards[0].DecisionClass != proto.DecisionOwnerKnows ||

@@ -1,11 +1,16 @@
 package extension
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"slices"
+	"strings"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
+	"github.com/nwverse/persona/server/internal/i18n"
 )
 
 // Items are the ids of the manifest's contributions to point (nil when it has none there).
@@ -111,6 +116,45 @@ func (m *Manifest) Shortcuts() []ShortcutItem {
 	return out
 }
 
+// quickActionConsent is the exact approved scope of one restricted shortcut: its id and every input, audience,
+// source and occurrence constraint. It enters the install/upgrade digest separately from the old shortcuts surface,
+// so adding or widening a quick action always asks again even when the extension already had ordinary shortcuts.
+type quickActionConsent struct {
+	ID    string               `json:"id"`
+	Quick wire.QuickActionSpec `json:"quick"`
+}
+
+// quickActionConsents returns the approved action scopes in stable id order. Source order is normalized because it
+// does not change what the action may do.
+func quickActionConsents(m *Manifest) []quickActionConsent {
+	var out []quickActionConsent
+	for _, s := range m.Shortcuts() {
+		if s.Quick == nil {
+			continue
+		}
+		q := *s.Quick
+		q.Sources = append([]string(nil), q.Sources...)
+		slices.Sort(q.Sources)
+		out = append(out, quickActionConsent{ID: s.ID, Quick: q})
+	}
+	slices.SortFunc(out, func(a, b quickActionConsent) int { return strings.Compare(a.ID, b.ID) })
+	return out
+}
+
+// QuickActionFingerprint identifies one action declaration for the lifetime of a manager ticket. It covers the id
+// and all constraints that the approval digest covers, so a changed declaration cannot reuse an old ticket.
+func QuickActionFingerprint(s ShortcutItem) string {
+	q := quickActionConsent{ID: s.ID}
+	if s.Quick != nil {
+		q.Quick = *s.Quick
+		q.Quick.Sources = append([]string(nil), s.Quick.Sources...)
+		slices.Sort(q.Quick.Sources)
+	}
+	raw, _ := json.Marshal(q)
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:16])
+}
+
 // SurfaceShortcuts is the surface of an extension with shortcuts: its actions in Shortcuts and Siri.
 const SurfaceShortcuts = "shortcuts"
 
@@ -166,6 +210,33 @@ func (m *Manifest) Schemes() []string {
 	return out
 }
 
+// LarkTokenProviders are the manifest's contributions to lark_token_providers that hold to the point's rules. Parse
+// refuses a manifest with any other; a stored one loaded loosely keeps only the items that do, so the registry's
+// lookups and the permission digest never see one that breaks a rule.
+func (m *Manifest) LarkTokenProviders() []LarkTokenProviderItem {
+	var items []LarkTokenProviderItem
+	_ = json.Unmarshal(m.Contributes["lark_token_providers"], &items)
+	var out []LarkTokenProviderItem
+	for _, it := range items {
+		if checkLarkTokenProvider(it) == nil {
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
+// LarkTokenKinds are the clouds the manifest's lark_token_providers contributions supply tokens for, sorted, each once.
+func (m *Manifest) LarkTokenKinds() []string {
+	var out []string
+	for _, p := range m.LarkTokenProviders() {
+		for _, k := range p.Kinds {
+			out = append(out, string(k))
+		}
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
+}
+
 // RepositoryProviders are the manifest's contributions to repository_providers that hold to the point's rules. Parse
 // refuses a manifest with any other, but a stored one that no longer parses is loaded loosely (fromRow), unchecked: its
 // items that break a rule (a built-in GitHub or GitLab host, an upper-case one) claim nothing, so the registry's
@@ -189,6 +260,30 @@ func (m *Manifest) RepositoryHosts() []string {
 		out = append(out, p.Hosts...)
 	}
 	return out
+}
+
+// DeploymentVerifiers are the manifest's contributions to deployment_verifiers that hold to the point's rules.
+func (m *Manifest) DeploymentVerifiers() []DeploymentVerifierItem {
+	var items []DeploymentVerifierItem
+	_ = json.Unmarshal(m.Contributes["deployment_verifiers"], &items)
+	var out []DeploymentVerifierItem
+	for _, it := range items {
+		if checkDeploymentVerifier(it) == nil {
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
+// DeploymentVerifierScopes are the canonical (environment, host/repository) scope keys claimed by the manifest's
+// deployment_verifiers contributions, sorted and deduplicated.
+func (m *Manifest) DeploymentVerifierScopes() []string {
+	var out []string
+	for _, p := range m.DeploymentVerifiers() {
+		out = append(out, deploymentVerifierScopeKeys(p)...)
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
 }
 
 // TextLookups are the manifest's contributions to text_lookup whose languages hold to the point's rules. An omitted
@@ -282,6 +377,13 @@ func (m *Manifest) Channels() []channel.Item {
 	return out
 }
 
+// TerminalSessions are the plugin's contributions to terminal_sessions (#16741).
+func (m *Manifest) TerminalSessions() []wire.TerminalSessionItem {
+	var out []wire.TerminalSessionItem
+	_ = json.Unmarshal(m.Contributes["terminal_sessions"], &out)
+	return out
+}
+
 // Contributions are the ids by extension point, the points this hub has only.
 func (m *Manifest) Contributions() map[string][]string {
 	out := map[string][]string{}
@@ -309,4 +411,69 @@ func (m *Manifest) Kind() string {
 		return "extension_pack"
 	}
 	return ""
+}
+
+const skillsToolsCategory assistantwire.IntegrationCategoryID = "skills_tools"
+
+// This order serves the category picker and decides the primary category for inferred multi-category extensions.
+var catalogCategoryRules = []struct {
+	id     assistantwire.IntegrationCategoryID
+	icon   string
+	points []string
+}{
+	{"channels", "channels", []string{"channel", "messaging", "outbound", "notification_categories"}},
+	{"data", "archive", []string{"connectors", "inbox_scopes", "memory_sources"}},
+	{"apps", "byApp", []string{"ui", "web_surfaces", "track_kinds"}},
+	{skillsToolsCategory, "skills", []string{
+		"skills", "prompts", "mcp_tools", "mcp_servers", "prompt_sections", "shortcuts", "triage_templates",
+		"agent_filters", "routine_facts", "schedules", "code_intelligence", "assistant", "text_lookup", "api", "events",
+	}},
+	{"voice_media", "recording", []string{"voice", "speech", "transcription", "meeting_audio"}},
+	{"models_engines", "model", []string{"providers", "model_channels", "agent_sources"}},
+	{"appearance", "lightMode", []string{"themes", "looks", "web_shells"}},
+	{"devices_infra", "machine", []string{
+		"iphone", "computer", "browser", "terminal_sessions", "tunnels", "cloud_hosts", "secret_providers", "lark_token_providers", "repository_providers", "deployment_verifiers", "disk_offload",
+		"auth_relay",
+	}},
+	{"governance_ops", "diagnostics", []string{"error_reports", "quota", "usage"}},
+}
+
+// StandardCatalogCategories returns the host's localized categories with zero counts for a new catalog.
+func StandardCatalogCategories(lang i18n.Lang) []assistantwire.IntegrationCategoryMeta {
+	categories := make([]assistantwire.IntegrationCategoryMeta, 0, len(catalogCategoryRules))
+	for order, rule := range catalogCategoryRules {
+		categories = append(categories, assistantwire.IntegrationCategoryMeta{
+			ID: rule.id, Label: i18n.T(lang, "extension-catalog."+rule.id.String()), Icon: rule.icon, Order: order,
+		})
+	}
+	return categories
+}
+
+// CatalogCategories returns declared categories in primary-first order, or infers them from the manifest's
+// declared contribution points. A pack with no mapped contributions is filed under Skills & Tools.
+func (m *Manifest) CatalogCategories() []assistantwire.IntegrationCategoryID {
+	if len(m.Categories) > 0 {
+		categories := make([]assistantwire.IntegrationCategoryID, 0, len(m.Categories))
+		seen := make(map[assistantwire.IntegrationCategoryID]bool, len(m.Categories))
+		for _, category := range m.Categories {
+			if !seen[category] {
+				categories = append(categories, category)
+				seen[category] = true
+			}
+		}
+		return categories
+	}
+	var categories []assistantwire.IntegrationCategoryID
+	for _, rule := range catalogCategoryRules {
+		for _, point := range rule.points {
+			if _, declared := m.Contributes[point]; declared {
+				categories = append(categories, rule.id)
+				break
+			}
+		}
+	}
+	if len(categories) == 0 {
+		return []assistantwire.IntegrationCategoryID{skillsToolsCategory}
+	}
+	return categories
 }

@@ -25,14 +25,19 @@ type iphoneControl struct {
 	once sync.Once
 	c    *iphonectl.Controller
 
-	mu     sync.Mutex
-	listed map[string]iphoneAppsRead // by device: when its apps were last read for Persona's own
+	mu        sync.Mutex
+	listed    map[string]iphoneAppsRead // by device: when its apps were last read for Persona's own
+	selfNames []string                  // cumulative SelfNames seen across calls
 }
 
-// iphoneAppsRead is one device's last read of its apps for Persona's own: when, and whether it answered.
+// iphoneAppsRead is one device's last read of its apps for Persona's own: when, whether it answered, the in-memory
+// app list used to resolve newly supplied self_names without extra list_apps round trips, and an optional channel
+// closed once an in-flight refresh finishes.
 type iphoneAppsRead struct {
-	at time.Time
-	ok bool
+	at   time.Time
+	ok   bool
+	apps []iphonectl.AppInfo
+	done chan struct{}
 }
 
 func (d *iphoneControl) controller() *iphonectl.Controller {
@@ -59,42 +64,129 @@ const (
 	iphoneAppsWait  = 5 * time.Second
 )
 
-// selfApps are the bundle ids of the apps on device named like Persona's (names: iphoneSelfNames and the call's),
-// read with its own list_apps at most once in iphoneAppsFresh (iphoneAppsRetry after a failure), so a launch of it by
-// bundle id is refused too. Nil when not due or the list can't be read: the name rule still holds. The ids stay in
-// memory only (the core keeps them); they are never logged.
+// selfApps are the bundle ids of the apps on device named like Persona's (names: iphoneSelfNames and any SelfNames
+// seen across calls), read with its own list_apps at most once in iphoneAppsFresh (iphoneAppsRetry after a failure),
+// so a launch of it by bundle id is refused too. Concurrent callers wait for an in-flight read instead of proceeding
+// with an empty app list, and a read aborted by a canceled caller context does not poison the cache. Between
+// refreshes, cached app entries are matched in memory so newly supplied SelfNames still resolve their bundle ids. The
+// list and ids stay in memory only; they are never logged.
 func (d *iphoneControl) selfApps(ctx context.Context, device string, w *iphonectl.Wire, names []string) []string {
-	now := time.Now()
-	d.mu.Lock()
-	last, seen := d.listed[device]
-	again := iphoneAppsRetry
-	if last.ok {
-		again = iphoneAppsFresh
-	}
-	due := !seen || now.Sub(last.at) >= again
-	if due {
+	for {
+		now := time.Now()
+		d.mu.Lock()
+		allNames := d.rememberSelfNamesLocked(names)
+		last, seen := d.listed[device]
+		if last.done != nil {
+			wait := last.done
+			cached := last.apps
+			d.mu.Unlock()
+			wctx, cancel := context.WithTimeout(ctx, iphoneAppsWait)
+			select {
+			case <-wait:
+				cancel()
+				continue
+			case <-wctx.Done():
+				cancel()
+				return matchSelfApps(cached, allNames)
+			}
+		}
+		again := iphoneAppsRetry
+		if last.ok {
+			again = iphoneAppsFresh
+		}
+		due := !seen || now.Sub(last.at) >= again
+		if !due {
+			cached := last.apps
+			d.mu.Unlock()
+			return matchSelfApps(cached, allNames)
+		}
 		if d.listed == nil {
 			d.listed = map[string]iphoneAppsRead{}
 		}
-		d.listed[device] = iphoneAppsRead{at: now} // one read at a time: a call meanwhile goes on without it
+		done := make(chan struct{})
+		d.listed[device] = iphoneAppsRead{at: now, apps: last.apps, done: done}
+		cached := last.apps
+		d.mu.Unlock()
+
+		apps, err := func() ([]iphonectl.AppInfo, error) {
+			completed := false
+			defer func() {
+				if !completed {
+					d.mu.Lock()
+					if seen {
+						d.listed[device] = iphoneAppsRead{at: last.at, ok: last.ok, apps: last.apps}
+					} else {
+						delete(d.listed, device)
+					}
+					close(done)
+					d.mu.Unlock()
+				}
+			}()
+			lctx, cancel := context.WithTimeout(ctx, iphoneAppsWait)
+			defer cancel()
+			apps, err := w.ListApps(lctx, device)
+			d.mu.Lock()
+			if err != nil {
+				if ctx.Err() != nil {
+					if seen {
+						d.listed[device] = iphoneAppsRead{at: last.at, ok: last.ok, apps: last.apps}
+					} else {
+						delete(d.listed, device)
+					}
+				} else {
+					d.listed[device] = iphoneAppsRead{at: time.Now(), ok: false, apps: last.apps}
+				}
+				allNames = d.rememberSelfNamesLocked(nil)
+				completed = true
+				close(done)
+				d.mu.Unlock()
+				return nil, err
+			}
+			d.listed[device] = iphoneAppsRead{at: time.Now(), ok: true, apps: apps}
+			allNames = d.rememberSelfNamesLocked(nil)
+			completed = true
+			close(done)
+			d.mu.Unlock()
+			return apps, nil
+		}()
+		if err != nil {
+			return matchSelfApps(cached, allNames)
+		}
+		return matchSelfApps(apps, allNames)
 	}
-	d.mu.Unlock()
-	if !due {
+}
+
+func (d *iphoneControl) rememberSelfNamesLocked(names []string) []string {
+	for _, raw := range names {
+		n := strings.TrimSpace(raw)
+		if n == "" {
+			continue
+		}
+		if !slices.ContainsFunc(d.selfNames, func(existing string) bool { return strings.EqualFold(existing, n) }) {
+			d.selfNames = append(d.selfNames, n)
+		}
+	}
+	all := make([]string, 0, len(iphoneSelfNames)+len(d.selfNames))
+	for _, raw := range iphoneSelfNames {
+		if n := strings.TrimSpace(raw); n != "" {
+			all = append(all, n)
+		}
+	}
+	all = append(all, d.selfNames...)
+	return all
+}
+
+func matchSelfApps(apps []iphonectl.AppInfo, names []string) []string {
+	if len(apps) == 0 || len(names) == 0 {
 		return nil
 	}
-	lctx, cancel := context.WithTimeout(ctx, iphoneAppsWait)
-	defer cancel()
-	apps, err := w.ListApps(lctx, device)
-	if err != nil {
-		return nil
-	}
-	d.mu.Lock()
-	d.listed[device] = iphoneAppsRead{at: time.Now(), ok: true}
-	d.mu.Unlock()
-	names = append(slices.Clone(iphoneSelfNames), names...)
 	var out []string
 	for _, a := range apps {
-		if a.BundleID != "" && slices.ContainsFunc(names, func(n string) bool { return strings.EqualFold(strings.TrimSpace(n), strings.TrimSpace(a.Name)) }) {
+		name := strings.TrimSpace(a.Name)
+		if a.BundleID == "" || name == "" {
+			continue
+		}
+		if slices.ContainsFunc(names, func(n string) bool { return strings.EqualFold(n, name) }) {
 			out = append(out, a.BundleID)
 		}
 	}

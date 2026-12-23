@@ -15,17 +15,18 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"testing/synctest"
 	"time"
 	"unicode/utf8"
 
-	"github.com/nwverse/persona/server/internal/assistant/knowledge"
-	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/convswitch"
+	"github.com/nwverse/persona/server/internal/assistant/livesnapshot"
+	"github.com/nwverse/persona/server/internal/assistant/livesnapshot/snapshottest"
+	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
+	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
-	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/conversationlog"
+	"github.com/nwverse/persona/server/internal/conversationlog/logread"
+	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -55,60 +56,18 @@ func (l *replyLedger) SentAsUsersForArchive(_ context.Context, connector string,
 	return out, nil
 }
 
-func replyJSON(t *testing.T, v any) json.RawMessage {
-	t.Helper()
-	b, err := json.Marshal(v)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return b
-}
+func replyJSON(t *testing.T, v any) json.RawMessage { return platformtest.JSON(t, v) }
 
-// bigSnapshot fills every section the snapshot can carry, in Chinese as the real one is (a character is three bytes,
-// the budget counts characters), with lines as long as the sources let them be (#3203).
-func bigSnapshot(now time.Time) prompts.Snapshot {
-	line := strings.Repeat("构建在等评审结论", 20) // 160 characters, the agents' line limit
-	agents := func(n int, machine string) []prompts.SnapshotAgent {
-		out := make([]prompts.SnapshotAgent, n)
-		for i := range out {
-			out[i] = prompts.SnapshotAgent{Label: "assistant › 整理发布说明", Machine: machine, Session: "01a1c3f3", Line: line,
-				Link: "http://hub.example:18660/s/hub-1/01a1c3f3", Plan: &prompts.SnapshotAgentPlan{Done: 2, Total: 5, Current: "跑全量测试"}}
-		}
-		return out
-	}
-	tasks := make([]prompts.SnapshotTask, 12)
-	for i := range tasks {
-		tasks[i] = prompts.SnapshotTask{ID: "todo_1", Title: "落一份很长的报告", State: "在做", Last: line[:80*3], Doing: line[:80*3]}
-	}
-	unaccepted := make([]prompts.SnapshotAccept, 8)
-	for i := range unaccepted {
-		unaccepted[i] = prompts.SnapshotAccept{Title: "上线了", Verdict: line[:120*3], Changed: line[:60*3], Since: now}
-	}
-	followups := make([]prompts.SnapshotFollowup, 8)
-	for i := range followups {
-		followups[i] = prompts.SnapshotFollowup{At: now.Add(time.Hour), Label: "看一眼构建结果"}
-	}
-	return prompts.Snapshot{
-		Now: now, Zone: "Asia/Shanghai",
-		Machines: []prompts.SnapshotMachine{{Name: "the hub machine", ID: "hub-1", Online: true}},
-		Needs:    agents(6, "hub-1"), Unread: agents(6, "build-1"), Awaiting: agents(4, "build-1"),
-		Waiting: agents(6, "build-2"), Done: agents(20, "build-3"), Muted: agents(4, "build-4"),
-		Working:  agents(12, "hub-1"),
-		Chats:    &prompts.SnapshotChats{AtMe: []prompts.SnapshotChat{{Name: "发布群", Unread: 3, Preview: line[:40*3]}}, Other: []prompts.SnapshotChat{{Name: "运维群", Unread: 9}}},
-		Calendar: &prompts.SnapshotCalendar{Events: []prompts.SnapshotEvent{{Start: now, End: now.Add(time.Hour), Title: "周会"}}},
-		KB:       strings.Repeat("知识库条目很长很长。\n", 30),
-		Tasks:    tasks, Unaccepted: unaccepted, UnacceptedTotal: 12,
-		Approvals: []prompts.SnapshotApproval{{ID: "todo_2", Title: "合并", Stage: "CI 绿", Gate: "等你点头"}},
-		Plans:     []prompts.SnapshotPlan{{At: now, Titles: []string{"a", "b"}, Tasks: 2}},
-		Asked:     []prompts.SnapshotAsked{{TodoID: "todo_3", Question: "先发哪个？", At: now}},
-		Followups: followups, FollowupsTotal: 11,
-		FollowingEnabled: true,
-		Following:        []prompts.SnapshotFollowing{{Title: "跟进的报价", Where: "项目群", Who: "评审", Next: "再问一次", CheckAt: now}}, FollowingTotal: 1,
-		Routines: []prompts.SnapshotRoutine{{Label: "早报", Rule: "每天 09:00"}}, RoutinesTotal: 1,
-		Missed: []prompts.SnapshotMiss{{At: now, Label: "清单", Why: line[:60*3]}}, MissedTotal: 1,
-		Notified: []prompts.SnapshotNotified{{At: now, Level: "P1", Title: "构建完成了"}, {At: now, Level: "P0", Title: "发布卡住了", Held: true}}, NotifiedTotal: 2,
-	}
-}
+const (
+	snapshotTaskLimit     = livesnapshot.TaskLimit
+	snapshotOpenTodoLimit = livesnapshot.OpenTodoLimit
+)
+
+var scopeSnapshot = livesnapshot.Scope
+
+func fitSnapshot(s prompts.Snapshot) string { return livesnapshot.Fit(s, snapshotBudget) }
+
+var bigSnapshot = snapshottest.BigSnapshot
 
 var fitNow = time.Date(2026, 11, 10, 9, 30, 0, 0, time.UTC)
 
@@ -398,14 +357,13 @@ type memHistoryStore struct {
 	*fleetMem
 	mu      sync.Mutex
 	history map[searchKey]*db.ConversationHistory
-	items   map[searchKey]map[string]conversationlog.Item
+	items   map[searchKey]map[string]logwire.Item
 }
 
 func newMemHistoryStore() *memHistoryStore {
 	return &memHistoryStore{
-		fleetMem: newFleetMem(),
-		history:  map[searchKey]*db.ConversationHistory{},
-		items:    map[searchKey]map[string]conversationlog.Item{},
+		fleetMem: newFleetMem(), history: map[searchKey]*db.ConversationHistory{},
+		items: map[searchKey]map[string]logwire.Item{},
 	}
 }
 
@@ -417,7 +375,7 @@ func (m *memHistoryStore) ConversationHistory(_ context.Context, machine, sid st
 		return nil, nil
 	}
 	cp := *h
-	cp.Coverage = append([]conversationlog.Range(nil), h.Coverage...)
+	cp.Coverage = append([]logwire.Range(nil), h.Coverage...)
 	if h.TailSeq != nil {
 		v := *h.TailSeq
 		cp.TailSeq = &v
@@ -436,16 +394,16 @@ func (m *memHistoryStore) PutConversationPage(_ context.Context, p db.Conversati
 		}
 		h = &db.ConversationHistory{MachineID: p.MachineID, SessionID: p.SessionID, History: p.History}
 		m.history[k] = h
-		m.items[k] = map[string]conversationlog.Item{}
+		m.items[k] = map[string]logwire.Item{}
 	}
 	h.Revision = p.Revision
-	h.Coverage = conversationlog.MergeRanges(h.Coverage, conversationlog.Range{From: p.FromSeq, Through: p.ThroughSeq})
+	h.Coverage = logread.MergeRanges(h.Coverage, logwire.Range{From: p.FromSeq, Through: p.ThroughSeq})
 	if p.Tail {
 		v := p.ThroughSeq
 		h.TailSeq = &v
 	}
 	for _, it := range p.Items {
-		row, err := conversationlog.Bound(it)
+		row, err := logread.Bound(it)
 		if err != nil {
 			return err
 		}
@@ -454,7 +412,7 @@ func (m *memHistoryStore) PutConversationPage(_ context.Context, p db.Conversati
 	return nil
 }
 
-func (m *memHistoryStore) ConversationItems(_ context.Context, machine, sid, history string, from, through, limit int, newest bool) ([]conversationlog.Item, error) {
+func (m *memHistoryStore) ConversationItems(_ context.Context, machine, sid, history string, from, through, limit int, newest bool) ([]logwire.Item, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	k := searchKey{machine, sid}
@@ -462,7 +420,7 @@ func (m *memHistoryStore) ConversationItems(_ context.Context, machine, sid, his
 	if h == nil || h.History != history {
 		return nil, nil
 	}
-	out := make([]conversationlog.Item, 0, len(m.items[k]))
+	out := make([]logwire.Item, 0, len(m.items[k]))
 	for _, row := range m.items[k] {
 		if row.Item.Seq > from && row.Item.Seq <= through {
 			out = append(out, row)
@@ -479,7 +437,7 @@ func (m *memHistoryStore) ConversationItems(_ context.Context, machine, sid, his
 	return out, nil
 }
 
-func (m *memHistoryStore) ConversationItemsContaining(_ context.Context, machine, sid, history string, after, through int, needle []byte, limit int) ([]conversationlog.Item, error) {
+func (m *memHistoryStore) ConversationItemsContaining(_ context.Context, machine, sid, history string, after, through int, needle []byte, limit int) ([]logwire.Item, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	k := searchKey{machine, sid}
@@ -490,7 +448,7 @@ func (m *memHistoryStore) ConversationItemsContaining(_ context.Context, machine
 	if len(needle) == 0 || through <= after || limit <= 0 {
 		return nil, nil
 	}
-	var out []conversationlog.Item
+	var out []logwire.Item
 	for _, row := range m.items[k] {
 		if row.Item.Seq <= after || row.Item.Seq > through {
 			continue
@@ -515,7 +473,7 @@ func (m *memHistoryStore) ConversationItemsContaining(_ context.Context, machine
 	return out, nil
 }
 
-func (m *memHistoryStore) ConversationItem(_ context.Context, machine, sid, history, itemID string) (*conversationlog.Item, error) {
+func (m *memHistoryStore) ConversationItem(_ context.Context, machine, sid, history, itemID string) (*logwire.Item, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	k := searchKey{machine, sid}
@@ -634,23 +592,26 @@ func askConversations(t *testing.T, s *Service, method, params string, out any) 
 	return json.Unmarshal(b, out)
 }
 
-func convCode(err error) string {
-	var re *rpc.Error
-	if errors.As(err, &re) {
-		return re.Code
-	}
-	return ""
-}
+func convCode(err error) string { return codeOf(err) }
 
 // conversationSwitchTestSettle waits until no sweep goroutine is advancing a conversation, so a test can change
 // logicalSwitchPrepareLimit without racing one.
 func conversationSwitchTestSettle(t *testing.T, s *Service) {
 	t.Helper()
 	waitFor(t, "segment sweeps to finish", func() bool {
-		s.logical.mu.Lock()
-		defer s.logical.mu.Unlock()
-		return len(s.logical.running) == 0
+		return s.logicalHistory().SweepIdle()
 	})
+}
+
+// logicalTestDevices wraps physical devices with the logical projection bound to the service's singleton component,
+// replacing the old root-package logicalDevices literal the moved wrapper no longer names.
+func logicalTestDevices(d Devices, s *Service) *logicalDevices {
+	return logicalhistory.NewLogicalDevices(d, s.logicalHistory())
+}
+
+// logicalTestDevicesBare wraps devices without a component for capability-only assertions that never read the index.
+func logicalTestDevicesBare(d Devices) *logicalDevices {
+	return logicalhistory.NewLogicalDevices(d, nil)
 }
 
 type memConvSwitchTerminalStore struct {
@@ -668,6 +629,10 @@ type memConvSwitchTerminalStore struct {
 	feedMu   sync.Mutex
 	feedByID map[string]db.FeedRow
 	feed     map[string][]db.FeedRow
+}
+
+func (s *memConvSwitchTerminalStore) UpdateSetting(ctx context.Context, key string, edit func(json.RawMessage) (json.RawMessage, error)) (json.RawMessage, error) {
+	return s.Store.(*memStore).UpdateSetting(ctx, key, edit)
 }
 
 func (m *memConvSwitchTerminalStore) AppendFeed(_ context.Context, row db.FeedRow) error {
@@ -721,10 +686,8 @@ func (m *memConvSwitchTerminalStore) AdoptConversationAliases(_ context.Context,
 		return nil
 	}
 	m.convs[[2]string{machine, session}] = &db.LogicalConversation{
-		MachineID: machine,
-		SessionID: session,
-		Epoch:     1,
-		Segments: []conversationlog.Segment{
+		MachineID: machine, SessionID: session, Epoch: 1,
+		Segments: []logwire.Segment{
 			reloadSegment(segID, 1, session, engine, "sub", "active"),
 		},
 	}
@@ -984,31 +947,8 @@ var (
 	_ logicalSegmentInputStore = (*memConvSwitchTerminalStore)(nil)
 )
 
-type conversationSwitchTestExecution struct {
-	Machine        string `json:"machine"`
-	Launcher       string `json:"launcher"`
-	Model          string `json:"model"`
-	Effort         string `json:"effort"`
-	PermissionMode string `json:"permission_mode"`
-}
-
-type conversationSwitchTestItem struct {
-	Machine        string                          `json:"machine"`
-	ConversationID string                          `json:"conversation_id"`
-	ExpectedEpoch  int64                           `json:"expected_epoch"`
-	Before         conversationSwitchTestExecution `json:"before"`
-	Target         conversationSwitchTestExecution `json:"target"`
-	OperationID    string                          `json:"operation_id"`
-	Outcome        string                          `json:"outcome"`
-	Reason         string                          `json:"reason"`
-}
-
-type conversationSwitchTestReport struct {
-	BatchID   string                       `json:"batch_id"`
-	Preview   bool                         `json:"preview"`
-	RestoreOf string                       `json:"restore_of"`
-	Items     []conversationSwitchTestItem `json:"items"`
-}
+type conversationSwitchTestItem = convswitch.ConversationSwitchItem
+type conversationSwitchTestReport = convswitch.ConversationSwitchReport
 
 type conversationSwitchTestRig struct {
 	s *Service
@@ -1223,1469 +1163,4 @@ func conversationSwitchTestPreparationFor(t *testing.T, r *conversationSwitchTes
 		t.Fatalf("prepare calls for %s operation %s: %+v", item.ConversationID, item.OperationID, found)
 	}
 	return found[0]
-}
-
-// guestExt is the extensions' tools for the guest tests: a connector's two (lark_agent_reply, lark_chats) and Cua's.
-// mail.attachment requests it is asked are kept in attachments.
-type guestExt struct {
-	called, sent []string
-	attachments  []proto.MailAttachmentRequest
-}
-
-func (e *guestExt) AgentTools(context.Context, bool) (agents, assistantOnly []proto.Tool) {
-	return nil, []proto.Tool{{Name: "computer_run"}, {Name: "lark_chats"}, {Name: "lark_agent_reply"}}
-}
-
-func (e *guestExt) CallTool(_ context.Context, _, _, name string, _ json.RawMessage, _ bool) (proto.ToolResult, bool) {
-	if name == "lark_chats" || name == "lark_agent_reply" || name == "computer_run" {
-		e.called = append(e.called, name)
-		return proto.TextResult("ok "+name, false), true
-	}
-	return proto.ToolResult{}, false
-}
-
-func (e *guestExt) ConnectorTool(name string) bool {
-	return name == "lark_chats" || name == "lark_agent_reply"
-}
-
-func (e *guestExt) ToolAccess(name string) (known, readOnly bool) {
-	switch name {
-	case "lark_chats":
-		return true, true
-	case "lark_agent_reply", "computer_run":
-		return true, false
-	}
-	return false, false
-}
-
-func (e *guestExt) AssistantSummary(context.Context, string, string) (string, bool) { return "", false }
-
-func (e *guestExt) AssistantLark(context.Context) (proto.AssistantLark, error) {
-	return proto.AssistantLark{}, nil
-}
-
-func (e *guestExt) AnswerComputerElicit(context.Context, string, json.RawMessage) (map[string]any, error) {
-	return nil, nil
-}
-
-func (e *guestExt) RecordNodeSent(_ context.Context, machine string, params json.RawMessage) (any, error) {
-	e.sent = append(e.sent, machine+" "+string(params))
-	return struct{}{}, nil
-}
-
-func (e *guestExt) MailAttachment(_ context.Context, req proto.MailAttachmentRequest) (proto.MailAttachment, error) {
-	e.attachments = append(e.attachments, req)
-	return proto.MailAttachment{Filename: "statement.pdf", Mime: "application/pdf", Size: 4, Data: []byte("%PDF")}, nil
-}
-
-func guestService(t *testing.T) (*fakeHub, *Service, *guestExt) {
-	t.Helper()
-	f := newFakeHub().withMachine()
-	f.settings = &Settings{MachineID: "server"}
-	s := newTestService(t, f)
-	ext := &guestExt{}
-	s.SetExtensions(ext)
-	return f, s, ext
-}
-
-func postConversation(t *testing.T, s *Service, body string) *httptest.ResponseRecorder {
-	t.Helper()
-	r := httptest.NewRequest(http.MethodPost, "/api/v1/assistant/conversations", strings.NewReader(body))
-	r.Header.Set(RoleHeader, "extension")
-	r.Header.Set(ExtensionHeader, "larkext")
-	w := httptest.NewRecorder()
-	s.ServeHTTP(w, r)
-	return w
-}
-
-// ownerParams are what the hub asks for before it sends the owner's message params (nil: "go on") to conversation id
-// (assistant.send_params, as hub/send.go does): the role policy they carry, or their refusal. How the send went is the
-// test's to tell (hubSent).
-func ownerParams(t *testing.T, s *Service, id string, params map[string]any) (string, error) {
-	t.Helper()
-	b := &BusHub{svc: s, helloed: make(chan struct{})}
-	close(b.helloed) // the hub's hello is answered: the request does not wait for it
-	if params == nil {
-		params = map[string]any{"text": "go on"}
-	}
-	raw, err := json.Marshal(assistantwire.SendParams{MachineID: "server", SessionID: id, Params: params, Human: true})
-	if err != nil {
-		t.Fatal(err)
-	}
-	out, err := b.request(context.Background(), assistantwire.MethodSendParams, raw)
-	if err != nil {
-		return "", err
-	}
-	sent, _ := out.(map[string]any)["params"].(map[string]any)
-	policy, _ := sent["supervision_instructions"].(string)
-	return policy, nil
-}
-
-// ownerPolicy is the role policy the owner's next message to conversation id carries; the hub has yet to tell how it
-// went (hubSent).
-func ownerPolicy(t *testing.T, s *Service, id string) string {
-	t.Helper()
-	policy, err := ownerParams(t, s, id, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return policy
-}
-
-// hubSent is the hub's notice of how the owner's message to conversation id went (session.assistant_sent), naming no
-// message: one sent without a client_msg_id, or an older hub's notice.
-func hubSent(s *Service, id, outcome string) {
-	hubSentID(s, id, "", outcome)
-}
-
-// hubSentID is the hub's notice of how the owner's message msg (its client_msg_id) to conversation id went.
-func hubSentID(s *Service, id, msg, outcome string) {
-	s.ConversationSent(context.Background(), ConversationSent{MachineID: "server", SessionID: id, Outcome: outcome, ClientMsgID: msg})
-}
-
-// ownerMessage is the role policy the owner's message msg (its client_msg_id) to conversation id is sent with; the hub
-// has yet to tell how it went (hubSentID).
-func ownerMessage(t *testing.T, s *Service, id, msg string) string {
-	t.Helper()
-	policy, err := ownerParams(t, s, id, map[string]any{"text": "go on", "client_msg_id": msg})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return policy
-}
-
-// within waits for c, failing the test after a bound instead of hanging when a regression never sends.
-func within[T any](t *testing.T, c <-chan T, what string) T {
-	t.Helper()
-	select {
-	case v := <-c:
-		return v
-	case <-time.After(30 * time.Second):
-		t.Fatalf("%s never came", what)
-		var zero T
-		return zero
-	}
-}
-
-// dispatchedPolicy is the role policy the owner's next message to conversation id is sent with, which the node takes.
-func dispatchedPolicy(t *testing.T, s *Service, id string) string {
-	t.Helper()
-	policy := ownerPolicy(t, s, id)
-	hubSent(s, id, assistantwire.ConversationDelivered)
-	return policy
-}
-
-// managerSend is the manager's own message to conversation id (call), with the role policy it carried and the node's
-// answer.
-func managerSend(s *Service, id string) (string, error) {
-	p := map[string]any{"session_id": id, "text": "a supervision message"}
-	err := s.call(context.Background(), "server", DeviceSessionSend, p, nil)
-	policy, _ := p["supervision_instructions"].(string)
-	return policy, err
-}
-
-func nodeTakes(string, json.RawMessage) (any, error) { return map[string]any{"ok": true}, nil }
-
-// noticeBus has the hub's notices reach s as the bus takes them: read off the connection they came on (queueEvent
-// stamps it), then handed to ConversationSent as event hands them, here at once rather than on a goroutine of their
-// own. hello is the hub's answer to a new connection's hello (onHello).
-type noticeBus struct {
-	t *testing.T
-	b *BusHub
-	s *Service
-}
-
-func newNoticeBus(t *testing.T, s *Service) *noticeBus {
-	b := NewBusHub(BusOptions{Logf: t.Logf})
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel() // what onHello starts once a connection is up never starts: none is
-	b.mu.Lock()
-	b.svc, b.ctx = s, ctx
-	b.mu.Unlock()
-	return &noticeBus{t, b, s}
-}
-
-func (n *noticeBus) hello() {
-	n.t.Helper()
-	n.b.client.OnConnecting()
-	if err := n.b.onHello(json.RawMessage(`{}`)); err != nil {
-		n.t.Fatal(err)
-	}
-}
-
-// read is the notice of how the owner's message msg (its client_msg_id; "" none) to the lead went, as the bus reads it
-// off the current connection; handle hands it on.
-func (n *noticeBus) read(msg, outcome string) busEvent {
-	n.t.Helper()
-	raw, err := json.Marshal(ConversationSent{MachineID: "server", SessionID: "conv_lead", Outcome: outcome, ClientMsgID: msg})
-	if err != nil {
-		n.t.Fatal(err)
-	}
-	n.b.queueEvent(assistantwire.EventConversationSent, raw)
-	ev, ok := n.b.events.take()
-	if !ok {
-		n.t.Fatal("the notice is not in line")
-	}
-	n.b.pending.Add(-1)
-	return ev
-}
-
-func (n *noticeBus) handle(ev busEvent) {
-	n.t.Helper()
-	var p ConversationSent
-	if err := json.Unmarshal(ev.params, &p); err != nil {
-		n.t.Fatal(err)
-	}
-	n.s.ConversationSent(ev.ctx(context.Background()), p)
-}
-
-func (n *noticeBus) sent(msg, outcome string) { n.handle(n.read(msg, outcome)) }
-
-func planArgsWithOverrides(t *testing.T, overrides map[string]any) json.RawMessage {
-	t.Helper()
-	task := map[string]any{
-		"title":      "Fix login crash",
-		"prompt":     "Fix the crash and add a regression test",
-		"machine":    "box",
-		"cwd":        "/code/app",
-		"role":       "worker",
-		"readonly":   false,
-		"why":        "repository is on box",
-		"permission": "bypassPermissions",
-	}
-	for k, v := range overrides {
-		task[k] = v
-	}
-	raw, err := json.Marshal(map[string]any{"tasks": []map[string]any{task}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return raw
-}
-
-type switchGateMemStore struct {
-	Store
-	logicalSwitchStore
-	conv *db.LogicalConversation
-}
-
-var _ logicalSwitchStore = (*switchGateMemStore)(nil)
-
-func (m *switchGateMemStore) LogicalConversation(_ context.Context, machine, session string) (*db.LogicalConversation, error) {
-	if m.conv != nil && m.conv.MachineID == machine && m.conv.SessionID == session {
-		return m.conv, nil
-	}
-	return nil, nil
-}
-
-func (m *switchGateMemStore) LogicalConversations(context.Context) ([]db.LogicalConversation, error) {
-	if m.conv != nil {
-		return []db.LogicalConversation{*m.conv}, nil
-	}
-	return nil, nil
-}
-
-func (m *switchGateMemStore) ConversationSwitch(context.Context, string, string, string) (*db.ConversationSwitch, error) {
-	return nil, nil
-}
-
-type replyRecoveryMemStore struct {
-	*delayedWaitTestStore
-	mem *planMemStore
-}
-
-func (s *replyRecoveryMemStore) FeedItem(_ context.Context, id string) (*db.FeedRow, error) {
-	s.mem.pmu.Lock()
-	defer s.mem.pmu.Unlock()
-	for _, it := range s.mem.feed {
-		if it.ID == id {
-			return &it, nil
-		}
-	}
-	return nil, nil
-}
-
-func (s *replyRecoveryMemStore) SettingsPrefix(ctx context.Context, prefix string) (map[string]json.RawMessage, error) {
-	return s.mem.SettingsPrefix(ctx, prefix)
-}
-
-func newReplyRecoveryMemStore() *replyRecoveryMemStore {
-	mem := &planMemStore{memStore: &memStore{}}
-	return &replyRecoveryMemStore{delayedWaitTestStore: &delayedWaitTestStore{Store: mem}, mem: mem}
-}
-
-// ownerActionTestStore has the same revision-checked replacement semantics as
-// db.CompareSetting. The mutex covers the read/compare/write sequence, so two
-// independent books exercise cross-manager arbitration rather than a book lock.
-type ownerActionTestStore struct {
-	noPlans
-	mu                   sync.Mutex
-	values               map[string][]byte
-	casErr               error
-	casAfterCommitErr    error
-	casFailuresRemaining int
-	casCall              atomic.Int32
-	casEntered           chan struct{}
-	casRelease           chan struct{}
-}
-
-func (st *ownerActionTestStore) Setting(_ context.Context, key string, out any) (bool, error) {
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	raw, ok := st.values[key]
-	if !ok {
-		return false, nil
-	}
-	return true, json.Unmarshal(raw, out)
-}
-
-func (st *ownerActionTestStore) PutSetting(_ context.Context, key string, value any) error {
-	raw, err := json.Marshal(value)
-	if err != nil {
-		return err
-	}
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	if st.values == nil {
-		st.values = map[string][]byte{}
-	}
-	st.values[key] = raw
-	return nil
-}
-
-func (st *ownerActionTestStore) CompareSetting(_ context.Context, key string, revision int64, value any) (bool, error) {
-	st.casCall.Add(1)
-	if st.casEntered != nil {
-		st.casEntered <- struct{}{}
-	}
-	if st.casRelease != nil {
-		<-st.casRelease
-	}
-	raw, err := json.Marshal(value)
-	if err != nil {
-		return false, err
-	}
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	if st.casFailuresRemaining > 0 {
-		st.casFailuresRemaining--
-		return false, errors.New("transient compare-and-swap failure")
-	}
-	if st.casErr != nil {
-		return false, st.casErr
-	}
-	var current struct {
-		Revision int64 `json:"revision"`
-	}
-	if len(st.values[key]) > 0 {
-		if err := json.Unmarshal(st.values[key], &current); err != nil {
-			return false, err
-		}
-	}
-	if current.Revision != revision {
-		return false, nil
-	}
-	if st.values == nil {
-		st.values = map[string][]byte{}
-	}
-	st.values[key] = raw
-	if st.casAfterCommitErr != nil {
-		return false, st.casAfterCommitErr
-	}
-	return true, nil
-}
-
-func createOwnerTestBatch(t *testing.T, book *ownerActionBook, inputs ...string) ownerActionBatch {
-	t.Helper()
-	drafts := make([]ownerActionDraft, len(inputs))
-	for i, input := range inputs {
-		drafts[i] = ownerActionDraft{Tool: "mail_send", Input: json.RawMessage(input)}
-	}
-	batch, err := book.create(context.Background(), "machine-1", "session-1", drafts)
-	if err != nil {
-		t.Fatalf("create batch: %v", err)
-	}
-	return batch
-}
-
-// ownerBuiltinTestStore adds the same revision-checked replacement primitive as
-// Postgres without changing the older model fixtures' fallback write path.
-type ownerBuiltinTestStore struct {
-	*downStore
-	afterPutSettings func(map[string]any)
-}
-
-func (st *ownerBuiltinTestStore) PutSettings(ctx context.Context, values map[string]any) error {
-	if st.down() {
-		return errors.New("database unavailable")
-	}
-	if err := st.downStore.PutSettings(ctx, values); err != nil {
-		return err
-	}
-	if st.afterPutSettings != nil {
-		hook := st.afterPutSettings
-		st.afterPutSettings = nil
-		hook(values)
-	}
-	return nil
-}
-
-func (st *ownerBuiltinTestStore) CompareSetting(ctx context.Context, key string, revision int64, value any) (bool, error) {
-	if st.down() {
-		return false, errors.New("database unavailable")
-	}
-	raw, err := json.Marshal(value)
-	if err != nil {
-		return false, err
-	}
-	written := false
-	_, err = st.memStore.UpdateSetting(ctx, key, func(stored json.RawMessage) (json.RawMessage, error) {
-		var current struct {
-			Revision int64 `json:"revision"`
-		}
-		if len(stored) > 0 {
-			if err := json.Unmarshal(stored, &current); err != nil {
-				return nil, err
-			}
-		}
-		if current.Revision != revision {
-			return nil, nil
-		}
-		written = true
-		return raw, nil
-	})
-	return written && err == nil, err
-}
-
-func ownerBuiltinService(t *testing.T) (*Service, *fakeHub, *downStore, *ownerActionBook) {
-	t.Helper()
-	s, f, st := managedProfileService(t)
-	cas := &ownerBuiltinTestStore{downStore: st}
-	s.setStore(func() Store { return cas })
-	on := true
-	settings := &Settings{MachineID: "server", Main: "main", OwnerReplyApproval: &on, PersistentOwnerActionCards: &on}
-	f.settings = settings
-	f.zshrc = map[string][]proto.Launcher{"server": {{Name: "gw", Model: "live-old"}}}
-	if err := st.PutSetting(context.Background(), settingsKey, settings); err != nil {
-		t.Fatal(err)
-	}
-	book, ok := newOwnerActionBook(cas)
-	if !ok {
-		t.Fatal("owner built-in test store needs CAS")
-	}
-	return s, f, st, book
-}
-
-type ownerBuiltinPrepareResult struct {
-	text string
-	err  error
-}
-
-func prepareOwnerBuiltins(t *testing.T, s *Service, book *ownerActionBook, items []map[string]any, allow bool) (ownerActionBatch, string, []proto.Interaction) {
-	t.Helper()
-	args := managedJSON(t, map[string]any{"items": items})
-	done := make(chan ownerBuiltinPrepareResult, 1)
-	go func() {
-		text, err := s.toolOwnerActionPrepare(context.Background(), "server", "main", json.RawMessage(args))
-		done <- ownerBuiltinPrepareResult{text: text, err: err}
-	}()
-	var cards []proto.Interaction
-	var early *ownerBuiltinPrepareResult
-	ownerActionPoll(t, 3*time.Second, func() bool {
-		select {
-		case result := <-done:
-			early = &result
-			return true
-		default:
-		}
-		cards = s.pendingInteractions()
-		return len(cards) >= len(items)+1
-	})
-	if early != nil {
-		t.Fatalf("built-in preparation failed before its cards: %v (%s)", early.err, early.text)
-	}
-	if len(cards) < len(items)+1 {
-		t.Fatalf("pending built-in cards = %+v, want %d", cards, len(items)+1)
-	}
-	var batchCard proto.Interaction
-	for _, card := range cards {
-		if card.ToolName == ownerActionBatchTool {
-			batchCard = card
-			break
-		}
-	}
-	if batchCard.ID == "" {
-		t.Fatalf("no built-in batch card: %+v", cards)
-	}
-	if err := s.resolveApproved(context.Background(), batchCard.ID, proto.Resolution{Allow: &allow}, nil); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case result := <-done:
-		if result.err != nil {
-			t.Fatal(result.err)
-		}
-		batch, found, err := book.batch(context.Background(), batchCard.ApprovalBatchID)
-		if err != nil || !found {
-			t.Fatalf("read approved built-in batch: found=%v err=%v", found, err)
-		}
-		return batch, result.text, cards
-	case <-time.After(5 * time.Second):
-		t.Fatal("built-in batch decision did not release owner_action_prepare")
-		return ownerActionBatch{}, "", nil
-	}
-}
-
-func callOwnerBuiltin(t *testing.T, s *Service, item ownerActionItem) proto.ToolResult {
-	t.Helper()
-	done := make(chan proto.ToolResult, 1)
-	go func() {
-		done <- s.Tool(context.Background(), ToolCall{Name: item.Tool, Arguments: json.RawMessage(item.Canonical), MachineID: "server", SessionID: "main"})
-	}()
-	select {
-	case result := <-done:
-		return result
-	case <-time.After(5 * time.Second):
-		t.Fatalf("built-in item %s opened an unexpected second approval or hung", item.ID)
-		return proto.ToolResult{}
-	}
-}
-
-func ownerBuiltinInput(tool string, input map[string]any) map[string]any {
-	return map[string]any{"tool": tool, "input": input}
-}
-
-// ownerActionConnector executes through the same AskCard boundary as the real
-// extensions. The side effect is only an in-memory record in this test.
-type ownerActionConnector struct {
-	guestExt
-	svc  *Service
-	mu   sync.Mutex
-	sent []string
-}
-
-func (e *ownerActionConnector) ConnectorTool(name string) bool {
-	return name == "mail_send" || e.guestExt.ConnectorTool(name)
-}
-
-func (e *ownerActionConnector) ToolAccess(name string) (bool, bool) {
-	if name == "mail_send" {
-		return true, false
-	}
-	return e.guestExt.ToolAccess(name)
-}
-
-func (e *ownerActionConnector) CallTool(ctx context.Context, machine, session, name string, args json.RawMessage, assistant bool) (proto.ToolResult, bool) {
-	if name != "mail_send" {
-		return e.guestExt.CallTool(ctx, machine, session, name, args, assistant)
-	}
-	r, err := e.svc.AskCard(ctx, proto.Interaction{MachineID: machine, SessionID: session, Kind: proto.IxPermission,
-		ToolName: name, ToolInput: args, Summary: "send this exact message"})
-	if err != nil {
-		return proto.TextResult(err.Error(), true), true
-	}
-	if r.Allow == nil || !*r.Allow {
-		return proto.TextResult("not approved", true), true
-	}
-	e.mu.Lock()
-	e.sent = append(e.sent, string(args))
-	e.mu.Unlock()
-	return proto.TextResult("sent", false), true
-}
-
-func (e *ownerActionConnector) executions() []string {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return append([]string(nil), e.sent...)
-}
-
-func ownerActionPoll(t *testing.T, timeout time.Duration, check func() bool) bool {
-	t.Helper()
-	timer := time.NewTimer(timeout)
-	ticker := time.NewTicker(5 * time.Millisecond)
-	defer timer.Stop()
-	defer ticker.Stop()
-	for {
-		if check() {
-			return true
-		}
-		select {
-		case <-t.Context().Done():
-			t.Fatalf("owner-action poll: %v", t.Context().Err())
-			return false
-		case <-timer.C:
-			return check()
-		case <-ticker.C:
-		}
-	}
-}
-
-func putOwnerReplyPending(s *Service, ix proto.Interaction) {
-	s.fleet.mu.Lock()
-	if s.fleet.interactions == nil {
-		s.fleet.interactions = map[string]*pending{}
-	}
-	s.fleet.interactions[ix.ID] = &pending{ix: ix, done: make(chan proto.Resolution, 1)}
-	s.fleet.mu.Unlock()
-}
-
-func ownerReplyBatchIX(batch ownerActionBatch) proto.Interaction {
-	return proto.Interaction{ID: ownerActionInteractionID(batch.ID, ""), MachineID: batch.MachineID, SessionID: batch.SessionID,
-		Kind: proto.IxPermission, ToolName: ownerActionBatchTool, ApprovalBatchID: batch.ID, OwnerProposal: true, Resumable: true, NoExpiry: true, CreatedAt: batch.CreatedAt}
-}
-
-func sentTextsTo(f *fakeHub, sessionID string) []string {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	var out []string
-	for _, m := range f.sends {
-		if sid, _ := m["session_id"].(string); sid == sessionID {
-			if txt, _ := m["text"].(string); txt != "" {
-				out = append(out, txt)
-			}
-		}
-	}
-	return out
-}
-
-type ownerStyleMemLedgerStore struct {
-	*inboxMemStore
-	mu    sync.Mutex
-	rows  []db.SentAsUser
-	fail  bool
-	delay time.Duration
-	reads atomic.Int32
-}
-
-func (st *ownerStyleMemLedgerStore) SentAsUsersForArchive(ctx context.Context, conn string, since, until time.Time) ([]db.SentAsUser, error) {
-	st.reads.Add(1)
-	st.mu.Lock()
-	delay := st.delay
-	fail := st.fail
-	rows := slices.Clone(st.rows)
-	st.mu.Unlock()
-	if delay > 0 {
-		select {
-		case <-time.After(delay):
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	}
-	if fail {
-		return nil, errors.New("sent_as_user ledger unavailable")
-	}
-	var out []db.SentAsUser
-	for _, r := range rows {
-		if r.Connector == conn && !r.At.Before(since) && r.At.Before(until) {
-			out = append(out, r)
-		}
-	}
-	return out, nil
-}
-
-func (st *ownerStyleMemLedgerStore) addSent(rows ...db.SentAsUser) {
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	st.rows = append(st.rows, rows...)
-}
-
-type ownerStyleKBSource struct{ name string }
-
-func (s ownerStyleKBSource) Name() string { return s.name }
-
-func (s ownerStyleKBSource) Chats(context.Context, int) ([]kb.SourceChat, error) { return nil, nil }
-
-func (s ownerStyleKBSource) Messages(context.Context, kb.SourceChat, string, int) ([]kb.SourceMessage, string, bool, error) {
-	return nil, "", false, nil
-}
-
-func (s ownerStyleKBSource) Download(context.Context, string, string) error { return nil }
-
-func newOwnerStyleHub(t *testing.T) (*inboxHub, *kb.Engine, *ownerStyleMemLedgerStore) {
-	t.Helper()
-	f := newFakeHub().withMachine()
-	f.hello.KB = &KBSettings{}
-	f.hello.Owner = "Alex"
-	in := newFakeInbox()
-	f.inbox = in
-	mem := newInboxMemStore()
-	ledger := &ownerStyleMemLedgerStore{inboxMemStore: mem}
-	kbo := &knowledge.Options{Dir: t.TempDir()}
-	s := New(Options{Hub: f, Store: func() Store { return ledger }, Logf: testLogf(t), KB: kbo})
-	t.Cleanup(func() {
-		waitNeedsYouIdle(t, s)
-		s.knowledge.End()
-	})
-	in.svc = s
-	setModel(t, s, models.PurposeTranslate, ModelBinding{Provider: "legacy.kb"})
-	h := &inboxHub{Service: s, f: f, in: in, st: mem}
-	h.Service.inbox.init()
-	e := kbEng(t, s)
-	return h, e, ledger
-}
-
-const routeText = "There's an issue with the selected model (model-a). It may not exist or you may not have access to it."
-
-// getReadiness is GET /api/v1/assistant/readiness (query: its query string) as the hub relays it, in lang.
-func getReadiness(t *testing.T, s *Service, query, lang string) Readiness {
-	t.Helper()
-	header := map[string][]string{}
-	if lang != "" {
-		header["Accept-Language"] = []string{lang}
-	}
-	res, err := serveHTTP(context.Background(), s, assistantwire.HTTPRequest{Method: "GET", Path: "/api/v1/assistant/readiness",
-		Query: query, Header: header}, s.lang)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if res.Status != 200 {
-		t.Fatalf("readiness: %d %s", res.Status, res.Body)
-	}
-	var out Readiness
-	if err := json.Unmarshal(res.Body, &out); err != nil {
-		t.Fatalf("readiness: %s", res.Body)
-	}
-	return out
-}
-
-func readinessStep(t *testing.T, r Readiness, id string) ReadinessStep {
-	t.Helper()
-	for _, st := range r.Steps {
-		if st.ID == id {
-			return st
-		}
-	}
-	t.Fatalf("no step %s in %+v", id, r.Steps)
-	return ReadinessStep{}
-}
-
-// readyMachine is a hub with the assistant's machine "server" on Claude Code 2.1.308, its main conversation m1.
-func readyMachine(t *testing.T, main ...proto.Session) (*fakeHub, *Service, *memStore) {
-	t.Helper()
-	f := newFakeHub().withMachine()
-	f.doctor = map[string]string{"server": "2.1.308，支持 --plugin-dir"}
-	f.settings = &Settings{Main: "m1"}
-	if len(main) > 0 {
-		f.setSessions("server", main...)
-	}
-	st := &memStore{}
-	return f, newServiceOn(t, f, st), st
-}
-
-// setStatus shows conversation id with status in the harness's list, every other one idle.
-func (d *dispatchPolicyHarness) setStatus(id, status string) {
-	var list []proto.Session
-	for _, c := range []string{d.mainID, d.leaderID, d.bgID, d.patrolID, d.sideID} {
-		st := proto.StatusIdle
-		if c == id {
-			st = status
-		}
-		list = append(list, proto.Session{MachineID: "server", SessionID: c, Assistant: true, Status: st})
-	}
-	d.f.setSessions("server", list...)
-}
-
-// idle is conversation id as the harness lists it when it is idle.
-func (d *dispatchPolicyHarness) idle(id string) proto.Session {
-	return proto.Session{MachineID: "server", SessionID: id, Assistant: true, Status: proto.StatusIdle}
-}
-
-// send is conversation_send from → to with args (JSON members after id), which must be accepted; its result.
-func (d *dispatchPolicyHarness) send(t *testing.T, from, to, args string) string {
-	t.Helper()
-	res := d.tool(t, from, "conversation_send", `{"id":"`+to+`",`+args+`}`)
-	if res.IsError {
-		t.Fatalf("conversation_send %s → %s: %s", from, to, res.Content[0].Text)
-	}
-	return res.Content[0].Text
-}
-
-// relayTries records the once_id of every assistant.send try into conversation to.
-// countingRelayStore wraps memStore to count PutSetting calls on relayKey and inspect its serialized size.
-type countingRelayStore struct {
-	*memStore
-	cntMu      sync.Mutex
-	relayWrite int
-}
-
-func newCountingRelayStore() *countingRelayStore {
-	return &countingRelayStore{memStore: &memStore{}}
-}
-
-func (c *countingRelayStore) PutSetting(ctx context.Context, key string, v any) error {
-	if key == relayKey {
-		c.cntMu.Lock()
-		c.relayWrite++
-		c.cntMu.Unlock()
-	}
-	return c.memStore.PutSetting(ctx, key, v)
-}
-
-func (c *countingRelayStore) relayWrites() int {
-	c.cntMu.Lock()
-	defer c.cntMu.Unlock()
-	return c.relayWrite
-}
-
-func (c *countingRelayStore) relayRaw() []byte {
-	stored, _ := c.memStore.Raw(relayKey)
-	return slices.Clone(stored)
-}
-
-func requestSendParams(t *testing.T, s *Service, machine, id string, params map[string]any) (map[string]any, error) {
-	t.Helper()
-	b := &BusHub{svc: s, helloed: make(chan struct{})}
-	close(b.helloed)
-	raw, err := json.Marshal(assistantwire.SendParams{
-		MachineID: machine,
-		SessionID: id,
-		Params:    params,
-		Human:     true,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	out, err := b.request(context.Background(), assistantwire.MethodSendParams, raw)
-	if err != nil {
-		return nil, err
-	}
-	m, _ := out.(map[string]any)
-	got, _ := m["params"].(map[string]any)
-	return got, nil
-}
-
-func snapshotQueuedFor(snap Snapshot, id string) []string {
-	for _, sv := range snap.Sessions {
-		if sv.SessionID == id {
-			return sv.Queued
-		}
-	}
-	return nil
-}
-
-func relayTries(f *fakeHub, to string) *[]string {
-	var ids []string
-	f.mu.Lock()
-	prev := f.onAssistantSend
-	f.onAssistantSend = func(f *fakeHub, p map[string]any) {
-		if prev != nil {
-			prev(f, p)
-		}
-		if p["session_id"] == to {
-			id, _ := p["once_id"].(string)
-			ids = append(ids, id)
-			if _, tied := p["client_msg_id"]; tied {
-				ids = append(ids, "client_msg_id set") // a tied line reads as the owner's own message
-			}
-		}
-	}
-	f.mu.Unlock()
-	return &ids
-}
-
-func triesOf(f *fakeHub, ids *[]string) []string {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return append([]string(nil), (*ids)...)
-}
-
-func drainingNow(s *Service, id string) bool {
-	s.relays.mu.Lock()
-	defer s.relays.mu.Unlock()
-	return s.relays.draining[id]
-}
-
-func drainFinished(s *Service, id string) bool {
-	s.relays.mu.Lock()
-	defer s.relays.mu.Unlock()
-	return !s.relays.draining[id] && s.relays.drainActive[id] == 0
-}
-
-func drainRelayTest(t *testing.T, s *Service, c proto.Session) {
-	t.Helper()
-	s.drainRelays(c.MachineID, []proto.Session{c})
-	waitFor(t, "the relay drain", func() bool { return drainFinished(s, c.SessionID) })
-}
-
-func stopRelayTimer(s *Service, to string) {
-	s.relays.mu.Lock()
-	defer s.relays.mu.Unlock()
-	if timer := s.relays.holds[to]; timer != nil {
-		timer.Stop()
-		delete(s.relays.holds, to)
-	}
-}
-
-func advanceRelayLook(t *testing.T, s *Service, to string, looks int) {
-	t.Helper()
-	s.relays.mu.Lock()
-	defer s.relays.mu.Unlock()
-	q := s.relays.st.Queue[to]
-	if len(q) == 0 || q[0].Looks != looks || q[0].TriedAt.IsZero() || q[0].LookAfter.IsZero() {
-		t.Fatalf("want a queued relay waiting after %d checks, got %+v", looks, q)
-	}
-	q[0].LookAfter = time.Now().Add(-time.Second)
-}
-
-func savedRelay(t *testing.T, store *memStore, to string) relayMsg {
-	t.Helper()
-	var state relayState
-	if ok, err := store.Setting(t.Context(), relayKey, &state); !ok || err != nil || len(state.Queue[to]) != 1 {
-		t.Fatalf("read saved relay to %s: found %v, err %v, state %+v", to, ok, err, state)
-	}
-	return state.Queue[to][0]
-}
-
-var testTimerServices struct {
-	mu sync.Mutex
-	m  map[testing.TB][]*Service
-}
-
-// trackTestTimers records a Service whose background timers read package-level relay timing globals so
-// presenceTimes/ownerTurnTimes cleanups drain those timers before restoring globals even if registered later.
-func trackTestTimers(t testing.TB, s *Service) {
-	testTimerServices.mu.Lock()
-	if testTimerServices.m == nil {
-		testTimerServices.m = map[testing.TB][]*Service{}
-	}
-	testTimerServices.m[t] = append(testTimerServices.m[t], s)
-	testTimerServices.mu.Unlock()
-	t.Cleanup(func() {
-		testTimerServices.mu.Lock()
-		list := slices.DeleteFunc(testTimerServices.m[t], func(cur *Service) bool { return cur == s })
-		if len(list) == 0 {
-			delete(testTimerServices.m, t)
-		} else {
-			testTimerServices.m[t] = list
-		}
-		testTimerServices.mu.Unlock()
-	})
-}
-
-func stopTrackedTimers(t testing.TB) {
-	testTimerServices.mu.Lock()
-	services := slices.Clone(testTimerServices.m[t])
-	testTimerServices.mu.Unlock()
-	for _, s := range services {
-		s.stopSuperviseTimers()
-		s.stopQuietTimers()
-		waitAnsweredCardHooks(t, s)
-	}
-}
-
-// presenceTimes sets how long the owner counts as present and the longest a decision waits, for a test.
-func presenceTimes(t testing.TB, present, decision time.Duration) {
-	t.Helper()
-	oldPresent, oldDecision := ownerPresentFor, relayDecisionMax
-	ownerPresentFor, relayDecisionMax = present, decision
-	t.Cleanup(func() {
-		stopTrackedTimers(t)
-		ownerPresentFor, relayDecisionMax = oldPresent, oldDecision
-	})
-}
-
-// ownerTurnTimes sets the owner-turn gate's safety limits for a test (#6394).
-func ownerTurnTimes(t *testing.T, startWait, max time.Duration) {
-	t.Helper()
-	oldStart, oldMax := ownerTurnStartWait, ownerTurnMax
-	ownerTurnStartWait, ownerTurnMax = startWait, max
-	t.Cleanup(func() {
-		stopTrackedTimers(t)
-		ownerTurnStartWait, ownerTurnMax = oldStart, oldMax
-	})
-}
-
-// stopHolds stops the timers a test's held queues left.
-func stopHolds(t *testing.T, s *Service) {
-	t.Helper()
-	t.Cleanup(func() {
-		b := &s.relays
-		b.mu.Lock()
-		defer b.mu.Unlock()
-		for id, tm := range b.holds {
-			tm.Stop()
-			delete(b.holds, id)
-		}
-	})
-}
-
-// queuedRelays is a copy of conversation id's queue.
-func queuedRelays(s *Service, id string) []relayMsg {
-	b := &s.relays
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return append([]relayMsg(nil), b.st.Queue[id]...)
-}
-
-const quotedWords = "please ship the export fix before Friday, and keep the old format working"
-
-var quotedAt = time.Date(2026, 11, 17, 4, 52, 0, 0, time.UTC)
-
-// ownerItem is a message the owner sent from the app (it has a client message id).
-func ownerItem(id, text string) proto.Item {
-	return proto.Item{ID: id, Seq: 1, TS: quotedAt, Role: "user", Kind: proto.KindText, Text: text, ClientMsgID: "c-" + id}
-}
-
-// received is the item a relay leaves in the receiving conversation: the text the hub sent, from conversation from.
-func received(t *testing.T, f *fakeHub, from string) proto.Item {
-	t.Helper()
-	text, _ := f.lastSend(t)["text"].(string)
-	return proto.Item{ID: "r1", Seq: 2, TS: quotedAt.Add(time.Minute), Role: "user", Kind: proto.KindText, Text: text,
-		Source: &proto.MessageSource{Kind: proto.SourceConversation, ConversationID: from}}
-}
-
-func jsonString(s string) string {
-	b, _ := json.Marshal(s)
-	return string(b)
-}
-
-// refuseSendsTo has the fake node refuse every assistant.send into conversation id with err, and take the others.
-func refuseSendsTo(f *fakeHub, id string, err error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	prev := f.onAssistantSend
-	f.onAssistantSend = func(f *fakeHub, p map[string]any) {
-		if prev != nil {
-			prev(f, p)
-		}
-		f.failAssistant = nil
-		if p["session_id"] == id {
-			f.failAssistant = err
-		}
-	}
-}
-
-// sentTexts are the texts of the sends that went into conversation id.
-func (f *fakeHub) sentTexts(id string) []string {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	var out []string
-	for _, a := range f.sends {
-		if a["session_id"] == id {
-			text, _ := a["text"].(string)
-			out = append(out, text)
-		}
-	}
-	return out
-}
-
-// relayedPlan is task_plan's arguments for one task on box the model marks user_requested: writable unless over says
-// otherwise.
-func relayedPlan(over map[string]any) string {
-	task := map[string]any{"title": "Fix the export", "prompt": "The export drops the old format: fix it and add a test",
-		"role": "worker", "machine": "box", "cwd": "/code/app", "readonly": false, "permission": "bypassPermissions", "user_requested": true,
-		"why": "the repository is on box", "done_when": []string{"the export keeps the old format"}, "expect_minutes": 30}
-	for k, v := range over {
-		task[k] = v
-	}
-	raw, _ := json.Marshal(map[string]any{"tasks": []any{task}})
-	return string(raw)
-}
-
-// startsSoFar counts the agents started so far.
-func (d *dispatchPolicyHarness) startsSoFar() int {
-	d.f.mu.Lock()
-	defer d.f.mu.Unlock()
-	return len(d.f.starts)
-}
-
-// handOver hands the owner's quoted words from the main conversation to the lead, which takes them in at once; the
-// lead's transcript then ends with them.
-func (d *dispatchPolicyHarness) handOver(t *testing.T) {
-	t.Helper()
-	d.f.setItems(ownerItem("m-owner", quotedWords))
-	d.send(t, d.mainID, d.leaderID, `"text":"please fix the export","quote":"latest"`)
-	d.f.setItems(received(t, d.f, d.mainID))
-}
-
-// startedPlanOf keeps a started plan of conversation conv with one writable task in cwd on box: a kind the owner
-// let that conversation start.
-func (d *dispatchPolicyHarness) startedPlanOf(t *testing.T, conv, cwd string) {
-	t.Helper()
-	now := time.Now().UTC()
-	p := &TaskPlan{ID: "plan_" + randomHex(6), Conversation: conv, State: planStarted, CreatedAt: now, UpdatedAt: now,
-		Tasks: []PlanTask{{Title: "Earlier work", Prompt: "earlier", Machine: "box", Cwd: cwd}}}
-	if err := d.s.savePlan(context.Background(), p); err != nil {
-		t.Fatal(err)
-	}
-}
-
-// planIn plans relayedPlan(over) in conversation id and says whether it started at once (the agent started) or waits
-// for Start (none did).
-func (d *dispatchPolicyHarness) planIn(t *testing.T, id string, over map[string]any) bool {
-	t.Helper()
-	before := d.startsSoFar()
-	res := d.tool(t, id, "task_plan", relayedPlan(over))
-	out := res.Content[0].Text
-	if res.IsError {
-		t.Fatalf("task_plan: %s", out)
-	}
-	if waitsForStart(out) {
-		waitFor(t, "the start reservation to settle", func() bool { return d.s.taskStarting.Load() == 0 })
-		if n := d.startsSoFar() - before; n != 0 {
-			t.Fatalf("%d agents started on a plan that waits", n)
-		}
-		return false
-	}
-	waitFor(t, "the agent to start", func() bool { return d.startsSoFar() == before+1 })
-	return true
-}
-
-// markHandedOver puts the hand-over mark of #11699 on conversation id directly, as a hand-over sent into it would.
-func (d *dispatchPolicyHarness) markHandedOver(t *testing.T, id string) {
-	t.Helper()
-	b := &d.s.relays
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if !d.s.relayLocked(context.Background()) {
-		t.Fatal("the relay state did not load")
-	}
-	if b.st.Handed == nil {
-		b.st.Handed = map[string]time.Time{}
-	}
-	b.st.Handed[id] = time.Now().UTC()
-}
-
-// stubCandidateSource is a fixed candidate source for the seam test; err makes it unreadable.
-type stubCandidateSource struct {
-	rows      map[string]startCandidate
-	err       error
-	requested *[][]string
-}
-
-func (s stubCandidateSource) candidates(_ context.Context, _ string, names []string) (map[string]startCandidate, error) {
-	if s.requested != nil {
-		*s.requested = append(*s.requested, slices.Clone(names))
-	}
-	if s.err != nil {
-		return nil, s.err
-	}
-	return s.rows, nil
-}
-
-// stubStartDefaults makes s ask fn for every task start's defaults; seen are the facts each start gave, in order.
-func stubStartDefaults(s *Service, fn func(StartFacts) (StartDefaults, bool)) (seen func() []StartFacts) {
-	var mu sync.Mutex
-	var facts []StartFacts
-	s.startDefaultsFor = func(_ context.Context, f StartFacts) (StartDefaults, bool, error) {
-		mu.Lock()
-		facts = append(facts, f)
-		mu.Unlock()
-		d, ok := fn(f)
-		return d, ok, nil
-	}
-	return func() []StartFacts {
-		mu.Lock()
-		defer mu.Unlock()
-		return slices.Clone(facts)
-	}
-}
-
-// saveTiers makes a model profile with these tiers in use.
-func saveTiers(t *testing.T, s *Service, tiers map[string]models.ModelTier) {
-	t.Helper()
-	ctx := context.Background()
-	ps := models.ModelProfiles{Revision: 1, Profiles: []models.ModelProfile{{ID: "p", Name: "P", Tiers: tiers}}}
-	if err := s.store().PutSetting(ctx, models.ModelProfilesKey, ps); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.store().PutSetting(ctx, models.ModelProfileStateKey, models.ModelProfileState{Active: "p"}); err != nil {
-		t.Fatal(err)
-	}
-}
-
-// fullDefaults asks for everything: ultracode, effort max, a goal from done_when, and these presets in order.
-func fullDefaults(presets ...string) StartDefaults {
-	on := true
-	d := StartDefaults{Ultracode: &on, Effort: "max", Goal: GoalFromDoneWhen, By: "Example"}
-	for _, p := range presets {
-		d.Presets = append(d.Presets, PresetChoice{Name: p})
-	}
-	return d
-}
-
-// defaultsTask is a writable task on box that names nothing it runs on, with two criteria.
-func defaultsTask() PlanTask {
-	return PlanTask{Title: "Fix the build", Prompt: "fix the build", Machine: "box", Cwd: "/Users/me/code/app",
-		Permission: "bypassPermissions", DoneWhen: []string{"CI is green", "the fix is merged"}}
-}
-
-// defaultsHub is launcherFitHub (box has the launcher gateway, l4 has other; Model Settings › Agents runs gateway's
-// gw-model at high) with three presets in use.
-func defaultsHub(t *testing.T) (*Service, *fakeHub) {
-	t.Helper()
-	s, f := launcherFitHub(t)
-	saveTiers(t, s, map[string]models.ModelTier{
-		"deep":  {Launcher: "gateway", Model: "gw-deep", Effort: "high"},
-		"quick": {Launcher: "gateway", Model: "gw-quick"},
-		"plain": {Launcher: "claude", Model: "claude-plain"},
-	})
-	return s, f
-}
-
-// putStartDefaults sends PUT /api/v1/assistant/start-defaults as role (full, extension, read-only) and answers the code
-// and body.
-func putStartDefaults(t *testing.T, s *Service, role, ext, body string) (int, string) {
-	t.Helper()
-	req := httptest.NewRequest(http.MethodPut, "/api/v1/assistant/start-defaults", strings.NewReader(body))
-	if role != "" {
-		req.Header.Set(RoleHeader, role)
-	}
-	if ext != "" {
-		req.Header.Set(ExtensionHeader, ext)
-	}
-	rec := httptest.NewRecorder()
-	s.ServeHTTP(rec, req)
-	return rec.Code, rec.Body.String()
-}
-
-// serveJSON is a request as the hub relays it, in lang ("": none said), and its answer's body.
-func serveJSON(t *testing.T, s *Service, method, path, lang, body string) (int, map[string]any) {
-	t.Helper()
-	header := map[string][]string{}
-	if lang != "" {
-		header["Accept-Language"] = []string{lang}
-	}
-	res, err := serveHTTP(context.Background(), s, assistantwire.HTTPRequest{Method: method, Path: path, Header: header, Body: []byte(body)}, s.lang)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var out map[string]any
-	if err := json.Unmarshal(res.Body, &out); err != nil {
-		t.Fatalf("%s %s: %s", method, path, res.Body)
-	}
-	return res.Status, out
-}
-
-// companionLaunchers is a computer whose Antigravity companion is connected: its launcher list names the companion's
-// own agy launcher (source agy) beside Claude Code's.
-func companionLaunchers() []proto.Launcher {
-	return []proto.Launcher{{Name: "claude", Agent: "claude"}, {Name: "agy", Agent: "agy", Source: "agy", BuiltinCompanion: true}}
-}
-
-func agyWrapperLaunchers(source string) []proto.Launcher {
-	return append(companionLaunchers(), proto.Launcher{Name: "agy-wrapper", Agent: "agy", Source: source, Assistant: true})
-}
-
-// paneLaunchers is the same computer with its companion away: agy is the login shell's CLI, which runs in a pane.
-func paneLaunchers() []proto.Launcher {
-	return []proto.Launcher{{Name: "claude", Agent: "claude"}, {Name: "agy", Agent: "agy", Source: "zshrc"}}
-}
-
-// startHosts is the host each session.start f saw named, "" for none.
-func startHosts(f *fakeHub) []string {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	var hosts []string
-	for _, start := range f.starts {
-		host, _ := start["host"].(string)
-		hosts = append(hosts, host)
-	}
-	return hosts
-}
-
-var companionAwayErr = &rpc.Error{Code: proto.CodeAgyCompanionOffline, Message: "the companion is not connected"}
-
-func shortenStartAdoptForTest(t *testing.T) {
-	t.Helper()
-	oldWait, oldPoll, oldRetry := taskStartAdoptWait, taskStartAdoptPoll, agentStartAdoptRetry
-	taskStartAdoptWait = 5 * time.Millisecond
-	taskStartAdoptPoll = time.Millisecond
-	agentStartAdoptRetry = time.Millisecond
-	t.Cleanup(func() {
-		taskStartAdoptWait, taskStartAdoptPoll, agentStartAdoptRetry = oldWait, oldPoll, oldRetry
-	})
-}
-
-func planDedicatedWorkspaceTask(t *testing.T, s *Service, over map[string]any) Todo {
-	t.Helper()
-	known := map[string]bool{}
-	for _, todo := range s.todosOf(context.Background(), "conv1") {
-		known[todo.ID] = true
-	}
-	fields := map[string]any{
-		"title":     "fix runtime startup race",
-		"readonly":  false,
-		"workspace": "new",
-		"launcher":  "agy",
-	}
-	for k, v := range over {
-		fields[k] = v
-	}
-	raw, err := json.Marshal(briefTask(fields))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.toolTaskPlan(context.Background(), "conv1", raw); err != nil {
-		t.Fatal(err)
-	}
-	if _, plans, err := s.feed(context.Background(), "conv1", time.Time{}); err == nil {
-		for _, p := range plans {
-			if p.State == planOpen {
-				if _, err := s.startPlan(context.Background(), p.ID, nil, false); err != nil {
-					t.Fatal(err)
-				}
-			}
-		}
-	}
-	var found Todo
-	waitFor(t, "the dedicated-workspace task start to settle", func() bool {
-		for _, todo := range s.todosOf(context.Background(), "conv1") {
-			if known[todo.ID] {
-				continue
-			}
-			if len(todo.Agents) == 1 {
-				found = todo
-				return true
-			}
-			if todo.StartError != "" && todo.DoneAt != nil {
-				if p, i, err := s.currentPlanAssignment(context.Background(), todo); err == nil && p.Tasks[i].Error != "" {
-					found = todo
-					return true
-				}
-			}
-		}
-		return false
-	})
-	return found
-}
-
-// keptRefusal is a node's refusal of a start whose new tab's shell stopped on oh-my-zsh's update question, the tab
-// kept for 10 minutes (node/shellsettle.go).
-func keptRefusal(code string) error {
-	data, _ := json.Marshal(map[string]any{"line": "[oh-my-zsh] Would you like to update? [Y/n]",
-		"screen": "Last login: Mon Nov  9 22:01:13 on ttys004\n[oh-my-zsh] Would you like to update? [Y/n]", "pane": "w1:p2",
-		"kept_until": time.Now().Add(10 * time.Minute).UTC().Format(time.RFC3339), "delivered": "none"})
-	return &rpc.Error{Code: code, Message: "the new tab's shell is waiting for an answer", Data: data}
-}
-
-// remedyingTask is a task of the main conversation conv1, supervised, on box, whose start failed with failure.
-func remedyingTask(t *testing.T, s *Service, f *fakeHub, failure error) (Todo, *TaskPlan) {
-	t.Helper()
-	return remedyingTaskAs(t, s, f, failure, "conv1", "plan_r")
-}
-
-func remedyingTaskAs(t *testing.T, s *Service, f *fakeHub, failure error, supervisor, planID string) (Todo, *TaskPlan) {
-	t.Helper()
-	return remedyingTaskFrom(t, s, f, failure, supervisor, supervisor, planID)
-}
-
-// remedyingTaskFrom starts a task from origin's plan under an explicitly assigned supervisor. Keeping those two facts
-// separate models a main-created task later put under a manual leader without rewriting its persisted plan (#5732).
-func remedyingTaskFrom(t *testing.T, s *Service, f *fakeHub, failure error, origin, supervisor, planID string) (Todo, *TaskPlan) {
-	t.Helper()
-	ctx := context.Background()
-	f.setFailStart(failure)
-	todo, err := s.createTodo(ctx, "修登录", "修登录", origin, planID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	s.superviseTodo(ctx, todo.ID, supervisor, []string{"PR 合并"}, 0)
-	task := PlanTask{Title: "修登录", Prompt: "修登录", Machine: "box", Cwd: "/code/app", Permission: "bypassPermissions", TodoID: todo.ID}
-	p := &TaskPlan{ID: planID, Conversation: origin, State: planStarted, Tasks: []PlanTask{task}, CreatedAt: time.Now(), UpdatedAt: time.Now()}
-	if err := s.savePlan(ctx, p); err != nil {
-		t.Fatal(err)
-	}
-	s.startPlanTask(p.ID, p.Conversation, 0, task, false)
-	return todoNow(s, todo.ID), p
-}
-
-// remedyState is the plan task's start remedy as stored.
-func remedyState(t *testing.T, s *Service, planID string) *StartRemedy {
-	t.Helper()
-	p, err := s.loadPlan(context.Background(), planID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return p.Tasks[0].Start
-}
-
-// remedyHistory is conv1's feed items for todo, as kind or kind/action.
-func remedyHistory(t *testing.T, s *Service, todo string) []string {
-	t.Helper()
-	items, err := s.feedItems(context.Background(), "conv1", time.Time{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var out []string
-	for _, it := range items {
-		if it.Ref != todo && it.Kind != feedNotice {
-			continue
-		}
-		k := it.Kind
-		var b struct {
-			Action, By string
-		}
-		_ = json.Unmarshal(it.Body, &b)
-		if b.Action != "" {
-			k += "/" + b.Action + "/" + b.By
-		}
-		out = append(out, k)
-	}
-	return out
-}
-
-// launcherRetryHub is a service whose computer box has Claude Code and the launchers work and work2 (Claude Code) and
-// cx (Codex), with the launcher health records on.
-func launcherRetryHub(t *testing.T) (*Service, *fakeHub) {
-	t.Helper()
-	f := newFakeHub().withMachine()
-	f.sessions["box"] = nil
-	f.devices = []Device{
-		{ID: "server", Name: "server", Home: "/home/me", Online: true, Reachable: true},
-		{ID: "box", Name: "box", Home: "/Users/me", Online: true, Reachable: true, ClaudeVersion: "2.1.300"},
-	}
-	f.launcherList = []proto.Launcher{{Name: "work"}, {Name: "work2"}, {Name: "cx", Agent: "codex"}}
-	f.checks = map[string]proto.LauncherCheck{}
-	f.hello.Agents.LauncherHealth.Enabled = new(true)
-	f.settings = &Settings{Timezone: "Asia/Shanghai"}
-	return newStorelessService(t, f), f
-}
-
-// failOnWork plans a read-only task on box with launcher work and a model of its own, which the terminal cannot run:
-// the task fails to start, and its plan keeps why. writable plans writable work the owner starts instead (#24899).
-func failOnWork(t *testing.T, s *Service, f *fakeHub, failure error, writable ...bool) (Todo, *TaskPlan) {
-	t.Helper()
-	f.setFailStart(failure)
-	task := map[string]any{"title": "Inspect", "prompt": "Inspect the logs", "machine": "box",
-		"cwd": "/code/app", "launcher": "work", "model": "glm-4.6", "readonly": true, "why": "the logs are on box"}
-	if len(writable) > 0 && writable[0] {
-		task["readonly"], task["permission"] = false, "bypassPermissions"
-	}
-	args, _ := json.Marshal(map[string]any{"tasks": []map[string]any{task}})
-	res, err := s.toolTaskPlan(context.Background(), "conv1", args)
-	if err == nil && task["readonly"] == false {
-		_, err = s.startPlan(ownerStart(context.Background()), planID(t, res), nil, false)
-	}
-	if err != nil {
-		t.Fatal(err)
-	}
-	waitFor(t, "the start to fail", func() bool { return onlyTodo(s).StartError != "" && s.taskStarting.Load() == 0 })
-	f.setFailStart(nil)
-	todo := onlyTodo(s)
-	_, p, _, err := s.remedyOf(context.Background(), todo.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return todo, p
-}
-
-// retryMoves reports whether conversation's feed records a move of todo's start from launcher from to launcher to.
-func retryMoves(s *Service, conversation, todo, from, to string) bool {
-	items, _, _ := s.feed(context.Background(), conversation, time.Time{})
-	return slices.ContainsFunc(items, func(it FeedItem) bool {
-		var b startRemedyBody
-		_ = json.Unmarshal(it.Body, &b)
-		return it.Kind == feedStartRemedy && it.Ref == todo && b.LauncherFrom == from && b.LauncherTo == to
-	})
-}
-
-func titleInputForTest(user, reply, hint string) prompts.SessionTitleInput {
-	return prepareTitleInput([]titleExchange{{user: user, reply: reply}}, hint)
-}
-
-// elapse moves the bubble's clock on by d (no real wait) and lets what it woke run.
-func elapse(d time.Duration) {
-	<-time.After(d)
-	synctest.Wait()
 }

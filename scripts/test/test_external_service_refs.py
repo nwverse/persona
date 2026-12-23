@@ -38,23 +38,29 @@ REPO_REF = re.compile(r"\bnwverse/(?!persona\b)([\w.-]+)", re.IGNORECASE)
 # A placeholder for another checkout followed by its integrations or test fixtures directory.
 PATH_PLACEHOLDER = re.compile(r"<[a-z-]+>/(?:integrations|test/fixtures)/")
 # A complete, existing path in this checkout is not an external repository name.
-REPOSITORY_PATH = re.compile(r"(?<![\w/])(?:server|apple|android|site|web|schema|sdk|integrations|scripts)/[\w./-]+")
+REPOSITORY_PATH = re.compile(
+    r"(?<![\w/])(?:server|apple|android|site|web|schema|sdk|integrations|scripts|extensions|pluginkit|tools|catalog)/[\w./-]+"
+)
 
 # Repositories Persona depends on in the open; the docs and code cite them as sources.
 ALLOWED_REPOS = {
     "contribution": "the public contribution board Persona tiers are read from (persona_tiers.go)",
     # #9694: a source-pinned compile-time generator for one Android-only read-only About Version experiment.
     "refract": "public compile-time source for the bounded Android About Version generation experiment (#9694)",
+    "tap": "public Homebrew tap referenced by migrated marketplace extensions",
 }
-# Not repository references: keys in the hub's own Persona file store.
+# Not repository references: keys in the hub's own Persona file store or GitHub org URLs/team handles.
 ALLOWED_IN_FILE = {
     ("server/internal/hub/persona_tiers_test.go", "tiers"),
     ("server/internal/hub/persona_tiers_test.go", "dot"),
     # pet: the built-in Milk Frog's art in the organisation's persona package, which the watch's answer-only token reads
-    # (#4910, #5069).
-    ("server/internal/hub/devicetokens.go", "pet"),
+    # (#4910, #5069). The answer-role route rule and its cases now live in hub/httpauth.
+    ("server/internal/hub/httpauth/scopes.go", "pet"),
+    ("server/internal/hub/httpauth/scopes_test.go", "pet"),
     ("server/internal/hub/devicetokens_test.go", "pet"),
     ("docs/protocol/protocol.md", "pet"),
+    ("scripts/extensions/publish-oci.py", "packages"),
+    ("scripts/extensions/test-manifest.py", "maintainers"),
 }
 
 
@@ -114,7 +120,7 @@ class ExternalServiceRefTests(unittest.TestCase):
     def test_a_persona_store_key_passes_only_where_it_is_listed(self):
         org = "nwverse"
         route = "GET /api/v1/personas/" + org + "/pet/pet.json"
-        self.assertEqual([], hits(route, path="server/internal/hub/devicetokens.go"))
+        self.assertEqual([], hits(route, path="server/internal/hub/httpauth/scopes.go"))
         self.assertEqual([(1, org + "/pet")], hits(route, path="server/internal/hub/other.go"))
 
     def test_existing_local_paths_are_not_repository_references(self):

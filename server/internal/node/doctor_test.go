@@ -576,49 +576,14 @@ func TestDoctorCommandPaths(t *testing.T) {
 	wantStatus(t, RunDoctor(context.Background(), empty.opts), "command-paths", DoctorWarn, "")
 }
 
-func TestShellFirstWord(t *testing.T) {
-	for in, want := range map[string]string{
-		"/usr/bin/personad hook":       "/usr/bin/personad",
-		"'/opt/my dir/personad' hook":  "/opt/my dir/personad",
-		`'/opt/it'\''s/personad' hook`: "/opt/it's/personad",
-		"  /bin/x":                     "/bin/x",
-		"":                             "",
-		"'/unterminated hook":          "",
-		// The node's directory in front (rootAssign) is not the program.
-		"PERSONA_HOME=/h/.persona /usr/bin/personad hook":          "/usr/bin/personad",
-		"PERSONA_HOME='/h/my dir' A=1 '/opt/my dir/personad' hook": "/opt/my dir/personad",
-		"PERSONA_HOME=/h/.persona":                                 "",
-		"'/opt/a=b/personad' hook":                                 "/opt/a=b/personad",
-		"/opt/a=b/personad hook":                                   "/opt/a=b/personad",
-		`PERSONA_HOME='/it'\''s' '/opt/it'\''s/personad' hook`:     "/opt/it's/personad",
-	} {
-		if got := shellFirstWord(in); got != want {
-			t.Errorf("shellFirstWord(%q) = %q, want %q", in, got, want)
-		}
-	}
-	// Whatever shellQuote writes reads back the same, with or without a directory in front.
+// TestShellFirstWordRootAssign checks the node's own directory prefix in front
+// of a quoted program. The pure word table and shellQuote round trips live with
+// the rule in machineops/doctor.
+func TestShellFirstWordRootAssign(t *testing.T) {
 	for _, p := range []string{"/a/b", "/a b/c", "/it's/x", "/q\"x/y", `/back\slash/x`, `/it\'s/x`} {
-		if got := shellFirstWord(shellQuote(p) + " hook"); got != p {
-			t.Errorf("round trip of %q: %q", p, got)
-		}
 		if got := shellFirstWord(rootAssign(p+"/.persona", shellQuote) + shellQuote(p) + " hook"); got != p {
 			t.Errorf("round trip of %q after its directory: %q", p, got)
 		}
-	}
-}
-
-// A shell-form hook's program is its command line's first word; an exec-form one's ("args" given) is its command as it
-// is, spaces included.
-func TestConfigCommandsBothForms(t *testing.T) {
-	b := []byte(`{"hooks": {
-		"Stop": [{"hooks": [{"type": "command", "command": "'/opt/my dir/personad' hook"}]}],
-		"MessageDisplay": [{"hooks": [{"type": "command", "command": "/opt/my dir/persona-node", "args": ["hook"]}]}],
-		"Notification": [{"hooks": [{"type": "command", "command": "/opt/no args", "args": []}]}]
-	}}`)
-	got := configCommands(b)
-	slices.Sort(got)
-	if want := []string{"/opt/my dir/persona-node", "/opt/my dir/personad", "/opt/no args"}; !slices.Equal(got, want) {
-		t.Fatalf("configCommands = %q, want %q", got, want)
 	}
 }
 
@@ -799,7 +764,7 @@ func TestCheckAgentSandbox(t *testing.T) {
 		if got.Status != DoctorOK {
 			t.Fatalf("%+v", got)
 		}
-		for _, want := range []string{"已开启", "已在沙箱里", "node 重启", "一并重启", "node.sock"} {
+		for _, want := range []string{"已开启", "已在沙箱里", "这台电脑上的 Persona 重启后", "一并重启", "node.sock"} {
 			if !strings.Contains(got.Detail, want) {
 				t.Errorf("%q not in %q", want, got.Detail)
 			}

@@ -6,10 +6,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -132,10 +134,7 @@ func TestAskUserNoWaitAskedBeforeTheRecordsWereRestored(t *testing.T) {
 	st := &memStore{}
 	e := newAskTodoEnv(t, st)
 	ix, _ := e.askLater(askLaterArgs)
-	failRead := func(err error) {
-		st.FailKey(askLaterKey, err)
-	}
-	failRead(errors.New("the store is away"))
+	st.FailKey(askLaterKey, errors.New("the store is away"))
 	again := newAskTodoEnv(t, st)
 	if qs := again.s.pendingQuestions(); len(qs) != 0 {
 		t.Fatalf("questions back though the records could not be read: %+v", qs)
@@ -143,8 +142,8 @@ func TestAskUserNoWaitAskedBeforeTheRecordsWereRestored(t *testing.T) {
 	if _, err := again.s.toolAskUser(context.Background(), "server", "c1x1x1", json.RawMessage(askLaterArgs)); err == nil {
 		t.Fatal("a question was asked though its record could not be kept")
 	}
-	failRead(nil)
-	if _, err := again.s.toolAskUser(context.Background(), "server", "c1x1x1", json.RawMessage(askLaterArgs)); err != nil {
+	st.FailKey(askLaterKey, nil)
+	if _, err := again.s.toolAskUser(context.Background(), "server", "c1x1x1", json.RawMessage(strings.Replace(askLaterArgs, "release PR", "documentation PR", 1))); err != nil {
 		t.Fatal(err)
 	}
 	qs := again.s.pendingQuestions()
@@ -160,93 +159,70 @@ func TestAskUserNoWaitAskedBeforeTheRecordsWereRestored(t *testing.T) {
 // ---- channels ----
 
 // A channel run whose turn asked without waiting and ended is answered with the turn's closing words: the card is
-// not something the turn waits on. Nor is a detachable command card whose initial wait has released its tool call
-// (approval_detached.go). A waiting ask_user's card, any other card of the conversation, or a detachable command card
-// still in its initial wait (or without proven local coordinator state) still holds the run.
+// not something the turn waits on. Nor is a prepared approval whose original tool call was released or ended: a
+// detachable command card (approval_detached.go) or a message_send card kept waiting (approval_clarify.go, #29260).
+// A waiting ask_user's card, any other card of the conversation, or a prepared card still in its initial wait (or
+// without proven local coordinator state) still holds the run, and says so in the log once.
 func TestChannelRunIsNotHeldByANoWaitQuestion(t *testing.T) {
 	later := proto.Interaction{ID: "ix_later", MachineID: "server", SessionID: "s1", Kind: proto.IxQuestion, ToolName: "ask_user", Resumable: true}
 	waiting := proto.Interaction{ID: "ix_wait", MachineID: "server", SessionID: "s1", Kind: proto.IxQuestion, ToolName: "ask_user"}
 	hook := proto.Interaction{ID: "ix_hook", MachineID: "server", SessionID: "s1", Kind: proto.IxPermission, ToolName: "Bash", Resumable: true}
 	detached := proto.Interaction{ID: "ix_detached", MachineID: "server", SessionID: "s1", Kind: proto.IxPermission, ToolName: "Bash", Resumable: true,
 		Detachable: true, ExecutionCwd: "/home/u/.persona/assistant", ToolInput: json.RawMessage(`{"command":"lark-cli docs --help"}`)}
+	send := proto.Interaction{ID: "ix_send", MachineID: "server", SessionID: "s1", Kind: proto.IxPermission, ToolName: "message_send", CanClarify: true}
 	other := proto.Interaction{ID: "ix_other", MachineID: "server", SessionID: "s2", Kind: proto.IxQuestion, ToolName: "ask_user"}
 	for _, c := range []struct {
-		name     string
-		cards    []proto.Interaction
-		detached *pending
-		held     bool
+		name  string
+		cards []proto.Interaction
+		fleet *pending // the coordinator's state of the conversation's prepared card, if any
+		held  bool
 	}{
 		{"asked without waiting", []proto.Interaction{later, other}, nil, false},
 		{"a waiting ask_user", []proto.Interaction{waiting}, nil, true},
 		{"an agent's resumable card", []proto.Interaction{hook}, nil, true},
 		{"both", []proto.Interaction{later, waiting}, nil, true},
-		{"a released detachable command card", []proto.Interaction{detached, other}, &pending{ix: detached, prepared: &preparedApproval{waiting: true}}, false},
-		{"a terminal detachable command card", []proto.Interaction{detached, other}, &pending{ix: detached, prepared: &preparedApproval{terminal: true}}, false},
-		{"a detachable command card beside a waiting one", []proto.Interaction{detached, hook}, &pending{ix: detached, prepared: &preparedApproval{waiting: true}}, true},
+		{"a released detachable command card", []proto.Interaction{detached, other}, &pending{ix: detached, prepared: &approvaldurable.Prepared{Waiting: true}}, false},
+		{"a terminal detachable command card", []proto.Interaction{detached, other}, &pending{ix: detached, prepared: &approvaldurable.Prepared{Terminal: true}}, false},
+		{"a detachable command card in its initial wait", []proto.Interaction{detached}, &pending{ix: detached, prepared: &approvaldurable.Prepared{}}, true},
+		{"a detachable command card beside a waiting one", []proto.Interaction{detached, hook}, &pending{ix: detached, prepared: &approvaldurable.Prepared{Waiting: true}}, true},
 		{"a detachable command card absent from fleet state", []proto.Interaction{detached}, nil, true},
 		{"a detachable command card restored without prepared state", []proto.Interaction{detached}, &pending{ix: detached, prepared: nil}, true},
+		{"a message_send card kept waiting", []proto.Interaction{send, other}, &pending{ix: send, prepared: &approvaldurable.Prepared{Clarified: true, Waiting: true}}, false},
+		{"a terminal message_send card", []proto.Interaction{send}, &pending{ix: send, prepared: &approvaldurable.Prepared{Terminal: true}}, false},
+		{"a message_send card in its initial wait", []proto.Interaction{send}, &pending{ix: send, prepared: &approvaldurable.Prepared{}}, true},
+		{"a message_send card absent from fleet state", []proto.Interaction{send}, nil, true},
+		{"a message_send card restored without prepared state", []proto.Interaction{send}, &pending{ix: send, prepared: nil}, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			s, sent, r := queuedRunHub(t, "")
-			f := s.hub.(*pagedHub).fakeHub
+			s, h, sent, r, _ := endedRunHub(t)
+			h.items = append(h.items, proto.Item{ID: "a4", Seq: 4, Role: "assistant", Kind: proto.KindText, Text: "done"})
+			f := h.Hub.(*fakeHub)
 			f.mu.Lock()
 			f.hubCards = c.cards
 			f.mu.Unlock()
-			if c.detached != nil {
+			if c.fleet != nil {
 				s.fleet.mu.Lock()
-				s.fleet.interactions = map[string]*pending{detached.ID: c.detached}
+				s.fleet.interactions = map[string]*pending{c.fleet.ix.ID: c.fleet}
 				s.fleet.mu.Unlock()
 			}
-			if got := s.hasPending(context.Background(), "server", "s1"); got != c.held {
-				t.Fatalf("hasPending %v, want %v", got, c.held)
+			if got := s.heldBy(context.Background(), "server", "s1") != nil; got != c.held {
+				t.Fatalf("held %v, want %v", got, c.held)
 			}
+			logs := &logBuffer{} // under its lock: a run's end publishes on a goroutine of its own, which logs too
+			s.logf = logs.logf
 			s.checkChannelRun(r.ID)
+			s.checkChannelRun(r.ID) // a second tick logs the same card no more
 			if left := len(s.channelRuns("examplechat")); c.held && (left != 1 || len(*sent) != 0) {
 				t.Fatalf("a run behind a waiting card was ended: %d runs left, sent %v", left, *sent)
 			} else if !c.held && (left != 0 || len(*sent) != 1) {
 				t.Fatalf("the run is held by a card no turn waits on: %d runs left, sent %v", left, *sent)
 			}
+			said := logs.String()
+			if n := len(slices.DeleteFunc(strings.Split(said, "\n"), func(l string) bool { return !strings.Contains(l, "held by card") })); n != map[bool]int{true: 1}[c.held] {
+				t.Fatalf("%d held-by lines, want one for a held run and none otherwise: %q", n, said)
+			}
 		})
 	}
-
-	// While a detachable command card is still in its initial hook wait (prepared.waiting == false && !terminal),
-	// hasPending must continue holding the run; once keepWaiting sets waiting=true (or terminal=true), it releases.
-	t.Run("detachable command card initial wait vs released and terminal", func(t *testing.T) {
-		s, _, _ := queuedRunHub(t, "")
-		f := s.hub.(*pagedHub).fakeHub
-		f.mu.Lock()
-		f.hubCards = []proto.Interaction{detached}
-		f.mu.Unlock()
-		if !s.hasPending(context.Background(), "server", "s1") {
-			t.Fatal("detachable card missing from fleet.interactions must hold the channel run (fail-closed)")
-		}
-		p := &pending{ix: detached, prepared: nil}
-		s.fleet.mu.Lock()
-		s.fleet.interactions = map[string]*pending{detached.ID: p}
-		s.fleet.mu.Unlock()
-		if !s.hasPending(context.Background(), "server", "s1") {
-			t.Fatal("detachable card with prepared == nil must hold the channel run (fail-closed)")
-		}
-		s.fleet.mu.Lock()
-		p.prepared = &preparedApproval{waiting: false, terminal: false}
-		s.fleet.mu.Unlock()
-		if !s.hasPending(context.Background(), "server", "s1") {
-			t.Fatal("detachable card in its initial hook wait should still hold the channel run")
-		}
-		s.fleet.mu.Lock()
-		p.prepared.waiting = true
-		s.fleet.mu.Unlock()
-		if s.hasPending(context.Background(), "server", "s1") {
-			t.Fatal("released detachable card should not hold the channel run")
-		}
-		s.fleet.mu.Lock()
-		p.prepared.waiting = false
-		p.prepared.terminal = true
-		s.fleet.mu.Unlock()
-		if s.hasPending(context.Background(), "server", "s1") {
-			t.Fatal("terminal detachable card should not hold the channel run")
-		}
-	})
 }
 
 func noWaitCard() proto.Interaction {
@@ -324,7 +300,7 @@ func TestAskUserNoWaitCardClosesAsRepliedInChatAfterTheUserWrote(t *testing.T) {
 	old := askUserWait
 	askUserWait = 400 * time.Millisecond
 	t.Cleanup(func() { askUserWait = old })
-	ix := a.askLater(t, a.s)
+	ix := a.askLater(t, a.s, askUserArgs)
 	keepChatCard(a.s, ix.ID, &botCard{MessageID: "om_" + ix.ID, Thread: "om_run", Ix: ix, At: a.now})
 	ctx := context.Background()
 	a.s.UserSpoke(ctx, SessionRef{MachineID: "mac", SessionID: "s1"})
@@ -371,11 +347,11 @@ func TestAskUserNoWaitAnswerIsNotHeldForTheOwnersPresence(t *testing.T) {
 	defer b.mu.Unlock()
 	now := time.Now()
 	own := relayMsg{Tool: askAnswerTool, Owner: true, At: now, QueuedAt: now}
-	if own.rank() != relayRankAnswer || b.holdLocked("c1x1x1", own, now) != 0 {
-		t.Fatalf("the owner's answer: rank %d, held %s", own.rank(), b.holdLocked("c1x1x1", own, now))
+	if own.rank() != relayRankAnswer || b.holdLocked("c1x1x1", own, now, false) != 0 {
+		t.Fatalf("the owner's answer: rank %d, held %s", own.rank(), b.holdLocked("c1x1x1", own, now, false))
 	}
 	for _, m := range b.st.Queue["c1x1x1"] {
-		if m.Owner || b.holdLocked("c1x1x1", m, now) == 0 {
+		if m.Owner || b.holdLocked("c1x1x1", m, now, false) == 0 {
 			t.Fatalf("a message of the system is not held: %+v", m)
 		}
 	}

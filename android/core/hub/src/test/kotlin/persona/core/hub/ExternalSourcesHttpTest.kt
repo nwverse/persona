@@ -3,6 +3,7 @@ package persona.core.hub
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
@@ -14,6 +15,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import persona.core.contracts.JsonCodec
+import persona.core.contracts.api.DirectionNotesConflictException
 import persona.core.contracts.api.EXTERNAL_POLICY_BATCH_MAX
 import persona.core.contracts.api.ExternalBindingInput
 import persona.core.contracts.api.ExternalNode
@@ -179,6 +181,8 @@ class ExternalSourcesHttpTest {
             assertEquals(listOf("dir-1", "dir-old"), dirs.map { it.id })
             assertEquals("Launch", dirs[0].displayTitle)
 
+            // An N-1 hub without /tasks gets exactly one legacy /todos read.
+            server.enqueue(MockResponse().setResponseCode(404).setBody("404 page not found"))
             server.enqueue(MockResponse().setBody("""{"todos":[{"id":"t-1","title":"Mine","manager":"m-work"},{"id":"t-2","title":"Other","manager":"assistant"}]}"""))
             val todos = repo.forManager("m-work").todos()
             assertEquals(listOf("t-1"), todos.map { it.id })
@@ -200,5 +204,258 @@ class ExternalSourcesHttpTest {
             val cancelled = runCatching { repo.directions() }.exceptionOrNull()
             assertTrue(cancelled is CancellationException)
         }
+    }
+
+    @Test fun readsDirectionDetailRenamesEditsNotesWithConflictAndFilesSessions() = runBlocking {
+        MockWebServer().use { server ->
+            val repo = HttpExternalSourcesRepository(server.url("/").toString(), "tok-1", OkHttpClient())
+            val scoped = repo.forManager("m-work")
+
+            // GET /api/v1/assistant/directions/{id}?before=...&limit=...
+            server.enqueue(
+                MockResponse().setBody(
+                    """
+                    {
+                      "id": "dir-1",
+                      "name": "Product launch",
+                      "notes": "Ship small PRs.",
+                      "notes_at": "2026-12-10T10:00:00.123Z",
+                      "sessions": [
+                        {"machine_id": "mac-1", "session_id": "s-1", "title": "Build", "source": "owner", "at": "2026-12-10T09:00:00Z", "state": "working"}
+                      ],
+                      "ended_tasks": [
+                        {"id": "t-done", "title": "Draft spec", "state": "done", "done_at": "2026-12-09T12:00:00Z"}
+                      ],
+                      "more": true,
+                      "sessions_unavailable": false
+                    }
+                    """.trimIndent(),
+                ),
+            )
+            val detail = scoped.readDirectionDetail("dir-1", before = "t-prev", limit = 15)
+            val detailReq = server.takeRequest()
+            assertEquals("GET", detailReq.method)
+            assertEquals("/api/v1/assistant/directions/dir-1", detailReq.requestUrl?.encodedPath)
+            assertEquals("t-prev", detailReq.requestUrl?.queryParameter("before"))
+            assertEquals("15", detailReq.requestUrl?.queryParameter("limit"))
+            assertEquals("m-work", detailReq.getHeader(ManagerHeader))
+            assertEquals("Product launch", detail.name)
+            assertEquals("Ship small PRs.", detail.notes)
+            assertEquals("2026-12-10T10:00:00.123Z", detail.notesAt)
+            assertEquals(1, detail.sessions.size)
+            assertEquals("s-1", detail.sessions[0].sessionId)
+            assertEquals(1, detail.endedTasks.size)
+            assertTrue(detail.more)
+
+            // PUT /api/v1/assistant/directions/{id}/name
+            server.enqueue(MockResponse().setBody("""{"name":"Launch Q1"}"""))
+            val renamed = scoped.renameDirection("dir-1", "  Launch   Q1  ")
+            val renameReq = server.takeRequest()
+            assertEquals("PUT", renameReq.method)
+            assertEquals("/api/v1/assistant/directions/dir-1/name", renameReq.requestUrl?.encodedPath)
+            assertEquals("Launch Q1", bodyJson(renameReq)["name"]?.jsonPrimitive?.content)
+            assertEquals("Launch Q1", renamed)
+
+            // Blank name rejected locally before HTTP
+            assertTrue(runCatching { scoped.renameDirection("dir-1", "   ") }.exceptionOrNull() is IllegalArgumentException)
+
+            // PUT /api/v1/assistant/directions/{id}/notes with explicit null notes_at
+            server.enqueue(MockResponse().setBody("""{"notes":"First notes","notes_at":"2026-12-10T10:05:00.000Z"}"""))
+            val savedFirst = scoped.updateDirectionNotes("dir-1", "First notes", null)
+            val firstNotesReq = server.takeRequest()
+            assertEquals("PUT", firstNotesReq.method)
+            assertEquals("/api/v1/assistant/directions/dir-1/notes", firstNotesReq.requestUrl?.encodedPath)
+            val firstBody = bodyJson(firstNotesReq)
+            assertEquals("First notes", firstBody["notes"]?.jsonPrimitive?.content)
+            assertEquals(JsonNull, firstBody["notes_at"])
+            assertEquals("2026-12-10T10:05:00.000Z", savedFirst.notesAt)
+
+            // PUT /api/v1/assistant/directions/{id}/notes -> 409 notes_changed throws DirectionNotesConflictException
+            server.enqueue(
+                MockResponse().setResponseCode(409).setBody(
+                    """{"error":"Notes changed elsewhere","code":"notes_changed","notes":"Server version","notes_at":"2026-12-10T10:06:00.000Z"}""",
+                ),
+            )
+            val conflict = runCatching {
+                scoped.updateDirectionNotes("dir-1", "Local draft", "2026-12-10T10:05:00.000Z")
+            }.exceptionOrNull() as DirectionNotesConflictException
+            val conflictReq = server.takeRequest()
+            assertEquals("2026-12-10T10:05:00.000Z", bodyJson(conflictReq)["notes_at"]?.jsonPrimitive?.content)
+            assertEquals("Server version", conflict.currentNotes)
+            assertEquals("2026-12-10T10:06:00.000Z", conflict.currentNotesAt)
+
+            // PUT /api/v1/assistant/sessions/{mid}/{sid}/direction (move, strip group suffix, undo with explicit null)
+            server.enqueue(MockResponse().setBody("""{"direction":"dir-2","previous":"dir-1","changed":true}"""))
+            val moved = scoped.fileSessionToDirection("mac-1~g1234abcd", "s-1", "dir-2")
+            val moveReq = server.takeRequest()
+            assertEquals("PUT", moveReq.method)
+            assertEquals("/api/v1/assistant/sessions/mac-1/s-1/direction", moveReq.requestUrl?.encodedPath)
+            assertEquals("dir-2", bodyJson(moveReq)["direction"]?.jsonPrimitive?.content)
+            assertEquals("dir-2", moved.direction)
+            assertEquals("dir-1", moved.previous)
+            assertTrue(moved.changed)
+
+            server.enqueue(MockResponse().setBody("""{"direction":null,"previous":"dir-2","changed":true}"""))
+            val undone = scoped.fileSessionToDirection("mac-1", "s-1", null)
+            val undoReq = server.takeRequest()
+            assertEquals(JsonNull, bodyJson(undoReq)["direction"])
+            assertNull(undone.direction)
+            assertEquals("dir-2", undone.previous)
+            assertTrue(undone.changed)
+        }
+    }
+
+    @Test fun todosPagesCoreOwnerRowsAndMergesOnlyPersonalRowsNotAlreadyInTasks() = runBlocking {
+        MockWebServer().use { server ->
+            val repo = HttpExternalSourcesRepository(server.url("/").toString(), "tok-1", OkHttpClient())
+            val scoped = repo.forManager("m-work")
+
+            server.enqueue(coreResponse("""{"tasks":[
+                {"id":"t-1","title":"Working","manager":"m-work","phase":"working","direction_id":"dir-1"},
+                {"id":"t-other","title":"Other manager","manager":"assistant","phase":"idle"}
+            ],"next_cursor":"next/+"}"""))
+            server.enqueue(coreResponse(singularHeader = true, body = """{"tasks":[
+                {"id":"t-2","title":"Review","manager":"m-work","phase":"pending_review","effective_direction_id":"dir-2"},
+                {"id":"t-cancel","title":"Cancelled","manager":"m-work","phase":"cancelled"}
+            ]}"""))
+            server.enqueue(MockResponse().setBody("""{"items":[
+                {"id":"p-1","title":"Personal"},
+                {"id":"p-someday","title":"Later","someday_until":"2026-12-30T00:00:00Z"},
+                {"id":"p-done","title":"Done","done_at":"2026-12-01T00:00:00Z"},
+                {"id":"p-schedule","title":"Projected task","schedule_only":true},
+                {"id":"t-1","title":"Duplicate projection"}
+            ]}"""))
+
+            val todos = scoped.todos()
+            assertEquals(
+                listOf("t-1", "t-2", "t-cancel", "p-1", "p-someday", "p-done"),
+                todos.map { it.id },
+            )
+
+            val first = server.takeRequest()
+            assertEquals("/api/v1/tasks", first.requestUrl?.encodedPath)
+            assertEquals("owner_rows", first.requestUrl?.queryParameter("include"))
+            assertEquals("100", first.requestUrl?.queryParameter("limit"))
+            assertNull(first.requestUrl?.queryParameter("cursor"))
+            assertEquals("m-work", first.getHeader(ManagerHeader))
+
+            val second = server.takeRequest()
+            assertEquals("next/+", second.requestUrl?.queryParameter("cursor"))
+            assertEquals("m-work", second.getHeader(ManagerHeader))
+
+            val personal = server.takeRequest()
+            assertEquals("/api/v1/modules/personal-todos/items", personal.requestUrl?.encodedPath)
+            assertEquals("m-work", personal.getHeader(ManagerHeader))
+
+            val working = todos.single { it.id == "t-1" }
+            assertEquals("working", working.view?.section)
+            assertEquals("working", working.view?.phase)
+            assertEquals("dir-1", working.directionId)
+
+            val review = todos.single { it.id == "t-2" }
+            assertEquals("just_finished", review.view?.section)
+            assertEquals("ready", review.view?.phase)
+            assertEquals("dir-2", review.resolvedDirectionId)
+
+            val cancelled = todos.single { it.id == "t-cancel" }
+            assertEquals("cancelled", cancelled.status)
+            assertTrue(cancelled.isCancelled)
+            assertEquals("done", cancelled.view?.section)
+
+            val personalRow = todos.single { it.id == "p-1" }
+            assertEquals("m-work", personalRow.manager)
+            assertEquals("todo", personalRow.view?.section)
+            val someday = todos.single { it.id == "p-someday" }
+            assertEquals("someday", someday.view?.section)
+            assertEquals("2026-12-30T00:00:00Z", someday.somedayUntil)
+            assertTrue(todos.single { it.id == "p-done" }.isDone)
+        }
+    }
+
+    @Test fun todosTreatsMissingCoreManagerAsTheDefaultAssistant() = runBlocking {
+        MockWebServer().use { server ->
+            val repo = HttpExternalSourcesRepository(server.url("/").toString(), "tok-1", OkHttpClient())
+
+            server.enqueue(coreResponse("""{"tasks":[
+                {"id":"t-default","title":"Default","phase":"idle"},
+                {"id":"t-work","title":"Work","manager":"m-work","phase":"working"}
+            ]}"""))
+            server.enqueue(MockResponse().setBody("""{"items":[]}"""))
+
+            val todos = repo.forManager("").todos()
+            assertEquals(listOf("t-default"), todos.map { it.id })
+            assertEquals("assistant", todos.single().manager)
+            assertEquals("todo", todos.single().view?.section)
+        }
+    }
+
+    @Test fun todosFallsBackOnceWhenAnyCorePageLacksOwnerRowsMarker() = runBlocking {
+        MockWebServer().use { server ->
+            val repo = HttpExternalSourcesRepository(server.url("/").toString(), "tok-1", OkHttpClient())
+
+            server.enqueue(coreResponse("""{"tasks":[{"id":"ignored"}],"next_cursor":"c-2"}"""))
+            server.enqueue(MockResponse().setBody("""{"tasks":[]}"""))
+            server.enqueue(MockResponse().setBody("""{"todos":[{"id":"legacy","title":"Legacy"}]}"""))
+
+            val todos = repo.todos()
+            assertEquals(listOf("legacy"), todos.map { it.id })
+            assertEquals(3, server.requestCount)
+            assertEquals("/api/v1/tasks", server.takeRequest().requestUrl?.encodedPath)
+            assertEquals("c-2", server.takeRequest().requestUrl?.queryParameter("cursor"))
+            assertEquals("/api/v1/todos", server.takeRequest().requestUrl?.encodedPath)
+        }
+    }
+
+    @Test fun todosDoesNotRetryBusinessTaskFailuresUnderTheLegacyPath() = runBlocking {
+        MockWebServer().use { server ->
+            val repo = HttpExternalSourcesRepository(server.url("/").toString(), "tok-1", OkHttpClient())
+            val failures = listOf(
+                MockResponse().setResponseCode(404)
+                    .setBody("""{"error":"task ledger is unavailable","code":"not_found"}"""),
+                MockResponse().setResponseCode(403).setBody("""{"error":"forbidden","code":"forbidden"}"""),
+                MockResponse().setResponseCode(409)
+                    .setBody("""{"error":"task already started","code":"task_started"}"""),
+                MockResponse().setResponseCode(500).setBody("""{"error":"boom","code":"internal"}"""),
+            )
+            failures.forEach(server::enqueue)
+
+            for (status in listOf(404, 403, 409, 500)) {
+                val failure = runCatching { repo.todos() }.exceptionOrNull() as HubFailure
+                assertEquals(status, failure.status)
+                assertEquals("/api/v1/tasks", server.takeRequest().requestUrl?.encodedPath)
+            }
+            assertEquals(4, server.requestCount)
+        }
+    }
+
+    @Test fun todosTreatsOnlyProvenPersonalRouteAbsenceAsModuleOff() = runBlocking {
+        MockWebServer().use { server ->
+            val repo = HttpExternalSourcesRepository(server.url("/").toString(), "tok-1", OkHttpClient())
+            val absent = listOf(
+                MockResponse().setResponseCode(404).setBody("""{"error":"Not Found","code":"not_found"}"""),
+                MockResponse().setResponseCode(405).setBody("Method Not Allowed"),
+                MockResponse().setResponseCode(501).setBody("""{"error":"not implemented"}"""),
+            )
+            for (personalFailure in absent) {
+                server.enqueue(coreResponse("""{"tasks":[{"id":"t-1","title":"Task"}]}"""))
+                server.enqueue(personalFailure)
+                assertEquals(listOf("t-1"), repo.todos().map { it.id })
+                assertEquals("/api/v1/tasks", server.takeRequest().requestUrl?.encodedPath)
+                assertEquals("/api/v1/modules/personal-todos/items", server.takeRequest().requestUrl?.encodedPath)
+            }
+
+            server.enqueue(coreResponse("""{"tasks":[{"id":"t-1","title":"Task"}]}"""))
+            server.enqueue(MockResponse().setResponseCode(404)
+                .setBody("""{"error":"personal item lookup failed","code":"not_found"}"""))
+            val business = runCatching { repo.todos() }.exceptionOrNull() as HubFailure
+            assertEquals(404, business.status)
+            assertEquals("not_found", business.code)
+            assertEquals(8, server.requestCount)
+        }
+    }
+
+    private fun coreResponse(body: String, singularHeader: Boolean = false): MockResponse {
+        val header = if (singularHeader) "X-Persona-Task-Owner-Rows" else "X-Persona-Tasks-Owner-Rows"
+        return MockResponse().setHeader(header, "1").setBody(body)
     }
 }

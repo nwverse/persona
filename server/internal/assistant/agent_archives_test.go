@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -115,7 +116,7 @@ func TestAgentSessionArchiveActivityPermanentlyRestores(t *testing.T) {
 func TestFleetReadsPersistArchiveActivityRestore(t *testing.T) {
 	for name, read := range map[string]func(*Service){
 		"publish": func(s *Service) { s.publishList("mac") },
-		"live":    func(s *Service) { s.fleetInputsForRound(map[string][]proto.Session{}, nil) },
+		"live":    func(s *Service) { s.fleetLive().FleetInputsForRound(map[string][]proto.Session{}, nil) },
 	} {
 		t.Run(name, func(t *testing.T) {
 			ft, rows := archiveTestService(t)
@@ -134,6 +135,47 @@ func TestFleetReadsPersistArchiveActivityRestore(t *testing.T) {
 			restarted.d.setSessions("mac", nil)
 			if got := archiveRows(t, restarted.s); len(got) != 0 {
 				t.Fatalf("activity restore was not persisted by %s: %v", name, got)
+			}
+		})
+	}
+}
+
+func TestAgentSessionArchiveUnanswerableClaudeBg(t *testing.T) {
+	for _, activity := range []string{"working", "timestamp"} {
+		t.Run(activity, func(t *testing.T) {
+			ft, rows := archiveTestService(t)
+			row := rows[0]
+			row.SourceKind, row.Status, row.State = proto.SourceClaudeBg, proto.StatusBlocked, proto.StateNeedsYou
+			row.Capabilities = &proto.SessionCapabilities{Read: true}
+			ft.d.setSessions("mac", []proto.Session{row})
+			if w := archiveRequest(ft.s, "mac", row.SessionID, roleFull, true); w.Code != http.StatusOK {
+				t.Fatalf("archive: %d %s", w.Code, w.Body)
+			}
+			for range 2 {
+				ft.d.setSessions("mac", []proto.Session{row})
+				if got := ft.s.decorated("mac"); len(got) != 1 || !got[0].Archived {
+					t.Fatalf("unchanged blocked poll restored archive: %+v", got)
+				}
+				if got := archiveRows(t, ft.s); len(got) != 1 || !got[0].Archived {
+					t.Fatalf("unchanged blocked archive missing: %+v", got)
+				}
+			}
+			if activity == "working" {
+				row.Status, row.State = proto.StatusWorking, proto.StateWorking
+			} else {
+				row.UpdatedAt = row.UpdatedAt.Add(time.Minute)
+			}
+			ft.d.setSessions("mac", []proto.Session{row})
+			if got := ft.s.decorated("mac"); len(got) != 1 || got[0].Archived {
+				t.Fatalf("new activity still archived: %+v", got)
+			}
+			if got := archiveRows(t, ft.s); len(got) != 0 {
+				t.Fatalf("new activity still in archives: %+v", got)
+			}
+			row.Status, row.State = proto.StatusBlocked, proto.StateNeedsYou
+			ft.d.setSessions("mac", []proto.Session{row})
+			if got := ft.s.decorated("mac"); len(got) != 1 || got[0].Archived {
+				t.Fatalf("restored session archived again: %+v", got)
 			}
 		})
 	}
@@ -166,13 +208,13 @@ func TestAgentSessionArchiveValidation(t *testing.T) {
 		{Background: []proto.BackgroundTask{{ID: "pending"}}}, {Workflows: []proto.Workflow{{Running: true}}},
 		{State: proto.StateNeedsYou},
 	} {
-		if !agentArchiveBusy(variant) {
+		if !archiveread.ArchiveBusy(variant) {
 			t.Fatalf("busy session accepted: %+v", variant)
 		}
 	}
 	// A finished turn awaiting the user's reply is idle: archiving it is the user's answer ("Delete chat" took it too).
-	if agentArchiveBusy(proto.Session{AwaitsReply: true, Status: proto.StatusIdle}) {
-		t.Fatal("an idle agent awaiting a reply counted as busy")
+	if archiveread.ArchiveBusy(proto.Session{AwaitsReply: true, Status: proto.StatusIdle, Background: []proto.BackgroundTask{{Kind: "shell", Daemon: true}}}) {
+		t.Fatal("an idle agent awaiting a reply with only a daemon counted as busy")
 	}
 	for _, variant := range []struct {
 		row  proto.Session
@@ -184,6 +226,11 @@ func TestAgentSessionArchiveValidation(t *testing.T) {
 		{proto.Session{SessionID: "opencode", Agent: "opencode", Status: proto.StatusDone}, 200},
 		{proto.Session{SessionID: "legacy", Status: proto.StatusOffline}, 200},
 		{proto.Session{SessionID: "working", Agent: "claude", Status: proto.StatusWorking}, 409},
+		{proto.Session{SessionID: "blocked", Agent: "claude", Status: proto.StatusBlocked}, 409},
+		{proto.Session{SessionID: "bg-approval", Agent: "claude", SourceKind: proto.SourceClaudeBg,
+			Status: proto.StatusBlocked, Capabilities: &proto.SessionCapabilities{Approve: true}}, 409},
+		{proto.Session{SessionID: "bg-terminal", Agent: "claude", SourceKind: proto.SourceClaudeBg,
+			Status: proto.StatusBlocked, Capabilities: &proto.SessionCapabilities{Terminal: true}}, 409},
 	} {
 		ft.d.setSessions("mac", []proto.Session{variant.row})
 		if w := archiveRequest(ft.s, "mac", variant.row.SessionID, roleFull, true); w.Code != variant.want {

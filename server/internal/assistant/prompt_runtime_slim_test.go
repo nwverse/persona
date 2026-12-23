@@ -33,8 +33,23 @@ func TestPromptRuntimeSlim(t *testing.T) {
 		t.Fatal(err)
 	}
 	legacy := f.prepared[0]
-	if _, ok := legacy["non_claude_instructions"]; ok {
-		t.Fatal("disabled setting sent an alternate prompt")
+	legacyRaw, err := json.Marshal(legacy["non_claude_instructions"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var legacyNonClaude nodeproto.AssistantInstructionVariants
+	if err := json.Unmarshal(legacyRaw, &legacyNonClaude); err != nil {
+		t.Fatal(err)
+	}
+	for _, prompt := range []string{legacyNonClaude.Full, legacyNonClaude.WorkGuide, legacyNonClaude.Views} {
+		if !strings.Contains(prompt, "`ask_user`") || !strings.Contains(prompt, compat.SettingsTool) {
+			t.Fatal("full non-Claude instructions lost shared guidance or legacy aliases")
+		}
+		for _, directive := range []string{"claude -p", "AskUserQuestion", "Monitor", "run_in_background", "~/.claude/projects/", "~/.claude/skills"} {
+			if strings.Contains(prompt, directive) {
+				t.Errorf("full non-Claude instructions contain %q", directive)
+			}
+		}
 	}
 
 	setSettings(t, s, func(v *Settings) { v.PromptRuntimeSlim = new(true) })
@@ -71,7 +86,7 @@ func TestPromptRuntimeSlim(t *testing.T) {
 		t.Run(variant.key, func(t *testing.T) {
 			before, _ := legacy[variant.key].(string)
 			claude, _ := prepared[variant.key].(string)
-			for _, directive := range []string{"claude -p", "AskUserQuestion", "Monitor", "run_in_background", "~/.claude/projects/", "~/.claude/skills"} {
+			for _, directive := range []string{"claude -p", "AskUserQuestion", "~/.claude/projects/", "~/.claude/skills"} {
 				if !strings.Contains(before, directive) || !strings.Contains(claude, directive) {
 					t.Errorf("Claude guidance %q missing from the legacy or slim Claude prompt", directive)
 				}
@@ -80,6 +95,9 @@ func TestPromptRuntimeSlim(t *testing.T) {
 				}
 			}
 			for _, text := range []string{claude, variant.nonClaude} {
+				if strings.Contains(text, "Monitor") || strings.Contains(text, "run_in_background") {
+					t.Error("waiting guidance belongs in the wait tools")
+				}
 				for _, alias := range []string{"mcp__" + compat.MCPServer, compat.SettingsTool} {
 					if !strings.Contains(before, alias) || strings.Contains(text+policy, alias) {
 						t.Errorf("legacy alias %q should appear only with the switch off", alias)
@@ -113,8 +131,6 @@ func TestPromptRuntimeSlimSupervisionBoundary(t *testing.T) {
 	}
 }
 
-// TestPromptRuntimeSlimSettings covers the off-by-default prompt switches: assistant.prompt_runtime_slim and
-// assistant.conversation_topics_context (#24589).
 func TestPromptRuntimeSlimSettings(t *testing.T) {
 	for _, tc := range []struct {
 		field string
@@ -122,6 +138,10 @@ func TestPromptRuntimeSlimSettings(t *testing.T) {
 	}{
 		{"prompt_runtime_slim", func(v Settings) *bool { return v.PromptRuntimeSlim }},
 		{"conversation_topics_context", func(v Settings) *bool { return v.ConversationTopicsContext }},
+		{"conversation_topics_auto", func(v Settings) *bool { return v.ConversationTopicsAuto }},
+		{"approval_plain_explain", func(v Settings) *bool { return v.ApprovalPlainExplain }},
+		{"agent_notes_dispatch", func(v Settings) *bool { return v.AgentNotesDispatch }},
+		{"agent_background_search", func(v Settings) *bool { return v.AgentBackgroundSearch }},
 	} {
 		t.Run(tc.field, func(t *testing.T) { testOffByDefaultSetting(t, tc.field, tc.saved) })
 	}
@@ -138,11 +158,11 @@ func testOffByDefaultSetting(t *testing.T, field string, saved func(Settings) *b
 		w := httptest.NewRecorder()
 		s.ServeHTTP(w, r)
 		var profile map[string]json.RawMessage
-		var on bool
-		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &profile) != nil || json.Unmarshal(profile[field], &on) != nil {
+		var on *bool
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &profile) != nil || json.Unmarshal(profile[field], &on) != nil || on == nil {
 			t.Fatalf("%s profile = %d %s", method, w.Code, w.Body.String())
 		}
-		return on
+		return *on
 	}
 	tool := func(args string) proto.ToolResult {
 		return s.Tool(ctx, ToolCall{Name: "persona_settings", MachineID: "server", SessionID: "c1", Arguments: json.RawMessage(args)})
@@ -150,7 +170,9 @@ func testOffByDefaultSetting(t *testing.T, field string, saved func(Settings) *b
 	get := func(want bool) {
 		t.Helper()
 		out := tool(`{"action":"get","key":"` + key + `"}`)
-		if out.IsError || len(out.Content) != 1 || out.Content[0].Text != strconv.FormatBool(want) {
+		// prompt_runtime_slim's get also says where its value comes from (autonomy.PromptSlimStatus).
+		if text := out.Content[0].Text; out.IsError || len(out.Content) != 1 || text != strconv.FormatBool(want) &&
+			!(field == "prompt_runtime_slim" && strings.HasPrefix(text, strconv.FormatBool(want)+" (effective: "+strconv.FormatBool(want)+",")) {
 			t.Fatalf("persona_settings get = %+v, want %t", out, want)
 		}
 	}
@@ -158,8 +180,11 @@ func testOffByDefaultSetting(t *testing.T, field string, saved func(Settings) *b
 		t.Fatal("the switch is on by default")
 	}
 	get(false)
-	if !request(http.MethodPatch, `{"`+field+`":true}`) {
-		t.Fatal("PATCH did not enable the switch")
+	if !request(http.MethodPut, `{"`+field+`":true}`) {
+		t.Fatal("PUT did not enable the switch")
+	}
+	if request(http.MethodPatch, `{"`+field+`":false}`) || !request(http.MethodPatch, `{"`+field+`":true}`) {
+		t.Fatal("PATCH did not update the switch")
 	}
 	get(true)
 	if !tool(`{"action":"set","key":"` + key + `","value":null}`).IsError {

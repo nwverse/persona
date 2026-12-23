@@ -12,14 +12,17 @@ import (
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/featurechannel"
+	"github.com/nwverse/persona/server/internal/assistant/infotag"
+	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/models"
-	"github.com/nwverse/persona/server/internal/assistant/navprefs"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/saved"
 	"github.com/nwverse/persona/server/internal/assistant/scheduledrun"
 	"github.com/nwverse/persona/server/internal/assistant/undeliveredbg"
 	"github.com/nwverse/persona/server/internal/assistant/views"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/conversationlog/logread"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -33,9 +36,9 @@ import (
 // assistant, answered here from the root's settings, fleet, task plans, schedule, conversation history and sends, so
 // the views' own code reads none of the root's types.
 
-// viewsComp is the Service's views component (internal/assistant/views; not views(): Service.views is the managed
-// rulebooks' copies, rulebook_materialize.go). New makes it; a Service a test builds as a literal gets one at its
-// first use, with the empty books the Service's own fields had before the move (#23800).
+// viewsComp is the Service's views component (internal/assistant/views; not views(): Service.views held the managed
+// rulebooks' copies until they moved to internal/assistant/rulebooks). New makes it; a Service a test builds as a
+// literal gets one at its first use, with the empty books the Service's own fields had before the move (#23800).
 func (s *Service) viewsComp() *views.Component {
 	if c := s.viewsComponent.Load(); c != nil {
 		return c
@@ -60,7 +63,7 @@ func (h viewsHost) AgentCallerSpace(ctx context.Context, machine string, self st
 }
 
 func (h viewsHost) ArmPageRoutine(ctx context.Context, id string, routineID string, now time.Time) {
-	h.s.armPageRoutine(ctx, id, routineID, now)
+	h.s.pageRoutine().Arm(ctx, id, routineID, now)
 }
 
 func (h viewsHost) AssistantID() string { return h.s.id }
@@ -70,10 +73,10 @@ func (h viewsHost) BroadcastFeedItem(ctx context.Context, conversation string, i
 }
 
 func (h viewsHost) BusyTaskRun(ctx context.Context, id string, err error) (proto.Session, bool) {
-	return h.s.busyTaskRun(ctx, id, err)
+	return h.s.pageRoutine().BusyRun(ctx, id, err)
 }
 
-func (h viewsHost) CanonicalMachine(machine string) string { return h.s.canonicalMachine(machine) }
+func (h viewsHost) CanonicalMachine(machine string) string { return h.s.canonical(machine) }
 
 func (h viewsHost) ConfirmOutboundOrErr(ctx context.Context, machine string, self string, targetMachine string, targetSession string, tool string, text string, summary string, args json.RawMessage, nothing string) error {
 	return h.s.confirmOutboundOrErr(ctx, machine, self, targetMachine, targetSession, tool, text, summary, args, nothing)
@@ -98,7 +101,7 @@ func (h viewsHost) DenyMainRead(ctx context.Context, space string) bool {
 }
 
 func (h viewsHost) DetachPendingApprovalsOnOwnerMessage(machine string, session string) {
-	h.s.detachPendingApprovalsOnOwnerMessage(machine, session)
+	clarifyFlow.DetachPendingOnOwnerMessage(clarifyPortFor(h.s), machine, session)
 }
 
 func (h viewsHost) ExitRedacts(ctx context.Context, text string, sid string, space string) bool {
@@ -139,6 +142,11 @@ func (h viewsHost) OutwardReader(ctx context.Context, machine string, session st
 	return h.s.outwardReader(ctx, machine, session)
 }
 
+func (h viewsHost) StartingPageScope(ctx context.Context, machine, session string) (outward, routine, starting bool) {
+	start, known, _ := h.s.startingToolCatalog(ctx, machine, session)
+	return known && (start.Outward() || h.s.visitor(ctx, machine, session) != ""), start.Origin() == OriginTask && known, known
+}
+
 func (h viewsHost) OwnerInterjects(id string, params map[string]any) { h.s.ownerInterjects(id, params) }
 
 func (h viewsHost) OwnerWordsProgress() modapi.OwnerWordsProgressPort {
@@ -146,31 +154,35 @@ func (h viewsHost) OwnerWordsProgress() modapi.OwnerWordsProgressPort {
 }
 
 func (h viewsHost) PageRoutineDeleted(ctx context.Context, id string, routineID string) {
-	h.s.pageRoutineDeleted(ctx, id, routineID)
+	h.s.pageRoutine().Deleted(ctx, id, routineID)
 }
 
-func (h viewsHost) PageRoutineGrant(ctx context.Context, machine string, session string, id string, routinePage string, action string, pageID string, listing bool) (*db.AssistantPageRow, string, string, error) {
+func (h viewsHost) PageRoutineGrant(ctx context.Context, machine string, session string, id string, routinePage string, action string, pageID string, listing bool) (*db.AssistantPageRow, string, string, string, error) {
 	return h.s.pageRoutineGrant(ctx, machine, session, id, routinePage, action, pageID, listing)
 }
 
+// PageRoutineAccessChanged is an optional views-host port used by owner pause/resume actions. Keeping it optional
+// leaves lightweight views test hosts and other compositions unchanged.
+func (h viewsHost) PageRoutineAccessChanged(ctx context.Context) { h.s.pageRoutineAccessChanged(ctx) }
+
 func (h viewsHost) PageRoutineOf(ctx context.Context, machine string, session string) (string, string, bool, error) {
-	return h.s.pageRoutineOf(ctx, machine, session)
+	return h.s.pageRoutine().Of(ctx, machine, session)
 }
 
 func (h viewsHost) PageRoutineRemoved(ctx context.Context, id string, routineID string) {
-	h.s.pageRoutineRemoved(ctx, id, routineID)
+	h.s.pageRoutine().Removed(ctx, id, routineID)
 }
 
 func (h viewsHost) PageRoutineRestored(ctx context.Context, id string, routineID string) {
-	h.s.pageRoutineRestored(ctx, id, routineID)
+	h.s.pageRoutine().Restored(ctx, id, routineID)
 }
 
 func (h viewsHost) PageRoutineRule(ctx context.Context, id string, l i18n.Lang) string {
-	return h.s.pageRoutineRule(ctx, id, l)
+	return h.s.pageRoutine().Rule(ctx, id, l)
 }
 
 func (h viewsHost) PageRoutineTimes(ctx context.Context, id string) (time.Time, time.Time, time.Time, bool) {
-	return h.s.pageRoutineTimes(ctx, id)
+	return h.s.pageRoutine().Times(ctx, id)
 }
 
 func (h viewsHost) PendingInteractionsForSession(machine string, session string) []proto.Interaction {
@@ -188,7 +200,7 @@ func (h viewsHost) RedactedNotice(ctx context.Context, l i18n.Lang, space string
 }
 
 func (h viewsHost) RoutineConversation(ctx context.Context, machine string, session string) (bool, error) {
-	return h.s.routineConversation(ctx, machine, session)
+	return h.s.pageRoutine().RoutineConversation(ctx, machine, session)
 }
 
 func (h viewsHost) RunTaskNow(ctx context.Context, id string, now time.Time) (proto.Session, error) {
@@ -235,14 +247,22 @@ func (h viewsHost) ZoneName(ctx context.Context) string { return h.s.zoneName(ct
 
 // The root's rules the views apply as the rest of the assistant does (views/host.go).
 
-func (h viewsHost) InfoTagFailure(err error) string { return infoTagFailure(err) }
+func (h viewsHost) InfoTagFailure(err error) string { return infotag.Failure(err) }
 
 func (h viewsHost) ModelPaused(err error) (paused, quota bool) { return modelPaused(err) }
 
-func (h viewsHost) ScrubViewError(e string) string { return scrubViewError(e) }
-
 func (h viewsHost) ViewActionRetryable(l i18n.Lang, err error) (bool, string) {
 	return viewActionRetryable(l, err)
+}
+
+// viewErrors and ackViewErrors are the views' ViewErrors and AckViewErrors (views/view_errors.go): the view errors
+// Context tells a conversation's next message, and their ack once it is delivered.
+func (s *Service) viewErrors(ctx context.Context, p ContextParams) (string, []assistantwire.ViewErrorReceipt) {
+	return s.viewsComp().ViewErrors(ctx, p)
+}
+
+func (s *Service) ackViewErrors(ctx context.Context, p ContextParams) {
+	s.viewsComp().AckViewErrors(ctx, p)
 }
 
 // mainChat is the main conversation and the computer it is routed to, as the settings name them.
@@ -277,7 +297,7 @@ func (s *Service) pushPageAlert(ctx context.Context, n Notification) {
 
 // ownerWordsProgress is the owner's-words progress card's port (ownerwords/progress), whose form a view action may be.
 func (s *Service) ownerWordsProgress() modapi.OwnerWordsProgressPort {
-	return s.modules.OwnerWordsProgress()
+	return s.moduleRuntime.Current().Kernel().OwnerWordsProgress()
 }
 
 // timelineImportancePurposeModel is the model the timeline's importance judge runs on (its purpose's).
@@ -288,59 +308,6 @@ func (s *Service) timelineImportancePurposeModel() *ai.Client {
 // timelineImportanceFingerprint is the timeline importance purpose's model fingerprint (judgments are cached by it).
 func (s *Service) timelineImportanceFingerprint(ctx context.Context) (string, error) {
 	return s.models().ModelFingerprint(ctx, models.PurposeTimelineImportance)
-}
-
-func (s *Service) canonicalMachine(machine string) string {
-	if s.devs != nil {
-		return s.devs.Canonical(machine)
-	}
-	return machine
-}
-
-// showInSidebar puts keys in the navigation record's shown (and takes them out of hidden), and tells the apps
-// (views/pages_events.go's showPagesInSidebar). Keys there already change nothing; the owner's later arrangement is
-// theirs.
-func (s *Service) showInSidebar(ctx context.Context, keys []string) error {
-	st := s.store()
-	if st == nil {
-		return errors.New("the sidebar's arrangement needs a database")
-	}
-	s.navMu.Lock()
-	defer s.navMu.Unlock()
-	var n navprefs.Record
-	if _, err := st.Setting(ctx, navigationKey, &n); err != nil {
-		return err
-	}
-	pages := navprefs.Pages{Order: []string{}, Shown: []string{}, Hidden: []string{}}
-	if n.Pages != nil {
-		pages = *n.Pages
-	}
-	shown := slices.Clone(pages.Shown)
-	for _, k := range keys {
-		if !slices.Contains(shown, k) {
-			shown = append(shown, k)
-		}
-	}
-	hidden := slices.DeleteFunc(slices.Clone(pages.Hidden), func(k string) bool { return slices.Contains(keys, k) })
-	if len(shown) == len(pages.Shown) && len(hidden) == len(pages.Hidden) {
-		return nil
-	}
-	pages.Shown, pages.Hidden = shown, hidden
-	if pages.Order == nil {
-		pages.Order = []string{}
-	}
-	if pages.Hidden == nil {
-		pages.Hidden = []string{}
-	}
-	if err := pages.Check(); err != nil {
-		return err
-	}
-	n.Pages = &pages
-	if err := st.PutSetting(ctx, navigationKey, n); err != nil {
-		return err
-	}
-	s.event(ctx, map[string]any{"type": "navigation", "pages": n.Pages})
-	return nil
 }
 
 // viewActionRetryable reports whether a failed view-action send was refused before anything was typed and should stay
@@ -385,7 +352,7 @@ const (
 
 func (s *Service) timelineHighlightsEnabled(ctx context.Context) bool {
 	v, _ := s.settingsLastGood(ctx)
-	return v.timelineHighlightsOn()
+	return v.on(featurechannel.FeatureTimelineHighlights())
 }
 
 func (s *Service) isTimelineImportanceEligible(ctx context.Context, machine, sid string) bool {
@@ -398,7 +365,7 @@ func (s *Service) isTimelineImportanceEligible(ctx context.Context, machine, sid
 	if sess, ok := s.session(ctx, machine, sid); ok {
 		return sess.Assistant && !sess.Starting
 	}
-	if lst, ok := s.store().(logicalConversationStore); ok {
+	if lst, ok := s.store().(logicalhistory.LogicalConversationStore); ok {
 		if c, err := lst.LogicalConversation(ctx, machine, sid); err == nil && c != nil && !c.Deleted {
 			return true
 		}
@@ -418,8 +385,8 @@ type timelineLiveItemsReply struct {
 }
 
 func (s *Service) readTimelineImportanceItems(ctx context.Context, machine, sid, wantHistory string, wantTurns int, allowLiveFallback bool) (string, []proto.Item, bool) {
-	if lst, ok := s.store().(logicalConversationStore); ok {
-		if c, err := lst.LogicalConversation(ctx, machine, sid); err == nil && c != nil && !c.Deleted && len(visibleSegments(c)) > 0 {
+	if lst, ok := s.store().(logicalhistory.LogicalConversationStore); ok {
+		if c, err := lst.LogicalConversation(ctx, machine, sid); err == nil && c != nil && !c.Deleted && len(logicalhistory.VisibleSegments(c)) > 0 {
 			if wantHistory != "" && c.History != wantHistory {
 				return "", nil, false
 			}
@@ -459,12 +426,12 @@ func (s *Service) readTimelineImportanceItems(ctx context.Context, machine, sid,
 	return res.History, res.Items, len(res.Items) > 0
 }
 
-func (s *Service) readLogicalTailItems(ctx context.Context, st logicalConversationStore, c *db.LogicalConversation, wantTurns int) ([]proto.Item, bool) {
+func (s *Service) readLogicalTailItems(ctx context.Context, st logicalhistory.LogicalConversationStore, c *db.LogicalConversation, wantTurns int) ([]proto.Item, bool) {
 	var chunks [][]proto.Item
 	var before *int
 	turnsSeen := 0
 	for pageIdx := 0; pageIdx < timelineImportanceReadPages; pageIdx++ {
-		page, err := s.logicalHistoryPage(ctx, st, c, historyParams{
+		page, err := s.logicalHistory().Page(ctx, st, c, historyParams{
 			SessionID:  c.SessionID,
 			Before:     before,
 			Limit:      timelineImportanceReadLimit,
@@ -621,34 +588,25 @@ type highlightItemMetaStore interface {
 	ConversationItemMeta(ctx context.Context, machine, session, history string, ids []string) (map[string]db.ConversationItemSummary, error)
 }
 
-type highlightPlansStore interface {
-	TaskPlans(ctx context.Context, conversation string) ([]db.TaskPlanRow, error)
-}
-
 func (s *Service) openTaskPlansForSession(ctx context.Context, session string) []time.Time {
-	var plans []*TaskPlan
-	if pst, ok := s.store().(highlightPlansStore); ok {
-		if rows, err := pst.TaskPlans(ctx, session); err == nil {
-			plans = make([]*TaskPlan, 0, len(rows))
-			for _, row := range rows {
-				plans = append(plans, planFromRow(row))
-			}
-		}
-	} else {
-		s.tasks.mu.Lock()
-		for _, p := range s.tasks.plans {
-			if p != nil && p.Conversation == session {
-				cp := *p
-				cp.Tasks = append([]PlanTask(nil), p.Tasks...)
-				plans = append(plans, &cp)
-			}
-		}
-		s.tasks.mu.Unlock()
-	}
-	var out []time.Time
+	plans, _ := s.conversationPlans(ctx, session)
+	out := make([]time.Time, 0, len(plans))
 	for _, p := range plans {
 		if s.planAwaitsOwnerStart(ctx, p) {
 			out = append(out, p.CreatedAt)
+		}
+	}
+	return out
+}
+
+// openPlanIDsForSession projects the owner-start-waiting plan ids for the background fold's active set, so a
+// task_plan receipt naming one stays protected. The machine argument matches the history callback shape.
+func (s *Service) openPlanIDsForSession(ctx context.Context, _ string, session string) []string {
+	plans, _ := s.conversationPlans(ctx, session)
+	out := make([]string, 0, len(plans))
+	for _, p := range plans {
+		if p != nil && p.ID != "" && s.planAwaitsOwnerStart(ctx, p) {
+			out = append(out, p.ID)
 		}
 	}
 	return out
@@ -676,7 +634,7 @@ func (s *Service) planAwaitsOwnerStart(ctx context.Context, p *TaskPlan) bool {
 	if len(active) == 0 {
 		return false
 	}
-	orchestrates := s.isLeader(ctx, p.Conversation) || (s.isMain(ctx, p.Conversation) && !s.mainPlansWait)
+	orchestrates := s.supervisionRoleOf(ctx, p.Conversation).IsLeader() || (s.isMain(ctx, p.Conversation) && !s.mainPlansWait)
 	if !orchestrates {
 		return true
 	}
@@ -701,8 +659,8 @@ func (s *Service) loadHighlightItemMeta(ctx context.Context, machine, session, h
 		return nil
 	}
 	// Resolve logical conversations across their visible segments if present.
-	if lst, ok := s.store().(logicalConversationStore); ok {
-		if c, err := lst.LogicalConversation(ctx, machine, session); err == nil && c != nil && len(visibleSegments(c)) > 0 {
+	if lst, ok := s.store().(logicalhistory.LogicalConversationStore); ok {
+		if c, err := lst.LogicalConversation(ctx, machine, session); err == nil && c != nil && len(logicalhistory.VisibleSegments(c)) > 0 {
 			return s.loadLogicalHighlightItemMeta(ctx, st, c, inputs, stars)
 		}
 	}
@@ -715,17 +673,11 @@ func (s *Service) loadLogicalHighlightItemMeta(ctx context.Context, st conversat
 		return nil
 	}
 	out := map[string]db.ConversationItemSummary{}
-	for _, seg := range historySegments(c, false) {
+	for _, seg := range logicalhistory.HistorySegments(c, false) {
 		var segIDs []string
 		rawToPublic := map[string]string{}
 		for _, id := range ids {
-			segID, itemID, ok := proto.ParseSegmentItemID(id)
-			if seg.Ordinal <= 1 {
-				if !ok {
-					segIDs = append(segIDs, id)
-					rawToPublic[id] = id
-				}
-			} else if ok && segID == seg.ID && seg.ItemID(itemID) == id {
+			if itemID, ok := seg.SourceItemID(id); ok {
 				segIDs = append(segIDs, itemID)
 				rawToPublic[itemID] = id
 			}
@@ -735,7 +687,7 @@ func (s *Service) loadLogicalHighlightItemMeta(ctx context.Context, st conversat
 		}
 		found := loadPhysicalHighlightItemMeta(ctx, st, seg.MachineID, seg.SessionID, "", segIDs)
 		for rawID, summary := range found {
-			pubSeq, err := seg.Seq(summary.Seq)
+			pubSeq, err := logread.Seq(seg, summary.Seq)
 			if err != nil {
 				continue
 			}

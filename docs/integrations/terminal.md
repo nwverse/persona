@@ -168,15 +168,36 @@ Now the right half is written separately (`putRightHalf`), clearing only the nex
 Measured on a lab pane on 2026-10-29 (the tables, the per-segment breakdown and the retest after #48 are in `docs/archive/integrations/terminal-records.md`):
 - typing echo through the production hub has a median of about 37 ms;
 - the phone parses, wraps and draws a frame in about 12 ms (`TerminalFrameCostTests`);
-- Claude Code redraws about every 110 ms while streaming. Node, hub and WebSocket neither accumulate nor throttle frames, so that cadence is Claude's own.
+- Claude Code redraws about every 110 ms while streaming, which is slower than the pacing intervals below.
 
-The tunable end is fast-changing panes (Codex-like 60 fps TUIs, long logs run through `!`, vim paging): herdr then emits a frame every 16 ms, and at about 12 ms per frame (16 ms at p95) the phone would have almost no idle time if every frame were forwarded. The node coalesces with `termMinGap = 30 ms`:
-- First frame after quiet is sent immediately (typing echo doesn't wait).
-- Subsequent frames within 30 ms merge: concatenate delta bytes; a full frame discards preceding deltas. Send at the end of 30 ms.
-- Flush accumulated frames when the stream ends.
-- No extra frames while idle. Claude's roughly 110 ms cadence is unaffected.
+For people watching or driving a terminal from Agents, the target depends on the optional `pace` hint on
+`terminal_subscribe`. A fast-changing pane can provide roughly 60 frames per second with classic herdr. The target
+sets the minimum time between writes when there is output to send.
 
-`TestFrameGateMergesBurstsOnly` guarantees correctness. Every session measured was Claude, which never saturated the window; recheck with an Agent redrawing tens of frames per second (Codex-like).
+| Hint | Target interval |
+| --- | --- |
+| `desktop_local` | 8 ms |
+| `desktop_remote` | 16 ms |
+| `mobile`, omitted or unrecognized | 30 ms |
+
+Web sends the hint on every subscription, including fit and view-only requests. A coarse primary pointer selects
+`mobile`, using the same pointer test as terminal fitting. Desktop web uses `desktop_local` on exact loopback hosts
+(`localhost`, `127.0.0.1`, `::1`, `[::1]`) and `desktop_remote` on other hosts.
+
+The hub chooses the fastest active viewer's target for the shared watch. It includes the hint on `terminal.watch`.
+When viewers join, leave or change their hint, a capable node applies the new target in place, keeping the epoch and
+sequence. Each viewer has a bounded outbound queue. A viewer that falls behind disconnects and can resume from its
+last sequence, while other viewers keep receiving frames.
+
+The first frame after idle goes straight to the writer, so a typing echo pays no coalescing delay. While output is
+continuous, the node measures how long writes take and whether more frames arrived during the write. A contended
+slow write can widen the interval up to 60 ms. Faster writes bring it back toward the profile target. A transport
+write can itself take longer than 60 ms.
+
+The node joins waiting deltas as bytes, including chunks that split a UTF-8 character or a VT escape sequence. A
+full frame replaces the waiting frames it covers. The last buffered frame still goes out after output stops, and
+normal stream teardown drains pending frames before reporting the end. The deterministic Go tests exercise these
+paths with a simulated clock and transport.
 
 ## 11. Phone control: real phone dimensions (option A)
 
@@ -352,9 +373,13 @@ Under control, each key or wheel movement needs that round trip before echo; una
 
 1. **Synchronous node frame sending**: `frameGate` held its lock while calling `peer.Notify`, directly writing stdout. Slow links blocked writes and herdr reading,
    queuing frames in order while the phone kept drawing old screens. Time-only 30 ms merging concatenated deltas without reducing bytes.
-   Sending now uses a separate goroutine: frames arriving during a write merge, sent immediately afterward. If pending deltas exceed one screen (last full-frame size, at least 16 KB),
-   request a full redraw from herdr (`Control.Redraw`: same-size resize, invisible to the program) to replace them; slow links carry the latest screen, not every intermediate step.
-   At stream end, `flush` waits for the active write, sends the remainder, then reports `terminal.end` (`TestFrameGateWhileTheLinkIsBusy`, `TestFrameGateFlushWaitsForTheLink`).
+   Sending now uses a separate goroutine. Frames that arrive during a write merge and go out once the link and the
+   pacing interval allow. When waiting deltas exceed the last full-frame size or 16 KiB, whichever is larger, a
+   control stream that can redraw asks herdr for a full frame using a same-size resize. If the backlog reaches the
+   last full-frame size or 256 KiB, whichever is larger, the host reader waits for room. One incoming frame can
+   cross that limit. The reader can resume when the pending frame is sent or replaced by a full frame. This also
+   bounds the waiting buffer on observe streams and when a redraw is delayed.
+   At stream end, the gate waits for the active write and sends the remainder before the node reports `terminal.end`.
 2. **App sent N messages for N scroll rows**: `TerminalWheel` called back per row, `wheel` sent `terminal_input` per row. Hub/node already accept `scroll: N`, with node splitting into N wheel events beside herdr (section 16). Now one movement sends one message.
 3. **Glass over terminal**: in the glass style the terminal was a blur source for top bar, key bar and two edge areas, recalculated each frame.
    Terminal pages now use opaque panels in every style (`LocalGlassLevel provides GlassLevel.Solid`). Canvas no longer draws background rectangles/glyphs for default-background spaces,
@@ -537,7 +562,7 @@ Each computer keeps one workspace for the user's own shells, apart from the Agen
 
 A pane terminal is a full shell on that computer, stricter than an Agent-session terminal:
 
-- Requires authenticated device token, no new unauthenticated path. Hub `allowed()` has no `GET/POST /machines/{mid}/panes` in `answer` (watch) allowlist or extension-token `routeScopes` (`route_scopes.txt`: `-`, full credentials only).
+- Requires authenticated device token, no new unauthenticated path. Hub `allowed()` has no `GET/POST /machines/{mid}/panes` in `answer` (watch) allowlist or extension-token `extwire.RouteScopes` (`route_scopes.txt`: `-`, full credentials only).
 - WebSocket `terminal_subscribe` with `pane:` **rejects every non-`full` role, even View Only** (Agent-session terminals remain viewable to `answer`, requiring `full` only for control); `panes.new` and the home space's `panes.home` also `full`-only.
 - HTTP can't bypass it: `GET …/sessions/{mid}/{sid}/screen` (extensions with `agents.read` can read Agent screens) requires `full` for a `pane:` sid (`paneAddressFullOnly`).
 - Control, `attach_busy`, `taken`, 75-second lease and restoration to computer size all unchanged from section 11.
@@ -631,8 +656,8 @@ pane terminal's control; the hub and the node have nothing of their own for it.
 
 - **Who sees it**: a full device (`GET /api/v1/auth/tokens` answers it; the pane routes are full devices' only), a hub with
   `pane_home_space`, a computer online with `abilities.home_space` (in an Agent's chat, the Agent's own: its command goes
-  nowhere else), and the browser's switch on (Settings › General › Agent preferences; Settings › Agents in the new
-  settings). Never while the reply is still being written; only on a shell's fences.
+  nowhere else), and the browser's switch on (Settings › Agents › Agent preferences). Never while the reply is still
+  being written; only on a shell's fences.
 - **Where it goes**: an Agent's chat opens a new tab in the Agent's folder (`cwd`, which the node takes with `pane_cwd`; a
   node that became older since the listing was read answers 409 `node_outdated`, said as "update Persona on <computer>"); Persona's chat uses the shell this
   browser used last (`persona.terminal.home`) while a shell is in front of it, else a new tab there, else the only
@@ -708,7 +733,10 @@ Correct implementation needs node to include herdr scroll offset in frames or a 
 - Output URLs: `@xterm/addon-web-links`, http(s) only, click through `openLink`; no simultaneous `terminal_click` (`linkHit`).
 - Context menu: Copy / Paste / Select All / Find… / Clear Selection, existing `Menu` in `ui/atoms.tsx` unchanged. Since `Menu` anchors only to elements, a zero-size fixed element is placed at the mouse position. Blur xterm while menu is open (focused xterm swallows keys; Esc goes to program instead of closing menu).
 - Mac line-editing keys: ⌘⌫ → `\x15`, ⌘← → `\x01`, ⌘→ → `\x05`, only while controlling and with ⌘ alone (`lineEditBytes`).
-- Options: cursor style, blink; `persona.terminal.cursorStyle / cursorBlink`, defaults don't write keys. The renderer (`@xterm/addon-webgl`, dynamically loaded only for a terminal opened with WebGL chosen; context loss / no WebGL disposes it, falls back to DOM and sets the choice back to Standard) is chosen in Settings › Labs and read when a terminal opens (`docs/web/web.md`, "Labs"); the key `persona.terminal.webgl` is unchanged. Appearance (light / dark apart from the page) is section 29.
+- Options include cursor shape, cursor blink, renderer and appearance. Cursor defaults leave their storage keys unset
+  (`persona.terminal.cursorStyle` and `persona.terminal.cursorBlink`). Both terminal modes show the current renderer under
+  Terminal settings and can open Labs without leaving the page. See section 27 for renderer and width behavior, and
+  section 29 for appearance.
 - Focus: under control, clicking panel or refocusing window returns keyboard to terminal unless text is selected, a dialog/menu/popover is open, focus is in another input (including Find) or outside-panel control, or terminal is hidden beneath another retained terminal (`inert`).
 
 ### Verification
@@ -716,6 +744,29 @@ Correct implementation needs node to include herdr scroll offset in frames or a 
 `web/src/lib/terminal-details.test.ts` (Mac keys, link filtering, context menu, focus decisions, options), `web/src/lib/terminal-search.test.ts` (line matches, ordering two result sources, find-bar state, shortcuts).
 Screenshots/interactions use fake hub `MOCK_TERMINAL_STREAM=1 MOCK_TERMINAL_CONTROL=1 MOCK_TERMINAL_PANES=1` (controlled shell echoes typed text, used to insert URLs; View Only has 430 fabricated history lines).
 Not tested on real herdr: these changes don't touch protocol.
+
+### Faster local output for Single pane (Phase 2A, Step 3)
+
+**Settings → Labs → Faster local terminal output** is off by default and applies to Single pane in Persona Desktop.
+The Hub paints the first screen and continues delivering output. When the Hub advertises `terminal_local_output`,
+the visible pane can use the Desktop bridge's `prepare`, `confirm`, `read` and `close` operations to receive output
+directly from the Node on this computer. Desktop checks machine identity before opening a local output stream. After
+Desktop identifies a remote computer, every pane on it uses only the Hub until the Hub reconnects or the Lab is
+re-enabled. Panes on the same computer share the identity check while it is in progress.
+The Hub authorizes the current subscription through `terminal_output_auth`, and Desktop checks the Hub's commitment
+against the Node's proof. Keyboard, paste, wheel, mouse, resize, takeover, fit and keepalive still use the Hub.
+
+One serial xterm queue merges both sources in the Hub-confirmed epoch. A frame already retained, including a full
+frame, is skipped. Reconnect uses the last contiguous retained sequence, including bytes still waiting to be parsed.
+A local attempt has one second to finish authorization and retries availability failures after 1, 2, 4 seconds and
+up to 30 seconds while visible. EOF, invalid output, a gap, a full queue or switching the Lab off closes only the
+local path. A Hub disconnect or Node replacement invalidates its generation.
+
+For a same-epoch hole, `terminal_replay` asks the current Hub watch for the missing suffix (`caught_up`) or a
+reconstructible snapshot (`full_rebuild`). An older response cannot replace newer retained output. `watch_gone`
+uses ordinary subscription recovery. The current screen stays visible while recovery runs.
+
+[Core transport and replay](#33-same-machine-terminal-output-phase-2a-step-1) describe Hub and Node setup.
 
 ## 21. Node menus: close, split, rename, start an Agent in a shell, Git (2026-11-05, web, #2329)
 
@@ -727,17 +778,18 @@ with node methods `panes.close` / `panes.split` / `panes.agent` / `panes.git` / 
   `git` for every host whose terminals the node drives (not botmux), and `run_here` for the default engine's host when it can name a pane's foreground programs.
   The web's menus follow it (`web/src/lib/host-abilities.ts`), so a host that gains an interface gets its items with no client change; for an older node
   that sends none they keep a table of what it did: herdr everything, Orca rename, close pane and Git, Tern and Rex rename. herdr uses `tab close` / `pane split` / `tab rename` / `pane close` (socket `pane.split` etc., CLI fallback `herdr pane split <pane> --direction right --no-focus --cwd …`).
-- **On Orca** (`node/hostorca_panes.go`, checked on an isolated Orca 1.4.277): a split is `terminal.split` on the pane's terminal, `right` as Orca's `vertical` and `down` as its `horizontal`. The local socket's split takes no folder, so the new shell starts in the worktree and a pane working elsewhere gets `cd <folder>` as the new shell's first command. Close tab is `terminal.closeTab` on one of the tab's terminals. Orca 1.4.277 does not hold `expectedIncarnationId` on either call (it is sent all the same), so the node looks the terminal up afresh just before. An Orca that answers `method_not_found` is refused as `unsupported` with nothing done, and its `abilities` stop offering that action until Orca starts again. Renaming a tab is `terminal.rename`. On a runtime with no window the layouts keep the tab's first title, so the node takes a tab's name from Orca's phone tab model (`session.tabs.list`, its custom name) whenever it reads the layouts (after a rename of its own at once), and the assistant's guarded rename (#15674) checks the name there before renaming; an Orca without that model keeps the layouts' titles.
+- **On Orca** (`node/agentexec/termhost/orcahost/panes.go`, checked on an isolated Orca 1.4.277): a split is `terminal.split` on the pane's terminal, `right` as Orca's `vertical` and `down` as its `horizontal`. The local socket's split takes no folder, so the new shell starts in the worktree and a pane working elsewhere gets `cd <folder>` as the new shell's first command. Close tab is `terminal.closeTab` on one of the tab's terminals. Orca 1.4.277 does not hold `expectedIncarnationId` on either call (it is sent all the same), so the node looks the terminal up afresh just before. An Orca that answers `method_not_found` is refused as `unsupported` with nothing done, and its `abilities` stop offering that action until Orca starts again. Renaming a tab is `terminal.rename`. On a runtime with no window the layouts keep the tab's first title, so the node takes a tab's name from Orca's phone tab model (`session.tabs.list`, its custom name) whenever it reads the layouts (after a rename of its own at once), and the assistant's guarded rename (#15674) checks the name there before renaming; an Orca without that model keeps the layouts' titles.
 - **Close pane**: Agent pane through `session.close` (^C twice to request exit, then close); shell via host `Close`—close tab if last pane, otherwise only pane. **Close tab** directly closes entire tab.
 - **New pane**: `pane split <pane> --direction right|down`, no computer focus stealing, in source pane's directory; returns `pane:<id>`.
 - **Rename tab**: 1–80 characters, whitespace collapsed to single spaces. Agent tabs use existing `session.rename`; others `tabs.rename`.
 - **Run Agent Here…**: only panes at shell prompts (no Agent, no bound session, all foreground programs shells; unreadable foreground also rejected). herdr on Windows names only a pane's own shell, so there the node reads what runs inside it from the computer's process table (`node/panefront.go`, [windows.md](../operations/windows.md) "herdr"). On Orca the start's one command goes in through a single-use grant that Orca's `Run` checks again right before typing: the same terminal process, only its shell in front (`terminal.inspectProcess`; an Orca without it refuses, #17039). `panes.agent {pane, launcher}` reuses the full `start` pipeline—
   same launcher command, trust-dialog handling, readiness wait, pane binding, continuation command—without creating a tab, replacing `newTab` with selected pane in `context` (`withAdoptedPane`). Failure **doesn't** close this pane (new-tab failures do close the new tab).
   It answers `{session_id}`, and the clients open that agent's chat as New Agent opens the one it starts (#3287).
-  Web and iOS list Claude Code launchers, and Codex launchers that carry `run_here: true` (#5504; web `launchableHere` in `web/src/lib/node-actions.ts`, iOS `NodeMenu.launchableHere`).
+  Web and iOS list Claude Code launchers, and Codex or Antigravity CLI (`agy`) launchers that carry `run_here: true` (#5504, #37993; web `launchableHere` in `web/src/lib/node-actions.ts`, iOS `NodeMenu.launchableHere`).
   The node starts such a Codex in the pane with no first message and answers its waiting row (`docs/integrations/codex.md`, "Starting without a first message"), which the clients open. A start that fails never closes the pane or queues it for cleanup (`startCodex`, `node/codex_start.go`); a Codex whose box never comes is `codex_no_box_here`.
+  Shell-runnable Antigravity CLI launchers (`agy`, `agy-remote-cli`, `agy` shell aliases, PATH wrappers, and Persona-managed `agy` launchers when the node advertises `agy` `run_here`) also carry `run_here: true`—preserved when the connected companion replaces the discovered CLI fallback or matching PATH wrapper (`runtimereg.MergeShellLaunchers`)—while runtime-only launchers with no local CLI and managed isolated `agy@<id>` profiles stay excluded (`runAgentInPane` also refuses `agy@<id>`). Failed `agy` starts in an adopted pane leave the pane open (`startTabFailed`, `abandonStart`).
   An older node's Codex launchers lack `run_here`: there a failed start would close its pane, here the user's own shell, so they stay out and Codex starts from New Agent in a tab of its own (#5275). iOS's footer says so only on a computer with such a launcher (`NodeMenu.runHereFooter`).
-  Tests: `node/run_here_codex_test.go` (the start in a shell pane with history above Codex, its waiting row and first message; a failed start leaving the pane), `assistant/models_launchers_runhere_test.go`, the clients' unit tests. Checked live on a Mac (Codex 0.153.4, herdr 0.9.3, 2026-11-12): Codex came up in a scratch shell pane under its history, the pane listed as its waiting row, and `/quit` left the shell.
+  Tests: `node/run_here_codex_test.go` (the start in a shell pane with history above Codex, its waiting row and first message; a failed start leaving the pane), `node/agytranscripttest/run_here_agy_test.go` (starting `agy` in a shell pane, keeping the pane on failed start, and refusing `agy@<id>`), `node/agentexec/runtimereg/shell_pathwrapper_rules_whitebox_test.go` (exact-agent `run_here` merge rules), `assistant/models/models_launchers_runhere_test.go`, the clients' unit tests. Checked live on a Mac (Codex 0.153.4, herdr 0.9.3, 2026-11-12): Codex came up in a scratch shell pane under its history, the pane listed as its waiting row, and `/quit` left the shell.
 - **Git**: run in pane directory (workspace uses its own), reject non-repositories (`not_a_repository`).
   Results and refusals are codes (#1888): success carries an `outcome` (`fetched`, `up_to_date`, `pulled`, `nothing_to_push`, `pushed`) that web and iOS say in their own strings, with an English `message` for older clients; each refusal is a coded 409 the hub words in the client's language (`rpc-errors`: `no_directory`, `detached_head`, `no_upstream`, `uncommitted_changes`, `not_fast_forward`, `push_rejected`; `pull_failed` / `push_failed` / `fetch_failed` carry git's words), the node's words as `detail`. **Pull** uses existing `gitPull`: fast-forward only, reject uncommitted changes; **Fetch** `git fetch --no-recurse-submodules`.
   **Push** asks first in every client (#1883, like the Git panel's Push; Pull and Fetch don't change the remote and run at once). It requires branch/upstream and pending commits (otherwise the `nothing_to_push` outcome), explicit `refs/heads/<branch>:<upstream branch>` without `+`, preventing force push even if `remote.<name>.push = +…` is configured. A remote that rejects a branch behind it is `push_rejected` (pull first; git's words in `detail`).
@@ -773,7 +825,7 @@ These suggestions apply only to creation and do not establish ownership for clos
 - **Routes** (`nodeActions` in `hub/panes.go`, **`full` devices only** like other menu actions, `answer`/extension tokens 403, `route_scopes.txt` `-`):
   - `POST /machines/{mid}/worktree/prepare {workspace_id, kind?}` → `{root, repoName, branch, path}`: `root` Git top-level, `repoName` repo name (main repo name even from linked worktree), `branch` workspace branch (empty for detached HEAD), `path` herdr checkout directory `<worktrees directory>/<repo name>`.
   - `POST /machines/{mid}/worktree/create {workspace_id, branch, path, kind?}` → `{workspace_id, tab_id?, pane?, terminal?, path, branch}`.
-  - Only these fields accepted; no base commit, `--force` or command. Node `worktree.prepare` / `worktree.create` (`node/worktree.go`).
+  - Only these fields accepted; no base commit, `--force` or command. Node `worktree.prepare` / `worktree.create` (`node/taskworkspace/local/worktree.go`).
 - **Task branch inspection** (#8357): the node-only `worktree.prepare` request may additionally name a `branch`.
   If already checked out in this repository, `existing: {path, branch}` is returned only after status and complete
   live-Agent checks. Explicit branches require a clean tree. For its own generated branch the task manager sends
@@ -783,7 +835,7 @@ These suggestions apply only to creation and do not establish ownership for clos
   Since #10365 `existing.path` is the checkouts folder's own spelling (`<path>/<dir name of the branch>`) when it is that
   checkout, else the home's spelling of git's resolved path (`node/selfprogram.go` `visiblePath`), `in_checkouts` says whether it lies in
   the checkouts folder (not the main checkout or a folder of the user's own), and once it is known to be the branch's
-  checkout of this repository its git links are made portable (`node/worktree_links.go`), whether it is then handed back or
+  checkout of this repository its git links are made portable (`node/taskworkspace/local/worktree_links.go`), whether it is then handed back or
   refused (a refusal names it for a workspace `{existing}`). Not on Windows, where Git for Windows misreads a link written
   with backslashes and no terminal sees only one spelling of the home. The refusals carry codes, `checkout_dirty`, `checkout_in_use`,
   `checkout_changed`, `checkout_unverified`, with `branch`, `path` and `owner` as data where applicable. A `checkout_dirty`
@@ -799,7 +851,7 @@ These suggestions apply only to creation and do not establish ownership for clos
   makes it from that repository, and the workspace still carries its `worktree.repo_key`, so the sidebar files it under the repository.
   When an Agent's tab opens in a worktree the assistant made for it, the worktree's first shell (marked, below and
   `docs/integrations/engines.md`) closes at once if nothing is in it, so the workspace holds the Agent's tab, named for its task, not an empty `1` beside it.
-- **Delegate to Orca** (#5325, `node/hostorca_worktree.go`): Orca runtime's `worktree.create {repo: "id:<project id>", name, branchNameOverride, baseBranch?, parentWorktree, activate: false}` (the one call `orca worktree create` makes).
+- **Delegate to Orca** (#5325, `node/agentexec/termhost/orcahost/worktree.go`): Orca runtime's `worktree.create {repo: "id:<project id>", name, branchNameOverride, baseBranch?, parentWorktree, activate: false}` (the one call `orca worktree create` makes).
   The new worktree is Orca's own: listed under the source workspace in Orca's sidebar (`parentWorktree`) and in Persona's workspaces; not activated, no setup hooks, no focus stealing. Orca opens a terminal in it itself; the node waits up to 5 seconds for it and points the web client at it.
   - Branch: an existing local branch is checked out as is (no `baseBranch`), otherwise created from the source workspace's HEAD like herdr (`baseBranch` is the current branch as git reads it now, the commit on a detached HEAD; Orca uses the local branch, unpushed commits included, measured 2026-11-05).
   - **The folder is Orca's**: Orca puts worktrees under its own workspace directory setting (`<dir>/<repo name>/<name>`, default `~/orca/workspaces`). The runtime does not report that setting, so the dialog's default is the default directory and `name` is the checkout path's last element; when Orca puts it elsewhere the answer's `path` is where it is.
@@ -848,7 +900,7 @@ branch (`docs/integrations/paseo.md` ("Spaces and workspaces")). Paseo has no Cl
 
 A new agent can start in a Git worktree of its own, so agents on the same repository don't step on each other (after Claude Desktop, which gives each session a worktree under the repository and asks to keep or discard it on archive).
 
-- `worktree/add` (node `worktree.add`, `node/agentworktree.go`) makes one from the agent's folder:
+- `worktree/add` (node `worktree.add`, `node/taskworkspace/local/agentworktree.go`) makes one from the agent's folder:
   - **Branch:** `persona/<the agent's name as a slug>`; `-2`, `-3`… while the branch or its folder is taken; `persona/agent` for a name with no ASCII letters or digits.
   - **Path:** `<checkouts directory of section 23>/<herdr.WorktreeDirName(branch)>`: the slug, plus a short hash of the whole name when the slug drops letters (a Chinese name) or is empty, as `agent_start` does (#5775).
   - **How:** a plain `git worktree add -b` from the repository's HEAD. It opens no workspace; the agent's start does.
@@ -899,7 +951,7 @@ target
 ```
 
 - **Where**: every worktree that gets the `.worktreeinclude` files below, at the same moment and just before them, so a
-  file both name comes with the clone (`node/worktree_clone.go`, called from `copyLocalFiles`).
+  file both name comes with the clone (`node/taskworkspace/local/worktree_clone.go`, called from `copyLocalFiles`).
 - **How**: macOS clones each entry with `clonefile(2)`: on APFS a whole tree in milliseconds, with no extra blocks until
   either side writes. Linux runs `cp -a --reflink=auto` only after a clone ioctl from one of the entry's files into
   the new checkout has worked (Btrfs, XFS with reflink, bcachefs, OpenZFS with block cloning). Another volume, a file
@@ -916,11 +968,26 @@ target
   main checkout's copy; recreate such an environment in the worktree when that matters.
 - **Failures**: what was cloned, kept or left out, and whether the file system cannot clone, goes to the node's log
   (`worktree <path>: cloned …`). The worktree and the Agent's start go on without the missing entries.
-- **Tests**: `node/worktree_clone_test.go`: parsing and refused lines, cloning at listed depths and through globs,
+- **Tests**: `node/taskworkspace/local/worktree_clone_test.go`: parsing and refused lines, cloning at listed depths and through globs,
   links kept as links, lock files removed, tracked, unignored and differently ignored entries left out, links on
   either side refused, existing entries kept, the entry limit, an unsupported file system leaving nothing behind, the
   order against `.worktreeinclude`, and the real clone of the system the test runs on (clonefile on macOS; a reflink
   where Linux has one, skipped otherwise).
+
+### Warm build caches in a new worktree (#26264)
+
+Opt-in behind **Settings › Labs** (`worktree_build_cache`, off by default), persisted in assistant settings with `expected_worktree_build_cache` compare-and-swap (`server/internal/assistant/profile.go`, `server/internal/assistant/profile_write.go`), surfaced across Web and Apple clients (`web/src/lib/labs-collaboration-workspace.ts`, `apple/Shared/APIClient.swift`, `apple/Persona/Views/Settings/LabsSettingsView.swift`), and pushed to connected nodes via `node.configure` (`server/internal/assistant/idle_compact_settings.go`, `server/internal/node/node.go`).
+
+- **Where & proactive cache governance (`server/internal/node/taskworkspace/local/worktree_cache_gc.go`)**: stores per-repository caches keyed by `Cargo.lock` (`cargo-<hash>`, or `cargo-ws-<dirhash>-<hash>` for nested Cargo workspaces up to depth 3) and package lockfile (`node-<hash>`, at repo root or 1-level subdirectories such as `<package>/node_modules`) under `<git-common-dir>/persona-worktree-cache` with `flock` locking on Unix (`server/internal/node/taskworkspace/local/worktree_target_cache_unix.go`) and `LockFileEx`/`GetFileInformationByHandle`/`GetDiskFreeSpaceEx` on Windows (`server/internal/node/taskworkspace/local/worktree_target_cache_windows.go`, `server/internal/node/taskworkspace/local/worktree_target_cache_other.go`). Marks the cache root and seeded `node_modules/` with `com.apple.metadata:com_apple_backup_excludeItem` on macOS (`server/internal/node/taskworkspace/local/worktree_cache_darwin.go`, `server/internal/node/taskworkspace/local/worktree_cache_nondarwin.go`) so Time Machine skips redundant backup copies. Retains at most `maxWarmTargetCaches = 1` entry per workspace bucket per repository, enforces a 7-day LRU TTL (`targetCacheMaxAge`, refreshed via `meta.json` mtime on cache hits), counts only unique-inode physical blocks (`nlink == 1`) under a global cap of `min(4 GiB, 5% of free disk)` (`targetCacheDefaultBudget`, dropping to `0` budget and skipping harvests/ext4 live copies below `10 GiB` free disk), runs a startup, post-harvest, and 6-hour sweep loop, immediately purges registered caches when toggled off, and cleans redundant caches when the last linked worktree closes. Seeds new checkouts right after `.worktreeclone` (`server/internal/node/taskworkspace/local/worktree_include.go`), so an explicit `.worktreeclone` entry still takes precedence.
+- **CoW tracked checkout (`server/internal/node/taskworkspace/local/worktree_cow_checkout.go`)**: when `worktree_build_cache` is enabled on copy-on-write filesystems (APFS `clonefileat`, Linux Btrfs/XFS reflink via direct `IoctlFileClone` for regular files and cached per-device unsupported results), `addWorktree` (`server/internal/node/taskworkspace/local/worktree_links.go`) runs `git worktree add --no-checkout`, clones clean tracked subtrees in O(1), materializes dirty, untracked (`--untracked-files=normal`), ignored, or branch-diffed paths via `git checkout-index -f -z --stdin` (skipped when zero paths differ), and verifies the populated destination is pristine via `git status` before finishing (falling back to plain `git worktree add` on unsupported filesystems, submodules, smudge filters, or concurrent root modifications).
+- **Cargo `target/` (`server/internal/node/taskworkspace/local/worktree_target_cache.go`)**:
+  - `cow-full`: on copy-on-write filesystems, clones `target/` (at repo root or nested workspaces up to depth 3), strips `<profile>/incremental/` directories and lock files via `removeCloneLocks`, relocates `SourceTargetRoots` -> destination `target/` inside `*.d`, `root-output`, `output`, and per-unit `run/stdout` while preserving mtimes, and updates mtimes on files changed between the cached base commit and `HEAD` (`git diff --name-only`).
+  - `ext4-3p-ro`: on non-CoW same-device volumes (Linux ext4 and Windows NTFS), parses `[package]`/`[workspace.members]` in `Cargo.toml`, `*.d` dependency files (handling Windows drive colons, `\\?\` verbatim/8.3 paths via `longPath`, case-insensitive path matching, and `# env-dep:OUT_DIR` paths inside `targetRoots` so third-party `build.rs` crates stay shareable), and Cargo `.fingerprint/*.json` dependency graphs to exclude workspace crates and any workspace-tainted crates transitively across both classic (`deps/`, `.fingerprint/`, `build/<pkg>-<hash>/`, including `.exe`/`.lib`/`.exp`/`.dll.lib`/`.dll.exp` MSVC/GNU artifacts) and per-unit (`build/<crate>/<hash>/{out,fingerprint,run}`) layouts; keeps artifact directories `0755` writable, writes one private 3p copy into the cache on live bootstrap so source `main` permissions are never altered (`mode &^ 0222` on Unix; writable-unlinkable via `freezeSharedCacheFiles = false` on Windows NTFS so `FILE_ATTRIBUTE_READONLY` never breaks `git worktree remove`, `cargo`, or `npm`), hardlinks cached 3p files across `wt1..wtN` on the same device with copy fallback (e.g. NTFS 1023 hardlink limit or non-NTFS filesystems), and copies writable `*.d`, `root-output`, `output`, `invoked.timestamp`, and `fingerprint`/`run` metadata with case-insensitive / `\\?\` `target/` relocation and preserved mtimes.
+- **Node `node_modules/` (`server/internal/node/taskworkspace/local/worktree_node_cache.go`)**:
+  - `cow-full`: clones `node_modules` via `cloneEntry`, strips mutable tool caches (`.vite`, `.vite-temp`, `.cache`, `.tmp`, `.turbo`, `.parcel-cache`, `.next`, `.eslintcache`), and strips lock files.
+  - `ext4-3p-ro`: creates one private cache snapshot (`mode &^ 0222`, preserving `+x` on Unix; writable-unlinkable on Windows NTFS) from live checkouts without changing `main` permissions, keeps top-level `.package-lock.json` writable and unshared, recreates safe internal relative symlinks (such as `.bin/*`, falling back to regular-file links or copies on Windows when symlink privileges are absent) while dropping escaping symlinks, skips mutable tool caches, and hardlinks immutable package files from the cache into `wt1..wtN`.
+- **Harvest, closed-task reclaim & lossless rollback**: when worktrees are deleted or reclaimed (`server/internal/node/taskworkspace/local/agentworktree.go`, `server/internal/node/hostherdr_workspace_delete.go`, `server/internal/node/worktree_composer_delete.go`, `server/internal/node/taskworkspace/local/task_workspace_reclaim.go`), warm caches are harvested before removal when `worktree_build_cache` is on and `.persona-worktree-cache`-marked directories (including nested Cargo workspace targets up to depth 3) do not block closed-worktree reclaim (`server/internal/node/taskworkspace/local/managedworkspace/reclaim.go`). Turning the Labs switch off purges shared repository caches and leaves existing checkouts functional with clean rollback removal (`prepareForcedTreeDelete` in `removeTreeForced` deletes directly and on permission error chmods only directories on Unix without modifying shared read-only regular-file inodes, and clears read-only attributes on Windows).
+- **Tests**: `server/internal/assistant/worktree_build_cache_test.go`, `server/internal/node/taskworkspace/local/worktree_target_cache_test.go`, `server/internal/node/taskworkspace/local/worktree_target_cache_windows_test.go`, `server/internal/node/taskworkspace/local/worktree_node_cache_test.go`, `server/internal/node/taskworkspace/local/worktree_cow_checkout_test.go`, `server/internal/node/taskworkspace/local/worktree_cache_gc_test.go`, and `server/internal/node/taskworkspace/local/managedworkspace/reclaim_test.go`.
 
 ### Local files in a new worktree (#20492)
 
@@ -940,7 +1007,7 @@ config/secrets.json
   git or Orca), section 23's New worktree… (herdr, Orca, the git fallback, automatic names, checkout-only task
   worktrees), Paseo's (`workspace.create`), a reviewer's copy (`worktree.snapshot`, after its copied change) and a task
   workspace made from a local checkout (`task.workspace.prepare`). The node copies once the checkout exists and before
-  it answers, so the Agent starts with the files (`node/worktree_include.go`).
+  it answers, so the Agent starts with the files (`node/taskworkspace/local/worktree_include.go`).
 - **What**: files that match a pattern, are untracked and ignored in the main checkout, and are ignored in the new
   checkout too (its branch's `.gitignore` may differ), so a copy never shows as a change and is never committed there.
   Git's own matcher decides (`git ls-files --others --ignored --exclude-from`, `git check-ignore`), negations included;
@@ -1132,19 +1199,19 @@ Searched control frames (`terminal.frame`: seq/full/width/height/encoding/bytes 
 `pane get` / `pane process-info` / `pane layout`, `herdr api schema` / `snapshot`, `pane read --raw` (empty), `terminal attach` (needs tty; without, prints `?…l` resets then exits). No mouse mode.
 Binary contains internal `mouse_tracking_enabled`, not exposed; web can't automatically switch local selection/program input.
 
-### Selection versus program (program by default, Shift local)
+### Selection versus program (local by default, Shift program)
 
-Like Moshi (full herdr client sends mouse to herdr first, which decides whether program accepts):
+Because herdr does not yet expose `mouse_tracking_enabled`, plain shells (bash/zsh) drop forwarded mouse events silently. The web therefore defaults to local selection so direct drag-to-copy and right-click work out of the box (#27676):
 
 | Setting (Terminal Settings › Mouse, `persona.terminal.mouse`) | Without Shift | With Shift |
 | --- | --- | --- |
-| Send to program (default, no key stored) | Send press/drag/release, left/middle/right, Ctrl/Alt modifiers; no page selection/context menu | xterm local drag selection, right-click Persona menu |
-| Select locally | Previous behavior: drag selects, right-click menu, non-drag click still `terminal_input.click` | Send to program (Shift routes, no longer sent as modifier) |
+| Select locally (default, no key stored) | xterm local drag selection, right-click Persona menu, non-drag click still `terminal_input.click` | Send press/drag/release, left/middle/right, Ctrl/Alt modifiers to program (Shift routes, no longer sent as modifier) |
+| Send to program | Send press/drag/release, left/middle/right, Ctrl/Alt modifiers; no page selection/context menu | xterm local drag selection, right-click Persona menu |
 
 - ⌘ (meta) and touch always stay local: ⌘-click links opens as before; touch scrolls/long-press selects, tap `click`.
-- Send only while driving, nothing in View Only; after Shift selection, the next program mouse-down clears selection first.
-- Caveat: **default direct shell dragging doesn't select text** (program mouse mode off); hold Shift or choose Select locally. Trade-off without mode information;
-  if herdr exposes it later, only forward when program mouse mode is enabled.
+- Send only while driving, nothing in View Only; after a local selection, the next program mouse-down clears selection first.
+- Trade-off without mode information: in a TUI that wants mouse input (such as vim or tmux), hold Shift or switch Terminal Settings › Mouse to **Send to program**;
+  if herdr exposes `mouse_tracking_enabled` later, forward automatically when program mouse mode is enabled.
 - Drag: one `drag` per new cell (`CellThrottle`), tracked outside terminal and clamped to nearest edge; always send `up`, including on window blur.
 - Hover (`move`) **not implemented**: without knowing `?1003`, every mouse move would waste link messages; add once mode is known if needed.
 - Double/triple clicks: no special handling; live `down`/`up` retains timing and program counts it.
@@ -1253,16 +1320,16 @@ Shared `views/session/terminal/transfer.ts` (`FileTransfer`, also used by Single
 User screenshot: Claude table rows containing Chinese/fullwidth punctuation shift right border by 1–2 cells, adjacent fish pane's left border becomes jagged `||`. Moshi web lacks the issue, so its implementation was checked:
 
 - Moshi registers no Unicode-width addon (xterm default Unicode 6), no CJK font handling. Uses WebGL cell-grid rendering, bundled JetBrainsMono Nerd Font Mono, waiting on `document.fonts.load` before opening.
-- Persona Full view uses DOM renderer (Single pane WebGL optional in Settings › Labs, off by default), font stack `"JetBrains Mono", "SF Mono", ui-monospace, …`; fonts and CJK fallback (`cjk.ts`, `size-adjust` to exactly two cells) already existed, with `terminalFontReady` before opening.
+- At the time of the alignment investigation, Persona used DOM by default. Its font stack was `"JetBrains Mono", "SF Mono", ui-monospace, …`; fonts and CJK fallback (`cjk.ts`, `size-adjust` to exactly two cells) already existed, with `terminalFontReady` before opening.
 
-So rather than copy "switch to WebGL", measurements were taken in a temporary session first.
+The investigation measured both renderers in a temporary session.
 
 ### Cause
 
 - herdr positions the cursor before each wide glyph, so xterm's width decisions never shift buffer columns; they leave dirty cells instead.
 - In the DOM renderer, the browser's `text-spacing-trim: normal` (Chrome 123+ default) compresses fullwidth punctuation, and xterm's letter-spacing correction then draws `「` `」` `）` `，` about three cells wide, so borders after them drift.
 - xterm's default Unicode 6 width table disagrees with herdr on emoji (herdr draws them two cells wide and skips the second); Unicode 15 with grapheme clusters leaves only characters added after Unicode 15.
-- Font fallback is ruled out (`cjk.ts` already sizes CJK glyphs to exactly two cells). WebGL draws the borders straight but changes the default look, so it stays off.
+- Font fallback did not explain the drift. The CJK fallback in `cjk.ts` already sized its glyphs to two cells. WebGL drew the borders straight.
 
 The measurements (a temporary herdr session, headless Chrome) are in `docs/archive/integrations/terminal-records.md`.
 
@@ -1271,6 +1338,25 @@ The measurements (a temporary herdr session, headless Chrome) are in `docs/archi
 - `terminal.css`: `.xterm { text-spacing-trim: space-all; text-autospace: no-autospace }`. First fixes the measured cause; second (automatic CJK/Latin spacing) already defaults to `no-autospace` in Chrome 156, with no observed impact, but set explicitly because it also changes widths and browser-version defaults vary. **Not verified on a browser exhibiting that second issue**. Shared by Full view/Single pane, so both benefit. Safari `text-spacing-trim` support wasn't tested on a real Mac.
 - `widths.ts` (`matchHerdrWidths`, exported by `xterm.ts`): both xterms load `@xterm/addon-unicode-graphemes` (pinned 0.4.0, MIT, 34 KB mjs, dynamically loaded with xterm, not main bundle), activating `15-graphemes`.
 - Font stack, line height, `document.fonts.load`, `cjk.ts` unchanged: measurements ruled them out; no new bundled font/CJK fallback needed (Moshi bundles JetBrainsMono Nerd Font; Persona `--font-mono` falls back to system monospace if missing, cell width measured by xterm, border columns independent of font).
+
+### Renderer selection and recovery
+
+WebGL2 draws Single pane and Full view. The Labs choice of the DOM renderer graduated in #36568: a saved
+`persona.terminal.webgl` is no longer read, and a terminal falls back to the DOM renderer only when WebGL cannot start
+or recover. See [the Labs lifecycle](../web/web.md#labs).
+
+The shared WebGL manager loads the xterm addon on demand and keeps up to eight active contexts per page.
+A kept surface gives up its context when it is hidden or inert. A visible terminal that needs a slot can evict the
+least recently used renderer. Switching back or interacting with a visible evicted terminal lets it request a context
+again. Closing a surface or giving up a slot disposes the addon and releases its context through `WEBGL_lose_context`
+when the browser exposes that extension.
+Full view pauses WebGL when the shared machine terminal changes containers. It fits and redraws the existing xterm
+in the new container before attaching a fresh WebGL renderer.
+
+If the browser loses the context, the DOM renderer redraws the same buffer immediately, and the terminal tries
+WebGL again after 100 ms and, if needed, after 200 ms. If WebGL2 is unavailable or the retries fail, that terminal
+continues to use the DOM renderer. The saved preference still applies to other terminals. Both renderers use the
+same buffer, Unicode widths, input handlers, search and selection.
 
 ### Unresolved / caveats
 
@@ -1281,6 +1367,9 @@ The measurements (a temporary herdr session, headless Chrome) are in `docs/archi
 ### Tests
 
 - `cd web && npm test`: new `widths.test.ts` (default 😀 ✅ width 1; with addon, emoji/ZWJ family/flags/`❤️` width 2; ideographs/fullwidth punctuation 2; Latin/borders/`⌘ ✓ ★ →` 1).
+- After building the web app, run `npx playwright test --project=webgl` from `web/`. The mock-hub suite uses real
+  Chromium WebGL2 contexts to check release, recovery, both terminal modes, atlas paging and sharing, and grid
+  alignment at DPR 1, 1.25 and 2. It also exercises links, search and selection.
 - `scripts/test/web_herdr_full_cjk_e2e.py` (fake hub acting as client, positions each wide glyph like real herdr): four `│` borders per row within 0.25 cells of ASCII row (after fix max 0.08, without CSS max 4.77); second emoji cell has no previous-frame residue (without width table, `Z` remains); light/dark each once.
 - `scripts/test/web_herdr_full_live.py` / `web_herdr_full_conflicts_live.py` use same approach with real temporary herdr session; the archived measurements (`docs/archive/integrations/terminal-records.md`) used it.
 
@@ -1416,7 +1505,7 @@ keeps the output apart from it, in two forms (measured on Orca 1.4.277 against a
 | `terminal.read {terminal, limit}` (no screen, no cursor) | The output tail: the newest lines, escapes stripped, rows a program redrew in place as they ended (a spinner shows once, its last state), the line being written last. For a program on the alternate screen Orca answers with the screen (`source: "screen"`) | 2000 lines and 256 KiB; one read sends at most 32 KiB, the newest (`limited`) |
 | `terminal.read {terminal, cursor, limit}` | The log: every completed line from the cursor on, also each redraw of a program's live rows (an agent's spinner and input box, again and again). `oldestCursor` / `latestCursor` say what is kept | 2000 lines and 256 KiB |
 
-So the tail is the scrollback (`host.Scrollbacker`, `node/hostorca_scrollback.go`). When one read sends less than Orca
+So the tail is the scrollback (`host.Scrollbacker`, `node/agentexec/termhost/orcahost/scrollback.go`). When one read sends less than Orca
 keeps, the log reaches further back only where it agrees with the tail line for line (plain output: a build, a shell);
 a log of redraws is never shown. The node puts the screen below that output (`aboveScreen` in `node/panescreen.go`: the
 output is cut where the screen's rows start, passing over blank lines the screen read leaves out) and pages it as it
@@ -1576,3 +1665,35 @@ terminal counts as given back.
   request at a time, a refusal, Watch, a pane address; the fit asked only on touch with `terminal_fit`, read at the size
   given, Watch / Control, `pagehide` / `pageshow`, a new connection, taken back, Orca's phone app, an unanswered fit),
   and the browser check `web/e2e/orca-terminal-typing.mjs` (390 and 1440 wide, light and dark).
+
+## 33. Same-machine terminal output (Phase 2A, Step 1)
+
+This Core protocol serves terminal viewers running on the computer that hosts the pane. The Hub enables
+`terminal_local_output` and `terminal_replay` by default. For emergency rollback, start the Hub with
+`PERSONA_TERMINAL_LOCAL_OUTPUT=0` or `PERSONA_TERMINAL_LOCAL_OUTPUT=false` (case-insensitive) to disable both.
+The Desktop/Web **Settings → Labs → Faster local terminal output** toggle remains off by default.
+The Node and Hub keep the existing WebSocket path for viewers. A Manager has to advertise support and a Node must
+acknowledge the optional `output_watch_id` on `terminal.watch` with `local_output: true`. Mixed-version connections
+keep the normal stream when either announcement is missing. A fitted terminal has no local frame stream.
+
+1. Keep the normal `terminal_subscribe` on the Hub WebSocket. Get the local Node's machine ID from `ping`.
+2. After terminal streaming starts, open `terminal.output.open` on the owner-only Node socket with a fresh nonce. After `pending: true`, send
+   `terminal_output_auth` on the same WebSocket with the subscribed IDs, the local machine ID and the nonce.
+3. The Hub checks full permission, exact subscription, machine aliases, the current relay and Node generation.
+   It sends the one-time proof through `devices.terminal_output` and `terminal.output.grant`. The socket returns
+   the proof and canonical machine ID. Compare the machine ID and the Hub's commitment before using local frames.
+4. The Hub renews the socket every 5 seconds through `terminal.output.lease`. The Node expires it after 15 seconds
+   without renewal. Unsubscribe, loss of permission, a replaced watch, disconnection or hot upgrade actively
+   closes the stream. Reconnecting uses a fresh nonce and the ordinary Hub subscription.
+
+Observe and control use the same Node frame publisher. The frame gate coalesces host output and the Node assigns
+the epoch and sequence and scrubs the frame before sharing it. Local output has the same grid and VT bytes as the
+Hub's relay for the same frame. Each local viewer can have up to 64 frames or 1 MiB outstanding, whichever fills
+first. An individual encoded frame is limited to 256 KiB for the local socket. A blocked viewer or oversized
+frame closes the local stream and the Hub keeps receiving frames.
+
+Use the Hub's `terminal_replay` on the active subscription to get an ordered suffix (`caught_up`) or a full frame
+and its deltas (`full_rebuild`). Both include the end sequence of that snapshot. `watch_gone` means the caller
+should use ordinary subscription recovery. The Hub remains responsible for input, resize, takeover and watch
+recovery. See [the terminal wire protocol](../protocol/protocol.md#local-terminal-output) for the full message
+shapes.

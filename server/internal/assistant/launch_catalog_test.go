@@ -67,6 +67,11 @@ func launchCatalogFixture(t *testing.T) (*Service, *a2aTestHub, a2aCaller) {
 	return s, h, parent
 }
 
+type machinesLaunchCatalogResult struct {
+	Detail    string                               `json:"detail"`
+	Computers []assistantwire.LaunchCatalogMachine `json:"computers"`
+}
+
 func TestLaunchCatalogSingleProjectionAcrossFourOutlets(t *testing.T) {
 	s, h, parent := launchCatalogFixture(t)
 	ctx := t.Context()
@@ -197,7 +202,7 @@ func TestLaunchCatalogSingleProjectionAcrossFourOutlets(t *testing.T) {
 	}
 
 	// Space context stays bounded (<= 600 chars) and never carries the catalog.
-	spaceCtx := s.spaceContext(ctx, "qa-plain")
+	spaceCtx := s.spaceContext(ctx, "qa-plain", "")
 	if len([]rune(spaceCtx)) > spaceContextMax || strings.Contains(spaceCtx, "gw-synth") || strings.Contains(spaceCtx, "claude-synth") {
 		t.Fatalf("space context leaked catalog or exceeded budget: %q", spaceCtx)
 	}

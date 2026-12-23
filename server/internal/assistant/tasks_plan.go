@@ -13,25 +13,44 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/agentprompt"
-	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/agentwait"
+	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
+	"github.com/nwverse/persona/server/internal/assistant/dispatchcap"
+	"github.com/nwverse/persona/server/internal/assistant/dispatchguard"
+	"github.com/nwverse/persona/server/internal/assistant/dispatchmatch"
 	"github.com/nwverse/persona/server/internal/assistant/launch/launchadapt"
+	"github.com/nwverse/persona/server/internal/assistant/managedworkspace"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	placementrank "github.com/nwverse/persona/server/internal/assistant/placement"
 	"github.com/nwverse/persona/server/internal/assistant/privacy"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/sharedelegation"
+	"github.com/nwverse/persona/server/internal/assistant/stallpolicy"
+	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
+	"github.com/nwverse/persona/server/internal/assistant/task/planproposal"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	"github.com/nwverse/persona/server/internal/assistant/tododir"
+	"github.com/nwverse/persona/server/internal/assistant/toolscope"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/deeplink"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+// queuedPlanReceipt describes a task whose start was not initiated. Exact blocker IDs are resolved to titles from the
+// current to-do book; an unknown/deleted ID stays visible instead of being dropped.
+func (s *Service) queuedPlanReceipt(t PlanTask) string {
+	reason, labels := s.queuedPlanDetails(t)
+	return dispatchguard.QueuedReceipt(t.Title, reason, labels)
+}
 
 // ---- the assistant's task_plan tool ----
 
 // planTaskIn is a task as task_plan's arguments have it. Its todo_id is the todo to run on (PlanTask.ReuseTodo); the
 // plan's own todo_id, the todo a started task became, is the hub's to set, and the shallower field wins in JSON.
 type planTaskIn struct {
+	ReadScopes json.RawMessage `json:"read_scopes"`
 	PlanTask
 	taskContractInput
 	TodoID        string   `json:"todo_id"`
@@ -43,6 +62,32 @@ type planTaskIn struct {
 // toolTaskPlanFrom is task_plan from the conversation sessionID running on machine (where its attachments are).
 func (s *Service) toolTaskPlanFrom(ctx context.Context, machine, sessionID string, args json.RawMessage) (string, error) {
 	return s.taskPlanFrom(ctx, machine, sessionID, args, nil)
+}
+
+// rolePolicyLookup caches one plan's role lookup, so several tasks naming the same role read the catalog once.
+type rolePolicyLookup struct {
+	name  string
+	tier  models.ModelTier
+	found bool
+}
+
+// enforceReadonlyRole applies a read-only collaboration role's contract while the plan is made: a task that names a
+// write capability or permission mode is refused before a card exists, and one that names neither is locked to the
+// read-only capability. The same contract is enforced again at the start (models.resolveLaunch), so a catalog change
+// between the card and Start cannot widen it. A catalog read failure here is not made a plan failure: the start's
+// resolution reports it.
+func (s *Service) enforceReadonlyRole(ctx context.Context, t *PlanTask, cache map[string]rolePolicyLookup) error {
+	return permconfirm.EnforceReadonlyRole(&t.Tier, s.collaborationRolesEnabled(ctx), &t.Readonly, &t.Capability, &t.Permission, &t.CallerPermission,
+		func(tier string) (string, models.ModelTier, bool, error) {
+			if l, ok := cache[tier]; ok {
+				return l.name, l.tier, l.found, nil
+			}
+			n, rt, f, err := s.models().RolePolicy(ctx, tier)
+			if err == nil {
+				cache[tier] = rolePolicyLookup{name: n, tier: rt, found: f}
+			}
+			return n, rt, f, err
+		})
 }
 
 // taskPlanFrom is task_plan from sessionID: a conversation (scope nil), or the agent of the task leader's task in scope,
@@ -59,11 +104,12 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 			s.noteRoundOverlap(ctx, machine, sessionID, returnErr)
 		}
 	}()
-	wait, err := agentWaitDuration(args)
+	wait, err := agentwait.WaitDuration(args)
 	if err != nil {
 		return "", err
 	}
 	var a struct{ Tasks []PlanTask }
+	var previewParents bool
 	var contracts []taskContract
 	lead := "" // optional initial leader assignment; omission keeps the planning lead or main
 	if scope != nil {
@@ -74,17 +120,19 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		a.Tasks = tasks
 	} else {
 		var in struct {
-			Tasks      []planTaskIn `json:"tasks"`
-			Supervisor string       `json:"supervisor"`
+			ReadScopes     json.RawMessage `json:"read_scopes"`
+			Tasks          []planTaskIn    `json:"tasks"`
+			Supervisor     string          `json:"supervisor"`
+			PreviewParents bool            `json:"preview_parents"`
 		}
-		if err := json.Unmarshal(args, &in); err != nil {
-			return "", fmt.Errorf("tasks: %v", err)
+		if err := taskapp.DecodePlanTasks(args, &in); err != nil {
+			return "", err
 		}
+		previewParents = in.PreviewParents
 		var err error
 		if lead, err = s.planSupervisor(ctx, sessionID, in.Supervisor); err != nil {
 			return "", err
 		}
-		todosV2 := s.settings(ctx).todosV2On()
 		for i, t := range in.Tasks {
 			contract, err := t.validatedContract()
 			if err != nil {
@@ -94,8 +142,9 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 			t.PlanTask.ReuseTodo = strings.TrimSpace(t.TodoID)
 			t.PlanTask.Parent = "" // the hub's, set only for a task leader's workers
 			t.PlanTask.Supervisor = lead
+			t.PlanTask.readSelector = toolscope.Select(in.ReadScopes, t.ReadScopes)
 			t.PlanTask.WriteScope = nil
-			if todosV2 && (len(t.WritePrefixes) > 0 || len(t.ChangedFiles) > 0) {
+			if len(t.WritePrefixes) > 0 || len(t.ChangedFiles) > 0 {
 				t.PlanTask.WriteScope = &planWriteScope{WritePrefixes: t.WritePrefixes, ChangedFiles: t.ChangedFiles, ForceParallel: t.ForceParallel}
 			}
 			a.Tasks = append(a.Tasks, t.PlanTask)
@@ -114,6 +163,21 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 	}
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return "", fmt.Errorf("todos are unavailable: %v", err)
+	}
+	caller := sessionID
+	if scope != nil {
+		caller = scope.agent.SessionID
+	}
+	for i := range a.Tasks {
+		task := &a.Tasks[i]
+		task.DelegatedReadScopes, err = readAccess(s).Grant(ctx, s.canonical(machine), caller, scope == nil, task.readSelector)
+		task.readSelector = nil
+		if err != nil {
+			return "", fmt.Errorf("task %d: %w", i+1, err)
+		}
+	}
+	if previewParents {
+		return s.previewPlanParents(ctx, machine, sessionID, a.Tasks)
 	}
 	modelLed := s.modelLedOrchestration(ctx)
 	// Inspect the original fields before goal clipping or any workspace/brief side effects.
@@ -136,11 +200,17 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 	}
 	reused := map[string]bool{}
 	modes := map[string]string{} // each computer's Claude Code default mode, read once for this plan
+	rolePolicies := map[string]rolePolicyLookup{}
+	dispatchSession := sessionID
+	if scope != nil && scope.task.Origin != "" {
+		dispatchSession = scope.task.Origin
+	}
 	quotaPreviews := make([]string, len(a.Tasks))
+	requestedTerminalCleanup := false
 	for i := range a.Tasks {
 		t := &a.Tasks[i]
 		t.WaitInputID = ""
-		t.BackendStartDigest = ""
+		t.BackendStartDigest, t.Origin, t.ProposalDigest = "", "", ""
 		t.WorkspaceError = nil
 		requestedPermission := strings.TrimSpace(t.Permission)
 		asked := requestedPermission // the caller's own, before read-only replaces it
@@ -149,19 +219,31 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		}
 		callerPermission := asked
 		t.CallerPermission = &callerPermission
+		if err := s.enforceReadonlyRole(ctx, t, rolePolicies); err != nil {
+			if prior, ok := s.todoNow(cmp.Or(strings.TrimSpace(t.Continues), strings.TrimSpace(t.ReuseTodo))); ok {
+				s.observeReadonlyGuard(prior, sessionID)
+			}
+			return "", fmt.Errorf("task %d: %w", i+1, err)
+		}
 		t.Continues, t.ContinuesWhy = strings.TrimSpace(t.Continues), clip(oneLine(t.ContinuesWhy), 300)
 		t.LauncherDefaultModel = false // the hub's: a tool call cannot import another start's native-default choice
 		t.StartPermission = ""
+		t.PermissionSource, t.ExecutionDecisionID = "", ""
+		t.PermissionConfirmation, t.PermissionDeferred, t.NativePermission = nil, false, ""
 		t.RetryFromAgent, t.RetryFromAllowAll = "", false // a new plan cannot import another retry's provenance
 		t.normalizeReadonlyPermission(readonlyModeOf(s.settings(ctx)))
-		t.TodoID, t.StartOpID, t.Error, t.ErrorCode, t.ErrorArgs, t.RetryWith, t.Prerequisites = "", "", "", "", nil, nil, nil
+		if _, err := s.previewRolePlan(ctx, *t); err != nil {
+			return "", fmt.Errorf("task %d: %w", i+1, err)
+		}
+		t.TodoID, t.TodoWriteSeq, t.StartOpID, t.Error, t.ErrorCode, t.ErrorArgs, t.RetryWith, t.Prerequisites = "", 0, "", "", "", nil, nil, nil
 		t.CoveredBy, t.Skipped = nil, false
 		t.HandoffID, t.HandoffOperationID, t.handoffLauncherSwitch = "", "", false
 		t.WorkspaceResolved, t.ReservedTodoID, t.WorkspaceInferred = nil, "", false
-		t.OwnerStarted = false // the hub's: only the owner's Start on the card sets it (startPlan)
-		t.MemoryTopic = nil    // the hub's: the plan's own confirmation decision sets it (below)
+		t.OwnerStarted, t.OwnerRequestedVerified, t.OwnerDelivery, t.LaunchClaimID, t.StandingHoldPlanID, t.StandingConfirmedScopes = false, false, false, "", "", nil // the hub's: only the owner's Start / verified turn sets them
+		t.MemoryTopic = nil                                                                                                                                            // the hub's: the plan's own confirmation decision sets it (below)
 		t.ConfirmOutbound = nil
 		t.RequestGate, t.Queue = "", nil
+		requestedTerminalCleanup = requestedTerminalCleanup || t.CloseTabOnAccept || t.TerminalCleanup != "" || t.TerminalTarget != (taskTerminalTarget{}) || t.TerminalAuthorized
 		t.CloseTabOnAccept, t.TerminalTarget, t.TerminalCleanup = false, taskTerminalTarget{}, ""
 		t.TerminalAuthorized = false
 		// The hub's too: the scheduled round this plan comes from is the hub's to tell (scheduledRoundOf, #8045).
@@ -172,7 +254,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		t.Dispatch = nil // the hub's: written by the start that resolves the tier
 		t.Resolved = nil // the hub's: written by launch.Resolve
 		t.Title, t.Prompt, t.Cwd = strings.TrimSpace(t.Title), strings.TrimSpace(t.Prompt), strings.TrimSpace(t.Cwd)
-		t.Machine = strings.TrimSpace(t.Machine)
+		t.Machine = placementrank.NormalizeAutoMachine(t.Machine)
 		if err := validatePlacementForceReason(t); err != nil {
 			return "", fmt.Errorf("task %d: %w", i+1, err)
 		}
@@ -211,6 +293,12 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		if err := s.normalizePlacementConstraints(ctx, t); err != nil {
 			return "", fmt.Errorf("task %d: %w", i+1, err)
 		}
+		if err := t.normalizeMachinePolicy(); err != nil {
+			return "", fmt.Errorf("task %d: %w", i+1, err)
+		}
+		if err := s.normalizeDispatchWorkspace(ctx, machine, dispatchSession, t); err != nil {
+			return "", fmt.Errorf("task %d: %w", i+1, err)
+		}
 		if t.Host = strings.TrimSpace(t.Host); models.CheckStartHostName(t.Host) != nil {
 			return "", fmt.Errorf("task %d: %w", i+1, models.CheckStartHostName(t.Host))
 		}
@@ -223,24 +311,20 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		}
 		t.Audience = aud
 		t.DirectionID = strings.TrimSpace(t.DirectionID)
-		if s.settings(ctx).todosV2On() {
-			if len(t.BlockedByPR) > 0 {
-				normPRs, err := parseBlockedByPRURLs(t.BlockedByPR)
-				if err != nil {
-					return "", fmt.Errorf("task %d: %w", i+1, err)
-				}
-				t.BlockedByPR = normPRs
+		if err := s.checkTodoDirectionLabel(ctx, t.DirectionID); err != nil {
+			return "", fmt.Errorf("task %d: %w", i+1, err)
+		}
+		if len(t.BlockedByPR) > 0 {
+			normPRs, err := parseBlockedByPRURLs(t.BlockedByPR)
+			if err != nil {
+				return "", fmt.Errorf("task %d: %w", i+1, err)
 			}
-		} else {
-			t.BlockedByPR = nil
+			t.BlockedByPR = normPRs
 		}
 		if modelLed && scope == nil && strings.TrimSpace(t.Role) == "" {
 			t.Role = "worker"
 		}
 		if err := t.checkRole(scope != nil); err != nil {
-			return "", fmt.Errorf("task %d: %w", i+1, err)
-		}
-		if err := t.normalizeMachinePolicy(); err != nil {
 			return "", fmt.Errorf("task %d: %w", i+1, err)
 		}
 		if t.Machine == "" && (t.backendWorkspace() || t.containerWorkspace()) {
@@ -250,26 +334,15 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 			return "", fmt.Errorf("task %d: expect_minutes must be zero or a positive number of minutes", i+1)
 		}
 		t.DoneWhen, t.ExpectMinutes = cleanDoneWhen(t.DoneWhen), min(t.ExpectMinutes, 24*60)
-		if t.Due, err = normalizePlanDue(t.Due, time.Now(), s.location(ctx)); err != nil {
+		if t.Due, err = stallpolicy.NormalizeDue(t.Due, time.Now(), s.location(ctx), readToolTime, dayLayout); err != nil {
 			return "", fmt.Errorf("task %d: %w", i+1, err)
 		}
 		t.DueSource = "" // the hub's (plan_due.go)
 		if t.Due != "" {
 			t.DueSource = dueExplicit
 		}
-		if t.Title == "" || t.Prompt == "" || t.Cwd == "" && !t.backendWorkspace() && !s.canInferContainerWorkspace(ctx, *t) && !t.scratchWorkspace() {
+		if t.Title == "" || t.Prompt == "" || t.Cwd == "" && !t.backendWorkspace() && !s.canInferContainerWorkspace(ctx, *t) && !t.scratchWorkspace() && !t.spaceWorkspace() {
 			return "", fmt.Errorf("task %d: title, prompt and cwd are required", i+1)
-		}
-		if t.scratchWorkspace() && t.Cwd != "" {
-			if identity.IsAssistantDir(t.Cwd) {
-				return "", fmt.Errorf("task %d: %w", i+1, i18n.Err("rpc-errors.agent_assistant_workspace"))
-			}
-			if t.Machine != "" {
-				if m, ok := s.machineByName(ctx, t.Machine); ok && assistantWorkspace(m, proto.ExpandHome(t.Cwd, m.Home)) {
-					return "", fmt.Errorf("task %d: %w", i+1, i18n.Err("rpc-errors.agent_assistant_workspace"))
-				}
-			}
-			return "", fmt.Errorf("task %d: workspace %q cannot be combined with cwd; omit cwd to use a managed scratch directory", i+1, workspaceScratch)
 		}
 		t.Brief = nil // the hub's (planBriefs below), never the tool call's
 		t.Goal, t.OutOfBounds = clip(oneLine(t.Goal), 300), cleanDoneWhen(t.OutOfBounds)
@@ -287,6 +360,9 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		if scope == nil {
 			if err := s.takeOver(ctx, sessionID, t, true); err != nil {
 				return "", fmt.Errorf("task %d: %w", i+1, err)
+			}
+			if t.ExecutionDecisionID != "" {
+				asked = t.Permission
 			}
 		}
 		t.InboxOptOut = false
@@ -307,6 +383,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 				return "", fmt.Errorf("task %d: %w", i+1, err)
 			}
 			t.Attachments, t.Mentioned, t.AttachFrom = atts, s.mentionedAttachments(ctx, machine, sessionID, t.Prompt+"\n\n"+t.Context, atts), ""
+			t.Project = s.inheritedProject(ctx, sessionID, t.Project) // #31854
 			if t.Project, err = s.todoProject(ctx, t.Project); err != nil {
 				return "", fmt.Errorf("task %d: %w", i+1, err)
 			}
@@ -328,17 +405,12 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 				Capability: t.Capability, LegacyPermissionMode: t.Permission,
 				ReadonlyWork: t.Readonly, Todo: t.TodoID,
 			}
-			if err := s.models().PreflightUnplacedTask(ctx, draftIn, s.lang(ctx)); err != nil {
+			if err := s.models().PreflightTaskDraft(ctx, models.LaunchResolveReq{Draft: draftIn, Lang: s.lang(ctx), Space: s.taskDispatchSpace(ctx, t.Supervisor)}); err != nil {
 				return "", fmt.Errorf("task %d: %w", i+1, err)
-			}
-			if t.Tier != "" {
-				if _, err := s.models().PickTierCandidate(ctx, t.Tier, models.TierFacts{Launcher: t.Launcher, Model: t.Model, TaskDispatch: true}); err != nil {
-					return "", fmt.Errorf("task %d: %w", i+1, err)
-				}
 			}
 			if t.Continues != "" {
 				if prevTodo, ok := s.todoNow(t.Continues); ok {
-					if err := s.checkContinuationBlockers(ctx, prevTodo, t.Permission, t.Readonly, false); err != nil {
+					if err := s.checkContinuationBlockers(ctx, prevTodo, t.Machine, t.Permission, t.Readonly, false, t.ReadonlyOwnerApproved); err != nil {
 						return "", fmt.Errorf("task %d: %w", i+1, err)
 					}
 				}
@@ -361,11 +433,11 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		if strings.TrimSpace(t.Launcher) == "" {
 			t.defaulted = true
 		}
-		preview, targetPtr := *t, (*Device)(nil)
+		preview, targetPtr, keep := *t, (*Device)(nil), s.taskKeep(ctx, t)
 		if fitOK {
 			targetPtr = &fitMachine
 		}
-		resolved, pick, fit, _, err := s.resolvePlanTask(ctx, &preview, launchadapt.DraftFromTaskPlan, nil, targetPtr)
+		resolved, pick, fit, params, err := s.resolvePlanTask(ctx, &preview, launchadapt.DraftFromTaskPlan, keep, targetPtr)
 		if err != nil {
 			return "", fmt.Errorf("task %d: %w", i+1, err)
 		}
@@ -373,7 +445,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 			quotaPreviews[i] = pick.QuotaNote
 		}
 		preview.Launcher = cmp.Or(resolved.LegacyLauncher, resolved.Runtime)
-		if s.previewHealthPlacement(ctx, &preview) {
+		if preview.Machine != t.Machine || s.previewHealthPlacement(ctx, &preview) {
 			t.Placement = preview.Placement
 		}
 		t.Machine, t.Cwd, t.Why, t.Reroute = preview.Machine, preview.Cwd, preview.Why, preview.Reroute
@@ -384,7 +456,12 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 			return "", fmt.Errorf("task %d: %w", i+1, i18n.Err("rpc-errors.agent_assistant_workspace"))
 		}
 		if err := s.checkPlanDirectory(ctx, *t); err != nil {
-			return "", fmt.Errorf("task %d: %w", i+1, err)
+			// When a pool placed this task on a machine lacking the local directory, clone the linked repository if possible.
+			if t.Pool != "" && (t.Workspace == nil || t.Workspace.Mode == workspaceNone) && s.taskCanCloneOnMachine(ctx, *t, t.Machine) {
+				t.Workspace = &TaskWorkspace{Mode: workspaceNew}
+			} else {
+				return "", fmt.Errorf("task %d: %w", i+1, err)
+			}
 		}
 		takesModes, own := true, t.launchPick()
 		if t.Machine != string(resolved.Machine) {
@@ -392,11 +469,16 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 			if fitOK {
 				targetPtr = &fitMachine
 			}
-			if resolved, _, fit, _, err = s.resolvePlanTask(ctx, t, launchadapt.DraftFromTaskPlan, nil, targetPtr); err != nil {
+			if resolved, _, fit, params, err = s.resolvePlanTask(ctx, t, launchadapt.DraftFromTaskPlan, keep, targetPtr); err != nil {
 				return "", fmt.Errorf("task %d: %w", i+1, err)
 			}
 		} else {
 			t.Resolved = preview.Resolved
+		}
+		// The Antigravity companion runs nothing but agy: a task that names it for another kind of launcher is refused
+		// here, before any task is created, as agent_start refuses it, not when the task starts (#30253).
+		if err := models.CheckHostLauncher(params, fit); err != nil {
+			return "", fmt.Errorf("task %d: %w", i+1, err)
 		}
 		t.noteWhy(models.FormatLaunchNotices(resolved, s.lang(ctx)))
 		if resolved.SwappedLauncher() {
@@ -404,14 +486,14 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		}
 		resolvedLauncher, configuredMode := cmp.Or(resolved.LegacyLauncher, resolved.Runtime), resolved.ConfiguredLegacyMode()
 		// Evaluate continuation blockers and provider-switch handoff guards after healthyPlace and fitPlanTask have
-		// resolved the actual landing machine and launcher (#12980).
+		// resolved the actual landing machine, launcher and model (#12980, #26447).
 		if t.Continues != "" {
 			if prevTodo, ok := s.todoNow(t.Continues); ok {
 				targetAgent := ""
 				if fitOK {
 					targetAgent = fit.Agent
 				}
-				sw := s.continuationSwitchKind(ctx, prevTodo, t.Machine, resolvedLauncher, targetAgent)
+				sw := s.continuationSwitchKind(ctx, prevTodo, t.Machine, resolvedLauncher, targetAgent, resolved.EffectiveModel(), cmp.Or(resolved.Preset, t.Tier))
 				providerSwitch := sw.any()
 				if providerSwitch {
 					if pred, ok := s.todoPredecessor(ctx, prevTodo); ok {
@@ -426,24 +508,30 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 								requestedPermission == "" && srcPerm == "bypassPermissions" && fitOK && fit.AllowAll()
 						}
 						if inherit {
+							if grant, ok := s.continuationExecution(ctx, prevTodo, pred); !t.Readonly && ok {
+								srcPerm = cmp.Or(grant.ExecutionMode, proto.ModeDefault)
+							}
 							t.Permission = srcPerm
 							cp := t.Permission
 							t.CallerPermission = &cp
 							t.Resolved = nil
 						}
 					}
-					if t.Permission == "plan" {
+					if dispatchcap.ReadonlyIntent(t.Readonly, t.Permission, t.Capability) {
 						t.Readonly = true
 					}
 					if t.Permission != "" || t.Readonly {
 						t.preservePermission = true
 					}
 				}
-				if err := s.checkContinuationBlockers(ctx, prevTodo, t.Permission, t.Readonly, providerSwitch); err != nil {
+				if t.ReadonlyScopeChange && !providerSwitch {
+					t.ReadonlyOwnerApproved = s.freshReadonlyContinuation(ctx, machine, sessionID, prevTodo, t)
+				}
+				if err := s.checkContinuationBlockers(ctx, prevTodo, t.Machine, t.Permission, t.Readonly, providerSwitch, t.ReadonlyOwnerApproved); err != nil {
 					return "", fmt.Errorf("task %d: %w", i+1, err)
 				}
 				if t.Readonly && fitOK && t.Resolved == nil {
-					if _, _, _, _, err := s.resolvePlanTask(ctx, t, launchadapt.DraftFromTaskPlan, nil, &fitMachine); err != nil {
+					if _, _, _, _, err := s.resolvePlanTask(ctx, t, launchadapt.DraftFromTaskPlan, keep, &fitMachine); err != nil {
 						return "", fmt.Errorf("task %d: %w", i+1, err)
 					}
 				}
@@ -453,20 +541,14 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 				}
 			}
 		}
+		if mode := dispatchcap.TaskWorkspaceMode(t.Capability, resolved, t.CallerPermission, t.Readonly); mode != "" && !t.preservePermission {
+			t.Permission, t.preservePermission = mode, true
+		}
 		if fitOK {
-			if !t.preservePermission {
-				switch {
-				case t.Readonly:
-					if fit.AllowAll() {
-						t.Permission = "bypassPermissions"
-					}
-				case configuredMode != "" && fit.SupportsPermissionMode(configuredMode):
-					if t.Permission == "" {
-						t.Permission = configuredMode
-					}
-				case fit.AllowAllOver(t.Permission) && s.planCallerCapabilityCeiling(ctx, machine, sessionID) >= planCapFull:
-					t.Permission = "bypassPermissions"
-				}
+			if !t.preservePermission && !dispatchcap.ExplicitCallerPermission(t.CallerPermission) {
+				t.Permission = dispatchcap.TaskDefault(fit, t.Readonly, t.Permission, configuredMode, func() bool {
+					return s.planCallerCapabilityCeiling(ctx, machine, sessionID) >= dispatchcap.PlanCeilingRank("full")
+				})
 			}
 			// Check the caller's choices before saving a plan for a launcher with limited start options.
 			if takesModes = models.StartTakesModes(fit.Agent); !takesModes {
@@ -486,8 +568,20 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		if t.Permission == "" && takesModes {
 			t.Permission = s.taskPermission(ctx, t.Machine, modes)
 		}
+		if t.PermissionSource == "" && t.Permission != "" {
+			t.PermissionSource = permconfirm.TaskModeSource(resolved, fit, t.Permission, s.settings(ctx).DefaultPermissionMode)
+		}
 		if err := s.resolveTaskWorkspace(ctx, t); err != nil {
 			return "", fmt.Errorf("task %d: %w", i+1, err)
+		}
+		if fitOK && (t.Workspace == nil || t.Workspace.Mode == workspaceNone || t.Workspace.Mode == workspaceExisting) {
+			targetDir := t.Cwd
+			if t.WorkspaceResolved != nil && t.WorkspaceResolved.Path != "" {
+				targetDir = t.WorkspaceResolved.Path
+			}
+			if warn := managedworkspace.BaseDirDispatchWarning(s.settings(ctx).WorkspaceRules, fitMachine.Home, fitMachine.HomeReal, targetDir, t.Title); warn != "" {
+				policyWarnings = append(policyWarnings, warn)
+			}
 		}
 		s.resolveTaskRepo(ctx, t) // the kind planStartsAtOnce looks up
 	}
@@ -521,63 +615,50 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 			return "", fmt.Errorf("task %d: %w", i+1, err)
 		}
 	}
-	// A round the hub started for a scheduled task (schedule_grant.go, #8045): its plan names the schedule, so the card
-	// can offer to let it start these by itself, and that schedule's grant may start them now. Never for a plan whose
-	// words are confirmed before they leave (policy below), which always waits for Start.
-	if scope == nil && slices.ContainsFunc(a.Tasks, func(t PlanTask) bool { return t.UserRequested }) && s.schedule().InScheduledTurn(ctx, machine, sessionID) {
-		// A round the hub started has no message of the owner's: "the user asked for this" is only the model's word.
+	turnProv := schedule.TurnUnknown
+	if scope == nil {
+		turnProv = s.schedule().TurnProvenance(ctx, machine, sessionID)
+		ctx = schedule.WithTurnProvenance(ctx, machine, sessionID, turnProv)
+	}
+	hasWritable := slices.ContainsFunc(a.Tasks, func(t PlanTask) bool { return !t.Readonly && !s.pureReadOnlyRolePipeline(ctx, t) })
+	if scope == nil && slices.ContainsFunc(a.Tasks, func(t PlanTask) bool { return t.UserRequested }) {
+		// Separate owner-facing result delivery from dispatch authority before clearing unverified requests.
 		for i := range a.Tasks {
-			a.Tasks[i].UserRequested = false
+			if a.Tasks[i].UserRequested && (a.Tasks[i].Readonly || turnProv != schedule.TurnScheduled) {
+				a.Tasks[i].OwnerDelivery = true
+			}
+		}
+		switch {
+		case turnProv == schedule.TurnUnknown:
+			for i := range a.Tasks {
+				a.Tasks[i].UserRequested = false
+			}
+		case turnProv == schedule.TurnInteractive && s.verifiedOwnerRequestTurn(ctx, machine, sessionID):
+			for i := range a.Tasks {
+				a.Tasks[i].OwnerRequestedVerified = a.Tasks[i].UserRequested
+			}
+		default:
+			var currentReq *BriefRequest
+			var loadedCurrent bool
+			for i := range a.Tasks {
+				t := &a.Tasks[i]
+				verified := t.UserRequested && t.Brief != nil && s.handedWords(sessionID, t.Brief.Request)
+				if !verified && t.UserRequested && t.Continues != "" {
+					if !loadedCurrent {
+						origin := s.briefOrigin(ctx, machine, sessionID)
+						currentReq, loadedCurrent = origin.Request, true
+					}
+					verified = s.handedWords(sessionID, currentReq)
+				}
+				t.UserRequested, t.OwnerRequestedVerified = verified, verified
+			}
 		}
 	}
-	// A direction's lead that a hand-over of the owner's quoted words went into (#11699): the words may have reached the
-	// wrong lead, so until the owner writes there, "the user asked for this" is no Start for writable work it plans
-	// outside the kinds the owner already let this lead start (heldOutsideOwnKinds, #12953). Since decision rights a
-	// lead's own plan starts at once whatever it says (orchestrates below), and a scheduled round has dropped user_requested
-	// above: kept, it no longer holds a plan back.
-	if scope == nil && slices.ContainsFunc(a.Tasks, func(t PlanTask) bool { return t.UserRequested }) && s.handedOver(sessionID) {
-		s.heldOutsideOwnKinds(ctx, machine, sessionID, a.Tasks)
-	}
-	// Supervisors orchestrate on the owner's behalf when the dispatching conversation holds a supervision role
-	// (main, direction/space lead, background supervisor, or an active supervision role) and its capability ceiling
-	// covers every task in the plan (unified dispatch and supervision design, section 3.4 / G5). User-configured
-	// Start gates (mainPlansWait, owner_step, request gates, and sensitive-default tracks such as health) still wait.
 	orchestrates := scope == nil && s.planSupervisorOrchestrates(ctx, machine, sessionID, a.Tasks)
-	// A plan from a conversation hands its prompts to its own custody descendants (scene 3, privacy.Decide): tagging
-	// timeout uses only the source space's default categories, so a registered general space never falls back to
-	// waiting for Start; a track whose default categories confirm every hand-off (health) or an unknown track still
-	// waits for Start.
 	var policy TrackPolicy
 	var space string
 	if scope == nil {
-		var out strings.Builder
-		for _, t := range a.Tasks {
-			out.WriteString(t.Title + "\n")
-		}
-		for _, t := range a.Tasks {
-			out.WriteString(t.Prompt + "\n" + t.Context + "\n\n")
-		}
-		space, _ = s.selfSpace(ctx, sessionID)
-		boundary := privacy.BoundaryOutside()
-		if s.custodyBoundaryInside(ctx, machine, sessionID, "", "", true) {
-			boundary = privacy.BoundaryInside()
-		}
-		verdict, u := s.privacyDecide(ctx, out.String(), sessionID, space, boundary)
-		policy = policyOf(u)
-		policy.ConfirmOutbound = verdict.RequiresOwnerConfirmation()
-		// The categories that made the plan wait for "Start" are the sensitive memory entries its starts may carry once
-		// the owner tapped it (memory_handoff.go): the text the owner confirms is the one tagged, never another.
-		if policy.ConfirmOutbound && u.Known {
-			for i := range a.Tasks {
-				a.Tasks[i].MemoryTopic = slices.Clone(u.Categories)
-			}
-		}
-		// Keep the exact outbound wait, including an unknown track with no categories. Reads must not invoke the model
-		// again just to decide whether the card's trust offer could remove this gate.
-		confirmOutbound := policy.ConfirmOutbound
-		for i := range a.Tasks {
-			a.Tasks[i].ConfirmOutbound = &confirmOutbound
-		}
+		policy, space = s.applyPlanPrivacy(ctx, machine, sessionID, a.Tasks)
 	}
 	var round schedule.Task
 	var inRound bool
@@ -591,11 +672,9 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 	if wait > 0 && len(a.Tasks) == 1 && scope == nil {
 		a.Tasks[0].WaitInputID = "wait_" + randomHex(16)
 	}
-	if s.settings(ctx).todosV2On() {
-		for i := range a.Tasks {
-			if a.Tasks[i].ReuseTodo == "" {
-				s.applyTodosV2DispatchDefaults(ctx, sessionID, cmp.Or(a.Tasks[i].Supervisor, sessionID), &a.Tasks[i], nil)
-			}
+	for i := range a.Tasks {
+		if a.Tasks[i].ReuseTodo == "" {
+			s.applyTaskDispatchDefaults(ctx, sessionID, cmp.Or(a.Tasks[i].Supervisor, sessionID), &a.Tasks[i], nil)
 		}
 	}
 	var reuseSpace *string
@@ -604,8 +683,6 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		reuseSpace = &callerSpace
 	}
 	dups := s.planDuplicates(ctx, a.Tasks, reuseSpace) // before the plan's own todos exist
-	// Same-directory active agents the conversation already supervises: surfaced with exact ids even when the titles
-	// are worded too differently for planDuplicates (#13192). A hint, never a refusal.
 	reuse := reuseHintText("task_plan", s.planReuseHints(ctx, sessionID, a.Tasks))
 	conflictHints := s.planWriteScopeConflicts(ctx, a.Tasks)
 	if len(policyWarnings) > 0 {
@@ -618,46 +695,68 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 	if inRound {
 		granted = func() func(PlanTask) bool { return s.scheduleGrantCover(ctx, round, machine, sessionID) }
 	}
-	// Launcher/provider choice is part of an authorized supervisor's dispatch authority. Continuations
-	// have already passed the approval, unknown-state and non-escalation checks above; startPlan rechecks them.
-	// Private hand-off policy, request prerequisites, implicit health detours and real owner steps still
-	// hold the plan. Ordinary conversations still need their existing auto-start authorization.
+	standingRevoked, _ := standingRevocationBlocksAutoStart(ctx, s, p.Tasks)
+	if scope != nil && standingRevoked {
+		return "", errors.New("standing authorization was revoked for a target directory; ask the owner to confirm this work in the main conversation")
+	}
 	step := planOwnerStep(p.Tasks)
-	needsOwner := policy.ConfirmOutbound || step != "" ||
+	hardGate := policy.ConfirmOutbound || step != "" || standingRevoked || requestedTerminalCleanup ||
+		(scope == nil && hasWritable && turnProv == schedule.TurnUnknown) ||
 		slices.ContainsFunc(p.Tasks, func(task PlanTask) bool {
-			return task.RequestGate != "" || task.ReadonlyScopeChange || task.continuationNeedsOwner(orchestrates)
+			return task.RequestGate != "" || task.continuationNeedsOwner(orchestrates)
 		})
+	readonlyChange := slices.ContainsFunc(p.Tasks, func(t PlanTask) bool { return t.ReadonlyScopeChange })
+	needsOwner := hardGate || readonlyChange
 	var autoStartReasons []string
 	if scope == nil && !needsOwner && !orchestrates {
 		autoStartReasons = s.planAutoStartReasons(ctx, p.Tasks, granted)
 	}
 	automatic := scope == nil && !needsOwner && (orchestrates || autoStartReasons != nil)
-	var replacement *TaskPlan
-	if automatic {
-		if pending := s.pendingPlanForRelease(ctx, p); pending != nil {
-			p.ID, p.CreatedAt, p.UpdatedAt = pending.ID, pending.CreatedAt, pending.UpdatedAt
-			replacement = p
+	auditedFleet := false
+	var pending *TaskPlan
+	if scope == nil && !standingRevoked && !requestedTerminalCleanup {
+		pending = s.pendingPlanForRelease(ctx, p)
+	}
+	if scope == nil && !automatic && !standingRevoked && !requestedTerminalCleanup {
+		fresh := orchestrates && !slices.ContainsFunc(p.Tasks, func(t PlanTask) bool { return t.ReadonlyScopeChange && !t.ReadonlyOwnerApproved })
+		eligible := !hardGate && (!hasWritable || turnProv == schedule.TurnInteractive) && (!readonlyChange || fresh) && s.planFleetAutonomyAllowed(ctx, machine, sessionID, space, p.Tasks)
+		auditPlan := p
+		if pending != nil {
+			cp := *p
+			cp.ID = pending.ID
+			auditPlan = &cp
+		}
+		if (!readonlyChange || eligible) && s.tryAutonomousTaskPlan(ctx, machine, sessionID, policy.ConfirmOutbound, step, auditPlan, eligible) {
+			automatic, auditedFleet = true, eligible
+			if readonlyChange {
+				ctx = taskapp.WithAuditedStart(ctx, machine)
+			}
 		}
 	}
-	if replacement == nil {
-		if err := s.savePlan(ctx, p); err != nil {
+	if scope == nil && !automatic {
+		if err := s.refuseUnstartableCard(ctx, p, permconfirm.OutcomeNotSaved); err != nil {
 			return "", err
 		}
 	}
-	// Keep the conversation position even when auto-start admission takes time.
-	// A card that will start automatically must not ask the owner to start it meanwhile.
-	showPlan := func(ctx context.Context, plan *TaskPlan) {
-		stored := *s.planWithSpace(ctx, plan)
-		stored.Start = nil
-		if _, err := s.appendFeedAt(ctx, sessionID, feedPlan, plan.ID, map[string]any{"plan": &stored}, now); err != nil {
-			s.logf("task plan %s: feed: %v", plan.ID, err)
+	var replacement *TaskPlan
+	if automatic && pending != nil {
+		p.ID, p.CreatedAt, p.UpdatedAt = pending.ID, pending.CreatedAt, pending.UpdatedAt
+		replacement = p
+	}
+	if replacement == nil {
+		if err := s.savePlan(ctx, p); err != nil {
+			// A cancelled insert may have committed. Only a verified draft can be settled.
+			if scope != nil {
+				s.recordAutomaticStartFailure(ctx, p, nil, err)
+			}
+			return "", err
 		}
 	}
-	// A plan whose words are confirmed before they leave waits for the user's "Start" on its card, whatever would start
-	// it at once; one whose words are redacted names no task in its push (policy above).
-	if scope != nil { // no card: a leader's workers start at once, as part of the task the user let start
-		started, err := s.startPlan(ctx, p.ID, nil, false)
+	showPlan := func(ctx context.Context, plan *TaskPlan) { s.appendPlanFeed(ctx, sessionID, plan, now) }
+	if scope != nil { // no card: a leader's workers start at once, subject to the same standing-revocation gate
+		started, err := s.startPlanWithReleaseOptions(ctx, p.ID, nil, false, &automaticPlanRelease{checkStanding: true, worker: true}, planStartOptions{})
 		if err != nil {
+			s.recordAutomaticStartFailure(ctx, p, nil, err)
 			return "", err
 		}
 		var b strings.Builder
@@ -665,23 +764,18 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		for _, t := range started.Tasks {
 			if t.Error != "" {
 				fmt.Fprintf(&b, "- %s on %s: dispatch failed: %s\n", t.Title, t.Machine, t.Error)
-			} else if t.Queue != nil && t.Queue.Key == workspaceQueueKey {
-				fmt.Fprintf(&b, "- %s → todo %s on %s (queued: %s)\n", t.Title, t.TodoID, t.Machine, t.Queue.Reason)
-			} else if t.Queue != nil && t.Queue.Key == pendingPlacementQueueKey {
-				fmt.Fprintf(&b, "- %s → todo %s (pending placement)\n", t.Title, t.TodoID)
+			} else if t.Queue != nil {
+				b.WriteString(s.queuedPlanReceipt(t))
+				fmt.Fprintf(&b, " → todo %s on %s\n", t.TodoID, t.Machine)
 			} else {
 				fmt.Fprintf(&b, "- %s → todo %s on %s (dispatching)\n", t.Title, t.TodoID, t.Machine)
 			}
 		}
 		b.WriteString("This is not confirmation that any agent started: you are told when one fails to start. A worker that has " +
 			"report_to_supervisor reports to you in a message, and they cannot hand work on.")
-		b.WriteString(dups)
-		b.WriteString(s.inboxPlanNotes(ctx, started.Tasks))
-		b.WriteString(conflictHints)
-		b.WriteString(taskPlanEstimateNotes(started.Tasks))
-		b.WriteString(taskPlanDueNotes(started.Tasks, s.location(ctx)))
-		b.WriteString(taskPlanRoutingNotes(started.Tasks) + quotaPreviewNotes(s.lang(ctx), started.Tasks, quotaPreviews))
-		return b.String(), nil
+		b.WriteString(s.planReceiptNotes(ctx, started.Tasks, dups, conflictHints))
+		b.WriteString(quotaPreviewNotes(s.lang(ctx), started.Tasks, quotaPreviews))
+		return b.String() + s.planReceiptLinks(ctx, started.Tasks), nil
 	}
 	var shareTurn *sharedelegation.VerifiedTurn
 	if scope == nil && !inRound {
@@ -689,7 +783,7 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 			shareTurn = &turn
 		}
 	}
-	if !automatic {
+	waitCard := func() (string, error) {
 		if shareTurn != nil {
 			s.recordTaskPlanShareOrigin(ctx, p.ID, shareTurn.Issuer(), shareTurn.OwnerSubject())
 		}
@@ -700,26 +794,21 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 		fmt.Fprintf(&b, "Plan %s needs the user's Start on its card; nothing has started through this call.\n", p.ID)
 		for _, t := range p.Tasks {
 			fmt.Fprintf(&b, "- %s: waiting for the user to tap Start\n", t.Title)
+			if t.ReadonlyScopeChange {
+				tid := cmp.Or(t.Continues, t.ReuseTodo, t.TodoID)
+				prev, _ := s.todoNow(tid)
+				b.WriteString(i18n.T(s.lang(ctx), dispatchmatch.ReadonlyScopeWaitHintKey(prev.closedForGood()), i18n.Args{"todo": tid}) + "\n")
+			}
 		}
 		b.WriteString("After the user taps Start, check the task cards or context snapshot for the outcome.")
-		b.WriteString(reuse)
-		b.WriteString(dups)
-		b.WriteString(s.inboxPlanNotes(ctx, p.Tasks))
-		b.WriteString(conflictHints)
-		b.WriteString(taskPlanEstimateNotes(p.Tasks))
-		b.WriteString(taskPlanDueNotes(p.Tasks, s.location(ctx)))
-		b.WriteString(taskPlanRoutingNotes(p.Tasks) + quotaPreviewNotes(s.lang(ctx), p.Tasks, quotaPreviews))
+		b.WriteString(s.planReceiptNotes(ctx, p.Tasks, reuse+dups, conflictHints))
+		b.WriteString(quotaPreviewNotes(s.lang(ctx), p.Tasks, quotaPreviews))
 		if _, talking := s.ownersPresent(time.Now())[sessionID]; talking {
-			// The owner is talking in this very conversation: the card is in front of them, a push would only repeat it.
 			return b.String(), nil
 		}
-		// A blocked plan stays in the conversation/feed. Missing dispatch authority, prerequisites or a
-		// private-boundary confirmation is not itself one of the owner's six decision categories. Do not
-		// turn that internal wait into a category-zero phone notification or an owner decision report.
 		if step == "" {
 			return b.String(), nil
 		}
-		// A real owner step below the answer is easy to miss: push its typed card as well.
 		titles := make([]string, 0, len(p.Tasks))
 		for _, t := range p.Tasks {
 			titles = append(titles, t.Title)
@@ -739,18 +828,40 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 			title, body = s.redactedNotice(ctx, l, space)
 		}
 		s.push(withCard(ctx, planCardSource(step)), Notification{CardID: p.ID, Subtitle: machineName, DeviceID: here, SessionID: sessionID, Title: title, Body: body})
-		if lead != "" || s.isLeader(ctx, sessionID) {
+		if lead != "" || s.supervisionRoleOf(ctx, sessionID).IsLeader() {
 			s.lreports.plansDue.Store(true)
-			s.directionsSoon() // a leader's plan waiting for Start is a decision for the owner (leader_reports.go)
+			s.directionsSoon()
 		}
 		return b.String(), nil
+	}
+	if !automatic {
+		return waitCard()
 	}
 	var startOpts planStartOptions
 	if shareTurn != nil {
 		req := shareTurn.Request()
 		startOpts.shareDelegation = &req
 	}
-	started, err := s.startPlanWithReleaseOptions(ctx, p.ID, nil, false, &automaticPlanRelease{replacement: replacement}, startOpts)
+	started, err := s.startPlanWithReleaseOptions(ctx, p.ID, nil, false, &automaticPlanRelease{replacement: replacement, checkStanding: true}, startOpts)
+	if errors.Is(err, errStandingRequiresCard) {
+		if err := s.refuseUnstartableCard(ctx, p, permconfirm.FallbackOutcome(replacement != nil)); err != nil { // its card must start too
+			if replacement == nil { // a reused card stays as it was (startPlanWithReleaseOptions); a new one keeps the refusal
+				s.recordAutomaticStartFailure(context.WithoutCancel(ctx), p, nil, err)
+			}
+			return "", err
+		}
+		if existing, lerr := s.loadPlan(ctx, p.ID); lerr == nil && existing.State == planOpen {
+			p = existing
+			return waitCard()
+		}
+		if replacement != nil {
+			p.ID, p.State, p.CreatedAt, p.UpdatedAt = "plan_"+randomHex(6), planOpen, now, now
+			if serr := s.savePlan(ctx, p); serr != nil {
+				return "", serr
+			}
+		}
+		return waitCard()
+	}
 	if replacement == nil {
 		if err == nil {
 			showPlan(ctx, started)
@@ -770,23 +881,28 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 	var b strings.Builder
 	supervisor := ""
 	fmt.Fprintf(&b, "Queued %d task(s) for dispatch without asking (plan %s):\n", len(started.Tasks), started.ID)
+	seat, _ := s.activeSupervisor(ctx, sessionID)
 	for i, t := range started.Tasks {
 		reason := "delegated by the direction lead"
-		if orchestrates && !s.isLeader(ctx, sessionID) {
+		if orchestrates && !seat.IsDirection() {
 			reason = "released by you as their supervisor"
-		} else if !orchestrates {
+		} else if !orchestrates && i < len(autoStartReasons) {
 			reason = autoStartReasons[i]
+		} else if auditedFleet {
+			reason = cardpolicy.FleetAutonomyPlanReason
+		} else if !orchestrates {
+			reason = "autonomous policy"
 		}
 		if t.Error != "" {
 			fmt.Fprintf(&b, "- %s: automatic dispatch failed (%s) on %s: %s\n", t.Title, reason, t.Machine, t.Error)
-		} else {
-			if t.Queue != nil && t.Queue.Key == workspaceQueueKey {
-				fmt.Fprintf(&b, "- %s: automatic start queued (%s) → todo %s on %s (queued: %s)\n", t.Title, reason, t.TodoID, t.Machine, t.Queue.Reason)
-			} else if t.Queue != nil && t.Queue.Key == pendingPlacementQueueKey {
-				fmt.Fprintf(&b, "- %s: automatic start queued (%s) → todo %s (pending placement)\n", t.Title, reason, t.TodoID)
-			} else {
-				fmt.Fprintf(&b, "- %s: automatic start initiated (%s) → todo %s on %s (dispatching)\n", t.Title, reason, t.TodoID, t.Machine)
+		} else if t.Queue != nil {
+			b.WriteString(s.queuedPlanReceipt(t))
+			fmt.Fprintf(&b, " Automatic release: %s; todo %s on %s.%s\n", reason, t.TodoID, t.Machine, dispatchcap.EchoTask(t.Resolved, t.Permission))
+			if todo, ok := s.todoNow(t.TodoID); ok && todo.Supervision != nil {
+				supervisor = todo.Supervision.Supervisor
 			}
+		} else {
+			fmt.Fprintf(&b, "- %s: automatic start initiated (%s) → todo %s on %s (dispatching)%s\n", t.Title, reason, t.TodoID, t.Machine, dispatchcap.EchoTask(t.Resolved, t.Permission))
 			if todo, ok := s.todoNow(t.TodoID); ok && todo.Supervision != nil {
 				supervisor = todo.Supervision.Supervisor
 			}
@@ -803,16 +919,11 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 	default:
 		fmt.Fprintf(&b, " Leader conversation %s supervises them: their supervision messages go there, and it reviews them with task_review.", supervisor)
 	}
-	b.WriteString(reuse)
-	b.WriteString(dups)
-	b.WriteString(s.inboxPlanNotes(ctx, started.Tasks))
-	b.WriteString(conflictHints)
-	b.WriteString(taskPlanEstimateNotes(started.Tasks))
-	b.WriteString(taskPlanDueNotes(started.Tasks, s.location(ctx)))
-	b.WriteString(taskPlanRoutingNotes(started.Tasks))
-	if wait > 0 && len(started.Tasks) == 1 && scope == nil && started.Tasks[0].Error == "" {
+	b.WriteString(s.planReceiptNotes(ctx, started.Tasks, reuse+dups, conflictHints))
+	links := s.planReceiptLinks(ctx, started.Tasks)
+	if wait > 0 && len(started.Tasks) == 1 && scope == nil && started.Tasks[0].Error == "" && started.Tasks[0].Queue == nil {
 		t := started.Tasks[0]
-		receipt := s.waitAgentReply(ctx, b.String(), t.WaitInputID, wait, func(ctx context.Context) (string, string, error) {
+		receipt := s.waitAgentReply(ctx, b.String()+links, t.WaitInputID, wait, func(ctx context.Context) (string, string, error) {
 			todo, ok, err := s.todo(ctx, t.TodoID)
 			if !ok || err != nil {
 				return "", "", nil
@@ -827,11 +938,65 @@ func (s *Service) taskPlanFrom(ctx context.Context, machine, sessionID string, a
 			return "", "", nil
 		})
 		if settled, err := s.loadPlan(ctx, started.ID); err == nil && len(settled.Tasks) == 1 && settled.Tasks[0].Dispatch != nil {
-			return receipt + taskPlanRoutingNotes(settled.Tasks), nil
+			return receipt + taskPlanRoutingNotes(s.lang(ctx), settled.Tasks), nil
 		}
 		return receipt + quotaPreviewNotes(s.lang(ctx), started.Tasks, quotaPreviews), nil
 	}
-	return b.String() + quotaPreviewNotes(s.lang(ctx), started.Tasks, quotaPreviews), nil
+	return b.String() + quotaPreviewNotes(s.lang(ctx), started.Tasks, quotaPreviews) + links, nil
+}
+
+func (s *Service) applyPlanPrivacy(ctx context.Context, machine, sessionID string, tasks []PlanTask) (TrackPolicy, string) {
+	var out strings.Builder
+	for _, t := range tasks {
+		out.WriteString(t.Title + "\n")
+	}
+	for _, t := range tasks {
+		out.WriteString(t.Prompt + "\n" + t.Context + "\n\n")
+	}
+	space, _ := s.selfSpace(ctx, sessionID)
+	boundary := privacy.BoundaryOutside()
+	if s.custodyBoundaryInside(ctx, machine, sessionID, "", "", true) {
+		boundary = privacy.BoundaryInside()
+	}
+	verdict, u := s.privacyDecide(ctx, out.String(), sessionID, space, boundary)
+	policy := policyOf(u)
+	policy.ConfirmOutbound = verdict.RequiresOwnerConfirmation()
+	if policy.ConfirmOutbound && u.Known {
+		for i := range tasks {
+			tasks[i].MemoryTopic = slices.Clone(u.Categories)
+		}
+	}
+	confirmOutbound := policy.ConfirmOutbound
+	for i := range tasks {
+		tasks[i].ConfirmOutbound = &confirmOutbound
+	}
+	return policy, space
+}
+func (s *Service) appendPlanFeed(ctx context.Context, sessionID string, plan *TaskPlan, now time.Time) {
+	stored := *s.planWithSpace(ctx, plan)
+	stored.Start = nil
+	if _, err := s.appendFeedAt(ctx, sessionID, feedPlan, plan.ID, map[string]any{"plan": &stored}, now); err != nil {
+		s.logf("task plan %s: feed: %v", plan.ID, err)
+	}
+}
+func (s *Service) planReceiptNotes(ctx context.Context, tasks []PlanTask, startHints, conflicts string) string {
+	return startHints + s.inboxPlanNotes(ctx, tasks) + conflicts + taskPlanEstimateNotes(tasks) +
+		taskPlanDueNotes(tasks, s.location(ctx)) + taskPlanRoutingNotes(s.lang(ctx), tasks)
+}
+func (s *Service) planReceiptLinks(ctx context.Context, tasks []PlanTask) string {
+	web := s.webBase(ctx)
+	if web == "" {
+		return ""
+	}
+	var links []string
+	for _, task := range tasks {
+		if todo, ok := s.todoNow(task.TodoID); ok {
+			if link := tododir.ReceiptMarkdownLink(todo.Title, todoLink(web, todo.ID)); link != "" {
+				links = append(links, link)
+			}
+		}
+	}
+	return tododir.PlanReceiptLinks(links)
 }
 
 // A supervisor can release a revised brief for the same work that was waiting for the owner or failed automatic
@@ -858,34 +1023,30 @@ func (s *Service) pendingPlanForRelease(ctx context.Context, release *TaskPlan) 
 	}
 	return pending
 }
-
 func failedAutomaticRelease(plan *TaskPlan) bool {
 	return plan.State == planStarted && len(plan.Tasks) > 0 && !slices.ContainsFunc(plan.Tasks, func(t PlanTask) bool {
 		return !t.automaticStartFailed || t.TodoID != "" || t.Skipped || t.CoveredBy != nil
 	})
 }
-
 func canReusePendingCard(t PlanTask) bool {
 	return t.Brief != nil && t.Brief.Request != nil && t.Brief.Request.Conversation != "" && t.Brief.Request.MessageID != "" &&
 		t.TodoID == "" && t.ReuseTodo == "" && t.Continues == "" && t.Parent == "" && t.InboxItem == "" && t.Schedule == "" &&
 		t.OwnerStep == "" && t.RequestGate == "" && len(t.MemoryTopic) == 0 && (t.ConfirmOutbound == nil || !*t.ConfirmOutbound)
 }
-
 func samePendingWork(pending, release PlanTask) bool {
 	retry := pending.automaticStartFailed
-	if !canReusePendingCard(pending) ||
-		slices.ContainsFunc(release.DistinctFrom, func(d TaskDistinctFrom) bool { return d.TodoID == pending.ReservedTodoID }) {
+	exclusions := distinctReasonMap(release)
+	if _, excluded := exclusions[pending.ReservedTodoID]; !canReusePendingCard(pending) || excluded {
 		return false
 	}
 	a, b := pending.Brief, release.Brief
 	if retry {
 		// Rewriting the explanation for an existing overlap or changing an exclusion can be part of retrying.
 		// A plan that was waiting for the owner still requires the original scope and the stricter distinct-work guard.
-		if len(pending.DistinctFrom) != len(release.DistinctFrom) ||
-			slices.ContainsFunc(pending.DistinctFrom, func(old TaskDistinctFrom) bool {
-				return !slices.ContainsFunc(release.DistinctFrom, func(next TaskDistinctFrom) bool { return old.TodoID == next.TodoID })
-			}) {
-			return false
+		for _, old := range pending.DistinctFrom {
+			if _, retained := exclusions[old.TodoID]; !retained {
+				return false
+			}
 		}
 	} else if len(pending.DistinctFrom) != 0 || !slices.Equal(a.OutOfBounds, b.OutOfBounds) {
 		return false
@@ -898,29 +1059,47 @@ func samePendingWork(pending, release PlanTask) bool {
 		pending.Supervisor == release.Supervisor && pending.Role == release.Role && pending.PartOf == release.PartOf &&
 		pending.Launcher == release.Launcher && pending.Model == release.Model && pending.Tier == release.Tier &&
 		pending.Effort == release.Effort && pending.Speed == release.Speed && reflect.DeepEqual(pending.Ultracode, release.Ultracode) &&
-		reflect.DeepEqual(pending.AgyMode, release.AgyMode) &&
+		reflect.DeepEqual(pending.DelegatedReadScopes, release.DelegatedReadScopes) && reflect.DeepEqual(pending.AgyMode, release.AgyMode) &&
 		slices.Equal(pending.After, release.After) && reflect.DeepEqual(pending.BlockedByPR, release.BlockedByPR) &&
 		reflect.DeepEqual(pending.Workspace, release.Workspace)
 }
 
-// planSupervisor validates an optional initial leader assignment. A lead may name itself; main may choose
-// a current lead explicitly. Omission uses the planning lead, or main for an ordinary conversation.
+// Main and active supervisors can delegate to each other. Omission keeps the default assignment.
+func applyTaskEdit(task *PlanTask, edit PlanTask) error {
+	before := *task
+	if err := applyPlanEdit(task, edit); err != nil {
+		return planInvalid{err}
+	}
+	if before.OwnerStep == ownerStepIrreversible && irreversibleScopeChanged(before, *task, edit) {
+		return planInvalid{i18n.Err("assistant-tasks.irreversible_plan_scope_changed")}
+	}
+	return nil
+}
+
 func (s *Service) planSupervisor(ctx context.Context, self, lead string) (string, error) {
-	lead = strings.TrimSpace(lead)
-	switch {
-	case lead == "" || lead == self:
-		return "", nil
-	case !s.isMain(ctx, self):
-		return "", errors.New("supervisor: only the main conversation may name another leader; omit it to keep this direction lead as supervisor")
-	}
-	if err := s.validateSupervisorLead(ctx, lead); err != nil {
-		return "", fmt.Errorf("supervisor: %w", err)
-	}
-	return lead, nil
+	return permconfirm.CheckPlanSupervisor(self, lead, s.supervises(ctx, self),
+		func(id string) bool { return s.isMain(ctx, id) },
+		func(id string) error { return s.validateSupervisorLead(ctx, id) })
 }
 
 // applyPlanEdit takes what the user changed on the card; an empty field keeps the assistant's.
-func applyPlanEdit(t *PlanTask, e PlanTask) {
+func applyPlanEdit(t *PlanTask, e PlanTask) error {
+	if err := permconfirm.ApplyPlanEditFields(
+		&t.Machine, &t.MachinePolicy, e.Machine, e.MachinePolicy, t.workspaceLocality(e.Workspace),
+		&t.Title, &t.Prompt, &t.Cwd, &t.Launcher, &t.Model, &t.Tier, &t.Effort, &t.Speed, &t.Permission,
+		e.Title, e.Prompt, e.Cwd, e.Launcher, e.Model, e.Tier, e.Effort, e.Speed, e.Permission,
+		&t.CallerPermission, &t.ForceMachine, &t.ForceReason, &t.Repo, e.ForceMachine, e.ForceReason,
+		func() {
+			t.Resolved, t.Reroute, t.Placement, t.schedulerForceAudited, t.schedulerWarnings = nil, nil, nil, false, nil
+		},
+		func() { t.WorkspaceResolved = nil },
+		func() { t.Workspace, t.WorkspaceInferred = nil, false },
+		func() { t.Resolved = nil },
+		func() { t.schedulerForceAudited = false },
+	); err != nil {
+		return err
+	}
+	t.RolePipeline = cmp.Or(e.RolePipeline, t.RolePipeline)
 	if e.ModelAliases != nil {
 		t.ModelAliases = e.ModelAliases
 	}
@@ -930,323 +1109,547 @@ func applyPlanEdit(t *PlanTask, e PlanTask) {
 			t.Cwd = ""
 		}
 	}
-	if s := strings.TrimSpace(e.Title); s != "" {
-		t.Title = s
-	}
-	if s := strings.TrimSpace(e.Prompt); s != "" {
-		t.Prompt = s
-	}
-	if s := strings.TrimSpace(e.Machine); s != "" {
-		if s != t.Machine {
-			t.MachinePolicy = machineFixed
-			// The user's explicit retarget supersedes a plan-time health detour: drop the stale reroute so the receipt
-			// names the machine the task will actually run on, not the old landing (#2271).
-			t.Reroute, t.Placement = nil, nil
-			t.schedulerForceAudited = false
-			t.schedulerWarnings = nil
-			if t.scratchWorkspace() && (t.WorkspaceResolved == nil || (!t.WorkspaceResolved.Created && !t.WorkspaceResolved.Reused)) {
-				t.WorkspaceResolved = nil
-			}
-		}
-		t.Machine = s
-	}
-	if e.MachinePolicy != "" {
-		t.MachinePolicy = e.MachinePolicy
-	}
-	if e.ForceMachine || strings.TrimSpace(e.ForceReason) != "" {
-		t.ForceMachine = e.ForceMachine
-		t.ForceReason = strings.TrimSpace(e.ForceReason)
-		t.schedulerForceAudited = false
-	}
-	if s := strings.TrimSpace(e.Cwd); s != "" {
-		t.Cwd = s
-	}
-	if s := strings.TrimSpace(e.Launcher); s != "" {
-		t.Launcher = s
-	}
-	if s := strings.TrimSpace(e.Model); s != "" {
-		t.Model = s
-	}
-	if s := strings.TrimSpace(e.Tier); s != "" {
-		t.Tier = s
-	}
-	if s := strings.TrimSpace(e.Effort); s != "" {
-		t.Effort = s
-	}
-	if s := strings.TrimSpace(e.Speed); s != "" {
-		t.Speed = s
-	}
-	if s := strings.TrimSpace(e.Permission); s != "" && s != strings.TrimSpace(t.Permission) {
-		t.Permission = s
-		t.CallerPermission = &s
-	}
-	if e.Ultracode != nil {
-		t.Ultracode = e.Ultracode
-	}
+	t.Ultracode = cmp.Or(e.Ultracode, t.Ultracode)
 	if e.AgyMode != nil {
 		t.AgyMode = models.CopyString(e.AgyMode)
 	}
+	return nil
 }
-
 func agyRestrictionLabel(origin string, guest bool) string {
-	if guest {
-		return "guest"
-	}
-	if origin == OriginInbox {
-		return "origin:inbox"
-	}
-	return "restricted"
+	return planproposal.AgyRestrictionLabel(origin, guest)
 }
-
 func (s *Service) writePlanStartErr(w http.ResponseWriter, r *http.Request, err error) {
-	var multi *planOverlapConflictsError
-	if errors.As(err, &multi) && len(multi.conflicts) > 0 {
-		first := multi.conflicts[0]
-		title := strings.TrimSpace(first.todoTitle)
-		var msg error
-		if len(multi.conflicts) > 1 {
-			msg = i18n.Err("assistant-tasks.plan_start_overlap_multi", i18n.Args{"count": len(multi.conflicts)})
-		} else if title != "" {
-			msg = i18n.Err("assistant-tasks.plan_start_overlap_suspected", i18n.Args{"title": title})
-		} else {
-			msg = i18n.Err("assistant-tasks.plan_start_overlap_suspected_untitled")
-		}
-		body := apierr.LocalizedBody(http.StatusConflict, "plan_overlap", msg, s.requestLang(r))
-		body["retryable"] = false
-		if first.todo != "" {
-			id := string(first.todo)
-			body["todo_id"] = id
-			if first.todoURL != "" {
-				body["todo_url"] = first.todoURL
-			} else if u := todoLink(s.webBase(r.Context()), id); u != "" {
-				body["todo_url"] = u
-			} else if path := deeplink.Todo(id); path != "" {
-				body["todo_url"] = path
+	lang := s.requestLang(r)
+	permconfirm.WritePlanStartErr(w, lang, err, func(w http.ResponseWriter) bool {
+		var multi *planOverlapConflictsError
+		if errors.As(err, &multi) && len(multi.conflicts) > 0 {
+			first := multi.conflicts[0]
+			var conflicts any
+			if list := s.planConflictsToOverlaps(r.Context(), multi.conflicts); len(list) > 0 {
+				conflicts = list
 			}
-		}
-		if title != "" {
-			body["todo_title"] = title
-		}
-		if conflicts := s.planConflictsToOverlaps(r.Context(), multi.conflicts); len(conflicts) > 0 {
-			body["conflicts"] = conflicts
-		}
-		if multi.plan != nil {
-			body["plan"] = multi.plan
-		}
-		apierr.WriteBody(w, http.StatusConflict, body)
-		return
-	}
-	var overlap dispatchOverlap
-	if errors.As(err, &overlap) {
-		title := strings.TrimSpace(overlap.todoTitle)
-		var msg error
-		if title != "" {
-			msg = i18n.Err("assistant-tasks.plan_start_overlap_suspected", i18n.Args{"title": title})
-		} else {
-			msg = i18n.Err("assistant-tasks.plan_start_overlap_suspected_untitled")
-		}
-		body := apierr.LocalizedBody(http.StatusConflict, "plan_overlap", msg, s.requestLang(r))
-		body["retryable"] = false
-		if overlap.todoID != "" {
-			body["todo_id"] = overlap.todoID
-			if u := todoLink(s.webBase(r.Context()), overlap.todoID); u != "" {
-				body["todo_url"] = u
-			} else if path := deeplink.Todo(overlap.todoID); path != "" {
-				body["todo_url"] = path
+			var fallback string
+			if id := string(first.todo); id != "" && first.todoURL == "" {
+				fallback = todoLink(s.webBase(r.Context()), id)
 			}
+			permconfirm.WriteOverlapConflict(w, lang, len(multi.conflicts), string(first.todo), first.todoURL, first.todoTitle, fallback, conflicts, multi.plan)
+			return true
 		}
-		if title != "" {
-			body["todo_title"] = title
+		var overlap dispatchOverlap
+		if errors.As(err, &overlap) {
+			permconfirm.WriteOverlapConflict(w, lang, 1, overlap.todoID, "", overlap.todoTitle, todoLink(s.webBase(r.Context()), overlap.todoID), nil, nil)
+			return true
 		}
-		apierr.WriteBody(w, http.StatusConflict, body)
-		return
-	}
-	planErr(w, err)
+		return false
+	}, planErr)
 }
 
 func planErr(w http.ResponseWriter, err error) {
-	var invalid planInvalid
-	var placementErr *placementHTTPError
-	switch {
-	case errors.As(err, &placementErr):
-		writePlacementErr(w, placementErr)
-	case errors.As(err, &invalid):
-		apierr.Write(w, http.StatusBadRequest, invalid.error)
-	case errors.Is(err, errPlanNotFound):
-		apierr.Write(w, http.StatusNotFound, err)
-	case errors.Is(err, errPlanNotOpen):
-		apierr.Write(w, http.StatusConflict, err)
-	default:
-		apierr.Write(w, http.StatusServiceUnavailable, err)
-	}
+	permconfirm.WritePlanErr(w, err,
+		func(w http.ResponseWriter, e error) bool {
+			var p *placementHTTPError
+			if errors.As(e, &p) {
+				writePlacementErr(w, p)
+				return true
+			}
+			return false
+		},
+		func(e error) (error, bool) {
+			var inv planInvalid
+			return inv.error, errors.As(e, &inv)
+		}, errPlanNotFound, errPlanNotOpen)
 }
 
-// checkRole requires an explicit role for every newly planned task, before anything is planned. Any conversation may
-// hand out a leader: its own reports reach the conversation that planned it. A task leader may plan only workers.
-// Stored plans do not pass through here, so their legacy empty role still means an ordinary worker.
-func (t *PlanTask) checkRole(byLeader bool) error {
-	if t.Role == "" {
-		if byLeader {
-			return errors.New(`role is required: "worker"`)
+func hasDeferredPermissions(p *TaskPlan) bool {
+	return p.State == planStarted && slices.ContainsFunc(p.Tasks, func(t PlanTask) bool { return t.PermissionDeferred })
+}
+func (t PlanTask) on(machine string) PlanTask { t.Machine = machine; return t } // t placed on machine
+func permissionWorkspace(t PlanTask) string {
+	return permconfirm.PermissionWorkspace(t.WorkspaceResolved, t.Machine, t.Cwd, t.Workspace)
+}
+func (s *Service) executionOffer(ctx context.Context, todo Todo) *assistantwire.TodoExecutionPermission {
+	pred, ok := s.todoPredecessor(ctx, todo)
+	if !ok || !pred.executionNeedsApproval() || pred.agent.SessionID != lastAgent(todo).SessionID {
+		return nil
+	}
+	preview := s.previewTaskPermission(ctx, PlanTask{Machine: pred.agent.MachineID, Cwd: pred.cwd(), Supervisor: supervisorOf(todo), TodoID: todo.ID}, "", false, false)
+	var scope string
+	if brief, exists := s.briefOfTodo(todo.ID); exists {
+		scope = brief.scopeRevision().UTC().String()
+	}
+	return permconfirm.BuildExecutionOffer(preview, pred.agent.SessionID, pred.agent.LinkedAt, scope)
+}
+func (s *Service) checkExecutionMode(ctx context.Context, todo Todo, ask *acceptAsk, index int) (context.Context, error) {
+	var grants bool
+	var offer *assistantwire.TodoExecutionPermission
+	if index >= 0 {
+		grants, offer = ask.Options[index].GrantsExecute, ask.Options[index].ExecutionPermission
+	}
+	return permconfirm.CheckExecutionMode(ctx, ctx.Value(ownerDecisionCardKey{}) == true, ask.ByDefault, ask.Check, ask.OutsideID, index >= 0, grants, offer, func() *assistantwire.TodoExecutionPermission { return s.executionOffer(ctx, todo) })
+}
+func (s *Service) bindExecutionGrant(t *PlanTask, grant db.TodoDecisionRow) error {
+	var wsNonNone, wsExisting bool
+	var wsPath string
+	if t.Workspace != nil {
+		wsNonNone, wsExisting, wsPath = t.Workspace.Mode != workspaceNone, t.Workspace.Mode == workspaceExisting, t.Workspace.Existing
+	}
+	if err := permconfirm.ValidateExecutionGrant(grant, t.Launcher, t.Host, t.Tier, t.Cwd, taskRunDir(*t), t.Machine != "" && s.sameMachine(t.Machine, grant.SourceMachine), t.Machine != "", t.Permission, t.Capability, wsNonNone, wsExisting, wsPath); err != nil {
+		return err
+	}
+	if t.Workspace == nil {
+		t.Workspace = &TaskWorkspace{Mode: workspaceNone}
+	}
+	permconfirm.BindGrantFields(grant, &t.Machine, &t.MachinePolicy, &t.Tier, &t.Launcher, &t.ExecutionDecisionID, &t.PermissionSource, &t.Permission, &t.CallerPermission, &t.ReadonlyOwnerApproved, &t.preservePermission, machineFixed)
+	return nil
+}
+func (s *Service) checkExecutionStart(ctx context.Context, t *PlanTask, m Device, r assistantwire.ResolvedLaunchWire, fit models.StartAgent) error {
+	todo, exists := s.todoNow(t.Continues)
+	if !exists {
+		return permconfirm.ErrExecutionPermissionChanged
+	}
+	pred, _ := s.todoPredecessor(ctx, todo)
+	grant, ok := s.continuationExecution(ctx, todo, pred)
+	if err := permconfirm.ValidateExecutionStart(t.Readonly, t.Permission, m.ID, m.Engine, t.Machine, t.ExecutionDecisionID, r, fit, grant, ok); err != nil {
+		return err
+	}
+	return s.bindExecutionGrant(t, grant)
+}
+
+// previewTaskPermission is t's row on the owner's Start card. support judges only whether t's launcher starts its mode,
+// before anything is prepared (task_plan's refusal, the card's placement): it resolves no workspace, and an unsupported
+// row's allowed modes are all its target accepts (permconfirm.EvaluateResolvedPermission); skipDefaults: no start defaults.
+func (s *Service) previewTaskPermission(ctx context.Context, t PlanTask, requested string, support, skipDefaults bool) (p assistantwire.TaskPermissionPreview) {
+	requested = strings.TrimSpace(requested)
+	p = assistantwire.TaskPermissionPreview{Requested: requested, Source: "device", Reason: "unverified", AllowedModes: []string{}, Machine: t.Machine, Workspace: permissionWorkspace(t), RoleHandle: t.Tier, Launcher: t.Launcher, Host: t.Host, Model: t.Model}
+	defer func() {
+		p.Revision = permconfirm.Revision([]any{p, t.Title, t.Prompt, t.Cwd, t.Workspace, t.Capability, t.Continues, t.ExecutionDecisionID})
+	}()
+	if t.ExecutionDecisionID != "" {
+		todo, exists := s.todoNow(t.Continues)
+		pred, _ := s.todoPredecessor(ctx, todo)
+		grant, ok := s.continuationExecution(ctx, todo, pred)
+		if !exists || !ok || grant.ID != t.ExecutionDecisionID || s.bindExecutionGrant(&t, grant) != nil || requested != "" && requested != grant.ExecutionMode {
+			p.Reason = "scope_changed"
+			return p
 		}
-		return errors.New(`role is required: "worker" or "leader"`)
 	}
-	if t.Role != "worker" && t.Role != roleLeader {
-		return fmt.Errorf("role %q is not one: \"worker\" or \"leader\"", t.Role)
+	if t.CallerPermission != nil {
+		t.Permission = strings.TrimSpace(*t.CallerPermission)
 	}
-	if byLeader && t.Role != "worker" {
-		return errors.New(`a task leader plans workers only: role must be "worker"`)
+	readonly := dispatchcap.ReadonlyIntent(t.Readonly, t.Permission, t.Capability)
+	if (readonly || dispatchcap.IsPlanCapability(t.Capability)) && requested != "" && requested != proto.ModePlan {
+		p.Effective, p.Reason = proto.ModePlan, "readonly"
+		return p
+	}
+	if requested != "" {
+		t.Permission, t.CallerPermission = requested, &requested
+	}
+	if err := s.enforceReadonlyRole(ctx, &t, map[string]rolePolicyLookup{}); err != nil {
+		p.Effective, p.Reason = proto.ModePlan, "readonly"
+		return p
+	}
+	if t.backendWorkspace() && p.Workspace == "" && !support {
+		if err := s.resolveTaskWorkspaceForDispatch(ctx, &t, false); err != nil {
+			return p
+		}
+		p.Workspace = permissionWorkspace(t)
+	}
+	managed := func() bool {
+		var cfg string
+		if t.Resolved != nil {
+			cfg = t.Resolved.ConfiguredLegacyMode()
+		}
+		return permconfirm.AgentManagedPermission(ctx, s.models(), s.settings(ctx).DefaultPermissionMode, s.collaborationRolesEnabled(ctx), t.Readonly, t.ExecutionDecisionID, t.Capability, t.Permission, t.PermissionConfirmation != nil, cfg, t.Tier)
+	}
+	if t.Machine == "" || t.Pool != "" || !support && !proto.NodeAbs(p.Workspace) {
+		if t.Pool != "" && s.taskDispatchSpace(ctx, t.Supervisor) == "" && managed() {
+			permconfirm.MarkAgentManaged(&p)
+		}
+		return p
+	}
+	m, ok := s.machineByName(ctx, t.Machine)
+	if !ok || !m.Reachable {
+		return permconfirm.Unverified(p, permconfirm.CauseComputerOffline)
+	}
+	t.Machine, t.MachinePolicy = m.ID, machineFixed
+	if !skipDefaults {
+		if defaults, _, apply := s.taskStartDefaults(ctx, &t); apply {
+			s.applyStartPreset(ctx, &t, t.launchPick(), defaults, map[string]any{}) // sets t's tier
+		}
+	}
+	r, _, fit, _, err := s.resolvePlanTask(ctx, &t, nil, s.taskKeep(ctx, &t), &m)
+	if err != nil || t.Machine != m.ID || string(r.Machine) != m.ID {
+		return p
+	}
+	permconfirm.FillTarget(&p, m.ID, m.Engine, r, fit)
+	if t.backendWorkspace() && t.backendHost() != "" && t.backendHost() != p.Host {
+		return p
+	}
+	permconfirm.EvaluateResolvedPermission(&p, m.ID, m.Engine, r, fit, readonly, t.Readonly, support, t.Permission, t.Capability, t.ExecutionDecisionID, t.PermissionSource, requested, s.settings(ctx).DefaultPermissionMode, t.CallerPermission, func() string { return s.taskPermission(ctx, m.ID, nil) }, managed)
+	return p
+}
+
+// refuseUnstartableCard refuses p when its Start card would show a task nobody can start (permconfirm.RefuseUnstartablePlan).
+func (s *Service) refuseUnstartableCard(ctx context.Context, p *TaskPlan, outcome string) error {
+	rev, err := s.reviewPlanPermissions(ctx, p, nil, planStartOptions{support: true})
+	return permconfirm.RefuseUnstartablePlan(rev.Review(), err, outcome, func(i int) (string, bool) { return p.Tasks[i].Capability, p.Tasks[i].Machine == "" })
+}
+func (s *Service) previewPlanPermissions(w http.ResponseWriter, r *http.Request) {
+	permconfirm.HandlePreview[PlanTask](w, r, fullRole, ownerStart, func(ctx context.Context, id string, edits []PlanTask, skip, allow []int) (assistantwire.PlanPermissionReview, error) {
+		p, err := s.loadPlan(ctx, id)
+		if err != nil {
+			return assistantwire.PlanPermissionReview{}, err
+		}
+		if err := permconfirm.PreviewPlanContext(p.State == planOpen, hasDeferredPermissions(p), p.directWorkerPlan(), errPlanNotOpen); err != nil {
+			return assistantwire.PlanPermissionReview{}, err
+		}
+		rev, err := s.reviewPlanPermissions(ctx, p, edits, planStartOptions{skipIndices: skip, allowOverlapIndices: allow})
+		return rev.Review(), err
+	}, s.writePlanStartErr)
+}
+func (s *Service) handlePlanStart(w http.ResponseWriter, r *http.Request, reviewed bool) {
+	permconfirm.HandleStart[PlanTask](w, r, reviewed, fullRole, ownerStart, s.requestLang, func(ctx context.Context, id string, edits []PlanTask, remember bool, skip, allow []int, perms []assistantwire.TaskPermissionPreview, readyOnly bool) (any, error) {
+		p, err := s.startPlanWithOptions(ctx, id, edits, remember, planStartOptions{skipIndices: skip, allowOverlapIndices: allow, permissions: perms, startReadyOnly: readyOnly})
+		if err != nil {
+			return nil, err
+		}
+		if permconfirm.ShouldRecordPlanOutcome(hasDeferredPermissions(p)) {
+			s.recordSecondOpinionPlanOutcome(ctx, p, assistantwire.SecondOpinionActionApprovedAsIs)
+		}
+		covered := p.State == planDismissed && p.Resolution == planResolutionCovered
+		var msg string
+		if covered && p.directWorkerPlan() {
+			msg = i18n.T(s.requestLang(r), "assistant-tasks.worker_plan_covered")
+		}
+		return permconfirm.NewPlanStartResponse(s.planWithSpace(r.Context(), p), covered, msg, placementSchedulerWarnings(p.Tasks)), nil
+	}, s.writePlanStartErr)
+}
+func (s *Service) reviewPlanPermissions(ctx context.Context, p *TaskPlan, edits []PlanTask, opts planStartOptions) (permconfirm.PlanReview, error) {
+	if len(edits) > len(p.Tasks) {
+		return permconfirm.PlanReview{}, planInvalid{i18n.Err("assistant-tasks.review_permissions")}
+	}
+	return permconfirm.BuildPlanReview(p.Tasks, opts.skipIndices, opts.allowOverlapIndices, p.State == planStarted,
+		func(t PlanTask) bool { return t.Skipped }, func(t PlanTask) bool { return t.PermissionDeferred },
+		func(i int, _ PlanTask) (assistantwire.TaskPermissionPreview, *assistantwire.RolePipelineStage, error) {
+			task := &p.Tasks[i]
+			var requested string
+			if i < len(edits) {
+				before := *task
+				if err := applyTaskEdit(task, edits[i]); err != nil {
+					return assistantwire.TaskPermissionPreview{}, nil, err
+				}
+				if req, restore := permconfirm.FilterStartPermissionEdit(before.Permission, task.Permission); restore {
+					requested, task.Permission, task.CallerPermission = req, before.Permission, before.CallerPermission
+				}
+			}
+			cand := *task
+			var stage *assistantwire.RolePipelineStage
+			if task.RolePipeline != nil && task.RolePipeline.Enabled {
+				pipe, err := s.previewRolePlan(ctx, cand)
+				if err != nil || pipe == nil || len(pipe.Stages) == 0 || pipe.Stages[0].PersonalAgent != nil || cand.ReuseTodo != "" {
+					return permconfirm.UnverifiedPreview(cand.Title, cand.Prompt, cand.Machine, cand.Cwd, cand.Workspace, cand.Launcher, taskRunDir(cand), requested, cand.RolePipeline), nil, nil
+				}
+				st := pipe.Stages[0]
+				stage = &st
+				s.prepareRolePlanStart(ctx, &cand, st, "")
+			}
+			if cand.Machine == "" && cand.Pool == "" && !cand.backendWorkspace() && !cand.containerWorkspace() && s.normalizePlacementConstraints(ctx, &cand) == nil {
+				// Where its launcher starts its mode (with its start defaults' tier), else where placement would: its row says why.
+				starts, plain := newPlacement("auto", "enforce"), newPlacement("auto", "enforce")
+				reason := func(id string) string {
+					return s.previewTaskPermission(ctx, cand.on(id), requested, true, false).Reason
+				}
+				starts.startable = func(id string) bool { return reason(id) != "unsupported" }
+				for _, pl := range []*placement{starts, plain} {
+					if m, ok := s.recommendPlanMachine(ctx, cand, pl); ok {
+						cand.Machine = m.ID
+						break
+					}
+				}
+				if cand.Machine == "" {
+					cand.Machine = permconfirm.NoComputerStarts(plain.considered, reason)
+				}
+			}
+			if cand.Machine != "" && cand.Pool == "" && !cand.backendWorkspace() && !opts.support && s.placeTask(ctx, &cand) {
+				if cand.ReservedTodoID == "" {
+					cand.ReservedTodoID = firstNonEmpty(cand.ReuseTodo, cand.TodoID, "todo_"+permconfirm.Revision([]any{p.ID, i})[:16])
+				}
+				if err := s.normalizeDispatchWorkspace(ctx, "", p.Conversation, &cand); err != nil || s.resolveTaskWorkspace(ctx, &cand) != nil {
+					return permconfirm.UnverifiedPreview(cand.Title, cand.Prompt, cand.Machine, cand.Cwd, cand.Workspace, cand.Launcher, taskRunDir(cand), requested, cand.RolePipeline), nil, nil
+				}
+			}
+			fresh := s.previewTaskPermission(ctx, cand, requested, opts.support, opts.support)
+			if opts.support && fresh.Reason == "unsupported" { // judged again as its start will be: with its start defaults' tier
+				fresh = s.previewTaskPermission(ctx, cand, requested, true, false)
+			}
+			if fresh.Reason == "" && !opts.support {
+				p.Tasks[i].ReservedTodoID = cand.ReservedTodoID
+			}
+			if task.RolePipeline != nil {
+				fresh.Revision = permconfirm.Revision([]any{fresh.Revision, task.RolePipeline, stage})
+			}
+			if !opts.support {
+				var snapshot string
+				if draft := cand.dispatchedWorkspace; draft != nil && draft.Plan() != nil {
+					snapshot = draft.Plan().Source.Repositories.Digest
+				}
+				binding := permconfirm.ReviewWorktree(&fresh, cand.Cwd, cand.Workspace, cand.WorkspaceResolved, snapshot, s.managedWorkspace().CheckoutIdentity(ctx, cand.Machine))
+				if opts.permissions != nil {
+					task.confirmedWorktree = binding
+				}
+			}
+			return fresh, stage, nil
+		},
+		func(t PlanTask) []string { return t.After }, func(t PlanTask) string { return t.PartOf },
+		func(t PlanTask) string { return t.ReservedTodoID }, func(t PlanTask) string { return t.ReuseTodo },
+		planproposal.StartIndices, func(err error) error { return planInvalid{err} })
+}
+func (s *Service) confirmPlanPermissions(ctx context.Context, p *TaskPlan, edits []PlanTask, opts *planStartOptions) error {
+	rev, err := s.reviewPlanPermissions(ctx, p, edits, *opts)
+	if err != nil {
+		return err
+	}
+	opts.excluded = make(map[int]bool)
+	return permconfirm.ConfirmPlanTasks(ctx, opts.permissions, rev, opts.startReadyOnly, p.State == planStarted, p.Tasks,
+		func(t *PlanTask) bool { return t.PermissionDeferred }, func(t *PlanTask) bool { return t.Skipped }, opts.skipIndices,
+		func(i int) { opts.excluded[i] = true }, func(t *PlanTask, d bool) { t.PermissionDeferred = d },
+		func(i int, t *PlanTask, st assistantwire.RolePipelineStage) {
+			if opts.pipelineReadonly == nil {
+				opts.pipelineReadonly = make(map[int]bool)
+			}
+			opts.pipelineReadonly[i] = dispatchcap.ReadonlyIntent(t.Readonly, t.Permission, t.Capability)
+			s.prepareRolePlanStart(ctx, t, st, "")
+		},
+		func(t *PlanTask, fresh assistantwire.TaskPermissionPreview) {
+			permconfirm.ApplyConfirmedTask(fresh, &t.PermissionConfirmation, &t.PermissionDeferred, &t.Permission, &t.PermissionSource, &t.Machine, &t.MachinePolicy, &t.NativePermission, &t.CallerPermission, &t.preservePermission, &t.Readonly, &t.Capability, machineFixed)
+		})
+}
+func (s *Service) saveAdmittedTasks(ctx context.Context, p *TaskPlan, opts planStartOptions, reviewed *TaskPlan) (bool, error) {
+	if len(opts.excluded) == 0 && reviewed == nil { // reviewed: a permission resume claiming its deferred tasks
+		return s.movePlan(ctx, p, planStarted)
+	}
+	s.tasks.planEdits.acquire(p.ID)
+	defer s.tasks.planEdits.release(p.ID)
+	saved, err := permconfirm.RetrySavePlan(3, func() (bool, error) {
+		cur, err := s.loadPlan(ctx, p.ID)
+		if err != nil {
+			return false, err
+		}
+		if cur.State != planStarted || len(cur.Tasks) != len(p.Tasks) || reviewed != nil && !permconfirm.ResumedUnchanged(cur.Tasks, reviewed.Tasks, opts.excluded, marshalPlanTasks) {
+			return false, errPlanNotOpen
+		}
+		for i := range opts.excluded {
+			p.Tasks[i] = cur.Tasks[i]
+		}
+		return s.movePlanVersion(ctx, p, planStarted, &cur.UpdatedAt)
+	})
+	if err == nil && !saved {
+		return false, errPlanNotOpen
+	}
+	return saved, err
+}
+
+func (t *PlanTask) launchConfirmation() (*assistantwire.TaskPermissionPreview, error) {
+	return t.confirmedWorktree.Target(t.PermissionConfirmation, t.Machine, t.Cwd, t.Workspace, t.WorkspaceResolved)
+}
+
+func (s *Service) checkRetryPermissions(ctx context.Context, t PlanTask) error {
+	if t.PermissionConfirmation == nil {
+		return nil
+	}
+	target, err := t.launchConfirmation()
+	if err != nil {
+		return err
+	}
+	fresh := s.previewTaskPermission(ctx, t, target.Effective, false, false)
+	if fresh.Reason != "" || !permconfirm.SameTarget(*target, fresh) {
+		return permconfirm.ErrExecutionPermissionChanged
 	}
 	return nil
 }
+
+func (t *PlanTask) checkRole(byLeader bool) error { return planproposal.CheckRole(t.Role, byLeader) }
 
 // planPushOver: a plan card is decided anywhere (Start, Don't start, a withdrawal). Its push carried the plan's id as
 // its card (Notification.CardID), so the card is over everywhere at once (resolveCard).
 func (s *Service) planPushOver(id string) { s.resolveCard(id) }
 
-// planSupervisorOrchestrates says whether the dispatching conversation may auto-start tasks without asking the user to
-// click Start: the caller holds a supervision role (main unless mainPlansWait is set, direction/space lead, background
-// supervisor, or a recorded supervision role) AND its capability ceiling covers every task in tasks (design 3.4 / G5).
+// planSupervisorOrchestrates requires a supervision role and a ceiling covering every task.
 func (s *Service) planSupervisorOrchestrates(ctx context.Context, machine, sessionID string, tasks []PlanTask) bool {
-	if !s.hasPlanSupervisionRole(ctx, machine, sessionID) {
-		return false
-	}
-	return s.planCapabilityCovers(ctx, machine, sessionID, tasks)
+	return s.hasPlanSupervisionRole(ctx, machine, sessionID) && s.planCapabilityCovers(ctx, machine, sessionID, tasks)
 }
-
 func (s *Service) hasPlanSupervisionRole(ctx context.Context, machine, sessionID string) bool {
-	if sessionID == "" {
-		return false
-	}
-	if s.isLeader(ctx, sessionID) {
-		return true
-	}
-	if machine != "" {
-		if s.isMainOn(ctx, machine, sessionID) {
-			return !s.mainPlansWait
-		}
-		if s.isBackgroundCallerOn(ctx, machine, sessionID) {
-			return true
-		}
-	} else {
-		if s.isMain(ctx, sessionID) {
-			return !s.mainPlansWait
-		}
-		if s.isBackground(ctx, sessionID) {
-			return true
-		}
-	}
-	home := machine
-	if home == "" {
-		home = s.directionMachine(ctx, s.settings(ctx), sessionID)
-	}
-	if home != "" {
-		if role, ok := s.workingSupervisionRole(ctx, home, sessionID); ok {
-			if role.IsMain() {
-				return !s.mainPlansWait
+	home := cmp.Or(machine, s.directionMachine(ctx, s.settings(ctx), sessionID))
+	isMain := machine == "" && s.isMain(ctx, sessionID) || machine != "" && s.isMainOn(ctx, machine, sessionID)
+	isBg := machine == "" && s.isBackground(ctx, sessionID) || machine != "" && s.isBackgroundCallerOn(ctx, machine, sessionID)
+	return permconfirm.HasPlanSupervisionRole(sessionID, home,
+		func() bool { _, g, err := s.guestOf(ctx, home, sessionID); return err != nil || g },
+		s.supervisionRoleOf(ctx, sessionID).IsLeader(), isMain, s.mainPlansWait, isBg,
+		func() (bool, bool) {
+			if r, ok := s.workingSupervisionRole(ctx, home, sessionID); ok {
+				return true, r.IsMain()
 			}
-			return true
-		}
-	}
-	return false
+			return false, false
+		})
 }
-
-const (
-	planCapReadonly  = 0
-	planCapWorkspace = 1
-	planCapFull      = 2
-)
-
-// planCallerCapabilityCeiling returns the caller's attested or session capability ceiling: readonly (0),
-// workspace (1), or full (2). When neither a live SourcePermission proof nor a session permission mode is present,
-// the caller is treated as unrestricted (preserving existing manager-internal behavior).
-func (s *Service) planCallerCapabilityCeiling(ctx context.Context, machine, sessionID string) int {
-	if proof := devicewire.SourcePermissionFrom(ctx); proof.Valid() && proof.Session == sessionID {
-		switch proof.Class {
-		case "bypass":
-			return planCapFull
-		case "prompting":
-			return planCapWorkspace
-		default:
-			return planCapReadonly
-		}
-	}
-	home := machine
-	if home == "" {
-		home = s.directionMachine(ctx, s.settings(ctx), sessionID)
-	}
+func (s *Service) callerCapabilityCeiling(ctx context.Context, machine, sessionID string, assistantEntry ...bool) (string, string) {
+	machine = s.canonical(machine)
+	resolved, resOK := s.resolvedLaunchFor(ctx, machine, sessionID)
+	readonly, roErr := s.isReadonlyTaskSession(ctx, machine, sessionID)
+	proof := devicewire.SourcePermissionFrom(ctx)
+	home := cmp.Or(machine, s.directionMachine(ctx, s.settings(ctx), sessionID))
+	c, ok := proto.Session{}, false
 	if home != "" {
-		c, ok := s.nodeSession(home, sessionID)
+		c, ok = s.nodeSession(home, sessionID)
 		if !ok && !s.isMain(ctx, sessionID) {
 			c, ok = s.session(ctx, home, sessionID)
 		}
-		if ok && c.PermissionMode != "" {
-			switch c.PermissionMode {
-			case "bypassPermissions":
-				return planCapFull
-			case "default", "acceptEdits", "auto":
-				return planCapWorkspace
-			case "plan":
-				return planCapReadonly
-			}
-		}
 	}
-	return planCapFull
+	trusted := (len(assistantEntry) > 0 && assistantEntry[0] && !s.dispatchedAgent(ctx, machine, sessionID)) || s.isMain(ctx, sessionID) || s.supervisionRoleOf(ctx, sessionID).IsLeader() || ok && c.Assistant
+	return permconfirm.CallerCapabilityCeiling(sessionID, resOK, resolved.Capability, resolved.LegacyMode, roErr != nil, readonly, proof.Valid() && proof.Session == sessionID, proof.Class, trusted, c.PermissionMode)
+}
+func (s *Service) planCallerCapabilityCeiling(ctx context.Context, machine, sessionID string) int {
+	level, _ := s.callerCapabilityCeiling(ctx, machine, sessionID, true)
+	return dispatchcap.PlanCeilingRank(level)
 }
 
-// planCapabilityCovers says whether the caller's attested or session capability level covers every task in tasks:
-// readonly (0) covers only read-only/plan tasks, workspace (1) covers writable tasks without bypassPermissions, and
-// full (2) covers everything.
 func (s *Service) planCapabilityCovers(ctx context.Context, machine, sessionID string, tasks []PlanTask) bool {
-	ceiling := s.planCallerCapabilityCeiling(ctx, machine, sessionID)
-	for _, t := range tasks {
-		if t.Skipped {
-			continue
-		}
-		need := planCapWorkspace
-		switch {
-		case t.Readonly && (t.CallerPermission == nil || *t.CallerPermission != "bypassPermissions"):
-			need = planCapReadonly
-		case t.Permission == "bypassPermissions":
-			need = planCapFull
-		case t.Permission == "plan":
-			need = planCapReadonly
-		}
-		if need > ceiling {
-			return false
-		}
-	}
-	return true
+	return permconfirm.PlanCapabilityCovers(s.planCallerCapabilityCeiling(ctx, machine, sessionID), len(tasks), func(i int) (bool, bool, string, string, bool) {
+		t := tasks[i]
+		return t.Skipped, t.Readonly, t.Permission, t.Capability, t.CallerPermission != nil && *t.CallerPermission == "bypassPermissions"
+	})
+}
+
+func (s *Service) planFleetAutonomyAllowed(ctx context.Context, machine, sessionID, space string, tasks []PlanTask) bool {
+	homes := s.trustHomes(ctx)
+	return permconfirm.PlanFleetAutonomyAllowed(len(tasks), space, s.trustedInternalCaller(ctx, machine, sessionID), s.planCapabilityCovers(ctx, machine, sessionID, tasks),
+		func(i int) (bool, bool, string, string, string, string) {
+			t := tasks[i]
+			h := homes[t.Machine]
+			return t.Skipped, s.confirmedFleetMachine(ctx, t.Machine), t.Cwd, taskRunDir(t), h.home, h.real
+		})
 }
 
 func quotaPreviewNotes(lang i18n.Lang, tasks []PlanTask, notes []string) string {
-	var out strings.Builder
-	for i, task := range tasks {
-		if i >= len(notes) || notes[i] == "" || task.Error != "" || task.Dispatch != nil {
-			continue
+	return permconfirm.QuotaPreviewNotes(lang, len(tasks), func(i int) (string, string, string, bool) {
+		var n string
+		if i < len(notes) {
+			n = notes[i]
 		}
-		out.WriteString("\n" + task.Title + ": " + i18n.T(lang, "assistant-tasks.quota_preview", i18n.Args{"route": notes[i]}))
-	}
-	return out.String()
+		return tasks[i].Title, n, tasks[i].Error, tasks[i].Dispatch != nil
+	})
 }
 
-// taskPlanRoutingNotes carries the recorded skip reasons into a synchronous task_plan receipt.
-func taskPlanRoutingNotes(tasks []PlanTask) string {
+// taskPlanRoutingNotes carries the recorded routing and read-only fallback reasons into a synchronous task_plan receipt.
+func taskPlanRoutingNotes(lang i18n.Lang, tasks []PlanTask) string {
 	var b strings.Builder
 	for _, task := range tasks {
-		if task.Dispatch == nil {
-			continue
-		}
-		if note := task.Dispatch.QuotaNote; note != "" {
-			b.WriteString("\n" + task.Title + ": " + note)
-		}
-		// Plans read back from storage decode argument arrays as []any.
-		raw, _ := json.Marshal(task.Dispatch.Args["passed_over_reasons"])
-		var reasons []string
-		_ = json.Unmarshal(raw, &reasons)
-		for _, reason := range reasons {
-			b.WriteString("\n" + task.Title + ": " + reason)
+		task.Dispatch.WriteReceiptNotes(&b, task.Title)
+		if task.Resolved != nil {
+			if note := models.FormatReadonlyFallbackReceipt(*task.Resolved, lang); note != "" {
+				fmt.Fprintf(&b, "\n%s: %s", task.Title, note)
+			}
 		}
 	}
 	return b.String()
+}
+
+// confirmedExecution returns only an owner-confirmed launch for the current
+// assignment. A conversation's mode or a previous plan is never a task grant.
+func (s *Service) confirmedExecution(ctx context.Context, todo Todo) (*PlanTask, error) {
+	p, i, err := s.findPlanAssignment(ctx, todo, nil)
+	if err != nil || p == nil && todo.PlanID == "" {
+		return nil, err
+	}
+	if p == nil {
+		p, err = s.loadPlan(ctx, todo.PlanID)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if i < 0 {
+		// A failed dispatch can leave only a reservation. A direct retry
+		// may proceed on its own authority, never on a reserved grant.
+		for _, t := range p.Tasks {
+			if t.ReservedTodoID == todo.ID && t.TodoID == "" && t.PermissionConfirmation == nil && t.ExecutionDecisionID == "" && !t.PermissionDeferred {
+				return nil, nil
+			}
+		}
+		return nil, permconfirm.ErrExecutionPermissionChanged
+	}
+	t := p.Tasks[i]
+	if err := permconfirm.CheckStartPreconditions(t.PermissionDeferred, t.PermissionConfirmation, t.Permission, t.CallerPermission); err != nil {
+		return nil, err
+	}
+	if t.PermissionConfirmation == nil && t.ExecutionDecisionID == "" {
+		return nil, nil
+	}
+	// Unconfirmed continuations run under the current caller after a handoff.
+	if err := permconfirm.ValidateReplacementOwner(p.Conversation, todo.Origin, t.Supervisor, supervisorOf(todo), func() string {
+		lead, _ := s.defaultPlanSupervisor(ctx, p.Conversation, t.Parent)
+		return lead
+	}); err != nil {
+		return nil, err
+	}
+	// Recovered stage sessions also use this assignment, without a new launch.
+	if _, err := t.launchConfirmation(); err != nil {
+		return nil, err
+	}
+	return &t, nil
+}
+
+// Replacements must pass the same target and permission checks as the original
+// launch. Do this before sending the stage prompt, including on session reuse.
+func (s *Service) checkReplacement(ctx context.Context, t *PlanTask, m Device, r assistantwire.ResolvedLaunchWire, fit models.StartAgent, cwd string) error {
+	if t == nil {
+		return nil
+	}
+	if t.ExecutionDecisionID != "" {
+		if err := s.checkExecutionStart(ctx, t, m, r, fit); err != nil {
+			return err
+		}
+		if taskRunDir(*t) != cwd {
+			return permconfirm.ErrExecutionPermissionChanged
+		}
+	}
+	target, err := t.launchConfirmation()
+	if err != nil {
+		return err
+	}
+	return permconfirm.ValidateTaskPermissionStart(target, t.Readonly, t.Permission, t.Capability, m.ID, m.Engine, cwd, t.backendHost(), r, fit)
+}
+
+func (t *PlanTask) replacementPermission() (mode, planCap string) {
+	if t == nil {
+		return "", ""
+	}
+	return t.Permission, dispatchcap.PlanLaunchCapability(t.Readonly, t.Permission, t.Capability)
+}
+
+func (t *PlanTask) checkReplacementParams(params map[string]any) error {
+	if t == nil {
+		return nil
+	}
+	target, err := t.launchConfirmation()
+	if err != nil {
+		return err
+	}
+	return permconfirm.CheckLaunchParams(t.ExecutionDecisionID, target, taskRunDir(*t), t.Permission, params)
+}
+
+// Some runtimes omit the native mode. Interrupt a contradictory receipt
+// before publishing the worker. Custody already records late responses.
+func (s *Service) checkStartedPermission(ctx context.Context, t *PlanTask, machine string, sess proto.Session, live bool) error {
+	if t == nil || t.PermissionConfirmation == nil && t.ExecutionDecisionID == "" || dispatchcap.ReadonlyIntent(t.Readonly, t.Permission, t.Capability) ||
+		permconfirm.MatchesWorkerMode(t.Permission, t.Capability, sess.PermissionMode, live) {
+		return nil
+	}
+	if sess.SessionID != "" {
+		ictx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if err := s.call(ictx, machine, deviceSessionInterrupt, map[string]any{"session_id": sess.SessionID}, nil); err != nil {
+			return fmt.Errorf("%w (%s: %v)", permconfirm.ErrExecutionPermissionChanged, sess.SessionID, err)
+		}
+	}
+	return fmt.Errorf("%w (%s)", permconfirm.ErrExecutionPermissionChanged, sess.SessionID)
 }

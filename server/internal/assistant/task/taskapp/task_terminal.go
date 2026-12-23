@@ -2,6 +2,8 @@ package taskapp
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"maps"
 	"slices"
 	"strings"
@@ -16,7 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/domainkit/instant"
 )
 
-// TerminalEvent carries a task's terminal or non-terminal progress transition snapshot to Inbox re-evaluation.
+// TerminalEvent carries a task's terminal, non-terminal progress, or recovery transition snapshot to Inbox re-evaluation.
 // Fields remain unexported so application packages do not declare exported data records.
 type TerminalEvent struct {
 	taskID          string
@@ -27,6 +29,7 @@ type TerminalEvent struct {
 	eventKind       inboxfollow.TaskEventKind
 	personal        bool
 	progress        bool
+	recovery        bool
 	progressKind    inboxfollow.TaskProgressKind
 	transitionKey   string
 }
@@ -61,6 +64,21 @@ func NewProgressEvent(taskID, title, summary, legacyInboxItem, transitionKey str
 		progress:        true,
 		progressKind:    kind,
 		transitionKey:   strings.TrimSpace(transitionKey),
+	}
+}
+
+// NewRecoveryEvent constructs a non-terminal task recovery event emitted when a task transitions
+// out of blocked/needs_owner into a healthy state. Terminal events strictly outrank recovery events.
+func NewRecoveryEvent(taskID, title, legacyInboxItem string, eventAt time.Time) TerminalEvent {
+	if eventAt.IsZero() {
+		eventAt = time.Now().UTC()
+	}
+	return TerminalEvent{
+		taskID:          strings.TrimSpace(taskID),
+		title:           title,
+		legacyInboxItem: strings.TrimSpace(legacyInboxItem),
+		eventAt:         eventAt.UTC(),
+		recovery:        true,
 	}
 }
 
@@ -103,7 +121,7 @@ func NewTodoTerminalEvent(
 	return NewTerminalEvent(taskID, title, summary, legacyInboxItem, at, cancelled, startError)
 }
 
-// Valid reports whether e identifies a valid terminal or progress event.
+// Valid reports whether e identifies a valid terminal, progress, or recovery event.
 func (e TerminalEvent) Valid() bool {
 	if e.taskID == "" {
 		return false
@@ -115,8 +133,13 @@ func (e TerminalEvent) Valid() bool {
 	return true
 }
 
-// IsProgress reports whether e is a non-terminal progress event rather than a terminal transition.
+// IsProgress reports whether e is a non-terminal progress event rather than a terminal or recovery transition.
 func (e TerminalEvent) IsProgress() bool { return e.progress }
+
+// IsRecovery reports whether e is a non-terminal recovery transition out of blocked/needs_owner.
+func (e TerminalEvent) IsRecovery() bool { return e.recovery }
+
+func (e TerminalEvent) isNonTerminal() bool { return e.progress || e.recovery }
 
 // ProgressKind returns the closed core TaskProgressKind for a progress event.
 func (e TerminalEvent) ProgressKind() inboxfollow.TaskProgressKind { return e.progressKind }
@@ -136,8 +159,8 @@ func (e TerminalEvent) EventAt() time.Time { return e.eventAt }
 // EventKind returns the closed core TaskEventKind for this transition.
 func (e TerminalEvent) EventKind() inboxfollow.TaskEventKind { return e.eventKind }
 
-// IsDone reports whether the task transitioned to normal completion (not cancelled or failed_start).
-func (e TerminalEvent) IsDone() bool { return !e.progress && e.eventKind.IsDone() }
+// IsDone reports whether the task transitioned to normal completion (not cancelled, failed_start, progress, or recovery).
+func (e TerminalEvent) IsDone() bool { return !e.progress && !e.recovery && e.eventKind.IsDone() }
 
 // WithPersonal returns a copy of e marked as originating from an ItemTypePersonal todo.
 func (e TerminalEvent) WithPersonal(personal bool) TerminalEvent {
@@ -193,16 +216,23 @@ func (e TerminalEvent) SanitizedProgress() inboxfollowadapt.Record {
 	)
 }
 
+// SanitizedRecovery returns prompt-safe metadata and chain copy key/detail for recovery events.
+func (e TerminalEvent) SanitizedRecovery() inboxfollowadapt.Record {
+	return inboxfollowadapt.SanitizeTaskRecovery(wire.TaskID(e.taskID), e.title)
+}
+
 const maxTerminalQueueDepth = 256
 
 // TerminalQueue serializes asynchronous task-terminal re-evaluation workers with bounded depth,
 // per-task coalescing, and clean shutdown draining without leaking goroutines or slice backing arrays.
 type TerminalQueue struct {
-	mu     sync.Mutex
-	cond   *sync.Cond
-	queue  []TerminalEvent
-	busy   bool
-	closed bool
+	mu       sync.Mutex
+	cond     *sync.Cond
+	queue    []TerminalEvent
+	drained  []TerminalEvent
+	restored []TerminalEvent
+	busy     bool
+	closed   bool
 }
 
 func (q *TerminalQueue) condLocked() *sync.Cond {
@@ -221,34 +251,62 @@ func (q *TerminalQueue) Enqueue(ev TerminalEvent, run func(TerminalEvent)) {
 	}
 	q.mu.Lock()
 	if q.closed {
+		if len(q.drained) < maxTerminalQueueDepth {
+			q.drained = append(q.drained, ev)
+		}
 		q.mu.Unlock()
 		return
 	}
 	coalesced := false
-	for i := range q.queue {
-		if q.queue[i].taskID == ev.taskID {
-			// Terminal events strictly outrank non-terminal progress events for the same task:
-			// a stale progress signal must never overwrite an already-queued terminal transition.
-			if !q.queue[i].progress && ev.progress {
+	evNonTerminal := ev.isNonTerminal()
+	if !evNonTerminal {
+		// Terminal events strictly outrank and clear all pending entries (terminal, progress, and recovery)
+		// for the same task so a stale non-terminal signal can never trail behind a terminal transition.
+		dst := 0
+		for _, cur := range q.queue {
+			if cur.taskID == ev.taskID {
+				if !coalesced {
+					q.queue[dst] = ev
+					dst++
+					coalesced = true
+				}
+				continue
+			}
+			q.queue[dst] = cur
+			dst++
+		}
+		clear(q.queue[dst:])
+		q.queue = q.queue[:dst]
+	} else {
+		// Coalesce non-terminal events per (taskID, isRecovery) separately so a runtime recovery
+		// cannot clobber an unconsumed supervision blocked/needs_owner signal (or vice versa),
+		// while terminal events already queued for taskID strictly win.
+		for i := range q.queue {
+			if q.queue[i].taskID != ev.taskID {
+				continue
+			}
+			if !q.queue[i].isNonTerminal() {
 				coalesced = true
 				break
 			}
-			q.queue[i] = ev
-			coalesced = true
-			break
+			if q.queue[i].recovery == ev.recovery {
+				q.queue[i] = ev
+				coalesced = true
+				break
+			}
 		}
 	}
 	if !coalesced {
 		if len(q.queue) >= maxTerminalQueueDepth {
 			dropIdx := -1
 			for i := range q.queue {
-				if q.queue[i].progress {
+				if q.queue[i].isNonTerminal() {
 					dropIdx = i
 					break
 				}
 			}
-			if dropIdx < 0 && ev.progress {
-				// Queue is saturated with higher-priority terminal events; drop incoming progress signal.
+			if dropIdx < 0 && evNonTerminal {
+				// Queue is saturated with higher-priority terminal events; drop incoming non-terminal signal.
 				q.mu.Unlock()
 				return
 			}
@@ -313,15 +371,166 @@ func (q *TerminalQueue) Wait() {
 	}
 }
 
-// CloseAndWait prevents new dispatches, clears pending backlog, and waits for any active worker.
+// CloseAndWait prevents new dispatches, preserves pending backlog for handover snapshot, and waits for any active worker.
 func (q *TerminalQueue) CloseAndWait() {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.closed = true
+	if len(q.queue) > 0 {
+		q.drained = append(q.drained[:0], q.queue...)
+	}
 	clear(q.queue)
 	q.queue = nil
 	for q.busy {
 		q.condLocked().Wait()
+	}
+}
+
+type terminalEventWire struct {
+	Task          string    `json:"task"`
+	Title         string    `json:"title,omitempty"`
+	Summary       string    `json:"summary,omitempty"`
+	LegacyItem    string    `json:"legacy_item,omitempty"`
+	EventAt       time.Time `json:"event_at"`
+	EventTag      string    `json:"event_tag,omitempty"`
+	Personal      bool      `json:"personal,omitempty"`
+	Progress      bool      `json:"progress,omitempty"`
+	Recovery      bool      `json:"recovery,omitempty"`
+	ProgressTag   string    `json:"progress_tag,omitempty"`
+	TransitionKey string    `json:"transition_key,omitempty"`
+}
+
+type terminalQueueSnapshotV1 struct {
+	Events []terminalEventWire `json:"events,omitempty"`
+}
+
+// HandoverSnapshot encodes all queued, drained-on-close, and un-replayed restored Inbox task events.
+func (q *TerminalQueue) HandoverSnapshot(_ context.Context) (int, []byte, error) {
+	if q == nil {
+		return 1, []byte("{}"), nil
+	}
+	q.mu.Lock()
+	combined := make([]TerminalEvent, 0, len(q.restored)+len(q.drained)+len(q.queue))
+	combined = append(combined, q.restored...)
+	combined = append(combined, q.drained...)
+	combined = append(combined, q.queue...)
+	q.mu.Unlock()
+
+	if len(combined) > maxTerminalQueueDepth {
+		combined = combined[len(combined)-maxTerminalQueueDepth:]
+	}
+	snap := terminalQueueSnapshotV1{Events: make([]terminalEventWire, 0, len(combined))}
+	for _, ev := range combined {
+		if !ev.Valid() {
+			continue
+		}
+		w := terminalEventWire{
+			Task:          ev.taskID,
+			Title:         ev.title,
+			Summary:       ev.summary,
+			LegacyItem:    ev.legacyInboxItem,
+			EventAt:       ev.eventAt.UTC(),
+			Personal:      ev.personal,
+			Progress:      ev.progress,
+			Recovery:      ev.recovery,
+			TransitionKey: ev.transitionKey,
+		}
+		switch {
+		case ev.progress:
+			if ev.progressKind.IsBlocked() {
+				w.ProgressTag = "blocked"
+			} else if ev.progressKind.IsNeedsOwner() {
+				w.ProgressTag = "needs_owner"
+			}
+		case !ev.recovery:
+			switch {
+			case ev.eventKind.IsCancelled():
+				w.EventTag = "cancelled"
+			case ev.eventKind.IsFailedStart():
+				w.EventTag = "failed_start"
+			default:
+				w.EventTag = "done"
+			}
+		}
+		snap.Events = append(snap.Events, w)
+	}
+	raw, err := json.Marshal(snap)
+	return 1, raw, err
+}
+
+// HandoverRestore decodes Inbox task events into q's restored buffer without triggering side effects during Stage A.
+func (q *TerminalQueue) HandoverRestore(_ context.Context, version int, payload []byte) error {
+	if q == nil || len(payload) == 0 {
+		return nil
+	}
+	if version != 1 {
+		return fmt.Errorf("inbox_task_events: unsupported version %d", version)
+	}
+	var snap terminalQueueSnapshotV1
+	if err := json.Unmarshal(payload, &snap); err != nil {
+		return err
+	}
+	cut := time.Now().Add(-24 * time.Hour)
+	events := make([]TerminalEvent, 0, len(snap.Events))
+	for _, w := range snap.Events {
+		if !w.EventAt.IsZero() && w.EventAt.Before(cut) {
+			continue
+		}
+		var ev TerminalEvent
+		switch {
+		case w.Progress:
+			var pk inboxfollow.TaskProgressKind
+			switch w.ProgressTag {
+			case "blocked":
+				pk = inboxfollow.TaskProgressKindBlocked()
+			case "needs_owner":
+				pk = inboxfollow.TaskProgressKindNeedsOwner()
+			default:
+				continue
+			}
+			ev = NewProgressEvent(w.Task, w.Title, w.Summary, w.LegacyItem, w.TransitionKey, w.EventAt, pk)
+		case w.Recovery:
+			ev = NewRecoveryEvent(w.Task, w.Title, w.LegacyItem, w.EventAt)
+		default:
+			cancelled := w.EventTag == "cancelled"
+			startErr := ""
+			if w.EventTag == "failed_start" {
+				startErr = w.Summary
+				if startErr == "" {
+					startErr = "failed_start"
+				}
+			}
+			ev = NewTerminalEvent(w.Task, w.Title, w.Summary, w.LegacyItem, w.EventAt, cancelled, startErr)
+		}
+		ev = ev.WithPersonal(w.Personal)
+		if ev.Valid() {
+			events = append(events, ev)
+		}
+	}
+	if len(events) > maxTerminalQueueDepth {
+		events = events[len(events)-maxTerminalQueueDepth:]
+	}
+	q.mu.Lock()
+	q.restored = events
+	q.mu.Unlock()
+	return nil
+}
+
+// ReplayRestored drains any restored handover events and passes each to dispatch.
+func (q *TerminalQueue) ReplayRestored(dispatch func(TerminalEvent)) {
+	if q == nil || dispatch == nil {
+		return
+	}
+	q.mu.Lock()
+	if len(q.restored) == 0 || q.closed {
+		q.mu.Unlock()
+		return
+	}
+	events := q.restored
+	q.restored = nil
+	q.mu.Unlock()
+	for _, ev := range events {
+		dispatch(ev)
 	}
 }
 
@@ -423,7 +632,7 @@ func ReconcileTaskTerminal(
 	legacyBacklinks map[string][]string,
 	apply func(ev TerminalEvent, sanitized inboxfollowadapt.Record, candidateIDs []string, otherOpen map[string]bool),
 ) {
-	if !ev.Valid() || ev.IsProgress() || apply == nil || (ev.IsPersonal() && !ev.IsDone()) {
+	if !ev.Valid() || ev.isNonTerminal() || apply == nil || (ev.IsPersonal() && !ev.IsDone()) {
 		return
 	}
 	legacyBacklink := ev.LegacyInboxItem()
@@ -474,6 +683,279 @@ func ReconcileTaskProgress(
 		return
 	}
 	apply(ev, ev.SanitizedProgress(), ids)
+}
+
+// RecoveryCandidate identifies one in-memory follow_up_ask Inbox item targeting a task along with whether
+// a legacy task backlink/pointer confirms it when no governed task_links row exists.
+// Fields remain unexported so application packages do not declare exported data records.
+type RecoveryCandidate struct {
+	itemID          string
+	legacyConfirmed bool
+}
+
+// NewRecoveryCandidate builds a RecoveryCandidate for task-recovery link confirmation checks.
+func NewRecoveryCandidate(itemID string, legacyConfirmed bool) RecoveryCandidate {
+	return RecoveryCandidate{itemID: strings.TrimSpace(itemID), legacyConfirmed: legacyConfirmed}
+}
+
+func confirmedRecoveryCandidateIDs(ctx context.Context, store platform.Store, taskID, legacyInboxItem string, candidates []RecoveryCandidate) []string {
+	var out []string
+	seen := make(map[string]bool, len(candidates))
+	legacyInboxItem = strings.TrimSpace(legacyInboxItem)
+	for _, c := range candidates {
+		if c.itemID == "" || seen[c.itemID] {
+			continue
+		}
+		seen[c.itemID] = true
+		legacy := c.legacyConfirmed || (legacyInboxItem != "" && c.itemID == legacyInboxItem)
+		if InboxTaskLinkConfirmedForFollow(ctx, store, taskID, c.itemID, legacy) {
+			out = append(out, c.itemID)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+// ReconcileTaskRecovery filters candidate follow_up_ask items through confirmed task-link governance
+// and invokes apply with sanitized recovery metadata for one real-time task recovery transition.
+func ReconcileTaskRecovery(
+	ctx context.Context,
+	store platform.Store,
+	ev TerminalEvent,
+	healthy bool,
+	candidates []RecoveryCandidate,
+	apply func(ev TerminalEvent, sanitized inboxfollowadapt.Record, candidateIDs []string),
+) {
+	if !ev.Valid() || !ev.IsRecovery() || !healthy || len(candidates) == 0 || apply == nil {
+		return
+	}
+	ids := confirmedRecoveryCandidateIDs(ctx, store, ev.TaskID(), ev.LegacyInboxItem(), candidates)
+	if len(ids) == 0 {
+		return
+	}
+	apply(ev, ev.SanitizedRecovery(), ids)
+}
+
+// ReconcileFollowUpAskTasks runs periodic catch-up recovery over tasks targeted by in-memory follow_up_ask items.
+// Tasks that are unhealthy, idle/stalled, or have no durable progress timestamp are skipped before any link store read.
+func ReconcileFollowUpAskTasks(
+	ctx context.Context,
+	store platform.Store,
+	byTask map[string][]RecoveryCandidate,
+	now time.Time,
+	loadTask func(taskID string) (title, legacyInboxItem string, snap TaskRecoverySnapshot, ok bool),
+	apply func(taskID string, sanitized inboxfollowadapt.Record, candidateIDs []string, activelyAdvancing bool, progressAt time.Time),
+) {
+	if len(byTask) == 0 || loadTask == nil || apply == nil {
+		return
+	}
+	for _, taskID := range slices.Sorted(maps.Keys(byTask)) {
+		title, legacyInboxItem, snap, ok := loadTask(taskID)
+		if !ok {
+			continue
+		}
+		healthy, activelyAdvancing, progressAt := EvaluateTaskFollowRecovery(snap, now)
+		if !healthy || !activelyAdvancing || progressAt.IsZero() {
+			continue
+		}
+		ids := confirmedRecoveryCandidateIDs(ctx, store, taskID, legacyInboxItem, byTask[taskID])
+		if len(ids) == 0 {
+			continue
+		}
+		apply(taskID, inboxfollowadapt.SanitizeTaskRecovery(wire.TaskID(taskID), title), ids, activelyAdvancing, progressAt)
+	}
+}
+
+// DecideItemProgress evaluates inboxfollowadapt.TaskProgressCheck for one Inbox item against a task progress event.
+func DecideItemProgress(
+	ev TerminalEvent,
+	open, visExcluded, external, handlingWaiting, hasSuggestion, inFlight, canReply bool,
+	hasFollow bool,
+	targetKind wire.InboxFollowTargetKind,
+	followTaskID wire.TaskID,
+	followNext string,
+	followChecks int,
+	hasSession, twinReady, twinPending bool,
+	lastKey string,
+	wakeAt *time.Time,
+	now time.Time,
+	hasDeferred bool,
+) (wake, surfaceDue, surfaceAsk, chainOnly bool) {
+	var chk inboxfollowadapt.TaskProgressCheck
+	chk.Event(ev.ProgressKind(), wire.TaskID(ev.TaskID()), ev.TransitionKey())
+	chk.Item(open, visExcluded, external, handlingWaiting, hasSuggestion, inFlight, canReply)
+	if hasFollow {
+		chk.Follow(targetKind, followTaskID, followNext, followChecks)
+	}
+	chk.Twin(hasSession, twinReady, twinPending)
+	chk.Dedup(lastKey)
+	chk.Cooldown(InstantFromPtr(wakeAt), instant.At(now), hasDeferred)
+	dec := chk.Decide()
+	return dec.IsWakeTwinOnce(), dec.IsSurfaceOwnerDue(), dec.IsSurfaceFollowUpAsk(), dec.IsRecordChainOnly()
+}
+
+// ShouldSelfHealItem evaluates the 7-guard recovery matrix for one Inbox item linked to taskID.
+func ShouldSelfHealItem(
+	taskID string,
+	open, visExcluded, external bool,
+	tier string,
+	pendingSuggestion, handlingDone, inFlight, hasUnread bool,
+	handlingSince *time.Time,
+	targetKind wire.InboxFollowTargetKind,
+	followTaskID wire.TaskID,
+	followChecks int,
+	hasCheckAt, realtimeEdge, activelyAdvancing bool,
+	progressAt time.Time,
+) bool {
+	var chk inboxfollowadapt.TaskRecoveryCheck
+	chk.Task(wire.TaskID(taskID), true, true)
+	chk.Item(open, visExcluded, external, tier, pendingSuggestion, handlingDone, inFlight, hasUnread, InstantFromPtr(handlingSince))
+	chk.Follow(targetKind, followTaskID, followChecks, hasCheckAt)
+	if realtimeEdge {
+		chk.RealtimeRecovery(instant.At(progressAt))
+	} else {
+		chk.PeriodicProgress(activelyAdvancing, instant.At(progressAt))
+	}
+	return chk.Decide().IsSelfHealToWaiting()
+}
+
+// FindTaskEventMark locates the first task-event mark matching pred.
+func FindTaskEventMark[M any](marks []M, match func(M) bool) (M, bool) {
+	for _, m := range marks {
+		if match(m) {
+			return m, true
+		}
+	}
+	var zero M
+	return zero, false
+}
+
+// InstantFromPtr converts an optional *time.Time into an instant.Instant (zero when nil or zero).
+func InstantFromPtr(at *time.Time) instant.Instant {
+	var zero instant.Instant
+	if at == nil {
+		return zero
+	}
+	return instant.At(*at)
+}
+
+// MergeTaskEventMark combines a new key and/or wake timestamp with a prior mark so key updates
+// preserve any prior WakeAt and wake stamps preserve any prior dedup Key.
+func MergeTaskEventMark(prevKey string, prevWake *time.Time, key string, wakeAt *time.Time) (string, *time.Time) {
+	if key == "" && wakeAt != nil {
+		key = prevKey
+	}
+	if wakeAt == nil && prevWake != nil {
+		t := *prevWake
+		wakeAt = &t
+	}
+	return key, wakeAt
+}
+
+// UpsertTaskEventMark replaces any existing mark matching pred, builds the updated mark from the prior value
+// (or nil when absent), appends it at the tail, and enforces maxMarks FIFO retention.
+func UpsertTaskEventMark[M any](marks []M, maxMarks int, match func(M) bool, build func(prev *M) M) []M {
+	var prev *M
+	kept := make([]M, 0, len(marks)+1)
+	for _, m := range marks {
+		if match(m) {
+			if prev == nil {
+				cp := m
+				prev = &cp
+			}
+			continue
+		}
+		kept = append(kept, m)
+	}
+	kept = append(kept, build(prev))
+	if maxMarks > 0 && len(kept) > maxMarks {
+		kept = append([]M(nil), kept[len(kept)-maxMarks:]...)
+	}
+	return kept
+}
+
+// DeleteTaskEventMark removes marks matching pred and returns nil when empty.
+func DeleteTaskEventMark[M any](marks []M, match func(M) bool) []M {
+	marks = slices.DeleteFunc(marks, match)
+	if len(marks) == 0 {
+		return nil
+	}
+	return marks
+}
+
+// QueueDeferredTaskEventNote coalesces an incoming deferred task-event note in place against an existing
+// deferred note for the same task, rejecting progress overwrites of an already-deferred terminal note.
+func QueueDeferredTaskEventNote[N any](
+	pending []N,
+	incoming N,
+	isSameDeferredTask func(N) bool,
+	incomingProgress bool,
+	existingIsProgress func(N) bool,
+	markDeferred func(N) N,
+) (next []N, coalesced, rejected bool) {
+	for i := range pending {
+		cur := pending[i]
+		if !isSameDeferredTask(cur) {
+			continue
+		}
+		if incomingProgress && !existingIsProgress(cur) {
+			return pending, false, true
+		}
+		pending[i] = markDeferred(incoming)
+		return pending, true, false
+	}
+	return pending, false, false
+}
+
+// DropDeferredTaskProgressNotes removes deferred progress notes matching isDeferredProgress and reports
+// whether any deferred note remains in pending.
+func DropDeferredTaskProgressNotes[N any](pending []N, isDeferredProgress, isAnyDeferred func(N) bool) ([]N, bool) {
+	if len(pending) == 0 {
+		return pending, false
+	}
+	pending = slices.DeleteFunc(pending, isDeferredProgress)
+	if len(pending) == 0 {
+		return nil, false
+	}
+	return pending, slices.ContainsFunc(pending, isAnyDeferred)
+}
+
+// CollectMapped maps items into a result slice, keeping only entries where fn returns ok=true.
+func CollectMapped[T, R any](items []T, fn func(T) (R, bool)) []R {
+	var out []R
+	for _, item := range items {
+		if v, ok := fn(item); ok {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+// CollectMapValues maps key/value entries of m into a result slice, keeping only entries where fn returns ok=true.
+func CollectMapValues[K comparable, V, R any](m map[K]V, fn func(K, V) (R, bool)) []R {
+	var out []R
+	for k, v := range m {
+		if r, ok := fn(k, v); ok {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// IndexUnresolvedTasks builds the unresolved task predicate and legacy backlinks map for sibling-task checks.
+func IndexUnresolvedTasks[T any](items []T, excludeTaskID string, inspect func(T) (id, inboxItem string, unresolved bool)) (func(string) bool, map[string][]string) {
+	unresolved, legacy := map[string]bool{}, map[string][]string{}
+	for _, item := range items {
+		id, inboxItem, ok := inspect(item)
+		if !ok || id == excludeTaskID {
+			continue
+		}
+		unresolved[id] = true
+		if inboxItem != "" {
+			legacy[inboxItem] = append(legacy[inboxItem], id)
+		}
+	}
+	return func(id string) bool { return unresolved[id] }, legacy
 }
 
 // ReconcileAllTerminalTasks resolves confirmed links from openIDs and extraPairs pointing to tasks in

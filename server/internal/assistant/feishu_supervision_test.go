@@ -5,7 +5,6 @@ package assistant
 import (
 	"context"
 	"encoding/json"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -85,7 +84,7 @@ func TestLarkSupervisedTerminalDialog(t *testing.T) {
 	if len(e.f.appParams(AppFeishu, FeishuPost)) != 0 || e.pushesOf(id) != 0 {
 		t.Fatal("the owner got the terminal card without an escalation")
 	}
-	if _, err := runJSON(t, e.s, "lead1", "ask_escalate", map[string]any{"todo_id": e.todo.ID, "reason": "The reader needs to choose the edition."}); err != nil {
+	if _, err := runJSON(t, e.s, "lead1", "ask_escalate", map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "recommend": "proceed", "todo_id": e.todo.ID, "reason": "The reader needs to choose the edition."}); err != nil {
 		t.Fatal(err)
 	}
 	waitFor(t, "owner's Lark card", func() bool { return len(e.f.appParams(AppFeishu, FeishuPost)) > 0 })
@@ -125,6 +124,8 @@ func TestLarkSupervisedTerminalDialog(t *testing.T) {
 func TestLarkTerminalRoutingWithoutLeaders(t *testing.T) {
 	needsLarkLayer(t) // the chat is the lark module's
 	e := newRouteEnv(t, nil, false)
+	// The ordinary question's terminal is listed blocked, as an asking one is; a screen card whose session is not is ended.
+	e.listed("mac", append(e.agents[:len(e.agents):len(e.agents)], proto.Session{SessionID: "unrelated-session", MachineID: "mac", Title: "Other work", Cwd: "/code/other", Status: proto.StatusBlocked, UpdatedAt: time.Now().UTC()})...)
 	screenAsk := func(id, session string) proto.Interaction {
 		ix := askQuestion(id, session)
 		ix.Kind, ix.Questions = proto.IxScreen, nil
@@ -143,7 +144,7 @@ func TestLarkTerminalRoutingWithoutLeaders(t *testing.T) {
 	if e.pushesOf(supervised.ID) != 0 || !e.lastShown(supervised.ID).Delegating {
 		t.Fatal("supervised terminal did not wait for its owning conversation")
 	}
-	args := map[string]any{"todo_id": e.todo.ID, "reason": "The reader must choose."}
+	args := map[string]any{"todo_id": e.todo.ID, "reason": "The reader must choose.", "recommend": "Proceed", "prior_decision": "none", "new_context": "new case"}
 	if _, err := runJSON(t, e.s, "unrelated", "ask_escalate", args); err == nil {
 		t.Fatal("unrelated conversation escalated this task")
 	}
@@ -165,56 +166,6 @@ func TestLarkTerminalRoutingWithoutLeaders(t *testing.T) {
 	}
 	waitFor(t, "side conversation's explicit escalation", func() bool { return e.pushesOf(side.ID) == 1 })
 	e.settle()
-}
-
-func TestLarkTerminalProtectedInput(t *testing.T) {
-	needsLarkLayer(t) // the chat is the lark module's
-	const privateText = "SYNTHETIC-PRIVATE-VALUE"
-	ix := proto.Interaction{Kind: proto.IxScreen, Screen: privateText, Dialog: &screen.Dialog{
-		Question: "Which edition?", Detail: privateText,
-		Options: []screen.Option{{Key: "1", Label: "Pocket", Detail: privateText}, {Key: "2", Kind: screen.KindTypeSomething, Label: "Other", Text: privateText}},
-	}}
-	if !routable(ix) || strings.Contains(terminalQuestionText(ix), privateText) {
-		t.Fatal("only a choice's question and plain labels can go to its supervisor")
-	}
-	for name, change := range map[string]func(*proto.Interaction){
-		"raw":     func(v *proto.Interaction) { v.Dialog = nil },
-		"secret":  func(v *proto.Interaction) { v.Secret = true },
-		"private": func(v *proto.Interaction) { v.Private = true },
-		"form":    func(v *proto.Interaction) { v.Fields = []proto.Field{{}} },
-	} {
-		v, d := ix, *ix.Dialog
-		v.Dialog = &d
-		change(&v)
-		if routable(v) {
-			t.Errorf("%s prompt went to a supervisor", name)
-		}
-	}
-	// A command approval, a warning and a countdown are the supervisor's to decide (#13752's rule for permissions);
-	// the plain-question wording (terminalQuestion) is for the ordinary choice only.
-	for name, change := range map[string]func(*proto.Interaction){
-		"command":  func(v *proto.Interaction) { v.Dialog.Command = "example" },
-		"warning":  func(v *proto.Interaction) { v.Dialog.Warning = "warning" },
-		"deadline": func(v *proto.Interaction) { v.Dialog.DeadlineAction = screen.DeadlineDeny },
-	} {
-		v, d := ix, *ix.Dialog
-		v.Dialog = &d
-		change(&v)
-		if !routable(v) || terminalQuestion(v) || userScreen(v) != "" {
-			t.Errorf("%s prompt: routable %v, ordinary %v, user's %q", name, routable(v), terminalQuestion(v), userScreen(v))
-		}
-	}
-	for _, fixture := range []string{"claude-2.1.322-bypass-confirm-160.txt", "claude-2.1.312-trust-162.txt"} {
-		plain, err := os.ReadFile("../screen/testdata/" + fixture)
-		if err != nil {
-			t.Fatal(err)
-		}
-		ix.Dialog = screen.ParseDialog(string(plain))
-		// Held by the supervisor (never pushed on its own), but only the owner answers it: ask_escalate.
-		if ix.Dialog == nil || !routable(ix) || userScreen(ix) == "" || terminalQuestion(ix) {
-			t.Errorf("%s permission should remain the owner's to answer", fixture)
-		}
-	}
 }
 
 func TestLarkSupervisionCardTitles(t *testing.T) {

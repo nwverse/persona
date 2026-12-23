@@ -81,7 +81,7 @@ flowchart LR
 
 - **Persona conversations** (phone, watch, web): the manager already has every user line. The owner's own app send is
   proven by the hub's principal; a line carrying a message source (relay, notice, A2A, meeting, weekly review) is not
-  the owner's (`prompts.ItemSource`, `chatsearch.IndexText`, #22046).
+  the owner's (`prompts.ItemSource`, `searchtext.IndexText`, #22046).
 - **Messages the owner sent an Agent from the app**: recorded since #22076 (`owner_agent_words.go`, work event
   `owner_input`).
 - **Lines typed at a computer into an Agent session**: new. The node reports them, privately, as they arrive
@@ -130,6 +130,8 @@ A new node-to-manager report, sent only to the manager and never in the session 
 Reliability: the node queues reports while offline and replays them when it reconnects; the idempotency key is
 (computer, session, item id); copies made by `resume` and `fork` are merged on (computer, second, text). Directories
 the owner already excluded stay excluded; text that looks like a secret or token is masked before it leaves the node.
+The node saves queue changes and new copy keys immediately in `owner-lines.json`. Reader positions are saved with
+those changes, at most once a minute on their own, or when the node shuts down cleanly.
 
 **As built (#22405)**: `agents.owner_lines` (docs/protocol/protocol.md, its row; `server/internal/node/ownerlines.go`);
 the manager's intake joins it in the assistant's `ownerwords` subpackage with the queue (#22402).

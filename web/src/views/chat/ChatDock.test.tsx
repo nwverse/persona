@@ -4,14 +4,14 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { Interaction, Item, Session } from "../../lib/types";
 import { getState, type AnsweredCard } from "../../lib/store";
-import { Header, spaceAgentsItem } from "./ChatView";
+import { Header, spaceAgentsItem } from "../shell/chat/ChatView";
 import { t } from "../../i18n";
 import { HEADER_SLOT, HEADER_SLOT_END, HEADER_SLOT_START } from "./header";
-import { Composer } from "./Composer";
+import { Composer } from "../shell/chat/Composer";
 import { PendingCards, permissionFrom } from "./Interactions";
 import { restoreQueued } from "./queue-restore";
 import { getComposerFiles, removeFile } from "../../lib/composer-files";
-import { QueuePanel } from "./QueuePanel";
+import { QueuePanel } from "../shell/chat/QueuePanel";
 import { onDraftEvent, type DraftEvent } from "../../lib/drafts";
 import { getContexts, removeContext, withContexts } from "../../lib/links";
 import { parseQueued } from "../../lib/queue";
@@ -20,6 +20,7 @@ import { parseAPIError } from "../../lib/api-errors";
 import { ErrorBanner } from "./Lines";
 import { setSideFold } from "../../lib/side-fold";
 import { loadPages } from "../../lib/lazy-page";
+import { SidePanelView } from "../shell/overlays/SidePanel";
 
 await loadPages();
 
@@ -37,23 +38,24 @@ const session = {
 } as unknown as Session;
 const sibling = { ...session, session_id: "s2" } as Session;
 
-const header = (extra: Partial<Parameters<typeof Header>[0]> = {}) =>
-  renderToStaticMarkup(<Header session={session} title="补齐网络层的单元测试" machineName="MacBook" siblings={[session, sibling]} onInterrupt={() => {}} onToggleSidebar={() => {}} {...extra} />);
+const headerElement = (extra: Partial<Parameters<typeof Header>[0]> = {}) =>
+  <Header session={session} title="补齐网络层的单元测试" machineName="MacBook" siblings={[session, sibling]} onInterrupt={() => {}} onToggleSidebar={() => {}} {...extra} />;
+const header = (extra: Partial<Parameters<typeof Header>[0]> = {}) => renderToStaticMarkup(headerElement(extra));
 /** The header's markup with the brand marks' long inline pictures left out, so a failure prints what matters. */
 const bare = (html: string) => html.replace(/<img src="data:[^"]*"/g, "<img");
 
 describe("Header", () => {
-  it("puts the switch it is given in the middle on a narrow screen, in place of the title", () => {
+  it("keeps the title visible and wraps the navigation switch below it on phones", () => {
     const html = header({ topCenter: <span data-switch>助手 | Agents</span> });
     expect(html).toContain("data-switch");
-    expect(html).toMatch(/class="flex min-w-0 flex-1 justify-center lg:hidden"><span data-switch/);
-    expect(html).toMatch(/data-chat-title-row="true" class="flex min-w-0 flex-1 items-center gap-0.5 max-lg:hidden"/);
+    expect(html).toMatch(/class="flex min-w-0 flex-1 justify-center max-sm:order-last max-sm:basis-full lg:hidden"><span data-switch/);
+    expect(html).toMatch(/data-chat-title-row="true" class="flex min-w-0 flex-1 items-center gap-0.5"/);
     // the buttons either side sit in slots of one least width, which grow to fit them (#5036)
-    expect(html).toContain(`class="${HEADER_SLOT} ${HEADER_SLOT_START} lg:contents"`);
-    expect(html).toContain(`class="${HEADER_SLOT} ${HEADER_SLOT_END} lg:contents"`);
+    expect(html).toContain(`class="${HEADER_SLOT} ${HEADER_SLOT_START} max-sm:contents lg:contents"`);
+    expect(html).toContain(`class="${HEADER_SLOT} ${HEADER_SLOT_END} max-sm:contents lg:contents"`);
     // ⋯ sits once in the right-end slot at every width
     expect(html.match(/aria-label="更多操作"/g)).toHaveLength(1);
-    expect(html).toMatch(/justify-end lg:contents"[^]*<span class="relative flex shrink-0"(?: title="[^"]*")?><button[^>]*aria-label="更多操作"/);
+    expect(html).toMatch(/justify-end max-sm:contents lg:contents"[^]*<span class="relative flex shrink-0"(?: title="[^"]*")?><button[^>]*aria-label="更多操作"/);
   });
 
   it("is as before without one", () => {
@@ -156,23 +158,33 @@ describe("Header", () => {
 
 describe("Header in a task's or an Agent's side panel (#3333, #5424)", () => {
   const todoSession = { ...session, todo: { id: "t1", title: "代理的待办" } } as unknown as Session;
+  /** The header as the side panel draws it: its Expand and Close buttons are the panel's own (SidePanel.tsx, #26198). */
+  const inPanel = (extra: Partial<Parameters<typeof Header>[0]>) => {
+    const html = renderToStaticMarkup(
+      <SidePanelView panel={{ kind: "task", todo: "t1" }} width={500} maxWidth={1100} onToggleExpanded={() => {}} onClose={() => {}}
+        onResize={() => {}} onCommitWidth={() => {}} onResetWidth={() => {}} renderPanel={() => headerElement(extra)} />,
+    );
+    return html.match(/<header[^]*<\/header>/)?.[0] ?? html;
+  };
 
   it("is the panel's only header: the task's title (its state in the tooltip), a close button at the end", () => {
-    const html = header({ session: todoSession, panel: { kind: "task", onClose: () => {}, title: "修登录崩溃", sub: "进行中 · MacBook" } });
+    const html = inPanel({ session: todoSession, panel: { kind: "task", onClose: () => {}, title: "修登录崩溃", sub: "进行中 · MacBook" } });
     expect(html).toMatch(/<h1 title="修登录崩溃 · 进行中 · MacBook"[^>]*>修登录崩溃<\/h1>/);
     expect(html).toMatch(/aria-label="关闭面板"[^]*<\/header>$/);
     expect(html).not.toContain("代理的待办");
   });
 
   it("puts what the panel gives beside the title (a task's ⌄ for its agents), with ⋯ in the right toolbar before close", () => {
-    const html = header({ panel: { kind: "task", onClose: () => {}, title: "修登录崩溃", beside: <button aria-label="切换 Agent" /> } });
+    const html = inPanel({ panel: { kind: "task", onClose: () => {}, title: "修登录崩溃", beside: <button aria-label="切换 Agent" /> } });
     expect(html).toMatch(/>修登录崩溃<\/h1><button aria-label="切换 Agent"><\/button>/);
     const beside = html.indexOf('aria-label="切换 Agent"');
     const more = html.indexOf('aria-label="更多操作"');
+    const expand = html.indexOf(`aria-label="${t("sidepanel.expand_fullscreen")}"`);
     const close = html.indexOf('aria-label="关闭面板"');
     expect(beside).toBeGreaterThan(-1);
     expect(more).toBeGreaterThan(beside);
-    expect(close).toBeGreaterThan(more);
+    expect(expand).toBeGreaterThan(more);
+    expect(close).toBeGreaterThan(expand);
   });
 
   it("is as before outside a panel", () => {
@@ -350,6 +362,16 @@ describe("PendingCards", () => {
     expect(html).toContain("1 / 3");
   });
 
+  it("leaves a card its task's supervisor holds out of the position, listed all the same (#38758)", () => {
+    const held = { ...three[2], delegating: true };
+    const html = cards({ narrow: false, interactions: [three[0], three[1], held] });
+    expect(html).toContain("1 / 2");
+    expect(html).not.toContain("1 / 3");
+    // every card held: no number at all
+    const all = cards({ narrow: false, interactions: [held, { ...held, id: "d" }] });
+    expect(all).not.toMatch(/\d+ \/ \d+/);
+  });
+
   it("scrolls them in a box of their own on a narrow one, the first open and its position chip for the rest", () => {
     const html = cards({ narrow: true });
     expect(html).toMatch(/data-chat-cards[^>]*overflow-y-auto/);
@@ -374,6 +396,20 @@ describe("PendingCards", () => {
     const html = renderToStaticMarkup(<PendingCards interactions={three} answered={[]} narrow short keyboard={false} onDismissKeyboard={() => {}} />);
     expect(html).toContain("3 项待处理");
     expect(html).not.toContain("还有");
+  });
+
+  it("leaves a held card out of the folded line's count, the line kept when every card is held (#38758)", () => {
+    const held = { ...three[2], delegating: true };
+    const typing = cards({ narrow: true, keyboard: true, interactions: [three[0], held] });
+    expect(typing).toContain("1 项待处理");
+    expect(typing).not.toContain("2 项待处理");
+    const side = (interactions: Interaction[]) => renderToStaticMarkup(<PendingCards interactions={interactions} answered={[]} narrow short keyboard={false} onDismissKeyboard={() => {}} />);
+    expect(side([three[0], held])).toContain("1 项待处理");
+    const all = side([held, { ...held, id: "d" }]);
+    expect(all).not.toContain("项待处理");
+    expect(all).toContain("显示全部");
+    expect(all).not.toContain("data-fold-needs");
+    expect(side([three[0], held])).toContain("data-fold-needs");
   });
 
   it("is nothing without cards", () => {
@@ -444,7 +480,14 @@ describe("Composer", () => {
 
 describe("tap areas", () => {
   afterEach(() => vi.unstubAllGlobals());
-  const hit = (html: string, label: string) => new RegExp(`<button[^>]*aria-label="${label}"[^>]*class="touch-hit `).test(html) || new RegExp(`<button[^>]*class="touch-hit [^"]*"[^>]*aria-label="${label}"`).test(html);
+  // A button's tap area on a touch screen: `touch-hit` (or `touch-hit-corner`) draws an invisible square of at least
+  // 44 px around it (styles.css), wherever the utility sits among its classes, and a button that clips its own overflow
+  // would cut that square back to its box. Read from the button's classes, not their order (#28140 put `button-press`
+  // first and nothing moved).
+  const classesOf = (tag: string) => tag.match(/class="([^"]*)"/)?.[1].split(/\s+/) ?? [];
+  const reaches = (classes: string[], utility = "touch-hit") => classes.includes(utility) && !classes.some((c) => /^overflow-(hidden|clip)$/.test(c));
+  const buttons = (html: string, attr: string) => html.match(new RegExp(`<button[^>]*${attr.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}[^>]*>`, "g")) ?? [];
+  const hit = (html: string, label: string, utility?: string) => buttons(html, `aria-label="${label}"`).some((tag) => reaches(classesOf(tag), utility));
 
   it("covers the composer's row: + and send", () => {
     vi.stubGlobal("localStorage", { getItem: () => null });
@@ -455,7 +498,7 @@ describe("tap areas", () => {
   it("covers a card's hand back, a question's options and its arrows", () => {
     const html = cards({ narrow: false, interactions: [three[1]] });
     expect(hit(html, "交给电脑处理")).toBe(true);
-    expect(html).toMatch(/<button[^>]*aria-pressed="false"[^>]*class="touch-hit /);
+    expect(buttons(html, 'aria-pressed="false"').some((tag) => reaches(classesOf(tag)))).toBe(true);
     // a lone single-choice question answers on a tap: no arrow, its hint in its place (#22683)
     expect(hit(html, "下一题") || hit(html, "发送回答")).toBe(false);
     expect(html).toContain("data-single-choice-hint");
@@ -467,7 +510,7 @@ describe("tap areas", () => {
   it("covers an attachment's remove button", () => {
     const html = renderToStaticMarkup(<AttachmentTray attachments={[{ id: "a", name: "a.png", url: "blob:a" }]} onRemove={() => {}} />);
     // grown out of the tile's corner, not centred on it: the picture's middle stays the picture's (ui/AttachmentTray.test.tsx)
-    expect(html).toMatch(/<button[^>]*aria-label="移除 a.png"[^>]*class="touch-hit-corner /);
+    expect(hit(html, "移除 a.png", "touch-hit-corner")).toBe(true);
     // its tile does not clip the area
     expect(html).not.toMatch(/group\/att relative overflow-hidden/);
   });
@@ -479,7 +522,7 @@ describe("tap areas", () => {
     expect(hit(html, "关闭错误提示")).toBe(true);
     // 28 px tall, as cindy's: a height in className would not win over the button's own 32 px
     const retry = html.match(/<button[^>]*class="([^"]*)"[^>]*>(?:(?!<\/button>).)*重试<\/button>/)![1].split(" ");
-    expect(retry).toEqual(expect.arrayContaining(["touch-hit", "h-7"]));
+    expect(retry).toEqual(expect.arrayContaining(["touch-hit", "min-h-7"]));
     expect(retry).not.toContain("h-8");
   });
 });
@@ -491,7 +534,7 @@ describe("QueuePanel (#5327, cindy's pending queue)", () => {
 
   it("lists the messages in send order without numbers, one line each, in the composer's tab (no hairline of its own)", () => {
     const html = panel({ session: queued });
-    // the tab on the composer's top edge draws the frame (Composer.tsx data-composer-top, 2026-12-02)
+    // The wrapper above the editor (CollapsibleComposer's data-composer-top) draws the frame.
     expect(html).toMatch(/^<div role="region" aria-label="排队中的消息" data-queue-panel="true" class="w-full"/);
     expect(rows(html)).toHaveLength(2);
     expect(html.indexOf("顺便把截图换掉")).toBeLessThan(html.indexOf("跑一遍 UI 测试"));
@@ -565,6 +608,21 @@ describe("QueuePanel (#5327, cindy's pending queue)", () => {
     // no own rows: no own list and no hairline on the relayed group
     expect(onlyRelayed).not.toContain("px-1.5 pt-1.5 pb-1.5");
     expect(onlyRelayed).not.toMatch(/data-queue-relayed-group="true" class="[^"]*border-t/);
+
+    const quiet = panel({
+      session: { ...persona, queued: ["来自「日报」（不唤醒）：备忘"], queued_relayed: 1 },
+      persona: "Nova",
+    });
+    expect(quiet).toContain("1 条静默留档来自其他对话");
+    expect(quiet).toContain("免唤醒 · 下次对话自动带入");
+    expect(quiet).toMatch(/data-queue-deliver-now[^>]*class="[^"]*text-ink-2/);
+
+    const deferred = panel({
+      session: { ...persona, queued: ["来自「日程」（稍后唤醒）：提醒"], queued_relayed: 1 },
+      persona: "Nova",
+    });
+    expect(deferred).toContain("1 条消息来自其他对话");
+    expect(deferred).toContain("随下一轮消息或按时送达");
   });
 
   it("marks the photos a Persona chat's queued message went with when this browser sent it (#4342)", () => {

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/connector"
+	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/mailwire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -20,6 +21,7 @@ import (
 type sentLedgerStore struct {
 	*keepStore
 	mu     sync.Mutex
+	seq    int64
 	rows   []db.SentAsUser // oldest first, as written
 	pruned []time.Time     // the cuts PruneSentAsUser was given
 }
@@ -29,9 +31,103 @@ func newSentLedgerStore() *sentLedgerStore { return &sentLedgerStore{keepStore: 
 func (s *sentLedgerStore) RecordSentAsUser(_ context.Context, r db.SentAsUser) (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	r.ID = int64(len(s.rows) + 1)
+	s.seq++
+	r.ID = s.seq
+	var lt struct {
+		Outcome string `json:"outcome"`
+	}
+	if len(r.LetThrough) > 0 {
+		_ = json.Unmarshal(r.LetThrough, &lt)
+	}
+	if lt.Outcome != "pending" {
+		r.SettledSeq = r.ID
+	}
 	s.rows = append(s.rows, r)
 	return r.ID, nil
+}
+
+func (s *sentLedgerStore) RecordSentAsUserIntent(ctx context.Context, r db.SentAsUser) (int64, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if ev := r.OutboundEventID.Normalize(); ev != "" {
+		for _, existing := range s.rows {
+			if existing.OutboundEventID.Normalize() == ev {
+				return existing.ID, true, nil
+			}
+		}
+	}
+	s.seq++
+	r.ID = s.seq
+	var lt struct {
+		Outcome string `json:"outcome"`
+	}
+	if len(r.LetThrough) > 0 {
+		_ = json.Unmarshal(r.LetThrough, &lt)
+	}
+	if lt.Outcome != "pending" {
+		r.SettledSeq = r.ID
+	}
+	s.rows = append(s.rows, r)
+	return r.ID, false, nil
+}
+
+func (s *sentLedgerStore) SetSentAsUserSettlementSeq(_ context.Context, id int64, outcome, messageRef, action string, targetMerge map[string]string) (int64, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.rows {
+		if s.rows[i].ID != id {
+			continue
+		}
+		lt := map[string]any{}
+		if len(s.rows[i].LetThrough) > 0 {
+			_ = json.Unmarshal(s.rows[i].LetThrough, &lt)
+		}
+		prev, _ := lt["outcome"].(string)
+		if prev != "pending" {
+			seq := s.rows[i].SettledSeq
+			if seq == 0 {
+				seq = s.rows[i].ID
+			}
+			return seq, false, nil
+		}
+		s.seq++
+		s.rows[i].SettledSeq = s.seq
+		lt["outcome"] = outcome
+		s.rows[i].LetThrough, _ = json.Marshal(lt)
+		if messageRef != "" {
+			s.rows[i].MessageRef = messageRef
+		}
+		if action != "" {
+			s.rows[i].Action = action
+		}
+		if len(targetMerge) > 0 {
+			tgt := map[string]any{}
+			if len(s.rows[i].Target) > 0 {
+				_ = json.Unmarshal(s.rows[i].Target, &tgt)
+			}
+			for k, v := range targetMerge {
+				tgt[k] = v
+			}
+			s.rows[i].Target, _ = json.Marshal(tgt)
+		}
+		return s.rows[i].SettledSeq, true, nil
+	}
+	return 0, false, nil
+}
+
+func (s *sentLedgerStore) SetSentAsUserSettlement(ctx context.Context, id int64, outcome, messageRef, action string, targetMerge map[string]string) error {
+	_, _, err := s.SetSentAsUserSettlementSeq(ctx, id, outcome, messageRef, action, targetMerge)
+	return err
+}
+
+func (s *sentLedgerStore) SetSentAsUserResult(ctx context.Context, id int64, outcome, messageRef string) error {
+	_, _, err := s.SetSentAsUserSettlementSeq(ctx, id, outcome, messageRef, "", nil)
+	return err
+}
+
+func (s *sentLedgerStore) SetSentAsUserOutcome(ctx context.Context, id int64, outcome string) error {
+	_, _, err := s.SetSentAsUserSettlementSeq(ctx, id, outcome, "", "", nil)
+	return err
 }
 
 func (s *sentLedgerStore) SentAsUsers(_ context.Context, before int64, limit int, connector string) ([]db.SentAsUser, int64, error) {
@@ -60,10 +156,12 @@ func (s *sentLedgerStore) PruneSentAsUser(_ context.Context, before time.Time) (
 func (s *sentLedgerStore) SentAsUserByID(_ context.Context, id int64) (db.SentAsUser, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if id < 1 || id > int64(len(s.rows)) {
-		return db.SentAsUser{}, false, nil
+	for _, r := range s.rows {
+		if r.ID == id {
+			return r, true, nil
+		}
 	}
-	return s.rows[id-1], true, nil
+	return db.SentAsUser{}, false, nil
 }
 
 // MarkSentAsUserRecalled is the database's UPDATE … WHERE recalled_at IS NULL: once, and not with a ctx that is done.
@@ -73,11 +171,16 @@ func (s *sentLedgerStore) MarkSentAsUserRecalled(ctx context.Context, id int64, 
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if id < 1 || id > int64(len(s.rows)) || s.rows[id-1].RecalledAt != nil {
-		return false, nil
+	for i := range s.rows {
+		if s.rows[i].ID == id {
+			if s.rows[i].RecalledAt != nil {
+				return false, nil
+			}
+			s.rows[i].RecalledAt = &at
+			return true, nil
+		}
 	}
-	s.rows[id-1].RecalledAt = &at
-	return true, nil
+	return false, nil
 }
 
 func (s *sentLedgerStore) all() []db.SentAsUser {
@@ -134,7 +237,7 @@ func TestSentLedgerRecordsWhatWentOut(t *testing.T) {
 	if origin := objectOf(t, row.Origin); origin["machine_id"] != "box" || origin["session_id"] != "conv1" || len(origin) != 2 {
 		t.Fatalf("origin %s", row.Origin)
 	}
-	if through["kind"] != "card" || through["interaction_id"] != cards[0].ID || through["answered_by"] != nil || len(through) != 2 {
+	if through["kind"] != "card" || through["interaction_id"] != cards[0].ID || through["answered_by"] != nil || !hasValidSentEventID(through) || len(through) != 3 {
 		t.Fatalf("let through %s, the card was %s", row.LetThrough, cards[0].ID)
 	}
 
@@ -166,19 +269,23 @@ func TestSentLedgerRecordsWhatWentOut(t *testing.T) {
 		t.Fatalf("declined: %+v, %d rows", r, len(st.all()))
 	}
 
-	// The user's own reply from their own device runs without the gate and is not a row; the pairing token's goes
-	// through the gate (here allowed on the phone) and is, with no conversation behind it.
+	// The user's own reply from their own device runs without the gate (no approval card required) and records an
+	// owner-authored send fact; the pairing token's goes through the gate (here allowed on the phone) and records a
+	// gated model-authored row with no conversation behind it.
 	mux := h.routes()
-	answer(proto.Resolution{Allow: &yes})
 	body := `{"thread":"u1","action":"example_send","text":"from the thread page"}`
-	if code, out := call(t, mux, "POST", "/api/v1/connectors/example/thread/reply", deviceToken("dev_phone", roleFull), body); code != 200 || len(st.all()) != 2 {
+	if code, out := call(t, mux, "POST", "/api/v1/connectors/example/thread/reply", deviceToken("dev_phone", roleFull), body); code != 200 || len(st.all()) != 3 {
 		t.Fatalf("from the user's device: %d %v, %d rows", code, out, len(st.all()))
 	}
+	if own := st.all()[2]; own.Authored != proto.SentAuthoredOwner || own.OriginKind != connectorwire.SentOriginDesktop || own.Text != "from the thread page" {
+		t.Fatalf("own-device direct thread reply row: %+v", own)
+	}
+	answer(proto.Resolution{Allow: &yes})
 	if code, out := call(t, mux, "POST", "/api/v1/connectors/example/thread/reply", h.cfg.Token, body); code != 200 {
 		t.Fatalf("from the pairing token: %d %v", code, out)
 	}
 	rows = st.all()
-	if len(rows) != 3 || rows[2].Text != "from the thread page" || string(rows[2].Origin) != `{}` {
+	if len(rows) != 4 || rows[3].Text != "from the thread page" || string(rows[3].Origin) != `{}` || rows[3].Authored != proto.SentAuthoredModel {
 		t.Fatalf("the pairing token's reply: %+v", rows)
 	}
 }
@@ -254,7 +361,7 @@ type sendingMail struct {
 	id string
 }
 
-func (m *sendingMail) CallRef(_ context.Context, _ string, args json.RawMessage, _ func(context.Context, string, json.RawMessage) bool) (proto.ToolResult, string) {
+func (m *sendingMail) CallApprovedSend(_ context.Context, args json.RawMessage, _ func(context.Context, string, json.RawMessage) bool) (proto.ToolResult, string) {
 	var req mailwire.SendRequest
 	_ = json.Unmarshal(args, &req)
 	m.sent = append(m.sent, req)
@@ -371,8 +478,12 @@ func TestSentLedgerRoute(t *testing.T) {
 		if i%2 == 1 {
 			c = "example"
 		}
-		if _, err := st.RecordSentAsUser(context.Background(), db.SentAsUser{Connector: c, Action: c + "_x", Text: fmt.Sprint("row ", i),
-			Target: json.RawMessage(`{}`), Origin: json.RawMessage(`{}`), LetThrough: json.RawMessage(`{"kind":"rule"}`)}); err != nil {
+		row := db.SentAsUser{Connector: c, Action: c + "_x", Text: fmt.Sprint("row ", i),
+			Target: json.RawMessage(`{}`), Origin: json.RawMessage(`{}`), LetThrough: json.RawMessage(`{"kind":"rule"}`)}
+		if i == 4 { // who wrote it and its tone card, with the card's version (#28305)
+			row.Authored, row.ToneCard, row.ToneCardVersion = proto.SentAuthoredModel, "warm-brief", 6
+		}
+		if _, err := st.RecordSentAsUser(context.Background(), row); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -397,6 +508,11 @@ func TestSentLedgerRoute(t *testing.T) {
 	}
 	if code, texts, next := read("/api/v1/connectors/sent"); code != 200 || fmt.Sprint(texts) != "[row 4 row 3 row 2 row 1 row 0]" || next != nil {
 		t.Fatalf("all: %d %v next %v", code, texts, next)
+	}
+	if _, out := call(t, mux, "GET", "/api/v1/connectors/sent?limit=1", h.cfg.Token, ""); fmt.Sprint(out["items"]) == "" ||
+		!strings.Contains(fmt.Sprint(out["items"]), "authored:model") || !strings.Contains(fmt.Sprint(out["items"]), "tone_card:warm-brief") ||
+		!strings.Contains(fmt.Sprint(out["items"]), "tone_card_version:6") {
+		t.Fatalf("the newest row's authorship: %v", out["items"])
 	}
 	code, texts, next := read("/api/v1/connectors/sent?limit=2")
 	if code != 200 || fmt.Sprint(texts) != "[row 4 row 3]" || next != float64(4) {

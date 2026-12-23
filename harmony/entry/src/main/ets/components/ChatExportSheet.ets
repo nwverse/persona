@@ -1,4 +1,5 @@
 import type { WorkInspectionStep } from '../core/Domain';
+import { systemEmphasisColors } from '../design/LookTheme';
 import { workExportText } from '../core/WorkPresentation';
 import { common } from '@kit.AbilityKit';
 import { uniformTypeDescriptor } from '@kit.ArkData';
@@ -19,11 +20,14 @@ import {
   ChatExportCardModel,
   ChatExportMode
 } from '../core/ChatExportCard';
+import { chatTrace } from '../core/ChatDiagnostics';
+import { containsSensitiveShareData } from '../core/HarmonySharePayload';
 import { Colors } from '../design/Colors';
 import { ButtonStyles } from '../design/Controls';
 import { IconActions } from '../design/IconActions';
 import { PersonaSheetHeader, PersonaStatusPill } from '../design/NormalizedPrimitives';
 import { PhoneStyle } from '../design/PhoneStyle';
+import { formatCount } from '../core/LocalePluralize';
 import { tr } from '../design/Strings';
 import { Tokens } from '../design/Tokens';
 import { ClientModel } from '../models/ClientModel';
@@ -50,25 +54,59 @@ export struct ChatExportSheet {
   @Local private sharing: boolean = false;
   @Local private mounted: boolean = true;
   @Local private env: NativeEnvironment = nativeEnvironment;
+  @Local private traceCaptureEnabled: boolean = false;
+  @Local private traceEntryCount: number = 0;
+  @Local private capturedTraceKey: string = '';
+  private traceCurrent: () => boolean = (): boolean => false;
+  private stopTraceObserver: (() => void) | undefined;
   private harmonyShareId: string = 'chat-export:' + util.generateRandomUUID();
 
   aboutToAppear(): void {
     this.mounted = true;
+    const host = this.getUIContext().getHostContext() as common.UIAbilityContext | undefined;
+    const owner = this.model;
+    if (host?.applicationInfo?.debug === true && owner.isChat() && owner.selected.id) {
+      const key = owner.target(), generation = owner.connectionGeneration(), scope = owner.scope();
+      this.capturedTraceKey = key;
+      this.traceCurrent = (): boolean => this.mounted && this.model === owner && owner.owns(generation, scope) && owner.target() === key;
+      this.stopTraceObserver = chatTrace.observe(key, (enabled: boolean, count: number): void => {
+        this.traceCaptureEnabled = enabled;
+        this.traceEntryCount = count;
+      });
+    }
     const winId = nativeHarmonyShare.resolveWindowId(this.getUIContext());
     if (winId > 0) {
       nativeHarmonyShare.register(this.harmonyShareId, winId, async () => {
         if (!this.mounted) return { clarifyMessage: tr('harmony_share_empty') };
+        if (this.model.demo) return { clarifyMessage: tr('harmony_share_demo_blocked') };
+        const snapshotOwner = this.model;
+        const snapshotKey = snapshotOwner.target();
+        const snapshotTitle = this.chatTitle;
+        const appBundleName = host?.applicationInfo?.name || '';
         if (this.mode === 'card') {
-          if (this.cardModel.messages.length === 0) {
+          const snapshotCard = this.cardModel;
+          const cardHasSensitive = containsSensitiveShareData(snapshotTitle) ||
+            containsSensitiveShareData(snapshotCard.subtitle) ||
+            containsSensitiveShareData(snapshotCard.machineName) ||
+            containsSensitiveShareData(snapshotCard.modelName) ||
+            containsSensitiveShareData(snapshotCard.badgeText) ||
+            containsSensitiveShareData(snapshotCard.footerText) ||
+            snapshotCard.messages.some((m: ChatExportCardMessage): boolean =>
+              containsSensitiveShareData(m.speaker) || containsSensitiveShareData(m.text));
+          if (snapshotCard.messages.length === 0 || cardHasSensitive) {
             return { clarifyMessage: tr('harmony_share_empty') };
           }
           const pngUri = await this.captureCardPngUri();
+          if (!this.mounted || this.model !== snapshotOwner || this.model.demo ||
+            this.model.target() !== snapshotKey || this.mode !== 'card') {
+            return { clarifyMessage: tr('harmony_share_empty') };
+          }
           const fileData = pngUri
-            ? buildFileSharedData(uniformTypeDescriptor.UniformDataType.PNG, pngUri, this.chatTitle)
+            ? buildFileSharedData(uniformTypeDescriptor.UniformDataType.PNG, pngUri, snapshotTitle, '', appBundleName)
             : undefined;
           if (fileData) return { data: fileData };
         }
-        const textData = buildTextSharedData(this.chatTitle, this.exported.markdown);
+        const textData = buildTextSharedData(snapshotTitle, this.exported.markdown);
         if (!textData) return { clarifyMessage: tr('harmony_share_empty') };
         return { data: textData };
       });
@@ -77,6 +115,10 @@ export struct ChatExportSheet {
 
   aboutToDisappear(): void {
     this.mounted = false;
+    this.stopTraceObserver?.();
+    this.stopTraceObserver = undefined;
+    this.capturedTraceKey = '';
+    this.traceCurrent = (): boolean => false;
     this.sharing = false;
     nativeHarmonyShare.unregister(this.harmonyShareId);
   }
@@ -212,20 +254,13 @@ export struct ChatExportSheet {
     const secondary = dark ? Colors.exportCardDarkSecondary : Colors.exportCardLightSecondary;
     const bubble = dark ? Colors.exportCardDarkBubble : Colors.exportCardLightBubble;
     const bg = dark ? Colors.exportCardDarkBg : Colors.exportCardLightBg;
-    return {
-      colors: {
-        fontPrimary: ink,
-        fontSecondary: secondary,
-        fontEmphasize: bubble,
-        compBackgroundTertiary: bg
-      },
-      darkColors: {
-        fontPrimary: Colors.exportCardDarkInk,
-        fontSecondary: Colors.exportCardDarkSecondary,
-        fontEmphasize: Colors.exportCardDarkBubble,
-        compBackgroundTertiary: Colors.exportCardDarkBg
-      }
-    };
+    // Built on the system emphasis, as before the app's look became the default theme (#30971).
+    const colors = systemEmphasisColors();
+    colors.fontPrimary = ink; colors.fontSecondary = secondary; colors.fontEmphasize = bubble; colors.compBackgroundTertiary = bg;
+    const darkColors = systemEmphasisColors();
+    darkColors.fontPrimary = Colors.exportCardDarkInk; darkColors.fontSecondary = Colors.exportCardDarkSecondary;
+    darkColors.fontEmphasize = Colors.exportCardDarkBubble; darkColors.compBackgroundTertiary = Colors.exportCardDarkBg;
+    return { colors, darkColors };
   }
 
   @Builder bottomScrollFade(fadeStart: ResourceColor, fadeEnd: ResourceColor) {
@@ -256,10 +291,36 @@ export struct ChatExportSheet {
     }
   }
 
+  private copyDiagnostics(): void {
+    if (!this.traceCurrent()) return;
+    const payload = chatTrace.text(this.capturedTraceKey, tr('wave44d_trace_entries'));
+    if (!payload) return;
+    try {
+      pasteboard.getSystemPasteboard().setDataSync(
+        pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, payload)
+      );
+      Haptics.success();
+      toastCenter.success(tr('wave44d_trace_copied'));
+    } catch (_) {
+      Haptics.error();
+      toastCenter.error(tr('failed'));
+    }
+  }
+
+  private toggleTraceCapture(enabled: boolean): void {
+    if (this.traceCurrent()) chatTrace.setEnabled(this.capturedTraceKey, enabled);
+  }
+
   private prepareExportDir(context: common.UIAbilityContext, extension: string): string {
     const dir = context.cacheDir + '/chat-export';
-    if (!fileIo.accessSync(dir)) fileIo.mkdirSync(dir, true);
-    for (const name of fileIo.listFileSync(dir)) {
+    let names: string[];
+    try {
+      if (!fileIo.accessSync(dir)) fileIo.mkdirSync(dir, true);
+      names = fileIo.listFileSync(dir);
+    } catch (_) {
+      throw new Error('cache_unavailable');
+    }
+    for (const name of names) {
       if (!name.endsWith(extension)) continue;
       const oldPath = dir + '/' + name;
       try {
@@ -430,6 +491,7 @@ export struct ChatExportSheet {
         .textOverflow({ overflow: TextOverflow.Ellipsis })
       Toggle({ type: ToggleType.Switch, isOn: checked })
         .selectedColor(Colors.action)
+        .accessibilityText(label)
         .onChange((isOn: boolean) => {
           Haptics.tap();
           onChange(isOn);
@@ -640,7 +702,7 @@ export struct ChatExportSheet {
           })
 
           if (this.cardModel.omittedMessagesCount > 0) {
-            Text(tr('export_card_omitted_notice').replace('{count}', String(this.cardModel.messages.length)))
+            Text(formatCount(tr, 'export_card_omitted_notice_one', 'export_card_omitted_notice', this.cardModel.messages.length))
               .fontSize(Tokens.typeSize('label', this.env.isCompactSlab))
               .minFontScale(Tokens.typeMinScale('label'))
               .maxFontScale(Tokens.typeMaxScale('label'))
@@ -696,6 +758,12 @@ export struct ChatExportSheet {
             this.optionRow(tr('export_include_work_steps'), this.includeWorkSteps, 'export.toggle.work', (v: boolean) => {
               this.includeWorkSteps = v;
             })
+            if (this.capturedTraceKey && this.traceCurrent()) {
+              Divider().strokeWidth(Tokens.divider).color(Colors.divider).margin({ left: Tokens.spaceL })
+              this.optionRow(tr('wave44d_trace_debug_toggle'), this.traceCaptureEnabled, 'export.toggle.trace', (v: boolean) => {
+                this.toggleTraceCapture(v);
+              })
+            }
           }
           .width('100%')
           .backgroundColor(Colors.sheetCard)
@@ -706,8 +774,40 @@ export struct ChatExportSheet {
             radius: Tokens.radiusCard
           })
 
+          if (this.traceCaptureEnabled && this.traceCurrent()) {
+            Row({ space: Tokens.spaceS }) {
+              Text(formatCount(tr, 'wave44d_trace_entries_one', 'wave44d_trace_entries', this.traceEntryCount))
+                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontFeature(Tokens.tabularNumerals)
+                .fontColor(Colors.secondary)
+                .layoutWeight(1)
+              Button({ type: ButtonType.Capsule }) {
+                Text(tr('wave44d_trace_copy'))
+                  .fontSize(Tokens.typeSize('buttonSecondary', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+                  .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(Colors.ink)
+                  .maxLines(1)
+                  .textOverflow({ overflow: TextOverflow.Ellipsis })
+              }
+              .constraintSize({ minHeight: Tokens.controlBar })
+              .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+              .backgroundColor(Colors.control)
+              .accessibilityText(tr('wave44d_trace_copy'))
+              .enabled(this.traceEntryCount > 0)
+              .onClick(() => this.copyDiagnostics())
+              .id('export.copy.trace')
+            }
+            .width('100%')
+            .padding({ left: Tokens.spaceXs, right: Tokens.spaceXs })
+            .alignItems(VerticalAlign.Center)
+          }
+
           Row({ space: Tokens.spaceS }) {
-            Text(tr('export_preview_count').replace('{count}', String(this.exported.messageCount)))
+            Text(formatCount(tr, 'export_preview_count_one', 'export_preview_count', this.exported.messageCount))
               .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
               .minFontScale(Tokens.typeMinScale('caption'))
               .maxFontScale(Tokens.typeMaxScale('caption'))

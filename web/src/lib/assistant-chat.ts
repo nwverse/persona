@@ -8,7 +8,7 @@ import { useSyncExternalStore } from "react";
 import { t } from "../i18n";
 import { explicitLauncherModel, managedProvider } from "./compatibility";
 import { shellPath } from "./format";
-import { modelName } from "./launcher-models";
+import { modelName } from "./launcher-model-reads";
 import { onManagerChoice } from "./manager-choice";
 
 export const NEW_CONVERSATION = "new";
@@ -25,6 +25,9 @@ export interface AssistantLauncher {
   assistant?: boolean;
   supervision_policy?: boolean;
   source?: string;
+  health?: import("./types").LauncherHealth;
+  /** Structured native sign-in status ("not_logged_in" when known signed out); absent when authenticated or unknown. */
+  auth_status?: string;
 }
 
 /** Mirrors the hub's assistant catalog: native Claude Code/Codex launchers,

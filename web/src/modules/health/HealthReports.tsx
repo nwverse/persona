@@ -1,7 +1,8 @@
-// Health reports (docs/assistant/health.md"Health reports", #4998): what was uploaded to the health space's reports/, on the home page. Opens
+// Health reports (docs/assistant/health.md"Checkup reports"): what was uploaded to the health space's reports/, on the home page. Opens
 // the record the health conversation wrote and the original, and deletes both.
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { api, enc, errorText, fileDownloadURL } from "../../lib/api";
+import { fileOpenRoutePath } from "../../lib/url-sign";
 import { bytes } from "../../lib/format";
 import { onHubEvent } from "../../lib/store";
 import { Button, Dialog, Loading, toast } from "../../ui/atoms";
@@ -13,21 +14,32 @@ import { reportsPath, type HealthReport } from "./reports";
 
 /** `mid`: the health space's machine as the space's own list names it, where uploads go; never the machine of the
  *  assistant the Persona page shows, since the space stays the default manager's (docs/assistant/managers.md "Clients").
- *  `unavailable`: why that list, and so the machine, could not be read. */
-export function HealthReports({ mid, unavailable = "", version }: { mid?: string; unavailable?: string; version: number }) {
+ *  `unavailable`: why that list, and so the machine, could not be read. `quiet` (the home, #36574): drawn only once there
+ *  is a report or its own read failed; the list's failure is the chats' to show, and none yet is no card. */
+export function HealthReports({ mid, unavailable = "", version, quiet }: { mid?: string; unavailable?: string; version: number; quiet?: boolean }) {
   const [list, setList] = useState<HealthReport[] | null>(null);
   const [failure, setFailure] = useState("");
   const error = failure || (mid ? "" : unavailable);
   const [open, setOpen] = useState<HealthReport | null>(null);
+  const seq = useRef(0);
   const load = useCallback(async () => {
+    const n = ++seq.current;
     if (!mid) return;
     try {
       const r = await api<{ reports: HealthReport[] }>(reportsPath(mid));
+      if (n !== seq.current) return;
       setList(r.reports ?? []);
       setFailure("");
     } catch (e) {
+      if (n !== seq.current) return;
       setFailure(errorText(e));
     }
+  }, [mid]);
+  useEffect(() => {
+    setList(null);
+    setFailure("");
+    setOpen(null);
+    return () => { seq.current++; };
   }, [mid]);
   useEffect(() => {
     void load();
@@ -36,6 +48,7 @@ export function HealthReports({ mid, unavailable = "", version }: { mid?: string
   // added or deleted from another device meanwhile
   useEffect(() => onHubEvent("hello", () => void load()), [load]);
 
+  if (quiet && !failure && !list?.length) return null;
   return (
     <section className="mt-7" data-testid="health-reports">
       <SectionTitle right={list && list.length > 0 ? <span className="text-[11.5px] text-ink-3 tabular-nums">{t("health.reports_count", { count: list.length })}</span> : undefined}>{t("health.reports")}</SectionTitle>
@@ -106,7 +119,7 @@ function ReportDialog({ mid, report, onClose, onDeleted }: { mid: string; report
           <Button tone="danger" icon="trash" onClick={() => setConfirming(true)}>{t("health.report_delete")}</Button>
           <span className="flex-1" />
           <Button tone="quiet" onClick={onClose}>{t("health.close")}</Button>
-          {report.path && <Button tone="primary" href={fileDownloadURL(mid, report.path, undefined, { inline: true })}>{t("health.report_open")}</Button>}
+          {report.path && <Button tone="primary" href={fileOpenRoutePath(fileDownloadURL(mid, report.path, undefined, { inline: true }))}>{t("health.report_open")}</Button>}
         </>
       )}
     >

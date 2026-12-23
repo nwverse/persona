@@ -88,8 +88,15 @@ func HandleAssistantRequest[P, R any](ctx context.Context, _ buswire.Method[P, R
 }
 
 func (c *Component) purposeModelUsability(ctx context.Context, p assistantwire.ModelsUsableParams) (assistantwire.ModelsUsableResult, error) {
+	if c.PurposeDisabled(ctx, p.Purpose) { // switched off by the owner: it can't be asked (triage_operations.go)
+		return assistantwire.ModelsUsableResult{}, nil
+	}
 	b, err := c.ResolveModel(ctx, p.Purpose)
-	if err != nil || !c.ModelUsable(ctx, b) {
+	if err != nil {
+		return assistantwire.ModelsUsableResult{}, nil
+	}
+	config, err := c.ApiConfig(ctx, b)
+	if err != nil || !config.Configured() {
 		return assistantwire.ModelsUsableResult{}, nil
 	}
 	name := b.Provider
@@ -99,7 +106,7 @@ func (c *Component) purposeModelUsability(ctx context.Context, p assistantwire.M
 			break
 		}
 	}
-	return assistantwire.ModelsUsableResult{Usable: true, Provider: name, Model: b.Model}, nil
+	return assistantwire.ModelsUsableResult{Usable: true, Provider: name, Model: config.Model}, nil
 }
 
 // gatewayLaunchers is models.launchers: every launcher with a gateway address, names and addresses only (no key).
@@ -145,7 +152,7 @@ func (c *Component) LauncherHTTP(ctx context.Context, name, machine string, r *q
 			}
 			if r == nil {
 				local := ""
-				for _, d := range c.host.Devices(ctx) {
+				for _, d := range c.host.DeviceList(ctx) {
 					if d.Kind == "local" {
 						local = d.ID
 						break

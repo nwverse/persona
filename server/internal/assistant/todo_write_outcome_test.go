@@ -42,6 +42,7 @@ type writeOutcomeCase struct {
 		Status    int
 		Code      string
 		Delivered string
+		Recorded  bool // the answer kept though nothing reached the Agent (#25289)
 	}
 }
 
@@ -72,7 +73,7 @@ func writeOutcomeCases(t *testing.T) []writeOutcomeCase {
 // routed item, or the decision the words answer (InsertTodoDecision answers so for a to-do deleted meanwhile); and
 // whose deletion ledger can mark a session deleted once deletedAfter says so (the node took a send to it meanwhile).
 type writeFailStore struct {
-	*db.DB
+	DB                       *db.DB
 	failRouted, failDecision atomic.Bool
 	deletedAfter             atomic.Pointer[func(session string) bool]
 }
@@ -92,11 +93,11 @@ func (s *writeFailStore) AppendFeed(ctx context.Context, r db.FeedRow) error {
 	return s.DB.AppendFeed(ctx, r)
 }
 
-func (s *writeFailStore) InsertTodoDecision(ctx context.Context, r db.TodoDecisionRow) (bool, error) {
+func (s *writeFailStore) CommitTodoDecisionAnswer(ctx context.Context, r db.TodoDecisionRow, a any) (db.TodoDecisionRow, bool, error) {
 	if s.failDecision.Load() {
-		return false, db.ErrTodoNotFound
+		return r, false, db.ErrTodoNotFound
 	}
-	return s.DB.InsertTodoDecision(ctx, r)
+	return s.DB.CommitTodoDecisionAnswer(ctx, r, a)
 }
 
 // writeScene sets up what (spec/fixtures/todo-writes/README.md "Scenes") for a write on route, and posts it with
@@ -104,7 +105,7 @@ func (s *writeFailStore) InsertTodoDecision(ctx context.Context, r db.TodoDecisi
 func writeScene(t *testing.T, route, what string, answer json.RawMessage) *httptest.ResponseRecorder {
 	t.Helper()
 	st := &writeFailStore{DB: todoTestDB(t)}
-	s, f, todo := newDecisionAnswerServiceOn(t, st)
+	s, f, todo := newDecisionAnswerServiceOn(t, overrideDB(st.DB, st))
 	path, body := "/api/v1/assistant/conversations/conv1/route", `{"todo_id":"`+todo.ID+`","text":"Book the earlier train"}`
 	a := todo.Agents[0]
 	if route == "message" { // its Agent works on it
@@ -112,10 +113,7 @@ func writeScene(t *testing.T, route, what string, answer json.RawMessage) *httpt
 			Status: proto.StatusWorking, State: proto.StateWorking, UpdatedAt: time.Now()})
 	}
 	if route == "answer" {
-		waitsForReview(t, s, f, todo.ID, "Three ryokan fit the dates.")
-		if _, err := reviewErr(s, todo.ID, ryokanDecision()); err != nil {
-			t.Fatal(err)
-		}
+		askRyokanDecision(t, s, f, todo.ID)
 		round := viewRound(t, s, todo.ID, askDecisionPrefix)
 		if what == "round_over" {
 			at, _ := time.Parse(timeKeyLayout, round)
@@ -212,8 +210,9 @@ func TestTodoWriteOutcomeFixtures(t *testing.T) {
 				t.Fatalf("reply %d: %s", rec.Code, rec.Body)
 			}
 			got, _ := reply["delivered"].(string)
-			if rec.Code != c.Expected.Status || got != c.Expected.Delivered || c.Expected.Code != "" && reply["code"] != c.Expected.Code {
-				t.Fatalf("%d %s, want %d code %q delivered %q", rec.Code, rec.Body, c.Expected.Status, c.Expected.Code, c.Expected.Delivered)
+			if rec.Code != c.Expected.Status || got != c.Expected.Delivered || c.Expected.Code != "" && reply["code"] != c.Expected.Code ||
+				(reply["recorded"] == true) != c.Expected.Recorded || (got == "pending") != (reply["delivery_ref"] != nil && reply["delivery_ref"] != "") {
+				t.Fatalf("%d %s, want %d code %q delivered %q recorded %v", rec.Code, rec.Body, c.Expected.Status, c.Expected.Code, c.Expected.Delivered, c.Expected.Recorded)
 			}
 			if c.Expected.Code != codeSendInDoubt {
 				return
@@ -253,10 +252,7 @@ func TestAcceptRouteSaysWhatItTyped(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			s, f, todo := newDecisionAnswerServiceOn(t, todoTestDB(t))
-			waitsForReview(t, s, f, todo.ID, "Three ryokan fit the dates.")
-			if _, err := reviewErr(s, todo.ID, ryokanDecision()); err != nil {
-				t.Fatal(err)
-			}
+			askRyokanDecision(t, s, f, todo.ID)
 			failSends(f, c.fail)
 			body := map[string]string{}
 			if c.option != "" {
@@ -330,15 +326,54 @@ func TestWriteDeliveredReadsEachKind(t *testing.T) {
 	}
 }
 
+// The conversation route answering a decision says what the asks route says of a recorded answer (#25289): one whose
+// send is in doubt is answered 200 with delivered pending and its delivery_ref, which the hub keeps unknown until the
+// manager settles it; one the Agent's computer refused, typing nothing, is this route's 409 with the node's code,
+// delivered none and recorded.
+func TestConversationRouteAnswerRecordedSaysPendingOrRefused(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		fail error
+		code int
+		want map[string]any
+	}{
+		{"in doubt", context.DeadlineExceeded, http.StatusOK, map[string]any{"delivered": "pending"}},
+		{"refused", &rpc.Error{Code: "dialog_open", Message: "a dialog is open"}, http.StatusConflict,
+			map[string]any{"code": "dialog_open", "delivered": "none", "recorded": true}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			st := &writeFailStore{DB: todoTestDB(t)}
+			s, f, todo := newDecisionAnswerServiceOn(t, overrideDB(st.DB, st))
+			askRyokanDecision(t, s, f, todo.ID)
+			round := viewRound(t, s, todo.ID, askDecisionPrefix)
+			failSends(f, c.fail)
+			rec := httptest.NewRecorder()
+			s.ServeHTTP(rec, httptest.NewRequest("POST", "/api/v1/assistant/conversations/conv1/route",
+				strings.NewReader(`{"todo_id":"`+todo.ID+`","text":"Ryokan Hanami, please","asked_at":"`+round+`"}`)))
+			s.waitWorkEvents()
+			var reply map[string]any
+			if json.Unmarshal(rec.Body.Bytes(), &reply) != nil || rec.Code != c.code {
+				t.Fatalf("%d %s", rec.Code, rec.Body)
+			}
+			for key, want := range c.want {
+				if reply[key] != want {
+					t.Fatalf("%s = %v, want %v: %s", key, reply[key], want, rec.Body)
+				}
+			}
+			at, _ := time.Parse(timeKeyLayout, round)
+			if ref := decisionAnswerSendKey(todo.ID, at); c.want["delivered"] == "pending" && reply["delivery_ref"] != ref {
+				t.Fatalf("delivery_ref %v, want %q", reply["delivery_ref"], ref)
+			}
+		})
+	}
+}
+
 // The conversation route answering a decision (asked_at) records the decision before sending (#24952), so a decision
 // insert failure sends nothing; an in-doubt write error on that route still words its doubt as an answer's.
 func TestConversationRouteAnswerInDoubtSaysAnAnswer(t *testing.T) {
 	st := &writeFailStore{DB: todoTestDB(t)}
-	s, f, todo := newDecisionAnswerServiceOn(t, st)
-	waitsForReview(t, s, f, todo.ID, "Three ryokan fit the dates.")
-	if _, err := reviewErr(s, todo.ID, ryokanDecision()); err != nil {
-		t.Fatal(err)
-	}
+	s, f, todo := newDecisionAnswerServiceOn(t, overrideDB(st.DB, st))
+	askRyokanDecision(t, s, f, todo.ID)
 	round, sent := viewRound(t, s, todo.ID, askDecisionPrefix), len(sentToAgent(f))
 	st.failDecision.Store(true)
 	rec := httptest.NewRecorder()
@@ -366,7 +401,7 @@ func TestLarkSaysTheRecommendationMayHaveArrived(t *testing.T) {
 	s, f, todo, _, notes := conclusionService(t, false)
 	ctx := context.Background()
 	waitsForReview(t, s, f, todo.ID, "Three ryokan fit the dates.")
-	reviewTask(t, s, todo.ID, map[string]any{"verdict": "needs_user", "reason": "Which ryokan?", "recommend": "Ryokan Hanami"})
+	reviewTask(t, s, todo.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "verdict": "needs_user", "reason": "Which ryokan?", "recommend": "Ryokan Hanami"})
 	a := askOf(s, todo.ID)
 	failSends(f, context.DeadlineExceeded)
 	pending := i18n.T(s.botLang(ctx), "assistant-reports.decision_chosen_pending_delivery", i18n.Args{"option": "Ryokan Hanami"})
@@ -390,7 +425,7 @@ func TestOwnerOKInDoubtTakesNoDefaultAtTheDeadline(t *testing.T) {
 	for _, fail := range []error{context.DeadlineExceeded, errors.New("the link dropped")} {
 		s, f, todo, _, _ := conclusionService(t, false)
 		waitsForReview(t, s, f, todo.ID, "Three ryokan fit the dates.")
-		reviewTask(t, s, todo.ID, map[string]any{"verdict": "needs_user", "reason": "Which ryokan?", "recommend": "Ryokan Hanami",
+		reviewTask(t, s, todo.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "verdict": "needs_user", "reason": "Which ryokan?", "recommend": "Ryokan Hanami",
 			"deadline": "2h", "reversible": true})
 		failSends(f, fail)
 		result, err := s.acceptTry(context.Background(), todo.ID, "")
@@ -411,8 +446,7 @@ func TestOwnerOKInDoubtTakesNoDefaultAtTheDeadline(t *testing.T) {
 // not an open owner question; repeating the same round resumes delivery and keeps the same stable message id.
 func TestAcceptRecommendationSettlesBeforeDeliveryAndRetriesTheReceipt(t *testing.T) {
 	s, f, todo, _, _ := conclusionService(t, false)
-	waitsForReview(t, s, f, todo.ID, "Three ryokan fit the dates.")
-	reviewTask(t, s, todo.ID, ryokanDecision())
+	askRyokanDecision(t, s, f, todo.ID)
 
 	inFlight := make(chan struct{})
 	release := make(chan struct{})
@@ -461,8 +495,7 @@ func TestDecisionRelaySendsStableClientMsgIDAndReconcilesEchoSeen(t *testing.T) 
 		for _, mode := range []string{"recommended_accept", "alternative_option"} {
 			t.Run(mode, func(t *testing.T) {
 				s, f, todo, _, _ := conclusionService(t, false)
-				waitsForReview(t, s, f, todo.ID, "Three ryokan fit the dates.")
-				reviewTask(t, s, todo.ID, ryokanDecision())
+				askRyokanDecision(t, s, f, todo.ID)
 
 				var sentIDs []string
 				failNext := true
@@ -515,8 +548,7 @@ func TestDecisionRelaySendsStableClientMsgIDAndReconcilesEchoSeen(t *testing.T) 
 
 	t.Run("echo_seen_reconciles_ambiguous_send", func(t *testing.T) {
 		s, f, todo, _, _ := conclusionService(t, false)
-		waitsForReview(t, s, f, todo.ID, "Three ryokan fit the dates.")
-		reviewTask(t, s, todo.ID, ryokanDecision())
+		askRyokanDecision(t, s, f, todo.ID)
 		failSends(f, context.DeadlineExceeded)
 
 		var echoCalls atomic.Int32
@@ -553,8 +585,7 @@ func TestDecisionRelaySendsStableClientMsgIDAndReconcilesEchoSeen(t *testing.T) 
 
 	t.Run("refusal_skips_echo_probe", func(t *testing.T) {
 		s, f, todo, _, _ := conclusionService(t, false)
-		waitsForReview(t, s, f, todo.ID, "Three ryokan fit the dates.")
-		reviewTask(t, s, todo.ID, ryokanDecision())
+		askRyokanDecision(t, s, f, todo.ID)
 		failSends(f, &rpc.Error{Code: "dialog_open", Message: "a dialog is open"})
 
 		var echoCalls atomic.Int32
@@ -579,7 +610,7 @@ func TestDecisionRelaySendsStableClientMsgIDAndReconcilesEchoSeen(t *testing.T) 
 	t.Run("echo_unknown_keeps_send_in_doubt_and_deadline_handled", func(t *testing.T) {
 		s, f, todo, _, _ := conclusionService(t, false)
 		waitsForReview(t, s, f, todo.ID, "Three ryokan fit the dates.")
-		reviewTask(t, s, todo.ID, map[string]any{"verdict": "needs_user", "reason": "Which ryokan?", "recommend": "Ryokan Hanami",
+		reviewTask(t, s, todo.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "verdict": "needs_user", "reason": "Which ryokan?", "recommend": "Ryokan Hanami",
 			"deadline": "2h", "reversible": true})
 		failSends(f, context.DeadlineExceeded)
 		f.answerNode(proto.MethodSessionEchoStatus, func(string, json.RawMessage) (any, error) {
@@ -600,10 +631,7 @@ func TestDecisionRelaySendsStableClientMsgIDAndReconcilesEchoSeen(t *testing.T) 
 	t.Run("free_text_route_db_reconciles_echo_seen", func(t *testing.T) {
 		st := todoTestDB(t)
 		s, f, todo := newDecisionAnswerServiceOn(t, st)
-		waitsForReview(t, s, f, todo.ID, "Three ryokan fit the dates.")
-		if _, err := reviewErr(s, todo.ID, ryokanDecision()); err != nil {
-			t.Fatal(err)
-		}
+		askRyokanDecision(t, s, f, todo.ID)
 		failSends(f, context.DeadlineExceeded)
 		f.answerNode(proto.MethodSessionEchoStatus, func(_ string, raw json.RawMessage) (any, error) {
 			var p proto.SessionEchoParams
@@ -631,8 +659,7 @@ func TestDecisionRelaySendsStableClientMsgIDAndReconcilesEchoSeen(t *testing.T) 
 
 	t.Run("switched_session_gets_distinct_client_msg_id", func(t *testing.T) {
 		s, f, todo, _, _ := conclusionService(t, false)
-		waitsForReview(t, s, f, todo.ID, "Three ryokan fit the dates.")
-		reviewTask(t, s, todo.ID, ryokanDecision())
+		askRyokanDecision(t, s, f, todo.ID)
 		if err := s.linkTodoAgent(context.Background(), todo.ID, "box", "s2", "Backup", "/code/app", "claude"); err != nil {
 			t.Fatal(err)
 		}

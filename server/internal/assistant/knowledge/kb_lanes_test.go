@@ -115,6 +115,44 @@ func TestKBCountedModel(t *testing.T) {
 	}
 }
 
+type noThinkingRecorder struct {
+	noThinkingCalls int
+	plainCalls      int
+	err             error
+}
+
+func (m *noThinkingRecorder) JSONMax(context.Context, string, string, int, any) error {
+	m.plainCalls++
+	return m.err
+}
+
+func (m *noThinkingRecorder) JSONMaxNoThinking(context.Context, string, string, int, any) error {
+	m.noThinkingCalls++
+	return m.err
+}
+
+func TestKBCountedModelForwardsNoThinking(t *testing.T) {
+	st := &kbLaneStats{}
+	ctx := context.WithValue(context.Background(), kbLaneStatsKey{}, st)
+	rec := &noThinkingRecorder{}
+	wrapped := kbCounted("kb.compress", rec)
+	nt, ok := wrapped.(interface {
+		JSONMaxNoThinking(context.Context, string, string, int, any) error
+	})
+	if !ok {
+		t.Fatal("kbCountedModel does not implement JSONMaxNoThinking")
+	}
+	if err := nt.JSONMaxNoThinking(ctx, "sys", "usr", 4000, nil); err != nil {
+		t.Fatalf("JSONMaxNoThinking: %v", err)
+	}
+	if rec.noThinkingCalls != 1 || rec.plainCalls != 0 {
+		t.Fatalf("calls = (noThinking:%d, plain:%d), want (1, 0)", rec.noThinkingCalls, rec.plainCalls)
+	}
+	if st.calls.Load() != 1 || st.failed.Load() != 0 {
+		t.Fatalf("lane stats = (calls:%d, failed:%d), want (1, 0)", st.calls.Load(), st.failed.Load())
+	}
+}
+
 // The index lane (the search index, kb/search_index.go) builds the index on its first run and then follows the
 // files at most every kbIndexEvery, since a run looks at every file and a live message kicks a round every few
 // seconds; text deleted on purpose does not wait, so the index never keeps it past the next round.
@@ -359,6 +397,22 @@ func TestKBIndexCauseTellsFailuresApart(t *testing.T) {
 		causes[cause] = err
 		if strings.Contains(cause, "data") || strings.Contains(cause, "0123456789abcdef") || strings.Contains(cause, "1234") {
 			t.Errorf("the cause %q has the directory, or what is new in a name at every try", cause)
+		}
+	}
+}
+
+// The knowledge base's default model is counted as Information processing (kb), never as Sorting (inbox.triage): its
+// steps run on their own purposes (ModelFor), and a call through the default lands on kb as well.
+func TestKBDefaultModelIsNotSorting(t *testing.T) {
+	s := newKBService(t, newFakeHub())
+	e := kbEng(t, s)
+	m, ok := e.Model.(kbCountedModel)
+	if !ok || m.use != "kb" {
+		t.Fatalf("the engine's default model is %#v, want kb's", e.Model)
+	}
+	for _, id := range []string{"kb.compress", "kb.items", "kb.project", "kb.dedupe", "kb.moments", "kb.topics"} {
+		if got, ok := e.ModelFor(id).(kbCountedModel); !ok || got.use != id {
+			t.Fatalf("%s runs on %#v", id, e.ModelFor(id))
 		}
 	}
 }

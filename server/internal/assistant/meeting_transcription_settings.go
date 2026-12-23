@@ -256,6 +256,9 @@ func (s *Service) transcriptionReadyAwait() bool {
 }
 
 func (s *Service) refreshTranscriptionReady(ctx context.Context) {
+	if !s.recordingOn() {
+		return
+	}
 	c := &s.transcriptionReady
 	if !c.probe.TryLock() {
 		return
@@ -410,6 +413,10 @@ func meetingQuietAutoEndOf(v Settings) bool {
 	return v.MeetingQuietAutoEnd != nil && *v.MeetingQuietAutoEnd
 }
 
+func meetingRoomWebReadOf(v Settings) bool {
+	return v.MeetingRoomWebRead != nil && *v.MeetingRoomWebRead
+}
+
 // meetingMinutesOK: m is 0 (off) or within [lo, hi].
 func meetingMinutesOK(m, lo, hi int) bool { return m == 0 || m >= lo && m <= hi }
 
@@ -434,5 +441,8 @@ func putMeetingGuard(v *Settings, in Settings) {
 	}
 	if in.MeetingQuietAutoEnd != nil {
 		v.MeetingQuietAutoEnd = in.MeetingQuietAutoEnd
+	}
+	if in.MeetingRoomWebRead != nil {
+		v.MeetingRoomWebRead = in.MeetingRoomWebRead
 	}
 }

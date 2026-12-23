@@ -6,6 +6,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 )
 
 // samePaneDir reports whether a pane's directory matches the session's recorded directory, allowing symlink spellings
@@ -53,14 +54,22 @@ func (n *Node) closeAfterExit(ctx context.Context, id string, st sessionState, b
 	if !ok {
 		return false, unsupported(h)
 	}
-	target, err := hh.target(ctx, ref.ID)
+	target, err := hh.Target(ctx, ref.ID)
 	if err != nil {
 		return false, err
 	}
 	busy := terminalChangedRefusal
 	// closeIt closes just this pane (herdr removes its parent tab only if it becomes empty), after quitting the agent in
 	// it when quit. Snapshot checks and close are separate calls, not an atomic engine claim.
-	closeIt := func(quit bool) (bool, error) {
+	closeIt := func(quit, saveTail bool) (bool, error) {
+		if saveTail {
+			if err := nodekit.SaveTerminalTail(ctx, hh, ref, id, n.dir, writeFileAtomic); err != nil {
+				if herdr.IsPaneNotFound(err) {
+					return n.herdrPaneGone(ctx, id, pane)
+				}
+				return false, err
+			}
+		}
 		if quit {
 			gone, err := n.quitAgentInPane(ctx, pane, beforeClose)
 			if err != nil {
@@ -75,7 +84,7 @@ func (n *Node) closeAfterExit(ctx context.Context, id string, st sessionState, b
 				return false, err
 			}
 		}
-		err := target.c.PaneClose(ctx, target.id)
+		err := target.Client().PaneClose(ctx, target.PaneID())
 		if herdr.IsPaneNotFound(err) {
 			return n.herdrPaneGone(ctx, id, pane)
 		}
@@ -94,7 +103,7 @@ func (n *Node) closeAfterExit(ctx context.Context, id string, st sessionState, b
 		if gone {
 			return false, nil // the target server confirms the pane is gone, as below
 		}
-		return closeIt(quit)
+		return closeIt(quit, false)
 	}
 	before, err := n.lookKeptHerdrPane(ctx, hh, target, id, pane, st)
 	if err != nil || !before.present {
@@ -103,7 +112,7 @@ func (n *Node) closeAfterExit(ctx context.Context, id string, st sessionState, b
 	if before.same(id) {
 		// This very conversation still runs there (its process's session file says so): the user's Stop and Close
 		// of it closes it as a running Agent's does.
-		return closeIt(true)
+		return closeIt(true, true)
 	}
 	if before.foreign {
 		return occupied(before)
@@ -126,7 +135,7 @@ func (n *Node) closeAfterExit(ctx context.Context, id string, st sessionState, b
 		paneDir(after.pane) != paneDir(before.pane) {
 		return false, busy()
 	}
-	return closeIt(false)
+	return closeIt(false, true)
 }
 
 func (n *Node) forgetFinishedPane(pane string) {

@@ -357,79 +357,8 @@ func validateBoardProject(state workspaceboard.State, op workspaceboard.Mutation
 	return err
 }
 
-func workspaceDirectory(p string) string {
-	if canonical, err := workspaceboard.CanonicalCwd(p); err == nil {
-		return canonical
-	}
-	return p
-}
-
 func qualifyWorkspace(machine string, w proto.Workspace) proto.Workspace {
-	w.Cwd = workspaceDirectory(w.Cwd)
-	if w.Source == "" {
-		w.Source = "workspace"
-	}
-	if w.SourceID == "" {
-		w.SourceID = w.ID
-	}
-	if w.SourceID == "" {
-		w.SourceID = w.Cwd
-	}
-	identity := machine + "\x00" + w.Source + "\x00" + w.SourceID
-	if w.Source == "codex_app" || w.Source == proto.SourceClaudeDesktop {
-		// A native desktop project can have several roots, each selectable on the board.
-		identity += "\x00" + workspaceboard.CwdKey(w.Cwd)
-	}
-	sum := sha256.Sum256([]byte(identity))
-	w.ID, w.MachineID = "ws_"+hex.EncodeToString(sum[:12]), machine
-	w.HiddenByDirectory = false
-	return w
-}
-
-// numberNativePins keeps one computer's native pins (proto.Workspace.PinOrder) numbered 1, 2, … in one order, whatever
-// mix of rows the catalog was merged from: the order its node decided (node's rankNativePins), the pins an older node
-// gave only a time (pinned_at) after those, newest first, and the rows of a source that failed this time (kept, from the
-// snapshot) after the rows listed now, each in its own order. Numbering a catalog that is already consistent changes
-// nothing, so a snapshot read back while its computer is unreachable keeps its order.
-func numberNativePins(rows []proto.Workspace, kept map[string]bool) {
-	type pin struct {
-		row   int
-		kept  bool
-		order int
-		at    time.Time
-	}
-	var pins []pin
-	for i := range rows {
-		at, err := time.Parse(time.RFC3339Nano, rows[i].PinnedAt)
-		if err != nil {
-			at = time.Time{}
-		}
-		if rows[i].PinOrder <= 0 && at.IsZero() {
-			rows[i].PinOrder = 0
-			continue
-		}
-		pins = append(pins, pin{row: i, kept: kept[rows[i].ID], order: max(rows[i].PinOrder, 0), at: at})
-	}
-	slices.SortStableFunc(pins, func(a, b pin) int {
-		switch {
-		case a.kept != b.kept:
-			if b.kept {
-				return -1
-			}
-			return 1
-		case (a.order > 0) != (b.order > 0):
-			if a.order > 0 {
-				return -1
-			}
-			return 1
-		case a.order > 0:
-			return cmp.Compare(a.order, b.order)
-		}
-		return b.at.Compare(a.at)
-	})
-	for i, p := range pins {
-		rows[p.row].PinOrder = i + 1
-	}
+	return workspaceboard.Qualify(machine, w)
 }
 
 type sessionDirectory struct {
@@ -449,7 +378,7 @@ func (s *Service) boardSessions(machine string) ([]sessionDirectory, int) {
 		}
 		named[dir] = true
 		if !identity.IsGoSuiteScratch(dir) {
-			dirs = append(dirs, sessionDirectory{cwd: workspaceDirectory(dir), title: cmp.Or(sess.SpaceName, sess.Cwd)})
+			dirs = append(dirs, sessionDirectory{cwd: workspaceboard.Directory(dir), title: cmp.Or(sess.SpaceName, sess.Cwd)})
 		}
 		return false // the projection above is all we need from this session
 	})
@@ -649,7 +578,7 @@ func (s *Service) workspaceCatalog(r *http.Request, store workspaceBoardStore, c
 					break
 				}
 				for _, st := range stats.Stats {
-					v.directories[st.Path] = st.Kind == "dir"
+					v.directories[workspaceboard.CwdKey(st.Path)] = st.Kind == "dir"
 				}
 			}
 			results <- v
@@ -682,7 +611,8 @@ func (s *Service) workspaceCatalog(r *http.Request, store workspaceBoardStore, c
 		if cachedOnly {
 			result.directories = map[string]bool{}
 			for _, item := range entries {
-				result.directories[item.Cwd] = item.Available
+				key := workspaceboard.CwdKey(item.Cwd)
+				result.directories[key] = result.directories[key] || item.Available
 			}
 		}
 		kept := map[string]bool{} // the rows of a source that failed this time, kept from the snapshot
@@ -715,11 +645,17 @@ func (s *Service) workspaceCatalog(r *http.Request, store workspaceBoardStore, c
 		for i := range entries {
 			item := &entries[i]
 			item.Online = online
-			exists, checked := result.directories[item.Cwd]
+			exists, checked := result.directories[workspaceboard.CwdKey(item.Cwd)]
 			if item.Source == "session-directory" {
-				item.Available = online && exists
-				if item.Available && !cachedOnly {
-					item.LastSeen = result.at.Format(time.RFC3339Nano)
+				if !online || (checked && !exists) {
+					item.Available = false
+				} else if checked {
+					item.Available = true
+					if !cachedOnly {
+						item.LastSeen = result.at.Format(time.RFC3339Nano)
+					}
+				} else if result.err != nil {
+					item.Available = false
 				}
 			} else if result.err != nil || !online || (checked && !exists) {
 				item.Available = false
@@ -736,15 +672,45 @@ func (s *Service) workspaceCatalog(r *http.Request, store workspaceBoardStore, c
 			}
 			return false
 		}
+		var previousByCwd map[string]proto.Workspace
+		previousFor := func(cwd string) (proto.Workspace, bool) {
+			if previousByCwd == nil {
+				previousByCwd = map[string]proto.Workspace{}
+				if old, ok := byMachine[m.ID]; ok {
+					var previous []proto.Workspace
+					if json.Unmarshal(old.Data, &previous) == nil {
+						for _, item := range previous {
+							item = qualifyWorkspace(m.ID, item)
+							key := workspaceboard.CwdKey(item.Cwd)
+							if prev, seen := previousByCwd[key]; !seen || (item.Available && !prev.Available) {
+								previousByCwd[key] = item
+							}
+						}
+					}
+				}
+			}
+			item, ok := previousByCwd[workspaceboard.CwdKey(cwd)]
+			return item, ok
+		}
 		for _, session := range result.sessions {
 			cwd := session.cwd
 			if containsDirectory(cwd) {
 				continue
 			}
 			item := session.workspace(m.ID)
-			item.Online, item.Available = online, online && result.directories[cwd]
-			if item.Available && !cachedOnly {
-				item.LastSeen = result.at.Format(time.RFC3339Nano)
+			exists, checked := result.directories[workspaceboard.CwdKey(cwd)]
+			item.Online = online
+			if online && exists {
+				item.Available = true
+				if !cachedOnly {
+					item.LastSeen = result.at.Format(time.RFC3339Nano)
+				}
+			} else if !cachedOnly && online && !checked && result.err == nil {
+				if prev, ok := previousFor(cwd); ok {
+					item.Available = prev.Available
+					item.LastSeen = prev.LastSeen
+				}
+				// History alone cannot establish that a directory still exists.
 			}
 			entries = append(entries, item)
 		}
@@ -752,20 +718,34 @@ func (s *Service) workspaceCatalog(r *http.Request, store workspaceBoardStore, c
 			if card.MachineID != m.ID || containsDirectory(card.Cwd) {
 				continue
 			}
-			entries = append(entries, proto.Workspace{ID: card.WorkspaceID, MachineID: card.MachineID, Source: card.Source, SourceID: card.SourceID, Title: card.Title, Cwd: card.Cwd, Branch: card.Branch, Online: online})
+			item := proto.Workspace{ID: card.WorkspaceID, MachineID: card.MachineID, Source: card.Source, SourceID: card.SourceID, Title: card.Title, Cwd: card.Cwd, Branch: card.Branch, Online: online}
+			if !cachedOnly && online && result.err == nil {
+				if _, checked := result.directories[workspaceboard.CwdKey(card.Cwd)]; !checked {
+					if prev, ok := previousFor(card.Cwd); ok {
+						item.Available = prev.Available
+						item.LastSeen = prev.LastSeen
+					}
+				}
+			}
+			entries = append(entries, item)
 		}
 		for i := range entries {
 			for _, card := range state.Cards {
 				if card.MachineID == m.ID && workspaceboard.CwdKey(card.Cwd) == workspaceboard.CwdKey(entries[i].Cwd) {
-					entries[i].Available = online && result.directories[card.Cwd]
-					if entries[i].Available && !cachedOnly {
-						entries[i].LastSeen = result.at.Format(time.RFC3339Nano)
+					exists, checked := result.directories[workspaceboard.CwdKey(card.Cwd)]
+					if !online {
+						entries[i].Available = false
+					} else if checked {
+						entries[i].Available = exists
+						if exists && !cachedOnly {
+							entries[i].LastSeen = result.at.Format(time.RFC3339Nano)
+						}
 					}
 					break
 				}
 			}
 		}
-		numberNativePins(entries, kept)
+		workspaceboard.NumberNativePins(entries, kept)
 		// Persist the merged directory catalog, not only spaces that still have a host terminal.
 		if !cachedOnly && online && (result.err == nil || result.listed > 0) {
 			raw, _ := json.Marshal(entries)

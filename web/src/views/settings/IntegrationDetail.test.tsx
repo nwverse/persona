@@ -460,6 +460,148 @@ describe("Integrations server detail", () => {
     return { items: [item], counts: { all: 1, channels: 1, data: 0, tools: 1 }, availability: [] };
   }
 
+  const relay: HubExtensionDetail = {
+    id: "sample-relay", name: "Sample Relay", kind: "process", source: "installed", status: "running", enabled: true,
+    form: { fields: [
+      { name: "relay_address", type: "string", title: "Relay address", section: "connection" },
+      { name: "delivery_label", type: "string", title: "Delivery label", section: "channel" },
+      { name: "inbox_folder", type: "string", title: "Inbox folder", section: "inbox" },
+    ] },
+    config: { relay_address: "relay.example.com", delivery_label: "Daily", inbox_folder: "Updates" },
+  };
+  const relayInput = (name: string) => host.querySelector<HTMLInputElement>(`#extension-field-${name}`);
+  const relaySave = () => [...host.querySelectorAll<HTMLButtonElement>('[data-settings-group="integration-save-bar"] button')]
+    .find((button) => button.textContent === t("common.save"));
+  const relayWrites = () => requests.filter(({ method, url }) => method === "PUT" && url.includes("/sample-relay/-/config"));
+
+  function projectRelay(sections: (ref: ReturnType<typeof extensionRef>) => unknown[]) {
+    announceProjection();
+    const item = { ...row("assistant", relay.name), ref: { ...extensionRef("assistant"), id: relay.id } };
+    projectionRead = ({ url }) => url === endpoint ? catalog(item) : { item, availability: [], sections: sections(item.ref) };
+  }
+
+  it.each([true, false])("renders and saves all projected groups with general and advanced fields: %s", async (withSettings) => {
+    currentExt = structuredClone(relay);
+    if (withSettings) {
+      currentExt.form!.fields!.push(
+        { name: "relay_name", type: "string", title: "Relay name" },
+        { name: "retry_limit", type: "integer", title: "Retry limit", section: "advanced" },
+      );
+    }
+    projectRelay((ref) => [
+      { kind: "connection", ref, availability: available, edit: "settings", configuration_groups: ["connection"] },
+      { kind: "conversation_and_push", ref, availability: available, edit: "settings", configuration_groups: ["channel"] },
+      { kind: "inbox_and_sync", ref, availability: available, edit: "settings", configuration_groups: ["inbox"] },
+      ...(withSettings ? [{ kind: "extension_configuration", ref, availability: available, edit: "settings",
+        configuration_groups: ["advanced", "general"] }] : []),
+    ]);
+    await open("ext:sample-relay");
+
+    expect(section("connection")?.contains(relayInput("relay_address"))).toBe(true);
+    expect(section("channel")?.contains(relayInput("delivery_label"))).toBe(true);
+    expect(section("inbox")?.contains(relayInput("inbox_folder"))).toBe(true);
+    if (withSettings) {
+      expect(section("extension-settings")?.contains(relayInput("relay_name"))).toBe(true);
+      expect(relayInput("retry_limit")).toBeNull();
+      act(() => section("extension-settings")!.querySelector<HTMLButtonElement>("[data-integration-advanced] button")!.click());
+      expect(section("extension-settings")?.contains(relayInput("retry_limit"))).toBe(true);
+    } else {
+      expect(section("extension-settings")).toBeNull();
+    }
+    act(() => {
+      setInputValue(relayInput("relay_address")!, "new-relay.example.com");
+      setInputValue(relayInput("delivery_label")!, "Weekly");
+      setInputValue(relayInput("inbox_folder")!, "Reports");
+    });
+    expect(relaySave()?.disabled).toBe(false);
+    await act(async () => relaySave()!.click());
+    expect(relayWrites().map(({ manager, body }) => ({ manager, body }))).toEqual([
+      { manager: "assistant", body: { config: { relay_address: "new-relay.example.com", delivery_label: "Weekly", inbox_folder: "Reports" } } },
+    ]);
+    expect(relaySave()).toBeUndefined();
+  });
+
+  it.each([true, false])("renders top-level secrets without general settings fields: projection includes the Hub's hint %s", async (withHint) => {
+    currentExt = {
+      ...relay, form: undefined, config: undefined,
+      needs_setup: ["Relay token"],
+      secrets: [
+        { name: "relay_token", title: "Relay token", required: true, set: false },
+        { name: "delivery_token", title: "Delivery token", section: "channel", set: false },
+      ],
+    };
+    projectRelay((ref) => [
+      { kind: "lifecycle", ref, availability: available, edit: "settings" },
+      ...(withHint ? [{ kind: "extension_configuration", ref, availability: available, edit: "settings",
+        configuration_groups: ["general"] }] : []),
+    ]);
+    await open("ext:sample-relay");
+
+    expect(section("connection")?.textContent).toContain("Relay token");
+    // A channel secret falls back to Extension settings when there is no Chat & delivery section.
+    expect(section("extension-settings")?.textContent).toContain("Delivery token");
+    const setup = host.querySelector<HTMLButtonElement>("[data-extension-needs-setup] button")!;
+    expect(setup.textContent).toBe("Relay token");
+    await act(async () => setup.click());
+    expect(document.body.querySelector('[role="dialog"]')?.textContent).toContain("Relay token");
+    expect(relaySave()).toBeUndefined();
+  });
+
+  it("keeps a read-only group visible and a failed group retryable while other fields can be saved", async () => {
+    currentExt = structuredClone(relay);
+    currentExt.auth = { title: "Relay account", state: "signed_out" };
+    let editableConnection = true;
+    let failedInbox = true;
+    projectRelay((ref) => [
+      { kind: "connection", ref, availability: editableConnection ? available : { state: "read_only" },
+        edit: editableConnection ? "settings" : "read_only", configuration_groups: ["connection"] },
+      { kind: "conversation_and_push", ref, availability: available, edit: "settings", configuration_groups: ["channel"] },
+      { kind: "inbox_and_sync", ref, availability: failedInbox ? readFailed : available,
+        edit: failedInbox ? "read_only" : "settings", configuration_groups: ["inbox"] },
+    ]);
+    await open("ext:sample-relay");
+    expect(host.querySelector("[data-extension-hero-auth] button")).not.toBeNull();
+    expect(relayInput("inbox_folder")).toBeNull();
+    act(() => setInputValue(relayInput("relay_address")!, "pending.example.com"));
+
+    editableConnection = false;
+    const refresh = host.querySelector<HTMLButtonElement>(`button[aria-label="${t("settings-integrations.refresh")}"]`)!;
+    await act(async () => refresh.click());
+    expect(relayInput("relay_address")?.matches(":disabled")).toBe(true);
+    expect(relayInput("relay_address")?.value).toBe("relay.example.com");
+    expect(host.querySelector("[data-extension-hero-auth] button")).toBeNull();
+    expect(relaySave()).toBeUndefined();
+
+    act(() => setInputValue(relayInput("delivery_label")!, "Weekly"));
+    expect(relaySave()?.disabled).toBe(false);
+    await act(async () => relaySave()!.click());
+    expect(relayWrites().map(({ body }) => body)).toEqual([{ config: { ...relay.config, delivery_label: "Weekly" } }]);
+
+    failedInbox = false;
+    const alert = host.querySelector('[data-integration-detail] [role="alert"]')!;
+    expect(alert.textContent).toBe(t("settings-integrations.projection_section_error"));
+    await act(async () => alert.parentElement?.querySelector("button")?.click());
+    expect(host.querySelector('[data-integration-detail] [role="alert"]')).toBeNull();
+    expect(relayInput("inbox_folder")?.matches(":enabled")).toBe(true);
+
+    editableConnection = true;
+    await act(async () => refresh.click());
+    expect(relayInput("relay_address")?.value).toBe("pending.example.com");
+    expect(relaySave()?.disabled).toBe(false);
+  });
+
+  it("keeps the banner-only contract for an extension managed outside Web", async () => {
+    currentExt = { ...relay, source: "hub.json", read_only: true, config: undefined };
+    projectRelay((ref) => [
+      { kind: "connection", ref, availability: { state: "read_only" }, edit: "read_only", configuration_groups: ["connection"] },
+      { kind: "lifecycle", ref, availability: { state: "read_only" }, edit: "read_only" },
+    ]);
+    await open("ext:sample-relay");
+    expect(host.querySelector("[data-integration-readonly-banner]")?.textContent).toContain(t("settings-extensions.read_only"));
+    expect(relayInput("relay_address")).toBeNull();
+    expect(relaySave()).toBeUndefined();
+  });
+
   it("drops the edit form after the same projected detail is authoritatively refused", async () => {
     announceProjection();
     let status = 200;
@@ -1164,11 +1306,13 @@ describe("Composite extension (connector + channel + sectioned config + lifecycl
   });
 
   it.each([
-    ["assistant", true, "routing_unconfirmed"],
-    ["work", false, "routing_hub_unsupported"],
+    ["assistant", undefined, "routing_unconfirmed"],
+    ["work", undefined, null],
+    ["work", false, null],
     ["work", true, null],
-  ] as const)("uses the profile confirmed for the channel owner (%s, enabled=%s)", async (manager, enabled, reason) => {
+  ] as const)("uses owner confirmation and channel capability without requiring integrations_v2 (%s, flag=%s)", async (manager, legacyFlag, reason) => {
     currentChannels.larkx_chat.thread_mode = "per_group_and_topic";
+    currentChannels.larkx_chat.revision = "rev-channel-7";
     const fetchNow = fetch;
     let respond!: (value: Response) => void;
     vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
@@ -1183,12 +1327,20 @@ describe("Composite extension (connector + channel + sectioned config + lifecycl
     const idle = routing.querySelector<HTMLInputElement>("input")!;
     expect([mode.matches(":disabled"), idle.disabled]).toEqual([true, true]);
     expect(routing.textContent).toContain(t("settings-integrations.routing_unconfirmed"));
-    await act(async () => respond(Response.json({ manager, integrations_v2: enabled })));
+    const profilePayload = legacyFlag === undefined ? { manager } : { manager, integrations_v2: legacyFlag };
+    await act(async () => respond(Response.json(profilePayload)));
     expect([mode.matches(":disabled"), idle.disabled]).toEqual([!!reason, !!reason]);
     if (reason) {
       expect(routing.textContent).toContain(t(`settings-integrations.${reason}`));
       await act(async () => mode.click());
       expect(requests.some(r => r.url.endsWith("/channels/larkx_chat") && r.method === "PUT")).toBe(false);
+    } else {
+      // Editing and saving succeeds even when /assistant omits the retired integrations_v2 field, sending expected_revision.
+      const radios = [...routing.querySelectorAll<HTMLButtonElement>('[role="radio"]')];
+      await act(async () => radios[2]!.click());
+      await flush();
+      const put = requests.filter(r => r.url.endsWith("/channels/larkx_chat") && r.method === "PUT").pop();
+      expect(put?.body).toEqual({ thread_mode: "per_topic", expected_revision: "rev-channel-7" });
     }
   });
 });
@@ -1230,7 +1382,7 @@ describe("Older Hub and legacy extension graceful degradation", () => {
     const ch = section("channel")!;
     expect(ch.textContent).toContain(t("settings-integrations.routing_hub_unsupported"));
     const radios = [...ch.querySelectorAll<HTMLButtonElement>('[data-configuration-field="thread_mode"] [role="radio"]')];
-    expect(radios.length).toBe(3);
+    expect(radios.length).toBe(4);
     // Fieldset is disabled so clicking does not issue an unsupported PUT
     const fieldset = ch.querySelector<HTMLFieldSetElement>('[data-configuration-field="thread_mode"] fieldset');
     expect(fieldset?.disabled).toBe(true);
@@ -1373,8 +1525,9 @@ describe("manager-owned integration links", () => {
     const credToggle = host.querySelector<HTMLButtonElement>('[data-disclosure-row="feishu-credentials"] > button')!;
     await act(async () => credToggle.click());
     const credContent = host.querySelector('[data-disclosure-content="feishu-credentials"]')!;
+    // App ID, the token source, App Secret and the platform are all locked.
     expect([...credContent.querySelectorAll<HTMLInputElement | HTMLSelectElement>("input, select")].map((field) => field.disabled))
-      .toEqual([true, true, true]);
+      .toEqual([true, true, true, true]);
     expect(button("settings-feishubot.verify_save").disabled).toBe(true);
     // Master enable switch lives in L1 Hero.
     const enable = host.querySelector<HTMLButtonElement>(`[data-integration-hero] [role="switch"][aria-label="${t("settings-feishubot.enable")}"]`)!;
@@ -1675,7 +1828,7 @@ describe("integration detail parity", () => {
   it("keeps both resource drafts across the measured 740 px Settings breakpoint", async () => {
     currentChannels.larkx_chat.thread_mode = "per_group_and_topic";
     vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
-    const { Settings } = await import("../Settings");
+    const { SettingsV2Shell: Settings } = await import("../settings-v2/SettingsV2Shell");
     let width = 740;
     let resize!: () => void;
     const measure = vi.spyOn(Element.prototype, "clientWidth", "get").mockImplementation(() => width);
@@ -2569,7 +2722,7 @@ describe("unified capability detail shell (#17762)", () => {
 
   it("preserves the mounted detail instance, open Advanced disclosure, and unsaved drafts across the 740px breakpoint", async () => {
     vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
-    const { Settings } = await import("../Settings");
+    const { SettingsV2Shell: Settings } = await import("../settings-v2/SettingsV2Shell");
     let width = 820;
     let resize!: () => void;
     const measure = vi.spyOn(Element.prototype, "clientWidth", "get").mockImplementation(() => width);
@@ -2649,6 +2802,21 @@ describe("L1-L4 declarative detail shell (Phase 3 PR 1, #18077)", () => {
     await flush();
     expect(requests).toContainEqual(expect.objectContaining({ method: "PUT", url: expect.stringContaining("/-/enabled"), body: { enabled: false } }));
     expect(host.querySelector("[data-extension-disabled-notice]")?.textContent).toContain(t("settings-integrations.extension_disabled_notice"));
+  });
+
+  it("keeps voice setup needs visible without claiming a fieldless extension is ready", async () => {
+    currentExt = {
+      id: "talk", name: "Talk", kind: "voice", source: "installed", enabled: true,
+      status: "needs_setup", needs_setup: ["Realtime voice service"],
+    };
+    await act(async () => root.render(<IntegrationDetail target={{ kind: "extension", id: "talk", manager: "assistant" }} />));
+    await flush();
+
+    const hero = host.querySelector("[data-integration-hero]")!;
+    expect(hero.textContent).not.toContain(t("settings-integrations.no_config_inline"));
+    expect(hero.querySelector("[data-extension-needs-setup]")?.textContent).toContain("Realtime voice service");
+    expect(hero.querySelector("[data-extension-needs-setup] button")).toBeNull();
+    expect(section("extension-settings")).toBeNull();
   });
 
   it("folds 'No setup needed' into the L1 Hero and removes empty configuration cards for zero-config extensions", async () => {

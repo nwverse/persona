@@ -14,8 +14,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/views"
-	"github.com/nwverse/persona/server/internal/conversationlog"
+	"github.com/nwverse/persona/server/internal/assistant/durablehistory"
+	"github.com/nwverse/persona/server/internal/assistant/histguard"
+	"github.com/nwverse/persona/server/internal/conversationlog/logread"
+	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -81,7 +83,7 @@ func TestInlineViewSourceReadBypassesDurableHistory(t *testing.T) {
 		want string
 	}{
 		{name: "normal read", ctx: ctx, want: "a3"},
-		{name: "inline view source read", ctx: context.WithValue(ctx, views.InlineViewSourceKey{}, true), want: "exported#0"},
+		{name: "inline view source read", ctx: context.WithValue(ctx, histguard.InlineViewSourceKey{}, true), want: "exported#0"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			var page historyPage
@@ -162,7 +164,7 @@ func TestDurableHistoryLegacyTailCoverageAndIncompleteReferences(t *testing.T) {
 		t.Fatalf("legacy source %+v", p)
 	}
 	h, err := database.ConversationHistory(t.Context(), "server", "side-chat")
-	if err != nil || h == nil || conversationlog.Covers(h.Coverage, 0, 6) {
+	if err != nil || h == nil || logread.Covers(h.Coverage, 0, 6) {
 		t.Fatalf("partial tail misrepresented %+v %v", h, err)
 	}
 	rt.mu.Lock()
@@ -235,7 +237,7 @@ type gatedHistoryStore struct {
 	entered, release chan struct{}
 }
 
-func (st gatedHistoryStore) ConversationItems(ctx context.Context, machine, sid, history string, after, through, limit int, newest bool) ([]conversationlog.Item, error) {
+func (st gatedHistoryStore) ConversationItems(ctx context.Context, machine, sid, history string, after, through, limit int, newest bool) ([]logwire.Item, error) {
 	rows, err := st.DB.ConversationItems(ctx, machine, sid, history, after, through, limit, newest)
 	close(st.entered)
 	select {
@@ -400,27 +402,15 @@ func TestDurableHistoryBacksOffUnsupportedSourcesUntilNewActivity(t *testing.T) 
 	}
 }
 
-type contendedLogicalHistoryStore struct {
-	*logicalHistoryMemStore
-	revisionErr  error
-	observations int
-}
-
-func (st *contendedLogicalHistoryStore) ObserveConversationRevision(context.Context, string, string, int64) error {
-	st.observations++
-	return st.revisionErr
-}
-
 func TestDurableHistoryObservationLockContentionDoesNotBackOff(t *testing.T) {
 	active := placeholderSegment("main-segment", 0, "server", "main-chat", "", "active")
 	active.SourceHistory = "h1"
-	st := &contendedLogicalHistoryStore{
-		logicalHistoryMemStore: newLogicalHistoryMemStore(db.LogicalConversation{
-			MachineID: "server", SessionID: "main-chat", Epoch: 1, History: "h1",
-			Segments: []conversationlog.Segment{active},
-		}),
-		revisionErr: db.ErrConversationSwitchBusy,
-	}
+	st := newLogicalHistoryMemStore(db.LogicalConversation{
+		MachineID: "server", SessionID: "main-chat", Epoch: 1, History: "h1",
+		Segments: []logwire.Segment{active},
+	})
+	observations, revisionErr := 0, db.ErrConversationSwitchBusy
+	st.observe = func() error { observations++; return revisionErr }
 	f := newFakeHub().withMachine()
 	s := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return st }, Logf: func(string, ...any) {}}))
 	setSettings(t, s, func(cfg *Settings) { cfg.Main = "main-chat" })
@@ -432,27 +422,21 @@ func TestDurableHistoryObservationLockContentionDoesNotBackOff(t *testing.T) {
 	})
 	f.setSessions("server", proto.Session{SessionID: "main-chat", Assistant: true, Rev: 100})
 	now := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
-	s.history.mu.Lock()
-	s.history.now = func() time.Time { return now }
-	s.history.mu.Unlock()
+	durablehistory.UseClock(s.durableHistory(), func() time.Time { return now })
 
 	s.historySweep(t.Context(), st)
-	if st.observations != 1 {
-		t.Fatalf("fixture did not reach revision observation: %d calls", st.observations)
+	if observations != 1 {
+		t.Fatalf("fixture did not reach revision observation: %d calls", observations)
 	}
-	key := searchKey{"server", "main-chat"}
-	s.history.mu.Lock()
-	_, backedOff := s.history.retry[key]
-	s.history.mu.Unlock()
-	if backedOff {
+	if backedOff := durablehistory.Retrying(s.durableHistory(), "server", "main-chat"); backedOff {
 		t.Fatal("transient observation lock contention installed a retry backoff")
 	}
 
 	// Once contention clears, the ordinary next sweep retries the observation.
-	st.revisionErr = nil
+	revisionErr = nil
 	s.historySweep(t.Context(), st)
-	if st.observations != 2 {
-		t.Fatalf("contention suppressed the next normal observation: %d calls", st.observations)
+	if observations != 2 {
+		t.Fatalf("contention suppressed the next normal observation: %d calls", observations)
 	}
 }
 
@@ -604,9 +588,7 @@ func TestConversationHistoryOfflineIdleProbeBackoff(t *testing.T) {
 	})
 
 	now := time.Date(2026, 11, 26, 1, 0, 0, 0, time.UTC)
-	s.history.mu.Lock()
-	s.history.now = func() time.Time { return now }
-	s.history.mu.Unlock()
+	durablehistory.UseClock(s.durableHistory(), func() time.Time { return now })
 
 	offlineSess := proto.Session{SessionID: "side-chat", Assistant: true, Status: proto.StatusOffline, Rev: 100}
 	activeSess := proto.Session{SessionID: "main-chat", Assistant: true, Status: proto.StatusIdle, Rev: 100}
@@ -698,15 +680,10 @@ func TestConversationHistoryOfflineIdleProbeBackoff(t *testing.T) {
 	f.setSessions("server", offlineSess, activeSess, partialSess)
 	readHistory(t, s, partialSess.SessionID, map[string]any{"turns": 1, "lazy_images": true})
 	partialBefore, err := st.ConversationHistory(t.Context(), "server", partialSess.SessionID)
-	if err != nil || partialBefore == nil || partialBefore.TailSeq == nil || conversationlog.Covers(partialBefore.Coverage, 0, *partialBefore.TailSeq) {
+	if err != nil || partialBefore == nil || partialBefore.TailSeq == nil || logread.Covers(partialBefore.Coverage, 0, *partialBefore.TailSeq) {
 		t.Fatalf("expected partial coverage seed, got %+v %v", partialBefore, err)
 	}
-	s.history.mu.Lock()
-	if s.history.probed == nil {
-		s.history.probed = map[searchKey]time.Time{}
-	}
-	s.history.probed[searchKey{"server", partialSess.SessionID}] = now.Add(-2 * time.Minute)
-	s.history.mu.Unlock()
+	durablehistory.MarkProbed(s.durableHistory(), "server", partialSess.SessionID, now.Add(-2*time.Minute))
 	beforePartial := reads()
 	if err := s.historySync(t.Context(), st, "server", partialSess); err != nil {
 		t.Fatal(err)
@@ -715,29 +692,9 @@ func TestConversationHistoryOfflineIdleProbeBackoff(t *testing.T) {
 		t.Fatalf("uncovered offline session did not sync immediately: reads %d -> %d", beforePartial, got)
 	}
 	partialAfter, err := st.ConversationHistory(t.Context(), "server", partialSess.SessionID)
-	if err != nil || partialAfter == nil || partialAfter.TailSeq == nil || !conversationlog.Covers(partialAfter.Coverage, 0, *partialAfter.TailSeq) {
+	if err != nil || partialAfter == nil || partialAfter.TailSeq == nil || !logread.Covers(partialAfter.Coverage, 0, *partialAfter.TailSeq) {
 		t.Fatalf("uncovered offline session was not fully backfilled: %+v %v", partialAfter, err)
 	}
-}
-
-type deadlineCheckingHub struct {
-	Hub
-	delayMethod string
-	delay       time.Duration
-}
-
-func (h *deadlineCheckingHub) DeviceCall(ctx context.Context, p DeviceCall) (json.RawMessage, error) {
-	if p.Method == h.delayMethod && h.delay > 0 {
-		select {
-		case <-time.After(h.delay):
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	return h.Hub.DeviceCall(ctx, p)
 }
 
 type deadlineHistoryStore struct {
@@ -759,11 +716,11 @@ func (m *deadlineHistoryStore) PutConversationPage(ctx context.Context, page db.
 	return nil
 }
 
-func (m *deadlineHistoryStore) ConversationItems(ctx context.Context, _, _, _ string, _, _, _ int, _ bool) ([]conversationlog.Item, error) {
+func (m *deadlineHistoryStore) ConversationItems(ctx context.Context, _, _, _ string, _, _, _ int, _ bool) ([]logwire.Item, error) {
 	return nil, ctx.Err()
 }
 
-func (m *deadlineHistoryStore) ConversationItem(ctx context.Context, _, _, _, _ string) (*conversationlog.Item, error) {
+func (m *deadlineHistoryStore) ConversationItem(ctx context.Context, _, _, _, _ string) (*logwire.Item, error) {
 	return nil, ctx.Err()
 }
 
@@ -779,7 +736,19 @@ func TestHistoryRememberPersistsWhenCallerContextNearlyExpired(t *testing.T) {
 	f := newFakeHub().withMachine()
 	f.setSessions("server", proto.Session{SessionID: "main-chat", Assistant: true, Rev: 100})
 	s := New(Options{
-		Hub:  &deadlineCheckingHub{Hub: f, delayMethod: "session.item", delay: 40 * time.Millisecond},
+		Hub: &hubOver{Hub: f, deviceCall: func(ctx context.Context, p DeviceCall) (json.RawMessage, error) {
+			if p.Method == "session.item" {
+				select {
+				case <-time.After(40 * time.Millisecond):
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			return f.DeviceCall(ctx, p)
+		}},
 		Logf: func(string, ...any) {},
 	})
 	st := &deadlineHistoryStore{}
@@ -807,8 +776,8 @@ func TestHistoryRememberPersistsWhenCallerContextNearlyExpired(t *testing.T) {
 	callerCtx, cancel := context.WithTimeout(t.Context(), 10*time.Millisecond)
 	defer cancel()
 
-	if err := s.historyRemember(callerCtx, st, "server", "main-chat", nil, historyParams{SessionID: "main-chat"}, page, 7); err != nil {
-		t.Fatalf("historyRemember failed under short caller deadline: %v", err)
+	if err := s.durableHistory().Remember(callerCtx, st, "server", "main-chat", nil, historyParams{SessionID: "main-chat"}, page, 7); err != nil {
+		t.Fatalf("Remember failed under short caller deadline: %v", err)
 	}
 	if !errors.Is(callerCtx.Err(), context.DeadlineExceeded) {
 		t.Fatalf("expected caller context to have expired during the 40ms upgrade, got %v", callerCtx.Err())
@@ -840,7 +809,7 @@ func TestHistoryRememberHonorsServiceShutdown(t *testing.T) {
 		FromSeq: &fromSeq,
 		ToSeq:   &toSeq,
 	}
-	err := s.historyRemember(t.Context(), st, "server", "main-chat", nil, historyParams{SessionID: "main-chat"}, page, 1)
+	err := s.durableHistory().Remember(t.Context(), st, "server", "main-chat", nil, historyParams{SessionID: "main-chat"}, page, 1)
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled when service runCtx is canceled, got %v", err)
 	}
@@ -949,10 +918,7 @@ func TestDurableHistoryOnlineSourceFailureRejectsStaleOrDirtyFallback(t *testing
 		if !handled || err == nil || len(raw) != 0 {
 			t.Fatalf("expected RPC error instead of stale Postgres fallback: raw=%s handled=%v err=%v", raw, handled, err)
 		}
-		s.history.mu.Lock()
-		wake := s.history.wake
-		s.history.mu.Unlock()
-		if wake == nil || len(wake) == 0 {
+		if wake := s.durableHistory().Wakes(); wake == nil || len(wake) == 0 {
 			t.Fatal("expected stale fallback refusal to wake background history sync")
 		}
 	})
@@ -972,7 +938,7 @@ func TestDurableHistoryOnlineSourceFailureRejectsStaleOrDirtyFallback(t *testing
 		}
 	})
 
-	t.Run("fresh durable page with a clipped item is partial without fallback", func(t *testing.T) {
+	t.Run("fresh durable page with a clipped item has complete coverage", func(t *testing.T) {
 		s, f, st := setup(t)
 		f.setSessions("server", proto.Session{SessionID: "main-chat", Assistant: true, Rev: 100})
 		f.answerNode(DeviceSessionItems, func(_ string, _ json.RawMessage) (any, error) {
@@ -991,8 +957,8 @@ func TestDurableHistoryOnlineSourceFailureRejectsStaleOrDirtyFallback(t *testing
 		}
 
 		p := readHistory(t, s, "main-chat", map[string]any{"turns": 1, "lazy_images": true})
-		if !p.Partial || p.Fallback || len(p.Items) != 2 || p.Items[1].Stored == nil || p.Items[1].Stored.Complete {
-			t.Fatalf("expected fresh partial page with an incomplete item: %+v", p)
+		if p.Partial || p.Fallback || len(p.Items) != 2 || p.Items[1].Stored == nil || p.Items[1].Stored.Complete || p.Items[1].FullSize != 100000 {
+			t.Fatalf("expected complete coverage with an incomplete item: %+v", p)
 		}
 	})
 
@@ -1071,16 +1037,19 @@ func TestDurableHistoryOnlineSourceFailureRejectsStaleOrDirtyFallback(t *testing
 // it answers only when its context ends, as Postgres cancels the statement then.
 type stalledItemsStore struct {
 	DB      *db.DB
-	mu      sync.Mutex
-	stalled int
+	stalled atomic.Int32
 }
 
-func (st *stalledItemsStore) ConversationItems(ctx context.Context, _, _, _ string, _, _, _ int, _ bool) ([]conversationlog.Item, error) {
-	st.mu.Lock()
-	st.stalled++
-	st.mu.Unlock()
+func (st *stalledItemsStore) stall(ctx context.Context) error {
+	st.stalled.Add(1)
 	<-ctx.Done()
-	return nil, ctx.Err()
+	return ctx.Err()
+}
+func (st *stalledItemsStore) ConversationItems(ctx context.Context, _, _, _ string, _, _, _ int, _ bool) ([]logwire.Item, error) {
+	return nil, st.stall(ctx)
+}
+func (st *stalledItemsStore) ConversationNavigationIndex(ctx context.Context, _, _, _ string, _ int, _, _ bool, _, _ []string) (db.NavigationIndexResult, error) {
+	return db.NavigationIndexResult{}, st.stall(ctx)
 }
 
 // A slow durable read must not spend the reader's whole deadline: it gives up at its own bound and the source
@@ -1093,9 +1062,7 @@ func TestDurableHistorySlowDatabaseReadFallsBackToSourceInTime(t *testing.T) {
 	}
 	st := &stalledItemsStore{DB: database}
 	reader := withSettings(t, f, New(Options{Hub: f, Store: func() Store { return overrideDB(st.DB, st) }, Logf: testLogf(t)}))
-	reader.history.mu.Lock()
-	reader.history.durableRead = 20 * time.Millisecond
-	reader.history.mu.Unlock()
+	durablehistory.BoundDurableReads(reader.durableHistory(), 20*time.Millisecond)
 	for _, read := range []struct {
 		name   string
 		params string
@@ -1138,10 +1105,7 @@ func TestDurableHistorySlowDatabaseReadFallsBackToSourceInTime(t *testing.T) {
 			t.Fatalf("%s: answered without reading the source", read.name)
 		}
 	}
-	st.mu.Lock()
-	stalled := st.stalled
-	st.mu.Unlock()
-	if stalled < 2 {
+	if stalled := st.stalled.Load(); stalled < 2 {
 		t.Fatalf("the durable path was not tried: %d stalled reads", stalled)
 	}
 }
@@ -1233,7 +1197,7 @@ func TestHistoryGenerationProbeDoesNotReturnAnIncrementalPage(t *testing.T) {
 
 	end := 1
 	page := historyPage{History: "h1", ToSeq: &end, Items: []proto.Item{{ID: "first", Seq: 1, Text: "preview", FullSize: 19}}}
-	if err := s.historyRemember(t.Context(), st, "server", agyHistoryTestSession, nil, historyParams{}, page, 100); err != nil {
+	if err := s.durableHistory().Remember(t.Context(), st, "server", agyHistoryTestSession, nil, historyParams{}, page, 100); err != nil {
 		t.Fatal(err)
 	}
 	t.Logf("generation probe: %d bytes in %d responses", probeBytes, probes)
@@ -1273,7 +1237,7 @@ func TestAgyHistoryGenerationProbeKeepsLegacyFallback(t *testing.T) {
 				}
 				return nil, fmt.Errorf("unexpected probe: %s", raw)
 			})
-			generation, err := s.historyGeneration(t.Context(), "server", agyHistoryTestSession, 7)
+			generation, err := s.durableHistory().Generation(t.Context(), "server", agyHistoryTestSession, 7)
 			if err != nil || generation != "replacement" || older != 1 || after != 1 {
 				t.Fatalf("generation %q error %v, older %d after %d", generation, err, older, after)
 			}
@@ -1288,7 +1252,7 @@ func TestStaleHistoryReadAnswersBeforeStoring(t *testing.T) {
 	var upgrades atomic.Int64
 	// The fake hub answers node calls under its own lock, so a slow node is held up in front of it.
 	s, _, database, rt := historyFixtureWithHub(t, testLogf(t), func(inner Hub) Hub {
-		return &firstToolsTimingHub{Hub: inner, beforeCall: func(ctx context.Context, call DeviceCall) (json.RawMessage, error) {
+		return &hubOver{Hub: inner, deviceCall: func(ctx context.Context, call DeviceCall) (json.RawMessage, error) {
 			if call.Method != "session.item" {
 				return inner.DeviceCall(ctx, call)
 			}
@@ -1309,9 +1273,7 @@ func TestStaleHistoryReadAnswersBeforeStoring(t *testing.T) {
 	s.historySignal("server", "session.items", json.RawMessage(`{"session_id":"main-chat"}`)) // the durable copy is stale
 
 	stored := make(chan error, 4)
-	s.history.mu.Lock()
-	s.history.remembered = func(_ searchKey, err error) { stored <- err }
-	s.history.mu.Unlock()
+	durablehistory.OnStored(s.durableHistory(), func(err error) { stored <- err })
 
 	answered := make(chan historyPage, 1)
 	go func() { answered <- readHistory(t, s, "main-chat", map[string]any{"turns": 2, "lazy_images": true}) }()
@@ -1349,7 +1311,7 @@ func TestStaleHistoryReadAnswersBeforeStoring(t *testing.T) {
 	if err != nil || row == nil || !row.Complete || row.Item.Text != "the whole answer" {
 		t.Fatalf("stored row: %+v %v", row, err)
 	}
-	if persisting := s.history.persisting.Len(); persisting != 0 {
+	if persisting := durablehistory.Storing(s.durableHistory()); persisting != 0 {
 		t.Fatalf("%d stores still marked running", persisting)
 	}
 }
@@ -1359,7 +1321,7 @@ func TestHistorySharedReadReadsOnce(t *testing.T) {
 	gate := make(chan struct{})
 	var reads atomic.Int64
 	s, _, _, _ := historyFixtureWithHub(t, testLogf(t), func(inner Hub) Hub {
-		return &firstToolsTimingHub{Hub: inner, beforeCall: func(ctx context.Context, call DeviceCall) (json.RawMessage, error) {
+		return &hubOver{Hub: inner, deviceCall: func(ctx context.Context, call DeviceCall) (json.RawMessage, error) {
 			if call.Method == DeviceSessionItems {
 				reads.Add(1)
 				select {

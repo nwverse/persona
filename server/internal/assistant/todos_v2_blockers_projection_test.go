@@ -11,7 +11,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -20,20 +19,6 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
-
-type countingBlockerStore struct {
-	*memBlockerStore
-	listActiveCalls atomic.Int64
-}
-
-func newCountingBlockerStore() *countingBlockerStore {
-	return &countingBlockerStore{memBlockerStore: newMemBlockerStore()}
-}
-
-func (c *countingBlockerStore) ListTodoReadinessBlockers(ctx context.Context, todoIDs []string) ([]db.TodoBlockerRow, error) {
-	c.listActiveCalls.Add(1)
-	return c.memBlockerStore.ListTodoReadinessBlockers(ctx, todoIDs)
-}
 
 func TestTodosV2BlockersDefaultExternalPRFetcherAutoWake(t *testing.T) {
 	st := newMemBlockerStore()
@@ -154,7 +139,7 @@ func TestTodosV2BlockersDefaultExternalPRFetcherAutoWake(t *testing.T) {
 }
 
 func TestTodosV2BlockersProjectionWaitingAndBoard(t *testing.T) {
-	st := newCountingBlockerStore()
+	st := newMemBlockerStore()
 	s, _ := newQuietServiceOn(t, st)
 	ctx := context.Background()
 
@@ -278,8 +263,8 @@ func TestTodosV2BlockersProjectionRanksAndRechecks(t *testing.T) {
 		}
 	}
 
-	gen, ids := s.todoViewGen(), map[string]bool{first: true}
-	hosted, hostErr := ownerWordsHost{s, s}.TaskViews(t.Context(), ids) // the progress card's read (#23246), as the list has it
+	gen, writes, ids := s.todoViewGen(), s.trevision.writes.Load(), map[string]bool{first: true}
+	hosted, _, hostErr := ownerWordsHost{s, s}.TaskViews(t.Context(), ids) // the progress card's read (#23246, #23240)
 	recheck, err := s.todoViewsOf(t.Context(), ids, s.todoViewNow())
 	if err != nil || hostErr != nil || hosted[first].Section != byID[first].Section || hosted[first].Reason != byID[first].Reason {
 		t.Fatal(err, hostErr, hosted)
@@ -287,7 +272,7 @@ func TestTodosV2BlockersProjectionRanksAndRechecks(t *testing.T) {
 	if len(recheck.waits) != 1 || recheck.waits[0] == nil || recheck.waits[0].Kind != assistantwire.TodoWaitKindPrMerge {
 		t.Errorf("recheck lost the blocker wait: %+v", recheck.waits)
 	}
-	if s.todoViewsSeen(gen, recheck, ids) {
+	if s.todoViewsSeen(gen, writes, recheck, ids) {
 		t.Errorf("rechecking an unchanged blocker changed the published class: %+v", recheck.views)
 	}
 }
@@ -373,8 +358,8 @@ func TestTodosV2BlockersMergedIntoSharedBlockersAndDedup(t *testing.T) {
 	}
 }
 
-func TestTodosV2BlockersProjectionFlagOffRollback(t *testing.T) {
-	st := newCountingBlockerStore()
+func TestTodosV2BlockersProjectionWithSavedOptOut(t *testing.T) {
+	st := newMemBlockerStore()
 	s, _ := newQuietServiceOn(t, st)
 	setSettings(t, s, func(v *Settings) { v.TodosV2, v.TasksKernel.state = ptr(false), labsOff })
 	ctx := context.Background()
@@ -402,18 +387,6 @@ func TestTodosV2BlockersProjectionFlagOffRollback(t *testing.T) {
 		return w.Body.Bytes()
 	}
 
-	// 1. Flag off: zero blocker DB queries, no active_blockers or shared_blockers, and plain to-dos stay in todo.
-	st.listActiveCalls.Store(0)
-	offBefore := getRaw()
-	if calls := st.listActiveCalls.Load(); calls != 0 {
-		t.Fatalf("todos_v2=false called ListActiveTodoBlockers %d times, want 0", calls)
-	}
-	if strings.Contains(string(offBefore), `"active_blockers"`) || strings.Contains(string(offBefore), `"shared_blockers"`) {
-		t.Fatalf("todos_v2=false leaked blocker fields on wire: %s", string(offBefore))
-	}
-
-	// 2. Toggle ON: active_blockers, waiting projection, and shared_blockers appear.
-	setBlockersTodosV2Flag(t, s, true, false)
 	onBody := getRaw()
 	var onResp todosList
 	if err := json.Unmarshal(onBody, &onResp); err != nil {
@@ -426,17 +399,6 @@ func TestTodosV2BlockersProjectionFlagOffRollback(t *testing.T) {
 		if len(item.ActiveBlockers) != 1 || item.View == nil || item.View.Section != assistantwire.TodoListSectionWaiting {
 			t.Fatalf("todos_v2=true todo %s: active_blockers=%+v view=%+v", item.ID, item.ActiveBlockers, item.View)
 		}
-	}
-
-	// 3. Toggle OFF: lossless rollback to byte-identical legacy payload with zero blocker DB queries.
-	setBlockersTodosV2Flag(t, s, false, true)
-	st.listActiveCalls.Store(0)
-	offAfter := getRaw()
-	if calls := st.listActiveCalls.Load(); calls != 0 {
-		t.Fatalf("todos_v2=false after rollback called ListActiveTodoBlockers %d times, want 0", calls)
-	}
-	if string(offBefore) != string(offAfter) {
-		t.Fatalf("todos_v2 rollback not byte-identical:\nbefore: %s\nafter:  %s", string(offBefore), string(offAfter))
 	}
 }
 
@@ -465,11 +427,7 @@ func TestTodosV2PrerequisiteTargetsOnListAndDetail(t *testing.T) {
 	s.todos.mu.Unlock()
 
 	listPath := "/api/v1/todos?closed_limit=1"
-	before := e.must(http.MethodGet, listPath, "").Body.String()
 	detailPath := "/api/v1/todos/" + dependent.ID
-	beforeDetail := e.must(http.MethodGet, detailPath, "").Body.String()
-	setBlockersTodosV2Flag(t, s, true, false)
-
 	check := func(title, status string) {
 		t.Helper()
 		type row struct {
@@ -548,23 +506,6 @@ func TestTodosV2PrerequisiteTargetsOnListAndDetail(t *testing.T) {
 	s.todos.mu.Lock()
 	s.todos.todos[dep.ID].DoneAt, s.todos.todos[dep.ID].CancelledAt = nil, nil
 	s.todos.mu.Unlock()
-
-	e.must(http.MethodPatch, "/api/v1/todos/"+dep.ID, `{"title":"`+dep.Title+`"}`)
-	setBlockersTodosV2Flag(t, s, false, true)
-	// Compare the projection of the dependent rows after rollback, ignoring the target's own updated_at.
-	readDependents := func(body string) []listedTodo {
-		t.Helper()
-		var result todosList
-		if err := json.Unmarshal([]byte(body), &result); err != nil {
-			t.Fatal(err)
-		}
-		return slices.DeleteFunc(result.Todos, func(row listedTodo) bool { return row.ID == dep.ID })
-	}
-	after := e.must(http.MethodGet, listPath, "").Body.String()
-	if !reflect.DeepEqual(readDependents(before), readDependents(after)) ||
-		beforeDetail != e.must(http.MethodGet, detailPath, "").Body.String() {
-		t.Fatal("todos_v2 rollback changed the prerequisite dependents' legacy list or detail payload")
-	}
 }
 
 func TestTodosV2CanonicalTodoDoneEdgeProjectsIntoAfter(t *testing.T) {

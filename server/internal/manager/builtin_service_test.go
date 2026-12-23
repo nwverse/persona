@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/idleness"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/managerconf"
@@ -105,9 +106,9 @@ func TestInstallBuiltinSystemd(t *testing.T) {
 	home := isolate(t)
 	data := filepath.Join(home, ".persona")
 	srv, trades := joinCounter(t)
-	defer func(f func(context.Context, *assistant.ManagerConfig) error) { probeToken = f }(probeToken)
+	defer func(f func(context.Context, *managerconf.ManagerConfig) error) { probeToken = f }(probeToken)
 	taken := true
-	probeToken = func(_ context.Context, c *assistant.ManagerConfig) error {
+	probeToken = func(_ context.Context, c *managerconf.ManagerConfig) error {
 		if c.Hub != srv.URL || c.Token != "jb_builtin" {
 			t.Errorf("probed %+v", c)
 		}
@@ -291,9 +292,9 @@ func TestBuiltinControlledReplacementDrainsBeforeRestart(t *testing.T) {
 	defer cancel()
 	var drained, askedIdle atomic.Bool
 	runAssistant = func(run context.Context, _ update.Build, _ io.Reader, hooks assistant.MainHooks) error {
-		hooks.Ready(func(context.Context) (bool, string) {
+		hooks.Ready(func(context.Context) idleness.Report {
 			askedIdle.Store(true)
-			return false, "busy"
+			return idleOf(false, "busy")
 		})
 		write(goodBinary+"# controlled candidate\n", 0o755)
 		<-run.Done()
@@ -389,12 +390,12 @@ func TestBuiltinNewBinaryWaitsForIdle(t *testing.T) {
 	_, write, restarts := newBinaryEnv(t, nil)
 	var busy, askedBusy atomic.Bool
 	busy.Store(true)
-	idle := func(context.Context) (bool, string) {
+	idle := func(context.Context) idleness.Report {
 		if busy.Load() {
 			askedBusy.Store(true)
-			return false, "its conversation c1 is on a turn"
+			return idleOf(false, "its conversation c1 is on a turn")
 		}
-		return true, ""
+		return idleOf(true, "")
 	}
 	out, _, err := runBuiltin(t, idle, func(run int) {
 		write(goodBinary+"# new\n", 0o755)
@@ -416,12 +417,12 @@ func TestBuiltinNewBinaryKeepsWaitingWhileBusy(t *testing.T) {
 	idleMost = 50 * time.Millisecond
 	checked := make(chan struct{}, 1)
 	var idle atomic.Bool
-	out, _, err := runBuiltin(t, func(context.Context) (bool, string) {
+	out, _, err := runBuiltin(t, func(context.Context) idleness.Report {
 		select {
 		case checked <- struct{}{}:
 		default:
 		}
-		return idle.Load(), "answering a Hub request"
+		return idleOf(idle.Load(), "answering a Hub request")
 	}, func(int) {
 		write(goodBinary+"# new\n", 0o755)
 		<-checked
@@ -451,7 +452,7 @@ func TestBuiltinNewBinaryMustRun(t *testing.T) {
 	var err error
 	go func() {
 		defer close(done)
-		out, _, err = runBuiltin(t, func(context.Context) (bool, string) { return true, "" }, func(run int) {
+		out, _, err = runBuiltin(t, func(context.Context) idleness.Report { return idleOf(true, "") }, func(run int) {
 			if run == 1 {
 				close(started)
 			}
@@ -478,7 +479,7 @@ func TestBuiltinNewBinaryMustRun(t *testing.T) {
 func TestBuiltinExecFails(t *testing.T) {
 	_, write, restarts := newBinaryEnv(t, errors.New("no exec here"))
 	release := make(chan struct{})
-	out, runs, err := runBuiltin(t, func(context.Context) (bool, string) { return true, "" }, func(run int) {
+	out, runs, err := runBuiltin(t, func(context.Context) idleness.Report { return idleOf(true, "") }, func(run int) {
 		switch run {
 		case 1:
 			write(goodBinary+"# new\n", 0o755)
@@ -505,7 +506,7 @@ func TestBuiltinBinaryAtStartNotTried(t *testing.T) {
 	write("#!/bin/sh\necho x >> '"+counter+"'\nexit 1\n", 0o755)
 	release := make(chan struct{})
 	time.AfterFunc(200*time.Millisecond, func() { close(release) })
-	out, runs, err := runBuiltin(t, func(context.Context) (bool, string) { return true, "" }, nil, release)
+	out, runs, err := runBuiltin(t, func(context.Context) idleness.Report { return idleOf(true, "") }, nil, release)
 	if b, _ := os.ReadFile(counter); err != nil || runs != 1 || restarts.Load() != 0 || len(b) != 0 || strings.Contains(out, "replaced") {
 		t.Fatalf("err %v, runs %d, restarts %d, checks %q\n%s", err, runs, restarts.Load(), b, out)
 	}
@@ -517,7 +518,7 @@ func TestBuiltinStopsWhileWaitingForIdle(t *testing.T) {
 	release := make(chan struct{})
 	var out syncBuffer
 	waiting := func() bool { return strings.Contains(out.String(), "waiting to start again") }
-	_, err := runBuiltinTo(t, &out, func(context.Context) (bool, string) { return false, "busy" }, func(int) {
+	_, err := runBuiltinTo(t, &out, func(context.Context) idleness.Report { return idleOf(false, "busy") }, func(int) {
 		write(goodBinary+"# new\n", 0o755)
 		// Said only once the new binary passed its check, which can take a while (a Mac's first exec of a new file).
 		waitFor(t, "the manager to say it waits for idle", waiting)
@@ -544,7 +545,7 @@ func TestBuiltinNewBinaryHangs(t *testing.T) {
 		return check(ctx, path)
 	}
 	release := make(chan struct{})
-	out, _, err := runBuiltin(t, func(context.Context) (bool, string) { return true, "" }, func(int) {
+	out, _, err := runBuiltin(t, func(context.Context) idleness.Report { return idleOf(true, "") }, func(int) {
 		write("#!/bin/sh\nsleep 30\n", 0o755)
 		waitFor(t, "the hanging binary checked", func() bool { return checked.Load() > 0 })
 		time.Sleep(400 * time.Millisecond) // many more looks
@@ -561,7 +562,7 @@ func TestBuiltinIdleThatHangs(t *testing.T) {
 	idleMost = 100 * time.Millisecond
 	stuck := make(chan struct{})
 	var out syncBuffer
-	_, err := runBuiltinTo(t, &out, func(context.Context) (bool, string) { <-stuck; return true, "" },
+	_, err := runBuiltinTo(t, &out, func(context.Context) idleness.Report { <-stuck; return idleOf(true, "") },
 		func(int) {
 			write(goodBinary+"# new\n", 0o755)
 			waitFor(t, "an unresponsive idle check", func() bool { return strings.Contains(out.String(), "does not answer") })
@@ -606,11 +607,11 @@ func TestBuiltinCheckedAgainBeforeExec(t *testing.T) {
 			var asked atomic.Bool
 			release := make(chan struct{})
 			// Idle is asked only once the new file passed its check: the file changes then, before the answer.
-			out, runs, err := runBuiltin(t, func(context.Context) (bool, string) {
+			out, runs, err := runBuiltin(t, func(context.Context) idleness.Report {
 				if asked.CompareAndSwap(false, true) {
 					c.then(bin, write)
 				}
-				return true, ""
+				return idleOf(true, "")
 			}, func(run int) {
 				switch run {
 				case 1:
@@ -634,12 +635,12 @@ func TestBuiltinLateIdleAnswerDropped(t *testing.T) {
 	var calls atomic.Int64
 	release := make(chan struct{})
 	time.AfterFunc(400*time.Millisecond, func() { close(release) })
-	out, _, err := runBuiltin(t, func(context.Context) (bool, string) {
+	out, _, err := runBuiltin(t, func(context.Context) idleness.Report {
 		if calls.Add(1) == 1 {
 			time.Sleep(60 * time.Millisecond) // past idleCheck: an old "idle" by the time it comes
-			return true, ""
+			return idleOf(true, "")
 		}
-		return false, "busy now"
+		return idleOf(false, "busy now")
 	}, func(int) { write(goodBinary+"# new\n", 0o755) }, release)
 	if err != nil || restarts.Load() != 0 || calls.Load() < 2 || !strings.Contains(out, "does not answer") || !strings.Contains(out, "busy now") {
 		t.Fatalf("err %v, restarts %d, calls %d\n%s", err, restarts.Load(), calls.Load(), out)
@@ -651,11 +652,11 @@ func TestBuiltinLateIdleAnswerDropped(t *testing.T) {
 func TestBuiltinRevokedStartsAgainOnlyOnAFileThatRuns(t *testing.T) {
 	_, write, restarts := newBinaryEnv(t, nil)
 	binaryCheck = time.Hour // the watch out of the way: the revoke's path is the one under test
-	defer func(p, r time.Duration, f func(context.Context, *assistant.ManagerConfig) error) {
+	defer func(p, r time.Duration, f func(context.Context, *managerconf.ManagerConfig) error) {
 		revokedPoll, revokedRetry, probeToken = p, r, f
 	}(revokedPoll, revokedRetry, probeToken)
 	revokedPoll, revokedRetry = 5*time.Millisecond, 10*time.Millisecond
-	probeToken = func(context.Context, *assistant.ManagerConfig) error { return nil } // taken again
+	probeToken = func(context.Context, *managerconf.ManagerConfig) error { return nil } // taken again
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	guard := time.AfterFunc(20*time.Second, func() {
@@ -844,9 +845,9 @@ func TestBindBuiltin(t *testing.T) {
 	home := isolate(t)
 	data := filepath.Join(home, ".persona")
 	srv, trades := joinCounter(t)
-	defer func(f func(context.Context, *assistant.ManagerConfig) error) { probeToken = f }(probeToken)
+	defer func(f func(context.Context, *managerconf.ManagerConfig) error) { probeToken = f }(probeToken)
 	taken := true
-	probeToken = func(context.Context, *assistant.ManagerConfig) error {
+	probeToken = func(context.Context, *managerconf.ManagerConfig) error {
 		if taken {
 			return nil
 		}
@@ -868,4 +869,14 @@ func TestBindBuiltin(t *testing.T) {
 	if _, err := BindBuiltin(context.Background(), data, srv.URL, func(context.Context) (string, error) { return "", none }); !errors.Is(err, none) {
 		t.Fatalf("no code: %v", err)
 	}
+}
+
+// idleOf is the manager's Idle report for tests: idle when ok, else one blocker with why as its sentence.
+func idleOf(ok bool, why string) idleness.Report {
+	if ok {
+		return idleness.Report{}
+	}
+	var r idleness.Report
+	r.Add(idleness.HubRequest, 1, why)
+	return r
 }

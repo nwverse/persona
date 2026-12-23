@@ -46,6 +46,17 @@ func Level(readonly bool, permissionMode string) Record {
 	return Record{}
 }
 
+// ResolvedLevel is the single capability truth a dispatch persisted on its custody record (the launch resolver's
+// canonical Capability, "readonly", "workspace" or "full"). A snapshot without a parseable canonical capability (a
+// legacy record) falls back to the session's legacy permission mode through Level, so older custody rows and
+// owner-started sessions keep the derivation they had.
+func ResolvedLevel(capabilityRaw, legacyMode string) Record {
+	if _, f := outcome.Unpack(capability.ParseLevel(capabilityRaw)); f == nil {
+		return Record{Level: capabilityRaw}
+	}
+	return Level(false, legacyMode)
+}
+
 // Rule is capability.Decide for a card of kind and tool that a session at level raised, as a Record. persona says tool
 // is one of Persona's own MCP tools, named by its identity without the MCP prefix; otherwise it is the agent's own tool
 // (Bash, Read, WebFetch...). A report counts only from Persona's tools and a built-in tool only when it is not one, so
@@ -53,12 +64,29 @@ func Level(readonly bool, permissionMode string) Record {
 // command safe; it is read for Bash only. A level that does not parse decides nothing: the card is deferred to its
 // route.
 func Rule(level, kind, tool string, persona, safeCommand bool) Record {
+	return VerifiedRule(level, kind, tool, persona, safeCommand, false)
+}
+
+// VerifiedRule also considers a native write verified by the executing node.
+func VerifiedRule(level, kind, tool string, persona, safeCommand, verified bool) Record {
+	return ScopedRule(level, kind, tool, persona, safeCommand, verified, false)
+}
+
+// ScopedRule treats only an authenticated Persona permission request with a live read grant as inspection.
+func ScopedRule(level, kind, tool string, persona, safeCommand, verified, delegated bool) Record {
 	l, f := outcome.Unpack(capability.ParseLevel(level))
 	if f != nil {
 		return Record{Verdict: verdictDefer}
 	}
 	var w verdictRecord
-	capability.Decide(l, interaction(kind, tool, persona, safeCommand)).Accept(&w)
+	ix := interaction(kind, tool, persona, safeCommand)
+	if delegated && persona && kind == kindPermission {
+		ix = capability.InteractionInspect()
+	}
+	if verified && ix == capability.InteractionWrite() {
+		ix = capability.InteractionWorkspaceWrite()
+	}
+	capability.Decide(l, ix).Accept(&w)
 	w.record.Level = level
 	return w.record
 }
@@ -76,7 +104,9 @@ func interaction(kind, tool string, persona, safeCommand bool) capability.Intera
 	}
 	if persona {
 		switch tool {
-		case "report_to_supervisor", "a2a_report", "a2a_get", "expand_event":
+		case "persona_tools_search", "todo_decisions", "todo_repositories_get":
+			return capability.InteractionInspect()
+		case "report_to_supervisor", "a2a_report", "a2a_get", "a2a_read", "a2a_sessions", "expand_event":
 			return capability.InteractionReport()
 		}
 		return capability.InteractionOther()

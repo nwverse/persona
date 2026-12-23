@@ -10,7 +10,7 @@ import { useEffect, useState, useSyncExternalStore, type MouseEvent as ReactMous
 import { t } from "../../i18n";
 import { closeoutClaim, shownCloseout, type Claim, type CloseoutStatus } from "../../lib/closeout";
 import { safeWebURL } from "../../lib/format";
-import { clickLink, linkHref } from "../../lib/links";
+import { clickLink, linkHref } from "../../lib/link-more";
 import type { Segment } from "../../lib/turns";
 import type { Closeout, Item, Session } from "../../lib/types";
 import { Collapse, cx } from "../../ui/atoms";
@@ -130,7 +130,7 @@ export function CloseoutCard({
   };
   return (
     // the chat column's own width and side padding, so the card lines up with the transcript under it
-    <div className="mx-auto w-full max-w-[880px] shrink-0 px-5 pt-3 sm:px-8">
+    <div className="mx-auto w-full reading shrink-0 px-5 pt-3 sm:px-8">
       <section data-closeout={c.status} data-closeout-contradicted={contradicted || undefined} aria-label={t("chat-closeout.closeout_label")} className="overflow-hidden rounded-card bg-surface shadow-card">
         <button
           type="button"

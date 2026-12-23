@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+	"github.com/nwverse/persona/server/internal/assistant/ownconfig"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/cliport"
 	"github.com/nwverse/persona/server/internal/db"
@@ -135,9 +136,7 @@ func TestKBZoneFromTheSettings(t *testing.T) {
 	st.mu.Lock()
 	st.down = true
 	st.mu.Unlock()
-	s.prefs.mu.Lock()
-	s.prefs.at = time.Time{} // read the settings again
-	s.prefs.mu.Unlock()
+	s.prefs.profile.Expire() // read the settings again
 	if _, err := s.knowledge.Get(context.Background()); !errors.Is(err, knowledge.ErrKBNotOpen) {
 		t.Fatalf("opened without the user's zone: %v", err)
 	}
@@ -257,18 +256,18 @@ func TestKBLarkMinutesFollowTheModuleSwitch(t *testing.T) {
 	}
 }
 
-// manager.json's read_only reaches the hello (ownconfig.go), and the Service's knowledge base serves read-only from it,
+// manager.json's read_only reaches the hello (ownconfig), and the Service's knowledge base serves read-only from it,
 // creating nothing.
 func TestKBReadOnlyManagerConfiguration(t *testing.T) {
 	file := filepath.Join(t.TempDir(), "manager.json")
 	if err := os.WriteFile(file, []byte(`{"kb":{"enabled":true,"read_only":true}}`), 0600); err != nil {
 		t.Fatal(err)
 	}
-	c, err := readOwnConfig(file)
+	c, err := ownconfig.Read(file, maxSupervisionBatchMinutes)
 	if err != nil {
 		t.Fatal(err)
 	}
-	h := c.over(Hello{})
+	h := c.Over(Hello{})
 	if h.KB == nil || h.KB.Off || !h.KB.ReadOnly {
 		t.Fatalf("effective settings: %+v", h.KB)
 	}

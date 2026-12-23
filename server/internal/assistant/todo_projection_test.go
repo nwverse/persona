@@ -25,6 +25,39 @@ import (
 // reported here, to be copied in projectionFacts and dropped from this set.
 var projectionNotListedYet = map[string]bool{}
 
+func TestProjectionLateReadCannotRestoreUnlinkedRun(t *testing.T) {
+	f := newFakeHub().withMachine()
+	f.ownModels = true
+	e := &todoEnv{t: t, s: newServiceOn(t, f, nil), f: f}
+	clock := todoViewClock(e)
+	e.f.setSessions("box", workingRun("worker", clock.Now(), "preparing"))
+	id := e.create("Prepare the release").ID
+	path := "/api/v1/todos/" + id + "/agents/box/worker"
+	e.must("PUT", path, "")
+	clock.advance(time.Minute)
+	if v := todoViewsNow(e)[id]; v.Section != assistantwire.TodoListSectionWorking {
+		t.Fatalf("linked run: %+v", v)
+	}
+	gen := e.s.todoViewGen()
+	var unlinked projection.Class
+	e.f.mu.Lock()
+	e.f.afterList = map[string]func(){"box": func() {
+		e.must("DELETE", path, "")
+		v := todoViewsNow(e)[id]
+		if v.Section != assistantwire.TodoListSectionTodo {
+			t.Fatalf("after unlink: %+v", v)
+		}
+		unlinked = projection.ClassOf(v)
+	}}
+	e.f.mu.Unlock()
+	if _, err := e.s.readTodoList(listHooked(t.Context()), false); err != nil {
+		t.Fatal(err)
+	}
+	if v := e.s.tview.listed[id].view; gen != e.s.todoViewGen() || v != unlinked {
+		t.Fatalf("an older projection restored the unlinked run: %+v", v)
+	}
+}
+
 // Every field of a listed row, filled, reads the same through the adapter as through the row's JSON, and every JSON
 // field of projection.Facts is one the row writes: a field added to either side without the other fails here, field
 // by field.
@@ -126,11 +159,7 @@ func TestProjectionReadsTheManagersWords(t *testing.T) {
 	}
 	parked, accepted, needsUser, pending := base("parked"), base("accepted"), base("needs_user"), base("pending")
 	parked.Supervision = ledger(reviewParked, TaskReview{
-		At:        *ago(2),
-		Verdict:   reviewParked,
-		Reason:    "The venue answers by mail",
-		Until:     now.Add(time.Hour),
-		WaitingOn: parkSomeoneElse,
+		At: *ago(2), Verdict: reviewParked, Reason: "The venue answers by mail", Until: now.Add(time.Hour), WaitingOn: parkSomeoneElse,
 	})
 	parked.Supervision.Parked = parked.Supervision.parked()
 	accepted.Supervision = ledger(reviewAccepted, TaskReview{At: *ago(2), Verdict: reviewAccepted})
@@ -159,7 +188,7 @@ func TestProjectionReadsTheManagersWords(t *testing.T) {
 		{listedTodo{Todo: formatTodo(parked)}, assistantwire.TodoReasonSomeoneElse, "parked"},
 		{listedTodo{Todo: formatTodo(accepted)}, assistantwire.TodoReasonFinishedUnseen, "accepted"},
 		{listedTodo{Todo: formatTodo(needsUser)}, assistantwire.TodoReasonOwnerDecides, "decision"},
-		{listedTodo{Todo: formatTodo(pending)}, assistantwire.TodoReasonFinishedUnseen, "finished"},
+		{listedTodo{Todo: formatTodo(pending)}, assistantwire.TodoReasonPersonaWorking, "persona_working"},
 		{listedTodo{Todo: formatTodo(cancelled)}, assistantwire.TodoReasonClosedUnseen, "canceled"},
 		{listedTodo{Todo: formatTodo(reported)}, assistantwire.TodoReasonClosedUnseen, "reported"},
 		{listedTodo{Todo: formatTodo(auto)}, assistantwire.TodoReasonClosedUnseen, "completed"},
@@ -550,8 +579,7 @@ func TestProjectionDirectionTreeFiveStateCompat(t *testing.T) {
 		e.s.fleet.interactions = map[string]*pending{}
 	}
 	e.s.fleet.interactions["ix_compat_held"] = &pending{ix: proto.Interaction{
-		ID: "ix_compat_held", MachineID: "mac", SessionID: "s-held",
-		Kind: proto.IxQuestion, ToolName: "AskUserQuestion", Delegating: true,
+		ID: "ix_compat_held", MachineID: "mac", SessionID: "s-held", Kind: proto.IxQuestion, ToolName: "AskUserQuestion", Delegating: true,
 		CreatedAt: recent, ExpiresAt: now.Add(time.Hour),
 	}}
 	e.s.fleet.mu.Unlock()
@@ -559,6 +587,7 @@ func TestProjectionDirectionTreeFiveStateCompat(t *testing.T) {
 	lead := func(fns ...func(*Todo)) func(*Todo) {
 		return func(td *Todo) {
 			td.Supervision = &Supervision{Supervisor: "conv_lead_a", UpdatedAt: recent}
+			td.DirectionID = "conv_lead_a"
 			for _, fn := range fns {
 				fn(td)
 			}
@@ -654,15 +683,8 @@ func TestProjectionDirectionTreeFiveStateCompat(t *testing.T) {
 		e.s.accept.asks = map[string]*acceptAsk{}
 	}
 	e.s.accept.asks[idCanWait] = &acceptAsk{
-		Conclusion:  true,
-		Outcome:     outcomeDecide,
-		Reason:      "Pick later",
-		Recommend:   "Option A",
-		Options:     canWaitOptions,
-		AskedAt:     recent,
-		Deadline:    deadline,
-		Reversible:  true,
-		ForBriefing: true,
+		Conclusion: true, Outcome: outcomeDecide, Reason: "Pick later", Recommend: "Option A", Options: canWaitOptions, AskedAt: recent,
+		Deadline: deadline, Reversible: true, ForBriefing: true,
 	}
 	e.s.accept.mu.Unlock()
 
@@ -690,13 +712,13 @@ func TestProjectionDirectionTreeFiveStateCompat(t *testing.T) {
 	}{
 		{"agent_ask", idAgentAsk, assistantwire.TodoListSectionNeedsYou, assistantwire.TodoReasonAgentAsks, treeNeedsYou},
 		{"owner_decide", idOwnerDecide, assistantwire.TodoListSectionNeedsYou, assistantwire.TodoReasonOwnerDecides, treeNeedsYou},
-		{"can_wait", idCanWait, assistantwire.TodoListSectionCanWait, assistantwire.TodoReasonCanWait, treeWorking},
+		{"can_wait", idCanWait, assistantwire.TodoListSectionNeedsYou, assistantwire.TodoReasonCanWait, treeNeedsYou},
 		{"supervisor_held", idSupHeld, assistantwire.TodoListSectionWorking, assistantwire.TodoReasonPersonaWorking, treeWorking},
-		{"pending_review", idReview, assistantwire.TodoListSectionJustFinished, assistantwire.TodoReasonFinishedUnseen, treeReview},
+		{"pending_review", idReview, assistantwire.TodoListSectionWorking, assistantwire.TodoReasonPersonaWorking, treeReview},
 		{"pending_review_running", idReviewRunning, assistantwire.TodoListSectionWorking, assistantwire.TodoReasonAgentRunning, treeWorking},
 		{"working", idWorking, assistantwire.TodoListSectionWorking, assistantwire.TodoReasonAgentRunning, treeWorking},
-		{"parked_active", idParkedActive, assistantwire.TodoListSectionWaiting, assistantwire.TodoReasonParked, treeWorking},
-		{"parked_expired", idParkedExpired, assistantwire.TodoListSectionWaiting, assistantwire.TodoReasonParked, treeStuck},
+		{"parked_active", idParkedActive, assistantwire.TodoListSectionWaiting, assistantwire.TodoReasonParked, treeWaiting},
+		{"parked_expired", idParkedExpired, assistantwire.TodoListSectionWaiting, assistantwire.TodoReasonParked, treeWaiting},
 		{"parked_real_wake", idParkedWake, assistantwire.TodoListSectionWorking, assistantwire.TodoReasonAgentRunning, treeWorking},
 		{"delivery_merged_stale", idMergedStale, assistantwire.TodoListSectionTodo, assistantwire.TodoReasonRest, treeStuck},
 		{"delivery_live", idLive, assistantwire.TodoListSectionJustFinished, assistantwire.TodoReasonFinishedUnseen, treeWorking},
@@ -736,8 +758,7 @@ func TestTodosWireBackwardCompatibilityContract(t *testing.T) {
 	doneAt := now.Add(-5 * time.Minute)
 
 	e.sessions("server", proto.Session{
-		SessionID: "s-wire", Title: "Wire run", Status: proto.StatusIdle,
-		State: proto.StateIdle, StateSince: asked, UpdatedAt: asked,
+		SessionID: "s-wire", Title: "Wire run", Status: proto.StatusIdle, State: proto.StateIdle, StateSince: asked, UpdatedAt: asked,
 	})
 
 	openRow := e.create("Rich open task")
@@ -749,13 +770,9 @@ func TestTodosWireBackwardCompatibilityContract(t *testing.T) {
 	td.SeenAt = &seen
 	td.RestoredAt = &restored
 	td.Supervision = &Supervision{
-		Supervisor: "conv_main",
-		State:      reviewNeedsUser,
+		Supervisor: "conv_main", State: reviewNeedsUser,
 		Reviews: []TaskReview{{
-			At:        asked,
-			Verdict:   reviewNeedsUser,
-			Reason:    "Ship now?",
-			Recommend: "Yes",
+			At: asked, Verdict: reviewNeedsUser, Reason: "Ship now?", Recommend: "Yes",
 		}},
 		UpdatedAt: asked,
 	}
@@ -766,11 +783,7 @@ func TestTodosWireBackwardCompatibilityContract(t *testing.T) {
 		e.s.accept.asks = map[string]*acceptAsk{}
 	}
 	e.s.accept.asks[openRow.ID] = &acceptAsk{
-		Conclusion: true,
-		Outcome:    outcomeDecide,
-		Reason:     "Ship now?",
-		Recommend:  "Yes",
-		AskedAt:    asked,
+		Conclusion: true, Outcome: outcomeDecide, Reason: "Ship now?", Recommend: "Yes", AskedAt: asked,
 	}
 	e.s.accept.mu.Unlock()
 

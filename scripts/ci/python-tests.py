@@ -22,7 +22,8 @@ def is_suite(path):
     """A test_*.py that runs under unittest. Some are verification scripts that take arguments (test_rolling_compatibility.py,
     test_source_development_resources.py): unittest runs no tests in them, which exits 0 on Python 3.11 but 5 ("NO TESTS
     RAN") from 3.12, so a local run on a newer Python would count them as failures."""
-    return "unittest" in path.read_text(encoding="utf-8", errors="replace")
+    text = path.read_text(encoding="utf-8", errors="replace")
+    return "unittest" in text and ("TestCase" in text or "unittest.main" in text)
 
 
 def select_suites(suites, index=0, count=1):
@@ -32,7 +33,7 @@ def select_suites(suites, index=0, count=1):
 
 
 # Each suite is its own python process and most wait on subprocesses, sockets or files, not the CPU: run in turn they
-# took over 900 s on a loaded CI machine, CI's limit for this step, while their CPU time is a fraction of that. Run several
+# can exceed this step's budget on a loaded CI machine while their CPU time is a fraction of it. Run several
 # at once, each with its own HOME, and print each suite's output in one block when it ends so logs stay readable.
 DEFAULT_JOBS = 6
 # A few probe-heavy suites (e.g. test_affected_drift, which plans probes across

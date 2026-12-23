@@ -19,14 +19,14 @@ func TestStartsLifecycleAndConcurrency(t *testing.T) {
 	if _, known, amb := s.Space("mac", ""); known || amb {
 		t.Fatalf("zero Space = (%v, %v), want (false, false)", known, amb)
 	}
-	end1 := s.Begin("mac", "", "s1")
+	end1 := s.Begin("mac", "s1", sessionauth.StartCatalog{})
 	if !s.Active("mac") {
 		t.Fatal("expected active start on mac")
 	}
 	if sp, known, amb := s.Space("mac", "s1"); sp != "" || !known || amb {
 		t.Fatalf("Space(mac, s1) = (%q, %v, %v), want ('', true, false)", sp, known, amb)
 	}
-	end2 := s.Begin("mac", identity.SpaceHealth, "s2")
+	end2 := s.Begin("mac", "s2", sessionauth.NewStartCatalog(identity.SpaceHealth, "", false, false))
 	if _, known, amb := s.Space("mac", ""); known || !amb {
 		t.Fatalf("concurrent spaces should be ambiguous: known=%v amb=%v", known, amb)
 	}
@@ -52,7 +52,7 @@ func TestStartsLifecycleAndConcurrency(t *testing.T) {
 		wg.Add(1)
 		go func(n int) {
 			defer wg.Done()
-			done := s.Begin("box", "", "")
+			done := s.Begin("box", "", sessionauth.StartCatalog{})
 			_ = s.Active("box")
 			_, _, _ = s.Space("box", "")
 			done()
@@ -62,6 +62,41 @@ func TestStartsLifecycleAndConcurrency(t *testing.T) {
 	if s.Active("box") {
 		t.Fatal("expected box inactive after concurrent starts completed")
 	}
+}
+
+func TestStartsCatalog(t *testing.T) {
+	var starts sessionauth.Starts
+	owner := sessionauth.NewStartCatalog("work", "user", true, false)
+	routine := sessionauth.NewStartCatalog("work", "task", false, false)
+	check := func(id string, want sessionauth.StartCatalog, wantKnown, wantPending bool) {
+		t.Helper()
+		if got, known, pending := starts.Catalog("mac", id); got != want || known != wantKnown || pending != wantPending {
+			t.Fatalf("Catalog(%q) = (%+v, %v, %v), want (%+v, %v, %v)", id, got, known, pending, want, wantKnown, wantPending)
+		}
+	}
+	empty := sessionauth.StartCatalog{}
+	endOwner := starts.Begin("mac", "", owner)
+	check("runtime-id", owner, true, true)
+	check("", empty, false, false)
+
+	endRoutine := starts.Begin("mac", "", routine)
+	check("runtime-id", empty, false, true) // agreeing on space does not identify a start
+	named := starts.Begin("mac", "owner-id", owner)
+	check("owner-id", owner, true, true)
+	check("runtime-id", empty, false, true)
+
+	duplicate := starts.Begin("mac", "work", routine)
+	check("work", routine, true, true)
+	duplicate()
+	duplicate = starts.Begin("mac", "owner-id", routine)
+	check("owner-id", empty, false, true)
+	duplicate()
+	check("owner-id", owner, true, true)
+	endOwner()
+	endRoutine()
+	check("runtime-id", empty, false, false) // a sole preassigned start still requires its own ID
+	named()
+	check("owner-id", empty, false, false)
 }
 
 func TestIsGuestCwd(t *testing.T) {
@@ -217,6 +252,58 @@ func TestIsAssistantSessionManagerIsolation(t *testing.T) {
 		}
 		if got != want {
 			t.Errorf("%s: built-in=%v, m-0b0b0b=%v, want %v", cwd, got[0], got[1], want)
+		}
+	}
+}
+
+func TestIsAssistantSessionExcludesSubagentsAndUnownedAgentIntroduced(t *testing.T) {
+	dir := "/home/me/.persona/assistant"
+	meetingDir := "/home/me/.persona/guest-meeting/550e8400-e29b-41d4-a716-446655440000"
+
+	// New companion built-in subagent in assistant dir.
+	newSub := proto.Session{SessionID: "agy2-img-1", Cwd: dir, IsSubagent: true, ParentSessionID: "agy2-parent"}
+	newSub.SetAgentIntroduced(true)
+	if sessionauth.IsAssistantSession(&newSub, dir, "") {
+		t.Error("new-companion subagent in assistant dir must not be classified as assistant")
+	}
+
+	// Old companion built-in subagent in assistant dir (agent_introduced=true, started_by_persona=false, no is_subagent).
+	oldSub := proto.Session{SessionID: "agy2-img-old", Cwd: dir}
+	oldSub.SetAgentIntroduced(true)
+	if sessionauth.IsAssistantSession(&oldSub, dir, "") {
+		t.Error("old-companion unowned agent_introduced session in assistant dir must not be classified as assistant")
+	}
+
+	// Blocked subagent whose parent moved into asking_parent_session_id (#4494).
+	blockedSub := proto.Session{SessionID: "agy2-img-blocked", Cwd: dir}
+	blockedSub.SetAskingParentSessionID("agy2-parent")
+	if sessionauth.IsAssistantSession(&blockedSub, dir, "") {
+		t.Error("blocked subagent with asking_parent_session_id must not be classified as assistant")
+	}
+
+	// Subagent spawned inside a meeting room dir must also be rejected.
+	meetingSub := proto.Session{SessionID: "agy2-meet-sub", Cwd: meetingDir, IsSubagent: true, ParentSessionID: "agy2-meet"}
+	if sessionauth.IsAssistantSession(&meetingSub, dir, "") {
+		t.Error("subagent inside meeting room dir must not be classified as assistant")
+	}
+
+	// Legitimate assistant sessions: main/normal, meeting room, /aside (ParentAgentID), forked/started.
+	aside := proto.Session{SessionID: "aside-1", Cwd: dir, StartedByPersona: true, Origin: "aside"}
+	aside.SetParentAgentID("agy2-parent")
+	forked := proto.Session{SessionID: "agy2-fork", Cwd: dir, StartedByPersona: true}
+	meeting := proto.Session{SessionID: "agy2-meet", Cwd: meetingDir, Origin: sessionauth.OriginMeeting}
+	for _, tc := range []struct {
+		name string
+		sess proto.Session
+	}{
+		{"normal", proto.Session{SessionID: "agy2-parent", Cwd: dir, StartedByPersona: true}},
+		{"legacy_unowned", proto.Session{SessionID: "agy2-legacy", Cwd: dir}},
+		{"aside", aside},
+		{"forked", forked},
+		{"meeting", meeting},
+	} {
+		if !sessionauth.IsAssistantSession(&tc.sess, dir, "") {
+			t.Errorf("%s: expected IsAssistantSession = true", tc.name)
 		}
 	}
 }

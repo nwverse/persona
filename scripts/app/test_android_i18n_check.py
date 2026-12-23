@@ -78,6 +78,44 @@ class I18nCheckTest(unittest.TestCase):
         self.assertIn('"demo_extra" in values-ja/ is not in values/', text)
         self.assertIn('plurals "demo_items" in values/ needs', text)
 
+    def test_duplicate_and_swapped_sequential_placeholders_are_reported(self):
+        with self.subTest('dropped sequential placeholder'):
+            problems = self.resources(
+                ['<string name="demo_pair">%s moved %s</string>'],
+                ['<string name="demo_pair">%s 移动</string>'],
+                ['<string name="demo_pair">%s を %s へ</string>'],
+            )
+            self.assertEqual(1, len(problems), problems)
+            self.assertIn('"demo_pair" has placeholders', problems[0])
+            self.assertIn('values-zh/', problems[0])
+
+        with self.subTest('extra sequential placeholder'):
+            problems = self.resources(
+                ['<string name="demo_one">Hello %s</string>'],
+                ['<string name="demo_one">你好 %s %s</string>'],
+                ['<string name="demo_one">こんにちは %s</string>'],
+            )
+            self.assertEqual(1, len(problems), problems)
+            self.assertIn('"demo_one" has placeholders', problems[0])
+            self.assertIn('values-zh/', problems[0])
+
+        with self.subTest('swapped sequential types vs valid positional reorder'):
+            problems = self.resources(
+                ['<string name="demo_swap">%s: %d</string>'],
+                ['<string name="demo_swap">%d: %s</string>'],
+                ['<string name="demo_swap">%2$d: %1$s</string>'],
+            )
+            self.assertEqual(1, len(problems), problems)
+            self.assertIn('"demo_swap" has placeholders', problems[0])
+            self.assertIn('values-zh/', problems[0])
+
+        with self.subTest('repeated explicit positional placeholder stays valid'):
+            self.assertEqual([], self.resources(
+                ['<string name="demo_repeat">Keep %1$s</string>'],
+                ['<string name="demo_repeat">%1$s 与 %1$s</string>'],
+                ['<string name="demo_repeat">%1$s (%1$s)</string>'],
+            ))
+
     def test_the_english_fallback_has_no_chinese(self):
         problems = self.resources(['<string name="demo_hi">你好</string>'], ['<string name="demo_hi">你好</string>'],
                                   ['<string name="demo_hi">こんにちは</string>'])
@@ -317,6 +355,13 @@ class I18nCheckTest(unittest.TestCase):
         ]))
         self.assertEqual({'feature/demo/src/main/kotlin/A.kt': 2}, count(self.root))
         self.assertEqual([7], [line for line, _ in english_hits_by_file(self.root)['feature/demo/src/main/kotlin/A.kt']])
+
+    def test_escaped_char_literals_and_raw_strings_do_not_hide_ui_english(self):
+        self.assertEqual([1, 2, 3], self.english_lines(
+            'val clean = raw.replace(\'\\\'\', \'"\'); Text("Needs translation")',
+            'val quoted = """hello """"; Text("After trailing quotes")',
+            'val templated = """prefix ${/* """ */ x}"""; Text("After raw template")',
+        ))
 
     def test_xml_count_skips_multiline_comments_and_nontranslatable_resources(self):
         write(self.module, 'src/main/res/values/strings.xml', '\n'.join([

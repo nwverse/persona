@@ -13,6 +13,7 @@ import (
 	"time"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -408,7 +409,7 @@ func TestClarifyFailureDoesNotDetachAndClarifySuccessDetachesSiblingCard(t *test
 		ft.f.mu.Lock()
 		ft.f.failSendOnce = map[string]error{"mac/s1": errors.New("synthetic send refusal")}
 		ft.f.mu.Unlock()
-		if err := ft.s.clarify(context.Background(), primaryIx.ID, "Why?", "clarify-fail-1", nil); err == nil {
+		if err := clarifyFlow.ClarifyAt(clarifyPortFor(ft.s), context.Background(), primaryIx.ID, "Why?", "clarify-fail-1", nil, nil); err == nil {
 			t.Fatal("expected clarify to fail on failSendOnce")
 		}
 		synctest.Wait()
@@ -427,7 +428,7 @@ func TestClarifyFailureDoesNotDetachAndClarifySuccessDetachesSiblingCard(t *test
 		ft.f.mu.Lock()
 		ft.f.failSendOnce = nil
 		ft.f.mu.Unlock()
-		if err := ft.s.clarify(context.Background(), primaryIx.ID, "Why run this?", "clarify-ok-1", nil); err != nil {
+		if err := clarifyFlow.ClarifyAt(clarifyPortFor(ft.s), context.Background(), primaryIx.ID, "Why run this?", "clarify-ok-1", nil, nil); err != nil {
 			t.Fatalf("clarify: %v", err)
 		}
 		synctest.Wait()
@@ -466,11 +467,11 @@ func TestOwnerMessageBeforeTimerStartsDetachesOnceRegistered(t *testing.T) {
 		preparedTestConversation(ft)
 
 		ix := detachedTestCard("ix_pre_timer_owner_msg")
-		state := &preparedApproval{
-			caller:     context.Background(),
-			release:    make(chan struct{}),
-			deliveries: map[string]clarifyDelivery{},
-			op:         approvalops.Operation{Apply: func(context.Context, proto.Resolution) (string, error) { return "ok", nil }},
+		state := &approvaldurable.Prepared{
+			Caller:     context.Background(),
+			Release:    make(chan struct{}),
+			Deliveries: map[string]approvaldurable.ClarifyDelivery{},
+			Op:         approvalops.Operation{Apply: func(context.Context, proto.Resolution) (string, error) { return "ok", nil }},
 		}
 		p := &pending{ix: ix, done: make(chan proto.Resolution, 1), prepared: state, deadlineChanged: make(chan struct{}, 1)}
 		ft.s.record(ix)
@@ -479,14 +480,14 @@ func TestOwnerMessageBeforeTimerStartsDetachesOnceRegistered(t *testing.T) {
 		ft.s.fleet.mu.Unlock()
 
 		// Owner speaks before startPreparedTimer has bumped decisionGen.
-		ft.s.detachPendingApprovalsOnOwnerMessage("mac", "s1")
+		clarifyFlow.DetachPendingOnOwnerMessage(clarifyPortFor(ft.s), "mac", "s1")
 
 		done := make(chan error, 1)
 		go func() {
-			_, err := ft.s.awaitPrepared(context.Background(), p, false)
+			_, err := resolveFlow.AwaitPrepared(resolvePortFor(ft.s), context.Background(), p, false)
 			done <- err
 		}()
-		ft.s.startPreparedTimer(p)
+		clarifyFlow.StartPreparedTimer(clarifyPortFor(ft.s), p)
 		synctest.Wait()
 
 		select {
@@ -556,7 +557,7 @@ func TestFeishuOwnerSendDetachesPendingCommandApproval(t *testing.T) {
 		machine: "mac",
 		session: proto.Session{MachineID: "mac", SessionID: "s1", Assistant: true},
 	}
-	if err := ft.s.startBotRun(context.Background(), rt, botTarget{Kind: targetMain}, "om_owner_1", "飞书发来的新消息", nil, "", "", nil); err != nil {
+	if err := ft.s.startBotRun(context.Background(), rt, botTarget{Kind: targetMain}, "om_owner_1", "om_owner_1", "飞书发来的新消息", nil, "", "", nil, nil); err != nil {
 		t.Fatalf("startBotRun: %v", err)
 	}
 	select {
@@ -669,10 +670,7 @@ func TestOwnerMessageConcurrentWithResolveHasNoRace(t *testing.T) {
 	// OR early detach won first and then Allow minted one continuation grant (Allow=nil, Dismiss=true).
 	immediateAllow := got.res.Allow != nil && *got.res.Allow
 	if immediateAllow {
-		ft.s.approvals.detached.mu.Lock()
-		_, hasGrant := ft.s.approvals.detached.grants[ix.ID]
-		ft.s.approvals.detached.mu.Unlock()
-		if hasGrant {
+		if hasGrant := ft.s.approvals.Detached.Contains(ix.ID); hasGrant {
 			t.Fatal("immediate Allow also minted a duplicate detached grant")
 		}
 	} else {

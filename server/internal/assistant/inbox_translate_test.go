@@ -20,37 +20,21 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/inboxtranslate"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
-func TestForeignScript(t *testing.T) {
-	cases := []struct {
-		text, target string
-		want         bool
-	}{
-		{"Can we move the design review to Tuesday afternoon? I'm travelling.", "zh-Hans", true},
-		{"周四我临时要出差，分享能不能挪到周二下午？", "zh-Hans", false},
-		{"关于 fetchAll 和 loadAll 的 naming，我觉得 PR #42 可以合了", "zh-Hans", false}, // Chinese with Latin words
-		{"OK", "zh-Hans", false}, // too little to tell
-		{"来週の会議はキャンセルになりました。よろしくお願いします。", "zh-Hans", true},
-		{"来週の会議はキャンセルになりました。よろしくお願いします。", "ja", false},
-		{"下周的会议取消了，请大家相互转告一下这个消息", "ja", true},
-		{"Bonjour, la réunion de mardi est annulée pour tout le monde.", "en", false}, // same script
-		{"下周的会议取消了，请大家相互转告一下这个消息", "en", true},
-	}
-	for _, c := range cases {
-		if got := foreignScript(c.text, c.target); got != c.want {
-			t.Errorf("%q → %s: %v, want %v", c.text, c.target, got, c.want)
-		}
-	}
-}
-
 // passOver waits for the translation pass to end.
 func (h *inboxHub) passOver() {
 	h.Service.inbox.translating.Lock()
 	h.Service.inbox.translating.Unlock()
+}
+
+func (h *inboxHub) translateNow(ctx context.Context) {
+	h.Service.translateInbox(ctx)
+	h.passOver()
 }
 
 // translateModelAs gives the translation model another model name (on the same server): another fingerprint.
@@ -61,25 +45,18 @@ func (h *inboxHub) translateModelAs(t *testing.T, name string) string {
 	c.Model = name
 	h.in.models[models.PurposeTranslate] = ai.New(c)
 	h.in.mu.Unlock()
-	fp, err := h.Service.translateFingerprint(context.Background())
-	if err != nil {
-		t.Fatal(err)
-	}
-	return fp
+	return mustFingerprint(t, h)
 }
 
 func TestNewMailIsTranslatedBeforeItIsOpened(t *testing.T) {
 	h, en, zh, translated := translateHub(t)
 	ctx := context.Background()
-	fp1, _ := h.Service.translateFingerprint(ctx)
-	h.Service.translateInbox(ctx)
-	h.passOver()
+	fp1, _ := h.Service.inboxtranslate().Fingerprint(ctx)
+	h.translateNow(ctx)
 	tr := en.Translations["zh-Hans"]
-	if tr == nil || tr.Subject != "设计评审能改期吗？" || tr.Of != "7" || tr.ModelFingerprint != fp1 {
-		t.Fatalf("not translated: %+v", tr)
-	}
-	if zh.Translations != nil || translated() != 1 {
-		t.Fatalf("Chinese mail translated into Chinese (%d asked)", translated())
+	if tr == nil || tr.Subject != "设计评审能改期吗？" || tr.Of != "7" || tr.ModelFingerprint != fp1 ||
+		zh.Translations != nil || translated() != 1 {
+		t.Fatalf("English translation %+v, Chinese translations %+v (%d asked)", tr, zh.Translations, translated())
 	}
 	// The list carries subject and preview, not the body.
 	h.Service.inbox.mu.Lock()
@@ -93,83 +70,32 @@ func TestNewMailIsTranslatedBeforeItIsOpened(t *testing.T) {
 		t.Fatal("bad json")
 	}
 	// Opening the mail (POST /api/v1/translate/mail) finds the stored translation, by the same model only.
-	h.Service.inbox.translations = translateCache{} // not from the cache: from the item
+	h.Service.inboxtranslate().ForgetCachedTranslations() // not from the cache: from the item
 	ref := assistantwire.InboxMailRef{AccountID: "a", UID: 7, Mailbox: "INBOX"}
-	if got, err := h.Service.translateMail(ctx, ref, "zh-Hans"); err != nil || got.Subject != "设计评审能改期吗？" || got.ModelFingerprint != fp1 || translated() != 1 {
+	if got, err := h.Service.inboxtranslate().Mail(ctx, ref, "zh-Hans"); err != nil || got.Subject != "设计评审能改期吗？" || got.ModelFingerprint != fp1 || translated() != 1 {
 		t.Fatalf("opened: %+v %v (%d asked)", got, err, translated())
 	}
 	fp2 := h.translateModelAs(t, "m2")
-	if got, err := h.Service.translateMail(ctx, ref, "zh-Hans"); err != nil || got.ModelFingerprint != fp2 || translated() != 2 {
+	if got, err := h.Service.inboxtranslate().Mail(ctx, ref, "zh-Hans"); err != nil || got.ModelFingerprint != fp2 || translated() != 2 {
 		t.Fatalf("another model's translation was taken: %+v %v", got, err)
 	}
 	// Translated already: the next pass asks nothing; another model: translated again.
-	h.Service.translateInbox(ctx)
-	h.passOver()
-	if translated() != 2 {
-		t.Fatalf("translated again: %d", translated())
-	}
+	h.translateNow(ctx)
+	sameModelCalls := translated()
 	h.translateModelAs(t, "m3")
-	h.Service.translateInbox(ctx)
-	h.passOver()
-	if translated() != 3 {
-		t.Fatalf("not translated for the new model: %d", translated())
+	h.translateNow(ctx)
+	if sameModelCalls != 2 || translated() != 3 {
+		t.Fatalf("translation calls with unchanged and new models = %d, %d; want 2, 3", sameModelCalls, translated())
 	}
-	// No device wants it: nothing to do.
+	// No device wants it, or translation is off: nothing to do, and with it off nothing is asked.
 	h.setConfig(func(c *assistantwire.InboxConfig) { c.Translate = nil })
-	en.Translations = nil
-	h.Service.translateInbox(ctx)
-	h.passOver()
-	if translated() != 3 {
-		t.Fatal("translated with no target")
-	}
-}
-
-// Short texts keep their order and are cached by the model that translated them: a changed model is asked again.
-func TestTranslateTextsKeepsOrderAndCaches(t *testing.T) {
-	h := newInboxHub(t)
-	ctx := context.Background()
-	// One server answering reply; the model's name is the fingerprint's part a test changes ("": no model).
-	var reply atomic.Value
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{"content": []any{map[string]any{"type": "text", "text": reply.Load()}}})
-	}))
-	t.Cleanup(srv.Close)
-	set := func(answer, name string) {
-		reply.Store(answer)
-		h.in.mu.Lock()
-		h.in.models[models.PurposeTranslate] = nil
-		if name != "" {
-			h.in.models[models.PurposeTranslate] = ai.New(ai.Config{BaseURL: srv.URL, APIKey: "k", Model: name})
-		}
-		h.in.mu.Unlock()
-	}
-	set(`{"texts":["你好","明天见"]}`, "fp1")
-	out, err := h.Service.translateTexts(ctx, []string{"Hello", "", "See you tomorrow"}, "zh-Hans")
-	if err != nil || strings.Join(out, "|") != "你好||明天见" {
-		t.Fatalf("%q %v", out, err)
-	}
-	// Cached now: a model that would answer wrongly is not asked.
-	set(`{"texts":["错"]}`, "fp1")
-	if out, err := h.Service.translateTexts(ctx, []string{"See you tomorrow"}, "zh-Hans"); err != nil || out[0] != "明天见" {
-		t.Fatalf("%q %v", out, err)
-	}
-	// Another model: asked again.
-	set(`{"texts":["新模型"]}`, "fp2")
-	if out, err := h.Service.translateTexts(ctx, []string{"See you tomorrow"}, "zh-Hans"); err != nil || out[0] != "新模型" {
-		t.Fatalf("stale cache: %q %v", out, err)
-	}
-	if _, err := h.Service.translateTexts(ctx, []string{"x"}, "klingon"); err == nil {
-		t.Fatal("unknown language accepted")
-	}
-	// A count that does not line up is an error, not a shifted list.
-	set(`{"texts":["一"]}`, "fp2")
-	if _, err := h.Service.translateTexts(ctx, []string{"one", "two"}, "zh-Hans"); err == nil {
-		t.Fatal("misaligned answer accepted")
-	}
-	// No translation model: an error, nothing asked.
-	set(`{"texts":["一"]}`, "")
-	if _, err := h.Service.translateTexts(ctx, []string{"three"}, "zh-Hans"); err == nil {
-		t.Fatal("translated without a model")
+	h.translateModelAs(t, "m4")
+	h.translateNow(ctx)
+	_, err := h.Service.updateSettings(ctx, func(v *Settings) error { v.InboxTranslateEnabled = new(false); return nil })
+	mustDo(t, err)
+	h.translateNow(ctx)
+	if translated() != 3 || h.in.translateReads != 4 {
+		t.Fatalf("translated %d mails, read the languages %d times; want 3 and once for each of the 4 passes before", translated(), h.in.translateReads)
 	}
 }
 
@@ -179,9 +105,7 @@ func TestTranslateRoutes(t *testing.T) {
 	if code, _ := inboxCall(t, h.routes(), "POST", "/api/v1/translate", `{"texts":[],"target":"zh-Hans"}`); code != http.StatusBadRequest {
 		t.Fatalf("no texts: %d", code)
 	}
-	h.in.mu.Lock()
-	h.in.models[models.PurposeTranslate] = fakeModel(t, `{"texts":["你好"]}`)
-	h.in.mu.Unlock()
+	h.in.setPurposeModel(models.PurposeTranslate, fakeModel(t, `{"texts":["你好"]}`))
 	if code, out := inboxCall(t, h.routes(), "POST", "/api/v1/translate", `{"texts":["Hello"],"target":"zh-Hans"}`); code != http.StatusOK ||
 		fmt.Sprint(out["texts"]) != "[你好]" {
 		t.Fatalf("texts: %d %v", code, out)
@@ -189,9 +113,7 @@ func TestTranslateRoutes(t *testing.T) {
 	if code, _ := inboxCall(t, h.routes(), "POST", "/api/v1/translate/mail", `{"uid":7,"target":"zh-Hans"}`); code != http.StatusBadRequest {
 		t.Fatalf("a mail without its account: %d", code)
 	}
-	h.in.mu.Lock()
-	h.in.models[models.PurposeTranslate] = fakeModel(t, `{"subject":"设计评审能改期吗？","text":"你好"}`)
-	h.in.mu.Unlock()
+	h.in.setPurposeModel(models.PurposeTranslate, fakeModel(t, `{"subject":"设计评审能改期吗？","text":"你好"}`))
 	if code, out := inboxCall(t, h.routes(), "POST", "/api/v1/translate/mail", `{"account_id":"a","uid":7,"target":"zh-Hans"}`); code != http.StatusOK ||
 		out["subject"] != "设计评审能改期吗？" || out["model_fingerprint"] != mustFingerprint(t, h) {
 		t.Fatalf("a mail: %d %v", code, out)
@@ -218,10 +140,8 @@ func TestTranslateRoutes(t *testing.T) {
 func TestGoldenTranslateTexts(t *testing.T) {
 	h := newInboxHub(t)
 	model, calls := captureModel(t, `{"texts":["你好","明天见"]}`)
-	h.in.mu.Lock()
-	h.in.models[models.PurposeTranslate] = model
-	h.in.mu.Unlock()
-	if _, err := h.Service.translateTexts(context.Background(), []string{"Hello", "", "See you tomorrow"}, "zh-Hans"); err != nil {
+	h.in.setPurposeModel(models.PurposeTranslate, model)
+	if _, err := h.Service.inboxtranslate().Texts(context.Background(), []string{"Hello", "", "See you tomorrow"}, "zh-Hans"); err != nil {
 		t.Fatal(err)
 	}
 	goldenCall(t, "translate_texts", onlyCall(t, calls()))
@@ -234,7 +154,7 @@ func TestGoldenTranslateMail(t *testing.T) {
 	h.in.models[models.PurposeTranslate] = model
 	h.in.mail = &fakeMail{bodies: map[uint32]assistantwire.InboxMailMessage{7: {Subject: "Quarterly report", Text: "  Please submit it by Friday.  "}}}
 	h.in.mu.Unlock()
-	if _, err := h.Service.translateMail(context.Background(), assistantwire.InboxMailRef{AccountID: "acc1", UID: 7, Mailbox: "INBOX"}, "zh-Hans"); err != nil {
+	if _, err := h.Service.inboxtranslate().Mail(context.Background(), assistantwire.InboxMailRef{AccountID: "acc1", UID: 7, Mailbox: "INBOX"}, "zh-Hans"); err != nil {
 		t.Fatal(err)
 	}
 	goldenCall(t, "translate_mail", onlyCall(t, calls()))
@@ -242,43 +162,126 @@ func TestGoldenTranslateMail(t *testing.T) {
 
 func TestTranslationPassOutlivesTheRefreshRequest(t *testing.T) {
 	h, en, _, _ := translateHub(t)
-	// The refresh request has already answered by the time the pass runs.
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(context.Background()) // the request has already answered
 	cancel()
-	h.Service.translateInbox(ctx)
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		h.Service.inbox.mu.Lock()
-		done := en.Translations["zh-Hans"] != nil
-		h.Service.inbox.mu.Unlock()
-		if done {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	h.passOver()
+	h.translateNow(ctx)
 	if tr := en.Translations["zh-Hans"]; tr == nil || tr.Subject != "设计评审能改期吗？" {
 		t.Fatalf("pass stopped with the request: %+v", tr)
+	}
+}
+
+// pauseTranslationCommit holds the one finished model answer just before its visibility and commit rechecks.
+func pauseTranslationCommit(t *testing.T, h *inboxHub) (<-chan struct{}, func()) {
+	t.Helper()
+	reached, resume := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(resume) }) }
+	h.Service.inbox.trHook = func() { close(reached); <-resume }
+	t.Cleanup(func() { unblock(); h.passOver() })
+	return reached, unblock
+}
+
+func assertNoNewMailTranslation(t *testing.T, h *inboxHub, en *InboxItem) {
+	t.Helper()
+	b := &h.Service.inbox
+	b.mu.Lock()
+	queued, current := en.Translations["zh-Hans"], (*InboxTranslation)(nil)
+	if cur := b.items[en.ID]; cur != nil {
+		current = cur.Translations["zh-Hans"]
+	}
+	b.mu.Unlock()
+	h.st.imu.Lock()
+	raw := string(h.st.rows[en.ID])
+	h.st.imu.Unlock()
+	if queued != nil || current != nil || strings.Contains(raw, `"translations"`) {
+		t.Fatalf("stale translation committed: queued %+v current %+v row %s", queued, current, raw)
+	}
+}
+
+func TestInboxTranslationRechecksVersionAndVisibility(t *testing.T) {
+	config := func(h *inboxHub, _ *InboxItem) {
+		h.setConfig(func(c *assistantwire.InboxConfig) {
+			c.Visibility = &assistantwire.InboxVisibilityConfig{Sources: []string{"mail"}, Chats: []string{"private"}}
+		})
+	}
+	replace := func(h *inboxHub, en *InboxItem, edit func(*InboxItem)) {
+		b := &h.Service.inbox
+		b.mu.Lock()
+		cur, mail := *en, *en.Mail
+		cur.Mail = &mail
+		edit(&cur)
+		b.items[en.ID] = &cur
+		b.mu.Unlock()
+	}
+	exclude := func(h *inboxHub, en *InboxItem) { replace(h, en, func(it *InboxItem) { it.VisibilityExcluded = true }) }
+	forget := func(h *inboxHub, en *InboxItem, quarantined bool) {
+		h.Service.inbox.mu.Lock()
+		en.VisibilityExcluded = quarantined
+		delete(h.Service.inbox.items, en.ID)
+		h.Service.inbox.mu.Unlock()
+	}
+	tests := []struct {
+		name             string
+		before, writesOK bool
+		change           func(*inboxHub, *InboxItem)
+	}{
+		{"uid replaced", false, false, func(h *inboxHub, en *InboxItem) { replace(h, en, func(it *InboxItem) { it.Mail.UIDs = []uint32{9} }) }}, {"account changed", false, false, func(h *inboxHub, en *InboxItem) { replace(h, en, func(it *InboxItem) { it.Mail.AccountID = "other" }) }},
+		{"mailbox changed", false, false, func(h *inboxHub, en *InboxItem) { replace(h, en, func(it *InboxItem) { it.Mail.Mailbox = "Archive" }) }}, {"generation changed", false, false, func(h *inboxHub, en *InboxItem) { replace(h, en, func(it *InboxItem) { it.Mail.Generation = 1 }) }},
+		{"source changed", false, false, func(h *inboxHub, en *InboxItem) {
+			replace(h, en, func(it *InboxItem) { it.Source = "connector:other" })
+		}},
+		{"mail removed", false, false, func(h *inboxHub, en *InboxItem) { replace(h, en, func(it *InboxItem) { it.Mail = nil }) }},
+		{"content replaced", false, false, func(h *inboxHub, en *InboxItem) {
+			replace(h, en, func(it *InboxItem) { it.Preview, it.UpdatedAt = "different content", it.UpdatedAt.Add(time.Second) })
+		}},
+		{"new mail advanced last", false, false, func(h *inboxHub, en *InboxItem) {
+			replace(h, en, func(it *InboxItem) { it.Last, it.BodyOf = "8", "8"; it.Mail.UIDs = []uint32{7, 8} })
+		}},
+		{"closed", false, false, func(h *inboxHub, en *InboxItem) { replace(h, en, func(it *InboxItem) { it.DoneAt = new(time.Time) }) }}, {"deleted", false, false, func(h *inboxHub, en *InboxItem) { forget(h, en, false) }},
+		{"exclude before model", true, false, exclude}, {"exclude before commit", false, false, exclude},
+		{"forgotten during visibility read", true, false, func(h *inboxHub, en *InboxItem) {
+			h.in.configHook = func() { forget(h, en, true) }
+		}}, {"configuration before model", true, true, config}, {"configuration before commit", false, true, config},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			h, en, _, asked := translateHub(t)
+			if tc.before {
+				tc.change(h, en)
+				h.translateNow(t.Context())
+			} else {
+				reached, resume := pauseTranslationCommit(t, h)
+				h.Service.translateInbox(t.Context())
+				waitSignal(t, reached, "the translation commit pause")
+				tc.change(h, en)
+				resume()
+				h.passOver()
+			}
+			assertNoNewMailTranslation(t, h, en)
+			if calls := asked(); (tc.before && (calls != 0 || h.in.mail.reads != 0)) || (!tc.writesOK && h.st.saved(en.ID)) {
+				t.Fatalf("rejected translation: %d model calls, %d mail reads, stored %v", calls, h.in.mail.reads, h.st.saved(en.ID))
+			}
+		})
 	}
 }
 
 // mustFingerprint is the translation model's fingerprint now.
 func mustFingerprint(t *testing.T, h *inboxHub) string {
 	t.Helper()
-	fp, err := h.Service.translateFingerprint(context.Background())
+	fp, err := h.Service.inboxtranslate().Fingerprint(context.Background())
 	if err != nil || fp == "" {
 		t.Fatalf("fingerprint %q: %v", fp, err)
 	}
 	return fp
 }
 
-// failingMailHub is the test hub, except that reading a mail fails with err.
+// failingMailHub is the test hub's app calls (appCall), except that reading a mail fails with err.
 type failingMailHub struct {
-	Hub
+	Hub Hub
 	err error
 }
 
-func (h *failingMailHub) AppCall(ctx context.Context, p AppCall) (json.RawMessage, error) {
+func (h *failingMailHub) appCall(ctx context.Context, p AppCall) (json.RawMessage, error) {
 	if p.AppID == AppInbox && p.Method == assistantwire.InboxMailBody {
 		return nil, h.err
 	}
@@ -290,7 +293,7 @@ func (h *failingMailHub) AppCall(ctx context.Context, p AppCall) (json.RawMessag
 func TestTranslateMailUnknownAccount(t *testing.T) {
 	h, _, _, translated := translateHub(t)
 	bridge := &failingMailHub{Hub: h.Service.hub}
-	setHub(h.Service, bridge)
+	setHub(h.Service, &hubOver{Hub: bridge.Hub, appCall: bridge.appCall})
 	const req = `{"account_id":"none","uid":1,"target":"zh-Hans"}`
 	unknown := unknownMailAccount("none") // the mail module's error for an account no longer connected
 	for _, err := range []error{unknown, fmt.Errorf("read mail: %w", unknown)} {
@@ -321,12 +324,12 @@ func TestGoldenTranslationLanguage(t *testing.T) {
 			h.in.mail = &fakeMail{bodies: map[uint32]assistantwire.InboxMailMessage{7: {Subject: "Notice <X>", Text: "June 5."}}}
 			h.in.mu.Unlock()
 			ctx := context.Background()
-			texts, err := h.Service.translateTexts(ctx, []string{"Hello <X>"}, "fr")
+			texts, err := h.Service.inboxtranslate().Texts(ctx, []string{"Hello <X>"}, "fr")
 			if err != nil || len(texts) != 1 || texts[0] != "Bonjour" {
 				t.Fatalf("batch: %q, %v", texts, err)
 			}
 			ref := assistantwire.InboxMailRef{AccountID: "acc1", UID: 7, Mailbox: "INBOX"}
-			mail, err := h.Service.translateMail(ctx, ref, "fr")
+			mail, err := h.Service.inboxtranslate().Mail(ctx, ref, "fr")
 			if err != nil || mail.Subject != "Avis" || mail.Text != "Le 5 juin." {
 				t.Fatalf("mail: %+v, %v", mail, err)
 			}
@@ -371,6 +374,7 @@ type streamModel struct {
 }
 
 var segInput = regexp.MustCompile(`(?s)<seg id="(\d+)">(.*?)</seg>`)
+var segMarkInOut = regexp.MustCompile(`⟦(\d{1,4})⟧`)
 
 // upperOutsideMarks is a stand-in translation that changes every letter but keeps the marks: whatever comes back
 // unchanged never went through it.
@@ -500,7 +504,7 @@ func (m *streamModel) input(i int) string {
 }
 
 // translatePost sends POST /api/v1/translate/message as a device in a language.
-func translatePost(t *testing.T, s *Service, lang, device string, body any) (int, translatePoll, map[string]any) {
+func translatePost(t *testing.T, s *Service, lang, device string, body any) (int, inboxtranslate.ReplyPoll, map[string]any) {
 	t.Helper()
 	raw, _ := json.Marshal(body)
 	header := map[string][]string{}
@@ -514,7 +518,7 @@ func translatePost(t *testing.T, s *Service, lang, device string, body any) (int
 	if err != nil {
 		t.Fatal(err)
 	}
-	var poll translatePoll
+	var poll inboxtranslate.ReplyPoll
 	var plain map[string]any
 	_ = json.Unmarshal(res.Body, &poll)
 	_ = json.Unmarshal(res.Body, &plain)
@@ -525,16 +529,16 @@ func translatePost(t *testing.T, s *Service, lang, device string, body any) (int
 type translation struct {
 	id     string
 	next   int
-	start  *translateEvent
+	start  *inboxtranslate.ReplyEvent
 	text   map[string]string // what the deltas said, then the end's text
 	ended  map[string]bool
 	kept   map[string]bool
-	events []translateEvent
+	events []inboxtranslate.ReplyEvent
 	last   string // done or error
-	err    translateEvent
+	err    inboxtranslate.ReplyEvent
 }
 
-func (tr *translation) take(p translatePoll) {
+func (tr *translation) take(p inboxtranslate.ReplyPoll) {
 	tr.id, tr.next = p.ID, p.Next
 	for _, ev := range p.Events {
 		tr.events = append(tr.events, ev)
@@ -649,7 +653,7 @@ func TestStreamTranslationFirstPieceBeforeTheModelEnds(t *testing.T) {
 	if status != http.StatusOK || len(p.Events) != 1 || p.Events[0].Type != "start" || len(p.Events[0].Blocks) != 2 {
 		t.Fatalf("start: %d %+v", status, p)
 	}
-	var first []translateEvent
+	var first []inboxtranslate.ReplyEvent
 	for deadline := time.Now().Add(5 * time.Second); len(first) == 0 && time.Now().Before(deadline); {
 		_, q, _ := translatePost(t, h.Service, "en", "", map[string]any{"id": p.ID, "after": p.Next})
 		first, p.Next = q.Events, q.Next
@@ -668,11 +672,14 @@ func TestStreamTranslationFirstPieceBeforeTheModelEnds(t *testing.T) {
 	}
 }
 
+// The reply translation's waits, which the stream tests shorten (inboxtranslate/hooks.go).
+var translatePollHold, translateIdle = inboxtranslate.ReplyTranslationWaits()
+
 // A poll with nothing new waits at most translatePollHold and answers with no events and the same cursor.
 func TestStreamTranslationPollHoldsBriefly(t *testing.T) {
-	old := translatePollHold
-	translatePollHold = 200 * time.Millisecond
-	t.Cleanup(func() { translatePollHold = old })
+	old := *translatePollHold
+	*translatePollHold = 200 * time.Millisecond
+	t.Cleanup(func() { *translatePollHold = old })
 	h := newInboxHub(t)
 	m := &streamModel{gate: make(chan struct{})}
 	m.serve(t, h)
@@ -737,9 +744,9 @@ func TestStreamTranslationResumesAfterAFailure(t *testing.T) {
 func TestStreamTranslationCancelStopsTheModel(t *testing.T) {
 	for _, how := range []string{"cancel", "idle"} {
 		t.Run(how, func(t *testing.T) {
-			old := translateIdle
-			translateIdle = 300 * time.Millisecond
-			t.Cleanup(func() { translateIdle = old })
+			old := *translateIdle
+			*translateIdle = 300 * time.Millisecond
+			t.Cleanup(func() { *translateIdle = old })
 			h := newInboxHub(t)
 			m := &streamModel{gate: make(chan struct{})}
 			m.serve(t, h)
@@ -794,19 +801,19 @@ func TestStreamTranslationBusyModel(t *testing.T) {
 	m.busy.Store(1)
 	m.serve(t, h)
 	tr := translateAll(t, h.Service, "Hello there, my friend.", "zh-Hans")
-	var wait *translateEvent
+	var wait *inboxtranslate.ReplyEvent
 	for _, ev := range tr.events {
 		if ev.Type == "wait" {
 			e := ev
 			wait = &e
 		}
 	}
-	if tr.last != "done" || wait == nil || wait.Code != codeModelBusy || wait.RetryAfter < 1 || wait.Error != i18n.T(i18n.En, "inbox-errors.translation_busy") {
+	if tr.last != "done" || wait == nil || wait.Code != inboxtranslate.CodeModelBusy || wait.RetryAfter < 1 || wait.Error != i18n.T(i18n.En, "inbox-errors.translation_busy") {
 		t.Fatalf("%s, wait %+v", tr.last, wait)
 	}
 	m.busy.Store(1 << 20)
 	tr = translateAll(t, h.Service, "Another reply to translate.", "zh-Hans")
-	if tr.last != "error" || tr.err.Code != codeModelBusy || tr.err.RetryAfter < 1 || tr.err.Error != i18n.T(i18n.En, "inbox-errors.translation_busy") {
+	if tr.last != "error" || tr.err.Code != inboxtranslate.CodeModelBusy || tr.err.RetryAfter < 1 || tr.err.Error != i18n.T(i18n.En, "inbox-errors.translation_busy") {
 		t.Fatalf("%s %+v", tr.last, tr.err)
 	}
 }
@@ -819,9 +826,7 @@ func TestStreamTranslationRefused(t *testing.T) {
 		_, _ = fmt.Fprint(w, sse(evStartMessage, `message_delta {"type":"message_delta","delta":{"stop_reason":"refusal"}}`, `message_stop {"type":"message_stop"}`))
 	}))
 	t.Cleanup(srv.Close)
-	h.in.mu.Lock()
-	h.in.models[models.PurposeTranslate] = modelAt(t, srv.URL)
-	h.in.mu.Unlock()
+	h.in.setPurposeModel(models.PurposeTranslate, modelAt(t, srv.URL))
 	tr := translateAll(t, h.Service, "Hello there, my friend.", "zh-Hans")
 	if tr.last != "error" || tr.err.Code != assistantwire.CodeModelRefused || tr.err.Error != i18n.T(i18n.En, "inbox-errors.translation_refused") {
 		t.Fatalf("%s %+v", tr.last, tr.err)
@@ -927,7 +932,7 @@ func TestStreamTranslationInput(t *testing.T) {
 	m.serve(t, h)
 	for _, body := range []map[string]any{
 		{"text": "", "target": "zh-Hans", "stream": true},
-		{"text": strings.Repeat("x", translateMessageText+1), "target": "zh-Hans", "stream": true},
+		{"text": strings.Repeat("x", inboxtranslate.MessageTextMax+1), "target": "zh-Hans", "stream": true},
 		{"text": "Hello there.", "target": "xx", "stream": true},
 	} {
 		if status, _, plain := translatePost(t, h.Service, "en", "", body); status != http.StatusBadRequest || plain["error"] == "" {
@@ -938,9 +943,7 @@ func TestStreamTranslationInput(t *testing.T) {
 		t.Fatal("refused input reached the model")
 	}
 	answer, _ := json.Marshal(map[string][]string{"texts": {"你好"}})
-	h.in.mu.Lock()
-	h.in.models[models.PurposeTranslate] = fakeModel(t, string(answer))
-	h.in.mu.Unlock()
+	h.in.setPurposeModel(models.PurposeTranslate, fakeModel(t, string(answer)))
 	status, _, plain := translatePost(t, h.Service, "en", "", map[string]any{"text": "Hello there.", "target": "zh-Hans", "stream": false})
 	if status != http.StatusOK || plain["text"] != "你好" || len(plain) != 1 {
 		t.Fatalf("the JSON route: %d %v", status, plain)

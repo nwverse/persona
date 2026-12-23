@@ -6,6 +6,9 @@ import sys
 import tempfile
 import unittest
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # scripts/, for host_bash
+import host_bash  # noqa: E402
+
 
 SCRIPTS = Path(__file__).resolve().parent
 
@@ -85,7 +88,7 @@ class DbShTestCase(unittest.TestCase):
                "TEST_NETWORK": network, "TEST_LISTEN_PORT": str(listen_port), "TEST_CONTAINERS": containers,
                "TEST_VOLUMES": volumes, "TEST_TEST_DB": test_db, "TEST_RUN_FAILS": run_fails,
                "TEST_EXTRA_CONTAINERS": str(extra_containers), "TEST_EXTRA_ENV": str(extra_env)}
-        return subprocess.run(["bash", str(SCRIPTS / "db.sh")], env=env, capture_output=True, text=True, timeout=30)
+        return subprocess.run([host_bash.bash(), str(SCRIPTS / "db.sh")], env=env, capture_output=True, text=True, timeout=30)
 
     def calls(self):
         return self.log.read_text() if self.log.exists() else ""
@@ -212,7 +215,12 @@ class DbShTestCase(unittest.TestCase):
         self.assertIn("volume create persona-pgdata", calls)
         self.assertIn("run -d --name persona-postgres", calls)
         self.assertIn("-v persona-pgdata:/var/lib/postgresql", calls)
-        self.assertIn("POSTGRES_DB=persona postgres:18-alpine postgres -c wal_compression=lz4 -c checkpoint_timeout=15min\n", calls)
+        self.assertIn(
+            "POSTGRES_DB=persona postgres:18-alpine postgres -c wal_compression=lz4 -c checkpoint_timeout=15min "
+            "-c checkpoint_completion_target=0.9 -c max_wal_size=1GB -c max_connections=200 "
+            "-c superuser_reserved_connections=5 -c client_connection_check_interval=1s\n",
+            calls,
+        )
         url = json.loads((self.state / "hub.json").read_text())["database_url"]
         self.assertRegex(url, r"^postgres://persona:[0-9a-f]{48}@127\.0\.0\.1:18661/persona\?sslmode=disable$")
         self.assertEqual((self.state / "hub.json").stat().st_mode & 0o777, 0o600)
@@ -306,7 +314,7 @@ class DbShTestCase(unittest.TestCase):
             "TEST_EXTRA_CONTAINERS": "",
             "TEST_EXTRA_ENV": "",
         }
-        result = subprocess.run(["bash", str(SCRIPTS / "db.sh")], env=env, capture_output=True, text=True, timeout=30)
+        result = subprocess.run([host_bash.bash(), str(SCRIPTS / "db.sh")], env=env, capture_output=True, text=True, timeout=30)
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(hub.read_text(encoding="utf-8"), original,
                          "a failed write must not truncate or corrupt existing hub.json")

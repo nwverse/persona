@@ -1,3 +1,5 @@
+//go:build !node_shard || node_assistant
+
 package node
 
 import (
@@ -141,6 +143,7 @@ func TestAssistantSignedInResumeBoundaries(t *testing.T) {
 	})
 	t.Run("own-profile", func(t *testing.T) {
 		f, _, id, _, private := signInTest(t)
+		writeFile(t, filepath.Join(os.Getenv("HOME"), ".zshrc"), "function gateway { command claude \"$@\"; }\n")
 		if got := selection(t, f.n, id, "gateway"); got != private {
 			t.Fatalf("got %q, want %q", got, private)
 		}
@@ -149,5 +152,3 @@ func TestAssistantSignedInResumeBoundaries(t *testing.T) {
 		}
 	})
 }
-
-func ptr[T any](v T) *T { return &v }

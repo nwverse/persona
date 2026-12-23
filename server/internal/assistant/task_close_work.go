@@ -1,14 +1,14 @@
 package assistant
 
 import (
-	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/acceptlanding"
 	"github.com/nwverse/persona/server/internal/assistant/fleetview"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
@@ -16,6 +16,16 @@ import (
 
 type taskCloseWork struct {
 	session, title, items, quote string
+	machine, sessionID, kinds    string // for the owner's notice (#25811); kinds comma-joined so the struct compares
+	wakeAt                       time.Time
+}
+
+// stillRunning is what the reply to the owner's close says the Agent still runs (#25811); nil for none.
+func (w *taskCloseWork) stillRunning() *assistantwire.TodoStillRunning {
+	if w == nil {
+		return nil
+	}
+	return assistantwire.NewTodoStillRunning(w.machine, w.sessionID, w.title, w.kinds, w.wakeAt)
 }
 
 // taskCloseWorkSnapshot reads only live node inventory and the manager's work snapshot.
@@ -28,11 +38,11 @@ func (s *Service) taskCloseWorkSnapshot(t Todo, now time.Time) *taskCloseWork {
 		if a.ReleasedAt != nil || a.DismissedAt != nil || a.SessionID == "" {
 			continue
 		}
-		m, known := s.deviceSummaryNoDB(a.MachineID)
+		m, known := s.logicalHistory().DeviceSummaryNoDB(a.MachineID)
 		if !known || !m.Online {
 			continue
 		}
-		c, ok := s.nodeSessionNoDB(a.MachineID, a.SessionID)
+		c, ok := s.logicalHistory().NodeSessionNoDB(a.MachineID, a.SessionID)
 		if !ok || c.Status == proto.StatusOffline || c.State == proto.StateOffline || c.Archived {
 			continue
 		}
@@ -40,40 +50,14 @@ func (s *Service) taskCloseWorkSnapshot(t Todo, now time.Time) *taskCloseWork {
 		r.mu.RLock()
 		reported := r.work[[2]string{a.MachineID, a.SessionID}]
 		r.mu.RUnlock()
-		var items []string
-		if c.Loop != nil && (c.Loop.Kind != "wakeup" || c.Loop.NextAt.After(now)) {
-			items = append(items, "loop ("+c.Loop.Kind+")")
-		}
-		background, monitor := false, false
-		for _, bg := range c.Background {
-			if bg.EndedAt != nil || bg.ExpiresAt != nil && !bg.ExpiresAt.After(now) {
-				continue
-			}
-			if bg.Kind == "monitor" {
-				monitor = true
-			} else {
-				background = true
-			}
-		}
-		for _, sub := range c.Subagents {
-			background = background || sub.Running
-		}
-		if background {
-			items = append(items, "background work")
-		}
-		if monitor {
-			items = append(items, "monitor")
-		}
-		if c.Work != nil && !c.Work.WakeAt.IsZero() && c.Work.WakeAt.After(now) ||
-			!reported.WakeAt.IsZero() && reported.WakeAt.After(now) && sameTurn(c, reported.TurnAt) {
-			items = append(items, "scheduled wake")
-		}
+		items, kinds, wakeAt := acceptlanding.SessionActiveWork(c, reported.WakeAt, sameTurn(c, reported.TurnAt), now)
 		if len(items) != 0 {
 			b := &s.taskActivity
 			b.mu.Lock()
 			quote := b.ownerExcerpt[runtimeListID(a.MachineID, a.SessionID)]
 			b.mu.Unlock()
-			return &taskCloseWork{session: runtimeListID(a.MachineID, a.SessionID), title: fleetview.AgentTitle(sessionTitle(&c), 80), items: strings.Join(items, ", "), quote: quote}
+			return &taskCloseWork{session: runtimeListID(a.MachineID, a.SessionID), title: fleetview.AgentTitle(sessionTitle(&c), 80), items: strings.Join(items, ", "), quote: quote,
+				machine: a.MachineID, sessionID: a.SessionID, kinds: strings.Join(kinds, ","), wakeAt: wakeAt}
 		}
 	}
 	return nil
@@ -149,6 +133,7 @@ type ownerCloseConfirmation struct {
 	reopened   *time.Time
 	work       taskCloseWork
 	recovering bool
+	pressed    bool // the owner pressed Done or Pass in an app: the confirmation, whatever then runs (#25811)
 }
 
 type ownerCloseKey struct{}
@@ -159,7 +144,7 @@ func (s *Service) unconfirmedTaskClose(ctx context.Context, t Todo) *taskCloseWo
 		return nil
 	}
 	c, ok := ctx.Value(ownerCloseKey{}).(ownerCloseConfirmation)
-	if ok && c.todo == t.ID && (c.work == *work || c.recovering) &&
+	if ok && c.todo == t.ID && (c.work == *work || c.recovering || c.pressed) &&
 		(c.reopened == nil && t.ReopenedAt == nil ||
 			c.reopened != nil && t.ReopenedAt != nil && c.reopened.Equal(*t.ReopenedAt)) {
 		return nil
@@ -167,51 +152,39 @@ func (s *Service) unconfirmedTaskClose(ctx context.Context, t Todo) *taskCloseWo
 	return work
 }
 
-// acceptTryFromApp asks before taking an owner Pass that would close a live Agent's work.
-// The answer path revalidates the round after the user responds to the card.
+// acceptTryFromApp takes an owner Pass pressed in an app (#25811): the press is the confirmation, so a task whose Agent
+// still runs something closes at once, and the result says what still runs for the app to say.
 func (s *Service) acceptTryFromApp(ctx context.Context, id, askedAt string) (acceptResult, error) {
-	t, ok := s.todoNow(id)
-	if ok && t.DoneAt == nil && userCheckAsked(t) {
-		a, found := s.askCopy(id)
-		at, err := time.Parse(timeKeyLayout, askedAt)
-		if err == nil && found && a.AskedAt.Equal(at) && a.AcceptedAt.IsZero() && !acceptAskStale(&a, t) {
-			if work := s.taskCloseWorkSnapshot(t, time.Now()); work != nil {
-				ctx, err = s.confirmOwnerTaskClose(ctx, t, work, true)
-				if err != nil {
-					return acceptResult{}, err
-				}
-			}
+	var work *taskCloseWork
+	if nextCtx := ownerPassContext(s, ctx, id, "", askedAt); nextCtx != ctx {
+		if t, ok := s.todoNow(id); ok {
+			work = s.taskCloseWorkSnapshot(t, time.Now())
 		}
+		ctx = nextCtx
 	}
-	return s.acceptReviewRound(ctx, id, askedAt)
+	result, err := s.acceptReviewRound(ctx, id, askedAt)
+	result.stillRunning = work // read only on a taken Pass
+	return result, err
 }
 
-// The app's first press requests a one-time owner approval using the existing app
-// permission card. The context proof is private to this request and references one task round.
-func (s *Service) confirmOwnerTaskClose(ctx context.Context, t Todo, work *taskCloseWork, accept bool) (context.Context, error) {
-	key := "assistant-todos.close_active_confirm"
-	if accept {
-		key = "assistant-todos.accept_active_confirm"
+// ownerPassContext records ownerPressedClose when an owner presses or replies Pass on an active
+// verification round, matching acceptTryFromApp for Feishu cards, briefing buttons, and card text replies.
+func ownerPassContext(s *Service, ctx context.Context, id, card, askedAt string) context.Context {
+	t, ok := s.todoNow(id)
+	a, found := s.askCopy(id)
+	if !ok || !found || !acceptlanding.ShouldConfirmOwnerPass(
+		t.DoneAt != nil, userCheckAsked(t), a.AcceptedAt.IsZero(), acceptAskStale(&a, t),
+		a.AskedAt, a.MessageID, a.Messages, card, askedAt, timeKeyLayout,
+	) {
+		return ctx
 	}
-	v := s.settings(ctx)
-	args := i18n.Args{"title": clip(t.Title, 80), "agent": clip(work.title, 80)}
-	summary := i18n.T(s.models().RequestCtxLang(ctx), key, args)
-	if work.quote != "" {
-		summary += "\n" + i18n.T(s.models().RequestCtxLang(ctx), "assistant-todos.latest_agent_message", i18n.Args{"message": work.quote})
-	}
-	payload, _ := json.Marshal(map[string]string{"id": t.ID})
-	now := time.Now().UTC()
-	wait, cancel := context.WithTimeout(ctx, 45*time.Second)
-	defer cancel()
-	r, err := s.ask(wait, proto.Interaction{
-		ID: "ix_" + randomHex(6), MachineID: cmp.Or(v.MainMachineID, v.MachineID), SessionID: cmp.Or(v.Main, t.Origin),
-		Kind: proto.IxPermission, ToolName: "todo_complete", Summary: summary, ToolInput: payload,
-		SessionTitle: "Persona", DecisionClass: proto.DecisionDirection, CreatedAt: now, ExpiresAt: now.Add(45 * time.Second),
-	})
-	if err != nil || !r.UserAllowed() || r.Remembered {
-		return ctx, errCloseNotConfirmed
-	}
-	return context.WithValue(ctx, ownerCloseKey{}, ownerCloseConfirmation{todo: t.ID, reopened: t.ReopenedAt, work: *work}), nil
+	return ownerPressedClose(ctx, t)
+}
+
+// ownerPressedClose is the proof that the owner pressed Done or Pass on task t in an app (#25811, replacing a permission
+// card in the main chat and a 45 s wait): it closes t's current round whatever its Agent runs; private to this request.
+func ownerPressedClose(ctx context.Context, t Todo) context.Context {
+	return context.WithValue(ctx, ownerCloseKey{}, ownerCloseConfirmation{todo: t.ID, reopened: t.ReopenedAt, pressed: true})
 }
 
 // Close declines live alongside the turn ledger so a restart cannot erase them

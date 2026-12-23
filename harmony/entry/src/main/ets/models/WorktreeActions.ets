@@ -7,7 +7,10 @@ import { HttpFailure } from '../platform/HubTransport';
 import type {
   AgentWorktreeStatus,
   AgentWorktreeAdded,
-  AgentWorktreeRemoved
+  AgentWorktreeRemoved,
+  WorkspaceStorageItem,
+  WorkspaceRemoval,
+  WorkspaceInventory
 } from '../core/AgentWorktree';
 import {
   buildWorktreeStatusBody,
@@ -16,7 +19,9 @@ import {
   parseWorktreeStatus,
   parseWorktreeAdded,
   parseWorktreeRemoved,
-  isWorktreeInUseCode
+  isWorktreeInUseCode,
+  parseWorkspaceInventory,
+  parseWorkspaceRemoval
 } from '../core/AgentWorktree';
 
 export class WorktreeChange {
@@ -768,6 +773,23 @@ export class WorktreeActions {
     } finally { submittingRoutes.delete(lane); if (this.revision === rev) this.busy = false; }
   }
 
+  static async workspaceInventory(owner: ClientModel, machine: string, preview: boolean): Promise<WorkspaceInventory> {
+    const path = '/api/v1/machines/' + encodeURIComponent(machine) + '/storage/';
+    const repo = owner.repo();
+    const raw = preview
+      ? await repo.requestDirect(path + 'reclaim', 'POST', Wire.payload(['dry_run'], [true]), 35000)
+      : await repo.requestDirect(path + 'git', 'GET', {}, 35000);
+    return parseWorkspaceInventory(raw, machine);
+  }
+
+  static async confirmWorkspaceReclaim(owner: ClientModel, machine: string, item: WorkspaceStorageItem): Promise<WorkspaceRemoval> {
+    if (!item.eligible || !item.previewToken) throw new Error('tree_preview_changed');
+    const selection = Wire.payload(['resource_id', 'preview_token'], [item.id, item.previewToken]);
+    const raw = await owner.repo().requestDirect('/api/v1/machines/' + encodeURIComponent(machine) + '/storage/reclaim',
+      'POST', Wire.payload(['confirm', 'selections'], [true, [selection]]), 125000);
+    return parseWorkspaceRemoval(raw, machine, item.id, item.kind);
+  }
+
   static async queryAgentWorktreeStatus(owner: ClientModel, machineId: string, cwd: string, kind: string = ''): Promise<AgentWorktreeStatus> {
     if (!owner.connected || !machineId || !cwd.trim()) throw new Error('offline');
     const path = '/api/v1/machines/' + encodeURIComponent(machineId) + '/worktree/status';
@@ -803,11 +825,14 @@ export class WorktreeActions {
   ): Promise<AgentWorktreeRemoved> {
     if (!owner.connected || !machineId || !worktreePath.trim()) throw new Error('offline');
     const path = '/api/v1/machines/' + encodeURIComponent(machineId) + '/worktree/remove';
+    const generation = owner.connectionGeneration(), scope = owner.scope();
+    const current = (): boolean => owner.connected && owner.owns(generation, scope);
     const body = buildWorktreeRemoveBody(worktreePath, deleteBranch, force, kind);
     let attempts = 0;
     while (true) {
+      if (!current()) throw new Error('request_updated');
       try {
-        const raw = await owner.repo().call(path, 'POST', body, util.generateRandomUUID());
+        const raw = await owner.repo().call(path, 'POST', body, util.generateRandomUUID(), current);
         return parseWorktreeRemoved(raw);
       } catch (err) {
         const failure = err as Object as Record<string, Object>;

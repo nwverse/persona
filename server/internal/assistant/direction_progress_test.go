@@ -10,34 +10,13 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/prompts"
 )
 
 // A direction's name and the leader's own progress (#3679). All ids and names are placeholders.
-
-func TestDirectionNameOrder(t *testing.T) {
-	for _, c := range []struct {
-		name         string
-		d            *direction
-		title, pname string
-		want         string
-	}{
-		{"given name wins", &direction{Name: "Infra", Project: "infra"}, "1110 | 探索 | x", "Infrastructure", "Infra"},
-		{"then the project's name", &direction{Project: "infra"}, "1110 | 探索 | x", "Infrastructure", "Infrastructure"},
-		{"then the title without its prefix", &direction{}, "1110 | 探索 | Android parity", "", "Android parity"},
-		{"a title without a prefix", &direction{}, "Android parity", "", "Android parity"},
-		{"the role's wrapping, cut off", &direction{}, "1110 | 探索 | 你是「基建」这条线的主管（l", "", "基建"},
-		{"the role's wrapping, no prefix", &direction{}, "你是「Skill 群」的主管", "", "Skill 群"},
-		{"brackets elsewhere stay", &direction{}, "1110 | 功能 | 修「设置」页", "", "修「设置」页"},
-		{"an empty role stays as it is", &direction{}, "1110 | 探索 | 你是「」的主管", "", "你是「」的主管"},
-		{"only a prefix: the title", &direction{}, "1110 | 探索 | ", "", "1110 | 探索 | "},
-	} {
-		if got := directionName(c.d, c.title, c.pname); got != c.want {
-			t.Errorf("%s: %q, want %q", c.name, got, c.want)
-		}
-	}
-}
 
 // The name is told with leader.changed, once per change; the owner's PUT and the secretary's tool set it; clearing
 // shows the fallback again; GET leaders lists it.
@@ -129,7 +108,7 @@ func TestLeaderProgress(t *testing.T) {
 	res, err := runJSON(t, e.s, "conv_lead_a", "leader_progress", map[string]any{
 		"reached": "侧栏分组上线并实测", "doing": "平板布局，卡在模拟器排队", "needs_you": "确认平板要不要双栏",
 		"links": []string{"https://example.com/pull/7", "https://example.com/pull/7", " https://example.com/doc "}})
-	if err != nil || !strings.Contains(res, "Reported as the direction") {
+	if err != nil || !strings.Contains(res, "Reported as the supervisor") {
 		t.Fatalf("progress: %s %v", res, err)
 	}
 	var got []assistantwire.LeaderReportEvent
@@ -158,4 +137,36 @@ func TestLeaderProgress(t *testing.T) {
 		t.Fatalf("kept: %+v", d)
 	}
 	_ = context.Background()
+}
+
+func TestUSM07SpaceProgress(t *testing.T) {
+	e := directionEnv(t, &memStore{})
+	s, ctx := e.s, t.Context()
+	setSettings(t, s, func(v *Settings) { v.Main = "conv_main" })
+	spaceSupervised(s, "space-alpha", "lead-space")
+	if _, err := s.toolLeaderProgress(ctx, "lead-space", []byte(`{"doing":"review sample"}`)); err != nil {
+		t.Fatal(err)
+	}
+	e.leaderTask("sample internal title", "lead-space")
+	snapshot := func() string { return s.Context(ctx, ContextParams{SessionID: "conv_main"}).Text }
+	if got := snapshot(); !strings.Contains(got, "space_slug=space-alpha") || !strings.Contains(got, "review sample") {
+		t.Fatal(got)
+	}
+	dirs, _ := s.briefDirections(ctx, time.Now(), s.lang(ctx), "")
+	if !slices.ContainsFunc(dirs, func(d prompts.BriefDirection) bool { return d.Scope == "space" && d.SpaceSlug == "space-alpha" }) {
+		t.Fatal(dirs)
+	}
+	privateSpace(s, "space-alpha")
+	if got := s.directionClearSnapshot(ctx, "server", "lead-space"); !strings.Contains(got, "sample internal title") {
+		t.Fatal(got)
+	}
+	if got := s.contextSnapshot(ctx, "lead-space", false, nil); strings.Contains(got, "sample internal title") {
+		t.Fatal("anonymous read exposed a private title")
+	}
+	if got, _ := s.contextSnapshotRev(ctx, "lead-space", false, false, false, false, "server", "lead-space", nil); !strings.Contains(got, "sample internal title") {
+		t.Fatal(got)
+	}
+	if got := snapshot(); strings.Contains(got, "review sample") || strings.Contains(got, "sample internal title") || !strings.Contains(got, "scope=space") || !strings.Contains(got, "open=1") {
+		t.Fatal(got)
+	}
 }

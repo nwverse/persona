@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { HEAP_MB, nodeOptions } from "./heap.mjs";
+import { HEAP_MB, cmdLine, nodeOptions } from "./heap.mjs";
 
 const launcher = fileURLToPath(new URL("./heap.mjs", import.meta.url));
 const probe = ["-e", "console.log(require('v8').getHeapStatistics().heap_size_limit / 1048576)"];
@@ -39,6 +41,52 @@ test("the command runs with the cap and its exit status passes through", () => {
   assert.equal(spawnSync(process.execPath, [launcher], { encoding: "utf8" }).status, 2);
 });
 
+// Arguments that cmd.exe or the C runtime would split, unquote or expand unless each is quoted and escaped (#32435).
+const awkward = ["a b", "", '"quoted"', 'a"b', 'a\\"b', "trail\\", "C:\\Program Files\\x\\", 'a"&b', '\\"&echo injected',
+  "a|b", "<in>", "^", "%PATH%", "!PATH!", "(x86)", ";,=", "*?", "--flag=a b", "\u4e2d\u6587 \u00fc"];
+
+test("arguments with spaces, quotes and metacharacters pass through unchanged", () => {
+  const echo = "process.stdout.write(JSON.stringify(process.argv.slice(1)))";
+  const r = spawnSync(process.execPath, [launcher, process.execPath, "-e", echo, "--", ...awkward], { encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(JSON.parse(r.stdout), awkward);
+  assert.doesNotMatch(r.stderr, /DEP0190/);
+  assert.equal(spawnSync(process.execPath, [launcher, "heap-test-no-such-command"], { encoding: "utf8" }).status, 127);
+});
+
+test("a batch file's command line quotes its path and escapes every metacharacter of the arguments twice", () => {
+  assert.equal(cmdLine("C:\\a=b %OS%\\x.cmd", ["a b", 'q"&']), '"C:\\a=b "^%"OS"^%"\\x.cmd" ^^^"a^^^ b^^^" ^^^"q\\^^^"^^^&^^^"');
+});
+
+// npm's cmd-shim: what node_modules/.bin/vite.cmd and tsc.cmd hold, pointing at echo.js instead.
+const shim = [
+  "@ECHO off", "GOTO start", ":find_dp0", "SET dp0=%~dp0", "EXIT /b", ":start", "SETLOCAL", "CALL :find_dp0", "",
+  'IF EXIST "%dp0%\\node.exe" (', '  SET "_prog=%dp0%\\node.exe"', ") ELSE (", '  SET "_prog=node"',
+  "  SET PATHEXT=%PATHEXT:;.JS;=;%", ")", "",
+  'endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%"  "%dp0%\\..\\..\\echo.js" %*', "",
+].join("\r\n");
+
+test("an npm .cmd shim on PATH runs with every argument unchanged", { skip: process.platform !== "win32" && "Windows only" }, () => {
+  // A project under a directory whose name has a space, parentheses, an = and a defined %variable%. (Not an & or a ^:
+  // npm's shim itself cannot run from there, its `SET dp0=%~dp0` is not quoted.)
+  const root = mkdtempSync(path.join(tmpdir(), "heap (x86) a=b %OS% "));
+  try {
+    const bin = path.join(root, "node_modules", ".bin");
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(path.join(root, "echo.js"), "process.stdout.write(JSON.stringify(process.argv.slice(2)));\nprocess.exitCode = 3;\n");
+    writeFileSync(path.join(bin, "echoargs.cmd"), shim);
+    const env = { ...process.env };
+    const key = Object.keys(env).find((k) => k.toUpperCase() === "PATH") ?? "PATH";
+    env[key] = `${bin};${env[key] ?? ""}`;
+    const r = spawnSync(process.execPath, [launcher, "echoargs", ...awkward], { env, encoding: "utf8" });
+    assert.equal(r.status, 3, r.stderr);
+    assert.deepEqual(JSON.parse(r.stdout), awkward);
+    assert.doesNotMatch(r.stderr, /DEP0190/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("typecheck and every tsc and vite step of the builds go through the launcher", () => {
   const scripts = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).scripts;
   // typecheck.mjs runs each project of the type check with the launcher's cap (typecheck.node-test.mjs)
@@ -48,7 +96,8 @@ test("typecheck and every tsc and vite step of the builds go through the launche
     for (const step of steps.filter((s) => /^(tsc|vite)\b/.test(s) || s.includes("heap.mjs"))) {
       assert.match(step, /^node scripts\/heap\.mjs (tsc|vite) /, `${name}: ${step}`);
     }
-    assert.equal(steps[0], "node scripts/typecheck.mjs", `${name} type-checks first`);
+    const typecheck = name === "build:development" ? `${scripts.typecheck} --src-only` : scripts.typecheck;
+    assert.equal(steps[0], typecheck, `${name} type-checks first`);
     assert.doesNotMatch(scripts[name], /NODE_OPTIONS|max-old-space-size/, `${name} sets no cap of its own`);
   }
 });

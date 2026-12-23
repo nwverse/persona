@@ -9,18 +9,19 @@
 // same way, from the next message, so "Recommended" is the provider the chat runs on now and the others keep their own
 // groups. Loaded with the panel, not with the composer.
 import { t } from "../i18n";
-import { quotaReset } from "./quota";
+import { modelQuotaReason } from "./quota";
 import { agentId, agentName, providerAgent } from "./agent-kind";
-import { assistantEngineId } from "./assistant-execution";
+import { assistantEngineId, isRuntimeLauncher } from "./assistant-execution";
 import { explicitLauncherModel } from "./compatibility";
 import { isExecutionProviderId } from "./execution-id";
-import { followedModel, type AssistantSetup } from "./assistant-models";
-import { ALL_EFFORTS, defaultModel, effortOfModel, modelName, typedModelOffered, type AgentModel, type LauncherDefault, type LauncherModels } from "./launcher-models";
+import { canonicalLauncher, followedModel, type AssistantSetup } from "./assistant-models";
+import { ALL_EFFORTS, defaultModel, effortOfModel, LAUNCHER_DEFAULT_MODEL_ID, modelName, typedModelOffered, type AgentModel, type LauncherDefault, type LauncherModels } from "./launcher-models";
+import { isLauncherNotLoggedIn, isUnavailableNotLoggedIn } from "./launcher-health";
 import { launcherSupervisionPolicy } from "./launcher-supervision";
 import { validModelId } from "./model-id";
-import { localizeModelDescription } from "./model-copy";
+import { modelRowDescription } from "./model-copy";
 import { cleanSetup, followDefaultRow, type PanelConfig, type PanelModel, type PanelProvider, type PanelState } from "./model-panel";
-import { providerTitle } from "./provider-names";
+import { providerTitle } from "./provider-titles";
 import { currentModelRow, defaultRunsName, modelLabel, type AssistantLaunchers, type ModelList } from "./session-models";
 import { startSpeedOptions, type SpeedOption } from "./session-speed";
 import type { ModelPick } from "./types";
@@ -28,11 +29,15 @@ import type { ModelPick } from "./types";
 /** A model of a launcher's list as the panel shows it: an ID typed before takes any of Claude Code's efforts (nobody
  *  knows which it has). */
 function panelModel(m: AgentModel, engine: string, starting: boolean): PanelModel {
-  const out: PanelModel = { id: m.id, name: modelName(m), efforts: m.efforts ?? (m.custom && engine === "claude" ? ALL_EFFORTS : []) };
-  if (m.description) out.description = localizeModelDescription(m.description);
+  const efforts = m.no_effort ? [] : m.effort_options !== undefined ? m.effort_options.map((o) => o.id) : m.efforts;
+  const out: PanelModel = { id: m.id, name: modelName(m), efforts: efforts ?? (m.custom && engine === "claude" ? ALL_EFFORTS : []) };
+  if (m.owned_by) out.owner = m.owned_by;
+  const description = modelRowDescription(m);
+  if (description) out.description = description;
   if (m.resolved) out.resolved = m.resolved;
   if (m.aliases?.length) out.aliases = m.aliases;
   if (m.default_effort) out.defaultEffort = m.default_effort;
+  if (m.context_window) out.context = m.context_window;
   if (starting && engine === "codex") out.speeds = startSpeedOptions(m);
   if (m.custom) out.custom = true;
   if (m.edge_tier) out.edgeTier = m.edge_tier;
@@ -83,9 +88,10 @@ export function assistantPanel(setup: AssistantSetup, info: AssistantLaunchers |
     const kind = agentId(providerAgent(l.agent_type || l.agent || "claude", l.name));
     const normalizedKind = assistantEngineId(kind);
     const e = listOf(l.name);
-    const isDefault = info?.def?.provider === l.name;
+    const isDefault = Boolean(def?.provider && canonicalLauncher(def.provider) === canonicalLauncher(l.name));
     const configuredModel = explicitLauncherModel(l.model);
-    const configured = (isDefault && explicitLauncherModel(info?.def?.model)) || configuredModel;
+    const configured = (isDefault && explicitLauncherModel(def?.model)) || configuredModel;
+    const followed = e.list?.locked ? undefined : followedModel(def, l.name);
     const { defaultRuns, rows } = followDefault(e.list, kind, l.name, configuredModel);
     const p: PanelProvider = { id: l.name, name: providerTitle(l), engine: kind, models: null, isDefault, defaultModel: defaultRuns || undefined };
     if (e.error) p.error = e.error;
@@ -96,16 +102,25 @@ export function assistantPanel(setup: AssistantSetup, info: AssistantLaunchers |
       if (e.list?.locked) models = models.filter((m) => m.id === defaultModel(e.list?.models ?? [])?.id);
       // no list to read (a direct API the computer can't ask, an older hub): the model it is configured with
       if (!models.length && configured && validModelId(configured)) models = [{ id: configured, name: modelLabel(configured), efforts: kind === "claude" ? ALL_EFFORTS : [] }];
+      // a runtime launcher with no model list and no configured model still offers its own default so it can be chosen (#31512)
+      if (!models.length && !configured && isRuntimeLauncher(l)) {
+        models = [followDefaultRow({ id: LAUNCHER_DEFAULT_MODEL_ID, name: t("ui-modelpanel.default_row"), efforts: [] }, defaultRuns, { own: !followed, setting: Boolean(followed) })];
+      }
       p.models = models.map((m) => {
-        const limits = e.list?.unavailable_models;
-        if (!limits || !Object.prototype.hasOwnProperty.call(limits, m.id)) return m;
-        const reset = limits[m.id];
-        return { ...m, unavailable: [t("ui-modelpanel.quota_exhausted"), reset && t("ui-modelpanel.quota_reset_estimate", { reset: quotaReset(reset) })].filter(Boolean).join(" · ") };
+        const unavailable = modelQuotaReason(e.list, m.resolved || m.id) ?? modelQuotaReason(e.list, m.id);
+        return unavailable ? { ...m, unavailable } : m;
       });
     }
     // the provider it runs on stays as it is, whatever its kind: it is what the panel says the chat runs
-    if (running && !o.switching && normalizedKind !== runs && l.name !== setup.provider) p.unavailable = t("chat-modelpanel.other_engine", { from: agentName(runs), to: agentName(kind) });
-    else if (o.supervision && !launcherSupervisionPolicy(l)) p.unavailable = t("chat-modelpanel.supervision_unavailable");
+    if (isLauncherNotLoggedIn(l)) {
+      p.notLoggedIn = true;
+      p.unavailable = t("lib-launcher-health.not_logged_in");
+    } else if (running && !o.switching && normalizedKind !== runs && l.name !== setup.provider) p.unavailable = t("chat-modelpanel.other_engine", { from: agentName(runs), to: agentName(kind) });
+    // A conversation that needs supervision (a direction leader, the supervisor) may only move to a launcher that
+    // attests the policy; the one it runs on is kept whatever the policy now says (a leader started on an older pick, or
+    // on an extension launcher), so its own models and effort stay pickable. Every other launcher without the policy
+    // stays off with the reason — switching to one would be refused by the hub.
+    else if (o.supervision && !launcherSupervisionPolicy(l) && l.name !== setup.provider) p.unavailable = t("chat-modelpanel.supervision_unavailable");
     else if (typed && typedModelOffered(kind, e.list)) p.typable = true;
     return p;
   });
@@ -120,16 +135,46 @@ export function assistantPanel(setup: AssistantSetup, info: AssistantLaunchers |
       ...(claude ? { loading: e.loading || (e.list === undefined && !e.error), error: e.error } : { unavailable: t("chat-modelpill.provider_gone") }),
     });
   }
-  // what can't run it, a Paseo provider among them: that provider is its engine, never "paseo" (#8142)
+  // what can't run it, a Paseo provider among them: that provider is its engine, never "paseo" (#8142); a direct API
+  // provider carries no runtime agent and stays "api" rather than falling back to Claude Code.
   for (const u of info?.unavailable ?? []) {
     if (providers.some((p) => p.id === u.name)) continue;
-    providers.push({ id: u.name, name: providerTitle(u), engine: agentId(providerAgent(u.agent || "claude", u.name)), models: null, unavailable: u.reason, ...(u.resets_at ? { unavailableUntil: u.resets_at } : {}), ...(u.kind === "api" ? { direct: true } : {}) });
+    const direct = u.kind === "api";
+    const notLoggedIn = isUnavailableNotLoggedIn(u);
+    const eng = direct ? "api" : agentId(providerAgent(u.agent || "claude", u.name));
+    let models: PanelModel[] | null = null;
+    let loading: boolean | undefined;
+    let error: string | undefined;
+    if (notLoggedIn && u.name === setup.provider) {
+      const e = listOf(u.name);
+      const rows = e.list
+        ? followDefault(e.list, eng, u.name).rows
+        : setup.model
+          ? [{ id: setup.model, name: modelLabel(setup.model), efforts: eng === "claude" ? ALL_EFFORTS : [] }]
+          : [];
+      models = e.list === undefined && !e.error && !setup.model ? null : rows;
+      loading = e.loading;
+      error = e.error;
+    }
+    providers.push({
+      id: u.name,
+      name: providerTitle(u),
+      engine: eng,
+      models,
+      ...(loading ? { loading } : {}),
+      ...(error ? { error } : {}),
+      unavailable: u.reason,
+      ...(notLoggedIn ? { notLoggedIn: true } : {}),
+      ...(u.resets_at ? { unavailableUntil: u.resets_at } : {}),
+      ...(direct ? { direct: true } : {}),
+    });
   }
 
   const own = providers.find((p) => p.id === setup.provider);
   const row = own?.models && !isExecutionProviderId(setup.provider) ? currentModelRow(listOf(setup.provider).list?.models ?? [], setup.model) : undefined;
   const launcherModel = explicitLauncherModel(launchers.find((l) => l.name === setup.provider)?.model);
-  const model = (setup.runtime || setup.channel ? setup.model : undefined) ?? row?.id ?? setup.model ?? (launcherModel && validModelId(launcherModel) ? launcherModel : undefined);
+  const fallbackDefault = own?.models?.find((m) => m.id === LAUNCHER_DEFAULT_MODEL_ID && m.providerDefault)?.id;
+  const model = (setup.runtime || setup.channel ? setup.model : undefined) ?? row?.id ?? setup.model ?? (launcherModel && validModelId(launcherModel) ? launcherModel : undefined) ?? fallbackDefault;
   if (o.speeds?.length && model && own?.models) own.models = own.models.map((m) => (m.id === model ? { ...m, speeds: o.speeds } : m));
   const startSpeeds = o.starting ? own?.models?.find((m) => m.id === model)?.speeds : undefined;
   const speed = o.starting ? startSpeeds && (startSpeeds.some(({ id }) => id === setup.speed) ? setup.speed : "standard") : setup.speed;

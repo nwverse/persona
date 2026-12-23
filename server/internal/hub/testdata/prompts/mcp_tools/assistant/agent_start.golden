@@ -1,6 +1,6 @@
 {
   "name": "agent_start",
-  "description": "Start a development Agent with a directory and first prompt. Check machines_list. Returns the session ID. A failed launcher check may move the Agent and its home-relative path. The receipt names the machine. Claude-family launchers and Paseo Auto Accept use bypassPermissions. TRAE CLI takes model and effort overrides. Omp takes no effort.\n\nSend to the existing Agent, or replace it using task_plan with continues. Separate work needs distinct_from (todo_id and reason).\n\nPick `runtime`/`channel` (or legacy `launcher`) with optional `model`, `effort`, `speed`, `capability`, or `tier` shortcut; Persona resolves against that computer's catalog and refuses mismatches with alternatives.\n\nFor parallel work, worktree.branch uses the machine engine to create a visible checkout. Never ask the Agent to run git worktree add. Existing branches are checked out, new ones start at the workspace HEAD, and a branch checked out elsewhere is refused.\n\nClaude Code only: `secret_env` maps variable names to secret references (e.g. `op://vault/item/field`), never values. The owner approves before launch; values reach only this Agent on a connected computer. The receipt lists the grant status. Tell the Agent the names, never ask it to print values.\n\nGive `ultracode: true` for a large task: one that spans many files or needs checking from several angles (design, tests, review). Claude Code then runs every substantial step as a multi-agent workflow: slower and costlier: off for small work. Do not write the word \"ultracode\" into the prompt instead. Claude Code 2.1.284+ on a current node only; otherwise it starts without it and the answer says so. Once Claude Code confirms it, agents_list shows `ultracode=on`. In a conversation an organization policy keeps read-only, the call is refused with its reason: do not retry.\n\n`wait_seconds` observes up to 50 seconds after dispatch, appending `Inline observation` JSON: `completed`(this input's `reply`), `question`(pending `interaction_id`), `timeout`/`cancelled`/`unavailable`/`interrupted`/`failed`, with known input/session ids. Observation never answers questions, accepts tasks, resends or cancels work; normal supervision/`task_review` applies. Older nodes may time out rather than return an unrelated reply.",
+  "description": "Start a dev Agent with cwd and prompt; returns session ID and machine. Launcher failure may relocate Agent and ~/ path. Caller ceiling and runtime limit permissions. Presets only pick launcher/model/effort/speed, never raise permissions.\n\nReuse the Agent or replace via task_plan `continues`. Separate work needs distinct_from. Link supervised work by todo_id or one accessible todo_… in the prompt.\n\nPick `runtime`/`channel` with optional model, effort, speed, capability or `tier` shortcut; Persona resolves against that computer's catalog and refuses mismatches with alternatives.\n\nParallel work uses worktree.branch from workspace HEAD or a free branch. Never run git worktree add. Busy branches fail.\n\nClaude Code: secret_env maps names to owner-approved references (op://vault/item/field), never values. Only this Agent gets them. Check receipt and never print them. Values under 16 bytes fail.\n\nFor large tasks set ultracode: true (costlier multi-agent work), never in the prompt. Requires Claude Code 2.1.284+ and node support. Check receipt or agents_list for fallback. Respect org readonly. Do not retry refusals.\n\nwait_seconds observes ≤50s after dispatch; inline observation JSON has known input/session IDs and completed (this input's reply), question (pending interaction_id), timeout/cancelled/unavailable/interrupted/failed. Never answers questions, accepts tasks, resends, or cancels. Normal task_review supervision applies. Older nodes time out (no unrelated reply).",
   "input_schema": {
     "type": "object",
     "required": [
@@ -8,6 +8,35 @@
       "prompt"
     ],
     "properties": {
+      "read_scopes": {
+        "type": "object",
+        "description": "New worker MCP reads only. Use connector:id, ext:id or group:id. No DMs or local scripts.",
+        "properties": {
+          "sources": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "tools": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "chat_scope": {
+            "type": "object",
+            "properties": {
+              "allowed_chats": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      },
       "distinct_from": {
         "type": "array",
         "items": {
@@ -34,18 +63,29 @@
       },
       "pool": {
         "type": "string",
-        "description": "pool id or alias; it picks the computer, and a named machine must be in it"
+        "description": "id or alias; picks the computer; a named machine must be in it"
       },
       "machine": {
         "type": "string",
-        "description": "required unless pool is given"
+        "description": "required without pool"
       },
       "cwd": {
         "type": "string",
-        "description": "absolute path or ~/…; with worktree, a directory of the repository to branch from"
+        "description": "abs path or ~/…; with worktree, a directory of the repo to branch from"
       },
       "prompt": {
         "type": "string"
+      },
+      "todo_id": {
+        "type": "string",
+        "description": "existing supervised todo"
+      },
+      "agent_notes": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        },
+        "description": "Rule slugs to include in full"
       },
       "skip_project_memory": {
         "type": "boolean",
@@ -61,11 +101,10 @@
       },
       "runtime": {
         "type": "string",
-        "description": "runtime (claude, codex, agy, etc.)"
+        "description": "claude, codex, agy, etc."
       },
       "channel": {
-        "type": "string",
-        "description": "channel on that computer"
+        "type": "string"
       },
       "capability": {
         "type": "string",
@@ -74,24 +113,21 @@
           "plan",
           "workspace",
           "full"
-        ],
-        "description": "capability level"
+        ]
       },
       "launcher": {
         "type": "string",
-        "description": "legacy launcher alias; omit for default"
+        "description": "legacy alias"
       },
       "secret_env": {
         "type": "object",
         "maxProperties": 8,
         "additionalProperties": {
           "type": "string"
-        },
-        "description": "NAME → secret-provider reference (op://vault/item/field), never a value; card approval first"
+        }
       },
       "ultracode": {
-        "type": "boolean",
-        "description": "multi-agent workflows; default false"
+        "type": "boolean"
       },
       "agy_mode": {
         "type": "string",
@@ -104,20 +140,20 @@
       },
       "worktree": {
         "type": "object",
-        "description": "engine-made worktree of cwd's repository",
+        "description": "engine-made worktree of cwd's repo",
         "required": [
           "branch"
         ],
         "properties": {
           "branch": {
             "type": "string",
-            "description": "the branch to check out (made from the workspace's HEAD when it does not exist)"
+            "description": "branch to check out"
           }
         }
       },
       "tier": {
         "type": "string",
-        "description": "optional preset shortcut; explicit launcher/model/effort/speed override"
+        "description": "preset shortcut; explicit launcher/model/effort/speed override"
       },
       "host": {
         "type": "string",
@@ -133,8 +169,7 @@
         "description": "standard default; Codex fast/ultrafast, Claude fast"
       },
       "effort": {
-        "type": "string",
-        "description": "explicit effort; omit for default"
+        "type": "string"
       },
       "model_aliases": {
         "type": "object",
@@ -145,7 +180,7 @@
       },
       "model": {
         "type": "string",
-        "description": "explicit model id/alias; omit for default"
+        "description": "id or alias"
       }
     }
   }

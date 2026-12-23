@@ -9,11 +9,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/hub/files/archivehttp/archivetest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -24,11 +26,14 @@ type archiveNode struct {
 	listResp     *proto.ArchiveListResponse
 	listErr      error
 	entryData    []byte
+	sizeUnknown  bool
+	prematureAt  int64
 	entryMime    string
 	entryName    string
 	entryErr     error
 	failAtOffset int64
 	chunkLimit   int
+	onEntry      func(proto.ArchiveEntryRequest)
 	listReqs     []proto.ArchiveListRequest
 	entryReqs    []proto.ArchiveEntryRequest
 	m            *Machine
@@ -72,6 +77,12 @@ func (a *archiveNode) handle(_ context.Context, method string, params json.RawMe
 			return nil, err
 		}
 		a.entryReqs = append(a.entryReqs, req)
+		hook := a.onEntry
+		if hook != nil {
+			a.mu.Unlock()
+			hook(req)
+			a.mu.Lock()
+		}
 		if a.entryErr != nil {
 			return nil, a.entryErr
 		}
@@ -79,11 +90,11 @@ func (a *archiveNode) handle(_ context.Context, method string, params json.RawMe
 			return nil, &rpc.Error{Code: proto.CodeArchiveTooLarge, Message: "limit exceeded"}
 		}
 		step := req.Length
-		if a.chunkLimit > 0 && (step == 0 || step > a.chunkLimit) {
+		if a.chunkLimit > 0 && step > a.chunkLimit {
 			step = a.chunkLimit
 		}
 		end := min(int64(len(a.entryData)), req.Offset+int64(step))
-		eof := end >= int64(len(a.entryData))
+		eof := end >= int64(len(a.entryData)) || (a.prematureAt > 0 && req.Offset >= a.prematureAt)
 		var streamID proto.ArchiveStreamID
 		if !eof {
 			streamID = "st-1"
@@ -101,7 +112,7 @@ func (a *archiveNode) handle(_ context.Context, method string, params json.RawMe
 			Entry:     req.Entry,
 			Name:      name,
 			Size:      int64(len(a.entryData)),
-			SizeKnown: true,
+			SizeKnown: !a.sizeUnknown,
 			Mime:      mimeType,
 			Modified:  time.Unix(1700000000, 0).UTC(),
 			Revision:  "rev-1",
@@ -306,5 +317,68 @@ func TestArchiveEntryStreamingAndHeaders(t *testing.T) {
 	}()
 	if panicked != http.ErrAbortHandler {
 		t.Fatalf("mid-stream error panic = %v, want http.ErrAbortHandler", panicked)
+	}
+}
+
+func archiveResponseHandler(t *testing.T, payload []byte, limit int, hook func(proto.ArchiveEntryRequest)) (http.Handler, func() []proto.ArchiveEntryRequest) {
+	node := &archiveNode{entryData: payload, chunkLimit: limit, entryMime: "text/plain", onEntry: hook}
+	h, mux := archiveTestHub(t, node)
+	return h.outerLayers(jsonRouteErrors(mux)), func() []proto.ArchiveEntryRequest {
+		node.mu.Lock()
+		defer node.mu.Unlock()
+		return slices.Clone(node.entryReqs)
+	}
+}
+
+func TestArchiveEntryFlushesChunksThroughOuterLayers(t *testing.T) {
+	archivetest.Flush(t, archiveResponseHandler)
+}
+func TestArchiveEntryRanges(t *testing.T) {
+	archivetest.Ranges(t, archiveResponseHandler, strconv.Quote(archiveEntryETag("rev-1", "data")))
+}
+func TestArchiveEntryRangeChunkBoundary(t *testing.T) {
+	archivetest.ChunkBoundary(t, archiveResponseHandler)
+}
+
+func TestArchiveEntryUnknownSize(t *testing.T) {
+	for _, method := range []string{"GET", "HEAD"} {
+		node := &archiveNode{sizeUnknown: true, entryData: []byte("abcdef"), chunkLimit: 2}
+		_, mux := archiveTestHub(t, node)
+		req := httptest.NewRequest(method, archivetest.EntryURL, nil)
+		req.Header.Set("Range", "bytes=2-3")
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		want := "abcdef"
+		if method == "HEAD" {
+			want = ""
+		}
+		if rec.Code != 200 || rec.Body.String() != want || rec.Header().Get("Content-Length") != "" || rec.Header().Get("Accept-Ranges") != "" || node.entryReqs[0].Length != 0 || (method == "GET" && node.entryReqs[1].StreamID == "") {
+			t.Fatalf("%s: %d %v %q %+v", method, rec.Code, rec.Header(), rec.Body.String(), node.entryReqs)
+		}
+	}
+}
+
+func TestArchiveEntryShortStream(t *testing.T) {
+	for _, span := range []string{"", "bytes=1-8"} {
+		for _, fail := range []bool{true, false} {
+			node := &archiveNode{entryData: []byte("0123456789"), chunkLimit: 2}
+			if fail {
+				node.failAtOffset = 3
+			} else {
+				node.prematureAt = 3
+			}
+			_, mux := archiveTestHub(t, node)
+			req := httptest.NewRequest("GET", archivetest.EntryURL, nil)
+			req.Header.Set("Range", span)
+			rec := httptest.NewRecorder()
+			func() {
+				defer func() {
+					if v := recover(); v != http.ErrAbortHandler || (span != "" && rec.Code != 206) {
+						t.Fatalf("range %q fail %t: status %d panic %v", span, fail, rec.Code, v)
+					}
+				}()
+				mux.ServeHTTP(rec, req)
+			}()
+		}
 	}
 }

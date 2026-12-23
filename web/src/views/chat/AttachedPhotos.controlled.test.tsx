@@ -10,7 +10,7 @@ const mocks = vi.hoisted(() => ({
   fileThumbURL: vi.fn(),
   fileDownloadURL: vi.fn(),
 }));
-vi.mock("../../lib/store", () => ({ getSession: mocks.getSession }));
+vi.mock("../../lib/store", () => ({ getSession: mocks.getSession, subscribe: () => () => {}, getState: () => ({ conn: "online", machines: [] }) }));
 vi.mock("../../lib/api", () => ({ fileThumbURL: mocks.fileThumbURL, fileDownloadURL: mocks.fileDownloadURL, onCredentialChange: vi.fn() }));
 vi.mock("../../ui/icons", () => ({ Icon: ({ name }: { name: string }) => <span data-icon={name} /> }));
 vi.mock("./ImageViewer", () => ({
@@ -39,6 +39,12 @@ const mount = async (props: Partial<AttachedPhotosProps> = {}) => {
 };
 const images = () => [...host.querySelectorAll<HTMLImageElement>("img")].map((img) => img.getAttribute("src"));
 const controlled = () => ({ resolveThumbURL, resolveDownloadURL });
+const gridStyle = () => host.querySelector<HTMLElement>("[data-photo-grid]")!.style;
+function loadImage(width: number, height: number) {
+  const img = host.querySelector("img")!;
+  Object.defineProperties(img, { naturalWidth: { value: width }, naturalHeight: { value: height } });
+  act(() => img.dispatchEvent(new Event("load")));
+}
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -52,16 +58,41 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root.unmount());
   host.remove();
+  vi.restoreAllMocks();
 });
 
 describe("AttachedPhotos with controlled resources", () => {
   it("renders thumbnails without reading the session or default URL builders", async () => {
     await mount(controlled());
-    expect(images()).toEqual(paths.map((path) => `thumb:${path}:256`));
+    expect(images()).toEqual(paths.map((path) => `thumb:${path}:512`));
     expect(resolveThumbURL).toHaveBeenCalledTimes(2);
+    expect(host.querySelectorAll("img.object-cover")).toHaveLength(2);
     expect(mocks.getSession).not.toHaveBeenCalled();
     expect(mocks.fileThumbURL).not.toHaveBeenCalled();
     expect(mocks.fileDownloadURL).not.toHaveBeenCalled();
+  });
+
+  it("sizes a single photo from its loaded dimensions and forgets the measurement when its source changes", async () => {
+    await mount({ paths: [paths[0]], ...controlled() });
+    expect(gridStyle().width).toBe("200px");
+    loadImage(900, 300);
+    expect(gridStyle().width).toBe("320px");
+    expect(gridStyle().aspectRatio).toBe("320 / 107");
+    expect(host.querySelector("img.object-contain")).not.toBeNull();
+
+    await mount({ paths: [paths[1]], ...controlled() });
+    expect(gridStyle().width).toBe("200px");
+    loadImage(0, 0);
+    expect(gridStyle().aspectRatio).toBe("200 / 200");
+  });
+
+  it("sizes a cached image when it mounts without waiting for a load event", async () => {
+    vi.spyOn(HTMLImageElement.prototype, "complete", "get").mockReturnValue(true);
+    vi.spyOn(HTMLImageElement.prototype, "naturalWidth", "get").mockReturnValue(512);
+    vi.spyOn(HTMLImageElement.prototype, "naturalHeight", "get").mockReturnValue(205);
+    await mount({ paths: [paths[0]], ...controlled() });
+    expect(gridStyle().width).toBe("300px");
+    expect(gridStyle().aspectRatio).toBe("300 / 120");
   });
 
   it("falls back from thumbnail to original, then to the image placeholder", async () => {
@@ -71,11 +102,21 @@ describe("AttachedPhotos with controlled resources", () => {
     expect(images()).toEqual([`download:${paths[0]}:inline`]);
     expect(resolveDownloadURL).toHaveBeenCalledWith(paths[0], { inline: true });
     fail();
+    await act(async () => {});
     expect(images()).toEqual([]);
     expect(host.querySelector('[data-icon="image"]')).not.toBeNull();
+    expect(gridStyle().width).toBe("200px");
     expect(mocks.getSession).not.toHaveBeenCalled();
     expect(mocks.fileThumbURL).not.toHaveBeenCalled();
     expect(mocks.fileDownloadURL).not.toHaveBeenCalled();
+  });
+
+  it("sizes a single photo from its original when the thumbnail did not come", async () => {
+    await mount({ paths: [paths[0]], ...controlled() });
+    act(() => host.querySelector("img")!.dispatchEvent(new Event("error")));
+    expect(images()).toEqual([`download:${paths[0]}:inline`]);
+    loadImage(900, 300);
+    expect(gridStyle().width).toBe("320px");
   });
 
   it("opens the lazy ImageViewer at the selected photo with controlled originals", async () => {
@@ -103,9 +144,9 @@ describe("AttachedPhotos with controlled resources", () => {
   it("uses an explicit cwd with the default URL builders without reading the session", async () => {
     mocks.fileThumbURL.mockImplementation((_mid, path, cwd, size) => `default-thumb:${path}:${cwd}:${size}`);
     await mount({ paths: [paths[0]], cwd: "/panel/cwd" });
-    expect(images()).toEqual([`default-thumb:${paths[0]}:/panel/cwd:256`]);
+    expect(images()).toEqual([`default-thumb:${paths[0]}:/panel/cwd:512`]);
     expect(mocks.getSession).not.toHaveBeenCalled();
-    expect(mocks.fileThumbURL).toHaveBeenCalledWith("example-machine", paths[0], "/panel/cwd", 256);
+    expect(mocks.fileThumbURL).toHaveBeenCalledWith("example-machine", paths[0], "/panel/cwd", 512);
   });
 });
 
@@ -114,8 +155,8 @@ describe("AttachedPhotos default compatibility", () => {
     mocks.getSession.mockReturnValue({ cwd: "/session/cwd" });
     mocks.fileThumbURL.mockImplementation((_mid, path, cwd, size) => `default-thumb:${path}:${cwd}:${size}`);
     await mount({ paths: [paths[0]] });
-    expect(images()).toEqual([`default-thumb:${paths[0]}:/session/cwd:256`]);
+    expect(images()).toEqual([`default-thumb:${paths[0]}:/session/cwd:512`]);
     expect(mocks.getSession).toHaveBeenCalledWith("example-machine", "example-session");
-    expect(mocks.fileThumbURL).toHaveBeenCalledWith("example-machine", paths[0], "/session/cwd", 256);
+    expect(mocks.fileThumbURL).toHaveBeenCalledWith("example-machine", paths[0], "/session/cwd", 512);
   });
 });

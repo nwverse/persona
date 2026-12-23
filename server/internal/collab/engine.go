@@ -2,6 +2,7 @@ package collab
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -16,11 +17,8 @@ import (
 // EngineOption configures an Engine instance.
 type EngineOption func(*Engine)
 
-// EventListener receives structured CollabEvents emitted during group, run, and org transitions.
-type EventListener func(collabwire.CollabEvent)
-
-// MessagingChangedSink receives contributes.messaging change notifications for the "collab" source.
-type MessagingChangedSink func(wire.MessagingChanged)
+// EventListener and MessagingChangedSink are aliases of the collabport contract
+// types in port.go, so *Engine satisfies collabport.Engine across the boundary.
 
 // WithClock overrides the wall clock used for timestamps, TurnPermit expiry, and timeout guardrails.
 func WithClock(clock func() time.Time) EngineOption {
@@ -441,6 +439,18 @@ func (e *Engine) AddMember(ctx context.Context, req collabwire.AddMemberRequest)
 	return e.addMemberLocked(ctx, req)
 }
 
+// JoinMember is the public invite operation. Only the internal membership manager can update a seat.
+// Reusing an ID must not redirect an approved request or a draft that is already on screen.
+func (e *Engine) JoinMember(ctx context.Context, req collabwire.AddMemberRequest) (collabwire.GroupMember, error) {
+	defer e.lock()()
+	if _, exists, err := e.store.GetMember(ctx, req.GroupID, req.ParticipantID); err != nil {
+		return collabwire.GroupMember{}, err
+	} else if exists {
+		return collabwire.GroupMember{}, ErrDuplicateEntity
+	}
+	return e.addMemberLocked(ctx, req)
+}
+
 func (e *Engine) addMemberLocked(ctx context.Context, req collabwire.AddMemberRequest) (collabwire.GroupMember, error) {
 	if err := collabwire.CheckMemberFields(req); err != nil {
 		return collabwire.GroupMember{}, fmt.Errorf("%w: %v", ErrInvalidInput, err)
@@ -552,7 +562,35 @@ func (e *Engine) GetRun(ctx context.Context, runID collabwire.GroupRunID) (colla
 //     relay_draft entries.
 func (e *Engine) PostMessage(ctx context.Context, req collabwire.PostMessageRequest) (collabwire.PostMessageResult, error) {
 	defer e.lock()()
+	return e.commitPostLocked(ctx, req, true)
+}
 
+// The owner message and its permit must survive or roll back together. Otherwise a retry could
+// find the client ID of a saved message whose turn was never issued.
+func (e *Engine) commitPostLocked(ctx context.Context, req collabwire.PostMessageRequest, parse bool) (out collabwire.PostMessageResult, err error) {
+	err = e.commitTurnChange(func() error {
+		var writeErr error
+		out, writeErr = e.postMessageLocked(ctx, req, parse)
+		return writeErr
+	})
+	if err != nil {
+		return collabwire.PostMessageResult{}, err
+	}
+	return out, nil
+}
+
+// Publish no claim, delivery or follow-up event until the matching snapshot is durable.
+func (e *Engine) commitTurnChange(change func() error) error {
+	events, messaging := len(e.pendingEvents), len(e.pendingMessaging)
+	if err := e.atomically(change); err != nil {
+		e.pendingEvents = e.pendingEvents[:events]
+		e.pendingMessaging = e.pendingMessaging[:messaging]
+		return err
+	}
+	return nil
+}
+
+func (e *Engine) postMessageLocked(ctx context.Context, req collabwire.PostMessageRequest, parseTextMentions bool) (collabwire.PostMessageResult, error) {
 	g, ok, err := e.store.GetGroup(ctx, req.GroupID)
 	if err != nil {
 		return collabwire.PostMessageResult{}, err
@@ -572,7 +610,11 @@ func (e *Engine) PostMessage(ctx context.Context, req collabwire.PostMessageRequ
 	if err != nil {
 		return collabwire.PostMessageResult{}, err
 	}
-	mentions := resolveMentions(req.Text, req.Mentions, members)
+	mentionText := ""
+	if parseTextMentions {
+		mentionText = req.Text
+	}
+	mentions := resolveMentions(mentionText, req.Mentions, members)
 
 	now := e.now()
 	msg := collabwire.GroupMessage{
@@ -596,6 +638,9 @@ func (e *Engine) PostMessage(ctx context.Context, req collabwire.PostMessageRequ
 		return collabwire.PostMessageResult{}, err
 	}
 	if dedupeHit {
+		if stored.SenderID != req.SenderID || stored.TurnID != "" {
+			return collabwire.PostMessageResult{}, ErrDuplicateEntity
+		}
 		var activeRun *collabwire.GroupRun
 		if g.ActiveRunID != "" {
 			if r, found, err := e.store.GetRun(ctx, g.ActiveRunID); err == nil && found {
@@ -820,7 +865,22 @@ func (e *Engine) reconcileLinearMentionLocked(
 //   - Linear handoffs enforce max_auto_handoffs, max_ping_pong_per_pair, and max_wall_clock_ms guardrails.
 func (e *Engine) SubmitTurn(ctx context.Context, req collabwire.SubmitTurnRequest) (collabwire.SubmitTurnResult, error) {
 	defer e.lock()()
+	var result collabwire.SubmitTurnResult
+	var submitErr error
+	err := e.commitTurnChange(func() error {
+		result, submitErr = e.submitTurnLocked(ctx, req)
+		if errors.Is(submitErr, ErrGuardrailTripped) {
+			return nil // the timeout transition itself must be durable
+		}
+		return submitErr
+	})
+	if err != nil {
+		return collabwire.SubmitTurnResult{}, err
+	}
+	return result, submitErr
+}
 
+func (e *Engine) submitTurnLocked(ctx context.Context, req collabwire.SubmitTurnRequest) (collabwire.SubmitTurnResult, error) {
 	p := req.Permit
 	if p.GroupID == "" || p.RunID == "" || p.TurnID == "" || p.SpeakerID == "" {
 		return collabwire.SubmitTurnResult{}, fmt.Errorf("%w: incomplete turn permit", ErrInvalidInput)
@@ -992,9 +1052,12 @@ func (e *Engine) SubmitTurn(ctx context.Context, req collabwire.SubmitTurnReques
 		ClientID:     req.ClientID,
 		CreatedAt:    now,
 	}
-	storedMsg, _, err := e.store.AppendMessage(ctx, msg)
+	storedMsg, duplicate, err := e.store.AppendMessage(ctx, msg)
 	if err != nil {
 		return collabwire.SubmitTurnResult{}, err
+	}
+	if duplicate && (storedMsg.SenderID != p.SpeakerID || storedMsg.RunID != p.RunID || storedMsg.TurnID != p.TurnID) {
+		return collabwire.SubmitTurnResult{}, ErrDuplicateEntity
 	}
 	e.emit(collabwire.CollabEvent{
 		Kind:      collabwire.CollabEventKindMessageAppended,
@@ -1188,7 +1251,9 @@ func (e *Engine) stopRunWithReasonLocked(ctx context.Context, g *collabwire.Grou
 		Text:       fmt.Sprintf("Run halted by guardrail: %s", reason),
 		CreatedAt:  now,
 	}
-	_, _, _ = e.store.AppendMessage(ctx, sysMsg)
+	if _, _, err := e.store.AppendMessage(ctx, sysMsg); err != nil {
+		return err
+	}
 	e.emit(collabwire.CollabEvent{
 		Kind:    collabwire.CollabEventKindRunStopped,
 		GroupID: g.ID,
@@ -1204,6 +1269,19 @@ func (e *Engine) stopRunWithReasonLocked(ctx context.Context, g *collabwire.Grou
 // statements when AutoConfirm is true).
 func (e *Engine) StartRoundtable(ctx context.Context, req collabwire.StartRoundtableRequest) (collabwire.GroupRun, error) {
 	defer e.lock()()
+	var run collabwire.GroupRun
+	err := e.commitTurnChange(func() error {
+		var err error
+		run, err = e.startRoundtableLocked(ctx, req)
+		return err
+	})
+	if err != nil {
+		return collabwire.GroupRun{}, err
+	}
+	return run, nil
+}
+
+func (e *Engine) startRoundtableLocked(ctx context.Context, req collabwire.StartRoundtableRequest) (collabwire.GroupRun, error) {
 
 	g, ok, err := e.store.GetGroup(ctx, req.GroupID)
 	if err != nil {
@@ -1292,6 +1370,22 @@ func (e *Engine) StartRoundtable(ctx context.Context, req collabwire.StartRoundt
 // first single-turn TurnPermit.
 func (e *Engine) ConfirmRoundtableAgenda(ctx context.Context, groupID collabwire.GroupID, runID collabwire.GroupRunID, actorID collabwire.ParticipantID, agenda []string) (collabwire.GroupRun, error) {
 	defer e.lock()()
+	var run collabwire.GroupRun
+	var confirmErr error
+	err := e.commitTurnChange(func() error {
+		run, confirmErr = e.confirmRoundtableAgendaLocked(ctx, groupID, runID, actorID, agenda)
+		if errors.Is(confirmErr, ErrGuardrailTripped) {
+			return nil // the timeout transition itself must be durable
+		}
+		return confirmErr
+	})
+	if err != nil {
+		return collabwire.GroupRun{}, err
+	}
+	return run, confirmErr
+}
+
+func (e *Engine) confirmRoundtableAgendaLocked(ctx context.Context, groupID collabwire.GroupID, runID collabwire.GroupRunID, actorID collabwire.ParticipantID, agenda []string) (collabwire.GroupRun, error) {
 
 	g, ok, err := e.store.GetGroup(ctx, groupID)
 	if err != nil {
@@ -1451,6 +1545,10 @@ func (e *Engine) advanceRoundtableAfterStatementLocked(ctx context.Context, g *c
 //     recommendation (closed) from waiting_decision (owner-reserved decision boundary).
 func (e *Engine) ChairEvaluate(ctx context.Context, req collabwire.ChairDecisionRequest) (collabwire.GroupRun, error) {
 	defer e.lock()()
+	return e.chairEvaluateLocked(ctx, req, "")
+}
+
+func (e *Engine) chairEvaluateLocked(ctx context.Context, req collabwire.ChairDecisionRequest, turnID collabwire.GroupTurnID) (collabwire.GroupRun, error) {
 
 	g, ok, err := e.store.GetGroup(ctx, req.GroupID)
 	if err != nil {
@@ -1474,6 +1572,9 @@ func (e *Engine) ChairEvaluate(ctx context.Context, req collabwire.ChairDecision
 	}
 	if run.Status != collabwire.GroupRunStatusRunning || run.StopReason != "" || g.ActiveRunID != run.ID {
 		return collabwire.GroupRun{}, fmt.Errorf("%w: run %s is %s (active_run=%s)", ErrInvalidTransition, run.ID, run.Status, g.ActiveRunID)
+	}
+	if run.ActiveTurn != nil && (run.ActiveTurn.TurnID != turnID || run.ActiveTurn.SpeakerID != req.ChairID) {
+		return collabwire.GroupRun{}, ErrStaleTurnPermit
 	}
 	if run.RoundtablePhase != collabwire.RoundtablePhaseFeedbackWindow &&
 		!(run.RoundtablePhase == collabwire.RoundtablePhaseStatements && run.ActiveTurn == nil) {
@@ -1539,6 +1640,7 @@ func (e *Engine) ChairEvaluate(ctx context.Context, req collabwire.ChairDecision
 			ID:         collabwire.GroupMessageID(e.nextID("msg")),
 			GroupID:    g.ID,
 			RunID:      run.ID,
+			TurnID:     turnID,
 			Round:      run.CurrentRound,
 			Epoch:      run.Epoch,
 			Revision:   1,
@@ -1716,6 +1818,35 @@ func (e *Engine) EndRun(ctx context.Context, groupID collabwire.GroupID, runID c
 	return e.takeoverLocked(ctx, groupID, runID, actorID, "Owner ended the run", reason, collabwire.GroupRunStatusStopped)
 }
 
+// InterruptDeliveries retires uncertain deliveries before accepting work after a restart or re-enable.
+// A pending confirmation is never a durable grant. Replaying an issued turn could send twice.
+// Leave manual feedback, drafts and unrelated waiting decisions alone.
+func (e *Engine) InterruptDeliveries(ctx context.Context) error {
+	defer e.lock()()
+	groups, err := e.store.ListGroups(ctx)
+	if err != nil {
+		return err
+	}
+	for _, group := range groups {
+		if group.ActiveRunID == "" {
+			continue
+		}
+		run, found, err := e.store.GetRun(ctx, group.ActiveRunID)
+		if err != nil {
+			return err
+		}
+		if !found || run.GroupID != group.ID || run.Status != collabwire.GroupRunStatusRunning || run.ActiveTurn == nil {
+			continue
+		}
+		if err := e.commitTurnChange(func() error {
+			return e.stopRunWithReasonLocked(ctx, &group, &run, collabwire.RunStopReasonDispatchInterrupted, e.now())
+		}); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // AbandonTurn stops the run whose active turn is permit, with reason, when its member could not answer (it failed,
 // or ran out of time or budget). A permit that is no longer the active one changes nothing.
 func (e *Engine) AbandonTurn(ctx context.Context, permit collabwire.TurnPermit, reason collabwire.RunStopReason) (bool, error) {
@@ -1731,7 +1862,10 @@ func (e *Engine) AbandonTurn(ctx context.Context, permit collabwire.TurnPermit, 
 	if run.GroupID != g.ID || run.Status != collabwire.GroupRunStatusRunning || run.ActiveTurn == nil || !collabwire.PermitMatches(*run.ActiveTurn, permit) {
 		return false, nil
 	}
-	return true, e.stopRunWithReasonLocked(ctx, &g, &run, reason, e.now())
+	err = e.commitTurnChange(func() error {
+		return e.stopRunWithReasonLocked(ctx, &g, &run, reason, e.now())
+	})
+	return err == nil, err
 }
 
 func (e *Engine) takeoverLocked(ctx context.Context, groupID collabwire.GroupID, runID collabwire.GroupRunID, actorID collabwire.ParticipantID, what, reason string, status collabwire.GroupRunStatus) (collabwire.Group, *collabwire.GroupRun, error) {
@@ -1977,6 +2111,79 @@ func (e *Engine) AddAnnotation(ctx context.Context, req collabwire.AddAnnotation
 		At:        now,
 	})
 	return m, nil
+}
+
+// RequestAuthorRevision sends message req.MessageID back to the member who wrote it (#18605, "annotate and send
+// back"). Only the group's owner asks, only for a message an answering Agent wrote, and only when no run is in flight:
+// it is the owner's explicit @ of the author, posted as a reply to the message, so the author's turn gets the message
+// at its current revision and the annotations on that revision (older revisions' do not carry over) as its referenced
+// context. It wakes the author and nobody else.
+func (e *Engine) RequestAuthorRevision(ctx context.Context, req collabwire.AuthorRevisionRequest) (collabwire.PostMessageResult, error) {
+	defer e.lock()()
+	author, m, err := e.revisionAuthorLocked(ctx, req)
+	if err != nil {
+		return collabwire.PostMessageResult{}, err
+	}
+	if strings.TrimSpace(req.Text) == "" {
+		return collabwire.PostMessageResult{}, fmt.Errorf("%w: a revision request needs text", ErrInvalidInput)
+	}
+	return e.commitPostLocked(ctx, collabwire.PostMessageRequest{
+		GroupID:      req.GroupID,
+		SenderID:     req.ActorID,
+		Text:         req.Text,
+		Mentions:     []collabwire.ParticipantID{author.ParticipantID},
+		ReplyTo:      m.ID,
+		EvidenceRefs: []string{fmt.Sprintf("%s@%d", m.ID, max(1, m.Revision))},
+		ClientID:     req.ClientID,
+	}, false)
+}
+
+// RevisionAuthor is the member a revision request for req.MessageID would go to, with the checks RequestAuthorRevision
+// makes: the owner asks, an answering Agent wrote the message, and no run is in flight.
+func (e *Engine) RevisionAuthor(ctx context.Context, req collabwire.AuthorRevisionRequest) (collabwire.GroupMember, error) {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	author, _, err := e.revisionAuthorLocked(ctx, req)
+	return author, err
+}
+
+func (e *Engine) revisionAuthorLocked(ctx context.Context, req collabwire.AuthorRevisionRequest) (collabwire.GroupMember, collabwire.GroupMessage, error) {
+	g, ok, err := e.store.GetGroup(ctx, req.GroupID)
+	if err != nil {
+		return collabwire.GroupMember{}, collabwire.GroupMessage{}, err
+	}
+	if !ok {
+		return collabwire.GroupMember{}, collabwire.GroupMessage{}, fmt.Errorf("%w: group %s", ErrNotFound, req.GroupID)
+	}
+	actor, isMember, err := e.store.GetMember(ctx, req.GroupID, req.ActorID)
+	if err != nil {
+		return collabwire.GroupMember{}, collabwire.GroupMessage{}, err
+	}
+	if !isMember || actor.Role != collabwire.GroupMemberRoleOwner {
+		return collabwire.GroupMember{}, collabwire.GroupMessage{}, ErrUnauthorizedSpeaker
+	}
+	m, ok, err := e.store.GetMessage(ctx, req.GroupID, req.MessageID)
+	if err != nil {
+		return collabwire.GroupMember{}, collabwire.GroupMessage{}, err
+	}
+	if !ok || m.ReturnedAfterTakeover || m.Kind == collabwire.GroupMessageKindSystem || m.Kind == collabwire.GroupMessageKindRelayDraft {
+		return collabwire.GroupMember{}, collabwire.GroupMessage{}, fmt.Errorf("%w: message %s", ErrNotFound, req.MessageID)
+	}
+	author, isMember, err := e.store.GetMember(ctx, req.GroupID, m.SenderID)
+	if err != nil {
+		return collabwire.GroupMember{}, collabwire.GroupMessage{}, err
+	}
+	if !isMember || !isAutonomousAgent(author) {
+		return collabwire.GroupMember{}, collabwire.GroupMessage{}, fmt.Errorf("%w: %s does not answer in this group", ErrInvalidInput, m.SenderID)
+	}
+	if g.ActiveRunID != "" {
+		if r, found, err := e.store.GetRun(ctx, g.ActiveRunID); err != nil {
+			return collabwire.GroupMember{}, collabwire.GroupMessage{}, err
+		} else if found && (r.Status == collabwire.GroupRunStatusRunning || r.Status == collabwire.GroupRunStatusQueued) {
+			return collabwire.GroupMember{}, collabwire.GroupMessage{}, fmt.Errorf("%w: run %s is still in flight", ErrInvalidTransition, r.ID)
+		}
+	}
+	return author, m, nil
 }
 
 // MarkGroupRead records a participant's read position in a group without triggering any agent wakeups.

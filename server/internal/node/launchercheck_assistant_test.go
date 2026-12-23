@@ -1,3 +1,5 @@
+//go:build !node_shard || node_launcher
+
 package node
 
 import (
@@ -6,6 +8,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -35,21 +38,8 @@ func checkNode(t *testing.T, result string) (*Node, string) {
 	t.Setenv("RESULT_LINE", result)
 	home := os.Getenv("HOME")
 	n := &Node{home: home, dir: filepath.Join(home, ".persona"), state: newState(), logger: log.New(io.Discard, "", 0)}
-	n.larkCfg = proto.AssistantLark{MCPServers: []proto.AssistantMCPServer{{ID: "ext", Command: "sh"}}}
+	n.setPolicy(proto.AssistantLark{MCPServers: []proto.AssistantMCPServer{{ID: "ext", Command: "sh"}}}, n.policy.Snapshot().FetchedAt())
 	return n, home
-}
-
-func checkRun(t *testing.T, n *Node, params map[string]any) proto.LauncherCheck {
-	t.Helper()
-	res, err := nodeCall(t, n, "launchers.check", params)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var check proto.LauncherCheck
-	if err := json.Unmarshal(res, &check); err != nil {
-		t.Fatalf("%s: %v", res, err)
-	}
-	return check
 }
 
 // recorded is what the fake claude was started with: its environment's three values and its arguments.
@@ -91,7 +81,7 @@ func TestLauncherCheckAssistantTurnShape(t *testing.T) {
 		argAfter(args, "--output-format") != "json" || argAfter(args, "--model") != "opus" || argAfter(args, "--effort") != "high" {
 		t.Fatalf("arguments: %q", args)
 	}
-	if argAfter(args, "--tools") != assistantBuiltinTools || !strings.HasPrefix(argAfter(args, "--allowedTools"), assistantAllowedTools) ||
+	if argAfter(args, "--tools") != claudeShellBuiltins(runtime.GOOS, assistantBuiltinTools) || !strings.HasPrefix(argAfter(args, "--allowedTools"), assistantAllowedTools) ||
 		!slices.Contains(args, "--strict-mcp-config") {
 		t.Fatalf("tool flags: %q", args)
 	}

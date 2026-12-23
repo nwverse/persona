@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/panebind"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -29,21 +30,61 @@ import (
 // how often the node looks. Tests shorten both.
 var workFirstWait, workFirstPoll = 10 * time.Second, 250 * time.Millisecond
 
+// cursorReadyWait bounds how long a Cursor start waits for its input box before typing the first message (tests
+// shorten it).
+var cursorReadyWait = 20 * time.Second
+
+// waitCursorReady waits until herdr no longer calls the new Cursor in pane unknown: it says idle once Cursor's input
+// box is up. herdr reports the agent about a second after its process shows, while Cursor is still drawing its
+// screen; a first message typed then stays in the box, never submitted (cursor-agent 2026.12.04, with or without
+// --trust or --force), and the check below cannot tell that draft from one the user is writing. Past cursorReadyWait
+// the message is typed anyway, as before.
+func (n *Node) waitCursorReady(ctx context.Context, pane string) {
+	deadline := time.Now().Add(cursorReadyWait)
+	for {
+		a, err := n.paneAgent(ctx, pane)
+		if err == nil && a.Agent == cursorAgent && a.AgentStatus != "" && a.AgentStatus != proto.StatusUnknown {
+			return
+		}
+		if errors.Is(err, host.ErrNoAgent) || err == nil && a.Agent != cursorAgent {
+			return // gone, or another agent: the first message's check says so
+		}
+		if time.Now().After(deadline) {
+			log.Printf("start in pane %s: Cursor not ready after %s, typing its first message anyway", pane, cursorReadyWait)
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(workFirstPoll):
+		}
+	}
+}
+
 // workFirst is what the node saw of a typed first message.
 type workFirst int
 
 const (
-	workFirstUnseen workFirst = iota // not taken by the deadline, the agent idle at its last look
-	workFirstTaken                   // working, blocked, done, or an agy conversation reported
-	workFirstUnsure                  // not taken, and the agent not provably idle (unknown status, read failed)
-	workFirstGone                    // the agent left the pane, or another one took it
+	workFirstUnseen     workFirst = iota // not taken by the deadline, the agent idle at its last look
+	workFirstTaken                       // working, blocked, done, or an agy conversation reported
+	workFirstUnsure                      // not taken, and the agent not provably idle (unknown status, read failed)
+	workFirstGone                        // the agent left the pane, or another one took it
+	workFirstIneligible                  // agy rejected access after the first submission
 )
 
 // workAgentFirst types the first message into the new agent of kind in pane and, in the background, checks that the
 // agent takes it (confirmWorkFirst). The start answers as before; messages sent to the session meanwhile wait for the
 // check (the typing lock, workAgentCalls), so one typed again cannot meet them. An error: the host refused the message.
 func (n *Node) workAgentFirst(ctx context.Context, pane, id, kind, prompt string) error {
-	unlock := n.typing.lock(id)
+	unlock := n.execution().Writes().Take(id)
+	// A slow eligibility check can finish between the readiness poll and this write.
+	if kind == agyAgent && n.agyPaneIneligible(ctx, pane) {
+		// The tab is already registered. Keep that session as the retry target.
+		n.lostFirst.set(id, i18n.T(i18n.Default, "rpc-errors.agy_eligibility"), time.Now())
+		unlock()
+		n.notifySessions()
+		return nil
+	}
 	since := time.Now()
 	if err := n.hostPrompt(ctx, pane, prompt); err != nil {
 		unlock()
@@ -68,6 +109,17 @@ func (n *Node) workAgentFirst(ctx context.Context, pane, id, kind, prompt string
 	return nil
 }
 
+func (n *Node) agyPaneIneligible(ctx context.Context, pane string) bool {
+	text, err := n.readPane(ctx, pane, "visible", 40)
+	return err == nil && panebind.EligibilityFailed(text)
+}
+
+// The terminal may have received a paste. Keep session reasons in the
+// default language so fleetview can translate them for each reader.
+func lostAgyEligibility() string {
+	return i18n.T(i18n.Default, "hub-transcript_text.agy_first_eligibility")
+}
+
 // confirmWorkFirst waits for the agent in pane to take the first message, typing it again while it is provably gone:
 // the agent stayed idle and the screen shows nothing of it. It returns "" once the agent took it or left the pane,
 // else why it did not go in, for the user.
@@ -82,12 +134,17 @@ func (n *Node) confirmWorkFirst(ctx context.Context, pane, kind, prompt string) 
 		case workFirstGone:
 			log.Printf("start in pane %s: %s left the pane before taking its first message", pane, kind)
 			return ""
+		case workFirstIneligible:
+			return lostAgyEligibility()
 		case workFirstUnsure:
 			return lostTimeout
 		}
 		// agy keeps a message it did not submit in its input box, a long one as "[Pasted text #N +M lines]", and shows
 		// one it took above the box: typing it again is safe only when none of that is on the screen.
 		s, err := n.readPane(ctx, pane, "visible", 80)
+		if err == nil && kind == agyAgent && panebind.EligibilityFailed(s) {
+			return lostAgyEligibility()
+		}
 		if err != nil || promptShown(s, prompt) {
 			return lostTimeout
 		}
@@ -96,6 +153,9 @@ func (n *Node) confirmWorkFirst(ctx context.Context, pane, kind, prompt string) 
 		}
 		if kind == agyAgent {
 			if err := n.agyClearOverlay(ctx, pane, s); err != nil {
+				if errors.Is(err, errAgyEligibility) {
+					return lostAgyEligibility()
+				}
 				log.Printf("start in pane %s: clear agy overlay before retry: %v", pane, err)
 				return lostTimeout
 			}
@@ -147,6 +207,9 @@ func (n *Node) workFirstSeen(ctx context.Context, pane, kind string) workFirst {
 			a.AgentStatus == proto.StatusDone || n.agyReported(*a) != "":
 			return workFirstTaken
 		default:
+			if kind == agyAgent && n.agyPaneIneligible(ctx, pane) {
+				return workFirstIneligible
+			}
 			idle = a.AgentStatus == proto.StatusIdle
 		}
 		if time.Now().After(deadline) {

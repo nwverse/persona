@@ -40,6 +40,30 @@ type Profile struct {
 	// SupervisedTasksQuietUnread opts supervised task Agent sessions (agent_start / task_plan) out of Unread and
 	// agent_done notifications unless escalated (needs_you) or personally replied to by the owner. Default false.
 	SupervisedTasksQuietUnread bool `json:"supervised_tasks_quiet_unread,omitempty"`
+	// BackgroundSupervisor identifies the assistant's background supervisor conversation (non-nil empty string confirms none).
+	BackgroundSupervisor *string `json:"background_supervisor,omitempty"`
+	// PinnedConversations lists pinned assistant conversation IDs so secondary managers protect them from Unread folding.
+	PinnedConversations []string `json:"pinned_conversations,omitempty"`
+}
+
+// ConversationPinIDs returns deduplicated session IDs from pins for Profile snapshots.
+func ConversationPinIDs(pins []ConversationPin) []string {
+	if len(pins) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(pins))
+	seen := make(map[string]struct{}, len(pins))
+	for _, p := range pins {
+		id := string(p.ConversationID)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; !dup {
+			seen[id] = struct{}{}
+			out = append(out, id)
+		}
+	}
+	return out
 }
 
 // LabsEventType is the client event discriminator for Labs receipts.
@@ -60,6 +84,10 @@ type ManagerID string
 type SettingsEventType string
 
 const SettingsChangedEventType SettingsEventType = "assistant_settings"
+
+// RecordingDayAudioChangedEventType is the legacy event the recording sync clients re-read after the day-audio
+// upload switch changes. It rides the same typed SettingsChangedEvent envelope; the value stays for older clients.
+const RecordingDayAudioChangedEventType SettingsEventType = "assistant_settings_changed"
 
 // SettingsChangedEvent signals that clients can re-read the manager's saved settings.
 type SettingsChangedEvent struct {
@@ -83,8 +111,8 @@ const (
 	// by itself) with the launcher and model it runs on, and what
 	// the old main conversation left before the text of the first one to a new main conversation started empty.
 	MethodSendParams = "assistant.send_params"
-	// MethodRename: RenameParams → the node's answer: the user renames one of its conversations in the app (the main
-	// one has no title to change, a Codex one only its tab); the new title is the user's from now on.
+	// MethodRename: RenameParams → the node's answer. The main chat has no title to change. New Codex chats
+	// can follow the user's saved Assistant title through a separate native name update.
 	MethodRename = "assistant.rename"
 	// MethodKeepUndelivered: KeepUndeliveredParams → {undelivered}: the owner's message to one of its conversations
 	// went nowhere (nothing was typed: its process did not start, its computer was away), its transport outcome is
@@ -163,6 +191,10 @@ const ConfigDirClaudeOnly = "config_dir is only supported for Claude assistant c
 
 // StartParams is assistant.start's params.
 type StartParams struct {
+	// Task explicitly creates a managed task with its own conversation and scoped shared memory.
+	// TaskText retains an adapter's raw request before its message-source envelope is added.
+	TaskText            string        `json:"-"`
+	Task                bool          `json:"task,omitempty"`
 	RequireLauncher     bool          `json:"-"` // start on the requested preset or refuse before sending
 	TaskModel           *ModelBinding `json:"-"`
 	Cwd                 string        `json:"-"` // internal scheduled task directory; validated on the target computer
@@ -186,6 +218,10 @@ type StartParams struct {
 	// Space: "health" starts it in the health space (its own directory, instructions and memory, docs/assistant/health.md);
 	// "" is the assistant's own.
 	Space string `json:"space,omitempty"`
+	// SessionProfile selects an explicit session profile ("" default, "router" independent router session).
+	SessionProfile SessionProfile `json:"session_profile,omitempty"`
+	// SystemPrompt is an optional custom system prompt appendix valid only when SessionProfile is "router".
+	SystemPrompt string `json:"system_prompt,omitempty"`
 	// Main: it becomes the main conversation (what the old one left goes before Text).
 	Main bool `json:"main,omitempty"`
 	// Public: the first message answers in someone else's chat. It suppresses the owner's live snapshot for this turn
@@ -209,6 +245,14 @@ type StartParams struct {
 	// GuestGroup: a group guest's conversation key (chat and thread, assistant/bot_guest.go). The manager registers it
 	// before the node starts it; never over the bus.
 	GuestGroup string `json:"-"`
+	// GuestLarkxDM: a private-DM visitor's sender/chat key (larkx_dm_guest.go); never over the bus.
+	GuestLarkxDM string `json:"-"`
+	// Visitor: someone else holds it though it runs as the owner's own conversation does (a Lark private-DM visitor's
+	// full session, or one it or an outward conversation opened or scheduled). Noted with its origin for good; never over the bus.
+	Visitor bool `json:"-"`
+	// DMVisitor: whose Lark private-DM visitor's tree it is (the root: the visitor's full session), as it or one opened
+	// or scheduled from it (larkxdm/visitor.go); noted with its origin before the start, for good. Never over the bus.
+	DMVisitor string `json:"-"`
 	// NewSessionID: start it under this session id (a meeting's follow-up, made once also across a restart); a node
 	// that cannot picks its own. Never over the bus.
 	NewSessionID string `json:"-"`
@@ -221,6 +265,9 @@ type StartParams struct {
 	// OriginDeviceID is the hub-authenticated paired device ID that opened this conversation, set from
 	// DeviceIDHeader on POST /api/v1/assistant/conversations; never over the bus.
 	OriginDeviceID wireids.DeviceID `json:"-"`
+	// StartOpID is the normalized X-Persona-Op-Id for a new conversation start (#23538), forwarded to the node's
+	// assistant.send as op_id so beginStartOp guards against duplicate launches across restarts; never over the bus.
+	StartOpID proto.StartOpID `json:"-"`
 }
 
 // StartResult carries the conversation started for the hub.
@@ -260,6 +307,11 @@ type SendParams struct {
 	// ShareTurnToken is a center-hub-issued short-lived token bound to this
 	// conversation turn for pending-claim delegation verification.
 	ShareTurnToken string `json:"share_turn_token,omitempty"`
+	// ChannelOwner is internal-only: the manager authenticated an inbound channel
+	// message as the owner's (ChannelReceive rejects non-owners). It lets the
+	// restart-recovery ledger vouch for channel-originated turns. Never accepted
+	// from a request body; the channel call sites set it in-process.
+	ChannelOwner bool `json:"-"`
 }
 
 // KeepUndeliveredParams is assistant.keep_undelivered's params. Params are the app's message as it came (text, images,
@@ -273,6 +325,7 @@ type KeepUndeliveredParams struct {
 	Lang           string           `json:"lang,omitempty"`
 	Code           string           `json:"code,omitempty"`
 	Error          string           `json:"error,omitempty"`
+	Launcher       string           `json:"launcher,omitempty"`
 	CredentialID   string           `json:"credential_id,omitempty"`
 	OriginDeviceID wireids.DeviceID `json:"origin_device_id,omitempty"`
 	// TriedAt is when the first send began for CodeDeliveryUnknown: its line is looked for from then on. Zero means

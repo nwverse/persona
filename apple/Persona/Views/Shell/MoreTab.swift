@@ -23,9 +23,10 @@ struct MoreTab: View {
         // Choosing More again, while a page it opened is in front, goes back to the cards (`ShellState.showMore`).
         .onChange(of: shell?.moreBackToRoot ?? 0) { _, _ in path = NavigationPath() }
         // A page routed here from outside the cards (Health, #24916), on the cards it was just put back to. On appear
-        // too: it was asked for as this tab came up, before it existed.
+        // too: it was asked for as this tab came up, before it existed. Replace the path rather than appending so a
+        // persistent More tab already holding Health does not stack a second copy (#39284).
         .onChange(of: shell?.moreRoute, initial: true) { _, _ in
-            if let route = shell?.takeMoreRoute() { path.append(route) }
+            if let route = shell?.takeMoreRoute() { path = NavigationPath([route]) }
         }
     }
 }
@@ -39,18 +40,31 @@ struct MorePage: View {
     let open: (ShellRoute) -> Void
     @State private var query = ""
     @FocusState private var searching: Bool
+    /// The card waiting for a pin while both are taken: the replace sheet asks which one it takes the place of.
+    @State private var replacing: Card?
+    @State private var reordering = false
+    @State private var showingMessages = false
 
     var body: some View {
+        let catalog = Self.cards(model: model)
+        let pins = TabPins.shown(in: catalog.main + catalog.away)
+        let pages = ShellTabBar.messagesPlacement(on: model) == .more
+            ? catalog.main + [Self.messagesCard] : catalog.main
+        #if os(iOS) && canImport(PersonaNavigationSchedules)
+        let cards = Self.visibleCards(main: pages, away: catalog.away, omitting: SidebarNavigationController.shared.snapshot.sidebarOmitted)
+        #else
+        let cards = (main: pages, away: catalog.away)
+        #endif
         ScrollView {
             VStack(alignment: .leading, spacing: Theme.Space.l) {
-                grid(Self.matching(cards.main, query))
+                grid(Self.matching(cards.main, query), pins: pins)
                 let away = Self.matching(cards.away, query)
                 if !away.isEmpty {
                     Text("shell.more.putAway", comment: "The More tab's last group: pages the user put away on the web's sidebar")
                         .font(Theme.Font.sectionHeader)
                         .foregroundStyle(.secondary)
                         .padding(.top, Theme.Space.s)
-                    grid(away)
+                    grid(away, pins: pins)
                 }
             }
             .padding(.horizontal, Theme.Space.l)
@@ -64,6 +78,41 @@ struct MorePage: View {
         // button of the top bar
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("more-page")
+        .sheet(isPresented: $showingMessages) {
+            MessagesView(close: { showingMessages = false }).environment(\.shell, nil)
+        }
+        // Both pins taken (#24480's third batch): which one the new page replaces. An alert with its own Cancel
+        // (DESIGN_SYSTEM.md 7): a popover hid Cancel behind a tap outside. The rest of the list, pages this phone
+        // cannot show included, stays as it was (`NavigationTabs.replacing`).
+        .accessibleConfirmationDialog(
+            Text(String(localized: "shell.pins.replace.title", defaultValue: "Replace a Pinned Page?",
+                        comment: "Title of the sheet asking which of the two pages pinned to the tab bar a new pin replaces")),
+            isPresented: Binding(get: { replacing != nil }, set: { if !$0 { replacing = nil } }),
+            titleVisibility: .visible, hasCancel: true, requiresVisibleCancel: true, presenting: replacing
+        ) { new in
+            ForEach(pins) { old in
+                Button(String(localized: "shell.pins.replace.one", defaultValue: "Replace \(old.title)",
+                              comment: "In the replace sheet: put the new pin where this pinned page (its name) is")) {
+                    TabPins.replace(old.id, with: new.id, model: model)
+                    replacing = nil
+                }
+                .accessibilityIdentifier("pins-replace-" + old.id)
+            }
+            Button(String(localized: "Cancel"), role: .cancel) { replacing = nil }
+        } message: { new in
+            Text(String(localized: "shell.pins.replace.message", defaultValue: "The tab bar holds two pinned pages. \(new.title) takes the place of the one you choose.",
+                        comment: "Under the replace sheet's title: the bar holds two pins; the new page (its name) takes the chosen one's place"))
+        }
+        #if os(iOS) && canImport(PersonaNavigationSchedules)
+        // Reorder: the pages' order is navigation's `pages.order`, the one the web's sidebar and these cards read, so it
+        // is arranged where it always is (Settings › Sidebar Pages), which drags in an edit mode and writes it.
+        .sheet(isPresented: $reordering) {
+            NavigationStack {
+                SidebarPagesSettingsView()
+                    .toolbar { SheetClose(id: "more-reorder-done") { reordering = false } }
+            }
+        }
+        #endif
     }
 
     private var topBar: some View {
@@ -106,11 +155,17 @@ struct MorePage: View {
         .padding(.bottom, Theme.Space.s)
     }
 
-    private func grid(_ list: [Card]) -> some View {
-        LazyVGrid(columns: [GridItem(.flexible(), spacing: Theme.Space.m), GridItem(.flexible(), spacing: Theme.Space.m)],
-                  spacing: Theme.Space.m) {
+    /// Two columns of cards in rows, each row as tall as its taller card and both cards offered that height, so the two
+    /// end together (#38461): in a `LazyVGrid` each card kept its own height at the top of its row. Not lazy: a page
+    /// has a few dozen cards at most.
+    private func grid(_ list: [Card], pins: [Card]) -> some View {
+        let pinned = Set(pins.map(\.id))
+        return ExtensionColumnsLayout(most: 2) {
             ForEach(list) { card in
-                MoreCard(card: card) { go(card.target) }
+                MoreCard(card: card, pinned: pinned.contains(card.id), action: { go(card.target) },
+                         pin: { if !TabPins.pin(card.id, model: model) { replacing = card } },
+                         unpin: { TabPins.unpin(card.id, model: model) },
+                         reorder: { reordering = true })
             }
         }
     }
@@ -118,6 +173,7 @@ struct MorePage: View {
     private func go(_ target: Card.Target) {
         searching = false
         switch target {
+        case .messages: showingMessages = true
         case .route(let r): open(r)
         #if os(iOS) && canImport(PersonaNavigationSchedules)
         case .todos(let page): SidebarNavigationCatalog.openTodosSide(page) { open(.todos) }
@@ -132,6 +188,7 @@ struct MorePage: View {
             /// A place of the shell, pushed inside More's own stack. Health is one since #24916, so there is no
             /// target of its own for it any more.
             case route(ShellRoute)
+            case messages
             #if os(iOS) && canImport(PersonaNavigationSchedules)
             /// A side of the To-dos place, once To-dos has split (#24893): its page key, opened by the catalog.
             case todos(NavigationPageID)
@@ -146,14 +203,21 @@ struct MorePage: View {
         let target: Target
     }
 
-    /// The cards, those put away apart.
-    private var cards: (main: [Card], away: [Card]) {
+    private static var messagesCard: Card {
+        Card(id: "messages", title: ShellTabBar.title(.messages), symbol: ShellTabBar.symbol(.messages),
+             color: Theme.Hue.blue, target: .messages)
+    }
+
+    /// The cards, those put away apart. Static, because the tab bar's pins are these cards too (`TabPins`).
+    static func cards(model: AppModel) -> (main: [Card], away: [Card]) {
         var main: [Card] = [
             Card(id: "home", title: String(localized: "Overview [Sidebar]", defaultValue: "Overview", comment: "Sidebar entry for the morning overview page"),
                  symbol: Theme.Icon.overview, color: Theme.Hue.amber, target: .route(.overview)),
         ]
         #if os(iOS)
-        main.append(Card(id: "recordings", title: MeetingWords.place, symbol: Theme.Icon.meeting, color: Theme.Hue.slate, target: .route(.recordings)))
+        if RecordingModule.showsLibrary {
+            main.append(Card(id: "recordings", title: MeetingWords.place, symbol: Theme.Icon.meeting, color: Theme.Hue.slate, target: .route(.recordings)))
+        }
         #endif
         if WebPublishingAvailability.shared.isEnabled {
             main.append(Card(id: "published-pages", title: String(localized: "Published Pages [Web Publishing]"),
@@ -166,18 +230,19 @@ struct MorePage: View {
         var away: [Card] = []
         #if os(iOS) && canImport(PersonaNavigationSchedules)
         let nav = SidebarNavigationController.shared
-        let places = ExtensionSlots.shared.available ? ExtensionSlots.shared.pages : []
-        let byID = Dictionary(uniqueKeysWithValues: places.map { (SidebarNavigationCatalog.extensionID(for: $0), $0) })
+        let places = ExtensionSlots.shared.pages
+        let byID = Dictionary(places.map { (SidebarNavigationCatalog.extensionID(for: $0), $0) }, uniquingKeysWith: { first, _ in first })
         let available = SidebarNavigationCatalog.availablePages(
             hasMessages: false, // a tab of its own while it is on
             hasStarred: StarredStore.shared.count != nil,
             hasTodos: TodoStore.shared.isSupported,
-            todosSplit: TodosSplit.isOn(features: model.hubFeatures),
-            hasHealth: Modules.registry.shellPage(id: SidebarRoute.healthPage) != nil,
+            todosSplit: TodosSplit.isOn(in: model),
+            hasPersonalTodos: TodosSplit.hasPersonalTodos(in: model),
+            hasHealth: model.showsHealthDestination,
             extensionPages: places
         )
         for page in SidebarNavigationCatalog.orderedCatalog(available, using: nav.confirmedArrangement) {
-            guard let card = card(page, place: byID[page.id]) else { continue }
+            guard let card = card(page, place: byID[page.id], model: model) else { continue }
             if nav.confirmedArrangement.visibility(of: page.id) == .hidden { away.append(card) } else { main.append(card) }
         }
         #endif
@@ -185,7 +250,14 @@ struct MorePage: View {
     }
 
     #if os(iOS) && canImport(PersonaNavigationSchedules)
-    private func card(_ page: SidebarNavigationCatalog.PageItem, place: ExtensionUIPlace?) -> Card? {
+    /// Apply omissions to both grids after resolving pins from the complete catalog.
+    static func visibleCards(main: [Card], away: [Card], omitting omitted: Set<NavigationPageID>) -> (main: [Card], away: [Card]) {
+        guard !omitted.isEmpty else { return (main, away) }
+        func included(_ card: Card) -> Bool { SidebarNavigationCatalog.showsEntry(card.id, omitting: omitted) }
+        return (main.filter(included), away.filter(included))
+    }
+
+    private static func card(_ page: SidebarNavigationCatalog.PageItem, place: ExtensionUIPlace?, model: AppModel) -> Card? {
         let id = page.id.rawValue
         switch page.id {
         case SidebarNavigationCatalog.inbox:
@@ -216,9 +288,9 @@ struct MorePage: View {
         case SidebarNavigationCatalog.machines:
             return Card(id: id, title: page.title, symbol: page.symbol, color: Theme.Hue.teal, target: .route(.machines))
         default:
-            guard let place else { return nil }
+            guard let place, let route = ExtensionSlots.shared.route(for: place) else { return nil }
             return Card(id: id, title: place.title, symbol: page.symbol, color: ExtensionUIStyle.color(place.iconColor) ?? Theme.Hue.gray,
-                        target: .route(.extensionPage(ExtensionNavRoute(place))))
+                        target: .route(.extensionPage(route)))
         }
     }
     #endif
@@ -234,17 +306,22 @@ struct MorePage: View {
 }
 
 /// A card of More: the page's name at the top leading corner, its symbol in its color at the bottom leading one, its count
-/// at the top trailing one (`CountBadge`, needs-you while it waits on the user).
+/// at the top trailing one (`CountBadge`, needs-you while it waits on the user). As tall as its row (`MorePage.grid`);
+/// neither its symbol nor its count changes its height, so with one-line names every card is one height (#38461).
 private struct MoreCard: View {
     let card: MorePage.Card
+    var pinned = false
     let action: () -> Void
+    var pin: () -> Void = {}
+    var unpin: () -> Void = {}
+    var reorder: () -> Void = {}
 
     var body: some View {
         Button {
             Haptics.tap()
             action()
         } label: {
-            VStack(alignment: .leading, spacing: Theme.Space.xl) {
+            VStack(alignment: .leading, spacing: 0) {
                 HStack(alignment: .firstTextBaseline, spacing: Theme.Space.xs) {
                     Text(card.title)
                         .font(Theme.Font.bodyStrong)
@@ -252,22 +329,59 @@ private struct MoreCard: View {
                         .lineLimit(2)
                         .multilineTextAlignment(.leading)
                     Spacer(minLength: 0)
-                    if card.count > 0 { CountBadge(count: card.count, look: card.needs ? .needs : .neutral) }
+                    if card.count > 0 {
+                        // Its capsule hangs over the name's line, so the line is as tall as without it.
+                        CountBadge(count: card.count, look: card.needs ? .needs : .neutral)
+                            .padding(.vertical, -Theme.Space.xxs)
+                    }
                 }
+                // The symbol at the foot of a card its row made taller.
+                Spacer(minLength: Theme.Space.xl)
+                // One height for every symbol, larger with the text: a round or a tall one would make its card taller.
                 ThemedIcon(card.symbol)
                     .font(Theme.Font.title)
                     .foregroundStyle(card.color)
+                    .scaledFrame(height: Theme.Size.wellS, alignment: .leading)
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .padding(Theme.Space.l)
             .background(Theme.card, in: .rect(cornerRadius: Theme.Radius.panel, style: .continuous))
             .contentShape(.rect(cornerRadius: Theme.Radius.panel, style: .continuous))
         }
         .buttonStyle(.plain)
-        // A Button is already one element with the button trait: `accessibilityElement(children: .ignore)` over it adds a
-        // second element at the same frame (the card held a button inside a button), and a tap then lands on neither.
+        // Touch and hold (#24480's third batch): pin the page to the tab bar, or take it off, and arrange the pages.
+        .contextMenu {
+            if card.target != .messages {
+                cardActions
+            }
+        }
+        // A Button is already one element with the button trait.
         .accessibilityLabel(card.title)
         .accessibilityValue(card.count > 0 ? (card.needs ? StateName.count(.needsYou, card.count) : String(card.count)) : "")
         .accessibilityIdentifier("more-card-" + card.id)
+    }
+
+    @ViewBuilder private var cardActions: some View {
+        if pinned {
+            Button { unpin() } label: {
+                Label(String(localized: "shell.pins.unpin", defaultValue: "Unpin from Tab Bar",
+                             comment: "Menu item: take this page off the tab bar"), systemImage: Theme.Icon.unpin)
+            }
+            .accessibilityIdentifier("more-unpin")
+        } else {
+            Button { pin() } label: {
+                Label(String(localized: "shell.pins.pin", defaultValue: "Pin to Tab Bar",
+                             comment: "Menu item: put this page on the tab bar, between Agents and More"),
+                      systemImage: Theme.Icon.pin)
+            }
+            .accessibilityIdentifier("more-pin")
+        }
+        #if os(iOS) && canImport(PersonaNavigationSchedules)
+        Button { reorder() } label: {
+            Label(String(localized: "shell.pins.reorder", defaultValue: "Reorder",
+                         comment: "Menu item: arrange the order of the pages shown in More"), systemImage: Theme.Icon.upDown)
+        }
+        .accessibilityIdentifier("more-reorder")
+        #endif
     }
 }

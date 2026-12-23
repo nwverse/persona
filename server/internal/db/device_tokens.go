@@ -26,6 +26,30 @@ type DeviceToken struct {
 }
 
 func (d *DB) CreateDeviceToken(ctx context.Context, t DeviceToken, hash string) error {
+	if t.MachineID != "" && t.Role == "link" {
+		var revoked bool
+		err := pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+			if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtext('machine_revoke:' || $1))`, t.MachineID); err != nil {
+				return err
+			}
+			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM machine_revocations WHERE machine_id = $1)`, t.MachineID).Scan(&revoked); err != nil {
+				return err
+			}
+			if revoked {
+				return nil
+			}
+			_, err := tx.Exec(ctx, `INSERT INTO device_tokens (id, name, kind, role, token_hash, machine_id, scopes, expires_at)
+				VALUES ($1, $2, $3, $4, $5, NULLIF($6, ''), $7, $8)`, t.ID, t.Name, t.Kind, t.Role, hash, t.MachineID, t.Scopes, t.ExpiresAt)
+			return err
+		})
+		if err != nil {
+			return err
+		}
+		if revoked {
+			return ErrMachineRevoked
+		}
+		return nil
+	}
 	_, err := d.pool.Exec(ctx, `INSERT INTO device_tokens (id, name, kind, role, token_hash, machine_id, scopes, expires_at)
 		VALUES ($1, $2, $3, $4, $5, NULLIF($6, ''), $7, $8)`, t.ID, t.Name, t.Kind, t.Role, hash, t.MachineID, t.Scopes, t.ExpiresAt)
 	return err
@@ -34,7 +58,7 @@ func (d *DB) CreateDeviceToken(ctx context.Context, t DeviceToken, hash string) 
 // DeviceTokenByHash finds a token that is neither revoked nor expired; nil when there is none.
 func (d *DB) DeviceTokenByHash(ctx context.Context, hash string) (*DeviceToken, error) {
 	var t DeviceToken
-	err := d.pool.QueryRow(ctx, `SELECT id, name, kind, role, created_at, last_seen, COALESCE(machine_id, ''), scopes, expires_at FROM device_tokens
+	err := d.pool.QueryRow(Control(ctx), `SELECT id, name, kind, role, created_at, last_seen, COALESCE(machine_id, ''), scopes, expires_at FROM device_tokens
 		WHERE token_hash = $1 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now())`, hash).Scan(&t.ID, &t.Name, &t.Kind, &t.Role, &t.CreatedAt, &t.LastSeen, &t.MachineID, &t.Scopes, &t.ExpiresAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil

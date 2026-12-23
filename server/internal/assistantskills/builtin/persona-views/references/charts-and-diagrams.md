@@ -31,8 +31,18 @@ Use a `diagram` for algorithm flows, pipelines, architecture, and spatial compar
 1–300 characters, `view_box: [x, y, width, height]` with positive dimensions, and 1–128 `nodes`.
 
 - Each node has a `kind` of `rect`, `circle`, `line`, `path`, `text`, or `group`. A group takes up to 64 `children`.
-- Use numeric geometry, SVG path data in `d` for a path, and `text` plus an optional `text_anchor` for text.
+- Geometry fields by kind: `rect` uses `x`, `y`, `w`, `h` (optional `rx` corner radius); `circle` uses `x`, `y`, `r`;
+  `line` uses `x`, `y` as its start and `x2`, `y2` as its end; `path` uses SVG path data in `d`; `text` uses `x`, `y`
+  (baseline), `text`, and optional `text_anchor` (`start` | `middle` | `end`); `group` groups `children` (sharing
+  `opacity`) with no coordinate transform on Web or Feishu PNG — give every child absolute `view_box` coordinates.
+  The fields are not `width`/`height` or `x1`/`y1`: a wrong name is dropped and the shape renders at the view box
+  origin or not at all.
 - Use `fill_tone` and `stroke_tone` for semantic tones, or `fill_color` and `stroke_color` for named colors.
+  Every `fill_tone` is a dark ink and text defaults to dark grey, so an opaque `fill_tone` behind a label makes it
+  hard to read: draw labeled boxes with `stroke_tone`/`stroke_color` only (no fill — a `rect` without
+  `fill_tone`/`fill_color` is transparent), or give the fill rect a low `opacity` (`0.15`–`0.2`). A `line` needs
+  `stroke_tone`/`stroke_color` to stand out; its default is a light grey. Arrows are drawn with a `path` (for example
+  `M 58 20 H 145 M 140 16 L 145 20 L 140 24`), because `line` has no arrowhead field.
   The geometry and semantic styles support bindings where allowed. Keep scripts, external `href` and `url()`
   references, and `<foreignObject>` out of the diagram.
 
@@ -73,11 +83,50 @@ Use a `diagram` for algorithm flows, pipelines, architecture, and spatial compar
 }
 ```
 
+Boxes and arrows are `rect`, `line`, and `path` nodes with the exact geometry fields. A `rect` without
+`fill_tone`/`fill_color` is transparent, so the label stays readable; the arrowhead is a short `path`, because
+`line` has no arrow field.
+
+```persona-view
+{
+  "title": "Request path",
+  "fallback": "A browser request reaches Persona Hub first, then the Hub hands it to the Manager.",
+  "sections": [{"items": [{
+    "type": "diagram",
+    "alt": "Browser requests pass through Persona Hub to the Manager.",
+    "view_box": [0, 0, 320, 68],
+    "nodes": [
+      {"kind": "rect", "x": 8, "y": 16, "w": 84, "h": 36, "rx": 6, "stroke_tone": "neutral"},
+      {"kind": "text", "x": 50, "y": 39, "text": "Browser", "text_anchor": "middle", "fill_tone": "neutral"},
+      {"kind": "line", "x": 92, "y": 34, "x2": 120, "y2": 34, "stroke_tone": "neutral", "stroke_width": 1.5},
+      {"kind": "path", "d": "M 114 30 L 120 34 L 114 38", "stroke_tone": "neutral", "stroke_width": 1.5},
+      {"kind": "rect", "x": 120, "y": 16, "w": 84, "h": 36, "rx": 6, "stroke_tone": "neutral"},
+      {"kind": "text", "x": 162, "y": 39, "text": "Persona Hub", "text_anchor": "middle", "fill_tone": "neutral"},
+      {"kind": "line", "x": 204, "y": 34, "x2": 232, "y2": 34, "stroke_tone": "neutral", "stroke_width": 1.5},
+      {"kind": "path", "d": "M 226 30 L 232 34 L 226 38", "stroke_tone": "neutral", "stroke_width": 1.5},
+      {"kind": "rect", "x": 232, "y": 16, "w": 84, "h": 36, "rx": 6, "stroke_tone": "neutral"},
+      {"kind": "text", "x": 274, "y": 39, "text": "Manager", "text_anchor": "middle", "fill_tone": "neutral"}
+    ]
+  }]}]
+}
+```
+
 ## Graph and steps
 
 Use `graph` for relationships and topology. Give nodes unique IDs, make `edges` point from parent to child, and keep
 the graph acyclic. Use `layout: "layered"` when a node has several parents. Use a `diagram` when positions carry
 meaning, or Mermaid in the reply for a simple static flow.
+
+Write a flow or a layered graph top to bottom: set `direction: "down"` on flows, and on layered graphs whose parents
+have several children. Most people read the reply on a phone, where a left-to-right graph runs off the side and has
+to be pinched to be read, while a top-to-bottom one can be read as it opens. Leave `direction` out only when the
+shape itself wants width, such as a two- or three-step pipeline in a single row.
+
+Keep a top-to-bottom graph thin and its nodes short. The title of a node stays on one line in the card on a phone,
+so keep it to about 12 characters and put the detail in `subtitle` or in the node's `detail`. A node with more than
+six children of its own reads as a wall on a phone: group its children by `group`, or split the graph into one for
+the outline and one for the crowded part. A step of the walkthrough points at one to three nodes, so each step is
+one thing to look at rather than the whole graph again.
 
 In UI v15, a graph edge can have a `label` up to 40 characters and a semantic `tone`. Use up to 20 `steps` to
 walk through the same graph. Each step has a `title` (1–120 characters), optional `detail` (up to 500 characters),

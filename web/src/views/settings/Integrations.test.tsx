@@ -225,7 +225,7 @@ import { subscriptionSourceState, type HubSubscription } from "../../lib/subscri
 import { navigate } from "../../lib/router";
 import { chooseManager, chosenManager, managerHeaderFor, resetManagerChoice } from "../../lib/manager-choice";
 import { loadRoster, resetRoster } from "../../lib/managers";
-import { Settings } from "../Settings";
+import { SettingsV2Shell as Settings } from "../settings-v2/SettingsV2Shell";
 import { Integrations, type IntegrationsProps } from "./Integrations";
 import {
   buildIntegrationCatalog,
@@ -583,6 +583,7 @@ describe("Integrations server catalog", () => {
       }
       if (path === "/api/v1/assistant/integrations") return catalog();
       if (path.startsWith("/api/v1/assistant/integrations/") && detail) return detail(path);
+      if (path === "/api/v1/assistant/modules") return json({}, 404);
       if (path.endsWith("/-/markets")) return json({ markets: [{ id: "official" }] });
       return json({});
     });
@@ -610,7 +611,7 @@ describe("Integrations server catalog", () => {
     expect(host.querySelector('[data-integration-filter="all"]')?.textContent).toContain("2");
     expect(host.querySelector('[data-integration-filter="channels"]')?.textContent).toContain("1");
     expect(host.querySelector('[data-testid="integrations-market-entry"]')).not.toBeNull();
-    expect(fetcher.mock.calls.every(([url]) => /\/managers$|\/integrations$|\/-\/markets$/.test(url))).toBe(true);
+    expect(fetcher.mock.calls.map(([url]) => url).filter((url) => !/\/managers$|\/integrations$|\/assistant\/modules$|\/-\/markets$|\/workspace-board\/settings$/.test(url))).toEqual([]);
     await act(async () => row.click());
     expect(onOpen).toHaveBeenCalledWith({ scope: { kind: "current" }, view: { kind: "extension", id: "gateway" }, filter: "all" }, "push");
   });
@@ -654,7 +655,7 @@ describe("Integrations server catalog", () => {
     await flush();
     expect(host.querySelector('[role="alert"]')).toBeNull();
     expect(host.querySelector('[data-settings-group="integrations"] [data-integrations-empty]')).not.toBeNull();
-    expect(fetcher.mock.calls.every(([url]) => /\/managers$|\/integrations$|\/-\/markets$/.test(url))).toBe(true);
+    expect(fetcher.mock.calls.map(([url]) => url).filter((url) => !/\/managers$|\/integrations$|\/assistant\/modules$|\/-\/markets$|\/workspace-board\/settings$/.test(url))).toEqual([]);
   });
 
   it("keeps cached catalog rows and shows read problem banner instead of replacing the list on transient refresh failure", async () => {
@@ -1512,7 +1513,7 @@ describe("Settings navigation and historical bookmarks", () => {
     expect(host.querySelector("[data-mock-integration-detail]")?.getAttribute("data-manager")).toBe("work");
 
     const navButtons = [...host.querySelectorAll<HTMLButtonElement>("nav button")].map((b) => b.textContent ?? "");
-    expect(navButtons).toContain(t("settings-nav.tab_integrations"));
+    expect(navButtons).toContain(t("settings-v2.cat_integrations"));
     expect(navButtons).not.toContain(t("settings-nav.tab_channels"));
     expect(navButtons).not.toContain(t("settings-nav.tab_connectors"));
     expect(navButtons).not.toContain(t("settings-nav.tab_extensions"));
@@ -1679,7 +1680,7 @@ describe("Settings navigation and historical bookmarks", () => {
 
       // Sidebar folds channels/connectors/extensions/sources 4-in-1 into Integrations & Extensions (#15424).
       const navButtons = [...host.querySelectorAll<HTMLButtonElement>("nav button")].map((b) => b.textContent ?? "");
-      expect(navButtons).toContain(t("settings-nav.tab_integrations"));
+      expect(navButtons).toContain(t("settings-v2.cat_integrations"));
       expect(navButtons).not.toContain(t("settings-nav.tab_channels"));
       expect(navButtons).not.toContain(t("settings-nav.tab_connectors"));
       expect(navButtons).not.toContain(t("settings-nav.tab_extensions"));
@@ -1835,7 +1836,7 @@ describe("Settings navigation and historical bookmarks", () => {
     expect(location.pathname + location.search).toBe("/settings?tab=integrations&integration=-sources");
     expect(host.querySelector("[data-integrations-sources-view]")).not.toBeNull();
     const foldedNav = [...host.querySelectorAll<HTMLButtonElement>("nav button")].map((b) => b.textContent ?? "");
-    expect(foldedNav).toContain(t("settings-nav.tab_integrations"));
+    expect(foldedNav).toContain(t("settings-v2.cat_integrations"));
     expect(foldedNav).not.toContain(t("settings-nav.tab_sources"));
 
     // Deep link /settings/sources/<encodedState> redirects into push-source detail inside Integrations.
@@ -1855,7 +1856,7 @@ describe("Settings navigation and historical bookmarks", () => {
     expect(pushExtUI.dataset.state).toBe(pushState);
   });
 
-  it("widens the Settings container to 1680px when an extension plugin_page requests wide mode and restores 1120px on exit", async () => {
+  it("widens the Settings container when an extension page asks and restores it on exit", async () => {
     state.integrationsV2 = true;
     state.features = ["channels", "extension_manager", "connectors", "lark"];
     stubFullHubFetch();
@@ -1869,16 +1870,16 @@ describe("Settings navigation and historical bookmarks", () => {
     const extUI = host.querySelector<HTMLElement>('[data-mock-extension-ui][data-extension="demo-ext"][data-ui="topology"]')!;
     expect(extUI).not.toBeNull();
     const container = () => host.querySelector<HTMLElement>('[role="region"] > div')!;
-    expect(container().className).toContain("max-w-[1120px]");
+    expect(container().hasAttribute("data-extra-wide")).toBe(false);
 
     await act(async () => extViewMock.onWide?.(true));
-    expect(container().className).toContain("max-w-[1680px]");
+    expect(container().getAttribute("data-extra-wide")).toBe("true");
 
     await act(async () => extViewMock.onWide?.(false));
-    expect(container().className).toContain("max-w-[1120px]");
+    expect(container().hasAttribute("data-extra-wide")).toBe(false);
   });
 
-  it("forwards IntegrationDetail crosslinks through Settings to Assistant repositories and Knowledge items", async () => {
+  it("forwards IntegrationDetail crosslinks through Settings to Repositories and Knowledge items", async () => {
     state.integrationsV2 = true;
     state.twoCol = true;
     state.phone = false;
@@ -1895,8 +1896,8 @@ describe("Settings navigation and historical bookmarks", () => {
     expect(reposBtn).not.toBeNull();
     await act(async () => reposBtn.click());
     await flush();
-    expect(location.pathname + location.search).toBe("/settings?tab=persona&manager=assistant");
-    expect(host.querySelector('[data-page="persona"]')).not.toBeNull();
+    expect(location.pathname + location.search + location.hash).toBe("/settings?tab=repositories#repositories");
+    expect(host.querySelector("[data-sv2-repositories-page]")).not.toBeNull();
 
     history.replaceState(null, "", "/settings?tab=integrations&integration=builtin%3Amail");
     await act(async () => root.render(null));
@@ -1909,8 +1910,8 @@ describe("Settings navigation and historical bookmarks", () => {
     expect(kbBtn).not.toBeNull();
     await act(async () => kbBtn.click());
     await flush();
-    expect(location.pathname + location.search).toBe("/settings?tab=knowledge&manager=assistant");
-    expect(host.querySelector('[data-page="knowledge-selection"]')).not.toBeNull();
+    expect(location.pathname + location.search + location.hash).toBe("/settings?tab=knowledge#knowledge-items");
+    expect(host.querySelector('[data-settings-group="knowledge-topics"]')).not.toBeNull();
   });
 
   it("returns from MarketItem to extension detail after default-assistant Upgrade, while catalog-opened items return to MarketCatalog", async () => {
@@ -2927,5 +2928,149 @@ describe("cross-assistant deep-link single-pane boundary (#18622)", () => {
     } finally {
       measure.mockRestore();
     }
+  });
+});
+
+describe("Integrations starter pack lazy discovery", () => {
+  const fullCatalogBody = {
+    edition: "full",
+    markets: [
+      {
+        id: "official",
+        spec: "github:nwverse/persona-extensions",
+        name: "Official extensions",
+        has_token: false,
+        extensions: 6,
+        official: true,
+        signature: { state: "signed", key_id: "k1" },
+      },
+    ],
+    extensions: [
+      {
+        market: "official",
+        market_name: "Official extensions",
+        id: "essentials-pack",
+        name: "常用合集",
+        version: "0.1.0",
+        kind: "extension_pack",
+        pack_member_count: 6,
+        description: "一次装好六个日常常用的官方扩展。",
+      },
+    ],
+  };
+
+  function stubStarterFetch(opts: {
+    extensions?: HubExtension[];
+    catalogResponse: () => Response | Promise<Response>;
+  }) {
+    let catalogCalls = 0;
+    vi.stubGlobal("fetch", vi.fn(async (input: string | URL) => {
+      const path = new URL(String(input), location.origin).pathname;
+      if (path === "/api/v1/managers") {
+        return new Response(JSON.stringify({ default: "assistant", managers: [{ id: "assistant", name: "助手", online: true, builtin: true }] }));
+      }
+      if (path === "/api/v1/assistant/capabilities") return new Response(JSON.stringify({}), { status: 404 });
+      if (path === "/api/v1/assistant/integrations") return new Response(JSON.stringify({}), { status: 404 });
+      if (path === "/api/v1/extensions" || path === "/api/v1/plugins") {
+        return new Response(JSON.stringify({ extensions: opts.extensions ?? [], can_install: true, markets: true }));
+      }
+      if (path === "/api/v1/extensions/-/catalog" || path === "/api/v1/plugins/-/catalog") {
+        catalogCalls += 1;
+        return opts.catalogResponse();
+      }
+      if (path === "/api/v1/channels") return new Response(JSON.stringify({ channels: [] }));
+      if (path === "/api/v1/connectors") return new Response(JSON.stringify({ connectors: [] }));
+      if (path === "/api/v1/subscriptions") return new Response(JSON.stringify({ subscriptions: [] }));
+      if (path === "/api/v1/mail/accounts") return new Response(JSON.stringify({ accounts: [] }));
+      if (path === "/api/v1/feishu-bot/status") return new Response(JSON.stringify({ configured: false, running: false }));
+      return new Response(JSON.stringify({}));
+    }));
+    return () => catalogCalls;
+  }
+
+  beforeEach(() => {
+    localStorage.clear();
+  });
+
+  afterEach(() => {
+    localStorage.clear();
+  });
+
+  it("lazily queries getCatalog once when signed in with no non-built-in extensions and renders compact StarterPackCard", async () => {
+    setPairedToken("tok-starter");
+    const getCatalogCalls = stubStarterFetch({
+      extensions: [
+        { id: "builtin-voice", name: "Voice", kind: "tool", status: "running", source: "builtin", enabled: true },
+      ],
+      catalogResponse: () => new Response(JSON.stringify(fullCatalogBody)),
+    });
+    const onOpen = vi.fn();
+    await act(async () => root.render(show(null, { onOpen })));
+    await flush();
+
+    expect(getCatalogCalls()).toBe(1);
+    const card = host.querySelector<HTMLElement>('[data-testid="starter-pack-card"]');
+    expect(card).not.toBeNull();
+    expect(card!.getAttribute("data-starter-pack-compact")).toBe("1");
+
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="starter-pack-preview"]')!.click());
+    expect(onOpen).toHaveBeenCalledWith(
+      expect.objectContaining({ view: { kind: "item", market: "official", id: "essentials-pack" } }),
+      undefined,
+    );
+
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="starter-pack-dismiss"]')!.click());
+    await flush();
+    expect(host.querySelector('[data-testid="starter-pack-card"]')).toBeNull();
+  });
+
+  it("skips getCatalog when a non-built-in extension is already installed or when signed out", async () => {
+    setPairedToken("tok-installed");
+    const installedCalls = stubStarterFetch({
+      extensions: [
+        { id: "weather", name: "Weather", kind: "tool", status: "running", source: "installed", enabled: true },
+      ],
+      catalogResponse: () => new Response(JSON.stringify(fullCatalogBody)),
+    });
+    await act(async () => root.render(show(null)));
+    await flush();
+    expect(installedCalls()).toBe(0);
+    expect(host.querySelector('[data-testid="starter-pack-card"]')).toBeNull();
+
+    // Signed out: never calls getCatalog.
+    act(() => root.unmount());
+    root = createRoot(host);
+    setPairedToken("");
+    const signedOutCalls = stubStarterFetch({
+      extensions: [],
+      catalogResponse: () => new Response(JSON.stringify(fullCatalogBody)),
+    });
+    await act(async () => root.render(show(null)));
+    await flush();
+    expect(signedOutCalls()).toBe(0);
+    expect(host.querySelector('[data-testid="starter-pack-card"]')).toBeNull();
+  });
+
+  it("stays silent with no error banner when the marketplace is offline or edition is core", async () => {
+    setPairedToken("tok-offline");
+    stubStarterFetch({
+      extensions: [],
+      catalogResponse: () => Promise.reject(new TypeError("Failed to fetch")),
+    });
+    await act(async () => root.render(show(null)));
+    await flush();
+    expect(host.querySelector('[data-testid="starter-pack-card"]')).toBeNull();
+    expect(host.querySelector('[role="alert"]')).toBeNull();
+
+    act(() => root.unmount());
+    root = createRoot(host);
+    stubStarterFetch({
+      extensions: [],
+      catalogResponse: () => new Response(JSON.stringify({ ...fullCatalogBody, edition: "core" })),
+    });
+    await act(async () => root.render(show(null)));
+    await flush();
+    expect(host.querySelector('[data-testid="starter-pack-card"]')).toBeNull();
+    expect(host.querySelector('[role="alert"]')).toBeNull();
   });
 });

@@ -10,6 +10,8 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // A session is encoded on every list and push the hub sends, and the reflect encoder spent most of that time walking
@@ -24,7 +26,7 @@ import (
 // Derive the merged layout only after proving that it is the union of both incoming
 // schemas. Removing either new field must reproduce the layout from the branch that
 // did not add it. Any subsequent Session change still fails the layout comparison.
-var sessionWireLayout = uint64(0x71f622dac0a01a73)
+var sessionWireLayout = uint64(0xb8882e8568ca1de9)
 
 var sessionWireCurrent = sessionLayout() == sessionWireLayout && hierarchyLayout() == hierarchyWireLayout
 
@@ -37,14 +39,14 @@ func sessionLayout() uint64 {
 // too, each type under its own layout hash: while one's fields differ from the ones written here, its values are left to
 // the reflect encoder (value), the rest of the session still written here.
 const (
-	backgroundWireLayout   = 0x44955fb8a9be769e
+	backgroundWireLayout   = 0x85eb0f1b026c3856
 	subagentWireLayout     = 0xbf84f2ee699de074
 	workflowToolWireLayout = 0x56c71f2c71223998
 )
 
 // hierarchyWireLayout is the layout hash of SessionHierarchy and SessionChildren, whose members appendSession writes
 // on the row: while either differs, appendSession leaves every session to the reflect encoder, as for sessionWireLayout.
-const hierarchyWireLayout = 0xc5cc2cba13454de4
+const hierarchyWireLayout = 0x9eb897ff2a945771
 
 // hierarchyLayout hashes SessionHierarchy's fields, then SessionChildren's.
 func hierarchyLayout() uint64 {
@@ -160,8 +162,17 @@ func appendSession(b []byte, s *Session) ([]byte, bool) {
 	if s.UltracodeLostAt != nil {
 		w.time(`"ultracode_lost_at":`, *s.UltracodeLostAt)
 	}
-	if s.PendingSwitch != nil {
-		w.value(`"pending_switch":`, s.PendingSwitch)
+	if s.SessionPending != nil {
+		if s.PendingPermissionMode != nil {
+			w.str(`"pending_permission_mode":`, *s.PendingPermissionMode, false)
+		}
+		w.boolean(`"permission_change_failed":`, s.PermissionChangeFailed, true)
+	}
+	if pending := s.PendingSwitchValue(); pending != nil {
+		w.value(`"pending_switch":`, pending)
+	}
+	if pending := s.PendingModelValue(); pending != nil {
+		w.value(`"pending_model":`, pending)
 	}
 	w.integer(`"context_tokens":`, int64(s.ContextTokens), true)
 	w.integer(`"context_window":`, int64(s.ContextWindow), true)
@@ -344,6 +355,10 @@ func appendSession(b []byte, s *Session) ([]byte, bool) {
 		}
 		w.boolean(`"deleted":`, h.Deleted, true)
 		w.integer(`"output_tokens":`, int64(h.OutputTokens), true)
+		if len(h.QueuedUnconfirmed) > 0 {
+			w.value(`"queued_unconfirmed":`, &h.QueuedUnconfirmed)
+		}
+		w.clientMsgIDs(`"withdrawn_queued_ids":`, h.WithdrawnQueuedIDs)
 		if h.View != nil {
 			w.value(`"view":`, h.View)
 		}
@@ -362,16 +377,27 @@ func appendSession(b []byte, s *Session) ([]byte, bool) {
 			w.value(`"route_lease":`, h.RouteLease)
 		}
 		w.boolean(`"external_turn":`, h.ExternalTurn, true)
+		w.boolean(`"goal_turn":`, h.GoalTurn, true)
 		if h.ArchiveSource != nil {
 			w.value(`"archive_source":`, h.ArchiveSource)
 		}
 		w.boolean(`"agent_introduced":`, h.AgentIntroduced, true)
+		w.boolean(`"listed_in_agents":`, h.ListedInAgents, true)
+		w.boolean(`"scheduled_run":`, h.ScheduledRun, true)
+		w.boolean(`"runtime_dispatch":`, h.RuntimeDispatch, true)
+		w.boolean(`"runtime_followup":`, h.RuntimeFollowup, true)
+		if h.BackgroundUnread != BoolUnset {
+			w.boolean(`"background_unread":`, h.BackgroundUnread == BoolTrue, false)
+		}
 		if h.TopicSummary != nil {
 			w.value(`"topic_summary":`, h.TopicSummary)
 		}
 		w.str(`"execution_machine_id":`, string(h.ExecutionMachineID), true)
 		w.str(`"activity_summary":`, h.ActivitySummary, true)
 		w.str(`"activity_original":`, h.ActivityOriginal, true)
+		w.str(`"current_cwd":`, h.CurrentCwd, true)
+		w.str(`"current_worktree":`, h.CurrentWorktree, true)
+		w.str(`"current_branch":`, h.CurrentBranch, true)
 	}
 	w.currentSummary(s)
 	w.boolean(legacyStartedMember, s.StartedByPersona, false) // sessionWire's legacy key (compatibility.go)
@@ -430,6 +456,22 @@ func (w *wireWriter) strs(k string, v []string) {
 			w.b = append(w.b, ',')
 		}
 		w.b = appendWireString(w.b, s)
+	}
+	w.b = append(w.b, ']')
+}
+
+// clientMsgIDs writes a []wireids.ClientMsgID under omitempty: nothing for an empty one.
+func (w *wireWriter) clientMsgIDs(k string, v []wireids.ClientMsgID) {
+	if len(v) == 0 {
+		return
+	}
+	w.key(k)
+	w.b = append(w.b, '[')
+	for i, id := range v {
+		if i > 0 {
+			w.b = append(w.b, ',')
+		}
+		w.b = appendWireString(w.b, string(id))
 	}
 	w.b = append(w.b, ']')
 }
@@ -499,6 +541,7 @@ func (w *wireWriter) backgroundTasks(list []BackgroundTask) {
 			w.integer(`"exit_code":`, int64(*t.ExitCode), false)
 		}
 		w.boolean(`"moved_from_foreground":`, t.MovedFromForeground, true)
+		w.boolean(`"daemon":`, t.Daemon, true)
 		w.close()
 	}
 	w.b = append(w.b, ']')

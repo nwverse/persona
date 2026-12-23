@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/db"
 	"testing"
 	"testing/synctest"
 
@@ -31,7 +30,7 @@ func TestReadonlyTaskReportDoesNotAskUser(t *testing.T) {
 		agent := todo.Agents[0]
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		args := json.RawMessage(`{"kind":"done","text":"Inspection complete; no files changed."}`)
+		args := json.RawMessage(`{"kind":"done","findings":[],"text":"Inspection complete; no files changed."}`)
 		ix := proto.Interaction{ID: "readonly-report", MachineID: agent.MachineID, SessionID: agent.SessionID,
 			Kind: proto.IxPermission, ToolName: "mcp__persona__report_to_supervisor", ToolInput: args}
 		done := make(chan proto.Resolution, 1)
@@ -102,7 +101,7 @@ func TestReadonlyReportKeepsOtherApprovals(t *testing.T) {
 				"Bash", "other Persona tool", "other legacy tool", "other MCP server", "unqualified report", "report suffix", "other interaction kind", "unstarted plan"} {
 				t.Run(name, func(t *testing.T) {
 					synctest.Test(t, func(t *testing.T) {
-						s, _ := readonlyTaskService(t)
+						s, f := readonlyTaskService(t)
 						if name != "unsupervised task" {
 							setSettings(t, s, func(v *Settings) { v.Main = "readonly-chat" })
 						}
@@ -134,6 +133,7 @@ func TestReadonlyReportKeepsOtherApprovals(t *testing.T) {
 							if err != nil {
 								t.Fatal(err)
 							}
+							f.listSession(agent.MachineID, agent.SessionID)
 							e.must("PUT", "/api/v1/todos/"+other.ID+"/agents/"+agent.MachineID+"/"+agent.SessionID, "")
 							s.superviseTodo(context.Background(), other.ID, "readonly-chat", nil, 0)
 						case "Bash":
@@ -192,7 +192,7 @@ func TestReadonlyWorkerReportReachesLeader(t *testing.T) {
 			startTaskLeader(t, s, f)
 			worker := planWorker(t, s, f, map[string]any{"readonly": true})
 			agent := worker.Agents[0]
-			args := json.RawMessage(`{"kind":"done","text":"Inspection complete; no files changed."}`)
+			args := json.RawMessage(`{"kind":"done","findings":[],"text":"Inspection complete; no files changed."}`)
 			assertReadonlyReportAllowed(t, s, proto.Interaction{ID: "worker-report", MachineID: agent.MachineID,
 				SessionID: agent.SessionID, Kind: proto.IxPermission, OutwardWrite: true, ToolName: toolName, ToolInput: args, Resumable: true})
 			if res := s.mcpCall(context.Background(), agent.MachineID, agent.SessionID, "report_to_supervisor", args, false); res.IsError {
@@ -211,11 +211,7 @@ func TestReadonlyWorkerReportReachesLeader(t *testing.T) {
 
 func TestReadonlyTaskReportAfterRestart(t *testing.T) {
 	ctx := context.Background()
-	database, err := db.Open(ctx, newMigratedDatabase(t, db.ManagerSet), db.ManagerSet)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(database.Close)
+	database := managerDB(t)
 	for _, reuse := range []bool{false, true} {
 		t.Run(fmt.Sprintf("reuse=%v", reuse), func(t *testing.T) {
 			s, _ := newQuietServiceOn(t, database)
@@ -256,7 +252,7 @@ func TestReadonlyTaskReportAfterRestart(t *testing.T) {
 					assertReadonlyReportAllowed(t, restarted, ix)
 				}
 				if res := restarted.mcpCall(ctx, agent.MachineID, agent.SessionID, "report_to_supervisor",
-					json.RawMessage(`{"kind":"done","text":"Persistent inspection complete."}`), false); res.IsError {
+					json.RawMessage(`{"kind":"done","findings":[],"text":"Persistent inspection complete."}`), false); res.IsError {
 					t.Fatalf("report after restart failed: %+v", res)
 				}
 				items, _, err := restarted.feed(ctx, conversation, time.Time{})
@@ -287,11 +283,7 @@ func TestReadonlyTaskReportAfterRestart(t *testing.T) {
 
 func TestReadonlyLeaderReportAfterRestart(t *testing.T) {
 	ctx := context.Background()
-	database, err := db.Open(ctx, newMigratedDatabase(t, db.ManagerSet), db.ManagerSet)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(database.Close)
+	database := managerDB(t)
 	s, f := newQuietServiceOn(t, database)
 	startTaskLeader(t, s, f)
 	worker := planWorker(t, s, f, map[string]any{"readonly": true})
@@ -326,7 +318,7 @@ func TestReadonlyLeaderReportAfterRestart(t *testing.T) {
 		})
 	}
 	res := restarted.mcpCall(ctx, agent.MachineID, agent.SessionID, "report_to_supervisor",
-		json.RawMessage(`{"kind":"done","text":"Persistent leader inspection complete."}`), false)
+		json.RawMessage(`{"kind":"done","findings":[],"text":"Persistent leader inspection complete."}`), false)
 	if res.IsError {
 		t.Fatalf("worker report failed: %+v", res)
 	}

@@ -311,7 +311,7 @@ private struct SiblingList: View {
                                 (Text(s.stateLabel(muted: model.isMuted(s))).foregroundStyle(s.stateTone(muted: model.isMuted(s)).text)
                                     + Text(titleDetail.map { " · " + $0 } ?? "").foregroundStyle(.secondary)
                                     + Text(role?.launcher == true ? String(localized: " · Started It") : "").foregroundStyle(.secondary)
-                                    + Text(Fmt.model(s.model).map { " · " + $0 } ?? "").foregroundStyle(.secondary))
+                                    + Text(Fmt.model(s.shownModel).map { " · " + $0 } ?? "").foregroundStyle(.secondary))
                                     .font(Theme.Font.label).lineLimit(1).truncationMode(.tail)
                             }
                             Spacer(minLength: 8)
@@ -325,7 +325,7 @@ private struct SiblingList: View {
                         .contentShape(.rect)
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel(String(localized: "\(label)\(role?.launcher == true ? String(localized: " (starter)") : ""), \(s.stateLabel(muted: model.isMuted(s)))") + (Fmt.model(s.model).map { String(localized: ", \($0)") } ?? ""))
+                    .accessibilityLabel(String(localized: "\(label)\(role?.launcher == true ? String(localized: " (starter)") : ""), \(s.stateLabel(muted: model.isMuted(s)))") + (Fmt.model(s.shownModel).map { String(localized: ", \($0)") } ?? ""))
                     .accessibilityAddTraits(on ? .isSelected : [])
                     .listRowInsets(EdgeInsets())
                     .listRowSeparator(.hidden)
@@ -416,7 +416,7 @@ struct SpaceView: View {
                 }
                 LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
                     ForEach(sessions) { s in
-                        NavigationLink(value: s.key) { SlotCard(session: s, pending: model.interactions(for: s.key).count, muted: model.isMuted(s), pane: roles[s.key], preferHerdrTabName: model.prefersHerdrTabName(for: s)) }
+                        NavigationLink(value: s.key) { SlotCard(session: s, pending: model.interactions(for: s.key).filter(\.answerableHere).count, muted: model.isMuted(s), pane: roles[s.key], preferHerdrTabName: model.prefersHerdrTabName(for: s)) }
                             .buttonStyle(.plain)
                     }
                     Button { showNew = true } label: {
@@ -509,7 +509,7 @@ struct SlotCard: View {
                 Text(t).font(Theme.Font.label).foregroundStyle(.secondary).lineLimit(3)
             }
             Spacer(minLength: 0)
-            if let m = Fmt.model(session.model) { Text(m).font(Theme.Font.label).foregroundStyle(.tertiary).lineLimit(1) }
+            if let m = Fmt.model(session.shownModel) { Text(m).font(Theme.Font.label).foregroundStyle(.tertiary).lineLimit(1) }
         }
         .scaledFrame(minWidth: 0, maxWidth: .infinity, minHeight: Theme.Size.box150, alignment: .topLeading)
         .card(padding: 12)

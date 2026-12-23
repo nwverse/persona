@@ -81,6 +81,24 @@ type searchMeta struct {
 	EditTime   json.RawMessage `json:"edit_time"`
 }
 
+func (r *run) finishSearchPass(resource string, since, newest int64, passHits, windowsChecked, prevZeroRuns int) {
+	zeroRuns := 0
+	if passHits == 0 {
+		zeroRuns = prevZeroRuns + 1
+	}
+	raw, _ := json.Marshal(docSearchProgress{
+		Version:        searchProgressV2,
+		Done:           true,
+		Since:          since,
+		Newest:         newest,
+		LastRunAt:      r.start.Unix(),
+		LastHits:       passHits,
+		WindowsChecked: windowsChecked,
+		ZeroRuns:       zeroRuns,
+	})
+	r.moveCursor(resource, string(raw))
+}
+
 // readDocSearch finds documents and wiki pages the owner can read (including documents shared with them outside their
 // own Drive) by slicing POST /open-apis/search/v2/doc_wiki/search into bounded open_time windows on both doc_filter
 // and wiki_filter. Using open_time avoids unfiltered empty-query search returning 0 or truncating on enterprise
@@ -180,80 +198,68 @@ func (r *run) readDocSearch(ctx context.Context) error {
 			next.Page = ""
 			next.WindowHits = 0
 		}
-		zeroRuns := 0
-		if next.PassHits == 0 {
-			zeroRuns = next.ZeroRuns + 1
-		}
-		save(docSearchProgress{
-			Version:        searchProgressV2,
-			Done:           true,
-			Since:          next.Started,
-			Newest:         walkCursor(next.Newest, 0, r.start),
-			LastRunAt:      r.start.Unix(),
-			LastHits:       next.PassHits,
-			WindowsChecked: next.PassWindows,
-			ZeroRuns:       zeroRuns,
-		})
+		r.finishSearchPass(resource, next.Started, walkCursor(next.Newest, 0, r.start), next.PassHits, next.PassWindows, next.ZeroRuns)
 		return nil
 	}
-	baseSince := prog.Since
-	if baseSince == 0 {
-		baseSince = prog.Newest
+	// Incremental pass: single bounded window [Since - editOverlap, Started] across phases.
+	inc := prog
+	if inc.Started == 0 {
+		if inc.Since == 0 {
+			inc.Since = inc.Newest
+		}
+		inc.Started = r.start.Unix()
+		inc.Phase = 0
+		inc.Page = ""
+		inc.PassHits = 0
 	}
-	winStart := max(baseSince-int64(editOverlap/time.Second), 0)
-	winEnd := r.start.Unix()
+	winStart := max(inc.Since-int64(editOverlap/time.Second), 0)
+	winEnd := inc.Started
 	if winEnd < winStart {
 		winEnd = winStart
+		inc.Started = winEnd
 	}
-	newest, hits, pages := prog.Newest, 0, 0
-	for phase := 0; phase < phaseCount; phase++ {
-		page := ""
-		restarted := false
-		for pages < docSearchIncPages {
-			if r.overBudget() {
-				r.partial = true
-				return nil // the cursor stays: the next pass reads the incremental window again
+	restarted := false
+	for pages := 0; inc.Phase < phaseCount; {
+		if r.overBudget() || pages >= docSearchIncPages {
+			r.partial = true
+			if prog.Started != 0 || inc.Phase > 0 || inc.Page != "" {
+				inc.LastRunAt = r.start.Unix()
+				save(inc)
 			}
-			units, more, tok, err := r.searchDocsWindow(ctx, phase, winStart, winEnd, page)
-			if err != nil {
-				if page != "" && !restarted && isStalePageTokenError(err) {
-					page = ""
-					restarted = true
-					continue
-				}
-				return r.settle(ctx, resource, err)
-			}
-			pages++
-			seen, err := r.searchHits(ctx, phase, units)
-			if err != nil {
-				return r.settle(ctx, resource, err)
-			}
-			if r.overBudget() {
-				r.partial = true
-				return nil // this page stopped part way: the cursor stays so the next pass reads it again
-			}
-			hits += len(units)
-			newest = max(newest, seen)
-			if !more || tok == "" {
-				break
-			}
-			page = tok
+			return nil
 		}
+		units, more, tok, err := r.searchDocsWindow(ctx, inc.Phase, winStart, winEnd, inc.Page)
+		if err != nil {
+			if inc.Page != "" && !restarted && isStalePageTokenError(err) {
+				inc.Page = ""
+				restarted = true
+				continue
+			}
+			return r.settle(ctx, resource, err)
+		}
+		pages++
+		seen, err := r.searchHits(ctx, inc.Phase, units)
+		if err != nil {
+			return r.settle(ctx, resource, err)
+		}
+		if r.overBudget() {
+			r.partial = true
+			if prog.Started != 0 || inc.Phase > 0 || inc.Page != "" {
+				inc.LastRunAt = r.start.Unix()
+				save(inc)
+			}
+			return nil // this page stopped part way: resume here on the next pass
+		}
+		inc.PassHits += len(units)
+		inc.Newest = max(inc.Newest, seen)
+		if more && tok != "" {
+			inc.Page = tok
+			continue
+		}
+		inc.Phase, inc.Page = inc.Phase+1, ""
+		restarted = false
 	}
-	zeroRuns := 0
-	if hits == 0 {
-		zeroRuns = prog.ZeroRuns + 1
-	}
-	save(docSearchProgress{
-		Version:        searchProgressV2,
-		Done:           true,
-		Since:          winEnd,
-		Newest:         newest,
-		LastRunAt:      winEnd,
-		LastHits:       hits,
-		WindowsChecked: 1,
-		ZeroRuns:       zeroRuns,
-	})
+	r.finishSearchPass(resource, inc.Started, inc.Newest, inc.PassHits, 1, prog.ZeroRuns)
 	return nil
 }
 
@@ -452,24 +458,7 @@ func looseUnix(raw json.RawMessage) int64 {
 //   - 0: create_time window alone (all minutes visible to the user in that window)
 //   - 1: owner_ids=[owner] + create_time window
 //   - 2: participant_ids=[owner] + create_time window
-type minuteSearchProgress struct {
-	Version        int    `json:"v,omitempty"`
-	Done           bool   `json:"done,omitempty"`
-	WindowEnd      int64  `json:"window_end,omitempty"`
-	Floor          int64  `json:"floor,omitempty"`
-	Phase          int    `json:"phase,omitempty"`
-	Page           string `json:"page,omitempty"`
-	EmptyWindows   int    `json:"empty_windows,omitempty"`
-	WindowHits     int    `json:"window_hits,omitempty"`
-	Since          int64  `json:"since,omitempty"`
-	Started        int64  `json:"started,omitempty"`
-	LastRunAt      int64  `json:"last_run_at,omitempty"`
-	LastHits       int    `json:"last_hits"`
-	WindowsChecked int    `json:"windows_checked,omitempty"`
-	ZeroRuns       int    `json:"zero_runs,omitempty"`
-	PassHits       int    `json:"pass_hits,omitempty"`
-	PassWindows    int    `json:"pass_windows,omitempty"`
-}
+type minuteSearchProgress = docSearchProgress
 
 // readMinuteSearch lists accessible minutes in bounded create_time windows (newest first) and reads each with its
 // transcript, keyed by its token like a linked one. Every request carries an explicit create_time window so enterprise
@@ -585,19 +574,7 @@ func (r *run) readMinuteSearch(ctx context.Context) error {
 			next.Page = ""
 			next.WindowHits = 0
 		}
-		zeroRuns := 0
-		if next.PassHits == 0 {
-			zeroRuns = next.ZeroRuns + 1
-		}
-		save(minuteSearchProgress{
-			Version:        searchProgressV2,
-			Done:           true,
-			Since:          next.Started,
-			LastRunAt:      r.start.Unix(),
-			LastHits:       next.PassHits,
-			WindowsChecked: next.PassWindows,
-			ZeroRuns:       zeroRuns,
-		})
+		r.finishSearchPass(resource, next.Started, 0, next.PassHits, next.PassWindows, next.ZeroRuns)
 		return nil
 	}
 
@@ -613,13 +590,16 @@ func (r *run) readMinuteSearch(ctx context.Context) error {
 	winEnd := inc.Started
 	if winEnd < winStart {
 		winEnd = winStart
+		inc.Started = winEnd
 	}
 	restarted := false
 	for pages := 0; inc.Phase < phaseCount; {
 		if r.overBudget() || pages >= minuteSearchPages {
 			r.partial = true
-			inc.LastRunAt = r.start.Unix()
-			save(inc)
+			if prog.Started != 0 || inc.Phase > 0 || inc.Page != "" {
+				inc.LastRunAt = r.start.Unix()
+				save(inc)
+			}
 			return nil
 		}
 		items, more, tok, err := r.searchMinutesWindow(ctx, inc.Phase, winStart, winEnd, inc.Page)
@@ -638,8 +618,10 @@ func (r *run) readMinuteSearch(ctx context.Context) error {
 		}
 		if over || r.overBudget() {
 			r.partial = true
-			inc.LastRunAt = r.start.Unix()
-			save(inc)
+			if prog.Started != 0 || inc.Phase > 0 || inc.Page != "" {
+				inc.LastRunAt = r.start.Unix()
+				save(inc)
+			}
 			return nil
 		}
 		inc.PassHits += len(items)
@@ -650,19 +632,7 @@ func (r *run) readMinuteSearch(ctx context.Context) error {
 		inc.Phase, inc.Page = inc.Phase+1, ""
 		restarted = false
 	}
-	zeroRuns := 0
-	if inc.PassHits == 0 {
-		zeroRuns = prog.ZeroRuns + 1
-	}
-	save(minuteSearchProgress{
-		Version:        searchProgressV2,
-		Done:           true,
-		Since:          inc.Started,
-		LastRunAt:      r.start.Unix(),
-		LastHits:       inc.PassHits,
-		WindowsChecked: 1,
-		ZeroRuns:       zeroRuns,
-	})
+	r.finishSearchPass(resource, inc.Started, 0, inc.PassHits, 1, prog.ZeroRuns)
 	return nil
 }
 

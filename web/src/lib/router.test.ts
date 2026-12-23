@@ -137,9 +137,25 @@ describe("an address that is no page (web usability audit item 42)", () => {
   it("leaves every page's own address alone", () => {
     expect(parse("/")).toEqual({ name: "persona" });
     expect(parse("/overview")).toEqual({ name: "home" });
+    expect(parse("/notifications/record")).toEqual({ name: "inbox", view: "history", focus: "record" });
+    expect(parse("/plugin/example/page")).toEqual(parse("/extension/example/page"));
+    for (const [path, name] of [
+      ["/s/m/session", "session"], ["/t/m/space/slot", "tab"], ["/requests/request", "request"],
+      ["/lark-oauth", "lark-oauth"], ["/review-center", "review-center"], ["/tracks/new", "track-new"],
+      ["/starred", "starred"], ["/published", "published"], ["/artifacts/sign-in", "artifact-sign-in"],
+      ["/file", "file-open"], ["/space/m/work", "space"], ["/shell", "shell"], ["/compare/pair", "compare"],
+      ["/split", "split"], ["/extension/example/page", "extension"], ["/tasks", "tasks"],
+    ]) expect(parse(path).name, path).toBe(name);
     for (const path of ["/inbox", "/inbox/nope", "/messages", "/messages/oc_1", "/kb", "/kb/x/y", "/todos", "/settings", "/machines", "/machines/nope", "/a", "/a/nope", "/agents", "/agents/archived", "/history", ...(HEALTH ? ["/health"] : []), "/routines", "/assistant", "/terminal", "/subscriptions", "/workspace-board", "/plugin/x/y", "/persona/new", "/authorize-browser"]) {
       expect(parse(path).name, path).not.toBe("not-found");
     }
+  });
+
+  it("parses and serializes task report routes (#32747)", () => {
+    const route = parse("/report/t1/rpt_abc123", "manager=assistant");
+    expect(route).toEqual({ name: "report", todoId: "t1", reportId: "rpt_abc123", manager: "assistant" });
+    expect(routePath(route)).toBe("/report/t1/rpt_abc123?manager=assistant");
+    expect(parse("/report/t1/rpt_x")).toEqual({ name: "report", todoId: "t1", reportId: "rpt_x" });
   });
 
   it("parses authorize-browser from path or hash fragment (#19490)", async () => {
@@ -148,6 +164,17 @@ describe("an address that is no page (web usability audit item 42)", () => {
     expect(parse("/", "", "#/authorize-browser?request=req-2")).toEqual({ name: "authorize-browser", request: "req-2" });
     expect(parse("/", "", "#/authorize-browser")).toEqual({ name: "authorize-browser" });
     expect(routePath({ name: "authorize-browser", request: "req-1" })).toBe("/authorize-browser?request=req-1");
+  });
+
+  it("parses /artifacts/sign-in with return_to", () => {
+    expect(parse("/artifacts/sign-in", "?return_to=%2Fs%2Ftok_1%2Fsub%3Fa%3D1")).toEqual({
+      name: "artifact-sign-in",
+      returnTo: "/s/tok_1/sub?a=1",
+    });
+    expect(parse("/artifacts/sign-in")).toEqual({ name: "artifact-sign-in" });
+    expect(routePath({ name: "artifact-sign-in", returnTo: "/s/tok_1/" })).toBe("/artifacts/sign-in?return_to=%2Fs%2Ftok_1%2F");
+    expect(routePath({ name: "artifact-sign-in" })).toBe("/artifacts/sign-in");
+    expect(parse("/artifacts/other").name).toBe("not-found");
   });
 });
 
@@ -185,5 +212,21 @@ describe("the Terminal page's address (/shell)", () => {
     expect(routePath({ name: "shell", mid: "my mac", id: "pane:w9:p1" })).toBe("/shell/my%20mac/pane%3Aw9%3Ap1");
     // a shell without its computer names nothing: the page itself
     expect(routePath({ name: "shell", id: "pane:w9:p1" })).toBe("/shell");
+  });
+});
+
+describe("standalone task detail addresses", () => {
+  it("reads and writes ?standalone=1 only when a task id is present", () => {
+    expect(parse("/todos", "?id=t-ask&standalone=1")).toEqual({ name: "todos", id: "t-ask", standalone: true });
+    expect(routePath({ name: "todos", id: "t-ask", standalone: true })).toBe("/todos?id=t-ask&standalone=1");
+    expect(parse("/tasks/t-ask", "?standalone=1")).toEqual({ name: "tasks", id: "t-ask", standalone: true });
+    expect(routePath({ name: "tasks", id: "t-ask", standalone: true })).toBe("/tasks/t-ask?standalone=1");
+    expect(parse("/tasks/t-ask", "?manager=work&standalone=1")).toEqual({ name: "tasks", id: "t-ask", manager: "work", standalone: true });
+    expect(routePath({ name: "tasks", id: "t-ask", manager: "work", standalone: true })).toBe("/tasks/t-ask?manager=work&standalone=1");
+    // Without an id, standalone is ignored so list routes never hide the list.
+    expect(parse("/tasks", "?standalone=1")).toEqual({ name: "tasks" });
+    expect(parse("/todos", "?standalone=1")).toEqual({ name: "todos" });
+    expect(routePath({ name: "tasks", standalone: true })).toBe("/tasks");
+    expect(routePath({ name: "todos", standalone: true })).toBe("/todos");
   });
 });

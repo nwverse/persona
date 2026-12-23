@@ -5,34 +5,30 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // sessionUnresolvedApproval reports whether session c has an unresolved approval or owner interaction.
 func (s *Service) sessionUnresolvedApproval(c proto.Session) bool {
-	if c.PendingInteractions > 0 || c.Status == proto.StatusBlocked {
-		return true
-	}
-	if c.MachineID != "" && c.SessionID != "" {
-		for _, ix := range s.pendingInteractions() {
-			if ix.MachineID == c.MachineID && ix.SessionID == c.SessionID {
-				return true
-			}
-		}
-	}
-	return false
+	return permconfirm.SessionUnresolvedApproval(c, s.pendingInteractions())
 }
 
 type todoPredecessorInfo struct {
-	agent        TodoAgent
-	session      proto.Session
-	hasSess      bool
-	planLauncher string
-	planPerm     string
-	planReadonly bool
+	agent         TodoAgent
+	session       proto.Session
+	hasSess       bool
+	planLauncher  string
+	planModel     string
+	tier          string
+	planPerm      string
+	planReadonly  bool
+	boundReadonly bool
 }
 
 // todoPredecessor returns the active (or most recently linked) Agent for todo, with its live/decorated
@@ -59,13 +55,25 @@ func (s *Service) todoPredecessor(ctx context.Context, todo Todo) (todoPredecess
 	} else if c, ok := s.session(ctx, picked.MachineID, picked.SessionID); ok {
 		info.session, info.hasSess = c, true
 	}
-	if strings.TrimSpace(info.session.PermissionMode) == "" || strings.TrimSpace(info.session.Launcher) == "" {
+	if r, ok := s.resolvedLaunchFor(ctx, picked.MachineID, picked.SessionID); ok {
+		info.planLauncher, info.planModel, info.tier = r.LegacyLauncher, r.EffectiveModel(), r.Preset
+		// Enforced read-only Claude uses native "default" while the node
+		// enforces the read-only boundary. The exact assignment still matters.
+		info.boundReadonly = r.Todo == todo.ID && r.Capability == "readonly"
+	}
+	info.planReadonly = s.todoStages(ctx)[todo.ID].Readonly || strings.TrimSpace(info.session.PermissionMode) == "plan"
+	if info.tier == "" || info.model() == "" || strings.TrimSpace(info.session.PermissionMode) == "" || strings.TrimSpace(info.session.Launcher) == "" || !info.planReadonly {
 		if p, idx, err := s.currentPlanAssignment(ctx, todo); err == nil && p != nil && idx >= 0 && idx < len(p.Tasks) {
 			pt := p.Tasks[idx]
-			info.planLauncher = strings.TrimSpace(pt.Launcher)
+			info.planLauncher = cmp.Or(info.planLauncher, strings.TrimSpace(pt.Launcher))
+			if pt.Resolved != nil {
+				info.planModel = cmp.Or(info.planModel, pt.Resolved.EffectiveModel())
+				info.tier = cmp.Or(info.tier, pt.Resolved.Preset)
+			}
+			info.planModel, info.tier = cmp.Or(info.planModel, strings.TrimSpace(pt.Model)), cmp.Or(info.tier, strings.TrimSpace(pt.Tier))
+			info.planReadonly = info.planReadonly || pt.Readonly
 			if strings.TrimSpace(info.session.PermissionMode) == "" {
 				info.planPerm = strings.TrimSpace(cmp.Or(pt.StartPermission, pt.Permission))
-				info.planReadonly = pt.Readonly
 				if info.planPerm == "" && info.planReadonly {
 					info.planPerm = "plan"
 				}
@@ -75,85 +83,68 @@ func (s *Service) todoPredecessor(ctx context.Context, todo Todo) (todoPredecess
 	return info, true
 }
 
+func (p todoPredecessorInfo) executionNeedsApproval() bool {
+	return p.boundReadonly || p.planReadonly || p.permission() == proto.ModePlan
+}
+
+func (p todoPredecessorInfo) model() string {
+	return permconfirm.PredecessorModel(p.session, p.planModel)
+}
+
 func (p todoPredecessorInfo) launcher() string {
-	if p.hasSess && p.session.Launcher != "" {
-		return p.session.Launcher
-	}
-	if p.planLauncher != "" {
-		return p.planLauncher
-	}
-	if p.hasSess && p.session.Agent != "" {
-		return p.session.Agent
-	}
-	if p.agent.Agent != "" {
-		return p.agent.Agent
-	}
-	return "claude"
+	return permconfirm.PredecessorLauncher(p.hasSess, p.session, p.planLauncher, p.agent.Agent)
 }
 
 func (p todoPredecessorInfo) agentKind() string {
-	if p.hasSess && p.session.Agent != "" {
-		return p.session.Agent
-	}
-	if p.agent.Agent != "" {
-		return p.agent.Agent
-	}
-	return "claude"
+	return permconfirm.PredecessorAgentKind(p.hasSess, p.session, p.agent.Agent)
 }
 
 func (p todoPredecessorInfo) cwd() string {
-	if p.hasSess && p.session.Cwd != "" {
-		return p.session.Cwd
-	}
-	return p.agent.Cwd
+	return permconfirm.PredecessorCwd(p.hasSess, p.session, p.agent.Cwd)
 }
 
 func (p todoPredecessorInfo) permission() string {
-	if p.hasSess {
-		if m := strings.TrimSpace(p.session.PermissionMode); m != "" {
-			return m
-		}
-	}
-	if p.planPerm != "" {
-		return p.planPerm
-	}
-	if p.planReadonly {
-		return "plan"
-	}
-	return ""
+	return permconfirm.PredecessorPermission(p.hasSess, p.session, p.planPerm, p.planReadonly)
 }
 
 type continuationSwitch struct {
 	machineChanged  bool
 	launcherChanged bool
+	modelChanged    bool
 }
 
 func (c continuationSwitch) any() bool {
-	return c.machineChanged || c.launcherChanged
+	return c.machineChanged || c.launcherChanged || c.modelChanged
 }
 
-// continuationSwitchKind classifies how continuing todo on (targetMachine, targetLauncher, targetAgent)
-// differs from its predecessor. Both machine moves and launcher/provider switches require auditable handoffs
-// and non-escalation checks.
-func (s *Service) continuationSwitchKind(ctx context.Context, todo Todo, targetMachine, targetLauncher, targetAgent string) continuationSwitch {
+// continuationSwitchKind classifies machine, launcher, model and role changes for the handoff and permission checks.
+func (s *Service) continuationSwitchKind(ctx context.Context, todo Todo, targetMachine, targetLauncher, targetAgent, model, tier string) continuationSwitch {
 	pred, ok := s.todoPredecessor(ctx, todo)
 	if !ok {
 		return continuationSwitch{}
 	}
-	return pred.switchTo(targetMachine, s.models().StartLauncher(ctx, strings.TrimSpace(targetLauncher)), targetAgent)
+	return s.classifyContinuationSwitch(ctx, pred, targetMachine, s.models().StartLauncher(ctx, strings.TrimSpace(targetLauncher)), targetAgent, model, tier)
 }
 
-func (p todoPredecessorInfo) switchTo(machine, launcher, agent string) continuationSwitch {
+func (s *Service) classifyContinuationSwitch(ctx context.Context, pred todoPredecessorInfo, machine, launcher, agent, model, tier string) continuationSwitch {
+	if !s.collaborationRolesEnabled(ctx) {
+		model, tier = "", ""
+	}
+	return pred.switchTo(machine, launcher, agent, model, tier)
+}
+
+func (p todoPredecessorInfo) switchTo(machine, launcher, agent, model, tier string) continuationSwitch {
 	return continuationSwitch{
 		machineChanged:  machine != "" && p.agent.MachineID != "" && machine != p.agent.MachineID,
 		launcherChanged: launcher != p.launcher() || agent != "" && agent != p.agentKind(),
+		modelChanged:    model != "" && p.model() != "" && model != p.model() || tier != "" && tier != p.tier,
 	}
 }
 
 // isProviderSwitchContinuation reports whether continuing todo on (targetMachine, targetLauncher)
 // moves work to another launcher, provider, or machine relative to its predecessor.
 func (s *Service) isProviderSwitchContinuation(ctx context.Context, todo Todo, targetMachine, targetLauncher string) bool {
-	return s.continuationSwitchKind(ctx, todo, targetMachine, targetLauncher, "").any()
+	return s.continuationSwitchKind(ctx, todo, targetMachine, targetLauncher, "", "", "").any()
 }
 
 // continuationNeedsOwner keeps implicit health detours and non-supervisory continuations behind
@@ -182,7 +173,7 @@ func (e handoffBlockerError) Text(l i18n.Lang) string {
 
 // checkContinuationBlockers enforces the unresolved-approval, unknown-agent-state,
 // and non-escalation invariants before a continuation or provider switch may proceed.
-func (s *Service) checkContinuationBlockers(ctx context.Context, todo Todo, targetPermission string, targetReadonly, isProviderSwitch bool) error {
+func (s *Service) checkContinuationBlockers(ctx context.Context, todo Todo, targetMachine, targetPermission string, targetReadonly, isProviderSwitch, ownerWritableApproval bool) error {
 	for _, a := range todo.Agents {
 		if !a.active() {
 			continue
@@ -205,7 +196,7 @@ func (s *Service) checkContinuationBlockers(ctx context.Context, todo Todo, targ
 		}
 		liveRow, isStopped, listed, listErr := s.todoAgentStopPresenceRow(ctx, a)
 		if listErr != nil {
-			return continuesAgentStateUnknownErr(todo.ID, a.MachineID, a.SessionID, listErr)
+			return continuesAgentStateUnknownErr("assistant-tools.continues_agent_state_unknown", todo.ID, a.MachineID, a.SessionID, listErr)
 		}
 		if !has {
 			if listed {
@@ -217,7 +208,7 @@ func (s *Service) checkContinuationBlockers(ctx context.Context, todo Todo, targ
 		if !isStopped && !listed {
 			if _, ok := s.device(ctx, a.MachineID); ok {
 				if s.probeUnlistedSession(ctx, a.MachineID, a.SessionID, false) != sessionPresenceMissing {
-					return continuesAgentStateUnknownErr(todo.ID, a.MachineID, a.SessionID, nil)
+					return continuesAgentStateUnknownErr("assistant-tools.continues_agent_state_unknown", todo.ID, a.MachineID, a.SessionID, nil)
 				}
 			}
 		}
@@ -231,21 +222,55 @@ func (s *Service) checkContinuationBlockers(ctx context.Context, todo Todo, targ
 	}
 	if isProviderSwitch {
 		if pred, ok := s.todoPredecessor(ctx, todo); ok {
-			return checkContinuationPermission(todo.ID, pred, targetPermission, targetReadonly)
+			return s.checkContinuationPermission(ctx, todo, pred, targetMachine, targetPermission, targetReadonly, ownerWritableApproval)
 		}
 	}
 	return nil
 }
 
-func checkContinuationPermission(todoID string, pred todoPredecessorInfo, permission string, readonly bool) error {
-	source := cmp.Or(pred.permission(), "default")
-	target := strings.TrimSpace(permission)
-	if (target != "" || readonly) && taskapp.PermissionRank(target, readonly) > taskapp.PermissionRank(source, pred.planReadonly) {
-		return handoffBlockerError{
-			code: "permission_escalation",
-			msg: fmt.Sprintf("provider switch cannot raise permissions on to-do %s from %q to %q",
-				todoID, source, cmp.Or(target, "default")),
-		}
+func (s *Service) continuationDecision(ctx context.Context, todo Todo, pred todoPredecessorInfo, decisionID string, scopeAt time.Time) (db.TodoDecisionRow, bool) {
+	store := s.todoDB()
+	if store == nil || decisionID == "" || pred.agent.LinkedAt.IsZero() {
+		return db.TodoDecisionRow{}, false
 	}
-	return nil
+	decisions, err := store.ListTodoDecisions(ctx, todo.ID, false)
+	if err != nil {
+		return db.TodoDecisionRow{}, false
+	}
+	return permconfirm.FindContinuationDecision(decisions, todo.ID, decisionID, pred.agent.MachineID, pred.agent.SessionID, askDecisionPrefix, pred.agent.LinkedAt, scopeAt)
+}
+
+func (s *Service) continuationExecution(ctx context.Context, todo Todo, pred todoPredecessorInfo) (db.TodoDecisionRow, bool) {
+	if !pred.executionNeedsApproval() || pred.agent.LinkedAt.IsZero() {
+		return db.TodoDecisionRow{}, false
+	}
+	brief, ok := s.briefOfTodo(todo.ID)
+	if !ok || brief.WorkModeNow != assistantwire.WorkModeExecute {
+		return db.TodoDecisionRow{}, false
+	}
+	for i := len(brief.Log) - 1; i >= 0; i-- {
+		event := brief.Log[i]
+		if event.Kind != briefEventScope {
+			continue
+		}
+		if event.Todo == todo.ID && event.WorkMode == assistantwire.WorkModeExecute &&
+			event.At.After(pred.agent.LinkedAt) && event.ScopeRevision.Equal(brief.scopeRevision()) {
+			return s.continuationDecision(ctx, todo, pred, event.DecisionID, event.At)
+		}
+		break
+	}
+	return db.TodoDecisionRow{}, false
+}
+
+func (s *Service) checkContinuationPermission(ctx context.Context, todo Todo, pred todoPredecessorInfo, machine, permission string, readonly, ownerWritableApproval bool) error {
+	grant, grantOK := s.continuationExecution(ctx, todo, pred)
+	if permconfirm.ContinuationPermissionAllowed(pred.permission(), permission, pred.planReadonly, readonly, ownerWritableApproval, pred.agent.MachineID, machine, grantOK, grant) {
+		return nil
+	}
+	s.autopull.ObserveGuard(todo.ID, supervisorOf(todo), true)
+	return handoffBlockerError{
+		code: "permission_escalation",
+		msg: fmt.Sprintf("permission_escalation: provider switch cannot raise permissions on to-do %s from %q to %q",
+			todo.ID, cmp.Or(pred.permission(), "default"), cmp.Or(strings.TrimSpace(permission), "default")),
+	}
 }

@@ -1,6 +1,6 @@
 import { SymbolGlyphModifier } from '@kit.ArkUI';
 import { pasteboard } from '@kit.BasicServicesKit';
-import { canMutateQueueIndex, ComposerQueueState, QueuedComposerItem } from '../core/ComposerQueue';
+import { canMoveQueueItem, canMutateQueueItem, canSendQueueNow, ComposerQueueState, QueuedComposerItem } from '../core/ComposerQueue';
 import { Colors } from '../design/Colors';
 import { IconActions } from '../design/IconActions';
 import { Motion } from '../design/Motion';
@@ -11,6 +11,15 @@ import { Tokens } from '../design/Tokens';
 import { toastCenter } from '../models/ToastCenter';
 import { Haptics } from '../platform/Haptics';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
+import type { RelayNotice } from '../models/RelayDelivery';
+
+export function showRelayNotice(notice: RelayNotice, count: number): void {
+  if (notice === 'queued') toastCenter.success(tr('relay_queued').replace('{count}', String(count)));
+  else if (notice === 'empty') toastCenter.info(tr('relay_empty'));
+  else if (notice === 'denied') toastCenter.error(tr('relay_denied'));
+  else if (notice === 'failed') toastCenter.error(tr('relay_failed'));
+  else toastCenter.error(tr('relay_unknown'));
+}
 
 /**
  * Unified composer-top queue dock strip matching iOS `ComposerTopSlot.swift` (#16247).
@@ -20,6 +29,9 @@ import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironm
 export struct ComposerTopStrip {
   @Require @Param queue: ComposerQueueState;
   @Param busy: boolean = false;
+  @Param relayKey: string = '';
+  @Param delivering: boolean = false;
+  @Event onDeliverRelays: (key: string) => void = () => {};
   @Event onSendNow: () => void = () => {};
   @Event onEditQueued: (index: number) => void = () => {};
   @Event onDeleteQueued: (index: number) => void = () => {};
@@ -63,7 +75,8 @@ export struct ComposerTopStrip {
   }
 
   private countBadgeLabel(): string {
-    return tr('composer_queued_count').replace('{count}', String(this.queue.items.length));
+    const count = this.queue.items.length > 0 ? this.queue.items.length : this.queue.awaitingProjectionCount;
+    return tr('composer_queued_count').replace('{count}', String(count));
   }
 
   @Builder ownItemMenu(item: QueuedComposerItem, index: number) {
@@ -72,7 +85,7 @@ export struct ComposerTopStrip {
         content: tr('composer_queue_edit'),
         symbolStartIcon: new SymbolGlyphModifier($r('sys.symbol.square_and_pencil'))
       })
-        .enabled(!this.busy)
+        .enabled(this.queue.editableQueue && !this.busy)
         .onClick(() => {
           Haptics.tap();
           this.onEditQueued(index);
@@ -84,7 +97,7 @@ export struct ComposerTopStrip {
           content: tr('composer_queue_move_up'),
           symbolStartIcon: new SymbolGlyphModifier(Symbols.up)
         })
-          .enabled(index > 0 && !this.busy)
+          .enabled(canMoveQueueItem(this.queue, index, -1) && !this.busy)
           .onClick(() => {
             Haptics.tap();
             this.onMoveQueued(index, -1);
@@ -95,7 +108,7 @@ export struct ComposerTopStrip {
           content: tr('composer_queue_move_down'),
           symbolStartIcon: new SymbolGlyphModifier(Symbols.down)
         })
-          .enabled(index < this.queue.ownCount - 1 && !this.busy)
+          .enabled(canMoveQueueItem(this.queue, index, 1) && !this.busy)
           .onClick(() => {
             Haptics.tap();
             this.onMoveQueued(index, 1);
@@ -115,13 +128,54 @@ export struct ComposerTopStrip {
         symbolStartIcon: new SymbolGlyphModifier(IconActions.symbol('delete'))
       })
         .contentFontColor(Colors.danger)
-        .enabled(!this.busy)
+        .enabled(this.queue.editableQueue && !this.busy)
         .onClick(() => {
           Haptics.tap();
           this.onDeleteQueued(index);
         })
         .id('composer.queue.delete.' + item.id)
     }
+  }
+
+  @Builder relayAction() {
+    Row({ space: Tokens.spaceS }) {
+      Text(tr('relay_waiting').replace('{count}', String(this.queue.items.filter(
+        (item: QueuedComposerItem) => item.relayed && item.noWake).length)))
+        .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('caption'))
+        .maxFontScale(Tokens.typeMaxScale('caption'))
+        .fontColor(Colors.secondary)
+        .layoutWeight(1)
+        .id('composer.relay.waiting')
+      Button({ type: ButtonType.Capsule }) {
+        Row({ space: Tokens.spaceXs }) {
+          if (this.delivering) {
+            LoadingProgress().width(Tokens.meta).height(Tokens.meta).color(Colors.secondary)
+          }
+          Text(tr(this.delivering ? 'relay_delivering' : 'relay_deliver'))
+            .fontSize(Tokens.typeSize('label', this.env.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('label'))
+            .maxFontScale(Tokens.typeMaxScale('label'))
+            .maxLines(1)
+            .fontWeight(FontWeight.Medium)
+            .fontColor(Colors.ink)
+        }
+      }
+      .padding({ left: Tokens.spaceM, right: Tokens.spaceM, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
+      .constraintSize({ minHeight: Tokens.controlBar })
+      .backgroundColor(Colors.control)
+      .accessibilityText(tr(this.delivering ? 'relay_delivering' : 'relay_deliver_label'))
+      .enabled(!this.busy && !this.delivering)
+      .onClick(() => {
+        if (this.busy || this.delivering || !this.relayKey) return;
+        Haptics.tap();
+        this.onDeliverRelays(this.relayKey);
+      })
+      .id('composer.relay.deliver')
+    }
+    .width('100%')
+    .padding({ left: Tokens.spaceS, right: Tokens.spaceXs, bottom: Tokens.spaceXs })
+    .alignItems(VerticalAlign.Center)
   }
 
   build() {
@@ -157,7 +211,7 @@ export struct ComposerTopStrip {
             }
             SymbolGlyph(Symbols.down)
               .fontSize('11vp')
-              .fontColor([Colors.tertiary])
+              .fontColor([Colors.secondary])
               .rotate({ angle: this.expanded ? 180 : 0 })
               .animation(Motion.state(this.env.reduceMotion))
           }
@@ -171,7 +225,7 @@ export struct ComposerTopStrip {
         .onClick(() => this.toggleExpanded())
         .id('composer.queue.toggle')
 
-        if (this.queue.steersQueue && this.queue.ownCount > 0) {
+        if (canSendQueueNow(this.queue)) {
           Button({ type: ButtonType.Capsule }) {
             Row({ space: Tokens.spaceXs }) {
               if (this.busy) {
@@ -215,7 +269,11 @@ export struct ComposerTopStrip {
       .alignItems(VerticalAlign.Center)
       .id('composer.queue.strip')
 
-      if (this.expanded) {
+      if (this.relayKey) {
+        this.relayAction()
+      }
+
+      if (this.expanded && this.queue.items.length > 0) {
         Scroll() {
           Column({ space: Tokens.spaceSm }) {
             ForEach(this.queue.items, (item: QueuedComposerItem, index: number) => {
@@ -243,8 +301,20 @@ export struct ComposerTopStrip {
                     .maxLines(3)
                     .textOverflow({ overflow: TextOverflow.Ellipsis })
                     .width('100%')
-                  if (item.relayed || item.sender) {
+                  if (item.relayed || item.sender || item.unconfirmed) {
                     Row({ space: Tokens.spaceSm }) {
+                      if (item.unconfirmed) {
+                        Text(tr('composer_queue_unconfirmed'))
+                          .fontSize(Tokens.typeSize('label', this.env.isCompactSlab))
+                          .minFontScale(Tokens.typeMinScale('label'))
+                          .maxFontScale(Tokens.typeMaxScale('label'))
+                          .fontWeight(FontWeight.Medium)
+                          .fontColor(Colors.secondary)
+                          .padding({ left: Tokens.spaceSm, right: Tokens.spaceSm, top: 1, bottom: 1 })
+                          .backgroundColor(Colors.control)
+                          .borderRadius(Tokens.radiusBadge)
+                          .id('composer.queue.unconfirmed.' + item.id)
+                      }
                       if (item.relayed) {
                         Text(tr('composer_queue_relayed'))
                           .fontSize(Tokens.typeSize('label', this.env.isCompactSlab))
@@ -268,19 +338,18 @@ export struct ComposerTopStrip {
                     }
                   }
                   if (item.relayed || index >= this.queue.ownCount) {
-                    Text(tr(item.noWake ? 'composer_queue_arrives_next' : 'composer_queue_arrives_turn_end'))
+                    Text(tr(item.deferred ? 'relay_arrives_later' : item.noWake ? 'composer_queue_arrives_next' : 'composer_queue_arrives_turn_end'))
                       .fontSize(Tokens.typeSize('label', this.env.isCompactSlab))
                       .minFontScale(Tokens.typeMinScale('label'))
                       .maxFontScale(Tokens.typeMaxScale('label'))
                       .fontColor(Colors.secondary)
-                      .maxLines(1)
-                      .textOverflow({ overflow: TextOverflow.Ellipsis })
+                      .width('100%')
                   }
                 }
                 .layoutWeight(1)
                 .alignItems(HorizontalAlign.Start)
 
-                if (canMutateQueueIndex(this.queue.ownCount, index) && !item.relayed) {
+                if (canMutateQueueItem(this.queue.ownCount, index, item.unconfirmed === true) && !item.relayed) {
                   Button({ type: ButtonType.Circle }) {
                     Row({ space: 3 }) {
                       ForEach([0, 1, 2], (_dot: number) => {
@@ -325,10 +394,14 @@ export struct ComposerTopStrip {
                 color: Colors.hairlineGlass,
                 radius: Tokens.radiusCard
               })
-            }, (item: QueuedComposerItem, index: number) => item.id + ':' + String(index) + ':' + item.text)
+            }, (item: QueuedComposerItem, index: number) => JSON.stringify([
+              item.id, index, item.text, item.relayed, item.sender, item.noWake, item.deferred, item.unconfirmed,
+              this.queue.ownCount, this.queue.unconfirmedCount, this.queue.sendableOwnCount, this.queue.awaitingProjectionCount,
+              this.queue.steersQueue, this.queue.editableQueue, this.queue.reordersQueue
+            ]))
           }
           .width('100%')
-          .padding({ left: Tokens.spaceXs, right: Tokens.spaceXs, bottom: Tokens.spaceSm })
+          .padding({ left: Tokens.spaceXs, right: Tokens.spaceSm, bottom: Tokens.spaceSm })
         }
         .scrollable(ScrollDirection.Vertical)
         .scrollBar(BarState.Auto)

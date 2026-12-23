@@ -19,6 +19,10 @@ import PersonaWire
 
     func start(_ page: ExtensionViewModel) async -> ExtensionViewModel.Outcome {
         var outcome = ExtensionViewModel.Outcome()
+        if action?.quick != nil {
+            consumed = true
+            return outcome
+        }
         if !consumed, let action {
             consumed = true
             outcome = await page.perform(ExtensionAction(id: action.id), with: values)
@@ -31,6 +35,8 @@ import PersonaWire
 extension AppModel {
     @discardableResult func openExtension(_ link: ExtensionSystemLink, action: ExtensionNotifyAction? = nil,
                                          values: [String: String] = [:]) -> Bool {
+        // A restricted button executes through the typed quick route, never a page action.
+        if action?.quick != nil { return false }
         guard api(link.group) != nil else {
             toast = Toast(String(localized: "The hub this extension belongs to is disconnected. Nothing was done."), style: .error)
             return false
@@ -59,6 +65,12 @@ extension AppModel {
         return true
     }
 
+    func openPhoneConnectorSettings() {
+        extensionOpen = nil
+        settingsPath = NavigationPath([SettingsPage.phoneData])
+        showSettings()
+    }
+
     /// The subscription pages' Set Up with … (`persona://ask`, #5278; `ExtensionViewModel.opens` lets only them answer
     /// it): Settings' sheet closes and the text goes to the assistant's main conversation, which opens (`askPersona`; a
     /// sheet of the pages closes on its reveal).
@@ -69,7 +81,7 @@ extension AppModel {
         return true
     }
 
-    /// An extension's quick prompt goes into its owner's composer as an editable draft.
+    /// An extension's quick prompt replaces the editable draft in its owner's New chat, never the main conversation.
     func openIfCompose(_ url: URL, manager: String?, group: String) -> Bool {
         guard url.host()?.lowercased() == "compose",
               let text = ExtensionComposeLink.text(url.absoluteString, acceptsScheme: HubNaming.accepts) else { return false }
@@ -78,49 +90,30 @@ extension AppModel {
     }
 
     func openExtensionCompose(_ text: String, manager: String?, group: String) async {
-        guard let client = api(group) else {
+        guard api(group) != nil else {
             toast = Toast(String(localized: "Not connected to the hub yet"), style: .error)
             return
         }
         var owner = manager.flatMap { $0.isEmpty || $0 == managerRosters[group]?.defaultID ? nil : $0 }
-        let held: APIClient.AssistantState?
-        if let owner { held = assistantByManager[Self.managerKey(group, owner)] }
-        else { held = assistantByGroup[group] }
-
-        let state: APIClient.AssistantState
-        do {
-            if let held { state = held }
-            else { state = try await client.manager(owner).assistant() }
-        } catch {
-            show(error)
+        // The starter follows the shown assistant. A system page can open before the roster identifies its owner.
+        if owner != assistantPick(in: group), managerRosters[group] == nil {
+            await refreshManagerRoster(group)
+            if owner == managerRosters[group]?.defaultID { owner = nil }
+        }
+        selectHub(group)
+        selectAssistantManager(owner)
+        guard hub?.group == group, assistantManagerID == owner else {
+            toast = Toast(String(localized: "Couldn't Load This Page"), style: .error)
             return
         }
-        if let main = state.mainKey(group: group) {
-            extensionOpen = nil
-            if drafts[main] != text { drafts[main] = text }
-            openAssistantConversation(main, manager: owner ?? managerRosters[group]?.defaultID)
-        } else {
-            // A new conversation's composer follows the shown assistant. An owner that can't be selected must
-            // never land on the default's composer. The roster may still be loading when a system page opens.
-            if owner != assistantPick(in: group), managerRosters[group] == nil {
-                await refreshManagerRoster(group)
-                if owner == managerRosters[group]?.defaultID { owner = nil }
-            }
-            selectHub(group)
-            selectAssistantManager(owner)
-            guard hub?.group == group, assistantManagerID == owner else {
-                toast = Toast(String(localized: "Couldn't Load This Page"), style: .error)
-                return
-            }
-            extensionOpen = nil
-            shellSettings = false
-            starterDraft("").text = text
-            noteNewAssistantChat()
-            selectedTab = .assistant
-            assistantCurrent = nil
-            tabRouter?.show(.newConversation)
-            assistantReveal += 1
-        }
+        extensionOpen = nil
+        shellSettings = false
+        starterDraft("").text = text
+        noteNewAssistantChat()
+        selectedTab = .assistant
+        assistantCurrent = nil
+        tabRouter?.show(.newConversation)
+        assistantReveal += 1
     }
 
     /// The pages' Source Relationships row (#5741): Settings › Inbox Sources › Source Relationships, from Settings or from
@@ -141,7 +134,7 @@ extension AppModel {
         switch target {
         case .session(let machine, let session):
             pendingLinkSheet = nil
-            openLinked(linkedSession(resolvedGroup, machine: machine, session: session), item: nil)
+            openLinkedAgent(linkedSession(resolvedGroup, machine: machine, session: session), item: nil)
         case .task(let id):
             if !resolvedGroup.isEmpty, resolvedGroup != hub?.group { selectHub(resolvedGroup) }
             if shellSettings {
@@ -160,6 +153,11 @@ extension AppModel {
         pendingLinkSheet = nil
         linkSheet = sheet
     }
+}
+
+/// The hub allows this action link exactly as written. Check the wire string before URL parsing can normalize it.
+nonisolated enum PhoneConnectorSettingsLink {
+    static func matches(_ raw: String) -> Bool { raw == "persona://settings/connectors/phone" }
 }
 
 /// Whose extension settings an extension's settings link opens (`AppModel.openIfExtensionSettings`).
@@ -199,7 +197,8 @@ private struct ExtensionSystemPresentation: ViewModifier {
     /// for one not pinned), any other page Extensions.
     private func openedTitle(_ link: ExtensionSystemLink, ui: String) -> String {
         guard DashboardsUI.owns(link.owner) else { return String(localized: "Extensions") }
-        let places = link.group == app.hub?.group ? ExtensionSlots.shared.pages : []
+        let scope = ExtensionSlots.shared.scope
+        let places = scope?.group == link.group && scope?.manager == nil ? ExtensionSlots.shared.pages : []
         return DashboardsUI.title(view: nil, place: DashboardsUI.placeTitle(ui, in: places), ui: ui)
     }
 }
@@ -222,6 +221,7 @@ extension View {
         var api: (String) -> APIClient?
         var open: (ExtensionSystemLink, ExtensionNotifyAction?, [String: String]) -> Void
         var report: (String, String, String) async -> Void
+        var quickClient: ((String) -> ExtensionQuickActionClient?)? = nil
     }
 
     static func live(_ model: AppModel) -> Deps {
@@ -237,6 +237,9 @@ extension View {
             content.body = body
             try? await UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "extension-result-" + id,
                                                                                    content: content, trigger: nil))
+        }, quickClient: { group in
+            guard let state = ExtensionSurfaceStore.shared.read().groups[group] else { return nil }
+            return ExtensionQuickActionClient(group: group, state: state)
         })
     }
 
@@ -254,6 +257,32 @@ extension View {
         }
         let route = ExtensionSystemLink(owner: event.payload.extension, ui: event.payload.ui,
                                         group: group, state: event.payload.state)
+        if let quick = event.action?.quick {
+            guard !Task.isCancelled else { return }
+            guard let occurrence = quick.occurrenceRef,
+                  let client = deps.quickClient?(group) else {
+                await deps.report(event.notificationID, String(localized: "Extension Action Didn't Finish"),
+                                  ExtensionQuickError(kind: .ticketInvalid).localizedDescription)
+                return
+            }
+            await deps.report(event.notificationID, String(localized: "Extension Action Running"),
+                              String(localized: "Confirming the action…"))
+            do {
+                let receipt = try await client.perform(extension: event.payload.extension, shortcut: quick.shortcut,
+                                                        occurrenceRef: occurrence)
+                guard !Task.isCancelled else { return }
+                await deps.report(event.notificationID, String(localized: "Extension Action Done"),
+                                  receipt.healthConfirmation)
+            } catch {
+                if !error.isCancellation, !Task.isCancelled {
+                    let message = (error as? ExtensionQuickError)?.errorDescription ?? error.localizedDescription
+                    await deps.report(event.notificationID, String(localized: "Extension Action Didn't Finish"), message)
+                }
+            }
+            return
+        }
+        if event.action == nil, event.payload.ui == nil,
+           event.payload.actions?.contains(where: { $0.quick != nil }) == true { return }
         if event.action == nil || event.action?.foreground == true {
             deps.open(route, event.action, event.values)
             return

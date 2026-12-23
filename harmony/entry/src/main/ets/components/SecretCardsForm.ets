@@ -35,11 +35,13 @@ export struct SecretHandoffForm {
   @Require @Param request: Decision;
   @Param readOnly: boolean = false;
   @Param interactive: boolean = true;
+  @Param maxBodyHeight: number = 0;
   @Param errorText: string = '';
   @Event onApprove: () => void = () => {};
   @Event onApproveAlways: () => void = () => {};
   @Event onDeny: () => void = () => {};
   @Local private env: NativeEnvironment = nativeEnvironment;
+  @Local private bodyContentHeight: number = 0;
 
   @Computed get handoff(): SecretHandoffRequest {
     const raw = rawEnvelope(this.request);
@@ -50,7 +52,13 @@ export struct SecretHandoffForm {
     return Wire.text(rawEnvelope(this.request), 'always_label').trim();
   }
 
+  private canApprove(): boolean {
+    return this.interactive && secretHandoffCanApproveFromCard(true, this.handoff.variables.length) &&
+      (!this.handoff.isStore || this.handoff.storeTargetReady);
+  }
+
   private titleText(): string {
+    if (this.handoff.isStore) return tr('wave44b_store_title');
     if (this.handoff.site) return tr('secret_handoff_fill_site_title');
     if (this.handoff.isAppFill) return tr('secret_handoff_fill_app_title');
     return tr('secret_handoff_title');
@@ -58,9 +66,7 @@ export struct SecretHandoffForm {
 
   private leadText(): string {
     const h = this.handoff;
-    if (h.isStore && this.request.prompt) {
-      return this.request.prompt;
-    }
+    if (h.isStore) return this.request.prompt || h.prompt || tr('wave44b_store_check_target');
     if (h.site) {
       if (h.machineName) {
         return tr('secret_handoff_fill_site_lead').replace('{machine}', h.machineName).replace('{site}', h.site);
@@ -109,103 +115,129 @@ export struct SecretHandoffForm {
           .layoutWeight(1)
       }.width('100%').alignItems(VerticalAlign.Center)
 
-      Text(this.leadText())
-        .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
-        .minFontScale(Tokens.typeMinScale('secondary'))
-        .maxFontScale(Tokens.typeMaxScale('secondary'))
-        .fontColor(Colors.secondary)
-        .width('100%')
-
-      if (this.handoff.isAppFill && this.handoff.appId) {
-        Text(this.handoff.appId)
-          .fontFamily('monospace')
-          .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
-          .minFontScale(Tokens.typeMinScale('caption'))
-          .maxFontScale(Tokens.typeMaxScale('caption'))
-          .fontColor(Colors.secondary)
-          .wordBreak(WordBreak.BREAK_ALL)
-          .width('100%')
-          .id('interaction.secret_handoff.app_id')
-      }
-
-      if (this.handoff.variables.length > 0) {
-        Column({ space: 8 }) {
-          ForEach(this.handoff.variables.slice(), (variable: SecretHandoffVariable, index: number) => {
-            Column({ space: 2 }) {
-              Text(variable.name)
-                .fontFamily('monospace')
-                .fontSize(Tokens.typeSize('codeBlock', this.env.isCompactSlab))
-                .minFontScale(Tokens.typeMinScale('codeBlock'))
-                .maxFontScale(Tokens.typeMaxScale('codeBlock'))
-                .fontWeight(FontWeight.Medium)
-                .fontColor(Colors.ink)
-                .width('100%')
-              if (variable.item) {
-                Text(variable.item)
-                  .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
-                  .minFontScale(Tokens.typeMinScale('caption'))
-                  .maxFontScale(Tokens.typeMaxScale('caption'))
-                  .fontColor(Colors.secondary)
-                  .width('100%')
-              }
-            }
-            .width('100%')
-            .alignItems(HorizontalAlign.Start)
-            if (index + 1 < this.handoff.variables.length) {
-              Divider().strokeWidth(0.5).color(Colors.divider)
-            }
-          }, (variable: SecretHandoffVariable, index: number) => String(index) + ':' + String(this.handoff.variables.length) + ':' + variable.name + ':' + variable.item)
-        }
-        .width('100%')
-        .padding(12)
-        .backgroundColor(Colors.subtle)
-        .borderRadius(12)
-      }
-
-      if (!this.handoff.isFill) {
-        if (this.launcherText()) {
-          Text(this.launcherText())
-            .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
-            .minFontScale(Tokens.typeMinScale('caption'))
-            .maxFontScale(Tokens.typeMaxScale('caption'))
-            .fontColor(Colors.secondary)
-            .width('100%')
-        }
-        if (this.handoff.cwd) {
-          Text(this.handoff.cwd)
-            .fontFamily('monospace')
-            .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
-            .minFontScale(Tokens.typeMinScale('caption'))
-            .maxFontScale(Tokens.typeMaxScale('caption'))
-            .fontColor(Colors.secondary)
-            .wordBreak(WordBreak.BREAK_ALL)
-            .width('100%')
-        }
-        if (this.handoff.prompt && !this.handoff.isStore) {
-          Text(this.handoff.prompt)
+      Scroll() {
+        Column({ space: 10 }) {
+          Text(this.leadText())
             .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
             .minFontScale(Tokens.typeMinScale('secondary'))
             .maxFontScale(Tokens.typeMaxScale('secondary'))
-            .fontColor(Colors.ink)
+            .fontColor(Colors.secondary)
             .width('100%')
-        }
-      }
 
-      Row({ space: 6 }) {
-        SymbolGlyph($r('sys.symbol.info_circle'))
-          .fontSize(Tokens.cappedFontVp('caption', this.env.fontScale, this.env.isCompactSlab))
-          .fontColor([Colors.secondary])
-          .accessibilityLevel('no')
-        Text(tr('secret_handoff_note'))
-          .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
-          .minFontScale(Tokens.typeMinScale('caption'))
-          .maxFontScale(Tokens.typeMaxScale('caption'))
-          .fontColor(Colors.secondary)
-          .layoutWeight(1)
-      }.width('100%').alignItems(VerticalAlign.Top)
+          if (this.handoff.isAppFill && this.handoff.appId) {
+            Text(this.handoff.appId)
+              .fontFamily('monospace')
+              .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontColor(Colors.secondary)
+              .wordBreak(WordBreak.BREAK_ALL)
+              .width('100%')
+              .id('interaction.secret_handoff.app_id')
+          }
+
+          if (this.handoff.isStore && !this.handoff.storeTargetReady) {
+            Text(tr('wave44b_store_missing_target'))
+              .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontColor(Colors.danger).width('100%')
+          }
+          if (this.handoff.variables.length > 0) {
+            Column({ space: 8 }) {
+              ForEach(this.handoff.variables.slice(), (variable: SecretHandoffVariable, index: number) => {
+                Column({ space: 2 }) {
+                  Text(variable.name)
+                    .fontFamily('monospace')
+                    .fontSize(Tokens.typeSize('codeBlock', this.env.isCompactSlab))
+                    .minFontScale(Tokens.typeMinScale('codeBlock'))
+                    .maxFontScale(Tokens.typeMaxScale('codeBlock'))
+                    .fontWeight(FontWeight.Medium)
+                    .fontColor(Colors.ink)
+                    .width('100%')
+                  if (variable.item) {
+                    Text(variable.item)
+                      .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                      .minFontScale(Tokens.typeMinScale('caption'))
+                      .maxFontScale(Tokens.typeMaxScale('caption'))
+                      .fontColor(Colors.secondary)
+                      .width('100%')
+                  }
+                }
+                .width('100%')
+                .alignItems(HorizontalAlign.Start)
+                if (index + 1 < this.handoff.variables.length) {
+                  Divider().strokeWidth(0.5).color(Colors.divider)
+                }
+              }, (variable: SecretHandoffVariable, index: number) => String(index) + ':' + String(this.handoff.variables.length) + ':' + variable.name + ':' + variable.item)
+            }
+            .width('100%')
+            .padding(12)
+            .backgroundColor(Colors.subtle)
+            .borderRadius(12)
+          }
+
+          if (!this.handoff.isFill) {
+            if (this.launcherText()) {
+              Text(this.launcherText())
+                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontColor(Colors.secondary)
+                .width('100%')
+            }
+            if (this.handoff.cwd) {
+              Text(this.handoff.cwd)
+                .fontFamily('monospace')
+                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontColor(Colors.secondary)
+                .wordBreak(WordBreak.BREAK_ALL)
+                .width('100%')
+            }
+            if (this.handoff.prompt && !this.handoff.isStore) {
+              Text(this.handoff.prompt)
+                .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('secondary'))
+                .maxFontScale(Tokens.typeMaxScale('secondary'))
+                .fontColor(Colors.ink)
+                .width('100%')
+            }
+          }
+
+          Row({ space: 6 }) {
+            SymbolGlyph($r('sys.symbol.info_circle'))
+              .fontSize(Tokens.cappedFontVp('caption', this.env.fontScale, this.env.isCompactSlab))
+              .fontColor([Colors.secondary])
+              .accessibilityLevel('no')
+            Text(tr(this.handoff.isStore ? 'wave44b_store_check_target' : 'secret_handoff_note'))
+              .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+              .minFontScale(Tokens.typeMinScale('caption'))
+              .maxFontScale(Tokens.typeMaxScale('caption'))
+              .fontColor(Colors.secondary)
+              .layoutWeight(1)
+          }.width('100%').alignItems(VerticalAlign.Top)
+        }
+          .width('100%')
+          .alignItems(HorizontalAlign.Start)
+          .onAreaChange((_before: Area, area: Area) => {
+            const h = Number(area.height);
+            if (Number.isFinite(h) && h > 0 && Math.abs(h - this.bodyContentHeight) > 0.5) {
+              this.bodyContentHeight = h;
+            }
+          })
+      }
+        .width('100%')
+        .height(this.maxBodyHeight > 0
+          ? Math.min(this.bodyContentHeight > 0 ? this.bodyContentHeight : this.maxBodyHeight, this.maxBodyHeight)
+          : undefined)
+        .constraintSize(this.maxBodyHeight > 0 ? { maxHeight: this.maxBodyHeight } : {})
+        .scrollBar(BarState.Auto)
+        .align(Alignment.TopStart)
+        .id('interaction.secret_handoff.body')
 
       if (this.errorText) {
-        Text(trError(this.errorText))
+        Text(this.handoff.isStore && this.errorText === 'authorization_required' ? tr('wave44b_store_authorize') : trError(this.errorText))
           .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
           .minFontScale(Tokens.typeMinScale('caption'))
           .maxFontScale(Tokens.typeMaxScale('caption'))
@@ -227,6 +259,7 @@ export struct SecretHandoffForm {
                 .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
                 .backgroundColor(Colors.control)
                 .fontColor(Colors.ink)
+                .accessibilityText(tr('deny'))
                 .enabled(this.interactive)
                 .onClick(() => { Haptics.tap(); this.onDeny(); })
                 .id('interaction.secret_handoff.deny')
@@ -240,8 +273,9 @@ export struct SecretHandoffForm {
                 .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
                 .backgroundColor(Colors.action)
                 .fontColor(Colors.onAction)
-                .enabled(this.interactive && secretHandoffCanApproveFromCard(true, this.handoff.variables.length))
-                .onClick(() => { Haptics.impactMedium(); this.onApprove(); })
+                .accessibilityText(tr('allow'))
+                .enabled(this.canApprove())
+                .onClick(() => { if (this.canApprove()) { Haptics.impactMedium(); this.onApprove(); } })
                 .id('interaction.secret_handoff.allow')
             }.width('100%')
           } else {
@@ -255,6 +289,7 @@ export struct SecretHandoffForm {
                 .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
                 .backgroundColor(Colors.control)
                 .fontColor(Colors.ink)
+                .accessibilityText(tr('deny'))
                 .enabled(this.interactive)
                 .onClick(() => { Haptics.tap(); this.onDeny(); })
                 .id('interaction.secret_handoff.deny')
@@ -268,13 +303,14 @@ export struct SecretHandoffForm {
                 .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
                 .backgroundColor(Colors.action)
                 .fontColor(Colors.onAction)
-                .enabled(this.interactive && secretHandoffCanApproveFromCard(true, this.handoff.variables.length))
-                .onClick(() => { Haptics.impactMedium(); this.onApprove(); })
+                .accessibilityText(tr('allow'))
+                .enabled(this.canApprove())
+                .onClick(() => { if (this.canApprove()) { Haptics.impactMedium(); this.onApprove(); } })
                 .id('interaction.secret_handoff.allow')
             }.width('100%')
           }
 
-          if (this.alwaysLabel) {
+          if (this.alwaysLabel && !this.handoff.isStore) {
             Column({ space: 2 }) {
               Button(tr('secret_handoff_always_allow'), { type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL })
                 .width('100%')
@@ -285,8 +321,9 @@ export struct SecretHandoffForm {
                 .labelStyle({ maxLines: 1, overflow: TextOverflow.Ellipsis })
                 .fontColor(Colors.link)
                 .backgroundColor(Color.Transparent)
-                .enabled(this.interactive && secretHandoffCanApproveFromCard(true, this.handoff.variables.length))
-                .onClick(() => { Haptics.impactMedium(); this.onApproveAlways(); })
+                .accessibilityText(this.alwaysLabel)
+                .enabled(this.canApprove())
+                .onClick(() => { if (!this.handoff.isStore && this.canApprove()) { Haptics.impactMedium(); this.onApproveAlways(); } })
                 .id('interaction.secret_handoff.always')
               Text(tr('secret_handoff_always_scope').replace('{scope}', this.alwaysLabel))
                 .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))

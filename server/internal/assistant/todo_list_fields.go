@@ -5,11 +5,18 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/todolist"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 const todoListPreviewRunes = 160
+
+const (
+	todoFieldsFull  = ""
+	todoFieldsList  = "list"
+	todoFieldsNotes = assistantwire.TodoFieldsNotes
+)
 
 // todoListRow is the opt-in wire row for fields=list (#22313). The explicit fields shadow the corresponding
 // full fields at JSON encoding time. Every other field comes from the fully prepared listedTodo.
@@ -27,6 +34,21 @@ type projectedTodosList struct {
 	Todos []todoListRow `json:"todos"`
 }
 
+// todoNotesRow carries the complete notes for search. The hub stamps the manager on each row.
+type todoNotesRow struct {
+	ID    string `json:"id"`
+	Notes string `json:"notes"`
+}
+
+type notesTodosList struct {
+	todosList
+	Todos []todoNotesRow `json:"todos"`
+}
+
+func (row *listedTodo) notesRow() todoNotesRow {
+	return todoNotesRow{ID: row.ID, Notes: row.Notes}
+}
+
 // Keep brief presence for task classification and request time and words for grouping and quoting requests.
 type todoListBrief struct {
 	Request *todoListRequest `json:"request,omitempty"`
@@ -38,16 +60,17 @@ type todoListRequest struct {
 }
 
 type todoListSupervision struct {
-	Supervisor        string              `json:"supervisor"` // task ownership and the supervising conversation link
-	State             string              `json:"state"`      // row status and review affordances
-	Round             int                 `json:"round"`      // rework count
-	UpdatedAt         time.Time           `json:"updated_at"` // recent activity ordering
-	AutoReviewRunning bool                `json:"auto_review_running,omitempty"`
-	DoneWhen          []string            `json:"done_when,omitempty"`
-	Criteria          []todoListCriterion `json:"criteria,omitempty"`
-	Progress          *todoListProgress   `json:"progress,omitempty"`
-	Reviews           []todoListReview    `json:"reviews"`
-	Parked            *todoListParked     `json:"parked,omitempty"`
+	Supervisor        string                   `json:"supervisor"` // task ownership and the supervising conversation link
+	State             string                   `json:"state"`      // row status and review affordances
+	Round             int                      `json:"round"`      // rework count
+	UpdatedAt         time.Time                `json:"updated_at"` // recent activity ordering
+	AutoReviewRunning bool                     `json:"auto_review_running,omitempty"`
+	AcceptanceRecheck *acceptanceRecheckStatus `json:"acceptance_recheck,omitempty"`
+	DoneWhen          []string                 `json:"done_when,omitempty"`
+	Criteria          []todoListCriterion      `json:"criteria,omitempty"`
+	Progress          *todoListProgress        `json:"progress,omitempty"`
+	Reviews           []todoListReview         `json:"reviews"`
+	Parked            *todoListParked          `json:"parked,omitempty"`
 }
 
 // Checklist text is a lookup key. Keep it whole so distinct criteria still match their own states (#22450).
@@ -145,6 +168,7 @@ func listSupervision(v *Supervision) *todoListSupervision {
 	}
 	out := &todoListSupervision{Supervisor: v.Supervisor, State: v.State, Round: v.Round, UpdatedAt: v.UpdatedAt,
 		AutoReviewRunning: v.AutoReview != nil && v.AutoReview.State == autoRunning,
+		AcceptanceRecheck: v.AcceptanceRecheck,
 		DoneWhen:          v.DoneWhen, Criteria: make([]todoListCriterion, len(v.Criteria))}
 	for i, c := range v.Criteria {
 		out.Criteria[i] = todoListCriterion{Criterion: c.Criterion, State: c.State}
@@ -172,7 +196,9 @@ func listSupervision(v *Supervision) *todoListSupervision {
 		out.Reviews = append(out.Reviews, listReview(&v.Reviews[last]))
 		if len(v.DoneWhen) == 0 && len(v.Reviews) > len(out.Reviews) {
 			final := &out.Reviews[len(out.Reviews)-1]
-			final.Checks = append(final.Checks, listOmittedChecks(v.Reviews, ownerReview)...)
+			final.Checks = append(final.Checks, todolist.CarryChecks(len(v.Reviews), ownerReview,
+				func(i int) []todoListCheck { return listReview(&v.Reviews[i]).Checks },
+				func(c todoListCheck) string { return c.Criterion })...)
 		}
 	}
 	if p := v.Parked; p != nil {
@@ -193,27 +219,4 @@ func listReview(r *TaskReview) todoListReview {
 		out.Checks[i] = todoListCheck{Criterion: c.Criterion, Met: c.Met}
 	}
 	return out
-}
-
-// Legacy checklists read the last check for each criterion across all reviews (#22450).
-// Carry those results forward when their reviews were left out.
-func listOmittedChecks(reviews []TaskReview, ownerReview int) []todoListCheck {
-	last := len(reviews) - 1
-	seen := make(map[string]bool)
-	var carried []todoListCheck
-	for i := last; i >= 0; i-- {
-		checks := reviews[i].Checks
-		for j := len(checks) - 1; j >= 0; j-- {
-			c := checks[j]
-			if seen[c.Criterion] {
-				continue
-			}
-			seen[c.Criterion] = true
-			if i != last && i != ownerReview {
-				carried = append(carried, todoListCheck{Criterion: c.Criterion, Met: c.Met})
-			}
-		}
-	}
-	slices.Reverse(carried)
-	return carried
 }

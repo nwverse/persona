@@ -180,10 +180,14 @@ struct HubPageLinkTests {
         case .inboxItem(let id, let manager): return with("inbox-item", ["id": id, "manager": manager])
         case .inboxHistory(let focus): return with("inbox-history", ["focus": focus])
         case .todos: return with("todos", [:])
+        #if os(iOS)
+        case .todosCalendar: return with("todos-calendar", [:])
+        #endif
         case .knowledge(let kind): return with("knowledge", ["kind": kind])
         case .knowledgeEntry(let kind, let id): return with("knowledge-entry", ["kind": kind, "id": id])
         case .machines: return with("machines", [:])
         case .machine(let id): return with("machine", ["id": id])
+        case .machineTerminal(let id): return with("machine", ["id": id, "subview": "terminal"])
         case .settings(let tab, let item): return with("settings", ["tab": tab, "item": item])
         case .extensionPage(let ext, let ui, let state): return with("extension", ["extension": ext, "ui": ui, "state": state])
         }

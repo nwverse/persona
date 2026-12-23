@@ -1,14 +1,42 @@
 package knowledge
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"strconv"
 
+	"github.com/nwverse/persona/sdk/go/kbdoc"
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
 )
+
+// readMediaAsset reads one whole recording media asset through the coarse kbdoc
+// use case, aggregating its bounded chunks. Meeting photos and artifact images
+// share the 1 MiB ceiling, so this is normally a single chunk; the loop keeps it
+// correct for a larger bounded read. The reserved ids resolve the legacy
+// attachments and preserve the historical not-found/deleted errors.
+func readMediaAsset(ctx context.Context, e *kb.Engine, domain string, id kbdoc.AssetID) (string, []byte, error) {
+	k := e.KBDoc()
+	var (
+		mime   string
+		data   []byte
+		offset int64
+	)
+	for {
+		chunk, err := k.GetAsset(ctx, kbdoc.DomainID(domain), id, offset, kbdoc.MaxAssetBytes)
+		if err != nil {
+			return "", nil, err
+		}
+		mime = chunk.Ref.MIME
+		data = append(data, chunk.Data...)
+		if !chunk.HasMore {
+			return mime, data, nil
+		}
+		offset = chunk.Next
+	}
+}
 
 // A stored recording's media, read only (docs/assistant/knowledge.md "Recordings without the recording module"): the
 // photos a user attached to a meeting stay viewable when the recording module is off. The routes are the module's old
@@ -64,7 +92,7 @@ func (c *Component) kbRecordingMediaRoutes(engine func(http.ResponseWriter, *htt
 		if err != nil || n < 1 {
 			n = 0
 		}
-		mime, data, err := e.PhotoImage(r.PathValue("id"), n)
+		mime, data, err := readMediaAsset(r.Context(), e, r.PathValue("id"), kb.LegacyPhotoAssetID(n))
 		switch {
 		case errors.Is(err, kb.ErrRecordingDeleted):
 			apierr.WriteCode(w, http.StatusGone, CodeRecordingDeleted, i18n.Err("assistant-meeting.deleted"))
@@ -74,6 +102,66 @@ func (c *Component) kbRecordingMediaRoutes(engine func(http.ResponseWriter, *htt
 			return
 		case errors.Is(err, kb.ErrPhotoNotFound):
 			apierr.WriteCode(w, http.StatusNotFound, "photo_not_found", i18n.Err("assistant-meeting.photo_not_found"))
+			return
+		case err != nil:
+			apierr.Write(w, http.StatusInternalServerError, err)
+			return
+		}
+		h := w.Header()
+		h.Set("Content-Type", mime)
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("Cache-Control", "private, no-store")
+		_, _ = w.Write(data)
+	})
+	c.route("GET /api/v1/recordings/{id}/artifacts", func(w http.ResponseWriter, r *http.Request) {
+		if !c.full(r) {
+			apierr.Write(w, http.StatusForbidden, i18n.Err("assistant-meeting.forbidden"))
+			return
+		}
+		e := readEngine(w, r) // a read-only knowledge base answers it too (the engine refuses only changes)
+		if e == nil {
+			return
+		}
+		artifacts, _, err := e.ArtifactsRead(r.PathValue("id"))
+		switch {
+		case errors.Is(err, kb.ErrRecordingDeleted):
+			apierr.WriteCode(w, http.StatusGone, CodeRecordingDeleted, i18n.Err("assistant-meeting.deleted"))
+			return
+		case errors.Is(err, kb.ErrNotFound):
+			apierr.WriteCode(w, http.StatusNotFound, "recording_not_found", i18n.Err("assistant-meeting.no_recording"))
+			return
+		case err != nil:
+			apierr.Write(w, http.StatusInternalServerError, err)
+			return
+		}
+		type artifactsResponse struct {
+			Artifacts []kb.Artifact `json:"artifacts"`
+		}
+		apierr.WriteJSON(w, artifactsResponse{Artifacts: artifacts})
+	})
+	c.route("GET /api/v1/recordings/{id}/artifacts/{n}", func(w http.ResponseWriter, r *http.Request) {
+		if !c.full(r) {
+			apierr.Write(w, http.StatusForbidden, i18n.Err("assistant-meeting.forbidden"))
+			return
+		}
+		e := readEngine(w, r)
+		if e == nil {
+			return
+		}
+		n, err := strconv.Atoi(r.PathValue("n"))
+		if err != nil || n < 1 {
+			n = 0
+		}
+		mime, data, err := readMediaAsset(r.Context(), e, r.PathValue("id"), kb.LegacyArtifactAssetID(n))
+		switch {
+		case errors.Is(err, kb.ErrRecordingDeleted):
+			apierr.WriteCode(w, http.StatusGone, CodeRecordingDeleted, i18n.Err("assistant-meeting.deleted"))
+			return
+		case errors.Is(err, kb.ErrNotFound):
+			apierr.WriteCode(w, http.StatusNotFound, "recording_not_found", i18n.Err("assistant-meeting.no_recording"))
+			return
+		case errors.Is(err, kb.ErrArtifactNotFound):
+			apierr.WriteCode(w, http.StatusNotFound, "artifact_not_found", i18n.Err("assistant-meeting.photo_not_found"))
 			return
 		case err != nil:
 			apierr.Write(w, http.StatusInternalServerError, err)
@@ -99,4 +187,6 @@ func (c *Component) kbRecordingMediaRoutes(engine func(http.ResponseWriter, *htt
 	}
 	c.host.HandleFallback("/api/v1/recordings/{id}/photos", fallback("GET, HEAD, POST"))
 	c.host.HandleFallback("/api/v1/recordings/{id}/photos/{n}", fallback("DELETE, GET, HEAD"))
+	c.host.HandleFallback("/api/v1/recordings/{id}/artifacts", fallback("GET, HEAD"))
+	c.host.HandleFallback("/api/v1/recordings/{id}/artifacts/{n}", fallback("GET, HEAD"))
 }

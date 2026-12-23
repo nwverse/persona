@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -47,6 +48,10 @@ func TestAskUserNoWaitReturnsAtOnceAndTheAnswerComesAsAMessage(t *testing.T) {
 	got := e.told("c1x1x1")
 	if len(got) != 1 {
 		t.Fatalf("%d messages to the conversation, want 1: %q", len(got), got)
+	}
+	src := prompts.ItemSource(proto.Item{Role: "user", Kind: proto.KindText, Text: got[0]})
+	if src == nil || src.Kind != proto.SourceNotice || !src.OwnerSubscribed || src.OwnerQuoted {
+		t.Fatalf("owner answer lost its provenance in the transcript: %+v", src)
 	}
 	when := ix.CreatedAt.In(e.s.location(context.Background())).Format("01-02 15:04")
 	for _, want := range []string{when, "Merge the release PR now? → Wait", "wait: false"} {
@@ -146,6 +151,9 @@ func TestAskUserNoWaitClosedCardIsToldOnce(t *testing.T) {
 			if !strings.Contains(got[0], "Merge the release PR now?") || !strings.Contains(got[0], "没有得到回答") || strings.Contains(got[0], "→") {
 				t.Fatalf("message:\n%s", got[0])
 			}
+			if src := prompts.ItemSource(proto.Item{Role: "user", Kind: proto.KindText, Text: got[0]}); src != nil && src.OwnerSubscribed {
+				t.Fatalf("unanswered close marked as owner-visible: %+v", src)
+			}
 			if list := e.askTodos(); len(list) != 0 {
 				t.Fatalf("to-dos: %+v", list)
 			}
@@ -164,6 +172,9 @@ func TestAskUserNoWaitExpiredCardBecomesATodoAndSaysSo(t *testing.T) {
 	got := e.told("c1x1x1")
 	if len(got) != 1 || !strings.Contains(got[0], todo.ID) || !strings.Contains(got[0], "Merge the release PR now?") {
 		t.Fatalf("told %q", got)
+	}
+	if src := prompts.ItemSource(proto.Item{Role: "user", Kind: proto.KindText, Text: got[0]}); src != nil && src.OwnerSubscribed {
+		t.Fatalf("expiry marked as owner-visible: %+v", src)
 	}
 	e.must("PATCH", "/api/v1/todos/"+todo.ID, `{"done":true}`)
 	waitFor(t, "told the to-do was closed", func() bool { return len(e.told("c1x1x1")) == 2 })
@@ -189,8 +200,8 @@ func TestAskUserNoWaitCardStaysWhenTheUserWritesInTheChat(t *testing.T) {
 // With several questions, the message lists each answer given and says the others got none.
 func TestAskUserNoWaitSaysWhichQuestionsGotNoAnswer(t *testing.T) {
 	e := newAskTodoEnv(t, nil)
-	ix, _ := e.askLater(`{"why_owner":"priority","wait":false,"questions":[{"question":"Merge?","options":[{"label":"Yes"},{"label":"No"}]},` +
-		`{"question":"Tag it?","options":[{"label":"Yes"},{"label":"No"}]}]}`)
+	ix, _ := e.askLater(`{"why_owner":"priority","prior_decision":"none","new_context":"new case","wait":false,"questions":[{"question":"Merge?","recommend":"Yes","options":[{"label":"Yes"},{"label":"No"}]},` +
+		`{"question":"Tag it?","recommend":"Yes","options":[{"label":"Yes"},{"label":"No"}]}]}`)
 	e.mustEnd(ix.ID, `{"answers":{"Tag it?":"No"}}`)
 	got := e.told("c1x1x1")
 	if len(got) != 1 || !strings.Contains(got[0], "Tag it? → No") || strings.Contains(got[0], "Merge? →") || !strings.Contains(got[0], "没有答") {
@@ -218,7 +229,7 @@ func TestAskUserNoWaitSurvivesAManagerRestart(t *testing.T) {
 			t.Fatalf("the restarted manager reports %+v, want card %s back", qs, ix.ID)
 		}
 		q := qs[0].Questions[0]
-		if q.Question != "Merge the release PR now?" || q.Body != askLaterBody || q.BodyFormat != "markdown" {
+		if q.Question != "Merge the release PR now?" || !strings.HasPrefix(q.Body, askLaterBody) || q.BodyFormat != "markdown" {
 			t.Fatalf("restored question = %+v", q)
 		}
 		view, _, err := wire.ParseContextView(qs[0].ContextView)
@@ -291,7 +302,7 @@ func TestAskUserNoWaitEndIsToldAgainAfterAFailedSend(t *testing.T) {
 func TestAskUserNoWaitIsBounded(t *testing.T) {
 	e := newAskTodoEnv(t, nil)
 	for i := 0; i < askLaterMax; i++ {
-		e.askLater(askLaterArgs)
+		e.askLater(strings.Replace(askLaterArgs, "release PR", "release PR "+time.Duration(i).String(), 1))
 	}
 	if _, err := e.s.toolAskUser(context.Background(), "server", "c1x1x1", json.RawMessage(askLaterArgs)); err == nil ||
 		!strings.Contains(err.Error(), "not asked") {
@@ -323,7 +334,7 @@ func TestAskUserNoWaitCardOnTheQueueIsAnsweredFromAnywhere(t *testing.T) {
 		}
 		return strings.Join(out, "\n----\n")
 	}
-	ix := a.askLater(t, a.s)
+	ix := a.askLater(t, a.s, askUserArgs)
 	if status, _, _ := a.mem.InteractionOutcome(context.Background(), ix.ID); status != "pending" {
 		t.Fatalf("history status %q, want pending", status)
 	}
@@ -342,8 +353,8 @@ func TestAskUserNoWaitCardOnTheQueueIsAnsweredFromAnywhere(t *testing.T) {
 
 	// A manager started on the same history and settings while a card waits puts the same card back on its queue and
 	// takes the answer.
-	ix = a.askLater(t, a.s)
-	next := withSettings(t, a.f, New(Options{Hub: a.f, Store: func() Store { return a.mem }, Logf: testLogf(t), Devices: hookDevs{a.d, a.nudgeRig}}))
+	ix = a.askLater(t, a.s, strings.Replace(askUserArgs, "new fixture context", "A second beta build is ready", 1))
+	next := withSettings(t, a.f, New(Options{Hub: a.f, Store: func() Store { return a.mem }, Logf: testLogf(t), Devices: hookDevs(a.d, a.nudgeRig)}))
 	next.fleet.interactions = map[string]*pending{}
 	next.publish(context.Background())
 	waitFor(t, "the card back on the new manager's queue", func() bool { _, up := next.pendingIx(ix.ID); return up })
@@ -358,8 +369,8 @@ func TestAskUserNoWaitCardOnTheQueueIsAnsweredFromAnywhere(t *testing.T) {
 // the card is not cancelled under the owner, and its answer still goes.
 func TestAskUserNoWaitCardIsClaimedBackAfterARestart(t *testing.T) {
 	a := newAskRig(t)
-	ix := a.askLater(t, a.s)
-	next := withSettings(t, a.f, New(Options{Hub: a.f, Store: func() Store { return a.mem }, Logf: testLogf(t), Devices: hookDevs{a.d, a.nudgeRig}}))
+	ix := a.askLater(t, a.s, askUserArgs)
+	next := withSettings(t, a.f, New(Options{Hub: a.f, Store: func() Store { return a.mem }, Logf: testLogf(t), Devices: hookDevs(a.d, a.nudgeRig)}))
 	p := &pending{ix: ix, done: make(chan proto.Resolution, 1)} // as restoreInteractions takes a resumable card back
 	next.fleet.mu.Lock()
 	next.fleet.interactions = map[string]*pending{ix.ID: p}

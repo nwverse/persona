@@ -28,11 +28,15 @@ func TestAgentSendTaskMakesATask(t *testing.T) {
 	secretary(f)
 	res, err := runJSON(t, s, "conv1", "agent_send", map[string]any{"machine": "box", "session_id": "sec00001", "text": "把周报数据拉一下",
 		"task": map[string]any{"title": "拉周报数据", "done_when": []string{"表格链接贴回来"}, "expect_minutes": 40}})
-	if err != nil {
-		t.Fatal(err)
+	a2aMust(t, err)
+	if sent, src := sentToAgent(f), sentSources(f); len(sent) != 1 || sent[0] != "把周报数据拉一下" || src[0] != "conversation conv1" {
+		t.Fatalf("sent %q from %v", sent, src) // Persona's own send carries its source (#26538)
 	}
-	if sent := sentToAgent(f); len(sent) != 1 || sent[0] != "把周报数据拉一下" {
-		t.Fatalf("sent %q", sent)
+	f.mu.Lock()
+	id, _ := f.agentSent[0]["client_msg_id"].(string)
+	f.mu.Unlock()
+	if !strings.HasPrefix(id, "asend_") {
+		t.Fatalf("agent_send without a wait carried client_msg_id %q", id)
 	}
 	todo := onlyTodo(s)
 	if !strings.Contains(res, todo.ID) || todo.Title != "拉周报数据" || todo.Origin != "conv1" || todo.Notes != "把周报数据拉一下" ||
@@ -369,37 +373,6 @@ var handOffTasks = []string{`{"title":"Weekly numbers"}`, `{"done_when":["the sh
 	`"Weekly numbers"`, `""`, `[]`, `true`, `0`, `{"title":123}`, `{"done_when":"a PR"}`, `{"expect_minutes":"30"}`,
 	`{"titel":"Weekly numbers"}`, `{"title":"","done_when":[],"expect_minutes":0,"note":""}`}
 
-// taskLedger is every todo as stored (the user's own included: todosOf leaves them out) and every item of these
-// conversations' feeds, for a before and after that a send must leave alone.
-func taskLedger(t *testing.T, s *Service, convs ...string) string {
-	t.Helper()
-	s.todos.mu.RLock()
-	todos := make([]Todo, 0, len(s.todos.todos))
-	for _, td := range s.todos.todos {
-		copy := copyTodoLocked(td)
-		if copy.Supervision != nil {
-			// These snapshots guard ownership and lifecycle; task_followup_test.go checks send receipts separately.
-			copy.Supervision.FollowedUpAt = nil
-		}
-		todos = append(todos, copy)
-	}
-	s.todos.mu.RUnlock()
-	slices.SortFunc(todos, func(a, b Todo) int { return strings.Compare(a.ID, b.ID) })
-	feeds := map[string][]FeedItem{}
-	for _, c := range convs {
-		items, _, err := s.feed(t.Context(), c, time.Time{})
-		if err != nil {
-			t.Fatal(err)
-		}
-		feeds[c] = items
-	}
-	b, err := json.Marshal(map[string]any{"todos": todos, "feeds": feeds})
-	if err != nil {
-		t.Fatal(err)
-	}
-	return string(b)
-}
-
 // The schema the assistant's conversations get asks for no task (#3386): task is not required, may be null, requires
 // none of its fields and has no others than the ones the handler reads (sendTask, givenTask).
 func TestAgentSendSchemaLeavesTaskOptional(t *testing.T) {
@@ -447,10 +420,13 @@ func TestAgentSendEmptyTaskIsAReply(t *testing.T) {
 			ctx := t.Context()
 			ro := boxAgent("ro000001")
 			ro.SourceKind, ro.Capabilities, ro.ReadOnlyReason = "codex_history", &proto.SessionCapabilities{Read: true}, "read only"
+			unbound := boxAgent("unbound1")
+			unbound.SourceKind, unbound.Status, unbound.State = proto.SourceClaudeTerminal, proto.StatusWorking, proto.StateWorking
+			unbound.Capabilities, unbound.ReadOnlyReason = &proto.SessionCapabilities{Read: true}, "Unconfirmed terminal pane"
 			offline := boxAgent("peeroff1")
 			offline.Status, offline.State = proto.StatusOffline, ""
 			f.setSessions("box", boxAgent("free0001"), boxAgent("peer0001"), boxAgent("user0001"), boxAgent("mine0001"),
-				boxAgent("manual01"), boxAgent("done0001"), offline, ro)
+				boxAgent("manual01"), boxAgent("done0001"), offline, ro, unbound)
 			onBoxTask(t, s, "peer0001", "conv2", false, "peer criteria") // another (older) conversation's supervised task
 			onBoxTask(t, s, "peeroff1", "conv2", false, "peer criteria") // the same, its agent not running
 			onBoxTask(t, s, "user0001", "", false)                       // the user's own todo
@@ -471,21 +447,18 @@ func TestAgentSendEmptyTaskIsAReply(t *testing.T) {
 			} {
 				n := len(sentToAgent(f))
 				res, err := s.runTool(ctx, "server", c.self, "agent_send", sendArgs(c.sid, "A reply", task))
-				if err != nil || res != c.receipt {
-					t.Fatalf("%s to %s: %q %v", c.self, c.sid, res, err)
-				}
-				if sent := sentToAgent(f); len(sent) != n+1 || sent[n] != c.sent {
-					t.Fatalf("%s to %s: sent %q", c.self, c.sid, sent[n:])
+				if sent := sentToAgent(f); err != nil || res != c.receipt || len(sent) != n+1 || sent[n] != c.sent {
+					t.Fatalf("%s to %s: %q %v, sent %q", c.self, c.sid, res, err, sent)
 				}
 			}
 			n := len(sentToAgent(f))
-			if _, err := s.runTool(ctx, "server", "conv1", "agent_send", sendArgs("peeroff1", "A reply", task)); err == nil {
-				t.Fatal("an empty task silently resumed an offline agent without provenance")
+			if _, err := s.runTool(ctx, "server", "conv1", "agent_send", sendArgs("peeroff1", "A reply", task)); err == nil || len(sentToAgent(f)) != n {
+				t.Fatal("an empty task silently resumed or messaged an offline agent without provenance")
 			}
-			if len(sentToAgent(f)) != n {
-				t.Fatal("the unknown stopped agent received a message")
+			if _, err := s.runTool(ctx, "server", "conv1", "agent_send", sendArgs(unbound.SessionID, "A reply", task)); err == nil ||
+				!strings.HasSuffix(err.Error(), unbound.ReadOnlyReason) || len(sentToAgent(f)) != n {
+				t.Fatalf("busy Claude without a confirmed pane: %v", err)
 			}
-			n = len(sentToAgent(f))
 			if _, err := s.runTool(ctx, "server", "conv1", "agent_send", sendArgs("ro000001", "A reply", task)); err == nil ||
 				err.Error() != "这个 Agent 仅支持查看：read only" || len(sentToAgent(f)) != n {
 				t.Fatalf("read-only agent: %v", err)
@@ -648,7 +621,7 @@ func TestAgentSendExitToAnotherConversationsAgentIsRefused(t *testing.T) {
 				res != "Sent to peer0001 on box." {
 				t.Fatalf("/exit from the supervisor: %q %v", res, err)
 			}
-			if sent := sentToAgent(f); !slices.Equal(sent, []string{"/exit", "/exit", "/exit", "/exit", "/exit"}) {
+			if sent := sentToAgent(f); !slices.Equal(sent, []string{"/exit", "/exit", "/exit", "/exit", "/exit"}) || sentSources(f)[0] != "" {
 				t.Fatalf("sent %q", sent)
 			}
 			// With an attachment the text is no command (the node closes nothing): it goes as any reply does.

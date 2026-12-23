@@ -40,9 +40,9 @@ registerHooks({
     if (specifier === './MutationStore') return { url: 'demo-stub:mutation-store', shortCircuit: true };
     if (specifier === '@kit.ArkTS') return { url: 'demo-stub:arkts', shortCircuit: true };
     if (specifier === '../core/DemoRichMediaFixtures') return { url: new URL('../core/DemoRichMediaFixtures.ts', context.parentURL).href, shortCircuit: true };
-    if (context.parentURL?.endsWith('.ets') && (specifier === '../core/OutboundSenders' || specifier === '../core/ClientLocale' || specifier === '../core/SupervisionFleet'))
+    if (context.parentURL?.endsWith('.ets') && (specifier === '../core/OutboundSenders' || specifier === '../core/ClientLocale' || specifier === '../core/SupervisionFleet' || specifier === '../core/DriverDescriptor'))
       return { url: new URL(specifier + '.ts', context.parentURL).href, shortCircuit: true };
-    if (context.parentURL?.endsWith('.ets') && specifier.startsWith('.'))
+    if (context.parentURL?.endsWith('.ets') && specifier.startsWith('.') && !specifier.endsWith('.ts'))
       return { url: new URL(specifier.endsWith('.ets') ? specifier : specifier + '.ets', context.parentURL).href, shortCircuit: true };
     return next(specifier, context);
   },
@@ -392,4 +392,46 @@ test('seeded demo starred fixtures parse cleanly via StarredMessages list and in
     assert.ok(index.refs.some((ref) => ref.id === id));
   }
   assert.equal(globalThis.__demoTransportCalls, 0);
+});
+
+test('offline scheduled task edits keep submitted labels through toggles and clear them explicitly', async () => {
+  const repo = new DemoRepository();
+  const path = '/api/v1/assistant/tasks';
+  const {task} = await repo.call(path, 'POST', {title: 'Label test', prompt: 'Review notes',
+    repeat: 'daily', time: '09:00', tags: ['Work', 'Weekly']});
+  const labels = async () => (await repo.call(path)).tasks.find(row => row.id === task.id).tags;
+  assert.deepEqual(await labels(), ['Work', 'Weekly']);
+  await repo.call(path + '/' + task.id, 'PUT', {enabled: false});
+  assert.deepEqual(await labels(), ['Work', 'Weekly']);
+  await repo.call(path + '/' + task.id, 'PATCH', {tags: ['旅行']});
+  assert.deepEqual(await labels(), ['旅行']);
+  await repo.call(path + '/' + task.id, 'PUT', {tags: []});
+  assert.deepEqual(await labels(), []);
+  assert.equal(globalThis.__demoTransportCalls, 0);
+});
+
+test('Wave 1 #34278: bare /tasks item writes can mutate personal demo todos while GET list still filters them', async () => {
+  const repo = new DemoRepository();
+  // Create a personal-classified demo todo through the legacy create route and mark it personal,
+  // matching what the personal-todos module / older data would contain.
+  const created = await repo.call('/api/v1/todos', 'POST', { title: 'Personal demo task' });
+  const personalId = created.todo.id;
+  // Mark the seeded row itself as personal (the /todos list is a projection/clone).
+  const row = repo.todosData.find((t) => t.id === personalId);
+  assert.ok(row);
+  row.item_type = 'personal';
+
+  // The Core task list projection keeps excluding personal rows.
+  const tasksList = await repo.call('/api/v1/tasks');
+  assert.ok(!tasksList.tasks.some((t) => t.id === personalId), 'GET /tasks must keep filtering personal todos');
+
+  // But bare PATCH/DELETE /tasks/{id} share the legacy handler and must operate on personal rows:
+  // Widget toggle / Tray done / ResourcePage save&remove were migrated to these writes.
+  const patched = await repo.call('/api/v1/tasks/' + personalId, 'PATCH', { done: true });
+  assert.equal(patched.task.id, personalId);
+  assert.ok(patched.task.done_at);
+  const removed = await repo.call('/api/v1/tasks/' + personalId, 'DELETE');
+  assert.equal(removed.ok, true);
+  const after = await repo.call('/api/v1/todos');
+  assert.ok(!after.todos.some((t) => t.id === personalId));
 });

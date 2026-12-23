@@ -1,16 +1,15 @@
+//go:build !node_shard || node_session
+
 package node
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
-	"sync"
 	"testing"
 	"time"
 
@@ -19,52 +18,6 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/sessionhost"
 )
-
-// The Antigravity companion runs in a runner under its runtime socket's directory, and a runner's socket path must fit
-// a Unix socket address: a test's t.TempDir() under a long test name does not. Every test here and in
-// agybridge_test.go keeps its companions' runners in one short directory of the run instead; a test that inspects
-// them sets a directory of its own (agyCompanionTestDir).
-func init() {
-	if len(os.Args) > 1 && os.Args[1] == "runner" {
-		return // the test binary as a runner: it launches nothing
-	}
-	base := os.TempDir() // before any test points TMPDIR at a directory of its own
-	var once sync.Once
-	var dir string
-	agyCompanionDataDir = func(*RuntimeHost) string {
-		once.Do(func() {
-			d, err := os.MkdirTemp(base, "agc")
-			if err != nil {
-				panic(err)
-			}
-			dir = d
-		})
-		return dir
-	}
-}
-
-// agyCompanionTestDir is a short data directory for the companions of one test, whose runners it reclaims at the end.
-func agyCompanionTestDir(t *testing.T) string {
-	t.Helper()
-	dir, err := os.MkdirTemp("", "agc")
-	if err != nil {
-		t.Fatal(err)
-	}
-	previous := agyCompanionDataDir
-	agyCompanionDataDir = func(*RuntimeHost) string { return dir }
-	t.Cleanup(func() {
-		agyCompanionDataDir = previous
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if listed, err := noderunner.List(ctx, dir); err == nil {
-			for _, h := range listed {
-				_, _ = noderunner.Reclaim(ctx, dir, string(h.Conv))
-			}
-		}
-		_ = os.RemoveAll(dir)
-	})
-	return dir
-}
 
 func TestRunnerRuntimeOfCoversExternalAdapters(t *testing.T) {
 	for name, want := range map[string]bool{
@@ -259,11 +212,10 @@ func TestAgyCompanionOutlivesTheNodeProcessAndIsTakenOver(t *testing.T) {
 	agyBridgeProbeEvery = 10 * time.Millisecond
 	findAgyExecutable = func() string { return "/opt/agent/bin/agy" }
 	agyBridgeCommand = func(context.Context, *RuntimeHost, string, string) (*exec.Cmd, error) {
-		script := fmt.Sprintf("echo start >> %q; trap 'echo stopped >> %q; exit 0' TERM; while :; do sleep 0.02; done", marks, marks)
-		return exec.Command("/bin/sh", "-c", script), nil
+		return markedUntilTerm(marks, "start"), nil
 	}
 
-	host := NewRuntimeHost("test", filepath.Join(dir, "runtime.sock"))
+	host := NewRuntimeHost("test", data, filepath.Join(dir, "runtime.sock"))
 	host.setAgyBridge(true)
 	stopped := false
 	defer func() {
@@ -275,9 +227,9 @@ func TestAgyCompanionOutlivesTheNodeProcessAndIsTakenOver(t *testing.T) {
 	instance := host.builtinAgyInstance()
 	var conv string
 	waitFor(t, "the companion supervised", func() bool {
-		host.agy.mu.Lock()
-		pid := host.agy.pid
-		host.agy.mu.Unlock()
+		host.agy().mu.Lock()
+		pid := host.agy().pid
+		host.agy().mu.Unlock()
 		liveCompanions.Range(func(k, v any) bool {
 			if c := v.(*hostedCompanion); c.runner.runtime == agyCompanionRuntime && c.runner.childPID == pid && pid > 0 {
 				conv = k.(string)
@@ -332,13 +284,15 @@ func TestAgyCompanionOutlivesTheNodeProcessAndIsTakenOver(t *testing.T) {
 		runnerHandover.pending, runnerHandover.adopting = savedPending, savedAdopting
 		runnerHandover.Unlock()
 	})
-	next := NewRuntimeHost("test", filepath.Join(dir, "runtime.sock"))
+	next := NewRuntimeHost("test", data, filepath.Join(dir, "runtime.sock"))
 	next.autoCompanions = true
+	wake := make(chan struct{}, 1)
+	next.ctx, next.socketCheck = t.Context(), wake
 	next.setAgyBridge(true)
 	defer next.setAgyBridge(false)
-	next.agy.mu.Lock()
-	expected, expectedInstance, expectedPID := next.agy.expected, next.agy.instance, next.agy.pid
-	next.agy.mu.Unlock()
+	next.agy().mu.Lock()
+	expected, expectedInstance, expectedPID := next.agy().expected, next.agy().instance, next.agy().pid
+	next.agy().mu.Unlock()
 	if expected != conv || expectedInstance != instance || expectedPID != e.ChildPID {
 		t.Fatalf("expected companion %q %q %d", expected, expectedInstance, expectedPID)
 	}
@@ -362,11 +316,16 @@ func TestAgyCompanionOutlivesTheNodeProcessAndIsTakenOver(t *testing.T) {
 		_, ok := liveCompanions.Load(conv)
 		return ok
 	})
-	next.agy.mu.Lock()
-	gotInstance, gotPID, gotExpected := next.agy.instance, next.agy.pid, next.agy.expected
-	next.agy.mu.Unlock()
+	next.agy().mu.Lock()
+	gotInstance, gotPID, gotExpected := next.agy().instance, next.agy().pid, next.agy().expected
+	next.agy().mu.Unlock()
 	if gotInstance != instance || gotPID != e.ChildPID || gotExpected != "" {
 		t.Fatalf("supervising %q pid %d expected %q", gotInstance, gotPID, gotExpected)
+	}
+	select {
+	case <-wake:
+	case <-time.After(companionHelloGrace + 2*time.Second):
+		t.Fatal("the adopted companion did not request a socket check while waiting for hello")
 	}
 	if got := starts(marks); !slices.Equal(got, []string{"start"}) {
 		t.Fatalf("the take over restarted the companion: %v", got)
@@ -390,7 +349,7 @@ func TestRestoreAgyCompanionWithoutABridgeFails(t *testing.T) {
 	if err := restoreAgyCompanion(t.Context(), &Node{}, e, nil); err == nil {
 		t.Fatal("restored without a runtime host")
 	}
-	host := NewRuntimeHost("test", filepath.Join(t.TempDir(), "runtime.sock"))
+	host := testRuntimeHost(t, "test", filepath.Join(t.TempDir(), "runtime.sock"))
 	host.autoCompanions = true
 	if err := restoreAgyCompanion(t.Context(), &Node{runtimeHost: host}, e, nil); err == nil {
 		t.Fatal("restored without a running bridge")

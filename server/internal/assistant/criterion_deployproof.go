@@ -2,6 +2,8 @@ package assistant
 
 import (
 	"context"
+	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/update"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -18,7 +20,11 @@ func (s *Service) observeCriterionDeployment(ctx context.Context, build, hub str
 		}
 	}
 	s.todos.mu.RUnlock()
-	list := s.deployedListFor(hub)
+	paths := s.deploy.listPaths
+	if paths == nil {
+		paths = update.DeployedCommitPaths(identity.HomeDir())
+	}
+	list := s.deploy.files.For(hub, paths)
 	states := map[string]assistantwire.CriterionObservedState{}
 	reads := 0
 	for _, task := range tasks {
@@ -30,12 +36,12 @@ func (s *Service) observeCriterionDeployment(ctx context.Context, build, hub str
 			if !ok {
 				state = "unknown"
 				if artifact.HeadOid != "" && list != nil {
-					if list.commits[artifact.HeadOid] {
+					if list.Contains(artifact.HeadOid) {
 						state = "included"
 					} else if reads < 8 {
 						reads++
 						call, cancel := context.WithTimeout(ctx, 5*time.Second)
-						contains, found, err := s.forge().Contains(call, list.repo, artifact.HeadOid, hub)
+						contains, found, err := s.forge().Contains(call, list.Repository(), artifact.HeadOid, hub)
 						cancel()
 						if err == nil && found {
 							if contains {

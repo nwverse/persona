@@ -13,25 +13,20 @@ import (
 	"github.com/nwverse/persona/server/internal/modapi"
 )
 
-type spyWorkspacePort struct {
-	modapi.WorkspaceConfigPort
+type stubOrchestration struct {
 	modapi.WorkspaceOrchestrationPort
-	modapi.WorkspaceGovernancePort
-	calls      *atomic.Int64
-	passTarget bool
+}
+type stubGovernance struct{ modapi.WorkspaceGovernancePort }
+
+type spyWorkspaceConfig struct {
+	modapi.WorkspaceConfigPort
+	calls *atomic.Int64
 }
 
-func (p *spyWorkspacePort) CheckTarget(w http.ResponseWriter, _ *http.Request) bool {
+func (p *spyWorkspaceConfig) CheckTarget(w http.ResponseWriter, _ *http.Request) bool {
 	p.calls.Add(1)
-	if !p.passTarget {
-		w.WriteHeader(http.StatusTeapot)
-		return false
-	}
-	return true
-}
-
-func (p *spyWorkspacePort) WriteError(w http.ResponseWriter, _ error) {
-	http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
+	w.WriteHeader(http.StatusTeapot)
+	return false
 }
 
 type spyTaskPort struct {
@@ -83,7 +78,7 @@ type spyProgressPort struct {
 	calls *atomic.Int64
 }
 
-func (p *spyProgressPort) Start(context.Context) (modapi.OwnerWordsProgressStart, error) {
+func (p *spyProgressPort) Start(context.Context, *modapi.ToolCall) (modapi.OwnerWordsProgressStart, error) {
 	p.calls.Add(1)
 	return modapi.OwnerWordsProgressStart{Started: true}, nil
 }
@@ -127,6 +122,7 @@ type customHost struct {
 	jobs     map[string]func(context.Context) error
 	settings []modapi.Setting
 	tools    []modapi.MCPTool
+	records  modapi.RecordsPort
 }
 
 func (h *customHost) AddSetting(s modapi.Setting) error {
@@ -153,18 +149,18 @@ func (h *customHost) AddHubRoute(pattern string, handler http.HandlerFunc) error
 	h.mux.HandleFunc(pattern, handler)
 	return nil
 }
+func (h *customHost) Records() modapi.RecordsPort { return h.records }
 
 func TestRoleHeaderRejectsMultiValueAndMalformedHeaders(t *testing.T) {
 	var calls atomic.Int64
-	wp := &spyWorkspacePort{calls: &calls}
 	h := &customHost{
 		mux:   http.NewServeMux(),
 		tasks: &spyTaskPort{calls: &calls},
 		todos: &spyTodoPort{
 			calls:         &calls,
-			config:        wp,
-			orchestration: wp,
-			governance:    wp,
+			config:        &spyWorkspaceConfig{calls: &calls},
+			orchestration: stubOrchestration{},
+			governance:    stubGovernance{},
 		},
 		words: &spyWordsPort{
 			calls:    &calls,
@@ -175,13 +171,13 @@ func TestRoleHeaderRejectsMultiValueAndMalformedHeaders(t *testing.T) {
 		t.Fatal(err)
 	}
 	patterns := (Module{}).Info().HubRoutes
-	if len(patterns) != 30 {
-		t.Fatalf("manifest declares %d hub routes, want 30", len(patterns))
+	if len(patterns) != 41 {
+		t.Fatalf("manifest declares %d hub routes, want 41", len(patterns))
 	}
 
 	send := func(pattern string, setHeader func(http.Header)) *httptest.ResponseRecorder {
 		method, path, _ := strings.Cut(pattern, " ")
-		path = strings.NewReplacer("{id}", "example", "{task_id}", "example").Replace(path)
+		path = strings.NewReplacer("{id}", "example", "{task_id}", "example", "{proposal_id}", "proposal-1", "{cycle_id}", "cycle-1").Replace(path)
 		req := httptest.NewRequest(method, path, strings.NewReader(`{}`))
 		if setHeader != nil {
 			setHeader(req.Header)
@@ -311,14 +307,47 @@ func TestRoleHeaderRejectsMultiValueAndMalformedHeaders(t *testing.T) {
 	})
 }
 
+func TestWorkspaceRoutesRequireTargetAndService(t *testing.T) {
+	var checks atomic.Int64
+	config := &spyWorkspaceConfig{calls: &checks}
+	for _, tc := range []struct {
+		name       string
+		todos      *spyTodoPort
+		want       int
+		wantChecks int64
+	}{
+		{"no target", &spyTodoPort{orchestration: stubOrchestration{}, governance: stubGovernance{}}, http.StatusServiceUnavailable, 0},
+		{"no service", &spyTodoPort{config: config}, http.StatusServiceUnavailable, 0},
+		{"target refused", &spyTodoPort{config: config, orchestration: stubOrchestration{}, governance: stubGovernance{}}, http.StatusTeapot, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := &customHost{mux: http.NewServeMux(), todos: tc.todos}
+			if err := (Module{}).Register(h); err != nil {
+				t.Fatal(err)
+			}
+			for _, path := range []string{"/hierarchy/example", "/decisions/groups"} {
+				before := checks.Load()
+				rec := httptest.NewRecorder()
+				h.mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, modapi.TaskWorkspacePath+path, nil))
+				if rec.Code != tc.want {
+					t.Errorf("GET %s = %d, want %d", path, rec.Code, tc.want)
+				}
+				if got := checks.Load() - before; got != tc.wantChecks {
+					t.Errorf("GET %s target checks = %d, want %d", path, got, tc.wantChecks)
+				}
+			}
+		})
+	}
+}
+
 func TestNilPortsGuardBoardHistoryAndProgressRegistration(t *testing.T) {
 	t.Run("nil_todos_and_tasks_ports", func(t *testing.T) {
 		h := &customHost{mux: http.NewServeMux()}
 		if err := (Module{}).Register(h); err != nil {
 			t.Fatalf("Register: %v", err)
 		}
-		if len(h.jobs) != 0 || len(h.tools) != 0 {
-			t.Fatalf("without ports: jobs=%d tools=%d, want 0 and 0", len(h.jobs), len(h.tools))
+		if len(h.jobs) != 0 || len(h.tools) != 7 {
+			t.Fatalf("without ports: jobs=%d tools=%d, want 0 and 7 OKR tools", len(h.jobs), len(h.tools))
 		}
 		for _, path := range []string{
 			modapi.TaskWorkspacePath + "/board",
@@ -326,6 +355,9 @@ func TestNilPortsGuardBoardHistoryAndProgressRegistration(t *testing.T) {
 			modapi.TaskWorkspacePath + "/history",
 			modapi.TaskWorkspacePath + "/history?limit=0",
 			modapi.TaskWorkspacePath + "/health",
+			modapi.TaskWorkspacePath + "/directions",
+			modapi.TaskWorkspacePath + "/hierarchy/example",
+			modapi.TaskWorkspacePath + "/decisions/groups",
 		} {
 			req := httptest.NewRequest(http.MethodGet, path, nil)
 			req.Header.Set(roleHeader, "full")

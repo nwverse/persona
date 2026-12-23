@@ -69,12 +69,17 @@ def strip_comments(code):
 
 
 def block(code, opening):
-    """The text after the line that starts with opening up to the next line that is only `}`: a top-level
-    declaration's body (gofmt puts its closing brace alone at the start of a line)."""
+    """The text inside the top-level declaration starting with opening: either a single-line `{ … }` body
+    or the lines after opening up to the next line that is only `}` (gofmt puts a multi-line closing brace
+    alone at the start of a line)."""
     start = code.find("\n" + opening)
     if start < 0:
         raise AssertionError(f"no line starts with {opening!r}")
-    start = code.index("\n", start + 1) + 1
+    line_end = code.index("\n", start + 1)
+    same_line = code[start + 1 + len(opening):line_end].rstrip()
+    if same_line.endswith("}"):
+        return same_line[:-1]
+    start = line_end + 1
     end = code.find("\n}\n", start - 1)
     if end < 0:
         raise AssertionError(f"{opening!r} has no closing brace")
@@ -159,6 +164,20 @@ def feature_appends(sources):
     return found
 
 
+def imported_package(package, qualifier):
+    """The directory under server/internal that package's non-test files import as qualifier (the import path's last
+    element, or the name written before it), so pkg.Name finds a package that is not directly under server/internal
+    (#35646 put sessioncache under hub). Without such an import, the directory server/internal/<qualifier>."""
+    spec = re.compile(r'^\s*(?:(\w+)\s+)?"github\.com/nwverse/persona/' + INTERNAL + r'/([\w./-]+)"', re.M)
+    for source in sorted((ROOT / INTERNAL / package).glob("*.go")):
+        if source.name.endswith("_test.go"):
+            continue
+        for alias, path in spec.findall(source.read_text()):
+            if (alias or path.rsplit("/", 1)[-1]) == qualifier:
+                return path
+    return qualifier
+
+
 def resolve(element, package):
     """The value of a string or integer literal, or of a constant (Name in package, or pkg.Name) defined in a
     non-test file of that package under server/internal, followed through constants defined as other constants."""
@@ -167,7 +186,8 @@ def resolve(element, package):
     if element.isdigit():
         return int(element)
     if "." in element:
-        package, element = element.split(".", 1)
+        qualifier, element = element.split(".", 1)
+        package = imported_package(package, qualifier)
     if not re.fullmatch(r"[A-Za-z_]\w*", element):
         raise AssertionError(f"cannot resolve {element!r}: not a literal or a constant name")
     # `Name = value` or `const Name type = value` at the start of a line: a constant, alone or in a const ( … ) group.
@@ -182,25 +202,113 @@ def resolve(element, package):
     raise AssertionError(f"no constant {element} in {INTERNAL}/{package}")
 
 
+def local_slice(body, name, opening):
+    """The values, as written, of the local slice name that a method's body returns: the elements of its one
+    `name := []string{…}` and every argument after the first of each `name = append(name, …)`. Anything else that sets
+    name (a second :=, `name = nil`, an append to another slice, a spread, an element written) cannot be read and
+    fails."""
+    values, declared = [], 0
+    ranged = {variable: split_arguments(elements) for variable, elements in re.findall(
+        r"\bfor\s+(?:\w+\s*,\s*)?(\w+)\s*:?=\s*range\s+\[\]string\{([^\n]*)\}", body)}
+    left = r"(?<![\w.])" + re.escape(name)
+    if re.search(left + r"\s*\[[^\n]*?\]\s*=(?!=)|" + left + r"\s*,[^\n]*?:?=(?!=)|,\s*" + re.escape(name) +
+                 r"\s*:?=(?!=)", body):
+        raise AssertionError(f"{opening!r} sets {name} other than with := []string{{…}} or append: it cannot be read")
+    for match in re.finditer(left + r"\s*(:?=)(?!=)\s*", body):
+        rest = body[match.end():]
+        if match.group(1) == ":=":
+            literal = re.match(r"\[\]string\{([^\n]*)\}\n", rest)
+            if not literal:
+                raise AssertionError(f"{opening!r} declares {name} other than as []string{{…}}: it cannot be read")
+            declared += 1
+            values += split_arguments(literal.group(1))
+            continue
+        if not rest.startswith("append("):
+            raise AssertionError(f"{opening!r} sets {name} other than with append: it cannot be read")
+        arguments = call_arguments(rest, len("append("))
+        if not arguments or arguments[0] != name or any(a.endswith("...") for a in arguments):
+            raise AssertionError(f"{opening!r}: {name} = append({', '.join(arguments)}) cannot be read: append each "
+                                 f"value to {name} as a constant or a string")
+        for argument in arguments[1:]:
+            values += ranged.get(argument, [argument])
+    if declared != 1:
+        raise AssertionError(f"{opening!r} returns {name}, declared {declared} times as := []string{{…}}: it cannot "
+                             "be read")
+    return values
+
+
 def returned(package, method):
     """The values of the `return []string{…}` statements of the Hub method `func (h *Hub) method() []string` defined in
-    a non-test file of package (a `return nil` adds none; any other return fails)."""
+    a non-test file of package, and of the local slice it returns, read by local_slice (a `return nil` adds none; any
+    other return fails)."""
     opening = f"func (h *Hub) {method}() []string {{"
     for source in sorted((ROOT / INTERNAL / package).glob("*.go")):
         code = source.read_text()
         if source.name.endswith("_test.go") or "\n" + opening not in code:
             continue
         found = set()
-        for statement in re.findall(r"\breturn\b([^\n]*)", strip_comments(block(code, opening))):
+        body = strip_comments(block(code, opening))
+        for statement in re.findall(r"\breturn\b([^\n]*)", body):
             statement = statement.strip()
             if statement == "nil":
                 continue
             literal = re.fullmatch(r"\[\]string\{(.*)\}", statement)
-            if not literal:
-                raise AssertionError(f"{opening!r} returns {statement!r}: only []string{{…}} or nil can be read")
-            found |= {resolve(element, package) for element in split_arguments(literal.group(1))}
+            helper = re.fullmatch(r"h\.allManagersFeature\((.*)\)", statement)
+            qualified_call = re.fullmatch(r"([A-Za-z_]\w*)\.([A-Za-z_]\w*)\([^()]*\)", statement)
+            if literal:
+                elements = split_arguments(literal.group(1))
+            elif helper:
+                elements = split_arguments(helper.group(1))
+            elif qualified_call:
+                found |= returned_subpackage(package, qualified_call.group(1), qualified_call.group(2))
+                continue
+            elif re.fullmatch(r"[A-Za-z_]\w*", statement):
+                elements = local_slice(body, statement, opening)
+            else:
+                raise AssertionError(f"{opening!r} returns {statement!r}: only []string{{…}}, h.allManagersFeature(…), a "
+                                     "subpackage func(…) returning a local slice, nil or a local slice "
+                                     "built from []string{…} with append can be read")
+            found |= {resolve(element, package) for element in elements}
         return found
     raise AssertionError(f"no {opening!r} in {INTERNAL}/{package}")
+
+
+def returned_subpackage(package, qualifier, function):
+    """The values of a free `func function(...) []string` in internal/<package>/<qualifier>/*.go that returns a
+    local slice built from `[]string{…}` with append (or a literal / nil). This follows feature assembly the hub root
+    moved into a focused subpackage (e.g. taskcaps.Features) so the doc coverage still reads every capability name."""
+    directory = ROOT / INTERNAL / package / qualifier
+    if not directory.is_dir():
+        directory = ROOT / INTERNAL / imported_package(package, qualifier)
+    if not directory.is_dir():
+        raise AssertionError(f"no subpackage {package}/{qualifier} or {imported_package(package, qualifier)} "
+                             f"for {qualifier}.{function}")
+    signature = re.compile(r"func\s+" + re.escape(function) + r"\([^)]*\)\s*\[\]string\s*\{")
+    for source in sorted(directory.glob("*.go")):
+        if source.name.endswith("_test.go"):
+            continue
+        code = source.read_text()
+        match = signature.search(code)
+        if not match:
+            continue
+        opening = match.group(0)
+        body = strip_comments(block(code, opening))
+        found = set()
+        for statement in re.findall(r"\breturn\b([^\n]*)", body):
+            statement = statement.strip()
+            if statement == "nil":
+                continue
+            literal = re.fullmatch(r"\[\]string\{(.*)\}", statement)
+            if literal:
+                elements = split_arguments(literal.group(1))
+            elif re.fullmatch(r"[A-Za-z_]\w*", statement):
+                elements = local_slice(body, statement, opening)
+            else:
+                raise AssertionError(f"{opening!r} returns {statement!r}: only nil, a []string{{…}} literal or a local "
+                                     "slice built from []string{…} with append can be read")
+            found |= {resolve(element, qualifier) for element in elements}
+        return found
+    raise AssertionError(f"no func {function}(...) []string in {INTERNAL}/{package}/{qualifier}")
 
 
 def appended(code, function, package):
@@ -212,8 +320,19 @@ def appended(code, function, package):
     for arguments in appends(code, function):
         for argument in arguments[1:]:
             spread = re.fullmatch(r"h\.(\w+)\(\)\.\.\.", argument)
+            all_mgrs = re.fullmatch(r"h\.allManagersFeature\((.+)\)\.\.\.", argument)
+            concat = re.fullmatch(r"slices\.Concat\((.+)\)\.\.\.", argument)
+            qualified = re.fullmatch(r"([A-Za-z_]\w*)\.([A-Za-z_]\w*)\([^()]*\)\.\.\.", argument)
             if spread:
                 found |= returned(package, spread.group(1))
+            elif all_mgrs:
+                found |= {resolve(el, package) for el in split_arguments(all_mgrs.group(1))}
+            elif concat:
+                for element in split_arguments(concat.group(1)):
+                    method = re.fullmatch(r"h\.(\w+)\(\)", element)
+                    found |= returned(package, method.group(1)) if method else {resolve(element, package)}
+            elif qualified:
+                found |= returned_subpackage(package, qualified.group(1), qualified.group(2))
             elif argument not in ranged:
                 found.add(resolve(argument, package))
     return found
@@ -461,6 +580,26 @@ class ParserTests(unittest.TestCase):
                     with self.assertRaises(AssertionError):
                         resolve(unknown, "hub")
 
+    def test_resolve_follows_the_import_to_a_subpackage(self):
+        # #35646: hub's alias of a constant in server/internal/hub/sessioncache, not server/internal/sessioncache. The
+        # import decides, even with a same-named package directly under server/internal; an alias names it too.
+        with tempfile.TemporaryDirectory(prefix="doc-wire-") as directory:
+            root = Path(directory)
+            for package in ("hub/sessioncache", "hub/other", "sessioncache"):
+                (root / INTERNAL / package).mkdir(parents=True)
+            (root / INTERNAL / "hub/a.go").write_text(
+                'package hub\n\nimport (\n\t"github.com/nwverse/persona/server/internal/hub/sessioncache"\n'
+                '\tsc2 "github.com/nwverse/persona/server/internal/hub/other"\n)\n\n'
+                'const (\n\tfeatureS = sessioncache.FeatureS\n\tfeatureO = sc2.FeatureO\n)\n')
+            (root / INTERNAL / "hub/sessioncache/f.go").write_text('package sessioncache\n\nconst FeatureS = "s"\n')
+            (root / INTERNAL / "hub/other/f.go").write_text('package other\n\nconst FeatureO = Base\n\nconst Base = "o"\n')
+            (root / INTERNAL / "sessioncache/f.go").write_text('package sessioncache\n\nconst FeatureS = "decoy"\n')
+            with patch(__name__ + ".ROOT", root):
+                self.assertEqual("s", resolve("featureS", "hub"))
+                self.assertEqual("s", resolve("sessioncache.FeatureS", "hub"))
+                self.assertEqual("o", resolve("featureO", "hub"))
+                self.assertEqual("decoy", resolve("sessioncache.FeatureS", "other"))  # no import: server/internal/<pkg>
+
     def test_appended(self):
         features = ('package hub\n\nconst (\n\tfeatureA = "a"\n\tfeatureB = "b"\n\tfeatureC = "c"\n)\n\n'
                     'func (h *Hub) features() []string {\n\tout := append(slices.Clone(proto.Features), featureA)\n'
@@ -483,6 +622,56 @@ class ParserTests(unittest.TestCase):
                 for argument in ("local...", "h.none()...", "h.gone()...", "featureZ"):
                     with self.assertRaises(AssertionError, msg=argument):
                         appended(features.replace("featureB, ", argument + ", "), opening, "hub")
+
+    def test_returned_local_slice(self):
+        code = ('package hub\n\nconst (\n\tfeatureA = "a"\n\tfeatureB = "b"\n)\n\n'
+                'func (h *Hub) built() []string {\n\tif y {\n\t\treturn nil\n\t}\n\tout := []string{featureA}\n'
+                '\tif x {\n\t\tout = append(out, featureB)\n\t}\n\tif z && !slices.Contains(out, "c") {\n'
+                '\t\tout = append(out, "c")\n\t}\n\treturn out\n}\n')
+        last = 'out = append(out, "c")'
+        with tempfile.TemporaryDirectory(prefix="doc-wire-") as directory:
+            root = Path(directory)
+            (root / INTERNAL / "hub").mkdir(parents=True)
+            source = root / INTERNAL / "hub/built.go"
+            with patch(__name__ + ".ROOT", root):
+                # The literal it starts from and every append to it, conditional or not; reading it changes nothing.
+                source.write_text(code)
+                self.assertEqual({"a", "b", "c"}, returned("hub", "built"))
+                # Anything else that sets it, or a returned name it never declares, fails rather than being skipped.
+                for changed in (code.replace("featureB)", "h.more()...)"), code.replace(last, "out = nil"),
+                                code.replace(last, 'out = append(other, "c")'), code.replace(last, 'out := []string{"c"}'),
+                                code.replace(last, 'out[0] = "c"'), code.replace(last, 'out, ok = more()'),
+                                code.replace(last, 'ok, out := more()'), code.replace("return out", "return other"),
+                                code.replace("out := []string{featureA}", "out := more()")):
+                    source.write_text(changed)
+                    with self.assertRaises(AssertionError, msg=changed):
+                        returned("hub", "built")
+
+    def test_returned_follows_subpackage_call(self):
+        hub_code = ('package hub\n\n'
+                    'func (h *Hub) taskContractsFeatures() []string {\n'
+                    '\tpresences := taskcaps.Presences()\n'
+                    '\treturn taskcaps.Features(presences)\n}\n')
+        caps_code = ('package taskcaps\n\n'
+                     'func Features(presences []Presence) []string {\n'
+                     '\tcontracts, writes := Aggregate(presences)\n'
+                     '\tif !contracts {\n\t\treturn nil\n\t}\n'
+                     '\tout := []string{assistantwire.CapabilityContracts}\n'
+                     '\tif writes {\n\t\tout = append(out, assistantwire.CapabilityWrites)\n\t}\n'
+                     '\treturn out\n}\n')
+        wire_code = ('package assistantwire\n\nconst (\n'
+                     '\tCapabilityContracts = "task_contracts"\n'
+                     '\tCapabilityWrites = "task_write_routes"\n)\n')
+        with tempfile.TemporaryDirectory(prefix="doc-wire-subpkg-") as directory:
+            root = Path(directory)
+            (root / INTERNAL / "hub" / "taskcaps").mkdir(parents=True)
+            (root / INTERNAL / "assistantwire").mkdir(parents=True)
+            (root / INTERNAL / "hub" / "contracts.go").write_text(hub_code)
+            (root / INTERNAL / "hub" / "taskcaps" / "features.go").write_text(caps_code)
+            (root / INTERNAL / "assistantwire" / "task.go").write_text(wire_code)
+            with patch(__name__ + ".ROOT", root):
+                self.assertEqual({"task_contracts", "task_write_routes"},
+                                 returned("hub", "taskContractsFeatures"))
 
     def test_point_versions(self):
         sources = {

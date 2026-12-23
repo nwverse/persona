@@ -1,8 +1,13 @@
 package transcript
 
 import (
+	"bufio"
+	"encoding/json"
 	"fmt"
 	"hash/crc32"
+	"io"
+	"os"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
@@ -79,14 +84,36 @@ func (t *branchTree) unwithdraw(uuid string) {
 
 // goesOnFrom takes back the mark of a withdrawn message r grew from, when r is something Claude wrote for it (a reply, a
 // user line such as the interrupt notice, a system line, a turn end).
+//
+// The withdrawn messages r grew from are those on the way up from its parent: one walk up takes back each of them, where
+// asking under(r.parent, w) for every w walked the line's whole ancestry once per withdrawn message, and allocated for
+// it. On a transcript of a few GB with a dozen withdrawn messages that was most of the time it took to read the file's
+// branches (#28382). The walk stops round a cycle (a corrupt file) without a seen set: Brent's cycle check has gone
+// round the whole cycle by the time it notices it.
 func (t *branchTree) goesOnFrom(r treeRec) {
 	if len(t.withdrawn) == 0 || r.parent == "" || !(r.reply || r.user || r.system || r.turnEnd || r.compact) {
 		return
 	}
-	for w := range t.withdrawn {
-		if t.under(r.parent, w) {
-			t.unwithdraw(w)
+	left := len(t.withdrawn)
+	take := func(u string) bool {
+		if t.withdrawn[u] {
+			t.unwithdraw(u)
+			left--
 		}
+		return left == 0
+	}
+	if take(r.parent) {
+		return
+	}
+	tortoise, power, lam := r.parent, 1, 1
+	for u := t.up[r.parent]; u != "" && u != tortoise; u = t.up[u] {
+		if take(u) {
+			return
+		}
+		if lam == power {
+			tortoise, power, lam = u, power*2, 0
+		}
+		lam++
 	}
 }
 
@@ -134,6 +161,22 @@ func (t *branchTree) drainFlips(slices ...[]proto.Item) {
 	t.flips = nil
 }
 
+// syncWithdrawn sets Withdrawn on every item in items to match the tree's current withdrawn set.
+func (t *branchTree) syncWithdrawn(items []proto.Item) {
+	if t == nil || len(items) == 0 {
+		return
+	}
+	if len(t.withdrawn) == 0 {
+		for i := range items {
+			items[i].Withdrawn = false
+		}
+		return
+	}
+	for i := range items {
+		items[i].Withdrawn = t.withdrawn[uuidOf(items[i].ID)]
+	}
+}
+
 // Unanswered is the newest message of the user's when nothing but its own attachments was written since: its line
 // (uuid), its words as an item shows them, and the line's time. That is what a turn Claude Code took back leaves, and
 // also what a turn just started looks like: only the terminal tells the two apart (node/withdrawn.go). False when the
@@ -142,28 +185,50 @@ func (t *branchTree) drainFlips(slices ...[]proto.Item) {
 func (f *File) Unanswered() (uuid, text string, at time.Time, ok bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	t := f.tree
-	if t == nil || len(t.recs) == 0 {
+	r, ok := f.barePrompt()
+	if !ok || f.tree.withdrawn[r.uuid] {
 		return "", "", time.Time{}, false
 	}
-	last := t.recs[len(t.recs)-1].uuid
+	for _, it := range f.items {
+		if userMessage(it) && uuidOf(it.ID) == r.uuid {
+			text = it.Text
+			break
+		}
+	}
+	return r.uuid, text, r.ts, true
+}
+
+// barePrompt is the latest visible user prompt if only its attachments follow.
+// The caller holds f.mu. An incomplete record or a pending input makes the
+// terminal ambiguous even though neither has a branch of its own.
+func (f *File) barePrompt() (treeRec, bool) {
+	t := f.tree
+	if t == nil || len(f.partial) > 0 || len(f.meta.Queue) > 0 {
+		return treeRec{}, false
+	}
 	for i := len(t.recs) - 1; i >= 0; i-- {
 		r := t.recs[i]
-		if !r.prompt {
-			continue
+		if r.prompt {
+			return r, !t.hidden[r.uuid] && t.under(t.recs[len(t.recs)-1].uuid, r.uuid) && t.bare(r.uuid)
 		}
-		if t.hidden[r.uuid] || t.withdrawn[r.uuid] || !t.under(last, r.uuid) || !t.bare(r.uuid) {
-			return "", "", time.Time{}, false
-		}
-		for _, it := range f.items {
-			if userMessage(it) && uuidOf(it.ID) == r.uuid {
-				text = it.Text
-				break
-			}
-		}
-		return r.uuid, text, r.ts, true
 	}
-	return "", "", time.Time{}, false
+	return treeRec{}, false
+}
+
+// CurrentWithdrawal checks that the verdict still describes the latest prompt.
+// A previous sibling can stay withdrawn after an identical message is sent.
+func (f *File) CurrentWithdrawal(uuid string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	r, ok := f.barePrompt()
+	return ok && r.uuid == uuid && f.tree.withdrawn[uuid] && f.currentOnDisk()
+}
+
+// Check for an append or rewrite during a screen read or a wait for the push lock.
+// The caller holds f.mu.
+func (f *File) currentOnDisk() bool {
+	st, err := statTranscript(f.Path)
+	return err == nil && unchanged(st, f.offset, f.ino) && st.ModTime().Equal(f.readMtime)
 }
 
 // Withdraw is told by the node that Claude Code took back the message on the line uuid: the terminal shows its words
@@ -175,10 +240,8 @@ func (f *File) Withdraw(uuid string) (Span, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	t := f.tree
-	if t == nil || uuid == "" || len(t.recs) == 0 || !t.prompts[uuid] || t.hidden[uuid] || t.withdrawn[uuid] {
-		return Span{}, false
-	}
-	if !t.under(t.recs[len(t.recs)-1].uuid, uuid) || !t.bare(uuid) {
+	r, ok := f.barePrompt()
+	if !ok || r.uuid != uuid || t.withdrawn[uuid] || !f.currentOnDisk() {
 		return Span{}, false
 	}
 	if t.told == nil {
@@ -187,7 +250,7 @@ func (f *File) Withdraw(uuid string) (Span, bool) {
 	t.told[uuid] = true
 	t.withdraw(uuid)
 	t.drainFlips(f.items)
-	return Span{f.history(), f.lines, f.lines}, true
+	return Span{History: f.history(), From: f.lines, To: f.lines}, true
 }
 
 // IsWithdrawn says the message on the line uuid is marked withdrawn.
@@ -195,4 +258,60 @@ func (f *File) IsWithdrawn(uuid string) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.tree != nil && f.tree.withdrawn[uuid]
+}
+
+// withdrawnLineTail: how far from the transcript's end the withdrawn message's line is looked for (it is the newest
+// message, followed by its attachments only).
+const withdrawnLineTail = 2 << 20
+
+// WithdrawnWords is the text of the user line uuid as Claude Code wrote it (a long paste still in <pasted_content>):
+// what the box shows when Claude puts it back. False when the line is not near the end, or is not text alone (pictures
+// pasted in the terminal show as chips the line does not name).
+func (f *File) WithdrawnWords(uuid string) (string, bool) {
+	path := f.Where()
+	if path == "" || uuid == "" {
+		return "", false
+	}
+	fh, err := os.Open(path)
+	if err != nil {
+		return "", false
+	}
+	defer fh.Close()
+	if st, err := fh.Stat(); err == nil && st.Size() > withdrawnLineTail {
+		if _, err := fh.Seek(st.Size()-withdrawnLineTail, io.SeekStart); err != nil {
+			return "", false
+		}
+	}
+	key := []byte(`"uuid":"` + uuid + `"`)
+	sc := bufio.NewScanner(fh)
+	sc.Buffer(make([]byte, 0, 64<<10), withdrawnLineTail)
+	for sc.Scan() {
+		line := sc.Bytes()
+		if !strings.Contains(string(line), string(key)) {
+			continue
+		}
+		var l struct {
+			Type    string `json:"type"`
+			UUID    string `json:"uuid"`
+			Message struct {
+				Content json.RawMessage `json:"content"`
+			} `json:"message"`
+		}
+		if json.Unmarshal(line, &l) != nil || l.Type != "user" || l.UUID != uuid {
+			continue
+		}
+		var text string
+		if json.Unmarshal(l.Message.Content, &text) == nil {
+			return text, text != ""
+		}
+		var blocks []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		}
+		if json.Unmarshal(l.Message.Content, &blocks) == nil && len(blocks) == 1 && blocks[0].Type == "text" {
+			return blocks[0].Text, blocks[0].Text != ""
+		}
+		return "", false
+	}
+	return "", false
 }

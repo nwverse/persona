@@ -12,10 +12,6 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// A nearly full context is compacted, not replaced (#11137): these cover the assistant's side, which asks the node
-// to compact first (session.send's compact_if_full) and says what came of it; the node's side is
-// node/compact_before_send_test.go.
-
 // nearlyFull is agent c with its context at 190k of a 200k window.
 func nearlyFull(c proto.Session) proto.Session {
 	c.ContextTokens, c.ContextWindow = 190_000, 200_000
@@ -28,12 +24,11 @@ func sessionSendCalls(f *fakeHub) []map[string]any {
 	defer f.mu.Unlock()
 	var out []map[string]any
 	for _, c := range f.calls {
-		if c.Method != DeviceSessionSend {
-			continue
+		if c.Method == DeviceSessionSend {
+			var p map[string]any
+			_ = json.Unmarshal(c.Params, &p)
+			out = append(out, p)
 		}
-		var p map[string]any
-		_ = json.Unmarshal(c.Params, &p)
-		out = append(out, p)
 	}
 	return out
 }
@@ -42,16 +37,14 @@ func sessionSendCalls(f *fakeHub) []map[string]any {
 func startedBeforeSent(f *fakeHub) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	start, send := -1, -1
-	for i, c := range f.calls {
-		if c.Method == DeviceSessionStart && start < 0 {
-			start = i
+	started := false
+	for _, c := range f.calls {
+		if c.Method == DeviceSessionSend {
+			return started
 		}
-		if c.Method == DeviceSessionSend && send < 0 {
-			send = i
-		}
+		started = started || c.Method == DeviceSessionStart
 	}
-	return start >= 0 && send > start
+	return false
 }
 
 // The resume of a nearly full Claude Code agent is no longer refused: it is resumed without a first message, then the
@@ -64,7 +57,7 @@ func TestResumeOfANearlyFullAgentCompactsBeforeTheText(t *testing.T) {
 		return map[string]any{"ok": true, "compacted": true}, nil
 	})
 	res, err := runJSON(t, s, "conv1", "agent_send", map[string]any{"machine": "box", "session_id": "full0001",
-		"text": "go on with the fix", "resume": true, "resume_why": "it knows the gate machine", "task": map[string]any{"title": "接着做"}})
+		"text": "go on with the fix", "resume": true, "resume_why": "it knows the build host", "task": map[string]any{"title": "接着做"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -73,7 +66,7 @@ func TestResumeOfANearlyFullAgentCompactsBeforeTheText(t *testing.T) {
 		t.Fatalf("session.start: %v", starts)
 	}
 	sends := sessionSendCalls(f)
-	if len(sends) != 1 || sends[0]["session_id"] != "full0001" || sends[0]["text"] != "go on with the fix" || sends[0]["compact_if_full"] != true {
+	if len(sends) != 1 || sends[0]["session_id"] != "full0001" || agentWords(sends[0]) != "go on with the fix" || sends[0]["compact_if_full"] != true {
 		t.Fatalf("session.send: %v", sends)
 	}
 	if !startedBeforeSent(f) {
@@ -129,22 +122,35 @@ func TestResumeOfANearlyFullAgentPersonaCannotCompactIsRefused(t *testing.T) {
 	}
 }
 
-// A message to a running nearly full agent asks its node to compact first, and the receipt says it did.
+// Only a capable Agy task gets the strict marker. Legacy runtimes keep their wire shape.
 func TestSendToARunningNearlyFullAgentCompactsFirst(t *testing.T) {
-	s, f := newQuietService(t)
-	f.setSessions("box", nearlyFull(boxAgent("live0001")))
-	f.answerNode(DeviceSessionSend, func(string, json.RawMessage) (any, error) {
-		return map[string]any{"ok": true, "compacted": true}, nil
-	})
-	res, err := runJSON(t, s, "conv1", "agent_send", map[string]any{"machine": "box", "session_id": "live0001", "text": "next step"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if sends := sessionSendCalls(f); len(sends) != 1 || sends[0]["compact_if_full"] != true || sends[0]["text"] != "next step" {
-		t.Fatalf("session.send: %v", sends)
-	}
-	if !strings.Contains(res, "after compacting its nearly full context with its own /compact") {
-		t.Fatalf("receipt: %s", res)
+	codex, acp := boxAgent("codx0002"), boxAgent("agy-0002")
+	codex.Agent, codex.SourceKind = "codex", "codex_app_server"
+	codex.Capabilities = &proto.SessionCapabilities{Read: true, Send: true, Interrupt: true}
+	acp.Agent, acp.SourceKind, acp.Status, acp.StartedByPersona = "agy", proto.SourceRuntime, proto.StatusIdle, true
+	acp.Capabilities = &proto.SessionCapabilities{Read: true, Send: true, IdleCompactIfFull: true}
+	old := acp
+	old.Capabilities = &proto.SessionCapabilities{Read: true, Send: true}
+	for _, c := range []proto.Session{boxAgent("live0001"), codex, acp, old} {
+		capable := c.Agent == "agy" && c.Capabilities.IdleCompactIfFull
+		compact := c.Agent != "agy" || capable
+		s, f := newQuietService(t)
+		f.setSessions("box", nearlyFull(c))
+		f.answerNode(DeviceSessionSend, func(string, json.RawMessage) (any, error) {
+			return map[string]any{"ok": true, "compacted": compact}, nil
+		})
+		res, err := runJSON(t, s, "conv1", "agent_send", map[string]any{"machine": "box", "session_id": c.SessionID, "text": "next step"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sends := sessionSendCalls(f)
+		if len(sends) != 1 || agentWords(sends[0]) != "next step" ||
+			(sends[0]["compact_if_full"] == true) != compact || (sends[0]["require_idle_compact"] == true) != capable {
+			t.Fatalf("session.send for %s: %v", c.Agent, sends)
+		}
+		if strings.Contains(res, "after compacting its nearly full context with its own /compact") != compact {
+			t.Fatalf("receipt: %s", res)
+		}
 	}
 }
 
@@ -228,14 +234,14 @@ func TestNotNearlyFullBehavesAsBefore(t *testing.T) {
 func TestResumeOfANearlyFullCodexCompactsBeforeTheText(t *testing.T) {
 	s, f := newQuietService(t)
 	c := stoppedBoxAgent("codx0001")
-	c.Agent, c.SourceKind, c.ContextTokens, c.ContextWindow = "codex", "codex_history", 428111, 475000
+	c.Agent, c.SourceKind, c.ContextTokens, c.ContextWindow = "codex", "codex_history", 450000, 500000
 	f.setSessions("box", c)
 	resumingNode(f)
 	f.answerNode(DeviceSessionSend, func(string, json.RawMessage) (any, error) {
 		return map[string]any{"ok": true, "compacted": true}, nil
 	})
 	res, err := runJSON(t, s, "conv1", "agent_send", map[string]any{"machine": "box", "session_id": "codx0001",
-		"text": "which base does the mirror have?", "resume": true, "resume_why": "it set up the gate machine", "task": map[string]any{"title": "接着做"}})
+		"text": "which base does the mirror have?", "resume": true, "resume_why": "it set up the build host", "task": map[string]any{"title": "接着做"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -243,7 +249,7 @@ func TestResumeOfANearlyFullCodexCompactsBeforeTheText(t *testing.T) {
 	if len(starts) != 1 || starts[0]["prompt"] != nil || len(sends) != 1 || sends[0]["compact_if_full"] != true || !startedBeforeSent(f) {
 		t.Fatalf("started %v, sent %v", starts, sends)
 	}
-	if !strings.Contains(res, "nearly full (428111 of 475000 tokens)") {
+	if !strings.Contains(res, "nearly full (450000 of 500000 tokens)") {
 		t.Fatalf("receipt: %s", res)
 	}
 
@@ -261,34 +267,16 @@ func TestResumeOfANearlyFullCodexCompactsBeforeTheText(t *testing.T) {
 	}
 }
 
-// A running Codex on its app-server that is nearly full gets compact_if_full too (thread/compact/start on its node).
-func TestSendToANearlyFullCodexOnItsAppServerCompactsFirst(t *testing.T) {
-	s, f := newQuietService(t)
-	c := nearlyFull(boxAgent("codx0002"))
-	c.Agent, c.SourceKind = "codex", "codex_app_server"
-	c.Capabilities = &proto.SessionCapabilities{Read: true, Send: true, Interrupt: true}
-	f.setSessions("box", c)
-	f.answerNode(DeviceSessionSend, func(string, json.RawMessage) (any, error) {
-		return map[string]any{"ok": true, "compacted": true}, nil
-	})
-	if _, err := runJSON(t, s, "conv1", "agent_send", map[string]any{"machine": "box", "session_id": "codx0002", "text": "next"}); err != nil {
-		t.Fatal(err)
-	}
-	if sends := sessionSendCalls(f); len(sends) != 1 || sends[0]["compact_if_full"] != true {
-		t.Fatalf("session.send: %v", sends)
-	}
-}
-
 // A Codex that quit while it was to compact (it installed its own update) is named in the refusal with the step and
 // what its terminal shows, and nothing is sent (#11316).
 func TestResumeCompactionSaysWhereCodexQuit(t *testing.T) {
 	s, f := newQuietService(t)
 	c := stoppedBoxAgent("codx0001")
-	c.Agent, c.SourceKind, c.ContextTokens, c.ContextWindow = "codex", "codex_history", 428111, 475000
+	c.Agent, c.SourceKind, c.ContextTokens, c.ContextWindow = "codex", "codex_history", 450000, 500000
 	f.setSessions("box", c)
 	resumingNode(f)
 	f.answerNode(DeviceSessionSend, func(string, json.RawMessage) (any, error) {
-		return nil, &rpc.Error{Code: proto.CodeCompactFailed, Message: "its context is nearly full (428111 of 475000 tokens) and compacting it " +
+		return nil, &rpc.Error{Code: proto.CodeCompactFailed, Message: "its context is nearly full (450000 of 500000 tokens) and compacting it " +
 			"failed: the agent quit after /compact was typed, before any compaction was recorded; its terminal shows:\n" +
 			"Update ran successfully! Please restart Codex.. The message was not sent", Data: json.RawMessage(`{"agent_quit":true,"delivered":"none"}`)}
 	})

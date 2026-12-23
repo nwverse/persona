@@ -98,18 +98,23 @@ func (d *Devices) restoreRuntimeUsage(ctx context.Context, now time.Time) {
 type usageWrite struct {
 	machine     string
 	buckets     []proto.UsageBucket
+	sessions    []map[string]proto.UsageCounts
 	replaceFrom time.Time
 	add         bool
 	dirs        []proto.UsageDir // what the node resolved directories to, kept before the buckets
+	// sessionShards is the same per-bucket local-session split as sessions,
+	// persisted for task attribution (#33440 batch 11). It is the node's
+	// negotiated UsageReportBucket.Sessions decomposition.
+	sessionShards []map[string]proto.UsageCounts
 }
 
 // onUsage takes a node's "usage" notification: the island's sums (in memory), and Postgres for the charts.
 func (d *Devices) onUsage(machine string, params json.RawMessage, now time.Time) {
 	var p struct {
-		Buckets []proto.UsageBucket `json:"buckets"`
-		Full    bool                `json:"full"`
-		Add     bool                `json:"add"`
-		Dirs    []proto.UsageDir    `json:"dirs"`
+		Buckets []proto.UsageReportBucket `json:"buckets"`
+		Full    bool                      `json:"full"`
+		Add     bool                      `json:"add"`
+		Dirs    []proto.UsageDir          `json:"dirs"`
 	}
 	if json.Unmarshal(params, &p) != nil {
 		return
@@ -125,10 +130,45 @@ func (d *Devices) onUsage(machine string, params json.RawMessage, now time.Time)
 		d.logf("[%s] usage: runtime usage requires an additive store", machine)
 		return
 	}
-	if !d.usage.apply(machine, params, now) || store == nil || (len(p.Buckets) == 0 && !p.Full && len(dirs) == 0) {
+	applied, deltas, sessionUsages := d.usage.applyWithSessionDeltas(machine, params, now)
+	if !applied {
 		return
 	}
-	w := usageWrite{machine: machine, buckets: p.Buckets, add: p.Add, dirs: dirs}
+	d.recordAgentUsageDeltas(machine, deltas)
+	if d.opts.OnSessionUsage != nil && len(sessionUsages) > 0 {
+		for _, su := range sessionUsages {
+			d.opts.OnSessionUsage(context.Background(), su.machine, su.sessionID, su.agent, su.byModel, su.incremental)
+		}
+	}
+	if store == nil || (len(p.Buckets) == 0 && !p.Full && len(dirs) == 0) {
+		return
+	}
+	w := usageWrite{
+		machine:       machine,
+		buckets:       make([]proto.UsageBucket, len(p.Buckets)),
+		add:           p.Add,
+		dirs:          dirs,
+		sessionShards: make([]map[string]proto.UsageCounts, len(p.Buckets)),
+	}
+	hasShards := false
+	for i, b := range p.Buckets {
+		w.buckets[i] = b.UsageBucket
+		if len(b.Sessions) > 0 {
+			// Persist the session split for task attribution regardless of the
+			// direction owner lookup; the lookup only drives directions.
+			w.sessionShards[i] = b.Sessions
+			hasShards = true
+			if d.opts.UsageOwners != nil {
+				if w.sessions == nil {
+					w.sessions = make([]map[string]proto.UsageCounts, len(p.Buckets))
+				}
+				w.sessions[i] = b.Sessions
+			}
+		}
+	}
+	if !hasShards {
+		w.sessionShards = nil
+	}
 	if p.Full {
 		w.replaceFrom = now.Add(-usageNodeWindow).Truncate(time.Minute).Add(time.Minute)
 	}
@@ -248,9 +288,10 @@ func (d *Devices) saveUsage(ctx context.Context, st usageStore, writes []usageWr
 		}
 		return
 	}
+	owners, deferred := d.usageOwners(ctx, writes)
 	batch := make([]db.UsageWrite, len(writes))
 	for i, w := range writes {
-		batch[i] = db.UsageWrite{Machine: w.machine, Buckets: w.buckets, ReplaceFrom: w.replaceFrom, Add: w.add, Dirs: w.dirs}
+		batch[i] = db.UsageWrite{Machine: w.machine, Buckets: w.buckets, ReplaceFrom: w.replaceFrom, Add: w.add, Dirs: w.dirs, Directions: w.allocations(owners), SessionShards: w.sessionShards, OwnerLookup: owners, DeferOwnership: deferred}
 	}
 	wctx, cancel := context.WithTimeout(ctx, usageWriteTimeout)
 	defer cancel()

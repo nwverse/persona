@@ -36,6 +36,8 @@ florak/
 # swift test in a local package (apple/Packages/PersonaKit, #2095): its build output, never committed.
 /apple/Packages/PersonaCore/build/
 /apple/Packages/PersonaCore/Inputs.stamp
+/apple/Packages/PersonaTerminalVT/build/
+/apple/Packages/PersonaTerminalVT/Inputs.stamp
 /apple/Packages/*/.build/
 # The isolation lint is built into /build/isolation-lint (scripts/test/isolation-lint.sh); an editor's index lands here.
 /scripts/test/isolation-lint/.build/
@@ -45,6 +47,8 @@ florak/
 /repos/
 /server/internal/hub/webdist/*
 !/server/internal/hub/webdist/README.md
+/server/internal/telemetry/webindex/data/*
+!/server/internal/telemetry/webindex/data/README.md
 /server/internal/runtimepkg/dist/*
 !/server/internal/runtimepkg/dist/README.md
 # A hub run from deploy/docker (docs/operations/docker.md): its secrets and data stay out of the repo.

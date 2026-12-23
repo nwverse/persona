@@ -31,6 +31,13 @@ type opGuardState struct {
 	On bool `json:"on"`
 }
 
+// lacksOpGuard: the node there reported Windows, where no layer of the guard exists (node/op_guard.go).
+func (m *Machine) lacksOpGuard() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.info.OS == "windows"
+}
+
 func (m *Machine) readOpGuard(ctx context.Context) (bool, error) {
 	var st opGuardState
 	if err := m.hub.managerHTTP(ctx, m.hub.machineOwner(m.cfg.ID), http.MethodGet, "/api/v1/machines/"+m.cfg.ID+"/op-guard", nil, &st); err != nil {
@@ -47,6 +54,10 @@ func (m *Machine) writeOpGuard(ctx context.Context, on bool) error {
 func (h *Hub) getOpGuard(ctx context.Context) (string, error) {
 	var b strings.Builder
 	for _, m := range h.machinesNow() {
+		if m.lacksOpGuard() {
+			fmt.Fprintf(&b, "%s (%s): not available on Windows (nothing keeps Agents from running op there)\n", m.cfg.ID, m.name())
+			continue
+		}
 		state := "unknown (its manager did not answer)"
 		if on, err := m.readOpGuard(ctx); err == nil {
 			state = "on (op is refused in the sessions Persona starts)"
@@ -75,6 +86,9 @@ func (h *Hub) setOpGuard(ctx context.Context, v json.RawMessage) (*selfChange, e
 	m := h.localMachine(strings.TrimSpace(a.Machine))
 	if m == nil {
 		return nil, fmt.Errorf("no machine %q", a.Machine)
+	}
+	if m.lacksOpGuard() {
+		return nil, fmt.Errorf("%s runs Windows, where Persona has no 1Password CLI guard to turn on or off", m.cfg.ID)
 	}
 	now, err := m.readOpGuard(ctx)
 	if err != nil {

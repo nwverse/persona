@@ -2,181 +2,61 @@ package assistant
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
+	"github.com/nwverse/persona/server/internal/assistant/notifygate"
+	"github.com/nwverse/persona/server/internal/assistant/notifylog"
+	"github.com/nwverse/persona/server/internal/assistant/outboundreceipt"
+	"github.com/nwverse/persona/server/internal/assistant/pushgrade"
+	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/larkhost"
 	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 const (
 	// pushDeliveryFailedTool marks the manager's follow-up note sent to wake a conversation after a notify_user
 	// push finishes with zero accepted devices. Refused in turn, it leaves delivery without emitting another push.
 	pushDeliveryFailedTool = "push_delivery_failed"
-
-	// deliveryFollowupTurnTTL bounds how long a follow-up wake mark stays active if a turn-end status is missed.
-	deliveryFollowupTurnTTL = 30 * time.Minute
-	// feishuCopiedMaxAge bounds how long per-notification Feishu copy delivery marks are retained in memory.
-	feishuCopiedMaxAge = 15 * time.Minute
-	// p0FallbackClaimMaxAge bounds how long in-memory P0 Feishu fallback claims are retained.
-	p0FallbackClaimMaxAge = 24 * time.Hour
 	// maxFeishuFallbackBodyRunes bounds the body summary included in a P0 Feishu bot fallback DM.
 	maxFeishuFallbackBodyRunes = 400
 	// maxFollowupBodyExcerptRunes bounds the notification excerpt included in a conversation follow-up note.
 	maxFollowupBodyExcerptRunes = 160
 )
 
-type deliveryFollowupTurn struct {
-	sentAt  time.Time
-	started bool
-	endedAt time.Time
-}
-
-// deliveryFollowupTurnSent marks session as entering a turn woken by a push-delivery-failure follow-up.
-// The returned rollback function clears this exact mark if the send fails before delivery.
 func (s *Service) deliveryFollowupTurnSent(session string) func() {
-	if session == "" {
-		return func() {}
-	}
-	now := time.Now().UTC()
-	mark := &deliveryFollowupTurn{sentAt: now}
-	s.notifs.mu.Lock()
-	if s.notifs.followupTurns == nil {
-		s.notifs.followupTurns = map[string]*deliveryFollowupTurn{}
-	}
-	prev := s.notifs.followupTurns[session]
-	s.notifs.followupTurns[session] = mark
-	s.pruneFollowupTurnsLocked(now)
-	s.notifs.mu.Unlock()
-	return func() {
-		s.notifs.mu.Lock()
-		defer s.notifs.mu.Unlock()
-		if s.notifs.followupTurns[session] != mark || mark.started {
-			return
-		}
-		if prev != nil {
-			s.notifs.followupTurns[session] = prev
-		} else {
-			delete(s.notifs.followupTurns, session)
-		}
-	}
+	return s.notifs.followups.MarkTurnSent(session, time.Now().UTC())
 }
-
 func (s *Service) deliveryFollowupTurnStarted(session string, newTurn bool) {
-	if session == "" {
-		return
-	}
-	s.notifs.mu.Lock()
-	defer s.notifs.mu.Unlock()
-	t := s.notifs.followupTurns[session]
-	if t == nil {
-		return
-	}
-	switch {
-	case !t.started && t.endedAt.IsZero():
-		t.started = true
-	case !t.endedAt.IsZero() && newTurn:
-		delete(s.notifs.followupTurns, session)
-	}
+	s.notifs.followups.TurnStarted(session, newTurn)
 }
-
-func (s *Service) deliveryFollowupTurnEnded(session string) {
-	if session == "" {
-		return
-	}
-	s.notifs.mu.Lock()
-	delete(s.notifs.followupTurns, session)
-	s.notifs.mu.Unlock()
-}
-
-func (s *Service) clearDeliveryFollowupTurn(session string) {
-	if session == "" {
-		return
-	}
-	s.notifs.mu.Lock()
-	delete(s.notifs.followupTurns, session)
-	s.notifs.mu.Unlock()
-}
-
+func (s *Service) clearDeliveryFollowupTurn(session string) { s.notifs.followups.ClearTurn(session) }
 func (s *Service) inDeliveryFollowupTurn(session string) bool {
-	if session == "" {
-		return false
-	}
-	now := time.Now().UTC()
-	s.notifs.mu.Lock()
-	defer s.notifs.mu.Unlock()
-	t := s.notifs.followupTurns[session]
-	if t == nil || !t.endedAt.IsZero() {
-		return false
-	}
-	if now.Sub(t.sentAt) > deliveryFollowupTurnTTL {
-		delete(s.notifs.followupTurns, session)
-		return false
-	}
-	return true
+	return s.notifs.followups.InTurn(session, time.Now().UTC())
 }
-
-func (s *Service) pruneFollowupTurnsLocked(now time.Time) {
-	cutoff := now.Add(-deliveryFollowupTurnTTL)
-	for sid, t := range s.notifs.followupTurns {
-		if t == nil || t.sentAt.Before(cutoff) {
-			delete(s.notifs.followupTurns, sid)
-		}
-	}
-}
-
-// markNotificationFeishuCopied records that notify_user's own Feishu copy already landed for notifID so a subsequent
-// P0 push.delivery_failed event does not post a duplicate Feishu DM.
 func (s *Service) markNotificationFeishuCopied(notifID string) {
-	if notifID == "" {
-		return
-	}
-	now := time.Now().UTC()
-	s.notifs.mu.Lock()
-	if s.notifs.feishuCopied == nil {
-		s.notifs.feishuCopied = map[string]time.Time{}
-	}
-	s.notifs.feishuCopied[notifID] = now
-	cutoff := now.Add(-feishuCopiedMaxAge)
-	for id, at := range s.notifs.feishuCopied {
-		if at.Before(cutoff) {
-			delete(s.notifs.feishuCopied, id)
-		}
-	}
-	s.notifs.mu.Unlock()
+	s.notifs.followups.MarkFeishuCopied(notifID, time.Now().UTC())
 }
-
 func (s *Service) notificationFeishuCopied(notifID string) bool {
-	if notifID == "" {
-		return false
-	}
-	now := time.Now().UTC()
-	s.notifs.mu.Lock()
-	defer s.notifs.mu.Unlock()
-	at, ok := s.notifs.feishuCopied[notifID]
-	if !ok {
-		return false
-	}
-	if now.Sub(at) > feishuCopiedMaxAge {
-		delete(s.notifs.feishuCopied, notifID)
-		return false
-	}
-	return true
+	return s.notifs.followups.FeishuCopied(notifID, time.Now().UTC())
 }
 
 func (s *Service) pushDeliveryFailedAsync(ctx context.Context, ev PushDeliveryFailed) {
 	s.notifs.deliveryWG.Add(1)
 	go func() {
 		defer s.notifs.deliveryWG.Done()
-		s.PushDeliveryFailed(ctx, ev)
+		s.notifyLog().PushDeliveryFailed(ctx, ev)
 	}()
 }
 
@@ -198,35 +78,6 @@ func (s *Service) waitPushDeliveryFailed() {
 	s.notifs.deliveryWG.Wait()
 }
 
-func p0FallbackKey(id assistantwire.NotificationID, pushID assistantwire.PushID) string {
-	raw := string(id)
-	if raw == "" {
-		raw = string(pushID)
-	}
-	sum := sha256.Sum256([]byte("p0fb\x00" + raw))
-	return "p0fb_" + hex.EncodeToString(sum[:16])
-}
-
-func (s *Service) claimP0FallbackLocked(key string, now time.Time) bool {
-	if key == "" {
-		return false
-	}
-	if s.notifs.p0FallbackClaimed == nil {
-		s.notifs.p0FallbackClaimed = map[string]time.Time{}
-	}
-	cutoff := now.Add(-p0FallbackClaimMaxAge)
-	for k, at := range s.notifs.p0FallbackClaimed {
-		if at.Before(cutoff) {
-			delete(s.notifs.p0FallbackClaimed, k)
-		}
-	}
-	if _, exists := s.notifs.p0FallbackClaimed[key]; exists {
-		return false
-	}
-	s.notifs.p0FallbackClaimed[key] = now
-	return true
-}
-
 // processNotificationDeliveryFailure executes the owner-decided post-failure actions for notification id:
 //  1. For P0 pushes, attempt one Feishu bot private DM via the already-configured Feishu bot (no duplicate sends)
 //     and record the fallback result on the durable notification record.
@@ -246,7 +97,7 @@ func (s *Service) processNotificationDeliveryFailure(ctx context.Context, id ass
 		fbKey      string
 	)
 	s.notifs.mu.Lock()
-	if err := s.loadNotificationsLocked(ctx); err != nil {
+	if err := s.notifyLog().LoadLocked(ctx); err != nil {
 		s.notifs.mu.Unlock()
 		s.logf("assistant: load notifications for delivery follow-up: %v", err)
 		return
@@ -258,8 +109,8 @@ func (s *Service) processNotificationDeliveryFailure(ctx context.Context, id ass
 	}
 	rec := s.notifs.items[idx]
 	if rec.DeliveryFailed && rec.PushLevel == assistantwire.LevelP0 && rec.FallbackStatus == "" {
-		key := p0FallbackKey(rec.ID, rec.PushID)
-		if s.claimP0FallbackLocked(key, now) {
+		key := notifylog.P0FallbackKey(rec.ID, rec.PushID)
+		if s.notifs.followups.ClaimP0Fallback(key, now) {
 			doFallback = true
 			fbRec = rec
 			fbKey = key
@@ -270,12 +121,12 @@ func (s *Service) processNotificationDeliveryFailure(ctx context.Context, id ass
 	if doFallback {
 		status, fbReason := s.runP0FeishuFallback(ctx, fbRec, fbKey)
 		s.notifs.mu.Lock()
-		if err := s.loadNotificationsLocked(ctx); err == nil {
+		if err := s.notifyLog().LoadLocked(ctx); err == nil {
 			if i := slices.IndexFunc(s.notifs.items, func(x assistantwire.NotificationRecord) bool { return x.ID == id }); i >= 0 {
 				s.notifs.items[i].FallbackChannel = channel.Feishu
 				s.notifs.items[i].FallbackStatus = status
 				s.notifs.items[i].FallbackReason = fbReason
-				if err := s.saveNotificationsLocked(ctx, time.Now().UTC()); err != nil {
+				if err := s.notifyLog().SaveLocked(ctx, time.Now().UTC()); err != nil {
 					s.logf("assistant: save notifications after P0 Feishu fallback: %v", err)
 				}
 			}
@@ -290,7 +141,7 @@ func (s *Service) processNotificationDeliveryFailure(ctx context.Context, id ass
 		wakeRec    assistantwire.NotificationRecord
 	)
 	s.notifs.mu.Lock()
-	if err := s.loadNotificationsLocked(ctx); err != nil {
+	if err := s.notifyLog().LoadLocked(ctx); err != nil {
 		s.notifs.mu.Unlock()
 		return
 	}
@@ -307,7 +158,7 @@ func (s *Service) processNotificationDeliveryFailure(ctx context.Context, id ass
 			r.DeliveryFollowupSent = true
 			wakeRec = *r
 			doFollowup = true
-			if err := s.saveNotificationsLocked(ctx, time.Now().UTC()); err != nil {
+			if err := s.notifyLog().SaveLocked(ctx, time.Now().UTC()); err != nil {
 				s.logf("assistant: save notifications before delivery follow-up: %v", err)
 			}
 		}
@@ -352,7 +203,7 @@ func (s *Service) runP0FeishuFallback(ctx context.Context, rec assistantwire.Not
 		if errors.Is(err, larkhost.ErrNoChannel) || answered(err) {
 			return assistantwire.PushFallbackNotConfigured, ""
 		}
-		reason := clip(oneLine(err.Error()), maxNotificationBodyRunes)
+		reason := clip(oneLine(err.Error()), notifylog.MaxBodyRunes)
 		s.logf("assistant: P0 Feishu fallback status failed (%s): %v", rec.ID, err)
 		return assistantwire.PushFallbackFailed, reason
 	}
@@ -362,7 +213,7 @@ func (s *Service) runP0FeishuFallback(ctx context.Context, rec assistantwire.Not
 	card, fallback := s.p0FeishuFallbackCard(ctx, rec)
 	postCtx := feishuSendAs(ctx, "push_fallback", string(rec.MachineID), string(rec.SessionID))
 	if _, err := s.chat().Post(postCtx, larkhost.Target{}, "", card, fallback, key); err != nil {
-		reason := clip(oneLine(err.Error()), maxNotificationBodyRunes)
+		reason := clip(oneLine(err.Error()), notifylog.MaxBodyRunes)
 		s.logf("assistant: P0 Feishu fallback post failed (%s): %v", rec.ID, err)
 		return assistantwire.PushFallbackFailed, reason
 	}
@@ -371,7 +222,7 @@ func (s *Service) runP0FeishuFallback(ctx context.Context, rec assistantwire.Not
 
 func (s *Service) p0FeishuFallbackCard(ctx context.Context, rec assistantwire.NotificationRecord) (*botcard.Card, string) {
 	l := s.botLang(ctx)
-	title := clip(strings.TrimSpace(rec.Title), maxNotificationTitleRunes)
+	title := clip(strings.TrimSpace(rec.Title), notifylog.MaxTitleRunes)
 	if title == "" {
 		title = i18n.T(l, "assistant-notify.feishu_fallback_tag")
 	}
@@ -397,4 +248,157 @@ func (s *Service) p0FeishuFallbackCard(ctx context.Context, rec assistantwire.No
 	}
 	parts = append(parts, note)
 	return card, strings.Join(parts, "\n\n")
+}
+
+// notificationBook is the Service's notifications book (Service.notifs). The log's lock and records are here, not in
+// the component, which New is handed them: the root's follow-ups, quotes and snapshot read take the same lock, the
+// follow-ups mark records in place, and stale_todo_sweep_test.go (#19908's lane) reads the records.
+type notificationBook struct {
+	mu         sync.Mutex
+	items      []assistantwire.NotificationRecord
+	log        atomic.Pointer[notifylog.Component] // the log, made on first use (notifyLog)
+	quotes     notifygate.Quotes
+	followups  notifylog.FollowupBook
+	deliveryWG sync.WaitGroup
+	warmMu     sync.Mutex
+	warmCh     chan struct{} // closed when the read that fills the log's view is over; nil when none is under way
+}
+
+// notifyLog is the Service's notifications log (internal/assistant/notifylog). A Service gets it at its first use, a
+// Service a test builds as a literal too, on the book's lock and records.
+func (s *Service) notifyLog() *notifylog.Component {
+	if c := s.notifs.log.Load(); c != nil {
+		return c
+	}
+	c := assembly.NewNotifyLog(s, s, assembly.NotifyLogPorts{
+		NotificationsChanged: func(ctx context.Context) {
+			s.broadcastEvent(ctx, assistantwire.NotificationsChangedEvent{Type: assistantwire.EventNotificationsChanged})
+		},
+		DeliveryFollowUp:     s.processNotificationDeliveryFailure,
+		DeliveryFollowUpSoon: s.dispatchDeliveryFailureFollowupAsync,
+		SessionTodo: func(ctx context.Context, machine, session string) (string, bool) {
+			t, ok := s.todoOfSession(ctx, machine, session)
+			return t.ID, ok
+		},
+		MainConversation: func(ctx context.Context) string { return s.settings(ctx).Main },
+		LockedSchedule: func(ctx context.Context) (*schedule.Schedule, error) {
+			return s.schedule().LockedSchedule(ctx)
+		},
+	}, &s.notifs.mu, &s.notifs.items)
+	s.notifs.log.CompareAndSwap(nil, c)
+	return s.notifs.log.Load()
+}
+
+// notificationEntry is a notification as the root's writers know it; recordNotification writes it to the log.
+type notificationEntry struct {
+	id                   string
+	pushID               assistantwire.PushID
+	pushLevel            string
+	kind                 assistantwire.NotificationKind
+	source               string
+	title                string
+	body                 string
+	at                   time.Time
+	machineID            string
+	sessionID            string
+	conversationTitle    string
+	todoID               string
+	taskID               string
+	taskTitle            string
+	runID                string
+	runStatus            assistantwire.NotificationRunStatus
+	space                string
+	spaceKnown           bool // space was told, not guessed: "" is then the main space (notified_snapshot.go)
+	held                 bool
+	heldReason           string
+	deliverySuppressWake bool
+	// deliveryFailed: the hub's push request itself failed, so nobody was told (deliveryReason says why).
+	deliveryFailed bool
+	deliveryReason string
+	// needsOwner: a scheduled task's turn that asks the owner something, was cut off or is blocked; it starts unhandled
+	// like a failed run (notifylog's startingAck).
+	needsOwner bool
+}
+
+// recordNotification appends a notify_user or scheduled-task push record to the durable log and broadcasts an update.
+func (s *Service) recordNotification(ctx context.Context, in notificationEntry) {
+	s.notifyLog().Record(ctx, assistantwire.NotificationRecord{
+		ID: assistantwire.NotificationID(in.id), Kind: in.kind, Source: in.source, Title: in.title, Body: in.body, At: in.at,
+		MachineID: wireids.MachineID(in.machineID), SessionID: wireids.SessionID(in.sessionID),
+		ConversationTitle: in.conversationTitle, TodoID: wireids.TodoID(in.todoID),
+		TaskID: assistantwire.ScheduledTaskID(in.taskID), TaskTitle: in.taskTitle,
+		RunID: assistantwire.ScheduleRunID(in.runID), RunStatus: in.runStatus, Space: in.space, SpaceKnown: in.spaceKnown,
+		Held: in.held, HeldReason: in.heldReason, PushID: in.pushID, PushLevel: in.pushLevel,
+		DeliverySuppressWake: in.deliverySuppressWake, DeliveryFailed: in.deliveryFailed, DeliveryReason: in.deliveryReason,
+	}, in.needsOwner)
+}
+
+func (s *Service) maybeExternalReceipt(ctx context.Context, machine, session string, turnStart time.Time, running, attentionSuppressed bool) {
+	if running {
+		return
+	}
+	st, ok := s.store().(outboundreceipt.Store)
+	if !ok {
+		return
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	records, err := st.Interactions(ctx, machine, session, 100)
+	if err != nil {
+		return
+	}
+	ids := outboundreceipt.InteractionIDs(records)
+	sends, err := st.SentAsUsersForInteractions(ctx, ids, time.Now().Add(-outboundreceipt.ReceiptLookback))
+	if err != nil {
+		return
+	}
+	var continued map[string]bool
+	if outboundreceipt.HasBefore(records, s.born) {
+		var page struct {
+			Items []proto.Item `json:"items"`
+		}
+		if err := s.call(ctx, machine, DeviceSessionItems, map[string]any{"session_id": session, "turns": 4}, &page); err == nil {
+			continued = outboundreceipt.ContinuationIDs(page.Items, turnStart)
+		}
+	}
+	receipts := outboundreceipt.SelectAll(records, sends, s.born, turnStart, continued, func(id string) bool {
+		return s.notifyLog().ClaimOnce(ctx, id)
+	})
+	if len(receipts) == 0 {
+		return
+	}
+	space, spaceKnown := s.selfSpace(ctx, session)
+	for _, receipt := range receipts {
+		s.sendExternalReceipt(ctx, machine, session, space, spaceKnown, attentionSuppressed, receipt)
+	}
+}
+
+func (s *Service) sendExternalReceipt(ctx context.Context, machine, session, space string, spaceKnown, attentionSuppressed bool, receipt outboundreceipt.Receipt) {
+	title, body := outboundreceipt.Text(s.botLang(ctx), receipt.Code, receipt.Title, receipt.Body)
+	level, id := outboundreceipt.Level(receipt.Code, attentionSuppressed), string(receipt.ID)
+	res, err := s.pushResult(withCard(ctx, cardExternalReceipt), Notification{ID: id, Subtitle: "Persona", DeviceID: machine,
+		SessionID: session, Title: title, Body: body, Level: level, RelatedKey: id, Track: space,
+		GateClass: assistantwire.PushGateSubscribed})
+	entry := notificationEntry{id: id, kind: assistantwire.NotificationKindNotifyUser, source: cardExternalReceipt,
+		title: title, body: body, pushLevel: level, machineID: machine, sessionID: session, space: space, spaceKnown: spaceKnown,
+		deliverySuppressWake: true}
+	if err != nil {
+		entry.deliveryFailed, entry.deliveryReason = true, err.Error()
+		s.recordNotification(ctx, entry)
+		s.logf("assistant: external receipt push failed: %v", err)
+		if level == assistantwire.LevelP0 {
+			s.dispatchDeliveryFailureFollowupAsync(ctx, receipt.ID)
+		} else if !attentionSuppressed {
+			_ = s.channelsCopiedFor(id, machine, session, title, body)
+		}
+		return
+	}
+	if !pushgrade.SuppressesCopies(res) {
+		if err := s.promoteSupervision(session); err != nil {
+			s.logf("assistant: external receipt promote: %v", err)
+		}
+		s.channelsCopiedFor(id, machine, session, title, body)
+	}
+	entry.held, entry.heldReason = res.Held, res.Reason
+	s.recordNotification(ctx, entry)
 }

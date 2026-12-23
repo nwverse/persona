@@ -1,7 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { t } from "../../i18n";
-import { api, credentialOwner, enc } from "../../lib/api";
+import { credentialOwner, enc } from "../../lib/api";
 import { defaultManager, MANAGER_HEADER } from "../../lib/manager-choice";
+import { apiTaskTwin } from "../../lib/task-twin";
 import type { CriterionArtifact, TodoClosingProducts, TodoDeliverables } from "../../lib/criterion-evidence-wire";
 import type { Todo } from "../../lib/todos";
 import { normalizedPR } from "../../lib/todos";
@@ -10,7 +11,10 @@ import { mediaKindOf, replyPaths } from "../../lib/turns";
 import { cx } from "../../ui/atoms";
 import { ReplyFiles } from "../chat/FileCards";
 import { AcceptanceEvidence, evidenceURL } from "./AcceptanceEvidence";
-import { todoWithDetail, useTodoDetail } from "../../features/todos/todo-reads";
+import { todoWithDetail, useTodoDetail } from "../../features/tasks/todo-reads";
+import { usePublicUIPlacements } from "../../lib/ui-placements-client";
+import { ONE_PANE, useMedia } from "../../lib/viewport";
+import { projectTasksDetailToolbar, TASKS_OPEN_DELIVERABLES } from "../tasks/tasks-detail-toolbar-placements";
 
 function uniqueArtifacts(all: CriterionArtifact[]): CriterionArtifact[] {
   const products = new Map<string, CriterionArtifact>();
@@ -37,7 +41,13 @@ export function closingLinks(text: string): CriterionArtifact[] {
 
 /** Render only task-bound products, never final prose as a verdict or a live PR observation. */
 export default function TaskDeliverables({ todo: row, preview = false }: { todo: Todo; preview?: boolean }) {
-  const detail = useTodoDetail(row.id, row.manager);
+  const publicPlacements = usePublicUIPlacements();
+  const narrow = useMedia(ONE_PANE);
+  const detailPlacement = useMemo(
+    () => projectTasksDetailToolbar(publicPlacements, narrow ? "compact" : "regular"),
+    [publicPlacements, narrow],
+  );
+  const detail = useTodoDetail(row.id, row.manager, row.card_version);
   const todo = todoWithDetail(row, detail);
   const registered = registeredTaskArtifacts(todo);
   const complete = registered.some((a) => a.kind === "file") && registered.some((a) => a.kind === "image");
@@ -48,7 +58,7 @@ export default function TaskDeliverables({ todo: row, preview = false }: { todo:
     if (complete) return;
     let active = true;
     const owner = credentialOwner();
-    void api<TodoDeliverables>(`/todos/${enc(todo.id)}/deliverables`, { headers: { [MANAGER_HEADER]: manager } }).then((value) => {
+    void apiTaskTwin<TodoDeliverables>(`/tasks/${enc(todo.id)}/deliverables`, `/todos/${enc(todo.id)}/deliverables`, { headers: { [MANAGER_HEADER]: manager } }).then((value) => {
       if (active && credentialOwner() === owner) setClosing({ key, value });
     }).catch(() => { /* Older/offline managers retain registered products; no unrelated session is guessed. */ });
     return () => { active = false; };
@@ -70,8 +80,9 @@ export default function TaskDeliverables({ todo: row, preview = false }: { todo:
   });
   const media = [...shown.filter((a) => a.kind === "file" || a.kind === "image"), ...images];
   const links = shown.filter((a) => a.kind !== "file" && a.kind !== "image");
+  if (!detailPlacement.showDeliverables) return null;
   if (!shown.length && !files.length && !images.length) return null;
-  return <section data-task-deliverables className={cx("flex min-w-0 flex-col gap-1.5 text-meta", !preview && "mt-2")}>
+  return <section data-task-deliverables data-ui-placement={TASKS_OPEN_DELIVERABLES} className={cx("flex min-w-0 flex-col gap-1.5 text-meta", !preview && "mt-2")}>
     <h4 className="font-medium text-ink-2">{t("todos.deliverables_title")}</h4>
     {files.map(({source,text}) => <ReplyFiles key={`${source.machine_id}/${source.session_id}`} text={text} mid={source.machine_id} cwd={source.cwd} onOpenFile={(file) => openPanel({ kind: "file", mid: source.machine_id, path: file.path, readOnly: true })} />)}
     {(!preview || media.length > 0) && <AcceptanceEvidence todo={todo} entry={{ criterion: "", mark: "open", artifacts: media }} preview={preview ? "media" : undefined} />}

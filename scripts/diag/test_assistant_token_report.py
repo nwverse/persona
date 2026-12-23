@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 import io
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 
 spec = importlib.util.spec_from_file_location("assistant_token_report", Path(__file__).with_name("assistant_token_report.py"))
 report = importlib.util.module_from_spec(spec)
@@ -80,6 +80,46 @@ class ClassifyTests(unittest.TestCase):
 
 
 class ReportTests(unittest.TestCase):
+    def test_default_discovery_treats_directory_names_literally(self):
+        with tempfile.TemporaryDirectory() as d:
+            home = Path(d) / "home[1]"
+            config = Path(d) / "config[1]"
+            codex = Path(d) / "codex[1]"
+            projects = [home / ".claude-alt" / "projects" / "x-persona-assistant",
+                        config / "projects" / "y-persona-assistant"]
+            rollout = codex / "sessions" / "day" / "rollout-test.jsonl"
+            for folder in projects:
+                folder.mkdir(parents=True)
+            rollout.parent.mkdir(parents=True)
+            meta = {"type": "session_meta", "payload": {"cwd": str(home / ".persona" / "assistant")}}
+            rollout.write_text(json.dumps(meta) + "\n")
+            with patch.dict("os.environ", {"HOME": str(home), "USERPROFILE": str(home),
+                                           "CLAUDE_CONFIG_DIR": str(config), "CODEX_HOME": str(codex)}):
+                self.assertCountEqual(report.default_paths(), list(map(str, projects)))
+                self.assertEqual(list(report.default_codex_files()), [str(rollout)])
+
+    def test_cli_rejects_missing_inputs_before_reading_any_transcript(self):
+        with tempfile.TemporaryDirectory() as d:
+            valid = Path(d) / "session.jsonl"
+            valid.write_text(json.dumps(reply("m", output=17)) + "\n")
+            missing = Path(d) / "private-missing.jsonl"
+            for args, position in [([str(missing)], 1), (["--json", str(valid), str(missing)], 2)]:
+                with self.subTest(position=position), patch.object(report.Report, "add_file") as read:
+                    with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+                        with self.assertRaises(SystemExit) as error:
+                            report.main(args)
+                    self.assertEqual(error.exception.code, 2)
+                    read.assert_not_called()
+                    self.assertEqual(out.getvalue(), "")
+                    self.assertIn(f"input {position}", err.getvalue())
+                    self.assertNotIn(missing.name, err.getvalue())
+                    self.assertNotIn(d, err.getvalue())
+
+    def test_cli_accepts_an_empty_transcript_directory(self):
+        with tempfile.TemporaryDirectory() as d, redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(report.main(["--json", d]), 0)
+            self.assertEqual(json.loads(out.getvalue())["files"], 0)
+
     def test_cli_counts_each_resolved_transcript_path_once(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d)
@@ -111,6 +151,33 @@ class ReportTests(unittest.TestCase):
             r = report.Report(since)
             r.add_file(str(p))
             return r.summary()
+
+    def test_lone_surrogates_keep_round_sizes_and_following_usage(self):
+        prompt = source("supervision") + SUPERVISION
+        claude = [user(prompt + "\ud800"), reply("m1", output=7)]
+        codex = [
+            {"type": "session_meta", "payload": {}},
+            {"type": "response_item", "payload": {"type": "message", "role": "user",
+                "content": [{"type": "input_text", "text": "private\udc00🌍"}]}},
+            {"type": "event_msg", "payload": {"type": "token_count", "info": {
+                "total_token_usage": {"total_tokens": 9}, "last_token_usage": {"output_tokens": 2}}}},
+        ]
+        with tempfile.TemporaryDirectory() as d:
+            for name, rows in (("claude", claude), ("codex", codex)):
+                (Path(d) / (name + ".jsonl")).write_text("\n".join(map(json.dumps, rows)))
+            for flags in ([], ["--request-breakdown"]):
+                with self.subTest(flags=flags), redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(report.main(["--json", *flags, d]), 0)
+                    self.assertNotIn("private", out.getvalue())
+                    s = json.loads(out.getvalue())
+                    owner, sup = s["by_kind"]["owner"], s["by_kind"]["supervision"]
+                    self.assertEqual((owner["typed_bytes"], owner["output_tokens"]), (len(b"private\\udc00") + 4, 2))
+                    self.assertEqual((sup["typed_bytes"], sup["output_tokens"]), (len(prompt.encode()) + 6, 7))
+                    events = s["supervision_events"]
+                    self.assertEqual(events["max_bytes"], sup["typed_bytes"])
+                    self.assertEqual(events["body_bytes"], len(SUPERVISION.encode()) + 6)
+                    manual = SUPERVISION.partition("\n\n")[2]
+                    self.assertEqual(events["manual_bytes"], len(manual.encode()) + 6)
 
     def test_usage_per_round_kind_counted_once_per_response(self):
         s = self.run_lines([
@@ -260,6 +327,38 @@ class ReportTests(unittest.TestCase):
         self.assertIsNone(sup["cache_creation_input_tokens"])
         self.assertNotIn("private", json.dumps(s))
 
+    def test_codex_cache_writes_match_the_usage_meter(self):
+        # Same request as usageparse.TestCodexParser, followed by a repeated rate-limit update.
+        last = {"input_tokens": 800, "cached_input_tokens": 500, "cache_write_input_tokens": 200,
+                "output_tokens": 100, "reasoning_output_tokens": 60}
+        usage = {"type": "event_msg", "payload": {"type": "token_count", "info": {
+            "total_token_usage": {"total_tokens": 1000}, "last_token_usage": last}}}
+        rows = [{"type": "session_meta", "payload": {}},
+                {"type": "event_msg", "payload": {"type": "user_message", "message": "hello"}}, usage, usage]
+        result = self.run_lines(rows)
+        for counts in (result["total"], result["by_kind"]["owner"]):
+            self.assertEqual((counts["model_calls"], counts["input_tokens"], counts["cache_read_input_tokens"],
+                              counts["cache_creation_input_tokens"], counts["output_tokens"]), (1, 100, 500, 200, 100))
+        self.assertEqual(result["by_kind"]["owner"]["cache_creation_input_tokens_share"], 1.0)
+
+        last["cache_write_input_tokens"] = 400
+        self.assertEqual(self.run_lines(rows)["total"]["input_tokens"], 0)
+
+    def test_codex_zero_missing_and_invalid_cache_writes(self):
+        for fields, fresh, written in (({}, 20, None), ({"cache_write_input_tokens": 0}, 20, 0),
+                                       ({"cache_write_input_tokens": True}, None, None),
+                                       ({"cache_write_input_tokens": -1}, None, None)):
+            with self.subTest(fields=fields):
+                last = {"input_tokens": 100, "cached_input_tokens": 80, "output_tokens": 5, **fields}
+                result = self.run_lines([
+                    {"type": "session_meta", "payload": {}},
+                    {"type": "event_msg", "payload": {"type": "token_count", "info": {
+                        "total_token_usage": {"total_tokens": 105}, "last_token_usage": last}}},
+                ])
+                total = result["total"]
+                self.assertEqual((total["input_tokens"], total["cache_creation_input_tokens"]), (fresh, written))
+                self.assertEqual((total["cache_read_input_tokens"], total["output_tokens"]), (80, 5))
+
     def test_codex_since_and_unknown_fields(self):
         def ev(ts, payload):
             return {"type": "event_msg", "timestamp": ts, "payload": payload}
@@ -345,6 +444,39 @@ class ReportTests(unittest.TestCase):
             self.assertIsNone(s["total"]["cache_creation_input_tokens"])
             self.assertIsNone(s["by_kind"]["followup"]["cache_creation_input_tokens_share"])
 
+    def test_rollout_prefix_does_not_hide_usage_or_inventory(self):
+        with tempfile.TemporaryDirectory() as d, patch.dict(
+                "os.environ", {"HOME": d, "CODEX_HOME": d, "CLAUDE_CONFIG_DIR": d}):
+            root = Path(d) / "archived_sessions"
+            root.mkdir()
+            path = root / "rollout-example.jsonl"
+            header = {"type": "session_meta", "payload": {"cwd": str(Path(d) / ".persona/assistant"),
+                                                         "base_instructions": "private"}}
+            rows = [header, {"type": "response_item", "payload": {"type": "message", "role": "user",
+                            "content": [{"type": "input_text", "text": "private request"}]}},
+                    {"type": "event_msg", "payload": {"type": "token_count", "info": {
+                        "total_token_usage": {"total_tokens": 10},
+                        "last_token_usage": {"input_tokens": 8, "cached_input_tokens": 4, "output_tokens": 2}}}}]
+            clean = "\n".join(json.dumps(dict(row, timestamp="2026-11-13T01:00:00Z")) for row in rows)
+
+            def run(*paths):
+                with redirect_stdout(io.StringIO()) as out:
+                    self.assertEqual(report.main(["--json", "--request-breakdown", "--since", "2026-11-13", *paths]), 0)
+                self.assertNotIn("private", out.getvalue())
+                return json.loads(out.getvalue())
+
+            path.write_text(clean)
+            expected = run(str(path))
+            self.assertEqual(expected["total"]["model_calls"], 1)
+            self.assertEqual(expected["total"]["input_tokens"], 4)
+            self.assertEqual(expected["request_breakdown"]["rows"][0]["observed_instruction_bytes"], 7)
+            for prefix in ("\n", "{\n", "null\n[]\n{}\n", "\ufeff"):
+                path.write_text(prefix + clean, encoding="utf-8")
+                with self.subTest(prefix=prefix, explicit=True):
+                    self.assertEqual(run(str(path)), expected)
+                with self.subTest(prefix=prefix, explicit=False):
+                    self.assertEqual(run(), expected)
+
     def test_default_rollouts_only_include_assistant_directory(self):
         with tempfile.TemporaryDirectory() as d:
             home = Path(d)
@@ -357,6 +489,9 @@ class ReportTests(unittest.TestCase):
                 return str(p)
             expected = write("rollout-assistant.jsonl", home / ".persona" / "assistant")
             write("rollout-other.jsonl", home / "other")
+            other = Path(write("rollout-later-match.jsonl", home / "other"))
+            other.write_text("\n" + other.read_text() + Path(expected).read_text())
+            (sessions / "rollout-claude.jsonl").write_text(json.dumps(user("hello")) + "\n" + Path(expected).read_text())
             (sessions / "rollout-invalid-cwd.jsonl").write_text('{"type":"session_meta","payload":{"cwd":true}}\n')
             directory = sessions / "rollout-directory.jsonl"
             directory.mkdir()

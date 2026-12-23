@@ -4,18 +4,15 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
-	"io"
 	"net/http"
 	"net/url"
 	"os"
-	"slices"
 	"strings"
 	"time"
 
 	"golang.org/x/net/http/httpproxy"
 
-	"github.com/nwverse/persona/server/internal/lazyre"
-	"github.com/nwverse/persona/server/internal/modelhttp"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -28,25 +25,13 @@ import (
 // asks the gateway the way Claude Code does, so the picker shows the same list whichever provider was asked last.
 
 // gatewayDiscoveryVar turns Claude Code's gateway model discovery on.
-const gatewayDiscoveryVar = "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY"
+const gatewayDiscoveryVar = modelswitch.GatewayDiscoveryVar
 
 // gatewayModelsTimeout bounds the node's own /v1/models request; it runs beside the CLI's start, which takes longer.
 var gatewayModelsTimeout = 10 * time.Second
 
-// gatewayNonChatModel matches obvious non-chat / non-text-generation models (embeddings, TTS/ASR, image/video
-// generation, moderation, rerankers, legacy base completions) that multi-model Anthropic Messages gateways may list
-// alongside chat models on /v1/models.
-var gatewayNonChatModel = lazyre.New(`(?i)(?:^|[-_/.:])(?:text-embedding|embeddings?|embed|tts|whisper|transcribe|transcription|speech|audio|realtime|dall-?e|imagen|image|image-?gen|midjourney|flux|sdxl|stable-?diffusion|sora|veo|video|moderation|rerank(?:er)?|babbage|davinci)(?:$|[-_/.:])`)
-
-// gatewayChatModelID reports whether id from an Anthropic Messages gateway's /v1/models list is a usable chat model ID.
-func gatewayChatModelID(id string) bool {
-	id = strings.TrimSpace(id)
-	return id != "" && proto.ValidModelID(id) && !gatewayNonChatModel.MatchString(id)
-}
-
-// gatewayEnv is the environment a managed provider's claude reads its discovery switch, credential, headers and proxy
-// from, lowest first: the node's environment, the user's settings env (Claude Code applies it over the environment) and
-// the provider's own (Persona's --settings pins it over the user's; a "" value there sets the variable empty).
+// gatewayEnv reads discovery settings from the node's environment, the user's settings env, and then the launcher's
+// own env. A custom gateway using the default Claude profile takes custom headers only from its launcher.
 func (n *Node) gatewayEnv(l proto.ManagedLauncher) map[string]string {
 	ours := providerEnv(l, "", "", false)
 	env := map[string]string{}
@@ -59,6 +44,10 @@ func (n *Node) gatewayEnv(l proto.ManagedLauncher) map[string]string {
 		if s, ok := settingsEnvString(v); ok {
 			env[k] = s
 		}
+	}
+	if managedClaudeUsesDefaultGatewayProfile(l) {
+		// Inherited headers can include credentials for another gateway or replace this launcher's credentials.
+		delete(env, "ANTHROPIC_CUSTOM_HEADERS")
 	}
 	for k, v := range ours {
 		env[k] = v
@@ -84,28 +73,24 @@ func settingsEnvString(v any) (string, bool) {
 }
 
 // envOn: an environment switch Claude Code reads as on.
-func envOn(v string) bool {
-	switch strings.ToLower(strings.TrimSpace(v)) {
-	case "1", "true", "yes", "on":
-		return true
-	}
-	return false
-}
+func envOn(v string) bool { return modelswitch.GatewayEnvOn(v) }
 
 // gatewayModels is what l's gateway lists for Claude Code's /model menu, nil when its discovery is off, it has no
 // gateway or credential, or the gateway does not answer with a list (the CLI's own answer then stands alone).
 func (n *Node) gatewayModels(ctx context.Context, l proto.ManagedLauncher) []proto.AgentModel {
-	if l.AgentType() != "claude" || !l.MessagesBase() || l.BaseURL == "" {
+	if l.AgentType() != "claude" || !l.MessagesBase() {
+		return nil
+	}
+	base := modelswitch.GatewayModelsBaseURL(managedBaseURL(l))
+	if base == "" || firstPartyHost(base) {
 		return nil
 	}
 	env := n.gatewayEnv(l)
-	base := strings.TrimRight(env["ANTHROPIC_BASE_URL"], "/")
-	if !envOn(env[gatewayDiscoveryVar]) || base == "" || firstPartyHost(base) {
+	if !envOn(env[gatewayDiscoveryVar]) {
 		return nil
 	}
-	// Only the provider's own credential (its key, or one its env sets): before a withheld provider's pull it has
-	// none, and the one the user's settings or the shell carry belongs to another gateway, which a launch never sends
-	// here (it pins the provider's key over it).
+	// Discovery requires the provider's own credential (its key or one its env sets). A withheld provider has none
+	// until its settings are pulled.
 	ours := providerEnv(l, "", "", false)
 	token, key := ours["ANTHROPIC_AUTH_TOKEN"], ours["ANTHROPIC_API_KEY"]
 	if token == "" && key == "" {
@@ -113,65 +98,13 @@ func (n *Node) gatewayModels(ctx context.Context, l proto.ManagedLauncher) []pro
 	}
 	ctx, cancel := context.WithTimeout(ctx, gatewayModelsTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/v1/models?limit=1000", nil)
-	if err != nil {
-		return nil
-	}
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
-	}
-	if key != "" {
-		req.Header.Set("x-api-key", key)
-	}
-	req.Header.Set("anthropic-version", "2023-06-01")
-	for _, line := range strings.Split(env["ANTHROPIC_CUSTOM_HEADERS"], "\n") {
-		if k, v, ok := strings.Cut(strings.TrimSpace(line), ":"); ok && strings.TrimSpace(k) != "" {
-			req.Header.Set(strings.TrimSpace(k), strings.TrimSpace(v))
-		}
-	}
-	modelhttp.SetDefaultUserAgent(req.Header)
-	modelhttp.SetOpenCodeSession(req.Header, req.URL.String(), "")
-	resp, err := gatewayClient(env).Do(req)
-	if err != nil {
-		n.logf("launcher %s: its gateway's model list: %v", l.Name, redactSecrets(err.Error()))
-		return nil
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode/100 != 2 {
-		n.logf("launcher %s: its gateway's model list answered %d", l.Name, resp.StatusCode)
-		return nil
-	}
-	var body struct {
-		Data []struct {
-			ID          string `json:"id"`
-			DisplayName string `json:"display_name"`
-			Description string `json:"description"`
-		} `json:"data"`
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 16<<20)).Decode(&body); err != nil {
-		return nil
-	}
-	var out []proto.AgentModel
-	for _, m := range body.Data {
-		id := strings.TrimSpace(m.ID)
-		if !gatewayChatModelID(id) {
-			continue
-		}
-		out = append(out, proto.AgentModel{ID: id, Name: cmp.Or(strings.TrimSpace(m.DisplayName), id),
-			Description: cmp.Or(strings.TrimSpace(m.Description), "From gateway")})
-	}
-	return out
+	return modelswitch.FetchGatewayModels(ctx, gatewayClient(env), base, token, key, env["ANTHROPIC_CUSTOM_HEADERS"], func(msg string) {
+		n.logf("launcher %s: %s", l.Name, redactSecrets(msg))
+	})
 }
 
 // firstPartyHost: Anthropic's own API, whose list Claude Code does not ask for (it is not a gateway).
-func firstPartyHost(base string) bool {
-	u, err := url.Parse(base)
-	if err != nil {
-		return false
-	}
-	h := strings.ToLower(u.Hostname())
-	return h == "anthropic.com" || strings.HasSuffix(h, ".anthropic.com")
-}
+func firstPartyHost(base string) bool { return modelswitch.FirstPartyHost(base) }
 
 // gatewayClient sends the request through the proxy env names for it (lower case first, as the runtime under Claude
 // Code reads them) and follows no redirect, as Claude Code's own request does not.
@@ -194,31 +127,5 @@ func gatewayClient(env map[string]string) *http.Client {
 // withGatewayModels adds the gateway's models to a /model list, after it, leaving out those it already has (by id,
 // or as an alias resolves, with or without [1m]): the CLI lists them itself when its cache was this gateway's.
 func withGatewayModels(list, gateway []proto.AgentModel) []proto.AgentModel {
-	if len(gateway) == 0 {
-		return list
-	}
-	offered := make(map[string]bool, len(gateway))
-	for _, m := range gateway {
-		offered[m.ID] = true
-	}
-	list = slices.Clone(list)
-	seen := map[string]bool{}
-	for i, m := range list {
-		seen[strings.TrimSuffix(m.ID, oneMillionSuffix)] = true
-		if m.Resolved != "" {
-			seen[strings.TrimSuffix(m.Resolved, oneMillionSuffix)] = true
-			if m.ID != m.Resolved && offered[m.Resolved] {
-				list[i].ResolvedOffered = true
-			}
-		}
-	}
-	for _, m := range gateway {
-		id := strings.TrimSuffix(m.ID, oneMillionSuffix)
-		if seen[id] {
-			continue
-		}
-		seen[id] = true
-		list = append(list, m)
-	}
-	return list
+	return modelswitch.WithGatewayModels(list, gateway)
 }

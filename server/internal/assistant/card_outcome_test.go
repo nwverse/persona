@@ -25,7 +25,7 @@ import (
 // (its expiry, its withdrawal, someone answering for the user).
 func endOutbound(t *testing.T, s *Service, self, tool string, r proto.Resolution) {
 	t.Helper()
-	go func() {
+	testGo(t, func() {
 		tick := time.NewTicker(5 * time.Millisecond)
 		defer tick.Stop()
 		for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); <-tick.C {
@@ -42,7 +42,7 @@ func endOutbound(t *testing.T, s *Service, self, tool string, r proto.Resolution
 			}
 		}
 		t.Error("no card on the phone")
-	}()
+	})
 }
 
 // unansweredEnds are the ways a card ends without the user's own answer, as the one waiting on it gets them.
@@ -212,24 +212,6 @@ func TestAwaitExpiryCarriesReason(t *testing.T) {
 	}
 	if by := ft.st.endedAs("ix_for"); by != db.EndedByAssistant {
 		t.Fatalf("answered for the user, ended by %q", by)
-	}
-}
-
-// A dismissal the manager says was a withdrawal is no "the user closed the password card"; nor is one it says expired,
-// whenever it comes.
-func TestSecretRunWithdrawnIsNotTheUsersClose(t *testing.T) {
-	expires := time.Now().Add(10 * time.Minute)
-	for _, reason := range []string{proto.DismissedWithdrawn, proto.DismissedCleared} {
-		status, message := secretRunDismissal(proto.Resolution{Dismiss: true, Reason: reason}, time.Now(), expires)
-		if status != secretExpired || strings.Contains(message, "The user closed") || !strings.Contains(message, "did NOT decline") {
-			t.Errorf("%s: %s %q", reason, status, message)
-		}
-	}
-	if status, _ := secretRunDismissal(proto.Resolution{Dismiss: true, Reason: proto.DismissedExpired}, time.Now(), expires); status != secretExpired {
-		t.Errorf("expired early by another clock: %s", status)
-	}
-	if status, _ := secretRunDismissal(proto.Resolution{Dismiss: true}, time.Now(), expires); status != secretDeclined {
-		t.Errorf("closed by the user: %s", status)
 	}
 }
 

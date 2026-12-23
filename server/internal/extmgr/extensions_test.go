@@ -18,17 +18,42 @@ import (
 
 	"github.com/coder/websocket"
 
+	"github.com/nwverse/persona/sdk/go/ext"
+	standardMessages "github.com/nwverse/persona/server/extensions/imessage"
 	"github.com/nwverse/persona/server/internal/builtinext"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/host"
 	"github.com/nwverse/persona/server/internal/extension/sandbox"
 	"github.com/nwverse/persona/server/internal/extension/sourcevalidate"
+	"github.com/nwverse/persona/server/internal/moduleswitch"
 )
 
 // TestMain doubles as a plugin: re-run with PERSONA_TEST_PLUGIN=1 the test binary serves on PERSONA_PLUGIN_SOCKET.
 // Otherwise the tests run on a database of their own (dbtest, #583).
 func TestMain(m *testing.M) {
+	if os.Getenv("PERSONA_TEST_PLUGIN") == "drain" {
+		serveDrainWorker()
+		return
+	}
+	if len(os.Args) > 1 && os.Args[1] == "run-fixture" {
+		builtinext.RegisterStandard(standardFixture())
+	}
+	if len(os.Args) > 1 {
+		for _, program := range builtinext.StandardExtensions(moduleswitch.Set{}) {
+			if program.Subcommand != os.Args[1] {
+				continue
+			}
+			version := "1.0.0"
+			if len(os.Args) == 3 {
+				version = os.Args[2]
+			}
+			if err := program.Run(context.Background(), version); err != nil {
+				log.Fatal(err)
+			}
+			return
+		}
+	}
 	if len(os.Args) > 1 && os.Args[1] == sandbox.ValidationRunCommand {
 		os.Exit(sandbox.RunValidation(os.Args[2:]))
 	}
@@ -43,14 +68,26 @@ func TestMain(m *testing.M) {
 		serveTranscriptionExtensionForTest()
 		return
 	}
-	if run, ok := builtinext.LookupProgram("volc"); ok && len(os.Args) > 1 && os.Args[1] == "volc" { // the built-in Volcengine speech extension run by the hub (volc_extension_test.go)
-		version := "test" // newTestManager's version
-		if len(os.Args) == 3 {
-			version = os.Args[2]
-		} // packaged speech fixture
-		if err := run(context.Background(), version); err != nil {
-			log.Fatal(err)
-		}
+	// Wave C2c bridge fixtures: the real transcribeport client in a separate process, and scripted providers
+	// (transcription_bridge_test.go).
+	switch os.Getenv("PERSONA_TEST_PLUGIN") {
+	case "c2ctranscript":
+		serveC2CTranscriptForTest()
+		return
+	case "c2creplay":
+		serveC2CReplayProviderForTest()
+		return
+	case "c2cflood":
+		serveC2CFloodProviderForTest()
+		return
+	case "c2cclosewatch":
+		serveC2CCloseWatchProviderForTest()
+		return
+	case "audioclient":
+		serveAudioClientForTest()
+		return
+	case "quick":
+		serveQuickExtensionForTest()
 		return
 	}
 	if run, ok := builtinext.LookupProgram("voice"); ok && len(os.Args) > 1 && os.Args[1] == "voice" { // the built-in voice extension run by the hub (voice_extension_test.go)
@@ -59,14 +96,6 @@ func TestMain(m *testing.M) {
 		if err := run(ctx, "test"); err != nil {
 			log.Fatal(err)
 		}
-		return
-	}
-	if os.Getenv("PERSONA_TEST_PLUGIN") == "eventer" { // assistant.event from a real program (extension_assistant_event_test.go)
-		serveEventExtensionForTest()
-		return
-	}
-	if os.Getenv("PERSONA_TEST_PLUGIN") == "boxed" {
-		serveBoxedExtensionForTest()
 		return
 	}
 	if os.Getenv("PERSONA_TEST_PLUGIN") == "1" {
@@ -103,6 +132,10 @@ func TestMain(m *testing.M) {
 	}
 	if os.Getenv("PERSONA_TEST_PLUGIN") == "secrets" {
 		serveSecretProviderExtensionForTest()
+		return
+	}
+	if os.Getenv("PERSONA_TEST_PLUGIN") == "larktokens" {
+		serveLarkTokenProviderExtensionForTest()
 		return
 	}
 	if os.Getenv("PERSONA_TEST_PLUGIN") == "routine" {
@@ -143,6 +176,10 @@ func TestMain(m *testing.M) {
 	}
 	if os.Getenv("PERSONA_TEST_PLUGIN") == "repos" {
 		serveRepositoryProviderExtensionForTest()
+		return
+	}
+	if os.Getenv("PERSONA_TEST_PLUGIN") == "deployverify" {
+		serveDeploymentVerifierExtensionForTest()
 		return
 	}
 	if os.Getenv("PERSONA_TEST_PLUGIN") == "secretuser" {
@@ -197,8 +234,16 @@ func TestMain(m *testing.M) {
 		serveLiveExtensionForTest()
 		return
 	}
+	if os.Getenv("PERSONA_TEST_PLUGIN") == "dispatchpolicy" {
+		serveDispatchForTest()
+		return
+	}
 	if os.Getenv("PERSONA_TEST_PLUGIN") == "mcptools" { // assistant_tools_test.go: the mcp_tools read-tool fixture
 		serveMCPToolsExtensionForTest()
+		return
+	}
+	if os.Getenv("PERSONA_TEST_PLUGIN") == "imessage" {
+		ext.Main(standardMessages.ManagerProgram())
 		return
 	}
 	if os.Getenv("PERSONA_TEST_PLUGIN") == "imessageai" { // imessage_provider_ai_test.go: records connector calls while held
@@ -218,7 +263,9 @@ func TestMain(m *testing.M) {
 	if err := os.Setenv("PERSONA_TEST_LARKSYNC_UNTHROTTLED", "1"); err != nil {
 		log.Fatal(err)
 	}
-	os.Exit(dbtest.Main(m))
+	code := dbtest.Main(m)
+	removeSandboxProgram()
+	os.Exit(code)
 }
 
 func serveExtensionForTest() {
@@ -351,10 +398,10 @@ func TestExtensionRelay(t *testing.T) {
 	}
 }
 
-func TestHubLocalURL(t *testing.T) {
+func TestHubDirectURL(t *testing.T) {
 	for in, want := range map[string]string{":18660": "http://127.0.0.1:18660", "0.0.0.0:80": "http://127.0.0.1:80",
 		"hub.example.com:9": "http://hub.example.com:9", "bad": "http://127.0.0.1:18660"} {
-		if got := hubLocalURL(in); got != want {
+		if got := hubDirectURL(in); got != want {
 			t.Errorf("%s: %s", in, got)
 		}
 	}

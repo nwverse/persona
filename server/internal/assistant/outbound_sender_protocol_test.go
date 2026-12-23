@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -18,6 +19,8 @@ import (
 	"time"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
+	"github.com/nwverse/persona/server/internal/assistant/sessionreview"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/cliport"
 	"github.com/nwverse/persona/server/internal/cliwire"
@@ -357,7 +360,7 @@ func TestMessageSendExternalPluginEditMentionsPruningAndSettlement(t *testing.T)
 			t.Fatalf("audit rows = %d, want 1", len(st.audit))
 		}
 		row := st.audit[0]
-		if row.Connector != "plugone" || row.Action != "outbound_send" || row.MessageRef != "om_plug_777" {
+		if row.Connector != "plugone" || row.Action != "outbound_send" || row.MessageRef != "om_plug_777" || row.ToneCard != "" || row.ToneCardVersion != 0 { // its prompt carried no card
 			t.Fatalf("settled audit row = %+v", row)
 		}
 		var target map[string]string
@@ -378,33 +381,17 @@ func TestMessageSendExternalPluginEditMentionsPruningAndSettlement(t *testing.T)
 		defer func() {
 			_ = st.PutSetting(context.Background(), outboundIdentityKey, "bot")
 		}()
-		done := make(chan struct {
-			out string
-			err error
-		}, 1)
-		go func() {
-			out, err := h.Service.runTool(context.Background(), "server", "s1", "message_send",
-				json.RawMessage(`{"channel":"larkcli","target":"oc_example_group","text":"Draft before identity corruption.","idempotency_key":"plug-edit-iderr-1"}`))
-			done <- struct {
-				out string
-				err error
-			}{out, err}
-		}()
-		card, ok := awaitCard(h.Service)
-		if !ok {
-			t.Fatal("missing card")
-		}
+		card, done := startMessageSendCard(t, h.Service, "server", "s1",
+			`{"channel":"larkcli","target":"oc_example_group","text":"Draft before identity corruption.","idempotency_key":"plug-edit-iderr-1"}`)
 		if err := st.PutSetting(context.Background(), outboundIdentityKey, "corrupt"); err != nil {
 			t.Fatal(err)
 		}
 		yes := true
 		const edited = "Owner edited text kept on identity read error."
 		if _, err := h.Service.Action(context.Background(), Action{
-			Op:            "answer",
-			InteractionID: card.ID,
-			Answer:        standingJSON(t, proto.Resolution{Allow: &yes, EditedText: edited}),
-		}); err != nil {
-			t.Fatal(err)
+			Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, proto.Resolution{Allow: &yes, EditedText: edited}),
+		}); !answerEnded(err, "approval_not_applied") { // nothing was sent: the owner's answer is 410 (#35410)
+			t.Fatalf("identity-error answer = %v, want approval_not_applied", err)
 		}
 		select {
 		case res := <-done:
@@ -518,26 +505,18 @@ func TestMessageSendStandingGrantNeverSwitchesSenderAndFailureNeverFallsBack(t *
 		}
 		h.in.conns = []connector.Connector{botConn, plugConn}
 
-		done := make(chan error, 1)
-		go func() {
-			_, err := h.Service.runTool(context.Background(), "server", "s1", "message_send",
-				json.RawMessage(`{"channel":"larkcli","target":"oc_example_group","text":"Try bot only.","idempotency_key":"nofallback-1"}`))
-			done <- err
-		}()
-		card, ok := awaitCard(h.Service)
-		if !ok {
-			t.Fatal("missing card")
-		}
+		card, done := startMessageSendCard(t, h.Service, "server", "s1",
+			`{"channel":"larkcli","target":"oc_example_group","text":"Try bot only.","idempotency_key":"nofallback-1"}`)
 		yes := true
 		if _, err := h.Service.Action(context.Background(), Action{
 			Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, proto.Resolution{Allow: &yes, SelectedSender: "larkcli:bot"}),
-		}); err != nil {
-			t.Fatal(err)
+		}); !answerEnded(err, "approval_not_applied") { // the refused send delivered nothing: 410 (#35410)
+			t.Fatalf("refused-send answer = %v, want approval_not_applied", err)
 		}
 		select {
-		case err := <-done:
-			if err == nil || !strings.Contains(err.Error(), "bot removed from group") {
-				t.Fatalf("expected refusal error, got: %v", err)
+		case res := <-done:
+			if res.err == nil || !strings.Contains(res.err.Error(), "bot removed from group") {
+				t.Fatalf("expected refusal error, got: %v", res.err)
 			}
 		case <-time.After(3 * time.Second):
 			t.Fatal("send did not finish")
@@ -545,30 +524,10 @@ func TestMessageSendStandingGrantNeverSwitchesSenderAndFailureNeverFallsBack(t *
 		if plugCalls.Load() != 0 {
 			t.Fatalf("refused bot send fell back to plugin (%d calls)", plugCalls.Load())
 		}
-		if len(st.audit) != 1 || st.audit[0].MessageRef != "" || !strings.Contains(string(st.audit[0].LetThrough), `"outcome":"failed_or_unknown"`) {
+		if len(st.audit) != 1 || st.audit[0].MessageRef != "" || !strings.Contains(string(st.audit[0].LetThrough), `"outcome":"outcome_unknown"`) {
 			t.Fatalf("unexpected audit after refusal: %+v", st.audit)
 		}
 	})
-}
-
-func TestSurvivingOutboundMentionsRespectsProtectedSpans(t *testing.T) {
-	prepared, err := prepareOutboundMessage(
-		`<at user_id="ou_example_alice">Alice</at> and <at user_id="ou_example_bob">Bob</at> and <at user_id="all">all</at>`,
-		nil,
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// @Alice remains in prose; @Bob is moved inside inline code; @all is removed.
-	got := survivingOutboundMentions("Hi @Alice check `@Bob` and user@Alice.example.com", prepared.bindings)
-	if len(got) != 1 || got[0].Ref != "ou_example_alice" || got[0].Name != "Alice" {
-		t.Fatalf("survivingOutboundMentions = %+v, want only Alice", got)
-	}
-	// None survive if all moved into fenced code block.
-	none := survivingOutboundMentions("```\n@Alice @Bob @all\n```", prepared.bindings)
-	if len(none) != 0 {
-		t.Fatalf("expected 0 surviving mentions inside code fence, got %+v", none)
-	}
 }
 
 func TestMessageSendIdempotencyKeyAcrossSendersAndTransitions(t *testing.T) {
@@ -603,27 +562,20 @@ func TestMessageSendIdempotencyKeyAcrossSendersAndTransitions(t *testing.T) {
 		return h, st, botConn, plugConn
 	}
 
-	runAndApprove := func(t *testing.T, h *inboxHub, payload string, sender proto.SenderKey) error {
+	// want is the owner answer's outcome (answerEnded): a send the idempotency key refuses never starts, so 410 (#35410).
+	runAndApprove := func(t *testing.T, h *inboxHub, payload string, sender proto.SenderKey, want string) error {
 		t.Helper()
-		done := make(chan error, 1)
-		go func() {
-			_, err := h.Service.runTool(context.Background(), "server", "s1", "message_send", json.RawMessage(payload))
-			done <- err
-		}()
-		card, ok := awaitCard(h.Service)
-		if !ok {
-			t.Fatal("missing approval card")
-		}
+		card, done := startMessageSendCard(t, h.Service, "server", "s1", payload)
 		yes := true
 		if _, err := h.Service.Action(context.Background(), Action{
 			Op: "answer", InteractionID: card.ID,
 			Answer: standingJSON(t, proto.Resolution{Allow: &yes, SelectedSender: sender}),
-		}); err != nil {
-			t.Fatalf("answer failed: %v", err)
+		}); !answerEnded(err, want) {
+			t.Fatalf("answer = %v, want %q", err, want)
 		}
 		select {
-		case err := <-done:
-			return err
+		case res := <-done:
+			return res.err
 		case <-time.After(3 * time.Second):
 			t.Fatal("toolMessageSend timed out")
 			return nil
@@ -640,10 +592,10 @@ func TestMessageSendIdempotencyKeyAcrossSendersAndTransitions(t *testing.T) {
 			},
 		)
 		payload := `{"channel":"larkcli","target":"oc_example_group","text":"Deploy done.","idempotency_key":"idem-cross-1"}`
-		if err := runAndApprove(t, h, payload, "larkcli:bot"); err != nil {
+		if err := runAndApprove(t, h, payload, "larkcli:bot", ""); err != nil {
 			t.Fatalf("first send failed: %v", err)
 		}
-		if err := runAndApprove(t, h, payload, "plugone:user"); !errors.Is(err, errOutboundAlreadyAttempted) {
+		if err := runAndApprove(t, h, payload, "plugone:user", "approval_not_applied"); !errors.Is(err, errOutboundAlreadyAttempted) {
 			t.Fatalf("cross-sender retry err = %v, want errOutboundAlreadyAttempted", err)
 		}
 		if len(botConn.sentList()) != 1 || len(plugConn.sentList()) != 0 {
@@ -666,10 +618,10 @@ func TestMessageSendIdempotencyKeyAcrossSendersAndTransitions(t *testing.T) {
 			},
 		)
 		payload := `{"channel":"larkcli","target":"oc_example_group","text":"Uncertain send.","idempotency_key":"idem-unk-1"}`
-		if err := runAndApprove(t, h, payload, "larkcli:bot"); err == nil {
+		if err := runAndApprove(t, h, payload, "larkcli:bot", ""); err == nil {
 			t.Fatal("expected unknown error on first send")
 		}
-		if err := runAndApprove(t, h, payload, "plugone:user"); !errors.Is(err, errOutboundAlreadyAttempted) {
+		if err := runAndApprove(t, h, payload, "plugone:user", "approval_not_applied"); !errors.Is(err, errOutboundAlreadyAttempted) {
 			t.Fatalf("retry after SendStateUnknown on another sender err = %v, want errOutboundAlreadyAttempted", err)
 		}
 		if len(botConn.sentList()) != 1 || len(plugConn.sentList()) != 0 {
@@ -706,7 +658,7 @@ func TestMessageSendIdempotencyKeyAcrossSendersAndTransitions(t *testing.T) {
 			},
 		}
 		h.in.conns = []connector.Connector{plugConn}
-		if err := runAndApprove(t, h, payload, "plugone:user"); !errors.Is(err, errOutboundAlreadyAttempted) {
+		if err := runAndApprove(t, h, payload, "plugone:user", "approval_not_applied"); !errors.Is(err, errOutboundAlreadyAttempted) {
 			t.Fatalf("grant->card retry err = %v, want errOutboundAlreadyAttempted", err)
 		}
 		if len(plugConn.sentList()) != 0 {
@@ -716,14 +668,6 @@ func TestMessageSendIdempotencyKeyAcrossSendersAndTransitions(t *testing.T) {
 }
 
 func TestMessageSendExternalPluginEditByteLimitThreadMergeAndDefaultIdentityDefense(t *testing.T) {
-	// m2: chooseDefaultSender must verify opt.Identity matches preferredIdentity, not only OptionKey.
-	spoofedBotKey := []assistantwire.InboxOutboundOption{{
-		Key: "larkcli:bot", Connector: "larkcli", OptionKey: "bot", Identity: connectorwire.OutboundIdentityUser,
-	}}
-	if got := chooseDefaultSender(spoofedBotKey, "larkcli", "bot"); got != "" {
-		t.Fatalf("chooseDefaultSender accepted mismatched identity for OptionKey=bot: %q", got)
-	}
-
 	h, st, _, _ := outboundTestHub(t)
 	var sendMode atomic.Int32
 	plugConn := &stubSenderConnector{
@@ -762,7 +706,7 @@ func TestMessageSendExternalPluginEditByteLimitThreadMergeAndDefaultIdentityDefe
 	// m1 + M6: Edited XML-free text is 15995 bytes with @Alice (which WOULD exceed 16000 bytes
 	// if larkcli <at user_id="..."> XML expansion were applied). Must succeed on external plugin
 	// and preserve plugin-returned target["thread"].
-	nearLimitEdit := "@Alice " + strings.Repeat("x", maxOutboundMessageBytes-len("@Alice ")-5)
+	nearLimitEdit := "@Alice " + strings.Repeat("x", outboundtext.MaxMessageBytes-len("@Alice ")-5)
 	done := make(chan struct {
 		out string
 		err error
@@ -826,8 +770,8 @@ func TestMessageSendExternalPluginEditByteLimitThreadMergeAndDefaultIdentityDefe
 	if _, err := h.Service.Action(context.Background(), Action{
 		Op: "answer", InteractionID: card2.ID,
 		Answer: standingJSON(t, proto.Resolution{Allow: &yes, SelectedSender: "plugone:user"}),
-	}); err != nil {
-		t.Fatalf("second answer failed: %v", err)
+	}); !errors.Is(err, errNotPending) {
+		t.Fatalf("already_delivered answer err = %v, want errNotPending", err)
 	}
 	if err := <-done2; err == nil {
 		t.Fatal("expected already_delivered error")
@@ -974,16 +918,13 @@ func TestNonSenderResolutionPathsRejectSelectedSenderWithoutSideEffects(t *testi
 			ID:        sessionReviewPrefix + "sec1",
 			MachineID: sessionReviewMachine,
 			SessionID: sessionReviewSource,
-			State:     sessionReviewPending,
+			State:     sessionreview.Pending,
 			StartedAt: time.Now().UTC(),
 		}
-		if err := fx.ft.s.changeSessionReviews(ctx, func(doc *sessionReviewDocument) error {
-			doc.Reviews = append(doc.Reviews, e)
-			return nil
-		}); err != nil {
+		if err := fx.ft.s.sessionReviewComp().AddForTest(ctx, e); err != nil {
 			t.Fatal(err)
 		}
-		_, ix, err := fx.ft.s.sessionReviewForAnswer(ctx, e.ID)
+		_, ix, err := fx.ft.s.sessionReviewComp().ForAnswer(ctx, e.ID)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1264,7 +1205,7 @@ func TestMessageSendNumericUserIDDualConnectorParityAndReplay(t *testing.T) {
 		t.Cleanup(func() { approvalInitialWait = prevWait })
 		h, larkPlug, larkCLI := newDualHub(t, false)
 		card, done := startOutboundSendForTest(t, h, rawArgs("dual-num-cli-replay"))
-		if res := <-done; res.err != nil || res.out != approvalops.WaitingText {
+		if res := <-done; res.err != nil || !strings.HasPrefix(res.out, approvalops.WaitingText+" ") || !strings.Contains(res.out, card.ID) {
 			t.Fatalf("expected detached waiting, got out=%q err=%v", res.out, res.err)
 		}
 		h.f.setSessions("server", proto.Session{MachineID: "server", SessionID: "s1", Assistant: true, Agent: "claude", Status: proto.StatusIdle})
@@ -1306,7 +1247,7 @@ func TestMessageSendNumericUserIDDualConnectorParityAndReplay(t *testing.T) {
 		}
 		cloned := cloneCompositeBotMessages([]*compositeBotMessage{validated})
 		validated.PlainTextMentions[0] = "@Mutated"
-		preview := formatCompositeFollowUpPreview(i18n.En, 0, "Confirm", cloned[0], "Synthetic Release Group (oc_synthetic_group)", false)
+		preview := approvaldurable.FormatCompositeFollowUpPreview(i18n.En, 0, "Confirm", cloned[0], "Synthetic Release Group (oc_synthetic_group)", false)
 		if !strings.Contains(preview, "Mentions: @Bob") || !strings.Contains(preview, "Plain-text @ (no real mention): @Alice Chen") {
 			t.Fatalf("composite preview = %q", preview)
 		}
@@ -1317,19 +1258,20 @@ func TestMessageSendNumericUserIDDualConnectorParityAndReplay(t *testing.T) {
 			name           string
 			selectedSender proto.SenderKey
 			wantText       string
+			card           proto.ToneCardRef // the card the durable state kept, as the row names it: none as the bot (#28985)
 		}{
-			{"lark connector replay", "lark:acct:1:user", "请@Alice Chen今天看下，抄送 @Bob"},
-			{"larkcli connector replay", "larkcli:bot", `请@Alice Chen今天看下，抄送 <at user_id="ou_synthetic_bob">Bob</at>`},
+			{"lark connector replay", "lark:acct:1:user", "请@Alice Chen今天看下，抄送 @Bob", proto.ToneCardRef{ID: "tc_00000000000000e5", Version: 6}},
+			{"larkcli connector replay", "larkcli:bot", `请@Alice Chen今天看下，抄送 <at user_id="ou_synthetic_bob">Bob</at>`, proto.ToneCardRef{}},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				h, larkPlug, larkCLI := newDualHub(t, false)
 				in := messageSendInput{
 					Channel: "lark", Target: "oc_synthetic_group", Text: "@Alice Chen @Bob please check",
 					Key:      "durable-restart-" + string(tc.selectedSender),
-					Mentions: []outboundMention{{UserID: "7000000000000000001", Name: "Alice Chen"}, {UserID: "ou_synthetic_bob", Name: "Bob"}},
+					Mentions: []outboundtext.Mention{{UserID: "7000000000000000001", Name: "Alice Chen"}, {UserID: "ou_synthetic_bob", Name: "Bob"}},
 				}
 				meta := messageSendDurableMeta{
-					SendID: "send-" + string(tc.selectedSender), Scenario: "assistant_message", Identity: "bot",
+					SendID: "send-" + string(tc.selectedSender), Scenario: "assistant_message", Identity: "bot", ToneCard: proto.ToneCardRef{ID: "tc_00000000000000e5", Version: 6},
 					PrepOptions: []assistantwire.InboxOutboundOption{
 						{Key: "lark:acct:1:user", Connector: "lark", OptionKey: "acct:1:user", Label: "Me (Alice)", Identity: connectorwire.OutboundIdentityUser, ChatScope: connectorwire.OutboundChatScopeGroup, DispatchTarget: "oc_synthetic_group", ResolvedTarget: "700123456"},
 						{Key: "larkcli:bot", Connector: "larkcli", OptionKey: "bot", Label: "Bot (lark-cli)", Identity: connectorwire.OutboundIdentityBot, ChatScope: connectorwire.OutboundChatScopeGroup, DispatchTarget: "oc_synthetic_group", ResolvedTarget: "oc_synthetic_group"},
@@ -1356,6 +1298,9 @@ func TestMessageSendNumericUserIDDualConnectorParityAndReplay(t *testing.T) {
 				}
 				if sent.Text != tc.wantText || len(sent.Mentions) != 2 || sent.Mentions[0].Ref != "7000000000000000001" || sent.Mentions[1].Ref != "ou_synthetic_bob" {
 					t.Fatalf("replay send = %+v, want text %q with both refs", sent, tc.wantText)
+				}
+				if row, _ := h.Service.store().(*outboundMemoryStore).lastAudit(); row.Connector == "" || row.ToneCard != tc.card.ID || row.ToneCardVersion != tc.card.Version {
+					t.Fatalf("replayed row's card = %q v%d, want %+v", row.ToneCard, row.ToneCardVersion, tc.card)
 				}
 			})
 		}
@@ -1513,7 +1458,7 @@ esac
 		if !strings.Contains(card.Summary, "Mentions: @Alice Chen, @Bob") || strings.Contains(card.Summary, "Plain-text @") {
 			t.Fatalf("all-resolved card summary falsely showed plain-text degradation: %q", card.Summary)
 		}
-		if res := <-done; res.err != nil || res.out != approvalops.WaitingText {
+		if res := <-done; res.err != nil || !strings.HasPrefix(res.out, approvalops.WaitingText+" ") || !strings.Contains(res.out, card.ID) {
 			t.Fatalf("expected waiting, got out=%q err=%v", res.out, res.err)
 		}
 		h.f.setSessions("server", proto.Session{MachineID: "server", SessionID: "s1", Assistant: true, Agent: "claude", Status: proto.StatusIdle})
@@ -1598,13 +1543,13 @@ esac
 		}
 	})
 
-	// 4. parseLarkCLIDegradedHint & larkCLIOptionPreviewMentions hardening (200-rune cut with dot, 80-rune "…", "Team +1", +2 overflow).
+	// 4. outboundtext.ParseLarkCLIDegradedHint & outboundtext.LarkCLIOptionPreviewMentions hardening (200-rune cut with dot, 80-rune "…", "Team +1", +2 overflow).
 	t.Run("hint_parser_truncation_and_special_names", func(t *testing.T) {
 		opt := func(hint string) assistantwire.InboxOutboundOption {
 			return assistantwire.InboxOutboundOption{Connector: "larkcli", ChatScope: connectorwire.OutboundChatScopeGroup, Hint: hint}
 		}
-		b1, p1 := larkCLIOptionPreviewMentions(opt("Cross-channel reply will be sent as a new message in this chat. Sent as plain text via lark-cli (no real mention): @Dr. Bob, @LongName…"), []outboundMentionBinding{
-			{userID: "7000000000000000001", token: "Dr. Bob"}, {userID: "7000000000000000002", token: "LongNameExtra"}, {userID: "ou_syn_ok", token: "ValidOU", supportsLarkAt: true},
+		b1, p1 := outboundtext.LarkCLIOptionPreviewMentions(opt("Cross-channel reply will be sent as a new message in this chat. Sent as plain text via lark-cli (no real mention): @Dr. Bob, @LongName…"), []outboundtext.Binding{
+			{UserID: "7000000000000000001", Token: "Dr. Bob"}, {UserID: "7000000000000000002", Token: "LongNameExtra"}, {UserID: "ou_syn_ok", Token: "ValidOU", SupportsLarkAt: true},
 		})
 		if len(b1) != 1 || b1[0] != "@ValidOU" || len(p1) != 2 {
 			t.Fatalf("200-rune dot cut = bound=%v plain=%v", b1, p1)
@@ -1615,14 +1560,14 @@ esac
 			{"Sent as plain text via lark-cli (no real mention): @Team +1. " + i18n.T(i18n.En, "assistant-outbound.mentions_boundary_plain_text", i18n.Args{"mentions": "@Bad"}), "Team +1"},
 			{i18n.T(i18n.ZhHans, "assistant-outbound.larkcli_mentions_plain_text", i18n.Args{"mentions": "@Team +1"}) + " " + i18n.T(i18n.ZhHans, "assistant-outbound.mentions_boundary_plain_text", i18n.Args{"mentions": "@Bad"}), "Team +1"},
 		} {
-			b, p := larkCLIOptionPreviewMentions(opt(tc.hint), []outboundMentionBinding{
-				{userID: "7000000000000000001", token: "Alice Chen"}, {userID: "7000000000000000002", token: tc.plainTok},
+			b, p := outboundtext.LarkCLIOptionPreviewMentions(opt(tc.hint), []outboundtext.Binding{
+				{UserID: "7000000000000000001", Token: "Alice Chen"}, {UserID: "7000000000000000002", Token: tc.plainTok},
 			})
 			if len(b) != 1 || b[0] != "@Alice Chen" || len(p) != 1 || p[0] != "@"+tc.plainTok {
 				t.Fatalf("hint %q = bound=%v plain=%v", tc.hint, b, p)
 			}
 		}
-		if _, has, trunc := parseLarkCLIDegradedHint("Sent as plain text via lark-cli (no real mention): @A, @B, @C +2."); !has || !trunc {
+		if _, has, trunc := outboundtext.ParseLarkCLIDegradedHint("Sent as plain text via lark-cli (no real mention): @A, @B, @C +2."); !has || !trunc {
 			t.Fatalf("5-item overflow = has=%v trunc=%v, want true/true", has, trunc)
 		}
 	})

@@ -3,13 +3,21 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	preparedapproval "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // The source contract is the same for a waiting tool and a durable asynchronous
@@ -61,9 +69,9 @@ func TestInternalAskUserSourceMatrix(t *testing.T) {
 					if err := <-done; err != nil {
 						t.Fatal(err)
 					}
-					e.s.askLaters.mu.Lock()
-					kept := e.s.askLaters.list[0].Interaction
-					e.s.askLaters.mu.Unlock()
+					e.s.askLaters.Lock()
+					kept := e.s.askLaters.List()[0].Interaction
+					e.s.askLaters.Unlock()
 					if !kept.Resumable || !strings.Contains(string(kept.ToolInput), `"decision_scope":"internal"`) {
 						t.Fatal("async rights were not persisted")
 					}
@@ -99,16 +107,16 @@ func TestAskUserOwnerDecisionSources(t *testing.T) {
 			{`"owner_action":"personal_unlock"`, cardSecretForm},
 			{`"owner_action":"login"`, cardSecretForm},
 			{`"owner_action":"spending"`, cardPlanMoney},
-			{`"why_owner":"visible_to_others"`, cardDecisionOutward},
-			{`"why_owner":"irreversible"`, cardDecisionIrreversible},
-			{`"why_owner":"priority"`, cardDecisionDirection},
-			{`"why_owner":"only_owner_knows"`, cardDecisionOwnerKnows},
+			{`"why_owner":"visible_to_others","prior_decision":"none","new_context":"new case"`, cardDecisionOutward},
+			{`"why_owner":"irreversible","prior_decision":"none","new_context":"new case"`, cardDecisionIrreversible},
+			{`"why_owner":"priority","prior_decision":"none","new_context":"new case"`, cardDecisionDirection},
+			{`"why_owner":"only_owner_knows","prior_decision":"none","new_context":"new case"`, cardDecisionOwnerKnows},
 		} {
 			t.Run(fmt.Sprintf("wait=%t/%s", wait, tc.meta), func(t *testing.T) {
 				e := newRouteEnv(t, nil, true)
 				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 				defer cancel()
-				args := json.RawMessage(fmt.Sprintf(`{%s,"wait":%t,"questions":[{"question":"Owner action required","options":[{"label":"Done"},{"label":"Cancel"}]}]}`, tc.meta, wait))
+				args := json.RawMessage(fmt.Sprintf(`{%s,"wait":%t,"questions":[{"question":"Owner action required","recommend":"Done","options":[{"label":"Done"},{"label":"Cancel"}]}]}`, tc.meta, wait))
 				done := make(chan error, 1)
 				go func() {
 					_, err := e.s.toolAskUser(ctx, "server", "lead1", args)
@@ -137,8 +145,32 @@ func TestAskUserOwnerDecisionSources(t *testing.T) {
 		}
 	}
 	e := newRouteEnv(t, nil, true)
-	if _, err := e.s.toolAskUser(context.Background(), "server", "lead1", json.RawMessage(`{"questions":[{"question":"Unclassified"}]}`)); err == nil {
-		t.Fatal("unclassified ask_user reached a card")
+	askHoldFor = 5 * time.Second
+	if _, err := e.s.toolAskUser(context.Background(), "server", "lead1", json.RawMessage(`{"questions":[{"question":"Please share your 1Password private key"}]}`)); err == nil {
+		t.Fatal("unclassified private-key ask_user reached a card")
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := e.s.toolAskUser(context.Background(), "server", "lead1", json.RawMessage(`{"questions":[{"question":"Unclassified"}]}`))
+		done <- err
+	}()
+	var ix proto.Interaction
+	waitFor(t, "bare execution ask routes internally without owner push", func() bool {
+		qs := e.s.pendingQuestions()
+		if len(qs) != 1 {
+			return false
+		}
+		ix = qs[0]
+		return e.s.internalCard(ix)
+	})
+	if e.pushesOf(ix.ID) != 0 || !isInternalAskUser(ix) {
+		t.Fatalf("bare execution ask pushed or lost internal scope: pushes=%d toolInput=%s", e.pushesOf(ix.ID), string(ix.ToolInput))
+	}
+	if err := e.s.resolve(ix.ID, proto.Resolution{Cancel: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -224,13 +256,25 @@ func TestInternalAsyncTerminalReceiptNeverClaimsOwnerAnswer(t *testing.T) {
 	}
 }
 
+func TestInternalAsyncQuestionCanReceiveADirectOwnerAnswer(t *testing.T) {
+	e := newAskTodoEnv(t, nil)
+	ix, _ := e.askLater(`{"decision_scope":"internal","wait":false,"questions":[{"question":"Which shard?","options":[{"label":"Affected"},{"label":"All"}]}]}`)
+	e.mustEnd(ix.ID, `{"answers":{"Which shard?":"Affected"}}`)
+	got := e.told(ix.SessionID)
+	if len(got) != 1 || !strings.Contains(got[0], "Which shard? → Affected") {
+		t.Fatalf("owner answer was not delivered: %q", got)
+	}
+	in := prompts.ParseInjected(got[0])
+	if in == nil || in.State != "ask_answered" || in.Title != "Affected" {
+		t.Fatalf("owner answer was not projected as a card answer: %+v", in)
+	}
+}
+
 func TestQuietRemindNeverConstructsOwnerNotification(t *testing.T) {
 	for _, quiet := range []bool{false, true} {
 		for _, nth := range []int{1, 2} {
 			e := newRouteEnv(t, nil, true)
-			e.s.pushQuiet.mu.Lock()
-			e.s.pushQuiet.force = &quiet
-			e.s.pushQuiet.mu.Unlock()
+			e.s.setQuietForTest(&quiet)
 			ix := askQuestion("ix_quiet_internal", "worker-1")
 			e.s.quietRemind(e.todo.ID, "lead1", ix, nth)
 			e.settle()
@@ -369,9 +413,9 @@ func checkRestoredInternalQuestion(t *testing.T, e *routeEnv, restarted *restore
 		t.Fatal(err)
 	}
 	waitFor(t, "restored terminal result returned", func() bool { return len(next.s.pendingQuestions()) == 0 })
-	next.s.askLaters.mu.Lock()
-	kept := len(next.s.askLaters.list)
-	next.s.askLaters.mu.Unlock()
+	next.s.askLaters.Lock()
+	kept := len(next.s.askLaters.List())
+	next.s.askLaters.Unlock()
 	if kept != 0 || next.pushesOf(id) != 0 {
 		t.Fatal("terminal question retained or pushed to owner")
 	}
@@ -407,12 +451,143 @@ func TestInternalRequestWithoutReviewerEndsUnanswered(t *testing.T) {
 	if e.pushesOf(ix.ID) != 0 || len(workEventsOf(e.s, "ask_internal_unavailable")) != 1 {
 		t.Fatal("unavailable reviewer pushed to owner or lost its terminal audit")
 	}
-	text, err := e.s.toolAskUser(ctx, "server", "standalone-agent", json.RawMessage(`{"decision_scope":"internal","questions":[{"question":"Which verification?","options":[{"label":"Read"},{"label":"Wait"}]}]}`))
-	if err != nil || !strings.Contains(text, "internal question") || !strings.Contains(text, "Nothing was authorized") || strings.Contains(text, "The user") {
-		t.Fatalf("internal unavailable receipt blamed the owner: %q, %v", text, err)
+}
+
+// An internal question nobody reviewed goes back to the app without ringing the phone and lets go of its turn at once,
+// whichever way its review ended: how it ends comes to the conversation as a message. One that cannot be kept closes.
+func TestInternalQuestionNobodyReviewedStaysInTheApp(t *testing.T) {
+	const ask = `{"decision_scope":"internal","wait":%t,"questions":[{"question":"Which shard?","options":[{"label":"Affected"},{"label":"All"}]}]}`
+	for _, name := range []string{"hold ends", "reviewer takes no message", "reviewer is gone", "no reviewer", "nobody answers", "no room to keep it"} {
+		t.Run(name, func(t *testing.T) {
+			e := newRouteEnv(t, todoTestDB(t), false)
+			ctx, kept, asker := context.Background(), 0, "lead1"
+			switch name {
+			case "reviewer takes no message":
+				refuseSendsTo(e.f, "conv1", &rpc.Error{Code: proto.CodeAgyChannelRequired, Message: "sign in again"})
+			case "reviewer is gone":
+				asker = "conv1" // the main conversation's own question, with an independent reviewer
+				e.f.mu.Lock()
+				e.f.known["bg1"] = true
+				e.f.mu.Unlock()
+				convs := []proto.Session{{SessionID: "conv1", MachineID: "server", Cwd: assistantHome, Assistant: true, Status: proto.StatusIdle}, {SessionID: "bg1", MachineID: "server", Cwd: assistantHome, Assistant: true, Status: proto.StatusIdle}}
+				e.sessions("server", convs...)
+				e.f.setSessions("server", convs...)
+				setSettings(t, e.s, func(v *Settings) { v.BackgroundSupervisor, v.BackgroundSupervisorMachineID = "bg1", "server" })
+			case "no reviewer", "nobody answers", "no room to keep it":
+				setSettings(t, e.s, func(v *Settings) { v.Main, v.BackgroundSupervisor = "", "" })
+			}
+			if old := askUserWait; name == "nobody answers" { // the others keep the real wait: hours
+				askUserWait = 3 * time.Second
+				t.Cleanup(func() { askUserWait = old })
+			}
+			for ; name == "no room to keep it" && kept < askLaterMax; kept++ {
+				if _, err := e.s.toolAskUser(ctx, "server", "another-agent", json.RawMessage(fmt.Sprintf(ask, false))); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got := make(chan string, 1)
+			go func() {
+				text, err := e.s.toolAskUser(ctx, "server", asker, json.RawMessage(fmt.Sprintf(ask, true)))
+				got <- fmt.Sprint(text, err)
+			}()
+			if name == "hold ends" {
+				waitFor(t, "its reviewer has it", func() bool { return hasRelayFrom(e.s, "conv1", cardAskUser, "") })
+				e.s.askTick(time.Now().Add(askHoldFor + time.Second))
+			}
+			if name == "reviewer is gone" {
+				waitFor(t, "its reviewer has it", func() bool { return hasRelayFrom(e.s, "bg1", cardAskUser, "") })
+				setSettings(t, e.s, func(v *Settings) { v.BackgroundSupervisor = "" })
+				ix, _ := e.s.pendingIx(e.s.pendingQuestions()[0].ID)
+				e.s.fleet.mu.Lock()
+				head := relayMsg{Card: ix.ID, Tool: cardAskUser, From: cardAskUser, At: e.s.fleet.interactions[ix.ID].route.held, CardCreatedAt: ix.CreatedAt}
+				e.s.fleet.mu.Unlock()
+				if out := e.s.fallbackGoneCardReviewerCurrentOutcome(ctx, "server", "bg1", head); !out.terminal {
+					t.Fatalf("the gone reviewer's question: %+v, want it settled", out)
+				}
+			}
+			var text string
+			select {
+			case text = <-got:
+			case <-time.After(10 * time.Second):
+				t.Fatalf("the call still holds the turn, for up to %v", askUserWait)
+			}
+			if name == "no room to keep it" {
+				if !strings.Contains(text, "ended without a supervisor answer") || len(e.s.pendingQuestions()) != kept || len(e.f.pushed()) != 0 {
+					t.Fatalf("got %q with %d questions out, want it closed and the %d others kept", text, len(e.s.pendingQuestions()), kept)
+				}
+				return
+			}
+			id, told := e.s.pendingQuestions()[0].ID, "ended without an answer"
+			if shown, ok := e.shown(id); !strings.Contains(text, "no longer holds this turn") || !ok || shown.Delegating {
+				t.Fatalf("got %q, card %+v, want it answerable in the app and the turn let go", text, shown)
+			}
+			if name != "nobody answers" {
+				told = "Affected"
+				w := httptest.NewRecorder()
+				e.s.fleetHandler(http.NotFoundHandler()).ServeHTTP(w, httptest.NewRequest("POST", "/api/v1/interactions/"+id+"/resolve", strings.NewReader(`{"answers":{"Which shard?":"Affected"}}`)))
+				if w.Code != http.StatusOK {
+					t.Fatalf("the owner's answer in the app: %d %s", w.Code, w.Body)
+				}
+			}
+			e.noticeWith(asker, told)
+			e.settle()
+			if tally := todayLedgerTally(t, e.s); e.pushesOf(id) != 0 || tally.ByKind[cardCatNone] != 0 {
+				t.Fatalf("rang the phone %d times, ledger %+v", e.pushesOf(id), tally)
+			}
+		})
 	}
-	if len(e.s.pendingQuestions()) != 0 || len(e.f.pushed()) != 0 {
-		t.Fatal("unavailable internal question remained pending or pushed to the owner")
+}
+
+// "Agents' cards come straight to me" never covers ask_user (ask_owner.go): a dispatched conversation's internal question
+// goes to its reviewer without ringing, and its owner question still reaches the owner under its own source.
+func TestDispatchedAskUserKeepsItsRouteWithAgentCardsToOwner(t *testing.T) {
+	for rights, source := range map[string]string{`"decision_scope":"internal"`: "", `"why_owner":"only_owner_knows"`: cardDecisionOwnerKnows, `"owner_action":"spending"`: cardPlanMoney} {
+		t.Run(rights, func(t *testing.T) {
+			e := newRouteEnv(t, todoTestDB(t), false)
+			setSettings(t, e.s, func(v *Settings) { v.AgentCardSupervision = agentCardSupervisionOff })
+			if err := e.s.custodyStore().PutCustody(t.Context(), db.CustodyRow{ChildMachine: "server", ChildSession: "standalone-agent",
+				ParentKind: db.CustodyParentConversation, ParentMachine: "server", ParentSession: "conv1", Origin: "todo", TodoID: "todo_custody"}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := e.s.toolAskUser(context.Background(), "server", "standalone-agent", json.RawMessage(`{`+rights+`,"wait":false,"questions":[{"question":"Which shard?","options":[{"label":"A"},{"label":"B"}]}]}`)); err != nil {
+				t.Fatal(err)
+			}
+			id := e.s.pendingQuestions()[0].ID
+			if source == "" {
+				e.noticeWith("conv1", "interaction_id="+id)
+			} else {
+				waitFor(t, "the owner's question is counted", func() bool { return cardsToday(t, e.s)[source].N == 1 })
+			}
+			e.settle()
+			if want := len(source) > 0; (e.pushesOf(id) == 1) != want || todayLedgerTally(t, e.s).ByKind[cardCatNone] != 0 {
+				t.Fatalf("rang %d times, ledger %+v, want it to ring: %v", e.pushesOf(id), cardsToday(t, e.s), want)
+			}
+		})
+	}
+}
+
+// A reviewer that passes an internal question up still rings the owner, counted as the decision it named.
+func TestEscalatedInternalQuestionCountsAsItsDecision(t *testing.T) {
+	for _, wait := range []bool{true, false} {
+		for why, source := range map[string]string{"only_owner_knows": cardAskEscalatedOwnerKnows, "": cardAskEscalated} {
+			t.Run(fmt.Sprintf("wait=%t/%s", wait, source), func(t *testing.T) {
+				e := newRouteEnv(t, todoTestDB(t), true)
+				go e.s.toolAskUser(t.Context(), "server", "standalone-agent", json.RawMessage(fmt.Sprintf(`{"decision_scope":"internal","wait":%t,"questions":[{"question":"Install it?","options":[{"label":"Yes"},{"label":"No"}]}]}`, wait)))
+				waitFor(t, "the question is out", func() bool { return len(e.s.pendingQuestions()) == 1 })
+				id := e.s.pendingQuestions()[0].ID
+				e.noticeWith("conv1", "interaction_id="+id)
+				if _, err := runJSON(t, e.s, "conv1", "ask_escalate", map[string]any{"interaction_id": id, "reason": "Theirs to choose", "recommend": "Yes", "why_owner": why, "prior_decision": "none", "new_context": "new case"}); err != nil {
+					t.Fatal(err)
+				}
+				waitFor(t, "the push is counted", func() bool { return len(cardsToday(t, e.s)) != 0 })
+				if got := cardsToday(t, e.s); e.pushesOf(id) != 1 || got[source].N != 1 || got[cardAskUser].N != 0 {
+					t.Fatalf("wait=%t why_owner=%q: %d pushes, ledger %+v, want one as %s", wait, why, e.pushesOf(id), got, source)
+				}
+				if err := e.s.resolve(id, proto.Resolution{Dismiss: true}); err != nil {
+					t.Fatal(err)
+				}
+			})
+		}
 	}
 }
 
@@ -439,6 +614,16 @@ func TestInternalQuestionRetainsCredentialConstraintWithoutRequestingIt(t *testi
 func TestMainInternalReviewerIsIndependentOfItsSourceTask(t *testing.T) {
 	e := newRouteEnv(t, nil, true)
 	setSettings(t, e.s, func(v *Settings) { v.BackgroundSupervisor = "bg1" })
+	e.f.mu.Lock()
+	e.f.known["bg1"] = true
+	e.f.mu.Unlock()
+	serverConvs := []proto.Session{
+		{SessionID: "conv1", MachineID: "server", Cwd: assistantHome, Assistant: true, Status: proto.StatusIdle},
+		{SessionID: "lead1", MachineID: "server", Cwd: assistantHome, Assistant: true, Status: proto.StatusIdle},
+		{SessionID: "bg1", MachineID: "server", Cwd: assistantHome, Assistant: true, Status: proto.StatusIdle},
+	}
+	e.sessions("server", serverConvs...)
+	e.f.setSessions("server", serverConvs...)
 	ctx := context.Background()
 	if err := e.s.linkTodoAgent(ctx, e.todo.ID, "server", "conv1", "Source conversation", assistantHome, "claude"); err != nil {
 		t.Fatal(err)
@@ -449,6 +634,12 @@ func TestMainInternalReviewerIsIndependentOfItsSourceTask(t *testing.T) {
 	if to != "bg1" || home != "server" {
 		t.Fatalf("main approval followed a lower task supervisor: %q on %q", to, home)
 	}
+	e.d.add("review-machine", "Review Machine")
+	reviewConvs := []proto.Session{
+		{SessionID: "bg1", MachineID: "review-machine", Cwd: assistantHome, Assistant: true, Status: proto.StatusIdle},
+	}
+	e.sessions("review-machine", reviewConvs...)
+	e.f.setSessions("review-machine", reviewConvs...)
 	setSettings(t, e.s, func(v *Settings) { v.BackgroundSupervisorMachineID = "review-machine" })
 	to, home = e.s.internalReviewer(ctx, ix)
 	if to != "bg1" || home != "review-machine" {
@@ -533,10 +724,10 @@ func TestExtensionOwnerOperationCannotEnterMaintenanceRoute(t *testing.T) {
 }
 
 func TestInternalQueuePersistenceFailureEndsWithoutAuthorization(t *testing.T) {
-	store := &relayWriteFailStore{fleetMem: newFleetMem()}
+	store, fail := settingWriteFail(newFleetMem(), relayKey, "synthetic relay queue write failure")
 	e := newRouteEnv(t, store, true)
-	store.fail.Store(true)
-	defer store.fail.Store(false)
+	fail.Store(true)
+	defer fail.Store(false)
 	ix := askPermission("ix_internal_queue_down", "lead1")
 	ix.MachineID = "server"
 	ix.ToolInput = json.RawMessage(`{"command":"ls /tmp | head"}`)
@@ -548,5 +739,312 @@ func TestInternalQueuePersistenceFailureEndsWithoutAuthorization(t *testing.T) {
 	}
 	if e.pushesOf(ix.ID) != 0 || len(workEventsOf(e.s, "ask_internal_delivery_failed")) != 1 {
 		t.Fatal("queue failure pushed to the owner or lost its failure receipt")
+	}
+}
+
+func TestInternalReviewerRebuildsStaleBackgroundSupervisor(t *testing.T) {
+	ctx := context.Background()
+	staleAt := time.Now().Add(-6 * 24 * time.Hour).UTC()
+	mainRow := proto.Session{SessionID: "conv1", MachineID: "server", Cwd: assistantHome, Assistant: true, Status: proto.StatusIdle}
+
+	t.Run("missing_from_node_sessions", func(t *testing.T) {
+		e := newRouteEnv(t, nil, true)
+		setSettings(t, e.s, func(v *Settings) {
+			v.BackgroundSupervisor = "stale-codex-bg"
+			v.BackgroundSupervisorMachineID = "server"
+			v.BackgroundSupervisorAt = &staleAt
+		})
+		e.sessions("server", mainRow)
+		e.f.setSessions("server", mainRow)
+
+		ix := askPermission("ix_stale_missing", "conv1")
+		ix.MachineID = "server"
+		to, home := e.s.internalReviewer(ctx, ix)
+		if to == "" || to == "stale-codex-bg" || to == "conv1" || home != "server" {
+			t.Fatalf("internalReviewer = (%q, %q), want freshly started reviewer on server", to, home)
+		}
+		cfg := e.s.settings(ctx)
+		if cfg.BackgroundSupervisor != to || cfg.BackgroundSupervisorMachineID != "server" || cfg.BackgroundSupervisorAt == nil {
+			t.Fatalf("settings were not updated to the rebuilt reviewer: %+v", cfg)
+		}
+		if starts := len(conversationStarts(e.f)); starts != 1 {
+			t.Fatalf("started %d replacement conversations, want 1", starts)
+		}
+		// Within backgroundGrace, a second call reuses the newly started reviewer even before the node lists it.
+		to2, home2 := e.s.internalReviewer(ctx, ix)
+		if to2 != to || home2 != "server" || len(conversationStarts(e.f)) != 1 {
+			t.Fatalf("second internalReviewer = (%q, %q) with %d starts, want (%q, server) with 1 start", to2, home2, len(conversationStarts(e.f)), to)
+		}
+	})
+
+	for _, tc := range []struct {
+		name, bgID, bgMachine, ixID string
+		bornAgo                     time.Duration
+		extra                       *proto.Session
+		checkMachine                bool
+	}{
+		{
+			name: "missing_supervision_policy", bgID: "bg-nopolicy", bgMachine: "server", ixID: "ix_stale_nopolicy",
+			extra: &proto.Session{SessionID: "bg-nopolicy", MachineID: "server", Cwd: assistantHome, Assistant: true, Status: proto.StatusIdle, SourceKind: proto.SourceRuntime},
+		},
+		{
+			name: "signed_out_before_manager_start", bgID: "bg-signedout", bgMachine: "server", ixID: "ix_stale_signedout", bornAgo: time.Hour,
+			extra: &proto.Session{SessionID: "bg-signedout", MachineID: "server", Cwd: assistantHome, Assistant: true, Status: proto.StatusDone, TurnErrorCode: proto.TurnErrorNotLoggedIn},
+		},
+		{
+			name: "switched_to_new_machine_old_machine_offline", bgID: "bg-old-box", bgMachine: "old-box", ixID: "ix_stale_switched", checkMachine: true,
+		},
+		{
+			name: "logical_placeholder_only_replaced", bgID: "bg-placeholder", bgMachine: "server", ixID: "ix_stale_placeholder",
+			extra: &proto.Session{SessionID: "bg-placeholder", MachineID: "server", Assistant: true, Status: proto.StatusOffline, LogicalPlaceholder: true},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newRouteEnv(t, nil, true)
+			if tc.bornAgo > 0 {
+				e.s.born = time.Now().Add(-tc.bornAgo)
+			}
+			setSettings(t, e.s, func(v *Settings) {
+				v.BackgroundSupervisor, v.BackgroundSupervisorMachineID, v.BackgroundSupervisorAt = tc.bgID, tc.bgMachine, &staleAt
+			})
+			rows := []proto.Session{mainRow}
+			if tc.extra != nil {
+				rows = append(rows, *tc.extra)
+			}
+			e.sessions("server", rows...)
+			e.f.setSessions("server", rows...)
+			ix := askPermission(tc.ixID, "conv1")
+			ix.MachineID = "server"
+			to, home := e.s.internalReviewer(ctx, ix)
+			if to == "" || to == tc.bgID || to == "conv1" || home != "server" {
+				t.Fatalf("internalReviewer = (%q, %q), want rebuilt reviewer on server", to, home)
+			}
+			if tc.checkMachine {
+				if got := e.s.settings(ctx).BackgroundSupervisorMachineID; got != "server" {
+					t.Fatalf("BackgroundSupervisorMachineID = %q, want server", got)
+				}
+			}
+		})
+	}
+
+	t.Run("empty_list_before_first_node_inventory_does_not_duplicate", func(t *testing.T) {
+		e := newRouteEnv(t, nil, true)
+		setSettings(t, e.s, func(v *Settings) {
+			v.BackgroundSupervisor = "bg-existing"
+			v.BackgroundSupervisorMachineID = "server"
+			v.BackgroundSupervisorAt = &staleAt
+		})
+		e.sessions("server")
+		e.f.setSessions("server")
+
+		ix := askPermission("ix_unlisted_boot", "conv1")
+		ix.MachineID = "server"
+		to, home := e.s.internalReviewer(ctx, ix)
+		if to != "bg-existing" || home != "server" || len(conversationStarts(e.f)) != 0 {
+			t.Fatalf("internalReviewer = (%q, %q) starts=%d, want (bg-existing, server) starts=0", to, home, len(conversationStarts(e.f)))
+		}
+	})
+}
+
+func TestUnattendedMainDeviceControlRebuildsStaleBackgroundSupervisor(t *testing.T) {
+	e := newRouteEnv(t, nil, true)
+	staleAt := time.Now().Add(-6 * 24 * time.Hour).UTC()
+	setSettings(t, e.s, func(v *Settings) {
+		v.BackgroundSupervisor = "stale-codex-bg"
+		v.BackgroundSupervisorMachineID = "server"
+		v.BackgroundSupervisorAt = &staleAt
+	})
+	e.f.mu.Lock()
+	e.f.items = []proto.Item{supervisionInput()}
+	e.f.mu.Unlock()
+	mainRow := proto.Session{SessionID: "conv1", MachineID: "server", Cwd: assistantHome, Assistant: true, Status: proto.StatusIdle}
+	e.sessions("server", mainRow)
+	e.f.setSessions("server", mainRow)
+
+	now := time.Now().UTC()
+	ix := proto.Interaction{
+		ID: "ix_dc_stale_bg", MachineID: "server", SessionID: "conv1",
+		Kind: proto.IxPermission, ToolName: "computer_state", SessionTitle: "Persona", Cwd: assistantHome,
+		Summary:   `Allow reading "Finder" on "Mac"?`,
+		ToolInput: json.RawMessage(`{"machine":"mac","app":"Finder"}`),
+		CreatedAt: now, ExpiresAt: now.Add(15 * time.Minute),
+	}
+	done := e.raise(ix)
+
+	var newBG string
+	waitFor(t, "stale background supervisor replaced and card relayed", func() bool {
+		bg := e.s.settings(context.Background()).BackgroundSupervisor
+		if bg == "" || bg == "stale-codex-bg" || bg == "conv1" {
+			return false
+		}
+		newBG = bg
+		return hasRelayFrom(e.s, newBG, cardDeviceControl, "interaction_id="+ix.ID)
+	})
+	if hasRelayFrom(e.s, "stale-codex-bg", cardDeviceControl, "interaction_id="+ix.ID) {
+		t.Fatal("device_control card was routed to the stale offline background supervisor")
+	}
+
+	// Once the newly created background supervisor appears idle on the node, drain delivers the wake and it approves the card.
+	newRow := proto.Session{SessionID: newBG, MachineID: "server", Cwd: assistantHome, Assistant: true, Status: proto.StatusIdle}
+	e.sessions("server", mainRow, newRow)
+	e.f.setSessions("server", mainRow, newRow)
+	e.noticeWith(newBG, "interaction_id="+ix.ID)
+
+	if _, err := runJSON(t, e.s, newBG, "interaction_answer", map[string]any{
+		"machine": "server", "session_id": "conv1", "interaction_id": ix.ID, "allow": true, "reason": "read-only state check",
+	}); err != nil {
+		t.Fatalf("rebuilt background supervisor could not answer card: %v", err)
+	}
+	if got := answerOf(t, done); got.Allow == nil || !*got.Allow || got.AnsweredBy != proto.AnsweredByAssistant {
+		t.Fatalf("rebuilt reviewer answer = %+v, want assistant allow", got)
+	}
+}
+
+func TestInternalReviewerStaleBackgroundStartFailureFailsClosed(t *testing.T) {
+	staleAt := time.Now().Add(-6 * 24 * time.Hour).UTC()
+	mainRow := proto.Session{SessionID: "conv1", MachineID: "server", Cwd: assistantHome, Assistant: true, Status: proto.StatusIdle}
+
+	t.Run("device_control_falls_back_to_app_without_hanging_on_stale_bg", func(t *testing.T) {
+		e := newRouteEnv(t, nil, true)
+		setSettings(t, e.s, func(v *Settings) {
+			v.BackgroundSupervisor = "stale-codex-bg"
+			v.BackgroundSupervisorMachineID = "server"
+			v.BackgroundSupervisorAt = &staleAt
+		})
+		e.f.mu.Lock()
+		e.f.items = []proto.Item{supervisionInput()}
+		e.f.mu.Unlock()
+		e.sessions("server", mainRow)
+		e.f.setSessions("server", mainRow)
+		e.f.answerNode(DeviceAssistantSend, func(string, json.RawMessage) (any, error) {
+			return nil, errors.New("start background failed")
+		})
+
+		now := time.Now().UTC()
+		ix := proto.Interaction{
+			ID: "ix_dc_stale_fail", MachineID: "server", SessionID: "conv1",
+			Kind: proto.IxPermission, ToolName: "computer_state", SessionTitle: "Persona", Cwd: assistantHome,
+			Summary:   `Allow reading "Finder" on "Mac"?`,
+			ToolInput: json.RawMessage(`{"machine":"mac","app":"Finder"}`),
+			CreatedAt: now, ExpiresAt: now.Add(15 * time.Minute),
+		}
+		done := e.raise(ix)
+		waitFor(t, "unrouted device_control card shown in app", func() bool {
+			shown, ok := e.shown(ix.ID)
+			return ok && !shown.Delegating
+		})
+		e.settle()
+		if hasRelayFrom(e.s, "stale-codex-bg", cardDeviceControl, "interaction_id="+ix.ID) {
+			t.Fatal("failed rebuild fell back to the stale offline background supervisor")
+		}
+		if e.pushesOf(ix.ID) != 0 {
+			t.Fatalf("unrouted internal device_control pushed %d times, want 0", e.pushesOf(ix.ID))
+		}
+		allow := true
+		if err := e.s.resolve(ix.ID, proto.Resolution{Allow: &allow}); err != nil {
+			t.Fatal(err)
+		}
+		if got := answerOf(t, done); !got.UserAllowed() {
+			t.Fatalf("app resolution = %+v, want UserAllowed", got)
+		}
+	})
+
+	t.Run("ordinary_internal_permission_closes_unanswered", func(t *testing.T) {
+		e := newRouteEnv(t, nil, true)
+		setSettings(t, e.s, func(v *Settings) {
+			v.BackgroundSupervisor = "stale-codex-bg"
+			v.BackgroundSupervisorMachineID = "server"
+			v.BackgroundSupervisorAt = &staleAt
+		})
+		e.f.mu.Lock()
+		e.f.items = []proto.Item{supervisionInput()}
+		e.f.mu.Unlock()
+		e.sessions("server", mainRow)
+		e.f.setSessions("server", mainRow)
+		e.f.answerNode(DeviceAssistantSend, func(string, json.RawMessage) (any, error) {
+			return nil, errors.New("start background failed")
+		})
+
+		ix := selfPermission("ix_perm_stale_fail", "conv1")
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		r, err := e.s.waitInteraction(ctx, ix)
+		if err != nil || r.Allow != nil || !r.Dismiss || r.Reason != "internal_reviewer_unavailable" {
+			t.Fatalf("stale reviewer rebuild failure resolved as %+v, %v; want Dismiss(internal_reviewer_unavailable)", r, err)
+		}
+		if hasRelayFrom(e.s, "stale-codex-bg", cardAgentPermission, "interaction_id="+ix.ID) {
+			t.Fatal("failed rebuild queued relay for stale offline background supervisor")
+		}
+		if e.pushesOf(ix.ID) != 0 {
+			t.Fatalf("failed rebuild pushed %d times, want 0", e.pushesOf(ix.ID))
+		}
+	})
+}
+
+func TestInternalReviewerConcurrentStaleRebuildStartsOnce(t *testing.T) {
+	e := newRouteEnv(t, nil, true)
+	staleAt := time.Now().Add(-6 * 24 * time.Hour).UTC()
+	setSettings(t, e.s, func(v *Settings) {
+		v.BackgroundSupervisor = "stale-codex-bg"
+		v.BackgroundSupervisorMachineID = "server"
+		v.BackgroundSupervisorAt = &staleAt
+	})
+	mainRow := proto.Session{SessionID: "conv1", MachineID: "server", Cwd: assistantHome, Assistant: true, Status: proto.StatusIdle}
+	e.sessions("server", mainRow)
+	e.f.setSessions("server", mainRow)
+
+	var sends atomic.Int32
+	sendEntered := make(chan struct{}, 1)
+	releaseSend := make(chan struct{})
+	e.f.mu.Lock()
+	e.f.beforeAssistantSend = func() {
+		if sends.Add(1) == 1 {
+			sendEntered <- struct{}{}
+			<-releaseSend
+		}
+	}
+	e.f.mu.Unlock()
+
+	const workers = 8
+	start := make(chan struct{})
+	type result struct {
+		to, home string
+	}
+	results := make([]result, workers)
+	var wg sync.WaitGroup
+	for i := range workers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			ix := askPermission(fmt.Sprintf("ix_conc_%d", idx), "conv1")
+			ix.MachineID = "server"
+			to, home := e.s.internalReviewer(context.Background(), ix)
+			results[idx] = result{to: to, home: home}
+		}(i)
+	}
+	close(start)
+	select {
+	case <-sendEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first stale rebuild did not reach assistant.send")
+	}
+	close(releaseSend)
+	wg.Wait()
+
+	if got := sends.Load(); got != 1 {
+		t.Fatalf("concurrent stale rebuild invoked assistant.send %d times, want 1", got)
+	}
+	if got := len(conversationStarts(e.f)); got != 1 {
+		t.Fatalf("concurrent stale rebuild started %d conversations, want 1", got)
+	}
+	want := e.s.settings(context.Background()).BackgroundSupervisor
+	if want == "" || want == "stale-codex-bg" || want == "conv1" {
+		t.Fatalf("unexpected rebuilt BackgroundSupervisor %q", want)
+	}
+	for i, r := range results {
+		if r.to != want || r.home != "server" {
+			t.Fatalf("worker %d got (%q, %q), want (%q, server)", i, r.to, r.home, want)
+		}
 	}
 }

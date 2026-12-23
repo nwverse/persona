@@ -1,13 +1,69 @@
 package assistant
 
 import (
-	"encoding/json"
+	"context"
 	"slices"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+func (r *fleetReport) tagsKnown() bool {
+	r.mu.RLock()
+	known := r.got || r.seedComplete
+	r.mu.RUnlock()
+	return known
+}
+
+func (r *fleetReport) clearUnknownTag(machine string) {
+	r.mu.Lock()
+	r.unknownTags.Clear(machine)
+	r.mu.Unlock()
+}
+
+func (s *Service) refreshUnknownTagMachines() {
+	r := &s.fleet.rep
+	r.mu.Lock()
+	refresh := r.unknownTags.Pending(r.got || r.seedComplete)
+	r.mu.Unlock()
+	for _, mid := range refresh {
+		s.sessionsChanged(mid)
+	}
+}
+
+// seedFleetSessionViews seeds the cache from durable metadata before the first complete snapshot.
+func (s *Service) seedFleetSessionViews(ctx context.Context) {
+	if !s.fleetOn() {
+		return
+	}
+	r := &s.fleet.rep
+	r.mu.RLock()
+	ready := r.got || r.seedComplete
+	r.mu.RUnlock()
+	if ready {
+		return
+	}
+	cfg := s.settings(ctx)
+	views, view, _, partial := s.seedBookSessionViews(ctx, cfg)
+	if cfg.Main != "" {
+		view(cfg.Main, cfg.mainRouteMachine()).Title = mainTitle
+	}
+	var refresh []string
+	r.mu.Lock()
+	if !r.got && !r.seedComplete {
+		next, tagChanged := fleetinventory.SeedSessionViews(views, r.sessions, partial)
+		r.sessions, r.seedComplete = next, !partial // #29441
+		r.unknownTags.MarkAll(tagChanged)
+	}
+	if !fleetinventory.SeedTagRefreshDeferred(ctx) {
+		refresh = r.unknownTags.Pending(r.got || r.seedComplete)
+	}
+	r.mu.Unlock()
+	for _, mid := range refresh {
+		s.sessionsChanged(mid)
+	}
+}
 
 // fleetKeepSnapshot updates Fleet's cache during publication and returns its follow-up work.
 func (s *Service) fleetKeepSnapshot(snap Snapshot) func() {
@@ -23,9 +79,9 @@ func (s *Service) fleetKeepSnapshot(snap Snapshot) func() {
 		}
 		r.seq = snap.Seq
 	}
-	oldWork, oldOn, oldLinks, oldQuiet, oldMarks := r.work, r.workOn, r.links, r.quiet, r.marks
-	oldCompleted := r.completed
-	oldSupervisedQuiet := r.profile != nil && r.profile.SupervisedTasksQuietUnread
+	oldWork, oldOn, oldLinks, oldQuiet, oldMarks, oldCompleted, oldOrigins := r.work, r.workOn, r.links, r.quiet, r.marks, r.completed, r.originWork
+	oldProfile, oldInbox, oldReady := r.profile, r.inbox, r.got && !r.stalePartial
+	r.stalePartial = snap.Partial
 	var changed []string
 	// An empty cache can use provisional views until the first complete report.
 	if !snap.Partial || !r.got && len(r.sessions) == 0 {
@@ -44,18 +100,7 @@ func (s *Service) fleetKeepSnapshot(snap Snapshot) func() {
 		r.workOn = w.On
 	}
 	if t := snap.Todos; t != nil {
-		r.links = map[[2]string]TodoLink{}
-		for _, l := range t.Links {
-			r.links[[2]string{l.MachineID, l.SessionID}] = l
-		}
-		r.completed = map[[2]string]TodoLink{}
-		for _, l := range t.Completed {
-			r.completed[[2]string{l.MachineID, l.SessionID}] = l
-		}
-		r.quiet = map[[2]string]bool{}
-		for _, q := range t.Quiet {
-			r.quiet[[2]string{q.MachineID, q.SessionID}] = true
-		}
+		r.links, r.completed, r.quiet, r.originWork = fleetinventory.IndexTodoSnapshot(t)
 	}
 	if c := snap.Channels; c != nil {
 		r.marks = make(map[[2]string][]string, len(c.Marks))
@@ -84,64 +129,23 @@ func (s *Service) fleetKeepSnapshot(snap Snapshot) func() {
 			changed = append(changed, mid)
 		}
 	}
-	newSupervisedQuiet := r.profile != nil && r.profile.SupervisedTasksQuietUnread
-	if oldOn != r.workOn || oldSupervisedQuiet != newSupervisedQuiet {
+	for _, mid := range r.unknownTags.Pending(r.got || r.seedComplete) {
+		add(mid)
+	}
+	if oldOn != r.workOn || fleetinventory.UnreadInputsChanged(s.agentPrefs().UnreadQuietPolicy().Any(), oldReady, r.got && !r.stalePartial, oldProfile, r.profile, oldInbox, r.inbox) {
 		for _, m := range s.fleetMachines() {
 			add(m.ID)
 		}
 	}
-	for k, w := range r.work {
-		if o, ok := oldWork[k]; !ok || !sameJSON(o, w) {
-			add(k[0])
-		}
+	// A todo changed under an origin conversation: refresh the machine hosting that conversation even when the todo has no linked agent or its agent runs on another computer.
+	main, mainMachine, profileMachine := "", "", ""
+	if p := r.profile; p != nil {
+		main, mainMachine, profileMachine = p.Main, p.MainMachineID, p.MachineID
 	}
-	for k := range oldWork {
-		if _, ok := r.work[k]; !ok {
-			add(k[0])
-		}
+	for _, mid := range fleetinventory.ChangedOriginMachines(oldOrigins, r.originWork, r.sessions, main, mainMachine, profileMachine) {
+		add(mid)
 	}
-	for k, l := range r.links {
-		if o, ok := oldLinks[k]; !ok || o != l {
-			add(k[0])
-		}
-	}
-	var left []SessionRef // the agents that left the open task they had (silent_turns.go quietTasksLeft)
-	for k, o := range oldLinks {
-		if l, ok := r.links[k]; !ok || l.TodoID != o.TodoID {
-			add(k[0])
-			left = append(left, SessionRef{MachineID: k[0], SessionID: k[1]})
-		}
-	}
-	for k, l := range r.completed {
-		if o, ok := oldCompleted[k]; !ok || o != l {
-			add(k[0])
-		}
-	}
-	for k := range oldCompleted {
-		if _, ok := r.completed[k]; !ok {
-			add(k[0])
-		}
-	}
-	for k := range r.quiet {
-		if !oldQuiet[k] {
-			add(k[0])
-		}
-	}
-	for k := range oldQuiet {
-		if !r.quiet[k] {
-			add(k[0])
-		}
-	}
-	for k, v := range r.marks {
-		if !slices.Equal(oldMarks[k], v) {
-			add(k[0])
-		}
-	}
-	for k := range oldMarks {
-		if _, ok := r.marks[k]; !ok {
-			add(k[0])
-		}
-	}
+	changed, left := fleetinventory.DiffFleetSnapshotMaps(changed, oldWork, r.work, oldLinks, r.links, oldCompleted, r.completed, oldQuiet, r.quiet, oldMarks, r.marks)
 	return func() {
 		s.quietTasksLeft(left) // before publishing the affected lists
 		s.pubMu.Lock()
@@ -157,12 +161,6 @@ func (s *Service) fleetKeepSnapshot(snap Snapshot) func() {
 	}
 }
 
-func sameJSON(a, b any) bool {
-	x, _ := json.Marshal(a)
-	y, _ := json.Marshal(b)
-	return string(x) == string(y)
-}
-
 // quietSession: mid/sid works (or worked) for a quiet task: the main conversation hears about it, nothing else does.
 func (s *Service) quietSession(mid, sid string) bool {
 	r := &s.fleet.rep
@@ -171,9 +169,7 @@ func (s *Service) quietSession(mid, sid string) bool {
 	return r.quiet[[2]string{mid, sid}]
 }
 
-// withTask names, on an interaction sent to clients, the task its agent works for (the watch and the cards show it),
-// and the session its agent is folded under, whose chat shows the card, and why (a tab's worker, a side session), and
-// the side session it belongs to when it folds through one, whose chat the card is in (fleet_fold.go).
+// withTask names, on an interaction sent to clients, the task its agent works for (the watch and the cards show it), and the session its agent is folded under, whose chat shows the card, and why (a tab's worker, a side session), and the side session it belongs to when it folds through one, whose chat the card is in (fleet_fold.go).
 func (s *Service) withTask(ix proto.Interaction) proto.Interaction {
 	r := &s.fleet.rep
 	r.mu.RLock()
@@ -195,9 +191,7 @@ func (s *Service) isInboxAgent(sessionID string) bool {
 	return r.inbox[sessionID]
 }
 
-// channelAnsweredPush: the conversation's turn is (or just was) answered in a channel, so the phone's "finished" push
-// leaves it alone. "Just": within the finished push's delay, which is when it looks — not much longer, or the push of
-// the next turn, asked in the app, would be dropped too.
+// channelAnsweredPush: the conversation's turn is (or just was) answered in a channel, so the phone's "finished" push leaves it alone. "Just": within the finished push's delay, which is when it looks — not much longer, or the push of the next turn, asked in the app, would be dropped too.
 func (s *Service) channelAnsweredPush(session string) bool {
 	window := 30*time.Second + s.notifyTimings().doneDelay()
 	r := &s.fleet.rep

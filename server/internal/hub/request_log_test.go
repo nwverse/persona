@@ -170,14 +170,66 @@ func TestRelayedServerErrorStaysOutOfTheLog(t *testing.T) {
 			return ""
 		}
 		eventually(t, 5*time.Second, path+"'s request line", func() bool { return logged() != "" })
-		if line := logged(); !strings.HasSuffix(line, ")") {
-			t.Errorf("%s: %s", path, line)
+		line, _, _ := strings.Cut(logged(), " trace_id=")
+		if !strings.HasSuffix(line, ")") {
+			t.Errorf("%s: %s", path, logged())
 		}
 	}
 	mu.Lock()
 	defer mu.Unlock()
 	if strings.Contains(logs.String(), secret) {
 		t.Fatalf("the manager's body is in the log:\n%s", logs.String())
+	}
+}
+
+// A linked hub's 5xx body passes through setupPeerHTTP's reverse proxy to the caller as it is, but nothing of it
+// reaches the hub request log: the peer path's line carries only an error the hub wrote itself (#14490). The manager
+// and relay paths are covered by TestRelayedServerErrorStaysOutOfTheLog; this pins the setupPeerHTTP gap VkaZas noted.
+func TestPeerForwardedServerErrorStaysOutOfTheLog(t *testing.T) {
+	h := historyHub("member", newMeshStore())
+	logs := capturedLog(h)
+	const secret = "peer-relay-secret-1a2b3c4d"
+	answer := []byte(`{"code":"internal","error":"` + secret + `","detail":"` + secret + `"}`)
+
+	out := historyLink(h, "neighbor", "member", "current")
+	h.setupPeerHTTP(out)
+	out.Proxy.Transport = registrationTransport(func(*http.Request) (*http.Response, error) {
+		header := make(http.Header)
+		header.Set("Content-Type", "application/json; charset=utf-8")
+		return &http.Response{
+			StatusCode: http.StatusInternalServerError,
+			Header:     header,
+			Body:       io.NopCloser(bytes.NewReader(answer)),
+		}, nil
+	})
+	h.mesh.links["neighbor"] = out
+	h.mesh.view.Store(&meshView{self: "member", hubs: map[string]*viewHub{
+		"primary": {next: "neighbor", reachable: true},
+	}})
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/example", nil)
+	req.Header.Set(hdrPeerTTL, "8")
+	req.Header.Set(hdrPeerNode, "primary")
+	w := httptest.NewRecorder()
+	logRequests(h, http.HandlerFunc(h.servePeerHTTP)).ServeHTTP(w, req)
+
+	if w.Code != http.StatusInternalServerError || !strings.Contains(w.Body.String(), secret) {
+		t.Fatalf("the peer hub's answer must pass through as it is: %d %q", w.Code, w.Body.String())
+	}
+	if strings.Contains(logs.String(), secret) {
+		t.Fatalf("the peer hub's body reached the request log:\n%s", logs.String())
+	}
+	line := ""
+	for _, logged := range strings.Split(logs.String(), "\n") {
+		if strings.Contains(logged, "GET /api/v1/example -> 500 (") {
+			line = logged
+		}
+	}
+	if line == "" {
+		t.Fatalf("expected a 500 request line, got:\n%s", logs.String())
+	}
+	if !strings.HasSuffix(line, ")") {
+		t.Fatalf("a relayed 500 line must carry no hub error detail: %s", line)
 	}
 }
 

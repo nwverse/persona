@@ -2,6 +2,7 @@ package kb
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"os"
 	"path/filepath"
@@ -83,20 +84,23 @@ type dirListing struct {
 
 // dirEnt is a directory's child with what the searches would otherwise work out for every file on every search.
 type dirEnt struct {
-	name string
-	dir  bool
-	path string // the directory's path joined with name
-	rel  string // relative to the data dir, with slashes
-	// kind and id: the entry of a file Find reads (entryOf, shown); "" for any other file.
-	kind, id string
+	rel      string // relative to the data dir, with slashes
+	name, id string // slices of rel
+	// The kind is a fixed directory name at the start of rel. Zero for files Find skips.
+	kindLen uint8
+	dir     bool
 	// day: under a messages/ directory. moment: under moments/posts/ (Search reads the .md ones last). file: any
 	// other file a search may read: searchable, .md or .json and not a recording's segments.json (transcript.md has
 	// the same text), or a Moments .md.
 	day, file, moment bool
 }
 
-func newDirEnt(dir, rel, name string, isDir bool) dirEnt {
-	d := dirEnt{dir: isDir, path: filepath.Join(dir, name), rel: name}
+func (d *dirEnt) kind() string { return d.rel[:d.kindLen] }
+
+func (d *dirEnt) fullPath(root string) string { return filepath.Join(root, d.rel) }
+
+func newDirEnt(rel, name string, isDir bool) dirEnt {
+	d := dirEnt{dir: isDir, rel: name}
 	if rel != "" {
 		d.rel = rel + "/" + name
 	}
@@ -104,12 +108,16 @@ func newDirEnt(dir, rel, name string, isDir bool) dirEnt {
 	if isDir {
 		return d
 	}
-	// A file under messages/ is a day unless it is bookkeeping (searchable): a chat's messages/.zone names its zone.
-	d.day, d.moment = under(d.rel, "/messages/") && searchable(d.rel), under(d.rel, "/moments/posts/")
+	if strings.HasPrefix(name, ".") {
+		return d
+	}
+	// A file under messages/ is a day only when allowlisted by searchable (chats/<id>/messages/<day>.md).
+	d.day = under(d.rel, "/messages/") && searchable(d.rel)
+	d.moment = under(d.rel, "/moments/posts/")
 	md := strings.HasSuffix(name, ".md")
-	d.file = !d.day && (d.moment && md || name != "segments.json" && searchable(d.rel) && (md || strings.HasSuffix(name, ".json")))
+	d.file = !d.day && searchable(d.rel) && (md || strings.HasSuffix(name, ".json"))
 	if kind, id, ok := entryOf(d.rel); ok && shown(kind, d.rel) {
-		d.kind, d.id = kind, id
+		d.kindLen, d.id = uint8(len(kind)), id
 	}
 	return d
 }
@@ -122,28 +130,47 @@ func under(rel, sub string) bool {
 // listDir returns a directory's entries sorted by name, and whether they were read now rather than kept; rel is the
 // directory's path relative to the data dir ("" for itself). Called with walkMu held.
 func (c *findCache) listDir(dir, rel string) ([]dirEnt, bool) {
+	l := c.probeDir(dir, rel)
+	return l.ents, c.keepDir(dir, l)
+}
+
+// probeDir reads the cache without mutating it so sibling directories
+// can be checked concurrently. The walk owner publishes after the batch.
+func (c *findCache) probeDir(dir, rel string) *dirListing {
 	fi, err := os.Stat(dir)
 	if err != nil {
-		return nil, true
+		return &dirListing{}
 	}
 	st := fileStat{path: dir, mod: fi.ModTime().UnixNano(), size: fi.Size()}
 	if l := c.dirs[dir]; l != nil && l.stat == st {
-		l.gen = c.walkGen
-		return l.ents, false
+		return l
 	}
 	des, err := os.ReadDir(dir)
 	ents := make([]dirEnt, len(des))
 	for i, d := range des {
-		ents[i] = newDirEnt(dir, rel, d.Name(), d.IsDir())
+		ents[i] = newDirEnt(rel, d.Name(), d.IsDir())
 	}
-	delete(c.dirs, dir)
+	l := &dirListing{ents: ents}
 	if err == nil && !settling(st) {
+		l.stat = st
+	}
+	return l
+}
+
+func (c *findCache) keepDir(dir string, l *dirListing) bool {
+	l.gen = c.walkGen
+	if c.dirs[dir] == l {
+		return false
+	}
+	if l.stat.path == "" {
+		delete(c.dirs, dir)
+	} else {
 		if c.dirs == nil {
 			c.dirs = map[string]*dirListing{}
 		}
-		c.dirs[dir] = &dirListing{stat: st, ents: ents, gen: c.walkGen}
+		c.dirs[dir] = l
 	}
-	return ents, true
+	return true
 }
 
 func (c *findCache) begin() uint64 {
@@ -155,17 +182,21 @@ func (c *findCache) begin() uint64 {
 
 // Recording text bypasses the disk cache: a journal may mask a newer physical
 // file without changing that file's stat. Other archive files keep their cache.
-func (e *Engine) searchText(p string, gen uint64, recording map[string]map[string][]byte) (*findText, fileStat, bool) {
+func (e *Engine) searchText(p string, gen uint64, recording *recordingSearchCache) (*findText, fileStat, bool) {
 	rel, err := filepath.Rel(e.Store.Dir, p)
 	if err == nil {
 		parts := strings.Split(filepath.ToSlash(rel), "/")
 		if len(parts) == 3 && parts[0] == KindRecording && (parts[2] == "meta.json" || parts[2] == "transcript.md") {
-			raw := recording[parts[1]][parts[2]]
+			var accepted map[string][]byte
+			if recording != nil {
+				accepted = recording.get(parts[1])
+			}
+			raw := e.Store.recordingSearchText(accepted, parts[2])
 			if raw == nil {
 				return nil, fileStat{}, false
 			}
 			st := fileStat{path: p, size: int64(len(raw)), content: sha256.Sum256(raw)}
-			text := string(raw)
+			text := string(searchableReplayText(p, raw))
 			t := &findText{stat: st, raw: text, lower: fold(text)}
 			t.same = t.lower == t.raw
 			return t, st, true
@@ -197,7 +228,7 @@ func (c *findCache) text(p string, gen uint64) (*findText, fileStat, bool) {
 		return nil, st, false
 	}
 	st = read
-	s := string(raw)
+	s := string(searchableReplayText(p, raw))
 	t = &findText{stat: st, raw: s, lower: fold(s), gen: gen}
 	t.same = t.lower == t.raw
 	if !kept || settling(st) {
@@ -305,6 +336,12 @@ func (c *findCache) prune(gen uint64) {
 // entries returns the lists' entries, built again by list unless metas (the JSON files' stats now) are those they
 // were built from. The map is shared: callers only read it.
 func (c *findCache) entries(metas []fileStat, list func() map[string]Entry) map[string]Entry {
+	return c.entriesContext(context.Background(), metas, list)
+}
+
+// entriesContext is entries with a cancellation check before the rebuilt map is published. A Find canceled while
+// recording metadata is being gathered must not leave a partial known map for later searches.
+func (c *findCache) entriesContext(ctx context.Context, metas []fileStat, list func() map[string]Entry) map[string]Entry {
 	c.mu.Lock()
 	if c.known != nil && slices.Equal(c.metas, metas) {
 		known := c.known
@@ -313,13 +350,21 @@ func (c *findCache) entries(metas []fileStat, list func() map[string]Entry) map[
 	}
 	c.mu.Unlock()
 	known := list()
+	if ctx.Err() != nil {
+		return known
+	}
 	for _, m := range metas {
 		if settling(m) {
 			return known // a file just written: build again next time
 		}
 	}
+	if ctx.Err() != nil {
+		return known
+	}
 	c.mu.Lock()
-	c.metas, c.known = metas, known
+	if ctx.Err() == nil {
+		c.metas, c.known = metas, known
+	}
 	c.mu.Unlock()
 	return known
 }

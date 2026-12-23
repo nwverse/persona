@@ -2,7 +2,6 @@ package node
 
 import (
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -112,16 +111,7 @@ func TestClaudeExecutableFallsBackToNVMAndActionableError(t *testing.T) {
 }
 
 func TestAgentExecutableKeepsSuccessfulShellLookupWithOpenChildOutput(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("uses Unix shell process groups")
-	}
-	if _, err := exec.LookPath("zsh"); err != nil {
-		t.Skip("no zsh")
-	}
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("ZDOTDIR", home)
-	t.Setenv("SHELL", "/bin/zsh")
+	home := zshHome(t)
 	const name = "persona-test-agent-from-rc"
 	path := writeExecutable(t, filepath.Join(home, "custom agent", name), "#!/bin/sh\n")
 	other := writeExecutable(t, filepath.Join(home, "other agent"), "#!/bin/sh\n")
@@ -137,16 +127,7 @@ func TestAgentExecutableKeepsSuccessfulShellLookupWithOpenChildOutput(t *testing
 }
 
 func TestAgentExecutableRejectsShellStartupPathWithoutLookup(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("uses Unix shell process groups")
-	}
-	if _, err := exec.LookPath("zsh"); err != nil {
-		t.Skip("no zsh")
-	}
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("ZDOTDIR", home)
-	t.Setenv("SHELL", "/bin/zsh")
+	home := zshHome(t)
 	const name = "persona-test-agent-missing-from-rc"
 	other := writeExecutable(t, filepath.Join(home, "other agent"), "#!/bin/sh\n")
 	writeFile(t, filepath.Join(home, ".zshrc"), "printf '%s\\n' "+shellQuote(other)+"\n/bin/sleep 7 &!\nexit 0\n")
@@ -296,6 +277,22 @@ func TestLauncherEnvEffort(t *testing.T) {
 	}
 }
 
+func TestManagedClaudeLaunchKeepsPromptFile(t *testing.T) {
+	path := `C:\Users\First Last\.persona\task-instructions\prompt.txt`
+	if runtime.GOOS == "windows" {
+		if _, err := interactiveShell(); err != nil {
+			t.Skip(err)
+		}
+	}
+	resp := launcherEnvResponse{Args: []string{"--append-system-prompt", "launcher prompt"}, Effort: "high"}
+	caller := []string{"-p", "--append-system-prompt-file", path}
+	got, err := resp.claudeArgs(caller, t.TempDir(), func(msg string) { t.Log(msg) })
+	want := append([]string{"claude", "--append-system-prompt", "launcher prompt", "--effort", "high"}, caller...)
+	if err != nil || len(got) < len(want) || !slices.Equal(got[:len(want)], want) {
+		t.Fatalf("managed launch = %q, %v, want prefix %q", got, err, want)
+	}
+}
+
 func TestLaunchArgsEffort(t *testing.T) {
 	// A start with --effort retains caller's effort and does not append provider's default
 	withEffort := launchArgv("claude", []string{"--effort", "max"}, nil, "medium", "", nil, "")
@@ -342,7 +339,8 @@ func TestLaunchArgsCodexGateway(t *testing.T) {
 	if want := []string{"codex", "-c", `model_provider="persona-launcher"`, "-c", `model_providers.persona-launcher={name="Persona launcher",base_url="http://127.0.0.1:9/v1",wire_api="responses"}`}; !slices.Equal(keyless, want) {
 		t.Fatalf("no key: got %v", keyless)
 	}
-	for _, own := range [][]string{{"-c", "model_provider=mine"}, {"--config=model_provider=\"mine\""}, {"-cmodel_provider=mine"}, {"-p", "work"}, {"-pwork"}, {"--profile=work"}, {"--oss"}} {
+	for _, own := range [][]string{{"-c", "model_provider=mine"}, {"--config=model_provider=\"mine\""}, {"-cmodel_provider=mine"}, {"-c=model_provider=mine"},
+		{"-c", "profile=work"}, {"--config", "profile=work"}, {"--config=profile=work"}, {"-cprofile=work"}, {"-c=profile=work"}, {"-p", "work"}, {"-pwork"}, {"--profile=work"}, {"--oss"}} {
 		if got := launchArgv("codex", own, nil, "", "", env, ""); !slices.Equal(got, append([]string{"codex"}, own...)) {
 			t.Fatalf("own provider %v: got %v", own, got)
 		}
@@ -373,9 +371,8 @@ func TestLaunchArgsCodexGateway(t *testing.T) {
 		t.Fatalf("no gateway with a catalog: got %v", got)
 	}
 	// The prompt after "--" is no option, and an option's value is not one either: the gateway still applies.
-	for _, prompt := range [][]string{{"--", "--oss"}, {"--", "-p"}, {"-m", "-p"}, {"exec", "--", "--profile=work"}} {
-		got := launchArgv("codex", prompt, nil, "", "", env, "")
-		if want := append(append([]string{"codex"}, provider...), prompt...); !slices.Equal(got, want) {
+	for _, prompt := range [][]string{{"--", "--oss"}, {"--", "-p"}, {"-m", "-p"}, {"exec", "--", "--profile=work"}, {"--", "-c", "profile=work"}, {"-c", "other=x"}} {
+		if got, want := launchArgv("codex", prompt, nil, "", "", env, ""), append(append([]string{"codex"}, provider...), prompt...); !slices.Equal(got, want) {
 			t.Fatalf("prompt %v: got %v", prompt, got)
 		}
 	}

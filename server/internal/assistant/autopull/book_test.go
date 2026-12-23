@@ -260,3 +260,168 @@ func TestBookDeletedTodoPreservesOriginalCancelTime(t *testing.T) {
 		t.Fatalf("expected original cancel time %v, got %+v", cancelAt, evs)
 	}
 }
+
+// The first sweep this process recorded stays the first, whatever is swept later; before any sweep there is none.
+func TestBookKeepsTheFirstSweepTime(t *testing.T) {
+	base := time.Date(2026, 12, 4, 14, 0, 0, 0, time.UTC)
+	var b Book
+	if at := b.StatusSnapshot().FirstSweepAt(); !at.IsZero() {
+		t.Fatalf("first sweep before any sweep = %v", at)
+	}
+	b.RecordSweep(base, assistantwire.SelfCheckAutopullNoReadyTodos, nil)
+	b.RecordGlobalSweep(base.Add(30*time.Minute), []string{"lead1"}, assistantwire.SelfCheckAutopullLeaderBusy)
+	snap := b.StatusSnapshot()
+	if !snap.FirstSweepAt().Equal(base) || !snap.LastSweepAt().Equal(base.Add(30*time.Minute)) {
+		t.Fatalf("first sweep %v, last sweep %v, want %v and half an hour later", snap.FirstSweepAt(), snap.LastSweepAt(), base)
+	}
+}
+
+func TestBookReplenishDirSnapshotConcurrentNoRace(t *testing.T) {
+	ctx := t.Context()
+	base := time.Date(2026, 12, 4, 14, 0, 0, 0, time.UTC)
+	var b Book
+	// Seed initial tracked IDs and deleted events so the slices are non-empty before racing.
+	for i := 0; i < 4; i++ {
+		b.RecordReplenishTodoCreated(ctx, nil, nil, "lead1", fmt.Sprintf("todo_%d", i))
+		ts := base.Add(time.Duration(1000-i) * time.Second)
+		b.RecordReplenishTodoDeleted(ctx, nil, nil, NewDeletedTodoEvent(fmt.Sprintf("del_seed_%d", i), ReplenishMarker, "lead1", "", "", false, true, &ts, &ts, time.Time{}, time.Time{}, time.Time{}), base)
+	}
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	go func() {
+		defer wg.Done()
+		<-start
+		for i := 0; i < 200; i++ {
+			// Descending timestamps force slices.SortFunc to mutate existing elements in place.
+			ts := base.Add(time.Duration(500-i) * time.Second)
+			b.RecordReplenishTodoDeleted(ctx, nil, nil, NewDeletedTodoEvent(fmt.Sprintf("del_%d", i), ReplenishMarker, "lead1", "", "", false, true, &ts, &ts, time.Time{}, time.Time{}, time.Time{}), base)
+			b.RecordReplenishTodoCreated(ctx, nil, nil, "lead1", fmt.Sprintf("todo_new_%d", i))
+		}
+	}()
+
+	go func() {
+		defer wg.Done()
+		<-start
+		for i := 0; i < 400; i++ {
+			_ = b.ReplenishDeletedEvents("lead1")
+			_ = b.ReplenishTrackedTodoIDs("lead1")
+		}
+	}()
+
+	close(start)
+	wg.Wait()
+}
+
+func TestBookRecordSweepWithQuotaDefensiveCopyAndReset(t *testing.T) {
+	base := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+	reset := base.Add(time.Hour)
+	var b Book
+
+	in := &assistantwire.SelfCheckAutopullQuotaLimitDetail{
+		Launcher: "relay",
+		Model:    "provider/deprecated-model",
+		ResetAt:  reset,
+	}
+	b.RecordSweepWithQuota(base, assistantwire.SelfCheckAutopullQuotaLimit, map[string]assistantwire.SelfCheckAutopullOutcome{
+		"dir1": assistantwire.SelfCheckAutopullQuotaLimit,
+	}, in)
+	// Mutating caller input must not mutate stored detail.
+	in.Model = "mutated"
+
+	snap := b.StatusSnapshot()
+	got := snap.LastQuotaLimitDetail()
+	if got == nil || got.Launcher != "relay" || got.Model != "provider/deprecated-model" || !got.ResetAt.Equal(reset) {
+		t.Fatalf("unexpected stored quota detail: %+v", got)
+	}
+	// Mutating snapshot copy must not mutate stored detail.
+	got.Launcher = "other"
+	if again := b.StatusSnapshot().LastQuotaLimitDetail(); again == nil || again.Launcher != "relay" {
+		t.Fatalf("snapshot detail leaked internal pointer: %+v", again)
+	}
+
+	// Non-quota sweep clears detail to nil.
+	b.RecordSweepWithQuota(base.Add(time.Minute), assistantwire.SelfCheckAutopullWoken, map[string]assistantwire.SelfCheckAutopullOutcome{
+		"dir1": assistantwire.SelfCheckAutopullWoken,
+	}, in)
+	if cleared := b.StatusSnapshot().LastQuotaLimitDetail(); cleared != nil {
+		t.Fatalf("expected nil quota detail after woken sweep, got %+v", cleared)
+	}
+
+	// Plain RecordSweep also clears detail.
+	b.RecordSweepWithQuota(base.Add(2*time.Minute), assistantwire.SelfCheckAutopullQuotaLimit, nil, in)
+	b.RecordSweep(base.Add(3*time.Minute), assistantwire.SelfCheckAutopullNoReadyTodos, nil)
+	if cleared := b.StatusSnapshot().LastQuotaLimitDetail(); cleared != nil {
+		t.Fatalf("expected nil quota detail after RecordSweep, got %+v", cleared)
+	}
+}
+
+func TestBookMachinelessTurnMarksMatchOnCanonicalReadAndConsume(t *testing.T) {
+	night := time.Date(2026, 12, 4, 23, 30, 0, 0, time.UTC)
+	var b Book
+	b.SetNow(func() time.Time { return night })
+
+	b.MarkQuietTurn("", "lead1", night)
+	b.MarkReplenishTurn("", "lead1", night)
+
+	if !b.QuietTurnActive("server", "lead1") {
+		t.Fatal("QuietTurnActive(server, lead1) missed machineless mark")
+	}
+	if !b.ReplenishTurnActive("server", "lead1") {
+		t.Fatal("ReplenishTurnActive(server, lead1) missed machineless mark")
+	}
+	if !b.ConsumeQuietTurn("server", "lead1") {
+		t.Fatal("ConsumeQuietTurn(server, lead1) dropped machineless mark while returning false")
+	}
+	if b.ConsumeQuietTurn("server", "lead1") || b.QuietTurnActive("", "lead1") {
+		t.Fatal("ConsumeQuietTurn must clear machineless mark after consuming it")
+	}
+
+	// An expired machine-specific mark must not mask a fresher machineless mark.
+	b.MarkQuietTurn("server", "lead2", night.Add(-2*TurnHoldMax))
+	b.MarkQuietTurn("", "lead2", night)
+	if !b.QuietTurnActive("server", "lead2") {
+		t.Fatal("QuietTurnActive(server, lead2) masked fresh machineless mark behind expired machine mark")
+	}
+	if !b.ConsumeQuietTurn("server", "lead2") {
+		t.Fatal("ConsumeQuietTurn(server, lead2) masked fresh machineless mark behind expired machine mark")
+	}
+}
+
+func TestBookRecoveryLoadFlushesMergedPreLoadReplenishState(t *testing.T) {
+	ctx := context.Background()
+	base := time.Date(2026, 12, 4, 14, 0, 0, 0, time.UTC)
+	st := newMemSettingStore()
+	oldWake := base.Add(-2 * time.Hour)
+	if err := st.PutSetting(ctx, ReplenishStateKey, replenishPersisted{
+		Directions: map[string]replenishDirState{
+			"lead1": {LastWakeAt: oldWake, TodoIDs: []string{"t_old_1"}},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var b Book
+	st.setReadErr(ReplenishStateKey, errors.New("simulated db outage"))
+	b.RecordReplenishTodoCreated(ctx, st, nil, "lead1", "t_mem")
+	b.RecordReplenishWake(ctx, st, nil, "lead2", base)
+
+	st.setReadErr(ReplenishStateKey, nil)
+	if !b.EnsureReplenishLoaded(ctx, st, nil) {
+		t.Fatal("EnsureReplenishLoaded must succeed after store recovery")
+	}
+
+	var persisted replenishPersisted
+	found, err := st.Setting(ctx, ReplenishStateKey, &persisted)
+	if err != nil || !found {
+		t.Fatalf("read persisted replenish state after recovery load: found=%v err=%v", found, err)
+	}
+	if got := persisted.Directions["lead1"].TodoIDs; len(got) != 2 || got[0] != "t_old_1" || got[1] != "t_mem" {
+		t.Fatalf("persisted lead1 todo_ids = %v, want [t_old_1 t_mem]", got)
+	}
+	if got := persisted.Directions["lead2"].LastWakeAt; !got.Equal(base) {
+		t.Fatalf("persisted lead2 last_wake_at = %v, want %v", got, base)
+	}
+}

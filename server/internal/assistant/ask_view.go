@@ -2,11 +2,9 @@ package assistant
 
 import (
 	"context"
-	"encoding/json"
-	"maps"
-	"slices"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/assistant/ownercard"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -21,8 +19,8 @@ func (s *Service) ixView(ctx context.Context, ix proto.Interaction) assistantwir
 	v.OpenLabel, v.OpenURL = s.openLink(ctx, ix.MachineID, ix.SessionID)
 	v.OpenInline = boardLinkOK(v.OpenURL)
 	v.Tool = ixToolName(ix)
-	if v.Terminal = terminalQuestion(ix); v.Terminal {
-		v.TerminalText = terminalQuestionText(ix)
+	if v.Terminal = ownercard.TerminalQuestion(ix); v.Terminal {
+		v.TerminalText = ownercard.TerminalQuestionText(ix)
 	}
 	v.ExactProposal = ownerActionProposal(ix)
 	return v
@@ -33,6 +31,9 @@ func (s *Service) ixView(ctx context.Context, ix proto.Interaction) assistantwir
 func (s *Service) ixRoute(ctx context.Context, ix proto.Interaction) assistantwire.AskRoute {
 	var out assistantwire.AskRoute
 	for _, r := range s.channelRuns(channel.Feishu) {
+		if r.ReceiptPending {
+			continue
+		}
 		if r.MachineID == ix.MachineID && r.SessionID == ix.SessionID {
 			out.Driven = true
 			break
@@ -79,7 +80,7 @@ func (s *Service) ixState(id string) (ended, pending bool) {
 func (s *Service) interactionRuns(ix proto.Interaction) (private, topic *channel.Run) {
 	read := false
 	for _, r := range s.channelRuns(channel.Feishu) {
-		if r.MachineID != ix.MachineID || r.SessionID != ix.SessionID {
+		if r.ReceiptPending || r.MachineID != ix.MachineID || r.SessionID != ix.SessionID {
 			continue
 		}
 		if s.runExt(&r, assistantwire.FeishuReadChatKey) != "" {
@@ -98,17 +99,6 @@ func (s *Service) interactionRuns(ix proto.Interaction) (private, topic *channel
 		topic = nil
 	}
 	return private, topic
-}
-
-// dotJoin joins the parts that are not empty with " · ".
-func dotJoin(parts ...string) string {
-	var out []string
-	for _, p := range parts {
-		if p != "" {
-			out = append(out, p)
-		}
-	}
-	return strings.Join(out, " · ")
 }
 
 // ixTask is the task ix's agent works on as the cards name it: its direction and title; "" when it works on none. same:
@@ -132,33 +122,6 @@ func (s *Service) ixTask(ctx context.Context, ix proto.Interaction) (label strin
 		return direction, true
 	}
 	return direction + task, false
-}
-
-// jsonStrings are the string values in raw (a tool's input, its secrets already redacted), not its keys or braces.
-func jsonStrings(raw string) []string {
-	var v any
-	if json.Unmarshal([]byte(raw), &v) != nil {
-		return nil
-	}
-	var out []string
-	var walk func(any)
-	walk = func(v any) {
-		switch v := v.(type) {
-		case string:
-			out = append(out, v)
-		case []any:
-			for _, e := range v {
-				walk(e)
-			}
-		case map[string]any:
-			keys := slices.Sorted(maps.Keys(v))
-			for _, k := range keys {
-				walk(v[k])
-			}
-		}
-	}
-	walk(v)
-	return out
 }
 
 // pendingQuestion is one line saying what a pending interaction waits for; "" when it says nothing.

@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	extauth "github.com/nwverse/persona/server/extensions/lark/larkauth"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kbwire"
@@ -309,14 +310,14 @@ func (s *Service) accessToken(ctx context.Context, key, refused string) (string,
 	if err != nil {
 		return "", err
 	}
-	tok, err := ua.Refresh(ctx, app, refresh)
+	tok, err := extauth.RefreshToken(ctx, func(rctx context.Context) (larksyncwire.Token, error) { return ua.Refresh(rctx, app, refresh) })
 	if err != nil {
 		if errorKindOf(err) == larksyncwire.ErrKindInvalidGrant {
-			s.host.Logf("lark sync: %s: the refresh token was refused: authorize again", key)
-			_, _ = s.change(ctx, func(st *syncState) error {
+			detail := errorDetail(err)
+			s.host.Logf("lark sync: %s: the refresh token was refused (%s): authorize again", key, detail)
+			_, _ = s.change(context.WithoutCancel(ctx), func(st *syncState) error {
 				if b := st.binding(key); b != nil {
-					b.Health, b.LastError = larksyncwire.HealthNeedsReauth, errorDetail(err)
-					b.FullSync = b.FullSync.Observe(now, 0, connectorwire.SyncReadLoginRefused)
+					b.Health, b.LastError, b.AuthFailedAt = larksyncwire.HealthNeedsReauth, detail, now
 				}
 				return nil
 			})
@@ -329,6 +330,7 @@ func (s *Service) accessToken(ctx context.Context, key, refused string) (string,
 	if err := s.saveToken(ctx, key, tok); err != nil {
 		if !errors.Is(err, errNoBinding) {
 			rt.unsaved = &tok
+			s.host.Logf("lark sync: %s: persist rotated token failed after retries (kept in memory): %v", key, err)
 		}
 		return "", err
 	}
@@ -337,30 +339,27 @@ func (s *Service) accessToken(ctx context.Context, key, refused string) (string,
 
 // saveToken keeps a refreshed pair on key's binding, sealed (rt.refreshMu held).
 func (s *Service) saveToken(ctx context.Context, key string, tok larksyncwire.Token) error {
-	access, err := s.seal(tok.AccessToken)
+	access, refresh, err := extauth.SealTokenPair(tok.AccessToken, tok.RefreshToken, s.seal)
 	if err != nil {
 		return err
 	}
-	refresh, err := s.seal(tok.RefreshToken)
-	if err != nil {
-		return err
-	}
-	_, err = s.change(ctx, func(st *syncState) error {
-		b := st.binding(key)
-		if b == nil {
-			return errNoBinding
-		}
-		b.AccessTokenEnc, b.RefreshTokenEnc, b.TokenExpiresAt = access, refresh, tok.ExpiresAt
-		if !tok.RefreshExpiresAt.IsZero() {
-			b.RefreshExpiresAt = tok.RefreshExpiresAt
-		}
-		if len(tok.Scopes) > 0 {
-			b.GrantedScopes = slices.Clone(tok.Scopes)
-			st.clearDegradedIfVerified(b.BotID)
-		}
-		return nil
-	})
-	return err
+	return extauth.PersistToken(ctx, func(attemptCtx context.Context) (syncState, error) {
+		return s.change(attemptCtx, func(st *syncState) error {
+			b := st.binding(key)
+			if b == nil {
+				return errNoBinding
+			}
+			b.AccessTokenEnc, b.RefreshTokenEnc, b.TokenExpiresAt = access, refresh, tok.ExpiresAt
+			if !tok.RefreshExpiresAt.IsZero() {
+				b.RefreshExpiresAt = tok.RefreshExpiresAt
+			}
+			if len(tok.Scopes) > 0 {
+				b.GrantedScopes = slices.Clone(tok.Scopes)
+				st.clearDegradedIfVerified(b.BotID)
+			}
+			return nil
+		})
+	}, errNoBinding)
 }
 
 // errorDetail is err as a binding's last error: the platform's words, never a token.
@@ -370,7 +369,7 @@ func errorDetail(err error) string {
 	}
 	var e *larksyncwire.Error
 	if errors.As(err, &e) && e != nil {
-		return strings.TrimSpace(e.Kind + ": " + e.Msg)
+		return extauth.FormatErrorDetail(e.Kind, e.Code, e.Msg)
 	}
 	return cutUTF8(err.Error(), 300)
 }
@@ -555,6 +554,7 @@ func (s *Service) runHeld(ctx context.Context, key, mode string, rt *bindingRunt
 		}
 		if commitErr == nil {
 			s.logUnreadable(key, res)
+			s.logSkippedChats(key, res.Errors)
 			s.logSearchOutcome(key, moved, res.Errors)
 			committedLinksBackfillVer = linksBackfillVer
 			if rt.isRevoked(runGen) {
@@ -1266,6 +1266,16 @@ func (s *Service) logUnreadable(key string, res larksyncwire.Result) {
 	}
 }
 
+// logSkippedChats writes to the hub's log each chat the run passed over because the platform never hands out its
+// messages: the binding's status lists them, the log says when.
+func (s *Service) logSkippedChats(key string, errs []larksyncwire.ResourceError) {
+	for _, e := range errs {
+		if e.Kind == larksyncwire.ErrKindUnreadable {
+			s.host.Logf("lark sync: %s: %s skipped (%s): %s", key, e.Resource, e.Kind, e.Detail)
+		}
+	}
+}
+
 // logSearchOutcome makes zero-hit and failed docs_search / minutes_search passes visible in the hub's log alongside
 // their cursor telemetry and ResourceError health updates.
 func (s *Service) logSearchOutcome(key string, moved map[string]string, errs []larksyncwire.ResourceError) {
@@ -1274,16 +1284,12 @@ func (s *Service) logSearchOutcome(key string, moved map[string]string, errs []l
 			s.host.Logf("lark sync: %s: %s failed (%s): %s", key, e.Resource, e.Kind, e.Detail)
 		}
 	}
-	if raw := strings.TrimSpace(moved[larksyncwire.ResDocSearch]); raw != "" {
-		var prog docSearchProgress
-		if err := json.Unmarshal([]byte(raw), &prog); err == nil && prog.Done && prog.LastHits == 0 {
-			s.host.Logf("lark sync: %s: %s completed with 0 hits (windows=%d, zero_runs=%d)", key, larksyncwire.ResDocSearch, prog.WindowsChecked, prog.ZeroRuns)
-		}
-	}
-	if raw := strings.TrimSpace(moved[larksyncwire.ResMinuteSearch]); raw != "" {
-		var prog minuteSearchProgress
-		if err := json.Unmarshal([]byte(raw), &prog); err == nil && prog.Done && prog.LastHits == 0 {
-			s.host.Logf("lark sync: %s: %s completed with 0 hits (windows=%d, zero_runs=%d)", key, larksyncwire.ResMinuteSearch, prog.WindowsChecked, prog.ZeroRuns)
+	for _, res := range []string{larksyncwire.ResDocSearch, larksyncwire.ResMinuteSearch} {
+		if raw := strings.TrimSpace(moved[res]); raw != "" {
+			var prog docSearchProgress
+			if err := json.Unmarshal([]byte(raw), &prog); err == nil && prog.Done && prog.LastHits == 0 {
+				s.host.Logf("lark sync: %s: %s completed with 0 hits (windows=%d, zero_runs=%d)", key, res, prog.WindowsChecked, prog.ZeroRuns)
+			}
 		}
 	}
 }
@@ -1516,6 +1522,7 @@ func (s *Service) finishRun(ctx context.Context, key, mode string, res larksyncw
 			}
 		}
 		errs, skipped := splitScopeGaps(st.effectiveTier(*b), b.GrantedScopes, res.Errors)
+		errs, unreadable := splitUnreadable(errs)
 		health, detail := larksyncwire.HealthOK, ""
 		failed := false
 		switch {
@@ -1533,23 +1540,19 @@ func (s *Service) finishRun(ctx context.Context, key, mode string, res larksyncw
 			}
 			health = healthOf(worst)
 		}
-		if health == larksyncwire.HealthNeedsReauth || b.Health == larksyncwire.HealthNeedsReauth && runErr != nil {
-			health = larksyncwire.HealthNeedsReauth
+		if b.Health == larksyncwire.HealthNeedsReauth && runErr != nil && health != larksyncwire.HealthNeedsReauth {
+			health, detail = larksyncwire.HealthNeedsReauth, extauth.PreserveReauthError(b.LastError, detail, runErr)
 		}
-		if code := syncHealthCode(health); code != "" || !res.Partial {
-			if imOnly {
-				b.IncrementalSync = b.IncrementalSync.Observe(now, imEvery, code)
-			} else {
-				first := !b.FullSync.ActiveFailure()
-				b.FullSync = b.FullSync.Observe(now, 0, code)
-				if code != "" && code != connectorwire.SyncReadLoginRefused && first && b.NextRunAt.After(now) {
-					b.FullSync.FailureSince = b.NextRunAt // a manual failure cannot make the daily slot overdue early
-				}
-				if code == "" && st.effectiveTier(*b) == larksyncwire.TierFull && b.IncrementalSync.State != "" {
-					b.IncrementalSync = b.IncrementalSync.Observe(now, imEvery, "")
-				}
+		o := runOutcome{at: now, code: syncHealthCode(health), partial: res.Partial}
+		if failed {
+			o.failed = []string{stepRun}
+		} else {
+			o.completed = append([]string{stepRun}, res.Completed...)
+			for _, e := range errs {
+				o.failed = append(o.failed, e.Resource)
 			}
 		}
+		b.observe(imOnly, st.effectiveTier(*b) == larksyncwire.TierFull, o)
 		if imOnly && health == larksyncwire.HealthOK && b.Health == larksyncwire.HealthScopeMissing {
 			// Keep a full run's missing-scope status (e.g. Drive/Wiki) until the next full run clears it.
 		} else {
@@ -1557,6 +1560,7 @@ func (s *Service) finishRun(ctx context.Context, key, mode string, res larksyncw
 		}
 		if runErr == nil && commitErr == nil {
 			b.SkippedScopes = skipped
+			b.UnreadableChats = mergeUnreadableChats(b.UnreadableChats, unreadable, res.Cursors)
 			if !imOnly {
 				b.LastMessages, b.LastDocs = len(res.Messages), len(res.Docs)
 			} else if len(res.Messages) > 0 || len(res.Docs) > 0 {
@@ -1596,6 +1600,9 @@ func (s *Service) finishRun(ctx context.Context, key, mode string, res larksyncw
 			} else {
 				b.NextRunAt = now.Add(partialNext)
 				b.NextIMRunAt = b.NextRunAt
+				if progress && health == larksyncwire.HealthOK {
+					b.NextIMRunAt = now.Add(imEvery) // a backlog can take many full runs: new messages do not wait for it
+				}
 			}
 		default:
 			b.Failures = 0
@@ -1640,6 +1647,59 @@ func splitScopeGaps(tier string, granted []string, all []larksyncwire.ResourceEr
 		}
 	}
 	return errs, skipped
+}
+
+// unreadableChatsMost caps a binding's UnreadableChats.
+const unreadableChatsMost = 50
+
+// unreadableChat is a chat the sync passes over because the platform never hands out its messages.
+type unreadableChat struct {
+	ChatID string `json:"chat_id"`
+	Name   string `json:"name,omitempty"`
+}
+
+// splitUnreadable separates a run's unreadable resources (ErrKindUnreadable: content the platform never hands out,
+// such as a group chat in restricted mode) from its errors: they are skipped, not failed, so they never reach the
+// binding's health.
+func splitUnreadable(all []larksyncwire.ResourceError) (errs, unreadable []larksyncwire.ResourceError) {
+	for _, e := range all {
+		if e.Kind == larksyncwire.ErrKindUnreadable {
+			unreadable = append(unreadable, e)
+			continue
+		}
+		errs = append(errs, e)
+	}
+	return errs, unreadable
+}
+
+// mergeUnreadableChats is a binding's UnreadableChats after a run: the chats it found unreadable join (or refresh their
+// name), and a chat the run read (its cursor moved) leaves. Chats a run did not reach (budget, IM rotation) stay. The
+// list keeps the latest unreadableChatsMost.
+func mergeUnreadableChats(prev []unreadableChat, found []larksyncwire.ResourceError, cursors map[string]string) []unreadableChat {
+	var out []unreadableChat
+	for _, c := range prev {
+		if _, read := cursors[chatResourceStem+c.ChatID]; !read {
+			out = append(out, c)
+		}
+	}
+	for _, e := range found {
+		id, ok := strings.CutPrefix(e.Resource, chatResourceStem)
+		if !ok || id == "" {
+			continue
+		}
+		c := unreadableChat{ChatID: id, Name: e.Name}
+		if i := slices.IndexFunc(out, func(o unreadableChat) bool { return o.ChatID == id }); i >= 0 {
+			if c.Name == "" {
+				c.Name = out[i].Name
+			}
+			out = slices.Delete(out, i, i+1)
+		}
+		out = append(out, c)
+	}
+	if len(out) > unreadableChatsMost {
+		out = out[len(out)-unreadableChatsMost:]
+	}
+	return out
 }
 
 // healthOf is the health an error kind leaves a binding in.
@@ -1841,7 +1901,8 @@ func (s *Service) remind(ctx context.Context) {
 					fresh = true
 				}
 			}
-			if fresh {
+			// A binding whose daily sync is off (one a meeting's authorization made, say) is not the sync's to remind of.
+			if fresh && b.Enabled {
 				label := b.Label
 				if a := st.account(b.AccountID); label == "" && a != nil {
 					label = textfmt.FirstNonEmpty(a.Label, a.Name)

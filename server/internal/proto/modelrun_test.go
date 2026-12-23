@@ -1,6 +1,64 @@
 package proto
 
-import "testing"
+import (
+	"slices"
+	"testing"
+)
+
+// TestModelRunEffortVocabularyIsClosedTyped pins the review fix: the exported
+// model-run vocabulary carries the closed DriverEffortLevel set rather than a
+// bare []string, so the compiler rejects arbitrary effort ids in a vocabulary.
+func TestModelRunEffortVocabularyIsClosedTyped(t *testing.T) {
+	// Compile-time type assertion: Levels is exactly []DriverEffortLevel.
+	var _ []DriverEffortLevel = ModelRunEffortVocabulary("codex").Levels
+
+	codexLevels := []DriverEffortLevel{
+		DriverEffortMinimal, DriverEffortLow, DriverEffortMedium,
+		DriverEffortHigh, DriverEffortXHigh, DriverEffortMax, DriverEffortUltra,
+	}
+	claudeLevels := []DriverEffortLevel{
+		DriverEffortLow, DriverEffortMedium, DriverEffortHigh, DriverEffortXHigh, DriverEffortMax,
+	}
+	cases := map[string]struct {
+		levels    []DriverEffortLevel
+		allowAuto bool
+	}{
+		"codex":  {codexLevels, true},
+		"traex":  {codexLevels, false},
+		"cursor": {codexLevels, false},
+		"agy":    {claudeLevels, false},
+		"claude": {claudeLevels, true}, // unknown/empty resolves to the Claude default
+		"":       {claudeLevels, true},
+	}
+	for agent, want := range cases {
+		got := ModelRunEffortVocabulary(agent)
+		if !slices.Equal(got.Levels, want.levels) {
+			t.Errorf("%q Levels = %v, want %v", agent, got.Levels, want.levels)
+		}
+		if got.AllowAuto != want.allowAuto {
+			t.Errorf("%q AllowAuto = %v, want %v", agent, got.AllowAuto, want.allowAuto)
+		}
+		for _, level := range got.Levels {
+			if ParseDriverEffortLevel(string(level)) != level {
+				t.Errorf("%q carries non-canonical effort %q", agent, level)
+			}
+		}
+	}
+
+	// The typed table keeps the compatibility predicate's behavior.
+	if !ValidModelRunEffort("codex", "ultra") || !ValidModelRunEffort("codex", "auto") {
+		t.Error("codex should accept ultra and auto")
+	}
+	if ValidModelRunEffort("agy", "auto") {
+		t.Error("agy must not accept auto")
+	}
+	if !ValidModelRunEffort("claude", "high") || !ValidModelRunEffort("claude", "auto") {
+		t.Error("claude default should accept high and auto")
+	}
+	if ValidModelRunEffort("codex", "not-a-level") {
+		t.Error("unknown effort must be rejected")
+	}
+}
 
 // A run's whole answer that is the CLI's error output is no answer (#18444, #22224): the kind says what went wrong and
 // the words are the service's. Text that only mentions such a line after other content, or holds one inside JSON, is
@@ -26,17 +84,27 @@ func TestCLIErrorKind(t *testing.T) {
 		{"⚠ UNAUTHENTICATED: Session expired.\nPlease sign in again.", CLIErrorSignedOut, "Session expired.\nPlease sign in again."},
 		{"⚠ INTERNAL: Service temporarily unavailable.\nPlease retry.", CLIErrorOther, "Service temporarily unavailable.\nPlease retry."},
 		{"⚠ Error: upstream connection reset", CLIErrorOther, "upstream connection reset"},
+		{"⚠️ Error: upstream connection reset", CLIErrorOther, "upstream connection reset"},
 		{"⚠ API error: quota exceeded for this model", CLIErrorQuota, "quota exceeded for this model"},
+		{"⚠️ API error: quota exceeded for this model", CLIErrorQuota, "quota exceeded for this model"},
 		{"⚠ API error: unauthenticated (401)", CLIErrorSignedOut, "unauthenticated (401)"},
+		{"⚠️ API error: unauthenticated (401)", CLIErrorSignedOut, "unauthenticated (401)"},
+		{"⚠ Verification Required", CLIErrorSignedOut, "Verification Required"},
+		{"⚠️ Verification Required.", CLIErrorSignedOut, "Verification Required."},
+		{"Verification Required", CLIErrorSignedOut, "Verification Required"},
+		{"Verification Required: Please sign in again.", CLIErrorSignedOut, "Verification Required: Please sign in again."},
 		// Known agy stream-interrupted and execution-terminated sentinel strings.
 		{"API error: The stream was interrupted", CLIErrorOther, "API error: The stream was interrupted"},
 		{"API error: The stream was interrupted. Please continue.", CLIErrorOther, "API error: The stream was interrupted. Please continue."},
 		{"⚠ API error: The stream was interrupted.\nPlease continue from where you left off.", CLIErrorOther, "API error: The stream was interrupted.\nPlease continue from where you left off."},
+		{"⚠️ API error: The stream was interrupted.\nPlease continue from where you left off.", CLIErrorOther, "API error: The stream was interrupted.\nPlease continue from where you left off."},
 		{"The stream was interrupted. Please continue.", CLIErrorOther, "The stream was interrupted. Please continue."},
 		{"Agent execution terminated due to error", CLIErrorOther, "Agent execution terminated due to error"},
 		{"Agent execution terminated due to error.", CLIErrorOther, "Agent execution terminated due to error."},
 		{"⚠ Agent execution terminated due to error: backend closed", CLIErrorOther, "Agent execution terminated due to error: backend closed"},
+		{"⚠️ Agent execution terminated due to error: backend closed", CLIErrorOther, "Agent execution terminated due to error: backend closed"},
 		// Normal answers and prose that must not match.
+		{"⚠️ Careful: this deletes files.", "", ""},
 		{"", "", ""},
 		{"OK", "", ""},
 		{"Here is the answer about quota planning.", "", ""},
@@ -51,6 +119,9 @@ func TestCLIErrorKind(t *testing.T) {
 		{"⚠ failed (code 400): x", "", ""},
 		{"The stream was interrupted while reading disk, so I retried.", "", ""},
 		{"The log says Agent execution terminated due to error yesterday.", "", ""},
+		{"Verification required before merging PR.", "", ""},
+		{"The CLI returned ⚠ Verification Required.", "", ""},
+		{"⚠ Verification Required.\nHere is how I handled it.", "", ""},
 	} {
 		if kind, words := CLIErrorKind(c.text); kind != c.kind || words != c.words {
 			t.Errorf("%q: %q %q, want %q %q", c.text, kind, words, c.kind, c.words)

@@ -2,6 +2,7 @@ package devicewire
 
 import (
 	"context"
+	"encoding/json"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/buswire"
@@ -190,6 +191,7 @@ var ShareRoutes = []string{
 	"GET /api/v1/agent-shares/{share_id}",
 	"GET /api/v1/agent-shares/{share_id}/messages",
 	"PATCH /api/v1/agent-shares/{share_id}",
+	"POST /api/v1/agent-shares/{share_id}/link",
 	"DELETE /api/v1/agent-shares/{share_id}",
 	"GET /api/v1/assistant-shares/conversations/{mid}/{sid}/share-catalog",
 	"POST /api/v1/assistant-shares/conversations/{mid}/{sid}/share-preview",
@@ -199,6 +201,7 @@ var ShareRoutes = []string{
 	"GET /api/v1/assistant-shares/{share_id}",
 	"GET /api/v1/assistant-shares/{share_id}/messages",
 	"PATCH /api/v1/assistant-shares/{share_id}",
+	"POST /api/v1/assistant-shares/{share_id}/link",
 	"DELETE /api/v1/assistant-shares/{share_id}",
 }
 
@@ -338,6 +341,32 @@ type ShareResult struct {
 	Text string `json:"text"`
 }
 
+// MarshalJSON keeps the public share wire contract stable: a tool execution
+// always carries a "results" array, including when the call has no result yet
+// (a session shared while the tool was still running, an interrupted turn, or a
+// result that never arrived). Older strict viewers rejected a tool without a
+// results array and replaced the whole page with their error state; current
+// viewers also tolerate the omitted field. Encoding the array explicitly keeps
+// every producer on one shape, and an empty list means "no result yet". Text
+// and agent steps keep the struct's omitempty shape.
+func (e ShareExecution) MarshalJSON() ([]byte, error) {
+	type shareExecutionAlias ShareExecution
+	if e.Kind == ShareExecutionKindTool {
+		results := e.Results
+		if results == nil {
+			results = []ShareResult{}
+		}
+		return json.Marshal(struct {
+			shareExecutionAlias
+			Results []ShareResult `json:"results"`
+		}{
+			shareExecutionAlias: shareExecutionAlias(e),
+			Results:             results,
+		})
+	}
+	return json.Marshal(shareExecutionAlias(e))
+}
+
 // PublicShareMessageID identifies one message inside a share. Snapshots and
 // ingestion mint it at random; publishing re-hashes it per share namespace, so
 // the same message never keeps one ID across shares. The zero value marks a
@@ -398,12 +427,13 @@ type ShareProjectionMessage struct {
 	Message   PublicShareMessage `json:"message"`
 }
 type ShareProjection struct {
-	Complete  bool                     `json:"complete"`
-	Reason    string                   `json:"reason,omitempty"`
-	Frontier  ShareFrontier            `json:"frontier"`
-	Messages  []ShareProjectionMessage `json:"messages"`
-	Omitted   int                      `json:"omitted_messages"`
-	Omissions []string                 `json:"omissions"`
+	Complete       bool                     `json:"complete"`
+	Reason         string                   `json:"reason,omitempty"`
+	Frontier       ShareFrontier            `json:"frontier"`
+	Messages       []ShareProjectionMessage `json:"messages"`
+	Omitted        int                      `json:"omitted_messages"`
+	Omissions      []string                 `json:"omissions"`
+	OmissionCounts map[string]int           `json:"omission_counts,omitempty"`
 }
 
 type modeActorKey struct{}

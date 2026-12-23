@@ -1,4 +1,4 @@
-//go:build windows
+//go:build windows && (!node_shard || node_runtime)
 
 package node
 
@@ -15,6 +15,8 @@ import (
 
 	"github.com/tailscale/go-winio"
 	"golang.org/x/sys/windows"
+
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 )
 
 // Node.js on Windows cannot reach the Unix socket, so the host also listens on a named pipe, tells the runtimes it
@@ -69,17 +71,17 @@ func TestRuntimePipeOnlyThisAccount(t *testing.T) {
 // handover directory and closes its listener cleanly, and the replacement RuntimeHost reclaims the
 // exact same pipe name so surviving companion runtimes can reconnect.
 func TestRuntimePipeHandoverCleanRebuild(t *testing.T) {
-	root := t.TempDir()
+	root := shortTempDir(t) // its runtime socket, <root>\run\sock\runtime.sock, stays under 108 bytes (#32723)
 	sockDir := PrivateSocketDir(root)
-	if err := EnsurePrivateDir(sockDir); err != nil {
+	if err := nodekit.EnsurePrivateDir(sockDir); err != nil {
 		t.Fatal(err)
 	}
 	handoverDir := WindowsHandoverDir(root)
 
 	ctx1, cancel1 := context.WithCancel(context.Background())
-	rh1 := NewRuntimeHost("v1", filepath.Join(sockDir, "runtime.sock"))
+	rh1 := testRuntimeHost(t, "v1", filepath.Join(sockDir, "runtime.sock"))
 	rh1.logger = log.New(io.Discard, "", 0)
-	if err := rh1.Listen(ctx1); err != nil {
+	if err := listenTestRuntime(ctx1, rh1); err != nil {
 		cancel1()
 		t.Fatal(err)
 	}
@@ -106,10 +108,10 @@ func TestRuntimePipeHandoverCleanRebuild(t *testing.T) {
 	}
 
 	ctx2, cancel2 := context.WithCancel(context.Background())
-	rh2 := NewRuntimeHost("v2", filepath.Join(sockDir, "runtime.sock"))
+	rh2 := testRuntimeHost(t, "v2", filepath.Join(sockDir, "runtime.sock"))
 	rh2.logger = log.New(io.Discard, "", 0)
 	rh2.SetHandoverPipe(reclaimed)
-	if err := rh2.Listen(ctx2); err != nil {
+	if err := listenTestRuntime(ctx2, rh2); err != nil {
 		cancel2()
 		t.Fatal(err)
 	}
@@ -148,7 +150,7 @@ func TestRuntimePipeHandoverRejectsInvalidPipeNames(t *testing.T) {
 	if err := SaveRuntimePipeHandover(dir, `\\.\pipe\evil`); err == nil {
 		t.Fatal("SaveRuntimePipeHandover accepted an invalid pipe name")
 	}
-	if err := EnsurePrivateDir(dir); err != nil {
+	if err := nodekit.EnsurePrivateDir(dir); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, runtimePipeHandoverFile), []byte(`{"pipe":"\\\\.\\pipe\\evil"}`), 0o600); err != nil {

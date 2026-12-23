@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/nwverse/persona/server/internal/db/settingmap"
 )
 
 const (
@@ -141,7 +142,11 @@ func (d *DB) ListTodoFreshnessSignals(ctx context.Context, todoID string, limit 
 	if limit <= 0 || limit > 50 {
 		limit = 20
 	}
-	rows, err := d.pool.Query(ctx, `SELECT todo_id, source_kind, source_ref, fingerprint, summary,
+	return listTodoFreshnessSignals(ctx, d.pool, todoID, limit)
+}
+
+func listTodoFreshnessSignals(ctx context.Context, q rowQuerier, todoID string, limit int) ([]TodoFreshnessSignal, error) {
+	rows, err := q.Query(ctx, `SELECT todo_id, source_kind, source_ref, fingerprint, summary,
 		observed_at, material_changed_at, payload FROM todo_freshness_signals WHERE todo_id = $1
 		ORDER BY material_changed_at DESC, observed_at DESC, source_kind, source_ref LIMIT $2`, todoID, limit)
 	if err != nil {
@@ -163,7 +168,7 @@ func (d *DB) ListTodoFreshnessSignals(ctx context.Context, todoID string, limit 
 // TodoStageSnapshot reads only the cached PR projection for one to-do; it never contacts a code host.
 func (d *DB) TodoStageSnapshot(ctx context.Context, todoID string) (json.RawMessage, error) {
 	var raw json.RawMessage
-	err := d.pool.QueryRow(ctx, `SELECT COALESCE(value->$2::text, '{}'::jsonb) FROM `+d.settingsTable()+
+	err := d.pool.QueryRow(ctx, `SELECT COALESCE(`+settingmap.Entry("$2::text")+`, '{}'::jsonb) FROM `+d.settingsTable()+
 		` WHERE key = $1`, TodoStagesKey, todoID).Scan(&raw)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return json.RawMessage(`{}`), nil

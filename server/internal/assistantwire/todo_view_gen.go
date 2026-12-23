@@ -333,12 +333,40 @@ const (
 // OwnerAskLockscreens are the values of OwnerAskLockscreen, in order.
 var OwnerAskLockscreens = []string{"answer", "open_only"}
 
+// TodoExecutionPermission: the manager's permission offer for a writable continuation of this specific read-only
+// assignment. An empty allowed_modes blocks execution. Only the owner's explicit selection can authorize a new mode.
+type TodoExecutionPermission struct {
+	Revision     string   `json:"revision,omitempty"`
+	RoleHandle   string   `json:"role_handle,omitempty"`
+	Machine      string   `json:"machine,omitempty"`
+	Agent        string   `json:"agent,omitempty"`
+	Launcher     string   `json:"launcher,omitempty"`
+	Host         string   `json:"host,omitempty"`
+	Mode         string   `json:"mode"`
+	Source       string   `json:"source"`
+	AllowedModes []string `json:"allowed_modes"`
+	Reason       string   `json:"reason,omitempty"`
+	Workspace    string   `json:"workspace,omitempty"`
+	RoleLabel    string   `json:"role_label,omitempty"`
+}
+
 // OwnerAskOption: one option of a decision, as its card lists it.
 type OwnerAskOption struct {
 	// The option in its card's words; an answer names it.
 	Label string `json:"label"`
 	// What choosing it leads to, in one line; absent when the ask did not say.
-	LeadsTo string `json:"leads_to,omitempty"`
+	LeadsTo             string                   `json:"leads_to,omitempty"`
+	ExecutionPermission *TodoExecutionPermission `json:"execution_permission,omitempty"`
+}
+
+// OwnerAskLink: one validated external http(s) link attached to an owner ask.
+type OwnerAskLink struct {
+	// Human-readable label for the link.
+	Label string `json:"label"`
+	// Validated http(s) URL.
+	URL string `json:"url"`
+	// Optional link kind (preview, recording, report, dashboard, diff).
+	Kind string `json:"kind,omitempty"`
 }
 
 // OwnerAsk: one ask that holds the to-do in Needs you or Can wait: the to-do's own (home todo) or one of its runs'
@@ -361,8 +389,18 @@ type OwnerAsk struct {
 	Run *TodoRunRef `json:"run,omitempty"`
 	// The label of the option the hub recommends; absent when none is.
 	Recommend string `json:"recommend,omitempty"`
+	// blocked: the owner answered this round and the answer is recorded, but the Agent's computer refused it before
+	// anything was typed (a dialog in its terminal). The round stays open until it is answered again, which resends the
+	// recorded answer (#25490). Absent otherwise.
+	Delivery string `json:"delivery,omitempty"`
+	// With delivery blocked: the answer recorded for this round (an option's label, or the owner's words).
+	Chosen string `json:"chosen,omitempty"`
 	// A decision's options, the recommended one first; absent when the ask has none.
 	Options []OwnerAskOption `json:"options,omitempty"`
+	// Validated external http(s) link for this ask, excluding self to-do links; absent when none.
+	Link string `json:"link,omitempty"`
+	// Validated external http(s) links for this ask; absent when none.
+	Links []OwnerAskLink `json:"links,omitempty"`
 	// It can wait for the briefing: listed under Can wait, not counted. Written only when true.
 	CanWait bool `json:"can_wait,omitempty"`
 	// When Persona takes the recommendation unless the owner answers first; absent when it never does.
@@ -741,6 +779,8 @@ type TodoDecidePush struct {
 	// aps.mutable-content so the app's notification service extension can offer them. The hub drops both rather than cut
 	// the alert under 500 characters when the push would not fit otherwise, never the category, lockscreen or ask.
 	Options []string `json:"options,omitempty"`
+	// Validated external http(s) link for the decision, excluding self to-do links; absent when none or redacted.
+	Link string `json:"link,omitempty"`
 }
 
 // TodoAskOutcome: what came of an answer to one of a to-do's asks (TodoAskAnswered): answered, the answer was taken
@@ -778,16 +818,51 @@ var TodoAskAnswerOutcomes = []string{"later", "decline", "undo"}
 type TodoAskAnswer struct {
 	// The label of one of a decision's options, as its ask lists it; the recommended one takes the recommendation.
 	Option string `json:"option,omitempty"`
+	// With an option offering execution permission, the mode the owner chose for this continuation.
+	ExecutionMode string `json:"execution_mode,omitempty"`
+	// The displayed execution permission revision, to reject a stale offer before recording any decision.
+	ExecutionRevision string `json:"execution_revision,omitempty"`
 	// A fixed answer to a decision that says the owner cannot answer it as asked: nothing is taken, and the to-do's
 	// supervisor is told.
 	Response string `json:"response,omitempty"`
 	// The owner's own words answering a decision, at most 4000 characters (400 beyond): sent to the to-do's Agent as
 	// they are, and kept with its decisions.
-	Text    string `json:"text,omitempty"`
-	Outcome string `json:"outcome,omitempty"`
+	Text string `json:"text,omitempty"`
+	// With a text answer and collaboration roles enabled, the runtime explicitly requested for a new worker if the
+	// existing session cannot continue. Does not switch a live or resumed session.
+	SuccessorRuntime string `json:"successor_runtime,omitempty"`
+	Outcome          string `json:"outcome,omitempty"`
 	// With outcome undo: the receipt the decline answered.
 	Receipt string `json:"receipt,omitempty"`
 }
+
+// TodoStillRunning: what the task's Agent still runs when the owner closed the task from an app (#25811): the owner's
+// press closes it at once, and the reply says this so the app can say it, with a way to that Agent's background tasks
+// and an Undo. Absent when nothing runs, and from a hub before it (which asked through a permission card instead).
+type TodoStillRunning struct {
+	// The Agent's computer.
+	MachineID wireids.MachineID `json:"machine_id"`
+	// The Agent's session.
+	SessionID wireids.SessionID `json:"session_id"`
+	// The Agent's title, as its rows say it.
+	Agent string `json:"agent"`
+	// What it still runs, in this order: a /loop, background work (a command or a running subagent), a monitor, a
+	// scheduled wake. Clients word each kind.
+	Kinds []string `json:"kinds"`
+	// When its scheduled wake is due, with kind wake.
+	WakeAt time.Time `json:"wake_at,omitzero"`
+}
+
+// Values of TodoStillRunningKind.
+const (
+	TodoStillRunningKindLoop       = "loop"
+	TodoStillRunningKindBackground = "background"
+	TodoStillRunningKindMonitor    = "monitor"
+	TodoStillRunningKindWake       = "wake"
+)
+
+// TodoStillRunningKinds are the values of TodoStillRunningKind, in order.
+var TodoStillRunningKinds = []string{"loop", "background", "monitor", "wake"}
 
 // TodoAskAnswered: the answer of POST /api/v1/todos/{id}/asks/{ask}/answer (#10465): what came of the answer, and the
 // to-do as it reads after it, so a client sets its row from one answer.
@@ -799,6 +874,10 @@ type TodoAskAnswered struct {
 	// pending: the answer is recorded but Agent delivery is not confirmed and may be retried after echo reconciliation.
 	// Absent when it reached the Agent or nothing had to be sent.
 	Delivered string `json:"delivered,omitempty"`
+	// With delivered pending: the reference of the answer's delivery receipt, by which the hub settles the receipts of
+	// the writes that were answered pending once the manager says how the delivery went (todo_answer_delivery, #25289).
+	// Apps need not read it.
+	DeliveryRef string `json:"delivery_ref,omitempty"`
 	// With outcome declined: the receipt outcome undo takes.
 	Receipt string `json:"receipt,omitempty"`
 	// The to-do's row with its view, as GET /api/v1/todos/{id} answers it under todo (for a step's ask, the to-do whose
@@ -839,24 +918,27 @@ type TodoCountsSections struct {
 
 // todoViewDefs makes a value of each definition, for tests that read examples by definition name.
 var todoViewDefs = map[string]func() any{
-	"TodoLine":           func() any { return new(TodoLine) },
-	"TodoStepCount":      func() any { return new(TodoStepCount) },
-	"TodoRunRef":         func() any { return new(TodoRunRef) },
-	"OwnerAskOption":     func() any { return new(OwnerAskOption) },
-	"OwnerAsk":           func() any { return new(OwnerAsk) },
-	"TodoSummary":        func() any { return new(TodoSummary) },
-	"TodoPlace":          func() any { return new(TodoPlace) },
-	"TodoCounts":         func() any { return new(TodoCounts) },
-	"TodoPlaces":         func() any { return new(TodoPlaces) },
-	"TodoActor":          func() any { return new(TodoActor) },
-	"TodoTimelineEntry":  func() any { return new(TodoTimelineEntry) },
-	"TodoRound":          func() any { return new(TodoRound) },
-	"TodoTimeline":       func() any { return new(TodoTimeline) },
-	"TodoResult":         func() any { return new(TodoResult) },
-	"TodoRecap":          func() any { return new(TodoRecap) },
-	"TodoDecidePush":     func() any { return new(TodoDecidePush) },
-	"TodoAskAnswer":      func() any { return new(TodoAskAnswer) },
-	"TodoAskAnswered":    func() any { return new(TodoAskAnswered) },
-	"TodoItemDetail":     func() any { return new(TodoItemDetail) },
-	"TodoCountsSections": func() any { return new(TodoCountsSections) },
+	"TodoLine":                func() any { return new(TodoLine) },
+	"TodoStepCount":           func() any { return new(TodoStepCount) },
+	"TodoRunRef":              func() any { return new(TodoRunRef) },
+	"TodoExecutionPermission": func() any { return new(TodoExecutionPermission) },
+	"OwnerAskOption":          func() any { return new(OwnerAskOption) },
+	"OwnerAskLink":            func() any { return new(OwnerAskLink) },
+	"OwnerAsk":                func() any { return new(OwnerAsk) },
+	"TodoSummary":             func() any { return new(TodoSummary) },
+	"TodoPlace":               func() any { return new(TodoPlace) },
+	"TodoCounts":              func() any { return new(TodoCounts) },
+	"TodoPlaces":              func() any { return new(TodoPlaces) },
+	"TodoActor":               func() any { return new(TodoActor) },
+	"TodoTimelineEntry":       func() any { return new(TodoTimelineEntry) },
+	"TodoRound":               func() any { return new(TodoRound) },
+	"TodoTimeline":            func() any { return new(TodoTimeline) },
+	"TodoResult":              func() any { return new(TodoResult) },
+	"TodoRecap":               func() any { return new(TodoRecap) },
+	"TodoDecidePush":          func() any { return new(TodoDecidePush) },
+	"TodoAskAnswer":           func() any { return new(TodoAskAnswer) },
+	"TodoStillRunning":        func() any { return new(TodoStillRunning) },
+	"TodoAskAnswered":         func() any { return new(TodoAskAnswered) },
+	"TodoItemDetail":          func() any { return new(TodoItemDetail) },
+	"TodoCountsSections":      func() any { return new(TodoCountsSections) },
 }

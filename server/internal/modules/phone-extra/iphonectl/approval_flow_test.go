@@ -147,6 +147,92 @@ func TestAnApprovalIsUsedOnceAndOnlyAsIssued(t *testing.T) {
 	})
 }
 
+func TestApprovalRejectsChangedElementsUnderTouch(t *testing.T) {
+	t.Run("targetless swipe left shifts to a different cell before resume", func(t *testing.T) {
+		// Screen size is 390x844, so screen center is (195, 422).
+		draft := el(RoleCell, "Draft note", 0, 400, 390, 60)
+		contract := el(RoleCell, "Important contract", 0, 460, 390, 60)
+		h := newHarness(t, Options{}, tree(exampleApp, draft, contract))
+		h.look()
+
+		resp, _ := h.do(`{"steps":[{"action":"swipe","direction":"left"}]}`)
+		if !resp.NeedsApproval || !slices.Equal(resp.Approval.Needs, []Sensitivity{Deletion}) {
+			t.Fatalf("want Deletion approval for swipe left on cell, got %+v", resp)
+		}
+
+		// List scrolls up before resume so "Important contract" now sits under screen center (195, 422).
+		draftMoved := el(RoleCell, "Draft note", 0, 340, 390, 60)
+		contractMoved := el(RoleCell, "Important contract", 0, 400, 390, 60)
+		h.f.set(tree(exampleApp, draftMoved, contractMoved))
+
+		resp, r := h.do(`{}`, approved(resp.ApprovalID))
+		if len(r.Steps) != 1 || r.Steps[0].Delivery != DeliveryNotSent || h.f.count("swipe") != 0 {
+			t.Fatalf("approved swipe left executed on shifted cell:\n%s\ncalls=%v", resp.Text, h.f.calls())
+		}
+	})
+
+	t.Run("tap on inner text label rejects relabeled enclosing payment button", func(t *testing.T) {
+		payBtn := el(RoleButton, "Pay $1.00", 20, 760, 350, 50)
+		payBtn.Identifier = "buyButton"
+		inner := el("staticText", "Continue", 120, 770, 150, 30)
+		h := newHarness(t, Options{}, tree(exampleApp, payBtn, inner))
+		h.look()
+
+		resp, _ := h.do(`{"steps":[{"action":"tap","target":{"x":195,"y":785}}]}`)
+		if !resp.NeedsApproval || !slices.Equal(resp.Approval.Needs, []Sensitivity{Payment}) {
+			t.Fatalf("want Payment approval for tap inside payment button, got %+v", resp)
+		}
+
+		// Enclosing button changes amount while inner staticText stays identical.
+		payBtn.Label = "Pay $500.00"
+		h.f.set(tree(exampleApp, payBtn, inner))
+
+		resp, r := h.do(`{}`, approved(resp.ApprovalID))
+		if len(r.Steps) != 1 || r.Steps[0].Delivery != DeliveryNotSent || h.f.count("tap") != 0 {
+			t.Fatalf("approved tap executed after enclosing payment button changed:\n%s\ncalls=%v", resp.Text, h.f.calls())
+		}
+	})
+
+	t.Run("drag destination rejects changed enclosing element under drop point", func(t *testing.T) {
+		item := el("other", "Photo", 20, 200, 100, 100)
+		item.Identifier = "photoCard"
+		trash := el(RoleButton, "Move to Trash", 200, 700, 160, 60)
+		trash.Identifier = "dropAction"
+		dropLabel := el("staticText", "Drop here", 230, 715, 100, 30)
+		h := newHarness(t, Options{}, tree(exampleApp, item, trash, dropLabel))
+		h.look()
+
+		resp, _ := h.do(`{"steps":[{"action":"drag","target":{"x":70,"y":250},"to":{"x":280,"y":730}}]}`)
+		if !resp.NeedsApproval || !slices.Equal(resp.Approval.Needs, []Sensitivity{Deletion}) {
+			t.Fatalf("want Deletion approval for drag onto trash button, got %+v", resp)
+		}
+
+		// Enclosing drop target changes to a different destructive action while inner label stays identical.
+		trash.Label = "Delete All"
+		h.f.set(tree(exampleApp, item, trash, dropLabel))
+
+		resp, r := h.do(`{}`, approved(resp.ApprovalID))
+		if len(r.Steps) != 1 || r.Steps[0].Delivery != DeliveryNotSent || h.f.count("drag") != 0 {
+			t.Fatalf("approved drag executed after enclosing drop target changed:\n%s\ncalls=%v", resp.Text, h.f.calls())
+		}
+	})
+
+	t.Run("unchanged enclosing elements still resume on approval", func(t *testing.T) {
+		draft := el(RoleCell, "Draft note", 0, 400, 390, 60)
+		h := newHarness(t, Options{}, tree(exampleApp, draft))
+		h.look()
+
+		resp, _ := h.do(`{"steps":[{"action":"swipe","direction":"left"}]}`)
+		if !resp.NeedsApproval {
+			t.Fatalf("want approval, got %+v", resp)
+		}
+		resp, r := h.do(`{}`, approved(resp.ApprovalID))
+		if len(r.Steps) != 1 || r.Steps[0].Delivery != DeliverySent || !r.Steps[0].Approved || h.f.count("swipe") != 1 {
+			t.Fatalf("unchanged swipe left did not resume:\n%s\ncalls=%v", resp.Text, h.f.calls())
+		}
+	})
+}
+
 func TestWhatTheOwnerIsShown(t *testing.T) {
 	t.Run("a password only by its length", func(t *testing.T) {
 		secure := el(RoleSecureTextField, "Password", 0, 100, 390, 40)
@@ -315,4 +401,57 @@ func TestConfirmNamesTheStepsTargetsAsOnScreen(t *testing.T) {
 	if a.Steps[3].Target != nil || a.Steps[3].At == nil || *a.Steps[3].At != (Point{10, 20}) {
 		t.Errorf("a point: %+v", a.Steps[3])
 	}
+}
+
+func TestSelfNamesRefusesLaunchAndTerminate(t *testing.T) {
+	devSelf := App{BundleID: "com.example.persona.dev", Name: "Persona"}
+
+	t.Run("foreground_terminate_and_launch_refused_without_prior_look", func(t *testing.T) {
+		for _, tc := range []struct {
+			action string
+			bridge string
+		}{
+			{ActTerminate, "terminate_app"},
+			{ActLaunch, "launch_app"},
+		} {
+			t.Run(tc.action, func(t *testing.T) {
+				h := newHarness(t, Options{Rules: Rules{SelfApps: []string{}, SelfNames: []string{"Persona"}}},
+					tree(devSelf, el("button", "Approve", 0, 0, 100, 40)))
+				resp, r := h.do(`{"steps":[{"action":"` + tc.action + `","app":"` + devSelf.BundleID + `"}]}`)
+				if len(r.Steps) != 1 || r.Steps[0].Delivery != DeliveryNotSent || !strings.Contains(r.Steps[0].Detail, "Persona's own app") ||
+					h.f.count(tc.bridge) != 0 || resp.Refused != "" {
+					t.Fatalf("%s on SelfNames foreground app was not refused: calls=%v resp=%s", tc.action, h.f.calls(), resp.Text)
+				}
+			})
+		}
+	})
+
+	t.Run("learned_bundle_id_stays_blocked_after_leaving_self_app", func(t *testing.T) {
+		h := newHarness(t, Options{Rules: Rules{SelfApps: []string{}, SelfNames: []string{"Persona"}}},
+			tree(devSelf, el("button", "Approve", 0, 0, 100, 40)))
+		h.look()
+		h.f.set(notes())
+		for _, tc := range []struct {
+			action string
+			bridge string
+		}{
+			{ActLaunch, "launch_app"},
+			{ActTerminate, "terminate_app"},
+		} {
+			resp, r := h.do(`{"steps":[{"action":"` + tc.action + `","app":"` + devSelf.BundleID + `"}]}`)
+			if len(r.Steps) != 1 || r.Steps[0].Delivery != DeliveryNotSent || !strings.Contains(r.Steps[0].Detail, "Persona's own app") ||
+				h.f.count(tc.bridge) != 0 {
+				t.Fatalf("%s after leaving Persona was not refused: calls=%v resp=%s", tc.action, h.f.calls(), resp.Text)
+			}
+		}
+	})
+
+	t.Run("launching_another_app_from_self_foreground_remains_allowed", func(t *testing.T) {
+		h := newHarness(t, Options{Rules: Rules{SelfApps: []string{}, SelfNames: []string{"Persona"}}},
+			tree(devSelf, el("button", "Approve", 0, 0, 100, 40)))
+		resp, r := h.do(`{"steps":[{"action":"launch","app":"` + exampleApp.BundleID + `"}]}`)
+		if len(r.Steps) != 1 || r.Steps[0].Delivery != DeliverySent || h.f.count("launch_app") != 1 {
+			t.Fatalf("launching another app while Persona is in front failed: calls=%v resp=%s", h.f.calls(), resp.Text)
+		}
+	})
 }

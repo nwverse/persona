@@ -16,15 +16,15 @@ import (
 	"github.com/nwverse/persona/server/internal/sessionhost/handover"
 )
 
-// TestK9VerifyInjectionRollsBackAndRecovers is the synthetic K9 drill at the node wiring level: with the explicit
+// TestVerifyInjectionRollsBackAndRecovers exercises the rollback path at the node wiring level: with the explicit
 // drill switch set, the taking-over image's Resume fails at Verify with the injected synthetic mismatch, the update
 // stays unconfirmed and its report records the rollback; the watchdog-restored previous image then takes the same
 // generation back with TakeBack (which does not run the Verify hook), the runner and conversation are fully
 // recovered, and a new turn reaches the same CLI. All data is synthetic and local.
-func TestK9VerifyInjectionRollsBackAndRecovers(t *testing.T) {
-	t.Setenv(handoverVerifyFaultEnv, "1")
+func TestVerifyInjectionRollsBackAndRecovers(t *testing.T) {
+	t.Setenv(handover.VerifyFaultEnv, "1")
 	resetRunnerHandover(t)
-	dir, err := os.MkdirTemp("", "k9-")
+	dir, err := os.MkdirTemp("", "handover-")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -43,7 +43,7 @@ func TestK9VerifyInjectionRollsBackAndRecovers(t *testing.T) {
 		t.Fatal("the synthetic conversation is not runner-hosted")
 	}
 	a.n.mu.Lock()
-	a.n.procs[id] = p
+	a.n.processes.Register(id, "", p)
 	a.n.mu.Unlock()
 	if err := p.control(ctx, map[string]any{"subtype": "set_permission_mode", "mode": "default"}); err != nil {
 		t.Fatal(err)
@@ -57,15 +57,15 @@ func TestK9VerifyInjectionRollsBackAndRecovers(t *testing.T) {
 	runnerHandover.Lock()
 	runnerHandover.dataDir = dir
 	runnerHandover.Unlock()
-	if err := recordHotCommit(dir, "u-k9", "v2", "v1"); err != nil {
+	if err := recordHotCommit(dir, "u-fault", "v2", "v1"); err != nil {
 		t.Fatal(err)
 	}
-	recordRunnersOnce(a.n.keeper)
-	exitHot(t, a, "u-k9")
+	recordRunnersOnce(a.n.keeper())
+	exitHot(t, a, "u-fault")
 
 	store := handover.NewStore(runnerHandoverStoreDir(dir))
 	snap, err := store.Current()
-	if err != nil || snap.Generation != 1 || snap.Update != "u-k9" || len(snap.Entries) != 1 {
+	if err != nil || snap.Generation != 1 || snap.Update != "u-fault" || len(snap.Entries) != 1 {
 		t.Fatalf("generation written at the exit: %+v (%v)", snap, err)
 	}
 	if !(osproc.ProcIdentity{Start: meta.StartTime}).StillIs(meta.PID) {
@@ -75,7 +75,7 @@ func TestK9VerifyInjectionRollsBackAndRecovers(t *testing.T) {
 		t.Fatalf("generation committed before the new image took it: %d", committed)
 	}
 
-	// The new image (the V2 candidate under drill) starts and runs Resume with the injected Verify fault.
+	// The new image (the candidate image under test) starts and runs Resume with the injected Verify fault.
 	runnerHandover.Lock()
 	runnerHandover.dataDir = ""
 	runnerHandover.Unlock()
@@ -86,7 +86,7 @@ func TestK9VerifyInjectionRollsBackAndRecovers(t *testing.T) {
 	if br == nil || br.Outcome != sessionhost.OutcomeRolledBack || br.FailedStage != sessionhost.StageVerify {
 		t.Fatalf("the injected mismatch must roll the Resume back at Verify: %+v", br)
 	}
-	if !strings.Contains(br.Cause, handoverVerifyFaultEnv) {
+	if !strings.Contains(br.Cause, handover.VerifyFaultEnv) {
 		t.Fatalf("the rollback cause %q does not name the injection switch", br.Cause)
 	}
 	if err := runnerHandoverConfirmable("v2"); !errors.Is(err, errRunnerHandoverIncomplete) {
@@ -100,7 +100,7 @@ func TestK9VerifyInjectionRollsBackAndRecovers(t *testing.T) {
 	c := residentFixture(t, dir, "v1")
 	adoptOrReclaimRunnersIn(ctx, dir, "v1", func(string, ...any) {})
 	c.n.installRunnerAdoptions()
-	again := c.n.keeper.adopt(c.n)
+	again := c.n.keeper().adopt(c.n)
 	c.n.resumeAssistants(again)
 	if len(again) != 1 || again[0].id != id {
 		t.Fatalf("the restored image adopted %v, want the synthetic conversation %s", again, id)

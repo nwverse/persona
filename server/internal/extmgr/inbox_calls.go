@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -113,7 +114,11 @@ func (h *Manager) inboxAppCall(ctx context.Context, p assistantwire.AppCall) (js
 		h.kickInbox()
 		out = map[string]any{}
 	case assistantwire.AppInbox + " " + assistantwire.InboxConfigMethod:
-		out, err = h.inboxConfigView(ctx)
+		var options assistantwire.InboxConfigParams
+		if json.Unmarshal(p.Params, &options) != nil {
+			options = assistantwire.InboxConfigParams{}
+		}
+		out, err = h.readInboxConfig(ctx, options)
 	case assistantwire.AppInbox + " " + assistantwire.InboxMailBody:
 		var ref assistantwire.InboxMailRef
 		if err = json.Unmarshal(p.Params, &ref); err == nil {
@@ -162,20 +167,48 @@ func (h *Manager) inboxAppCall(ctx context.Context, p assistantwire.AppCall) (js
 	case assistantwire.AppInbox + " " + assistantwire.InboxReplyMail:
 		var a struct {
 			assistantwire.InboxMailRef
-			Text   string `json:"text"`
-			SendID string `json:"send_id"`
+			Text            string                        `json:"text"`
+			SendID          string                        `json:"send_id"`
+			Draft           *assistantwire.InboxDraftSent `json:"draft"`
+			OutboundEventID connectorwire.OutboundEventID `json:"outbound_event_id"`
+			PreRecorded     bool                          `json:"pre_recorded"`
+			InboxItemID     string                        `json:"inbox_item_id"`
+			Chat            string                        `json:"chat"`
+			Thread          string                        `json:"thread"`
 		}
 		if err = json.Unmarshal(p.Params, &a); err == nil {
 			var sent assistantwire.InboxSent
-			sent.Already, err = h.sendInboxOnce(ctx, a.SendID, "mail", func(ctx context.Context) error { return h.replyMail(ctx, a.InboxMailRef, a.Text) })
+			sent.Already, err = h.sendInboxOnce(ctx, a.SendID, "mail", func(ctx context.Context) error {
+				target := map[string]string{
+					"account_id": a.AccountID,
+					"mailbox":    a.Mailbox,
+					"uid":        strconv.FormatUint(uint64(a.UID), 10),
+				}
+				if v := shortValue(a.Chat); v != "" {
+					target["chat"] = v
+				}
+				intent, release := h.beginInboxSendFact(ctx, a.PreRecorded, a.Draft, "mail", "", a.Thread, a.AccountID, "", "", false, a.SendID, a.InboxItemID, a.OutboundEventID, target, a.Text)
+				defer release()
+				err := h.replyMail(ctx, a.InboxMailRef, a.Text)
+				h.finishInboxSendFact(ctx, intent, release, "", err)
+				return err
+			})
 			out = sent
 		}
 	case assistantwire.AppInbox + " " + assistantwire.InboxReply:
 		var a struct {
-			Source         string               `json:"source"`
-			Reply          connector.InboxReply `json:"reply"`
-			SendID         string               `json:"send_id"`
-			SenderIdentity string               `json:"sender_identity"`
+			Source          string                        `json:"source"`
+			Reply           connector.InboxReply          `json:"reply"`
+			SendID          string                        `json:"send_id"`
+			SenderIdentity  string                        `json:"sender_identity"`
+			Draft           *assistantwire.InboxDraftSent `json:"draft"`
+			OutboundEventID connectorwire.OutboundEventID `json:"outbound_event_id"`
+			PreRecorded     bool                          `json:"pre_recorded"`
+			AccountScope    string                        `json:"account_scope"`
+			TargetKind      connectorwire.TargetKind      `json:"target_kind"`
+			ReplyTo         string                        `json:"reply_to"`
+			ReplyInThread   bool                          `json:"reply_in_thread"`
+			InboxItemID     string                        `json:"inbox_item_id"`
 		}
 		if err = json.Unmarshal(p.Params, &a); err == nil {
 			in, ok := connector.As[connector.Inbox](h.connectorOf(a.Source))
@@ -199,14 +232,20 @@ func (h *Manager) inboxAppCall(ctx context.Context, p assistantwire.AppCall) (js
 				return nil, true, errors.New("this source does not support the selected sender identity")
 			}
 			var messageRef string
+			statusOnlyDoc := strings.TrimSpace(a.Reply.Text) == "" && len(a.Reply.Changes) > 0
+			itemID := cmp.Or(strings.TrimSpace(a.InboxItemID), strings.TrimSpace(a.Reply.ItemID))
 			sent.Already, err = h.sendInboxOnce(ctx, a.SendID, a.Source, func(ctx context.Context) error {
+				intent, release := h.beginInboxSendFact(ctx, a.PreRecorded || statusOnlyDoc, a.Draft, a.Source, a.SenderIdentity, a.Reply.Thread, a.AccountScope, a.TargetKind, a.ReplyTo, a.ReplyInThread, a.SendID, itemID, a.OutboundEventID, nil, a.Reply.Text)
+				defer release()
 				rctx := connectorwire.WithSendIdentity(ctx, a.SenderIdentity)
+				var sendErr error
 				if ri, ok := in.(connector.RefInbox); ok {
-					var refErr error
-					messageRef, refErr = ri.ReplyRef(rctx, a.Reply)
-					return refErr
+					messageRef, sendErr = ri.ReplyRef(rctx, a.Reply)
+				} else {
+					sendErr = in.Reply(rctx, a.Reply)
 				}
-				return in.Reply(rctx, a.Reply)
+				h.finishInboxSendFact(ctx, intent, release, messageRef, sendErr)
+				return sendErr
 			})
 			if err == nil && !sent.Already {
 				sent.MessageRef = proto.CleanMessageRef(messageRef)
@@ -367,28 +406,69 @@ func (h *Manager) inboxThreadPage(ctx context.Context, a assistantwire.InboxThre
 }
 
 // inboxConfigView is what the inbox goes by of this code's: the triage rules and the AI twin's (settings over
-// manager.json), the default Feishu account (the Feishu extension's, inboxLarkAccount), the
-// plugins' connectors, and the languages the devices want mail translated into.
+// manager.json), the default Feishu account (the Feishu extension's, inboxLarkAccount) and the
+// plugins' connectors.
 func (h *Manager) inboxConfigView(ctx context.Context) (assistantwire.InboxConfig, error) {
-	twin, err := h.inboxTwin(ctx)
+	return h.readInboxConfig(ctx, assistantwire.InboxConfigParams{})
+}
+
+func (h *Manager) readInboxConfig(ctx context.Context, options assistantwire.InboxConfigParams) (assistantwire.InboxConfig, error) {
+	values, err := h.inbox.settings.Read(ctx, h.store, twinKeys, options.Cached)
 	if err != nil {
 		return assistantwire.InboxConfig{}, err
 	}
-	out := assistantwire.InboxConfig{Rules: h.inboxRules(ctx), AgentRules: h.inboxAgentRules(ctx)}
+	twin, err := h.decodeTwin(values)
+	if err != nil {
+		return assistantwire.InboxConfig{}, err
+	}
+	var out assistantwire.InboxConfig
+	if h.cfg != nil {
+		out.Agent = h.cfg.Inbox.Agent
+		out.ReplyPolicy = cloneReplyPolicyConfig(h.cfg.Inbox.ReplyPolicy)
+		out.Visibility = h.cfg.Inbox.Visibility
+		out.Rules, out.AgentRules = h.cfg.Inbox.Rules, h.cfg.Inbox.Agent.Rules
+	}
+	for key, dst := range map[string]*string{"inbox.rules": &out.Rules, "inbox.agent_rules": &out.AgentRules} {
+		var text string
+		if json.Unmarshal(values[key], &text) == nil && strings.TrimSpace(text) != "" {
+			*dst = text
+		}
+		*dst = strings.TrimSpace(*dst)
+	}
 	extensionConnectors.Range(func(id, _ any) bool { // the plugins' connectors, before a round lists them
 		out.Extensions = append(out.Extensions, id.(string))
 		return true
 	})
 	slices.Sort(out.Extensions)
-	if h.cfg != nil {
-		out.Agent = h.cfg.Inbox.Agent
-		out.ReplyPolicy = cloneReplyPolicyConfig(h.cfg.Inbox.ReplyPolicy)
-		out.Visibility = h.cfg.Inbox.Visibility
+	for _, c := range h.connectors.All() {
+		if c.Manifest().Has(connector.CapInbox) {
+			out.SourceOptions = append(out.SourceOptions, assistantwire.InboxSourceChoice{Source: c.ID(), Name: c.Name()})
+		}
 	}
+
 	out.Agent.Enabled = twin.Enabled
+	out.Agent.AutoStartAgent = twin.AutoStartAgent
+	delay := twin.AutoStartDelayMinutes
+	out.Agent.AutoStartDelayMinutes = &delay
+	delaySec := twin.AutoStartDelaySeconds
+	out.Agent.AutoStartDelaySeconds = &delaySec
+	out.Agent.AutoStartOffHoursOnly = twin.AutoStartOffHoursOnly
+	if twin.AutoStartOffHoursDelayMinutes != nil {
+		offDelay := *twin.AutoStartOffHoursDelayMinutes
+		out.Agent.AutoStartOffHoursDelayMinutes = &offDelay
+	} else {
+		out.Agent.AutoStartOffHoursDelayMinutes = nil
+	}
+	out.Agent.Concurrency = twin.Concurrency
+	out.Agent.GroupDebounceSeconds = twin.GroupDebounceSeconds
+	out.Agent.DMDebounceSeconds = twin.DMDebounceSeconds
+	cooldown := twin.ActiveChatCooldownSeconds
+	out.Agent.ActiveChatCooldownSeconds = &cooldown
+	reuseMins := twin.SessionReuseWindowMinutes
+	out.Agent.SessionReuseWindowMinutes = &reuseMins
 	out.LarkAccount = h.inboxLarkAccount(ctx)
 	out.AgentPrefixes, out.AgentPrefixesUnreadable = h.inboxAgentPrefixes()
-	if h.mail != nil {
+	if options.Translate && h.mailAvailable() {
 		out.Translate = h.mailTargets(ctx)
 	}
 	return out, nil
@@ -419,7 +499,7 @@ func cloneReplyPolicyConfig(in *assistantwire.InboxReplyPolicyConfig) *assistant
 // InboxMailFlagsMost of them; more is refused rather than read in part, which would look like mail gone).
 func (h *Manager) inboxMailFlags(ctx context.Context, ask assistantwire.InboxMailFlagsAsk) (assistantwire.InboxMailFlags, error) {
 	out := assistantwire.InboxMailFlags{Seen: []uint32{}, Unseen: []uint32{}}
-	if h.mail == nil {
+	if !h.mailAvailable() {
 		return out, i18n.ErrEnglish("inbox-errors.mail_unconfigured")
 	}
 	if len(ask.UIDs) > assistantwire.InboxMailFlagsMost {
@@ -445,7 +525,7 @@ func (h *Manager) inboxMailFlags(ctx context.Context, ask assistantwire.InboxMai
 // inboxMailBody is one mail read in full, peeking (it stays unread): its text part, else its HTML as plain text
 // (readable text, paragraphs and links kept, when the ref asks: translation).
 func (h *Manager) inboxMailBody(ctx context.Context, ref assistantwire.InboxMailRef) (assistantwire.InboxMailMessage, error) {
-	if h.mail == nil {
+	if !h.mailAvailable() {
 		return assistantwire.InboxMailMessage{}, i18n.ErrEnglish("inbox-errors.mail_unconfigured")
 	}
 	round := h.startMailSync(inboxMailPoll)
@@ -468,4 +548,31 @@ func (h *Manager) inboxMailBody(ctx context.Context, ref assistantwire.InboxMail
 	}
 	return assistantwire.InboxMailMessage{From: mailAddress(m.From), To: mailAddresses(m.To), Cc: mailAddresses(m.Cc), Date: m.Date,
 		Subject: m.Subject, Text: text}, nil
+}
+
+// errMailAttachmentUnavailable: mail_save_attachment is not offered to the caller (mail is off, not set up, or not
+// given to it), so neither are the bytes.
+var errMailAttachmentUnavailable = errors.New("mail is not available")
+
+// MailAttachment answers a node's mail.attachment (proto.MethodMailAttachment) for mail_save_attachment: one
+// attachment's bytes, at most proto.MaxMailAttachment, only while the mail connector offers the tool to that caller
+// (assistant: an assistant conversation, which the assistant has checked; an agent gets it only when mail's tools go to
+// the agents too). The machine and conversation checks of mcp.call are the assistant's (fleet_tools.go mailAttachment).
+func (h *Manager) MailAttachment(ctx context.Context, req proto.MailAttachmentRequest) (proto.MailAttachment, error) {
+	if !h.ready(ctx) || h.mail == nil || h.connectors == nil || !h.offersTool(ctx, mailwire.ToolSaveAttachment, req.Assistant) {
+		return proto.MailAttachment{}, errMailAttachmentUnavailable
+	}
+	a, data, err := h.mail.FetchAttachment(ctx, req.AccountID, req.UID, req.Mailbox, req.AttachmentID, proto.MaxMailAttachment)
+	if err != nil {
+		return proto.MailAttachment{}, err
+	}
+	return proto.MailAttachment{Filename: a.Filename, Mime: a.Mime, Size: a.Size, Data: data}, nil
+}
+
+// offersTool says whether a connector that is ok lists the tool name for this caller: the agents' tools to everyone,
+// the assistant-only ones to an assistant conversation (what AgentTools hands out).
+func (h *Manager) offersTool(ctx context.Context, name string, assistant bool) bool {
+	is := func(t proto.Tool) bool { return t.Name == name }
+	return slices.ContainsFunc(h.connectors.ToolsFor(ctx, true), is) ||
+		assistant && slices.ContainsFunc(h.connectors.ToolsFor(ctx, false), is)
 }

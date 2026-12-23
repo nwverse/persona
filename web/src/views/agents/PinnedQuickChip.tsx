@@ -16,9 +16,9 @@ import { useStore } from "../../lib/store";
 import type { Session } from "../../lib/types";
 import { rowKey, useActiveKey } from "../SidebarParts";
 import { cx, Menu, useMenu, type MenuItem } from "../../ui/atoms";
-import { Icon } from "../../ui/icons";
+import { PinnedQuickChipFace } from "../SidebarLazyAtoms";
 
-export default function PinnedQuickChip({ onNavigate, sessions: complete, className, countClassName }: { onNavigate?: () => void; /** The complete list, where the block reads it: rows the store's paged ones may lack. */ sessions?: Session[]; /** The title row's icon button and its count (Sidebar.tsx PIN_BUTTON, TITLE_COUNT). */ className?: string; countClassName?: string }) {
+export default function PinnedQuickChip({ onNavigate, sessions: complete, className, countClassName, placementId }: { onNavigate?: () => void; /** The complete list, where the block reads it: rows the store's paged ones may lack. */ sessions?: Session[]; /** The title row's icon button and its count (Sidebar.tsx PIN_BUTTON, TITLE_COUNT). */ className?: string; countClassName?: string; placementId?: string }) {
   const own = useAgentSessions();
   const sessions = useMemo(() => {
     if (!complete) return own;
@@ -52,6 +52,7 @@ export default function PinnedQuickChip({ onNavigate, sessions: complete, classN
       <button
         type="button"
         data-pinned-quick
+        data-ui-placement={placementId}
         aria-haspopup="menu"
         aria-expanded={Boolean(menu.anchor)}
         aria-label={`${label} ${pinned.length}`}
@@ -59,11 +60,7 @@ export default function PinnedQuickChip({ onNavigate, sessions: complete, classN
         onClick={menu.open}
         className={cx(className, "text-ink-3", menu.anchor && "bg-hover")}
       >
-        <span className="relative shrink-0">
-          <Icon name="pin" size={12} stroke={2} />
-          {needs && <span aria-hidden data-pinned-quick-needs className="absolute -top-0.5 -right-0.5 size-1.5 rounded-full bg-attention ring-1 ring-canvas" />}
-        </span>
-        <span className={countClassName}>{pinned.length}</span>
+        <PinnedQuickChipFace count={pinned.length} needs={needs} countClassName={countClassName} />
       </button>
       {menu.anchor && <Menu anchor={menu.anchor} onClose={menu.close} align="right" width={320} header={label} items={items} />}
     </>

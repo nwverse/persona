@@ -15,7 +15,7 @@ import { MODE_KEY } from "../../lib/reply-translation-mode";
 import { resetReplyTranslationsForTests } from "../../lib/reply-translation-stream";
 import { Markdown } from "../../ui/Markdown";
 import { ChatActionsContext, type ChatActions } from "./chat-actions";
-import { MessageActions } from "./MessageActions";
+import { MessageActions } from "../shell/chat/MessageActions";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 globalThis.ResizeObserver ??= class {
@@ -100,7 +100,7 @@ async function draw(text = reply) {
   await settle(async () => { await vi.dynamicImportSettled(); });
 }
 
-const button = () => host.querySelector<HTMLButtonElement>("[data-reply-bar] button[aria-pressed]")!;
+const button = () => host.querySelector<HTMLButtonElement>('[data-reply-bar] [data-testid="reply-translate"]')!;
 const slots = () => [...host.querySelectorAll<HTMLElement>("[data-reply-translation-slot]")];
 const slotText = (id: string) => host.querySelector(`[data-reply-translation-slot="${id}"]`)?.textContent;
 

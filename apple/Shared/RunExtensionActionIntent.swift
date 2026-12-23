@@ -1,6 +1,7 @@
 #if !WIDGET_EXTENSION
 import AppIntents
 import Foundation
+import PersonaWire
 import SwiftUI
 
 nonisolated struct ExtensionActionEntity: AppEntity, Hashable, Sendable {
@@ -23,7 +24,7 @@ nonisolated struct ExtensionActionQuery: EntityStringQuery {
     private func all() async -> [ExtensionActionEntity] {
         await ExtensionSurfaceDirectory.refresh()
         return ExtensionSurfaceStore.shared.read().groups.sorted { $0.key < $1.key }.flatMap { group, state in
-            state.shortcuts.map { place in
+            state.shortcuts.filter { $0.quick == nil }.map { place in
                 ExtensionActionEntity(id: ExtensionSurfaceKey(group: group, owner: place.extension, contribution: place.id).id,
                                       title: place.title, source: state.credential.name + " · " + (place.extensionName ?? place.extension))
             }
@@ -75,13 +76,14 @@ struct RunExtensionActionIntent: AppIntent {
               ExtensionSystemLink(owner: key.owner, ui: key.contribution, group: key.group).url != nil,
               let group = ExtensionSurfaceStore.shared.read().groups[key.group] else { throw ExtensionActionUnavailable() }
         // No IntentSupport.client fallback: another hub with the same ids must never receive this action.
-        let api = APIClient(config: ServerConfig(url: group.credential.url, token: group.credential.token, access: group.credential.access), group: key.group)
+        let api = APIClient(config: group.credential.serverConfig, group: key.group)
         do {
             let features = try await ExtensionSurfaceClient(credential: group.credential)
                 .refreshCatalog(group: key.group, expected: group)
             guard features.contains("extension_shortcuts"),
                   let current = ExtensionSurfaceStore.shared.read().groups[key.group], current.generation == group.generation,
-                  let place = current.shortcuts.first(where: { $0.extension == key.owner && $0.id == key.contribution }) else {
+                  let place = current.shortcuts.first(where: { $0.extension == key.owner && $0.id == key.contribution }),
+                  place.quick == nil else {
                 throw ExtensionActionUnavailable()
             }
             let values = try ExtensionActionValues.map(place, text: text, number: number, toggle: toggle, choice: choice, json: jsonValues)
@@ -115,4 +117,3 @@ private struct ExtensionActionSnippet: View {
 }
 #endif
 #endif
-import PersonaWire

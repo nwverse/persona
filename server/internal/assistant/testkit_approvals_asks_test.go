@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 )
@@ -27,6 +28,24 @@ import (
 // Test helpers of the approvals_asks tests that tests in other files also use. A testkit_*_test.go file
 // holds helpers only (no Test, Benchmark, Fuzz or Example functions) and carries no shard
 // build tag, so every shard build of this package compiles it.
+
+func answerOutboundSettingsCard(s *Service, id string, owner bool, answer string) *httptest.ResponseRecorder {
+	ctx := context.Background()
+	if owner {
+		ctx = devicewire.WithOwnerAnswer(ctx)
+	}
+	r := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/v1/interactions/"+id+"/resolve", strings.NewReader(answer))
+	w := httptest.NewRecorder()
+	s.fleetHandler(s).ServeHTTP(w, r)
+	return w
+}
+
+// answerEnded reports whether err answers an owner answer as want: no error for "", else the 410 code (#35410) of
+// an approval that ended without applying (approval_stale, approval_not_applied, approval_cancelled).
+func answerEnded(err error, want string) bool {
+	var ended *answeredJustNow
+	return want == "" && err == nil || want != "" && errors.As(err, &ended) && ended.code == want
+}
 
 type preparedTestResult struct {
 	out approvalops.Outcome
@@ -64,7 +83,7 @@ func startPreparedTest(t *testing.T, ft *fleetTest, id, replacement string, appl
 		p := ft.s.fleet.interactions[id]
 		ft.s.fleet.mu.Unlock()
 		if p != nil {
-			ft.s.endPrepared(p, "cancelled", "test cleanup")
+			resolveFlow.EndPreparedIfBy(resolvePortFor(ft.s), p, "cancelled", "", "test cleanup", nil, "")
 		}
 	})
 	return done
@@ -124,16 +143,15 @@ type detachedTestResult struct {
 	err error
 }
 
-type relayWriteFailStore struct {
-	*fleetMem
-	fail atomic.Bool
-}
-
-func (s *relayWriteFailStore) PutSetting(ctx context.Context, key string, value any) error {
-	if key == relayKey && s.fail.Load() {
-		return errors.New("synthetic relay queue write failure")
-	}
-	return s.fleetMem.PutSetting(ctx, key, value)
+// settingWriteFail is m whose writes of setting failKey fail (errors.New(msg)) while the flag is set.
+func settingWriteFail(m *fleetMem, failKey, msg string) (*fleetOver, *atomic.Bool) {
+	fail := new(atomic.Bool)
+	return &fleetOver{fleetMem: m, putSetting: func(ctx context.Context, key string, value any) error {
+		if key == failKey && fail.Load() {
+			return errors.New(msg)
+		}
+		return m.PutSetting(ctx, key, value)
+	}}, fail
 }
 
 // Detached transport fixtures exercise owner-only approval; internal command
@@ -217,7 +235,7 @@ func startPreparedInteraction(t *testing.T, ft *fleetTest, ix proto.Interaction,
 		p := ft.s.fleet.interactions[ix.ID]
 		ft.s.fleet.mu.Unlock()
 		if p != nil {
-			ft.s.endPrepared(p, "cancelled", "test cleanup")
+			resolveFlow.EndPreparedIfBy(resolvePortFor(ft.s), p, "cancelled", "", "test cleanup", nil, "")
 		}
 	})
 	return done
@@ -241,7 +259,7 @@ func toldCard(ft *fleetTest, id string) (proto.Interaction, int) {
 	return last, n
 }
 
-const askLaterArgs = `{"why_owner":"priority","wait":false,"questions":[{"question":"Merge the release PR now?","header":"Merge","options":[` +
+const askLaterArgs = `{"why_owner":"priority","prior_decision":"none","new_context":"new fixture context","wait":false,"questions":[{"question":"Merge the release PR now?","header":"Merge","recommend":"Merge (Recommended)","options":[` +
 	`{"label":"Merge (Recommended)","description":"CI is green"},{"label":"Wait","description":"until the review is in"}]}]}`
 
 // askLater has c1x1x1 ask without waiting and returns the card it put up and what the tool said. The call must not
@@ -281,9 +299,9 @@ func (e *askTodoEnv) mustEnd(id, answer string) {
 }
 
 // askLater has s1 ask without waiting on s and waits until its card is on the queue.
-func (a *askRig) askLater(t *testing.T, s *Service) proto.Interaction {
+func (a *askRig) askLater(t *testing.T, s *Service, input string) proto.Interaction {
 	t.Helper()
-	args := strings.Replace(askUserArgs, `{"why_owner"`, `{"wait":false,"why_owner"`, 1)
+	args := strings.Replace(input, `{"why_owner"`, `{"wait":false,"why_owner"`, 1)
 	if _, err := s.toolAskUser(context.Background(), "mac", "s1", json.RawMessage(args)); err != nil {
 		t.Fatal(err)
 	}
@@ -418,13 +436,11 @@ func newRouteEnvBuilt(t *testing.T, st Store, leaders bool, server func(convs []
 	if server != nil {
 		server(convs)
 	}
-	ft.sessions("server", convs...)
-	f.setSessions("server", convs...)
+	ft.listed("server", convs...)
 	agents := []proto.Session{
 		{SessionID: "worker-1", MachineID: "mac", Title: "修登录", Cwd: "/code/app", Status: proto.StatusBlocked, UpdatedAt: time.Now().UTC()},
 		{SessionID: "worker-2", MachineID: "mac", Title: "补测试", Cwd: "/code/app", Status: proto.StatusBlocked, UpdatedAt: time.Now().UTC()}}
-	ft.sessions("mac", agents...)
-	f.setSessions("mac", agents...)
+	ft.listed("mac", agents...)
 	supervisor := "conv1"
 	setSettings(t, s, func(v *Settings) {
 		v.Main, v.MachineID = "conv1", "server"
@@ -593,11 +609,10 @@ func (e *routeEnv) supervisorState(main, lead string) {
 	convs := []proto.Session{
 		{SessionID: "conv1", MachineID: "server", Cwd: assistantHome, Assistant: true, Status: main},
 		{SessionID: "lead1", MachineID: "server", Cwd: assistantHome, Assistant: true, Status: lead}}
-	e.sessions("server", convs...)
-	e.f.setSessions("server", convs...)
+	e.listed("server", convs...)
 }
 
-const askUserArgs = `{"why_owner":"priority","questions":[{"question":"Push it to beta?","options":[{"label":"Yes"},{"label":"No"}]}]}`
+const askUserArgs = `{"why_owner":"priority","prior_decision":"none","new_context":"new fixture context","questions":[{"question":"Push it to beta?","recommend":"Yes","options":[{"label":"Yes"},{"label":"No"}]}]}`
 
 // askRig is a manager with the Lark bot paired and its interaction history kept (fleetMem), as nudgeRig sets up
 // the rest. closed() is what the bot's card updates said so far.
@@ -612,7 +627,7 @@ func newAskRig(t *testing.T) *askRig {
 	t.Helper()
 	r := newNudgeRig(t)
 	mem := newFleetMem()
-	s := withSettings(t, r.f, New(Options{Hub: r.f, Store: func() Store { return mem }, Logf: testLogf(t), Devices: hookDevs{r.d, r}}))
+	s := withSettings(t, r.f, New(Options{Hub: r.f, Store: func() Store { return mem }, Logf: testLogf(t), Devices: hookDevs(r.d, r)}))
 	s.fleet.interactions = map[string]*pending{}
 	s.setLarkNow(func() time.Time { return r.now })
 	var mu sync.Mutex
@@ -704,6 +719,7 @@ type outboundMemoryStore struct {
 	failOutcome  bool
 	claims       map[string]string
 	identityRead chan struct{}
+	afterRecord  func() error // runs after RecordSentAsUser records a row, outside auditMu; its error fails the call
 }
 
 func (st *outboundMemoryStore) Setting(ctx context.Context, key string, out any) (bool, error) {
@@ -762,7 +778,12 @@ func (st *outboundMemoryStore) CompareSetting(ctx context.Context, key string, r
 	return true, st.PutSetting(ctx, key, value)
 }
 
-func (st *outboundMemoryStore) RecordSentAsUser(_ context.Context, row db.SentAsUser) (int64, error) {
+func (st *outboundMemoryStore) RecordSentAsUser(_ context.Context, row db.SentAsUser) (id int64, err error) {
+	defer func() {
+		if err == nil && st.afterRecord != nil {
+			err = st.afterRecord()
+		}
+	}()
 	st.auditMu.Lock()
 	defer st.auditMu.Unlock()
 	if st.failAudit {
@@ -787,9 +808,9 @@ func (st *outboundMemoryStore) SetSentAsUserSettlement(_ context.Context, id int
 	if st.failOutcome {
 		return errors.New("outcome write failed")
 	}
-	var through map[string]string
+	through := map[string]any{}
 	_ = json.Unmarshal(st.audit[id-1].LetThrough, &through)
-	wasPending := through["outcome"] == "" || through["outcome"] == "pending"
+	wasPending := through["outcome"] == nil || through["outcome"] == "" || through["outcome"] == "pending"
 	through["outcome"] = outcome
 	st.audit[id-1].LetThrough, _ = json.Marshal(through)
 	if ref := proto.CleanMessageRef(messageRef); ref != "" && st.audit[id-1].MessageRef == "" {
@@ -945,41 +966,43 @@ func postOutboundSettingsCard(t *testing.T, s *Service, body string) proto.Inter
 
 var errQuestionWrite = errors.New("question storage unavailable")
 
-type questionFaultStore struct {
-	*fleetMem
+// questionFaults are the faults of the question stores (store): failed or skipped interaction writes, and an outcome
+// write held from entered until release.
+type questionFaults struct {
 	mu                                 sync.Mutex
 	failInsert, failFinish, skipFinish bool
 	entered, release                   chan struct{}
 	finishCount                        int
 }
 
-func (m *questionFaultStore) InsertInteraction(ctx context.Context, ix proto.Interaction) error {
-	m.mu.Lock()
-	fail := m.failInsert
-	m.mu.Unlock()
-	if fail {
-		return errQuestionWrite
-	}
-	return m.fleetMem.InsertInteraction(ctx, ix)
-}
-
-func (m *questionFaultStore) FinishInteraction(ctx context.Context, id, status string, r *proto.Resolution) error {
-	m.mu.Lock()
-	fail, skip, entered, release := m.failFinish, m.skipFinish, m.entered, m.release
-	m.entered, m.release = nil, nil
-	m.finishCount++
-	m.mu.Unlock()
-	if entered != nil {
-		close(entered)
-		<-release
-	}
-	if fail {
-		return errQuestionWrite
-	}
-	if skip {
-		return nil
-	}
-	return m.fleetMem.FinishInteraction(ctx, id, status, r)
+// store is m with q's faults.
+func (q *questionFaults) store(m *fleetMem) *fleetOver {
+	return &fleetOver{fleetMem: m, insertInteraction: func(ctx context.Context, ix proto.Interaction) error {
+		q.mu.Lock()
+		fail := q.failInsert
+		q.mu.Unlock()
+		if fail {
+			return errQuestionWrite
+		}
+		return m.InsertInteraction(ctx, ix)
+	}, finishInteraction: func(ctx context.Context, id, status string, r *proto.Resolution) error {
+		q.mu.Lock()
+		fail, skip, entered, release := q.failFinish, q.skipFinish, q.entered, q.release
+		q.entered, q.release = nil, nil
+		q.finishCount++
+		q.mu.Unlock()
+		if entered != nil {
+			close(entered)
+			<-release
+		}
+		if fail {
+			return errQuestionWrite
+		}
+		if skip {
+			return nil
+		}
+		return m.FinishInteraction(ctx, id, status, r)
+	}}
 }
 
 func requestTestPiece(t *testing.T, service *Service, root Todo, title string, after ...string) Todo {
@@ -1016,4 +1039,32 @@ func requestTestSetup(t *testing.T, env *todoEnv) Todo {
 	env.f.launcherList = []proto.Launcher{{Name: "claude", Agent: "claude"}}
 	setSettings(t, env.s, func(settings *Settings) { settings.Main = "conv1" })
 	return env.create("Search")
+}
+
+type toolSendResult struct {
+	out string
+	err error
+}
+
+func startMessageSendCard(t *testing.T, s *Service, machine, session, raw string) (proto.Interaction, <-chan toolSendResult) {
+	t.Helper()
+	done := make(chan toolSendResult, 1)
+	go func() {
+		out, err := s.runTool(context.Background(), machine, session, "message_send", json.RawMessage(raw))
+		done <- toolSendResult{out, err}
+	}()
+	card, ok := awaitCard(s)
+	if !ok {
+		t.Fatal("missing message_send card")
+	}
+	return card, done
+}
+
+// lastAudit is the last sent-as-user row the store kept, with its let_through.
+func (st *outboundMemoryStore) lastAudit() (db.SentAsUser, map[string]string) {
+	st.auditMu.Lock()
+	defer st.auditMu.Unlock()
+	var lt map[string]string
+	_ = json.Unmarshal(st.audit[len(st.audit)-1].LetThrough, &lt)
+	return st.audit[len(st.audit)-1], lt
 }

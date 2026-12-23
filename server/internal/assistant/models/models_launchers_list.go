@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
@@ -46,16 +47,13 @@ func (c *Component) ListLaunchersWith(ctx context.Context, d assistantwire.Devic
 	if opts.Refresh() {
 		// Retry starts a real scan. Reserve part of the same budget for the last node snapshot if the scan is slow
 		// or fails. Execution recovery uses machineLaunchersOn and requires a successful scan.
-		reserve := min(time.Second, LauncherSyncTimeout/2)
-		rctx, stop := context.WithTimeout(cctx, LauncherSyncTimeout-reserve)
+		rctx, stop := context.WithTimeout(cctx, LauncherSyncTimeout-min(PickerSlack(), LauncherSyncTimeout/2))
 		err = c.CachedLauncherList(rctx, d.ID, launcherlist.ReadIn("").WithRefresh(true), &res)
 		stop()
-		if err != nil && cctx.Err() == nil {
-			var cached LauncherListing
-			cacheErr := c.host.Call(cctx, d.ID, assistantwire.DeviceLaunchersList, map[string]any{"cache_only": true}, &cached)
-			if cacheErr == nil && len(cached.Launchers) > 0 {
-				return cached, nil
-			}
+		var held LauncherListing
+		if err != nil && cctx.Err() == nil &&
+			c.host.Call(cctx, d.ID, assistantwire.DeviceLaunchersList, map[string]any{"cache_only": true}, &held) == nil && len(held.Launchers) > 0 {
+			return held, nil
 		}
 	} else {
 		err = c.CachedLauncherList(cctx, d.ID, opts, &res)
@@ -122,10 +120,16 @@ func (c *Component) LauncherViews(ctx context.Context) []LauncherView {
 }
 
 func (c *Component) launcherViewsOf(ctx context.Context, zshrc []ZshrcLaunchers) []LauncherView {
-	return c.LauncherViewsFrom(ctx, zshrc, c.StoredLaunchers(ctx))
+	_, draft := ctx.Value(ManagedSnapshotKey{}).([]StoredLauncher)
+	_, snapshot := inheritanceSnapshotFrom(ctx)
+	return c.launcherViewsFrom(ctx, zshrc, c.StoredLaunchers(ctx), !draft && !snapshot)
 }
 
 func (c *Component) LauncherViewsFrom(ctx context.Context, zshrc []ZshrcLaunchers, stored []StoredLauncher) []LauncherView {
+	return c.launcherViewsFrom(ctx, zshrc, stored, false)
+}
+
+func (c *Component) launcherViewsFrom(ctx context.Context, zshrc []ZshrcLaunchers, stored []StoredLauncher, syncModels bool) []LauncherView {
 	var out []LauncherView
 	checkedMachines := []string{}
 	agyAssistantMachines := []string{}
@@ -175,10 +179,15 @@ func (c *Component) LauncherViewsFrom(ctx context.Context, zshrc []ZshrcLauncher
 		}
 	}
 	managed := map[string]bool{}
+	bindings := sync.OnceValue(func() map[string][]string { return c.gatewayModelBindings(ctx) })
 	for _, l := range stored {
 		managed[l.Name] = true
-		v := c.launcherView(l)
-		if l.Kind != "api" {
+		var state assistantwire.GatewayModelSyncState
+		if syncModels {
+			l, state = c.gatewayModelSnapshot(ctx, l, false, false)
+		}
+		v := c.gatewayLauncherView(l, state, bindings)
+		if l.Kind != "api" && l.Kind != proto.KindFallback {
 			switch l.Agent {
 			case "omp":
 				v.assistantMachines = []string{}
@@ -238,8 +247,10 @@ func (c *Component) LauncherViewsFrom(ctx context.Context, zshrc []ZshrcLauncher
 				v.builtinCompanion = true
 			}
 			agent := viewAgent(LauncherView{Name: l.Name, Agent: l.Agent})
-			// agy on remote agents runs only in a terminal pane; the node refuses model requests through it.
-			if modelRunSourceSupported(l.Source, agent, l.BuiltinCompanion) && !l.RemoteAgent && !slices.Contains(v.ModelRunMachines, m.MachineID) {
+			// agy on remote agents runs only in a terminal pane; the node refuses model requests through it. ModelRun: the
+			// node answers model.run for this runtime launcher with its own CLI, an external agy companion on its own agy
+			// sign-in too (#28936).
+			if modelRunLauncherSupported(l) && !slices.Contains(v.ModelRunMachines, m.MachineID) {
 				v.ModelRunMachines = append(v.ModelRunMachines, m.MachineID)
 			}
 			if l.Assistant && !slices.Contains(v.assistantMachines, m.MachineID) {
@@ -260,8 +271,16 @@ func (c *Component) LauncherViewsFrom(ctx context.Context, zshrc []ZshrcLauncher
 		}
 	}
 	sort.Strings(names)
+	cursorMode := ""
 	for _, n := range names {
-		out = append(out, *byName[n])
+		v := *byName[n]
+		if v.Agent == "cursor" {
+			if cursorMode == "" {
+				cursorMode = c.CursorDefaultPermissionMode(ctx)
+			}
+			v.DefaultPermissionMode = cursorMode
+		}
+		out = append(out, v)
 	}
 	return out
 }
@@ -398,17 +417,18 @@ func (c *Component) MachineLaunchersFrom(ctx context.Context, machine string, re
 		!slices.ContainsFunc(out, func(l proto.Launcher) bool { return l.Name == "claude" }) {
 		out = append(out, proto.Launcher{Name: "claude", Source: "builtin", DisplayName: "Claude Code"})
 	}
-	agyAssistant := slices.ContainsFunc(res.Launchers, func(l proto.LauncherEnvelope) bool { return l.Agent == "agy" && l.Assistant })
-	agyPolicy := slices.ContainsFunc(res.Launchers, func(l proto.LauncherEnvelope) bool { return l.Agent == "agy" && l.Assistant && l.SupervisionPolicy })
-	agyBuiltin := slices.ContainsFunc(res.Launchers, func(l proto.LauncherEnvelope) bool { return l.Agent == "agy" && l.Assistant && l.BuiltinCompanion })
-	agyInboxPolicy := slices.ContainsFunc(res.Launchers, func(l proto.LauncherEnvelope) bool {
-		return l.Agent == "agy" && l.Assistant && l.BuiltinCompanion && l.InboxPolicy
-	})
-	agyGuestIsolation := slices.ContainsFunc(res.Launchers, func(l proto.LauncherEnvelope) bool {
-		return l.Agent == "agy" && l.Assistant && l.GuestIsolation
-	})
+	hasAgy := func(pred func(proto.LauncherEnvelope) bool) bool {
+		return slices.ContainsFunc(res.Launchers, func(l proto.LauncherEnvelope) bool { return l.Agent == "agy" && pred(l) })
+	}
+	agyAssistant := hasAgy(func(l proto.LauncherEnvelope) bool { return l.Assistant })
+	agyPolicy := hasAgy(func(l proto.LauncherEnvelope) bool { return l.Assistant && l.SupervisionPolicy })
+	agyBuiltin := hasAgy(func(l proto.LauncherEnvelope) bool { return l.Assistant && l.BuiltinCompanion })
+	agyInboxPolicy := hasAgy(func(l proto.LauncherEnvelope) bool { return l.Assistant && l.BuiltinCompanion && l.InboxPolicy })
+	agyGuestIsolation := hasAgy(func(l proto.LauncherEnvelope) bool { return l.Assistant && l.GuestIsolation })
+	agyEnforceReadonly := !res.HostRuntime && hasAgy(func(l proto.LauncherEnvelope) bool { return l.EnforceReadonly })
+	agyHere := hasAgy(func(l proto.LauncherEnvelope) bool { return l.RunHere })
 	for _, m := range managed {
-		if m.Kind == "api" {
+		if m.Kind == "api" || m.Kind == proto.KindFallback {
 			continue
 		}
 		out = append(out, proto.Launcher{Name: m.Name, BaseURL: m.BaseURL, Model: m.Model, Source: "persona", Agent: m.Agent,
@@ -417,8 +437,9 @@ func (c *Component) MachineLaunchersFrom(ctx context.Context, machine string, re
 			}),
 			Assistant: m.Agent == "agy" && agyAssistant, SupervisionPolicy: m.Agent == "agy" && agyPolicy,
 			BuiltinCompanion: m.Agent == "agy" && agyBuiltin, InboxPolicy: m.Agent == "agy" && agyInboxPolicy,
-			GuestIsolation: m.Agent == "agy" && agyGuestIsolation,
-			PromptOptional: m.Agent == "codex" && codexOptional, RunHere: m.Agent == "codex" && codexHere, Pi: m.PiAPI() != ""})
+			GuestIsolation: m.Agent == "agy" && agyGuestIsolation, EnforceReadonly: m.Agent == "agy" && agyEnforceReadonly,
+			PromptOptional: m.Agent == "codex" && codexOptional,
+			RunHere:        (m.Agent == "codex" && codexHere) || (m.Agent == "agy" && agyHere), Pi: m.PiAPI() != ""})
 	}
 	return out, res.HostRuntime
 }
@@ -453,6 +474,10 @@ func (c *Component) PickerLaunchersKnown(ctx context.Context, machine, host stri
 }
 
 func (c *Component) readPickerLaunchers(ctx context.Context, machine, host string) ([]assistantwire.ConfiguredLauncher, bool, error) {
+	if snapshot, ok := inheritanceSnapshotFrom(ctx); ok {
+		seen := snapshot.on(machine)
+		return c.pickerLaunchersSeen(ctx, machine, seen, false), seen != nil, nil
+	}
 	ls, _, known, err := c.MachineLaunchersOn(ctx, machine, host)
 	if err != nil {
 		return nil, false, err
@@ -462,15 +487,26 @@ func (c *Component) readPickerLaunchers(ctx context.Context, machine, host strin
 
 func (c *Component) pickerLaunchersFrom(ctx context.Context, machine string, ls []proto.Launcher) []assistantwire.ConfiguredLauncher {
 	discovered := make([]assistantwire.ConfiguredLauncher, 0, len(ls))
+	var counts map[string]int
+	if slices.ContainsFunc(ls, func(launcher proto.Launcher) bool { return launcher.ProfileID != "" }) {
+		counts = make(map[string]int)
+		active, _ := c.host.NodeSessionsWhere(machine, proto.ActiveAgySession)
+		for _, session := range active {
+			counts[session.Launcher]++
+		}
+	}
 	for _, l := range ls {
+		if proto.IsAgyAccountLauncher(l.Name) {
+			l.ActiveSessions = counts[l.Name]
+		}
 		discovered = append(discovered, assistantwire.ConfiguredLauncher{Launcher: l})
 	}
 	return SessionLaunchers(discovered, c.host.Hello(ctx).Models.Launchers[machine])
 }
 
 // AssistantPickerLaunchers bounds live shell discovery to the launcher sync deadline. If the shell is slow to start,
-// the machine's last known shell launchers and scoped Persona providers can still populate the main chat's menu,
-// including providers that cannot run here and why.
+// what the node already holds (its runtimes connected now included), the machine's last known shell launchers and
+// scoped Persona providers can still populate the main chat's menu, including providers that cannot run here and why.
 func (c *Component) AssistantPickerLaunchers(ctx context.Context, d assistantwire.Device, refresh bool, lang i18n.Lang) (picker, fits []assistantwire.ConfiguredLauncher, unavailable []UnavailableLauncher, err error) {
 	var syncErr error
 	if d.ExternalInventory {
@@ -485,26 +521,25 @@ func (c *Component) AssistantPickerLaunchers(ctx context.Context, d assistantwir
 			if ctx.Err() != nil || apierr.NodeCode(syncErr) != "timeout" {
 				return nil, nil, nil, syncErr
 			}
-			listing = LauncherListing{} // the saved snapshot was requested without an engine host
+			// cache_only: the node's last scan and its runtimes connected now (a refresh asked it already). Saved runtimes are
+			// not proof of a connection; last-seen shell launchers fill in only when the node names none, which approximates
+			// "no scan yet" (a scan would drop a removed alias, but one that found no shell launcher lets them back too).
+			if !refresh { // listing is empty: the read failed
+				cctx, cancel := context.WithTimeout(ctx, PickerSlack())
+				_ = c.host.Call(cctx, d.ID, assistantwire.DeviceLaunchersList, map[string]any{"cache_only": true}, &listing)
+				cancel()
+			}
+			shell := func(l proto.Launcher) bool { return l.Source == "" || MachineSource(l.Source) }
 			lastSeen, _ := c.ZshrcLaunchersLastSeen(ctx)
-			if i := slices.IndexFunc(lastSeen, func(m ZshrcLaunchers) bool { return m.MachineID == d.ID }); i >= 0 {
-				// A saved runtime advertisement does not establish that the runtime is still connected.
+			if i := slices.IndexFunc(lastSeen, func(m ZshrcLaunchers) bool { return m.MachineID == d.ID }); i >= 0 && !slices.ContainsFunc(listing.Launchers, shell) {
 				for _, l := range lastSeen[i].Launchers {
-					if l.Source == "" || MachineSource(l.Source) {
+					if shell(l) && !slices.ContainsFunc(listing.Launchers, func(h proto.Launcher) bool { return h.Name == l.Name }) {
 						listing.Launchers = append(listing.Launchers, l)
 					}
 				}
 			}
 		}
-		res := MachineLauncherListing{
-			Launchers:   make([]proto.LauncherEnvelope, 0, len(listing.Launchers)),
-			HostRuntime: listing.HostRuntime,
-		}
-		for _, l := range listing.Launchers {
-			res.Launchers = append(res.Launchers, proto.LauncherEnvelope(l))
-		}
-		launchers, _ := c.MachineLaunchersFrom(ctx, d.ID, res, true)
-		picker = c.pickerLaunchersFrom(ctx, d.ID, launchers)
+		picker = c.pickerLaunchersSeen(ctx, d.ID, listing.Launchers, true) // no engine host: never a host runtime
 	}
 	fits, err = c.AssistantLaunchersOf(ctx, d.ID, picker)
 	if err != nil {
@@ -661,6 +696,16 @@ func (c *Component) ResolveLauncherModel(ctx context.Context, machine, launcher,
 	if c.isCustomModel(ctx, machine, launcher, model) {
 		return model, true
 	}
+	// Keep the logical base until the caller supplies the requested effort.
+	rows := c.cachedLauncherModelRows(ctx, machine, launcher)
+	if match := proto.ResolveCatalogModelEffort(rows, model, "", proto.CatalogResolveOptions{AllowDefaultEffort: true, AllowAliasMatch: true}); match.Matched {
+		return model, true
+	}
+	if l, managed := c.ManagedNamed(ctx, launcher); managed {
+		if matched, ok := c.resolveSyncedGatewayCatalogModel(ctx, l, model); ok {
+			return matched, true
+		}
+	}
 	return "", false
 }
 
@@ -687,6 +732,7 @@ func (s *Component) declaredLauncherModels(ctx context.Context, machine, launche
 func (s *Component) LauncherModelSet(ctx context.Context, machine, launcher string) map[string]bool {
 	key := launcherModelCacheKey(ctx, machine, launcher)
 	c := &s.models
+	started := time.Now()
 	c.CacheMu.Lock()
 	if c.CacheAt != nil && time.Since(c.CacheAt[key]) < 5*time.Minute {
 		set := c.Have[key]
@@ -731,6 +777,10 @@ func (s *Component) LauncherModelSet(ctx context.Context, machine, launcher stri
 		return nil
 	}
 	c.CacheMu.Lock()
+	if c.modelRowsChanged.After(started) {
+		c.CacheMu.Unlock()
+		return set
+	}
 	if c.CacheAt == nil {
 		c.CacheAt, c.Have = map[string]time.Time{}, map[string]map[string]bool{}
 	}
@@ -769,19 +819,52 @@ func (s *Component) LauncherModelResolution(ctx context.Context, machine, launch
 // AskLauncherModels is machine's node's /model list of launcher name (node/launcher_models.go), with the models of
 // the plugin gateway behind it, one row per model (oneRowPerModel). A Claude Code row no one gave levels (not Claude
 // Code, not the provider's saved models) takes the catalog's for its model (catalogClaudeEfforts), unless the provider
-// explicitly declared it takes no effort (NoEffort); a typed one keeps none, as the apps offer every level for it.
+// explicitly declared it takes no effort (NoEffort). WithCustomModels adds remembered typed IDs afterwards.
 // Each row's price is its model's reference price (modelPrice: the catalog's, else OpenRouter's list).
 func (s *Component) AskLauncherModels(ctx context.Context, machine, name string, refresh bool) (proto.LauncherModels, error) {
+	started := time.Now()
 	res, err := s.LauncherModelRows(ctx, machine, name, refresh)
 	if err != nil {
 		return res, err
 	}
-	res = s.oneRowPerModel(ctx, name, s.presetModels(ctx, machine, name, res))
+	l, managed := s.ManagedNamed(ctx, name)
+	storedLauncher := l
+	if res.Agent == "" && managed && l.AgentType() == "agy" {
+		res.Agent = "agy"
+	}
+	if managed && canSyncGatewayModels(l) && (res.Agent == "" || res.Agent == l.AgentType()) {
+		l, _ = s.gatewayModelSnapshot(ctx, l, false, false)
+		if l.GatewayCatalog != nil {
+			if bindings := s.gatewayModelBindings(ctx); bindings != nil {
+				catalogRows, _ := reconcileGatewayCatalog(l, bindings[l.Name])
+				if len(storedLauncher.Models) > 0 {
+					// Usage surfaces (chat/new-Agent picker) offer only the checked selection, enriched from the
+					// catalog, plus models currently bound to a purpose or a tier slot. The full catalog stays in
+					// LauncherView.CatalogModels for the settings browser (#25509 conflated the two).
+					l.Models = offeredGatewayModels(l, catalogRows, bindings[l.Name])
+				} else {
+					// A managed launcher with no saved static selection stays passthrough and exposes its
+					// dynamically synced gateway catalog instead of narrowing to a single default slot.
+					l.Models = catalogRows
+				}
+				res = gatewayLauncherModelRows(res, l)
+			} else {
+				l.GatewayCatalog = nil // the active bindings could not be read; keep the old list for this read
+			}
+		}
+	} else {
+		l.GatewayCatalog = nil
+	}
+	// Antigravity accepts only its own concrete IDs. Channel aliases also carry
+	// gateway recommendations, which cannot add to or rename the runtime rows.
+	if res.Agent != "agy" {
+		res = s.oneRowPerModel(ctx, name, s.presetModels(ctx, machine, name, res, l, managed))
+	}
 	res = s.ApplyChannelModelEdges(ctx, name, res)
 	claude := res.Agent == "" || res.Agent == "claude"
 	var saved map[string]proto.ProviderModel
 	if claude && !proto.IsExternalLauncher(name) {
-		if l, ok := s.ManagedNamed(ctx, name); ok && (l.Kind != "api" || MessagesAPI(l.API)) {
+		if managed && (l.Kind != "api" || MessagesAPI(l.API)) {
 			saved = savedProviderModels(l)
 		}
 	}
@@ -792,18 +875,80 @@ func (s *Component) AskLauncherModels(ctx context.Context, machine, name string,
 			id = m.Resolved
 		}
 		res.Models[i].Price = s.modelPrice(id)
-		if claude && len(m.Efforts) == 0 && !m.Custom && !savedModelForEffort(saved, m).NoEffort {
-			res.Models[i].Efforts = catalogClaudeEfforts(id)
+		if claude && !m.Custom && !savedModelForEffort(saved, m).NoEffort {
+			if len(m.Efforts) == 0 {
+				res.Models[i].Efforts = catalogClaudeEfforts(id)
+			}
+			// A CLI picker can acknowledge levels the model silently drops. Only narrow exact Claude
+			// entries, not inherited generations, mapped variants, or another runtime's catalog.
+			if !proto.IsExternalLauncher(name) && len(m.EffortModels) == 0 && len(m.EffortOptions) == 0 && strings.HasPrefix(normalizeCatalogID(id), "claude-") {
+				if row, ok := CatalogModel(id); ok && row.InheritedFrom == "" && (row.NoEffort || len(row.Efforts) > 0) {
+					out := &res.Models[i]
+					out.NoEffort = row.NoEffort
+					out.Efforts = slices.DeleteFunc(slices.Clone(out.Efforts), func(e string) bool {
+						return row.NoEffort || !slices.Contains(row.Efforts, e)
+					})
+					if !slices.Contains(out.Efforts, out.DefaultEffort) {
+						out.DefaultEffort = ""
+					}
+				}
+			}
 		}
 	}
-	s.CacheLauncherModelRows(ctx, machine, name, res.Models)
+	res.ModelPolicy = s.launcherModelPolicy(ctx, name, storedLauncher, managed, res)
+	// Older nodes may omit effort_rule / effort_options on Cursor catalogs; backfill them here so clients do not need
+	// per-agent rules while rolling upgrades are in flight.
+	if res.Agent == "cursor" {
+		if res.EffortRule == "" {
+			res.EffortRule = proto.EffortRuleListed
+		}
+		for i, m := range res.Models {
+			if !m.Custom && len(m.EffortOptions) == 0 && len(m.Efforts) > 0 {
+				opts := make([]proto.ModelEffortOption, 0, len(m.Efforts))
+				for _, level := range m.Efforts {
+					opts = append(opts, proto.ModelEffortOption{ID: proto.EffortID(level), Model: m.EffortModels[level]})
+				}
+				res.Models[i].EffortOptions = opts
+			}
+		}
+	}
+	s.cacheLauncherModelRows(ctx, machine, name, res.Models, started)
 	s.cacheLauncherLocalDefault(ctx, machine, name, res.Agent, res.LocalDefault)
 	return res, nil
+}
+
+// launcherModelPolicy returns whether name accepts only listed models ("fixed") or any model ID ("passthrough").
+func (s *Component) launcherModelPolicy(ctx context.Context, name string, l StoredLauncher, managed bool, res proto.LauncherModels) proto.ModelPolicyMode {
+	if res.Locked != "" || proto.IsExternalLauncher(name) {
+		return proto.ModelPolicyFixed
+	}
+	if managed {
+		agent := cmp.Or(res.Agent, l.AgentType())
+		if agent != "claude" && agent != "codex" {
+			return proto.ModelPolicyFixed
+		}
+		chName := cmp.Or(l.ChannelAlias, l.Channel, l.Name)
+		if catalog, ok := s.channelCatalog(ctx); ok {
+			if i := slices.IndexFunc(catalog, func(c StoredChannel) bool { return c.Name == chName }); i >= 0 {
+				return proto.EffectiveModelPolicy(catalog[i].ModelPolicy, catalog[i].Models)
+			}
+		}
+		p := managedProtocol(l.ManagedLauncher, MergeRuntimeCaps(BuiltinRuntimeCaps(), nil))
+		return proto.EffectiveModelPolicy(nil, channelModels(l.Models, p))
+	}
+	if res.Agent != "" && res.Agent != "claude" && res.Agent != "codex" {
+		return proto.ModelPolicyFixed
+	}
+	return proto.ModelPolicyPassthrough
 }
 
 const launcherModelRowsTTL = 30 * time.Minute
 
 func (s *Component) CacheLauncherModelRows(ctx context.Context, machine, launcher string, models []proto.AgentModel) {
+	s.cacheLauncherModelRows(ctx, machine, launcher, models, time.Now())
+}
+
+func (s *Component) cacheLauncherModelRows(ctx context.Context, machine, launcher string, models []proto.AgentModel, started time.Time) {
 	if machine == "" || launcher == "" || len(models) == 0 {
 		return
 	}
@@ -813,6 +958,7 @@ func (s *Component) CacheLauncherModelRows(ctx context.Context, machine, launche
 			continue
 		}
 		m.Efforts = slices.Clone(m.Efforts)
+		m.EffortOptions = slices.Clone(m.EffortOptions)
 		copied = append(copied, m)
 	}
 	if len(copied) == 0 {
@@ -821,11 +967,42 @@ func (s *Component) CacheLauncherModelRows(ctx context.Context, machine, launche
 	key := launcherModelCacheKey(ctx, machine, launcher)
 	c := &s.models
 	c.CacheMu.Lock()
+	if c.modelRowsChanged.After(started) {
+		c.CacheMu.Unlock()
+		return
+	}
 	if c.Rows == nil {
 		c.Rows, c.RowsAt = map[string][]proto.AgentModel{}, map[string]time.Time{}
 	}
 	c.Rows[key], c.RowsAt[key] = copied, time.Now()
 	c.CacheMu.Unlock()
+}
+
+func (s *Component) invalidateGatewayModelRows(name string) {
+	c := &s.models
+	c.CacheMu.Lock()
+	defer c.CacheMu.Unlock()
+	c.modelRowsChanged = time.Now()
+	match := func(key string) bool {
+		_, rest, _ := strings.Cut(key, "\x00")
+		launcher, _, _ := strings.Cut(rest, "\x00")
+		return launcher == name
+	}
+	for key := range c.CacheAt {
+		if match(key) {
+			delete(c.CacheAt, key)
+			delete(c.Have, key)
+			delete(c.declared, key)
+			delete(c.aliases, key)
+			delete(c.defaults, key)
+		}
+	}
+	for key := range c.RowsAt {
+		if match(key) {
+			delete(c.RowsAt, key)
+			delete(c.Rows, key)
+		}
+	}
 }
 
 // cachedLauncherModelRows returns previously fetched model rows for machine/launcher without calling any node.
@@ -914,11 +1091,14 @@ func (s *Component) ApplyChannelModelEdges(ctx context.Context, name string, res
 	ch := channels[idx].upgradeLegacy(caps).supply()
 	out := make([]proto.AgentModel, 0, len(res.Models))
 	for _, m := range res.Models {
+		cm, listed := findListedChannelModel(ch, m)
+		if listed && !m.Custom {
+			m.OwnedBy = cm.OwnedBy
+		}
 		if m.Default || m.Custom || m.ID == "" || strings.EqualFold(m.ID, "default") {
 			out = append(out, m)
 			continue
 		}
-		cm, listed := findListedChannelModel(ch, m)
 		if !listed {
 			if len(rc.Families) > 0 {
 				if fam := proto.ModelFamily(proto.ChannelModel{}, cmp.Or(m.Resolved, m.ID)); fam != "" && !slices.Contains(rc.Families, fam) {
@@ -991,7 +1171,15 @@ func (h launcherListHost) ConnectedAt(machine string) time.Time {
 }
 func (h launcherListHost) SyncTimeout() time.Duration { return LauncherSyncTimeout }
 func (h launcherListHost) Fetch(ctx context.Context, machine, host string, refresh bool) (json.RawMessage, error) {
-	return h.s.fetchLauncherListRaw(ctx, machine, host, refresh)
+	asked := time.Now().UTC() // the computer answers no earlier: the account it names was signed in after this
+	raw, err := h.s.fetchLauncherListRaw(ctx, machine, host, refresh)
+	if err == nil && host == "" {
+		var res MachineLauncherListing
+		if json.Unmarshal(raw, &res) == nil {
+			h.s.forgetPreviousAgyAccountQuota(ctx, machine, res.Launchers, asked)
+		}
+	}
+	return raw, err
 }
 
 func (c *Component) InvalidateLauncherListCache(machine string) {

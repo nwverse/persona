@@ -2,10 +2,48 @@
 // Ported from apple/Persona/Views/Chat/AssistantModelSheet.swift and web/src/lib/conversation-switch.ts.
 // Strict ArkTS compatible and host-testable.
 
-import { legacyProduct } from './WireCompatibility';
+import { legacyProduct } from './WireCompatibility.ts';
+import {
+  driverProviderAgent,
+  foldKnownDriverId,
+  resolveDriver,
+  resolveDriverDisplayTitle
+} from './DriverDescriptor.ts';
+import type { DriverDescriptorWire } from './DriverDescriptor.ts';
 
 export const ASSISTANT_MODEL_PICK_FEATURE: string = 'assistant_model_pick';
+export const ASSISTANT_MODEL_PICK_PIN_FEATURE: string = 'assistant_model_pick_pin';
 export const ASSISTANT_SEGMENTS_FEATURE: string = 'assistant_segments';
+export const ASSISTANT_NEW_SEGMENT_FEATURE: string = 'assistant_new_segment';
+
+export type SegmentCarryMode = 'summary' | 'none';
+
+export interface NewSegmentEligibilityInput {
+  readonly supportsNewSegment: boolean;
+  readonly demo?: boolean;
+  readonly isAssistantConversation: boolean;
+  readonly isMainChat: boolean;
+  readonly isBackgroundSupervisor: boolean;
+  readonly archived: boolean;
+  readonly guest: boolean;
+  readonly paneId: string;
+  readonly isSubagent: boolean;
+  readonly viewerRole: string;
+}
+
+export interface NewSegmentBusyInput {
+  readonly starting: boolean;
+  readonly status: string;
+  readonly compactionRunning: boolean;
+  readonly switchPending: boolean;
+}
+
+export interface NewSegmentRequestInput {
+  readonly machineId: string;
+  readonly operationId: string;
+  readonly expectedEpoch: number;
+  readonly carry: string;
+}
 
 export type AssistantChoiceSource = 'pick' | 'default' | 'own' | 'running';
 export type AssistantDefaultRule = 'main' | 'supervise' | 'own';
@@ -16,9 +54,11 @@ export interface AssistantPickState {
   effort: string;
   runtime: string;
   channel: string;
+  pinned?: boolean;
 }
 
 export interface AssistantSessionSnapshot {
+  requestedModel?: string;
   launcher: string;
   model: string;
   effort: string;
@@ -27,6 +67,7 @@ export interface AssistantSessionSnapshot {
   sourceInstanceId: string;
   isCodex: boolean;
   pick?: AssistantPickState;
+  driver?: DriverDescriptorWire;
 }
 
 export interface LauncherDefaultConfig {
@@ -45,6 +86,7 @@ export interface AssistantLauncherOption {
   assistant: boolean;
   supervisionPolicy: boolean;
   unavailableReason: string;
+  driver?: DriverDescriptorWire;
 }
 
 export interface AssistantLauncherCatalog {
@@ -59,10 +101,12 @@ export interface AssistantModelOption {
   description: string;
   resolved: string;
   isDefault: boolean;
+  launcherDefault?: boolean;
   disabled: boolean;
   unavailableUntil: string;
   efforts: string[];
   aliases: string[];
+  ownedBy?: string;
 }
 
 export interface AssistantEffectiveSetup {
@@ -93,50 +137,31 @@ export interface AssistantSwitchRequestInput {
   allowOfflineSource?: boolean;
 }
 
-const KNOWN_ENGINES: ReadonlySet<string> = new Set([
-  'claude', 'codex', 'agy', 'pi', 'opencode', 'omp', 'dsh',
-  'grok', 'gemini', 'qwen', 'kimi', 'droid', 'cursor', 'traex'
-]);
-
-const ENGINE_ALIASES: Record<string, string> = {
-  'claudecode': 'claude',
-  'codexcli': 'codex',
-  'codexapp': 'codex',
-  'antigravity': 'agy',
-  'antigravitycli': 'agy',
-  'googleantigravity': 'agy',
-  'geminicli': 'gemini',
-  'cursoragent': 'cursor',
-  'piweb': 'pi',
-  'trae': 'traex',
-  'traecli': 'traex',
-  'traeagent': 'traex',
-  'ohmypi': 'omp',
-  'deepseek': 'dsh',
-  'deepseekharness': 'dsh',
-  'grokbuild': 'grok',
-  'grokchat': 'grok',
-  'grokcli': 'grok',
-  'kimicli': 'kimi'
-};
-
-export function normalizeAgentID(raw: string): string {
-  const id = (raw || '').trim().toLowerCase();
-  const compacted = id.replace(/[\s._-]+/g, '');
-  const aliased = ENGINE_ALIASES[compacted];
-  if (aliased) return aliased;
-  return id || 'claude';
+export function normalizeAgentID(raw: string, descriptor?: DriverDescriptorWire): string {
+  if (descriptor) {
+    const resolved = resolveDriver({ agent: raw, driver: descriptor });
+    if (resolved.id) return resolved.id.toLowerCase();
+  }
+  const known = foldKnownDriverId(raw);
+  if (known) return known;
+  return (raw || '').trim().toLowerCase() || 'claude';
 }
 
-function knownEngineOrEmpty(raw: string, emptyIsClaude: boolean = false): string {
+export function knownEngineOrEmpty(
+  raw: string,
+  emptyIsClaude: boolean = false,
+  descriptor?: DriverDescriptorWire
+): string {
+  if (descriptor) {
+    const resolved = resolveDriver({ agent: raw, driver: descriptor });
+    if (resolved.id) return resolved.id.toLowerCase();
+  }
   if (!raw || !raw.trim()) return emptyIsClaude ? 'claude' : '';
-  const id = normalizeAgentID(raw);
-  return KNOWN_ENGINES.has(id) ? id : '';
+  return foldKnownDriverId(raw);
 }
 
 function providerAgent(raw: string, provider: string): string {
-  if (raw.trim().toLowerCase() === 'paseo' && provider.trim()) return provider.trim();
-  return raw.trim();
+  return driverProviderAgent(raw, provider);
 }
 
 export function defaultRuleForConversation(
@@ -152,6 +177,35 @@ export function defaultRuleForConversation(
 
 export function pickerAvailable(assistant: boolean, features: readonly string[] | undefined): boolean {
   return assistant && Array.isArray(features) && features.includes(ASSISTANT_MODEL_PICK_FEATURE);
+}
+
+/** Whether a conversation is a Persona Assistant conversation by Main chat identity or session `assistant` flag (#25881). */
+export function isAssistantSession(isMain: boolean, sessionAssistant: boolean): boolean {
+  return isMain || sessionAssistant;
+}
+
+/** Whether a chat screen hosts an Assistant conversation regardless of whether opened from Assistant or Agents (#25881). */
+export function isAssistantConversation(pageIsAssistant: boolean, isMain: boolean, sessionAssistant: boolean): boolean {
+  return pageIsAssistant || isAssistantSession(isMain, sessionAssistant);
+}
+
+/** Passthrough execution routes (`execution:<channel>:<runtime>`) attest supervision only on `claude` / `codex` (#25856). */
+export function routeSupervisionPolicy(runtime: string | undefined | null): boolean {
+  const clean = (runtime || '').trim().toLowerCase();
+  return clean === 'claude' || clean === 'codex';
+}
+
+/** Keeps the currently running launcher/route pickable under supervision while locking other non-attesting targets (#25856). */
+export function isLauncherPickableUnderSupervision(
+  target: AssistantLauncherOption,
+  runningLauncher: string,
+  supervisionRequired: boolean
+): boolean {
+  if (!supervisionRequired) return true;
+  const active = (runningLauncher || '').trim();
+  if (active && target.name.trim() === active) return true;
+  if (target.name.trim().startsWith('execution:')) return routeSupervisionPolicy(target.runtimeAgent);
+  return launcherSupervisionPolicy(target);
 }
 
 export function sessionEngine(session: AssistantSessionSnapshot | undefined): string {
@@ -176,16 +230,21 @@ export function sessionActualLauncher(session: AssistantSessionSnapshot): string
   return '';
 }
 
-export function isOtherEngine(sessionAgent: string, targetAgent: string): boolean {
-  const s = knownEngineOrEmpty(sessionAgent, false);
-  const t = knownEngineOrEmpty(targetAgent, true);
+export function isOtherEngine(
+  sessionAgent: string,
+  targetAgent: string,
+  sessionDriver?: DriverDescriptorWire,
+  targetDriver?: DriverDescriptorWire
+): boolean {
+  const s = knownEngineOrEmpty(sessionAgent, false, sessionDriver);
+  const t = knownEngineOrEmpty(targetAgent, true, targetDriver);
   if (!s || !t) return false;
   return s !== t;
 }
 
 export function switchNeeded(session: AssistantSessionSnapshot, target: AssistantLauncherOption): boolean {
   if (session.launcher && session.launcher === target.name) return false;
-  if (normalizeAgentID(sessionEngine(session)) !== normalizeAgentID(launcherEngine(target))) return true;
+  if (normalizeAgentID(sessionEngine(session)) !== normalizeAgentID(launcherEngine(target), target.driver)) return true;
   if (session.launcher.startsWith('persona_ext_') || target.name.startsWith('persona_ext_')) return true;
   const src = target.source || '';
   const runtimeTarget = !['', 'persona', legacyProduct, 'zshrc', 'path', 'builtin'].includes(src);
@@ -208,24 +267,8 @@ export function launcherSupervisionPolicy(target: AssistantLauncherOption): bool
   return target.assistant && target.supervisionPolicy;
 }
 
-export function otherEngineName(runtimeAgent: string): string {
-  const trimmed = (runtimeAgent || '').trim();
-  const kind = knownEngineOrEmpty(trimmed, true);
-  if (kind === 'claude') return 'Claude Code';
-  if (kind === 'codex') return 'Codex';
-  if (kind === 'agy') return 'Antigravity CLI';
-  if (kind === 'gemini') return 'Gemini CLI';
-  if (kind === 'cursor') return 'Cursor';
-  if (kind === 'omp') return 'Oh My Pi';
-  if (kind === 'traex') return 'Trae CLI';
-  if (kind === 'opencode') return 'opencode';
-  if (kind === 'pi') return 'pi';
-  if (kind === 'dsh') return 'DSH';
-  if (kind === 'grok') return 'Grok';
-  if (kind === 'qwen') return 'Qwen';
-  if (kind === 'kimi') return 'Kimi';
-  if (kind === 'droid') return 'Droid';
-  return trimmed || 'Claude Code';
+export function otherEngineName(runtimeAgent: string, descriptor?: DriverDescriptorWire): string {
+  return resolveDriverDisplayTitle({ agent: runtimeAgent, driver: descriptor }, 'launcher');
 }
 
 export function mergeMainCatalog(
@@ -268,10 +311,14 @@ export function effectiveAssistantSetup(
     return {
       launcher: session.pick.launcher.trim(),
       model: session.pick.model.trim(),
-      effort: session.pick.effort.trim() || session.effort.trim(),
+      effort: session.pick.effort.trim(),
       source: 'pick',
       picked: true
     };
+  }
+  if (session && session.requestedModel !== undefined) {
+    return { launcher: sessionActualLauncher(session) || 'claude', model: session.requestedModel, effort: session.effort,
+      source: 'running', picked: false };
   }
   if (session && rule !== 'own') {
     const def = rule === 'supervise'
@@ -337,18 +384,21 @@ export function selectionAliases(models: readonly AssistantModelOption[]): Recor
 export function selectedModelForLauncher(
   setup: AssistantEffectiveSetup,
   launcherName: string,
-  aliases: Record<string, string>,
-  configuredModel: string = ''
+  aliases: Record<string, string>
 ): string | undefined {
   if (setup.launcher !== launcherName) return undefined;
   const model = setup.model.trim();
-  if (!model) return configuredModel.trim();
+  if (!model) return '';
   const mapped = aliases[model.toLowerCase()];
   return mapped !== undefined ? mapped : model;
 }
 
 export function visibleLauncherModels(models: readonly AssistantModelOption[], locked: boolean): AssistantModelOption[] {
-  return models.filter((item: AssistantModelOption) => !item.disabled && (!locked || item.isDefault));
+  const enabled = models.filter((item: AssistantModelOption) => !item.disabled);
+  if (!locked) return enabled;
+  const placeholder = enabled.find((item: AssistantModelOption) => item.isDefault);
+  if (placeholder) return [placeholder];
+  return enabled.filter((item: AssistantModelOption) => item.launcherDefault === true);
 }
 
 export function configuredFallback(
@@ -368,7 +418,8 @@ export function buildModelPickBody(
   effort: string,
   runtime: string = '',
   channel: string = '',
-  machineId: string = ''
+  machineId: string = '',
+  pinned?: boolean
 ): Record<string, Object> {
   const body: Record<string, Object> = {};
   body['launcher'] = launcher.trim();
@@ -377,7 +428,32 @@ export function buildModelPickBody(
   if (runtime.trim()) body['runtime'] = runtime.trim();
   if (channel.trim()) body['channel'] = channel.trim();
   if (machineId.trim()) body['machine_id'] = machineId.trim();
+  if (pinned === true) body['pinned'] = true;
   return body;
+}
+
+/** Body for pinning or unpinning a conversation's own model pick (`PUT .../model`). */
+export function buildModelPickPinBody(pinned: boolean, machineId: string = ''): Record<string, Object> {
+  const body: Record<string, Object> = { pinned: pinned === true };
+  if (machineId.trim()) body['machine_id'] = machineId.trim();
+  return body;
+}
+
+/**
+ * Classifies a `PUT .../model` refusal requesting an explicit connection switch with handoff (#33942).
+ * Only a switch-capable conversation where the hub delivered nothing (`delivered === "none"`) qualifies.
+ */
+export function isExplicitSwitchHandoffRequired(
+  status: number,
+  _code: string,
+  reason: string,
+  delivered: string,
+  canSwitch: boolean
+): boolean {
+  if (!canSwitch || status !== 409) return false;
+  const r = (reason || '').trim().toLowerCase();
+  const d = (delivered || '').trim().toLowerCase();
+  return r === 'explicit_switch_required' && d === 'none';
 }
 
 /** Strict payload builder matching server's `DisallowUnknownFields` switch contract (`logical_switch.go`). */
@@ -426,4 +502,59 @@ export function mapModelPickError(status: number, code: string, userMessage: str
   if (status === 403) return 'permission_denied';
   if (userMessage && userMessage.trim()) return userMessage.trim();
   return 'failed';
+}
+
+const SEGMENT_OPERATION_ID_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+
+export function isValidSegmentCarry(value: string): boolean {
+  return value === 'summary' || value === 'none';
+}
+
+export function canStartNewSegment(input: NewSegmentEligibilityInput): boolean {
+  if (!input.supportsNewSegment && input.demo !== true) return false;
+  if (!input.isAssistantConversation) return false;
+  if (input.isMainChat || input.isBackgroundSupervisor) return false;
+  if (input.archived || input.guest || input.isSubagent) return false;
+  if ((input.paneId || '').trim().length > 0) return false;
+  return input.viewerRole === 'full';
+}
+
+export function isNewSegmentBusy(input: NewSegmentBusyInput): boolean {
+  const status = (input.status || '').trim().toLowerCase();
+  return input.starting || status === 'working' || status === 'blocked' ||
+    input.compactionRunning || input.switchPending;
+}
+
+export type NewSegmentHttpFailureKind = 'uncertain' | 'definitive_409' | 'definitive';
+
+export interface NewSegmentHttpFailureInput {
+  readonly status?: number;
+  readonly resultUnknown?: boolean;
+  readonly resultPending?: boolean;
+}
+
+/** Classify HTTP failures for new-segment mutation before dropping pinned idempotency state. */
+export function classifyNewSegmentHttpFailure(input: NewSegmentHttpFailureInput): NewSegmentHttpFailureKind {
+  if (input.resultPending === true || input.resultUnknown === true) return 'uncertain';
+  const status = typeof input.status === 'number' && Number.isFinite(input.status) ? Math.floor(input.status) : 0;
+  if (status <= 0 || status === 408 || status === 429 || status >= 500) return 'uncertain';
+  if (status === 409) return 'definitive_409';
+  if (status >= 400 && status < 500) return 'definitive';
+  return 'uncertain';
+}
+
+/** Strict payload builder for `POST /api/v1/assistant/conversations/{id}/new-segment`. Fail-closed on carry/epoch/opId. */
+export function buildNewSegmentRequest(input: NewSegmentRequestInput): Record<string, Object> | undefined {
+  const machineId = (input.machineId || '').trim();
+  const operationId = (input.operationId || '').trim();
+  const carry = (input.carry || '').trim();
+  if (!machineId || !SEGMENT_OPERATION_ID_RE.test(operationId)) return undefined;
+  if (!Number.isSafeInteger(input.expectedEpoch) || input.expectedEpoch < 1) return undefined;
+  if (!isValidSegmentCarry(carry)) return undefined;
+  const body: Record<string, Object> = {};
+  body['machine_id'] = machineId;
+  body['operation_id'] = operationId;
+  body['expected_epoch'] = input.expectedEpoch;
+  body['carry'] = carry;
+  return body;
 }

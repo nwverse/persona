@@ -16,10 +16,10 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/managerconf"
 	"github.com/nwverse/persona/server/internal/pgdocker"
+	"github.com/nwverse/persona/server/internal/update"
 )
 
 // A manager as a service of its own (docs/assistant/managers.md, "Commands"): on Linux the systemd user unit
@@ -41,6 +41,8 @@ type env struct {
 	getenv func(string) string
 	// version is what a program says to `version -v` (update.BuildOf when nil).
 	version func(ctx context.Context, path string) (string, error)
+	// inspectPID reads a Linux process's /proc/<pid>/exe (update.InspectLinuxProcessExe when nil).
+	inspectPID func(pid int) (exe string, deleted bool, info os.FileInfo, ok bool)
 
 	// The manager's own Postgres (database.go): docker, a free port on 127.0.0.1, a connection check.
 	docker   pgdocker.Runner
@@ -57,7 +59,8 @@ func newEnv(stdout io.Writer) *env {
 			out, err := exec.CommandContext(ctx, name, args...).CombinedOutput()
 			return string(out), err
 		},
-		docker: pgdocker.RunCommand, freePort: pgdocker.FreeLoopbackPort, ping: pingPostgres, dbWait: 30 * time.Second}
+		inspectPID: update.InspectLinuxProcessExe,
+		docker:     pgdocker.RunCommand, freePort: pgdocker.FreeLoopbackPort, ping: pingPostgres, dbWait: 30 * time.Second}
 	if u, err := user.Current(); err == nil {
 		e.user = u.Username
 	}
@@ -167,7 +170,7 @@ func servicePlist(id, bin, dir, home string) string {
 }
 
 // dirFlag parses [--dir D] and finds the manager: D, or the one manager of this machine.
-func dirFlag(e *env, name string, args []string) (string, *assistant.ManagerConfig, error) {
+func dirFlag(e *env, name string, args []string) (string, *managerconf.ManagerConfig, error) {
 	fs := flag.NewFlagSet("manager "+name, flag.ContinueOnError)
 	fs.SetOutput(e.stdout)
 	dir := fs.String("dir", "", i18n.T(e.l(), "manager-cli.flag_dir"))
@@ -187,7 +190,7 @@ func dirFlag(e *env, name string, args []string) (string, *assistant.ManagerConf
 	if d, err = filepath.Abs(d); err != nil {
 		return "", nil, err
 	}
-	c, err := assistant.ReadManagerConfig(d)
+	c, err := managerconf.ReadManagerConfig(d)
 	if err != nil {
 		return "", nil, withTerminalCause(i18n.T(e.l(), "manager-cli.dir_invalid", i18n.Args{"directory": d, "error": err}), err)
 	}
@@ -298,7 +301,7 @@ func cmdUninstall(ctx context.Context, e *env, args []string) error {
 
 // uninstallDatabase stops the manager's own database container, keeping its volume, or with purge removes both; a
 // database it was given is never touched. It says what it did.
-func (e *env) uninstallDatabase(ctx context.Context, dir string, c *assistant.ManagerConfig, purge bool) string {
+func (e *env) uninstallDatabase(ctx context.Context, dir string, c *managerconf.ManagerConfig, purge bool) string {
 	if c.DatabaseContainer == "" {
 		if c.DatabaseURL != "" {
 			return i18n.T(e.l(), "manager-cli.uninstall_database_given")
@@ -316,14 +319,14 @@ func (e *env) uninstallDatabase(ctx context.Context, dir string, c *assistant.Ma
 		return i18n.T(e.l(), "manager-cli.uninstall_database_remove_failed", i18n.Args{"container": pg.Name, "volume": pg.Volume, "error": err})
 	}
 	c.DatabaseURL, c.DatabaseContainer = "", ""
-	if err := assistant.WriteManagerConfig(dir, *c); err != nil {
+	if err := managerconf.WriteManagerConfig(dir, *c); err != nil {
 		return i18n.T(e.l(), "manager-cli.uninstall_database_config_failed", i18n.Args{"container": pg.Name, "volume": pg.Volume, "error": err})
 	}
 	return i18n.T(e.l(), "manager-cli.uninstall_database_removed", i18n.Args{"container": pg.Name, "volume": pg.Volume})
 }
 
 // removeService stops and removes the manager's service; one that was never installed is fine.
-func (e *env) removeService(ctx context.Context, c *assistant.ManagerConfig) error {
+func (e *env) removeService(ctx context.Context, c *managerconf.ManagerConfig) error {
 	if err := e.checkCompatibleService(c.ID); err != nil {
 		return err
 	}
@@ -383,7 +386,7 @@ func cmdStatus(ctx context.Context, e *env, args []string) error {
 		return nil
 	}
 	for _, d := range dirs {
-		c, err := assistant.ReadManagerConfig(d)
+		c, err := managerconf.ReadManagerConfig(d)
 		if err != nil {
 			fmt.Fprint(e.stdout, i18n.T(e.l(), "manager-cli.status_config_error", i18n.Args{"directory": d, "error": err}))
 			continue

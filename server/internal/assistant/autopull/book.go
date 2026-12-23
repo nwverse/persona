@@ -47,12 +47,19 @@ type turnMark struct {
 
 // StatusSnapshot is a point-in-time read-only copy of Book fields for self-check.
 type StatusSnapshot struct {
-	lastSweepAt      time.Time
-	lastSweepOutcome assistantwire.SelfCheckAutopullOutcome
-	lastWake         map[string]time.Time
-	lastDirOutcome   map[string]dirSweep
-	cooldown         time.Duration
+	recovery             assistantwire.SelfCheckStallRecovery
+	idle                 assistantwire.SelfCheckIdleCapacity
+	firstSweepAt         time.Time
+	lastSweepAt          time.Time
+	lastSweepOutcome     assistantwire.SelfCheckAutopullOutcome
+	lastQuotaLimitDetail *assistantwire.SelfCheckAutopullQuotaLimitDetail
+	lastWake             map[string]time.Time
+	lastDirOutcome       map[string]dirSweep
+	cooldown             time.Duration
 }
+
+// FirstSweepAt returns the timestamp of the first sweep this process recorded; zero before any sweep.
+func (s StatusSnapshot) FirstSweepAt() time.Time { return s.firstSweepAt }
 
 // LastSweepAt returns the timestamp of the most recent sweep.
 func (s StatusSnapshot) LastSweepAt() time.Time { return s.lastSweepAt }
@@ -60,6 +67,11 @@ func (s StatusSnapshot) LastSweepAt() time.Time { return s.lastSweepAt }
 // LastSweepOutcome returns the global outcome of the most recent sweep.
 func (s StatusSnapshot) LastSweepOutcome() assistantwire.SelfCheckAutopullOutcome {
 	return s.lastSweepOutcome
+}
+
+// LastQuotaLimitDetail returns a defensive copy of the latest recorded quota-limit detail, if any.
+func (s StatusSnapshot) LastQuotaLimitDetail() *assistantwire.SelfCheckAutopullQuotaLimitDetail {
+	return CloneQuotaDetail(s.lastQuotaLimitDetail)
 }
 
 // LastWake returns the last wake timestamp recorded for dirID.
@@ -113,24 +125,35 @@ func NewDeletedTodoEvent(id, notes, directionID, supervisor, origin string, land
 // replenish state cache, sweep outcomes, and fair round-robin cursor.
 // Book.mu is a strict leaf lock: never held across store, RPC, or logging I/O.
 type Book struct {
-	mu                  sync.Mutex
-	persistMu           sync.Mutex
-	lastWake            map[string]time.Time
-	quietTurns          map[string]turnMark
-	replenishTurns      map[string]turnMark
-	replenishState      map[string]replenishDirState
-	replenishLoaded     bool
-	lastSweepAt         time.Time
-	lastSweepOutcome    assistantwire.SelfCheckAutopullOutcome
-	lastDirOutcome      map[string]dirSweep
-	cursor              int
-	running             bool
-	now                 func() time.Time
-	interval            time.Duration
-	cooldown            time.Duration
-	maxPerTick          int
-	replenishCooldown   time.Duration
-	replenishMaxPerTick int
+	recovery             assistantwire.SelfCheckStallRecovery
+	incidents            map[string]incident
+	recoveryDirty        bool
+	mu                   sync.Mutex
+	persistMu            sync.Mutex
+	lastWake             map[string]time.Time
+	quietTurns           map[string]turnMark
+	replenishTurns       map[string]turnMark
+	replenishState       map[string]replenishDirState
+	replenishLoaded      bool
+	firstSweepAt         time.Time
+	lastSweepAt          time.Time
+	lastSweepOutcome     assistantwire.SelfCheckAutopullOutcome
+	lastQuotaLimitDetail *assistantwire.SelfCheckAutopullQuotaLimitDetail
+	lastDirOutcome       map[string]dirSweep
+	cursor               int
+	running              bool
+	now                  func() time.Time
+	interval             time.Duration
+	cooldown             time.Duration
+	maxPerTick           int
+	replenishCooldown    time.Duration
+	replenishMaxPerTick  int
+
+	// Platform-idle consumption history and debounce state. Guarded by mu.
+	idleLastCheck     time.Time
+	idleQuota         []idleQuotaSample
+	idleFirstEligible time.Time
+	idle              assistantwire.SelfCheckIdleCapacity
 }
 
 // Now returns the current time using any injected clock or time.Now.
@@ -485,7 +508,9 @@ func (b *Book) EnsureReplenishLoaded(ctx context.Context, st SettingStore, logf 
 		return false
 	}
 	b.mu.Lock()
+	flushMerged := false
 	if !b.replenishLoaded {
+		flushMerged = len(b.replenishState) > 0
 		if b.replenishState == nil {
 			b.replenishState = map[string]replenishDirState{}
 		}
@@ -499,6 +524,9 @@ func (b *Book) EnsureReplenishLoaded(ctx context.Context, st SettingStore, logf 
 		b.replenishLoaded = true
 	}
 	b.mu.Unlock()
+	if flushMerged {
+		b.SaveReplenishState(ctx, st, logf)
+	}
 	return true
 }
 
@@ -641,8 +669,8 @@ func (b *Book) RecordReplenishTodoDeleted(ctx context.Context, st SettingStore, 
 // replenishDirSnapshot returns a cloned snapshot of dirID's replenish state.
 func (b *Book) replenishDirSnapshot(dirID string) replenishDirState {
 	b.mu.Lock()
+	defer b.mu.Unlock()
 	entry := b.replenishState[dirID]
-	b.mu.Unlock()
 	return replenishDirState{
 		LastWakeAt:    entry.LastWakeAt,
 		TodoIDs:       slices.Clone(entry.TodoIDs),
@@ -691,11 +719,15 @@ func (b *Book) StatusSnapshot() StatusSnapshot {
 		cd = DirectionCooldown
 	}
 	return StatusSnapshot{
-		lastSweepAt:      b.lastSweepAt,
-		lastSweepOutcome: b.lastSweepOutcome,
-		lastWake:         lastWake,
-		lastDirOutcome:   lastDir,
-		cooldown:         cd,
+		idle:                 b.idle,
+		recovery:             b.recovery,
+		firstSweepAt:         b.firstSweepAt,
+		lastSweepAt:          b.lastSweepAt,
+		lastSweepOutcome:     b.lastSweepOutcome,
+		lastQuotaLimitDetail: CloneQuotaDetail(b.lastQuotaLimitDetail),
+		lastWake:             lastWake,
+		lastDirOutcome:       lastDir,
+		cooldown:             cd,
 	}
 }
 
@@ -927,6 +959,34 @@ func (b *Book) ClearReplenishTurn(canonMachine, sessionID string) {
 	deleteTurnMarks(b.replenishTurns, canonMachine, sid, key, false)
 }
 
+func turnMarkActive(m map[string]turnMark, canonMachine, sid, key string, now time.Time) bool {
+	if len(m) == 0 {
+		return false
+	}
+	if canonMachine != "" {
+		for _, k := range [2]string{key, "\x00" + sid} {
+			if mark, ok := m[k]; ok {
+				if WithinRecentWindow(mark.at, now, TurnHoldMax) {
+					return true
+				}
+				delete(m, k)
+			}
+		}
+		return false
+	}
+	suffix := "\x00" + sid
+	for k, mark := range m {
+		if !strings.HasSuffix(k, suffix) {
+			continue
+		}
+		if WithinRecentWindow(mark.at, now, TurnHoldMax) {
+			return true
+		}
+		delete(m, k)
+	}
+	return false
+}
+
 // ReplenishTurnActive reports whether (canonMachine, sessionID) has a fresh replenishment turn mark.
 func (b *Book) ReplenishTurnActive(canonMachine, sessionID string) bool {
 	sid, key := turnKey(canonMachine, sessionID)
@@ -936,29 +996,7 @@ func (b *Book) ReplenishTurnActive(canonMachine, sessionID string) bool {
 	now := b.Now()
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if len(b.replenishTurns) == 0 {
-		return false
-	}
-	if canonMachine != "" {
-		if mark, ok := b.replenishTurns[key]; ok {
-			if WithinRecentWindow(mark.at, now, TurnHoldMax) {
-				return true
-			}
-			delete(b.replenishTurns, key)
-		}
-		return false
-	}
-	suffix := "\x00" + sid
-	for k, mark := range b.replenishTurns {
-		if !strings.HasSuffix(k, suffix) {
-			continue
-		}
-		if WithinRecentWindow(mark.at, now, TurnHoldMax) {
-			return true
-		}
-		delete(b.replenishTurns, k)
-	}
-	return false
+	return turnMarkActive(b.replenishTurns, canonMachine, sid, key, now)
 }
 
 // MarkQuietTurn marks (canonMachine, sessionID) as woken during quiet hours so non-P0 notifications are suppressed.
@@ -1001,29 +1039,7 @@ func (b *Book) QuietTurnActive(canonMachine, sessionID string) bool {
 	now := b.Now()
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if len(b.quietTurns) == 0 {
-		return false
-	}
-	if canonMachine != "" {
-		if mark, ok := b.quietTurns[key]; ok {
-			if WithinRecentWindow(mark.at, now, TurnHoldMax) {
-				return true
-			}
-			delete(b.quietTurns, key)
-		}
-		return false
-	}
-	suffix := "\x00" + sid
-	for k, mark := range b.quietTurns {
-		if !strings.HasSuffix(k, suffix) {
-			continue
-		}
-		if WithinRecentWindow(mark.at, now, TurnHoldMax) {
-			return true
-		}
-		delete(b.quietTurns, k)
-	}
-	return false
+	return turnMarkActive(b.quietTurns, canonMachine, sid, key, now)
 }
 
 // ConsumeQuietTurn clears and reports whether (canonMachine, sessionID) had an active quiet-hours mark.
@@ -1040,9 +1056,11 @@ func (b *Book) ConsumeQuietTurn(canonMachine, sessionID string) bool {
 	}
 	if canonMachine != "" {
 		mark, ok := b.quietTurns[key]
+		fallback, fallbackOK := b.quietTurns["\x00"+sid]
 		delete(b.quietTurns, key)
 		delete(b.quietTurns, "\x00"+sid)
-		return ok && WithinRecentWindow(mark.at, now, TurnHoldMax)
+		return (ok && WithinRecentWindow(mark.at, now, TurnHoldMax)) ||
+			(fallbackOK && WithinRecentWindow(fallback.at, now, TurnHoldMax))
 	}
 	suffix := "\x00" + sid
 	active := false
@@ -1060,11 +1078,25 @@ func (b *Book) ConsumeQuietTurn(canonMachine, sessionID string) bool {
 
 // RecordSweep stores the latest overall and per-direction sweep outcomes.
 func (b *Book) RecordSweep(now time.Time, globalOutcome assistantwire.SelfCheckAutopullOutcome, dirOutcomes map[string]assistantwire.SelfCheckAutopullOutcome) {
+	b.RecordSweepWithQuota(now, globalOutcome, dirOutcomes, nil)
+}
+
+// RecordSweepWithQuota stores the latest overall and per-direction sweep outcomes along with
+// a defensive copy of detail when globalOutcome is SelfCheckAutopullQuotaLimit (clearing it otherwise).
+func (b *Book) RecordSweepWithQuota(now time.Time, globalOutcome assistantwire.SelfCheckAutopullOutcome, dirOutcomes map[string]assistantwire.SelfCheckAutopullOutcome, detail *assistantwire.SelfCheckAutopullQuotaLimitDetail) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	at := now.UTC()
+	if b.firstSweepAt.IsZero() {
+		b.firstSweepAt = at
+	}
 	b.lastSweepAt = at
 	b.lastSweepOutcome = globalOutcome
+	if globalOutcome == assistantwire.SelfCheckAutopullQuotaLimit {
+		b.lastQuotaLimitDetail = CloneQuotaDetail(detail)
+	} else {
+		b.lastQuotaLimitDetail = nil
+	}
 	if len(dirOutcomes) > 0 {
 		if b.lastDirOutcome == nil {
 			b.lastDirOutcome = make(map[string]dirSweep, len(dirOutcomes))

@@ -1,5 +1,6 @@
 import { Wire } from './Wire';
-import type { EngineSwitchContext } from '../core/EngineSwitch';
+import type { EngineSwitchContext } from '../core/EngineSwitch.ts';
+import { engineSwitchOf } from '../core/EngineSwitch.ts';
 
 export const legacyProduct: string = 'jarvis';
 export const legacyContextTag: string = 'jarvis-context';
@@ -27,6 +28,12 @@ export function hasExtensionSlots(features: string[]): boolean {
 }
 export function extensionSlotsPath(features: string[]): string {
   return '/api/v1/' + (features.includes('extensions') ? 'extensions' : 'plugins') + '/-/ui?placement=nav_page';
+}
+export function extensionSidePanelSlotsPath(features: string[]): string {
+  return '/api/v1/' + (features.includes('extensions') ? 'extensions' : 'plugins') + '/-/ui?placement=side_panel';
+}
+export function extensionAllSlotsPath(features: string[]): string {
+  return '/api/v1/' + (features.includes('extensions') ? 'extensions' : 'plugins') + '/-/ui';
 }
 export function extensionIdentity(data: Record<string, Object>): string { return Wire.text(data, 'extension') || Wire.text(data, 'plugin'); }
 export function extensionCatalogueEvent(kind: string): boolean {
@@ -60,7 +67,10 @@ function workspaceBlock(source: Record<string, Object>, tag: string): string {
 function contextBlock(source: Record<string, Object>, tag: string): string {
   const title = wireContextAttribute(Wire.text(source, 'title'));
   const url = wireContextAttribute(Wire.text(source, 'url'));
-  return '<' + tag + ' kind="context" title="' + title + '" url="' + url + '">\n' +
+  const fields = Wire.text(source, 'direction_id') ? ['direction_id', 'conversation_id', 'session_id', 'machine_id', 'manager'] : [];
+  const attrs = fields.filter((key: string) => !!Wire.text(source, key))
+    .map((key: string) => ' ' + key + '="' + wireContextAttribute(Wire.text(source, key)) + '"').join('');
+  return '<' + tag + ' kind="context" title="' + title + '" url="' + url + '"' + attrs + '>\n' +
     wireContextBody(Wire.text(source, 'text')) + '\n</' + tag + '>';
 }
 
@@ -98,21 +108,19 @@ function attrOf(attrs: string, name: string): string {
   return m ? unescapeAttr(m[1]).trim() : '';
 }
 
-export function messageDisplay(input: string): MessageDisplay {
+export function messageDisplay(input: string, collaborationRoles: boolean = false): MessageDisplay {
   const result = new MessageDisplay(); result.text = input;
   const titles: string[] = []; let remaining = input;
-  const engines = ['claude', 'codex', 'agy'];
   for (let index = 0; index < 32; index++) {
     const match = remaining.match(/^<(persona-context|jarvis-context)\b([^>]*)>([\s\S]*?)<\/(persona-context|jarvis-context)>\s*/);
     if (!match || match[1] !== match[4]) break;
     const tag = match[1], attrs = match[2], body = match[3];
     const kind = attrOf(attrs, 'kind');
     if (tag === 'persona-context' && kind === 'engine-switch') {
-      const from = attrOf(attrs, 'from').toLowerCase(), to = attrOf(attrs, 'to').toLowerCase();
-      if (from && to && from !== to && engines.includes(from) && engines.includes(to)) {
-        if (!result.engineSwitch) {
-          result.engineSwitch = { from, to, model: attrOf(attrs, 'model'), resumed: attrOf(attrs, 'resumed') === '1', text: body.trim() };
-        }
+      const engineSwitch = engineSwitchOf(kind, attrs, body, collaborationRoles);
+      if (engineSwitch && !result.engineSwitch) result.engineSwitch = engineSwitch;
+      // Compact envelopes may include role data when the feature has been turned off.
+      if (engineSwitch || attrOf(attrs, 'handoff_id')) {
         remaining = remaining.slice(match[0].length);
         continue;
       }

@@ -2,15 +2,51 @@ package assistant
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
 
+	approvalops "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/modapi"
 )
+
+func switchTestModule(t *testing.T, s *Service, id string, on bool) {
+	t.Helper()
+	state := assistantwire.ModuleSwitchStateDisabled
+	if on {
+		state = assistantwire.ModuleSwitchStateEnabled
+	}
+	body := fmt.Sprintf(`{"module":%q,"state":%q}`, id, state)
+	r := httptest.NewRequestWithContext(t.Context(), http.MethodPut, assistantwire.ModulesPath, strings.NewReader(body))
+	r.Header.Set(assistantwire.ManagerHeader, s.managerIdentity())
+	r.Header.Set(RoleHeader, roleFull)
+	w := httptest.NewRecorder()
+	s.ServeHTTP(w, r)
+	if w.Code != http.StatusOK || slices.Contains(s.moduleFeatures(), "module."+id) != on {
+		t.Fatalf("switch %s to %s: %d %s, features %v", id, state, w.Code, w.Body, s.moduleFeatures())
+	}
+}
+
+func TestSecondOpinionBuildSurface(test *testing.T) {
+	service := newTestService(test, newFakeHub())
+	if service.moduleKernel(test.Context()).Loaded("second-opinion") {
+		test.Fatal("legacy module still loaded")
+	}
+	count := 0
+	for _, route := range service.Routes() {
+		if strings.Contains(route, assistantwire.SecondOpinionPath+"/") {
+			count++
+		}
+	}
+	if count != 4 {
+		test.Fatalf("reserved review routes=%d, want 4", count)
+	}
+}
 
 func TestModuleSwitchHTTP(t *testing.T) {
 	const defaultOn = "default-on-test"
@@ -67,21 +103,25 @@ func TestModuleSwitchHTTP(t *testing.T) {
 				tc.method, tc.path, tc.selector, tc.role, tc.body, w.Code, w.Body, tc.status)
 		}
 	}
-	if saved, err := s.getModuleSwitch(t.Context()); err != nil || saved != `{"disabled":[]}` {
+	if saved, err := s.moduleChanges.JSON(t.Context(), st); err != nil || saved != `{"disabled":[]}` {
 		t.Fatalf("refused requests changed the settings tool's view: %s, %v", saved, err)
 	}
+	change, err := s.setModuleSwitch(t.Context(), json.RawMessage(`{"disabled":["default-on-test"]}`))
+	mustDo(t, err)
 	if v := view(http.MethodPut, enable); !slices.Equal(v.Enabled, []string{taskWorkspaceID}) || !v.RestartRequired || slices.Contains(v.Loaded, taskWorkspaceID) {
 		t.Fatalf("saving the module while the Task Kernel defaults on = %+v", v)
+	}
+	if _, err := change.apply(t.Context()); !errors.Is(err, approvalops.ErrStale) {
+		t.Fatalf("applying an earlier replacement after PUT returned %v, want stale approval", err)
 	}
 	s = newService()
 	if v := view(http.MethodGet, ""); v.RestartRequired || !slices.Contains(v.Loaded, taskWorkspaceID) {
 		t.Fatalf("loaded after restart = %+v", v)
 	}
 	mustDo(t, st.PutSetting(t.Context(), settingsKey, map[string]bool{"tasks_kernel": false}))
-	if v := view(http.MethodGet, ""); !v.RestartRequired || !slices.Contains(v.Loaded, taskWorkspaceID) {
-		t.Fatalf("loaded experiment with Tasks Kernel switched off = %+v", v)
+	if v := view(http.MethodGet, ""); v.RestartRequired || !slices.Contains(v.Loaded, taskWorkspaceID) {
+		t.Fatalf("loaded module with a saved Tasks Kernel opt-out = %+v", v)
 	}
-	mustDo(t, st.PutSetting(t.Context(), settingsKey, map[string]bool{"tasks_kernel": true}))
 	const disableDefault = `{"module":"default-on-test","state":"disabled"}`
 	for range 2 {
 		if v := view(http.MethodPut, disableDefault); !v.RestartRequired || !slices.Equal(v.Disabled, []string{defaultOn}) ||

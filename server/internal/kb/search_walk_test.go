@@ -236,6 +236,7 @@ func TestSearchMatchesTheWalk(t *testing.T) {
 // The same on the benchmark archive: a hundred chats with a day file each for the same dates, where how the days of one
 // date are ordered depends on the sort.
 func TestSearchMatchesTheWalkOnTheArchive(t *testing.T) {
+	testkit.Slow(t, "searches a whole archive both ways (about 6 s)")
 	testkit.Slow(t, "builds the ~37k-file benchmark archive")
 	e := &Engine{Store: benchStore(t)}
 	compareSearch(t, "archive", e, []string{"周报 draft", "build"}, []int{1, 40, 500})
@@ -254,10 +255,10 @@ func TestSearchThroughASymlinkedDataDir(t *testing.T) {
 	}
 }
 
-func walkPaths(ents []*dirEnt) []string {
+func walkPaths(root string, ents []*dirEnt) []string {
 	var out []string
 	for _, d := range ents {
-		out = append(out, d.path)
+		out = append(out, d.fullPath(root))
 	}
 	return out
 }
@@ -300,21 +301,22 @@ func TestFindWalkKeepsWhatFindWorkedOut(t *testing.T) {
 	check := func(step string, e *Engine) {
 		t.Helper()
 		w := e.files()
-		if got, want := walkPaths(w.all), filesByWalk(e); !reflect.DeepEqual(got, want) {
+		if got, want := walkPaths(e.Store.Dir, w.all), filesByWalk(e); !reflect.DeepEqual(got, want) {
 			t.Fatalf("%s:\n got %v\nwant %v", step, got, want)
 		}
 		for _, d := range w.all {
-			rel, _ := filepath.Rel(e.Store.Dir, d.path)
+			path := d.fullPath(e.Store.Dir)
+			rel, _ := filepath.Rel(e.Store.Dir, path)
 			key := ""
 			if kind, id, ok := entryOf(rel); ok && shown(kind, rel) {
 				key = kind + "/" + id
 			}
 			got := ""
-			if d.kind != "" {
-				got = d.kind + "/" + d.id
+			if d.kind() != "" {
+				got = d.kind() + "/" + d.id
 			}
-			if d.rel != filepath.ToSlash(rel) || got != key || d.name != filepath.Base(d.path) {
-				t.Fatalf("%s: %s kept as rel %q entry %q name %q, want %q %q", step, d.path, d.rel, got, d.name, filepath.ToSlash(rel), key)
+			if d.rel != filepath.ToSlash(rel) || got != key || d.name != filepath.Base(path) {
+				t.Fatalf("%s: %s kept as rel %q entry %q name %q, want %q %q", step, path, d.rel, got, d.name, filepath.ToSlash(rel), key)
 			}
 		}
 	}

@@ -10,14 +10,18 @@ import (
 
 // Named identifier types for Feishu video conferencing (VC) bot APIs and events.
 type (
-	MeetingID  string
-	CallID     string
-	OpenID     string
-	EventID    string
-	SentenceID string
-	MessageID  string
-	ShareID    string
-	VersionID  string
+	MeetingID   string
+	CallID      string
+	OpenID      string
+	EventID     string
+	SentenceID  string
+	MessageID   string
+	ShareID     string
+	VersionID   string
+	DocObjType  string
+	DocToken    string
+	ChatMsgType string
+	ResourceKey string
 )
 
 // MeetingStatus is the meeting lifecycle state reported by GET /open-apis/vc/v1/meetings/{id}.
@@ -49,6 +53,20 @@ const (
 	ParticipantLeft   ParticipantAction = "left"
 )
 
+// ParticipantStatus is a meeting participant's lifecycle state reported by GET /open-apis/vc/v1/meetings/{id}.
+type ParticipantStatus int
+
+const (
+	ParticipantStatusUnknown   ParticipantStatus = 0
+	ParticipantStatusCalling   ParticipantStatus = 1
+	ParticipantStatusInMeeting ParticipantStatus = 2
+	ParticipantStatusRinging   ParticipantStatus = 3
+	ParticipantStatusLeft      ParticipantStatus = 4
+)
+
+// ParticipantUserRoom is MeetingParticipant.UserType for a meeting room's device (Feishu Rooms): a place, not a person.
+const ParticipantUserRoom = 2
+
 // ConfigureIssue is why applying or publishing meeting app permissions stopped.
 type ConfigureIssue string
 
@@ -76,6 +94,18 @@ var MeetingScopes = []string{
 	"vc:meeting.bot.realtime:write",
 }
 
+// OptionalMaterialScopes are optional tenant scopes that let the meeting bot read the text of
+// shared Feishu cloud documents (docx, wiki, sheets, bitable) and download in-meeting chat images.
+// They are never required to configure the bot or join a meeting; without them, shared materials
+// degrade cleanly to title, link, and an unreadable reason.
+var OptionalMaterialScopes = []string{
+	"docx:document:readonly",
+	"wiki:node:read",
+	"sheets:spreadsheet:readonly",
+	"bitable:app:readonly",
+	"im:resource",
+}
+
 // MeetingEvents are the schema-2.0 long-connection event types subscribed for meetings.
 var MeetingEvents = []string{
 	"vc.bot.meeting_invited_v1",
@@ -85,12 +115,23 @@ var MeetingEvents = []string{
 // ApplyURL builds the Open Platform one-click permission request link for an app's meeting scopes.
 // Returns "" when consoleBase or appID is empty (for example, an unknown private deployment).
 func ApplyURL(consoleBase, appID string) string {
+	return applyScopesURL(consoleBase, appID, MeetingScopes)
+}
+
+// MaterialApplyURL builds the Open Platform one-click permission request link for optional
+// shared-material reading scopes (docs, wiki, sheets, bitable, chat resources).
+// Returns "" when consoleBase or appID is empty.
+func MaterialApplyURL(consoleBase, appID string) string {
+	return applyScopesURL(consoleBase, appID, OptionalMaterialScopes)
+}
+
+func applyScopesURL(consoleBase, appID string, scopes []string) string {
 	base := strings.TrimRight(strings.TrimSpace(consoleBase), "/")
 	id := strings.TrimSpace(appID)
-	if base == "" || id == "" {
+	if base == "" || id == "" || len(scopes) == 0 {
 		return ""
 	}
-	return base + "/" + url.PathEscape(id) + "/auth?q=" + strings.Join(MeetingScopes, ",")
+	return base + "/" + url.PathEscape(id) + "/auth?q=" + strings.Join(scopes, ",")
 }
 
 // RealtimeEndpoint holds a pre-authenticated meeting realtime WebSocket URL returned by
@@ -147,11 +188,16 @@ type TranscriptItem struct {
 
 // ChatItem is one in-meeting chat message from GET /open-apis/vc/v1/bots/events.
 type ChatItem struct {
-	Sender       string    `json:"sender,omitempty"`
-	SenderOpenID OpenID    `json:"sender_open_id,omitempty"`
-	Text         string    `json:"text"`
-	TimeMs       int64     `json:"time_ms,omitempty"`
-	MessageID    MessageID `json:"message_id,omitempty"`
+	Sender       string      `json:"sender,omitempty"`
+	SenderOpenID OpenID      `json:"sender_open_id,omitempty"`
+	MsgType      ChatMsgType `json:"msg_type,omitempty"`
+	Text         string      `json:"text"`
+	ImageKey     ResourceKey `json:"image_key,omitempty"`
+	FileKey      ResourceKey `json:"file_key,omitempty"`
+	FileName     string      `json:"file_name,omitempty"`
+	Links        []string    `json:"links,omitempty"`
+	TimeMs       int64       `json:"time_ms,omitempty"`
+	MessageID    MessageID   `json:"message_id,omitempty"`
 }
 
 // ShareItem is one magic-share document event (started or ended) from GET /open-apis/vc/v1/bots/events.
@@ -160,8 +206,22 @@ type ShareItem struct {
 	ShareID        ShareID     `json:"share_id,omitempty"`
 	Title          string      `json:"title,omitempty"`
 	URL            string      `json:"url,omitempty"`
+	ObjType        DocObjType  `json:"obj_type,omitempty"`
+	FileToken      DocToken    `json:"file_token,omitempty"`
 	SharedBy       string      `json:"shared_by,omitempty"`
 	SharedByOpenID OpenID      `json:"shared_by_open_id,omitempty"`
+	TimeMs         int64       `json:"time_ms,omitempty"`
+}
+
+// SharedDoc is the result of attempting to read a shared Feishu cloud document with the bot's tenant token.
+// UnreadableReason is set when content could not be read (for example missing scope or no document access).
+type SharedDoc struct {
+	Title            string     `json:"title,omitempty"`
+	URL              string     `json:"url,omitempty"`
+	ObjType          DocObjType `json:"obj_type,omitempty"`
+	Token            DocToken   `json:"token,omitempty"`
+	Content          string     `json:"content,omitempty"`
+	UnreadableReason string     `json:"unreadable_reason,omitempty"`
 }
 
 // ParticipantEvent is a participant join or leave activity from GET /open-apis/vc/v1/bots/events.
@@ -169,6 +229,8 @@ type ParticipantEvent struct {
 	Action   ParticipantAction `json:"action"`
 	UserName string            `json:"user_name,omitempty"`
 	OpenID   OpenID            `json:"open_id,omitempty"`
+	EventID  EventID           `json:"event_id,omitempty"`
+	TimeMs   int64             `json:"time_ms,omitempty"`
 }
 
 // EventsPage is one page of parsed in-meeting events from GET /open-apis/vc/v1/bots/events.
@@ -184,22 +246,24 @@ type EventsPage struct {
 
 // MeetingParticipant is one participant returned by GET /open-apis/vc/v1/meetings/{id}.
 type MeetingParticipant struct {
-	UserName  string `json:"user_name,omitempty"`
-	OpenID    OpenID `json:"open_id,omitempty"`
-	UserType  int    `json:"user_type,omitempty"`
-	JoinTime  int64  `json:"join_time,omitempty"`
-	LeaveTime int64  `json:"leave_time,omitempty"`
+	UserName  string            `json:"user_name,omitempty"`
+	OpenID    OpenID            `json:"open_id,omitempty"`
+	UserType  int               `json:"user_type,omitempty"`
+	Status    ParticipantStatus `json:"status,omitempty"`
+	JoinTime  int64             `json:"join_time,omitempty"`
+	LeaveTime int64             `json:"leave_time,omitempty"`
 }
 
 // MeetingInfo is the meeting summary returned by GET /open-apis/vc/v1/meetings/{id}.
 type MeetingInfo struct {
-	MeetingID    MeetingID            `json:"meeting_id,omitempty"`
-	MeetingNo    string               `json:"meeting_no,omitempty"`
-	Topic        string               `json:"topic,omitempty"`
-	Status       MeetingStatus        `json:"status,omitempty"`
-	StartTime    int64                `json:"start_time,omitempty"`
-	EndTime      int64                `json:"end_time,omitempty"`
-	Participants []MeetingParticipant `json:"participants,omitempty"`
+	MeetingID        MeetingID            `json:"meeting_id,omitempty"`
+	MeetingNo        string               `json:"meeting_no,omitempty"`
+	Topic            string               `json:"topic,omitempty"`
+	Status           MeetingStatus        `json:"status,omitempty"`
+	StartTime        int64                `json:"start_time,omitempty"`
+	EndTime          int64                `json:"end_time,omitempty"`
+	ParticipantCount int                  `json:"participant_count,omitempty"`
+	Participants     []MeetingParticipant `json:"participants,omitempty"`
 }
 
 // Invite is a decoded vc.bot.meeting_invited_v1 event.
@@ -225,15 +289,16 @@ type Ended struct {
 
 // ConfigureResult is the response body of POST /api/v1/bots/feishu/meetings/configure.
 type ConfigureResult struct {
-	OK         bool           `json:"ok"`
-	Configured bool           `json:"configured"`
-	Published  bool           `json:"published"`
-	Skipped    bool           `json:"skipped,omitempty"`
-	VersionID  VersionID      `json:"version_id,omitempty"`
-	Issue      ConfigureIssue `json:"issue,omitempty"`
-	Reason     string         `json:"reason,omitempty"`
-	ApplyURL   string         `json:"apply_url,omitempty"`
-	ConsoleURL string         `json:"console_url,omitempty"`
+	OK               bool           `json:"ok"`
+	Configured       bool           `json:"configured"`
+	Published        bool           `json:"published"`
+	Skipped          bool           `json:"skipped,omitempty"`
+	VersionID        VersionID      `json:"version_id,omitempty"`
+	Issue            ConfigureIssue `json:"issue,omitempty"`
+	Reason           string         `json:"reason,omitempty"`
+	ApplyURL         string         `json:"apply_url,omitempty"`
+	MaterialApplyURL string         `json:"material_apply_url,omitempty"`
+	ConsoleURL       string         `json:"console_url,omitempty"`
 }
 
 // IsEndedStatus reports whether a status string returned by bots/events unambiguously indicates the meeting

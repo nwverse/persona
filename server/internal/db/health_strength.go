@@ -25,12 +25,12 @@ var (
 	ErrHealthStrengthDraftSettled = assistantwire.ErrHealthStrengthDraftSettled
 )
 
-const strengthExerciseColumns = `id::text, name, aliases, primary_muscles, secondary_muscles, equipment, weight_rule, setting, created_at, updated_at, deleted_at`
+const strengthExerciseColumns = `id::text, name, aliases, primary_muscles, secondary_muscles, equipment, weight_rule, setting, COALESCE(catalog_key, ''), created_at, updated_at, deleted_at`
 const strengthSetColumns = `id::text, exercise_id::text, weight::double precision, reps, warmup, at, workout_id::text, draft_id::text, seq, created_at, deleted_at`
 const strengthDraftColumns = `id::text, kind, status, revision, body, plan_day, conversation, machine_id, card_id, card_version, created_at, updated_at, settled_at`
 
 func scanStrengthExercise(row pgx.Row) (v StrengthExercise, err error) {
-	err = row.Scan(&v.ID, &v.Name, &v.Aliases, &v.Primary, &v.Secondary, &v.Equipment, &v.WeightRule, &v.Setting, &v.CreatedAt, &v.UpdatedAt, &v.DeletedAt)
+	err = row.Scan(&v.ID, &v.Name, &v.Aliases, &v.Primary, &v.Secondary, &v.Equipment, &v.WeightRule, &v.Setting, &v.CatalogKey, &v.CreatedAt, &v.UpdatedAt, &v.DeletedAt)
 	return
 }
 func scanStrengthSet(row pgx.Row) (v StrengthSet, err error) {
@@ -80,16 +80,43 @@ func (d *DB) HealthStrengthExerciseSave(ctx context.Context, v StrengthExercise)
 	if v.Secondary == nil {
 		v.Secondary = []string{}
 	}
-	saved, err = scanStrengthExercise(d.pool.QueryRow(ctx, `INSERT INTO health_strength_exercises (id,name,aliases,primary_muscles,secondary_muscles,equipment,weight_rule,setting)
- VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (id) DO UPDATE SET name=$2,aliases=$3,primary_muscles=$4,secondary_muscles=$5,equipment=$6,weight_rule=$7,setting=$8,updated_at=now() WHERE health_strength_exercises.deleted_at IS NULL RETURNING `+strengthExerciseColumns, v.ID, v.Name, v.Aliases, v.Primary, v.Secondary, v.Equipment, v.WeightRule, v.Setting))
+	err = pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+		if err := d.checkHealthWriteTx(ctx, tx); err != nil {
+			return err
+		}
+		var scanErr error
+		saved, scanErr = scanStrengthExercise(tx.QueryRow(ctx, `INSERT INTO health_strength_exercises (id,name,aliases,primary_muscles,secondary_muscles,equipment,weight_rule,setting)
+	 VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT (id) DO UPDATE SET name=$2,aliases=$3,primary_muscles=$4,secondary_muscles=$5,equipment=$6,weight_rule=$7,setting=$8,updated_at=now() WHERE health_strength_exercises.deleted_at IS NULL RETURNING `+strengthExerciseColumns, v.ID, v.Name, v.Aliases, v.Primary, v.Secondary, v.Equipment, v.WeightRule, v.Setting))
+		return scanErr
+	})
 	var pe *pgconn.PgError
 	if errors.As(err, &pe) && pe.Code == "23505" {
 		err = ErrHealthStrengthName
 	}
 	return saved, err == nil, err
 }
+
+// HealthStrengthExerciseLink changes only the reference on an active exercise. A normal save
+// cannot overwrite this column, and an editor opened on another device must still see the same link.
+func (d *DB) HealthStrengthExerciseLink(ctx context.Context, id, expected, key string) (bool, error) {
+	var tag pgconn.CommandTag
+	err := pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+		if err := d.checkHealthWriteTx(ctx, tx); err != nil {
+			return err
+		}
+		var err error
+		tag, err = tx.Exec(ctx, `UPDATE health_strength_exercises SET catalog_key=NULLIF($3,''),updated_at=now()
+	 WHERE id=$1 AND deleted_at IS NULL AND catalog_key IS NOT DISTINCT FROM NULLIF($2,'')`, id, expected, key)
+		return err
+	})
+	return tag.RowsAffected() != 0, err
+}
+
 func (d *DB) HealthStrengthExerciseDelete(ctx context.Context, id string) (changed bool, err error) {
 	err = pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+		if err := d.checkHealthWriteTx(ctx, tx); err != nil {
+			return err
+		}
 		if err := strengthLock(ctx, tx); err != nil {
 			return err
 		}
@@ -148,6 +175,9 @@ func strengthSetAddTx(ctx context.Context, tx pgx.Tx, sets []StrengthSet) ([]Str
 }
 func (d *DB) HealthStrengthSetAdd(ctx context.Context, sets []StrengthSet) (out []StrengthSet, err error) {
 	err = pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+		if err := d.checkHealthWriteTx(ctx, tx); err != nil {
+			return err
+		}
 		if err := strengthLock(ctx, tx); err != nil {
 			return err
 		}
@@ -158,6 +188,9 @@ func (d *DB) HealthStrengthSetAdd(ctx context.Context, sets []StrengthSet) (out 
 }
 func (d *DB) HealthStrengthSetUndo(ctx context.Context, id string) (saved *StrengthSet, changed bool, err error) {
 	err = pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+		if err := d.checkHealthWriteTx(ctx, tx); err != nil {
+			return err
+		}
 		if err := strengthLock(ctx, tx); err != nil {
 			return err
 		}
@@ -208,6 +241,9 @@ func (d *DB) HealthStrengthSetChanges(ctx context.Context, after int64, limit in
 }
 func (d *DB) HealthStrengthWorkoutAdd(ctx context.Context, w StrengthWorkout) (linked int, err error) {
 	err = pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+		if err := d.checkHealthWriteTx(ctx, tx); err != nil {
+			return err
+		}
 		if err := strengthLock(ctx, tx); err != nil {
 			return err
 		}
@@ -248,6 +284,9 @@ func (d *DB) HealthStrengthDraftCreate(ctx context.Context, v StrengthDraft, c S
 		return ErrHealthStrengthDraftStale
 	}
 	return pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+		if err := d.checkHealthWriteTx(ctx, tx); err != nil {
+			return err
+		}
 		if err := strengthViewLocks(ctx, tx, c.Conversation); err != nil {
 			return err
 		}
@@ -291,6 +330,9 @@ func (d *DB) HealthStrengthDrafts(ctx context.Context, status string) ([]Strengt
 // Lock order is sets, conversation(s), draft. Reading the owner before locking is checked again under the row lock.
 func (d *DB) strengthDraftChange(ctx context.Context, id string, rev int64, body, view json.RawMessage, at time.Time, status string, sets []StrengthSet, move *StrengthCard) (v StrengthDraft, c StrengthCard, saved []StrengthSet, err error) {
 	err = pgx.BeginFunc(ctx, d.pool, func(tx pgx.Tx) error {
+		if err := d.checkHealthWriteTx(ctx, tx); err != nil {
+			return err
+		}
 		if err := strengthLock(ctx, tx); err != nil {
 			return err
 		}

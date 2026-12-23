@@ -15,6 +15,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/lookupload"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -223,7 +224,7 @@ func (h *Hub) looks() []lookView {
 		}
 		_ = json.Unmarshal(info.Manifest, &m)
 		v := lookView{ID: p.id, Source: "hub", Name: m.Name, Names: m.Names, Subtitle: m.Subtitle, Subtitles: m.Subtitles,
-			AppIcon: extension.DefaultLook, Rev: info.Rev, Bytes: info.Bytes, Manifest: info.Manifest, Uploaded: isUploadedManifest(p.raw)}
+			AppIcon: extension.DefaultLook, Rev: info.Rev, Bytes: info.Bytes, Manifest: info.Manifest, Uploaded: lookupload.IsUploadedManifest(p.raw)}
 		if s := p.source; s != nil {
 			v.Source, v.Extension, v.ExtensionName, v.AppIcon = "extension", s.extension, s.name, s.appIcon
 		}
@@ -269,6 +270,8 @@ func (h *Hub) chooseLook(ctx context.Context, id string, looks []lookView) (look
 	}
 	cur := lookCurrentOf(c, looks)
 	h.broadcast(map[string]any{"type": "look", "id": id, "effective": cur.Effective})
+	h.meshTouch()
+	h.managerUpdated(h.defaultOwner(ctx)) // the look may name the assistant (Hello.AssistantName)
 	return cur, nil
 }
 
@@ -284,6 +287,7 @@ func (h *Hub) looksReported(old, now []extwire.LookPackage) {
 	}
 	if !slices.Equal(key(old), key(now)) {
 		h.broadcast(map[string]any{"type": "personas"})
+		h.meshTouch()
 	}
 }
 
@@ -390,16 +394,4 @@ func (h *Hub) lookRoutes(api *http.ServeMux) {
 		}
 		writeJSON(w, cur)
 	})
-}
-
-// personaFileHeaders are what a package's file is served with: an SVG may not run anything even opened by itself, and
-// a file asked for at the package's current rev never changes.
-func personaFileHeaders(w http.ResponseWriter, name string, immutable bool) {
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	if strings.HasSuffix(name, ".svg") {
-		w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; sandbox")
-	}
-	if immutable {
-		w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
-	}
 }

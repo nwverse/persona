@@ -32,6 +32,7 @@ type scriptHub struct {
 	notified       []map[string]any
 	cancelled      []string
 	codexLists     [][]proto.Interaction
+	codexSkipLists [][]proto.CodexQuestionID
 	decisions      []map[string]any
 	decisionNames  []string
 	decisionAnswer assistantwire.OutsideDecisionReply
@@ -79,7 +80,7 @@ func newScriptHub(t *testing.T, create func(ctx context.Context, ix proto.Intera
 			h.notified = append(h.notified, p)
 			h.mu.Unlock()
 			return notify()
-		case "direction.create", "direction.progress", "direction.file", "conversation.quiet_send":
+		case "direction.create", "direction.progress", "direction.file", assistantwire.MethodDirectionFiling, "conversation.quiet_send", "conversation.daemon_alert":
 			h.mu.Lock()
 			h.directionCalls = append(h.directionCalls, scriptDirectionCall{method: method, params: params})
 			h.mu.Unlock()
@@ -126,12 +127,11 @@ func newScriptHub(t *testing.T, create func(ctx context.Context, ix proto.Intera
 	}
 	hub.OnEvent = func(method string, params json.RawMessage) {
 		if method == "codex.interactions" {
-			var p struct {
-				Interactions []proto.Interaction `json:"interactions"`
-			}
+			var p proto.CodexInteractions
 			_ = json.Unmarshal(params, &p)
 			h.mu.Lock()
 			h.codexLists = append(h.codexLists, p.Interactions)
+			h.codexSkipLists = append(h.codexSkipLists, p.SkippableQuestions)
 			h.mu.Unlock()
 		}
 		var p struct {
@@ -595,74 +595,6 @@ func TestAskNodeWithoutNode(t *testing.T) {
 	}
 }
 
-// Only nodeclient.DialInterruptible hangs up on a cancelled ctx (Ctrl-C in personad ask); nodeclient.Dial waits as it always did
-// (a hook, the MCP server and the launcher end by the deadline or the node's answer).
-func TestDialSocketCancel(t *testing.T) {
-	home, err := os.MkdirTemp("", "jh")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { os.RemoveAll(home) })
-	t.Setenv("PERSONA_HOME", "")
-	t.Setenv("HOME", home)
-	t.Setenv("USERPROFILE", home)
-	_ = os.MkdirAll(filepath.Dir(nodeclient.SocketPath()), 0o700)
-	ln, err := net.Listen("unix", nodeclient.SocketPath())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { ln.Close() })
-	conns := make(chan net.Conn, 2)
-	go func() {
-		for {
-			c, err := ln.Accept()
-			if err != nil {
-				return
-			}
-			// A node that reads the request and never answers. The listener accepts before the client's DialContext
-			// has returned, and a cancel in that gap fails the dial itself (net checks ctx once the connect is
-			// done); the request line is written only after DialContext returns, so having read it means the
-			// client is connected and the cancel lands where the test means it to: while waiting for the answer.
-			_, _ = bufio.NewReader(c).ReadBytes('\n')
-			conns <- c
-		}
-	}()
-
-	// The node's ends are held until the test is over: one nothing refers to is closed when the garbage collector
-	// finalizes it, and the dial then reads EOF (or a reset) as if the node had hung up.
-	var held []net.Conn
-	t.Cleanup(func() {
-		for _, c := range held {
-			c.Close()
-		}
-	})
-	dial := func(f nodeclient.Dialer) (cancel func(), done chan error) {
-		ctx, cancel := context.WithCancel(context.Background())
-		done = make(chan error, 1)
-		go func() { _, err := f(ctx, map[string]any{"kind": "x"}); done <- err }()
-		held = append(held, <-conns)
-		return cancel, done
-	}
-	cancel, done := dial(nodeclient.DialInterruptible)
-	cancel()
-	select {
-	case err := <-done:
-		if err == nil {
-			t.Fatal("a hung-up dial is an error")
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("nodeclient.DialInterruptible kept waiting after its ctx was cancelled")
-	}
-
-	cancel, done = dial(nodeclient.Dial)
-	cancel()
-	select {
-	case err := <-done:
-		t.Fatalf("nodeclient.Dial gave up on a cancelled ctx: %v", err)
-	case <-time.After(300 * time.Millisecond):
-	}
-}
-
 func isNoNode(err error) bool { return err != nil && errors.Is(err, nodeclient.ErrNoNode) }
 
 // A notification goes to the hub as the notify request the HTTP API takes: the session of the caller's pane, the
@@ -813,6 +745,26 @@ func TestScriptDirectionFileFillsLocalMachineAndForwardsOnce(t *testing.T) {
 	})
 	if err != nil || rep3.Status != assistantwire.DirectionFileUnavailable || rep3.Message == "" {
 		t.Fatalf("no hub reply: %+v err=%v", rep3, err)
+	}
+}
+
+// The read of a session's filing (#33333) takes direction.file's relay: the node fills its machine id and forwards once.
+func TestScriptDirectionFilingFillsLocalMachineAndForwardsOnce(t *testing.T) {
+	h := newScriptHub(t, answerWith(proto.Resolution{}), notifyOK)
+	h.n.mu.Lock()
+	h.n.machineID = "local-canonical-box"
+	h.n.mu.Unlock()
+	h.direction = func(context.Context, string, json.RawMessage) (any, error) {
+		return map[string]any{"status": "ok", "direction": "conv_lead_a", "project": "release"}, nil
+	}
+	rep, err := nodeclient.ReadDirectionFilingNode(context.Background(), h.dial, assistantwire.DirectionFilingRequest{SessionID: "sess-1"})
+	h.mu.Lock()
+	calls := append([]scriptDirectionCall(nil), h.directionCalls...)
+	h.mu.Unlock()
+	if err != nil || rep.Direction == nil || *rep.Direction != "conv_lead_a" || rep.Project != "release" || len(calls) != 1 ||
+		calls[0].method != nodeclient.DirectionFilingKind ||
+		string(calls[0].params) != `{"machine_id":"local-canonical-box","session_id":"sess-1"}` {
+		t.Fatalf("reply %+v err=%v; forwarded %+v", rep, err, calls)
 	}
 }
 

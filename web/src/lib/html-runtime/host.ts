@@ -7,7 +7,7 @@
 // Why the frame runs a script of its own: WebKit runs no listener in a frame without allow-scripts, the page's
 // included, so a script-less frame can't tell the page what the user did there.
 import wasmUrl from "@jitl/quickjs-wasmfile-release-sync/wasm?url";
-import { buildVerifiedBundleAssets } from "./bundle-assets";
+import { buildVerifiedBundleAssets, relativeAssets, workerResources } from "./bundle-assets";
 import { ACTION_BYTES_MOST, FRAME_MESSAGE_BYTES_MOST, PING_MS, RUNNING_NARROW, RUNNING_WIDE, runtimeLimits, STALL_MS, type RuntimeProfile } from "./limits";
 import FRAME_SCRIPT from "./frame.js?raw";
 import { CONTENT_MOST } from "./height";
@@ -47,7 +47,7 @@ export interface RunOptions {
   onError?: (message: string) => void;
   /** Runtime profile: "card" (default, assistant HTML cards) or "extension_web" (Tier 1 extension Web bundles). */
   profile?: RuntimeProfile;
-  /** Host-verified local bundle image assets (relative path -> data:image/png|webp|jpeg;base64,...), only for extension_web. */
+  /** Sealed image, font and data assets, only for extension_web. */
   bundleAssets?: Readonly<Record<string, string>>;
   bundleEntry?: string;
   bundleResources?: BundleResources;
@@ -109,17 +109,33 @@ export function runCard(o: RunOptions): RunningCard {
     const profile: RuntimeProfile = o.profile ?? "card";
     const action = profile === "extension_web" ? o.onAction : undefined;
     const lim = runtimeLimits(profile);
-    if (profile === "extension_web" && o.html.length > lim.htmlBytesMost) return finish("size");
+    if (profile === "extension_web" && new TextEncoder().encode(o.html).length > lim.htmlBytesMost) return finish("size");
     const allowHover = profile === "extension_web";
-    const base = o.bundleEntry?.slice(0, o.bundleEntry.lastIndexOf("/") + 1) ?? "";
+    const entry = o.bundleEntry ?? "";
     const bundleAssets = profile === "extension_web" && o.bundleAssets
-      ? buildVerifiedBundleAssets(relativeAssets(o.bundleAssets, base), { maxImageBytes: lim.imageBytesMost })
+      ? buildVerifiedBundleAssets(relativeAssets(o.bundleAssets, entry), { maxImageBytes: lim.imageBytesMost })
       : undefined;
     const nonce = frameNonce();
     const sanitizer = new Sanitizer({ limits: lim, ...(bundleAssets ? { bundleAssets } : {}) });
     let frameReady = false;
     const pending: Clean[][] = [];
+    const pendingBitmaps = new Map<number, ImageBitmap>();
     const toFrame = (m: Record<string, unknown>, transfer: Transferable[] = []) => o.frame.contentWindow?.postMessage({ ...m, n: nonce }, "*", transfer);
+    const sendBitmap = (id: number, bitmap: ImageBitmap) => {
+      if (sanitizer.tagOf(id) === "canvas" && o.frame.contentWindow) {
+        try {
+          toFrame({ bm: id, b: bitmap }, [bitmap]);
+          return;
+        } catch {
+          // Close the bitmap below if transfer failed.
+        }
+      }
+      bitmap.close();
+    };
+    cleanups.push(() => {
+      for (const bitmap of pendingBitmaps.values()) bitmap.close();
+      pendingBitmaps.clear();
+    });
     sendTheme = (dark, vars) => {
       if (done) return;
       if (frameReady) toFrame({ theme: { dark, vars } });
@@ -148,6 +164,9 @@ export function runCard(o: RunOptions): RunningCard {
           queuedTheme = null;
         }
         for (const ops of pending.splice(0)) toFrame({ ops });
+        const queuedBitmaps = [...pendingBitmaps];
+        pendingBitmaps.clear();
+        for (const [id, bitmap] of queuedBitmaps) sendBitmap(id, bitmap);
         return;
       }
       const h = (m as { h?: unknown }).h;
@@ -166,13 +185,16 @@ export function runCard(o: RunOptions): RunningCard {
     };
     window.addEventListener("message", onFrame);
     cleanups.push(() => window.removeEventListener("message", onFrame));
-    o.frame.srcdoc = frameShell(o.info.dark, nonce, FRAME_SCRIPT, o.themeVars);
+    o.frame.srcdoc = frameShell(o.info.dark, nonce, FRAME_SCRIPT, o.themeVars, profile);
 
     worker = (o.worker ?? newWorker)();
     worker.onerror = () => finish("crash");
     let lastPong = performance.now();
     worker.onmessage = (e: MessageEvent<FromWorker>) => {
-      if (done) return;
+      if (done) {
+        if (e.data?.type === "bitmap") e.data.bitmap.close();
+        return;
+      }
       const m = e.data;
       switch (m.type) {
         case "ops": {
@@ -186,14 +208,30 @@ export function runCard(o: RunOptions): RunningCard {
           } catch (err) {
             return finish(err instanceof LimitError ? "size" : "crash");
           }
+          if (!frameReady && pendingBitmaps.size) {
+            for (const [id, bitmap] of pendingBitmaps) {
+              if (sanitizer.tagOf(id) !== "canvas") {
+                bitmap.close();
+                pendingBitmaps.delete(id);
+              }
+            }
+          }
           if (!ops.length) return;
           if (frameReady) toFrame({ ops });
           else pending.push(ops);
           return;
         }
         case "bitmap": {
-          if (frameReady && sanitizer.tagOf(m.id) === "canvas") toFrame({ bm: m.id, b: m.bitmap }, [m.bitmap]);
-          else m.bitmap.close();
+          if (sanitizer.tagOf(m.id) !== "canvas") {
+            m.bitmap.close();
+            return;
+          }
+          if (frameReady) {
+            sendBitmap(m.id, m.bitmap);
+          } else {
+            pendingBitmaps.get(m.id)?.close();
+            pendingBitmaps.set(m.id, m.bitmap);
+          }
           return;
         }
         case "bridge": {
@@ -260,9 +298,7 @@ export function runCard(o: RunOptions): RunningCard {
     const startInfo: CardInfo = profile === "extension_web"
       ? { ...o.info, profile, bridge: action ? "extension_action" : "none" }
       : o.info;
-    const resources = profile === "extension_web" && o.bundleResources
-      ? { scripts: relativeAssets(o.bundleResources.scripts, base), styles: relativeAssets(o.bundleResources.styles, base) }
-      : undefined;
+    const resources = profile === "extension_web" ? workerResources(entry, o.bundleResources, bundleAssets) : undefined;
     post({ type: "start", module, html: o.html, info: startInfo, profile, resources });
   })().catch(() => finish("crash"));
 
@@ -299,12 +335,6 @@ export function frameMessageFits(m: object): boolean {
   } catch {
     return false;
   }
-}
-
-function relativeAssets(files: Readonly<Record<string, string>> | undefined, base: string): Record<string, string> {
-  if (!files) return {};
-  if (!base) return files;
-  return Object.fromEntries(Object.entries(files).filter(([name]) => name.startsWith(base)).map(([name, data]) => [name.slice(base.length), data]));
 }
 
 function decodeActionPayload(action: string, json: string): ActionPayload | null {

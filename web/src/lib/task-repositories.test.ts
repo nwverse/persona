@@ -1,9 +1,9 @@
 // @vitest-environment jsdom
-import { expect, it, vi } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import fixture from "../../../spec/fixtures/task-repositories/contract.json";
 import linkValidation from "../../../spec/fixtures/task-repositories/link-validation.json";
 import { parseRepository } from "./repository-identity";
-import { classifyTaskRepositoryRole, cleanRepositoryDraft, createTodoWithRepositories, formatRequestedRef, isCustomProvider, isExtensionProvider, isNodeAdapterProvider, isReferenceRepositoryLink, loadRepositoryCatalog, loadRepositoryProviders, partitionTaskRepositories, previewRepository, repositoryDraft, repositoryDuplicateLink, repositoryLinkKindLabel, repositoryLinkTitle, repositoryLinkView, repositoryProviderName, repositoryRelativePath, repositoryRequestContext, repositorySource, saveRepository, validRepositoryAlias, validRepositoryBinding, validRepositoryDraft, validRepositoryIdentity, validRepositorySet, validRequestedRef, validTaskRepositoryLink, type RepositoryBinding, type RepositoryProvider, type RepositorySaveInput, type RequestedRef, type TaskRepository, type TaskRepositorySet } from "./task-repositories";
+import { cleanRepositoryDraft, createTodoWithRepositories, isCustomProvider, isExtensionProvider, isNodeAdapterProvider, loadRepositoryCatalog, loadRepositoryProviders, previewRepository, repositoryDraft, repositoryDuplicateLink, repositoryLinkKindLabel, repositoryLinkTitle, repositoryLinkView, repositoryProviderName, repositoryRelativePath, repositoryRequestContext, repositorySource, saveRepository, validRepositoryAlias, validRepositoryBinding, validRepositoryDraft, validRepositoryIdentity, validRepositorySet, validRequestedRef, validTaskRepositoryLink, type RepositoryBinding, type RepositoryProvider, type RepositorySaveInput, type RequestedRef, type TaskRepository, type TaskRepositorySet } from "./task-repositories";
 import { credentialOwner } from "./api";
 
 it("shares alias, layout and typed-ref fixtures with the manager", () => {
@@ -545,67 +545,7 @@ it("recognizes node adapter providers and validates their metadata, identities, 
   }
 });
 
-it("classifies and partitions Target Repos before Reference Repos with stable intra-group order", () => {
-  const mkRepo = (repo_id: string, links: TaskRepository["links"]): TaskRepository => ({
-    repo_id,
-    requested_ref: { kind: "default" },
-    source_snapshot: {
-      identity: { ...github, path: `example/${repo_id}`, canonical_url: `https://github.com/example/${repo_id}` },
-      clone_url: `https://github.com/example/${repo_id}`,
-      transport_origin: "canonical_default",
-      catalog_revision: 1,
-    },
-    links,
-  });
-  const refOnlyFirst = mkRepo("docs", [
-    { kind: "issue", number: "1", canonical_url: "https://github.com/example/docs/issues/1", role: "reference" },
-  ]);
-  const noLinks = mkRepo("infra", []);
-  const explicitDelivery = mkRepo("web", [
-    { kind: "pull_request", number: "7", canonical_url: "https://github.com/example/web/pull/7", role: "delivery" },
-  ]);
-  const defaultRole = mkRepo("api", [
-    { kind: "pull_request", number: "9", canonical_url: "https://github.com/example/api/pull/9" },
-  ]);
-  const mixedLinks = mkRepo("sdk", [
-    { kind: "issue", number: "3", canonical_url: "https://github.com/example/sdk/issues/3", role: "reference" },
-    { kind: "pull_request", number: "4", canonical_url: "https://github.com/example/sdk/pull/4", role: "delivery" },
-  ]);
-  const refOnlySecond = mkRepo("handbook", [
-    { kind: "issue", number: "2", canonical_url: "https://github.com/example/handbook/issues/2", role: "reference" },
-    { kind: "pull_request", number: "5", canonical_url: "https://github.com/example/handbook/pull/5", role: "reference" },
-  ]);
-
-  expect(classifyTaskRepositoryRole(refOnlyFirst)).toBe("reference");
-  expect(classifyTaskRepositoryRole(refOnlySecond)).toBe("reference");
-  expect(classifyTaskRepositoryRole(noLinks)).toBe("target");
-  expect(classifyTaskRepositoryRole(explicitDelivery)).toBe("target");
-  expect(classifyTaskRepositoryRole(defaultRole)).toBe("target");
-  expect(classifyTaskRepositoryRole(mixedLinks)).toBe("target");
-  expect(isReferenceRepositoryLink(mixedLinks.links[0])).toBe(true);
-  expect(isReferenceRepositoryLink(mixedLinks.links[1])).toBe(false);
-
-  const partitioned = partitionTaskRepositories([refOnlyFirst, noLinks, explicitDelivery, refOnlySecond, defaultRole, mixedLinks]);
-  expect(partitioned.target.map((r) => r.repo_id)).toEqual(["infra", "web", "api", "sdk"]);
-  expect(partitioned.reference.map((r) => r.repo_id)).toEqual(["docs", "handbook"]);
-  expect(partitioned.ordered.map((e) => `${e.role}:${e.repository.repo_id}`)).toEqual([
-    "target:infra",
-    "target:web",
-    "target:api",
-    "target:sdk",
-    "reference:docs",
-    "reference:handbook",
-  ]);
-});
-
-it("formats non-default requested refs compactly and preserves link roles through draft round-trips", () => {
-  expect(formatRequestedRef(undefined)).toBeUndefined();
-  expect(formatRequestedRef({ kind: "default" })).toBeUndefined();
-  expect(formatRequestedRef({ kind: "branch", value: "release/v2" })).toBe("release/v2");
-  expect(formatRequestedRef({ kind: "tag", value: "v1.2.3" })).toBe("v1.2.3");
-  expect(formatRequestedRef({ kind: "ref", value: "refs/heads/main" })).toBe("refs/heads/main");
-  expect(formatRequestedRef({ kind: "commit", value: "abcdef1234567890abcdef1234567890abcdef12" })).toBe("abcdef1");
-
+it("preserves link roles through draft round-trips", () => {
   const row = {
     repo_id: "web",
     requested_ref: { kind: "default" as const },
@@ -623,4 +563,69 @@ it("formats non-default requested refs compactly and preserves link roles throug
     { kind: "pull_request", number: "7", role: "delivery" },
     { kind: "issue", number: "8", role: "reference" },
   ]);
+});
+
+describe("image-bearing Core create does not self-delete on the narrow receipt", () => {
+  const identity = new Map([["web", github]]);
+  const bindings = {
+    catalog_revision: 1,
+    repositories: [{ repo_id: "web", requested_ref: { kind: "default" as const } }],
+  };
+  const creation = {
+    operationId: "op-1",
+    images: [{ id: "img-1", mime: "image/png", data: "AAAA" }],
+  };
+  const narrowReceipt = { task: { id: "todo-img", manager: "assistant", title: "With image", created_at: "2026-12-22T00:00:00Z", updated_at: "2026-12-22T00:00:00Z", quiet: false } };
+  const detailWithImage = { task: { ...narrowReceipt.task, images: [{ id: "img-1", mime: "image/png", width: 1, height: 1, url: "/api/v1/tasks/todo-img/images/img-1" }] } };
+
+  it("re-reads the task detail and keeps it when the images are confirmed saved", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = new URL(String(input), "http://hub").pathname;
+      if (init?.method === "POST" && path === "/api/v1/tasks") return Response.json(narrowReceipt);
+      if (path === "/api/v1/tasks/todo-img") return Response.json(detailWithImage);
+      return Response.json({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const context = repositoryRequestContext("assistant", credentialOwner(), () => true);
+
+    const todo = await createTodoWithRepositories(context, "With image", "", undefined, bindings, identity, creation);
+
+    expect(todo.id).toBe("todo-img");
+    const methods = fetchMock.mock.calls.map(([, init]) => init?.method ?? "GET");
+    expect(methods).toEqual(["POST", "GET"]);
+    // The detail read names the same owning manager as the create.
+    const detailCall = fetchMock.mock.calls[1]!;
+    expect(new Headers(detailCall[1]?.headers).get("X-Persona-Manager")).toBe("assistant");
+    expect(methods.some((m) => m === "DELETE")).toBe(false);
+  });
+
+  it("still compensates with DELETE and reports images_not_saved when the detail really has no images", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = new URL(String(input), "http://hub").pathname;
+      if (init?.method === "POST" && path === "/api/v1/tasks") return Response.json(narrowReceipt);
+      if (path === "/api/v1/tasks/todo-img") return Response.json({ task: { ...narrowReceipt.task, images: [] } });
+      if (init?.method === "DELETE") return Response.json({ ok: true });
+      return Response.json({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const context = repositoryRequestContext("assistant", credentialOwner(), () => true);
+
+    await expect(createTodoWithRepositories(context, "With image", "", undefined, bindings, identity, creation))
+      .rejects.toThrow("未能保存图片");
+
+    const deletes = fetchMock.mock.calls.filter(([, init]) => init?.method === "DELETE");
+    expect(deletes).toHaveLength(1);
+    expect(new URL(String(deletes[0]![0]), "http://hub").pathname).toBe("/api/v1/tasks/todo-img");
+  });
+
+  it("does not re-read detail or delete when the rich legacy reply already carries matching images", async () => {
+    const rich = { todo: { id: "todo-legacy-img", title: "Legacy", created_at: "", updated_at: "", images: [{ id: "img-1", mime: "image/png", width: 1, height: 1, url: "/x" }] } };
+    const fetchMock = vi.fn(async () => Response.json(rich));
+    vi.stubGlobal("fetch", fetchMock);
+    const context = repositoryRequestContext("assistant", credentialOwner(), () => true);
+
+    const todo = await createTodoWithRepositories(context, "Legacy", "", undefined, bindings, identity, creation);
+    expect(todo.id).toBe("todo-legacy-img");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
 });

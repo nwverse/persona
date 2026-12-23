@@ -31,8 +31,8 @@ func (n *Node) startKind(ctx context.Context) string {
 	return n.defaultKind()
 }
 
-// withResumeHost keeps a retired session in its previous terminal host while that host remains enabled.
-// An explicit host wins; sessions without a remembered pane follow the machine default.
+// withResumeHost prefers an explicit host, then the saved pane's enabled host. Keep a missing
+// driver's kind even outside the selected set so the start refuses it instead of using the default.
 func (n *Node) withResumeHost(ctx context.Context, id string) context.Context {
 	if k, _ := ctx.Value(startHostKey{}).(string); k != "" {
 		return ctx
@@ -40,16 +40,8 @@ func (n *Node) withResumeHost(ctx context.Context, id string) context.Context {
 	if h, _, known := n.runtimes.belongs(id); h != nil || known {
 		return ctx // Runtime ownership wins over a terminal pane remembered before a takeover.
 	}
-	st, _ := n.state.get(id)
-	pane := st.Pane
-	if pane == "" {
-		n.mu.Lock()
-		pane = n.lastPanes[id]
-		n.mu.Unlock()
-	}
-	if pane != "" {
-		kind := host.ParsePane(pane).Kind
-		if n.hostEnabled(kind) {
+	if kind := n.recordedTerminalHost(id); kind != "" {
+		if n.hostEnabled(kind) || (proto.IsEngineHost(kind) && engineDrivers.checkAvailable(kind) != nil) {
 			return withStartHost(ctx, kind)
 		}
 	}
@@ -119,4 +111,23 @@ func hostCapFor[C any](n *Node, kind string) (C, error) {
 		return none, unsupported(h)
 	}
 	return c, nil
+}
+
+// recordedTerminalHost keeps Resume on the original host after a verified
+// reclaim. A newer pane always wins.
+func (n *Node) recordedTerminalHost(id string) string {
+	st, _ := n.state.get(id)
+	pane := st.Pane
+	if pane == "" {
+		n.mu.Lock()
+		pane = n.lastPanes[id]
+		n.mu.Unlock()
+	}
+	if pane != "" {
+		return host.ParsePane(pane).Kind
+	}
+	if st.ReclaimedHerdr {
+		return host.Herdr
+	}
+	return ""
 }

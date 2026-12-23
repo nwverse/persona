@@ -1,8 +1,15 @@
 // Shelved to-dos brought back by hand (#3156, docs/assistant/todo-status-sop.md "Shelving"): the moment of the restore
-// counts as activity, so the to-do leaves Shelved and goes back only after another 48 hours without a move. The hub
-// keeps nothing about it: a restore is this browser's (localStorage), and nothing of the to-do changes or is deleted.
+// counts as activity, so the to-do leaves Shelved and goes back only after another 48 hours without a move. A hub that
+// keeps restores (feature `todo_view`, PUT /api/v1/todos/{id}/restored) is told, so the manager's tray and every device
+// read it as the to-do's restored_at (#25810 D4); this browser keeps it too (localStorage), at once and for a hub
+// without it. Nothing of the to-do changes or is deleted.
 
 import { useCallback, useSyncExternalStore } from "react";
+import { api, ApiError, enc } from "./api";
+import { stampedHeaders } from "./manager-choice";
+import { getState, hubHas } from "./store";
+import { isPersonalDomainRow } from "./todo-domain-wire";
+import { isPreHandlerRouteAbsent } from "./task-twin";
 import { SHELVE_AFTER_MS } from "./todo-triage";
 
 const KEY = "persona.todos.restored";
@@ -34,6 +41,68 @@ export function restoreTodo(id: string, now = Date.now()): void {
     // storage full or off: the restore holds for this page only
   }
   for (const l of listeners) l();
+  tellHub(id);
+}
+
+/** The hub keeps restores (PUT /api/v1/todos/{id}/restored, #10226). */
+const RESTORE_FEATURE = "todo_view";
+/** The restores told to the hub, by to-do id: when (ms). */
+const told = new Map<string, number>();
+
+/**
+ * Whether the canonical Core restore route is provably unavailable before its handler ran. The task allows the one
+ * legacy replay only for the pre-handler 404 shape and the `tasks_contracts_unavailable` capability gate: a matched
+ * handler's business 404 (unknown task), 403, conflict, 405/501 capability refusal, timeout or any other transport
+ * failure must not repeat the PUT. The 409 gate is safe to replay because it answers before dispatching the write.
+ */
+function isRestoreRouteAbsent(error: unknown): boolean {
+  if (!(error instanceof ApiError) || !isPreHandlerRouteAbsent(error)) return false;
+  return error.status === 404 ||
+    (error.status === 409 && error.code === "tasks_contracts_unavailable");
+}
+
+/** Tells the hub of the restore, once per restore; a hub or manager without the route answers 404, and the restore
+ *  stays this browser's. */
+function tellHub(id: string): void {
+  const { features, todos } = getState();
+  const at = read().get(id);
+  if (at === undefined || told.get(id) === at || !hubHas(features, RESTORE_FEATURE)) return;
+  told.set(id, at);
+  const todo = todos.find((item) => item.id === id);
+  const manager = todo?.manager;
+  const headers = stampedHeaders(manager);
+  const put = (path: string) => api(path, { method: "PUT", headers });
+  // Personal-domain rows use the module's narrow restore route; AI/Core tasks use the canonical Core restore and
+  // replay the identical PUT at the legacy path once only on a proven pre-handler route 404 (N-1 hub/manager).
+  const personal = isPersonalDomainRow(todo);
+  void (async () => {
+    try {
+      if (personal) {
+        await put(`/modules/personal-todos/items/${enc(id)}/restored`);
+        return;
+      }
+      try {
+        await put(`/tasks/${enc(id)}/restored`);
+      } catch (error) {
+        if (!isRestoreRouteAbsent(error)) throw error;
+        await put(`/todos/${enc(id)}/restored`);
+      }
+    } catch {
+      // A failed report may be retried by a later restore/kept-restore pass; never clear a newer restore's marker.
+      if (told.get(id) === at) told.delete(id);
+    }
+  })();
+}
+
+/** Tells the hub of the restores this browser kept before it did (once each, #25810 D4): those of open to-dos the hub
+ *  has no later restore of. The hub's moment for them is now, which keeps them out of Shelved a little longer. */
+export function tellHubOfKeptRestores(): void {
+  const { todos } = getState();
+  for (const [id, at] of read()) {
+    const todo = todos.find((t) => t.id === id);
+    const hubAt = todo?.restored_at ? Date.parse(todo.restored_at) : 0;
+    if (todo && !todo.done_at && !(hubAt >= at)) tellHub(id);
+  }
 }
 
 function subscribe(l: () => void): () => void {

@@ -180,7 +180,7 @@ func TestEscalatedPermissionPreservesMetadataAndInAppFallbackNeverPushes(t *test
 			return ok && got.Delegating
 		})
 
-		if _, err := runJSON(t, e.s, "lead1", "ask_escalate", map[string]any{
+		if _, err := runJSON(t, e.s, "lead1", "ask_escalate", map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context",
 			"todo_id":   e.todo.ID,
 			"reason":    "Rewrites shared history",
 			"recommend": "Confirm before force-pushing",
@@ -237,7 +237,7 @@ func TestEscalatedPermissionPreservesMetadataAndInAppFallbackNeverPushes(t *test
 		done := e.raise(ix)
 		e.noticeWith("conv1", "interaction_id="+ix.ID)
 
-		if _, err := runJSON(t, e.s, "conv1", "ask_escalate", map[string]any{
+		if _, err := runJSON(t, e.s, "conv1", "ask_escalate", map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context",
 			"interaction_id": ix.ID,
 			"reason":         "Publishes a public release tag",
 			"recommend":      "Confirm release notes",
@@ -419,10 +419,10 @@ func TestEscalatedPermissionPreservesMetadataAndInAppFallbackNeverPushes(t *test
 // at nodeInteraction and syncCodexInteractions ingress, counting as owner_in_person (category 6).
 func TestPermissionWithElicitationClassifiedAsInPerson(t *testing.T) {
 	elicit := &proto.Elicitation{Message: "Complete device sign-in"}
-	if got := permissionDecisionClass(proto.Interaction{
+	if got := permissionClass(proto.Interaction{
 		Kind: proto.IxPermission, ToolName: "mcp_auth", Elicitation: elicit,
 	}); got != proto.DecisionInPerson {
-		t.Fatalf("permissionDecisionClass(Elicitation) = %q, want %q", got, proto.DecisionInPerson)
+		t.Fatalf("permissionClass(Elicitation) = %q, want %q", got, proto.DecisionInPerson)
 	}
 
 	e := newRouteEnv(t, nil, true)
@@ -688,6 +688,14 @@ func TestAskTickEmptyLadderAndQuietNoticeRefusedDoNotPushInternalPermission(t *t
 		e.s.quietNoticeRefused(context.Background(), relayMsg{From: e.todo.ID, State: "needs"})
 		e.noticeWith("conv1", "interaction_id="+internalIx.ID)
 
+		// A newer internal question nobody reviewed waits in the app: it never rings, and does not hide the card below.
+		unreviewed := proto.Interaction{ID: "ix_quiet_unreviewed", MachineID: "mac", SessionID: "worker-2", Kind: proto.IxQuestion, ToolName: "ask_user",
+			ToolInput: json.RawMessage(`{"decision_scope":"internal"}`), CreatedAt: now.Add(3 * time.Second), ExpiresAt: now.Add(time.Hour)}
+		e.s.fleet.mu.Lock()
+		e.s.ixMapLocked()[unreviewed.ID] = &pending{ix: unreviewed, done: make(chan proto.Resolution, 1)}
+		e.s.fleet.mu.Unlock()
+		e.s.quietNoticeRefused(context.Background(), relayMsg{From: e.todo.ID, State: "needs", Card: unreviewed.ID})
+
 		// 3. Genuine six-class outward permission on quiet task still pushes classified when notice refused.
 		outwardIx := proto.Interaction{
 			ID: "ix_quiet_outward", MachineID: "mac", SessionID: "worker-2",
@@ -697,14 +705,14 @@ func TestAskTickEmptyLadderAndQuietNoticeRefusedDoNotPushInternalPermission(t *t
 		e.s.fleet.mu.Lock()
 		e.s.ixMapLocked()[outwardIx.ID] = &pending{ix: outwardIx, done: make(chan proto.Resolution, 1)}
 		e.s.fleet.mu.Unlock()
-		e.s.quietNoticeRefused(context.Background(), relayMsg{From: e.todo.ID, State: "needs", Card: outwardIx.ID})
+		e.s.quietNoticeRefused(context.Background(), relayMsg{From: e.todo.ID, State: "needs"}) // an older manager's notice: no card named
 		waitFor(t, "quiet refused outward permission pushed", func() bool { return e.pushesOf(outwardIx.ID) == 1 })
 		waitFor(t, "quiet refused outward recorded as outbound_write", func() bool {
 			return cardsToday(t, e.s)[cardOutboundWrite].N == 1
 		})
 		e.settle()
 
-		if e.pushesOf(routedIx.ID) != 0 || e.pushesOf(internalIx.ID) != 0 {
+		if e.pushesOf(routedIx.ID, unreviewed.ID) != 0 || e.pushesOf(internalIx.ID) != 0 {
 			t.Fatalf("quietNoticeRefused pushed internal/routed permissions: routed=%d internal=%d",
 				e.pushesOf(routedIx.ID), e.pushesOf(internalIx.ID))
 		}
@@ -913,6 +921,83 @@ func TestInteractiveSideChatPermissionStaysInAppNoPush(t *testing.T) {
 	if got := answerOf(t, done); !got.UserAllowed() {
 		t.Fatalf("owner answer = %+v, want UserAllowed", got)
 	}
+}
+
+// Owner-started interactive turns in supervising conversations (such as Persona main chat) keep
+// non-six-class device_control approval cards immediately answerable in-app (Delegating=false,
+// 0 phone pushes, supervisor interaction_answer Allow refused), while unattended main-chat
+// device_control calls continue routing to the background supervisor.
+func TestInteractiveDeviceControlPermissionStaysInAppNoPush(t *testing.T) {
+	t.Run("owner_started_main_turn_computer_run_not_delegated", func(t *testing.T) {
+		e := selfSupervisionEnv(t, ownerInput())
+		now := time.Now().UTC()
+		ix := proto.Interaction{
+			ID: "ix_dc_owner_main", MachineID: "server", SessionID: "conv1",
+			Kind: proto.IxPermission, ToolName: "computer_run", SessionTitle: "Persona", Cwd: assistantHome,
+			Summary:   `Allow operating "com.microsoft.edgemac" on "Mac"?`,
+			ToolInput: json.RawMessage(`{"machine":"mac","script":"const app = await cua.getApp(\"com.microsoft.edgemac\"); await app.getAXState();"}`),
+			CreatedAt: now, ExpiresAt: now.Add(15 * time.Minute),
+		}
+		done := e.raise(ix)
+		waitFor(t, "device_control card shown on apps", func() bool { _, ok := e.shown(ix.ID); return ok })
+		e.settle()
+
+		if shown := e.lastShown(ix.ID); shown.Delegating {
+			t.Fatalf("interactive owner-started device_control card should not be delegating: %+v", shown)
+		}
+		if hasRelayFrom(e.s, "bg1", cardDeviceControl, "interaction_id="+ix.ID) {
+			t.Fatal("interactive owner-started device_control card was relayed to bg1")
+		}
+		if n := e.pushesOf(ix.ID); n != 0 {
+			t.Fatalf("interactive owner-started device_control card pushed %d times, want 0", n)
+		}
+		if tally := todayLedgerTally(t, e.s); tally.ByKind[cardCatNone] != 0 || tally.Bugs[cardDeviceControl] != 0 {
+			t.Fatalf("interactive owner-started device_control card recorded category-0 bugs: %+v", tally.Bugs)
+		}
+		if _, err := runJSON(t, e.s, "bg1", "interaction_answer", map[string]any{
+			"machine": "server", "session_id": "conv1", "interaction_id": ix.ID, "allow": true, "reason": "try bg allow",
+		}); err == nil {
+			t.Fatal("bg1 was allowed to approve an owner-started interactive device_control card")
+		}
+
+		allow := true
+		if err := e.s.resolve(ix.ID, proto.Resolution{Allow: &allow}); err != nil {
+			t.Fatal(err)
+		}
+		if got := answerOf(t, done); !got.UserAllowed() {
+			t.Fatalf("owner answer = %+v, want UserAllowed", got)
+		}
+	})
+
+	t.Run("unattended_main_turn_computer_run_still_routes_to_bg", func(t *testing.T) {
+		e := selfSupervisionEnv(t, supervisionInput())
+		now := time.Now().UTC()
+		ix := proto.Interaction{
+			ID: "ix_dc_bg_main", MachineID: "server", SessionID: "conv1",
+			Kind: proto.IxPermission, ToolName: "computer_run", SessionTitle: "Persona", Cwd: assistantHome,
+			Summary:   `Allow operating "Calculator" on "Mac"?`,
+			ToolInput: json.RawMessage(`{"machine":"mac","steps":[{"click":{"app":"Calculator","name":"7"}}]}`),
+			CreatedAt: now, ExpiresAt: now.Add(15 * time.Minute),
+		}
+		done := e.raise(ix)
+		waitFor(t, "unattended main device_control relayed to bg1", func() bool {
+			// The relay can be delivered and retired from the queue before the first look; the route's
+			// delivered flag stays set, so accept it as evidence too (#27846).
+			return hasRelayFrom(e.s, "bg1", cardDeviceControl, "interaction_id="+ix.ID) ||
+				relayRouteDelivered(e.s, ix.ID, "bg1")
+		})
+		if shown := e.lastShown(ix.ID); !shown.Delegating {
+			t.Fatalf("unattended main device_control card should be delegating while bg1 holds it: %+v", shown)
+		}
+		if _, err := runJSON(t, e.s, "bg1", "interaction_answer", map[string]any{
+			"machine": "server", "session_id": "conv1", "interaction_id": ix.ID, "allow": true, "reason": "approved",
+		}); err != nil {
+			t.Fatalf("bg1 could not approve unattended main device_control card: %v", err)
+		}
+		if got := answerOf(t, done); got.Allow == nil || !*got.Allow || got.AnsweredBy != proto.AnsweredByAssistant {
+			t.Fatalf("bg1 answer = %+v, want assistant allow", got)
+		}
+	})
 }
 
 // Path 10 (#12645 / #20947): A non-six-class write permission in a non-main interactive Assistant

@@ -4,7 +4,7 @@
 import type { PendingCard } from "./CardActionsWire";
 import type { TodoCardLink } from "./CardLinksWire";
 import type { ConversationID, MachineID, SessionID, TodoID } from "./IDsWire";
-import type { TodoSummary } from "./TodoViewWire";
+import type { TodoExecutionPermission, TodoStillRunning, TodoSummary } from "./TodoViewWire";
 import type { TodoBlockerID, TodoPrimaryWait, TodoRepositoryID } from "./TodoWaitWire";
 
 /**
@@ -369,6 +369,20 @@ export interface TodoDecisionOption {
   id?: TodoDecisionOptionID;
   label: string;
   leads_to: string;
+  grants_execute?: boolean;
+  execution_permission?: TodoExecutionPermission;
+  /** Investigation finding IDs this option drops only on an explicit owner press. */
+  drops_findings?: string[];
+  /**
+   * Exact localized fallback prefixed to leads_to and appended to question for clients without structured scope
+   * rendering.
+   */
+  finding_drop_notice?: string;
+  /**
+   * The owner's explicit option confirms an external deployment or release is live; used as an owner-attested
+   * deployment proof for the delivery gate.
+   */
+  attests_delivery?: boolean;
 }
 
 export interface TodoDecisionOrigin {
@@ -470,6 +484,14 @@ export interface TodoDecisionAsk {
   verdict: string;
   summary?: string;
   recommend?: string;
+  /**
+   * blocked: the owner answered this round and the answer is recorded, but the Agent's computer refused it before
+   * anything was typed (a dialog in its terminal). The round stays open until it is answered again, which resends the
+   * recorded answer (#25490). Absent otherwise.
+   */
+  delivery?: string;
+  /** With delivery blocked: the answer recorded for this round (an option's label, or the owner's words). */
+  chosen?: string;
   link?: string;
   links?: TodoCardLink[];
   asked_at: string;
@@ -637,11 +659,31 @@ export interface TodoWriteSummary {
 
 /**
  * The optional v2 augmentation on PATCH, seen and DELETE replies. A count delta applies only to its named base
- * revision.
+ * revision. still_running is the owner-close notice (#25811), not part of the delta.
  */
 export interface TodoWriteDelta {
   summary?: TodoWriteSummary;
   counts?: TodoBoardCounts;
   base_count_revision?: string;
   count_revision?: string;
+  /** On a PATCH that marked the to-do done from an app: what its Agent still runs (#25811). */
+  still_running?: TodoStillRunning;
+}
+
+/**
+ * The owner's explicit, round-bound confirmation that an external deployment target the hub cannot inspect is live.
+ * Written only from an owner card answer.
+ */
+export interface TodoOwnerAttestation {
+  decision_id?: string;
+  ask_id: string;
+  option_label: string;
+  why_owner?: string;
+  completion_mode: string;
+  gate: string;
+  delivery_prs?: string[];
+  delivery_issues?: string[];
+  pr_heads?: Record<string, string>;
+  repo_revision?: number;
+  attested_at?: string;
 }

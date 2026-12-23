@@ -6,9 +6,11 @@ import { formatList, t } from "../../i18n";
 import { isAbort } from "../../lib/api";
 import { ago } from "../../lib/format";
 import {
-  deleteBlocked, deleteManager, hideManager, listManagers, makeDefault, managerError, NAME_MAX, renameManager, renewCode, statusLine,
-  unsupported, validName, whereText, type BotConflict, type InstallCode, type Manager, type Tone,
+  listManagers, statusLine, unsupported, type BotConflict, type InstallCode, type Manager, type Tone,
 } from "../../lib/managers";
+import {
+  deleteBlocked, deleteManager, hideManager, makeDefault, managerError, NAME_MAX, renameManager, renewCode, validName, whereText,
+} from "../../lib/managers-admin";
 import { loadNotifyPrefs, managerMuted, saveManagerPush, useNotifyPrefs, useNotifyPrefsGeneration } from "../../lib/notify";
 import { onHubEvent, useStore } from "../../lib/store";
 import { Button, cx, Dialog, Loading, toast, useNow } from "../../ui/atoms";
@@ -36,6 +38,7 @@ export function ManagersSettings({
   const [creating, setCreating] = useState(false);
   const [shown, setShown] = useState<ShownCode | null>(null);
   const now = useNow(15_000);
+  const machines = useStore((s) => s.machines);
 
   const load = useCallback(
     () =>
@@ -90,7 +93,7 @@ export function ManagersSettings({
         }
       >
         {list.map((m) => (
-          <ManagerRow key={m.id} m={m} now={now} onOpen={() => setOpen(m.id)} />
+          <ManagerRow key={m.id} m={m} now={now} where={whereText(m, machines)} onOpen={() => setOpen(m.id)} />
         ))}
       </Group>
       {error && <p role="alert" className="px-1 text-[12.5px] text-red">{error}</p>}
@@ -114,9 +117,8 @@ export function ManagersSettings({
   );
 }
 
-function ManagerRow({ m, now, onOpen }: { m: Manager; now: number; onOpen: () => void }) {
+function ManagerRow({ m, now, where, onOpen }: { m: Manager; now: number; where: string; onOpen: () => void }) {
   const status = statusLine(m, now);
-  const where = whereText(m);
   return (
     <button type="button" onClick={onOpen} className="flex w-full items-center gap-3 px-4 py-2.5 text-left transition-colors hover:bg-hover pointer-coarse:min-h-11">
       <span aria-hidden className={cx("size-2 shrink-0 rounded-full", DOT[status.tone])} />
@@ -223,7 +225,7 @@ function ManagerDetail({ m, onClose, onChanged, onCode }: { m: Manager | null; o
   const ownMachines = machines.filter((x) => x.manager === shownM.id).length;
   const blocked = deleteBlocked(shownM);
   const status = statusLine(shownM);
-  const where = whereText(shownM);
+  const where = whereText(shownM, machines);
   const code = () => run(() => renewCode(shownM.id, shownM.name, installing).then((r) => onCode(r.code, r.id)));
 
   let body: React.ReactNode;

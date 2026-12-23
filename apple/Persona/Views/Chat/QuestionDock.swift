@@ -223,8 +223,10 @@ nonisolated enum QuestionDockLogic {
             return nil
         }
 
-        // Return-to-bottom auto-expand only when collapsed by scroll, never overriding a manual collapse.
-        if collapseReason == .scroll, clamped <= QuestionDockLogic.scrollExpandThreshold {
+        // Return-to-bottom auto-expand only when collapsed by scroll and the user is no longer dragging
+        // (expanding mid-drag shifts the inverted ScrollView's bottom edge upward under the finger),
+        // never overriding a manual collapse.
+        if collapseReason == .scroll, !userDragging, clamped <= QuestionDockLogic.scrollExpandThreshold {
             return .expand
         }
         return nil
@@ -397,6 +399,7 @@ struct QuestionDock: View {
         HStack(spacing: Theme.Space.s) {
             Text("\(at + 1) / \(ids.count)")
                 .font(Theme.Font.captionMedium).monospacedDigit().foregroundStyle(.secondary).lineLimit(1).fixedSize()
+                .background(Theme.pageBackground)
                 .accessibilityIdentifier("question-dock.position")
             Spacer(minLength: Theme.Space.s)
             arrow(Theme.Icon.back, label: "Previous [Question Pager]", id: "question-dock.previous", enabled: at > 0) {
@@ -414,6 +417,7 @@ struct QuestionDock: View {
             ThemedIcon(icon).font(Theme.Font.captionStrong)
                 .scaledFrame(width: Theme.Size.wellXS, height: Theme.Size.wellXS)
                 .background(Theme.Fill.chip, in: .circle)
+                .background(Theme.pageBackground, in: .circle)
                 .tapTargetFrame()
                 .contentShape(.rect)
         }
@@ -484,10 +488,13 @@ extension QuestionDock {
     /// approvals, each under its task's name.
     @MainActor static func cards(own: [DockCard], conversation: String) -> [DockCard] {
         let store = TasksStore.shared
+        // A card its task's supervisor holds is not the user's to choose yet: neither listed nor counted (#38758), as on
+        // the web; its Agent's own page still shows it.
+        let own = own.filter { $0.interaction.answerableHere }
         var tasks: [String: DockCard] = [:]
         var items: [QuestionDockLogic.Item] = []
         for todo in store.tasks(of: conversation) {
-            for ix in store.interactions(todo) where tasks[ix.id] == nil {
+            for ix in store.interactions(todo) where tasks[ix.id] == nil && ix.answerableHere {
                 tasks[ix.id] = DockCard(interaction: ix, from: todo.title, task: true)
                 items.append(.init(id: ix.id, createdAt: ix.createdAt))
             }
@@ -510,6 +517,8 @@ struct QuestionDockEntry: View {
     var body: some View {
         Button(action: toggle) {
             HStack(spacing: Theme.Space.xs) {
+                // The web's `DecisionEntry` (#26826): the hand in the needs-you ink, on the entries' fill.
+                ActionBarEntryMark(kind: .hand)
                 Text("To Decide [Question Pager]")
                 if let text = CountBadge.text(count) { Text(text).monospacedDigit() }
                 ThemedIcon(Theme.Icon.expand).rotationEffect(.degrees(open ? 0 : 180))
@@ -517,7 +526,7 @@ struct QuestionDockEntry: View {
                     Text("+\(arrived)").monospacedDigit().accessibilityIdentifier("action-bar.to-decide.arrived")
                 }
             }
-            .dockCapsule(open ? .selected : .waiting(.needsYou))
+            .dockCapsule(open ? .selected : .active)
             .background(Theme.pageBackground, in: .capsule)
             .fixedSize()
         }

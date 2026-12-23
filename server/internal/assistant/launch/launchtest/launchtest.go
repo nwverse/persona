@@ -663,6 +663,10 @@ func (w *hostWord) VisitHostHerdr()     { w.s = "herdr" }
 func (w *hostWord) VisitHostOrca()      { w.s = "orca" }
 func (w *hostWord) VisitHostTern()      { w.s = "tern" }
 func (w *hostWord) VisitHostPaseo()     { w.s = "paseo" }
+func (w *hostWord) VisitHostHerdrCore() { w.s = "herdr-core" }
+func (w *hostWord) VisitHostRex()       { w.s = "rex" }
+func (w *hostWord) VisitHostCindy()     { w.s = "cindy" }
+func (w *hostWord) VisitHostT3Code()    { w.s = "t3code" }
 
 func readHost(h launch.Host) string {
 	var w hostWord
@@ -695,9 +699,10 @@ func readOutbound(o launch.Outbound) string {
 
 type legacyPermWord struct{ s string }
 
-func (w *legacyPermWord) VisitLegacyPlan()    { w.s = "plan" }
-func (w *legacyPermWord) VisitLegacyDefault() { w.s = "default" }
-func (w *legacyPermWord) VisitLegacyBypass()  { w.s = "bypassPermissions" }
+func (w *legacyPermWord) VisitLegacyPlan()        { w.s = "plan" }
+func (w *legacyPermWord) VisitLegacyAcceptEdits() { w.s = "acceptEdits" }
+func (w *legacyPermWord) VisitLegacyDefault()     { w.s = "default" }
+func (w *legacyPermWord) VisitLegacyBypass()      { w.s = "bypassPermissions" }
 
 func readLegacyPermission(p launch.LegacyPermission) string {
 	var w legacyPermWord
@@ -714,7 +719,9 @@ func (w *noticeKindWord) VisitNoticeDefaultSpeedDowngraded() { w.s = "default_sp
 func (w *noticeKindWord) VisitNoticeCapabilityClamped()      { w.s = "capability_clamped" }
 func (w *noticeKindWord) VisitNoticeBridgedExperimental()    { w.s = "bridged_experimental" }
 func (w *noticeKindWord) VisitNoticePairSwitchedReadonly()   { w.s = "pair_switched_readonly" }
+func (w *noticeKindWord) VisitNoticePairSwitchedSignedOut()  { w.s = "pair_switched_signed_out" }
 func (w *noticeKindWord) VisitNoticePairSwitchedUnhealthy()  { w.s = "pair_switched_unhealthy" }
+func (w *noticeKindWord) VisitNoticePairUsedUnhealthy()      { w.s = "pair_used_unhealthy" }
 
 func readNoticeKind(k launch.NoticeKind) string {
 	var w noticeKindWord
@@ -773,6 +780,7 @@ func (w *channelBlockWord) VisitChannelUnknown()      { w.s = "unknown" }
 func (w *channelBlockWord) VisitChannelNotLoggedIn()  { w.s = "not_logged_in" }
 func (w *channelBlockWord) VisitChannelOutOfScope()   { w.s = "out_of_scope" }
 func (w *channelBlockWord) VisitChannelNotReady()     { w.s = "not_ready" }
+func (w *channelBlockWord) VisitChannelUnhealthy()    { w.s = "unhealthy" }
 func (w *channelBlockWord) VisitChannelIncompatible() { w.s = "incompatible" }
 
 func readChannelBlock(r launch.ChannelBlock) string {

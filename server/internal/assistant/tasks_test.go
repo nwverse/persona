@@ -16,7 +16,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -52,12 +51,7 @@ func TestTaskStartRetriesADroppedLink(t *testing.T) {
 	s, f := newTaskService(t)
 	s.taskRetry = 300 * time.Millisecond
 	f.offline["box"] = true // offline when the task starts
-	go func() {
-		time.Sleep(100 * time.Millisecond)
-		f.mu.Lock()
-		f.offline["box"] = false
-		f.mu.Unlock()
-	}()
+	time.AfterFunc(100*time.Millisecond, func() { f.mu.Lock(); f.offline["box"] = false; f.mu.Unlock() })
 	if _, err := s.toolTaskPlan(context.Background(), "conv1", planArgs(true)); err != nil {
 		t.Fatal(err)
 	}
@@ -82,25 +76,6 @@ func TestTaskStartRetriesADroppedLink(t *testing.T) {
 	waitFor(t, "the receipt", func() bool { return strings.Contains(feedKinds(s2, "conv1"), "receipt") })
 	if len(f2.starts) != 0 {
 		t.Fatalf("%d starts reached a machine that was down", len(f2.starts))
-	}
-}
-
-func TestTransientStartErr(t *testing.T) {
-	for _, c := range []struct {
-		err  error
-		want bool
-	}{
-		{rpc.ErrClosed, true},
-		{fmt.Errorf("box: %w", apierr.ErrOffline), true},
-		{fmt.Errorf("wrapped: %w", rpc.ErrClosed), true},
-		{&rpc.Error{Message: "rpc: connection closed"}, true}, // a link further on dropped
-		{&rpc.Error{Code: proto.CodeTerminalNotReady, Message: "pane_send_failed: …"}, true},
-		{&rpc.Error{Message: "session.start: no such launcher"}, false},
-		{errors.New("launcher not found"), false},
-	} {
-		if got := transientStartErr(c.err); got != c.want {
-			t.Errorf("transientStartErr(%v) = %v", c.err, got)
-		}
 	}
 }
 
@@ -172,28 +147,6 @@ func TestTaskReceiptWaitsForWorkflow(t *testing.T) {
 	}
 }
 
-func TestResolutionAnswer(t *testing.T) {
-	yes, no := true, false
-	q := proto.Interaction{Kind: proto.IxQuestion, Questions: []proto.Question{{Question: "怎么改？"}}}
-	for _, c := range []struct {
-		ix   proto.Interaction
-		r    proto.Resolution
-		want string
-	}{
-		{q, proto.Resolution{Answers: map[string]string{"怎么改？": "B"}}, "B"},
-		{q, proto.Resolution{Dismiss: true}, "忽略了"},
-		{proto.Interaction{Kind: proto.IxPlan}, proto.Resolution{Approve: &yes}, "批准了"},
-		{proto.Interaction{Kind: proto.IxPermission}, proto.Resolution{Allow: &no, Message: "先别跑"}, "拒绝了：先别跑"},
-	} {
-		if got := resolutionAnswer("", c.ix, c.r); got != c.want {
-			t.Errorf("resolutionAnswer(%+v) = %q, want %q", c.r, got, c.want)
-		}
-	}
-	if got := interactionQuestion("", proto.Interaction{Kind: proto.IxPlan}); got != "批准计划" {
-		t.Errorf("plan question = %q", got)
-	}
-}
-
 // The "Today" card: one a day per conversation, at the start of the day, with what finished and what waits.
 func TestTodayCard(t *testing.T) {
 	s, f := newTaskService(t)
@@ -231,7 +184,7 @@ func TestTodayCard(t *testing.T) {
 // the scheduled runs that failed or were skipped since yesterday 18:00, newest first, each with a short reason.
 func TestTodayCardListsWhatFailed(t *testing.T) {
 	s, f := newTaskService(t)
-	s.taskRetry = 300 * time.Millisecond
+	s.taskRetry = 10 * time.Millisecond // the wait for box to come back, which it never does
 	ctx := context.Background()
 	f.offline["box"] = true // the task's agent does not start
 	if _, err := s.toolTaskPlan(ctx, "conv1", planArgs(true)); err != nil {
@@ -466,6 +419,7 @@ func TestClosedTaskReopensWhenItsAgentWorksAgain(t *testing.T) {
 	ctx := context.Background()
 	agentTurn(s, f, proto.StatusWorking, "", 0)
 	agentTurn(s, f, proto.StatusDone, "设计稿写好了", 0)
+	reportCleanFindings(t, s, todo)
 	raw, _ := json.Marshal(map[string]any{"todo_id": todo.ID, "verdict": "accepted", "note": "做完了"})
 	if _, err := s.runTool(ctx, "server", "conv1", "task_review", raw); err != nil {
 		t.Fatalf("accept before more work: %v", err)
@@ -830,6 +784,7 @@ func TestTaskPlanStartsWhatTheUserAskedFor(t *testing.T) {
 	}
 
 	s, f := newTaskService(t)
+	seedVerifiedOwnerTurn(t, s, f, s.mainMachine(context.Background()), "conv1", "修登录崩溃")
 	if !s.startRequestedTasks(context.Background()) {
 		t.Fatal("start_requested_tasks should be on by default")
 	}
@@ -843,6 +798,7 @@ func TestTaskPlanStartsWhatTheUserAskedFor(t *testing.T) {
 	waitFor(t, "the agent to start", func() bool { f.mu.Lock(); defer f.mu.Unlock(); return len(f.starts) == 1 })
 
 	s2, f2 := newTaskService(t)
+	seedVerifiedOwnerTurn(t, s2, f2, s2.mainMachine(context.Background()), "conv1", "修登录崩溃")
 	f.mu.Lock()
 	aliases, _ := json.Marshal(f.starts[0]["model_aliases"])
 	f.mu.Unlock()
@@ -893,9 +849,7 @@ func TestTaskFinishedWhileItsAgentStarts(t *testing.T) {
 	s.startPlanTask("plan_x", "conv1", 0, PlanTask{Title: todo.Title, Prompt: "修好并补测试", Machine: "box",
 		Cwd: "/code/app", Permission: "bypassPermissions", TodoID: todo.ID}, false)
 
-	f.mu.Lock()
-	starts := len(f.starts)
-	f.mu.Unlock()
+	starts := len(startsOf(f))
 	if starts != 1 {
 		t.Fatalf("session.start calls = %d", starts)
 	}
@@ -922,9 +876,7 @@ func TestTaskFinishedWhileItsAgentStarts(t *testing.T) {
 	}
 
 	// The agent that started is a done task's agent: once still, the close loop retires it.
-	old := taskCloseIdle
-	taskCloseIdle = 0
-	t.Cleanup(func() { taskCloseIdle = old })
+	shorten(t, &taskCloseIdle, 0)
 	f.setSessions("box", idleAgent(time.Now().Add(-time.Hour)))
 	s.closeDoneTaskAgents(ctx, taskCloseRefused{}, doneSeen{})
 	if got := f.retires(); len(got) != 1 || got[0] != "s1" {
@@ -983,14 +935,8 @@ func TestTodayCardListsOnlyFinishedTasks(t *testing.T) {
 // failure gets its own time. On the start's spent context the store refused the write and the task showed "starting" with
 // no agent for ever (#4510).
 func TestTaskStartTimingOutStillEndsTheTask(t *testing.T) {
-	old := taskStartTimeout
-	oldAdoptWait, oldAdoptPoll := taskStartAdoptWait, taskStartAdoptPoll
-	taskStartTimeout = 300 * time.Millisecond
-	taskStartAdoptWait, taskStartAdoptPoll = 300*time.Millisecond, 10*time.Millisecond // #6540: reconcile, then fail at once
-	t.Cleanup(func() {
-		taskStartTimeout = old
-		taskStartAdoptWait, taskStartAdoptPoll = oldAdoptWait, oldAdoptPoll
-	})
+	shorten(t, &taskStartTimeout, 300*time.Millisecond)
+	shortTaskStartAdopt(t) // #6540: reconcile, then fail at once
 	todoStores(t, func(t *testing.T, _ *todoEnv, database *db.DB) {
 		ctx := context.Background()
 		f := newFakeHub()
@@ -1338,9 +1284,7 @@ func TestRetryKeepsWhatTheOtherTasksRecorded(t *testing.T) {
 		}
 		return s.tasks.planEdits.len() == 0
 	})
-	f.mu.Lock()
-	f.failStart = nil
-	f.mu.Unlock()
+	f.setFailStart(nil)
 	st.mu.Lock()
 	st.then = func(id string) {
 		st.setTask(id, 1, func(task *PlanTask) { task.Error = "open elsewhere again" })
@@ -1681,5 +1625,54 @@ func TestTaskPlanDismissOfAPlanNoLongerOpen(t *testing.T) {
 	open := plan()
 	if code, p := dismiss(open); code != http.StatusOK || p.State != planDismissed {
 		t.Fatalf("dismissing an open plan: %d %+v", code, p)
+	}
+}
+
+func TestNextMainSnapshotAfterOwnerStartsPlan(t *testing.T) {
+	ctx := context.Background()
+	for _, direct := range []bool{false, true} {
+		name := "standard"
+		if direct {
+			name = "direct"
+		}
+		t.Run(name, func(t *testing.T) {
+			s, _ := newTaskService(t)
+			setSettings(t, s, func(v *Settings) { v.Main, v.MachineID = "main1", "box" })
+			if _, err := s.toolTaskPlan(ctx, "main1", planArgs(false)); err != nil {
+				t.Fatal(err)
+			}
+			setSettings(t, s, func(v *Settings) { v.OrchestrationPolicy = orchestrationAutonomous; v.PromptDirect = &direct })
+			if s.settings(ctx).directPromptOn() != direct {
+				t.Fatal("wrong profile")
+			}
+			plans, total := s.snapshotPlans(ctx, s.location(ctx), time.Now())
+			if total != 1 || len(plans) != 1 {
+				t.Fatalf("pending %d", total)
+			}
+			id := plans[0].ID
+			read := func() (string, int64) {
+				return s.contextSnapshotRev(ctx, "", false, true, false, true, "box", "main1", nil)
+			}
+			before, r0 := read()
+			if !strings.Contains(before, id) {
+				t.Fatalf("missing pending plan id in warm snapshot: %q", before)
+			}
+			started, err := s.startPlan(ownerStart(ctx), id, nil, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			after, r1 := read()
+			todo := started.Tasks[0].TodoID
+			if r1 <= r0 || todo == "" || !strings.Contains(after, todo) || !strings.Contains(after, id) || !(strings.Contains(after, "started") || strings.Contains(after, "已开始")) {
+				t.Fatalf("transition %d->%d, plan %s, todo %s, after=%q", r0, r1, id, todo, after)
+			}
+			recent := s.snapshotRecentPlans(ctx, "main1", s.location(ctx), time.Now(), nil)
+			if len(recent) != 1 || !recent[0].OwnerAction || recent[0].State != "started" || recent[0].LaunchState == "" {
+				t.Fatalf("missing recent action: %+v", recent)
+			}
+			if pending, total := s.snapshotPlans(ctx, s.location(ctx), time.Now()); total != 0 || len(pending) != 0 {
+				t.Fatal("stale pending plan")
+			}
+		})
 	}
 }

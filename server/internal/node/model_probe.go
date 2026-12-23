@@ -2,11 +2,12 @@ package node
 
 import (
 	"context"
-	"errors"
-	"strings"
+	"fmt"
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelswitch"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -59,17 +60,11 @@ func (n *Node) launcherModelCheck(ctx context.Context, name, model string) (stri
 		return cached.agent, cached.err
 	}
 	probe, err := n.keptProbe(ctx, name, "--model", model) // kept and renewed with the message's other probes (#9097)
-	agent := probe.Agent
-	switch {
-	case ctx.Err() != nil && err == ctx.Err():
-		return "", err // the caller gave up; the probe goes on and is kept for the next one
-	case errors.Is(err, errProbeUnseen):
-		// What it forwards cannot be seen: start it as before the check, the model given as --model, rather than refuse
-		// every send and start through it (the assistant's own launcher: nothing could be sent at all).
-		agent, err = launcherAgentType(name), nil
-	case err == nil:
-		err = forwardedModel(probe, model)
+	if err != nil {
+		return "", fmt.Errorf("launcher %q probe did not answer; refusing to start a session: %w", name, err)
 	}
+	agent := probe.Agent
+	err = forwardedModel(probe, model)
 	modelProbeCache.Lock()
 	if len(modelProbeCache.results) > 256 {
 		modelProbeCache.results = map[string]modelProbeResult{}
@@ -79,54 +74,31 @@ func (n *Node) launcherModelCheck(ctx context.Context, name, model string) (stri
 	return agent, err
 }
 
-func forwardedModel(probe Probe, model string) error {
-	if probe.Agent == "codex" {
-		return nil
-	} // app-server's thread/turn fields override the launcher's CLI default.
-	matches := 0
-	for i, arg := range probe.Args {
-		if arg == "--model" || arg == "-m" {
-			if i+1 < len(probe.Args) && probe.Args[i+1] == model {
-				matches++
-			} else {
-				return errors.New("启动器固定了模型参数，不能覆盖具体模型")
-			}
-		}
-		if strings.HasPrefix(arg, "--model=") {
-			if strings.TrimPrefix(arg, "--model=") == model {
-				matches++
-			} else {
-				return errors.New("启动器固定了模型参数，不能覆盖具体模型")
-			}
-		}
+// launcherOrchestratorCheck queries the runtime that would run this Assistant binding.
+// An absent owner or an older companion leaves the configuration unverified.
+func (n *Node) launcherOrchestratorCheck(ctx context.Context, name, model, sessionID string, roles *proto.OrchestratorConfig) (bool, error) {
+	if err := runtimeextras.ValidateRuntimeOrchestratorModel(model, roles, refusal); err != nil {
+		return false, err
 	}
-	// Every model flag names the model asked for: a wrapper that pins that model and also forwards its arguments
-	// passes it twice, and claude runs it either way (#6205). None at all is a launcher that dropped it.
-	if matches == 0 {
-		return errors.New("启动器没有可靠转发模型参数，请在模型供应商中修正它")
+	if !assistantLauncherPurpose(ctx) {
+		return false, nil
 	}
-	return nil
+	h := n.assistantRuntime(name)
+	if h == nil || h.agent() != agyAgent {
+		return false, nil
+	}
+	if sessionID != "" && !n.runtimes.owns(h, sessionID) {
+		return false, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	channel, err := n.agyChannelForRuntime(withAgyModelSource(ctx, modelRunSource("models.probe")), h, name)
+	if err != nil {
+		return false, nil
+	}
+	return runtimeextras.CheckAgyOrchestrator(ctx, h.peer, channel, model, sessionID, roles)
 }
 
-// withoutModelArgs leaves one unambiguous model flag: the purpose-specific caller's.
-func withoutModelArgs(args []string) []string {
-	out := make([]string, 0, len(args))
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		if arg == "--" { // prompt words after the separator are not the launcher's model options
-			out = append(out, args[i:]...)
-			break
-		}
-		if arg == "--model" || arg == "-m" {
-			if i+1 < len(args) {
-				i++
-			}
-			continue
-		}
-		if strings.HasPrefix(arg, "--model=") {
-			continue
-		}
-		out = append(out, arg)
-	}
-	return out
+func forwardedModel(probe Probe, model string) error {
+	return modelswitch.ForwardedModel(probe.Agent, probe.Args, model)
 }

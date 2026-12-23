@@ -214,9 +214,7 @@ func TestSnapshotReopenedAcceptedLiveDoesNotAwaitReview(t *testing.T) {
 	}
 }
 
-// In the legacy snapshot, Seen files only an ordinary finished turn, and as open work the owner still has to close, not
-// as done (#19378). Pending review, supervision and the otherwise identical unseen turn stay awaiting review (#5707,
-// #5732).
+// An unread or seen delivery stays open until the owner or supervisor closes it.
 func TestSnapshotOrdinarySeenFinishedTurnWaitsToClose(t *testing.T) {
 	s, f := newQuietService(t)
 	setTodosV2Enabled(t, s, false)
@@ -263,8 +261,8 @@ func TestSnapshotOrdinarySeenFinishedTurnWaitsToClose(t *testing.T) {
 	f.setSessions("box", sessions...)
 
 	got := snapshotStatesForTest(s, ctx)
-	if got[seen.ID].State != taskStateLabel(taskStateSeenOpen) || got[seen.ID].Health != "" {
-		t.Fatalf("ordinary Seen projection = %+v, want seen and still open", got[seen.ID])
+	if got[seen.ID].State != "已交付·待看" || got[seen.ID].Health != "" {
+		t.Fatalf("ordinary Seen projection = %+v, want awaiting review with no health issue", got[seen.ID])
 	}
 	if got[seen.ID].State == taskStateLabel("done") {
 		t.Fatal("a seen to-do nobody closed reads as done")
@@ -279,8 +277,7 @@ func TestSnapshotOrdinarySeenFinishedTurnWaitsToClose(t *testing.T) {
 func TestSnapshotOpenPRParkedAndConcernStates(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Second)
 	st := &fakeTodoRepoStore{
-		planMemStore: &planMemStore{memStore: &memStore{}},
-		repos:        map[string][]repository.TaskRepository{},
+		planMemStore: &planMemStore{memStore: &memStore{}}, repos: map[string][]repository.TaskRepository{},
 	}
 	f := newFakeHub().withMachine()
 	s := newServiceOn(t, f, st)
@@ -377,14 +374,9 @@ func TestSnapshotOpenPRParkedAndConcernStates(t *testing.T) {
 		"parked_only": {
 			ID: "parked_only", Title: "Parked task", CreatedAt: now.Add(-60 * time.Second), UpdatedAt: now,
 			Supervision: &Supervision{
-				Supervisor: "conv1",
-				State:      reviewParked,
+				Supervisor: "conv1", State: reviewParked,
 				Reviews: []TaskReview{{
-					At:        now,
-					Verdict:   reviewParked,
-					Reason:    "Wait for partner",
-					Until:     now.Add(24 * time.Hour),
-					WaitingOn: "someone_else",
+					At: now, Verdict: reviewParked, Reason: "Wait for partner", Until: now.Add(24 * time.Hour), WaitingOn: "someone_else",
 				}},
 			},
 		},
@@ -425,21 +417,9 @@ func TestSnapshotOpenPRParkedAndConcernStates(t *testing.T) {
 
 	got := snapshotStatesForTest(s, ctx)
 	want := map[string]string{
-		"pr_merge":        "等合入",
-		"pr_review":       "PR 评审中",
-		"pr_conflict":     "PR 有冲突",
-		"pr_changes":      "PR 待修改",
-		"pr_ci_fail":      "PR 检查失败",
-		"pr_ci_pending":   "PR 检查中",
-		"pr_draft":        "还没开始",
-		"pr_stale":        "还没开始",
-		"pr_repo_linked":  "等合入",
-		"pr_ref_only":     "还没开始",
-		"parked_only":     "已搁置",
-		"concern_open":    "跟进中",
-		"concern_with_pr": "PR 评审中",
-		"concern_working": "在做",
-		"ordinary":        "还没开始",
+		"pr_merge": "等合入", "pr_review": "PR 评审中", "pr_conflict": "PR 有冲突", "pr_changes": "PR 待修改", "pr_ci_fail": "PR 检查失败",
+		"pr_ci_pending": "PR 检查中", "pr_draft": "还没开始", "pr_stale": "还没开始", "pr_repo_linked": "等合入", "pr_ref_only": "还没开始",
+		"parked_only": "已搁置", "concern_open": "跟进中", "concern_with_pr": "PR 评审中", "concern_working": "在做", "ordinary": "还没开始",
 	}
 	for id, wantState := range want {
 		if got[id].State != wantState {

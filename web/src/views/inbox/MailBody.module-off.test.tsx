@@ -190,7 +190,7 @@ describe("a mail item's body with mail off", () => {
     expect(lines.clipped).toContain("is cut short");
     expect(lines.unknown).toContain("may be cut short");
     expect(lines.whole).not.toMatch(/cut short/);
-    for (const line of Object.values(lines)) expect(line).toContain("the hub machine");
+    for (const line of Object.values(lines)) expect(line).toContain("the Persona server");
     for (const [clipped, state] of [[true, "clipped"], [false, "whole"], [undefined, "unknown"]] as const) {
       world.clipped = clipped;
       await act(async () => root.render(<MailBody key={state} item={mailItem()} />));
@@ -285,7 +285,7 @@ describe.skipIf(!descriptor).each(["on", "noMarker", "noHello"] as const)("a mai
     await loadModule(descriptor!.id);
   });
 
-  it("is read from the mail server as before, with its replies, flags and attachments", async () => {
+  it("is read from the mail server without auto-marking seen, with replies, explicit mark-read and attachments", async () => {
     await act(async () => root.render(<MailBody item={mailItem()} />));
     await act(async () => { await vi.dynamicImportSettled(); });
     await flush();
@@ -293,7 +293,6 @@ describe.skipIf(!descriptor).each(["on", "noMarker", "noHello"] as const)("a mai
     expect(world.calls).toEqual([
       { path: "/mail/accounts", method: undefined },
       { path: "/mail/messages/a1/7?mailbox=INBOX", method: undefined },
-      { path: "/mail/messages/a1/7/flags", method: "POST" },
     ]);
     expect(host.textContent).toContain("The whole message from the mail server");
     expect(button(t("inbox-inboxbodies.reply"))).not.toBeNull();
@@ -301,6 +300,12 @@ describe.skipIf(!descriptor).each(["on", "noMarker", "noHello"] as const)("a mai
     expect(host.querySelector("a[download='agenda.pdf']")).not.toBeNull();
     expect(notice()).toBeNull();
     expect(host.querySelector("[data-mail-body='stored']")).toBeNull();
+
+    const markRead = host.querySelector<HTMLButtonElement>('[data-testid="mail-mark-read"]');
+    expect(markRead).not.toBeNull();
+    await act(async () => { markRead!.click(); });
+    await flush();
+    expect(world.calls).toContainEqual({ path: "/mail/messages/a1/7/flags", method: "POST" });
   });
 
   it("keeps drafting and sending a reply", async () => {

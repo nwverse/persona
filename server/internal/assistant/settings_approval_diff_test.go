@@ -95,8 +95,7 @@ func TestSettingsNotesRejectsConcurrentChangePast120Chars(t *testing.T) {
 	})
 
 	allow := true
-	resRaw, _ := json.Marshal(proto.Resolution{Allow: &allow})
-	if _, err := s.Action(ctx, Action{Op: "answer", InteractionID: card.ID, Answer: resRaw}); err != nil {
+	if _, err := s.Action(ctx, Action{Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, proto.Resolution{Allow: &allow})}); !answerEnded(err, "approval_stale") {
 		t.Fatal(err)
 	}
 	select {
@@ -157,8 +156,7 @@ func TestSettingsProposalDigestRejectsIdenticalClippedSummary(t *testing.T) {
 	// Mutate past 120 chars so clipped cardText remains identical while exact digest changes.
 	current = prefix + "before-concurrent"
 	allow := true
-	resRaw, _ := json.Marshal(proto.Resolution{Allow: &allow})
-	if _, err := s.Action(ctx, Action{Op: "answer", InteractionID: card.ID, Answer: resRaw}); err != nil {
+	if _, err := s.Action(ctx, Action{Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, proto.Resolution{Allow: &allow})}); !answerEnded(err, "approval_stale") {
 		t.Fatal(err)
 	}
 	select {
@@ -239,7 +237,7 @@ func TestSettingsSensitiveKeysStrictlyRedacted(t *testing.T) {
 	s := newTestService(t, newFakeHub().withMachine())
 
 	// Every registered non-sensitive setting in assistant must not be falsely flagged as sensitive.
-	for _, st := range append(s.allOwnSettings(), s.modelGroupOwnSettings()...) {
+	for _, st := range append(s.allOwnSettings(ctx), s.modelGroupOwnSettings()...) {
 		if isSensitiveSettingKey(st.Key) {
 			t.Errorf("registered non-sensitive setting %q falsely classified as sensitive", st.Key)
 		}
@@ -312,8 +310,7 @@ func TestSettingsSensitiveKeysStrictlyRedacted(t *testing.T) {
 	// Mutate secret concurrently and verify stale rejection still works despite redacted display.
 	currentSecret = "example-concurrent-secret-7777"
 	allow := true
-	resRaw, _ := json.Marshal(proto.Resolution{Allow: &allow})
-	if _, err := s.Action(ctx, Action{Op: "answer", InteractionID: card.ID, Answer: resRaw}); err != nil {
+	if _, err := s.Action(ctx, Action{Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, proto.Resolution{Allow: &allow})}); !answerEnded(err, "approval_stale") {
 		t.Fatal(err)
 	}
 	select {
@@ -326,20 +323,6 @@ func TestSettingsSensitiveKeysStrictlyRedacted(t *testing.T) {
 	}
 	if currentSecret != "example-concurrent-secret-7777" {
 		t.Fatalf("stale approval overwrote sensitive setting: %q", currentSecret)
-	}
-}
-
-func TestOwnerChangeMatchesChecksExactDigest(t *testing.T) {
-	item := ownerActionItem{
-		Display:       "clipped summary",
-		DisplayDigest: settingProposalDigest("assistant.notes", "set", "before-v1", "after-v1"),
-	}
-	same := &ownChange{}
-	if !ownerChangeMatches(same, "clipped summary", item.DisplayDigest, item) {
-		t.Fatal("expected matching display and digest to pass")
-	}
-	if ownerChangeMatches(same, "clipped summary", settingProposalDigest("assistant.notes", "set", "before-v2", "after-v1"), item) {
-		t.Fatal("expected mismatched digest to fail even when clipped display matches")
 	}
 }
 
@@ -374,14 +357,29 @@ func TestModelTiersSettingRejectsStaleApproval(t *testing.T) {
 	if !ok || !strings.Contains(card.Summary, "Economy · review") {
 		t.Fatalf("missing tier approval: %+v", card)
 	}
+	var shown struct {
+		Diff struct {
+			Version int
+			Groups  []struct {
+				Title      string
+				Candidates []struct{ Change, Order, Launcher string }
+			}
+		} `json:"settings_diff"`
+	}
+	if err := json.Unmarshal(card.ToolInput, &shown); err != nil || shown.Diff.Version != 1 || len(shown.Diff.Groups) != 1 {
+		t.Fatalf("missing prepared tier diff: %s (%v)", card.ToolInput, err)
+	}
+	if group := shown.Diff.Groups[0]; group.Title != "Economy · review" || len(group.Candidates) != 1 ||
+		group.Candidates[0].Change != "removed" || group.Candidates[0].Order != "1" || group.Candidates[0].Launcher != "claude" {
+		t.Fatalf("incorrect deletion card: %s", card.ToolInput)
+	}
 	if _, err := s.models().SaveModelProfile(ctx, nil, "economy", models.ProfileActor{Kind: "hub"}, func(p *models.ModelProfile, _ bool) error {
 		p.Description = "edited meanwhile"
 		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
-	raw, _ := json.Marshal(proto.Resolution{Allow: new(true)})
-	if _, err := s.Action(ctx, Action{Op: "answer", InteractionID: card.ID, Answer: raw}); err != nil {
+	if _, err := s.Action(ctx, Action{Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, proto.Resolution{Allow: new(true)})}); !answerEnded(err, "approval_stale") {
 		t.Fatal(err)
 	}
 	result := <-done

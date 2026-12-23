@@ -102,6 +102,29 @@ func TestClaudeStartDialogsKeepTheirAnswers(t *testing.T) {
 	}
 }
 
+// TestClaudeRepositoryTrustDialogWiring pins the root-package table wiring for the 2026-12 "Trust this
+// repository?" prompt; the full key/cursor matrix and fail-closed frames live in agentexec/claude/trust_test.go.
+func TestClaudeRepositoryTrustDialogWiring(t *testing.T) {
+	policy := startDialogPolicy{}
+	// Real capture shape: cursor opens on the first row "No, exit"; the grant is the second row.
+	s := "Trust this repository?\n/home/alice/work/my-repo\nOpened from /home/alice/work/parent\n\n" +
+		"Files here can run code without asking.\n\n❯ No, exit\n  Yes, I trust this repository\nenter to confirm · esc to cancel"
+	d, keys := matchStartDialog(claudeStartDialogs, s, policy)
+	if d == nil || d.Name != "claude_folder_trust" || !d.Started || !d.ChangesUserSettings ||
+		!slices.Equal(keys, []string{"down", "enter"}) {
+		t.Fatalf("match = %s keys %v, want claude_folder_trust [down enter]", dialogName(d), keys)
+	}
+	if !knownStartDialog(claudeStartDialogs, s, policy) || unknownStartDialog(s, policy) != nil {
+		t.Fatal("repository trust prompt must be known and not reported unrecognized")
+	}
+	// Question only: no keys yet (fail closed) but still a known dialog, never an unrecognized one.
+	forming := "Trust this repository?\n/home/alice/work/my-repo\n"
+	if d, keys := matchStartDialog(claudeStartDialogs, forming, policy); d != nil || keys != nil ||
+		!knownStartDialog(claudeStartDialogs, forming, policy) || unknownStartDialog(forming, policy) != nil {
+		t.Fatal("forming repository prompt must wait for the next frame as a known dialog")
+	}
+}
+
 // An unrecognized dialog is a list of choices with claude's input box not drawn that none of the table's rows is:
 // never claude's input box, its loading screen, nor a known dialog (answerable yet or not).
 func TestUnknownStartDialog(t *testing.T) {
@@ -280,5 +303,89 @@ func TestHerdrStartExternalImports(t *testing.T) {
 				t.Errorf("ordinary workspace dialog was handled: keys %v, closes %v", keys, f.trace("tab.close"))
 			}
 		})
+	}
+}
+
+func autoCompactNotice(options string) string {
+	return "────────────────────────────────────────────────────────────────────────────────\n" +
+		"  Autocompact now defaults to 400k tokens\n\n" +
+		"  Auto will now compact near 400k tokens instead of 1M.\n" +
+		"  You can change your model's compaction threshold at any time with\n" +
+		"  /autocompact.\n\n" + options + "\n\n" +
+		"  Enter to confirm · Esc to close\n"
+}
+
+const autoCompactNoticeOptions = "  ❯ Apply (all models)\n    Apply (Opus 5.5 only)\n    Keep 1M"
+
+func TestAutoCompactOfferKeepsExistingSetting(t *testing.T) {
+	for _, tc := range []struct {
+		name, options string
+		want          []string
+	}{
+		{"unnumbered", autoCompactNoticeOptions, []string{"down", "down", "enter"}},
+		{"numbered", "  ❯ 1. Apply (all models)\n    2. Keep 1M", []string{"down", "enter"}},
+		{"cursor on Keep", "    Apply (all models)\n  ❯ Keep 1M", []string{"enter"}},
+		{"missing cursor", "    1. Apply (all models)\n    2. Keep 1M", []string{"esc"}},
+		{"missing Keep", "  ❯ Apply (all models)\n    Apply (Opus 5.5 only)", []string{"esc"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d, got := matchStartDialog(claudeStartDialogs, autoCompactNotice(tc.options), startDialogPolicy{})
+			if d == nil || d.Name != startDialogAutoCompact || d.ChangesUserSettings || !slices.Equal(got, tc.want) {
+				t.Fatalf("dialog %s, keys %v, want %v", dialogName(d), got, tc.want)
+			}
+		})
+	}
+}
+
+func TestAutoCompactOfferLeavesActiveInputAlone(t *testing.T) {
+	screen := autoCompactNotice(autoCompactNoticeOptions) + screenFixture(t, "claude-2.1.312-empty-162.txt")
+	if keys := autoCompactOfferKeys(screen); keys != nil {
+		t.Fatalf("active input gets unexpected keys: %v", keys)
+	}
+}
+
+func TestHerdrStartKeepsAutoCompactSetting(t *testing.T) {
+	useSignedInClaudeProbe(t)
+	const pane = "w1:p2"
+	n, f, home := herdrNode(t)
+	writeFile(t, filepath.Join(n.dir, "claude-settings.json"), "{}")
+	cwd := mkdir(t, filepath.Join(home, "proj"))
+	f.reply("tab.create", map[string]any{"tab": map[string]any{"tab_id": "w1:t2"}, "root_pane": map[string]any{"pane_id": pane}})
+	startHerdr(f, pane, proto.StatusIdle)
+	f.screenSteps(pane, isKeys("down", "down", "enter"), autoCompactNotice(autoCompactNoticeOptions),
+		screenFixture(t, "claude-2.1.312-empty-162.txt"))
+	if _, err := request(t, n, "session.start", map[string]any{"cwd": cwd, "workspace_id": "w1"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.trace("pane.send_keys"); !slices.Equal(got, []string{sendKeys(pane, "down", "down", "enter")}) {
+		t.Fatalf("unexpected startup keys: %v", got)
+	}
+}
+
+func TestHerdrStartStopsAnsweringPersistentAutoCompactOffer(t *testing.T) {
+	useSignedInClaudeProbe(t)
+	const pane = "w1:p2"
+	n, f, home := herdrNode(t)
+	writeFile(t, filepath.Join(n.dir, "claude-settings.json"), "{}")
+	withStartWaits(n, 7*time.Second, 7*time.Second)
+	n.readyPoll = 20 * time.Millisecond
+	cwd := mkdir(t, filepath.Join(home, "proj"))
+	f.reply("tab.create", map[string]any{"tab": map[string]any{"tab_id": "w1:t2"}, "root_pane": map[string]any{"pane_id": pane}})
+	f.reply("pane.list", map[string]any{"panes": []any{map[string]any{"pane_id": pane, "tab_id": "w1:t2"}}})
+	startHerdr(f, pane, proto.StatusIdle)
+	f.setScreen(pane, autoCompactNotice(autoCompactNoticeOptions))
+	_, err := request(t, n, "session.start", map[string]any{"cwd": cwd, "workspace_id": "w1"})
+	want := sendKeys(pane, "down", "down", "enter")
+	if got := f.trace("pane.send_keys"); !slices.Equal(got, []string{want, want, want}) {
+		t.Errorf("startup keys = %v, want three attempts to keep the threshold", got)
+	}
+	if err == nil || rpcCode(err) != proto.CodeAgentStartStalled || !strings.Contains(err.Error(), "/autocompact") {
+		t.Fatalf("start = %v, want a stalled /autocompact notice", err)
+	}
+	if data := refusalData(t, err); !strings.Contains(data, "Keep 1M") || !strings.Contains(data, `"kept_until":`) {
+		t.Errorf("expected the kept pane and prompt screen: %s", data)
+	}
+	if got := f.trace("tab.close"); len(got) != 0 {
+		t.Errorf("closed the tab: %v", got)
 	}
 }

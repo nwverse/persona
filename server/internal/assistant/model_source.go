@@ -2,7 +2,6 @@ package assistant
 
 import (
 	"context"
-	"slices"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -11,26 +10,16 @@ import (
 
 type modelSourceKey struct{}
 
-func planModelSource(task PlanTask) modelhttp.Source {
-	return modelhttp.Source{Role: "task_agent", Todo: task.TodoID, Routine: task.Schedule}.Safe()
-}
-
 func (s *Service) startModelSource(ctx context.Context, p StartParams, main bool) modelhttp.Source {
 	if source, ok := ctx.Value(modelSourceKey{}).(modelhttp.Source); ok {
 		return source.Safe()
 	}
-	source := modelhttp.Source{Role: "main"}
-	switch {
-	case main:
-	case p.Origin == OriginTask && p.OriginRef != "":
-		source.Role, source.Routine = "routine", p.OriginRef
-		if task, ok := s.schedule().ScheduledTask(ctx, p.OriginRef); ok {
-			source.Todo = task.TodoID
+	return models.StartModelSource(main, p.Origin, p.OriginRef, p.Purpose, func(ref string) string {
+		if task, ok := s.schedule().ScheduledTask(ctx, ref); ok {
+			return task.TodoID
 		}
-	case p.Origin == OriginInbox || p.Purpose == models.PurposeSupervise || p.Origin == OriginTask:
-		source.Role = "background"
-	}
-	return source.Safe()
+		return ""
+	})
 }
 
 // conversationModelSource uses manager records, never the message body or launcher name.
@@ -43,7 +32,7 @@ func (s *Service) conversationModelSource(ctx context.Context, machine, id strin
 	switch {
 	case id == cfg.Main && machine == cfg.mainRouteMachine():
 		return source
-	case slices.Contains(cfg.Leaders, id) && s.sameMachine(machine, s.directionMachine(ctx, cfg, id)):
+	case s.supervisionRoleOf(ctx, id).IsLeader() && s.sameMachine(machine, s.directionMachine(ctx, cfg, id)):
 		source.Role = "leader"
 		return source
 	case s.isBackgroundCallerOn(ctx, machine, id):
@@ -59,31 +48,24 @@ func (s *Service) conversationModelSource(ctx context.Context, machine, id strin
 		}
 	}
 	s.origins.mu.Unlock()
-	if !originsKnown {
-		source.Role = "background"
-		return source.Safe()
-	}
-	switch {
-	case origin == OriginTask && ref != "":
-		source.Role, source.Routine = "routine", ref
-		if task, ok := s.schedule().ScheduledTask(ctx, ref); ok {
-			source.Todo = task.TodoID
+	c, ok := s.session(ctx, machine, id)
+	return models.ClassifyConversationSource(id, originsKnown, origin, ref, func(r string) string {
+		if task, ok := s.schedule().ScheduledTask(ctx, r); ok {
+			return task.TodoID
 		}
-	case origin == OriginInbox || origin == OriginTask:
-		source.Role = "background"
-	default:
-		if todo := s.modelSourceTodo(ctx, machine, id); todo != "" {
-			source.Role, source.Todo = "task_agent", todo
-			if task, ok := s.todoNow(todo); ok && task.PlanID != "" {
-				if plan, index, err := s.currentPlanAssignment(ctx, task); err == nil {
-					source.Routine = plan.Tasks[index].Schedule
-				}
+		return ""
+	}, func() (string, string) {
+		todo := s.modelSourceTodo(ctx, machine, id)
+		if todo == "" {
+			return "", ""
+		}
+		if task, ok := s.todoNow(todo); ok && task.PlanID != "" {
+			if plan, index, err := s.currentPlanAssignment(ctx, task); err == nil {
+				return todo, plan.Tasks[index].Schedule
 			}
-		} else if c, ok := s.session(ctx, machine, id); ok && !c.Assistant {
-			source.Role = "task_agent"
 		}
-	}
-	return source.Safe()
+		return todo, ""
+	}, ok && !c.Assistant)
 }
 
 func (s *Service) modelSourceTodo(ctx context.Context, machine, id string) string {

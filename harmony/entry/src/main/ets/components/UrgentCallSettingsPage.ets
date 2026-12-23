@@ -5,6 +5,8 @@ import {
   minutesToClock,
   missingBuiltinRuleIds,
   normalizeRuleText,
+  oncallInactiveReasonKey,
+  oncallTriggerOf,
   parseUrgentCallSettingsAnswer,
   removeUrgentRule,
   restoreBuiltinRules,
@@ -19,6 +21,8 @@ import {
   validateUrgentCallSettings
 } from '../core/UrgentCallSettings';
 import type {
+  OncallSourceCandidate,
+  UrgentCallAutoTighten,
   UrgentCallRule,
   UrgentCallSettings,
   UrgentCallSettingsAnswer,
@@ -28,6 +32,7 @@ import { Colors } from '../design/Colors';
 import { ButtonStyles, SelectStyles } from '../design/Controls';
 import { PersonaSectionLabel, PersonaSheetHeader, PersonaStatusPill } from '../design/NormalizedPrimitives';
 import { PhoneSectionTitle, PhoneStyle } from '../design/PhoneStyle';
+import { formatCount, formatCountWith } from '../core/LocalePluralize';
 import { tr, trError } from '../design/Strings';
 import { Tokens } from '../design/Tokens';
 import { ClientModel } from '../models/ClientModel';
@@ -55,6 +60,7 @@ export struct UrgentCallSettingsPage {
   @Local private settings: UrgentCallSettings | undefined = undefined;
   @Local private today: number | undefined = undefined;
   @Local private canWrite: boolean = true;
+  @Local private oncallCandidates: OncallSourceCandidate[] = [];
   @Local private ruleEditorOpen: boolean = false;
   @Local private editingRuleId: string = '';
   @Local private ruleDraft: string = '';
@@ -122,6 +128,7 @@ export struct UrgentCallSettingsPage {
     this.settings = answer.settings;
     this.today = answer.today;
     this.canWrite = answer.can_write;
+    this.oncallCandidates = answer.oncall_candidates ? answer.oncall_candidates.slice() : [];
   }
 
   private errorKeyOf(failure: Error): string {
@@ -154,7 +161,10 @@ export struct UrgentCallSettingsPage {
         daily_cap: nextCap,
         quiet: nextQuiet,
         retry_minutes: nextRetry,
-        ring_computers: nextRing
+        ring_computers: nextRing,
+        triggers: current.triggers,
+        oncall_p0_break_quiet: current.oncall_p0_break_quiet,
+        auto_tightenings: current.auto_tightenings
       };
     }
     return {
@@ -162,7 +172,10 @@ export struct UrgentCallSettingsPage {
       rules: current.rules,
       daily_cap: nextCap,
       quiet: nextQuiet,
-      retry_minutes: nextRetry
+      retry_minutes: nextRetry,
+      triggers: current.triggers,
+      oncall_p0_break_quiet: current.oncall_p0_break_quiet,
+      auto_tightenings: current.auto_tightenings
     };
   }
 
@@ -228,7 +241,7 @@ export struct UrgentCallSettingsPage {
       const callObj = Wire.object(raw, 'call');
       const callId = Wire.text(callObj, 'id').trim();
       if (devices > 0) {
-        toastCenter.success(tr('urgent_call_test_sent').replace('{count}', String(devices)));
+        toastCenter.success(formatCount(tr, 'urgent_call_test_sent_one', 'urgent_call_test_sent_other', devices));
         if (owner.demo && callId) {
           urgentCallCenter.ringIncoming(owner, callId).catch(() => {});
         }
@@ -536,14 +549,26 @@ export struct UrgentCallSettingsPage {
                   Column() {
                     Row({ space: Tokens.spaceS }) {
                       Button({ type: ButtonType.Normal }) {
-                        Text(this.ruleLabel(rule))
-                          .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
-                          .minFontScale(Tokens.typeMinScale('bodyUi'))
-                          .maxFontScale(Tokens.typeMaxScale('bodyUi'))
-                          .lineHeight(Tokens.typeLineHeightVp('bodyUi', this.env.fontScale, this.env.isCompactSlab))
-                          .fontColor(Colors.ink)
-                          .width('100%')
-                          .textAlign(TextAlign.Start)
+                        Column({ space: 2 }) {
+                          Text(this.ruleLabel(rule))
+                            .fontSize(Tokens.typeSize('bodyUi', this.env.isCompactSlab))
+                            .minFontScale(Tokens.typeMinScale('bodyUi'))
+                            .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+                            .lineHeight(Tokens.typeLineHeightVp('bodyUi', this.env.fontScale, this.env.isCompactSlab))
+                            .fontColor(rule.disabled === true ? Colors.secondary : Colors.ink)
+                            .width('100%')
+                            .textAlign(TextAlign.Start)
+                          if (rule.disabled === true) {
+                            Text(tr('urgent_call_rule_paused_badge'))
+                              .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                              .minFontScale(Tokens.typeMinScale('caption'))
+                              .maxFontScale(Tokens.typeMaxScale('caption'))
+                              .fontColor(Colors.working)
+                              .width('100%')
+                              .textAlign(TextAlign.Start)
+                          }
+                        }
+                        .width('100%')
                       }
                       .buttonStyle(ButtonStyleMode.TEXTUAL)
                       .backgroundColor(Color.Transparent)
@@ -573,7 +598,7 @@ export struct UrgentCallSettingsPage {
                       Divider().strokeWidth(Tokens.divider).color(Colors.divider).margin({ left: Tokens.page })
                     }
                   }
-                }, (rule: UrgentCallRule) => rule.id + ':' + (rule.text || ''))
+                }, (rule: UrgentCallRule) => rule.id + ':' + (rule.text || '') + ':' + (rule.disabled ? '1' : '0'))
 
                 if (this.canWrite) {
                   Button({ type: ButtonType.Normal }) {
@@ -870,6 +895,97 @@ export struct UrgentCallSettingsPage {
                 .padding({ left: Tokens.spaceXs, right: Tokens.spaceXs })
                 .width('100%')
             }.width('100%').alignItems(HorizontalAlign.Start)
+          }
+
+          if (oncallTriggerOf(this.settings)) {
+            ListItem() {
+              Column({ space: Tokens.gap }) {
+                PhoneSectionTitle({ text: tr('urgent_call_oncall_header') })
+                Column({ space: Tokens.spaceXs }) {
+                  Row({ space: Tokens.inset }) {
+                    Text(tr('urgent_call_oncall_status_label'))
+                      .layoutWeight(1)
+                      .fontSize(Tokens.typeSize('cardTitle', this.env.isCompactSlab))
+                      .minFontScale(Tokens.typeMinScale('cardTitle'))
+                      .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+                      .fontColor(Colors.ink)
+                    PersonaStatusPill({
+                      tone: oncallTriggerOf(this.settings)?.enabled ? 'teal' : 'neutral',
+                      label: tr(oncallTriggerOf(this.settings)?.enabled ? 'urgent_call_status_on' : 'urgent_call_status_off'),
+                      identity: 'urgent_call.oncall.status'
+                    })
+                  }
+                  .width('100%')
+                  Text(
+                    formatCountWith(tr, 'urgent_call_oncall_summary_one', 'urgent_call_oncall_summary',
+                      oncallTriggerOf(this.settings)?.trusted_senders.length ?? 0, ['severity', 'minutes'], [
+                        oncallTriggerOf(this.settings)?.min_severity || 'P1',
+                        String(oncallTriggerOf(this.settings)?.push_window_minutes ?? 3)
+                      ])
+                  )
+                    .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                    .minFontScale(Tokens.typeMinScale('caption'))
+                    .maxFontScale(Tokens.typeMaxScale('caption'))
+                    .fontColor(Colors.secondary)
+                    .width('100%')
+                  if (oncallInactiveReasonKey(this.settings)) {
+                    Text(tr(oncallInactiveReasonKey(this.settings)))
+                      .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                      .minFontScale(Tokens.typeMinScale('caption'))
+                      .maxFontScale(Tokens.typeMaxScale('caption'))
+                      .fontColor(Colors.working)
+                      .width('100%')
+                      .id('urgent_call.oncall.inactive_reason')
+                  }
+                  if (this.oncallCandidates.length > 0) {
+                    Text(formatCount(tr, 'urgent_call_oncall_candidates_one', 'urgent_call_oncall_candidates', this.oncallCandidates.length))
+                      .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                      .minFontScale(Tokens.typeMinScale('caption'))
+                      .maxFontScale(Tokens.typeMaxScale('caption'))
+                      .fontColor(Colors.link)
+                      .width('100%')
+                      .id('urgent_call.oncall.candidates')
+                  }
+                }
+                .width('100%')
+                .padding(Tokens.page)
+                .backgroundColor(Colors.surface)
+                .borderRadius(PhoneStyle.cardRadius)
+                .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
+                .shadow(PhoneStyle.cardElevation(this.env.dark))
+              }.width('100%').alignItems(HorizontalAlign.Start)
+            }
+          }
+
+          if ((this.settings.auto_tightenings?.length ?? 0) > 0) {
+            ListItem() {
+              Column({ space: Tokens.gap }) {
+                PhoneSectionTitle({ text: tr('urgent_call_auto_tighten_header') })
+                Column({ space: Tokens.spaceXs }) {
+                  Text(formatCount(tr, 'urgent_call_auto_tighten_summary_one', 'urgent_call_auto_tighten_summary', this.settings.auto_tightenings?.length ?? 0))
+                    .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
+                    .minFontScale(Tokens.typeMinScale('secondary'))
+                    .maxFontScale(Tokens.typeMaxScale('secondary'))
+                    .fontColor(Colors.ink)
+                    .width('100%')
+                  ForEach(this.settings.auto_tightenings || [], (rec: UrgentCallAutoTighten) => {
+                    Text(rec.rule_id + ' · ' + rec.change)
+                      .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                      .minFontScale(Tokens.typeMinScale('caption'))
+                      .maxFontScale(Tokens.typeMaxScale('caption'))
+                      .fontColor(Colors.secondary)
+                      .width('100%')
+                  }, (rec: UrgentCallAutoTighten) => rec.id + ':' + rec.rule_id + ':' + rec.change)
+                }
+                .width('100%')
+                .padding(Tokens.page)
+                .backgroundColor(Colors.surface)
+                .borderRadius(PhoneStyle.cardRadius)
+                .border({ width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius })
+                .shadow(PhoneStyle.cardElevation(this.env.dark))
+                .id('urgent_call.auto_tightenings')
+              }.width('100%').alignItems(HorizontalAlign.Start)
+            }
           }
 
           // Test Call + honest Hub-sync status footnote

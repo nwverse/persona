@@ -10,10 +10,12 @@ import (
 	"os/exec"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy/agyinput"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -34,6 +36,8 @@ import (
 
 // agyServerTokenEnv is the variable agy's language server reads the CSRF token it asks for from.
 const agyServerTokenEnv = "ANTIGRAVITY_SERVER_CSRF_TOKEN"
+
+var agyServerTokenRe = envVarRe(agyServerTokenEnv)
 
 // agyOutsideListTTL is how long the session list reuses a scan of the agy processes (a send always scans afresh).
 const agyOutsideListTTL = 5 * time.Second
@@ -113,10 +117,10 @@ func (n *Node) agyOutsideReachable(conversation string) bool {
 	c := &n.agyOutside
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if now := time.Now(); c.scan == nil || now.Sub(c.at) > agyOutsideListTTL {
+	if now := time.Now(); c.at.IsZero() || now.Sub(c.at) > agyOutsideListTTL {
 		ctx, cancel := context.WithTimeout(context.Background(), agyPresenceProbeTimeout)
 		scan := agyOutsideHolders(ctx)
-		if ctx.Err() == nil || c.scan == nil { // a scan cut short keeps the last whole one
+		if scan != nil && ctx.Err() == nil { // a failed or timed-out scan keeps the last whole one
 			c.scan = scan
 		}
 		c.at = now
@@ -131,7 +135,7 @@ func (n *Node) agyOutsideReachable(conversation string) bool {
 func agyOutsideLS(ctx context.Context, conversation string) (agyLS, bool) {
 	h, ok := agyOutsideHolders(ctx)[conversation]
 	if !ok {
-		return agyLS{}, false
+		return agyinput.LS{}, false
 	}
 	for _, l := range agyListeners(ctx, h.pid) {
 		if l.pid != h.pid {
@@ -139,10 +143,10 @@ func agyOutsideLS(ctx context.Context, conversation string) (agyLS, bool) {
 		}
 		addr := net.JoinHostPort(l.addr, strconv.Itoa(l.port))
 		if loopbackAddress(addr) && agyLSHealthy(ctx, addr) {
-			return agyLS{addr: addr, token: h.token}, true
+			return agyinput.NewLS(addr, h.token), true
 		}
 	}
-	return agyLS{}, false
+	return agyinput.LS{}, false
 }
 
 // agyOutsideCall sends a message to, or interrupts, a conversation an agy in a terminal no engine runs has open (above).
@@ -159,7 +163,7 @@ func (n *Node) agyOutsideCall(ctx context.Context, method, id string, params jso
 		return nil, nil, false
 	}
 	if method == "session.send" {
-		unlock := n.typing.lock(id)
+		unlock := n.execution().Writes().Take(id)
 		defer unlock()
 	}
 	ctx, cancel := context.WithTimeout(ctx, agyInputSendWait)
@@ -180,11 +184,14 @@ func (n *Node) agyOutsideCall(ctx context.Context, method, id string, params jso
 		return nil, echoUnconfirmed(), true
 	}
 	if method == "session.interrupt" {
-		err := agyOutsideError(ls.cancelCascadeInvocation(ctx, conversation))
+		err := agyOutsideError(ls.CancelCascadeInvocation(ctx, conversation))
 		return okResult(err), err, true
 	}
 	var opts sendOpts
 	_ = json.Unmarshal(params, &opts)
+	if err := opts.checkTerminalCompact(ctx); err != nil {
+		return nil, err, true
+	}
 	send := func() error {
 		text := msg.Text
 		if len(msg.Images) > 0 {
@@ -194,7 +201,22 @@ func (n *Node) agyOutsideCall(ctx context.Context, method, id string, params jso
 			}
 			text = attachImages(text, paths)
 		}
-		return agyOutsideError(ls.sendCascadeMessage(ctx, conversation, text))
+		// A terminal outside the companion only exposes cancel and send.
+		if opts.Steer && !n.steerBlocked(id) {
+			root := n.agyRootKnownFor(conversation)
+			status, _, err := agySummaryStatusFn(ctx, root, conversation)
+			if err == nil && (status == "CASCADE_RUN_STATUS_RUNNING" || status == "RUNNING") {
+				err := interruptForSteer(ctx, func(ctx context.Context) (bool, error) {
+					return false, ls.CancelCascadeInvocation(ctx, conversation)
+				}, func(ctx context.Context) bool {
+					return agySummaryIdle(ctx, root, conversation)
+				})
+				if err != nil {
+					return err
+				}
+			}
+		}
+		return agyOutsideError(ls.SendCascadeMessage(ctx, conversation, text))
 	}
 	after := echoAfter{seq: n.runtimes.lastPushed(id), in: echoInRuntime} // the companion's row shows agy's line
 	if err := n.sendWithEcho(id, opts.ClientMsgID, msg.Text, len(msg.Images), after, msg.Source, nil, send); err != nil {
@@ -219,7 +241,7 @@ func agyOutsideError(err error) error {
 
 // readAgyServerToken reads ANTIGRAVITY_SERVER_CSRF_TOKEN from pid's environment as it was started.
 func readAgyServerToken(ctx context.Context, pid int) string {
-	if m := envVarRe(agyServerTokenEnv).FindSubmatch(procEnviron(ctx, pid)); m != nil {
+	if m := agyServerTokenRe.FindSubmatch(procEnviron(ctx, pid)); m != nil {
 		return string(m[1])
 	}
 	return ""
@@ -269,12 +291,23 @@ func probeAgyLSHealth(ctx context.Context, addr string) bool {
 }
 
 // AgyTerminalEnv is env for `personad agy`: agy started with a fresh random token for its language server, unless env
-// names one already (an agy started from another one's terminal keeps it).
+// names a non-empty one already (an agy started from another one's terminal keeps it). Empty or whitespace-only entries
+// are stripped so an exported blank variable does not leave agy unreachable from the phone.
 func AgyTerminalEnv(env []string, token string) []string {
+	prefix := agyServerTokenEnv + "="
+	out := make([]string, 0, len(env)+1)
+	kept := false
 	for _, kv := range env {
-		if len(kv) > len(agyServerTokenEnv) && kv[:len(agyServerTokenEnv)+1] == agyServerTokenEnv+"=" {
-			return env
+		if val, ok := strings.CutPrefix(kv, prefix); ok {
+			if strings.TrimSpace(val) == "" {
+				continue
+			}
+			kept = true
 		}
+		out = append(out, kv)
 	}
-	return append(env, agyServerTokenEnv+"="+token)
+	if !kept && token != "" {
+		out = append(out, prefix+token)
+	}
+	return out
 }

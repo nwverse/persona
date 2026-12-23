@@ -3,26 +3,121 @@ package assistant
 import (
 	"context"
 	"encoding/json"
-	"errors"
-	"fmt"
 	"slices"
-	"strings"
-	"unicode/utf8"
+	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
+	"github.com/nwverse/persona/server/internal/assistant/livecalls"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/urgentcall"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
-// urgent_call.rules in persona_settings: the owner's "what counts as urgent" list (docs/assistant/urgent-call.md). The
-// owner says "from now on, call me about X too"; the assistant reads the rule back and adds it here, and it takes
-// effect only once the owner approves the card on the phone, as every setting change. Settings › Urgent calls edits
-// the same list.
+// urgent_call.rules and assistant.urgent_call.* in persona_settings (docs/assistant/urgent-call.md): the owner's
+// urgent-call rules, Feishu oncall trigger settings, trusted bot whitelist, and undoable auto-tightenings. Every
+// change goes through the owner's approval card and commits through urgentcall's Postgres revision CAS.
 
 const urgentRulesSettingKey = "urgent_call.rules"
 
-// urgentRuleValue is add's, update's and remove's value.
-type urgentRuleValue struct {
-	ID   string `json:"id"`
-	Text string `json:"text"`
+// urgentcall gets urgent calls on first use, including for a Service a test builds as a literal, with the loop's
+// wake-up the Service's own field had before the component moved.
+func (s *Service) urgentcall() *urgentcall.Component {
+	if c := s.urgentcallComponent.Load(); c != nil {
+		return c
+	}
+	s.urgentcallComponent.CompareAndSwap(nil, assembly.NewUrgentCall(s, s, assembly.UrgentCallPorts{
+		Presence: s.urgentCallPresence,
+		ChannelsCopied: func(machine, session, title, body string) {
+			s.channelsCopied(machine, session, title, body)
+		},
+		ChannelsPushed: s.channelsPushed,
+		ExitRedacts: func(ctx context.Context, text, sid, space string) bool {
+			return s.exitPolicy(ctx, text, sid, space).Redact
+		},
+		JustMeNow: s.meetingHooks().JustMeNow,
+		MainConversation: func(ctx context.Context) (machine, conversation string) {
+			set := s.settings(ctx)
+			return set.MachineID, set.Main
+		},
+		NorthStarNoted: func() { s.northStar().RecordingNoted() },
+		PendingIx:      s.pendingIx,
+		PushResult: func(ctx context.Context, n assistantwire.Notification) (assistantwire.NotifyResult, error) {
+			return s.pushResult(withCard(ctx, cardUrgentCall), n) // every push of a call carries its card source
+		},
+		RecordNotify: func(ctx context.Context, machine, session, missed string) {
+			s.northStar().RecordNotify(ctx, machine, session, missed)
+		},
+		RedactedNotice: s.redactedNotice,
+		ReviewCallLive: func(ctx context.Context, c db.UrgentCall, state string, device wireids.DeviceID, now time.Time) {
+			livecalls.NewWired(s, s, s.broadcastLiveCalls, &s.calls, func() bool {
+				return !s.writerLease.D3Closed()
+			}).ReviewCallLive(ctx, c, state, device, now)
+		},
+		Ringer: func() urgentcall.CallRinger {
+			r, _ := s.hub.(urgentcall.CallRinger)
+			return r
+		},
+		SelfSpace: s.selfSpace,
+		ToolsChanged: func() {
+			if err := s.hub.Tell(assistantwire.EventToolsChanged, map[string]any{}); err != nil {
+				s.logf("assistant: %s: %v", assistantwire.EventToolsChanged, err)
+			}
+		},
+		TrackRedacts: func(ctx context.Context, space string) bool {
+			return s.trackPolicy(ctx, space).Redact
+		},
+		WorkEvent: s.workEvent,
+	}))
+	return s.urgentcallComponent.Load()
+}
+
+func (s *Service) urgentCallPresence(ctx context.Context, now time.Time, itemKey string) assistantwire.UrgentCallPresence {
+	s.fleet.mu.Lock()
+	desktop := s.fleet.clients.DesktopActive
+	s.fleet.mu.Unlock()
+	activeRec := false
+	if m := s.settings(ctx).MachineID; m != "" {
+		activeRec, _ = s.meetingHooks().TurnAgentRunning(ctx, m)
+	}
+	return urgentcall.PresenceOf(desktop, snapshotCalendar(s.connectorSnapshots(ctx), now), activeRec,
+		s.inboxItemHandled(itemKey), now)
+}
+
+func wrapUrgentChange(key, action, unchanged, before, after string, cardText func(i18n.Lang) string, apply func(context.Context) (string, error)) *ownChange {
+	if unchanged != "" {
+		return &ownChange{summary: unchanged}
+	}
+	ch := &ownChange{cardText: cardText, apply: apply}
+	if before != "" || after != "" {
+		ch.preview = &settingChangePreview{before: before, after: after}
+		ch.proposalDigest = settingProposalDigest(key, action, before, after)
+	}
+	return ch
+}
+
+func urgentCallOwnSettings(s *Service) []ownSetting {
+	out := []ownSetting{s.urgentRulesSetting()}
+	s.urgentcall().SettingEntries(func(key string, actions []string, get func(context.Context) (string, error),
+		prepare func(context.Context, string, json.RawMessage) (string, string, string, func(i18n.Lang) string, func(context.Context) (string, error), error)) {
+		wrap := func(ctx context.Context, action string, raw json.RawMessage) (*ownChange, error) {
+			u, b, a, ct, ap, err := prepare(ctx, action, raw)
+			if err != nil {
+				return nil, err
+			}
+			return wrapUrgentChange(key, action, u, b, a, ct, ap), nil
+		}
+		o := ownSetting{Setting: settings.ManagerEntry(key, actions), get: get}
+		if slices.Contains(actions, "set") {
+			o.set = func(ctx context.Context, raw json.RawMessage) (*ownChange, error) { return wrap(ctx, "set", raw) }
+		} else {
+			o.change = wrap
+		}
+		out = append(out, o)
+	})
+	return out
 }
 
 func (s *Service) urgentRulesSetting() ownSetting {
@@ -35,114 +130,13 @@ func (s *Service) urgentRulesSetting() ownSetting {
 }
 
 func (s *Service) getUrgentRules(ctx context.Context) (string, error) {
-	set, err := s.urgentSettings(ctx)
-	if err != nil {
-		return "", err
-	}
-	var b strings.Builder
-	if set.Enabled {
-		b.WriteString("Urgent calls are on. What counts as urgent (id: rule):\n")
-	} else {
-		b.WriteString("Urgent calls are off (the owner turns them on in Settings › Urgent calls). The rules would be (id: rule):\n")
-	}
-	language := s.urgentLanguage(ctx)
-	for _, r := range set.Rules {
-		fmt.Fprintf(&b, "- %s: %s\n", r.ID, urgentRuleText(r, language))
-	}
-	return b.String(), nil
+	return s.urgentcall().FormatRulesSummary(ctx)
 }
 
 func (s *Service) changeUrgentRules(ctx context.Context, action string, raw json.RawMessage) (*ownChange, error) {
-	var v urgentRuleValue
-	if err := json.Unmarshal(raw, &v); err != nil {
-		return nil, errors.New(`value must be {"id", "text"}`)
-	}
-	v.ID = strings.TrimSpace(v.ID)
-	v.Text = strings.Join(strings.Fields(v.Text), " ")
-	if s.store() == nil {
-		return nil, errors.New("no database on this hub")
-	}
-	set, err := s.urgentSettings(ctx)
+	u, b, a, ct, ap, err := s.urgentcall().PrepareRuleChange(ctx, action, raw)
 	if err != nil {
 		return nil, err
 	}
-	language := s.urgentLanguage(ctx) // the built-in rules' words, as the owner reads them
-	at := slices.IndexFunc(set.Rules, func(r urgentRule) bool { return r.ID == v.ID })
-	switch action {
-	case "add", "update":
-		if v.Text == "" || utf8.RuneCountInString(v.Text) > urgentRuleTextMax {
-			return nil, fmt.Errorf("text must be 1 to %d characters", urgentRuleTextMax)
-		}
-	}
-	switch action {
-	case "add":
-		if len(set.Rules) >= urgentRulesMax {
-			return nil, fmt.Errorf("the list already has %d rules: remove one first", urgentRulesMax)
-		}
-		if slices.ContainsFunc(set.Rules, func(r urgentRule) bool { return strings.EqualFold(urgentRuleText(r, language), v.Text) }) {
-			return &ownChange{summary: "That rule is already in the list."}, nil
-		}
-		id := "r_" + randomHex(3)
-		return &ownChange{cardText: func(l i18n.Lang) string {
-			return i18n.T(l, "assistant-urgent_call.rule_add", i18n.Args{"text": v.Text})
-		}, apply: func(ctx context.Context) (string, error) {
-			return s.editUrgentRules(ctx, func(rules []urgentRule) ([]urgentRule, error) {
-				return append(rules, urgentRule{ID: id, Text: v.Text}), nil
-			}, fmt.Sprintf("Added rule %s: %s", id, v.Text))
-		}}, nil
-	case "update", "remove":
-		if at < 0 {
-			return nil, fmt.Errorf("no rule %q: get lists them", v.ID)
-		}
-		old := urgentRuleText(set.Rules[at], language)
-		if action == "update" {
-			return &ownChange{
-				preview:        &settingChangePreview{before: old, after: v.Text},
-				proposalDigest: settingProposalDigest(urgentRulesSettingKey, action, old, v.Text),
-				cardText: func(l i18n.Lang) string {
-					return i18n.T(l, "assistant-urgent_call.rule_update", i18n.Args{"old": old, "text": v.Text})
-				}, apply: func(ctx context.Context) (string, error) {
-					return s.editUrgentRules(ctx, func(rules []urgentRule) ([]urgentRule, error) {
-						i := slices.IndexFunc(rules, func(r urgentRule) bool { return r.ID == v.ID })
-						if i < 0 {
-							return nil, fmt.Errorf("rule %s is gone", v.ID)
-						}
-						rules[i].Text = v.Text
-						return rules, nil
-					}, fmt.Sprintf("Rule %s now says: %s", v.ID, v.Text))
-				}}, nil
-		}
-		return &ownChange{cardText: func(l i18n.Lang) string {
-			return i18n.T(l, "assistant-urgent_call.rule_remove", i18n.Args{"text": old})
-		}, apply: func(ctx context.Context) (string, error) {
-			return s.editUrgentRules(ctx, func(rules []urgentRule) ([]urgentRule, error) {
-				return slices.DeleteFunc(rules, func(r urgentRule) bool { return r.ID == v.ID }), nil
-			}, fmt.Sprintf("Removed rule %s.", v.ID))
-		}}, nil
-	}
-	return nil, fmt.Errorf("unknown action %q", action)
-}
-
-// editUrgentRules changes the stored list and answers done.
-func (s *Service) editUrgentRules(ctx context.Context, edit func([]urgentRule) ([]urgentRule, error), done string) (string, error) {
-	st := s.store()
-	if st == nil {
-		return "", errors.New("no database on this hub")
-	}
-	set, err := s.urgentSettings(ctx)
-	if err != nil {
-		return "", err
-	}
-	rules, err := edit(slices.Clone(set.Rules))
-	if err != nil {
-		return "", err
-	}
-	set.Rules = rules
-	if err := set.check(); err != nil {
-		return "", errors.New("the rule list would not be valid")
-	}
-	if err := st.PutSetting(ctx, urgentCallSettingsKey, set); err != nil {
-		return "", err
-	}
-	return done, nil
+	return wrapUrgentChange(urgentRulesSettingKey, action, u, b, a, ct, ap), nil
 }

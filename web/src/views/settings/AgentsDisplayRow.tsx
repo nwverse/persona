@@ -7,10 +7,13 @@ import { href } from "../../lib/router";
 import { refreshTurnChangesSetting, retryTurnChangesSetting, setTurnChangesShown, useTurnChangesSetting } from "../../lib/turn-changes-shown";
 import { Spinner } from "../../ui/atoms";
 import { DisclosureSection } from "../../ui/DisclosureSection";
-import { Row, RowFailed, SettingsHint, Switch } from "./SettingsParts";
+import { ChangedFilesPreview } from "./AgentSettingPreviews";
+import { CompactRowHints, Row, RowFailed, SettingsHint, Switch } from "./SettingsParts";
 
 // Only while botmux sessions are shown, and only from a hub that has it.
 const BotmuxOwnerField = lazy(() => import("./BotmuxOwnerField").then((m) => ({ default: m.BotmuxOwnerField })));
+// Only from a hub that advertises the configurable Unread quiet rules.
+const UnreadQuietSettings = lazy(() => import("./UnreadQuietSettings").then((m) => ({ default: m.UnreadQuietSettings })));
 
 export function AgentsDisplayRow() {
   const { value, saving, error, change } = useAgentsDisplay();
@@ -19,10 +22,15 @@ export function AgentsDisplayRow() {
   useEffect(() => { void refreshAgentsDisplay(); void refreshTurnChangesSetting(); }, []);
   return <>
     {/* the hub's, every device's (lib/turn-changes-shown.ts); an older hub has none: off, and nothing to turn on */}
-    <Row label={t("settings.turn_changes_card")} hint={t(turnChanges.unsupported ? "settings.turn_changes_card_unsupported" : "settings.turn_changes_card_hint")} wrapHint anchor="turn-changes-card">
-      {turnChanges.shown === null && turnChanges.error === undefined ? <Spinner /> :
-        <Switch on={turnChanges.shown === true} disabled={turnChanges.saving || !turnChanges.canWrite} onChange={(on) => void setTurnChangesShown(on)} label={t("settings.turn_changes_card")} />}
-    </Row>
+    <CompactRowHints.Provider value={false}>
+      <div>
+        <Row label={t("settings.turn_changes_card")} hint={t(turnChanges.unsupported ? "settings.turn_changes_card_unsupported" : "settings-agents.turn_changes_hint")} wrapHint wrapLabel anchor="turn-changes-card">
+          {turnChanges.shown === null && turnChanges.error === undefined ? <Spinner /> :
+            <Switch on={turnChanges.shown === true} disabled={turnChanges.saving || !turnChanges.canWrite} onChange={(on) => void setTurnChangesShown(on)} label={t("settings.turn_changes_card")} />}
+        </Row>
+        {turnChanges.shown !== null && <ChangedFilesPreview shown={turnChanges.shown} />}
+      </div>
+    </CompactRowHints.Provider>
     {turnChanges.error !== undefined && <RowFailed text={errorText(turnChanges.error)} retry={t("app.retry")} onRetry={() => void retryTurnChangesSetting()} />}
     <Row label={t("settings.show_botmux")} hint={t("settings.show_botmux_hint")} wrapHint anchor="botmux-display">
       {value ? <Switch on={value.show_botmux} disabled={saving} onChange={(on) => void saveAgentsDisplay(on)} label={t("settings.show_botmux")} /> : !error && <Spinner />}
@@ -49,7 +57,16 @@ export function AgentsDisplayRow() {
     {value?.hide_agent_introduced_unread !== undefined && <Row label={t("settings.hide_agent_introduced_unread")} hint={t("settings.hide_agent_introduced_unread_hint")} wrapHint anchor="quiet-agent-introduced-unread">
       <Switch on={value.hide_agent_introduced_unread} disabled={saving} onChange={(on) => void saveAgentsDisplay({ hide_agent_introduced_unread: on })} label={t("settings.hide_agent_introduced_unread")} />
     </Row>}
-    {saving && <SettingsHint><span role="status">{change && "use_herdr_tab_name" in change ? t("settings.herdr_tab_name_saving") : change && "hide_agent_introduced_unread" in change ? t("settings.hide_agent_introduced_unread_saving") : change && "botmux_owner_union_id" in change ? t("settings.botmux_owner_saving") : change && "keep_seen_unread" in change ? t("settings.keep_seen_unread_saving") : t("settings.botmux_saving")}</span></SettingsHint>}
+    {value?.hide_background_unread !== undefined && <Row label={t("settings-agents.hide_background_unread")} hint={t("settings-agents.hide_background_unread_hint")} wrapLabel wrapHint anchor="quiet-background-unread">
+      <Switch on={value.hide_background_unread} disabled={saving} onChange={(on) => void saveAgentsDisplay({ hide_background_unread: on })} label={t("settings-agents.hide_background_unread")} />
+    </Row>}
+    {value && (
+      value.hide_routine_task_unread !== undefined ||
+      value.unread_quiet_origins !== undefined ||
+      value.unread_quiet_prefixes !== undefined ||
+      value.unread_settle_hours !== undefined
+    ) && <Suspense fallback={null}><UnreadQuietSettings value={value} saving={saving} /></Suspense>}
+    {saving && <SettingsHint><span role="status">{change && "use_herdr_tab_name" in change ? t("settings.herdr_tab_name_saving") : change && ("hide_agent_introduced_unread" in change || "hide_background_unread" in change || "hide_routine_task_unread" in change || "unread_quiet_origins" in change || "unread_quiet_prefixes" in change || "unread_settle_hours" in change) ? t("settings.hide_agent_introduced_unread_saving") : change && "botmux_owner_union_id" in change ? t("settings.botmux_owner_saving") : change && "keep_seen_unread" in change ? t("settings.keep_seen_unread_saving") : t("settings.botmux_saving")}</span></SettingsHint>}
     {error !== undefined && <RowFailed text={errorText(error)} retry={t("app.retry")} onRetry={() => void retryAgentsDisplay()} />}
   </>;
 }

@@ -4,6 +4,9 @@
   "aria_pending": "Select model. Next message: {agent} · {model}",
   "aria_pending_effort": "Select model. Next message: {agent} · {model}, thinking effort: {effort}",
   "current_and_next": "Current: {current}\nNext message: {next}",
+  "aria_queued": "Select model. After this reply: {model}",
+  "aria_queued_effort": "Select model. After this reply: {model}, thinking effort: {effort}",
+  "current_and_queued": "Current: {current}\nAfter this reply: {next}",
   "loading": "Loading model…",
   "failed": "Model loading failed",
   "default_model": "Default model",
@@ -16,5 +19,6 @@
   "undo_pick": "Undo pick",
   "provider_gone": "This provider isn't on this computer anymore",
   "pick_dropped": "{launcher} can't run Persona chats, so this chat is back on the default",
+  "draft_launcher_unavailable": "{launcher} can’t run the selected model. Choose another model to send your message.",
   "restore_last_good": "Restore last working setup"
 }

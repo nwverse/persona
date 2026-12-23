@@ -178,13 +178,13 @@ func daemonHost(t *testing.T, daemons ...map[string]any) (*RuntimeHost, *syncBuf
 	if daemons != nil {
 		writeDaemons(t, dir, daemons...)
 	}
-	rh := NewRuntimeHost("test", filepath.Join(dir, "runtime.sock"))
+	rh := testRuntimeHost(t, "test", filepath.Join(dir, "runtime.sock"))
 	rh.dtimes = daemonTimings{reload: 40 * time.Millisecond, backoffMin: 20 * time.Millisecond, backoffMax: time.Second, ping: time.Second, pingWait: time.Second}
 	logs := &syncBuffer{}
 	rh.logger = log.New(logs, "", 0)
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(func() { cancel(); rh.waitDone() })
-	if err := rh.Listen(ctx); err != nil {
+	if err := listenTestRuntime(ctx, rh); err != nil {
 		t.Fatal(err)
 	}
 	return rh, logs
@@ -675,7 +675,7 @@ func TestDaemonReconnectsAndOutlivesHubConnections(t *testing.T) {
 	d.push(t, "runtime.sessions", map[string]any{"sessions": []map[string]any{{"session_id": "s1"}}})
 	waitFor(t, "listed", func() bool { _, ok := listed(t, a)["acme.s1"]; return ok })
 
-	rh.detach(a)
+	detachTestHub(rh, a)
 	b, _ := runtimeNodeOn(t, rh)
 	if _, ok := listed(t, b)["acme.s1"]; !ok || d.connections() != 1 {
 		t.Fatalf("the next hub connection lost the daemon (connections %d)", d.connections())

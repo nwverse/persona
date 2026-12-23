@@ -125,12 +125,25 @@ nonisolated struct AgentListOrder {
 
     /// A space that folds into Idle Spaces: every agent in it quiet, none awaiting the user's reply, and none held.
     func isQuiet(_ g: SpaceGroup) -> Bool { g.isQuiet && !g.sessions.contains { heldPlace($0) == .unread || awaitsReply($0) || justFinished($0) } }
+    /// By Machine's machines (#28723: its list and Forward To's): those with live agents, in their own order; under
+    /// Recently Updated (`latestFirst`) the one with the latest agent first.
+    static func machines(_ machines: [Machine], live: [Session], latestFirst byLatest: Bool) -> [Machine] {
+        let shown = machines.filter { m in live.contains { $0.machineRef == m.ref } }
+        guard byLatest else { return shown }
+        return latestFirst(shown, date: { m in
+            live.filter { $0.machineRef == m.ref }.map(\.sortDate).max() ?? .distantPast
+        }, id: \.ref.path)
+    }
+
     /// Newest first by `date`, then by `id` so equal times never swap between renders: spaces under a quick filter,
     /// spaces and machines under Recently Updated. `date` is a `sortDate`, so a working agent's every step does not move them.
     static func latestFirst<T>(_ items: [T], date: (T) -> Date, id: (T) -> String) -> [T] {
-        items.map { (item: $0, at: date($0), id: id($0)) }
-            .sorted { $0.at != $1.at ? $0.at > $1.at : $0.id < $1.id }
-            .map(\.item)
+        // Typed and split: Xcode 26.0's Swift spent about 4 s inferring the one-chain version (#34374).
+        let keyed: [(item: T, at: Date, id: String)] = items.map { item in (item: item, at: date(item), id: id(item)) }
+        let sorted = keyed.sorted { (a: (item: T, at: Date, id: String), b: (item: T, at: Date, id: String)) -> Bool in
+            a.at != b.at ? a.at > b.at : a.id < b.id
+        }
+        return sorted.map(\.item)
     }
 
     /// The fold ids of the sections shown now (Collapse All): one per machine with live agents, or one per rank in use.

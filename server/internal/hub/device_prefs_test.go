@@ -45,7 +45,7 @@ func TestDevicePrefThroughHub(t *testing.T) {
 	open := func(platform string, kind devicewire.DevicePrefClientKind) *websocket.Conn {
 		t.Helper()
 		conn, _, err := websocket.Dial(ctx, srv.URL+"/api/v1/ws", &websocket.DialOptions{
-			HTTPHeader: http.Header{"Authorization": {"Bearer " + h.cfg.Token}},
+			HTTPHeader: http.Header{"Authorization": {"Bearer " + h.cfg.Token}, "X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}},
 		})
 		requireNoError(t, err)
 		t.Cleanup(func() { _ = conn.CloseNow() })
@@ -136,10 +136,12 @@ func TestDevicePrefThroughHub(t *testing.T) {
 	if got.Status != devicewire.DevicePrefStatusOffline {
 		t.Fatalf("a disconnected target returned %+v", got)
 	}
-	if code, body := call(t, srv.Config.Handler, http.MethodPut, "/api/v1/assistant?manager="+assistantwire.AssistantID, h.cfg.Token, `{"settings_v2":false}`); code != 200 {
-		t.Fatalf("disable settings v2: %d %s", code, body)
+	if code, body := call(t, srv.Config.Handler, http.MethodPut, "/api/v1/assistant?manager="+assistantwire.AssistantID, h.cfg.Token, `{"settings_v2":false}`); code != http.StatusOK || body["code"] == "settings_v2_graduated" {
+		t.Fatalf("retired settings v2 opt-out is a no-op: %d %v", code, body)
 	}
-	if got := decode(tool(list)); got.Status != devicewire.DevicePrefStatusDisabled {
-		t.Fatalf("device preferences after opting out: %+v", got)
+	var remaining assistantwire.DevicePrefTargets
+	requireNoError(t, json.Unmarshal([]byte(textOf(tool(list))), &remaining))
+	if len(remaining.Targets) != 1 || remaining.Targets[0].Kind != devicewire.DevicePrefClientKindDesktop {
+		t.Fatalf("device preferences after a rejected opt-out: %+v", remaining)
 	}
 }

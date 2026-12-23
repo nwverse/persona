@@ -19,10 +19,26 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/buswire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
+
+const devicesOwner = assistantwire.AssistantID
+
+func TestConfiguredDevicesOwner(t *testing.T) {
+	h := newTestHub(t)
+	requireEqual(t, h.devicesOwner(), assistantwire.AssistantID, "legacy machine carrier")
+	const owner = "devices-peer"
+	requireNoError(t, json.Unmarshal([]byte(`{"devices_owner":"devices-peer","machines":[{"id":"computer","kind":"local"}]}`), h.cfg))
+	requireEqual(t, h.machineOwner("computer"), owner, "unassigned machine ownership")
+	requireEqual(t, newMachine(h, MachineConfig{ID: "computer"}).ownerOrCarrier(), owner, "unreported machine carrier")
+	requireEqual(t, h.relayOwner(nil), owner, "unassigned relay carrier")
+	requireEqual(t, h.defaultManager(context.Background()), assistantwire.AssistantID, "default assistant manager")
+	requireEqual(t, len(h.devicesHello(owner).Machines), 1, "selected carrier handover")
+	requireEqual(t, len(h.devicesHello(assistantwire.AssistantID).Machines), 0, "assistant machine handover")
+}
 
 func TestDeviceBusInvalidParams(t *testing.T) {
 	for _, tc := range []struct {
@@ -336,7 +352,7 @@ func portEcho(t *testing.T, mh *testHub, tok string, port int, text string) stri
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	c, _, err := websocket.Dial(ctx, "wss"+strings.TrimPrefix(mh.srv.URL, "https")+"/api/v1/machines/box/ports/"+strconv.Itoa(port)+"/connect",
-		&websocket.DialOptions{HTTPClient: mh.srv.Client(), HTTPHeader: http.Header{"Authorization": {"Bearer " + tok}}})
+		&websocket.DialOptions{HTTPClient: mh.srv.Client(), HTTPHeader: http.Header{"Authorization": {"Bearer " + tok}, "X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}}})
 	if err != nil {
 		t.Fatalf("connect: %v", err)
 	}
@@ -464,6 +480,7 @@ func TestDeviceErrorsKeepWhatMayHaveBeenDone(t *testing.T) {
 		{"no bus", fmt.Errorf("assistant: %w", errBusOffline), "", true},
 		{"its node's connection dropped", &rpc.Error{Code: devicewire.CodeNodeClosed, Message: "dropped"}, sendUnknown, false},
 		{"the manager's time ran out", &rpc.Error{Code: devicewire.CodeDeadline, Message: "deadline"}, sendUnknown, false},
+		{"pre-start deadline none", &rpc.Error{Code: devicewire.CodeDeadline, Message: "prep", Data: json.RawMessage(`{"delivered":"none","retryable":true,"stage":"preparation_timeout"}`)}, "", false},
 		{"the machine offline", &rpc.Error{Code: devicewire.CodeMachineOffline, Message: "offline"}, "", true},
 		{"the connection reconnecting", &rpc.Error{Code: devicewire.CodeNodeReconnecting, Message: "reconnecting"}, "", true},
 		{"the node's refusal", &rpc.Error{Code: "input_draft", Message: "draft"}, "", false},
@@ -818,4 +835,137 @@ func TestWatchedAgainAtOnceWithANewManager(t *testing.T) {
 	eventually(t, 5*time.Second, "lap watched again while box is slow to answer", func() bool { return watched() > before })
 	lap.addItem("s2", "after the new manager")
 	a.wait(t, "lap's live item", 0, hasItem("after the new manager"))
+}
+
+func activateTestManager(h *Hub, epoch int64) *busConn {
+	c := &busConn{ident: db.BusIdentity{ID: devicesOwner, Role: bus.RoleManager}, peer: rpc.New("snapshot", io.Discard)}
+	h.bus.mu.Lock()
+	h.swapActiveBusConnLocked(c, busPresence{ID: devicesOwner, Role: bus.RoleManager}, epoch)
+	h.bus.mu.Unlock()
+	return c
+}
+
+func TestReplacedManagerDeviceReport(t *testing.T) {
+	h := newTestHub(t)
+	old := activateTestManager(h, 1)
+	entered, release, done := make(chan bool), make(chan struct{}), make(chan struct{})
+	go func() {
+		entered <- h.busCurrent(old)
+		<-release
+		busEvents[devicewire.EventState](h, old, json.RawMessage(`{"machines":[]}`))
+		close(done)
+	}()
+	if !<-entered {
+		t.Fatal("old report did not pass admission")
+	}
+	current := activateTestManager(h, 2)
+	report, err := json.Marshal(devicewire.States{Machines: []devicewire.State{{Machine: proto.Machine{ID: "box"}, Connected: true}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	busEvents[devicewire.EventState](h, current, report)
+	m := h.machineByID("box")
+	if m == nil || m.portStreams() == nil {
+		t.Fatal("new connection did not install the machine")
+	}
+	mux := m.portStreams()
+	close(release)
+	<-done
+	if h.machineByID("box") != m || m.portStreams() != mux || mux.Open("probe") != nil {
+		t.Fatal("a late empty report removed the reconnected machine or closed its streams")
+	}
+}
+
+func TestReconnectedMachineSurvivesDelayedDisconnect(t *testing.T) {
+	checkDelayedDeviceCleanup(t, func(h *Hub) {
+		h.devicesGone(devicesOwner, h.deviceGeneration(devicesOwner))
+	})
+}
+
+func TestReconnectedMachineSurvivesDelayedReportCleanup(t *testing.T) {
+	checkDelayedDeviceCleanup(t, func(h *Hub) {
+		h.applyDeviceStates(devicewire.States{Machines: []devicewire.State{
+			{Machine: proto.Machine{ID: "first"}}, {Machine: proto.Machine{ID: "second"}},
+		}})
+	})
+}
+
+func TestDelayedCleanupWaitingOnLiveState(t *testing.T) {
+	h := newTestHub(t)
+	h.devicesConnected(devicesOwner)
+	h.applyDeviceStates(devicewire.States{Machines: []devicewire.State{{Machine: proto.Machine{ID: "box"}, Connected: true}}})
+	key := [2]string{"box", "chat"}
+	done := make(chan struct{})
+	func() {
+		h.mu.Lock()
+		defer h.mu.Unlock()
+		id := make(chan string, 1)
+		go func() {
+			defer close(done)
+			id <- goroutineID()
+			h.applyDeviceStates(devicewire.States{})
+		}()
+		cleanup := <-id
+		waitFor(t, "old cleanup waiting on live state", func() bool { return goroutineWaitsOnLockIn(cleanup, "connectionEnded") })
+		h.beginDeviceConnection(devicesOwner, 2)
+		h.deltas = map[[2]string]string{key: "new text"}
+	}()
+	receiveWithin(t, done, time.Second, "old cleanup")
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	requireEqual(t, h.deltas[key], "new text", "new manager's live state")
+}
+
+func checkDelayedDeviceCleanup(t *testing.T, cleanup func(*Hub)) {
+	t.Helper()
+	h := newTestHub(t)
+	st := devicewire.States{Machines: []devicewire.State{
+		{Machine: proto.Machine{ID: "first"}, Connected: true},
+		{Machine: proto.Machine{ID: "second"}, Connected: true},
+	}}
+	h.devicesConnected(devicesOwner)
+	h.applyDeviceStates(st)
+	// The old report or disconnect has detached its mux and is still closing it.
+	first := h.machineByID("first").portStreams()
+	if err := first.Open("old"); err != nil {
+		t.Fatal(err)
+	}
+	near, far := net.Pipe()
+	defer far.Close()
+	closing, resume, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	first.Start("old", &closingConn{Conn: near, closed: func() {
+		close(closing)
+		<-resume
+	}})
+	go func() {
+		cleanup(h)
+		close(done)
+	}()
+	select {
+	case <-closing:
+	case <-time.After(5 * time.Second):
+		close(resume)
+		t.Fatal("disconnect did not reach the first stream")
+	}
+	h.devicesConnected(devicesOwner)
+	h.applyDeviceStates(st)
+	m := h.machineByID("second")
+	mux := m.portStreams()
+	key := [2]string{"second", "chat"}
+	h.mu.Lock()
+	h.deltas = map[[2]string]string{key: "new text"}
+	h.mu.Unlock()
+	close(resume)
+	<-done
+	m.mu.Lock()
+	online := m.connected && m.online
+	m.mu.Unlock()
+	if !online || mux == nil || mux != m.portStreams() || mux.Open("probe") != nil {
+		t.Fatal("the old disconnect took the second machine or its new mux offline")
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.deltas[key] != "new text" {
+		t.Fatal("the old manager cleared the new connection's live text")
+	}
 }

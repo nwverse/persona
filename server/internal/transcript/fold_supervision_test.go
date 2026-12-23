@@ -40,7 +40,9 @@ func TestFoldPreservesSupervisionVisibility(t *testing.T) {
 	}{
 		{"notification", "mcp__persona__notify_user", `{}`, "Notification sent.", false, true},
 		{"question", "mcp__persona__ask_user", `{}`, "The user answered.", false, true},
+		{"urgent-call", "mcp__persona__urgent_call", `{}`, "Urgent alert sent.", false, true},
 		{"explicit", "mcp__persona__supervision_finish", `{"visibility":"user"}`, `{"visibility":"user","summary":"Decision needed."}`, false, true},
+		{"downgraded-promoted-silent", "mcp__persona__supervision_finish", `{"visibility":"silent"}`, `{"downgraded":true,"level":"user","noop":true,"ok":true,"reason":"already_visible","requested_visibility":"silent","summary":"Already notified.","visibility":"user"}`, false, true},
 		{"failed-silent", "mcp__persona__supervision_finish", `{"visibility":"silent"}`, `{"visibility":"silent"}`, true, false},
 		{"invalid-disposition", "mcp__persona__supervision_finish", `{"visibility":"user"}`, `not JSON`, false, false},
 		{"failed", "mcp__persona__notify_user", `{}`, "Not sent.", true, false},
@@ -62,6 +64,13 @@ func TestFoldPreservesSupervisionVisibility(t *testing.T) {
 		{"agy-other-server", "mcp_persona_other_notify_user", `{}`, "Not a Persona notification.", false, false},
 		{"decision-review", "task_review", `{"verdict":"needs_user"}`, "Decision card sent.", false, true},
 		{"rework", "task_review", `{"verdict":"rework"}`, "Sent back.", false, false},
+		{"wrapped-question", "persona_tool_call", `{"name":"ask_user","arguments":{}}`, "The user answered.", false, true},
+		{"wrapped-explicit-finish", "mcp__persona__persona_call", `{"name":"supervision_finish","arguments":{"visibility":"user"}}`, `{"visibility":"user"}`, false, true},
+		{"wrapped-user-check", "mcp__persona__persona_tool_call", `{"name":"task_review","arguments":{"verdict":"accepted","user_check":true}}`, `{"background":true}`, false, true},
+		{"wrapped-owner-escalation", "persona_call", `{"name":"ask_escalate","arguments":{}}`, "The user is asked now.", false, true},
+		{"wrapped-internal-escalation", "persona_call", `{"name":"ask_escalate","arguments":{}}`, `{"background":true}`, false, false},
+		{"malformed-wrapper", "persona_tool_call", `{"name":"ask_user","arguments":[]}`, "The user answered.", false, false},
+		{"foreign-wrapper", "mcp__example__persona_tool_call", `{"name":"ask_user","arguments":{}}`, "The user answered.", false, false},
 		{"other-server-notification", "mcp__example__notify_user", `{}`, "Not a Persona notification.", false, false},
 		{"other-server-disposition", "mcp__example__supervision_finish", `{"visibility":"silent"}`, `{"visibility":"silent"}`, false, false},
 		{"ask-escalate-owner", "mcp__persona__ask_escalate", `{"interaction_id":"ix_1","reason":"Owner decision"}`, "The user is asked now, with your reason and recommendation.", false, true},
@@ -129,7 +138,7 @@ func TestFoldKeepsNotificationContentWhileFoldingOtherWork(t *testing.T) {
 		{ID: "thought-before", Seq: 1, Kind: proto.KindThinking, Text: "Checking the result."},
 		{ID: "read-before", Seq: 2, Kind: proto.KindToolUse, ToolUseID: "read-before", ToolName: "Read"},
 		{ID: "read-before-result", Seq: 3, Kind: proto.KindToolResult, ToolUseID: "read-before", Text: "Synthetic source."},
-		{ID: "notify", Seq: 4, Kind: proto.KindToolUse, ToolUseID: "notify", ToolName: "mcp__persona__notify_user", ToolInput: json.RawMessage(`{"title":"Release ready","body":"All checks passed."}`)},
+		{ID: "notify", Seq: 4, Kind: proto.KindToolUse, ToolUseID: "notify", ToolName: "mcp__persona__persona_call", ToolInput: json.RawMessage(`{"name":"notify_user","arguments":{"title":"Release ready","body":"All checks passed."}}`)},
 		{ID: "notify-result", Seq: 5, Kind: proto.KindToolResult, ToolUseID: "notify", Text: "Notification sent."},
 		{ID: "thought-after", Seq: 6, Kind: proto.KindThinking, Text: "Recording the result."},
 		{ID: "read-after", Seq: 7, Kind: proto.KindToolUse, ToolUseID: "read-after", ToolName: "Read"},
@@ -220,7 +229,23 @@ func TestCompletedSilentSupervisionRound(t *testing.T) {
 		want  bool
 	}{
 		{name: "successful silent", items: []proto.Item{input, finish, receipt, close}, want: true},
+		{name: "successful wrapped silent", items: []proto.Item{
+			input, {Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "finish", ToolName: "mcp_persona_00cafe01_persona_tool_call",
+				ToolInput: json.RawMessage(`{"name":"supervision_finish","arguments":{"visibility":"silent"}}`)}, receipt, close,
+		}, want: true},
 		{name: "ordinary reply remains inside the quiet round", items: []proto.Item{input, finish, receipt, {Role: "assistant", Kind: proto.KindText, Text: "Notes retained in Background activity."}, close}, want: true},
+		{name: "silent receipt with closing hint and the required closing line folds", items: []proto.Item{
+			input, finish,
+			{Role: "user", Kind: proto.KindToolResult, ToolUseID: "finish", Text: `{"visibility":"silent","summary":"Checked.","level":"triage","hint":"Now output one short closing sentence."}`},
+			{Role: "assistant", Kind: proto.KindText, Text: "Checked the task and everything looks fine."},
+			close,
+		}, want: true},
+		{name: "silent round with several localized closing sentences still folds", items: []proto.Item{
+			input, finish,
+			{Role: "user", Kind: proto.KindToolResult, ToolUseID: "finish", Text: `{"visibility":"silent","summary":"已核查任务，运行正常。","level":"triage","hint":"Now output one short closing sentence, in the same language as the summary."}`},
+			{Role: "assistant", Kind: proto.KindText, Text: "已核查该任务，当前运行正常。后续如有关键变化我会再同步。"},
+			close,
+		}, want: true},
 		{name: "agy wrapped silent receipt with fallback OK reply", items: []proto.Item{
 			input,
 			{Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "finish", ToolName: "mcp_persona_supervision_finish"},
@@ -243,6 +268,8 @@ func TestCompletedSilentSupervisionRound(t *testing.T) {
 			close,
 		}, want: false},
 		{name: "direct user input", items: []proto.Item{{Role: "user", Kind: proto.KindText, Text: "Check the work"}, finish, receipt, close}},
+		{name: "ordinary no-op receipt is not a silent disposition", items: []proto.Item{input, finish, {Role: "user", Kind: proto.KindToolResult, ToolUseID: "finish", Text: `{"ok":true,"noop":true,"message":"End normally."}`}, close}},
+		{name: "downgraded promoted-silent receipt stays visible and never folds silently", items: []proto.Item{input, finish, {Role: "user", Kind: proto.KindToolResult, ToolUseID: "finish", Text: `{"downgraded":true,"level":"user","noop":true,"ok":true,"reason":"already_visible","requested_visibility":"silent","summary":"Already notified.","visibility":"user"}`}, close}},
 		{name: "failed receipt", items: []proto.Item{input, finish, {Role: "user", Kind: proto.KindToolResult, ToolUseID: "finish", Text: `{"visibility":"silent"}`, IsError: true}, close}},
 		{name: "malformed receipt", items: []proto.Item{input, finish, {Role: "user", Kind: proto.KindToolResult, ToolUseID: "finish", Text: `not JSON`}, close}},
 		{name: "unpaired receipt", items: []proto.Item{input, finish, {Role: "user", Kind: proto.KindToolResult, ToolUseID: "another-call", Text: `{"visibility":"silent"}`}, close}},
@@ -347,6 +374,29 @@ func TestCompletedSilentSupervisionRound(t *testing.T) {
 		{name: "rework is not a user promotion", items: []proto.Item{input,
 			{Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "review", ToolName: "task_review", ToolInput: json.RawMessage(`{"verdict":"rework"}`)},
 			{Role: "user", Kind: proto.KindToolResult, ToolUseID: "review", Text: "returned"}, finish, receipt, close}, want: true},
+		{name: "parked without escalation is not a user promotion", items: []proto.Item{input,
+			{Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "review", ToolName: "task_review", ToolInput: json.RawMessage(`{"verdict":"parked"}`)},
+			{Role: "user", Kind: proto.KindToolResult, ToolUseID: "review", Text: "parked until next week"}, finish, receipt, close}, want: true},
+		{name: "parked review escalated to owner promotes", items: []proto.Item{input,
+			{Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "review", ToolName: "mcp__persona__task_review", ToolInput: json.RawMessage(`{"verdict":"parked"}`)},
+			{Role: "user", Kind: proto.KindToolResult, ToolUseID: "review", Text: "was NOT parked. The owner was asked whether to postpone it."}, finish, receipt, close}},
+		{name: "rework review escalated to owner promotes", items: []proto.Item{input,
+			{Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "review", ToolName: "mcp__persona__task_review", ToolInput: json.RawMessage(`{"verdict":"rework"}`)},
+			{Role: "user", Kind: proto.KindToolResult, ToolUseID: "review", Text: "Rework cap exceeded; task waits for the user."}, finish, receipt, close}},
+		{name: "rework review escalated json promotes", items: []proto.Item{input,
+			{Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "review", ToolName: "task_review", ToolInput: json.RawMessage(`{"verdict":"rework"}`)},
+			{Role: "user", Kind: proto.KindToolResult, ToolUseID: "review", Text: `{"needs_user":true,"verdict":"needs_user"}`}, finish, receipt, close}},
+		{name: "folded owner alert attempt promotes", items: []proto.Item{input,
+			{Role: "assistant", Kind: proto.KindFold, Fold: &proto.Fold{Items: 2, OwnerAlert: proto.FoldOwnerAlertAttempt}}, finish, receipt, close}},
+		{name: "folded parked review escalation via FoldWork promotes", items: FoldWork([]proto.Item{
+			{ID: "u1", Seq: 1, Role: "user", Kind: proto.KindText, Text: input.Text},
+			{ID: "c1", Seq: 2, Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "review", ToolName: "mcp__persona__task_review", ToolInput: json.RawMessage(`{"verdict":"parked"}`)},
+			{ID: "r1", Seq: 3, Role: "user", Kind: proto.KindToolResult, ToolUseID: "review", Text: "The owner was asked whether to postpone it."},
+			{ID: "f1", Seq: 4, Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "finish", ToolName: "mcp__persona__supervision_finish"},
+			{ID: "fr1", Seq: 5, Role: "user", Kind: proto.KindToolResult, ToolUseID: "finish", Text: receipt.Text},
+			{ID: "a1", Seq: 6, Role: "assistant", Kind: proto.KindText, Text: "Asked the owner to confirm postponement."},
+			close,
+		})},
 		{name: "explicit user finish", items: []proto.Item{input, finish, {Role: "user", Kind: proto.KindToolResult, ToolUseID: "finish", Text: `{"visibility":"user"}`}, close}},
 		{name: "folded promotion", items: []proto.Item{input, {Role: "assistant", Kind: proto.KindFold, Fold: &proto.Fold{SupervisionUser: true}}, finish, receipt, close}},
 		{name: "item promotion", items: []proto.Item{input, {Role: "assistant", Kind: proto.KindThinking, SupervisionUser: true}, finish, receipt, close}},
@@ -395,5 +445,82 @@ func TestStripToolResultTimestampHeaders(t *testing.T) {
 				t.Fatalf("StripToolResultTimestampHeaders(%q) = %q, want %q", tc.input, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestFoldPreservesOwnerAlertAttemptOnFailedCalls(t *testing.T) {
+	cases := []struct {
+		name  string
+		tool  string
+		input string
+		res   string
+		isErr bool
+		want  bool
+	}{
+		{"failed notify_user", "mcp__persona__notify_user", `{}`, "delivery failed", true, true},
+		{"failed ask_user", "mcp__persona__ask_user", `{}`, "delivery failed", true, true},
+		{"failed urgent_call", "mcp__persona__urgent_call", `{}`, "delivery failed", true, true},
+		{"failed task_review needs_user", "mcp__persona__task_review", `{"verdict":"needs_user"}`, "failed", true, true},
+		{"failed task_review accepted user_check", "mcp__persona__task_review", `{"verdict":"accepted","user_check":true}`, "failed", true, true},
+		{"failed task_review accepted", "mcp__persona__task_review", `{"verdict":"accepted"}`, "failed", true, true},
+		{"internal accepted task_review ok", "mcp__persona__task_review", `{"verdict":"accepted"}`, `{"background":true}`, false, false},
+		{"failed ask_escalate", "mcp__persona__ask_escalate", `{}`, "failed", true, true},
+		{"internal ask_escalate ok", "mcp__persona__ask_escalate", `{}`, `{"background":true}`, false, false},
+		{"failed supervision_finish user", "mcp__persona__supervision_finish", `{"visibility":"user"}`, "failed", true, true},
+		{"silent supervision_finish", "mcp__persona__supervision_finish", `{"visibility":"silent"}`, `{"visibility":"silent"}`, false, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			items := []proto.Item{
+				{ID: "thought", Seq: 1, Kind: proto.KindThinking, Text: "Checking owner-facing tool."},
+				{ID: "call", Seq: 2, Kind: proto.KindToolUse, ToolUseID: "c1", ToolName: tc.tool, ToolInput: json.RawMessage(tc.input)},
+				{ID: "res", Seq: 3, Kind: proto.KindToolResult, ToolUseID: "c1", Text: tc.res, IsError: tc.isErr},
+			}
+			if got := HasOwnerAlertAttempt(items); got != tc.want {
+				t.Fatalf("HasOwnerAlertAttempt(unfolded) = %v, want %v", got, tc.want)
+			}
+			folded := FoldWork(items)
+			if got := HasOwnerAlertAttempt(folded); got != tc.want {
+				t.Fatalf("HasOwnerAlertAttempt(folded) = %v, want %v (folded=%+v)", got, tc.want, folded)
+			}
+		})
+	}
+}
+
+func TestClippedDispatcherAndReusedToolIDFailVisible(t *testing.T) {
+	// R06: clipped persona_tool_call envelope (zz_persona_clipped) and incomplete Stored must fail visible.
+	clippedDispatcher := []proto.Item{
+		{ID: "c1", Seq: 1, Kind: proto.KindToolUse, ToolUseID: "d1", ToolName: "mcp__persona__persona_tool_call",
+			ToolInput: json.RawMessage(`{"name":"ask_user","arguments":{},"zz_persona_clipped":{"note":"clipped"}}`)},
+		{ID: "r1", Seq: 2, Kind: proto.KindToolResult, ToolUseID: "d1", Text: "failed", IsError: true},
+	}
+	if !HasOwnerAlertAttempt(clippedDispatcher) {
+		t.Fatal("R06: clipped persona_tool_call envelope bypassed HasOwnerAlertAttempt")
+	}
+	incompleteDispatcher := []proto.Item{
+		{ID: "c1", Seq: 1, Kind: proto.KindToolUse, ToolUseID: "d2", ToolName: "persona.persona_tool_call",
+			ToolInput: json.RawMessage(`{"name":"read_file","arguments":{}}`), Stored: &proto.StoredItem{Complete: false}},
+	}
+	if !HasOwnerAlertAttempt(incompleteDispatcher) {
+		t.Fatal("R06: incomplete Stored persona_tool_call bypassed HasOwnerAlertAttempt")
+	}
+
+	// R19: reused ToolUseID across calls cannot borrow a later call's internal receipt.
+	reused := []proto.Item{
+		{ID: "c1", Seq: 1, Kind: proto.KindToolUse, ToolUseID: "t1", ToolName: "mcp__persona__ask_escalate"},
+		{ID: "r1", Seq: 2, Kind: proto.KindToolResult, ToolUseID: "t1", Text: "escalate failed", IsError: true},
+		{ID: "c2", Seq: 3, Kind: proto.KindToolUse, ToolUseID: "t1", ToolName: "mcp__persona__ask_escalate"},
+		{ID: "r2", Seq: 4, Kind: proto.KindToolResult, ToolUseID: "t1", Text: `{"background":true}`},
+	}
+	if !HasOwnerAlertAttempt(reused) {
+		t.Fatal("R19: failed ask_escalate borrowed later call's background receipt via reused ToolUseID")
+	}
+	reusedUnpaired := []proto.Item{
+		{ID: "c1", Seq: 1, Kind: proto.KindToolUse, ToolUseID: "t1", ToolName: "mcp__persona__ask_escalate"},
+		{ID: "c2", Seq: 2, Kind: proto.KindToolUse, ToolUseID: "t1", ToolName: "mcp__persona__ask_escalate"},
+		{ID: "r2", Seq: 3, Kind: proto.KindToolResult, ToolUseID: "t1", Text: `{"background":true}`},
+	}
+	if !HasOwnerAlertAttempt(reusedUnpaired) {
+		t.Fatal("R19: unpaired ask_escalate borrowed later call's background receipt via reused ToolUseID")
 	}
 }

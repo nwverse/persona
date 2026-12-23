@@ -122,12 +122,20 @@ export interface CatalogItem {
   replaces?: string;
   /** Installed predecessor only after the hub verifies this market's ownership. */
   rename_from?: string;
+  /** Optional catalog kind hint (e.g. "extension_pack"); absent on older hubs. */
+  kind?: string;
+  /** Optional number of members declared by a pack; absent on older hubs or non-packs. */
+  pack_member_count?: number;
 }
+
+export type PackMemberStatus = "install" | "upgrade" | "installed" | "disabled";
 
 export interface Catalog {
   markets: Market[];
   extensions: CatalogItem[];
   platform?: string;
+  /** Optional server edition hint ("full" | "core"); absent on older hubs. */
+  edition?: "full" | "core";
 }
 
 /** What installing (or upgrading) would do, before it does: POST …/catalog/preview. */
@@ -148,6 +156,8 @@ export interface MarketPreview {
   more_permissions?: boolean;
   added_permissions?: ExtensionPermission[];
   market?: string;
+  /** Optional server-computed per-member state hints for pack previews. */
+  pack_member_states?: Record<string, PackMemberStatus>;
 }
 
 // ── the hub ─────────────────────────────────────────────
@@ -193,7 +203,12 @@ export const catalogOf = (c: Catalog & { plugins?: CatalogItem[] }): Catalog => 
   const markets = (c.markets ?? []).map(marketView);
   const official = new Set(markets.filter((m) => m.official).map((m) => m.id));
   const extensions = listOf<CatalogItem>(c).map((it) => (official.has(it.market) ? { ...it, market_name: officialMarketName() } : it));
-  return { markets, extensions, ...(c.platform ? { platform: c.platform } : {}) };
+  return {
+    markets,
+    extensions,
+    ...(c.platform ? { platform: c.platform } : {}),
+    ...(c.edition ? { edition: c.edition } : {}),
+  };
 };
 /** Both keys: a hub from before #1844 reads `plugin`, a newer one `extension` (or `plugin`). */
 export const previewFromMarket = (market: string, extension: string, manager?: string) =>
@@ -208,13 +223,12 @@ export interface ExtensionRemovalResult {
   warnings?: string[] | null;
 }
 /** Only one installed from a market (`origin` market:…); keepData leaves ~/.persona/extensions/data/<id>/. */
-export const uninstallExtension = (id: string, keepData = false, cascade = false, members = false, client?: ScopedAssistantClient) => {
-  const q = new URLSearchParams();
-  if (keepData) q.set("keep_data", "1");
+export const uninstallExtension = (id: string, keepData = true, cascade = false, members = false, client?: ScopedAssistantClient) => {
+  const q = new URLSearchParams({ keep_data: keepData ? "1" : "0" });
   if (cascade) q.set("cascade", "1");
   if (members) q.set("members", "1");
   const remove = client?.request ?? api;
-  return remove<ExtensionRemovalResult>(`${extRoot()}/${enc(id)}/-/${q.size ? `?${q}` : ""}`, { method: "DELETE" }).then(changed);
+  return remove<ExtensionRemovalResult>(`${extRoot()}/${enc(id)}/-/?${q}`, { method: "DELETE" }).then(changed);
 };
 
 // ── words and rules ─────────────────────────────────────

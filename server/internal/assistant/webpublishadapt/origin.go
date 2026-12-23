@@ -9,7 +9,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/extwire"
-	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -91,7 +90,7 @@ func isExternalOrigin(origin string) bool {
 }
 
 // CanDraft reports whether caller is allowed to discover and invoke web_publish (fail closed).
-func (p *Port) CanDraft(ctx context.Context, caller modapi.WebPublishCaller) bool {
+func (p *Port) CanDraft(ctx context.Context, caller assistantwire.WebPublishCaller) bool {
 	_, err := p.checkCaller(ctx, caller)
 	return err == nil
 }
@@ -99,17 +98,33 @@ func (p *Port) CanDraft(ctx context.Context, caller modapi.WebPublishCaller) boo
 // AgentDiscoveryAllowed reports whether web_publish should be included in an Agent session's MCP tool list.
 // When session is known, it runs the full fail-closed origin gate; when empty (shared MCP discovery before
 // per-call _meta), it checks manager/machine eligibility and defers per-session verification to mcp.call.
-func AgentDiscoveryAllowed(ctx context.Context, port modapi.WebPublishPort, assistantID, canonMachine string, trustErr error, session string) bool {
+func AgentDiscoveryAllowed(ctx context.Context, port *Port, assistantID, canonMachine string, trustErr error, session string) bool {
 	if (assistantID != "" && assistantID != assistantwire.AssistantID) || canonMachine == "" || trustErr != nil {
 		return false
 	}
 	if session != "" {
-		return port != nil && port.CanDraft(ctx, modapi.WebPublishCaller{
+		return port != nil && port.CanDraft(ctx, assistantwire.WebPublishCaller{
 			MachineID: wireids.MachineID(canonMachine),
 			SessionID: wireids.SessionID(session),
 		})
 	}
 	return true
+}
+
+// AgentDiscoveryTools returns web_publish when available and allowed for an Agent or Desktop caller.
+func (port *Port) AgentDiscoveryTools(ctx context.Context, assistantID, canonMachine string, trust func(context.Context, string) error, session string) []proto.Tool {
+	t, ok := port.Tool(ctx, assistantwire.ArtifactToolName)
+	if !ok {
+		return nil
+	}
+	var trustErr error
+	if trust != nil {
+		trustErr = trust(ctx, canonMachine)
+	}
+	if !AgentDiscoveryAllowed(ctx, port, assistantID, canonMachine, trustErr, session) {
+		return nil
+	}
+	return []proto.Tool{t}
 }
 
 func (p *Port) lookupSession(ctx context.Context, canonMachine, rawMachine, session string) (proto.Session, bool) {
@@ -125,7 +140,7 @@ func (p *Port) lookupSession(ctx context.Context, canonMachine, rawMachine, sess
 }
 
 func (p *Port) machineDisplayName(ctx context.Context, canonMachine string) string {
-	for _, dev := range p.host.Devices(ctx) {
+	for _, dev := range p.host.DeviceList(ctx) {
 		if dev.ID == canonMachine || p.host.CanonicalMachine(dev.ID) == canonMachine {
 			if name := strings.TrimSpace(dev.Name); name != "" {
 				return name
@@ -135,7 +150,7 @@ func (p *Port) machineDisplayName(ctx context.Context, canonMachine string) stri
 	return ""
 }
 
-func (p *Port) checkCaller(ctx context.Context, caller modapi.WebPublishCaller) (resolvedCaller, error) {
+func (p *Port) checkCaller(ctx context.Context, caller assistantwire.WebPublishCaller) (resolvedCaller, error) {
 	if !p.isBuiltinManager() {
 		return resolvedCaller{}, errors.New("web_publish: only the built-in assistant may draft published web pages")
 	}

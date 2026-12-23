@@ -1,6 +1,7 @@
 import { mcpToolNames } from '../../runtime-sdk/lib/compat.js'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
+import { join, resolve } from 'node:path'
 import { startFakeNode, until } from '../../runtime-sdk/testing/fake-node.js'
 import { answerOf, createDshRuntime, launchersOfDshModels, parseDshModels, resolveDshModel } from '../lib/dsh.js'
 
@@ -196,6 +197,56 @@ test('DSH fold pagination starts at the requested sequence even when the range e
   assert.deepEqual([...first.items, ...second.items, ...last.items].map(({ seq }) => seq), Array.from({ length: 2401 }, (_, i) => i + 101))
 })
 
+test('DSH fold pagination narrows the read window when controller pages carry fewer than 200 events', async (t) => {
+  const { n, ctl, rt } = await setup(t)
+  const events = Array.from({ length: 1500 }, (_, seq) => text(seq, 'assistant', `message ${seq}`))
+  ctl.add('session-fold-capped', {}, events)
+  ctl.add('session-fold-gap', {}, events.slice(0, 50))
+  const origPage = ctl.page.bind(ctl)
+  ctl.page = async (req) => {
+    if (req.address?.sessionId === 'session-fold-capped') {
+      const capped = await origPage({ ...req, maxMessages: Math.min(req.maxMessages ?? 200, 50) })
+      return {
+        records: [{ type: 'checkpoint' }, ...capped.records],
+        hasMore: capped.hasMore,
+      }
+    }
+    if (req.address?.sessionId === 'session-fold-gap') {
+      return { records: [{ type: 'checkpoint' }], hasMore: true }
+    }
+    return origPage(req)
+  }
+  rt.start()
+  await n.ready
+
+  const seen = []
+  let fromSeq = 101
+  let guard = 0
+  while (guard++ < 10) {
+    const batch = await n.peer.call('session.items', {
+      session_id: 'session-fold-capped',
+      from_seq: fromSeq,
+      through_seq: 1500,
+    })
+    assert.equal(batch.from_seq, fromSeq - 1)
+    assert.ok(batch.to_seq >= fromSeq)
+    seen.push(...batch.items)
+    fromSeq = batch.to_seq + 1
+    if (!batch.more) break
+  }
+  assert.equal(fromSeq, 1501)
+  assert.deepEqual(
+    seen.map(({ seq }) => seq),
+    Array.from({ length: 1400 }, (_, i) => i + 101),
+    'all folded items from seq 101..1500 must be returned without gaps or errors',
+  )
+
+  await assert.rejects(
+    n.peer.call('session.items', { session_id: 'session-fold-gap', from_seq: 1, through_seq: 50 }),
+    { code: 'unavailable' },
+  )
+})
+
 test('catch-up over more than 2,000 DSH events begins at the requested cursor', async (t) => {
   const { n, ctl, rt } = await setup(t)
   const events = Array.from({ length: 2501 }, (_, seq) => text(seq, seq % 2 === 0 ? 'user' : 'assistant', `message ${seq}`))
@@ -231,6 +282,49 @@ test('a bounded catch-up window does not jump over non-displayed records', async
   assert.equal(second.to_seq, 2501)
   assert.equal(second.more_after, false)
   assert.deepEqual(second.items.map((item) => item.text), ['tail'])
+})
+
+test('after_seq catch-up narrows the read window instead of skipping missed events when pages carry fewer than 200 events', async (t) => {
+  const { n, ctl, rt } = await setup(t)
+  const events = Array.from({ length: 1500 }, (_, seq) => text(seq, 'assistant', `message ${seq}`))
+  ctl.add('session-capped', {}, events)
+  ctl.add('session-non-event-gap', {}, events.slice(0, 50))
+  const origPage = ctl.page.bind(ctl)
+  ctl.page = async (req) => {
+    if (req.address?.sessionId === 'session-capped') {
+      const capped = await origPage({ ...req, maxMessages: Math.min(req.maxMessages ?? 200, 50) })
+      return {
+        records: [{ type: 'checkpoint' }, ...capped.records],
+        hasMore: capped.hasMore,
+      }
+    }
+    if (req.address?.sessionId === 'session-non-event-gap') {
+      return { records: [{ type: 'checkpoint' }], hasMore: true }
+    }
+    return origPage(req)
+  }
+  rt.start()
+  await n.ready
+
+  const seen = []
+  let cursor = 100
+  let guard = 0
+  while (guard++ < 10) {
+    const batch = await n.peer.call('session.items', { session_id: 'session-capped', after_seq: cursor })
+    assert.equal(batch.from_seq, cursor)
+    seen.push(...batch.items.map((item) => item.text))
+    cursor = batch.to_seq
+    if (!batch.more_after) break
+  }
+  assert.equal(cursor, 1500)
+  assert.equal(seen.length, 1400, 'all missed messages from seq 100..1499 must be delivered without gaps')
+  assert.equal(seen[0], 'message 100')
+  assert.equal(seen.at(-1), 'message 1499')
+
+  await assert.rejects(
+    n.peer.call('session.items', { session_id: 'session-non-event-gap', after_seq: 10 }),
+    { code: 'unavailable' },
+  )
 })
 
 test('sends with the client message id, queued when idle and steered while working', async (t) => {
@@ -575,6 +669,39 @@ test('plan reviews and questions go to the phone; a timed question answered late
   release({ answers: { 'Which db?': 'pg' } })
   await until('late answer', () => answered.length === 1)
   assert.deepEqual(answered[0], { callId: 'call_q', answer: { answers: [{ id: 'q1', selected: ['pg'] }] } })
+})
+
+test('non-timeout abort of a timed question in phone mode withdraws the phone card and ignores late answers', async (t) => {
+  const { n, ctl, ev, rt, answered } = await setup(t, { interactions: 'phone' })
+  ctl.add('session-q-cancel', {})
+  rt.start()
+  await n.ready
+  await until('listed', () => n.last('runtime.sessions'))
+  const agent = { session: { id: 'session-q-cancel' } }
+  const q = { id: 'q1', question: 'Which db?', options: [{ label: 'pg' }, { label: 'sqlite' }] }
+
+  const phone = deferred()
+  n.resolve = () => phone.promise
+  const wait = new AbortController()
+  const pending = ev.waterfall(
+    'user-questions/request',
+    { agent, questions: [q], signal: wait.signal, wait: { callId: 'call_cancel_phone', timed: true } },
+    () => { throw new Error('no answerer') },
+  )
+  await until('question card opened', () => n.asked.length === 1)
+
+  wait.abort(new Error('ASK_CANCELLED'))
+  await assert.rejects(pending, /ASK_CANCELLED/)
+  try {
+    await until('non-timeout abort withdraws the timed question card', () => n.last('interaction.cancel')?.id === n.asked[0].id, 1000)
+
+    phone.resolve({ answers: { 'Which db?': 'sqlite' } })
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(answered.length, 0, 'cancelled timed question must not deliver a late answer')
+  } finally {
+    phone.resolve({ dismiss: true })
+    await until('pending ask settled', () => !rt.busy(), 500).catch(() => {})
+  }
 })
 
 test('both mode lets the phone win an approval, aborts Web, and keeps fallback behavior (#10176)', async (t) => {
@@ -1186,25 +1313,28 @@ test('a preset setter failure admits no assistant Plan prompt under the previous
 
 test('the assistant\'s approvals go to the phone even with the Web GUI open; its memory writes are not asked', async (t) => {
   const { n, ctl, ev, rt } = await setup(t, { assistant: true, liveClient: true })
-  ctl.add('session-asst', { cwd: '/home/u/.persona/assistant' })
+  const asstCwd = resolve('/home/u/.persona/assistant')
+  const memRoot = resolve('/m')
+  const memoryDir = join(memRoot, 'memory')
+  ctl.add('session-asst', { cwd: asstCwd })
   ctl.add('session-web', { cwd: '/w/app' })
   rt.start()
   await n.ready
   await until('listed', () => n.last('runtime.sessions')?.sessions.length === 2)
-  await n.peer.call('session.send', { session_id: 'session-asst', text: 'x', assistant: true, memory_dir: '/m/memory', mode: 'default' })
+  await n.peer.call('session.send', { session_id: 'session-asst', text: 'x', assistant: true, memory_dir: memoryDir, mode: 'default' })
   n.resolve = () => ({ allow: true })
   const ask = (sid, callId) => ev.waterfall('approval/request', { agent: { session: { id: sid } }, toolName: 'bash', callId }, () => 'web-gui')
   assert.equal(await ask('session-web', 'c0'), 'web-gui', 'a browser is open: the Web GUI asks for its own sessions')
   assert.equal(await ask('session-asst', 'c1'), 'allowed-once')
   assert.equal(n.asked.length, 1)
   ev.emit('session/event', { id: 'session-asst' }, { type: 'assistant/message', seq: 5, data: { message: { content: [
-    { type: 'tool-call', id: 'w1', name: 'write', arguments: JSON.stringify({ file_path: '/m/memory/tea.md', content: 'x' }) },
-    { type: 'tool-call', id: 'w2', name: 'write', arguments: JSON.stringify({ file_path: '/m/other.md', content: 'x' }) },
+    { type: 'tool-call', id: 'w1', name: 'write', arguments: JSON.stringify({ file_path: join(memoryDir, 'tea.md'), content: 'x' }) },
+    { type: 'tool-call', id: 'w2', name: 'write', arguments: JSON.stringify({ file_path: join(memRoot, 'other.md'), content: 'x' }) },
     { type: 'tool-call', id: 'w3', name: 'write', arguments: JSON.stringify({ file_path: 'SOUL.md', content: 'x' }) },
     { type: 'tool-call', id: 'w4', name: 'edit', arguments: JSON.stringify({ file_path: 'sub/evil.sh', old_string: 'a', new_string: 'b' }) },
-    { type: 'tool-call', id: 'w5', name: 'write', arguments: JSON.stringify({ file_path: '/m/memory/..notes.md', content: 'x' }) },
-    { type: 'tool-call', id: 'w6', name: 'write', arguments: JSON.stringify({ file_path: '/m/memory', content: 'x' }) },
-    { type: 'tool-call', id: 'w7', name: 'write', arguments: JSON.stringify({ file_path: '/m/memory/bad\0.md', content: 'x' }) },
+    { type: 'tool-call', id: 'w5', name: 'write', arguments: JSON.stringify({ file_path: join(memoryDir, '..notes.md'), content: 'x' }) },
+    { type: 'tool-call', id: 'w6', name: 'write', arguments: JSON.stringify({ file_path: memoryDir, content: 'x' }) },
+    { type: 'tool-call', id: 'w7', name: 'write', arguments: JSON.stringify({ file_path: join(memoryDir, 'bad\0.md'), content: 'x' }) },
   ] } } })
   assert.equal(await ask('session-asst', 'w1'), 'allowed-once')
   assert.equal(n.asked.length, 1, 'a memory write is not asked')
@@ -2045,6 +2175,29 @@ test('subagents started before the plugin are named from the parent\'s catalog; 
   assert.deepEqual(row.background.map((b) => [b.id, b.kind, b.command]), [['workflow-old', 'agent', undefined], ['bash-old', 'shell', 'sleep 600']])
 })
 
+test('failed learnChildren lookup does not lock out retries for 5 minutes', async (t) => {
+  const { n, ctl, ev, rt } = await setup(t)
+  ctl.add('session-retry', { cwd: '/w/app' }, [toolResult(0, 'call_retry', 'started subagent child-retry')],
+    { subagentCatalog: [{ childId: 'child-retry', childCreatedAt: 1_700_000_000_000, mode: 'continuable', label: 'Recovered label' }] })
+  ctl.add('child-retry', { cwd: '/w/app', origin: 'subagent', parentSessionId: 'session-retry', running: true })
+  const origProjections = ctl.projections.bind(ctl)
+  let projectionCalls = 0
+  ctl.projections = async (req, signal) => {
+    projectionCalls++
+    if (projectionCalls === 1) throw new Error('transient projections timeout')
+    return origProjections(req, signal)
+  }
+  rt.start()
+  await n.ready
+  await until('first failed learnChildren attempt', () => projectionCalls >= 1 && rowOf(n, 'session-retry')?.subagents?.[0]?.description === '子 Agent')
+
+  // Trigger another inventory refresh right away: the failed lookup must be retried instead of locked out for LEARN_EVERY.
+  ev.emit('api-session/activity', 'session-retry')
+  await until('subagent named after retry', () => rowOf(n, 'session-retry')?.subagents?.[0]?.description === 'Recovered label', 1500)
+  assert.equal(rowOf(n, 'session-retry').subagents[0].tool_use_id, 'call_retry')
+  assert.equal(projectionCalls, 2)
+})
+
 test('an approval card offers 本会话总是同意; always still answers DSH with allowed-once, a refusal still rejects (#3974)', async (t) => {
   const { n, ctl, ev, rt } = await setup(t, { liveClient: false })
   ctl.add('session-al', {})
@@ -2311,7 +2464,7 @@ test('listSessions handles non-finite and out-of-range timestamps without crashi
   assert.equal(row.background?.[0]?.started_at, undefined)
 })
 
-// ---- #24036 wave 2: uncapped history for the in-process dsh plugin runtime (driver.listHistory -> caps.history) ----
+// ---- #24036: uncapped history for the in-process dsh plugin runtime (driver.listHistory -> caps.history) ----
 
 const HIST_NOW = Date.parse('2026-12-06T12:00:00Z')
 const HIST_DAY = 86_400_000
@@ -2421,4 +2574,231 @@ test('dsh plugin history omits rows without any real timestamp instead of stampi
   assert.deepEqual(page.rows.map((r) => r.session_id), ['session-good'],
     'a zero-time row must not be stamped with now() and leak into the window')
   assert.equal(page.complete, true)
+})
+
+test('session.start forwards images and client_msg_id for both text+image and image-only starts', async (t) => {
+  const { n, ctl, rt } = await setup(t)
+  let seq = 0
+  ctl.create = async ({ cwd }) => {
+    const id = `session-img-${++seq}`
+    ctl.add(id, { cwd, blank: true })
+    return { sessionId: id }
+  }
+  rt.start()
+  await n.ready
+
+  await n.peer.call('session.start', {
+    cwd: '/w/app',
+    prompt: 'inspect this screenshot',
+    images: [{ mime: 'image/png', data: 'AAAA' }],
+    client_msg_id: 'start-msg-1',
+  })
+  assert.equal(ctl.prompts.length, 1)
+  assert.equal(ctl.prompts[0].requestId, 'start-msg-1')
+  assert.deepEqual(ctl.prompts[0].content, [
+    { type: 'text', text: 'inspect this screenshot' },
+    { type: 'image', mediaType: 'image/png', data: 'AAAA', name: 'phone' },
+  ])
+
+  await n.peer.call('session.start', {
+    cwd: '/w/app',
+    prompt: '   ',
+    images: [{ mime: 'image/jpeg', data: 'BBBB' }],
+    client_msg_id: 'start-msg-2',
+  })
+  assert.equal(ctl.prompts.length, 2, 'image-only session.start must still deliver the initial prompt')
+  assert.equal(ctl.prompts[1].requestId, 'start-msg-2')
+  assert.deepEqual(ctl.prompts[1].content, [
+    { type: 'image', mediaType: 'image/jpeg', data: 'BBBB', name: 'phone' },
+  ])
+})
+
+test('assistant session.start applies permission_mode preset, context, and memory_dir before turn 1', async (t) => {
+  const events = []
+  let activePreset = 'danger-full-access'
+  const sessions = new Map()
+  const agents = { get: (id) => (sessions.has(id) ? { session: sessions.get(id) } : undefined) }
+  const permissionPresets = {
+    set: (session, name) => {
+      activePreset = name
+      events.push(`${session.id}:set:${name}`)
+    },
+  }
+  const { n, ctl, ev, rt } = await setup(t, { assistant: true, agents, permissionPresets, liveClient: true })
+  let seq = 0
+  ctl.create = async ({ cwd }) => {
+    const id = `asst-start-${++seq}`
+    sessions.set(id, { id })
+    ctl.add(id, { cwd, blank: true })
+    return { sessionId: id }
+  }
+  const origPrompt = ctl.prompt.bind(ctl)
+  ctl.prompt = async (request) => {
+    events.push(`${request.sessionId}:prompt:${activePreset}`)
+    return origPrompt(request)
+  }
+  rt.start()
+  await n.ready
+
+  // Turn 1 with plan permission_mode + context + client_msg_id must apply read-only before prompt admission.
+  const asstCwd = resolve('/home/u/.persona/assistant')
+  const memoryDir = resolve('/m/memory')
+  const first = await n.peer.call('session.start', {
+    cwd: asstCwd,
+    assistant: true,
+    permission_mode: 'plan',
+    memory_dir: memoryDir,
+    context: '<persona-context>\nnow\n</persona-context>',
+    prompt: 'inspect only',
+    client_msg_id: 'asst-start-plan',
+  })
+  assert.deepEqual(events.slice(0, 2), [
+    `${first.session.session_id}:set:read-only`,
+    `${first.session.session_id}:prompt:read-only`,
+  ])
+  assert.equal(ctl.prompts[0].requestId, 'asst-start-plan')
+  assert.deepEqual(ctl.prompts[0].content.map((b) => b.text), [
+    '<persona-context>\nnow\n</persona-context>',
+    'inspect only',
+  ])
+
+  // Promptless assistant start with permission_mode: 'plan' preserves mode for the subsequent send.
+  activePreset = 'danger-full-access'
+  const second = await n.peer.call('session.start', {
+    cwd: asstCwd,
+    assistant: true,
+    permission_mode: 'plan',
+  })
+  await n.peer.call('session.send', {
+    session_id: second.session.session_id,
+    assistant: true,
+    text: 'follow-up without explicit mode',
+  })
+  assert.deepEqual(events.slice(2, 4), [
+    `${second.session.session_id}:set:read-only`,
+    `${second.session.session_id}:prompt:read-only`,
+  ])
+
+  // Assistant start in default mode with memory_dir auto-approves memory writes on turn 1.
+  const third = await n.peer.call('session.start', {
+    cwd: asstCwd,
+    assistant: true,
+    permission_mode: 'default',
+    memory_dir: memoryDir,
+    prompt: 'record note',
+  })
+  ev.emit('session/event', { id: third.session.session_id }, {
+    type: 'assistant/message',
+    seq: 1,
+    data: {
+      message: {
+        content: [{ type: 'tool-call', id: 'mem-w1', name: 'write', arguments: JSON.stringify({ file_path: join(memoryDir, 'note.md') }) }],
+      },
+    },
+  })
+  assert.equal(
+    await ev.waterfall('approval/request', { agent: { session: { id: third.session.session_id } }, toolName: 'write', callId: 'mem-w1' }, () => 'web-gui'),
+    'allowed-once',
+  )
+  assert.equal(n.asked.length, 0, 'memory write inside memory_dir recorded on session.start must not ask')
+})
+
+test('send validates content and serializes assistant mode, memory_dir, and running state inside promptQueues', async (t) => {
+  const id = 'assistant-queue-guard'
+  const session = { id }
+  const agents = { get: (sid) => (sid === id ? { session } : undefined) }
+  let failNextPreset = false
+  const permissionPresets = {
+    set(_target, _name) {
+      if (failNextPreset) {
+        failNextPreset = false
+        throw new Error('preset switch failed')
+      }
+    },
+  }
+  const { n, ctl, ev, rt } = await setup(t, { assistant: true, liveClient: true, agents, permissionPresets })
+  const asstCwd = resolve('/home/u/.persona/assistant')
+  const memoryDir = resolve('/m/memory')
+  ctl.add(id, { cwd: asstCwd })
+  let holdFirstPrompt = false
+  let enteredFirstPrompt
+  const firstEntered = new Promise((resolve) => { enteredFirstPrompt = resolve })
+  let releaseFirstPrompt
+  const firstRelease = new Promise((resolve) => { releaseFirstPrompt = resolve })
+  const origPrompt = ctl.prompt.bind(ctl)
+  ctl.prompt = async (request) => {
+    if (holdFirstPrompt && request.requestId === 'plan-first') {
+      enteredFirstPrompt()
+      await firstRelease
+    }
+    return origPrompt(request)
+  }
+  rt.start()
+  await n.ready
+  n.resolve = () => ({ allow: true })
+
+  const emitWriteCall = (seq, callId, filePath) => {
+    ev.emit('session/event', { id }, {
+      type: 'assistant/message',
+      seq,
+      data: {
+        message: {
+          content: [{ type: 'tool-call', id: callId, name: 'write', arguments: JSON.stringify({ file_path: filePath }) }],
+        },
+      },
+    })
+  }
+  const askWrite = (callId) =>
+    ev.waterfall('approval/request', { agent: { session: { id } }, toolName: 'write', callId }, () => 'web-gui')
+
+  // 1. Establish plan mode, then verify a rejected empty send cannot overwrite mode to default.
+  await n.peer.call('session.send', {
+    session_id: id, assistant: true, mode: 'plan', memory_dir: memoryDir, text: 'stay in plan',
+  })
+  await assert.rejects(
+    n.peer.call('session.send', { session_id: id, assistant: true, mode: 'default', text: '   ' }),
+    { code: 'bad_request' },
+  )
+  emitWriteCall(1, 'w-empty-reject', join(memoryDir, 'after-empty.md'))
+  assert.equal(await askWrite('w-empty-reject'), 'allowed-once')
+  assert.equal(n.asked.length, 1, 'rejected empty send must not overwrite plan mode to default')
+
+  // 2. A failed applyPreset must not leave assistant mode upgraded to default.
+  failNextPreset = true
+  await assert.rejects(
+    n.peer.call('session.send', { session_id: id, assistant: true, mode: 'default', text: 'try default' }),
+    /preset switch failed/,
+  )
+  emitWriteCall(2, 'w-preset-fail', join(memoryDir, 'after-preset-fail.md'))
+  assert.equal(await askWrite('w-preset-fail'), 'allowed-once')
+  assert.equal(n.asked.length, 2, 'failed applyPreset must keep plan mode intact')
+
+  // 3. A queued default send behind an in-flight plan admission must neither bypass plan mode early nor use stale running=false.
+  holdFirstPrompt = true
+  const firstSend = n.peer.call('session.send', {
+    session_id: id, assistant: true, mode: 'plan', memory_dir: memoryDir, text: 'plan turn', client_msg_id: 'plan-first',
+  })
+  await firstEntered
+  const secondSend = n.peer.call('session.send', {
+    session_id: id, assistant: true, mode: 'default', memory_dir: memoryDir, text: 'default turn', client_msg_id: 'default-second',
+  })
+  // Give the RPC handler a tick to enter send() and enqueue behind firstSend while running is still false.
+  await new Promise((resolve) => setTimeout(resolve, 20))
+
+  // While plan-first is still active and turn/start fires, memory writes must still require approval.
+  ev.emit('session/event', { id }, { type: 'turn/start', seq: 3, data: { turn: 1 } })
+  emitWriteCall(4, 'w-during-plan', join(memoryDir, 'during-plan.md'))
+  assert.equal(await askWrite('w-during-plan'), 'allowed-once')
+  assert.equal(n.asked.length, 3, 'queued default send must not unlock memoryWrite while earlier plan send is still admitting')
+
+  releaseFirstPrompt()
+  await Promise.all([firstSend, secondSend])
+
+  const secondPrompt = ctl.prompts.find((p) => p.requestId === 'default-second')
+  assert.equal(secondPrompt?.mode, 'steer', 'queued send must re-check running state when its turn in promptQueues executes')
+
+  // Once default-second is admitted, memory writes inside memory_dir are auto-approved.
+  emitWriteCall(5, 'w-after-default', join(memoryDir, 'after-default.md'))
+  assert.equal(await askWrite('w-after-default'), 'allowed-once')
+  assert.equal(n.asked.length, 3, 'admitted default send should now allow memoryWrite without asking')
 })

@@ -269,13 +269,13 @@ describe("扩展的接口", () => {
     await revokeImpliedEvents("a b");
     expect(calls.map((c) => `${c.method} ${c.url} ${c.body ?? ""}`.trim())).toEqual([
       "GET /api/v1/extensions",
-      "GET /api/v1/extensions/a%20b/-/?entry_lists=1",
-      'PUT /api/v1/extensions/a%20b/-/enabled?entry_lists=1 {"enabled":false}',
-      'PUT /api/v1/extensions/a%20b/-/config?entry_lists=1 {"config":{"x":1}}',
-      'PUT /api/v1/extensions/a%20b/-/config?entry_lists=1&preserve_entries=1 {"config":{"x":2}}',
-      'PUT /api/v1/extensions/a%20b/-/secrets/api_key?entry_lists=1 {"value":"v"}',
-      "DELETE /api/v1/extensions/a%20b/-/secrets/api_key?entry_lists=1",
-      "DELETE /api/v1/extensions/a%20b/-/implied-events?entry_lists=1",
+      "GET /api/v1/extensions/a%20b/-/?entry_lists=1&object_lists=1",
+      'PUT /api/v1/extensions/a%20b/-/enabled?entry_lists=1&object_lists=1 {"enabled":false}',
+      'PUT /api/v1/extensions/a%20b/-/config?entry_lists=1&object_lists=1 {"config":{"x":1}}',
+      'PUT /api/v1/extensions/a%20b/-/config?entry_lists=1&object_lists=1&preserve_entries=1 {"config":{"x":2}}',
+      'PUT /api/v1/extensions/a%20b/-/secrets/api_key?entry_lists=1&object_lists=1 {"value":"v"}',
+      "DELETE /api/v1/extensions/a%20b/-/secrets/api_key?entry_lists=1&object_lists=1",
+      "DELETE /api/v1/extensions/a%20b/-/implied-events?entry_lists=1&object_lists=1",
     ]);
   });
   it("calls a hub from before #1844 on its old routes, and reads its old keys", async () => {
@@ -290,7 +290,7 @@ describe("扩展的接口", () => {
     expect((await listExtensions()).map((p) => p.status)).toEqual(["running"]);
     const d = await extensionDetail("a");
     expect(d.ui).toEqual([{ extension: "a", extension_name: "A", id: "usage", title: "用量", placement: "plugin_page" }]);
-    expect(calls).toEqual(["GET /api/v1/plugins", "GET /api/v1/plugins/a/-/?entry_lists=1"]);
+    expect(calls).toEqual(["GET /api/v1/plugins", "GET /api/v1/plugins/a/-/?entry_lists=1&object_lists=1"]);
   });
   it("refreshes the extension's places after a secret is set or cleared, not after a refused one", async () => {
     // A secret change restarts the extension (registry SetSecret / DeleteSecret), so its sidebar entries, cards and
@@ -335,7 +335,7 @@ describe("扩展的接口", () => {
     const detail = await revokeImpliedEvents("a b", client);
     expect(detail.id).toBe("a b");
     expect(scopedCalls).toEqual([
-      { path: "/extensions/a%20b/-/implied-events?entry_lists=1", init: { method: "DELETE" } },
+      { path: "/extensions/a%20b/-/implied-events?entry_lists=1&object_lists=1", init: { method: "DELETE" } },
     ]);
     expect([slots.refresh.mock.calls.length, fired]).toEqual([1, 1]);
 
@@ -389,6 +389,12 @@ describe("auto-upgrade (docs/extensions/extensions.md「Auto-upgrade」)", () =>
     expect(upgradeDetail(up("skipped", { skipped_by: "user" }))).toBe("你已将该版本回滚至 1.0.0，因此不会再自动升级到此版本");
     expect(upgradeAction(up("skipped", { skipped_by: "user" }))).toBe("升级");
     expect(upgradeDetail(up("failed", { detail: "下载失败" }))).toBe("安装失败：下载失败");
+    // Moved to the official market (#36381): confirmed for the new source, also while its auto-upgrade is off.
+    const moved = up("needs_permission", { market: "official", moved_from: "private", added_permissions: [{ key: "network", title: "访问更多网络" }] });
+    expect([upgradeDetail(moved), upgradeAction(moved)]).toEqual(["已改由官方扩展市场提供", "去确认"]);
+    expect(upgradeDetail({ ...moved, detail: "Hub 的说法" })).toBe("Hub 的说法");
+    expect([upgradeDetail(up("off", { moved_from: "private" })), upgradeAction(up("off", { moved_from: "private" }))]).toEqual(["已改由官方扩展市场提供", "升级"]);
+    expect(upgradeDetail(up("incompatible", { moved_from: "private" }))).toBe(upgradeDetail(up("incompatible")));
     expect(morePermissions([])).toBe("所需权限已变更");
     expect(morePermissions([{ key: "a", title: "甲" }, { key: "b", title: "乙", detail: "x" }])).toBe("需新增两项权限：甲、乙（x）");
   });
@@ -435,7 +441,7 @@ describe("saveFooter", () => {
 
 describe("nodeProgramStatus", () => {
   it("says how a plugin's program is on a machine switched on for it, in words the user can act on", () => {
-    expect(nodeProgramStatus(undefined)).toBe("等待 hub 下发程序");
+    expect(nodeProgramStatus(undefined)).toBe("等待 Persona 服务器下发程序");
     expect(nodeProgramStatus({ machine_id: "m", state: "running", version: "1.2.0" })).toBe("程序运行中 · 1.2.0");
     expect(nodeProgramStatus({ machine_id: "m", state: "error", error: "exit status 3" })).toBe("程序出错：退出码 3");
     expect(exitText("1.0.0 没有起来：exit status 3")).toBe("1.0.0 没有起来：退出码 3");

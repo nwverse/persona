@@ -104,3 +104,61 @@ func TestDecisionSourcesAndPushLevel(t *testing.T) {
 		t.Fatal("category-0 card must be P1")
 	}
 }
+
+// An internal question rings only when its reviewer passed it up, as the decision the reviewer named; an owner question
+// keeps its own source either way, and a sign-in link is not an internal question whatever its scope says.
+func TestInternalQuestionSources(t *testing.T) {
+	internal := proto.Interaction{Kind: proto.IxQuestion, ToolName: "ask_user", ToolInput: json.RawMessage(`{"decision_scope":"internal"}`)}
+	owner := proto.Interaction{Kind: proto.IxQuestion, ToolName: "ask_user", ToolInput: json.RawMessage(`{"why_owner":"priority"}`)}
+	link := internal
+	link.Questions = []proto.Question{{Question: "Sign in at https://example.com/oauth/authorize?"}}
+	stamped := internal
+	stamped.DecisionClass = proto.DecisionIrreversible
+	if !InternalQuestion(internal) || InternalQuestion(owner) || InternalQuestion(link) || InternalQuestion(stamped) || InternalQuestion(proto.Interaction{Kind: proto.IxQuestion}) {
+		t.Fatal("InternalQuestion mismatch")
+	}
+	for _, c := range []struct {
+		ix        proto.Interaction
+		escalated bool
+		why, want string
+	}{
+		{internal, false, "", "ask_user"}, {internal, true, "", "ask_escalated"}, {internal, true, "only_owner_knows", "ask_escalated_owner_knows"},
+		{owner, true, "irreversible", "decision_direction"}, {stamped, true, "", "owner_irreversible"},
+	} {
+		if got := InputCardSourceWithWhy(c.ix, false, c.escalated, c.why); got != c.want {
+			t.Errorf("escalated=%v why=%q %s: source %q, want %q", c.escalated, c.why, c.ix.ToolInput, got, c.want)
+		}
+	}
+}
+
+// TestDirectUserInteraction is the main conversation's card rule: agent plans, ordinary permissions and terminal
+// dialogs belong to the supervisor; an owner proposal, a detachable command-gate permission, or a six-class owner
+// permission is the owner's own.
+func TestDirectUserInteraction(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ix   proto.Interaction
+		want bool
+	}{
+		{name: "question", ix: proto.Interaction{Kind: proto.IxQuestion}, want: true},
+		{name: "elicitation", ix: proto.Interaction{Kind: proto.IxElicitation}, want: true},
+		{name: "owner proposal", ix: proto.Interaction{Kind: proto.IxPermission, OwnerProposal: true}, want: true},
+		{name: "detachable command permission", ix: proto.Interaction{Kind: proto.IxPermission, Detachable: true}, want: true},
+		{name: "in-person decision class permission", ix: proto.Interaction{Kind: proto.IxPermission, DecisionClass: proto.DecisionInPerson}, want: true},
+		{name: "outward write permission", ix: proto.Interaction{Kind: proto.IxPermission, OutwardWrite: true}, want: true},
+		{name: "secret permission", ix: proto.Interaction{Kind: proto.IxPermission, Secret: true}, want: true},
+		{name: "fields permission", ix: proto.Interaction{Kind: proto.IxPermission, Fields: []proto.Field{{Key: "k", Label: "L"}}}, want: true},
+		{name: "delegating in-person permission", ix: proto.Interaction{Kind: proto.IxPermission, DecisionClass: proto.DecisionInPerson, Delegating: true}},
+		{name: "delegating detachable permission", ix: proto.Interaction{Kind: proto.IxPermission, Detachable: true, Delegating: true}},
+		{name: "agent permission", ix: proto.Interaction{Kind: proto.IxPermission}},
+		{name: "plan", ix: proto.Interaction{Kind: proto.IxPlan}},
+		{name: "terminal dialog", ix: proto.Interaction{Kind: proto.IxScreen}},
+		{name: "delegating question", ix: proto.Interaction{Kind: proto.IxQuestion, Delegating: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := DirectUserInteraction(tc.ix); got != tc.want {
+				t.Fatalf("DirectUserInteraction=%v, want %v", got, tc.want)
+			}
+		})
+	}
+}

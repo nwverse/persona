@@ -57,6 +57,8 @@ var Packages = map[string][]string{
 	"persona-pi-runtime":          {"pi/package.json", "pi/index.js", "pi/companion.mjs", "pi/lib/*.js", "runtime-sdk/package.json", "runtime-sdk/index.js", "runtime-sdk/lib/*.js"},
 	"persona-antigravity-runtime": {"antigravity/package.json", "antigravity/companion.mjs", "antigravity/desktop.mjs", "antigravity/mcp-proxy.mjs", "antigravity/media-guard.mjs", "antigravity/lib/*.js", "runtime-sdk/package.json", "runtime-sdk/index.js", "runtime-sdk/lib/*.js"},
 	"persona-opencode-runtime":    {"opencode/package.json", "opencode/index.js", "opencode/companion.mjs", "opencode/lib/*.js", "runtime-sdk/package.json", "runtime-sdk/index.js", "runtime-sdk/lib/*.js"},
+	// The node writes the Kiro companion out and supervises it when kiro-cli is installed (node/kirobridge.go).
+	"persona-kiro-runtime": {"kiro/package.json", "kiro/companion.mjs", "kiro/lib/*.js", "runtime-sdk/package.json", "runtime-sdk/index.js", "runtime-sdk/lib/*.js"},
 	// The Paseo bridge is not loaded by another program: the node writes it out and runs it (node/paseobridge.go).
 	"persona-paseo-runtime": {"paseo/package.json", "paseo/bridge.mjs", "paseo/lib/*.js", "runtime-sdk/package.json", "runtime-sdk/index.js", "runtime-sdk/lib/*.js"},
 }
@@ -149,6 +151,13 @@ func Load(name string) (*Package, error) {
 	return &copy, nil
 }
 
+// Embedded returns the sorted names of the runtime packages and assets embedded in this build's dist/
+// (from dist/index.json, without unpacking any archive). It returns nil when this build carries none
+// (built without go generate ./internal/runtimepkg).
+func Embedded() []string {
+	return embeddedDist.embeddedNames()
+}
+
 // dist is a directory Generate wrote. Its index is read on the first load; each package, and each part, is unpacked
 // on its own first load and kept, so a node that serves one runtime never inflates another's code.
 type dist struct {
@@ -172,6 +181,25 @@ type distPart struct {
 	once  sync.Once
 	files []File
 	err   error
+}
+
+// embeddedNames returns the sorted package names listed in d's index (only entries with at least one part).
+func (d *dist) embeddedNames() []string {
+	d.once.Do(d.readIndex)
+	if d.err != nil || len(d.pkgs) == 0 {
+		return nil
+	}
+	var names []string
+	for name, pkg := range d.pkgs {
+		if len(pkg.parts) > 0 {
+			names = append(names, name)
+		}
+	}
+	if len(names) == 0 {
+		return nil
+	}
+	sort.Strings(names)
+	return names
 }
 
 // load is the package name (nil when the index has none), unpacked once.
@@ -374,6 +402,9 @@ func Generate(src, out string) (map[string][]File, error) {
 				if err != nil {
 					return nil, err
 				}
+				if _, runtime := Packages[name]; runtime {
+					data = packedJS(rel, data) // without comments (jscomments.go)
+				}
 				files = append(files, File{Path: rel, Data: data})
 				n++
 			}
@@ -526,7 +557,8 @@ func pack(files []File) ([]byte, error) {
 	sorted := append([]File(nil), files...)
 	// Keep small files and their headers together. Write the large files largest first so the following
 	// files can reuse more of the 32 KiB gzip window. Paths break ties for reproducibility.
-	// The 21 KiB cutoff keeps the current runtime packages within the embedded size budget.
+	// Also try the two natural orders. The best gzip locality changes as
+	// driver and SDK sizes change. Break ties in favor of the existing order.
 	const largeFile = 21 << 10
 	sort.Slice(sorted, func(i, j int) bool {
 		a, b := sorted[i], sorted[j]
@@ -539,6 +571,30 @@ func pack(files []File) ([]byte, error) {
 		}
 		return aSize < bSize
 	})
+	best, err := packOrdered(sorted)
+	if err != nil || len(sorted) < 2 {
+		return best, err
+	}
+	for _, byPath := range []bool{false, true} {
+		sort.Slice(sorted, func(i, j int) bool {
+			a, b := sorted[i], sorted[j]
+			if byPath || len(a.Data) == len(b.Data) {
+				return a.Path < b.Path
+			}
+			return len(a.Data) < len(b.Data)
+		})
+		part, err := packOrdered(sorted)
+		if err != nil {
+			return nil, err
+		}
+		if len(part) < len(best) {
+			best = part
+		}
+	}
+	return best, nil
+}
+
+func packOrdered(sorted []File) ([]byte, error) {
 	var buf bytes.Buffer
 	zw, err := gzip.NewWriterLevel(&buf, gzip.BestCompression)
 	if err != nil {

@@ -2,6 +2,7 @@ package node
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -32,15 +33,7 @@ func handTypedSession(t *testing.T, name string, screen string) (n *Node, f *fak
 	n.agents[startID] = host.Agent{Agent: "claude", AgentStatus: proto.StatusDone, PaneID: "w1:p1", Cwd: cwd}
 	n.mu.Unlock()
 	const url = "https://own.example.com"
-	launcherCache.Lock()
-	oldAt, oldList := launcherCache.at, launcherCache.list
-	launcherCache.at, launcherCache.list = time.Now(), []proto.Launcher{{Name: name, BaseURL: url}}
-	launcherCache.Unlock()
-	t.Cleanup(func() {
-		launcherCache.Lock()
-		launcherCache.at, launcherCache.list = oldAt, oldList
-		launcherCache.Unlock()
-	})
+	shellLaunchersOf(t, proto.Launcher{Name: name, BaseURL: url})
 	knownProbes(t, name)
 	n.cdirs = &claudeDirs{byPID: map[int]string{}, bySession: map[string]procEnv{startID: {BaseURL: url, ConfigDir: profile}},
 		scanned: time.Now(), scan: func() map[int]procEnv { return nil }}
@@ -57,6 +50,8 @@ func handTypedSession(t *testing.T, name string, screen string) (n *Node, f *fak
 // used to get no launcher, and its first message resumed it on plain claude in the default profile: another account,
 // "No conversation found", or Claude Code refusing a root account's bypass without the launcher's IS_SANDBOX.
 func TestBranchOfAnOutsideSessionResumesOnItsLauncher(t *testing.T) {
+	fakeClaudeHome(t, fakeCLI)
+	writeFile(t, filepath.Join(os.Getenv("HOME"), ".zshrc"), "function own { command claude \"$@\"; }\n")
 	n, f, profile, cwd := handTypedSession(t, "own", screenFixture(t, "claude-2.1.312-empty-162.txt"))
 	if row := n.inferLauncher(startID); row != "own" {
 		t.Fatalf("the original's row shows launcher %q, want own", row)

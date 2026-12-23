@@ -3,6 +3,7 @@ package proto
 import (
 	"encoding/json"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -468,6 +469,57 @@ func TestSessionExecutionMachineIDWire(t *testing.T) {
 	}
 }
 
+func TestSessionWithdrawnQueuedIDsWire(t *testing.T) {
+	var row Session
+	row.MachineID = "box"
+	row.SessionID = "codex-1"
+	ids := []wireids.ClientMsgID{"msg-1", "msg-2"}
+	row.SetWithdrawnQueuedIDs(ids)
+	ids[0] = "mutated" // caller mutation must not affect the stored slice
+
+	b, err := json.Marshal(row)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), `"withdrawn_queued_ids":["msg-1","msg-2"]`) {
+		t.Fatalf("session wire missing withdrawn_queued_ids: %s", b)
+	}
+	ref, err := json.Marshal(wireOf((*sessionJSON)(&row)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(ref) != string(b) {
+		t.Fatalf("hand-written wire differs from reflect:\n got %s\nwant %s", b, ref)
+	}
+	var back Session
+	if err := json.Unmarshal(b, &back); err != nil || !reflect.DeepEqual(back, row) {
+		t.Fatalf("round trip: got=%+v want=%+v (err=%v)", back.Hierarchy, row.Hierarchy, err)
+	}
+
+	clone := row
+	kept := row.Hierarchy
+	want := []wireids.ClientMsgID{"msg-1", "msg-2"}
+	if n := testing.AllocsPerRun(100, func() {
+		row.SetWithdrawnQueuedIDs(want)
+	}); n != 0 || row.Hierarchy != kept {
+		t.Fatalf("unchanged SetWithdrawnQueuedIDs allocated %v times", n)
+	}
+	clone.SetWithdrawnQueuedIDs(nil)
+	if len(clone.WithdrawnQueuedIDs()) != 0 || clone.Hierarchy != nil || !slices.Equal(row.WithdrawnQueuedIDs(), want) {
+		t.Fatalf("clearing clone mutated original or left dangling hierarchy: clone=%+v orig=%+v", clone.Hierarchy, row.Hierarchy)
+	}
+	plainBytes, err := json.Marshal(clone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(plainBytes), "withdrawn_queued_ids") {
+		t.Fatalf("cleared session must omit withdrawn_queued_ids: %s", plainBytes)
+	}
+	if unsafe.Sizeof(uintptr(0)) == 8 && unsafe.Sizeof(Session{}) > sessionSizeClass-mallocHeader {
+		t.Fatalf("Session exceeded size class: %d > %d", unsafe.Sizeof(Session{}), sessionSizeClass-mallocHeader)
+	}
+}
+
 func TestSessionBotmuxExternalTriggerWire(t *testing.T) {
 	var s Session
 	s.SessionID = "botmux-1"
@@ -555,5 +607,54 @@ func TestSessionActivityPartsWire(t *testing.T) {
 	}
 	if s.SetActivityParts("", ""); s.Hierarchy != nil {
 		t.Fatalf("no parts and no other rare field left a hierarchy: %+v", s.Hierarchy)
+	}
+}
+
+func TestSessionIsAssistantSubagent(t *testing.T) {
+	// Legitimate top-level assistant conversations (main, normal, scheduled, direction, guest, /aside, fork).
+	normal := Session{SessionID: "agy2-parent", Cwd: "/home/u/.persona/assistant", StartedByPersona: true}
+	unpersisted := Session{SessionID: "agy2-legacy", Cwd: "/home/u/.persona/assistant"}
+	aside := Session{SessionID: "aside-1", Cwd: "/home/u/.persona/assistant", StartedByPersona: true, Origin: "aside"}
+	aside.SetParentAgentID("agy2-parent")
+	startedIntro := Session{SessionID: "agy2-started", Cwd: "/home/u/.persona/assistant", StartedByPersona: true}
+	startedIntro.SetAgentIntroduced(true)
+	selfRoot := Session{SessionID: "agy2-self", RootSessionID: "agy2-self"}
+	for _, tc := range []struct {
+		name string
+		s    Session
+	}{
+		{"normal", normal},
+		{"unpersisted", unpersisted},
+		{"aside", aside},
+		{"started_by_persona_with_intro", startedIntro},
+		{"self_root", selfRoot},
+	} {
+		if tc.s.IsAssistantSubagent() {
+			t.Errorf("%s: IsAssistantSubagent() = true, want false", tc.name)
+		}
+	}
+
+	// Subagents and unowned agent-introduced rows must never be classified as assistant conversations.
+	newComp := Session{SessionID: "agy2-sub-1", Cwd: "/home/u/.persona/assistant", IsSubagent: true, ParentSessionID: "agy2-parent"}
+	newComp.SetAgentIntroduced(true)
+	oldComp := Session{SessionID: "agy2-sub-old", Cwd: "/home/u/.persona/assistant"}
+	oldComp.SetAgentIntroduced(true)
+	blockedSub := Session{SessionID: "agy2-sub-blocked", Cwd: "/home/u/.persona/assistant"}
+	blockedSub.SetAskingParentSessionID("agy2-parent")
+	nestedRoot := Session{SessionID: "agy2-sub-root", Cwd: "/home/u/.persona/assistant", RootSessionID: "agy2-parent"}
+	parentOnly := Session{SessionID: "agy2-sub-parent", Cwd: "/home/u/.persona/assistant", ParentSessionID: "agy2-parent"}
+	for _, tc := range []struct {
+		name string
+		s    Session
+	}{
+		{"new_companion_subagent", newComp},
+		{"old_companion_unowned_agent_introduced", oldComp},
+		{"blocked_subagent_asking_parent", blockedSub},
+		{"nested_root_session", nestedRoot},
+		{"parent_session_only", parentOnly},
+	} {
+		if !tc.s.IsAssistantSubagent() {
+			t.Errorf("%s: IsAssistantSubagent() = false, want true", tc.name)
+		}
 	}
 }

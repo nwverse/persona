@@ -41,8 +41,9 @@ func Eligible(ix proto.Interaction) bool {
 //
 // Dynamic argument values (URLs, file paths, numbers, UUIDs, hashes, arbitrary payloads) are normalized
 // into placeholders while preserving interaction kind, gate/risk class (DecisionClass, OutwardWrite,
-// Secret/Fields/Elicitation, Private, GatedCommand risk/script), tool identity, command verbs, and
-// mutating/method flags so distinct or higher-risk operations are never conflated.
+// Secret/Fields/Elicitation, Private, GatedCommand risk/script, owner-only approval status), tool
+// identity, command verbs, and mutating/method flags so distinct or higher-risk operations are never
+// conflated.
 func Pattern(ix proto.Interaction) (fingerprint, label, sample string) {
 	gatePrefix := riskGateKey(ix)
 	var semantic string
@@ -92,6 +93,8 @@ func riskGateKey(ix proto.Interaction) string {
 	}
 	b.WriteString("|gs=")
 	b.WriteString(boolBit(ix.GatedCommand != nil && ix.GatedCommand.Script))
+	b.WriteString("|od=")
+	b.WriteString(boolBit(ownerDecides(ix)))
 	return b.String()
 }
 
@@ -672,8 +675,8 @@ func EscalatedFingerprint(machine string, ix proto.Interaction) string {
 	return machine + "|" + ix.SessionID + "|" + ix.Kind + "|" + hex.EncodeToString(h.Sum(nil)[:8])
 }
 
-// QuestionTexts extracts the lower-cased question wordings on ix for telling two cards of one ask apart.
-func QuestionTexts(ix proto.Interaction) []string {
+// questionTexts extracts the lower-cased question wordings on ix for telling two cards of one ask apart.
+func questionTexts(ix proto.Interaction) []string {
 	var out []string
 	seen := map[string]bool{}
 	add := func(t string) {
@@ -694,9 +697,9 @@ func QuestionTexts(ix proto.Interaction) []string {
 	return out
 }
 
-// QuestionTextsOverlap reports whether two cards ask the same thing. A short fragment does not count:
+// questionTextsOverlap reports whether two cards ask the same thing. A short fragment does not count:
 // a header of a few letters would match an unrelated question.
-func QuestionTextsOverlap(a, b []string) bool {
+func questionTextsOverlap(a, b []string) bool {
 	for _, x := range a {
 		for _, y := range b {
 			if x == y {

@@ -1,13 +1,16 @@
 // @vitest-environment jsdom
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { clearTaskCache, getCachedTaskList } from "../../features/tasks";
 import { t } from "../../i18n";
 import { SIDEBAR_DEFAULT } from "../../lib/layout";
-import { MANAGER_HEADER, resetManagerChoice } from "../../lib/manager-choice";
+import { chooseManager, MANAGER_HEADER, resetManagerChoice } from "../../lib/manager-choice";
 import { resetRoster, setRoster } from "../../lib/managers";
-import { reset } from "../../lib/store";
+import { applyCompleteSessions, patchAssistant, reset } from "../../lib/store";
+import { stateName } from "../../lib/state-labels";
 import { RESIZE_STEP } from "../../ui/ResizeHandle";
 import {
   resetTasksRailCollapsedForTest,
@@ -75,6 +78,12 @@ const flush = async () => {
       await Promise.resolve();
     });
   }
+};
+
+const setTextarea = (el: HTMLTextAreaElement, val: string) => {
+  const desc = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!;
+  desc.set!.call(el, val);
+  el.dispatchEvent(new Event("input", { bubbles: true }));
 };
 
 function makeRichDetail(overrides: Record<string, unknown> = {}) {
@@ -165,6 +174,15 @@ function makeRichDetail(overrides: Record<string, unknown> = {}) {
         created_at: "2026-12-01T08:10:00Z",
         updated_at: "2026-12-01T08:10:00Z",
       },
+      {
+        id: "blk_2",
+        kind: "manual_wait",
+        target: "Legal sign-off",
+        state: "active",
+        edge_epoch: 1,
+        created_at: "2026-12-01T08:11:00Z",
+        updated_at: "2026-12-01T08:11:00Z",
+      },
     ],
     links: [
       {
@@ -253,7 +271,80 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+
 describe("TasksBasicPage", () => {
+  // Round 2 review finding 5: a three-digit Needs-you count must not clip the label or overflow the
+  // track at the narrow pane widths (about 260 px) and 390 px. jsdom performs no layout, so this
+  // component/DOM assertion pins the rendered content and the CSS grid contract that guarantees fit;
+  // real-browser scrollWidth/clientWidth measurements are captured by the round-2 Playwright probe.
+  it.each([260, 390])(
+    "renders the 123 Needs-you count whole with the non-shrinking filter track at %spx",
+    async (width) => {
+      setRoster({
+        default: "assistant",
+        managers: [{ id: "assistant", name: "Default", online: true, tasks_contracts_v1: true, tasks_write_routes_v1: true }],
+      });
+      vi.stubGlobal(
+        "fetch",
+        vi.fn((input: string) => {
+          const url = String(input);
+          if (url === "/api/v1/managers") {
+            return json({
+              default: "assistant",
+              managers: [{ id: "assistant", name: "Default", online: true, tasks_contracts_v1: true, tasks_write_routes_v1: true }],
+            });
+          }
+          if (url.includes("/api/v1/tasks")) {
+            return json({
+              tasks: [
+                {
+                  id: "todo_123",
+                  manager: "assistant",
+                  title: "Awaiting your decision on the rollout",
+                  phase: "needs_you",
+                  updated_at: "2026-12-01T10:00:00Z",
+                },
+              ],
+              counts: { open: 3, needs_you: 123, closed: 5 },
+            });
+          }
+          return json({});
+        }),
+      );
+
+      host.style.width = `${width}px`;
+      act(() => root.render(<TasksBasicPage />));
+      await flush();
+
+      const track = host.querySelector<HTMLElement>(".tasks-core-filter-track[role='radiogroup']");
+      expect(track).not.toBeNull();
+      expect(track?.getAttribute("aria-label")).toBe(t("tasks-core.filter_label"));
+
+      const needsButton = [...track!.querySelectorAll<HTMLButtonElement>('[role="radio"]')].find((b) =>
+        b.textContent?.includes(t("tasks-core.filter_needs_you")),
+      )!;
+      expect(needsButton).toBeTruthy();
+
+      const label = needsButton.querySelector<HTMLElement>(".tasks-core-filter-label")!;
+      const count = needsButton.querySelectorAll("span")[1]!;
+      expect(label.textContent?.trim()).toBe(t("tasks-core.filter_needs_you"));
+      expect(count.textContent?.trim()).toBe("123");
+      // The label keeps its nowrap class and never gets an ellipsis/truncation treatment.
+      expect(label.className).toContain("tasks-core-filter-label");
+      expect(label.className).not.toMatch(/truncate|ellipsis|text-overflow/);
+
+      // The stylesheet contract: columns are at least max-content (the old equal thirds with min-w-0
+      // and truncate forced "Needs you" to ellipsize), and labels never wrap.
+      const css = readFileSync(join(__dirname, "tasks-core.css"), "utf8");
+      expect(css).toMatch(
+        /\.tasks-core-filter-track\s*\{[^}]*grid-template-columns:\s*repeat\(3,\s*minmax\(max-content,\s*1fr\)\)/s,
+      );
+      expect(css).toMatch(/\.tasks-core-filter-label\s*\{\s*white-space:\s*nowrap;\s*\}/);
+      // The narrow breakpoint tightens button padding/gap so the 260 px pane still fits.
+      expect(css).toMatch(/@media\s*\(max-width:\s*420px\)[\s\S]*?\.tasks-core-filter-track button/);
+    },
+  );
+
   it.each([
     { scope: "a single assistant", target: null },
     { scope: "the default assistant on a mixed-capability hub", target: "assistant" },
@@ -363,6 +454,13 @@ describe("TasksBasicPage", () => {
     expect(host.querySelector('[data-testid="tasks-flat-list"] .tasks-core-pill')).toBeNull();
     expect(host.querySelector('[data-task-row="todo_1"]')?.getAttribute("data-needs-you")).toBe("true");
 
+    const status = host.querySelector('[data-task-row="todo_1"] .tasks-core-status[data-tone="attention"]');
+    expect(status?.textContent).toBe(t("tasks-core.phase_needs_you"));
+    expect(status?.querySelector(".tasks-core-status-dot")).toBeTruthy();
+    const styles = readFileSync(join(__dirname, "tasks-core.css"), "utf8");
+    expect(styles).not.toContain("data-needs-you");
+    expect(styles).toMatch(/\.tasks-core-status-dot\s*\{\s*width: 6px;\s*height: 6px;/);
+
     // No persistent Load more button; IntersectionObserver sentinel auto-loads page 2.
     const sentinel = host.querySelector('[data-testid="tasks-load-more-sentinel"]')!;
     expect(sentinel).toBeTruthy();
@@ -401,7 +499,185 @@ describe("TasksBasicPage", () => {
     });
     await flush();
     expect(location.pathname).toBe("/tasks/todo_created");
-    expect(new Set(taskManagers)).toEqual(new Set([target]));
+    expect(new Set(taskManagers)).toEqual(new Set([target, "assistant"]));
+  });
+
+  it("opens the creation controls only after the roster advertises write routes", async () => {
+    const writes: { manager: string | null; body: unknown }[] = [];
+    const manager = { id: "assistant", name: "Default", online: true, tasks_contracts_v1: true };
+    const roster = { default: manager.id, managers: [manager] };
+    vi.stubGlobal("fetch", vi.fn((url: string, init?: RequestInit) => {
+      if (url === "/api/v1/managers") return json({ ...roster, managers: [] });
+      if (url === "/api/v1/tasks" && init?.method === "POST") {
+        writes.push({ manager: new Headers(init.headers).get(MANAGER_HEADER), body: JSON.parse(String(init.body)) });
+        return json({ task: { id: "created", manager: manager.id, title: "New task" } });
+      }
+      return json({ tasks: [{ id: "existing", manager: manager.id, title: "Existing task", phase: "idle" }] });
+    }));
+
+    act(() => root.render(<TasksBasicPage />));
+    await flush();
+
+    expect(host.textContent).toContain("Existing task");
+    expect(host.querySelector('[data-testid="tasks-new-btn"]')).toBeNull();
+    expect(host.querySelector('[data-testid="tasks-quick-add"]')).toBeNull();
+
+    act(() => setRoster(roster));
+    expect(host.querySelector('[data-testid="tasks-new-btn"]')).toBeNull();
+    expect(host.querySelector('[data-testid="tasks-quick-add"]')).toBeNull();
+    expect(writes).toEqual([]);
+
+    act(() => setRoster({ ...roster, managers: [{ ...manager, tasks_write_routes_v1: true }] }));
+    expect(host.querySelector('[data-testid="tasks-new-btn"]')).not.toBeNull();
+    const input = host.querySelector<HTMLInputElement>('[data-testid="tasks-quick-add-input"]')!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, "New task");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    act(() => input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true })));
+    await flush();
+    expect(writes).toEqual([{ manager: manager.id, body: { title: "New task" } }]);
+  });
+
+  it("uses the linked manager for a same-ID detail and the selected manager for creation", async () => {
+    const current = { id: "assistant", name: "Default", online: true, tasks_contracts_v1: true, tasks_write_routes_v1: true };
+    const older = { id: "team-mgr", name: "Team", online: true };
+    const roster = { default: current.id, managers: [current] };
+    setRoster(roster);
+    const reads: (string | null)[] = [];
+    const fetcher = vi.fn((url: string, init?: RequestInit) => {
+      if (url === "/api/v1/managers") return json(roster);
+      if (url === "/api/v1/tasks/shared") {
+        const manager = new Headers(init?.headers).get(MANAGER_HEADER);
+        reads.push(manager);
+        return json(makeRichDetail({ id: "shared", manager, title: `Task from ${manager}`, images: [] }));
+      }
+      return json({ tasks: [] });
+    });
+    vi.stubGlobal("fetch", fetcher);
+
+    act(() => root.render(<TasksBasicPage selectedId="shared" manager={older.id} />));
+    await flush();
+    expect(host.querySelector('[data-testid="task-title-display"]')?.textContent).toBe(`Task from ${older.id}`);
+    expect(host.querySelector('[data-testid="task-toggle-done"]')).toBeNull();
+    expect(host.querySelector('[data-testid="tasks-new-btn"]')).not.toBeNull();
+
+    act(() => {
+      setRoster({ ...roster, managers: [current, older] });
+      chooseManager(older.id);
+      root.render(<TasksBasicPage selectedId="shared" manager={current.id} />);
+    });
+    await flush();
+    expect(reads).toEqual([older.id, current.id]);
+    expect(host.querySelector('[data-testid="task-title-display"]')?.textContent).toBe(`Task from ${current.id}`);
+    expect(host.querySelector('[data-testid="task-toggle-done"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="tasks-new-btn"]')).toBeNull();
+    expect(host.querySelector('[data-testid="tasks-quick-add"]')).toBeNull();
+    expect(fetcher.mock.calls.some(([url]) => url.startsWith("/api/v1/todos"))).toBe(false);
+  });
+
+  it.each([
+    { status: 403, code: "other_manager" },
+    { status: 503, code: "assistant_offline" },
+  ])("closes creation when the list read returns $code after advertising writes", async ({ status, code }) => {
+    const roster = {
+      default: "assistant",
+      managers: [{ id: "assistant", name: "Default", online: true, tasks_contracts_v1: true, tasks_write_routes_v1: true }],
+    };
+    setRoster(roster);
+    vi.stubGlobal("fetch", vi.fn((url: string) => url === "/api/v1/managers"
+      ? json(roster)
+      : json({ code, error: "List unavailable" }, status)));
+
+    act(() => root.render(<TasksBasicPage />));
+    await flush();
+    expect(host.querySelector('[data-testid="tasks-list-error"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="tasks-new-btn"]')).toBeNull();
+    expect(host.querySelector('[data-testid="tasks-quick-add"]')).toBeNull();
+  });
+
+  // The search (#25604): on the managers with `q` once typing pauses where the roster says they search; on the loaded
+  // titles, saying so, on an older hub or when the hub refuses it, until the words are cleared.
+  it.each([
+    { name: "searches on the managers", search: true, refuse: false },
+    { name: "searches the loaded titles on an older hub", search: false, refuse: false },
+    { name: "falls back to the loaded titles when the hub refuses the search", search: true, refuse: true },
+  ])("$name", async ({ search, refuse }) => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    const roster = {
+      default: "assistant",
+      managers: [{ id: "assistant", name: "Default", online: true, tasks_contracts_v1: true, tasks_write_routes_v1: true, tasks_search_v1: search }],
+    };
+    setRoster(roster);
+    const queries: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((input: string) => {
+        const url = String(input);
+        if (url === "/api/v1/managers") return json(roster);
+        if (!url.startsWith("/api/v1/tasks")) return json({});
+        const q = new URL(url, "http://hub").searchParams.get("q") ?? "";
+        queries.push(q);
+        if (q && refuse) return json({ code: "task_search_unavailable", error: "can't search" }, 409);
+        if (q === "release") {
+          return json({ tasks: [{ id: "todo_notes", manager: "assistant", title: "Tidy up", phase: "idle", updated_at: "2026-12-01T10:00:00Z" }], counts: { open: 2, closed: 0, needs_you: 0 } });
+        }
+        if (q) return json({ tasks: [], counts: { open: 2, closed: 0, needs_you: 0 } });
+        return json({
+          tasks: [
+            { id: "todo_release", manager: "assistant", title: "Release checklist", phase: "idle", updated_at: "2026-12-01T11:00:00Z" },
+            { id: "todo_other", manager: "assistant", title: "Other work", phase: "idle", updated_at: "2026-12-01T09:00:00Z" },
+          ],
+          counts: { open: 2, closed: 0, needs_you: 0 },
+        });
+      }),
+    );
+    act(() => root.render(<TasksBasicPage />));
+    await flush();
+    const input = host.querySelector<HTMLInputElement>(`input[placeholder="${t("tasks-core.search_placeholder")}"]`)!;
+    const type = (value: string) =>
+      act(() => {
+        Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(input, value);
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+    type("release");
+    await act(async () => {
+      vi.advanceTimersByTime(350);
+    });
+    await flush();
+    const rows = () => [...host.querySelectorAll("[data-task-row]")].map((el) => el.getAttribute("data-task-row"));
+    const loadedOnly = () => host.querySelector('[data-testid="tasks-search-loaded-only"]');
+    if (search && !refuse) {
+      // The managers' answer: a notes match the loaded titles could not find; the counts stay whole.
+      expect(queries).toEqual(["", "release"]);
+      expect(rows()).toEqual(["todo_notes"]);
+      expect(loadedOnly()).toBeNull();
+    } else {
+      // A refused search reads the whole list again (a revalidation of the page shown), as the iPhone does.
+      expect(queries).toEqual(search ? ["", "release", ""] : [""]);
+      expect(rows()).toEqual(["todo_release"]);
+      expect(loadedOnly()?.textContent).toBe(t("tasks-core.search_loaded_only", { count: 2 }));
+    }
+    type("kyoto");
+    await act(async () => {
+      vi.advanceTimersByTime(350);
+    });
+    await flush();
+    const empty = host.querySelector('[data-testid="tasks-list-empty"]')!;
+    expect(empty.textContent).toContain(t("tasks-core.search_none_title", { query: "kyoto" }));
+    const filterLabel = t("tasks-core.filter_active");
+    expect(empty.textContent).toContain(
+      search && !refuse
+        ? t("tasks-core.search_none_hub", { filter: filterLabel })
+        : t("tasks-core.search_none_loaded", { filter: filterLabel, count: 2 }),
+    );
+    // A refused search stays on the loaded rows: no second request with q.
+    if (refuse) expect(queries.filter(Boolean)).toEqual(["release"]);
+    act(() => host.querySelector<HTMLButtonElement>('[data-testid="tasks-search-clear"]')!.click());
+    await flush();
+    expect(input.value).toBe("");
+    expect(rows()).toEqual(["todo_release", "todo_other"]);
+    vi.useRealTimers();
   });
 
   it("shows calm kernel-off state when backend returns 409 tasks_contracts_unavailable", async () => {
@@ -775,12 +1051,18 @@ describe("TasksBasicPage", () => {
   });
 
   it("creates tasks via inline top quick-add on Enter, refreshes list, keeps focus, and exposes View details toast action (P4-14d)", async () => {
+    const roster = {
+      default: "assistant",
+      managers: [{ id: "assistant", name: "Default", online: true, tasks_contracts_v1: true, tasks_write_routes_v1: true }],
+    };
+    setRoster(roster);
     let createdCount = 0;
     const createdTitles: string[] = [];
     vi.stubGlobal(
       "fetch",
       vi.fn((input: string, init?: RequestInit) => {
         const url = String(input);
+        if (url === "/api/v1/managers") return json(roster);
         if (url === "/api/v1/tasks" && init?.method === "POST") {
           const body = JSON.parse(String(init.body)) as { title: string };
           createdCount++;
@@ -988,6 +1270,112 @@ describe("TasksBasicPage", () => {
 });
 
 describe("TaskDetailView independent (manager, id) cold read and 5 closed loops", () => {
+  it.each([true, false])("shares the task tabs and hides only a matching latest wait (match %s)", async (match) => {
+    const at = "2026-12-01T10:30:00Z";
+    const reason = "Choose rollout scope";
+    const detail = makeRichDetail({ images: [], start_error: "", notes: "Read the plan.\n".repeat(15) });
+    const manager = "team-mgr";
+    chooseManager(manager);
+    applyCompleteSessions([{ machine_id: "mac-studio", session_id: "sess_abc", title: "Plan", cwd: "/", status: "working", state: "working", updated_at: at }], [], {
+      features: ["todo_timeline"], assistant: { machine_id: "example", manager, conversations: [], task_detail_tabs: true },
+    });
+    vi.stubGlobal("fetch", vi.fn((input: string) => {
+      const url = new URL(input, location.origin);
+      // W2-S3: the round-history reader uses /tasks/{id}/rounds, the same {rounds} page as the legacy
+      // /todos/{id}/timeline; /tasks/{id}/timeline is the separate {events} lifecycle stream.
+      if (url.pathname.endsWith("/rounds") || (url.pathname.includes("/todos/") && url.pathname.endsWith("/timeline"))) {
+        return json({ rounds: [{ id: "r1", at, kind: "start", entries: [
+          { id: "first", type: "instruction", at, actor: { kind: "owner" }, text: "Plan the release" },
+          { id: "latest", type: "report", at, actor: { kind: "persona" }, text: match ? reason : "Tests passed" },
+        ] }] });
+      }
+      if (url.pathname.endsWith("/timeline")) return json({ events: [] });
+      return json(detail);
+    }));
+    act(() => root.render(<TaskDetailView taskId={detail.task.id} manager={manager} />));
+    const byId = (id: string) => host.querySelector<HTMLElement>(`[data-testid="${id}"]`);
+    const tab = (name: string) => host.querySelector<HTMLButtonElement>(`[data-tab="${name}"]`)!;
+    // The task fetch mounts the lazy timeline wrapper, which loads the activity view in turn.
+    await flush();
+    await act(async () => { await vi.dynamicImportSettled(); });
+    await act(async () => { await vi.dynamicImportSettled(); });
+    await flush();
+    expect(tab("progress")?.textContent).toContain("2");
+    expect(host.querySelectorAll('[role="tablist"] > [role="tab"]')).toHaveLength(2);
+    expect(host.querySelectorAll('[role="tabpanel"]:not([hidden])')).toHaveLength(1);
+    expect(byId("task-notes-section")!.compareDocumentPosition(tab("overview")) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(byId("task-ask-card")!.closest('[role="tabpanel"]')).toBeNull();
+    expect(byId("task-links-section")!.querySelector<HTMLAnchorElement>("a[data-task-link-anchor]")?.href).toBe(detail.links[0].url);
+    expect(byId("task-brief-section")!.closest(".task-detail-columns")?.contains(byId("task-agents-section"))).toBe(true);
+    // the at-a-glance card stands over the tabs, as it does in the default layout
+    expect(byId("task-glance")!.closest('[role="tabpanel"]')).toBeNull();
+    expect(byId("task-criteria-list")!.querySelectorAll('button[aria-expanded="false"]')).toHaveLength(detail.criteria.length);
+    expect(host.querySelector("[data-agent-communication-scopes]")).toBeNull();
+    expect(byId("task-timeline-section")).toBeNull();
+    expect(host.querySelector(".task-hint")).not.toBeNull();
+    expect(byId("task-notes-display")?.lastElementChild).toBe(byId("task-notes-toggle"));
+    act(() => byId("task-notes-toggle")!.click());
+    act(() => tab("progress").click());
+    expect(byId("task-notes-toggle")?.getAttribute("aria-expanded")).toBe("true");
+    expect(byId("task-wait-info")?.textContent ?? "").toBe(match ? "" : reason);
+    expect(byId("task-detail-wait-banner")).toBeNull();
+    expect(byId("todo-timeline-entry")!.querySelector("svg")).toBeNull();
+    expect(byId("todo-timeline-entry")!.textContent).toContain(match ? reason : "Tests passed");
+    act(() => tab("overview").click());
+    expect(byId("task-links-section")!.closest('[role="tabpanel"]')?.hasAttribute("hidden")).toBe(false);
+    expect(byId("task-ask-card")!.querySelector("button")).not.toBeNull();
+    act(() => byId("task-notes-edit-btn")!.click());
+    act(() => setTextarea(byId("task-notes-input") as HTMLTextAreaElement, "Draft in progress"));
+    act(() => patchAssistant({ task_detail_tabs: false }));
+    expect(host.querySelector('[role="tablist"]')).toBeNull();
+    expect(byId("task-detail-wait-banner")?.textContent).toContain(reason);
+    expect((byId("task-notes-input") as HTMLTextAreaElement).value).toBe("Draft in progress");
+  });
+
+  it("links the one task it waits for from the tabbed overview, under the card that names it", async () => {
+    const manager = "team-mgr", base = makeRichDetail({ images: [], ask: null, start_error: "", notes: "" });
+    const detail = { ...base, gates: [], task: { ...base.task, phase: "waiting", agents: [], wait: { kind: "dependency", blocked_by: [{ id: "todo_before", title: "Prepare the data" }] } } };
+    chooseManager(manager);
+    applyCompleteSessions([{ machine_id: "mac-studio", session_id: "sess_other", title: "Another", cwd: "/", status: "idle", state: "idle", updated_at: "2026-12-01T10:30:00Z" }], [], {
+      features: [], assistant: { machine_id: "example", manager, conversations: [], task_detail_tabs: true },
+    });
+    vi.stubGlobal("fetch", vi.fn((input: string) => json(/\/(timeline|rounds)/.test(String(input)) ? { events: [], rounds: [] } : detail)));
+    act(() => root.render(<TaskDetailView taskId={detail.task.id} manager={manager} />));
+    await flush();
+    expect(host.querySelector('[role="tablist"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="task-glance-status"]')?.textContent).toContain("Prepare the data");
+    const link = host.querySelector<HTMLElement>(".task-hint a, .task-hint button");
+    expect(link?.textContent).toContain("Prepare the data");
+    act(() => patchAssistant({ task_detail_tabs: false }));
+  });
+
+  it.each([[false, true], [false, false], [true, true], [true, false]])("names the task whose result it waits for among what blocks it (tabs %s), linked only when it can be read (%s)", async (tabs, readable) => {
+    const manager = "team-mgr", base = makeRichDetail({ images: [], ask: null, start_error: "", notes: "" });
+    const detail = { ...base, gates: [], task: { ...base.task, phase: "waiting", agents: [], wait: { kind: "dependency", reason: "Held for a result" },
+      supervision: { supervisor: "conv1", state: "parked", parked: { reason: "Held", waiting_on: "todo_handoff", handoff: { todo_id: "todo_other", title: "Prepare the data", check: "every month is there" } } } } };
+    chooseManager(manager);
+    applyCompleteSessions([{ machine_id: "mac-studio", session_id: "sess_other", title: "Another", cwd: "/", status: "idle", state: "idle", updated_at: "2026-12-01T10:30:00Z" }], [], {
+      features: ["tasks_contracts_v1"], assistant: { machine_id: "example", manager, conversations: [], task_detail_tabs: tabs },
+    });
+    vi.stubGlobal("fetch", vi.fn((input: string) => {
+      const url = String(input).split("?")[0];
+      if (/\/(timeline|rounds)$/.test(url)) return json({ events: [], rounds: [] });
+      if (url.endsWith("/todo_other")) return readable ? json({ ...base, task: { ...base.task, id: "todo_other", title: "Prepare the data" } }) : json({ error: "gone", code: "task_not_found" }, 404);
+      return json(detail);
+    }));
+    act(() => root.render(<TaskDetailView taskId={detail.task.id} manager={manager} />));
+    await flush();
+    await flush();
+    expect(!!host.querySelector('[role="tablist"]')).toBe(tabs);
+    const wait = () => host.querySelector('[data-testid="task-handoff-wait"]');
+    expect(wait()?.textContent).toContain("Prepare the data");
+    expect(wait()?.textContent).toContain(t("tasks-core.gate_handoff_waits", { check: "every month is there" }));
+    expect(wait()?.querySelector("a")?.getAttribute("href") ?? "none").toContain(readable ? "todo_other" : "none");
+    // it is no record of the task's own: nothing here removes it
+    expect([...host.querySelectorAll("button")].some((b) => b.textContent === t("tasks-core.gate_remove"))).toBe(false);
+    act(() => patchAssistant({ task_detail_tabs: false }));
+  });
+
   it.each(["pending_review", "done", "cancelled"])("keeps the review and lifecycle actions for %s", async (phase) => {
     const pending = phase === "pending_review";
     const at = "2026-12-01T10:30:00Z";
@@ -1033,6 +1421,9 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
 
         if (url.includes("/images/img_1")) {
           return Promise.resolve(new Response(new Blob(["png-bytes"], { type: "image/png" }), { status: 200 }));
+        }
+        if (url.split("?")[0].endsWith("/rounds")) {
+          return json({ rounds: [] });
         }
         if (url.endsWith("/timeline")) {
           return json({
@@ -1081,6 +1472,9 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
     // Loop 2: Brief, criteria & rounds
     expect(host.querySelector('[data-testid="task-brief-section"]')?.textContent).toContain("Deliver minimalist /tasks list");
     expect(host.textContent).toContain("Zero board requests");
+    // a criterion is one line; its evidence opens under it
+    expect(host.textContent).not.toContain("Verified by unit tests");
+    for (const row of host.querySelectorAll<HTMLButtonElement>('[data-testid="task-criteria-list"] button')) act(() => row.click());
     expect(host.textContent).toContain("Verified by unit tests");
 
     // Loop 3: Ask card, start retry, and recorded decisions
@@ -1094,7 +1488,11 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
     expect(host.querySelector('[data-testid="task-decisions-section"]')?.textContent).toContain("Target icon");
 
     // Loop 4: Gates, 3 link roles (delivery/reference/context), timeline with cause_ref, images
-    expect(host.querySelector('[data-testid="task-gates-section"]')?.textContent).toContain("pull/20112");
+    // a pull request by its name and link; only the thing the owner marks done has Mark as done (#26743)
+    const gatesSection = host.querySelector<HTMLElement>('[data-testid="task-gates-section"]')!;
+    expect(gatesSection.textContent).toContain("nwverse/persona#20112");
+    expect(gatesSection.querySelector('a[href="https://github.com/nwverse/persona/pull/20112"]')).not.toBeNull();
+    expect(gatesSection.querySelectorAll('[data-kind="pr_merged"] button')).toHaveLength(1);
     expect(host.querySelector('[data-link-role="delivery"]')?.textContent).toContain("P2-9 Web Core PR");
     expect(host.querySelector('[data-link-role="reference"]')?.textContent).toContain("Architecture Spec");
     expect(host.querySelector('[data-link-role="context"]')?.textContent).toContain("Tasks Evolution Context");
@@ -1116,7 +1514,7 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
     const satisfyBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === t("tasks-core.gate_satisfy"))!;
     act(() => satisfyBtn.click());
     await flush();
-    expect(requests.some((r) => r.method === "POST" && r.url === "/api/v1/tasks/todo_cold_51/gates/blk_1/satisfy")).toBe(true);
+    expect(requests.some((r) => r.method === "POST" && r.url === "/api/v1/tasks/todo_cold_51/gates/blk_2/satisfy")).toBe(true);
 
     // Trigger Loop 5 open agent navigation
     const openAgentBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes(t("tasks-core.agent_open")))!;
@@ -1499,7 +1897,7 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
     await flush();
 
     expect(host.querySelector('[data-testid="task-detail-manager"]')).toBeNull();
-    expect(host.querySelector('[data-testid="task-detail-meta"]')?.textContent).not.toContain("Asuna");
+    expect(host.querySelector(".task-detail-hero")?.textContent).not.toContain("Asuna");
     // Deprecated mark-seen button must not appear in sticky bar or overflow menu
     expect(host.textContent).not.toMatch(/Mark seen|标记已读|既読にする/);
     const moreBtn = host.querySelector<HTMLButtonElement>('[data-testid="task-detail-more-menu"] button')!;
@@ -1581,12 +1979,6 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
     expect(host.querySelector('[data-testid="task-notes-display"]')?.textContent).toContain("Original context notes");
     expect(host.querySelector('[data-testid="task-notes-input"]')).toBeNull();
     expect(host.querySelector('[data-testid="task-save-meta"]')).toBeNull();
-
-    const setTextarea = (el: HTMLTextAreaElement, val: string) => {
-      const desc = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!;
-      desc.set!.call(el, val);
-      el.dispatchEvent(new Event("input", { bubbles: true }));
-    };
 
     // 2. Click title -> unchanged blur sends ZERO PATCH requests.
     act(() => host.querySelector<HTMLButtonElement>('[data-testid="task-title-display"]')!.click());
@@ -1742,12 +2134,14 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
     const waitBanner = host.querySelector('[data-testid="task-detail-wait-banner"]');
     expect(waitBanner?.textContent).toContain("Waiting on PR review across 2 pull requests");
 
-    // 3. Multi-PR & Issue links section renders ABOVE task-notes-section in DOM order.
+    // 3. The description is right under the title, then the card, then the Multi-PR & Issue links section.
     const linksSection = host.querySelector<HTMLElement>('[data-testid="task-links-section"]')!;
     const notesSection = host.querySelector<HTMLElement>('[data-testid="task-notes-section"]')!;
     expect(linksSection).not.toBeNull();
     expect(notesSection).not.toBeNull();
-    expect(Boolean(linksSection.compareDocumentPosition(notesSection) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+    const card = host.querySelector<HTMLElement>('[data-testid="task-glance"]')!;
+    expect(Boolean(notesSection.compareDocumentPosition(card) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+    expect(Boolean(card.compareDocumentPosition(linksSection) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
 
     const repoHeaderAnchors = [...linksSection.querySelectorAll<HTMLAnchorElement>("a[data-repo-header-link]")];
     expect(repoHeaderAnchors.map((a) => a.getAttribute("href"))).toEqual(["https://github.com/nwverse/persona"]);
@@ -1770,20 +2164,18 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
     expect(notesDisplay.querySelector("code")?.textContent).toContain("TaskDetailView.tsx");
     expect(notesDisplay.querySelectorAll("li").length).toBeGreaterThanOrEqual(6);
 
-    // 5. Long Markdown notes collapse by default with fade mask & aria-expanded toggle.
+    // 5. Long Markdown notes show two lines by default with an aria-expanded toggle.
     const notesContent = notesDisplay.querySelector<HTMLElement>(".task-detail-notes-content")!;
     expect(notesContent.getAttribute("data-collapsed")).toBe("true");
-    expect(notesDisplay.querySelector(".task-detail-notes-fade")).not.toBeNull();
     const toggleBtn = notesDisplay.querySelector<HTMLButtonElement>('[data-testid="task-notes-toggle"]')!;
     expect(toggleBtn).not.toBeNull();
     expect(toggleBtn.getAttribute("aria-expanded")).toBe("false");
-    expect(toggleBtn.textContent).toContain(t("tasks-core.notes_expand"));
+    expect(toggleBtn.textContent).toContain(t("tasks-core.expand_full"));
 
-    // Expand -> removes fade mask and updates aria-expanded.
+    // Expand -> shows all of it and updates aria-expanded.
     act(() => toggleBtn.click());
     await flush();
     expect(notesContent.getAttribute("data-collapsed")).toBe("false");
-    expect(notesDisplay.querySelector(".task-detail-notes-fade")).toBeNull();
     expect(toggleBtn.getAttribute("aria-expanded")).toBe("true");
     expect(toggleBtn.textContent).toContain(t("tasks-core.notes_collapse"));
 
@@ -1793,7 +2185,7 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
     expect(notesContent.getAttribute("data-collapsed")).toBe("true");
     expect(toggleBtn.getAttribute("aria-expanded")).toBe("false");
 
-    // 6. Short notes do NOT show collapse toggle or fade mask.
+    // 6. Short notes do NOT show the toggle.
     clearTaskCache();
     vi.stubGlobal(
       "fetch",
@@ -1817,7 +2209,6 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
     const shortDisplay = host.querySelector<HTMLElement>('[data-testid="task-notes-display"]')!;
     expect(shortDisplay.querySelector("strong")?.textContent).toBe("two-word");
     expect(shortDisplay.querySelector('[data-testid="task-notes-toggle"]')).toBeNull();
-    expect(shortDisplay.querySelector(".task-detail-notes-fade")).toBeNull();
   });
 
   it("aligns default split width to 284px, resizes via pointer/keyboard, persists shared key, and resets on dblclick/Enter (P4-18a)", async () => {
@@ -2026,7 +2417,7 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
     const criteriaItems = [...criteriaList.querySelectorAll("li")];
     expect(criteriaItems.length).toBeGreaterThan(0);
     for (const item of criteriaItems) {
-      expect(item.classList.contains("tasks-core-criteria-item")).toBe(true);
+      expect(item.querySelector("button[aria-expanded]")).not.toBeNull();
       expect(item.classList.contains("tasks-core-item-row")).toBe(false);
     }
 
@@ -2322,6 +2713,8 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
               id: "blk_done",
               kind: "todo_done",
               target: "todo_prereq_1",
+              target_title: "Draft the release notes",
+              target_status: "done",
               state: "satisfied",
               edge_epoch: 1,
               created_at: "2026-12-01T07:00:00Z",
@@ -2346,11 +2739,13 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
     expect(stageBar.querySelector("a")).toBeNull();
 
     // 2. Five-tier DOM ordering:
-    // Tier 1 (stageBar -> startError -> askCard -> waitBanner -> activeGates)
+    // Tier 1 (stageBar -> description -> at-a-glance card -> startError -> askCard -> waitBanner -> activeGates)
     // -> Tier 2 (links) -> Tier 3 (brief -> agents -> externalRun)
-    // -> Tier 4 (decisions -> notes) -> Tier 5 (gatesHistory -> timeline)
+    // -> Tier 4 (decisions) -> Tier 5 (gatesHistory -> timeline)
     const orderedTestIds = [
       "task-detail-stage-bar",
+      "task-notes-section",
+      "task-glance",
       "task-start-error",
       "task-ask-card",
       "task-detail-wait-banner",
@@ -2360,7 +2755,6 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
       "task-agents-section",
       "task-external-run-section",
       "task-decisions-section",
-      "task-notes-section",
       "task-gates-history",
       "task-timeline-section",
     ];
@@ -2377,13 +2771,14 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
     }
 
     // Active gate is promoted in Tier 1; satisfied historical gate is folded at bottom near timeline.
-    expect(host.querySelector('[data-testid="task-gates-section"]')?.textContent).toContain("pull/22512");
-    expect(host.querySelector('[data-testid="task-gates-section"]')?.textContent).not.toContain("todo_prereq_1");
+    expect(host.querySelector('[data-testid="task-gates-section"]')?.textContent).toContain("nwverse/persona#22512");
+    expect(host.querySelector('[data-testid="task-gates-section"]')?.textContent).not.toContain("Draft the release notes");
     const gatesHistory = host.querySelector<HTMLElement>('[data-testid="task-gates-history"]')!;
     const gatesHeader = gatesHistory.querySelector<HTMLButtonElement>(":scope > button[aria-expanded]")!;
     expect(gatesHeader.getAttribute("aria-expanded")).toBe("false");
     act(() => gatesHeader.click()); // the past gates mount when the fold opens
-    expect(gatesHistory.textContent).toContain("todo_prereq_1");
+    expect(gatesHistory.textContent).toContain("Draft the release notes"); // by its title, never its id (#26743)
+    expect(gatesHistory.textContent).not.toContain("todo_prereq_1");
 
     // 3. Tier 2: GitHub & GitLab grouped repo cards + Feishu/Web typed cards + quick-paste URL mount.
     const repoGroups = [...host.querySelectorAll<HTMLElement>('[data-testid="task-links-repo-group"]')];
@@ -2442,17 +2837,17 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
       url: "https://github.com/nwverse/persona/issues/23001",
     });
 
-    // 4. Tier 3: Brief goal matching task.title is hidden; criteria progress count renders; past agents fold by default.
+    // 4. Tier 3: Brief goal matching task.title is hidden; criteria progress count renders; past agents start open and fold on click.
     expect(host.querySelector('[data-testid="task-brief-goal"]')).toBeNull();
-    expect(host.querySelector('[data-testid="task-criteria-progress"]')?.textContent).toContain("1/2");
+    expect(host.querySelector('[data-testid="task-criteria-progress"]')?.textContent).toContain("1 / 2");
     expect(host.querySelectorAll('[data-testid="task-agent-row"][data-agent-active="true"]')).toHaveLength(1);
-    expect(host.querySelector('[data-testid="task-agents-history-list"]')).toBeNull();
     const agentsToggle = host.querySelector<HTMLButtonElement>('[data-testid="task-agents-history-toggle"]')!;
-    expect(agentsToggle.getAttribute("aria-expanded")).toBe("false");
-    act(() => agentsToggle.click());
-    await flush();
     expect(agentsToggle.getAttribute("aria-expanded")).toBe("true");
     expect(host.querySelectorAll('[data-testid="task-agent-row"][data-agent-active="false"]')).toHaveLength(1);
+    act(() => agentsToggle.click());
+    await flush();
+    expect(agentsToggle.getAttribute("aria-expanded")).toBe("false");
+    expect(host.querySelector('[data-testid="task-agents-history-list"]')).toBeNull();
 
     // 5. General stage_kind & empty new task: stage bar and empty links section stay hidden; notes sit right below hero.
     act(() => root.render(<TaskDetailView taskId="todo_p419c_empty" manager="team-mgr" />));
@@ -2466,5 +2861,153 @@ describe("TaskDetailView independent (manager, id) cold read and 5 closed loops"
     await flush();
     const doneBar = host.querySelector<HTMLElement>('[data-testid="task-detail-stage-bar"]')!;
     expect(doneBar.querySelector('li[data-stage="done"]')?.getAttribute("data-state")).toBe("done");
+  });
+
+  // A session of a linked agent, as the hub lists it.
+  const linkedSession = (session_id: string, title: string, state: "working" | "needs_you" | "unread" | "idle" | "offline") => ({
+    manager: "team-mgr",
+    machine_id: "mac-studio",
+    session_id,
+    title,
+    cwd: "/repo",
+    status: state === "working" ? "working" : state === "needs_you" ? "blocked" : "done",
+    state,
+  });
+  const linkedAgent = (session_id: string, title: string, linked_at: string, extra: Record<string, string> = {}) => ({
+    machine_id: "mac-studio",
+    session_id,
+    linked_at,
+    title,
+    agent: "claude",
+    ...extra,
+  });
+  const serveTaskDetail = (id: string, agents: ReturnType<typeof linkedAgent>[], extra: Record<string, unknown> = {}) =>
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url = typeof input === "string" ? input : input instanceof Request ? input.url : String(input);
+      if (url.endsWith("/timeline")) return json({ events: [] });
+      if (url.endsWith("/repositories") || url.includes("/external-bindings") || url.includes("/assistant")) {
+        return json({ repositories: [], bindings: [], communications: [] });
+      }
+      return json({ ...makeRichDetail({ id, title: "Check agent status split", agents, ...extra }), links: [], gates: [] });
+    });
+  const rowsIn = (list: string) =>
+    [...host.querySelectorAll<HTMLElement>(`[data-testid="${list}"] [data-testid="task-agent-row"]`)];
+
+  it("keeps every live linked session in the list with its state, and shows past sessions open", async () => {
+    applyCompleteSessions([
+      linkedSession("sess_running", "Running worker", "working"),
+      linkedSession("sess_asking", "Asking worker", "needs_you"),
+      linkedSession("sess_unread", "Unread worker", "unread"),
+      linkedSession("sess_seen", "Seen worker", "idle"),
+      linkedSession("sess_stopped", "Stopped worker", "offline"),
+    ]);
+    serveTaskDetail("todo_agent_states", [
+      linkedAgent("sess_running", "Running worker", "2026-12-01T09:00:00Z"),
+      linkedAgent("sess_asking", "Asking worker", "2026-12-01T08:50:00Z"),
+      linkedAgent("sess_unread", "Unread worker", "2026-12-01T08:40:00Z"),
+      linkedAgent("sess_seen", "Seen worker", "2026-12-01T08:30:00Z"),
+      linkedAgent("sess_stopped", "Stopped worker", "2026-12-01T08:20:00Z"),
+      linkedAgent("sess_released", "Released worker", "2026-12-01T07:00:00Z", { released_at: "2026-12-01T07:30:00Z" }),
+    ]);
+
+    act(() => root.render(<TaskDetailView taskId="todo_agent_states" manager="team-mgr" />));
+    await flush();
+
+    const active = rowsIn("task-agents-active-list");
+    expect(active.map((r) => r.textContent)).toEqual([
+      expect.stringContaining("Running worker"),
+      expect.stringContaining("Asking worker"),
+      expect.stringContaining("Unread worker"),
+      expect.stringContaining("Seen worker"),
+    ]);
+    expect(active[0].textContent).toContain(stateName("working"));
+    expect(active[1].textContent).toContain(stateName("needs_you"));
+    expect(active[2].textContent).toContain(stateName("unread"));
+    expect(active[3].textContent).toContain(stateName("idle"));
+    expect(active[1].querySelector(".tasks-core-pill")?.getAttribute("data-tone")).toBe("attention");
+    expect(active[3].querySelector(".tasks-core-pill")?.getAttribute("data-tone")).toBe("muted");
+
+    // past sessions are open without a click
+    const toggle = host.querySelector<HTMLButtonElement>('[data-testid="task-agents-history-toggle"]')!;
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    const past = rowsIn("task-agents-history-list");
+    expect(past).toHaveLength(2);
+    expect(past[0].textContent).toContain("Stopped worker");
+    expect(past[0].textContent).toContain(stateName("offline"));
+    expect(past[1].textContent).toContain("Released worker");
+    expect(past[1].textContent).toContain(t("tasks-core.agent_released"));
+
+    act(() => toggle.click());
+    await flush();
+    expect(rowsIn("task-agents-history-list")).toHaveLength(0);
+    expect(toggle.textContent).toContain("2");
+  });
+
+  it("does not move a linked session when its turn ends and the user reads it", async () => {
+    applyCompleteSessions([
+      linkedSession("sess_a", "First worker", "working"),
+      linkedSession("sess_b", "Second worker", "working"),
+    ]);
+    serveTaskDetail("todo_agent_stable", [
+      linkedAgent("sess_a", "First worker", "2026-12-01T09:00:00Z"),
+      linkedAgent("sess_b", "Second worker", "2026-12-01T08:00:00Z"),
+    ]);
+
+    act(() => root.render(<TaskDetailView taskId="todo_agent_stable" manager="team-mgr" />));
+    await flush();
+    expect(rowsIn("task-agents-active-list").map((r) => r.textContent)).toEqual([
+      expect.stringContaining("First worker"),
+      expect.stringContaining("Second worker"),
+    ]);
+
+    for (const state of ["unread", "idle"] as const) {
+      act(() =>
+        applyCompleteSessions([linkedSession("sess_a", "First worker", state), linkedSession("sess_b", "Second worker", "working")]),
+      );
+      await flush();
+      const rows = rowsIn("task-agents-active-list");
+      expect(rows.map((r) => r.textContent)).toEqual([
+        expect.stringContaining("First worker"),
+        expect.stringContaining("Second worker"),
+      ]);
+      expect(rows[0].textContent).toContain(stateName(state));
+      expect(host.querySelector('[data-testid="task-agents-history-toggle"]')).toBeNull();
+    }
+  });
+
+  it("keeps Open in the header when the only linked session is seen", async () => {
+    applyCompleteSessions([linkedSession("sess_seen", "Seen worker", "idle")]);
+    serveTaskDetail("todo_agent_seen", [linkedAgent("sess_seen", "Seen worker", "2026-12-01T09:00:00Z")]);
+
+    act(() => root.render(<TaskDetailView taskId="todo_agent_seen" manager="team-mgr" canWrite />));
+    await flush();
+
+    expect(rowsIn("task-agents-active-list")).toHaveLength(1);
+    expect(host.querySelector('[data-testid="task-open-active-agent"]')).not.toBeNull();
+    expect(host.querySelector('[data-testid="task-hand-over"]')).toBeNull();
+  });
+
+  it("moves sessions that are not running to past sessions once the task is done", async () => {
+    applyCompleteSessions([
+      linkedSession("sess_running", "Running worker", "working"),
+      linkedSession("sess_seen", "Seen worker", "idle"),
+    ]);
+    serveTaskDetail(
+      "todo_agent_done",
+      [
+        linkedAgent("sess_running", "Running worker", "2026-12-01T09:00:00Z"),
+        linkedAgent("sess_seen", "Seen worker", "2026-12-01T08:00:00Z"),
+      ],
+      { done_at: "2026-12-01T10:00:00Z" },
+    );
+
+    act(() => root.render(<TaskDetailView taskId="todo_agent_done" manager="team-mgr" />));
+    await flush();
+
+    expect(rowsIn("task-agents-active-list").map((r) => r.textContent)).toEqual([expect.stringContaining("Running worker")]);
+    const past = rowsIn("task-agents-history-list");
+    expect(past).toHaveLength(1);
+    expect(past[0].textContent).toContain("Seen worker");
+    expect(past[0].textContent).toContain(stateName("idle"));
   });
 });

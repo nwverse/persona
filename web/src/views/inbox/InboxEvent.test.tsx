@@ -55,13 +55,15 @@ vi.mock("../../lib/extension-slots", () => ({ useInboxItemPlace: () => undefined
 vi.mock("../../lib/translate", () => ({ useTranslatePrefs: () => ({ enabled: false }), hubTranslation: () => undefined, translatesChat: () => false, translatesMail: () => false, languageName: () => "" }));
 
 import type { InboxItem } from "../../lib/inbox";
-import { getInbox, itemKey, replaceItem, resetInboxForTests, useInbox } from "../../lib/inbox";
+import { itemKey, resetInboxForTests, useInbox } from "../../lib/inbox";
+import { getInbox, replaceItem } from "../../lib/inbox-more";
 import { when, whenExact } from "../../lib/format";
 import { inboxReturnTo } from "../../lib/inbox-nav";
 import { sourceLine } from "../../lib/inbox-page";
 import { rowMeta } from "../../lib/inbox-now";
 import { chainRows, type ChainEntry } from "../../lib/inbox-events";
 import { ApiError } from "../../lib/api";
+import { initI18n } from "../../i18n";
 import enInboxEvent from "../../i18n/locales/en/inbox-inboxevent.json";
 import { resetMailForTests } from "../../lib/mail";
 import { getState } from "../../lib/store";
@@ -69,7 +71,7 @@ import type { AgentState, Session } from "../../lib/types";
 import { stateName } from "../../lib/state-labels";
 import { toast } from "../../ui/atoms";
 import { closePanel, getPanel } from "../../lib/panel";
-import { SidePanel } from "../SidePanel";
+import { SidePanel } from "../shell/overlays/SidePanel";
 import { InboxDetail } from "./InboxDetail";
 import { chainIconMeaning, EventBody, EventMark, SuggestionCard } from "./InboxEvent";
 import { InboxList } from "./InboxList";
@@ -274,6 +276,34 @@ describe("a handoff suggestion in the open Inbox", () => {
     await press("驳回");
     expect(toast).toHaveBeenCalledWith("已驳回，交回 AI", "ok");
     expect(toast).not.toHaveBeenCalledWith("已转交", "ok");
+  });
+});
+
+describe("extension attribution on reply confirmation cards", () => {
+  afterEach(async () => { await initI18n("zh-Hans"); });
+
+  it.each([
+    ["en", "Extension: Calendar Tools"],
+    ["zh-Hans", "扩展：Calendar Tools"],
+    ["ja", "拡張機能：Calendar Tools"],
+  ])("shows the publisher only in the card header in %s", async (lang, label) => {
+    await initI18n(lang);
+    const suggestion = { ...reply.suggestion!, published_by_extension: "calendar-tools", published_by_extension_name: "Calendar Tools" };
+    const item = { ...plain(reply), now: undefined, suggestion };
+    await act(async () => root.render(<><EventMark it={item} /><SuggestionCard item={item} suggestion={suggestion} /></>));
+    expect(host.querySelector("[data-suggestion] > p")?.textContent).toContain(label);
+    expect(host.querySelector("[data-event-mark]")?.textContent).not.toContain("Calendar Tools");
+    expect(host.textContent).not.toContain("calendar-tools");
+    expect(host.querySelector("[data-suggestion-text]")?.textContent).toContain(suggestion.text);
+  });
+
+  it("uses the ID for a blank name and adds no markup to assistant drafts", () => {
+    const render = (fields: Partial<NonNullable<InboxItem["suggestion"]>>) => {
+      const suggestion = { ...reply.suggestion!, ...fields };
+      return renderToStaticMarkup(<SuggestionCard item={{ ...plain(reply), suggestion }} suggestion={suggestion} />);
+    };
+    expect(render({ published_by_extension_name: " ", published_by_extension: "calendar-tools" })).toContain("扩展：calendar-tools");
+    expect(render({ published_by_extension_name: " ", published_by_extension: " " })).toBe(render({}));
   });
 });
 
@@ -721,6 +751,25 @@ describe("收件箱事件：详情", () => {
     act(() => root.render(<EventBody item={{ ...assistant, source: "github" }} onSource={() => {}} />));
     expect(host.querySelectorAll('[data-chain-id="c1"] button')).toHaveLength(2);
   });
+  it("opens assistant report links on the source machine from the Inbox item", async () => {
+    const item: InboxItem = {
+      ...plain(reply), id: "assistant:report", source: "assistant", kind: "assistant_post",
+      summary: "Daily report", body: "[Daily report](/tmp/daily.html)", suggestion: undefined,
+      handling: undefined, agent: undefined, chain: undefined, connector: { thread: "m1/report-session" },
+    };
+    const reportHref = async (post: InboxItem) => {
+      await act(async () => root.render(<EventBody item={post} onSource={() => {}} />));
+      return host.querySelector("[data-event-text] a")?.getAttribute("href");
+    };
+    expect(await reportHref(item)).toBe("/machines/m1/html?path=%2Ftmp%2Fdaily.html");
+    expect(await reportHref({ ...item, handling: { owner: "manager", state: "looking", machine_id: "m2", session_id: "s2" } }))
+      .toBe("/machines/m2/html?path=%2Ftmp%2Fdaily.html");
+    expect(await reportHref({ ...item, agent: { machine_id: "m3", session_id: "s3", state: "idle" } }))
+      .toBe("/machines/m3/html?path=%2Ftmp%2Fdaily.html");
+    expect(await reportHref({ ...item, connector: undefined, chain: [
+      { id: "link", kind: "session", text: "Conversation", link: { type: "session", machine_id: "m4", session_id: "s4" } },
+    ] })).toBe("/machines/m4/html?path=%2Ftmp%2Fdaily.html");
+  });
   it("labels each kind's buttons", () => {
     act(() => root.render(<EventBody item={agentSuggestion} onSource={() => {}} />));
     expect(buttons()).toEqual(expect.arrayContaining(["驳回", "修改", "开始"]));
@@ -903,31 +952,27 @@ describe("收件箱事件：详情", () => {
     expect(chatShown()).toBe(true); // the panel stays open
     expect(around().at(-1)).toContain("around=100");
   });
-  it.skipIf(!installedMailbox)("a mail item starts collapsed; Original reads and marks its body, then a chain entry opens that UID (#5471)", async () => {
+  it.skipIf(!installedMailbox)("a mail item expands inline read-only without auto-marking seen; a chain entry opens that UID and Mark as read writes flags (#5471, #36556)", async () => {
     await preloadMailbox("Body");
     const item: InboxItem = { ...agentSuggestion, mail: { ...agentSuggestion.mail!, uids: [88, 89] } };
     const reads = () => calls.list.map((c) => c.path).filter((p) => p.startsWith("/mail/messages/") && !p.endsWith("/flags"));
     const flags = () => calls.list.map((c) => c.path).filter((p) => p.endsWith("/flags"));
     act(() => root.render(<InboxDetail item={item} loaded />));
     await flush();
-    expect(host.querySelector('[data-event-body="embedded"]')).toBeNull();
-    expect(buttons()).toContain("看原文");
-    expect(reads()).toEqual([]);
-    expect(flags()).toEqual([]);
-    expect(host.textContent).not.toContain("mail body 89");
-    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="inbox-original-row-toggle"]')!.click());
-    await flush();
     expect(host.querySelector('[data-event-body="embedded"]')).not.toBeNull();
     expect(reads()).toEqual(["/mail/messages/a1/89?mailbox=INBOX"]);
-    expect(flags()).toEqual(["/mail/messages/a1/89/flags"]); // an unseen body is really opened, not a seen fixture
+    expect(flags()).toEqual([]);
     expect(host.textContent).toContain("mail body 89");
     const received = host.querySelector('[data-chain-entry="received"]')!;
     await act(async () => received.querySelector("button")!.click());
     await flush();
     expect(host.querySelector('[data-event-body="embedded"]')).not.toBeNull();
     expect(reads().at(-1)).toBe("/mail/messages/a1/88?mailbox=INBOX");
-    expect(flags().at(-1)).toBe("/mail/messages/a1/88/flags");
+    expect(flags()).toEqual([]);
     expect(host.textContent).toContain("mail body 88");
+    await act(async () => host.querySelector<HTMLButtonElement>('[data-testid="mail-mark-read"]')!.click());
+    await flush();
+    expect(flags()).toEqual(["/mail/messages/a1/88/flags"]);
     await press("查看最新邮件");
     await flush();
     expect(reads().at(-1)).toBe("/mail/messages/a1/89?mailbox=INBOX");
@@ -1049,5 +1094,77 @@ describe("收件箱事件：列表", () => {
     expect(titles).toEqual(["需要你", "知悉即可", "已折叠", "已处理"]);
     expect(host.querySelector("[data-event-mark]")).toBeNull();
     expect(host.querySelector(`[data-item="${reply.id}"]`)?.textContent).toContain("AI 分身草拟的回复");
+  });
+});
+
+describe("kind=agent suggestion metadata badges and edit overrides", () => {
+  it("shows new-agent, readonly, tier, and model badges and lets the user toggle readonly before confirming", async () => {
+    const suggestion = {
+      version: 5, kind: "agent" as const, text: "Inspect release dashboard metrics",
+      tier: "bulk", model: "claude-haiku-4-5", readonly: true,
+    };
+    const item = { ...plain(reply), now: "confirm_agent", suggestion };
+    replaceItem(item);
+    await act(async () => root.render(<EventBody item={item} onSource={() => {}} />));
+
+    expect(host.querySelector('[data-agent-mode="new"]')?.textContent).toContain("新开 Agent");
+    expect(host.querySelector("[data-agent-readonly]")?.textContent).toContain("只读");
+    expect(host.querySelector('[data-agent-tier="bulk"]')?.textContent).toContain("bulk");
+    expect(host.querySelector('[data-agent-model="claude-haiku-4-5"]')?.textContent).toContain("claude-haiku-4-5");
+    expect(buttons()).toContain("开始");
+
+    // Open Edit, toggle readonly off, edit prompt, and confirm.
+    const editBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === "修改")!;
+    act(() => editBtn.click());
+    const toggle = host.querySelector<HTMLButtonElement>('[data-agent-controls] button[role="switch"]')!;
+    act(() => toggle.click());
+    expect(host.querySelector("[data-agent-readonly]")).toBeNull();
+
+    calls.list = [];
+    calls.suggestion = async () => ({ ...item, suggestion: undefined });
+    const confirmBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === "开始")!;
+    await act(async () => confirmBtn.click());
+    expect(calls.list).toEqual([expect.objectContaining({
+      method: "POST",
+      json: expect.objectContaining({ version: 5, action: "confirm", readonly: false }),
+    })]);
+  });
+
+  it("shows continue-agent badge and lets the user confirm directly or switch to starting a new readonly Agent", async () => {
+    const suggestion = {
+      version: 8, kind: "agent" as const, text: "Add summary column to the table",
+      machine_id: "box", session_id: "ag-existing-1", target_title: "Weekly report",
+    };
+    const item = { ...plain(reply), now: "confirm_agent", suggestion };
+    replaceItem(item);
+    await act(async () => root.render(<EventBody item={item} onSource={() => {}} />));
+
+    expect(host.querySelector("[data-suggestion]")?.textContent).toContain("Weekly report");
+    expect(host.querySelector('[data-agent-mode="continue"]')?.textContent).toContain("继续原 Agent");
+    expect(host.querySelector("[data-agent-readonly]")).toBeNull();
+    expect(buttons()).toContain("继续");
+
+    // Open Edit -> toggle "改为新开 Agent" -> readonly switch appears -> confirm sends start_new=true & readonly=true.
+    const editBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === "修改")!;
+    act(() => editBtn.click());
+    const switches1 = host.querySelectorAll<HTMLButtonElement>('[data-agent-controls] button[role="switch"]');
+    expect(switches1).toHaveLength(1);
+    act(() => switches1[0].click());
+    expect(host.querySelector('[data-agent-mode="new"]')).not.toBeNull();
+    expect(buttons()).toContain("开始");
+    const switches2 = host.querySelectorAll<HTMLButtonElement>('[data-agent-controls] button[role="switch"]');
+    expect(switches2).toHaveLength(2);
+    act(() => switches2[1].click());
+    expect(host.querySelector("[data-agent-readonly]")).not.toBeNull();
+
+    calls.list = [];
+    calls.suggestion = async () => ({ ...item, suggestion: undefined });
+    const confirmBtn = [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === "开始")!;
+    await act(async () => confirmBtn.click());
+    expect(calls.list).toEqual([expect.objectContaining({
+      method: "POST",
+      json: expect.objectContaining({ version: 8, action: "confirm", start_new: true, readonly: true }),
+    })]);
+    expect(toast).toHaveBeenCalledWith("Agent 已启动", "ok");
   });
 });

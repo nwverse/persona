@@ -4,10 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
+	"github.com/nwverse/persona/server/internal/node/mcpcatalog"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 )
 
 // The assistant on a Codex launcher runs `codex app-server` (Codex's JSON-RPC server for IDEs, newline-delimited JSON
@@ -33,6 +36,7 @@ const codexStartTimeout = 90 * time.Second
 type codexConn struct {
 	n            *Node
 	p            *assistantProc
+	visitorID    string // prebound tool identity until this process exits
 	key          string // what the persona MCP server reports as its session until the thread exists (resolveAssistantKey)
 	memDir       string // the assistant's memory, shared with Claude (codexMemoryPrompt)
 	resumeSource codexSource
@@ -45,19 +49,27 @@ type codexConn struct {
 	nameGates func(id string)
 
 	mu                  sync.Mutex
+	policy              nodekit.CodexPolicy
+	permissions         codex.ThreadPermissions
+	configuredEffort    string
 	pending             map[int64]chan codexReply
 	asks                map[string]context.CancelFunc // server request id → the phone question waiting for it
 	turnID              string                        // the turn running, "" when idle
 	endedTurnID         string                        // the turn that already completed; its late started is not a new turn
-	files               map[string][]string           // fileChange item id → paths, for the approval card
-	refuseAsks          bool                          // role-change detach: deny late server asks instead of registering them
+	checklist           codexChecklist
+	boundaryHookHash    string
+	boundaryApprovals   map[string]codexBoundaryApproval
+	files               map[string][]string // fileChange item id → paths, for the approval card
+	refuseAsks          bool                // role-change detach: deny late server asks instead of registering them
 	closed              bool
 	threadID            string
+	title               *nodekit.CodexThreadTitle // only on a native Codex thread/start
 	speedModel          string
 	serviceTier         string
 	serviceTierRevision uint64
 	models              map[string]codexModelEfforts
 	loop                codexCompactionLoop // the running turn's compactions that made no room (#10278)
+	startup             mcpcatalog.CodexStartup
 }
 
 type codexReply struct {
@@ -65,12 +77,7 @@ type codexReply struct {
 	Err    *codexError
 }
 
-type codexError struct {
-	Code    int    `json:"code"`
-	Message string `json:"message"`
-}
-
-func (e *codexError) Error() string { return fmt.Sprintf("codex: %s (%d)", e.Message, e.Code) }
+type codexError = nodekit.CodexError
 
 // codexMessage is any line from the app-server: a response (id + result / error), a notification (method + params)
 // or a request to us (id + method + params).
@@ -165,8 +172,13 @@ func (n *Node) resolveAssistantKey(id string) string {
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if p := n.akeys[id]; p != nil && p.id != "" {
-		return p.id
+	if p := n.processes.Provisional(id); p != nil {
+		if p.cx != nil && p.cx.visitorID != "" {
+			return p.cx.visitorID
+		}
+		if p.id != "" {
+			return p.id
+		}
 	}
 	return id
 }

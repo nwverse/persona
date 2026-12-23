@@ -21,14 +21,26 @@ struct ToVerifyCardView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.openLink) private var openLink
     @State private var criteriaExpanded = false
-    @State private var openedLink: LinkTarget?
-    @State private var openedFile: FileRef?
+    @State private var openedDetails: OpenedDetails?
     @State private var openedImage: OpenedImage?
     @FocusState private var reasonFocused: Bool
 
     private struct OpenedImage: Identifiable {
+        let items: [ViewerImage]
         let index: Int
-        var id: Int { index }
+        let id = UUID()
+    }
+
+    private enum OpenedDetails: Identifiable {
+        case link(LinkTarget)
+        case file(FileRef)
+
+        var id: String {
+            switch self {
+            case .link(let target): "link:" + target.id
+            case .file(let ref): "file:" + ref.id
+            }
+        }
     }
 
     private var roundKey: String {
@@ -48,6 +60,16 @@ struct ToVerifyCardView: View {
     private var isPassBusy: Bool { passOutcome == .busy }
     private var isReturnBusy: Bool { returns.isBusy(roundKey) }
     private var isAnyBusy: Bool { isPassBusy || isReturnBusy }
+    private var isAwaitingRecheck: Bool {
+        actions.isAwaitingRecheck(accepting: todo.id, askedAt: ask?.askedAt, group: group,
+                                  supervisionUpdatedAt: todo.supervision?.updatedAt)
+    }
+    private var isRecheckWaiting: Bool {
+        todo.supervision?.acceptanceRecheck != nil || isAwaitingRecheck
+    }
+    private var passInlineError: String? {
+        actions.inlineError(accepting: todo.id, askedAt: ask?.askedAt, group: group)
+    }
 
     private var isPassSettled: Bool {
         switch passOutcome {
@@ -61,6 +83,21 @@ struct ToVerifyCardView: View {
     }
 
     var body: some View {
+        cardContent
+            .background {
+                Color.clear.sheet(item: $openedDetails) { detail in
+                    switch detail {
+                    case .link(let target): LinkSheet(target: target, key: model.assistantMain ?? model.assistantCurrent)
+                    case .file(let ref): FileViewer(ref: ref)
+                    }
+                }
+            }
+            .fullScreenCover(item: $openedImage) { chosen in
+                ImageViewer(items: chosen.items, index: chosen.index)
+            }
+    }
+
+    @ViewBuilder private var cardContent: some View {
         let card = ToVerifyPresentation.project(
             todo: todo,
             ask: ask,
@@ -98,6 +135,14 @@ struct ToVerifyCardView: View {
                 if card.forBriefing {
                     BriefHeldMark(id: todo.id)
                 }
+                if isRecheckWaiting {
+                    AcceptanceRecheckBanner(recheck: card.acceptanceRecheck, todoID: todo.id)
+                }
+                if let errorMessage = passInlineError, !isRecheckWaiting {
+                    InlineAcceptanceErrorBanner(message: errorMessage, todoID: todo.id) {
+                        actions.clearInlineError(accepting: todo.id, askedAt: ask?.askedAt, group: group)
+                    }
+                }
                 footer(card)
                 if let route = card.returnRoute, returns.isOpen(roundKey), !isPassSettled, !isReturnSettled {
                     returnComposer(route: route)
@@ -109,15 +154,6 @@ struct ToVerifyCardView: View {
             .padding(.vertical, Theme.Space.xs)
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("to-verify.card.\(todo.id)")
-            .sheet(item: $openedLink) { target in
-                LinkSheet(target: target, key: model.assistantMain ?? model.assistantCurrent)
-            }
-            .sheet(item: $openedFile) { ref in
-                FileViewer(ref: ref)
-            }
-            .fullScreenCover(item: $openedImage) { chosen in
-                ImageViewer(items: Self.viewerItems(for: card.deliverables.images), index: chosen.index)
-            }
         }
     }
 
@@ -130,8 +166,8 @@ struct ToVerifyCardView: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: Theme.Space.s) {
                         ForEach(Array(deliverables.images.enumerated()), id: \.element.id) { index, image in
-                            ToVerifyImageThumb(image: image) {
-                                openedImage = OpenedImage(index: index)
+                            ToVerifyImageThumb(image: image, group: group) {
+                                openedImage = OpenedImage(items: Self.viewerItems(for: deliverables.images, group: group), index: index)
                             }
                         }
                     }
@@ -145,7 +181,7 @@ struct ToVerifyCardView: View {
                         Button {
                             Haptics.tap()
                             if let openLink { openLink(item.url) }
-                            else { openedLink = LinkTarget(url: item.url) }
+                            else { openedDetails = .link(LinkTarget(url: item.url)) }
                         } label: {
                             HStack(spacing: Theme.Space.xs) {
                                 ThemedIcon(Self.linkIcon(item.kind))
@@ -172,7 +208,7 @@ struct ToVerifyCardView: View {
                     ForEach(deliverables.files) { file in
                         Button {
                             Haptics.tap()
-                            openedFile = file.ref
+                            openedDetails = .file(file.ref)
                         } label: {
                             HStack(spacing: Theme.Space.xs) {
                                 ThemedIcon(Theme.Icon.file)
@@ -299,6 +335,7 @@ struct ToVerifyCardView: View {
     }
 
     private func returnToggleButton(route: ToVerifyPresentation.ReturnRoute) -> some View {
+        _ = route
         let composerOpen = returns.isOpen(roundKey)
         return Button {
             Haptics.tap()
@@ -307,10 +344,7 @@ struct ToVerifyCardView: View {
                     reasonFocused = false
                     returns.cancel(roundKey)
                 } else {
-                    let firstCriterion: String?
-                    if case .criteria(let options) = route { firstCriterion = options.first?.criterion }
-                    else { firstCriterion = nil }
-                    returns.open(roundKey, defaultCriterion: firstCriterion)
+                    returns.open(roundKey)
                     reasonFocused = true
                 }
             }
@@ -329,9 +363,9 @@ struct ToVerifyCardView: View {
             Haptics.tap()
             Task {
                 if let row = briefRow, row.askedAt?.isEmpty == false {
-                    await actions.accept(row, group: group)
+                    await actions.accept(row, group: group, inlineError: true, supervisionUpdatedAt: todo.supervision?.updatedAt)
                 } else {
-                    await actions.passDirectly(todoID: todo.id, group: group)
+                    await actions.passDirectly(todoID: todo.id, group: group, inlineError: true, supervisionUpdatedAt: todo.supervision?.updatedAt)
                 }
             }
         } label: {
@@ -344,7 +378,7 @@ struct ToVerifyCardView: View {
         }
         .font(Theme.Font.captionStrong)
         .themedButton(prominent: true)
-        .disabled(isAnyBusy)
+        .disabled(isAnyBusy || isRecheckWaiting)
         .accessibilityLabel(String(localized: "Pass: \(todo.title) [To Verify]"))
         .accessibilityIdentifier("brief.accept.\(todo.id)")
     }
@@ -354,35 +388,6 @@ struct ToVerifyCardView: View {
     @ViewBuilder
     private func returnComposer(route: ToVerifyPresentation.ReturnRoute) -> some View {
         VStack(alignment: .leading, spacing: Theme.Space.xs) {
-            if case .criteria(let options) = route, options.count > 1,
-               let selected = returns.selectedCriterion(roundKey, options: options) {
-                Menu {
-                    ForEach(options) { option in
-                        Button {
-                            returns.selectCriterion(option.criterion, for: roundKey)
-                        } label: {
-                            Text(option.criterion)
-                        }
-                    }
-                } label: {
-                    HStack(spacing: Theme.Space.xs) {
-                        Text(selected.criterion)
-                            .font(Theme.Font.caption)
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-                        Spacer(minLength: Theme.Space.xs)
-                        ThemedIcon(Theme.Icon.choices)
-                            .font(Theme.Font.label)
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(.horizontal, Theme.Space.s)
-                    .padding(.vertical, Theme.Space.xs)
-                    .background(Theme.Fill.well, in: .rect(cornerRadius: Theme.Radius.control, style: .continuous))
-                }
-                .disabled(isReturnBusy)
-                .accessibilityIdentifier("to-verify.return.criterion.\(todo.id)")
-            }
-
             TextField(
                 String(localized: "Optional feedback for rework… [To Verify]"),
                 text: Binding(
@@ -437,12 +442,6 @@ struct ToVerifyCardView: View {
                     .font(Theme.Font.caption)
                     .foregroundStyle(.secondary)
                     .accessibilityIdentifier("to-verify.return.sending.\(todo.id)")
-            } else if case .stale(let message)? = returnOutcome {
-                Text(message)
-                    .font(Theme.Font.caption)
-                    .foregroundStyle(Theme.cautionText)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityIdentifier("to-verify.return.error.\(todo.id)")
             } else if case .failed(let message)? = returnOutcome {
                 Text(message)
                     .font(Theme.Font.caption)
@@ -465,7 +464,7 @@ struct ToVerifyCardView: View {
                     : String(localized: "Return recorded; Agent delivery failed. Open the main conversation to continue. [To Verify]")
             case .alreadyHandled:
                 return String(localized: "Already handled")
-            case .busy, .stale, .failed:
+            case .busy, .failed:
                 break
             }
         }
@@ -519,7 +518,7 @@ struct ToVerifyCardView: View {
         }
     }
 
-    private static func viewerItems(for images: [ToVerifyPresentation.DeliverableImage]) -> [ViewerImage] {
+    static func viewerItems(for images: [ToVerifyPresentation.DeliverableImage], group: String = "") -> [ViewerImage] {
         images.map { image in
             switch image.source {
             case .machineFile(let ref):
@@ -527,18 +526,162 @@ struct ToVerifyCardView: View {
             case .remoteURL(let url):
                 let path = ReplyPictureSource.path(url.absoluteString, size: ReplyPictureSource.viewerSize)
                 return ViewerImage(url: path, title: image.label, detail: image.caption ?? ReplyPictureSource.host(url.absoluteString))
+            case .hubPath(let path):
+                return ViewerImage(url: path, group: group, title: image.label, detail: image.caption)
             }
         }
     }
 }
 
+/// Reusable visual evidence strip shared by ordinary decision cards (`DecisionRow`, `BriefAcceptRow`, #38512).
+/// Reuses `ToVerifyImageThumb`, `ToVerifyCardView.viewerItems`, `ImageViewer`, and `TodoCardLinks`.
+struct DecisionVisualEvidenceView: View {
+    var todo: TodoItem
+    var ask: TodoAsk?
+    var group: String
+
+    @State private var openedImage: OpenedVisualImage?
+
+    private struct OpenedVisualImage: Identifiable {
+        let id = UUID()
+        let items: [ViewerImage]
+        let index: Int
+    }
+
+    var body: some View {
+        if let summary = ToVerifyPresentation.visualEvidence(todo: todo, ask: ask) {
+            VStack(alignment: .leading, spacing: Theme.Space.xs) {
+                if !summary.screenshots.isEmpty {
+                    screenshotsStrip(summary)
+                }
+                if !summary.metrics.isEmpty {
+                    metricsSection(summary.metrics)
+                }
+                if !summary.links.isEmpty {
+                    TodoCardLinks(links: summary.links, legacy: nil)
+                }
+            }
+            .accessibilityIdentifier("decision.visual-evidence.\(todo.id)")
+            .fullScreenCover(item: $openedImage) { chosen in
+                ImageViewer(items: chosen.items, index: chosen.index)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func screenshotsStrip(_ summary: ToVerifyPresentation.VisualEvidenceSummary) -> some View {
+        let readyImages = summary.readyImages
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(alignment: .top, spacing: Theme.Space.s) {
+                ForEach(summary.screenshots) { shot in
+                    if !shot.unavailable, let image = shot.image {
+                        ToVerifyImageThumb(image: image, group: group) {
+                            let idx = readyImages.firstIndex(where: { $0.id == image.id }) ?? 0
+                            openedImage = OpenedVisualImage(
+                                items: ToVerifyCardView.viewerItems(for: readyImages, group: group),
+                                index: idx
+                            )
+                        }
+                    } else {
+                        DecisionUnavailableImageThumb(label: shot.label, rejectedReason: shot.rejectedReason)
+                    }
+                }
+            }
+        }
+        .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
+        .accessibilityIdentifier("decision.visual-evidence.images.\(todo.id)")
+    }
+
+    private func metricsSection(_ metrics: [ToVerifyPresentation.VisualMetricItem]) -> some View {
+        let shape = RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous)
+        return VStack(alignment: .leading, spacing: Theme.Space.xxs) {
+            Text(String(localized: "Metrics [Decision Visual Evidence]"))
+                .font(Theme.Font.labelStrong)
+                .foregroundStyle(.secondary)
+            ForEach(metrics) { row in
+                HStack(spacing: Theme.Space.xs) {
+                    if !row.metric.isEmpty {
+                        Text(row.metric)
+                            .font(Theme.Font.captionMedium)
+                            .foregroundStyle(.primary)
+                            .lineLimit(1)
+                    }
+                    Spacer(minLength: Theme.Space.xs)
+                    if !row.comparison.isEmpty {
+                        Text(row.comparison)
+                            .font(Theme.Font.label)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    if let delta = row.delta {
+                        Text(delta)
+                            .font(Theme.Font.labelStrong)
+                            .foregroundStyle(Self.metricColor(row.tone))
+                            .lineLimit(1)
+                    }
+                }
+            }
+        }
+        .padding(.horizontal, Theme.Space.s)
+        .padding(.vertical, Theme.Space.xs)
+        .background(Theme.Fill.well, in: shape)
+        .overlay(shape.stroke(Theme.cardStroke, lineWidth: Theme.Size.hairline))
+        .accessibilityIdentifier("decision.visual-evidence.metrics.\(todo.id)")
+    }
+
+    private static func metricColor(_ tone: ToVerifyPresentation.DeliverableLink.Tone) -> Color {
+        switch tone {
+        case .positive: Theme.positive
+        case .caution: Theme.cautionText
+        case .danger: Theme.danger
+        case .neutral: .secondary
+        }
+    }
+}
+
+/// Placeholder tile shown when a decision screenshot is unavailable or rejected by the hub (#38512).
+private struct DecisionUnavailableImageThumb: View {
+    var label: String
+    var rejectedReason: String?
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous)
+        let statusText: String = if let rejectedReason {
+            String(localized: "Unavailable (\(rejectedReason)) [Decision Visual Evidence]")
+        } else {
+            String(localized: "Image unavailable [Decision Visual Evidence]")
+        }
+        VStack(alignment: .leading, spacing: Theme.Space.xxs) {
+            Theme.Fill.well
+                .overlay {
+                    ThemedIcon(Theme.Icon.error)
+                        .font(Theme.Font.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .scaledFrame(width: Theme.Size.box64, height: Theme.Size.box64)
+                .clipShape(shape)
+                .overlay(shape.stroke(Theme.cardStroke, lineWidth: Theme.Size.hairline))
+            Text(statusText)
+                .font(Theme.Font.label)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .scaledFrame(width: Theme.Size.box64, alignment: .leading)
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(label), \(statusText)")
+    }
+}
+
 /// Compact deliverable screenshot thumbnail decoded off the main thread (docs/apple/performance.md P8); tap opens `ImageViewer`.
-private struct ToVerifyImageThumb: View {
+struct ToVerifyImageThumb: View {
     var image: ToVerifyPresentation.DeliverableImage
+    var group: String = ""
     var open: () -> Void
     @Environment(\.displayScale) private var scale
     @State private var loaded: UIImage?
+    @State private var loadedIdentity: String?
     @State private var failed = false
+    @State private var failedIdentity: String?
 
     private var pixelSide: CGFloat {
         max(Theme.Size.box64 * scale, Theme.Size.box64)
@@ -546,14 +689,16 @@ private struct ToVerifyImageThumb: View {
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: Theme.Radius.control, style: .continuous)
-        let shown = loaded ?? cachedImage
+        let currentIdentity = loadIdentity
+        let shown = (loadedIdentity == currentIdentity ? loaded : nil) ?? cachedImage
+        let showFailed = failed && failedIdentity == currentIdentity
         Button(action: open) {
             VStack(alignment: .leading, spacing: Theme.Space.xxs) {
                 Theme.Fill.well
                     .overlay {
                         if let shown {
                             Image(uiImage: shown).resizable().scaledToFill()
-                        } else if failed {
+                        } else if showFailed {
                             ThemedIcon(Theme.Icon.photo)
                                 .font(Theme.Font.caption)
                                 .foregroundStyle(.secondary)
@@ -575,29 +720,61 @@ private struct ToVerifyImageThumb: View {
         .buttonStyle(.plain)
         .accessibilityLabel(image.label)
         .accessibilityHint(String(localized: "Image, tap to enlarge"))
-        .task(id: image.id) {
+        .task(id: loadIdentity) {
+            let taskIdentity = loadIdentity
+            loaded = nil
+            loadedIdentity = nil
+            failed = false
+            failedIdentity = nil
             if cachedImage != nil { return }
             switch image.source {
             case .machineFile(let ref):
                 if let img = try? await ChatImageLoader.image(ref, side: pixelSide) {
                     guard !Task.isCancelled else { return }
                     loaded = img
+                    loadedIdentity = taskIdentity
                 } else {
                     guard !Task.isCancelled else { return }
                     failed = true
+                    failedIdentity = taskIdentity
                 }
             case .remoteURL(let url):
                 let path = ReplyPictureSource.path(url.absoluteString, size: Int(pixelSide))
                 if let img = await LarkMedia.shared.image(path, size: Int(pixelSide), maxPixel: pixelSide) {
                     guard !Task.isCancelled else { return }
                     loaded = img
+                    loadedIdentity = taskIdentity
                 } else {
                     guard !Task.isCancelled else { return }
                     failed = true
+                    failedIdentity = taskIdentity
+                }
+            case .hubPath(let path):
+                let origin: APIClient?
+                if group.isEmpty {
+                    origin = nil
+                } else {
+                    guard let resolved = AppModel.shared.api(group) else {
+                        failed = true
+                        failedIdentity = taskIdentity
+                        return
+                    }
+                    origin = resolved
+                }
+                if let img = await LarkMedia.shared.image(path, size: nil, maxPixel: pixelSide, using: origin) {
+                    guard !Task.isCancelled else { return }
+                    loaded = img
+                    loadedIdentity = taskIdentity
+                } else {
+                    guard !Task.isCancelled else { return }
+                    failed = true
+                    failedIdentity = taskIdentity
                 }
             }
         }
     }
+
+    private var loadIdentity: String { "\(group)\0\(image.id)" }
 
     private var cachedImage: UIImage? {
         switch image.source {
@@ -605,7 +782,16 @@ private struct ToVerifyImageThumb: View {
             return ChatImageLoader.cached(ref, side: pixelSide)
         case .remoteURL(let url):
             let path = ReplyPictureSource.path(url.absoluteString, size: Int(pixelSide))
-            return LarkMedia.shared.cached(path, size: Int(pixelSide))
+            return LarkMedia.shared.cached(path, size: Int(pixelSide), maxPixel: pixelSide)
+        case .hubPath(let path):
+            let origin: APIClient?
+            if group.isEmpty {
+                origin = nil
+            } else {
+                guard let resolved = AppModel.shared.api(group) else { return nil }
+                origin = resolved
+            }
+            return LarkMedia.shared.cached(path, size: nil, maxPixel: pixelSide, using: origin)
         }
     }
 }

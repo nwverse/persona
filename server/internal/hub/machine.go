@@ -15,6 +15,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/hub/machinecards"
+	"github.com/nwverse/persona/server/internal/hub/sessioncache"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -68,6 +70,10 @@ type Machine struct {
 	listedOnce           bool // a list of its sessions came since the hub started (hadList)
 	// lists decodes the manager's lists (fleet.sessions), only the sessions whose bytes changed (fleet_link.go).
 	lists proto.SessionListDecoder
+	// fleetList is the patch base, before local changes such as the deleted-conversation overlay. Its lock orders
+	// acceptance of whole lists and patches across bus connections.
+	fleetListMu sync.Mutex
+	fleetList   fleetListBase
 	// archived are the archived rows the manager archivedBy tells apart from its list (fleet.archived, #6836), in the
 	// order told, and archivedAt each one's index by id. The apps never get them (Hub.shown leaves archived rows out);
 	// everything else that read the manager's list when they were in it reads them too (session, sessionList,
@@ -81,10 +87,9 @@ type Machine struct {
 	// list gets a new map.
 	raws   map[string]string
 	rawsOf keptList
-	// rows are the sessions' rows as last pushed, by id (encodeKept), under rowsMu; never changed in place.
-	rowsMu    sync.Mutex
-	rows      map[string]keptRow
-	rowLen    atomic.Int64                   // the average length of the rows encodeKept gave last (rowsSize)
+	// kept rows are the sessions' rows as last pushed, by id (encodeKept), in the sessioncache KeptBook; never
+	// changed in place.
+	kept      sessioncache.KeptBook
 	watchers  map[string]int                 // session id -> subscribed clients
 	liveTools map[string]proto.LiveToolState // pending invocations for watched sessions, guarded by mu
 	// What the node was told about each session's watch (syncWatch): watchMu orders the session.watch /
@@ -178,7 +183,7 @@ func (m *Machine) hadList() bool {
 func (m *Machine) ownerOrCarrier() string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return cmp.Or(m.owner, devicesOwner)
+	return cmp.Or(m.owner, m.hub.devicesOwner())
 }
 
 func newMachine(h *Hub, cfg MachineConfig) *Machine {
@@ -242,9 +247,17 @@ func (m *Machine) snapshot() proto.Machine {
 			choice = *m.engineHosts
 		}
 		s.EngineHosts, s.EngineDefault = choice.Hosts, choice.Default
-		s.NodeMismatch = m.online && nodeMismatch(m.hub.version, m.info.Version)
+		s.NodeMismatch = m.online && machinecards.NodeMismatch(m.hub.version, m.info.Version)
 		can, why := m.canDeployLocked()
 		s.CanDeploy, s.DeployReason = &can, why
+	}
+	if s.SessionClear == proto.SessionClearUnreported {
+		// An older manager still reports the handshake and its reconnect window.
+		s.SessionClear = proto.SessionClearSupportOf(m.online && (m.snap == nil || s.Online) && m.warmUntil.IsZero() && s.NodeIncompatible == "" &&
+			m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.SessionClear))
+	}
+	if !m.online {
+		s.SessionClear = proto.SessionClearSupportUnsupported
 	}
 	s.Online, s.Error = m.online || warm, m.err
 	s.SessionImagePreview = m.info.Protocol > 0 && slices.Contains(m.info.Capabilities, nodeproto.SessionImagePreview)
@@ -263,7 +276,7 @@ func (m *Machine) snapshot() proto.Machine {
 	return s
 }
 
-// desktopOf is machine m's Linux desktop (VNC, #18142) as the manager reports it, nil when it reports none.
+// desktopOf is machine m's Linux or Windows desktop (VNC) as the manager reports it, nil when it reports none.
 func (h *Hub) desktopOf(m *Machine) *proto.Desktop {
 	d := h.extReport().Machines[m.cfg.ID].Desktop
 	if d == nil {
@@ -331,6 +344,9 @@ func (m *Machine) call(ctx context.Context, method string, params any, out any) 
 		proto.KeyOfStart(params) != "" {
 		return &rpc.Error{Code: proto.CodeNodeOutdated, Message: i18n.T(m.hub.contextLang(ctx), "assistant-tasks.start_replay_requires_update")}
 	}
+	if (info.Protocol == 0 || !slices.Contains(info.Capabilities, nodeproto.VisitorIsolation)) && proto.ParamsHasVisitor(params) || !slices.Contains(info.Capabilities, nodeproto.VisitorCodex) && proto.VisitorCodexRequest(params) {
+		return &rpc.Error{Code: proto.CodeNodeOutdated, Message: "This computer's Persona needs an update to run visitor sessions."}
+	}
 	select {
 	case <-p.Done(): // closed, a new connection on its way: nothing was sent
 		return fmt.Errorf("%s: %w", m.name(), errOffline)
@@ -347,7 +363,7 @@ func (m *Machine) reachable() bool {
 	m.mu.Lock()
 	p := m.peer
 	managed, connected := m.managed, m.connected
-	owner := cmp.Or(m.owner, devicesOwner)
+	owner := cmp.Or(m.owner, m.hub.devicesOwner())
 	m.mu.Unlock()
 	if managed {
 		return connected && m.hub.devicesUpFor(owner) // its own manager's state (devices_reports.go)
@@ -832,6 +848,7 @@ func (m *Machine) onEvent(event string, params json.RawMessage) {
 			SessionID string       `json:"session_id"`
 			Items     []proto.Item `json:"items"`
 			MoreAfter bool         `json:"more_after"`
+			BatchMore bool         `json:"batch_more"`
 			itemSpan
 		}
 		// A batch without items still matters when it has a span: it moves the apps' "complete up to" forward.
@@ -854,9 +871,14 @@ func (m *Machine) onEvent(event string, params json.RawMessage) {
 			m.lastHistory[p.SessionID] = p.History
 		}
 		m.mu.Unlock()
+		row, listed := m.session(p.SessionID)
+		m.hub.sessionCache.ApplyPushFrame(sessioncache.NewKey(m.cfg.ID, p.SessionID),
+			sessioncache.NewSession(listed, listed && row.Assistant && row.PaneID == "",
+				m.conversationDeleted(p.SessionID) || listed && row.IsDeleted(), row.Rev),
+			sessioncache.NewSpan(p.History, p.FromSeq, p.ToSeq, p.ClearFloorSeq), p.MoreAfter, p.BatchMore, p.CommittedToSeq, p.Items)
 		p.Items = m.hub.withInjected(p.Items)
-		m.hub.ttft.annotate(m.cfg.ID, p.SessionID, p.Items, true)
-		m.hub.itemsToSubscribers(m.cfg.ID, p.SessionID, p.Items, p.itemSpan, p.MoreAfter)
+		m.hub.ttft.Annotate(m.cfg.ID, p.SessionID, p.Items, true)
+		m.hub.itemsToSubscribers(m.cfg.ID, p.SessionID, p.Items, p.itemSpan, p.MoreAfter, p.BatchMore)
 	case "session.screen":
 		var p struct {
 			SessionID string `json:"session_id"`
@@ -915,9 +937,7 @@ func (m *Machine) onEvent(event string, params json.RawMessage) {
 			Text      string `json:"text"`
 		}
 		if json.Unmarshal(params, &p) == nil {
-			if p.Text != "" {
-				m.hub.ttft.firstToken(m.cfg.ID, p.SessionID, time.Now())
-			}
+			m.hub.ttft.Delta(m.cfg.ID, p.SessionID, p.Text, time.Now())
 			m.hub.rememberLiveText(m.cfg.ID, p.SessionID, p.Text)
 			m.hub.toSubscribers(m.cfg.ID, p.SessionID, deltaPush{Type: "delta", MachineID: m.cfg.ID, SessionID: p.SessionID, Text: p.Text})
 		}
@@ -936,6 +956,7 @@ func (m *Machine) onEvent(event string, params json.RawMessage) {
 			p["machine_id"] = m.cfg.ID
 			m.hub.broadcast(p)
 			if sid, _ := p["session_id"].(string); p["event"] == "Stop" {
+				m.hub.ttft.Completed(m.cfg.ID, sid)
 				m.hub.agentTurnEnded(m.cfg.ID, sid) // the extensions' agent.changed (agent_changed.go)
 			}
 		}
@@ -952,15 +973,6 @@ func (m *Machine) onRequest(_ context.Context, method string, params json.RawMes
 		return m.checkAssistantView(params)
 	}
 	return nil, fmt.Errorf("unknown method %s", method)
-}
-
-// nodeMismatch: the node's personad is another build than the hub's. Builds are named <commit>[-dirty]-<time>
-// (deploy.sh); dev builds ("dev", empty) are never flagged. The local node is the hub binary itself.
-func nodeMismatch(hub, node string) bool {
-	if hub == "" || node == "" || hub == "dev" || node == "dev" {
-		return false
-	}
-	return hub != node
 }
 
 func (m *Machine) isOnline() bool {

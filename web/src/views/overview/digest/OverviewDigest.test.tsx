@@ -9,9 +9,18 @@ import { OverviewDigest } from "./OverviewDigest";
 import type { OverviewDigest as DigestData } from "./digest-types";
 
 const fetchMock = vi.hoisted(() => vi.fn());
+const hubListeners = vi.hoisted(() => new Map<string, Set<() => void>>());
 
 vi.mock("./digest-client", () => ({
   fetchOverviewDigest: (...args: unknown[]) => fetchMock(...args),
+}));
+
+vi.mock("../../../lib/store", () => ({
+  onHubEvent: (type: string, listener: () => void) => {
+    if (!hubListeners.has(type)) hubListeners.set(type, new Set());
+    hubListeners.get(type)!.add(listener);
+    return () => hubListeners.get(type)?.delete(listener);
+  },
 }));
 
 vi.mock("./DigestCharts", () => ({
@@ -73,6 +82,32 @@ afterEach(() => {
 });
 
 describe("OverviewDigest", () => {
+  it("shows each row's current status and owner direction chat apart from its reasons, and marks a possibly stale one", async () => {
+    fetchMock.mockResolvedValue({
+      ...fixture,
+      top_n: [
+        { id: "todo_live", kind: "todo", title: "Ship the release notes", score: 70, board_bucket: "in_progress", direction_id: "conv_a", direction_label: "Release chat", reasons: [{ code: "overdue" }], deep_link: { todo_id: "todo_live" } },
+        { id: "todo_old", kind: "ask", title: "Old approval", score: 200, recheck: true, board_bucket: "needs_you", reasons: [{ code: "lifecycle_expired" }], deep_link: { todo_id: "todo_old" } },
+      ],
+    } satisfies DigestData);
+    act(() => root.render(<OverviewDigest />));
+    await flush();
+
+    const live = host.querySelector('[data-digest-item="todo_live"]')!;
+    expect(live.querySelector("[data-digest-status]")?.textContent).toBe("当前：进行中");
+    expect(live.querySelector("[data-digest-owner]")?.textContent).toBe("归属：Release chat");
+    expect(live.querySelector("[data-digest-recheck]")).toBeNull();
+    expect(live.textContent).toContain("逾期");
+
+    const old = host.querySelector('[data-digest-item="todo_old"]')!;
+    expect(old.getAttribute("data-digest-recheck-row")).toBe("true");
+    expect(old.querySelector("[data-digest-recheck]")?.textContent).toContain("可能已过时");
+    expect(old.querySelector("[data-digest-owner]")).toBeNull();
+    // the server's order is kept: the stale card stays reachable after the current one
+    const order = [...host.querySelectorAll("[data-digest-item]")].map((el) => el.getAttribute("data-digest-item"));
+    expect(order).toEqual(["todo_live", "todo_old"]);
+  });
+
   it("renders the ranked item, localized reasons and cluster cards, and switches axis", async () => {
     act(() => root.render(<OverviewDigest />));
     await flush();
@@ -99,6 +134,103 @@ describe("OverviewDigest", () => {
       await new Promise((resolve) => setTimeout(resolve, 0));
     });
     expect(fetchMock).toHaveBeenLastCalledWith("direction", 10);
+  });
+
+  it("refetches after todo hub events settle and unsubscribes on unmount", async () => {
+    act(() => root.render(<OverviewDigest />));
+    await flush();
+    const before = fetchMock.mock.calls.length;
+    const listeners = hubListeners.get("todos");
+    expect(listeners?.size).toBe(1);
+    await act(async () => {
+      listeners?.forEach((listener) => listener());
+      await new Promise((resolve) => setTimeout(resolve, 300));
+    });
+    expect(fetchMock.mock.calls.length).toBe(before + 1);
+    act(() => root.unmount());
+    expect(hubListeners.get("todos")?.size).toBe(0);
+  });
+
+  it("keeps the last good digest when a background refresh fails and clears the stale mark on the next success", async () => {
+    act(() => root.render(<OverviewDigest />));
+    await flush();
+    expect(host.textContent).toContain("Approve the digest rollout");
+    fetchMock.mockRejectedValue(new Error("network"));
+    await act(async () => {
+      hubListeners.get("todos")?.forEach((listener) => listener());
+      await new Promise((resolve) => setTimeout(resolve, 300));
+    });
+    // Content stays; only a non-blocking stale line appears.
+    expect(host.textContent).toContain("Approve the digest rollout");
+    expect(host.querySelector("[data-overview-digest-stale]")).not.toBeNull();
+    expect(host.querySelector('[aria-busy="true"]')).toBeNull();
+    fetchMock.mockResolvedValue(fixture);
+    await act(async () => {
+      hubListeners.get("todos")?.forEach((listener) => listener());
+      await new Promise((resolve) => setTimeout(resolve, 300));
+    });
+    expect(host.querySelector("[data-overview-digest-stale]")).toBeNull();
+    expect(host.textContent).toContain("Approve the digest rollout");
+  });
+
+  it("still fails loudly when switching to an axis that has never loaded", async () => {
+    act(() => root.render(<OverviewDigest />));
+    await flush();
+    fetchMock.mockRejectedValue(new Error("network"));
+    const directionButton = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes("方向"));
+    await act(async () => {
+      directionButton!.click();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    expect(host.textContent).toContain("总览摘要加载失败");
+    expect(host.textContent).not.toContain("Approve the digest rollout");
+  });
+
+  it("caps a continuous event stream with a max wait instead of starving the refresh", async () => {
+    vi.useFakeTimers();
+    try {
+      act(() => root.render(<OverviewDigest />));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      const before = fetchMock.mock.calls.length;
+      // An event every 100 ms for 2.5 s never leaves a 250 ms quiet gap.
+      for (let i = 0; i < 25; i++) {
+        await act(async () => {
+          hubListeners.get("todos")?.forEach((listener) => listener());
+          await vi.advanceTimersByTimeAsync(100);
+        });
+      }
+      expect(fetchMock.mock.calls.length).toBeGreaterThanOrEqual(before + 1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not poll or refetch while the tab is hidden and catches up once when shown", async () => {
+    vi.useFakeTimers();
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    try {
+      act(() => root.render(<OverviewDigest />));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      const before = fetchMock.mock.calls.length;
+      await act(async () => {
+        hubListeners.get("todos")?.forEach((listener) => listener());
+        await vi.advanceTimersByTimeAsync(3 * 60_000);
+      });
+      expect(fetchMock.mock.calls.length).toBe(before);
+      visibility.mockReturnValue("visible");
+      await act(async () => {
+        document.dispatchEvent(new Event("visibilitychange"));
+        await vi.advanceTimersByTimeAsync(300);
+      });
+      expect(fetchMock.mock.calls.length).toBe(before + 1);
+    } finally {
+      visibility.mockRestore();
+      vi.useRealTimers();
+    }
   });
 
   it("hides zero-open project history until explicitly requested", async () => {
@@ -170,7 +302,7 @@ describe("OverviewDigest", () => {
     fetchMock.mockResolvedValue({ top_n: [], clusters: [] } satisfies DigestData);
     act(() => root.render(<OverviewDigest />));
     await flush();
-    expect(host.textContent).toContain("当前没有需要你处理的硬信号");
+    expect(host.textContent).toContain("暂无紧急事项，当前无待定决策、逾期或停滞任务。");
     expect(host.querySelector('[data-testid="digest-charts"]')).toBeNull();
   });
 

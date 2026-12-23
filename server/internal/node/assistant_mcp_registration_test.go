@@ -1,3 +1,5 @@
+//go:build !node_shard || node_assistant
+
 package node
 
 import (
@@ -6,16 +8,20 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/testkit"
 
 	"github.com/nwverse/persona/server/internal/compat"
 )
 
 // Exercise the actual launch boundary, including guest restrictions. The fake runtimes never call a model or read a real home.
 func TestAssistantMCPRegistrationAtStart(t *testing.T) {
+	testkit.Slow(t, "starts real assistant processes for each case (about 11 s)")
 	t.Setenv("PERSONA_SKILLS_DIR", t.TempDir())
 	t.Setenv("PERSONA_PLUGIN_SKILLS_DIR", t.TempDir())
 	for _, runtime := range []string{"cli", "guest", "windows-cli", "windows-guest"} {
@@ -124,8 +130,9 @@ func TestAssistantMCPRegistrationAtStart(t *testing.T) {
 	}
 }
 
-func TestCodexAssistantMCPRegistrationAtStart(t *testing.T) {
-	n, _ := testNode(t)
+func TestAssistantCodexThreadConfig(t *testing.T) {
+	n := codexTestNode(t)
+	n.bin = "/example/path with spaces/personad"
 	for _, tc := range []struct {
 		name    string
 		persona bool
@@ -133,30 +140,46 @@ func TestCodexAssistantMCPRegistrationAtStart(t *testing.T) {
 		{name: "unknown-or-old-hub"},
 		{name: "negotiated", persona: true},
 	} {
-		for _, start := range []string{"new", "resume"} {
-			t.Run(tc.name+"/"+start, func(t *testing.T) {
+		for _, method := range []string{"thread/start", "thread/resume"} {
+			t.Run(tc.name+"/"+method, func(t *testing.T) {
 				n.hubPersonaContracts.Store(tc.persona)
-				args, started := n.codexAssistantArgs("proc-test", n.dir, "")
-				// A hub switch after this start's one decision must not split the args from the spare's recorded policy.
+				proc, conn, fake := newFakeCodex(t, n, t.TempDir())
+				proc.personaMCPOnly = n.hubSupportsPersonaContracts()
 				n.hubPersonaContracts.Store(!tc.persona)
-				joined := strings.Join(args, " ")
-				persona := strings.Contains(joined, "mcp_servers.persona.command")
-				legacy := strings.Contains(joined, "mcp_servers."+compat.MCPServer+".command")
-				if started != tc.persona || !persona || legacy != !tc.persona {
-					t.Fatalf("started=%v persona=%v legacy=%v, negotiated=%v: %s", started, persona, legacy, tc.persona, joined)
+				fake.results[method] = map[string]any{"thread": map[string]any{"id": testThread}}
+				var opts codexThreadOptions
+				if tc.persona {
+					opts = codexThreadOptions{compactLimit: 400000, compactPrompt: "Retain \"details\".\nNext steps."}
+				}
+				if err := conn.start(t.Context(), testThread, proc.cwd, method == "thread/resume", opts); err != nil {
+					t.Fatal(err)
+				}
+				var got struct{ Config map[string]any }
+				if err := json.Unmarshal(fake.sent(method)[0].Params, &got); err != nil {
+					t.Fatal(err)
+				}
+				want := map[string]any{"shell_environment_policy.inherit": "all", "shell_environment_policy.ignore_default_excludes": true}
+				servers := []string{"persona"}
+				if !tc.persona {
+					servers = append(servers, compat.MCPServer)
+				} else {
+					want["model_auto_compact_token_limit"] = float64(opts.compactLimit)
+					want["compact_prompt"] = opts.compactPrompt
+				}
+				for _, server := range servers {
+					prefix := "mcp_servers." + server + "."
+					want[prefix+"command"] = n.bin
+					want[prefix+"args"] = []any{"mcp"}
+					want[prefix+"env"] = map[string]any{"PERSONA_ASSISTANT": "1", "PERSONA_HOME": n.dir, "PERSONA_SESSION_ID": conn.key}
+					want[prefix+"tool_timeout_sec"] = float64(86400)
+					want[prefix+"startup_timeout_sec"] = float64(60)
+				}
+				if !reflect.DeepEqual(got.Config, want) {
+					t.Fatalf("%s config = %#v, want %#v", method, got.Config, want)
 				}
 			})
 		}
 	}
-}
-
-func mcpFlag(t *testing.T, flags []string, key string) string {
-	t.Helper()
-	i := slices.Index(flags, key)
-	if i < 0 || i+1 >= len(flags) {
-		t.Fatalf("missing %s in %v", key, flags)
-	}
-	return flags[i+1]
 }
 
 // The shared Agent mcp.json follows the same hub-capability snapshot as the Agent --allowedTools list and the

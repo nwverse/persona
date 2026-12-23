@@ -2,6 +2,7 @@
 // Exercise the real store and sidebar: a telemetry push must skip tree construction, while the fields the sidebar
 // draws and each memoized component's own subscriptions still reach the screen.
 import { openAgentMore } from "../test/agent-menu";
+import { writeSidebarDerivedNav } from "../lib/labs";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -55,7 +56,7 @@ import { buildTodoTree } from "../lib/todo-tree";
 import { buildTodoAgentGroups, type Todo } from "../lib/todos";
 import type { Machine, Session } from "../lib/types";
 import type { UsageAccount } from "../lib/usage-windows";
-import { Sidebar } from "./Sidebar";
+import { Sidebar } from "./shell/navigation/Sidebar";
 import { SidebarRowHoverHost } from "./SidebarRowHover";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -125,6 +126,7 @@ beforeEach(() => {
   vi.useFakeTimers();
   vi.setSystemTime(new Date(at));
   localStorage.clear();
+  writeSidebarDerivedNav(false);
   reset();
   usage = [account(85)];
   vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");

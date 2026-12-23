@@ -6,11 +6,13 @@ import { currentLanguage, t } from "../../i18n";
 import { setToken } from "../../lib/api";
 import { anchorOf, jumpToComment } from "../../lib/comment-marks";
 import { textQuote } from "../../lib/comments";
-import { addQuote, getQuotes, removeQuote, setQuotes, storedQuotes } from "../../lib/drafts";
+import { addQuote, getQuotes, removeQuote, setNote, setQuotes, storedQuotes } from "../../lib/drafts";
+import { SELECTION_AUTOFOCUS_KEY } from "../../lib/labs";
+import * as viewport from "../../lib/viewport";
 import { LinkManager } from "../../lib/manager-choice";
 import { revealMarkdownRange } from "../session/files/markdown-anchor";
 import { ChatActionsContext, type ChatActions } from "./chat-actions";
-import { preloadCommentBar } from "./CommentBarOverlay";
+import * as overlay from "./CommentBarOverlay";
 import { CommentMarks } from "./CommentMarks";
 import { landCommentPassage } from "./land-message";
 
@@ -70,6 +72,8 @@ function ChatPane({
   jump,
   visitMessage,
   lightMessage,
+  actions,
+  quoted,
 }: {
   draftKey: string;
   itemId: string;
@@ -79,6 +83,8 @@ function ChatPane({
   jump?: (words: Range, topOffset: number) => void;
   visitMessage?: ComponentProps<typeof CommentMarks>["visitMessage"];
   lightMessage?: (message: HTMLElement) => void;
+  actions?: Partial<ChatActions>;
+  quoted?: boolean;
 }) {
   const scroller = useRef<HTMLDivElement | null>(null);
   const visit: NonNullable<typeof visitMessage> = (anchor, flash) => {
@@ -90,11 +96,11 @@ function ChatPane({
     }, lightMessage ?? (() => {}), flash);
   };
   return (
-    <ChatActionsContext.Provider value={makeActions(draftKey)}>
+    <ChatActionsContext.Provider value={{ ...makeActions(draftKey), ...actions }}>
       <div ref={scroller} style={{ position: "relative" }}>
         <div>
           {hidden ? <div data-segment-placeholder /> : <div data-items={itemId} data-reply-translation={version === "original" ? undefined : version}>
-            <p>{text}</p>
+            {quoted ? <blockquote><p>{text}</p></blockquote> : <p>{text}</p>}
           </div>}
         </div>
         <CommentMarks scroller={scroller} jump={jump} visitMessage={visitMessage ?? visit} />
@@ -211,18 +217,36 @@ describe("selected transcript text actions", () => {
   const translateButton = () => button(t("chat-comments.translate_selection"));
 
   beforeEach(async () => {
-    await preloadCommentBar();
+    await overlay.preloadCommentBar();
     setToken("mock-selection-credential");
   });
 
   afterEach(() => {
+    setQuotes(draftKey, []);
+    localStorage.removeItem(SELECTION_AUTOFOCUS_KEY);
     setToken("");
     document.getSelection()?.removeAllRanges();
     vi.unstubAllGlobals();
   });
 
-  async function select(text: string, from = 0, to = text.length) {
-    const { host } = mountPane(<LinkManager.Provider value="review-manager"><ChatPane draftKey={draftKey} itemId="reply#0" text={text} /></LinkManager.Provider>);
+  it.each([false, true])("starts loading on primary pointerdown inside the pane (saveData=%s)", (saveData) => {
+    const { host } = mountPane(<ChatPane draftKey={draftKey} itemId="reply" text="Select me" />);
+    vi.stubGlobal("navigator", { connection: { saveData } });
+    const preload = vi.spyOn(overlay, "preloadCommentBar");
+    try {
+      const down = (target: Element, button: number) => target.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, button }));
+      down(document.body, 0);
+      down(host.querySelector("p")!, 2);
+      expect(preload).not.toHaveBeenCalled();
+      down(host.querySelector("p")!, 0);
+      expect(preload).toHaveBeenCalledTimes(saveData ? 0 : 1);
+    } finally {
+      preload.mockRestore();
+    }
+  });
+
+  async function select(text: string, from = 0, to = text.length, actions?: Partial<ChatActions>, quoted = false) {
+    const { host } = mountPane(<LinkManager.Provider value="review-manager"><ChatPane draftKey={draftKey} itemId="reply#0" text={text} actions={actions} quoted={quoted} /></LinkManager.Provider>);
     const scroller = host.firstElementChild!;
     scroller.getBoundingClientRect = () => new DOMRect(0, 0, 600, 500);
     const node = scroller.querySelector("p")!.firstChild!;
@@ -239,6 +263,237 @@ describe("selected transcript text actions", () => {
     return host;
   }
 
+  it("reads no selection on a scroll or a resize while no bar, pin or menu is open (#37406)", async () => {
+    const { host } = mountPane(<ChatPane draftKey={draftKey} itemId="reply" text="Some words to scroll past" />);
+    const scroller = host.firstElementChild!;
+    const read = vi.spyOn(document, "getSelection");
+    try {
+      await act(async () => {
+        scroller.dispatchEvent(new Event("scroll"));
+        window.dispatchEvent(new Event("resize"));
+        await new Promise(requestAnimationFrame);
+      });
+      expect(read).not.toHaveBeenCalled();
+      // a change of selection is still read
+      await act(async () => {
+        document.dispatchEvent(new Event("selectionchange"));
+        await new Promise(requestAnimationFrame);
+      });
+      expect(read).toHaveBeenCalled();
+    } finally {
+      read.mockRestore();
+    }
+  });
+
+  it.each([
+    { gesture: "default", focus: false },
+    { gesture: "mouse", focus: true },
+    { gesture: "touch", focus: false },
+    { gesture: "coarse", focus: false },
+    { gesture: "right click", focus: false },
+    { gesture: "cancel", focus: false },
+    { gesture: "keyboard", focus: false },
+  ])("only focuses on opted-in mouse release ($gesture)", async ({ gesture, focus }) => {
+    if (gesture !== "default") localStorage.setItem(SELECTION_AUTOFOCUS_KEY, "1");
+    const fine = vi.spyOn(viewport, "hasFinePointer").mockReturnValue(gesture !== "coarse");
+    try {
+      const { host } = mountPane(<ChatPane draftKey={draftKey} itemId="reply" text="Selected words" />);
+      host.firstElementChild!.getBoundingClientRect = () => new DOMRect(0, 0, 600, 500);
+      const p = host.querySelector("p")!;
+      const pointer = (type: string) => p.dispatchEvent(new PointerEvent(type, {
+        bubbles: true, pointerId: 1, pointerType: gesture === "touch" ? "touch" : "mouse", button: gesture === "right click" ? 2 : 0,
+      }));
+      await act(async () => {
+        if (gesture !== "keyboard") pointer("pointerdown");
+        document.getSelection()!.selectAllChildren(p);
+        document.dispatchEvent(new Event("selectionchange"));
+        await new Promise(requestAnimationFrame);
+      });
+      if (gesture === "mouse") expect(document.querySelector("[data-comment-bar]")).toBeNull();
+      await act(async () => {
+        if (gesture !== "keyboard") pointer(gesture === "cancel" ? "pointercancel" : "pointerup");
+        document.dispatchEvent(new Event("selectionchange"));
+        await new Promise(requestAnimationFrame);
+      });
+      const field = document.querySelector("[data-comment-bar] textarea");
+      expect(field).not.toBeNull();
+      expect(document.activeElement === field).toBe(focus);
+      if (focus) {
+        act(() => { field!.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })); });
+        expect(document.querySelector("[data-comment-bar]")).toBeNull();
+        expect(getQuotes(draftKey).list).toEqual([]);
+      }
+    } finally {
+      fine.mockRestore();
+    }
+  });
+
+  it.each([
+    { mode: "native", action: "save" },
+    { mode: "native", action: "cancel" },
+    { mode: "fallback", action: "save" },
+    { mode: "fallback", action: "cancel" },
+  ])("highlights a blockquote while writing a comment ($mode, $action)", async ({ mode, action }) => {
+    if (mode === "fallback") vi.stubGlobal("Highlight", undefined);
+    const host = await select("Read this exact passage.", 5, 15, undefined, true);
+    // The bar is open while the browser selection still lies on the words: the draft has its own highlight, not the flash.
+    if (mode === "native") {
+      expect(document.getSelection()!.toString()).toBe("this exact");
+      expect(highlightTexts("persona-comment-draft")).toEqual(["this exact"]);
+      expect(highlightsMap.has("persona-comment-flash")).toBe(false);
+    }
+    const field = document.querySelector<HTMLTextAreaElement>("[data-comment-bar] textarea")!;
+    act(() => field.focus());
+    await act(async () => {
+      document.getSelection()!.removeAllRanges();
+      document.dispatchEvent(new Event("selectionchange"));
+      const setValue = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
+      setValue.call(field, "Remember this");
+      field.dispatchEvent(new Event("input", { bubbles: true }));
+      await new Promise(requestAnimationFrame);
+    });
+
+    const draftRect = () => host.querySelector("[data-comment-draft] [data-comment-rect]");
+    expect(document.activeElement).toBe(field);
+    expect(document.getSelection()!.isCollapsed).toBe(true);
+    expect(host.querySelector("[data-comment-pin]")).toBeNull();
+    if (mode === "native") {
+      expect(highlightTexts("persona-comment-draft")).toEqual(["this exact"]);
+      expect(highlightsMap.has("persona-comment-flash")).toBe(false);
+    } else expect(draftRect()?.getAttribute("style")).toContain("border-bottom");
+
+    await act(async () => {
+      if (action === "save") button(t("chat-comments.save"))!.click();
+      else field.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    });
+    expect(document.querySelector("[data-comment-bar]")).toBeNull();
+    expect(highlightTexts("persona-comment-draft")).toEqual([]);
+    expect(highlightTexts("persona-comment-flash")).toEqual([]);
+    expect(draftRect()).toBeNull();
+    if (action === "save") {
+      expect(getQuotes(draftKey).list[0]).toMatchObject({ text: "this exact", comment: { body: "Remember this" } });
+      expect(host.querySelector('[data-comment-pin="1"]')).not.toBeNull();
+      if (mode === "native") expect(highlightTexts("persona-comment")).toEqual(["this exact"]);
+      else expect(host.querySelector("[data-comment-mark] [data-comment-rect]")).not.toBeNull();
+    } else {
+      expect(getQuotes(draftKey).list).toEqual([]);
+      expect(host.querySelector("[data-comment-marks]")).toBeNull();
+    }
+  });
+
+  it.each([1280, 390])("opens a side question from the main selection row at %ipx", async (width) => {
+    vi.stubGlobal("innerWidth", width);
+    const sideQuestion = vi.fn();
+    await select("Read this exact passage.", 5, 15, { source: { mid: "box", sid: "chat" }, sideQuestion });
+    const bar = document.querySelector("[data-comment-bar]")!;
+    expect(bar.getAttribute("data-dock-mode")).toBe(width === 390 ? "mobile" : null);
+    expect([...bar.querySelectorAll("button")].map((action) => action.getAttribute("aria-label") ?? action.textContent)).not.toContain(t("chat-messageactions.quote"));
+    expect(bar.children).toHaveLength(1);
+    const side = button(t("side-question.action"));
+    const row = side?.closest("[data-selection-toolbar-actions]");
+    expect(row).toBeTruthy();
+    expect(button(t("chat-comments.copy_selection"))?.closest("[data-selection-toolbar-actions]")).toBe(row);
+    await act(async () => side!.click());
+    expect(sideQuestion).toHaveBeenCalledWith(expect.objectContaining({ text: "this exact", source: { label: `Chat ${draftKey}`, url: "/s/box/chat?at=reply%230" } }));
+    expect(getQuotes(draftKey).list).toEqual([]);
+    expect(document.querySelector("[data-comment-bar]")).toBeNull();
+  });
+
+  it("saves an empty note as a numbered quote that jumps back to the selected words", async () => {
+    const host = await select("Read this exact passage.", 5, 15);
+    await act(async () => button(t("chat-comments.save"))!.click());
+    const [quote] = getQuotes(draftKey).list;
+    expect(quote).toMatchObject({ text: "this exact", comment: { body: "", anchor: { item: "reply#0" } } });
+    expect(host.querySelector('[data-comment-pin="1"]')).not.toBeNull();
+    act(() => { expect(jumpToComment(quote!.id!)).toBe(true); });
+    expect(highlightTexts("persona-comment-flash")).toEqual(["this exact"]);
+  });
+
+  it("clears a selection lying on the words a jump flashes and keeps one elsewhere", async () => {
+    const host = await select("Read this exact passage.", 5, 15);
+    await act(async () => button(t("chat-comments.save"))!.click());
+    const [quote] = getQuotes(draftKey).list;
+    const node = host.querySelector("p")!.firstChild!;
+    const pick = (from: number, to: number) => {
+      const range = document.createRange();
+      range.setStart(node, from);
+      range.setEnd(node, to);
+      document.getSelection()!.removeAllRanges();
+      document.getSelection()!.addRange(range);
+    };
+    pick(16, 23);
+    act(() => { expect(jumpToComment(quote!.id!)).toBe(true); });
+    expect(document.getSelection()!.toString()).toBe("passage");
+    pick(10, 23);
+    act(() => { expect(jumpToComment(quote!.id!)).toBe(true); });
+    expect(document.getSelection()!.isCollapsed).toBe(true);
+    expect(highlightTexts("persona-comment-flash")).toEqual(["this exact"]);
+  });
+
+  it("handles desktop quote keys while leaving ordinary browser keys untouched", async () => {
+    await select("Quote just these words.", 6, 16);
+    const browserKey = new KeyboardEvent("keydown", { key: "l", ctrlKey: true, bubbles: true, cancelable: true });
+    await act(async () => window.dispatchEvent(browserKey));
+    expect(browserKey.defaultPrevented).toBe(false);
+    expect(getQuotes(draftKey).list).toEqual([]);
+    Object.defineProperty(window, "personaDesktop", { configurable: true, value: {} });
+    try {
+      // Re-render the selection owner so its desktop-only listener is installed.
+      await select("Quote just these words.", 6, 16);
+      const key = new KeyboardEvent("keydown", { key: "l", ctrlKey: true, bubbles: true, cancelable: true });
+      await act(async () => window.dispatchEvent(key));
+      expect(key.defaultPrevented).toBe(true);
+      expect(getQuotes(draftKey).list[0]?.text).toBe("just these");
+    } finally { Reflect.deleteProperty(window, "personaDesktop"); }
+  });
+
+  it("keeps browser selection keys available without running the app grouping shortcut", async () => {
+    const appShortcut = vi.fn((event: KeyboardEvent) => { if (event.ctrlKey && event.key === "e") event.preventDefault(); });
+    window.addEventListener("keydown", appShortcut);
+    try {
+      const sideQuestion = vi.fn();
+      await select("Ask about these words.", 10, 21, { sideQuestion });
+      const key = new KeyboardEvent("keydown", { key: "e", ctrlKey: true, bubbles: true, cancelable: true });
+      await act(async () => document.body.dispatchEvent(key));
+      expect(key.defaultPrevented).toBe(false);
+      expect(appShortcut).not.toHaveBeenCalled();
+      expect(sideQuestion).not.toHaveBeenCalled();
+    } finally { window.removeEventListener("keydown", appShortcut); }
+  });
+
+  it.each(["l", "e"])("uses Command+%s for a Mac desktop selection", async (letter) => {
+    const previous = Object.getOwnPropertyDescriptor(navigator, "platform");
+    Object.defineProperty(navigator, "platform", { configurable: true, value: "MacIntel" });
+    Object.defineProperty(window, "personaDesktop", { configurable: true, value: {} });
+    try {
+      const sideQuestion = vi.fn();
+      await select("Ask about these words.", 10, 21, { sideQuestion });
+      const key = new KeyboardEvent("keydown", { key: letter, metaKey: true, bubbles: true, cancelable: true });
+      await act(async () => document.body.dispatchEvent(key));
+      expect(key.defaultPrevented).toBe(true);
+      if (letter === "e") expect(sideQuestion).toHaveBeenCalledWith(expect.objectContaining({ text: "these words" }));
+      else expect(getQuotes(draftKey).list[0]?.text).toBe("these words");
+    } finally {
+      Reflect.deleteProperty(window, "personaDesktop");
+      if (previous) Object.defineProperty(navigator, "platform", previous); else Reflect.deleteProperty(navigator, "platform");
+    }
+  });
+
+  it("gives a desktop selection priority over the app's existing Ctrl+E handler", async () => {
+    const appShortcut = vi.fn((event: KeyboardEvent) => { if (event.ctrlKey && event.key === "e") event.preventDefault(); });
+    window.addEventListener("keydown", appShortcut);
+    Object.defineProperty(window, "personaDesktop", { configurable: true, value: {} });
+    try {
+      const sideQuestion = vi.fn();
+      await select("Ask about these words.", 10, 21, { sideQuestion });
+      const key = new KeyboardEvent("keydown", { key: "e", ctrlKey: true, bubbles: true, cancelable: true });
+      await act(async () => document.body.dispatchEvent(key));
+      expect(key.defaultPrevented).toBe(true);
+      expect(sideQuestion).toHaveBeenCalledWith(expect.objectContaining({ text: "these words" }));
+      expect(appShortcut).not.toHaveBeenCalled();
+    } finally { window.removeEventListener("keydown", appShortcut); Reflect.deleteProperty(window, "personaDesktop"); }
+  });
+
   it("sends only the picked words to the chat manager in the UI language and keeps the transcript intact", async () => {
     const fetcher = vi.fn(async (path: string, _init?: RequestInit) => new Response(JSON.stringify(
       path.endsWith("/purposes/translate") ? { purpose: { effective: { provider: "sample" } } } : { text: "Localized excerpt" },
@@ -248,6 +503,7 @@ describe("selected transcript text actions", () => {
     const host = await select(original, 5, 24);
     expect(button(t("chat-comments.copy_selection"))).not.toBeNull();
     await vi.waitFor(() => expect(translateButton()).not.toBeNull());
+    await act(async () => { await vi.dynamicImportSettled(); });
     expect(fetcher.mock.calls.some(([path]) => path.endsWith("/translate/message"))).toBe(false);
     await act(async () => translateButton()!.click());
     await vi.waitFor(() => expect(document.querySelector("[data-comment-translation]")?.textContent).toContain("Localized excerpt"));
@@ -268,6 +524,30 @@ describe("selected transcript text actions", () => {
     expect(fetcher).toHaveBeenCalledTimes(1);
     expect(button(t("chat-comments.copy_selection"))).not.toBeNull();
     expect(translateButton()).toBeNull();
+  });
+
+  it("captures a normalized SelectionSnapshot and invokes chat.shareSelection from the floating selection bar (#26108)", async () => {
+    const shareSelection = vi.fn();
+    const sentence = "Always use exponential backoff for retries.";
+    await select(sentence, 11, 30, { shareSelection, speaker: "Persona" });
+    const shareBtn = button(t("chat-comments.share_image"));
+    expect(shareBtn).not.toBeNull();
+
+    await act(async () => {
+      shareBtn!.click();
+      await vi.dynamicImportSettled();
+    });
+
+    await vi.waitFor(() => expect(shareSelection).toHaveBeenCalledTimes(1));
+    expect(document.querySelector("[data-comment-bar]")).toBeNull();
+    const call = shareSelection.mock.calls[0]![0];
+    expect(call.role).toBe("assistant");
+    expect(call.itemId).toBe("reply#0");
+    expect(call.speaker).toBe("Persona");
+    expect(call.snapshot.plainText).toBe("exponential backoff");
+    expect(call.snapshot.hasPartialEdges).toBe(true);
+    expect(call.snapshot.html).toContain("share-ellipsis");
+    expect(call.snapshot.expandedHtml).toContain(sentence);
   });
 
   it.each([[32_000, true], [32_001, false]])("honors the rune limit for %i non-BMP characters", async (size, allowed) => {
@@ -426,6 +706,20 @@ describe("CommentMarks multi-instance CSS.highlights coordination", () => {
     expect(highlightTexts("persona-comment-flash")).toEqual([quote]);
   });
 
+  it("does not measure its marks again while a note is written, a key at a time (#36790)", () => {
+    const key = "test-note-typing";
+    const id = seedComment(key, "m1", "Persisted draft highlight.", "Persisted");
+    const entry = mountPane(<ChatPane draftKey={key} itemId="m1" text="Persisted draft highlight." />);
+    expect(highlightTexts("persona-comment")).toEqual(["Persisted"]);
+    const measured = vi.spyOn(Range.prototype, "getClientRects");
+    for (const body of ["a", "ab", "abc"]) act(() => setNote(key, id, body));
+    expect(storedQuotes(key)[0].comment?.body).toBe("abc");
+    expect(measured).not.toHaveBeenCalled();
+    expect(highlightTexts("persona-comment")).toEqual(["Persisted"]);
+    measured.mockRestore();
+    unmountPane(entry);
+  });
+
   it("requests an unmounted reply by id before looking up and flashing its passage", () => {
     const key = "test-deferred-comment";
     const text = "Bring back the earlier words.";
@@ -541,7 +835,7 @@ describe("CommentMarks multi-instance CSS.highlights coordination", () => {
     const entry = mountPane(<ChatPane draftKey={key} itemId="m1" text="Fallback overlay words." />);
     const mark = entry.host.querySelector('[data-comment-mark="1"]');
     expect(mark).not.toBeNull();
-    expect(mark!.querySelectorAll("span.bg-accent\\/20").length).toBeGreaterThan(0);
+    expect(mark!.querySelector("[data-comment-rect]")).not.toBeNull();
   });
 
   it("survives React StrictMode double-mount and cleans up on unmount", () => {
@@ -561,7 +855,7 @@ describe("CommentMarks multi-instance CSS.highlights coordination", () => {
   });
 
   it("tracks scroller bounds only while a comment bar is open and pane-docks an off-screen pin edit", async () => {
-    await preloadCommentBar();
+    await overlay.preloadCommentBar();
     Object.defineProperty(window, "innerWidth", { value: 1280, configurable: true });
     Object.defineProperty(window, "innerHeight", { value: 800, configurable: true });
     window.matchMedia = vi.fn().mockImplementation((query: string) => ({
@@ -610,7 +904,7 @@ describe("CommentMarks multi-instance CSS.highlights coordination", () => {
     }
   });
   it("hands the focus to the composer, caret at the end, once a comment is saved with a pointer", async () => {
-    await preloadCommentBar();
+    await overlay.preloadCommentBar();
     window.matchMedia = vi.fn().mockImplementation((query: string) => ({
       matches: query === "(any-pointer: fine)",
       media: query,
@@ -648,5 +942,90 @@ describe("CommentMarks multi-instance CSS.highlights coordination", () => {
       window.requestAnimationFrame = origRaf;
       dock.remove();
     }
+  });
+
+  it("keeps secondary pane Back-to-quote local without hijacking a mounted primary transcript", async () => {
+    await overlay.preloadCommentBar();
+    Object.defineProperty(window, "innerWidth", { value: 1280, configurable: true });
+    Object.defineProperty(window, "innerHeight", { value: 800, configurable: true });
+    window.matchMedia = vi.fn().mockImplementation((query: string) => ({
+      matches: query === "(any-pointer: fine)",
+      media: query,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      addListener: () => {},
+      removeListener: () => {},
+      dispatchEvent: () => false,
+    }));
+    const origRaf = window.requestAnimationFrame;
+    window.requestAnimationFrame = (cb: FrameRequestCallback) => {
+      cb(0);
+      return 1;
+    };
+
+    try {
+      const key = "test-secondary-pane-jump";
+      const primaryVisit = vi.fn();
+      mountPane(<ChatPane draftKey={key} itemId="m1" text="Shared passage across panes." visitMessage={primaryVisit} />);
+
+      function SecondaryPane() {
+        const scroller = useRef<HTMLDivElement | null>(null);
+        return (
+          <ChatActionsContext.Provider value={makeActions(key)}>
+            <div ref={scroller} style={{ position: "relative" }}>
+              <div>
+                <div data-items="m1"><p>Shared passage across panes.</p></div>
+              </div>
+              <CommentMarks scroller={scroller} />
+            </div>
+          </ChatActionsContext.Provider>
+        );
+      }
+
+      const secondary = mountPane(<SecondaryPane />);
+      const scroller = secondary.host.firstElementChild as HTMLDivElement;
+      scroller.getBoundingClientRect = () => new DOMRect(720, 48, 520, 612);
+      seedComment(key, "m1", "Shared passage across panes.", "across panes");
+
+      const pin = secondary.host.querySelector<HTMLButtonElement>('[data-comment-pin="1"]')!;
+      const scrollIntoView = vi.fn();
+      pin.scrollIntoView = scrollIntoView;
+      let pinTop = 180;
+      pin.getBoundingClientRect = () => new DOMRect(860, pinTop, 16, 16);
+
+      act(() => pin.click());
+      act(() => {
+        pinTop = -40;
+        scroller.dispatchEvent(new Event("scroll"));
+      });
+      const jumpBtn = document.querySelector<HTMLButtonElement>("[data-comment-bar] [data-comment-jump]")!;
+      expect(jumpBtn).not.toBeNull();
+      act(() => jumpBtn.click());
+      expect(primaryVisit).not.toHaveBeenCalled();
+      expect(scrollIntoView).toHaveBeenCalledTimes(1);
+    } finally {
+      window.requestAnimationFrame = origRaf;
+    }
+  });
+
+  it("closes an active pin editor and ignores pin clicks when canCompose is false", async () => {
+    await overlay.preloadCommentBar();
+    const key = "test-readonly-pin-guard";
+    const entry = mountPane(<ChatPane draftKey={key} itemId="m1" text="Read-only guard words." />);
+    seedComment(key, "m1", "Read-only guard words.", "guard words");
+
+    const pin = entry.host.querySelector<HTMLButtonElement>('[data-comment-pin="1"]')!;
+    act(() => pin.click());
+    expect(document.querySelector("[data-comment-bar]")).not.toBeNull();
+
+    act(() => {
+      entry.root.render(<ChatPane draftKey={key} itemId="m1" text="Read-only guard words." actions={{ canCompose: false }} />);
+    });
+    expect(document.querySelector("[data-comment-bar]")).toBeNull();
+
+    act(() => {
+      entry.host.querySelector<HTMLButtonElement>('[data-comment-pin="1"]')!.click();
+    });
+    expect(document.querySelector("[data-comment-bar]")).toBeNull();
   });
 });

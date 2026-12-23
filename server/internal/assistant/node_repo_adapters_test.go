@@ -14,7 +14,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/repositorywire"
 )
 
@@ -100,9 +99,7 @@ func TestNodeRepositoryAdapterInventory(t *testing.T) {
 	if calls := d.takeCalls(); len(calls) != 1 || calls[0].machine != "computer-a" || calls[0].method != repositorywire.MethodRepoAdapterInventory {
 		t.Fatalf("reconnect calls: %+v", calls)
 	}
-	entry := s.nodeRepoInventory.byMachine["computer-a"]
-	entry.expires = time.Now().Add(-time.Second)
-	s.nodeRepoInventory.byMachine["computer-a"] = entry
+	s.nodeRepoInventory.ExpireInventory("computer-a")
 	if _, ok := listNodeAdapter(t, s); !ok || len(d.takeCalls()) != 1 {
 		t.Fatal("expired inventory was not refreshed")
 	}
@@ -133,8 +130,8 @@ func TestNodeRepositoryAdapterRoutingAndAnswerBoundary(t *testing.T) {
 			t.Fatalf("routed to %v, want %v", machines, want)
 		}
 	}
-	parse(t.Context(), "computer-a")
-	parse(withToolCaller(t.Context(), "computer-b", "example-session"), "computer-b")
+	parse(context.WithValue(t.Context(), taskRepoMachineKey{}, "computer-b"), "computer-b")
+	parse(context.WithValue(withToolCaller(t.Context(), "computer-b", "example-session"), taskRepoMachineKey{}, "computer-a"), "computer-b")
 	a.reply = func(repositorywire.AdapterCallRequest) (repositorywire.AdapterCallResponse, error) {
 		return repositorywire.AdapterCallResponse{}, apierr.ErrOffline
 	}
@@ -242,11 +239,7 @@ func TestNodeRepositoryAdapterErrorsDoNotVerify(t *testing.T) {
 }
 
 func TestTodoRepositoryNodeAdapterResolvesPastedLink(t *testing.T) {
-	database, err := db.Open(t.Context(), newMigratedDatabase(t, db.ManagerSet), db.ManagerSet)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer database.Close()
+	database := managerDB(t)
 	s, _ := repositoryService(t, database)
 	node := exampleAdapterNode(adapterHost)
 	d := &repositoryAdapterDevices{nodes: map[string]repositoryAdapterNode{"computer-a": node}}

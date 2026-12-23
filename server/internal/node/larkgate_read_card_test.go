@@ -1,3 +1,5 @@
+//go:build !node_shard || node_larkgate
+
 package node
 
 import (
@@ -10,17 +12,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-func readCardBypassNode(t *testing.T, cfg proto.AssistantLark) (*Node, *fakeHub) {
-	t.Helper()
-	n := codexTestNode(t)
-	fh := withFakeHub(t, n)
-	n.larkCfg, n.larkCfgAt = cfg, time.Now().Add(time.Hour)
-	n.procs[testThread] = &assistantProc{id: testThread, agent: "claude", exited: make(chan struct{})}
-	n.persistModes(testThread, proto.ModeBypass, "")
-	fh.answer = func(proto.Interaction) proto.Resolution { return proto.Resolution{Allow: boolp(false)} }
-	return n, fh
-}
 
 func readScriptCommand(t *testing.T) string {
 	t.Helper()
@@ -45,6 +36,7 @@ func TestLarkWholeCommandCardDistinguishesKnownWritesFromUnknownCalls(t *testing
 			cfg.CLI = &proto.LarkCLI{Bin: "/nonexistent/lark-cli"}
 			n, fh := readCardBypassNode(t, cfg)
 			n.larkRisks = map[string]string{"\x00im +chat-messages-list": "read"}
+			n.persistModes(testThread, proto.ModeDefault, "") // the card is the point: Full access lets it through (#25228)
 			_, _, _ = n.larkCheck(context.Background(), testThread, t.TempDir(), tc.command,
 				proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
 			cards := fh.interactions()
@@ -61,6 +53,7 @@ func TestLarkWholeCommandCardDoesNotInferScriptRiskFromOneRead(t *testing.T) {
 	cfg.CLI = &proto.LarkCLI{Bin: "/nonexistent/lark-cli"}
 	n, fh := readCardBypassNode(t, cfg)
 	n.larkRisks = map[string]string{"\x00im +chat-messages-list": "read"}
+	n.persistModes(testThread, proto.ModeDefault, "") // the card is the point: Full access lets it through (#25228)
 	_, _, _ = n.larkCheck(context.Background(), testThread, t.TempDir(), readScriptCommand(t),
 		proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
 	cards := fh.interactions()

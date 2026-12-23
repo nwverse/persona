@@ -96,9 +96,10 @@ type SessionHierarchy struct {
 	// Aliases are the other session ids its machine knows this row's conversation by, none of which it lists beside it
 	// (one conversation, one row): the Claude session holding the conversation of a runtime's session listed under an
 	// id of its own, and the sessions that one was forked from, newest first (docs/integrations/paseo.md "Session
-	// IDs", #8131); the transcripts a Claude desktop app session went on from, newest first, on the row of the one it
-	// runs now (#14394). The manager shows no archive record under one of them: the conversation was listed under it
-	// once, and its archived row repeated the row listed now. Set by the node.
+	// IDs", #8131), then the Claude sessions the runtime says that conversation ran in before (a T3 Code thread whose
+	// provider thread was replaced, #26214); the transcripts a Claude desktop app session went on from, newest first, on
+	// the row of the one it runs now (#14394). The manager shows no archive record under one of them: the conversation
+	// was listed under it once, and its archived row repeated the row listed now. Set by the node.
 	Aliases []string `json:"aliases,omitempty"`
 	// BackgroundEnded retains recent shell / Monitor outcomes separately from Session.Background, so older clients keep
 	// counting only running work. Oldest first, at most eight; the node lists entries from the last day. Sparse storage
@@ -112,6 +113,15 @@ type SessionHierarchy struct {
 	// OutputTokens is cumulative generated output, not the latest context size or transcript revision.
 	// Stored here so ordinary Session rows stay inside their 1,536-byte allocation size class.
 	OutputTokens int32 `json:"output_tokens,omitempty"`
+	// QueuedUnconfirmed lists zero-based positions in Queued that may already have been delivered.
+	// These inputs are available for review and withdrawal, never for automatic replay.
+	QueuedUnconfirmed []int `json:"queued_unconfirmed,omitempty"`
+	// WithdrawnQueuedIDs lists recent client_msg_ids of messages that entered a session's native queue and were later
+	// removed without entering the transcript (for example deleted from Codex's queue outside Persona or via
+	// session.queue.edit, #32509). Stored here so ordinary Session rows stay inside their 1,536-byte allocation size
+	// class; encoded as top-level "withdrawn_queued_ids" only when non-empty. Clients use it only to settle optimistic
+	// local pending/outbox bubbles and send feedback; it never hides real transcript items.
+	WithdrawnQueuedIDs []wireids.ClientMsgID `json:"withdrawn_queued_ids,omitempty"`
 	// View is the session as every client draws it: one of five phases, why, whether its row counts in the Agents
 	// list's Needs you, and its rank (docs/protocol/agent-states.md "Five phases", #15397), encoded as the top-level
 	// "view" key. The manager computes it on the lists it publishes (assistant/agentview); state and status stay as
@@ -146,12 +156,27 @@ type SessionHierarchy struct {
 	// terminal input, #12604). Stored here so ordinary rows stay inside Session's 1,536-byte allocation size class;
 	// encoded as the top-level "external_turn" key only when true. Use Session.ExternalTurn / SetExternalTurn.
 	ExternalTurn bool `json:"external_turn,omitempty"`
+	// GoalTurn: the latest Codex turn was the thread goal's own continuation, not a user or supervisor wake.
+	// Encoded as the top-level "goal_turn" key; kept here to preserve Session's allocation size class.
+	GoalTurn bool `json:"goal_turn,omitempty"`
 	// ArchiveSource records who or what archived the session (docs/protocol/protocol.md "Agent session archives").
 	// Stored here so ordinary rows stay inside Session's 1,536-byte allocation size class; encoded as the top-level
 	// "archive_source" key only when set. Use Session.ArchiveSource / SetArchiveSource.
 	ArchiveSource *ArchiveSource `json:"archive_source,omitempty"`
 	// AgentIntroduced marks Agent-introduced sessions (#19545); encoded as top-level "agent_introduced" when true.
 	AgentIntroduced bool `json:"agent_introduced,omitempty"`
+	// ListedInAgents marks an eligible Lark-originated assistant conversation moved from Persona chats into the Agents
+	// sidebar section (#37843); encoded as top-level "listed_in_agents" when true.
+	ListedInAgents bool `json:"listed_in_agents,omitempty"`
+	// ScheduledRun is a runtime hint about a structured scheduler launch, never a session identity.
+	ScheduledRun bool `json:"scheduled_run,omitempty"`
+	// RuntimeDispatch is a one-turn worker template corroborated by its independent title.
+	// Like ScheduledRun, this is a display hint only. It never implies ownership.
+	RuntimeDispatch bool `json:"runtime_dispatch,omitempty"`
+	// RuntimeFollowup is evidence of subsequent input, even outside Persona.
+	RuntimeFollowup bool `json:"runtime_followup,omitempty"`
+	// BackgroundUnread is the manager's list projection for selective Unread (#34961).
+	BackgroundUnread OptionalBool `json:"background_unread,omitempty"`
 	// TopicSummary carries the lightweight Conversation Topics rollup on assistant conversation list rows when a
 	// durable board exists (#18847 Phase 2). Stored here so ordinary Session rows stay inside their 1,536-byte
 	// allocation size class; encoded as top-level "topic_summary" only when non-nil. Use Session.TopicSummary /
@@ -172,6 +197,16 @@ type SessionHierarchy struct {
 	// none and the manager takes the line's. Use Session.ActivitySummary / ActivityOriginal / SetActivityParts.
 	ActivitySummary  string `json:"activity_summary,omitempty"`
 	ActivityOriginal string `json:"activity_original,omitempty"`
+	// CurrentCwd is the directory the agent is working in now, when it differs from the row's start Cwd (an agent ran
+	// `cd` into a linked worktree). Cwd/WorkspaceCwd/RepoRoot/Worktree/Branch keep the start placement and the
+	// #2368 grouping anchor; these current_* fields drive the composer's branch line and the Git panel's scope
+	// (#26986). Stored here so ordinary Session rows stay inside their 1,536-byte allocation size class; encoded as the
+	// top-level "current_cwd" key. Empty when the current place equals the start place or is unknown.
+	CurrentCwd string `json:"current_cwd,omitempty"`
+	// CurrentWorktree is the top of the git working tree CurrentCwd is in, physical like Worktree.
+	CurrentWorktree string `json:"current_worktree,omitempty"`
+	// CurrentBranch is the branch checked out at CurrentCwd ("" when detached or unknown).
+	CurrentBranch string `json:"current_branch,omitempty"`
 }
 
 // ConversationTopicSummary is the lightweight Conversation Topics rollup attached to an assistant conversation row
@@ -316,9 +351,10 @@ func (h *SessionHierarchy) empty() bool {
 		h.FoldedUnder == "" && h.FoldedUnderMachineID == "" && h.FoldedAs == "" && h.FoldedSide == "" &&
 		h.ParentMachineID == "" && h.A2ATaskID == "" && h.SubagentOrigin == "" &&
 		h.Children == nil && len(h.EngineHistory) == 0 && h.CompletedTodo == nil && len(h.Aliases) == 0 &&
-		len(h.BackgroundEnded) == 0 && h.ContextBreakdown == nil && h.OutputTokens == 0 && !h.Deleted && h.View == nil && !h.BotmuxExternalTrigger &&
-		h.BotmuxExternalTriggerReason == "" && h.PromptCache == nil && h.ContextSampleAt.IsZero() && len(h.Routes) == 0 && h.RouteLease == nil && !h.ExternalTurn && h.ArchiveSource == nil && !h.AgentIntroduced && h.TopicSummary == nil && h.ExecutionMachineID == "" &&
-		h.ActivitySummary == "" && h.ActivityOriginal == ""
+		len(h.BackgroundEnded) == 0 && h.ContextBreakdown == nil && h.OutputTokens == 0 && len(h.QueuedUnconfirmed) == 0 && len(h.WithdrawnQueuedIDs) == 0 && !h.Deleted && h.View == nil && !h.BotmuxExternalTrigger &&
+		h.BotmuxExternalTriggerReason == "" && h.PromptCache == nil && h.ContextSampleAt.IsZero() && len(h.Routes) == 0 && h.RouteLease == nil && !h.ExternalTurn && !h.GoalTurn && h.ArchiveSource == nil && !h.AgentIntroduced && !h.ListedInAgents && !h.ScheduledRun && !h.RuntimeDispatch && !h.RuntimeFollowup && h.BackgroundUnread == BoolUnset && h.TopicSummary == nil && h.ExecutionMachineID == "" &&
+		h.ActivitySummary == "" && h.ActivityOriginal == "" &&
+		h.CurrentCwd == "" && h.CurrentWorktree == "" && h.CurrentBranch == ""
 }
 
 // OutputTokensValue is the cumulative generated output recorded for the row.
@@ -409,6 +445,8 @@ func (s *Session) hierarchy() SessionHierarchy {
 	}
 	h.EngineHistory = slices.Clone(h.EngineHistory)
 	h.Aliases = slices.Clone(h.Aliases)
+	h.QueuedUnconfirmed = slices.Clone(h.QueuedUnconfirmed)
+	h.WithdrawnQueuedIDs = slices.Clone(h.WithdrawnQueuedIDs)
 	h.BackgroundEnded = slices.Clone(h.BackgroundEnded)
 	h.ContextBreakdown = h.ContextBreakdown.Clone()
 	h.Routes = slices.Clone(h.Routes)
@@ -464,6 +502,27 @@ func (s *Session) SetActivityParts(summary, original string) {
 	}
 	h := s.hierarchy()
 	h.ActivitySummary, h.ActivityOriginal = summary, original
+	s.setHierarchy(h)
+}
+
+// CurrentGitPlace is the agent's present working-tree place (#26986): the physical cwd it runs in now, its git
+// working-tree top and the branch checked out there. Empty strings mean "unknown / same as start". The start
+// placement fields (Cwd/Worktree/Branch) stay untouched so #2368 grouping keeps anchoring the conversation where it
+// began. Copy-on-write like the other sparse fields.
+func (s *Session) CurrentGitPlace() (cwd, worktree, branch string) {
+	if s.Hierarchy == nil {
+		return "", "", ""
+	}
+	return s.Hierarchy.CurrentCwd, s.Hierarchy.CurrentWorktree, s.Hierarchy.CurrentBranch
+}
+
+func (s *Session) SetCurrentGitPlace(cwd, worktree, branch string) {
+	if s.Hierarchy != nil && s.Hierarchy.CurrentCwd == cwd &&
+		s.Hierarchy.CurrentWorktree == worktree && s.Hierarchy.CurrentBranch == branch {
+		return
+	}
+	h := s.hierarchy()
+	h.CurrentCwd, h.CurrentWorktree, h.CurrentBranch = cwd, worktree, branch
 	s.setHierarchy(h)
 }
 
@@ -808,11 +867,75 @@ func (s *Session) SetAgentIntroduced(introduced bool) {
 	s.setHierarchy(h)
 }
 
+// IsListedInAgents reports whether an assistant conversation is placed in the Agents sidebar section (#37843).
+func (s *Session) IsListedInAgents() bool {
+	return s != nil && s.Hierarchy != nil && s.Hierarchy.ListedInAgents
+}
+
+// SetListedInAgents sets whether an assistant conversation is placed in the Agents sidebar section (#37843).
+func (s *Session) SetListedInAgents(listed bool) {
+	if s.IsListedInAgents() == listed {
+		return
+	}
+	h := s.hierarchy()
+	h.ListedInAgents = listed
+	s.setHierarchy(h)
+}
+
+// BackgroundUnread reports a list-only classification. It never grants or revokes access.
+func (s *Session) BackgroundUnread() bool {
+	return s.Hierarchy != nil && s.Hierarchy.BackgroundUnread == BoolTrue
+}
+
+// ProjectBackgroundUnread consumes node hints on the manager's copy. A false
+// override lets an introduced session stay visible. Unset keeps legacy behavior.
+func (s *Session) ProjectBackgroundUnread(enabled, background bool) {
+	s.ProjectUnreadQuiet(enabled, enabled && background, false)
+}
+
+// ProjectUnreadQuiet projects configurable Unread quiet rules and per-session promotion onto the
+// manager's copy while clearing runtime-only hints. Promoted sessions clear quiet folding (and
+// force false on agent-introduced rows so broad quiet mode still shows them). Quiet sessions set
+// true so all clients fold them. Selective quiet mode forces false on non-quiet
+// agent-introduced rows so handoffs stay visible. Otherwise BackgroundUnread stays unset.
+func (s *Session) ProjectUnreadQuiet(selective, quiet, promoted bool) {
+	next := BoolUnset
+	if s.State == StateUnread {
+		switch {
+		case promoted:
+			if s.IsAgentIntroduced() {
+				next = BoolFalse
+			}
+		case quiet:
+			next = BoolTrue
+		case selective && s.IsAgentIntroduced():
+			next = BoolFalse
+		}
+	}
+	if next == BoolUnset && (s.Hierarchy == nil || !s.Hierarchy.ScheduledRun && !s.Hierarchy.RuntimeDispatch && !s.Hierarchy.RuntimeFollowup && s.Hierarchy.BackgroundUnread == BoolUnset) {
+		return
+	}
+	h := s.hierarchy()
+	h.ScheduledRun, h.RuntimeDispatch, h.RuntimeFollowup, h.BackgroundUnread = false, false, false, next
+	s.setHierarchy(h)
+}
+
 // IsAgentIntroduced reports explicit agent_introduced or subagent/child ancestry (#19545).
 func (s *Session) IsAgentIntroduced() bool {
 	return s != nil && (s.AgentIntroduced() || s.IsSubagent || s.IsCodexSubagent() ||
 		s.ParentSessionID != "" || s.AskingParentSessionID() != "" ||
 		s.SubagentOrigin() != "" || (s.RootSessionID != "" && s.RootSessionID != s.SessionID))
+}
+
+// IsAssistantSubagent reports whether s is a subagent/child session or an unowned
+// agent-introduced session (for example an Antigravity built-in subagent spawned inside
+// the assistant directory, which older companions report with agent_introduced=true and
+// started_by_persona=false without setting is_subagent or parent_session_id). Such rows
+// must not be classified as top-level assistant conversations.
+func (s Session) IsAssistantSubagent() bool {
+	return s.IsSubagent || s.ParentSessionID != "" || s.AskingParentSessionID() != "" ||
+		(s.RootSessionID != "" && s.RootSessionID != s.SessionID) ||
+		(s.AgentIntroduced() && !s.StartedByPersona)
 }
 
 // TopicSummary returns the lightweight Conversation Topics rollup for an assistant conversation row, or nil when no
@@ -851,5 +974,30 @@ func (s *Session) SetExecutionMachineID(id wireids.MachineID) {
 	}
 	h := s.hierarchy()
 	h.ExecutionMachineID = id
+	s.setHierarchy(h)
+}
+
+// WithdrawnQueuedIDs returns recent client_msg_ids of messages removed from a session's native queue without entering
+// the transcript (SessionHierarchy.WithdrawnQueuedIDs); nil when none. Shared with the row's other copies: do not
+// mutate in place.
+func (s *Session) WithdrawnQueuedIDs() []wireids.ClientMsgID {
+	if s.Hierarchy == nil {
+		return nil
+	}
+	return s.Hierarchy.WithdrawnQueuedIDs
+}
+
+// SetWithdrawnQueuedIDs replaces the sparse withdrawn queued client_msg_id list (nil/empty to clear) using
+// copy-on-write so shared Session copies are never mutated in place.
+func (s *Session) SetWithdrawnQueuedIDs(ids []wireids.ClientMsgID) {
+	if slices.Equal(s.WithdrawnQueuedIDs(), ids) {
+		return
+	}
+	h := s.hierarchy()
+	if len(ids) == 0 {
+		h.WithdrawnQueuedIDs = nil
+	} else {
+		h.WithdrawnQueuedIDs = slices.Clone(ids)
+	}
 	s.setHierarchy(h)
 }

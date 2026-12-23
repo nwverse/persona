@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { registerHooks, stripTypeScriptTypes } from 'node:module';
 import { testFixture } from './support/test-resources.mjs';
+import { resolveArkTSImport } from './support/arkts-import.mjs';
 
 registerHooks({
   resolve(specifier, context, next) {
@@ -12,14 +13,9 @@ registerHooks({
       return { url: 'persona-lunar-todo:repository', shortCircuit: true };
     if (specifier === '../platform/HubTransport' && context.parentURL?.endsWith('/TodoWorkspace.ets'))
       return { url: 'persona-lunar-todo:transport', shortCircuit: true };
-    if (specifier === '../core/TodoScopeFilter' && context.parentURL?.endsWith('/TodoWorkspace.ets'))
-      return { url: new URL('../core/TodoScopeFilter.ts', context.parentURL).href, shortCircuit: true };
-    if (specifier === '../core/TodoDueBuckets' && context.parentURL?.endsWith('/TodoWorkspace.ets'))
-      return { url: new URL('../core/TodoDueBuckets.ts', context.parentURL).href, shortCircuit: true };
-    if (context.parentURL?.endsWith('.ets') && specifier.startsWith('.'))
-      return { url: new URL(specifier + '.ets', context.parentURL).href, shortCircuit: true };
-    if (context.parentURL?.endsWith('.ts') && specifier.startsWith('.'))
-      return { url: new URL(specifier + '.ts', context.parentURL).href, shortCircuit: true };
+    if (context.parentURL?.endsWith('.ets') && specifier.startsWith('.')) {
+      return resolveArkTSImport(specifier, context.parentURL);
+    }
     return next(specifier, context);
   },
   load(url, context, next) {
@@ -296,6 +292,34 @@ test('TodoCalendarMath covers year window, mode stepping, clamped shifting, pinc
   assert.equal(math.evaluateCalendarPagerSwipe({ startX: 100, offsetX: -30, offsetY: 0, velocityX: -600, width: 360 }), 1);
 });
 
+test('TodoCalendarMath handles reversal swipe flicks symmetrically and guards non-finite grid/year params', () => {
+  // Small drag followed by an opposite-direction snap-back flick cancels instead of flipping pages.
+  assert.equal(math.evaluateCalendarPagerSwipe({ startX: 100, offsetX: -30, offsetY: 0, velocityX: 600, width: 360 }), 0);
+  assert.equal(math.evaluateCalendarPagerSwipe({ startX: 100, offsetX: 30, offsetY: 0, velocityX: -600, width: 360 }), 0);
+
+  // Drag past distance threshold cancelled by flinging back across origin (projectedX crosses 0).
+  assert.equal(math.evaluateCalendarPagerSwipe({ startX: 100, offsetX: -140, offsetY: 0, velocityX: 1000, width: 360 }), 0);
+  assert.equal(math.evaluateCalendarPagerSwipe({ startX: 100, offsetX: 140, offsetY: 0, velocityX: -1000, width: 360 }), 0);
+
+  // Same-direction fast flicks and distance commits with slight release wobble remain symmetric.
+  assert.equal(math.evaluateCalendarPagerSwipe({ startX: 100, offsetX: 30, offsetY: 0, velocityX: 600, width: 360 }), -1);
+  assert.equal(math.evaluateCalendarPagerSwipe({ startX: 100, offsetX: -140, offsetY: 0, velocityX: 200, width: 360 }), 1);
+  assert.equal(math.evaluateCalendarPagerSwipe({ startX: 100, offsetX: 140, offsetY: 0, velocityX: -200, width: 360 }), -1);
+
+  // Strong opposite fling that exceeds projectedThreshold (width * 0.5) follows projectedX direction symmetrically.
+  assert.equal(math.evaluateCalendarPagerSwipe({ startX: 100, offsetX: -30, offsetY: 0, velocityX: 1500, width: 360 }), -1);
+  assert.equal(math.evaluateCalendarPagerSwipe({ startX: 100, offsetX: 30, offsetY: 0, velocityX: -1500, width: 360 }), 1);
+
+  // Non-finite weekStart and radius fall back to defaults instead of producing NaN or looping forever.
+  const grid = math.todoCalendarMonthGrid(new Date(2026, 10, 15).getTime(), Number.NaN);
+  assert.equal(grid.lead, 6);
+  assert.equal(grid.days.length, 30);
+
+  const anchor = new Date(2026, 5, 1).getTime();
+  assert.deepEqual(math.todoCalendarYearRange(anchor, Number.NaN), [2024, 2025, 2026, 2027, 2028]);
+  assert.deepEqual(math.todoCalendarYearRange(anchor, Number.POSITIVE_INFINITY), [2024, 2025, 2026, 2027, 2028]);
+});
+
 test('TodoWorkspace supports year mode days and view persistence', async () => {
   assert.deepEqual(TODO_CALENDAR_MODES, ['day', 'week', 'month', 'year']);
   const yearMonths = todoCalendarDays('year', new Date(2026, 6, 15, 14).getTime(), 1);
@@ -312,6 +336,7 @@ test('TodoWorkspace supports year mode days and view persistence', async () => {
     machines: [],
     conversations: [],
     knowledge: [],
+    managers: [],
     profile: { id: 'p1', manager: 'work' },
     repo() { throw new Error('offline'); },
     scope() { return state.scope; },

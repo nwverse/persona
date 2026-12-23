@@ -97,76 +97,6 @@ func newContainerTestHarness(t *testing.T) *containerTestHarness {
 	return newWorkspaceTestHarness(t, newContainerWorkspaceMemStore())
 }
 
-func TestTaskWorkspaceContainerJSONValidation(t *testing.T) {
-	validCases := []struct {
-		name string
-		raw  string
-		mode string
-	}{
-		{"selected repos", `{"container":{"selected_repo_ids":["repo_web","repo_api"]}}`, workspaceContainer},
-		{"existing operation", `{"container":{"operation_id":"op_existing","host":"herdr"}}`, workspaceContainer},
-		{"repos plus operation", `{"container":{"selected_repo_ids":["repo_web"],"operation_id":"op_pin","host":"orca"}}`, workspaceContainer},
-		{"legacy new", `"new"`, workspaceNew},
-		{"legacy none", `"none"`, workspaceNone},
-		{"legacy existing", `{"existing":"/code/app"}`, workspaceExisting},
-		{"legacy new branch", `{"new":{"branch":"task/demo"}}`, workspaceNew},
-		{"legacy backend", `{"backend":{"operation_id":"op_saved","host":"herdr"}}`, workspaceBackend},
-	}
-	for _, tc := range validCases {
-		t.Run("valid/"+tc.name, func(t *testing.T) {
-			var w TaskWorkspace
-			if err := json.Unmarshal([]byte(tc.raw), &w); err != nil {
-				t.Fatalf("unmarshal %s: %v", tc.raw, err)
-			}
-			if w.Mode != tc.mode {
-				t.Fatalf("mode = %q, want %q", w.Mode, tc.mode)
-			}
-			encoded, err := json.Marshal(w)
-			if err != nil {
-				t.Fatalf("marshal %+v: %v", w, err)
-			}
-			var roundTrip TaskWorkspace
-			if err := json.Unmarshal(encoded, &roundTrip); err != nil {
-				t.Fatalf("round-trip %s: %v", encoded, err)
-			}
-			if roundTrip.Mode != tc.mode {
-				t.Fatalf("round-trip mode = %q, want %q", roundTrip.Mode, tc.mode)
-			}
-		})
-	}
-
-	invalidCases := []struct {
-		name string
-		raw  string
-	}{
-		{"empty container", `{"container":{}}`},
-		{"empty selected list", `{"container":{"selected_repo_ids":[]}}`},
-		{"blank repo id", `{"container":{"selected_repo_ids":["repo_web","  "]}}`},
-		{"duplicate repo id", `{"container":{"selected_repo_ids":["repo_web","repo_web"]}}`},
-		{"invalid operation id", `{"container":{"operation_id":"bad/op"}}`},
-		{"mixed with backend", `{"container":{"selected_repo_ids":["repo_web"]},"backend":{"operation_id":"op_1"}}`},
-		{"mixed with existing", `{"container":{"selected_repo_ids":["repo_web"]},"existing":"/code/app"}`},
-		{"mixed with new", `{"container":{"selected_repo_ids":["repo_web"]},"new":{"branch":"b"}}`},
-		{"unknown field inside container", `{"container":{"selected_repo_ids":["repo_web"],"bogus":true}}`},
-		{"too many repos", func() string {
-			ids := make([]string, repository.MaxTaskRepositories+1)
-			for i := range ids {
-				ids[i] = fmt.Sprintf("repo_%d", i)
-			}
-			b, _ := json.Marshal(map[string]any{"container": map[string]any{"selected_repo_ids": ids}})
-			return string(b)
-		}()},
-	}
-	for _, tc := range invalidCases {
-		t.Run("invalid/"+tc.name, func(t *testing.T) {
-			var w TaskWorkspace
-			if err := json.Unmarshal([]byte(tc.raw), &w); err == nil {
-				t.Fatalf("expected error for %s, got %+v", tc.raw, w)
-			}
-		})
-	}
-}
-
 func TestTaskPlanContainerMultiRepoPrepareLaunchAndRetry(t *testing.T) {
 	h := newContainerTestHarness(t)
 	ctx := context.Background()
@@ -294,15 +224,15 @@ func TestTaskPlanContainerExistingPreparedAndExistingTodoMerge(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := h.s.ensureBackendWorkspacePlan(ctx, todo.ID, namingRequest{
+		if err := h.s.managedWorkspace().EnsurePlan(ctx, todo.ID, namingRequest{
 			OperationID:     "op_prepared_container",
 			MachineID:       "box",
 			Layout:          repository.LayoutContainer,
 			SelectedRepoIDs: []string{"repo_web", "repo_api"},
-		}); err != nil {
+		}.intent()); err != nil {
 			t.Fatal(err)
 		}
-		rec, err := h.s.PrepareBackendWorkspace(ctx, todo.ID, "op_prepared_container")
+		rec, err := h.s.managedWorkspace().Prepare(ctx, todo.ID, "op_prepared_container")
 		if err != nil || rec.State != "ready" {
 			t.Fatalf("pre-prepare failed: rec=%+v err=%v", rec, err)
 		}
@@ -441,12 +371,12 @@ func TestTaskPlanContainerValidationAndErrors(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := h.s.ensureBackendWorkspacePlan(ctx, todo.ID, namingRequest{
+		if err := h.s.managedWorkspace().EnsurePlan(ctx, todo.ID, namingRequest{
 			OperationID:     "op_root_only",
 			MachineID:       "box",
 			Layout:          repository.LayoutRoot,
 			SelectedRepoIDs: []string{"repo_web"},
-		}); err != nil {
+		}.intent()); err != nil {
 			t.Fatal(err)
 		}
 		args := fmt.Sprintf(`{"tasks":[{"todo_id":%q,"title":"Wrong layout","prompt":"Do work","role":"worker","machine":"box","readonly":false,"user_requested":false,"why":"test","done_when":["done"],"workspace":{"container":{"operation_id":"op_root_only"}}}]}`, todo.ID)
@@ -463,12 +393,12 @@ func TestTaskPlanContainerValidationAndErrors(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := h.s.ensureBackendWorkspacePlan(ctx, other.ID, namingRequest{
+		if err := h.s.managedWorkspace().EnsurePlan(ctx, other.ID, namingRequest{
 			OperationID:     "op_taken",
 			MachineID:       "box",
 			Layout:          repository.LayoutContainer,
 			SelectedRepoIDs: []string{"repo_web"},
-		}); err != nil {
+		}.intent()); err != nil {
 			t.Fatal(err)
 		}
 		args := `{"tasks":[{"title":"Conflict","prompt":"Do work","role":"worker","machine":"box","readonly":false,"user_requested":false,"why":"test","done_when":["done"],"workspace":{"container":{"selected_repo_ids":["repo_web"],"operation_id":"op_taken"}}}]}`
@@ -487,12 +417,12 @@ func TestTaskPlanContainerValidationAndErrors(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := h.s.ensureBackendWorkspacePlan(ctx, todo.ID, namingRequest{
+		if err := h.s.managedWorkspace().EnsurePlan(ctx, todo.ID, namingRequest{
 			OperationID:     "op_on_box",
 			MachineID:       "box",
 			Layout:          repository.LayoutContainer,
 			SelectedRepoIDs: []string{"repo_web"},
-		}); err != nil {
+		}.intent()); err != nil {
 			t.Fatal(err)
 		}
 		args := fmt.Sprintf(`{"tasks":[{"todo_id":%q,"title":"Wrong machine","prompt":"Do work","role":"worker","machine":"other-box","readonly":false,"user_requested":false,"why":"test","done_when":["done"],"workspace":{"container":{"operation_id":"op_on_box"}}}]}`, todo.ID)
@@ -588,11 +518,7 @@ func TestTaskPlanContainerLegacyModesUnchanged(t *testing.T) {
 }
 
 func TestTaskPlanContainerWorkspaceRealPostgres(t *testing.T) {
-	database, err := db.Open(t.Context(), newMigratedDatabase(t, db.ManagerSet), db.ManagerSet)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer database.Close()
+	database := managerDB(t)
 
 	f := newFakeHub()
 	f.sessions["box"] = nil

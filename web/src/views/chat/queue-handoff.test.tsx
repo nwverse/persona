@@ -32,8 +32,8 @@ const captured = vi.hoisted(() => ({
   interrupt: undefined as undefined | (() => Promise<void> | void),
 }));
 const transcript = vi.hoisted(() => ({ items: [] as Item[], firstRead: true, loading: false, error: "", hasMore: false, streaming: "", streamEnded: false, streamEndedThrough: undefined as number | undefined }));
-vi.mock("./Composer", async (importOriginal) => ({
-  ...await importOriginal<typeof import("./Composer")>(),
+vi.mock("../shell/chat/Composer", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../shell/chat/Composer")>(),
   Composer: ({ onSend, onStop, top }: { onSend: NonNullable<typeof captured.send>; onStop?: () => Promise<void> | void; top?: ReactNode }) => {
     captured.send = onSend;
     captured.interrupt = onStop;
@@ -54,11 +54,12 @@ vi.mock("../../lib/panel", async (importOriginal) => ({ ...await importOriginal<
 vi.mock("../../lib/router", async (importOriginal) => ({ ...await importOriginal<typeof import("../../lib/router")>(), useRoute: () => ({ name: "session", mid: "hub", id: "c1" }) }));
 vi.mock("../assistant/Persona", () => ({ usePersona: () => ({ name: "Persona" }) }));
 
-const { ChatView } = await import("./ChatView");
-const { QueuePanel } = await import("./QueuePanel");
-const { preloadQueuePanel } = await import("./QueueStrip");
+const { ChatView } = await import("../shell/chat/ChatView");
+const { QueuePanel } = await import("../shell/chat/QueuePanel");
+const { preloadQueuePanel } = await import("../shell/chat/QueueStrip");
 const { configureMessageFeedback, resetMessageFeedback } = await import("../../lib/message-send");
-const { resetOutboxClaimsForTests } = await import("../../lib/outbox");
+const { outboxKey, resetOutboxClaimsForTests, resetRestoredForTests, SENT_GRACE_MS } = await import("../../lib/outbox");
+const { setOutbox } = await import("../../lib/store");
 await preloadQueuePanel();
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -101,6 +102,20 @@ describe("queue-handoff pure transitions", () => {
     expect(withdrawn.map((p) => p.id)).toEqual(["m1"]);
   });
 
+  it("makes an unconfirmed queue receipt eligible to expire while keeping one visible owner", () => {
+    const unconfirmed = entry("unconfirmed", "Missing from queue", { queued: true });
+    const posting = entry("posting", "Still posting", { posting: true });
+    const accepted = entry("accepted", "On the server", { queued: true, queueAccepted: true });
+    const pending = [unconfirmed, posting, accepted];
+    const ownQueued = [accepted.raw];
+    const idle = partitionPendingForRender(pending, ownQueued, "idle");
+    expect(idle.expiringPending).toEqual([unconfirmed]);
+    expect(idle.optimisticQueue).toEqual([unconfirmed, posting]);
+    expect(idle.shownPending).toEqual([]);
+    expect(partitionPendingForRender(pending, ownQueued, "idle")).toEqual(idle);
+    expect(partitionPendingForRender(pending, ownQueued, "working").expiringPending).toEqual([]);
+  });
+
   it("excludes relayed rows when computing own queued slice", () => {
     expect(ownQueuedSlice({ queued: ["mine", "relay"], queued_relayed: 1 })).toEqual(["mine"]);
     expect(ownQueuedSlice(undefined)).toEqual([]);
@@ -118,6 +133,8 @@ describe("ChatView queue-to-turn handoff continuity", () => {
     captured.send = undefined;
     captured.interrupt = undefined;
     resetOutboxClaimsForTests();
+    resetRestoredForTests();
+    setOutbox(outboxKey("hub", "c1"), []);
     resetMessageFeedback();
     localStorage.clear();
     host = document.createElement("div");
@@ -129,6 +146,35 @@ describe("ChatView queue-to-turn handoff continuity", () => {
     await act(async () => root.unmount());
     host.remove();
     vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  it("expires an unconfirmed queue receipt in an idle chat with an empty queue and no transcript echo", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    vi.stubGlobal("fetch", vi.fn(async (url: string | URL | Request) => Response.json(
+      String(url).endsWith("/messages") ? { queued: true } : {},
+    )));
+    captured.session = {
+      ...captured.session,
+      state: "working", status: "working", failure_reason: undefined, queued: [],
+    };
+    const render = () => root.render(<ChatView mid="hub" sid="c1" assistant />);
+    await act(async () => render());
+    await act(async () => { await vi.dynamicImportSettled(); });
+
+    const text = "Queued without a matching echo";
+    await act(async () => { expect(await captured.send!({ text, images: [] })).toBe(true); });
+    expect(host.querySelector("[data-queue-row]")?.textContent).toContain(text);
+
+    captured.session = { ...captured.session, state: "idle", status: "idle" };
+    await act(async () => render());
+    await act(async () => { await vi.advanceTimersByTimeAsync(SENT_GRACE_MS - 1); });
+    expect(host.querySelector("[data-queue-row]")?.textContent).toContain(text);
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+    expect(host.querySelector("[data-queue-panel]")).toBeNull();
+    expect(host.querySelector("[data-outbox] [data-in-doubt='unknown']")).not.toBeNull();
+    expect(host.querySelector("[data-user-bubble]")?.textContent).toContain(text);
   });
 
   it("promotes dequeued queued sends back to UserBubble with Processing before late transcript echo", async () => {
@@ -144,21 +190,26 @@ describe("ChatView queue-to-turn handoff continuity", () => {
     await act(async () => render());
     await act(async () => { await vi.dynamicImportSettled(); });
 
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
     const text = "Check my queued comments";
     await act(async () => { expect(await captured.send!({ text, images: [] })).toBe(true); });
     const req = fetchMock.mock.calls.find(([url]) => String(url).endsWith("/messages"))!;
     const msgId = JSON.parse(String(req[1]?.body)).client_msg_id as string;
 
-    // Server publishes queued row: shown once in QueuePanel, not duplicated in UserBubble.
+    captured.session = { ...captured.session, state: "idle", status: "idle" };
+    await act(async () => render());
+    await act(async () => { await vi.advanceTimersByTimeAsync(SENT_GRACE_MS - 1); });
+
+    // Queue ownership confirmed just before the deadline keeps the pending send available for handoff.
     captured.session = { ...captured.session, queued: [text] };
     await act(async () => render());
-    await act(async () => { await vi.dynamicImportSettled(); });
+    await act(async () => { await vi.advanceTimersByTimeAsync(2); });
     expect(host.querySelectorAll("[data-queue-row]")).toHaveLength(1);
     expect(host.querySelectorAll("[data-user-bubble]")).toHaveLength(0);
 
     // Server shifts queue and spends seconds preparing turn before USER_INPUT echoes:
     // UserBubble + Processing feedback must appear immediately with zero blackout frame.
-    captured.session = { ...captured.session, queued: [] };
+    captured.session = { ...captured.session, state: "working", status: "working", queued: [] };
     await act(async () => render());
     expect(host.querySelectorAll("[data-queue-row]")).toHaveLength(0);
     expect(host.querySelectorAll("[data-user-bubble]")).toHaveLength(1);
@@ -370,6 +421,49 @@ describe("ChatView queue-to-turn handoff continuity", () => {
       render();
     });
 
+    expect(host.querySelector("[data-message-feedback]")).toBeNull();
+  });
+
+  it("drops ghost bubble and Processing feedback when a queued Codex message is deleted externally (#32509)", async () => {
+    const fetchMock = vi.fn(async (url: string | URL | Request, _init?: RequestInit) => {
+      if (String(url).endsWith("/messages")) {
+        return new Response(JSON.stringify({ queued: true }), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      return new Response("{}", { status: 200, headers: { "Content-Type": "application/json" } });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    captured.session = {
+      machine_id: "hub", session_id: "c1", title: "Codex", cwd: "/code",
+      agent: "codex", state: "working", status: "working",
+      capabilities: { send: true, interrupt: true, queue_edit: true, queue_send_now: true },
+      queued: [],
+    } as Session;
+    const render = () => root.render(<ChatView mid="hub" sid="c1" />);
+    await act(async () => render());
+    await act(async () => { await vi.dynamicImportSettled(); });
+
+    const text = "Queued follow-up deleted in Codex App";
+    await act(async () => { expect(await captured.send!({ text, images: [] })).toBe(true); });
+    const req = fetchMock.mock.calls.find(([url]) => String(url).endsWith("/messages"))!;
+    const msgId = JSON.parse(String(req[1]?.body)).client_msg_id as string;
+
+    // Enters Codex's native queue while the current turn is running.
+    captured.session = { ...captured.session, queued: [text] };
+    await act(async () => render());
+    expect(host.querySelectorAll("[data-queue-row]")).toHaveLength(1);
+    expect(host.querySelectorAll("[data-user-bubble]")).toHaveLength(0);
+
+    // User deletes it inside Codex App: first the queue clears (promoting to handoff briefly),
+    // then node confirms departure via withdrawn_queued_ids (case-insensitive UUID match).
+    captured.session = { ...captured.session, queued: [] };
+    await act(async () => render());
+    expect(host.querySelectorAll("[data-user-bubble]")).toHaveLength(1);
+    expect(host.querySelector('[data-message-feedback="processing"]')).not.toBeNull();
+
+    captured.session = { ...captured.session, queued: [], withdrawn_queued_ids: [msgId.toUpperCase()] };
+    await act(async () => render());
+    expect(host.querySelectorAll("[data-queue-row]")).toHaveLength(0);
+    expect(host.querySelectorAll("[data-user-bubble]")).toHaveLength(0);
     expect(host.querySelector("[data-message-feedback]")).toBeNull();
   });
 });

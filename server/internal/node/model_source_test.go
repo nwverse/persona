@@ -1,3 +1,5 @@
+//go:build !node_shard || node_runtime
+
 package node
 
 import (
@@ -67,8 +69,14 @@ func TestClaudeModelSourceUsesEffectiveAddress(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if (path != "") != tc.injected {
-			t.Fatalf("injected=%v, want %v", path != "", tc.injected)
+		injected := false
+		if path != "" {
+			env, _ := readSettings(t, path)["env"].(map[string]any)
+			headers, _ := env["ANTHROPIC_CUSTOM_HEADERS"].(string)
+			injected = strings.Contains(headers, "X-Persona-Role: main")
+		}
+		if injected != tc.injected {
+			t.Fatalf("injected=%v, want %v", injected, tc.injected)
 		}
 	}
 }
@@ -180,3 +188,7 @@ func TestModelSourceChangesProcessFingerprintAndSurvivesResume(t *testing.T) {
 		t.Fatal("source lost in model state")
 	}
 }
+
+// The effective-source process-key rule (session/role/origin sharing) moved to
+// node/agentexec/modelswitch/fingerprint_rules_test.go (W10-1b3). The node resume
+// round-trip suite above stays here.

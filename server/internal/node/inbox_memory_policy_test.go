@@ -1,3 +1,5 @@
+//go:build !node_shard || node_session
+
 package node
 
 import (
@@ -236,7 +238,7 @@ func TestInboxCodexOmitsMemoryPromptWritableRootsAndAutoAllow(t *testing.T) {
 	if err := json.Unmarshal(startRaw, &startReq); err != nil {
 		t.Fatal(err)
 	}
-	for _, forbidden := range []string{"MEMORY.md", sharedMem, "apply_patch", "跨对话保留的记忆"} {
+	for _, forbidden := range []string{"MEMORY.md", sharedMem, "apply_patch", "memory that persists across conversations"} {
 		if strings.Contains(startReq.Params.DeveloperInstructions, forbidden) {
 			t.Errorf("OriginInbox Codex developerInstructions leaked %q:\n%s", forbidden, startReq.Params.DeveloperInstructions)
 		}
@@ -382,15 +384,15 @@ func TestInboxRuntimeOmitsMemoryDirInstructionsAndRemoteMemoryTools(t *testing.T
 		t.Errorf("runtimeInstructionsWithTools without memDir or gates = %q, want empty", got)
 	}
 	n.mu.Lock()
-	n.larkCfg = proto.AssistantLark{
+	n.setPolicy(proto.AssistantLark{
 		Gates: []proto.CommandGate{{
 			Title:   "Example Gate",
 			Command: "excmd",
 			Script:  "example/run.sh",
 			Tool:    &proto.GateTool{Name: "example_tool", Description: "run example"},
 		}},
-	}
-	n.larkCfgAt = time.Now().Add(time.Hour)
+	}, n.policy.Snapshot().FetchedAt())
+	n.setPolicy(n.policyConfig(), time.Now().Add(time.Hour))
 	n.mu.Unlock()
 	gateScript := filepath.Join(cwd, ".agents", "skills", "example", "run.sh")
 	if err := os.MkdirAll(filepath.Dir(gateScript), 0o700); err != nil {
@@ -403,7 +405,7 @@ func TestInboxRuntimeOmitsMemoryDirInstructionsAndRemoteMemoryTools(t *testing.T
 	if !strings.Contains(withGate, "## Example Gate") || !strings.Contains(withGate, "example_tool") {
 		t.Errorf("runtimeInstructionsWithTools without memDir lost gate section:\n%s", withGate)
 	}
-	for _, forbidden := range []string{"## 记忆", "MEMORY.md", "memory_write", "用文件工具（write / edit）改这个目录"} {
+	for _, forbidden := range []string{"## Memory", "MEMORY.md", "memory_write", "Use file tools (write / edit)"} {
 		if strings.Contains(withGate, forbidden) {
 			t.Errorf("runtimeInstructionsWithTools without memDir still contained %q:\n%s", forbidden, withGate)
 		}
@@ -563,12 +565,11 @@ func TestInboxBuiltinAgyDeniesSharedMemoryWithoutApprovalCard(t *testing.T) {
 		t.Errorf("OriginInbox built-in agy session.send must not include memory_dir: %#v", sendP["memory_dir"])
 	}
 	sendCtx, _ := sendP["context"].(string)
-	for _, forbidden := range []string{"## 记忆", "MEMORY.md", sharedMem, "用文件工具（write / edit）改这个目录"} {
+	for _, forbidden := range []string{"## Memory", "MEMORY.md", sharedMem, "Use file tools (write / edit)"} {
 		if strings.Contains(sendCtx, forbidden) {
 			t.Errorf("OriginInbox built-in agy context leaked %q:\n%s", forbidden, sendCtx)
 		}
 	}
-
 	// inbox_policy.deny_read_paths must include shared memory directory so companion denies writes before asking node.
 	policyMap, _ := startP["inbox_policy"].(map[string]any)
 	rawDeny, _ := policyMap["deny_read_paths"].([]any)
@@ -582,23 +583,17 @@ func TestInboxBuiltinAgyDeniesSharedMemoryWithoutApprovalCard(t *testing.T) {
 	if !slices.Contains(denyPaths, wantMemPat) {
 		t.Errorf("inbox_policy.deny_read_paths missing shared memory pattern %q; got %v", wantMemPat, denyPaths)
 	}
-
 	// Node-side runtimeAsk defense-in-depth: write_to_file / edit_file targeting shared memory must return Allow=false
 	// immediately with 0 approval cards popped to hub.
-	var asked int
+	hub.mu.Lock()
 	prevAnswer := hub.answer
 	hub.answer = func(method string, params json.RawMessage) (any, error, bool) {
-		if method == "interaction.create" {
-			mu.Lock()
-			asked++
-			mu.Unlock()
-			return proto.Resolution{Allow: proto.Bool(false)}, nil, true
-		}
 		if prevAnswer != nil {
 			return prevAnswer(method, params)
 		}
 		return nil, nil, false
 	}
+	hub.mu.Unlock()
 	for _, tool := range []struct {
 		name  string
 		input map[string]any
@@ -629,9 +624,9 @@ func TestInboxBuiltinAgyDeniesSharedMemoryWithoutApprovalCard(t *testing.T) {
 			t.Errorf("runtimeAsk %s message = %q, want kb_update guidance", tool.name, res.Message)
 		}
 	}
-	mu.Lock()
-	askedCount := asked
-	mu.Unlock()
+	hub.mu.Lock()
+	askedCount := len(hub.asked)
+	hub.mu.Unlock()
 	if askedCount != 0 {
 		t.Fatalf("OriginInbox built-in agy memory write popped %d approval card(s), want 0", askedCount)
 	}

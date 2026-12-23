@@ -6,6 +6,7 @@
 import { Suspense, useEffect, useLayoutEffect, useRef, useState, type Ref } from "react";
 import { createPortal } from "react-dom";
 import { imageURL } from "../../lib/api";
+import { fetchWithAuth, isHubApiURL, openHubFileInNewTab, useSignedURL } from "../../lib/url-sign";
 import { useCloseOnBack } from "../../lib/back-close";
 import { addQuote, getQuotes, sendDraft, type DraftImage } from "../../lib/drafts";
 import { safeWebURL } from "../../lib/format";
@@ -24,8 +25,9 @@ import { CommentBarOverlay } from "./CommentBarOverlay";
 import { useChatActions } from "./chat-actions";
 import { t } from "../../i18n";
 
-// Drawn only while an image is edited: its own chunk, fetched by the idle preload or the first edit (lib/lazy-page.ts).
-const ImageEditor = lazyPage(() => import("./ImageEditor").then((m) => m.ImageEditor), { idle: true });
+// Drawn only while an image is edited. Opening a viewer that offers Edit starts the fetch, so the editor is normally
+// ready without putting it on every cold app's idle tier. A failed preload is retried by the editor's first render.
+const ImageEditor = lazyPage(() => import("./ImageEditor").then((m) => m.ImageEditor));
 
 export interface ViewerImage {
   id: string;
@@ -116,6 +118,9 @@ export function ImageViewer({
   const [index, setIndex] = useState(() => Math.min(Math.max(start, 0), images.length - 1));
   const [view, setView] = useState<View>(IDENTITY);
   const [editing, setEditing] = useState(false);
+  useEffect(() => {
+    if (attach) void ImageEditor.preload().catch(() => {});
+  }, [attach]);
   const [loadIssue, setLoadIssue] = useState<Record<string, "fallback" | "failed">>({});
   const chat = useChatActions();
   const [note, setNote] = useState<{ image: NonNullable<ViewerImage["image"]>; draftKey: string; number: number; anchor: CommentBarAnchor } | null>(null);
@@ -126,6 +131,7 @@ export function ImageViewer({
   const usingFallback = loadIssue[cur.id] === "fallback";
   const failed = loadIssue[cur.id] === "failed";
   const previewSrc = (usingFallback && cur.previewFallback) || cur.src;
+  const signedPreviewSrc = useSignedURL(previewSrc);
   const many = images.length > 1;
   // Back (a phone's back gesture) closes the viewer, not the chat under it
   const narrow = useMedia(NARROW);
@@ -159,7 +165,7 @@ export function ImageViewer({
     const el = picture.current;
     if (el?.complete && el.naturalWidth) setNatural({ width: el.naturalWidth, height: el.naturalHeight });
     else setComing(cur.id);
-  }, [cur.id, previewSrc]);
+  }, [cur.id, signedPreviewSrc]);
   // room: the content box the picture fits in, where it starts (the padding) and the whole area a zoomed one may fill
   const [room, setRoom] = useState<{ width: number; height: number; left: number; top: number; outerWidth: number; outerHeight: number } | null>(null);
   useLayoutEffect(() => {
@@ -255,7 +261,7 @@ export function ImageViewer({
 
   const copy = async () => {
     try {
-      const blob = await (await fetch(previewSrc)).blob();
+      const blob = await (await fetchWithAuth(previewSrc)).blob();
       // the clipboard takes PNG everywhere; other types are converted first
       const png = blob.type === "image/png" ? blob : await toPNG(blob);
       await navigator.clipboard.write([new ClipboardItem({ "image/png": png })]);
@@ -267,7 +273,7 @@ export function ImageViewer({
 
   const download = async () => {
     try {
-      const response = await fetch(cur.src);
+      const response = await fetchWithAuth(cur.src);
       if (!response.ok) throw new Error(`Image download failed: HTTP ${response.status}`);
       const blob = await response.blob();
       const url = URL.createObjectURL(blob);
@@ -319,9 +325,14 @@ export function ImageViewer({
       }
       return;
     }
-    const target = safeWebURL(raw) ?? safeApiPath(raw);
-    if (!target) return;
-    window.open(target, "_blank", "noopener,noreferrer");
+    const webTarget = safeWebURL(raw);
+    if (webTarget) {
+      window.open(webTarget, "_blank", "noopener,noreferrer");
+      return;
+    }
+    const apiTarget = safeApiPath(raw);
+    if (!apiTarget) return;
+    openHubFileInNewTab(apiTarget, { name: cur.name });
   };
 
   // the bottom bar; more than three don't fit a phone with their words, so there they are icons
@@ -368,9 +379,9 @@ export function ImageViewer({
       <div inert={Boolean(note)} data-viewer-backdrop className="flex h-14 shrink-0 items-center gap-2 px-3">
         <RoundButton icon="x" label={t("chat-imageviewer.close")} onClick={onClose} />
         <div data-viewer-backdrop className="flex-1" />
-        {cur.label && <span className="min-w-0 truncate text-[13px] font-medium">{cur.label}</span>}
+        {cur.label && <span className="selection-inverted min-w-0 truncate text-[13px] font-medium">{cur.label}</span>}
         {many && (
-          <span className="shrink-0 rounded-full bg-white/15 px-3 py-1 text-[12.5px] font-medium tabular-nums whitespace-nowrap" aria-live="polite">
+          <span className="selection-inverted shrink-0 rounded-full bg-white/15 px-3 py-1 text-[12.5px] font-medium tabular-nums whitespace-nowrap" aria-live="polite">
             {index + 1} / {images.length}
           </span>
         )}
@@ -468,12 +479,12 @@ export function ImageViewer({
         }}
       >
         {failed ? (
-          <span className="text-[13px] text-white/70">{t("chat-imageviewer.unreadable")}</span>
-        ) : (
+          <span className="selection-inverted text-[13px] text-white/70">{t("chat-imageviewer.unreadable")}</span>
+        ) : (!isHubApiURL(previewSrc) || signedPreviewSrc) ? (
           <img
             key={`${cur.id}:${usingFallback}`}
             ref={picture}
-            src={previewSrc}
+            src={signedPreviewSrc}
             alt=""
             draggable={false}
             onLoad={(e) => setNatural({ width: e.currentTarget.naturalWidth, height: e.currentTarget.naturalHeight })}
@@ -489,7 +500,7 @@ export function ImageViewer({
                 : {}),
             }}
           />
-        )}
+        ) : null}
         {coming === cur.id && !natural && !failed && (
           <div role="status" className="pointer-events-none absolute inset-0 flex items-center justify-center">
             <Spinner size={20} />
@@ -537,7 +548,14 @@ export function ImageViewer({
         />
       )}
       {editing && attach && (
-        <Suspense fallback={null}>
+        <Suspense
+          fallback={
+            <div role="status" data-editor-loading className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center">
+              <Spinner size={20} />
+              <span className="sr-only">{t("common.loading")}</span>
+            </div>
+          }
+        >
           <ImageEditor
             src={cur.src}
             doneTitle={t("chat-imageviewer.add_to_composer")}
@@ -603,7 +621,7 @@ function BarButton({ ref, icon, label, onClick, disabled, compact }: { ref?: Ref
       disabled={disabled}
       title={compact ? label : undefined}
       className={cx(
-        "touch-hit flex h-9 items-center gap-1.5 rounded-full bg-white/15 px-4 text-[13px] font-medium whitespace-nowrap transition-[background-color,transform] hover:bg-white/25 active:scale-[0.97] disabled:opacity-40",
+        "selection-inverted touch-hit flex h-9 items-center gap-1.5 rounded-full bg-white/15 px-4 text-[13px] font-medium whitespace-nowrap transition-[background-color,transform] hover:bg-white/25 active:scale-[0.97] disabled:opacity-40",
         compact && "max-sm:size-11 max-sm:justify-center max-sm:px-0",
       )}
     >

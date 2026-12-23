@@ -25,7 +25,7 @@ var ompOfflineMethods = map[string]bool{
 }
 
 // ompDiskReadMethods are the read-only calls that may resolve a session outside the recent 7-day / 80-row scan via
-// the uncapped catalog (sessions.history wave 2). Control and send calls keep the recent lookup and its live-pane
+// the uncapped sessions.history catalog. Control and send calls keep the recent lookup and its live-pane
 // guards, because resuming drives a real terminal.
 var ompDiskReadMethods = map[string]bool{
 	"session.items": true, "session.item": true, "session.image": true, "session.visualization": true,
@@ -75,7 +75,7 @@ func (n *Node) ompOfflineCalls(ctx context.Context, method, id string, params js
 	case "session.send": // resumed in herdr, then the message goes there (ompresume.go)
 		// One resume at a time: a second send (a quick double tap, two phones) waits for the first and goes to the omp
 		// it started, rather than opening a second tab with another omp on the same session file.
-		release := n.recovery.lock(id)
+		release := n.execution().Recovery().Take(id)
 		defer release()
 		if r, owner, ok := n.runtimes.rowOf(id); ok && owner != nil && r.Status != proto.StatusOffline {
 			res, err, _ := n.runtimeHandle(ctx, owner, "session.send", params)

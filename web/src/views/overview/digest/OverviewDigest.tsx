@@ -2,8 +2,9 @@
 // server's stable reason labels and click-through to the to-do/decision/task, plus theme-cluster cards with a
 // switchable grouping axis (category/direction/project) and lazy ExtensionChart distributions. All scoring and
 // grouping is the Go overviewdigest package; this component only fetches, localizes and renders.
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { formatDate, t } from "../../../i18n";
+import { onHubEvent } from "../../../lib/store";
 import { href, onLinkClick } from "../../../lib/router";
 import { cx } from "../../../ui/atoms";
 import { Icon } from "../../../ui/icons";
@@ -14,12 +15,19 @@ import type { DigestAxis, DigestPriorityItem, DigestReason, OverviewDigest } fro
 import { DIGEST_AXES, clustersOf, topNOf } from "./digest-types";
 import {
   CLUSTER_UNGROUPED,
+  bucketKey,
   durationPart,
   digestRoute,
   kindKey,
   reasonCount,
   reasonKey,
 } from "./digest-model";
+
+/** Trailing debounce for hub-event refetches, the cap on how long a continuous event stream may defer one, and the
+ *  visible-tab poll that re-scores ages. */
+const DIGEST_REFRESH_DEBOUNCE_MS = 250;
+const DIGEST_REFRESH_MAX_WAIT_MS = 2_000;
+const DIGEST_POLL_MS = 60_000;
 
 export function OverviewDigest() {
   const [axis, setAxis] = useState<DigestAxis>("category");
@@ -29,26 +37,90 @@ export function OverviewDigest() {
   const [failed, setFailed] = useState(false);
   const [selectedKey, setSelectedKey] = useState<string>("");
   const [showHistory, setShowHistory] = useState(false);
+  // A background refresh (hub event, minute poll) keeps the last good digest of the same axis on screen: a failure
+  // then only marks it stale instead of replacing it with the blocking error. An axis switch still loads/fails loudly.
+  const [stale, setStale] = useState(false);
+  const loadedAxis = useRef<DigestAxis | null>(null);
+  const requestSeq = useRef(0);
 
   useEffect(() => {
+    const seq = ++requestSeq.current;
     let alive = true;
-    setLoading(true);
-    setFailed(false);
+    const background = loadedAxis.current === axis;
+    if (!background) {
+      setLoading(true);
+      setFailed(false);
+      setStale(false);
+    }
     fetchOverviewDigest(axis, 10)
       .then((d) => {
-        if (!alive) return;
+        if (!alive || seq !== requestSeq.current) return;
+        loadedAxis.current = axis;
         setDigest(d);
+        setFailed(false);
+        setStale(false);
       })
       .catch(() => {
-        if (alive) setFailed(true);
+        if (!alive || seq !== requestSeq.current) return;
+        if (background) setStale(true);
+        else setFailed(true);
       })
       .finally(() => {
-        if (alive) setLoading(false);
+        if (alive && seq === requestSeq.current) setLoading(false);
       });
     return () => {
       alive = false;
     };
   }, [axis, reload]);
+
+  useEffect(() => {
+    // Trailing debounce with a max wait, so a continuous event stream still refreshes at least every
+    // DIGEST_REFRESH_MAX_WAIT_MS. A hidden tab neither polls nor refetches; it catches up once when shown again.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let firstAt = 0;
+    let missedWhileHidden = false;
+    const hidden = () => typeof document !== "undefined" && document.visibilityState === "hidden";
+    const fire = () => {
+      timer = undefined;
+      firstAt = 0;
+      if (hidden()) {
+        missedWhileHidden = true;
+        return;
+      }
+      setReload((n) => n + 1);
+    };
+    const scheduleReload = () => {
+      if (hidden()) {
+        missedWhileHidden = true;
+        return;
+      }
+      const now = Date.now();
+      if (timer) clearTimeout(timer);
+      else firstAt = now;
+      timer = setTimeout(fire, Math.max(0, Math.min(DIGEST_REFRESH_DEBOUNCE_MS, firstAt + DIGEST_REFRESH_MAX_WAIT_MS - now)));
+    };
+    const onVisibility = () => {
+      if (!hidden() && missedWhileHidden) {
+        missedWhileHidden = false;
+        scheduleReload();
+      }
+    };
+    const unsubscribe = [
+      onHubEvent("todos", scheduleReload),
+      onHubEvent("interaction_resolved", scheduleReload),
+      onHubEvent("assistant_notifications", scheduleReload),
+      onHubEvent("assistant_schedule", scheduleReload),
+      onHubEvent("hello", scheduleReload),
+    ];
+    const ageTimer = setInterval(scheduleReload, DIGEST_POLL_MS);
+    if (typeof document !== "undefined") document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      if (timer) clearTimeout(timer);
+      clearInterval(ageTimer);
+      if (typeof document !== "undefined") document.removeEventListener("visibilitychange", onVisibility);
+      unsubscribe.forEach((off) => off?.());
+    };
+  }, []);
 
   const topN = topNOf(digest);
   const allClusters = clustersOf(digest);
@@ -121,6 +193,19 @@ export function OverviewDigest() {
         </div>
       )}
 
+      {!loading && !failed && stale && (
+        <div data-overview-digest-stale className="flex items-center gap-2 pb-1 text-submeta text-ink-3">
+          <span>{t("overview-digest.error_load")}</span>
+          <button
+            type="button"
+            onClick={() => setReload((n) => n + 1)}
+            className="inline-flex items-center gap-1 rounded-control px-1.5 py-0.5 font-medium text-ink-2 transition-colors hover:bg-hover hover:text-ink"
+          >
+            <Icon name="retry" size={12} stroke={2.2} />
+            {t("overview-digest.retry")}
+          </button>
+        </div>
+      )}
       {!loading && !failed && (
         <>
           {topN.length === 0 ? (
@@ -221,6 +306,11 @@ function AxisSwitch({ axis, onChange }: { axis: DigestAxis; onChange: (a: Digest
 
 function TopNRow({ item, rank }: { item: DigestPriorityItem; rank: number }) {
   const route = digestRoute(item);
+  const recheck = Boolean(item.recheck);
+  // Where the item stands now (its board section: who acts next) and which direction chat owns it, shown apart
+  // from the reasons it ranks (overdue, waiting age, ...).
+  const status = item.board_bucket ? bucketKey(item.board_bucket) : null;
+  const owner = item.direction_label?.trim();
   const waiting = item.waiting_seconds ? durationPart(item.waiting_seconds) : null;
   const observedAt = item.observed_at && Number.isFinite(Date.parse(item.observed_at)) ? item.observed_at : undefined;
   const body = (
@@ -233,13 +323,32 @@ function TopNRow({ item, rank }: { item: DigestPriorityItem; rank: number }) {
           <span className="shrink-0 rounded bg-field px-1.5 py-0.5 text-submeta font-medium text-ink-3">
             {t(kindKey(item.kind))}
           </span>
-          <span className="min-w-0 truncate text-meta font-medium text-ink">{item.title || item.id}</span>
+          <span className={cx("min-w-0 truncate text-meta font-medium", recheck ? "text-ink-2" : "text-ink")}>{item.title || item.id}</span>
           {item.blocked_children ? (
             <span className="shrink-0 text-submeta text-ink-3">
               {t("overview-digest.blocked_badge", { count: item.blocked_children })}
             </span>
           ) : null}
         </div>
+        {(status || owner || recheck) && (
+          <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-submeta text-ink-3">
+            {recheck ? (
+              <span data-digest-recheck className="shrink-0 rounded-full border border-line px-1.5 font-medium text-ink-2">
+                {t("overview-digest.recheck_badge")}
+              </span>
+            ) : null}
+            {status ? (
+              <span data-digest-status={item.board_bucket} className="shrink-0">
+                {t("overview-digest.status_label", { status: t(status) })}
+              </span>
+            ) : null}
+            {owner ? (
+              <span data-digest-owner className="min-w-0 truncate" title={owner}>
+                {t("overview-digest.owner_label", { name: owner })}
+              </span>
+            ) : null}
+          </div>
+        )}
         <div className="mt-1 flex flex-wrap items-center gap-1.5">
           {(item.reasons ?? []).map((r) => (
             <ReasonChip key={r.code} reason={r} />
@@ -260,7 +369,7 @@ function TopNRow({ item, rank }: { item: DigestPriorityItem; rank: number }) {
   const rowClass = "flex items-start gap-3 rounded-card px-2 py-2 transition-colors";
   if (!route) {
     return (
-      <li className={rowClass} data-digest-item={item.id}>
+      <li className={rowClass} data-digest-item={item.id} data-digest-recheck-row={recheck || undefined}>
         {body}
       </li>
     );
@@ -272,6 +381,7 @@ function TopNRow({ item, rank }: { item: DigestPriorityItem; rank: number }) {
         onClick={(e) => onLinkClick(e, route)}
         className={cx(rowClass, "hover:bg-hover")}
         data-digest-item={item.id}
+        data-digest-recheck-row={recheck || undefined}
       >
         {body}
       </a>

@@ -5,31 +5,23 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/hub/clientop"
 	"github.com/nwverse/persona/server/internal/nodeproto"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // ---- calls through the manager ----
 
-// deviceBusMethod keeps cancellation scoped to guarded retirement, long file operations, and
-// side-effect-free read-only queries (devices.read_call, #18578).
 func deviceBusMethod(method string) buswire.Method[devicewire.NodeCall, json.RawMessage] {
-	if method == nodeproto.StopIfIdle {
-		return devicewire.RetireCallMethod
-	}
-	if method == "file.copy" || method == "file.zip" {
-		return devicewire.FileCallMethod
-	}
-	if devicewire.IsReadCallMethod(method) {
-		return devicewire.ReadCallMethod
-	}
-	return devicewire.CallMethod
+	return devicewire.BusMethod(method)
 }
 
 // busNode is a machine's node as the hub reaches it: through the manager.
@@ -40,9 +32,15 @@ type busNode struct {
 }
 
 func (b *busNode) Call(ctx context.Context, method string, params, out any) error {
+	if b.h.isRevokedID(b.id) {
+		return &rpc.Error{Code: "machine_revoked", Message: "machine is revoked"}
+	}
 	owner := b.h.machineOwner(b.id)
+	if route, ok := ctx.Value(sendRouteKey{}).(sendRoute); ok && method == "session.send" && route.owner != owner {
+		return b.h.sendOwnerChanged(ctx)
+	}
 	if caller, ok := callerOf(ctx); ok && caller != owner { // a manager's device.call, the machine moved since its check
-		return &rpc.Error{Code: devicewire.CodeNoDevice, Message: fmt.Sprintf("%s on machine %q: another manager's now", clip(method, 64), clip(b.id, 64))}
+		return b.h.otherManagersMachine(b.id, fmt.Sprintf("%s on machine %q: another manager's now", clip(method, 64), clip(b.id, 64)))
 	}
 	if err := b.h.waitDevicesFor(ctx, owner); err != nil {
 		return fmt.Errorf("%s: %w", b.id, err)
@@ -57,7 +55,7 @@ func (b *busNode) Call(ctx context.Context, method string, params, out any) erro
 	if err != nil {
 		return err
 	}
-	p := devicewire.NodeCall{MachineID: b.id, Method: method, Params: raw, StreamVersion: streamVersion}
+	p := devicewire.NodeCall{MachineID: b.id, Method: method, Params: raw, StreamVersion: streamVersion, ContentTaintAttested: contentTaintAttested(ctx)}
 	if method == "session.interrupt" {
 		attachNodeCaller(ctx, &p)
 	}
@@ -91,9 +89,8 @@ func (b *busNode) Call(ctx context.Context, method string, params, out any) erro
 	}
 	res, err := buswire.Call(ctx, caller, busMethod, p)
 	var rpcErr *rpc.Error
-	if (busMethod == devicewire.FileCallMethod || busMethod == devicewire.ReadCallMethod) && errors.As(err, &rpcErr) && rpcErr.Code == bus.CodeUnknownMethod {
-		// An older manager rejects file_call / read_call before reaching the node. Preserve legacy
-		// behavior by falling back to devices.call only on this explicit unknown-method refusal.
+	if errors.As(err, &rpcErr) && (((busMethod == devicewire.FileCallMethod || busMethod == devicewire.ReadCallMethod) && rpcErr.Code == bus.CodeUnknownMethod) ||
+		(busMethod == devicewire.RetireCallMethod && nodeproto.FallsBackToLegacyCall(method) && rpcErr.Code == bus.CodeInvalidParams && strings.Contains(rpcErr.Message, "devices.retire_call requires"))) {
 		res, err = buswire.Call(ctx, caller, devicewire.CallMethod, p)
 	}
 	if err != nil {
@@ -171,6 +168,9 @@ func deviceError(id string, err error) error {
 	case devicewire.CodeNodeClosed:
 		return &nodeError{msg: re.Message, kind: rpc.ErrDropped}
 	case devicewire.CodeDeadline:
+		if clientop.DeadlineDeliveredNone(re) {
+			return err
+		}
 		return &nodeError{msg: re.Message, kind: context.DeadlineExceeded}
 	}
 	return err
@@ -188,9 +188,9 @@ func modesActor(ctx context.Context) *devicewire.Actor {
 	pr := principalOf(ctx)
 	switch {
 	case pr.Role == roleExtension:
-		return &devicewire.Actor{Kind: "extension", Extension: rowText(pr.Extension, 128)}
+		return &devicewire.Actor{Kind: "extension", Extension: proto.BoundedListText(pr.Extension, 128)}
 	case pr.ID == "":
 		return &devicewire.Actor{Kind: "hub"}
 	}
-	return &devicewire.Actor{Kind: "device", DeviceID: rowText(pr.ID, 128), DeviceName: rowText(pr.Name, 128)}
+	return &devicewire.Actor{Kind: "device", DeviceID: proto.BoundedListText(pr.ID, 128), DeviceName: proto.BoundedListText(pr.Name, 128)}
 }

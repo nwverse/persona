@@ -32,6 +32,47 @@ type MetricSample struct {
 	// Antigravity companion's shared worker pool: the admission gate waits instead of starting a task on a launcher
 	// whose pool is full (#23413). Empty from older nodes and runtimes; the latest sample only, not kept.
 	RuntimePools []RuntimePool `json:"runtime_pools,omitempty"`
+	// Disks are the writable disks the health read looked at (sysmon.HealthDisks: the ones holding Persona's data, the
+	// latest starts' directories, the home and temporary directories and Linux's root), each with its free space: the
+	// admission gate's free-disk line reads them (min_free_disk_bytes). Empty from older nodes, which the line then
+	// skips, never reading it as no space; the latest sample only, not kept.
+	Disks []DiskSpace `json:"disks,omitempty"`
+	// External is the optional node-local heavy-task peak and host/parent memory summary. Nil on older nodes and when
+	// no signal is configured or readable; the Hub then keeps its ordinary admission behavior.
+	External *ExternalSignalSample `json:"external,omitempty"`
+	// ReceivedAt is when the manager received this sample (local monotonic-carrying clock; never sent on the wire).
+	ReceivedAt time.Time `json:"-"`
+}
+
+// ObservedAt returns the manager-local receipt time when present, falling back to the node's Unix timestamp T.
+func (s MetricSample) ObservedAt() time.Time {
+	if !s.ReceivedAt.IsZero() {
+		return s.ReceivedAt
+	}
+	if s.T > 0 {
+		return time.Unix(s.T, 0)
+	}
+	return time.Time{}
+}
+
+// ExternalSignalSample is the small Hub-facing summary of files the node reads locally. Present distinguishes a real
+// zero available-memory reading from an absent signal. SampleUnix is the document's own timestamp or file mtime.
+type ExternalSignalSample struct {
+	HeavyPresent       bool  `json:"heavy_present,omitempty"`
+	HeavyReservedBytes int64 `json:"heavy_reserved_bytes,omitempty"`
+	HeavySampleUnix    int64 `json:"heavy_sample_unix,omitempty"`
+	HostPresent        bool  `json:"host_present,omitempty"`
+	HostAvailableBytes int64 `json:"host_available_bytes,omitempty"`
+	HostSampleUnix     int64 `json:"host_sample_unix,omitempty"`
+}
+
+// DiskSpace is one writable disk of a computer: its mount point, what of the computer's it holds (DiskHolds…, the most
+// important first), and its free and total bytes (free like df's available, so used is Total − Free).
+type DiskSpace struct {
+	Mount string   `json:"mount"`
+	Holds []string `json:"holds,omitempty"`
+	Free  int64    `json:"free"`
+	Total int64    `json:"total"`
 }
 
 // RuntimePool is one runtime's bounded pool of workers on a computer: at most Limit run at once, Busy hold a slot now

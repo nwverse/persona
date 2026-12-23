@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -26,8 +27,9 @@ import (
 // costs per accepted task, by the supervisor's model and effort, is read with them (availability_supervision.go).
 //
 // GET /api/v1/assistant/availability reads them. It is a route of its own, not part of #4601's north-star read
-// (north_star.go): that one reads a single day from the database alone, this one a window of days plus the queues and
-// the acceptance book as the running manager has them. Its top-level fields do not collide with the north star's.
+// (northstar/north_star.go): that one reads a single day from the database alone, this one a window of days plus the
+// queues and the acceptance book as the running manager has them. Its top-level fields do not collide with the north
+// star's.
 const (
 	// ReplyWaitEvent: the owner's message to an assistant conversation got its first reply text. Detail: state (what the
 	// conversation was doing when the message came, the wait* constants), wait (seconds), main, open_tasks (the open
@@ -120,7 +122,7 @@ type availWait struct {
 }
 
 // waitBook is what the metrics need between two events, in memory: a restart loses the waits under way. The rounds
-// are the root's book beside it (the root's availability_wire.go).
+// are the root's book beside it (availBook in conversations.go).
 type waitBook struct {
 	mu     sync.Mutex
 	known  map[[2]string]bool       // the conversations an input was noted for: assistant conversations
@@ -162,9 +164,10 @@ func (c *Component) AvailInput(machine, session, source string, now time.Time) {
 	b.inputs[k] = availInput{source: source, until: now.Add(AvailInputFor)}
 }
 
-// AvailStartedBy: the manager itself started machine's assistant conversation session for source (the background
-// supervisor, supervise_background.go). Its first round is that source's, not RoundOther as a new conversation's
-// is: the id is known only once the start answered, by when the round may already have been seen starting.
+// AvailStartedBy: machine's assistant conversation session was just started for source: by the manager itself (the
+// background supervisor, supervise_background.go) or for the owner (RoundOwner, start.go launchAppConversation). Its
+// first round is that source's, not RoundOther as a new conversation's is: the id is known only once the start
+// answered, by when the round may already have been seen starting, or even ending.
 func (c *Component) AvailStartedBy(machine, session, source string, now time.Time) {
 	if machine == "" || session == "" || source == "" {
 		return
@@ -558,6 +561,9 @@ type AvailabilityStats struct {
 	// their rework rounds; per day and supervisor conversation, the tasks accepted next to the output
 	// tokens it generated (availability_supervision.go, #5086).
 	Supervision supervisionStats `json:"supervision"`
+	// Rework: per collaboration tier and the worker model/effort that actually did the task, dispatches, first-pass
+	// rate, average rework rounds, escalations and mean duration (rework_stats.go, #31963).
+	Rework reworkStats `json:"rework"`
 }
 
 type replyWaits struct {
@@ -628,7 +634,7 @@ const (
 	AskWhoExpired    = "expired"   // ended because nobody answered it in time
 )
 
-// TaskAsk is one answered task card of the acceptance book (availAsks, availability_wire.go), for
+// TaskAsk is one answered task card of the acceptance book (availAsks in conversations.go), for
 // SummarizeAvailability.
 type TaskAsk struct {
 	Kind, Who string  `json:"-"`
@@ -649,7 +655,7 @@ func waitsOf(v []float64) waitStats {
 func SummarizeAvailability(hours int, since time.Time, events []db.WorkEvent, loc *time.Location, asks []TaskAsk, queued []QueuedNow) AvailabilityStats {
 	out := AvailabilityStats{Hours: hours, ReplyWait: replyWaits{All: map[string]replyWaitStats{}, Main: map[string]replyWaitStats{}, MainDays: []replyWaitDay{}},
 		BackgroundShare: []roundDay{}, QueueWait: queueWaits{ByKind: map[string]queueWaitStats{}, MainByKind: map[string]queueWaitStats{}, QueuedNow: queued},
-		AskOutcome: map[string]map[string]waitStats{}}
+		AskOutcome: map[string]map[string]waitStats{}, Rework: reworkStats{ByTierModel: []reworkTierModel{}}}
 	if out.QueueWait.QueuedNow == nil {
 		out.QueueWait.QueuedNow = []QueuedNow{}
 	}
@@ -822,9 +828,13 @@ func SummarizeAvailability(hours int, since time.Time, events []db.WorkEvent, lo
 	return out
 }
 
-func (c *Component) AvailabilityRoutes() {
+func (c *Component) AvailabilityRoutes() { c.AvailabilityRoutesOn(c.host) }
+
+// AvailabilityRoutesOn registers the metrics route through r. Production supplies the kernel-backed route port;
+// component tests supply their fake Host.
+func (c *Component) AvailabilityRoutesOn(r platform.Routes) {
 	// ?hours=168 (the default: a week; at most 30 days, as long as the events are kept).
-	c.host.Handle("GET /api/v1/assistant/availability", func(w http.ResponseWriter, r *http.Request) {
+	r.Handle("GET /api/v1/assistant/availability", func(w http.ResponseWriter, r *http.Request) {
 		if !requestrole.Full(r) {
 			apierr.Write(w, http.StatusForbidden, errors.New("only a full device reads the availability metrics"))
 			return
@@ -844,7 +854,16 @@ func (c *Component) AvailabilityRoutes() {
 			apierr.Write(w, http.StatusServiceUnavailable, err)
 			return
 		}
-		apierr.WriteJSON(w, SummarizeAvailability(hours, since, events, c.host.Location(r.Context()), c.host.TaskAsks(r.Context(), since),
-			c.host.QueuedConversations(r.Context(), now)))
+		stats := SummarizeAvailability(hours, since, events, c.host.Location(r.Context()), c.host.TaskAsks(r.Context(), since),
+			c.host.QueuedConversations(r.Context(), now))
+		// The worker tier/model cells come from model_routing, the same dispatch record the ladder will act on.
+		if st := c.host.Store(); st != nil {
+			if reader, ok := st.(modelRoutingReader); ok {
+				if routings, rerr := reader.ModelRoutings(r.Context(), "", since); rerr == nil {
+					stats.Rework = SummarizeRework(since, routings, events)
+				}
+			}
+		}
+		apierr.WriteJSON(w, stats)
 	})
 }

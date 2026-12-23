@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -24,30 +25,25 @@ import (
 func TestInboxMailReplyTargetConflict(t *testing.T) {
 	h := newInboxHub(t)
 	mux := h.routes()
-	item := &InboxItem{ID: "mail-item", Mail: &InboxMail{AccountID: "account", Mailbox: "INBOX", UIDs: []uint32{7}, MessageID: "original@example.com", From: MailAddress{Email: "sender@example.com"}}}
+	item := &InboxItem{ID: "mail-item", Mail: &InboxMail{AccountID: "account", Mailbox: "INBOX", UIDs: []uint32{7}, MessageID: "original@example.com", From: MailAddress{Email: "sender@example.com"}}, HandedDrafts: []string{"Can we talk on Friday?"}}
 	if err := h.Service.inboxReady(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	waitNeedsYouIdle(t, h.Service)
-	h.Service.inbox.items[item.ID] = item
-	get := httptest.NewRecorder()
-	mux.ServeHTTP(get, httptest.NewRequest(http.MethodGet, "/api/v1/inbox/mail-item", nil))
-	var detail struct {
-		ReplyTarget inboxMailTarget `json:"reply_target"`
+	h.putItems(item)
+	code, out := inboxCall(t, mux, http.MethodGet, "/api/v1/inbox/mail-item", "")
+	target, _ := out["reply_target"].(map[string]any)
+	version, _ := target["version"].(string)
+	if code != http.StatusOK || target["uid"] != float64(7) || version == "" {
+		t.Fatalf("target: %d %v", code, out)
 	}
-	if err := json.Unmarshal(get.Body.Bytes(), &detail); err != nil || detail.ReplyTarget.UID != 7 || detail.ReplyTarget.Version == "" {
-		t.Fatalf("target: %s %v", get.Body, err)
-	}
-	version := detail.ReplyTarget.Version
 	item.Mail.UIDs = append(item.Mail.UIDs, 8)
 	for _, body := range []string{
 		`{"text":"reply","expected_uid":7}`,
 		`{"text":"reply","expected_version":"` + version + `"}`,
 	} {
-		response := httptest.NewRecorder()
-		mux.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/api/v1/inbox/mail-item/reply", strings.NewReader(body)))
-		if response.Code != 409 || !strings.Contains(response.Body.String(), `"code":"mail_reply_target_changed"`) || !strings.Contains(response.Body.String(), `"delivered":"none"`) || item.DoneAt != nil {
-			t.Fatalf("conflict: %d %s", response.Code, response.Body)
+		if code, out := inboxCall(t, mux, "POST", "/api/v1/inbox/mail-item/reply", body); code != 409 || out["code"] != "mail_reply_target_changed" || out["delivered"] != "none" || item.DoneAt != nil {
+			t.Fatalf("conflict: %d %v", code, out)
 		}
 	}
 	// Changing the recipient without changing the UID must invalidate the version too.
@@ -59,19 +55,25 @@ func TestInboxMailReplyTargetConflict(t *testing.T) {
 	h.in.mail = &fakeMail{} // the hub's mail sends the reply (inbox.reply_mail)
 	current := mailTarget(*item)
 	body, _ := json.Marshal(map[string]any{"text": "reply", "expected_uid": current.UID, "expected_version": current.Version})
-	response := httptest.NewRecorder()
-	mux.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/api/v1/inbox/mail-item/reply", strings.NewReader(string(body))))
-	if response.Code != http.StatusOK || len(h.in.mail.sent) != 1 || item.DoneBy != "replied" {
-		t.Fatalf("confirmed reply: %d %s, sends=%d", response.Code, response.Body, len(h.in.mail.sent))
+	if code, out := inboxCall(t, mux, "POST", "/api/v1/inbox/mail-item/reply", string(body)); code != http.StatusOK || len(h.in.mail.sent) != 1 || item.DoneBy != "replied" || item.HandedDrafts != nil {
+		t.Fatalf("confirmed reply: %d %v, sends=%d, handed drafts kept past the send %q", code, out, len(h.in.mail.sent), item.HandedDrafts)
 	}
-	if s := h.in.mail.sent[0]; s["account_id"] != "account" || s["uid"] != float64(7) || s["mailbox"] != "INBOX" || s["text"] != "reply" {
+	if s := h.in.mail.sent[0]; s["account_id"] != "account" || s["uid"] != float64(7) || s["mailbox"] != "INBOX" || s["text"] != "reply" || s["draft"] != nil {
 		t.Fatalf("the reply asked of the hub: %v", s)
 	}
-	// Legacy callers continue to send without target validation.
-	response = httptest.NewRecorder()
-	mux.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/api/v1/inbox/mail-item/reply", strings.NewReader(`{"text":"legacy"}`)))
-	if response.Code != http.StatusOK || len(h.in.mail.sent) != 2 {
-		t.Fatalf("legacy reply: %d %s", response.Code, response.Body)
+	// Legacy callers send without target validation. With no reply policy a plain /reply of the suggestion (agent.draft) or of a draft POST
+	// /draft handed the composer since the last send is still the model's (#28305); short words, or another answer under the same quote, are the owner's.
+	ai, quote := "Thanks for the report, I will send the updated invoice tomorrow morning.", "> The invoice for November went to the old address and its date was wrong. Could you check?\n\n"
+	// Each carries the tone card it was written with (#28985): the suggestion's, the handed draft's; "OK" was handed with none.
+	for i, c := range [][2]string{{quote + ai, "map[authored:model surface:inbox_suggestion tone_card:tc_00000000000000f1 tone_card_version:3]"}, {"Thanks for the report! I'll send the updated invoice tomorrow.", "map[authored:model_edited surface:inbox_suggestion tone_card:tc_00000000000000f1 tone_card_version:3]"},
+		{"Can we move the call to Friday afternoon?", "map[authored:model_edited surface:inbox_draft tone_card:tc_00000000000000f2]"}, {"Something else entirely.", "<nil>"}, {"OK", "<nil>"}, {quote + "Please hold the payment until I approve it.", "<nil>"}, {"Please hold the payment until I approve it.\n\nOn Mon, Dec 7, 2026 at 9:00 AM Billing <billing@example.com> wrote:\n" + ai, "<nil>"}} {
+		h.Service.inbox.mu.Lock() // the "Needs you" teller the last reply started reads the item on a goroutine of its own
+		item.Suggestion, item.Agent = &InboxSuggestion{Version: 1, Kind: SuggestReply, Text: quote + ai, ToneCard: proto.ToneCardRef{ID: "tc_00000000000000f1", Version: 3}}, &InboxAgent{State: AgentDrafted, Draft: quote + ai}
+		item.HandedDrafts, item.HandedCards = outboundvoice.HandDraftWith([]string{"OK"}, nil, "Can we move the call to Friday afternoon instead?", proto.ToneCardRef{ID: "tc_00000000000000f2"})
+		h.Service.inbox.mu.Unlock()
+		if code, out := inboxCall(t, mux, "POST", "/api/v1/inbox/mail-item/reply", fmt.Sprintf(`{"text":%q}`, c[0])); code != http.StatusOK || len(h.in.mail.sent) != i+2 || fmt.Sprint(h.in.mail.sent[i+1]["draft"]) != c[1] {
+			t.Fatalf("legacy reply %q: %d %v, sent %v", c[0], code, out, h.in.mail.sent[i+1:])
+		}
 	}
 }
 
@@ -157,28 +159,6 @@ func TestInboxMailRoundReadsTheText(t *testing.T) {
 	h.collectInbox(context.Background(), roundPoll)
 	if n := len(h.Service.inboxList(false)); n != 1 {
 		t.Fatalf("%d items after a poll", n)
-	}
-}
-
-func TestInboxRuleTier(t *testing.T) {
-	cases := []struct {
-		it   InboxItem
-		want string
-	}{
-		{InboxItem{Kind: KindDM}, TierAction},
-		{InboxItem{Kind: KindMention}, TierAction},
-		{InboxItem{Kind: KindMention, Lark: &InboxLark{AtAll: true}}, TierFYI},                // only @all: an announcement
-		{InboxItem{Kind: KindMention, Lark: &InboxLark{AtAll: true, AtMe: true}}, TierAction}, // @me as well
-		{InboxItem{Kind: KindGroup}, TierFYI},
-		{InboxItem{Kind: KindBot}, TierNoise},
-		{InboxItem{Kind: KindMail, Mail: &InboxMail{Direct: true}}, TierFYI},
-		{InboxItem{Kind: KindMail, Mail: &InboxMail{}}, TierNoise},
-	}
-	b := newInbox()
-	for i, c := range cases {
-		if got := b.ruleTier(&c.it); got != c.want {
-			t.Errorf("%d: %q, want %q", i, got, c.want)
-		}
 	}
 }
 
@@ -336,9 +316,7 @@ func TestInboxReplyInDoubtIsSentOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	item := &InboxItem{ID: "mail-item", Source: "mail", Kind: KindMail, Last: "7", Mail: &InboxMail{AccountID: "account", Mailbox: "INBOX", UIDs: []uint32{7}}}
-	h.Service.inbox.mu.Lock()
-	h.Service.inbox.items[item.ID] = item
-	h.Service.inbox.mu.Unlock()
+	h.putItems(item)
 	h.in.mail = &fakeMail{}
 	h.in.inDoubt = true
 	code, out := inboxCall(t, mux, "POST", "/api/v1/inbox/mail-item/reply", `{"text":"收到"}`)
@@ -373,9 +351,7 @@ func TestInboxDraftRouteWithoutAModel(t *testing.T) {
 		!strings.Contains(msg, "设置 › 模型供应商") {
 		t.Fatalf("a draft with no model: %d %v", code, out)
 	}
-	h.in.mu.Lock()
-	h.in.models[purposeDraft] = fakeModel(t, "好的，周四给")
-	h.in.mu.Unlock()
+	h.in.setPurposeModel(purposeDraft, fakeModel(t, "好的，周四给"))
 	if code, out := inboxCall(t, h.routes(), "POST", "/api/v1/inbox/lark:f1:11/draft", `{}`); code != http.StatusOK || out["text"] != "好的，周四给" {
 		t.Fatalf("a draft: %d %v", code, out)
 	}
@@ -739,10 +715,10 @@ func TestInboxWriteRestoreKeepsRecords(t *testing.T) {
 // again next round; with the store back it is triaged anew and comes in, stored.
 func TestInboxAdmitRollsBackFailedRows(t *testing.T) {
 	window, timeout := admitWindow, admitTimeout
-	admitWindow, admitTimeout = 50*time.Millisecond, 5*time.Second
+	admitWindow, admitTimeout = 25*time.Millisecond, 5*time.Second
 	t.Cleanup(func() { admitWindow, admitTimeout = window, timeout })
 	model, client := newTriageModel(t, "slow", `{"tier":"action","summary":"示例","reason":"示例"}`)
-	model.delay = 300 * time.Millisecond
+	model.delay = 150 * time.Millisecond // six times the window, as 300 ms were to 50
 	var things []connector.InboxThing
 	for _, n := range []string{"21", "22", "23", "24", "25", "26"} {
 		things = append(things, genericThing("example-org/example-repo#"+n, "a", "示例 "+n))
@@ -757,7 +733,7 @@ func TestInboxAdmitRollsBackFailedRows(t *testing.T) {
 		return n
 	}
 
-	st.writeFails(true)
+	inboxWriteFails(st, true)
 	collectAndAdmit(h)
 	if n := listed(); n != 0 || len(st.ids) != 0 || h.in.kicks != 0 {
 		t.Fatalf("the failed admission stuck: %d listed, stored %v, %d kick(s)", n, st.ids, h.in.kicks)
@@ -768,7 +744,7 @@ func TestInboxAdmitRollsBackFailedRows(t *testing.T) {
 		}
 	}
 
-	st.writeFails(false)
+	inboxWriteFails(st, false)
 	asked := len(model.asked())
 	collectAndAdmit(h)
 	if n := len(model.asked()) - asked; n != triageConcurrency {
@@ -779,28 +755,30 @@ func TestInboxAdmitRollsBackFailedRows(t *testing.T) {
 	}
 }
 
-// A translation whose row could not be written is undone (#4981): the item holds what its row does and nothing is
-// announced. The next pass, with the store back, stores it from the cache: the model is not asked again.
+// A translation whose row could not be written is undone exactly (#4981). The next pass stores it from the cache,
+// without asking the model again.
 func TestInboxTranslateRollsBackAFailedRow(t *testing.T) {
 	h, en, _, translated := translateHub(t)
 	ctx := context.Background()
-	h.st.writeFails(true)
-	h.Service.translateInbox(ctx)
-	h.passOver()
-	h.Service.inbox.mu.Lock()
-	kept := en.Translations
-	h.Service.inbox.mu.Unlock()
-	if kept != nil || h.st.saved(en.ID) || changedTo(h, en.ID) || translated() != 1 {
-		t.Fatalf("the failed translation stuck: %+v (stored %v, %d asked)", kept, h.st.saved(en.ID), translated())
+	b := &h.Service.inbox
+	b.mu.Lock()
+	before := string(itemState(en))
+	b.mu.Unlock()
+	inboxWriteFails(h.st, true)
+	h.translateNow(ctx)
+	b.mu.Lock()
+	after, kept := string(itemState(en)), en.Translations["zh-Hans"]
+	b.mu.Unlock()
+	if kept != nil || before != after || h.st.saved(en.ID) || changedTo(h, en.ID) || translated() != 1 {
+		t.Fatalf("the failed translation did not restore the item: %+v (stored %v, %d asked)", kept, h.st.saved(en.ID), translated())
 	}
 
-	h.st.writeFails(false)
-	h.Service.translateInbox(ctx)
-	h.passOver()
-	h.Service.inbox.mu.Lock()
-	tr := en.Translations["zh-Hans"]
-	h.Service.inbox.mu.Unlock()
-	if tr == nil || tr.Of != en.Last || !h.st.saved(en.ID) || !changedTo(h, en.ID) || translated() != 1 {
+	inboxWriteFails(h.st, false)
+	h.translateNow(ctx)
+	b.mu.Lock()
+	tr, last := en.Translations["zh-Hans"], en.Last
+	b.mu.Unlock()
+	if tr == nil || tr.Of != last || !h.st.saved(en.ID) || !changedTo(h, en.ID) || translated() != 1 {
 		t.Fatalf("the next pass: %+v (stored %v, %d asked)", tr, h.st.saved(en.ID), translated())
 	}
 }
@@ -1217,14 +1195,14 @@ func TestInboxAppliesThingsAFailedSourceCarries(t *testing.T) {
 	}
 }
 
-// failingCollectHub is the test hub, except that collecting the sources now (inbox.collect) fails with err while it
-// is set.
+// failingCollectHub is the test hub's app calls (appCall), except that collecting the sources now (inbox.collect)
+// fails with err while it is set.
 type failingCollectHub struct {
-	Hub
+	Hub Hub
 	err error
 }
 
-func (h *failingCollectHub) AppCall(ctx context.Context, p AppCall) (json.RawMessage, error) {
+func (h *failingCollectHub) appCall(ctx context.Context, p AppCall) (json.RawMessage, error) {
 	if h.err != nil && p.AppID == AppInbox && p.Method == assistantwire.InboxCollect {
 		return nil, h.err
 	}
@@ -1238,7 +1216,7 @@ func TestInboxRefreshSaysWhenTheCollectFailed(t *testing.T) {
 	h := newInboxHub(t)
 	h.addConnector(&inboxConnector{things: []connector.InboxThing{thing("a", time.Now())}}, false)
 	bridge := &failingCollectHub{Hub: h.Service.hub, err: errors.New("hand the round to the manager: context deadline exceeded")}
-	setHub(h.Service, bridge)
+	setHub(h.Service, &hubOver{Hub: bridge.Hub, appCall: bridge.appCall})
 	said := map[any]bool{}
 	for _, l := range []i18n.Lang{i18n.En, i18n.Ja} {
 		status, body := serveJSON(t, h.Service, "POST", "/api/v1/inbox/refresh?sources=all", string(l), `{}`)

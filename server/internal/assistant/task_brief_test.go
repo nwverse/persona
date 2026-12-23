@@ -19,7 +19,7 @@ import (
 // task_plan refuses a writable task without criteria and a read-only one without a goal. Missing time is automatic;
 // a negative override is still invalid. Refusals name what is missing and plan nothing.
 func TestTaskPlanRequiresABrief(t *testing.T) {
-	s, f, _ := briefService(t, "please fix the login crash")
+	s, _, _ := briefService(t, "please fix the login crash")
 	for _, c := range []struct {
 		name string
 		over map[string]any
@@ -41,16 +41,11 @@ func TestTaskPlanRequiresABrief(t *testing.T) {
 			}
 		}
 	}
-	if strings.Contains(func() string {
-		got, _ := tool(t, s, "task_plan", briefTask(map[string]any{"readonly": false, "expect_minutes": -1}))
-		return got
-	}(), "done_when (") {
+	got, _ := tool(t, s, "task_plan", briefTask(map[string]any{"readonly": false, "expect_minutes": -1}))
+	if strings.Contains(got, "done_when (") {
 		t.Fatal("a refusal for an invalid time must not ask for criteria that were given")
 	}
-	s.todos.mu.RLock()
-	n := len(s.todos.todos)
-	s.todos.mu.RUnlock()
-	if n != 0 {
+	if n := todoCount(s); n != 0 {
 		t.Fatalf("%d to-dos were made by refused plans", n)
 	}
 	// A read-only task needs no criteria; a writable one with criteria is planned with an automatic estimate (its card waits).
@@ -62,27 +57,24 @@ func TestTaskPlanRequiresABrief(t *testing.T) {
 		t.Fatal("the read-only plan made no to-do")
 	}
 	// Both plans answer the same request, so the second one says why it is separate work (#18725). The read-only
-	// look's Agent starts in the background; once it is linked the reason is judged, so wait for it rather than race
-	// it (a busy runner linked it first and the fake judge's default answer kept the work on the original Agent).
+	// Wait for the first Agent to link before planning the separate writable task.
 	waitFor(t, "the read-only look's Agent", func() bool { look, _ := todoByTitle(s, "fix the login crash"); return len(look.Agents) == 1 })
 	const reason = "the read-only look stays apart from the fix"
-	f.mu.Lock()
-	f.dispatchSeparation = `{"separate":true,"evidence":"the read-only look stays apart"}`
-	f.mu.Unlock()
 	if got, isErr := tool(t, s, "task_plan", briefTask(map[string]any{"readonly": false, "goal": nil,
 		"distinct_from": []TaskDistinctFrom{{TodoID: first.ID, Reason: reason}}})); isErr {
 		t.Fatalf("writable with criteria and a time: %s", got)
 	}
 }
 
-func TestTaskBriefContractAcrossTodoModes(t *testing.T) {
-	t.Run("memory", func(t *testing.T) { testTaskBriefContractAcrossTodoModes(t, nil) })
-	t.Run("postgres", func(t *testing.T) { testTaskBriefContractAcrossTodoModes(t, todoTestDB(t)) })
+func TestTaskBriefContractWithSavedLabsPreferences(t *testing.T) {
+	t.Run("memory", func(t *testing.T) { testTaskBriefContractWithSavedLabsPreferences(t, nil) })
+	t.Run("postgres", func(t *testing.T) { testTaskBriefContractWithSavedLabsPreferences(t, todoTestDB(t)) })
 }
 
-func testTaskBriefContractAcrossTodoModes(t *testing.T, store Store) {
+func testTaskBriefContractWithSavedLabsPreferences(t *testing.T, store Store) {
 	t.Helper()
 	s, _, _ := briefServiceOn(t, store, "prepare the weekly report")
+	setDeliveryGate(t, s, deliveryGateOff)
 	ctx := t.Context()
 	plan, failed := tool(t, s, "task_plan", briefTask(map[string]any{
 		"goal": "Prepare the weekly report", "done_when": []string{"A draft report is available"},
@@ -100,14 +92,8 @@ func testTaskBriefContractAcrossTodoModes(t *testing.T, store Store) {
 	assertBriefFields := func(brief TaskBrief, fields ...string) {
 		t.Helper()
 		raw, err := json.Marshal(brief)
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, field := range fields {
-			if !strings.Contains(string(raw), field) {
-				t.Fatalf("brief missing %s: %s", field, raw)
-			}
-		}
+		mustDo(t, err)
+		mustContain(t, "brief", string(raw), fields...)
 	}
 	assertBriefFields(brief, `"work_mode":"coordinate"`, `"completion_mode":"draft"`,
 		`"work_mode_now":"coordinate"`, `"completion_mode_now":"draft"`)
@@ -128,16 +114,22 @@ func testTaskBriefContractAcrossTodoModes(t *testing.T, store Store) {
 		t.Fatalf("scope change was not audited: %+v", event)
 	}
 
-	setTodosV2Enabled(t, s, false)
+	setDeliveryGate(t, s, deliveryGateMerged)
+	if _, err := runJSON(t, s, "conv1", "task_scope", map[string]any{
+		"todo_id": todo.ID, "change": "Extend the estimate", "expect_minutes": 60, "why": "Allow time for review",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, task := range []PlanTask{{ReuseTodo: todo.ID}, {Continues: todo.ID}} {
+		tasks := []PlanTask{task}
+		if err := s.planBriefs(ctx, "server", "conv1", tasks); err != nil || tasks[0].Brief.CompletionModeNow != assistantwire.CompletionModeReady {
+			t.Fatalf("reusing a legacy contract: %v, %+v", err, tasks[0].Brief)
+		}
+	}
 	for _, on := range []bool{false, true} {
 		setTodosV2Enabled(t, s, on)
-		if s.settings(ctx).todosV2On() != on {
-			t.Fatalf("todos_v2 did not switch to %t", on)
-		}
 		raw, err := s.todoView(ctx, todo.ID)
-		if err != nil {
-			t.Fatal(err)
-		}
+		mustDo(t, err)
 		var got Todo
 		if err := json.Unmarshal(raw, &got); err != nil || got.Brief == nil {
 			t.Fatalf("todos_v2=%t brief: %s (%v)", on, raw, err)
@@ -163,9 +155,7 @@ func testTaskBriefContractAcrossTodoModes(t *testing.T, store Store) {
 	}
 	if store != nil {
 		restored, _, _ := briefServiceOn(t, store, "")
-		if err := restored.ensureTodosLoaded(ctx); err != nil {
-			t.Fatal(err)
-		}
+		mustDo(t, restored.ensureTodosLoaded(ctx))
 		got, ok := restored.briefOfTodo(todo.ID)
 		if !ok || got.ID != after.ID || got.WorkMode != after.WorkMode || got.CompletionMode != after.CompletionMode ||
 			got.WorkModeNow != after.WorkModeNow || got.CompletionModeNow != after.CompletionModeNow ||
@@ -178,6 +168,18 @@ func testTaskBriefContractAcrossTodoModes(t *testing.T, store Store) {
 func TestTaskBriefContractToolValidationAndAdoption(t *testing.T) {
 	s, f, _ := briefService(t, "prepare the weekly report")
 	secretary(f)
+	for _, mode := range []string{"draft", "ready", "landed"} {
+		if mode == "landed" {
+			setDeliveryGate(t, s, deliveryGateLive)
+		}
+		if got, failed := tool(t, s, "task_plan", briefTask(map[string]any{"completion_mode": mode, "user_requested": true, "audience": "autonomous"})); !failed || !strings.Contains(got, "inherit") {
+			t.Fatalf("task_plan %s: %s", mode, got)
+		}
+		if got, failed := tool(t, s, "agent_supervise", map[string]any{"machine": "box", "session_id": "sec00001", "completion_mode": mode}); !failed || !strings.Contains(got, "inherit") {
+			t.Fatalf("agent_supervise %s: %s", mode, got)
+		}
+	}
+	setDeliveryGate(t, s, deliveryGateMerged)
 	for field, value := range map[string]string{"work_mode": "code", "completion_mode": ""} {
 		if got, failed := tool(t, s, "task_plan", briefTask(map[string]any{field: value})); !failed || !strings.Contains(got, field) {
 			t.Fatalf("task_plan %s = %s", field, got)
@@ -202,10 +204,12 @@ func TestTaskBriefContractToolValidationAndAdoption(t *testing.T) {
 		brief.CompletionMode != assistantwire.CompletionModeVerified || brief.CompletionModeNow != brief.CompletionMode {
 		t.Fatalf("adopted brief = %+v", brief)
 	}
-	if got, failed := tool(t, s, "task_scope", map[string]any{
-		"todo_id": todo.ID, "change": "Revisit the mode", "why": "The scope changed", "completion_mode": "released",
-	}); !failed || !strings.Contains(got, "completion_mode") {
-		t.Fatalf("task_scope with an invalid mode: %s", got)
+	for _, mode := range []string{"released", "inherit", "landed", "draft", "ready"} {
+		if got, failed := tool(t, s, "task_scope", map[string]any{
+			"todo_id": todo.ID, "change": "Revisit the mode", "why": "The owner requested it", "completion_mode": mode,
+		}); !failed || !strings.Contains(got, "completion_mode") {
+			t.Fatalf("task_scope %s: %s", mode, got)
+		}
 	}
 	if got, _ := s.briefOfTodo(todo.ID); len(got.Log) != len(brief.Log) || got.CompletionModeNow != brief.CompletionModeNow {
 		t.Fatalf("invalid scope change was recorded: %+v", got)
@@ -214,6 +218,7 @@ func TestTaskBriefContractToolValidationAndAdoption(t *testing.T) {
 
 func TestScopeContractKeepsOwnerApproval(t *testing.T) {
 	s, f, asked := briefService(t, "Prepare a draft PR. Do not merge it.")
+	setDeliveryGate(t, s, deliveryGateOff)
 	if got, failed := tool(t, s, "task_plan", briefTask(map[string]any{
 		"work_mode": "coordinate", "completion_mode": "draft",
 		"goal": "Prepare a draft PR", "done_when": []string{"A draft PR is available"},
@@ -285,9 +290,8 @@ func TestRiskyTakeOverScopeAbortsAdoption(t *testing.T) {
 		Supervision: &Supervision{Supervisor: "conv1", DoneWhen: []string{"a test covers landscape"}, ExpectMinutes: 30},
 		Agents:      []TodoAgent{{MachineID: "box", SessionID: "agent-old-1"}}})
 	first := todoNow(s, "todo_previous")
-	if _, err := s.ensureTaskBrief(context.Background(), first); err != nil {
-		t.Fatal(err)
-	}
+	_, err := s.ensureTaskBrief(context.Background(), first)
+	mustDo(t, err)
 	f.setSessions("box", proto.Session{SessionID: "agent-old-1", MachineID: "box", Cwd: "/code/app", Agent: "claude",
 		Title: "fix the login crash", Status: proto.StatusIdle, State: proto.StateIdle, UpdatedAt: time.Now()})
 	f.setItems(
@@ -381,9 +385,7 @@ func TestBriefSurvivesTakeOvers(t *testing.T) {
 	}
 	// The to-do as the apps get it: one brief and lineage entry, with all Agents kept in its history.
 	raw, err := s.todoView(context.Background(), third.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, err)
 	var view struct {
 		Brief   *TaskBrief    `json:"brief"`
 		Lineage []LineageStep `json:"lineage"`
@@ -416,6 +418,7 @@ func TestBriefSurvivesTakeOvers(t *testing.T) {
 		t.Fatalf("the refused review recorded a result: %+v", b.Result)
 	}
 	// A complete acceptance has exactly one met check with evidence for each current criterion.
+	reportCleanFindings(t, s, todoNow(s, third.ID))
 	got, isErr := tool(t, s, "task_review", map[string]any{"todo_id": third.ID, "verdict": "accepted",
 		"checks": []map[string]any{
 			{"criterion": "PR merged to main", "met": true, "evidence": "merged"},
@@ -450,20 +453,12 @@ func TestLegacyBriefLineageSurvivesSupersededTaskCancellation(t *testing.T) {
 	s, _, _ := briefService(t, "fix the login crash")
 	ctx := context.Background()
 	first, err := s.createTaskTodo(ctx, "Original fix", "Fix login", "conv1", "", "")
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, err)
 	brief, err := s.ensureTaskBrief(ctx, first)
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, err)
 	second, err := s.createTaskTodo(ctx, "Legacy successor", "Finish login", "conv1", "", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := s.linkTaskBrief(ctx, brief.ID, second.ID, first.ID, "The old Agent stopped"); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, err)
+	mustDo(t, s.linkTaskBrief(ctx, brief.ID, second.ID, first.ID, "The old Agent stopped"))
 	if got, isErr := tool(t, s, "task_review", map[string]any{
 		"todo_id": first.ID, "verdict": "cancelled", "note": "superseded",
 	}); isErr {
@@ -519,6 +514,24 @@ func TestBriefOfAssistantInitiatedWork(t *testing.T) {
 	if got.Request == nil || !got.Request.Truncated || len([]rune(got.Request.Text)) != briefRequestMax || got.Request.MessageID != "m9" ||
 		strings.Contains(got.Request.Text, "snapshot") {
 		t.Fatalf("request = %+v", got.Request)
+	}
+}
+
+func TestBriefOriginAfterPolicyContinuation(t *testing.T) {
+	s, f, asked := briefService(t, "What is on my calendar today?")
+	owner := proto.Item{ID: "owner", Seq: 1, TS: asked, Role: "user", Kind: proto.KindText, Text: "What is on my calendar today?"}
+	wake := proto.Item{ID: "wake", Seq: 2, Role: "system", Kind: proto.KindNotice, Wake: true, Text: "Background task update"}
+	continuation := proto.Item{ID: "policy", Seq: 3, Role: "user", Kind: proto.KindText,
+		Text: prompts.MessageSourceText("Choose a compliant alternative.", &proto.MessageSource{Kind: proto.SourceAutoContinue})}
+	f.setItems(owner, wake, continuation)
+	if got := s.briefOrigin(t.Context(), "server", "conv1"); got.StartedBy != briefByAssistant || got.Trigger != "wake" || got.Request != nil {
+		t.Fatalf("origin = %+v, want a wake without an owner request", got)
+	}
+
+	f.setItems(owner, continuation)
+	if got := s.briefOrigin(t.Context(), "server", "conv1"); got.StartedBy != briefByOwner || got.Request == nil ||
+		got.Request.Text != owner.Text || got.Request.MessageID != owner.ID {
+		t.Fatalf("origin = %+v with request %+v, want owner message %q from %q", got, got.Request, owner.Text, owner.ID)
 	}
 }
 
@@ -705,14 +718,10 @@ func TestBriefReconstructedForOldTasks(t *testing.T) {
 	s, f, _ := briefService(t, "an unrelated later message")
 	ctx := context.Background()
 	todo, err := s.newTodo(ctx, "migrate the logs", "you are taking over a session that stopped half-way", "conv1", "", true)
-	if err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, err)
 	s.superviseTodo(ctx, todo.ID, "conv1", []string{"old logs are gone"}, 45)
 	f.setSessions("box", proto.Session{SessionID: "s9", MachineID: "box", Status: proto.StatusIdle})
-	if err := s.linkTodoAgent(ctx, todo.ID, "box", "s9", "migrate the logs", "/code", ""); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, s.linkTodoAgent(ctx, todo.ID, "box", "s9", "migrate the logs", "/code", ""))
 	if _, ok := s.briefOfTodo(todo.ID); ok {
 		t.Fatal("it has a brief already")
 	}
@@ -784,12 +793,8 @@ func TestContinuationUsesAuthorizedScope(t *testing.T) {
 		{Title: "Continue task", Prompt: "Continue the earlier work", Machine: "box", Cwd: "/code/app", Continues: todo.ID, ContinuesWhy: "The earlier Agent stopped", Readonly: true},
 	}}
 	ctx := context.Background()
-	if err := s.planBriefs(ctx, "", plan.Conversation, plan.Tasks); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.savePlan(ctx, plan); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, s.planBriefs(ctx, "", plan.Conversation, plan.Tasks))
+	mustDo(t, s.savePlan(ctx, plan))
 	f.setItems(proto.Item{ID: "m2", Seq: 2, TS: asked.Add(time.Hour), Role: "user", Kind: proto.KindText,
 		Text: "Cancel the recurring check and do one inspection."})
 	reply, isErr := tool(t, s, "task_scope", map[string]any{
@@ -838,9 +843,7 @@ func TestContinuationSurvivesEstimateUpdate(t *testing.T) {
 	waitFor(t, "original start", func() bool { return len(onlyTodo(s).Agents) == 1 })
 	todo := onlyTodo(s)
 	tasks := []PlanTask{{Title: "Continue", Machine: "box", Prompt: "Same inspection", Continues: todo.ID, ContinuesWhy: "Agent stopped"}}
-	if err := s.planBriefs(t.Context(), "", "conv1", tasks); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, s.planBriefs(t.Context(), "", "conv1", tasks))
 	rev := tasks[0].Brief.scopeRevision()
 	// Quoting an operation in a schedule note grants no authority to carry it out.
 	b, err := s.applyScope(t.Context(), todo, scopeChange{By: "conv1", Expect: 42, Change: "Waiting for the merge report", Why: "More time needed"})
@@ -859,7 +862,7 @@ func TestContinuationSurvivesEstimateUpdate(t *testing.T) {
 	}
 }
 
-// Decision rights (docs/designs/decision-rights-20261123.md): merging and deploying work the owner ordered is the
+// Decision rights: merging and deploying work the owner ordered is the
 // supervisor's, so a scope may add it without asking, unless the owner's words on record hold it off. Speaking for the
 // owner to others is theirs, unless their words on record already say it. A lead hands an owner's step to the main
 // conversation; only the main conversation asks the owner.
@@ -909,9 +912,8 @@ func TestEstimateChangeReachesTheDigestAndLessons(t *testing.T) {
 	if last := b.Log[len(b.Log)-1]; last.Kind != briefEventEstimate || b.ExpectNow != 90 {
 		t.Fatalf("not logged as an estimate: %+v", b)
 	}
-	if _, err := s.rescope(context.Background(), todoNow(s, todo.ID), "conv1", "conv1", "agent_send", nil, 120); err != nil {
-		t.Fatal(err)
-	}
+	_, err := s.rescope(context.Background(), todoNow(s, todo.ID), "conv1", "conv1", "agent_send", nil, 120)
+	mustDo(t, err)
 	if b, _ = s.briefOfTodo(todo.ID); b.ExpectNow != 120 || b.Log[len(b.Log)-1].Kind != briefEventEstimate || b.Log[len(b.Log)-1].Change != "" {
 		t.Fatalf("agent_send's estimate: %+v", b)
 	}
@@ -934,9 +936,7 @@ func TestReceiptListsTheBriefsCriteria(t *testing.T) {
 	s, f, todo, posts, _ := conclusionService(t, false)
 	ctx := context.Background()
 	agentTurn(s, f, proto.StatusWorking, "", 0)
-	if err := s.recordCriterionReports(ctx, todo, "box", "s1", []criterionReport{{Number: 1, State: "met", Evidence: "pull/12 merged"}}, time.Now()); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, s.recordCriterionReports(ctx, todo, "box", "s1", []criterionReport{{Number: 1, State: "met", Evidence: "pull/12 merged"}}, time.Now()))
 	waitsForReview(t, s, f, todo.ID, "PR #12 已合并 https://code.example.com/a/b/pull/12")
 	var receipt receiptBody
 	waitFor(t, "the done receipt", func() bool {

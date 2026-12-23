@@ -7,12 +7,15 @@
 // session) opens there, any other in a new tab. Shown in Persona conversations and Agent sessions, never while the turn
 // runs (super rule 2: the calls stay in the folded work).
 import { memo, useMemo, useState } from "react";
-import { clickLink, linkHref } from "../../lib/links";
+import { clickLink, linkHref } from "../../lib/link-more";
 import { useLinkManager } from "../../lib/manager-choice";
 import { turnSources } from "../../lib/turn-sources";
 import type { Step } from "../../lib/turns";
 import { Icon } from "../../ui/icons";
 import { t } from "../../i18n";
+
+export const TURN_SOURCE_CHIP_CLASS = "flex h-7 min-w-0 items-center gap-1.5 rounded-control bg-surface px-2 text-label text-ink-2 shadow-btn transition-colors hover:bg-hover hover:text-ink [@media(pointer:coarse)]:h-9";
+const CHIP = TURN_SOURCE_CHIP_CLASS;
 
 /** Pages shown before +N (as the changed-files card shows three files). */
 export const VISIBLE_SOURCES = 3;
@@ -28,8 +31,6 @@ export function siteOf(url: string): string {
   }
   return host.toLowerCase().replace(/^www\./, "");
 }
-
-const CHIP = "flex h-7 min-w-0 items-center gap-1.5 rounded-control bg-surface px-2 text-label text-ink-2 shadow-btn transition-colors hover:bg-hover hover:text-ink [@media(pointer:coarse)]:h-9";
 
 export const TurnSources = memo(function TurnSources({ steps }: { steps: readonly Step[] }) {
   const sources = useMemo(() => turnSources(steps), [steps]);

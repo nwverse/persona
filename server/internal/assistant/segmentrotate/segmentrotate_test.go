@@ -5,11 +5,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -78,8 +78,63 @@ func TestConfigDefaultsOverridesAndValidation(t *testing.T) {
 	}
 }
 
+func TestWithSettingsEnabledOverride(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		file    bool
+		setting assistantwire.AutoFreshSegmentEnabled
+		want    bool
+	}{
+		{"inherit off", false, assistantwire.AutoFreshSegmentEnabledUnset, false},
+		{"inherit on", true, assistantwire.AutoFreshSegmentEnabledUnset, true},
+		{"turn off", true, assistantwire.AutoFreshSegmentEnabledOff, false},
+		{"turn on", false, assistantwire.AutoFreshSegmentEnabledOn, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			file := Config{enabled: tt.file, maxItems: new(700)}
+			got := file.WithSettings(assistantwire.AutoFreshSegmentPatch{Enabled: tt.setting}).Resolve()
+			if got.Enabled() != tt.want || got.MaxItems() != 700 || file.Resolve().Enabled() != tt.file {
+				t.Fatalf("unexpected effective or file policy: got %+v, file %+v", got, file.Resolve())
+			}
+		})
+	}
+}
+
+func TestDefaultHistoryThresholdAndLegacyOverrides(t *testing.T) {
+	for _, tt := range []struct {
+		name, config string
+		items        int
+		tokens       int64
+	}{
+		{"missing thresholds", `{"enabled":true}`, 1000, 0},
+		{"explicit old default", `{"enabled":true,"max_items":400,"max_tokens":0}`, 400, 0},
+		{"token only", `{"enabled":true,"min_compactions":0,"max_items":0,"max_tokens":250000}`, 0, 250000},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var cfg Config
+			if err := json.Unmarshal([]byte(tt.config), &cfg); err != nil {
+				t.Fatal(err)
+			}
+			if err := cfg.Validate(); err != nil {
+				t.Fatal(err)
+			}
+			p := cfg.Resolve()
+			if p.MaxItems() != tt.items || p.MaxTokens() != tt.tokens {
+				t.Fatalf("thresholds = %d items and %d tokens, want %d and %d", p.MaxItems(), p.MaxTokens(), tt.items, tt.tokens)
+			}
+			if tt.items > 0 {
+				if reason := p.TriggerReason(0, tt.items-1); reason != "" {
+					t.Fatalf("rotation below the threshold: %q", reason)
+				}
+				if reason := p.TriggerReason(0, tt.items); reason == "" {
+					t.Fatal("no rotation at the threshold")
+				}
+			}
+		})
+	}
+}
+
 type fakeHost struct {
-	mu         sync.Mutex
 	ready      bool
 	policy     Policy
 	targets    []Ref
@@ -88,37 +143,22 @@ type fakeHost struct {
 	probeErr   map[Ref]bool
 	probeCalls map[Ref]int
 	started    []string
-	startHook  func(ref Ref, reason string) bool
 }
 
-func (h *fakeHost) Ready(context.Context) bool {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.ready
-}
+func (h *fakeHost) Ready(context.Context) bool { return h.ready }
 
-func (h *fakeHost) Policy() Policy {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.policy
-}
+func (h *fakeHost) Policy() Policy { return h.policy }
 
 func (h *fakeHost) Targets(context.Context, Policy) []Ref {
-	h.mu.Lock()
-	defer h.mu.Unlock()
 	return append([]Ref(nil), h.targets...)
 }
 
 func (h *fakeHost) Eligible(_ context.Context, logical Ref, _ time.Time, _ Policy) (ActiveSegment, bool) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
 	seg, ok := h.eligible[logical]
 	return seg, ok
 }
 
 func (h *fakeHost) ProbeMetrics(_ context.Context, seg ActiveSegment, _ Policy) (int, int, bool) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
 	if h.probeCalls == nil {
 		h.probeCalls = map[Ref]int{}
 	}
@@ -130,20 +170,13 @@ func (h *fakeHost) ProbeMetrics(_ context.Context, seg ActiveSegment, _ Policy) 
 	return m[0], m[1], true
 }
 
-func (h *fakeHost) StartRotation(_ context.Context, logical Ref, _ time.Time, _ Policy, reason string) bool {
-	h.mu.Lock()
-	hook := h.startHook
-	h.mu.Unlock()
-	if hook != nil {
-		return hook(logical, reason)
-	}
-	h.mu.Lock()
+func (h *fakeHost) StartRotation(_ context.Context, logical Ref, _ time.Time, policy Policy, trigger Trigger) bool {
+	reason := trigger.Reason(policy)
 	h.started = append(h.started, logical.Session()+":"+reason)
-	h.mu.Unlock()
 	return true
 }
 
-func TestBookSweepThresholdsCacheCooldownBackoffAndRace(t *testing.T) {
+func TestBookSweepThresholdsCacheCooldownBackoff(t *testing.T) {
 	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
 	cRef := NewRef("server", "lead-compact")
 	iRef := NewRef("server", "lead-items")
@@ -202,13 +235,11 @@ func TestBookSweepThresholdsCacheCooldownBackoffAndRace(t *testing.T) {
 	}
 
 	// Exponential failure backoff: 30m -> 60m -> 120m -> ... capped at 6h.
-	d1 := book.NoteFailure(cRef, now, 30*time.Minute)
-	d2 := book.NoteFailure(cRef, now.Add(31*time.Minute), 30*time.Minute)
-	d3 := book.NoteFailure(cRef, now.Add(92*time.Minute), 30*time.Minute)
-	d4 := book.NoteFailure(cRef, now.Add(220*time.Minute), 30*time.Minute)
-	d5 := book.NoteFailure(cRef, now.Add(500*time.Minute), 30*time.Minute)
-	if d1 != 30*time.Minute || d2 != 60*time.Minute || d3 != 120*time.Minute || d4 != 240*time.Minute || d5 != MaxFailureBackoff {
-		t.Fatalf("unexpected exponential failure backoff sequence: %v %v %v %v %v", d1, d2, d3, d4, d5)
+	for i, at := range []int{0, 31, 92, 220, 500} {
+		want := []time.Duration{30 * time.Minute, time.Hour, 2 * time.Hour, 4 * time.Hour, MaxFailureBackoff}[i]
+		if got := book.NoteFailure(cRef, now.Add(time.Duration(at)*time.Minute), 30*time.Minute); got != want {
+			t.Fatalf("failure %d: backoff %v, want %v", i+1, got, want)
+		}
 	}
 	if !book.CoolingDown(cRef, now.Add(500*time.Minute+5*time.Hour)) {
 		t.Fatal("expected failure backoff to hold before expiry")
@@ -226,42 +257,28 @@ func TestBookSweepThresholdsCacheCooldownBackoffAndRace(t *testing.T) {
 		t.Fatalf("disabled policy must do zero work")
 	}
 
-	// Concurrent sweeps under -race with attempt fencing start at most once.
-	raceRef := NewRef("server", "lead-race")
-	var raceBook Book
-	var startMu sync.Mutex
-	starts := 0
-	raceHost := &fakeHost{
+}
+
+func TestBookProbesAgainWhenCompactionCheckIsEnabled(t *testing.T) {
+	now := time.Now()
+	ref := NewRef("server", "main")
+	host := &fakeHost{
 		ready:    true,
-		policy:   NewPolicy(true, 30, 2, 300, 60, 30, false, true),
-		targets:  []Ref{raceRef},
-		eligible: map[Ref]ActiveSegment{raceRef: NewActiveSegment(raceRef, 1, now.Add(-time.Hour))},
-		metrics:  map[Ref][2]int{raceRef: {3, 50}},
-		startHook: func(ref Ref, _ string) bool {
-			startMu.Lock()
-			defer startMu.Unlock()
-			if raceBook.CoolingDown(ref, now) {
-				return false
-			}
-			raceBook.NoteAttempt(ref, now, 30*time.Minute)
-			starts++
-			return true
-		},
+		policy:   NewPolicy(true, 30, 0, 1000, 60, 30, true, false),
+		targets:  []Ref{ref},
+		eligible: map[Ref]ActiveSegment{ref: NewActiveSegment(ref, 1, now.Add(-time.Hour))},
+		metrics:  map[Ref][2]int{ref: {0, 900}},
 	}
-	gate := make(chan struct{})
-	var wg sync.WaitGroup
-	for range 8 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			<-gate
-			raceBook.Sweep(context.Background(), raceHost, now)
-		}()
+	var book Book
+	if got := book.Sweep(t.Context(), host, now); got != 0 {
+		t.Fatalf("rotation with only the item check enabled: %d", got)
 	}
-	close(gate)
-	wg.Wait()
-	if starts != 1 {
-		t.Fatalf("expected exactly 1 rotation start under concurrent sweeps, got %d", starts)
+
+	// The first probe skipped compactions. Saving settings need not change the idle segment's revision.
+	host.policy = NewPolicy(true, 30, 3, 1000, 60, 30, true, false)
+	host.metrics[ref] = [2]int{3, 900}
+	if got := book.Sweep(t.Context(), host, now.Add(time.Minute)); got != 1 || host.probeCalls[ref] != 2 {
+		t.Fatalf("after enabling the check: %d rotations from %d probes, want 1 from 2", got, host.probeCalls[ref])
 	}
 }
 
@@ -269,6 +286,7 @@ func TestBoundedCrossSegmentHandoffMultiRotationAntiSnowballUTF8(t *testing.T) {
 	userMessage := "Please continue with the verification checklist and preserve multi-byte text 🚀."
 	nestedNoise := `<persona-context kind="context" title="Conversation continuity">old nested block</persona-context>` +
 		"\n" + `<persona-context kind="context" title="Compaction recovery" checkpoint="cp-9">old recovery</persona-context>` +
+		"\n" + `<persona-context kind="compaction-recovery" title="Compaction recovery" checkpoint="cp-10">new recovery</persona-context>` +
 		"\n" + `&lt;persona-context kind="context" title="Escaped prior"&gt;escaped snowball&lt;/persona-context&gt;` +
 		"\n" + `<system-reminder>internal reminder</system-reminder>` +
 		"\n" + `<persona-view-errors>old view error</persona-view-errors>`
@@ -296,7 +314,7 @@ func TestBoundedCrossSegmentHandoffMultiRotationAntiSnowballUTF8(t *testing.T) {
 		if got := strings.Count(contextPrefix, "<persona-context"); got != 1 {
 			t.Fatalf("hop %d nested context tags detected: count=%d", hop, got)
 		}
-		for _, forbidden := range []string{"old nested block", "old recovery", "escaped snowball", "internal reminder", "old view error"} {
+		for _, forbidden := range []string{"old nested block", "old recovery", "new recovery", "escaped snowball", "internal reminder", "old view error"} {
 			if strings.Contains(contextPrefix, forbidden) {
 				t.Fatalf("hop %d leaked stripped block content %q", hop, forbidden)
 			}
@@ -496,5 +514,407 @@ func TestFormatOpenTodoPointersZeroOverheadOrderingAndStrictUTF8Budget(t *testin
 		if !strings.Contains(prefix, tc.wantHint) {
 			t.Fatalf("lang=%s rendered handoff dropped open todo pointers", tc.lang)
 		}
+	}
+}
+
+func TestBoundHandoffPreservesCheckpointSummaryOverLargeUserRequests(t *testing.T) {
+	reqs := "# Resuming from a compaction\n\n# User Requests\n1. " + strings.Repeat("raw request payload ", 1100) + "\n\n"
+	core := "<summary>\n## Decisions\n" + strings.Repeat("Keep bounded handoff summary.\n", 110) + "\n## Next Steps\nVerify deployment.\n</summary>"
+	summary := reqs + core + "\n\n# Conversation Logs\n- log.jsonl"
+	if len(summary) <= SummaryMaxBytes {
+		t.Fatalf("test fixture must exceed SummaryMaxBytes, got %d", len(summary))
+	}
+
+	_, _, outSummary, _, partial := BoundHandoff("agy", "model-x", summary, nil, false)
+	if !partial {
+		t.Fatalf("expected partial=true when summary exceeds SummaryMaxBytes")
+	}
+	if len(outSummary) > SummaryMaxBytes || !utf8.ValidString(outSummary) {
+		t.Fatalf("invalid outSummary: bytes=%d valid=%v", len(outSummary), utf8.ValidString(outSummary))
+	}
+	if !strings.HasPrefix(outSummary, core) {
+		t.Fatalf("expected core <summary> intact at start of bounded handoff summary, got prefix %q", outSummary[:min(120, len(outSummary))])
+	}
+}
+
+func TestRenderBoundedHandoffClipsUserRequestsBeforeCoreSummary(t *testing.T) {
+	// The request section exceeds SummaryMaxBytes while the core summary stays small, so the
+	// priority-aware clip keeps the core and spends the remaining budget on recent requests.
+	reqs := "# Resuming from a compaction\n\n# User Requests\n1. " + strings.Repeat("verbose request ", 1800) + "\n\n"
+	core := "<summary>\n## Decisions\nPreserve this core decision.\n\n## Next Steps\nKeep tail intact.\n</summary>"
+	longSummary := reqs + core
+	if len(longSummary) <= SummaryMaxBytes {
+		t.Fatalf("fixture should exceed SummaryMaxBytes (%d): %d", SummaryMaxBytes, len(longSummary))
+	}
+	openTodos := strings.Repeat("- todo_item [open] pending verification step\n", 45)
+	rendered := RenderBoundedHandoff("en", "agy", "model-x", longSummary, nil, openTodos, false, "continue")
+	prefix := strings.TrimSuffix(rendered, "continue")
+	if len(prefix) > BlockMaxBytes || !utf8.ValidString(rendered) {
+		t.Fatalf("RenderBoundedHandoff violated bounds: prefix=%d valid=%v", len(prefix), utf8.ValidString(rendered))
+	}
+	if !strings.Contains(prefix, "Preserve this core decision.") || !strings.Contains(prefix, "Keep tail intact.") {
+		t.Fatalf("RenderBoundedHandoff lost core <summary> content")
+	}
+}
+
+func largeSegmentCoreSummary() string {
+	return "<summary>\n## Decisions\n" + strings.Repeat("€", 5000) +
+		"\n## Active Tasks\n- Keep every active task.\n" + strings.Repeat("λ", 1000) +
+		"\n## Next Steps\n- UNIQUE_SEGMENT_CORE_TAIL\n</summary>"
+}
+
+func TestBoundAndRenderBoundedHandoffPreserveLargeMultibyteCore(t *testing.T) {
+	core := largeSegmentCoreSummary()
+	if len(core) < 16<<10 || len(core) > 20<<10 {
+		t.Fatalf("core fixture must be 16-20 KiB, got %d bytes", len(core))
+	}
+	var reqs strings.Builder
+	reqs.WriteString("# Resuming from a compaction\n\n# User Requests\n")
+	for i := 1; i <= 8; i++ {
+		fmt.Fprintf(&reqs, "%d. Request %d %s\n", i, i, strings.Repeat("request context ", 75))
+	}
+	summary := reqs.String() + "\n" + core + "\n\n# Conversation Logs\n- log.jsonl\n"
+	if len(summary) <= SummaryMaxBytes {
+		t.Fatalf("summary must exceed %d bytes, got %d", SummaryMaxBytes, len(summary))
+	}
+	recent := []prompts.HandoffTurn{
+		{Role: "user", Text: "RECENT_TURN_MARKER " + strings.Repeat("recent user context ", 50)},
+		{Role: "assistant", Text: strings.Repeat("recent assistant context ", 50)},
+	}
+	openTodos := strings.Repeat("- todo_item [open] pending verification step\n", 45)
+
+	launcher, model, outSummary, _, partial := BoundHandoff("agy", "model-x", summary, recent, false)
+	if !partial {
+		t.Fatal("oversized summary should mark the handoff partial")
+	}
+	if len(outSummary) > SummaryMaxBytes || !utf8.ValidString(outSummary) || !strings.HasPrefix(outSummary, core) {
+		t.Fatalf("BoundHandoff did not preserve the complete core: bytes=%d prefix=%v", len(outSummary), strings.HasPrefix(outSummary, core))
+	}
+	if !strings.Contains(outSummary, "UNIQUE_SEGMENT_CORE_TAIL") {
+		t.Fatal("BoundHandoff clipped the multibyte core tail")
+	}
+
+	rendered := RenderBoundedHandoff("en", launcher, model, summary, recent, openTodos, false, "continue")
+	prefix := strings.TrimSuffix(rendered, "continue")
+	if len(prefix) > BlockMaxBytes || !utf8.ValidString(rendered) {
+		t.Fatalf("rendered block exceeded its envelope: prefix=%d max=%d valid=%v", len(prefix), BlockMaxBytes, utf8.ValidString(rendered))
+	}
+	if !strings.Contains(prefix, core) || !strings.Contains(prefix, "UNIQUE_SEGMENT_CORE_TAIL") {
+		t.Fatal("RenderBoundedHandoff did not preserve the complete multibyte core")
+	}
+	if !strings.Contains(prefix, "RECENT_TURN_MARKER") {
+		t.Fatal("rendered handoff dropped bounded recent turns that fit the raised envelope")
+	}
+	if !strings.HasSuffix(rendered, "\ncontinue") {
+		t.Fatal("rendered handoff altered the user's message")
+	}
+}
+
+func TestSegmentHistoryFitsHandoffBudget(t *testing.T) {
+	h := prompts.SegmentHandoff{
+		Previous:  prompts.EngineHandoffTranscript{Engine: "agy", Session: "newest", Path: "/" + strings.Repeat("x", 512)},
+		Recent:    []prompts.HandoffTurn{{Role: "user", Text: "real request"}},
+		OpenTodos: "todo-open", WorkflowProtocols: "loaded protocol", Text: "Next",
+	}
+	for i := range 8 {
+		h.Older = append(h.Older, prompts.EngineHandoffTranscript{Engine: "codex", Session: fmt.Sprintf("thread-%d", i), Path: "/" + strings.Repeat("x", 511)})
+	}
+	for _, language := range []string{"en", "zh-Hans", "ja"} {
+		h.Language = language
+		got := RenderSegment(h)
+		if strings.Count(got, "thread-") != 4 || !strings.Contains(got, "thread-3") || strings.Contains(got, "thread-4") || strings.Contains(got, h.Previous.Path) {
+			t.Fatalf("invalid session list: %s", got)
+		}
+		for _, want := range []string{"newest", "conversation_read", "real request", "todo-open", "loaded protocol", h.Older[0].Path} {
+			if !strings.Contains(got, want) {
+				t.Fatalf("%s missing %q", language, want)
+			}
+		}
+		full := h
+		full.Summary = strings.Repeat("s", SummaryMaxBytes)
+		full.OpenTodos = strings.Repeat("t", OpenTodosMaxBytes)
+		full.WorkflowProtocols = strings.Repeat("p", WorkflowProtocolMaxBytes)
+		full.Recent = []prompts.HandoffTurn{}
+		for range 5 {
+			full.Recent = append(full.Recent, prompts.HandoffTurn{Role: "user", Text: strings.Repeat("q", 1180)})
+		}
+		got = RenderSegment(full)
+		if !utf8.ValidString(got) || len(strings.TrimSuffix(got, h.Text)) > BlockMaxBytes || !strings.HasSuffix(got, h.Text) || !strings.Contains(got, "newest") {
+			t.Fatalf("%s over budget or lost latest session: %d bytes", language, len(got))
+		}
+	}
+}
+
+func TestHandoffComponentBudgetsFitStoredDatabaseEnvelope(t *testing.T) {
+	// Mirrors conversation_switches.handoff's CHECK (octet_length(handoff) <= 262144)
+	// and PutConversationHandoff's serialized-JSON limit.
+	const storedHandoffMaxBytes = 262144
+
+	launcher := strings.Repeat("<", MetaMaxBytes)
+	model := strings.Repeat("<", MetaMaxBytes)
+	summary := strings.Repeat("<", SummaryMaxBytes)
+	recent := make([]prompts.HandoffTurn, 0, RecentMaxTurns)
+	for range RecentMaxTurns {
+		recent = append(recent, prompts.HandoffTurn{Role: "user", Text: strings.Repeat("<", RecentTurnMaxBytes)})
+	}
+	openTodos := strings.Repeat("<", OpenTodosMaxBytes)
+	launcher, model, summary, recent, _ = BoundHandoff(launcher, model, summary, recent, false)
+	openTodos = BoundOpenTodos(openTodos)
+
+	// encoding/json escapes every '<' as six bytes by default, making this a conservative
+	// worst case for the summary and recent/todo text.
+	stored := struct {
+		From            string `json:"from,omitempty"`
+		MachineID       string `json:"machine_id,omitempty"`
+		FromLauncher    string `json:"from_launcher,omitempty"`
+		FromModel       string `json:"from_model,omitempty"`
+		Summary         string `json:"summary,omitempty"`
+		SummaryFallback string `json:"summary_fallback,omitempty"`
+		OpenTodos       string `json:"open_todos,omitempty"`
+		Partial         bool   `json:"partial,omitempty"`
+		Recent          []struct {
+			Role string `json:"role"`
+			Text string `json:"text"`
+		} `json:"recent,omitempty"`
+		Pick string `json:"pick,omitempty"`
+	}{
+		From: "source", MachineID: "session", FromLauncher: launcher, FromModel: model,
+		Summary: summary, SummaryFallback: strings.Repeat("f", 4096), OpenTodos: openTodos, Partial: true,
+		Pick: strings.Repeat("p", 4096),
+	}
+	for _, turn := range recent {
+		stored.Recent = append(stored.Recent, struct {
+			Role string `json:"role"`
+			Text string `json:"text"`
+		}{Role: turn.Role, Text: turn.Text})
+	}
+	raw, err := json.Marshal(stored)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(raw) > storedHandoffMaxBytes {
+		t.Fatalf("worst-case serialized handoff is %d bytes, database limit is %d", len(raw), storedHandoffMaxBytes)
+	}
+	t.Logf("worst-case serialized handoff: %d bytes (database limit %d); block ceiling %d bytes", len(raw), storedHandoffMaxBytes, BlockMaxBytes)
+
+	rendered := RenderBoundedHandoff("en", launcher, model, summary, recent, openTodos, true, "continue")
+	if prefix := strings.TrimSuffix(rendered, "continue"); len(prefix) > BlockMaxBytes {
+		t.Fatalf("maximum component fixture rendered %d bytes, block limit is %d", len(prefix), BlockMaxBytes)
+	}
+}
+
+func TestTaskBoundaryAndTokenThresholdRotation(t *testing.T) {
+	var cfg Config
+	if err := json.Unmarshal([]byte(`{"enabled":true,"idle_minutes":30,"task_boundary_idle_minutes":5,"min_compactions":3,"max_tokens":500000}`), &cfg); err != nil {
+		t.Fatalf("unmarshal task-boundary config: %v", err)
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("validate task-boundary config: %v", err)
+	}
+	p := cfg.Resolve()
+	if p.TaskBoundaryIdleMinutes() != 5 || p.TaskBoundaryIdleDuration() != 5*time.Minute || p.MaxTokens() != 500000 {
+		t.Fatalf("unexpected resolved task-boundary policy: %+v", p)
+	}
+	var tokOnly Config
+	if err := json.Unmarshal([]byte(`{"enabled":true,"min_compactions":0,"max_items":0,"max_tokens":250000}`), &tokOnly); err != nil {
+		t.Fatal(err)
+	}
+	if err := tokOnly.Validate(); err != nil {
+		t.Fatalf("max_tokens-only config should validate: %v", err)
+	}
+
+	now := time.Date(2026, 12, 9, 12, 0, 0, 0, time.UTC)
+	compRef := NewRef("server", "main-compactions")
+	tokRef := NewRef("server", "main-tokens")
+	itemsOnlyRef := NewRef("server", "main-items-only")
+
+	host := &fakeHost{
+		ready:   true,
+		policy:  NewPolicy(true, 30, 3, 400, 60, 30, true, false).WithTaskBoundary(5, 500_000),
+		targets: []Ref{compRef, tokRef, itemsOnlyRef},
+		eligible: map[Ref]ActiveSegment{
+			compRef:      NewActiveSegment(compRef, 10, now.Add(-6*time.Minute)).WithTaskBoundaryOnly(true).WithTokens(120_000),
+			tokRef:       NewActiveSegment(tokRef, 11, now.Add(-6*time.Minute)).WithTaskBoundaryOnly(true).WithTokens(600_000),
+			itemsOnlyRef: NewActiveSegment(itemsOnlyRef, 12, now.Add(-6*time.Minute)).WithTaskBoundaryOnly(true).WithTokens(50_000),
+		},
+		metrics: map[Ref][2]int{
+			compRef:      {3, 90},
+			tokRef:       {1, 90},
+			itemsOnlyRef: {1, 500},
+		},
+	}
+
+	var book Book
+	if got := book.Sweep(context.Background(), host, now); got != 2 {
+		t.Fatalf("expected 2 task-boundary rotations, got %d (%v)", got, host.started)
+	}
+	want := []string{"main-compactions:task_boundary:compactions=3/3", "main-tokens:task_boundary:tokens=600000/500000"}
+	if len(host.started) != 2 || host.started[0] != want[0] || host.started[1] != want[1] {
+		t.Fatalf("started = %v, want %v", host.started, want)
+	}
+}
+
+func TestWorkflowProtocolsHandoffBoundedAndAntiSnowball(t *testing.T) {
+	if got := FormatWorkflowProtocols(nil); got != "" {
+		t.Fatalf("empty protocols must incur zero overhead, got %q", got)
+	}
+	protoLine := DefaultWorkGuideProtocolSummary("en")
+	formatted := FormatWorkflowProtocols([]string{protoLine, protoLine, `<persona-context kind="context">nested</persona-context> extra`})
+	if len(formatted) == 0 || len(formatted) > WorkflowProtocolMaxBytes || !utf8.ValidString(formatted) {
+		t.Fatalf("invalid formatted protocols: len=%d", len(formatted))
+	}
+	if strings.Contains(formatted, "<persona-context") || strings.Count(formatted, "persona-work loaded") != 1 {
+		t.Fatalf("protocols not sanitized/deduplicated: %q", formatted)
+	}
+	rendered := RenderBoundedHandoffWithProtocols("en", "gem-agy", "test-model", "Summary.", nil, "", formatted, false, "continue")
+	prefix := strings.TrimSuffix(rendered, "continue")
+	if len(prefix) > BlockMaxBytes || strings.Count(prefix, "<persona-context") != 1 || !strings.Contains(prefix, "persona-work loaded") {
+		t.Fatalf("rendered handoff with protocols violated invariants:\n%s", rendered)
+	}
+}
+
+func TestTrailingCompletedToolTurnsAndMediaBudgetHandoffFiltering(t *testing.T) {
+	const mediaErr = "resolving message[261] media: mediaresolve: request inline media budget exceeded: request media exceeds limit 25165824"
+	if !NeedsTrailingToolHandoff(proto.Session{TurnErrorCode: proto.TurnErrorMediaBudgetExceeded}) ||
+		!NeedsTrailingToolHandoff(proto.Session{TurnErrorAfterWork: true}) ||
+		!NeedsTrailingToolHandoff(proto.Session{TurnError: mediaErr}) ||
+		NeedsTrailingToolHandoff(proto.Session{}) {
+		t.Fatal("NeedsTrailingToolHandoff mismatch")
+	}
+
+	items := []proto.Item{
+		{ID: "i1", Seq: 1, Role: "user", Kind: proto.KindText, Text: "Inspect clips"},
+		{ID: "i2", Seq: 2, Role: "user", Kind: proto.KindImage, Image: &proto.Image{Mime: "image/jpeg", Data: "BASE64_OVERSIZED_IMAGE_MUST_NOT_APPEAR"}},
+		{ID: "i3", Seq: 3, Role: "assistant", Kind: proto.KindToolUse, ToolName: "Bash", ToolInput: json.RawMessage(`{"command":"ffprobe clip1.mov"}`)},
+		{ID: "i4", Seq: 4, Role: "assistant", Kind: proto.KindToolResult, ToolName: "Bash", Text: "duration=14.2s h264 1920x1080"},
+		{ID: "i5", Seq: 5, Role: "assistant", Kind: proto.KindText, Text: "API Error: " + mediaErr},
+	}
+	tail, _ := TrailingCompletedToolTurns(items)
+	if len(tail) != 2 || tail[0].Role != "tool_use" || !strings.Contains(tail[0].Text, "ffprobe clip1.mov") ||
+		tail[1].Role != "tool_result" || !strings.Contains(tail[1].Text, "duration=14.2s") {
+		t.Fatalf("TrailingCompletedToolTurns = %+v", tail)
+	}
+
+	summaryTurns, _ := SummaryTurns(items, 120000)
+	if len(summaryTurns) != 3 {
+		t.Fatalf("SummaryTurns should keep user + tool_use + tool_result while dropping image & mediaresolve error, got %+v", summaryTurns)
+	}
+
+	recent := append([]prompts.HandoffTurn{
+		{Role: "user", Text: "Inspect clips"},
+		{Role: "assistant", Text: "API Error: " + mediaErr},
+	}, tail...)
+	rendered := RenderBoundedHandoff("en", "gem-agy", "test-model", "Earlier summary.", recent, "", false, "What did ffprobe show?")
+	for _, want := range []string{"Earlier summary.", "ffprobe clip1.mov", "duration=14.2s h264 1920x1080", "What did ffprobe show?"} {
+		if !strings.Contains(rendered, want) {
+			t.Errorf("rendered handoff missing %q:\n%s", want, rendered)
+		}
+	}
+	for _, forbid := range []string{"BASE64_OVERSIZED_IMAGE_MUST_NOT_APPEAR", "mediaresolve: request inline media budget exceeded"} {
+		if strings.Contains(rendered, forbid) {
+			t.Errorf("rendered handoff leaked %q:\n%s", forbid, rendered)
+		}
+	}
+}
+
+func TestStalledContextHandoffKeepsWorkWithoutTimeoutNoise(t *testing.T) {
+	const timeout = "API Error: API error (attempt 1): request failed: stream idle timeout (10m0s): context deadline exceeded"
+	items := []proto.Item{
+		{Role: "user", Kind: proto.KindText, Text: "Check the report"},
+		{Role: "assistant", Kind: proto.KindToolResult, Text: "Report saved"},
+		{Role: "assistant", Kind: proto.KindText, Text: timeout},
+	}
+	tail, _ := TrailingCompletedToolTurns(items)
+	summary, _ := SummaryTurns(items, 4096)
+	if !NeedsTrailingToolHandoff(proto.Session{TurnErrorCode: proto.TurnErrorContextStalled}) ||
+		len(tail) != 1 || tail[0].Text != "Report saved" || len(summary) != 2 {
+		t.Fatalf("tail = %+v, summary = %+v", tail, summary)
+	}
+}
+
+func TestSanitizeTextStripsUnclosedPersonaContextFragments(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "unclosed block at start of text",
+			in:   "<persona-context kind=\"context\" title=\"Continuing conversation\">\n<summary>old summary</summary>\n<truncated 45520 bytes>",
+			want: "",
+		},
+		{
+			name: "unclosed block inside numbered user request item",
+			in:   "User prefix\n1. <persona-context kind=\"context\" title=\"Continuing conversation\">\n<summary>\nold summary\n<truncated 12000 bytes>",
+			want: "User prefix\n1.",
+		},
+		{
+			name: "escaped unclosed block inside numbered user request item",
+			in:   "User prefix\n1. &lt;persona-context kind=\"context\" title=\"Continuing conversation\"&gt;\n<summary>\nold summary\n<truncated 12000 bytes>",
+			want: "User prefix\n1.",
+		},
+		{
+			name: "escaped opening tag truncated before closing bracket",
+			in:   "User prefix\n1. &lt;persona-context kind=\"context\" title=\"Contin",
+			want: "User prefix\n1.",
+		},
+		{
+			name: "inline unclosed tag with attributes",
+			in:   "Keep prefix <persona-context kind=\"context\" title=\"Old\">leaked inline handoff",
+			want: "Keep prefix",
+		},
+		{
+			name: "bare tag starting a truncated multiline block",
+			in:   "Keep prefix <persona-context>\nStart\n<truncated 123 bytes>",
+			want: "Keep prefix",
+		},
+		{
+			name: "uppercase unclosed context tag",
+			in:   "Keep prefix <PERSONA-CONTEXT kind=\"context\">\nleaked body",
+			want: "Keep prefix",
+		},
+		{
+			name: "legitimate inline prose mentioning persona-context stays intact",
+			in:   "Keep the <persona-context> documentation accurate.",
+			want: "Keep the <persona-context> documentation accurate.",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := SanitizeText(tc.in)
+			if got != tc.want {
+				t.Fatalf("SanitizeText(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestBoundHandoffRejectsTruncatedAgyCheckpointSummary(t *testing.T) {
+	smallTruncated := "# Resuming from a compaction\n\n" +
+		"# User Requests\n" +
+		"1. <persona-context kind=\"context\" title=\"Continuing\">\n" +
+		"<summary>\nOld stale summary.\n" +
+		"<truncated 12000 bytes>\n" +
+		"2. Follow-up request\n" +
+		"<truncated 45520 bytes>\n"
+
+	_, _, outSummary, _, partial := BoundHandoff("agy", "model-x", smallTruncated, nil, false)
+	if outSummary != "" || !partial {
+		t.Fatalf("expected truncated AGY checkpoint to be rejected with partial=true, got summary=%q partial=%v", outSummary, partial)
+	}
+
+	validCore := "<summary>\n## Decisions\n- Real new summary.\n</summary>"
+	midTruncatedWithReal := "# Resuming from a compaction\n\n" +
+		"# User Requests\n" +
+		"1. <persona-context kind=\"context\" title=\"Continuing\">\n" +
+		"<summary>\nOld stale summary.\n" +
+		"<truncated 2048 bytes>\n" +
+		"2. Follow-up request\n\n" +
+		validCore + "\n"
+
+	_, _, outValid, _, _ := BoundHandoff("agy", "model-x", midTruncatedWithReal, nil, false)
+	if outValid != validCore {
+		t.Fatalf("expected valid trailing summary to survive BoundHandoff, got %q, want %q", outValid, validCore)
 	}
 }

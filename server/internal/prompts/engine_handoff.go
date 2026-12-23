@@ -80,7 +80,9 @@ type EngineHandoffLine struct {
 
 // EngineHandoffTranscript is a session's transcript file: the engine (as the model reads it), the session, the path.
 type EngineHandoffTranscript struct {
-	Engine, Session, Path string
+	Engine  string `json:"engine"`
+	Session string `json:"native_session_id"`
+	Path    string `json:"transcript_path,omitempty"`
 }
 
 // RenderEngineHandoff is agents/engine_handoff.
@@ -92,9 +94,11 @@ func RenderEngineHandoff(h EngineHandoff) string { return render("agents/engine_
 // not known) and whether the conversation's earlier session of To was resumed. The apps draw the switch divider from
 // the block and show its text behind "View handoff context"; the model reads the text.
 type EngineHandoffMessage struct {
-	From, To, Model string
-	Resumed         bool
-	Text, Message   string
+	From, To, Model   string
+	FromTier, ToTier  string
+	HandoffID, TodoID string
+	Resumed           bool
+	Text, Message     string
 }
 
 // RenderEngineHandoffMessage is agents/engine_handoff_message.

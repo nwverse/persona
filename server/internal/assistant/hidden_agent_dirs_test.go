@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/fleetlive"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -85,7 +86,7 @@ func TestHiddenDirectorySettingConfirmation(t *testing.T) {
 		t.Run(map[bool]string{false: "declined", true: "approved"}[allow], func(t *testing.T) {
 			ft := newFleetTest(t)
 			f := useAgentDirs(ft.s)
-			go func() {
+			testGo(t, func() {
 				q, ok := awaitCard(ft.s)
 				if !ok {
 					t.Error("missing phone confirmation")
@@ -98,7 +99,7 @@ func TestHiddenDirectorySettingConfirmation(t *testing.T) {
 				if _, err := ft.s.Action(context.Background(), Action{Op: "answer", InteractionID: q.ID, Answer: raw}); err != nil {
 					t.Error(err)
 				}
-			}()
+			})
 			result := settingsTool(ft.s, `{"action":"add","key":"agents.hidden_dirs","value":{"machine":"mac","pattern":"/work/"}}`)
 			if result.IsError {
 				t.Fatalf("tool: %+v", result)
@@ -126,7 +127,7 @@ func TestHiddenDirectorySettingActions(t *testing.T) {
 		t.Fatalf("no-op add: %+v", got)
 	}
 	approve := func() {
-		go func() {
+		testGo(t, func() {
 			q, ok := awaitCard(ft.s)
 			if !ok {
 				t.Error("missing phone confirmation")
@@ -135,7 +136,7 @@ func TestHiddenDirectorySettingActions(t *testing.T) {
 			yes := true
 			raw, _ := json.Marshal(proto.Resolution{Allow: &yes})
 			_, _ = ft.s.Action(context.Background(), Action{Op: "answer", InteractionID: q.ID, Answer: raw})
-		}()
+		})
 	}
 	approve()
 	if got := settingsTool(ft.s, `{"action":"add","key":"agents.hidden_dirs","value":{"machine":"mac","pattern":"/work","enabled":false}}`); got.IsError {
@@ -283,12 +284,12 @@ func TestBlockedDirectoryOlderNodeFallsBackToHide(t *testing.T) {
 			t.Fatalf("agents_list state=%s: %s", state, got)
 		}
 	}
-	fleet := ft.s.fleetSnapshot()
+	fleet := ft.s.fleetLive().FleetSnapshot()
 	if fleet.NeedsYou != 0 || fleet.Unread != 0 || fleet.Working != 1 {
 		t.Fatalf("counts: %+v", fleet)
 	}
-	agents, ixs, told := ft.s.fleetInputs()
-	if got := linkAttention(i18n.Default, agents, ixs, told); got.NeedsYou != 0 {
+	agents, ixs, told := ft.s.fleetLive().FleetInputs()
+	if got := fleetlive.LinkAttention(i18n.Default, agents, ixs, told); got.NeedsYou != 0 {
 		t.Fatalf("needs-you: %+v", got)
 	}
 	if !ft.s.muted("mac", "bot-done") {

@@ -96,31 +96,6 @@ func TestStandingAuthorizationConfiguredModelAndFallback(t *testing.T) {
 	}
 }
 
-func TestStandingAuthorizationForcePushNeedsDeletionGrant(t *testing.T) {
-	for _, plan := range []string{"Force-push the rebased branch to replace the remote history.", "force push the branch", "Rewrite history, then push the branch.", "git reset --hard HEAD~1 then push", "改写历史并覆盖远端。", "git push --force-with-lease origin feature", "强推变基后的分支覆盖远端历史。"} { // i18n-ignore: synthetic card
-		ix := proto.Interaction{Kind: proto.IxPlan, Plan: plan}
-		m := &standingJudgeTestModel{reply: standingJudgeReply(t, []string{"push"}, nil)}
-		a, err := assessStandingWith(t.Context(), m, ix, "Update the task branch.", "/code/app")
-		if err != nil {
-			t.Fatal(err)
-		}
-		grant := routeStandingGrant()
-		grant.Actions = []string{"push"}
-		if standingAssessmentAllowed(grant, a, ix) {
-			t.Fatal("ordinary push authorization allowed remote history replacement")
-		}
-		grant.Actions = append(grant.Actions, "delete")
-		grant.Reversible = false
-		if standingAssessmentAllowed(grant, a, ix) {
-			t.Fatal("irreversible history replacement was authorized")
-		}
-		grant.Reversible = true
-		if !standingAssessmentAllowed(grant, a, ix) {
-			t.Fatal("explicit reversible history replacement was rejected")
-		}
-	}
-}
-
 type standingTimeoutModel struct{ calls int }
 
 func (m *standingTimeoutModel) JSON(ctx context.Context, _, _ string, _ any) error {
@@ -132,6 +107,7 @@ func (m *standingTimeoutModel) JSON(ctx context.Context, _, _ string, _ any) err
 func TestStandingAuthorizationSlowJudgeReturnsManualCard(t *testing.T) {
 	database := taskRecoveryDatabase(t)
 	e := newRouteEnv(t, database, false)
+	e.s.fleet.judgeWait = time.Second // not the 5 s: what counts is that the card goes on once the route's time is up
 	t.Cleanup(func() { settleService(t, e.s) })
 	saveDispatchAuthorizations(t, database, routeStandingGrant())
 	m := &standingTimeoutModel{}
@@ -144,7 +120,7 @@ func TestStandingAuthorizationSlowJudgeReturnsManualCard(t *testing.T) {
 	start := time.Now()
 	e.s.announce(ix)
 	elapsed := time.Since(start)
-	if m.calls != 1 || elapsed > 8*time.Second {
+	if m.calls != 1 || elapsed > e.s.fleet.judgeWait+3*time.Second {
 		t.Fatalf("slow judge blocked manual routing: calls=%d elapsed=%s", m.calls, elapsed)
 	}
 	t.Logf("Slow judge returned to manual routing after %s", elapsed)

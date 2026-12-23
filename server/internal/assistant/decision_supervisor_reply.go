@@ -2,21 +2,13 @@ package assistant
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/ownerwords"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/lazyre"
-	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
-)
-
-// Side-conversation markers, kept local so this file does not depend on task_completion.go's
-// package vars (a parallel change extracts a shared prompts classifier). They match the two
-// envelopes RenderSideConversation emits (prompts/assistant/side_conversation.md).
-var (
-	supervisorSideConversationContext = lazyre.New(`<persona-context\b[^>]*\bkind\s*=\s*["']side-conversation["'][^>]*>`)
-	supervisorSideConversationMarker  = lazyre.New(`<persona-side-conversation\s*/>`)
 )
 
 // supervisorDecisionSpoke handles an owner message written in a supervisor / direction
@@ -24,24 +16,20 @@ var (
 // session via activeTodoOf, which a supervisor conversation never is; this is the reverse
 // lookup: the open needs_user to-dos supervised by the conversation the owner wrote in.
 //
-// An exact option label settles the single to-do it uniquely matches, but only once the hub
-// says the message was delivered (#13041): the hub tells session.user_spoke before it sends, so
-// the choice waits by the send's client_msg_id (deferSupervisorSettle) and settles on a
-// session.assistant_sent reporting delivered (supervisorSettleOutcome). A failed or unknown send
-// the hub keeps for its manager to send later (undelivered.go) settles when that kept message goes
-// in or is found in the conversation; one that is never kept, fails or is deleted leaves the card
-// waiting. A spoke without an id (an older hub, or a client that names no
-// message) cannot be matched to its outcome, so it is handed back like free text instead of
-// settling. A lone option letter
-// ("A", "b") never settles here: unlike an Agent session, a supervisor / direction conversation
-// is usually the owner's main chat and carries unrelated replies (its own lettered or yes/no
-// questions), so a one-letter message cannot be tied to the card and is treated as free text
-// instead. Free text never guesses an option: each affected to-do pauses its default and hands
-// back to this conversation's supervisor through the existing decision_reply mechanism
-// (#11852), with the reply sourced from the supervisor conversation. Provenance-marked relay /
-// side-conversation input is not the owner answering and changes nothing. When one message
-// could settle several to-dos at once, none is settled silently: every candidate is handed back
-// for an explicit choice.
+// An exact option label settles the single to-do it uniquely matches, but only once the hub says the message was
+// delivered (#13041): the hub tells session.user_spoke before it sends, so the choice waits by the send's client_msg_id
+// (deferSupervisorSettle) and settles on a session.assistant_sent reporting delivered (supervisorSettleOutcome). A
+// failed or unknown send the hub keeps for its manager to send later (undelivered.go) settles when that kept message
+// goes in or is found in the conversation; one that is never kept, fails or is deleted leaves the card waiting. A spoke
+// without an id (an older hub, or a client that names no message) cannot be matched to its outcome, so it is handed
+// back like free text instead of settling. A lone option letter ("A", "b") never settles here: unlike an Agent session,
+// a supervisor / direction conversation is usually the owner's main chat and carries unrelated replies (its own
+// lettered or yes/no questions), so a one-letter message cannot be tied to the card irreversibly. Free text never
+// guesses an option and never sweeps unrelated cards: only candidates explicitly addressed by ID, shared topic signal,
+// or (when a single card is open) a short explicit choice/deferral utterance pause their default and hand back through
+// decision_reply (#11852). Provenance-marked relay / side-conversation / injected / /compact inputs are not the owner
+// answering and change nothing. When multiple cards are open, an exact option label is not settled silently: only the
+// matched cards are handed back, leaving unrelated open cards untouched.
 func (s *Service) supervisorDecisionSpoke(ctx context.Context, r SessionRef, at time.Time, text, clientMsgID string) {
 	if !supervisorOwnerText(text) {
 		return
@@ -54,46 +42,47 @@ func (s *Service) supervisorDecisionSpoke(ctx context.Context, r SessionRef, at 
 	if len(candidates) == 0 {
 		return
 	}
-	matched := make([]Todo, 0, len(candidates))
+	views := make([]ownerwords.SupervisorCandidate, 0, len(candidates))
+	var matched []Todo
 	for _, t := range candidates {
 		a, ok := s.askCopy(t.ID)
-		if !ok || supervisorOptionLabel(text, a.Options) == "" {
-			continue
+		if ok && supervisorOptionLabel(text, a.Options) != "" {
+			matched = append(matched, t)
 		}
-		matched = append(matched, t)
+		var labels []string
+		for _, opt := range a.Options {
+			labels = append(labels, opt.Label)
+		}
+		views = append(views, ownerwords.NewSupervisorCandidate(t.ID, t.Title, a.Headline, a.Reason, labels))
 	}
-	switch {
-	case len(matched) == 1 && len(candidates) == 1 && clientMsgID != "":
+	if len(matched) == 1 && len(candidates) == 1 && clientMsgID != "" {
 		s.holdSupervisorChoice(ctx, r, clientMsgID, matched[0].ID, at, text)
-	case len(matched) == 1 && len(candidates) == 1:
-		// No id to learn the send's outcome by: never close the card irreversibly on a message that may not
-		// have gone in; the supervisor reads the words and confirms with task_decided.
-		s.handBackSupervisorReplies(ctx, r, at, candidates, text)
-	case len(matched) == 1:
-		// One exact match among several open questions is still ambiguous: the same words may be
-		// meant for another card, so do not settle; hand every candidate back to the supervisor.
-		s.handBackSupervisorReplies(ctx, r, at, candidates, text)
-	default:
-		// No unique exact answer (zero or several matches): never guess, hand them all back.
-		s.handBackSupervisorReplies(ctx, r, at, candidates, text)
+		return
+	}
+	if len(matched) == 0 {
+		matched = relevantSupervisorTodos(text, candidates, views)
+	}
+	if len(matched) > 0 {
+		s.handBackSupervisorReplies(ctx, r, at, matched, text)
 	}
 }
 
-// supervisorOwnerText is the provenance gate for a message observed on a supervisor
-// conversation: a relay, a message-source envelope or a side-conversation wrapper is another
-// conversation's input, not the owner answering a card. Empty text (a hook without payload) has
-// no owner words to settle with, so it is ignored here rather than treated as an answer.
 func supervisorOwnerText(text string) bool {
-	if text == "" {
-		return false
+	return strings.TrimSpace(text) != "" && ownerAuthoredDecisionText(text)
+}
+
+func relevantSupervisorTodos(text string, candidates []Todo, views []ownerwords.SupervisorCandidate) []Todo {
+	keep := ownerwords.RelevantSupervisorCardIDs(text, views)
+	if len(keep) == 0 {
+		return nil
 	}
-	if supervisorSideConversationContext.MatchString(text) || supervisorSideConversationMarker.MatchString(text) {
-		return false
+	out := make([]Todo, 0, len(keep))
+	for _, t := range candidates {
+		if _, ok := keep[t.ID]; ok {
+			out = append(out, t)
+		}
 	}
-	if src := prompts.ItemSource(proto.Item{Role: "user", Kind: proto.KindText, Text: text}); src != nil && src.Kind != "" {
-		return false
-	}
-	return prompts.ParseRelaySource(text) == nil
+	return out
 }
 
 // supervisedDecisionCandidates returns the open to-dos that conversation supervisorID
@@ -121,7 +110,7 @@ func (s *Service) supervisedDecisionCandidates(supervisorID string) []Todo {
 			ownerDecisionReturned(t.Supervision) {
 			continue
 		}
-		if _, findingDrop := findingDropID(a.Reason); findingDrop {
+		if findingDropCard(a.Reason, a.Options) {
 			continue
 		}
 		out = append(out, t)
@@ -180,7 +169,7 @@ func (s *Service) settleSupervisorChoice(ctx context.Context, key [3]string, p s
 	}
 	a, ok := s.askCopy(id)
 	if !ok || heldForBriefing(&a) || !decisionOpen(&a, cur) || !a.RecheckAt.IsZero() || ownerDecisionReturned(cur.Supervision) ||
-		!p.at.After(a.AskedAt) || !a.AskedAt.Equal(p.asked) {
+		findingDropCard(a.Reason, a.Options) || !p.at.After(a.AskedAt) || !a.AskedAt.Equal(p.asked) {
 		return
 	}
 	label := supervisorOptionLabel(p.text, a.Options)
@@ -222,7 +211,7 @@ func (s *Service) handBackOneSupervisorReply(ctx context.Context, r SessionRef, 
 		return
 	}
 	a := b.asks[id]
-	if a == nil || heldForBriefing(a) || !decideAsk(a) || a.AskedAt.IsZero() || !a.AcceptedAt.IsZero() ||
+	if a == nil || findingDropCard(a.Reason, a.Options) || heldForBriefing(a) || !decideAsk(a) || a.AskedAt.IsZero() || !a.AcceptedAt.IsZero() ||
 		!at.After(a.AskedAt) || acceptAskStale(a, cur) || acceptAskEnded(a, cur) || !a.RecheckAt.IsZero() ||
 		ownerDecisionReturned(cur.Supervision) {
 		b.mu.Unlock()
@@ -324,6 +313,7 @@ type supervisorSettle struct {
 type supervisorSettleBook struct {
 	mu      sync.Mutex
 	pending map[[3]string]supervisorSettle // machine, session, client_msg_id
+	prompts ownerwords.PromptHold          // hook prompts waiting for their line's judgement (decision_agent_reply.go)
 	clock   func() time.Time               // nil: time.Now (tests set it before the first choice)
 }
 
@@ -381,7 +371,7 @@ func (s *Service) holdSupervisorChoice(ctx context.Context, r SessionRef, client
 	}
 	a, ok := s.askCopy(id)
 	if !ok || heldForBriefing(&a) || !decisionOpen(&a, cur) || !a.RecheckAt.IsZero() || ownerDecisionReturned(cur.Supervision) ||
-		!at.After(a.AskedAt) || supervisorOptionLabel(text, a.Options) == "" {
+		findingDropCard(a.Reason, a.Options) || !at.After(a.AskedAt) || supervisorOptionLabel(text, a.Options) == "" {
 		return
 	}
 	s.deferSupervisorSettle(ctx, r, clientMsgID, id, a.AskedAt, at, text)
@@ -449,15 +439,16 @@ func (s *Service) deferSupervisorSettle(ctx context.Context, r SessionRef, clien
 
 // supervisorSettlePending says whether an exact choice of the round to-do id's decision asks now still waits for its
 // send's outcome, or is being settled now that its message went in (its settler waits for the card's action lock or
-// holds it). A choice of an earlier round answers a question that is no longer asked: it is dropped here (one being
-// settled is left to its settler), and never holds the default of the round that replaced it.
+// holds it), or a hook prompt to its Agent waits for its line's judgement (holdForLine). A choice of an earlier round
+// answers a question that is no longer asked: it is dropped here (one being settled is left to its settler), and never
+// holds the default of the round that replaced it.
 func (s *Service) supervisorSettlePending(id string, now time.Time) bool {
 	s.reapSupervisorSettles(now)
 	cur, asking := s.askCopy(id) // before the book's lock: s.accept.mu and the book are never held together
 	b := &s.supervisorSettles
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	pending := false
+	pending := s.supervisorSettles.prompts.Holds(id, now)
 	for k, p := range b.pending {
 		if p.todo != id || !p.settling && !now.Before(p.expires) {
 			continue

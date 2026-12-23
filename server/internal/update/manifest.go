@@ -25,8 +25,8 @@ type Manifest struct {
 	Build             int64     `json:"build"`
 	Commit            string    `json:"commit"`
 	Released          time.Time `json:"released"`
-	MinAppBuild       int       `json:"min_app_build,omitempty"`
-	MinClientProtocol int       `json:"min_client_protocol,omitempty"`
+	MinAppBuild       int       `json:"min_app_build"`
+	MinClientProtocol int       `json:"min_client_protocol"`
 	// HubPreflight carries the pinned candidate's opt-in declaration. Older releases omit it.
 	HubPreflight json.RawMessage `json:"hub_preflight,omitempty"`
 	Protocol     int             `json:"protocol"`
@@ -50,9 +50,9 @@ type Manifest struct {
 	// explicitly, never swapped by a hub or manager. Old hubs ignore this field.
 	Links map[string]File `json:"links,omitempty"`
 	// Helpers are native programs a computer's node runs beside it and installs on demand (HelperPrograms:
-	// persona-iphone-bridge, docs/extensions/iphone-bridge.md "Releases"): name -> "linux-amd64" -> its download. Built
-	// from native/, with versions of their own (no build number in them); a platform this release could not build is
-	// left out. Old hubs ignore this field.
+	// persona-iphone-bridge, persona-screen, docs/extensions/iphone-bridge.md "Releases"): name -> "linux-amd64" -> its
+	// download. Built from native/, with versions of their own (no build number in them); a platform this release could
+	// not build is left out. Old hubs ignore this field.
 	Helpers map[string]map[string]File `json:"helpers,omitempty"`
 	// NodeProtocol, NodeProtocolMin and NodeCapabilities are what this release's nodes announce in node.info
 	// (internal/nodeproto, docs/protocol/protocol.md "Node handshake"): a manager of another build sends one only when it
@@ -66,7 +66,7 @@ type Manifest struct {
 var NodePrograms = []string{"persona-node"}
 
 // HelperPrograms are the programs in Manifest.Helpers: <name>-<os>-<arch>.gz.
-var HelperPrograms = []string{"persona-iphone-bridge"}
+var HelperPrograms = []string{"persona-iphone-bridge", "persona-screen"}
 
 // ProgramNames are the programs released with personad, each built from server/cmd/<name>: the
 // hub's and the manager's own programs (personad runs the same code: docs/server/server.md "Programs").
@@ -158,7 +158,21 @@ type File struct {
 
 // ParseManifest reads latest.json.
 func ParseManifest(b []byte) (*Manifest, error) {
-	var m Manifest
+	return parseManifest(b, Manifest{})
+}
+
+func ParseReleaseManifest(b []byte) (*Manifest, error) {
+	manifest, err := parseManifest(b, Manifest{MinAppBuild: -1, MinClientProtocol: -1})
+	if err != nil {
+		return nil, err
+	}
+	if manifest.Protocol <= 0 || manifest.MinAppBuild < 0 || manifest.MinClientProtocol < 0 || len(manifest.HubPreflight) == 0 {
+		return nil, errors.New("latest.json is missing a valid Hub compatibility declaration")
+	}
+	return manifest, nil
+}
+
+func parseManifest(b []byte, m Manifest) (*Manifest, error) {
 	if err := json.Unmarshal(b, &m); err != nil {
 		return nil, fmt.Errorf("latest.json: %w", err)
 	}

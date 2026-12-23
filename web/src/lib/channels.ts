@@ -35,9 +35,9 @@ export interface ChannelTarget {
   title?: string;
 }
 
-export type ChannelThreadMode = "channel_default" | "per_group_and_topic" | "per_topic";
+export type ChannelThreadMode = "channel_default" | "per_group_and_topic" | "per_topic" | "per_chat_and_topic";
 
-export const CHANNEL_THREAD_MODES: readonly ChannelThreadMode[] = ["channel_default", "per_group_and_topic", "per_topic"];
+export const CHANNEL_THREAD_MODES: readonly ChannelThreadMode[] = ["channel_default", "per_group_and_topic", "per_topic", "per_chat_and_topic"];
 
 /** Matches channel.MaxThreadIdleHours on the hub (10 years). 0 means the default 30-day timeout. */
 export const MAX_THREAD_IDLE_HOURS = 3650 * 24;
@@ -63,6 +63,9 @@ export interface Channel {
   error?: string;
   account?: { id?: string; name: string };
   description?: string;
+  owner_reply?: boolean;
+  default_purpose?: string;
+  send_tools?: string[];
   capabilities: ChannelCapabilities;
   target?: ChannelTarget;
   /** Group/topic routing mode when integrations_v2 is enabled; omitted on older hubs. */
@@ -79,7 +82,7 @@ export interface Channel {
 }
 
 export interface ChannelTargetOverride {
-  mode: "topics" | "groups_and_topics" | "threads" | (string & {});
+  mode: "topics" | "groups_and_topics" | "chats_and_topics" | "threads" | (string & {});
 }
 
 /** GET /api/v1/channels/{id} (channel.Detail). */
@@ -119,7 +122,7 @@ export function updateChannel(id: string, body: ChannelUpdateBody, client?: Scop
 
 /** Normalizes a channel's thread_mode, falling back to channel_default when absent or unknown. */
 export function normalizeThreadMode(mode?: string): ChannelThreadMode {
-  if (mode === "per_group_and_topic" || mode === "per_topic" || mode === "channel_default") return mode;
+  if (mode === "per_group_and_topic" || mode === "per_topic" || mode === "per_chat_and_topic" || mode === "channel_default") return mode;
   return "channel_default";
 }
 

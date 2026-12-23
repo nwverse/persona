@@ -1,6 +1,6 @@
 // Settings v2 Knowledge page (#23508):
-// Consolidates knowledge topics, item overrides, chat rules, document rules, and
-// retention controls into 4 cohesive <Group title> cards (1:1 right-rail TOC) with
+// Consolidates knowledge topics, item overrides, chat rules, document rules, per-source rule
+// overrides, and retention controls into 5 cohesive <Group title> cards (1:1 right-rail TOC) with
 // compact inline hints, zero orphan paragraphs, and full hub API & concurrency parity.
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { hubServes, moduleFeature } from "../../core/module-host";
@@ -26,6 +26,7 @@ import { navigate } from "../../lib/router";
 import { onHubEvent, useStore } from "../../lib/store";
 import { Button, Loading, toast } from "../../ui/atoms";
 import { ConfigurationManager } from "../settings/ConfigurationManager";
+import { SourceRuleOverrides } from "../settings/KnowledgeSourceOverrides";
 import { Group, Row, RowFailed, settingsInputClass, Switch } from "../settings/SettingsParts";
 
 const text = (key: string, values?: Record<string, string | number>) => t(`settings-knowledge.${key}`, values);
@@ -367,9 +368,17 @@ function KnowledgeSelectionV2({ manager, owner }: { manager: string; owner: stri
                 key={kind}
                 kind={kind}
                 value={selection[kind]}
+                reveal={!valid}
                 onChange={(value) => edit((s) => { s[kind] = value; })}
               />
             ))}
+            <SourceRuleOverrides
+              selection={selection}
+              edit={edit}
+              request={request}
+              current={current}
+              manager={manager}
+            />
           </fieldset>
 
           {!valid && (
@@ -437,10 +446,12 @@ function InlineToggle(props: { label: string; on: boolean; disabled?: boolean; o
 function RuleGroup({
   kind,
   value,
+  reveal,
   onChange,
 }: {
   kind: "messages" | "docs";
   value: SelectionRules;
+  reveal: boolean;
   onChange: (rules: SelectionRules) => void;
 }) {
   const rule = (name: string, field: string, next: number | boolean | null) =>
@@ -451,6 +462,8 @@ function RuleGroup({
       title={text(kind)}
       anchor={`knowledge-${kind}`}
       footer={t(kind === "messages" ? "settings-v2.knowledge_messages_hint" : "settings-v2.knowledge_docs_hint")}
+      collapsible
+      reveal={reveal}
     >
       {value.order.map((level, index) => (
         <div key={level.join("/")} className="px-4 py-3" data-selection-level={`${kind}/${index}`}>

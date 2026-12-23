@@ -79,10 +79,9 @@ type MachineConfig struct {
 	// settings.json, so the sessions Persona did not start report their turns and cards too (docs/integrations/claude-integration.md
 	// "Global report-only hooks"). Off unless set; false (or removing the key) takes them out again.
 	ClaudeGlobalHooks bool `json:"claude_global_hooks,omitempty"`
-	// UsageWindows false: the machine's node does not read the agents' subscription rate-limit windows (Codex's
-	// rollouts, a Claude Code status line drop) and the manager does not ask it (docs/server/usage-windows.md, #2432); unset
-	// reads them. hub.json's usage section (the account-pool gateways) is the manager's: it reads and writes it itself.
-	UsageWindows *bool `json:"usage_windows,omitempty"`
+	// UsageWindows defaults on. Account-pool gateways are configured separately by the manager.
+	UsageWindows                  *bool    `json:"usage_windows,omitempty"`
+	UsageWindowsDisabledProviders []string `json:"usage_windows_disabled_providers,omitempty"`
 
 	// ClaudeStartDir is the CLAUDE_CONFIG_DIR the agents Persona starts with plain claude use on this machine, for a
 	// computer whose claude is logged in under a profile directory rather than ~/.claude (#1459); "~/" is the remote
@@ -190,6 +189,10 @@ type Config struct {
 	// its manager.json now (docs/operations/config.md "manager.json"): the hub reads none of them, and an older hub.json's copies
 	// stay as they were.
 	Machines []MachineConfig `json:"machines"`
+	// DevicesOwner carries machines that have no explicit manager. Empty uses the built-in Assistant identity.
+	DevicesOwner string `json:"devices_owner,omitempty"`
+	// UIPlacementsOwner carries this hub's public layout settings. Empty uses the built-in Assistant identity.
+	UIPlacementsOwner string `json:"ui_placements_owner,omitempty"`
 	// Assistant personalizes the chat tab's assistant (its CLAUDE.md): whose assistant it is and anything it should
 	// know about them and their setup (where code lives, which skills reach work data, machines to stay out of).
 	Assistant AssistantProfile `json:"assistant"`
@@ -219,6 +222,8 @@ type Config struct {
 	Mesh MeshConfig `json:"mesh,omitempty"`
 	// Link tunes the heartbeat with the computers' Persona Links (config_link.go, docs/operations/link.md "Heartbeat").
 	Link LinkConfig `json:"link,omitzero"`
+	// Telemetry holds OTEL_* settings by their names, under the environment's (telemetry.Start): off without an endpoint.
+	Telemetry map[string]string `json:"telemetry,omitempty"`
 	// Personas tunes the looks: whose level a tiered look shows (persona_tiers.go, docs/apple/persona.md).
 	Personas PersonasConfig `json:"personas,omitempty"`
 
@@ -532,7 +537,7 @@ func (c *Config) requestPairCodeWithLang(ctx context.Context, reqBody map[string
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Authorization", "Bearer "+c.Token)
+	req.Header = managerconf.CLIHubHeaders(req.URL.Path, c.Token)
 	req.Header.Set("Accept-Language", string(l))
 	transport := &http.Transport{Proxy: nil, DialContext: managerconf.CLIDial}
 	defer transport.CloseIdleConnections()

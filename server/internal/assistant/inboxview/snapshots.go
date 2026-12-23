@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"hash/maphash"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -36,26 +37,24 @@ type Snapshot struct {
 	n     uint64
 	shape Shape
 	whole uint64
-	items map[string]uint64
+	items map[string]rowHash
 	used  time.Time
 }
 
-// Items returns the per-item byte hashes captured in this snapshot.
-func (sn *Snapshot) Items() map[string]uint64 {
-	if sn == nil {
-		return nil
-	}
-	return sn.items
+type rowHash struct {
+	sum   uint64
+	index int
 }
 
 // Snapshots retains recent Inbox list snapshots for GET /api/v1/inbox?since= delta responses.
 type Snapshots struct {
-	mu    sync.Mutex
-	once  sync.Once
-	seed  maphash.Seed
-	epoch string
-	next  uint64
-	kept  []*Snapshot
+	mu     sync.Mutex
+	once   sync.Once
+	seed   maphash.Seed
+	epoch  string
+	next   uint64
+	latest *completed
+	kept   []*Snapshot // least recently returned first
 }
 
 func (k *Snapshots) start() {
@@ -98,22 +97,33 @@ func (k *Snapshots) Find(cursor string, shape Shape, now time.Time) *Snapshot {
 // Note records the list answered at now and returns its snapshot, reusing an identical kept snapshot when present.
 func (k *Snapshots) Note(shape Shape, ids []string, raw [][]byte, now time.Time) *Snapshot {
 	k.start()
-	items, sum := HashItems(k.seed, ids, raw)
+	return k.note(prepare(k.seed, shape, ids, raw, nil, nil), now, false)
+}
+
+func (k *Snapshots) note(p *completed, now time.Time, retain bool) *Snapshot {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 	k.expire(now)
-	for _, sn := range k.kept {
-		if sn.shape == shape && sn.whole == sum && len(sn.items) == len(items) {
-			sn.used = now
+	if retain {
+		k.latest = p
+	}
+	for i, sn := range k.kept {
+		if sn.shape == p.shape && sn.whole == p.whole && len(sn.items) == len(p.items) {
+			// Another shape can change on every push while this list stays the same.
+			// Keep the cursor we return, not an old one used only as a delta base.
+			if now.After(sn.used) {
+				sn.used = now
+			}
+			k.kept = append(slices.Delete(k.kept, i, i+1), sn)
 			return sn
 		}
 	}
 	k.next++
-	sn := &Snapshot{n: k.next, shape: shape, whole: sum, items: items, used: now}
-	k.kept = append(k.kept, sn)
-	if len(k.kept) > SnapshotsMax {
-		k.kept = k.kept[len(k.kept)-SnapshotsMax:]
+	sn := &Snapshot{n: k.next, shape: p.shape, whole: p.whole, items: p.items, used: now}
+	if len(k.kept) == SnapshotsMax {
+		k.kept = slices.Delete(k.kept, 0, 1)
 	}
+	k.kept = append(k.kept, sn)
 	return sn
 }
 

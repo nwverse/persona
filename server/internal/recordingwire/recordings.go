@@ -106,6 +106,22 @@ func (s MinutesState) Valid() bool {
 	return s == MinutesPending || s == MinutesReady || s == MinutesFailed
 }
 
+// MinutesFailReason explains why minutes generation reached MinutesFailed.
+// JSON decoding keeps unknown values for forward compatibility.
+type MinutesFailReason string
+
+const (
+	MinutesFailTruncated MinutesFailReason = "truncated"
+	MinutesFailTimeout   MinutesFailReason = "timeout"
+	MinutesFailRefused   MinutesFailReason = "refused"
+	MinutesFailUnusable  MinutesFailReason = "unusable"
+)
+
+// Valid reports whether r is one of the non-empty failure reasons above.
+func (r MinutesFailReason) Valid() bool {
+	return r == MinutesFailTruncated || r == MinutesFailTimeout || r == MinutesFailRefused || r == MinutesFailUnusable
+}
+
 // RecordingPutStatus is what PutRecording did.
 type RecordingPutStatus string
 
@@ -236,17 +252,19 @@ type Recording struct {
 	ImportedMeeting *MeetingRef  `json:"imported_meeting,omitempty"`
 	Items           []string     `json:"items,omitempty"`
 	MatchedRev      int64        `json:"matched_rev,omitempty"`
+	MatchVersion    int          `json:"match_version,omitempty"`
 	MinutesState    MinutesState `json:"minutes_state,omitempty"`
 	MinutesAsked    bool         `json:"minutes_asked,omitempty"` // the user asked for minutes: a meeting whatever its kind
 	// MinutesRev is the revision minutes.json was made from (0: none, or asked to be made again); MinutesVersion counts
 	// the minutes written; MinutesFails the unusable answers for MinutesFailRev (failed after minutesTries), and
 	// MinutesTimeouts its tries that ran out of time, the next not before MinutesRetryAt (minutes_timeout.go).
-	MinutesRev      int64     `json:"minutes_rev,omitempty"`
-	MinutesVersion  int       `json:"minutes_version,omitempty"`
-	MinutesFails    int       `json:"minutes_fails,omitempty"`
-	MinutesFailRev  int64     `json:"minutes_fail_rev,omitempty"`
-	MinutesTimeouts int       `json:"minutes_timeouts,omitempty"`
-	MinutesRetryAt  time.Time `json:"minutes_retry_at,omitzero"`
+	MinutesRev        int64             `json:"minutes_rev,omitempty"`
+	MinutesVersion    int               `json:"minutes_version,omitempty"`
+	MinutesFails      int               `json:"minutes_fails,omitempty"`
+	MinutesFailRev    int64             `json:"minutes_fail_rev,omitempty"`
+	MinutesFailReason MinutesFailReason `json:"minutes_fail_reason,omitempty"`
+	MinutesTimeouts   int               `json:"minutes_timeouts,omitempty"`
+	MinutesRetryAt    time.Time         `json:"minutes_retry_at,omitzero"`
 	// MinutesAsks counts the requests to make them again (the user's, and a photo added or deleted): minutes made from
 	// before the latest one don't settle it. MinutesQuiet is the MinutesAsks of minutes made again only for a photo,
 	// which are not pushed (photosRemake); 0 once they are written.
@@ -295,9 +313,9 @@ type Recording struct {
 	// The day's one push (day_recap_write.go "The push"), across its parts: RecapWait, its recap time came with no
 	// recap ready, so the day's first recap pushes; RecapPush, the push is due from this recording's recap (set in the
 	// same write as that recap, or as its recap time, RecapPushSince) and DayRecapWritten has not taken it yet
-	// (RecapPushTries calls failed, the next not before RecapPushAt; RecapPushTook the destinations that took it so
-	// far, which it is not sent to again); RecapPushed, it has, or was given up on (RecapPushFailed: dayPushGiveUp
-	// after it became due, some destination never took it).
+	// (RecapPushTries calls failed, the next not before RecapPushAt; RecapPushTook keeps the destinations already
+	// served and the receipt that permits retrying copies); RecapPushed means the attempt is complete (including a
+	// suppression), or it was given up on (RecapPushFailed: some destination still failed at dayPushGiveUp).
 	RecapWait       bool      `json:"recap_wait,omitempty"`
 	RecapPush       bool      `json:"recap_push,omitempty"`
 	RecapPushed     bool      `json:"recap_pushed,omitempty"`
@@ -321,9 +339,10 @@ type Recording struct {
 // RecordingWriter is who wrote an extension's recording and the digest of what it last wrote, so the same write again
 // changes nothing.
 type RecordingWriter struct {
-	By  string    `json:"by"`  // "ext:<extension id>"
-	Sum string    `json:"sum"` // sha256 of the last write's params, hex
-	At  time.Time `json:"at"`
+	KeySum string    `json:"key_sum,omitempty"` // Digest only, since metadata may be read by others.
+	By     string    `json:"by"`                // "ext:<extension id>"
+	Sum    string    `json:"sum"`               // sha256 of the last write's params, hex
+	At     time.Time `json:"at"`
 }
 
 // Trimmed: the transcript went with recording_days; only the metadata and the minutes are left.

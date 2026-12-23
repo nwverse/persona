@@ -25,7 +25,7 @@ func ReadSystem(ctx context.Context) proto.System {
 }
 
 func readSystem(ctx context.Context, models *modelLookup) proto.System {
-	s := proto.System{OS: "darwin", Distro: "macos", Name: "macOS", Arch: runtime.GOARCH, Cores: runtime.NumCPU()}
+	s := proto.System{OS: "darwin", Distro: "macos", Name: "macOS", Arch: runtime.GOARCH, Cores: runtime.NumCPU(), Timezone: LocalTimezone()}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	if out, err := exec.CommandContext(ctx, "sw_vers").Output(); err == nil {
@@ -257,6 +257,7 @@ func (c *darwinCollector) Sample(now time.Time) proto.MetricSample {
 		s.DiskUsed, s.DiskTotal = v[0].Used, v[0].Total
 	}
 	s.BatteryPercent, s.BatteryCharging = c.readBattery(now)
+	attachExternal(&s, now)
 	return s
 }
 

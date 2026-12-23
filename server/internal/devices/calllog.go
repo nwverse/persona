@@ -2,6 +2,7 @@ package devices
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -15,8 +16,11 @@ import (
 
 // The hub's calls to a node are its hot path (a task's session.start, the apps' reads): until #7509 none of them
 // left a line in the log, and a start that failed with "context deadline exceeded" or "rpc: connection closed" could
-// not be told apart from a busy node afterwards. Every call that fails is logged with its machine, method, time and
-// the kind of failure; a call that worked only when it is slow, a session start, or one in callLogSample.
+// not be told apart from a busy node afterwards. The log records the machine, method, duration and result.
+// Calls canceled before 2 seconds are skipped. All other failures are logged, with offline calls limited to one
+// line per minute per machine and tracked coded refusals to one per minute per machine, method and code. Session
+// starts bypass both limits. The next matching line reports how many calls were skipped. Successful calls are
+// logged if they took at least 2 seconds, started a session, or hit the one-in-200 sample of other successes.
 
 // Result kinds of a call, as the log line's result= field says them.
 const (
@@ -65,9 +69,22 @@ func callResult(err error) string {
 // A session start is always logged.
 const callOfflineEvery = time.Minute
 
-// shouldLogCall: failures always (a quick cancel excepted, offline ones rate-limited); successes when slow, for a
-// session start, or sampled. suppressed is how many offline lines were not logged before this one.
-func (m *Machine) shouldLogCall(method, result string, took time.Duration) (ok bool, suppressed int) {
+// callRepeatEvery is the interval between logs for the same coded refusal on a machine and method.
+const callRepeatEvery = time.Minute
+
+// callRepeatKeys bounds the method and code pairs a machine remembers because the node supplies the codes.
+const callRepeatKeys = 64
+
+type callRefusal struct {
+	at      time.Time
+	skipped int
+}
+
+// shouldLogCall skips cancellations under 2 seconds and logs other failures, limiting offline calls to one line
+// per minute per machine and tracked coded refusals to one per minute per machine, method and code. Session starts
+// bypass both limits. suppressed counts matching failures skipped since their last log line. Successes are logged
+// for session starts, calls taking at least 2 seconds, and one in 200 of the remaining calls.
+func (m *Machine) shouldLogCall(method, result, code string, took time.Duration, now time.Time) (ok bool, suppressed int) {
 	switch result {
 	case callOK:
 		return took >= callSlow || devicewire.IsSessionStart(method) || m.callCount.Add(1)%callLogSample == 0, 0
@@ -79,23 +96,185 @@ func (m *Machine) shouldLogCall(method, result string, took time.Duration) (ok b
 		}
 		m.callLogMu.Lock()
 		defer m.callLogMu.Unlock()
-		if now := time.Now(); now.Sub(m.offlineLogged) >= callOfflineEvery {
+		if now.Sub(m.offlineLogged) >= callOfflineEvery {
 			n := m.offlineSkipped
 			m.offlineLogged, m.offlineSkipped = now, 0
 			return true, n
 		}
 		m.offlineSkipped++
 		return false, 0
+	case callError:
+		if code == "" || devicewire.IsSessionStart(method) || method == "task.workspace.prepare" {
+			return true, 0
+		}
+		m.callLogMu.Lock()
+		defer m.callLogMu.Unlock()
+		key := method + "\x00" + code
+		last, seen := m.refusalLog[key]
+		if seen && now.Sub(last.at) < callRepeatEvery {
+			last.skipped++
+			m.refusalLog[key] = last
+			return false, 0
+		}
+		if m.refusalLog == nil || !seen && len(m.refusalLog) >= callRepeatKeys {
+			m.refusalLog = map[string]callRefusal{}
+		}
+		m.refusalLog[key] = callRefusal{at: now}
+		return true, last.skipped
 	}
 	return true, 0
+}
+
+type workspaceCallOutcome struct {
+	outcomeCode string
+	stage       string
+	todoID      string
+	opID        string
+	workspaceID string
+}
+
+func extractWorkspaceCallOutcome(method string, params, out any) workspaceCallOutcome {
+	if !strings.HasPrefix(method, "task.workspace.") && method != devicewire.MethodStartBackendSession {
+		return workspaceCallOutcome{}
+	}
+	rawOut := marshalCallJSON(out)
+	if len(rawOut) == 0 {
+		return workspaceCallOutcome{}
+	}
+	var resp struct {
+		WorkspaceID string `json:"workspace_id"`
+		OperationID string `json:"operation_id"`
+		Plan        struct {
+			Source struct {
+				TodoID string `json:"todo_id"`
+			} `json:"source"`
+		} `json:"plan"`
+		Error *struct {
+			Code  string `json:"code"`
+			Stage string `json:"stage"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(rawOut, &resp) != nil || resp.Error == nil || resp.Error.Code == "" {
+		return workspaceCallOutcome{}
+	}
+	codeToken := safeLogToken(resp.Error.Code, 80)
+	if codeToken == "" {
+		codeToken = "error"
+	}
+	outcome := workspaceCallOutcome{
+		outcomeCode: "task_workspace_" + codeToken,
+		stage:       safeLogToken(resp.Error.Stage, 48),
+		todoID:      safeLogToken(resp.Plan.Source.TodoID, 96),
+		opID:        safeLogToken(resp.OperationID, 96),
+		workspaceID: safeLogToken(resp.WorkspaceID, 96),
+	}
+	if outcome.todoID == "" || outcome.opID == "" || outcome.workspaceID == "" {
+		fillWorkspaceCallCorrelation(method, params, &outcome)
+	}
+	return outcome
+}
+
+func fillWorkspaceCallCorrelation(method string, params any, out *workspaceCallOutcome) {
+	rawParams := marshalCallJSON(params)
+	if len(rawParams) == 0 {
+		return
+	}
+	if method == devicewire.MethodStartBackendSession {
+		var envelope struct {
+			BackendWorkspace json.RawMessage `json:"backend_workspace"`
+		}
+		if json.Unmarshal(rawParams, &envelope) != nil || len(envelope.BackendWorkspace) == 0 {
+			return
+		}
+		rawParams = envelope.BackendWorkspace
+	}
+	var req struct {
+		WorkspaceID string `json:"workspace_id"`
+		OperationID string `json:"operation_id"`
+		Plan        struct {
+			Source struct {
+				TodoID string `json:"todo_id"`
+			} `json:"source"`
+		} `json:"plan"`
+	}
+	if json.Unmarshal(rawParams, &req) != nil {
+		return
+	}
+	if out.todoID == "" {
+		out.todoID = safeLogToken(req.Plan.Source.TodoID, 96)
+	}
+	if out.opID == "" {
+		out.opID = safeLogToken(req.OperationID, 96)
+	}
+	if out.workspaceID == "" {
+		out.workspaceID = safeLogToken(req.WorkspaceID, 96)
+	}
+}
+
+func marshalCallJSON(v any) []byte {
+	switch x := v.(type) {
+	case nil:
+		return nil
+	case *json.RawMessage:
+		if x == nil {
+			return nil
+		}
+		return *x
+	case json.RawMessage:
+		return x
+	case []byte:
+		return x
+	default:
+		b, err := json.Marshal(x)
+		if err != nil {
+			return nil
+		}
+		return b
+	}
+}
+
+func safeLogToken(s string, maxLen int) string {
+	s = strings.TrimSpace(s)
+	if s == "" || len(s) > maxLen {
+		return ""
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		ok := c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
+			c == '_' || c == '-' || c == '.' || c == ':'
+		if !ok {
+			return ""
+		}
+	}
+	return s
 }
 
 // logCall writes one line for a finished call: key=value fields, the error last and quoted.
 //
 //	[m1] rpc call method=session.start result=closed took=1m2.3s via=ssh sent=true tries=1 err="rpc: connection closed"
 func (m *Machine) logCall(method string, err error, took time.Duration, tries int) {
+	m.logCallWithPayload(method, nil, nil, err, took, tries)
+}
+
+func (m *Machine) logCallWithPayload(method string, params, out any, err error, took time.Duration, tries int) {
 	result := callResult(err)
-	ok, suppressed := m.shouldLogCall(method, result, took)
+	var re *rpc.Error
+	var code string
+	if errors.As(err, &re) {
+		code = re.Code
+	}
+	var outcome workspaceCallOutcome
+	if err == nil {
+		outcome = extractWorkspaceCallOutcome(method, params, out)
+		if outcome.outcomeCode != "" {
+			result = callError
+		}
+	}
+	throttleCode := code
+	if throttleCode == "" {
+		throttleCode = outcome.outcomeCode
+	}
+	ok, suppressed := m.shouldLogCall(method, result, throttleCode, took, time.Now())
 	if !ok {
 		return
 	}
@@ -112,15 +291,32 @@ func (m *Machine) logCall(method string, err error, took time.Duration, tries in
 	case errors.Is(err, rpc.ErrClosed): // never written
 		b.WriteString(" sent=false")
 	}
-	if suppressed > 0 {
-		fmt.Fprintf(&b, " offline_not_logged=%d", suppressed) // since the last offline line of this machine
+	if result == callOffline && suppressed > 0 {
+		fmt.Fprintf(&b, " offline_not_logged=%d", suppressed)
 	}
 	if tries > 1 {
 		fmt.Fprintf(&b, " tries=%d", tries)
 	}
-	var re *rpc.Error
-	if errors.As(err, &re) && re.Code != "" {
-		fmt.Fprintf(&b, " code=%s", re.Code)
+	if code != "" {
+		fmt.Fprintf(&b, " code=%s", code)
+	}
+	if outcome.outcomeCode != "" {
+		fmt.Fprintf(&b, " outcome_code=%s", outcome.outcomeCode)
+		if outcome.stage != "" {
+			fmt.Fprintf(&b, " stage=%s", outcome.stage)
+		}
+		if outcome.todoID != "" {
+			fmt.Fprintf(&b, " todo=%s", outcome.todoID)
+		}
+		if outcome.opID != "" {
+			fmt.Fprintf(&b, " op=%s", outcome.opID)
+		}
+		if outcome.workspaceID != "" {
+			fmt.Fprintf(&b, " workspace=%s", outcome.workspaceID)
+		}
+	}
+	if result == callError && suppressed > 0 {
+		fmt.Fprintf(&b, " repeats_not_logged=%d", suppressed)
 	}
 	if took >= callSlow || result == callDeadline {
 		// What the connection's writer held then: a slow call behind bulk shows its queue (rpc.LaneStats).

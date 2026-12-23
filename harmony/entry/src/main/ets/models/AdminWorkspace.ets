@@ -1,11 +1,22 @@
 import { util } from '@kit.ArkTS';
 import {
+  buildHubUpdateApplyPayload,
+  parseHubUpdateConflictView,
+  parseHubUpgradeDecision
+} from '../core/HubCompat';
+import type { HubUpgradeDecisionView } from '../core/HubCompat';
+import {
   buildMemoryCardPatch,
   buildMemoryDreamingPayload,
   parseMemoryCardsResponse,
   parseMemoryDreamingValue,
   verifyMemoryDreamingEcho
 } from '../core/MemoryDreaming';
+import {
+  parseDoneCloseMinutes,
+  validateDoneCloseMinutesInput,
+  validateIdleCloseHoursInput
+} from '../core/IdleCloseSettings';
 import type { MemoryCardDraft, MemoryCardEntry } from '../core/MemoryDreaming';
 import { HttpFailure } from '../platform/HubTransport';
 import { ResourceRow, Wire } from './Wire';
@@ -128,6 +139,9 @@ export class AdminWorkspace {
   @Trace healthRecords: Record<string, Object>[] = [];
   @Trace healthResult: Record<string, Object> = {};
   @Trace hubUpdate: Record<string, Object> = {};
+  @Trace clientCompatConfirmOpen: boolean = false;
+  @Trace clientCompatConfirmNow: boolean = false;
+  @Trace showCollapsedClients: boolean = false;
   @Trace updateHistory: Record<string, Object>[] = [];
   @Trace updateHistoryUnsupported: boolean = false;
   @Trace installCode: Record<string, Object> = {};
@@ -176,6 +190,7 @@ export class AdminWorkspace {
       this.dreamingWriteRevision++; this.memoryDreamingManager = ''; this.memoryDreamingError = '';
       this.managers = []; this.launchers = []; this.launchersSync = []; this.launcherDetail = {}; this.launcherQuota = {};
       this.presets = []; this.importer = {}; this.healthRecords = []; this.healthResult = {}; this.hubUpdate = {};
+      this.clientCompatConfirmOpen = false; this.clientCompatConfirmNow = false; this.showCollapsedClients = false;
       this.updateHistory = []; this.updateHistoryUnsupported = false; this.machineData = {}; this.engineError = '';
       this.machineRows = this.buildMachineRows(model, row); this.managerMachineRows = []; this.managerMachineManager = '';
       this.launcherEditor = false; this.launcherNew = false; this.launcherSecretDraft = ''; this.importBusy = false;
@@ -202,6 +217,7 @@ export class AdminWorkspace {
   hide(): void {
     if (!this.visible) return;
     this.visible = false; this.revision++; this.resetBusy(); this.importBusy = false; this.memoryDreamingSaving = false; this.dreamingWriteRevision++;
+    this.clientCompatConfirmOpen = false; this.clientCompatConfirmNow = false; this.showCollapsedClients = false;
     this.launcherSecretDraft = ''; this.launcherSecretRevision++; this.root = undefined; this.machineOwner = undefined; this.draftRevision++; this.memoryDraftRevision++;
   }
 
@@ -468,14 +484,21 @@ export class AdminWorkspace {
     this.assistantData = result;
     this.syncDreamingFromAssistant(result);
     this.root?.syncNextSuggestions?.(result);
+    this.root?.syncInterjectBackground?.(result);
     if (this.page === 'conversation_options') return;
-    this.setRemoteForm(Wire.payload(['machine_id', 'launcher', 'timezone', 'notes', 'main_tasks_quiet', 'agent_tasks', 'inbox_signals',
-      'interject_background', 'kb_topics', 'idle_close_hours', 'archive_closed_days', 'recording_days', 'minutes_days'], [
+    const formKeys: string[] = ['machine_id', 'launcher', 'timezone', 'notes', 'main_tasks_quiet', 'agent_tasks', 'inbox_signals',
+      'interject_background', 'kb_topics', 'idle_close_hours', 'archive_closed_days', 'recording_days', 'minutes_days'];
+    const formValues: Object[] = [
       Wire.text(result, 'machine_id'), Wire.text(result, 'launcher'), Wire.text(result, 'timezone'), Wire.text(result, 'notes'),
       Wire.bool(result, 'main_tasks_quiet', true), Wire.bool(result, 'agent_tasks'), Wire.bool(result, 'inbox_signals'),
       Wire.bool(result, 'interject_background'), Wire.bool(result, 'kb_topics', true), String(Wire.number(result, 'idle_close_hours', 12)),
       String(Wire.number(result, 'archive_closed_days', 3)), String(Wire.number(result, 'recording_days', 14)), String(Wire.number(result, 'minutes_days'))
-    ]));
+    ];
+    if (typeof result['done_close_minutes'] === 'number') {
+      formKeys.push('done_close_minutes');
+      formValues.push(String(Wire.number(result, 'done_close_minutes', 0)));
+    }
+    this.setRemoteForm(Wire.payload(formKeys, formValues));
   }
 
   private async refreshMemory(snapshot: AdminSnapshot): Promise<void> {
@@ -494,18 +517,20 @@ export class AdminWorkspace {
     if (!result) {
       result = await this.read(snapshot, '/api/v1/assistant/memory');
     }
-    if (!result || !this.admits(snapshot)) return;
-    const rows = Wire.rows(result, 'files').map((item: Record<string, Object>) => new AdminMemory(item));
-    this.memoryRows = rows;
-    this.memoryCards = parseMemoryCardsResponse(result);
-    if (!rows.some((row: AdminMemory) => row.name === this.selectedMemory)) {
-      const previous = this.selectedMemory;
-      this.selectedMemory = rows[0]?.name || '';
-      if (this.selectedMemory !== previous) {
-        this.revision++; this.memoryDraft = rows[0]?.content || ''; this.memoryDirty = false; this.memoryDraftRevision++;
+    if (!this.admits(snapshot)) return;
+    if (result) {
+      const rows = Wire.rows(result, 'files').map((item: Record<string, Object>) => new AdminMemory(item));
+      this.memoryRows = rows;
+      this.memoryCards = parseMemoryCardsResponse(result);
+      if (!rows.some((row: AdminMemory) => row.name === this.selectedMemory)) {
+        const previous = this.selectedMemory;
+        this.selectedMemory = rows[0]?.name || '';
+        if (this.selectedMemory !== previous) {
+          this.revision++; this.memoryDraft = rows[0]?.content || ''; this.memoryDirty = false; this.memoryDraftRevision++;
+        }
       }
+      if (!this.memoryDirty) { this.memoryDraft = rows.find((row: AdminMemory) => row.name === this.selectedMemory)?.content || ''; this.memoryDraftRevision++; }
     }
-    if (!this.memoryDirty) { this.memoryDraft = rows.find((row: AdminMemory) => row.name === this.selectedMemory)?.content || ''; this.memoryDraftRevision++; }
 
     const currentSnapshot = this.capture(snapshot.routeTarget);
     if (model && this.admitsRead(currentSnapshot, epoch)) {
@@ -605,6 +630,9 @@ export class AdminWorkspace {
   private async refreshHubUpdate(snapshot: AdminSnapshot): Promise<void> {
     const result = await this.read(snapshot, '/api/v1/hub/update'); if (!result || !this.admits(snapshot)) return;
     this.hubUpdate = result;
+    if (parseHubUpgradeDecision(result).risk !== 'client_compat_warning') {
+      this.clientCompatConfirmOpen = false;
+    }
     const history = await this.read(snapshot, '/api/v1/hub/update/history');
     if (history && this.admits(snapshot)) this.updateHistory = Wire.rows(history, 'history');
     else if (this.admits(snapshot) && this.error === 'unsupported') {
@@ -612,8 +640,39 @@ export class AdminWorkspace {
     }
   }
 
+  hubUpgradeDecision(): HubUpgradeDecisionView {
+    return parseHubUpgradeDecision(this.hubUpdate);
+  }
+
+  toggleCollapsedClients(): void {
+    this.showCollapsedClients = !this.showCollapsedClients;
+  }
+
+  openClientCompatConfirm(now: boolean): boolean {
+    const decision = this.hubUpgradeDecision();
+    if (decision.hardBlocked || !decision.requiresClientConfirmation) return false;
+    this.clientCompatConfirmNow = now;
+    this.clientCompatConfirmOpen = true;
+    return true;
+  }
+
+  dismissClientCompatConfirm(): void {
+    this.clientCompatConfirmOpen = false;
+  }
+
   hubUpdateWorking(): boolean {
-    return ['checking', 'downloading', 'waiting_idle', 'restarting', 'confirming'].includes(Wire.text(this.hubUpdate, 'state'));
+    return [
+      'checking',
+      'downloading',
+      'waiting_idle',
+      'restarting',
+      'confirming',
+      'resolving',
+      'building',
+      'backing_up',
+      'applying_backup',
+      'installing'
+    ].includes(Wire.text(this.hubUpdate, 'state'));
   }
 
   hubBusyLabels(): string[] {
@@ -670,12 +729,25 @@ export class AdminWorkspace {
     const form = this.form(), body: Record<string, Object> = {};
     const sentRevision = this.draftRevision;
     const editable = ['machine_id', 'launcher', 'timezone', 'notes', 'main_tasks_quiet', 'agent_tasks', 'inbox_signals', 'interject_background',
-      'kb_topics', 'idle_close_hours', 'archive_closed_days', 'recording_days', 'minutes_days'];
+      'kb_topics', 'idle_close_hours', 'done_close_minutes', 'archive_closed_days', 'recording_days', 'minutes_days'];
     for (const key of editable) {
       if (!Object.keys(form).includes(key)) continue;
+      if (key === 'interject_background' && !Wire.has(this.assistantData, 'interject_background')) continue;
+      if (key === 'done_close_minutes' && typeof this.assistantData['done_close_minutes'] !== 'number') continue;
       let value: Object = form[key];
-      if (['idle_close_hours', 'archive_closed_days', 'recording_days', 'minutes_days'].includes(key)) {
-        const number = Number(value); if (!Number.isInteger(number)) { this.error = 'admin_invalid_number'; return false; }
+      if (key === 'done_close_minutes') {
+        const check = validateDoneCloseMinutesInput(String(value ?? ''));
+        if (!check.ok) { this.error = 'admin_invalid_number'; return false; }
+        value = check.value;
+      } else if (key === 'idle_close_hours') {
+        const check = validateIdleCloseHoursInput(String(value ?? ''));
+        if (!check.ok) { this.error = 'admin_invalid_number'; return false; }
+        value = check.value;
+      } else if (['archive_closed_days', 'recording_days', 'minutes_days'].includes(key)) {
+        const rawText = String(value ?? '').trim();
+        if (!rawText) { this.error = 'admin_invalid_number'; return false; }
+        const number = Number(rawText);
+        if (!Number.isInteger(number)) { this.error = 'admin_invalid_number'; return false; }
         value = number;
       }
       const previous: Object | undefined = this.assistantData[key];
@@ -688,14 +760,48 @@ export class AdminWorkspace {
     const result = await this.write(snapshot, '/api/v1/assistant', 'PUT', body);
     if (!result) return false;
     if (!this.admits(snapshot)) return true;
-    this.assistantData = result;
+    let verified = result;
+    if (Object.keys(body).includes('done_close_minutes')) {
+      const requested = body['done_close_minutes'];
+      if (!Object.keys(verified).includes('done_close_minutes')) {
+        try {
+          const root = this.root;
+          if (root) {
+            const fetched = await root.repo().call(
+              '/api/v1/assistant',
+              'GET',
+              undefined,
+              '',
+              (): boolean => this.admits(snapshot)
+            );
+            if (!this.admits(snapshot)) return true;
+            if (fetched) verified = fetched;
+          }
+        } catch (_) {}
+      }
+      if (!this.admits(snapshot)) return true;
+      if (parseDoneCloseMinutes(verified) !== requested) {
+        this.error = 'request_updated';
+        this.writeState = 'failed';
+        return false;
+      }
+    }
+    this.assistantData = verified;
+    this.root?.syncInterjectBackground?.(verified);
     if (sentRevision !== this.draftRevision) return true;
-    this.draftDirty = false; this.setRemoteForm(Wire.payload(['machine_id', 'launcher', 'timezone', 'notes', 'main_tasks_quiet', 'agent_tasks',
-      'inbox_signals', 'interject_background', 'kb_topics', 'idle_close_hours', 'archive_closed_days', 'recording_days', 'minutes_days'], [
-      Wire.text(result, 'machine_id'), Wire.text(result, 'launcher'), Wire.text(result, 'timezone'), Wire.text(result, 'notes'),
-      Wire.bool(result, 'main_tasks_quiet', true), Wire.bool(result, 'agent_tasks'), Wire.bool(result, 'inbox_signals'), Wire.bool(result, 'interject_background'),
-      Wire.bool(result, 'kb_topics', true), String(Wire.number(result, 'idle_close_hours', 12)), String(Wire.number(result, 'archive_closed_days', 3)),
-      String(Wire.number(result, 'recording_days', 14)), String(Wire.number(result, 'minutes_days'))]));
+    this.draftDirty = false;
+    const savedKeys: string[] = ['machine_id', 'launcher', 'timezone', 'notes', 'main_tasks_quiet', 'agent_tasks',
+      'inbox_signals', 'interject_background', 'kb_topics', 'idle_close_hours', 'archive_closed_days', 'recording_days', 'minutes_days'];
+    const savedValues: Object[] = [
+      Wire.text(verified, 'machine_id'), Wire.text(verified, 'launcher'), Wire.text(verified, 'timezone'), Wire.text(verified, 'notes'),
+      Wire.bool(verified, 'main_tasks_quiet', true), Wire.bool(verified, 'agent_tasks'), Wire.bool(verified, 'inbox_signals'), Wire.bool(verified, 'interject_background'),
+      Wire.bool(verified, 'kb_topics', true), String(Wire.number(verified, 'idle_close_hours', 12)), String(Wire.number(verified, 'archive_closed_days', 3)),
+      String(Wire.number(verified, 'recording_days', 14)), String(Wire.number(verified, 'minutes_days'))];
+    if (parseDoneCloseMinutes(verified) !== undefined) {
+      savedKeys.push('done_close_minutes');
+      savedValues.push(String(Wire.number(verified, 'done_close_minutes', 0)));
+    }
+    this.setRemoteForm(Wire.payload(savedKeys, savedValues));
     await this.clearPersistedDraft(snapshot);
     return true;
   }
@@ -1207,14 +1313,80 @@ export class AdminWorkspace {
     return true;
   }
 
-  async applyHubUpdate(snapshot: AdminSnapshot, now: boolean): Promise<boolean> {
-    const result = await this.write(snapshot, '/api/v1/hub/update', 'POST', Wire.payload(['now'], [now]), true);
-    if (!result) return false;
-    if (this.admits(snapshot)) this.hubUpdate = result;
-    return true;
+  async applyHubUpdate(snapshot: AdminSnapshot, now: boolean, confirmClientCompat: string = ''): Promise<boolean> {
+    const currentDecision = this.hubUpgradeDecision();
+    if (currentDecision.hardBlocked) {
+      if (this.admits(snapshot)) {
+        this.clientCompatConfirmOpen = false;
+        this.error = currentDecision.errorMessage ? '' : 'hub_upgrade_hard_block_title';
+        this.writeState = 'failed';
+      }
+      return false;
+    }
+    const path = '/api/v1/hub/update';
+    const client = this.root;
+    if (!client || !this.admits(snapshot, path)) return false;
+    if (client.operationBlocked(path)) { this.writeState = 'pending'; this.error = 'pending'; return false; }
+    this.readEpoch++;
+    const busyOwner = ++this.busySequence; this.savingOwner = busyOwner;
+    this.saving = true; this.writeState = 'saving'; this.error = ''; this.refreshFailed = false;
+    const clientGeneration = client.connectionGeneration(), clientScope = client.scope();
+    const body = buildHubUpdateApplyPayload(now, confirmClientCompat);
+    try {
+      const result = await client.repo().call(path, 'POST', body, operationId(), (): boolean => this.admits(snapshot, path) &&
+        client.owns(clientGeneration, clientScope), true);
+      this.readEpoch++;
+      if (this.savingOwner === busyOwner || (this.writeState === 'result_unknown' && this.visible && snapshot.page === this.page &&
+        snapshot.revision === this.revision && snapshot.selection === this.selectionKey())) {
+        this.writeState = 'done'; this.error = '';
+      }
+      if (this.admits(snapshot)) {
+        this.hubUpdate = result;
+        this.clientCompatConfirmOpen = false;
+      }
+      return true;
+    } catch (failure) {
+      if (this.admits(snapshot)) {
+        const conflictView = failure instanceof HttpFailure && failure.status === 409
+          ? parseHubUpdateConflictView(failure.rawBody)
+          : undefined;
+        if (conflictView) {
+          this.hubUpdate = conflictView;
+          const nextDecision = parseHubUpgradeDecision(conflictView);
+          if (nextDecision.requiresClientConfirmation) {
+            this.clientCompatConfirmNow = now;
+            this.clientCompatConfirmOpen = true;
+            this.error = '';
+            this.writeState = '';
+          } else if (nextDecision.hardBlocked) {
+            this.clientCompatConfirmOpen = false;
+            this.error = nextDecision.errorMessage ? '' : 'hub_upgrade_hard_block_title';
+            this.writeState = 'failed';
+          } else {
+            this.clientCompatConfirmOpen = false;
+            this.error = 'request_updated';
+            this.writeState = 'failed';
+          }
+        } else {
+          this.error = errorCode(failure as Error);
+          this.writeState = ['pending', 'result_unknown'].includes(this.error) ? this.error : 'failed';
+          this.unsupported = this.error === 'unsupported';
+        }
+      }
+      return false;
+    } finally { if (this.savingOwner === busyOwner) this.saving = false; }
   }
 
-  async setHubUpdateSetting(snapshot: AdminSnapshot, key: 'auto' | 'auto_update_nodes', enabled: boolean): Promise<boolean> {
+  async confirmClientCompatUpdate(snapshot: AdminSnapshot): Promise<boolean> {
+    const decision = this.hubUpgradeDecision();
+    if (decision.hardBlocked || !decision.requiresClientConfirmation) {
+      this.clientCompatConfirmOpen = false;
+      return false;
+    }
+    return this.applyHubUpdate(snapshot, this.clientCompatConfirmNow, decision.confirmToken);
+  }
+
+  async setHubUpdateSetting(snapshot: AdminSnapshot, key: 'auto' | 'auto_update_nodes' | 'hide_update_notice', enabled: boolean): Promise<boolean> {
     const result = await this.write(snapshot, '/api/v1/hub/update/settings', 'PUT', Wire.payload([key], [enabled]));
     if (!result) return false;
     if (this.admits(snapshot)) this.hubUpdate = result;

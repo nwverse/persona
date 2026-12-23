@@ -299,71 +299,6 @@ enum ToolPresentation {
     }
 }
 
-/// A run of tool calls (and thoughts), collapsed until the user opens it.
-struct ToolGroupView: View {
-    var steps: [ToolStep]
-    /// Every step listed, no "N steps" fold (inside a line that was already tapped open).
-    var flat = false
-    @State private var expanded = false
-    @Environment(\.chatPin) private var pin
-
-    private var calls: [ToolCall] { steps.compactMap { if case .call(let c) = $0 { c } else { nil } } }
-    private var pinKey: String { "group-" + (steps.first?.id ?? "") }
-    @State private var unfold = Unfolding()
-
-    var body: some View {
-        let calls = calls
-        VStack(alignment: .leading, spacing: Theme.Space.sm) {
-            if !steps.isEmpty && !expanded && !flat {
-                Button {
-                    toggleInPlace(pin, pinKey, animation: Theme.Motion.standard, unfold: $unfold) { expanded = true }
-                } label: {
-                    HStack(spacing: Theme.Space.sm) {
-                        ThemedIcon(Theme.Icon.space).font(Theme.Font.label)
-                        Text("\(calls.count) steps").font(Theme.Font.labelMedium)
-                        Text(summary(calls)).font(Theme.Font.label).foregroundStyle(.tertiary).lineLimit(1)
-                        Spacer(minLength: 0)
-                        ThemedIcon(Theme.Icon.expand).font(Theme.Font.labelStrong)
-                    }
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, Theme.Space.m)
-                    .padding(.vertical, Theme.Space.s)
-                    .background(Theme.Fill.well, in: .capsule)
-                }
-                .buttonStyle(.plain)
-            } else {
-                ForEach(steps) { step in
-                    switch step {
-                    case .call(let c): ToolCallRow(call: c, autoExpand: false)
-                    case .thought(let t):
-                        if t.kind == .notice { NoticeRow(item: t) } else { ThinkingRow(item: t, compact: true) }
-                    case .folded(let f): FoldedWorkRow(fold: f)
-                    }
-                }
-                .unfolding(unfold)
-                if !steps.isEmpty && !flat {
-                    Button("Collapse") { toggleInPlace(pin, pinKey, animation: Theme.Motion.standard, unfold: $unfold, closing: true) { expanded = false } }
-                        .font(Theme.Font.labelMedium)
-                        .padding(.leading, Theme.Space.m)
-                }
-            }
-        }
-        .chatPinned(pinKey) // its top: the "N steps" line closed, the first step open
-    }
-
-    private func summary(_ calls: [ToolCall]) -> String {
-        var counts: [String: Int] = [:]
-        var order: [String] = []
-        let work = calls.filter(ToolNaming.speaks)
-        for c in work.isEmpty ? calls : work {
-            let v = ToolPresentation.verb(c.name)
-            if counts[v] == nil { order.append(v) }
-            counts[v, default: 0] += 1
-        }
-        return order.prefix(3).map { "\($0) \(counts[$0]!)" }.joined(separator: " · ")
-    }
-}
-
 /// Two or more tool calls in a row of an open work line, as one line of chips (BeautifulUI's `ToolChipGroup`):
 /// "Search hourly · Read 3 files · Edit Provider.swift +6 −3". Tapping opens a row per call under it (`ChatView.runLines`),
 /// where each call opens to its input and output as before. One text layout per run, however long the run.
@@ -505,6 +440,7 @@ struct ToolCallRow: View {
     /// A row of an open work line's card (`WorkCardSlice` draws the card): no gray tile of its own, 44 pt tall.
     var grouped = false
     var headerID = "chat.tool-call"
+    var plan: ChatPlan?
     @State private var expanded: Bool?
     @Environment(\.openTools) private var openTools
     @Environment(\.dynamicTypeSize) private var typeSize
@@ -533,40 +469,55 @@ struct ToolCallRow: View {
     /// A tap on its head: a plan opens the plan sheet, any other call opens or folds its details.
     private func tapped() {
         Haptics.tap()
-        if ToolPresentation.baseName(call.name) == "TodoWrite", let openPlan { return openPlan() }
+        if let plan, let openPlan { return openPlan(plan) }
+        toggleDetails()
+    }
+
+    private func toggleDetails() {
         toggleInPlace(pin, pinKey, animation: Theme.Motion.state, unfold: $unfold, closing: isOpen) { setOpen(!isOpen) }
     }
+
     @State private var unfold = Unfolding()
 
     var body: some View {
         let base = ToolPresentation.baseName(call.name)
         VStack(alignment: .leading, spacing: 0) {
-            Group { if AppStyle.current.usesBeautifulUI { chipHeader } else { header(base) } }
+            let head = Group { if AppStyle.current.usesBeautifulUI { chipHeader } else { header(base) } }
                 .chatPinned(pinKey)
+            if plan != nil, openPlan != nil {
+                head.contextMenu { Button("Details", action: toggleDetails) }
+                    .accessibilityAction(named: Text("Details"), toggleDetails)
+            } else {
+                head
+            }
 
-            if base == "TodoWrite", openPlan != nil {
+            if let plan, openPlan != nil {
                 // The plan in one line: how far along, as a thin bar; its whole list in the plan sheet (#5602).
-                let todos = ChatPlan.todos(call.input["todos"]?.array ?? [])
-                PlanBar(done: todos.filter { $0.status == "completed" }.count, total: todos.count)
+                PlanBar(done: plan.done, total: plan.total)
                     .padding(.leading, AppStyle.current.usesBeautifulUI ? pad : detailLeading)
                     .padding(.trailing, pad)
                     .padding(.bottom, Theme.Space.m)
-            } else if base == "TodoWrite" {
+                if isOpen { details }
+            } else if base == "TodoWrite", openPlan == nil || isOpen {
                 if AppStyle.current.usesBeautifulUI {
                     TodoList(todos: call.input["todos"]?.array ?? []).padding(.horizontal, pad).padding(.bottom, Theme.Space.m)
                 } else {
                     TodoList(todos: call.input["todos"]?.array ?? []).padding(.leading, detailLeading).padding(.trailing, pad).padding(.bottom, Theme.Space.s)
                 }
             } else if isOpen {
-                ToolDetail(call: call)
-                    .padding(.leading, detailLeading)
-                    .padding(.trailing, pad)
-                    .padding(.bottom, Theme.Space.m)
-                    .unfolding(unfold)
-                    .transition(.opacity.combined(with: .move(edge: .top)))
+                details
             }
         }
         .background(grouped ? Color.clear : Theme.Fill.well, in: .rect(cornerRadius: Theme.Radius.card, style: .continuous))
+    }
+
+    private var details: some View {
+        ToolDetail(call: call)
+            .padding(.leading, detailLeading)
+            .padding(.trailing, pad)
+            .padding(.bottom, Theme.Space.m)
+            .unfolding(unfold)
+            .transition(.opacity.combined(with: .move(edge: .top)))
     }
 
     private var pad: CGFloat { grouped ? WorkCardSlice.inset : 10 }
@@ -602,14 +553,13 @@ struct ToolCallRow: View {
                 verbText
                     .lineLimit(1)
                     .layoutPriority(1)
-                subjectText(ToolPresentation.subject(call))
+                subjectText(plan.map(PlanProgress.summary) ?? ToolPresentation.subject(call))
                 Spacer(minLength: 4)
                 taskBadge
                 ToolOutcomeMark(call: call)
-                ThemedIcon(Theme.Icon.disclosure)
+                DisclosureChevron(open: isOpen)
                     .font(Theme.Font.labelStrong)
                     .foregroundStyle(.tertiary)
-                    .rotationEffect(.degrees(isOpen ? 90 : 0))
             }
             .padding(.vertical, onTimeline ? Theme.Space.s : grouped ? 10 : 7)
             .padding(.leading, grouped ? WorkCardSlice.iconLeading : pad)
@@ -635,7 +585,7 @@ struct ToolCallRow: View {
     /// The row's head: BeautifulUI's tool row — kind icon (a chevron once open), the verb, the subject in a chip. A call
     /// with nothing to name (Enter Plan Mode, List Agents) draws no empty box beside its verb.
     private var chipHeader: some View {
-        let subject = ToolPresentation.subject(call)
+        let subject = plan.map(PlanProgress.summary) ?? ToolPresentation.subject(call)
         return VStack(alignment: .leading, spacing: Theme.Space.xxs) {
             ToolChipRow(chip(subject), isOpen: isOpen, isRunning: call.isRunning, chipStyle: subject.isEmpty ? .plain : .boxed,
                         action: tapped) {
@@ -792,23 +742,20 @@ struct ToolDetail: View {
     }
 }
 
-/// The Raw Input switch under a tool's detail in words, showing or hiding the JSON the tool was called with. In the chat
-/// it stays under the finger, what it opens under it (`toggleInPlace`, #3757); elsewhere it animates as before.
+/// The JSON a tool was called with, under its detail in words: the shared fold's Original (3.10.1 `.raw`, #23900). In
+/// the chat it stays under the finger, what it opens under it (`toggleInPlace`, #3757); elsewhere it animates as before.
 struct RawInputToggle: View {
     @Binding var raw: Bool
     /// Its place for the chat's pin, unique in the chat (from the call's id).
     var pinKey: String
+    /// The button's identifier for UI tests.
+    var identifier: String
     @Environment(\.chatPin) private var pin
 
     var body: some View {
-        Button {
+        DisclosureButton(kind: .raw, open: raw, identifier: identifier) {
             toggleInPlace(pin, pinKey, animation: Theme.Motion.state, closing: raw) { raw.toggle() }
-        } label: {
-            Label(raw ? String(localized: "Hide Raw Input") : String(localized: "Raw Input"), systemImage: raw ? Theme.Icon.collapse : Theme.Icon.expand)
-                .font(Theme.Font.label).lineLimit(1)
         }
-        .buttonStyle(.plain)
-        .foregroundStyle(.secondary)
         .chatPinned(pinKey)
     }
 }
@@ -842,7 +789,7 @@ struct ToolArgumentsDetail: View {
                     }
                 }
                 .accessibilityIdentifier("tool-arguments")
-                RawInputToggle(raw: $raw, pinKey: "raw-" + item.id).accessibilityIdentifier("tool-raw")
+                RawInputToggle(raw: $raw, pinKey: "raw-" + item.id, identifier: "tool-raw")
                 if raw { CodeBlock(text: ToolTextMemo.input(item, scope: scope), maxLines: 14) }
             }
         }
@@ -883,20 +830,21 @@ nonisolated enum ToolTextMemo {
 
     /// The call's input as shown, once per call — keyed by its chat and id, as `RowMemo` is (ids repeat across chats).
     static func input(_ item: Item, scope: String) -> String {
-        inputs(RowMemo.key(scope, item.id)) { _ in (item.toolInput ?? .object([:])).pretty }
+        inputs(RowMemo.renderKey(scope, item)) { _ in (item.toolInput ?? .object([:])).pretty }
     }
 
     static func codeLines(_ text: String) -> [String] { lines(text) { $0.components(separatedBy: "\n") } }
 
     /// An unknown tool's input as its detail lists it (`ToolArgumentsDetail`), once per call, keyed as `input`.
     static func arguments(_ item: Item, scope: String) -> [ToolNaming.Argument] {
-        argumentRows(RowMemo.key(scope, item.id)) { _ in ToolNaming.arguments(item.toolInput ?? .object([:])) }
+        argumentRows(RowMemo.renderKey(scope, item)) { _ in ToolNaming.arguments(ToolCall(use: item, result: nil).input) }
     }
 
     static func prewarm(_ item: Item, scope: String) {
         if item.kind == .toolResult { _ = codeLines(item.cutText); return }
-        let input = item.toolInput ?? .object([:])
-        let name = item.toolName ?? ""
+        let call = ToolCall(use: item, result: nil)
+        let input = call.input
+        let name = call.name
         switch ToolNaming.tableName(name) {
         case "Bash", "PowerShell", "Monitor": _ = codeLines(ToolNaming.commandLine(name, input) ?? "")
         case "NotebookEdit": _ = codeLines(input["new_source"]?.string ?? "")
@@ -1046,13 +994,12 @@ struct CodeBlock: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(Theme.codeBackground, in: .rect(cornerRadius: Theme.Radius.control, style: .continuous))
-            if clipped {
+            if lines.count > maxLines {
                 // In the chat its top stays where it is and the rest opens under it (#3757): animated, the block grew
-                // around the tap and moved what was above it.
-                Button("Show All \(lines.count) Lines [Tool Views 3aed77]") {
-                    toggleInPlace(pin, pinKey, animation: Theme.Motion.standard) { full = true }
+                // around the tap and moved what was above it. Show All N Lines / Show Less (3.10.1 `.all`, #23900).
+                DisclosureButton(kind: .all(lines.count, unit: .lines), open: full, identifier: "code-block.fold") {
+                    toggleInPlace(pin, pinKey, animation: Theme.Motion.standard, closing: full) { full.toggle() }
                 }
-                .font(Theme.Font.labelMedium)
             }
         }
         .chatPinned(pinKey)
@@ -1133,10 +1080,13 @@ struct ResultBlock: View {
 struct FullOutputSheet: View {
     var itemID: String
     var load: ((String) async throws -> String)?
+    /// Oversized chat diffs opened in two-axis `MonoTextView` instead of an inline `VStack` (#38733).
+    var diffLines: [DiffText.Line]? = nil
     /// The bar's title: Tool Output, or what the text is (a card's command: its tool's name).
     var title: String = String(localized: "Tool Output")
     @Environment(\.dismiss) private var dismiss
     @State private var text: String?
+    @State private var attributed: NSAttributedString?
     @State private var error: String?
 
     init(itemID: String, load: ((String) async throws -> String)?) {
@@ -1152,10 +1102,20 @@ struct FullOutputSheet: View {
         _text = State(initialValue: text)
     }
 
+    /// Oversized diff rendered with GitPane's `DiffText.attributed` inside two-axis `MonoTextView` (#38733).
+    init(diffLines: [DiffText.Line], title: String = String(localized: "What changed")) {
+        itemID = ""
+        load = nil
+        self.diffLines = diffLines
+        self.title = title
+    }
+
     var body: some View {
         NavigationStack {
             Group {
-                if let text {
+                if let attributed {
+                    MonoTextView(text: attributed, inset: UIEdgeInsets(top: 6, left: 0, bottom: 6, right: 12))
+                } else if let text {
                     // Every line read whole: long ones wrap (#6605); cut at the edge they did not say they scrolled.
                     MonoTextView(text: MonoText.plain(text, color: .label, size: 12), wraps: true)
                 } else if let error {
@@ -1178,6 +1138,20 @@ struct FullOutputSheet: View {
             }
         }
         .task {
+            if let diffLines {
+                if attributed == nil {
+                    attributed = DiffText.attributed(diffLines)
+                    text = diffLines.map { line in
+                        switch line.kind {
+                        case .add: "+" + line.text
+                        case .del: "-" + line.text
+                        case .context: " " + line.text
+                        case .hunk, .info: line.text
+                        }
+                    }.joined(separator: "\n")
+                }
+                return
+            }
             guard text == nil, let load else { return }
             do { text = try await load(itemID) } catch { if let msg = error.shown { self.error = msg } }
             #if DEBUG
@@ -1343,6 +1317,10 @@ nonisolated enum ToolDiffMemo {
 }
 
 struct DiffView: View {
+    /// Maximum lines expanded inline inside a chat row; larger diffs open in a two-axis `MonoTextView` sheet
+    /// so tapping Show All never lays out thousands of eager SwiftUI rows on the main thread (#38733).
+    static let inlineExpandLimit = 200
+
     var lines: [DiffText.Line]
     /// Until Show All (`ToolDiffMemo.Content.short`), at most `maxLines` of it.
     var short: [DiffText.Line]
@@ -1354,6 +1332,7 @@ struct DiffView: View {
     var pinKey: String
     @Environment(\.chatPin) private var pin
     @State private var full = false
+    @State private var showFullSheet = false
     @State private var moreRight = false
 
     /// Old and new text compared (`LineDiff`): unchanged lines as context, a stretch of more than a few of them folded
@@ -1378,7 +1357,8 @@ struct DiffView: View {
     }
 
     var body: some View {
-        let shown = full ? lines : Array(short.prefix(maxLines))
+        let usesSheet = lines.count > Self.inlineExpandLimit
+        let shown = (full && !usesSheet) ? lines : Array(short.prefix(maxLines))
         // Something is left out: lines past the cap, or a folded stretch (folding always takes away a row).
         let clipped = shown.count < lines.count
         VStack(alignment: .leading, spacing: Theme.Space.xs) {
@@ -1401,16 +1381,23 @@ struct DiffView: View {
             .frame(maxWidth: .infinity, alignment: .leading)
             .background(Theme.codeBackground)
             .clipShape(.rect(cornerRadius: Theme.Radius.control, style: .continuous))
-            if clipped {
+            if clipped || (full && !usesSheet) {
                 // Held in place: the rows it adds would push the diff's top, and the call's head above it, up under the
                 // top bar of the upside-down chat (docs/lessons/ios.md, "Every expander inside a chat row needs the pin").
-                Button("Show All \(lines.count) Lines [Tool Views 3aed77]") {
-                    toggleInPlace(pin, pinKey, animation: Theme.Motion.standard) { full = true }
+                // Show All N Lines / Show Less (3.10.1 `.all`, #23900).
+                DisclosureButton(kind: .all(lines.count, unit: .lines), open: usesSheet ? false : full, identifier: "diff-block.fold") {
+                    if usesSheet {
+                        showFullSheet = true
+                    } else {
+                        toggleInPlace(pin, pinKey, animation: Theme.Motion.standard, closing: full) { full.toggle() }
+                    }
                 }
-                .font(Theme.Font.labelMedium).lineLimit(1)
             }
         }
         .chatPinned(pinKey)
+        .sheet(isPresented: $showFullSheet) {
+            FullOutputSheet(diffLines: lines)
+        }
     }
 
     private func line(_ l: DiffText.Line) -> some View {
@@ -1499,11 +1486,16 @@ enum PlanProgress {
         return String(localized: "Step \(at + 1) of \(todos.count) [Plan Progress]")
     }
 
-    static func text(_ plan: ChatPlan) -> String { text(plan.todos.map { .object(["status": .string($0.status)]) }) }
+    static func text(_ plan: ChatPlan) -> String {
+        if plan.allDone { return String(localized: "All \(plan.total) steps done [Plan Progress]") }
+        if let step = plan.step { return String(localized: "Step \(step) of \(plan.total) [Plan Progress]") }
+        if plan.total > 0 { return String(localized: "\(plan.done) of \(plan.total) steps done") }
+        return ""
+    }
 
     /// "Step 3 of 4 · Make both sizes' layouts", the step it is on after how far along; once all are done, that alone.
     static func summary(_ plan: ChatPlan) -> String {
-        [text(plan), plan.allDone ? nil : plan.current?.content].compactMap { $0 }.joined(separator: " · ")
+        [text(plan), plan.allDone ? nil : plan.current].compactMap { $0 }.joined(separator: " · ")
     }
 }
 
@@ -1637,7 +1629,7 @@ struct FoldedWorkRow: View {
         .font(Theme.Font.caption)
         .foregroundStyle(.secondary)
         .scaledFrame(minHeight: Theme.Size.wellXS)
-        .task(id: attempt) {
+        .task(id: "\(fold.foldRequestID)/\(attempt)") {
             guard let openFold, !exporting else { return }
             do {
                 try await openFold(fold)
@@ -1677,7 +1669,7 @@ struct ComputerToolDetail: View {
             }
             ForEach(Array(call.images.enumerated()), id: \.offset) { i, img in Base64Image(payload: img, gallery: call.images, index: i) }
             ModuleViews(place: .toolCall, context: .init(call: call))
-            RawInputToggle(raw: $raw, pinKey: "raw-" + call.id).accessibilityIdentifier("computer-raw")
+            RawInputToggle(raw: $raw, pinKey: "raw-" + call.id, identifier: "computer-raw")
             if raw {
                 CodeBlock(text: input, maxLines: 14)
                 if let result = call.result {

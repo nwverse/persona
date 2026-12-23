@@ -1,3 +1,5 @@
+//go:build !node_shard || node_session
+
 package node
 
 import (
@@ -43,22 +45,22 @@ func (s *ptyTestSource) setShell(pane string, pid int) {
 	s.shells[pane] = pid
 }
 
-func (s *ptyTestSource) agentPanes(context.Context) ([]host.Agent, error) {
+func (s *ptyTestSource) AgentPanes(context.Context) ([]host.Agent, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return slices.Clone(s.agents), nil
 }
 
-func (s *ptyTestSource) ownSession() string { return "own" }
+func (s *ptyTestSource) OwnSession() string { return "own" }
 
-func (s *ptyTestSource) paneShell(_ context.Context, pane string) (int, string, bool, error) {
+func (s *ptyTestSource) PaneShell(_ context.Context, pane string) (int, string, bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	pid, ok := s.shells[pane]
 	return pid, "server-1", ok, nil
 }
 
-func (s *ptyTestSource) observe(ctx context.Context, pane string, fn func(host.Frame)) error {
+func (s *ptyTestSource) Observe(ctx context.Context, pane string, fn func(host.Frame)) error {
 	s.mu.Lock()
 	frames := slices.Clone(s.frames[pane])
 	s.mu.Unlock()
@@ -69,14 +71,14 @@ func (s *ptyTestSource) observe(ctx context.Context, pane string, fn func(host.F
 	return ctx.Err()
 }
 
-func (s *ptyTestSource) sendText(_ context.Context, pane, text string) error {
+func (s *ptyTestSource) SendText(_ context.Context, pane, text string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.typed = append(s.typed, pane+"="+text)
 	return nil
 }
 
-func (s *ptyTestSource) closePane(_ context.Context, pane string) error {
+func (s *ptyTestSource) ClosePane(_ context.Context, pane string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.closed = append(s.closed, pane)
@@ -86,7 +88,7 @@ func (s *ptyTestSource) closePane(_ context.Context, pane string) error {
 
 func ptyTestHost(src *ptyTestSource) *herdrSessionHost {
 	h := newHerdrSessionHost(src)
-	h.startMark = func(pid int) string { return fmt.Sprintf("test:%d", pid) }
+	h.SetStartMark(func(pid int) string { return fmt.Sprintf("test:%d", pid) })
 	return h
 }
 
@@ -331,7 +333,7 @@ func TestHandoverFailsWhenAPaneIsLost(t *testing.T) {
 	}
 }
 
-// A herdr server that restarted (R4: herdr's own upgrade is out of this design) brings its panes back with new
+// A herdr server that restarted (its own upgrade is outside this handover) brings its panes back with new
 // shells: the same pane ids, other processes. Verification must not take them for the sessions it handed over.
 func TestHandoverFailsWhenAPaneShellWasReplaced(t *testing.T) {
 	src := ptyTestPanes()
@@ -350,7 +352,7 @@ func TestHandoverSessionHostsRegistersHerdrOnlyWhenDriven(t *testing.T) {
 		t.Fatal("a pty host without a herdr host")
 	}
 	pty := ptyHostOver(&herdrHost{}, true)
-	if pty == nil || !pty.optional {
+	if pty == nil || !pty.Optional() {
 		t.Fatalf("pty host over herdr = %+v, want an optional one", pty)
 	}
 	hosts := handoverSessionHosts(stdio, pty)
@@ -361,14 +363,14 @@ func TestHandoverSessionHostsRegistersHerdrOnlyWhenDriven(t *testing.T) {
 		t.Fatalf("a coordinator over the registered hosts: %v", err)
 	}
 	var n *Node
-	if hosts := handoverWriteHosts(stdio, n); len(hosts) != 1 {
+	if hosts := handoverWriteHosts(stdio, n.handoverHerdr()); len(hosts) != 1 {
 		t.Fatalf("a node without herdr writes with %d hosts", len(hosts))
 	}
 }
 
-// ① A snapshot from an image without the pty host (pre-B3) lists no pane. The next node, which has one, takes it over
+// ① A snapshot from an image without the pty host lists no pane. The next node, which has one, takes it over
 // with the stdio host alone: the panes herdr holds are not that handover's, and counting them would fail it.
-func TestPreB3SnapshotIsTakenOverWithoutThePanes(t *testing.T) {
+func TestSnapshotWithoutPtyHostIsTakenOverWithoutThePanes(t *testing.T) {
 	store := handover.NewStore(t.TempDir())
 	snap, err := store.Write(sessionhost.Snapshot{Generation: 1, CreatedAt: time.Now(), Entries: ptyTestHeadless().entries})
 	if err != nil {
@@ -377,7 +379,7 @@ func TestPreB3SnapshotIsTakenOverWithoutThePanes(t *testing.T) {
 	src := ptyTestPanes() // herdr holds two Agents meanwhile
 	hosts := readSessionHosts(ptyTestHeadless(), ptyTestHost(src), snap)
 	if len(hosts) != 1 || snapshotListsHerdr(snap) {
-		t.Fatalf("a pre-B3 snapshot is read with %d hosts", len(hosts))
+		t.Fatalf("a snapshot without the pty host is read with %d hosts", len(hosts))
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -422,9 +424,9 @@ func TestSnapshotListsNoPaneForAnImageWithoutPTY(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			src := ptyTestPanes()
 			pty := ptyTestHost(src)
-			pty.optional = true
+			pty.SetOptional(true)
 			if c.down {
-				pty.src = ptyTestDown{src}
+				pty.SetSource(ptyTestDown{src})
 			}
 			hosts := writeSessionHosts(ptyTestHeadless(), pty, c.target)
 			store := handover.NewStore(t.TempDir())
@@ -455,7 +457,7 @@ func TestSnapshotListsNoPaneForAnImageWithoutPTY(t *testing.T) {
 // ptyTestDown is a herdr whose listing does not answer.
 type ptyTestDown struct{ *ptyTestSource }
 
-func (ptyTestDown) agentPanes(context.Context) ([]host.Agent, error) {
+func (ptyTestDown) AgentPanes(context.Context) ([]host.Agent, error) {
 	return nil, errors.New("herdr: no server")
 }
 

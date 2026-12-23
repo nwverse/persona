@@ -38,7 +38,16 @@ data class LineItem(
 data class Fold(
     val items: Int, val tools: Int, val thoughts: Int,
     val throughSeq: Int, val throughId: String, val until: Instant? = null,
+    /** `"background"` for a server cross-turn background summary; null/`"work"` is an ordinary work fold (#35466). */
+    val scope: String? = null,
+    /** Number of background rounds summarized; 0 when the wire omitted it. */
+    val rounds: Int = 0,
+    /** Category counts of a background fold, in wire order; empty for ordinary work folds. */
+    val categories: List<FoldCategory> = emptyList(),
 )
+
+/** One category count inside a server background fold (domain projection of [persona.core.contracts.FoldCategoryCount]). */
+data class FoldCategory(val kind: String, val count: Int)
 
 data class TaskNote(
     val kind: String, val title: String, val status: String? = null,
@@ -222,6 +231,9 @@ sealed interface ChatLine {
     data class ModelChange(override val id: String, val from: String, val to: String) : ChatLine
     /** The agent continued in the other engine from a handoff or resumed a previous session. */
     data class EngineChanged(override val id: String, val change: EngineChange) : ChatLine
+    data class Collaboration(val call: ToolCall, val role: String, val live: Boolean, val open: Boolean) : ChatLine {
+        override val id: String get() = "collaboration-${call.use.id}"
+    }
     /** A permission mode change recorded outside the transcript, merged at presentation time (#10297). */
     data class ModeChange(override val id: String, val change: persona.core.contracts.ModeChange) : ChatLine
     /**
@@ -304,6 +316,7 @@ data class LineOptions(
      * A reply item is currently streaming live text: suppresses [ChatLine.EmptyResponse] on the latest turn only.
      */
     val streaming: Boolean = false,
+    val collaborationRoles: Boolean = false,
 ) {
     fun withEmptyResponseGuards(guards: EmptyResponseGuards): LineOptions = copy(
         stale = guards.stale,

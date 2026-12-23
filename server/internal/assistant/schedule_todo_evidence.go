@@ -9,7 +9,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/autonomy"
+	"github.com/nwverse/persona/server/internal/assistant/decisionbrief"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/supervisepure"
+	"github.com/nwverse/persona/server/internal/assistant/turnread"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -17,7 +21,7 @@ import (
 
 // What a linked schedule's progress check counts besides an Agent's words, a criterion's state and an explicit
 // progress report: the work an Agent does with tools (#11587). A tool call made since the last check is work unless it
-// waits, polls or checks CI (activityCall), or repeats a call seen before (in its turn at the last check, or earlier
+// waits, polls or checks CI (supervisepure.ActivityCall), or repeats a call seen before (in its turn at the last check, or earlier
 // since then). An Agent that keeps reading, running and editing is working before it writes a word; one that only
 // sleeps, polls or runs the same command again is not. The calls come from the same read of each Agent's latest turn
 // as its words. The snapshot keeps that turn's distinct calls (hashed, scheduleCallsKept of them) so the next check
@@ -31,7 +35,7 @@ func scheduleCalls(items []proto.Item) []schedule.ScheduleToolCall {
 			continue
 		}
 		out = append(out, schedule.NewScheduleToolCall(it.TS, scheduleCallKey(it.ToolName, it.ToolInput),
-			activityCall(transcript.Activity(it.ToolName, it.ToolInput)) == callWait))
+			supervisepure.ActivityCall(transcript.Activity(it.ToolName, it.ToolInput)) == supervisepure.CallWait))
 	}
 	return out
 }
@@ -135,7 +139,7 @@ func (s *Service) scheduledTodoSnapshot(ctx context.Context, task schedule.Task,
 			out.Unreadable[key] = true
 			continue
 		}
-		_, answer := turnExchange(items)
+		_, answer := turnread.Exchange(items)
 		if answer != "" && !schedule.ApiErrorText(answer) {
 			// Hash the pair, not a NUL-delimited string that JSONB cannot store.
 			out.Answers[key] = evidenceHash(answer)
@@ -190,15 +194,17 @@ func (s *Service) raiseScheduledTodo(ctx context.Context, task schedule.Task, ru
 	}
 	// Never overwrite another question already waiting for the owner, and ask only once the task went without progress
 	// for as long as the no_progress signal waits (scheduleAskAfter): two short windows are no reason on a long task.
-	due := quiet > 0 && quiet >= s.scheduleAskAfter(t)
+	due := quiet > 0 && quiet >= s.scheduleAskAfter(t) && !autonomy.StallStaysWithSupervisor(s.settings(ctx).OrchestrationPolicy, task.StallPolicy, progress.Snapshot.Waiting)
 	if result.NoProgress >= 2 && due && !progress.Escalated && t.Supervision.State != reviewNeedsUser {
 		change := i18n.T(lang, "assistant-schedule.todo_change")
 		wait := i18n.T(lang, "assistant-schedule.todo_wait")
 		args, _ := json.Marshal(map[string]any{
 			"todo_id": t.ID, "verdict": reviewNeedsUser, "why_owner": whyPriority,
-			"note":      detail + "\n" + progress.EscalationRun,
-			"reason":    i18n.T(lang, "assistant-schedule.todo_decide", i18n.Args{"reason": result.Reason}),
-			"recommend": change, "cost_of_waiting": i18n.T(lang, "assistant-schedule.todo_wait_cost"),
+			"note":           detail + "\n" + progress.EscalationRun,
+			"reason":         i18n.T(lang, "assistant-schedule.todo_decide", i18n.Args{"reason": result.Reason}),
+			"prior_decision": i18n.T(lang, "assistant-decision_brief.none_recorded"),
+			"new_context":    detail,
+			"recommend":      change, "cost_of_waiting": i18n.T(lang, "assistant-schedule.todo_wait_cost"),
 			"options": []DecisionOption{
 				{Label: change, LeadsTo: i18n.T(lang, "assistant-schedule.todo_change_result")},
 				{Label: wait, LeadsTo: i18n.T(lang, "assistant-schedule.todo_wait_result")},
@@ -213,8 +219,9 @@ func (s *Service) raiseScheduledTodo(ctx context.Context, task schedule.Task, ru
 		} else if supervisor == "" {
 			supervisor = t.Origin
 		}
-		// Marked as the check's: the owner's answer goes to the supervisor, not the Agent at work (checkDecided).
-		if _, err := s.toolTaskReview(withScheduledCheck(ctx, task.ID), supervisor, args); err != nil {
+		// Marked as the check's: the owner's answer goes to the supervisor, not the Agent at work (checkDecided). A new
+		// no-progress streak is a new round, so its decision is raised even when it reads like the last one.
+		if _, err := s.toolTaskReview(withScheduledCheck(ctx, task.ID, progress.EscalationRun), supervisor, args); err != nil {
 			s.logf("task %s: no-progress decision: %v", task.ID, err)
 		} else {
 			progress.Escalated = true
@@ -239,7 +246,7 @@ func (s *Service) signalScheduledTodoSaveFailed(task schedule.Task, run schedule
 }
 
 // scheduleAskAfter is how long a linked to-do may go without progress before its check asks the owner: the floor the
-// no_progress signal uses (spinAfter: at least 30 minutes, or 1.5× what the task should take), so a long task is not
+// no_progress signal uses (supervisepure.SpinAfter: at least 30 minutes, or 1.5× what the task should take), so a long task is not
 // raised to the owner after two short windows. Its supervisor hears of the first no-progress run either way.
 func (s *Service) scheduleAskAfter(t Todo) time.Duration {
 	if s.todoAskAfter > 0 {
@@ -249,15 +256,15 @@ func (s *Service) scheduleAskAfter(t Todo) time.Duration {
 	if t.Supervision != nil {
 		expect = t.Supervision.ExpectMinutes
 	}
-	return spinAfter(expect)
+	return supervisepure.SpinAfter(expect)
 }
 
 // The check a decision came from. escalateScheduledTodo raises its decision through task_review, whose conclusion
 // keeps the schedule's ID on the ask (acceptAsk.Check), so the owner's answer goes to the supervisor (checkDecided).
 type scheduledCheckKey struct{}
 
-func withScheduledCheck(ctx context.Context, schedule string) context.Context {
-	return context.WithValue(ctx, scheduledCheckKey{}, schedule)
+func withScheduledCheck(ctx context.Context, schedule, streak string) context.Context {
+	return context.WithValue(decisionbrief.WithRound(ctx, streak), scheduledCheckKey{}, schedule)
 }
 
 func scheduledCheckOf(ctx context.Context) string {

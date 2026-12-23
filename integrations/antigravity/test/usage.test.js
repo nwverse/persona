@@ -107,7 +107,8 @@ test('userStatus populates signed-in account name and subscription plan with agy
       userTier: { id: 'g1-ultra-tier', name: 'Google AI Ultra' },
     },
   })
-  assert.equal(full.name, 'alice@example.com')
+  assert.equal(full.name, 'Google AI Ultra')
+  assert.equal(full.account_label, 'alice@example.com')
   assert.equal(full.plan, 'Google AI Ultra')
   assert.match(full.account_key, /^[0-9a-f]{64}$/)
 
@@ -115,6 +116,8 @@ test('userStatus populates signed-in account name and subscription plan with agy
     userStatus: { email: '  ALICE@Example.COM \n' },
   })
   assert.equal(upperEmail.account_key, full.account_key)
+  assert.equal(upperEmail.name, 'Antigravity')
+  assert.equal(upperEmail.account_label, 'ALICE@Example.COM')
 
   const displayNameFallback = usageAccountFromQuota(quota, sampledAt, {
     userStatus: {
@@ -123,7 +126,8 @@ test('userStatus populates signed-in account name and subscription plan with agy
       planStatus: { planInfo: { planName: 'Pro' } },
     },
   })
-  assert.equal(displayNameFallback.name, 'Bob Example')
+  assert.equal(displayNameFallback.name, 'Pro')
+  assert.equal(displayNameFallback.account_label, 'Bob Example')
   assert.equal(displayNameFallback.plan, 'Pro')
   assert.equal('account_key' in displayNameFallback, false)
 
@@ -131,21 +135,24 @@ test('userStatus populates signed-in account name and subscription plan with agy
     userStatus: { email: 'carol@example.com' },
     planInfo: { planName: 'Enterprise' },
   })
-  assert.equal(topPlanInfoFallback.name, 'carol@example.com')
+  assert.equal(topPlanInfoFallback.name, 'Enterprise')
+  assert.equal(topPlanInfoFallback.account_label, 'carol@example.com')
   assert.equal(topPlanInfoFallback.plan, 'Enterprise')
   assert.notEqual(topPlanInfoFallback.account_key, full.account_key)
 
   const tierIdFallback = usageAccountFromQuota(quota, sampledAt, {
     userStatus: { userTier: { id: 'g1-pro-tier' } },
   })
-  assert.equal(tierIdFallback.name, 'Antigravity')
+  assert.equal(tierIdFallback.name, 'g1-pro-tier')
+  assert.equal(tierIdFallback.account_label, undefined)
   assert.equal(tierIdFallback.plan, 'g1-pro-tier')
 
   const directUserStatus = usageAccountFromQuota(quota, sampledAt, {
     email: 'dana@example.com',
     userTier: { name: 'Google AI Pro' },
   })
-  assert.equal(directUserStatus.name, 'dana@example.com')
+  assert.equal(directUserStatus.name, 'Google AI Pro')
+  assert.equal(directUserStatus.account_label, 'dana@example.com')
   assert.equal(directUserStatus.plan, 'Google AI Pro')
 })
 
@@ -163,6 +170,7 @@ test('missing, malformed, or oversized userStatus values fall back and respect 1
       userTier: { name: `${'🚀'.repeat(40)} Ultra` },
     },
   })
+  assert.equal(Buffer.byteLength(longAccount.account_label), 128)
   assert.ok(Buffer.byteLength(longAccount.name) <= 128)
   assert.equal(Buffer.byteLength(longAccount.name), 128)
   assert.ok(Buffer.byteLength(longAccount.plan) <= 128)
@@ -210,7 +218,8 @@ test('agy usage --json becomes the same windows; an epoch-zero reset is an open 
   // Shell startup output before the JSON line, and a status a worker returned, are both kept apart from the quota.
   const withStatus = usageAccountFromQuota(quotaFromUsageCli({ code: 0, stdout: `motd\n${CLI_SAMPLE}\n` }), cliAt,
     { userStatus: { email: 'me@example.com', userTier: { name: 'Google AI Ultra' } } })
-  assert.equal(withStatus.name, 'me@example.com')
+  assert.equal(withStatus.name, 'Google AI Ultra')
+  assert.equal(withStatus.account_label, 'me@example.com')
   assert.equal(withStatus.plan, 'Google AI Ultra')
   assert.match(withStatus.account_key, /^[0-9a-f]{64}$/)
   assert.equal(withStatus.windows.length, 4)
@@ -259,4 +268,40 @@ test('agy before 1.5.22 is recognised as having no usage subcommand', () => {
   ]) {
     assert.throws(() => quotaFromUsageCli(answer), (error) => error.unsupported === true, JSON.stringify(answer))
   }
+})
+
+test('agy usage --json: parses multi-line pretty-printed JSON surrounded by diagnostic output', () => {
+  const pretty = JSON.stringify({
+    status: 'SUCCESS',
+    command: {
+      name: 'usage',
+      data: {
+        groups: [{
+          name: 'Gemini {pro} "quoted\\" \\\\',
+          buckets: [{ id: 'gemini-5h', window: '5h', remaining_fraction: 0.75, reset_time: '2026-12-04T09:04:48Z' }],
+        }],
+      },
+    },
+  }, null, 2)
+  const other = JSON.stringify({ status: 'SUCCESS', command: { name: 'version', data: {} } }, null, 2)
+
+  for (const [label, stdout] of [
+    ['leading motd', `shell startup notice\n${pretty}\n`],
+    ['leading and trailing diagnostics', `warning: init\n${pretty}\ndone\n`],
+    ['crlf with trailing diagnostics', `warning: init\r\n${pretty.replace(/\n/g, '\r\n')}\r\ndone\r\n`],
+    ['followed by non-usage multiline object', `motd\n${pretty}\n${other}\n`],
+    ['preceded by non-usage multiline object', `${other}\n${pretty}\n`],
+    ['followed by malformed brace line', `motd\n${pretty}\n{not json\n`],
+  ]) {
+    const account = usageAccountFromQuota(quotaFromUsageCli({ code: 0, stdout }), cliAt)
+    assert.equal(account.windows.length, 1, label)
+    assert.equal(account.windows[0].used_percent, 25, label)
+    assert.equal(account.windows[0].model, 'Gemini {pro} "quoted\\" \\\\', label)
+  }
+
+  // Trailing non-whitespace on the closing brace line must not match.
+  assert.throws(
+    () => quotaFromUsageCli({ code: 0, stdout: `motd\n${pretty} trailing\n` }),
+    (error) => error.unsupported !== true,
+  )
 })

@@ -44,11 +44,16 @@
   "task_wait_usage_limit": "Paused by usage limit",
   "task_wait_parked": "Paused",
   "task_status_detail": "{state} · {detail}",
+  "task_blocked_by": "Blocked by {title}",
+  "task_blocked_by_more": "Blocked by {title} and {count} more",
   "task_status_with_leader": "{leader} · {status}",
   "entity_state_merged": "merged",
   "entity_state_closed": "closed",
   "entity_state_resolved": "resolved",
   "entity_state_approved": "approved",
   "entity_state_completed": "completed",
-  "entity_superseded_reason": "Superseded because the linked item is now {state}"
+  "entity_superseded_reason": "Superseded because the linked item is now {state}",
+  "grounding_open_original": "Open original message",
+  "grounding_handback_text": "Original message content is incomplete. Open the original message to confirm the details before replying.",
+  "grounding_handback_note": "Held for your review: the draft referenced specific identifiers that were not verified in this message's visible content."
 }

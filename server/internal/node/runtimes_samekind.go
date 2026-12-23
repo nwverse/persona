@@ -5,8 +5,8 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/shellcmd"
 )
 
 // What a start can run where its host is an engine runtime that runs only its own launchers (#8140, Paseo with
@@ -21,7 +21,7 @@ import (
 func sameKind(h *runtimeConn) bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	return h.hello.Caps.SameKind
+	return runtimereg.SameKind(h.hello.Caps.SameKind)
 }
 
 // exclusiveRuntime is the engine runtime every start in ctx goes to when it runs only its own launchers: the start's
@@ -41,6 +41,9 @@ func (n *Node) exclusiveRuntime(ctx context.Context) *runtimeConn {
 
 // runtimeOfIn resolves an explicitly selected AGY companion or an exclusive engine runtime before the default lookup.
 func (n *Node) runtimeOfIn(ctx context.Context, name string) *runtimeConn {
+	if strings.HasPrefix(name, agyProfilePrefix) {
+		return n.runtimeOf(name)
+	}
 	if assistantLauncherPurpose(ctx) {
 		return n.assistantRuntime(name)
 	}
@@ -84,19 +87,24 @@ func (n *Node) agyBridgeLastError() string {
 	if n.runtimeHost.agyConnected() {
 		return ""
 	}
-	return n.runtimeHost.agy.lastError()
+	return n.runtimeHost.agy().lastError()
 }
 
 // startRuntimeIn is startRuntime for a start in ctx: the start host's exclusive engine runtime for a name it offers,
-// else what a terminal host's start would go to. An explicit Companion host accepts only its own runtime.
+// else what a terminal host's start would go to. An explicit Companion host (agy) accepts only an Antigravity CLI
+// companion: the built-in one or an external one on its own launcher (agyCompanion, #32589); a launcher another
+// runtime owns is refused there (checkStartHost), and a shell wrapper never resolves to a runtime (#24393).
 func (n *Node) startRuntimeIn(ctx context.Context, name string) (*runtimeConn, string) {
+	if strings.HasPrefix(name, agyProfilePrefix) {
+		return n.runtimeOf(name), ""
+	}
 	if h := n.exclusiveRuntime(ctx); h != nil {
 		if _, own := h.launcherNamed(name); own {
 			return h, ""
 		}
 	}
 	h, model := n.startRuntime(name)
-	if n.startKind(ctx) == proto.HostAgy && h != nil && h.id() != agyRuntimeID {
+	if n.startKind(ctx) == proto.HostAgy && h != nil && h.id() != agyRuntimeID && !h.agyCompanion() {
 		return nil, ""
 	}
 	return h, model
@@ -108,6 +116,9 @@ func (n *Node) startRuntimeIn(ctx context.Context, name string) (*runtimeConn, s
 // desktop companion advertising its own launcher name) stays on that runtime unless the caller
 // explicitly targeted a terminal host or a matching shell/PATH launcher exists.
 func (n *Node) usesAgyPane(ctx context.Context, name, agentType string) bool {
+	if strings.HasPrefix(name, agyProfilePrefix) {
+		return false
+	}
 	kind := n.startKind(ctx)
 	if assistantLauncherPurpose(ctx) || (kind != proto.EngineHerdr && kind != proto.EngineHerdrCore) ||
 		n.agentKindOf(name, agentType) != agyAgent {
@@ -164,6 +175,9 @@ func (n *Node) engineHostLaunchers(h *runtimeConn) []proto.Launcher {
 // what the caller said (the hub's word, from the form or a task), else a launcher kept in Persona's agent, else the
 // login shell's word for it, else what its name says (launcherAgentType).
 func (n *Node) agentKindOf(name, given string) string {
+	if strings.HasPrefix(name, agyProfilePrefix) {
+		return agyAgent
+	}
 	if given != "" {
 		return given
 	}
@@ -183,23 +197,7 @@ func (n *Node) agentKindOf(name, given string) string {
 // cleanInstead keeps what a runtime says it did not start as asked when it is well formed: a launcher name, an effort
 // of Persona's, a model of bounded length; nil when nothing is left.
 func cleanInstead(in *proto.StartInstead) *proto.StartInstead {
-	if in == nil {
-		return nil
-	}
-	out := proto.StartInstead{Model: strings.TrimSpace(in.Model)}
-	if shellcmd.NameRe.MatchString(in.Launcher) {
-		out.Launcher = in.Launcher
-	}
-	if in.Effort != "" && validModes("", in.Effort) == nil {
-		out.Effort = in.Effort
-	}
-	if r := []rune(out.Model); len(r) > maxLauncherText {
-		out.Model = string(r[:maxLauncherText])
-	}
-	if out == (proto.StartInstead{}) {
-		return nil
-	}
-	return &out
+	return runtimereg.CleanInstead(in, func(effort string) bool { return validModes("", effort) == nil }, maxLauncherText)
 }
 
 // withInstead adds to session.start's answer what the runtime did not start as asked (instead), for the hub and the

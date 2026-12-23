@@ -2,23 +2,21 @@ package node
 
 import (
 	"context"
-	"io"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/node/hubwatch"
 )
 
-// readUntilDone is r until ctx ends: from then on a Read fails with ctx's cause at once, also the one that was
-// waiting. release drops the watch on ctx once the reader is no longer used.
-//
-// `personad node --stdio` reads the hub from stdin, and the pipe or socket sshd hands it is a blocking descriptor:
-// Close does not interrupt a read on it and it takes no deadline. A node told to stop (SIGTERM cancels ctx) stayed in
-// that read, so Serve never returned, its cleanup never ran, and it went on answering the hub until it was killed
-// (#23087). With this the read loop sees the connection end as it does at EOF. The goroutine reading r is left in its
-// read, since nothing can end it, and drops what that read returns: the process exits right after Serve.
-func readUntilDone(ctx context.Context, r io.Reader) (_ io.Reader, release func() bool) {
-	pr, pw := io.Pipe()
-	go func() {
-		_, err := io.Copy(pw, r)
-		_ = pw.CloseWithError(err) // nil is io.EOF to the reader: the hub went away
-	}()
-	// The write half is what gives the reader an error of its own; the first one stays (io.PipeWriter.CloseWithError).
-	return pr, context.AfterFunc(ctx, func() { _ = pw.CloseWithError(context.Cause(ctx)) })
+// A variable so the standalone node test can shorten it.
+var hubSilence = hubwatch.DefaultSilence
+
+// watchHub runs w until ctx ends, checking ten times per silence, and ends the connection with hubwatch.ErrSilent once the
+// hub has been silent that long.
+func (n *Node) watchHub(ctx context.Context, w *hubwatch.Watch, silence time.Duration, end context.CancelCauseFunc) {
+	t := time.NewTicker(silence / 10)
+	defer t.Stop()
+	w.Run(ctx, silence, t.C, func(idle time.Duration) {
+		n.logf("no frame from the hub for %s: ending this connection so a new one can take over", idle.Round(time.Second))
+		end(hubwatch.ErrSilent)
+	})
 }

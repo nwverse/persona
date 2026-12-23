@@ -52,9 +52,10 @@ type ExecVerdict = interface {
 type ExecDecl = interface {
 	Alias(name string) (proto.ExecutionSpec, bool)
 	HasRuntime(runtime string) bool
-	// CheckChannelModel reports whether channel is known and, when model is non-empty and the channel lists models,
-	// whether model is offered by it.
-	CheckChannelModel(channel, model string) (displayName string, channelKnown, modelOffered bool)
+	// CheckChannelModel reports whether channel is known, whether model explicitly matched a listed channel model,
+	// whether model is offered (true when model is empty or the channel publishes no catalog), and the matched
+	// canonical model ID and extracted effort suffix when listed.
+	CheckChannelModel(channel, model string) (displayName string, channelKnown, listed, modelOffered bool, canonical, suffixEffort string)
 	Resolve(spec proto.ExecutionSpec, machine string) ExecVerdict
 	MachineIDs() []string
 	MachineOnline(id string) bool
@@ -72,8 +73,12 @@ type Layer interface {
 		resolvedMachine, resolvedCwd, launcher, resolvedModel, resolvedEffort, speed, permissionMode string, err error,
 	)
 	// AdmissionLimit returns the synthetic admission launcher group for poolID when it is a capped node pool,
-	// or ok=false when no pool cap applies.
-	AdmissionLimit(ctx context.Context, poolID, launcher string) (groupName string, launchers []string, cap int, ok bool)
+	// or ok=false when no pool cap applies. When machineScoped is true (member_mode=explicit), machines holds the
+	// pool's resolved member computers and concurrency is counted only on those computers.
+	AdmissionLimit(ctx context.Context, poolID, launcher string) (groupName string, launchers, machines []string, machineScoped bool, cap int, ok bool)
+	// PoolID returns the canonical id of the pool poolRef (an id or alias) names, or ok=false when none does: work an
+	// alias started and work the id started belong to the same pool.
+	PoolID(ctx context.Context, poolRef string) (id string, ok bool)
 }
 
 // Host is what the execution pools module asks of the core: the same methods as the module's own Host.
@@ -101,6 +106,11 @@ type Host interface {
 	// TryClaimGroup atomically checks active plus in-flight claims for group against cap and, when capacity remains,
 	// increments the group's claim count and returns an idempotent release function.
 	TryClaimGroup(group string, active, cap int) (release func(), inFlight int, ok bool)
+	// PoolOwner returns a lookup of the execution pool that started a session ("" when none is known): a pool's
+	// max_concurrent_tasks leaves out sessions another pool started, even on the same launcher.
+	PoolOwner(ctx context.Context) func(machineID, sessionID string) string
+	// NotePoolSession records that a session started through poolID (an HTTP start that held a reservation).
+	NotePoolSession(ctx context.Context, machineID, sessionID, poolID string)
 	RequestLang(r *http.Request) i18n.Lang
 	AppLang(ctx context.Context, lang string) i18n.Lang
 }

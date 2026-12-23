@@ -2,13 +2,13 @@ package node
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/hooks"
+	"github.com/nwverse/persona/server/internal/node/secgate"
 )
 
 // Persona's hooks (questions, permission requests and turn ends go to the phone; docs/integrations/claude-integration.md) reach
@@ -73,7 +73,7 @@ func (n *Node) setLiveReplies(on bool) {
 		return
 	}
 	h, ok := n.hosts.Get(host.Herdr).(*herdrHost)
-	if !ok || h.c == nil {
+	if !ok || h.Client() == nil {
 		return
 	}
 	type todo struct {
@@ -105,27 +105,24 @@ func (n *Node) setLiveReplies(on bool) {
 	}()
 }
 
-// pluginFiles is a plugin named name with hooks as files, by path under its directory; its version is the hooks' hash,
-// so it changes when they do.
-func pluginFiles(name, description string, hooks any) (map[string][]byte, error) {
-	b, err := json.Marshal(hooks)
-	if err != nil {
-		return nil, err
+// setAgyLiveReplies is node.configure live_replies' Antigravity entry (Settings › Live replies, #26900). Antigravity
+// gets no --plugin-dir: the switch covers its ACP stream (session.delta, runtimes_events.go) and the landed-step
+// activity its rows show (applyAgyActivity). One already running is not restarted. A real flip pokes every session-list
+// watcher so existing terminal rows show or clear that activity at once instead of waiting for another step to land.
+func (n *Node) setAgyLiveReplies(on bool) {
+	if n.live.agyOff.Swap(!on) == !on {
+		return
 	}
-	sum := sha256.Sum256(b)
-	manifest := map[string]any{"name": name, "version": "1.0.0-" + hex.EncodeToString(sum[:6]), "description": description}
-	mb, err := marshalJSON(manifest)
-	if err != nil {
-		return nil, err
+	for _, sig := range n.signalSnapshot() {
+		sig.Poke(false)
 	}
-	hb, err := marshalJSON(map[string]any{"hooks": hooks})
-	if err != nil {
-		return nil, err
-	}
-	return map[string][]byte{
-		filepath.Join(".claude-plugin", "plugin.json"): mb,
-		filepath.Join("hooks", "hooks.json"):           hb,
-	}, nil
+}
+
+// pluginFiles builds a hook plugin's manifest and hooks.json. The hashing and
+// file layout live in internal/node/hooks (PluginFiles); the node keeps its indented
+// JSON formatting via marshalJSON.
+func pluginFiles(name, description string, hooksPayload any) (map[string][]byte, error) {
+	return hooks.PluginFiles(name, description, hooksPayload, marshalJSON)
 }
 
 // claudeStartSettings is how a claude start of launcher gets Persona's hooks for kind ("claude" / "assistant") and a
@@ -158,4 +155,17 @@ func (n *Node) claudeStartSettings(ctx context.Context, launcher, kind, cwd stri
 		}
 	}
 	return settings, plugin
+}
+
+func (n *Node) readonlyHooksPlugin() string {
+	return secgate.EnsureReadonlyPlugin(filepath.Join(n.dir, "claude-hooks", "readonly"), readonlyPreToolEntry(runtime.GOOS, n.bin, n.dir), func(p string, b []byte) error {
+		_ = os.MkdirAll(filepath.Dir(p), 0o700)
+		return writeFileAtomic(p, b)
+	})
+}
+
+func (n *Node) claudeReadonlyStartSettings(settings string) (string, error) {
+	return secgate.WriteReadonlySettings(settings, readonlyPreToolEntry(runtime.GOOS, n.bin, n.dir), os.ReadFile, func(b []byte) (string, error) {
+		return writeModelSettings(n.dir, "readonly", b)
+	})
 }

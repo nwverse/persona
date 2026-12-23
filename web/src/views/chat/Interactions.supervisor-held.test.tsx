@@ -9,7 +9,9 @@ vi.hoisted(() => {
   window.matchMedia ??= ((query: string) => ({ matches: false, media: query, onchange: null, addEventListener() {}, removeEventListener() {}, addListener() {}, removeListener() {}, dispatchEvent: () => false })) as typeof window.matchMedia;
 });
 const calls = vi.hoisted(() => [] as { path: string; body: Record<string, unknown> }[]);
-vi.mock("../../lib/ops", () => ({
+// the rest of lib/ops stays real: pages that loadPages() loads read its constants as they load
+vi.mock("../../lib/ops", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../../lib/ops")>(),
   apiOp: vi.fn(async (path: string, init: { json: Record<string, unknown> }) => {
     calls.push({ path, body: init.json });
     return { ok: true };
@@ -80,6 +82,28 @@ describe("a card the task's supervisor holds", () => {
     expect(host.querySelector("[data-supervisor-held]")).not.toBeNull();
     expect(offers(t("chat-interactions.allow"))).toBe(false);
     expect(offers(t("chat-interactions.deny"))).toBe(false);
+  });
+
+  it("says what a held permission asks, not the owner's question (#38758)", () => {
+    const held = { ...permission, delegating: true };
+    getState().interactions = [held];
+    render(held);
+    expect(host.textContent).toContain(t("chat-delegate.supervisor_held_permission", { tool: "Bash" }));
+    expect(host.textContent).not.toContain(t("chat-interactions.permission_title", { tool: "Bash" }));
+  });
+
+  it("turns into the user's card in place once its supervisors hand it over, saying why (#38697)", () => {
+    const held = { ...permission, delegating: true };
+    getState().interactions = [held];
+    render(held);
+    const reason = "The supervising conversation can't receive messages, so this one is yours to decide.";
+    const handed: Interaction = { ...permission, delegate: { reason } };
+    getState().interactions = [handed];
+    render(handed); // the same open page: no new mount of the view, only the card's new state
+    expect(host.querySelector("[data-supervisor-held]")).toBeNull();
+    expect(offers(t("chat-interactions.allow"))).toBe(true);
+    expect(offers(t("chat-interactions.deny"))).toBe(true);
+    expect(host.querySelector("[data-delegate-context]")?.textContent).toContain(reason);
   });
 
   it("is refused by answerCard without a request, whatever page asks", async () => {

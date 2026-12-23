@@ -31,6 +31,7 @@ func TestUsageLimitScheduledRunIsRetriedAfterTheReset(t *testing.T) {
 	}
 	limitRun(t, n, h, nil)
 	waitFor(t, "the retry", func() bool { return n.sent() >= 2 && retried(h) })
+	endRetryTurn(t, n)
 	want, _ := transcript.UsageLimitReset(limitText, time.Now())
 	mu.Lock()
 	defer mu.Unlock()
@@ -46,25 +47,12 @@ func TestUsageLimitScheduledRunThatResumesByItselfIsNotRetried(t *testing.T) {
 	h.runRetry = 50 * time.Millisecond
 	h.schedule().SchedState().LimitWait = func(time.Time, time.Time) time.Duration { return 50 * time.Millisecond }
 	reset := time.Now().Add(time.Hour)
-	limitRun(t, n, h, func(c *proto.Session) {
+	watcher := limitRun(t, n, h, func(c *proto.Session) {
 		c.TurnError, c.TurnErrorKind, c.TurnErrorResetsAt, c.TurnErrorResumes = limitText, proto.TurnErrorUsageLimit, &reset, true
 	})
-	time.Sleep(500 * time.Millisecond)
+	waitFor(t, "the run's watcher to settle its retry", func() bool { return goroutineGone(watcher) })
 	if n.sent() != 1 || retried(h) {
 		t.Fatalf("retried: %d sends", n.sent())
-	}
-}
-
-// Without a stand-in, the retry goes a minute or so after the reset, and from now when the reset is already past.
-func TestLimitRetryWait(t *testing.T) {
-	h := newStorelessService(t, newFakeHub())
-	now := time.Now()
-	for _, reset := range []time.Time{now.Add(2 * time.Hour), now.Add(-time.Hour)} {
-		d := h.schedule().LimitRetryWait(reset, now)
-		from := max(reset.Sub(now), 0)
-		if d < from+limitContinueAfter || d >= from+limitContinueAfter+limitContinueSpread {
-			t.Errorf("reset %v from now: waits %v", reset.Sub(now), d)
-		}
 	}
 }
 
@@ -83,8 +71,8 @@ func TestUsageLimitScheduledRunThatWentOnIsNotRetried(t *testing.T) {
 		n.mu.Unlock()
 		return 50 * time.Millisecond
 	}
-	limitRun(t, n, h, func(c *proto.Session) { c.UpdatedAt = time.Time{} })
-	time.Sleep(500 * time.Millisecond)
+	watcher := limitRun(t, n, h, func(c *proto.Session) { c.UpdatedAt = time.Time{} })
+	waitFor(t, "the run's watcher to settle its retry", func() bool { return goroutineGone(watcher) })
 	if n.sent() != 1 || retried(h) {
 		t.Fatalf("retried: %d sends", n.sent())
 	}
@@ -132,8 +120,8 @@ func TestUsageLimitScheduledRunThatWentOnAfterMissingSessionIsNotRetried(t *test
 		n.mu.Unlock()
 		return 50 * time.Millisecond
 	}
-	limitRun(t, n, h, func(c *proto.Session) { c.UpdatedAt = time.Now().Add(-time.Minute) })
-	time.Sleep(500 * time.Millisecond) // sleep-ok: a negative check, the 50 ms wait must pass with no retry and no event marks it
+	watcher := limitRun(t, n, h, func(c *proto.Session) { c.UpdatedAt = time.Now().Add(-time.Minute) })
+	waitFor(t, "the run's watcher to settle its retry", func() bool { return goroutineGone(watcher) })
 	if n.sent() != 1 || retried(h) {
 		t.Fatalf("retried: %d sends", n.sent())
 	}

@@ -1,3 +1,5 @@
+//go:build !node_shard || node_runtime
+
 package node
 
 import (
@@ -13,13 +15,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
-
-// runtimeGone: no connection of runtime rt is left.
-func runtimeGone(n *Node, rt string) bool {
-	n.runtimes.mu.Lock()
-	defer n.runtimes.mu.Unlock()
-	return n.runtimes.byRuntime(rt) == nil
-}
 
 // A runtime that leaves the node (Paseo stopped for more than half a minute, the computer switched to another engine)
 // leaves its Claude conversations behind (#8131): each of its rows whose conversation is a transcript here stays
@@ -105,7 +100,7 @@ func TestRuntimeAwayKeepsItsClaudeConversations(t *testing.T) {
 	waitFor(t, "away again", func() bool { return runtimeGone(n, "paseo") && listed(t, n)[claudeID].Status == proto.StatusOffline })
 	n.runtimes.mu.Lock()
 	a := n.runtimes.away["paseo"]
-	a.gone = time.Now().Add(-unlistedKeep - time.Second)
+	a.Gone = time.Now().Add(-unlistedKeep - time.Second)
 	n.runtimes.away["paseo"] = a
 	n.runtimes.mu.Unlock()
 	freshOffline()
@@ -271,4 +266,59 @@ func TestRuntimeRowNamesTheIdsItsConversationWentBy(t *testing.T) {
 			t.Fatalf("%s is listed beside the row of its conversation", id)
 		}
 	}
+}
+
+// A runtime's row may name the Claude sessions its conversation ran in before its transcript (earlier_transcripts: a
+// T3 Code thread whose provider thread T3 Code replaced, #26214). The row names them after its transcript (aliases),
+// each once, but not one another row lists, and none of them is listed beside it, also while the runtime is away. A
+// Claude session no row names is listed as before.
+func TestRuntimeRowNamesTheSessionsItsConversationRanInBefore(t *testing.T) {
+	const (
+		now    = "5d510000-0000-4000-8000-0000000000e0" // the transcript the conversation is in now
+		before = "5d510000-0000-4000-8000-0000000000e1" // the session it ran in before
+		first  = "5d510000-0000-4000-8000-0000000000e2" // …and before that
+		other  = "5d510000-0000-4000-8000-0000000000e3" // another row's conversation, which the row names too
+		loose  = "5d510000-0000-4000-8000-0000000000e4" // a Claude session no row names
+	)
+	t.Setenv("PERSONA_HOME", "")
+	n, _ := runtimeNode(t)
+	t.Cleanup(freshOffline)
+	dir := filepath.Join(n.home, ".claude", "projects", "-src-app")
+	for _, id := range []string{now, before, first, other, loose} {
+		writeClaudeRun(t, dir, id, time.Minute, "cli")
+	}
+	host := dialRuntime(t, n, paseoHello())
+	rows := []map[string]any{
+		{"session_id": "paseo-e1", "transcript": now, "earlier_transcripts": []string{before, other, now, "not an id", first, before},
+			"agent": "claude", "cwd": "/src/app", "status": "idle"},
+		{"session_id": other, "transcript": other, "agent": "claude", "cwd": "/src/app", "status": "idle"},
+	}
+	_ = host.peer.Notify("runtime.sessions", map[string]any{"sessions": rows, "unlisted_transcripts": []string{}})
+	waitFor(t, "listed", func() bool { return listed(t, n)["paseo-e1"].SourceKind == proto.SourceRuntime })
+	check := func(step string) {
+		t.Helper()
+		freshOffline()
+		got := listed(t, n)
+		row := got["paseo-e1"]
+		if a := row.Aliases(); !slices.Equal(a, []string{now, before, first}) {
+			t.Fatalf("%s: paseo-e1 names %q, want its transcript, then the sessions it ran in before", step, a)
+		}
+		for _, id := range []string{now, before, first} {
+			if _, ok := got[id]; ok {
+				t.Fatalf("%s: %s is listed beside the row of its conversation", step, id)
+			}
+		}
+		if _, ok := got[other]; !ok {
+			t.Fatalf("%s: the other row is not listed", step)
+		}
+		if _, ok := got[loose]; !ok {
+			t.Fatalf("%s: a Claude session no row names is not listed", step)
+		}
+	}
+	check("listed")
+	_ = host.conn.Close()
+	waitFor(t, "the runtime left", func() bool {
+		return runtimeGone(n, "paseo") && listed(t, n)["paseo-e1"].Status == proto.StatusOffline
+	})
+	check("away")
 }

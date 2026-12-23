@@ -4,19 +4,21 @@
 // theirs, else the launcher's own), the profile's Agent presets, the setup that runs now, what a pick puts in the form
 // and what the pill says. Pure: views/NewAgentModel.tsx draws it, views/NewAgent.tsx holds the form.
 import { passthroughModelProviders, type ExecutionCatalog } from "./execution";
-import { localizeModelDescription } from "./model-copy";
+import { localizeModelDescription, modelRowDescription } from "./model-copy";
 import { t } from "../i18n";
 import { agentId, providerAgent } from "./agent-kind";
 import {
   ALL_EFFORTS, defaultModel, effortChoices, effortRule, effortVariantBase, followedBinding, LAUNCHER_DEFAULT_MODEL_ID as DEFAULT_ROW,
-  launcherAgent, modelName, nativeOmpStart, terminalOmp, typedModelOffered, type AgentModel, type LauncherModels, type PickerTier,
+  launcherAgent, listedModel, modelName, nativeOmpStart, terminalOmp, typedModelOffered, type AgentModel, type LauncherModels, type PickerTier,
   type UnavailableLauncher,
 } from "./launcher-models";
 import { isOrchestratorModelId } from "./orchestrator-models";
-import { launcherBlock } from "./launcher-health";
+import { isLauncherNotLoggedIn, isUnavailableNotLoggedIn, launcherBlock } from "./launcher-health";
 import type { ModelBinding } from "./model-config";
-import { cleanSetup, type PanelConfig, type PanelModel, type PanelPreset, type PanelProvider, type PanelState } from "./model-panel";
+import { cleanSetup, contextSize, type PanelConfig, type PanelModel, type PanelPreset, type PanelProvider, type PanelState } from "./model-panel";
 import { providerIdNote, providerTitle } from "./provider-names";
+import { modelQuotaReason } from "./quota";
+import { usesAgyAccount } from "./agy-account-group";
 import { effortTitle, modeTitle } from "./session-actions";
 import { isCurrentModel } from "./model-switch";
 import { currentModelRow, defaultRunsName, modelLabel, type ModelList, type PillSetup } from "./session-models";
@@ -100,9 +102,13 @@ export function newAgentPanel({ launchers, listOf, choice, configured, runs, tie
     if (idNote) p.idNote = idNote;
     if (l.pi) p.alsoNote = t("lib-new-agent-panel.pi_too"); // docs/integrations/pi.md "Persona's model providers"
     const block = launcherBlock(l);
-    if (block) p.unavailable = block.reason;
+    const notLoggedIn = isLauncherNotLoggedIn(l);
+    if (notLoggedIn) {
+      p.notLoggedIn = true;
+      p.unavailable = t("lib-launcher-health.not_logged_in");
+    } else if (block) p.unavailable = block.reason;
     // a launcher that can't start here isn't asked for its list (its rows are off anyway): its Default row stands for it
-    if (list === undefined && !e.error && !block) {
+    if (list === undefined && !e.error && !block && !notLoggedIn) {
       p.loading = true;
       return p;
     }
@@ -113,7 +119,7 @@ export function newAgentPanel({ launchers, listOf, choice, configured, runs, tie
     // the efforts a start on it takes: its models' own, all of them for a model whose levels nobody lists, except on a
     // launcher that lists its permission modes (Paseo's other providers, #8261), which takes only what its model lists
     const terminal = terminalOmp(agent, l);
-    const rule = terminal ? "none" : effortRule(agent, l);
+    const rule = terminal ? "none" : effortRule(agent, l, list);
     const effortsOf = (m: AgentModel | undefined): string[] => {
       if (rule === "none") return [];
       if (m && (m.orchestrator || isOrchestratorModelId(m.id))) return [];
@@ -142,6 +148,10 @@ export function newAgentPanel({ launchers, listOf, choice, configured, runs, tie
     const defaultEffort = settingsEffort(agent, choice, followed, l) || (agent === "codex" ? undefined : d?.default_effort);
     if (defaultEffort) first.defaultEffort = defaultEffort;
     if (folded?.resolved) first.resolved = folded.resolved;
+    const defaultQuotaModel = followed.model || l.model || d?.resolved || d?.id;
+    const owner = defaultQuotaModel && listedModel(all, defaultQuotaModel)?.owned_by;
+    if (owner) first.owner = owner;
+    if (defaultQuotaModel) first.unavailable = modelQuotaReason(list, defaultQuotaModel);
     const models: PanelModel[] = [first];
     // a launcher that fixes its own --model takes no pick of a model: its Default row alone
     const typed = typedModelOffered(agent, list, nativeOmp);
@@ -150,7 +160,18 @@ export function newAgentPanel({ launchers, listOf, choice, configured, runs, tie
         if (m.id === DEFAULT_ROW) continue;
         const row: PanelModel = { id: m.id, name: modelName(m), efforts: effortsOf(m) };
         if (m.default && !m.custom) row.currentDefault = true;
-        if (m.description) row.description = localizeModelDescription(m.description);
+        if (m.owned_by) row.owner = m.owned_by;
+        const description = modelRowDescription(m);
+        if (description) row.description = description;
+        if (m.context_window) {
+          row.context = m.context_window;
+          const size = contextSize(m.context_window);
+          if (!description?.includes(size)) {
+            row.description = [description, t("ui-modelpanel.context", { value: size })].filter(Boolean).join(" · ");
+          }
+        }
+        const unavailable = modelQuotaReason(list, m.resolved || m.id) ?? modelQuotaReason(list, m.id);
+        if (unavailable) row.unavailable = unavailable;
         if (m.resolved) row.resolved = m.resolved;
         if (m.aliases?.length) row.aliases = m.aliases;
         if (m.default_effort && agent !== "codex") row.defaultEffort = m.default_effort;
@@ -174,7 +195,16 @@ export function newAgentPanel({ launchers, listOf, choice, configured, runs, tie
   // with why, after the ones that start here: the panel says it rather than leaving it missing
   for (const u of unavailable) {
     if (providers.some((p) => p.id === u.name)) continue;
-    providers.push({ id: u.name, name: providerTitle(u), engine: agentId(u.agent || "claude"), models: null, unavailable: u.reason, ...(u.kind === "api" ? { direct: true } : {}) });
+    const direct = u.kind === "api";
+    providers.push({
+      id: u.name,
+      name: providerTitle(u),
+      engine: direct ? "api" : agentId(providerAgent(u.agent || "claude", u.name)),
+      models: null,
+      unavailable: u.reason,
+      ...(isUnavailableNotLoggedIn(u) ? { notLoggedIn: true } : {}),
+      ...(direct ? { direct: true } : {}),
+    });
   }
 
   // the row lit: the model picked, else the launcher's Default row (which says what it runs)
@@ -250,7 +280,7 @@ export function newAgentPill(o: { launchers: Launcher[]; runs: string; list: Mod
   const isOrch = agent === "agy" && isOrchestratorModelId(effectivePickedId);
   const native = agent === "agy" && !isOrch ? listed(list, effectivePickedId) : undefined;
   const encodedEffort = native && effortVariantBase(native.id, native.default_effort) ? native.default_effort : undefined;
-  const rule = terminalOmp(agent, l) ? "none" : effortRule(agent, l);
+  const rule = terminalOmp(agent, l) ? "none" : effortRule(agent, l, list);
   const pickedEffort = choice.effort || settingsEffort(agent, choice, followed, l);
   const effort = isOrch ? undefined : ((rule !== "none" && pickedEffort && (rule === "any" || effortChoices(list, picked, followed, rule).includes(pickedEffort)) ? pickedEffort : undefined) || encodedEffort);
   if (effort) out.effort = effort;
@@ -261,7 +291,8 @@ export function newAgentPill(o: { launchers: Launcher[]; runs: string; list: Mod
  *  its default): following the model settings always can; a launcher picked by hand only where that computer has it and
  *  can start it. */
 export function choiceCarries(choice: ModelChoice, launchers: Launcher[]): boolean {
+  if (usesAgyAccount(choice)) return false;
   if (!choice.launcher) return true;
   const l = launchers.find((x) => x.name === choice.launcher);
-  return Boolean(l) && !launcherBlock(l);
+  return Boolean(l) && !launcherBlock(l) && !isLauncherNotLoggedIn(l);
 }

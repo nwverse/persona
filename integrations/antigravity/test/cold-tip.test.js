@@ -117,11 +117,15 @@ async function startRuntime(t, prefix) {
   const agyDir = join(home, 'agy')
   mkdirSync(agyDir, { recursive: true })
   const node = await startFakeNode(t)
+  const now = Date.now
   return {
     home,
     agyDir,
     node,
     start() {
+      // utimes changes ctime even when mtime is old. Both the original file
+      // and the appended one must be past the parser's racy-stat window.
+      t.mock.method(Date, 'now', () => now() + 5_000)
       const runtime = createAgyRuntime({ agyBin: join(home, 'missing-agy'), agyDir, home, socketPath: node.path, refreshMs: 0, maxSessions: 0, log: () => {} })
       t.after(() => runtime.stop())
       runtime.start()

@@ -208,7 +208,7 @@ func TestComputerCodeCallers(t *testing.T) {
 	requireCode(t, w, 409, "tls_required")
 	var refusal map[string]any
 	_ = json.Unmarshal(w.Body.Bytes(), &refusal)
-	if refusal["action"] != "enable_tls" || refusal["error"] != "hub 还没打开安全连接，电脑接不进来" {
+	if refusal["action"] != "enable_tls" || refusal["error"] != "Persona 服务器还没打开安全连接，电脑接不进来" {
 		t.Fatalf("tls refusal %v", refusal)
 	}
 	h.cfg.PublicURL = "https://hub.example.com"
@@ -430,7 +430,7 @@ func TestAdminAddUsesTheSameFunction(t *testing.T) {
 // adminMachinesRequest calls the admin page's computer routes as a signed-in admin (admin_test.go tests the sign-in).
 func adminMachinesRequest(h *Hub, method, path, body string) *httptest.ResponseRecorder {
 	mux := http.NewServeMux()
-	h.adminMachineRoutes(mux)
+	h.adminCore().RegisterMachineRoutes(mux, h.machineRevokeDeps)
 	w := httptest.NewRecorder()
 	mux.ServeHTTP(w, httptest.NewRequest(method, path, strings.NewReader(body)))
 	return w
@@ -559,21 +559,6 @@ func TestAddingALinkComputerRevokesWhatWasLeft(t *testing.T) {
 	}
 	if _, ok := h.authenticate(ctx, own); !ok {
 		t.Fatal("a computer there is lost its credential")
-	}
-}
-
-func TestMachineSlug(t *testing.T) {
-	for _, tc := range []struct{ name, os, want string }{
-		{"小林的 MacBook", "mac", "macbook"},
-		{"MacBook Pro (2024)", "", "macbook-pro-2024"},
-		{"书房", "windows", "windows"},
-		{"书房", "", "computer"},
-		{"--x__y--", "", "x-y"},
-		{strings.Repeat("a", 80), "", strings.Repeat("a", 40)},
-	} {
-		if got := machineSlug(tc.name, tc.os); got != tc.want || !adminMachineID.MatchString(got) {
-			t.Fatalf("%q: %q, want %q", tc.name, got, tc.want)
-		}
 	}
 }
 

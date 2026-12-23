@@ -11,9 +11,56 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/pushgrade"
 	"github.com/nwverse/persona/server/internal/channel"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
+
+// Every push entry point with the lark module absent or switched off (#13404, open question 2): nil, and notify_user's
+// copy report says skipped for the Feishu copy.
+func TestFeishuPushesAreSkippedWithoutTheLarkModule(t *testing.T) {
+	s := serviceWithLarkOff(t)
+	ctx := context.Background()
+
+	report := pushgrade.NewCopyReport(1)
+	if err := s.feishuPushTold(ctx, "m1", "s1", "title", "body", "", report); err != nil {
+		t.Fatalf("pushTold: %v", err)
+	}
+	copies := report.Answer()
+	if len(copies) != 1 || copies[0].Channel != channel.Feishu || copies[0].State != pushgrade.CopySkipped {
+		t.Fatalf("copies %+v, want one skipped Feishu copy", copies)
+	}
+	if err := (recordingHost{s: s}).FeishuPushKeyed(ctx, "m1", "s1", "title", "body", "key"); err != nil {
+		t.Fatalf("recording push would retry: %v", err)
+	}
+	s.feishuPush("m1", "s1", "title", "body")
+	remind := time.Now().Add(time.Minute)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		sendTestLarkReminder(s, "m1", "s1", "title", "body", Todo{ID: "todo_1", RemindAt: &remind})
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the reminder keeps trying")
+	}
+	s.feishuAgentDone("m1", proto.Session{SessionID: "s2"}, "head", "text", "place", false)
+	s.feishuMirror(ctx, "m1", "s1")
+}
+
+func TestFeishuPushWithTheModuleOnIsNotSkipped(t *testing.T) {
+	needsLarkLayer(t)
+	s := newTestService(t, newFakeHub())
+	report := pushgrade.NewCopyReport(1)
+	_ = s.feishuPushTold(t.Context(), "m1", "s1", "title", "body", "", report)
+	for _, copy := range report.Answer() {
+		if copy.State == pushgrade.CopySkipped {
+			t.Fatalf("skipped with the module on: %+v", copy)
+		}
+	}
+}
 
 func TestExtensionPushSkipsItsTurnEndMirror(t *testing.T) {
 	for _, main := range []bool{true, false} {
@@ -198,29 +245,5 @@ func TestExtensionPushMarksOnlyAfterSuccessfulSend(t *testing.T) {
 				t.Fatalf("only a completed successful send may mark the channel; in-flight=%v, failure=%v", markedInFlight, fail)
 			}
 		})
-	}
-}
-
-func TestChannelPushMarksAreIsolatedAndExpire(t *testing.T) {
-	s := withKnowledge(&Service{})
-	now := time.Unix(100, 0)
-	s.chans.now = func() time.Time { return now }
-	s.markPushed("examplechat", "server", "s1")
-	for _, key := range [][3]string{{"otherchat", "server", "s1"}, {"examplechat", "other", "s1"}, {"examplechat", "server", "s2"}} {
-		if s.pushedLately(key[0], key[1], key[2]) {
-			t.Fatalf("another channel or conversation inherited the push: %v", key)
-		}
-	}
-	if !s.pushedLately("examplechat", "server", "s1") {
-		t.Fatal("the delivered push was not recorded")
-	}
-	now = now.Add(3 * time.Minute)
-	if s.pushedLately("examplechat", "server", "s1") {
-		t.Fatal("the delivered push outlived the three-minute window")
-	}
-	now = now.Add(time.Hour)
-	s.markPushed("otherchat", "server", "s2")
-	if len(s.chans.notified) != 1 {
-		t.Fatalf("old channel marks were not swept: %v", s.chans.notified)
 	}
 }

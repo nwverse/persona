@@ -27,6 +27,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import kotlinx.coroutines.delay
+import persona.core.contracts.AnswerDelivery
 import persona.core.contracts.Interaction
 import persona.core.contracts.Resolution
 import persona.core.contracts.ReviewKind
@@ -132,7 +133,8 @@ internal fun SessionReviewCard(
             !readOnly &&
             !linkVisible &&
             blockedReason == null &&
-            !interaction.answerLocked
+            !interaction.answerLocked &&
+            !interaction.isSupervisorHeld
 
         fun submit(label: String) {
             if (!canAct || RequestExpiry.expired(interaction.expiresAt, Instant.now())) return
@@ -266,7 +268,14 @@ internal fun SessionReviewCard(
                     modifier = Modifier.fillMaxWidth().testTag("session-review-actions"),
                 )
             }
-            AnswerDeliveryLine(interaction, Modifier.padding(top = Tokens.Space.xs))
+            val canInterrupt = !expired && !readOnly && !linkVisible && blockedReason == null &&
+                !interaction.isSupervisorHeld && interaction.canInterruptQueuedAnswer
+            AnswerDeliveryLine(
+                interaction,
+                Modifier.padding(top = Tokens.Space.xs),
+                onInterrupt = if (canInterrupt) ({ onResolve(Resolution(action = AnswerDelivery.INTERRUPT_AND_DELIVER_ACTION)) }) else null,
+                interrupting = busy,
+            )
         }
     }
 }

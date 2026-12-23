@@ -3,7 +3,8 @@ import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Markdown } from "./Markdown";
-import { cellPlainText, quoteTsvField, tableHtml, tableToTsv, withoutToken, writeTableClipboard } from "./tableCopy";
+import { cellPlainText, quoteTsvField, tableHtml, tableToTsv } from "./tableCopy";
+import { withoutToken, writeRichClipboard, type RichClipboardContent } from "./richClipboard";
 
 function table(html: string): HTMLTableElement {
   const doc = new DOMParser().parseFromString(`<table>${html}</table>`, "text/html");
@@ -109,6 +110,7 @@ describe("Markdown table copy button", () => {
         reports.push(cb);
       }
       observe() {}
+      unobserve() {}
       disconnect() {}
     });
     const read = vi.spyOn(HTMLElement.prototype, "offsetTop", "get").mockReturnValue(30);
@@ -121,10 +123,45 @@ describe("Markdown table copy button", () => {
     const cap = host.querySelector<HTMLElement>(".md-table > [data-table-copy]")!;
     expect(read).not.toHaveBeenCalled();
     expect(cap.style.top).toBe("");
-    act(() => reports[0]([], {} as ResizeObserver));
+    act(() => reports[0]([{ target: host.querySelector("table")! } as unknown as ResizeObserverEntry], {} as ResizeObserver));
     // the cap lies on the header row, the button inset in it
     expect(cap.style.top).toBe("30px");
     expect(cap.querySelector("button")).not.toBeNull();
+    act(() => root.unmount());
+  });
+
+  it("reads every table in a report before writing any cap, so they share one layout", async () => {
+    const reports: ResizeObserverCallback[] = [];
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(cb: ResizeObserverCallback) {
+        reports.push(cb);
+      }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    });
+    const order: string[] = [];
+    vi.spyOn(HTMLElement.prototype, "offsetTop", "get").mockImplementation(() => (order.push("read"), 30));
+    const top = Object.getOwnPropertyDescriptor(CSSStyleDeclaration.prototype, "top")!;
+    vi.spyOn(CSSStyleDeclaration.prototype, "top", "set").mockImplementation(function (this: CSSStyleDeclaration, v: string) {
+      order.push("write");
+      top.set!.call(this, v);
+    });
+    const { act } = await import("react");
+    const { createRoot } = await import("react-dom/client");
+    (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+    const host = document.createElement("div");
+    const root = createRoot(host);
+    act(() => root.render(createElement(Markdown, { text: `${md}\n\nBetween.\n\n${md}` })));
+    const tables = [...host.querySelectorAll("table")];
+    expect(tables).toHaveLength(2);
+    expect(reports).toHaveLength(1);
+    act(() => reports[0](tables.map((target) => ({ target }) as unknown as ResizeObserverEntry), {} as ResizeObserver));
+    expect(order).toEqual(["read", "read", "write", "write"]);
+    // a second report with nothing moved writes nothing
+    order.length = 0;
+    act(() => reports[0](tables.map((target) => ({ target }) as unknown as ResizeObserverEntry), {} as ResizeObserver));
+    expect(order).toEqual(["read", "read"]);
     act(() => root.unmount());
   });
 
@@ -165,10 +202,10 @@ describe("Markdown table copy button", () => {
   });
 });
 
-describe("writeTableClipboard", () => {
+describe("writing rich clipboard formats for a table", () => {
   function install(write: (items: ClipboardItem[]) => Promise<void>) {
     class Item {
-      constructor(readonly parts: Record<string, Blob>) {}
+      constructor(readonly parts: Record<string, Blob | Promise<Blob>>) {}
     }
     vi.stubGlobal("ClipboardItem", Item);
     Object.defineProperty(navigator, "clipboard", { configurable: true, value: { write } });
@@ -189,10 +226,24 @@ describe("writeTableClipboard", () => {
       parts = (items[0] as unknown as { parts: Record<string, Blob> }).parts;
     });
     const html = "<table><tr><td>a</td></tr></table>";
-    expect(await writeTableClipboard("a", html)).toBe(true);
+    expect(await writeRichClipboard({ text: "a", html })).toBe(true);
     expect(parts).toBeTruthy();
     expect(await textOf(parts!["text/plain"])).toBe("a");
     expect(await textOf(parts!["text/html"])).toBe(html);
+  });
+
+  it("starts the clipboard write before a deferred message resolves", async () => {
+    const write = vi.fn(async (items: ClipboardItem[]) => {
+      const { parts } = items[0] as unknown as { parts: Record<string, Blob | Promise<Blob>> };
+      expect(await textOf(await parts["text/plain"])).toBe("**Complete reply**");
+      expect(await textOf(await parts["text/html"])).toBe("<strong>Complete reply</strong>");
+    });
+    install(write);
+    let resolve!: (value: RichClipboardContent) => void;
+    const pending = writeRichClipboard(new Promise<RichClipboardContent>((ready) => { resolve = ready; }));
+    expect(write).toHaveBeenCalledOnce();
+    resolve({ text: "**Complete reply**", html: "<strong>Complete reply</strong>" });
+    expect(await pending).toBe(true);
   });
 
   it("falls back to the copy command when the async write is refused", async () => {
@@ -221,7 +272,7 @@ describe("writeTableClipboard", () => {
       return true;
     }) as typeof document.execCommand;
     try {
-      expect(await writeTableClipboard("a\tb", "<table></table>")).toBe(true);
+      expect(await writeRichClipboard({ text: "a\tb", html: "<table></table>" })).toBe(true);
       expect(plain).toBe("a\tb");
       expect(rich).toBe("<table></table>");
     } finally {
@@ -242,7 +293,7 @@ describe("writeTableClipboard", () => {
     const previous = document.execCommand;
     document.execCommand = exec as typeof document.execCommand;
     try {
-      expect(await writeTableClipboard("a\tb", "<table></table>")).toBe(true);
+      expect(await writeRichClipboard({ text: "a\tb", html: "<table></table>" })).toBe(true);
       expect(writeText).toHaveBeenCalledWith("a\tb");
       expect(exec).not.toHaveBeenCalled();
     } finally {
@@ -259,7 +310,7 @@ describe("writeTableClipboard", () => {
     const previous = document.execCommand;
     document.execCommand = (() => true) as typeof document.execCommand;
     try {
-      expect(await writeTableClipboard("a", "<table></table>")).toBe(true);
+      expect(await writeRichClipboard({ text: "a", html: "<table></table>" })).toBe(true);
       expect(document.activeElement).toBe(btn);
     } finally {
       document.execCommand = previous;

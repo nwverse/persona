@@ -12,23 +12,28 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
 	"time"
-	"unicode"
 
 	"golang.org/x/sync/singleflight"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/agy"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
+	"github.com/nwverse/persona/server/internal/node/transcriptindex"
+	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/shellcmd"
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 // The models a launcher's agent offers, for "New Agent"'s model picker (docs/assistant/model-config.md "Choosing a model for a new Agent"): the
 // list its own /model menu shows. That list is in no config file — settings.json and config.toml hold the default
 // model and the gateway; the CLI makes the list from its aliases and what the gateway's /models answers — so the node
 // asks the CLI itself, run the way the launcher runs it: Claude Code answers its initialize control request (headless,
-// stream-json) with `models`, Codex's app-server answers model/list, and Antigravity and TRAE CLI print their catalogs.
+// stream-json) with `models`, Codex's app-server answers model/list, and Antigravity, the Cursor CLI and TRAE CLI print
+// their catalogs.
 // Nothing is sent to a model. The node also reads a managed provider's gateway models (launcher_gateway_models.go):
 // the CLI's answer has them only when its discovery cache was that gateway's.
 
@@ -51,6 +56,16 @@ const managedModelProbeEnv = "PERSONA_MANAGED_MODEL_PROBE"
 // launcher does not fix itself.
 const modelCheckProbe = "persona-model-override-check"
 
+// catalogAgents lists the CLI agents that answer with a model catalog, and whether their shell wrappers need the
+// --model forwarding probe.
+var catalogAgents = map[string]struct{ checkForward bool }{
+	"claude":    {checkForward: true},
+	"codex":     {checkForward: true},
+	traexAgent:  {checkForward: true},
+	agyAgent:    {checkForward: false},
+	cursorAgent: {checkForward: false},
+}
+
 var launcherModelsCache = struct {
 	sync.Mutex
 	at     map[string]time.Time
@@ -62,11 +77,21 @@ var launcherModelsCache = struct {
 // machine config); empty: what it runs. A launcher whose agent has no list to ask for (a compatible CLI, a runtime's) answers
 // with its agent and no models.
 func (n *Node) launcherModels(ctx context.Context, name, agentType string, refresh bool) (proto.LauncherModels, error) {
-	if name != "claude" && !shellcmd.NameRe.MatchString(name) {
+	if name != "claude" && !validNodeLauncherName(name) {
 		return proto.LauncherModels{}, fmt.Errorf("invalid launcher %q", name)
 	}
 	if proto.IsExternalLauncher(name) {
 		return n.externalLauncherModels(ctx, name, refresh)
+	}
+	if strings.HasPrefix(name, agyProfilePrefix) {
+		if _, err := n.agyChannelFor(ctx, name); err != nil {
+			return proto.LauncherModels{}, err
+		}
+		result := proto.LauncherModels{Agent: agyAgent, Models: []proto.AgentModel{}}
+		if h := n.runtimeOf(name); h != nil {
+			return n.liveRuntimeModels(ctx, h, agyAgent, name, refresh, result)
+		}
+		return result, nil
 	}
 	if isDesktopLauncher(name) {
 		return n.claudeDesktopLauncherModels(ctx, refresh)
@@ -77,6 +102,9 @@ func (n *Node) launcherModels(ctx context.Context, name, agentType string, refre
 	// A runtime's launcher, as a start in ctx's host runs it (where that host's engine runs only its own launchers, its
 	// provider of the name, #8140): static advertisement or native discovery.
 	h, runtimeName := n.runtimeOfIn(ctx, name), name
+	if h == nil {
+		h = n.modelCatalogRuntime(name)
+	}
 	if h == nil {
 		if m, ok := n.managedLauncher(name); ok && m.AgentType() == agyAgent {
 			h, runtimeName = n.runtimes.launcherRuntime(agyAgent), agyAgent
@@ -110,6 +138,10 @@ func (n *Node) launcherModels(ctx context.Context, name, agentType string, refre
 		// The companion is unavailable on this path. Its catalog must stay separate from the pane's cached list.
 		return proto.LauncherModels{Agent: agyAgent, Models: []proto.AgentModel{}}, nil
 	}
+	spec, hasCatalog := catalogAgents[agent]
+	if !hasCatalog {
+		return n.withLocalModelsOverlay(ctx, name, proto.LauncherModels{Agent: agent, Models: []proto.AgentModel{}}), nil
+	}
 	key := n.home + "\x00" + name + "\x00" + agent + "\x00" + n.catalogFingerprint(name)
 	var codexHome, codexModel, codexEffort string
 	if agent == "codex" {
@@ -117,45 +149,62 @@ func (n *Node) launcherModels(ctx context.Context, name, agentType string, refre
 		codexHome, codexModel, codexEffort, stamp = n.launcherCodexModelConfig(ctx, name)
 		key += "\x00" + codexHome + "\x00" + codexModel + "\x00" + stamp
 	}
-	launcherModelsCache.Lock()
-	at, ok := launcherModelsCache.at[key]
-	cached := launcherModelsCache.got[key]
-	launcherModelsCache.Unlock()
-	ask := func() (any, error) {
-		res := proto.LauncherModels{Agent: agent, Models: []proto.AgentModel{}}
-		if agent != "claude" && agent != "codex" && agent != agyAgent && agent != traexAgent {
-			return res, nil
+	var onStore func()
+	if agent == agyAgent {
+		onStore = func() {
+			if n.hasLiveAgyPane() {
+				n.notifySessionsSoon()
+			}
 		}
+	}
+	res, err := readLauncherModelsCache(key, refresh, onStore, func() (proto.LauncherModels, error) {
+		res := proto.LauncherModels{Agent: agent, Models: []proto.AgentModel{}}
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), launcherModelsTimeout)
 		defer cancel()
 		var models, gateway []proto.AgentModel
 		var localDefault *proto.LocalCLIDefault
 		var listErr error
+		dataRoot := n.agyDataRoot()
+		isBareAgy := agent == agyAgent && name == agyAgent && filepath.IsAbs(dataRoot)
+		nativeAgyScope := isBareAgy && n.nativeAgyLauncherVerified(ctx, false)
+		preStamp, preAuth, preCLIGen := "", false, uint64(0)
+		if isBareAgy {
+			preCLIGen = agyNativeFallback.CLISuccessGen(dataRoot)
+			if nativeAgyScope {
+				preStamp, preAuth = agy.NativeSignInState(dataRoot, nil)
+			}
+		}
 		var wg sync.WaitGroup
 		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			models, localDefault, listErr = n.listAgentModels(ctx, name, agent)
-		}()
-		// A managed provider's gateway models, read here: the CLI's own answer has them only when its one cache file
-		// was this gateway's (launcher_gateway_models.go).
+		go func() { defer wg.Done(); models, localDefault, listErr = n.listAgentModels(ctx, name, agent) }()
 		if m, ok := n.managedLauncher(name); ok && agent == "claude" {
 			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				gateway = n.gatewayModels(ctx, m)
-			}()
+			go func() { defer wg.Done(); gateway = n.gatewayModels(ctx, m) }()
 		}
-		// Whether a picked model reaches the agent at all: a launcher that fixes its own --model would start with
-		// that one whatever is picked (the start refuses it).
-		if agent != agyAgent {
+		if spec.checkForward {
 			if _, err := n.launcherModelCheck(ctx, name, modelCheckProbe); err != nil {
 				res.Locked = err.Error()
 			}
 		}
 		wg.Wait()
 		if listErr != nil {
-			return nil, listErr
+			if isBareAgy {
+				if !nativeAgyScope {
+					listErr = agy.WrapModelsNonNativeError(listErr)
+				} else {
+					if agy.IsModelsSignOutError(listErr) {
+						agyNativeFallback.MarkSignedOut(dataRoot, preStamp, preAuth)
+					}
+					listErr = agy.WrapModelsCLIGen(listErr, preCLIGen)
+				}
+			}
+			return proto.LauncherModels{}, listErr
+		}
+		if isBareAgy {
+			agyNativeFallback.NoteCLISuccess(dataRoot, nativeAgyScope, func() {
+				recordAgyModelWindows(agy.ModelWindowsOf(models))
+				recordAgyModelCatalog(models)
+			})
 		}
 		if agent == "codex" && name == "codex" && len(models) == 0 {
 			models = readCodexHomeModels(cmp.Or(codexHome, n.codexHome()))
@@ -165,33 +214,146 @@ func (n *Node) launcherModels(ctx context.Context, name, agentType string, refre
 		}
 		res.Models = withGatewayModels(models, gateway)
 		res.LocalDefault = localDefault
+		if agent == cursorAgent {
+			res.EffortRule = proto.EffortRuleListed
+		}
+		return res, nil
+	})
+	if err != nil {
+		if agent == agyAgent && name == agyAgent && !agy.IsModelsNoFallbackError(err) && ctx.Err() == nil {
+			cliGen, hasGen := agy.ModelsCLIGen(err)
+			if !hasGen {
+				cliGen = agyNativeFallback.CLISuccessGen(n.agyDataRoot())
+			}
+			if liveRes, ok := n.fallbackNativeAgyModels(ctx, key, refresh, cliGen, onStore); ok {
+				return n.withLocalModelsOverlay(ctx, name, liveRes), nil
+			}
+		}
+		return proto.LauncherModels{}, err
+	}
+	return n.withLocalModelsOverlay(ctx, name, res), nil
+}
+
+var agyNativeFallback agy.NativeFallbackCoordinator
+
+func (n *Node) verifiedNativeAgyCompanion(dataRoot string) (*runtimeConn, uint64, bool) {
+	if n == nil || n.runtimes == nil || !filepath.IsAbs(dataRoot) {
+		return nil, 0, false
+	}
+	h := n.runtimes.launcherRuntime(agyAgent)
+	if h == nil || (!n.isBuiltinAgyRuntime(h) && !h.localAgyRuntime()) || h.agent() != agyAgent || h.remoteAgent() {
+		return nil, 0, false
+	}
+	h.mu.Lock()
+	ok := h.ready && h.peer != nil && h.daemon == "" && !h.hello.Caps.RemoteAgent && h.hello.Caps.Models
+	h.mu.Unlock()
+	if dir := h.agyDataDir(); !ok || !filepath.IsAbs(dir) || !sameDir(dir, dataRoot) {
+		return nil, 0, false
+	}
+	gen, err := n.runtimes.checkPeerGen(h, false, 0, false)
+	return h, gen, err == nil
+}
+
+func (n *Node) nativeAgySnapshotOK(rcNow string) bool {
+	_, m1 := n.managedLauncher(agyAgent)
+	_, m2 := n.managedCatalog(agyAgent)
+	if m1 || m2 {
+		return false
+	}
+	launcherCache.Lock()
+	ok := !launcherCache.at.IsZero() && !launcherCache.failed && launcherCache.rc == rcNow &&
+		agy.NativeLauncherSnapshotVerified(launcherCache.list, launcherCache.scripts, launcherCache.agyEnvs)
+	agyBin := launcherCache.agyBin
+	launcherCache.Unlock()
+	lookPath, _ := exec.LookPath(agyAgent)
+	return ok && agy.NativeLauncherBinaryVerified(agyBin, lookPath) && !agy.ShellRCOverridesAgyAccount(n.home)
+}
+
+func (n *Node) nativeAgyLauncherVerified(ctx context.Context, refresh bool) bool {
+	rcNow := launcherRCStamp()
+	launcherCache.Lock()
+	needForce := refresh || launcherCache.at.IsZero() || launcherCache.failed || time.Since(launcherCache.at) >= launcherListTTL || rcNow != launcherCache.rc
+	launcherCache.Unlock()
+	if _, err := n.shellLaunchers(ctx, needForce); err != nil {
+		return false
+	}
+	return n.nativeAgySnapshotOK(launcherRCStamp())
+}
+
+func (n *Node) fallbackNativeAgyModels(ctx context.Context, cacheKey string, refresh bool, cliGen uint64, onStore func()) (proto.LauncherModels, bool) {
+	dataRoot := n.agyDataRoot()
+	stamp, auth := agy.NativeSignInState(dataRoot, nil)
+	if !filepath.IsAbs(dataRoot) || agyNativeFallback.IsSignedOut(dataRoot, stamp, auth) || !n.nativeAgyLauncherVerified(ctx, refresh) {
+		return proto.LauncherModels{}, false
+	}
+	preRC := launcherRCStamp()
+	h, gen, ok := n.verifiedNativeAgyCompanion(dataRoot)
+	if !ok {
+		return proto.LauncherModels{}, false
+	}
+	flightKey := fmt.Sprintf("%s\x00%s\x00%d\x00%d\x00%d\x00%t", dataRoot, stamp, cliGen, h.serial, gen, refresh)
+	return agyNativeFallback.Fetch(ctx, flightKey, dataRoot, cliGen, func(bg context.Context) (proto.LauncherModels, error) {
+		rctx, cancel := context.WithTimeout(bg, runtimeCallTimeout)
+		defer cancel()
+		var res proto.LauncherModels
+		return res, h.peer.Call(rctx, "launchers.models", map[string]any{"launcher": agyAgent, "refresh": refresh}, &res)
+	}, cleanLauncherModels, func() bool {
+		_, err := n.runtimes.checkPeerGen(h, false, gen, true)
+		dir := h.agyDataDir()
+		curStamp, curAuth := agy.NativeSignInState(dataRoot, nil)
+		curRC := launcherRCStamp()
+		return err == nil && curStamp == stamp && curRC == preRC && n.nativeAgySnapshotOK(curRC) &&
+			!agyNativeFallback.IsSignedOut(dataRoot, curStamp, curAuth) &&
+			(n.isBuiltinAgyRuntime(h) || h.localAgyRuntime()) && filepath.IsAbs(dir) && sameDir(dir, dataRoot) && sameDir(dir, n.agyDataRoot())
+	}, func(out proto.LauncherModels) bool {
+		launcherModelsCache.Lock()
+		if at, ok := launcherModelsCache.at[cacheKey]; refresh || (ok && time.Since(at) >= launcherModelsStale) {
+			delete(launcherModelsCache.at, cacheKey)
+			delete(launcherModelsCache.got, cacheKey)
+		}
+		launcherModelsCache.Unlock()
+		win, cat := recordAgyModelWindows(agy.ModelWindowsOf(out.Models)), recordAgyModelCatalog(out.Models)
+		return win || cat
+	}, onStore)
+}
+
+func readLauncherModelsCache(key string, refresh bool, onStore func(), load func() (proto.LauncherModels, error)) (proto.LauncherModels, error) {
+	launcherModelsCache.Lock()
+	at, ok := launcherModelsCache.at[key]
+	cached := launcherModelsCache.got[key]
+	launcherModelsCache.Unlock()
+	ask := func() (any, error) {
+		res, err := load()
+		if err != nil {
+			return nil, err
+		}
 		launcherModelsCache.Lock()
 		if len(launcherModelsCache.got) > 64 {
 			launcherModelsCache.at, launcherModelsCache.got = map[string]time.Time{}, map[string]proto.LauncherModels{}
 		}
 		launcherModelsCache.at[key], launcherModelsCache.got[key] = time.Now(), res
 		launcherModelsCache.Unlock()
-		if agent == agyAgent && n.hasLiveAgyPane() {
-			n.notifySessionsSoon()
+		if onStore != nil {
+			onStore()
 		}
 		return res, nil
 	}
 	if ok && !refresh {
 		switch age := time.Since(at); {
 		case age < launcherModelsTTL:
-			return n.withLocalModelsOverlay(ctx, name, cached), nil
+			return cached, nil
 		case age < launcherModelsStale:
 			// The kept list now, a fresh one for the next ask; an ask already running is joined, not repeated. A failed
 			// one leaves the kept list as it was.
 			launcherModelsCache.flight.DoChan(key, ask)
-			return n.withLocalModelsOverlay(ctx, name, cached), nil
+			return cached, nil
 		}
 	}
 	v, err, _ := launcherModelsCache.flight.Do(key, ask)
 	if err != nil {
 		return proto.LauncherModels{}, err
 	}
-	return n.withLocalModelsOverlay(ctx, name, v.(proto.LauncherModels)), nil
+	return v.(proto.LauncherModels), nil
 }
 
 func (n *Node) withLocalModelsOverlay(ctx context.Context, name string, res proto.LauncherModels) proto.LauncherModels {
@@ -229,6 +391,10 @@ func (n *Node) withLocalModelsOverlay(ctx context.Context, name string, res prot
 // a login shell as `( name … )`, so it is asked only of a launcher this machine offers (knownLauncher) or one the hub's
 // hub.json names (configured). Any other word would run as a command: `reboot` (#1185).
 func (n *Node) runnableLauncher(ctx context.Context, name string, configured bool) error {
+	if strings.HasPrefix(name, agyProfilePrefix) {
+		_, err := n.agyChannelFor(ctx, name)
+		return err
+	}
 	if proto.IsExternalLauncher(name) {
 		_, err := n.externalInventoryTarget(ctx, name, false)
 		return err
@@ -258,8 +424,8 @@ func (n *Node) knownLauncher(ctx context.Context, name string) bool {
 		_, offered := n.withCodexAppLauncher(nil)
 		return offered
 	}
-	if n.runtimes.launcherRuntime(name) != nil || shellLauncherNames()[name] {
-		return true // the shell's last list will do: no login shell to wait for when the models are kept anyway
+	if n.modelCatalogRuntime(name) != nil || shellLauncherNames()[name] {
+		return true // a runtime's live catalog or the shell's last list: no shell is needed to learn the models
 	}
 	list, err := n.launchers(ctx)
 	if err != nil {
@@ -281,23 +447,22 @@ func (n *Node) launcherModelsAgent(ctx context.Context, name, agentType string) 
 	if m, ok := n.managedLauncher(name); ok {
 		return m.AgentType()
 	}
-	if n.agentKindOf(name, "") == agyAgent {
-		return agyAgent
+	if kind := n.agentKindOf(name, ""); kind == agyAgent || kind == cursorAgent {
+		return kind
 	}
 	if _, ok := n.codexLauncher(ctx, name); ok {
 		return "codex"
 	}
 	if !shellLauncherNames()[name] {
-		if h := n.runtimes.launcherRuntime(name); h != nil { // a runtime's launcher (DSH): not run by a shell
-			for _, l := range n.runtimes.launchers() {
-				if l.Name == name && l.Agent != "" {
-					return l.Agent
-				}
+		if h := n.modelCatalogRuntime(name); h != nil {
+			launcher, _ := h.launcherNamed(name)
+			if launcher.Agent != "" {
+				return launcher.Agent
 			}
-			return "runtime"
+			return h.agent()
 		}
 	}
-	if d := n.launcherProbeCached(ctx, name); d.Agent != "" {
+	if d, _ := n.launcherProbeCached(ctx, name); d.Agent != "" {
 		return d.Agent
 	}
 	return "claude" // a probe that failed: as claude, like every other start
@@ -308,14 +473,24 @@ func (n *Node) launcherModelsAgent(ctx context.Context, name, agentType string) 
 func (n *Node) agentModelsCommand(ctx context.Context, name, agent, dir string, traexArgs ...string) (*exec.Cmd, error) {
 	m, managed := n.managedLauncher(name)
 	var args []string
+	var claudeConfigDir string
 	if agent == "claude" {
+		var configDirs []string
+		if managed && managedClaudeUsesDefaultGatewayProfile(m) {
+			// The default profile can hold another gateway's model settings and discovery cache.
+			claudeConfigDir = filepath.Join(dir, "claude-config")
+			if err := os.Mkdir(claudeConfigDir, 0o700); err != nil {
+				return nil, fmt.Errorf("create temporary Claude config directory: %w", err)
+			}
+			configDirs = []string{claudeConfigDir}
+		}
 		// No hooks: this claude is no session of the user's (Persona's own, or a hook of theirs, would see one start).
 		ours := filepath.Join(dir, "settings.json")
 		if err := os.WriteFile(ours, []byte(`{"disableAllHooks":true}`), 0o600); err != nil {
 			return nil, err
 		}
 		args = []string{"-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
-			"--settings", n.claudeSettings(ctx, name, ours, dir)}
+			"--settings", n.claudeSettings(ctx, name, ours, dir, configDirs...)}
 	}
 	if managed && (agent == "claude" && canProbeManagedClaudeDirectly() || agent == "codex" && canProbeManagedCodexDirectly()) {
 		if agent == "codex" {
@@ -324,6 +499,9 @@ func (n *Node) agentModelsCommand(ctx context.Context, name, agent, dir string, 
 		cmd := exec.CommandContext(ctx, n.bin, append([]string{"launch", name}, args...)...)
 		cmd.Dir = dir
 		cmd.Env = append(cmd.Environ(), managedModelProbeEnv+"=1")
+		if claudeConfigDir != "" {
+			cmd.Env = append(withoutEnv(cmd.Env, []string{"CLAUDE_CONFIG_DIR"}), "CLAUDE_CONFIG_DIR="+claudeConfigDir)
+		}
 		if agent == "codex" && m.BaseURL != "" && !slices.Contains(envNames(managedEnv(m)), "CODEX_HOME") {
 			codexHome := filepath.Join(dir, "codex-home")
 			if err := os.Mkdir(codexHome, 0o700); err != nil {
@@ -341,9 +519,16 @@ func (n *Node) agentModelsCommand(ctx context.Context, name, agent, dir string, 
 	switch agent {
 	case agyAgent:
 		launcher += " models"
-		if a := agyFileSignInAssignment(n.agyDataRoot()); a != "" {
+		if a := agy.FileSignInAssignment(n.agyDataRoot()); a != "" {
 			launcher = "export " + a + "; " + launcher
 		}
+		launcher = `builtin printf '\036'; builtin printf '\036' >&2; ` + launcher
+	case cursorAgent:
+		// The built-in "cursor" launcher runs cursor-agent, not the Cursor editor's "cursor" CLI on PATH.
+		if name == cursorAgent {
+			launcher = "cursor-agent"
+		}
+		launcher = `builtin printf '\036'; NO_COLOR=1 ` + launcher + ` models`
 	case traexAgent:
 		// Frame the JSON separately from output printed by the interactive shell's startup files.
 		launcher = `builtin printf '\036'; ` + launcher + ` "$@"`
@@ -353,16 +538,41 @@ func (n *Node) agentModelsCommand(ctx context.Context, name, agent, dir string, 
 		}
 	case "codex":
 		if managed {
-			// `personad launch` runs codex itself, not the shell's codex codexShell wraps: without the subcommand
-			// here the provider's codex started its TUI ("stdin is not a terminal") and listed nothing.
 			launcher += " app-server"
+		} else {
+			launcher = n.codexAppServerScript(name)
 		}
-		launcher = codexShell(launcher)
 	default:
 		launcher += ` "$@"`
 	}
+	if runtime.GOOS == "windows" {
+		launcher = n.launcherForScript(name)
+		switch agent {
+		case agyAgent:
+			launcher += " models"
+			launcher = powerShellAgyFileSignIn(n.agyDataRoot(), launcher)
+			launcher = "[Console]::Out.Write([char]30); [Console]::Error.Write([char]30); " + launcher
+		case traexAgent:
+			launcher = "[Console]::Out.Write([char]30); " + launcher
+			if len(args) == 0 {
+				args = []string{"debug", "models"}
+			}
+		case "codex":
+			launcher += " app-server"
+		}
+	}
+	if claudeConfigDir != "" {
+		// The shell's startup files may export a different profile. Pin this probe's profile on the launcher command.
+		launcher = localEnvironment("CLAUDE_CONFIG_DIR", claudeConfigDir, launcher)
+	}
 	cmd := exec.CommandContext(ctx, shell, append([]string{shellFlag(shell), launcher, "persona"}, args...)...)
+	if runtime.GOOS == "windows" {
+		cmd = shellCLICommand(ctx, shell, launcher, args)
+	}
 	cmd.Dir = dir
+	if claudeConfigDir != "" {
+		cmd.Env = append(withoutEnv(cmd.Environ(), []string{"CLAUDE_CONFIG_DIR"}), "CLAUDE_CONFIG_DIR="+claudeConfigDir)
+	}
 	return cmd, nil
 }
 
@@ -378,12 +588,15 @@ func (n *Node) listAgentModels(ctx context.Context, name, agent string) ([]proto
 		return nil, nil, err
 	}
 	killGroupOnCancel(cmd)
-	if agent == agyAgent {
+	switch agent {
+	case agyAgent:
 		models, err := discoverAgyModels(ctx, cmd, name)
 		return models, nil, err
-	}
-	if agent == traexAgent {
-		models, err := readTraexModelCommand(cmd)
+	case cursorAgent:
+		models, err := readFramedModels(ctx, cmd, name, cursorModelList)
+		return models, nil, err
+	case traexAgent:
+		models, err := readFramedModels(ctx, cmd, name, traexModelList)
 		if (err == nil && len(models) > 0) || ctx.Err() != nil {
 			return models, nil, err
 		}
@@ -393,7 +606,7 @@ func (n *Node) listAgentModels(ctx context.Context, name, agent string) ([]proto
 			return nil, nil, errors.Join(err, fallbackErr)
 		}
 		killGroupOnCancel(fallback)
-		models, fallbackErr = readTraexModelCommand(fallback)
+		models, fallbackErr = readFramedModels(ctx, fallback, name, traexModelList)
 		if fallbackErr != nil {
 			return nil, nil, errors.Join(err, fallbackErr)
 		}
@@ -433,8 +646,8 @@ func (n *Node) listAgentModels(ctx context.Context, name, agent string) ([]proto
 	select {
 	case r := <-done:
 		if r.err != nil {
-			if tail := strings.TrimSpace(redactSecrets(lastLines(stderr.String(), 4))); tail != "" {
-				return nil, nil, fmt.Errorf("%s 没有给出模型列表：%w（%s）", name, r.err, clipText(tail, 300))
+			if detail := catalogErrorDetail(stderr.String()); detail != "" {
+				return nil, nil, fmt.Errorf("%s 没有给出模型列表：%w（%s）", name, r.err, detail)
 			}
 			return nil, nil, fmt.Errorf("%s 没有给出模型列表：%w", name, r.err)
 		}
@@ -448,16 +661,55 @@ func (n *Node) listAgentModels(ctx context.Context, name, agent string) ([]proto
 	}
 }
 
-func readTraexModelCommand(cmd *exec.Cmd) ([]proto.AgentModel, error) {
-	out, err := cmd.Output()
+func catalogErrorDetail(parts ...string) string {
+	var nonEmpty []string
+	for _, p := range parts {
+		if s := strings.TrimSpace(p); s != "" {
+			nonEmpty = append(nonEmpty, s)
+		}
+	}
+	if len(nonEmpty) == 0 {
+		return ""
+	}
+	return textfmt.LauncherErrorSummary(redactSecrets(strings.Join(nonEmpty, "\n")), 200)
+}
+
+func readFramedModels(ctx context.Context, cmd *exec.Cmd, name string, parse func([]byte) ([]proto.AgentModel, error)) ([]proto.AgentModel, error) {
+	catalog, err := readFramedCatalog(ctx, cmd, name)
 	if err != nil {
-		return nil, fmt.Errorf("TRAE CLI model catalog: %w", err)
+		return nil, err
+	}
+	return parse(catalog)
+}
+
+// readFramedCatalog runs a one-shot catalog command prefixed with 0x1e (Record Separator), isolating the CLI's output
+// from ~/.zshrc banners and summarizing shell-free failure details on non-zero exit.
+func readFramedCatalog(ctx context.Context, cmd *exec.Cmd, name string) ([]byte, error) {
+	var stderr tailBuffer
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if ctx.Err() != nil {
+		return nil, fmt.Errorf("%s models: %w", name, ctx.Err())
+	}
+	if err != nil {
+		_, afterMarker, hasMarker := bytes.Cut(out, []byte{0x1e})
+		if !hasMarker {
+			afterMarker = out
+		}
+		if detail := catalogErrorDetail(stderr.String(), string(afterMarker)); detail != "" {
+			return nil, fmt.Errorf("%s models failed: %w (%s)", name, err, detail)
+		}
+		return nil, fmt.Errorf("%s models failed: %w", name, err)
 	}
 	_, catalog, ok := bytes.Cut(out, []byte{0x1e})
 	if !ok {
-		return nil, errors.New("TRAE CLI model catalog: missing catalog marker")
+		return nil, fmt.Errorf("%s model catalog: missing catalog marker", name)
 	}
-	return traexModelList(catalog)
+	return catalog, nil
+}
+
+func cursorModelList(out []byte) ([]proto.AgentModel, error) {
+	return runtimeextras.CursorModelList(out)
 }
 
 // Both catalogs use config_name for -m. The debug catalog has the visibility and effort fields.
@@ -502,140 +754,13 @@ func traexModelList(out []byte) ([]proto.AgentModel, error) {
 
 // discoverAgyModels waits for the catalog command to exit so a failed discovery cannot cache a partial list.
 func discoverAgyModels(ctx context.Context, cmd *exec.Cmd, name string) ([]proto.AgentModel, error) {
-	var stderr, stdoutTail tailBuffer
-	stdout, err := cmd.StdoutPipe()
+	models, windows, err := agy.DiscoverModels(ctx, cmd, name, true, dropShellStartupNoise, catalogErrorDetail, transcriptindex.ParseAgyModelWindow)
 	if err != nil {
 		return nil, err
-	}
-	cmd.Stderr = &stderr
-	if err := cmd.Start(); err != nil {
-		return nil, fmt.Errorf("start %s models: %w", name, err)
-	}
-	stopReading := context.AfterFunc(ctx, func() { _ = stdout.Close() })
-	defer stopReading()
-	models, windows, parseErr := agyModelListWithWindows(io.TeeReader(stdout, &stdoutTail))
-	if parseErr != nil && ctx.Err() == nil {
-		_ = cmd.Cancel()
-	}
-	waitErr := cmd.Wait()
-	if ctx.Err() != nil {
-		return nil, fmt.Errorf("%s models: %w", name, ctx.Err())
-	}
-	if err := errors.Join(parseErr, waitErr); err != nil {
-		stderrText := clipText(strings.TrimSpace(redactSecrets(lastLines(stderr.String(), 4))), 150)
-		stdoutText := clipText(strings.TrimSpace(redactSecrets(lastLines(stdoutTail.String(), 4))), 150)
-		detail := strings.TrimSpace(stderrText + "\n" + stdoutText)
-		if detail != "" {
-			return nil, fmt.Errorf("%s models failed: %w (%s)", name, err, detail)
-		}
-		return nil, fmt.Errorf("%s models failed: %w", name, err)
-	}
-	if len(models) == 0 {
-		return nil, fmt.Errorf("%s models returned no models", name)
 	}
 	recordAgyModelWindows(windows)
 	recordAgyModelCatalog(models)
 	return models, nil
-}
-
-// agyModelList reads the same tab-separated catalog as the Antigravity companion, retaining the first row per ID.
-// Effort suffixes identify variants of the same model and advertise the levels present in the catalog.
-func agyModelList(r io.Reader) ([]proto.AgentModel, error) {
-	models, _, err := agyModelListWithWindows(r)
-	return models, err
-}
-
-// agyModelListWithWindows parses `agy models` rows and also extracts any explicit context window token counts
-// declared in extra tab-separated columns without guessing when omitted.
-func agyModelListWithWindows(r io.Reader) ([]proto.AgentModel, map[string]int, error) {
-	var models []proto.AgentModel
-	seen := map[string]bool{}
-	var windows map[string]int
-	scanner := bufio.NewScanner(r)
-	for scanner.Scan() {
-		id, rest, ok := strings.Cut(strings.TrimSpace(scanner.Text()), "\t")
-		if !ok || id == "" || strings.IndexFunc(id, unicode.IsSpace) >= 0 || seen[id] {
-			continue
-		}
-		name, extra, hasExtra := strings.Cut(strings.TrimLeft(rest, "\t"), "\t")
-		if name == "" {
-			name = id
-		}
-		seen[id] = true
-		models = append(models, proto.AgentModel{ID: id, Name: name})
-		if hasExtra {
-			for col := range strings.SplitSeq(extra, "\t") {
-				if w := parseAgyModelWindow(col); w > 0 {
-					if windows == nil {
-						windows = map[string]int{}
-					}
-					windows[strings.ToLower(id)] = w
-					break
-				}
-			}
-		}
-	}
-	for i := range models {
-		model := &models[i]
-		if proto.IsOrchestratorModelID(model.ID) {
-			model.Orchestrator = inferAgyOrchestratorSpec(model.ID, seen)
-			continue
-		}
-		base := model.ID
-		for _, level := range proto.EffortLevels {
-			if prefix, ok := strings.CutSuffix(base, "-"+level); ok {
-				model.DefaultEffort, base = level, prefix
-				break
-			}
-		}
-		for _, level := range proto.EffortLevels {
-			if seen[base+"-"+level] {
-				model.Efforts = append(model.Efforts, level)
-			}
-		}
-	}
-	return models, windows, scanner.Err()
-}
-
-func inferAgyOrchestratorSpec(id string, seen map[string]bool) *proto.OrchestratorSpec {
-	trimmed := strings.TrimSpace(id)
-	if !proto.IsOrchestratorModelID(trimmed) {
-		return nil
-	}
-	seenLower := make(map[string]string, len(seen))
-	for k := range seen {
-		seenLower[strings.ToLower(k)] = k
-	}
-	variant := "carbon"
-	if rest, ok := strings.CutPrefix(strings.ToLower(trimmed), "gemini-pro-orchestrator-"); ok && rest != "" {
-		variant = rest
-	} else if rest, ok := strings.CutPrefix(strings.ToLower(trimmed), "gemini-orchestrator-"); ok && rest != "" {
-		variant = rest
-	}
-	planner := pickAgyOrchestratorVariant("gemini-4-"+variant, seenLower)
-	executor := pickAgyOrchestratorVariant("gemini-4-hydrogen", seenLower)
-	if planner == "" && executor == "" {
-		return nil
-	}
-	return &proto.OrchestratorSpec{
-		DefaultPlanner:  planner,
-		DefaultExecutor: executor,
-	}
-}
-
-func pickAgyOrchestratorVariant(prefix string, seenLower map[string]string) string {
-	if prefix == "" {
-		return ""
-	}
-	if exact, ok := seenLower[strings.ToLower(prefix+"-high")]; ok {
-		return exact
-	}
-	for _, level := range []string{"max", "xhigh", "high", "medium", "low"} {
-		if exact, ok := seenLower[strings.ToLower(prefix+"-"+level)]; ok {
-			return exact
-		}
-	}
-	return seenLower[strings.ToLower(prefix)]
 }
 
 // claudeModelList asks a headless claude (stream-json both ways) for the models of its /model menu.
@@ -831,6 +956,9 @@ func jsonLines(r io.Reader, fn func([]byte) (bool, error)) error {
 	sc.Buffer(make([]byte, 64*1024), 16<<20) // a gateway's whole catalogue arrives on one line
 	for sc.Scan() {
 		line := bytes.TrimSpace(sc.Bytes())
+		if len(line) > 0 && line[0] != '{' && bytes.IndexByte(line, '{') > 0 {
+			line = []byte(strings.TrimSpace(textfmt.StripTerminalEscapes(string(line))))
+		}
 		if len(line) == 0 || line[0] != '{' {
 			continue
 		}
@@ -844,24 +972,4 @@ func jsonLines(r io.Reader, fn func([]byte) (bool, error)) error {
 	return io.ErrUnexpectedEOF
 }
 
-// tailBuffer keeps the last 8 KB written to it (a process's stderr, for the error message).
-type tailBuffer struct {
-	mu  sync.Mutex
-	buf []byte
-}
-
-func (t *tailBuffer) Write(p []byte) (int, error) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	t.buf = append(t.buf, p...)
-	if len(t.buf) > 8<<10 {
-		t.buf = t.buf[len(t.buf)-8<<10:]
-	}
-	return len(p), nil
-}
-
-func (t *tailBuffer) String() string {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	return string(t.buf)
-}
+type tailBuffer = osproc.TailBuffer

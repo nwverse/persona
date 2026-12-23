@@ -1,3 +1,5 @@
+//go:build !node_shard || node_host
+
 package node
 
 import (
@@ -56,7 +58,7 @@ func TestOrcaUpdateInventoryCompletes(t *testing.T) {
 			o.SetTerminals(orcaTerm("term_1", "tab1", "leaf1", "")) // a shell
 			o.SetWorktrees(orcarttest.Worktree("repo::"+orcaCwd, orcaCwd, "refs/heads/feature-x"))
 			if name == "not-running" {
-				h.c = &orcart.Client{MetaPath: t.TempDir() + "/missing.json"}
+				h.c.MetaPath = t.TempDir() + "/missing.json"
 			}
 			out, err := n.collectUpdateInventory(context.Background(), target, emptyUpdateCensus)
 			if err != nil || !out.Complete {
@@ -73,40 +75,6 @@ func TestOrcaUpdateInventoryCompletes(t *testing.T) {
 				t.Fatalf("params Orca would refuse: %v", inv)
 			}
 		})
-	}
-}
-
-// The read asks Orca and the process table again each time: the listing's cached look, its kept worktree.ps snapshot
-// and its last process scan are not evidence.
-func TestOrcaUpdateReadIsFresh(t *testing.T) {
-	_, _, o, procs, h := orcaUpdateFixture(t)
-	o.SetTerminals(orcaTerm("term_1", "tab1", "leaf1", ""))
-	o.SetWorktrees(orcarttest.Worktree("repo::"+orcaCwd, orcaCwd, "refs/heads/feature-x"))
-	if _, err := h.Snapshot(context.Background()); err != nil {
-		t.Fatal(err)
-	}
-	o.Reset()
-	scans := procs.scans
-	for range 2 {
-		if _, err := h.SnapshotForUpdate(context.Background()); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if o.Count("terminal.list") != 2 || o.Count("worktree.ps") != 2 || procs.scans != scans+2 {
-		t.Fatalf("cached reads: terminal.list %d, worktree.ps %d, scans %d", o.Count("terminal.list"), o.Count("worktree.ps"), procs.scans-scans)
-	}
-	for _, p := range o.Params("worktree.ps") {
-		if p["afterSnapshotId"] != nil {
-			t.Fatalf("worktree.ps inside the listing's snapshot series: %v", p)
-		}
-	}
-	for _, p := range o.Params("terminal.list") {
-		if p["includeVisualLayouts"] != true {
-			t.Fatalf("terminal.list without its layouts: %v", p)
-		}
-	}
-	if tr := o.Trace("terminal.agentStatus"); len(tr) != 0 {
-		t.Fatalf("display status asked: %v", tr)
 	}
 }
 
@@ -203,7 +171,7 @@ func TestOrcaUpdateInventoryRefusesWhatItCannotCover(t *testing.T) {
 				procs.err = errors.New("process table unavailable")
 			case "foreign-orca-runtime":
 				n.runtimeHost = &RuntimeHost{}
-				n.runtimeHost.orca.instance = "bridge-instance"
+				n.runtimeHost.orca().instance = "bridge-instance"
 				n.runtimes.conns[1] = &runtimeConn{ready: true, hello: runtimeHello{Runtime: orcaRuntimeID, Instance: "another-instance"}}
 			case "orca-known-without-orca-host":
 				n.hosts = host.NewRegistry(&inventoryHost{bareHost: bareHost{kind: host.Herdr}})
@@ -225,7 +193,7 @@ func TestOrcaUpdateInventoryCoversTheOrcaBridge(t *testing.T) {
 	n, target, o, _, _ := orcaUpdateFixture(t)
 	o.SetWorktrees(orcarttest.Worktree("repo::"+orcaCwd, orcaCwd, "refs/heads/feature-x"))
 	n.runtimeHost = &RuntimeHost{}
-	n.runtimeHost.orca.instance = "bridge-instance"
+	n.runtimeHost.orca().instance = "bridge-instance"
 	n.runtimes.conns[1] = &runtimeConn{ready: true, hello: runtimeHello{Runtime: orcaRuntimeID, Instance: "bridge-instance"}}
 	n.runtimes.known["chat-session"] = knownSession{runtime: orcaRuntimeID}
 	out, err := n.collectUpdateInventory(context.Background(), target, emptyUpdateCensus)

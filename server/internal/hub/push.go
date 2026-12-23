@@ -14,10 +14,14 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/apns"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/hub/push"
+	pushapp "github.com/nwverse/persona/server/internal/hub/push/app"
+	"github.com/nwverse/persona/server/internal/hub/pushburst"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -41,7 +45,7 @@ type Pusher struct {
 	quiesce *writeQuiescer
 	logf    func(string, ...any)
 	traffic func(trafficKey, int64, time.Duration)
-	// direct: the hub's own APNs key. Set, every push goes straight to APNs as before; nil, through the relay.
+	// direct is the hub's APNs key for its configured topic.
 	direct *apns.Client
 	// relay posts to the devices' relays over connections kept between pushes (apns.NewTransport, #4800).
 	relay *http.Client
@@ -82,6 +86,7 @@ type Pusher struct {
 	// onZeroAccepted runs asynchronously when an alert push targeted at least one APNs/relay device, finished with
 	// zero devices accepting, and no live WebSocket or Web Push delivery took it.
 	onZeroAccepted func(manager string, ev assistantwire.PushDeliveryFailed)
+	drQuarantined  func() bool
 
 	// sends counts the APNs and relay posts still on their way (sendBuiltWith, sendLiveActivity): each runs in its own
 	// goroutine and logs when it ends, so whoever closes what they post to (a test's fake APNs) waits for them first.
@@ -106,28 +111,25 @@ type Pusher struct {
 	todoPushes todoPushBook
 	// notifyCooldowns: atomic keyless notify_user reservations and delivered ten-minute cooldowns
 	// (push_todo_dedup.go), bounded independently of the twelve-hour structured-key rule.
-	notifyCooldowns notifyCooldownBook
-	saveMu          sync.Mutex // one device row write at a time, always the latest state (register, setPrefsBy, renewal, forget, maintenance)
+	notifyCooldowns pushburst.CooldownBook
+	// burst bounds bursts of distinct ordinary alert pushes and repeated pushes for one pending card.
+	burst  pushburst.Limiter
+	saveMu sync.Mutex // one device row write at a time, always the latest state (register, setPrefsBy, renewal, forget, maintenance)
 	// storeTimeout bounds each device row write, which never runs under mu; tests shorten it.
 	storeTimeout time.Duration
 	// prefsEdit holds one change of a device's settings from its read to its write (editPrefs); taken before saveMu
 	// and mu, never by a push.
 	prefsEdit sync.Mutex
 
-	// gradingMu guards the low-distraction mode state (push_grading.go): the cached switch, per-manager push times for
-	// repeat suppression, the held-push list and the delivered-push counts. gradingSwitchMu serializes owner switch
-	// writes across the database and in-memory cache so concurrent toggles never invert cached state.
-	gradingSwitchMu   sync.Mutex
-	gradingMu         sync.Mutex
-	gradingCached     *bool
-	gradingExplicit   bool
-	gradingCachedAt   time.Time
-	gradingRefreshing bool
-	gradingVersion    uint64 // bumped by setPushGrading, so a refresh that read before it does not undo it
-	gradingLastAlert  map[string]map[string]time.Time
-	intercepts        []heldPushRecord
-	sent              []pushSent
-	heldDirty         bool // the held-push list changed since the last save
+	// gradingMu guards the low-distraction mode state that remains in the root:
+	// per-manager push times for repeat suppression, the held-push list and the
+	// delivered-push counts. The owner switch cache, refresh generation and
+	// serialized switch writes belong to gradingSwitch (hub/push/app).
+	gradingMu        sync.Mutex
+	gradingLastAlert map[string]map[string]time.Time
+	intercepts       []heldPushRecord
+	sent             []pushSent
+	heldDirty        bool // the held-push list changed since the last save
 	// sentPending are the delivered pushes not yet appended to the store's record (pushSentStore); sentOutcomePending
 	// are aggregated transport delivery outcomes queued to update existing hub_push_sent rows; sentPrunedAt is when
 	// its last sweep ran.
@@ -142,8 +144,11 @@ type Pusher struct {
 	sentMirrorMu   sync.Mutex
 	gradingWriting bool // the one saver goroutine is running
 
-	// Cached versioned push grading configuration snapshot (hub.push_grading and
-	// hub.push_grading_layer), resolved independently per manager.
+	// gradingSwitch owns the user's hub.ln_mode state group: cached value, TTL
+	// refresh, stale-read generation and serialized writes. gradingEffective is
+	// the versioned base/layer snapshot cache that a successful switch write
+	// invalidates through the same app Cache pointer.
+	gradingSwitch    *pushapp.Switch
 	gradingEffective *pushGradingEffectiveCache
 
 	maintenanceWake     chan struct{}
@@ -198,8 +203,7 @@ func newPusher(dir string, store Store, logf func(string, ...any)) *Pusher {
 		retryWaits: slices.Clone(defaultRetryWaits), p0RetryBudget: defaultP0RetryBudget, sleep: time.Sleep, now: time.Now, storeTimeout: deviceStoreTimeout,
 		// Web Push in memory here; the hub gives it the store when it starts (hub.go): a test's store may have no settings.
 		web: newWebPusher(nil, logf)}
-	p.gradingEffective = newPushGradingEffectiveCache(gradingConfigTTL)
-	p.gradingEffective.now = func() time.Time { return p.now() }
+	p.gradingRuntimes() // wire the switch owner and effective-config cache before startup reads
 	if store != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), deviceStoreTimeout)
 		if _, err := store.ReconcilePushDevices(ctx, p.now().UTC(), pushDeviceMaxIdle); err != nil {
@@ -332,7 +336,7 @@ func (p *Pusher) registerContext(ctx context.Context, d Device) error {
 	defer p.changed() // after mu is let go
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if d.APNSToken != cur.APNSToken || d.RelayURL != cur.RelayURL {
+	if !samePushTarget(d, cur) {
 		delete(p.failed, d.DeviceID)
 	}
 	for id, old := range p.devices {
@@ -374,14 +378,25 @@ func (p *Pusher) writeDeviceIn(parent context.Context, d Device) error {
 	return nil
 }
 
-// relayed: this device can be pushed through its relay (the hub has no key of its own).
+// directFor selects direct APNs delivery independently of per-push-type token checks.
+func (p *Pusher) directFor(d Device) bool {
+	if p.direct == nil {
+		return false
+	}
+	if p.direct.Cfg.Topic == "" {
+		return true
+	}
+	return d.Topic == p.direct.Cfg.Topic || d.Topic == "" && d.RelayURL == ""
+}
+
+// relayed reports whether this device can be pushed through its registered relay.
 func (p *Pusher) relayed(d Device) bool {
-	return !p.privateOnly && p.direct == nil && d.RelayURL != "" && d.RelayGrant != "" && d.PushKey != ""
+	return !p.privateOnly && !p.directFor(d) && d.RelayURL != "" && d.RelayGrant != "" && d.PushKey != ""
 }
 
 // reachable: a push to this device can go anywhere.
 func (p *Pusher) reachable(d Device) bool {
-	if p.direct != nil {
+	if p.directFor(d) {
 		return d.APNSToken != ""
 	}
 	return p.relayed(d)
@@ -403,9 +418,13 @@ func (p *Pusher) routed(id string) bool {
 	return false
 }
 
+func samePushTarget(a, b Device) bool {
+	return a.APNSToken == b.APNSToken && a.RelayURL == b.RelayURL && a.PushKey == b.PushKey && a.Topic == b.Topic && a.APNSEnv == b.APNSEnv
+}
+
 func (p *Pusher) currentPushTarget(d Device) bool {
 	cur, ok := p.device(d.DeviceID)
-	return ok && cur.APNSToken == d.APNSToken && cur.RelayURL == d.RelayURL && cur.PushKey == d.PushKey && cur.Topic == d.Topic && cur.APNSEnv == d.APNSEnv
+	return ok && samePushTarget(cur, d)
 }
 
 func (p *Pusher) device(id string) (Device, bool) {
@@ -723,4 +742,200 @@ func (p *Pusher) ready() bool {
 		}
 	}
 	return false
+}
+
+// How this hub's pushes reach a device, and why one does not go (docs/operations/push-relay.md, #5998).
+const (
+	pushDirect      = "direct" // the hub's own APNs key (apns.json)
+	pushRelay       = "relay"  // the relay the phone registered with
+	pushNone        = "none"
+	pushNoToken     = "no_token"     // the device has no APNs token: notifications not allowed, or APNs refused it
+	pushRelayFailed = "relay_failed" // the phone's relay registration failed (Detail: its words)
+	pushNoRelay     = "no_relay"     // no apns.json, and the phone names no relay (a build without one, or an older app)
+	pushFailed      = "push_failed"  // the way is there, but the last push did not go (Detail: APNs' or the relay's words)
+	pushNoKey       = "no_push_key"  // office network mode: the phone registered no push key, so nothing it can open is sent
+	relayErrorMax   = 300            // bounds what a phone may say about its relay registration
+)
+
+// pushRoute and pushDevice are the device push-way wire shapes owned by hub/push.
+type (
+	pushRoute  = push.Route
+	pushDevice = push.Device
+)
+
+// pushFailure is the last push to a device that did not go. Kept in memory: the next push says again.
+type pushFailure struct {
+	text string
+	at   time.Time
+}
+
+// routeOf is d's way now.
+func (p *Pusher) routeOf(d Device) pushRoute {
+	var r pushRoute
+	switch {
+	case d.APNSToken == "":
+		return pushRoute{Route: pushNone, Reason: pushNoToken}
+	case p.directFor(d):
+		r.Route = pushDirect
+	case p.relayed(d):
+		r.Route = pushRelay
+	case d.RelayError != "":
+		detail := d.RelayError
+		if d.RelayURL != "" {
+			detail += " (relay " + d.RelayURL + ")"
+		}
+		return pushRoute{Route: pushNone, Reason: pushRelayFailed, Detail: detail}
+	case d.RelayURL != "" && d.RelayGrant != "":
+		return pushRoute{Route: pushNone, Reason: pushRelayFailed, Detail: "no push key"}
+	default:
+		return pushRoute{Route: pushNone, Reason: pushNoRelay}
+	}
+	p.mu.Lock()
+	f, failed := p.failed[d.DeviceID]
+	p.mu.Unlock()
+	if failed {
+		at := f.at
+		r.Reason, r.Detail, r.FailedAt = pushFailed, f.text, &at
+	}
+	return r
+}
+
+// routeOfID is the way of the device with this id; ok false when the hub has no such device.
+func (p *Pusher) routeOfID(id string) (pushRoute, bool) {
+	d, ok := p.device(id)
+	if !ok {
+		return pushRoute{}, false
+	}
+	return p.routeOf(d), true
+}
+
+// pushed notes how a push to d's own token went, ignoring stale outcomes after target change or removal.
+func (p *Pusher) pushed(d Device, err error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if err != nil {
+		cur, ok := p.devices[d.DeviceID]
+		if !ok || !samePushTarget(cur, d) {
+			return
+		}
+		p.failed[d.DeviceID] = pushFailure{text: clipRelayError(err.Error()), at: p.now().UTC()}
+		return
+	}
+	if p.acceptedLocked(d) {
+		delete(p.failed, d.DeviceID)
+	}
+}
+
+// pushedAs is pushed for pushType; Live Activity pushes use their own token and neither set nor clear push_failed.
+func (p *Pusher) pushedAs(d Device, pushType string, err error) {
+	if pushType != "liveactivity" {
+		p.pushed(d, err)
+		return
+	}
+	if err == nil {
+		p.mu.Lock()
+		p.acceptedLocked(d)
+		p.mu.Unlock()
+	}
+}
+
+// acceptedLocked records LastPushAt when APNs or the relay accepted a push for d's current target. p.mu is held.
+func (p *Pusher) acceptedLocked(d Device) bool {
+	cur, ok := p.devices[d.DeviceID]
+	if !ok || !samePushTarget(cur, d) {
+		return false
+	}
+	cur.LastPushAt = p.now().UTC()
+	p.devices[d.DeviceID] = cur
+	if p.acceptedDirty == nil {
+		p.acceptedDirty = map[string]bool{}
+	}
+	p.acceptedDirty[d.DeviceID] = true
+	return true
+}
+
+// settingsOnly marks a preferences-only row that never registered for APNs (#1911).
+func settingsOnly(d Device) bool { return d.APNSToken == "" && d.Kind == "" }
+
+// routesByCredential returns the latest registered device route per credential, skipping settings-only rows.
+func (p *Pusher) routesByCredential() map[string]pushRoute {
+	out := map[string]pushRoute{}
+	if p == nil {
+		return out
+	}
+	for _, d := range p.list() {
+		if d.Credential != "" && !settingsOnly(d) {
+			if _, seen := out[d.Credential]; !seen {
+				out[d.Credential] = p.routeOf(d)
+			}
+		}
+	}
+	return out
+}
+
+// list is every device, newest registration first.
+func (p *Pusher) list() []Device {
+	p.mu.Lock()
+	out := make([]Device, 0, len(p.devices))
+	for _, d := range p.devices {
+		out = append(out, d)
+	}
+	p.mu.Unlock()
+	sort.Slice(out, func(i, j int) bool { return out[i].UpdatedAt.After(out[j].UpdatedAt) })
+	return out
+}
+
+// pushDeviceDeps binds GET /api/v1/devices/push to the root's device list.
+func (h *Hub) pushDeviceDeps() push.DeviceDeps {
+	return push.DeviceDeps{
+		Direct: func() bool { return h.push != nil && h.push.direct != nil },
+		Devices: func() []push.Device {
+			devices := []push.Device{}
+			if h.push == nil {
+				return devices
+			}
+			for _, d := range h.push.list() {
+				if !settingsOnly(d) {
+					devices = append(devices, push.Device{DeviceID: d.DeviceID, Name: d.Name, Kind: d.Kind, UpdatedAt: d.UpdatedAt, Push: h.push.routeOf(d)})
+				}
+			}
+			return devices
+		},
+		Web: h.webPushList,
+	}
+}
+
+// pushReady reports whether any registered device or current Web Push browser has a usable push route.
+func (h *Hub) pushReady() bool {
+	if h.push == nil {
+		return false
+	}
+	for _, d := range h.push.list() {
+		if r := h.push.routeOf(d).Route; (r == pushRelay || r == pushDirect && (!h.push.privateOnly || d.PushKey != "")) &&
+			!h.push.isRevoked(d.Credential) && !h.push.isRevoked(d.CredentialID) {
+			return true
+		}
+	}
+	w := h.push.webPusher()
+	if key := w.currentKey(); key != "" {
+		for _, s := range w.list() {
+			if s.Key == key && !w.isRevoked(s.Credential) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// clipRelayError keeps what a phone or a failed push says to one line of relayErrorMax bytes.
+func clipRelayError(s string) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if len(s) <= relayErrorMax {
+		return s
+	}
+	cut := relayErrorMax
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "…"
 }

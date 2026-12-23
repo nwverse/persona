@@ -1,129 +1,18 @@
+//go:build !node_shard || node_larkgate
+
 package node
 
 import (
 	"context"
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/buswire"
+	larkgate "github.com/nwverse/persona/server/internal/node/larkgate"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-func newBypassScriptPolicyTestNode(t *testing.T, policy proto.CommandGatePolicy, mode string, authProxy bool, extraRules ...proto.LarkRule) (*Node, *fakeHub, string, string) {
-	t.Helper()
-	home := t.TempDir()
-	work := filepath.Join(home, "work")
-	if err := os.MkdirAll(work, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	olGate := exampleGate("http://127.0.0.1:18000", extraRules...)
-	olGate.Command = "ol"
-	olGate.Script = "example/scripts/ol.sh"
-	if authProxy {
-		olGate.Auth = &proto.GateAuth{Header: "Authorization", Value: "Bearer ${EXAMPLE_TOKEN}"}
-	}
-	cfg := proto.AssistantLark{
-		CLI:    &proto.LarkCLI{Bin: "/nonexistent/lark-cli"},
-		Gates:  []proto.CommandGate{olGate},
-		Policy: policy,
-	}
-	n, fh := readCardBypassNode(t, cfg)
-	n.home = home
-	n.dir = filepath.Join(home, ".persona")
-	n.persistModes(testThread, mode, "")
-	n.larkRisks = map[string]string{
-		"\x00im +chat-messages-list": "read",
-		"\x00auth status":            "read",
-		"\x00im +messages-send":      "write",
-		"\x00im +messages-reply":     "write",
-	}
-	return n, fh, home, work
-}
-
-func TestCommandGatePolicyBypassScriptWireOmitZero(t *testing.T) {
-	raw, err := json.Marshal(proto.AssistantLark{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(raw) != "{}" {
-		t.Fatalf("zero AssistantLark marshaled as %s, want {}", raw)
-	}
-
-	withPolicy := proto.AssistantLark{
-		Policy: proto.CommandGatePolicy{RelaxNonGatedBypassScripts: true},
-	}
-	raw, err = json.Marshal(withPolicy)
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := `{"policy":{"relax_non_gated_bypass_scripts":true}}`
-	if string(raw) != want {
-		t.Fatalf("AssistantLark with switch 2 marshaled as %s, want %s", raw, want)
-	}
-
-	var decoded proto.AssistantLark
-	if err := json.Unmarshal(raw, &decoded); err != nil {
-		t.Fatal(err)
-	}
-	if decoded.Policy != withPolicy.Policy {
-		t.Fatalf("round-trip policy = %+v, want %+v", decoded.Policy, withPolicy.Policy)
-	}
-}
-
-func TestGateMentionedAnywhereAndStrippedHeredocs(t *testing.T) {
-	gates := []proto.CommandGate{
-		{Command: "ol", Script: "example/scripts/ol.sh"},
-		{Command: "ex", Script: "example/scripts/ex.sh"},
-	}
-
-	// Non-matches: substrings inside ordinary words must not false-positive.
-	for _, benign := range []string{
-		`ADMIN=~/bin/example-admin; $ADMIN POST /api/items /tmp/item.json | jq .`,
-		`for folder in tool control protocol; do CMD=./check.sh; $CMD "$folder"; done`,
-		`exit 0; export FOO=bold`,
-	} {
-		if gateMentionedAnywhere(gates, benign) {
-			t.Fatalf("gateMentionedAnywhere(%q) = true, want false", benign)
-		}
-		if textMentionsGateOrCLI(gates, benign) {
-			t.Fatalf("textMentionsGateOrCLI(%q) = true, want false", benign)
-		}
-	}
-
-	// Matches: command names, script paths, basenames, quote-obfuscated words.
-	for _, mentioned := range []string{
-		`G=ol; $G POST /items '{}'`,
-		`env -S "ol POST /items '{}'"`,
-		`python3 -c 'import subprocess; subprocess.run(["ex", "POST", "/items"])'`,
-		`bash /tmp/example/scripts/ol.sh GET /me`,
-		`./ex.sh POST /items`,
-		`L=lark"-"cli; $L im +messages-send`,
-		`G=e"x"; $G POST /items`,
-	} {
-		if !textMentionsGateOrCLI(gates, mentioned) {
-			t.Fatalf("textMentionsGateOrCLI(%q) = false, want true", mentioned)
-		}
-	}
-
-	// Stripped heredoc detection: benign heredoc is false; CLI/gate inside heredoc is true.
-	benignHdoc := "cat <<'PY' > /tmp/p.py\nprint('hello tool world')\nPY\npython3 /tmp/p.py"
-	if strippedHeredocsMentionGateOrCLI(benignHdoc, gates) {
-		t.Fatalf("strippedHeredocsMentionGateOrCLI(benign) = true, want false")
-	}
-	for _, badHdoc := range []string{
-		"cat <<'EOF' > /tmp/s.sh\nlark-cli im +messages-send --text hi\nEOF\nbash /tmp/s.sh",
-		"cat <<'EOF' > /tmp/s.sh\nlark\"-\"cli im +messages-send --text hi\nEOF\nbash /tmp/s.sh",
-		"cat <<'EOF' > /tmp/s.sh\nol POST /conversations/1/messages '{}'\nEOF\nbash /tmp/s.sh",
-		"bash <<< 'lark-cli im +messages-send --text hi'",
-	} {
-		if !strippedHeredocsMentionGateOrCLI(badHdoc, gates) {
-			t.Fatalf("strippedHeredocsMentionGateOrCLI(%q) = false, want true", badHdoc)
-		}
-	}
-}
 
 func TestLarkBypassScriptPolicyMatrix(t *testing.T) {
 	needsLarkGate(t)
@@ -157,7 +46,8 @@ func TestLarkBypassScriptPolicyMatrix(t *testing.T) {
 		},
 	}
 
-	t.Run("default_disabled_keeps_strict_cards_for_positive_cases", func(t *testing.T) {
+	// Full access lets these through without the policy too (#25228).
+	t.Run("default_disabled_full_access_allows_positive_cases", func(t *testing.T) {
 		for _, tc := range positiveCases {
 			t.Run(tc.name, func(t *testing.T) {
 				n, fh, _, work := newBypassScriptPolicyTestNode(t, proto.CommandGatePolicy{RelaxNonGatedBypassScripts: false}, proto.ModeBypass, false)
@@ -166,8 +56,8 @@ func TestLarkBypassScriptPolicyMatrix(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if len(fh.interactions()) != 1 || res.decision == "" {
-					t.Fatalf("disabled %s: decision=%q cards=%d, want 1 approval card", tc.name, res.decision, len(fh.interactions()))
+				if len(fh.interactions()) != 0 || res.decision != "allow" {
+					t.Fatalf("disabled %s: decision=%q cards=%d, want allow without card", tc.name, res.decision, len(fh.interactions()))
 				}
 			})
 		}
@@ -254,20 +144,20 @@ func TestLarkBypassScriptPolicyMatrix(t *testing.T) {
 		}
 
 		// Case 14 (Hard Redline 3): origin:inbox strictly blocked (hard DENY via inboxLarkOutbound,
-		// and defense-in-depth false inside canRelaxNonGatedBypassScript) even in ModeBypass.
+		// and defense-in-depth false inside CanRelaxNonGatedBypassScript) even in ModeBypass.
 		for _, mode := range []string{proto.ModeDefault, proto.ModeBypass} {
 			nInbox, fhInbox, _, workInbox := newBypassScriptPolicyTestNode(t, proto.CommandGatePolicy{RelaxNonGatedBypassScripts: true}, mode, false)
-			nInbox.procs[testThread].origin = originInbox
+			nInbox.processes.Session(testThread).origin = originInbox
 			res, err = nInbox.larkCheckOutcome(context.Background(), testThread, workInbox, `ADMIN="${X:-~/bin/a}"; $ADMIN get`,
 				proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
 			if err != nil || res.decision != "deny" || len(fhInbox.interactions()) != 0 {
 				t.Fatalf("origin:inbox mode=%s: decision=%q cards=%d err=%v, want hard DENY", mode, res.decision, len(fhInbox.interactions()), err)
 			}
 		}
-		if canRelaxNonGatedBypassScript(
+		if larkgate.CanRelaxNonGatedBypassScript(
 			proto.CommandGatePolicy{RelaxNonGatedBypassScripts: true},
 			proto.AssistantLark{},
-			larkVerdict{other: true, unknown: true, dynamic: true},
+			larkVerdict{Other: true, Unknown: true, Dynamic: true},
 			`$ADMIN get`, `$ADMIN get`, true, originInbox, false, false,
 		) {
 			t.Fatal("canRelaxNonGatedBypassScript returned true for origin:inbox, want false")
@@ -286,9 +176,9 @@ func TestLarkBypassScriptPolicyMatrix(t *testing.T) {
 		}
 	})
 
-	// Negative / adversarial cases (design.md §3.3 cases 5-13 + extra hard-redline checks):
-	// Every case must remain blocked (card or hard DENY) even when switch 2 is ON in local bypassPermissions.
-	t.Run("redlines_never_relaxed_when_enabled", func(t *testing.T) {
+	// Negative / adversarial cases (design.md §3.3 cases 5-13 + extra hard-redline checks): hard DENY cases stay
+	// denied in local bypassPermissions; the rest, which asked before, now go through in Full access (#25228).
+	t.Run("redlines_deny_and_full_access_allows_the_rest", func(t *testing.T) {
 		extraRules := []proto.LarkRule{
 			{Method: "POST", Path: "/custom/confirm", Action: "confirm"},
 			{Method: "GET", Path: "/denied", Action: "deny"},
@@ -298,12 +188,14 @@ func TestLarkBypassScriptPolicyMatrix(t *testing.T) {
 			cmd       string
 			authProxy bool
 			wantDeny  bool
+			wantCard  bool // owner outbound message statically bound: reconciled hard boundary still cards in Full access
 			cliRules  []proto.LarkRule
 		}{
 			// Case 5: Redline 1 - variable pointing to lark-cli
 			{
-				name: "5_var_points_to_lark_cli",
-				cmd:  `L=lark-cli; $L im +messages-send --chat-id oc_1 --text hi`,
+				name:     "5_var_points_to_lark_cli",
+				cmd:      `L=lark-cli; $L im +messages-send --chat-id oc_1 --text hi`,
+				wantCard: true,
 			},
 			{
 				name: "5b_loop_var_points_to_lark_cli",
@@ -347,8 +239,9 @@ func TestLarkBypassScriptPolicyMatrix(t *testing.T) {
 				wantDeny:  true,
 			},
 			{
-				name: "8b_ol_non_proxy_outbound_write_mixed_asks",
-				cmd:  `ADMIN="${X:-~/bin/a}"; $ADMIN ok; ol POST /conversations/1/messages '{"text":"hi"}'`,
+				name:     "8b_ol_non_proxy_outbound_write_mixed_asks",
+				cmd:      `ADMIN="${X:-~/bin/a}"; $ADMIN ok; ol POST /conversations/1/messages '{"text":"hi"}'`,
+				wantCard: true,
 			},
 			{
 				name: "8c_ol_non_proxy_ordinary_write_mixed_asks",
@@ -445,7 +338,7 @@ func TestLarkBypassScriptPolicyMatrix(t *testing.T) {
 			t.Run(tc.name, func(t *testing.T) {
 				n, fh, _, work := newBypassScriptPolicyTestNode(t, proto.CommandGatePolicy{RelaxNonGatedBypassScripts: true}, proto.ModeBypass, tc.authProxy, extraRules...)
 				if len(tc.cliRules) > 0 {
-					n.larkCfg.Rules = tc.cliRules
+					n.editPolicy(func(c *proto.AssistantLark) { c.Rules = tc.cliRules })
 				}
 				res, err := n.larkCheckOutcome(context.Background(), testThread, work, tc.cmd,
 					proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
@@ -458,8 +351,14 @@ func TestLarkBypassScriptPolicyMatrix(t *testing.T) {
 					}
 					return
 				}
-				if len(fh.interactions()) != 1 || res.decision == "" {
-					t.Fatalf("%s: decision=%q reason=%q cards=%d, want 1 approval card", tc.name, res.decision, res.reason, len(fh.interactions()))
+				if tc.wantCard {
+					if len(fh.interactions()) != 1 || res.decision == "allow" {
+						t.Fatalf("%s: decision=%q reason=%q cards=%d, want one confirmed hard-boundary card", tc.name, res.decision, res.reason, len(fh.interactions()))
+					}
+					return
+				}
+				if len(fh.interactions()) != 0 || res.decision != "allow" {
+					t.Fatalf("%s: decision=%q reason=%q cards=%d, want allow without card", tc.name, res.decision, res.reason, len(fh.interactions()))
 				}
 			})
 		}

@@ -14,6 +14,10 @@ on:
         description: 'Optional diff base for lanes=auto; defaults to origin/main'
         type: string
         default: ''
+      server_tests:
+        description: 'Also run the server test shards; off, the server lane runs its compile checks and the core-only install only'
+        type: boolean
+        default: false
 permissions:
   actions: read
   contents: read
@@ -66,7 +70,9 @@ jobs:
     name: Manual repository guards
     needs: changes
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # The repository privacy scan alone may run up to 900s on the grown tree
+    # (issue #39447), plus the remaining fast ratchets.
+    timeout-minutes: 25
     steps:
       # The commit privacy range, the migration freeze and the ratchets read the base, but only a few of its files: Git
       # fetches each missing one on demand, without the token checkout has dropped by then (the repository is public).
@@ -83,6 +89,8 @@ jobs:
     needs: changes
     if: needs.changes.outputs.server == 'true'
     uses: ./.github/workflows/server-test.yml
+    with:
+      tests: ${{ inputs.server_tests }}
   web:
     needs: changes
     if: needs.changes.outputs.web == 'true'

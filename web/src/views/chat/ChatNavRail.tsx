@@ -1,6 +1,7 @@
 import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { indexedNavTicks, navRailTicks } from "../../lib/nav-rail";
+import { filterInternalReviewInputs, indexedNavTicks, navRailTicks, overlayPinnedTicks } from "../../lib/nav-rail";
 import { overlayLocalHighlights } from "../../lib/nav-rail-highlights";
+import { useMessagePins } from "../../lib/message-pins";
 import { useNavRailSide } from "../../lib/nav-rail-side";
 import type { QuestionMark } from "../../lib/question-states";
 import { useStarredHubWritable, useStarredRowsSnapshot } from "../../lib/starred-rows";
@@ -32,7 +33,7 @@ export const ChatNavRail = memo(function ChatNavRail({ mid, sid, lines, items, r
   scroller, onJump, questionsOn, loading, busy, retainedBusy, highlightsOn = false, drawerOpen = false, onCloseDrawer }: {
   mid: string; sid: string; lines: ChatLine[]; items: Item[]; retained?: Item[];
   history?: string; replaceEpoch?: number; includeBeforeClear?: boolean; stretchStart?: number; reload: () => void;
-  scroller: HTMLDivElement | null; onJump: (id: string, indexed?: IndexedJump) => Promise<boolean | void>;
+  scroller: HTMLDivElement | null; onJump: (id: string, indexed?: IndexedJump, pinItemId?: string) => Promise<boolean | void>;
   questionsOn: boolean; loading: boolean; busy?: string; retainedBusy?: boolean;
   highlightsOn?: boolean; drawerOpen?: boolean; onCloseDrawer?: () => void;
 }) {
@@ -49,13 +50,20 @@ export const ChatNavRail = memo(function ChatNavRail({ mid, sid, lines, items, r
     lastStableIndex.current = { key: railStableKey, index: activeIndex };
   }
   const effectiveIndex = activeIndex ?? (!loading && hasItems && !invalidated && lastStableIndex.current?.key === railStableKey ? lastStableIndex.current.index : null);
-  const inputIndex = useMemo(() => {
-    if (!effectiveIndex || stretchStart === undefined) return effectiveIndex;
-    // In A → B → A, previous stretches have their own rows and remain outside the live stretch's navigation.
-    const inputs = effectiveIndex.inputs.filter((input) => input.seq >= stretchStart);
-    return { ...effectiveIndex, total: inputs.length, inputs };
-  }, [effectiveIndex, stretchStart]);
   const live = useMemo(() => retained ? { items: retained, lines: chatLines(retained) } : undefined, [retained]);
+  // The single filtered index shared by ticks, preview indexing and the rail total/visibility. Stretch filtering and
+  // internal-review removal happen here so the base `inputIndex?.total` visibility expression already sees the
+  // filtered count (keeping that JSX condition text unchanged for the Core UI governance ratchet).
+  const inputIndex = useMemo(() => {
+    if (!effectiveIndex) return effectiveIndex;
+    let stretched = effectiveIndex;
+    if (stretchStart !== undefined) {
+      // In A → B → A, previous stretches have their own rows and remain outside the live stretch's navigation.
+      const inputs = effectiveIndex.inputs.filter((input) => input.seq >= stretchStart);
+      stretched = { ...effectiveIndex, inputs, total: inputs.length };
+    }
+    return filterInternalReviewInputs(stretched, lines, live);
+  }, [effectiveIndex, stretchStart, lines, live]);
   const markLines = useMemo(() => {
     if (!live) return lines;
     const seen = new Set(lines.map((line) => line.id));
@@ -87,21 +95,34 @@ export const ChatNavRail = memo(function ChatNavRail({ mid, sid, lines, items, r
   }, [highlightsOn, sessionKey, sessionPendingCount, refresh]);
 
   const overlayItems = useMemo(() => (live ? [...items, ...live.items] : items), [items, live]);
-  const ticks = useMemo(() => {
+  const pins = useMessagePins(mid, sid);
+  const highlightedTicks = useMemo(() => {
     if (!highlightsOn) return baseTicks;
     return overlayLocalHighlights(baseTicks, markLines, overlayItems, mid, sid, starredRows, interactions);
   }, [highlightsOn, baseTicks, markLines, overlayItems, mid, sid, starredRows, interactions]);
+  const ticks = useMemo(
+    () => overlayPinnedTicks(highlightedTicks, pins, markLines),
+    [highlightedTicks, pins, markLines],
+  );
   const staleHistory = Boolean(history && inputIndex?.history && inputIndex.history !== history);
-  const { loadPreview, previewAt } = useInputPreviews(mid, sid, scope, staleHistory ? index : inputIndex, ticks, historyChanged, highlightsOn);
+  // Preview indexing must align with the filtered ticks. During a refetch the raw `index` is null; preserve that null
+  // (never fall back to the old inputIndex) so previews stay suppressed exactly as before. The non-stale index is
+  // already filtered above.
+  const previewIndex = useMemo(() => {
+    if (staleHistory) return index ? filterInternalReviewInputs(index, lines, live) : index;
+    return inputIndex;
+  }, [staleHistory, index, inputIndex, lines, live]);
+  const { loadPreview, previewAt } = useInputPreviews(mid, sid, scope, previewIndex, ticks, historyChanged, highlightsOn);
   const [marks, setMarks] = useState<ReadonlyMap<string, QuestionMark>>();
   const questionOpened = useRef<((id: string) => void) | undefined>(undefined);
   const setOpened = useCallback((callback: ((id: string) => void) | undefined) => { questionOpened.current = callback; }, []);
   const openQuestion = useCallback(async (id: string) => {
     const input = inputIndex && !staleHistory ? inputIndex.inputs.find((item) => id === `seg:${item.id}`) : undefined;
-    if (await onJump(id, input && inputIndex ? { input, history: inputIndex.history, historyChanged } : undefined)) {
+    const pinItemId = ticks.find((item) => item.id === id)?.pin?.id;
+    if (await onJump(id, input && inputIndex ? { input, history: inputIndex.history, historyChanged } : undefined, pinItemId)) {
       questionOpened.current?.(id);
     }
-  }, [onJump, inputIndex, staleHistory, historyChanged]);
+  }, [onJump, inputIndex, staleHistory, historyChanged, ticks]);
   const turnStar = useMemo(() => {
     if (!highlightsOn || !hubCanStar || !chat) return undefined;
     return (tick: (typeof ticks)[number], nextTickSeq?: number): TurnStarControl | undefined =>
@@ -114,7 +135,7 @@ export const ChatNavRail = memo(function ChatNavRail({ mid, sid, lines, items, r
           <QuestionMarksHost mid={mid} sid={sid} on={!loading} lines={markLines} busy={lastBusy} ticks={ticks} scroller={scroller} onMarks={setMarks} onOpened={setOpened} />
         </Suspense>
       )}
-      {Math.max(ticks.length, inputIndex?.total ?? 0) >= NAV_RAIL_MIN_INPUTS && <NavRail ticks={ticks} total={inputIndex?.total} scroller={scroller} onJump={openQuestion} reset={`${mid}/${sid}/${replaceEpoch ?? 0}`} marks={marks}
+      {(Math.max(ticks.length, inputIndex?.total ?? 0) >= NAV_RAIL_MIN_INPUTS || (pins.length > 0 && ticks.length > 0)) && <NavRail ticks={ticks} total={inputIndex?.total} scroller={scroller} onJump={openQuestion} reset={`${mid}/${sid}/${replaceEpoch ?? 0}`} marks={marks}
         highlights={highlightsOn} onPreview={loadPreview} previewAt={previewAt} turnStar={turnStar} side={navRailSide} />}
       {highlightsOn && drawerOpen && onCloseDrawer && (
         <Suspense fallback={null}>

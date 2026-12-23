@@ -11,6 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db/settingmap"
 )
 
 // ErrTodoRepositoryRevision means delivery must be checked against the current repository links.
@@ -59,9 +60,23 @@ type TodoSupervisionRow struct {
 	FollowedUpAt *time.Time `json:"followed_up_at,omitempty"`
 	// CardlessToldAt is when the watch handed the current pending_review round back to its supervisor because it waits
 	// on the owner with no card (supervise_cardless.go); nil when this review round was never handed back that way.
-	CardlessToldAt *time.Time           `json:"cardless_told_at,omitempty"`
-	UpdatedAt      time.Time            `json:"updated_at"`
-	StateGuard     TodoSupervisionGuard `json:"-"`
+	CardlessToldAt *time.Time `json:"cardless_told_at,omitempty"`
+	// ResumedAt is when a linked agent started a turn after prior judged or reviewed work (#10839); nil once that
+	// resumed work is judged or the task closes. While set, task_review accepted on the open task is refused.
+	ResumedAt *time.Time `json:"resumed_at,omitempty"`
+	// QuietUntil is the end of a bounded quiet window the working agent declared in
+	// report_to_supervisor: the stalled/stuck watch stays quiet until it. The server caps
+	// the horizon, and a new work round clears it. Nil when no declaration stands.
+	QuietUntil *time.Time `json:"quiet_until,omitempty"`
+	// QuietSince anchors the cumulative per-round quiet cap (first declaration).
+	QuietSince *time.Time           `json:"quiet_since,omitempty"`
+	UpdatedAt  time.Time            `json:"updated_at"`
+	StateGuard TodoSupervisionGuard `json:"-"`
+	// DecisionAskKey/DecisionImages carry validated bytes only through this process's write
+	// boundary. They are never part of the ledger JSON; putTodoSupervision commits them in the
+	// same transaction, keyed by the review's exact ask time and screenshot position.
+	DecisionAskKey string               `json:"-"`
+	DecisionImages []DecisionImageInput `json:"-"`
 }
 
 // TodoCriterion is the latest report or check of one done_when entry. At and By
@@ -108,7 +123,7 @@ func AlignTodoCriteria(doneWhen []string, criteria []TodoCriterion) []TodoCriter
 
 // ListTodoSupervision returns every supervised task's ledger.
 func (d *DB) ListTodoSupervision(ctx context.Context) ([]TodoSupervisionRow, error) {
-	rows, err := d.pool.Query(ctx, `SELECT todo_id, supervisor, done_when, expect_minutes, state, round, reviews, auto_review, waits, owner_work, updated_at, criteria, pending_since, supervisor_source, cardless_told_at, investigation_findings, followed_up_at
+	rows, err := d.pool.Query(ctx, `SELECT todo_id, supervisor, done_when, expect_minutes, state, round, reviews, auto_review, waits, owner_work, updated_at, criteria, pending_since, supervisor_source, cardless_told_at, investigation_findings, followed_up_at, resumed_at, quiet_until, quiet_since
 		FROM todo_supervision`)
 	if err != nil {
 		return nil, err
@@ -118,7 +133,7 @@ func (d *DB) ListTodoSupervision(ctx context.Context) ([]TodoSupervisionRow, err
 	for rows.Next() {
 		var r TodoSupervisionRow
 		var when, auto, waits, ownerWork, criteria []byte
-		if err := rows.Scan(&r.TodoID, &r.Supervisor, &when, &r.ExpectMinutes, &r.State, &r.Round, &r.Reviews, &auto, &waits, &ownerWork, &r.UpdatedAt, &criteria, &r.PendingSince, &r.SupervisorSource, &r.CardlessToldAt, &r.InvestigationFindings, &r.FollowedUpAt); err != nil {
+		if err := rows.Scan(&r.TodoID, &r.Supervisor, &when, &r.ExpectMinutes, &r.State, &r.Round, &r.Reviews, &auto, &waits, &ownerWork, &r.UpdatedAt, &criteria, &r.PendingSince, &r.SupervisorSource, &r.CardlessToldAt, &r.InvestigationFindings, &r.FollowedUpAt, &r.ResumedAt, &r.QuietUntil, &r.QuietSince); err != nil {
 			return nil, err
 		}
 		if len(auto) > 0 {
@@ -140,12 +155,16 @@ func (d *DB) ListTodoSupervision(ctx context.Context) ([]TodoSupervisionRow, err
 
 // TodoSupervisionGuard binds an asynchronous update or answer to its observed execution.
 type TodoSupervisionGuard struct {
+	Delivery         *TodoReviewGuard
 	Run              *TodoRun
 	AnswerAskID      string
 	PriorAt          *time.Time
 	DirectionID      *string
 	DirectionIfEmpty bool
 	ExternalRun      *TodoExternalRunReview
+	// Pipeline writes the collaboration pipeline row in the same transaction as the ledger change. A conflict rolls
+	// back the whole commit, so the caller can retry from a fresh document without a half-recorded review.
+	Pipeline *TodoRolePipelineWrite
 }
 
 func (e todoStateEdit) checkSupervision(prior *time.Time) error {
@@ -162,11 +181,27 @@ func (d *DB) PutTodoSupervision(ctx context.Context, r TodoSupervisionRow) error
 		if err != nil {
 			return err
 		}
+		if w, ok := ctx.Value(dispatchWriter{}).(dispatchWriter); ok && w.todo == r.TodoID {
+			if err := checkDispatchWriter(ctx, tx, w.todo, w.machine, w.session); err != nil {
+				return err
+			}
+		}
 		if err := edit.checkRun(r.StateGuard.Run); err != nil {
 			return err
 		}
 		if err := edit.checkSupervision(r.StateGuard.PriorAt); err != nil {
 			return err
+		}
+		if delivery := r.StateGuard.Delivery; delivery != nil {
+			if err := checkProjectionWriter(ctx, tx); err != nil {
+				return err
+			}
+			if delivery.RepoRevision != nil && edit.record.RepoRevision != *delivery.RepoRevision {
+				return ErrTodoRepositoryRevision
+			}
+			if err := delivery.checkDelivery(ctx, tx, r.TodoID); err != nil {
+				return err
+			}
 		}
 		var change TodoStateRecord
 		answer := r.StateGuard.AnswerAskID
@@ -191,6 +226,9 @@ func (d *DB) PutTodoSupervision(ctx context.Context, r TodoSupervisionRow) error
 			}
 		}
 		if err := edit.write(ctx, tx, change, answer, TodoStateProjection{Todo: edit.row.Legacy, Supervision: &r}); err != nil {
+			return err
+		}
+		if err := putTodoRolePipelineTx(ctx, tx, r.TodoID, r.StateGuard.Pipeline); err != nil {
 			return err
 		}
 		if run := r.StateGuard.ExternalRun; run != nil {
@@ -255,19 +293,24 @@ func putTodoSupervision(ctx context.Context, q execer, r TodoSupervisionRow) err
 	if len(r.Waits) > 0 {
 		waits = r.Waits
 	}
-	tag, err := q.Exec(ctx, `INSERT INTO todo_supervision (todo_id, supervisor, done_when, expect_minutes, state, round, reviews, auto_review, waits, owner_work, updated_at, criteria, pending_since, supervisor_source, cardless_told_at, investigation_findings, followed_up_at)
-		SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17 WHERE EXISTS (SELECT 1 FROM todos WHERE id = $1)
+	tag, err := q.Exec(ctx, `INSERT INTO todo_supervision (todo_id, supervisor, done_when, expect_minutes, state, round, reviews, auto_review, waits, owner_work, updated_at, criteria, pending_since, supervisor_source, cardless_told_at, investigation_findings, followed_up_at, resumed_at, quiet_until, quiet_since)
+		SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20 WHERE EXISTS (SELECT 1 FROM todos WHERE id = $1)
 		ON CONFLICT (todo_id) DO UPDATE SET supervisor = EXCLUDED.supervisor, done_when = EXCLUDED.done_when,
 			expect_minutes = EXCLUDED.expect_minutes, state = EXCLUDED.state, round = EXCLUDED.round,
 			reviews = EXCLUDED.reviews, auto_review = EXCLUDED.auto_review, waits = EXCLUDED.waits, owner_work = EXCLUDED.owner_work,
 			updated_at = EXCLUDED.updated_at, criteria = EXCLUDED.criteria,
-			pending_since = EXCLUDED.pending_since, supervisor_source = EXCLUDED.supervisor_source, cardless_told_at = EXCLUDED.cardless_told_at, investigation_findings = EXCLUDED.investigation_findings, followed_up_at = EXCLUDED.followed_up_at`,
-		r.TodoID, r.Supervisor, when, r.ExpectMinutes, r.State, r.Round, reviews, auto, waits, ownerWork, r.UpdatedAt, criteria, r.PendingSince, r.SupervisorSource, r.CardlessToldAt, r.InvestigationFindings, r.FollowedUpAt)
+			pending_since = EXCLUDED.pending_since, supervisor_source = EXCLUDED.supervisor_source, cardless_told_at = EXCLUDED.cardless_told_at, investigation_findings = EXCLUDED.investigation_findings, followed_up_at = EXCLUDED.followed_up_at, resumed_at = EXCLUDED.resumed_at, quiet_until = EXCLUDED.quiet_until, quiet_since = EXCLUDED.quiet_since`,
+		r.TodoID, r.Supervisor, when, r.ExpectMinutes, r.State, r.Round, reviews, auto, waits, ownerWork, r.UpdatedAt, criteria, r.PendingSince, r.SupervisorSource, r.CardlessToldAt, r.InvestigationFindings, r.FollowedUpAt, r.ResumedAt, r.QuietUntil, r.QuietSince)
 	if err != nil {
 		return err
 	}
 	if tag.RowsAffected() == 0 {
 		return ErrTodoNotFound
+	}
+	if len(r.DecisionImages) > 0 {
+		if err := putDecisionImagesTx(ctx, q, r.TodoID, r.DecisionAskKey, r.DecisionImages); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -279,7 +322,10 @@ type TodoReviewGuard struct {
 	OwnerPassAt        *time.Time
 	PriorSupervisionAt *time.Time
 	Stage              *TodoReviewStage
-	CheckCompletion    func(TaskBriefRow) error
+	CheckCompletion    func(TaskBriefRow, json.RawMessage) error
+	// Pipeline writes the collaboration pipeline row in the same transaction as the task closure and ledger, so a
+	// conflict rolls the whole review back for a retryable result.
+	Pipeline *TodoRolePipelineWrite
 }
 
 func (g TodoReviewGuard) checkDelivery(ctx context.Context, tx pgx.Tx, id string) error {
@@ -289,7 +335,7 @@ func (g TodoReviewGuard) checkDelivery(ctx context.Context, tx pgx.Tx, id string
 			return err
 		}
 		var stage TodoReviewStage
-		if err := tx.QueryRow(ctx, `SELECT COALESCE(value->$2::text, '{}'::jsonb) FROM settings WHERE key = $1 FOR SHARE`, TodoStagesKey, id).Scan(&stage); err != nil {
+		if err := settingmap.LockedEntry(ctx, tx, TodoStagesKey, id, true, &stage); err != nil {
 			return err
 		}
 		if stage.PR != g.Stage.PR || !slices.Equal(stage.PRs, g.Stage.PRs) {
@@ -305,7 +351,14 @@ func (g TodoReviewGuard) checkDelivery(ctx context.Context, tx pgx.Tx, id string
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 			return err
 		}
-		return g.CheckCompletion(brief)
+		if _, err := tx.Exec(ctx, `INSERT INTO settings (key, value) VALUES ('assistant', '{}'::jsonb) ON CONFLICT (key) DO NOTHING`); err != nil {
+			return err
+		}
+		var profile json.RawMessage
+		if err := tx.QueryRow(ctx, `SELECT value FROM settings WHERE key = 'assistant' FOR SHARE`).Scan(&profile); err != nil {
+			return err
+		}
+		return g.CheckCompletion(brief, profile)
 	}
 	return nil
 }
@@ -346,6 +399,9 @@ func (d *DB) ReviewTodo(ctx context.Context, id, reason string, accepted bool, a
 }
 
 func reviewDoneTodo(ctx context.Context, tx pgx.Tx, id, reason string, accepted bool, at time.Time, ledger *TodoSupervisionRow, expected TodoReviewGuard, machine TodoStateMachine) (*TodoRow, bool, error) {
+	if err := checkProjectionWriter(ctx, tx); err != nil {
+		return nil, false, err
+	}
 	cur, edit, err := lockTodoStateEdit(ctx, tx, id, machine)
 	if err != nil {
 		return nil, false, err
@@ -366,6 +422,9 @@ func reviewDoneTodo(ctx context.Context, tx pgx.Tx, id, reason string, accepted 
 		if ledger != nil {
 			err = edit.write(ctx, tx, TodoStateRecord{}, "", TodoStateProjection{Todo: legacyTodo(cur), Supervision: ledger})
 		}
+		if err == nil {
+			err = putTodoRolePipelineTx(ctx, tx, id, expected.Pipeline)
+		}
 		return nil, false, err
 	}
 	if expected.OwnerPassAt != nil {
@@ -375,8 +434,7 @@ func reviewDoneTodo(ctx context.Context, tx pgx.Tx, id, reason string, accepted 
 			return nil, false, ErrTodoStateConflict
 		}
 		var raw json.RawMessage
-		if err := tx.QueryRow(ctx, `SELECT value->$1::text FROM settings
-			WHERE key = 'assistant.acceptance' FOR UPDATE`, id).Scan(&raw); err != nil {
+		if err := settingmap.LockedEntry(ctx, tx, "assistant.acceptance", id, false, &raw); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return nil, false, ErrTodoStateConflict
 			}
@@ -404,6 +462,9 @@ func reviewDoneTodo(ctx context.Context, tx pgx.Tx, id, reason string, accepted 
 		by = DoneByReview
 	}
 	if err := writeTodoCompletion(ctx, tx, cur, edit, by, reason, at, ledger); err != nil {
+		return nil, false, err
+	}
+	if err := putTodoRolePipelineTx(ctx, tx, id, expected.Pipeline); err != nil {
 		return nil, false, err
 	}
 	return cur, true, nil

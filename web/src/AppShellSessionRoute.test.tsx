@@ -11,14 +11,14 @@ vi.hoisted(() => {
 });
 // every render of the shell draws its sidebar and the page's chat: these stand-ins count them and read nothing from the store
 const drawn = vi.hoisted(() => ({ sidebar: 0, chat: 0, chatSid: "", at: undefined as string | undefined, space: 0, spaceSid: "", spaceAt: undefined as string | undefined }));
-vi.mock("./views/Sidebar", () => ({
+vi.mock("./views/shell/navigation/Sidebar", () => ({
   Sidebar: () => {
     drawn.sidebar++;
     return null;
   },
   SidebarRail: () => null,
 }));
-vi.mock("./views/chat/ChatView", () => ({
+vi.mock("./views/shell/chat/ChatView", () => ({
   ChatView: ({ sid, landAt }: { sid: string; landAt?: string }) => {
     drawn.chat++;
     drawn.chatSid = sid;
@@ -34,14 +34,15 @@ vi.mock("./views/spaces/Space", () => ({
     return null;
   },
 }));
-vi.mock("./views/Palette", () => ({ Palette: () => null }));
+vi.mock("./views/shell/overlays/Palette", () => ({ Palette: () => null }));
 vi.mock("./views/NewAgent", () => ({ NewAgent: () => null }));
-vi.mock("./views/NewWorktreeHost", () => ({ NewWorktreeHost: () => null }));
-vi.mock("./views/SidePanel", () => ({ SidePanel: () => null }));
-vi.mock("./views/ShortcutHelp", () => ({ ShortcutHelp: () => null }));
+vi.mock("./views/shell/overlays/NewWorktreeHost", () => ({ NewWorktreeHost: () => null }));
+vi.mock("./views/shell/overlays/SidePanel", () => ({ SidePanel: () => null }));
+vi.mock("./views/shell/overlays/ShortcutHelp", () => ({ ShortcutHelp: () => null }));
 vi.mock("./lib/store", async (load) => ({ ...(await load<typeof import("./lib/store")>()), connect: () => {}, disconnect: () => {} }));
 vi.mock("./lib/first-screen-gate", { spy: true });
-import { getState, refresh, reset, upsertSession } from "./lib/store";
+import { getState, refresh, refreshAssistant, reset, upsertSession } from "./lib/store";
+import { optInModuleFeatures } from "./test/opt-in-modules";
 import { openFirstScreenGate, openFirstScreenGateForRoute } from "./lib/first-screen-gate";
 import { navigate } from "./lib/router";
 import { doneSubagentPanelAsk, useSubagentPanelAsk, type SubagentPanelAsk } from "./lib/subagent-link";
@@ -51,6 +52,9 @@ import { setSideFold } from "./lib/side-fold";
 import { setToken } from "./lib/api";
 import { setModuleSwitchedOff } from "./core/module-switch";
 import { inboxReturnTo } from "./lib/inbox-nav";
+import { clearSidebarLocate, getPendingSidebarLocate } from "./lib/sidebar-api";
+import { currentPlatform, runShortcut } from "./lib/shortcuts";
+import type { DesktopBridge } from "./lib/desktop-types";
 import type { Machine, Session } from "./lib/types";
 import { App } from "./App";
 import { t } from "./i18n";
@@ -88,7 +92,7 @@ const sessions: Session[] = [
   // a conversation that moved from Claude Code to Codex (#5054): its Claude session is not listed, the Codex one runs it
   row("conv", { agent: "codex", engine_history: [{ session_id: "conv-claude", agent: "claude", until: "2026-11-12T09:00:00Z" }] }),
 ];
-const answers: Record<string, unknown> = { "/api/v1/sessions": { sessions }, "/api/v1/machines": { machines }, "/api/v1/assistant": { machine_id: "mac", conversations: [] } };
+const answers: Record<string, unknown> = { "/api/v1/sessions": { sessions }, "/api/v1/machines": { machines }, "/api/v1/assistant": { machine_id: "mac", main: "asst-parent", conversations: [] } };
 
 let host: HTMLDivElement;
 let root: Root;
@@ -137,7 +141,81 @@ afterEach(() => {
   host.remove();
   reset();
   setModuleSwitchedOff("health", false);
+  clearSidebarLocate();
   vi.unstubAllGlobals();
+});
+
+describe("locating the active conversation from the shell", () => {
+  const olderBridge: DesktopBridge = {
+    version: 1, platform: "darwin", deviceName: "Persona desktop",
+    notificationPermission: () => "denied", setBadge: () => {}, notify: () => false,
+    closeNotification: () => {}, clearNotifications: () => {}, onOpenNotification: () => () => {},
+    desktopPresence: () => ({ active: true, notifies: false }), onPresenceChange: () => () => {},
+    setLaunchAtLogin: async () => ({ enabled: false }), getLaunchAtLogin: async () => ({ enabled: false }),
+  };
+
+  it("uses the latest active conversation for the desktop View action and unsubscribes", async () => {
+    const unsubscribe = vi.fn();
+    const subscribe = vi.fn((_callback: () => void) => unsubscribe);
+    vi.stubGlobal("personaDesktop", { ...olderBridge, onLocateInSidebar: subscribe });
+    await open("/s/mac/s1");
+    const selectMenuItem = subscribe.mock.calls[0]![0];
+    act(selectMenuItem);
+    expect(getPendingSidebarLocate()).toMatchObject({
+      key: "s:mac/s1", session: { machineId: "mac", sessionId: "s1" },
+    });
+    clearSidebarLocate();
+
+    await act(async () => navigate({ name: "persona" }));
+    act(selectMenuItem);
+    expect(getPendingSidebarLocate()).toMatchObject({ key: "persona" });
+    clearSidebarLocate();
+
+    await act(() => refreshAssistant());
+    await act(async () => navigate({ name: "persona", sid: "asst-parent" }));
+    act(selectMenuItem);
+    expect(getPendingSidebarLocate()).toMatchObject({ key: "persona" });
+    clearSidebarLocate();
+
+    await act(async () => navigate({ name: "persona", sid: "thread-1" }));
+    act(selectMenuItem);
+    expect(getPendingSidebarLocate()).toMatchObject({ key: "j:thread-1" });
+    clearSidebarLocate();
+
+    for (const name of ["settings", "inbox"] as const) {
+      await act(async () => navigate({ name }));
+      act(selectMenuItem);
+      expect(getPendingSidebarLocate()).toBeNull();
+    }
+    expect(subscribe).toHaveBeenCalledTimes(1);
+    act(() => root.render(null));
+    expect(unsubscribe).toHaveBeenCalledTimes(1);
+  });
+
+  it("supports the keyboard and command palette with an older desktop bridge", async () => {
+    vi.stubGlobal("personaDesktop", olderBridge);
+    await open("/s/mac/s1");
+    const pressLocate = () => {
+      const mac = currentPlatform() === "mac";
+      const e = new KeyboardEvent("keydown", {
+        key: "l", code: "KeyL", altKey: true, metaKey: mac, ctrlKey: !mac, cancelable: true,
+      });
+      act(() => window.dispatchEvent(e));
+      return e.defaultPrevented;
+    };
+    expect(pressLocate()).toBe(true);
+    expect(getPendingSidebarLocate()).toMatchObject({ key: "s:mac/s1" });
+    clearSidebarLocate();
+
+    await act(async () => navigate({ name: "persona", sid: "thread-1" }));
+    act(() => { expect(runShortcut("locate-in-sidebar")).toBe(true); });
+    expect(getPendingSidebarLocate()).toMatchObject({ key: "j:thread-1" });
+    clearSidebarLocate();
+
+    await act(async () => navigate({ name: "settings" }));
+    expect(pressLocate()).toBe(false);
+    expect(getPendingSidebarLocate()).toBeNull();
+  });
 });
 
 describe("first-screen gate route effects", () => {
@@ -180,6 +258,7 @@ describe("a Health conversation opened at a message with the module off", () => 
   });
 
   it.skipIf(!HEALTH)("leaves the same /s/… address on the ordinary chat while Health is on", async () => {
+    Object.assign(getState(), { conn: "online", loaded: true, features: optInModuleFeatures("health") });
     await open("/s/mac/health-c1?at=item-1");
     await flush();
     expect(location.pathname).toBe("/s/mac/health-c1");

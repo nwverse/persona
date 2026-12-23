@@ -1,10 +1,12 @@
 import { wirePackageName } from '../../runtime-sdk/lib/compat.js'
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, mkdirSync, readlinkSync, rmSync, writeFileSync } from 'node:fs'
+import { linkSync, mkdtempSync, mkdirSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { startFakeNode, until } from '../../runtime-sdk/testing/fake-node.js'
-import { installCurrent, packageHash } from '../../runtime-sdk/lib/package.js'
+import { currentHash, installCurrent, packageHash } from '../../runtime-sdk/lib/package.js'
+import { recordAssistant } from '../lib/assistant.js'
 import { createPiHost, herdrPaneOf, piWebOf } from '../lib/pi.js'
 
 /** A pi session manager over entries (file order); the branch runs from the leaf back through parentId. */
@@ -36,9 +38,12 @@ const msg = (id, parentId, role, text) => ({ type: 'message', id, parentId, time
   message: role === 'user' ? { role, content: text } : { role, content: [{ type: 'text', text }], stopReason: 'stop' } })
 
 /** One pi session: its extension API and context, and a way to fire its events. */
-function piSession(id, cwd = '/w/app', entries = [], mode = 'rpc') {
+function piSession(id, cwd = '/w/app', entries = [], mode = 'rpc', options = {}) {
   const handlers = new Map()
   const sm = sessionManager(id, cwd, entries)
+  const model = options.model ?? { provider: 'test', id: 'model-x', name: 'Model X' }
+  const models = options.models ?? [model]
+  const registry = { findCalls: [], availableCalls: 0, authCalls: 0 }
   // hang: a dialog nobody at the computer answers — it ends only when its signal takes it back (pi-web with no
   // browser open). dialogs: each dialog's options ({signal}), to see it taken back.
   // reply(v): the user answers the dialogs that hang.
@@ -56,7 +61,13 @@ function piSession(id, cwd = '/w/app', entries = [], mode = 'rpc') {
   // A turn's abort signal as pi has it (ctx.signal; the tool's signal): abort() ends it; stuck: abort() does nothing.
   let turn = new AbortController()
   const ctx = {
-    sessionManager: sm, mode, hasUI: true, model: { id: 'model-x' }, aborted: 0, stuck: false,
+    sessionManager: sm, mode, hasUI: true, model, scopedModels: options.scopedModels ?? [], thinkingLevel: options.thinkingLevel ?? '',
+    modelRegistry: {
+      find(provider, id) { registry.findCalls.push([provider, id]); return models.find((m) => m.provider === provider && m.id === id) },
+      getAvailable() { registry.availableCalls++; return models },
+      hasConfiguredAuth(value) { registry.authCalls++; return options.configuredAuth ?? Boolean(value) },
+    },
+    aborted: 0, stuck: false,
     get signal() { return turn.signal },
     newTurn() { turn = new AbortController() },
     stopTurn() { turn.abort(new Error('stopped')) }, // the turn stopped from outside pi's ctx (pi-web's Stop)
@@ -68,11 +79,20 @@ function piSession(id, cwd = '/w/app', entries = [], mode = 'rpc') {
     },
   }
   const pi = {
-    sent: [], names: [], tools: [],
+    sent: [], names: [], tools: [], modelCalls: [], thinkingCalls: [],
+    setModelResult: true,
     on(event, fn) { (handlers.get(event) ?? handlers.set(event, []).get(event)).push(fn) },
     registerTool(t) { pi.tools.push(t) },
     async sendUserMessage(content, opts) { pi.sent.push({ content, opts }) },
     setSessionName(n) { pi.names.push(n) },
+    async setModel(value) {
+      pi.modelCalls.push(value)
+      if (!pi.setModelResult) return false
+      ctx.model = value
+      return true
+    },
+    getThinkingLevel() { return ctx.thinkingLevel },
+    setThinkingLevel(value) { pi.thinkingCalls.push(value); ctx.thinkingLevel = value },
     appendEntry(customType, data) { sm.append({ type: 'custom', id: `c${sm.entries.length}`, parentId: sm.leaf, customType, data }) },
   }
   const fire = async (event, e = {}) => {
@@ -80,7 +100,7 @@ function piSession(id, cwd = '/w/app', entries = [], mode = 'rpc') {
     for (const fn of handlers.get(event) ?? []) out = await fn(e, ctx)
     return out
   }
-  return { pi, ctx, sm, ui, fire }
+  return { pi, ctx, sm, ui, registry, fire }
 }
 
 async function setup(t, opts = {}) {
@@ -121,7 +141,11 @@ test('a pi process lists its running sessions to the node as one runtime', async
   await n.ready
   assert.equal(n.hello.runtime, 'pi-4242')
   assert.equal(n.hello.agent, 'pi')
-  assert.equal(n.hello.launcher, undefined, 'a terminal pi starts no sessions')
+  assert.equal(n.hello.launcher, undefined, 'a terminal pi does not advertise a session.start launcher')
+  assert.equal(n.hello.caps.models, true)
+  assert.equal(n.hello.caps.model, true)
+  assert.equal(n.hello.caps.modes, true)
+  assert.equal(n.hello.caps.start, false, 'a terminal pi exposes its catalog without taking over starts')
   await until('both listed', () => n.last('runtime.sessions')?.sessions.length === 2)
   const rows = Object.fromEntries(n.last('runtime.sessions').sessions.map((s) => [s.session_id, s]))
   assert.equal(rows['s-a'].title, 'fix the build')
@@ -129,8 +153,166 @@ test('a pi process lists its running sessions to the node as one runtime', async
   assert.equal(rows['s-a'].last_text, 'Fixed.')
   assert.equal(rows['s-a'].rev, 2)
   assert.equal(rows['s-b'].status, 'idle')
+  assert.equal(rows['s-a'].launcher, 'pi')
   await b.fire('session_shutdown')
   await until('b gone', () => n.last('runtime.sessions')?.sessions.length === 1)
+})
+
+test('lists live pi models and changes a session model and thinking effort', async (t) => {
+  const { n, host } = await setup(t)
+  const current = { provider: 'anthropic', id: 'sonnet-old', name: 'Sonnet Old', reasoning: true, thinkingLevelMap: { low: 'low', medium: 'medium', high: 'high' } }
+  const next = { provider: 'anthropic', id: 'sonnet-new', name: 'Sonnet New', reasoning: true,
+    thinkingLevelMap: { low: 'low', medium: 'medium', high: 'high', xhigh: 'xhigh', max: null, minimal: 'minimal', off: null } }
+  const plain = { provider: 'test', id: 'plain', name: 'Plain', reasoning: false }
+  const a = piSession('s-models', '/w/app', [], 'rpc', { model: current, models: [current, next, plain], thinkingLevel: 'medium' })
+  host.register(a.pi)
+  await a.fire('session_start')
+  await n.ready
+
+  const catalog = await n.peer.call('launchers.models', { launcher: 'pi' })
+  assert.deepEqual(catalog.models, [
+    { id: 'anthropic/sonnet-old', name: 'Sonnet Old', default: true, efforts: ['low', 'medium', 'high'], default_effort: 'medium' },
+    { id: 'anthropic/sonnet-new', name: 'Sonnet New', default: false, efforts: ['low', 'medium', 'high', 'xhigh'] },
+    { id: 'test/plain', name: 'Plain', default: false },
+  ])
+
+  await n.peer.call('session.modes', { session_id: 's-models', model: 'anthropic/sonnet-new', effort: 'high', permission_mode: '' })
+  assert.deepEqual(a.registry.findCalls, [['anthropic', 'sonnet-new']])
+  assert.deepEqual(a.pi.modelCalls, [next])
+  assert.deepEqual(a.pi.thinkingCalls, ['high'])
+  await until('model and effort listed', () => {
+    const row = n.last('runtime.sessions')?.sessions.find((session) => session.session_id === 's-models')
+    return row?.model === 'sonnet-new' && row.effort === 'high'
+  })
+  const row = n.last('runtime.sessions').sessions.find((session) => session.session_id === 's-models')
+  assert.equal(row.launcher, 'pi')
+  assert.deepEqual(row.efforts, ['low', 'medium', 'high', 'xhigh'])
+  a.ctx.model = current
+  await a.fire('model_select')
+  await until('native model selection listed', () => n.last('runtime.sessions')?.sessions.find((session) => session.session_id === 's-models')?.model === 'sonnet-old')
+  a.ctx.thinkingLevel = 'medium'
+  await a.fire('thinking_level_select')
+  await until('native thinking selection listed', () => n.last('runtime.sessions')?.sessions.find((session) => session.session_id === 's-models')?.effort === 'medium')
+  await n.peer.call('session.modes', { session_id: 's-models', model: 'test/plain', permission_mode: '' })
+  await until('non-reasoning model listed', () => n.last('runtime.sessions')?.sessions.find((session) => session.session_id === 's-models')?.model === 'plain')
+  const plainRow = n.last('runtime.sessions').sessions.find((session) => session.session_id === 's-models')
+  assert.equal(Object.hasOwn(plainRow, 'effort'), false)
+  assert.equal(Object.hasOwn(plainRow, 'efforts'), false)
+  await a.fire('session_shutdown')
+  const empty = await n.peer.call('launchers.models', { launcher: 'pi' })
+  assert.deepEqual(empty.models, [])
+})
+
+test('a live pi-web runtime declares its pi catalog separately from its Assistant start', async (t) => {
+  const { n, host } = await setup(t, { web: true })
+  const a = piSession('s-live-web')
+  host.register(a.pi)
+  await a.fire('session_start')
+  await n.ready
+  assert.equal(n.hello.runtime, 'pi-web')
+  assert.equal(n.hello.caps.start, true)
+  assert.equal(n.hello.caps.standing_memory, true)
+  assert.equal(n.hello.launcher, undefined)
+  const catalog = await n.peer.call('launchers.models', { launcher: 'pi' })
+  assert.deepEqual(catalog.models, [{ id: 'test/model-x', name: 'Model X', default: true }])
+})
+
+test('pi-web keeps its default-only model catalog', async (t) => {
+  const { n, host } = await setup(t, { web: true, listDisk: true })
+  const a = piSession('s-web-models')
+  host.register(a.pi)
+  await a.fire('session_start')
+  await n.ready
+  assert.equal(n.hello.runtime, 'pi-files')
+  assert.equal(n.hello.launcher, 'pi-web')
+  assert.equal(n.hello.caps.models ?? false, false)
+  assert.equal(n.hello.caps.model ?? false, false)
+  assert.equal(n.hello.caps.modes ?? false, false)
+  assert.deepEqual(n.hello.launchers[0].models, [{ id: 'default', name: 'pi', default: true }])
+})
+
+test('rejects an unsupported effort before changing the model or thinking level', async (t) => {
+  const { n, host } = await setup(t)
+  const plain = { provider: 'test', id: 'plain', name: 'Plain model', reasoning: false }
+  const a = piSession('s-bad-effort', '/w/app', [], 'rpc', { model: plain, models: [plain] })
+  host.register(a.pi)
+  await a.fire('session_start')
+  await n.ready
+  await assert.rejects(n.peer.call('session.modes', { session_id: 's-bad-effort', model: 'test/plain', effort: 'high' }),
+    (error) => error.code === 'bad_request' && error.message.includes('Nothing was changed'))
+  assert.deepEqual(a.pi.modelCalls, [])
+  assert.deepEqual(a.pi.thinkingCalls, [])
+})
+
+test('a supplied provider is matched exactly and setModel false leaves the session unchanged', async (t) => {
+  const { n, host } = await setup(t)
+  const original = { provider: 'known', id: 'shared', name: 'Known Shared', reasoning: true, thinkingLevelMap: { low: 'low', medium: 'medium', high: 'high' } }
+  const alternate = { provider: 'known', id: 'other', name: 'Known Other', reasoning: false }
+  const a = piSession('s-provider-exact', '/w/app', [], 'rpc', { model: original, models: [original, alternate], thinkingLevel: 'medium' })
+  host.register(a.pi)
+  await a.fire('session_start')
+  await n.ready
+  await assert.rejects(n.peer.call('session.modes', { session_id: 's-provider-exact', model: 'unknown/shared', permission_mode: '' }),
+    (error) => error.code === 'bad_request' && error.message.includes('Nothing was changed'))
+  assert.equal(a.ctx.model, original)
+  assert.equal(a.ctx.thinkingLevel, 'medium')
+  assert.deepEqual(a.pi.modelCalls, [])
+
+  a.pi.setModelResult = false
+  await assert.rejects(n.peer.call('session.modes', { session_id: 's-provider-exact', model: 'known/other', permission_mode: '' }),
+    (error) => error.code === 'bad_request' && error.message.includes('Nothing was changed'))
+  assert.equal(a.ctx.model, original)
+  assert.equal(a.ctx.thinkingLevel, 'medium')
+})
+
+test('pi-web Assistant modes retain only default and bypassPermissions', async (t) => {
+  const { n, host } = await setup(t, { web: true })
+  const a = piSession('s-assistant-mode')
+  host.register(a.pi)
+  await a.fire('session_start')
+  await n.ready
+  await n.peer.call('session.send', { session_id: 's-assistant-mode', assistant: true, permission_mode: 'default', text: 'start' })
+  await n.peer.call('session.modes', { session_id: 's-assistant-mode', permission_mode: 'bypassPermissions' })
+  await until('bypass mode row', () => n.last('runtime.sessions')?.sessions.find((session) => session.session_id === 's-assistant-mode')?.permission_mode === 'bypassPermissions')
+  let row = n.last('runtime.sessions').sessions.find((session) => session.session_id === 's-assistant-mode')
+  assert.equal(row.permission_mode, 'bypassPermissions')
+  await n.peer.call('session.modes', { session_id: 's-assistant-mode', permission_mode: 'default' })
+  await until('default mode row', () => n.last('runtime.sessions')?.sessions.find((session) => session.session_id === 's-assistant-mode')?.permission_mode === 'default')
+  row = n.last('runtime.sessions').sessions.find((session) => session.session_id === 's-assistant-mode')
+  assert.equal(row.permission_mode, 'default')
+})
+
+test('session mode changes reject running sessions and plan permission mode', async (t) => {
+  const { n, host } = await setup(t)
+  const a = piSession('s-busy-model')
+  host.register(a.pi)
+  await a.fire('session_start')
+  await n.ready
+  await a.fire('agent_start')
+  await assert.rejects(n.peer.call('session.modes', { session_id: 's-busy-model', effort: 'high' }),
+    (error) => error.code === 'busy' && error.data?.delivered === 'none' && error.message.includes('Nothing was changed'))
+  assert.deepEqual(a.pi.thinkingCalls, [])
+  await a.fire('agent_settled')
+  host.live.get('s-busy-model').asking = { answer() {}, withdraw() {} }
+  await assert.rejects(n.peer.call('session.modes', { session_id: 's-busy-model', effort: 'high', permission_mode: '' }),
+    (error) => error.code === 'busy' && error.data?.delivered === 'none' && error.message.includes('Nothing was changed'))
+  assert.deepEqual(a.pi.thinkingCalls, [])
+  host.live.get('s-busy-model').asking = undefined
+  await assert.rejects(n.peer.call('session.modes', { session_id: 's-busy-model', permission_mode: 'plan' }),
+    (error) => error.code === 'unsupported' && error.message.includes('Nothing was changed'))
+})
+
+test('scopedModels take priority over the model registry catalog', async (t) => {
+  const { n, host } = await setup(t)
+  const scoped = { provider: 'custom', id: 'scoped', name: 'Scoped', reasoning: false }
+  const hidden = { provider: 'custom', id: 'hidden', name: 'Hidden', reasoning: false }
+  const a = piSession('s-scoped', '/w/app', [], 'rpc', { model: scoped, models: [hidden], scopedModels: [{ model: scoped }] })
+  host.register(a.pi)
+  await a.fire('session_start')
+  await n.ready
+  const catalog = await n.peer.call('launchers.models', { launcher: 'pi' })
+  assert.deepEqual(catalog.models, [{ id: 'custom/scoped', name: 'Scoped', default: true }])
+  assert.equal(a.registry.availableCalls, 0)
 })
 
 test('pages the branch; sends into the turn (steer while working); interrupts; renames', async (t) => {
@@ -291,8 +473,10 @@ test('the pi-web companion lists sessions on disk, opens one to send to it, and 
   host.register(live.pi)
   await live.fire('session_start')
   await n.ready
-  assert.equal(n.hello.runtime, 'pi-files')
   assert.equal(n.hello.launcher, 'pi-web')
+  assert.equal(n.hello.caps.models ?? false, false)
+  assert.equal(n.hello.caps.model ?? false, false)
+  assert.equal(n.hello.caps.modes ?? false, false)
   assert.deepEqual(n.hello.launchers[0].models, [{ id: 'default', name: 'pi', default: true }], 'the display label must not become a model argument')
   assert.deepEqual(n.hello.launchers[0].permission_modes, ['default', 'bypassPermissions'])
   await until('listed', () => n.last('runtime.sessions')?.sessions.length === 2)
@@ -319,6 +503,89 @@ test('an assistant start pi-web has not written yet is refused as delivered noth
   await assert.rejects(n.peer.call('session.start', { cwd: '/w/new', assistant: true, permission_mode: 'default' }),
     (error) => error.code === 'assistant_supervision_runtime' && error.data?.delivered === 'none')
   assert.deepEqual(posts.at(-1).body, { cwd: '/w/new', type: 'ensure_session' }, 'no prompt went to pi-web')
+})
+
+async function memorySession(t) {
+  const tools = ['read', 'write', 'edit']
+  const { n, host } = await setup(t, { approve: tools, answerFirst: 'phone' })
+  const root = mkdtempSync(join(tmpdir(), 'pi-approval-'))
+  t.after(() => rmSync(root, { recursive: true, force: true }))
+  const dir = join(root, 'memory')
+  mkdirSync(dir)
+  const index = join(dir, 'MEMORY.md')
+  writeFileSync(index, 'index')
+  const a = piSession('notes', root)
+  a.pi.getAllTools = () => tools.map(name => ({ name, sourceInfo: { source: 'builtin' } }))
+  host.register(a.pi)
+  await a.fire('session_start')
+  await n.ready
+  n.resolve = () => ({ allow: false })
+  let id = 0
+  const call = (toolName, path = index, extra = {}) =>
+    a.fire('tool_call', { toolName, toolCallId: String(++id), input: { path }, ...extra })
+  const configure = (params = {}) => recordAssistant(a.sm, { assistant: true, memory_dir: dir, ...params })
+  return { a, n, root, dir, index, tools, call, configure }
+}
+
+test('default Assistant grants only native file calls on direct memory notes without asking', async (t) => {
+  const { a, n, root, dir, index, tools, call, configure } = await memorySession(t)
+  assert.equal(configure().mode, 'default')
+  const results = []
+  for (const tool of tools) results.push(await call(tool))
+  assert.equal(n.asked.length, 0)
+  assert.deepEqual(results, [undefined, undefined, undefined])
+  assert.equal(await call('write', join(dir, 'new-note.md')), undefined)
+  assert.equal(a.ui.confirms.length, 0)
+  assert.equal(n.asked.length, 0)
+
+  const outside = join(root, 'outside.md')
+  const paths = [outside, join(dir, 'nested', 'note.md'), join(dir, 'note.txt'), 'MEMORY.md',
+    join(dir, 'note.md') + '/../MEMORY.md', join(dir, 'folder.md'), join(dir, 'linked.md')]
+  mkdirSync(join(dir, 'folder.md'))
+  writeFileSync(outside, 'private')
+  linkSync(outside, join(dir, 'linked.md'))
+  if (process.platform !== 'win32') {
+    symlinkSync(outside, join(dir, 'escape.md'))
+    symlinkSync(join(root, 'missing.md'), join(dir, 'dangling.md'))
+    paths.push(join(dir, 'escape.md'), join(dir, 'dangling.md'))
+  }
+  for (const path of paths) {
+    for (const tool of tools) assert.equal((await call(tool, path)).block, true, path)
+  }
+  assert.equal(n.asked.length, tools.length * paths.length)
+  assert.equal((await call('grep')).block, true)
+  assert.equal((await call('write', index, { args: { path: outside } })).block, true)
+  assert.equal((await call('read', index, { name: 'other' })).block, true)
+  a.pi.getAllTools = undefined
+  assert.equal((await call('read')).block, true)
+  a.pi.getAllTools = () => [{ name: 'write', sourceInfo: { source: 'extension' } }]
+  assert.equal((await call('write')).block, true)
+})
+
+test('memory approval follows the current session, isolation, revocation and retirement', async (t) => {
+  const { n, root, dir, tools, call, configure } = await memorySession(t)
+  configure({ assistant: false })
+  for (const tool of tools) assert.equal((await call(tool)).block, true)
+  for (const params of [{ memory_dir: '' }, { guest_policy: { kind: 'meeting' } }, { guest_token: 'guest' },
+    { origin: 'inbox' }, { inbox_policy: {} }, { assistant: false }]) {
+    configure()
+    assert.equal(await call('read'), undefined)
+    configure(params)
+    for (const tool of tools) assert.equal((await call(tool)).block, true)
+  }
+  if (process.platform !== 'win32') {
+    const alias = join(root, 'alias')
+    symlinkSync(dir, alias)
+    configure({ memory_dir: alias })
+    assert.equal((await call('write', join(alias, 'new.md'))).block, true)
+  }
+  const rewritten = join(root, 'my\u00a0notes')
+  configure({ memory_dir: rewritten })
+  assert.equal((await call('write', join(rewritten, 'new.md'))).block, true)
+  configure({ closed: true })
+  const asked = n.asked.length
+  for (const tool of tools) assert.match((await call(tool)).reason, /retired/)
+  assert.equal(n.asked.length, asked)
 })
 
 test('approvals of configured tools go to the phone when it drives the session; pi\'s dialog otherwise; no answer blocks', async (t) => {
@@ -660,7 +927,7 @@ test('a pi in a herdr pane lists the pane and records that it runs in herdr (onc
 test('the companion gives sessions that ran in herdr a resume command, and never wakes them in pi-web', async (t) => {
   const { mkdtempSync, writeFileSync, rmSync } = await import('node:fs')
   const { join } = await import('node:path')
-  const dir = mkdtempSync('/tmp/jpi-unit-')
+  const dir = mkdtempSync(join(tmpdir(), 'jpi-unit-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   const line = (o) => JSON.stringify(o) + '\n'
   const herdrFile = join(dir, 'a_s-herdr.jsonl')
@@ -701,7 +968,7 @@ function withCommands(s) {
   return s
 }
 function store(t) {
-  const dir = mkdtempSync('/tmp/jrt-pistore-')
+  const dir = mkdtempSync(join(tmpdir(), 'jrt-pistore-'))
   t.after(() => rmSync(dir, { recursive: true, force: true }))
   return dir
 }
@@ -721,7 +988,7 @@ test('takes the node\'s version: installs it as current, waits until the process
   await a.fire('agent_start') // a turn runs: not now
   await n.ready
   assert.deepEqual(n.hello.package, { name: PKG, hash: 'the-running-version' })
-  await until('the package installed', () => { try { return readlinkSync(join(dir, 'current')) === v2.hash } catch { return false } })
+  await until('the package installed', () => currentHash(dir) === v2.hash)
   await new Promise((r) => setTimeout(r, 50))
   assert.equal(reloads(a).length + reloads(b).length, 0, 'not while a turn runs')
   assert.equal(host.retired, false)
@@ -746,7 +1013,7 @@ test('a session that cannot run the reload command: installed, nothing sent to t
   host.register(old.pi)
   await a.fire('session_start')
   await old.fire('session_start')
-  await until('installed', () => { try { return readlinkSync(join(dir, 'current')) === n.offer.hash } catch { return false } })
+  await until('installed', () => currentHash(dir) === n.offer.hash)
   await new Promise((r) => setTimeout(r, 50))
   assert.equal(a.pi.sent.length + old.pi.sent.length, 0)
   assert.equal(host.retired, false)
@@ -765,7 +1032,7 @@ test('the companion installs the node\'s version and exits for its supervisor', 
   host2.start()
   await until('exit called', () => exits.length === 1)
   assert.equal(exits[0], n.offer.hash)
-  assert.equal(readlinkSync(join(dir, 'current')), n.offer.hash)
+  assert.equal(currentHash(dir), n.offer.hash)
 })
 
 test('a store lock retries the verified package without fetching it again', async (t) => {
@@ -809,11 +1076,9 @@ test('a newer offer invalidates an older pi lock retry', async (t) => {
   n.offer = newer
   rmSync(lock, { recursive: true, force: true })
   n.peer.close(new Error('a newer node offer arrives'))
-  await until('the newer offer installs', () => {
-    try { return readlinkSync(join(dir, 'current')) === newer.hash } catch { return false }
-  })
+  await until('the newer offer installs', () => currentHash(dir) === newer.hash)
   await new Promise((r) => setTimeout(r, 160))
-  assert.equal(readlinkSync(join(dir, 'current')), newer.hash, 'the older timed retry cannot roll current back')
+  assert.equal(currentHash(dir), newer.hash, 'the older timed retry cannot roll current back')
   assert.equal(n.packageCalls.length, 2)
 })
 
@@ -845,13 +1110,13 @@ test('a rollback hello keeps a stale pi retry from installing while reconnecting
   n.peer.close(new Error('node rollback'))
   await until('the rollback hello is negotiating', () => n.hellos > hellos)
   await new Promise((resolve) => setTimeout(resolve, 160))
-  assert.equal(readlinkSync(join(dir, 'current')), running.hash, 'the cached package cannot install before the replacement hello')
+  assert.equal(currentHash(dir), running.hash, 'the cached package cannot install before the replacement hello')
   n.hello = undefined
   answerHello()
   n.holdHello = undefined
   await until('the rollback hello completed', () => n.hello?.package?.hash === running.hash)
   await new Promise((resolve) => setTimeout(resolve, 20))
-  assert.equal(readlinkSync(join(dir, 'current')), running.hash)
+  assert.equal(currentHash(dir), running.hash)
   assert.equal(n.packageCalls.length, 1)
 })
 
@@ -912,7 +1177,7 @@ test('a valid package whose hash differs from the hello offer is not installed',
   host.start()
   await until('the replacement package answered', () => n.packageCalls.length === 1)
   await new Promise((resolve) => setTimeout(resolve, 80))
-  assert.equal(readlinkSync(join(dir, 'current')), running.hash, 'C is not cached or installed for the B offer')
+  assert.equal(currentHash(dir), running.hash, 'C is not cached or installed for the B offer')
   assert.equal(n.packageCalls.length, 1, 'the mismatched response does not start a retry loop')
 })
 
@@ -1327,4 +1592,315 @@ test('pi history reports complete=false when on-disk enumeration fails (P3 revie
   })
   assert.equal(page.complete, false, 'a failed listAll must not claim the window is fully listed')
   assert.ok(Array.isArray(page.rows))
+})
+
+test('pi history omits disk sessions without a real modified timestamp instead of fabricating now()', async (t) => {
+  const now = Date.now()
+  const day = 864e5
+  const disk = [
+    { id: 'h-missing', path: '/s/h-missing.jsonl', cwd: '/w/app', modified: undefined },
+    { id: 'h-bad-str', path: '/s/h-bad-str.jsonl', cwd: '/w/app', modified: 'not-a-date' },
+    { id: 'h-bad-date', path: '/s/h-bad-date.jsonl', cwd: '/w/app', modified: new Date('invalid') },
+    { id: 'h-out-of-range', path: '/s/h-out-of-range.jsonl', cwd: '/w/app', modified: 8.64e16 },
+    { id: 'h-zero', path: '/s/h-zero.jsonl', cwd: '/w/app', modified: 0 },
+    { id: 'h-valid', path: '/s/h-valid.jsonl', cwd: '/w/app', name: 'Valid session', modified: new Date(now - 2 * day) },
+  ]
+  const { n, host } = await setup(t, { web: true, listDisk: true, disk })
+  host.start()
+  await n.ready
+
+  const page = await n.peer.call('sessions.history', {
+    since: new Date(now - 7 * day).toISOString(),
+    until: new Date(now + day).toISOString(),
+    limit: 50,
+  })
+  assert.equal(page.complete, true)
+  assert.deepEqual(
+    page.rows.map((r) => r.session_id),
+    ['h-valid'],
+    'disk rows without a valid real modified timestamp must not be stamped with Date.now() and leak into the window',
+  )
+})
+
+test('piWebOf honors -H host and pi-web HTTP calls bracket bare IPv6 hosts', async (t) => {
+  assert.deepEqual(
+    piWebOf(['node', '/x/@agegr/pi-web/node_modules/next/dist/bin/next', 'start', '-p', '30199', '-H', '127.0.0.2'], {}),
+    { port: 30199, host: '127.0.0.2', password: undefined },
+  )
+  assert.equal(
+    piWebOf(['node', '/x/@agegr/pi-web/node_modules/next/dist/bin/next', 'start', '-p', '30199', '-H', '::1'], {}).host,
+    '::1',
+  )
+  assert.equal(
+    piWebOf(['node', '/x/@agegr/pi-web/node_modules/next/dist/bin/next', 'start', '-H', '[::]'], {}).host,
+    '127.0.0.1',
+  )
+  assert.equal(
+    piWebOf(['node', 'pi'], { PERSONA_PI_HOST: 'web', PI_WEB_HOSTNAME: '[::]' }).host,
+    '127.0.0.1',
+  )
+
+  const n = await startFakeNode(t)
+  const seenUrls = []
+  const host = createPiHost({
+    SessionManager: { listAll: async () => [], open: () => sessionManager('x', '/', []) },
+    web: { port: 30141, host: '::1' },
+    fetch: async (url) => {
+      // Real fetch parses URLs via WHATWG URL; verify no bare IPv6 host syntax error occurs.
+      const parsed = new URL(url)
+      seenUrls.push(parsed.href)
+      if (parsed.pathname === '/api/agent/debug') return new Response(JSON.stringify({ sessions: [] }), { status: 200 })
+      return new Response(JSON.stringify({ sessionId: 's-v6' }), { status: 200 })
+    },
+    pid: 4242,
+  }, { socketPath: n.path, retryMs: 20, pushDelayMs: 5, approve: ['bash'] })
+  t.after(() => host.stop())
+
+  const a = piSession('s-v6-live')
+  host.register(a.pi)
+  await a.fire('session_start')
+  await n.ready
+  n.resolve = () => ({ allow: true })
+  await a.fire('tool_call', { toolName: 'bash', toolCallId: 'c-v6', input: { command: 'ls' } })
+  await n.peer.call('session.start', { cwd: '/w/app' })
+
+  assert.ok(seenUrls.includes('http://[::1]:30141/api/agent/debug'), `expected bracketed IPv6 debug URL, got ${JSON.stringify(seenUrls)}`)
+  assert.ok(seenUrls.includes('http://[::1]:30141/api/agent/new'), `expected bracketed IPv6 webCall URL, got ${JSON.stringify(seenUrls)}`)
+})
+
+test('session.start forwards attached images for standard and assistant pi-web sessions', async (t) => {
+  const n = await startFakeNode(t)
+  const calls = []
+  let seq = 0
+  const diskSessions = []
+  const smByPath = new Map()
+  const host = createPiHost({
+    SessionManager: {
+      listAll: async () => diskSessions,
+      open: (path) => smByPath.get(path),
+    },
+    web: { port: 30141, host: '127.0.0.1' },
+    fetch: async (url, init) => {
+      const parsed = new URL(url)
+      const body = init?.body ? JSON.parse(init.body) : undefined
+      calls.push({ path: parsed.pathname, body })
+      if (parsed.pathname === '/api/agent/new') {
+        const id = `s-img-${++seq}`
+        const path = `/tmp/${id}.jsonl`
+        const sm = sessionManager(id, body.cwd, [])
+        sm.appendCustomEntry = (customType, data) => sm.entries.push({ type: 'custom', id: `c-${sm.entries.length}`, customType, data })
+        smByPath.set(path, sm)
+        diskSessions.push({ id, path, cwd: body.cwd, modified: new Date() })
+        return new Response(JSON.stringify({ sessionId: id }), { status: 200 })
+      }
+      return new Response(JSON.stringify({ success: true }), { status: 200 })
+    },
+    pid: 4242,
+  }, { listDisk: true, socketPath: n.path, retryMs: 20, pushDelayMs: 5 })
+  t.after(() => host.stop())
+  host.start()
+  await n.ready
+
+  // 1. Standard start with text + image (media_type).
+  await n.peer.call('session.start', {
+    cwd: '/w/app',
+    prompt: 'check this screenshot',
+    images: [{ data: 'aGVsbG8=', media_type: 'image/png' }],
+  })
+  assert.deepEqual(calls.at(-1), {
+    path: '/api/agent/new',
+    body: {
+      cwd: '/w/app',
+      type: 'prompt',
+      message: 'check this screenshot',
+      images: [{ type: 'image', data: 'aGVsbG8=', mimeType: 'image/png' }],
+    },
+  })
+
+  // 2. Standard image-only start (empty prompt).
+  await n.peer.call('session.start', {
+    cwd: '/w/app',
+    prompt: '',
+    images: [{ data: 'c2hvdA==', mime: 'image/webp' }],
+  })
+  assert.deepEqual(calls.at(-1), {
+    path: '/api/agent/new',
+    body: {
+      cwd: '/w/app',
+      type: 'prompt',
+      message: '',
+      images: [{ type: 'image', data: 'c2hvdA==', mimeType: 'image/webp' }],
+    },
+  })
+
+  // 3. Assistant image-only start must still ensure_session, record assistant state, and forward images to send().
+  const beforeAsst = calls.length
+  await n.peer.call('session.start', {
+    cwd: '/w/app',
+    assistant: true,
+    prompt: '',
+    images: [{ data: 'YXNzdA==', media_type: 'image/png' }],
+  })
+  assert.deepEqual(calls.slice(beforeAsst), [
+    { path: '/api/agent/new', body: { cwd: '/w/app', type: 'ensure_session' } },
+    {
+      path: '/api/agent/s-img-3',
+      body: {
+        type: 'prompt',
+        message: '',
+        images: [{ type: 'image', data: 'YXNzdA==', mimeType: 'image/png' }],
+      },
+    },
+  ])
+})
+
+test('piWebOf parses --port/--hostname, equals syntax, last-flag overrides, -- terminator, and valid port bounds', () => {
+  const base = ['node', '/x/@agegr/pi-web/node_modules/next/dist/bin/next', 'start']
+  assert.deepEqual(
+    piWebOf([...base, '--port', '30200', '--hostname', '127.0.0.2'], {}),
+    { port: 30200, host: '127.0.0.2', password: undefined },
+  )
+  assert.deepEqual(
+    piWebOf([...base, '--port=30201', '--hostname=::1'], {}),
+    { port: 30201, host: '::1', password: undefined },
+  )
+  assert.deepEqual(
+    piWebOf([...base, '-p=30202', '-H=127.0.0.3'], {}),
+    { port: 30202, host: '127.0.0.3', password: undefined },
+  )
+  // Wrapper scripts often append overrides after defaults; last flag must win.
+  assert.deepEqual(
+    piWebOf([...base, '-p', '30141', '--port', '30203', '-H', '127.0.0.1', '--hostname=127.0.0.4'], {}),
+    { port: 30203, host: '127.0.0.4', password: undefined },
+  )
+  // Stop parsing flags at --.
+  assert.deepEqual(
+    piWebOf([...base, '-p', '30204', '--', '--port', '39999', '--hostname', '127.0.0.9'], {}),
+    { port: 30204, host: '127.0.0.1', password: undefined },
+  )
+  // A flag without a value must not swallow the next flag as its value.
+  assert.deepEqual(
+    piWebOf([...base, '-H', '-p', '30205'], {}),
+    { port: 30205, host: '127.0.0.1', password: undefined },
+  )
+  assert.deepEqual(
+    piWebOf([...base, '-p', '-H', '127.0.0.5'], {}),
+    { port: 30141, host: '127.0.0.5', password: undefined },
+  )
+  // Out-of-range or non-integer ports fall back to valid PORT env or 30141.
+  assert.deepEqual(
+    piWebOf([...base, '--port', '70000', '--hostname', '0.0.0.0'], { PORT: '30206' }),
+    { port: 30206, host: '127.0.0.1', password: undefined },
+  )
+  assert.deepEqual(
+    piWebOf([...base, '--port=0'], { PORT: '99999' }),
+    { port: 30141, host: '127.0.0.1', password: undefined },
+  )
+})
+
+test('listDisk excludes retired assistant sessions on disk before recent truncation and after close', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-closed-disk-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const openPath = join(dir, 's-open.jsonl')
+  const closedPath = join(dir, 's-closed.jsonl')
+  const openEntries = [{ type: 'custom', id: 'c0', parentId: null, customType: 'persona-assistant-state', data: { mode: 'default', closed: false } }]
+  const closedEntries = [
+    { type: 'custom', id: 'c0', parentId: null, customType: 'persona-assistant-state', data: { mode: 'default', closed: false } },
+    { type: 'custom', id: 'c1', parentId: 'c0', customType: 'persona-assistant-state', data: { mode: 'default', closed: true } },
+  ]
+  const writeJsonl = (p, entries) => writeFileSync(p, entries.map((e) => JSON.stringify(e)).join('\n') + '\n')
+  writeJsonl(openPath, openEntries)
+  writeJsonl(closedPath, closedEntries)
+
+  const openSm = sessionManager('s-open', '/w/app', openEntries)
+  const origAppend = openSm.appendCustomEntry.bind(openSm)
+  openSm.appendCustomEntry = (customType, data) => {
+    origAppend(customType, data)
+    writeJsonl(openPath, openSm.entries)
+  }
+
+  const now = Date.now()
+  const diskRows = [
+    { id: 's-open', path: openPath, cwd: '/w/app', modified: new Date(now - 60_000) },
+    { id: 's-closed', path: closedPath, cwd: '/w/app', modified: new Date(now) },
+  ]
+  const n = await startFakeNode(t)
+  const host = createPiHost({
+    SessionManager: {
+      listAll: async () => diskRows,
+      open: (p) => (p === openPath ? openSm : sessionManager('s-closed', '/w/app', closedEntries)),
+    },
+    web: { port: 30141, host: '127.0.0.1' },
+    pid: 4242,
+  }, { listDisk: true, maxSessions: 1, socketPath: n.path, retryMs: 20, pushDelayMs: 5 })
+  t.after(() => host.stop())
+  host.start()
+  await n.ready
+
+  await until('initial disk sessions pushed', () => Array.isArray(n.last('runtime.sessions')?.sessions))
+  assert.deepEqual(
+    n.last('runtime.sessions').sessions.map((r) => r.session_id),
+    ['s-open'],
+    'closed disk assistant session must be excluded and not consume the maxSessions slot',
+  )
+
+  // Closing the remaining disk assistant session persists closed:true and removes it on the next list push.
+  await n.peer.call('session.close', { session_id: 's-open' })
+  await until('closed disk session removed from list', () => n.last('runtime.sessions')?.sessions?.length === 0)
+})
+
+test('listDisk listSessions bounds fileMeta reads to eligible recent candidates', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'pi-bounded-disk-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const writeJsonl = (p, entries) => writeFileSync(p, entries.map((e) => JSON.stringify(e)).join('\n') + '\n')
+  const closedPath = join(dir, 's-closed.jsonl')
+  const openPath = join(dir, 's-open.jsonl')
+  const extraPath = join(dir, 's-extra.jsonl')
+  const ancientPath = join(dir, 's-ancient.jsonl')
+  writeJsonl(closedPath, [{ type: 'custom', id: 'c0', parentId: null, customType: 'persona-assistant-state', data: { mode: 'default', closed: true } }])
+  writeJsonl(openPath, [{ type: 'custom', id: 'c0', parentId: null, customType: 'persona-assistant-state', data: { mode: 'default', closed: false } }])
+  writeJsonl(extraPath, [])
+  writeJsonl(ancientPath, [])
+
+  const pathAccesses = { 's-closed': 0, 's-open': 0, 's-extra': 0, 's-ancient': 0 }
+  const rowWithTrackedPath = (id, filePath, modified) => ({
+    id,
+    cwd: '/w/app',
+    modified,
+    get path() {
+      pathAccesses[id] += 1
+      return filePath
+    },
+  })
+
+  const now = Date.now()
+  const diskRows = [
+    rowWithTrackedPath('s-closed', closedPath, new Date(now)),
+    rowWithTrackedPath('s-open', openPath, new Date(now - 60_000)),
+    rowWithTrackedPath('s-extra', extraPath, new Date(now - 120_000)),
+    rowWithTrackedPath('s-ancient', ancientPath, new Date(now - 30 * 86400_000)),
+  ]
+  const n = await startFakeNode(t)
+  const host = createPiHost({
+    SessionManager: {
+      listAll: async () => diskRows,
+      open: () => sessionManager('s-open', '/w/app', []),
+    },
+    web: { port: 30141, host: '127.0.0.1' },
+    pid: 4242,
+  }, { listDisk: true, listDays: 7, maxSessions: 1, socketPath: n.path, retryMs: 20, pushDelayMs: 5 })
+  t.after(() => host.stop())
+  host.start()
+  await n.ready
+
+  await until('initial bounded disk sessions pushed', () => Array.isArray(n.last('runtime.sessions')?.sessions))
+  assert.deepEqual(
+    n.last('runtime.sessions').sessions.map((r) => r.session_id),
+    ['s-open'],
+    'closed newest session is skipped and open in-window session fills maxSessions',
+  )
+  // refreshDisk() reads row.path once per entry to index disk.paths; listSessions() must not read
+  // file metadata for out-of-window (s-ancient) or beyond-budget (s-extra) disk sessions.
+  assert.equal(pathAccesses['s-ancient'], 1, 'out-of-window session file must not be read by fileMeta')
+  assert.equal(pathAccesses['s-extra'], 1, 'beyond-budget session file must not be read by fileMeta')
 })

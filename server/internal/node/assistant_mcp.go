@@ -2,14 +2,16 @@ package node
 
 import (
 	"context"
-	"github.com/nwverse/persona/server/internal/compat"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -104,16 +106,6 @@ func mcpHasRequired(p string, requires []string) bool {
 	return ok
 }
 
-// assistantMCPEnv pins Persona's socket root for MCP clients that sanitize the
-// parent environment. The process key still resolves to this node's conversation.
-func assistantMCPEnv(id, home string) map[string]string {
-	env := map[string]string{"PERSONA_ASSISTANT": "1", "PERSONA_SESSION_ID": id}
-	if home != "" {
-		env["PERSONA_HOME"] = home
-	}
-	return env
-}
-
 // assistantMCPServers are the mcpServers entries of the servers in cfg whose command is on this machine, by id, and
 // what they allow and deny as tool rules (mcp__<id>__<tool>). The persona server's own name is never taken.
 func assistantMCPServers(cfg []proto.AssistantMCPServer) (servers map[string]any, allow, deny []string) {
@@ -139,4 +131,48 @@ func assistantMCPServers(cfg []proto.AssistantMCPServer) (servers map[string]any
 		}
 	}
 	return servers, allow, deny
+}
+
+func (n *Node) preparedMCPMounts(cwd string) assistantwire.AssistantMCPMounts {
+	key := assistantPrepareDir(cwd)
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.assistantPrepared[key].mcpMounts
+}
+
+func extensionMCPMounts(all []proto.AssistantMCPServer, pins []assistantwire.ExtensionMCPPin) []proto.AssistantMCPServer {
+	if len(pins) == 0 {
+		return all
+	}
+	return slices.DeleteFunc(slices.Clone(all), func(s proto.AssistantMCPServer) bool {
+		return slices.ContainsFunc(pins, func(pin assistantwire.ExtensionMCPPin) bool {
+			return pin.Mode == assistantwire.CapabilityFolded && pin.Name == s.ID && (pin.ExtensionID == "" || pin.ExtensionID.String() == s.Plugin)
+		})
+	})
+}
+
+// addCustomMCPMounts registers owner-configured servers without borrowing any extension's permission rules.
+func addCustomMCPMounts(servers map[string]any, mounts []assistantwire.MCPServerMount, extensions []proto.AssistantMCPServer) bool {
+	added := false
+	for _, s := range mounts {
+		if s.Name == "" || compat.IsMCPServer(s.Name) || servers[s.Name] != nil ||
+			slices.ContainsFunc(extensions, func(e proto.AssistantMCPServer) bool { return e.ID == s.Name }) {
+			continue
+		}
+		if s.URL != "" {
+			servers[s.Name] = map[string]any{"type": "http", "url": s.URL}
+		} else {
+			args := s.Args
+			if args == nil {
+				args = []string{}
+			}
+			server := map[string]any{"command": s.Command, "args": args}
+			if len(s.Env) != 0 {
+				server["env"] = s.Env
+			}
+			servers[s.Name] = server
+		}
+		added = true
+	}
+	return added
 }

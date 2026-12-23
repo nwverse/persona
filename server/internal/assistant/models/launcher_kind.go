@@ -121,3 +121,50 @@ func (c *Component) readLauncherAgent(ctx context.Context, machine, name string)
 	}
 	return ""
 }
+
+// LauncherRuntimeSource reports the runtime source of launcher name on machine when it is a
+// runtime-sourced connection (RuntimeSource), or "" for native, managed, external, or unknown launchers.
+func (c *Component) LauncherRuntimeSource(ctx context.Context, machine, name string) string {
+	if name == "" || proto.IsExternalLauncher(name) {
+		return ""
+	}
+	if _, managed := c.ManagedNamed(ctx, name); managed {
+		return ""
+	}
+	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	picker, err := c.PickerLaunchers(cctx, machine)
+	if err != nil {
+		return ""
+	}
+	for _, l := range picker {
+		if l.Name == name {
+			if RuntimeSource(l.Source) {
+				return l.Source
+			}
+			return ""
+		}
+	}
+	return ""
+}
+
+// VisitorStartLauncher resolves the route for a visitor start. Only an announced
+// Pi installation on a node that can prepare it without input may choose its ID.
+func (c *Component) VisitorStartLauncher(ctx context.Context, machine, name, engine string, old, piStart bool) (string, string, bool) {
+	if name == "pi" || name == "pi-web" {
+		if piStart && !old {
+			picker, known, err := c.PickerLaunchersKnown(ctx, machine, "")
+			if err == nil && known {
+				for _, l := range picker {
+					if l.Name == name && !l.RemoteAgent && cmp.Or(l.AgentType, l.Agent) == "pi" &&
+						(name == "pi" && MachineSource(l.Source) || name == "pi-web" && l.Source == "pi-files" && l.Assistant) {
+						return "pi", engine, true
+					}
+				}
+			}
+		}
+		return "", engine, true
+	}
+	return c.LauncherAgent(ctx, machine, name), engine, old || name == ClaudeDesktopLauncher ||
+		proto.IsExternalLauncher(name) || c.LauncherRuntimeSource(ctx, machine, name) != ""
+}

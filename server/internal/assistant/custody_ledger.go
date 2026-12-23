@@ -1,25 +1,29 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
+	"errors"
 	"maps"
 	"slices"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/custody"
 	"github.com/nwverse/persona/server/internal/assistant/custody/custodyadapt"
-	"github.com/nwverse/persona/server/internal/assistant/spaceprofile/spaceprofileadapt"
+	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
+	"github.com/nwverse/persona/server/internal/assistant/supervisors/supervisionstore"
 	"github.com/nwverse/persona/server/internal/db"
 	kitoutcome "github.com/nwverse/persona/server/internal/domainkit/outcome" // the package's tests declare an outcome
+	"github.com/nwverse/persona/server/internal/i18n"
 )
 
-// Custody: who answers for a dispatched agent (the unified dispatch and supervision design, section 3.3; package
-// custody). Every launch path records the party that started an agent in one table (assistant_custody), next to the
+// Custody: who answers for a dispatched agent (package custody). Every launch path records the party that started an
+// agent in one table (assistant_custody), next to the
 // records it already kept: the in-memory subagent index (A2A, dispatch and task_spawn links, subagent_index.go) and a
 // to-do's supervision. Reads go through custodyRows, which takes the stored record first and the older records after
 // it, so agents started before the table existed resolve the same way. The chain an agent's cards climb is
-// custodyChain: the agents that started it, the conversation that dispatched it, the supervisor its space's
-// configuration names (spaceSupervisor), and main. The owner is never on it.
+// custodyChain: the agents that started it, the conversation that dispatched it, the active supervisor of its
+// space, and main. The owner is never on it.
 //
 // A to-do's agents answer to the to-do's current supervisor while supervision still keeps its own record (a
 // supervisor moves without touching custody): the read takes the to-do's supervisor for an agent the to-do holds, and
@@ -31,10 +35,6 @@ const custodyDepth = 8
 
 // custodyWriteTimeout bounds a custody write made on a launch path that holds no request context of its own.
 const custodyWriteTimeout = 2 * time.Second
-
-// custodyUnsetMain is a non-matching placeholder passed to custody.NewLedger when Settings.Main is unset (for example
-// in unit tests), so direct custody parents and space leads still authorize without matching any real conversation.
-const custodyUnsetMain = "\x00unset-main"
 
 type custodyStore interface {
 	PutCustody(ctx context.Context, r db.CustodyRow) error
@@ -81,12 +81,15 @@ func (s *Service) noteTodoCustody(ctx context.Context, todoID, machine, session,
 	if !ok {
 		return
 	}
-	parent := supervisorOf(t)
-	if parent == "" {
-		parent = t.Origin
+	kind, mid, sid := todoCustodyParent(cmp.Or(supervisorOf(t), t.Origin))
+	s.noteCustody(ctx, db.CustodyRow{ChildMachine: machine, ChildSession: session, ParentKind: kind, ParentMachine: mid, ParentSession: sid, Origin: "todo", TodoID: todoID})
+}
+
+func todoCustodyParent(ref string) (string, string, string) {
+	if machine, session, ok := parseLeaderRef(ref); ok {
+		return db.CustodyParentAgent, machine, session
 	}
-	s.noteCustody(ctx, db.CustodyRow{ChildMachine: machine, ChildSession: session, ParentKind: db.CustodyParentConversation,
-		ParentSession: parent, Origin: "todo", TodoID: todoID})
+	return db.CustodyParentConversation, "", ref
 }
 
 // custodyParentKind tells whether the party machine/session that started an agent is an assistant conversation or an
@@ -94,7 +97,7 @@ func (s *Service) noteTodoCustody(ctx context.Context, todoID, machine, session,
 // leaders are conversations; a session the node lists says what it is; a session a launch or an open to-do names is an
 // agent. A party none of them tells is read as a conversation, the usual dispatcher; its machine is kept either way.
 func (s *Service) custodyParentKind(ctx context.Context, machine, session string) string {
-	if machine == "" || s.isMain(ctx, session) || s.isLeader(ctx, session) {
+	if role := s.supervisionRoleOf(ctx, session); machine == "" || role.IsMain() || role.IsLeader() {
 		return db.CustodyParentConversation
 	}
 	if s.listedAssistant(machine, session) {
@@ -119,20 +122,23 @@ func (s *Service) custodyParentKind(ctx context.Context, machine, session string
 // (its current supervisor), the stored custody record, then the subagent index (A2A, dispatch and task_spawn links
 // kept before the table existed).
 func (s *Service) custodyRows(ctx context.Context, machine, session string) []db.CustodyRow {
-	if machine == "" || session == "" {
+	if machine == "" || session == "" || (ctx != nil && ctx.Err() != nil) {
 		return nil
 	}
 	var rows []db.CustodyRow
 	var stored *db.CustodyRow
 	if st := s.custodyStore(); st != nil {
-		r, err := st.Custody(ctx, machine, session)
-		if err != nil {
-			s.logf("custody: read %s/%s: %v", machine, session, err)
+		r, ok := supervisionstore.ReadCustodyRow(ctx, &s.fleet.custodyGate, machine, session, st.Custody, s.logf)
+		if !ok {
+			return nil
 		}
 		if r != nil && r.ParentKind == db.CustodyParentAgent && s.listedAssistant(r.ParentMachine, r.ParentSession) {
 			r.ParentKind = db.CustodyParentConversation // written while unmarked node rows read conversations as agents
 		}
 		stored = r
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return nil
 	}
 	if r, ok := s.custodyOfTodo(ctx, machine, session, stored); ok {
 		rows = append(rows, r)
@@ -165,19 +171,16 @@ func (s *Service) custodyOfTodo(ctx context.Context, machine, session string, st
 	s.todos.mu.RLock()
 	id := s.todos.activeBySession[[2]string{machine, session}]
 	t := s.todos.todos[id]
-	parent, origin := "", ""
+	var parent string
 	if t != nil {
-		parent, origin = supervisorOf(*t), t.Origin
+		parent = cmp.Or(supervisorOf(*t), t.Origin)
 	}
 	s.todos.mu.RUnlock()
-	if parent == "" {
-		parent = origin
-	}
 	if id == "" || parent == "" {
 		return db.CustodyRow{}, false
 	}
-	return db.CustodyRow{ChildMachine: machine, ChildSession: session, ParentKind: db.CustodyParentConversation,
-		ParentSession: parent, Origin: "todo", TodoID: id}, true
+	kind, mid, sid := todoCustodyParent(parent)
+	return db.CustodyRow{ChildMachine: machine, ChildSession: session, ParentKind: kind, ParentMachine: mid, ParentSession: sid, Origin: "todo", TodoID: id}, true
 }
 
 // custodyChain is the chain the cards of the agent machine/session climb, and whether one could be told: an agent no
@@ -191,6 +194,9 @@ func (s *Service) custodyChain(ctx context.Context, machine, session string) (cu
 
 func (s *Service) custodyConversationChain(ctx context.Context, conversation string) (custody.Chain, bool) {
 	var zero custody.Chain
+	if ctx != nil && ctx.Err() != nil {
+		return zero, false
+	}
 	main := s.settings(ctx).Main
 	if main == "" || conversation == "" {
 		return zero, false
@@ -202,27 +208,15 @@ func (s *Service) custodyConversationChain(ctx context.Context, conversation str
 }
 
 func (s *Service) custodyFacts(ctx context.Context, machine, session string) (string, custodyadapt.Facts) {
+	if ctx != nil && ctx.Err() != nil {
+		return "", custodyadapt.Facts{}
+	}
 	main := s.settings(ctx).Main
-	var rows []db.CustodyRow
-	conversations := map[string]bool{}
-	seen := map[[2]string]bool{}
-	m, sid := machine, session
-	for range custodyDepth {
-		if seen[[2]string{m, sid}] {
-			break
-		}
-		seen[[2]string{m, sid}] = true
-		found := s.custodyRows(ctx, m, sid)
-		if len(found) == 0 {
-			break
-		}
-		rows = append(rows, found...)
-		first := found[0]
-		if first.ParentKind != db.CustodyParentAgent {
-			conversations[first.ParentSession] = true
-			break
-		}
-		m, sid = first.ParentMachine, first.ParentSession
+	rows, conversations := supervisionstore.WalkCustodyChain(ctx, custodyDepth, machine, session, s.custodyRows, func(r db.CustodyRow) (bool, string, string) {
+		return r.ParentKind == db.CustodyParentAgent, r.ParentMachine, r.ParentSession
+	})
+	if ctx != nil && ctx.Err() != nil {
+		return main, custodyadapt.Facts{}
 	}
 	var facts custodyadapt.Facts
 	for _, r := range rows {
@@ -233,49 +227,79 @@ func (s *Service) custodyFacts(ctx context.Context, machine, session string) (st
 	return main, facts
 }
 
-// custodyPlaces adds to facts the spaces of conversations and each space's supervisor: the one its configuration names
-// (SpaceProfile's supervision, spaceSupervisor), which answers for every conversation's agents there. A space that names
-// none has no such level: its chain goes from the conversation to main. Leads go first (custody.NewLedger keeps the
-// first lead).
+// custodyPlaces resolves every lead from one snapshot.
 func (s *Service) custodyPlaces(ctx context.Context, conversations map[string]bool, facts *custodyadapt.Facts) {
+	if ctx != nil && ctx.Err() != nil {
+		return
+	}
 	main := s.settings(ctx).Main
 	ids := slices.DeleteFunc(slices.Sorted(maps.Keys(conversations)), func(id string) bool { return id == "" || id == main })
 	if len(ids) == 0 {
 		return
 	}
 	told := s.conversationSpaces(ctx, ids)
-	for _, id := range ids {
-		if t := told[id]; !t.known || t.space == "" {
-			continue
-		}
-		space := told[id].space
-		lead := s.spaceSupervisor(ctx, space)
-		if lead != "" && lead != main {
-			facts.Place(lead, space, true)
-		}
-		if lead != id {
-			facts.Place(id, space, false)
-		}
-	}
+	s.supervisors(ctx).Place(ctx, ids, func(id string) (string, bool) {
+		t := told[id]
+		return t.space, t.known
+	}, facts.Place)
 }
 
-// spaceLeadAbove is the supervisor of conversation self's space when that is another conversation than self and main:
-// the rung above a space's conversation on its chain; "" otherwise.
-func (s *Service) spaceLeadAbove(ctx context.Context, self string) string {
-	space := s.conversationSpaces(ctx, []string{self})[self].space
-	if lead := s.spaceSupervisor(ctx, space); space != "" && lead != self && lead != s.settings(ctx).Main {
-		return lead
-	}
-	return ""
+func (s *Service) supervisors(ctx context.Context) supervisionstore.Directory {
+	cfg := s.settings(ctx)
+	return supervisionstore.Open(s.store(), cfg.Main, cfg.BackgroundSupervisor, func(ctx context.Context, id string) bool {
+		origin, guest := s.conversationAgyRestriction(ctx, id)
+		_, _, external, err := s.externalAgentOriginOf(ctx, "", id)
+		source, _, _, _, _, sourceErr := s.conversationOriginOf(ctx, "", id)
+		return guest || origin == OriginInbox || external || err != nil || sourceErr != nil ||
+			supervisionstore.RestrictedOrigin(source) || s.activeTodoOf(cfg.MachineID, id) != "" || isRouterSessionRestricted(ctx, s, id)
+	}).Shared(&s.directions.seats, cfg.Leaders, func(ctx context.Context, add func(string, string, string)) {
+		for _, e := range s.tracks(ctx) {
+			if !e.Archived {
+				add(e.Slug, e.Supervisor, e.Title)
+			}
+		}
+	}, func(ctx context.Context, before, after []string) {
+		s.prefs.profile.Expire()
+		s.tracksChanged()
+		for _, id := range before {
+			s.handOverEndedSeat(ctx, id)
+		}
+		// Space-only conversations keep their fingerprint in the role supplement.
+		spaceOnly := func(id string) bool { return s.directionOf(id) == nil }
+		s.directionRolesChanged(ctx, slices.DeleteFunc(before, spaceOnly), slices.DeleteFunc(after, spaceOnly))
+		s.mcpChanges.Notify()
+	})
 }
 
-// spaceSupervisor is the conversation space's configuration names as its supervisor (spaceprofile), "" for none.
-func (s *Service) spaceSupervisor(ctx context.Context, space string) string {
-	e, ok := s.trackEntryOf(ctx, space)
-	if !ok {
-		return ""
-	}
-	return spaceprofileadapt.ReadSupervision(e.Config.Supervision, string(e.Override)).Supervisor
+func (s *Service) migrateSupervisors(ctx context.Context) {
+	s.supervisors(ctx).Migrate(ctx, func(slug string, err error) {
+		s.logf("space supervisor migration %q: %v", slug, err)
+		if main := s.settings(ctx).Main; main != "" && errors.Is(err, supervisionstore.ErrAssignment) {
+			s.relayOrQueue(ctx, main, relayMsg{From: "supervisors", FromTitle: "Persona", Tool: taskEndTool, WakeReason: "supervisor_migration:" + slug, Text: i18n.T(s.lang(ctx), "assistant-supervisors.warning", i18n.Args{"space": slug}), At: time.Now().UTC()})
+		}
+	})
+	s.tracksChanged()
+}
+
+func (s *Service) supervisionRoleOf(ctx context.Context, id string) supervisionrole.Role {
+	return s.supervisors(ctx).SupervisionRoleOf(ctx, id)
+}
+
+func (s *Service) activeSupervisor(ctx context.Context, id string) (supervisionstore.Record, bool) {
+	return s.supervisors(ctx).ActiveSupervisor(ctx, id)
+}
+
+func (s *Service) spaceSupervisorOf(ctx context.Context, slug string) (supervisionstore.Record, bool) {
+	return s.supervisors(ctx).SpaceSupervisorOf(ctx, slug)
+}
+
+func (s *Service) supervisionChainAbove(ctx context.Context, id string) []string {
+	space, _ := s.conversationSpace(ctx, id)
+	return s.supervisors(ctx).SupervisionChainAbove(ctx, id, space)
+}
+
+func (s *Service) canGovern(ctx context.Context, id string, t supervisionstore.Target) bool {
+	return s.supervisors(ctx).CanGovern(ctx, id, t)
 }
 
 // custodyLevels is the chain of the agent machine/session as rows, nearest first; nil when no record names it.
@@ -298,7 +322,7 @@ func (s *Service) custodyCallerRecord(ctx context.Context, callerMachine, caller
 
 // custodyAuthorize decides whether caller may perform action on targetMachine/targetSession (running in optional
 // targetSpace): custody ancestors, the space lead, and main are allowed directly without user confirmation; others
-// defer to space defaults for list/read or require user confirmation for mutating actions (design section 3.3.3).
+// defer to space defaults for list/read or require user confirmation for mutating actions.
 func (s *Service) custodyAuthorize(ctx context.Context, callerMachine, callerSession, targetMachine, targetSession, targetSpace string, action custody.Action) custody.Access {
 	if callerSession == "" {
 		if action == custody.ActionList() || action == custody.ActionRead() {
@@ -307,12 +331,9 @@ func (s *Service) custodyAuthorize(ctx context.Context, callerMachine, callerSes
 		return custody.AccessConfirm()
 	}
 	main, facts := s.custodyFacts(ctx, targetMachine, targetSession)
-	if main == "" {
-		main = custodyUnsetMain
-	}
 	caller := s.custodyCallerRecord(ctx, callerMachine, callerSession)
 	target := custodyadapt.Record{Kind: db.CustodyParentAgent, Machine: targetMachine, Session: targetSession}
-	return facts.Authorize(main, caller, target, targetSpace, action)
+	return supervisionstore.CustodyAuthorize(&facts, main, caller, target, targetSpace, action)
 }
 
 // custodyIsDescendant says whether targetMachine/targetSession is caller's own custody descendant: dispatched or
@@ -324,56 +345,8 @@ func (s *Service) custodyIsDescendant(ctx context.Context, callerMachine, caller
 		return false
 	}
 	main, facts := s.custodyFacts(ctx, targetMachine, targetSession)
-	if main == "" {
-		main = custodyUnsetMain
-	}
-	child := custodyadapt.Record{Kind: db.CustodyParentAgent, Machine: targetMachine, Session: targetSession}
-	chain, f := kitoutcome.Unpack(facts.Resolve(main, child))
-	if f != nil {
-		return false
-	}
-	caller := s.custodyCallerRecord(ctx, callerMachine, callerSession)
-	hasNonMainOwner := false
-	for _, lvl := range custodyadapt.Levels(chain) {
-		switch lvl.Kind {
-		case "agent":
-			if caller.Kind == db.CustodyParentAgent && caller.Machine == lvl.Machine && caller.Session == lvl.Session {
-				return true
-			}
-		case "session", "lead":
-			hasNonMainOwner = true
-			if caller.Kind == db.CustodyParentConversation && caller.Session == lvl.Session {
-				return true
-			}
-		case "main":
-			if !hasNonMainOwner && caller.Kind == db.CustodyParentConversation && caller.Session == lvl.Session {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-// custodySpaceOfAgent returns the space of the dispatching conversation on machine/session's custody chain, or "" when
-// the agent has no custody record or its dispatching conversation is in the main space.
-func (s *Service) custodySpaceOfAgent(ctx context.Context, machine, session string) string {
-	main, facts := s.custodyFacts(ctx, machine, session)
-	if main == "" {
-		main = custodyUnsetMain
-	}
-	child := custodyadapt.Record{Kind: db.CustodyParentAgent, Machine: machine, Session: session}
-	chain, f := kitoutcome.Unpack(facts.Resolve(main, child))
-	if f != nil {
-		return ""
-	}
-	for _, lvl := range custodyadapt.Levels(chain) {
-		if lvl.Kind == "session" || lvl.Kind == "lead" {
-			if sp, ok := s.selfSpace(ctx, lvl.Session); ok && sp != "" {
-				return sp
-			}
-		}
-	}
-	return ""
+	return supervisionstore.CustodyIsDescendant(&facts, main, s.custodyCallerRecord(ctx, callerMachine, callerSession),
+		custodyadapt.Record{Kind: db.CustodyParentAgent, Machine: targetMachine, Session: targetSession})
 }
 
 // custodyCovers says whether the caller (a conversation, named by its session id with no machine, or an agent
@@ -387,10 +360,5 @@ func (s *Service) custodyCovers(ctx context.Context, callerMachine, callerSessio
 		return true
 	}
 	chain, ok := s.custodyChain(ctx, machine, session)
-	if !ok {
-		return false
-	}
-	caller := s.custodyCallerRecord(ctx, callerMachine, callerSession)
-	party, f := kitoutcome.Unpack(custodyadapt.Party(caller))
-	return f == nil && chain.Covers(party)
+	return ok && supervisionstore.CustodyCovers(chain, s.custodyCallerRecord(ctx, callerMachine, callerSession))
 }

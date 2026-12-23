@@ -2,14 +2,28 @@ import type { PastedBlock } from "../../lib/composer-pasted";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { t } from "../../i18n";
-import { base64File, releaseAttachments } from "../../lib/attachments";
+import { base64File } from "../../lib/attachments";
 import { useCloseOnBack } from "../../lib/back-close";
 import { addFiles, MAX_FILES } from "../../lib/composer-files";
-import type { Attachment } from "../../lib/composer-images";
 import { setCommentImages, type CommentImagePicker, type DraftImage } from "../../lib/drafts";
 import { composerEntryDrop, parseEntry } from "../../lib/entry-drag";
 import { uuid } from "../../lib/format";
+import {
+  canMarkUp,
+  cancelPreparingComposerImage,
+  finishPreparingComposerImage,
+  fromDraftImage,
+  getComposerImages,
+  preparingComposerImageKey,
+  setComposerImages,
+  stageOnAdd,
+  startPreparingComposerImage,
+  withMarkedUp,
+  type SlicedImage,
+} from "../../lib/composer-images";
+import type { EditState } from "../../lib/image-edit";
 import { MAX_PICTURE_SOURCE, type ImageLimits } from "../../lib/image-limits";
+import { fittingPrefix, type SliceRoom } from "../../lib/image-slices";
 import { enterSends, hasFinePointer, NARROW, useMedia } from "../../lib/viewport";
 import { useComposition } from "../../lib/ime";
 import { editorText, type InlineDocument, type InlineSelection } from "../../lib/inline-mentions";
@@ -24,15 +38,34 @@ import type { InlineMentionInputHandle } from "./InlineMentionInput";
 
 /** A picked picture made ready for a message (scaled down as on the iPhone, lib/image-scale.ts), or null when
  *  the page cannot read it or bring it under the limits: it goes as a file. */
-export async function fitDraftImage(file: File, limits: ImageLimits): Promise<DraftImage | null> {
+export async function fitDraftImage(
+  file: File,
+  limits: ImageLimits,
+  scale?: Promise<typeof import("../../lib/image-scale")>,
+): Promise<DraftImage | null> {
   if (file.size > MAX_PICTURE_SOURCE) return null;
-  const { fitPicture } = await import("../../lib/image-scale");
+  const { fitPicture } = await (scale ?? import("../../lib/image-scale"));
   const fit = await fitPicture(file, limits);
   return fit && { ...fit, name: file.name || "image.png" };
 }
 
-export async function readImage(file: File, limits: ImageLimits) {
-  const image = await fitDraftImage(file, limits);
+/** fitDraftImage for the chat's composer, given the room its message has left: a long picture comes back as its slices
+ *  (lib/image-slices.ts, #35106), or as the overflow when not even its first slice fits. */
+export async function fitComposerImage(
+  file: File,
+  limits: ImageLimits,
+  room: SliceRoom,
+  scale?: Promise<typeof import("../../lib/image-scale")>,
+): Promise<(SlicedImage | { overflow: ImageOverflow; sliceTotal: number }) | null> {
+  if (file.size > MAX_PICTURE_SOURCE) return null;
+  const { fitPicture } = await (scale ?? import("../../lib/image-scale"));
+  const fit = await fitPicture(file, limits, undefined, room);
+  if (!fit || "overflow" in fit) return fit;
+  return { ...fit, name: file.name || "image.png" };
+}
+
+export async function readImage(file: File, limits: ImageLimits, scale?: Promise<typeof import("../../lib/image-scale")>) {
+  const image = await fitDraftImage(file, limits, scale);
   return image && { ...image, id: uuid(), url: URL.createObjectURL(file), original: file };
 }
 
@@ -81,58 +114,165 @@ export function spillDraftImage(target: ImageTarget, { name, mime, data }: Draft
   batch[why].push(base64File(name, mime, data));
 }
 
-export async function addPickedFiles(picked: File[], target: ImageTarget, {
-  current, reading, roomForImage, attach,
+export interface PickedEntry {
+  file: File;
+  preparingId?: string;
+}
+
+export async function addPickedFiles(picked: readonly (File | PickedEntry)[], target: ImageTarget, {
+  current,
+  roomForImage,
+  startPreparing = (file, key = target.draftKey) => startPreparingComposerImage(key, file),
+  attachPreparing,
+  onAttached,
+  cancelPreparing = cancelPreparingComposerImage,
+  preparingKey = preparingComposerImageKey,
+  resolveKey,
+  imageScale,
+  sliceRoom,
 }: {
   current: () => boolean;
-  reading: { current: number };
-  roomForImage: (size: number) => "ok" | ImageOverflow;
-  attach: (image: Attachment) => void;
+  roomForImage: (size: number, excludePreparing?: number, key?: string) => "ok" | ImageOverflow;
+  startPreparing?: (file: File, key?: string) => { id: string } | null;
+  attachPreparing?: (id: string, image: SlicedImage, original: File) => boolean;
+  onAttached?: (targetKey: string | undefined, stageId: string | undefined) => void;
+  cancelPreparing?: (id: string) => void;
+  preparingKey?: (id: string) => string | undefined;
+  resolveKey?: () => string;
+  imageScale?: Promise<typeof import("../../lib/image-scale")>;
+  /** The room a message has left, as roomForImage counts it: given, a long picture is cut into slices (#35106). */
+  sliceRoom?: (excludePreparing: number, key: string) => SliceRoom;
 }) {
+  const finishAttach = attachPreparing ?? ((id: string, image: SlicedImage, original: File) => {
+    const targetKey = preparingComposerImageKey(id);
+    const ready = finishPreparingComposerImage(id, image, original);
+    if (!ready) return false;
+    onAttached?.(targetKey, stageOnAdd(ready));
+    return true;
+  });
   const { draftKey, machineId, uploadDest, limits } = target;
-  const spill = { count: [] as File[], bytes: [] as File[] };
-  const others: File[] = [];
-  for (const file of picked) {
-    if (!current()) return;
-    if (!file.type.startsWith("image/")) {
-      if (machineId) others.push(file);
-      else toast(t("chat-composeroverlays.images_only"), "error");
-      continue;
+  let activeKey = draftKey;
+  const currentTargetKey = () => resolveKey?.() ?? activeKey;
+  const entries = picked.map((entry) => (entry instanceof File ? { file: entry } : entry));
+  const spills = new Map<string, Record<ImageOverflow, File[]>>();
+  const others = new Map<string, File[]>();
+  const pushSpill = (key: string, why: ImageOverflow, file: File) => {
+    let bucket = spills.get(key);
+    if (!bucket) {
+      bucket = { count: [], bytes: [] };
+      spills.set(key, bucket);
     }
-    if (roomForImage(0) === "count") {
-      spill.count.push(file);
-      continue;
+    bucket[why].push(file);
+  };
+  const pushOther = (key: string, file: File) => {
+    const list = others.get(key);
+    if (list) list.push(file);
+    else others.set(key, [file]);
+  };
+  const cancelRemaining = (from: number) => {
+    for (let i = from; i < entries.length; i++) {
+      const id = entries[i].preparingId;
+      if (id) cancelPreparing(id);
     }
-    reading.current++;
-    let image: Attachment | null;
-    try {
-      image = await readImage(file, limits());
-    } finally {
-      reading.current--;
-    }
+  };
+  for (let i = 0; i < entries.length; i++) {
+    const { file } = entries[i];
+    let activePreparingId = entries[i].preparingId;
     if (!current()) {
-      if (image) releaseAttachments([image]);
+      cancelRemaining(i);
       return;
     }
+    if (!activePreparingId) {
+      const targetKey = currentTargetKey();
+      if (!file.type.startsWith("image/")) {
+        if (machineId) pushOther(targetKey, file);
+        else toast(t("chat-composeroverlays.images_only"), "error");
+        continue;
+      }
+      if (file.size > MAX_PICTURE_SOURCE) {
+        if (machineId) pushOther(targetKey, file);
+        else showImageAttachmentError(file);
+        continue;
+      }
+      if (roomForImage(0, 0, targetKey) === "count") {
+        pushSpill(targetKey, "count", file);
+        continue;
+      }
+      // A slot freed mid-batch (for example after cancelling a preparing tile): track this image too so Send stays gated.
+      activePreparingId = startPreparing(file, targetKey)?.id;
+      if (!activePreparingId) continue;
+    }
+    const beforeKey = preparingKey(activePreparingId);
+    if (!beforeKey) continue;
+    activeKey = beforeKey;
+    let image: SlicedImage | { overflow: ImageOverflow; sliceTotal: number } | null = null;
+    try {
+      image = sliceRoom
+        ? await fitComposerImage(file, limits(), sliceRoom(1, beforeKey), imageScale)
+        : await fitDraftImage(file, limits(), imageScale);
+    } catch {
+      image = null;
+    }
+    const key = preparingKey(activePreparingId);
+    if (!current()) {
+      cancelPreparing(activePreparingId);
+      cancelRemaining(i + 1);
+      return;
+    }
+    if (!key) continue;
+    activeKey = key;
     if (!image) {
-      if (machineId) others.push(file);
+      cancelPreparing(activePreparingId);
+      if (machineId) pushOther(key, file);
       else showImageAttachmentError(file);
       continue;
     }
-    const room = roomForImage(image.data.length);
-    if (room === "ok") attach(image);
-    else {
-      releaseAttachments([image]);
-      spill[room].push(file);
+    if ("overflow" in image) {
+      // not even the first slice of a long picture fits: it goes as a picture past the limits does
+      cancelPreparing(activePreparingId);
+      pushSpill(key, image.overflow, file);
+      continue;
+    }
+    if (image.slices && sliceRoom) {
+      // the room was taken before the slices were made; a picture added meanwhile can leave less of it
+      const left = sliceRoom(1, key);
+      const kept = fittingPrefix(image.slices.map((slice) => slice.data.length), left);
+      if (!kept) {
+        cancelPreparing(activePreparingId);
+        pushSpill(key, left.count < 1 ? "count" : "bytes", file);
+        continue;
+      }
+      const slices = image.slices.slice(0, kept);
+      const total = image.sliceTotal ?? slices.length;
+      if (finishAttach(activePreparingId, { ...image, ...slices[0], slices }, file) && kept < total) {
+        toast(t("chat-composeroverlays.long_image_partial", { count: kept, total }));
+      }
+      continue;
+    }
+    const room = roomForImage(image.data.length, 1, key);
+    if (room === "ok") {
+      finishAttach(activePreparingId, image, file);
+    } else {
+      cancelPreparing(activePreparingId);
+      pushSpill(key, room, file);
     }
   }
   if (!current()) return;
-  spillImageFiles(target, spill.count, "count");
-  spillImageFiles(target, spill.bytes, "bytes");
-  if (machineId && others.length) {
-    const result = addFiles(draftKey, machineId, others, uploadDest);
-    if (result.tooMany) toast(t("chat-composeroverlays.too_many_files", { max: MAX_FILES }), "error");
-    if (result.tooBig.length) toast(t("chat-composer.file_too_large"), "error");
+  for (const [key, bucket] of spills) {
+    const keyTarget = key === draftKey ? target : { ...target, draftKey: key };
+    spillImageFiles(keyTarget, bucket.count, "count");
+    spillImageFiles(keyTarget, bucket.bytes, "bytes");
+  }
+  if (machineId) {
+    let anyTooMany = false;
+    let anyTooBig = false;
+    for (const [key, list] of others) {
+      const result = addFiles(key, machineId, list, uploadDest);
+      if (result.tooMany) anyTooMany = true;
+      if (result.tooBig.length) anyTooBig = true;
+    }
+    if (anyTooMany) toast(t("chat-composeroverlays.too_many_files", { max: MAX_FILES }), "error");
+    if (anyTooBig) toast(t("chat-composer.file_too_large"), "error");
   }
 }
 
@@ -144,29 +284,29 @@ export function resolveEntryDrop(raw: string, target: { mid?: string; cwd?: stri
   else onPaste(drop.text.slice(1, -1));
 }
 
-export async function runCommentImagePicker({
-  target,
-  files,
-  signal,
-  draftKey,
-  limits,
-  roomForImage,
-  imageRoomError,
-  commentReads,
-  releaseLoader,
-  current,
-}: {
-  target: Parameters<CommentImagePicker>[0];
-  files: File[];
-  signal: AbortSignal;
-  draftKey: string;
-  limits: () => ImageLimits;
-  roomForImage: (size: number) => "ok" | "count" | "bytes";
-  imageRoomError: (why: "count" | "bytes") => void;
-  commentReads: Set<object>;
-  releaseLoader: () => void;
-  current: (id: string | undefined) => boolean;
-}) {
+export const pickComposerFiles = (
+  picked: readonly (File | PickedEntry)[],
+  target: ImageTarget,
+  current: () => boolean,
+  roomForImage: (size: number, excludePreparing?: number, key?: string) => "ok" | ImageOverflow,
+  onAttached: (targetKey: string | undefined, stageId: string | undefined) => void,
+  resolveKey: () => string,
+  imageScale: Promise<typeof import("../../lib/image-scale")> | undefined,
+  sliceRoom: (excludePreparing: number, key: string) => SliceRoom,
+) => addPickedFiles(picked, target, { current, roomForImage, onAttached, resolveKey, imageScale, sliceRoom });
+
+export async function runCommentImagePicker(
+  target: Parameters<CommentImagePicker>[0],
+  files: File[],
+  signal: AbortSignal,
+  draftKey: string,
+  limits: () => ImageLimits,
+  roomForImage: (size: number) => "ok" | "count" | "bytes",
+  commentReads: Set<object>,
+  releaseLoader: () => void,
+  current: (id: string | undefined) => boolean,
+) {
+  const imageRoomError = (why: "count" | "bytes") => showImageRoomError(why, limits());
   releaseLoader();
   let id = typeof target === "string" ? target : undefined;
   for (const file of files) {
@@ -228,7 +368,31 @@ type PasteProps = {
   onRemove: (id: string) => void;
   onExpand: (id: string, text: string) => void;
 };
-type ImageStageOverlayProps = { imageStage: ComposerImageStageProps };
+export function updateMarkedUpAttachment(
+  draftKey: string,
+  canWrite: () => boolean,
+  id: string,
+  img: DraftImage,
+  state: EditState,
+) {
+  if (!canWrite()) return;
+  const images = getComposerImages(draftKey);
+  const old = images.find((a) => a.id === id);
+  // a long picture is never marked up: the edit would send it whole, without its slices (#35218)
+  if (!old || !canMarkUp(old)) return;
+  // the picture as it came stays the source (the first edit's tile URL, kept); the earlier result goes
+  const source = old.edited?.source ?? old.url;
+  const updated = fromDraftImage(img, old.id, { source, ...state }, old.original);
+  setComposerImages(draftKey, withMarkedUp(images, id, updated));
+}
+
+type ImageStageOverlayProps = {
+  imageStage: Omit<ComposerImageStageProps, "onUpdateAttachment"> & {
+    onUpdateAttachment?: ComposerImageStageProps["onUpdateAttachment"];
+    draftKey?: string;
+    canWriteDraft?: () => boolean;
+  };
+};
 type ConfirmOverlayProps = {
   confirm: {
     word: string;
@@ -238,10 +402,20 @@ type ConfirmOverlayProps = {
   onClose: () => void;
 };
 
+function imageStageProps(stage: ImageStageOverlayProps["imageStage"]): ComposerImageStageProps {
+  const { draftKey, canWriteDraft, onUpdateAttachment, ...rest } = stage;
+  return {
+    ...rest,
+    onUpdateAttachment:
+      onUpdateAttachment ??
+      ((id, img, state) => draftKey && canWriteDraft && updateMarkedUpAttachment(draftKey, canWriteDraft, id, img, state)),
+  };
+}
+
 /** Conditional composer extras share one chunk and one first-screen loader. */
 export function ComposerOverlay(props: ExpandedProps | SuggestionProps | PasteProps | ImageStageOverlayProps | ConfirmOverlayProps | { dropHint: true }) {
   if ("dropHint" in props) return <DropHint />;
-  if ("imageStage" in props) return <ComposerImageStage {...props.imageStage} />;
+  if ("imageStage" in props) return <ComposerImageStage {...imageStageProps(props.imageStage)} />;
   if ("confirm" in props) return <ConfirmDialog {...props} />;
   if ("pastedBlocks" in props) return <PastedBlocks {...props} />;
   return "value" in props ? <ExpandedComposer {...props} /> : <SuggestionPill {...props} />;
@@ -298,7 +472,7 @@ function PastedChip({ text, onRemove, onExpand }: { text: string; onRemove: () =
   const label = t("chat-composeroverlays.pasted_chip", { count: text.length });
   return (
     <span data-pasted-chip className={cx(
-      "inline-flex h-6.5 max-w-full items-center gap-1 rounded-control border px-2 text-label transition-colors",
+      "inline-flex h-7 max-w-full items-center gap-1 rounded-control border pr-1 pl-2 text-label transition-colors",
       pop.open ? "border-accent/40 bg-accent-tint text-accent-ink" : "border-line bg-inset text-ink-2 hover:bg-hover",
     )}>
       <button ref={pop.anchorRef} type="button" aria-expanded={Boolean(pop.open)} aria-haspopup="dialog"
@@ -307,9 +481,9 @@ function PastedChip({ text, onRemove, onExpand }: { text: string; onRemove: () =
         <Icon name="paste" size={12} className="shrink-0 opacity-75" />
         <span className="truncate">{label}</span>
       </button>
-      <button type="button" aria-label={t("chat-composeroverlays.pasted_remove")} onClick={onRemove}
-        className="ml-0.5 flex size-4 shrink-0 items-center justify-center rounded-[4px] text-ink-3 transition-colors hover:bg-hover hover:text-ink">
-        <Icon name="x" size={10} stroke={2.4} />
+      <button type="button" aria-label={t("chat-composeroverlays.pasted_remove")} title={t("chat-composeroverlays.pasted_remove")} onClick={onRemove}
+        className="touch-hit ml-0.5 flex size-5 shrink-0 items-center justify-center rounded-full text-ink-3 transition-colors hover:bg-hover hover:text-ink">
+        <Icon name="x" size={11} stroke={2.4} />
       </button>
       {pop.open && (
         <PastedPopover text={text} label={label} anchorRef={pop.anchorRef} popRef={pop.popRef} autoFocus={pop.byKeyboard}

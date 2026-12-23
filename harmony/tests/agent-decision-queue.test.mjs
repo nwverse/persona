@@ -5,7 +5,7 @@ import test from 'node:test';
 
 registerHooks({
   resolve(specifier, context, next) {
-    if (context.parentURL?.endsWith('.ets') && (specifier === '../core/OutboundSenders' || specifier === '../core/SupervisionFleet'))
+    if (context.parentURL?.endsWith('.ets') && (specifier === '../core/OutboundSenders' || specifier === '../core/SupervisionFleet' || specifier === '../core/DriverDescriptor'))
       return { url:new URL(specifier+'.ts',context.parentURL).href, shortCircuit:true };
     if (context.parentURL?.endsWith('.ets') && specifier.startsWith('./'))
       return { url:new URL(specifier+'.ets',context.parentURL).href, shortCircuit:true };
@@ -125,10 +125,11 @@ test('each supervising task displays the shared Agent question once, while one a
   Object.assign(owner,{directoryOwners:()=>[owner,other.owner],directoryOwnerFor:agent=>agent.group==='one' ? owner : other.owner,
     sessions:[other.row,row]});
   const requests=new AgentDecisionQueue(); await requests.reload(owner,owner);
-  const source=readFileSync(new URL('../entry/src/main/ets/components/AssistantCards.ets',import.meta.url),'utf8');
-  const question=source.match(/^class TaskQuestionRow \{[\s\S]*?^\}/m)[0];
-  const getter=source.match(/  @Computed (get taskQuestions\(\)[\s\S]*?^  \})/m)[1];
-  const Panel=new Function('Wire',stripTypeScriptTypes(question+'\nclass Panel {'+getter+'}')+'\nreturn Panel;')(Wire);
+  const read = name => readFileSync(new URL(`../entry/src/main/ets/components/${name}.ets`, import.meta.url), 'utf8');
+  const question = read('AssistantApprovalCard').match(/^export (class TaskQuestionRow \{[\s\S]*?^\})/m)[1];
+  const rows = read('AssistantApprovalCard').match(/^export (function taskQuestionRows\([\s\S]*?^\})/m)[1];
+  const getter = read('AssistantCards').match(/  @Computed (get taskQuestions\(\)[\s\S]*?^  \})/m)[1];
+  const Panel=new Function('Wire',stripTypeScriptTypes(question+'\n'+rows+'\nclass Panel {'+getter+'}')+'\nreturn Panel;')(Wire);
   const linked={machine_id:'machine',session_id:'s'};
   const todo=(id,day,agents,extra={})=>({id,title:id,origin:'chat',created_at:'2026-06-'+day+'T08:00:00Z',agents,...extra});
   const feed={owner:'assistant',conversationId:'chat',todosReady:true,todos:[
@@ -272,4 +273,36 @@ test('InteractionDecisionForm tightens primary/secondary CTAs, uses vp glyphs, a
   assert.match(form, /maxLines:this\.headerEnvironment\.fontScale<=1\.05\?1:2/);
   assert.match(form, /Tokens\.typeLineHeightVp\('bodyReading',\s*this\.headerEnvironment\.fontScale,\s*this\.headerEnvironment\.isCompactSlab\)/);
   assert.doesNotMatch(form, /SymbolGlyph\([^)]*\)\.fontSize\(\d+\)/);
+});
+test('a preview-only refresh retires quick replies and still admits a full form answer', async () => {
+  const p = pair('one'), root = rootFor([p]), queue = new AgentDecisionQueue();
+  await queue.reload(root);
+  const old = queue.forSession(root, p.row)[0];
+  assert.deepEqual(old.quickOptions(), ['Blue', 'Green']);
+  p.state.rows[0].questions[0].options[1].preview = '  Green\n    sample';
+  await queue.answer(root, p.row, old, 'Blue', 'stale', () => true);
+  assert.deepEqual(p.state.writes, []);
+  await queue.reload(root);
+  const fresh = queue.forSession(root, p.row)[0];
+  assert.deepEqual(fresh.quickOptions(), []);
+  await queue.answer(root, p.row, fresh, 'Green', 'quick', () => true);
+  assert.deepEqual(p.state.writes, []);
+  await queue.answerForm(root, p.row, fresh, 'answer', { 'Which color?': 'Green' }, 'full', () => true, true);
+  assert.deepEqual(p.state.writes, [{ body: { answers: { 'Which color?': 'Green' } }, op: 'full' }]);
+});
+
+test('HTTP 410 stale resolve sets request_updated and reloads the queue', async () => {
+  const p = pair('one'), root = rootFor([p]), queue = new AgentDecisionQueue();
+  await queue.reload(root);
+  const card = queue.forSession(root, p.row)[0];
+  p.repo.resolve = async () => {
+    p.state.rows = [];
+    const err = new Error('gone');
+    err.status = 410;
+    err.code = 'approval_stale';
+    throw err;
+  };
+  await queue.answer(root, p.row, card, 'Blue', 'stale-410', () => true);
+  assert.equal(queue.error, 'request_updated');
+  assert.equal(queue.forSession(root, p.row).length, 0);
 });

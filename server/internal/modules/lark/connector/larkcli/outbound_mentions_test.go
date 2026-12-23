@@ -121,11 +121,11 @@ if [ "${1:-}" = "im" ] && { [ "${2:-}" = "+messages-send" ] || [ "${2:-}" = "+me
     if [ "$prev" = "--as" ]; then ident="$arg"; fi
     prev="$arg"
   done
-  if [ "$msgtype" != "text" ] || [ -z "$content" ]; then
-    printf '%s\n' 'missing --msg-type text --content' >&2
+  if { [ "$msgtype" != "text" ] && [ "$msgtype" != "interactive" ]; } || [ -z "$content" ]; then
+    printf '%s\n' 'missing --msg-type text|interactive --content' >&2
     exit 2
   fi
-  printf '%s|%s|%s' "${2}" "$ident" "$content" > "` + sentPath + `"
+  printf '%s|%s|%s|%s' "${2}" "$ident" "$msgtype" "$content" > "` + sentPath + `"
   printf '%s\n' '{"ok":true,"data":{"message_id":"om_synthetic_sent_1"}}'
   exit 0
 fi
@@ -149,23 +149,31 @@ func TestLarkCLIRealMentionResolutionPrepareSendAndReply(t *testing.T) {
 	newConn := func() *Connector {
 		return NewWithRunner(adapter.New(adapter.Config{Bin: bin, Profile: "example", Timeout: 5 * time.Second}))
 	}
-	readLastSent := func(t *testing.T) string {
+	readLastSentRecord := func(t *testing.T) (cmd, ident, msgType, content string) {
 		t.Helper()
 		b, err := os.ReadFile(sentPath)
 		if err != nil {
 			t.Fatal(err)
 		}
-		parts := strings.SplitN(string(b), "|", 3)
-		if len(parts) != 3 {
+		parts := strings.SplitN(string(b), "|", 4)
+		if len(parts) != 4 {
 			t.Fatalf("unexpected sent record %q", string(b))
+		}
+		return parts[0], parts[1], parts[2], parts[3]
+	}
+	readLastSent := func(t *testing.T) string {
+		t.Helper()
+		cmd, ident, msgType, content := readLastSentRecord(t)
+		if msgType != "text" {
+			t.Fatalf("sent msgType = %q, want text (content=%q)", msgType, content)
 		}
 		var payload struct {
 			Text string `json:"text"`
 		}
-		if err := json.Unmarshal([]byte(parts[2]), &payload); err != nil {
-			t.Fatalf("sent content not valid text JSON %q: %v", parts[2], err)
+		if err := json.Unmarshal([]byte(content), &payload); err != nil {
+			t.Fatalf("sent content not valid text JSON %q: %v", content, err)
 		}
-		return parts[0] + "|" + parts[1] + "|" + payload.Text
+		return cmd + "|" + ident + "|" + payload.Text
 	}
 	readLog := func() string {
 		b, _ := os.ReadFile(logPath)
@@ -278,12 +286,87 @@ func TestLarkCLIRealMentionResolutionPrepareSendAndReply(t *testing.T) {
 			if err != nil || res.Outcome != connectorwire.OutboundOutcomeSent {
 				t.Fatalf("SendOutbound(%s) = %+v, err=%v", ident, res, err)
 			}
-			got := readLastSent(t)
-			wantPrefix := "+messages-send|" + ident + "|"
-			if !strings.HasPrefix(got, wantPrefix) {
-				t.Fatalf("sent record = %q, want prefix %q", got, wantPrefix)
+			cmd, gotIdent, msgType, rawContent := readLastSentRecord(t)
+			if cmd != "+messages-send" || gotIdent != ident {
+				t.Fatalf("sent record = (%q, %q, %q), want (+messages-send, %q)", cmd, gotIdent, msgType, ident)
 			}
-			sentText := strings.TrimPrefix(got, wantPrefix)
+			// Protected spans, emails, invalid boundaries, @all labels, and ambiguous/no-ou_ members stay plain text.
+			protectedSpans := []string{
+				"```\n@Alice Chen\n```",
+				"inline `@Alice Chen` and ``@Helper Bot``",
+				`[见 [1] @Alice Chen](https://example.com/a_(b))`,
+				"https://example.com/@Alice Chen",
+				"user@Alice Chen.com cc@Alice Chen café@Alice Chen @Alice Chen_2 @Alice Chenhttps://example.com",
+				"skip @all @所有人 @Everyone @全体成员 @全員",
+				"conflicts @Carol @Dave @Cross Bot @NoOpenID Bot",
+			}
+			if ident == "bot" {
+				// Structured Markdown bot send renders as Card JSON 2.0 with real <at id=...> bindings in the footer.
+				if msgType != "interactive" {
+					t.Fatalf("(bot) structured Markdown msgType = %q, want interactive", msgType)
+				}
+				var card struct {
+					Schema string `json:"schema"`
+					Body   struct {
+						Elements []map[string]any `json:"elements"`
+					} `json:"body"`
+				}
+				if err := json.Unmarshal([]byte(rawContent), &card); err != nil || card.Schema != "2.0" || len(card.Body.Elements) < 3 {
+					t.Fatalf("(bot) invalid Card JSON 2.0: err=%v raw=%s", err, rawContent)
+				}
+				var bodyParts []string
+				for _, el := range card.Body.Elements[:len(card.Body.Elements)-2] {
+					if c, ok := el["content"].(string); ok {
+						bodyParts = append(bodyParts, c)
+					}
+				}
+				cardBody := strings.Join(bodyParts, "\n")
+				for _, wantInline := range []string{
+					`请@Alice Chen今天看下，抄送 @Helper Bot 和 @R&D &lt;Core&gt; "A" 'B'`,
+					`已有标签 @R&D &lt;Bob&gt;`,
+					"```\n@Helper Bot\n```",
+				} {
+					if !strings.Contains(cardBody, wantInline) {
+						t.Fatalf("(bot) card body missing %q:\n%s", wantInline, cardBody)
+					}
+				}
+				for _, mustStayPlain := range protectedSpans {
+					if !strings.Contains(cardBody, mustStayPlain) {
+						t.Fatalf("(bot) protected/conflict text unexpectedly rewritten, missing %q in:\n%s", mustStayPlain, cardBody)
+					}
+				}
+				hrEl := card.Body.Elements[len(card.Body.Elements)-2]
+				footerEl := card.Body.Elements[len(card.Body.Elements)-1]
+				footerContent, _ := footerEl["content"].(string)
+				if hrEl["tag"] != "hr" || footerEl["text_size"] != "notation" {
+					t.Fatalf("(bot) unexpected footer elements: hr=%#v footer=%#v", hrEl, footerEl)
+				}
+				for _, wantID := range []string{
+					"<at id=ou_synthetic_alice></at>",
+					"<at id=ou_synthetic_helper_bot></at>",
+					"<at id=ou_synthetic_rd></at>",
+					"<at id=ou_synthetic_bob></at>",
+				} {
+					if !strings.Contains(footerContent, wantID) {
+						t.Fatalf("(bot) footer missing %q: %q", wantID, footerContent)
+					}
+				}
+				if strings.Contains(rawContent, "ou_synthetic_cjk_short") || strings.Contains(rawContent, "ou_synthetic_short_alice") {
+					t.Fatalf("(bot) unexpected short-prefix hijack: %q", rawContent)
+				}
+				continue
+			}
+
+			if msgType != "text" {
+				t.Fatalf("(user) msgType = %q, want text", msgType)
+			}
+			var payload struct {
+				Text string `json:"text"`
+			}
+			if err := json.Unmarshal([]byte(rawContent), &payload); err != nil {
+				t.Fatalf("(user) invalid text JSON: %v", err)
+			}
+			sentText := payload.Text
 			// Verify exact first line conversions (numeric Alice Chen, bare Helper Bot, bare XML-escaped R&D <Core> "A" 'B').
 			wantLine1 := `请<at user_id="ou_synthetic_alice">Alice Chen</at>今天看下，抄送 <at user_id="ou_synthetic_helper_bot">Helper Bot</at> 和 <at user_id="ou_synthetic_rd">R&amp;D &lt;Core&gt; &quot;A&quot; &#39;B&#39;</at>`
 			if !strings.HasPrefix(sentText, wantLine1+"\n") {
@@ -293,17 +376,7 @@ func TestLarkCLIRealMentionResolutionPrepareSendAndReply(t *testing.T) {
 			if !strings.Contains(sentText, `已有标签 <at user_id="ou_synthetic_bob">R&amp;D &lt;Bob&gt;</at>`) {
 				t.Fatalf("(%s) existing <at> tag corrupted or double-escaped: %q", ident, sentText)
 			}
-			// Protected spans, emails, invalid boundaries, @all labels, and ambiguous/no-ou_ members stay plain text.
-			for _, mustStayPlain := range []string{
-				"```\n@Alice Chen\n```",
-				"~~~\n@Helper Bot\n~~~",
-				"inline `@Alice Chen` and ``@Helper Bot``",
-				`[见 [1] @Alice Chen](https://example.com/a_(b))`,
-				"https://example.com/@Alice Chen",
-				"user@Alice Chen.com cc@Alice Chen café@Alice Chen @Alice Chen_2 @Alice Chenhttps://example.com",
-				"skip @all @所有人 @Everyone @全体成员 @全員",
-				"conflicts @Carol @Dave @Cross Bot @NoOpenID Bot",
-			} {
+			for _, mustStayPlain := range append([]string{"~~~\n@Helper Bot\n~~~"}, protectedSpans...) {
 				if !strings.Contains(sentText, mustStayPlain) {
 					t.Fatalf("(%s) protected/conflict text unexpectedly rewritten, missing %q in:\n%s", ident, mustStayPlain, sentText)
 				}
@@ -604,4 +677,189 @@ func TestLarkCLIRealMentionResolutionPrepareSendAndReply(t *testing.T) {
 			t.Fatalf("user fallback dm text = %q, want %q", got, want)
 		}
 	})
+}
+
+func TestOutboundMentionsBotInviteCrossIdentityBoundary(t *testing.T) {
+	requirePOSIXThreadTest(t)
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "mentions-invite.log")
+	sentPath := filepath.Join(dir, "mentions-invite-sent.txt")
+	joinedFlag := filepath.Join(dir, "bot_joined")
+	bin := filepath.Join(dir, "fake-lark-mentions-invite.sh")
+	script := `#!/bin/sh
+set -eu
+printf '%s\n' "$*" >> "` + logPath + `"
+if [ "${1:-}" = "--profile" ]; then
+  shift 2
+fi
+if [ "${1:-}" = "auth" ] && [ "${2:-}" = "status" ]; then
+  printf '%s\n' '{"appId":"cli_test_app_1","brand":"feishu","identities":{"user":{"status":"ready","openId":"ou_synthetic_owner","userName":"Owner","tokenStatus":"valid","scopes":["im:chat:read","im:chat.members:write_only","im:message:send_as_user"]}}}'
+  exit 0
+fi
+if [ "${1:-}" = "im" ] && [ "${2:-}" = "chats" ] && [ "${3:-}" = "get" ]; then
+  ident=""
+  prev=""
+  for arg in "$@"; do
+    if [ "$prev" = "--as" ]; then ident="$arg"; fi
+    prev="$arg"
+  done
+  if [ "$ident" = "bot" ]; then
+    if [ -f "` + joinedFlag + `" ]; then
+      printf '%s\n' '{"ok":true,"data":{"chat_id":"oc_synthetic_invite_group","name":"Invite Group","chat_mode":"group","chat_type":"private","bot_count":"1","user_count":"3","chat_status":"normal"}}'
+      exit 0
+    fi
+    printf '%s\n' '{"code":230002,"msg":"Bot not in the chat"}' >&2
+    exit 1
+  fi
+  printf '%s\n' '{"ok":true,"data":{"name":"Invite Group","chat_mode":"group","chat_type":"private","chat_status":"normal","external":false,"membership_approval":"no_approval_required","add_member_permission":"all_members"}}'
+  exit 0
+fi
+if [ "${1:-}" = "im" ] && [ "${2:-}" = "chat.members" ] && [ "${3:-}" = "create" ]; then
+  : > "` + joinedFlag + `"
+  printf '%s\n' '{"ok":true,"data":{"invalid_id_list":[],"not_existed_id_list":[],"pending_approval_id_list":[]}}'
+  exit 0
+fi
+if [ "${1:-}" = "im" ] && [ "${2:-}" = "+chat-members-list" ]; then
+  ident=""
+  prev=""
+  for arg in "$@"; do
+    if [ "$prev" = "--as" ]; then ident="$arg"; fi
+    prev="$arg"
+  done
+  if [ "$ident" = "bot" ] && [ ! -f "` + joinedFlag + `" ]; then
+    printf '%s\n' '{"code":230002,"msg":"Bot not in the chat"}' >&2
+    exit 1
+  fi
+  printf '%s\n' '{"ok":true,"data":{"chat_id":"oc_synthetic_invite_group","users":[{"member_id":"ou_synthetic_alice","name":"Alice Chen"}],"bots":[{"member_id":"ou_synthetic_helper","name":"Helper Bot"}],"user_total":1,"bot_total":1,"has_more":false}}'
+  exit 0
+fi
+if [ "${1:-}" = "im" ] && [ "${2:-}" = "+messages-send" ]; then
+  ident=""
+  content=""
+  prev=""
+  for arg in "$@"; do
+    if [ "$prev" = "--as" ]; then ident="$arg"; fi
+    if [ "$prev" = "--content" ]; then content="$arg"; fi
+    prev="$arg"
+  done
+  printf '%s|%s\n' "$ident" "$content" > "` + sentPath + `"
+  printf '%s\n' '{"ok":true,"data":{"message_id":"om_synthetic_inv_sent"}}'
+  exit 0
+fi
+exit 9
+`
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	readLog := func() string {
+		b, _ := os.ReadFile(logPath)
+		return string(b)
+	}
+	c := NewWithRunner(adapter.New(adapter.Config{Bin: bin, Profile: "example", Timeout: 5 * time.Second}))
+	enCtx := i18n.With(context.Background(), i18n.En)
+
+	// 1. PrepareOutbound with native ou_/all mentions: zero +chat-members-list calls, zero false mention hints on bot_invite.
+	prepNative, err := c.PrepareOutbound(enCtx, connectorwire.OutboundPrepare{
+		Channel: "larkcli",
+		Target:  "oc_synthetic_invite_group",
+		Text:    "Hi @Alice Chen and @all",
+		Mentions: []connectorwire.OutboundMention{
+			{Ref: "ou_synthetic_alice", Name: "Alice Chen"},
+			{Ref: "all", Name: "all"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(readLog(), "+chat-members-list") {
+		t.Fatalf("native mentions must not call +chat-members-list:\n%s", readLog())
+	}
+	for _, opt := range prepNative.Options {
+		if opt.OptionKey == "bot_invite" && strings.Contains(opt.Hint, "plain text") {
+			t.Fatalf("native mentions should not emit plain-text hint on bot_invite: %+v", opt)
+		}
+	}
+
+	// 2. PrepareOutbound with unbound non-ou_ mention: bot_invite skips +chat-members-list
+	//    (zero 230002 --as bot, zero --as bot_invite, zero cross-identity roster borrowing from user).
+	before := readLog()
+	prepUnbound, err := c.PrepareOutbound(enCtx, connectorwire.OutboundPrepare{
+		Channel: "larkcli",
+		Target:  "oc_synthetic_invite_group",
+		Text:    "Hi @Alice Chen",
+		Mentions: []connectorwire.OutboundMention{
+			{Ref: "7000000000000000001", Name: "Alice Chen"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	delta := strings.TrimPrefix(readLog(), before)
+	if strings.Contains(delta, "+chat-members-list") && (strings.Contains(delta, "--as bot") || strings.Contains(delta, "--as bot_invite")) {
+		t.Fatalf("pre-invite PrepareOutbound must not call +chat-members-list as bot or bot_invite:\n%s", delta)
+	}
+	var invOpt, userOpt *connectorwire.OutboundOption
+	for i := range prepUnbound.Options {
+		switch prepUnbound.Options[i].OptionKey {
+		case "bot_invite":
+			invOpt = &prepUnbound.Options[i]
+		case "user":
+			userOpt = &prepUnbound.Options[i]
+		}
+	}
+	if invOpt == nil || !strings.Contains(invOpt.Hint, "@Alice Chen") {
+		t.Fatalf("pre-invite bot_invite must not borrow user roster; got %+v", invOpt)
+	}
+	if userOpt == nil || strings.Contains(userOpt.Hint, "@Alice Chen") {
+		t.Fatalf("user option should resolve its own roster cleanly; got %+v", userOpt)
+	}
+
+	// 3. Direct resolveOutboundTextMentions("bot_invite") is a safe no-op with zero CLI calls.
+	before = readLog()
+	if got := c.resolveOutboundTextMentions(enCtx, "bot_invite", "oc_synthetic_invite_group", "Hi @Alice Chen", []connectorwire.OutboundMention{{Ref: "7000000000000000001", Name: "Alice Chen"}}); got != "Hi @Alice Chen" {
+		t.Fatalf("resolveOutboundTextMentions(bot_invite) = %q, want unchanged", got)
+	}
+	if delta := strings.TrimPrefix(readLog(), before); delta != "" {
+		t.Fatalf("resolveOutboundTextMentions(bot_invite) leaked CLI calls:\n%s", delta)
+	}
+
+	// 4. SendOutbound("bot_invite") invites first, invalidates chat/member cache, then resolves mentions strictly --as bot.
+	before = readLog()
+	res, err := c.SendOutbound(enCtx, connectorwire.OutboundSend{
+		Channel:   "larkcli",
+		OptionKey: "bot_invite",
+		Target:    "oc_synthetic_invite_group",
+		Text:      "Hi @Alice Chen and @Helper Bot",
+		Mentions: []connectorwire.OutboundMention{
+			{Ref: "7000000000000000001", Name: "Alice Chen"},
+		},
+		RequestKey: "req_inv_mentions_1",
+	})
+	if err != nil || res.Outcome != connectorwire.OutboundOutcomeSent {
+		t.Fatalf("SendOutbound(bot_invite) with mentions = (%+v, %v)", res, err)
+	}
+	delta = strings.TrimPrefix(readLog(), before)
+	invIdx := strings.Index(delta, "im chat.members create")
+	listBotIdx := strings.Index(delta, "im +chat-members-list")
+	if invIdx < 0 || listBotIdx < 0 || invIdx >= listBotIdx || !strings.Contains(delta[listBotIdx:], "--as bot") {
+		t.Fatalf("expected post-invite +chat-members-list --as bot:\n%s", delta)
+	}
+	rawSent, err := os.ReadFile(sentPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	identPart, contentJSON, ok := strings.Cut(strings.TrimSpace(string(rawSent)), "|")
+	if !ok || identPart != "bot" {
+		t.Fatalf("sent payload = %q, want bot|<json>", string(rawSent))
+	}
+	var payload struct {
+		Text string `json:"text"`
+	}
+	if err := json.Unmarshal([]byte(contentJSON), &payload); err != nil {
+		t.Fatalf("unmarshal sent content %q: %v", contentJSON, err)
+	}
+	wantText := `Hi <at user_id="ou_synthetic_alice">Alice Chen</at> and <at user_id="ou_synthetic_helper">Helper Bot</at>`
+	if payload.Text != wantText {
+		t.Fatalf("sent text = %q, want %q", payload.Text, wantText)
+	}
 }

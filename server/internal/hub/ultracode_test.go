@@ -58,6 +58,7 @@ func TestSessionModesHonorsRowCapability(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newTestHub(t)
+			poolTestManager(t, h, "assistant", nil) // a manager from before agents.forks: not asked (session_side.go forks)
 			var calls []string
 			var gotParams map[string]any
 			const id = "runtime-session-1"
@@ -139,6 +140,50 @@ func TestSessionModesSplitsUltracode(t *testing.T) {
 			}
 			if !strings.Contains(w.Body.String(), tt.methods[len(tt.methods)-1]) {
 				t.Fatalf("last response was dropped: %s", w.Body)
+			}
+		})
+	}
+}
+
+func TestSessionModesModelQueueForwarding(t *testing.T) {
+	for _, tc := range []struct {
+		name, request, response string
+		oldNode                 bool
+	}{
+		{"pick", `{"model":"opus","effort":"high","queue":true}`, `{"queued":true}`, false},
+		{"cancel", `{"cancel_queued_model":true}`, `{"applied":true}`, false},
+		{"old node", `{"model":"opus","queue":true}`, "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newTestHub(t)
+			var want map[string]any
+			if err := json.Unmarshal([]byte(tc.request), &want); err != nil {
+				t.Fatal(err)
+			}
+			want["session_id"] = "s1"
+			var got map[string]any
+			var method string
+			modelsNode(t, h, MachineConfig{ID: "box"}, func(name string, params map[string]any) (any, error) {
+				method, got = name, params
+				return json.RawMessage(tc.response), nil
+			})
+			m := h.machineByID("box")
+			m.mu.Lock()
+			m.info.Protocol = 1
+			if !tc.oldNode {
+				m.info.Capabilities = []string{nodeproto.ModelQueue}
+			}
+			m.mu.Unlock()
+			w := modelsRequest(h, http.MethodPost, "/api/v1/sessions/box/s1/modes", tc.request)
+			if tc.oldNode {
+				if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), proto.CodeNodeOutdated) || method != "" {
+					t.Fatalf("old node got %d %s, forwarded %q", w.Code, w.Body, method)
+				}
+				return
+			}
+			if w.Code != http.StatusOK || strings.TrimSpace(w.Body.String()) != tc.response ||
+				method != "session.modes" || !reflect.DeepEqual(got, want) {
+				t.Fatalf("got %d %s, forwarded %s %v, expected %v", w.Code, w.Body, method, got, want)
 			}
 		})
 	}
@@ -282,10 +327,7 @@ func TestSessionModesPartialUltracodeRefusalPreservesUnknownReceipt(t *testing.T
 			})
 			req := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/box/s1/modes", strings.NewReader(`{"model":"opus","ultracode":true}`))
 			req.RemoteAddr = "127.0.0.1:12345"
-			req.Header.Set("Authorization", "Bearer "+h.cfg.Token)
-			req.Header.Set("Content-Type", "application/json")
-			req.Header.Set("Accept-Language", "en")
-			req.Header.Set("X-Persona-Op-Id", tc.opID)
+			req.Header = http.Header{"Authorization": {"Bearer " + h.cfg.Token}, "X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}, "Content-Type": {"application/json"}, "Accept-Language": {"en"}, "X-Persona-Op-Id": {tc.opID}}
 			w := httptest.NewRecorder()
 			h.routes().ServeHTTP(w, req)
 			var out map[string]any
@@ -321,10 +363,7 @@ func TestSessionModesPartialUltracodeRefusalPreservesUnknownReceipt(t *testing.T
 		})
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/box/s1/modes", strings.NewReader(`{"model":"opus","ultracode":true}`))
 		req.RemoteAddr = "127.0.0.1:12345"
-		req.Header.Set("Authorization", "Bearer "+h.cfg.Token)
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Accept-Language", "en")
-		req.Header.Set("X-Persona-Op-Id", opID)
+		req.Header = http.Header{"Authorization": {"Bearer " + h.cfg.Token}, "X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}, "Content-Type": {"application/json"}, "Accept-Language": {"en"}, "X-Persona-Op-Id": {opID}}
 		w := httptest.NewRecorder()
 		h.routes().ServeHTTP(w, req)
 		var out map[string]any
@@ -358,10 +397,7 @@ func TestSessionModesPartialUltracodeRefusalPreservesUnknownReceipt(t *testing.T
 		})
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/box/s1/modes", strings.NewReader(`{"model":"opus","ultracode":true}`))
 		req.RemoteAddr = "127.0.0.1:12345"
-		req.Header.Set("Authorization", "Bearer "+h.cfg.Token)
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Accept-Language", "en")
-		req.Header.Set("X-Persona-Op-Id", opID)
+		req.Header = http.Header{"Authorization": {"Bearer " + h.cfg.Token}, "X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}, "Content-Type": {"application/json"}, "Accept-Language": {"en"}, "X-Persona-Op-Id": {opID}}
 		w := httptest.NewRecorder()
 		h.routes().ServeHTTP(w, req)
 		var out map[string]any
@@ -404,10 +440,7 @@ func TestSessionModesPartialUltracodeRefusalPreservesUnknownReceipt(t *testing.T
 			})
 			req := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/box/s1/modes", strings.NewReader(tc.body))
 			req.RemoteAddr = "127.0.0.1:12345"
-			req.Header.Set("Authorization", "Bearer "+h.cfg.Token)
-			req.Header.Set("Content-Type", "application/json")
-			req.Header.Set("Accept-Language", "en")
-			req.Header.Set("X-Persona-Op-Id", tc.opID)
+			req.Header = http.Header{"Authorization": {"Bearer " + h.cfg.Token}, "X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}, "Content-Type": {"application/json"}, "Accept-Language": {"en"}, "X-Persona-Op-Id": {tc.opID}}
 			w := httptest.NewRecorder()
 			h.routes().ServeHTTP(w, req)
 			var out map[string]any
@@ -443,10 +476,7 @@ func TestSessionModesPartialUltracodeRefusalPreservesUnknownReceipt(t *testing.T
 		send := func(lang string) (int, map[string]any) {
 			req := httptest.NewRequest(http.MethodPost, "/api/v1/sessions/box/s1/modes", strings.NewReader(`{"effort":"high"}`))
 			req.RemoteAddr = "127.0.0.1:12345"
-			req.Header.Set("Authorization", "Bearer "+h.cfg.Token)
-			req.Header.Set("Content-Type", "application/json")
-			req.Header.Set("Accept-Language", lang)
-			req.Header.Set("X-Persona-Op-Id", opID)
+			req.Header = http.Header{"Authorization": {"Bearer " + h.cfg.Token}, "X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}, "Content-Type": {"application/json"}, "Accept-Language": {lang}, "X-Persona-Op-Id": {opID}}
 			w := httptest.NewRecorder()
 			h.routes().ServeHTTP(w, req)
 			var out map[string]any

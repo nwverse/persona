@@ -206,6 +206,18 @@ nonisolated enum DevPackage {
           - `app` (launch, foreground, background), `page` (the screen in front changed), `thermal`, `power` (Low Power \
         Mode), `battery`, `path` (network), `socket` (the hub WebSocket connected or dropped), `request_error` (the first \
         of each failing route and status in a minute).
+          - `hang`: the main thread did not answer for a second or more; one line per sample while it hangs (up to 8, \
+        every half second): `blocked_ms` so far, `sample`, `page` and `frames`, innermost first (binary name, UUID, offset \
+        and the system's symbol where it gives one; the app's dSYM for `build` symbolicates its own). `hang_end`: the \
+        whole hang's length.
+          - `selection_drag`: a text selection's handle was dragged; sampled about 30 times a second from the touch until \
+        1.5 s after the lift (the newest 900 kept, `dropped` counts the rest). `host` is the page's scroll view (`list`, \
+        `stack`, `none`), `columns` names each sample's values: `ms` since the touch, `touching`, the finger in the window; \
+        the page's scroll view (the outermost around the handle that scrolls up and down): `offset_y`, `content_height`, \
+        `view_height`, adjusted insets, its frame in the window (`scroll`), `tracking`, `dragging` and `decelerating`; the \
+        window's safe area; and the frames (x, y, width, height in the window, or null when not shown) of the handle the \
+        finger took, the selection's other handle, the loupe and the tab bar. A page that scrolls by itself shows as \
+        `offset_y` changing while the finger does not. Geometry only, no text.
         - `errors.jsonl`: the app's error reports (uncaught exceptions, with call stacks), in the hub's error report format.
         - `metrickit/metrics-*.json`: MetricKit's daily `MXMetricPayload`s as the system delivered them (`jsonRepresentation()`): \
         cumulative CPU time and instructions, foreground / background run time, network transfer, disk writes, GPU, \

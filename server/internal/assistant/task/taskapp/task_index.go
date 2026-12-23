@@ -3,6 +3,7 @@ package taskapp
 import (
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 )
@@ -24,15 +25,30 @@ func NewMatchTask(id, prURL string, prs []string, title, notes string, matchRepo
 
 // MatchItem is the Inbox item snapshot matched against InboxTaskIndex.
 type MatchItem struct {
-	text string
-	repo string
-	own  uint64
-	url  string
+	link, thread string
+	prs          []string
+	repo         string
+	own          uint64
+	refs         []string
 }
 
-// NewMatchItem captures an Inbox item snapshot for InboxTaskIndex.Match.
+// NewMatchItem extracts the references InboxTaskIndex.Match needs from an Inbox item.
 func NewMatchItem(text, repo string, own uint64, rawURL string) MatchItem {
-	return MatchItem{text: text, repo: repo, own: own, url: rawURL}
+	item := MatchItem{repo: repo, own: own}
+	if rawURL != "" {
+		ref, kind := InboxLinkRef(rawURL)
+		item.link = ref
+		if kind == "pull_request" {
+			item.prs = []string{ref}
+		}
+	}
+	if repo != "" && own != 0 {
+		item.thread = GitHubRef(repo, own)
+	}
+	if len(item.prs) == 0 {
+		item.refs = InboxRefs(text, false)
+	}
+	return item
 }
 
 // InboxTaskIndex finds the open tasks an Inbox item's canonical repository refs name.
@@ -71,7 +87,8 @@ func (x *InboxTaskIndex) AddReferences(id string, rows []repository.TaskReposito
 	}
 }
 
-// Add indexes an open task's authoritative delivery bindings or legacy PR/issue references.
+// Add indexes an open task's authoritative delivery bindings and stage PRs, and without a binding its legacy PR/issue
+// references.
 func (x *InboxTaskIndex) Add(t MatchTask, rows []repository.TaskRepository) {
 	x.AddReferences(t.id, rows)
 	hasBinding := false
@@ -88,13 +105,13 @@ func (x *InboxTaskIndex) Add(t MatchTask, rows []repository.TaskRepository) {
 			}
 		}
 	}
-	if hasBinding {
-		return
-	}
-	for _, raw := range append([]string{t.prURL}, t.prs...) {
+	for _, raw := range append([]string{t.prURL}, t.prs...) { // a stage PR is the task's whatever else it is bound to
 		if ref, kind := InboxLinkRef(raw); kind == "pull_request" && !x.references[t.id][ref] && !slices.Contains(x.stagePRs[ref], t.id) {
 			x.stagePRs[ref] = append(x.stagePRs[ref], t.id)
 		}
+	}
+	if hasBinding {
+		return
 	}
 	for _, ref := range InboxRefs(t.title+"\n"+t.notes, true) {
 		if !x.references[t.id][ref] && !slices.Contains(x.byRef[ref], t.id) {
@@ -142,21 +159,10 @@ func (x *InboxTaskIndex) legacyTasksOf(ref, repo string, n uint64) []string {
 // Match finds the unique open task named by item's refs. Saved delivery links take precedence over legacy fields.
 // When an issue has no direct match, its repository's closing PRs can link it too.
 func (x *InboxTaskIndex) Match(item MatchItem, closes map[string][]uint64) string {
-	var link, thread, pr string
-	if item.url != "" {
-		ref, kind := InboxLinkRef(item.url)
-		link = ref
-		if kind == "pull_request" {
-			pr = ref
-		}
-	}
-	if item.repo != "" && item.own != 0 {
-		thread = GitHubRef(item.repo, item.own)
-	}
 	bound, legacy := map[string]bool{}, map[string]bool{}
 	note := func(ref, repo string, n uint64, deliveryOnly bool) {
 		for _, id := range x.bound[ref] {
-			if !x.ItemIsReference(id, link, thread) {
+			if !x.ItemIsReference(id, item.link, item.thread) {
 				bound[id] = true
 			}
 		}
@@ -165,21 +171,23 @@ func (x *InboxTaskIndex) Match(item MatchItem, closes map[string][]uint64) strin
 			stage = x.legacyTasksOf(ref, repo, n)
 		}
 		for _, id := range stage {
-			if !x.ItemIsReference(id, link, thread) {
+			if !x.ItemIsReference(id, item.link, item.thread) {
 				legacy[id] = true
 			}
 		}
 	}
-	if pr != "" {
-		note(pr, "", 0, true)
+	if len(item.prs) > 0 { // a task delivering any of them
+		for _, pr := range item.prs {
+			note(pr, "", 0, true)
+		}
 	} else {
-		for _, ref := range InboxRefs(item.text, false) {
+		for _, ref := range item.refs {
 			note(ref, "", 0, false)
 		}
-		if thread != "" {
-			note(thread, item.repo, item.own, false)
+		if item.thread != "" {
+			note(item.thread, item.repo, item.own, false)
 			if len(bound) == 0 && len(legacy) == 0 {
-				for _, closePR := range closes[thread] {
+				for _, closePR := range closes[item.thread] {
 					note(GitHubRef(item.repo, closePR), "", 0, true)
 				}
 			}
@@ -210,8 +218,9 @@ func BoundToRepo(rows []repository.TaskRepository, repo string) bool {
 }
 
 // OutsideTaskScope reports whether an automatically linked Inbox item falls outside taskID's routing scope
-// (either marked as a reference on taskID or belonging to a different repository/PR than taskID delivers).
-func (x *InboxTaskIndex) OutsideTaskScope(taskID, rawURL, repo string, itemNum uint64, taskDone, taskInRepo bool, rows []repository.TaskRepository) bool {
+// (either marked as a reference on taskID or belonging to a different repository/PR than taskID delivers). prs is what
+// the item is about (InboxItemPRs): it fits the task delivering any of them.
+func (x *InboxTaskIndex) OutsideTaskScope(taskID, rawURL string, prs []string, repo string, itemNum uint64, taskDone, taskInRepo bool, rows []repository.TaskRepository) bool {
 	link, thread := InboxItemRefs(rawURL, repo, itemNum)
 	if x.ItemIsReference(taskID, link, thread) {
 		return true
@@ -219,10 +228,60 @@ func (x *InboxTaskIndex) OutsideTaskScope(taskID, rawURL, repo string, itemNum u
 	if taskDone {
 		return false
 	}
-	if pr := InboxItemPR(rawURL); pr != "" {
-		return !x.IsBound(pr, taskID) && !x.IsStagePR(pr, taskID)
+	if len(prs) > 0 {
+		return !slices.ContainsFunc(prs, func(pr string) bool {
+			ref, _ := InboxLinkRef(pr)
+			return x.IsBound(ref, taskID) || x.IsStagePR(ref, taskID)
+		})
 	}
 	return repo != "" && !x.IsBound(link, taskID) && !taskInRepo && !BoundToRepo(rows, repo)
+}
+
+// MatchWithAcceptedPR matches an Inbox item against open tasks first, falling back to the newest accepted PR task
+// when no open task claims that PR reference.
+func (x *InboxTaskIndex) MatchWithAcceptedPR(
+	entry *InboxTaskLinkEntry,
+	closes map[string][]uint64,
+	openPR string,
+	acceptedPRTaskID func(pr string) string,
+) string {
+	if id := x.Match(entry.MatchItem(), closes); id != "" {
+		return id
+	}
+	if openPR != "" && acceptedPRTaskID != nil {
+		repo, n := entry.Scope()
+		if n != 0 && !x.HasPRTarget(GitHubRef(repo, n)) {
+			return acceptedPRTaskID(openPR)
+		}
+	}
+	return ""
+}
+
+// IndexLinkTasks indexes open tasks for direct matching and completed accepted tasks for PR feedback matching,
+// returning lookup maps by task ID and normalized accepted PR URL.
+func (x *InboxTaskIndex) IndexLinkTasks(
+	count int,
+	at func(i int) (id string, doneAt *time.Time, prs []string, match MatchTask),
+	repos map[string][]repository.TaskRepository,
+	normalizePR func(string) string,
+) (acceptedPRTaskID map[string]string) {
+	acceptedPRTaskID = map[string]string{}
+	acceptedAt := map[string]time.Time{}
+	for i := range count {
+		id, doneAt, prs, match := at(i)
+		rows := repos[id]
+		if doneAt != nil {
+			x.AddReferences(id, rows)
+			for _, u := range x.AcceptedPRRefs(id, prs, normalizePR) {
+				if prev, ok := acceptedAt[u]; !ok || doneAt.After(prev) {
+					acceptedPRTaskID[u], acceptedAt[u] = id, *doneAt
+				}
+			}
+			continue
+		}
+		x.Add(match, rows)
+	}
+	return acceptedPRTaskID
 }
 
 // AcceptedPRRefs extracts normalized PR URLs from a completed task that are not reference-only links.

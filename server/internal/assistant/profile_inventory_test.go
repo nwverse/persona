@@ -11,14 +11,7 @@ import (
 )
 
 func TestAssistantViewSelectsBeforeDecorating(t *testing.T) {
-	f := newFakeHub()
-	f.hello.Assistant.MachineID = "box"
-	f.hello.Assistant.Machines = []string{"box"}
-	f.devices = []Device{{ID: "box", Home: "/home/u"}}
-	d := newFleetDevs()
-	d.add("box", "Computer")
-	st := newFleetMem()
-	s := New(Options{Hub: f, Devices: d, Store: func() Store { return st }})
+	s, _, d := boxInventory()
 	list := []proto.Session{
 		{SessionID: "main", Cwd: "/home/u/.persona/assistant", Status: proto.StatusWorking},
 		{SessionID: "archived", Cwd: "/home/u/.persona/assistant", Status: proto.StatusDone},
@@ -27,7 +20,7 @@ func TestAssistantViewSelectsBeforeDecorating(t *testing.T) {
 		{SessionID: "pane", Cwd: "/home/u/.persona/assistant", PaneID: "pane-1", Status: proto.StatusDone},
 	}
 	d.setSessions("box", list)
-	s.fleet.rep.sessions = map[string]SessionView{
+	s.fleet.rep.got, s.fleet.rep.sessions = true, map[string]SessionView{
 		"main":     {Title: "Persona", Origin: "app"},
 		"archived": {Title: "Archived conversation", Archived: true},
 	}
@@ -113,7 +106,7 @@ func TestAssistantViewIncludesLogicalOfflinePinnedLeaders(t *testing.T) {
 		{MachineID: "box", SessionID: "dir-9", Space: ""},
 		{MachineID: "box", SessionID: "dir-archived", Space: ""},
 	})
-	s.fleet.rep.sessions = map[string]SessionView{
+	s.fleet.rep.got, s.fleet.rep.sessions = true, map[string]SessionView{
 		"main":              {Title: "Persona"},
 		"dir-7":             {Title: "Direction 7"},
 		"dir-8":             {Title: "Direction 8"},
@@ -139,5 +132,45 @@ func TestAssistantViewIncludesLogicalOfflinePinnedLeaders(t *testing.T) {
 	wantWithArchived := append(append([]string{}, wantIDs...), "dir-archived")
 	if got := idsOf(withArchived.Conversations); !reflect.DeepEqual(got, wantWithArchived) {
 		t.Fatalf("view(withArchived=true).Conversations = %v, want %v", got, wantWithArchived)
+	}
+}
+
+func TestSeedStartupBookSessionViews(t *testing.T) {
+	ctx, ft := t.Context(), newFleetTest(t)
+	if err := ft.st.PutSettings(ctx, map[string]any{
+		titlesKey:  map[string]*convTitle{"chat": {MachineID: "mac", Title: "Saved title"}},
+		originsKey: map[string]*convOrigin{"chat": {MachineID: "mac", Origin: OriginTask, Ref: "task-1"}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	m, _ := ft.s.fleetMachine("mac")
+	ft.d.setSessions("mac", []proto.Session{{SessionID: "chat", Cwd: m.assistantCwd(), Title: "Node title"}})
+	rows := ft.s.viewConversations(withRequestDevices(ctx, Device{ID: "mac"}), Settings{MachineID: "mac"}, false, "")
+	if got := ft.s.fleet.rep.sessions["chat"]; got.Title != "Saved title" || got.Origin != OriginTask || got.OriginRef != "task-1" {
+		t.Fatalf("startup Fleet cache: %+v", got)
+	}
+	if len(rows) != 1 || rows[0].Title != "Saved title" || rows[0].Origin != OriginTask || rows[0].OriginRef != "task-1" {
+		t.Fatalf("startup Assistant conversations: %+v", rows)
+	}
+}
+
+func TestSeedRetriesUnreadBook(t *testing.T) {
+	ctx, st := t.Context(), newSettingsFaultStore()
+	if err := st.PutSettings(ctx, map[string]any{
+		titlesKey:  map[string]*convTitle{"chat": {MachineID: "mac", Title: "Saved title"}},
+		originsKey: map[string]*convOrigin{"chat": {MachineID: "mac", Origin: OriginUser}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	s := newFleetTestOn(t, st).s
+	st.setFailRead(originsKey)
+	s.seedFleetSessionViews(ctx)
+	if s.fleet.rep.seedComplete || s.fleet.rep.sessions["chat"].Title != "Saved title" {
+		t.Fatal("the first seed did not keep the readable book as provisional")
+	}
+	st.setFailRead("")
+	s.seedFleetSessionViews(ctx)
+	if !s.fleet.rep.seedComplete || s.fleet.rep.sessions["chat"].Origin != OriginUser {
+		t.Fatal("the next seed did not recover the origin")
 	}
 }

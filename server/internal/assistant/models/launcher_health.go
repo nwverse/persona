@@ -7,15 +7,17 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"net/url"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/startfailure"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/textfmt"
@@ -134,6 +136,12 @@ type LauncherHealth struct {
 	// MissingFails: of those, the latest ones in a row that found no claude command ("command not found: claude"); any
 	// other outcome resets it. Readiness tells one such miss, which a Claude Code self-update can cause, from a removal.
 	MissingFails int `json:"missing_fails,omitempty"`
+	// RouteModel: Kind is model_route and this one model could not be routed (launcher_model_route.go, #35897): a
+	// start that asks for another model still finds the launcher usable. "": the failure holds against every model.
+	RouteModel string `json:"route_model,omitempty"`
+	// RouteWide: Kind is model_route and the failures in a row no longer stand against one model (two different ones
+	// failed, or one named none): the whole launcher is blocked, and a later failure naming one model does not narrow it.
+	RouteWide bool `json:"route_wide,omitempty"`
 	// Repairs are this run of failures' repair rounds; BlockedReason says why it was given up on.
 	Repairs       int            `json:"repairs,omitempty"`
 	Repair        *launcherFixed `json:"repair,omitempty"`
@@ -147,7 +155,18 @@ type LauncherHealth struct {
 	// none: the limit names no family, and any model's answer shows it is over (recordHealth's merge rules).
 	LimitModels []string `json:"limit_models,omitempty"`
 	// ModelCooldowns keeps each AGY model's retry independent of other models and estimated resets.
-	ModelCooldowns map[string]modelQuotaCooldown `json:"model_cooldowns,omitempty"`
+	ModelCooldowns   map[string]modelQuotaCooldown `json:"model_cooldowns,omitempty"`
+	ModelSucceededAt map[string]time.Time          `json:"model_succeeded_at,omitempty"`
+	// AccountScope, AccountSeenAt and AccountSince (native Antigravity, #36260). AccountScope is the signed-in account's
+	// scope as the computer last listed it (forgetPreviousAgyAccountQuota) or, before any listing, as the record's
+	// first evidence carried it. Evidence never moves it: the node labels a republished old turn with the scope in
+	// force when it publishes it. AccountSeenAt is the latest moment the hub knows that account was signed in: when it
+	// asked for a listing that named it, or the time of a turn it read under that label. AccountSince is that moment
+	// of the account before, taken over when a listing names another account: a turn no newer met an earlier
+	// account's quota, and a newer one is the current account's own even though the hub saw the switch only later.
+	AccountScope  string    `json:"account_scope,omitempty"`
+	AccountSeenAt time.Time `json:"account_seen_at,omitzero"`
+	AccountSince  time.Time `json:"account_since,omitempty"`
 	// LimitResets: when each of LimitModels resets, for those whose reset is known. Without it a known ResetsAt is every
 	// family's reset (limitResets: records from before it).
 	LimitResets map[string]time.Time `json:"limit_resets,omitempty"`
@@ -206,18 +225,22 @@ type HealthStore struct {
 }
 
 type healthBook struct {
-	Mu          sync.Mutex                            `json:"-"`
-	Loaded      bool                                  `json:"-"`
-	QuotaLimits map[AccountQuotaKey]AccountQuotaLimit `json:"-"`
-	ManualQuota map[string]*manualQuotaRead           `json:"-"`
-	Recs        map[string]*LauncherHealth            `json:"-"` // by healthKey
-	rev         uint64                                // the latest LauncherHealth.rev given
-	Repairs     map[string]*machineRepair             `json:"-"` // by broken machine
-	online      map[string]bool                       // reachable at the last look
-	checking    map[string]bool                       // machines being checked now
-	wake        chan struct{}                         // new recovery deadlines to consider before the next round
-	// The app's starts answered at once (launcher_health_starts.go): those seen starting, by machine and session, and
-	// the failed ones already counted, when (kept with the records: healthStore.Counted).
+	Mu                sync.Mutex `json:"-"`
+	Loaded            bool       `json:"-"`
+	cachedRecs        atomic.Pointer[[]LauncherHealth]
+	QuotaLimits       map[AccountQuotaKey]AccountQuotaLimit         `json:"-"`
+	CapacityCooldowns map[capacityCooldownKey]modelCapacityCooldown `json:"-"`
+	ManualQuota       map[string]*manualQuotaRead                   `json:"-"`
+	Recs              map[string]*LauncherHealth                    `json:"-"` // by healthKey
+	rev               uint64                                        // the latest LauncherHealth.rev given
+	Repairs           map[string]*machineRepair                     `json:"-"` // by broken machine
+	online            map[string]bool                               // reachable at the last look
+	reconnectPending  map[string]bool                               // reconnected since last round (< HealthTick restarts)
+	checking          map[string]bool                               // machines being checked now
+	wake              chan struct{}                                 // new recovery deadlines to consider before the next round
+
+	startReports map[assistantwire.AgentStartResultID]time.Time // recent negotiated replies, by dispatch
+	// Background starts by machine and session. Only counted failures persist in healthStore.Counted.
 	Starting  map[[2]string]startWatch  `json:"-"`
 	Counted   map[[2]string]time.Time   `json:"-"`
 	Recheck   map[string]*HealthRecheck `json:"-"` // on-demand probes in flight, by healthKey
@@ -235,7 +258,15 @@ type HealthRecheck struct {
 func HealthKey(machine, launcher string) string { return machine + "/" + launcher }
 
 // ChannelHealthKey is the canonical primary key for health records: (machine, channel).
-func ChannelHealthKey(machine, channel string) string { return machine + "\x00" + channel }
+// Each side is percent-escaped and joined with '|' so the key is collision-free and safe as a
+// Postgres JSONB object key (no NUL byte / \u0000 escape sequence, which triggers SQLSTATE 22P05).
+func ChannelHealthKey(machine, channel string) string {
+	return url.PathEscape(machine) + "|" + url.PathEscape(channel)
+}
+
+func legacyChannelHealthKey(machine, channel string) string {
+	return machine + "\x00" + channel
+}
 
 // healthTarget resolves a launcher name or canonical channel ID to its channel identity and protocol metadata.
 type healthTarget struct {
@@ -305,36 +336,24 @@ func (s *Component) ResolveHealthTarget(ctx context.Context, machine, name strin
 	}
 	stored := s.StoredLaunchers(ctx)
 	caps := s.RuntimeCaps(ctx)
-	var apiMatch *StoredLauncher
+	var match *StoredLauncher
 	for i := range stored {
-		l := stored[i]
-		if l.Name != name {
+		if stored[i].Name != name {
 			continue
 		}
-		if l.Kind == "api" {
-			cp := l
-			apiMatch = &cp
-			continue
-		}
-		ch := cmp.Or(l.Channel, l.Name)
-		return healthTarget{
-			channel:     ch,
-			channelKind: proto.ChannelManaged,
-			launcher:    l.Name,
-			runtime:     l.AgentType(),
-			protocol:    managedProtocol(l.ManagedLauncher, caps),
-			multiProto:  l.Channel != "",
+		match = &stored[i]
+		if stored[i].Kind != "api" {
+			break
 		}
 	}
-	if apiMatch != nil {
-		ch := cmp.Or(apiMatch.Channel, apiMatch.Name)
+	if match != nil {
 		return healthTarget{
-			channel:     ch,
+			channel:     cmp.Or(match.Channel, match.Name),
 			channelKind: proto.ChannelManaged,
-			launcher:    apiMatch.Name,
-			runtime:     apiMatch.AgentType(),
-			protocol:    managedProtocol(apiMatch.ManagedLauncher, caps),
-			multiProto:  apiMatch.Channel != "",
+			launcher:    match.Name,
+			runtime:     match.AgentType(),
+			protocol:    managedProtocol(match.ManagedLauncher, caps),
+			multiProto:  match.Channel != "",
 		}
 	}
 	if catalog, ok := s.channelCatalog(ctx); ok {
@@ -355,27 +374,19 @@ func (s *Component) ResolveHealthTarget(ctx context.Context, machine, name strin
 
 // healthRecordLocked finds the canonical record for (machine, name), falling back to legacy keys (b.mu held).
 func (b *healthBook) RecordFor(machine, name string, target healthTarget) (*LauncherHealth, string) {
+	var keys [6]string
+	n := 0
 	if target.channel != "" {
-		if k := ChannelHealthKey(machine, target.channel); b.Recs[k] != nil {
-			return b.Recs[k], k
-		}
+		keys[n], n = ChannelHealthKey(machine, target.channel), n+1
 	}
 	if name != "" {
-		if k := ChannelHealthKey(machine, name); b.Recs[k] != nil {
-			return b.Recs[k], k
-		}
-		if k := HealthKey(machine, name); b.Recs[k] != nil {
-			return b.Recs[k], k
-		}
-		if k := ChannelHealthKey(machine, proto.ShellChannel(name)); b.Recs[k] != nil {
-			return b.Recs[k], k
-		}
+		keys[n], keys[n+1], keys[n+2], n = ChannelHealthKey(machine, name), HealthKey(machine, name), ChannelHealthKey(machine, proto.ShellChannel(name)), n+3
 	}
 	if target.launcher != "" && target.launcher != name {
-		if k := HealthKey(machine, target.launcher); b.Recs[k] != nil {
-			return b.Recs[k], k
-		}
-		if k := ChannelHealthKey(machine, proto.ShellChannel(target.launcher)); b.Recs[k] != nil {
+		keys[n], keys[n+1], n = HealthKey(machine, target.launcher), ChannelHealthKey(machine, proto.ShellChannel(target.launcher)), n+2
+	}
+	for _, k := range keys[:n] {
+		if b.Recs[k] != nil {
 			return b.Recs[k], k
 		}
 	}
@@ -390,16 +401,12 @@ func normalizeNativeAuthRecord(r *LauncherHealth) bool {
 	if r.State == HealthOK || r.State == HealthNotLoggedIn {
 		return false
 	}
-	cleanErr := r.Error
-	if cleanErr != "" {
-		cleanErr = textfmt.LauncherErrorSummary(cleanErr, 400)
-	}
-	if r.Kind != ErrKindAuth {
-		effectiveKind := r.Kind
-		if effectiveKind == "" || effectiveKind == ErrKindOther {
-			effectiveKind = ClassifyLauncherError(cleanErr)
+	if r.Kind != ErrKindAuth && r.Kind != ErrKindNotLoggedIn {
+		// A start's structured refusal can quote another error in its message.
+		if r.Kind != "" && (r.Kind != ErrKindOther || r.Source == HealthSourceStart) {
+			return false
 		}
-		if !isNativeNotLoggedIn(cleanErr, effectiveKind, "", false) {
+		if !startfailure.Classify(startfailure.Observe(nil, nil, r.Error)).SuggestsSignIn() {
 			return false
 		}
 	}
@@ -413,8 +420,12 @@ func normalizeNativeAuthRecord(r *LauncherHealth) bool {
 	return true
 }
 
-func healthRecordSortKey(r LauncherHealth) string {
-	return ChannelHealthKey(r.Machine, cmp.Or(r.Channel, r.Launcher)) + "\x00" + r.Launcher
+func compareHealthRecords(a, b LauncherHealth) int {
+	return cmp.Or(
+		cmp.Compare(a.Machine, b.Machine),
+		cmp.Compare(cmp.Or(a.Channel, a.Launcher), cmp.Or(b.Channel, b.Launcher)),
+		cmp.Compare(a.Launcher, b.Launcher),
+	)
 }
 
 func findEndpointIndex(eps []assistantwire.EndpointHealth, p proto.WireProtocol) int {
@@ -446,7 +457,13 @@ func (r LauncherHealth) withEndpoint(ep assistantwire.EndpointHealth, fallbackLa
 		r.CheckedAt = ep.CheckedAt
 	}
 	if r.State == HealthOK {
-		r.Fails, r.Repairs, r.BlockedReason = 0, 0, ""
+		r.Fails, r.Repairs = 0, 0
+	}
+	if r.State != HealthBlocked {
+		r.BlockedReason = ""
+	}
+	if r.Kind != ErrKindUsageLimit {
+		r.ResetsAt, r.LimitModels, r.LimitResets = nil, nil, nil
 	}
 	return r
 }
@@ -471,6 +488,217 @@ func (s *Component) HealthConfig(ctx context.Context) HealthConfig {
 }
 
 // ---- what is stored ----
+
+// stripNUL removes raw NUL bytes (0x00) that Go's encoding/json marshals as \u0000 and
+// Postgres JSONB rejects with SQLSTATE 22P05, without altering literal "\u0000" text.
+func stripNUL(s string) string {
+	if !strings.ContainsRune(s, '\x00') {
+		return s
+	}
+	return strings.ReplaceAll(s, "\x00", "")
+}
+
+func hasNULMapKey[V any](m map[string]V) bool {
+	for k := range m {
+		if strings.ContainsRune(k, '\x00') {
+			return true
+		}
+	}
+	return false
+}
+
+func mergeTransientMisses(dst, src map[string]transientHealthMiss) map[string]transientHealthMiss {
+	if len(src) == 0 {
+		return dst
+	}
+	out := maps.Clone(dst)
+	if out == nil {
+		out = make(map[string]transientHealthMiss, len(src))
+	}
+	for k, v := range src {
+		if cur, ok := out[k]; !ok || v.Count > cur.Count || (v.Count == cur.Count && v.At.After(cur.At)) {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+func sanitizeTransientMisses(in map[string]transientHealthMiss) (map[string]transientHealthMiss, bool) {
+	if !hasNULMapKey(in) {
+		return in, false
+	}
+	out := make(map[string]transientHealthMiss, len(in))
+	for k, v := range in {
+		cleanKey := stripNUL(k)
+		if cur, ok := out[cleanKey]; !ok || v.Count > cur.Count || (v.Count == cur.Count && v.At.After(cur.At)) {
+			out[cleanKey] = v
+		}
+	}
+	return out, true
+}
+
+func sanitizeLauncherHealth(r LauncherHealth) (LauncherHealth, bool) {
+	changed := false
+	clean := func(s string) string {
+		c := stripNUL(s)
+		if c != s {
+			changed = true
+		}
+		return c
+	}
+	r.QuotaScope = clean(r.QuotaScope)
+	r.AccountScope = clean(r.AccountScope)
+	r.Machine = clean(r.Machine)
+	r.Launcher = clean(r.Launcher)
+	r.Channel = clean(r.Channel)
+	r.ChannelKind = proto.ChannelKind(clean(string(r.ChannelKind)))
+	r.Agent = clean(r.Agent)
+	r.State = clean(r.State)
+	r.Kind = clean(r.Kind)
+	r.Error = clean(r.Error)
+	r.Model = clean(r.Model)
+	r.RouteModel = clean(r.RouteModel)
+	r.Source = clean(r.Source)
+	r.BlockedReason = clean(r.BlockedReason)
+
+	if len(r.Endpoints) > 0 {
+		var eps []assistantwire.EndpointHealth
+		for i, ep := range r.Endpoints {
+			epClean := ep
+			epClean.Protocol = proto.WireProtocol(stripNUL(string(ep.Protocol)))
+			epClean.Runtime = stripNUL(ep.Runtime)
+			epClean.Launcher = stripNUL(ep.Launcher)
+			epClean.State = assistantwire.LauncherHealthState(stripNUL(string(ep.State)))
+			epClean.Kind = assistantwire.LauncherErrorKind(stripNUL(string(ep.Kind)))
+			epClean.Error = assistantwire.LauncherErrorText(stripNUL(string(ep.Error)))
+			epClean.Model = stripNUL(ep.Model)
+			if epClean != ep {
+				if eps == nil {
+					eps = slices.Clone(r.Endpoints)
+				}
+				eps[i] = epClean
+				changed = true
+			}
+		}
+		if eps != nil {
+			r.Endpoints = eps
+		}
+	}
+
+	if r.Repair != nil {
+		rep := *r.Repair
+		rep.Action = stripNUL(rep.Action)
+		rep.Output = stripNUL(rep.Output)
+		rep.Machine = stripNUL(rep.Machine)
+		rep.SessionID = stripNUL(rep.SessionID)
+		rep.TodoID = stripNUL(rep.TodoID)
+		if rep != *r.Repair {
+			r.Repair = &rep
+			changed = true
+		}
+	}
+
+	if len(r.LimitModels) > 0 {
+		var lm []string
+		for i, m := range r.LimitModels {
+			if c := stripNUL(m); c != m {
+				if lm == nil {
+					lm = slices.Clone(r.LimitModels)
+				}
+				lm[i] = c
+				changed = true
+			}
+		}
+		if lm != nil {
+			r.LimitModels = lm
+		}
+	}
+
+	if hasNULMapKey(r.ModelCooldowns) {
+		mc := make(map[string]modelQuotaCooldown, len(r.ModelCooldowns))
+		for k, v := range r.ModelCooldowns {
+			ck := stripNUL(k)
+			if cur, ok := mc[ck]; !ok || v.CheckedAt.After(cur.CheckedAt) || (v.CheckedAt.Equal(cur.CheckedAt) && v.Failures > cur.Failures) {
+				mc[ck] = v
+			}
+		}
+		r.ModelCooldowns = mc
+		changed = true
+	}
+
+	if hasNULMapKey(r.LimitResets) {
+		lr := make(map[string]time.Time, len(r.LimitResets))
+		for k, v := range r.LimitResets {
+			ck := stripNUL(k)
+			if cur, ok := lr[ck]; !ok || v.After(cur) {
+				lr[ck] = v
+			}
+		}
+		r.LimitResets = lr
+		changed = true
+	}
+
+	return r, changed
+}
+
+func sanitizeMachineRepair(r machineRepair) (machineRepair, bool) {
+	changed := false
+	clean := func(s string) string {
+		c := stripNUL(s)
+		if c != s {
+			changed = true
+		}
+		return c
+	}
+	r.Machine = clean(r.Machine)
+	r.AgentMachine = clean(r.AgentMachine)
+	r.SessionID = clean(r.SessionID)
+	r.TodoID = clean(r.TodoID)
+	if len(r.Launchers) > 0 {
+		var ls []string
+		for i, l := range r.Launchers {
+			if c := stripNUL(l); c != l {
+				if ls == nil {
+					ls = slices.Clone(r.Launchers)
+				}
+				ls[i] = c
+				changed = true
+			}
+		}
+		if ls != nil {
+			r.Launchers = ls
+		}
+	}
+	return r, changed
+}
+
+func sanitizeAccountQuotaLimit(limit AccountQuotaLimit) (AccountQuotaLimit, bool) {
+	changed := false
+	clean := func(s string) string {
+		c := stripNUL(s)
+		if c != s {
+			changed = true
+		}
+		return c
+	}
+	limit.Machine = clean(limit.Machine)
+	limit.Scope = clean(limit.Scope)
+	limit.Model = clean(limit.Model)
+	limit.FallbackLauncher = clean(limit.FallbackLauncher)
+	limit.Launcher = clean(limit.Launcher)
+	limit.Error = clean(limit.Error)
+	return limit, changed
+}
+
+func sanitizeCountedStart(c countedStart) (countedStart, bool) {
+	m := stripNUL(c.Machine)
+	s := stripNUL(c.Session)
+	if m == c.Machine && s == c.Session {
+		return c, false
+	}
+	c.Machine, c.Session = m, s
+	return c, true
+}
 
 // HealthLoadLocked reads the records once (b.mu held).
 func (s *Component) HealthLoadLocked(ctx context.Context) {
@@ -497,18 +725,50 @@ func (s *Component) HealthLoadLocked(ctx context.Context) {
 			return // read again next time
 		}
 	}
-	migrated := false
+	migrated := hasNULMapKey(stored.TransientMisses) || hasNULMapKey(stored.SignedOut)
 	for i := range stored.Records {
 		r := stored.Records[i]
+		if scope := proto.AgyAccountScope(r.Launcher, r.QuotaScope); scope != r.QuotaScope {
+			r.QuotaScope = scope
+			migrated = true
+		}
+		rawMachine := r.Machine
 		hadChannel := r.Channel != "" && r.ChannelKind != ""
 		inferStoredHealthChannel(&r)
+		rawChannel := cmp.Or(r.Channel, r.Launcher)
+		if cleaned, changed := sanitizeLauncherHealth(r); changed {
+			r = cleaned
+			migrated = true
+		}
 		if normalizeNativeAuthRecord(&r) {
 			migrated = true
 		}
-		key := ChannelHealthKey(r.Machine, cmp.Or(r.Channel, r.Launcher))
-		r.TransientMisses = stored.TransientMisses[key]
+		channel := cmp.Or(r.Channel, r.Launcher)
+		key := ChannelHealthKey(r.Machine, channel)
+		legacyKey := legacyChannelHealthKey(rawMachine, rawChannel)
+		if misses, ok := stored.TransientMisses[key]; ok {
+			if cleaned, changed := sanitizeTransientMisses(misses); changed {
+				r.TransientMisses = cleaned
+				migrated = true
+			} else {
+				r.TransientMisses = misses
+			}
+		}
+		if legacyMisses, ok := stored.TransientMisses[legacyKey]; ok {
+			migrated = true
+			cleaned, _ := sanitizeTransientMisses(legacyMisses)
+			r.TransientMisses = mergeTransientMisses(r.TransientMisses, cleaned)
+		}
 		if r.State == HealthNotLoggedIn {
-			r.SignedOutAt = stored.SignedOut[key]
+			if at, ok := stored.SignedOut[key]; ok {
+				r.SignedOutAt = at
+			}
+			if legacyAt, ok := stored.SignedOut[legacyKey]; ok {
+				migrated = true
+				if legacyAt.After(r.SignedOutAt) {
+					r.SignedOutAt = legacyAt
+				}
+			}
 		}
 		if existing := b.Recs[key]; existing != nil {
 			if existing.CheckedAt.After(r.CheckedAt) {
@@ -526,15 +786,27 @@ func (s *Component) HealthLoadLocked(ctx context.Context) {
 	b.QuotaLimits = make(map[AccountQuotaKey]AccountQuotaLimit, len(stored.QuotaLimits))
 	now := time.Now()
 	for _, limit := range stored.QuotaLimits {
+		if cleaned, changed := sanitizeAccountQuotaLimit(limit); changed {
+			limit = cleaned
+			migrated = true
+		}
 		if limit.Reset.After(now) {
 			b.QuotaLimits[limit.AccountQuotaKey] = limit
 		}
 	}
 	for i := range stored.Repairs {
 		r := stored.Repairs[i]
+		if cleaned, changed := sanitizeMachineRepair(r); changed {
+			r = cleaned
+			migrated = true
+		}
 		b.Repairs[r.Machine] = &r
 	}
 	for _, c := range stored.Counted {
+		if cleaned, changed := sanitizeCountedStart(c); changed {
+			c = cleaned
+			migrated = true
+		}
 		if b.Counted == nil {
 			b.Counted = map[[2]string]time.Time{}
 		}
@@ -543,53 +815,86 @@ func (s *Component) HealthLoadLocked(ctx context.Context) {
 		}
 	}
 	b.Loaded = true
+	b.publishCachedRecsLocked()
 	if migrated {
 		s.healthSaveLocked(ctx)
 	}
 }
 
+func (b *healthBook) copyRecsLocked() []LauncherHealth {
+	recs := make([]LauncherHealth, 0, len(b.Recs))
+	for _, r := range b.Recs {
+		if r != nil {
+			recs = append(recs, *r)
+		}
+	}
+	return recs
+}
+
+func (b *healthBook) publishCachedRecsLocked() {
+	recs := b.copyRecsLocked()
+	b.cachedRecs.Store(&recs)
+}
+
+// LauncherHealthSnapshotNonBlocking returns the latest published launcher health slice without locking b.Mu.
+func (c *Component) LauncherHealthSnapshotNonBlocking() ([]LauncherHealth, bool) {
+	if c != nil {
+		if p := c.health.cachedRecs.Load(); p != nil {
+			return *p, true
+		}
+	}
+	return nil, false
+}
+
 // healthSaveLocked writes the records (b.mu held); no database keeps them in memory only.
 func (c *Component) healthSaveLocked(ctx context.Context) {
-	st := c.host.Store()
 	b := &c.health
-	if st == nil || !b.Loaded {
+	if !b.Loaded {
 		return // not over what could not be read
+	}
+	b.publishCachedRecsLocked()
+	st := c.host.Store()
+	if st == nil {
+		return
 	}
 	out := HealthStore{Records: make([]LauncherHealth, 0, len(b.Recs))}
 	for _, r := range b.Recs {
-		out.Records = append(out.Records, *r)
+		rec, _ := sanitizeLauncherHealth(*r)
+		out.Records = append(out.Records, rec)
+		key := ChannelHealthKey(rec.Machine, cmp.Or(rec.Channel, rec.Launcher))
 		if len(r.TransientMisses) > 0 {
 			if out.TransientMisses == nil {
 				out.TransientMisses = make(map[string]map[string]transientHealthMiss)
 			}
-			out.TransientMisses[ChannelHealthKey(r.Machine, cmp.Or(r.Channel, r.Launcher))] = r.TransientMisses
+			out.TransientMisses[key], _ = sanitizeTransientMisses(r.TransientMisses)
 		}
-		if r.State == HealthNotLoggedIn && !r.SignedOutAt.IsZero() {
+		if rec.State == HealthNotLoggedIn && !r.SignedOutAt.IsZero() {
 			if out.SignedOut == nil {
 				out.SignedOut = make(map[string]time.Time)
 			}
-			out.SignedOut[ChannelHealthKey(r.Machine, cmp.Or(r.Channel, r.Launcher))] = r.SignedOutAt
+			out.SignedOut[key] = r.SignedOutAt
 		}
 	}
-	sort.Slice(out.Records, func(i, j int) bool {
-		return healthRecordSortKey(out.Records[i]) < healthRecordSortKey(out.Records[j])
-	})
+	sort.Slice(out.Records, func(i, j int) bool { return compareHealthRecords(out.Records[i], out.Records[j]) < 0 })
 	for _, limit := range b.QuotaLimits {
 		if limit.Reset.After(time.Now()) {
-			out.QuotaLimits = append(out.QuotaLimits, limit)
+			cleanLimit, _ := sanitizeAccountQuotaLimit(limit)
+			out.QuotaLimits = append(out.QuotaLimits, cleanLimit)
 		}
 	}
 	sort.Slice(out.QuotaLimits, func(i, j int) bool {
 		a, b := out.QuotaLimits[i], out.QuotaLimits[j]
-		return HealthKey(a.Machine, a.Scope) < HealthKey(b.Machine, b.Scope)
+		return cmp.Or(cmp.Compare(a.Machine, b.Machine), cmp.Compare(a.Scope, b.Scope), cmp.Compare(a.FallbackLauncher, b.FallbackLauncher), cmp.Compare(a.Model, b.Model)) < 0
 	})
 	for _, r := range b.Repairs {
-		out.Repairs = append(out.Repairs, *r)
+		cleanRep, _ := sanitizeMachineRepair(*r)
+		out.Repairs = append(out.Repairs, cleanRep)
 	}
 	sort.Slice(out.Repairs, func(i, j int) bool { return out.Repairs[i].Machine < out.Repairs[j].Machine })
 	for key, at := range b.Counted {
 		if time.Since(at) <= startFollowFor {
-			out.Counted = append(out.Counted, countedStart{Machine: key[0], Session: key[1], At: at})
+			cleanCounted, _ := sanitizeCountedStart(countedStart{Machine: key[0], Session: key[1], At: at})
+			out.Counted = append(out.Counted, cleanCounted)
 		}
 	}
 	sort.Slice(out.Counted, func(i, j int) bool {
@@ -702,8 +1007,9 @@ func (c *Component) pruneRemovedMachinesLocked(ctx context.Context, inv healthDe
 		}
 		delete(b.Recs, key)
 		delete(b.RecheckAt, key)
-		delete(b.RecheckAt, HealthKey(r.Machine, r.Launcher))
+		b.deleteRecheckAtLocked(r.Machine, r.Launcher)
 		delete(b.online, r.Machine)
+		delete(b.reconnectPending, r.Machine)
 		removed++
 	}
 	for machine := range b.Repairs {
@@ -883,26 +1189,15 @@ func (c *Component) healthRecordsFor(ctx context.Context, state, machine, channe
 			continue
 		}
 		rec = fresh
-		if state != "" {
-			if state == HealthFailing && rec.State == HealthNotLoggedIn {
-				continue
-			}
-			if rec.State != state {
-				continue
-			}
-		}
-		if machine != "" && rec.Machine != machine {
-			continue
-		}
-		if channel != "" && rec.Channel != channel && rec.Launcher != channel {
+		if state != "" && (state == HealthFailing && rec.State == HealthNotLoggedIn || rec.State != state) ||
+			machine != "" && rec.Machine != machine ||
+			channel != "" && rec.Channel != channel && rec.Launcher != channel {
 			continue
 		}
 		out = append(out, cleanHealth(rec))
 	}
 	b.Mu.Unlock()
-	sort.Slice(out, func(i, j int) bool {
-		return healthRecordSortKey(out[i]) < healthRecordSortKey(out[j])
-	})
+	sort.Slice(out, func(i, j int) bool { return compareHealthRecords(out[i], out[j]) < 0 })
 	return out
 }
 
@@ -913,15 +1208,12 @@ func (c *Component) LauncherHealthSnapshot(ctx context.Context) ([]LauncherHealt
 	b := &c.health
 	b.Mu.Lock()
 	c.HealthLoadLocked(ctx)
-	recs := make([]LauncherHealth, 0, len(b.Recs))
-	for _, r := range b.Recs {
-		if r != nil {
-			recs = append(recs, *r)
-		}
-	}
+	recs := b.copyRecsLocked()
 	limits := make([]AccountQuotaLimit, 0, len(b.QuotaLimits))
 	for _, limit := range b.QuotaLimits {
-		limits = append(limits, limit)
+		if limit.Model == "" {
+			limits = append(limits, limit)
+		}
 	}
 	b.Mu.Unlock()
 	return recs, limits
@@ -1088,13 +1380,20 @@ func (r LauncherHealth) resetNote() string {
 
 // LauncherUnusable is launcher's record on machine when it does not work.
 func (c *Component) LauncherUnusable(ctx context.Context, machine, launcher string) (LauncherHealth, bool) {
+	r, ok := c.launcherHealthWithSessionLimits(ctx, machine, launcher)
+	return r, ok && r.Unusable() && !r.AgyQuota()
+}
+
+func (c *Component) launcherHealthWithSessionLimits(ctx context.Context, machine, launcher string) (LauncherHealth, bool) {
 	r, ok := c.LauncherHealth(ctx, machine, launcher)
 	// A limit may predate this hub connection, so no turn-ended event will record it. Read only the cached
 	// matching sessions; a newer successful check must not be undone by an old stopped turn.
 	limited, _ := c.host.NodeSessionsWhere(machine, func(sess *proto.Session) bool {
-		return sess.QuotaScope() == "" && sess.Launcher == launcher && sess.TurnErrorKind == proto.TurnErrorUsageLimit &&
-			sess.TurnError != "" && (sess.Agent == "agy" || launcher == "agy" || sess.TurnErrorResetsAt != nil && sess.TurnErrorResetsAt.After(time.Now())) &&
-			(!ok || r.State != HealthOK || sess.UpdatedAt.After(r.CheckedAt))
+		agy := sess.Agent == "agy" || proto.IsAgyAccountLauncher(launcher)
+		return sess.Launcher == launcher && sess.TurnErrorKind == proto.TurnErrorUsageLimit && sess.TurnError != "" &&
+			(agy || sess.QuotaScope() == "" && sess.TurnErrorResetsAt != nil && sess.TurnErrorResetsAt.After(time.Now())) &&
+			(agy || !ok || r.State != HealthOK || sess.UpdatedAt.After(r.CheckedAt) ||
+				gatewayQuotaModel(sess) != "" && !strings.EqualFold(sess.Model, r.Model))
 	})
 	for _, sess := range limited {
 		c.RecordLauncherSessionLimit(ctx, machine, sess)
@@ -1102,76 +1401,39 @@ func (c *Component) LauncherUnusable(ctx context.Context, machine, launcher stri
 	if len(limited) > 0 {
 		r, ok = c.LauncherHealth(ctx, machine, launcher)
 	}
-	return r, ok && r.Unusable() && !r.AgyQuota()
+	return r, ok
 }
 
 // ---- classifying ----
 
-var launcherErrorKinds = []struct {
-	kind string
-	re   *lazyre.Regexp
-}{
-	// First: its markers are specific to the node's onboarding messages (node/claudeonboarding.go). Both the Chinese
-	// and the English message carry hasCompletedOnboarding, so no Chinese literal is needed here (i18n baseline).
-	{ErrKindOnboarding, lazyre.New(`hasCompletedOnboarding|first-run setup`)},
-	// Then the limit: its words name no other cause, and its line may carry a prefix ("Error: …"). Claude Code's own
-	// line ("You've hit your session limit · resets 4:20pm (…)", an older "Claude AI usage limit reached|…") and
-	// Codex's (its message, its error kinds in a rollout and the app-server). A gateway's 429, "rate limit" or "quota"
-	// is not a subscription's limit and stays in its class.
-	{ErrKindUsageLimit, lazyre.New(`(?i)\byou(?:'|’)ve hit your [^·\n.]{0,40}\blimit\b|usage limit reached|usage_limit_exceeded|usageLimitExceeded|\b(?:individual|third-party) quota reached\b`)},
-	// Before model_route: an exhausted upstream pool message may also name the requested model ("no eligible upstream
-	// account for model …"), which is a pool outage rather than a bad model name (#13372).
-	{ErrKindUpstream, lazyre.New(`(?i)no other eligible account|no eligible upstream|upstream attempt budget`)},
-	{ErrKindModelRoute, lazyre.New(`(?i)bare claude model name|cannot be routed|no account match|model[^.\n]{0,60}(not found|not supported|not available|does not exist|unknown)|unknown model|invalid model`)},
-	{ErrKindAuth, lazyre.New(`(?i)\b40[13]\b|invalid (or missing )?(api[ _-]?key|x-api-key|token|bearer)|authentication_error|authentication[ _-]?required|unauthenticated|auth_required|unauthori[sz]ed|not logged in|please run /login|token (has )?expired|permission_error|forbidden|requires \w+ auth|no \w+ auth token|auth login`)},
-	// A JSON-RPC "Method not found" is a CLI that predates a method its runtime calls (an Antigravity CLI without
-	// session/set_mode, #14533): updating the CLI is the fix.
-	{ErrKindCLIOutdated, lazyre.New(`(?i)unknown option|unrecognized option|unexpected argument|method not found|please (update|upgrade)|(update|upgrade) (claude|codex|your)|version[^.\n]{0,40}(too old|no longer supported|not supported|outdated)|minimum (required )?version|requires (a )?newer`)},
-	{ErrKindTimeout, lazyre.New(`(?i)context deadline exceeded|deadline exceeded|timed? ?out|秒内没有回答`)},
+// launcherErrorKind projects a cause onto the existing health record format. The projection lives in startfailure
+// as KindString so the neutral turnerr leaf shares the exact vocabulary; the ErrKind* constants are its values.
+func launcherErrorKind(f startfailure.Fact) string {
+	return startfailure.KindString(f)
 }
 
-// ClassifyLauncherError names the class of a launcher's error, the first that matches. A CLI's own quota line (agy's
-// "⚠ RESOURCE_EXHAUSTED (code 429): …", proto.CLIErrorKind) is its account's limit, as the Antigravity runtime
-// classes the same error in a turn: nothing on the machine is broken, so no repair is tried (#18444).
+func IsIncompatibleRuntimeError(text string) bool {
+	low := strings.ToLower(text)
+	return strings.Contains(low, "is not compatible with this persona") ||
+		(strings.Contains(low, "no longer serves") && strings.Contains(low, "on its language server")) ||
+		strings.Contains(low, "agy_incompatible")
+}
+
+// ClassifyLauncherError retains the launcher-only vocabulary for checks,
+// turns and existing retry callers. Start reports carry richer evidence.
 func ClassifyLauncherError(text string) string {
-	if kind, _ := proto.CLIErrorKind(text); kind == proto.CLIErrorQuota {
-		return ErrKindUsageLimit
-	} else if kind == proto.CLIErrorSignedOut {
-		return ErrKindAuth
-	}
-	for _, k := range launcherErrorKinds {
-		if k.re.MatchString(text) {
-			return k.kind
-		}
-	}
-	return ErrKindOther
+	return launcherErrorKind(startfailure.Classify(startfailure.ObserveLauncher(text)))
 }
 
-var nativeNotLoggedInRe = lazyre.New(`(?i)not logged in|please run /login|missing bearer|401\s+unauthori[sz]ed|\bunauthori[sz]ed\b|unauthenticated|auth_required|authentication[ _-]?required|no oauth token|no \w+ auth token|requires \w+ auth|auth login|codex_not_logged_in|sign in|please log in|authentication_error|invalid (or missing )?(api[ _-]?key|x-api-key|token|bearer)|token (has )?expired`)
-
-// isNativeNotLoggedIn reports whether a failure on a native sign-in channel means missing local credentials rather
-// than a broken managed gateway or CLI defect.
-func isNativeNotLoggedIn(cleanErr, kind, code string, explicit bool) bool {
-	if explicit || kind == ErrKindNotLoggedIn {
-		return true
-	}
-	if code == proto.CodeCodexNotLoggedIn || code == proto.CodeClaudeNotLoggedIn || code == proto.TurnErrorNotLoggedIn {
-		return true
-	}
-	if cliKind, _ := proto.CLIErrorKind(cleanErr); cliKind == proto.CLIErrorSignedOut {
-		return true
-	}
-	if kind == ErrKindAuth && nativeNotLoggedInRe.MatchString(cleanErr) {
-		return true
-	}
-	return false
+func isTransientRateLimitError(text string) bool {
+	return startfailure.Classify(startfailure.ObserveLauncher(text)).Is(startfailure.KindRateLimited())
 }
 
-// codedLauncherErrorKinds are the node's coded start failures that name their class themselves. Their words are in the
-// node's language, so the class comes from the code, never from a guess at the text.
+// Task retry suggestions still use these codes. New health records use the full start fact above.
 var codedLauncherErrorKinds = map[string]string{
 	proto.CodeCodexNotLoggedIn:  ErrKindAuth, // Codex opened on its sign-in screen (node/codex_start.go)
 	proto.CodeClaudeNotLoggedIn: ErrKindAuth, // Claude's pre-start auth probe authoritatively reported signed out (node/claude_start_signin.go)
+	proto.CodeAgyNotLoggedIn:    ErrKindAuth, // Antigravity refused start or session/resume before execution as signed out (#33481)
 	// The bounded agy work-agent wait expired after the tab and command were dispatched and the agent never
 	// registered (#24107): the agy launcher/runtime failed on this computer (e.g. its embedded runtime package is
 	// missing), a launcher-specific timeout rather than a pre-run request refusal.
@@ -1199,6 +1461,9 @@ func (r LauncherHealth) RepairNow() bool {
 		return false
 	case ErrKindModelRoute, ErrKindAuth, ErrKindCLIOutdated:
 		return true
+	}
+	if r.Kind == ErrKindOther && isTransientRateLimitError(r.Error) {
+		return false
 	}
 	return r.Fails >= 2
 }
@@ -1275,7 +1540,7 @@ func (c *Component) LauncherHealthRoutes() {
 		cfg := c.HealthConfig(ctx)
 		cfg.Interval = 0 // everything is due
 		var out []LauncherHealth
-		for _, d := range c.host.Devices(ctx) {
+		for _, d := range c.host.DeviceList(ctx) {
 			if (machine != "" && d.ID != machine) || !d.Reachable {
 				continue
 			}
@@ -1300,7 +1565,7 @@ func (c *Component) LauncherHealthRoutes() {
 		cfg := c.HealthConfig(ctx)
 		cfg.Interval = 0 // everything is due
 		var out []LauncherHealth
-		for _, d := range c.host.Devices(ctx) {
+		for _, d := range c.host.DeviceList(ctx) {
 			if (machine != "" && d.ID != machine) || !d.Reachable {
 				continue
 			}

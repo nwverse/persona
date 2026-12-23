@@ -1,6 +1,6 @@
 import type { AnimatorResult } from '@kit.ArkUI';
-import type { NarrationInspectionStep, ToolInspectionStep, ToolTurnProjection, WorkInspectionStep } from '../core/Domain';
-import { activityHeading, activityKind, ActivityKind, workToolName, recordedAction, ActivityHeading, toolMotion, accessibleToolState, workRowExcerpt, hasWorkDetails, InspectedTool, workStatusFailed, workToolStatus, workTarget, workKind, WorkKind, workMetrics } from '../core/WorkPresentation';
+import type { NarrationInspectionStep, ToolInspectionStep, ToolTurnProjection, TranscriptItem, WorkInspectionStep } from '../core/Domain';
+import { activityHeading, activityKind, ActivityKind, workToolName, recordedAction, ActivityHeading, toolMotion, accessibleToolState, workRowExcerpt, hasWorkDetails, InspectedTool, workStatusFailed, workToolStatus, workTarget, workKind, WorkKind, workMetrics, workPreviewImages } from '../core/WorkPresentation';
 import { agentEventDisplay, eventClock, recordedDuration } from '../core/AgentEvents';
 import { BeautifulThinkingRail, BeautifulToolChipGroup } from './BeautifulUI';
 import { MarkdownText } from './MarkdownText';
@@ -25,13 +25,16 @@ struct WorkToolRow {
   @Require @Param binding: BoundRow<WorkInspectionStep>;
   @Param showLogPreview: boolean = false;
   @Event inspect: (step: ToolInspectionStep) => void = (_step: ToolInspectionStep): void => {};
+  // A picture the call brought back (a browser's screenshot) at the row's end; it opens the photo viewer.
+  @BuilderParam images: (value: ToolInspectionStep, thumbnail?: TranscriptItem) => void;
   @Computed get step(): ToolInspectionStep {
     return this.binding.value as ToolInspectionStep;
   }
   @Param live: boolean = false;
+  @Param awaitingApproval: boolean = false;
   @Computed get action(): string { return recordedAction(this.step, tr); }
   @Computed get subject(): string { return workTarget(this.step.use); }
-  @Computed get status(): string { return workToolStatus(this.step, this.live); }
+  @Computed get status(): string { return workToolStatus(this.step, this.live, this.awaitingApproval); }
   @Computed get kind(): WorkKind { return workKind(this.step.use); }
   @Computed get statusText(): string {
     return accessibleToolState(this.status, tr);
@@ -55,8 +58,13 @@ struct WorkToolRow {
   }
   @Builder header() {
     Row({ space: 5 }) {
-      ToolGlyph({ name: activityKind(this.step), ink: this.status === 'working' ? Colors.working : Colors.activity,
-        motion: toolMotion(this.step), running: this.animateRunning && this.status === 'working' })
+      ToolGlyph({
+        name: this.status === 'work_awaiting_approval' ? 'wait' : activityKind(this.step),
+        ink: this.status === 'working' || this.status === 'work_awaiting_approval' ? Colors.working
+          : (workStatusFailed(this.status) || this.status === 'work_denied') ? Colors.danger : Colors.activity,
+        motion: this.status === 'work_awaiting_approval' ? undefined : toolMotion(this.step),
+        running: this.animateRunning && this.status === 'working'
+      })
       Text() {
         if (this.subject && this.kind === 'shell') {
           Span(this.subject).fontFamily('monospace')
@@ -65,22 +73,42 @@ struct WorkToolRow {
           if (this.subject && this.kind === 'read') Span(' ' + this.subject).decoration({ type: TextDecorationType.Underline, color: Colors.divider })
           else if (this.subject) Span(' ' + this.subject)
         }
-      }.fontSize(Tokens.typeSize('caption', nativeEnvironment.isCompactSlab)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).lineHeight(Tokens.typeLineHeightVp('caption', nativeEnvironment.fontScale, nativeEnvironment.isCompactSlab)).fontColor(this.status === 'working' ? Colors.ink : Colors.activity)
+      }.fontSize(Tokens.typeSize('caption', nativeEnvironment.isCompactSlab)).minFontScale(Tokens.typeMinScale('caption')).maxFontScale(Tokens.typeMaxScale('caption')).lineHeight(Tokens.typeLineHeightVp('caption', nativeEnvironment.fontScale, nativeEnvironment.isCompactSlab)).fontColor(this.status === 'working' || this.status === 'work_awaiting_approval' ? Colors.ink : this.status === 'work_denied' ? Colors.danger : Colors.activity)
         .maxLines(this.labelLines)
         .ellipsisMode(this.labelLines === 1 && (this.kind === 'read' || this.kind === 'edit') ? EllipsisMode.CENTER : EllipsisMode.END)
         .wordBreak(this.labelLines === 1 ? WordBreak.BREAK_ALL : WordBreak.BREAK_WORD).textOverflow({ overflow: TextOverflow.Ellipsis }).layoutWeight(1)
-      if (this.hasDetails) ToolGlyph({ name: 'chevron', glyphSize: 12, ink: Colors.activity })
+      if (this.status === 'work_awaiting_approval' || this.status === 'work_denied') {
+        Text(this.statusText)
+          .fontSize(Tokens.typeSize('label', nativeEnvironment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('label'))
+          .maxFontScale(Tokens.typeMaxScale('label'))
+          .lineHeight(Tokens.typeLineHeightVp('label', nativeEnvironment.fontScale, nativeEnvironment.isCompactSlab))
+          .fontWeight(FontWeight.Medium)
+          .fontColor(this.status === 'work_denied' ? Colors.danger : Colors.working)
+          .maxLines(1).flexShrink(0)
+      }
+      if (this.hasDetails && !this.step.images.length) ToolGlyph({ name: 'chevron', glyphSize: 12, ink: Colors.activity })
     }.width('100%').constraintSize({ minHeight: this.minimumRowHeight }).id('chat.work.line.' + this.step.id)
   }
   build() {
     Column({ space: Tokens.fine }) {
-      if (this.hasDetails) {
-        Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) { this.header() }
-          .width('100%').height('auto').constraintSize({ minHeight: this.minimumRowHeight }).padding(0).backgroundColor(Color.Transparent)
-          .accessibilityText([this.action, this.subject, this.facts].filter(Boolean).join(' · '))
-          .accessibilityDescription(tr('details')).onClick(() => this.inspect(this.step))
-          .id('chat.work.tool.' + this.step.id)
-      } else { this.header() }
+      Row({ space: Tokens.gap }) {
+        if (this.hasDetails) {
+          Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) { this.header() }
+            .width('100%').height('auto').constraintSize({ minHeight: this.minimumRowHeight }).padding(0).backgroundColor(Color.Transparent)
+            .accessibilityText([this.action, this.subject, this.facts].filter(Boolean).join(' · '))
+            .accessibilityDescription(tr('details')).onClick(() => this.inspect(this.step))
+            .id('chat.work.tool.' + this.step.id).layoutWeight(1)
+        } else { Row() { this.header() }.layoutWeight(1) }
+        if (this.step.images.length) {
+          // The picture sits before the chevron, so every row's chevron keeps its place at the end.
+          Row({ space: Tokens.gap }) {
+            this.images(this.step, this.step.images[0])
+            if (this.hasDetails) ToolGlyph({ name: 'chevron', glyphSize: 12, ink: Colors.activity })
+              .onClick(() => this.inspect(this.step)).accessibilityLevel('no')
+          }.padding({ top: Tokens.fine / 2, bottom: Tokens.fine / 2 })
+        }
+      }.width('100%')
       if (this.shortOutput || (this.showLogPreview && workStatusFailed(this.status) && this.metric)) {
         Text([workStatusFailed(this.status) ? this.metric : '', this.shortOutput].filter(Boolean).join(' · '))
           .fontSize(Tokens.typeSize('label', nativeEnvironment.isCompactSlab)).minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label')).lineHeight(Tokens.typeLineHeightVp('label', nativeEnvironment.fontScale, nativeEnvironment.isCompactSlab)).fontFeature(Tokens.tabularNumerals).fontColor(Colors.secondary)
@@ -97,7 +125,7 @@ export struct ConversationWork {
   @Require @Param ownerTarget: string;
   @Param liveSummary: string = '';
   @Param providerRetry: boolean = false;
-  @BuilderParam images: (value: ToolInspectionStep) => void;
+  @BuilderParam images: (value: ToolInspectionStep, thumbnail?: TranscriptItem) => void;
   @Param expanded: boolean = false;
   @Param batched: boolean = false;
   @Param batch: WorkInspectionStep[] | undefined = undefined;
@@ -106,6 +134,7 @@ export struct ConversationWork {
   @Param ready: boolean = true;
   @Param active: boolean = true;
   @Param beautifulStyle: boolean = false;
+  @Param awaitingStepIds: readonly string[] = [];
   @Local visible: boolean = false;
   @Local now: number = 0;
   @Local private thinkingManualOpen: number = -1;
@@ -192,6 +221,14 @@ export struct ConversationWork {
   }
 
   @Computed get group(): ActivityHeading { return activityHeading(this.work, tr); }
+  // A collapsed group shows the first pictures its calls took, like the desktop transcript; open, each row shows its own.
+  @Computed get previews(): TranscriptItem[] {
+    return this.expanded || this.group.active || this.liveSummary ? [] : workPreviewImages(this.work.inspectionSteps);
+  }
+  private imageStep(item: TranscriptItem): ToolInspectionStep | undefined {
+    for (const step of this.work.inspectionSteps) if (step.kind === 'tool' && step.images.includes(item)) return step;
+    return undefined;
+  }
   @Computed get mapsCards(): MapsRouteCardModel[] {
     const cards: MapsRouteCardModel[] = [];
     for (const step of this.work.inspectionSteps) {
@@ -309,8 +346,8 @@ export struct ConversationWork {
   }
   @Builder step(row: BoundRow<WorkInspectionStep>) {
     if (row.value.kind === 'tool') {
-      WorkToolRow({ binding: row, live: this.work.running, showLogPreview: this.work.latestExchange, animateRunning: this.expanded && this.active && !this.detailOpen,
-        inspect: (step: ToolInspectionStep): void => this.inspectTool(step) })
+      WorkToolRow({ binding: row, live: this.work.running, awaitingApproval: this.awaitingStepIds.includes(row.value.id), showLogPreview: this.work.latestExchange, animateRunning: this.expanded && this.active && !this.detailOpen,
+        images: this.images, inspect: (step: ToolInspectionStep): void => this.inspectTool(step) })
     } else if (row.value.kind === 'narration' && row.value.item.compact) {
       AgentEventLine({ identity: row.value.id, event: agentEventDisplay(row.value.item, tr), clock: eventClock(row.value.item.ts) })
     } else if (row.value.kind === 'narration' && row.value.role !== 'thinking') {
@@ -349,6 +386,7 @@ export struct ConversationWork {
           BeautifulToolChipGroup({
             tools: this.beautifulToolSteps,
             live: this.work.running,
+            awaitingStepIds: this.awaitingStepIds,
             expanded: this.expanded,
             identity: 'chat.bui.tools.' + this.work.workKey,
             onInspect: (step: ToolInspectionStep) => this.inspectTool(step, true),
@@ -363,12 +401,15 @@ export struct ConversationWork {
             .onClick(() => this.hold(() => { this.userToggled = true; this.onToggle(); })).id('chat.work.' + this.work.workKey)
         }
       } else if (!this.continuation && this.work.inspectionSteps.length) {
-        Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) { this.header() }
-          .width('100%').height('auto').constraintSize({ minHeight: nativeEnvironment.fontScale <= largeToolFontScale ? 32 : 44 }).padding(0).backgroundColor(Color.Transparent)
-          .enabled(this.ready).accessibilityText([this.liveSummary, this.group.title, this.liveSummary && !this.group.active ? tr('work_live_active') : accessibleToolState(this.group.status,tr), this.tally, this.elapsed,
-            this.group.failures ? tr('work_failure_count').replace('{n}',String(this.group.failures)) : ''].filter(Boolean).join(' · '))
-          .accessibilityStateDescription(tr(this.expanded ? 'work_expanded' : 'work_collapsed'))
-          .onClick(() => this.hold(() => { this.userToggled = true; this.onToggle(); })).id('chat.work.' + this.work.workKey)
+        Row({ space: Tokens.gap }) {
+          Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) { this.header() }
+            .width('100%').height('auto').constraintSize({ minHeight: nativeEnvironment.fontScale <= largeToolFontScale ? 32 : 44 }).padding(0).backgroundColor(Color.Transparent)
+            .enabled(this.ready).accessibilityText([this.liveSummary, this.group.title, this.liveSummary && !this.group.active ? tr('work_live_active') : accessibleToolState(this.group.status,tr), this.tally, this.elapsed,
+              this.group.failures ? tr('work_failure_count').replace('{n}',String(this.group.failures)) : ''].filter(Boolean).join(' · '))
+            .accessibilityStateDescription(tr(this.expanded ? 'work_expanded' : 'work_collapsed'))
+            .onClick(() => this.hold(() => { this.userToggled = true; this.onToggle(); })).id('chat.work.' + this.work.workKey).layoutWeight(1)
+          ForEach(this.previews, (item: TranscriptItem) => { if (this.imageStep(item)) this.images(this.imageStep(item)!, item) }, (item: TranscriptItem) => item.id)
+        }.width('100%')
       } else if (!this.continuation) {
         this.header()
       }

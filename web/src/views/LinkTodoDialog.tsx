@@ -26,7 +26,7 @@ import { Button, cx, Dialog, toast, useNow } from "../ui/atoms";
 import { Icon } from "../ui/icons";
 import { SearchField } from "../ui/SearchField";
 import { t } from "../i18n";
-import { useTodoSearchNotes } from "../features/todos/todo-reads";
+import { useTodoSearchNotes } from "../features/tasks/todo-reads";
 
 /** From this many open to-dos the list gets a search field: its box shows five two-line rows whole (and a peek of the
  *  sixth, so a longer list is seen to scroll), so from six one has to be scrolled to. */
@@ -276,7 +276,9 @@ function LinkTodoDialogView({
     const linkControlled = Boolean(space ? onLinkSpace : onLinkSession);
     const anyControlled = Boolean(onCreateTodo) || linkControlled;
     try {
-      const created = onCreateTodo ? await onCreateTodo(trimmed) : await createTodo(trimmed);
+      // This is an AI task / Agent association create: dispatch to the Core task domain (with the strict N-1
+      // /todos fallback inside createTodo), never the personal-todos module.
+      const created = onCreateTodo ? await onCreateTodo(trimmed) : await createTodo(trimmed, undefined, undefined, { domain: "task" });
       if (!isCurrent(token)) return;
       try {
         if (space) {

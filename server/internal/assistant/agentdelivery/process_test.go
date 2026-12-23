@@ -56,7 +56,7 @@ func processDatabase(t *testing.T) string {
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
-		if err := dbtest.Return(ctx, base, dsn); err != nil {
+		if err := dbtest.Return(dbtest.ForTest(ctx, t.Name()), base, dsn); err != nil {
 			t.Logf("return test database: %v", err)
 		}
 	})
@@ -244,8 +244,13 @@ func testWakeProcess(t *testing.T, database *db.DB, sender *processSender, phase
 		}
 	}
 	current := func() (db.SessionWork, bool) { return processWakeRow(ctx, database) }
-	save := func(row db.SessionWork) {
-		if err := database.PutSessionWork(ctx, row); err != nil {
+	update := func(apply func(db.SessionWork, bool) (db.SessionWork, bool)) {
+		row, ok := processWakeRow(ctx, database)
+		next, write := apply(row, ok)
+		if !write {
+			return
+		}
+		if _, err := database.PutSessionWorkIfWakeDue(ctx, next); err != nil {
 			t.Errorf("save work: %v", err)
 		}
 	}
@@ -261,7 +266,7 @@ func testWakeProcess(t *testing.T, database *db.DB, sender *processSender, phase
 				} else {
 					attempt.Retries++
 				}
-				_, _, _ = agentdelivery.DeliverWake(ctx, attempt, deliveryKind, time.Now().Add(time.Hour), false, "", current, save, sender.send)
+				_, _, _ = agentdelivery.DeliverWake(ctx, attempt, deliveryKind, time.Now().Add(time.Hour), false, "", current, update, sender.send)
 			}()
 		}
 	}

@@ -35,7 +35,7 @@ func historyMember(primary *Hub) *Hub {
 	member.mesh.group.Center = id
 	l := historyLink(member, id, "member", "current")
 	member.setupPeerHTTP(l)
-	l.proxy.Transport = registrationTransport(func(r *http.Request) (*http.Response, error) {
+	l.Proxy.Transport = registrationTransport(func(r *http.Request) (*http.Response, error) {
 		w := httptest.NewRecorder()
 		primary.servePeerHTTP(w, r)
 		return w.Result(), nil
@@ -70,6 +70,17 @@ func TestPeerHistory(t *testing.T) {
 		ln, err := net.Listen("tcp4", net.JoinHostPort(host, "0"))
 		if err != nil {
 			t.Fatal(err)
+		}
+		if host != "127.0.0.1" {
+			// managerconf.CLIDial sends from loopback to this machine's own address; a system that refuses that (macOS:
+			// "can't assign requested address") gets the plain dial, which this local-source rule refuses by design.
+			probe := net.Dialer{LocalAddr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)}}
+			c, err := probe.DialContext(t.Context(), "tcp4", ln.Addr().String())
+			if err != nil {
+				_ = ln.Close()
+				t.Skipf("this system does not send from loopback to its own address %s: %v", host, err)
+			}
+			_ = c.Close()
 		}
 		server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if !remoteIP(r).IsLoopback() {
@@ -159,11 +170,16 @@ func TestPeerHistory(t *testing.T) {
 			}
 			r := httptest.NewRequest(http.MethodPost, "/api/v1/auth/tokens", nil)
 			r.RemoteAddr = net.JoinHostPort(host, "1234")
+			// Only a credential the primary read and refused is charged (#28863); one without any is not.
+			presented := rng.IntN(3) != 0
+			if presented {
+				r.Header.Set("Authorization", "Bearer jd_"+randomHex(24))
+				want[key]++
+			}
 			w := httptest.NewRecorder()
 			handler.ServeHTTP(w, r)
-			want[key]++
 			if w.Code != http.StatusUnauthorized || member.devtok.failures.buckets[key].failures != want[key] || len(primary.devtok.failures.buckets) != 0 {
-				t.Fatalf("source %s, status %d, expected member charges %v", host, w.Code, want)
+				t.Fatalf("source %s, credential %t, status %d, expected member charges %v", host, presented, w.Code, want)
 			}
 		}
 		direct := httptest.NewRequest(http.MethodPost, "/api/v1/auth/tokens", nil)
@@ -330,9 +346,9 @@ func TestPeerHistory(t *testing.T) {
 				t.Fatalf("transition %d registered: %v", transition, err)
 			}
 			if transition == 3 {
-				l.serial = 2
+				l.Serial = 2
 				late := historyLink(h, "other", "self", "current")
-				late.serial = 1
+				late.Serial = 1
 				if err := h.registerLink(late); !errors.Is(err, errDuplicateLink) || h.peerLinkTo("other") != l {
 					t.Fatalf("older hello displaced the published connection: %v", err)
 				}
@@ -472,7 +488,7 @@ func TestPeerPublicationUsesCommittedGeneration(t *testing.T) {
 		t.Fatal("uncommitted registry candidate authorized a link")
 	}
 	h.peerSaved(first)
-	if h.peerLinkTo("other") != winner || winner.ctx.Err() != nil {
+	if h.peerLinkTo("other") != winner || winner.Ctx.Err() != nil {
 		t.Fatal("late pairing callback closed the committed link")
 	}
 	current, ok := h.pairedWith("other")

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -62,6 +63,90 @@ func TestUserPromptSubmitPausesPendingAgentDecision(t *testing.T) {
 		t.Fatal("hook guessed an option or ended the pending decision")
 	}
 }
+
+// A prompt reaches the transcript after its hook; a long relayed or scripted one reaches the hook as a paste, its source
+// block unseen there (#26600). Read once it lands: a source block (a script's, Persona's) leaves the default alone,
+// the owner's own words still pause it.
+func TestHookPromptReadOnceItLandsDecidesTheDecision(t *testing.T) {
+	// The production second and window scaled down (they took 11 s here): the prompt lands after the first look and a
+	// retry well inside the window finds it, then the test waits past the window and its last retry, as before.
+	oldWait, oldRetry := hookPromptSyncWait, hookPromptRetry
+	hookPromptSyncWait, hookPromptRetry = 500*time.Millisecond, 100*time.Millisecond
+	t.Cleanup(func() { hookPromptSyncWait, hookPromptRetry = oldWait, oldRetry })
+	for _, tc := range []struct {
+		text  string
+		pause bool
+	}{
+		{prompts.MessageSourceText(strings.Repeat("canary: main is red. ", 40), &proto.MessageSource{Kind: proto.SourceScheduledTask, Title: "canary"}), false},
+		{prompts.MessageSourceText("go on", prompts.SentSource("conv-other", "go on")), false},
+		{"先别动，等我看完", true},
+	} {
+		s, f, todo := decisionAgentReplyService(t)
+		a, at := askOf(s, todo.ID), time.Now()
+		f.setItems(proto.Item{Seq: 1, Role: "user", Kind: proto.KindText, TS: at.Add(-time.Minute), Text: "earlier"})
+		params, _ := json.Marshal(map[string]any{"session_id": a.SessionID, "event": "UserPromptSubmit", "prompt_source": "user"})
+		if !s.NodeEvent(a.MachineID, "hook.event", params) {
+			t.Fatal("hook event was not accepted")
+		}
+		time.AfterFunc(150*time.Millisecond, func() { // read after the first look: a retry finds it
+			f.setItems(proto.Item{Seq: 2, Role: "user", Kind: proto.KindText, TS: at.Add(time.Second), Text: tc.text})
+		})
+		time.Sleep(hookPromptSyncWait + 4*hookPromptRetry) // sleep-ok: past the read-again window and its last retry, then the queue
+		waitFleetOrder(t, s)
+		if got := askOf(s, todo.ID); (got.AgentReply != nil) != tc.pause {
+			t.Fatalf("%.40q: paused %v, want %v", tc.text, got.AgentReply != nil, tc.pause)
+		}
+	}
+}
+
+// On a computer that reports its Agents' lines, a hook prompt waits for its line's judgement, the deadline default
+// with it (#28478): the owner's typed line pauses the default, another sender's does not, and a prompt whose line never
+// comes pauses it as before, so the owner's words are never taken for a script's.
+func TestHookPromptWaitsForItsLinesJudgement(t *testing.T) {
+	old := promptHoldFor
+	promptHoldFor = 400 * time.Millisecond
+	t.Cleanup(func() { promptHoldFor = old })
+	for _, tc := range []struct {
+		name         string
+		judged, mine bool // a line judged (NodeLines; its rule: ownerwords), the owner's
+		pause        bool
+	}{
+		{"the owner's line", true, true, true},
+		{"another sender's line", true, false, false},
+		{"no line", false, false, true},
+	} {
+		s, _, todo := decisionAgentReplyService(t)
+		todosToldNow(t, s) // the setup's to-dos push reads s.devs (fleetOn) on a timer: it goes out before they change
+		s.devs = linesDevs{newFleetDevs()}
+		a, at := askOf(s, todo.ID), time.Now()
+		params, _ := json.Marshal(map[string]any{"session_id": a.SessionID, "event": "UserPromptSubmit", "prompt_source": "user"})
+		if !s.NodeEvent(a.MachineID, "hook.event", params) {
+			t.Fatal("hook event was not accepted")
+		}
+		waitFor(t, "the prompt held", func() bool { return s.supervisorSettles.prompts.Holds(todo.ID, time.Now()) })
+		pastDeadline(t, s, todo.ID)
+		reached := false
+		s.deadlineDefaultHook = func(id string) { reached = reached || id == todo.ID }
+		s.sweepDecisionDeadlines(time.Now())
+		s.deadlineDefaultHook = nil
+		if got := askOf(s, todo.ID); reached || !got.DueAt.IsZero() || got.AgentReply != nil {
+			t.Fatalf("%s: the deadline reached its default (%v) or paused while the prompt waited: %+v", tc.name, reached, got)
+		}
+		if tc.judged {
+			s.lineJudged(a.MachineID, a.SessionID, at, tc.mine, "先别动，等我看完")
+		} else {
+			time.Sleep(promptHoldFor + 200*time.Millisecond) // sleep-ok: past the hold, then the queue
+		}
+		waitFleetOrder(t, s)
+		if got := askOf(s, todo.ID); (got.AgentReply != nil) != tc.pause || s.supervisorSettles.prompts.Holds(todo.ID, time.Now()) {
+			t.Fatalf("%s: paused %v, want %v", tc.name, got.AgentReply != nil, tc.pause)
+		}
+	}
+}
+
+type linesDevs struct{ Devices } // devices whose nodes report their Agents' lines
+
+func (linesDevs) NodeAnnounced(_, capability string) bool { return capability == nodeproto.OwnerLines }
 
 // An accept holds its todo's action lock across session.send. Its own UserPromptSubmit must not wait for that lock on
 // the manager's read loop: the event returns now and the ordered decision work runs once the send has completed.
@@ -171,7 +256,9 @@ func TestDecisionAgentReplyDoesNotAffectAnsweredOrNextRound(t *testing.T) {
 	s2.taskActivity.times[runtimeListID(a2.MachineID, a2.SessionID)] = time.Now().Add(-taskUserIdle - time.Second)
 	s2.taskActivity.mu.Unlock()
 	waitsForReview(t, s2, f2, todo2.ID, "The agent needs a choice between two rollout options.")
-	if _, err := reviewErr(s2, todo2.ID, rolloutDecision()); err != nil {
+	revised := rolloutDecision()
+	revised["new_context"] = "The revised rollout plan now includes a rollback window."
+	if _, err := reviewErr(s2, todo2.ID, revised); err != nil {
 		t.Fatal(err)
 	}
 	if got := askOf(s2, todo2.ID); got == nil || got.AgentReply != nil || !got.DueAt.IsZero() || got.AskedAt.Equal(a2.AskedAt) {
@@ -182,20 +269,6 @@ func TestDecisionAgentReplyDoesNotAffectAnsweredOrNextRound(t *testing.T) {
 	s2.sweepDecisionDeadlines(time.Now())
 	if got := sentToAgent(f2)[sent:]; len(got) != 1 || !askOf(s2, todo2.ID).ByDefault {
 		t.Fatalf("new round lost its independent default: sent %q ask %+v", got, askOf(s2, todo2.ID))
-	}
-}
-
-func TestGoldenSuperviseDecisionAgentReply(t *testing.T) {
-	for _, language := range []struct{ locale, name string }{
-		{"en", "English"}, {"zh-Hans", ""}, {"ja", "Japanese"},
-	} {
-		t.Run(language.locale, func(t *testing.T) {
-			golden(t, "supervise.agent_reply."+language.locale, prompts.RenderSupervise(prompts.Supervise{
-				Entries: []prompts.SuperviseEntry{{ID: "todo_example", Title: "Example task", Kind: sigDecisionReply,
-					AgentReply: &prompts.DecisionAgentReply{Language: language.name,
-						Machine: "box", Session: "agent-session"}}},
-			}))
-		})
 	}
 }
 

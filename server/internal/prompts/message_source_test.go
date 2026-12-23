@@ -184,6 +184,33 @@ func TestDeliveredSource(t *testing.T) {
 	}
 }
 
+func TestRuntimeRefusalSource(t *testing.T) {
+	const body = "Persona command policy blocked the command (not a manual user rejection):\nWriting to this path is blocked.\nDo not retry the blocked command. Choose a compliant alternative or explain this restriction to the user."
+	const tagged = "<persona-context kind=\"message-source\" title=\"\">\n{\"kind\":\"auto-continue\"}\n</persona-context>\n" + body
+	source := &proto.MessageSource{Kind: proto.SourceAutoContinue}
+	if MessageSourceText(body, source) != tagged {
+		t.Fatal("the runtime and server must use the same source envelope")
+	}
+	for _, tc := range []struct {
+		name string
+		text string
+		want *proto.MessageSource
+	}{
+		{"runtime follow-up", tagged, source},
+		{"owner repeating the policy prose", body, nil},
+		{"owner pasting the full envelope", ProtectUserMessage(tagged), nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := DeliveredSource(tc.text); !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("DeliveredSource = %+v, want %+v", got, tc.want)
+			}
+			if got := ItemSource(proto.Item{Role: "user", Kind: proto.KindText, Text: tc.text}); !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("ItemSource = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}
+
 // A relay written before the rename still names its sending conversation (#22100): without this it would have no
 // provenance at all and read as the owner's own words. Only the product word may differ.
 func TestRelayFromBeforeTheRename(t *testing.T) {
@@ -255,6 +282,44 @@ func TestRelaySentByAnyToolKeepsItsProvenance(t *testing.T) {
 	} {
 		if got := ParseRelaySource(text); got != nil {
 			t.Errorf("%s passed for a relay: %+v", name, got)
+		}
+	}
+}
+
+// What one of Persona's conversations sends an Agent itself carries its source (#22393): read back off the text by
+// ItemSource, a side conversation's when the text is wrapped as one, and so never the owner typing at the computer.
+func TestSentSourceIsReadBackOffTheText(t *testing.T) {
+	side := RenderSideConversation("also check the parser")
+	for _, c := range []struct{ text, kind string }{{"go on", proto.SourceConversation}, {side, proto.SourceSideConversation}} {
+		got := ItemSource(proto.Item{Role: "user", Kind: proto.KindText, Text: MessageSourceText(c.text, SentSource("conv-1", c.text))})
+		if got == nil || got.Kind != c.kind || got.ConversationID != "conv-1" {
+			t.Errorf("ItemSource of %q sent by a conversation = %+v, want kind %s from conv-1", c.text, got, c.kind)
+		}
+	}
+	if got := MessageSourceText("/exit", SentSource("conv-1", "/exit")); got != "/exit" {
+		t.Errorf("a command sent by a conversation = %q, want it as it is", got)
+	}
+}
+
+// What the manager sends a task's Agent on the task's own route carries the sending conversation's source (#28883),
+// as agent_send's does: a rework round reads back as conv-1's, never the owner typing at the computer. A text that
+// already says who it is from keeps its own source, and a command stays bare.
+func TestTaskInputSourceMarksOnlyWhatSaysNothingOfItself(t *testing.T) {
+	rework := RenderSuperviseRework(SuperviseRework{Round: 1, Max: 10, Note: "Fix the two findings of the review, then push."})
+	src := TaskInputSource("conv-1", rework)
+	got := ItemSource(proto.Item{Role: "user", Kind: proto.KindText, Text: MessageSourceText(rework, src)})
+	if got == nil || got.Kind != proto.SourceConversation || got.ConversationID != "conv-1" {
+		t.Fatalf("a rework sent on the task's route reads back as %+v, want conv-1's conversation source", got)
+	}
+	notice := MessageSourceText("New mail from the bank.", &proto.MessageSource{Kind: proto.SourceNotice, Title: "Inbox"})
+	event := RenderExtensionEvent(ExtensionEvent{ID: "example-monitor", Severity: "warning", Name: "Example Monitor", Key: "disk", Title: "Disk full"})
+	inbox := RenderInboxHandoffNote(InboxHandoffNote{ID: "lark:f1:100", Title: "Quote", Note: "The reviewer turned the suggestion down."})
+	for name, text := range map[string]string{"its own source block": notice, "an extension's event": event, "a Persona injection": inbox, "a command": "/compact"} {
+		if src := TaskInputSource("conv-1", text); src != nil {
+			t.Errorf("%s got another source in front: %+v", name, src)
+		}
+		if MessageSourceText(text, TaskInputSource("conv-1", text)) != text {
+			t.Errorf("%s was changed on the way to the Agent", name)
 		}
 	}
 }

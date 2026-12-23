@@ -606,6 +606,22 @@ data class TodoDecisionOption(
     val id: TodoDecisionOptionID? = null,
     val label: String = "",
     @SerialName("leads_to") val leadsTo: String = "",
+    @SerialName("grants_execute") val grantsExecute: Boolean? = null,
+    @SerialName("execution_permission") val executionPermission: TodoExecutionPermission? = null,
+    /**
+     * Investigation finding IDs this option drops only on an explicit owner press.
+     */
+    @SerialName("drops_findings") val dropsFindings: List<String>? = null,
+    /**
+     * Exact localized fallback prefixed to leads_to and appended to question for clients without structured scope
+     * rendering.
+     */
+    @SerialName("finding_drop_notice") val findingDropNotice: String? = null,
+    /**
+     * The owner's explicit option confirms an external deployment or release is live; used as an owner-attested
+     * deployment proof for the delivery gate.
+     */
+    @SerialName("attests_delivery") val attestsDelivery: Boolean? = null,
 )
 
 @Serializable
@@ -756,6 +772,16 @@ data class TodoDecisionAsk(
     val verdict: String = "",
     val summary: String? = null,
     val recommend: String? = null,
+    /**
+     * blocked: the owner answered this round and the answer is recorded, but the Agent's computer refused it before
+     * anything was typed (a dialog in its terminal). The round stays open until it is answered again, which resends
+     * the recorded answer (#25490). Absent otherwise.
+     */
+    val delivery: String? = null,
+    /**
+     * With delivery blocked: the answer recorded for this round (an option's label, or the owner's words).
+     */
+    val chosen: String? = null,
     val link: String? = null,
     val links: List<TodoCardLink>? = null,
     @SerialName("asked_at") val askedAt: String = "",
@@ -960,7 +986,7 @@ data class TodoWriteSummary(
 
 /**
  * The optional v2 augmentation on PATCH, seen and DELETE replies. A count delta applies only to its named base
- * revision.
+ * revision. still_running is the owner-close notice (#25811), not part of the delta.
  */
 @Serializable
 data class TodoWriteDelta(
@@ -968,4 +994,27 @@ data class TodoWriteDelta(
     val counts: TodoBoardCounts? = null,
     @SerialName("base_count_revision") val baseCountRevision: String? = null,
     @SerialName("count_revision") val countRevision: String? = null,
+    /**
+     * On a PATCH that marked the to-do done from an app: what its Agent still runs (#25811).
+     */
+    @SerialName("still_running") val stillRunning: TodoStillRunning? = null,
+)
+
+/**
+ * The owner's explicit, round-bound confirmation that an external deployment target the hub cannot inspect is live.
+ * Written only from an owner card answer.
+ */
+@Serializable
+data class TodoOwnerAttestation(
+    @SerialName("decision_id") val decisionId: String? = null,
+    @SerialName("ask_id") val askId: String = "",
+    @SerialName("option_label") val optionLabel: String = "",
+    @SerialName("why_owner") val whyOwner: String? = null,
+    @SerialName("completion_mode") val completionMode: String = "",
+    val gate: String = "",
+    @SerialName("delivery_prs") val deliveryPrs: List<String>? = null,
+    @SerialName("delivery_issues") val deliveryIssues: List<String>? = null,
+    @SerialName("pr_heads") val prHeads: Map<String, String>? = null,
+    @SerialName("repo_revision") val repoRevision: Int? = null,
+    @SerialName("attested_at") val attestedAt: String? = null,
 )

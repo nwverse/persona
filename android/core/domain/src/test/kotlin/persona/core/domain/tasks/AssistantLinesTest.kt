@@ -6,6 +6,7 @@ import persona.core.domain.tasks.DayLabel
 import persona.core.contracts.CoreText
 import java.time.Instant
 import java.time.LocalDate
+import java.time.ZoneId
 import java.time.ZoneOffset
 import java.time.temporal.ChronoUnit
 import kotlinx.serialization.json.Json
@@ -16,15 +17,31 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Test
 import persona.core.contracts.AgentState
+import persona.core.contracts.DecisionReview
 import persona.core.contracts.FeedItem
 import persona.core.contracts.Item
 import persona.core.contracts.JsonCodec
 import persona.core.contracts.Session
+import persona.core.contracts.Supervision
+import persona.core.contracts.TaskReview
 import persona.core.contracts.Todo
+import persona.core.contracts.TodoAsk
+import persona.core.contracts.generated.OwnerAsk
+import persona.core.contracts.generated.TodoLine
+import persona.core.contracts.generated.TodoLineArg
+import persona.core.contracts.generated.TodoLineKey
+import persona.core.contracts.generated.TodoListSection
+import persona.core.contracts.generated.TodoPhase
+import persona.core.contracts.generated.TodoReason
+import persona.core.contracts.generated.TodoSummary
+import persona.core.domain.lines.ApiErrorInfo
 import persona.core.domain.lines.ChatLine
 import persona.core.domain.lines.ChatRow
+import persona.core.domain.lines.ChatTurn
+import persona.core.domain.lines.Compaction
 import persona.core.domain.lines.LineItem
 import persona.core.domain.lines.ToolCall
+import persona.core.domain.lines.ViewedImage
 import persona.core.domain.lines.WorkItem
 
 /** The assistant's feed among the chat's lines (docs/assistant/unified-entry.md), as iOS ChatLines.mergeFeed and web displayLines. */
@@ -190,6 +207,297 @@ class AssistantLinesTest {
         assertEquals(TaskState.NotStarted, TaskState.of(failed.copy(doneAt = null, startError = null), emptyList()))
     }
 
+    @Test fun openTaskPendingOwnerDecisionIsNeedsYou() {
+        val round = "2026-12-22T08:00:00Z"
+        val base = Todo("t", "t")
+        val decideAsk = TodoAsk(outcome = "decide", verdict = "Choose rollout route", askedAt = round)
+        val cannotAsk = TodoAsk(outcome = "cannot", verdict = "Blocked on missing credential", askedAt = round)
+        val doneAsk = TodoAsk(outcome = "done", verdict = "Deployed, please verify", askedAt = round)
+        val plainVerifyAsk = TodoAsk(outcome = null, verdict = "Please verify on device", askedAt = round)
+        val blankOutcomeAsk = TodoAsk(outcome = "", verdict = "Please verify", askedAt = round)
+        val missingAskedAt = TodoAsk(outcome = "decide", verdict = "Choose rollout route", askedAt = "")
+        val missingVerdict = TodoAsk(outcome = "decide", verdict = "", askedAt = round)
+        val blockedViewUnknown = TodoSummary(
+            asks = listOf(
+                OwnerAsk(
+                    id = "step:s1/todo:decision@$round",
+                    kind = "decision",
+                    home = "todo",
+                    round = round,
+                    delivery = ASK_DELIVERY_BLOCKED,
+                    chosen = "Proceed",
+                ),
+            ),
+        )
+
+        // Legacy fallback (view == null or unknown closed enum): blocking decisions and needs_user must not fall
+        // through to green Unread ("Done").
+        val withDecideAsk = base.copy(ask = decideAsk)
+        val withCannotAsk = base.copy(ask = cannotAsk)
+        val withNeedsUser = base.copy(supervision = Supervision(supervisor = "main", state = "needs_user"))
+        val withBlockedAsk = base.copy(ask = decideAsk.copy(delivery = ASK_DELIVERY_BLOCKED, chosen = "Proceed"))
+        val withBlockedViewUnknown = base.copy(view = blockedViewUnknown)
+        assertTrue(withBlockedAsk.isBlockedDecision)
+        assertTrue(withBlockedViewUnknown.isBlockedDecision)
+
+        for (pending in listOf(withDecideAsk, withCannotAsk, withNeedsUser, withBlockedAsk, withBlockedViewUnknown)) {
+            assertEquals(TaskState.NeedsYou, TaskState.of(pending, listOf(AgentState.Unread)))
+            assertEquals(TaskState.NeedsYou, TaskState.of(pending, listOf(AgentState.Working)))
+            assertEquals(TaskState.NeedsYou, TaskState.of(pending, listOf(AgentState.Unread), interrupted = true))
+            assertEquals(TaskState.NeedsYou, TaskState.of(pending, listOf(AgentState.Working), supervisorWork = true))
+            assertEquals(TaskState.NeedsYou, TaskState.of(pending, emptyList()))
+        }
+
+        // Legacy fallback must NOT treat outcome=="done", plain/empty-outcome verify asks, or incomplete asks missing
+        // askedAt/verdict as urgent NeedsYou.
+        for (nonBlocking in listOf(doneAsk, plainVerifyAsk, blankOutcomeAsk, missingAskedAt, missingVerdict)) {
+            assertEquals(TaskState.Unread, TaskState.of(base.copy(ask = nonBlocking), listOf(AgentState.Unread)))
+        }
+
+        // Plain user_check (accepted, left to the owner to verify) is NOT urgent NeedsYou, matching hub projection,
+        // web todo-triage, and Apple AssistantActionBar; only an escalated blocking decision makes it NeedsYou.
+        val userCheckLegacy = base.copy(supervision = Supervision(supervisor = "main", state = "user_check"))
+        assertEquals(TaskState.Unread, TaskState.of(userCheckLegacy, listOf(AgentState.Unread)))
+        assertEquals(TaskState.Unread, TaskState.of(userCheckLegacy.copy(ask = doneAsk), listOf(AgentState.Unread)))
+        assertEquals(TaskState.Unread, TaskState.of(userCheckLegacy.copy(ask = plainVerifyAsk), listOf(AgentState.Unread)))
+        assertEquals(TaskState.NeedsYou, TaskState.of(userCheckLegacy.copy(ask = decideAsk), listOf(AgentState.Unread)))
+        val userCheckJustFinished = userCheckLegacy.copy(
+            ask = doneAsk,
+            view = TodoSummary(
+                phase = TodoPhase.Ready,
+                section = TodoListSection.JustFinished,
+                reason = TodoReason.FinishedUnseen,
+            ),
+        )
+        val userCheckSeenTodo = userCheckLegacy.copy(
+            ask = doneAsk,
+            view = TodoSummary(
+                phase = TodoPhase.Todo,
+                section = TodoListSection.Todo,
+                reason = TodoReason.FinishedSeen,
+            ),
+        )
+        assertEquals(TaskState.Unread, TaskState.of(userCheckJustFinished, listOf(AgentState.Unread)))
+        assertEquals(TaskState.Unread, TaskState.of(userCheckSeenTodo, listOf(AgentState.Unread)))
+
+        // Server-projected todo.view takes precedence over legacy fields:
+        // 1) "Later" (decision_later) leaves top-level ask present while moving view.section out of NeedsYou.
+        val deferredLater = base.copy(
+            ask = decideAsk,
+            supervision = Supervision(supervisor = "main", state = "needs_user"),
+            view = TodoSummary(
+                phase = TodoPhase.Todo,
+                section = TodoListSection.Todo,
+                reason = TodoReason.Rest,
+            ),
+        )
+        assertEquals(TaskState.Unread, TaskState.of(deferredLater, listOf(AgentState.Unread)))
+        assertEquals(TaskState.Working, TaskState.of(deferredLater, listOf(AgentState.Working)))
+
+        // 2) Parent task with no top-level ask whose subtask failed start / needs retry (view.section == NeedsYou).
+        val parentWithBlockedStep = base.copy(
+            view = TodoSummary(
+                phase = TodoPhase.NeedsYou,
+                section = TodoListSection.NeedsYou,
+                reason = TodoReason.FailedStart,
+                asks = listOf(OwnerAsk(id = "step:sub@2026-12-22T08:00:00Z", kind = "retry", home = "todo")),
+            ),
+        )
+        assertEquals(TaskState.NeedsYou, TaskState.of(parentWithBlockedStep, listOf(AgentState.Unread)))
+        assertEquals(TaskState.NeedsYou, TaskState.of(parentWithBlockedStep, emptyList()))
+
+        // 3) Briefing / can_wait owner decision stays in section == NeedsYou with canWait == true and must remain NeedsYou.
+        val briefingDecision = base.copy(
+            ask = decideAsk.copy(forBriefing = true),
+            view = TodoSummary(
+                phase = TodoPhase.NeedsYou,
+                section = TodoListSection.NeedsYou,
+                reason = TodoReason.CanWait,
+                canWait = true,
+            ),
+        )
+        assertEquals(TaskState.NeedsYou, TaskState.of(briefingDecision, listOf(AgentState.Unread)))
+
+        // 4) Plain-text quiet fold (section == CanWait, reason == AwaitsReply) is NOT urgent NeedsYou.
+        val awaitsReplyFold = base.copy(
+            view = TodoSummary(
+                phase = TodoPhase.NeedsYou,
+                section = TodoListSection.CanWait,
+                reason = TodoReason.AwaitsReply,
+                canWait = true,
+            ),
+        )
+        assertEquals(TaskState.Unread, TaskState.of(awaitsReplyFold, listOf(AgentState.Unread)))
+
+        // 5) Unsupervised interrupted run projected in NeedsYou with reason == Interrupted preserves TaskState.Interrupted
+        //    unless a child step leads the row or the row carries rolled-up asks (decision, retry, run ask, etc.).
+        val interruptedViewOnly = base.copy(
+            view = TodoSummary(
+                phase = TodoPhase.NeedsYou,
+                section = TodoListSection.NeedsYou,
+                reason = TodoReason.Interrupted,
+            ),
+        )
+        assertEquals(TaskState.Interrupted, TaskState.of(interruptedViewOnly, listOf(AgentState.Unread), interrupted = true))
+        assertEquals(TaskState.Working, TaskState.of(interruptedViewOnly, listOf(AgentState.Working), interrupted = true))
+        val interruptedViewWithDecision = base.copy(
+            ask = decideAsk,
+            view = TodoSummary(
+                phase = TodoPhase.NeedsYou,
+                section = TodoListSection.NeedsYou,
+                reason = TodoReason.Interrupted,
+                asks = listOf(OwnerAsk(id = "todo:decision@$round", kind = "decision", home = "todo", round = round)),
+            ),
+        )
+        assertEquals(TaskState.NeedsYou, TaskState.of(interruptedViewWithDecision, listOf(AgentState.Unread), interrupted = true))
+        assertTrue(TaskState.isInterrupted(interruptedViewWithDecision, listOf(AgentState.Unread), interrupted = true))
+
+        // Parent whose own agent is Working while child steps roll up retry/question/other asks or step-led Interrupted
+        // (projection/view.go:995) MUST stay in NeedsYou.
+        for (rolledKind in listOf("retry", "question", "plan", "tool", "secret", "form", "signin", "steps_proposed", "verify", "duplicate")) {
+            val parentRolledUp = base.copy(
+                view = TodoSummary(
+                    phase = TodoPhase.NeedsYou,
+                    section = TodoListSection.NeedsYou,
+                    reason = TodoReason.Interrupted,
+                    asks = listOf(OwnerAsk(id = "step:sub/todo:$rolledKind@$round", kind = rolledKind, home = "todo")),
+                ),
+            )
+            assertEquals("rolled-up kind=$rolledKind", TaskState.NeedsYou, TaskState.of(parentRolledUp, listOf(AgentState.Working)))
+        }
+        val parentStepInterrupted = base.copy(
+            view = TodoSummary(
+                phase = TodoPhase.NeedsYou,
+                section = TodoListSection.NeedsYou,
+                reason = TodoReason.Interrupted,
+                line = TodoLine(
+                    key = TodoLineKey.Interrupted.raw,
+                    args = mapOf(TodoLineArg.STEP to "Deploy canary", TodoLineArg.RUN to "Runner"),
+                ),
+            ),
+        )
+        assertEquals(TaskState.NeedsYou, TaskState.of(parentStepInterrupted, listOf(AgentState.Working)))
+
+        // 6) Expired todo.view next_change_at is evaluated via effectiveTodoView: a standalone FailedStart leaves
+        //    NeedsYou without waiting for a hub refresh, whereas step-rolled-up FailedStart boundaries fall back to
+        //    null for authoritative refresh so an earlier-expiring step never drops a still-valid parent retry or
+        //    flips a still-active parent row to Rest.
+        val expiry = "2026-12-22T09:00:00Z"
+        val expiringStandaloneFailedStart = base.copy(
+            view = TodoSummary(
+                phase = TodoPhase.NeedsYou,
+                section = TodoListSection.NeedsYou,
+                reason = TodoReason.FailedStart,
+                nextChangeAt = expiry,
+                asks = listOf(OwnerAsk(id = "todo:retry@2026-12-20T09:00:00Z", kind = "retry", home = "todo")),
+            ),
+        )
+        val beforeExpiry = Instant.parse("2026-12-22T08:59:59Z").toEpochMilli()
+        val atExpiry = Instant.parse(expiry).toEpochMilli()
+        assertEquals(TaskState.NeedsYou, TaskState.of(expiringStandaloneFailedStart, listOf(AgentState.Unread), nowMs = beforeExpiry))
+        assertEquals(TaskState.Unread, TaskState.of(expiringStandaloneFailedStart, listOf(AgentState.Unread), nowMs = atExpiry))
+
+        // Parent with its own valid retry (expires later) plus an earlier-expiring step retry: must fall back to null.
+        val parentAndStepRetries = base.copy(
+            view = TodoSummary(
+                phase = TodoPhase.NeedsYou,
+                section = TodoListSection.NeedsYou,
+                reason = TodoReason.FailedStart,
+                nextChangeAt = expiry,
+                asks = listOf(
+                    OwnerAsk(id = "todo:retry@2026-12-21T09:00:00Z", kind = "retry", home = "todo"),
+                    OwnerAsk(id = "step:a/todo:retry@2026-12-20T09:00:00Z", kind = "retry", home = "todo"),
+                ),
+            ),
+        )
+        assertNull(effectiveTodoView(parentAndStepRetries, parentAndStepRetries.view!!, atExpiry))
+
+        // Parent without its own retry ask whose step retry expires at next_change_at: must fall back to null rather
+        // than locally demoting the parent row to Todo/Rest.
+        val parentWithoutOwnRetryStepExpiring = base.copy(
+            view = TodoSummary(
+                phase = TodoPhase.NeedsYou,
+                section = TodoListSection.NeedsYou,
+                reason = TodoReason.FailedStart,
+                nextChangeAt = expiry,
+                asks = listOf(
+                    OwnerAsk(id = "step:a/todo:retry@2026-12-20T09:00:00Z", kind = "retry", home = "todo"),
+                ),
+            ),
+        )
+        assertNull(effectiveTodoView(parentWithoutOwnRetryStepExpiring, parentWithoutOwnRetryStepExpiring.view!!, atExpiry))
+
+        // Step-rolled-up row with both a step retry and a sibling step decision: also defers to hub refresh.
+        val siblingDecisionAsk = OwnerAsk(id = "step:b/todo:decision@$round", kind = "decision", home = "todo", round = round)
+        val expiringStepAWithPendingStepB = base.copy(
+            view = TodoSummary(
+                phase = TodoPhase.NeedsYou,
+                section = TodoListSection.NeedsYou,
+                reason = TodoReason.FailedStart,
+                nextChangeAt = expiry,
+                asks = listOf(
+                    OwnerAsk(id = "step:a/todo:retry@$round", kind = "retry", home = "todo"),
+                    siblingDecisionAsk,
+                ),
+            ),
+        )
+        assertNull(effectiveTodoView(expiringStepAWithPendingStepB, expiringStepAWithPendingStepB.view!!, atExpiry))
+
+        // An open parked task with an owner ask still needs the owner.
+        val parkedWithAsk = base.copy(ask = decideAsk, supervision = Supervision(supervisor = "main", state = "parked"))
+        assertEquals(TaskState.NeedsYou, TaskState.of(parkedWithAsk, listOf(AgentState.Unread), interrupted = true))
+
+        // A dismissed review round no longer claims NeedsYou on legacy fallback.
+        val dismissed = base.copy(
+            supervision = Supervision(
+                supervisor = "main",
+                state = "needs_user",
+                reviews = listOf(TaskReview(at = round, verdict = "needs_user")),
+            ),
+            ask = decideAsk,
+            decisionReview = DecisionReview(reviewAt = round, dismissalId = "dismiss-1"),
+        )
+        assertTrue(dismissed.decisionDismissed())
+        assertEquals(TaskState.Unread, TaskState.of(dismissed, listOf(AgentState.Unread)))
+
+        // Closed tasks keep Done / Failed even if stale ask, supervision, or view fields remain.
+        val stalePending = base.copy(
+            ask = decideAsk,
+            supervision = Supervision(supervisor = "main", state = "needs_user"),
+            view = TodoSummary(
+                phase = TodoPhase.NeedsYou,
+                section = TodoListSection.NeedsYou,
+                reason = TodoReason.OwnerDecides,
+            ),
+        )
+        assertEquals(TaskState.Done, TaskState.of(stalePending.copy(doneAt = ago(1)), listOf(AgentState.Unread)))
+        assertEquals(
+            TaskState.Failed,
+            TaskState.of(stalePending.copy(doneAt = ago(1), startError = "launcher unavailable"), listOf(AgentState.Unread)),
+        )
+
+        // Ordinary Unread, pending_review, parked, and supervisorWork without owner attention do not regress.
+        assertEquals(TaskState.Unread, TaskState.of(base, listOf(AgentState.Unread)))
+        assertEquals(
+            TaskState.Unread,
+            TaskState.of(base.copy(supervision = Supervision(supervisor = "main", state = "pending_review")), listOf(AgentState.Unread)),
+        )
+        assertEquals(
+            TaskState.Unread,
+            TaskState.of(base.copy(supervision = Supervision(supervisor = "main", state = "parked")), listOf(AgentState.Unread), interrupted = true),
+        )
+        assertEquals(TaskState.Working, TaskState.of(base, listOf(AgentState.Unread), supervisorWork = true))
+        assertEquals(TaskState.Unread, TaskState.of(withDecideAsk.copy(cancelledAt = ago(1)), listOf(AgentState.Unread)))
+
+        // TaskState.isInterrupted tracks actual interruption independently of NeedsYou precedence.
+        assertTrue(TaskState.isInterrupted(withDecideAsk, listOf(AgentState.Unread), interrupted = true))
+        assertFalse(TaskState.isInterrupted(withDecideAsk, listOf(AgentState.Working), interrupted = true))
+        assertFalse(TaskState.isInterrupted(withDecideAsk, listOf(AgentState.Unread), interrupted = true, waiting = true))
+        assertFalse(TaskState.isInterrupted(withDecideAsk, listOf(AgentState.Unread), interrupted = true, supervisorWork = true))
+        assertFalse(TaskState.isInterrupted(parkedWithAsk, listOf(AgentState.Unread), interrupted = true))
+        assertFalse(TaskState.isInterrupted(withDecideAsk.copy(doneAt = ago(1)), listOf(AgentState.Unread), interrupted = true))
+    }
+
     @Test fun aTaskCutOffByTheModelServiceIsInterrupted() {
         // #1516: its agent's turn ended in an API error — not done; going on is in progress again.
         val todo = Todo("t", "t")
@@ -266,5 +574,156 @@ class AssistantLinesTest {
         org.junit.Assert.assertNull(blank.time)
         org.junit.Assert.assertNull(bad.time)
         org.junit.Assert.assertNull(garbage.time)
+    }
+
+    @Test fun backgroundLinesOrderNewestDayFirstWithoutInversionOrDuplicateDayKeys() {
+        val zone = ZoneId.of("Asia/Shanghai")
+        val compaction = ChatLine.Row(
+            ChatRow(
+                "notice",
+                LineItem(
+                    Item("compact-1", seq = 10, role = "system", kind = "notice", ts = "2026-12-08T06:40:00Z"),
+                    compaction = Compaction(trigger = "auto", preTokens = 313_000),
+                ),
+            ),
+        )
+        val feed = listOf(
+            FeedItem("plan-old", "main", "2026-11-27T16:27:47Z", "plan", "plan-1"), // 2026-11-28 00:27 +08:00
+            FeedItem("task-old", "main", "2026-11-27T16:28:10Z", "task", "todo-1"), // 2026-11-28 00:28 +08:00
+            FeedItem("plan-today-early", "main", "2026-12-08T01:00:00Z", "plan", "plan-2"), // 2026-12-08 09:00 +08:00
+            FeedItem("notice-today-late", "main", "2026-12-08T07:05:00Z", "notice"), // 2026-12-08 15:05 +08:00
+        )
+
+        val out = AssistantLines.backgroundLines(listOf(compaction), feed, zone)
+        val ids = out.map { it.id }
+        val dayKeys = ids.filter { it.startsWith("day-") }
+
+        assertEquals(listOf("day-2026-12-08", "day-2026-11-28"), dayKeys)
+        assertEquals(dayKeys.size, dayKeys.toSet().size)
+        assertEquals(ids.size, ids.toSet().size)
+        assertEquals(
+            listOf(
+                "day-2026-12-08",
+                "feed-notice-today-late",
+                "compact-1",
+                "feed-plan-today-early",
+                "day-2026-11-28",
+                "feed-task-old",
+                "feed-plan-old",
+            ),
+            ids,
+        )
+    }
+
+    @Test fun backgroundLinesKeepMultiLineRoundsInReadingOrderAndSplitCrossDayWork() {
+        val zone = ZoneOffset.UTC
+        val round1User = ChatLine.Row(ChatRow("user", LineItem(Item("u-r1", role = "user", kind = "text", ts = "2026-12-08T09:00:00Z"))))
+        val round1Work = ChatLine.Work("w-r1", emptyList(), live = false, start = Instant.parse("2026-12-08T09:00:02Z"), end = Instant.parse("2026-12-08T09:00:05Z"), open = false)
+        val round1Viewed = ChatLine.Viewed("vi-r1", listOf(ViewedImage("img-1", item = null, path = null, source = ViewedImage.Source.Screenshot, tool = "Read")))
+        val round1Reply = ChatLine.Row(ChatRow("reply", LineItem(Item("a-r1", role = "assistant", kind = "text", ts = null))))
+        val round2User = ChatLine.Row(ChatRow("user", LineItem(Item("u-r2", role = "user", kind = "text", ts = "2026-12-08T11:00:00Z"))))
+        val round2Reply = ChatLine.Row(ChatRow("reply", LineItem(Item("a-r2", role = "assistant", kind = "text", ts = "2026-12-08T11:00:10Z"))))
+        val laterDayOrphanWork = ChatLine.Work("w-next", emptyList(), live = false, start = Instant.parse("2026-12-09T14:00:00Z"), end = Instant.parse("2026-12-09T14:00:08Z"), open = false)
+
+        val feed = listOf(
+            FeedItem("mid-plan", "main", "2026-12-08T10:00:00Z", "plan", "p-mid"),
+            FeedItem("earlier-day", "main", "2026-12-07T18:00:00Z", "notice"),
+        )
+
+        val out = AssistantLines.backgroundLines(
+            listOf(round1User, round1Work, round1Viewed, round1Reply, round2User, round2Reply, laterDayOrphanWork),
+            feed,
+            zone,
+        )
+
+        assertEquals(
+            listOf(
+                "day-2026-12-09",
+                "w-next",
+                "day-2026-12-08",
+                "u-r2",
+                "a-r2",
+                "feed-mid-plan",
+                "u-r1",
+                "w-r1",
+                "vi-r1",
+                "a-r1",
+                "day-2026-12-07",
+                "feed-earlier-day",
+            ),
+            out.map { it.id },
+        )
+    }
+
+    @Test fun backgroundLinesExtractTimestampsAcrossAllBackgroundLineTypes() {
+        val zone = ZoneOffset.UTC
+        val work = ChatLine.Work("w-dec8", emptyList(), live = false, start = Instant.parse("2026-12-08T12:00:00Z"), end = Instant.parse("2026-12-08T12:01:00Z"), open = false)
+        val recaps = ChatLine.Recaps(
+            listOf(
+                LineItem(Item("r1", kind = "recap", ts = "2026-12-07T10:00:00Z")),
+                LineItem(Item("r2", kind = "recap", ts = "2026-12-07T16:00:00Z")),
+            ),
+        )
+        val wakes = ChatLine.Wakes(
+            turn = ChatTurn(
+                id = "t-wake",
+                users = emptyList(),
+                process = emptyList(),
+                answer = null,
+                trailing = emptyList(),
+                wakes = listOf(LineItem(Item("wk-1", kind = "notice", wake = true, ts = "2026-12-07T08:30:00Z"))),
+                afterWake = emptyList(),
+                tail = emptyList(),
+                ordered = emptyList(),
+                start = Instant.parse("2026-12-07T08:00:00Z"),
+                end = Instant.parse("2026-12-07T08:30:00Z"),
+            ),
+            live = false,
+            drawer = emptyList(),
+        )
+        val userImages = ChatLine.UserImages(listOf(LineItem(Item("pic-1", role = "user", kind = "image", ts = "2026-12-06T15:00:00Z"))))
+        val apiError = ChatLine.ApiError(
+            LineItem(Item("err-1", role = "assistant", kind = "text", ts = "2026-12-06T09:00:00Z")),
+            ApiErrorInfo(502, CoreText.of(CoreText.Key.ApiFailed), transient = true, requestId = null, session = null, raw = "502"),
+            count = 1,
+        )
+        val emptyResp = ChatLine.EmptyResponse("empty-1", LineItem(Item("u-empty", role = "user", kind = "text", ts = "2026-12-05T20:00:00Z")))
+        val untimedNotice = ChatLine.Row(ChatRow("notice", LineItem(Item("n-untimed", role = "system", kind = "notice", ts = null))))
+        val stepIgnored = ChatLine.Step("w-dec8", WorkItem.Thought(LineItem(Item("th-1", kind = "thinking", ts = "2026-12-08T12:00:30Z"))), first = true)
+        val endIgnored = ChatLine.End("w-dec8", count = 1)
+        val staleDayIgnored = ChatLine.Extra("day-2026-12-07", AssistantExtra.Day(LocalDate.of(2026, 12, 7)))
+        val embeddedFeed = ChatLine.Extra("feed-dup", AssistantExtra.Feed(FeedItem("dup", "main", "2026-12-07T12:00:00Z", "notice")))
+
+        val feed = listOf(
+            FeedItem("dup", "main", "2026-12-07T12:00:00Z", "notice"),
+            FeedItem("untimed-feed", "main", at = null, kind = "task", ref = "t-0"),
+        )
+
+        val out = AssistantLines.backgroundLines(
+            listOf(staleDayIgnored, emptyResp, apiError, userImages, wakes, recaps, work, stepIgnored, endIgnored, embeddedFeed, untimedNotice),
+            feed,
+            zone,
+        )
+        val ids = out.map { it.id }
+
+        assertEquals(ids.size, ids.toSet().size)
+        assertEquals(
+            listOf(
+                "day-2026-12-08",
+                "w-dec8",
+                "day-2026-12-07",
+                "rc-r1",
+                "feed-dup",
+                "wk-t-wake",
+                "day-2026-12-06",
+                "img-pic-1",
+                "err-1",
+                "day-2026-12-05",
+                "empty-1",
+                "feed-untimed-feed",
+                "n-untimed",
+            ),
+            ids,
+        )
     }
 }

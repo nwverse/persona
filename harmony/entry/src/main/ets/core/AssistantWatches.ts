@@ -4,7 +4,7 @@
  * Zero ArkUI dependencies so host Node test suites can import directly.
  */
 
-import { relativeActivityDate } from './PhoneDate.ts';
+import { phoneWhenText } from './PhoneDate.ts';
 
 export type HarmonyWatchStatus = 'active' | 'paused' | 'completed' | string;
 export type HarmonyWatchAction = 'notify' | 'wake' | string;
@@ -16,6 +16,7 @@ export interface HarmonyAssistantWatch {
   readonly source: string;
   readonly source_label: string;
   readonly source_detail: string;
+  readonly kinds: string[];
   readonly senders: string[];
   readonly keywords: string[];
   readonly mentions: string[];
@@ -133,6 +134,7 @@ export function parseAssistantWatch(raw: Object | undefined | null): HarmonyAssi
     source: cleanText(rec['source']),
     source_label: cleanText(rec['source_label']),
     source_detail: cleanText(rec['source_detail']),
+    kinds: cleanStringList(rec['kinds']),
     senders: cleanStringList(rec['senders']),
     keywords: cleanStringList(rec['keywords']),
     mentions: cleanStringList(rec['mentions']),
@@ -213,6 +215,7 @@ export function withWatchStatus(
     source: watch.source,
     source_label: watch.source_label,
     source_detail: watch.source_detail,
+    kinds: watch.kinds.slice(),
     senders: watch.senders.slice(),
     keywords: watch.keywords.slice(),
     mentions: watch.mentions.slice(),
@@ -304,6 +307,9 @@ export function formatWatchMatchLine(watch: HarmonyAssistantWatch, translate: Ha
   const parts: string[] = [];
   const source = formatWatchSourceLabel(watch, translate);
   if (source) parts.push(source);
+  if (watch.kinds.length > 0) {
+    parts.push(translate('assistant_watches_match_kinds').replace('{value}', watch.kinds.join(', ')));
+  }
   if (watch.senders.length > 0) {
     parts.push(translate('assistant_watches_match_from').replace('{value}', watch.senders.join(', ')));
   }
@@ -354,15 +360,10 @@ export function formatWatchLastMatchedLine(
   if (!Number.isFinite(atMs) || atMs <= 946684800000) {
     return translate('assistant_watches_never_matched');
   }
-  const relative = relativeActivityDate(
-    atMs,
-    nowMs,
-    locale,
-    translate('agent_time_just_now'),
-    translate('kb_minutes_ago'),
-    translate('kb_yesterday')
-  );
-  const when = relative || new Date(atMs).toLocaleDateString(locale || undefined);
+  const when = phoneWhenText(atMs, nowMs, locale);
+  if (!when) {
+    return translate('assistant_watches_never_matched');
+  }
   const matched = translate('assistant_watches_last_matched').replace('{when}', when);
   if (watch.trigger_count > 1) {
     return matched + ' · ' + translate('assistant_watches_match_count').replace('{count}', String(watch.trigger_count));

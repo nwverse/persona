@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { registerHooks, stripTypeScriptTypes } from 'node:module';
 import { herdrTabName } from '../entry/src/main/ets/core/SessionNaming.ts';
+import { formatCount } from '../entry/src/main/ets/core/LocalePluralize.ts';
 import { sessionNeedsYouTime } from '../entry/src/main/ets/core/NeedsYouTime.ts';
 
 registerHooks({
@@ -37,6 +38,7 @@ const rowBindingSource = readFileSync(new URL('../entry/src/main/ets/models/RowB
 const rowBindingCode = stripTypeScriptTypes(rowBindingSource.replace(/@ObservedV2\s*/g, '').replace(/@Trace\s*/g, '').replace(/\bexport\s+/g, ''));
 const { reconcileBoundRows } = new Function(rowBindingCode + '\nreturn { reconcileBoundRows };')();
 const { agentFamilySummary, agentRowPreview, agentRowTone, runningSubagents } = await import('../entry/src/main/ets/core/AgentRowPreview.ts');
+const { resolveAgentRowBrand, resolveDriverDisplayTitle } = await import('../entry/src/main/ets/core/DriverDescriptor.ts');
 
 function block(start, name) {
   const body = source.indexOf('{', start);
@@ -77,11 +79,13 @@ function pageClass(wire, translate) {
   const BoundAgentFamily = new Function('return ' + familyClass)();
   return new Function('BoundAgentRow', 'AgentRowPresentation', 'BoundAgentGroup', 'BoundAgentFamily', 'Wire', 'tr', 'Colors', 'reconcileBoundRows', 'sessionNeedsYouTime',
     'agentRowPreview', 'agentRowTone', 'runningSubagents', 'herdrTabName', 'agentFamilySummary', 'viewPhase', 'viewReason', 'viewStatusKey',
+    'resolveAgentRowBrand', 'resolveDriverDisplayTitle',
     stripTypeScriptTypes('class Page {\n' + ['isRowSelected','syncRowBindings','syncFamilyBindings', 'bindAgentRows', 'updateAgentRowPresentation', 'rowTime', 'rowStatus', 'rowStatusColor', 'needsStatusLabel', 'rowPlace','rowSpoken','subagentLine','rowTitle']
       .map(methodCode).join('\n') + '\n}\n') + '\nreturn Page;')(
         BoundAgentRow, AgentRowPresentation, BoundAgentGroup, BoundAgentFamily, wire, translate,
         { needs: 'needs', working: 'working', unread: 'unread', danger: 'danger', secondary: 'secondary' }, reconcileBoundRows, sessionNeedsYouTime,
-        agentRowPreview, agentRowTone, runningSubagents, herdrTabName, agentFamilySummary, viewPhase, viewReason, viewStatusKey);
+        agentRowPreview, agentRowTone, runningSubagents, herdrTabName, agentFamilySummary, viewPhase, viewReason, viewStatusKey,
+        resolveAgentRowBrand, resolveDriverDisplayTitle);
 }
 
 function methodsClass(names, globals) {
@@ -335,6 +339,7 @@ test('phone search starts folded, reveals only from a downward top pull, and a s
  const page=new Search(); page.refreshGroupingSupport=()=>{};page.reloadDecisions=()=>{};page.refreshPersonalAgents=()=>Promise.resolve();
  let top=0,refreshes=0;
  page.workspace={search:'',setReadingDetail(){},refresh(){refreshes++;return Promise.resolve();},isBoundTo(){return true;}};
+ page.directoryPlacement={visibility:new Map([['core/agents.directory-search','more']])};
  page.agentScroller={currentOffset:()=>({yOffset:top})};page.compactRoot=true;page.active=true;page.onSearchMode=()=>{};page.resetSearchReveal();
  const gesture=(x,y)=>{page.trackPull({type:0,touches:[{windowX:0,windowY:10}]});page.trackPull({type:1,touches:[{windowX:x,windowY:10+y}]});};
  assert.equal(page.searchVisible(),false);
@@ -347,15 +352,18 @@ test('phone search starts folded, reveals only from a downward top pull, and a s
  page.searchOpen=true;page.searchEditing=true;gesture(0,-60);assert.equal(page.searchVisible(),true,'the active editor stays available');
  page.workspace.search='login';page.resetSearchReveal();assert.equal(page.searchVisible(),true);
  gesture(0,-100);assert.equal(page.searchVisible(),true,'an unfocused query remains visible while scrolling');
- page.workspace.search='';page.compactRoot=false;assert.equal(page.searchVisible(),true);
- assert.match(source,/accessibilityCustomActions\(\[\{name:tr\('search_sessions'\),onAction:\(\)=>this.activateSearch\(\)\}\]\)/);
- assert.match(source,/MenuItem\(\{content:tr\('search_sessions'\)\}\).*id\('agents.search_reveal'\)/);
+ page.workspace.search='';page.compactRoot=false;
+ page.directoryPlacement.visibility.set('core/agents.directory-search','pinned');
+ assert.equal(page.searchVisible(),true);
+ assert.match(source,/accessibilityCustomActions\(this\.directoryPlacement[\s\S]*?\[\{name:tr\('search_sessions'\),onAction:\(\)=>this.activateSearch\(\)\}\]\)/);
+ assert.match(source,/item\.id === 'core\/agents\.directory-search'\) \{\s*MenuItem\(\{content:item\.label\}\).*id\('agents.search_reveal'\)/);
 });
 
 test('choosing an Agents group keeps the resting header, active query, and list position', () => {
-  const groupRows = source.slice(source.indexOf('@Builder groupingMenu()'), source.indexOf(".id('agents.grouping.'+key)"));
-  const action = groupRows.slice(groupRows.indexOf('.onClick(') + '.onClick('.length).trim().slice(0, -1);
-  const pick = new Function('index', 'return (' + action + ')');
+  const start = source.indexOf('@Builder groupingMenu()');
+  const groupRows = source.slice(start, source.indexOf(".id('agents.grouping.'+key)", start));
+  const action = groupRows.match(/\.onClick\(([^\n]+)\)/)[1];
+  const pick = new Function('key', 'return (' + action + ')');
   const Menu = new Function('return (' + stripTypeScriptTypes('class Menu {' + methodCode('selectGrouping') + '}') + ')')();
   for (const [revealed, editing, query] of [[false,false,''], [true,false,''], [true,true,'weather']]) {
     const page = new Menu();
@@ -367,7 +375,7 @@ test('choosing an Agents group keeps the resting header, active query, and list 
     page.agentScroller = { scrollToIndex(index) { scrollRequests.push(index); } };
     page.resetSearchReveal = () => { page.searchOpen = false; page.searchEditing = false; };
     for (const index of [0,1,1]) {
-      pick.call(page,index)();
+      pick.call(page,page.availableGroupings[index])();
       assert.equal(page.workspace.groupingMode,page.availableGroupings[index]);
       assert.deepEqual([page.searchOpen,page.searchEditing,page.workspace.search],[revealed,editing,query]);
       assert.deepEqual(scrollRequests,[]);
@@ -505,7 +513,8 @@ test('a parent row shows its family state and running count once, and a child sa
 test('list actions tap on folds and filters, Interrupt taps once it is sent, and Mark all as read succeeds once', async () => {
   const feedback = [];
   const Actions = methodsClass(['toggleGroup', 'toggleFamilyRow', 'toggleIdle', 'foldAll', 'interruptRow', 'confirmMarkAllSeen'],
-    { Haptics: { tap: () => feedback.push('tap'), success: () => feedback.push('success') }, tr: (key) => key, toastCenter: {success: () => {}}, nativeLiveView: {syncFromModel: async () => {}} });
+    { formatCount, Haptics: { tap: () => feedback.push('tap'), success: () => feedback.push('success') },
+      tr: (key) => key, toastCenter: {success: () => {}}, nativeLiveView: {syncFromModel: async () => {}} });
   const page = new Actions(), calls = [];
   let dialog;
   page.getUIContext = () => ({showAlertDialog: value => { dialog = value; }});
@@ -557,7 +566,7 @@ test('list actions tap on folds and filters, Interrupt taps once it is sent, and
 test('Interrupt, Mark all as read and Collapse / Expand all sit where iOS puts them, and haptics are touch vibration', () => {
   const source = readFileSync(new URL('../entry/src/main/ets/components/AgentListPage.ets', import.meta.url), 'utf8');
   const menu = source.slice(source.indexOf('  @Builder sessionMenu('), source.indexOf('  @Builder groupHeader('));
-  assert.ok(menu.indexOf("tr('agent_interrupt')") > menu.indexOf("'agent_unpin' : 'agent_pin'"), 'after Pin, as iOS');
+  assert.ok(menu.indexOf("tr('agent_interrupt')") > menu.indexOf(".slice(0, 1)"), 'after the first optional action, as iOS');
   assert.match(menu,/if \(this\.workspace\.canInterrupt\(row\)\) \{\s*MenuItem\(\{ content: tr\('agent_interrupt'\)/);
   const list = source.slice(source.indexOf('  build() {'));
   assert.ok(list.indexOf('this.markAllSeenRow()') < list.indexOf('ForEach(this.groupBindings'), 'Mark all as read heads the list');
@@ -781,6 +790,9 @@ test('row brand keeps source-kind precedence over the agent field', () => {
   assert.equal(brand({ source_kind: 'codex_history', agent_type: 'claude' }), 'codex');
   assert.equal(brand({ agent_label: 'OpenAI Codex' }), 'codex');
   assert.equal(brand({ agent: 'claude' }), 'claude');
+  assert.equal(brand({ agent: 'agy' }), 'agy');
+  assert.equal(brand({ agent: 'traex' }), 'traex');
   assert.equal(brand({ agent: 'pi' }), '');
+  assert.equal(brand({ agent: 'my-claude-notes' }), '');
   assert.equal(brand({}), 'claude');
 });

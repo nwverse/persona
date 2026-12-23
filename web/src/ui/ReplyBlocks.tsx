@@ -2,6 +2,7 @@ import { createContext, useContext, useEffect, useLayoutEffect, useRef, useState
 import { t } from "../i18n";
 import { copyText, cx } from "./atoms";
 import { Icon } from "./icons";
+import { clipboardHtml, copyRichClipboard } from "./richClipboard";
 
 /** The reply around these blocks is still being written: its quotes do not fold yet (they would fold and open as the
  *  words came). Markdown provides it. */
@@ -11,13 +12,13 @@ export const ReplyStreaming = createContext(false);
  *  none), Copy on the right, which takes the whole block. Copy is 24 px drawn, 44 px to the finger (`touch-hit`). */
 export function CodeBar({ lang, onCopy }: { lang: string; onCopy: () => void }) {
   return (
-    <div className="flex h-8 items-center gap-2 bg-ink/[0.05] pr-1.5 pl-3 text-[12px] text-ink-3" data-code-bar>
+    <div className="flex min-h-8 flex-wrap items-center gap-x-2 gap-y-1 bg-ink/[0.05] py-1 pr-1.5 pl-3 text-[12px] text-ink-3 dark:border-b dark:border-line-strong" data-code-bar>
       {lang && <span className="min-w-0 truncate font-medium">{lang}</span>}
       <button
         type="button"
         aria-label={t("ui-markdown.copy_code")}
         onClick={onCopy}
-        className="ml-auto flex h-6 touch-hit items-center gap-1 rounded-[6px] px-1.5 whitespace-nowrap transition-colors hover:bg-hover-2 hover:text-ink focus-visible:text-ink"
+        className="ml-auto flex min-h-6 touch-hit items-center gap-1 rounded-[6px] px-1.5 py-0.5 whitespace-nowrap transition-colors hover:bg-hover-2 hover:text-ink focus-visible:text-ink"
       >
         <Icon name="copy" size={13} />
         {t("ui-markdown.copy")}
@@ -70,8 +71,16 @@ function quoteText(root: Element): string {
       block(quoteText(node));
     } else if (node.matches("ol, ul")) {
       flush();
-      const items = Array.from(node.children, quoteText).filter(Boolean);
-      block(items.join("\n"), root.localName === "li" ? "\n" : "\n\n");
+      const items = [...node.children].filter((item): item is HTMLLIElement => item instanceof HTMLLIElement);
+      const ordered = node instanceof HTMLOListElement ? node : undefined;
+      let number = ordered?.reversed && !ordered.hasAttribute("start") ? items.length : ordered?.start ?? 1;
+      const lines = items.map((item) => {
+        if (ordered && item.hasAttribute("value")) number = item.value;
+        const marker = ordered ? `${number}. ` : "- ";
+        number += ordered?.reversed ? -1 : 1;
+        return marker + quoteText(item).replace(/\n(?=.)/g, `\n${" ".repeat(marker.length)}`);
+      });
+      block(lines.join("\n"), root.localName === "li" ? "\n" : "\n\n");
     } else if (node instanceof HTMLTableElement) {
       flush();
       block(Array.from(node.rows, (row) => Array.from(row.cells, quoteText).join("\t")).join("\n"));
@@ -84,8 +93,7 @@ function quoteText(root: Element): string {
   return parts.join("");
 }
 
-/** A reply's quote, as Telegram draws it (#2984): a bar in the accent on the left of a faint accent card, a quote mark
- *  at its top right that gives way to Copy. A long reply quote folds to about four lines and opens on a click. */
+/** Long quotes fold to about four lines. Copy always includes the full text. */
 export function ReplyQuote({ children, foldable = true }: { children?: ReactNode; foldable?: boolean }) {
   const streaming = useContext(ReplyStreaming);
   const body = useRef<HTMLDivElement>(null);
@@ -107,7 +115,7 @@ export function ReplyQuote({ children, foldable = true }: { children?: ReactNode
     if (!el) return;
     const text = quoteText(el).replace(/^\n+|\n+$/g, "");
     if (!text.trim()) return;
-    const ok = await copyText(text);
+    const ok = await copyRichClipboard({ text, html: clipboardHtml(el) });
     if (!ok || body.current !== el) return;
     window.clearTimeout(copyTimer.current);
     setCopied(true);
@@ -135,7 +143,6 @@ export function ReplyQuote({ children, foldable = true }: { children?: ReactNode
       >
         <Icon name={copied ? "check" : "copy"} size={14} />
       </button>
-      <Icon name="quote" size={14} className="quote-mark pointer-events-none absolute top-2 right-2 text-accent-ink" />
       {folds && (
         <button
           type="button"
@@ -176,7 +183,18 @@ function mark(node: HNode, inLink: boolean, inCell: boolean) {
     if (c.type !== "element") return;
     if (c.tagName === "code") {
       const gap = (CJK_END.test(kids[i - 1]?.value!) ? "s" : "") + (CJK_START.test(kids[i + 1]?.value!) ? "e" : "");
-      c.properties = { ...c.properties, ...(inLink && { dataLinked: true }), ...(inCell && !node.properties?.dataPathLink && c.children?.length === 1 && c.children[0].value!.length <= 24 && { dataChip: true }), ...(gap && { dataGap: gap }) };
+      const label = c.children?.length === 1 ? c.children[0].value : undefined;
+      const short = label !== undefined && label.length <= 24;
+      c.properties = { ...c.properties, ...(inLink && { dataLinked: true }), ...(inCell && short && !node.properties?.dataPathLink && { dataChip: true }), ...(gap && { dataGap: gap }) };
+      if (inLink && label) {
+        if (inCell && !short) c.properties.dataWrapCode = true;
+        // A file or URL label can wrap at a separator before it has to break a word.
+        const parts = label.split(/(?<=[^/][/_,])(?=[^/\s])/);
+        if (parts.length > 1) c.children = parts.flatMap((value, i): HNode[] => [
+          ...(i ? [{ type: "element", tagName: "wbr", properties: {}, children: [] }] : []),
+          { type: "text", value },
+        ]);
+      }
     }
     mark(c, inLink || c.tagName === "a", inCell || c.tagName === "td");
   });

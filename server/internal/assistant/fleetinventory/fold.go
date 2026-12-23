@@ -14,14 +14,54 @@ import (
 // Fold is what folding says of one machine's list: the session each folded row folds under (its topmost
 // listed ancestor, with underMachine set when that ancestor lives on another computer), why for a row that is no child
 // (as: proto.FoldedAsWorker or proto.FoldedAsSide), the side session a row folded through one belongs to (side, not
-// set on that side itself), and the rollup each such ancestor carries of all the rows folded under it (including
-// cross-machine children).
+// set on that side itself), the listed rows of a folded row's machine between it and that ancestor (via, nearest
+// first), and the rollup each such ancestor carries of all the rows folded under it (including cross-machine children).
 type Fold struct {
 	under        map[string]string
 	underMachine map[string]string
 	as           map[string]string
 	side         map[string]string
+	via          map[string][]string
 	children     map[string]*proto.SessionChildren
+	todoLinked   map[string]proto.SessionChildren
+}
+
+// Via is the listed rows on session id's own machine that it passes on its way up to the row it folds under, nearest
+// first (its parent, that parent's parent…), the row it folds under not among them; nil when it folds straight under
+// it, or under nothing. Rows show it nowhere (Apply): only the task views file its cards under them (FileCards).
+func (f Fold) Via(id string) []string { return slices.Clone(f.via[id]) }
+
+// addVia records the rows of path, the walk from a folded row up to the row it folds under, between the two.
+func addVia(f *Fold, id string, between []string) {
+	if len(between) == 0 {
+		return
+	}
+	if f.via == nil {
+		f.via = map[string][]string{}
+	}
+	f.via[id] = between
+}
+
+// TodoLinked returns the subset of each root's folded children already represented by an origin todo of that root.
+// The counts use the same listed-row and working/needs-you conditions as Children and include cross-machine rows.
+func (f Fold) TodoLinked() map[string]proto.SessionChildren { return f.todoLinked }
+
+// addTodoLinked records one actually folded child whose origin todo belongs to the same root. Its state conditions
+// are exactly the Children.Working/NeedsYou conditions at each fold site.
+func addTodoLinked(f *Fold, root, origin, state string) {
+	if origin == "" || origin != root || state != proto.StateWorking && state != proto.StateNeedsYou {
+		return
+	}
+	if f.todoLinked == nil {
+		f.todoLinked = map[string]proto.SessionChildren{}
+	}
+	c := f.todoLinked[root]
+	if state == proto.StateWorking {
+		c.Working++
+	} else {
+		c.NeedsYou++
+	}
+	f.todoLinked[root] = c
 }
 
 // tabKey is a host tab of one machine's list (a herdr tab): its space kind, space and slot.
@@ -45,6 +85,7 @@ type Entry struct {
 	spaceKind             string
 	spaceID               string
 	slotID                string
+	todoOrigin            string
 	hasPaneIndex          bool
 	paneIndex             int
 }
@@ -64,6 +105,11 @@ func (e *Entry) tabSeat() bool {
 
 // Entries copies the comparable hierarchy fields needed for cross-machine folding.
 func Entries(list []proto.Session, hidden map[string]bool) []Entry {
+	return EntriesWithTodos(list, hidden, nil)
+}
+
+// EntriesWithTodos also records each row's origin todo conversation for todo/child deduplication during folding.
+func EntriesWithTodos(list []proto.Session, hidden map[string]bool, todoOrigins map[string]string) []Entry {
 	out := make([]Entry, len(list))
 	for i := range list {
 		s := &list[i]
@@ -87,6 +133,9 @@ func Entries(list []proto.Session, hidden map[string]bool) []Entry {
 		if s.PaneIndex != nil {
 			e.hasPaneIndex, e.paneIndex = true, *s.PaneIndex
 		}
+		if s.Todo != nil {
+			e.todoOrigin = todoOrigins[s.Todo.ID]
+		}
 		out[i] = e
 	}
 	return out
@@ -104,6 +153,15 @@ func Entries(list []proto.Session, hidden map[string]bool) []Entry {
 // fold under counts them all, whatever their depth, by their own states, how many of them are its workers, and how
 // many are side sessions, by their own states.
 func FoldSessions(list []proto.Session, hidden map[string]bool) Fold {
+	return foldSessions(list, hidden, nil)
+}
+
+// FoldSessionsWithTodos is FoldSessions with the todo-id -> origin-conversation map used for duplicate counts.
+func FoldSessionsWithTodos(list []proto.Session, hidden map[string]bool, todoOrigins map[string]string) Fold {
+	return foldSessions(list, hidden, todoOrigins)
+}
+
+func foldSessions(list []proto.Session, hidden map[string]bool, todoOrigins map[string]string) Fold {
 	listed := func(s *proto.Session) bool {
 		return (!s.Archived || s.Assistant) && !s.HiddenByDirectory() && !hidden[s.SessionID]
 	}
@@ -173,6 +231,11 @@ func FoldSessions(list []proto.Session, hidden map[string]bool) Fold {
 		}
 		id, root := list[i].SessionID, list[top].SessionID
 		f.under[id] = root
+		var between []string
+		for _, p := range path[1 : len(path)-1] {
+			between = append(between, list[p].SessionID)
+		}
+		addVia(&f, id, between)
 		c := f.children[root]
 		if c == nil {
 			c = &proto.SessionChildren{}
@@ -184,6 +247,9 @@ func FoldSessions(list []proto.Session, hidden map[string]bool) Fold {
 			c.Working++
 		case proto.StateNeedsYou:
 			c.NeedsYou++
+		}
+		if list[i].Todo != nil {
+			addTodoLinked(&f, root, todoOrigins[list[i].Todo.ID], list[i].State)
 		}
 		_, side := sides[i]
 		if _, worker := lead[i]; worker || side { // a worker or a side itself, not a row folded through one
@@ -330,6 +396,13 @@ func FoldFleetEntries(machines map[string][]Entry) map[string]Fold {
 				mf.under = map[string]string{}
 			}
 			mf.under[id] = rootID
+			var between []string
+			for _, p := range path[1 : len(path)-1] {
+				if p.machine == m {
+					between = append(between, machines[m][p.idx].sessionID)
+				}
+			}
+			addVia(mf, id, between)
 			if top.machine != m {
 				if mf.underMachine == nil {
 					mf.underMachine = map[string]string{}
@@ -353,6 +426,7 @@ func FoldFleetEntries(machines map[string][]Entry) map[string]Fold {
 			case proto.StateNeedsYou:
 				c.NeedsYou++
 			}
+			addTodoLinked(rf, rootID, list[i].todoOrigin, list[i].state)
 			_, side := sides[m][i]
 			if _, worker := leads[m][i]; worker || side {
 				if mf.as == nil {
@@ -490,8 +564,8 @@ func sideSeat(s *proto.Session) bool {
 }
 
 // sidePair: a row folds as a side under a row of its own kind only. An Agent's side chat folds under the Agent session
-// (#7944, #19005), an assistant side chat (aside.go, whose node names its conversation as its parent_agent_id) under
-// that assistant conversation; an Agent never folds under an assistant conversation, nor the other way round.
+// (#7944, #19005), an assistant side chat (assistant/aside, whose node names its conversation as its parent_agent_id)
+// under that assistant conversation; an Agent never folds under an assistant conversation, nor the other way round.
 func sidePair(child, parent bool) bool { return child == parent }
 
 // tabSeat: s can be of a tab's team as far as the row alone tells (tabLeads): a session, not the assistant's, in a

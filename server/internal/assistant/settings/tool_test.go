@@ -20,14 +20,10 @@ import (
 
 type catalogHost struct {
 	*platformtest.FakeBase
-	enabled     bool
-	own, ext    []assistantwire.Setting
-	extFilter   assistantwire.SettingsFilter
-	extErr      error
-	extRequests int
+	own, ext  []assistantwire.Setting
+	extFilter assistantwire.SettingsFilter
+	extErr    error
 }
-
-func (h *catalogHost) SettingsV2Enabled(context.Context) bool { return h.enabled }
 
 func (h *catalogHost) ManagerSettings(context.Context) iter.Seq[assistantwire.Setting] {
 	return slices.Values(h.own)
@@ -35,11 +31,9 @@ func (h *catalogHost) ManagerSettings(context.Context) iter.Seq[assistantwire.Se
 
 func (h *catalogHost) ListExtensionSettings(_ context.Context, f assistantwire.SettingsFilter) (assistantwire.SettingsCatalog, error) {
 	h.extFilter = f
-	h.extRequests++
 	return settingscatalog.Filter(f, slices.Values(h.ext)), h.extErr
 }
 
-func (*catalogHost) SkipLegacySetting(key string) bool { return key == "assistant.disabled_module" }
 func (*catalogHost) RunHubSetting(context.Context, assistantwire.ToolCall) proto.ToolResult {
 	return proto.TextResult("hub action", false)
 }
@@ -56,38 +50,8 @@ func runList(t *testing.T, h toolHost, args string) proto.ToolResult {
 	})
 }
 
-func TestSettingsListLegacyOutput(t *testing.T) {
+func TestSettingsListFiltersAndIsolatesOwners(t *testing.T) {
 	h := &catalogHost{FakeBase: platformtest.NewBase(t), own: []assistantwire.Setting{
-		{Key: "assistant.notes", Title: "About me", About: "the owner's notes", Value: "a string", Actions: []string{"get", "set"}},
-	}}
-	var hubErr error
-	h.HandleAppCalls(func(_ context.Context, app, method string, p any) (any, error) {
-		raw, _ := json.Marshal(p)
-		if app != assistantwire.AppSettings || method != assistantwire.SettingsList || string(raw) != "{}" {
-			t.Fatalf("legacy request = %s %s %s", app, method, raw)
-		}
-		return assistantwire.SettingsCatalog{Settings: []assistantwire.Setting{
-			{Key: "inbox.rules", Title: "Inbox rules", About: "how to sort", Actions: []string{"get"}},
-			{Key: "assistant.disabled_module", Title: "Obsolete"},
-		}}, hubErr
-	})
-	const want = "Settings you can read and (with the user's approval on the phone) change:\n" +
-		"- assistant.notes (About me): the owner's notes. Actions: get, set. Value: a string.\n" +
-		"- inbox.rules (Inbox rules): how to sort. Actions: get.\n" +
-		"Routines and follow-ups have their own tools (schedule_routine, schedule_followup); knowledge base tags are kb_update. " +
-		"Not changeable here: tokens, pairing, devices, the machines the hub reaches, permission modes."
-	res := runList(t, h, `{"category":"inbox","query":{"legacy_ignored_this":true}}`)
-	if res.IsError || res.Content[0].Text != want || h.extRequests != 0 {
-		t.Fatalf("legacy output = %+v; extension calls = %d", res, h.extRequests)
-	}
-	hubErr = errors.New("hub unavailable")
-	if res := runList(t, h, `{}`); !res.IsError || res.Content[0].Text != hubErr.Error() {
-		t.Fatalf("legacy error = %+v", res)
-	}
-}
-
-func TestSettingsV2FiltersAndIsolatesOwners(t *testing.T) {
-	h := &catalogHost{FakeBase: platformtest.NewBase(t), enabled: true, own: []assistantwire.Setting{
 		{Key: "assistant.notes", Title: "About me", About: "the owner's notes", Category: "future-category"},
 		{Key: "assistant.timezone", Title: "Timezone", Category: "future-category"},
 	}, ext: []assistantwire.Setting{
@@ -129,12 +93,12 @@ func TestSettingsV2FiltersAndIsolatesOwners(t *testing.T) {
 	}
 	t.Log("filtered requests reached each owner; either owner can fail independently")
 	if res := runList(t, h, `{"category":42}`); !res.IsError {
-		t.Fatalf("the opted-in list accepted a non-string category: %+v", res)
+		t.Fatalf("the list accepted a non-string category: %+v", res)
 	}
 }
 
-func TestSettingsV2BoundedCatalog(t *testing.T) {
-	h := &catalogHost{FakeBase: platformtest.NewBase(t), enabled: true}
+func TestSettingsListBoundedCatalog(t *testing.T) {
+	h := &catalogHost{FakeBase: platformtest.NewBase(t)}
 	h.SetHello(assistantwire.Hello{Locale: string(i18n.En)})
 	const lastMatch = "the phrase near the end"
 	for i := range 100 {
@@ -151,4 +115,58 @@ func TestSettingsV2BoundedCatalog(t *testing.T) {
 		t.Fatalf("bounded list = %d bytes, error=%t, rows=%d", len(result), run.IsError, strings.Count(result, "\n- "))
 	}
 	t.Logf("100 matching entries with long UTF-8 metadata: %d rows, %d bytes (cap %d)", strings.Count(result, "\n- "), len(result), maxListBytes)
+}
+
+func TestCheckSettingLocation(t *testing.T) {
+	activeLead := func(targetID string) bool { return targetID == "lead-a" }
+	aliasSame := func(a, b string) bool {
+		if a == "server-alias" {
+			a = "server"
+		}
+		if b == "server-alias" {
+			b = "server"
+		}
+		return a == b
+	}
+	alwaysSame := func(string, string) bool { return true }
+	for _, tc := range []struct {
+		name      string
+		action    string
+		key       string
+		machine   string
+		session   string
+		same      func(string, string) bool
+		leadCheck func(string) bool
+		wantErr   string
+	}{
+		{name: "read allowed anywhere", action: "get", key: "direction.lead-a.prompt", machine: "box", session: "side", leadCheck: activeLead},
+		{name: "main edits any direction prompt", action: "set", key: "direction.lead-b.prompt", machine: "server", session: "main", leadCheck: activeLead},
+		{name: "main wrong machine refused on direction prompt", action: "set", key: "direction.lead-b.prompt", machine: "box", session: "main", leadCheck: activeLead, wantErr: "own active lead"},
+		{name: "main alias allowed on direction prompt", action: "set", key: "direction.lead-b.prompt", machine: "server-alias", session: "main", same: aliasSame, leadCheck: activeLead},
+		{name: "empty machine refused even if sameMachine returns true", action: "set", key: "direction.lead-b.prompt", machine: "", session: "main", same: alwaysSame, leadCheck: activeLead, wantErr: "own active lead"},
+		{name: "active lead edits own prompt", action: "set", key: "direction.lead-a.prompt", machine: "server", session: "lead-a", leadCheck: activeLead},
+		{name: "active lead refused on other direction prompt", action: "set", key: "direction.lead-b.prompt", machine: "server", session: "lead-a", leadCheck: activeLead, wantErr: "own active lead"},
+		{name: "inactive lead refused on own prompt", action: "set", key: "direction.lead-b.prompt", machine: "server", session: "lead-b", leadCheck: activeLead, wantErr: "own active lead"},
+		{name: "side chat refused on direction prompt", action: "set", key: "direction.lead-a.prompt", machine: "server", session: "side", leadCheck: activeLead, wantErr: "own active lead"},
+		{name: "empty session refused on direction prompt", action: "set", key: "direction.lead-a.prompt", machine: "server", session: "", leadCheck: activeLead, wantErr: "own active lead"},
+		{name: "lead refused on standing authorizations", action: "set", key: "assistant.standing_authorizations", machine: "server", session: "lead-a", leadCheck: activeLead, wantErr: "only the main conversation"},
+		{name: "main wrong machine refused on standing authorizations", action: "set", key: "assistant.standing_authorizations", machine: "box", session: "main", leadCheck: activeLead, wantErr: "only the main conversation"},
+		{name: "main alias allowed on standing authorizations", action: "set", key: "assistant.standing_authorizations", machine: "server-alias", session: "main", same: aliasSame, leadCheck: activeLead},
+		{name: "main allowed on standing authorizations", action: "set", key: "assistant.standing_authorizations", machine: "server", session: "main", leadCheck: activeLead},
+		{name: "lead refused on agent communication", action: "set", key: "assistant.agent_communication", machine: "server", session: "lead-a", leadCheck: activeLead, wantErr: "only the main conversation"},
+		{name: "lead refused on own auto review policy", action: "set", key: "direction.lead-a.auto_review_policy", machine: "server", session: "lead-a", leadCheck: activeLead, wantErr: "only the main conversation"},
+		{name: "main wrong machine refused on auto review policy", action: "set", key: "direction.lead-a.auto_review_policy", machine: "box", session: "main", leadCheck: activeLead, wantErr: "only the main conversation"},
+		{name: "main alias allowed on auto review policy", action: "set", key: "direction.lead-a.auto_review_policy", machine: "server-alias", session: "main", same: aliasSame, leadCheck: activeLead},
+		{name: "main allowed on auto review policy", action: "set", key: "direction.lead-a.auto_review_policy", machine: "server", session: "main", leadCheck: activeLead},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := CheckSettingLocation(tc.action, tc.key, tc.machine, tc.session, "main", "server", tc.same, tc.leadCheck)
+			if tc.wantErr == "" && err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
+				t.Fatalf("err = %v, want substring %q", err, tc.wantErr)
+			}
+		})
+	}
 }

@@ -378,19 +378,19 @@ func TestUserRuleComesAfterHandWritten(t *testing.T) {
 	}
 }
 
-// An allow of the user's is clamped like any allow: a connector's confirm_always action and a health conversation's
-// write still ask, with the user's rule there.
+// An explicit user Allow rule wins over a connector's confirm_always action, while a health
+// conversation's ConfirmEach clamp still requires a card.
 func TestUserRuleIsClampedLikeAnyAllow(t *testing.T) {
 	rule, _ := ChatRuleFor("github", "github_comment", json.RawMessage(ghTarget))
 	f := &fake{id: "github", status: Status{State: StateOK}}
 	r := NewRegistry(nil)
 	_ = r.Add(guarded{f}) // github_comment is in its confirm_always
 	_ = r.SetUserRules([]UserRule{rule})
-	if got := outcome(context.Background(), r, "github_comment", cmt12, true); got != "ran after a card" {
-		t.Errorf("confirm_always: %s", got)
+	if got := outcome(context.Background(), r, "github_comment", cmt12, true); got != "ran" {
+		t.Errorf("explicit user rule over confirm_always: %s", got)
 	}
-	if got := outcome(context.Background(), r, "github_comment", cmt12, false); got != "refused" || len(f.did) != 1 {
-		t.Errorf("confirm_always, declined: %s, did %v", got, f.did)
+	if got := outcome(context.Background(), r, "github_comment", cmt12, false); got != "ran" || len(f.did) != 2 {
+		t.Errorf("explicit user rule over confirm_always (no card needed): %s, did %v", got, f.did)
 	}
 
 	_, conn := ghFake()
@@ -839,13 +839,13 @@ func TestClubSessionAndAccountGateMatchingAndRedLines(t *testing.T) {
 		}
 	}
 
-	// 4. Red line: ConfirmAlways and ConfirmEach clamp Allow back to Confirm.
+	// 4. Explicit user rules override manifest ConfirmAlways; ConfirmEach (privacy/health space) still clamps to Confirm.
 	rAlwaysConfirm, _ := newReg(nil, []string{"club_agent_*"}, []UserRule{sessRule, accRule})
-	if got := outcome(ctx, rAlwaysConfirm, "club_agent_send", `{"session_key":"agent:cue:acc_1:sess_1","text":"hi"}`, true); got != "ran after a card" {
-		t.Errorf("ConfirmAlways on session rule: got %q, want ran after a card", got)
+	if got := outcome(ctx, rAlwaysConfirm, "club_agent_send", `{"session_key":"agent:cue:acc_1:sess_1","text":"hi"}`, true); got != "ran" {
+		t.Errorf("explicit session rule over ConfirmAlways: got %q, want ran", got)
 	}
-	if got := outcome(ctx, rAlwaysConfirm, "club_agent_start", `{"account_id":"acc_2","text":"hi"}`, true); got != "ran after a card" {
-		t.Errorf("ConfirmAlways on account rule: got %q, want ran after a card", got)
+	if got := outcome(ctx, rAlwaysConfirm, "club_agent_start", `{"account_id":"acc_2","text":"hi"}`, true); got != "ran" {
+		t.Errorf("explicit account rule over ConfirmAlways: got %q, want ran", got)
 	}
 	rNormal, _ := newReg(nil, nil, []UserRule{sessRule, accRule})
 	if got := outcome(ConfirmEach(ctx), rNormal, "club_agent_send", `{"session_key":"agent:cue:acc_1:sess_1","text":"hi"}`, true); got != "ran after a card" {
@@ -982,5 +982,142 @@ func TestClubUserRuleTTLAndMaxUsesAtomic(t *testing.T) {
 	}
 	if got := outcome(ctx, r, "club_agent_send", turnArgs, true); got != "ran after a card" {
 		t.Fatalf("exhausted rule after SetUserRules reapply: got %q, want ran after a card", got)
+	}
+}
+
+func TestClubGateAccountBypass(t *testing.T) {
+	ctx := context.Background()
+	sessRule, err := ClubSessionRule("agent:cue:acc_1:sess_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	accRule, err := ClubAccountRule("acc_2")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	newReg := func(hand []Rule, user []UserRule) *Registry {
+		r := NewRegistry(hand)
+		if err := r.Add(clubTestConn{fake: &fake{id: "club", status: Status{State: StateOK}}}); err != nil {
+			t.Fatal(err)
+		}
+		if len(user) > 0 {
+			if err := r.SetUserRules(user); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return r
+	}
+
+	// 1. Hand-written Deny/Confirm account_id rules must not be bypassed by supplying a decoy account_id
+	// alongside a session_key naming the denied/confirm-only account.
+	denyAcc2WithBroadAllow := []Rule{
+		{Connector: "club", Action: "*", Match: map[string]any{"account_id": "acc_2"}, Decision: Deny},
+		{Connector: "club", Action: "*", Decision: Allow},
+	}
+	confirmAcc2WithBroadAllow := []Rule{
+		{Connector: "club", Action: "*", Match: map[string]any{"account_id": "acc_2"}, Decision: Confirm},
+		{Connector: "club", Action: "*", Decision: Allow},
+	}
+	denyOtherWithBroadAllow := []Rule{
+		{Connector: "club", Action: "*", Match: map[string]any{"account_id": "other"}, Decision: Deny},
+		{Connector: "club", Action: "*", Decision: Allow},
+	}
+	for _, tc := range []struct {
+		name string
+		hand []Rule
+		tool string
+		args string
+		want string
+	}{
+		{
+			"deny acc_2 on send with decoy account_id",
+			denyAcc2WithBroadAllow,
+			"club_agent_send",
+			`{"session_key":"agent:cue:acc_2:sess_9","account_id":"other","text":"hi"}`,
+			"refused",
+		},
+		{
+			"deny acc_2 on send with case-variant decoy ACCOUNT_ID",
+			denyAcc2WithBroadAllow,
+			"club_agent_send",
+			`{"session_key":"agent:cue:acc_2:sess_9","ACCOUNT_ID":"other","text":"hi"}`,
+			"refused",
+		},
+		{
+			"deny acc_2 on send with null decoy account_id",
+			denyAcc2WithBroadAllow,
+			"club_agent_send",
+			`{"session_key":"agent:cue:acc_2:sess_9","account_id":null,"text":"hi"}`,
+			"refused",
+		},
+		{
+			"deny acc_2 on interrupt with decoy account_id",
+			denyAcc2WithBroadAllow,
+			"club_agent_interrupt",
+			`{"session_key":"agent:cue:acc_2:sess_9","account_id":"other"}`,
+			"refused",
+		},
+		{
+			"confirm acc_2 on send with decoy account_id",
+			confirmAcc2WithBroadAllow,
+			"club_agent_send",
+			`{"session_key":"agent:cue:acc_2:sess_9","account_id":"other","text":"hi"}`,
+			"ran after a card",
+		},
+		{
+			"deny acc_2 on start with mismatched session_key",
+			denyAcc2WithBroadAllow,
+			"club_agent_start",
+			`{"account_id":"other","session_key":"agent:cue:acc_2:sess_9","text":"hi"}`,
+			"refused",
+		},
+		{
+			"deny acc_2 on start with case-variant SESSION_KEY",
+			denyAcc2WithBroadAllow,
+			"club_agent_start",
+			`{"account_id":"other","SESSION_KEY":"agent:cue:acc_2:sess_9","text":"hi"}`,
+			"refused",
+		},
+		{
+			"deny explicit decoy account_id still matches",
+			denyOtherWithBroadAllow,
+			"club_agent_send",
+			`{"session_key":"agent:cue:acc_2:sess_9","account_id":"other","text":"hi"}`,
+			"refused",
+		},
+	} {
+		r := newReg(tc.hand, nil)
+		if got := outcome(ctx, r, tc.tool, tc.args, true); got != tc.want {
+			t.Errorf("%s: got %q, want %q", tc.name, got, tc.want)
+		}
+	}
+
+	// 2. Allow club rules must fail closed on case-variant companion keys (which encoding/json binds to struct fields).
+	rSess := newReg(nil, []UserRule{sessRule})
+	for _, tc := range []struct {
+		name, tool, args string
+	}{
+		{"session rule send conflicting ACCOUNT_ID", "club_agent_send", `{"session_key":"agent:cue:acc_1:sess_1","ACCOUNT_ID":"other","text":"hi"}`},
+		{"session rule send case-variant ACCOUNT_ID", "club_agent_send", `{"session_key":"agent:cue:acc_1:sess_1","ACCOUNT_ID":"acc_1","text":"hi"}`},
+		{"session rule interrupt conflicting ACCOUNT_ID", "club_agent_interrupt", `{"session_key":"agent:cue:acc_1:sess_1","ACCOUNT_ID":"other"}`},
+	} {
+		if got := outcome(ctx, rSess, tc.tool, tc.args, true); got != "ran after a card" {
+			t.Errorf("%s: got %q, want ran after a card", tc.name, got)
+		}
+	}
+
+	rAcc := newReg(nil, []UserRule{accRule})
+	for _, tc := range []struct {
+		name, tool, args string
+	}{
+		{"account rule send conflicting ACCOUNT_ID", "club_agent_send", `{"session_key":"agent:cue:acc_2:sess_9","ACCOUNT_ID":"acc_1","text":"go"}`},
+		{"account rule send case-variant ACCOUNT_ID", "club_agent_send", `{"session_key":"agent:cue:acc_2:sess_9","ACCOUNT_ID":"acc_2","text":"go"}`},
+		{"account rule start conflicting SESSION_KEY", "club_agent_start", `{"account_id":"acc_2","SESSION_KEY":"agent:cue:acc_1:s1","text":"start"}`},
+		{"account rule start case-variant SESSION_KEY", "club_agent_start", `{"account_id":"acc_2","SESSION_KEY":"agent:cue:acc_2:s1","text":"start"}`},
+	} {
+		if got := outcome(ctx, rAcc, tc.tool, tc.args, true); got != "ran after a card" {
+			t.Errorf("%s: got %q, want ran after a card", tc.name, got)
+		}
 	}
 }

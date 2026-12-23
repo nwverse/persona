@@ -1,40 +1,50 @@
-Ask multiple-choice questions. Use decision_scope=internal for execution choices or advice. The designated supervisor answers for Assistant. Unanswered internal asks grant no authority. Owner decisions need why_owner or owner_action. With owner_action=personal_unlock, the owner acts in their app. Never ask for passwords or private keys. Owners may type answers. Default wait=true holds, new input withdraws, and queued input can release the turn after two minutes. With wait=false, end without guessing. One receipt reports answer, cancellation, or expiry even after restart. Wait up to two hours or until deadline. Never default outward, spending, personal, or irreversible actions.{{template "shared/mcp_language" .}}
+{{if .Sota}}Multiple-choice only. internal=execution; owner needs why_owner/owner_action (+prior_decision/new_context/recommend for decisions). No secrets/inferred consent. Await receipt; end turn if wait=false. Never default external/spending/personal/irreversible actions. Acceptance/visual: task_review(needs_user)+visual_evidence+todo_id.{{else}}Multiple-choice questions. internal=supervisor execution choices; unanswered grants no authority. Owner needs why_owner/owner_action (personal_unlock is in-app); non-action decisions also need prior_decision, new_context, recommend. No credentials. wait=true (default) holds (new input withdraws; queued input may release after 2m); wait=false returns now. Never default outward/spending/personal/irreversible actions. Task acceptance/visual checks: task_review(needs_user)+visual_evidence (output checks refused).{{template "shared/mcp_language" .}}{{end}}
 
 ```json
 {
   "type": "object",
   "required": ["questions"],
   "properties": {
+    "todo_id": {
+      "type": "string"
+    },
     "decision_scope": {
       "type": "string",
-      "enum": ["internal", "owner"],
-      "description": "Supply decision rights for each call."
+      "enum": ["internal", "owner"]
     },
     "why_owner": {
       "type": "string",
-      "enum": ["priority", "acceptance", "only_owner_knows", "visible_to_others", "irreversible"],
-      "description": "Owner-only reason. Omit for internal questions."
+      "enum": ["priority", "acceptance", "only_owner_knows", "visible_to_others", "irreversible"]{{if not .Sota}},
+      "description": "Owner reason"{{end}}
     },
     "owner_action": {
       "type": "string",
-      "enum": ["personal_unlock", "login", "second_factor", "experience_check", "spending"],
-      "description": "Owner-only action. Omit for internal questions. No credentials."
+      "enum": ["personal_unlock", "login", "second_factor", "experience_check", "spending"]{{if not .Sota}},
+      "description": "Owner action; no credentials"{{end}}
+    },
+    "prior_decision": {
+      "type": "string"{{if not .Sota}},
+      "description": "Prior stance/date or none"{{end}}
+    },
+    "new_context": {
+      "type": "string"{{if not .Sota}},
+      "description": "Change or gap since prior decision"{{end}}
     },
     "wait": {
-      "type": "boolean",
-      "description": "False returns now and sends the receipt here."
+      "type": "boolean"{{if not .Sota}},
+      "description": "false: return now"{{end}}
     },
     "deadline": {
-      "type": "string",
-      "description": "Duration or RFC 3339, 1 minute to 30 days ahead. Requires reversible and recommend per question."
+      "type": "string"{{if not .Sota}},
+      "description": "1m–30d duration/RFC3339; needs reversible+recommend"{{end}}
     },
     "reversible": {
       "type": "boolean",
-      "description": "Must be true to take the default. False for deletion, external sends, spending, or production changes."
+      "description": "{{if .Sota}}true for defaults; false for external/delete/spend/prod{{else}}true allows default; false for delete/external/spend/prod{{end}}"
     },
     "context_view": {
-      "type": "object",
-      "description": "Read-only UI v14 View (32 KiB max) for tables, metrics, charts, diagrams or formulas. Require plain-text fallback and a self-contained question. No html, pages, inputs, model or actions.",
+      "type": "object"{{if not .Sota}},
+      "description": "Read-only view ≤32 KiB + text fallback; no HTML/inputs"{{end}},
       "required": ["fallback"],
       "properties": {"fallback": {"type": "string", "minLength": 1, "maxLength": 2000}}
     },
@@ -48,27 +58,27 @@ Ask multiple-choice questions. Use decision_scope=internal for execution choices
         "properties": {
           "question": {
             "type": "string",
-            "description": "{{if eq .Lang "ja"}}1〜2文の見出し。回答のキー。{{else if eq .Lang "en"}}Headline in 1–2 sentences. Used as the answer key.{{else}}用一到两句话写标题，作为答案键。{{end}}"
+            "description": "{{if eq .Lang "ja"}}1〜2文の見出し（回答キー）{{else if eq .Lang "en"}}1–2 sentence headline (answer key){{else}}1–2句标题（答案键）{{end}}"
           },
           "body": {
             "type": "string",
             "maxLength": 16384,
-            "description": "{{if eq .Lang "ja"}}複数行の下書きや理由。UTF-8で最大16 KiB、NUL不可。{{else if eq .Lang "en"}}Multiline draft or rationale. Up to 16 KiB UTF-8 without NUL.{{else}}多行草稿或理由。UTF-8 最多 16 KiB，禁用 NUL。{{end}}"
+            "description": "{{if eq .Lang "ja"}}複数行の下書き・理由（UTF-8≤16KiB、NUL不可）{{else if eq .Lang "en"}}Multiline draft/rationale (≤16 KiB UTF-8, no NUL){{else}}多行草稿/理由（UTF-8≤16KiB，禁NUL）{{end}}"
           },
           "body_format": {
             "type": "string",
-            "description": "{{if eq .Lang "ja"}}markdown で装飾。その他はプレーンテキスト。{{else if eq .Lang "en"}}Use markdown for formatting. Other values mean plain text.{{else}}用 markdown 排版，其余值按纯文本处理。{{end}}"
+            "description": "{{if eq .Lang "ja"}}markdown 装飾、他は純テキスト{{else if eq .Lang "en"}}markdown formats; else plain text{{else}}markdown 排版，其余纯文本{{end}}"
           },
           "header": {
             "type": "string",
-            "description": "short label, ≤12 chars"
+            "description": "≤12 chars"
           },
           "multiSelect": {
             "type": "boolean"
           },
           "recommend": {
             "type": "string",
-            "description": "Recommended option label. Required with deadline."
+            "description": "Option label"
           },
           "options": {
             "type": "array",
@@ -83,6 +93,10 @@ Ask multiple-choice questions. Use decision_scope=internal for execution choices
                 },
                 "description": {
                   "type": "string"
+                },
+                "grants_execute": {
+                  "type": "boolean",
+                  "description": "{{if .Sota}}true only on explicit owner choice to continue a read-only task writably; never spending/outward/irreversible{{else}}true only on explicit owner choice for read-only task writable continuation (records strict continuation-gate execute grant; spending/personal unlock/outward/irreversible still need Start/approval){{end}}"
                 }
               }
             }

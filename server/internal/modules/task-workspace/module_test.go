@@ -57,6 +57,8 @@ type testHost struct {
 	jobs     map[string]func(context.Context) error
 	settings []modapi.Setting
 	tools    []modapi.MCPTool
+	routes   []string
+	records  modapi.RecordsPort
 }
 
 func (h *testHost) AddSetting(s modapi.Setting) error {
@@ -91,7 +93,6 @@ func (testPrompts) ToolPrompt(name string) (string, modapi.ToolSchema) {
 }
 
 func (h *testHost) OwnerUtterances() modapi.OwnerUtterancePort { return h.words }
-func (h *testHost) SecondOpinion() modapi.SecondOpinionPort    { return nil }
 
 func (h *testHost) AddBackgroundJob(name string, run func(context.Context) error) error {
 	if h.jobs == nil {
@@ -102,9 +103,12 @@ func (h *testHost) AddBackgroundJob(name string, run func(context.Context) error
 }
 
 func (h *testHost) AddHubRoute(pattern string, handler http.HandlerFunc) error {
+	h.routes = append(h.routes, pattern)
 	h.mux.HandleFunc(pattern, handler)
 	return nil
 }
+
+func (h *testHost) Records() modapi.RecordsPort { return h.records }
 
 func (h *testHost) Tasks() modapi.TaskPort { return &h.tasks }
 func (h *testHost) Todos() modapi.TodoPort { return &h.todos }
@@ -234,13 +238,15 @@ func (w *testWords) OwnerWordsProgress() modapi.OwnerWordsProgressPort { return 
 // a test asks about, how often a run was asked for, and what the run's tools passed on.
 type testProgress struct {
 	modapi.OwnerWordsProgressPort
-	away     func(json.RawMessage) time.Duration
-	starts   int
-	running  bool
-	written  []modapi.OwnerWordsProgressWrite
-	read     []modapi.OwnerWordsProgressRead
-	finished []string
-	callers  []modapi.ToolCall
+	away      func(json.RawMessage) time.Duration
+	starts    int
+	running   bool
+	written   []modapi.OwnerWordsProgressWrite
+	read      []modapi.OwnerWordsProgressRead
+	finished  []string
+	callers   []modapi.ToolCall
+	sorted    []modapi.OwnerWordsSortStep
+	sortCalls int
 }
 
 func (p *testProgress) Run(_ context.Context, away func(json.RawMessage) time.Duration) error {
@@ -248,7 +254,7 @@ func (p *testProgress) Run(_ context.Context, away func(json.RawMessage) time.Du
 	return nil
 }
 
-func (p *testProgress) Start(context.Context) (modapi.OwnerWordsProgressStart, error) {
+func (p *testProgress) Start(context.Context, *modapi.ToolCall) (modapi.OwnerWordsProgressStart, error) {
 	p.starts++
 	if p.running {
 		return modapi.OwnerWordsProgressStart{Tasks: 3, Waiting: 1}, nil
@@ -271,6 +277,21 @@ func (p *testProgress) Finish(_ context.Context, call modapi.ToolCall, note stri
 	return "done", nil
 }
 
+func (p *testProgress) SortItems(_ context.Context, call modapi.ToolCall) (string, error) {
+	p.callers, p.sortCalls = append(p.callers, call), p.sortCalls+1
+	return "items", nil
+}
+
+func (p *testProgress) SortApply(_ context.Context, call modapi.ToolCall, in modapi.OwnerWordsSortApply) (string, error) {
+	p.callers, p.sortCalls, p.sorted = append(p.callers, call), p.sortCalls+1, append(p.sorted, in.Items...)
+	return "applied", nil
+}
+
+func (p *testProgress) SortDone(_ context.Context, call modapi.ToolCall) (string, error) {
+	p.callers, p.sortCalls = append(p.callers, call), p.sortCalls+1
+	return "done", nil
+}
+
 // The module is what runs the triage of the owner's words: it adds the job its manifest declares, and the job runs the
 // port's triage loop; a host with no port (registration-only) gets no job.
 func TestTaskWorkspaceRunsTheOwnerWordsTriage(t *testing.T) {
@@ -282,9 +303,10 @@ func TestTaskWorkspaceRunsTheOwnerWordsTriage(t *testing.T) {
 	if !slices.Contains((Module{}).Info().BackgroundJobs, ownerWordsTriageJob) {
 		t.Fatalf("the manifest's background_jobs %v lack %q", (Module{}).Info().BackgroundJobs, ownerWordsTriageJob)
 	}
-	key := modapi.OwnerWordsTriageEnabledKey
-	if !slices.Contains((Module{}).Info().Settings, key) || !slices.ContainsFunc(h.settings, func(s modapi.Setting) bool { return s.Key == key }) {
-		t.Fatalf("the module did not declare and register %s", key)
+	for _, key := range []string{modapi.OwnerWordsTriageEnabledKey, modapi.OwnerWordsTriageEveryKey} {
+		if !slices.Contains((Module{}).Info().Settings, key) || !slices.ContainsFunc(h.settings, func(s modapi.Setting) bool { return s.Key == key }) {
+			t.Fatalf("the module did not declare and register %s", key)
+		}
 	}
 	run, ok := h.jobs[ownerWordsTriageJob]
 	if !ok || len(h.jobs) != 2 {
@@ -296,5 +318,48 @@ func TestTaskWorkspaceRunsTheOwnerWordsTriage(t *testing.T) {
 	bare := &testHost{mux: http.NewServeMux()}
 	if err := (Module{}).Register(bare); err != nil || len(bare.jobs) != 0 {
 		t.Fatalf("without a port: err %v, jobs %d, want none", err, len(bare.jobs))
+	}
+}
+
+func TestOKRManifestMatchesRegisteredCollectionsRoutesAndTools(t *testing.T) {
+	h := &testHost{mux: http.NewServeMux(), records: newMemoryRecords()}
+	if err := (Module{}).Register(h); err != nil {
+		t.Fatal(err)
+	}
+	info := (Module{}).Info()
+	wantCollections := []string{"okr_state", "okr_observations", "okr_evidence", "okr_rollups"}
+	if !slices.Equal(info.RecordCollections, wantCollections) {
+		t.Fatalf("record_collections = %v, want %v", info.RecordCollections, wantCollections)
+	}
+	wantRoutes := []string{
+		"GET " + modapi.TaskWorkspacePath + "/okr/directions/{id}",
+		"POST " + modapi.TaskWorkspacePath + "/okr/directions/{id}/cycles",
+		"PUT " + modapi.TaskWorkspacePath + "/okr/directions/{id}/controls",
+		"POST " + modapi.TaskWorkspacePath + "/okr/directions/{id}/observations",
+		"GET " + modapi.TaskWorkspacePath + "/okr/directions/{id}/history",
+		"GET " + modapi.TaskWorkspacePath + "/okr/directions/{id}/guidance",
+		"POST " + modapi.TaskWorkspacePath + "/okr/directions/{id}/proposals",
+		"POST " + modapi.TaskWorkspacePath + "/okr/directions/{id}/proposals/{proposal_id}/decide",
+		"POST " + modapi.TaskWorkspacePath + "/okr/directions/{id}/cycles/{cycle_id}/rollover",
+		"POST " + modapi.TaskWorkspacePath + "/okr/directions/{id}/guidance/unmute",
+		"POST " + modapi.TaskWorkspacePath + "/okr/directions/{id}/guidance",
+	}
+	for _, route := range wantRoutes {
+		if !slices.Contains(info.HubRoutes, route) || !slices.Contains(h.routes, route) {
+			t.Errorf("route %s declared=%v registered=%v", route, slices.Contains(info.HubRoutes, route), slices.Contains(h.routes, route))
+		}
+	}
+	wantTools := []string{
+		"workspace_okr_get", "workspace_okr_cycle_save", "workspace_okr_observation_record", "workspace_okr_controls_set",
+		"workspace_okr_guidance_propose", "workspace_okr_proposal_decide", "workspace_okr_cycle_rollover",
+	}
+	registeredTools := make([]string, 0, len(h.tools))
+	for _, tool := range h.tools {
+		registeredTools = append(registeredTools, tool.Name)
+	}
+	for _, name := range wantTools {
+		if !slices.Contains(info.MCPTools, name) || !slices.Contains(registeredTools, name) {
+			t.Errorf("tool %s declared=%v registered=%v", name, slices.Contains(info.MCPTools, name), slices.Contains(registeredTools, name))
+		}
 	}
 }

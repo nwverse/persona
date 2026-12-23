@@ -1,4 +1,4 @@
-// The "Advanced / route" fields (docs/assistant/execution-spec.md, the stage 3 contract): engine, channel, model and
+// The "Advanced / route" fields (docs/assistant/execution-spec.md): engine, channel, model and
 // effort, each "Automatic" (inherited) by default; the effort's empty choice says what then runs, as the model panel's
 // slider does (no level is sent: the launcher's own or the model's default). The choices narrow one another: the
 // engines are the catalog's, the channels are the computer's that run the engine, the models are the channel's, the
@@ -6,6 +6,7 @@
 // hand.
 import { useId } from "react";
 import { t } from "../../i18n";
+import { withModelSource } from "../../lib/model-copy";
 import {
   channelAllowsModelID, channelLabel, channelOptions, effortOptions, modelLabel, modelOptions, narrowSpec, runtimeLabel, runtimeOptions,
   type ExecutionCatalog, type ExecutionSpec,
@@ -62,7 +63,7 @@ export function RouteFields({ catalog, machine, spec, onChange, dimensions = DEF
   const channels = channelOptions(catalog, machine, undefined).map((c) => runnable.has(c.name)
     ? { id: c.name, label: channelLabel(catalog, c.name) }
     : { id: c.name, label: channelLabel(catalog, c.name), disabled: true, reason: t("ui-modelpanel.axis_channel_not_runtime", { runtimes: (c.runtimes ?? []).map(runtimeLabel).join(" / ") }) });
-  const models = modelOptions(catalog, spec.channel).map((m) => ({ id: m.canonical, label: modelLabel(catalog, m.canonical) }));
+  const models = modelOptions(catalog, spec.channel).map((m) => ({ id: m.canonical, label: [modelLabel(catalog, m.canonical), withModelSource(m.owned_by)].filter(Boolean).join(" · ") }));
   const channel = catalog?.channels.find((c) => c.name === spec.channel);
   const passthrough = channelAllowsModelID(channel);
   const model = spec.model === "default" && !models.some((m) => m.id === "default") ? "" : spec.model ?? "";

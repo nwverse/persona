@@ -1,10 +1,28 @@
 /** Pure headless Hub module flags, hidden page visibility, and LiveView push-route rules aligned with iOS. */
 
+import { sharedSidebarPageKey } from './SidebarNavigation.ts';
+
 export const HUB_MODULES_MARKER: string = 'modules';
 export const HUB_MODULE_PREFIX: string = 'module.';
 export const MAIL_MODULE_FEATURE: string = 'module.mail';
 export const LARK_MODULE_FEATURE: string = 'module.lark';
 export const RECORDING_MODULE_FEATURE: string = 'module.recording';
+export const HEALTH_MODULE_FEATURE: string = 'module.health';
+
+/**
+ * Strict opt-in Hub module gate for default-off modules (`module.recording`, `module.health`):
+ * returns `true` ONLY when a live connection explicitly announces BOTH `'modules'` and `featureKey`.
+ * Off before first handshake, while disconnected/switching, and on older hubs without `'modules'`.
+ * Default-on modules (`module.mail`, `module.lark`, etc.) keep `isHubModuleAllowed` with legacy compat.
+ */
+export function isOptInHubModuleAllowed(
+  featureKey: string,
+  liveFeatures: readonly string[],
+  connected: boolean = true
+): boolean {
+  if (!connected || !liveFeatures || liveFeatures.length === 0) return false;
+  return liveFeatures.includes(HUB_MODULES_MARKER) && liveFeatures.includes(featureKey);
+}
 
 /**
  * Extract the Hub's published module flags from a `hello` / `health` `features` list, matching iOS `HubModules`.
@@ -45,9 +63,7 @@ export function isHubModuleAllowed(
 
 function normalizeHiddenPageId(raw: string): string {
   const normalized = raw.trim().toLowerCase();
-  if (!normalized) return '';
-  if (normalized === 'todo') return 'todos';
-  return normalized;
+  return normalized === 'todo' ? 'todos' : sharedSidebarPageKey(normalized);
 }
 
 function collectHiddenPageIds(list: Object | undefined, out: Set<string>): void {

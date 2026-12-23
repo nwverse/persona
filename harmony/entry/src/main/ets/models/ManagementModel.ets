@@ -1,7 +1,12 @@
+import type { ModelPickPlan } from '../core/QueuedModelChange';
+import { ModelPickReview, queuedModelPlan, queueRunningModel, readPendingSwitch } from '../core/QueuedModelChange';
 import { sessionModeAvailable, sessionModelLauncher, sessionModeSettingsPage } from './SessionModes';
 import { supportedInterfaceLocale } from '../core/ClientLocale';
 import { ClientModel } from './ClientModel';
 import { ResourceRow, Wire } from './Wire';
+import { normalizeScheduleTags, sameScheduleTags, scheduleTagError } from '../core/ScheduleTags';
+import { extractScheduledRunRecords, resolveScheduledRunChatTarget } from '../core/ScheduledRunOutcomes';
+import type { ScheduledRunChatTarget, ScheduledRunRecord } from '../core/ScheduledRunOutcomes';
 import { HttpFailure } from '../platform/HubTransport';
 import {
   buildScheduleTaskPayload,
@@ -18,6 +23,7 @@ import {
   INTEGRATIONS_MANAGER_HEADER,
   parseSettingsMovedConflict
 } from '../core/IntegrationsV2';
+import { parseModelInheritanceCatalog } from '../core/ModelSwitchAll';
 
 function segment(value: string): string { return encodeURIComponent(value); }
 
@@ -34,6 +40,7 @@ export class PurposeDraft {
 function jsonNull(): Object { return Wire.parse('{"value":null}')['value']; }
 
 export class ManagementRow {
+  scheduleTags: string[] = [];
   id: string = '';
   title: string = '';
   detail: string = '';
@@ -76,6 +83,9 @@ export class ScheduleDraft {
   @Trace sessionId: string = '';
   @Trace permissionMode: string = '';
   @Trace push: string = '';
+  @Trace tags: string[] = [];
+  @Trace tagInput: string = '';
+  readonly originalTags: string[];
   constructor(row: Record<string, Object> = {}) {
     this.id = Wire.text(row, 'id'); this.title = Wire.text(row, 'title'); this.prompt = Wire.text(row, 'prompt');
     this.repeat = Wire.text(row, 'repeat', 'once'); this.at = Wire.text(row, 'at'); this.time = Wire.text(row, 'time');
@@ -88,6 +98,25 @@ export class ScheduleDraft {
     this.sessionId = Wire.text(row, 'session_id');
     this.permissionMode = Wire.text(row, 'permission_mode');
     this.push = this.id || row['push'] !== undefined ? Wire.text(row, 'push') : defaultSchedulePush(this.repeat);
+    this.originalTags = normalizeScheduleTags(Wire.strings(row, 'tags'));
+    this.tags = this.originalTags.slice();
+  }
+
+  // Saving includes the last typed label even if the user did not tap Add.
+  pendingTags(): string[] {
+    return normalizeScheduleTags(this.tags.concat([this.tagInput]));
+  }
+
+  tagError(): string { return scheduleTagError(this.pendingTags()); }
+
+  addTag(): void {
+    if (this.tagError()) return;
+    this.tags = this.pendingTags();
+    this.tagInput = '';
+  }
+
+  removeTag(tag: string): void {
+    this.tags = this.tags.filter((item: string) => item !== tag);
   }
 }
 
@@ -125,6 +154,8 @@ export class ManagementModel {
   @Trace purpose: Record<string, Object> = {};
   @Trace providers: Record<string, Object>[] = [];
   @Trace catalogPurposes: Record<string, Object>[] = [];
+  @Trace modelInheritanceRevision: string = '';
+  @Trace modelSwitchAllSupported: boolean = false;
   @Trace purposeDraft: PurposeDraft = new PurposeDraft();
   @Trace purposeConflict:boolean=false;
   @Trace providerModels: Record<string, Object>[] = [];
@@ -158,7 +189,10 @@ export class ManagementModel {
   @Trace channelFields: ManagementInput[] = [];
   private pendingChannelPatch: Record<string, Object> | undefined = undefined;
   @Trace scheduleDraft: ScheduleDraft = new ScheduleDraft();
+  @Trace scheduleTag: string = '';
+  @Trace scheduleTagOptions: string[] = [];
   @Trace scheduleRuns: ManagementRow[] = [];
+  @Trace scheduleRunsIncomplete: boolean = false;
   @Trace lastRunReceipt: Record<string, Object> = {};
   @Trace triageUnsupported: boolean = false;
   private generation: number = 0;
@@ -308,7 +342,11 @@ export class ManagementModel {
       this.owner === owner && this.ownerForgetEpoch === forgetEpoch && this.scope === scope && !!draftLease &&
       draftLease.group === group && draftLease.manager === owner && draftLease.forgetEpoch === forgetEpoch &&
       draftLease.scope === scope && draftLease.connectionGeneration === model.connectionGeneration();
-    if (!keepScheduleReceipt) this.clearScheduleReceipt();
+    if (!keepScheduleReceipt) {
+      this.clearScheduleReceipt();
+      this.scheduleTag = '';
+    }
+    this.scheduleTagOptions = [];
     if (!keepScheduleDraft) { this.scheduleDraft = new ScheduleDraft(); this.scheduleDraftLease = undefined; this.schedulePushTouched = false; this.scheduleOriginalPush = ''; }
     const generation = ++this.generation;
     this.connectorDetailRevision++;
@@ -319,12 +357,13 @@ export class ManagementModel {
     this.selectedTarget = target;
     this.error = ''; this.loading = true; this.saving = false; this.rows = []; this.data = {}; this.purpose = {}; this.providers = [];
     this.catalogPurposes = []; this.providerModels = []; this.selectedId = '';
+    this.modelInheritanceRevision = ''; this.modelSwitchAllSupported = false;
     this.catalogRows = []; this.catalogMarkets = []; this.preview = {}; this.operation = {}; this.extensionDetail = {}; this.extensionDetailMissing = false;
     this.extensionRevision = ''; this.extensionConfigConflict = undefined;
     this.extensionConfigFields = []; this.extensionSecretFields = []; this.extensionSecretUsers = []; this.extensionHandoffRules = []; this.auth = {}; this.authPrompt = {}; this.authFields = [];
     this.extensionSchemaSupported = true;
     this.connectorPrompt = {}; this.connectorFields = []; this.channelDetail = {}; this.channelRevision = ''; this.channelConflict = undefined; this.pendingChannelPatch = undefined; this.channelPrompt = {}; this.channelFields = [];
-    this.scheduleRuns = []; this.triageUnsupported = false;
+    this.scheduleRuns = []; this.scheduleRunsIncomplete = false; this.triageUnsupported = false;
     try {
       if (page === 'appearance' || page === 'notifications' || page === 'urgent_calls' || page === 'translation' || page === 'privacy' || page === 'diagnostics' || page === 'phone') return;
       if (['models','models_catalog','model_purpose'].includes(page)) {
@@ -333,6 +372,9 @@ export class ManagementModel {
         this.data = catalog;
         this.catalogPurposes = Wire.rows(catalog, 'purposes');
         this.providers = Wire.rows(catalog, 'providers');
+        const inheritance = parseModelInheritanceCatalog(catalog['inheritance']);
+        this.modelInheritanceRevision = inheritance ? inheritance.overridesRevision : '';
+        this.modelSwitchAllSupported = inheritance ? inheritance.switchAll : false;
         if (page==='models_catalog') return;
         if (page==='model_purpose') {
           const target=this.modelCatalogRows().find((row:Record<string,Object>)=>!!purposeID && Wire.text(row,'id')===purposeID);
@@ -380,21 +422,31 @@ export class ManagementModel {
             Wire.text(item, 'next_run'), item);
           row.group = group; row.manager = owner; row.forgetEpoch = forgetEpoch; row.scope = scope;
           row.connectionGeneration = this.clientGeneration;
+          row.scheduleTags = normalizeScheduleTags(Wire.strings(item, 'tags'));
           return row;
         });
+        const tags = new Set<string>();
+        this.rows.forEach((row: ManagementRow) => row.scheduleTags.forEach((tag: string) => { tags.add(tag); }));
+        this.scheduleTagOptions = Array.from(tags);
+        if (this.scheduleTag && !tags.has(this.scheduleTag)) this.scheduleTag = '';
         if (this.scheduleDraft.id && !this.scheduleDraftTaskIdentityCurrent()) {
           this.scheduleDraft = new ScheduleDraft(); this.scheduleDraftLease = undefined; this.schedulePushTouched = false; this.scheduleOriginalPush = ''; this.selectedId = '';
         }
         try {
           const runs = await this.read('/api/v1/assistant/runs', model);
           if (!this.active(model, generation, scope) || this.scheduleForgetEpoch(model, group) !== forgetEpoch) return;
-          this.scheduleRuns = Wire.rows(runs, 'runs').map((item: Record<string, Object>) => {
-            const row = new ManagementRow(Wire.text(item, 'id'), Wire.text(item, 'title', Wire.text(item, 'kind')),
-              Wire.text(item, 'status', Wire.text(item, 'error')), item);
+          this.scheduleRunsIncomplete = Wire.bool(runs, 'incomplete') || Wire.bool(runs, 'schedule_incomplete');
+          this.scheduleRuns = extractScheduledRunRecords(runs).map((parsed: ScheduledRunRecord) => {
+            const row = new ManagementRow(
+              parsed.id,
+              parsed.title || Wire.text(parsed.raw, 'kind'),
+              parsed.phase,
+              parsed.raw
+            );
             row.group = group; row.manager = owner; row.forgetEpoch = forgetEpoch; row.scope = scope;
             return row;
           });
-        } catch (_) { if (this.active(model, generation, scope)) this.scheduleRuns = []; }
+        } catch (_) { if (this.active(model, generation, scope)) { this.scheduleRuns = []; this.scheduleRunsIncomplete = true; } }
       } else if (page === 'triage') {
         try {
           const result = await this.read('/api/v1/agents/triage', model);
@@ -599,16 +651,52 @@ export class ManagementModel {
     return ['default', 'acceptEdits', 'plan', 'auto'].includes(value) || value === 'bypassPermissions' && Wire.bool(data, 'bypass_available');
   }
 
+  private modelPlan(row: ResourceRow, field: string, value: string): ModelPickPlan | undefined {
+    if (field !== 'model' && field !== 'effort') return undefined;
+    const data = row.readData();
+    const running = queueRunningModel(data);
+    return queuedModelPlan(row.modelQueue(), data, this.providerModels, running, field, value,
+      Wire.text(Wire.object(data, 'pending_switch'), 'launcher'), sessionModelLauncher(data));
+  }
+
+  modeWouldChange(row: ResourceRow, field: string, value: string): boolean {
+    const plan = this.modelPlan(row, field, value);
+    return plan ? !!plan.body : Wire.text(row.readData(), field) !== value;
+  }
+
   async saveMode(model: ClientModel, field: string, value: string): Promise<boolean> {
     if (this.saving || this.loading || !this.sessionModeChoice(model, field, value)) return false;
     const row = model.selected, generation = this.generation, scope = model.scope(), target = model.target(row);
     const sid = row.session || row.id;
-    if (Wire.text(row.data(), field) === value) return false;
+    if (!this.modeWouldChange(row, field, value)) return false;
+    const plan = this.modelPlan(row, field, value);
+    const path = '/api/v1/sessions/' + segment(row.machine) + '/' + segment(sid) + '/modes';
+    const review = new ModelPickReview(row.readData(), readPendingSwitch(row.readData()), plan);
+    const launcher = sessionModelLauncher(row.readData());
+    const matches = (latest: ResourceRow, cleared: boolean): boolean => {
+      const data = latest.readData();
+      return sessionModeAvailable(latest, field) && sessionModelLauncher(data) === launcher &&
+        review.admits(data, readPendingSwitch(data), this.modelPlan(latest, field, value), cleared);
+    };
+    const admit = (cleared: boolean): boolean => {
+      if (!this.active(model, generation, scope, target) || !this.sessionModeChoice(model, field, value)) return false;
+      if (field !== 'model' && field !== 'effort') return true;
+      // The selected row may be a retained copy while the roster already has a newer session.
+      const latest = model.sessions?.find((item: ResourceRow): boolean => item.machine === row.machine &&
+        (item.session || item.id) === sid && (!item.manager || item.manager === model.profile.manager) &&
+        (!item.group || item.group === model.profile.id));
+      if (plan && !latest) return false;
+      return matches(model.selected, cleared) && (!latest || latest === model.selected || matches(latest, cleared));
+    };
     this.saving = true; this.error = '';
     try {
-      const body = field === 'service_tier' ? buildServiceTierPayload(value) : Wire.payload([field], [value]);
-      await this.call(model, '/api/v1/sessions/' + segment(row.machine) + '/' + segment(sid) + '/modes', 'POST', body, '',
-        (): boolean => this.active(model, generation, scope, target) && this.sessionModeChoice(model, field, value));
+      if (plan?.clearLauncher) {
+        const reset = Wire.payload(['launcher', 'from'], [plan.clearLauncher, plan.clearLauncher]);
+        const result = await this.call(model, path, 'POST', reset, '', (): boolean => admit(false));
+        if (!review.acknowledgesClear(result) || !admit(true)) return false;
+      }
+      const body = plan?.body ? plan.body : field === 'service_tier' ? buildServiceTierPayload(value) : Wire.payload([field], [value]);
+      await this.call(model, path, 'POST', body, '', (): boolean => admit(!!plan?.clearLauncher));
       if (!this.active(model, generation, scope, target)) return false;
       await model.refresh();
       return this.active(model, generation, scope, target);
@@ -638,6 +726,14 @@ export class ManagementModel {
     } finally {
       if (this.active(model, generation, scope)) this.saving = false;
     }
+  }
+
+  selectScheduleTag(tag: string): void {
+    if (this.page === 'schedules' && (!tag || this.scheduleTagOptions.includes(tag))) this.scheduleTag = tag;
+  }
+
+  matchesScheduleTag(row: ManagementRow): boolean {
+    return !this.scheduleTag || row.scheduleTags.includes(this.scheduleTag);
   }
 
   async setScheduleEnabled(model: ClientModel, row: ManagementRow, enabled: boolean): Promise<boolean> {
@@ -716,6 +812,7 @@ export class ManagementModel {
     const draft = this.scheduleDraft;
     if (field === 'title' && typeof value === 'string') draft.title = value;
     else if (field === 'prompt' && typeof value === 'string') draft.prompt = value;
+    else if (field === 'tagInput' && typeof value === 'string' && !this.saving) draft.tagInput = value;
     else if (field === 'repeat' && typeof value === 'string' && (SCHEDULE_REPEAT_MODES as readonly string[]).includes(value)) {
       draft.repeat = value;
       if (value === 'cron' && !draft.cron.trim()) {
@@ -751,6 +848,7 @@ export class ManagementModel {
 
   scheduleValid(): boolean {
     const draft = this.scheduleDraft;
+    if (draft.tagError()) return false;
     if (!draft.title.trim() || !draft.prompt.trim() || !(SCHEDULE_REPEAT_MODES as readonly string[]).includes(draft.repeat)) return false;
     if (draft.id && !this.taskId(draft.id)) return false;
     if (draft.repeat === 'once' && (!draft.at.trim() || !Number.isFinite(Date.parse(draft.at)))) return false;
@@ -796,6 +894,17 @@ export class ManagementModel {
       includePush,
       push: draft.push
     });
+    const tags = draft.pendingTags();
+    // Omission preserves labels on unrelated edits, while [] is an explicit clear.
+    if (!sameScheduleTags(tags, draft.originalTags)) {
+      const latest = id ? this.rows.find((row: ManagementRow) => row.id === id) : undefined;
+      if (latest && !sameScheduleTags(latest.scheduleTags, draft.originalTags) &&
+        !sameScheduleTags(latest.scheduleTags, tags)) {
+        this.error = 'schedule_tags_changed';
+        return false;
+      }
+      body['tags'] = tags;
+    }
     const path = '/api/v1/assistant/tasks' + (id ? '/' + segment(id) : '');
     this.saving = true; this.error = '';
     try {
@@ -862,6 +971,27 @@ export class ManagementModel {
       this.receiptForgetEpoch, this.receiptTitle);
   }
 
+  /** Return raw wire object for the schedule task currently open in `scheduleDraft`, if loaded. */
+  selectedScheduleRaw(): Record<string, Object> | undefined {
+    const id = this.scheduleDraft.id;
+    if (!id) return undefined;
+    return this.rows.find((row: ManagementRow) => row.id === id)?.raw;
+  }
+
+  /** Return execution or explicitly identified source chat metadata for a loaded history run. */
+  scheduleRunChatTarget(model: ClientModel, run: ManagementRow): ScheduledRunChatTarget | null {
+    if (this.page !== 'schedules' || !this.scheduleRuns.includes(run) || !this.active(model, this.generation, this.scope) ||
+      run.group !== model.profile.id || run.manager !== model.profile.manager ||
+      run.forgetEpoch !== this.scheduleForgetEpoch(model, model.profile.id) || run.scope !== this.scope ||
+      !run.group || run.forgetEpoch !== this.ownerForgetEpoch) return null;
+    return resolveScheduledRunChatTarget({
+      machineId: Wire.text(run.raw, 'machine_id'),
+      sessionId: Wire.text(run.raw, 'session_id'),
+      originMachineId: Wire.text(run.raw, 'origin_machine_id'),
+      originSessionId: Wire.text(run.raw, 'origin_session_id')
+    });
+  }
+
   /** Open only a history entry that belongs to the currently loaded schedule owner. */
   scheduleRunChat(model: ClientModel, run: ManagementRow): ResourceRow | undefined {
     if (this.page !== 'schedules' || !this.scheduleRuns.includes(run) || !this.active(model, this.generation, this.scope) ||
@@ -874,11 +1004,16 @@ export class ManagementModel {
     title: string): ResourceRow | undefined {
     if (!group || forgetEpoch !== this.ownerForgetEpoch) return undefined;
     // These are the run API's documented destination fields; history IDs and task IDs are not chat IDs.
-    const machine = Wire.text(data, 'machine_id'), session = Wire.text(data, 'session_id');
-    if (!machine || !session) return undefined;
-    const row = new ResourceRow(session, title, 'session');
-    row.group = group; row.manager = manager; row.machine = machine; row.session = session;
-    row.raw = JSON.stringify(Wire.payload(['id', 'session_id', 'machine_id', 'title'], [session, session, machine, title]));
+    const target = resolveScheduledRunChatTarget({
+      machineId: Wire.text(data, 'machine_id'),
+      sessionId: Wire.text(data, 'session_id'),
+      originMachineId: Wire.text(data, 'origin_machine_id'),
+      originSessionId: Wire.text(data, 'origin_session_id')
+    });
+    if (!target) return undefined;
+    const row = new ResourceRow(target.sessionId, title, 'session');
+    row.group = group; row.manager = manager; row.machine = target.machineId; row.session = target.sessionId;
+    row.raw = JSON.stringify(Wire.payload(['id', 'session_id', 'machine_id', 'title'], [target.sessionId, target.sessionId, target.machineId, title]));
     return row;
   }
 

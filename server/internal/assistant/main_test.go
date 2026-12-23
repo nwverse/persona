@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/webpublishadapt/integration"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
 	"github.com/nwverse/persona/server/internal/testhome"
 	"github.com/nwverse/persona/server/internal/testkit"
@@ -23,21 +24,23 @@ import (
 //
 // Waits that give a real agent, node or transcript time to show something are shorter here too: a screen card's head
 // start for the card its agent asks for itself, a missing launcher's rediscovery (its budget and polls), and the
-// re-reads of a supervision message's transcript. A fake shows at once what it will ever show, so the forty tests that
-// only pass through one of these waited out about seventy seconds for nothing. A test about one of them gives itself
-// the product's value (productionWait) or sets its own.
+// re-reads of a supervision message's transcript (all three, a microsecond apart). A fake shows at once what it will
+// ever show, so the forty tests that only pass through one of these waited out about seventy seconds for nothing. A
+// test about one of them gives itself the product's value (productionWait) or sets its own.
 func TestMain(m *testing.M) {
+	integration.RunChild()
 	testkit.LimitEachTest(5 * time.Minute) // a hung test fails by name, not the run at -timeout (#24464)
 	inboxMemoVerify = true
 	taskDoneRetryAfter, phoneToolRetry = time.Millisecond, time.Millisecond
 	screenCardCodexWait, screenCardHookWait = 100*time.Millisecond, 100*time.Millisecond
 	*launcherRecoverySecond, *launcherRecoveryPoll = 250*time.Millisecond, 250*time.Millisecond
-	supervisionConfirmDelays = []time.Duration{15 * time.Millisecond, 35 * time.Millisecond, 50 * time.Millisecond}
+	supervisionConfirmDelays = []time.Duration{time.Microsecond, time.Microsecond, time.Microsecond}
 	os.Exit(testhome.Main(func() int { return staleListedCheck(dbtest.Main(m)) }))
 }
 
-// launcherRecoveryPoll and launcherRecoverySecond are the models' rediscovery waits for a missing launcher.
+// launcherRecoveryPoll and launcherRecoverySecond are the models' rediscovery waits; testGo joins test goroutines in t.Cleanup.
 var launcherRecoveryPoll, launcherRecoverySecond = models.LauncherRecoveryWaits()
+var testGo = testkit.Go
 
 // productionWaits holds the product's values of the waits TestMain shortens: package variables are set before it runs.
 var productionWaits = map[*time.Duration]time.Duration{
@@ -59,9 +62,20 @@ func productionWait(t testing.TB, wait *time.Duration) {
 	t.Cleanup(func() { *wait = old })
 }
 
+// shorten sets *v to short until the test ends; given the product's value, it first checks *v still is that.
+func shorten[T comparable](t *testing.T, v *T, short T, product ...T) {
+	t.Helper()
+	old := *v
+	if len(product) > 0 && old != product[0] {
+		t.Fatalf("the product's value is %v now, not %v: look at the test's short one again", old, product[0])
+	}
+	*v = short
+	t.Cleanup(func() { *v = old })
+}
+
 // staleListedCheck fails a run in which a GET listed an item from bytes that were not its encoding any more.
 func staleListedCheck(code int) int {
-	notes := inboxMemoStale.taken()
+	notes := inboxMemoStale.Taken()
 	for _, n := range notes {
 		fmt.Fprintln(os.Stderr, n)
 	}
@@ -72,8 +86,7 @@ func staleListedCheck(code int) int {
 	return code
 }
 
-// The package's tests never see the developer's HOME or PERSONA_HOME (testhome); most of them need a database and skip
-// in CI, this one keeps the TestMain wiring from being dropped there.
+// The package's tests never see the developer's HOME or PERSONA_HOME (testhome); this keeps TestMain wired in CI.
 func TestTestsRunInAThrowAwayHome(t *testing.T) {
 	if !testhome.Active() || os.Getenv("PERSONA_HOME") != "" {
 		t.Fatalf("not isolated: active %v, PERSONA_HOME %q", testhome.Active(), os.Getenv("PERSONA_HOME"))

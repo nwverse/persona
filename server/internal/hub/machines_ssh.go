@@ -3,13 +3,16 @@ package hub
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/buswire"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/hub/machinecards"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 const kindSSH = "ssh"
@@ -66,7 +69,7 @@ func (h *Hub) testMachineSSH(w http.ResponseWriter, r *http.Request, actor strin
 		writeBodyErr(w, err, err)
 		return
 	}
-	if err := h.probeMachineSSH(r.Context(), in, machineSlug(in.Host, ""), actor); err != nil {
+	if err := h.probeMachineSSH(r.Context(), in, machinecards.Slug(in.Host, ""), actor); err != nil {
 		writeAddMachineErr(w, err)
 		return
 	}
@@ -80,7 +83,10 @@ func (h *Hub) addSSHMachine(ctx context.Context, mc *MachineConfig, actor string
 	}
 	mc.ID = strings.TrimSpace(mc.ID)
 	if mc.ID == "" {
-		mc.ID = machineSlug(in.Host, "")
+		mc.ID = machinecards.Slug(in.Host, "")
+	}
+	if h.isMachineRevoked(wireids.MachineID(mc.ID), "") {
+		return refuseAdd(http.StatusForbidden, "machine_revoked", errors.New("machine is revoked"))
 	}
 	if !adminMachineID.MatchString(mc.ID) {
 		return refuseAdd(http.StatusBadRequest, "invalid_id", i18n.Err("hub-admin_machines.invalid_id"))
@@ -113,9 +119,9 @@ func (h *Hub) probeMachineSSH(ctx context.Context, in devicewire.SSHProbeRequest
 	// The built-in manager is on the hub machine and owns a new SSH entry. Use its SSH account and configuration
 	// for the probe too. An older or disconnected manager must not turn a failed probe into a saved computer.
 	var outcome devicewire.SSHProbeOutcome
-	if h.managerCan(devicesOwner, devicewire.SSHProbeCapability) {
+	if owner := h.devicesOwner(); h.managerCan(owner, devicewire.SSHProbeCapability) {
 		probeCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		reply, err := buswire.Call(probeCtx, h.managerCaller(devicesOwner), devicewire.SSHProbeMethod, in)
+		reply, err := buswire.Call(probeCtx, h.managerCaller(owner), devicewire.SSHProbeMethod, in)
 		switch {
 		case probeCtx.Err() != nil:
 			outcome = devicewire.SSHProbeTimeout

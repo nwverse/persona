@@ -77,6 +77,7 @@ func newMeetingFixtureWithOpts(t *testing.T, opts Options) *meetingFixture {
 	t.Helper()
 	needsRecordingModule(t)
 	f := newFakeHub().withMachine()
+	f.notifyResult = NotifyResult{OK: true, Devices: new(1)}
 	// Background answers may log after a test returns: they log nowhere.
 	s := kbServiceOnOpts(t, f, newKBStore(), t.TempDir(), func(string, ...any) {}, opts)
 	applyShortRec(t, s)
@@ -164,6 +165,20 @@ func (m *meetingFixture) do(method, path, role string, body any, want int) map[s
 	var out map[string]any
 	if err := json.Unmarshal(raw, &out); err != nil {
 		m.t.Fatalf("%s %s: %s", method, path, raw)
+	}
+	return out
+}
+
+// doInProcess is do for a body the service refuses unread, served in this process: over the test server net/http
+// holds such a connection for its half-second RST-avoidance delay, which the fixture's Close waits out.
+func (m *meetingFixture) doInProcess(method, path, body string, want int) map[string]any {
+	m.t.Helper()
+	w, req := httptest.NewRecorder(), httptest.NewRequest(method, path, strings.NewReader(body))
+	req.Header.Set("Accept-Language", "ja")
+	m.s.ServeHTTP(w, req)
+	var out map[string]any
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil || w.Code != want {
+		m.t.Fatalf("%s %s: %d %s, want %d", method, path, w.Code, w.Body, want)
 	}
 	return out
 }
@@ -373,7 +388,7 @@ func newRoomFixtureWithOpts(t *testing.T, opts Options) *roomFixture {
 		var a map[string]any
 		_ = json.Unmarshal(params, &a)
 		r.prepared = append(r.prepared, a)
-		return map[string]any{"cwd": "/home/me/.persona/guest-meeting/" + path.Base(a["dir"].(string)), "kind": "meeting", "start_ids": true}, nil
+		return map[string]any{"cwd": "/home/me/.persona/guest-meeting/" + path.Base(a["dir"].(string)), "kind": "meeting", "start_ids": true, "max_tools": 24}, nil
 	}}
 	m.f.sessions["server"] = []proto.Session{{SessionID: "c-main", Assistant: true, Status: proto.StatusIdle, State: proto.StateIdle}}
 	m.f.known["c-main"] = true

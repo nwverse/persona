@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/channelroute"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -57,7 +58,7 @@ func assertChannelDualTopicContinuesFromLegacyKeyAfterReload(t *testing.T, s *Se
 	// Structured coordinates still isolate topics if a plugin reuses an opaque key in another chat.
 	dual.ID, dual.Text, dual.ChatID = "other", "different topic", "other_chat"
 	send(reloaded, dual)
-	if other := boundThread(reloaded, channelTopicRouteKey(dual.ChatID, dual.TopicID)); other == "" || other == session ||
+	if other := boundThread(reloaded, channelroute.TopicKey(dual.ChatID, dual.TopicID)); other == "" || other == session ||
 		f.sent() != 2 || boundThread(reloaded, testLegacyThreadKey) != session {
 		t.Fatalf("reused opaque key moved a different topic: first=%q other=%q", session, other)
 	}
@@ -179,7 +180,7 @@ func TestThreadBindingLookupPriorityAndExpiry(t *testing.T) {
 			}
 			var got string
 			if binding := s.lookupThreadBinding(ref); binding != nil {
-				got = binding.SessionID
+				got = string(binding.SessionID)
 			}
 			if got != tc.want {
 				t.Fatalf("binding = %q, want %q", got, tc.want)

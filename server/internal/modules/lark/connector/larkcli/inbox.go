@@ -7,13 +7,13 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"net/url"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/extensions/lark/formats"
 	"github.com/nwverse/persona/server/internal/connectorwire"
 
 	"github.com/nwverse/persona/server/internal/cliwire"
@@ -570,6 +570,9 @@ func (c *Connector) ReplyRef(ctx context.Context, r connectorwire.InboxReply) (s
 		raw, err = c.runner.SendTextAs(ctx, identity, chatID, sendText, r.ClientID)
 	}
 	if err != nil {
+		if identity == "bot" && adapter.KindOf(err) == adapter.KindBotNotInChat && strings.TrimSpace(chatID) != "" {
+			c.runner.InvalidateChatCache(chatID)
+		}
 		return "", err
 	}
 	ref := adapter.SentMessageID(raw)
@@ -990,10 +993,7 @@ func (c *Connector) thingForGroup(ctx context.Context, group *inboxGroup, auth a
 			group.replied = true
 		}
 	}
-	thread := "larkcli:chat:" + group.chatID
-	if group.threadID != "" {
-		thread += ":thread:" + group.threadID
-	}
+	thread := formats.ConversationKey(group.chatID, group.threadID)
 	if group.handoff {
 		thread += ":handoff:" + latest.MessageID
 	}
@@ -1053,37 +1053,53 @@ func (c *Connector) thingForGroup(ctx context.Context, group *inboxGroup, auth a
 	if release != nil {
 		thread += ":release:" + releaseSuffix(release)
 	}
+	ownerAssigned := cardAssignsOwner(latest, auth)
+	oncallSig, oncallCand := c.cardOncallExtract(ctx, latest, auth, title, ownerAssigned)
+	coverage, coverageReason := batchContentCoverage(currentMessages)
 	thing := connectorwire.InboxThing{
-		ReleaseEntity: release,
-		Thread:        thread,
-		Kind:          kind,
-		Label:         label,
-		Title:         title,
-		Sender:        latest.Sender.Name,
-		Preview:       firstLine(inboxMessageText(latest, lang)),
-		PreviewMedia:  messageImage(latest),
-		Context:       contextFor(currentMessages, history, me),
-		At:            messageTime(latest),
-		Last:          latest.MessageID,
-		ReplyTo:       replyTo(lang, name, group.threadID != "" || group.handoff),
-		CanReply:      latest.MessageID != "",
-		Rules:         c.rules(),
-		Tags:          tags,
-		OwnerAssigned: cardAssignsOwner(latest, auth),
+		ReleaseEntity:         release,
+		Thread:                thread,
+		Kind:                  kind,
+		Label:                 label,
+		Title:                 title,
+		Sender:                latest.Sender.Name,
+		Preview:               firstLine(inboxMessageText(latest, lang)),
+		PreviewMedia:          messageImage(latest),
+		Context:               contextFor(currentMessages, history, me),
+		ContentCoverage:       coverage,
+		ContentCoverageReason: coverageReason,
+		At:                    messageTime(latest),
+		Last:                  latest.MessageID,
+		ReplyTo:               replyTo(lang, name, group.threadID != "" || group.handoff),
+		CanReply:              latest.MessageID != "",
+		Rules:                 c.rules(),
+		Tags:                  tags,
+		OwnerAssigned:         ownerAssigned,
+		Oncall:                oncallSig,
+		OncallCandidate:       oncallCand,
 	}
 	if release != nil {
 		c.inboxMu.Lock()
 		thing.Last = releaseSeenKey(latest, c.releaseCardRules)
 		c.inboxMu.Unlock()
 	}
-	if group.addressed || thing.OwnerAssigned {
+	switch {
+	case thing.OwnerAssigned:
+		// A card's role label (负责人/值班人/on-call/assignee…) naming the user is a rule-certain assignment.
 		thing.Tier = connectorwire.TierAction
 		thing.Why = i18n.T(lang, "hub-connectors.larkcli_addressed_rule")
+	case group.addressed:
+		// A plain card @ of the user, or a message @ing the bot, is not yet rule-certain: the model sorts it first
+		// (a real ask vs. an FYI mention), and only its own failure falls back to action.
+		thing.Extra = &connectorwire.ThingExtra{RuleTier: string(connectorwire.TierAction)}
 	}
 	if group.handoff {
 		thing.Kind = "bot_handoff"
 		thing.Tier = connectorwire.TierFYI
 		thing.Why = i18n.T(lang, "hub-connectors.larkcli_handoff_rule")
+		// The handoff rule is itself rule-certain (FYI): it overrides any plain-@-mention Extra.RuleTier set above
+		// rather than leaving a stale "action" alongside the forced FYI tier.
+		thing.Extra = nil
 	}
 	// Keep the CLI's link opaque: it includes the message position and, for a
 	// topic, the source thread. Do not guess a link from a sender or a thread id.
@@ -1091,12 +1107,7 @@ func (c *Connector) thingForGroup(ctx context.Context, group *inboxGroup, auth a
 		if message.MessageID != latest.MessageID || message.ChatID != group.chatID || group.threadID != "" && topicID(message) != group.threadID {
 			continue
 		}
-		link, err := url.Parse(message.MessageAppLink)
-		if err == nil && link.Scheme == "https" && link.User == nil &&
-			(link.Host == "applink.feishu.cn" || link.Host == "applink.larksuite.com") &&
-			isSourceAppLinkPath(link.Path) {
-			thing.OpenURL = message.MessageAppLink
-		}
+		thing.OpenURL = sourceAppLink(message)
 		break
 	}
 	if thing.At.IsZero() {
@@ -1314,17 +1325,7 @@ func topicID(message adapter.Message) string {
 }
 
 func chatIDFromThread(thread string) (string, bool) {
-	const prefix = "larkcli:chat:"
-	rest, ok := strings.CutPrefix(thread, prefix)
-	if !ok || rest == "" {
-		return "", false
-	}
-	rest, _, _ = strings.Cut(rest, ":release:")
-	rest, _, _ = strings.Cut(rest, ":handoff:")
-	if i := strings.Index(rest, ":thread:"); i >= 0 {
-		rest = rest[:i]
-	}
-	return rest, rest != ""
+	return formats.ChatIDFromThread(thread)
 }
 
 func messageKey(message adapter.Message) string {
@@ -1358,6 +1359,16 @@ func mentionsOwner(message adapter.Message, me string) bool {
 	return false
 }
 
+// cardMentionsOwner: an interactive card's structured @ or responsibility element names the owner. A card's content
+// elements never populate the text Mentions field mentionsOwner reads (they are a separate structured shape,
+// cardOwnerMatch); a plain card @ is now sorted by the model (thingForGroup, Extra.RuleTier) instead of a forced
+// tier, so it needs the same （@了我） signal in Context a text @ gets, or tiers.md's marker-only rule reads the
+// card as never having mentioned the owner at all. Reuses cardAddressesOwner's structured-identity match; the
+// (rarer) compact-card text-name fallback there needs the owner's display name, which this caller does not have.
+func cardMentionsOwner(message adapter.Message, me string) bool {
+	return cardAddressesOwner(message, adapter.AuthStatus{OpenID: me})
+}
+
 // mentionsAll: the message @'s everyone.
 func mentionsAll(message adapter.Message) bool {
 	if atAll.MatchString(rawText(message.Content)) {
@@ -1375,32 +1386,6 @@ func mentionsAll(message adapter.Message) bool {
 func messageTime(message adapter.Message) time.Time {
 	at, _ := parseMessageTime(message)
 	return at
-}
-
-// parseMessageTime also reports whether the CLI only identified the containing minute.
-func parseMessageTime(message adapter.Message) (time.Time, bool) {
-	value := strings.TrimSpace(message.CreateTime)
-	if value == "" {
-		return time.Time{}, false
-	}
-	if t, err := time.Parse(time.RFC3339Nano, value); err == nil {
-		return t.UTC(), false
-	}
-	// lark-cli 1.0.99 prints message times as local wall-clock minutes ("2006-01-02 15:04") in the time zone of the
-	// machine running it, which is the hub's. Without this the Inbox cursor never moved past its first two minutes.
-	const wallMinute = "2006-01-02 15:04"
-	for _, layout := range []string{wallMinute + ":05", wallMinute} {
-		if t, err := time.ParseInLocation(layout, value, cliLocation()); err == nil {
-			return t.UTC(), layout == wallMinute
-		}
-	}
-	if n, err := strconv.ParseInt(value, 10, 64); err == nil && n > 0 {
-		if len(value) >= 13 {
-			return time.UnixMilli(n).UTC(), false
-		}
-		return time.Unix(n, 0).UTC(), false
-	}
-	return time.Time{}, false
 }
 
 func after(message, previous adapter.Message) bool {
@@ -1440,10 +1425,25 @@ func messageLess(a, b adapter.Message) bool {
 }
 
 func messageText(message adapter.Message) string {
-	return cardText(rawText(message.Content))
+	return formats.ExtractMessageText(message.Content)
+}
+
+func batchContentCoverage(messages []adapter.Message) (connectorwire.ContentCoverage, string) {
+	var cov, reason string
+	for _, message := range messages {
+		if message.Deleted {
+			continue
+		}
+		c, r := formats.ExtractMessageCoverage(message.MsgType, message.Content)
+		cov, reason = formats.MergeContentCoverage(cov, reason, c, r)
+	}
+	return connectorwire.ContentCoverage(cov), reason
 }
 
 func inboxMessageText(message adapter.Message, lang i18n.Lang) string {
+	if message.Deleted {
+		return "[" + i18n.T(lang, "hub-connectors.larkcli_recalled") + "]"
+	}
 	if text := strings.TrimSpace(messageText(message)); text != "" {
 		return text
 	}
@@ -1467,65 +1467,8 @@ func inboxMessageText(message adapter.Message, lang i18n.Lang) string {
 	return "[" + i18n.T(lang, key) + "]"
 }
 
-var (
-	cardOpen  = lazyre.New(`<card(?:\s+title="([^"]*)")?\s*>`)
-	cardClose = lazyre.New(`</card>`)
-)
-
-// cardText turns lark-cli's rendering of an interactive card (`<card title="…">body</card>`) into plain text: the
-// title on its own line, then the body, so a bot's card reads "Merge Request Merged" rather than its markup.
-func cardText(s string) string {
-	if !strings.Contains(s, "<card") {
-		return s
-	}
-	s = cardOpen.ReplaceAllString(s, "$1\n")
-	s = cardClose.ReplaceAllString(s, "")
-	lines := strings.Split(s, "\n")
-	out := lines[:0]
-	for _, line := range lines {
-		if line = strings.TrimSpace(line); line != "" {
-			out = append(out, line)
-		}
-	}
-	return strings.Join(out, "\n")
-}
-
-func rawText(raw json.RawMessage) string {
-	if len(raw) == 0 || string(raw) == "null" {
-		return ""
-	}
-	var s string
-	if json.Unmarshal(raw, &s) == nil {
-		var nested json.RawMessage
-		if json.Unmarshal([]byte(s), &nested) == nil {
-			return rawText(nested)
-		}
-		return s
-	}
-	var value any
-	if json.Unmarshal(raw, &value) != nil {
-		return strings.TrimSpace(string(raw))
-	}
-	var parts []string
-	var walk func(any)
-	walk = func(v any) {
-		switch x := v.(type) {
-		case map[string]any:
-			if text, ok := x["text"].(string); ok && strings.TrimSpace(text) != "" {
-				parts = append(parts, text)
-			}
-			for _, child := range x {
-				walk(child)
-			}
-		case []any:
-			for _, child := range x {
-				walk(child)
-			}
-		}
-	}
-	walk(value)
-	return strings.Join(parts, "\n")
-}
+func cardText(s string) string           { return formats.CardText(s) }
+func rawText(raw json.RawMessage) string { return formats.ExtractMessageText(raw) }
 
 // The marks after a sender that say whom a message @'s, as the tier criteria read them (prompts/inbox/tiers.md): there a
 // Lark group message without them did not @ the owner.
@@ -1577,7 +1520,7 @@ func contextLines(messages []adapter.Message, me string, runes int) string {
 			name = message.Sender.ID
 		}
 		b.WriteString(name)
-		if mentionsOwner(message, me) {
+		if mentionsOwner(message, me) || cardMentionsOwner(message, me) {
 			b.WriteString(markOwner)
 		}
 		if mentionsAll(message) {

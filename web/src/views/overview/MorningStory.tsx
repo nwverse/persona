@@ -2,8 +2,9 @@
 // through as a timeline, what to follow up, and today by the clock with a line where now is (lib/morning.ts). Each line
 // opens what it is about: the to-do, the routines.
 import { Fragment } from "react";
+import { runStatusWord } from "../../lib/routines";
 import { formatDate, t } from "../../i18n";
-import type { AgendaRow, FollowRow, RecapRow } from "../../lib/morning";
+import { recapDay, type AgendaRow, type FollowRow, type RecapRow } from "../../lib/morning";
 import type { Todo } from "../../lib/todos";
 import { href, onLinkClick, type Route } from "../../lib/router";
 import { showOnlyTodos } from "../../lib/todo-only";
@@ -11,13 +12,14 @@ import { todoLook } from "../../lib/todo-wait-reason";
 import { cx } from "../../ui/atoms";
 import { Icon, type IconName } from "../../ui/icons";
 import { clock, Quiet, Rule } from "./MorningParts";
+import { OVERVIEW_FOLLOW_ALL } from "../overview-header-placements";
 
 function Line({ to, className, children, before }: { to: Route; className?: string; children: React.ReactNode; /** Runs as the link is followed. */ before?: () => void }) {
   return <a href={href(to)} onClick={(e) => { before?.(); onLinkClick(e, to); }} className={cx("min-w-0 hover:underline", className)}>{children}</a>;
 }
 
 /** Since yesterday, newest first: a time, a tick or a cross on a thread, the title and why one failed. */
-export function Yesterday({ rows, fromBrief }: { rows: RecapRow[]; fromBrief: boolean }) {
+export function Yesterday({ rows, fromBrief, now = new Date() }: { rows: RecapRow[]; fromBrief: boolean; now?: Date }) {
   return (
     <section>
       <Rule title={t("overview-morning.yesterday")} link={fromBrief ? { to: { name: "routines" }, label: t("overview-morning.from_brief") } : undefined} />
@@ -26,16 +28,24 @@ export function Yesterday({ rows, fromBrief }: { rows: RecapRow[]; fromBrief: bo
           {rows.map((r, i) => {
             const last = i === rows.length - 1;
             const to: Route = r.ok ? { name: "todos", id: r.key.slice("done:".length) } : r.key.startsWith("failed:routine:") ? { name: "routines" } : { name: "todos" };
+            const failed = !r.ok && !r.stopped;
+            // the list spans two days: each row says which, in the same time zone its clock is read in
+            const day = recapDay(r.at, now);
+            const dayWord = day === "today" ? t("overview-morning.recap_today") : day === "yesterday" ? t("overview-morning.recap_yesterday") : day === "earlier" && r.at ? formatDate(r.at, { month: "short", day: "numeric" }) : "";
             return (
-              <li key={r.key} className="flex gap-2">
-                <span className="w-12 shrink-0 pt-0.5 font-mono text-label text-ink-3 tabular-nums">{clock(r.at)}</span>
+              <li key={r.key} className="flex gap-2" data-recap-row={r.key} data-recap-stopped={r.stopped || undefined}>
+                <span className="w-12 shrink-0 pt-0.5 font-mono text-label text-ink-3 tabular-nums">
+                  {dayWord && <span data-recap-day={day} className="block font-sans text-submeta leading-tight">{dayWord}</span>}
+                  {clock(r.at)}
+                </span>
                 <span aria-hidden className="flex w-5 shrink-0 flex-col items-center">
-                  <Icon name={r.ok ? "check" : "x"} size={13} stroke={2.6} className={cx("mt-1", r.ok ? "text-green" : "text-red")} />
+                  <Icon name={r.ok ? "check" : "x"} size={13} stroke={2.6} className={cx("mt-1", r.ok ? "text-green" : failed ? "text-red" : "text-ink-3")} />
                   {!last && <span className="mt-1 w-px flex-1 bg-line" />}
                 </span>
                 <div className={cx("min-w-0 flex-1", !last && "pb-4")}>
-                  <Line to={to} className={cx("block truncate text-card-title font-semibold", r.ok ? "text-ink" : "text-red")}>{r.title}</Line>
+                  <Line to={to} className={cx("block truncate text-card-title font-semibold", r.ok ? "text-ink" : failed ? "text-red" : "text-ink-2")}>{r.title}</Line>
                   {r.why && <p className="mt-0.5 truncate text-meta text-ink-2">{r.why}</p>}
+                  {r.stopped && <p className="mt-0.5 text-meta text-ink-3">{t("overview-morning.recap_routine_off")}</p>}
                 </div>
               </li>
             );
@@ -56,10 +66,15 @@ function DueWord({ row }: { row: FollowRow }) {
 /** What to follow up: the to-do, where it stands (the To-dos page's words; with what tells it from another of the same
  *  title), and when it is due. The overdue ones it has no place for (overdue for more than a week, or more than three):
  *  one line says how many and opens just them on the To-dos page, to be done, moved or deleted together. */
-export function FollowUps({ rows, moreOverdue = [] }: { rows: FollowRow[]; moreOverdue?: readonly Todo[] }) {
+export function FollowUps({ rows, moreOverdue = [], showFollowAll = true }: { rows: FollowRow[]; moreOverdue?: readonly Todo[]; showFollowAll?: boolean }) {
   return (
     <section>
-      <Rule title={t("overview-morning.follow")} count={rows.length || undefined} tone="text-attention" link={{ to: { name: "todos" }, label: t("overview-morning.follow_all") }} />
+      <Rule
+        title={t("overview-morning.follow")}
+        count={rows.length || undefined}
+        tone="text-attention"
+        link={showFollowAll ? { to: { name: "todos" }, label: t("overview-morning.follow_all"), placementId: OVERVIEW_FOLLOW_ALL } : undefined}
+      />
       {rows.length === 0 ? <Quiet>{t("overview-morning.follow_empty")}</Quiet> : rows.map((r) => {
         const pressing = r.due === "today" || r.due === "overdue";
         return (
@@ -105,7 +120,7 @@ export function Today({ rows, now }: { rows: AgendaRow[]; now: Date }) {
         <>
           {rows.map((r, i) => {
             const past = Boolean(r.at && r.at <= now);
-            const note = r.ran ? t(r.ran === "ok" ? "overview-morning.ran_ok" : "overview-morning.ran_failed") : r.kind === "meeting" && r.end ? t("overview-morning.meeting_until", { time: clock(r.end) }) : "";
+            const note = r.phase || r.ran ? runStatusWord({ phase: r.phase, status: r.ran ?? "" }) : r.kind === "meeting" && r.end ? t("overview-morning.meeting_until", { time: clock(r.end) }) : "";
             const to: Route | undefined = r.kind === "todo" ? { name: "todos", id: r.id } : r.kind === "routine" ? { name: "routines" } : undefined;
             const title = <span className={cx("truncate text-card-title font-medium", past ? "text-ink-3" : "text-ink")}>{r.title}</span>;
             return (
@@ -115,7 +130,7 @@ export function Today({ rows, now }: { rows: AgendaRow[]; now: Date }) {
                   <span className="w-12 shrink-0 font-mono text-label text-ink-3 tabular-nums">{r.at ? clock(r.at) : t("overview-morning.all_day")}</span>
                   <Icon name={KIND_ICON[r.kind]} size={14} className={cx("w-5 shrink-0", r.kind === "meeting" ? "text-accent" : "text-ink-3")} />
                   {to ? <Line to={to} className="flex min-w-0 flex-1">{title}</Line> : <span className="flex min-w-0 flex-1">{title}</span>}
-                  {note && <span className={cx("shrink-0 text-label whitespace-nowrap", r.ran === "failed" ? "text-red" : "text-ink-3")}>{note}</span>}
+                  {note && <span className={cx("shrink-0 text-label whitespace-nowrap", (r.phase ?? r.ran) === "failed" ? "text-red" : "text-ink-3")}>{note}</span>}
                 </div>
               </Fragment>
             );

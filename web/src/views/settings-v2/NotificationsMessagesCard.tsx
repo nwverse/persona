@@ -13,7 +13,8 @@ import {
   useMessagesMix,
 } from "../../lib/messages-prefs";
 import { resolveMessagingCapabilities, useMessagingSources } from "../../lib/messaging-sources";
-import { showTurnedOnPage } from "../../lib/sidebar-pages";
+import { showTurnedOnPage } from "../../lib/sidebar-page-more";
+import { CollabSettingsRows } from "../settings/CollabSettingsRows";
 import { Pill, Row, Switch } from "../settings/SettingsParts";
 
 export function NotificationsMessagesCard() {
@@ -81,6 +82,8 @@ export function NotificationsMessagesCard() {
           );
         })
       )}
+
+      <CollabSettingsRows hideWhenUnavailable />
 
       <Row
         icon="spark"

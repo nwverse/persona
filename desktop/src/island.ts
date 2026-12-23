@@ -1,3 +1,5 @@
+import type { EntryPreferences } from "./entry-preferences.js";
+import { ISLAND, LIVE } from "./shell-actions.js";
 import { join } from "node:path";
 import { BrowserWindow, ipcMain, net, protocol, screen } from "electron";
 import { notificationRoute } from "./contract.cjs";
@@ -6,6 +8,7 @@ import { EMPTY_ISLAND, ISLAND_WINDOW, islandDisplay, islandLiveRows, islandRect,
 import type { IslandLive, IslandLiveAction, IslandLiveRow, IslandLiveWords, IslandState, IslandStatus } from "./island-model.js";
 import type { DesktopLive, DesktopRing } from "../../spec/desktop-bridge.js";
 
+// Explicit IPC bindings for the island. The shell boundary test checks both directions.
 const LIVE_ACTIONS: readonly IslandLiveAction[] = ["answer", "decline", "mute", "unmute", "hang-up", "pause-recording", "resume-recording", "stop-recording", "open"];
 
 /** How long the pointer may be away before the open list closes: crossing the pill's edge does not close it. */
@@ -71,9 +74,10 @@ export class NotchIsland {
 
   status(): IslandStatus { return { supported: this.supported, enabled: Boolean(this.window && !this.window.isDestroyed()) }; }
 
-  setEnabled(on: boolean): IslandStatus {
-    if (on && this.supported) this.create();
-    else this.destroy();
+  // Apply the same choice at startup and after a successful Settings write.
+  applyPreference(entries: EntryPreferences): IslandStatus {
+    if (entries.enabled(ISLAND) && this.supported) this.create();
+    else if (this.window) this.destroy();
     return this.status();
   }
 
@@ -158,7 +162,10 @@ export class NotchIsland {
   /** The page's two operations: the pointer over it or away, and a row clicked. Only this window's page is heard. */
   private listen(w: BrowserWindow): void {
     for (const name of ["island:hover", "island:open", "island:live"]) ipcMain.removeAllListeners(name);
-    const own = (event: Electron.IpcMainEvent) => !w.isDestroyed() && event.sender === w.webContents && event.senderFrame === event.sender.mainFrame;
+    const own = (event: Electron.IpcMainEvent): boolean =>
+      this.window === w && !w.isDestroyed() && !w.webContents.isDestroyed() &&
+      event.sender === w.webContents && !!event.senderFrame && !event.senderFrame.detached &&
+      event.senderFrame === event.sender.mainFrame;
     ipcMain.on("island:hover", (event, inside: unknown) => {
       if (!own(event)) return;
       if (this.closing) clearTimeout(this.closing);
@@ -178,7 +185,7 @@ export class NotchIsland {
         if (this.live.ring) this.onLive(action, this.live.ring.id);
         return;
       }
-      if (action !== "open" && !rows.some(r => r.buttons.some(b => b.action === action))) return; // not offered now
+      if (LIVE[action].island !== "row" && !rows.some(r => r.buttons.some(b => b.action === action))) return; // not offered now
       if (this.closing) clearTimeout(this.closing);
       this.closing = undefined;
       this.open = false;
@@ -213,7 +220,7 @@ export class NotchIsland {
   /** Places the window for the current state, sends the page what to draw, and hides it while there is nothing. */
   private render(): void {
     const w = this.window;
-    if (!w || w.isDestroyed()) return;
+    if (!w || w.isDestroyed() || w.webContents.isDestroyed()) return;
     const [left] = islandSides(this.state);
     const live = this.liveRows();
     if (!left && !live.length) {

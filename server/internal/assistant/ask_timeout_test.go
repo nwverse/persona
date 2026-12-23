@@ -14,11 +14,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
-	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 const timeoutAsk = "Which test framework should the new package use?"
@@ -40,9 +37,7 @@ func questionTimeout(t *testing.T, s *Service, minutes int) {
 
 // backgroundTurn: the session's turn was started by Persona (a supervision round), not by the owner.
 func backgroundTurn(f *fakeHub) {
-	f.mu.Lock()
-	f.items = []proto.Item{supervisionInput()}
-	f.mu.Unlock()
+	f.setItems(supervisionInput())
 }
 
 // listedOnMac puts sessions ids on mac's list, as its node lists them, so their turns can be read.
@@ -70,7 +65,7 @@ func stillPending(t *testing.T, s *Service, id string) {
 	}
 }
 
-func (m *fleetMem) endedByOf(id string) (string, *proto.Resolution) {
+func fleetEndedByOf(m *fleetMem, id string) (string, *proto.Resolution) {
 	m.fmu.Lock()
 	defer m.fmu.Unlock()
 	return m.endedBy[id], m.res[id]
@@ -103,7 +98,7 @@ func TestQuestionTimeoutTellsTheAgentToGoOn(t *testing.T) {
 	}
 	stillPending(t, e.s, early.ID)
 	waitFor(t, "the history says the timeout answered", func() bool {
-		by, res := e.st.endedByOf(q.ID)
+		by, res := fleetEndedByOf(e.st, q.ID)
 		return by == db.EndedByTimeout && res != nil && res.AnsweredBy == proto.AnsweredByTimeout && strings.Contains(res.Reason, "30 minutes")
 	})
 	var told bool
@@ -297,7 +292,7 @@ func TestQuestionTimeoutAnswerFirstWins(t *testing.T) {
 		t.Fatalf("ask_timed_out events = %d", n)
 	}
 	waitFor(t, "the history keeps the user's answer", func() bool {
-		_, res := e.st.endedByOf(q.ID)
+		_, res := fleetEndedByOf(e.st, q.ID)
 		return res != nil && res.AnsweredBy == "" && res.Answers[timeoutAsk] == "testify"
 	})
 	// The timeout's answer, claimed first, leaves a later answer nothing to take.
@@ -347,7 +342,7 @@ func TestQuestionTimeoutSurvivesAManagerRestart(t *testing.T) {
 		t.Fatalf("the hook got %+v", r)
 	}
 	waitFor(t, "the history says the timeout answered", func() bool {
-		by, _ := st.endedByOf(q.ID)
+		by, _ := fleetEndedByOf(st.fleetMem, q.ID)
 		return by == db.EndedByTimeout
 	})
 }
@@ -398,32 +393,7 @@ func TestGoldenQuestionTimedOutAnswer(t *testing.T) {
 	}
 }
 
-// The Agent's transcript keeps the timeout's answer as the AskUserQuestion result. In every language the timeline
-// reads it as nobody answering, never as the owner's own decision (transcript.IsOwnerAnsweredDecisionToolResult).
-func TestQuestionTimedOutAnswerIsNotTheOwnersDecision(t *testing.T) {
-	for _, language := range []string{"", "English", "日本語"} {
-		text := strings.TrimSpace(prompts.RenderQuestionTimedOut(prompts.QuestionTimedOut{Language: language, Minutes: 30}))
-		result := proto.Item{Kind: proto.KindToolResult, Text: fmt.Sprintf("User has answered your questions: %q=%q", timeoutAsk, text)}
-		if transcript.IsOwnerAnsweredDecisionToolResult("AskUserQuestion", result) {
-			t.Fatalf("language %q: the timeline takes the timeout's answer for the owner's: %s", language, text)
-		}
-	}
-}
-
 // A channel card closed by the timeout says nobody answered in time, never that the user answered.
-func TestQuestionTimeoutClosedCardText(t *testing.T) {
-	ix := timeoutQuestion("ix_text", "s1", time.Hour)
-	r := proto.Resolution{Answers: map[string]string{timeoutAsk: "go on"}, AnsweredBy: proto.AnsweredByTimeout}
-	for _, l := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
-		how := answerText(l, ix, r)
-		got := resolutionText(l, ix, r)
-		if got != i18n.T(l, "assistant-feishu_cards.by_timeout", i18n.Args{"how": how}) ||
-			got == i18n.T(l, "assistant-feishu_cards.by_other", i18n.Args{"how": how}) || got == how {
-			t.Fatalf("%s: %q", l, got)
-		}
-	}
-}
-
 func TestQuestionTimeoutSettingDefaultsAndView(t *testing.T) {
 	s := newTestService(t, newFakeHub().withMachine())
 	rec := httptest.NewRecorder()
@@ -440,10 +410,7 @@ func TestQuestionTimeoutSettingDefaultsAndView(t *testing.T) {
 func TestQuestionTimeoutSettingToolApprovalAndReadback(t *testing.T) {
 	ctx := context.Background()
 	s := newTestService(t, newFakeHub().withMachine())
-	tool := func(args string) (string, bool) {
-		r := s.Tool(ctx, ToolCall{Name: "persona_settings", Arguments: json.RawMessage(args), MachineID: "server", SessionID: "conv1"})
-		return r.Content[0].Text, r.IsError
-	}
+	tool := settingsToolAs(ctx, s, "conv1")
 	if got, isErr := tool(`{"action":"get","key":"assistant.question_timeout_minutes"}`); isErr || got != "0" {
 		t.Fatalf("default readback: %q error=%v", got, isErr)
 	}
@@ -455,7 +422,7 @@ func TestQuestionTimeoutSettingToolApprovalAndReadback(t *testing.T) {
 	if len(s.pendingQuestions()) != 0 {
 		t.Fatal("invalid values unexpectedly created approval cards")
 	}
-	go func() {
+	testGo(t, func() {
 		q, ok := awaitCard(s)
 		if !ok {
 			return
@@ -468,7 +435,7 @@ func TestQuestionTimeoutSettingToolApprovalAndReadback(t *testing.T) {
 		if _, err := s.Action(ctx, Action{Op: "answer", InteractionID: q.ID, Answer: answer}); err != nil {
 			t.Errorf("approve: %v", err)
 		}
-	}()
+	})
 	if out, isErr := tool(`{"action":"set","key":"assistant.question_timeout_minutes","value":30}`); isErr || !strings.Contains(out, "30") {
 		t.Fatalf("approved setting: %q error=%v", out, isErr)
 	}

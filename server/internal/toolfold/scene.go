@@ -3,8 +3,8 @@ package toolfold
 import "slices"
 
 // Scene is the conversation role a folding decision is made for. The manager derives it from session facts it
-// already holds (role, guest, supervise/aside tool set, caller space, Agent leader tools); the scene never crosses
-// the wire as a protocol value.
+// already holds (role, guest, supervise/aside tool set, caller space, Agent leader tools). Compact Assistant
+// discovery sends the stable scene name to MCP peers that advertise scene support.
 //
 // Scene is a closed set of comparable values rather than a string alias: the domain-layer ratchets count named
 // primitive types in a new library with zero allowance, and the closed set also makes an unknown scene explicit
@@ -58,7 +58,8 @@ var (
 	SceneOrdinary = Scene{name: "ordinary"}
 	// SceneSpace is an ordinary assistant conversation whose caller works inside a Space.
 	SceneSpace = Scene{name: "space"}
-	// SceneAside is a side chat listing its read-only aside tools.
+	// SceneAside is a side chat's own call. It has no core: a side chat lists its source conversation's tools, and the
+	// assistant adapter folds that listing with the source's scene (#33555), so only calls carry SceneAside.
 	SceneAside = Scene{name: "aside"}
 	// SceneAgent is a Persona-started coding Agent or other non-assistant session without leader tools.
 	SceneAgent = Scene{name: "agent"}
@@ -69,18 +70,37 @@ var (
 )
 
 // Scene byte budgets for the fixed core sets (the #23568 design). The budget test measures the real compact
-// definitions with prompts.Tool and fails if a core grows past its cap. Caps are in bytes (KiB). The AgentLeader
-// cap was re-baselined to 28 KiB at merge base 5773b594: its six contract-fixed tools (== assistantwire.AgentOwnTools)
-// measure 25,575 en compact bytes there (the design's 20,357 was measured at the older f674b2ed base; the growth
-// is upstream task_plan/task_review schema content, not a change to the core list). The cap still blocks growth.
+// definitions with prompts.Tool and fails if a core grows past its cap. The Main, Ordinary and Space caps are
+// pinned to the measured totals for the eager task tools (#28419) plus 1,132 B for conversation_send (#28851).
+// The AgentLeader cap was re-baselined to
+// 28 KiB at merge base 5773b594: its six contract-fixed tools (== assistantwire.AgentOwnTools)
+// fit within that baseline; the difference from the earlier estimate is upstream task_plan/task_review schema
+// content, not a change to the core list. The cap still blocks growth.
 const (
-	MainCoreBudget        = 40 * 1024
-	LeaderCoreBudget      = 60 * 1024
-	OrdinaryCoreBudget    = 18 * 1024
-	SpaceCoreBudget       = 18 * 1024
-	AgentCoreBudget       = 12 * 1024
+	MainCoreBudget     = 44_946
+	LeaderCoreBudget   = 60 * 1024
+	OrdinaryCoreBudget = 30_054
+	SpaceCoreBudget    = 31_292
+	// agent_communication joins the card-free Agent core (#22464). Its real definition measures 12,859 B at this
+	// head; the 13 KiB Agent cap is the explicitly approved one-off exception for this addition, not a raise for
+	// the other scenes. The matching Agent and AgentLeader review-bound exceptions are pinned in core_budget_test.go.
+	AgentCoreBudget       = 13 * 1024
 	AgentLeaderCoreBudget = 28 * 1024
+	// SupervisingSupplementBudget is what the supervising supplement (SupervisingCoreTools) may add to the Ordinary
+	// and Space cores (#36518): the original four-tool baseline (7,812 B at 4e8b8c2070: agent_read 1,000 + agent_send
+	// 4,062 + agents_list 1,523 + supervision_finish 1,227) plus ask_escalate (1,781 B) and interaction_answer
+	// (1,836 B) = 11,429 B, intentionally excluding unrelated agent_send (+664 B from #38282) growth.
+	SupervisingSupplementBudget = 11_429
 )
+
+// SupervisingCoreBudget is scene's core budget with the supervising supplement, or SceneBudget for a scene that does
+// not take it.
+func SupervisingCoreBudget(scene Scene) int {
+	if SupervisingSupplement(scene) {
+		return SceneBudget(scene) + SupervisingSupplementBudget
+	}
+	return SceneBudget(scene)
+}
 
 // SceneBudget returns the pinned core byte budget for a folding scene, or 0 for scenes that do not use a new core
 // (Background, Aside, Guest).
@@ -103,8 +123,9 @@ func SceneBudget(scene Scene) int {
 	}
 }
 
-// foldingScene reports whether the ST1 folding policy owns the scene's core set. Background and Aside keep their
-// existing narrow-list semantics and Guest is never folded (design #23568).
+// foldingScene reports whether the folding policy owns the scene's core set. Background keeps its existing narrow
+// list, Guest is never folded (design #23568), and Aside never reaches a listing: a side chat's listing resolves to its
+// source's scene (#33555).
 func foldingScene(scene Scene) bool {
 	return SceneBudget(scene) > 0
 }
@@ -123,7 +144,9 @@ const (
 // from Service state: guest (caller or manager record), assistant (the query flag), asideListing (the aside
 // policy), toolSet (the narrowed tool set context), role (the visibility role string, "" when unknown), space (the
 // caller Space id, "" outside a Space) and names (the permitted tool names, used to detect a leader Agent's
-// plan/review pair). It never reads sessions or imports a contract package.
+// plan/review pair). It never reads sessions or imports a contract package. For a side chat's listing the adapter
+// passes its source conversation's facts, so the side folds as its source (#33555); a side's own calls still
+// resolve to SceneAside.
 func ResolveScene(guest, assistant, asideListing bool, toolSet, role, space string, names []string) Scene {
 	if guest {
 		return SceneGuest

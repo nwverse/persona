@@ -104,14 +104,59 @@ enum SidebarNavigationCatalog {
         return arrangement.orderedPages(available.map(\.id)).compactMap { byID[$0] }
     }
 
+    /// Keep omitted rows out of the drag order. Reordering a subset preserves the other pages' saved slots.
+    struct EditorPages {
+        var pages: [PageItem] = []
+        var hidden: [PageItem] = []
+
+        init() {}
+
+        /// `places`: what this hub offers of the fixed places; one it does not offer is not listed, so it cannot be
+        /// shown again from here while the hub cannot serve it (its omission stays saved as it is).
+        init(_ available: [PageItem], arrangement: NavigationArrangement, omitted: Set<NavigationPageID>,
+             places: SidebarPlaceAvailability = .allOffered) {
+            for page in SidebarNavigationCatalog.orderedCatalog(available, using: arrangement) {
+                if omitted.contains(page.id) { hidden.append(page) } else { pages.append(page) }
+            }
+            // These shortcuts can be omitted on another client even though they have no drag handle here.
+            for id in omitted.sorted(by: { $0.rawValue < $1.rawValue }) where places.offers(id.rawValue) {
+                let title: String
+                let symbol: String
+                switch id.rawValue {
+                case "assistant", "persona": (title, symbol) = (String(localized: "Assistant"), Theme.Icon.persona)
+                case "agents": (title, symbol) = (String(localized: "Agents"), Theme.Icon.agents)
+                case "home": (title, symbol) = (String(localized: "Overview [Sidebar]"), Theme.Icon.overview)
+                case "published", "published-pages": (title, symbol) = (String(localized: "Published Pages [Web Publishing]"), Theme.Icon.web)
+                case "recordings": (title, symbol) = (MeetingWords.place, Theme.Icon.meeting)
+                case "terminal": (title, symbol) = (String(localized: "Terminal"), Theme.Icon.terminal)
+                default: continue
+                }
+                hidden.append(PageItem(id: id, title: title, subtitle: nil, symbol: symbol, defaultVisible: true, isExtension: false))
+            }
+        }
+    }
+
+    /// Fixed rows and pins use local route names. Accept either spelling without changing the pin or its target.
+    nonisolated static func showsEntry(_ key: String, omitting omitted: Set<NavigationPageID>) -> Bool {
+        if omitted.isEmpty || key == "settings" { return true }
+        if omitted.contains(NavigationPageID(rawValue: key)) { return false }
+        switch key {
+        case "published-pages": return !omitted.contains(NavigationPageID(rawValue: "published"))
+        case "assistant": return !omitted.contains(NavigationPageID(rawValue: "persona"))
+        default: return true
+        }
+    }
+
     /// Returns visible pages in confirmed sidebar order, honoring `hiddenFallback` before the first store load completes.
     nonisolated static func visiblePages(
         _ available: [PageItem],
         using arrangement: NavigationArrangement,
+        sidebarOmitted: Set<NavigationPageID> = [],
         hiddenFallback: Set<HubNavigationPage> = [],
         isLoaded: Bool = true
     ) -> [PageItem] {
         orderedCatalog(available, using: arrangement).filter { page in
+            guard showsEntry(page.id.rawValue, omitting: sidebarOmitted) else { return false }
             if !isLoaded, let legacy = hubVisibilityPage(for: page.id), hiddenFallback.contains(legacy) {
                 return false
             }
@@ -124,7 +169,8 @@ enum SidebarNavigationCatalog {
         hasMessages: Bool,
         hasStarred: Bool,
         hasTodos: Bool,
-        todosSplit: Bool = false,
+        todosSplit: Bool,
+        hasPersonalTodos: Bool,
         hasHealth: Bool,
         extensionPages: [ExtensionUIPlace]
     ) -> [PageItem] {
@@ -137,9 +183,10 @@ enum SidebarNavigationCatalog {
         if hasStarred {
             items.append(PageItem(id: starred, title: String(localized: "Starred"), subtitle: nil, symbol: Theme.Icon.starredMessage, defaultVisible: true, isExtension: false))
         }
-        if hasTodos && todosSplit {
-            // To-dos split (#24893): Personal To-dos and Tasks in its place, as on the web
-            items.append(PageItem(id: personalTodos, title: String(localized: "Personal To-dos [Tasks Kernel]"), subtitle: nil, symbol: Theme.Icon.todo, defaultVisible: true, isExtension: false))
+        if todosSplit {
+            if hasPersonalTodos {
+                items.append(PageItem(id: personalTodos, title: String(localized: "Personal To-dos [Tasks Kernel]"), subtitle: nil, symbol: Theme.Icon.todo, defaultVisible: true, isExtension: false))
+            }
             items.append(PageItem(id: tasks, title: String(localized: "Tasks [Tasks Kernel]"), subtitle: nil, symbol: Theme.Icon.goal, defaultVisible: true, isExtension: false))
         } else if hasTodos {
             items.append(PageItem(id: todos, title: String(localized: "To-dos"), subtitle: nil, symbol: Theme.Icon.todo, defaultVisible: true, isExtension: false))
@@ -167,10 +214,43 @@ enum SidebarNavigationCatalog {
     }
 }
 
+/// Which of the sidebar's fixed places (the rows outside `SidebarNavigationCatalog.availablePages`) this hub offers,
+/// whatever the user chose to show: the sidebar's rows and Edit Pages' hidden list read this one answer. The user's own
+/// choice is `SidebarNavigationCatalog.showsEntry`; a place shows when both allow it.
+nonisolated struct SidebarPlaceAvailability: Equatable, Sendable {
+    /// Meetings (`recordings`): while its library shows (`RecordingModule.showsLibrary`: the current hub grants recording,
+    /// or there are meetings to read), and while a recording runs, so the way back to it, where it is stopped and saved,
+    /// never goes away under it, even when the hub's connection drops during a first recording.
+    let meetings: Bool
+
+    init(showsLibrary: Bool, recordingRuns: Bool) {
+        meetings = showsLibrary || recordingRuns
+    }
+
+    /// Every fixed place offered.
+    static let allOffered = SidebarPlaceAvailability(showsLibrary: true, recordingRuns: false)
+
+    /// What the hub the app follows offers now. Observed through the module registry, the recordings library and
+    /// the recorder, so a sidebar that reads it draws again when one of them changes the answer.
+    @MainActor static var current: SidebarPlaceAvailability {
+        SidebarPlaceAvailability(showsLibrary: RecordingModule.showsLibrary, recordingRuns: RecordingCapture.shared.state != .idle)
+    }
+
+    /// Whether the fixed place with this key (a sidebar route name or a navigation page key) is offered. A key this does
+    /// not decide (Starred, Terminal and the rest, which have their own capability checks) is offered.
+    func offers(_ key: String) -> Bool {
+        switch key {
+        case "recordings": meetings
+        default: true
+        }
+    }
+}
+
 /// Main-actor controller owning one `NavigationStore` per selected hub/link binding.
 /// Rebuilds the store whenever pairing, credential or link changes and publishes snapshots only from the current store.
 @MainActor @Observable final class SidebarNavigationController {
     nonisolated struct Snapshot: Equatable, Sendable {
+        var sidebarOmitted: Set<NavigationPageID> = []
         var confirmedArrangement: NavigationArrangement
         var arrangement: NavigationArrangement
         var access: NavigationViewState.Access
@@ -212,6 +292,7 @@ enum SidebarNavigationCatalog {
         }
 
         init(_ state: NavigationViewState) {
+            self.sidebarOmitted = state.sidebarOmitted
             self.confirmedArrangement = state.confirmedArrangement
             self.arrangement = state.arrangement
             self.access = state.access
@@ -235,6 +316,8 @@ enum SidebarNavigationCatalog {
     private(set) var snapshot: Snapshot = .empty
     private(set) var hasFullAccess = false
     private(set) var isBound = false
+    private(set) var updatingEntry: NavigationPageID?
+    private(set) var sidebarFailure: NavigationFailure?
 
     @ObservationIgnored private var store: NavigationStore?
     @ObservationIgnored private var binding: BindingKey?
@@ -260,6 +343,10 @@ enum SidebarNavigationCatalog {
                 let data: Data
                 if let body = request.body {
                     data = try await scoped.request(request.method.rawValue, request.path, body: body, timeout: 10)
+                } else if let edit = request.sidebar {
+                    data = try await scoped.request(request.method.rawValue, request.path, body: edit, timeout: 10)
+                } else if let tabs = request.tabs {
+                    data = try await scoped.request(request.method.rawValue, request.path, body: tabs, timeout: 10)
                 } else {
                     data = try await scoped.request(request.method.rawValue, request.path, timeout: 10)
                 }
@@ -289,7 +376,11 @@ enum SidebarNavigationCatalog {
         binding = next
         isBound = true
         self.hasFullAccess = hasFullAccess
-        store = NavigationStore(client: Self.makeClient(api: api))
+        let client = Self.makeClient(api: api)
+        store = NavigationStore(client: client)
+        tabsClient = client
+        updatingEntry = nil
+        sidebarFailure = nil
         snapshot = .empty
     }
 
@@ -310,8 +401,11 @@ enum SidebarNavigationCatalog {
         activeRefresh = nil
         binding = nil
         store = nil
+        tabsClient = nil
         isBound = false
         hasFullAccess = false
+        updatingEntry = nil
+        sidebarFailure = nil
         snapshot = .empty
     }
 
@@ -354,9 +448,36 @@ enum SidebarNavigationCatalog {
         return task
     }
 
+    func canUpdateSidebar(features: Set<String>) -> Bool {
+        isBound && hasFullAccess && features.contains("navigation_sidebar_visibility_v1")
+            && (snapshot.access == .editable || snapshot.access == .visibilityOnly)
+    }
+
+    @discardableResult
+    func updateSidebar(_ op: NavigationClient.SidebarUpdate.Operation, page: NavigationPageID,
+                       features: Set<String>) -> Task<Void, Never>? {
+        guard canUpdateSidebar(features: features), updatingEntry == nil, !snapshot.isSaving,
+              let edit = NavigationClient.SidebarUpdate(op, page: page), let store, let binding else { return nil }
+        let gen = generation
+        let previous = pendingEdits
+        updatingEntry = page
+        sidebarFailure = nil
+        return Task {
+            await previous?.value
+            guard self.generation == gen else { return }
+            let before = self.snapshot.confirmedArrangement
+            let failure = await store.updateSidebar(edit)
+            let latest = Snapshot(await store.state)
+            guard self.generation == gen else { return }
+            self.updatingEntry = nil
+            self.sidebarFailure = failure
+            self.publish(latest, previousConfirmed: before, binding: binding)
+        }
+    }
+
     @discardableResult
     func save() -> Task<Void, Never>? {
-        guard canEdit, snapshot.hasDraft, !snapshot.isSaving, let store, let currentBinding = binding else { return nil }
+        guard canEdit, updatingEntry == nil, snapshot.hasDraft, !snapshot.isSaving, let store, let currentBinding = binding else { return nil }
         let gen = generation
         let previousEdits = pendingEdits
         // Publish saving feedback immediately.
@@ -398,6 +519,8 @@ enum SidebarNavigationCatalog {
               currentBinding.group == group, currentBinding.linkID == linkID,
               let event = try? JSONDecoder().decode(NavigationEvent.self, from: data)
         else { return nil }
+        // Only a hub that keeps the pins sends them in a frame.
+        if event.invalidatesTabs { refreshTabs(hubKeepsTabs: true) }
         let gen = generation
         return Task {
             let before = self.snapshot.confirmedArrangement
@@ -405,6 +528,93 @@ enum SidebarNavigationCatalog {
             let latest = Snapshot(await store.state)
             guard self.generation == gen else { return }
             self.publish(latest, previousConfirmed: before, binding: currentBinding)
+        }
+    }
+
+    // MARK: Pinned pages (#24480's third batch, navigation's `tabs`, #24479)
+
+    /// The pages pinned to the tab bar, in order: the hub's where it keeps them (`navigation_tabs` in `hello.features`),
+    /// this device's own where it does not. The whole list, pages this app cannot show included: a device skips those
+    /// (`NavigationTabs.shown`) and writes them back where they were, so a newer version's page is never lost here.
+    private(set) var tabs = NavigationTabs.none
+    @ObservationIgnored private var tabsClient: NavigationClient?
+    /// The device's own copy is read once, when the app first binds (`loadOwnTabs`), never while this is created (P3).
+    @ObservationIgnored private var ownLoaded = false
+    /// Counts the writes: an answer, or a read, that a later write has overtaken is not adopted.
+    @ObservationIgnored private var tabsWrites = 0
+
+    /// The device's own copy (`UserDefaults`): all there is while the hub keeps no pins, and what goes up once it does.
+    nonisolated static let ownTabsKey = "shell.tabs.pins"
+    static var ownTabs: NavigationTabs {
+        NavigationTabs((UserDefaults.standard.stringArray(forKey: ownTabsKey) ?? []).map(NavigationPageID.init(rawValue:)))
+    }
+
+    private func keepOwn(_ tabs: NavigationTabs) {
+        UserDefaults.standard.set(tabs.pages.map(\.rawValue), forKey: Self.ownTabsKey)
+    }
+
+    /// The pins this device kept, before the hub has said anything: the bar shows them from the first frame.
+    func loadOwnTabs() {
+        guard !ownLoaded else { return }
+        ownLoaded = true
+        let own = Self.ownTabs
+        if tabs != own { tabs = own }
+    }
+
+    private func adoptTabs(_ kept: NavigationTabs) {
+        if tabs != kept { tabs = kept }
+        keepOwn(kept)
+    }
+
+    /// Reads the pins where the hub keeps them, and adopts them: the hub's list is the one from then on. Only when the
+    /// hub answers that it has never stored any (no `tabs` at all, not `[]`) does this device put its own up, once; then
+    /// the hub's answer is adopted as well. Two phones that both kept pins of their own can each be the one that put
+    /// them up, but neither writes over pins the hub already keeps.
+    @discardableResult
+    func refreshTabs(hubKeepsTabs: Bool) -> Task<Void, Never>? {
+        loadOwnTabs()
+        guard hubKeepsTabs, let client = tabsClient else { return nil }
+        let gen = generation
+        let writes = tabsWrites
+        return Task {
+            guard let read = try? await client.readTabs(), self.generation == gen, self.tabsWrites == writes else { return }
+            switch read {
+            case .stored(let kept):
+                self.adoptTabs(kept)
+            case .notStored:
+                let own = Self.ownTabs
+                guard !own.pages.isEmpty else { return }
+                self.tabsWrites += 1
+                let mine = self.tabsWrites
+                guard let wrote = try? await client.writeTabs(own), self.generation == gen, self.tabsWrites == mine,
+                      case .stored(let kept) = wrote
+                else { return }
+                self.adoptTabs(kept)
+            case .unavailable:
+                break
+            }
+        }
+    }
+
+    /// Pins, unpins or replaces: shown at once, kept on the device, and written to the hub where it keeps them. A write
+    /// that fails puts the pins back as they were, so the bar never shows what the hub did not take.
+    @discardableResult
+    func setTabs(_ next: NavigationTabs, hubKeepsTabs: Bool) -> Task<Void, Never>? {
+        loadOwnTabs()
+        let before = tabs
+        tabsWrites += 1
+        let mine = tabsWrites
+        adoptTabs(next)
+        guard hubKeepsTabs, let client = tabsClient else { return nil }
+        let gen = generation
+        return Task {
+            let answer = try? await client.writeTabs(next)
+            guard self.generation == gen, self.tabsWrites == mine else { return }
+            switch answer {
+            case .stored(let kept): self.adoptTabs(kept)
+            case .unavailable: break // a manager that keeps no pins: this device's own stay
+            case .notStored, nil: self.adoptTabs(before)
+            }
         }
     }
 

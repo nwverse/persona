@@ -1,32 +1,50 @@
 // The composer's permission picker (#5324, cindy's PermissionSelector, at the owner's request): a bare chip after the +,
-// the mode's symbol, its name and a chevron, framed only on hover or while its menu is open; Full access tints its words
-// red. Its menu is the header's (`modeMenuItems`: into Full access asks again, leaving it asks where it can't come back,
+// the mode's symbol, its name and a chevron, framed only on hover or while its menu is open; Full access is a calm neutral
+// badge at rest and turns red only while a switch waits to take effect or a confirmation asks for the owner (#27077).
+// Its menu is the header's (`modeMenuItems`: into Full access asks again, leaving it asks where it can't come back,
 // Full access shown disabled with its reason where the agent can't take it) without Plan mode, which is the + panel's
 // check row (`usePlanMode`); each mode's description is its row's tooltip. A Persona conversation keeps all its modes
 // (#2416) in the same words. A session that lists its own modes (#8261, Paseo's Grok, OpenCode, Codex) has those two
 // rows alone, "Launcher default" and Full access, a switch both ways.
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { bypassNote, leavePlanTo, modeConfirmation, modeMenuItems, pickerIcon } from "../../lib/header-mode";
+import { memo, useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { ComposerLayout } from "../shell/chat/composer-layout/host";
+import { activityOf } from "../../lib/format";
+import { bypassNote, leavePlanTo, modeConfirmation, modeMenuItems, permissionModeLook } from "../../lib/header-mode";
+import { stoppedClaudeModes } from "../../lib/model-switch";
 import { onPermissionPicker } from "../../lib/permissions-command";
-import { BYPASS_MODE, BYPASS_WARNING, listedModeNow, listedModeOption, listedModesOf, modeTitle, PERMISSION_MODES } from "../../lib/session-actions";
+import { BYPASS_MODE, bypassWarning, listedModeNow, sessionModeOption, listedModesOf, nativeCodexModes, modeTitle, olderCodexNode, permissionMode } from "../../lib/session-actions";
 import type { Session } from "../../lib/types";
 import { cx, Menu, useMenu } from "../../ui/atoms";
 import { askConfirm } from "../../ui/confirm";
 import type { MenuItem } from "../../ui/menu-model";
-import { Icon, type IconName } from "../../ui/icons";
-import { t } from "../../i18n";
-import { applyModes, useModeSet } from "./SessionDialogs";
+import { Icon } from "../../ui/icons";
+import { catalogSnapshot, subscribeCatalogs, t } from "../../i18n";
+
+export const PERMISSION_CHIP_BASE = "touch-hit flex h-[30px] min-w-0 max-w-full shrink items-center gap-1 rounded-full border border-transparent px-2.5 text-[13px] leading-none whitespace-nowrap transition-colors duration-150 hover:border-line-strong hover:bg-hover aria-expanded:border-line-strong aria-expanded:bg-hover focus-visible:rounded-full! @max-[300px]/composer:px-2";
+import { applyModes, preloadModeWrites, useModeSet } from "./SessionDialogs";
+import { whenIdle } from "../../ui/stream/idle";
+import { whenFirstMessages } from "../../lib/first-screen-gate";
 
 const PLAN = "plan";
-
-/** A listed session's own approval (#8261): the plain shield, not Claude Code's raised hand of "asks first". */
-const LISTED_DEFAULT_ICON: IconName = "shield";
 
 /** The words a mode's chip and row show on hover: what the mode does (Full access's warning when it is on); none while
  *  the mode is not known. */
 function modeTip(mode: string | undefined): string {
-  if (mode === BYPASS_MODE) return BYPASS_WARNING;
-  return PERMISSION_MODES.find((m) => m.id === mode)?.detail ?? "";
+  if (mode === BYPASS_MODE) return bypassWarning();
+  return permissionMode(mode)?.detail ?? "";
+}
+
+function pendingMode(s: Session) {
+  return s.bypass_pending ? BYPASS_MODE : s.pending_permission_mode || undefined;
+}
+
+export function permissionStatus(s: Session, current: string) {
+  const target = pendingMode(s);
+  if (!target) return "";
+  if (target === s.permission_mode && !s.permission_change_failed) return t("chat-sessiondialogs.permission_checking", { target: current });
+  return t(s.permission_change_failed ? "chat-sessiondialogs.permission_failed" : "chat-sessiondialogs.permission_wait", {
+    current, target: listedModesOf(s) ? sessionModeOption(target, s).title : modeTitle(target),
+  });
 }
 
 /** The picker's rows: the header's, Plan mode left to the + panel, each with its symbol and its description on hover. A
@@ -35,77 +53,126 @@ function modeTip(mode: string | undefined): string {
  *  it does not take effect at once (`bypassNote`: a restart, the next message). */
 export function pickerItems(s: Session, pick: (mode: string) => void, assistant?: boolean, all?: boolean): MenuItem[] {
   const later = bypassNote(s, assistant);
-  const listed = !assistant && listedModesOf(s);
-  return modeMenuItems(s, pick, { assistant })
+  const listed = listedModesOf(s);
+  const locked = s.capabilities?.send === false && !stoppedClaudeModes(s);
+  const target = pendingMode(s);
+  return modeMenuItems(s, pick, { assistant, locked })
     .filter((r) => all || r.key !== PLAN)
-    .map((r) => ({
-      ...r,
-      // a session's own approval (#8261) is no "Ask": the plain shield
-      icon: listed && r.key === "default" ? LISTED_DEFAULT_ICON : pickerIcon(r.key),
-      ...(r.disabled || (r.key === BYPASS_MODE && later) ? {} : { detail: undefined, tip: r.detail }),
-      danger: r.danger || (r.key === BYPASS_MODE && (r.checked || s.bypass_pending)),
-    }));
+    .map((r) => {
+      // one mapping for chip and rows: a listed session's own approval (#8261) is the shield, everything else its mode
+      // symbol. The checked row carries the same semantic tone as the chip (Auto's accent); an offered Full access row is
+      // calm until it asks (confirmDanger), and only a waiting restart paints the target row red at rest (#27077).
+      const look = permissionModeLook(r.key, { listedDefault: Boolean(listed && r.key === "default") });
+      const pendingBypass = r.key === BYPASS_MODE && Boolean(s.bypass_pending);
+      return {
+        ...r,
+        icon: look.icon,
+        accent: Boolean(r.checked && look.tone === "accent"),
+        danger: pendingBypass || Boolean(r.key === target && s.permission_change_failed),
+        ...(locked ? { detail: t("chat-sessiondialogs.permission_readonly") }
+          : target && r.checked && !s.permission_change_failed ? { detail: t("chat-sessiondialogs.permission_cancel") }
+          : target === r.key && !s.bypass_pending ? { detail: t(s.permission_change_failed ? "chat-sessiondialogs.permission_retry" : "chat-modelpanel.queued_note") }
+          : r.disabled || (r.key === BYPASS_MODE && later) ? {} : { detail: undefined, tip: r.detail }),
+      };
+    });
 }
 
 export const PermissionPicker = memo(function PermissionPicker({ session, assistant }: { session: Session; assistant?: boolean }) {
+  // As with ModelPill, a late catalog must update the chip even while session props stay unchanged.
+  useSyncExternalStore(subscribeCatalogs, catalogSnapshot, catalogSnapshot);
   const menu = useMenu();
   const { set } = useModeSet(session);
   // a session that lists its own modes (#8261) always runs in one of them: no mode reported is its own approval
-  const listed = assistant ? undefined : listedModesOf(session);
-  const mode = listed ? listedModeNow(session, listed) : session.permission_mode;
-  const danger = mode === BYPASS_MODE;
+  const listed = listedModesOf(session);
+  const native = nativeCodexModes(session);
+  const mode = listed && !native ? listedModeNow(session, listed) : session.permission_mode;
+  const bypass = mode === BYPASS_MODE;
+  const target = pendingMode(session);
+  const needsAction = Boolean(target);
   // `/permissions` opens the menu with every mode, Plan mode included (#6476); the chip's own click without it
   const [all, setAll] = useState(false);
   const button = useRef<HTMLButtonElement>(null);
   const openAt = useRef(menu.openAt);
   openAt.current = menu.openAt;
+  const unavailable = native && !listed ? t("chat-sessiondialogs.permission_unavailable") : undefined;
+  // Losing the advertised modes while the picker is open also revokes its keyboard entry.
+  useEffect(() => {
+    if (unavailable && menu.anchor) menu.close();
+  }, [unavailable, menu]);
+  useEffect(() => {
+    if (menu.anchor) preloadModeWrites();
+  }, [menu.anchor]);
+  // and once the first screen is in and the page is idle, so a first change (the Plan toggle has no menu to open)
+  // rarely waits for the code; never during the first screen (Safari has no idle callback, only a short timer)
+  useEffect(() => {
+    let cancelIdle = () => {};
+    const cancelGate = whenFirstMessages(() => { cancelIdle = whenIdle(preloadModeWrites, 5000); });
+    return () => {
+      cancelGate();
+      cancelIdle();
+    };
+  }, []);
   const key = `${session.machine_id}/${session.session_id}`;
-  useEffect(() => onPermissionPicker(key, () => {
+  useEffect(() => unavailable ? undefined : onPermissionPicker(key, () => {
     setAll(true);
     openAt.current(button.current);
-  }), [key]);
+  }), [key, unavailable]);
   // A mode not known yet (Claude Code's before its first prompt, which can still be changed) is named by no value: just
   // "Permission mode", as on iOS (#5756, #5596), never a mode the agent may not have.
-  const own = listed ? listedModeOption(mode ?? "default") : undefined;
-  const label = own ? own.title : mode ? modeTitle(mode) : t("chat-sessiondialogs.permission_mode");
+  const own = listed && mode ? sessionModeOption(mode, session) : undefined;
+  const label = own ? own.title : mode ? modeTitle(mode) : t(native ? "chat-sessiondialogs.permission_unknown" : "chat-sessiondialogs.permission_mode");
   // a restart into Full access waits for the turn to end: the chip says so on hover, the mode shown is the one it runs in
+  const status = permissionStatus(session, label);
+  // such a node reports no pending mode: during a turn the menu says when a pick counts
+  const inTurn = ["working", "needs_you"].includes(activityOf(session));
+  const nextTurn = olderCodexNode(session) && inTurn ? t("chat-sessiondialogs.permission_next_turn") : undefined;
   const tip = session.bypass_pending ? bypassNote(session, assistant) : own && mode !== BYPASS_MODE ? own.detail : modeTip(mode);
-  // the assistant's box says only what is not as usual: at the default mode the chip is its symbol, the words its name
-  // and tooltip; any other mode (or one waiting to apply) shows its words, as before
-  const quiet = Boolean(assistant) && !session.bypass_pending && (mode ?? "default") === "default";
+  const variant = useContext(ComposerLayout)?.variants["core/composer.permission-mode"];
+  const quiet = !needsAction && !bypass && variant === "compact";
+  // the chip and the checked menu row read the same mapping: a listed session's own approval is the shield, Full access
+  // the warning triangle (never the shield); only the pending wait turns the chip red.
+  const look = permissionModeLook(mode, { listedDefault: Boolean(own && mode === "default"), pending: needsAction });
+  const chipIcon = look.icon;
   return (
     <>
       <button
         type="button"
         data-testid="permission-picker"
+        data-ui-placement="core/composer.permission-mode"
         data-mode={mode || undefined}
         aria-haspopup="menu"
         aria-expanded={Boolean(menu.anchor)}
         aria-label={mode ? t("chat-sessiondialogs.header_mode", { mode: label }) : label}
-        title={tip || undefined}
+        disabled={Boolean(unavailable)}
+        aria-description={unavailable}
+        title={unavailable || (session.bypass_pending ? tip : status || tip || undefined)}
         // the caret stays in the message box (Tab still reaches the chip)
         onMouseDown={(e) => e.preventDefault()}
         ref={button}
-        data-pending={session.bypass_pending ? BYPASS_MODE : undefined}
+        data-pending={target}
         onClick={(e) => {
           setAll(false);
           menu.open(e);
         }}
         className={cx(
-          // as the model pill: no frame at rest, the capsule on hover and while the menu is open
-          "touch-hit flex h-[30px] min-w-0 max-w-full shrink items-center gap-1 rounded-full border border-transparent px-2.5 text-[13px] leading-none whitespace-nowrap transition-colors duration-150",
-          "hover:border-line-strong hover:bg-hover aria-expanded:border-line-strong aria-expanded:bg-hover focus-visible:rounded-full!",
-          // a very narrow box keeps the symbol (the words stay its accessible name and tooltip), as cindy's icon-only chip
-          "@max-[300px]/composer:px-2",
+          PERMISSION_CHIP_BASE,
+          "@max-md/composer:px-1.5 @max-md/composer:shrink-0 @max-md/composer:text-xs @max-md/composer:max-w-28",
           quiet && "px-2",
-          danger ? "text-red" : mode === "auto" ? "text-mode-acts" : "text-ink",
+          look.tone === "danger"
+            ? "text-red"
+            : bypass
+              ? "border-line/60 bg-field text-ink-2 hover:text-ink"
+              : look.tone === "accent"
+                ? "text-mode-acts"
+                : "text-ink",
         )}
       >
-        <Icon name={own && mode === "default" ? LISTED_DEFAULT_ICON : pickerIcon(mode)} size={14} stroke={2} className="shrink-0" />
-        {!quiet && <span className="min-w-0 truncate @max-[300px]/composer:hidden">{label}</span>}
-        {!quiet && <Icon name="chevron" size={14} stroke={2} className="shrink-0 @max-[300px]/composer:hidden" />}
+        {needsAction && !(bypass && session.permission_change_failed) && <Icon name={session.permission_change_failed ? "warning" : "clock"} className="size-3 shrink-0 @max-md/composer:hidden" />}
+        <Icon name={chipIcon} size={14} stroke={2} className="shrink-0" />
+        {!quiet && <span className={cx("min-w-0 truncate", !bypass && !needsAction && "@max-[300px]/composer:hidden")}>{label}</span>}
+        {!quiet && !unavailable && <Icon name="chevron" size={14} stroke={2} className="shrink-0 @max-[300px]/composer:hidden" />}
       </button>
-      {menu.anchor && <Menu anchor={menu.anchor} onClose={menu.close} side="top" width={300} items={pickerItems(session, (m) => void set({ permission_mode: m }), assistant, all)} />}
+      {menu.anchor && <Menu anchor={menu.anchor} onClose={menu.close} side="top" width={300} header={status || nextTurn} headerAsWritten items={pickerItems(session, (m) => void set({ permission_mode: m }), assistant, all)} />}
     </>
   );
 });
@@ -128,7 +195,9 @@ export function usePlanMode(session: Session | undefined, assistant?: boolean): 
     mounted.current = true;
     return () => { mounted.current = false; };
   }, []);
-  const key = session ? `${session.machine_id}/${session.session_id}` : "";
+  const allowed = session?.capabilities?.permission_modes;
+  const key = session && !nativeCodexModes(session) && (!allowed?.length || allowed.includes(PLAN)) &&
+    (session.capabilities?.send !== false || stoppedClaudeModes(session)) ? `${session.machine_id}/${session.session_id}` : "";
   const mode = session?.permission_mode;
   useEffect(() => {
     if (key && mode && mode !== PLAN) beforePlan.set(key, mode);
@@ -138,7 +207,7 @@ export function usePlanMode(session: Session | undefined, assistant?: boolean): 
     if (!s) return;
     const to = s.permission_mode === PLAN ? leavePlanTo(s, beforePlan.get(`${s.machine_id}/${s.session_id}`), assistant) : PLAN;
     // into Plan mode from a Full access the agent can't come back to asks first, as the picker's row does
-    const apply = () => void applyModes(() => latest.current ?? s, { permission_mode: to });
+    const apply = () => void applyModes(() => latest.current ?? s, { permission_mode: to }, { permission_mode: s.permission_mode });
     if (modeConfirmation(s, to, assistant) !== "leave") return apply();
     const verb = t("chat-sessiondialogs.leave_bypass_confirm", { mode: modeTitle(to) });
     void askConfirm({ title: verb, message: t("chat-sessiondialogs.leave_bypass_detail"), confirmLabel: verb }).then((ok) => {

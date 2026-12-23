@@ -10,12 +10,14 @@ import { useCloseOnBack } from "../../lib/back-close";
 import { ownerContext } from "../../lib/extension-owner";
 import { fromGCJ02, toGCJ02 } from "../../lib/gcj02";
 import { EARTH_RADIUS, knownBaseMap, loadBaseMap, placeTiles, type BaseMap } from "../../lib/map-tiles";
+import { useSignedURLs } from "../../lib/url-sign";
 import {
   readMap, type UIAction, type UIItem, type UIMap, type UIMapCoordinate, type UIMapLink,
   type UIMapMarker, type UIMapRoute, type UIMapTravelMode,
 } from "../../lib/extension-ui";
 import { colorOf, hue } from "../../lib/extension-ui-v6";
-import { linkHref, openLink, opensInApp } from "../../lib/links";
+import { openLink, opensInApp } from "../../lib/links";
+import { linkHref } from "../../lib/link-more";
 import { useLinkManager } from "../../lib/manager-choice";
 import { cx, IconButton, Spinner } from "../../ui/atoms";
 import { Icon, type IconName } from "../../ui/icons";
@@ -24,6 +26,7 @@ import { useEscapeClose, useModalFocus } from "../../ui/overlay";
 import { ROW_ICON } from "./ViewBody";
 import { glyphOf } from "./ViewBody6";
 import "./ViewBody12.css";
+import { useSidewaysRow } from "../../ui/use-sideways-row";
 
 const RAD = Math.PI / 180;
 const METERS_PER_DEG_LAT = EARTH_RADIUS * RAD;
@@ -174,41 +177,7 @@ function ModeGlyph({
   if (mode !== "walking" && mode !== "transit" && mode !== "cycling") {
     return <Icon name="map" size={size} className={className} style={style} />;
   }
-  return (
-    <svg
-      width={size}
-      height={size}
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={1.9}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
-      className={className}
-      style={style}
-    >
-      {mode === "walking" && (
-        <g>
-          <circle cx="12" cy="4" r="1.5" />
-          <path d="M13 8.5 9.5 12l2.5 2-1 6M13 8.5l3 3.5-2.5 2 2.5 6" />
-        </g>
-      )}
-      {mode === "transit" && (
-        <g>
-          <rect x="5" y="3" width="14" height="14" rx="3" />
-          <path d="M5 11h14M9 17l-2 4m10-4 2 4M8.5 14h.01M15.5 14h.01" />
-        </g>
-      )}
-      {mode === "cycling" && (
-        <g>
-          <circle cx="5.5" cy="17.5" r="3.5" />
-          <circle cx="18.5" cy="17.5" r="3.5" />
-          <path d="M15 6a1 1 0 1 0 0-2 1 1 0 0 0 0 2zM12 17.5V14l-3-3 4-3 2 3h2" />
-        </g>
-      )}
-    </svg>
-  );
+  return <Icon name={mode === "walking" ? "footprints" : mode === "transit" ? "bus" : "bike"} size={size} className={className} style={style} />;
 }
 
 function modeLabel(mode?: UIMapTravelMode): string {
@@ -521,6 +490,7 @@ export function MapCanvas({
   // Sync route/marker selections when store key or items change.
   const activeRouteId = selectedRouteId && routes.some((r) => r.id === selectedRouteId) ? selectedRouteId : initialRoute;
   const activeRoute = routes.find((r) => r.id === activeRouteId);
+  const routeRow = useSidewaysRow({ chosen: activeRouteId });
   const activeMarkerId = selectedMarkerId && markers.some((m) => m.id === selectedMarkerId) ? selectedMarkerId : undefined;
   const activeMarker = activeMarkerId ? markers.find((m) => m.id === activeMarkerId) : undefined;
   const [fitSelectedRoute, setFitSelectedRoute] = useState(() =>
@@ -824,6 +794,13 @@ export function MapCanvas({
     };
   }, [still, full, panBy, zoomAtPoint, resetCamera]);
 
+  // The base map's tiles for this view (#20774); without any, vector graticule lines for orientation.
+  const tiles = frame && parsed && base
+    ? placeTiles({ refLon: frame.refLon, mercRef: frame.mercRef, k: frame.k, cx: camera.cx, cy: camera.cy, scale: camera.scale,
+      width: stageSize.w, height: stageSize.h }, base)
+    : [];
+  const signedTileURLs = useSignedURLs(tiles.map((tile) => tile.url));
+
   if (!frame || !parsed) {
     return (
       <div className="px-4 py-3">
@@ -850,11 +827,6 @@ export function MapCanvas({
     };
   };
 
-  // The base map's tiles for this view (#20774); without any, vector graticule lines for orientation.
-  const tiles = base
-    ? placeTiles({ refLon: frame.refLon, mercRef: frame.mercRef, k: frame.k, cx: camera.cx, cy: camera.cy, scale: camera.scale,
-      width: stageSize.w, height: stageSize.h }, base)
-    : [];
   const worldW = stageSize.w / camera.scale;
   const worldH = stageSize.h / camera.scale;
   const xMin = camera.cx - worldW / 2;
@@ -891,9 +863,11 @@ export function MapCanvas({
           viewBox={`0 0 ${stageSize.w} ${stageSize.h}`}
           preserveAspectRatio="none"
         >
-          {tiles.map((tile) => (
-            <image key={tile.key} href={tile.url} x={tile.x} y={tile.y} width={tile.width} height={tile.height} preserveAspectRatio="none" />
-          ))}
+          {tiles.map((tile, i) =>
+            signedTileURLs[i] ? (
+              <image key={tile.key} href={signedTileURLs[i]} x={tile.x} y={tile.y} width={tile.width} height={tile.height} preserveAspectRatio="none" />
+            ) : null,
+          )}
         </svg>
       )}
       <svg
@@ -1044,6 +1018,7 @@ export function MapCanvas({
   // which route the map draws, picked in a radio group (#24539: not a tab bar)
   const routeSelector = routes.length > 1 ? (
     <div
+      ref={routeRow}
       role="radiogroup"
       aria-label={t("extensions-viewbody.map_routes")}
       className="flex items-center gap-2 overflow-x-auto pb-0.5"

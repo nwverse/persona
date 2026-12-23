@@ -12,12 +12,12 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"sort"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/mcpdiscovery/mcpdiscoverytest"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/supervisionrole"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -159,15 +159,6 @@ func (f *prStatusProvider) RepositoryPRStatus(_ context.Context, provider, canon
 		return repository.ReviewStatus{}, &repository.ProviderError{Code: "not_found", Provider: "Acme Code"}
 	}
 	return repository.ReviewStatus{State: f.prState}, nil
-}
-
-type firstToolsTimingHub struct {
-	Hub
-	beforeCall func(context.Context, DeviceCall) (json.RawMessage, error)
-}
-
-func (h *firstToolsTimingHub) DeviceCall(ctx context.Context, p DeviceCall) (json.RawMessage, error) {
-	return h.beforeCall(ctx, p)
 }
 
 const promptSizeBaseline = "testdata/prompt_sizes.json"
@@ -320,50 +311,6 @@ func promptSizePieces(t *testing.T) map[string]int {
 	return sizes
 }
 
-// promptSizeChange is one baseline entry that grew, with its old and new size in bytes.
-type promptSizeChange struct {
-	key      string
-	from, to int
-}
-
-// promptSizeVerdict is whether the baseline may be rewritten for the measured sizes, with the entries that grew
-// and the two totals the decision was made on.
-type promptSizeVerdict struct {
-	accept                      bool
-	raised                      []promptSizeChange
-	baselineTotal, currentTotal int
-}
-
-// decidePromptSizeUpdate reports whether the baseline may be rewritten for the measured sizes: yes when the total
-// does not grow, so text can move between entries (one rises while others fall by more, as when a rule leaves the
-// supervision events for the shared instructions), no when the total grows. The totals are the sums over the whole
-// maps less the fixed prefixes (sums of the other entries), so a new entry counts against the baseline and a removed
-// one stops counting. A fixed prefix that grows is refused whatever the total: it only goes down.
-func decidePromptSizeUpdate(baseline, current map[string]int) promptSizeVerdict {
-	verdict := promptSizeVerdict{accept: true}
-	for key, size := range baseline {
-		if !strings.HasPrefix(key, fixedPrefixKey) {
-			verdict.baselineTotal += size
-		}
-	}
-	for key, size := range current {
-		if !strings.HasPrefix(key, fixedPrefixKey) {
-			verdict.currentTotal += size
-		}
-	}
-	for key, from := range baseline {
-		if to, ok := current[key]; ok && to > from {
-			verdict.raised = append(verdict.raised, promptSizeChange{key: key, from: from, to: to})
-			if strings.HasPrefix(key, fixedPrefixKey) {
-				verdict.accept = false
-			}
-		}
-	}
-	sort.Slice(verdict.raised, func(i, j int) bool { return verdict.raised[i].key < verdict.raised[j].key })
-	verdict.accept = verdict.accept && verdict.currentTotal <= verdict.baselineTotal
-	return verdict
-}
-
 func golden(t *testing.T, name, got string) {
 	t.Helper()
 	path := filepath.Join("testdata", "prompts", name+".golden")
@@ -493,28 +440,12 @@ func (r *changeWhileReading) Read(p []byte) (int, error) {
 
 func visibilityDiscovery(t *testing.T, s *Service, ctx context.Context, input string) assistantwire.MCPToolsReply {
 	t.Helper()
-	out := requestVisibilityDiscovery(t, s, ctx, input)
-	if out.Error != "" {
-		t.Fatalf("discovery: %s", out.Error)
-	}
-	return out
+	return mcpdiscoverytest.Success(t, requestVisibilityDiscovery(t, s, ctx, input))
 }
 
 func requestVisibilityDiscovery(t *testing.T, s *Service, ctx context.Context, input string) assistantwire.MCPToolsReply {
 	t.Helper()
-	res, handled, err := s.NodeRequest(ctx, "mac", assistantwire.NodeMCPTools, json.RawMessage(input))
-	if err != nil || !handled {
-		t.Fatalf("discovery handled=%t: %v", handled, err)
-	}
-	raw, err := json.Marshal(res)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var out assistantwire.MCPToolsReply
-	if err := json.Unmarshal(raw, &out); err != nil {
-		t.Fatalf("discovery: %s (%v)", raw, err)
-	}
-	return out
+	return mcpdiscoverytest.Request(t, ctx, s.NodeRequest, "mac", input)
 }
 
 // runTool runs one of the assistant's tools for conversation self on machine mac: its text, or the error it said.
@@ -569,4 +500,14 @@ func agentStartTimeoutOf(t *testing.T, d time.Duration) {
 	oldTimeout, oldRetry := agentStartTimeout, agentStartAdoptRetry
 	agentStartTimeout, agentStartAdoptRetry = d, 5*time.Millisecond
 	t.Cleanup(func() { agentStartTimeout, agentStartAdoptRetry = oldTimeout, oldRetry })
+}
+
+func discoveryTools(t *testing.T, out map[string]any) ([]proto.Tool, string) {
+	t.Helper()
+	return mcpdiscoverytest.Tools(t, out)
+}
+
+func requireWatchEvent(t *testing.T, events chan string, want string) {
+	t.Helper()
+	mcpdiscoverytest.WatchEvent(t, events, want)
 }

@@ -1,5 +1,13 @@
 package persona.feature.chat
 
+import android.graphics.Bitmap
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
@@ -41,6 +49,10 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.annotation.Config
 import persona.core.contracts.generated.TodoDecisionOption
+import persona.core.contracts.generated.TodoExecutionPermission
+import persona.core.contracts.DecisionVisualEvidence
+import persona.core.contracts.DecisionVisualMetric
+import persona.core.contracts.DecisionVisualScreenshot
 import persona.core.contracts.FeedItem
 import persona.core.contracts.FeedResponse
 import persona.core.contracts.ServerEvent
@@ -57,6 +69,7 @@ import persona.core.contracts.api.TasksApi
 import persona.core.designsystem.PersonaTheme
 import persona.core.designsystem.Tokens
 import persona.core.domain.tasks.TasksStore
+import java.io.ByteArrayOutputStream
 import java.time.Instant
 
 @RunWith(AndroidJUnit4::class)
@@ -81,8 +94,10 @@ class TaskDecisionAnswersTest {
     private class FakeTasksApi(
         private val rows: List<Todo>,
         private val onAnswer: suspend (String, String, AskAnswer) -> Unit = { _, _, _ -> },
+        private val onTodoImage: suspend (String, String, String?) -> ByteArray = { _, _, _ -> ByteArray(0) },
     ) : TasksApi {
         val answers = mutableListOf<Pair<String, AskAnswer>>()
+        val imageRequests = java.util.concurrent.CopyOnWriteArrayList<Triple<String, String, String?>>()
 
         override suspend fun taskAgent(key: SessionKey): Session? = null
         override suspend fun todos(): List<Todo> = rows
@@ -100,6 +115,10 @@ class TaskDecisionAnswersTest {
         override suspend fun today(conversation: String): FeedItem = error("unused")
         override suspend fun mainConversation() = "main"
         override suspend fun inboxReply(itemId: String, text: String, card: String?) = Unit
+        override suspend fun todoImageBytes(todoId: String, imageId: String, manager: String?): ByteArray {
+            imageRequests += Triple(todoId, imageId, manager)
+            return onTodoImage(todoId, imageId, manager)
+        }
     }
 
     private fun todoWithAsk(
@@ -132,7 +151,7 @@ class TaskDecisionAnswersTest {
         return todo to ask
     }
 
-    private fun hostFor(api: TasksApi): AssistantTaskHost {
+    private fun hostFor(api: TasksApi, onAskDirection: ((String, String) -> Unit)? = null): AssistantTaskHost {
         val tasks = TasksStore(api, connection, scope).also { it.reloadTodos() }
         return AssistantTaskHost(
             tasks = tasks,
@@ -142,7 +161,40 @@ class TaskDecisionAnswersTest {
             onOpen = {},
             onError = {},
             say = {},
+            onAskDecisionInChat = onAskDirection,
         )
+    }
+
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Config(qualifiers = "en-w320dp-h640dp-xhdpi")
+    @Test fun allFindingIdsWrapBeforeExpansionEvenWithExecutionPermission() {
+        val ids = List(30) { "finding-" + it.toString().padStart(40, '0') }
+        val notice = "Scope: " + ids.joinToString()
+        val (todo, ask) = todoWithAsk(options = listOf(
+            TodoDecisionOption(
+                label = "Long option ".repeat(15), leadsTo = "$notice\nStop",
+                dropsFindings = ids, findingDropNotice = notice,
+                executionPermission = TodoExecutionPermission(mode = "auto", source = "agent"),
+            ),
+            TodoDecisionOption(label = "Keep"),
+        ))
+        val host = hostFor(FakeTasksApi(listOf(todo)))
+        rule.setContent {
+            CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, 2f)) {
+                PersonaTheme(reduceMotion = true) {
+                    Column(Modifier.verticalScroll(rememberScrollState())) {
+                        TaskDecisionAnswers(todo, ask.copy(question = "Choose\n\n$notice"), host)
+                    }
+                }
+            }
+        }
+        rule.onNodeWithTag("decision-question").assertTextEquals("Choose")
+        val scope = rule.onNodeWithTag("decision-drops-0", useUnmergedTree = true)
+        scope.assertTextEquals(ids.joinToString("\n"))
+        val layouts = mutableListOf<TextLayoutResult>()
+        assertTrue(scope.fetchSemanticsNode().config[SemanticsActions.GetTextLayoutResult].action!!(layouts))
+        assertFalse(layouts.single().hasVisualOverflow)
+        assertTrue(layouts.single().lineCount > ids.size)
     }
 
     @Test fun clickingFirstOptionRowSubmitsFirstOptionAndDisablesRowsAfterward() {
@@ -349,8 +401,8 @@ class TaskDecisionAnswersTest {
 
         fun questionOverflows(): Boolean {
             val layouts = mutableListOf<TextLayoutResult>()
-            rule.onNodeWithTag("decision-question").fetchSemanticsNode()
-                .config[SemanticsActions.GetTextLayoutResult].action!!(layouts)
+            assertTrue(rule.onNodeWithTag("decision-question").fetchSemanticsNode()
+                .config[SemanticsActions.GetTextLayoutResult].action!!(layouts))
             return layouts.single().hasVisualOverflow
         }
 
@@ -372,6 +424,58 @@ class TaskDecisionAnswersTest {
         assertTrue("expected onExpandedChange(false)", expandedEvents.lastOrNull() == false)
     }
 
+    @Test fun askInDirectionOpensTargetWithDecisionQuoteAndDoesNotAnswer() {
+        val (todo, baseAsk) = todoWithAsk()
+        val ask = baseAsk.copy(
+            card = persona.core.contracts.generated.PendingCard(
+                actions = listOf(
+                    persona.core.contracts.generated.PendingCardAction(
+                        key = persona.core.contracts.generated.PendingCardActionKey.AskInDirection,
+                        target = "dir-leader",
+                    ),
+                ),
+            ),
+        )
+        val picked = mutableListOf<Pair<String, String>>()
+        val api = FakeTasksApi(listOf(todo))
+        val host = hostFor(api) { target, quote -> picked += target to quote }
+
+        rule.setContent {
+            PersonaTheme {
+                TaskDecisionAnswers(todo = todo, ask = ask, host = host)
+            }
+        }
+
+        rule.onNodeWithContentDescription("More answers").performClick()
+        rule.waitForIdle()
+        rule.onNodeWithText("Ask in direction chat").assertIsDisplayed().performClick()
+        rule.waitForIdle()
+
+        assertEquals(1, picked.size)
+        assertEquals("dir-leader", picked.first().first)
+        assertTrue(picked.first().second.contains("任务「Release verification」"))
+        assertTrue(picked.first().second.contains("How should we finish this task?"))
+        assertTrue(picked.first().second.contains("Accept and close task directly"))
+        // Opening a discussion never answers the decision.
+        assertTrue(api.answers.isEmpty())
+    }
+
+    @Test fun askInDirectionHiddenWithoutHubTargetOrHostCallback() {
+        val (todo, ask) = todoWithAsk()
+        val api = FakeTasksApi(listOf(todo))
+        val host = hostFor(api)
+
+        rule.setContent {
+            PersonaTheme {
+                TaskDecisionAnswers(todo = todo, ask = ask, host = host)
+            }
+        }
+
+        rule.onNodeWithContentDescription("More answers").performClick()
+        rule.waitForIdle()
+        rule.onNodeWithText("Ask in direction chat").assertDoesNotExist()
+    }
+
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
     @Test fun shortDecisionTextDoesNotShowExpandToggle() {
         val (todo, ask) = todoWithAsk()
@@ -386,5 +490,114 @@ class TaskDecisionAnswersTest {
         rule.waitForIdle()
 
         rule.onNodeWithTag("decision-expand-toggle").assertDoesNotExist()
+    }
+
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Test fun taskDecisionAnswersRendersVisualEvidenceAndLoadsHubScreenshot() {
+        val png = tinyPngBytes()
+        val (baseTodo, baseAsk) = todoWithAsk()
+        val ask = baseAsk.copy(
+            visualEvidence = DecisionVisualEvidence(
+                screenshots = listOf(
+                    DecisionVisualScreenshot(
+                        label = "Updated dialog",
+                        imageUrl = "/api/v1/todos/${baseTodo.id}/images/decision-2026-12-22T09:00:00Z-0",
+                    ),
+                ),
+                metrics = listOf(
+                    DecisionVisualMetric(
+                        metric = "Render time",
+                        before = "240ms",
+                        after = "110ms",
+                        delta = "-54%",
+                        status = "improved",
+                    ),
+                ),
+            ),
+        )
+        val todo = baseTodo.copy(ask = ask)
+        val api = FakeTasksApi(listOf(todo), onTodoImage = { _, _, _ -> png })
+        val host = hostFor(api)
+
+        rule.setContent {
+            PersonaTheme(reduceMotion = true) {
+                TaskDecisionAnswers(todo = todo, ask = ask, host = host)
+            }
+        }
+        rule.waitUntil(timeoutMillis = 5_000) {
+            rule.onAllNodesWithTag("decision-visual-evidence-${todo.id}-thumb-0").fetchSemanticsNodes().isNotEmpty()
+        }
+
+        rule.onNodeWithTag("decision-visual-evidence-${todo.id}").assertIsDisplayed()
+        rule.onNodeWithTag("decision-visual-evidence-${todo.id}-thumb-0").assertIsDisplayed()
+        rule.onNodeWithText("Updated dialog").assertIsDisplayed()
+        rule.onNodeWithText("Render time").assertIsDisplayed()
+        assertEquals(
+            listOf(Triple(todo.id, "decision-2026-12-22T09:00:00Z-0", null)),
+            api.imageRequests,
+        )
+    }
+
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    @Test fun taskOwnerDecisionRendersVisualEvidenceForOptionlessAcceptCard() {
+        val png = tinyPngBytes()
+        val ask = TodoAsk(
+            outcome = "done",
+            verdict = "Ready for review",
+            askedAt = askedAt,
+            visualEvidence = DecisionVisualEvidence(
+                screenshots = listOf(
+                    DecisionVisualScreenshot(
+                        label = "Final build",
+                        imageUrl = "/api/v1/todos/todo-owner-1/images/decision-2026-12-22T09:30:00Z-0",
+                    ),
+                ),
+            ),
+        )
+        val todo = Todo(
+            id = "todo-owner-1",
+            title = "Release verification",
+            origin = "main",
+            createdAt = askedAt,
+            updatedAt = askedAt,
+            ask = ask,
+        )
+        val api = FakeTasksApi(listOf(todo), onTodoImage = { _, _, _ -> png })
+        val host = hostFor(api)
+
+        rule.setContent {
+            PersonaTheme(reduceMotion = true) {
+                TaskOwnerDecision(todo = todo, host = host)
+            }
+        }
+        rule.waitUntil(timeoutMillis = 5_000) {
+            rule.onAllNodesWithTag("owner-decision-visual-evidence-${todo.id}-thumb-0").fetchSemanticsNodes().isNotEmpty()
+        }
+
+        rule.onNodeWithTag("owner-decision-visual-evidence-${todo.id}").assertIsDisplayed()
+        rule.onNodeWithTag("owner-decision-visual-evidence-${todo.id}-thumb-0").assertIsDisplayed()
+        rule.onNodeWithText("Final build").assertIsDisplayed()
+    }
+
+    @Test fun briefAskedAtMatchesRejectsBlankAndHandlesFractionalSeconds() {
+        assertEquals(false, briefAskedAtMatches("", "2026-12-22T09:00:00Z"))
+        assertEquals(false, briefAskedAtMatches("2026-12-22T09:00:00Z", null))
+        assertEquals(false, briefAskedAtMatches("2026-12-22T09:00:00Z", "2026-12-22T10:00:00Z"))
+        assertEquals(true, briefAskedAtMatches("2026-12-22T09:00:00Z", "2026-12-22T09:00:00.000Z"))
+    }
+
+    @Test fun normalizeBriefManagerMapsNullAndDefaultManagerTogether() {
+        assertEquals("assistant", normalizeBriefManager(null, "assistant"))
+        assertEquals("assistant", normalizeBriefManager("", "assistant"))
+        assertEquals("assistant", normalizeBriefManager("assistant", "assistant"))
+        assertEquals("team-a", normalizeBriefManager("team-a", "assistant"))
+        assertEquals("custom-default", normalizeBriefManager(null, "custom-default"))
+    }
+
+    private fun tinyPngBytes(): ByteArray {
+        val bmp = Bitmap.createBitmap(4, 4, Bitmap.Config.ARGB_8888)
+        val out = ByteArrayOutputStream()
+        bmp.compress(Bitmap.CompressFormat.PNG, 100, out)
+        return out.toByteArray()
     }
 }

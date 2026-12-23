@@ -640,6 +640,7 @@ func TestInboxSuggestTodoStartingItemWithHandoff(t *testing.T) {
 		it.Agent.SessionID = ""
 		h.Service.inbox.noteHandoff(it, SessionRef{MachineID: "server", SessionID: "m1"}, "op-reply-handoff", time.Now())
 		h.Service.inbox.mu.Unlock()
+		h.Service.tonecards().Spoke("m1", proto.ToneCardRef{ID: "tc_00000000000000f5", Version: 1}) // the card m1's prompt carries
 		waiting, release := installWaitHook(t, h)
 
 		done := make(chan toolResult, 1)
@@ -661,7 +662,8 @@ func TestInboxSuggestTodoStartingItemWithHandoff(t *testing.T) {
 		}
 		h.Service.inbox.mu.Lock()
 		defer h.Service.inbox.mu.Unlock()
-		if it.Suggestion == nil || it.Suggestion.Kind != SuggestReply || it.Suggestion.Conversation == nil || it.Suggestion.Conversation.SessionID != "m1" {
+		if it.Suggestion == nil || it.Suggestion.Kind != SuggestReply || it.Suggestion.Conversation == nil || it.Suggestion.Conversation.SessionID != "m1" ||
+			it.Suggestion.ToneCard != (proto.ToneCardRef{ID: "tc_00000000000000f5", Version: 1}) { // written with m1's card (#28985)
 			t.Fatalf("unexpected handoff reply suggestion: %+v", it.Suggestion)
 		}
 	})
@@ -765,14 +767,6 @@ func TestInboxSweepLeavesAHandoffAlone(t *testing.T) {
 	defer h.Service.inbox.mu.Unlock()
 	if it.Agent != nil || it.Handling != nil || it.Suggestion == nil || len(it.Chain) != chain || it.status() != StatusAction {
 		t.Fatalf("the sweep moved it: %+v %+v %v", it.Agent, it.Handling, chainKinds(it))
-	}
-}
-
-// A note for an item without a title still reads as the inbox's notice: the item's id stands in.
-func TestInboxHandoffNoteWithoutATitle(t *testing.T) {
-	note := renderHandoffNote(inboxNote{Name: prompts.NoteRejected, Text: "好的"}, "示例用户", "lark:f1:100", "")
-	if in := prompts.ParseInjected(note); in == nil || in.State != "inbox" || in.Title != "lark:f1:100" {
-		t.Fatalf("ParseInjected = %+v\n%s", in, note)
 	}
 }
 

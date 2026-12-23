@@ -81,6 +81,50 @@ func TestMentionItemValidate(t *testing.T) {
 	}
 }
 
+func TestDeclarativeMentionMetadataValidate(t *testing.T) {
+	it := Item{
+		ID:             "chatmention",
+		Name:           "Chat Mention /agent",
+		Kind:           KindMention,
+		OwnerReply:     true,
+		DefaultPurpose: "lark.agent",
+		SendTools:      []string{"chatmention_send"},
+		Capabilities:   Capabilities{Format: FormatMarkdown, ReplyOnly: true, Threads: true},
+	}
+	if err := it.Validate(); err != nil {
+		t.Fatalf("valid declarative mention channel rejected: %v", err)
+	}
+	badPurpose := it
+	badPurpose.DefaultPurpose = "unknown.purpose"
+	if err := badPurpose.Validate(); err == nil {
+		t.Fatal("unknown default_purpose accepted")
+	}
+	badTool := it
+	badTool.SendTools = []string{"  "}
+	if err := badTool.Validate(); err == nil {
+		t.Fatal("blank send_tools entry accepted")
+	}
+	tooMany := it
+	tooMany.SendTools = []string{"a", "b", "c", "d", "e", "f", "g", "h", "i"}
+	if err := tooMany.Validate(); err == nil {
+		t.Fatal("more than 8 send_tools accepted")
+	}
+	v := View{ID: "chatmention", OwnerReply: true, DefaultPurpose: "lark.agent"}
+	if !v.IsOwnerReply() || v.EffectiveDefaultPurpose() != "lark.agent" {
+		t.Fatalf("declarative view helpers failed: ownerReply=%v purpose=%q", v.IsOwnerReply(), v.EffectiveDefaultPurpose())
+	}
+	legacy := View{ID: "larkx"}
+	if !legacy.IsOwnerReply() || legacy.EffectiveDefaultPurpose() != "lark.agent" {
+		t.Fatalf("legacy larkx compatibility broken: ownerReply=%v purpose=%q", legacy.IsOwnerReply(), legacy.EffectiveDefaultPurpose())
+	}
+	if got := (&ModelOverride{Launcher: " claude ", Model: " opus ", Effort: " high "}).Normalized(); got == nil || got.Launcher != "claude" || got.Model != "opus" || got.Effort != "high" {
+		t.Fatalf("ModelOverride.Normalized() = %#v", got)
+	}
+	if got := (&ModelOverride{Model: "   "}).Normalized(); got != nil {
+		t.Fatalf("empty ModelOverride.Normalized() = %#v, want nil", got)
+	}
+}
+
 // /agent may have no words of its own: the owner asks from the conversation, topic and gathered context instead (#11130).
 func TestMentionMessageWithOnlyOriginIsARequest(t *testing.T) {
 	var m Message
@@ -116,6 +160,7 @@ func TestThreadModeAndIdleHoursValidation(t *testing.T) {
 		{ThreadModeChannelDefault, true},
 		{ThreadModePerGroupAndTopic, true},
 		{ThreadModePerTopic, true},
+		{ThreadModePerChatAndTopic, true},
 		{"", false},
 		{"per_group", false},
 	} {
@@ -178,6 +223,44 @@ func TestPluginFeatures(t *testing.T) {
 }
 
 var t0 = time.Date(2026, 11, 4, 9, 0, 0, 0, time.UTC)
+
+func TestWorking(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		session proto.Session
+		want    bool
+	}{
+		{name: "working", session: proto.Session{Status: proto.StatusWorking}, want: true},
+		{name: "starting", session: proto.Session{Starting: true}, want: true},
+		{name: "compaction running while done", session: proto.Session{Status: proto.StatusDone,
+			Compaction: &proto.Compaction{State: proto.CompactionRunning}}, want: true},
+		{name: "compaction running while idle", session: proto.Session{Status: proto.StatusIdle,
+			Compaction: &proto.Compaction{State: proto.CompactionRunning}}, want: true},
+		{name: "done", session: proto.Session{Status: proto.StatusDone}, want: false},
+		{name: "idle", session: proto.Session{Status: proto.StatusIdle}, want: false},
+		{name: "compaction done", session: proto.Session{Status: proto.StatusDone,
+			Compaction: &proto.Compaction{State: proto.CompactionDone}}, want: false},
+		{name: "compaction failed", session: proto.Session{Status: proto.StatusIdle,
+			Compaction: &proto.Compaction{State: proto.CompactionFailed}}, want: false},
+		{name: "offline compaction still finishes offline", session: proto.Session{Status: proto.StatusOffline,
+			Compaction: &proto.Compaction{State: proto.CompactionRunning}}, want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := Working(tc.session); got != tc.want {
+				t.Fatalf("Working(%+v) = %v, want %v", tc.session, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRunCheckOfflineCompactionUsesOfflineGrace(t *testing.T) {
+	r := &Run{Started: t0, Seen: true}
+	sess := proto.Session{Status: proto.StatusOffline, Compaction: &proto.Compaction{State: proto.CompactionRunning}}
+	look := Look{Now: t0.Add(OfflineGrace + time.Second), Exists: true, Offline: true, Working: Working(sess)}
+	if step := r.Check(look); step.Do != Read {
+		t.Fatalf("offline compaction after grace = %+v, want Read", step)
+	}
+}
 
 // Check: a working conversation marks the run seen; a quiet one waits a little; a gone one is given up on.
 func TestRunCheck(t *testing.T) {
@@ -360,6 +443,7 @@ func TestPluginRunReplyDestinations(t *testing.T) {
 		{"different topics", false, Message{Chat: "Chat", Topic: "First"}, Message{Chat: "Chat", Topic: "Second"}, false},
 		{"same chat name", false, Message{Chat: "Chat", ChatID: "first"}, Message{Chat: "Chat", ChatID: "second"}, false},
 		{"top-level requests", true, Message{Chat: "Chat"}, Message{Chat: "Chat"}, false},
+		{"bare larkx direct messages", true, Message{}, Message{}, false},
 		{"shared thread", true, Message{Thread: "root"}, Message{Thread: "root"}, true},
 		{"different threads", true, Message{Thread: "first"}, Message{Thread: "second"}, false},
 		{"shared structured topic", true, Message{ChatID: "chat", TopicID: "topic"}, Message{ChatID: "chat", TopicID: "topic"}, true},
@@ -376,6 +460,16 @@ func TestPluginRunReplyDestinations(t *testing.T) {
 				t.Fatalf("reply destinations %v and %v, want shared = %v", first.Ext, second.Ext, tc.shared)
 			}
 		})
+	}
+}
+
+func TestNoAnswerExplanationIsNotSuccess(t *testing.T) {
+	for _, answer := range []string{"", "No response requested."} {
+		res := Result{Answer: answer}
+		res.MarkNoAnswer(i18n.ZhHans)
+		if res.End != EndError || res.Answer == answer || !strings.Contains(res.Answer, answer) {
+			t.Fatalf("no answer %q: %+v", answer, res)
+		}
 	}
 }
 
@@ -404,6 +498,79 @@ func TestAnswerIsTheLastWords(t *testing.T) {
 	}
 	if got := Answer(items[:3]); len(got) != 1 || got[0].Text != "先看看" {
 		t.Fatalf("%+v", got)
+	}
+}
+
+// The node projects a whole-reply sentinel ("No response requested.") as folded thinking for both background and
+// work-bearing foreground rounds. Answer must still take that sentinel as the terminal answer so channel recovery
+// recognizes the placeholder and explains it instead of dropping the turn as wordless. Ordinary thoughts stay out.
+func TestAnswerTakesANodeFoldedPlaceholder(t *testing.T) {
+	items := []proto.Item{
+		{Role: "user", Kind: proto.KindText, Text: "Do the check.", ClientMsgID: "feishu-1"},
+		{Role: "assistant", Kind: proto.KindToolUse, ToolName: "mcp__persona__ask_user"},
+		{Role: "user", Kind: proto.KindToolResult, ToolUseID: "t1", Text: "closed"},
+		{Role: "assistant", Kind: proto.KindThinking, Text: "No response requested."},
+	}
+	got := Answer(items)
+	if len(got) != 1 || got[0].Kind != proto.KindThinking || got[0].Text != "No response requested." {
+		t.Fatalf("folded placeholder answer = %+v", got)
+	}
+	if !Placeholder(got[0].Text) {
+		t.Fatal("the folded answer must still classify as a placeholder")
+	}
+
+	ordinary := []proto.Item{
+		{Role: "assistant", Kind: proto.KindToolUse, ToolName: "Bash"},
+		{Role: "user", Kind: proto.KindToolResult},
+		{Role: "assistant", Kind: proto.KindThinking, Text: "Checking the logs."},
+	}
+	if got := Answer(ordinary); len(got) != 0 {
+		t.Fatalf("ordinary thinking must not be an answer: %+v", got)
+	}
+}
+
+// A retained substantive report before a tool call plus a terminal folded sentinel must answer with the
+// report only: the sentinel stays classification-only and must not be appended as runtime words (which would
+// join onto the report, fail Placeholder on the whole string and leak "No response requested.").
+func TestAnswerDoesNotAppendFoldedSentinelToRetainedReport(t *testing.T) {
+	report := "进展报告：\n\n" + strings.Repeat("第一项已经完成并验证，第二项还在等工具返回。", 4)
+	items := []proto.Item{
+		{Role: "user", Kind: proto.KindText, ClientMsgID: "feishu-2", Text: "继续"},
+		{Role: "assistant", Kind: proto.KindText, Text: report},
+		{Role: "assistant", Kind: proto.KindToolUse, ToolName: "Bash", ToolUseID: "tu1"},
+		{Role: "user", Kind: proto.KindToolResult, ToolUseID: "tu1", Text: "ok"},
+		{Role: "assistant", Kind: proto.KindThinking, FullSize: 0, Text: "No response requested."},
+	}
+	got := Answer(items)
+	if len(got) != 1 || got[0].Kind != proto.KindText || got[0].Text != report {
+		t.Fatalf("Answer = %+v, want only the retained report", got)
+	}
+	joined := strings.Join(func() []string {
+		out := make([]string, 0, len(got))
+		for _, it := range got {
+			out = append(out, TrimAnswer(it.Text))
+		}
+		return out
+	}(), "\n\n")
+	if Placeholder(joined) {
+		t.Fatalf("the report answer must not classify as a placeholder: %q", joined)
+	}
+	if strings.Contains(joined, "No response requested") {
+		t.Fatalf("sentinel leaked into the substantive answer: %q", joined)
+	}
+
+	// A short passing line before the call is filtered by AnswerParts, leaving only the sentinel: that bare
+	// placeholder must still be returned so recovery and the placeholder explanation keep working.
+	passing := []proto.Item{
+		{Role: "user", Kind: proto.KindText, ClientMsgID: "feishu-3", Text: "继续"},
+		{Role: "assistant", Kind: proto.KindText, Text: "我先看一下。"},
+		{Role: "assistant", Kind: proto.KindToolUse, ToolName: "Bash", ToolUseID: "tu2"},
+		{Role: "user", Kind: proto.KindToolResult, ToolUseID: "tu2", Text: "ok"},
+		{Role: "assistant", Kind: proto.KindThinking, FullSize: 0, Text: "No response requested."},
+	}
+	gotPassing := Answer(passing)
+	if len(gotPassing) != 1 || gotPassing[0].Kind != proto.KindThinking || !Placeholder(gotPassing[0].Text) {
+		t.Fatalf("short passing line + sentinel must leave the sentinel answer: %+v", gotPassing)
 	}
 }
 
@@ -535,6 +702,25 @@ func TestSplitKeepsCodeBlocksWhole(t *testing.T) {
 	}
 	if got := Split("短", 0); len(got) != 1 {
 		t.Fatal(got)
+	}
+}
+
+func TestCanSubmitPermissionFields(t *testing.T) {
+	ix := proto.Interaction{Kind: proto.IxPermission, Fields: []proto.Field{{Key: "project", Label: "Project"}}}
+	if !CanSubmitPermissionFields(Feishu, ix) || CanSubmitPermissionFields("other", ix) {
+		t.Fatal("ordinary fields should be available only on the supported channel")
+	}
+	ix.Private = true
+	if CanSubmitPermissionFields(Feishu, ix) {
+		t.Fatal("private interaction allowed")
+	}
+	ix.Private = false
+	for _, field := range []proto.Field{{Key: "value", Secret: true}, {Key: "password"}, {Key: "value", Label: "API key"}} {
+		mixed := ix
+		mixed.Fields = append(ix.Fields, field)
+		if CanSubmitPermissionFields(Feishu, mixed) {
+			t.Errorf("credential field allowed: %+v", field)
+		}
 	}
 }
 

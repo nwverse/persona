@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/testkit/decisioncard"
 )
 
 type compositeDecisionStore struct {
@@ -218,38 +219,6 @@ func (e *compositeTestEnv) assertMessageSendPopsCard(t *testing.T, machine, sess
 	return card
 }
 
-func parseCollapsiblePanels(t *testing.T, rawCard string) (renderedCard, []string, string) {
-	t.Helper()
-	var card renderedCard
-	if err := json.Unmarshal([]byte(rawCard), &card); err != nil {
-		t.Fatalf("unmarshal card: %v", err)
-	}
-	var panelTitles []string
-	var panelBodies []string
-	for _, el := range card.Body.Elements {
-		if el["tag"] != "collapsible_panel" {
-			continue
-		}
-		if hdr, ok := el["header"].(map[string]any); ok {
-			if title, ok := hdr["title"].(map[string]any); ok {
-				if content, ok := title["content"].(string); ok {
-					panelTitles = append(panelTitles, content)
-				}
-			}
-		}
-		if children, ok := el["elements"].([]any); ok {
-			for _, ch := range children {
-				if m, ok := ch.(map[string]any); ok {
-					if content, ok := m["content"].(string); ok {
-						panelBodies = append(panelBodies, content)
-					}
-				}
-			}
-		}
-	}
-	return card, panelTitles, strings.Join(panelBodies, "\n")
-}
-
 // TestCompositeOneShotHappyPathCardPreviewAndSingleUse verifies the complete end-to-end
 // lifecycle across both recommended and non-recommended options:
 //  1. task_review(needs_user) with follow_up_message reorders recommend to index 0 in lockstep.
@@ -274,7 +243,7 @@ func TestCompositeOneShotHappyPathCardPreviewAndSingleUse(t *testing.T) {
 
 		beforePosts := len(e.posts())
 		// Put recommended option SECOND to verify OptionFollowUps reorders in lockstep with Options.
-		reviewTask(t, e.s, e.todo.ID, map[string]any{
+		reviewTask(t, e.s, e.todo.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context",
 			"verdict":         "needs_user",
 			"why_owner":       "visible_to_others",
 			"headline":        "Notify release group that v1.2 is ready?",
@@ -304,7 +273,7 @@ func TestCompositeOneShotHappyPathCardPreviewAndSingleUse(t *testing.T) {
 			t.Fatal("expected a decision card to be posted")
 		}
 		cardJSON := cards[len(cards)-1]
-		card, panelTitles, panelBody := parseCollapsiblePanels(t, cardJSON)
+		card, panelTitles, panelBody := decisioncard.ParseCollapsiblePanels(t, cardJSON)
 		if len(panelTitles) == 0 {
 			t.Fatalf("expected collapsible preview panel on decision card: %s", cardJSON)
 		}
@@ -318,7 +287,7 @@ func TestCompositeOneShotHappyPathCardPreviewAndSingleUse(t *testing.T) {
 			}
 		}
 		// Verify M3b preview collapsible panel carries visible border + chevron icon and valid overflow actions.
-		assertStyledDecisionPanelAndCardLimits(t, cardJSON, true)
+		decisioncard.AssertStyledDecisionPanelAndCardLimits(t, cardJSON, true)
 		// Pre-button markdown stays within the decoupled first-screen budget.
 		preButtonRunes := 0
 		for _, el := range card.Body.Elements {
@@ -327,7 +296,7 @@ func TestCompositeOneShotHappyPathCardPreviewAndSingleUse(t *testing.T) {
 			}
 			if el["tag"] == "markdown" {
 				if content, ok := el["content"].(string); ok {
-					preButtonRunes += visibleCardMarkdownRunes(content)
+					preButtonRunes += decisioncard.VisibleCardMarkdownRunes(content)
 				}
 			}
 		}
@@ -403,7 +372,7 @@ func TestCompositeOneShotHappyPathCardPreviewAndSingleUse(t *testing.T) {
 		if len(audits) != 1 {
 			t.Fatalf("audit rows = %d, want 1", len(audits))
 		}
-		var letThrough map[string]string
+		var letThrough map[string]any
 		if err := json.Unmarshal(audits[0].LetThrough, &letThrough); err != nil {
 			t.Fatalf("unmarshal LetThrough: %v", err)
 		}
@@ -419,7 +388,7 @@ func TestCompositeOneShotHappyPathCardPreviewAndSingleUse(t *testing.T) {
 		if letThrough["outcome"] != "sent" {
 			t.Errorf("LetThrough.outcome = %q, want sent", letThrough["outcome"])
 		}
-		if !strings.HasPrefix(letThrough["authorization_id"], "cos_") {
+		if authID, _ := letThrough["authorization_id"].(string); !strings.HasPrefix(authID, "cos_") {
 			t.Errorf("LetThrough.authorization_id = %q, want cos_ prefix", letThrough["authorization_id"])
 		}
 		var targetMeta map[string]string
@@ -444,7 +413,7 @@ func TestCompositeOneShotHappyPathCardPreviewAndSingleUse(t *testing.T) {
 
 	t.Run("non-recommended option approval issues grant only when that option is chosen", func(t *testing.T) {
 		e := newCompositeTestEnv(t, i18n.ZhHans)
-		reviewTask(t, e.s, e.todo.ID, map[string]any{
+		reviewTask(t, e.s, e.todo.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context",
 			"verdict":         "needs_user",
 			"why_owner":       "visible_to_others",
 			"headline":        "是否先暂停并在群里同步延期？",
@@ -489,7 +458,7 @@ func TestCompositeOneShotHappyPathCardPreviewAndSingleUse(t *testing.T) {
 	t.Run("priority decision with follow_up_message on recommend displays never_default notice", func(t *testing.T) {
 		e := newCompositeTestEnv(t, i18n.En)
 		beforePosts := len(e.posts())
-		reviewTask(t, e.s, e.todo.ID, map[string]any{
+		reviewTask(t, e.s, e.todo.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context",
 			"verdict":         "needs_user",
 			"why_owner":       "priority",
 			"headline":        "Announce priority shift in release group?",
@@ -685,7 +654,7 @@ func TestCompositeOneShotPreparedOutboundGroupAndDMGuard(t *testing.T) {
 				e.f.inbox.conns = []connector.Connector{stub}
 			}
 
-			reviewTask(t, e.s, e.todo.ID, map[string]any{
+			reviewTask(t, e.s, e.todo.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context",
 				"verdict":         "needs_user",
 				"why_owner":       "visible_to_others",
 				"headline":        "Post canary status?",
@@ -787,7 +756,7 @@ func TestCompositeOneShotP0SecurityRejections(t *testing.T) {
 	for _, tc := range invalidFollowUps {
 		t.Run("schema/"+tc.name, func(t *testing.T) {
 			e := newCompositeTestEnv(t, i18n.En)
-			_, err := reviewErr(e.s, e.todo.ID, map[string]any{
+			_, err := reviewErr(e.s, e.todo.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context",
 				"verdict":         "needs_user",
 				"why_owner":       "visible_to_others",
 				"headline":        "Send update?",
@@ -806,7 +775,7 @@ func TestCompositeOneShotP0SecurityRejections(t *testing.T) {
 
 	t.Run("schema/duplicate option labels rejected", func(t *testing.T) {
 		e := newCompositeTestEnv(t, i18n.En)
-		_, err := reviewErr(e.s, e.todo.ID, map[string]any{
+		_, err := reviewErr(e.s, e.todo.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context",
 			"verdict":         "needs_user",
 			"why_owner":       "visible_to_others",
 			"headline":        "Send update?",
@@ -830,7 +799,7 @@ func TestCompositeOneShotP0SecurityRejections(t *testing.T) {
 
 	t.Run("deadline reversible=true rejected when recommended option has follow_up_message", func(t *testing.T) {
 		e := newCompositeTestEnv(t, i18n.En)
-		_, err := reviewErr(e.s, e.todo.ID, map[string]any{
+		_, err := reviewErr(e.s, e.todo.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context",
 			"verdict":         "needs_user",
 			"why_owner":       "priority",
 			"headline":        "Send update?",
@@ -881,7 +850,7 @@ func TestCompositeOneShotP0SecurityRejections(t *testing.T) {
 	t.Run("outbound_identity=user never consumes bot composite grant", func(t *testing.T) {
 		e := newCompositeTestEnv(t, i18n.En)
 		const msgText = "Bot-only approved status."
-		reviewTask(t, e.s, e.todo.ID, map[string]any{
+		reviewTask(t, e.s, e.todo.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context",
 			"verdict":         "needs_user",
 			"why_owner":       "visible_to_others",
 			"headline":        "Post status?",
@@ -927,7 +896,7 @@ func TestCompositeOneShotParameterAndScopeMismatch(t *testing.T) {
 	)
 
 	e := newCompositeTestEnv(t, i18n.En)
-	reviewTask(t, e.s, e.todo.ID, map[string]any{
+	reviewTask(t, e.s, e.todo.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context",
 		"verdict":         "needs_user",
 		"why_owner":       "visible_to_others",
 		"headline":        "Post stage-1 update?",
@@ -1020,7 +989,7 @@ func TestCompositeOneShotPrivacyReviewBlocksAutoSend(t *testing.T) {
 	if err := e.st.PutSetting(context.Background(), outboundPrivacyKey, privacyRules); err != nil {
 		t.Fatal(err)
 	}
-	reviewTask(t, e.s, e.todo.ID, map[string]any{
+	reviewTask(t, e.s, e.todo.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context",
 		"verdict":         "needs_user",
 		"why_owner":       "visible_to_others",
 		"headline":        "Post summary to group?",
@@ -1071,7 +1040,7 @@ func TestCompositeOneShotNonHumanPathsNeverIssueGrant(t *testing.T) {
 
 	seedDecision := func(t *testing.T, e *compositeTestEnv) {
 		t.Helper()
-		reviewTask(t, e.s, e.todo.ID, map[string]any{
+		reviewTask(t, e.s, e.todo.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context",
 			"verdict":         "needs_user",
 			"why_owner":       "visible_to_others",
 			"headline":        "Send group notification?",
@@ -1280,7 +1249,7 @@ func TestCompositeOneShotRevocationLifecycleAndConcurrentRace(t *testing.T) {
 
 	seedApproved := func(t *testing.T, e *compositeTestEnv) {
 		t.Helper()
-		reviewTask(t, e.s, e.todo.ID, map[string]any{
+		reviewTask(t, e.s, e.todo.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context",
 			"verdict":         "needs_user",
 			"why_owner":       "visible_to_others",
 			"headline":        "Post group update?",
@@ -1306,11 +1275,11 @@ func TestCompositeOneShotRevocationLifecycleAndConcurrentRace(t *testing.T) {
 		e := newCompositeTestEnv(t, i18n.En)
 		now := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
 		var clockMu sync.Mutex
-		e.s.oneShot.clock = func() time.Time {
+		e.s.oneShot.SetClock(func() time.Time {
 			clockMu.Lock()
 			defer clockMu.Unlock()
 			return now
-		}
+		})
 		seedApproved(t, e)
 		clockMu.Lock()
 		now = now.Add(compositeOneShotTTL + time.Second)

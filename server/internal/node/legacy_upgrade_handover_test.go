@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -53,20 +54,19 @@ func TestLegacyUpgradeReclaimsUnrecordedCompanionAndStartsFresh(t *testing.T) {
 			agyBridgeProbeEvery = 10 * time.Millisecond
 			findAgyExecutable = func() string { return "/opt/agent/bin/agy" }
 			agyBridgeCommand = func(context.Context, *RuntimeHost, string, string) (*exec.Cmd, error) {
-				script := fmt.Sprintf("echo start >> %q; trap 'echo stopped >> %q; exit 0' TERM; while :; do sleep 0.02; done", marks, marks)
-				return exec.Command("/bin/sh", "-c", script), nil
+				return markedUntilTerm(marks, "start"), nil
 			}
 
 			oldPlatform := handoverPlatformSupported
 			handoverPlatformSupported = false
-			oldHost := NewRuntimeHost("v1", socket)
+			oldHost := NewRuntimeHost("v1", data, socket)
 			oldHost.setAgyBridge(true)
 			waitFor(t, "legacy companion started", func() bool { return slices.Equal(starts(marks), []string{"start"}) })
 			var oldConv string
 			var oldRunner *runnerProcess
 			waitFor(t, "legacy companion supervised", func() bool {
 				liveCompanions.Range(func(k, v any) bool {
-					if c := v.(*hostedCompanion); c.runner.runtime == agyCompanionRuntime && c.runner.childPID > 0 {
+					if c := v.(*hostedCompanion); c.dataDir == data && c.runner.runtime == agyCompanionRuntime && c.runner.childPID > 0 {
 						oldConv = k.(string)
 						oldRunner = c.runner
 						return false
@@ -104,8 +104,9 @@ func TestLegacyUpgradeReclaimsUnrecordedCompanionAndStartsFresh(t *testing.T) {
 				oldRunner.handedOff.Store(true)
 				_ = oldRunner.client.Close()
 				<-oldRunner.done
-				oldRunner.streams.halt()
+				oldRunner.streams.Halt()
 				oldHost.setAgyBridge(false)
+				liveCompanions.Delete(oldConv) // the predecessor process is gone, and what it supervised with it
 			}
 			handoverPlatformSupported = oldPlatform
 
@@ -149,22 +150,27 @@ func TestLegacyUpgradeReclaimsUnrecordedCompanionAndStartsFresh(t *testing.T) {
 
 			// New RuntimeHost starts a fresh companion runner and writes its companion record so
 			// subsequent session_host_v1 updates preserve it.
-			nextHost := NewRuntimeHost("v2", socket)
+			nextHost := NewRuntimeHost("v2", data, socket)
+			nextLogs := &syncBuffer{}
+			nextHost.logger = log.New(nextLogs, "", 0)
 			nextHost.EnableAutoCompanions()
 			nextHost.setAgyBridge(true)
 			t.Cleanup(func() { nextHost.setAgyBridge(false) })
 
+			// The bridge says the companion runs once supervise has registered and recorded it (the companion is
+			// listed in liveCompanions a moment before its record is written).
+			waitFor(t, "fresh companion started by successor", func() bool { return strings.Contains(nextLogs.String(), "agy runtime: running") })
 			var newConv string
-			waitFor(t, "fresh companion started by successor", func() bool {
-				liveCompanions.Range(func(k, v any) bool {
-					if c := v.(*hostedCompanion); c.runner.runtime == agyCompanionRuntime && c.runner.childPID > 0 && k.(string) != oldConv {
-						newConv = k.(string)
-						return false
-					}
-					return true
-				})
-				return newConv != ""
+			liveCompanions.Range(func(k, v any) bool {
+				if c := v.(*hostedCompanion); c.dataDir == data && c.runner.runtime == agyCompanionRuntime && c.runner.childPID > 0 && k.(string) != oldConv {
+					newConv = k.(string)
+					return false
+				}
+				return true
 			})
+			if newConv == "" {
+				t.Fatalf("successor runs no fresh companion; its log:\n%s", nextLogs)
+			}
 			if _, err := os.Stat(companionRecordPath(data, newConv)); err != nil {
 				t.Fatalf("fresh companion record missing for future handovers: %v", err)
 			}
@@ -216,8 +222,7 @@ func TestLegacyHotUpdateUpgradeAdoptsClaudeAndReplacesUnrecordedCompanion(t *tes
 		agyBridgeProbeEvery = 10 * time.Millisecond
 		findAgyExecutable = func() string { return "/opt/agent/bin/agy" }
 		agyBridgeCommand = func(context.Context, *RuntimeHost, string, string) (*exec.Cmd, error) {
-			script := fmt.Sprintf("echo start >> %q; trap 'echo stopped >> %q; exit 0' TERM; while :; do sleep 0.02; done", marks, marks)
-			return exec.Command("/bin/sh", "-c", script), nil
+			return markedUntilTerm(marks, "start"), nil
 		}
 
 		// Start a real Claude conversation runner and an unrecorded companion runner on predecessor v1.
@@ -229,7 +234,7 @@ func TestLegacyHotUpdateUpgradeAdoptsClaudeAndReplacesUnrecordedCompanion(t *tes
 			t.Fatal(err)
 		}
 		a.n.mu.Lock()
-		a.n.procs[convID] = p
+		a.n.processes.Register(convID, "", p)
 		a.n.mu.Unlock()
 		if err := p.control(ctx, map[string]any{"subtype": "set_permission_mode", "mode": "default"}); err != nil {
 			t.Fatal(err)
@@ -239,7 +244,7 @@ func TestLegacyHotUpdateUpgradeAdoptsClaudeAndReplacesUnrecordedCompanion(t *tes
 		}
 		cliWait(t, "first Claude turn answered on legacy node", func() bool { return deltaHellos(a) >= 1 })
 
-		oldHost := NewRuntimeHost("v1", socket)
+		oldHost := NewRuntimeHost("v1", data, socket)
 		oldHost.setAgyBridge(true)
 		waitFor(t, "predecessor companion started", func() bool { return slices.Equal(starts(marks), []string{"start"}) })
 		var oldCompConv string
@@ -277,20 +282,20 @@ func TestLegacyHotUpdateUpgradeAdoptsClaudeAndReplacesUnrecordedCompanion(t *tes
 		oldCompRunner.handedOff.Store(true)
 		_ = oldCompRunner.client.Close()
 		<-oldCompRunner.done
-		oldCompRunner.streams.halt()
+		oldCompRunner.streams.Halt()
 		oldHost.setAgyBridge(false)
 
 		// Successor v2 adopts Claude via importLegacyRunnerRecords and reclaims the unrecorded companion.
 		bf := residentFixture(t, data, "v2")
 		adoptOrReclaimRunnersIn(ctx, data, "v2", func(string, ...any) {})
-		nextHost := NewRuntimeHost("v2", socket)
+		nextHost := NewRuntimeHost("v2", data, socket)
 		nextHost.EnableAutoCompanions()
 		nextHost.setAgyBridge(true)
 		t.Cleanup(func() { nextHost.setAgyBridge(false) })
 		bf.n.runtimeHost = nextHost
 
 		bf.n.installRunnerAdoptions()
-		adopted := bf.n.keeper.adopt(bf.n)
+		adopted := bf.n.keeper().adopt(bf.n)
 		bf.n.resumeAssistants(adopted)
 		if len(adopted) != 1 || adopted[0].id != convID {
 			t.Fatalf("adopted Claude conversations = %v, want [%s]", adopted, convID)
@@ -343,13 +348,12 @@ func TestLegacyHotUpdateUpgradeAdoptsClaudeAndReplacesUnrecordedCompanion(t *tes
 		agyBridgeProbeEvery = 10 * time.Millisecond
 		findAgyExecutable = func() string { return "/opt/agent/bin/agy" }
 		agyBridgeCommand = func(context.Context, *RuntimeHost, string, string) (*exec.Cmd, error) {
-			script := fmt.Sprintf("echo start >> %q; trap 'echo stopped >> %q; exit 0' TERM; while :; do sleep 0.02; done", marks, marks)
-			return exec.Command("/bin/sh", "-c", script), nil
+			return markedUntilTerm(marks, "start"), nil
 		}
 
 		// Predecessor with node_hot_update_v1 (no session_host_v1), 0 Claude conversations,
 		// 1 live unrecorded companion runner: writes update.json with empty Runners and no v2 snapshot.
-		oldHost := NewRuntimeHost("v1", socket)
+		oldHost := NewRuntimeHost("v1", data, socket)
 		oldHost.setAgyBridge(true)
 		waitFor(t, "predecessor companion started", func() bool { return slices.Equal(starts(marks), []string{"start"}) })
 		var oldCompConv string
@@ -372,12 +376,12 @@ func TestLegacyHotUpdateUpgradeAdoptsClaudeAndReplacesUnrecordedCompanion(t *tes
 		oldCompRunner.handedOff.Store(true)
 		_ = oldCompRunner.client.Close()
 		<-oldCompRunner.done
-		oldCompRunner.streams.halt()
+		oldCompRunner.streams.Halt()
 		oldHost.setAgyBridge(false)
 
 		bf := residentFixture(t, data, "v2")
 		adoptOrReclaimRunnersIn(ctx, data, "v2", func(string, ...any) {})
-		nextHost := NewRuntimeHost("v2", socket)
+		nextHost := NewRuntimeHost("v2", data, socket)
 		nextHost.EnableAutoCompanions()
 		nextHost.setAgyBridge(true)
 		t.Cleanup(func() { nextHost.setAgyBridge(false) })

@@ -55,6 +55,13 @@ func (c *Component) ProbeLauncherHealth(ctx context.Context, machine, launcher s
 	if res.Agent == "" {
 		res.Agent = observed.Agent
 	}
+	if res.OK && res.QuotaScope == "" {
+		observedScope := observed.QuotaScope
+		if len(observed.Endpoints) > 1 {
+			observedScope = ""
+		}
+		res.QuotaScope = c.probeFallbackQuotaScope(ctx, machine, launcher, observedScope)
+	}
 	return HealthResult{Ok: res.OK, NotLoggedIn: res.NotLoggedIn, quotaRefreshed: res.QuotaRefreshed, Agent: res.Agent, Model: res.Model, Scope: res.QuotaScope, Millis: res.Millis, Err: res.Error, Source: HealthSourceCheck, Observed: &observed}, true
 }
 
@@ -84,7 +91,8 @@ func (c *Component) HealthLaunchersOf(ctx context.Context, machine string, list 
 		switch {
 		case StartableLauncher(l), l.Name == "claude" && l.Source == "builtin":
 			names = append(names, l.Name)
-		case runtimeLauncher(l):
+		case runtimeLauncher(l), l.Source == "builtin" && l.Agent == "agy" && !proto.IsExternalLauncher(l.Name):
+			// Built-in AGY aliases also need recovery, without probing healthy accounts each round.
 			runtimes = append(runtimes, l.Name)
 		}
 	}
@@ -146,7 +154,7 @@ func (c *Component) StartLauncher(ctx context.Context, launcher string) string {
 const transientHealthRetry = 5 * time.Minute
 
 // LimitContinueAfter is how long after a usage limit's reset the root continues the turn the limit stopped
-// (usage_limit.go's limitContinueAfter) and the health check retries the launcher it found at its limit.
+// (limitwait's LimitContinueAfter) and the health check retries the launcher it found at its limit.
 const LimitContinueAfter = time.Minute
 const maxTransientHealthRetries = 3
 
@@ -245,6 +253,31 @@ func (c *Component) recordTransientHealthMiss(ctx context.Context, machine, laun
 	b.wakeForRecovery()
 }
 
+// HealthMachineConnected clears machine's cached online state and wakes HealthLoop when a non-OK health record
+// is due for an online recheck, so fast node restarts (< HealthTick) trigger cameOnline recovery promptly.
+func (c *Component) HealthMachineConnected(ctx context.Context, machine string) {
+	id := cmp.Or(c.host.Canonical(machine), strings.TrimSpace(machine))
+	if id == "" {
+		return
+	}
+	b := &c.health
+	b.Mu.Lock()
+	c.HealthLoadLocked(ctx)
+	delete(b.online, id)
+	now := time.Now()
+	for _, r := range b.Recs {
+		if r != nil && r.Machine == id && r.State != HealthOK && !r.CheckedAt.IsZero() && now.Sub(r.CheckedAt) >= HealthOnlineRecheck {
+			if b.reconnectPending == nil {
+				b.reconnectPending = map[string]bool{}
+			}
+			b.reconnectPending[id] = true
+			b.wakeForRecovery()
+			break
+		}
+	}
+	b.Mu.Unlock()
+}
+
 // HealthRound is one look at the machines: the launchers due on each reachable one are checked (each machine's one
 // after another, the machines side by side), then repaired; the repair agents at work are followed. wait: return
 // when it is all done (tests, a forced check), else it goes on in the background. The loop uses the same interval
@@ -252,7 +285,7 @@ func (c *Component) recordTransientHealthMiss(ctx context.Context, machine, laun
 func (c *Component) HealthRound(ctx context.Context, wait bool) time.Duration {
 	cfg := c.HealthConfig(ctx)
 	c.pruneRemovedMachineHealthRecords(ctx)
-	devices := c.host.Devices(ctx)
+	devices := c.host.DeviceList(ctx)
 	b := &c.health
 	var wg sync.WaitGroup
 	round := time.Now()
@@ -260,7 +293,8 @@ func (c *Component) HealthRound(ctx context.Context, wait bool) time.Duration {
 	for _, d := range devices {
 		b.Mu.Lock()
 		c.HealthLoadLocked(ctx)
-		cameOnline := d.Reachable && !b.online[d.ID]
+		cameOnline := d.Reachable && (!b.online[d.ID] || b.reconnectPending[d.ID])
+		delete(b.reconnectPending, d.ID)
 		b.online[d.ID] = d.Reachable
 		busy := b.checking[d.ID]
 		check := d.Reachable && !busy && cfg.on
@@ -302,6 +336,9 @@ func (c *Component) HealthRound(ctx context.Context, wait bool) time.Duration {
 			}
 		}()
 	}
+	b.Mu.Lock()
+	clear(b.reconnectPending)
+	b.Mu.Unlock()
 	if wait {
 		wg.Wait()
 	}
@@ -365,14 +402,61 @@ func (c *Component) CheckMachine(ctx context.Context, d assistantwire.Device, cf
 		if r.Machine != d.ID {
 			continue
 		}
-		keep := slices.Contains(listed, r.Launcher)
-		if !keep && len(r.Endpoints) > 0 {
-			keep = slices.ContainsFunc(r.Endpoints, func(ep assistantwire.EndpointHealth) bool { return slices.Contains(listed, ep.Launcher) })
+		if len(r.Endpoints) > 0 {
+			var kept, dropped []assistantwire.EndpointHealth
+			for _, ep := range r.Endpoints {
+				name := ep.Launcher
+				if name == "" && len(r.Endpoints) == 1 {
+					name = r.Launcher
+				}
+				if name != "" && slices.Contains(listed, name) {
+					kept = append(kept, ep)
+				} else {
+					dropped = append(dropped, ep)
+				}
+			}
+			if len(kept) == 0 {
+				delete(b.Recs, key)
+				delete(b.RecheckAt, key)
+				b.deleteRecheckAtLocked(d.ID, r.Launcher)
+				for _, ep := range dropped {
+					if ep.Launcher != "" {
+						b.deleteRecheckAtLocked(d.ID, ep.Launcher)
+					}
+				}
+				removed = true
+				continue
+			}
+			if len(dropped) > 0 {
+				r.Endpoints = kept
+				if len(r.TransientMisses) > 0 {
+					r.TransientMisses = maps.Clone(r.TransientMisses)
+				}
+				for _, ep := range dropped {
+					if ep.Launcher != "" {
+						b.deleteRecheckAtLocked(d.ID, ep.Launcher)
+						delete(r.TransientMisses, ep.Launcher)
+					}
+				}
+				if len(r.TransientMisses) == 0 {
+					r.TransientMisses = nil
+				}
+				if !slices.ContainsFunc(kept, func(ep assistantwire.EndpointHealth) bool {
+					return ep.Kind == assistantwire.LauncherErrorKind(ErrKindUsageLimit)
+				}) {
+					r.ResetsAt, r.LimitModels, r.LimitResets = nil, nil, nil
+				}
+				aggregateEndpoints(r, cmp.Or(kept[0].Launcher, r.Launcher))
+				b.rev++
+				r.Rev = b.rev
+				removed = true
+			}
+			continue
 		}
-		if !keep {
+		if !slices.Contains(listed, r.Launcher) {
 			delete(b.Recs, key)
 			delete(b.RecheckAt, key)
-			delete(b.RecheckAt, HealthKey(d.ID, r.Launcher))
+			b.deleteRecheckAtLocked(d.ID, r.Launcher)
 			removed = true
 		}
 	}
@@ -406,12 +490,12 @@ func (c *Component) CheckMachine(ctx context.Context, d assistantwire.Device, cf
 		if whileFailing[name] && !(ok && (r.UnusableForDispatch() || r.State == HealthNotLoggedIn)) && !recoverQuota && !(asked && name == only) {
 			continue // a runtime's launcher that works, or was never seen failing here: nothing to recheck (#10369)
 		}
+		since := now.Sub(r.CheckedAt)
 		if only == "" && recoverQuota && r.AgyQuota() {
-			if _, due := r.AgyQuotaProbe(now); !due {
+			if _, due := r.AgyQuotaProbe(now); !due && !(cameOnline && since >= HealthOnlineRecheck) {
 				continue
 			}
 		} else if only == "" {
-			since := now.Sub(r.CheckedAt)
 			interval := cfg.Interval
 			if recoverQuota && interval > HealthQuotaRecheck {
 				interval = HealthQuotaRecheck
@@ -528,8 +612,11 @@ func (c *Component) probeLauncherWithRetry(ctx context.Context, machine, launche
 // HealthyMachine is another reachable machine that runs launcher and whose check of it did not fail: one where it
 // passed first, then one where it was never checked. Optional filters keep candidates that can host the work.
 func (c *Component) HealthyMachine(ctx context.Context, launcher, except string, suitable ...func(assistantwire.Device) bool) (assistantwire.Device, bool) {
+	if proto.IsAgyAccountLauncher(launcher) {
+		return assistantwire.Device{}, false
+	}
 	best, rank := assistantwire.Device{}, 3
-	for _, d := range c.host.Devices(ctx) {
+	for _, d := range c.host.DeviceList(ctx) {
 		if d.ID == except {
 			continue
 		}
@@ -601,12 +688,27 @@ func Rehome(dir string, from, to assistantwire.Device) string {
 // A probe already running is joined; a probe within healthRecheckThrottle is not repeated (checked=false), and the
 // caller keeps the usual reroute behavior. got=false means the machine could not be asked.
 func (c *Component) RecheckLauncherNow(ctx context.Context, machine, launcher string) (res HealthResult, got, checked bool) {
-	rc, run := c.claimHealthRecheck(ctx, machine, launcher)
+	return c.RecheckLauncherIf(ctx, machine, launcher, HealthRecheckThrottle, nil)
+}
+
+// CanRecheckLauncher reports whether (machine, launcher) has an in-flight probe to join or is outside minGap.
+func (c *Component) CanRecheckLauncher(ctx context.Context, machine, launcher string, minGap time.Duration) bool {
+	b, key := &c.health, HealthKey(machine, launcher)
+	b.Mu.Lock()
+	defer b.Mu.Unlock()
+	c.HealthLoadLocked(ctx)
+	return b.Recheck[key] != nil || b.RecheckAt[key].IsZero() || time.Since(b.RecheckAt[key]) >= minGap
+}
+
+// RecheckLauncherIf runs or joins one on-demand probe when allow accepts the current record under lock and no probe
+// ran within minGap; the probe's Observed snapshot is pinned to the claimed record so concurrent transitions win.
+func (c *Component) RecheckLauncherIf(ctx context.Context, machine, launcher string, minGap time.Duration, allow func(LauncherHealth) bool) (res HealthResult, got, checked bool) {
+	rc, run, observed := c.claimHealthRecheck(ctx, machine, launcher, minGap, allow)
 	if rc == nil {
 		return HealthResult{}, false, false
 	}
 	if run {
-		c.runHealthRecheck(ctx, machine, launcher, rc, false)
+		c.runHealthRecheck(ctx, machine, launcher, rc, false, observed)
 	}
 	select {
 	case <-rc.done:
@@ -616,39 +718,108 @@ func (c *Component) RecheckLauncherNow(ctx context.Context, machine, launcher st
 	}
 }
 
-// claimHealthRecheck reserves one probe for both a failed start and the detour that follows it. A nil result is
-// throttled; run means the caller owns the probe, otherwise it joins the already reserved one.
-func (c *Component) claimHealthRecheck(ctx context.Context, machine, launcher string) (rc *HealthRecheck, run bool) {
+func modelRecheckKey(machine, launcher, matchedKey string) string {
+	return HealthKey(machine, launcher) + "/" + matchedKey
+}
+
+func (b *healthBook) deleteRecheckAtLocked(machine, launcher string) {
+	base := HealthKey(machine, launcher)
+	delete(b.RecheckAt, base)
+	prefix := base + "/model:"
+	for k := range b.RecheckAt {
+		if strings.HasPrefix(k, prefix) {
+			delete(b.RecheckAt, k)
+		}
+	}
+}
+
+// recheckAgyModelQuotaNow runs or joins one single-flight on-demand probe for an active Antigravity
+// per-model usage limit, respecting HealthRecheckThrottle per (machine, launcher, matchedKey).
+func (c *Component) recheckAgyModelQuotaNow(ctx context.Context, machine, launcher, matchedKey, probeModel string) (res HealthResult, got, checked bool) {
+	limitModel := strings.TrimPrefix(matchedKey, "model:")
+	allow := func(cur LauncherHealth) bool {
+		if !cur.AgyQuota() || cur.State == HealthOK {
+			return false
+		}
+		if _, blocked := cur.AgyModelQuota(limitModel); !blocked {
+			return false
+		}
+		return time.Since(cur.agyModelCooldown(matchedKey).CheckedAt) >= HealthRecheckThrottle
+	}
+	key := modelRecheckKey(machine, launcher, matchedKey)
+	rc, run, observed := c.claimHealthRecheckKey(ctx, machine, launcher, key, HealthRecheckThrottle, allow)
+	if rc == nil {
+		return HealthResult{}, false, false
+	}
+	if run {
+		c.runHealthRecheckKey(ctx, machine, launcher, key, rc, false, observed, probeModel)
+	}
+	select {
+	case <-rc.done:
+		return rc.res, rc.got, true
+	case <-ctx.Done():
+		return HealthResult{}, false, false
+	}
+}
+
+// claimHealthRecheck reserves one probe for a failed start, detour, or conditional switch recheck.
+func (c *Component) claimHealthRecheck(ctx context.Context, machine, launcher string, minGap time.Duration, allow func(LauncherHealth) bool) (rc *HealthRecheck, run bool, observed *LauncherHealth) {
+	return c.claimHealthRecheckKey(ctx, machine, launcher, HealthKey(machine, launcher), minGap, allow)
+}
+
+func (c *Component) claimHealthRecheckKey(ctx context.Context, machine, launcher, key string, minGap time.Duration, allow func(LauncherHealth) bool) (rc *HealthRecheck, run bool, observed *LauncherHealth) {
+	var target healthTarget
+	if allow != nil {
+		target = c.ResolveHealthTarget(ctx, machine, launcher)
+	}
 	b := &c.health
-	key := HealthKey(machine, launcher)
 	b.Mu.Lock()
 	defer b.Mu.Unlock()
 	c.HealthLoadLocked(ctx)
+	if allow != nil {
+		raw, _ := b.RecordFor(machine, launcher, target)
+		if raw == nil {
+			return nil, false, nil
+		}
+		view, ok := projectEndpointHealth(*raw, target)
+		if !ok || !allow(view) {
+			return nil, false, nil
+		}
+		observed = &view
+	}
 	if rc := b.Recheck[key]; rc != nil {
 		rc.Waiters++
-		return rc, false
+		return rc, false, nil
 	}
-	if at := b.RecheckAt[key]; !at.IsZero() && time.Since(at) < HealthRecheckThrottle {
-		return nil, false
+	if at := b.RecheckAt[key]; !at.IsZero() && time.Since(at) < minGap {
+		return nil, false, nil
 	}
 	rc = &HealthRecheck{done: make(chan struct{})}
-	b.Recheck[key] = rc
-	b.RecheckAt[key] = time.Now()
-	return rc, true
+	b.Recheck[key], b.RecheckAt[key] = rc, time.Now()
+	return rc, true, observed
 }
 
-// runHealthRecheck publishes the health result before releasing waiters. A start's follow-up records failures too;
-// an on-demand detour also records usage-limit failures so a later reset is not discarded. Other failures keep the
-// periodic repair cadence.
-func (c *Component) runHealthRecheck(ctx context.Context, machine, launcher string, rc *HealthRecheck, recordFailure bool) {
+// runHealthRecheck publishes the health result before releasing waiters.
+func (c *Component) runHealthRecheck(ctx context.Context, machine, launcher string, rc *HealthRecheck, recordFailure bool, observed *LauncherHealth) {
+	c.runHealthRecheckKey(ctx, machine, launcher, HealthKey(machine, launcher), rc, recordFailure, observed, "")
+}
+
+func (c *Component) runHealthRecheckKey(ctx context.Context, machine, launcher, key string, rc *HealthRecheck, recordFailure bool, observed *LauncherHealth, probeModel string) {
 	defer func() {
 		c.health.Mu.Lock()
-		delete(c.health.Recheck, HealthKey(machine, launcher))
+		delete(c.health.Recheck, key)
 		close(rc.done)
 		c.health.Mu.Unlock()
 	}()
-	rc.res, rc.got = c.ProbeLauncherHealth(ctx, machine, launcher)
-	if rc.got && (rc.res.Ok || rc.res.NotLoggedIn || recordFailure || ClassifyLauncherError(rc.res.Err) == ErrKindUsageLimit) {
+	if probeModel != "" {
+		rc.res, rc.got = c.ProbeLauncherHealth(ctx, machine, launcher, probeModel)
+	} else {
+		rc.res, rc.got = c.ProbeLauncherHealth(ctx, machine, launcher)
+	}
+	if rc.got && observed != nil {
+		rc.res.Observed = observed
+	}
+	if rc.got && (rc.res.Ok || rc.res.NotLoggedIn || recordFailure || c.persistRecheckFailure(ctx, machine, launcher, rc.res.Err)) {
 		c.RecordHealth(ctx, machine, launcher, rc.res)
 	}
 }
@@ -677,6 +848,9 @@ func (c *Component) LauncherUnusableNow(ctx context.Context, machine, launcher s
 // says it may fail. A usage limit with a known reset says when that is, and a saturated account pool (capacity.go)
 // adds the fleet-wide "no schedulable account" fact and its nearest recovery when the data is fresh.
 func (c *Component) HealthDetour(ctx context.Context, m assistantwire.Device, launcher string, suitable ...func(assistantwire.Device) bool) (assistantwire.Device, string, bool) {
+	if proto.IsAgyAccountLauncher(launcher) {
+		return m, "", false
+	}
 	r, bad := c.LauncherUnusableNow(ctx, m.ID, launcher)
 	if !bad {
 		return m, "", false
@@ -729,7 +903,9 @@ func (c *Component) HealthLines(ctx context.Context, machine string) string {
 // Persona-managed provider's own name replaces (launcher_auto_name).
 type LauncherWithHealth struct {
 	assistantwire.ConfiguredLauncher
-	Health *launcherHealthView `json:"health,omitempty"`
+	Health                *launcherHealthView `json:"health,omitempty"`
+	AuthStatus            string              `json:"auth_status,omitempty"`
+	DefaultPermissionMode string              `json:"default_permission_mode,omitempty"`
 }
 
 type launcherHealthView struct {
@@ -764,6 +940,9 @@ func (c *Component) WithHealth(ctx context.Context, machine string, list []assis
 			}
 			if r.State == HealthOK || r.Unusable() { // not a failure too old to count
 				v.Health = &launcherHealthView{State: r.State, Kind: r.Kind, Error: r.Error, CheckedAt: r.CheckedAt}
+				if r.State == HealthNotLoggedIn {
+					v.AuthStatus = assistantwire.LauncherAuthNotLoggedIn
+				}
 				if reset, limited := r.LimitReset(); limited {
 					v.Health.ResetsAt = &reset
 				}
@@ -782,8 +961,17 @@ func (c *Component) WithHealth(ctx context.Context, machine string, list []assis
 // (ResolveLaunch: New Agent, tasks, the assistant's agent_start), which says it ran this one instead and why: no
 // launcher is swapped unsaid.
 func (c *Component) SignedInStandIn(ctx context.Context, machine, name string, list []proto.Launcher) string {
+	if proto.IsAgyAccountLauncher(name) {
+		return ""
+	}
 	now := time.Now()
-	if r, ok := c.LauncherHealth(ctx, machine, name); name == "" || !ok || !r.SignedOut(now) {
+	signedOut := false
+	if r, ok := c.LauncherHealth(ctx, machine, name); ok && r.SignedOut(now) {
+		signedOut = true
+	} else if e, ok := c.nativeAuth.getFresh(c.nativeAuthKeyFor(ctx, machine, name, ""), now); ok && e.state == assistantwire.LauncherAuthNotLoggedIn {
+		signedOut = true
+	}
+	if name == "" || !signedOut {
 		return ""
 	}
 	kind := ReplacementAgentKind(name, c.launcherKindOn(ctx, machine, name))
@@ -791,7 +979,7 @@ func (c *Component) SignedInStandIn(ctx context.Context, machine, name string, l
 		return ""
 	}
 	for _, l := range list {
-		if l.Name == name || !StartableLauncher(l) || l.RemoteAgent || ReplacementAgentKind(l.Name, cmp.Or(l.Agent, "claude")) != kind {
+		if l.Name == name || strings.HasPrefix(l.Name, "agy@") || !StartableLauncher(l) || l.RemoteAgent || ReplacementAgentKind(l.Name, cmp.Or(l.Agent, "claude")) != kind {
 			continue
 		}
 		if r, ok := c.LauncherHealth(ctx, machine, l.Name); ok && r.Unusable() {
@@ -840,12 +1028,16 @@ type UnhealthyLauncher struct {
 func UnhealthyUnavailable(lang i18n.Lang, where string, left []UnhealthyLauncher) []UnavailableLauncher {
 	out := make([]UnavailableLauncher, 0, len(left))
 	for _, l := range left {
+		notLoggedIn := l.Record.State == HealthNotLoggedIn || l.Record.Kind == ErrKindNotLoggedIn
 		reason := i18n.T(lang, UnhealthyReasonKey(l.Record.Kind), i18n.Args{"machine": where})
-		if line := textfmt.Clip(textfmt.OneLine(l.Record.Error), unhealthyLineMax); line != "" {
+		if line := textfmt.Clip(textfmt.OneLine(l.Record.Error), unhealthyLineMax); line != "" && !(notLoggedIn && strings.EqualFold(line, "not logged in")) {
 			reason = i18n.T(lang, "assistant-model_pick.unhealthy_with_error", i18n.Args{"reason": reason, "error": line})
 		}
 		v := UnavailableLauncher{Name: l.Name, DisplayName: l.DisplayName, Kind: "launcher",
 			Agent: cmp.Or(l.AgentType, l.Agent), Code: UnavailableUnhealthy, Reason: reason}
+		if notLoggedIn {
+			v.AuthStatus = assistantwire.LauncherAuthNotLoggedIn
+		}
 		if reset, limited := l.Record.LimitReset(); limited {
 			v.ResetsAt = &reset
 		}
@@ -857,25 +1049,18 @@ func UnhealthyUnavailable(lang i18n.Lang, where string, left []UnhealthyLauncher
 // unhealthyLineMax bounds the record's line in a picker row's reason; the record keeps the whole of it.
 const unhealthyLineMax = 160
 
+var unhealthyReasonKeys = map[string]string{
+	ErrKindAuth:        "assistant-model_pick.unhealthy_auth",
+	ErrKindModelRoute:  "assistant-model_pick.unhealthy_model_route",
+	ErrKindCLIOutdated: "assistant-model_pick.unhealthy_cli_outdated",
+	ErrKindTimeout:     "assistant-model_pick.unhealthy_timeout",
+	ErrKindUsageLimit:  "assistant-model_pick.unhealthy_usage_limit",
+	ErrKindUpstream:    "assistant-model_pick.unhealthy_upstream",
+	ErrKindOnboarding:  "assistant-model_pick.unhealthy_onboarding",
+	ErrKindNotLoggedIn: "assistant-model_pick.unhealthy_not_logged_in",
+}
+
 // UnhealthyReasonKey is the catalog key that words a failure class in a picker row; an unknown class is "other".
 func UnhealthyReasonKey(kind string) string {
-	switch kind {
-	case ErrKindAuth:
-		return "assistant-model_pick.unhealthy_auth"
-	case ErrKindModelRoute:
-		return "assistant-model_pick.unhealthy_model_route"
-	case ErrKindCLIOutdated:
-		return "assistant-model_pick.unhealthy_cli_outdated"
-	case ErrKindTimeout:
-		return "assistant-model_pick.unhealthy_timeout"
-	case ErrKindUsageLimit:
-		return "assistant-model_pick.unhealthy_usage_limit"
-	case ErrKindUpstream:
-		return "assistant-model_pick.unhealthy_upstream"
-	case ErrKindOnboarding:
-		return "assistant-model_pick.unhealthy_onboarding"
-	case ErrKindNotLoggedIn:
-		return "assistant-model_pick.unhealthy_not_logged_in"
-	}
-	return "assistant-model_pick.unhealthy_other"
+	return cmp.Or(unhealthyReasonKeys[kind], "assistant-model_pick.unhealthy_other")
 }

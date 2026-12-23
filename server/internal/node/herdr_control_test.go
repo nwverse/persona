@@ -1,3 +1,5 @@
+//go:build !node_shard || node_host
+
 package node
 
 import (
@@ -10,9 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistantskills"
-	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
 	"github.com/nwverse/persona/server/internal/testkit"
@@ -23,28 +22,6 @@ import (
 // prompted and how often, what is closed) and the parts of a command line that carry behaviour (assertAgentCommand).
 // The reads and polls in between, the node's reports to herdr, labels and the tab's environment (startenv_test.go)
 // are left to the node.
-
-const startID = "0e000000-0000-4000-8000-0000000000aa"
-
-// effectMethods are the herdr calls that change what the user's terminal shows or runs.
-var effectMethods = []string{"workspace.create", "tab.create", "pane.send_input", "pane.send_text", "pane.send_keys",
-	"agent.prompt", "pane.close", "tab.close"}
-
-// startTypedInto is the command a start typed into pane (pane.send_input's text, the start file's command): exactly one,
-// since a second would run a second Agent on the session.
-func startTypedInto(t *testing.T, f *fakeHerdr, pane string) string {
-	t.Helper()
-	var typed []string
-	for _, c := range callsOf(f, "pane.send_input") {
-		if c.Params["pane_id"] == pane {
-			typed = append(typed, str(c.Params["text"]))
-		}
-	}
-	if len(typed) != 1 {
-		t.Fatalf("%d start commands typed into %s, want 1:\n  %s", len(typed), pane, strings.Join(f.trace(), "\n  "))
-	}
-	return typed[0]
-}
 
 // resumeCommand is the command herdr was last given to resume pane's agent with (pane.report_agent_session's
 // resume_argv, `eval <command>`, herdrresume.go).
@@ -67,27 +44,6 @@ func resumeCommand(t *testing.T, f *fakeHerdr, pane string) string {
 	return cmd
 }
 
-// assertAgentCommand checks what a Claude Agent's command line does, not how it is laid out: it runs launcher, and
-// each flag of want (flag, value pairs) has that value, quoted by q as the command quotes it (shellQuote where typed,
-// dquote in herdr's resume command); a flag wanted with "" must be absent.
-func assertAgentCommand(t *testing.T, cmd, launcher string, q func(string) string, want ...string) {
-	t.Helper()
-	if !strings.Contains(cmd, " "+launcher+" ") {
-		t.Errorf("runs another launcher than %q: %s", launcher, cmd)
-	}
-	words := strings.Fields(cmd)
-	for i := 0; i+1 < len(want); i += 2 {
-		flag, value := want[i], want[i+1]
-		at := slices.Index(words, flag)
-		switch {
-		case value == "" && at >= 0:
-			t.Errorf("%s in %s", flag, cmd)
-		case value != "" && (at < 0 || at+1 >= len(words) || words[at+1] != q(value)):
-			t.Errorf("no %s %s in %s", flag, q(value), cmd)
-		}
-	}
-}
-
 // agentBounds are the flags that bound an Agent Persona starts with dir as the node's directory: Persona's settings
 // with its hooks, its MCP config, and the only tools the Agent may run without a card (ownToolsRule).
 func agentBounds(dir string) []string {
@@ -95,34 +51,8 @@ func agentBounds(dir string) []string {
 		"--allowedTools", ownToolsRule}
 }
 
-// startHerdr answers agent.get for pane as a claude in status, and a snapshot with no agents.
-func startHerdr(f *fakeHerdr, pane, status string) {
-	f.reply("agent.get", map[string]any{"agent": map[string]any{"agent": "claude", "agent_status": status, "pane_id": pane,
-		"tab_id": "tab-of-" + pane, "workspace_id": "ws-of-" + pane}})
-	f.reply("session.snapshot", snapshot(nil, nil, nil, nil))
-}
-
-// startCmd is the command a Claude start types into its herdr pane (and herdr's resume of it evals): the node's
-// directory in front and the assistant's environment left out (agentenv.go), herdr told the agent is Claude
-// (HERDR_AGENT), then the launcher with Persona's flags.
-func startCmd(launcher, args, dir string) string { return claudeCmd(launcher, args, dir, shellQuote) }
-
 // resumeCmd is startCmd as herdr's resume_argv says it (claudeResumeArgv): quoted without apostrophes.
 func resumeCmd(launcher, args, dir string) string { return claudeCmd(launcher, args, dir, dquote) }
-
-func claudeCmd(launcher, args, dir string, q func(string) string) string {
-	return inAgentEnv(dir, "HERDR_AGENT=claude "+launcher+" "+args+" --settings "+q(filepath.Join(dir, "claude-settings.json"))+
-		" --mcp-config "+q(filepath.Join(dir, "mcp.json"))+" --allowedTools "+q(ownToolsRule), q)
-}
-
-// ownToolsRule is the --allowedTools of a Claude Agent Persona starts without its plugin: the Agent's own Persona tools
-// under both registered names (agentAllowedTools); with the plugin the no-ask rule of the current version's office
-// script follows (pluginToolsRule).
-var ownToolsRule = strings.Join(compat.MCPAllowedToolNames(assistantwire.AgentOwnTools, true), ",")
-
-func pluginToolsRule(dir string) string {
-	return ownToolsRule + ",Bash(sh " + filepath.Join(assistantskills.PluginPath(filepath.Join(dir, "agent-plugin")), "skills", "persona-office", "scripts", "office.sh") + " *)"
-}
 
 // resumeHeld are the two reports that give herdr the pane's resume command (herdrresume.go): any stale Persona
 // authority cleared so herdr's screen detection decides state (#4657), then the session with eval of cmd as resume_argv.
@@ -136,51 +66,6 @@ func resumeHeldAgent(agent, pane, id, cmd string) [2]string {
 		call("pane.report_agent_session", map[string]any{"pane_id": pane, "source": resumeSource, "agent": agent, "seq": 8,
 			"agent_session_id": id, "resume_argv": []string{"eval", cmd}}),
 	}
-}
-
-func readVisible(pane string) string {
-	return call("pane.read", map[string]any{"pane_id": pane, "source": "visible", "lines": 60})
-}
-
-func readANSI(pane string) string {
-	return call("pane.read", map[string]any{"pane_id": pane, "source": "visible", "lines": 60, "format": "ansi", "strip_ansi": false})
-}
-
-func agentGet(pane string) string { return call("agent.get", map[string]any{"target": pane}) }
-
-func paneGet(pane string) string { return call("pane.get", map[string]any{"pane_id": pane}) }
-
-func sendKeys(pane string, keys ...string) string {
-	return call("pane.send_keys", map[string]any{"pane_id": pane, "keys": keys})
-}
-
-// waitCalls waits until the fake has recorded at least n calls of method.
-func waitCalls(t *testing.T, f *fakeHerdr, method string, n int) {
-	t.Helper()
-	deadline := time.Now().Add(15 * time.Second)
-	for len(f.trace(method)) < n {
-		if time.Now().After(deadline) {
-			t.Fatalf("waited for %d %s calls; got:\n  %s", n, method, strings.Join(f.trace(), "\n  "))
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
-}
-
-// waitReports waits until the resume report for pane has completed its per-pane turn. It follows the actual
-// asynchronous work rather than sleeping for a guessed amount of time before asserting that nothing was sent.
-func waitReports(n *Node, pane string) {
-	unlock := n.resumes.lock(pane)
-	unlock()
-}
-
-func personaDir(home string) string { return filepath.Join(home, ".persona") }
-
-func mkdir(t *testing.T, p string) string {
-	t.Helper()
-	if err := os.MkdirAll(p, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	return p
 }
 
 // session.start (async, the app's path): a new tab, not focused, in the workspace named after the directory and in
@@ -238,8 +123,12 @@ func TestHerdrStartInTheProjectsWorkspace(t *testing.T) {
 
 // No workspace for the directory: one is made there, not focused; a resume (session.start with resume_session_id,
 // answered when ready) runs the launcher with --resume and prompts no first message, and herdr's restore resumes it
-// through the same launcher (#1879).
+// through the same launcher (#1879). The transcript is one Persona did not start, so the resumed session keeps that
+// attribution (StartedByPersona false) while its launcher names the process Persona runs: a same-ID resume keeps the
+// original session's attribution (#29071's open choice, made by #29959 and kept by the owner on 2026-12-12 at 19:54
+// UTC+8, #30316).
 func TestHerdrStartCreatesTheWorkspaceAndResumes(t *testing.T) {
+	knownProbes(t, "work_claude")
 	n, f, home := herdrNode(t)
 	cwd := mkdir(t, filepath.Join(home, "fresh"))
 	writeTranscript(t, home, cwd, startID, time.Now(),
@@ -256,7 +145,7 @@ func TestHerdrStartCreatesTheWorkspaceAndResumes(t *testing.T) {
 		t.Fatal(err)
 	}
 	if s := decodeSessions(t, []any{res["session"]})[0]; s.SessionID != startID || s.PaneID != "w7:p1" || s.Status != proto.StatusDone ||
-		s.SpaceKind != "herdr" || !s.StartedByPersona || s.Launcher != "work_claude" {
+		s.SpaceKind != "herdr" || s.StartedByPersona || s.Launcher != "work_claude" {
 		t.Errorf("session %+v", s)
 	}
 	if spaces := callsOf(f, "workspace.create"); len(spaces) != 1 || spaces[0].Params["cwd"] != cwd || spaces[0].Params["focus"] != false {
@@ -541,6 +430,7 @@ func TestHerdrResumeWithoutTranscriptDropsTaskInstructionsAndKeepsSpaceFolder(t 
 	}
 
 	t.Run("fallback channel bare resume succeeds without kept instructions", func(t *testing.T) {
+		knownProbes(t, "fallback_wrapper")
 		const run = "0a1b2c3d-7777-4f60-8a7b-9c0d1e2f3a43"
 		const rules = "Keep the health scope"
 		n, f, home := herdrNode(t)
@@ -619,7 +509,7 @@ func TestHerdrResumeWithoutTranscriptDropsTaskInstructionsAndKeepsSpaceFolder(t 
 func TestHerdrOwnersResumeOfAHealthRunIsUnchecked(t *testing.T) {
 	const run = "0a1b2c3d-7777-4f60-8a7b-9c0d1e2f3a41"
 	n, f, home := herdrNode(t)
-	charts := mkdir(t, filepath.Join(home, ".persona", "health", "charts"))
+	charts := mkdir(t, filepath.Join(home, ".persona", "health", "work", "charts"))
 	writeTranscript(t, home, charts, run, time.Now().Add(-9*24*time.Hour),
 		`{"type":"user","timestamp":"2026-11-05T07:31:12Z","cwd":"`+charts+`","message":{"role":"user","content":"chart it"}}`)
 	f.reply("workspace.list", map[string]any{"workspaces": []any{}})
@@ -710,13 +600,6 @@ func TestHerdrStartFailsWhenTheTabCannotBeMade(t *testing.T) {
 	if typed := f.trace("pane.send_input", "pane.send_text", "pane.send_keys", "agent.prompt"); len(typed) != 0 {
 		t.Errorf("typed with no tab: %v", typed)
 	}
-}
-
-// withStartWaits shortens how long n's starts wait for the shell to run claude, then for claude's input box. Set on n
-// before its first start, not on package variables: a start another test left running still reads its own node's.
-func withStartWaits(n *Node, start, ready time.Duration) {
-	n.claudeStart, n.claudeReady = start, ready
-	n.readyPoll = 0 // timing-sensitive tests keep the production cadence
 }
 
 // A busy machine's shell takes longer than claude's whole ready wait to run claude (#1396: ~/.zshrc took 54 s with a
@@ -1030,6 +913,7 @@ func TestHerdrSendResumesAnOfflineSession(t *testing.T) {
 // resumed with the launcher the hub sends ("New Agent"'s), not plain claude; the launcher Persona started it with
 // still wins over the hub's.
 func TestHerdrSendResumesWithTheHubsLauncher(t *testing.T) {
+	probedLaunchers(t, map[string]string{"work": "claude", "mine": "claude"})
 	for _, tc := range []struct {
 		name, recorded, want string
 	}{
@@ -1058,11 +942,11 @@ func TestHerdrSendResumesWithTheHubsLauncher(t *testing.T) {
 	}
 }
 
-// session.keys: pre_keys first (their own send_keys), then the text, then the keys; session.interrupt is esc.
+// session.keys: pre_keys first (their own send_keys), then the text, then the keys; session.interrupt is esc while running.
 // A session herdr does not have is refused with nothing pressed.
 func TestHerdrKeysWithPreKeys(t *testing.T) {
 	n, f, _ := herdrNode(t)
-	seedAgents(t, n, f, claudeAgent(sidA, proto.StatusIdle, "w1:p1", "w1:t1", "w1", "/tmp/k", ""))
+	seedAgents(t, n, f, claudeAgent(sidA, proto.StatusWorking, "w1:p1", "w1:t1", "w1", "/tmp/k", ""))
 	if _, err := request(t, n, "session.keys", map[string]any{"session_id": sidA, "pre_keys": []string{"down", "down"},
 		"text": "other answer", "keys": []string{"enter"}}); err != nil {
 		t.Fatal(err)
@@ -1161,16 +1045,6 @@ func TestHerdrEditQueue(t *testing.T) {
 		t.Fatal("nothing queued")
 	}
 	assertTrace(t, f.trace(effectMethods...), nil)
-}
-
-func strs(v any) []string {
-	var out []string
-	if l, ok := v.([]any); ok {
-		for _, s := range l {
-			out = append(out, str(s))
-		}
-	}
-	return out
 }
 
 // session.rename of a live session sends /rename for the title, on one line, once the box checks out as for any

@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistant/schedulewatch"
+	"github.com/nwverse/persona/server/internal/assistant/sharedelegation"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -59,6 +60,9 @@ type StartGrant struct {
 func (t Task) GrantBasis(binding ...assistantwire.ModelBinding) string {
 	parts := []string{strings.TrimSpace(t.Prompt), t.MachineID, t.SessionID, t.Space,
 		strconv.FormatBool(t.Facts), strconv.FormatBool(t.Report)}
+	if t.EveryRunNotice || t.Push != PushEvery {
+		parts = append(parts, "push", t.Push, strconv.FormatBool(t.EveryRunNotice))
+	}
 	// An owner can turn a literal example into a selected reference without changing its bytes.
 	if t.PromptSelections {
 		parts = append(parts, "prompt_selections")
@@ -78,6 +82,37 @@ func (t Task) GrantBasis(binding ...assistantwire.ModelBinding) string {
 	}
 	sum := sha256.Sum256([]byte(strings.Join(parts, "\x00")))
 	return hex.EncodeToString(sum[:])
+}
+
+// ScheduledBriefingAllowed: the task's own first-turn notify_user is a scheduled briefing delivery, and the hub may
+// let it through push grading. An owner-approved every-run notice stays valid only while the task is what the owner
+// approved, and a built-in morning / evening routine with facts is allowed in its default shape.
+func (t Task) ScheduledBriefingAllowed() bool {
+	if t.PushesOnlyAsked() || t.PageID != "" || !(t.EveryRunNotice || t.Facts) {
+		return false
+	}
+	if t.NoticeGrant != "" && t.NoticeGrant == t.NoticeBasis() {
+		return true
+	}
+	if t.ID == "morning" || t.ID == "evening" {
+		for _, lang := range []i18n.Lang{i18n.ZhHans, i18n.En, i18n.Ja} {
+			for _, builtIn := range TasksFrom(DefaultRoutines(lang), nil) {
+				if t.ID == builtIn.ID && t.NoticeBasis() == builtIn.NoticeBasis() {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// NoticeBasis names the task configuration a scheduled-briefing notice grant is given under: changing any of these
+// drops the grant rather than letting an unapproved edit keep the exemption.
+func (t Task) NoticeBasis() string {
+	config, _ := json.Marshal([]any{t.ID, t.Title, t.GrantBasis(), t.Repeat, t.Time, t.Weekdays,
+		t.Cron, t.EveryMinutes, t.Inbox, t.TodoID, t.Delivery})
+	digest := sha256.Sum256(config)
+	return hex.EncodeToString(digest[:])
 }
 
 // GrantEligible: t's rounds can use a grant at all (and its cards offer one): nothing the hub adds to their prompt
@@ -113,6 +148,9 @@ func dropEditedTaskGrants(previous, tasks []Task) {
 		if old, ok := bases[tasks[i].ID]; ok && tasks[i].StartGrant != nil && old != tasks[i].GrantBasis() {
 			tasks[i].StartGrant = nil
 		}
+		if tasks[i].NoticeGrant != "" && tasks[i].NoticeGrant != tasks[i].NoticeBasis() {
+			tasks[i].NoticeGrant = ""
+		}
 	}
 }
 
@@ -130,7 +168,7 @@ func (c *Component) TaskGrantBasis(ctx context.Context, t Task) (string, error) 
 	if record.Binding == (assistantwire.ModelBinding{}) {
 		return t.GrantBasis(), nil
 	}
-	base, err := c.TaskModelBaseline(ctx, c.TaskMachine(ctx, t))
+	base, err := c.TaskModelBaseline(ctx, t.ID, c.TaskMachine(ctx, t))
 	if err != nil {
 		return "", err
 	}
@@ -260,9 +298,22 @@ func (c *Component) ScheduleGrantRoutes() {
 // schedRound is a round the hub sent for scheduled task task into a conversation: what task_plan from that
 // conversation checks its turn against (scheduledRoundOf). In memory only: after a hub restart a round's plan asks.
 type schedRound struct {
-	Task  string `json:"-"`
-	at    time.Time
-	basis string
+	Task     string `json:"-"`
+	runID    string
+	at       time.Time
+	basis    string
+	label    string
+	briefing bool
+}
+
+func (r schedRound) matchesRun(run ScheduleRun) bool {
+	if r.Task != run.RefID {
+		return false
+	}
+	if r.runID != "" {
+		return r.runID == run.ID
+	}
+	return r.at.Equal(run.At)
 }
 
 // RoundTTL bounds how long after it was sent a round's turn may still hand out work under its schedule's grant.
@@ -271,7 +322,11 @@ const RoundTTL = 2 * time.Hour
 func RoundKey(machine, session string) string { return machine + "\x00" + session }
 
 // NoteRound records that the hub is sending a round of task into session on machine.
-func (c *Component) NoteRound(machine, session, task, basis string, at time.Time) {
+func (c *Component) NoteRound(machine, session, task, basis string, at time.Time, snapshot ...Task) {
+	c.noteRunRound(machine, session, task, basis, "", at, snapshot...)
+}
+
+func (c *Component) noteRunRound(machine, session, task, basis, runID string, at time.Time, snapshot ...Task) {
 	if machine == "" || session == "" {
 		return
 	}
@@ -281,24 +336,48 @@ func (c *Component) NoteRound(machine, session, task, basis string, at time.Time
 		c.sched.rounds = map[string][]schedRound{}
 	}
 	k := RoundKey(machine, session)
-	// Its own earlier round there is over by now (one round of a task at a time, sched.begin): this one replaces it.
+	// The latest occurrence owns the live round even while the previous watcher is still settling.
 	list := slices.DeleteFunc(c.sched.rounds[k], func(r schedRound) bool { return r.Task == task || at.Sub(r.at) > RoundTTL })
-	c.sched.rounds[k] = append(list, schedRound{Task: task, at: at, basis: basis})
+	round := schedRound{Task: task, runID: runID, at: at, basis: basis}
+	if len(snapshot) == 1 && snapshot[0].ID == task {
+		round.label = snapshot[0].Label()
+		round.briefing = snapshot[0].ScheduledBriefingAllowed()
+	}
+	c.sched.rounds[k] = append(list, round)
 }
 
-// EndRound forgets task's round in session once its turn ended (watchScheduledRun), and its clean mark.
-func (c *Component) EndRound(machine, session, task string) {
+// ScheduledBriefingTurn reports whether the turn under way in session on machine is a scheduled briefing's own first
+// turn, whose notify_user may carry the scheduled-briefing grading exemption.
+func (c *Component) ScheduledBriefingTurn(ctx context.Context, machine, session string) bool {
+	round, ok := c.LiveRound(machine, session, time.Now())
+	if !ok || !round.briefing {
+		return false
+	}
+	items, ok := c.host.LastTurnItems(ctx, machine, session)
+	if !ok {
+		return false
+	}
+	_, turn := splitLastTurn(items)
+	return RoundTurn(turn, round.at, round.label)
+}
+
+// EndRound forgets the round and its clean mark. A watcher supplies its run so cleanup cannot end its replacement.
+func (c *Component) EndRound(machine, session, task string, watched ...ScheduleRun) {
 	c.sched.Mu.Lock()
 	defer c.sched.Mu.Unlock()
+	k := RoundKey(machine, session)
+	rounds := c.sched.rounds[k]
+	if len(watched) > 0 && !slices.ContainsFunc(rounds, func(r schedRound) bool { return r.matchesRun(watched[0]) }) {
+		return
+	}
 	if c.sched.Clean[session] == task {
 		delete(c.sched.Clean, session)
 	}
-	k := RoundKey(machine, session)
 	if c.sched.EndedRounds == nil {
 		c.sched.EndedRounds = map[string]time.Time{}
 	}
 	c.sched.EndedRounds[k] = time.Now().UTC()
-	list := slices.DeleteFunc(c.sched.rounds[k], func(r schedRound) bool { return r.Task == task })
+	list := slices.DeleteFunc(rounds, func(r schedRound) bool { return r.Task == task })
 	if len(list) == 0 {
 		delete(c.sched.rounds, k)
 		return
@@ -340,8 +419,12 @@ func (c *Component) roundUnderWay(machine, session string) bool {
 func (c *Component) LiveRound(machine, session string, now time.Time) (schedRound, bool) {
 	c.sched.Mu.Lock()
 	defer c.sched.Mu.Unlock()
+	return c.sched.liveRoundLocked(machine, session, now)
+}
+
+func (sc *Schedule) liveRoundLocked(machine, session string, now time.Time) (schedRound, bool) {
 	var live []schedRound
-	for _, r := range c.sched.rounds[RoundKey(machine, session)] {
+	for _, r := range sc.rounds[RoundKey(machine, session)] {
 		if now.Sub(r.at) <= RoundTTL {
 			live = append(live, r)
 		}
@@ -356,6 +439,15 @@ func (c *Component) LiveRound(machine, session string, now time.Time) (schedRoun
 // (liveRound) and what the conversation says (its latest turn began with that task's own scheduled prompt, sent after
 // the round began, and no other message came into it). "" for every other turn.
 func (c *Component) ScheduledRoundOf(ctx context.Context, machine, session string) (task Task, ok bool) {
+	return c.scheduledRoundFor(ctx, machine, session, true)
+}
+
+// ScheduledInboxTask resolves the scheduled task owning the active turn's prompt for inbox destination defaults.
+func (c *Component) ScheduledInboxTask(ctx context.Context, machine, session string) (task Task, ok bool) {
+	return c.scheduledRoundFor(ctx, machine, session, false)
+}
+
+func (c *Component) scheduledRoundFor(ctx context.Context, machine, session string, verifyBasis bool) (task Task, ok bool) {
 	r, ok := c.LiveRound(machine, session, time.Now())
 	if !ok {
 		return Task{}, false
@@ -364,11 +456,13 @@ func (c *Component) ScheduledRoundOf(ctx context.Context, machine, session strin
 	if !ok {
 		return Task{}, false
 	}
-	basis, err := c.TaskGrantBasis(ctx, t)
-	if err != nil || basis != r.basis {
-		return Task{}, false
+	if verifyBasis {
+		basis, err := c.TaskGrantBasis(ctx, t)
+		if err != nil || basis != r.basis {
+			return Task{}, false
+		}
+		t.RunGrantBasis = r.basis
 	}
-	t.RunGrantBasis = r.basis
 	items, read := c.host.LastTurnItems(ctx, machine, session)
 	if !read {
 		return Task{}, false
@@ -504,14 +598,26 @@ func planCall(it proto.Item) bool {
 	return ok && i > 0 && compat.IsMCPServer(strings.TrimPrefix(rest[:i], "plugin_")) && compat.Tool(rest[i+2:]) == "task_plan"
 }
 
-// scheduledTurn: the latest turn in items began with a scheduled task's prompt (no owner's message started it).
+// scheduledTurn: the latest turn in items began with a scheduled/automated prompt (no owner's message started it).
 func scheduledTurn(items []proto.Item) bool {
 	_, turn := splitLastTurn(items)
-	if len(turn) == 0 {
-		return false
+	return len(turn) > 0 && isScheduledTurnFirstItem(turn[0])
+}
+
+func isScheduledTurnFirstItem(first proto.Item) bool {
+	if first.Wake {
+		return true
 	}
-	src := prompts.ItemSource(turn[0])
-	return src != nil && (src.Kind == proto.SourcePatrol || src.Kind == proto.SourceFollowup)
+	if src := prompts.ItemSource(first); src != nil {
+		switch src.Kind {
+		case proto.SourcePatrol, proto.SourceFollowup, proto.SourceScheduledTask,
+			proto.SourceAutoContinue, proto.SourceWeeklyReview, proto.SourceOwnerWordsProgress,
+			proto.SourceMeeting, proto.SourceExtension, proto.SourceNotice,
+			proto.SourceConversation, proto.SourceSideConversation, proto.SourceSupervision:
+			return true
+		}
+	}
+	return first.Injected != nil && prompts.ItemSource(first) == nil
 }
 
 // ScheduleGrantKinds are the kinds the live grant of t, whose round task_plan is called in, lets start without the
@@ -549,15 +655,88 @@ func (c *Component) ScheduledTask(ctx context.Context, id string) (Task, bool) {
 	return Task{}, false
 }
 
-// InScheduledTurn: task_plan from session on machine is called in a turn a scheduled task started, as the hub knows it
-// (a round under way there) or as the conversation says (its latest turn began with a scheduled prompt: after a hub
-// restart too). A conversation its own machine cannot read back to it is taken as the ordinary turn it almost always is.
-func (c *Component) InScheduledTurn(ctx context.Context, machine, session string) bool {
-	if c.roundUnderWay(machine, session) {
-		return true
+// TurnProvenance is the three-state origin of a conversation's latest turn.
+type TurnProvenance struct{ kind uint8 }
+
+var (
+	TurnUnknown     = TurnProvenance{0}
+	TurnInteractive = TurnProvenance{1}
+	TurnScheduled   = TurnProvenance{2}
+)
+
+type turnProvenanceCtxKey struct{}
+
+type cachedTurnProvenance struct {
+	machine string
+	session string
+	prov    TurnProvenance
+}
+
+// WithTurnProvenance caches one turn-provenance lookup on ctx for downstream checks within the same request.
+func WithTurnProvenance(ctx context.Context, machine, session string, prov TurnProvenance) context.Context {
+	return context.WithValue(ctx, turnProvenanceCtxKey{}, cachedTurnProvenance{machine: machine, session: session, prov: prov})
+}
+
+// TurnProvenance classifies the latest turn of session on machine as TurnScheduled (active round or
+// definite scheduled/automated prompt, even on a capped page), TurnInteractive (verified non-empty,
+// complete, non-truncated ordinary user prompt), or TurnUnknown (unreadable, empty, partial/fallback,
+// truncated, or unrecognized source).
+func (c *Component) TurnProvenance(ctx context.Context, machine, session string) TurnProvenance {
+	if session == "" {
+		return TurnUnknown
 	}
-	items, ok := c.host.LastTurnItems(ctx, machine, session)
-	return ok && scheduledTurn(items)
+	if cached, ok := ctx.Value(turnProvenanceCtxKey{}).(cachedTurnProvenance); ok && cached.machine == machine && cached.session == session {
+		return cached.prov
+	}
+	if c.roundUnderWay(machine, session) || c.CleanRoundSession(session) {
+		return TurnScheduled
+	}
+	var res struct {
+		Items    []proto.Item `json:"items"`
+		Partial  bool         `json:"partial"`
+		Fallback bool         `json:"fallback"`
+	}
+	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if err := c.host.Call(cctx, machine, assistantwire.DeviceSessionItems, map[string]any{
+		"session_id": session, "turns": 1, "lazy_images": true,
+	}, &res); err != nil {
+		return TurnUnknown
+	}
+	if len(res.Items) == 0 {
+		return TurnUnknown
+	}
+	_, turn := splitLastTurn(res.Items)
+	if len(turn) == 0 {
+		return TurnUnknown
+	}
+	first := turn[0]
+	// Preserve definite unattended / scheduled provenance BEFORE treating a 2,000-item page cap as unknown.
+	if !res.Partial && !res.Fallback && isScheduledTurnFirstItem(first) {
+		return TurnScheduled
+	}
+	if res.Partial || res.Fallback || len(res.Items) >= sharedelegation.HandoffTurnMost {
+		return TurnUnknown
+	}
+	if first.Role != "user" || first.Queued || (first.Kind != proto.KindText && first.Kind != proto.KindImage) {
+		return TurnUnknown
+	}
+	if first.Kind == proto.KindText && strings.TrimSpace(first.Text) == "" {
+		return TurnUnknown
+	}
+	if isScheduledTurnFirstItem(first) {
+		return TurnScheduled
+	}
+	if first.Source != nil || first.Injected != nil || first.From != "" || first.Task != nil || prompts.ItemSource(first) != nil {
+		return TurnUnknown
+	}
+	return TurnInteractive
+}
+
+// InScheduledTurn reports whether session on machine is definitely in a scheduled turn (active round or
+// transcript-confirmed patrol/follow-up prompt).
+func (c *Component) InScheduledTurn(ctx context.Context, machine, session string) bool {
+	return c.TurnProvenance(ctx, machine, session) == TurnScheduled
 }
 
 // ClaudeConversation: session on machine is not known to run another agent than Claude Code, the only one whose

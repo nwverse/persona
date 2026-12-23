@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import fixture from "../../../../spec/fixtures/hub-upgrade/events.json";
 import { initI18n } from "../../i18n";
 import { ApiError } from "../../lib/api";
+import { dropToastsSaying, Toasts } from "../../ui/atoms";
 import {
   type HubUpdateBackup,
   type HubUpdateEvent,
@@ -20,6 +21,7 @@ import {
 import {
   groupUpgradeChecks,
   hasHubUpgradeDisplay,
+  hasInitiatingClientIncompatibility,
   hubUpgradeGateReason,
 } from "./HubUpgradeStatus";
 
@@ -158,6 +160,20 @@ describe("HubUpgradeStatus helpers", () => {
     expect(groups[1].checks.map((c) => c.category)).toEqual(["extension", "api_mcp"]);
     expect(groups[2].checks.map((c) => c.category)).toEqual(["config"]);
   });
+
+  it("detects initiating_client incompatibility in upgrade.checks", () => {
+    expect(hasInitiatingClientIncompatibility(undefined)).toBe(false);
+    expect(hasInitiatingClientIncompatibility({
+      epoch: EPOCH,
+      revision: 1,
+      checks: [{ category: "client", severity: "warning", code: "client_incompatible", affected: ["active_clients", "offline_clients"], next_step: "update_client" }],
+    })).toBe(false);
+    expect(hasInitiatingClientIncompatibility({
+      epoch: EPOCH,
+      revision: 2,
+      checks: [{ category: "client", severity: "warning", code: "client_incompatible", affected: ["initiating_client"], next_step: "update_client" }],
+    })).toBe(true);
+  });
 });
 
 describe("Settings › Hub controlled upgrade status UI", () => {
@@ -169,7 +185,7 @@ describe("Settings › Hub controlled upgrade status UI", () => {
     onGetUpdate = getStatus;
 
     await mount(status);
-    expect(host.textContent).toContain("This hub is too old to check and update its version here.");
+    expect(host.textContent).toContain("This Persona server is too old to check and update its version here.");
     expect(button("Check for updates")).toBeUndefined();
 
     if (trigger === "reconnect") {
@@ -183,22 +199,35 @@ describe("Settings › Hub controlled upgrade status UI", () => {
     }
 
     expect(getStatus).toHaveBeenCalledTimes(2);
-    expect(host.textContent).not.toContain("This hub is too old to check and update its version here.");
+    expect(host.textContent).not.toContain("This Persona server is too old to check and update its version here.");
     expect(button("Check for updates")?.disabled).toBe(false);
-    expect(button("Update hub")?.disabled).toBe(false);
+    expect(button("Update Persona server")?.disabled).toBe(false);
   });
 
   it("renders zero extra DOM for legacy Hubs without upgrade and for empty upgrade snapshots", async () => {
     await mount(baseStatus({ upgrade: undefined }));
     expect(updateCard().querySelector("[data-upgrade-status]")).toBeNull();
     expect(updateCard().querySelector("[data-upgrade-gate-reason]")).toBeNull();
-    expect(button("Update hub")?.disabled).toBe(false);
+    expect(button("Update Persona server")?.disabled).toBe(false);
     expect(button("Check for updates")?.disabled).toBe(false);
 
     await pushHubUpdate(baseStatus({ upgrade: { epoch: EPOCH, revision: 1, checks: [] } }), false);
     expect(updateCard().querySelector("[data-upgrade-status]")).toBeNull();
     expect(updateCard().querySelector("[data-upgrade-gate-reason]")).toBeNull();
-    expect(button("Update hub")?.disabled).toBe(false);
+    expect(button("Update Persona server")?.disabled).toBe(false);
+  });
+
+  it("blocks an unknown upgrade risk even when the Hub allows updates and sends no checks", async () => {
+    await mount(baseStatus({
+      upgrade: { epoch: EPOCH, revision: 1, risk: "future_database_lock" as HubUpgradeStatus["risk"] },
+    }));
+
+    const update = button("Update Persona server")!;
+    const reason = updateCard().querySelector("[data-upgrade-gate-reason]")!;
+    expect(update.disabled).toBe(true);
+    expect(reason.textContent).toBe("This update is blocked by a safety check and cannot be skipped.");
+    expect(update.getAttribute("aria-describedby")).toBe(reason.id);
+    expect(button("Check for updates")?.disabled).toBe(false);
   });
 
   it("renders tiered blocking, warning, and info checks across all five categories and gates Update hub", async () => {
@@ -275,12 +304,12 @@ describe("Settings › Hub controlled upgrade status UI", () => {
     expect(panel.textContent).toContain("Clients");
     expect(panel.textContent).toContain("API & MCP");
     expect(panel.textContent).toContain("Configuration");
-    expect(panel.textContent).toContain("Affected: Hub database, Assistant database");
+    expect(panel.textContent).toContain("Affected: Persona server database, Assistant database");
     expect(panel.textContent).toContain("Affected: Active clients, Offline clients");
-    expect(panel.textContent).toContain("Affected: Hub API, MCP tools");
+    expect(panel.textContent).toContain("Affected: Persona server API, MCP tools");
     expect(panel.textContent).toContain("Check backup storage, permissions, and free disk space before retrying.");
 
-    const updateBtn = button("Update hub")!;
+    const updateBtn = button("Update Persona server")!;
     expect(updateBtn.disabled).toBe(true);
     const gateReason = updateCard().querySelector("[data-upgrade-gate-reason]")!;
     expect(gateReason.textContent).toContain("Resolve 2 blocking issues above before updating.");
@@ -298,7 +327,34 @@ describe("Settings › Hub controlled upgrade status UI", () => {
     onCheck = () => baseStatus({ upgrade: { epoch: EPOCH, revision: 2, candidate_id: CANDIDATE, checks: [] } });
     await act(async () => checkBtn.click());
     expect(updateCard().querySelector("[data-upgrade-status]")).toBeNull();
-    expect(button("Update hub")?.disabled).toBe(false);
+    expect(button("Update Persona server")?.disabled).toBe(false);
+  });
+
+  it.each([
+    ["database_incompatible", "This version cannot be installed until its compatibility checks are resolved."],
+    ["check_required", "The compatibility check could not finish."],
+  ] as const)("keeps candidate check %s separate from missing source guidance", async (code, error) => {
+    await mount(baseStatus({
+      source: "beta",
+      can_update: false,
+      error,
+      upgrade: { epoch: EPOCH, revision: 1, candidate_id: CANDIDATE, risk: "hard_block", checks: [
+        { category: code === "check_required" ? "config" : "db", severity: "blocking", code, next_step: "review_update" },
+      ] },
+    }));
+
+    expect(updateCard().textContent).toContain("v2.0.0");
+    expect(updateCard().querySelector('[role="alert"]')?.textContent).toContain(error);
+    expect(updateCard().textContent).not.toMatch(/update\.url|automatic updates/i);
+    expect(host.textContent).not.toContain("Checking isn't available for this source.");
+    expect(button("Update Persona server")).toBeUndefined();
+
+    const check = button("Check for updates")!;
+    expect(check.disabled).toBe(false);
+    onCheck = () => baseStatus({ source: "beta", upgrade: { epoch: EPOCH, revision: 2, checks: [] } });
+    await act(async () => check.click());
+    expect(updateApi.mock.calls.some(([path]) => path === "/hub/update/check")).toBe(true);
+    expect(button("Update Persona server")?.disabled).toBe(false);
   });
 
   it("keeps Update hub enabled when only warning and info checks are present", async () => {
@@ -316,7 +372,7 @@ describe("Settings › Hub controlled upgrade status UI", () => {
 
     expect(updateCard().querySelector("[data-upgrade-status]")).not.toBeNull();
     expect(updateCard().querySelector("[data-upgrade-gate-reason]")).toBeNull();
-    const updateBtn = button("Update hub")!;
+    const updateBtn = button("Update Persona server")!;
     expect(updateBtn.disabled).toBe(false);
 
     await act(async () => updateBtn.click());
@@ -396,7 +452,7 @@ describe("Settings › Hub controlled upgrade status UI", () => {
     // Recovery blocked: shows alert guidance, disables Update hub, keeps Check for updates enabled.
     await pushHubUpdate(baseStatus({
       state: "failed",
-      error: "The hub needs recovery. Check the recovery instructions on the hub machine.",
+      error: "The Persona server needs recovery. Check the recovery instructions on the computer running the Persona server.",
       upgrade: {
         epoch: EPOCH,
         revision: 7,
@@ -408,11 +464,11 @@ describe("Settings › Hub controlled upgrade status UI", () => {
     expect(recoveryAlert.getAttribute("role")).toBe("alert");
     expect(recoveryAlert.textContent).toContain("Automatic rollback is blocked");
     expect(recoveryAlert.textContent).toContain("Do not force a downgrade.");
-    expect(recoveryAlert.textContent).toContain("Inspect the local recovery checklist on the hub machine.");
-    expect(button("Update hub")?.disabled).toBe(true);
+    expect(recoveryAlert.textContent).toContain("Inspect the local recovery checklist on the computer running the Persona server.");
+    expect(button("Update Persona server")?.disabled).toBe(true);
     expect(button("Check for updates")?.disabled).toBe(false);
     expect(updateCard().querySelector("[data-upgrade-gate-reason]")?.textContent).toContain(
-      "Updating is disabled until recovery is completed on the hub machine.",
+      "Updating is disabled until recovery is completed on the computer running the Persona server.",
     );
   });
 
@@ -463,7 +519,7 @@ describe("Settings › Hub controlled upgrade status UI", () => {
         expect(updateCard().querySelector("[data-upgrade-status]")).not.toBeNull();
       }
       if (sample.name === "candidate checks" || sample.name === "recovery") {
-        expect(button("Update hub")?.disabled).toBe(true);
+        expect(button("Update Persona server")?.disabled).toBe(true);
         expect(button("Check for updates")?.disabled).toBe(false);
       }
     }
@@ -550,7 +606,7 @@ describe("Settings › Hub controlled upgrade status UI", () => {
     expect(folderInput.value).toBe("/srv/private-backups");
     expect(updateCard().textContent).toContain("Authorized candidate release notes");
     expect(updateCard().querySelector('[data-upgrade-category="db"]')).not.toBeNull();
-    expect(button("Update hub")?.disabled).toBe(true);
+    expect(button("Update Persona server")?.disabled).toBe(true);
 
     // A newer push overtakes the in-flight GET refresh; when the stale GET resolves later it must not revert the UI.
     const staleResolve = resolveRefresh;
@@ -665,5 +721,332 @@ describe("Settings › Hub controlled upgrade status UI", () => {
       await act(async () => root.unmount());
       root = createRoot(host);
     }
+  });
+
+  it("does not show a false copied toast when copying a Docker update command fails", async () => {
+    await initI18n("en");
+    dropToastsSaying("Copied");
+    dropToastsSaying("Couldn't copy");
+    const prevClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    const prevExecCommand = document.execCommand;
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText: vi.fn(async () => { throw new Error("denied"); }) },
+    });
+    document.execCommand = vi.fn(() => false);
+    try {
+      current = baseStatus({ channel: "docker", can_update: false });
+      await act(async () => root.render(<><HubSettings /><Toasts /></>));
+      const copyBtn = updateCard().querySelector<HTMLButtonElement>('button[aria-label="Copy"]');
+      expect(copyBtn).not.toBeNull();
+      await act(async () => {
+        copyBtn!.click();
+        await Promise.resolve();
+      });
+      const toasts = [...document.querySelectorAll('[aria-live="polite"] > div')].map((el) => el.textContent);
+      expect(toasts).toEqual(["Couldn't copy"]);
+    } finally {
+      if (prevClipboard) Object.defineProperty(navigator, "clipboard", prevClipboard);
+      else Reflect.deleteProperty(navigator, "clipboard");
+      document.execCommand = prevExecCommand;
+      act(() => {
+        dropToastsSaying("Copied");
+        dropToastsSaying("Couldn't copy");
+      });
+    }
+  });
+
+  it("shows affected devices (online first, long-offline collapsed), opens confirmation dialog, and sends confirm_client_compat", async () => {
+    const compatStatus = baseStatus({
+      auto: true,
+      confirm_client_compat: "tok-confirm-1",
+      upgrade: {
+        epoch: EPOCH,
+        revision: 4,
+        candidate_id: CANDIDATE,
+        risk: "client_compat_warning",
+        newly_incompatible_count: 2,
+        previously_incompatible_count: 1,
+        affected_clients: [
+          {
+            name: "Archive iPad",
+            platform: "ipados",
+            version: "1.1.0",
+            build: "110",
+            online: false,
+            previously_incompatible: false,
+            collapsed: true,
+            last_seen: "2026-10-01T00:00:00Z",
+          },
+          {
+            name: "Studio Mac",
+            platform: "macos",
+            version: "1.2.0",
+            build: "120",
+            online: false,
+            previously_incompatible: false,
+            collapsed: false,
+            last_seen: "2026-12-11T10:00:00Z",
+          },
+          {
+            name: "Pocket iPhone",
+            platform: "ios",
+            version: "1.2.0",
+            build: "120",
+            online: true,
+            previously_incompatible: false,
+            collapsed: false,
+            last_seen: "2026-12-12T10:00:00Z",
+          },
+        ],
+      },
+    });
+
+    await mount(compatStatus);
+
+    const warningCard = updateCard().querySelector("[data-upgrade-client-warning]")!;
+    expect(warningCard).not.toBeNull();
+    expect(warningCard.textContent).toContain("Automatic updates are paused");
+
+    // Primary devices appear online-first; collapsed long-offline device is folded by default.
+    const primaryNames = [...warningCard.querySelectorAll('[data-affected-client][data-client-collapsed="false"] .truncate.font-medium')].map((el) => el.textContent);
+    expect(primaryNames).toEqual(["Pocket iPhone", "Studio Mac"]);
+    expect(warningCard.querySelector('[data-affected-client][data-client-collapsed="true"]')).toBeNull();
+
+    const toggle = warningCard.querySelector<HTMLButtonElement>("[data-affected-clients-collapsed] button")!;
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    await act(async () => toggle.click());
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
+    expect(warningCard.querySelector('[data-affected-client][data-client-collapsed="true"]')?.textContent).toContain("Archive iPad");
+
+    // Manual update stays enabled and opens the confirmation dialog instead of posting directly.
+    const updateBtn = button("Update Persona server")!;
+    expect(updateBtn.disabled).toBe(false);
+    await act(async () => updateBtn.click());
+    expect(updateApi.mock.calls.filter(([path, opts]) => path === "/hub/update" && opts?.method === "POST")).toHaveLength(0);
+
+    const dialog = document.querySelector("[data-upgrade-client-confirm]")!;
+    expect(dialog).not.toBeNull();
+    expect(dialog.closest('[role="dialog"]')?.textContent).toContain("Update apps first");
+    expect(dialog.closest('[role="dialog"]')?.textContent).toContain("Upgrade server anyway");
+
+    // Clicking "Update apps first" closes the dialog without upgrading.
+    const dialogRoot = dialog.closest('[role="dialog"]')!;
+    const cancelBtn = [...dialogRoot.querySelectorAll("button")].find((b) => b.textContent === "Update apps first")!;
+    await act(async () => cancelBtn.click());
+    expect(document.querySelector("[data-upgrade-client-confirm]")).toBeNull();
+
+    // Opening again and confirming sends POST /hub/update with confirm_client_compat.
+    await act(async () => updateBtn.click());
+    const confirmRoot = document.querySelector("[data-upgrade-client-confirm]")!.closest('[role="dialog"]')!;
+    const confirmBtn = [...confirmRoot.querySelectorAll("button")].find((b) => b.textContent === "Upgrade server anyway")!;
+    await act(async () => confirmBtn.click());
+    expect(updateApi).toHaveBeenCalledWith("/hub/update", {
+      method: "POST",
+      json: { confirm_client_compat: "tok-confirm-1" },
+    });
+  });
+
+  it("refreshes authorized details when a redacted push lacks confirm_client_compat and handles 409 re-challenge", async () => {
+    const redactedWarning = baseStatus({
+      upgrade: {
+        epoch: EPOCH,
+        revision: 2,
+        candidate_id: CANDIDATE,
+        risk: "client_compat_warning",
+        newly_incompatible_count: 1,
+      },
+    });
+    const authorizedWarning = baseStatus({
+      confirm_client_compat: "tok-fresh-1",
+      upgrade: {
+        epoch: EPOCH,
+        revision: 2,
+        candidate_id: CANDIDATE,
+        risk: "client_compat_warning",
+        newly_incompatible_count: 1,
+        affected_clients: [{ name: "Pocket iPhone", platform: "ios", version: "1.2.0", online: true, previously_incompatible: false, collapsed: false }],
+      },
+    });
+    const refreshedConflict = baseStatus({
+      confirm_client_compat: "tok-fresh-2",
+      upgrade: {
+        epoch: EPOCH,
+        revision: 3,
+        candidate_id: CANDIDATE,
+        risk: "client_compat_warning",
+        newly_incompatible_count: 2,
+        affected_clients: [
+          { name: "Pocket iPhone", platform: "ios", version: "1.2.0", online: true, previously_incompatible: false, collapsed: false },
+          { name: "Travel Android", platform: "android", version: "1.1.0", online: true, previously_incompatible: false, collapsed: false },
+        ],
+      },
+    });
+
+    let gets = 0;
+    onGetUpdate = () => {
+      gets++;
+      return gets === 1 ? redactedWarning : authorizedWarning;
+    };
+    await mount(redactedWarning);
+
+    // Opening confirmation auto-fetches authorized details with the confirmation token.
+    await act(async () => button("Update Persona server")!.click());
+    expect(gets).toBe(2);
+    expect(document.querySelector("[data-upgrade-client-confirm]")?.textContent).toContain("Pocket iPhone");
+
+    // Simulate a 409 because a second device connected before confirmation.
+    updateApi.mockImplementationOnce(async () => {
+      throw new ApiError(409, "Client compatibility confirmation required", refreshedConflict as unknown as Record<string, unknown>, true);
+    });
+    const confirmRoot = document.querySelector("[data-upgrade-client-confirm]")!.closest('[role="dialog"]')!;
+    const confirmBtn = [...confirmRoot.querySelectorAll("button")].find((b) => b.textContent === "Upgrade server anyway")!;
+    await act(async () => confirmBtn.click());
+
+    const dialog = document.querySelector("[data-upgrade-client-confirm]")!;
+    expect(dialog).not.toBeNull();
+    expect(dialog.querySelector("[data-upgrade-confirm-notice]")).not.toBeNull();
+    expect(dialog.textContent).toContain("Travel Android");
+
+    // Confirming again sends the refreshed token from the 409 response.
+    const nextConfirmBtn = [...dialog.closest('[role="dialog"]')!.querySelectorAll("button")].find((b) => b.textContent === "Upgrade server anyway")!;
+    await act(async () => nextConfirmBtn.click());
+    expect(updateApi).toHaveBeenLastCalledWith("/hub/update", {
+      method: "POST",
+      json: { confirm_client_compat: "tok-fresh-2" },
+    });
+  });
+
+  it("never offers confirmation skip on hard_block and disables both Update and Update now", async () => {
+    await mount(baseStatus({
+      state: "waiting_idle",
+      busy: [{ machine_id: "m1", machine: "Mac", title: "Running agent" }],
+      upgrade: {
+        epoch: EPOCH,
+        revision: 5,
+        candidate_id: CANDIDATE,
+        risk: "hard_block",
+        checks: [{ category: "db", severity: "blocking", code: "database_incompatible", next_step: "check_backup" }],
+      },
+    }));
+
+    expect(updateCard().querySelector("[data-upgrade-client-warning]")).toBeNull();
+    expect(document.querySelector("[data-upgrade-client-confirm]")).toBeNull();
+    expect(button("Update now…")?.disabled).toBe(true);
+    expect(host.textContent).not.toContain("Upgrade server anyway");
+  });
+
+  it("shows an honest pre-build compatibility hint for web-dev discovered updates before checks exist", async () => {
+    await mount(baseStatus({
+      source: "web-dev",
+      state: "available",
+      development: { configured: true, branch: "main", current_commit: "a".repeat(40) },
+      latest: { version: "web-dev-new", build: 202612120001, newer: true, bad: false, commit: "b".repeat(40) },
+      upgrade: undefined,
+    }));
+
+    expect(updateCard().querySelector("[data-webdev-compat-hint]")?.textContent).toBe(
+      "Compatibility will be checked after building.",
+    );
+  });
+
+  it("preserves line breaks in candidate release notes with whitespace-pre-line", async () => {
+    const multilineNotes = "Bridge release required.\n\nRun:\npersonad upgrade --bridge\n\nChangelog:\n- Compatibility check";
+    await mount(baseStatus({
+      latest: {
+        version: "v2.0.0",
+        build: 200,
+        released: "2026-12-02T09:00:00Z",
+        notes: multilineNotes,
+        newer: true,
+        bad: false,
+      },
+    }));
+
+    const notesEl = [...updateCard().querySelectorAll("p")].find((el) => el.textContent === multilineNotes);
+    expect(notesEl).toBeDefined();
+    expect(notesEl!.className).toContain("whitespace-pre-line");
+    expect(notesEl!.className).toContain("leading-relaxed");
+    expect(notesEl!.className).toContain("break-words");
+  });
+
+  it("shows a prominent self-lockout alert at the top of confirm_client_compat when upgrade.checks affects initiating_client", async () => {
+    const selfLockoutStatus = baseStatus({
+      confirm_client_compat: "tok-self-1",
+      upgrade: {
+        epoch: EPOCH,
+        revision: 6,
+        candidate_id: CANDIDATE,
+        risk: "client_compat_warning",
+        newly_incompatible_count: 1,
+        checks: [
+          {
+            category: "client",
+            severity: "warning",
+            code: "client_incompatible",
+            affected: ["initiating_client"],
+            next_step: "update_client",
+          },
+        ],
+        affected_clients: [
+          { name: "This Browser", platform: "web", version: "1.2.0", online: true, previously_incompatible: false, collapsed: false },
+        ],
+      },
+    });
+
+    const expected: Record<"en" | "zh-Hans" | "ja", [string, string]> = {
+      en: ["This device will be disconnected after upgrading", "cannot roll back from here"],
+      "zh-Hans": ["当前正在操作的设备将在升级后断开", "无法在此页面回滚"],
+      ja: ["操作中のこのデバイスはアップデート後に切断されます", "ロールバックできなくなります"],
+    };
+
+    for (const lang of ["en", "zh-Hans", "ja"] as const) {
+      await initI18n(lang);
+      await mount(selfLockoutStatus);
+      const updateBtn = [...host.querySelectorAll("button")].find((b) =>
+        b.className.includes("bg-accent") && !b.disabled,
+      )!;
+      await act(async () => updateBtn.click());
+
+      const dialog = document.querySelector("[data-upgrade-client-confirm]")!;
+      const alert = dialog.querySelector("[data-upgrade-self-lockout]")!;
+      expect(alert, `${lang} missing self-lockout alert`).not.toBeNull();
+      expect(alert.getAttribute("role")).toBe("alert");
+      expect(dialog.firstElementChild).toBe(alert);
+      expect(alert.textContent).toContain(expected[lang][0]);
+      expect(alert.textContent).toContain(expected[lang][1]);
+      expect(alert.textContent).not.toContain("settings-hubsettings.");
+
+      await act(async () => root.unmount());
+      root = createRoot(host);
+    }
+
+    // Without initiating_client in checks, no self-lockout alert is shown.
+    await initI18n("en");
+    await mount(baseStatus({
+      confirm_client_compat: "tok-other-1",
+      upgrade: {
+        epoch: EPOCH,
+        revision: 7,
+        candidate_id: CANDIDATE,
+        risk: "client_compat_warning",
+        newly_incompatible_count: 1,
+        checks: [
+          {
+            category: "client",
+            severity: "warning",
+            code: "client_incompatible",
+            affected: ["active_clients"],
+            next_step: "update_client",
+          },
+        ],
+        affected_clients: [
+          { name: "Pocket iPhone", platform: "ios", version: "1.2.0", online: true, previously_incompatible: false, collapsed: false },
+        ],
+      },
+    }));
+    await act(async () => button("Update Persona server")!.click());
+    expect(document.querySelector("[data-upgrade-client-confirm]")).not.toBeNull();
+    expect(document.querySelector("[data-upgrade-self-lockout]")).toBeNull();
   });
 });

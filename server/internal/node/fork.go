@@ -35,7 +35,7 @@ func (n *Node) forkable(s proto.Session) bool { return n.forkableIn(s, nil) }
 // forkableIn is forkable with the session list's guest-directory memo (sessionListIn). The guest checks read the disk,
 // so they run last, only for a session that could otherwise be forked: the conditions are all required, so their
 // order changes no answer (#24466 asked them first, for every row of every list).
-func (n *Node) forkableIn(s proto.Session, dirs *guestDirMemo) bool {
+func (n *Node) forkableIn(s proto.Session, pass *codexListPass) bool {
 	if !forkTarget(s) {
 		return false
 	}
@@ -43,10 +43,10 @@ func (n *Node) forkableIn(s proto.Session, dirs *guestDirMemo) bool {
 	var t string
 	if s.SourceKind == proto.SourceRuntime {
 		if s.Capabilities != nil && s.Capabilities.Fork {
-			ok = true
+			ok = n.assistantOrigin(s.SessionID) != originInbox
 		} else {
 			t = n.runtimes.transcriptOf(s.SessionID)
-			ok = t != "" && (s.Agent == "" || s.Agent == "claude") && !n.runtimeAssistant(s.SessionID) && n.claudeTranscript(t, false) != ""
+			ok = t != "" && (s.Agent == "" || s.Agent == "claude") && !n.runtimeAssistantIn(s.SessionID, pass) && n.claudeTranscript(t, false) != ""
 		}
 	} else {
 		switch s.SourceKind {
@@ -54,7 +54,7 @@ func (n *Node) forkableIn(s proto.Session, dirs *guestDirMemo) bool {
 		default:
 			return false
 		}
-		if _, codex := n.codexSource(s.SessionID); codex || (s.Agent != "" && s.Agent != "claude") || !validID(s.SessionID) || n.runtimeAssistant(s.SessionID) {
+		if _, codex := n.codexSource(s.SessionID); codex || (s.Agent != "" && s.Agent != "claude") || !validID(s.SessionID) || n.runtimeAssistantIn(s.SessionID, pass) {
 			return false
 		}
 		ok = n.claudeTranscript(s.SessionID, false) != ""
@@ -62,11 +62,11 @@ func (n *Node) forkableIn(s proto.Session, dirs *guestDirMemo) bool {
 	if !ok {
 		return false
 	}
-	if isGuest, _, _, _, _ := n.guestSessionInfoLookup(s.SessionID, s.Cwd, false, dirs); isGuest {
+	if isGuest, _, _, _, _ := n.guestSessionInfoLookup(s.SessionID, s.Cwd, false, pass); isGuest {
 		return false
 	}
 	if t != "" {
-		if isGuest, _, _, _, _ := n.guestSessionInfoLookup(t, s.Cwd, false, dirs); isGuest {
+		if isGuest, _, _, _, _ := n.guestSessionInfoLookup(t, s.Cwd, false, pass); isGuest {
 			return false
 		}
 	}
@@ -75,6 +75,17 @@ func (n *Node) forkableIn(s proto.Session, dirs *guestDirMemo) bool {
 
 func forkTarget(s proto.Session) bool {
 	return !s.Starting && !s.Archived && !s.IsSubagent && !strings.Contains(s.SessionID, subagentSep) && s.Agent != "codex"
+}
+
+// clearForkCap clears Capabilities.Fork on s copy-on-write so shared capability pointers from normalizeRuntimeRows
+// are never mutated.
+func clearForkCap(s *proto.Session) {
+	if s == nil || s.Capabilities == nil || !s.Capabilities.Fork {
+		return
+	}
+	cp := *s.Capabilities
+	cp.Fork = false
+	s.Capabilities = &cp
 }
 
 // claudeTranscript is session id's own Claude transcript (<id>.jsonl), or "". look: find it when it is not known yet;
@@ -105,7 +116,7 @@ func (n *Node) fork(ctx context.Context, id, at string) (string, error) {
 type forkOptions struct {
 	newID string // the copy's id, chosen by the manager (it notes the side's origin before the copy exists)
 	title string // the copy's name instead of the Branch's
-	// asideOf: the copy is a read-only side chat of this conversation. Its state carries the side's origin and link, and
+	// asideOf: the copy is a side chat of this conversation. Its state carries the side's origin and link, and
 	// none of the conversation's roles; a turn still running is left out (the copy ends at the last finished one)
 	// instead of refusing the fork.
 	asideOf string
@@ -118,6 +129,9 @@ func (n *Node) forkWith(ctx context.Context, id, at string, o forkOptions) (newI
 	}
 	if isGuest, _, _, _, _ := n.guestSessionInfo(id, ""); isGuest {
 		return "", false, refusal("fork_unsupported", "Guest sessions cannot be forked", nil)
+	}
+	if n.isVisitorSession(id) {
+		return "", false, refusal("fork_unsupported", "Visitor sessions cannot be forked", nil)
 	}
 	if h, _, _ := n.runtimes.belongs(id); h != nil {
 		if o.asideOf != "" {
@@ -161,7 +175,7 @@ func (n *Node) forkWith(ctx context.Context, id, at string, o forkOptions) (newI
 	desktop := m.surface == transcript.SurfaceDesktop || desktopEntrypoint(outside.Entrypoint)
 	var desktopCwd string
 	if desktop && outside.Cwd == "" && n.sessionScope == nil {
-		desktopCwd = readClaudeDesktopIndex(n.home).about[id].cwd
+		desktopCwd = readClaudeDesktopIndex(n.home).About[id].Cwd
 	}
 	cwd := claudeTranscriptCwd(src, st.Cwd, outside.Cwd, m.start, m.cwd, desktopCwd)
 	if isGuest, _, _, _, _ := n.guestSessionInfo(id, cwd); isGuest || n.isGuestTranscriptPath(src) {
@@ -202,22 +216,24 @@ func (n *Node) forkWith(ctx context.Context, id, at string, o forkOptions) (newI
 	}
 	midTurn = asideRunning && !whole
 	if o.asideOf != "" {
-		// A side chat runs on what its conversation runs on (launcher, model, profile) but is none of its roles: no
-		// supervision policy, no main chat's settings, and its own read-only origin (assistant_aside.go).
+		// Keep the source's execution settings without making another supervisor or following future main-chat picks.
 		if n.state != nil {
+			mode, effort := n.currentModes(id, m)
 			n.state.put(newID, sessionState{Launcher: st.Launcher, Cwd: st.Cwd, Model: st.Model, ModelFingerprint: st.ModelFingerprint,
 				ModelEffort: st.ModelEffort, ConfigDir: st.ConfigDir, Origin: originAside, OriginKnown: true, SideOf: o.asideOf,
+				AppMode: mode, AppModeExplicit: mode != "", AppEffort: effort, DispatchReadonly: st.DispatchReadonly, MCPPolicy: n.forkMCPPolicy(recorded, st.MCPPolicy, st.Launcher, st.Cwd),
 				StartedAt: time.Now().UTC()})
 		}
 		n.forkMade(newID, dst)
 		return newID, midTurn, nil
 	}
 	// Reuse the original transcript's profile, even if the computer now starts plain Claude through another one.
-	next := sessionState{Launcher: st.Launcher, Cwd: st.Cwd, Model: st.Model, ModelFingerprint: st.ModelFingerprint, ModelEffort: st.ModelEffort, Guest: st.Guest, ConfigDir: st.ConfigDir}
+	next := sessionState{Launcher: st.Launcher, Cwd: st.Cwd, Model: st.Model, ModelFingerprint: st.ModelFingerprint, ModelEffort: st.ModelEffort, Guest: st.Guest, ConfigDir: st.ConfigDir, DispatchReadonly: st.DispatchReadonly}
 	if identity.IsAssistantDir(st.Cwd) || n.isAssistantSession(id) {
 		next.Origin, next.OriginKnown = st.Origin, st.OriginKnown
 		next.SupervisionInstructions = st.SupervisionInstructions
 		next.SupervisionRole = st.SupervisionRole
+		next.StyleInstructions = st.StyleInstructions
 		next.FollowsSetting = st.FollowsSetting
 	} else if (!live || next.Launcher == "" || next.ConfigDir != "") && cwd != "" && profile != "" {
 		// A session Persona did not start (typed in one of its terminals, or elsewhere) has no launcher on record, running
@@ -233,6 +249,7 @@ func (n *Node) forkWith(ctx context.Context, id, at string, o forkOptions) (newI
 	} else if !recorded {
 		next.StartedAt = time.Now().UTC()
 	}
+	next.MCPPolicy = n.forkMCPPolicy(recorded, st.MCPPolicy, next.Launcher, next.Cwd)
 	if n.state != nil {
 		n.state.put(newID, next)
 	}
@@ -317,7 +334,7 @@ func (n *Node) forkRuntime(ctx context.Context, s proto.Session, at string) (str
 		caps := h.hello.Caps
 		h.mu.Unlock()
 		if caps.Fork {
-			if !forkTarget(s) {
+			if !forkTarget(s) || (s.Capabilities != nil && !s.Capabilities.Fork) {
 				return "", refusal("fork_unsupported", "This session cannot be forked", nil)
 			}
 			return n.forkOnRuntime(ctx, h, s, at)
@@ -351,7 +368,9 @@ func (n *Node) forkRuntime(ctx context.Context, s proto.Session, at string) (str
 		return "", refusal("fork_turn_running", "这一轮还没做完，等它停下再分支", nil)
 	}
 	if n.state != nil {
-		n.state.put(newID, sessionState{Launcher: s.Launcher, Cwd: s.Cwd, Model: s.Model})
+		sourceState, recorded := n.state.get(s.SessionID)
+		n.state.put(newID, sessionState{Launcher: s.Launcher, Cwd: s.Cwd, Model: s.Model, DispatchReadonly: sourceState.DispatchReadonly,
+			MCPPolicy: n.forkMCPPolicy(recorded, sourceState.MCPPolicy, s.Launcher, s.Cwd)})
 	}
 	n.forkMade(newID, dst)
 	return newID, nil
@@ -374,8 +393,9 @@ func (n *Node) forkOnRuntime(ctx context.Context, h *runtimeConn, source proto.S
 		Session *proto.Session `json:"session"`
 	}
 	var st sessionState
+	var recorded bool
 	if n.state != nil {
-		st, _ = n.state.get(source.SessionID)
+		st, recorded = n.state.get(source.SessionID)
 	}
 	assistant := n.runtimeAssistant(source.SessionID)
 	params := map[string]any{"session_id": source.SessionID, "at_item_id": at, "assistant": assistant}
@@ -384,15 +404,15 @@ func (n *Node) forkOnRuntime(ctx context.Context, h *runtimeConn, source proto.S
 			params["env"] = env
 		}
 	}
-	if h.agent() == agyAgent && st.Launcher != "" {
-		ch, err := n.agyChannelForRuntime(ctx, h, st.Launcher)
-		if err != nil {
+	if err := n.applyAgySessionParams(ctx, h, source.SessionID, st.Launcher, params, false, true); err != nil {
+		return "", err
+	}
+	if h.agent() == agyAgent && assistant && st.IsMain && st.Guest == nil {
+		if err := n.applyRuntimeWriteProfile(ctx, h, source.SessionID, source.Cwd, st, params); err != nil {
 			return "", err
 		}
-		if ch != nil {
-			params["channel"] = ch
-		}
 	}
+	startGen := h.currentProfileGen()
 	finishAgy := n.runtimes.agyWorkBegin(h, "session.fork", source.SessionID)
 	err := h.peer.Call(ctx, "session.fork", params, &out)
 	finishAgy(err, false)
@@ -402,48 +422,60 @@ func (n *Node) forkOnRuntime(ctx context.Context, h *runtimeConn, source proto.S
 	if !runtimeIDRe.MatchString(out.ID) || out.ID == source.SessionID || out.Session != nil && out.Session.SessionID != out.ID {
 		return "", errors.New("runtime returned an invalid forked session")
 	}
-	n.runtimes.claim(h, out.ID)
-	if assistant || out.Session != nil && identity.IsAssistantDir(out.Session.Cwd) {
-		st.Cwd = firstNonEmpty(st.Cwd, source.Cwd)
-		st.Launcher = firstNonEmpty(st.Launcher, source.Launcher)
-		st.Model = firstNonEmpty(st.Model, source.Model)
-		if out.Session != nil {
-			st.Cwd = firstNonEmpty(st.Cwd, out.Session.Cwd)
-			st.Launcher = firstNonEmpty(st.Launcher, out.Session.Launcher)
+	if _, err := n.runtimes.claimAtGen(h, out.ID, isAgyDesktopSessionID(out.ID), startGen); err != nil {
+		return "", err
+	}
+	persistFork := func() {
+		if _, gerr := n.runtimes.checkPeerGen(h, isAgyDesktopSessionID(out.ID), startGen, true); gerr != nil {
+			return
 		}
-		if n.state != nil {
-			n.state.put(out.ID, sessionState{Cwd: st.Cwd, Launcher: st.Launcher, Model: st.Model,
-				ModelFingerprint: st.ModelFingerprint, ModelEffort: st.ModelEffort, AppMode: st.AppMode, AppModeExplicit: st.AppModeExplicit, AppEffort: st.AppEffort,
-				RuntimeAssistant: true, RemoteAgent: st.RemoteAgent || h.remoteAgent(), Origin: st.Origin, OriginKnown: true, StartedAt: time.Now().UTC()})
-		}
-	} else if !h.isDaemon() {
-		branch := out.Session
-		if branch == nil {
-			branch = &proto.Session{SessionID: out.ID}
-		}
-		startParams := runtimeStartParams{
-			Cwd:            firstNonEmpty(st.Cwd, source.Cwd),
-			Launcher:       firstNonEmpty(st.Launcher, source.Launcher),
-			Model:          firstNonEmpty(st.Model, source.Model),
-			Effort:         firstNonEmpty(st.ModelEffort, source.Effort),
-			PermissionMode: st.AppMode,
-		}
-		n.recordAgyRuntimeStart(h, branch, startParams)
-		n.recordRuntimeStart(h, branch, startParams, "")
-		if st.RemoteAgent && n.state != nil {
-			n.state.update(out.ID, func(forked *sessionState) bool {
-				if forked.RemoteAgent {
-					return false
-				}
-				forked.RemoteAgent = true
-				return true
-			})
+		if assistant || out.Session != nil && identity.IsAssistantDir(out.Session.Cwd) {
+			st.Cwd = firstNonEmpty(st.Cwd, source.Cwd)
+			st.Launcher = firstNonEmpty(st.Launcher, source.Launcher)
+			st.Model = firstNonEmpty(st.Model, source.Model)
+			if out.Session != nil {
+				st.Cwd = firstNonEmpty(st.Cwd, out.Session.Cwd)
+				st.Launcher = firstNonEmpty(st.Launcher, out.Session.Launcher)
+			}
+			if n.state != nil {
+				n.state.put(out.ID, sessionState{Cwd: st.Cwd, Launcher: st.Launcher, Model: st.Model,
+					ModelFingerprint: st.ModelFingerprint, ModelEffort: st.ModelEffort, AppMode: st.AppMode, AppModeExplicit: st.AppModeExplicit, AppEffort: st.AppEffort,
+					DispatchReadonly: st.DispatchReadonly,
+					MCPPolicy:        n.forkMCPPolicy(recorded, st.MCPPolicy, st.Launcher, st.Cwd),
+					RuntimeAssistant: true, RemoteAgent: st.RemoteAgent || h.remoteAgent(), Origin: st.Origin, OriginKnown: true, StartedAt: time.Now().UTC()})
+			}
+		} else if !h.isDaemon() {
+			branch := out.Session
+			if branch == nil {
+				branch = &proto.Session{SessionID: out.ID}
+			}
+			startParams := runtimeStartParams{
+				Cwd:             firstNonEmpty(st.Cwd, source.Cwd),
+				Launcher:        firstNonEmpty(st.Launcher, source.Launcher),
+				Model:           firstNonEmpty(st.Model, source.Model),
+				Effort:          firstNonEmpty(st.ModelEffort, source.Effort),
+				PermissionMode:  st.AppMode,
+				EnforceReadonly: st.DispatchReadonly,
+			}
+			n.recordAgyRuntimeStart(h, branch, startParams)
+			n.recordRuntimeStart(h, branch, startParams, "")
+			if st.RemoteAgent && n.state != nil {
+				n.state.update(out.ID, func(forked *sessionState) bool {
+					if forked.RemoteAgent {
+						return false
+					}
+					forked.RemoteAgent = true
+					return true
+				})
+			}
 		}
 	}
 	if out.Session != nil {
-		if _, err := n.listStarted(h, *out.Session, ""); err != nil {
+		if _, err := n.listStartedAtGenWith(h, startGen, *out.Session, "", func(*proto.Session) { persistFork() }); err != nil {
 			return "", err
 		}
+	} else {
+		persistFork()
 	}
 	return out.ID, nil
 }
@@ -667,7 +699,7 @@ func claudeForkTurnClosed(e map[string]json.RawMessage) bool {
 // assistantBusy: id is an assistant conversation answering right now.
 func (n *Node) assistantBusy(id string) bool {
 	n.mu.Lock()
-	p := n.procs[id]
+	p := n.processes.Session(id)
 	n.mu.Unlock()
 	if p == nil || !p.alive() {
 		return false

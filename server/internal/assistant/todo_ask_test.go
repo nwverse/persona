@@ -37,7 +37,7 @@ func TestTodoListCarriesTheDecisionWaiting(t *testing.T) {
 	if ask := listedAsk(t, s, todo.ID); ask != nil {
 		t.Fatalf("an ask before any conclusion: %v", ask)
 	}
-	reviewTask(t, s, todo.ID, map[string]any{"verdict": "needs_user", "reason": "先灰度还是直接全量", "recommend": "先灰度 10%"})
+	reviewTask(t, s, todo.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "verdict": "needs_user", "reason": "先灰度还是直接全量", "recommend": "先灰度 10%"})
 	ask := listedAsk(t, s, todo.ID)
 	asked := askOf(s, todo.ID).AskedAt
 	if ask == nil || ask["outcome"] != "decide" || ask["verdict"] != "🤔 要你拍板：先灰度还是直接全量" || ask["recommend"] != "先灰度 10%" {
@@ -75,7 +75,7 @@ func TestTodoGetReportsTheCurrentPendingDecision(t *testing.T) {
 	if got := get(); strings.Contains(got, pending) {
 		t.Fatalf("pending decision before task_review: %s", got)
 	}
-	reviewTask(t, s, todo.ID, map[string]any{
+	reviewTask(t, s, todo.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context",
 		"verdict": "needs_user", "reason": "How should the release proceed?", "recommend": "Try a staged rollout",
 		"options": []DecisionOption{{Label: "Try a staged rollout", LeadsTo: "Check a small group first"}, {Label: "Wait for verification", LeadsTo: "Keep the current release"}},
 	})
@@ -124,7 +124,7 @@ func TestTodoListCarriesAConclusionWithoutRecommendation(t *testing.T) {
 func TestTodoAskEndsWhenTheReviewMovesOn(t *testing.T) {
 	s, f, todo, _, _ := conclusionService(t, false)
 	waitsForReview(t, s, f, todo.ID, "两种走法：A 先灰度，B 直接全量。")
-	reviewTask(t, s, todo.ID, map[string]any{"verdict": "needs_user", "reason": "先灰度还是直接全量", "recommend": "先灰度 10%"})
+	reviewTask(t, s, todo.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "verdict": "needs_user", "reason": "先灰度还是直接全量", "recommend": "先灰度 10%"})
 	if listedAsk(t, s, todo.ID) == nil {
 		t.Fatal("no ask while the decision waits")
 	}
@@ -163,7 +163,7 @@ func TestDirectCompletionEndsDecisionWithoutSending(t *testing.T) {
 				}
 				e.s.superviseTodo(ctx, todo.ID, "conv1", nil, 0)
 				if tc.recommend != "" {
-					reviewTask(t, e.s, todo.ID, map[string]any{"verdict": "needs_user", "reason": "Choose a rollout", "recommend": tc.recommend})
+					reviewTask(t, e.s, todo.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "verdict": "needs_user", "reason": "Choose a rollout", "recommend": tc.recommend})
 				} else {
 					legacyDecision(t, e.s, todo.ID, "Choose a rollout")
 				}
@@ -188,7 +188,7 @@ func TestDirectCompletionEndsDecisionWithoutSending(t *testing.T) {
 						t.Fatal("the completed task is still on the pending board")
 					}
 				}
-				todosTold(t, e.s)
+				todosToldNow(t, e.s)
 				if e.todoOf("box", "s1") != "" || !strings.Contains(e.f.eventTypes(), "todos") {
 					t.Fatal("completion did not clear session decoration and notify clients")
 				}
@@ -246,29 +246,18 @@ func TestDirectCompletionEndsDecisionWithoutSending(t *testing.T) {
 func TestTodoAskChangesTellTheApps(t *testing.T) {
 	s, f, todo, _, _ := conclusionService(t, false)
 	waitsForReview(t, s, f, todo.ID, "查了，做不了")
-	todosEvents := func() int {
-		todosTold(t, s)
-		f.mu.Lock()
-		defer f.mu.Unlock()
-		n := 0
-		for _, e := range f.events {
-			if e == "todos" {
-				n++
-			}
-		}
-		return n
-	}
-	before := todosEvents()
+	e := &todoEnv{t: t, s: s, f: f}
+	before := todosEvents(e)
 	s.askConclusion(t.Context(), todoNow(s, todo.ID), conclusionInput{Outcome: outcomeCannot, Reason: "对方接口不对外开放"})
-	if todosEvents() == before {
+	if todosEvents(e) == before {
 		t.Fatal("no todos event once the ask is kept")
 	}
 	at, _ := listedAsk(t, s, todo.ID)["asked_at"].(string)
-	before = todosEvents()
+	before = todosEvents(e)
 	if rec := acceptAt(s, todo.ID, at); rec.Code != http.StatusOK {
 		t.Fatalf("OK: %d %s", rec.Code, rec.Body.String())
 	}
-	if todosEvents() == before {
+	if todosEvents(e) == before {
 		t.Fatal("no todos event once the ask is taken")
 	}
 }
@@ -278,7 +267,7 @@ func TestTodoAskChangesTellTheApps(t *testing.T) {
 func TestDecisionPushCarriesTheTodoAndItsRound(t *testing.T) {
 	s, f, todo, _, _ := conclusionService(t, false)
 	waitsForReview(t, s, f, todo.ID, "两种走法：A 先灰度，B 直接全量。")
-	reviewTask(t, s, todo.ID, map[string]any{"verdict": "needs_user", "reason": "先灰度还是直接全量", "recommend": "先灰度 10%"})
+	reviewTask(t, s, todo.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "verdict": "needs_user", "reason": "先灰度还是直接全量", "recommend": "先灰度 10%"})
 	pushes := decidePushes(t, f)
 	if len(pushes) != 1 {
 		t.Fatalf("%d decide pushes: %v", len(pushes), f.pushed())
@@ -381,7 +370,7 @@ func TestDecisionWithoutRecommendationIsNotPushedForOK(t *testing.T) {
 func TestOKOfAnEarlierRoundTakesNothing(t *testing.T) {
 	s, f, todo, _, _ := conclusionService(t, false)
 	waitsForReview(t, s, f, todo.ID, "两种走法：A 先灰度，B 直接全量。")
-	reviewTask(t, s, todo.ID, map[string]any{"verdict": "needs_user", "reason": "先灰度还是直接全量", "recommend": "先灰度 10%"})
+	reviewTask(t, s, todo.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "verdict": "needs_user", "reason": "先灰度还是直接全量", "recommend": "先灰度 10%"})
 	pushes := decidePushes(t, f)
 	if len(pushes) != 1 {
 		t.Fatalf("%d decide pushes", len(pushes))
@@ -391,7 +380,7 @@ func TestOKOfAnEarlierRoundTakesNothing(t *testing.T) {
 	waitFor(t, "the clock to advance past the first decision", func() bool {
 		return time.Now().UTC().After(firstAt)
 	})
-	reviewTask(t, s, todo.ID, map[string]any{"verdict": "needs_user", "reason": "灰度比例定多少", "recommend": "灰度 5%"})
+	reviewTask(t, s, todo.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "verdict": "needs_user", "reason": "灰度比例定多少", "recommend": "灰度 5%"})
 	pushes = decidePushes(t, f)
 	if len(pushes) != 2 {
 		t.Fatalf("%d decide pushes", len(pushes))
@@ -421,7 +410,7 @@ func TestOKOfAnEarlierRoundTakesNothing(t *testing.T) {
 func TestDecisionWithoutTheBotIsPushedAndTheSupervisorStillAsks(t *testing.T) {
 	s, f, todo := newSupervisedService(t)
 	waitsForReview(t, s, f, todo.ID, "两种走法：A 先灰度，B 直接全量。")
-	reviewTask(t, s, todo.ID, map[string]any{"verdict": "needs_user", "reason": "先灰度还是直接全量", "recommend": "先灰度 10%"})
+	reviewTask(t, s, todo.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "verdict": "needs_user", "reason": "先灰度还是直接全量", "recommend": "先灰度 10%"})
 	if len(decidePushes(t, f)) != 1 {
 		t.Fatalf("no decide push with the bot off: %v", f.pushed())
 	}
@@ -436,7 +425,7 @@ func TestDecisionWithTheBotIsCardedAndPushedOnce(t *testing.T) {
 	needsLarkLayer(t)
 	s, f, todo, posts, _ := conclusionService(t, false)
 	waitsForReview(t, s, f, todo.ID, "两种走法：A 先灰度，B 直接全量。")
-	reviewTask(t, s, todo.ID, map[string]any{"verdict": "needs_user", "reason": "先灰度还是直接全量", "recommend": "先灰度 10%"})
+	reviewTask(t, s, todo.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "verdict": "needs_user", "reason": "先灰度还是直接全量", "recommend": "先灰度 10%"})
 	if n := len(cardsWith(posts(), "拍板：")); n != 1 {
 		t.Fatalf("%d decision cards", n)
 	}
@@ -450,7 +439,7 @@ func TestDecisionOfAMutedConversationIsNotPushed(t *testing.T) {
 	s, f, todo, _, _ := conclusionService(t, false)
 	setMutes(s, Pins{Sessions: []string{"server/" + todo.Origin}})
 	waitsForReview(t, s, f, todo.ID, "两种走法：A 先灰度，B 直接全量。")
-	reviewTask(t, s, todo.ID, map[string]any{"verdict": "needs_user", "reason": "先灰度还是直接全量", "recommend": "先灰度 10%"})
+	reviewTask(t, s, todo.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "verdict": "needs_user", "reason": "先灰度还是直接全量", "recommend": "先灰度 10%"})
 	if pushes := decidePushes(t, f); len(pushes) != 0 {
 		t.Fatalf("decide pushes for a muted conversation: %v", pushes)
 	}
@@ -633,7 +622,7 @@ func TestTodoListExposesValidAskLinkAndFiltersSelfAndUnsafeLinks(t *testing.T) {
 	s, f, todo, _, _ := conclusionService(t, false)
 	waitsForReview(t, s, f, todo.ID, "Ready for MR review.")
 	const mrURL = "https://gitlab.example.com/team/app/-/merge_requests/1468"
-	reviewTask(t, s, todo.ID, map[string]any{
+	reviewTask(t, s, todo.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context",
 		"verdict":   "needs_user",
 		"reason":    "Approve assigning reviewers on MR !1468?",
 		"recommend": "Assign reviewers",

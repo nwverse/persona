@@ -28,10 +28,11 @@ registerHooks({
   }
 });
 const { HubTransport, EndpointConfig } = await import('../entry/src/main/ets/platform/HubTransport.ets');
+const { hubCompatFromErrorCode, hubCompatFromWsClose } = await import('../entry/src/main/ets/core/HubCompat.ts');
 const accept = 's3pPLMBiTxaQ9kYGzzhZRbK+xOo=';
 const upgrade = Buffer.from('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: '+accept+'\r\n\r\n');
-function endpoint(path) {
-  const t = new HubTransport(new EndpointConfig('https://example.invalid/','',''), path);
+function endpoint(path, hubId = '') {
+  const t = new HubTransport(new EndpointConfig('https://example.invalid/',hubId,''), path);
   t.socketTrusted = true; t.upgradeRequested = true; t.expectedAccept = accept;
   return t;
 }
@@ -44,6 +45,155 @@ function frame(payload, opcode=1, fin=true) {
   return Buffer.concat([h,payload]);
 }
 function receive(t,b) { t.receive(b.buffer.slice(b.byteOffset,b.byteOffset+b.byteLength)); }
+
+const rejectionHello = {
+  type: 'hello', server_version: '1.0', build: 12, protocol: 1, min_client_protocol: 0, min_app_build: 10
+};
+
+test('a zero build waits for the admission error and close instead of accepting an unidentified hello', async () => {
+  const stream = endpoint('/api/v1/ws', 'expected');
+  stream.clientMetadata = () => ({ build: '0' });
+  stream.enqueueFrame = async () => {};
+  const messages = [], offline = Promise.withResolvers();
+  stream.messageCallback = text => messages.push(JSON.parse(text));
+  stream.stateCallback = (state, cause) => offline.resolve([state, cause.message]);
+  const error = { type: 'error', code: 'app_too_old', error: 'Update the app.' };
+  const close = Buffer.alloc(2);
+  close.writeUInt16BE(1008);
+  receive(stream, Buffer.concat([
+    upgrade, frame(Buffer.from(JSON.stringify(rejectionHello))), frame(Buffer.from(JSON.stringify(error))),
+    frame(Buffer.concat([close, Buffer.from(error.code)]), 8)
+  ]));
+  assert.deepEqual(await offline.promise, ['offline', 'app_too_old']);
+  assert.deepEqual(messages, [error]);
+  assert.equal(hubCompatFromErrorCode(messages[0].code), 'appTooOld');
+  assert.equal(hubCompatFromWsClose(stream.getCloseCode(), stream.getCloseReason()), 'appTooOld');
+});
+
+test('an incompatible protocol still delivers the diagnostic hello', () => {
+  const stream = endpoint('/api/v1/ws', 'expected');
+  const hello = { ...rejectionHello, min_app_build: 0, min_client_protocol: 4 };
+  const messages = [];
+  stream.messageCallback = text => messages.push(JSON.parse(text));
+  receive(stream, Buffer.concat([upgrade, frame(Buffer.from(JSON.stringify(hello)))]));
+  assert.deepEqual(messages, [hello]);
+});
+
+test('a known old build or a definite protocol mismatch still delivers a build-floor diagnostic', () => {
+  for (const [build, hello] of [['9', rejectionHello], ['0', { ...rejectionHello, min_client_protocol: 4 }]]) {
+    const stream = endpoint('/api/v1/ws', 'expected');
+    stream.clientMetadata = () => ({ build });
+    const messages = [];
+    stream.messageCallback = text => messages.push(JSON.parse(text));
+    receive(stream, Buffer.concat([upgrade, frame(Buffer.from(JSON.stringify(hello)))]));
+    assert.deepEqual(messages, [hello]);
+  }
+});
+
+test('an unidentified diagnostic hello latches rejection-only mode and never delivers application events', () => {
+  const ordinaryEvent = { type: 'sessions', sessions: [{ session_id: 's1' }] };
+  const compatError = { type: 'error', code: 'app_too_old', error: 'Update the app.' };
+  const nonCompatError = { type: 'error', code: 'internal_error', error: 'Unexpected.' };
+
+  // Zero-build diagnostic hello followed in the same receive buffer by an ordinary event.
+  {
+    const stream = endpoint('/api/v1/ws', 'expected');
+    stream.clientMetadata = () => ({ build: '0' });
+    const messages = [], failures = [];
+    stream.messageCallback = text => messages.push(JSON.parse(text));
+    stream.stateCallback = (state, cause) => failures.push([state, cause.message]);
+    receive(stream, Buffer.concat([
+      upgrade,
+      frame(Buffer.from(JSON.stringify(rejectionHello))),
+      frame(Buffer.from(JSON.stringify(ordinaryEvent)))
+    ]));
+    assert.deepEqual(failures, [['offline', 'hub_identity_mismatch']]);
+    assert.deepEqual(messages, []);
+  }
+
+  // Zero-build diagnostic hello followed by a non-compatibility error frame.
+  {
+    const stream = endpoint('/api/v1/ws', 'expected');
+    stream.clientMetadata = () => ({ build: '0' });
+    const messages = [], failures = [];
+    stream.messageCallback = text => messages.push(JSON.parse(text));
+    stream.stateCallback = (state, cause) => failures.push([state, cause.message]);
+    receive(stream, Buffer.concat([
+      upgrade,
+      frame(Buffer.from(JSON.stringify(rejectionHello))),
+      frame(Buffer.from(JSON.stringify(nonCompatError)))
+    ]));
+    assert.deepEqual(failures, [['offline', 'hub_identity_mismatch']]);
+    assert.deepEqual(messages, []);
+  }
+
+  // Zero-build diagnostic hello followed by a valid compat error and then a smuggled ordinary event.
+  {
+    const stream = endpoint('/api/v1/ws', 'expected');
+    stream.clientMetadata = () => ({ build: '0' });
+    const messages = [], failures = [];
+    stream.messageCallback = text => messages.push(JSON.parse(text));
+    stream.stateCallback = (state, cause) => failures.push([state, cause.message]);
+    receive(stream, Buffer.concat([
+      upgrade,
+      frame(Buffer.from(JSON.stringify(rejectionHello))),
+      frame(Buffer.from(JSON.stringify(compatError))),
+      frame(Buffer.from(JSON.stringify(ordinaryEvent)))
+    ]));
+    assert.deepEqual(failures, [['offline', 'hub_identity_mismatch']]);
+    assert.deepEqual(messages, [compatError]);
+  }
+
+  // Zero-build diagnostic hello followed by a binary frame.
+  {
+    const stream = endpoint('/api/v1/ws', 'expected');
+    stream.clientMetadata = () => ({ build: '0' });
+    const binary = [], failures = [];
+    stream.binaryCallback = bytes => binary.push(bytes.byteLength);
+    stream.stateCallback = (state, cause) => failures.push([state, cause.message]);
+    receive(stream, Buffer.concat([
+      upgrade,
+      frame(Buffer.from(JSON.stringify(rejectionHello))),
+      frame(Buffer.from([1, 2, 3, 4]), 2)
+    ]));
+    assert.deepEqual(failures, [['offline', 'hub_identity_mismatch']]);
+    assert.deepEqual(binary, []);
+  }
+
+  // Definite protocol mismatch diagnostic hello followed by an ordinary event still blocks the event.
+  {
+    const stream = endpoint('/api/v1/ws', 'expected');
+    const hello = { ...rejectionHello, min_app_build: 0, min_client_protocol: 4 };
+    const messages = [], failures = [];
+    stream.messageCallback = text => messages.push(JSON.parse(text));
+    stream.stateCallback = (state, cause) => failures.push([state, cause.message]);
+    receive(stream, Buffer.concat([
+      upgrade,
+      frame(Buffer.from(JSON.stringify(hello))),
+      frame(Buffer.from(JSON.stringify(ordinaryEvent)))
+    ]));
+    assert.deepEqual(failures, [['offline', 'hub_identity_mismatch']]);
+    assert.deepEqual(messages, [hello]);
+  }
+});
+
+test('only a diagnostic rejection may omit the expected Hub identity', () => {
+  for (const hello of [
+    { ...rejectionHello, features: [], min_client_protocol: 4 },
+    { ...rejectionHello, features: ['client_hello'] },
+    { ...rejectionHello, min_app_build: 0 },
+    { ...rejectionHello, hub_id: 'other' },
+    { type: 'hello' }
+  ]) {
+    const stream = endpoint('/api/v1/ws', 'expected');
+    const messages = [], failures = [];
+    stream.messageCallback = text => messages.push(text);
+    stream.stateCallback = (state, cause) => failures.push([state, cause.message]);
+    receive(stream, Buffer.concat([upgrade, frame(Buffer.from(JSON.stringify(hello)))]));
+    assert.deepEqual(failures, [['offline', 'hub_identity_mismatch']], JSON.stringify(hello));
+    assert.deepEqual(messages, []);
+  }
+});
 
 test('a complete legacy fleet snapshot larger than 5 MiB survives TLS chunk boundaries', () => {
   const t=endpoint('/api/v1/ws');

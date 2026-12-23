@@ -5,7 +5,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os/exec"
 	"slices"
 	"strings"
 	"time"
@@ -13,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/i18n"
+	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -138,9 +138,9 @@ func (n *Node) closePane(ctx context.Context, pane string) error {
 		return err
 	}
 	if id := n.sessionOfPane(pane); id != "" {
-		release := n.recovery.lock(id)
+		release := n.execution().Recovery().Take(id)
 		defer release()
-		unlock := n.typing.lock(id)
+		unlock := n.execution().Writes().Take(id)
 		defer unlock()
 		return n.close(ctx, id)
 	}
@@ -148,7 +148,7 @@ func (n *Node) closePane(ctx context.Context, pane string) error {
 	mark := n.personaTabLocked(p)
 	n.mu.Unlock()
 	if validID(mark) {
-		release := n.recovery.lock(mark)
+		release := n.execution().Recovery().Take(mark)
 		defer release()
 		if err := n.saveStopCause(ctx, mark, proto.StopUser); err != nil {
 			return err
@@ -267,13 +267,16 @@ func (n *Node) runAgentInPane(ctx context.Context, pane, launcher string) (*prot
 	if _, err := terminalLauncher(launcher, ""); err != nil { // an app's launcher (claudedesktop_new.go)
 		return nil, err
 	}
+	if strings.HasPrefix(launcher, agyProfilePrefix) {
+		return nil, errors.New("agy-profile: managed Antigravity profiles run through the companion, not directly in a terminal pane")
+	}
 	p, err := n.listedPane(ctx, pane)
 	if err != nil {
 		return nil, err
 	}
 	// Serialize the whole start with any other work-agent start or abandoned-start cleanup for this pane. The first
 	// listedPane was only a cheap lookup; read it again after the wait before trusting the occupancy checks below.
-	unlock := n.typing.lock(workAgentPaneLockPrefix + p.PaneID)
+	unlock := n.execution().Writes().Take(workAgentPaneLockPrefix + p.PaneID)
 	defer unlock()
 	p, err = n.listedPane(ctx, pane)
 	if err != nil {
@@ -301,7 +304,8 @@ func (n *Node) runAgentInPane(ctx context.Context, pane, launcher string) (*prot
 	// its PowerShell is a shell at its prompt (panefront.go, #9854).
 	read, atPrompt := f.PaneForeground, shellProgram
 	if hh, ok := h.(*herdrHost); ok && windowsHerdrFront {
-		read, atPrompt = hh.paneFront, windowsPromptShell
+		read = func(ctx context.Context, p host.PaneRef) ([]string, error) { return herdrPaneFront(hh, ctx, p) }
+		atPrompt = windowsPromptShell
 	}
 	names, err := read(ctx, ref)
 	if err != nil {
@@ -329,7 +333,6 @@ func (n *Node) runAgentInPane(ctx context.Context, pane, launcher string) (*prot
 
 const (
 	gitOpTimeout = 60 * time.Second
-	maxGitOutput = 2 << 10
 )
 
 // gitDirOf is the directory a git menu item works in: a pane's, or a workspace's own.
@@ -363,10 +366,7 @@ func (n *Node) gitDirOf(ctx context.Context, pane, workspace, kind string) (stri
 func gitRun(ctx context.Context, dir string, timeout time.Duration, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "git", append([]string{"-C", dir, "-c", "core.quotepath=off", "--no-pager"}, args...)...)
-	cmd.Env = append(cmd.Environ(), "GIT_OPTIONAL_LOCKS=0", "LC_ALL=C",
-		"GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS=/usr/bin/false", "SSH_ASKPASS=/usr/bin/false", "GCM_INTERACTIVE=never")
-	cmd.WaitDelay = time.Second
+	cmd := gitCmd(ctx, dir, args...)
 	var out bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &out
 	err := cmd.Run()
@@ -383,17 +383,7 @@ func gitRun(ctx context.Context, dir string, timeout time.Duration, args ...stri
 	return text, nil
 }
 
-// clip keeps the end of long output (where git says why it stopped).
-func clip(s string) string {
-	if len(s) <= maxGitOutput {
-		return s
-	}
-	s = s[len(s)-maxGitOutput:]
-	for !utf8.ValidString(s) && len(s) > 0 {
-		s = s[1:]
-	}
-	return "…" + s
-}
+func clip(s string) string { return localws.ClipGitOutput(s) }
 
 // The refusals of panes.git and git.pull (#1888). The hub says each in the client's language (apierr rpcFailureKeys,
 // i18n rpc-errors) and keeps the node's words, git's included, as the detail; the *_failed ones are said with git's own

@@ -1,19 +1,35 @@
-Create a routine, or pass `id` from list_followups to edit. Use `time` (+ optional `weekdays`) or 5-field `cron` in the user's zone (>=5m; aliases; 0/7=Sun, Vixie OR; no seconds/@every/TZ=; check next runs).
+Create/edit routine (`id`: list_followups). `time` (HH:MM 24h)+`weekdays` (1=Mon-7=Sun; omit=daily) or `cron` (5-field or @hourly/@daily/@weekly/@monthly/@yearly) in user TZ (≥5m; 0/7=Sun; Vixie OR; no seconds/@every/TZ=; check next runs).{{if .Sota}}
 
-Inherits Main launcher/model/effort unless set (or `tier`); permission mode stays the user's. `fresh_each_run: true` starts a new chat per run with a state note. `todo_id` links a supervised to-do (omit keeps; "" clears; progress from run 2, stalls ask). `page_id` refreshes a dashboard page (1/page, immutable, >=60m; no push/inbox/report/todo_id; draft-held until Keep, data-only once kept). Create/edit runs directly only on an explicit owner request this turn (`user_requested: true`, server-verified); inferred/unattended/cross-turn calls show a phone card (75s, pending); pure pause (`enabled: false` alone) and `delete_routine` need no card.{{template "shared/mcp_language" .}}
+Use `every` (5m–7d) for interval follow-ups or `at` for a one-off with advanced options. `stall_policy`, `new_conversation` and `wake_on` select that path, which needs a prompt and time, interval or cron rule. Edit by `id` or set a clock time with `time` and optional `weekdays`.
+
+{{else}} {{end}}Main launcher/model/effort by default (empty resets); `tier` replaces all. `fresh_each_run`: separate run chat + note. `todo_id`: supervised to-do (""=clear). `page_id` (pg_): fixed dashboard. `report`: daily north-star lines. `until`: RFC3339 or 30m/2h/1d; null clears. `run_if`: owner-approved pre-run shell check (0 runs/1 skips; null removes). Recurring writes need approval unless `user_requested`, `autonomous`, pause or delete. Clear resolved radar alert: only `id`, `ack_alert` (row's alert_id), optional `ack_note`; responsible supervisor only; may recur.{{template "shared/mcp_language" .}}
 
 ```json
 {
   "type": "object",
-  "properties": {
+  "properties": { {{- if .Sota}}
+    "at": { "type": "string", "description": "RFC3339 or a delay such as 30m; can set the first run of an interval" },
+    "every": { "type": "string", "description": "Interval 5m–7d; the first wake is after one interval" },
+    "stall_policy": { "type": "string", "enum": ["ask", "keep_waiting"], "description": "Keep waiting only on an external dependency for at most 72h; requires todo_id" },
+    "new_conversation": { "type": "boolean", "description": "Run the follow-up in its own conversation" },
+    "wake_on": {
+      "type": "object",
+      "description": "One-off: wake on a chat reply or at the fallback time",
+      "required": ["source", "chat"],
+      "properties": {
+        "source": {"type": "string", "enum": ["lark", "larkx", "larkcli", "whatsapp"]},
+        "chat": {"type": "string"},
+        "thread": {"type": "string"},
+        "from": {"type": "array", "items": {"type": "string"}, "description": "Senders; required for groups"}
+      }
+    },{{end}}
     "todo_id": {
-      "type": "string",
-      "description": "supervised to-do"
+      "type": "string"
     },
     "page_id": {
-      "type": "string",
-      "description": "pg_ page (immutable, <=1/h; no push/inbox/report/todo_id)"
+      "type": "string"
     },
+    "execution_machine_id": {"type":"string","description":"Computer ID; empty=inherit"},
     "fresh_each_run": { "type": "boolean" },
     "user_requested": {
       "type": "boolean",
@@ -22,6 +38,7 @@ Inherits Main launcher/model/effort unless set (or `tier`); permission mode stay
     "id": {
       "type": "string"
     },
+    "tags": { "type": "array", "items": { "type": "string", "maxLength": 64 }, "maxItems": 16, "description": "Trim; dedupe in order; omit=keep, []=clear." },
     "title": {
       "type": "string"
     },
@@ -29,8 +46,7 @@ Inherits Main launcher/model/effort unless set (or `tier`); permission mode stay
       "type": "string"
     },
     "time": {
-      "type": "string",
-      "description": "HH:MM (24h)"
+      "type": "string"
     },
     "weekdays": {
       "type": "array",
@@ -38,43 +54,39 @@ Inherits Main launcher/model/effort unless set (or `tier`); permission mode stay
         "type": "integer",
         "minimum": 1,
         "maximum": 7
-      },
-      "description": "1=Mon-7=Sun; omit=daily"
+      }
     },
     "cron": {
-      "type": "string",
-      "description": "5-field cron or @hourly/@daily/@weekly/@monthly/@yearly"
+      "type": "string"
     },
     "enabled": {
       "type": "boolean"
     },
     "report": {
-      "type": "boolean",
-      "description": "daily north-star lines"
+      "type": "boolean"
     },
     "push": {
       "type": "string",
       "enum": ["every", "asked"],
-      "description": "asked = watches only (default); every = push each run (briefings/reports pass explicitly)"
+      "description": "asked=watches only (default); every=push/run"
     },
     "inbox": {
       "type": "string",
       "enum": ["off", "worthy", "every"],
-      "description": "off (default)/worthy/every"
+      "description": "default off"
     },
-    "delivery": {
-      "type": ["object", "null"],
-      "description": "Feishu thread anchor for run results (ids from context); omit for DM.",
-      "required": ["channel", "chat_id", "thread_id"],
-      "properties": {
-        "channel": { "type": "string", "enum": ["feishu"] },
-        "chat_id": { "type": "string", "description": "oc_ chat id" },
-        "thread_id": { "type": "string", "description": "omt_ thread or root om_ message" }
-      }
+    "inbox_source": {
+      "type": "string",
+      "maxLength": 24,
+      "description": "label (\"\"=Scheduled Tasks; omit=keep)"
     },
+    "inbox_folder": {
+      "type": "string",
+      "description": "\"\"=default; omit=keep"
+    },
+    "delivery": {{template "shared/schedule_delivery_schema" "routine"}},
     "run_if": {
       "type": ["object", "null"],
-      "description": "owner-approved pre-run shell check (0 runs/1 skips; null removes)",
       "properties": {
         "command": {"type": "string", "maxLength": 4096},
         "timeout_s": {"type": "integer", "minimum": 1, "maximum": 60, "default": 30},
@@ -84,24 +96,33 @@ Inherits Main launcher/model/effort unless set (or `tier`); permission mode stay
       "additionalProperties": false
     },
     "until": {
-      "type": ["string", "null"],
-      "description": "RFC3339 or 30m/2h/1d; null clears"
+      "type": ["string", "null"]
+    },
+    "catch_up_window_minutes": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 1440,
+      "description": "daily/cron: max late minutes (0=30m; 30-1440); latest run only; omit=keep"
     },
     "launcher": {
-      "type": "string",
-      "description": "own launcher; empty=Main"
+      "type": "string"
     },
     "model": {
-      "type": "string",
-      "description": "model id; empty=default"
+      "type": "string"
     },
     "effort": {
       "type": "string",
       "enum": ["low", "medium", "high", "xhigh", "max"]
     },
     "tier": {
+      "type": "string"
+    },
+    "ack_alert": {
+      "type": "string"
+    },
+    "ack_note": {
       "type": "string",
-      "description": "preset from 模型档位; replaces launcher/model/effort"
+      "maxLength": 300
     }
   }
 }

@@ -19,6 +19,15 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+func pageReadingWrittenAtLatestForTest(t *testing.T, s *Service, database *db.DB, p *db.AssistantPageRow) {
+	t.Helper()
+	rows, err := database.AssistantPageReadings(context.Background(), p.ID, 1)
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("latest reading: rows=%d err=%v", len(rows), err)
+	}
+	s.viewsComp().PageReadingWritten(context.Background(), p, &rows[0])
+}
+
 // Every `pushes` sequence in spec/fixtures/dashboards/watch.json runs through the real reading, switch, rule-change
 // and PageReadingWritten path against real Postgres, capturing pushes and verifying exact push/no-push behavior,
 // card ledger category 1 (page_alert), P1 level, title, body and related key.
@@ -28,7 +37,7 @@ func TestWatchFixturePushesSequences(t *testing.T) {
 		t.Fatalf("fixture has %d push sequences, want 7", len(fx.Pushes))
 	}
 	s, hub, database := pagesTestService(t)
-	hub.fakeHub.hello.Locale = string(i18n.En)
+	hub.Hub.(*fakeHub).hello.Locale = string(i18n.En)
 	ctx := context.Background()
 	beforeLedger := cardsToday(t, s)[cardPageAlert].N
 
@@ -45,7 +54,7 @@ func TestWatchFixturePushesSequences(t *testing.T) {
 				if err != nil {
 					t.Fatalf("step %d at: %v", i, err)
 				}
-				before := len(hub.fakeHub.pushed())
+				before := len(hub.Hub.(*fakeHub).pushed())
 
 				switch {
 				case step.Switch != "":
@@ -93,12 +102,12 @@ func TestWatchFixturePushesSequences(t *testing.T) {
 					if err != nil {
 						t.Fatalf("step %d AddAssistantPageReading: %v", i, err)
 					}
-					s.viewsComp().PageReadingWritten(ctx, updated)
+					pageReadingWrittenAtLatestForTest(t, s, database, updated)
 				default:
 					t.Fatalf("step %d has no action", i)
 				}
 
-				pushed := hub.fakeHub.pushed()[before:]
+				pushed := hub.Hub.(*fakeHub).pushed()[before:]
 				gotPush := len(pushed) > 0
 				if gotPush != step.Push {
 					t.Fatalf("step %d (%s): pushed=%v (%+v), want %v", i, step.At, gotPush, pushed, step.Push)
@@ -132,7 +141,7 @@ func TestWatchFixturePushesSequences(t *testing.T) {
 // PageReadingWritten invalidates the page, Dashboards index and Overview card.
 func TestWatchAlertTextDeepLinkAndInvalidations(t *testing.T) {
 	s, hub, database := pagesTestService(t)
-	hub.fakeHub.hello.Locale = string(i18n.En)
+	hub.Hub.(*fakeHub).hello.Locale = string(i18n.En)
 	ctx := context.Background()
 	now := time.Date(2026, 11, 25, 9, 0, 0, 0, time.UTC)
 
@@ -153,9 +162,9 @@ func TestWatchAlertTextDeepLinkAndInvalidations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.viewsComp().PageReadingWritten(ctx, updated)
+	pageReadingWrittenAtLatestForTest(t, s, database, updated)
 
-	pushed := hub.fakeHub.pushed()
+	pushed := hub.Hub.(*fakeHub).pushed()
 	if len(pushed) != 1 {
 		t.Fatalf("got %d pushes, want 1", len(pushed))
 	}
@@ -211,7 +220,7 @@ func TestWatchNothingElsePushes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s.viewsComp().PageReadingWritten(ctx, updated)
+	pageReadingWrittenAtLatestForTest(t, s, database, updated)
 
 	// 4. Refresh + failed check.
 	saveTestRoutine(t, s, schedule.Task{
@@ -219,21 +228,22 @@ func TestWatchNothingElsePushes(t *testing.T) {
 		Enabled: true, Push: "asked", CreatedBy: "assistant", CreatedAt: now.Add(-time.Hour),
 		RunMachineID: "server", RunSessionID: "rt-nopush-1", RunLauncher: "claude",
 	})
-	hub.fakeHub.setSessions("server", proto.Session{SessionID: "main-1", Assistant: true}, proto.Session{SessionID: "rt-nopush-1", Assistant: true})
-	hub.fakeHub.mu.Lock()
-	hub.fakeHub.failAssistant = errors.New("offline")
-	hub.fakeHub.failSend = errors.New("offline")
-	hub.fakeHub.failStart = errors.New("offline")
-	hub.fakeHub.mu.Unlock()
-	if _, _, err := database.BindAssistantPageRoutine(ctx, p.ID, "rt_nopush", now); err != nil {
-		t.Fatal(err)
-	}
+	hub.Hub.(*fakeHub).setSessions("server", proto.Session{SessionID: "main-1", Assistant: true}, proto.Session{SessionID: "rt-nopush-1", Assistant: true})
+	hub.Hub.(*fakeHub).mu.Lock()
+	hub.Hub.(*fakeHub).failAssistant = errors.New("offline")
+	hub.Hub.(*fakeHub).failSend = errors.New("offline")
+	hub.Hub.(*fakeHub).failStart = errors.New("offline")
+	hub.Hub.(*fakeHub).mu.Unlock()
+	_, _, err = database.BindAssistantPageRoutine(ctx, p.ID, "rt_nopush", now)
+	mustDo(t, err)
+	_, err = database.GrantAssistantPageData(ctx, db.AssistantPageGrantRow{PageID: p.ID, GranteeKind: db.AssistantPageGrantRoutine, GranteeRef: "rt_nopush", CreatedAt: now})
+	mustDo(t, err)
 	mustPage(t, s, p.ID, wire.UIRequest{Action: "persona.refresh"})
 	waitFor(t, "failed refresh settled", func() bool {
 		return pageItem(mustPage(t, s, p.ID, wire.UIRequest{}).View, "persona.status").Text == "The check failed"
 	})
 
-	if pushed := hub.fakeHub.pushed(); len(pushed) != 0 {
+	if pushed := hub.Hub.(*fakeHub).pushed(); len(pushed) != 0 {
 		t.Fatalf("expected zero pushes from draft/update/non-tripping reading/refresh/failure, got: %+v", pushed)
 	}
 	if c := cardsToday(t, s)[cardPageAlert]; c.N != beforeLedger {

@@ -4,10 +4,11 @@
 // Drawn only for an item that carries this phase's fields (lib/inbox-events.ts `hasEvent`).
 import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
 import {
-  actOnSuggestion, canExpand, chainRows, chainTap, chainTime, firstLine, handlingFailed, handlingWord, preparing, suggestionButtons, suggestionTitle,
-  type ChainEntry, type ChainTap, type InboxSuggestion,
+  actOnSuggestion, autoStartNotice, canExpand, chainRows, chainTap, chainTime, firstLine, handlingFailed, handlingWord, isContinueAgentSuggestion, preparing, replyPublisher, safeSuggestionLinks, suggestionButtons, suggestionTitle,
+  type AgentConfirmOptions, type ChainEntry, type ChainTap, type InboxSuggestion, type InboxSuggestionLink,
 } from "../../lib/inbox-events";
-import { getInbox, handOffToMain, isDone, itemKey, itemPath, itemRequest, itemRoute, reloadInbox, replaceItem, sameItem, suggestionAct, uncertainReplyKey, useInbox, type InboxItem } from "../../lib/inbox";
+import { isDone, itemKey, itemRoute, reloadInbox, sameItem, uncertainReplyKey, useInbox, type InboxItem } from "../../lib/inbox";
+import { getInbox, handOffToMain, itemPath, itemRequest, replaceItem, suggestionAct } from "../../lib/inbox-more";
 import { conversationRoute } from "../../lib/conversation-page";
 import { api, ApiError, errorText } from "../../lib/api";
 import { markdownBody, markdownInSummary, withoutMarks } from "../../lib/inbox-markdown";
@@ -24,6 +25,7 @@ import { openFromInbox } from "../../lib/inbox-nav";
 import { canAddInboxTodo, inboxWorkReference, inboxWorkRoute, useInboxWorkScope, type InboxWorkScope } from "../../lib/inbox-work";
 import { useComposition } from "../../lib/ime";
 import { useStore } from "../../lib/store";
+import type { AssistantInfo } from "../../lib/types";
 import { t } from "../../i18n";
 import { tRich } from "../../i18n/rich";
 import { Button, cx, Shimmer, Spinner, Switch, toast } from "../../ui/atoms";
@@ -307,7 +309,7 @@ export function EventBody({ item, onSource, embedded = false, scope, resolveHref
       <div className={cx("mx-auto flex max-w-[760px] flex-col px-4 sm:px-6", embedded ? "gap-3 py-3" : "gap-4 py-4")}>
         {(!done || now !== undefined || hasConversation) && <HandlingLine key={itemKey(item)} item={item} now={now} scope={scope} resolveHref={resolveHref} onRouteClick={onRouteClick} />}
         {done && now === undefined && item.done_by === "manager" && !hasConversation && (
-          <p className="flex flex-wrap items-center gap-2 text-[12.5px] text-ink-2" data-event-manager-done>
+          <p className="flex flex-wrap items-center gap-2 text-tree-row text-ink-2" data-event-manager-done>
             <Icon name="check" size={13} stroke={2.4} className="shrink-0 text-green" />
             {t("inbox-inboxevent.manager_done")}
             {threadState && <ThreadStateBadge state={threadState} />}
@@ -337,7 +339,7 @@ export function EventBody({ item, onSource, embedded = false, scope, resolveHref
         )}
         {(done || !item.suggestion) && (item.summary || item.recap) && (
           <section className="flex flex-col gap-2">
-            {item.summary && (markdownBody(item) ? <AssistantBody key={itemKey(item)} text={markdownBody(item)!} /> : <EventSummary text={item.summary} />)}
+            {item.summary && (markdownBody(item) ? <AssistantBody key={itemKey(item)} item={item} text={markdownBody(item)!} /> : <EventSummary text={item.summary} />)}
             {item.recap && (
               <div>
                 <p className="text-submeta font-medium text-ink-3">{t("inbox-inboxevent.recap")}</p>
@@ -361,9 +363,25 @@ const BODY_LINES = 10;
 /** Folded: ten lines high, scrolling inside, its bottom fading while there is more (fold-scroll), as a long message in the chat. */
 const BODY_FOLDED = "max-h-[10lh] overflow-y-auto";
 
+function inboxItemMachineId(item: InboxItem, assistant: AssistantInfo | null): string | undefined {
+  if (item.handling?.machine_id) return item.handling.machine_id;
+  if (item.agent?.machine_id) return item.agent.machine_id;
+  // Assistant posts carry the source conversation as machine/session in their connector thread.
+  const thread = item.connector?.thread?.trim() ?? "";
+  const slash = thread.indexOf("/");
+  if (slash > 0) return thread.slice(0, slash);
+  for (const { link } of item.chain ?? []) {
+    if (link?.type === "session" && "machine_id" in link && typeof link.machine_id === "string" && link.machine_id) {
+      return link.machine_id;
+    }
+  }
+  return sameManager(item.manager, assistant?.manager) ? mainConversationMachine(assistant) : undefined;
+}
+
 /** The assistant's own row's text (#9041): the chat's Markdown, folded to BODY_LINES with Expand under it when it runs
  *  longer, never cut with "…". */
-function AssistantBody({ text }: { text: string }) {
+function AssistantBody({ item, text }: { item: InboxItem; text: string }) {
+  const mid = useStore(({ assistant }) => inboxItemMachineId(item, assistant));
   const ref = useRef<HTMLDivElement>(null);
   const [long, setLong] = useState(() => text.split("\n").length > BODY_LINES);
   const [open, setOpen] = useState(false);
@@ -380,7 +398,7 @@ function AssistantBody({ text }: { text: string }) {
     <div className="flex flex-col items-start gap-1" data-event-text>
       <div ref={ref} {...fold} className={cx("w-full text-meta leading-relaxed text-ink", folded && BODY_FOLDED)} data-folded={folded || undefined}>
         {/* a reply, read line by line as it was written, as the chat draws one */}
-        <Markdown text={text} small lineBreaks />
+        <Markdown text={text} mid={mid} small lineBreaks />
       </div>
       {long && (
         <button type="button" onClick={() => setOpen((o) => !o)} aria-expanded={open} className="rounded-[6px] px-1.5 py-0.5 text-label font-medium whitespace-nowrap text-ink-3 transition-colors hover:bg-hover-2 hover:text-ink-2">
@@ -526,7 +544,7 @@ function HandlingLine({ item, now, scope, resolveHref, onRouteClick }: { item: I
   return (
     <div className="flex flex-col gap-2">
       {showPreparing ? (
-        <div className="flex min-w-0 flex-col gap-2 rounded-[10px] bg-inset p-3 text-[12.5px] shadow-hairline sm:flex-row sm:items-center" data-event-preparing>
+        <div className="flex min-w-0 flex-col gap-2 rounded-[10px] bg-inset p-3 text-tree-row shadow-hairline sm:flex-row sm:items-center" data-event-preparing>
           <div className="flex min-w-0 items-center gap-2 sm:flex-1">
             <Spinner size={12} />
             <Shimmer className="min-w-0 truncate">{now ?? t("inbox-inboxevent.preparing")}</Shimmer>
@@ -535,7 +553,7 @@ function HandlingLine({ item, now, scope, resolveHref, onRouteClick }: { item: I
           {actions}
         </div>
       ) : failed ? (
-        <div className="flex min-w-0 flex-col gap-2 rounded-[10px] bg-red-tint p-3 text-[12.5px] text-red sm:flex-row sm:items-start" role="status" data-event-failed>
+        <div className="flex min-w-0 flex-col gap-2 rounded-[10px] bg-red-tint p-3 text-tree-row text-red sm:flex-row sm:items-start" role="status" data-event-failed>
           <div className="flex min-w-0 items-start gap-2 sm:flex-1">
             <Icon name="warning" size={14} className="mt-px shrink-0" />
             <div className="flex min-w-0 flex-wrap items-center gap-2">
@@ -546,7 +564,7 @@ function HandlingLine({ item, now, scope, resolveHref, onRouteClick }: { item: I
           {actions}
         </div>
       ) : word ? (
-        <div className="flex min-w-0 flex-col gap-2 text-[12.5px] text-ink-2 sm:flex-row sm:items-center" data-event-handling={h?.state ?? (done ? "done" : undefined)} data-event-now={effectiveNow === undefined ? undefined : item.now} data-follow-target={waitingTarget?.kind}>
+        <div className="flex min-w-0 flex-col gap-2 text-tree-row text-ink-2 sm:flex-row sm:items-center" data-event-handling={h?.state ?? (done ? "done" : undefined)} data-event-now={effectiveNow === undefined ? undefined : item.now} data-follow-target={waitingTarget?.kind}>
           <div className="flex min-w-0 items-center gap-2 sm:flex-1">
             {done ? <Icon name="check" size={13} stroke={2.4} className="shrink-0 text-green" /> : (waiting || h?.state === "waiting") ? <Icon name="clock" size={13} className="shrink-0 text-ink-3" /> : working ? <Spinner size={12} /> : null}
             <div className={cx("flex min-w-0 items-center gap-2", (effectiveNow !== undefined || waitingTarget) && "flex-wrap")}>
@@ -593,7 +611,7 @@ function HandlingLine({ item, now, scope, resolveHref, onRouteClick }: { item: I
               disabled={acting}
               placeholder={t("inbox-inboxevent.say_placeholder")}
               aria-label={t("inbox-inboxdetail.say_something")}
-              className="min-w-0 flex-1 bg-transparent text-[12.5px] text-ink outline-none placeholder:text-ink-3"
+              className="min-w-0 flex-1 bg-transparent text-tree-row text-ink outline-none placeholder:text-ink-3"
               data-event-say-input
               {...ime.handlers}
               onBlur={ime.onBlur}
@@ -627,6 +645,32 @@ export function SuggestionCard({ item, suggestion: s, onSource }: SuggestionCard
   const cardKey = `${itemKey(item)}@${s.version}`;
   if (s.kind === "todo") return <TodoSuggestion key={cardKey} item={item} suggestion={s} />;
   return <TextSuggestion key={cardKey} item={item} suggestion={s} onSource={onSource} />;
+}
+
+function SuggestionLinks({ links }: { links?: InboxSuggestionLink[] }) {
+  const safe = safeSuggestionLinks(links);
+  if (safe.length === 0) return null;
+  return (
+    <div className="mt-2 flex flex-col gap-1" data-suggestion-links>
+      <p className="text-submeta text-ink-3">{t("inbox-inboxevent.suggestion_links")}</p>
+      <div className="flex flex-wrap gap-1.5">
+        {safe.map((link) => (
+          <a
+            key={link.url}
+            href={link.url}
+            target="_blank"
+            rel="noopener noreferrer"
+            title={link.url}
+            className="inline-flex max-w-full items-center gap-1 rounded-control bg-inset px-2 py-1 text-label font-medium text-accent-ink shadow-hairline transition-colors hover:bg-hover"
+            data-suggestion-link
+          >
+            <span className="min-w-0 truncate">{link.title}</span>
+            <Icon name="arrowUpRight" size={11} stroke={2.2} className="shrink-0" />
+          </a>
+        ))}
+      </div>
+    </div>
+  );
 }
 
 /**
@@ -682,6 +726,7 @@ function TodoSuggestion({ item, suggestion: s }: { item: InboxItem; suggestion: 
         </>
       ) : <p className="mt-2 text-meta text-ink">{title}</p>}
       {s.note && <p className="mt-1.5 text-label leading-relaxed text-ink-3">{s.note}</p>}
+      <SuggestionLinks links={s.links} />
       <div className="mt-3 flex flex-wrap justify-end gap-2">
         <Button tone="quiet" disabled={busy && acting !== "reject"} busy={acting === "reject"} onClick={() => void act("reject")}>{t("inbox-inboxevent.reject")}</Button>
         {canAdd && <Button tone="accent" icon="check" disabled={!title.trim() || (busy && acting !== "confirm")} busy={acting === "confirm"} onClick={() => void act("confirm")}>{t("lib-inbox-events.add_todo")}</Button>}
@@ -706,6 +751,34 @@ export function dueOf(day: string, time: string): string | undefined {
   if (!time) return day;
   const d = new Date(`${day}T${time}`);
   return Number.isNaN(d.getTime()) ? day : d.toISOString();
+}
+
+function AgentSuggestionBadges({ continueMode, readonly, tier, model }: { continueMode: boolean; readonly: boolean; tier?: string; model?: string }) {
+  const pill = "inline-flex shrink-0 items-center gap-1 rounded-chip px-1.5 py-0.5 text-submeta font-medium whitespace-nowrap";
+  return (
+    <div className="mt-1.5 flex flex-wrap items-center gap-1.5" data-agent-meta>
+      <span className={cx(pill, continueMode ? "bg-accent-tint text-accent-ink" : "bg-field text-ink-2")} data-agent-mode={continueMode ? "continue" : "new"}>
+        <Icon name={continueMode ? "chat" : "code"} size={11} stroke={2.2} className="shrink-0" />
+        <span>{t(continueMode ? "inbox-inboxevent.agent_mode_continue" : "inbox-inboxevent.agent_mode_new")}</span>
+      </span>
+      {readonly && (
+        <span className={cx(pill, "bg-field text-ink-2")} data-agent-readonly>
+          <Icon name="lock" size={11} stroke={2.2} className="shrink-0" />
+          <span>{t("inbox-inboxevent.agent_readonly")}</span>
+        </span>
+      )}
+      {tier && (
+        <span className={cx(pill, "bg-field text-ink-2")} data-agent-tier={tier}>
+          {t("inbox-inboxevent.agent_tier", { tier })}
+        </span>
+      )}
+      {model && (
+        <span className={cx(pill, "bg-field text-ink-2")} data-agent-model={model}>
+          {t("inbox-inboxevent.agent_model", { model })}
+        </span>
+      )}
+    </div>
+  );
 }
 
 function TextSuggestion({ item, suggestion: s, onSource }: SuggestionCardProps) {
@@ -748,7 +821,25 @@ function TextSuggestion({ item, suggestion: s, onSource }: SuggestionCardProps) 
   const [text, setText] = useState(s.text);
   const [say, setSay] = useState("");
   const [acting, setActing] = useState<"" | "confirm" | "reject" | "instruct" | "redraft">("");
+  const isAgentSuggestion = s.kind === "agent" && !s.handback;
+  const proposedContinue = isContinueAgentSuggestion(s);
+  const [startNew, setStartNew] = useState(false);
+  const [agentReadonly, setAgentReadonly] = useState(Boolean(s.readonly));
+  const effectiveContinue = proposedContinue && !startNew;
+  const effectiveReadonly = !effectiveContinue && agentReadonly;
+  const effectiveTier = !effectiveContinue ? s.tier?.trim() : undefined;
+  const effectiveModel = !effectiveContinue ? s.model?.trim() : undefined;
   const b = suggestionButtons(s);
+  const confirmLabel = isAgentSuggestion && proposedContinue && startNew ? t("lib-inbox-events.start") : b.confirm;
+  const buildAgentConfirmOptions = (): AgentConfirmOptions | undefined => {
+    if (!isAgentSuggestion) return undefined;
+    const opts: AgentConfirmOptions = {};
+    if (proposedContinue && startNew) opts.startNew = true;
+    if (!effectiveContinue && (effectiveReadonly !== Boolean(s.readonly) || (proposedContinue && startNew && effectiveReadonly))) {
+      opts.readonly = effectiveReadonly;
+    }
+    return opts.startNew !== undefined || opts.readonly !== undefined ? opts : undefined;
+  };
   const tone = useOutboundToneAdapt(sender, {
     scopeKey: senderScope,
     enabled: showSenderPicker && !attempt && !targetStale && !replyReadOnly && Boolean(b.edit),
@@ -798,7 +889,7 @@ function TextSuggestion({ item, suggestion: s, onSource }: SuggestionCardProps) 
               }
             : undefined,
         )
-        : await suggestionAct(item, action, body);
+        : await suggestionAct(item, action, body, undefined, s.version, undefined, undefined, action === "confirm" ? buildAgentConfirmOptions() : undefined);
       if (ok && mountedRef.current) {
         setEditing(false);
         if (action === "instruct") setSay("");
@@ -832,6 +923,7 @@ function TextSuggestion({ item, suggestion: s, onSource }: SuggestionCardProps) 
         <p className={cx("text-submeta font-medium", label === "failed" ? "text-red" : "text-ink-2")}>{t(`assistant-handoffcard.${label}`)}</p>
         <ReplyRichText text={attempt.text} className="mt-1.5 text-meta leading-relaxed text-ink" dataSuggestionText />
         <BoundMentions text={attempt.text} mentions={attempt.mentions ?? s.mentions} sent={attempt.status === "sent"} className="mt-1.5" />
+        <SuggestionLinks links={s.links} />
         {Number.isFinite(Date.parse(attempt.at)) && <time dateTime={attempt.at} className="mt-1 block text-submeta text-ink-3">{chainTime(attempt.at)}</time>}
         {label !== "sent" && <p role="status" className="mt-2 text-meta text-ink-2">
           {t(`assistant-handoffcard.${label === "failed" ? retryable ? "retry_hint" : "failed_hint" : label + "_hint"}`)}
@@ -851,12 +943,24 @@ function TextSuggestion({ item, suggestion: s, onSource }: SuggestionCardProps) 
   const latestPosition = latestMessage && "position" in latestMessage && typeof latestMessage.position === "string"
     ? latestMessage.position
     : undefined;
+  const autoStartText = autoStartNotice(s);
+  const publisher = replyPublisher(s);
   return (
     <section className="rounded-[14px] bg-surface p-3.5 shadow-card" data-suggestion={s.kind} data-handback={s.handback ? "" : undefined}>
       <p className="flex items-center gap-1.5 text-submeta font-medium text-accent-ink">
-        <span className="min-w-0 wrap-anywhere"><Spark /><SuggestionLabel item={item} suggestion={s} /></span>
+        <span className={publisher ? "shrink-0" : "min-w-0 wrap-anywhere"}><Spark /><SuggestionLabel item={item} suggestion={s} /></span>
+        {publisher && <span className="min-w-0 truncate font-normal text-ink-2" title={publisher}>· {t("inbox-inboxevent.reply_publisher", { name: publisher })}</span>}
         {s.handback && <span className="text-ink-3">· {t("inbox-inboxevent.handback")}</span>}
       </p>
+      {s.kind === "agent" && (
+        <AgentSuggestionBadges continueMode={effectiveContinue} readonly={effectiveReadonly} tier={effectiveTier} model={effectiveModel} />
+      )}
+      {autoStartText && (
+        <p role="status" data-auto-start-hint="" className="mt-1.5 flex items-center gap-1.5 text-label text-ink-2">
+          <Icon name="clock" size={12} className="shrink-0 text-accent-ink" />
+          <span>{autoStartText}</span>
+        </p>
+      )}
       {targetStale && <p role="status" className="mt-2 text-meta text-ink-2">{t("inbox-inboxevent.reply_target_changed")}</p>}
       {editing ? (
         <div className="mt-2 flex flex-col gap-2">
@@ -869,6 +973,22 @@ function TextSuggestion({ item, suggestion: s, onSource }: SuggestionCardProps) 
             className="text-meta leading-relaxed"
             data-suggestion-editor
           />
+          {isAgentSuggestion && (
+            <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5" data-agent-controls>
+              {proposedContinue && (
+                <label className="flex items-center gap-2 text-submeta whitespace-nowrap text-ink-2">
+                  <Switch on={startNew} onChange={(next) => { setStartNew(next); if (!next) setAgentReadonly(false); }} label={t("inbox-inboxevent.agent_switch_new")} />
+                  <span>{t("inbox-inboxevent.agent_switch_new")}</span>
+                </label>
+              )}
+              {!effectiveContinue && (
+                <label className="flex items-center gap-2 text-submeta whitespace-nowrap text-ink-2">
+                  <Switch on={agentReadonly} onChange={setAgentReadonly} label={t("inbox-inboxevent.agent_readonly_toggle")} />
+                  <span>{t("inbox-inboxevent.agent_readonly_toggle")}</span>
+                </label>
+              )}
+            </div>
+          )}
           <BoundMentions text={text} mentions={s.mentions} />
           {showSenderPicker && <OutboundSenderPicker selection={sender} tone={tone} className="mt-0" />}
           {!replyReadOnly && !targetStale && (
@@ -880,7 +1000,7 @@ function TextSuggestion({ item, suggestion: s, onSource }: SuggestionCardProps) 
                 disabled={busy}
                 placeholder={t("inbox-inboxevent.say_placeholder")}
                 aria-label={t("inbox-inboxevent.say")}
-                className="min-w-0 flex-1 bg-transparent text-[12.5px] text-ink outline-none placeholder:text-ink-3"
+                className="min-w-0 flex-1 bg-transparent text-tree-row text-ink outline-none placeholder:text-ink-3"
                 data-suggestion-say
                 {...ime.handlers}
                 onBlur={ime.onBlur}
@@ -894,14 +1014,14 @@ function TextSuggestion({ item, suggestion: s, onSource }: SuggestionCardProps) 
             </label>
           )}
           {!targetStale && <div className="flex flex-wrap justify-end gap-2">
-            <Button tone="quiet" disabled={busy} onClick={() => { if (inFlightRef.current) return; setEditing(false); setText(s.text); setSay(""); tone.reset(); }}>{t("common.cancel")}</Button>
+            <Button tone="quiet" disabled={busy} onClick={() => { if (inFlightRef.current) return; setEditing(false); setText(s.text); setSay(""); setStartNew(false); setAgentReadonly(Boolean(s.readonly)); tone.reset(); }}>{t("common.cancel")}</Button>
             {!replyReadOnly && (
               <>
                 <Button tone={say.trim() ? "accent" : "secondary"} icon="spark" disabled={!say.trim() || (busy && acting !== "instruct")} busy={acting === "instruct"} onClick={() => void act("instruct", say.trim())}>
                   {t("inbox-inboxevent.say")}
                 </Button>
                 <Button tone={say.trim() ? "secondary" : "accent"} icon={s.kind === "reply" && !s.handback ? "send" : "check"} disabled={!text.trim() || !sender.canSend || tone.converting || (busy && acting !== "confirm")} busy={acting === "confirm"} onClick={() => void act("confirm", edited)}>
-                  {b.confirm}
+                  {confirmLabel}
                 </Button>
               </>
             )}
@@ -918,13 +1038,14 @@ function TextSuggestion({ item, suggestion: s, onSource }: SuggestionCardProps) 
             </p>
           ))}
           {s.note && <p className="mt-1.5 text-label leading-relaxed text-ink-3">{s.note}</p>}
+          <SuggestionLinks links={s.links} />
           {showSenderPicker && <OutboundSenderPicker selection={sender} tone={tone} />}
           {!targetStale && <div className="mt-3 flex flex-wrap justify-end gap-2">
             <Button tone="quiet" disabled={busy && acting !== "reject"} busy={acting === "reject"} onClick={() => void act("reject")}>{t("inbox-inboxevent.reject")}</Button>
             {!replyReadOnly && b.edit && <Button tone="secondary" icon="pencil" disabled={busy} onClick={() => { if (inFlightRef.current) return; setText(s.text); setEditing(true); }}>{t("inbox-inboxevent.edit")}</Button>}
             {!replyReadOnly && (
               <Button tone="accent" icon={s.kind === "reply" && !s.handback ? "send" : "check"} disabled={!sender.canSend || tone.converting || (busy && acting !== "confirm")} busy={acting === "confirm"} onClick={() => void act("confirm")}>
-                {b.confirm}
+                {confirmLabel}
               </Button>
             )}
           </div>}
@@ -1099,7 +1220,7 @@ function ChainRow({ item, e, tap, onTap, agentState }: { item: InboxItem; e: Cha
           onClick={press}
           disabled={!goes && !expandable}
           aria-expanded={!goes && expandable ? open : undefined}
-          className={cx("flex min-w-0 flex-1 items-center gap-2 rounded-md px-1.5 py-1.5 text-left text-[12.5px]", goes || expandable ? cx("hover:bg-field", reported ? "text-ink-2" : "text-ink") : cx("cursor-default", reported ? "text-ink-2" : "text-ink"))}
+          className={cx("flex min-w-0 flex-1 items-center gap-2 rounded-md px-1.5 py-1.5 text-left text-tree-row", goes || expandable ? cx("hover:bg-field", reported ? "text-ink-2" : "text-ink") : cx("cursor-default", reported ? "text-ink-2" : "text-ink"))}
         >
           <span className="min-w-[34px] shrink-0 text-submeta whitespace-nowrap text-ink-3 tabular-nums">{chainTime(e.at)}</span>
           <ChainIcon item={item} e={e} />
@@ -1118,7 +1239,7 @@ function ChainRow({ item, e, tap, onTap, agentState }: { item: InboxItem; e: Cha
         )}
       </div>
       {open && (
-        <div className="mx-1.5 mb-1 flex flex-col gap-1 rounded-[10px] bg-inset px-3 py-2 text-[12.5px] leading-relaxed text-ink-2" data-chain-detail>
+        <div className="mx-1.5 mb-1 flex flex-col gap-1 rounded-[10px] bg-inset px-3 py-2 text-tree-row leading-relaxed text-ink-2" data-chain-detail>
           {e.detail && <p className="whitespace-pre-wrap">{e.detail}</p>}
           {(e.messages ?? []).map((m, i) => (
             // an assistant row's message: its whole text is above (#9041), so three lines say which
@@ -1145,7 +1266,7 @@ function Related({ item }: { item: InboxItem }) {
       <ul className="flex flex-col gap-0.5">
         {list.map((r) => (
           <li key={r.id}>
-            <button type="button" onClick={() => openFromInbox(itemRoute({ id: r.id, manager: item.manager }))} className="flex w-full min-w-0 items-center gap-2 rounded-md px-1.5 py-1 text-left text-[12.5px] whitespace-nowrap text-ink hover:bg-field">
+            <button type="button" onClick={() => openFromInbox(itemRoute({ id: r.id, manager: item.manager }))} className="flex w-full min-w-0 items-center gap-2 rounded-md px-1.5 py-1 text-left text-tree-row whitespace-nowrap text-ink hover:bg-field">
               <Icon name={r.source === "mail" ? "mail" : "link"} size={12} className="shrink-0 text-ink-3" />
               <span className="truncate">{r.title}</span>
             </button>

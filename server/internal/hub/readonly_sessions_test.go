@@ -22,6 +22,7 @@ import (
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -179,7 +180,7 @@ func doReadOnlyReq(t *testing.T, handler http.Handler, method, path, tok, body, 
 		req.RemoteAddr = "127.0.0.1:43210"
 	}
 	if tok != "" {
-		req.Header.Set("Authorization", "Bearer "+tok)
+		req.Header = http.Header{"Authorization": {"Bearer " + tok}, "X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}}
 	}
 	if body != "" {
 		req.Header.Set("Content-Type", "application/json")
@@ -466,7 +467,7 @@ func TestReadOnlyRouteMatrixScopesAndRelayHeaders(t *testing.T) {
 		return nil, fmt.Errorf("test manager does not open stream for %s", method)
 	})
 
-	// 1. Every pattern in readOnlyAllowedRoutes and readOnlyScopedRoutes must match a real route registered on h.apiMux.
+	// 1. Every pattern in the read-only policy must match a real route registered on h.apiMux.
 	samplePathForPattern := func(pattern string) string {
 		path := strings.TrimPrefix(pattern, "GET ")
 		r := strings.NewReplacer(
@@ -478,18 +479,11 @@ func TestReadOnlyRouteMatrixScopesAndRelayHeaders(t *testing.T) {
 		)
 		return r.Replace(path)
 	}
-	for pattern := range readOnlyAllowedRoutes {
+	for pattern := range httpauth.ReadOnlyRoutes() {
 		req := httptest.NewRequest(http.MethodGet, samplePathForPattern(pattern), nil)
 		_, matched := h.apiMux.Handler(req)
 		if matched != pattern {
 			t.Fatalf("allowlist pattern %q matched %q on h.apiMux", pattern, matched)
-		}
-	}
-	for pattern := range readOnlyScopedRoutes {
-		req := httptest.NewRequest(http.MethodGet, samplePathForPattern(pattern), nil)
-		_, matched := h.apiMux.Handler(req)
-		if matched != pattern {
-			t.Fatalf("scoped allowlist pattern %q matched %q on h.apiMux", pattern, matched)
 		}
 	}
 
@@ -498,7 +492,10 @@ func TestReadOnlyRouteMatrixScopesAndRelayHeaders(t *testing.T) {
 	usageRO := mintReadOnlySession(t, mux, h.cfg.Token, `{"label":"usage-ro","scopes":["usage"]}`)
 
 	// 2. All Group A & Group B routes pass h.auth on GET (and HEAD except /api/v1/ws).
-	for pattern := range readOnlyAllowedRoutes {
+	for pattern, scope := range httpauth.ReadOnlyRoutes() {
+		if scope != "" {
+			continue
+		}
 		path := samplePathForPattern(pattern)
 		if pattern == "GET /api/v1/ws" {
 			// HEAD on /api/v1/ws must be rejected with 403.
@@ -742,11 +739,11 @@ func TestReadOnlySuppressesFiveSideEffectsAndFiltersData(t *testing.T) {
 	})
 
 	// Side effect ②: GET /items forces allowBind=false for roleReadOnly so pending TTFT stays unbound until a real client reads it.
-	h.ttft.arm("m1", "s1", t0)
-	if _, ok := h.ttft.firstToken("m1", "s1", t0.Add(220*time.Millisecond)); !ok {
+	h.ttft.Arm("m1", "s1", t0)
+	if _, ok := h.ttft.FirstToken("m1", "s1", t0.Add(220*time.Millisecond)); !ok {
 		t.Fatal("failed to arm pending ttft")
 	}
-	rec = doReadOnlyReq(t, mux, http.MethodGet, "/api/v1/sessions/m1/s1/items", ro.Token, "", "127.0.0.1:42000", nil, nil)
+	rec = doReadOnlyReq(t, mux, http.MethodGet, "/api/v1/sessions/m1/s1/items?timeline_meta=1&fold_classes=patrol_followup", ro.Token, "", "127.0.0.1:42000", nil, nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("readonly items: %d %s", rec.Code, rec.Body.String())
 	}
@@ -806,7 +803,7 @@ func TestReadOnlySuppressesFiveSideEffectsAndFiltersData(t *testing.T) {
 	wsCtx, wsCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer wsCancel()
 	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/api/v1/ws?token=" + ro.Token
-	conn, _, err := websocket.Dial(wsCtx, wsURL, nil)
+	conn, _, err := websocket.Dial(wsCtx, wsURL, &websocket.DialOptions{HTTPHeader: http.Header{"X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}}})
 	if err != nil {
 		t.Fatalf("readonly ws dial: %v", err)
 	}
@@ -830,7 +827,7 @@ func TestReadOnlySuppressesFiveSideEffectsAndFiltersData(t *testing.T) {
 	}
 
 	// Contrast: full WS hello omits read_only and expires_at.
-	fullConn, _, err := websocket.Dial(wsCtx, "ws"+strings.TrimPrefix(srv.URL, "http")+"/api/v1/ws?token=jd_full_compare", nil)
+	fullConn, _, err := websocket.Dial(wsCtx, "ws"+strings.TrimPrefix(srv.URL, "http")+"/api/v1/ws?token=jd_full_compare", &websocket.DialOptions{HTTPHeader: http.Header{"X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}}})
 	if err != nil {
 		t.Fatalf("full ws dial: %v", err)
 	}
@@ -1071,7 +1068,7 @@ func TestReadOnlyShortTTLCacheDoubleCheckAndWSExpiry(t *testing.T) {
 	// Connect a live WebSocket before expiry.
 	wsCtx, wsCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer wsCancel()
-	conn, _, err := websocket.Dial(wsCtx, "ws"+strings.TrimPrefix(srv.URL, "http")+"/api/v1/ws?token="+ro.Token, nil)
+	conn, _, err := websocket.Dial(wsCtx, "ws"+strings.TrimPrefix(srv.URL, "http")+"/api/v1/ws?token="+ro.Token, &websocket.DialOptions{HTTPHeader: http.Header{"X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}}})
 	if err != nil {
 		t.Fatalf("short-ttl ws dial: %v", err)
 	}
@@ -1157,7 +1154,7 @@ func TestReadOnlyRevokeSingleAllAndSwitchCircuitBreaker(t *testing.T) {
 		t.Helper()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		conn, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http")+"/api/v1/ws?token="+tok, nil)
+		conn, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(srv.URL, "http")+"/api/v1/ws?token="+tok, &websocket.DialOptions{HTTPHeader: http.Header{"X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}}})
 		if err != nil {
 			t.Fatalf("dial %s: %v", tok, err)
 		}
@@ -1289,7 +1286,7 @@ func TestReadOnlyWebSocketDefaultDenyCustomExtensionEventsLiveAndReplay(t *testi
 		if query != "" {
 			url += "&" + query
 		}
-		conn, _, err := websocket.Dial(ctx, url, nil)
+		conn, _, err := websocket.Dial(ctx, url, &websocket.DialOptions{HTTPHeader: http.Header{"X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}}})
 		if err != nil {
 			t.Fatalf("dial %s: %v", url, err)
 		}

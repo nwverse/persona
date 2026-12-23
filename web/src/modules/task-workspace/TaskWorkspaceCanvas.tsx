@@ -2,7 +2,7 @@
 // Shown whenever no specific task is selected (default, "All workspace", or any direction scope).
 // Houses the 5 governance tabs (Overview | Decisions | Conflicts | Merge train | Organize) in a
 // breathable top tab bar and automatically scopes every tab to the selected direction.
-import { useCallback, useId, useMemo, useState } from "react";
+import { useCallback, useEffect, useId, useMemo, useState, type ReactNode } from "react";
 import { getCachedTaskDetail, type TaskSummary } from "../../features/tasks";
 import { t } from "../../i18n";
 import { parseTodoBoardSectionKey, type TodoBoardProjection } from "../../lib/todo-board-wire";
@@ -10,7 +10,7 @@ import { Button, cx, IconButton, PageLoading } from "../../ui/atoms";
 import { Empty } from "../../ui/Empty";
 import { ErrorNotice } from "../../ui/ErrorNotice";
 import { Icon } from "../../ui/icons";
-import { TabPanel, Tabs } from "../../ui/Tabs";
+import { TabPanel, Tabs, type TabItem } from "../../ui/Tabs";
 import { Segmented, Tag } from "../../views/assistant/parts";
 import { When } from "../../ui/When";
 import { TasksRailToggle } from "../../views/tasks/TasksRailToggle";
@@ -19,6 +19,7 @@ import type {
   WorkspaceWriteConflict,
 } from "./api";
 import { TaskStatusIndicator } from "./TaskStatusMark";
+import { DirectionOkrSlot } from "./direction-okr/DirectionOkrSlot";
 import {
   type DirectionKanbanNestingMode,
   readKanbanNestingModePref,
@@ -93,6 +94,9 @@ export interface TaskWorkspaceCanvasProps {
   canWrite: boolean;
   loading: boolean;
   board: TodoBoardProjection | null;
+  directionHistory: ReactNode;
+  onShowDirectionHistory: () => void;
+  focused?: boolean;
   activeTab: WorkspaceCanvasTab;
   onSelectTab: (tab: WorkspaceCanvasTab) => void;
   directionFilter: string;
@@ -130,7 +134,10 @@ export function TaskWorkspaceCanvas({
   canWrite,
   loading,
   board,
-  activeTab,
+  directionHistory,
+  onShowDirectionHistory,
+  focused,
+  activeTab: selectedTab,
   onSelectTab,
   directionFilter,
   directionLabel,
@@ -176,6 +183,21 @@ export function TaskWorkspaceCanvas({
       return next;
     });
   }, []);
+  const tabs: TabItem<WorkspaceCanvasTab>[] = [
+    { id: "overview", label: t("task-workspace.tab_overview"), icon: "grid", testId: "tw-tab-overview" },
+    { id: "decisions", label: t("task-workspace.tab_decisions"), icon: "checklist", count: pendingDecisionCount, countTone: "needs", testId: "tw-tab-decisions" },
+    { id: "conflicts", label: t("task-workspace.tab_conflicts"), icon: "warning", count: scopedConflicts.length, testId: "tw-tab-conflicts" },
+    { id: "mergetrain", label: t("task-workspace.tab_mergetrain"), icon: "merge", count: mergeTrainCount ?? 0, testId: "tw-tab-mergetrain" },
+    ...(canWrite ? [{ id: "maintenance" as const, label: t("task-workspace.tab_maintenance"), icon: "sliders" as const, testId: "tw-tab-maintenance" }] : []),
+  ];
+  const visibleTabs = focused ? tabs.filter((tab) =>
+    tab.id === "overview" || ((tab.id === "decisions" || tab.id === "conflicts") && !!tab.count),
+  ) : tabs;
+  const activeTab = focused && !visibleTabs.some((tab) => tab.id === selectedTab) ? "overview" : selectedTab;
+  useEffect(() => {
+    if (activeTab !== selectedTab) onSelectTab(activeTab);
+  }, [activeTab, selectedTab, onSelectTab]);
+
   const showDirectionKanban = !isDirectionScoped && activeTab === "overview" && overviewMode === "board";
   // the tab bar names the panel it shows and the panel its tab (ui/Tabs.tsx)
   const tabBase = useId();
@@ -244,6 +266,8 @@ export function TaskWorkspaceCanvas({
   };
   const attentionCount = Math.max(counts.needs_you + counts.can_wait, pendingDecisionCount);
 
+  const DoneMetric = directionHistory ? "button" : "div";
+
   return (
     <section
       className="tw-canvas-pane tw-pane-enter @container"
@@ -268,14 +292,14 @@ export function TaskWorkspaceCanvas({
               />
             )}
             {isDirectionScoped && (
-              <nav aria-label={t("task-workspace.scope_breadcrumb_label")} className="flex min-w-0 items-center gap-1.5 text-label text-ink-3">
+              <nav aria-label={t("task-workspace.scope_breadcrumb_label")} className="flex min-w-0 items-center gap-1.5 text-base font-semibold tracking-[-0.01em] text-ink-3">
                 <button
                   type="button"
                   data-testid="tw-canvas-breadcrumb-all"
                   onClick={() => onSelectDirection("")}
                   className="touch-hit inline-flex shrink-0 items-center gap-1 text-ink-2 transition-colors hover:text-ink focus-visible:outline-2 focus-visible:outline-accent"
                 >
-                  <Icon name="layers" size={12} className="shrink-0" />
+                  <Icon name="layers" size={16} className="shrink-0" />
                   <span>{t("task-workspace.scope_all")}</span>
                 </button>
                 <Icon name="chevronRight" size={11} className="shrink-0 text-ink-3" />
@@ -312,13 +336,7 @@ export function TaskWorkspaceCanvas({
             data-testid="tw-cockpit-bar"
             value={activeTab}
             onChange={onSelectTab}
-            items={[
-              { id: "overview", label: t("task-workspace.tab_overview"), icon: "grid", testId: "tw-tab-overview" },
-              { id: "decisions", label: t("task-workspace.tab_decisions"), icon: "checklist", count: pendingDecisionCount, countTone: "needs", testId: "tw-tab-decisions" },
-              { id: "conflicts", label: t("task-workspace.tab_conflicts"), icon: "warning", count: scopedConflicts.length, testId: "tw-tab-conflicts" },
-              { id: "mergetrain", label: t("task-workspace.tab_mergetrain"), icon: "merge", count: mergeTrainCount ?? 0, testId: "tw-tab-mergetrain" },
-              ...(canWrite ? [{ id: "maintenance" as const, label: t("task-workspace.tab_maintenance"), icon: "sliders" as const, testId: "tw-tab-maintenance" }] : []),
-            ]}
+            items={visibleTabs}
             end={
               // the Overview's view switch and the board's controls: only under the whole workspace's Overview
               !isDirectionScoped && activeTab === "overview" ? (
@@ -472,15 +490,20 @@ export function TaskWorkspaceCanvas({
                   <span className="text-xl font-semibold text-ink tabular-nums">{counts.open_total}</span>
                 </div>
 
-                <div className="tw-metric-card" data-tone="muted">
+                <DoneMetric
+                  className="tw-metric-card"
+                  data-tone="muted"
+                  {...(directionHistory ? { type: "button" as const, onClick: onShowDirectionHistory } : {})}
+                >
                   <span className="text-submeta text-ink-3">{t("task-workspace.metric_done")}</span>
                   <span className="text-xl font-semibold text-ink-2 tabular-nums">{counts.done}</span>
-                </div>
+                </DoneMetric>
 
                 <button
                   type="button"
                   className="tw-metric-card"
                   data-tone={scopedConflicts.length > 0 ? "orange" : "muted"}
+                  disabled={focused && scopedConflicts.length === 0}
                   onClick={() => onSelectTab("conflicts")}
                 >
                   <span className="text-submeta text-ink-3">{t("task-workspace.metric_conflicts")}</span>
@@ -590,6 +613,19 @@ export function TaskWorkspaceCanvas({
                 </section>
               )}
 
+              {/* Direction OKR & attribution board: strictly below urgent conflicts & pending decisions, above active tasks */}
+              {isDirectionScoped && (
+                <DirectionOkrSlot
+                  directionId={directionFilter}
+                  directionLabel={directionLabel}
+                  manager={manager}
+                  owner={owner}
+                  canWrite={canWrite}
+                  refreshTick={refreshTick}
+                  compact={Boolean(onBack)}
+                />
+              )}
+
               {/* Active tasks focus list */}
               {overviewOpenTasks.length > 0 ? (
                 <section className="flex flex-col gap-2" data-testid="tw-overview-tasks">
@@ -639,7 +675,7 @@ export function TaskWorkspaceCanvas({
                     })}
                   </div>
                 </section>
-              ) : (
+              ) : directionHistory ? null : (
                 <div className="tw-panel-card" data-testid="tw-overview-empty">
                   <Empty
                     icon={isDirectionScoped ? "target" : "layers"}
@@ -648,6 +684,8 @@ export function TaskWorkspaceCanvas({
                   />
                 </div>
               )}
+
+              {directionHistory}
 
               {/* Bound repositories strip for this scope */}
               {overviewRepositories.length > 0 && (

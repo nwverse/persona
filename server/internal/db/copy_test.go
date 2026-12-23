@@ -3,7 +3,9 @@ package db
 import (
 	"context"
 	"errors"
+	"net/url"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -27,6 +29,9 @@ func TestCopyTables(t *testing.T) {
 	}
 	defer to.Close()
 	for _, q := range []string{
+		`INSERT INTO assistant_space_docs(slug,content,digest,epoch) VALUES('qa-plain','',repeat('a',64),repeat('b',32))`,
+		`INSERT INTO assistant_space_node_sync(slug,machine_id,digest) VALUES('qa-plain','node-a',repeat('a',64))`,
+		`INSERT INTO assistant_space_doc_history(slug,revision,content,digest) VALUES('qa-plain',1,'',repeat('a',64))`,
 		`INSERT INTO todos (id, title, notes) VALUES ('t1', '早报', 'a line
 and a tab	and a \ backslash')`,
 		`INSERT INTO todo_agents (todo_id, machine_id, session_id) VALUES ('t1', 'm', 's')`,
@@ -42,6 +47,11 @@ and a tab	and a \ backslash')`,
 	rep, err := CopyTables(ctx, from, to, t.Logf)
 	if err != nil {
 		t.Fatal(err)
+	}
+	for _, table := range []string{"assistant_space_docs", "assistant_space_doc_history", "assistant_space_node_sync"} {
+		if rep.Rows[table] != 1 {
+			t.Fatalf("missing copy of %s", table)
+		}
 	}
 	if rep.Rows["todos"] != 1 || rep.Rows["todo_agents"] != 1 || rep.Rows["settings"] != 1 || rep.Rows["manager_outbox"] != 1 {
 		t.Fatalf("copied %v", rep.Rows)
@@ -77,6 +87,98 @@ and a tab	and a \ backslash')`,
 	}
 	if err := from.pool.QueryRow(ctx, `SELECT count(*) FROM todos`).Scan(&n); err != nil || n != 1 {
 		t.Fatalf("the source changed: %d %v", n, err)
+	}
+}
+
+// The destination's triggers do not run on the copied rows: node_sessions' would write the session_creation_receipts
+// copied after it (a duplicate key, at every start). They run again after.
+func TestCopyTablesLeavesTriggersOut(t *testing.T) {
+	ctx := context.Background()
+	from, err := Open(ctx, migratedDatabase(t, AllSets), AllSets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer from.Close()
+	to, err := Open(ctx, migratedDatabase(t, ManagerSet), ManagerSet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer to.Close()
+	const triggers = `SELECT string_agg(tgrelid::regclass || '.' || tgname || '=' || tgenabled::text, ',' ORDER BY tgrelid::regclass::text, tgname)
+		FROM pg_trigger WHERE NOT tgisinternal`
+	var before, after string
+	if err := to.pool.QueryRow(ctx, triggers).Scan(&before); err != nil {
+		t.Fatal(err)
+	}
+	const session = `INSERT INTO node_sessions (machine_id, session_id, creation_id, incarnation) VALUES ('m', $1, $2, $3)`
+	if _, err := from.pool.Exec(ctx, session, "s1", "c1", "i1"); err != nil {
+		t.Fatal(err)
+	}
+	rep, err := CopyTables(ctx, from, to, t.Logf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Rows["node_sessions"] != 1 || rep.Rows["session_creation_receipts"] != 1 {
+		t.Fatalf("copied %v", rep.Rows)
+	}
+	if err := to.pool.QueryRow(ctx, triggers).Scan(&after); err != nil || after != before {
+		t.Fatalf("triggers after the copy %s, before %s: %v", after, before, err)
+	}
+	if _, err := to.pool.Exec(ctx, session, "s2", "c2", "i2"); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := to.pool.QueryRow(ctx, `SELECT count(*) FROM session_creation_receipts`).Scan(&n); err != nil || n != 2 {
+		t.Fatalf("receipts after a new session: %d %v", n, err)
+	}
+}
+
+// Rows older than a NOT VALID constraint may break it: they are copied as they are, and the constraint is there after,
+// for the new ones.
+func TestCopyTablesKeepsRowsOlderThanAConstraint(t *testing.T) {
+	ctx := context.Background()
+	from, err := Open(ctx, migratedDatabase(t, AllSets), AllSets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer from.Close()
+	to, err := Open(ctx, migratedDatabase(t, ManagerSet), ManagerSet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer to.Close()
+	const constraints = `SELECT string_agg(conrelid::regclass || ' ' || conname || ' ' || pg_get_constraintdef(oid), ', '
+		ORDER BY conrelid::regclass::text, conname) FROM pg_constraint WHERE NOT convalidated`
+	var before, after string
+	if err := to.pool.QueryRow(ctx, constraints).Scan(&before); err != nil {
+		t.Fatal(err)
+	}
+	const round = `INSERT INTO task_estimate_rounds (round_id, todo_id, brief_id, plan_id, dispatched_at, kind, read_only, role, tier, machine_id, repository)
+		VALUES ($1, 't1', 'b1', 'p1', now(), 'code', false, '', '', 'm', '')`
+	for _, q := range []string{
+		`INSERT INTO todos (id, title) VALUES ('t1', 'a')`,
+		`INSERT INTO task_briefs (id, brief) VALUES ('b1', '{}')`,
+		`ALTER TABLE task_estimate_rounds DROP CONSTRAINT task_estimate_rounds_role_check`,
+		strings.Replace(round, "$1", "'r1'", 1),
+		`ALTER TABLE task_estimate_rounds ADD CONSTRAINT task_estimate_rounds_role_check CHECK (role IN ('worker', 'leader')) NOT VALID`,
+	} {
+		if _, err := from.pool.Exec(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rep, err := CopyTables(ctx, from, to, t.Logf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.Rows["task_estimate_rounds"] != 1 {
+		t.Fatalf("copied %v", rep.Rows)
+	}
+	if err := to.pool.QueryRow(ctx, constraints).Scan(&after); err != nil || after != before {
+		t.Fatalf("NOT VALID constraints after the copy %s, before %s: %v", after, before, err)
+	}
+	var refused *pgconn.PgError
+	if _, err := to.pool.Exec(ctx, round, "r2"); !errors.As(err, &refused) || refused.ConstraintName != "task_estimate_rounds_role_check" {
+		t.Fatalf("a new row that breaks the constraint: %v", err)
 	}
 }
 
@@ -407,5 +509,78 @@ func TestCopyTablesExemptsStatementTimeoutAndRestoresPoolDefault(t *testing.T) {
 		if err := d.QueryRow(ctx, `SELECT 1`).Scan(&one); err != nil || one != 1 {
 			t.Fatalf("%s pool recovery after 57014: one=%d err=%v", name, one, err)
 		}
+	}
+}
+
+func TestIdentityBindsResolvedMigrationSchema(t *testing.T) {
+	ctx := t.Context()
+	raw := migratedDatabase(t, ManagerSet)
+	attach := func(path string) *DB {
+		t.Helper()
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		q := u.Query()
+		q.Set("search_path", path)
+		u.RawQuery = q.Encode()
+		d, err := Attach(ctx, u.String(), ManagerSet)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(d.Close)
+		return d
+	}
+	public := attach("public")
+	if _, err := public.pool.Exec(ctx, "CREATE SCHEMA other"); err != nil {
+		t.Fatal(err)
+	}
+	var legacy string
+	if err := public.QueryRow(ctx, "SELECT system_identifier::text || '/' || current_database() FROM pg_control_system()").Scan(&legacy); err != nil {
+		t.Fatal(err)
+	}
+	shadow := attach("other,public")
+	if id, err := shadow.Identity(ctx); err != nil || id != legacy {
+		t.Fatalf("public ledger identity = %q, %v, want %q", id, err, legacy)
+	}
+	other := attach("other")
+	if id, err := other.Identity(ctx); err != nil || id == legacy {
+		t.Fatalf("different schema identity = %q, %v", id, err)
+	}
+	if _, err := CopyTables(ctx, public, other, nil); !errors.Is(err, ErrSameDatabase) {
+		t.Fatalf("same physical database copy: %v", err)
+	}
+	if _, err := public.pool.Exec(ctx, "CREATE TABLE other.schema_migrations (LIKE public.schema_migrations INCLUDING ALL)"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := shadow.Identity(ctx); err == nil {
+		t.Fatal("ambiguous target schema accepted")
+	}
+}
+
+func TestStandaloneStepChecksTargetInsideTransaction(t *testing.T) {
+	ctx := t.Context()
+	d, err := Attach(ctx, migratedDatabase(t, ManagerSet), ManagerSet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Close()
+	id, err := d.Identity(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := ControlledMigration{
+		Track: ManagerMigrationTrack(), ID: "target-check", FromGeneration: 1,
+		Transform: func(context.Context, MigrationSQL) error { t.Fatal("wrong target reached transform"); return nil },
+		Assert:    func(context.Context, MigrationSQL) error { return nil },
+	}
+	if _, err := ApplyControlledMigration(ctx, d, m.ForStandaloneManager(id+"/other"), nil); !errors.Is(err, ErrMigrationPrerequisite) {
+		t.Fatalf("wrong schema: %v", err)
+	}
+	if _, err := d.pool.Exec(ctx, "CREATE SCHEMA hidden; CREATE TABLE hidden.device_tokens (id int)"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ApplyControlledMigration(ctx, d, m.ForStandaloneManager(id), nil); err == nil || !strings.Contains(err.Error(), "separate database") {
+		t.Fatalf("shared database: %v", err)
 	}
 }

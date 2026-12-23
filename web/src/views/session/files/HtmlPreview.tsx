@@ -1,16 +1,39 @@
 // An HTML file shown as a page (docs/web/web.md "HTML preview", #1413): in a sandboxed frame with scripts and the network
 // off; each can be turned on for this file while it is open. lib/html-preview.ts has the policy.
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useState, type HTMLAttributeReferrerPolicy } from "react";
 import { errorText, fileDownloadURL, READ_TIMEOUT_MS } from "../../../lib/api";
+import { fetchWithAuth } from "../../../lib/url-sign";
 import { useArtifactsEnabled } from "../../../lib/artifacts-availability";
 import { boundedBlobReader } from "../../../lib/bounded-blob";
 import { inlineSiblings } from "../../../lib/html-inline";
-import { previewDocument, relativeRefs, sandboxFor } from "../../../lib/html-preview";
+import { htmlReadScope } from "../../../lib/html-read-scope";
+import { hasScripts, previewDocument, relativeRefs, sandboxFor, type PreviewPolicy } from "../../../lib/html-preview";
 import { navigate } from "../../../lib/router";
 import { cx, IconButton, Loading, toast } from "../../../ui/atoms";
 import { t } from "../../../i18n";
 
-export function HtmlPreview({ html, title, mid, path }: { html: string; title: string; mid: string; path: string }) {
+export function HtmlPreview({
+  html,
+  title,
+  mid,
+  path,
+  cwd,
+  home,
+  sandbox = sandboxFor,
+  referrerPolicy,
+  onReload,
+}: {
+  html: string;
+  title: string;
+  mid: string;
+  path: string;
+  /** The conversation's folder and the computer's home folder: where the page may read with scripts and network on. */
+  cwd?: string | null;
+  home?: string | null;
+  sandbox?: (policy: PreviewPolicy) => string;
+  referrerPolicy?: HTMLAttributeReferrerPolicy;
+  onReload?: () => void;
+}) {
   const [scripts, setScripts] = useState(false);
   const [network, setNetwork] = useState(false);
   const [reloads, setReloads] = useState(0);
@@ -19,16 +42,22 @@ export function HtmlPreview({ html, title, mid, path }: { html: string; title: s
   const policy = { scripts, network };
   // Changing the sandbox policy requires a new browsing context before any scripts can run.
   const frameKey = `${reloads}:${scripts}:${network}`;
+  const hasPageScripts = useMemo(() => hasScripts(html), [html]);
   const local = useMemo(() => relativeRefs(html), [html]);
+  // With scripts and network both on, only the files the read scope allows are read, and the computer confines each
+  // read to its folders again (`within`); a page read in for other switches is never shown (html-read-scope.ts).
+  const open = scripts && network;
   // files beside the page, read from the machine and put into it: the frame has no address to load them from
-  const [inlined, setInlined] = useState<{ html: string; loaded: number; missing: number } | null>(null);
+  const [read, setRead] = useState<{ html: string; loaded: number; missing: number; open: boolean } | null>(null);
+  const inlined = read && read.open === open ? read : null;
   useEffect(() => {
     let live = true;
-    setInlined(null);
+    setRead(null);
     if (!local) {
-      setInlined({ html, loaded: 0, missing: 0 });
+      setRead({ html, loaded: 0, missing: 0, open });
       return;
     }
+    const scope = open ? htmlReadScope(path, cwd, home) : undefined;
     const closed = new AbortController();
     void inlineSiblings(html, path, async (p, maxBytes) => {
       closed.signal.throwIfAborted();
@@ -36,7 +65,14 @@ export function HtmlPreview({ html, title, mid, path }: { html: string; title: s
       const timer = setTimeout(() => timeout.abort(), READ_TIMEOUT_MS);
       const signal = AbortSignal.any([closed.signal, timeout.signal]);
       try {
-        const res = await fetch(fileDownloadURL(mid, p, ""), { signal });
+        const within = scope?.roots.map((root) => root.folder);
+        let res = await fetchWithAuth(fileDownloadURL(mid, p, "", { within }), { signal });
+        // On purpose: a computer whose Persona cannot confine the read answers 409 node_outdated, and the file is read
+        // as before. The preview never takes a read as confined: an older Persona server drops `within` without a word,
+        // so the read scope above decides what is asked for either way.
+        if (within && res.status === 409 && (await res.clone().json().catch(() => null))?.code === "node_outdated") {
+          res = await fetchWithAuth(fileDownloadURL(mid, p, ""), { signal });
+        }
         if (!res.ok) {
           await res.body?.cancel();
           return null;
@@ -46,17 +82,17 @@ export function HtmlPreview({ html, title, mid, path }: { html: string; title: s
       } finally {
         clearTimeout(timer);
       }
-    }, closed.signal)
+    }, closed.signal, scope)
       .catch(() => ({ html, loaded: 0, missing: local }))
-      .then((r) => live && setInlined(r));
+      .then((r) => live && setRead({ ...r, open }));
     return () => {
       live = false;
       closed.abort();
     };
-  }, [html, path, mid, local, reloads]);
+  }, [html, path, mid, local, reloads, open, cwd, home]);
   const srcDoc = useMemo(() => (inlined ? previewDocument(inlined.html, { scripts, network }) : ""), [inlined, scripts, network]);
   const state = scripts && network ? t("session-files-htmlpreview.state_both") : scripts ? t("session-files-htmlpreview.state_scripts") : network ? t("session-files-htmlpreview.state_network") : t("session-files-htmlpreview.state_none");
-  const chip = (on: boolean) => cx("h-6 shrink-0 rounded-[6px] px-2 text-[12px] font-medium whitespace-nowrap transition-colors", on ? "bg-orange-tint text-orange" : "text-ink-3 hover:bg-hover hover:text-ink");
+  const chip = (on: boolean) => cx("h-6 shrink-0 rounded-[6px] px-2 text-label font-medium whitespace-nowrap transition-colors", on ? "bg-orange-tint text-orange" : "text-ink-3 hover:bg-hover hover:text-ink");
   const handlePublish = async () => {
     if (!inlined || publishing) return;
     setPublishing(true);
@@ -72,7 +108,7 @@ export function HtmlPreview({ html, title, mid, path }: { html: string; title: s
   };
   return (
     <>
-      <div className="flex min-h-9 shrink-0 items-center gap-2 border-b border-line px-3 py-1 text-[11.5px] whitespace-nowrap text-ink-3">
+      <div className="flex min-h-9 shrink-0 items-center gap-2 border-b border-line px-3 py-1 text-submeta whitespace-nowrap text-ink-3">
         <span className="min-w-0 flex-1 truncate" title={local ? t("session-files-htmlpreview.local_hint") : undefined}>
           {state}
           {inlined && inlined.loaded > 0 && ` · ${t("session-files-htmlpreview.loaded", { count: inlined.loaded })}`}
@@ -89,8 +125,31 @@ export function HtmlPreview({ html, title, mid, path }: { html: string; title: s
         <button type="button" aria-pressed={network} onClick={() => setNetwork(!network)} className={chip(network)}>
           {t("session-files-htmlpreview.network")}
         </button>
-        <IconButton icon="retry" label={t("session-files-htmlpreview.reload")} onClick={() => setReloads((n) => n + 1)} />
+        <IconButton
+          icon="retry"
+          label={t("session-files-htmlpreview.reload")}
+          onClick={() => {
+            setReloads((n) => n + 1);
+            onReload?.();
+          }}
+        />
       </div>
+      {!scripts && hasPageScripts && (
+        <div
+          role="status"
+          data-testid="html-scripts-blocked-banner"
+          className="flex min-h-9 shrink-0 flex-wrap items-center justify-between gap-2 border-b border-line bg-inset px-3 py-1.5 text-label text-ink-2"
+        >
+          <span className="min-w-0">{t("session-files-htmlpreview.scripts_blocked_hint")}</span>
+          <button
+            type="button"
+            onClick={() => setScripts(true)}
+            className="h-6 shrink-0 rounded-chip bg-orange-tint px-2.5 text-label font-medium whitespace-nowrap text-orange transition-colors hover:opacity-90"
+          >
+            {t("session-files-htmlpreview.enable_scripts")}
+          </button>
+        </div>
+      )}
       {!inlined ? (
         <div className="flex flex-1 items-center justify-center bg-inset">
           <Loading label={t("session-files-htmlpreview.loading_local", { count: local })} />
@@ -99,7 +158,8 @@ export function HtmlPreview({ html, title, mid, path }: { html: string; title: s
         <iframe
           key={frameKey}
           title={title}
-          sandbox={sandboxFor(policy)}
+          sandbox={sandbox(policy)}
+          referrerPolicy={referrerPolicy}
           srcDoc={srcDoc}
           className="min-h-0 w-full flex-1 border-0 bg-white"
         />

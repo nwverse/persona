@@ -1,5 +1,6 @@
 {
   "draft_outdated": "回复草稿已过期",
+  "reply_publisher": "扩展：{name}",
   "reply_target_changed": "会话有新消息，原回复建议已过期，请先查看或重新起草。",
   "review_new_messages": "查看新消息",
   "redraft": "重新起草",
@@ -34,5 +35,17 @@
   "waiting_external": "等待外部进展：{target}",
   "waiting_fallback_check": " · {time} 兜底检查",
   "thread_state_merged": "已合并",
-  "thread_state_closed": "已关闭"
+  "thread_state_closed": "已关闭",
+  "auto_start_at": "将于 {time} 自动启动 Agent",
+  "auto_start_soon": "即将自动启动 Agent",
+  "suggestion_links": "产物链接",
+  "auto_start_paused_work_hours": "当前处于工作时段（仅非工作时间自动启动），可手动点击「开始」",
+  "auto_start_paused_manual": "已按规则设为仅出提案，不会自动启动 Agent",
+  "agent_mode_continue": "继续原 Agent",
+  "agent_mode_new": "新开 Agent",
+  "agent_readonly": "只读",
+  "agent_tier": "预设：{tier}",
+  "agent_model": "模型：{model}",
+  "agent_switch_new": "改为新开 Agent",
+  "agent_readonly_toggle": "只读模式"
 }

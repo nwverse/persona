@@ -11,24 +11,82 @@ import (
 // built-in finds the built-in's row (an orphan), or the modules setting switched the module off. Load sets those rows
 // aside instead of reading them: they are not listed, nothing runs them and nothing in them changes, including their
 // sealed secrets and files. Load never fails because of one. An install from the official market adopts an orphan
-// in place (adoptDormant); switching the module back on and restarting reads the row again as it was.
+// in place (adoptDormant). A registered built-in can also be held and restored live.
 
-// HoldModule names id as a module an installed extension may supply, and whether the modules setting switched it off.
-// The host calls it for every module on its list before Load.
-func (r *Registry) HoldModule(id string, off bool) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	r.moduleHolds[id] = off
+type moduleHold struct {
+	off     bool
+	builtin *Extension // the registered built-in while held, including its identity and preferences
 }
 
-// holdsDormant: Load sets row aside. Its id is a held module's, and either the module is switched off or the row is a
-// built-in's that no registered built-in (cur) serves. Called with r.mu held.
-func (r *Registry) holdsDormant(row Record, cur *Extension) bool {
-	off, held := r.moduleHolds[row.ID]
-	if !held {
-		return false
+// HoldModule records the module switch for id. It reports whether a registered built-in was withdrawn or restored.
+// The host registers built-ins before Load and applies runtime changes after this call releases the registry locks.
+func (r *Registry) HoldModule(id string, off bool) bool {
+	r.operationMu.Lock() // serialize with extension settings and package commits
+	defer r.operationMu.Unlock()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	hold := r.moduleHolds[id]
+	hold.off = off
+	p := r.extensions[id]
+	changed := false
+	switch {
+	case off && p != nil && p.Record.Source == SourceBuiltin:
+		hold.builtin = p
+		delete(r.extensions, id)
+		changed = true
+	case !off && hold.builtin != nil:
+		row := r.dormant[id]
+		if row.Source == SourceInstalled && r.handoffs[id] {
+			r.loadHandoff(context.Background(), hold.builtin, row)
+		} else {
+			if row.Source == SourceBuiltin {
+				r.loadBuiltinRow(hold.builtin, row)
+			} else if row.InstalledAt.IsZero() && hold.builtin.Record.InstalledAt.IsZero() {
+				// The module was off during Load, so no row was read for this fresh slot and the startup pass
+				// could not mark it. It still has no persisted owner when the module is switched back on.
+				r.markMemoryOnlyLocked(hold.builtin)
+			}
+			r.extensions[id] = hold.builtin
+		}
+		hold.builtin = nil
+		delete(r.dormant, id)
+		changed = true
 	}
-	return off || row.Source == SourceBuiltin && (cur == nil || cur.Record.Source != SourceBuiltin)
+	r.moduleHolds[id] = hold
+	if changed {
+		r.settingsWriteLocked(id).finishLocked()
+	}
+	return changed
+}
+
+// ModuleHeld reports whether the module switch is holding this extension's identity dormant.
+func (r *Registry) ModuleHeld(id string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.moduleHolds[id].off
+}
+
+// holdsDormant: Load sets row aside when its module is switched off, or when it is a built-in's row that no
+// registered built-in (cur) serves. The second case does not require a moduleHolds entry: retiring a built-in's
+// registration must not turn its persisted row into an apparently free slot. Called with r.mu held.
+func (r *Registry) holdsDormant(row Record, cur *Extension) bool {
+	if r.moduleHolds[row.ID].off {
+		return true
+	}
+	return row.Source == SourceBuiltin && (cur == nil || cur.Record.Source != SourceBuiltin)
+}
+
+// dormantFor finds a held row by its public id, stable storage key or one of its aliases. Called with r.mu held.
+func (r *Registry) dormantFor(id string) (Record, bool) {
+	if row, ok := r.dormant[id]; ok {
+		return row, true
+	}
+	for _, row := range r.dormant {
+		if row.ID == id || row.StorageKey() == id || slices.Contains(row.Aliases, id) {
+			return row, true
+		}
+	}
+	return Record{}, false
 }
 
 // adoptDormant lets the new install row of preview pv take over the dormant row held of the same id, or refuses it
@@ -40,7 +98,7 @@ func (r *Registry) holdsDormant(row Record, cur *Extension) bool {
 // Called with r.mu held, from validatePlan: every install entry point (market, bundle, upload, command line) commits
 // through it.
 func (r *Registry) adoptDormant(ctx context.Context, held Record, pv *Preview, m *Manifest, requested string, row *Record) error {
-	if r.moduleHolds[held.ID] || held.Source != SourceBuiltin || held.StorageKey() != m.ID || pv.replaces != "" {
+	if r.moduleHolds[held.ID].off || held.Source != SourceBuiltin || held.StorageKey() != m.ID || pv.replaces != "" {
 		return ErrIdentity
 	}
 	orphan := &Extension{Record: held}

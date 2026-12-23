@@ -1,257 +1,233 @@
-// Settings › Labs' terminal renderer as this browser keeps it (#9877, docs/web/web.md "Labs"). The Labs page shows it
-// through the generic configuration form (lib/labs-terminal.ts turns it into a Document); Single pane terminals read it
-// here, once, when they open (views/session/terminal/feed.ts).
-//
-// Scope: this browser only (localStorage). GPU support differs per browser and machine, so the choice never reaches the
-// hub, another browser, another device or another user, and it grants nothing: it picks between two renderers the page
-// already has.
-//
-// Storage: the key and its "1" are the Terminal settings switch's from before Labs, so a saved choice keeps working and
-// an older build reads the same value back. Standard (the default) writes nothing. A value this build does not recognize
-// reads as the default and is left in place until a choice replaces it.
+import { uiLabPreference } from "./ui-lab-preferences";
+import { localUILabChoice, uiLabStorageKey } from "./labs-catalog";
+import { useSyncExternalStore } from "react";
+import { useStore } from "./store";
+import { usePublicUIPlacements, type PublicPlacements } from "./ui-placements-client";
+import { effectiveUIPlacements } from "./ui-placements-effective";
+import { scopeLayers, webUIPlacementScope } from "./ui-placements-projection";
+import type { FeatureDecision } from "./types";
+import { NARROW, useMedia } from "./viewport";
 
-export type TerminalRenderer = "standard" | "webgl";
-export const TERMINAL_RENDERERS: readonly TerminalRenderer[] = ["standard", "webgl"];
-export const TERMINAL_RENDERER_KEY = "persona.terminal.webgl";
+// Browser-kept Labs preferences (docs/web/web.md "Labs"). The terminal renderer switch graduated in #36568: both
+// terminal views always start with WebGL (and fall back as before), and a saved persona.terminal.webgl is not read.
 
-/** Where the value read came from. "invalid": something this build does not recognize was saved (left in place);
- *  "unreadable": this browser does not let the page read its storage. Both read as the default. */
-export type LabSource = "default" | "saved" | "invalid" | "unreadable";
-
-export interface LabState<V> {
-  value: V;
-  source: LabSource;
-  /** What is stored, for telling one saved state from another (null: nothing, or unreadable). */
-  raw: string | null;
-}
-
-export type LabWrite = { ok: true } | { ok: false; reason: "invalid" | "storage" };
-
-/** The renderer chosen, and where that came from. Read it once where a terminal opens. */
-export function readTerminalRenderer(): LabState<TerminalRenderer> {
-  let raw: string | null;
+function storePreference(key: string, raw: string | null, subscribers: ReadonlySet<() => void>): boolean {
   try {
-    raw = localStorage.getItem(TERMINAL_RENDERER_KEY);
+    if (raw === null) localStorage.removeItem(key);
+    else localStorage.setItem(key, raw);
+    if (localStorage.getItem(key) !== raw) return false;
   } catch {
-    return { value: "standard", source: "unreadable", raw: null };
+    return false;
   }
-  if (raw === null) return { value: "standard", source: "default", raw };
-  return raw === "1" ? { value: "webgl", source: "saved", raw } : { value: "standard", source: "invalid", raw };
+  subscribers.forEach((listener) => listener());
+  return true;
 }
 
-const listeners = new Set<() => void>();
-
-/** Keeps a renderer: WebGL as "1", Standard as no key. A value that isn't one is refused, and a browser that does not
- *  keep it (storage off, full, or the write not read back) is reported, never taken as saved. */
-export function writeTerminalRenderer(value: TerminalRenderer): LabWrite {
-  if (!TERMINAL_RENDERERS.includes(value)) return { ok: false, reason: "invalid" };
-  const raw = value === "webgl" ? "1" : null;
-  try {
-    if (raw === null) localStorage.removeItem(TERMINAL_RENDERER_KEY);
-    else localStorage.setItem(TERMINAL_RENDERER_KEY, raw);
-    if (localStorage.getItem(TERMINAL_RENDERER_KEY) !== raw) return { ok: false, reason: "storage" };
-  } catch {
-    return { ok: false, reason: "storage" };
-  }
-  listeners.forEach((l) => l());
-  return { ok: true };
-}
-
-/** Called when the choice may have changed: a write here, or another tab of this browser. */
-export function subscribeTerminalRenderer(l: () => void): () => void {
-  listeners.add(l);
+function subscribePreference(key: string, subscribers: Set<() => void>, listener: (event?: StorageEvent) => void): () => void {
+  subscribers.add(listener);
   const storage = (e: StorageEvent) => {
-    if (e.key === null || e.key === TERMINAL_RENDERER_KEY) l();
+    if (e.key === null || e.key === key) listener(e);
   };
   if (typeof window !== "undefined") window.addEventListener("storage", storage);
   return () => {
-    listeners.delete(l);
+    subscribers.delete(listener);
     if (typeof window !== "undefined") window.removeEventListener("storage", storage);
   };
 }
 
-export const SIDEBAR_KEEP_PLACE_KEY = "persona.labs.sidebar_keep_place";
+export const TERMINAL_LOCAL_OUTPUT_KEY = "persona.labs.terminal_local_output";
+const terminalLocalOutputListeners = new Set<() => void>();
 
-const sidebarKeepPlaceListeners = new Set<() => void>();
-
-/** Whether the lab is on in this browser; an unreadable store reads as off. */
-export function sidebarKeepPlace(): boolean {
+/** Local terminal output is opt-in on this installation. Unreadable or unknown values leave it off. */
+export function terminalLocalOutputEnabled(): boolean {
   try {
-    return localStorage.getItem(SIDEBAR_KEEP_PLACE_KEY) === "1";
+    return localStorage.getItem(TERMINAL_LOCAL_OUTPUT_KEY) === "1";
   } catch {
     return false;
   }
 }
 
-export function writeSidebarKeepPlace(on: boolean): boolean {
-  const raw = on ? "1" : null;
+export function writeTerminalLocalOutput(enabled: boolean): boolean {
+  return storePreference(TERMINAL_LOCAL_OUTPUT_KEY, enabled ? "1" : null, terminalLocalOutputListeners);
+}
+
+export function subscribeTerminalLocalOutput(listener: (enabled: boolean) => void): () => void {
+  return subscribePreference(TERMINAL_LOCAL_OUTPUT_KEY, terminalLocalOutputListeners, (event) => {
+    // Storage events carry the historical change even if the tab sees both an off and an on after the fact.
+    listener(event ? event.newValue === "1" : terminalLocalOutputEnabled());
+  });
+}
+
+export const SIDEBAR_KEEP_PLACE_KEY = uiLabStorageKey("sidebar_keep_place");
+export const DEFAULT_SIDEBAR_KEEP_PLACE = false;
+export const readSidebarKeepPlace = () => localUILabChoice("sidebar_keep_place");
+export const sidebarKeepPlacePreference = uiLabPreference("sidebar_keep_place");
+export const sidebarKeepPlace = sidebarKeepPlacePreference.read;
+export const writeSidebarKeepPlace = sidebarKeepPlacePreference.writeLocal;
+export const subscribeSidebarKeepPlace = sidebarKeepPlacePreference.subscribe;
+
+export const VERIFY_DRAWER_KEY = uiLabStorageKey("verify_drawer");
+export const verifyDrawerEnabledPreference = uiLabPreference("verify_drawer");
+export const verifyDrawerEnabled = verifyDrawerEnabledPreference.read;
+export const writeVerifyDrawer = verifyDrawerEnabledPreference.writeLocal;
+export const subscribeVerifyDrawer = verifyDrawerEnabledPreference.subscribe;
+
+export const REVIEW_REPORT_KEY = uiLabStorageKey("review_report");
+export const reviewReportLabPreference = uiLabPreference("review_report");
+export const reviewReportLab = reviewReportLabPreference.read;
+export const writeReviewReportLab = reviewReportLabPreference.writeLocal;
+export const subscribeReviewReportLab = reviewReportLabPreference.subscribe;
+
+export const SIDEBAR_DERIVED_NAV_KEY = "persona.labs.sidebar_derived_nav";
+
+const sidebarDerivedNavListeners = new Set<() => void>();
+
+/** Whether the 3-tab Assistant sidebar & derived work navigation lab is explicitly set in this browser (`null` when unset). */
+export function localSidebarDerivedNavChoice(): boolean | null {
   try {
-    if (raw === null) localStorage.removeItem(SIDEBAR_KEEP_PLACE_KEY);
-    else localStorage.setItem(SIDEBAR_KEEP_PLACE_KEY, raw);
-    if (localStorage.getItem(SIDEBAR_KEEP_PLACE_KEY) !== raw) return false;
+    const raw = localStorage.getItem(SIDEBAR_DERIVED_NAV_KEY);
+    return raw === "1" ? true : raw === "0" ? false : null;
   } catch {
-    return false;
-  }
-  sidebarKeepPlaceListeners.forEach((l) => l());
-  return true;
-}
-
-export function subscribeSidebarKeepPlace(l: () => void): () => void {
-  sidebarKeepPlaceListeners.add(l);
-  const storage = (e: StorageEvent) => {
-    if (e.key === null || e.key === SIDEBAR_KEEP_PLACE_KEY) l();
-  };
-  window.addEventListener("storage", storage);
-  return () => {
-    sidebarKeepPlaceListeners.delete(l);
-    window.removeEventListener("storage", storage);
-  };
-}
-
-export const SIDEBAR_MAIN_TASKS_KEY = "persona.labs.sidebar_main_tasks";
-
-const sidebarMainTasksListeners = new Set<() => void>();
-
-/** Whether the main chat can expand to its tasks in this browser (#22401). */
-export function sidebarMainTasks(): boolean {
-  try {
-    return localStorage.getItem(SIDEBAR_MAIN_TASKS_KEY) === "1";
-  } catch {
-    return false;
-  }
-}
-
-export function writeSidebarMainTasks(on: boolean): boolean {
-  const raw = on ? "1" : null;
-  try {
-    if (raw === null) localStorage.removeItem(SIDEBAR_MAIN_TASKS_KEY);
-    else localStorage.setItem(SIDEBAR_MAIN_TASKS_KEY, raw);
-    if (localStorage.getItem(SIDEBAR_MAIN_TASKS_KEY) !== raw) return false;
-  } catch {
-    return false;
-  }
-  sidebarMainTasksListeners.forEach((l) => l());
-  return true;
-}
-
-export function subscribeSidebarMainTasks(l: () => void): () => void {
-  sidebarMainTasksListeners.add(l);
-  const storage = (e: StorageEvent) => {
-    if (e.key === null || e.key === SIDEBAR_MAIN_TASKS_KEY) l();
-  };
-  window.addEventListener("storage", storage);
-  return () => {
-    sidebarMainTasksListeners.delete(l);
-    window.removeEventListener("storage", storage);
-  };
-}
-
-export const VERIFY_DRAWER_KEY = "persona.labs.verify_drawer";
-const verifyDrawerListeners = new Set<() => void>();
-
-export function verifyDrawerEnabled(): boolean {
-  try {
-    return localStorage.getItem(VERIFY_DRAWER_KEY) === "1";
-  } catch {
-    return false;
+    return null;
   }
 }
 
-export function writeVerifyDrawer(enabled: boolean): boolean {
-  const raw = enabled ? "1" : null;
-  try {
-    if (raw === null) localStorage.removeItem(VERIFY_DRAWER_KEY);
-    else localStorage.setItem(VERIFY_DRAWER_KEY, raw);
-    if (localStorage.getItem(VERIFY_DRAWER_KEY) !== raw) return false;
-  } catch {
-    return false;
+/** Whether the 3-tab Assistant sidebar & derived work navigation is enabled locally in this browser (false when unset). */
+export function sidebarDerivedNav(): boolean {
+  return localSidebarDerivedNavChoice() === true;
+}
+
+export function writeSidebarDerivedNav(on: boolean | null): boolean {
+  return storePreference(
+    SIDEBAR_DERIVED_NAV_KEY,
+    on === null ? null : on ? "1" : "0",
+    sidebarDerivedNavListeners,
+  );
+}
+
+export function subscribeSidebarDerivedNav(listener: () => void): () => void {
+  return subscribePreference(SIDEBAR_DERIVED_NAV_KEY, sidebarDerivedNavListeners, () => listener());
+}
+
+/** Whether the 3-tab Assistant sidebar & derived work navigation is active: respects saved Interface Layout variants (never switching uncustomized existing layouts silently), otherwise follows assistant.sidebar_derived_nav or the local browser preference. */
+export function useSidebarDerivedNav(): boolean {
+  const server = useStore((s) => s.assistant?.sidebar_derived_nav);
+  const features = useStore((s) => s.assistant?.features);
+  const localChoice = useSyncExternalStore(subscribeSidebarDerivedNav, localSidebarDerivedNavChoice, () => null);
+  const placements = usePublicUIPlacements();
+  const narrow = useMedia(NARROW);
+  return sidebarNavChoice(placements, narrow, localChoice, server, features).active;
+}
+
+/** Both the live sidebar and Labs follow the same inherited layout choice. */
+export function sidebarNavChoice(placements: PublicPlacements | undefined, narrow: boolean, localChoice: boolean | null, server?: boolean, features?: FeatureDecision[]) {
+  const scope = webUIPlacementScope(narrow ? "compact" : "regular");
+  const region = "core/navigation.sidebar-conversations";
+  const scopes = scopeLayers(scope);
+  const explicit = placements?.layout.overrides.some((b) => b.region_id === region && scopes.includes(b.scope) && b.variant);
+  const variant = effectiveUIPlacements(placements, scope).find((bucket) => bucket.region_id === region)?.variant;
+  if (variant === "default" || variant === "compact" || (explicit && variant === "three-column")) {
+    return { active: variant === "three-column", fixed: true };
   }
-  verifyDrawerListeners.forEach((listener) => listener());
-  return true;
+  const decision = features?.find((f) => f.id === "sidebar_derived_nav");
+  const active = variant !== "three-column" ? server ?? localChoice === true
+    : decision?.source === "override" ? decision.effective
+    : server === undefined ? localChoice !== false : Boolean(decision) || server;
+  return { active, fixed: false };
 }
 
-export function subscribeVerifyDrawer(listener: () => void): () => void {
-  verifyDrawerListeners.add(listener);
-  const storage = (event: StorageEvent) => {
-    if (event.key === null || event.key === VERIFY_DRAWER_KEY) listener();
-  };
-  window.addEventListener("storage", storage);
-  return () => {
-    verifyDrawerListeners.delete(listener);
-    window.removeEventListener("storage", storage);
-  };
-}
+// Settings › Labs: graph cards that stay readable at phone width. Local to this browser (localStorage), off by
+// default. Off, a graph is drawn exactly as before: the view's own `direction` (right when it sets none), one line per
+// node title, no arrowheads, and a card in the chat that is the full canvas. On, in a narrow card a graph with no
+// `direction` is laid out top to bottom, opens fitted, lets the chat's own scroll through, draws a small arrowhead at
+// the end of each edge, and wraps a node's title to two lines. Nothing is written to the hub: the look depends on the
+// browser's width, which the hub cannot see.
+export const GRAPH_NARROW_KEY = "persona.labs.graph_narrow";
 
-export const REVIEW_REPORT_KEY = "persona.labs.review_report";
+const graphNarrowListeners = new Set<() => void>();
 
-const reviewReportListeners = new Set<() => void>();
-
-export function reviewReportLab(): boolean {
+/** Whether the graph-card lab is on in this browser; an unreadable store reads as off. */
+export function graphNarrowLab(): boolean {
   try {
-    return localStorage.getItem(REVIEW_REPORT_KEY) === "1";
-  } catch {
-    return false;
-  }
-}
-
-export function writeReviewReportLab(on: boolean): boolean {
-  const raw = on ? "1" : null;
-  try {
-    if (raw === null) localStorage.removeItem(REVIEW_REPORT_KEY);
-    else localStorage.setItem(REVIEW_REPORT_KEY, raw);
-    if (localStorage.getItem(REVIEW_REPORT_KEY) !== raw) return false;
-  } catch {
-    return false;
-  }
-  reviewReportListeners.forEach((l) => l());
-  return true;
-}
-
-export function subscribeReviewReportLab(l: () => void): () => void {
-  reviewReportListeners.add(l);
-  const storage = (e: StorageEvent) => {
-    if (e.key === null || e.key === REVIEW_REPORT_KEY) l();
-  };
-  window.addEventListener("storage", storage);
-  return () => {
-    reviewReportListeners.delete(l);
-    window.removeEventListener("storage", storage);
-  };
-}
-
-export const TODO_DETAIL_LAYOUT_KEY = "persona.labs.todo_detail_layout";
-
-const todoDetailLayoutListeners = new Set<() => void>();
-
-export function todoDetailLayout(): boolean {
-  try {
-    return localStorage.getItem(TODO_DETAIL_LAYOUT_KEY) === "1";
+    return localStorage.getItem(GRAPH_NARROW_KEY) === "1";
   } catch {
     return false;
   }
 }
 
-export function writeTodoDetailLayout(on: boolean): boolean {
-  const raw = on ? "1" : null;
+export function writeGraphNarrowLab(on: boolean): boolean {
+  return storePreference(GRAPH_NARROW_KEY, on ? "1" : null, graphNarrowListeners);
+}
+
+export function subscribeGraphNarrowLab(listener: () => void): () => void {
+  return subscribePreference(GRAPH_NARROW_KEY, graphNarrowListeners, () => listener());
+}
+
+/** The lab's value for drawing, subscribing so a toggle redraws open graphs: `useGraphNarrowLab`. */
+export function useGraphNarrowLab(): boolean {
+  return useSyncExternalStore(subscribeGraphNarrowLab, graphNarrowLab, () => false);
+}
+
+// Read on mouse release so a change in any tab applies to the next selection.
+export const SELECTION_AUTOFOCUS_KEY = "persona.labs.selection_autofocus";
+const selectionAutofocusListeners = new Set<() => void>();
+
+export function selectionAutofocusLab(): boolean {
   try {
-    if (raw === null) localStorage.removeItem(TODO_DETAIL_LAYOUT_KEY);
-    else localStorage.setItem(TODO_DETAIL_LAYOUT_KEY, raw);
-    if (localStorage.getItem(TODO_DETAIL_LAYOUT_KEY) !== raw) return false;
+    return localStorage.getItem(SELECTION_AUTOFOCUS_KEY) === "1";
   } catch {
     return false;
   }
-  todoDetailLayoutListeners.forEach((listener) => listener());
-  return true;
 }
 
-export function subscribeTodoDetailLayout(listener: () => void): () => void {
-  todoDetailLayoutListeners.add(listener);
-  const storage = (event: StorageEvent) => {
-    if (event.key === null || event.key === TODO_DETAIL_LAYOUT_KEY) listener();
-  };
-  window.addEventListener("storage", storage);
-  return () => {
-    todoDetailLayoutListeners.delete(listener);
-    window.removeEventListener("storage", storage);
-  };
+export function writeSelectionAutofocusLab(on: boolean | null): boolean {
+  return storePreference(SELECTION_AUTOFOCUS_KEY, on === null ? null : on ? "1" : "0", selectionAutofocusListeners);
+}
+
+export function subscribeSelectionAutofocusLab(listener: () => void): () => void {
+  return subscribePreference(SELECTION_AUTOFOCUS_KEY, selectionAutofocusListeners, listener);
+}
+
+export function useSelectionAutofocusLab(): boolean {
+  return useSyncExternalStore(subscribeSelectionAutofocusLab, selectionAutofocusLab, () => false);
+}
+
+// Settings › Labs › "Right-hand workspace" (#30419, docs/web/web.md "Side panels"), as the chat header reads it while it
+// draws (the switch is changed on the Labs page, away from any chat). The side panel's tabs (lib/workspace.ts) and the
+// Labs page that writes it (lib/labs-workspace.ts) spell the same key in their lazy parts; a test holds the three equal.
+export const WORKSPACE_LAB_KEY = "persona.labs.side_workspace";
+
+export function workspaceLab(): boolean {
+  try {
+    return localStorage.getItem(WORKSPACE_LAB_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+// Settings › Labs › Direction question outline (#38708). Local to this browser and off by default: off, Overview keeps
+// its follow-up list and digest, and no conversation, direction page or message bar draws the outline or asks the hub
+// for it. lib/labs-direction-outline.ts draws the switch.
+export const DIRECTION_OUTLINE_LAB_KEY = "persona.labs.direction_outline";
+const directionOutlineListeners = new Set<() => void>();
+
+/** Whether the direction outline lab is on in this browser; unset, unknown or unreadable values read as off. */
+export function directionOutlineLab(): boolean {
+  try {
+    return localStorage.getItem(DIRECTION_OUTLINE_LAB_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+export function writeDirectionOutlineLab(on: boolean): boolean {
+  return storePreference(DIRECTION_OUTLINE_LAB_KEY, on ? "1" : null, directionOutlineListeners);
+}
+
+export function subscribeDirectionOutlineLab(listener: () => void): () => void {
+  return subscribePreference(DIRECTION_OUTLINE_LAB_KEY, directionOutlineListeners, () => listener());
+}
+
+export function useDirectionOutlineLab(): boolean {
+  return useSyncExternalStore(subscribeDirectionOutlineLab, directionOutlineLab, () => false);
 }

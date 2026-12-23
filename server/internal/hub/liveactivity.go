@@ -328,8 +328,8 @@ func (la *liveActivities) snapshot() FleetState {
 	return st
 }
 
-// The activity's content and numbers are the manager's (assistant/fleet_live.go): the hub gives each device its part
-// and pushes it.
+// The activity's content and numbers are the manager's (assistant/fleetlive/fleet_live.go): the hub gives each device
+// its part and pushes it.
 type (
 	FleetState    = assistantwire.FleetState
 	FleetLook     = assistantwire.FleetLook
@@ -416,7 +416,7 @@ func (la *liveActivities) broadcast(st FleetState) {
 
 // tick: end an activity that has been over for a while, refresh one about to go stale, update the numbers.
 func (la *liveActivities) tick() {
-	if la.h.isMember() { // the center's Live Activity is the group's (mesh_group.go)
+	if la.h.isMember() || la.h.drQuarantined() { // the center's Live Activity is the group's (mesh_group.go)
 		return
 	}
 	la.wakeWidgets(la.snapshot()) // a change held back for widgetGap, the heartbeat
@@ -584,7 +584,7 @@ func (la *liveActivities) markSent(device string, dst FleetState, now time.Time,
 // change later: next is when the first of those is due (zero: none). A settings refresh
 // names only its devices and bypasses their gap, not their content deduplication.
 func (la *liveActivities) flush(st FleetState, urgent, force bool, settingsDevices ...string) (next time.Time) {
-	if la.h.isMember() { // the center pushes the group's Live Activity; a member's devices are the center's now
+	if la.h.isMember() || la.h.drQuarantined() { // the center pushes the group's Live Activity; a member's devices are the center's now
 		return time.Time{}
 	}
 	la.coal.sentState(st)

@@ -4,13 +4,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"encoding/xml"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/compat"
-	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/identity"
-	"github.com/nwverse/persona/server/internal/update"
 	"html"
 	"io"
 	"os"
@@ -18,6 +13,13 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+
+	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/hub/updateprogram"
+	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/pgdocker"
+	"github.com/nwverse/persona/server/internal/update"
 )
 
 // The service that keeps the hub running (docs/assistant/onboarding.md 4.1 step 3): on Linux the systemd user units of
@@ -167,6 +169,16 @@ func binaryStamp(bin string) string {
 	return filepath.Join(filepath.Dir(bin), ".personad.setup-sha256")
 }
 
+// binaryStampFor is the stamp file for path: binaryStamp for personad (or its former name),
+// or .<basename>.setup-sha256 for a split program such as persona-hub.
+func binaryStampFor(path string) string {
+	base := filepath.Base(path)
+	if base == "" || base == "." || base == "personad" || base == compat.DaemonBinary {
+		return binaryStamp(path)
+	}
+	return filepath.Join(filepath.Dir(path), "."+base+".setup-sha256")
+}
+
 // binaryChanged says whether bin differs from the one the service last started with (install.sh replaced it, an
 // upgrade): the running hub is then still the old one and has to be restarted. Without a note it cannot tell, so it
 // says changed: one restart, which socket activation makes unnoticeable. sum goes to noteBinary once restarted.
@@ -289,31 +301,37 @@ func (e *setupEnv) unitProgram(name string) string {
 	if data == "" {
 		data = filepath.Join(e.home, ".local", "share")
 	}
-	scope := unitScope{user: true, dirs: []string{e.unitDir(), "/etc/systemd/user", filepath.Join(data, "systemd", "user"), "/usr/lib/systemd/user"}}
-	u, ok := scope.units()[name]
+	scope := updateprogram.NewUnitScope(true, e.unitDir(), "/etc/systemd/user", filepath.Join(data, "systemd", "user"), "/usr/lib/systemd/user")
+	u, ok := scope.Units()[name]
 	if !ok {
 		return ""
 	}
-	programs := unitPrograms(u.path, u.dropins, e.home)
+	programs := unitPrograms(u.Path(), u.Dropins(), e.home)
 	if len(programs) == 0 {
 		return ""
 	}
 	return programs[len(programs)-1]
 }
 
-// runningProgram is the program the hub's service runs now, its main process's; "" when it does not run or this
-// cannot tell.
-func (e *setupEnv) runningProgram(ctx context.Context) string {
+// runningProgramInfo inspects the hub service's main process executable on Linux via MainPID and /proc/<pid>/exe.
+func (e *setupEnv) runningProgramInfo(ctx context.Context) (exe string, deleted bool, info os.FileInfo, ok bool) {
 	out, err := e.run(ctx, nil, "systemctl", "--user", "show", "-p", "MainPID", "--value", e.compatibleHubName("personad"))
 	pid, perr := strconv.Atoi(strings.TrimSpace(string(out)))
 	if err != nil || perr != nil || pid <= 0 {
-		return ""
+		return "", false, nil, false
 	}
-	exe, err := os.Readlink("/proc/" + strconv.Itoa(pid) + "/exe")
-	if err != nil {
-		return ""
+	inspect := e.inspectPID
+	if inspect == nil {
+		inspect = update.InspectLinuxProcessExe
 	}
-	return strings.TrimSuffix(exe, " (deleted)")
+	return inspect(pid)
+}
+
+// runningProgram is the program the hub's service runs now, its main process's; "" when it does not run or this
+// cannot tell.
+func (e *setupEnv) runningProgram(ctx context.Context) string {
+	exe, _, _, _ := e.runningProgramInfo(ctx)
+	return exe
 }
 
 // compatDropin is the drop-in hub-systemd.sh adds for a unit that differs from its own text, with the unit's
@@ -356,7 +374,7 @@ func (e *setupEnv) systemctl(ctx context.Context, args ...string) error {
 	}
 	out, err := e.run(ctx, nil, "systemctl", append([]string{"--user"}, args...)...)
 	if err != nil {
-		if line := setupFirstLine(string(out)); line != "" {
+		if line := pgdocker.FirstLine(string(out)); line != "" {
 			return errors.New(line)
 		}
 	}
@@ -398,7 +416,7 @@ func (e *setupEnv) systemdService(ctx context.Context, cfg *Config, bin string) 
 		wantProgram = split
 	}
 	programBefore := e.unitProgram(units.service + ".service")
-	running := e.runningProgram(ctx)
+	running, runningDeleted, runningInfo, runningOK := e.runningProgramInfo(ctx)
 	if running != "" {
 		programBefore = running
 	}
@@ -435,11 +453,36 @@ func (e *setupEnv) systemdService(ctx context.Context, cfg *Config, bin string) 
 	sum, binChanged := binaryChanged(bin)
 	socketChanged := string(socketBefore) != socket
 	programAfter := e.unitProgram(units.service + ".service")
+	targetBin := bin
+	if e.ownProgram(programAfter) {
+		targetBin = programAfter
+	}
+	targetSum, targetChanged := "", false
+	if resolvedPath(targetBin) != resolvedPath(bin) {
+		var ok bool
+		targetSum, targetChanged, ok = update.BinaryStampChanged(binaryStampFor(targetBin), targetBin)
+		if !ok {
+			targetChanged = false
+		}
+	}
 	// The owner changed the program in a drop-in of their own since the service started.
 	runsOther := running != "" && e.ownProgram(programAfter) && resolvedPath(running) != resolvedPath(programAfter)
 	steps := [][]string{{"daemon-reload"}, {"enable", "personad"}}
 	serviceActive := e.systemctl(ctx, "is-active", "--quiet", "personad") == nil
 	socketActive := e.systemctl(ctx, "is-active", "--quiet", e.compatibleHubName("personad.socket")) == nil
+	if serviceActive && e.ownProgram(programAfter) && runningOK {
+		liveStale, liveCurrent := update.LinuxExecutableState(running, runningDeleted, runningInfo, targetBin, true)
+		switch {
+		case liveStale:
+			binChanged = true
+		case liveCurrent:
+			binChanged = false
+		default:
+			binChanged = binChanged || targetChanged
+		}
+	} else {
+		binChanged = binChanged || targetChanged
+	}
 	what := i18n.T(e.l, "hub-setup.systemd_installed_socket")
 	if !useSocket {
 		what = i18n.T(e.l, "hub-setup.systemd_installed")
@@ -479,6 +522,9 @@ func (e *setupEnv) systemdService(ctx context.Context, cfg *Config, bin string) 
 		}
 	}
 	noteBinary(bin, sum)
+	if targetSum != "" {
+		update.WriteBinaryStamp(binaryStampFor(targetBin), targetSum)
+	}
 	e.hubRestart = func(ctx context.Context) error { return e.systemctl(ctx, "restart", "personad") }
 	if e.ownProgram(programAfter) {
 		what += switchNote(e.l, programBefore, programAfter, serviceActive && !restartSaid, serviceActive && cfg.Assistant.StartsBuiltin())
@@ -587,13 +633,13 @@ func (e *setupEnv) otherHubAgent(bin string) string {
 			continue
 		}
 		job, ok := readLaunchdJob(f)
-		if !ok || len(job.args) == 0 {
+		if !ok || len(job.Args()) == 0 {
 			continue
 		}
-		label, prog := job.label, resolvedPath(homePath(job.args[0], e.home))
+		label, prog := job.Label(), resolvedPath(homePath(job.Args()[0], e.home))
 		switch {
-		case prog == personad && len(job.args) >= 2 && job.args[1] == "hub":
-		case prog == split && (len(job.args) == 1 || job.args[1] == "run" || job.args[1] == "hub"):
+		case prog == personad && len(job.Args()) >= 2 && job.Args()[1] == "hub":
+		case prog == split && (len(job.Args()) == 1 || job.Args()[1] == "run" || job.Args()[1] == "hub"):
 		default:
 			continue
 		}
@@ -605,77 +651,14 @@ func (e *setupEnv) otherHubAgent(bin string) string {
 	return ""
 }
 
-// resolvedPath is p with symlinks resolved, or just cleaned when it does not exist.
-func resolvedPath(p string) string {
-	if r, err := filepath.EvalSymlinks(p); err == nil {
-		return r
-	}
-	return filepath.Clean(p)
-}
+// resolvedPath is the shared symlink-resolving path rule (hub/updateprogram).
+func resolvedPath(p string) string { return updateprogram.ResolvePath(p) }
 
-type plistNode struct {
-	XMLName xml.Name
-	Text    string      `xml:",chardata"`
-	Nodes   []plistNode `xml:",any"`
-}
+// plistJob/launchdJob are the shared launchd property-list shape and parser (hub/updateprogram); the root setup
+// and local-node adapters read its fields through the accessors.
+type plistJob = updateprogram.PlistJob
 
-// plistJob is what a launchd property list runs: args[0] is the program and the rest its arguments, and disabled says
-// launchd leaves the job unloaded.
-type plistJob struct {
-	label     string
-	args      []string
-	disabled  bool
-	stateRoot string
-}
-
-// launchdJob reads an XML property list's job. launchd runs Program when there is one, with ProgramArguments as its
-// argv (ProgramArguments[0] is only the name it is given), else ProgramArguments[0].
-func launchdJob(b []byte) (job plistJob, ok bool) {
-	var root plistNode
-	if err := xml.Unmarshal(b, &root); err != nil || root.XMLName.Local != "plist" || len(root.Nodes) == 0 || root.Nodes[0].XMLName.Local != "dict" {
-		return plistJob{}, false
-	}
-	var program string
-	kv := root.Nodes[0].Nodes
-	for i := 0; i+1 < len(kv); i += 2 {
-		if kv[i].XMLName.Local != "key" {
-			return plistJob{}, false
-		}
-		v := kv[i+1]
-		switch strings.TrimSpace(kv[i].Text) {
-		case "Label":
-			job.label = strings.TrimSpace(v.Text)
-		case "Program":
-			program = strings.TrimSpace(v.Text)
-		case "ProgramArguments":
-			for _, a := range v.Nodes {
-				job.args = append(job.args, a.Text)
-			}
-		case "Disabled":
-			job.disabled = v.XMLName.Local == "true"
-		case "EnvironmentVariables":
-			current, legacy := compat.EnvNames("PERSONA_HOME")
-			for i := 0; i+1 < len(v.Nodes); i += 2 {
-				switch v.Nodes[i].Text {
-				case current:
-					job.stateRoot = v.Nodes[i+1].Text
-				case legacy:
-					if job.stateRoot == "" {
-						job.stateRoot = v.Nodes[i+1].Text
-					}
-				}
-			}
-		}
-	}
-	if program != "" {
-		if len(job.args) == 0 {
-			job.args = []string{program}
-		} else {
-			job.args[0] = program
-		}
-	}
-	return job, true
-}
+func launchdJob(b []byte) (plistJob, bool) { return updateprogram.ParseLaunchdJob(b) }
 
 func (e *setupEnv) agentPlist(label string) string {
 	return filepath.Join(e.home, "Library", "LaunchAgents", label+".plist")
@@ -694,7 +677,7 @@ func (e *setupEnv) restartReason(binChanged bool) string {
 func (e *setupEnv) relaunch(target string) func(context.Context) error {
 	return func(ctx context.Context) error {
 		if out, err := e.run(ctx, nil, "launchctl", "kickstart", "-k", target); err != nil {
-			return fmt.Errorf("%v: %s", err, setupFirstLine(string(out)))
+			return fmt.Errorf("%v: %s", err, pgdocker.FirstLine(string(out)))
 		}
 		return nil
 	}
@@ -703,20 +686,53 @@ func (e *setupEnv) relaunch(target string) func(context.Context) error {
 // kickstart restarts a loaded launchd agent (hub-systemd.sh's way on a Mac).
 func (e *setupEnv) kickstart(ctx context.Context, target string) error {
 	if out, err := e.run(ctx, nil, "launchctl", "kickstart", "-k", target); err != nil {
-		return e.fail("service", i18n.T(e.l, "hub-setup.launchd_restart_failed", i18n.Args{"target": target, "error": setupFirstLine(string(out))}),
+		return e.fail("service", i18n.T(e.l, "hub-setup.launchd_restart_failed", i18n.Args{"target": target, "error": pgdocker.FirstLine(string(out))}),
 			i18n.T(e.l, "hub-setup.launchctl_print_next", i18n.Args{"target": target}))
 	}
 	return nil
 }
 
+func (e *setupEnv) launchdBinaryChanged(ctx context.Context, printOut, bin, targetBin string) (sum, targetSum string, changed bool) {
+	sum, changed = binaryChanged(bin)
+	targetChanged := false
+	if targetBin != "" && resolvedPath(targetBin) != resolvedPath(bin) {
+		var ok bool
+		targetSum, targetChanged, ok = update.BinaryStampChanged(binaryStampFor(targetBin), targetBin)
+		if !ok {
+			targetChanged = false
+		}
+	}
+	checkTarget := targetBin
+	if checkTarget == "" {
+		checkTarget = bin
+	}
+	if pid, prog := update.ParseLaunchdRunningPID(printOut); pid > 0 {
+		if lsofOut, err := e.run(ctx, nil, "/usr/sbin/lsof", "-a", "-p", strconv.Itoa(pid), "-d", "txt", "-F0fiDn"); err == nil {
+			liveStale, liveCurrent := update.LaunchdExecutableState(string(lsofOut), checkTarget, prog)
+			switch {
+			case liveStale:
+				return sum, targetSum, true
+			case liveCurrent:
+				return sum, targetSum, false
+			}
+		}
+	}
+	return sum, targetSum, changed || targetChanged
+}
+
 func (e *setupEnv) launchdService(ctx context.Context, cfg *Config, bin string) error {
 	domain := "gui/" + strconv.Itoa(e.uid)
-	sum, binChanged := binaryChanged(bin)
 	if label := e.otherHubAgent(bin); label != "" {
+		targetBin := bin
+		if job, ok := readLaunchdJob(e.agentPlist(label)); ok && len(job.Args()) > 0 {
+			targetBin = homePath(job.Args()[0], e.home)
+		}
 		detail := i18n.T(e.l, "hub-setup.launchd_existing", i18n.Args{"label": label})
-		if _, err := e.run(ctx, nil, "launchctl", "print", domain+"/"+label); err != nil {
+		printOut, loadedErr := e.run(ctx, nil, "launchctl", "print", domain+"/"+label)
+		sum, targetSum, binChanged := e.launchdBinaryChanged(ctx, string(printOut), bin, targetBin)
+		if loadedErr != nil {
 			if out, err := e.run(ctx, nil, "launchctl", "bootstrap", domain, e.agentPlist(label)); err != nil {
-				return e.fail("service", i18n.T(e.l, "hub-setup.launchd_start_failed", i18n.Args{"label": label, "error": setupFirstLine(string(out))}),
+				return e.fail("service", i18n.T(e.l, "hub-setup.launchd_start_failed", i18n.Args{"label": label, "error": pgdocker.FirstLine(string(out))}),
 					i18n.T(e.l, "hub-setup.launchctl_print_next", i18n.Args{"target": domain + "/" + label}))
 			}
 		} else if binChanged || e.restartHub {
@@ -727,14 +743,17 @@ func (e *setupEnv) launchdService(ctx context.Context, cfg *Config, bin string) 
 		}
 		e.hubRestart = e.relaunch(domain + "/" + label)
 		noteBinary(bin, sum)
+		if targetSum != "" {
+			update.WriteBinaryStamp(binaryStampFor(targetBin), targetSum)
+		}
 		e.report("service", true, detail, "")
 		return nil
 	}
 	file := e.plistPath()
 	before, beforeErr := os.ReadFile(file)
 	programBefore := ""
-	if job, ok := readLaunchdJob(file); ok && len(job.args) > 0 {
-		programBefore = homePath(job.args[0], e.home)
+	if job, ok := readLaunchdJob(file); ok && len(job.Args()) > 0 {
+		programBefore = homePath(job.Args()[0], e.home)
 	}
 	// The program, as on Linux (splitHub), but for an agent that ran personad before (an installed Mac): it stays on
 	// personad (macStaysNote). One that runs it for the opt-out keeps the variable, and so is not that.
@@ -756,7 +775,8 @@ func (e *setupEnv) launchdService(ctx context.Context, cfg *Config, bin string) 
 		programAfter = split
 	}
 	want := hubPlist(e.home, e.root, bin, split, e.splitOff())
-	_, loadedErr := e.run(ctx, nil, "launchctl", "print", domain+"/"+hubLaunchdLabel)
+	printOut, loadedErr := e.run(ctx, nil, "launchctl", "print", domain+"/"+hubLaunchdLabel)
+	sum, targetSum, binChanged := e.launchdBinaryChanged(ctx, string(printOut), bin, programAfter)
 	e.hubRestart = e.relaunch(domain + "/" + hubLaunchdLabel)
 	if string(before) == want && loadedErr == nil {
 		detail := i18n.T(e.l, "hub-setup.launchd_unchanged", i18n.Args{"label": hubLaunchdLabel})
@@ -767,6 +787,9 @@ func (e *setupEnv) launchdService(ctx context.Context, cfg *Config, bin string) 
 			detail = i18n.T(e.l, "hub-setup.launchd_restarted", i18n.Args{"why": e.restartReason(binChanged), "label": hubLaunchdLabel})
 		}
 		noteBinary(bin, sum)
+		if targetSum != "" {
+			update.WriteBinaryStamp(binaryStampFor(programAfter), targetSum)
+		}
 		e.report("service", true, detail+macNote, "")
 		return nil
 	}
@@ -785,10 +808,13 @@ func (e *setupEnv) launchdService(ctx context.Context, cfg *Config, bin string) 
 	}
 	_, _ = e.run(ctx, nil, "launchctl", "bootout", domain+"/"+hubLaunchdLabel)
 	if out, err := e.run(ctx, nil, "launchctl", "bootstrap", domain, file); err != nil {
-		return e.fail("service", i18n.T(e.l, "hub-setup.launchd_bootstrap_failed", i18n.Args{"error": setupFirstLine(string(out))}),
+		return e.fail("service", i18n.T(e.l, "hub-setup.launchd_bootstrap_failed", i18n.Args{"error": pgdocker.FirstLine(string(out))}),
 			i18n.T(e.l, "hub-setup.launchctl_print_next", i18n.Args{"target": domain + "/" + hubLaunchdLabel}))
 	}
 	noteBinary(bin, sum)
+	if targetSum != "" {
+		update.WriteBinaryStamp(binaryStampFor(programAfter), targetSum)
+	}
 	detail := i18n.T(e.l, "hub-setup.launchd_installed", i18n.Args{"label": hubLaunchdLabel, "path": filepath.Join(e.root, "hub.log")})
 	if beforeErr == nil {
 		if moved := switchNote(e.l, programBefore, programAfter, loadedErr == nil, loadedErr == nil && cfg.Assistant.StartsBuiltin()); moved != "" {
@@ -797,4 +823,130 @@ func (e *setupEnv) launchdService(ctx context.Context, cfg *Config, bin string) 
 	}
 	e.report("service", true, detail+macNote, "")
 	return nil
+}
+
+type compatibleHubUnits struct {
+	service, socket string
+	legacy          bool
+}
+
+func (e *setupEnv) compatibleHubBinary() (string, error) {
+	current := filepath.Join(e.root, "bin", "personad")
+	old := filepath.Join(e.root, "bin", compat.DaemonBinary)
+	a, ae := os.Stat(current)
+	b, be := os.Stat(old)
+	if ae != nil && !os.IsNotExist(ae) {
+		return "", ae
+	}
+	if be != nil && !os.IsNotExist(be) {
+		return "", be
+	}
+	if ae == nil && a.IsDir() || be == nil && b.IsDir() || ae == nil && be == nil && !os.SameFile(a, b) {
+		return "", i18n.Err("hub-compatibility.service_conflict")
+	}
+	primary, alias := current, old
+	if be == nil {
+		primary, alias = old, current
+	}
+	if ae != nil && be != nil {
+		exe, err := e.exe()
+		if err != nil {
+			return "", err
+		}
+		if err := os.MkdirAll(filepath.Dir(primary), 0o755); err != nil {
+			return "", err
+		}
+		if err := copyFile(exe, primary, 0o755); err != nil {
+			return "", err
+		}
+	}
+	if _, err := os.Lstat(alias); os.IsNotExist(err) {
+		// The former name is made only for an installation whose units still run it (#1445); one on personad's own
+		// units gets none. A binary kept under the former name still gets personad beside it.
+		if alias == old {
+			if units, err := e.compatibleHubUnits(); err != nil || !units.legacy {
+				return filepath.EvalSymlinks(primary)
+			}
+		}
+		if err := os.Symlink(filepath.Base(primary), alias); err != nil && !os.IsExist(err) {
+			return "", err
+		}
+	} else if err != nil {
+		return "", err
+	}
+	a, ae = os.Stat(primary)
+	b, be = os.Stat(alias)
+	if ae != nil || be != nil || !os.SameFile(a, b) {
+		return "", i18n.Err("hub-compatibility.service_conflict")
+	}
+	// Update the real file, not a symlink: an atomic swap must retain both names.
+	return filepath.EvalSymlinks(primary)
+}
+
+func (e *setupEnv) compatibleHubUnits() (compatibleHubUnits, error) {
+	current := compatibleHubUnits{"personad", "personad.socket", false}
+	old := compatibleHubUnits{compat.HubService, compat.HubSocket, true}
+	hasCurrent, hasOld := false, false
+	for _, kind := range []string{"service", "socket"} {
+		a, aerr := os.Stat(filepath.Join(e.unitDir(), current.service+"."+kind))
+		b, berr := os.Stat(filepath.Join(e.unitDir(), old.service+"."+kind))
+		hasCurrent = hasCurrent || aerr == nil
+		hasOld = hasOld || berr == nil
+		if aerr == nil && berr == nil && !os.SameFile(a, b) {
+			return current, i18n.Err("hub-compatibility.service_conflict")
+		}
+	}
+	if hasOld && hasCurrent {
+		// A complete pair of exact file aliases is one installation, not two.
+		for _, kind := range []string{"service", "socket"} {
+			a, ae := os.Stat(filepath.Join(e.unitDir(), current.service+"."+kind))
+			b, be := os.Stat(filepath.Join(e.unitDir(), old.service+"."+kind))
+			if (ae == nil) != (be == nil) || ae == nil && !os.SameFile(a, b) {
+				return current, i18n.Err("hub-compatibility.service_conflict")
+			}
+		}
+	}
+	if hasOld && !hasCurrent {
+		return old, nil
+	}
+	return current, nil
+}
+func (e *setupEnv) compatibleHubName(name string) string {
+	units, err := e.compatibleHubUnits()
+	if err != nil || !units.legacy {
+		return name
+	}
+	switch name {
+	case "personad":
+		return units.service
+	case "personad.socket":
+		return units.socket
+	}
+	return name
+}
+func compatibleUnitText(text string, units compatibleHubUnits) string {
+	if !units.legacy {
+		return text
+	}
+	return strings.NewReplacer("personad.service", units.service+".service", "personad.socket", units.socket).Replace(text)
+}
+func sameSocketAddresses(text string, want []string) bool {
+	var have []string
+	for _, line := range strings.Split(text, "\n") {
+		if value, ok := strings.CutPrefix(strings.TrimSpace(line), "ListenStream="); ok {
+			have = append(have, value)
+		}
+	}
+	if len(have) != len(want) {
+		return false
+	}
+	for i, value := range want {
+		if strings.HasPrefix(value, ":") {
+			value = value[1:]
+		}
+		if value != have[i] {
+			return false
+		}
+	}
+	return true
 }

@@ -39,9 +39,8 @@ func TestHealthSourceDisclosure(t *testing.T) {
 			if len(body) != 5 {
 				t.Fatalf("public health leaked metadata: %v", body)
 			}
-		} else if len(body) != 13 || body["version"] != h.version || body["features"] == nil || body["protocol"] == nil ||
-			body["min_app_build"] == nil || body["update"] == nil || body["commit"] == nil {
-			// version, features, the update fields (channel, build, protocol, min_app_build, update) and the commit
+		} else if len(body) != 14 || body["version"] != h.version || body["features"] == nil || body["protocol"] != float64(proto.Protocol) ||
+			body["min_app_build"] != float64(proto.MinAppBuild) || body["min_client_protocol"] != float64(proto.MinClientProtocol) || body["update"] == nil || body["commit"] == nil {
 			t.Fatalf("LAN health lost legacy fields: %v", body)
 		}
 	}
@@ -92,7 +91,7 @@ func TestHealthReportsCenterOnlyForMeshMember(t *testing.T) {
 					if hasCenter {
 						t.Fatalf("source %v: unexpected center field: %v", from, rawCenter)
 					}
-					wantKeys := 13
+					wantKeys := 14
 					if from == sourcePublic {
 						wantKeys = 5
 					}
@@ -108,7 +107,7 @@ func TestHealthReportsCenterOnlyForMeshMember(t *testing.T) {
 				if !ok || len(cm) != 1 || cm["hub_id"] != tc.wantCenter {
 					t.Fatalf("source %v: center = %#v, want {hub_id:%q}", from, rawCenter, tc.wantCenter)
 				}
-				wantKeys := 14
+				wantKeys := 15
 				if from == sourcePublic {
 					wantKeys = 6
 				}
@@ -146,8 +145,8 @@ func TestHelloCompatibility(t *testing.T) {
 		t.Fatalf("public_url = %v", hello.PublicURL)
 	}
 	h.cfg.PublicURL = " https://hub.example.com:18660/ "
-	if got := h.hello().PublicURL; got != "https://hub.example.com:18660" {
-		t.Fatalf("public_url = %v", got)
+	if got, mgr := h.hello().PublicURL, (assistantLink{h}).helloBase().PublicURL; got != "https://hub.example.com:18660" || mgr != got {
+		t.Fatalf("public_url = %q, to the managers %q: their links start with the same one (#36081)", got, mgr)
 	}
 	h.cfg.PublicURL = "http://127.0.0.1:18660/"
 	if got := h.hello().PublicURL; got != "http://127.0.0.1:18660" {
@@ -159,8 +158,8 @@ func TestHelloCompatibility(t *testing.T) {
 		t.Fatalf("loopback public_url leaked into dialable endpoints: %+v", eps)
 	}
 	h.cfg.PublicURL = ""
-	if got := h.hello().PublicURL; got != "" {
-		t.Fatalf("public_url without one configured: %q", got)
+	if got, mgr := h.hello().PublicURL, (assistantLink{h}).helloBase().PublicURL; got != "" || mgr != "" {
+		t.Fatalf("public_url without one configured: %q, to the managers %q", got, mgr)
 	}
 	// The existing iOS Envelope must not see a new value under an already typed key.
 	for _, key := range []string{"hub_id", "endpoints", "tls_port", "fp", "public_url", "push_grading", "read_only", "expires_at", proto.FeatureMessageSendState} {
@@ -212,7 +211,7 @@ func TestPublicDisabledKeepsPlaintextAndLegacyWebSocket(t *testing.T) {
 	}
 	wctx, wcancel := context.WithTimeout(ctx, 5*time.Second)
 	defer wcancel()
-	conn, _, err := websocket.Dial(wctx, "ws"+strings.TrimPrefix(server.URL, "http")+"/api/v1/ws?token=test-token", nil)
+	conn, _, err := websocket.Dial(wctx, "ws"+strings.TrimPrefix(server.URL, "http")+"/api/v1/ws?token=test-token", &websocket.DialOptions{HTTPHeader: http.Header{"X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}}})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -38,7 +38,7 @@ struct FleetStateTests {
         #expect(empty == FleetState())
     }
 
-    /// A background workflow's item exactly as hub/liveactivity_test.go TestFleetBackgroundItemJSON pins it (#3437): it
+    /// A background workflow's item exactly as assistantwire/http_fleet_shape_root_test.go TestFleetBackgroundItemJSON pins it (#3437): it
     /// says 「后台」 where the place goes, its line is the workflow, and the bar has the line's counts.
     @Test func decodesABackgroundItem() throws {
         let json = #"{"phase":"working","needsYou":0,"working":1,"unread":0,"items":[{"id":"m/s","title":"audit","place":"","kind":"working","detail":"parity-audit · Verify · 169/185","background":true,"progress":{"done":169,"started":185},"since":1761700000}],"workingSince":1761700000,"details":false}"#
@@ -145,11 +145,14 @@ struct FleetStateTests {
         let working = FleetState.Item(id: "box/w", title: "W", kind: .working)
         func tap(_ s: FleetState, stale: Bool = false) -> String? { FleetLink.lockScreen(s, stale: stale)?.absoluteString }
 
-        // The request with buttons is the one row, names shown or not.
+        // A restored ID cannot expose buttons or hijack a tap when only counts are shown.
         let buttons = FleetState(phase: .needsYou, needsYou: 1, working: 1, items: [working, permission])
-        #expect(tap(buttons) == "persona://open?machine=box&session=a")
+        #expect(buttons.lockScreenAction(stale: false) == nil)
+        #expect(tap(buttons) == "persona://open")
         var named = buttons
         named.details = true
+        #expect(named.lockScreenAction(stale: false) == permission)
+        #expect(named.lockScreenAction(stale: true) == nil)
         #expect(tap(named) == "persona://open?machine=box&session=a")
         // Stale: no buttons, two rows drawn, so just the app.
         #expect(tap(named, stale: true) == "persona://open")

@@ -12,19 +12,23 @@ import { EDITABLE } from "../../lib/shortcuts";
 import { lazyPage } from "../../lib/lazy-page";
 import { reloadCardChunk } from "../../lib/card-chunk-reload";
 import { mergeRefs } from "../../lib/tap-guard";
-import { delegateLines, isDelegating, recommendedLabels, type DelegatedAnswer } from "../../lib/delegate";
+import type { DelegatedAnswer } from "../../lib/delegate";
+import { delegateLines, recommendedLabels } from "../../lib/delegate-lines";
+import { isDelegating } from "../../lib/delegate-reads";
 import { timeMs } from "../../lib/times";
 import { supervisorHeld } from "../../lib/supervisor-held";
 import { Choice, DigitHint } from "./Choice";
+import { cardLinkWords } from "./card-links";
+import { optionPreviewText } from "../../lib/option-preview";
 import { BUSY_MOTION, spinStyle } from "../../lib/busy-motion";
 import { appArchiveDeps, archiveAgent, archiveSession } from "../../lib/agent-archives";
 import { isSessionReview } from "../../lib/types";
 import type { Interaction } from "../../lib/types";
 import type { TurnAsk } from "../../lib/turn-asks";
 import { answerLines } from "../../lib/answered";
-import { answerBlock, safeWebURL } from "../../lib/format";
-import { modeTitle, PERMISSION_MODES } from "../../lib/session-actions";
-import { interactionAsk } from "../../lib/inbox";
+import { answerBlock, isNativeAsyncQuestion, safeWebURL, sessionCan } from "../../lib/format";
+import { modeTitle, PERMISSION_MODE_IDS } from "../../lib/session-actions";
+import { interactionAskLine } from "../../lib/inbox";
 import { plainMarkdown } from "../../lib/plain-markdown";
 import { cardToolName } from "../../lib/turns";
 import { isCommandInput, isSecretHandoff, isSecretRun, optionDisplay } from "../../lib/tool-detail";
@@ -32,6 +36,7 @@ import { RecommendedTag } from "../../ui/RecommendedTag";
 import { dropAnswered, getSession, useStore, type AnsweredCard as Answered } from "../../lib/store";
 import { useChildRow } from "../../lib/use-child-sessions";
 import { isSide } from "../../lib/side-fold";
+import { loadPreviousPlan, planFeedback, planLinesText, type PlanNote } from "../../lib/plan-review";
 import { Button, Collapse, cx, EASE, IconButton, Kbd, Loading, Menu, SECRET_INPUT, toast, useMenu } from "../../ui/atoms";
 import { Icon, type IconName } from "../../ui/icons";
 import { Markdown } from "../../ui/Markdown";
@@ -50,19 +55,22 @@ import { useDirectionName } from "../../lib/direction-names";
 import { displayInteractionTitle, resolveInteractionFallbackTitle } from "../../lib/interaction-title";
 import { sameManager } from "../../lib/manager-choice";
 import { href, navigate, onLinkClick, type Route } from "../../lib/router";
+import { clickLink, linkHref } from "../../lib/link-more";
 import { t } from "../../i18n";
 import { StatusMark } from "../../ui/StatusMark";
-import { InteractionMarks, ModuleCard, useCardRenderer } from "../../core/ChatSlots";
+import { useChatSlotSurface } from "../../core/chat-slot-surface";
+import { ModuleCard, useCardRenderer } from "../../core/ModuleCard";
 import { useComposition } from "../../lib/ime";
 import { ContextView } from "../../ui/ContextView";
 import { ErrorNotice } from "../../ui/ErrorNotice";
 import { reportBoundary } from "../../lib/error-hook";
 import { isChunkError } from "../PageBoundary";
+import { OverlayBoundary } from "../LazyOverlay";
 import { useChatCardTapGuard, useChatTapGuardView } from "./card-tap-guard";
 import { decisionKey } from "../../lib/decision-pager";
-import { isConversationReplyCard } from "../../lib/decision-details";
+import { isConversationReplyCard } from "../../lib/conversation-reply-card";
 import { ApprovalHostChat } from "./chat-context";
-import { DecisionCardContext, useDecisionEditor } from "./decision-card";
+import { DecisionCardContext, editorVersion, useDecisionEditor } from "./decision-card";
 import { underCard } from "./under-card";
 
 /** Answers a card: the chat's cards and the overview's quick answers (Home, #4090) send through this. */
@@ -158,13 +166,13 @@ export type CardKind = {
 const KIND_TONE: Record<CardKind["tone"], string> = { needs: "text-status-needs-ink", attention: "text-attention", green: "text-green", quiet: "text-ink-2" };
 
 /**
- * A card's secondary actions — Skip, View in Chat — are in a ⋯ at the end of its footer (CardMore), as a decision keeps
- * its own (#23243, #23278, #23279); why it can't be skipped, and a Skip that failed, stay in view under its body. In To
+ * View in Chat and the tool loop's Skip are in a ⋯ at the end of the footer (CardMore). Questions put Skip beside
+ * their answer controls. Why a card can't be skipped stays under its body. In To
  * decide its header also carries where the card stands in the run ("‹ 2 / 5 ›") and the task it is for, as its source.
  * Hand back stays in a question's header (#23385) wherever the hub offers it (`card.actions`, else `no_hand_back`), and under the
  * body on the other kinds. `viewSource`: the card's own way to the conversation it came from, outside To decide.
  */
-export function Card({ title, titleContent, subtitle, subtitleRole, kicker, kind, onDismiss, headerHandBack = false, skip, viewSource, busy, children, footer, looking = false, compact = false, dotTone = "warm", cardKeys, tapGuard, previewWhenTitleHidden }: { title: string; titleContent?: React.ReactNode; subtitle?: React.ReactNode; subtitleRole?: "status"; kicker: string; kind?: CardKind; onDismiss?: () => void; headerHandBack?: boolean; skip?: { run: () => void; error?: string }; viewSource?: () => void; busy?: boolean; children: React.ReactNode; footer: React.ReactNode; looking?: boolean; compact?: boolean; dotTone?: "warm" | "needs"; cardKeys?: CardKeys; tapGuard?: { ref: RefObject<HTMLDivElement | null> }; previewWhenTitleHidden?: boolean }) {
+export function Card({ title, titleContent, subtitle, subtitleRole, subtitleTone, kicker, kind, onDismiss, headerHandBack = false, skip, viewSource, busy, children, footer, footerError, scrollCue, looking = false, compact = false, dotTone = "warm", cardKeys, tapGuard, previewWhenTitleHidden }: { title: string; titleContent?: React.ReactNode; subtitle?: React.ReactNode; subtitleRole?: "status"; subtitleTone?: "attention"; kicker: string; kind?: CardKind; onDismiss?: () => void; headerHandBack?: boolean; skip?: { run: () => void; error?: string }; viewSource?: () => void; busy?: boolean; children: React.ReactNode; footer: React.ReactNode; footerError?: string; scrollCue?: boolean; looking?: boolean; compact?: boolean; dotTone?: "warm" | "needs"; cardKeys?: CardKeys; tapGuard?: { ref: RefObject<HTMLDivElement | null> }; previewWhenTitleHidden?: boolean }) {
   const marks = useContext(CardMarks);
   const sending = useContext(SendingAnswer);
   const from = useContext(AskedFrom);
@@ -197,7 +205,7 @@ export function Card({ title, titleContent, subtitle, subtitleRole, kicker, kind
   // the task a card in To decide is for: its header's source (#23279)
   const source = decision?.source;
   const handBackInHeader = headerHandBack && !compact && Boolean(onDismiss);
-  const handBackHint = handBackInHeader ? t("chat-interactions.hand_back_hint") : undefined;
+  const handBackHint = onDismiss ? t("chat-interactions.hand_back_hint") : undefined;
   // Hand back leaves the request to the computer's terminal.
   const handBack = onDismiss && (
     <button
@@ -210,9 +218,9 @@ export function Card({ title, titleContent, subtitle, subtitleRole, kicker, kind
       aria-description={handBackHint}
       className={handBackInHeader
         ? "touch-hit inline-flex shrink-0 items-center gap-1.5 rounded-control px-2 py-1 text-[length:var(--chat-secondary)] leading-snug whitespace-nowrap text-ink-3 enabled:hover:bg-hover enabled:hover:text-ink-2 disabled:opacity-40"
-        : "touch-hit -ml-1.5 rounded-[6px] px-1.5 py-0.5 text-[12px] font-medium whitespace-nowrap text-ink-3 transition-colors enabled:hover:bg-hover enabled:hover:text-ink disabled:opacity-40"}
+        : "touch-hit inline-flex items-center gap-1.5 rounded-control bg-field px-2.5 py-1 text-label font-medium whitespace-nowrap text-ink-2 shadow-btn transition-colors enabled:hover:bg-hover enabled:hover:text-ink disabled:opacity-40"}
     >
-      {handBackInHeader && <Icon name="monitor" size={14} className="shrink-0" />}
+      <Icon name="monitor" size={handBackInHeader ? 14 : 13} className="shrink-0" />
       {t("chat-interactions.hand_back")}
     </button>
   );
@@ -250,11 +258,12 @@ export function Card({ title, titleContent, subtitle, subtitleRole, kicker, kind
           data-chat-cards-position
           onClick={queue.onToggle}
           aria-expanded={queue.open}
-          aria-label={queue.open ? t("chat-interactions.first_only") : t("chat-interactions.queue_position_label", { position: queue.position, total: queue.total })}
+          aria-label={queue.open ? t("chat-interactions.first_only") : queue.total ? t("chat-interactions.queue_position_label", { position: queue.position, total: queue.total }) : t("chat-interactions.queue_show_all")}
           title={queue.open ? undefined : t("chat-interactions.queue_show_all")}
           className="touch-hit shrink-0 rounded-full bg-inset px-2 py-0.5 text-submeta font-medium whitespace-nowrap text-ink-2 tabular-nums shadow-hairline transition-colors hover:text-ink"
         >
-          {queue.open ? t("chat-interactions.first_only") : t("chat-interactions.queue_position", { position: queue.position, total: queue.total })}
+          {/* every card held by a supervisor: none of them counts, the chip only opens the stack */}
+          {queue.open ? t("chat-interactions.first_only") : queue.total ? t("chat-interactions.queue_position", { position: queue.position, total: queue.total }) : t("chat-interactions.queue_show_all")}
         </button>
       )}
       {decision?.position}
@@ -270,7 +279,7 @@ export function Card({ title, titleContent, subtitle, subtitleRole, kicker, kind
       )}
     </>
   );
-  const answersLayout = cx("flex items-center justify-between gap-2", (sending || says) && "flex-wrap", says && "[&>:last-child]:order-2");
+  const answersLayout = cx("flex items-center justify-between gap-2", (sending || says || footerError) && "flex-wrap", says && "[&>:last-child]:order-2");
   const answersRow = (
     <>
       {says && (
@@ -280,11 +289,12 @@ export function Card({ title, titleContent, subtitle, subtitleRole, kicker, kind
         </button>
       )}
       {sending && <p data-card-pending role="status" className="basis-full truncate text-[12px] text-ink-2">{sending}</p>}
+      {footerError && <p role="alert" className="basis-full text-label text-attention">{footerError}</p>}
       {footer}
     </>
   );
   return (
-    <div {...(cardKeys?.root ?? { tabIndex: -1 })} ref={tapGuard ? mergeRefs(tapGuard.ref, cardKeys?.root?.ref) : cardKeys?.root?.ref} data-pending-card aria-label={title} className="shrink-0 overflow-clip rounded-card bg-surface shadow-card outline-none focus-visible:ring-2 focus-visible:ring-accent" style={{ animation: `fade-up 350ms ${EASE} both` }}>
+    <div {...(cardKeys?.root ?? { tabIndex: -1 })} ref={tapGuard ? mergeRefs(tapGuard.ref, cardKeys?.root?.ref) : cardKeys?.root?.ref} data-pending-card aria-label={title} className="shrink-0 overflow-clip rounded-card bg-surface shadow-card outline-none dark:border dark:border-line dark:shadow-none focus-visible:ring-2 focus-visible:ring-accent" style={{ animation: `fade-up 150ms ${EASE} both` }}>
       <div className={compact ? "px-3.5 pt-3 pb-2" : "px-3.5 pt-3 pb-2.5"}>
         <div className="flex items-start justify-between gap-2.5">
           <div className="min-w-0 flex-1">
@@ -293,12 +303,13 @@ export function Card({ title, titleContent, subtitle, subtitleRole, kicker, kind
                 {source && <p data-card-source title={source} className="mb-1 truncate pl-3.5 text-label text-ink-3">{source}</p>}
                 <div ref={head} className="flex items-center gap-2 text-[14px] font-medium leading-snug text-ink">
                   <span aria-hidden className={cx("size-1.5 shrink-0 rounded-full", dotClass)} />
-                  <span className="min-w-0 whitespace-pre-wrap break-words">{titleContent ?? title}</span>
+                  <span className="min-w-0 whitespace-pre-wrap break-words">{titleContent ?? cardLinkWords(title)}</span>
                   {marks}
                 </div>
                 {subtitle && (
-                  <p role={subtitleRole} className="mt-0.5 pl-3.5 text-label leading-snug text-ink-2">
-                    {subtitle}
+                  <p role={subtitleRole} className={cx("mt-0.5 pl-3.5 text-label leading-snug", subtitleTone === "attention" ? "flex items-start gap-1.5 font-medium text-attention" : "text-ink-2")}>
+                    {subtitleTone === "attention" && <Icon name="warning" size={13} className="mt-0.5 shrink-0" />}
+                    <span>{subtitle}</span>
                   </p>
                 )}
               </>
@@ -329,7 +340,7 @@ export function Card({ title, titleContent, subtitle, subtitleRole, kicker, kind
                     </div>
                   )}
                 </div>
-                <div ref={head} className="text-card-title leading-snug font-semibold text-ink whitespace-pre-wrap break-words">{titleContent ?? title}</div>
+                <div ref={head} className="text-card-title leading-snug font-semibold text-ink whitespace-pre-wrap break-words">{titleContent ?? cardLinkWords(title)}</div>
               </>
             ) : (
               <>
@@ -342,7 +353,7 @@ export function Card({ title, titleContent, subtitle, subtitleRole, kicker, kind
                     </div>
                   </div>
                 ) : kickerLine}
-                <div ref={head} className="text-[13.5px] font-medium text-ink whitespace-pre-wrap break-words">{titleContent ?? title}</div>
+                <div ref={head} className="text-[13.5px] font-medium text-ink whitespace-pre-wrap break-words">{titleContent ?? cardLinkWords(title)}</div>
               </>
             )}
           </div>
@@ -375,6 +386,11 @@ export function Card({ title, titleContent, subtitle, subtitleRole, kicker, kind
           more.length ? "flex items-center gap-1" : answersLayout,
         )}
       >
+        {scrollCue && cut && (
+          <span aria-hidden data-question-overflow className="pointer-events-none absolute inset-x-0 bottom-full flex h-4 items-center justify-center bg-linear-to-t from-surface to-transparent">
+            <Icon name="chevron" size={12} className="text-ink-3" />
+          </span>
+        )}
         {more.length ? (
           <>
             <div data-card-footer className={cx("min-w-0 flex-1", answersLayout)}>{answersRow}</div>
@@ -484,17 +500,18 @@ function ToolLoopCard({ ix }: { ix: Interaction }) {
 
 const SessionReviewCard = lazyPage(() => import("./SessionReviewCard").then((m) => m.SessionReviewCard));
 
-/** Safely renders inline backtick code spans inside plain-text question titles without full markdown parsing. */
+/** Safely renders inline backtick code spans inside plain-text question titles without full markdown parsing; web
+ *  addresses outside them are links (card-links.tsx), as the chat links none inside code. */
 function renderInlineCode(text: string): ReactNode {
   const parts = text.split(/(`[^`\n]+`)/g);
-  if (parts.length === 1) return text;
+  if (parts.length === 1) return cardLinkWords(text);
   return parts.map((part, i) =>
     part.startsWith("`") && part.endsWith("`") && part.length > 2 ? (
       <code key={i} className="rounded bg-inset px-1 py-0.5 font-mono text-[0.9em] font-normal text-ink">
         {part.slice(1, -1)}
       </code>
     ) : (
-      <Fragment key={i}>{part}</Fragment>
+      <Fragment key={i}>{cardLinkWords(part)}</Fragment>
     ),
   );
 }
@@ -602,14 +619,18 @@ function QuestionPager({ page, total, answered, goTo }: {
 }
 
 const QUESTION_BODY_ELEMENTS = ["p", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "li", "strong", "em", "del", "code", "pre", "blockquote", "a", "br", "hr"];
+// a page of this app opens in place, as an address in the card's plain words does (card-links.tsx)
 const questionBodyLinks: Components = {
   a: ({ href, title, children }) => href
-    ? <a href={href} title={title} target="_blank" rel="noreferrer noopener">{children}</a>
+    ? <a href={linkHref(href) ?? href} title={title} target="_blank" rel="noreferrer noopener" onClick={(e) => clickLink(e, href)}>{children}</a>
     : <>{children}</>,
 };
 const foldedQuestionBodyLinks: Components = { a: ({ children }) => <>{children}</> };
 
-function QuestionBodyPreview({ text, markdown }: { text: string; markdown: boolean }) {
+/** A question's body, or with `option` an option's preview (lib/option-preview.ts): a well folded past the body's limit,
+ *  with Show full text. An option's preview is monospace plain text, its lines and indentation kept (a mockup's columns),
+ *  under its option and lined up with the option's words. */
+function QuestionBodyPreview({ text, markdown, option = false }: { text: string; markdown: boolean; option?: boolean }) {
   const id = useId();
   const [open, setOpen] = useState(false);
   const content = useRef<HTMLDivElement>(null);
@@ -635,7 +656,8 @@ function QuestionBodyPreview({ text, markdown }: { text: string; markdown: boole
   }, [text, markdown]);
 
   return (
-    <div data-question-body className="mb-2 min-w-0 rounded-control bg-inset px-3 py-2 text-meta font-normal leading-relaxed text-ink">
+    <div data-question-body data-option-preview={option || undefined} className={cx("min-w-0 rounded-control bg-inset px-3 py-2 font-normal",
+      option ? "ml-3 font-mono text-label leading-snug text-ink-2" : "mb-2 text-meta leading-relaxed text-ink")}>
       {cut && (
         <DisclosureButton kind="full" open={open} onToggle={() => setOpen((value) => !value)} controls={id}
           className="mb-1 -ml-2 motion-reduce:[&_*]:transition-none" />
@@ -643,14 +665,14 @@ function QuestionBodyPreview({ text, markdown }: { text: string; markdown: boole
       <div id={id} className="question-body-preview relative overflow-clip" data-folded={cut && !open || undefined}
         style={open && cut ? { maxHeight: size.height } : undefined}>
         <span ref={limit} className="question-body-limit" aria-hidden="true" />
-        <div ref={content} className={markdown ? "prose-j prose-sm prose-compact flow-root" : "whitespace-pre-wrap break-words"}>
+        <div ref={content} className={markdown ? "prose-j prose-sm prose-compact flow-root" : cx("whitespace-pre-wrap", option ? "[overflow-wrap:anywhere]" : "break-words")}>
           {markdown ? (
             // Use only the display subset here. Every fence stays ordinary code, including view and diagram fences.
             <ReactMarkdown remarkPlugins={[remarkGfm]} allowedElements={QUESTION_BODY_ELEMENTS} skipHtml unwrapDisallowed
               urlTransform={(url) => safeWebURL(url)} components={cut && !open ? foldedQuestionBodyLinks : questionBodyLinks}>
               {text}
             </ReactMarkdown>
-          ) : text}
+          ) : cut && !open ? text : cardLinkWords(text)}
         </div>
       </div>
     </div>
@@ -785,12 +807,13 @@ export function QuestionCard({ ix, canApprove, onAnswer }: { ix: Interaction; ca
 
   // Skip wherever the request can be cancelled, as iOS offers it (can_cancel, not where the card sits): a question the
   // manager asks itself has no terminal behind it to hand back to, so out of To decide this is how it is put aside
-  const canSkip = cardOffer(ix.card, "skip", Boolean(ix.can_cancel)).offered && canApprove && !onAnswer;
+  const skipOffer = cardOffer(ix.card, "skip", Boolean(ix.can_cancel));
+  const showSkip = skipOffer.offered && canApprove && !onAnswer;
   // an answer of one's own wherever the hub offers it, but not on a triage card this device can't answer: what is typed
   // would go to an Agent that has stopped (#24222, as on iOS)
   const writeOther = !localOnly && cardOffer(ix.card, "write_other", true).offered;
   const skip = async () => {
-    if (!canSkip || submitting.current) return;
+    if (!showSkip || skipOffer.disabled || submitting.current) return;
     submitting.current = true;
     clearSlide();
     setBusy(true);
@@ -835,7 +858,8 @@ export function QuestionCard({ ix, canApprove, onAnswer }: { ix: Interaction; ca
         clearSlide();
         void resolve(ix, { dismiss: true });
       }}
-      skip={canSkip ? { run: () => void skip(), error: skipError } : undefined}
+      footerError={skipError}
+      scrollCue
       // the conversation a reply card came from, in the dock (To decide says it itself, DecisionPager)
       viewSource={fallbackSourceRoute && (() => navigate(fallbackSourceRoute))}
       busy={busy}
@@ -846,33 +870,36 @@ export function QuestionCard({ ix, canApprove, onAnswer }: { ix: Interaction; ca
             {q.multi_select && <span className="text-submeta text-ink-3">{t("chat-interactions.multi_select")}</span>}
             {!showSendArrow && <span data-single-choice-hint className="text-submeta text-ink-3">{t("chat-interactions.single_choice_hint")}</span>}
           </span>
-          {showSendArrow && <SendArrow ready={last ? all : answered(qi) && allowed(qi)} busy={busy} kbd={keys.focused} label={last ? t("chat-interactions.send_answer") : t("chat-interactions.next_question")} onClick={() => (last ? void send() : advance())} />}
+          {(showSkip || showSendArrow) && (
+            <span className="flex shrink-0 items-center gap-2">
+              {showSkip && <Button tone="quiet" size="sm" className="touch-hit" data-card-answer disabled={busy || skipOffer.disabled} onClick={() => void skip()}>
+                {t("chat-interactions.decision_skip_label")}
+              </Button>}
+              {showSendArrow && <SendArrow ready={last ? all : answered(qi) && allowed(qi)} busy={busy} kbd={keys.focused} label={last ? t("chat-interactions.send_answer") : t("chat-interactions.next_question")} onClick={() => (last ? void send() : advance())} />}
+            </span>
+          )}
         </>
       }
     >
       {looking && <DelegatingBanner ix={ix} />}
-      {context.length > 0 && (
-        <div data-delegate-context className="mb-2 rounded-control bg-inset px-2.5 py-2 shadow-hairline">
-          <div className="mb-1 flex items-center gap-1.5 text-[11px] font-medium text-ink-3">
-            <Icon name="sparkles" size={12} stroke={2.2} className="shrink-0" />
-            {t("chat-delegate.context_title")}
-          </div>
-          <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-[12px] leading-snug">
-            {context.map((l) => (
-              <Fragment key={l.key}>
-                <dt className="whitespace-nowrap text-ink-3">{l.label}</dt>
-                <dd className="break-words whitespace-pre-wrap text-ink-2">{l.text}</dd>
-              </Fragment>
-            ))}
-          </dl>
-        </div>
-      )}
+      <DelegateContext lines={context} />
       {q.body?.trim() && <QuestionBodyPreview key={`${ix.id}:${qi}`} text={q.body} markdown={q.body_format?.trim() === "markdown"} />}
       {ix.context_view != null && <ContextView key={ix.id} raw={ix.context_view} />}
-      <div key={qi} className="flex flex-col gap-1.5" style={{ animation: `fade-up 300ms ${EASE} both` }}>
-        {(q.options ?? []).map((o, i) => (
-          <Choice key={o.label} on={(picked[qi] ?? []).includes(o.label)} multi={q.multi_select} label={o.label} desc={o.description} pick={picks[qi]?.length ? picks[qi].includes(o.label) : q.recommend === o.label} hint={keys.focused && i < 9 ? i + 1 : undefined} disabled={localOnly && o.action !== "defer"} onClick={() => toggle(o.label)} marker row sending={busy && singleChoiceAutoSubmit && (picked[qi] ?? []).includes(o.label)} />
-        ))}
+      {/* with previews, more room between one option and the next than between an option and its own preview */}
+      <div key={qi} className={cx("flex flex-col", q.options?.some((o) => optionPreviewText(o.preview)) ? "gap-3" : "gap-1.5")} style={{ animation: `fade-up 300ms ${EASE} both` }}>
+        {(q.options ?? []).map((o, i) => {
+          const choice = <Choice key={o.label} on={(picked[qi] ?? []).includes(o.label)} multi={q.multi_select} label={o.label} desc={o.description} pick={picks[qi]?.length ? picks[qi].includes(o.label) : q.recommend === o.label} hint={keys.focused && i < 9 ? i + 1 : undefined} disabled={localOnly && o.action !== "defer"} onClick={() => toggle(o.label)} marker row sending={busy && singleChoiceAutoSubmit && (picked[qi] ?? []).includes(o.label)} />;
+          const preview = optionPreviewText(o.preview);
+          // what the option would look like, under it and outside its button: reading it, or selecting its text,
+          // never answers the card. Keyed by the card, as the body is: this card's place may take another card
+          // (QuestionCard is keyed only for decisions), which starts folded.
+          return preview ? (
+            <div key={o.label} className="flex min-w-0 flex-col gap-1">
+              {choice}
+              <QuestionBodyPreview key={ix.id} text={preview} markdown={false} option />
+            </div>
+          ) : choice;
+        })}
         {/* the answer that is none of the options, lined up with them: what is typed takes the place of a pick */}
         {writeOther && (
           <label className="flex min-h-11 items-center gap-2.5 rounded-control px-3 py-1.5 transition-colors focus-within:bg-hover hover:bg-hover">
@@ -911,23 +938,61 @@ const MODES = [
   { key: "bypassPermissions", label: t("chat-interactions.mode_bypass"), means: t("chat-interactions.mode_bypass_means") },
 ];
 
-function PlanCard({ ix }: { ix: Interaction }) {
+const PlanReview = lazyPage(() => import("./PlanReview").then((m) => m.PlanReview));
+const NO_PLAN_NOTES: readonly PlanNote[] = [];
+
+function usePreviousPlan({ id, machine_id, session_id, manager, created_at }: Interaction, hasText: boolean) {
+  const [found, setFound] = useState<{ createdAt: string | undefined; text: string }>();
+  useEffect(() => {
+    if (!hasText || !machine_id || !session_id) return;
+    const request = new AbortController();
+    void loadPreviousPlan({ id, machine_id, session_id, manager, created_at }, request.signal).then((text) => {
+      if (text && !request.signal.aborted) setFound({ createdAt: created_at, text });
+    }, () => {}); // Older or unavailable history leaves the current plan reviewable.
+    return () => request.abort();
+  }, [id, machine_id, session_id, manager, created_at, hasText]);
+  return found && found.createdAt === created_at ? found.text : undefined;
+}
+
+function PlanCard({ ix, canReview }: { ix: Interaction; canReview: boolean }) {
   const ime = useComposition();
-  const { value: draft, change } = useDecisionEditor(ix.plan ?? "");
+  const text = ix.plan ?? "";
+  const version = editorVersion(ix) ?? "";
+  const { value: draft, change } = useDecisionEditor(version);
   const { text: feedback, open: rejecting } = draft;
+  const notes = draft.planNotes ?? NO_PLAN_NOTES;
+  const hasNotes = notes.length > 0;
   const setFeedback = (text: string) => change({ ...draft, text });
   const setRejecting = (open: boolean) => change({ ...draft, open });
-  const [busy, setBusy] = useState(false);
-  const planThen = ix.plan_then && ix.plan_then !== "plan" && PERMISSION_MODES.some((m) => m.id === ix.plan_then) ? ix.plan_then : undefined;
-  const go = async (body: Record<string, unknown>) => {
-    setBusy(true);
-    if (await resolve(ix, body)) change(undefined, draft);
-    setBusy(false);
+  const saveNote = (note: PlanNote) => {
+    const next = notes.filter(({ partStart, section }) => partStart !== note.partStart || section !== note.section);
+    if (note.text) next.push(note);
+    change({ ...draft, planNotes: next.sort((a, b) => a.partStart - b.partStart || a.section - b.section) });
   };
+  const [comparison, setComparison] = useState<string>();
+  const previousText = usePreviousPlan(ix, Boolean(text.trim()));
+  const previous = previousText && planLinesText(previousText) !== planLinesText(text) ? previousText : undefined;
+  const comparing = Boolean(previous) && comparison === version;
+  const [busy, setBusy] = useState(false);
+  const sending = useRef(false);
+  const planThen = ix.plan_then && ix.plan_then !== "plan" && PERMISSION_MODE_IDS.includes(ix.plan_then) ? ix.plan_then : undefined;
+  const go = async (body: Record<string, unknown>) => {
+    if (!canReview || sending.current) return;
+    sending.current = true;
+    setBusy(true);
+    try {
+      if (await resolve(ix, body)) change(undefined, draft);
+    } finally {
+      sending.current = false;
+      setBusy(false);
+    }
+  };
+  const canSend = hasNotes || Boolean(feedback.trim());
+  const revise = () => canSend && go({ approve: false, feedback: planFeedback(notes, feedback) });
   // Enter approves in the recorded following mode, else with edits (the Approve button); rejecting's Enter is its field's
   const keys = useCardKeys({
     enter: () => {
-      if (busy || rejecting) return false;
+      if (busy || rejecting || hasNotes) return false;
       void go({ approve: true, mode: planThen ?? "acceptEdits" });
     },
   });
@@ -941,7 +1006,7 @@ function PlanCard({ ix }: { ix: Interaction }) {
           <button
             type="button"
             data-plan-mode={m.key}
-            disabled={busy}
+            disabled={busy || !canReview}
             onClick={() => go({ approve: true, mode: m.key })}
             className={cx(
               "flex min-h-11 w-full min-w-0 items-center gap-2.5 rounded-control bg-field px-3 py-1.5 text-left transition-colors enabled:hover:bg-hover disabled:opacity-45",
@@ -975,27 +1040,29 @@ function PlanCard({ ix }: { ix: Interaction }) {
               autoFocus
               value={feedback}
               onChange={(e) => setFeedback(e.target.value)}
+              disabled={busy}
               {...ime.handlers}
-              onKeyDown={(e) => e.key === "Enter" && !ime.busy(e.nativeEvent) && feedback.trim() && go({ approve: false, feedback: feedback.trim() })}
-              placeholder={t("chat-interactions.feedback_placeholder")}
+              onKeyDown={(e) => e.key === "Enter" && !ime.busy(e.nativeEvent) && revise()}
+              aria-label={t(hasNotes ? "chat-interactions.plan_more_feedback" : "chat-interactions.feedback_placeholder")}
+              placeholder={t(hasNotes ? "chat-interactions.plan_general_optional" : "chat-interactions.feedback_placeholder")}
               className="h-8 min-w-0 flex-1 rounded-control bg-surface px-2.5 text-[13px] text-ink shadow-btn outline-none placeholder:text-ink-3"
             />
             <Button tone="quiet" disabled={busy} onClick={() => setRejecting(false)}>
               {t("common.cancel")}
             </Button>
-            <Button tone="primary" busy={busy} disabled={!feedback.trim()} onClick={() => go({ approve: false, feedback: feedback.trim() })}>
+            <Button tone="primary" busy={busy} disabled={!canSend} onClick={revise}>
               {t("chat-interactions.reject")}
             </Button>
           </>
         ) : (
           <>
-            <Button tone="quiet" disabled={busy} onClick={() => setRejecting(true)}>
+            <Button tone={hasNotes ? "primary" : "quiet"} disabled={busy} onClick={() => setRejecting(true)}>
               {t("chat-interactions.request_changes")}
             </Button>
             <span className="flex items-center">
               {/* the hub already recorded which mode follows: one approval, never a competing set (4.8) */}
-              {planThen && <span className="mr-2 text-meta font-medium whitespace-nowrap text-ink-2">{modeTitle(planThen)}</span>}
-              {planThen && (
+              {planThen && !hasNotes && <span className="mr-2 text-meta font-medium whitespace-nowrap text-ink-2">{modeTitle(planThen)}</span>}
+              {planThen && !hasNotes && (
                 <Button tone="primary" busy={busy} onClick={() => go({ approve: true, mode: planThen })}>
                   {t("chat-interactions.approve")}
                   {keys.focused && <Kbd>Enter</Kbd>}
@@ -1007,12 +1074,44 @@ function PlanCard({ ix }: { ix: Interaction }) {
       }
     >
       {/* its first lines in the card, the whole plan in Details beside the chat, never a box scrolling inside (#24195) */}
-      <CardText id={`${ix.id}:plan`} title={t("chat-interactions.plan_title")} text={ix.plan ?? ""} look="markdown" lines={6}
-        className="rounded-control bg-inset px-3 py-2.5 shadow-hairline" data-plan-text="" />
+      <CardText id={`${ix.id}:plan`} title={t("chat-interactions.plan_title")} text={text} look="markdown" lines={6}
+        details={false} className="rounded-control bg-inset px-3 py-2.5 shadow-hairline" data-plan-text="" />
+      {text.trim() && <CardDetails id={`${ix.id}:plan`} title={t("chat-interactions.plan_title")}
+        trigger={({ open, toggle, controls }) => {
+          const openView = (compare: boolean) => {
+            setComparison(compare ? version : undefined);
+            if (!open || compare === comparing) toggle();
+          };
+          return <div className="mt-1 flex min-w-0 flex-wrap items-center gap-x-1">
+            <DisclosureButton kind="details" open={open && !comparing} onToggle={() => openView(false)}
+              controls={open && !comparing ? controls : undefined} testId="plan-details" />
+            {previous && <Button tone="quiet" size="sm" icon="fileDiff" className="touch-hit motion-reduce:transition-none"
+              expanded={open && comparing} aria-controls={open && comparing ? controls : undefined} onClick={() => openView(true)}>
+              {t("chat-interactions.plan_compare")}
+            </Button>}
+          </div>;
+        }}>
+        <OverlayBoundary open onClose={() => {}} fallback={<WholeText text={text} look="markdown" />}>
+          <Suspense fallback={<Loading />}>
+            <PlanReview key={version} text={text} previous={previous} comparing={comparing} notes={notes}
+              disabled={!canReview || busy} onNote={saveNote} onCompare={() => setComparison(comparing ? undefined : version)} />
+          </Suspense>
+        </OverlayBoundary>
+      </CardDetails>}
+      {hasNotes && <div data-plan-notes className="mt-2 min-w-0 rounded-control bg-inset px-3 py-2 text-label leading-snug text-ink-2">
+        <div role="status" className="font-medium text-ink">{t("chat-interactions.plan_notes", { count: notes.length })}</div>
+        <ul className="mt-1 flex min-w-0 flex-col gap-1">
+          {(rejecting ? notes : notes.slice(0, 1)).map(({ partStart, section, anchor, text }) => (
+            <li key={`${partStart}:${section}`} className={rejecting ? "line-clamp-2 [overflow-wrap:anywhere]" : "truncate"}>
+              <span className="font-medium">{anchor}</span> · {text}
+            </li>
+          ))}
+        </ul>
+      </div>}
       {/* one row per approval mode, in the decision card's shape: pressing a row approves with that mode. Where the rows do
           not fit above the card's answer row (the dock's room), one action opens the whole plan and its rows in the panel
           or the sheet instead (#23693, the owner's option B, 2026-12-06): never rows cut off, never smaller than 44 px */}
-      {!planThen && !rejecting && (
+      {!planThen && !rejecting && !hasNotes && (
         <div ref={modeSlot} className="mt-2 flex min-w-0 flex-col" data-plan-modes>
           {rowsFit ? modeRows : (
             <CardDetails
@@ -1269,13 +1368,37 @@ export function CloseBlockedAgent({ ix, disabled }: { ix: Interaction; disabled:
  *  appears, since most chats never show one. Until it is in, the card is the terminal's question as before. */
 const CommandScreenCard = lazyPage(() => import("./CommandScreenCard").then((m) => m.CommandScreenCard));
 
+/** What the assistant filled in on a card it left to the user (`delegate`): what it is about, its recommendation, and why
+ *  it is the user's to decide, as on a question; on an approval, plan or terminal dialog that came up from supervisors
+ *  that could not take it, why it is the user's (#38697). Nothing when there is no line. */
+function DelegateContext({ lines, className = "mb-2" }: { lines: ReturnType<typeof delegateLines>; className?: string }) {
+  if (lines.length === 0) return null;
+  return (
+    <div data-delegate-context className={cx("rounded-control bg-inset px-2.5 py-2 shadow-hairline", className)}>
+      <div className="mb-1 flex items-center gap-1.5 text-[11px] font-medium text-ink-3">
+        <Icon name="sparkles" size={12} stroke={2.2} className="shrink-0" />
+        {t("chat-delegate.context_title")}
+      </div>
+      <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1 text-[12px] leading-snug">
+        {lines.map((l) => (
+          <Fragment key={l.key}>
+            <dt className="whitespace-nowrap text-ink-3">{l.label}</dt>
+            <dd className="break-words whitespace-pre-wrap text-ink-2">{l.text}</dd>
+          </Fragment>
+        ))}
+      </dl>
+    </div>
+  );
+}
+
 /** A card a task's supervisor holds (lib/supervisor-held.ts): what it asks, read-only, and that the supervisor decides
  *  it and passes it to the user when it needs them. No answer, no hand back: it is not the user's card yet. */
 function SupervisorHeldCard({ ix }: { ix: Interaction }) {
   const about = useContext(CardAbout);
   const title = ix.kind === "screen" ? ix.dialog?.question || t("chat-interactions.screen_title")
     : ix.kind === "plan" ? t("chat-interactions.plan_title")
-    : ix.kind === "permission" ? t("chat-interactions.permission_title", { tool: cardToolName(ix) || ix.tool_name || "" })
+    // a statement of what it asks, not the owner's question "Allow …?": it is not theirs to answer yet (#38758)
+    : ix.kind === "permission" ? t("chat-delegate.supervisor_held_permission", { tool: cardToolName(ix) || ix.tool_name || "" })
     : ix.kind === "elicitation" ? t("chat-interactions.form_title")
     : about || t("chat-interactions.screen_title");
   const detail = ix.kind === "screen" ? [ix.dialog?.detail, ix.dialog?.command].filter(Boolean).join(" · ") : about;
@@ -1296,13 +1419,17 @@ function SupervisorHeldCard({ ix }: { ix: Interaction }) {
   );
 }
 
-function ScreenCard({ ix }: { ix: Interaction }) {
+/** A message Claude Code held (#25941), as its own card: its own chunk, loaded only when such a card appears. */
+const HeldMessageCard = lazyPage(() => import("./HeldMessageCard").then((m) => m.HeldMessageCard));
+
+function ScreenCard({ ix, closeBelow }: { ix: Interaction; closeBelow: boolean }) {
   // The hub sets `command` only on a shell command's permission prompt (one choice, no free-text field).
-  const plain = <PlainScreenCard ix={ix} />;
-  return isCommandPrompt(ix.dialog) ? <Suspense fallback={<fieldset disabled className="contents">{plain}</fieldset>}><CommandScreenCard ix={ix} /></Suspense> : plain;
+  const plain = <PlainScreenCard ix={ix} closeBelow={closeBelow} />;
+  if (ix.dialog?.held) return <Suspense fallback={<fieldset disabled className="contents">{plain}</fieldset>}><HeldMessageCard ix={ix} /></Suspense>;
+  return isCommandPrompt(ix.dialog) ? <Suspense fallback={<fieldset disabled className="contents">{plain}</fieldset>}><CommandScreenCard ix={ix} onCloseBlockedAgent={closeBelow ? null : undefined} /></Suspense> : plain;
 }
 
-function PlainScreenCard({ ix }: { ix: Interaction }) {
+function PlainScreenCard({ ix, closeBelow }: { ix: Interaction; closeBelow: boolean }) {
   const ime = useComposition();
   const input = useRef<HTMLInputElement>(null);
   useLayoutEffect(() => {
@@ -1370,7 +1497,7 @@ function PlainScreenCard({ ix }: { ix: Interaction }) {
           </>
         )}
         </div>
-        <CloseBlockedAgent ix={ix} disabled={busy !== null} />
+        {!closeBelow && <CloseBlockedAgent ix={ix} disabled={busy !== null} />}
       </div>}
     >
       {/* long words (a command the hub did not read as one, #6638) fold to their first lines, so the choices under them
@@ -1421,11 +1548,13 @@ function PlainScreenCard({ ix }: { ix: Interaction }) {
   );
 }
 
-/** What an answered card was about, in one line of plain text: what it asked (interactionAsk), a plan's first line;
- *  empty when it says nothing of its own (never its kind's title, "Plan awaits your approval", which would read as still waiting). */
+/** What an answered card was about, in one line of plain text: what it asked (interactionAskLine: a command allowed reads
+ *  as the card showed it), a plan's first line; empty when it says nothing of its own (never its kind's title, "Plan
+ *  awaits your approval", which would read as still waiting). */
 export function receiptAbout(ix: Interaction): string {
-  const raw = ix.kind === "plan" ? ((ix.plan ?? "").split("\n").find((l) => l.trim()) ?? "").replace(/^\s*#+\s*/, "") || ix.summary || "" : interactionAsk(ix);
-  return plainMarkdown(raw).replace(/\s+/g, " ").trim();
+  if (ix.kind !== "plan") return interactionAskLine(ix);
+  const first = ((ix.plan ?? "").split("\n").find((l) => l.trim()) ?? "").replace(/^\s*#+\s*/, "") || ix.summary || "";
+  return plainMarkdown(first).replace(/\s+/g, " ").trim();
 }
 
 /** A card this page answered: what was asked and the picks, read-only, for a moment (lib/store.ts endInteraction). */
@@ -1590,20 +1719,36 @@ function QueuedAnswerAction({ ix }: { ix: Interaction }) {
 }
 
 export function InteractionCard({ ix }: { ix: Interaction }) {
+  const { InteractionMarks } = useChatSlotSurface();
   // a child session's card on its parent's page (#5120): its row is the one the parent's chat holds (a paging hub's
   // summary, which the store's complete rows never have)
   const child = useChildRow(ix.machine_id, ix.session_id);
   const block = useStore(() => answerBlock(ix, child ?? getSession(ix.machine_id, ix.session_id)));
+  const canClose = useStore(() => sessionCan(getSession(ix.machine_id, ix.session_id), "close"));
   const canApprove = block === null;
   const managerWork = ix.kind === "question" && (ix.tool_name === "persona_triage" || isSessionReview(ix));
   // an answer still on its way (the hub away, apiOp retrying) holds the card, also after leaving the chat and coming back
   const { pending, line } = usePendingLine(ix);
   // a card a task's supervisor holds is not the user's yet: what it asks, read-only, never its answers
   const held = supervisorHeld(ix);
+  // Pending answers, manager work and supervisor-held cards have their own status and controls.
+  const blockedReason = pending || managerWork || held ? null : block;
   useOwnerCardSeen(ix, !held);
   const renderer = useCardRenderer(ix.kind);
+  const screenClose = !held && !renderer && !["question", "plan", "permission", "elicitation"].includes(ix.kind) && !ix.dialog?.held && !ix.dialog?.multi;
+  const closeBelow = blockedReason !== null && screenClose;
   const decision = useContext(DecisionCardContext);
-  const card = held ? <SupervisorHeldCard key={ix.id} ix={ix} />
+  const submittedQuestion = isNativeAsyncQuestion(ix, child ?? getSession(ix.machine_id, ix.session_id)) &&
+    (ix.answer_delivery === "queued" || ix.answer_delivery === "unconfirmed");
+  const card = submittedQuestion ? (
+    <div className="rounded-control border border-line bg-surface px-3 py-2">
+      {ix.questions?.map((q, index) => <p key={index} className="text-label text-ink-2">{q.question}</p>)}
+      <p className="mt-1 text-sm font-medium text-ink">{t("chat-interactions.question_submitted")}</p>
+      <p data-card-pending role="status" className="mt-0.5 text-label text-ink-2">
+        {ix.answer_delivery === "unconfirmed" && ix.native_question_indices?.length ? t("chat-interactions.question_awaiting_receipt") : line}
+      </p>
+    </div>
+  ) : held ? <SupervisorHeldCard key={ix.id} ix={ix} />
     : isSessionReview(ix) ? <SessionReviewCard key={ix.id} ix={ix} />
     : ix.kind === "question" && ix.tool_name === "persona_tool_loop" ? <ToolLoopCard key={ix.id} ix={ix} />
     : ix.kind === "question" && ix.tool_name === "web_publish" ? (
@@ -1612,19 +1757,19 @@ export function InteractionCard({ ix }: { ix: Interaction }) {
       </Suspense>
     )
     : ix.kind === "question" ? <QuestionCard key={decision ? JSON.stringify(ix.questions ?? []) : undefined} ix={ix} canApprove={canApprove} />
-    : ix.kind === "plan" ? <PlanCard ix={ix} />
+    : ix.kind === "plan" ? <PlanCard key={decisionKey(ix)} ix={ix} canReview={canApprove && !pending} />
     : isSecretRun(ix) ? <PermissionCardFrame key={ix.id} ix={ix}><SecretRunCard ix={ix} /></PermissionCardFrame>
     : isSecretHandoff(ix) ? <PermissionCardFrame key={ix.id} ix={ix}><SecretHandoffCard ix={ix} /></PermissionCardFrame>
     : ix.kind === "permission" ? <PermissionCardFrame key={ix.id} ix={ix} />
     : ix.kind === "elicitation" ? <PermissionCardFrame ix={ix} loading={<ElicitationLoading ix={ix} />}><ElicitationCard ix={ix} /></PermissionCardFrame>
     // a kind the core has no card for, drawn by the module that names it (core/module-host.ts `cardRenderers`)
-    : renderer ? <ModuleCard key={ix.id} module={renderer} interaction={ix} /> : <ScreenCard ix={ix} />;
+    : renderer ? <ModuleCard key={ix.id} module={renderer} interaction={ix} /> : <ScreenCard ix={ix} closeBelow={closeBelow} />;
   const marks = <InteractionMarks interaction={ix} />;
   // a permission card says it in its body (PermissionBody); a secret run's, hand-off's or command input's card has none,
   // so it says it here
   const from = ix.folded_under && (ix.kind !== "permission" || isSecretRun(ix) || isSecretHandoff(ix) || isCommandInput(ix)) ? permissionFrom(ix) : "";
   // what it asks in one line, as the folded cards' line says it (the command of a tool approval, a question)
-  const about = plainMarkdown(cardLine(ix)).replace(/\s+/g, " ").trim();
+  const about = cardLine(ix);
   const disabled = pending || (!canApprove && !managerWork);
   // drawn by a module (the last branch above): no Card, so no header or ⋯ to carry the pager's controls
   const moduleDrawn = Boolean(renderer) && !held && !isSessionReview(ix) && !["question", "plan", "permission", "elicitation"].includes(ix.kind) && !isSecretRun(ix) && !isSecretHandoff(ix);
@@ -1657,11 +1802,13 @@ export function InteractionCard({ ix }: { ix: Interaction }) {
             <DecisionCardContext.Provider value={separateNavigation ? { ...decision, navigation: undefined, viewSource: undefined, position: undefined, onCollapse: undefined } : decision}>
               <fieldset disabled={disabled} className={canApprove ? "contents" : undefined}>{card}</fieldset>
             </DecisionCardContext.Provider>
+            {!held && ix.kind !== "question" && <DelegateContext lines={delegateLines(ix.delegate)} className="mx-1" />}
             {!held && Boolean(ix.delegate?.links?.length) && <div data-delegate-links className="flex min-w-0 flex-col gap-1 px-1"><EvidenceLinks ask={{ links: ix.delegate?.links }} todoId="" /></div>}
             {!held && canApprove && ix.answer_delivery === "queued" && ix.can_interrupt_answer && <QueuedAnswerAction ix={ix} />}
-            {/* a manager work card still takes its local defer and dismiss here: no "can't answer here" line */}
-            {block && !managerWork && !held && <Suspense fallback={null}><CardBlockedLine ix={ix} block={block} /></Suspense>}
-            {!held && underCard.line?.(canApprove ? ix : { ...ix, disabled: true })}
+            {blockedReason && <Suspense fallback={null}><CardBlockedLine ix={ix} block={blockedReason} /></Suspense>}
+            {/* Closing the agent is separate from answering the card, so it stays outside the disabled fieldset. */}
+            {closeBelow && <div className="flex min-w-0 flex-col items-start px-1 empty:hidden"><CloseBlockedAgent ix={ix} disabled={!canClose} /></div>}
+            {!held && !submittedQuestion && underCard.line?.(canApprove ? ix : { ...ix, disabled: true })}
             </CardAbout.Provider>
           </AskedFrom.Provider>
         </SendingAnswer.Provider>
@@ -1711,7 +1858,7 @@ export function revealPendingCard(bar: HTMLElement, id: string, keepBar: boolean
  * screen (#1996) they sit in a box that scrolls on its own; while the keyboard is up, one line for all of them (tapping
  * it puts the keyboard away), and on a phone on its side one line until tapped.
  */
-export function PendingCards({ interactions, answered, delegated = [], offerNext, narrow, short = false, keyboard, onDismissKeyboard, reveal }: {
+export function PendingCards({ interactions, answered, delegated = [], offerNext, narrow, short = false, keyboard, onDismissKeyboard, reveal, onOpenChange }: {
   interactions: Interaction[];
   answered: Answered[];
   /** The questions the assistant answered for the user (#544): shown with the answered ones, until put away. */
@@ -1725,6 +1872,8 @@ export function PendingCards({ interactions, answered, delegated = [], offerNext
   onDismissKeyboard: () => void;
   /** Open the short-screen fold when the composer points to an existing card. */
   reveal?: boolean;
+  /** Reports whether at least one pending card is currently expanded on screen (not folded into a single summary line). */
+  onOpenChange?: (open: boolean) => void;
 }) {
   const [open, setOpen] = useState(false);
   const count = interactions.length;
@@ -1744,10 +1893,19 @@ export function PendingCards({ interactions, answered, delegated = [], offerNext
     else next.delete(key);
     return next;
   }), []);
-  const ids = interactions.map((ix) => ix.id).join("\n");
+  // a card its task's supervisor holds is listed but not counted: it is not the user's yet (#38758); the run and the
+  // numbers below are the user's cards only
+  const owedIDs = interactions.filter((ix) => !supervisorHeld(ix)).map((ix) => ix.id);
+  const owed = owedIDs.length;
+  const ids = owedIDs.join("\n");
   const run = useRun(ids);
   const slot = useSlotFocus(interactions[0]?.id);
   const { full, summary } = cardFold(count, { narrow, keyboard, open: open || (short && reveal === true), short });
+  const cardShown = full > 0;
+  useEffect(() => {
+    onOpenChange?.(cardShown);
+    return () => onOpenChange?.(false);
+  }, [cardShown, onOpenChange]);
   if (!count && !answered.length && !delegated.length) return null;
   const shown = showsAnswered({ narrow, keyboard, open, short });
   const done = shown
@@ -1756,11 +1914,11 @@ export function PendingCards({ interactions, answered, delegated = [], offerNext
   // the cut-off count only while all the cards are opened: a stack folded to its first says where it stands instead (the
   // position chip). Each card has its own keyed provider, so a card moving up to first as the one above it goes keeps
   // its node, its typed answer and its focus.
-  const stack = count > 1 && cutCards.size > 0 && full > 1 ? count : 0;
+  const stack = owed > 1 && cutCards.size > 0 && full > 1 ? owed : 0;
   // opened, the same chip folds them back: no line of its own under the cards, which would take a line of the dock's room
   // (a tall card's title then went out of view above the box) and put the control away from where it was opened
   const queue = count > 1 && (full === 1 || (open && !short && full > 1))
-    ? { ...runPosition(run, count), open: full > 1, onToggle: () => setOpen(full === 1) }
+    ? { ...runPosition(run, owed), open: full > 1, onToggle: () => setOpen(full === 1) }
     : null;
   const cards = interactions.map((ix, i) => (
     <CutReport.Provider key={ix.id} value={report}>
@@ -1806,9 +1964,12 @@ export function PendingCards({ interactions, answered, delegated = [], offerNext
         )}
       </div>
       {/* the line for what is folded stays in view under the box (in it, a tall first card would scroll it away) */}
+      {/* counted from the user's cards like the chip; all held, the line stays (on a phone on its side it is the
+          only way to the cards), without the dot, and offers to show them */}
       {summary && (
         <FoldRow
-          label={t("chat-interactions.pending", { count: summary.count })}
+          label={owed ? t("chat-interactions.pending", { count: owed }) : t("chat-interactions.queue_show_all")}
+          needs={owed > 0}
           detail={interactions.map(cardLine).join(" · ")}
           onClick={summary.kind === "typing" ? onDismissKeyboard : () => setOpen(true)}
         />
@@ -1876,7 +2037,7 @@ function NextWaitingRow({ mid, sid }: { mid: string; sid: string }) {
   const { ix, count } = next;
   // named as "Overview"'s "Needs you" row names it, worded as the folded cards' line (cardLine)
   const title = displayInteractionTitle(ix, fallbackTitle, t("home.session"));
-  const ask = plainMarkdown(cardLine(ix)).replace(/\s+/g, " ").trim();
+  const ask = cardLine(ix);
   const to: Route = { name: "session", mid: ix.machine_id, sid: ix.session_id };
   return (
     <a

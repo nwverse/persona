@@ -25,7 +25,6 @@ import (
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
@@ -147,7 +146,7 @@ type Asks interface {
 	// AskAnnounced: a new interaction (interaction.announced): its card is posted when the bot's switches want one
 	// (AskWanted). AskPost posts it whatever the switches say (a report's decision, a card brought to the bottom).
 	AskAnnounced(ix proto.Interaction)
-	AskPost(ctx context.Context, ix proto.Interaction)
+	AskPost(ctx context.Context, ix proto.Interaction) error
 	AskWanted(ctx context.Context, ix proto.Interaction) bool
 	// AskEnded: ix is over (answered anywhere, withdrawn, expired) and how says how; inChat: it was taken back
 	// because the user wrote in the conversation, so their next words are no late answer to it.
@@ -241,6 +240,8 @@ type Chat interface {
 	// (feishu.card_action, or a companion's), action being the owner's action for it; Owner is feishu.owner,
 	// Recalled feishu.recalled and View feishu.view.
 	Message(ctx context.Context, p assistantwire.FeishuMessage) error
+	// Menu takes the owner's press on the bot's menu (feishu.menu), in line with the messages.
+	Menu(ctx context.Context, p assistantwire.FeishuMenu) error
 	Action(ctx context.Context, a *botcard.CardAction, action string) *botcard.CardResponse
 	Owner(ctx context.Context, p assistantwire.FeishuOwner)
 	Recalled(p assistantwire.FeishuRecalled)
@@ -356,8 +357,8 @@ type Host interface {
 	// OverviewDigest exposes the server-owned read-only projection; no module imports its builder.
 	OverviewDigest(ctx context.Context, axis string, limit int) (assistantwire.OverviewDigest, error)
 	FeishuCardChartsEnabled(ctx context.Context) bool
-	// SecondOpinion returns the opt-in second-opinion port while the second-opinion module is loaded; nil otherwise.
-	SecondOpinion() modapi.SecondOpinionPort
+	// SecondOpinion returns the card client for the installed review extension.
+	SecondOpinion() assistantwire.CardReview
 	FleetReady() bool
 	// InboxDone files an item (dismissed: muted along with it); InboxMute mutes what is tagged tag = value in source.
 	InboxDone(ctx context.Context, id string, dismissed bool) error
@@ -384,7 +385,9 @@ type Host interface {
 	SessionExists(ctx context.Context, machine, session string) bool
 	TargetLabel(ctx context.Context, t assistantwire.ChatTarget) string
 	Allowed(l i18n.Lang, f assistantwire.FeishuFeatures, t assistantwire.ChatTarget) error
-	StartRun(ctx context.Context, rt assistantwire.ChatResolved, t assistantwire.ChatTarget, messageID, text string, images []proto.Image, probe, reaction string, ext map[string]string) error
+	StartRun(ctx context.Context, rt assistantwire.ChatResolved, t assistantwire.ChatTarget, messageID, text string, images []proto.Image, probe, reaction string, ext map[string]string, start *proto.ExecutionSpec) error
+	// PVactKey is the derived HMAC key signing pvact reply envelopes (see modules/lark.Host).
+	PVactKey(ctx context.Context) []byte
 	Hello(ctx context.Context) assistantwire.Hello
 	// AnswerLanguage is the language a prompt asks the answer in, for the owner's locale ("" for the default).
 	AnswerLanguage(locale string) string
@@ -427,12 +430,10 @@ type Host interface {
 	FeishuRuns() int
 	VisiblePending() []proto.Interaction
 	PendingQuestion(ix proto.Interaction) string
-	// MainChat is the main conversation and the machine it runs on ("" without one); MainModel what it runs on now.
+	// MainChat is the main conversation and the machine it runs on ("" without one).
 	MainChat(ctx context.Context) (main, machine string)
-	MainModel(ctx context.Context, machine, main string, l i18n.Lang) (launcher, model, effort string, err error)
-	LauncherModels(ctx context.Context, machine, launcher string) (proto.LauncherModels, error)
-	ListsModel(res proto.LauncherModels, model string) bool
-	PickModel(ctx context.Context, main, machine string, pick proto.ModelPick, l i18n.Lang) error
+	SessionModelCatalog(context.Context, assistantwire.ChatModelQuery) (assistantwire.ChatModelCatalog, error)
+	SwitchSessionModel(context.Context, assistantwire.ChatModelSwitchReq) (assistantwire.ChatModelSwitchResult, error)
 
 	// The cards' presses and typed answers (card_actions.go, text_answer.go): an interaction answered, closed or
 	// asked about, a card's words, a decision or acceptance pressed (kind is the toast's), a later question handled,
@@ -440,7 +441,7 @@ type Host interface {
 	EndedText(l i18n.Lang, status, fallback string) string
 	ResolutionText(l i18n.Lang, ix proto.Interaction, r proto.Resolution) string
 	ResolveInteraction(ctx context.Context, id string, r proto.Resolution, action string) (bool, error)
-	ResolveInteractionAt(ctx context.Context, id string, r proto.Resolution, action string, expected *time.Time) (bool, error)
+	ResolveInteractionAt(ctx context.Context, id string, r proto.Resolution, action string, expected *time.Time) (assistantwire.InteractionResolveReceipt, error)
 	ValidateClarifyQuestion(text string) error
 	ClarifyInteraction(ctx context.Context, id, question, clientMsgID, action, chatID, messageID string) (bool, error)
 	ClarifyInteractionAt(ctx context.Context, id, question, clientMsgID, action, chatID, messageID string, expected *time.Time) (bool, error)
@@ -554,7 +555,7 @@ func (None) DivertNotices(_ context.Context, kind assistantwire.NoticeKind, _ []
 
 // No cards for what is asked without a channel: none is wanted, none is posted.
 func (None) AskAnnounced(proto.Interaction)                            {}
-func (None) AskPost(context.Context, proto.Interaction)                {}
+func (None) AskPost(context.Context, proto.Interaction) error          { return nil }
 func (None) AskWanted(context.Context, proto.Interaction) bool         { return false }
 func (None) AskEnded(proto.Interaction, string, bool)                  {}
 func (None) AskDetached([]string, time.Duration)                       {}
@@ -567,6 +568,7 @@ func (None) Message(context.Context, assistantwire.FeishuMessage) error { return
 func (None) DecideTopicTodo(context.Context, channel.Run, string, string) (string, error) {
 	return "", ErrNoChannel
 }
+func (None) Menu(context.Context, assistantwire.FeishuMenu) error { return nil }
 func (None) Action(context.Context, *botcard.CardAction, string) *botcard.CardResponse {
 	return nil
 }

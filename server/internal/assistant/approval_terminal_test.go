@@ -13,6 +13,7 @@ import (
 	"time"
 
 	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -20,16 +21,16 @@ import (
 // snapshotHookHub runs a hook while the card is being announced: the window
 // between registration and the original tool call reaching awaitPrepared.
 type snapshotHookHub struct {
-	*fakeHub
+	Hub    Hub
 	onCard func()
 	once   sync.Once
 }
 
-func (h *snapshotHookHub) Tell(event string, params any) error {
+func (h *snapshotHookHub) tell(event string, params any) error {
 	if event == assistantwire.EventFleetInteraction && h.onCard != nil {
 		h.once.Do(h.onCard)
 	}
-	return h.fakeHub.Tell(event, params)
+	return h.Hub.Tell(event, params)
 }
 
 func TestPreparedSnapshotWaiterCannotStealOriginalResult(t *testing.T) {
@@ -37,8 +38,8 @@ func TestPreparedSnapshotWaiterCannotStealOriginalResult(t *testing.T) {
 		f := newFakeHub()
 		d := newFleetDevs()
 		d.add("mac", "Mac")
-		h := &snapshotHookHub{fakeHub: f}
-		s := New(Options{Hub: h, Logf: testLogf(t), Devices: d})
+		h := &snapshotHookHub{Hub: f}
+		s := New(Options{Hub: &hubOver{Hub: f, tell: h.tell}, Logf: testLogf(t), Devices: d})
 		ft := &fleetTest{t: t, s: s, d: d, f: f}
 		preparedTestConversation(ft)
 		ix := proto.Interaction{ID: "ix_snapshot_first", MachineID: "mac", SessionID: "s1", Kind: proto.IxPermission,
@@ -89,8 +90,7 @@ func TestPreparedSnapshotWaiterCannotStealOriginalResult(t *testing.T) {
 }
 
 func TestPreparedSnapshotAfterOriginalWaitsSharesResult(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		ft := newFleetTestNoStore(t)
+	fleetBubble(t, func(t *testing.T, ft *fleetTest) {
 		preparedTestConversation(ft)
 		id := "ix_snapshot_after_original"
 		var applies atomic.Int32
@@ -117,8 +117,7 @@ func TestPreparedSnapshotAfterOriginalWaitsSharesResult(t *testing.T) {
 }
 
 func TestPreparedSnapshotWithdrawalDoesNotCancelOriginal(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		ft := newFleetTestNoStore(t)
+	fleetBubble(t, func(t *testing.T, ft *fleetTest) {
 		preparedTestConversation(ft)
 		id := "ix_snapshot_withdrawn"
 		ix := proto.Interaction{ID: id, MachineID: "mac", SessionID: "s1", Kind: proto.IxPermission,
@@ -258,7 +257,7 @@ func TestUnansweredPreparedSnapshotsDoNotOwnItsLifecycle(t *testing.T) {
 	}
 	ft.s.askOnPhone(nil)
 
-	if err := ft.s.clarify(context.Background(), id, "Why?", "owner-"+id, nil); err != nil {
+	if err := clarifyFlow.ClarifyAt(clarifyPortFor(ft.s), context.Background(), id, "Why?", "owner-"+id, nil, nil); err != nil {
 		t.Fatalf("the snapshot watcher cancelled the original prepared card: %v", err)
 	}
 	if got := awaitPreparedTest(t, done); got.err != nil || !got.out.Clarifying {
@@ -282,7 +281,7 @@ func TestClarifiedSnapshotsDoNotRestartWaiters(t *testing.T) {
 	preparedTestConversation(ft)
 	id := "ix_clarified_snapshot_noise"
 	done := startPreparedTest(t, ft, id, "", nil)
-	if err := ft.s.clarify(context.Background(), id, "Why?", "owner-"+id, nil); err != nil {
+	if err := clarifyFlow.ClarifyAt(clarifyPortFor(ft.s), context.Background(), id, "Why?", "owner-"+id, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	awaitPreparedTest(t, done)
@@ -324,14 +323,14 @@ var preparedLifecycleEnds = []preparedLifecycleEnd{
 			return
 		}
 		ft.s.fleet.mu.Lock()
-		paused := p.prepared != nil && p.prepared.paused
+		paused := p.prepared != nil && p.prepared.Paused
 		ft.s.fleet.mu.Unlock()
 		if paused {
 			// The pause-budget timer uses this same guarded terminal path once its
 			// cumulative budget is spent; the timer itself has a separate synctest.
-			ft.s.endPreparedIf(p, "expired", "", func(a *preparedApproval) bool { return a.paused })
+			resolveFlow.EndPreparedIfBy(resolvePortFor(ft.s), p, "expired", "", "", func(a *approvaldurable.Prepared) bool { return a.Paused }, "")
 		} else {
-			ft.s.expirePrepared(p)
+			clarifyFlow.ExpirePrepared(clarifyPortFor(ft.s), p)
 		}
 	}},
 }
@@ -389,7 +388,7 @@ func TestClarifiedLifecycleEndReportsOriginalConversationExactlyOnce(t *testing.
 			ft.f.mu.Unlock()
 			id := "ix_end_clarified_" + strings.ReplaceAll(tc.name, " ", "_")
 			done := startPreparedTest(t, ft, id, "", nil)
-			if err := ft.s.clarify(context.Background(), id, "Why?", "owner-"+id, nil); err != nil {
+			if err := clarifyFlow.ClarifyAt(clarifyPortFor(ft.s), context.Background(), id, "Why?", "owner-"+id, nil, nil); err != nil {
 				t.Fatal(err)
 			}
 			awaitPreparedTest(t, done)
@@ -400,7 +399,7 @@ func TestClarifiedLifecycleEndReportsOriginalConversationExactlyOnce(t *testing.
 				t.Fatalf("terminal result = %q, want status %q", result, tc.status)
 			}
 			tc.end(ft, id)
-			ft.s.deliverApprovalResults()
+			ft.s.approvals.DeliverResults(journalPort(ft.s))
 			waitApprovalResult(t, ft, id) // zero and two deliveries are both failures
 		})
 	}

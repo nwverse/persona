@@ -1,4 +1,6 @@
-// Called by the app (`MarkdownRenderer`) with callAsyncJavaScript: draws into #out and answers its size in points.
+// Called by the app (`MarkdownRenderer`): draws into #out and returns its size in points (a formula in a line of text
+// also where its line is, `line`) or a source error.
+// Rejected calls are environment or rendering failures, so the app can retry them.
 let count = 0;
 
 // The box of everything drawn: KaTeX moves its pieces with relative offsets (a fraction's numerator, a sum's limits)
@@ -14,6 +16,24 @@ function size(el) {
   if (!isFinite(x0)) return [0, 0, 0, 0];
   const sx = window.scrollX, sy = window.scrollY;
   return [Math.floor(x0 + sx), Math.floor(y0 + sy), Math.ceil(x1 - x0) + 1, Math.ceil(y1 - y0) + 1];
+}
+
+// A formula in a line of text: where its baseline is, and the top and bottom of its TeX box (KaTeX's struts: its
+// height above the baseline and depth below), in the page. The box `size` measures is the page's line box around the
+// formula, much taller than the formula, so the app crops to this and sets the formula on the line's baseline.
+function line(el) {
+  const mark = document.createElement("span");
+  mark.style.cssText = "display:inline-block;width:0;height:0;vertical-align:baseline";
+  el.appendChild(mark); // an empty inline-block's bottom is its baseline
+  const sy = window.scrollY, baseline = mark.getBoundingClientRect().bottom + sy;
+  mark.remove();
+  let top = baseline, bottom = baseline;
+  for (const strut of el.querySelectorAll(".strut")) {
+    const r = strut.getBoundingClientRect();
+    top = Math.min(top, r.top + sy);
+    bottom = Math.max(bottom, r.bottom + sy);
+  }
+  return [baseline, top, bottom];
 }
 
 // Two frames, so what was just drawn is laid out and painted; or a short wait where no frames come (the Mac's
@@ -45,22 +65,37 @@ window.renderMath = async (tex, display, points) => {
   out.className = display ? "block" : "inline";
   out.style.fontSize = points + "px";
   out.style.color = "#000";
-  katex.render(tex, out, { displayMode: display, throwOnError: true, output: "html", strict: "ignore", trust: false });
+  try {
+    katex.render(tex, out, { displayMode: display, throwOnError: true, output: "html", strict: "ignore", trust: false });
+  } catch (error) {
+    const parseError = window.katex?.ParseError;
+    if (parseError && error instanceof parseError) return { sourceError: error.message };
+    throw error;
+  }
   out.getBoundingClientRect(); // lay it out, so any font it still needs starts loading
   await document.fonts.ready;
   await frame();
-  return size(out);
+  return display ? size(out) : [...size(out), ...line(out)];
 };
 
 // Mermaid (5.5 MB) is loaded on the first diagram, so a page that draws only formulas never parses it. A failed load
-// leaves `mermaid` undefined and the call below fails as it did when the page loaded it up front.
+// leaves the next request free to load the script again.
 let mermaidLoaded = null;
 function loadMermaid() {
   if (!mermaidLoaded) {
-    mermaidLoaded = new Promise((done) => {
+    mermaidLoaded = new Promise((done, reject) => {
       const script = document.createElement("script");
       script.src = "mermaid.min.js";
-      script.onload = script.onerror = () => done();
+      const failed = () => {
+        mermaidLoaded = null;
+        script.remove();
+        reject(new Error("Mermaid script failed to load"));
+      };
+      script.onerror = failed;
+      script.onload = () => {
+        if (typeof window.mermaid?.render === "function") done();
+        else failed();
+      };
       document.head.appendChild(script);
     });
   }
@@ -75,14 +110,25 @@ window.renderMermaid = async (source, dark, points) => {
   mermaid.initialize({
     startOnLoad: false,
     securityLevel: "strict",
+    suppressErrorRendering: true,
     theme: dark ? "dark" : "default",
     fontSize: points,
     htmlLabels: false,
     flowchart: { htmlLabels: false },
   });
   count += 1;
-  const { svg } = await mermaid.render("diagram" + count, source);
-  out.innerHTML = svg;
+  let diagram;
+  try {
+    diagram = await mermaid.render("diagram" + count, source);
+  } catch (error) {
+    // Mermaid parses during render. Its diagram detection, Jison, and Langium errors have distinct signatures.
+    const message = error instanceof Error ? error.message : String(error);
+    if (error?.name === "UnknownDiagramError" || /^(?:Parse error on line|Lexical error on line|Parsing failed:)/.test(message)) {
+      return { sourceError: message };
+    }
+    throw error;
+  }
+  out.innerHTML = diagram.svg;
   const el = out.querySelector("svg");
   // Mermaid sizes the SVG to its container (max-width: 100%); draw it at its own size.
   const box = el.viewBox && el.viewBox.baseVal;

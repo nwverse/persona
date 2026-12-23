@@ -91,7 +91,7 @@ registerHooks({
     if (context.parentURL?.endsWith('/ClientModel.ets')) {
       const realTargets = [
         './Wire', './ClientBootstrap', './AssistantView', './DemoRepository', './NavigationContext', './ChatDraftStore',
-        './HubRepository', './MutationStore', './Compatibility', './InteractionDecision',
+        './HubRepository', './MutationStore', './TaskRouteCompat', './Compatibility', './InteractionDecision',
         './AgentAttention', './SessionArchive', './SessionRelations',
         '../platform/IndexedArchiveStore', '../platform/HubTransport', '../platform/LocalStore'
       ];
@@ -163,29 +163,42 @@ registerHooks({
             async getRdbStore(_ctx, config) {
               if (globalThis.__w33bArchiveFactory) return globalThis.__w33bArchiveFactory(config.name);
               const data = new Map();
+              const runQuery = (sql, args = []) => {
+                let rows = [];
+                if (sql.startsWith('SELECT COALESCE(')) {
+                  rows = [[data.get('profiles') ?? '', data.get('selection_epoch') ?? '0']];
+                } else if (sql === 'SELECT key FROM client_state') {
+                  rows = Array.from(data.keys()).map(k => [k]);
+                } else if (sql.startsWith('SELECT key FROM client_state WHERE key >= ? AND key < ?')) {
+                  rows = Array.from(data.keys()).filter(k => k >= args[0] && k < args[1]).map(k => [k]);
+                } else if (sql.startsWith('SELECT value FROM client_state WHERE key = ?')) {
+                  if (data.has(args[0])) rows = [[data.get(args[0])]];
+                } else if (sql.startsWith('SELECT key FROM client_state WHERE substr(key,1,length(?)) = ?')) {
+                  rows = Array.from(data.entries())
+                    .filter(([k, v]) => k.startsWith(args[0]) && (!args[2] || v.includes(args[2])))
+                    .map(([k]) => [k]);
+                }
+                let idx = -1;
+                return {
+                  goToFirstRow() { if (!rows.length) return false; idx = 0; return true; },
+                  goToNextRow() { if (idx + 1 >= rows.length) return false; idx++; return true; },
+                  getString(i) { return rows[idx]?.[i] ?? ''; },
+                  close() {}
+                };
+              };
               return {
                 async executeSql(sql, args = []) {
                   if (sql.startsWith('CREATE TABLE')) return;
                   if (sql.startsWith('INSERT OR REPLACE INTO client_state')) data.set(args[0], args[1]);
-                  else if (sql.startsWith('DELETE FROM client_state WHERE key = ? AND value = ?')) {
+                  else if (sql.startsWith('INSERT OR IGNORE INTO client_state(key, value) SELECT ?, value FROM client_state WHERE key = ?')) {
+                    if (!data.has(args[0]) && data.has(args[1])) data.set(args[0], data.get(args[1]));
+                  } else if (sql.startsWith('DELETE FROM client_state WHERE key = ? AND value = ?')) {
                     if (data.get(args[0]) === args[1]) data.delete(args[0]);
                   } else if (sql.startsWith('DELETE FROM client_state WHERE key = ?')) data.delete(args[0]);
                 },
                 async insert(_t, row) { data.set(row.key, row.value); },
-                async querySql(sql, args = []) {
-                  let rows = [];
-                  if (sql === 'SELECT key FROM client_state') rows = Array.from(data.keys()).map(k => [k]);
-                  else if (sql.startsWith('SELECT value FROM client_state WHERE key = ?')) {
-                    if (data.has(args[0])) rows = [[data.get(args[0])]];
-                  }
-                  let idx = -1;
-                  return {
-                    goToFirstRow() { if (!rows.length) return false; idx = 0; return true; },
-                    goToNextRow() { if (idx + 1 >= rows.length) return false; idx++; return true; },
-                    getString(i) { return rows[idx]?.[i] ?? ''; },
-                    close() {}
-                  };
-                },
+                async querySql(sql, args = []) { return runQuery(sql, args); },
+                querySqlSync(sql, args = []) { return runQuery(sql, args); },
                 async beginTransaction() {},
                 async commit() {},
                 async rollBack() {},
@@ -254,10 +267,18 @@ registerHooks({
         format: 'module',
         shortCircuit: true,
         source: `
-          export class CredentialVault { async get() { return null; } async put() {} async remove() {} }
+          export class CredentialVault {
+            revision() { return 0; }
+            async pairingGeneration() { return 'gen-1'; }
+            async commitIfPaired(_id, _gen, commit) { await commit(); }
+            async removeIfMatches() { return true; }
+            async get() { return null; }
+            async put() {}
+            async remove() {}
+          }
           export class LocalAiBridge { allowHub(){} async initialize(){} async release(){} async purgeHub(){} async indexImage(){return false;} async searchImages(){return [];} async answerFromArchive(){return {query:'',answer:'',engine:'extractive_fallback',citations:[],promptBytes:0,redactionCount:0,rejectedCrossScopeCount:0,truncated:false};} getDiagnostics(){return {localChatModelSupported:false,ragSupported:false,retrievalSupported:false,visionSearchSupported:false,activeRagEngine:'extractive_fallback',indexedImageCount:0,lastError:''};} }
           export class ConfidentialVault { probeCapability(){return {capability:'SystemCapability.Security.ConfidentialSpace',capabilitySupported:false,enclaveAppConfigured:false,assetStoreReady:false,mode:'asset_store_fallback',lastProbeError:''};} async remove(){} async redactForLocalInference(_h,t){return {redactedText:t,redactionCount:0,categories:[],mode:'asset_store_fallback',enclaveUsed:false,fallbackReason:''};} }
-          export const nativePushKit = { diagnosticsSnapshot(){return {status:'idle',registered:false,hasToken:false,maskedToken:'',tokenLength:0,tokenFingerprint:'',lastCheckedAtMs:0,messageCount:0};}, async inspectToken(){return {status:'unavailable',registered:false,hasToken:false,maskedToken:'',tokenLength:0,tokenFingerprint:'',lastCheckedAtMs:0,messageCount:0};}, getTokenForCopy(){return '';} };
+          export const nativePushKit = { forgetHub() {}, diagnosticsSnapshot(){return {status:'idle',registered:false,hasToken:false,maskedToken:'',tokenLength:0,tokenFingerprint:'',lastCheckedAtMs:0,messageCount:0};}, async inspectToken(){return {status:'unavailable',registered:false,hasToken:false,maskedToken:'',tokenLength:0,tokenFingerprint:'',lastCheckedAtMs:0,messageCount:0};}, getTokenForCopy(){return '';} };
           export class SshTunnel { initialize() {} stop() {} async bind() {} async acquire() { return undefined; } async forget() {} }
           export class Pairing { static async reachable(p) { return p; } }
           export class PairingTarget {}
@@ -365,6 +386,38 @@ test('OfflineArchiveSearch: scope isolation, FTS5 query building, LIKE escaping,
   assert.equal(ranked[0].refId, 'c2');
   assert.ok(ranked[0].ranges.length >= 1);
   assert.ok(ranked[1].snippet.includes('deploy'));
+
+  // Surrogate pairs must never be split in half when slicing snippets
+  const hasLoneSurrogate = (s) => {
+    for (let i = 0; i < s.length; i++) {
+      const c = s.charCodeAt(i);
+      if (c >= 0xd800 && c <= 0xdbff) {
+        const next = i + 1 < s.length ? s.charCodeAt(i + 1) : 0;
+        if (next < 0xdc00 || next > 0xdfff) return true;
+        i++;
+      } else if (c >= 0xdc00 && c <= 0xdfff) {
+        return true;
+      }
+    }
+    return false;
+  };
+  const emojiText = 'a' + '😀'.repeat(30) + ' needle ' + '🚀'.repeat(30);
+  const emojiSnippet = archiveSearchCore.extractArchiveSnippet(emojiText, ['needle'], 40);
+  assert.equal(hasLoneSurrogate(emojiSnippet.snippet), false, 'snippet must not split UTF-16 surrogate pairs');
+  assert.ok(emojiSnippet.snippet.includes('needle'));
+
+  // Highlight ranges must align to original UTF-16 indices even when toLowerCase() expands length (e.g. Turkish İ U+0130)
+  const dottedText = 'İİİ deploy İ';
+  const dottedRanges = archiveSearchCore.archiveHitSearchRanges(dottedText, ['deploy']);
+  assert.deepEqual(dottedRanges, [[4, 10]]);
+  assert.equal(dottedText.slice(dottedRanges[0][0], dottedRanges[0][1]), 'deploy');
+
+  // rankArchiveHits must not collide distinct chatKey/refId pairs that contain '|'
+  const pipeRanked = archiveSearchCore.rankArchiveHits([
+    { scope: s1, kind: 'message', refId: 'c', chatKey: 'a|b', title: 'Alpha', body: 'deploy one', timestamp: 1000 },
+    { scope: s1, kind: 'message', refId: 'b|c', chatKey: 'a', title: 'Beta', body: 'deploy two', timestamp: 2000 }
+  ], 'deploy', 10, 3000);
+  assert.equal(pipeRanked.length, 2);
 });
 
 test('IndexedArchiveStore: real SQLite WAL + FTS5 search, scope isolation, purgeHub, clearOnDemo, and retention cap', async () => {
@@ -967,8 +1020,9 @@ test('ArkUI V2 & 4-locale offline_fts5_queue.json parity check (string.json unto
   const bannerSrc = readEts('components/OfflineQueueBanner.ets');
   const searchSrc = readEts('components/AssistantSearchSheet.ets');
   const convSrc = readEts('components/Conversation.ets');
+  const convHostSrc = readEts('components/ConversationInteractionHost.ets');
 
-  for (const src of [bannerSrc, searchSrc, convSrc]) {
+  for (const src of [bannerSrc, searchSrc, convSrc, convHostSrc]) {
     assert.match(src, /@ComponentV2/);
     assert.equal(/@Component\b(?!V2)/.test(src), false, 'must use ArkUI V2 only');
     assert.equal(/@State\b|@Prop\b|@Link\b/.test(src), false, 'must not use legacy V1 decorators');
@@ -976,8 +1030,9 @@ test('ArkUI V2 & 4-locale offline_fts5_queue.json parity check (string.json unto
   assert.match(searchSrc, /offline_archive_section_title/);
   assert.match(searchSrc, /selectScope[\s\S]*this\.localArchiveHits\s*=\s*\[\]/);
   assert.equal(/ForEach\([\s\S]*JSON\.stringify/.test(searchSrc), false, 'AssistantSearchSheet ForEach keys must not use JSON.stringify');
-  assert.match(convSrc, /OfflineQueueBanner/);
-  assert.match(convSrc, /canSendOnline:\s*this\.model\.canSendOfflineQueuedNow\(\)/);
+  assert.match(convSrc, /ConversationOfflineQueueHost/);
+  assert.match(convHostSrc, /OfflineQueueBanner/);
+  assert.match(convHostSrc, /canSendOnline:\s*this\.model\.canSendOfflineQueuedNow\(\)/);
   assert.match(bannerSrc, /accessibilityText\(tr\('offline_queue_auto_send'\)\)/);
   assert.match(bannerSrc, /responseRegion\(\{\s*x:\s*0,\s*y:\s*-9,\s*width:\s*Tokens\.controlBar,\s*height:\s*Tokens\.controlBar\s*\}\)/);
   assert.match(bannerSrc, /Flex\(\{\s*wrap:\s*FlexWrap\.Wrap/);
@@ -1000,4 +1055,61 @@ test('ArkUI V2 & 4-locale offline_fts5_queue.json parity check (string.json unto
   for (const loc of locales.slice(1)) {
     assert.deepEqual(keySets.get(loc), baseKeys, `locale key mismatch for ${loc}`);
   }
+});
+
+test('OfflineOutboxQueue cleans up inFlightIds on storage failure/forgetHub/clearScope, preserves unknown state on late failed_pre_dispatch, and counts unpaired surrogates accurately', async () => {
+  const scope = JSON.stringify(['hubInFlight', 'mgr1']);
+  const target = JSON.stringify([scope, 'conversation', 'mac1', 'chat1']);
+  const chatKey = outboxCore.offlineOutboxChatKey(scope, target);
+
+  // 1. Storage failure during markSending must not leave stale inFlightIds preventing fail-closed normalization
+  const map = new Map();
+  let failNextPut = false;
+  const flakyStorage = {
+    async get(k) { return map.get(k) || ''; },
+    async put(k, v) {
+      if (failNextPut && k === chatKey) {
+        failNextPut = false;
+        // Simulate partial/ambiguous persistence where row is written as sending right before write error surfaces
+        map.set(k, v);
+        throw new Error('disk_io_error');
+      }
+      map.set(k, v);
+    },
+    async remove(k) { map.delete(k); }
+  };
+  const q1 = new outboxCore.OfflineOutboxQueue(flakyStorage);
+  await q1.stage(scope, target, 'op-fail', 'Hello', false, 1000);
+  failNextPut = true;
+  await assert.rejects(() => q1.markSending(scope, target, 'op-fail', 1001), /disk_io_error/);
+  const recovered = await q1.loadChat(scope, target, 1002);
+  assert.equal(recovered.items[0].status, 'paused', 'failed markSending must not keep inFlightIds alive across loadChat');
+  assert.equal(recovered.items[0].receiptState, 'unknown');
+  assert.equal(recovered.items[0].dispatchedBefore, true);
+
+  // 2. Late failed_pre_dispatch must NEVER downgrade an already-unknown/dispatched item back to retryable
+  const afterLatePreDispatch = await q1.settleDispatchResult(scope, target, 'op-fail', 'failed_pre_dispatch', 'late_err', 1003);
+  assert.equal(afterLatePreDispatch.items[0].status, 'paused', 'unknown item must stay paused on late failed_pre_dispatch');
+  assert.equal(afterLatePreDispatch.items[0].receiptState, 'unknown', 'unknown receiptState must never be downgraded to failed');
+  assert.equal(afterLatePreDispatch.items[0].dispatchedBefore, true, 'dispatchedBefore must stay true');
+
+  // 3. forgetHub + retired settleDispatchResult + allowScope must not retain stale inFlightIds
+  await q1.stage(scope, target, 'op-forget', 'Pending send', false, 1010);
+  await q1.markSending(scope, target, 'op-forget', 1011);
+  q1.forgetHub('hubInFlight');
+  await assert.rejects(() => q1.settleDispatchResult(scope, target, 'op-forget', 'sent', '', 1012), /scope_retired/);
+  q1.allowScope(scope);
+  const afterRepaired = await q1.loadChat(scope, target, 1013);
+  const forgottenItem = afterRepaired.items.find((it) => it.id === 'op-forget');
+  assert.equal(forgottenItem.status, 'paused', 'forgetHub must clear inFlightIds so persisted sending row normalizes fail-closed');
+  assert.equal(forgottenItem.receiptState, 'unknown');
+
+  // 4. UTF-8 byte cap must not undercount characters following an unpaired high surrogate
+  // 20_000 pairs of ('\ud800' + '中') = 20_000 * (3 + 3) = 120_000 UTF-8 bytes > 100_000 limit
+  // (Buggy code counts 20_000 * 4 = 80_000 bytes and erroneously accepts it!)
+  const unpairedOverflow = '\ud800中'.repeat(20_000);
+  await assert.rejects(
+    () => q1.stage(scope, target, 'op-surrogate', unpairedOverflow, false, 1020),
+    /chat_attachment_text_too_large/
+  );
 });

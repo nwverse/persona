@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { registerHooks, stripTypeScriptTypes } from 'node:module';
+import { resolveArkTSImport } from './support/arkts-import.mjs';
 import { readFileSync } from 'node:fs';
 import {
   FLEET_LIVE_VIEW_ID,
@@ -33,14 +34,8 @@ registerHooks({
     if (specifier === '@kit.AbilityKit') return { url: 'liveview-test:ability', shortCircuit: true };
     if (specifier === '@ohos.wantAgent') return { url: 'liveview-test:want', shortCircuit: true };
     if (specifier.endsWith('/design/Strings')) return { url: 'liveview-test:strings', shortCircuit: true };
-    if (specifier.endsWith('/core/FleetLiveState')) {
-      return { url: new URL('../core/FleetLiveState.ts', context.parentURL).href, shortCircuit: true };
-    }
-    if (specifier.endsWith('/core/HubModules')) {
-      return { url: new URL('../core/HubModules.ts', context.parentURL).href, shortCircuit: true };
-    }
     if (context.parentURL?.endsWith('.ets') && specifier.startsWith('.')) {
-      return { url: new URL(specifier + '.ets', context.parentURL).href, shortCircuit: true };
+      return resolveArkTSImport(specifier, context.parentURL);
     }
     return next(specifier, context);
   },
@@ -139,6 +134,14 @@ function resetLiveMocks() {
   liveState.wants = [];
   liveState.storage = new Map();
 }
+
+test('fleet elapsed time is finite even when the sampled clock is not', () => {
+  const state = { ...emptyFleetState(false), phase: 'working', working: 1, workingSince: 1700000000 };
+  for (const now of [NaN, Infinity, -Infinity]) {
+    assert.equal(buildFleetLiveViewSpec(state, strings, now).timerElapsedMs, 0);
+  }
+  assert.equal(buildFleetLiveViewSpec(state, strings, 1700000001500).timerElapsedMs, 1500);
+});
 
 test('FleetState decoding, privacy masking, single-vs-multi deep-link routing, and background progress match iOS spec', () => {
   const hubFrame = {
@@ -244,6 +247,7 @@ test('NativeLiveView starts, deduplicates, recovers 1003500006/1003500009, persi
     async put(k, v) { liveState.storage.set(k, v); }
   };
   await controller.initialize({}, storage);
+  await controller.setEnabled(true);
   const fakeModel = { profile: { id: 'hub-1', manager: 'work' } };
 
   // Start from Hub fleet event.
@@ -262,7 +266,10 @@ test('NativeLiveView starts, deduplicates, recovers 1003500006/1003500009, persi
   assert.equal(liveState.started.length, 1);
   assert.equal(liveState.started[0].lifeCycleMode, 1);
   assert.equal(liveState.wants[0].wants[0].action, LIVE_VIEW_ACTION);
-  assert.deepEqual(liveState.wants[0].wants[0].parameters, { profile: 'hub-1', manager: 'work', machine: 'studio', session: 's1' });
+  assert.deepEqual(liveState.wants[0].wants[0].parameters, {
+    profile: 'hub-1', manager: 'work', machine: 'studio', session: 's1', dest: 'session',
+    personaCardUri: 'persona://open/liveview?dest=session&profile=hub-1&manager=work&machine=studio&session=s1'
+  });
 
   // Duplicate event within renew window does not re-call updateLiveView.
   await controller.receiveFleetEvent(fakeModel, frame, 9000);
@@ -290,4 +297,38 @@ test('NativeLiveView starts, deduplicates, recovers 1003500006/1003500009, persi
   assert.equal(ok, true);
   assert.equal(liveState.updated.length, 3);
   await controller.stopNow();
+});
+
+test('only a saved boolean opt-in restores Live View, including the quick command and recording paths', async () => {
+  const recording = { phase: 'recording', recordingId: 'one', startedAtMs: 5000, elapsedMs: 1000, topic: 'Example' };
+  const model = { profile: { id: 'hub', manager: 'work' } };
+  for (const enabled of [undefined, false, 'true', true]) {
+    resetLiveMocks();
+    const controller = new NativeLiveView();
+    assert.equal(controller.enabled, false);
+    const storage = new Map([['live_view_prefs', JSON.stringify({ enabled, lockDetails: true })]]);
+    await controller.initialize({}, { get: async key => storage.get(key), put: async (key, value) => storage.set(key, value) });
+    assert.equal(controller.enabled, enabled === true);
+    assert.equal(controller.lockDetails, true);
+    await controller.receiveFleetEvent(model, { phase: 'working', working: 1 }, 5000);
+    const current = controller.currentState;
+    assert.equal(await controller.publishSample('needsYou'), enabled === true);
+    assert.equal(await controller.startOrUpdateRecording(recording, 6000), enabled === true);
+    if (enabled !== true) {
+      assert.equal(controller.currentState, current);
+      assert.deepEqual(liveState.started, []);
+      assert.deepEqual(liveState.updated, []);
+      await controller.setEnabled(true);
+      assert.equal(await controller.publishSample('working'), true);
+      assert.equal(await controller.startOrUpdateRecording(recording, 7000), true);
+    }
+    assert.equal(controller.active, true);
+    assert.equal(controller.recordingActive, true);
+    await controller.setEnabled(false);
+    assert.equal(controller.active || controller.recordingActive, false);
+    assert.equal(liveState.stopped.length, 2);
+    assert.deepEqual(JSON.parse(storage.get('live_view_prefs')), { enabled: false, lockDetails: true });
+    assert.equal(await controller.publishSample('needsYou'), false);
+    assert.equal(await controller.publishSample('none'), true);
+  }
 });

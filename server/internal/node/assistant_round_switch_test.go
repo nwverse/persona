@@ -1,13 +1,18 @@
+//go:build !node_shard || node_assistant
+
 package node
 
 import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/testkit"
 )
 
 // A round's process (#7315, assistant_round.go) has the round's tools only and is never compacted when idle. Every
@@ -52,7 +57,7 @@ func supervisionWithoutRound(onceID string) map[string]any {
 // built-ins, no --strict-mcp-config, and Persona's MCP server told no tool set.
 func everyToolStart(t *testing.T, args []string) {
 	t.Helper()
-	if argAfter(args, "--resume") != roundConversation || hasArg(args, "--resume-session-at") || argAfter(args, "--tools") != assistantBuiltinTools || hasArg(args, "--strict-mcp-config") {
+	if argAfter(args, "--resume") != roundConversation || hasArg(args, "--resume-session-at") || argAfter(args, "--tools") != claudeShellBuiltins(runtime.GOOS, assistantBuiltinTools) || hasArg(args, "--strict-mcp-config") {
 		t.Fatalf("started as %q", args)
 	}
 	var mcp struct {
@@ -152,7 +157,7 @@ func TestOwnerMessageToARoundProcessGetsEveryTool(t *testing.T) {
 func roundProc(n *Node) *assistantProc {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	return n.procs[roundConversation]
+	return n.processes.Session(roundConversation)
 }
 
 // feedAssistant hands p lines as if its claude printed them (readAssistant), and returns once they are read.
@@ -330,6 +335,15 @@ func TestRoundProcessWorkingKeepsSupervisionQueued(t *testing.T) {
 	}
 }
 
+// shortSettle has the node take a quiet process for settled after d instead of assistantSettle's second, until t ends.
+// Call it before t starts a process: the settle timers read it.
+func shortSettle(t *testing.T, d time.Duration) {
+	t.Helper()
+	old := assistantSettle
+	assistantSettle = d
+	t.Cleanup(func() { assistantSettle = old })
+}
+
 // begun has p's Claude Code say what Claude Code 2.1.322 says of a message within milliseconds of its write, queued and
 // then started, for every message it has said nothing of yet: the one whose turn p runs now (measured: also for a
 // message to an idle process).
@@ -351,6 +365,9 @@ func begun(n *Node, p *assistantProc) {
 // (measured on 2.1.322: started 3 ms after the turn before it ended, the first token seconds later): nothing replaces
 // the process under it, and nothing it was given is lost.
 func TestAStartedTurnIsNotCut(t *testing.T) {
+	// Every step that ends a turn and starts the next is fed in one read, while quiet() says 0: only the waits for the
+	// settles get shorter (three of a second each made this test 12 s in a loaded whole-package run).
+	shortSettle(t, 200*time.Millisecond)
 	// startedIn writes text into p as a message Claude Code queues behind the turn running, ends that turn and starts
 	// the message's turn, which stops before the model's first token.
 	startedIn := func(t *testing.T, n *Node, p *assistantProc, send func()) {
@@ -476,7 +493,7 @@ func sendWhileItSettles(t *testing.T, n *Node, p *assistantProc, params map[stri
 		sent <- answer{out, err}
 	}()
 	waitFor(t, "the send to wait for the process", func() bool {
-		unlock, free := n.assistantLife.tryLock(roundConversation)
+		unlock, free := n.assistantExec().Life().TryTake(roundConversation)
 		if free {
 			unlock()
 		}
@@ -496,6 +513,7 @@ func sendWhileItSettles(t *testing.T, n *Node, p *assistantProc, params map[stri
 // conversation's next message starts a plain process with every tool, compacted when idle. A round that comes as the
 // process begins to work goes in as before the same way.
 func TestAMessageThatJoinsARoundProcessRetiresIt(t *testing.T) {
+	testkit.Slow(t, "waits out the assistant settle time at each step (about 8 s)")
 	for _, c := range []struct {
 		name string
 		send func(t *testing.T, n *Node, round *assistantProc) (words string, retires bool) // has a message join the working process

@@ -1,42 +1,116 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { t } from "../../../i18n";
 import { errorText } from "../../../lib/api";
-import { uninstallExtension } from "../../../lib/extension-market";
+import type { InstalledPackMember } from "../../../lib/extension-discover";
+import { uninstallExtension, type PackMemberStatus } from "../../../lib/extension-market";
 import { dependentError, partialUninstall, type Dependent, type PackMember, type PartialUninstall } from "../../../lib/extension-model";
 import { extensionDetail, listExtensionsInfo } from "../../../lib/extensions";
 import type { ScopedAssistantClient } from "../../../lib/scoped-assistant-api";
-import { Button, Dialog, toast } from "../../../ui/atoms";
+import { Button, cx, Dialog, Pill, toast } from "../../../ui/atoms";
 import { Row } from "../SettingsParts";
 
-const BODY = "text-[12.5px] leading-relaxed text-ink-2";
+const BODY = "text-tree-row leading-relaxed text-ink-2";
 const noNames: ReadonlyMap<string, string> = new Map();
+const noMembers: ReadonlyMap<string, InstalledPackMember> = new Map();
 
-/** Resolve a pack's installed names within the assistant that owns the page or dialog. */
-export function useInstalledNames(active: boolean, client: ScopedAssistantClient): ReadonlyMap<string, string> {
-  const [result, setResult] = useState<{ key: string; names: ReadonlyMap<string, string> }>();
+export interface InstalledMembersState {
+  members: ReadonlyMap<string, InstalledPackMember>;
+  loaded: boolean;
+}
+
+const unloadedMembers: InstalledMembersState = { members: noMembers, loaded: false };
+
+const PACK_MEMBER_STATUS_META: Record<PackMemberStatus, { key: string; tone?: "accent" | "green" }> = {
+  install: { key: "settings-extensionmarket.pack_member_install", tone: "accent" },
+  upgrade: { key: "settings-extensionmarket.pack_member_upgrade", tone: "accent" },
+  installed: { key: "settings-extensionmarket.pack_member_installed", tone: "green" },
+  disabled: { key: "settings-extensionmarket.pack_member_disabled" },
+};
+
+/** Resolve a pack's installed members (name, enabled, status) within the assistant that owns the page or dialog. */
+export function useInstalledMembers(active: boolean, client: ScopedAssistantClient): InstalledMembersState {
+  const [result, setResult] = useState<{ key: string; members: ReadonlyMap<string, InstalledPackMember> }>();
   useEffect(() => {
     if (!active) return;
     let current = true;
-    void listExtensionsInfo(undefined, client).then(({ extensions }) => {
-      if (current) setResult({ key: client.key, names: new Map(extensions.map(({ id, name }) => [id, name])) });
-    }, () => {});
+    void listExtensionsInfo(undefined, client).then(
+      ({ extensions }) => {
+        if (current) {
+          setResult({
+            key: client.key,
+            members: new Map(extensions.map(({ id, name, enabled, status }) => [id, { id, name, enabled, status }])),
+          });
+        }
+      },
+      () => {
+        if (current) {
+          setResult((prev) => (prev?.key === client.key ? undefined : prev));
+        }
+      },
+    );
     return () => { current = false; };
   }, [active, client]);
-  return active && result?.key === client.key ? result.names : noNames;
+  return useMemo(
+    () => (active && result?.key === client.key ? { members: result.members, loaded: true } : unloadedMembers),
+    [active, client.key, result],
+  );
+}
+
+/** Resolve a pack's installed names within the assistant that owns the page or dialog. */
+export function useInstalledNames(active: boolean, client: ScopedAssistantClient): ReadonlyMap<string, string> {
+  const { members } = useInstalledMembers(active, client);
+  return useMemo(() => {
+    if (members.size === 0) return noNames;
+    return new Map([...members.entries()].map(([id, member]) => [id, member.name]));
+  }, [members]);
 }
 
 /** A pack member's row: its name when known, its id beside the market as the hint (only the id when the name isn't known). */
-export function PackMemberRow({ member, name, mono }: { member: PackMember; name?: string; mono?: boolean }) {
-  return <Row label={name || member.id} hint={[name ? member.id : "", member.market ?? ""].filter(Boolean).join(" · ") || undefined} mono={mono}>{member.version || ""}</Row>;
+export function PackMemberRow({ member, name, mono, status }: { member: PackMember; name?: string; mono?: boolean; status?: PackMemberStatus }) {
+  const badge = status ? PACK_MEMBER_STATUS_META[status] : null;
+  return (
+    <Row label={name || member.id} hint={[name ? member.id : "", member.market ?? ""].filter(Boolean).join(" · ") || undefined} mono={mono && !badge}>
+      {member.version ? <span className={mono ? "font-mono" : undefined}>{member.version}</span> : null}
+      {badge && (
+        <Pill size="sm" tone={badge.tone} data-pack-member-status={status}>
+          {t(badge.key)}
+        </Pill>
+      )}
+    </Row>
+  );
+}
+
+/** What turning an extension off or uninstalling it takes away besides its own entries, in the hub's words (turn_off_warnings: the
+ * Lark bot's tokens), as caution lines in its confirmation. Nothing when the hub says nothing. */
+export function TurnOffWarnings({ warnings, first }: { warnings?: string[]; first?: boolean }) {
+  if (!warnings?.length) return null;
+  return (
+    <ul data-turn-off-warnings className={cx(first ? "" : "mt-3", "space-y-2")}>
+      {warnings.map((w, i) => <li key={i} className="rounded-control bg-orange-tint px-3 py-2 text-label leading-relaxed break-words text-orange">{w}</li>)}
+    </ul>
+  );
 }
 
 /** Uninstalling an extension a market installed; its data can stay for a later install. */
-export function UninstallDialog({ id, name, version, pack, client, onClose, onDone }: {
-  id: string; name: string; version?: string; pack?: PackMember[]; client: ScopedAssistantClient; onClose: () => void; onDone: () => void;
+export function UninstallDialog({ id, name, version, pack, turnOffWarnings, client, onClose, onDone }: {
+  id: string; name: string; version?: string; pack?: PackMember[];
+  /** The detail's turn_off_warnings when the caller has it; read from the detail otherwise. */
+  turnOffWarnings?: string[];
+  client: ScopedAssistantClient; onClose: () => void; onDone: () => void;
 }) {
   const [members, setMembers] = useState(false);
   const [packMembers, setPackMembers] = useState(pack);
-  useEffect(() => { if (!pack) void extensionDetail(id, undefined, client).then((d) => setPackMembers(d.extension_pack), () => {}); }, [id, pack, client]);
+  const [offWarnings, setOffWarnings] = useState(turnOffWarnings);
+  useEffect(() => {
+    if (pack && turnOffWarnings) return;
+    let current = true;
+    void extensionDetail(id, undefined, client).then((d) => {
+      if (!current) return;
+      if (!pack) setPackMembers(d.extension_pack);
+      if (!turnOffWarnings) setOffWarnings(d.turn_off_warnings);
+    }, () => {});
+    return () => { current = false; };
+  }, [id, pack, turnOffWarnings, client]);
   // A pack's members by the names they're installed under (#4072); one not installed keeps its id.
   const names = useInstalledNames(!!packMembers?.length, client);
   const named = (ids: string[]) => ids.map((id) => names.get(id) || id).join(t("settings-extensionmarket.list_separator"));
@@ -95,6 +169,7 @@ export function UninstallDialog({ id, name, version, pack, client, onClose, onDo
       </div> : <>
       {version && <Row label={t("settings-extensions.version")} mono wrapValue>{version}</Row>}
       <p className={BODY}>{t("settings-extensionmarket.uninstall_body")}</p>
+      <TurnOffWarnings warnings={offWarnings} />
       {/* The choices, one row each in one box (#4072): keep the data, and for a pack its members too. */}
       <div className="mt-3 divide-y divide-line overflow-hidden rounded-control bg-inset shadow-hairline">
         <UninstallChoice checked={keep} onChange={setKeep} title={t("settings-extensionmarket.keep_data")} hint={t("settings-extensionmarket.keep_data_hint")} />
@@ -102,8 +177,8 @@ export function UninstallDialog({ id, name, version, pack, client, onClose, onDo
           title={t("settings-extensionmarket.uninstall_members_title")} hint={t("settings-extensionmarket.uninstall_members_hint", { names: named(packMembers.map((p) => p.id)) })} />}
       </div>
       {dependents && <label className="mt-3 flex items-start gap-2.5 text-ink-2"><input type="checkbox" className="mt-0.5 accent-[var(--accent)]" checked={cascade} onChange={(e) => setCascade(e.target.checked)} />{t("settings-extensionmarket.disable_dependents", { names: dependents.map((d) => d.name).join(t("settings-extensionmarket.list_separator")) })}</label>}
-      {error && <p className="mt-2 rounded-[8px] bg-red-tint px-3 py-2 text-[12px] break-words text-red">{t("settings-extensionmarket.not_uninstalled", { error })}</p>}
-      {partial && <div role="alert" data-partial-uninstall className="mt-2 rounded-[8px] bg-orange-tint px-3 py-2.5 text-[12px] leading-relaxed break-words text-orange">
+      {error && <p className="mt-2 rounded-[8px] bg-red-tint px-3 py-2 text-label break-words text-red">{t("settings-extensionmarket.not_uninstalled", { error })}</p>}
+      {partial && <div role="alert" data-partial-uninstall className="mt-2 rounded-[8px] bg-orange-tint px-3 py-2.5 text-label leading-relaxed break-words text-orange">
         <p className="font-medium">{t("settings-extensionmarket.partial_title")}</p>
         <p className="mt-1">{t("settings-extensionmarket.partial_body", { name })}</p>
         <ul className="mt-1.5 space-y-1">
@@ -126,8 +201,8 @@ function UninstallChoice({ checked, onChange, title, hint }: { checked: boolean;
     <label className="flex cursor-pointer items-start gap-2.5 px-3 py-2.5">
       <input type="checkbox" checked={checked} onChange={(e) => onChange(e.target.checked)} className="mt-0.5 size-3.5 shrink-0 accent-[var(--accent)]" />
       <span className="min-w-0">
-        <span className="block text-[12.5px] font-medium text-ink">{title}</span>
-        <span className="mt-0.5 block text-[11.5px] leading-relaxed break-words text-ink-3">{hint}</span>
+        <span className="block text-tree-row font-medium text-ink">{title}</span>
+        <span className="mt-0.5 block text-submeta leading-relaxed break-words text-ink-3">{hint}</span>
       </span>
     </label>
   );

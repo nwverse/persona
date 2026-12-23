@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/assistant/fleetlive"
 	"github.com/nwverse/persona/server/internal/assistant/fleetview"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -129,16 +130,6 @@ func (s *Service) interactionSameMachine(ixMachine, otherMachine, defaultMachine
 	return s.canonical(otherMachine) == canonIx
 }
 
-// cachedSettingsRead returns the last in-memory Settings snapshot without DB or hub RPC.
-func (s *Service) cachedSettingsRead() (Settings, bool) {
-	s.prefs.mu.Lock()
-	defer s.prefs.mu.Unlock()
-	if s.prefs.cached == nil {
-		return Settings{}, false
-	}
-	return *s.prefs.cached, true
-}
-
 // safeInteractionSettings returns settings without panicking when s.hub is nil (e.g. unit fixtures).
 func (s *Service) safeInteractionSettings(ctx context.Context) (Settings, bool) {
 	if s.hub != nil {
@@ -165,8 +156,7 @@ func (s *Service) cachedSpaceBlocked(space string) bool {
 	}
 	for _, e := range list {
 		if e.Slug == space {
-			pol := policyOf(infoUse{Categories: e.DefaultCategories, Known: true, SourceTrack: space, Rules: e.Config.Usage})
-			return interactionTrackPolicyBlocked(pol)
+			return interactionTrackPolicyBlocked(e.policy())
 		}
 	}
 	return true
@@ -197,7 +187,8 @@ func (s *Service) interactionSpacePolicyBlocked(ctx context.Context, hintMachine
 		if !ok {
 			return proto.Session{}, false
 		}
-		return s.fleetSessionRow(ctx, m, sid)
+		sess, ok, _ := s.fleetSessionRow(ctx, m, sid)
+		return sess, ok
 	}
 	seen := map[string]bool{}
 	checkMachine := func(mid string) bool {
@@ -319,7 +310,7 @@ func (s *Service) resolveInteractionSessionTitleCached(ix proto.Interaction) pro
 		ix.SessionTitle = cleaned
 		return ix
 	}
-	if ix.Private || s.justMeNow(ix.MachineID, ix.SessionID) {
+	if ix.Private || s.meetingHooks().JustMeNow(ix.MachineID, ix.SessionID) {
 		return ix
 	}
 	sess, hasSess := s.lookupNodeSession(ix.MachineID, ix.SessionID)
@@ -408,7 +399,7 @@ func (s *Service) resolveInteractionSessionTitleCore(ctx context.Context, ix pro
 		ix.SessionTitle = cleaned
 		return ix, false
 	}
-	if ix.Private || s.justMeNow(ix.MachineID, ix.SessionID) {
+	if ix.Private || s.meetingHooks().JustMeNow(ix.MachineID, ix.SessionID) {
 		return ix, true
 	}
 	sess, hasSess := s.lookupNodeSession(ix.MachineID, ix.SessionID)
@@ -570,7 +561,7 @@ func (s *Service) feishuAgentPlaceParts(ctx context.Context, ix proto.Interactio
 	}
 	if agent == "" && ix.Kind == proto.IxScreen {
 		if listed {
-			agent = fleetview.AgentTitle(sessionTitle(&sess), 60)
+			agent = fleetview.AgentTitle(fleetlive.SessionTitle(&sess), 60)
 		}
 		if (agent == "" || agent == ".") && ix.Cwd != "" {
 			agent = path.Base(ix.Cwd)

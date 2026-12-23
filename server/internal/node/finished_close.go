@@ -4,15 +4,18 @@ import (
 	"context"
 	"crypto/sha256"
 	"errors"
-	"fmt"
 	"log"
 	"os"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/herdr"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // A finished Agent's terminal closes on its own after a grace period (#10111, docs/integrations/engines.md "Agents run
@@ -42,33 +45,14 @@ import (
 // terminals until the user closes them, as before #10111.
 const agentTerminalGraceEnv = "PERSONA_AGENT_TERMINAL_GRACE"
 
-// defaultAgentTerminalGrace is the grace period when agentTerminalGraceEnv is not set.
-const defaultAgentTerminalGrace = 30 * time.Minute
-
 // agentTerminalGrace is the grace period: 0 when finished terminals are kept. A var for tests.
 var agentTerminalGrace = func() time.Duration {
 	v := strings.TrimSpace(os.Getenv(agentTerminalGraceEnv))
-	switch strings.ToLower(v) {
-	case "":
-		return defaultAgentTerminalGrace
-	case "0", "off", "false", "never", "no":
-		return 0
-	}
-	d, err := time.ParseDuration(v)
-	if err != nil || d < 0 {
-		log.Printf("%s=%q is not a duration: using %s", agentTerminalGraceEnv, v, defaultAgentTerminalGrace)
-		return defaultAgentTerminalGrace
+	d, err := nodekit.TerminalGrace(v)
+	if err != nil {
+		log.Printf("%s=%q is not a duration: using %s", agentTerminalGraceEnv, v, d)
 	}
 	return d
-}
-
-// finishedCloseTick is how often the node looks; a short grace period is looked at four times within it.
-func finishedCloseTick(grace time.Duration) time.Duration {
-	tick := time.Minute
-	if q := grace / 4; q < tick {
-		tick = max(q, 5*time.Second)
-	}
-	return tick
 }
 
 // finishedClock is when a finished Agent's terminal was first seen at rest with the screen it still shows.
@@ -118,7 +102,7 @@ func (n *Node) closeFinishedLoop(ctx context.Context) {
 	if grace <= 0 || n.sessionScope != nil {
 		return
 	}
-	t := time.NewTicker(finishedCloseTick(grace))
+	t := time.NewTicker(nodekit.FinishedCloseTick(grace))
 	defer t.Stop()
 	for {
 		select {
@@ -172,10 +156,15 @@ func (n *Node) closeFinishedRound(ctx context.Context, grace time.Duration, now 
 			}
 		}
 		n.mu.Unlock()
-		if state != restAtRest || !had || clock.screen != screen || now.Sub(clock.since) < grace {
+		idle := now.Sub(clock.since)
+		minimum := grace
+		if c.h.Kind() == host.Herdr && n.peer != nil && strings.TrimSpace(os.Getenv(agentTerminalGraceEnv)) == "" {
+			minimum = time.Minute
+		}
+		if state != restAtRest || !had || clock.screen != screen || idle < minimum {
 			continue
 		}
-		if n.closeFinishedPane(ctx, c, screen, herdrMarks) {
+		if n.closeFinishedPane(ctx, c, screen, herdrMarks, grace, idle) {
 			closed = append(closed, c.p.PaneID)
 		}
 	}
@@ -325,6 +314,8 @@ func (n *Node) finishedAgentPaneLocked(h host.Host, p host.Agent, inUse map[stri
 		}
 		if id == "" || id == "agent" {
 			id = bound
+		} else if h.Kind() == host.Herdr && id != bound {
+			return finishedPane{}, false
 		}
 	}
 	otherLive := false
@@ -360,27 +351,6 @@ func (n *Node) worktreeShellLocked(p host.Agent, marks bool, inUse map[string]bo
 		return p.Tokens[personaWorktreeToken] != "" && p.Tokens[personaTabToken] == ""
 	}
 	return n.agentRoots[p.PaneID]
-}
-
-// readFinishedScreen hashes the visible screen of ref, falling back to bounded bottom slices when herdr's socket
-// truncates a full-screen read over 8 KB (herdr.ErrTruncated).
-func readFinishedScreen(ctx context.Context, h host.Host, ref host.PaneRef) ([32]byte, bool) {
-	text, err := h.Read(ctx, ref, host.ReadOpts{Source: "visible"})
-	if err == nil {
-		return sha256.Sum256([]byte(text)), true
-	}
-	if errors.Is(err, herdr.ErrTruncated) {
-		for _, lines := range []int{40, 30, 24, 16, 12} {
-			text, err = h.Read(ctx, ref, host.ReadOpts{Source: "visible", Lines: lines})
-			if err == nil {
-				return sha256.Sum256([]byte(fmt.Sprintf("lines=%d\x00%s", lines, text))), true
-			}
-			if !errors.Is(err, herdr.ErrTruncated) {
-				break
-			}
-		}
-	}
-	return [32]byte{}, false
 }
 
 // finishedAtRest says whether c's pane holds only its shell, and hashes its screen; restBusy when a non-shell program
@@ -424,7 +394,7 @@ func (n *Node) finishedAtRest(ctx context.Context, c finishedPane) (screen [32]b
 	default:
 		return screen, restBusy
 	}
-	hash, ok := readFinishedScreen(ctx, c.h, ref)
+	hash, ok := nodekit.ReadFinishedScreen(ctx, c.h, ref, herdr.ErrTruncated)
 	if !ok {
 		return screen, restUnknown
 	}
@@ -434,9 +404,9 @@ func (n *Node) finishedAtRest(ctx context.Context, c finishedPane) (screen [32]b
 // closeFinishedPane closes c's pane when, under its session's recovery lock (a Resume holds it while it picks the kept
 // shell) and on a fresh snapshot of its host, it is still a finished Agent's terminal showing screen. A lock held now
 // or a failed close leaves it for a later round.
-func (n *Node) closeFinishedPane(ctx context.Context, c finishedPane, screen [32]byte, herdrMarks map[string]string) bool {
+func (n *Node) closeFinishedPane(ctx context.Context, c finishedPane, screen [32]byte, herdrMarks map[string]string, grace, idle time.Duration) bool {
 	if validID(c.id) {
-		release, ok := n.recovery.tryLock(c.id)
+		release, ok := n.execution().Recovery().TryTake(c.id)
 		if !ok {
 			return false
 		}
@@ -444,7 +414,7 @@ func (n *Node) closeFinishedPane(ctx context.Context, c finishedPane, screen [32
 	}
 	st, _ := n.state.get(c.id)
 	if h, ok := c.h.(*orcaHost); ok && validID(c.id) && st.OrcaTerminal != nil {
-		unlock, ok := n.typing.tryLock(c.id)
+		unlock, ok := n.execution().Writes().TryTake(c.id)
 		if !ok {
 			return false
 		}
@@ -464,6 +434,9 @@ func (n *Node) closeFinishedPane(ctx context.Context, c finishedPane, screen [32
 	if !ok {
 		return false
 	}
+	if c.h.Kind() == host.Herdr && !n.queryTerminalReclaim(ctx, c.id, grace, idle) {
+		return false
+	}
 	start := time.Now()
 	if err := n.refreshHosts(ctx, c.h); err != nil {
 		return false
@@ -477,6 +450,28 @@ func (n *Node) closeFinishedPane(ctx context.Context, c finishedPane, screen [32
 		return false
 	}
 	p := again[0].p
+	if c.h.Kind() == host.Herdr {
+		if again[0].id != c.id {
+			return false
+		}
+		if err := nodekit.SaveTerminalTail(ctx, c.h, n.hosts.Ref(p.PaneID), c.id, n.dir, writeFileAtomic); err != nil {
+			log.Printf("finished terminal %s: could not save terminal tail: %v", p.PaneID, err)
+			return false
+		}
+		start = time.Now()
+		if err := n.refreshHosts(ctx, c.h); err != nil {
+			return false
+		}
+		again = n.finishedPanes(start, p.PaneID, herdrMarks)
+		if len(again) != 1 || again[0].id != c.id || again[0].p.TabID != p.TabID ||
+			again[0].p.WorkspaceID != p.WorkspaceID {
+			return false
+		}
+		now, state = n.finishedAtRest(ctx, again[0])
+		if state != restAtRest || now != screen {
+			return false
+		}
+	}
 	if err := org.Close(ctx, n.hosts.Ref(p.PaneID), p.WorkspaceID, p.TabID); err != nil {
 		if herdr.IsPaneNotFound(err) || errors.Is(err, errTerminalFinished) {
 			n.mu.Lock()
@@ -488,12 +483,70 @@ func (n *Node) closeFinishedPane(ctx context.Context, c finishedPane, screen [32
 		log.Printf("finished terminal %s (session %s): close failed, trying again later: %v", p.PaneID, c.id, err)
 		return false
 	}
+	// Only detach this run's pane. Preserve any idle stop and its revision for Resume.
+	idleStop := st.StopCause == proto.StopIdle && st.StopCauseAt > n.bootAt.UnixNano()
+	if h, ok := c.h.(*herdrHost); ok && validID(c.id) && st.Pane == p.PaneID && !n.bootAt.IsZero() &&
+		(st.StartedAt.After(n.bootAt) || st.paneRun != nil && st.paneRun.Equal(n.bootAt)) && (st.StopCause == proto.StopUnknown || idleStop) && st.OrcaTerminal == nil &&
+		!n.startingSession(c.id) && h.ReclaimedPaneGone(ctx, p.PaneID) && n.confirmHerdrPaneGone(ctx, c.id, p.PaneID) == nil && !n.startingSession(c.id) {
+		n.state.persistMu.Lock()
+		n.mu.Lock()
+		saved, persist, _ := n.state.updateRecordLocked(c.id, nil, func(v *sessionState) bool {
+			owner := n.panes[p.PaneID]
+			if _, live := n.agents[c.id]; live || ctx.Err() != nil || !n.hostCurrent(c.h) || (owner != "" && owner != c.id) ||
+				v.paneRun != st.paneRun || v.Pane != st.Pane || v.OrcaTerminal != nil || v.Incarnation != st.Incarnation || v.CreationID != st.CreationID ||
+				!v.StartedAt.Equal(st.StartedAt) || v.RanAt != st.RanAt || v.StopCause != st.StopCause || v.StopCauseAt != st.StopCauseAt {
+				return false
+			}
+			v.Pane, v.ReclaimedHerdr, v.PersonaTab = "", true, false
+			if owner == c.id {
+				delete(n.panes, p.PaneID)
+				n.readonlyRegistryLocked().RevokePane(p.PaneID)
+			}
+			return true
+		})
+		n.mu.Unlock()
+		if persist != nil {
+			persist(c.id, saved)
+		}
+		n.state.persistMu.Unlock()
+	}
 	n.mu.Lock()
-	delete(n.finishedSince, p.PaneID)
-	delete(n.agentTerms, p.PaneID)
-	delete(n.agentRoots, p.PaneID)
-	delete(n.herdrTabMarks, p.PaneID)
+	if owner := n.panes[p.PaneID]; owner == "" || owner == c.id {
+		delete(n.finishedSince, p.PaneID)
+		delete(n.agentTerms, p.PaneID)
+		delete(n.agentRoots, p.PaneID)
+		delete(n.herdrTabMarks, p.PaneID)
+	}
 	n.mu.Unlock()
 	log.Printf("finished terminal %s (session %s): closed after its grace period", p.PaneID, c.id)
 	return true
+}
+
+func (n *Node) terminalReclaimAllowed(ctx context.Context, id string, grace time.Duration) bool {
+	return n.queryTerminalReclaim(ctx, id, grace, -1)
+}
+
+func (n *Node) queryTerminalReclaim(ctx context.Context, id string, grace, idle time.Duration) bool {
+	if grace <= 0 {
+		return false
+	}
+	if n.peer == nil {
+		return true
+	}
+	if !validID(id) {
+		id = ""
+	}
+	check, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	var reply assistantwire.TerminalReclaimReply
+	q := assistantwire.TerminalReclaimQuery{
+		SessionID: wireids.SessionID(id), GraceSeconds: int64((grace-1)/time.Second) + 1,
+		GraceOverride: strings.TrimSpace(os.Getenv(agentTerminalGraceEnv)) != "",
+	}
+	if idle >= 0 {
+		seconds := int64(idle / time.Second)
+		q.IdleSeconds = &seconds
+	}
+	err := n.peer.Call(check, assistantwire.NodeTerminalReclaim, q, &reply)
+	return err == nil && reply.Allowed && (idle < 0 || idle >= grace || reply.IdleChecked)
 }

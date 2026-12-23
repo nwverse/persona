@@ -14,32 +14,43 @@ final class WeeklyReviewModel {
     private(set) var starting = false
 
     @ObservationIgnored private let api: () -> APIClient?
+    @ObservationIgnored private let isActive: () -> Bool
 
-    init(api: @escaping () -> APIClient? = { AppModel.shared.api }) { self.api = api }
+    init(api: @escaping () -> APIClient? = { AppModel.shared.api }, isActive: @escaping () -> Bool = { WeeklyReviewModule.isActive }) {
+        self.api = api
+        self.isActive = isActive
+    }
 
-    func load() async {
+    func load(active: Bool) async {
+        let active = active && isActive()
+        if !active {
+            settings = nil
+            saveError = nil
+            loadError = nil
+        }
         #if DEBUG
         if let sample = WeeklyReviewSample.current {
-            settings = sample.settings
+            settings = active ? sample.settings : nil
             reviews = sample.list
             return
         }
         #endif
         guard let api = api() else { return }
         do {
-            async let s = api.weeklyReviewSettings()
             async let l = api.weeklyReviews()
-            let (settings, list) = try await (s, l)
-            self.settings = settings
+            let settings = active ? try await api.weeklyReviewSettings() : nil
+            let list = try await l
+            guard !Task.isCancelled else { return }
+            self.settings = isActive() ? settings : nil
             reviews = list.reviews
             loadError = nil
         } catch {
-            loadError = error.localizedDescription
+            if !Task.isCancelled { loadError = error.localizedDescription }
         }
     }
 
     func save(_ next: WeeklyReviewSettings) async {
-        guard let before = settings, next != before else { return }
+        guard isActive(), let before = settings, next != before else { return }
         settings = next
         saveError = nil
         #if DEBUG
@@ -52,8 +63,11 @@ final class WeeklyReviewModel {
         saving = true
         defer { saving = false }
         do {
-            settings = try await api.saveWeeklyReviewSettings(next)
+            let saved = try await api.saveWeeklyReviewSettings(next)
+            guard isActive() else { return }
+            settings = saved
         } catch {
+            guard isActive() else { return }
             settings = before
             saveError = error.localizedDescription
         }
@@ -61,6 +75,7 @@ final class WeeklyReviewModel {
 
     /// Review My Week: the hub answers at once with the review being prepared, which the page then opens.
     func start() async -> WeeklyReviewID? {
+        guard isActive() else { return nil }
         #if DEBUG
         if let sample = WeeklyReviewSample.current { return sample.review.id }
         #endif
@@ -70,7 +85,7 @@ final class WeeklyReviewModel {
         do {
             let review = try await api.startWeeklyReview()
             saveError = nil
-            return review.id
+            return isActive() ? review.id : nil
         } catch {
             saveError = error.localizedDescription
             return nil
@@ -91,10 +106,14 @@ final class WeeklyReviewViewer {
     static let pollEvery: Duration = .seconds(2)
 
     @ObservationIgnored private let api: () -> APIClient?
+    @ObservationIgnored private let isActive: () -> Bool
 
-    init(api: @escaping () -> APIClient? = { AppModel.shared.api }) { self.api = api }
+    init(api: @escaping () -> APIClient? = { AppModel.shared.api }, isActive: @escaping () -> Bool = { WeeklyReviewModule.isActive }) {
+        self.api = api
+        self.isActive = isActive
+    }
 
-    func follow(_ id: WeeklyReviewID) async {
+    func follow(_ id: WeeklyReviewID, pollPreparing: Bool) async {
         #if DEBUG
         if let sample = WeeklyReviewSample.current {
             review = sample.review
@@ -105,8 +124,10 @@ final class WeeklyReviewViewer {
             guard let api = api() else { return }
             do {
                 let r = try await api.weeklyReview(id)
+                guard !Task.isCancelled else { return }
                 review = r
                 error = nil
+                guard pollPreparing, isActive() else { return }
                 Self.takeCalls(for: r.meeting)
                 if r.state != .preparing { return }
             } catch is CancellationError {
@@ -122,7 +143,7 @@ final class WeeklyReviewViewer {
     /// Sends the owner's meeting pick; the hub's answer replaces the review. A refused pick (a time taken meanwhile)
     /// says why and reads the review again for the times free now.
     func pick(_ pick: WeeklyReviewMeetingPick, key: String) async {
-        guard let id = review?.id, picking == nil else { return }
+        guard isActive(), let id = review?.id, picking == nil else { return }
         picking = key
         pickError = nil
         defer { picking = nil }
@@ -136,10 +157,12 @@ final class WeeklyReviewViewer {
         do {
             let r = try await api.pickWeeklyReviewMeeting(id, pick)
             review = r
+            guard isActive() else { return }
             Self.takeCalls(for: r.meeting, picked: pick.choice)
         } catch is CancellationError {
             return
         } catch {
+            guard isActive() else { return }
             pickError = error.localizedDescription
             if let r = try? await api.weeklyReview(id) { review = r }
         }

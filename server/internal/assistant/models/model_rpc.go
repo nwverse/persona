@@ -8,7 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
+	"math"
 	"strings"
 	"time"
 
@@ -17,8 +17,8 @@ import (
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
-	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/spendcap"
 )
 
 // Model calls by extensions (#6102, docs/extensions/extensions.md "Model calls"). The manager checks the models scope and hands
@@ -59,8 +59,9 @@ func (c *Component) ExtensionPurposeDef(ctx context.Context, id string) (ModelPu
 	}
 	for _, x := range c.ModelExtensions(ctx) {
 		if x.StorageKey() == ext {
-			l := c.RequestCtxLang(ctx)
-			return ModelPurpose{ID: id, CategoryID: "kb", Name: x.Name, Group: Mc(l, "group_extensions"), Kind: "api", Parent: "kb"}, true
+			p := extensionModelPurpose(id)
+			p.Name, p.Group = x.Name, Mc(c.RequestCtxLang(ctx), "group_extensions")
+			return p, true
 		}
 	}
 	return ModelPurpose{}, false
@@ -125,13 +126,29 @@ func (s *Component) purposeComplete(ctx context.Context, call assistantwire.Purp
 // CheckedCall is a model.complete whose params passed checkModelCall: what is sent, the schema the reply must match
 // and how long the whole call may take.
 type CheckedCall struct {
-	P            assistantwire.ModelCompleteParams `json:"-"`
-	system       string
-	Turns        []ai.Message `json:"-"`
-	messageParts [][]ai.ContentPart
-	hasImages    bool
-	schema       map[string]any
-	Timeout      time.Duration `json:"-"`
+	P                 assistantwire.ModelCompleteParams `json:"-"`
+	candidates        []assistantwire.ModelCandidate
+	system            string
+	Turns             []ai.Message `json:"-"`
+	messageParts      [][]ai.ContentPart
+	hasImages         bool
+	schema            map[string]any
+	Timeout           time.Duration `json:"-"`
+	continueOnRefusal bool
+	disableThinking   bool
+}
+
+// WithoutThinking asks the model to skip reasoning for this call only.
+func (c CheckedCall) WithoutThinking() CheckedCall {
+	c.disableThinking = true
+	return c
+}
+
+// WithContinueOnRefusal returns a copy of c that allows candidate failover after a content-policy refusal.
+// By default candidate chains stop immediately on content-policy refusal instead of replaying declined input.
+func (c CheckedCall) WithContinueOnRefusal() CheckedCall {
+	c.continueOnRefusal = true
+	return c
 }
 
 // CheckModelCall holds model.complete's params to their rules, before anything is resolved or sent.
@@ -253,26 +270,28 @@ func CheckModelCall(p assistantwire.ModelCompleteParams) (CheckedCall, error) {
 	default:
 		timeout = time.Duration(p.TimeoutSeconds) * time.Second
 	}
+	// The schema contracts temperature to [0, 2]. Reject the values that cannot
+	// be represented as a bounded sampling parameter (including NaN/Inf, which
+	// JSON cannot carry but in-process callers may pass); the ai layer still owns
+	// per-protocol ranges and thinking compatibility for values inside [0, 2].
+	if p.Temperature != nil {
+		temperature := *p.Temperature
+		if math.IsNaN(temperature) || math.IsInf(temperature, 0) || temperature < 0 || temperature > 2 {
+			return CheckedCall{}, invalidModelParams("temperature must be a finite number from 0 to 2")
+		}
+	}
 	if len(p.Label) > modelCallLabelMost {
 		return CheckedCall{}, invalidModelParams("label is at most %d bytes", modelCallLabelMost)
 	}
-	if len(p.Models) > assistantwire.ModelCandidatesMost {
-		return CheckedCall{}, invalidModelParams("models has at most %d entries", assistantwire.ModelCandidatesMost)
+	candidates, err := checkModelCandidates(p)
+	if err != nil {
+		return CheckedCall{}, err
 	}
-	for i, m := range p.Models {
-		if !proto.ValidModelID(m) {
-			return CheckedCall{}, invalidModelParams("models[%d] is not a model id", i)
-		}
-		if slices.Contains(p.Models[:i], m) {
-			return CheckedCall{}, invalidModelParams("models[%d] repeats %s", i, m)
-		}
-	}
-	c := CheckedCall{P: p, system: p.System, Turns: turns, messageParts: messageParts, hasImages: hasImages, Timeout: timeout}
+	c := CheckedCall{P: p, candidates: candidates, system: p.System, Turns: turns, messageParts: messageParts, hasImages: hasImages, Timeout: timeout}
 	if len(p.JSONSchema) > 0 && string(p.JSONSchema) != "null" {
 		if len(p.JSONSchema) > modelCallSchemaMost {
 			return CheckedCall{}, invalidModelParams("json_schema is at most %d bytes", modelCallSchemaMost)
 		}
-		var err error
 		if c.schema, err = compileSchema(p.JSONSchema); err != nil {
 			return CheckedCall{}, invalidModelParams("%v", err)
 		}
@@ -285,39 +304,32 @@ func CheckModelCall(p assistantwire.ModelCompleteParams) (CheckedCall, error) {
 
 // RunModelCall makes c on purpose's model: with a schema, a reply that does not match it is asked for once more
 // with what did not match. who names the caller in the log line, what in the error when nothing can be called.
-// With candidate models (c.p.Models, or the user's own list for an extension's purpose) it tries them in order
+// With a request list or the user's own candidates it tries them in order
 // instead (model_candidates.go).
 func (s *Component) RunModelCall(ctx context.Context, purpose, who, what string, c CheckedCall) (assistantwire.ModelCompleteResult, error) {
-	if chain := s.modelCandidates(ctx, purpose, c.P.Models); chain != nil {
+	ctx = spendcap.WithCaller(ctx, assistantwire.SpendingCapCallerExtension, "extension:"+cmp.Or(who, purpose))
+	if chain := s.modelCandidates(ctx, purpose, c.candidates); chain != nil {
 		return s.runCandidates(ctx, purpose, who, c, chain)
 	}
-	var (
-		client *ai.Client
-		config ai.Config
-		err    error
-	)
+	resolve := s.ResolvePurposeClient
 	if c.hasImages {
-		client, config, err = s.resolvePurposeClientForImages(ctx, purpose, "")
-		if err != nil {
-			var re *rpc.Error
-			if errors.As(err, &re) && re.Code == assistantwire.CodeImageInputUnsupported {
-				s.host.Logf("assistant: %s model call%s on %s: image input unsupported", who, labelPart(c.P.Label), cmp.Or(config.Model, config.RunLauncher))
-				return assistantwire.ModelCompleteResult{}, re
-			}
-			return assistantwire.ModelCompleteResult{}, &rpc.Error{Code: assistantwire.CodeModelUnavailable, Message: i18n.Localize(err, s.host.Lang(ctx))}
+		resolve = s.resolvePurposeClientForImages
+	}
+	client, config, err := resolve(ctx, purpose, "")
+	if err != nil {
+		var re *rpc.Error
+		if c.hasImages && errors.As(err, &re) && re.Code == assistantwire.CodeImageInputUnsupported {
+			s.host.Logf("assistant: %s model call%s on %s: image input unsupported", who, labelPart(c.P.Label), cmp.Or(config.Model, config.RunLauncher))
+			return assistantwire.ModelCompleteResult{}, re
 		}
-	} else {
-		client, config, err = s.ResolvePurposeClient(ctx, purpose, "")
-		if err != nil {
-			return assistantwire.ModelCompleteResult{}, &rpc.Error{Code: assistantwire.CodeModelUnavailable, Message: i18n.Localize(err, s.host.Lang(ctx))}
-		}
+		return assistantwire.ModelCompleteResult{}, &rpc.Error{Code: assistantwire.CodeModelUnavailable, Message: i18n.Localize(err, s.host.Lang(ctx))}
 	}
 	if !config.Configured() {
 		return assistantwire.ModelCompleteResult{}, &rpc.Error{Code: assistantwire.CodeModelUnavailable, Message: "model.complete: nothing to call for " + what + "; pick a model for it in Settings › Model configuration"}
 	}
 	var usage assistantwire.ModelUsage
 	started := time.Now()
-	out, outcome, err := s.attemptModel(ctx, client, c, c.Timeout, &usage)
+	out, outcome, err := s.attemptModel(ctx, client, c, ai.Request{}, c.Timeout, &usage)
 	s.host.Logf("assistant: %s model call%s on %s: %s in %s, %d request(s), %d input + %d output tokens (cache read %d, written %d)",
 		who, labelPart(c.P.Label), config.Model, outcome, time.Since(started).Round(time.Millisecond), usage.Requests,
 		usage.InputTokens, usage.OutputTokens, usage.CacheReadInputTokens, usage.CacheCreationInputTokens)
@@ -326,12 +338,17 @@ func (s *Component) RunModelCall(ctx context.Context, purpose, who, what string,
 
 // attemptModel makes c once on client within timeout, adding what it spends to usage: the answer, or the coded
 // error (*rpc.Error) model.complete returns; outcome is what the log line says (done, failed, refused, invalid output).
-func (s *Component) attemptModel(ctx context.Context, client *ai.Client, c CheckedCall, timeout time.Duration, usage *assistantwire.ModelUsage) (assistantwire.ModelCompleteResult, string, error) {
+func (s *Component) attemptModel(ctx context.Context, client *ai.Client, c CheckedCall, req ai.Request, timeout time.Duration, usage *assistantwire.ModelUsage) (assistantwire.ModelCompleteResult, string, error) {
 	p := c.P
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	turns := c.Turns
-	maxTokens := p.MaxTokens
+	req.DisableThinking = req.DisableThinking || c.disableThinking
+	req.CacheSystem = p.CacheSystem
+	req.System, req.Messages, req.MessageParts, req.MaxTokens = c.system, c.Turns, c.messageParts, p.MaxTokens
+	// Forward the optional sampling temperature as-is. The ai layer owns the
+	// per-protocol range and thinking-compatibility filtering, so an out-of-range
+	// or incompatible value is omitted there rather than rejected or forced.
+	req.Temperature = p.Temperature
 	add := func(u ai.Usage) {
 		usage.InputTokens += u.InputTokens
 		usage.OutputTokens += u.OutputTokens
@@ -343,18 +360,24 @@ func (s *Component) attemptModel(ctx context.Context, client *ai.Client, c Check
 	var value any
 	var err error
 	for attempt := 0; ; attempt++ {
-		reply, err = client.Chat(cctx, ai.Request{System: c.system, Messages: turns, MessageParts: c.messageParts, MaxTokens: maxTokens})
+		actualCfg := client.Config()
+		req.OnConfig = func(cfg ai.Config) { actualCfg = cfg }
+		reply, err = client.Chat(cctx, req)
 		if err != nil {
 			var refusal *ai.RefusalError
-			if errors.As(err, &refusal) { // the declined call still spent tokens: its usage goes back with the code
+			if errors.As(err, &refusal) || errors.Is(err, ai.ErrRefused) { // the declined call still spent tokens: its usage goes back with the code
+				stopReason := "refusal"
+				if refusal != nil && refusal.StopReason != "" {
+					stopReason = refusal.StopReason
+				}
 				add(reply.Usage)
-				data, _ := json.Marshal(assistantwire.ModelRefusal{StopReason: refusal.StopReason, Usage: *usage})
-				return assistantwire.ModelCompleteResult{}, "refused (" + refusal.StopReason + ")",
+				data, _ := json.Marshal(assistantwire.ModelRefusal{StopReason: stopReason, Usage: *usage})
+				return assistantwire.ModelCompleteResult{}, "refused (" + stopReason + ")",
 					&rpc.Error{Code: assistantwire.CodeModelRefused, Message: "model.complete: " + err.Error(), Data: data}
 			}
 			if ai.IsImageInputUnsupported(err) {
 				return assistantwire.ModelCompleteResult{}, "image input unsupported",
-					imageInputUnsupportedError(cmp.Or(client.Config().Model, ""), "upstream_rejected_image_input")
+					imageInputUnsupportedError(actualCfg.Model, "upstream_rejected_image_input")
 			}
 			return assistantwire.ModelCompleteResult{}, "failed", ModelCallError(cctx, s.RequestCtxLang(cctx), err)
 		}
@@ -374,15 +397,19 @@ func (s *Component) attemptModel(ctx context.Context, client *ai.Client, c Check
 		if reply.Truncated {
 			problem += " (the reply was cut off at max_tokens)"
 		}
-		if attempt > 0 {
+		emptyTruncation := reply.TruncatedWithoutText()
+		if emptyTruncation && attempt == 0 && req.TryLowEffort(actualCfg) {
+			continue
+		}
+		if attempt > 0 || emptyTruncation {
 			data, _ := json.Marshal(assistantwire.ModelInvalidOutput{Problem: problem, Text: reply.Text, Usage: *usage})
 			return assistantwire.ModelCompleteResult{}, "invalid output",
 				&rpc.Error{Code: assistantwire.CodeInvalidOutput, Message: "model.complete: the reply does not match json_schema: " + problem, Data: data}
 		}
 		if reply.Truncated {
-			maxTokens = truncatedRetryMaxTokens(maxTokens)
+			req.MaxTokens = truncatedRetryMaxTokens(req.MaxTokens)
 		}
-		turns = append(turns, ai.Message{Role: ai.RoleAssistant, Content: cmpOr(reply.Text, "(empty)")},
+		req.Messages = append(req.Messages, ai.Message{Role: ai.RoleAssistant, Content: cmpOr(reply.Text, "(empty)")},
 			ai.Message{Role: ai.RoleUser, Content: prompts.RenderJSONSchemaRetry(problem)})
 	}
 	out := assistantwire.ModelCompleteResult{Text: reply.Text, Model: reply.Model, StopReason: "end_turn", Usage: *usage}
@@ -434,6 +461,8 @@ func directCallFailureExplanation(l i18n.Lang, err error) string {
 func ModelCallError(ctx context.Context, l i18n.Lang, err error) error {
 	var paused *ai.PausedError
 	switch {
+	case spendcap.IsExceeded(err):
+		return &rpc.Error{Code: assistantwire.CodeSpendingCapExceeded, Message: "model.complete: " + err.Error()}
 	case errors.As(err, &paused):
 		data, _ := json.Marshal(assistantwire.ModelPause{Reason: paused.Reason, Until: paused.Until.UTC().Format(time.RFC3339)})
 		return &rpc.Error{Code: assistantwire.CodeModelPaused, Message: "model.complete: " + paused.Text(), Data: data}

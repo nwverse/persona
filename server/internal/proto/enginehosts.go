@@ -68,6 +68,15 @@ func NormalizeEngineChoice(hosts []string, def string) (EngineChoice, error) {
 	return out, nil
 }
 
+// Engine is the single engine a node reports: the default of its negotiated host set when it named one, else the
+// engine it runs now. Older nodes and nodes without a set report only Engine.
+func (n NodeInfo) EngineDefault() string {
+	if n.EngineHosts != nil && n.EngineHosts.Default != "" {
+		return n.EngineHosts.Default
+	}
+	return n.Engine
+}
+
 // LegacyEngine is the single engine closest to a set, for nodes and hubs that know only one: the set's own engine
 // when it is one (a host alone, herdr with herdr-core), else its default; herdr for the empty set (an old node
 // cannot run without a host and ran herdr before any choice).
@@ -113,17 +122,24 @@ func LegacyExpresses(c EngineChoice) bool { return SameEngineChoice(EngineHostsO
 // SuggestEngineHosts is the set offered to a newly paired machine: every host the node found available, herdr when
 // it found none (as before sets, and herdr can be installed from the phone).
 func SuggestEngineHosts(found []Engine) EngineChoice {
+	hosts := AvailableEngineHosts(found)
+	if len(hosts) == 0 {
+		hosts = []string{EngineHerdr}
+	}
+	c, _ := NormalizeEngineChoice(hosts, "") // only known hosts: cannot fail
+	return c
+}
+
+// AvailableEngineHosts are the hosts the node found available, in the order found (nil: none). An engine_missing
+// refusal names the ones other than the engine it refuses (node/control.go workspaceFor, #31300).
+func AvailableEngineHosts(found []Engine) []string {
 	var hosts []string
 	for _, e := range found {
 		if e.Available && IsEngineHost(e.ID) {
 			hosts = append(hosts, e.ID)
 		}
 	}
-	if len(hosts) == 0 {
-		hosts = []string{EngineHerdr}
-	}
-	c, _ := NormalizeEngineChoice(hosts, "") // only known hosts: cannot fail
-	return c
+	return hosts
 }
 
 // StartHost is the host a session.start's params name ("" : none), for the hub's check that the node takes it.

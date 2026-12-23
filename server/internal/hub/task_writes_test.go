@@ -4,6 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/db/dbtest"
+	"github.com/nwverse/persona/server/internal/extwire"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -13,20 +18,13 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
-	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
-	"github.com/nwverse/persona/server/internal/db/dbtest"
-	"github.com/nwverse/persona/server/internal/extwire"
 )
 
 func taskHTTP(t *testing.T, mux http.Handler, method, path, token, manager, op, body string, status int) string {
 	t.Helper()
 	r := httptest.NewRequestWithContext(t.Context(), method, path, strings.NewReader(body))
 	r.RemoteAddr = "127.0.0.1:12345"
-	r.Header.Set("Authorization", "Bearer "+token)
-	r.Header.Set("Content-Type", "application/json")
+	r.Header = http.Header{"Authorization": {"Bearer " + token}, "X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}, "Content-Type": {"application/json"}}
 	if manager != "" {
 		r.Header.Set(ManagerHeader, manager)
 	}
@@ -40,7 +38,6 @@ func taskHTTP(t *testing.T, mux http.Handler, method, path, token, manager, op, 
 	}
 	return w.Body.String()
 }
-
 func TestCoreTaskWritesRouteByManager(t *testing.T) {
 	h := newTestHub(t)
 	h.bus.idents = newMemManagerStore()
@@ -149,11 +146,38 @@ func TestCoreTaskWritesRouteByManager(t *testing.T) {
 	const linkInbox = `{"items":[{"id":"example-update"}]}`
 	inboxPath := path + "/inbox-items"
 	taskHTTP(t, mux, http.MethodPost, inboxPath, h.cfg.Token, team, "", linkInbox, http.StatusConflict)
-	current := connect(team, teamToken, "inbox-writer", true, &teamCalls, assistantwire.CapabilityTaskInbox)
+	laterPath := path + "/decision-later"
+	for _, method := range []string{http.MethodPut, http.MethodDelete} {
+		taskHTTP(t, mux, method, laterPath, h.cfg.Token, team, "", "{}", http.StatusConflict)
+	}
+	current := connect(team, teamToken, "inbox-writer", true, &teamCalls, assistantwire.CapabilityTaskInbox, assistantwire.CapabilityTaskDecisionLater)
+	list, err := h.managerList(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var capable []string
+	for _, m := range list {
+		if m.TasksDecisionLaterV1 {
+			capable = append(capable, m.ID)
+		}
+	}
+	if !slices.Equal(capable, []string{team}) {
+		t.Fatalf("Managers advertising decision deferral: %v, want %s", capable, team)
+	}
+	for _, method := range []string{http.MethodPut, http.MethodDelete} {
+		got := taskHTTP(t, mux, method, laterPath, h.cfg.Token, team, "", "{}", http.StatusOK)
+		if !strings.Contains(got, `"manager":"`+team+`"`) || !strings.Contains(got, `"method":"`+method+`"`) {
+			t.Fatalf("%s Later did not reach the selected Manager: %s", method, got)
+		}
+	}
 	if got := taskHTTP(t, mux, http.MethodPost, inboxPath, h.cfg.Token, team, "", linkInbox, http.StatusOK); !strings.Contains(got, `"manager":"`+team+`"`) {
 		t.Fatalf("Inbox link did not reach the selected Manager: %s", got)
 	}
 	taskHTTP(t, mux, http.MethodPost, inboxPath, extensionToken, team, "", linkInbox, http.StatusForbidden)
+	h.noteTodoOwner("restored-team", team)
+	if got := taskHTTP(t, mux, http.MethodPut, "/api/v1/tasks/restored-team/restored", h.cfg.Token, "", "", "{}", http.StatusOK); !strings.Contains(got, `"manager":"`+team+`"`) {
+		t.Fatalf("restore did not reach owner %s: %s", team, got)
+	}
 	if err := current.call(assistantwire.MethodSnapshot, assistantwire.Snapshot{Epoch: "inbox-writer", Seq: 2}, nil); err != nil {
 		t.Fatal(err)
 	}
@@ -164,7 +188,6 @@ func TestCoreTaskWritesRouteByManager(t *testing.T) {
 		t.Fatalf("opt-out changed the accepted receipt: %s", got)
 	}
 }
-
 func TestCoreTaskWriteReceiptsAndLegacyClientsOverPostgres(t *testing.T) {
 	base := os.Getenv(dbtest.Env)
 	if base == "" {
@@ -252,7 +275,6 @@ func TestCoreTaskWriteReceiptsAndLegacyClientsOverPostgres(t *testing.T) {
 		t.Fatalf("legacy edit changed the create receipt: %s", again)
 	}
 	assertReceipt(coreOp, first)
-
 	// HarmonyOS's text-only create with an op ID still returns the legacy todo
 	// envelope. iOS image creates keep their original durable replay.
 	const textOp = "d0000000-0000-4000-8000-000000000022"
@@ -276,6 +298,24 @@ func TestCoreTaskWriteReceiptsAndLegacyClientsOverPostgres(t *testing.T) {
 		t.Fatalf("legacy image replay changed the receipt: %s", again)
 	}
 	assertReceipt(imageOp, image)
+	// Either client can restore a decision deferred by the other using the same receipt.
+	round := fmt.Sprintf(`{"round_at":%q}`, now.Format(time.RFC3339Nano))
+	laterPath := "/" + askTask + "/decision-later"
+	var previous assistantwire.DecisionLaterReceipt
+	for _, endpoints := range [][2]string{{"/tasks", "/todos"}, {"/todos", "/tasks"}} {
+		deferPath, restorePath := endpoints[0]+laterPath, endpoints[1]+laterPath
+		raw := do(http.MethodPut, deferPath, "", round, http.StatusOK)
+		var later assistantwire.TodoDecisionLater
+		if err := json.Unmarshal([]byte(raw), &later); err != nil || !later.RoundAt.Equal(now) || later.Receipt == "" || later.Receipt == previous {
+			t.Fatalf("Later receipt from %s: %s (%v)", deferPath, raw, err)
+		}
+		if replay := do(http.MethodPut, restorePath, "", round, http.StatusOK); replay != raw {
+			t.Fatalf("Later receipt differs across routes: %s vs %s", raw, replay)
+		}
+		restore, _ := json.Marshal(assistantwire.TodoDecisionLaterRequest{RoundAt: later.RoundAt, Receipt: later.Receipt})
+		do(http.MethodDelete, restorePath, "", string(restore), http.StatusNoContent)
+		previous = later.Receipt
+	}
 
 	const askOp = "d0000000-0000-4000-8000-000000000024"
 	const answer = `{"outcome":"decline"}`

@@ -1,9 +1,11 @@
 package persona.core.hub
 
 import persona.core.contracts.JsonCodec
+import persona.core.contracts.api.AssistantManagerChoice
 import persona.core.contracts.api.HubManager
 import persona.core.contracts.api.HubManagers
 import persona.core.contracts.api.ManagerCode
+import persona.core.contracts.api.ManagerRestartResult
 import persona.core.contracts.api.ManagerRoster
 import persona.core.contracts.api.ManagersUnsupported
 import kotlinx.serialization.KSerializer
@@ -24,7 +26,11 @@ class HttpHubManagers internal constructor(
 ) : HubManagers {
     constructor(connection: OkHttpHubConnection) : this({ path, method, body -> connection.request(path, method, body) })
 
-    override suspend fun roster(): ManagerRoster = try { read(call(Base, "GET"), ManagerRoster.serializer()) }
+    override suspend fun roster(): ManagerRoster = try {
+        read(call(Base, "GET"), ManagerRoster.serializer()).also {
+            AssistantManagerChoice.noteRoster(it)
+        }
+    }
     catch (failure: HubFailure) {
         // A hub from before the roster has no such route: its mux answers 404 (without the roster's own codes).
         if (failure.status == 404 && failure.code == null) throw ManagersUnsupported()
@@ -46,6 +52,9 @@ class HttpHubManagers internal constructor(
     override suspend fun setHide(id: String, hide: Boolean) { call(path(id), "PATCH", buildJsonObject { put("hide", hide) }) }
 
     override suspend fun delete(id: String) { call(path(id), "DELETE") }
+
+    override suspend fun restart(id: String): ManagerRestartResult =
+        read(call(path(id, "restart"), "POST", JsonObject(emptyMap())), ManagerRestartResult.serializer())
 
     /** `{manager}`: the manager as it is now. */
     private fun manager(body: String): HubManager = decode {

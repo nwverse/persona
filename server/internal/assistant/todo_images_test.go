@@ -32,8 +32,8 @@ func checkTodoImageViews(t *testing.T, got []todoImageView, want []map[string]an
 		if img.ID != want[i]["id"] || img.Mime != want[i]["mime"] || img.Width != width || img.Height != height {
 			t.Errorf("image %d = %+v", i, img)
 		}
-		if img.URL == "" || !strings.HasPrefix(img.URL, "/api/v1/todos/") || strings.HasPrefix(img.URL, "//") {
-			t.Errorf("image %d URL %q is not a manager-relative to-do media URL", i, img.URL)
+		if img.URL == "" || !strings.HasPrefix(img.URL, "/api/v1/tasks/") || strings.HasPrefix(img.URL, "//") {
+			t.Errorf("image %d URL %q is not a manager-relative task media URL", i, img.URL)
 		}
 		if img.Data != "" || img.Path != "" {
 			t.Errorf("image %d list metadata leaks bytes or a local path: %+v", i, img)
@@ -198,11 +198,7 @@ func TestTodoImageCreateReadOnlyCreatesNothing(t *testing.T) {
 // Repository-enabled creation uses the same image contract and the same atomic write as ordinary creation. A bad
 // association cannot leave a to-do whose pictures need later reconciliation; a good one survives a manager restart.
 func TestTodoRepositoryImagesCreateAtomically(t *testing.T) {
-	database, err := db.Open(t.Context(), newMigratedDatabase(t, db.ManagerSet), db.ManagerSet)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer database.Close()
+	database := managerDB(t)
 	s, _ := repositoryService(t, database)
 	w := placeDo(s, "", http.MethodPost, repoBase, `{"url":"https://github.com/example/web"}`)
 	var saved struct{ Repository RepositoryBinding }

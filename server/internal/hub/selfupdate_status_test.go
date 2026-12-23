@@ -1,8 +1,12 @@
+//go:build !hub_shard || hub_update
+
 package hub
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -10,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/hub/updateprogram"
 
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -57,8 +63,7 @@ func TestHubUpgradeStatusInHTTPAndBroadcast(t *testing.T) {
 	if !bytes.Equal(httpDetails, liveDetails) {
 		t.Fatalf("HTTP status %s differs from event %s", httpDetails, liveDetails)
 	}
-	api := http.NewServeMux()
-	h.upd.routes(api)
+	api := updateTestMux(h.upd)
 	w := httptest.NewRecorder()
 	api.ServeHTTP(w, httptest.NewRequest(http.MethodPut, "/api/v1/hub/update/settings", strings.NewReader(`{"source":"beta"}`)))
 	if w.Code != http.StatusOK {
@@ -81,14 +86,17 @@ func TestHubUpdateLiveAndSavedReplayAreRedacted(t *testing.T) {
 	key := "key-id-sentinel"
 	output := "output-sentinel: subprocess stdout"
 	private := updateView{
-		Version: "v1.0.0", Channel: "release", State: "failed", Source: "web-dev", CanUpdate: true,
+		ConfirmClientCompat: "proof-sentinel",
+		Version:             "v1.0.0", Channel: "release", State: "failed", Source: "web-dev", CanUpdate: true,
 		Progress: output, Error: output, Why: dsn, UpdateURL: dsn, UpdateProxy: dsn, UpdateFrom: key,
-		Busy:        []busyItem{{MachineID: key, Machine: dsn, SessionID: privatePath, Title: output}},
+		Busy:        []busyItem{{MachineID: key, Machine: dsn, SessionID: privatePath, Title: output, Code: privatePath}, {Code: busyConversationTurn}, {Code: busyOther}},
 		Latest:      &latestView{Build: 2, Version: "v2.0.0", Newer: true, Held: output, Notes: privatePath, Commit: key, BackupID: privatePath, Branch: key},
 		Backup:      &update.DevelopmentBackup{ID: privatePath},
 		Image:       &imageView{Name: dsn, Tag: key, Pinned: true},
 		Development: &developmentView{Configured: true, BackupDirectory: privatePath, BackupDefaultDirectory: privatePath, Why: dsn},
 		Upgrade: &proto.HubUpgradeStatus{Epoch: fixtureEpoch, Revision: 1, CandidateID: fixtureCandidate,
+			Risk: proto.HubUpgradeRiskHardBlock, NewlyIncompatibleCount: 1,
+			AffectedClients: []proto.HubUpgradeClient{{Name: "device-name-sentinel", Version: "private-version-sentinel", Online: true}},
 			Checks: []proto.HubUpgradeCheck{{
 				Category: proto.HubUpgradeCategoryDb, Severity: proto.HubUpgradeSeverityBlocking,
 				Code: proto.HubUpgradeCode(key), NextStep: proto.HubUpgradeNextStep(output),
@@ -102,7 +110,8 @@ func TestHubUpdateLiveAndSavedReplayAreRedacted(t *testing.T) {
 	private.DevelopmentProgress = &step
 	checkSafe := func(event []byte) updateView {
 		t.Helper()
-		for _, sentinel := range []string{"path-sentinel", "dsn-sentinel", "key-id-sentinel", "output-sentinel"} {
+		for _, sentinel := range []string{"path-sentinel", "dsn-sentinel", "key-id-sentinel", "output-sentinel", "affected_clients",
+			"device-name-sentinel", "private-version-sentinel", "credential_id", "credential-sentinel", "confirm_client_compat", "proof-sentinel"} {
 			if bytes.Contains(event, []byte(sentinel)) {
 				t.Fatalf("broadcast leaked %q: %s", sentinel, event)
 			}
@@ -111,6 +120,9 @@ func TestHubUpdateLiveAndSavedReplayAreRedacted(t *testing.T) {
 		if parsed.State != "failed" || !parsed.CanUpdate || parsed.Latest == nil || !parsed.Latest.Newer || parsed.Latest.Held == "" {
 			t.Fatalf("old update semantics changed: %+v", parsed)
 		}
+		if len(parsed.Busy) != 3 || parsed.Busy[0].Code != "" || parsed.Busy[1].Code != busyConversationTurn || parsed.Busy[2].Code != busyOther {
+			t.Fatalf("wrong public busy reasons: %+v", parsed.Busy)
+		}
 		if p := parsed.DevelopmentProgress; p == nil || p.Step != "go_build" || p.ItemLabel != "" {
 			t.Fatalf("safe progress was lost: %+v", p)
 		}
@@ -118,7 +130,7 @@ func TestHubUpdateLiveAndSavedReplayAreRedacted(t *testing.T) {
 	}
 	h.broadcast(newHubUpdateEvent(private))
 	live := checkSafe(nextTyped(t, app, "hub_update"))
-	if live.Upgrade == nil || live.Upgrade.CandidateID != fixtureCandidate ||
+	if live.Upgrade == nil || live.Upgrade.CandidateID != fixtureCandidate || live.Upgrade.Risk != proto.HubUpgradeRiskHardBlock || live.Upgrade.NewlyIncompatibleCount != 1 ||
 		live.Upgrade.Attempt.ID != "" || live.Upgrade.Attempt.NextStep != proto.HubUpgradeNextStepInspectLocalRecovery ||
 		len(live.Upgrade.Checks) != 1 || live.Upgrade.Checks[0].Code != proto.HubUpgradeCodeCheckRequired ||
 		len(live.Upgrade.Checks[0].Affected) != 1 || live.Upgrade.Checks[0].NextStep != proto.HubUpgradeNextStepReviewUpdate {
@@ -139,12 +151,18 @@ func TestHubUpdateLiveAndSavedReplayAreRedacted(t *testing.T) {
 		now := time.Now()
 		old := newEventLog()
 		old.add([]byte(`{"type":"todos"}`), false, now)
+		withDevices, err := json.Marshal(newHubUpdateEvent(private))
+		if err != nil {
+			t.Fatal(err)
+		}
+		withDevices = bytes.Replace(withDevices, []byte(`"upgrade":{`), []byte(`"upgrade":{"credential_id":"credential-sentinel","confirm_client_compat":"proof-sentinel",`), 1)
 		private.Upgrade = nil // The stored event predates the optional upgrade member.
 		raw, err := json.Marshal(map[string]any{"type": "hub_update", "update": private, "key_id": key, "stdout": output})
 		if err != nil {
 			t.Fatal(err)
 		}
 		old.add(raw, false, now)
+		old.add(withDevices, false, now)
 		docker, err := json.Marshal(newHubUpdateEvent(pinnedDockerUpdateFixture()))
 		if err != nil {
 			t.Fatal(err)
@@ -171,6 +189,9 @@ func TestHubUpdateLiveAndSavedReplayAreRedacted(t *testing.T) {
 		if seq := topLevel(t, replayed, "event_seq"); len(seq) != 1 || seq[0] != "2" {
 			t.Fatalf("redaction changed the replay cursor: %v", seq)
 		}
+		if got := checkSafe(nextTyped(t, c, "hub_update")); got.Upgrade == nil || got.Upgrade.Risk != live.Upgrade.Risk || got.Upgrade.NewlyIncompatibleCount != 1 {
+			t.Fatalf("replay lost public risk information: %+v", got.Upgrade)
+		}
 		assertPinnedDockerUpdate(t, testUpdateEvent(t, nextTyped(t, c, "hub_update")))
 	})
 }
@@ -186,28 +207,6 @@ func assertPinnedDockerUpdate(t *testing.T, v updateView) {
 	want := pinnedDockerUpdateFixture()
 	if v.Image == nil || *v.Image != *want.Image || v.CanUpdate || v.Latest == nil || !v.Latest.Newer {
 		t.Fatalf("Docker update lost its pinned image on the wire: %+v, image %+v", v, v.Image)
-	}
-}
-
-func TestDockerUpdateProjectionValidatesImageReference(t *testing.T) {
-	for _, name := range []string{"example/persona", "registry.example:5000/team/persona", "[2001:db8::1]:5000/team/persona"} {
-		view := pinnedDockerUpdateFixture()
-		view.Image.Name = name
-		if got := publicUpdateView(view, i18n.En).Image; got == nil || *got != *view.Image {
-			t.Errorf("custom image %q was lost or changed: %+v", name, got)
-		}
-	}
-	for _, image := range []imageView{
-		{Name: "/var/lib/path-sentinel", Tag: "1.0.0"},
-		{Name: "postgres://example.com/dsn-sentinel", Tag: "1.0.0"},
-		{Name: "key-id-sentinel@registry.example.com/team/persona", Tag: "1.0.0"},
-		{Name: "ghcr.io/nwverse/persona", Tag: "output-sentinel: child failed"},
-	} {
-		view := pinnedDockerUpdateFixture()
-		view.Image = &image
-		if got := publicUpdateView(view, i18n.En).Image; got != nil {
-			t.Errorf("accepted a non-image reference: %+v", got)
-		}
 	}
 }
 
@@ -302,5 +301,120 @@ func TestHubUpgradeWireFixture(t *testing.T) {
 	}
 	if !bytes.Equal(bytes.TrimSpace(want), data) {
 		t.Fatalf("Hub update fixture differs from the live event projection. Regenerate with PERSONA_UPDATE_GOLDEN=1.")
+	}
+}
+
+func TestHubUpdateHideNoticePersistsAndBroadcasts(t *testing.T) {
+	h := newTestHub(t)
+	h.store = &settingsStore{vals: map[string][]byte{}}
+	h.upd = newUpdater(h)
+	h.build = update.Make("v1.0.0", update.Release, "202611260200", "https://github.com/nwverse/persona/releases/latest/download")
+	h.version = h.build.Version
+	app := wsApp(t, h)
+
+	api := updateTestMux(h.upd)
+	call := func(method, body string) (int, map[string]any) {
+		w := httptest.NewRecorder()
+		path := "/api/v1/hub/update"
+		if method == http.MethodPut {
+			path = "/api/v1/hub/update/settings"
+		}
+		api.ServeHTTP(w, httptest.NewRequest(method, path, strings.NewReader(body)))
+		var raw map[string]any
+		_ = json.Unmarshal(w.Body.Bytes(), &raw)
+		return w.Code, raw
+	}
+
+	// Default is false and always present on the wire so clients know the Hub supports it.
+	code, raw := call(http.MethodGet, "")
+	if code != http.StatusOK {
+		t.Fatalf("GET status = %d", code)
+	}
+	val, present := raw["hide_update_notice"]
+	if !present || val != false {
+		t.Fatalf("default hide_update_notice = %#v (present=%v), want false", val, present)
+	}
+
+	// Turning it on persists, does not disturb auto/auto_notice, and broadcasts the change.
+	code, raw = call(http.MethodPut, `{"hide_update_notice":true}`)
+	if code != http.StatusOK || raw["hide_update_notice"] != true || raw["auto"] != true || raw["auto_notice"] != true {
+		t.Fatalf("enable hide_update_notice: code=%d raw=%v", code, raw)
+	}
+	ev := testUpdateEvent(t, nextTyped(t, app, "hub_update"))
+	if !ev.HideUpdateNotice {
+		t.Fatalf("broadcast hub_update did not include hide_update_notice=true: %+v", ev)
+	}
+
+	// Omitting or sending null preserves the saved choice.
+	code, raw = call(http.MethodPut, `{"auto":false,"hide_update_notice":null}`)
+	if code != http.StatusOK || raw["hide_update_notice"] != true || raw["auto"] != false {
+		t.Fatalf("omit/null hide_update_notice should preserve true: code=%d raw=%v", code, raw)
+	}
+
+	// A fresh updater loading from storage sees the persisted setting.
+	reloaded := newUpdater(h)
+	if err := reloaded.load(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !reloaded.view().HideUpdateNotice {
+		t.Fatalf("reloaded updater lost hide_update_notice=true")
+	}
+
+	// Turning it back off updates storage and broadcasts false.
+	code, raw = call(http.MethodPut, `{"hide_update_notice":false}`)
+	if code != http.StatusOK || raw["hide_update_notice"] != false {
+		t.Fatalf("disable hide_update_notice: code=%d raw=%v", code, raw)
+	}
+	ev = testUpdateEvent(t, nextTyped(t, app, "hub_update"))
+	if ev.HideUpdateNotice {
+		t.Fatalf("broadcast hub_update did not include hide_update_notice=false: %+v", ev)
+	}
+}
+
+func TestHubUpdateHideNoticeAvailableAcrossChannels(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		channel string
+		source  string
+	}{
+		{name: "docker", channel: update.Docker},
+		{name: "dev", channel: update.Dev},
+		{name: "web-dev", channel: update.Release, source: "web-dev"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newTestHub(t)
+			h.upd = newUpdater(h)
+			h.build = update.Make("v1.0.0", tc.channel, "202611260200", "https://example.com/dl")
+			h.version = h.build.Version
+			if tc.source != "" {
+				h.upd.settings.Source = tc.source
+			}
+			h.upd.settings.HideUpdateNotice = true
+			h.upd.loaded = true
+
+			v := h.upd.view()
+			if !v.HideUpdateNotice {
+				t.Fatalf("%s view dropped HideUpdateNotice", tc.name)
+			}
+			pub := updateprogram.PublicUpdateView(v, i18n.En)
+			if !pub.HideUpdateNotice {
+				t.Fatalf("%s publicUpdateView dropped HideUpdateNotice", tc.name)
+			}
+		})
+	}
+}
+
+func TestHubUpdateHideNoticeFailedWriteRollsBack(t *testing.T) {
+	u, st, _ := updaterWithStoredSettings(t)
+	u.h.build = update.Make("v1-202611021500", update.Release, "202611021500", "https://example.com/dl")
+	st.writeErr = errors.New("database unavailable")
+	mux := updateTestMux(u)
+	w := httptest.NewRecorder()
+	logRequests(u.h, mux).ServeHTTP(w, httptest.NewRequest(http.MethodPut, "/api/v1/hub/update/settings", strings.NewReader(`{"hide_update_notice":true}`)))
+	if w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("failed write: status = %d, body = %s", w.Code, w.Body.String())
+	}
+	if u.settings.HideUpdateNotice || u.view().HideUpdateNotice {
+		t.Fatalf("unsaved hide_update_notice leaked into memory/view")
 	}
 }

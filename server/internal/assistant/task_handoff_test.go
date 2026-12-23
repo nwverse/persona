@@ -48,12 +48,13 @@ func taskHandoffTestFixture(t *testing.T, agent string) (*Service, *fakeHub, *ta
 	t.Helper()
 	f := newFakeHub().withMachine()
 	f.sessions["box"] = nil
+	f.setItems(proto.Item{Role: "user", Kind: proto.KindText, Text: "Proceed"})
 	f.launcherList = []proto.Launcher{{Name: "test-runner", Agent: agent, Source: "zshrc"}}
-	h := &taskHandoffTestHub{fakeHub: f, info: map[string]proto.NodeInfo{
+	h := &taskHandoffTestHub{Hub: f, info: map[string]proto.NodeInfo{
 		"box": {OS: "linux", Executable: "/opt/task tools/persona-node"},
 	}}
 	s := newServiceOn(t, f, &profileTaskStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{}})
-	s.hub = h
+	s.hub = &hubOver{Hub: f, deviceCall: h.deviceCall}
 	setModel(t, s, "agent.new", ModelBinding{Provider: "launcher.test-runner"})
 	return s, f, h
 }
@@ -69,6 +70,9 @@ func taskHandoffTestStart(t *testing.T, s *Service, f *fakeHub, tool string) str
 
 func taskHandoffTestCall(t *testing.T, s *Service, f *fakeHub, tool string, args json.RawMessage) string {
 	t.Helper()
+	if tool == "task_plan" {
+		seedVerifiedOwnerTurn(t, s, f, "server", "conv1", "Inspect the regression")
+	}
 	if _, err := s.runTool(context.Background(), "server", "conv1", tool, args); err != nil {
 		t.Fatal(err)
 	}
@@ -333,10 +337,10 @@ func TestTaskHandoffUsesFinalDetourFamilyAndMachine(t *testing.T) {
 				"server": {{Name: "work", Agent: "codex"}},
 				"box":    {{Name: "work", Agent: "claude"}},
 			}
-			h := &taskHandoffTestHub{fakeHub: f, info: map[string]proto.NodeInfo{
+			h := &taskHandoffTestHub{Hub: f, info: map[string]proto.NodeInfo{
 				"l4": {Executable: "/wrong/personad"}, "server": {Executable: "/actual node/persona-node"},
 			}}
-			s.hub = h
+			s.hub = &hubOver{Hub: f, deviceCall: h.deviceCall}
 			s.models().HealthRound(context.Background(), true)
 			args := json.RawMessage(`{"machine":"l4","cwd":"/home/me/code/app","prompt":"Inspect the regression"}`)
 			if tool == "task_plan" {
@@ -360,8 +364,8 @@ func TestTaskHandoffDefaultFallbackUsesFittedAlias(t *testing.T) {
 			s, f := launcherFitHub(t)
 			f.devices[1].ClaudeVersion = ""
 			f.zshrc["l4"] = []proto.Launcher{{Name: "code-alias", Agent: "codex", Source: "zshrc"}}
-			h := &taskHandoffTestHub{fakeHub: f, info: map[string]proto.NodeInfo{"l4": {Executable: "/fitted/node"}}}
-			s.hub = h
+			h := &taskHandoffTestHub{Hub: f, info: map[string]proto.NodeInfo{"l4": {Executable: "/fitted/node"}}}
+			s.hub = &hubOver{Hub: f, deviceCall: h.deviceCall}
 			args := json.RawMessage(`{"machine":"l4","cwd":"/home/me/code","prompt":"Inspect the regression"}`)
 			if tool == "task_plan" {
 				args = json.RawMessage(`{"tasks":[{"title":"Inspect","machine":"l4","cwd":"/home/me/code","prompt":"Inspect the regression","role":"worker","user_requested":true}]}`)
@@ -384,8 +388,8 @@ func TestTaskHandoffDetourIncludesLegacyWorkMachine(t *testing.T) {
 		"server": {{Name: "work", Agent: "codex"}},
 		"box":    {{Name: "work", Agent: "claude"}},
 	}
-	h := &taskHandoffTestHub{fakeHub: f, info: map[string]proto.NodeInfo{"server": {Executable: "/work/persona-node"}}}
-	s.hub = h
+	h := &taskHandoffTestHub{Hub: f, info: map[string]proto.NodeInfo{"server": {Executable: "/work/persona-node"}}}
+	s.hub = &hubOver{Hub: f, deviceCall: h.deviceCall}
 	s.models().HealthRound(context.Background(), true)
 	delegationMachineTrust(t, s, "server", "work")
 	prompt := taskHandoffTestCall(t, s, f, "agent_start", json.RawMessage(`{"machine":"l4","cwd":"/home/me/code/app","prompt":"Inspect the regression"}`))
@@ -414,8 +418,8 @@ func TestTaskHandoffPaseoKeepsBridgedMCP(t *testing.T) {
 	for _, tool := range []string{"task_plan", "agent_start"} {
 		t.Run(tool, func(t *testing.T) {
 			s, f := paseoFitHub(t)
-			h := &taskHandoffTestHub{fakeHub: f, info: map[string]proto.NodeInfo{"pbox": {Executable: "/paseo/node"}}}
-			s.hub = h
+			h := &taskHandoffTestHub{Hub: f, info: map[string]proto.NodeInfo{"pbox": {Executable: "/paseo/node"}}}
+			s.hub = &hubOver{Hub: f, deviceCall: h.deviceCall}
 			args := json.RawMessage(`{"machine":"pbox","cwd":"/home/me/code","prompt":"Inspect the regression"}`)
 			if tool == "task_plan" {
 				args = json.RawMessage(`{"tasks":[{"title":"Inspect","machine":"pbox","cwd":"/home/me/code","prompt":"Inspect the regression","role":"worker","user_requested":true}]}`)
@@ -501,6 +505,16 @@ func TestTaskHandoffManagedAgyKeepsRuntimeBoundary(t *testing.T) {
 	prompt := startsOf(f)[0]["prompt"].(string)
 	if taskHandoffTestExecutable(t, prompt) != "" || strings.Contains(prompt, "task_spawn") || len(h.infoCalls) != 0 {
 		t.Fatalf("managed agy's runtime was treated as a terminal: %s, %v", prompt, h.infoCalls)
+	}
+	// ACP-backed agy runtime mounts Persona MCP via mcp-proxy.mjs --agent; terminal agy keeps scoped CLI.
+	if e := s.taskEntry(ctx, "box", models.StartAgent{Agent: "agy", Source: proto.HostAgy}); !e.MCP || e.Terminal() {
+		t.Fatalf("ACP agy entry = %+v, want MCP", e)
+	}
+	if e := s.taskEntryWithHost(ctx, "box", models.StartAgent{Agent: "agy", Source: "persona"}, proto.HostAgy); !e.MCP || e.Terminal() {
+		t.Fatalf("companion-routed managed agy entry = %+v, want MCP", e)
+	}
+	if e := s.taskEntryWithHost(ctx, "box", models.StartAgent{Agent: "agy", Source: proto.HostAgy}, proto.EngineHerdr); e.MCP || !e.Terminal() {
+		t.Fatalf("forced terminal agy entry = %+v, want terminal CLI", e)
 	}
 }
 

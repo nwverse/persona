@@ -104,7 +104,7 @@ func TestExternalRuntimeSessionControlFailsClosedOnTodoReadError(t *testing.T) {
 			}
 		})
 	}
-	if len(sentToAgent(f)) != 0 || len(f.interrupted()) != 0 || taskCount(s) != 0 {
+	if len(sentToAgent(f)) != 0 || len(f.interrupted()) != 0 || todoCount(s) != 0 {
 		t.Fatal("control went through without access to task assignments")
 	}
 }
@@ -158,6 +158,9 @@ func TestExternalRuntimeSessionControlRechecksAssignmentAfterApproval(t *testing
 }
 
 func TestExternalRuntimeSessionInterruptRechecksAssignmentBeforeRedirect(t *testing.T) {
+	every := interruptSettleEvery
+	interruptSettleEvery = 10 * time.Millisecond // how often it looks again: the turn ends only after the task fails
+	t.Cleanup(func() { interruptSettleEvery = every })
 	s, f := newQuietService(t)
 	c := externalRuntimeAgent()
 	f.setSessions("box", c)

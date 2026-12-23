@@ -42,7 +42,7 @@ var Redistributable = map[string]string{
         self.assertIn("copied-skill", problems[0])
 
     def test_antigravity_runtime_agent_is_not_a_bundled_skill(self):
-        source = (Path(__file__).resolve().parents[2] / "server" / "internal" / "node" / "modelrun.go").read_text()
+        source = (Path(__file__).resolve().parents[2] / "server" / "internal" / "node" / "agentexec" / "modelpool" / "agy_coldrun.go").read_text()
         body = source.split('return "---\\n" +', 1)[1].split("body + \"\\n\"", 1)[0]
         # The runtime definition is generated from string literals in Go, not a file the build embeds as a skill.
         agent = "\n".join(line.strip().split('" +', 1)[0].strip().rstrip('"').lstrip('"')
@@ -61,6 +61,18 @@ var Redistributable = map[string]string{
         self.assertEqual(len(cbs.check(note + skill("copied-skill"), {"persona-office"})), 1)
 
         self.assertEqual(len(cbs.check(b"\x00nothing here\x00", {"persona-office"})), 1)
+
+    def test_preceding_dashes_do_not_mask_adjacent_skill(self):
+        codex_memory = (
+            Path(__file__).resolve().parents[2]
+            / "server" / "internal" / "prompts" / "assistant" / "codex_memory.md"
+        ).read_bytes()
+        copied = b"---\nname: copied-skill\ndescription: hidden\n---\n# body\n"
+        for prefix in (b"---\nfooter\n", codex_memory, b"---\nname: persona-model-run\nmainAgent: true\ndescription: x\njunk"):
+            with self.subTest(prefix=prefix[:24]):
+                problems = cbs.check(skill("persona-office") + prefix + copied, {"persona-office"})
+                self.assertEqual(len(problems), 1)
+                self.assertIn("copied-skill", problems[0])
 
 
 if __name__ == "__main__":

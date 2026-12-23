@@ -178,3 +178,117 @@ describe("HtmlPreview sibling files", () => {
     expect(frame()?.getAttribute("srcdoc")).toContain("background: rgb(1, 2, 3)");
   });
 });
+
+describe("HtmlPreview script notice and custom sandbox", () => {
+  it("shows a one-click enable banner only when executable scripts are blocked", async () => {
+    render({ html: '<html><body><script type="application/json">{"a":1}</script><div>static</div></body></html>' });
+    await flush();
+    expect(host.querySelector('[data-testid="html-scripts-blocked-banner"]')).toBeNull();
+
+    render({ html: "<html><body><div id='root'></div><script>window.boot = true;</script></body></html>" });
+    await flush();
+    const banner = host.querySelector('[data-testid="html-scripts-blocked-banner"]');
+    expect(banner).not.toBeNull();
+    const before = frame()!;
+    expect(before.getAttribute("sandbox")).not.toContain("allow-scripts");
+    expect(before.getAttribute("srcdoc")).toContain("script-src 'none'");
+
+    const enableBtn = banner!.querySelector("button")!;
+    expect(enableBtn.textContent?.trim()).toBe(t("session-files-htmlpreview.enable_scripts"));
+    await act(async () => enableBtn.click());
+    await flush();
+
+    expect(host.querySelector('[data-testid="html-scripts-blocked-banner"]')).toBeNull();
+    const after = frame()!;
+    expect(after).not.toBe(before);
+    expect(after.getAttribute("sandbox")).toContain("allow-scripts");
+    expect(after.getAttribute("sandbox")).not.toContain("allow-same-origin");
+    expect(after.getAttribute("srcdoc")).toContain("script-src 'unsafe-inline' 'unsafe-eval'");
+  });
+
+  it("supports custom sandbox callback, referrerPolicy, and onReload handler", async () => {
+    const onReload = vi.fn();
+    act(() =>
+      root.render(
+        <HtmlPreview
+          html="<html><body>hi</body></html>"
+          title="tab"
+          mid="m1"
+          path="/w/tab.html"
+          sandbox={(p) => `${p.scripts ? "allow-scripts " : ""}allow-top-navigation-by-user-activation`}
+          referrerPolicy="no-referrer"
+          onReload={onReload}
+        />,
+      ),
+    );
+    await flush();
+    expect(frame()?.getAttribute("sandbox")).toBe("allow-top-navigation-by-user-activation");
+    expect(frame()?.getAttribute("referrerpolicy")).toBe("no-referrer");
+    const reload = host.querySelector(`button[aria-label="${t("session-files-htmlpreview.reload")}"]`) as HTMLButtonElement;
+    await act(async () => reload.click());
+    expect(onReload).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("HtmlPreview with scripts and network on", () => {
+  it("reads again inside the page's and the conversation's folders, sending them as within", async () => {
+    const page = '<html><head><link rel="stylesheet" href="../css/x.css"><link rel="stylesheet" href="../../notes/a.css"></head><body>hi</body></html>';
+    const answer = (url: string) => new Response(url.includes("x.css") ? "h1 { color: blue }" : "p { color: red }",
+                                                 { headers: { "Content-Type": "text/css" } });
+    let held: (() => void) | null = null;
+    const fetched = vi.fn((input: RequestInfo | URL) => {
+      const url = String(input);
+      if (!url.includes("within=")) return Promise.resolve(answer(url));
+      return new Promise<Response>((resolve) => { held = () => resolve(answer(url)); });
+    });
+    vi.stubGlobal("fetch", fetched);
+    act(() => root.render(<HtmlPreview html={page} title="page" mid="m1" path="/home/user/project/site/index.html"
+                                       cwd="/home/user/project" home="/home/user" />));
+    const settle = async (done: () => boolean) => {
+      for (let i = 0; i < 50 && !done(); i++) await flush();
+    };
+    await settle(() => frame() !== null);
+    expect(fetched).toHaveBeenCalledTimes(2); // both switches off: read as before
+    expect(fetched.mock.calls.every(([u]) => !String(u).includes("within="))).toBe(true);
+    const chip = (label: string) => [...host.querySelectorAll("button")].find((b) => b.textContent === t(label))!;
+    await act(async () => chip("session-files-htmlpreview.scripts").click());
+    await flush();
+    expect(fetched).toHaveBeenCalledTimes(2); // scripts alone: nothing read again
+    const added: string[] = [];
+    const watch = new MutationObserver((records) => {
+      for (const r of records) for (const n of r.addedNodes) if (n instanceof HTMLIFrameElement) added.push(n.getAttribute("srcdoc") ?? "");
+    });
+    watch.observe(host, { childList: true, subtree: true });
+    await act(async () => chip("session-files-htmlpreview.network").click());
+    await settle(() => held !== null);
+    watch.disconnect();
+    expect(added, "the page read in with the switches off was shown with both on").toEqual([]);
+    expect(frame()).toBeNull();
+    const again = fetched.mock.calls.slice(2).map(([u]) => String(u));
+    expect(again).toHaveLength(1); // the style sheet outside both folders is never asked for
+    expect(again[0]).toContain(encodeURIComponent("/home/user/project/css/x.css"));
+    expect(again[0]).toContain(`&within=${encodeURIComponent("/home/user/project/site")}&within=${encodeURIComponent("/home/user/project")}`);
+    await act(async () => held!());
+    await settle(() => frame() !== null);
+    expect(frame()?.getAttribute("srcdoc")).toContain("color: blue");
+    expect(frame()?.getAttribute("srcdoc")).toContain('href="../../notes/a.css"');
+    expect(host.textContent).toContain(t("session-files-htmlpreview.missing", { count: 1 }));
+  });
+
+  it("reads a file again without within, on purpose, when the computer cannot confine the read", async () => {
+    const page = '<html><head><link rel="stylesheet" href="../css/x.css"></head><body>hi</body></html>';
+    const fetched = vi.fn(async (input: RequestInfo | URL) => String(input).includes("within=")
+      ? new Response(JSON.stringify({ error: "needs a redeploy", code: "node_outdated" }), { status: 409, headers: { "Content-Type": "application/json" } })
+      : new Response("h1 { color: green }", { headers: { "Content-Type": "text/css" } }));
+    vi.stubGlobal("fetch", fetched);
+    act(() => root.render(<HtmlPreview html={page} title="page" mid="m1" path="/home/user/project/site/index.html"
+                                       cwd="/home/user/project" home="/home/user" />));
+    const chip = (label: string) => [...host.querySelectorAll("button")].find((b) => b.textContent === t(label))!;
+    await act(async () => chip("session-files-htmlpreview.scripts").click());
+    await act(async () => chip("session-files-htmlpreview.network").click());
+    for (let i = 0; i < 50 && !frame()?.getAttribute("srcdoc")?.includes("green"); i++) await flush();
+    const urls = fetched.mock.calls.map(([u]) => String(u)).filter((u) => u.includes("x.css"));
+    expect(urls.slice(-2).map((u) => u.includes("within="))).toEqual([true, false]);
+    expect(frame()?.getAttribute("srcdoc")).toContain("color: green");
+  });
+});

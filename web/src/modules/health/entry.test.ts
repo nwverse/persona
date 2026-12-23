@@ -1,11 +1,13 @@
-// The Health home (#13273) keeps /health/new as an alias and past chats at /health/<id>.
+// Health resumes a chat at /health, with independent starts at /health/new and deep links at /health/<id>.
 import { describe, expect, it } from "vitest";
 import { registerModule } from "../../core/module-host";
 import { health } from "./module";
 import { healthRoute } from "./Health";
 import { href, parse } from "../../lib/router";
+import { optInModules } from "../../test/opt-in-modules";
 
 registerModule(health);
+optInModules("health");
 
 describe("entering Health", () => {
   it("preserves the home alias and conversation addresses", () => {

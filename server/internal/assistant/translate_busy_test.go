@@ -3,7 +3,6 @@ package assistant
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -13,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/inboxtranslate"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -21,11 +21,15 @@ import (
 // translateBusyAnswer is a relay's answer for an account at its concurrency limit: the connection is held as busy.
 const translateBusyAnswer = `{"error":{"type":"service_unavailable","code":"account_concurrency_full","message":"account concurrency is full"}}`
 
-// busyTranslateModel is a translation model whose first busy answers are busy, then reply; sent counts the requests.
+// busyTranslateModel returns busy for the first busy /v1/messages calls, then reply; sent counts them.
 func busyTranslateModel(t *testing.T, h *inboxHub, busy int32, reply string) (sent *atomic.Int32) {
 	t.Helper()
 	sent = &atomic.Int32{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/messages" || r.Header.Get("x-api-key") != "k" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
 		if sent.Add(1) <= busy {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			_, _ = w.Write([]byte(translateBusyAnswer))
@@ -34,15 +38,11 @@ func busyTranslateModel(t *testing.T, h *inboxHub, busy int32, reply string) (se
 		_ = json.NewEncoder(w).Encode(map[string]any{"content": []any{map[string]any{"type": "text", "text": reply}}})
 	}))
 	t.Cleanup(srv.Close)
-	h.in.mu.Lock()
-	h.in.models[models.PurposeTranslate] = modelAt(t, srv.URL)
-	h.in.mu.Unlock()
+	h.in.setPurposeModel(models.PurposeTranslate, modelAt(t, srv.URL))
 	return sent
 }
 
-// A busy answer holds the translation model's connection for a few seconds (ai/limit.go). Someone who clicked
-// Translate then got 502 internal with the pause's raw words, which every client shows as its generic "try again
-// later" (#20110). A translation someone waits for now sits out a short pause and is sent once more, on each route.
+// A busy answer holds the translation model's connection for a few seconds (ai/limit.go); wait out a short pause once (#20110).
 func TestTranslateWaitsOutAShortBusyPause(t *testing.T) {
 	ai.SetBusyPauseForTest(t, 50*time.Millisecond)
 	for _, c := range []struct{ path, body, reply, field, want string }{
@@ -91,7 +91,7 @@ func TestTranslateSaysTheModelIsBusy(t *testing.T) {
 			}
 			var body map[string]any
 			_ = json.Unmarshal(res.Body, &body)
-			if res.Status != http.StatusTooManyRequests || body["code"] != codeModelBusy || body["error"] != c.words {
+			if res.Status != http.StatusTooManyRequests || body["code"] != inboxtranslate.CodeModelBusy || body["error"] != c.words {
 				t.Fatalf("%d %v; want 429 model_busy in Japanese", res.Status, body)
 			}
 			retry, _ := strconv.Atoi(http.Header(res.Header).Get("Retry-After"))
@@ -105,35 +105,5 @@ func TestTranslateSaysTheModelIsBusy(t *testing.T) {
 				t.Errorf("the log holds the text:\n%s", got)
 			}
 		})
-	}
-}
-
-// The wait never outlasts the request: a deadline before the pause ends, or a request already given up, answers at
-// once with the busy pause; a used-up quota is never waited for.
-func TestTranslateWaitEndsWithTheRequest(t *testing.T) {
-	s := newServiceOn(t, newFakeHub().withMachine(), &memStore{})
-	busy := &ai.PausedError{Pause: ai.Pause{Reason: ai.ReasonBusy, Until: time.Now().Add(5 * time.Second)}}
-	quota := &ai.PausedError{Pause: ai.Pause{Reason: ai.ReasonQuota, Until: time.Now().Add(5 * time.Second)}}
-	deadline, cancelDeadline := context.WithTimeout(context.Background(), time.Second)
-	defer cancelDeadline()
-	gone, cancel := context.WithCancel(context.Background())
-	cancel()
-	for _, c := range []struct {
-		name string
-		ctx  context.Context
-		err  error
-	}{
-		{"a deadline before the pause ends", deadline, busy},
-		{"a request already given up", gone, busy},
-		{"a used-up quota", context.Background(), quota},
-	} {
-		runs := 0
-		_, err := translateWaitingOut(c.ctx, s, "message", func() (string, error) {
-			runs++
-			return "", c.err
-		})
-		if runs != 1 || !errors.Is(err, c.err) {
-			t.Errorf("%s: %d run(s), %v; want one run and its pause", c.name, runs, err)
-		}
 	}
 }

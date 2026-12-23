@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 )
 
 // progName is a command line's program as the scans compare it (isClaudeCmd, agentOfCmd): its base name.
@@ -20,6 +22,10 @@ func progName(argv0 string) string { return filepath.Base(argv0) }
 
 // msysCmdLine: only Windows passes a command line to a program as one string (shell_windows.go).
 func msysCmdLine(*exec.Cmd) {}
+func windowsLoginShell() (string, error) {
+	return "", errors.New("PowerShell is only selected on Windows")
+}
+func checkedClassicPowerShell(path string) (string, error) { return path, nil }
 
 // scanOrcaProcsOS and scanClaudeProcessesOS are Windows' scans; macOS and Linux use ps and /proc.
 func scanOrcaProcsOS() (map[string][]orcaProc, error) { return nil, errors.New("no process scan here") }
@@ -141,7 +147,7 @@ func userLoginShell() string {
 	if err != nil {
 		return ""
 	}
-	return passwdShell(string(b), os.Getuid())
+	return nodekit.PasswdShell(string(b), os.Getuid())
 }
 
 // macLoginShell is the account's login shell in Directory Services, asked once: it changes only with chsh (or Users &

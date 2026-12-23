@@ -1,135 +1,16 @@
+//go:build !node_shard || node_assistant
+
 package node
 
 import (
 	"context"
-	"encoding/json"
+	"errors"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-// fakeClaudeIn is a headless claude's stdin: it keeps the user messages written to it and answers the queue's
-// control requests as Claude Code 2.1.322 does (assistant_queue.go).
-type fakeClaudeIn struct {
-	p *assistantProc
-
-	mu       sync.Mutex
-	users    []fakeUserLine
-	controls []map[string]any
-	taken    map[string]bool // ids claude took in already: cancel_async_message answers cancelled false
-	sendNow  string          // the interrupt's send_now answer
-	refuse   string          // an error for every control request (a Claude Code without them)
-	// queueAtOnce: claude says it queued a user message before the write returns, as its reader may get the line
-	// before the writer goes on (assistant_round_hold_test.go).
-	queueAtOnce bool
-	failUsers   error                        // the write of every user message fails with it
-	onControl   func(request map[string]any) // runs before a control request is answered, no lock held
-}
-
-type fakeUserLine struct {
-	id   string
-	text string // the last text block: the user's words
-}
-
-func (f *fakeClaudeIn) Write(b []byte) (int, error) {
-	var m struct {
-		Type      string         `json:"type"`
-		UUID      string         `json:"uuid"`
-		RequestID string         `json:"request_id"`
-		Request   map[string]any `json:"request"`
-		Message   struct {
-			Content []map[string]any `json:"content"`
-		} `json:"message"`
-	}
-	if err := json.Unmarshal(b, &m); err != nil {
-		return 0, err
-	}
-	var answer *assistantControlResponse
-	f.mu.Lock()
-	switch m.Type {
-	case "user":
-		if err := f.failUsers; err != nil {
-			f.mu.Unlock()
-			return 0, err
-		}
-		text, _ := m.Message.Content[len(m.Message.Content)-1]["text"].(string)
-		f.users = append(f.users, fakeUserLine{id: m.UUID, text: text})
-		if f.queueAtOnce {
-			defer f.p.commandLifecycle(m.UUID, "queued")
-		}
-	case "control_request":
-		f.controls = append(f.controls, m.Request)
-		a := assistantControlResponse{RequestID: m.RequestID, Subtype: "success"}
-		switch {
-		case f.refuse != "":
-			a.Subtype, a.Error = "error", f.refuse
-		case m.Request["subtype"] == "cancel_async_message":
-			id, _ := m.Request["message_uuid"].(string)
-			a.Response, _ = json.Marshal(map[string]bool{"cancelled": !f.taken[id]})
-		case m.Request["subtype"] == "interrupt":
-			a.Response, _ = json.Marshal(map[string]any{"send_now": f.sendNow})
-		}
-		answer = &a
-	}
-	onControl := f.onControl
-	f.mu.Unlock()
-	if answer != nil {
-		if onControl != nil {
-			onControl(m.Request)
-		}
-		f.p.controlResponse(*answer)
-	}
-	return len(b), nil
-}
-
-func (f *fakeClaudeIn) Close() error { return nil }
-
-func (f *fakeClaudeIn) userLines() []fakeUserLine {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return slices.Clone(f.users)
-}
-
-func (f *fakeClaudeIn) requests() []map[string]any {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return slices.Clone(f.controls)
-}
-
-const queueTestID = "11111111-2222-3333-4444-555555555555"
-
-// queueTestProc is a busy Persona conversation on the CLI with texts written to it while it worked, each one queued
-// by claude.
-func queueTestProc(t *testing.T, texts ...string) (*Node, *assistantProc, *fakeClaudeIn) {
-	t.Helper()
-	n := assistantNode(t)
-	f := &fakeClaudeIn{taken: map[string]bool{}}
-	p := &assistantProc{id: queueTestID, agent: "claude", stdin: f, exited: make(chan struct{}), busy: true}
-	f.p = p
-	n.procs[queueTestID] = p
-	for _, text := range texts {
-		writeQueued(t, n, p, f, text)
-	}
-	return n, p, f
-}
-
-// writeQueued writes text as assistantSend does and has claude queue it, through its stdout.
-func writeQueued(t *testing.T, n *Node, p *assistantProc, f *fakeClaudeIn, text string) {
-	t.Helper()
-	in := assistantInput{text: text, content: []map[string]any{{"type": "text", "text": "<snapshot>"}, {"type": "text", "text": text}}}
-	if err := p.writeInput(in); err != nil {
-		t.Fatal(err)
-	}
-	lines := f.userLines()
-	lifecycle(n, p, lines[len(lines)-1].id, "queued")
-}
-
-func lifecycle(n *Node, p *assistantProc, id, state string) {
-	n.readAssistant(p, strings.NewReader(`{"type":"command_lifecycle","command_uuid":"`+id+`","state":"`+state+`"}`+"\n"))
-}
 
 func queuedNow(p *assistantProc) []string {
 	p.mu.Lock()
@@ -276,4 +157,161 @@ func TestAssistantSendNow(t *testing.T) {
 	if _, err := n.assistantEditQueue(context.Background(), queueTestID, nil); refusalCode(err) != "queue_unsupported" {
 		t.Fatalf("codex = %v", err)
 	}
+}
+
+func waitForPushedQueue(t *testing.T, fh *fakeHub, want []string) {
+	t.Helper()
+	waitFor(t, "pushed queue update", func() bool {
+		fh.mu.Lock()
+		defer fh.mu.Unlock()
+		s, ok := fh.pushedSessions[queueTestID]
+		return ok && slices.Equal(s.Queued, want)
+	})
+}
+
+// When cancelling queued messages fails mid-reorder, already-cancelled kept messages must be written back so they are
+// not lost, deleted messages must stay deleted, and the updated queue must still be published to clients.
+func TestAssistantEditQueueRestoresCancelledMessagesOnPartialError(t *testing.T) {
+	t.Run("reorder_restores_cancelled_kept", func(t *testing.T) {
+		n, p, f := queueTestProc(t, "a", "b", "c")
+		fh := withFakeHub(t, n)
+		n.notifySessions()
+		waitForPushedQueue(t, fh, []string{"a", "b", "c"})
+
+		ids := []string{}
+		for _, l := range f.userLines() {
+			ids = append(ids, l.id)
+		}
+		f.mu.Lock()
+		f.queueAtOnce = true
+		f.onControl = func(req map[string]any) {
+			if req["message_uuid"] == ids[0] {
+				f.mu.Lock()
+				f.refuse = "cancel failed"
+				f.mu.Unlock()
+			}
+		}
+		f.mu.Unlock()
+
+		_, err := n.assistantEditQueue(context.Background(), queueTestID, []int{1, 0, 2})
+		if refusalCode(err) != "assistant_control_failed" {
+			t.Fatalf("edit error = %v, want assistant_control_failed", err)
+		}
+		again := f.userLines()[3:]
+		if len(again) != 1 || again[0].text != "a" || again[0].id == ids[0] {
+			t.Fatalf("written again = %+v, want a restored with a new id", again)
+		}
+		if got := queuedNow(p); !slices.Equal(got, []string{"b", "c", "a"}) {
+			t.Fatalf("queue = %q, want [b c a]", got)
+		}
+		waitForPushedQueue(t, fh, []string{"b", "c", "a"})
+	})
+
+	t.Run("reorder_and_delete_does_not_restore_deleted", func(t *testing.T) {
+		n, p, f := queueTestProc(t, "a", "b", "c")
+		fh := withFakeHub(t, n)
+		n.notifySessions()
+		waitForPushedQueue(t, fh, []string{"a", "b", "c"})
+
+		ids := []string{}
+		for _, l := range f.userLines() {
+			ids = append(ids, l.id)
+		}
+		f.mu.Lock()
+		f.queueAtOnce = true
+		f.onControl = func(req map[string]any) {
+			if req["message_uuid"] == ids[1] {
+				f.mu.Lock()
+				f.refuse = "cancel failed"
+				f.mu.Unlock()
+			}
+		}
+		f.mu.Unlock()
+
+		_, err := n.assistantEditQueue(context.Background(), queueTestID, []int{2, 0})
+		if refusalCode(err) != "assistant_control_failed" {
+			t.Fatalf("edit error = %v, want assistant_control_failed", err)
+		}
+		again := f.userLines()[3:]
+		if len(again) != 1 || again[0].text != "a" || again[0].id == ids[0] {
+			t.Fatalf("written again = %+v, want only kept a restored", again)
+		}
+		if got := queuedNow(p); !slices.Equal(got, []string{"c", "a"}) {
+			t.Fatalf("queue = %q, want [c a]", got)
+		}
+		waitForPushedQueue(t, fh, []string{"c", "a"})
+	})
+
+	t.Run("delete_only_partial_error_publishes_update", func(t *testing.T) {
+		n, p, f := queueTestProc(t, "a", "b", "c")
+		fh := withFakeHub(t, n)
+		n.notifySessions()
+		waitForPushedQueue(t, fh, []string{"a", "b", "c"})
+
+		ids := []string{}
+		for _, l := range f.userLines() {
+			ids = append(ids, l.id)
+		}
+		f.mu.Lock()
+		f.onControl = func(req map[string]any) {
+			if req["message_uuid"] == ids[1] {
+				f.mu.Lock()
+				f.refuse = "cancel failed"
+				f.mu.Unlock()
+			}
+		}
+		f.mu.Unlock()
+
+		_, err := n.assistantEditQueue(context.Background(), queueTestID, []int{0})
+		if refusalCode(err) != "assistant_control_failed" {
+			t.Fatalf("edit error = %v, want assistant_control_failed", err)
+		}
+		if got := queuedNow(p); !slices.Equal(got, []string{"a", "c"}) {
+			t.Fatalf("queue = %q, want [a c]", got)
+		}
+		waitForPushedQueue(t, fh, []string{"a", "c"})
+	})
+}
+
+// If rewriting a cancelled message fails on an idle process, p.busy must not stay stuck true and the session update
+// must still be published.
+func TestAssistantEditQueueRewriteErrorRestoresIdleBusyAndNotifies(t *testing.T) {
+	n, p, f := queueTestProc(t, "a", "b")
+	fh := withFakeHub(t, n)
+	n.notifySessions()
+	waitForPushedQueue(t, fh, []string{"a", "b"})
+
+	ids := []string{}
+	for _, l := range f.userLines() {
+		ids = append(ids, l.id)
+	}
+	f.mu.Lock()
+	f.onControl = func(req map[string]any) {
+		if req["message_uuid"] == ids[1] {
+			p.mu.Lock()
+			p.busy = false
+			p.mu.Unlock()
+			f.mu.Lock()
+			f.failUsers = errors.New("broken pipe")
+			f.mu.Unlock()
+		}
+	}
+	f.mu.Unlock()
+
+	_, err := n.assistantEditQueue(context.Background(), queueTestID, []int{1, 0})
+	if err == nil || !strings.Contains(err.Error(), "broken pipe") {
+		t.Fatalf("edit error = %v, want broken pipe", err)
+	}
+	p.mu.Lock()
+	busy := p.busy
+	p.mu.Unlock()
+	if busy {
+		t.Fatal("p.busy stayed true after writeQueuedAgain failed on an idle process")
+	}
+	waitFor(t, "finished session update with empty queue", func() bool {
+		fh.mu.Lock()
+		defer fh.mu.Unlock()
+		s, ok := fh.pushedSessions[queueTestID]
+		return ok && s.Status == proto.StatusDone && len(s.Queued) == 0
+	})
 }

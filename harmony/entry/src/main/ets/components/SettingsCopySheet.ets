@@ -24,6 +24,7 @@ import {
 import { Colors } from '../design/Colors';
 import { PersonaSectionLabel, PersonaSheetHeader, PersonaStatusPill, PersonaStatusTone } from '../design/NormalizedPrimitives';
 import { PhoneStyle } from '../design/PhoneStyle';
+import { formatCount } from '../core/LocalePluralize';
 import { tr, trError } from '../design/Strings';
 import { Symbols } from '../design/Symbols';
 import { Tokens } from '../design/Tokens';
@@ -49,6 +50,7 @@ export struct SettingsCopySheet {
   @Local private previewResult: SettingsCopyResult | undefined = undefined;
   @Local private previewLoading: boolean = false;
   @Local private previewError: string = '';
+  @Local private previewUnavailable: boolean = false;
   @Local private applying: boolean = false;
   @Local private applyError: string = '';
   @Local private needsRefresh: boolean = false;
@@ -149,6 +151,7 @@ export struct SettingsCopySheet {
 
     this.previewLoading = true;
     this.previewError = '';
+    this.previewUnavailable = false;
     this.applyError = '';
     this.needsRefresh = false;
 
@@ -186,6 +189,8 @@ export struct SettingsCopySheet {
     } catch (error) {
       if (!this.mounted || seq !== this.previewSeq || owner !== this.model || !owner.owns(generation, scope)) return;
       this.previewResult = undefined;
+      this.previewUnavailable = error instanceof HttpFailure &&
+        settingsCopyErrorKey(error.status, error.code) === 'settings_copy_unavailable';
       this.previewError = this.errorTextForCopy(error as Error);
     } finally {
       if (this.mounted && seq === this.previewSeq) {
@@ -295,6 +300,7 @@ export struct SettingsCopySheet {
 
   private canApply(): boolean {
     return !this.previewLoading &&
+      !this.previewUnavailable &&
       !this.applying &&
       this.previewResult !== undefined &&
       this.selectedKeys.length > 0 &&
@@ -375,7 +381,7 @@ export struct SettingsCopySheet {
     if (this.selectedKeys.includes(key) && this.previewResult && !this.previewLoading) {
       const diffCount = countCopyDiffsByKey(this.previewResult)[key] || 0;
       parts.push(diffCount > 0
-        ? tr('settings_copy_key_diff_count').replace('{count}', String(diffCount))
+        ? formatCount(tr, 'settings_copy_key_diff_count_one', 'settings_copy_key_diff_count', diffCount)
         : tr('settings_copy_key_all_match'));
     }
     return parts.join(', ');
@@ -410,34 +416,39 @@ export struct SettingsCopySheet {
         Column({ space: Tokens.spaceL }) {
           if (this.previewError) {
             Row({ space: Tokens.spaceS }) {
-              SymbolGlyph($r('sys.symbol.exclamationmark_circle_fill'))
+              SymbolGlyph(this.previewUnavailable ? $r('sys.symbol.info_circle') : $r('sys.symbol.exclamationmark_circle_fill'))
                 .fontSize('18vp')
-                .fontColor([Colors.danger])
+                .fontColor([this.previewUnavailable ? Colors.secondary : Colors.danger])
                 .accessibilityLevel('no')
               Text(this.previewError)
                 .fontSize(Tokens.typeSize('secondary', this.env.isCompactSlab))
                 .minFontScale(Tokens.typeMinScale('secondary'))
                 .maxFontScale(Tokens.typeMaxScale('secondary'))
-                .fontColor(Colors.danger)
+                .fontColor(this.previewUnavailable ? Colors.secondary : Colors.danger)
                 .layoutWeight(1)
-              Button(tr('labs_reload'), { type: ButtonType.Capsule })
-                .constraintSize({ minHeight: Tokens.controlBar })
-                .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
-                .backgroundColor(Colors.control)
-                .fontColor(Colors.ink)
-                .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
-                .minFontScale(Tokens.typeMinScale('caption'))
-                .maxFontScale(Tokens.typeMaxScale('caption'))
-                .onClick(() => {
-                  Haptics.tap();
-                  void this.runPreview(this.selectedKeys, true);
-                })
-                .id('settings.copy.preview.retry')
+              if (!this.previewUnavailable) {
+                Button(tr('labs_reload'), { type: ButtonType.Capsule })
+                  .constraintSize({ minHeight: Tokens.controlBar })
+                  .padding({ left: Tokens.spaceM, right: Tokens.spaceM })
+                  .backgroundColor(Colors.control)
+                  .fontColor(Colors.ink)
+                  .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('caption'))
+                  .maxFontScale(Tokens.typeMaxScale('caption'))
+                  .onClick(() => {
+                    Haptics.tap();
+                    void this.runPreview(this.selectedKeys, true);
+                  })
+                  .id('settings.copy.preview.retry')
+              }
             }
             .width('100%')
             .padding(Tokens.spaceM)
-            .backgroundColor(Colors.dangerWash)
+            .backgroundColor(this.previewUnavailable ? Colors.surface : Colors.dangerWash)
             .borderRadius(PhoneStyle.cardRadius)
+            .border(this.previewUnavailable
+              ? { width: PhoneStyle.surfaceEdgeWidth(0.5), color: PhoneStyle.cardBorder(this.env.dark), radius: PhoneStyle.cardRadius }
+              : { width: 0, color: Color.Transparent })
             .id('settings.copy.preview.error')
           }
 
@@ -451,7 +462,7 @@ export struct SettingsCopySheet {
                 Row({ space: Tokens.spaceM }) {
                   Toggle({ type: ToggleType.Checkbox, isOn: this.selectedKeys.includes(key) })
                     .selectedColor(Colors.action)
-                    .enabled(!this.applying)
+                    .enabled(!this.applying && !this.previewUnavailable)
                     .accessibilityText(this.keyRowAccessibilityText(key))
                     .onChange((isOn: boolean) => {
                       if (isOn !== this.selectedKeys.includes(key)) {
@@ -468,7 +479,7 @@ export struct SettingsCopySheet {
                       .fontColor(Colors.ink)
                     if (this.selectedKeys.includes(key) && this.previewResult && !this.previewLoading) {
                       Text((countCopyDiffsByKey(this.previewResult)[key] || 0) > 0
-                        ? tr('settings_copy_key_diff_count').replace('{count}', String(countCopyDiffsByKey(this.previewResult)[key] || 0))
+                        ? formatCount(tr, 'settings_copy_key_diff_count_one', 'settings_copy_key_diff_count', countCopyDiffsByKey(this.previewResult)[key] || 0)
                         : tr('settings_copy_key_all_match'))
                         .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
                         .minFontScale(Tokens.typeMinScale('caption'))
@@ -492,7 +503,7 @@ export struct SettingsCopySheet {
                 .accessibilityGroup(true)
                 .accessibilityText(this.keyRowAccessibilityText(key))
                 .onClick(() => {
-                  if (!this.applying) this.toggleKey(key);
+                  if (!this.applying && !this.previewUnavailable) this.toggleKey(key);
                 })
 
                 if (idx < PORTABLE_COPY_KEYS.length - 1) {
@@ -533,7 +544,7 @@ export struct SettingsCopySheet {
                   Row({ space: Tokens.spaceM }) {
                     Toggle({ type: ToggleType.Checkbox, isOn: this.selectedTargets.includes(target.id) })
                       .selectedColor(Colors.action)
-                      .enabled(!this.applying)
+                      .enabled(!this.applying && !this.previewUnavailable)
                       .accessibilityText(this.targetRowAccessibilityText(target))
                       .onChange((isOn: boolean) => {
                         if (isOn !== this.selectedTargets.includes(target.id)) {
@@ -576,7 +587,7 @@ export struct SettingsCopySheet {
                   .accessibilityGroup(true)
                   .accessibilityText(this.targetRowAccessibilityText(target))
                   .onClick(() => {
-                    if (!this.applying) this.toggleTarget(target.id);
+                    if (!this.applying && !this.previewUnavailable) this.toggleTarget(target.id);
                   })
 
                   if (idx < this.partitionedTargets().targets.length - 1) {

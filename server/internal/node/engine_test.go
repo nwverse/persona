@@ -1,7 +1,8 @@
+//go:build !node_shard || node_launcher
+
 package node
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -88,14 +89,6 @@ func TestEngineHerdrMakesNoHerdrCoreCall(t *testing.T) {
 		t.Error("herdr-core subscribed to")
 	default:
 	}
-}
-
-func hostKinds(n *Node) []string {
-	var out []string
-	for _, h := range n.hosts.All() {
-		out = append(out, h.Kind())
-	}
-	return out
 }
 
 // engine.use switches the node's one host at run time: the old engine's sessions go, the new one's are pushed, its
@@ -274,26 +267,6 @@ func TestEngineDetection(t *testing.T) {
 	}
 }
 
-// hubPipe gives n a hub connection without starting anything: what n pushes comes out of the channel.
-func hubPipe(t *testing.T, n *Node) <-chan hubPush {
-	t.Helper()
-	pr, pw := io.Pipe()
-	n.peer, n.events = rpc.New("n", pw), newHerdrEvents()
-	out := make(chan hubPush, 64)
-	go func() {
-		sc := bufio.NewScanner(pr)
-		sc.Buffer(make([]byte, 1<<20), 1<<24)
-		for sc.Scan() {
-			var m hubPush
-			if json.Unmarshal(sc.Bytes(), &m) == nil {
-				out <- m
-			}
-		}
-	}()
-	t.Cleanup(func() { pw.Close() })
-	return out
-}
-
 // pushedSessions are the session lists in what was pushed within d.
 func pushedSessions(pushes <-chan hubPush, d time.Duration) [][]proto.Session {
 	var out [][]proto.Session
@@ -412,23 +385,30 @@ func TestEngineSwitchDropsAnOldRefresh(t *testing.T) {
 	}
 }
 
-// engine.use answers once the engine is switched; the new engine's list follows when it is built, however long that
-// takes (on a machine with dozens of agents and cold caches it took longer than the hub's 30 s, and the app's engine
-// picker waited on that call: #635).
-func TestEngineUseAnswersBeforeTheList(t *testing.T) {
+func blockedEngineList(t *testing.T) (*Node, <-chan struct{}, func()) {
+	t.Helper()
 	n, _, home := herdrNode(t)
 	hc := newFakeHC(t)
 	t.Setenv("HC_SOCKET", hc.sock)
 	writeClaudePID(t, home, 4242, sidB)
 	writeTranscript(t, home, hcCwd, sidB, time.Now().Add(-time.Minute), `{"type":"custom-title","customTitle":"b"}`)
 	entered, release := make(chan struct{}), make(chan struct{})
-	var once, unblock sync.Once
-	t.Cleanup(func() { unblock.Do(func() { close(release) }) })
+	started := sync.OnceFunc(func() { close(entered) })
+	unblock := sync.OnceFunc(func() { close(release) })
+	t.Cleanup(unblock)
 	hc.handle("terminal.list", func(map[string]any) any {
-		once.Do(func() { close(entered) })
+		started()
 		<-release
 		return map[string]any{"terminals": []any{hcTerminal("t1", "claude-code", "working", 4242, "claude", hcCwd, "", "", "")}}
 	})
+	return n, entered, unblock
+}
+
+// engine.use answers once the engine is switched; the new engine's list follows when it is built, however long that
+// takes (on a machine with dozens of agents and cold caches it took longer than the hub's 30 s, and the app's engine
+// picker waited on that call: #635).
+func TestEngineUseAnswersBeforeTheList(t *testing.T) {
+	n, entered, unblock := blockedEngineList(t)
 	pushes := hubPipe(t, n)
 
 	done := make(chan error, 1)
@@ -449,18 +429,8 @@ func TestEngineUseAnswersBeforeTheList(t *testing.T) {
 		t.Fatalf("engine %q", got)
 	}
 
-	unblock.Do(func() { close(release) })
-	deadline := time.After(5 * time.Second)
-	for {
-		select {
-		case p := <-pushes:
-			if p.Event == "sessions.changed" && strings.Contains(string(p.Params), sidB) {
-				return
-			}
-		case <-deadline:
-			t.Fatal("the new engine's list was never pushed")
-		}
-	}
+	unblock()
+	waitPushed(t, pushes, func(rows map[string]proto.Session) bool { return rows[sidB].SessionID == sidB })
 }
 
 // A switch ends every terminal stream of the old engine, telling the hub.
@@ -470,7 +440,7 @@ func TestEngineSwitchEndsTerminalStreams(t *testing.T) {
 	t.Setenv("HC_SOCKET", hc.sock)
 	pushes := hubPipe(t, n)
 	sctx, cancel := context.WithCancel(context.Background())
-	n.setTermStream(sidA, &termStream{cancel: cancel})
+	n.setTermStream(sidA, newTestStream(cancel, nil))
 	if err := n.useEngine(context.Background(), proto.EngineHerdrCore); err != nil {
 		t.Fatal(err)
 	}
@@ -500,19 +470,7 @@ func TestEngineSwitchEndsTerminalStreams(t *testing.T) {
 // cancelled once its reply is written, which is before the list is built (TestEngineUseAnswersBeforeTheList). The
 // list is built on the connection's ctx (rpc.ConnContext).
 func TestEngineUseListOutlivesItsRequest(t *testing.T) {
-	n, _, home := herdrNode(t)
-	hc := newFakeHC(t)
-	t.Setenv("HC_SOCKET", hc.sock)
-	writeClaudePID(t, home, 4242, sidB)
-	writeTranscript(t, home, hcCwd, sidB, time.Now().Add(-time.Minute), `{"type":"custom-title","customTitle":"b"}`)
-	entered, release := make(chan struct{}), make(chan struct{})
-	var once, unblock sync.Once
-	t.Cleanup(func() { unblock.Do(func() { close(release) }) })
-	hc.handle("terminal.list", func(map[string]any) any {
-		once.Do(func() { close(entered) })
-		<-release
-		return map[string]any{"terminals": []any{hcTerminal("t1", "claude-code", "working", 4242, "claude", hcCwd, "", "", "")}}
-	})
+	n, entered, unblock := blockedEngineList(t)
 
 	// The hub's call over a real connection: its reply ends the request's own ctx (rpc.Peer.handle), the connection
 	// stays.
@@ -521,11 +479,9 @@ func TestEngineUseListOutlivesItsRequest(t *testing.T) {
 	n.peer, n.events = rpc.New("n", n2hW), newHerdrEvents()
 	n.peer.OnRequest = n.handle
 	hub := rpc.New("h", h2nW)
-	pushes := make(chan string, 64)
+	pushes := make(chan hubPush, 64)
 	hub.OnEvent = func(event string, params json.RawMessage) {
-		if event == "sessions.changed" {
-			pushes <- string(params)
-		}
+		pushes <- hubPush{Event: event, Params: params}
 	}
 	conn, endConn := context.WithCancel(context.Background())
 	go func() { _ = hub.Serve(conn, n2hR) }()
@@ -540,16 +496,6 @@ func TestEngineUseListOutlivesItsRequest(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the new engine's list was never built once engine.use was answered")
 	}
-	unblock.Do(func() { close(release) })
-	deadline := time.After(5 * time.Second)
-	for {
-		select {
-		case p := <-pushes:
-			if strings.Contains(p, sidB) {
-				return
-			}
-		case <-deadline:
-			t.Fatal("the new engine's list was lost with engine.use's ctx")
-		}
-	}
+	unblock()
+	waitPushed(t, pushes, func(rows map[string]proto.Session) bool { return rows[sidB].SessionID == sidB })
 }

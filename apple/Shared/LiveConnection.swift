@@ -34,7 +34,7 @@ nonisolated enum ServerEvent: Sendable {
     case sessionsList(revision: String, changes: SessionListChanges? = nil, spaceOrder: Bool = false)
     /// hasMore is nil when the event cannot know (a catch-up after since_seq): only pages from the end tell. moreAfter:
     /// the hub capped a catch-up, more came after these.
-    case items(SessionKey, [Item], backlog: Bool, hasMore: Bool?, span: ItemSpan, moreAfter: Bool, tailBranches: [BranchSummary]? = nil, fallback: Bool = false)
+    case items(SessionKey, [Item], backlog: Bool, hasMore: Bool?, span: ItemSpan, moreAfter: Bool, tailBranches: [BranchSummary]? = nil, fallback: Bool = false, batchMore: Bool = false)
     case screen(SessionKey, text: String, status: SessionStatus)
     case delta(SessionKey, text: String)
     /// Claude's current status line; nil clears it on recovery, turn end or unwatch.
@@ -45,7 +45,9 @@ nonisolated enum ServerEvent: Sendable {
     case interactionResolvedOccurrence(String, assistant: AssistantAnswer?, createdAt: String)
     /// The user changed the assistant's answer, on this device or another: only the questions that changed (#544).
     case interactionReanswered(id: String, answers: [String: String])
-    case toolCall(callID: String, name: String, args: JSONValue)
+    /// autonomous: the hub's flag for a write under full autonomy; only a JSON `true` sets it, and the phone checks again
+    /// (`PhoneToolRegistry.autonomousEligible`) before it skips the confirmation card.
+    case toolCall(callID: String, name: String, args: JSONValue, autonomous: Bool)
     case hookEvent(SessionKey, event: String, message: String?, lastText: String?)
     /// Transcripts that grew on a machine (session id → rev): pull them before they are opened.
     case revs(machineID: String, [String: Int64])
@@ -90,8 +92,11 @@ nonisolated enum ServerEvent: Sendable {
     case pushGrading(enabled: Bool?)
     /// Content-free invalidation for one logical conversation's Conversation Topics board.
     case conversationTopics(conversation: String, version: Int64)
-    /// An assistant's settings or Labs switches changed on another device (`assistant_settings`): re-read `GET /api/v1/assistant`.
+    /// An assistant's settings, Labs switches, or ordinary conversation pins changed (`assistant_settings`, with or
+    /// without `sidebar`): re-read `GET /api/v1/assistant` for the named manager.
     case assistantSettings(manager: String?)
+    /// A role or model profile changed; the current assistant's role catalog can be read again.
+    case modelProfile(manager: String?)
     /// The personas the hub offers changed, e.g. a tiered look moved to another tier (docs/apple/persona.md): list them again.
     case personas
     /// The avatar chosen on the hub changed (another device chose one, or the hub went back to the default when its
@@ -110,6 +115,8 @@ nonisolated enum ServerEvent: Sendable {
     /// The hub's navigation preferences changed on another device (`navigation`, #23392): raw JSON payload decoded by
     /// the iOS navigation store without coupling `Shared/` to `PersonaNavigationSchedules`.
     case navigation(Data)
+    /// A committed public placement change, also delivered while another assistant is displayed.
+    case uiPlacementsChanged(UIPlacementInvalidation)
     /// The kept Dashboards pages changed (#15017): one kept, pinned, unpinned, renamed, removed or restored, or the switch
     /// turned. No payload: the places (`GET /api/v1/extensions/-/ui`) are read again. A page's content comes as
     /// `extension_ui` with extension `-pages`.
@@ -124,6 +131,7 @@ nonisolated enum ServerEvent: Sendable {
     /// Folders a Files / Git pane watches (`fs_watch`) changed on the computer, or the Git status of `cwd` did (#2439,
     /// docs/protocol/protocol.md「File auto-refresh」).
     case fsChanged(machineID: String, cwd: String, dirs: [String], git: Bool)
+    case webBundleRevoked(grant: String, manager: String)
     /// A plugin changed the badge on one of its main-navigation entries (docs/extensions/extensions.md「UI slots」 badges): nil clears it.
     case pluginBadge(plugin: String, id: String, badge: ExtensionBadge?, manager: String?)
     /// An extension's data changed (`ui.invalidate`, docs/extensions/extensions.md「ui.invalidate」): its interface `id` (nil: all of
@@ -165,10 +173,12 @@ nonisolated enum ServerEvent: Sendable {
         var backlog: Bool?
         var hasMore: Bool?
         var moreAfter: Bool?
+        var batchMore: Bool?
         var fallback: Bool?
         var history: String?
         var fromSeq: Int?
         var toSeq: Int?
+        var committedToSeq: Int?
         var clearFloorSeq: Int?
         var text: String?
         var status: SessionStatus?
@@ -177,6 +187,8 @@ nonisolated enum ServerEvent: Sendable {
         var callID: String?
         var name: String?
         var args: JSONValue?
+        /// tool_call's; raw, so only a JSON `true` counts and another event's `autonomous` cannot break the envelope.
+        var autonomous: JSONValue?
         var event: String?
         var message: String?
         var lastAssistantMessage: String?
@@ -199,6 +211,7 @@ nonisolated enum ServerEvent: Sendable {
         var build: Int64?
         var protocolVersion: Int?
         var minAppBuild: Int?
+        var minClientProtocol: Int?
         var publicURL: String?
         var update: HubUpdateStatus?
         var operation: ExtensionOperation?
@@ -213,6 +226,8 @@ nonisolated enum ServerEvent: Sendable {
         var state: String?
         var hubID: String?
         var hubName: String?
+        var fp: String?
+        var fpNext: String?
         var mesh: MeshField?
         var item: FeedItem?
         /// Keep this raw so another event's optional action string cannot break its envelope decoding.
@@ -223,6 +238,7 @@ nonisolated enum ServerEvent: Sendable {
         /// look's: the avatar to show (`id` is the one chosen).
         var effective: String?
         var plugin: String?
+        var grantID: String?
         /// extension_ui's (plugin_ui says `plugin`).
         var extensionID: String?
         var invalidate: Bool?
@@ -260,14 +276,16 @@ nonisolated enum ServerEvent: Sendable {
             case type, machines, sessions, live, upsert, remove, revision, items, backlog, fallback, text, status, interaction, id, name, args, event, message, error, revs, fleet, history
             case features, epoch, seq, full, cols, rows, data, unsupported, state, desktops, mesh, channel, build, update, item, action, key, conversation, plan
             case plugin, badge, invalidate, cwd, dirs, git, operation, auth, source, conversations, account, reason, answers, resolution, manager
-            case effective, changed, since, version, enabled, manual
+            case effective, changed, since, version, enabled, manual, autonomous
             case spaceOrder = "space_order"
             case answeredBy = "answered_by", createdAt = "created_at", recordingID = "recording_id"
+            case grantID = "grant_id"
             case extensionID = "extension"
-            case hubID = "hub_id", hubName = "hub_name", protocolVersion = "protocol", minAppBuild = "min_app_build", publicURL = "public_url"
+            case hubID = "hub_id", hubName = "hub_name", fp, fpNext = "fp_next", protocolVersion = "protocol", minAppBuild = "min_app_build", minClientProtocol = "min_client_protocol", publicURL = "public_url"
             case settingsChanged = "settings_changed", olAccount = "ol_account"
             case machineID = "machine_id", sessionID = "session_id", hasMore = "has_more", callID = "call_id",
-                 moreAfter = "more_after", fromSeq = "from_seq", toSeq = "to_seq", tailBranches = "tail_branches",
+                 moreAfter = "more_after", batchMore = "batch_more", fromSeq = "from_seq", toSeq = "to_seq", committedToSeq = "committed_to_seq",
+                 tailBranches = "tail_branches",
                  lastAssistantMessage = "last_assistant_message", feedIDs = "feed_ids", sessionIDs = "session_ids"
         }
     }
@@ -295,6 +313,21 @@ nonisolated enum ServerEvent: Sendable {
         enum CodingKeys: String, CodingKey { case readOnly = "read_only" }
     }
 
+    /// Isolated decode for `error.code` (e.g. `app_too_old` / `hub_too_old` from WS admission rejection).
+    private struct ErrorCodeFrame: Decodable {
+        var code: String?
+        var error: String?
+    }
+
+    /// Decodes an admission rejection error frame (`{"type":"error","code":"app_too_old"|"hub_too_old","error":"..."}`).
+    nonisolated static func decodeAdmissionError(_ data: Data) -> (compat: HubCompat, message: String?)? {
+        guard let meta = try? JSON.decoder.decode(EventType.self, from: data), meta.type == "error",
+              let frame = try? JSON.decoder.decode(ErrorCodeFrame.self, from: data),
+              let compat = HubCompat(errorCode: frame.code) else { return nil }
+        let trimmed = frame.error?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (compat, trimmed?.isEmpty == false ? trimmed : nil)
+    }
+
     static func decode(_ data: Data) -> ServerEvent? {
         // A source subscription was saved, ran or was deleted (#2041): its pages are drawn again, as an invalidate of theirs.
         // Read before the envelope, whose fields may belong to other event shapes; the hub's compact JSON is
@@ -308,10 +341,15 @@ nonisolated enum ServerEvent: Sendable {
         // The receipt markers are read on their own, so no other event's keys can break the envelope over them.
         case "hello": return .hello(HubHello(features: e.features ?? [], hubID: e.hubID, hubName: e.hubName, mesh: e.mesh?.hubs,
                                              channel: e.channel, build: e.build, protocolVersion: e.protocolVersion,
-                                             minAppBuild: e.minAppBuild, publicURL: e.publicURL.flatMap { URL(string: $0) },
+                                             minAppBuild: e.minAppBuild, minClientProtocol: e.minClientProtocol,
+                                             publicURL: e.publicURL.flatMap { URL(string: $0) },
                                              sendReceipts: SendReceiptTrust.decode(hello: data),
                                              imageLimits: ImageLimitsTable.decode(hello: data),
-                                             readOnly: (try? JSON.decoder.decode(HelloReadOnly.self, from: data))?.readOnly == true))
+                                             readOnly: (try? JSON.decoder.decode(HelloReadOnly.self, from: data))?.readOnly == true,
+                                             uiPlacementsOwner: (try? JSON.decoder.decode(UIPlacementHello.self, from: data))?.owner,
+                                             fp: e.fp, fpNext: e.fpNext))
+        case UIPlacementHello.invalidationType:
+            return (try? JSON.decoder.decode(UIPlacementInvalidation.self, from: data)).map { .uiPlacementsChanged($0) }
         case CountsViewMessage.messageType: return (try? JSON.decoder.decode(CountsViewMessage.self, from: data)).map { .counts($0) }
         case SendReceipt.messageType, SendReceipt.todoType: return SendReceipt.decode(type: e.type, data).map { .sendReceipt($0) }
         case "hub_update": return e.update.map { .hubUpdate($0) }
@@ -333,8 +371,8 @@ nonisolated enum ServerEvent: Sendable {
         case "items":
             guard let key else { return nil }
             return .items(key, e.items ?? [], backlog: e.backlog ?? false, hasMore: e.hasMore,
-                          span: ItemSpan(history: e.history, from: e.fromSeq, to: e.toSeq, clearFloorSeq: e.clearFloorSeq), moreAfter: e.moreAfter ?? false,
-                          tailBranches: e.tailBranches, fallback: e.fallback == true)
+                          span: ItemSpan(history: e.history, from: e.fromSeq, to: e.toSeq, committedToSeq: e.committedToSeq, clearFloorSeq: e.clearFloorSeq), moreAfter: e.moreAfter ?? false,
+                          tailBranches: e.tailBranches, fallback: e.fallback == true, batchMore: e.batchMore == true)
         case "screen":
             guard let key else { return nil }
             return .screen(key, text: e.text ?? "", status: e.status ?? .unknown)
@@ -358,7 +396,7 @@ nonisolated enum ServerEvent: Sendable {
             return .interactionReanswered(id: id, answers: Delegated.answers(in: e.resolution?["answers"]))
         case "tool_call":
             guard let id = e.callID, let name = e.name else { return nil }
-            return .toolCall(callID: id, name: name, args: e.args ?? .object([:]))
+            return .toolCall(callID: id, name: name, args: e.args ?? .object([:]), autonomous: e.autonomous == .bool(true))
         case "hook_event":
             guard let key else { return nil }
             return .hookEvent(key, event: e.event ?? "", message: e.message, lastText: e.lastAssistantMessage)
@@ -386,6 +424,7 @@ nonisolated enum ServerEvent: Sendable {
             let version = e.version?.int.map(Int64.init) ?? 0
             return .conversationTopics(conversation: conversation, version: version)
         case "assistant_settings": return .assistantSettings(manager: e.manager?.string)
+        case "model_profile": return .modelProfile(manager: e.manager?.string)
         case "text_lookup_changed": return .textLookupChanged
         case "personas": return .personas
         case "look":
@@ -431,6 +470,9 @@ nonisolated enum ServerEvent: Sendable {
             if let error = e.error { return .terminal(key, .ended(error, unsupported: e.unsupported ?? false)) }
             guard let epoch = e.epoch, let seq = e.seq, let data = e.data.flatMap({ Data(base64Encoded: $0) }) else { return nil }
             return .terminal(key, .frame(epoch: epoch, seq: seq, full: e.full ?? false, cols: e.cols ?? 0, rows: e.rows ?? 0, data: data))
+        case "extensions.web_bundle_grant_revoked":
+            guard let grant = e.grantID, let manager = e.manager?.string else { return nil }
+            return .webBundleRevoked(grant: grant, manager: manager)
         // A hub from #1844 on sends each as plugin_ui and then extension_ui; the badge is set, so twice does no harm.
         case "plugin_ui", "extension_ui":
             // An invalidate comes as extension_ui only (an older app would take a plugin_ui for a badge).
@@ -467,8 +509,8 @@ nonisolated extension ServerEvent {
         switch self {
         case .machines(let list): return .machines(list.map { var m = $0; m.group = group; return m })
         case .sessions(let machine, let list): return .sessions(machineID: machine, list.map { var s = $0; s.group = group; return s })
-        case .items(let key, let items, let backlog, let hasMore, let span, let moreAfter, let tailBranches, let fallback):
-            return .items(k(key), items, backlog: backlog, hasMore: hasMore, span: span, moreAfter: moreAfter, tailBranches: tailBranches, fallback: fallback)
+        case .items(let key, let items, let backlog, let hasMore, let span, let moreAfter, let tailBranches, let fallback, let batchMore):
+            return .items(k(key), items, backlog: backlog, hasMore: hasMore, span: span, moreAfter: moreAfter, tailBranches: tailBranches, fallback: fallback, batchMore: batchMore)
         case .screen(let key, let text, let status): return .screen(k(key), text: text, status: status)
         case .delta(let key, let text): return .delta(k(key), text: text)
         case .conversationDeleted(let key): return .conversationDeleted(k(key))
@@ -483,8 +525,8 @@ nonisolated extension ServerEvent {
         case .sendReceipt(let receipt): var receipt = receipt; receipt.key.group = group; return .sendReceipt(receipt)
         case .sessionsList, .hello, .counts, .interactionResolved, .interactionResolvedOccurrence, .interactionReanswered, .toolCall, .revs, .lark, .messaging, .agents, .inbox, .fleet, .hubUpdate, .desktops, .todos,
              .personas, .look, .managers, .directions, .healthIntake, .healthItems, .healthStrength, .assistantPages, .assistantFeed, .assistantView, .assistantViewAction, .assistantViewBlock, .assistantSurfaceStream, .taskPlan, .pluginBadge,
-             .extensionInvalidate, .fsChanged, .extensionOperation, .extensionAuth, .meetingLive, .urgentCall, .savedPrompts, .starredMessages, .assistantNotifications, .assistantWatches, .pushGrading, .assistantSettings,
-             .conversationTopics, .textLookupChanged, .navigation, .readSettings: return self
+             .webBundleRevoked, .extensionInvalidate, .fsChanged, .extensionOperation, .extensionAuth, .meetingLive, .urgentCall, .savedPrompts, .starredMessages, .assistantNotifications, .assistantWatches, .pushGrading, .assistantSettings, .modelProfile,
+             .conversationTopics, .textLookupChanged, .navigation, .uiPlacementsChanged, .readSettings: return self
         }
     }
 }
@@ -523,7 +565,7 @@ final class LiveConnection {
     @ObservationIgnored private(set) var extensionStreamFeatures: Set<String>?
     @ObservationIgnored private var extensionStreamObservers: [UUID: (ExtensionStreamSignal) -> Void] = [:]
 
-    enum ExtensionStreamSignal { case hello(Set<String>), frame(Data), hostInteraction(Interaction), disconnected }
+    enum ExtensionStreamSignal { case hello(Set<String>), frame(Data), hostInteraction(Interaction), bundle(ServerEvent), disconnected }
     func observeExtensionStream(_ observer: @escaping (ExtensionStreamSignal) -> Void) -> UUID {
         let id = UUID(); extensionStreamObservers[id] = observer; return id
     }
@@ -560,6 +602,11 @@ final class LiveConnection {
         if case .interaction(let interaction) = event, interaction.toolName == "extension.ui" {
             notifyExtensionStreams(.hostInteraction(interaction))
         }
+        switch event {
+        case .webBundleRevoked?, .extensionInvalidate?, .extensionOperation?:
+            if let event { notifyExtensionStreams(.bundle(event)) }
+        default: break
+        }
         // Private trees never enter ServerEvent, the broadcast cursor, replay or a different connection.
         if let data, data.range(of: Data(#""extension_ui_stream""#.utf8)) != nil,
            FrameMeta.decode(data).type == "extension_ui_stream" { notifyExtensionStreams(.frame(data)) }
@@ -572,10 +619,23 @@ final class LiveConnection {
     /// Round trip of the last answered ping.
     private(set) var rtt: TimeInterval?
     /// The hub turned the socket's credential down (401 on the handshake): a revoked device, or a pairing token past its
-    /// grace (docs/protocol/protocol.md「临时配对」). Retrying alone will not fix it; the app says Pairing Expired (ConnectionStatus) and
+    /// grace (docs/protocol/protocol.md「Temporary pairing」). Retrying alone will not fix it; the app says Pairing Expired (ConnectionStatus) and
     /// tries again only slowly (`rejectedRetry`). Cleared once a socket opens, and by `connect` (paired again).
     private(set) var rejected = false { didSet { if rejected != oldValue { onChange?() } } }
     static let rejectedRetry: TimeInterval = 60
+    /// Retained incompatibility from WS admission rejection (6-field hello + error + close 1008) or HTTP 409
+    /// `app_too_old` / `hub_too_old`. Survives disconnect and halts automatic reconnect until explicit retry or new pairing.
+    private(set) var incompatible: HubCompat = .ok { didSet { if incompatible != oldValue { onChange?() } } }
+    /// Server-provided explanation for the retained incompatibility, when available.
+    private(set) var incompatibleMessage: String?
+    /// Diagnostic 6-field hello sent before WS admission close 1008, retained after disconnect.
+    private(set) var rejectedHello: HubHello?
+    /// Numeric app build used to classify a diagnostic hello locally (defaults to this bundle's `CFBundleVersion`).
+    @ObservationIgnored var appBuild: Int = RequestClientMetadata.current.appBuild ?? 0
+    /// Client protocol version used to classify a diagnostic hello locally.
+    @ObservationIgnored var clientProtocol: Int = HubCompat.clientProtocol
+    /// Minimum Hub protocol version used to classify a diagnostic hello locally.
+    @ObservationIgnored var minHubProtocol: Int = HubCompat.minHubProtocol
     /// Cloudflare Access in front of the hub turned the last handshake away (docs/operations/network.md "Behind
     /// Cloudflare Access"); kept through the retries, cleared once a socket opens or by `connect`.
     private(set) var accessBlocked: CloudflareAccessError?
@@ -584,6 +644,8 @@ final class LiveConnection {
     /// The socket went while connected and is not back yet (docs/operations/hub-restart.md): nil once it is, or after
     /// `disconnect`.
     private(set) var drop: LinkDrop?
+    /// The connected socket the app is replacing itself, until the new one says hello (`ws.switch`, #38434).
+    private(set) var switching: LinkSwitch?
     /// Within the drop's grace (8 s, 30 s after the hub said it was restarting): the app keeps looking connected and
     /// writes keep trying instead of waiting in the outbox. Off once connected again, or when the grace runs out.
     private(set) var inGrace = false { didSet { if inGrace != oldValue { onChange?() } } }
@@ -611,8 +673,13 @@ final class LiveConnection {
     @ObservationIgnored var usesSessionList = false
     /// The full app connection owns a credential-scoped counts cache.
     @ObservationIgnored var usesCountsView = false
+    @ObservationIgnored var usesUIPlacements = false
     @ObservationIgnored var prepareConnection: ((ServerConfig) async -> Void)?
     @ObservationIgnored var onEvent: ((ServerEvent) -> Void)?
+    /// Peer component broadcasts that have no built-in ServerEvent. Payloads stay on the socket.
+    @ObservationIgnored var onUnhandledTopic: ((String) -> Void)?
+    /// Opaque relay frames are deliberately kept out of the shared `Envelope`; the relay session validates the whole JSON.
+    @ObservationIgnored var onDeviceRelayFrame: ((Data) -> Void)?
     /// The state or `stalled` changed.
     @ObservationIgnored var onChange: (() -> Void)?
     @ObservationIgnored var prepareEvent: (@Sendable (ServerEvent) -> Void)?
@@ -665,7 +732,10 @@ final class LiveConnection {
     @ObservationIgnored var suspended = false
 
     func connect(_ config: ServerConfig) {
-        if config != self.config { cursor = EventCursor() } // another hub or pairing: its stream is not ours
+        if config != self.config {
+            cursor = EventCursor() // another hub or pairing: its stream is not ours
+            clearIncompatibility()
+        }
         self.config = config
         backoff = 1
         rejected = false
@@ -673,7 +743,7 @@ final class LiveConnection {
         open()
     }
 
-    /// The device traded the token this socket uses (`old`, its pairing token) for its own (docs/protocol/protocol.md「临时配对」):
+    /// The device traded the token this socket uses (`old`, its pairing token) for its own (docs/protocol/protocol.md「Temporary pairing」):
     /// the same address or route goes on with `new`, at once while it is up (the hub cuts the old one's sockets after a
     /// short grace). The broadcast stream stays ours: it is the same hub. False when the socket is not on `old`.
     @discardableResult
@@ -710,25 +780,69 @@ final class LiveConnection {
     }
 
     /// Reconnect now if the socket is down (e.g. app came to foreground).
+    /// Halts automatic reconnect while the hub has rejected this client as incompatible.
     func ensureConnected() {
-        guard config != nil else { return }
+        guard config != nil, incompatible == .ok else { return }
         if state != .connected && state != .connecting { backoff = 1; open() }
     }
 
     /// The network came back or the user asked: try right away instead of after the backoff (up to 20 s), and also
     /// replace an attempt that hangs. A socket that works is left alone.
-    func reconnectNow() {
+    /// Pass `force: true` only for an explicit user-triggered retry (e.g. "Retry Now") to re-check after updating.
+    func reconnectNow(force: Bool = false) {
         guard config != nil else { return }
+        if incompatible != .ok {
+            guard force else { return }
+            clearIncompatibility()
+        }
         backoff = 1
-        if state != .connected || stalled { open() }
+        if state != .connected || stalled { open(replacing: .stalled) }
     }
 
     /// The group's center answers again while the socket is on a member (AppModel.watchCenter): open a new socket,
-    /// which asks `route` first and so goes to the center. Nothing while suspended or with no route to ask.
+    /// which asks `route` first and so goes to the center. Nothing while suspended, incompatible or with no route to ask.
     func reroute() {
-        guard config != nil, route != nil, !suspended else { return }
+        guard config != nil, route != nil, !suspended, incompatible == .ok else { return }
         backoff = 1
-        open()
+        open(replacing: .route)
+    }
+
+    /// Records an HTTP 409 `app_too_old` / `hub_too_old` refusal from Hub admission, retaining the update prompt
+    /// and halting automatic reconnect loops.
+    func reportHTTPIncompatibility(_ compat: HubCompat, message: String? = nil) {
+        guard compat != .ok else { return }
+        recordIncompatibility(compat, message: message)
+        generation += 1
+        cancelRoute()
+        task?.cancel(with: .goingAway, reason: nil)
+        task = nil
+        local?.close()
+        local = nil
+        personaContracts = false
+        trust(.untrusted)
+        endDrop()
+        stalled = false
+        nextTry = nil
+        state = .failed(incompatibleMessage ?? compat.defaultFailureMessage)
+    }
+
+    private func recordIncompatibility(_ compat: HubCompat, message: String?) {
+        guard compat != .ok else { return }
+        if let trimmed = message?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty {
+            incompatibleMessage = trimmed
+        }
+        if incompatible != compat { incompatible = compat }
+    }
+
+    private func clearIncompatibility() {
+        incompatibleMessage = nil
+        rejectedHello = nil
+        if incompatible != .ok { incompatible = .ok }
+    }
+
+    /// Classifies a 6-field WS admission rejection hello (no `hub_id`, no `features`, incompatible protocol/build).
+    private func diagnosticRejectionCompat(for hello: HubHello) -> HubCompat? {
+        HubCompat.diagnosticRejection(for: hello, appBuild: appBuild, clientProtocol: clientProtocol, minHubProtocol: minHubProtocol)
     }
 
     /// The network path changed (Wi-Fi to cellular): a socket on the old interface goes quiet without failing. Ping
@@ -784,8 +898,11 @@ final class LiveConnection {
     var waitingForRouteForTests: Int { routeWaiters.count }
     #endif
 
-    private func open() {
+    /// Opens a socket, closing the one there is. Replacing a connected one starts a switch (`reason`: why the app does
+    /// it) that its successor's hello ends.
+    private func open(replacing reason: LinkSwitch.Reason = .config) {
         guard let config, !suspended else { return }
+        if state == .connected, drop == nil, switching == nil { switching = LinkSwitch(at: .now, reason: reason) }
         personaContracts = false
         trust(.untrusted)
         generation += 1
@@ -823,6 +940,14 @@ final class LiveConnection {
         }
     }
 
+    /// A drop is over: the socket that went while connected said hello again (the app's telemetry, `SDKLink`), with the
+    /// drop and the attempts it took. A socket the app closed itself (the app went to the background, signed out) ends
+    /// its drop without it.
+    static var dropEnded: ((LinkDrop, Int) -> Void)?
+    /// A socket the app replaced while it was connected (a better route, a stalled link, another address) said hello
+    /// on its new connection (the app's telemetry, `SDKLink`, #38434).
+    static var switchEnded: ((LinkSwitch) -> Void)?
+
     /// The hub `route` picked for the next attempt.
     @ObservationIgnored var onRoute: ((ServerConfig) -> Void)?
     /// What an attempt came to at the address it went to (#11390): `answers` once it connects, and when it fails before
@@ -832,13 +957,22 @@ final class LiveConnection {
     /// When the current attempt began (`open`, before its route is picked): what `onAttempt` reports belongs to it.
     @ObservationIgnored private var attemptBegan = Date()
 
+    /// Updates the active socket config's SPKI pins in place after an authenticated `wsHello` confirms rotation.
+    func updateActivePins(_ pin: HubTLSPin?, next: HubTLSPin?) {
+        guard var current = config else { return }
+        current.spkiPin = pin
+        current.spkiPinNext = next
+        config = current
+    }
+
     private func openSocket(_ given: ServerConfig, _ gen: Int) {
         let config = credential?(given) ?? given
         if config != given { self.config = config }
         var comps = URLComponents(url: config.url.appending(path: "/api/v1/ws"), resolvingAgainstBaseURL: false)!
         comps.scheme = config.url.scheme?.lowercased() == "https" ? "wss" : "ws"
         comps.queryItems = Self.queryItems(cursor, sessionList: usesSessionList, extensionStream: usesExtensionUIStream, sessionLive: true,
-                                           todoReceipts: Self.asksTodoReceipts(RequestClientMetadata.current), countsView: usesCountsView)
+                                           todoReceipts: Self.asksTodoReceipts(RequestClientMetadata.current), countsView: usesCountsView,
+                                           uiPlacements: usesUIPlacements)
         var req = URLRequest(url: HubTransport.resolve(comps.url!, hub: config.url))
         config.authorize(&req)
         req.setValue(LanguageStore.shared.launched, forHTTPHeaderField: "Accept-Language")
@@ -924,13 +1058,14 @@ final class LiveConnection {
     /// the hub knows it from the upgrade on, so a write it takes before the hello's answer still says Processing), and
     /// where to resume the broadcasts from once a hello gave a stream.
     nonisolated static func queryItems(_ cursor: EventCursor, sessionList: Bool = false, extensionStream: Bool = false, sessionLive: Bool = false,
-                                       todoReceipts: Bool = false, countsView: Bool = false) -> [URLQueryItem] {
+                                       todoReceipts: Bool = false, countsView: Bool = false, uiPlacements: Bool = false) -> [URLQueryItem] {
         var features = ["sessions_delta", "extension_operations", "managers", "desktops_link", HubNaming.feature]
         if extensionStream { features.append("extension_ui_stream_v1") }
         if sessionLive { features.append("session_live") }
         if sessionList { features += ["sessions_list", SessionListChanges.feature] }
         if todoReceipts { features.append(SendReceipt.todoFeature) }
         if countsView { features.append(CountsViewMessage.feature) }
+        if uiPlacements { features.append(UIPlacementHello.feature) }
         if helloFeatures(RequestClientMetadata.current).contains(approvalMirrorsFeature) { features.append(approvalMirrorsFeature) }
         return [URLQueryItem(name: "features", value: features.joined(separator: ","))] + cursor.queryItems
     }
@@ -994,6 +1129,7 @@ final class LiveConnection {
 
     private func receive(_ t: URLSessionWebSocketTask, _ gen: Int) {
         let prepare = prepareEvent
+        let readsUnhandledTopics = onUnhandledTopic != nil
         t.receive { [weak self, prepare] result in
             // Decode here, off the main thread: session lists are large and arrive every second while agents
             // work (decoding them on the main thread showed up in scrolling profiles).
@@ -1002,55 +1138,116 @@ final class LiveConnection {
             case .success(.data(let d)): d
             default: nil
             }
-            let event = data.flatMap(ServerEvent.decode)
             let meta = data.map(FrameMeta.read) ?? FrameMeta()
+            let isDeviceRelay = Self.deviceRelayFrameTypes.contains(meta.type)
+            let event = isDeviceRelay ? nil : data.flatMap(ServerEvent.decode)
+            let admissionError = data.flatMap(ServerEvent.decodeAdmissionError)
+            let topic = event == nil && !isDeviceRelay && readsUnhandledTopics && meta.type.isEmpty ? data.map(FrameMeta.decode)?.type : meta.type
             if let data { DevProbe.frame(type: meta.type, bytes: data.count) }
             if let event { prepare?(event) }
             Task { @MainActor in
                 guard let self, gen == self.generation else { return }
                 switch result {
                 case .success:
-                    self.lastHeard = .now
-                    let first = self.state != .connected
-                    if first { self.endDrop() }
-                    if meta.type != "extension_ui_stream" { self.note(meta) } // private sessions have no broadcast cursor
-                    if case .hello(let hello)? = event { self.heard(hello) }
-                    if first {
-                        DevProbe.socket(.connected)
-                        if let on = self.config { self.onAttempt?(on, .answers, self.attemptBegan) }
-                        self.state = .connected
-                        self.sayHello()
-                        self.backoff = 1
-                        self.rejected = false
-                        self.accessBlocked = nil
-                        self.onConnected?()
-                    }
-                    self.extensionStreamFrame(data, event: event)
-                    if let event, self.passes(event) { self.onEvent?(event) }
+                    self.handleFrame(data: data, event: event, admissionError: admissionError, meta: meta, topic: topic)
                     self.receive(t, gen)
                 case .failure(let err):
-                    DevProbe.socket(.dropped)
-                    let attempt = self.state != .connected // not a drop: this attempt never connected
-                    self.personaContracts = false
-                    self.trust(.untrusted)
-                    let planned = self.restartNotice || (!self.closedQuiet && t.closeCode == .goingAway)
-                    self.dropped(restart: planned)
-                    // The handshake's answer: 401 is the hub refusing this credential, not the hub being away.
-                    let refused = (t.response as? HTTPURLResponse)?.statusCode == 401
-                    if refused != self.rejected { self.rejected = refused }
-                    // Cloudflare Access in front of the hub turned the handshake away: say so, not a generic failure.
-                    let access = CloudflareAccess.blocked(t.response) ? CloudflareAccessError(tokenSent: self.config?.access != nil) : nil
-                    if access != self.accessBlocked { self.accessBlocked = access }
-                    self.state = .failed(refused ? String(localized: "The hub doesn't accept this device's credentials (401)")
-                                         : access?.localizedDescription ?? err.localizedDescription)
-                    self.stalled = false
-                    if attempt, let on = self.config {
-                        self.onAttempt?(on, refused || access != nil ? HubOutcome.refusedHandshake : HubOutcome(failure: err), self.attemptBegan)
-                    }
-                    self.scheduleReconnect(gen)
+                    let closeReason = t.closeReason.flatMap { String(data: $0, encoding: .utf8) }
+                    self.handleSocketFailure(err, gen: gen, response: t.response, closeCode: t.closeCode, closeReason: closeReason)
                 }
             }
         }
+    }
+
+    private func handleFrame(data: Data?, event: ServerEvent?, admissionError: (compat: HubCompat, message: String?)?,
+                             meta: FrameMeta, topic: String?) {
+        lastHeard = .now
+        if let admissionError {
+            recordIncompatibility(admissionError.compat, message: admissionError.message)
+            return
+        }
+        if case .hello(let hello)? = event, meta.eventStream == nil, let rejection = diagnosticRejectionCompat(for: hello) {
+            // 6-field diagnostic hello before admission error + close 1008: record and wait for the error/close frames
+            // without transitioning to `.connected`, sending `client_hello`, or triggering `onConnected` HTTP storms.
+            rejectedHello = hello
+            recordIncompatibility(rejection, message: nil)
+            return
+        }
+        let first = state != .connected
+        if first {
+            if let ended = drop, config?.isDemo != true { Self.dropEnded?(ended, max(1, tries + fastTries)) }
+            if let replaced = switching, config?.isDemo != true { Self.switchEnded?(replaced) }
+            endDrop()
+        }
+        if meta.type != "extension_ui_stream" { note(meta) } // private sessions have no broadcast cursor
+        if case .hello(let hello)? = event {
+            heard(hello)
+            rejectedHello = nil
+            let compat = HubCompat.of(hello, appBuild: appBuild, clientProtocol: clientProtocol, minHubProtocol: minHubProtocol)
+            if compat == .ok { clearIncompatibility() }
+        }
+        if first {
+            if config?.isDemo != true {
+                DevProbe.socket(.connected)
+                if let on = config { onAttempt?(on, .answers, attemptBegan) }
+            }
+            state = .connected
+            sayHello()
+            backoff = 1
+            rejected = false
+            accessBlocked = nil
+            onConnected?()
+        }
+        extensionStreamFrame(data, event: event)
+        if Self.deviceRelayFrameTypes.contains(meta.type), let data {
+            onDeviceRelayFrame?(data)
+        }
+        if let event, passes(event) { onEvent?(event) }
+        if event == nil, !Self.deviceRelayFrameTypes.contains(meta.type), let topic, !topic.isEmpty { onUnhandledTopic?(topic) }
+    }
+
+    /// Handles a WebSocket close/failure, honoring WS close 1008 (`policyViolation`) admission rejections
+    /// without scheduling automatic reconnects when incompatible.
+    func handleSocketFailure(_ err: Error, gen: Int, response: URLResponse?,
+                             closeCode: URLSessionWebSocketTask.CloseCode, closeReason: String?,
+                             fallbackMessage: String? = nil) {
+        guard gen == generation else { return }
+        if config?.isDemo != true { DevProbe.socket(.dropped) }
+        let attempt = state != .connected // not a drop: this attempt never connected
+        personaContracts = false
+        trust(.untrusted)
+        if closeCode == .policyViolation, let compat = HubCompat(errorCode: closeReason?.trimmingCharacters(in: .whitespacesAndNewlines)) {
+            recordIncompatibility(compat, message: incompatibleMessage)
+        }
+        if incompatible != .ok {
+            endDrop()
+            rejected = false
+            accessBlocked = nil
+            stalled = false
+            nextTry = nil
+            state = .failed(incompatibleMessage ?? incompatible.defaultFailureMessage)
+            if attempt, let on = config, !on.isDemo {
+                onAttempt?(on, .refusedHandshake, attemptBegan)
+            }
+            return // never auto-reconnect an incompatible client/hub
+        }
+        let planned = restartNotice || (!closedQuiet && closeCode == .goingAway)
+        // the heartbeat's own 1001 on a socket gone quiet is no close frame from the hub: no code then
+        dropped(restart: planned, closeCode: closedQuiet || closeCode == .invalid ? nil : closeCode.rawValue,
+                errorCode: (err as NSError).code)
+        // The handshake's answer: 401 is the hub refusing this credential, not the hub being away.
+        let refused = (response as? HTTPURLResponse)?.statusCode == 401
+        if refused != rejected { rejected = refused }
+        // Cloudflare Access in front of the hub turned the handshake away: say so, not a generic failure.
+        let access = CloudflareAccess.blocked(response) ? CloudflareAccessError(tokenSent: config?.access != nil) : nil
+        if access != accessBlocked { accessBlocked = access }
+        state = .failed(refused ? String(localized: "The hub doesn't accept this device's credentials (401)")
+                        : access?.localizedDescription ?? fallbackMessage ?? err.localizedDescription)
+        stalled = false
+        if attempt, let on = config, !on.isDemo {
+            onAttempt?(on, refused || access != nil ? HubOutcome.refusedHandshake : HubOutcome(failure: err), attemptBegan)
+        }
+        scheduleReconnect(gen)
     }
 
     /// Demo Mode: no network, no heartbeat; the made-up hub's messages arrive like a socket's.
@@ -1072,28 +1269,16 @@ final class LiveConnection {
         socket.open(deliver: { [weak self] data in
             guard let self, gen == self.generation else { return }
             let event = ServerEvent.decode(data)
+            let admissionError = ServerEvent.decodeAdmissionError(data)
             let meta = FrameMeta.read(data)
             if let event { prepare?(event) }
-            let first = self.state != .connected
-            if first { self.endDrop() }
-            if meta.type != "extension_ui_stream" { self.note(meta) }
-            if case .hello(let hello)? = event { self.heard(hello) }
-            if first {
-                self.state = .connected
-                self.sayHello()
-                self.onConnected?()
-            }
-            self.lastHeard = .now
-            self.extensionStreamFrame(data, event: event)
-            if let event, self.passes(event) { self.onEvent?(event) }
+            let topic = event == nil && self.onUnhandledTopic != nil && meta.type.isEmpty ? FrameMeta.decode(data).type : meta.type
+            self.handleFrame(data: data, event: event, admissionError: admissionError, meta: meta, topic: topic)
         }, dropped: { [weak self] in
             guard let self, gen == self.generation else { return }
-            self.personaContracts = false
-            self.trust(.untrusted)
-            self.dropped(restart: self.restartNotice)
-            self.state = .failed(String(localized: "Connection lost"))
-            self.stalled = false
-            self.scheduleReconnect(gen)
+            self.handleSocketFailure(URLError(.networkConnectionLost), gen: gen, response: nil,
+                                     closeCode: .invalid, closeReason: nil,
+                                     fallbackMessage: String(localized: "Connection lost"))
         })
     }
 
@@ -1127,11 +1312,11 @@ final class LiveConnection {
 
     /// The socket failed. One that was connected starts a drop and its grace (a planned restart: the longer one);
     /// a failed attempt during a drop keeps it.
-    private func dropped(restart: Bool) {
+    private func dropped(restart: Bool, closeCode: Int? = nil, errorCode: Int? = nil) {
         restartNotice = false
         closedQuiet = false
         if drop == nil, state == .connected {
-            let d = LinkDrop(at: .now, restart: restart)
+            let d = LinkDrop(at: .now, restart: restart, closeCode: closeCode, errorCode: errorCode)
             drop = d
             fastTries = 0
             tries = 0
@@ -1155,8 +1340,10 @@ final class LiveConnection {
         }
     }
 
+    /// The drop, and a switch under way, are over: answered by a hello, or given up (`disconnect`, an incompatible hub).
     private func endDrop() {
         drop = nil
+        switching = nil
         graceOver = false
         inGrace = false
         restartNotice = false
@@ -1164,6 +1351,7 @@ final class LiveConnection {
     }
 
     private func scheduleReconnect(_ gen: Int) {
+        guard incompatible == .ok else { nextTry = nil; return }
         var delay: TimeInterval
         if let drop {
             let since = Date.now.timeIntervalSince(drop.at)
@@ -1196,6 +1384,7 @@ final class LiveConnection {
         let client = RequestClientMetadata.current
         var features = Self.helloFeatures(client)
         if usesCountsView { features.append(CountsViewMessage.feature) }
+        if usesUIPlacements { features.append(UIPlacementHello.feature) }
         if followsMessaging { features.append(Self.larkViaMessagingFeature) }
         send(["type": "client_hello", "locale": LanguageStore.shared.launched,
               "features": features,
@@ -1242,6 +1431,8 @@ final class LiveConnection {
     /// Main-conversation display copies are sent only to clients that deduplicate their aggregate views.
     nonisolated static let approvalMirrorsFeature = "approval_mirrors"
 
+    private static let deviceRelayFrameTypes: Set<String> = ["device_relay_call", "device_relay_cancel"]
+
     func send(_ object: [String: Any]) {
         if let local {
             local.receive(object)
@@ -1251,6 +1442,11 @@ final class LiveConnection {
               let data = try? JSONSerialization.data(withJSONObject: object),
               let s = String(data: data, encoding: .utf8) else { return }
         task.send(.string(s)) { _ in }
+    }
+
+    func sendDeviceRelayData(_ data: Data) {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+        send(object)
     }
 
     func send<T: Encodable>(encodable: T) {

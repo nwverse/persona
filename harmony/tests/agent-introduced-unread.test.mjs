@@ -15,7 +15,7 @@ registerHooks({
   resolve(spec, ctx, next) {
     if (spec === 'libpersona_core_ohos.so') return { url: 'agent-intro-core:', shortCircuit: true };
     if (ctx.parentURL?.endsWith('/AgentWorkspace.ets') && spec === './Wire') return { url: new URL('./Wire.ets', ctx.parentURL).href, shortCircuit: true };
-    if (ctx.parentURL?.includes('/entry/src/main/ets/')) { const u = new URL(spec, ctx.parentURL); u.pathname += ['/SessionRelations', '/Wire', '/AgentActivityGroups', '/AgentRepositoryPlace', '/MachineDashboard', '/InteractionDecision', '/AgentViews', '/AgentViewWire'].some((n) => u.pathname.endsWith(n)) ? '.ets' : /\.[a-z]+$/i.test(u.pathname) ? '' : '.ts'; return { url: u.href, shortCircuit: true }; }
+    if (ctx.parentURL?.includes('/entry/src/main/ets/')) { const u = new URL(spec, ctx.parentURL); u.pathname += ['/SessionRelations', '/Wire', '/AgentActivityGroups', '/AgentRepositoryPlace', '/MachineDashboard', '/InteractionDecision', '/AgentViews', '/AgentViewWire', '/VoiceLintWire'].some((n) => u.pathname.endsWith(n)) ? '.ets' : /\.[a-z]+$/i.test(u.pathname) ? '' : '.ts'; return { url: u.href, shortCircuit: true }; }
     return next(spec, ctx);
   },
   load(url, ctx, next) {
@@ -34,7 +34,10 @@ const row = (id, state, extra = {}) => ResourceRow.from({ session_id: id, machin
 test('AgentWorkspace filters agent-introduced Unread via persona-core-ohos and supports reveal', async () => {
   const repo = { async call(p) { return p === '/api/v1/pins' ? { spaces: [], sessions: [] } : p === '/api/v1/mutes' ? { spaces: [], sessions: [], allowed: [] } : { ok: true }; } };
   const client = {
-    connected: true, demo: false, sessionsReady: true, hideAgentIntroducedUnread: false, hideAgentIntroducedUnreadSupported: true, profile: { id: 'hub', manager: 'work' }, features: [],
+    connected: true, demo: false, sessionsReady: true, hideAgentIntroducedUnread: false, hideAgentIntroducedUnreadSupported: true,
+    get broadHideAgentIntroducedUnread() { return this.hideAgentIntroducedUnread; },
+    hasAnyQuietUnreadActive() { return this.hideAgentIntroducedUnread; },
+    profile: { id: 'hub', manager: 'work' }, features: [],
     sessions: [row('u1', 'unread'), row('a1', 'unread', { agent_introduced: true }), row('a2', 'unread', { is_subagent: true }), row('n1', 'needs_you', { agent_introduced: true })],
     machines: [ResourceRow.from({ id: 'm1', manager: 'work', name: 'Studio', online: true, trust: 'personal' }, 'machine')],
     selected: new ResourceRow(), repo: () => repo, scope: () => 'hub:work', connectionGeneration: () => 1, owns: (g, s) => g === 1 && s === 'hub:work', target: (r) => JSON.stringify(['hub:work', r.kind, r.machine, r.id]), machineName: () => 'Studio', shortPath: (p) => p, operationBlocked: () => false, loadView: async () => '', saveView: async () => {}, directoryOwners() { return [this]; }, groupName: () => 'Hub', directoryOwnerFor() { return this; }, refreshDirectory: async () => {}, refresh: async () => {},

@@ -6,19 +6,22 @@
 // A list read from the agent takes seconds the first time, so what was read is kept per computer, launcher and host for the
 // page's life: the pill and a later opening show the last list at once, and an opening reads every list again behind it
 // (the session's own first, at most three at a time).
+// Forgetting a typed model ID and whether an Agent's engine can switch, which only the model panels use, are in
+// lib/session-model-more.ts and load with them.
 import { useEffect, useLayoutEffect, useRef, useSyncExternalStore } from "react";
 import { t } from "../i18n";
 import { ApiError, credentialOwner, errorText, onCredentialChange } from "./api";
 import { agentId, sessionAgent } from "./agent-kind";
-import { modelShort } from "./context-usage";
+import { modelDisplayName, withoutContextQualifier } from "./model-display";
 import { isExecutionProviderId } from "./execution-id";
-import { sessionCan, activityOf, stateOf } from "./format";
+import { activityOf, stateOf } from "./format";
 import { runsAssistant, type AssistantLauncher } from "./assistant-chat";
 import { SUPERVISE_PURPOSE } from "./background-supervisor";
 import {
-  defaultModel, effortOfModel, effortVariantBase, forgetCustomModel, LAUNCHER_DEFAULT_MODEL_ID, launcherModels, listedModel, machineLaunchers, modelName, withoutCustom, withoutEffortQualifier, type AgentModel, type LauncherDefault, type LauncherModels, type UnavailableLauncher,
-} from "./launcher-models";
-import { canSwitchModel, isCurrentModel, namesWholeModel, rowModelIds, sessionLauncher } from "./model-switch";
+  defaultModel, effortOfModel, effortVariantBase, LAUNCHER_DEFAULT_MODEL_ID, launcherModels, listedModel, machineLaunchers, modelName, withoutCustom, withoutEffortQualifier,
+} from "./launcher-model-reads";
+import type { AgentModel, LauncherDefault, LauncherModels, UnavailableLauncher } from "./launcher-models";
+import { canSwitchModel, isCurrentModel, namesWholeModel, rowModelIds, sessionLauncher, stoppedClaudeModes } from "./model-switch";
 import { hasEffortOnly, hasModes } from "./session-actions";
 import { speedId } from "./session-speed";
 import type { Launcher, Session } from "./types";
@@ -90,8 +93,10 @@ function refreshHealthModels(msg: unknown): void {
   }
 }
 type CatalogScope = { owner: string; manager?: string };
-const catalogScope = (purpose?: "assistant"): CatalogScope => ({ owner: credentialOwner(),
-  manager: (purpose === "assistant" ? chosenManager() : null) ?? (defaultKnown() ? defaultManager() : undefined) });
+const catalogScope = (purpose?: "assistant", defaultManagerOnly = false): CatalogScope => ({
+  owner: credentialOwner(),
+  manager: (purpose === "assistant" && !defaultManagerOnly ? chosenManager() : null) ?? (defaultKnown() ? defaultManager() : undefined),
+});
 const launcherKeyParts = (mid: string, launcher: string, scope: CatalogScope) =>
   [scope.owner, scope.manager ?? "", mid, launcher];
 const listKey = (mid: string, launcher: string, purpose?: "assistant", scope = catalogScope(purpose), host = "") =>
@@ -99,8 +104,8 @@ const listKey = (mid: string, launcher: string, purpose?: "assistant", scope = c
 const machineKey = (mid: string, scope = catalogScope()) => JSON.stringify([scope.owner, scope.manager ?? "", mid]);
 
 /** The assistant's catalog scope, once a manager is picked or the roster has settled (including the old-hub fallback). */
-export function assistantCatalogScope(): string | undefined {
-  const scope = catalogScope("assistant");
+export function assistantCatalogScope(defaultManagerOnly = false): string | undefined {
+  const scope = catalogScope("assistant", defaultManagerOnly);
   return scope.manager ? JSON.stringify(scope) : undefined;
 }
 export const agentCatalogScope = (): string => JSON.stringify(catalogScope());
@@ -113,8 +118,8 @@ export function useModelLists(): number {
   return useSyncExternalStore(subscribe, () => version, () => version);
 }
 
-export const modelList = (mid: string, launcher: string, purpose?: "assistant", host?: string): ModelList =>
-  !launcher || isExecutionProviderId(launcher) ? {} : (lists.get(listKey(mid, launcher, purpose, undefined, host)) ?? {});
+export const modelList = (mid: string, launcher: string, purpose?: "assistant", host?: string, defaultManagerOnly = false): ModelList =>
+  !launcher || isExecutionProviderId(launcher) ? {} : (lists.get(listKey(mid, launcher, purpose, catalogScope(purpose, defaultManagerOnly), host)) ?? {});
 
 /** The launchers of `mid` as last read; undefined before the first answer. */
 export const machineLauncherList = (mid: string): Launcher[] | undefined => machines.get(machineKey(mid))?.launchers;
@@ -132,9 +137,9 @@ const assistantReads = new Map<string, Promise<void>>();
 
 /** The Persona chats' launchers of `mid` as last read (`info` undefined before the first answer), plus the in-flight
  *  read's identity for a caller that must know whether its refresh joined that exact request. */
-export const assistantLaunchers = (mid: string): { info?: AssistantLaunchers; loading?: boolean; error?: string; read?: Promise<void> } => ({
-  ...(assistantMachines.get(machineKey(mid, catalogScope("assistant"))) ?? {}),
-  read: assistantReads.get(machineKey(mid, catalogScope("assistant"))),
+export const assistantLaunchers = (mid: string, defaultManagerOnly = false): { info?: AssistantLaunchers; loading?: boolean; error?: string; read?: Promise<void> } => ({
+  ...(assistantMachines.get(machineKey(mid, catalogScope("assistant", defaultManagerOnly))) ?? {}),
+  read: assistantReads.get(machineKey(mid, catalogScope("assistant", defaultManagerOnly))),
 });
 
 const mainDefaults = new Map<string, LauncherDefault | null>();
@@ -183,8 +188,8 @@ function readPurposeDefault(mid: string, purpose: string, defaults: Map<string, 
 }
 
 /** Reads them: once (a pill that needs the default), or `again` behind the ones shown (an opening of the panel). */
-export function readAssistantLaunchers(mid: string, o: { again?: boolean } = {}): Promise<void> {
-  const scope = catalogScope("assistant");
+export function readAssistantLaunchers(mid: string, o: { again?: boolean; defaultManagerOnly?: boolean } = {}): Promise<void> {
+  const scope = catalogScope("assistant", Boolean(o.defaultManagerOnly));
   const key = machineKey(mid, scope);
   const reading = assistantReads.get(key);
   if (reading) return reading;
@@ -278,9 +283,9 @@ function slot(first: boolean): Promise<() => void> {
 }
 
 /** Reads a launcher's list once, `again` on opening, or with `refresh` to skip the computer's cache. */
-export function readModels(mid: string, launcher: string, o: { again?: boolean; first?: boolean; purpose?: "assistant"; host?: string; refresh?: boolean } = {}): Promise<void> {
+export function readModels(mid: string, launcher: string, o: { again?: boolean; first?: boolean; purpose?: "assistant"; host?: string; refresh?: boolean; defaultManagerOnly?: boolean } = {}): Promise<void> {
   if (!launcher || isExecutionProviderId(launcher)) return Promise.resolve();
-  const scope = catalogScope(o.purpose);
+  const scope = catalogScope(o.purpose, Boolean(o.defaultManagerOnly));
   const key = listKey(mid, launcher, o.purpose, scope, o.host);
   const reading = reads.get(key);
   if (reading) return reading.promise;
@@ -354,54 +359,6 @@ export function readForPanel(mid: string, own: string, host?: string): void {
   });
 }
 
-/** Forgets an ID typed before (#1644): off the list at once, back where it was when the hub says no. "": done; else why not. */
-export async function forgetModel(mid: string, launcher: string, id: string, purpose?: "assistant", host?: string): Promise<string> {
-  if (!launcher || isExecutionProviderId(launcher)) return "";
-  const scope = catalogScope(purpose);
-  const sharedKey = JSON.stringify(launcherKeyParts(mid, launcher, scope));
-  const pending = forgetting.get(sharedKey) ?? new Map<string, ModelForget>();
-  const existing = pending.get(id);
-  if (existing) return existing.promise;
-  if (!lists.get(listKey(mid, launcher, purpose, scope, host))?.list) return "";
-  const prefix = sharedKey.slice(0, -1) + ",";
-  const keys = () => [...lists.keys()].filter((key) => key.startsWith(prefix));
-  const mutation: ModelForget = {
-    restore: new Map(),
-    promise: Promise.resolve().then(async () => {
-      try {
-        if (scope.owner !== credentialOwner()) return "";
-        await forgetCustomModel(mid, launcher, id, { manager: scope.manager });
-        return "";
-      } catch (e) {
-        for (const key of keys()) {
-          reads.get(key)?.hidden.delete(id);
-          const now = lists.get(key);
-          const restore = mutation.restore.get(key);
-          if (now?.list && restore) lists.set(key, { ...now, list: restore(now.list) });
-        }
-        changed();
-        return t("composer.forget_failed", { id, error: errorText(e) });
-      } finally {
-        pending.delete(id);
-        if (!pending.size) forgetting.delete(sharedKey);
-      }
-    }),
-  };
-  pending.set(id, mutation);
-  forgetting.set(sharedKey, pending);
-  for (const key of keys()) {
-    const current = lists.get(key);
-    if (current?.list) {
-      const removed = withoutCustom(current.list, id);
-      mutation.restore.set(key, removed.restore);
-      lists.set(key, { ...current, list: removed.list });
-    }
-    reads.get(key)?.hidden.add(id);
-  }
-  changed();
-  return mutation.promise;
-}
-
 // ── the session's model, from what was read ──────────────────────────────────
 
 /** The catalog host for a session owned by an AGY companion runtime. Its session has no terminal host. */
@@ -412,31 +369,29 @@ export function sessionModelHost(s: Session): "agy" | undefined {
 /** The engine a session runs (AgentMark ids: claude, codex, agy…; one of Paseo's providers is that provider, grok…). */
 export const sessionEngine = (s: Session): string => agentId(sessionAgent(s).agent);
 
-/** The hub moves a running Agent between Claude Code and Codex with the user's next message (#5054,
- *  docs/protocol/protocol.md). */
-export const ENGINE_SWITCH_FEATURE = "engine_switch";
-
-/** Whether `s` may move to the other engine on a hub with ENGINE_SWITCH_FEATURE: a running Claude Code Agent whose model
- *  the app switches in a terminal (as for another launcher, #5035), or a Codex Agent in a terminal (its own row: a Codex
- *  app thread or a runtime's session has a source; a runtime's Claude Code switches its model there, not its engine,
- *  #8142). The node refuses the rest (`switch_unsupported`). */
-export function engineSwitchable(s: Session): boolean {
-  const engine = sessionEngine(s);
-  if (engine === "claude") return !s.source_kind && canSwitchModel(s);
-  return (engine === "codex" || engine === "agy") && !s.assistant && !s.source_kind && Boolean(s.pane_id) && sessionCan(s, "send") && activityOf(s) !== "offline";
-}
-
 /** What the pill and the panel can change on the session now: its model (Claude Code in a terminal, a runtime that says
  *  so), its effort (the composer's chips used to; a Codex thread on its app-server too). Neither: the pill is a label. */
 export function sessionSwitches(s: Session): { model: boolean; effort: boolean } {
   const live = activityOf(s) !== "offline";
+  if (stoppedClaudeModes(s)) {
+    return { model: canSwitchModel(s), effort: s.capabilities?.modes !== false };
+  }
   return { model: canSwitchModel(s), effort: live && (hasModes(s) || hasEffortOnly(s)) };
 }
 
-/** The row of `models` the session runs: the one its model names (an alias or what an alias stands for; the default entry
- *  only when no other row names it); with no model reported yet, the default entry, which is what runs then. An exact
- *  match (any case) is preferred; a gateway's routed echo or other 1M spelling folds to its row only when nothing exact
- *  does (isCurrentModel). */
+/** The model an Agent's pill and panel name: the one picked, never what a gateway's replies report (#26534; those go on
+ *  each reply, ReplyModel). `requested_model` is authoritative when the node sends it: the model the session was last
+ *  asked to run (started with, or picked in the app since), "" for the launcher default. Undefined means an older node
+ *  or an observed session: the transcript's model, else this browser's optimistic launch value. Never substitutes the
+ *  catalog default for a value that is simply unknown. */
+export function sessionDisplayModel(s: Pick<Session, "model" | "requested_model">, displayModel?: string): string | undefined {
+  if (s.requested_model !== undefined) return s.requested_model;
+  return s.model || displayModel;
+}
+
+/** The row of `models` a setup names (an alias or what an alias stands for; the default entry only when no other row
+ *  names it); an empty id or no id at all selects the default entry. An exact match (any case) is preferred; a gateway's
+ *  routed echo or other 1M spelling folds to its row only when nothing exact does (isCurrentModel). */
 export function currentModelRow(models: AgentModel[], model: string | undefined): AgentModel | undefined {
   if (!model) return defaultModel(models);
   const c = model.toLowerCase();
@@ -445,12 +400,12 @@ export function currentModelRow(models: AgentModel[], model: string | undefined)
   return hits.find((m) => !m.default) ?? hits[0];
 }
 
-/** A model ID said briefly where no list names it: Claude's as "opus 5.5", GPT's as their list would; gateway paths keep
- *  their routing prefix so the upstream channel stays visible (#10125). */
+/** A model ID by its name for people where no list names it (#26534, lib/model-display.ts): "Opus 5.5", "GPT-6.2 Sol",
+ *  "Seed Ultrafast", without a gateway's route or a context-window marker. The ID itself is in the model's details
+ *  (the panel's row, the reply's model label, Session info), never the label. */
 export function modelLabel(id: string): string {
   const trimmed = id.trim();
-  const claude = modelShort(trimmed);
-  return claude !== trimmed ? claude : modelName({ id: trimmed });
+  return modelDisplayName(trimmed) || trimmed;
 }
 
 /** A model by the name its list gives it on a row of its own ("Opus 5.5"; never Claude Code's `default` entry, which
@@ -476,6 +431,10 @@ export function defaultRunsName(list: LauncherModels | null | undefined, fixed?:
   return d.id === LAUNCHER_DEFAULT_MODEL_ID ? "" : modelName(d);
 }
 
+/** The effort a session reports when none is set for its model: the model decides (#26534). The pill and the panel
+ *  say it as no effort, the same as before one was ever set. */
+export const AUTO_EFFORT = "auto";
+
 export function pillModel(row: AgentModel | undefined, active: string | undefined, fallback = active): Pick<PillSetup, "model" | "effort"> {
   if (!row || !namesWholeModel(row, active)) return { model: fallback ? modelLabel(fallback) : undefined };
   // a suffixed id the hub folded into its model's row: the model's own name, at the effort the id carries
@@ -484,7 +443,7 @@ export function pillModel(row: AgentModel | undefined, active: string | undefine
   const base = effortVariantBase(row.id, row.default_effort);
   if (!base) return { model: modelName(row) };
   const name = row.name?.trim() || row.id;
-  return { model: name === row.id ? modelLabel(base) : withoutEffortQualifier(name), effort: row.default_effort };
+  return { model: name === row.id ? modelLabel(base) : withoutContextQualifier(withoutEffortQualifier(name))[0], effort: row.default_effort };
 }
 
 /** One setup as the pill draws it. */
@@ -502,6 +461,8 @@ export interface PillSetup {
   model?: string;
   effort?: string;
   speed?: string;
+  /** A pending setup that waits for the session's turn to end (pending_model, #38181), not for its next message. */
+  queued?: boolean;
 }
 
 /** What the pill says: the engine, the launcher and the model the session runs (its list's name for it once read), the
@@ -531,6 +492,17 @@ export function pendingEngine(s: Session): string {
  *  the engine it leaves: the one picked, else the model's own default. null: none waits. */
 export function pendingView(s: Session, listOf: (launcher: string) => ModelList): PillSetup | null {
   const ps = s.pending_switch;
+  const queued = s.pending_model;
+  if (queued && !queued.error && !ps?.launcher) {
+    const own = sessionLauncher(s);
+    // the model's name and the effort its id carries (an Antigravity variant), as the pill draws the one it runs
+    const shown = pillModel(currentModelRow(listOf(own).list?.models ?? [], queued.model), queued.model);
+    const out: PillSetup = { engine: sessionEngine(s), provider: own, model: queued.model === "default" ? t("chat-modelpill.default_model") : shown.model, queued: s.agent !== "codex" };
+    if (s.agent_label) out.engineLabel = s.agent_label; // named as the pill names the one it runs ("Antigravity", not "agy")
+    const effort = queued.effort || shown.effort;
+    if (effort && effort !== AUTO_EFFORT) out.effort = effort;
+    return out;
+  }
   if (!ps?.launcher || ps.launcher === sessionLauncher(s)) return null;
   const list = listOf(ps.launcher).list;
   const models = list?.models ?? [];
@@ -544,13 +516,18 @@ export function pendingView(s: Session, listOf: (launcher: string) => ModelList)
 }
 
 export function pillView(s: Session, e: ModelList, displayModel?: string): PillView {
-  const active = s.model || displayModel;
-  const row = currentModelRow(e.list?.models ?? [], active);
-  // none reported yet: the model Claude Code's default entry runs, not its "Default (recommended)"
-  const runs = !active && row?.id === LAUNCHER_DEFAULT_MODEL_ID && defaultRunsName(e.list);
-  const out: PillView = { ...(runs ? { model: runs } : pillModel(row, active)), engine: sessionEngine(s), provider: sessionLauncher(s), loading: e.list === undefined && Boolean(e.loading), failed: e.list === undefined && Boolean(e.error) };
+  const active = sessionDisplayModel(s, displayModel);
+  // undefined means unknown, not the catalog default; "" is an explicit request for the launcher default.
+  const row = active === undefined ? undefined : currentModelRow(e.list?.models ?? [], active);
+  // an explicitly requested empty id means the launcher default: name the model its default entry resolves to. Unknown
+  // stays unknown instead of claiming that default for this particular Agent.
+  const runs = active === "" && row?.id === LAUNCHER_DEFAULT_MODEL_ID && defaultRunsName(e.list);
+  // the launcher's default while no list names its model (not read yet, or none): the model its replies name
+  const shown = runs ? { model: runs } : active === "" && !row && s.model ? { model: modelLabel(s.model) } : pillModel(row, active);
+  const out: PillView = { ...shown, engine: sessionEngine(s), provider: sessionLauncher(s), loading: e.list === undefined && Boolean(e.loading), failed: e.list === undefined && Boolean(e.error) };
   if (s.agent_label) out.engineLabel = s.agent_label;
-  if (s.effort && !effortOfModel(row, active)) out.effort = s.effort; // a suffixed id says its effort itself
+  // a suffixed id says its effort itself; "auto" is no effort of its own (the model decides), as before one was set
+  if (s.effort && s.effort !== AUTO_EFFORT && !effortOfModel(row, active)) out.effort = s.effort;
   if (s.service_tier) out.speed = speedId(s.service_tier);
   return out;
 }
@@ -569,3 +546,7 @@ export function resetModelListsForTests(): void {
 
 /** Subscribes to every change of what was read (views/NewAgentModel.tsx useModelList follows one list with it). */
 export const subscribeModelLists = subscribe;
+
+// For lib/session-model-more.ts only: the model panels' half, which loads with the panels rather than with the first
+// screen.
+export { lists, reads, type ModelForget, forgetting, changed, catalogScope, launcherKeyParts, listKey };

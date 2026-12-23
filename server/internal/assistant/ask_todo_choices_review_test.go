@@ -67,12 +67,12 @@ func TestExpiredQuestionDefaultInFlightRemainsReservedAfterClaimExpires(t *testi
 	ix, _ := e.expireWith(strings.Replace(strings.Replace(askDeadlineArgsJSON, "%s", "6h", 1), "%s", "true", 1))
 	todo := e.onlyAskTodo()
 	// A restart can lose the sending goroutine and outlive its claim, but the persisted default still owns the answer.
-	e.s.askTodos.mu.Lock()
-	a := &e.s.askTodos.list[0]
+	e.s.askTodos.Lock()
+	a := &e.s.askTodos.List()[0]
 	a.Deadline, a.DueAt = time.Now().Add(-time.Minute), time.Now().UTC()
 	a.ByDefault, a.ClaimedAt = true, time.Now().Add(-askClaimHold-time.Second)
 	err := e.s.saveAskTodosLocked(context.Background())
-	e.s.askTodos.mu.Unlock()
+	e.s.askTodos.Unlock()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -99,7 +99,7 @@ func TestExpiredQuestionFailedDefaultReturnsToOwnerDespiteNonzeroDueAt(t *testin
 	e.s.askTodoDue(context.Background(), todo.ID, false, time.Now().Add(7*time.Hour))
 	waitFor(t, "the failed default returns its claim to the owner", func() bool {
 		a, _ := e.s.askTodoOf(context.Background(), todo.ID)
-		return !a.DueAt.IsZero() && !a.ByDefault && !a.held(time.Now())
+		return !a.DueAt.IsZero() && !a.ByDefault && !a.Held(time.Now())
 	})
 	again := newAskTodoEnv(t, database)
 	if view := expiredQuestionPayload(again, todo.ID); view.Ask == nil {
@@ -158,7 +158,7 @@ func TestExpiredQuestionClaimedAnswerSurvivesOwnerCloseOrDelete(t *testing.T) {
 				todo := e.onlyAskTodo()
 				interrupt := func() {
 					a, _ := e.s.askTodoOf(context.Background(), todo.ID)
-					if when == "before acceptance commit" && !a.held(time.Now()) ||
+					if when == "before acceptance commit" && !a.Held(time.Now()) ||
 						when == "after acceptance commit" && a.AnsweredAt.IsZero() {
 						t.Fatalf("the owner action must interleave at %s: %+v", when, a)
 					}
@@ -203,7 +203,7 @@ func TestExpiredQuestionClaimedAnswerSurvivesOwnerCloseOrDelete(t *testing.T) {
 
 type beforeExpiredQuestionHistoryRead struct{}
 
-type expiredQuestionHistoryStore struct{ *db.DB }
+type expiredQuestionHistoryStore struct{ DB *db.DB }
 
 func (s *expiredQuestionHistoryStore) InteractionRecord(ctx context.Context, id string) (*db.InteractionRecord, error) {
 	if beforeRead, ok := ctx.Value(beforeExpiredQuestionHistoryRead{}).(func()); ok {
@@ -229,7 +229,7 @@ func TestExpiredQuestionDropWinsBeforeInlineAnswerClaim(t *testing.T) {
 			if err := database.PutSetting(ctx, askTodosKey, []askTodo{a}); err != nil {
 				t.Fatal(err)
 			}
-			e = newAskTodoEnv(t, &expiredQuestionHistoryStore{DB: database})
+			e = newAskTodoEnv(t, overrideDB(database, &expiredQuestionHistoryStore{DB: database}))
 			path := "/api/v1/todos/" + todo.ID
 			dropClaimed := false
 			closeFirst := func() {

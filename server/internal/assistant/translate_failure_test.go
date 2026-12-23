@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/inboxtranslate"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -102,7 +103,7 @@ func TestTranslateSaysAHeldConnectionIsOutOfQuota(t *testing.T) {
 	})
 	for range 2 {
 		status, body := serveJSON(t, s, "POST", "/api/v1/translate/message", "ja", translateReplyRequest)
-		if status != http.StatusTooManyRequests || body["code"] != codeModelQuota || body["error"] != i18n.T(i18n.Ja, "inbox-errors.translation_quota") {
+		if status != http.StatusTooManyRequests || body["code"] != inboxtranslate.CodeModelQuota || body["error"] != i18n.T(i18n.Ja, "inbox-errors.translation_quota") {
 			t.Fatalf("%d %v; want 429 model_quota in Japanese", status, body)
 		}
 	}
@@ -112,14 +113,14 @@ func TestTranslateSaysAHeldConnectionIsOutOfQuota(t *testing.T) {
 }
 
 // translateOnAgy is a service whose Translation use runs an Antigravity launcher on the main chat's computer.
-func translateOnAgy(t *testing.T) (*Service, *runDevs, *usageStore, *logBuffer) {
+func translateOnAgy(t *testing.T) (*Service, *viaDevs, *usageStore, *logBuffer) {
 	t.Helper()
 	f := newFakeHub().withMachine()
 	f.ownModels = true
 	f.devices = []Device{{ID: "server", Name: "Build machine"}}
 	st := &usageStore{downStore: &downStore{memStore: &memStore{}}}
 	s := newServiceOn(t, f, st)
-	devs := &runDevs{}
+	devs := &viaDevs{run: true}
 	s.devs = devs
 	putLaunchers(t, s, models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "anti", Agent: "agy", API: "responses"}})
 	if r := modelRequest(s, "PATCH", models.PurposeTranslate, `{"revision":0,"provider":"launcher.anti","model":"gemini-4-hydrogen-high"}`); r.Code != 200 {
@@ -150,12 +151,12 @@ func TestTranslateSaysTheLauncherIsOutOfQuota(t *testing.T) {
 	}
 
 	status, body := serveJSON(t, s, "POST", "/api/v1/translate/message", "zh-Hans", translateReplyRequest)
-	if status != http.StatusTooManyRequests || body["code"] != codeModelQuota || body["error"] != want {
+	if status != http.StatusTooManyRequests || body["code"] != inboxtranslate.CodeModelQuota || body["error"] != want {
 		t.Fatalf("%d %v; want 429 model_quota naming the launcher", status, body)
 	}
 	s.waitWorkEvents()
 	got := logs.String()
-	if strings.Contains(got, "result=ok") || !strings.Contains(got, `route=cli provider="launcher.anti" model="m-run" result=error`) ||
+	if strings.Contains(got, "result=ok") || !strings.Contains(got, `ERROR model_usage purpose=translate operation= route=cli provider=launcher.anti model=m-run result=error`) ||
 		!strings.Contains(got, "Individual quota reached") {
 		t.Errorf("the model_usage line counts a quota line as an answer:\n%s", got)
 	}

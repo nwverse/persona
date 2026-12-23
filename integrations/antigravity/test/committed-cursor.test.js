@@ -71,19 +71,24 @@ test('AGY session.items exposes committed_to_seq during active synthetic turns a
   update({ sessionUpdate: 'tool_call', toolCallId: 'tc2', title: 'read_file', rawInput: { AbsolutePath: '/tmp/b' } })
   update({ sessionUpdate: 'tool_call_update', toolCallId: 'tc2', status: 'completed', rawOutput: 'contents-b' })
 
-  const liveTail = await until('synthetic liveSteps inflate to_seq past 8', async () => {
+  const liveTail = await until('synthetic liveSteps inflate to_seq past exported 6', async () => {
     const page = await node.peer.call('session.items', { session_id: SESSION, limit: 1, lazy_images: true })
-    return page.to_seq >= 9 ? page : null
+    return page.to_seq >= 7 ? page : null
   }, 5_000)
 
-  assert.ok(liveTail.to_seq >= 9, `expected inflated live to_seq >= 9, got ${liveTail.to_seq}`)
+  assert.ok(liveTail.to_seq >= 7, `expected inflated live to_seq >= 7, got ${liveTail.to_seq}`)
   assert.equal(liveTail.committed_to_seq, 2, 'committed_to_seq stays anchored at the exported prefix before liveSteps')
   assert.ok(liveTail.history, 'live tail reports a history generation')
 
-  // Incremental after_seq reads omit committed_to_seq so streaming pagination stays untouched.
+  // Incremental after_seq reads carry the same watermark, so a forward reader can tell the live projection apart.
   const liveAfter = await node.peer.call('session.items', { session_id: SESSION, after_seq: 0, lazy_images: true })
-  assert.equal(liveAfter.committed_to_seq, undefined)
+  assert.equal(liveAfter.committed_to_seq, 2)
   assert.equal(liveAfter.to_seq, liveTail.to_seq)
+  const liveUser = liveAfter.items.find((it) => it.client_msg_id === 'app-busy-1')
+  assert.ok(liveUser && liveUser.seq > liveAfter.committed_to_seq, 'the live USER_INPUT lies above the watermark')
+  // A bounded range read stays without it.
+  const ranged = await node.peer.call('session.items', { session_id: SESSION, from_seq: 1, through_seq: 2, lazy_images: true })
+  assert.equal(ranged.committed_to_seq, undefined)
 
   // Assistant uses an empty older page to verify the same source generation.
   const generation = await node.peer.call('session.items', { session_id: SESSION, before_seq: 1, limit: 1, lazy_images: true })

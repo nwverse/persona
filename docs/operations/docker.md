@@ -1,6 +1,6 @@
 # Running the hub with Docker (NAS and similar)
 
-The product is Persona. The migrated version's binary is `personad` (`personad` still works), and the default runtime directory is `~/.persona` (`~/.persona` still works). The `.env` / compose variables in this doc keep the old names used in the actual templates; migrated `PERSONA_*` variables take precedence, and `PERSONA_*` keep working. The user in the image, the database role / database name, containers, and persistent volumes must not be renamed after the product; see [Configuration and compatibility](config.md#命名与兼容).
+The product is Persona. The migrated version's binary is `personad` (`personad` still works), and the default runtime directory is `~/.persona` (`~/.persona` still works). The `.env` / compose variables in this doc keep the old names used in the actual templates; migrated `PERSONA_*` variables take precedence, and `PERSONA_*` keep working. The user in the image, the database role / database name, containers, and persistent volumes must not be renamed after the product; see [Configuration and compatibility](config.md#naming-and-configuration).
 
 There are two ways to deploy the hub, with the same features. Pick one based on the hub machine:
 
@@ -71,8 +71,8 @@ It shares the hub's data folder (mounted at both of the hub container's paths) a
 
 Every run first builds the amd64 image and runs a smoke test with compose (health check, pairing, tailcat key, web app, owner and permissions of `hub.json`); only if that passes is it pushed.
 
-The repo is private, so images on ghcr are private by default too: on the NAS, first run `docker login ghcr.io` (username is the GitHub account, password a Personal Access Token with
-`read:packages`; if the NAS's Docker config isn't in the default location, use `docker --config <dir> login`). You can also make it public in the repo's
+The GHCR package may be private: if it requires authentication, on the NAS first run `docker login ghcr.io` (username is the GitHub account, password a Personal Access Token with
+`read:packages`; if the NAS's Docker config isn't in the default location, use `docker --config <dir> login`). You can also make the package public in the repository's
 Packages settings. Postgres uses `postgres:18-alpine` from Docker Hub: on networks that can't reach Docker Hub (common in mainland China), set
 `PERSONA_POSTGRES_IMAGE` in `.env` to the same image on a registry mirror or local registry (e.g. `<registry>/library/postgres:18-alpine`).
 
@@ -83,7 +83,7 @@ The image contains:
 - `persona-hub` and `persona-manager`, the same version as personad; WeChat is installed independently from the extension marketplace (`docs/extensions/wechat.md`);
 - `openssh-client`, certificates, time zone data.
 
-The personad in the image ships no skills (like every binary): the assistant's skills live in `~/.persona/skills/` on the machine that runs the assistant (`docs/operations/hub-update.md` ("Taking skills out of the binary")).
+The personad in the image carries only Persona's own redistributable built-in skills (`persona-work`, `persona-office`, `persona-settings`, `persona-views`, `persona-machine-ops`); user skills live in `~/.persona/skills/`, and skills deployed by extensions live in `~/.persona/plugin-skills/` on the machine that runs the assistant (`docs/operations/hub-update.md` ("Skills move out of the binary"), `docs/operations/runtime-layout.md`).
 The hub in the image is on the `docker` channel: it never replaces its own binary, and prompts you to pull when a new image exists (see "Upgrading"). At build time the image name (`ghcr.io/<owner>/<repo>`) is written into the binary;
 `PERSONA_IMAGE` passed in by compose takes precedence.
 
@@ -204,7 +204,7 @@ exemption to pass inside that container. A skipped isolation test fails that che
 | `PUID` / `PGID`, `TZ` | See above (when `PUID` / `PGID` are unset, the owner of `data/` is used) |
 | `PERSONA_IMAGE`, `PERSONA_POSTGRES_IMAGE`, `PERSONA_PORT`, `PERSONA_TLS_PORT` | Used by compose: where to pull the two images from, and which host ports the hub's HTTP / TLS ports map to. `PERSONA_IMAGE` is also passed into the hub container: the hub checks its tags for a newer image (see "Upgrading" below) |
 | `PERSONA_REGISTRY_TOKEN` | For a private image, a token that can read it (GitHub: a Personal Access Token with `read:packages`); the hub uses it to check for new images. Not needed for public images |
-| `PERSONA_POSTGRES_HEALTHCHECK_*`, `PERSONA_HUB_HEALTHCHECK_*`, `PERSONA_POSTGRES_SYNCHRONOUS_COMMIT`, `PERSONA_POSTGRES_WAL_COMPRESSION`, `PERSONA_POSTGRES_CHECKPOINT_TIMEOUT`, `PERSONA_POSTGRES_WAL_WRITER_DELAY`, `PERSONA_LOG_*` | Used by compose: how often the containers are checked, how Postgres flushes its log, and where container logs go; see "Disk writes" below |
+| `PERSONA_POSTGRES_HEALTHCHECK_*`, `PERSONA_HUB_HEALTHCHECK_*`, `PERSONA_POSTGRES_SYNCHRONOUS_COMMIT`, `PERSONA_POSTGRES_WAL_COMPRESSION`, `PERSONA_POSTGRES_CHECKPOINT_TIMEOUT`, `PERSONA_POSTGRES_WAL_WRITER_DELAY`, `PERSONA_POSTGRES_CHECKPOINT_COMPLETION_TARGET`, `PERSONA_POSTGRES_MAX_WAL_SIZE`, `PERSONA_POSTGRES_MAX_CONNECTIONS`, `PERSONA_POSTGRES_SUPERUSER_RESERVED_CONNECTIONS`, `PERSONA_POSTGRES_CLIENT_CONNECTION_CHECK_INTERVAL`, `PERSONA_LOG_*` | Used by compose: how often the containers are checked, Postgres connection/WAL/checkpoint tuning, and where container logs go; see "Disk writes" below |
 
 The native method also honors these variables (e.g. systemd's `Environment=`), but normally doesn't need them.
 
@@ -226,13 +226,18 @@ Some hosts pay heavily for every `fsync`: a NAS volume on a single SSD formatted
 | `PERSONA_POSTGRES_SYNCHRONOUS_COMMIT` | `on` | `off`: a commit returns before its WAL is flushed and the WAL writer flushes in batches. A crash of the machine or of Postgres can lose the last commits (at most three times `wal_writer_delay`: 0.6 s by default, 3 s with `1s`), which the hub had already answered for. The database stays consistent: nothing is corrupted or half-written, it just comes back as of slightly earlier. A clean `docker compose stop` or restart loses nothing |
 | `PERSONA_POSTGRES_WAL_WRITER_DELAY` | `200ms` | How often the WAL writer flushes. With `synchronous_commit=off` this sets how many commits share one flush and how much a crash can lose; with `on` it matters little |
 | `PERSONA_POSTGRES_CHECKPOINT_TIMEOUT` | `15min` | Longest time between checkpoints. After each one, the first change to every page writes the whole page to the WAL (a full page image). Longer: fewer checkpoints and fewer full page images (15 minutes instead of PostgreSQL's 5 halves them on a hub's background writes), at the cost of a longer crash recovery (replaying up to that much WAL, usually seconds on an SSD). Checkpoints still come sooner when `max_wal_size` (1 GB) fills |
+| `PERSONA_POSTGRES_CHECKPOINT_COMPLETION_TARGET` | `0.9` | Fraction of the checkpoint interval over which dirty pages are spread out (PostgreSQL 14+ default is `0.9`), avoiding sharp I/O spikes |
+| `PERSONA_POSTGRES_MAX_WAL_SIZE` | `1GB` | Soft WAL budget before triggering an early checkpoint. Defaults to `1GB` (PostgreSQL's default) so memory-constrained 1 GiB Postgres containers keep bounded dirty-page and recovery footprint |
 | `PERSONA_POSTGRES_WAL_COMPRESSION` | `auto` | Compression of the full page images in the WAL. After a checkpoint, the first change to each page writes the whole 8 KB page to the WAL, and on a personal hub that is most writes: lz4 cuts the WAL of a write to a random page by about a fifth to a half, for a little CPU and no measurable latency. `auto` is `lz4` when the image's PostgreSQL is 15 or later and built with lz4 (`pg_config --configure` lists `--with-lz4`; the official `postgres:18-alpine` is), and `off` otherwise, since PostgreSQL 14 and older, or a build without lz4, would not start with it. `off`, `pglz`, `lz4` or `zstd` is used as given |
+| `PERSONA_POSTGRES_MAX_CONNECTIONS` | `200` | Maximum concurrent client connections (raised from PostgreSQL's default 100 so hub, managers, rolling restarts, and tools have connection headroom without altering `shared_buffers` or `work_mem`) |
+| `PERSONA_POSTGRES_SUPERUSER_RESERVED_CONNECTIONS` | `5` | Connections reserved for superuser diagnostics and emergency maintenance when client slots are busy |
+| `PERSONA_POSTGRES_CLIENT_CONNECTION_CHECK_INTERVAL` | `auto` | How often Postgres polls whether a client waiting on a running query has disconnected. `auto` resolves to `1s` on PostgreSQL 14 and later, and omits the parameter on older PostgreSQL releases that do not support it. Set an explicit interval (or `0` to disable) to override |
 | `PERSONA_LOG_DRIVER` | `json-file` | The containers' log driver: `json-file` or `local` (Docker's compact format, compressed). `docker compose logs` reads both. Other drivers reject the size options below, so the containers would not start |
 | `PERSONA_LOG_MAX_SIZE`, `PERSONA_LOG_MAX_FILE` | `10m`, `3` | Size of one log file and how many are kept per container |
 
-The Postgres settings are passed on its command line (`postgres -c …`), which wins over `ALTER SYSTEM` and `postgresql.conf`: a setting made with `ALTER SYSTEM` is ignored while compose passes the same one. Check what is in effect with `docker compose exec postgres psql -U <user> -c "SELECT name, setting, source FROM pg_settings WHERE name IN ('synchronous_commit', 'wal_compression', 'checkpoint_timeout', 'wal_writer_delay')"` (`source` says `command line`), and drop old ones with `ALTER SYSTEM RESET <name>`. An invalid value stops postgres from starting; `docker compose logs postgres` names it.
+The Postgres settings are passed on its command line (`postgres -c …`), which wins over `ALTER SYSTEM` and `postgresql.conf`: a setting made with `ALTER SYSTEM` is ignored while compose passes the same one. Memory and durability knobs (`shared_buffers`, `work_mem`, `synchronous_commit=on`, `wal_writer_delay=200ms`) remain at PostgreSQL defaults unless explicitly configured. Check what is in effect with `docker compose exec postgres psql -U <user> -c "SELECT name, setting, source FROM pg_settings WHERE name IN ('synchronous_commit', 'wal_compression', 'checkpoint_timeout', 'checkpoint_completion_target', 'max_wal_size', 'wal_writer_delay', 'max_connections', 'superuser_reserved_connections', 'client_connection_check_interval')"` (`source` says `command line`), and drop old ones with `ALTER SYSTEM RESET <name>`. An invalid value stops postgres from starting; `docker compose logs postgres` names it.
 
-**Upgrading to these defaults.** The first `docker compose up -d` with this `compose.yaml` recreates the postgres container, because its command changed: Postgres stops for a few seconds and the hub reconnects by itself. A `.env` that sets `PERSONA_POSTGRES_WAL_COMPRESSION=off` or `PERSONA_POSTGRES_CHECKPOINT_TIMEOUT=5min` keeps that. A database container made outside compose (by `scripts/deploy/db.sh`, `personad hub setup` or a manager's own database) is never recreated: those made from now on start with `-c wal_compression=lz4 -c checkpoint_timeout=15min`, and an existing one can switch without a restart:
+**Upgrading to these defaults.** The first `docker compose up -d` with this `compose.yaml` recreates the postgres container, because its command changed: Postgres stops for a few seconds and the hub reconnects by itself. A `.env` that sets `PERSONA_POSTGRES_WAL_COMPRESSION=off` or `PERSONA_POSTGRES_CHECKPOINT_TIMEOUT=5min` keeps that. A database container made outside compose (by `scripts/deploy/db.sh`, `personad hub setup` or a manager's own database) is never recreated: those made from now on start with `wal_compression=lz4`, `checkpoint_timeout=15min`, `checkpoint_completion_target=0.9`, `max_wal_size=1GB`, `max_connections=200`, `superuser_reserved_connections=5`, and `client_connection_check_interval=1s`, and an existing one can switch without a restart:
 
 ```sh
 docker exec -i <container> psql -U <user> -d <database> <<'SQL'
@@ -295,7 +300,9 @@ To switch to a new image without refusing client connections:
 4. Activates the standby slot (`personad hub switch --to <idle> --hub-only`); `edge` unholds queued connections as soon as the new slot reports ready.
 5. Automatically unholds or restarts the previous slot if stopping or activation fails.
 
-Add `--with-manager` to also roll the `manager` container gracefully after the hub cutover succeeds.
+Add `--with-manager` to also roll the `manager` container unconditionally after the hub cutover succeeds, or `--manager-if-changed` to roll `manager` only when its running image ID or Compose configuration hash differs from the target (leaving long-running extensions untouched on hub-only or unchanged-manager switches). You can pin the `manager` image independently with `PERSONA_MANAGER_IMAGE` in `.env` or `--manager-image <ref>`, and run `./switch.sh --reload-manager` (alias for `--manager-only`) to drain and recreate `manager` alone.
+
+Every `switch.sh` invocation automatically acquires a per-deployment host maintenance lock (waiting up to `--lock-wait`, default 300 s, printing the active holder while queued, and reclaiming stale locks left by dead same-host processes). Wrap standalone extension upgrades or maintenance commands with `./switch.sh --run-locked --lock-label <name> -- <command...>` so hub cutovers, manager reloads, and extension maintenance serialize automatically without manual handoffs.
 
 ## Upgrading
 
@@ -326,7 +333,7 @@ A new image doesn't change how the built-in manager runs on an existing install.
 
 ### SSH tunnel to a hub on the same host
 
-The iOS and macOS apps can reach the hub through an SSH server ([network.md](network.md#经-ssh-隧道连-hub直连不通时的后备)). When that server is the Docker host itself and the tunnel target is a port compose publishes (`127.0.0.1:18660`), the connection reaches the container through docker-proxy, and the hub sees it come from the container's gateway: public, as above. The tunnel is plaintext, so every request through it gets `403 tls_required`, although **Test connection and save** succeeds; the hub logs `api: plaintext from <gateway>, this container's gateway …` (at most every 10 minutes). To let the tunnel in:
+The iOS and macOS apps can reach the hub through an SSH server ([network.md](network.md#connecting-to-hub-through-ssh-fallback-when-direct-access-fails)). When that server is the Docker host itself and the tunnel target is a port compose publishes (`127.0.0.1:18660`), the connection reaches the container through docker-proxy, and the hub sees it come from the container's gateway: public, as above. The tunnel is plaintext, so every request through it gets `403 tls_required`, although **Test connection and save** succeeds; the hub logs `api: plaintext from <gateway>, this container's gateway …` (at most every 10 minutes). To let the tunnel in:
 
 1. Publish both ports on loopback only, so that nothing but the host itself reaches the gateway through them: `PERSONA_PORT=127.0.0.1:18660` and `PERSONA_TLS_PORT=127.0.0.1:18662` in `.env`, then `docker compose up -d`.
 2. Find the gateway of the hub's network: `docker network inspect jarvis_default --format '{{(index .IPAM.Config 0).Gateway}}'` (the compose project is `jarvis` unless `PERSONA_COMPOSE_PROJECT` names another). To keep it from changing when the network is recreated, give the network a fixed `subnet` in `compose.yaml` (`networks: default: ipam: config: [{subnet: …}]`).
@@ -387,8 +394,6 @@ With the two common ways of setting up a reverse proxy on a NAS, the source seen
 
 - **Calling hub APIs on the NAS** works the same way: `curl http://127.0.0.1:18660/…` is treated as public internet; use the LAN address instead, or call from inside the container
   (`docker compose exec hub wget -qO- --header "Authorization: Bearer <token>" http://127.0.0.1:18660/api/v1/machines`).
-
-<a id="docker-desktop--orbstack-的明文连接"></a>
 
 ### Plaintext connections on Docker Desktop / OrbStack
 

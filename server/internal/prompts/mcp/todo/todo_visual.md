@@ -1,14 +1,27 @@
-Refresh your assigned todo's adaptive UI v14 canvas at meaningful progress, blocker, or verification points, not every turn. The server derives the todo, provenance, and source revision; todo_id is only an optional matching assertion. View <=32 KiB, declarative UI v14 only: no html, pages, secrets, image refs, or row/tile controls. summary is mandatory for text_only/legacy; in text_only do not generate, keeping summary/timeline. Returns {todo_id, stale, updated_at} or the real error.{{template "shared/mcp_language" .}}
+Refresh your assigned todo's UI v14 canvas only at meaningful progress, blockers or verification. First call `todo_decisions`; compose from its current todo fields, decisions, blockers, observations and exact `material_revision` as `expected_hash`. Never pair older facts with a last-second token: after any change, recompose from a fresh read; the server rejects stale tokens. It derives todo/provenance/source revision. summary is mandatory for text_only/legacy; in text_only do not generate. Returns {todo_id, stale, updated_at} or the real error.{{template "shared/mcp_language" .}}
 
 ```json
 {
   "type": "object",
   "additionalProperties": false,
-  "required": ["view", "summary"],
+  "required": ["view", "summary", "expected_hash"],
   "properties": {
-    "todo_id": {"type": "string", "description": "Optional assertion of your currently assigned todo; any other todo is refused."},
-    "view": {"type": "object", "description": "A single-canvas declarative UI v14 View, <=32 KiB. No html, pages, secret fields, image refs, or row/tile controls."},
-    "summary": {"type": "string", "minLength": 1, "description": "Current plain-text conclusion and next step, always available in text_only mode."}
+    "todo_id": {"type": "string", "description": "Optional check for your assigned todo (others refused)."},
+    "expected_hash": {"type": "string", "minLength": 1, "description": "Exact material_revision from todo_decisions (stale rejected)."},
+    "view": {
+      "type": "object",
+      "description": "UI v14 View <=32 KiB: sections contain items of typed components; no canvas wrapper. rows only in a table. type=text requires text (string or $expr object). Minimal: {\"sections\":[{\"items\":[{\"type\":\"text\",\"text\":\"Done\"}]}]}. No html/pages/secrets/image refs/controls.",
+      "required": ["sections"],
+      "properties": {
+        "sections": {"type": "array", "items": {"type": "object", "required": ["items"], "properties": {
+          "items": {"type": "array", "minItems": 1, "items": {"type": "object", "required": ["type"], "properties": {
+            "type": {"type": "string"},
+            "text": {"type": ["string", "object"], "description": "Required for type=text: non-empty text or BindableString $expr."}
+          }}}
+        }}}
+      }
+    },
+    "summary": {"type": "string", "minLength": 1, "description": "Plain-text conclusion and next step (shown in text_only)."}
   }
 }
 ```

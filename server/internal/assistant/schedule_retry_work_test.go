@@ -56,6 +56,7 @@ func TestRestoredScheduledRetryRearmsOnWorkReadError(t *testing.T) {
 			_, node, w := newDelayedRetryFixture(t, st)
 			next := newServiceOn(t, node, st)
 			next.schedule().SetTurnPoll(10 * time.Millisecond)
+			next.schedule().SchedState().RetryWait = 250 * time.Millisecond // 5 s (pinned in the component) shortened: the margin the rearmed, unclaimed check below runs in, then waited out
 			if phase == "after claim" {
 				// The first validation sees a working turn. It ends before cancellation is revalidated under the claim.
 				var firstRead atomic.Bool
@@ -81,7 +82,9 @@ func TestRestoredScheduledRetryRearmsOnWorkReadError(t *testing.T) {
 				return err == nil && len(doc.Waits) == 1 && doc.Waits[0].Dispatch != nil && doc.Waits[0].Dispatch.RunID != ""
 			})
 			node.answerNode(DeviceSessionGet, nil)
-			node.setItems(proto.Item{ID: "work-retry-reply", Role: "assistant", Kind: proto.KindText, Text: "Done"})
+			retryPrompt, _ := node.lastSend(t)["text"].(string)
+			node.setItems(proto.Item{ID: "work-retry-prompt", Role: "user", Kind: proto.KindText, Text: retryPrompt},
+				proto.Item{ID: "work-retry-reply", Role: "assistant", Kind: proto.KindText, Text: "Done"}, turnDurationItem())
 			node.setSessions("server", proto.Session{MachineID: "server", SessionID: "s1", Assistant: true, Cwd: "/assistant",
 				Status: proto.StatusDone, State: proto.StateIdle, LastText: "Done", UpdatedAt: time.Now()})
 			waitFor(t, "the recovered retry to complete", func() bool {

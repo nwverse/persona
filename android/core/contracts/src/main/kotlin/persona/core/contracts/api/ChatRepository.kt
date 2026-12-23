@@ -54,6 +54,10 @@ data class ChatSnapshot(
     val retrying: Boolean = false,
     /** True while a bounded short-backoff auto-retry timer is armed for a retryable `/items` failure. */
     val autoRetryPending: Boolean = false,
+    /** Incremented each time an authoritative (non-fallback) latest/reload page commits for this chat. */
+    val pageEpoch: Long = 0L,
+    /** True when live pushes or incremental catch-up items arrived after the last authoritative latest page. */
+    val liveUpdatedAfterPage: Boolean = false,
 )
 
 interface ChatRepository {
@@ -63,6 +67,8 @@ interface ChatRepository {
     suspend fun loadOlder(session: SessionKey)
     /** Explicitly retries loading the latest `/items` page (cancelling any pending auto-retry backoff). */
     suspend fun retryLatest(session: SessionKey) = Unit
+    /** Bounded full-page reread to confirm an apparently empty settled turn without flashing retry banners. */
+    suspend fun confirmLatest(session: SessionKey) = Unit
     /** One read-only page of an earlier engine's transcript. Null only when the hub explicitly reports it gone. */
     suspend fun earlierEnginePage(session: SessionKey, beforeSeq: Int?): ItemsResponse? =
         throw UnsupportedOperationException("Earlier engine history unavailable")
@@ -72,11 +78,30 @@ interface ChatRepository {
     suspend fun expandFold(session: SessionKey, fromSeq: Int, toSeq: Int): List<Item>
 
     /**
+     * One `from_seq..through_seq` page for lazily expanding a server-side `scope="background"` fold (#35466), requested
+     * with `fold_work=1`. The returned [ItemsResponse.more] drives continuation; the caller keeps the expanded items
+     * in session memory only. Defaults to unsupported for repositories without a range read.
+     */
+    suspend fun loadBackgroundFoldPage(session: SessionKey, fromSeq: Int, throughSeq: Int): ItemsResponse =
+        throw UnsupportedOperationException("Background fold expansion unavailable")
+
+    /**
+     * Opt this session's latest / `before_seq` list reads into `fold_background=1` (default-folded main and
+     * direction conversations, #35466). Best-effort hint: repositories without the switch ignore it. Suspend so
+     * multi-hub wrappers can route to the owning stack's repository like [expandFold] / [loadRange].
+     */
+    suspend fun setBackgroundFoldRequest(session: SessionKey, enabled: Boolean) = Unit
+
+    /**
      * Items in `[fromSeq, throughSeq]` for search in chat, without opening the fold in the transcript
      * (`GET …/items?from_seq=&through_seq=`, the same pages [expandFold] reads). Empty where a repository
      * cannot read a range on its own.
      */
     suspend fun loadRange(session: SessionKey, fromSeq: Int, throughSeq: Int): List<Item> = emptyList()
+
+    /** One authorized page of the history generation named by a compact handoff. */
+    suspend fun handoffRangePage(session: SessionKey, fromSeq: Int, throughSeq: Int, history: String?): ItemsResponse =
+        throw UnsupportedOperationException("Handoff source unavailable")
 
     /** Implementations fetch authenticated bytes; presentation owns decoding and caching. */
     suspend fun loadImage(session: SessionKey, itemId: String): ByteArray =

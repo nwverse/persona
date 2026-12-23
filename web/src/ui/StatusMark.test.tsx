@@ -3,6 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { STATE_LABEL } from "../lib/state-labels";
 import { foldedCounts } from "../lib/folded-counts";
 import type { AgentState, StatusMarkState, Session } from "../lib/types";
+import { Icon } from "./icons";
 import { markOf, StateTally, StatusMark, type MarkShape } from "./StatusMark";
 
 const ALL = Object.keys(STATE_LABEL) as StatusMarkState[];
@@ -65,11 +66,19 @@ describe("folded counts", () => {
     const html = renderToStaticMarkup(<StateTally counts={counts} />);
     expect([...html.matchAll(/<span aria-hidden="true" data-state="(\w+)">/g)].map((m) => m[1])).toEqual(["working", "bg_waiting"]);
     expect(html).toContain('data-shape="wait"');
-    expect(html).toContain('d="M12 7v5l3 2"'); // the clock, as the chat's running bar has it
+    expect(html).toContain(renderToStaticMarkup(<Icon name="clock" />).match(/<path d="[^"]+"/)![0]); // the clock's hands, as the chat's running bar has them
     const mark = renderToStaticMarkup(<StatusMark state="working" waiting />);
     expect(mark).toContain('aria-label="后台等待中"');
     expect(mark).not.toContain("busy");
     expect(renderToStaticMarkup(<StatusMark state="idle" waiting />)).toContain('data-shape="dot"'); // only a working state waits
+
+    const starting = renderToStaticMarkup(<StatusMark state="working" starting />);
+    expect(starting).toContain('data-shape="ring"');
+    expect(starting).toContain('data-state="starting"');
+    expect(starting).toContain("var(--status-working)");
+    expect(starting).toContain('aria-label="启动中"');
+    expect(starting).not.toContain("busy");
+    expect(renderToStaticMarkup(<StatusMark state="idle" starting />)).toContain('data-shape="dot"');
   });
 
   it("shows needs you first, then working, then done, a monospace count beside each mark", () => {

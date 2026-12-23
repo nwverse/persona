@@ -1,11 +1,15 @@
-// Paths in messages as links (docs/web/web.md "File paths in messages"): images open full screen, and other paths open in
-// the file panel at their line. Plain text (a user's message) through PathText; Markdown (an answer) through
+// Paths in messages as links (docs/web/web.md "File paths in messages"): images open full screen, HTML reports in a tab,
+// and other paths in the file panel at their line. Plain text (a user's message) through PathText; Markdown (an answer) through
 // rehypePathLinks, which also links a code span that is a whole path (`src/a.ts:12`).
 import { Children, cloneElement, isValidElement, memo, useMemo, useState, type ReactElement, type ReactNode } from "react";
 import { fileDownloadURL } from "../lib/api";
-import { isImagePath, isMachineRef, resolveRef } from "../lib/files";
+import { BASE } from "../lib/base";
+import { isImagePath, resolveRef } from "../lib/files";
+import { htmlFileViewPath, isHtmlFilePath, machinePath } from "../lib/machine-route";
 import { openPanel, useReadOnlyFile, type Panel } from "../lib/panel";
-import { codePathRef, findPathRefs, splitAtRefs, uniquePaths, type PathRef } from "../lib/path-refs";
+import { fileOpenRoutePath } from "../lib/url-sign-reads";
+import { useReviewSourceContext } from "./review-source-context";
+import { PATH_LINE_END, findPathRefs, splitAtRefs, uniquePaths, type PathRef } from "../lib/path-refs";
 import { pathStat, usePathLinks } from "../lib/path-presence";
 import { FileImagePreview } from "../views/chat/FileImagePreview";
 import { FileGlyph } from "../views/session/files/file-glyph";
@@ -15,7 +19,7 @@ type FilePanel = Extract<Panel, { kind: "file" }>;
 const graphemes = typeof Intl.Segmenter === "function" ? new Intl.Segmenter(undefined, { granularity: "grapheme" }) : undefined;
 
 /** Keep the glyph with the first letter across line breaks, including in formatted Markdown labels. */
-function prefixGlyph(children: ReactNode, glyph: ReactNode): ReactNode {
+export function prefixGlyph(children: ReactNode, glyph: ReactNode): ReactNode {
   let placed = false;
   function prefix(nodes: ReactNode): ReactNode {
     return Children.map(nodes, (node) => {
@@ -39,17 +43,27 @@ function prefixGlyph(children: ReactNode, glyph: ReactNode): ReactNode {
 }
 
 /** Activates the app's preview; ⌘ / Ctrl / middle click is the browser's (the raw file). */
-export function openPathRef(e: React.MouseEvent, mid: string, cwd: string | undefined, path: string, line?: number, readOnly?: boolean, open: (file: FilePanel) => void = openPanel) {
+export function openPathRef(e: React.MouseEvent, mid: string, cwd: string | undefined, path: string, line?: number, readOnly?: boolean, sid?: string, open: (file: FilePanel) => void = openPanel) {
   if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
   e.preventDefault();
-  open({ kind: "file", mid, path: resolveRef(cwd ?? "", path) || path, cwd, line, ...(readOnly ? { readOnly: true } : {}) });
+  open({ kind: "file", mid, path: resolveRef(cwd ?? "", path) || path, cwd, line, ...(sid ? { sid } : {}), ...(readOnly ? { readOnly: true } : {}) });
 }
 
-export function MachinePathLink({ mid, cwd, path, line, readOnly, title, detected, children }: {
+/** Where a path link points for the browser itself: tokenless SPA route (HTML reports open in the sandboxed tab viewer;
+ *  directories open the machine file browser; other files open via `/file?...` which signs on load). */
+export function pathHref(mid: string, cwd: string | undefined, path: string, line?: number, kind?: string) {
+  const resolved = resolveRef(cwd ?? "", path) || path;
+  if (!line && (!kind || kind === "file") && isHtmlFilePath(resolved)) return htmlFileViewPath(mid, resolved);
+  if (kind === "dir") return BASE + machinePath(mid, { subview: "files", path: resolved });
+  return fileOpenRoutePath(fileDownloadURL(mid, resolved, cwd, { inline: true }));
+}
+
+export function MachinePathLink({ mid, cwd, path, line, sid, readOnly, title, detected, children }: {
   mid: string;
   cwd?: string;
   path: string;
   line?: number;
+  sid?: string;
   readOnly?: boolean;
   title?: string;
   detected?: boolean;
@@ -58,28 +72,29 @@ export function MachinePathLink({ mid, cwd, path, line, readOnly, title, detecte
   const [preview, setPreview] = useState<FilePanel | null>(null);
   const resolved = resolveRef(cwd ?? "", path) || path;
   // Authored Markdown links keep their label and can use the same stat answer as a path named in the text.
-  const statPath = detected ? path : path.split(/[?#]/, 1)[0];
+  const statPath = detected ? path : path.split(/[?#]/, 1)[0].replace(PATH_LINE_END, "");
   const kind = pathStat(mid, cwd ?? "", statPath)?.kind;
+  const html = !line && (!kind || kind === "file") && isHtmlFilePath(resolved);
   const showGlyph = detected || kind === "file" || kind === "dir";
   return (
     <>
       <a
-        href={fileDownloadURL(mid, resolved, cwd, { inline: true })}
+        href={pathHref(mid, cwd, path, line, kind)}
         title={title ?? (showGlyph ? path : undefined)}
         target="_blank"
         rel="noreferrer noopener"
         aria-label={detected ? title : undefined}
         className={showGlyph ? "path-link" : undefined}
-        onClick={(e) => openPathRef(e, mid, cwd, path, line, readOnly, (file) => {
+        onClick={html ? undefined : (e) => openPathRef(e, mid, cwd, path, line, readOnly, sid, (file) => {
           const kind = pathStat(mid, cwd ?? "", statPath)?.kind;
           if (isImagePath(file.path) && (!kind || kind === "file")) setPreview(file);
-          else openPanel(file);
+          else openPanel(file, { playVideo: true });
         })}
       >
         {showGlyph ? prefixGlyph(children, <FileGlyph name={kind === "denied" ? "" : resolved} dir={kind === "dir"} inline />) : children}
       </a>
       {preview && preview.path === resolved && (
-        <FileImagePreview mid={preview.mid} cwd={preview.cwd} path={preview.path} onClose={() => setPreview(null)} onOpenFile={() => openPanel(preview)} />
+        <FileImagePreview mid={preview.mid} cwd={preview.cwd} pictures={[{ path: preview.path }]} onClose={() => setPreview(null)} onOpenFile={() => openPanel(preview)} />
       )}
     </>
   );
@@ -100,6 +115,7 @@ export type PathTextProps = { text: string | (string | ReactElement)[]; mid?: st
 /** Plain text with verified paths linked, including the text on both sides of inline references. */
 export const PathText = memo(function PathText({ text, mid, cwd, readOnly }: PathTextProps) {
   const inheritedReadOnly = useReadOnlyFile();
+  const sourceCtx = useReviewSourceContext();
   const ro = Boolean(readOnly || inheritedReadOnly);
   const entries = useMemo(() => (typeof text === "string" ? [text] : text).map((part) =>
     typeof part === "string" ? { part, refs: mid ? findPathRefs(part) : [] } : part), [text, mid]);
@@ -121,6 +137,7 @@ export const PathText = memo(function PathText({ text, mid, cwd, readOnly }: Pat
             cwd={cwd}
             path={ref.path}
             line={ref.line}
+            sid={sourceCtx.assistant ? sourceCtx.sid : undefined}
             readOnly={ro || undefined}
             title={source.slice(ref.start, ref.end)}
             detected
@@ -134,12 +151,12 @@ export const PathText = memo(function PathText({ text, mid, cwd, readOnly }: Pat
 });
 
 // A command option's value is meaningful as written, even when it links to a file.
-function optionValue(text: string) {
+export function optionValue(text: string) {
   return /(?:^|\s)-{1,2}[a-zA-Z][\w-]*(?:=|\s+)["'`]?$/.test(text);
 }
 
 // Compare suffixes on directory boundaries. Keep the original separators in the label, including Windows backslashes.
-function pathNames(paths: string[]) {
+export function pathNames(paths: string[]) {
   const all = [...new Set(paths)].map((path) => [path, path.replaceAll("\\", "/")] as const);
   return new Map(all.map(([path, normalized]) => {
     let at = normalized.lastIndexOf("/") + 1;
@@ -152,61 +169,4 @@ function pathNames(paths: string[]) {
 
 function pathLabel(text: string, ref: PathRef, name?: string) {
   return name ? name + text.slice(ref.start + ref.path.length, ref.end) : text.slice(ref.start, ref.end);
-}
-
-// ── Markdown ──────────────────────────────────────────────
-
-// The little of hast this needs.
-type HNode = { type: string; tagName?: string; value?: string; properties?: Record<string, unknown>; children?: HNode[] };
-
-/**
- * A rehype plugin: text naming a path `linkable` says yes to becomes a link (href the path, data-line its line), and
- * so does a code span that is one. Links, code blocks and formulas are left alone.
- */
-export function rehypePathLinks(linkable: (path: string) => boolean, file: (path: string) => boolean) {
-  return () => (tree: HNode) => {
-    const links: { path: string; text: HNode; start: number }[] = [];
-    walk(tree, linkable, (ref, text, code, keepLabel) => {
-      const title = text.slice(ref.start, ref.end);
-      const child = code?.children?.[0] ?? { type: "text", value: title };
-      if (!keepLabel && isMachineRef(ref.path) && file(ref.path)) links.push({ path: ref.path, text: child, start: code ? ref.start : 0 });
-      return { type: "element", tagName: "a", properties: { href: ref.path, dataLine: ref.line, title, dataPathLink: true }, children: [code ?? child] };
-    });
-    const names = pathNames(links.map((link) => link.path));
-    for (const { path, text, start } of links) {
-      text.value = text.value!.slice(0, start) + names.get(path) + text.value!.slice(start + path.length);
-    }
-  };
-}
-
-function walk(node: HNode, linkable: (path: string) => boolean, anchor: (ref: PathRef, text: string, code?: HNode, keepLabel?: boolean) => HNode) {
-  if (!node.children) return;
-  const out: HNode[] = [];
-  for (const [i, c] of node.children.entries()) {
-    if (c.type === "text" && c.value) {
-      const parts = splitAtRefs(c.value, findPathRefs(c.value), linkable);
-      if (parts.length === 1) out.push(c);
-      else for (const p of parts) if (typeof p === "string") p && out.push({ type: "text", value: p });
-      else out.push(anchor(p, c.value, undefined, optionValue(c.value.slice(0, p.start))));
-      continue;
-    }
-    if (c.type !== "element" || c.tagName === "a" || c.tagName === "pre" || isMath(c)) {
-      out.push(c);
-      continue;
-    }
-    if (c.tagName === "code") {
-      const text = c.children?.[0]?.value ?? "";
-      const ref = codePathRef(text);
-      out.push(ref && linkable(ref.path) ? anchor(ref, text, c, optionValue(node.children[i - 1]?.value ?? "")) : c);
-      continue;
-    }
-    walk(c, linkable, anchor);
-    out.push(c);
-  }
-  node.children = out;
-}
-
-function isMath(n: HNode) {
-  const cls = n.properties?.className;
-  return Array.isArray(cls) && cls.some((c) => typeof c === "string" && /katex|math/.test(c));
 }

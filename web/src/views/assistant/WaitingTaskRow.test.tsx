@@ -104,7 +104,8 @@ describe("a delivery held for the owner's OK in Needs you", () => {
     press();
     await act(async () => closeButton().click());
     expect(patches).toHaveLength(1);
-    expect(patches[0].path).toMatch(/\/todos\/todo_held$/);
+    // W2-S5a: the owner-close PATCH now hits the canonical /tasks twin first.
+    expect(patches[0].path).toMatch(/\/tasks\/todo_held$/);
     expect(patches[0].body).toEqual({ done: true });
     expect(getState().todos.find((x) => x.id === todo_held())?.done_at).toBe(at);
     const undo = [...document.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === t("assistant-tasks.undo_close"))!;
@@ -148,6 +149,52 @@ describe("a delivery held for the owner's OK in Needs you", () => {
       render();
       expect(prLink(), bad).toBeNull();
     }
+  });
+});
+
+describe("a stopped unfinished task with no question or decision", () => {
+  const stopped = {
+    id: "todo_stopped",
+    title: "Review the archived path alias",
+    origin: "conv-review",
+    created_at: at,
+    updated_at: at,
+    view: {
+      phase: "needs_you",
+      section: "needs_you",
+      reason: "stopped_unfinished",
+      line: { key: "stopped_unfinished", args: { run: "Archive review", text: "Waiting for the review report" } },
+    },
+    supervision: {
+      supervisor: "conv-review",
+      state: "accepted",
+      reviews: [{ at, verdict: "accepted", reason: "Two blockers remain; the review comment is published." }],
+    },
+  } as unknown as Todo;
+
+  beforeEach(() => {
+    todo = stopped;
+  });
+
+  const renderStopped = (hideTitle: boolean) => act(() => {
+    root.render(<><WaitingTaskRow todo={todo} status="follow_up" countsOpenAttr={{}} hideTitle={hideTitle} /></>);
+  });
+
+  it("shows why it waits, the latest conclusion and where it came from instead of only Open", () => {
+    renderStopped(true);
+    const card = host.querySelector("[data-waiting-task=todo_stopped]")!;
+    expect(card.textContent).toContain("Waiting for the review report");
+    expect(card.textContent).toContain("Two blockers remain; the review comment is published.");
+    expect(card.querySelector("[data-task-source]")?.getAttribute("data-task-source")).toBe("conv-review");
+    expect(card.querySelector("[data-needs-open-entry]")).not.toBeNull();
+  });
+
+  it("keeps the reason and conclusion when the tray shows the title itself", () => {
+    renderStopped(false);
+    const card = host.querySelector("[data-waiting-task=todo_stopped]")!;
+    expect(card.textContent).toContain("Waiting for the review report");
+    expect(card.textContent).toContain("Two blockers remain; the review comment is published.");
+    expect(card.querySelector("button")?.textContent).toContain("Review the archived path alias");
   });
 });
 

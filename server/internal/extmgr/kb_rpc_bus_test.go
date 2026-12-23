@@ -19,7 +19,7 @@ func TestExtensionKBRPCBusWire(t *testing.T) {
 	for _, tc := range []struct {
 		method, assistantMethod, params, reply string
 	}{
-		{"kb.list", "kb.list", `{"limit":3,"kind":"projects"}`, `{"items":[],"tags":[],"total":0,"future_field":true}`},
+		{"kb.list", "kb.list", `{"limit":2000,"kind":"docs","bodyless_only":true,"observed_since":"2026-01-02T00:00:00Z"}`, `{"items":[],"tags":[],"total":0,"bodyless_only":true,"future_field":true}`},
 		{"kb.recent", "kb.recent", `{"since":"2026-01-02T00:00:00Z","by_modified":true}`, `{"items":[],"total":0,"future_field":true}`},
 		{"kb.get", "kb.get", `{"kind":"projects","id":"example","recent_chars":0}`, `{"detail":null,"future_field":true}`},
 		{"kb.search", "kb.search", `{"query":"example","messages":false}`, `{"hits":[],"future_field":true}`},
@@ -28,8 +28,8 @@ func TestExtensionKBRPCBusWire(t *testing.T) {
 			`{"id":"55555555-5555-4555-8555-555555555555","started_at":"2026-01-02T00:00:00Z","minutes":{"markdown":"Example"}}`,
 			`{"id":"55555555-5555-4555-8555-555555555555","revision":1,"created":true,"future_field":true}`},
 		{"kb.put_doc", "kb.extension_put_doc",
-			`{"id":"whoop-weekly-2026-w48","title":"Weekly","body":"Recovery 80%","category":"health"}`,
-			`{"id":"whoop-weekly-2026-w48","revision":1,"created":true,"sensitive":true,"future_field":true}`},
+			`{"id":"wearable-weekly-2000-w01","title":"Weekly","body":"Recovery 50%","category":"health"}`,
+			`{"id":"wearable-weekly-2000-w01","revision":1,"created":true,"sensitive":true,"future_field":true}`},
 	} {
 		t.Run(tc.method, func(t *testing.T) {
 			wantParams := tc.params

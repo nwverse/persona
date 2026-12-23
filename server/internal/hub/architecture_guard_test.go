@@ -30,10 +30,24 @@ const guardDoc = "see docs/server/architecture.md「The hub is only a communicat
 
 const modulePath = "github.com/nwverse/persona/server/"
 
-// hubSources parses the hub's non-test files.
-func hubSources(t *testing.T) map[string]*ast.File {
+// mountedRouteSourceDirs are the root and subpackages whose Register... functions the root mux mounts directly.
+var mountedRouteSourceDirs = []string{".", "httpauth", "lookupload", "machineremove", "personas", "publicshare", "push", "reviewshares", "updateprogram"}
+
+func hubSources(t *testing.T) map[string]*ast.File { return parseGoSources(t, ".") }
+
+func hubRouteSources(t *testing.T) map[string]*ast.File {
+	out := map[string]*ast.File{}
+	for _, dir := range mountedRouteSourceDirs {
+		for name, f := range parseGoSources(t, dir) {
+			out[name] = f
+		}
+	}
+	return out
+}
+
+func parseGoSources(t *testing.T, dir string) map[string]*ast.File {
 	t.Helper()
-	files, err := filepath.Glob("*.go")
+	files, err := filepath.Glob(filepath.Join(dir, "*.go"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,8 +106,19 @@ func readList(t *testing.T, name string) []string {
 // so a route cannot hide behind an identifier.
 func TestHubAnswersOnlyItsOwnRoutes(t *testing.T) {
 	relayed := relayedHubRoutes()
+	own, scanErrs := collectOwnRoutes(hubRouteSources(t), relayed)
+	for _, err := range scanErrs {
+		t.Error(err)
+	}
+	for _, err := range routeAllowlistErrors(own, readList(t, "hub_routes_allowed.txt")) {
+		t.Error(err)
+	}
+}
+
+func collectOwnRoutes(files map[string]*ast.File, relayed []string) (map[string]string, []error) {
 	own := map[string]string{} // pattern -> file
-	for name, f := range hubSources(t) {
+	var errs []error
+	for name, f := range files {
 		ast.Inspect(f, func(n ast.Node) bool {
 			call, ok := n.(*ast.CallExpr)
 			if !ok || len(call.Args) != 2 {
@@ -112,29 +137,42 @@ func TestHubAnswersOnlyItsOwnRoutes(t *testing.T) {
 			return true
 		})
 		if err := noteRangedRoutes(name, f, relayed, own); err != nil {
-			t.Error(err)
+			errs = append(errs, err)
 		}
 	}
-	allowed := readList(t, "hub_routes_allowed.txt")
-	for _, p := range slices.Sorted(func(yield func(string) bool) {
-		for p := range own {
-			if !yield(p) {
-				return
-			}
-		}
-	}) {
+	return own, errs
+}
+
+func routeAllowlistErrors(own map[string]string, allowed []string) []error {
+	var errs []error
+	for p, file := range own {
 		if !slices.Contains(allowed, p) {
-			t.Errorf("the hub answers %q itself (%s), which is not in testdata/hub_routes_allowed.txt. "+
-				"Business routes belong to the manager: implement it in internal/assistant, internal/devices or internal/extmgr "+
-				"and let the hub relay it by listing it in assistantwire.Routes / devicewire.Routes / extwire.Routes. "+
-				"Only if it is truly the hub's own (connections, pairing / auth, admin, push delivery, relays) add the line to "+
-				"the allowlist; %s", p, own[p], guardDoc)
+			errs = append(errs, fmt.Errorf("the hub answers %q itself (%s), not in testdata/hub_routes_allowed.txt: business routes belong to the manager and must be relayed through assistantwire/devicewire/extwire; hub-owned connections, auth/admin, pairing, push and relay routes may be added to the allowlist; %s", p, file, guardDoc))
 		}
 	}
 	for _, p := range allowed {
 		if _, ok := own[p]; !ok {
-			t.Errorf("testdata/hub_routes_allowed.txt lists %q, which the hub no longer answers itself: delete the line", p)
+			errs = append(errs, fmt.Errorf("testdata/hub_routes_allowed.txt lists %q, which the hub no longer answers itself: delete the line", p))
 		}
+	}
+	return errs
+}
+
+// A route added to a mounted subpackage must hit the same allowlist as a root literal.
+func TestMountedSubpackageRouteFailsTheOwnRouteGuard(t *testing.T) {
+	const pattern = "POST /api/v1/assistant/planted"
+	name := filepath.Join("httpauth", "planted_guard_fixture.go")
+	f, err := parser.ParseFile(token.NewFileSet(), name, `package httpauth
+func plantedRoutes(mux *ServeMux) { mux.HandleFunc("POST /api/v1/assistant/planted", nil) }`, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	own, scanErrs := collectOwnRoutes(map[string]*ast.File{name: f}, nil)
+	if len(scanErrs) != 0 || own[pattern] != name {
+		t.Fatalf("planted subpackage route was not scanned: %#v, %v", own, scanErrs)
+	}
+	if errs := routeAllowlistErrors(own, nil); len(errs) != 1 || !strings.Contains(errs[0].Error(), pattern) {
+		t.Fatalf("an unlisted subpackage route must fail the allowlist guard, got %v", errs)
 	}
 }
 
@@ -145,6 +183,7 @@ func relayedHubRoutes() []string {
 		assistantwire.Routes, assistantwire.InboxRoutes, assistantwire.SocketRoutes,
 		devicewire.Routes, devicewire.ShareRoutes, devicewire.MetricsRoutes,
 		devicewire.TransferRoutes, devicewire.UsageRoutes, devicewire.AdminUsageRoutes,
+		devicewire.ContentSearchRoutes,
 		extwire.Routes)
 }
 
@@ -193,8 +232,8 @@ func noteRangedRoutes(file string, f *ast.File, relayed []string, own map[string
 func rangeHint(file, what string) string {
 	return fmt.Sprintf("%s registers a route by ranging over %s, which is not a relayed wire table "+
 		"(assistantwire.Routes / InboxRoutes / SocketRoutes, devicewire.Routes / ShareRoutes / MetricsRoutes / "+
-		"TransferRoutes / UsageRoutes / AdminUsageRoutes, extwire.Routes). Range one of those, or register the route "+
-		"with a string literal; %s", file, what, guardDoc)
+		"TransferRoutes / UsageRoutes / AdminUsageRoutes / ContentSearchRoutes, extwire.Routes). Range one of those, "+
+		"or register the route with a string literal; %s", file, what, guardDoc)
 }
 
 func rangeNames(rng *ast.RangeStmt) map[string]bool {
@@ -266,6 +305,7 @@ func relayedRangeSelector(e ast.Expr) bool {
 	case "assistantwire.Routes", "assistantwire.InboxRoutes", "assistantwire.SocketRoutes",
 		"devicewire.Routes", "devicewire.ShareRoutes", "devicewire.MetricsRoutes",
 		"devicewire.TransferRoutes", "devicewire.UsageRoutes", "devicewire.AdminUsageRoutes",
+		"devicewire.ContentSearchRoutes",
 		"extwire.Routes":
 		return true
 	default:
@@ -325,22 +365,23 @@ func parseHubSnippet(t *testing.T, src string) *ast.File {
 // Extension scopes decide authorization; they are not a table of routes for the scoped-device matcher to register.
 // Keep this coupling pinned separately so making the general guard more permissive cannot hide it.
 func TestScopedDeviceRouteMatcherDoesNotRangeOverExtensionScopes(t *testing.T) {
-	const file = "scoped_tokens.go"
-	f := hubSources(t)[file]
-	if f == nil {
-		t.Fatalf("%s is missing", file)
-	}
-	ast.Inspect(f, func(n ast.Node) bool {
-		rng, ok := n.(*ast.RangeStmt)
-		if !ok || !bodyRegistersRangeIdent(rng.Body, rangeNames(rng)) {
+	for _, file := range []string{"scoped_tokens.go", "httpauth/scopes.go"} {
+		source, err := parser.ParseFile(token.NewFileSet(), file, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ast.Inspect(source, func(node ast.Node) bool {
+			rng, ok := node.(*ast.RangeStmt)
+			if !ok || !bodyRegistersRangeIdent(rng.Body, rangeNames(rng)) {
+				return true
+			}
+			if sel, ok := rng.X.(*ast.SelectorExpr); ok && selectorString(sel) == "extwire.RouteScopes" {
+				t.Errorf("%s registers scoped-device route patterns by ranging over extwire.RouteScopes; "+
+					"extension scopes are authorization metadata, not a relayed wire table; %s", file, guardDoc)
+			}
 			return true
-		}
-		if sel, ok := rng.X.(*ast.SelectorExpr); ok && selectorString(sel) == "extwire.RouteScopes" {
-			t.Errorf("%s registers scoped-device route patterns by ranging over extwire.RouteScopes; "+
-				"extension scopes are authorization metadata, not a relayed wire table; %s", file, guardDoc)
-		}
-		return true
-	})
+		})
+	}
 }
 
 func TestRangeOverAnUnknownIdentifierFailsTheGuard(t *testing.T) {

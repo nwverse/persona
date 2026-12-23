@@ -5,6 +5,7 @@ import { ButtonStyles } from '../design/Controls';
 import { PersonaSectionLabel } from '../design/NormalizedPrimitives';
 import { PhoneStyle } from '../design/PhoneStyle';
 import { Symbols } from '../design/Symbols';
+import { formatCount } from '../core/LocalePluralize';
 import { tr } from '../design/Strings';
 import { Tokens } from '../design/Tokens';
 import { TokenFormat } from '../core/TokenUsage';
@@ -30,6 +31,11 @@ import type {
 } from '../core/OverviewCore';
 import { ClientModel } from '../models/ClientModel';
 import { OverviewModel } from '../models/OverviewModel';
+import {
+  scheduledRunPhaseLabelKey,
+  scheduledRunPhaseTone
+} from '../core/ScheduledRunOutcomes';
+import type { ScheduledRunPhase } from '../core/ScheduledRunOutcomes';
 import { Haptics } from '../platform/Haptics';
 import { NativeEnvironment, nativeEnvironment } from '../platform/NativeEnvironment';
 
@@ -192,7 +198,7 @@ export struct OverviewPage {
     else if (reason.code === 'recipient_invalid') label = tr('overview_digest_reason_recipient_invalid');
     else if (reason.code === 'blocks_children') {
       label = reason.count > 0
-        ? tr('overview_digest_reason_blocks_children').replace('{count}', String(reason.count))
+        ? formatCount(tr, 'overview_digest_reason_blocks_children_one', 'overview_digest_reason_blocks_children', reason.count)
         : tr('overview_digest_reason_blocks_children_plain');
     } else if (reason.code === 'p0_card') label = tr('overview_digest_reason_p0_card');
     else if (reason.code === 'p1_card') label = tr('overview_digest_reason_p1_card');
@@ -462,7 +468,7 @@ export struct OverviewPage {
         .width('100%')
 
         if (kb && kb.available) {
-          Text(tr('overview_kb_entries').replace('{count}', String(kb.total)))
+          Text(formatCount(tr, 'overview_kb_entries_one', 'overview_kb_entries', kb.total))
             .fontSize(Tokens.typeSize('metricCompact', this.isCompact))
             .minFontScale(Tokens.typeMinScale('metricCompact'))
             .maxFontScale(Tokens.typeMaxScale('metricCompact'))
@@ -527,7 +533,7 @@ export struct OverviewPage {
     .accessibilityText(
       tr('overview_tile_knowledge') + ': ' +
         (kb && kb.available
-          ? tr('overview_kb_entries').replace('{count}', String(kb.total))
+          ? formatCount(tr, 'overview_kb_entries_one', 'overview_kb_entries', kb.total)
           : (this.overview.knowledgeLoaded ? tr('overview_kb_unavailable') : tr('resources_tile_loading')))
     )
     .onClick(() => {
@@ -933,7 +939,15 @@ export struct OverviewPage {
                       .fontColor(Colors.ink)
                       .maxLines(1)
                       .textOverflow({ overflow: TextOverflow.Ellipsis })
-                    if (item.detail) {
+                    if (item.source === 'routine' && item.routineOutcomePhase) {
+                      Text(tr(scheduledRunPhaseLabelKey(item.routineOutcomePhase)))
+                        .fontSize(Tokens.typeSize('label', this.isCompact))
+                        .minFontScale(Tokens.typeMinScale('label'))
+                        .maxFontScale(Tokens.typeMaxScale('label'))
+                        .fontColor(this.routinePhaseColor(item.routineOutcomePhase))
+                        .maxLines(1)
+                        .textOverflow({ overflow: TextOverflow.Ellipsis })
+                    } else if (item.detail) {
                       Text(item.detail)
                         .fontSize(Tokens.typeSize('label', this.isCompact))
                         .minFontScale(Tokens.typeMinScale('label'))
@@ -968,7 +982,7 @@ export struct OverviewPage {
               })
               .id('overview.today.item.' + item.id)
             }.width('100%')
-          }, (item: OverviewScheduleItem) => item.id + ':' + String(item.ongoing))
+          }, (item: OverviewScheduleItem) => item.id + ':' + String(item.ongoing) + ':' + (item.routineOutcomePhase || ''))
 
           if (this.overview.calendar.nowDividerIndex >= this.overview.calendar.timelineItems.length) {
             this.nowDividerRow()
@@ -979,6 +993,15 @@ export struct OverviewPage {
     .width('100%')
     .alignItems(HorizontalAlign.Start)
     .id('overview.today.section')
+  }
+
+  private routinePhaseColor(phase: ScheduledRunPhase): ResourceColor {
+    const tone = scheduledRunPhaseTone(phase);
+    if (tone === 'positive') return Colors.positive;
+    if (tone === 'danger') return Colors.danger;
+    if (tone === 'warning') return Colors.needs;
+    if (tone === 'progress') return Colors.link;
+    return Colors.secondary;
   }
 
   build() {

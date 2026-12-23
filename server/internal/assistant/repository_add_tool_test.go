@@ -113,7 +113,7 @@ func TestRepositoryAddReferenceWithoutApprovalOrAfterDuplicate(t *testing.T) {
 			s, checks := repositoryService(t, ruleStore{&memStore{}})
 			limit := 5 * time.Second
 			if scenario == "timeout" {
-				limit = 500 * time.Millisecond
+				limit = 250 * time.Millisecond
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), limit)
 			defer cancel()
@@ -132,8 +132,7 @@ func TestRepositoryAddReferenceWithoutApprovalOrAfterDuplicate(t *testing.T) {
 			}
 			if scenario != "timeout" {
 				allow := scenario == "duplicate"
-				answer, _ := json.Marshal(proto.Resolution{Allow: &allow})
-				if _, err := s.Action(ctx, Action{Op: "answer", InteractionID: card.ID, Answer: answer}); err != nil {
+				if _, err := s.Action(ctx, Action{Op: "answer", InteractionID: card.ID, Answer: standingJSON(t, proto.Resolution{Allow: &allow})}); !answerEnded(err, map[bool]string{true: "approval_stale"}[allow]) {
 					t.Fatal(err)
 				}
 			}

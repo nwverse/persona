@@ -63,6 +63,17 @@ struct MeetingHubStopTests {
         #expect(MeetingElsewhere.rows(Data(#"{"days":14,"recordings":[],"deleted":[]}"#.utf8)).isEmpty)
     }
 
+    @Test func larkDeviceShowsAsFeishuMeetingBotNotADevice() {
+        let botRow = MeetingElsewhere.Row(id: UUID(), name: "Weekly sync", device: "lark", startedAt: nil)
+        let computerRow = MeetingElsewhere.Row(id: UUID(), name: "Design Review", device: "computer", startedAt: nil)
+        #expect(botRow.isBot)
+        #expect(!computerRow.isBot)
+        #expect(MeetingElsewhere.device("lark") == RecordingDeviceLabel.title(for: "lark"))
+        #expect(MeetingElsewhere.device("lark") != MeetingElsewhere.device("phone"))
+        #expect(MeetingElsewhere.sectionTitle(for: [botRow]) != MeetingElsewhere.sectionTitle(for: [computerRow]))
+        #expect(MeetingElsewhere.endMessage(for: botRow) != MeetingElsewhere.endMessage(for: computerRow))
+    }
+
     @Test func endRefusalsSayWhy() {
         #expect(MeetingElsewhere.refusal(APIError(status: 403, message: "forbidden")) == .forbidden)
         #expect(MeetingElsewhere.refusal(APIError(status: 405, message: "")) == .olderHub)
@@ -89,7 +100,7 @@ struct MeetingHubStopTests {
             return Data(#"{"id":"x","revision":\#(revision),"status":"stored"\#(stop)}"#.utf8)
         }
         let client = hub.client
-        let sync = RecordingSync(library: lib, api: { client })
+        let sync = RecordingSync(library: lib, api: { client }, recording: { .on })
         var stopped: [UUID] = []
         sync.onHubStopped = { stopped.append($0) }
         await sync.syncNow()

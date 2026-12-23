@@ -91,30 +91,6 @@ export function listingCache(mid: string, cwd: string): ListingCache {
   return c;
 }
 
-// ── expanded folders, kept per session ──────────────────────────────────
-
-export const expandedKey = (mid: string, sid: string) => `persona.files.expanded.${mid}.${sid}`;
-
-type Store = Pick<Storage, "getItem" | "setItem" | "removeItem">;
-
-export function readExpanded(store: Store, key: string): string[] {
-  try {
-    const v = JSON.parse(store.getItem(key) ?? "[]");
-    return Array.isArray(v) ? v.filter((x): x is string => typeof x === "string" && x !== "") : [];
-  } catch {
-    return [];
-  }
-}
-
-export function writeExpanded(store: Store, key: string, dirs: string[]) {
-  try {
-    if (dirs.length) store.setItem(key, JSON.stringify(dirs));
-    else store.removeItem(key);
-  } catch {
-    /* private mode / full: the folders just are not remembered */
-  }
-}
-
 /** Canonical comparison key for a tree path: forward slashes, collapsed separators, no trailing slash (except "/"), lowercase Windows drive letter. */
 export function treePathKey(p: string): string {
   const unc = p.startsWith("\\\\");
@@ -170,6 +146,35 @@ export function revealDirs(root: string, target?: string): string[] {
 export function sameTreePath(a?: string, b?: string): boolean {
   if (!a || !b) return false;
   return a === b || treePathKey(a) === treePathKey(b);
+}
+
+/** Every canonical ancestor-directory key of a canonical path key (the key itself is a normalized `/` path). */
+function ancestorKeysOfKey(key: string): string[] {
+  const parts = key.split("/").filter(Boolean);
+  if (parts.length <= 1) return [];
+  const absolute = key.startsWith("/");
+  const keys: string[] = [];
+  let cur = absolute ? "/" : "";
+  for (const part of parts.slice(0, -1)) {
+    cur = cur === "/" ? `/${part}` : `${cur}/${part}`;
+    keys.push(treePathKey(cur));
+  }
+  return keys;
+}
+
+/**
+ * Keep only rows reachable from files in `touched` (canonical path keys): touched file rows and the ancestor folders
+ * that contain them. Non-entry rows (loading/error/empty/more) are kept so folder state still renders. Pure/tested.
+ */
+export function pruneRowsToTouched(rows: readonly TreeRow[], touched: ReadonlySet<string>): TreeRow[] {
+  if (!touched.size) return [];
+  const keepDirs = new Set<string>();
+  for (const key of touched) for (const ancestor of ancestorKeysOfKey(key)) keepDirs.add(ancestor);
+  return rows.filter((r) => {
+    if (r.kind !== "entry") return true;
+    const key = treePathKey(r.path);
+    return r.entry.dir ? keepDirs.has(key) : touched.has(key);
+  });
 }
 
 /** `open` plus `more`, without repeats (matched by canonical tree path key), order kept. */

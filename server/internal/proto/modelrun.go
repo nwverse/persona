@@ -15,21 +15,61 @@ import (
 // MethodModelRun is the node method.
 const MethodModelRun = "model.run"
 
+// ModelRunEffortVocab is one family's headless model.run effort vocabulary:
+// the canonical effort ids it accepts (weakest first) and whether the "auto"
+// selection is valid. Levels carries the closed DriverEffortLevel set so a
+// vocabulary cannot name an arbitrary string at compile time. The zero value is
+// the Claude-Code-compatible default.
+type ModelRunEffortVocab struct {
+	Levels    []DriverEffortLevel
+	AllowAuto bool
+}
+
+// typedEffortLevels projects the canonical string word lists (EffortLevels /
+// CodexEffortLevels stay []string because many CLI and projection callers use
+// them as plain words) onto the closed DriverEffortLevel enum. Every source id
+// is canonical, so the closed parse never collapses one to Unknown.
+func typedEffortLevels(ids []string) []DriverEffortLevel {
+	out := make([]DriverEffortLevel, len(ids))
+	for i, id := range ids {
+		out[i] = ParseDriverEffortLevel(id)
+	}
+	return out
+}
+
+// modelRunEffortVocabs is the dependency-free per-family effort table for the
+// model.run contract. proto is the wire-vocabulary layer and cannot import
+// agentexec (agentexec imports proto), so this table is the low-level fact the
+// agentexec/builtin DriverDescriptor projects its Vocabulary.EffortLevels and
+// AllowAutoEffort from. Live control-plane and node callers query the built-in
+// descriptor first; ValidModelRunEffort stays as the compatibility predicate
+// and the fallback for families without a descriptor (cursor).
+var modelRunEffortVocabs = map[string]ModelRunEffortVocab{
+	"codex":  {Levels: typedEffortLevels(CodexEffortLevels), AllowAuto: true},
+	"traex":  {Levels: typedEffortLevels(CodexEffortLevels)},
+	"cursor": {Levels: typedEffortLevels(CodexEffortLevels)},
+	"agy":    {Levels: typedEffortLevels(EffortLevels)},
+}
+
+// ModelRunEffortVocabulary returns the effort vocabulary for agent. An unknown
+// or empty agent resolves to the Claude-Code-compatible default (the five
+// EffortLevels plus "auto").
+func ModelRunEffortVocabulary(agent string) ModelRunEffortVocab {
+	if v, ok := modelRunEffortVocabs[agent]; ok {
+		return v
+	}
+	return ModelRunEffortVocab{Levels: typedEffortLevels(EffortLevels), AllowAuto: true}
+}
+
 // ValidModelRunEffort is the node's vocabulary for a local model selection.
+// It is the retained compatibility predicate; new callers resolve the family's
+// DriverDescriptor and call its effort capability query instead.
 func ValidModelRunEffort(agent, effort string) bool {
 	if effort == "" {
 		return true
 	}
-	switch agent {
-	case "codex":
-		return effort == "auto" || slices.Contains(CodexEffortLevels, effort)
-	case "traex":
-		return slices.Contains(CodexEffortLevels, effort)
-	case "agy":
-		return slices.Contains(EffortLevels, effort)
-	default:
-		return effort == "auto" || slices.Contains(EffortLevels, effort)
-	}
+	v := ModelRunEffortVocabulary(agent)
+	return (v.AllowAuto && effort == "auto") || slices.Contains(v.Levels, ParseDriverEffortLevel(effort))
 }
 
 // model.run's error codes (rpc.Error.Code), for the manager to say in the user's language.
@@ -50,6 +90,7 @@ type ModelRunParams struct {
 	Orchestrator   *OrchestratorConfig `json:"orchestrator,omitempty"`
 	System         string              `json:"system,omitempty"`
 	Prompt         string              `json:"prompt"`
+	Purpose        string              `json:"purpose,omitempty"`
 	TimeoutMS      int64               `json:"timeout_ms,omitempty"` // the whole run, waiting for a slot included; the node caps it
 }
 
@@ -87,17 +128,20 @@ var (
 	cliQuotaLine = sync.OnceValue(func() *regexp.Regexp {
 		return regexp.MustCompile(`^(?:⚠\x{FE0F}? |RESOURCE_EXHAUSTED(?: \(code 429\))?: )((?:Individual|Third-party) quota reached(?:\.[^\r\n]*)?)$`)
 	})
+	cliVerificationRequiredLine = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile(`(?i)^(?:⚠\x{FE0F}?\s+)?(Verification Required(?:\.?|:\s*[^\r\n]+))$`)
+	})
 	// cliErrorPrefix matches agy's non-status warning errors ("⚠ Error: ...", "⚠ API error: ..."), single- or multi-line.
 	cliErrorPrefix = sync.OnceValue(func() *regexp.Regexp {
-		return regexp.MustCompile(`(?is)^⚠ (?:api )?error:\s*(.+)$`)
+		return regexp.MustCompile(`(?is)^⚠\x{FE0F}?\s+(?:api )?error:\s*(.+)$`)
 	})
 	// cliErrorStreamInterrupted matches agy's known stream-interrupted sentinel strings (with or without a leading "⚠ ").
 	cliErrorStreamInterrupted = sync.OnceValue(func() *regexp.Regexp {
-		return regexp.MustCompile(`(?is)^(?:⚠\s+)?(api error:\s*the stream was interrupted\b.*|the stream was interrupted\.?(?:\s+please continue\b.*)?)$`)
+		return regexp.MustCompile(`(?is)^(?:⚠\x{FE0F}?\s+)?(api error:\s*the stream was interrupted\b.*|the stream was interrupted\.?(?:\s+please continue\b.*)?)$`)
 	})
 	// cliErrorExecTerminated matches agy's execution-terminated sentinel string (with or without a leading "⚠ ").
 	cliErrorExecTerminated = sync.OnceValue(func() *regexp.Regexp {
-		return regexp.MustCompile(`(?is)^(?:⚠\s+)?(agent execution terminated due to error(?:\.?$|:\s*.+$))`)
+		return regexp.MustCompile(`(?is)^(?:⚠\x{FE0F}?\s+)?(agent execution terminated due to error(?:\.?$|:\s*.+$))`)
 	})
 )
 
@@ -107,7 +151,7 @@ func classifyCLIError(status, code, words string) (string, string) {
 	switch {
 	case status == "RESOURCE_EXHAUSTED", code == "429", strings.Contains(low, "quota"), strings.Contains(low, "resource_exhausted"):
 		return CLIErrorQuota, words
-	case status == "UNAUTHENTICATED", code == "401", strings.Contains(low, "unauthenticated"):
+	case status == "UNAUTHENTICATED", code == "401", strings.Contains(low, "unauthenticated"), strings.Contains(low, "verification required"):
 		return CLIErrorSignedOut, words
 	}
 	return CLIErrorOther, words
@@ -126,6 +170,9 @@ func CLIErrorKind(text string) (kind, words string) {
 	}
 	if m := cliQuotaLine().FindStringSubmatch(trimmed); m != nil {
 		return CLIErrorQuota, m[1]
+	}
+	if m := cliVerificationRequiredLine().FindStringSubmatch(trimmed); m != nil {
+		return CLIErrorSignedOut, strings.TrimSpace(m[1])
 	}
 	if m := cliErrorStreamInterrupted().FindStringSubmatch(trimmed); m != nil {
 		return CLIErrorOther, strings.TrimSpace(m[1])

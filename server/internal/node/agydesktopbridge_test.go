@@ -1,3 +1,5 @@
+//go:build !node_shard || node_agy
+
 package node
 
 import (
@@ -255,7 +257,7 @@ func TestAgyDesktopBridgeDisabledOnNonMacOSAndWhenDesktopAbsent(t *testing.T) {
 				return nil, errors.New("should not start")
 			}
 			synctest.Test(t, func(t *testing.T) {
-				host := NewRuntimeHost("test", "runtime.sock")
+				host := testRuntimeHost(t, "test", "runtime.sock")
 				host.setAgyDesktopBridge(true)
 				defer host.setAgyDesktopBridge(false)
 				synctest.Wait()
@@ -284,7 +286,7 @@ func TestAgyDesktopBridgeDisabledOnNonMacOSAndWhenDesktopAbsent(t *testing.T) {
 			return nil, errors.New("should not start")
 		}
 		synctest.Test(t, func(t *testing.T) {
-			host := NewRuntimeHost("test", "runtime.sock")
+			host := testRuntimeHost(t, "test", "runtime.sock")
 			host.setAgyDesktopBridge(true)
 			defer host.setAgyDesktopBridge(false)
 			synctest.Wait()
@@ -326,11 +328,11 @@ func TestAgyDesktopBridgeEnableAutoCompanionsSwitch(t *testing.T) {
 		}
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		host := NewRuntimeHost("test", filepath.Join(t.TempDir(), "runtime.sock"))
+		host := testRuntimeHost(t, "test", filepath.Join(shortTempDir(t), "runtime.sock")) // a unix socket path stays short
 		if enable {
 			host.EnableAutoCompanions()
 		}
-		if err := host.Listen(ctx); err != nil {
+		if err := listenTestRuntime(ctx, host); err != nil {
 			t.Fatal(err)
 		}
 		defer host.setAgyDesktopBridge(false)
@@ -344,9 +346,9 @@ func TestAgyDesktopBridgeEnableAutoCompanionsSwitch(t *testing.T) {
 				return false
 			}
 		}
-		host.agyDesktop.mu.Lock()
-		active := host.agyDesktop.cancel != nil
-		host.agyDesktop.mu.Unlock()
+		host.agyDesktop().mu.Lock()
+		active := host.agyDesktop().cancel != nil
+		host.agyDesktop().mu.Unlock()
 		return active
 	}
 
@@ -404,7 +406,7 @@ func TestAgyDesktopBridgeCommandExtractsAndPassesFlags(t *testing.T) {
 	}
 
 	sock := filepath.Join(dir, "state", "runtime.sock")
-	rh := NewRuntimeHost("test", sock)
+	rh := testRuntimeHost(t, "test", sock)
 	desktopDir := filepath.Join(dir, "desktop-data")
 	cmd, err := agyDesktopBridgeCommand(context.Background(), rh, agyDesktopHub{Dir: desktopDir, PID: 1234, HTTPPort: 51234}, "builtin-agydesktop-1-1")
 	if err != nil {
@@ -453,7 +455,7 @@ func TestAgyDesktopBridgeWakesOnExternalDisconnect(t *testing.T) {
 		}
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		host := NewRuntimeHost("test", "runtime.sock")
+		host := testRuntimeHost(t, "test", "runtime.sock")
 		client, hello := startAgyDesktopHello(t, ctx, host, agyDesktopRuntimeID, "external")
 		if err := <-hello; err != nil {
 			t.Fatal(err)
@@ -511,8 +513,8 @@ func TestAgyDesktopBridgeSupervisesExitAndRestart(t *testing.T) {
 	instances := make(chan string, 8)
 	agyDesktopBridgeCommand = func(ctx context.Context, rh *RuntimeHost, hub agyDesktopHub, instance string) (*exec.Cmd, error) {
 		instances <- instance
-		script := fmt.Sprintf("echo start-%d-%d >> %q; trap 'echo stop-%d >> %q; exit 0' TERM; while :; do sleep 0.02; done",
-			hub.PID, hub.HTTPPort, marks, hub.PID, marks)
+		script := fmt.Sprintf("trap 'echo stop-%d >> %q; exit 0' TERM; echo start-%d-%d >> %q; while :; do sleep 0.02; done",
+			hub.PID, marks, hub.PID, hub.HTTPPort, marks)
 		return exec.Command("/bin/sh", "-c", script), nil
 	}
 
@@ -626,8 +628,7 @@ func TestAgyDesktopBridgeYieldsToExternalAndCustomRuntime(t *testing.T) {
 	instances := make(chan string, 8)
 	agyDesktopBridgeCommand = func(ctx context.Context, rh *RuntimeHost, hub agyDesktopHub, instance string) (*exec.Cmd, error) {
 		instances <- instance
-		script := fmt.Sprintf("echo start >> %q; trap 'echo stopped >> %q; exit 0' TERM; while :; do sleep 0.02; done", marks, marks)
-		return exec.Command("/bin/sh", "-c", script), nil
+		return markedUntilTerm(marks, "start"), nil
 	}
 
 	n, hub := runtimeNode(t)
@@ -789,7 +790,7 @@ func TestAgyDesktopBridgeCrashBackoff(t *testing.T) {
 			return exec.Command("/bin/sh", "-c", "exit 1"), nil
 		}
 
-		host := NewRuntimeHost("test", "runtime.sock")
+		host := testRuntimeHost(t, "test", "runtime.sock")
 		host.logger = log.New(io.Discard, "", 0)
 		host.setAgyDesktopBridge(true)
 		var starts []time.Time
@@ -833,7 +834,7 @@ func TestAgyDesktopBridgeCrashBackoff(t *testing.T) {
 
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		host := NewRuntimeHost("test", "runtime.sock")
+		host := testRuntimeHost(t, "test", "runtime.sock")
 		host.logger = log.New(io.Discard, "", 0)
 		host.setAgyDesktopBridge(true)
 		defer host.setAgyDesktopBridge(false)
@@ -890,7 +891,7 @@ func TestAgyDesktopBridgeCrashBackoff(t *testing.T) {
 			}
 			return nil, errors.New("no Node.js found (set PERSONA_NODEJS)")
 		}
-		host := NewRuntimeHost("test", "runtime.sock")
+		host := testRuntimeHost(t, "test", "runtime.sock")
 		logs := &lockedLog{}
 		host.logger = log.New(logs, "", 0)
 		host.setAgyDesktopBridge(true)
@@ -944,7 +945,7 @@ func TestAgyDesktopBridgeBackoffResetsAfterOffline(t *testing.T) {
 		return nil, errors.New("boom")
 	}
 
-	host := NewRuntimeHost("test", "runtime.sock")
+	host := testRuntimeHost(t, "test", "runtime.sock")
 	host.logger = log.New(&lockedLog{}, "", 0)
 	host.setAgyDesktopBridge(true)
 	defer host.setAgyDesktopBridge(false)
@@ -996,7 +997,7 @@ func TestAgyDesktopBridgeStartSettleWindow(t *testing.T) {
 			}
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			host := NewRuntimeHost("test", "runtime.sock")
+			host := testRuntimeHost(t, "test", "runtime.sock")
 			host.setAgyDesktopBridge(true)
 			defer host.setAgyDesktopBridge(false)
 			synctest.Wait()
@@ -1035,7 +1036,7 @@ func TestAgyDesktopBridgeStartSettleWindow(t *testing.T) {
 				}
 				return nil, errors.New("test stop")
 			}
-			host := NewRuntimeHost("test", "runtime.sock")
+			host := testRuntimeHost(t, "test", "runtime.sock")
 			host.setAgyDesktopBridge(true)
 			defer host.setAgyDesktopBridge(false)
 			synctest.Wait()
@@ -1063,7 +1064,7 @@ func TestAgyDesktopBridgeStartSettleWindow(t *testing.T) {
 				started <- struct{}{}
 				return nil, errors.New("should not spawn")
 			}
-			host := NewRuntimeHost("test", "runtime.sock")
+			host := testRuntimeHost(t, "test", "runtime.sock")
 			host.setAgyDesktopBridge(true)
 			synctest.Wait()
 			host.setAgyDesktopBridge(false)

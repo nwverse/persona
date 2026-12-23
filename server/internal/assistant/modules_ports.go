@@ -6,19 +6,23 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"slices"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/briefingadapt"
 	"github.com/nwverse/persona/server/internal/assistant/conversationtopics/topicprogress"
 	"github.com/nwverse/persona/server/internal/assistant/filetransfer"
+	"github.com/nwverse/persona/server/internal/assistant/inboxread"
 	"github.com/nwverse/persona/server/internal/assistant/isolatedreview"
+	"github.com/nwverse/persona/server/internal/assistant/kernel"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/northstar"
 	"github.com/nwverse/persona/server/internal/assistant/overviewdigest"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/secondopinionadapt"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/webpublishadapt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
@@ -33,22 +37,18 @@ import (
 // modulePorts wires the narrow core ports (modapi.Ports) this Service serves to loaded modules.
 func (s *Service) modulePorts() modapi.Ports {
 	return modapi.Ports{
-		Tasks: briefTaskPort{s: s, CardPort: overviewdigest.NewCardPort(s, func() overviewdigest.CardSettings { return s.store() }),
-			BriefingPort: topicprogress.NewBriefingPort(s.schedule().TaskSpace, s.store, s.logf, conversationTopicJourneyReader(s), s.id)},
-		Todos:    briefTodoPort{s: s},
-		Inbox:    briefInboxPort{s: s},
-		Later:    briefLaterPort{s: s},
-		Schedule: s.schedule(),
-		Feed:     briefFeedPort{s: s},
-		Delivery: briefDeliveryPort{s: s},
-		DayRecap: s.knowledge,
-		Prompts:  briefPromptPort{},
-
-		WeeklyReview:    weeklyReviewPort{s: s},
-		OwnerUtterances: ownerwords.NewPort(ownerWordsHost{s, s}), // with its triage, which the Task Workspace runs
-		SecondOpinion:   secondopinionadapt.NewPort(secondOpinionHost{s: s}),
-		WebPublish:      webpublishadapt.NewPort(webPublishHost{viewsHost: viewsHost{s, s, s, s}}),
+		Tasks:           briefTaskPort{s: s},
+		Todos:           briefTodoPort{s: s},
+		Prompts:         briefPromptPort{},
+		OwnerUtterances: ownerwords.NewPort(ownerWordsHost{s, s}, ownerWordsHost{s, s}), // with its triage, which the Task Workspace runs
+		Records:         kernel.NewRecordBackend(s.managerIdentity(), s.currentStore),
 	}
+}
+func (s *Service) newBriefing(resolve briefingadapt.Resolve) *briefingadapt.Runner {
+	tasks := briefTaskPort{s: s, CardPort: overviewdigest.NewCardPort(s, func() overviewdigest.CardSettings { return s.store() }),
+		BriefingPort: topicprogress.NewBriefingPort(s.schedule().TaskSpace, s.store, s.logf, conversationTopicJourneyReader(s), s.id, func(m string) string { return s.logicalHistory().LinkMachine(m) })}
+	return briefingadapt.New(resolve, s.logf, tasks, briefTodoPort{s}, briefInboxPort{s}, briefLaterPort{s}, s.knowledge,
+		s.schedule(), briefFeedPort{s}, briefDeliveryPort{s}, briefPromptPort{})
 }
 
 func toBriefBoardRows(rows []boardRow) []modapi.BriefBoardRow {
@@ -75,7 +75,6 @@ func (p briefTaskPort) BotLang(ctx context.Context) string          { return str
 func (p briefTaskPort) WebBase(ctx context.Context) string          { return p.s.webBase(ctx) }
 func (p briefTaskPort) Location(ctx context.Context) *time.Location { return p.s.location(ctx) }
 func (p briefTaskPort) FleetReady() bool                            { return p.s.fleetReady() }
-
 func (p briefTaskPort) FeishuPushesOn(ctx context.Context) bool {
 	st, err := p.s.chat().Status(ctx)
 	ready := err == nil && st.Ready
@@ -125,12 +124,12 @@ func (p briefTaskPort) TodayFailures(ctx context.Context, since time.Time, loc *
 }
 
 func (p briefTaskPort) NorthStar(ctx context.Context, now time.Time, loc *time.Location, lang string) modapi.BriefNorthStar {
-	ns := p.s.briefNorthStarAt(ctx, now, loc)
-	lines := ns.lines(i18n.Lang(lang))
-	b := ns.body(lines)
-	_, hasStore := p.s.store().(northStarStore)
+	ns := p.s.northStar().BriefAt(ctx, now, loc)
+	lines := ns.Lines(i18n.Lang(lang))
+	b := ns.Body(lines)
+	_, hasStore := p.s.store().(northstar.ReadoutStore)
 	today := ns.Today
-	attention := ns.Unknown || !ns.yesterdayOK || today.Interruptions.Total != 0 || ns.Yesterday.Interruptions.Total != 0 ||
+	attention := ns.Unknown || !ns.YesterdayOK || today.Interruptions.Total != 0 || ns.Yesterday.Interruptions.Total != 0 ||
 		today.Interruptions.RepeatedItems != 0 || today.Interruptions.PendingAuthorization.Count != 0 ||
 		len(today.Availability.Failures) != 0 || today.ProactiveSync != nil && today.ProactiveSync.Directions > 0
 	return modapi.BriefNorthStar{
@@ -167,7 +166,7 @@ func (p briefTaskPort) Directions(ctx context.Context, now time.Time, lang, web 
 	return p.s.briefDirections(ctx, now, i18n.Lang(lang), web)
 }
 func (p briefTaskPort) Captures(ctx context.Context, lang string, since time.Time) []string {
-	return p.s.captureBriefLines(ctx, i18n.Lang(lang), since)
+	return p.s.quickCaptures().BriefLines(ctx, i18n.Lang(lang), since)
 }
 func (p briefTaskPort) TaskBriefDigest(ctx context.Context, now time.Time, loc *time.Location, markTold bool) (open, done []modapi.BriefTask) {
 	open, done = p.s.briefDigest(ctx, now, p.s.briefDigestSince(ctx, now), loc)
@@ -218,10 +217,7 @@ func (p briefTodoPort) WorkspaceConfig() modapi.WorkspaceConfigPort {
 func (p briefTodoPort) OpenProgressTodos(ctx context.Context) []modapi.BriefTodoProgress {
 	var out []modapi.BriefTodoProgress
 	lists := machineSessions{}
-	for _, t := range p.s.todosOf(ctx, "*") {
-		if t.DoneAt != nil {
-			continue
-		}
+	for _, t := range p.s.todosWhere(ctx, "*", func(t *Todo) bool { return t.DoneAt == nil }) {
 		st := taskState(t, p.s.taskAgentsIn(ctx, t, lists))
 		out = append(out, modapi.BriefTodoProgress{
 			ID: t.ID, Title: t.Title, Stage: t.Stage, StageKind: t.StageKind,
@@ -290,7 +286,7 @@ func (p briefTodoPort) StalePRFollowups(ctx context.Context, at time.Time, lang 
 	return out
 }
 
-// ---- InboxPort ----
+// ---- Briefing inbox signals ----
 
 type briefInboxPort struct{ s *Service }
 
@@ -298,58 +294,28 @@ func (p briefInboxPort) FollowingSignals(ctx context.Context) []modapi.BriefInbo
 	return toBriefInboxSignals(p.s.followingInboxItems(ctx))
 }
 
+func toBriefInboxSignals(items []InboxItem) []modapi.BriefInboxSignal {
+	return inboxread.BriefSignals(followingViews(items))
+}
+
 func (p briefInboxPort) SourceSyncFacts(ctx context.Context, now time.Time, lang string) []string {
 	return p.s.sourceSyncFacts(ctx, now, i18n.Lang(lang), true)
 }
 
-func toBriefInboxSignals(items []InboxItem) []modapi.BriefInboxSignal {
-	out := make([]modapi.BriefInboxSignal, len(items))
-	for i, it := range items {
-		sig := modapi.BriefInboxSignal{ID: it.ID, Title: it.Title, Now: it.Now, Open: it.open()}
-		if it.Handling != nil && it.Handling.Since != nil {
-			t := *it.Handling.Since
-			sig.WaitingSince = &t
-		}
-		if it.Follow != nil {
-			sig.Who, sig.Next = it.Follow.Who, it.Follow.Next
-			if it.Follow.CheckAt != nil {
-				t := *it.Follow.CheckAt
-				sig.CheckAt = &t
-			}
-		}
-		out[i] = sig
-	}
-	return out
-}
-
-// ---- LaterPort ----
+// ---- Briefing deferred questions ----
 
 type briefLaterPort struct{ s *Service }
 
-func (p briefLaterPort) Handle(ctx context.Context, id string) (bool, error) {
-	return p.s.laterHandled(ctx, id, time.Now())
-}
 func (p briefLaterPort) Rows(ctx context.Context, lang, web string, now time.Time, limit int) ([]modapi.BriefBoardRow, int) {
 	rows, total := p.s.laterRows(ctx, i18n.Lang(lang), web, now, limit)
 	return toBriefBoardRows(rows), total
 }
 
-// ---- SecondOpinionPort ----
+// ---- Scoped reviews ----
 
 type secondOpinionHost struct{ s *Service }
 
-func (h secondOpinionHost) Setting(ctx context.Context, key string, dst any) (bool, error) {
-	if st := h.s.store(); st != nil {
-		return st.Setting(ctx, key, dst)
-	}
-	return false, nil
-}
-func (h secondOpinionHost) PutSetting(ctx context.Context, key string, value any) error {
-	if st := h.s.store(); st != nil {
-		return st.PutSetting(ctx, key, value)
-	}
-	return nil
-}
+func (h secondOpinionHost) ReviewSettings() secondopinionadapt.Settings { return h.s.store() }
 func (h secondOpinionHost) ResolveReviewPlan(ctx context.Context) (assistantwire.ModelBinding, ai.Config, string, error) {
 	b, err := h.s.models().ResolveModel(ctx, models.PurposeReviewPlan)
 	if err != nil || b.Provider == "" {
@@ -360,26 +326,22 @@ func (h secondOpinionHost) ResolveReviewPlan(ctx context.Context) (assistantwire
 }
 func (h secondOpinionHost) AIClient(cfg ai.Config) *ai.Client { return h.s.models().AiClient(cfg) }
 
-type secondOpinionFleet struct {
-	Devices
-	trust MachineTrust
+// The space-local review's host (spacereview): the setting, an isolated space's own conversation, the owner's turn.
+func (h secondOpinionHost) SpaceReviewOn(ctx context.Context) bool {
+	return settings.BoolOn(h.s.settings(ctx).SpaceLocalReview)
 }
-
-func (f secondOpinionFleet) PendingMachineIDs(ctx context.Context) ([]string, error) {
-	if f.trust != nil {
-		return f.trust.PendingMachineIDs(ctx)
-	}
-	if mt, ok := f.Devices.(MachineTrust); ok {
-		return mt.PendingMachineIDs(ctx)
-	}
-	return nil, isolatedreview.ErrUnavailable
+func (h secondOpinionHost) IsolatedSpace(ctx context.Context, machine, session string) bool {
+	space, ok := h.s.selfSpace(ctx, session)
+	_, guest, err := h.s.guestOf(ctx, machine, session)
+	p := h.s.trackPolicy(ctx, space)
+	return ok && space != "" && err == nil && !guest && h.s.spaceMachineAllowed(ctx, h.s.settings(ctx), machine, session) && p.NoKBWrite && p.ConfirmOutbound
+}
+func (h secondOpinionHost) OwnerTurn(ctx context.Context, machine, session string) bool {
+	return h.s.verifiedOwnerRequestTurn(ctx, machine, session)
 }
 
 func (h secondOpinionHost) Fleet() isolatedreview.Fleet {
-	if h.s.devs == nil {
-		return nil
-	}
-	return secondOpinionFleet{Devices: h.s.devs, trust: h.s.trustSrc}
+	return secondopinionadapt.ReviewFleet(h.s.devs, h.s.trustSrc)
 }
 func (h secondOpinionHost) Location(ctx context.Context) *time.Location { return h.s.location(ctx) }
 func (h secondOpinionHost) Lang(ctx context.Context) i18n.Lang          { return h.s.lang(ctx) }
@@ -390,17 +352,22 @@ func (h secondOpinionHost) RecordWorkEvent(ctx context.Context, e db.WorkEvent) 
 		h.s.writeWorkEvent(ctx, st, e)
 	}
 }
-func (h secondOpinionHost) LoadPlan(ctx context.Context, id assistantwire.PlanID) (assistantwire.SecondOpinionPlanInput, bool, error) {
+func (h secondOpinionHost) LoadPlan(ctx context.Context, id assistantwire.PlanID, scope *secondopinionadapt.ReviewScope) (assistantwire.SecondOpinionPlanInput, bool, error) {
 	p, err := h.s.loadPlan(ctx, string(id))
-	if err != nil {
+	if err != nil || p == nil || scope != nil && (p.State != planOpen || !scope.Owns(p.Conversation)) {
 		return assistantwire.SecondOpinionPlanInput{}, false, nil
 	}
 	return h.s.secondOpinionPlanInput(p), true, nil
 }
-func (h secondOpinionHost) LoadDecision(ctx context.Context, id wireids.TodoID) (assistantwire.SecondOpinionDecisionInput, bool, error) {
-	_ = h.s.ensureTodosLoaded(ctx)
+func (h secondOpinionHost) LoadDecision(ctx context.Context, id wireids.TodoID, scope *secondopinionadapt.ReviewScope) (assistantwire.SecondOpinionDecisionInput, bool, error) {
+	if err := h.s.ensureTodosLoaded(ctx); err != nil && scope != nil {
+		return assistantwire.SecondOpinionDecisionInput{}, false, err
+	}
 	t, ok := h.s.todoNow(string(id))
-	if !ok {
+	if !ok || scope != nil && (!taskOpen(t) || !scope.AllowsDecision(t.Origin, func(machine, session string) bool {
+		_, guest, err := h.s.guestOf(ctx, machine, session)
+		return err == nil && !guest && h.s.canonical(machine) != "" && h.s.todoHasDeliveryAgent(t, machine, session)
+	})) {
 		return assistantwire.SecondOpinionDecisionInput{}, false, nil
 	}
 	return h.s.secondOpinionDecisionInput(ctx, t), true, nil
@@ -482,8 +449,8 @@ func (s *Service) secondOpinionDecisionInput(ctx context.Context, t Todo) assist
 	}
 	return in
 }
-func (s *Service) recordSecondOpinionPlanOutcome(ctx context.Context, p *TaskPlan, action modapi.SecondOpinionAction) {
-	if port, ok := s.modules.SecondOpinion().(*secondopinionadapt.Port); ok && p != nil {
+func (s *Service) recordSecondOpinionPlanOutcome(ctx context.Context, p *TaskPlan, action assistantwire.SecondOpinionAction) {
+	if port := s.sessionReviews.scoped; port != nil && p != nil {
 		port.RecordPlanOutcome(ctx, assistantwire.PlanID(p.ID), action, secondopinionadapt.PlanContentHash(s.secondOpinionPlanInput(p)))
 	}
 }
@@ -494,28 +461,34 @@ func (s *Service) secondOpinionDecisionSnapshot(ctx context.Context, todoID stri
 	}
 	return "", ""
 }
-func (s *Service) recordSecondOpinionDecisionOutcome(ctx context.Context, todoID string, action modapi.SecondOpinionAction, preHash string) {
-	if port, ok := s.modules.SecondOpinion().(*secondopinionadapt.Port); ok && todoID != "" {
+func (s *Service) recordSecondOpinionDecisionOutcome(ctx context.Context, todoID string, action assistantwire.SecondOpinionAction, preHash string) {
+	if port := s.sessionReviews.scoped; port != nil && todoID != "" {
 		port.RecordDecisionOutcome(ctx, wireids.TodoID(todoID), action, preHash)
 	}
 }
 
-// ---- FeedPort ----
+// ---- Briefing feed writes ----
 
 type briefFeedPort struct{ s *Service }
 
-func (p briefFeedPort) Append(ctx context.Context, session, kind, ref string, body any) error {
-	_, err := p.s.appendFeed(ctx, session, kind, ref, body)
-	return err
-}
 func (p briefFeedPort) AppendOnce(ctx context.Context, id, session, kind, ref string, body any) error {
 	_, err := p.s.appendFeedOnce(ctx, id, session, kind, ref, body)
 	return err
 }
 
-// ---- DeliveryPort ----
+// ---- Briefing delivery ----
 
 type briefDeliveryPort struct{ s *Service }
+
+func (p briefDeliveryPort) ResolveFallbackTarget(ctx context.Context, task modapi.BriefTaskInfo, run modapi.BriefScheduleRun) (string, modapi.BriefDevice, bool) {
+	session := cmp.Or(run.SessionID, task.SessionID, task.RunSessionID, p.s.settings(ctx).Main)
+	machine := cmp.Or(run.MachineID, task.MachineID, p.s.settingsMachineID(ctx))
+	device, ok := p.s.device(ctx, machine)
+	if !ok {
+		return "", modapi.BriefDevice{}, false
+	}
+	return session, modapi.BriefDevice{ID: device.ID, Name: device.Name}, true
+}
 
 func (p briefDeliveryPort) PostMirror(ctx context.Context, to assistantwire.LarkMirror, lang string, cards []*assistantwire.BotCard, fallbacks []string, key string, sent func()) {
 	drawings := make([]*botcard.Card, len(cards))
@@ -527,6 +500,8 @@ func (p briefDeliveryPort) PostMirror(ctx context.Context, to assistantwire.Lark
 
 func (p briefDeliveryPort) SendFallback(ctx context.Context, req modapi.BriefFallbackSend) {
 	s := p.s
+	r := s.retainedBriefingRunner()
+	receipt := briefingadapt.FallbackKey(req.Run.RefID, req.Run.Due)
 	l := i18n.Lang(req.Facts.Lang)
 	openLabel, openURL := s.openLink(ctx, req.Device.ID, req.Run.SessionID)
 	cards, plain, shown := s.scheduleCards(req.Facts, req.Label, "", req.Header, openLabel, openURL)
@@ -534,13 +509,13 @@ func (p briefDeliveryPort) SendFallback(ctx context.Context, req modapi.BriefFal
 	ready := err == nil && st.Ready
 	s.larkModule().WorkbenchOn(st.Features, ready)
 	_, delivery := s.schedule().TaskDeliveryForConversation(ctx, req.Device.ID, req.Run.SessionID)
-	if ready && (st.Features.Pushes || schedule.IsFeishuThreadDelivery(delivery)) {
+	if ready && (schedule.IsFeishuDelivery(delivery) || st.Features.Pushes && !req.Task.HasDelivery) {
 		// The fallback has no assistant answer of its own. Track the failed turn that is actually last, so a transient
 		// Feishu failure can retry, but a newer answer still makes this old occurrence too late to post.
 		_, answer, turn, _ := s.channelLastTurnOf(ctx, req.Device.ID, req.Run.SessionID)
 		to := s.larkMirror(req.Device.ID, req.Run.SessionID, req.Label, false, answer, turn, delivery)
-		if r, ok := s.briefingRunner(); ok {
-			r.PostMirror(ctx, to, string(l), cards, "f"+req.ID, func() { s.briefAsked(req.Facts, shown) })
+		if r != nil {
+			r.PostMirror(ctx, to, string(l), cards, "f"+req.ID, receipt, func() { s.briefAsked(req.Facts, shown) })
 		}
 	}
 
@@ -571,14 +546,14 @@ func (p briefDeliveryPort) SendFallback(ctx context.Context, req modapi.BriefFal
 		Subtitle:  req.Device.Name,
 		SessionID: req.Run.SessionID,
 		Title:     req.Label,
-		Body:      plain,
-	}, func(ctx context.Context, res NotifyResult, err error) {
+		Body:      plain, ScheduledBriefing: true, // the briefing itself: not silenced as a P2 finished turn
+	}, r.ObservePush(receipt, func(ctx context.Context, res NotifyResult, err error) {
 		entry.held, entry.heldReason = res.Held, res.Reason
 		if err != nil {
 			entry.deliveryFailed, entry.deliveryReason = true, err.Error()
 		}
 		s.recordNotification(ctx, entry)
-	})
+	}))
 	s.briefListed(req.Facts)
 }
 
@@ -617,8 +592,6 @@ func (briefPromptPort) Translate(lang, key string, args map[string]any) string {
 	return i18n.T(i18n.Lang(lang), key, i18n.Args(args))
 }
 
-// ---- WebPublishPort ----
-
 type webPublishHost struct{ viewsHost }
 
 func (h webPublishHost) ExecutionMachine(ctx context.Context, machine, session string, assistant bool) string {
@@ -643,15 +616,8 @@ func (h webPublishHost) GuestOf(ctx context.Context, machine, session string) ([
 	if machine != "" || session == "" {
 		return h.viewsHost.GuestOf(ctx, machine, session)
 	}
-	h.s.guests.mu.Lock()
-	defer h.s.guests.mu.Unlock()
-	if err := h.s.guestsLocked(ctx); err != nil {
-		return nil, false, err
-	}
-	if g := h.s.guests.m[session]; g != nil {
-		return slices.Clone(g.Tools), true, nil
-	}
-	return nil, false, nil
+	// An empty machine names a session globally; the resident book keys guests by session id alone.
+	return h.s.meetingSession().GuestTools(ctx, session)
 }
 
 func (h webPublishHost) ConversationOrigin(ctx context.Context, machine, session string) (string, string, string, string, bool, error) {
@@ -662,7 +628,7 @@ func (h webPublishHost) IsReporter(ctx context.Context, session string) (bool, e
 	return h.s.isReporterChecked(ctx, session)
 }
 func (h webPublishHost) ExternalAgentOrigin(ctx context.Context, machine, session string) (string, string, bool, error) {
-	return h.s.externalAgentOriginOf(ctx, machine, session)
+	return h.s.externalAgentOriginOf(ctx, h.s.canonical(strings.TrimSpace(machine)), session)
 }
 func (h webPublishHost) InboxSessionLinked(ctx context.Context, machine, session string, assistant bool) (bool, error) {
 	return h.s.inboxSessionLinked(ctx, machine, session, assistant)
@@ -775,14 +741,16 @@ func (h webPublishHost) RoutineConversation(ctx context.Context, machine, sessio
 			return true, nil
 		}
 	}
-	_, isTask := h.s.originTaskRef(ctx, "", session)
+	_, isTask, _ := h.s.originTaskRefChecked(ctx, "", session)
 	return isTask, nil
 }
 
 func (h webPublishHost) ReadViewHTML(ctx context.Context, machine, session, viewID string, version int64) (string, string, error) {
 	return h.s.viewsComp().ReadViewHTML(ctx, machine, session, viewID, version)
 }
-func (h webPublishHost) PhysicalDevices() filetransfer.Physical { return h.s.physicalDevices() }
+func (h webPublishHost) PhysicalDevices() filetransfer.Physical {
+	return h.s.logicalHistory().PhysicalDevices()
+}
 func (h webPublishHost) MachineTrust(ctx context.Context, id string) error {
 	return h.s.machineTrust(ctx, id)
 }

@@ -1,0 +1,532 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "ui-placements.schema.json",
+  "title": "UI placements",
+  "description": "Placement intent for optional UI entries (#28869). Namespaces are issued by the host. Business domains declare regions, entries and native implementations outside this contract.",
+  "x-out": {
+    "go": "server/internal/assistantwire/ui_placements_gen.go",
+    "ts": "web/src/lib/ui-placements-wire.ts",
+    "swift": "apple/Packages/PersonaWire/Sources/PersonaWire/UIPlacementsWire.swift",
+    "kotlin": "android/core/contracts/src/main/kotlin/persona/core/contracts/generated/UIPlacementsWire.kt",
+    "arkts": "harmony/entry/src/main/ets/models/UIPlacementsWire.ts"
+  },
+  "$defs": {
+    "UIPlacementID": {
+      "type": "string",
+      "x-id": "UIPlacementID",
+      "pattern": "^[a-z][a-z0-9_-]*(/[a-z0-9][a-z0-9._-]*)+$",
+      "description": "A stable entry ID such as core/conversation.tasks or module/voice/open. Renaming or moving an entry keeps its ID. Retired IDs are never reused."
+    },
+    "UIPlacementRegionID": {
+      "type": "string",
+      "x-id": "UIPlacementRegionID",
+      "pattern": "^[a-z][a-z0-9_-]*(/[a-z0-9][a-z0-9._-]*)+$",
+      "description": "A stable region ID declared by its business domain."
+    },
+    "UIPlacementVariantID": {
+      "type": "string",
+      "x-id": "UIPlacementVariantID",
+      "minLength": 1,
+      "description": "An opaque native variant ID declared by the region."
+    },
+    "UIPlacementSlotID": {
+      "type": "string",
+      "x-id": "UIPlacementSlotID",
+      "minLength": 1,
+      "description": "An opaque position within a region offered for an entry."
+    },
+    "UIPlacementEntryVariantID": {
+      "type": "string",
+      "x-id": "UIPlacementEntryVariantID",
+      "minLength": 1,
+      "description": "An opaque presentation variant for one entry, independent of the region variant."
+    },
+    "UIPlacementRevision": {
+      "type": "string",
+      "x-id": "UIPlacementRevision",
+      "minLength": 1,
+      "description": "An opaque write precondition bound to the layout owner. Compare for equality."
+    },
+    "UIPlacementPresetID": {
+      "type": "string",
+      "x-id": "UIPlacementPresetID",
+      "pattern": "^[a-z][a-z0-9_-]*$",
+      "description": "A stable built-in layout preset ID such as compact_focus. Preset IDs are issued by the server recommendation and are never reused."
+    },
+    "UIPlacementPreset": {
+      "type": "object",
+      "description": "A curated set of canonical placement overrides the server offers for one owner. Applying a preset is a normal batch of leaf writes tagged with its ID; the same single-slot protected undo restores the pre-preset image.",
+      "required": ["id", "overrides"],
+      "properties": {
+        "id": {"$ref": "#/$defs/UIPlacementPresetID"},
+        "overrides": {"type": "array", "items": {"$ref": "#/$defs/UIPlacementBucket"}}
+      }
+    },
+    "UIPlacementOwnerKind": {
+      "type": "string",
+      "x-enum": "closed",
+      "enum": ["hub_public", "assistant_private"]
+    },
+    "UIPlacementOwnerRef": {
+      "type": "object",
+      "description": "A Hub scope and the Manager that owns this record. Hub public placements use a fixed Manager. Private placements use their source Manager. Local credential and assistant-selection generations are kept by the client.",
+      "required": ["kind", "hub_scope", "manager_id"],
+      "properties": {
+        "kind": {"$ref": "#/$defs/UIPlacementOwnerKind"},
+        "hub_scope": {"type": "string", "minLength": 1},
+        "manager_id": {"$ref": "#/$defs/UIPlacementManagerID"}
+      }
+    },
+    "UIPlacementManagerID": {
+      "type": "string",
+      "x-id": "UIPlacementManagerID",
+      "minLength": 1,
+      "description": "The owning Manager's identity within the Hub scope."
+    },
+    "UIPlacementScope": {
+      "type": "string",
+      "x-id": "UIPlacementScope",
+      "pattern": "^(global|compact|regular|[a-z][a-z0-9_-]*:(compact|regular))$",
+      "description": "A shared, form-factor, or client-specific layer. Client-specific scopes inherit their form factor, which inherits global."
+    },
+    "UIPlacementVisibility": {
+      "type": "string",
+      "x-enum": "closed",
+      "enum": ["pinned", "more", "hidden"]
+    },
+    "UIPlacementBinding": {
+      "type": "object",
+      "description": "The accepted group and host applicability of an entry. Hosts are open implementation identifiers. An empty host list makes the entry inapplicable everywhere.",
+      "required": ["hosts"],
+      "properties": {
+        "group": {"type": "string"},
+        "hosts": {"type": "array", "items": {"type": "string", "minLength": 1}}
+      }
+    },
+    "UIPlacementEntry": {
+      "type": "object",
+      "required": ["id"],
+      "properties": {
+        "id": {"$ref": "#/$defs/UIPlacementID"},
+        "binding": {"$ref": "#/$defs/UIPlacementBinding"},
+        "visibility": {"$ref": "#/$defs/UIPlacementVisibility"},
+        "slot": {"$ref": "#/$defs/UIPlacementSlotID"},
+        "variant": {"$ref": "#/$defs/UIPlacementEntryVariantID"}
+      }
+    },
+    "UIPlacementIndentAnchor": {
+      "type": "string",
+      "x-enum": "closed",
+      "enum": ["disclosure", "dot"]
+    },
+    "UIPlacementIndent": {
+      "type": "object",
+      "description": "Region indentation in space.indentUnit steps. Each omitted field inherits independently; zero is explicit.",
+      "properties": {
+        "heading_units": {"type": "integer", "minimum": 0, "maximum": 12, "x-go-pointer": true},
+        "row_units": {"type": "integer", "minimum": 0, "maximum": 16, "x-go-pointer": true},
+        "anchor": {"$ref": "#/$defs/UIPlacementIndentAnchor"}
+      }
+    },
+    "UIPlacementBucket": {
+      "type": "object",
+      "description": "One region in one scope. Absent leaves inherit. Entries define the base order. An explicit order permutes the named entries in their occupied positions and retains the relative order of unnamed entries.",
+      "required": ["scope", "region_id"],
+      "properties": {
+        "scope": {"$ref": "#/$defs/UIPlacementScope"},
+        "region_id": {"$ref": "#/$defs/UIPlacementRegionID"},
+        "entries": {"type": "array", "items": {"$ref": "#/$defs/UIPlacementEntry"}},
+        "order": {"type": "array", "items": {"$ref": "#/$defs/UIPlacementID"}},
+        "limit": {"type": "integer", "minimum": 0, "maximum": 2147483647, "x-go-pointer": true},
+        "variant": {"$ref": "#/$defs/UIPlacementVariantID"},
+        "indent": {"$ref": "#/$defs/UIPlacementIndent"}
+      }
+    },
+    "UIPlacementLayout": {
+      "type": "object",
+      "description": "An owner's accepted baseline and explicitly edited leaves. Apply the baseline first and then the overrides, from global through form factor to client within each sheet.",
+      "required": ["owner", "revision", "baseline", "overrides"],
+      "properties": {
+        "owner": {"$ref": "#/$defs/UIPlacementOwnerRef"},
+        "revision": {"$ref": "#/$defs/UIPlacementRevision"},
+        "baseline": {"type": "array", "items": {"$ref": "#/$defs/UIPlacementBucket"}},
+        "overrides": {"type": "array", "items": {"$ref": "#/$defs/UIPlacementBucket"}},
+        "timeline": {"$ref": "#/$defs/UIPlacementTimelineSection", "description": "Optional timeline scene. Present only for an explicitly timeline-negotiated read; older clients omit it."}
+      }
+    },
+    "UIPlacementTimelineClassID": {
+      "type": "string",
+      "x-enum": "closed",
+      "enum": ["supervision", "conversation_relay", "patrol_followup", "scheduled_task", "settled_dispatch", "settled_approval", "inbox_auto_forward", "extension_info", "task_done_notice", "auto_rollover", "today_briefing", "active_task_card", "answered_receipt", "draft_suggestion", "dynamic_view_report", "compaction_recap", "mode_change", "device_handoff"],
+      "description": "A configurable timeline class. protected and unknown are intentionally absent: hard-locked and unrecognized entries can never be placed by this resource."
+    },
+    "UIPlacementTimelinePosition": {
+      "type": "string",
+      "x-enum": "closed",
+      "enum": ["inside", "outside"]
+    },
+    "UIPlacementTimelineDisclosure": {
+      "type": "string",
+      "x-enum": "closed",
+      "enum": ["collapsed", "expanded"]
+    },
+    "UIPlacementTimelineGrouping": {
+      "type": "string",
+      "x-enum": "closed",
+      "enum": ["adjacent", "same_class", "single"]
+    },
+    "UIPlacementTimelineStyle": {
+      "type": "string",
+      "x-enum": "closed",
+      "enum": ["compact", "card"]
+    },
+    "UIPlacementTimelineLeaf": {
+      "type": "string",
+      "x-enum": "closed",
+      "enum": ["position", "initial_disclosure", "grouping", "style"]
+    },
+    "UIPlacementTimelineEntry": {
+      "type": "object",
+      "required": ["class_id"],
+      "properties": {
+        "class_id": {"$ref": "#/$defs/UIPlacementTimelineClassID"},
+        "position": {"$ref": "#/$defs/UIPlacementTimelinePosition"}
+      }
+    },
+    "UIPlacementTimelineBucket": {
+      "type": "object",
+      "description": "One timeline scope layer. Every omitted leaf inherits independently through global, form factor and client scope.",
+      "required": ["scope"],
+      "properties": {
+        "scope": {"$ref": "#/$defs/UIPlacementScope"},
+        "entries": {"type": "array", "items": {"$ref": "#/$defs/UIPlacementTimelineEntry"}},
+        "initial_disclosure": {"$ref": "#/$defs/UIPlacementTimelineDisclosure"},
+        "grouping": {"$ref": "#/$defs/UIPlacementTimelineGrouping"},
+        "style": {"$ref": "#/$defs/UIPlacementTimelineStyle"}
+      }
+    },
+    "UIPlacementTimelineSection": {
+      "type": "object",
+      "description": "The accepted timeline baseline and explicit overrides stored in the same owner row and revision as the conversation layout. adopted is false until the first baseline adoption.",
+      "required": ["baseline", "overrides"],
+      "properties": {
+        "adopted": {"type": "boolean"},
+        "baseline": {"type": "array", "items": {"$ref": "#/$defs/UIPlacementTimelineBucket"}},
+        "overrides": {"type": "array", "items": {"$ref": "#/$defs/UIPlacementTimelineBucket"}}
+      }
+    },
+    "UIPlacementTimelineCatalogEntry": {
+      "type": "object",
+      "required": ["class_id", "hosts", "default_position"],
+      "properties": {
+        "class_id": {"$ref": "#/$defs/UIPlacementTimelineClassID"},
+        "hosts": {"type": "array", "items": {"type": "string", "minLength": 1}},
+        "default_position": {"$ref": "#/$defs/UIPlacementTimelinePosition"}
+      }
+    },
+    "UIPlacementTimelineRecommendation": {
+      "type": "object",
+      "description": "Timeline classes, hosts and scene choices offered by this owner. The whole member contributes to the recommendation digest.",
+      "required": ["catalog", "baseline", "disclosures", "groupings", "styles"],
+      "properties": {
+        "catalog": {"type": "array", "items": {"$ref": "#/$defs/UIPlacementTimelineCatalogEntry"}},
+        "baseline": {"type": "array", "items": {"$ref": "#/$defs/UIPlacementTimelineBucket"}},
+        "disclosures": {"type": "array", "items": {"$ref": "#/$defs/UIPlacementTimelineDisclosure"}},
+        "groupings": {"type": "array", "items": {"$ref": "#/$defs/UIPlacementTimelineGrouping"}},
+        "styles": {"type": "array", "items": {"$ref": "#/$defs/UIPlacementTimelineStyle"}}
+      }
+    },
+    "UIPlacementVariantChoices": {
+      "type": "object",
+      "description": "Additional native variants declared for a region. The registered default is also selectable.",
+      "required": ["scope", "region_id", "variants"],
+      "properties": {
+        "scope": {"$ref": "#/$defs/UIPlacementScope"},
+        "region_id": {"$ref": "#/$defs/UIPlacementRegionID"},
+        "variants": {"type": "array", "items": {"$ref": "#/$defs/UIPlacementVariantID"}}
+      }
+    },
+    "UIPlacementEntryChoices": {
+      "type": "object",
+      "description": "Presentation choices offered for one entry in a region and scope. These choices contribute to the recommendation digest.",
+      "required": ["scope", "region_id", "id"],
+      "properties": {
+        "scope": {"$ref": "#/$defs/UIPlacementScope"},
+        "region_id": {"$ref": "#/$defs/UIPlacementRegionID"},
+        "id": {"$ref": "#/$defs/UIPlacementID"},
+        "slots": {"type": "array", "x-go-pointer": true, "items": {"$ref": "#/$defs/UIPlacementSlotID"}},
+        "variants": {"type": "array", "x-go-pointer": true, "items": {"$ref": "#/$defs/UIPlacementEntryVariantID"}},
+        "visibilities": {"type": "array", "x-go-pointer": true, "items": {"$ref": "#/$defs/UIPlacementVisibility"}}
+      }
+    },
+    "UIPlacementIndentChoices": {
+      "type": "object",
+      "x-decode": "strict",
+      "description": "Allowed indentation and native defaults for exactly one scope and region.",
+      "required": ["scope", "region_id", "min_heading_units", "max_heading_units", "default_heading_units", "min_row_units", "max_row_units", "default_row_units", "anchors", "default_anchor"],
+      "properties": {
+        "scope": {"$ref": "#/$defs/UIPlacementScope"},
+        "region_id": {"$ref": "#/$defs/UIPlacementRegionID"},
+        "min_heading_units": {"type": "integer", "minimum": 0, "maximum": 12},
+        "max_heading_units": {"type": "integer", "minimum": 0, "maximum": 12},
+        "default_heading_units": {"type": "integer", "minimum": 0, "maximum": 12},
+        "min_row_units": {"type": "integer", "minimum": 0, "maximum": 16},
+        "max_row_units": {"type": "integer", "minimum": 0, "maximum": 16},
+        "default_row_units": {"type": "integer", "minimum": 0, "maximum": 16},
+        "anchors": {"type": "array", "items": {"$ref": "#/$defs/UIPlacementIndentAnchor"}},
+        "default_anchor": {"$ref": "#/$defs/UIPlacementIndentAnchor"}
+      }
+    },
+    "UIPlacementRecommendation": {
+      "type": "object",
+      "description": "Current recommendations and registered choices for this owner. Registered entries without a visible default appear as hidden. Newly available entries and implementations have no effect on an accepted baseline until adopted.",
+      "required": ["digest", "baseline"],
+      "properties": {
+        "digest": {"type": "string", "minLength": 1, "description": "An opaque digest of the current recommendation, compared for equality."},
+        "baseline": {"type": "array", "items": {"$ref": "#/$defs/UIPlacementBucket"}},
+        "variant_choices": {"type": "array", "items": {"$ref": "#/$defs/UIPlacementVariantChoices"}},
+        "entry_choices": {"type": "array", "x-go-pointer": true, "items": {"$ref": "#/$defs/UIPlacementEntryChoices"}},
+        "indent_choices": {"type": "array", "x-go-pointer": true, "items": {"$ref": "#/$defs/UIPlacementIndentChoices"}},
+        "presets": {"type": "array", "items": {"$ref": "#/$defs/UIPlacementPreset"}, "description": "The built-in curated presets available for this owner. Absent (empty) for owners without a catalog, such as the assistant-private owner; older clients ignore the member."},
+        "timeline": {"$ref": "#/$defs/UIPlacementTimelineRecommendation", "description": "Present only when the client explicitly negotiates ui_placements_timeline_v1. This member participates in digest."}
+      }
+    },
+    "UIPlacementTarget": {
+      "type": "object",
+      "required": ["scope", "region_id"],
+      "properties": {
+        "scope": {"$ref": "#/$defs/UIPlacementScope"},
+        "region_id": {"$ref": "#/$defs/UIPlacementRegionID"},
+        "id": {"$ref": "#/$defs/UIPlacementID", "description": "Required for an entry leaf. Omit for a region leaf."}
+      }
+    },
+    "UIPlacementLeaf": {
+      "type": "string",
+      "x-enum": "closed",
+      "enum": ["binding", "visibility", "order", "limit", "variant", "slot", "entry_variant", "indent"],
+      "description": "A confirmed leaf. Binding adopts the recommended group and host applicability, and seeds visibility when the entry has none. Order, slot and entry_variant are addressed by entry. Limit, variant and indent are addressed by region."
+    },
+    "UIPlacementConfirmation": {
+      "type": "object",
+      "required": ["target", "leaf"],
+      "properties": {
+        "target": {"$ref": "#/$defs/UIPlacementTarget"},
+        "leaf": {"$ref": "#/$defs/UIPlacementLeaf"}
+      }
+    },
+    "UIPlacementOp": {
+      "oneOf": [
+        {"$ref": "#/$defs/UIPlacementSetVisibility"},
+        {"$ref": "#/$defs/UIPlacementMoveBefore"},
+        {"$ref": "#/$defs/UIPlacementSetLimit"},
+        {"$ref": "#/$defs/UIPlacementSetVariant"},
+        {"$ref": "#/$defs/UIPlacementSetSlot"},
+        {"$ref": "#/$defs/UIPlacementSetEntryVariant"},
+        {"$ref": "#/$defs/UIPlacementSetIndent"},
+        {"$ref": "#/$defs/UIPlacementClearOverride"},
+        {"$ref": "#/$defs/UIPlacementAdoptRecommendation"},
+        {"$ref": "#/$defs/UIPlacementAdoptTimelineBaseline"},
+        {"$ref": "#/$defs/UIPlacementSetTimelinePosition"},
+        {"$ref": "#/$defs/UIPlacementSetTimelineScene"},
+        {"$ref": "#/$defs/UIPlacementClearTimelineOverride"},
+        {"$ref": "#/$defs/UIPlacementUndoGroupedAdoption"}
+      ],
+      "x-discriminator": "op",
+      "x-enum": "closed",
+      "description": "One named write. An unknown operation rejects the whole batch."
+    },
+    "UIPlacementSetVisibility": {
+      "type": "object",
+      "description": "Set visibility on an accepted entry. A newly available binding can be added by confirming it in an adoption.",
+      "required": ["op", "target", "visibility"],
+      "properties": {
+        "op": {"const": "set_visibility"},
+        "target": {"$ref": "#/$defs/UIPlacementTarget"},
+        "visibility": {"$ref": "#/$defs/UIPlacementVisibility"}
+      }
+    },
+    "UIPlacementMoveBefore": {
+      "type": "object",
+      "required": ["op", "target", "before_id"],
+      "properties": {
+        "op": {"const": "move_before"},
+        "target": {"$ref": "#/$defs/UIPlacementTarget"},
+        "before_id": {"$ref": "#/$defs/UIPlacementID", "description": "A current entry in the target's owner, region and scope."}
+      }
+    },
+    "UIPlacementSetLimit": {
+      "type": "object",
+      "required": ["op", "target", "limit"],
+      "properties": {
+        "op": {"const": "set_limit"},
+        "target": {"$ref": "#/$defs/UIPlacementTarget"},
+        "limit": {"type": "integer", "minimum": 0, "maximum": 2147483647, "x-go-pointer": true}
+      }
+    },
+    "UIPlacementSetVariant": {
+      "type": "object",
+      "description": "Set the variant of a region, not an individual entry.",
+      "required": ["op", "target", "variant"],
+      "properties": {
+        "op": {"const": "set_variant"},
+        "target": {"$ref": "#/$defs/UIPlacementTarget"},
+        "variant": {"$ref": "#/$defs/UIPlacementVariantID"}
+      }
+    },
+    "UIPlacementSetSlot": {
+      "type": "object",
+      "required": ["op", "target", "slot"],
+      "properties": {
+        "op": {"const": "set_slot"},
+        "target": {"$ref": "#/$defs/UIPlacementTarget"},
+        "slot": {"$ref": "#/$defs/UIPlacementSlotID"}
+      }
+    },
+    "UIPlacementSetEntryVariant": {
+      "type": "object",
+      "required": ["op", "target", "variant"],
+      "properties": {
+        "op": {"const": "set_entry_variant"},
+        "target": {"$ref": "#/$defs/UIPlacementTarget"},
+        "variant": {"$ref": "#/$defs/UIPlacementEntryVariantID", "x-go-field": "EntryVariant", "x-go-pointer": true}
+      }
+    },
+    "UIPlacementSetIndent": {
+      "type": "object",
+      "description": "Set the supplied indentation fields for a region. The target must omit the entry ID.",
+      "required": ["op", "target", "indent"],
+      "properties": {
+        "op": {"const": "set_indent"},
+        "target": {"$ref": "#/$defs/UIPlacementTarget"},
+        "indent": {"$ref": "#/$defs/UIPlacementIndent"}
+      }
+    },
+    "UIPlacementClearOverride": {
+      "type": "object",
+      "description": "Clear only the addressed override. Binding is an adoption leaf.",
+      "required": ["op", "target", "leaf"],
+      "properties": {
+        "op": {"const": "clear_override"},
+        "target": {"$ref": "#/$defs/UIPlacementTarget"},
+        "leaf": {"$ref": "#/$defs/UIPlacementLeaf"}
+      }
+    },
+    "UIPlacementAdoptRecommendation": {
+      "type": "object",
+      "description": "Apply only the confirmed recommendation leaves against the previewed revision and digest.",
+      "required": ["op", "revision", "recommendation_digest", "confirmed"],
+      "properties": {
+        "op": {"const": "adopt_recommendation"},
+        "revision": {"$ref": "#/$defs/UIPlacementRevision"},
+        "recommendation_digest": {"type": "string", "minLength": 1},
+        "confirmed": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/UIPlacementConfirmation"}}
+      }
+    },
+    "UIPlacementUndoGroupedAdoption": {
+      "type": "object",
+      "description": "Restore the exact pre-image of the latest explicit grouped adoption. The server accepts it only while the supplied revision equals both the current layout revision and the adoption commit revision; any concurrent edit fails with revision_conflict and reread.",
+      "required": ["op", "revision"],
+      "properties": {
+        "op": {"const": "undo_grouped_adoption"},
+        "revision": {"$ref": "#/$defs/UIPlacementRevision"}
+      }
+    },
+    "UIPlacementSetTimelinePosition": {
+      "type": "object",
+      "description": "Set one registered class's position in a timeline scope. protected, unknown and unregistered class IDs reject the whole batch.",
+      "required": ["op", "scope", "class_id", "position"],
+      "properties": {
+        "op": {"const": "set_timeline_position"},
+        "scope": {"$ref": "#/$defs/UIPlacementScope"},
+        "class_id": {"$ref": "#/$defs/UIPlacementTimelineClassID"},
+        "position": {"$ref": "#/$defs/UIPlacementTimelinePosition"}
+      }
+    },
+    "UIPlacementSetTimelineScene": {
+      "type": "object",
+      "description": "Set only the supplied scene leaves in one timeline scope. At least one of initial_disclosure, grouping or style is required.",
+      "required": ["op", "scope"],
+      "properties": {
+        "op": {"const": "set_timeline_scene"},
+        "scope": {"$ref": "#/$defs/UIPlacementScope"},
+        "initial_disclosure": {"$ref": "#/$defs/UIPlacementTimelineDisclosure"},
+        "grouping": {"$ref": "#/$defs/UIPlacementTimelineGrouping"},
+        "style": {"$ref": "#/$defs/UIPlacementTimelineStyle"}
+      }
+    },
+    "UIPlacementClearTimelineOverride": {
+      "type": "object",
+      "description": "Clear one timeline override leaf. position requires class_id; the scene leaves forbid it.",
+      "required": ["op", "scope", "leaf"],
+      "properties": {
+        "op": {"const": "clear_timeline_override"},
+        "scope": {"$ref": "#/$defs/UIPlacementScope"},
+        "leaf": {"$ref": "#/$defs/UIPlacementTimelineLeaf", "x-go-field": "TimelineLeaf", "x-go-pointer": true},
+        "class_id": {"$ref": "#/$defs/UIPlacementTimelineClassID"}
+      }
+    },
+    "UIPlacementAdoptTimelineBaseline": {
+      "type": "object",
+      "description": "Adopt the previewed timeline baseline under the supplied revision and recommendation digest. The first adoption seeds the legacy fold decision once; later adoptions never read or write that profile value. The whole pre-image participates in the same protected undo as grouped recommendation adoption.",
+      "required": ["op", "revision", "recommendation_digest"],
+      "properties": {
+        "op": {"const": "adopt_timeline_baseline"},
+        "revision": {"$ref": "#/$defs/UIPlacementRevision"},
+        "recommendation_digest": {"type": "string", "minLength": 1}
+      }
+    },
+    "UIPlacementPatch": {
+      "type": "object",
+      "required": ["owner", "revision", "operations"],
+      "properties": {
+        "owner": {"$ref": "#/$defs/UIPlacementOwnerRef"},
+        "revision": {"$ref": "#/$defs/UIPlacementRevision"},
+        "operations": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/UIPlacementOp"}},
+        "preset_id": {"$ref": "#/$defs/UIPlacementPresetID", "description": "When set, the batch applies the named built-in preset catalog. The server validates the ID against the owner's recommendation and tags the single protected undo with it; the operations still carry every leaf write. Must be empty for a singleton undo_grouped_adoption."}
+      }
+    },
+    "UIPlacementProtectedUndo": {
+      "type": "object",
+      "description": "The one protected undo currently available for this owner's latest grouped recommendation adoption or preset application. It is emitted only while the layout revision still equals the commit revision, so it doubles as the availability flag. The large previous image stays server-side and is never projected. Older clients ignore the member.",
+      "required": ["revision"],
+      "properties": {
+        "revision": {"$ref": "#/$defs/UIPlacementRevision", "description": "The committed revision of the grouped adoption or preset the undo restores; the undo operation must carry this same revision."},
+        "scopes": {"type": "array", "items": {"$ref": "#/$defs/UIPlacementScope"}, "description": "Scopes the grouped batch changed; the undo broadcast invalidates them."},
+        "preset_id": {"$ref": "#/$defs/UIPlacementPresetID", "description": "Set when the protected undo restores a preset application rather than a grouped recommendation adoption, so the undo banner can distinguish the two."}
+      }
+    },
+    "UIPlacementReceipt": {
+      "type": "object",
+      "description": "The owner's canonical layout and new revision after the whole batch commits.",
+      "required": ["layout"],
+      "properties": {
+        "layout": {"$ref": "#/$defs/UIPlacementLayout"},
+        "protected_undo": {"$ref": "#/$defs/UIPlacementProtectedUndo"}
+      }
+    },
+    "UIPlacementRejectCode": {
+      "type": "string",
+      "x-enum": "closed",
+      "enum": ["invalid_operation", "unknown_operation", "owner_mismatch", "revision_conflict", "recommendation_conflict", "anchor_unavailable"]
+    },
+    "UIPlacementRejection": {
+      "type": "object",
+      "description": "A rejected batch makes no changes. Reread after a layout, recommendation or anchor conflict.",
+      "required": ["code", "reread"],
+      "properties": {
+        "code": {"$ref": "#/$defs/UIPlacementRejectCode"},
+        "reread": {"type": "boolean"}
+      }
+    },
+    "UIPlacementInvalidation": {
+      "type": "object",
+      "description": "The owner and changed scopes to reread after commit. Global changes may affect both form factors.",
+      "required": ["owner", "revision", "scopes"],
+      "properties": {
+        "owner": {"$ref": "#/$defs/UIPlacementOwnerRef"},
+        "revision": {"$ref": "#/$defs/UIPlacementRevision"},
+        "scopes": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/UIPlacementScope"}}
+      }
+    }
+  }
+}

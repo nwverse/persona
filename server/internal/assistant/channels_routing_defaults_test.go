@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/channelroute"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -70,13 +71,11 @@ func TestIntegrationsGAColdSettingsGuardsAndReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitAdmissionDrained(t, s)
-	if f.sent() != 1 || boundThread(s, channelGroupRouteKey("group")) == "" || lastSendOnceSession(f) != "" {
+	if f.sent() != 1 || boundThread(s, channelroute.GroupKey("group")) == "" || lastSendOnceSession(f) != "" {
 		t.Fatalf("replay missed the saved group routing: starts=%d last continuation=%q", f.sent(), lastSendOnceSession(f))
 	}
 	assertIntegrationsGAProfile(t, s)
-	s.prefs.mu.Lock()
-	s.prefs.at = time.Time{}
-	s.prefs.mu.Unlock()
+	s.prefs.profile.Expire()
 	st.FailKey(settingsKey, errors.New("temporarily unavailable again"))
 	assertIntegrationsGAProfile(t, s)
 	if d := getChannelDetail(t, s, "examplechat"); d.ThreadMode != channel.ThreadModePerGroupAndTopic || len(s.textChannels(t.Context())) != 1 {
@@ -155,36 +154,6 @@ func TestUnconfiguredChannelKeepsLegacyGroupRouting(t *testing.T) {
 	}
 }
 
-func TestChannelRouteKeyPartialClassification(t *testing.T) {
-	for _, tc := range []struct {
-		name              string
-		kind              channel.ChatKind
-		chat, topic, want string
-	}{
-		{"direct with stray topic", channel.ChatKindDirect, "chat", "topic", ""},
-		{"topic without chat", channel.ChatKindTopic, " ", "topic", "legacy"},
-		{"chat alone", "", "chat", "", "legacy"},
-		{"future kind", "future", "chat", "", "legacy"},
-		{"topic without topic ID", channel.ChatKindTopic, "chat", "", "legacy"},
-		{"topic pair without kind", "", "chat", "topic", channelTopicRouteKey("chat", "topic")},
-	} {
-		for _, mode := range []channel.ThreadMode{channel.ThreadModePerTopic, channel.ThreadModePerGroupAndTopic} {
-			routing := threadRouting(channel.View{}, mode)
-			m := channel.Message{ChatKind: tc.kind, ChatID: tc.chat, TopicID: tc.topic, Thread: " legacy "}
-			if got := routing.keys(m).primary; got != tc.want {
-				t.Errorf("%s (%s): got %q, want %q", tc.name, mode, got, tc.want)
-			}
-			m.Thread = ""
-			if tc.want == "legacy" && routing.keys(m).primary != "" {
-				t.Errorf("%s (%s): incomplete route without a legacy thread must use the default target", tc.name, mode)
-			}
-		}
-	}
-	if got := channelThreadIdleTTL(channel.MaxThreadIdleHours + 1); got != channel.MaxThreadIdleHours*time.Hour {
-		t.Errorf("loaded idle timeout = %v", got)
-	}
-}
-
 func TestChannelRoutingDefaultsAcrossManagers(t *testing.T) {
 	// Both managers see the same channel ID and capability but own separate settings and bindings.
 	newManager := func(id string) (*Service, *fakeHub, *memStore) {
@@ -211,7 +180,7 @@ func TestChannelRoutingDefaultsAcrossManagers(t *testing.T) {
 			t.Fatalf("%s: route %q, want identity for %q, err=%v", s.id, binding.topic, key, err)
 		}
 	}
-	topic := channelTopicRouteKey("chat", "topic")
+	topic := channelroute.TopicKey("chat", "topic")
 	seedIntegrationsV2Preference(t, a, false)
 	check(a, channel.ThreadModePerTopic, channel.TargetOverrideThreads, topic, 0)
 	check(b, channel.ThreadModePerTopic, channel.TargetOverrideThreads, topic, 0)
@@ -222,27 +191,6 @@ func TestChannelRoutingDefaultsAcrossManagers(t *testing.T) {
 	a = New(Options{ID: a.id, Hub: hubA, Store: func() Store { return storeA }, Logf: testLogf(t)})
 	check(a, channel.ThreadModeChannelDefault, "", "", 7)
 	check(b, channel.ThreadModePerTopic, channel.TargetOverrideThreads, topic, 0)
-}
-
-func TestChannelRoutingPUTRequiresReadablePrefs(t *testing.T) {
-	_, f, _ := threadsChannelService(t, true)
-	st := &memStore{}
-	st.SetRaw(channelsKey, []byte(`{"examplechat":{"thread_mode":"per_topic"}}`))
-	st.FailKey(channelsKey, errors.New("temporarily unavailable"))
-	s := newServiceOn(t, f, st)
-	put := func() int {
-		return channelAPIRequest(t, s, http.MethodPut, "/api/v1/channels/examplechat", "full", `{"thread_idle_hours":8}`).Code
-	}
-	if got := put(); got != http.StatusServiceUnavailable {
-		t.Fatalf("PUT with unreadable prefs: %d", got)
-	}
-	st.FailKey(channelsKey, nil)
-	if got := put(); got != http.StatusOK {
-		t.Fatalf("retry: %d", got)
-	}
-	if d := getChannelDetail(t, newServiceOn(t, f, st), "examplechat"); d.ThreadIdleHours != 8 || d.ThreadMode != channel.ThreadModePerTopic {
-		t.Fatalf("reloaded: %+v", d.View)
-	}
 }
 
 func TestMentionChannelRoutingAndIdleHoursHTTP(t *testing.T) {
@@ -269,7 +217,7 @@ func TestMentionChannelRoutingAndIdleHoursHTTP(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitAdmissionDrained(t, s)
-	if got := boundThreadFor(s, "mention", channelTopicRouteKey("chat", "topic")); got == "" {
+	if got := boundThreadFor(s, "mention", channelroute.TopicKey("chat", "topic")); got == "" {
 		t.Fatal("owner mention did not start a topic conversation")
 	}
 }
@@ -311,5 +259,60 @@ func TestFeishuTopicRoutingAcrossSavedIntegrationsPreferences(t *testing.T) {
 		if got := handoffs(e.f)[i]; got.machine != "server" || got.session != "c1x1x1" {
 			t.Fatalf("stored integrations_v2=%t: handed off to %+v", on, got)
 		}
+	}
+}
+
+func TestPerChatAndTopicDeliversEachChatToItsOwnConversation(t *testing.T) {
+	s, f, _ := threadsChannelService(t, true)
+	ctx := t.Context()
+	rec := channelAPIRequest(t, s, http.MethodPut, "/api/v1/channels/examplechat", "full", `{"thread_mode":"per_chat_and_topic"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatal(rec.Code, rec.Body.String())
+	}
+	if d := getChannelDetail(t, s, "examplechat"); d.ThreadMode != channel.ThreadModePerChatAndTopic ||
+		d.TargetOverride == nil || d.TargetOverride.Mode != channel.TargetOverrideChatsAndTopics {
+		t.Fatalf("detail mode %q, override %+v", d.ThreadMode, d.TargetOverride)
+	}
+	// The first message of each chat or topic starts a conversation of its own and binds that chat's route key.
+	first := func(m channel.Message, key string) string {
+		t.Helper()
+		starts := f.sent()
+		if err := s.channelForward(ctx, "examplechat", m); err != nil {
+			t.Fatalf("%s: %v", m.ID, err)
+		}
+		bound := boundThread(s, key)
+		if f.sent() != starts+1 || bound == "" || bound == "m1" {
+			t.Fatalf("%s: %d starts (was %d), bound to %q, want a new conversation", m.ID, f.sent(), starts, bound)
+		}
+		registerAssistantSession(f, bound)
+		return bound
+	}
+	dmA := first(channel.Message{ID: "a1", Text: "first in A", ChatID: "dm-a", ChatKind: channel.ChatKindDirect, Thread: "dm-a:a1"}, channelroute.DirectKey("dm-a"))
+	dmB := first(channel.Message{ID: "b1", Text: "first in B", ChatID: "dm-b", ChatKind: channel.ChatKindDirect, Thread: "dm-b:b1"}, channelroute.DirectKey("dm-b"))
+	group := first(channel.Message{ID: "g1", Text: "in the group", ChatID: "group", ChatKind: channel.ChatKindGroup, Thread: "group:g1"}, channelroute.GroupKey("group"))
+	topic := first(channel.Message{ID: "t1", Text: "in a topic", ChatID: "dm-a", ChatKind: channel.ChatKindDirect, TopicID: "root", Thread: "dm-a:root"}, channelroute.TopicKey("dm-a", "root"))
+	seen := map[string]bool{}
+	for _, session := range []string{dmA, dmB, group, topic} {
+		if seen[session] {
+			t.Fatalf("two chats share conversation %q: %v", session, []string{dmA, dmB, group, topic})
+		}
+		seen[session] = true
+	}
+	// A later message in the same chat goes to that chat's conversation, whatever the plugin's own thread says.
+	again := func(m channel.Message, want string) {
+		t.Helper()
+		starts := f.sent()
+		if err := s.channelForward(ctx, "examplechat", m); err != nil {
+			t.Fatalf("%s: %v", m.ID, err)
+		}
+		if f.sent() != starts || lastSendOnceSession(f) != want {
+			t.Fatalf("%s: %d starts (was %d), sent to %q, want %q", m.ID, f.sent(), starts, lastSendOnceSession(f), want)
+		}
+	}
+	again(channel.Message{ID: "a2", Text: "again in A", ChatID: "dm-a", ChatKind: channel.ChatKindDirect, Thread: "dm-a:a2"}, dmA)
+	again(channel.Message{ID: "g2", Text: "again in the group", ChatID: "group", ChatKind: channel.ChatKindGroup, Thread: "group:g2"}, group)
+	again(channel.Message{ID: "t2", Text: "again in the topic", ChatID: "dm-a", ChatKind: channel.ChatKindDirect, TopicID: "root", Thread: "dm-a:root"}, topic)
+	if rt, err := s.channelTarget(ctx, "examplechat"); err != nil || !rt.main || rt.session.SessionID != "m1" {
+		t.Fatalf("per-chat routing moved the default target: %+v, %v", rt, err)
 	}
 }

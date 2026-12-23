@@ -3,14 +3,18 @@ package larkcli
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/connectorwire"
+	"github.com/nwverse/persona/server/internal/i18n"
 
 	adapter "github.com/nwverse/persona/server/internal/modules/lark/larkcli"
 )
@@ -51,6 +55,11 @@ func TestDocumentCommentsMentionParticipationCursorAndDedup(t *testing.T) {
 	if !strings.Contains(first.URL, "comment_id=comment_example") || first.Extra == nil || len(first.Extra.Doc) == 0 {
 		t.Fatalf("comment link/block missing: %+v", first)
 	}
+	// The mention renders as "@某人", marked "（@了我）" because this mention_user is the watching user themself
+	// (documentRawText); the comment's notice kind is carried into Context for the model to read.
+	if !strings.Contains(first.Preview, "@某人（@了我）") || !strings.Contains(first.Context, "Notice: mention") {
+		t.Fatalf("mention rendering/notice missing: %+v", first)
+	}
 	if c.pollDocuments(context.Background()) {
 		t.Fatal("same comments were collected twice")
 	}
@@ -66,6 +75,9 @@ func TestDocumentCommentsMentionParticipationCursorAndDedup(t *testing.T) {
 	things, _ = c.Collect(context.Background())
 	if len(things) != 1 || things[0].Thread != first.Thread || things[0].Last == first.Last || !strings.Contains(things[0].Preview, "missing step") {
 		t.Fatalf("reply did not update one thread: %+v", things)
+	}
+	if !strings.Contains(things[0].Context, "Notice: reply") {
+		t.Fatalf("a plain reply's notice: %+v", things[0])
 	}
 }
 
@@ -338,4 +350,279 @@ func TestTriageRulesRoundTripAndReachTheItems(t *testing.T) {
 	if err := c.SetOptions(long); err == nil {
 		t.Fatal("over-long rules accepted")
 	}
+}
+
+func blockingDocTestConnector(t *testing.T, scenario, blockSubcmd string) (*Connector, <-chan struct{}, func()) {
+	t.Helper()
+	requirePOSIXThreadTest(t)
+	realBin, err := filepath.Abs(filepath.Join("..", "..", "larkcli", "testdata", "fake-lark-cli.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	enteredPath := filepath.Join(dir, "entered.fifo")
+	releasePath := filepath.Join(dir, "release.fifo")
+	markerPath := filepath.Join(dir, "triggered")
+	if err := makeThreadTestFIFO(enteredPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := makeThreadTestFIFO(releasePath); err != nil {
+		t.Fatal(err)
+	}
+	wrapper := filepath.Join(dir, "blocking-lark-cli.sh")
+	script := "#!/bin/sh\nset -eu\n" +
+		"case \" $* \" in\n" +
+		"  *\" " + blockSubcmd + " \"*)\n" +
+		"    if [ ! -e " + strconv.Quote(markerPath) + " ]; then\n" +
+		"      : > " + strconv.Quote(markerPath) + "\n" +
+		"      printf 'ready\\n' > " + strconv.Quote(enteredPath) + "\n" +
+		"      cat " + strconv.Quote(releasePath) + " > /dev/null\n" +
+		"    fi\n" +
+		"    ;;\n" +
+		"esac\n" +
+		"exec " + strconv.Quote(realBin) + " \"$@\"\n"
+	if err := os.WriteFile(wrapper, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LARKCLI_FAKE_SCENARIO", scenario)
+	t.Setenv("LARKCLI_FAKE_PHASE", "initial")
+	now := time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)
+	c := &Connector{
+		runner: adapter.New(adapter.Config{Bin: wrapper, Profile: "example", Timeout: 5 * time.Second, Now: func() time.Time { return now }}),
+		docs:   newDocumentInbox(),
+		now:    func() time.Time { return now },
+	}
+	enteredCh := make(chan struct{})
+	go func() {
+		defer close(enteredCh)
+		f, err := os.Open(enteredPath)
+		if err != nil {
+			return
+		}
+		_, _ = io.ReadAll(f)
+		_ = f.Close()
+	}()
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() {
+			if f, err := os.OpenFile(releasePath, os.O_WRONLY, 0); err == nil {
+				_ = f.Close()
+			}
+		})
+	}
+	t.Cleanup(func() {
+		select {
+		case <-enteredCh:
+		default:
+			if f, err := os.OpenFile(enteredPath, os.O_WRONLY, 0); err == nil {
+				_ = f.Close()
+			}
+			<-enteredCh
+		}
+	})
+	return c, enteredCh, release
+}
+
+func TestInFlightDocumentPollDropsStaleResultsAfterSetOptions(t *testing.T) {
+	link := "https://example.feishu.cn/docx/doc_example"
+
+	t.Run("removed document does not resurrect inbox items", func(t *testing.T) {
+		c, entered, release := blockingDocTestConnector(t, "comments_reply", "+list-comments")
+		if err := c.SetOptions(json.RawMessage(`{"documents":["` + link + `"]}`)); err != nil {
+			t.Fatal(err)
+		}
+		pollDone := make(chan bool, 1)
+		go func() {
+			pollDone <- c.pollDocuments(context.Background())
+		}()
+		select {
+		case <-entered:
+		case moved := <-pollDone:
+			t.Fatalf("pollDocuments returned before +list-comments (moved=%v)", moved)
+		}
+		if err := c.SetOptions(json.RawMessage(`{"documents":[]}`)); err != nil {
+			release()
+			t.Fatal(err)
+		}
+		release()
+		if moved := <-pollDone; moved {
+			t.Fatal("stale poll reported movement after document was removed")
+		}
+		things, err := c.Collect(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(things) != 0 {
+			t.Fatalf("removed document resurrected inbox items: %+v", things)
+		}
+	})
+
+	t.Run("removed unreadable document does not resurrect warning", func(t *testing.T) {
+		c, entered, release := blockingDocTestConnector(t, "comments_unreadable", "+list-comments")
+		if err := c.SetOptions(json.RawMessage(`{"documents":["` + link + `"]}`)); err != nil {
+			t.Fatal(err)
+		}
+		pollDone := make(chan bool, 1)
+		go func() {
+			pollDone <- c.pollDocuments(context.Background())
+		}()
+		select {
+		case <-entered:
+		case moved := <-pollDone:
+			t.Fatalf("pollDocuments returned before +list-comments (moved=%v)", moved)
+		}
+		if err := c.SetOptions(json.RawMessage(`{"documents":[]}`)); err != nil {
+			release()
+			t.Fatal(err)
+		}
+		release()
+		<-pollDone
+		if st := c.Status(context.Background()); st.Error != "" {
+			t.Fatalf("removed document resurrected unreadable warning: %+v", st)
+		}
+		c.docs.mu.Lock()
+		docCount := len(c.docs.docs)
+		c.docs.mu.Unlock()
+		if docCount != 0 {
+			t.Fatalf("removed document resurrected %d watched doc entries", docCount)
+		}
+	})
+
+	t.Run("disabling owned_all_comments during search does not collect owned docs", func(t *testing.T) {
+		t.Setenv("LARKCLI_FAKE_OWNED", "1")
+		c, entered, release := blockingDocTestConnector(t, "comments_owned", "+search")
+		if err := c.SetOptions(json.RawMessage(`{"documents":[],"owned_all_comments":true}`)); err != nil {
+			t.Fatal(err)
+		}
+		pollDone := make(chan bool, 1)
+		go func() {
+			pollDone <- c.pollDocuments(context.Background())
+		}()
+		select {
+		case <-entered:
+		case moved := <-pollDone:
+			t.Fatalf("pollDocuments returned before +search (moved=%v)", moved)
+		}
+		if err := c.SetOptions(json.RawMessage(`{"documents":[],"owned_all_comments":false}`)); err != nil {
+			release()
+			t.Fatal(err)
+		}
+		release()
+		if moved := <-pollDone; moved {
+			t.Fatal("stale poll reported movement after owned_all_comments was disabled")
+		}
+		things, err := c.Collect(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(things) != 0 {
+			t.Fatalf("disabled owned_all_comments resurrected inbox items: %+v", things)
+		}
+		c.docs.mu.Lock()
+		ownedCount := len(c.docs.owned)
+		c.docs.mu.Unlock()
+		if ownedCount != 0 {
+			t.Fatalf("disabled owned_all_comments kept %d owned docs", ownedCount)
+		}
+	})
+}
+
+func TestConsumeCommentPreservesAuthorSelfReplyWhenContentPresent(t *testing.T) {
+	newDoc := func(ownedAll bool) (*Connector, *watchedDocument) {
+		c := &Connector{docs: newDocumentInbox()}
+		c.docs.options.OwnedAllComments = ownedAll
+		doc := &watchedDocument{
+			URL:    "https://example.feishu.cn/docx/doc_example",
+			Title:  "Example doc",
+			Type:   "docx",
+			Owner:  "ou_me",
+			Seen:   map[string]string{},
+			Things: map[string]connectorwire.InboxThing{},
+		}
+		c.docs.docs[doc.URL] = doc
+		return c, doc
+	}
+
+	t.Run("distinct author self-reply mentioning me is collected", func(t *testing.T) {
+		c, doc := newDoc(false)
+		comment := adapter.Comment{
+			ID:         "comment_self",
+			UserID:     "ou_peer",
+			CreateTime: json.RawMessage(`"2030-01-02T10:00:00Z"`),
+			UpdateTime: json.RawMessage(`"2030-01-02T10:05:00Z"`),
+			Quote:      "Rollout checklist",
+			Content:    json.RawMessage(`{"elements":[{"type":"text_run","text":"Initial note without mention"}]}`),
+		}
+		replies := []adapter.Reply{
+			{
+				ID:         "reply_self_followup",
+				UserID:     "ou_peer",
+				CreateTime: json.RawMessage(`"2030-01-02T10:05:00Z"`),
+				Content:    json.RawMessage(`{"elements":[{"type":"text_run","text":"Please review this section"},{"type":"mention","mention_user":{"open_id":"ou_me"}}]}`),
+			},
+		}
+		moved, _ := c.consumeComment(doc, comment, replies, "ou_me", "", i18n.En, c.docs.gen)
+		if !moved {
+			t.Fatal("author self-reply with mention was dropped")
+		}
+		thread := "doc:" + doc.URL + ":" + comment.ID
+		thing, ok := c.docs.things[thread]
+		if !ok {
+			t.Fatalf("expected inbox thing for thread %q, got %+v", thread, c.docs.things)
+		}
+		if !strings.Contains(thing.Preview, "Please review this section") {
+			t.Fatalf("preview = %q, want self-reply text", thing.Preview)
+		}
+	})
+
+	t.Run("duplicate root echo with identical content is still skipped", func(t *testing.T) {
+		c, doc := newDoc(true)
+		body := json.RawMessage(`{"elements":[{"type":"text_run","text":"Initial note"}]}`)
+		comment := adapter.Comment{
+			ID:         "comment_echo",
+			UserID:     "ou_peer",
+			CreateTime: json.RawMessage(`"2030-01-02T10:00:00Z"`),
+			Content:    body,
+		}
+		replies := []adapter.Reply{
+			{
+				ID:         "reply_echo_root",
+				UserID:     "ou_peer",
+				CreateTime: json.RawMessage(`"2030-01-02T10:00:00Z"`),
+				Content:    body,
+			},
+		}
+		moved, _ := c.consumeComment(doc, comment, replies, "ou_me", "", i18n.En, c.docs.gen)
+		if !moved {
+			t.Fatal("root comment was not collected")
+		}
+		if _, dup := doc.Seen["reply_echo_root"]; dup {
+			t.Fatalf("duplicate root echo reply was recorded in Seen: %+v", doc.Seen)
+		}
+	})
+
+	t.Run("non-nil empty comment content still skips first reply used as root", func(t *testing.T) {
+		c, doc := newDoc(false)
+		comment := adapter.Comment{
+			ID:         "comment_empty_slice",
+			UserID:     "ou_peer",
+			CreateTime: json.RawMessage(`"2030-01-02T10:00:00Z"`),
+			Content:    json.RawMessage{},
+		}
+		replies := []adapter.Reply{
+			{
+				ID:         "reply_used_as_root",
+				UserID:     "ou_other",
+				CreateTime: json.RawMessage(`"2030-01-02T10:00:00Z"`),
+				Content:    json.RawMessage(`{"elements":[{"type":"text_run","text":"Ping"},{"type":"mention","mention_user":{"open_id":"ou_me"}}]}`),
+			},
+		}
+		moved, _ := c.consumeComment(doc, comment, replies, "ou_me", "", i18n.En, c.docs.gen)
+		if !moved {
+			t.Fatal("root fallback comment was not collected")
+		}
+		if _, dup := doc.Seen["reply_used_as_root"]; dup {
+			t.Fatalf("first reply used as root content was recorded twice in Seen: %+v", doc.Seen)
+		}
+	})
 }

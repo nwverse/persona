@@ -60,6 +60,52 @@
       },
       "description": "Why an idle task is idle, worked out by the manager."
     },
+    "CoreTaskWorkingReason": {
+      "type": "string",
+      "x-enum": "closed",
+      "x-unknown": "count",
+      "enum": ["starting", "running", "background", "reviewing"],
+      "description": "Why a working task is working (#38669). starting: its Agent is being started; running: an Agent, or Persona itself, works on it now; background: its Agent waits on its own background work; reviewing: its Agent reported the work done and the supervisor is checking it."
+    },
+    "CoreTaskWorking": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reason"],
+      "properties": {
+        "reason": {"$ref": "#/$defs/CoreTaskWorkingReason"},
+        "since": {"type": "string", "format": "date-time", "description": "Since when: when the Agent began starting or went to the background, or when its report came in for review. Absent while it runs (what it last did is its session's own activity) and when nothing says."}
+      },
+      "description": "Why a working task is working, worked out by the manager from the same view as the phase."
+    },
+    "CoreTaskNeedsKind": {
+      "type": "string",
+      "x-enum": "closed",
+      "x-unknown": "count",
+      "enum": ["decision", "verify", "retry", "signin", "steps_proposed", "duplicate", "question", "plan", "tool", "secret", "form"],
+      "description": "What a needs_you task asks of the owner (#38669), the kinds of the To-dos view's asks (todo-view.schema.json OwnerAskKind). The task's own asks: decision, verify (check the result), retry (a start that failed), signin, steps_proposed, duplicate. Its Agent's asks: question, plan (approve its plan), tool (approve a tool), secret, form. A kind the manager does not know leaves needs out."
+    },
+    "CoreTaskNeeds": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind"],
+      "properties": {
+        "kind": {"$ref": "#/$defs/CoreTaskNeedsKind"},
+        "since": {"type": "string", "format": "date-time", "description": "When the ask began. Absent when nothing stored says."}
+      },
+      "description": "What a needs_you task asks of the owner: its most urgent ask, the first the To-dos view lists."
+    },
+    "CoreTaskPriority": {
+      "type": "string",
+      "x-enum": "closed",
+      "x-unknown": "count",
+      "enum": ["high", "normal", "low"],
+      "description": "The task's priority level. The todos.priority column stores only the empty string (the normal default), high or low (constraint todos_priority_known); the write parser also accepts the explicit alias normal and folds it to the empty string. The projection maps the empty stored value to the zero value so the field is omitted, and maps a literal historical normal to this member. Values outside the closed set are not forged into a known priority; a decoder keeps the raw string and counts it as unknown."
+    },
+    "FailedStartSuperseded": {
+      "type": "boolean",
+      "x-tristate": "FailedStartSuperseded",
+      "description": "Whether a failed start was superseded by a related task. Absent when start_error is absent or from an older manager, never a forged false."
+    },
     "TaskSummary": {
       "type": "object",
       "additionalProperties": false,
@@ -71,7 +117,23 @@
         "phase": {"$ref": "#/$defs/CoreTaskPhase"},
         "updated_at": {"type": "string", "format": "date-time"},
         "wait": {"$ref": "task-wait.schema.json#/$defs/CoreTaskWait", "description": "The manager-selected wait when one is known."},
-        "idle": {"$ref": "#/$defs/CoreTaskIdle", "description": "Why the task is idle, on an idle task when the manager knows. Absent on other phases and from older managers: a client then shows the phase alone."}
+        "idle": {"$ref": "#/$defs/CoreTaskIdle", "description": "Why the task is idle, on an idle task when the manager knows. Absent on other phases and from older managers: a client then shows the phase alone."},
+        "working": {"$ref": "#/$defs/CoreTaskWorking", "description": "Why the task is working, on a working task. Absent on other phases and from older managers: a client then shows the phase alone."},
+        "needs": {"$ref": "#/$defs/CoreTaskNeeds", "description": "What the task asks of the owner, on a needs_you task whose ask is known. Absent on other phases and from older managers: a client then shows the phase alone."},
+        "role_pipeline": {"$ref": "#/$defs/RolePipelineSummary", "description": "The collaboration-role pipeline projection while that Labs switch is on; absent while it is off."},
+        "created_at": {"type": "string", "format": "date-time", "description": "When the task was created. Absent when the stored row does not carry a creation time."},
+        "done_at": {"type": "string", "format": "date-time", "description": "When the task was completed; absent while it is open or its completion time is not stored."},
+        "cancelled_at": {"type": "string", "format": "date-time", "description": "When the task was cancelled; absent unless it was cancelled."},
+        "due_at": {"type": "string", "format": "date-time", "description": "The task's due time; absent when no due time is set."},
+        "seen_at": {"type": "string", "format": "date-time", "description": "When the owner last looked, as TaskWritten.seen_at. Absent while unseen, and from older managers, which cannot say either way."},
+        "part_of": {"$ref": "#/$defs/TaskID", "description": "The parent task's id, on a subtask only. Absent on other tasks, from older managers, and for an extension's token that is not shown the parent. The parent may be on another page, or deleted since."},
+        "project": {"type": "string", "description": "The slug of the project the task belongs to; absent when it belongs to no project."},
+        "effective_direction_id": {"type": "string", "x-id": "ConversationID", "description": "The effective direction id after the same explicit, supervisor, origin and parent-chain resolution as the To-dos board; absent when the task resolves to no direction."},
+        "effective_direction_name": {"type": "string", "description": "The label of effective_direction_id from the owner's direction settings; absent when no label is known."},
+        "ask_pending": {"type": "boolean", "description": "Whether the task currently has an open ask awaiting the owner."},
+        "quiet": {"type": "boolean", "description": "Whether the task is muted from supervision and digest nudges, aligned with PUT /api/v1/tasks/{id}/quiet and the committed TaskWritten.Quiet; absent when the task is not quiet."},
+        "priority": {"$ref": "#/$defs/CoreTaskPriority", "description": "The task's priority level; absent when no priority is stored (the normal default is the empty stored value). The projection maps the stored vocabulary to the closed CoreTaskPriority set instead of passing a bare string through."},
+        "failed_start_superseded": {"$ref": "#/$defs/FailedStartSuperseded", "description": "Authoritative superseded state for an uncancelled failed-start row, including a cold row with both done_at and start_error. Present only when start_error is present; absent from older managers, whose clients must retain the legacy detail fallback."}
       }
     },
     "TaskListCounts": {
@@ -93,6 +155,134 @@
         "tasks": {"type": "array", "items": {"$ref": "#/$defs/TaskSummary"}},
         "counts": {"$ref": "#/$defs/TaskListCounts"},
         "next_cursor": {"$ref": "#/$defs/TaskPageCursor", "description": "Omitted on the last page."}
+      }
+    },
+    "TaskRuntimeName": {"type": "string", "x-text": "TaskRuntimeName", "description": "The engine an Agent runs on, by its id (claude, codex, …); an id a client does not know is shown as it came."},
+    "TaskModelName": {"type": "string", "x-text": "TaskModelName", "description": "A model by its id, as the launch names it."},
+    "TaskPlannedRun": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["machine_id", "runtime"],
+      "properties": {
+        "machine_id": {"type": "string", "x-id": "MachineID", "description": "The computer it will run on."},
+        "runtime": {"$ref": "#/$defs/TaskRuntimeName"},
+        "model": {"$ref": "#/$defs/TaskModelName", "description": "Absent when the launch names none."}
+      },
+      "description": "Who the plan names for a task no Agent has worked on: `planned_run` of the task on GET /api/v1/tasks/{id}. The launch the manager worked out when it made the plan; placement may still move it. Absent once an Agent works on the task, on a closed task, without a plan, for an extension's token and from older managers."
+    },
+    "TaskWritten": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "manager", "title", "notes", "created_at", "updated_at", "quiet"],
+      "properties": {
+        "id": {"$ref": "#/$defs/TaskID"},
+        "manager": {"$ref": "#/$defs/TaskManagerID"},
+        "title": {"$ref": "#/$defs/TaskTitle"},
+        "notes": {"type": "string", "description": "The committed note body; always present, possibly empty."},
+        "created_at": {"type": "string", "format": "date-time"},
+        "updated_at": {"type": "string", "format": "date-time"},
+        "done_at": {"type": "string", "format": "date-time", "description": "When the task was completed; omitted while open. This omitzero clock is authoritative: an absent value means cleared."},
+        "reopened_at": {"type": "string", "format": "date-time", "description": "When the task was last reopened; omitted when never reopened or the zero state."},
+        "seen_at": {"type": "string", "format": "date-time", "description": "When the owner last looked; omitted while unseen."},
+        "cancelled_at": {"type": "string", "format": "date-time", "description": "When the task was cancelled, normalized with the same boundary rule as TaskSummary: a legacy cancellation whose own marker was never stored borrows the closed row's done_at. Omitted while open."},
+        "due_at": {"type": "string", "format": "date-time", "description": "The task's due moment; omitted when no due time is set. This is the moment scalar, not the personal due_date day field."},
+        "project": {"type": "string", "description": "The slug of the project the task belongs to; omitted when it belongs to no project."},
+        "priority": {"$ref": "#/$defs/CoreTaskPriority", "description": "The closed Core Task priority; omitted for the empty normal default. A newer value decodes to the explicit unknown case instead of a forged known priority."},
+        "quiet": {"type": "boolean", "description": "Whether the task is muted from supervision and digest nudges; always present."},
+        "external_run": {"$ref": "task-external-run.schema.json#/$defs/TaskExternalRun", "description": "The bound external run, when one exists."}
+      },
+      "description": "The committed scalar row returned by a Core Task write (POST/PATCH/seen/Inbox commit/external-run), the `task` member of TaskWriteReply. It is the narrow Core receipt: the rich legacy `/todos` write delta carries additional personal fields and count deltas. The lifecycle clocks use omitzero, so an absent clock is the zero/cleared state; the v2 scalars (cancelled_at, due_at, project, priority) are additive and omitted by older managers."
+    },
+    "RolePipelineState": {
+      "type": "string",
+      "x-enum": "closed",
+      "x-unknown": "count",
+      "enum": ["ready", "running", "rework", "pending_review", "completed", "needs_user", "cancelled"],
+      "description": "A to-do pipeline's lifecycle state."
+    },
+    "RolePipelineEffectiveState": {
+      "type": "string",
+      "x-enum": "closed",
+      "x-unknown": "count",
+      "enum": ["ready", "running", "rework", "pending_review", "completed", "needs_user", "cancelled", "receipt_missing", "interrupted", "usage_limit", "failed", "task_waiting", "closed", "blocked"],
+      "description": "The server's unified pipeline projection: the stored state fused with the task's waiting/closed state and the bound stage session's live state. receipt_missing means the stage session stopped normally without delivering its structured receipt; interrupted, usage_limit and failed are abnormal stops; task_waiting means the task is waiting outside the pipeline; closed means the task or an operator settled the pipeline out of its active states; blocked means the stored pipeline needs user input or failed internally while no real user decision card is open."
+    },
+    "RolePipelineStageKind": {
+      "type": "string",
+      "x-enum": "closed",
+      "x-unknown": "count",
+      "enum": ["investigate", "design", "implement", "verify", "review", "custom"],
+      "description": "The capability kind of one pipeline stage or collaboration role."
+    },
+    "CollaborationRoleSlug": {
+      "type": "string",
+      "x-id": "CollaborationRoleSlug",
+      "description": "The @slug that names a built-in or custom collaboration role."
+    },
+    "RolePipelineStageID": {
+      "type": "string",
+      "x-id": "RolePipelineStageID",
+      "description": "A stage's stable identifier within one pipeline."
+    },
+    "RolePipelineSummarySwap": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["from_role", "to_role"],
+      "properties": {
+        "from_role": {"$ref": "#/$defs/CollaborationRoleSlug"},
+        "to_role": {"$ref": "#/$defs/CollaborationRoleSlug"}
+      }
+    },
+    "RolePipelineSeatState": {
+      "type": "string",
+      "x-enum": "closed",
+      "x-unknown": "count",
+      "enum": ["pending", "running", "passed", "changes", "failed"],
+      "description": "One parallel verification seat's state: pending (not started), running (its read-only Agent works), passed, changes (blocking findings), or failed (could not start or timed out)."
+    },
+    "RolePipelineSummarySeat": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["role", "state"],
+      "properties": {
+        "role": {"$ref": "#/$defs/CollaborationRoleSlug"},
+        "state": {"$ref": "#/$defs/RolePipelineSeatState"}
+      },
+      "description": "One read-only seat of a parallel verification group, projected compactly on the task list."
+    },
+    "RolePipelineSummaryStage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "kind", "role"],
+      "properties": {
+        "id": {"$ref": "#/$defs/RolePipelineStageID"},
+        "kind": {"$ref": "#/$defs/RolePipelineStageKind"},
+        "role": {"$ref": "#/$defs/CollaborationRoleSlug"},
+        "runtime": {"type": "string"},
+        "done": {"type": "boolean"},
+        "current": {"type": "boolean"},
+        "sent_back": {"type": "boolean"},
+        "verify_seats": {"type": "array", "items": {"$ref": "#/$defs/RolePipelineSummarySeat"}, "description": "The parallel verification seats' roles and live states while the stage runs a verification group; absent on a single-role stage."}
+      }
+    },
+    "RolePipelineSummary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["state", "current", "total", "rework_rounds", "max_rework_rounds", "stages", "updated_at"],
+      "properties": {
+        "state": {"$ref": "#/$defs/RolePipelineState"},
+        "effective_state": {"$ref": "#/$defs/RolePipelineEffectiveState", "description": "The authoritative server-side effective pipeline state. Older managers omit it; clients fall back to state."},
+        "revision": {"type": "integer", "description": "The stored pipeline document revision this summary projects. Older managers omit it; clients fall back to matching the bounded fields."},
+        "current": {"type": "integer"},
+        "total": {"type": "integer"},
+        "rework_rounds": {"type": "integer"},
+        "max_rework_rounds": {"type": "integer"},
+        "stages": {"type": "array", "items": {"$ref": "#/$defs/RolePipelineSummaryStage"}},
+        "last_head": {"type": "string"},
+        "last_artifact": {"type": "string"},
+        "last_finding": {"type": "string"},
+        "last_swap": {"$ref": "#/$defs/RolePipelineSummarySwap"},
+        "updated_at": {"type": "string", "format": "date-time"}
       }
     }
   }

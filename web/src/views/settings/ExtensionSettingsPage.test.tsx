@@ -192,6 +192,35 @@ describe("host-owned extension settings", () => {
     act(() => button("去确认").click()); expect(callbacks.onUpgrade).toHaveBeenCalledWith("official", "example-successor", "assistant");
   });
 
+  it("says an extension its market dropped is gone when nothing took its place", async () => {
+    catalog = { markets: [{ id: "official" }], extensions: [] };
+    const callbacks = render(); await flush();
+    const before = detailReads();
+    await act(async () => button("检查更新").click()); await flush();
+    expect(host.querySelector('[role="alert"]')?.textContent).toBe("扩展市场已不再提供此扩展，已安装的版本将会保留。");
+    expect(detailReads()).toBeGreaterThan(before);
+    expect(host.textContent).not.toContain("未发现新版本");
+    expect(callbacks.onUpgrade).not.toHaveBeenCalled();
+  });
+
+  it("offers the official market's version of one that moved there instead of calling it gone (#36381)", async () => {
+    const source = { ...BASE, origin: `market:private/${BASE.id}` };
+    catalog = { markets: [{ id: "private" }], extensions: [] };
+    const callbacks = render(source); await flush();
+    expect(host.textContent).toContain("当扩展市场发布新版本时");
+    // The hub offers the move once the check reads the details again.
+    detail = { ...source, upgrade: { id: BASE.id, market: "official", moved_from: "private", from: "1.0.0", to: "1.1.0", state: "needs_permission", detail: "已改由官方扩展市场提供" } };
+    await act(async () => button("检查更新").click()); await flush();
+    expect(host.querySelector('[role="alert"]')).toBeNull();
+    expect(host.textContent).not.toContain("已不再提供");
+    expect(host.textContent).toContain("有新版本 1.1.0");
+    expect(host.textContent).toContain("已改由官方扩展市场提供");
+    expect(host.textContent).toContain("确认升级一次后，以后会从官方扩展市场自动升级");
+    expect(host.textContent).not.toContain("当扩展市场发布新版本时");
+    expect(host.textContent).not.toContain("稍后自动升级");
+    act(() => button("去确认").click()); expect(callbacks.onUpgrade).toHaveBeenCalledWith("official", BASE.id, "assistant");
+  });
+
   it("reports market failures without claiming the installed version is current", async () => {
     catalog = { markets: [{ id: "official", error: "read failed" }], extensions: [] };
     const callbacks = render(); await flush();
@@ -219,7 +248,7 @@ describe("host-owned extension settings", () => {
   it("explains network hosts and the agent-runtime socket in user terms", async () => {
     const html = renderToStaticMarkup(<Permissions permissions={[
       { key: "network", title: "访问网络", detail: "notes.example.com（在沙箱里时只能连这些）" },
-      { key: "agent_runtimes", title: "接入节点", detail: "在沙箱里只多一个通到节点 runtime.sock 的口子" },
+      { key: "agent_runtimes", title: "接入节点", detail: "在沙箱里只多一个通到 Persona 的 runtime.sock 的口子" },
     ]} />);
     expect(html).toContain("可访问的外部网站");
     expect(html).toContain("这些地址是扩展声明需要访问的外部服务");

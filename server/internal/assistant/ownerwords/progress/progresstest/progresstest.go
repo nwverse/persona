@@ -34,6 +34,8 @@ type Host struct {
 	Away      json.RawMessage
 	StartErr  error
 	OnCard    func(id string, version int64, v wire.View)
+	// HandErr fails a sort's hand-off to the main chat.
+	HandErr error
 
 	settings *platformtest.MemStore
 	mu       sync.Mutex
@@ -45,7 +47,16 @@ type Host struct {
 	archived []string
 	closed   []string
 	views    map[string]assistantwire.TodoSummary
+	running  *assistantwire.ConversationTrayEntry
 	viewsErr error
+	handed   []Handed
+	reopened []string
+}
+
+// Handed is a sort handed to the main chat: its text, its key, and the main chat it went to.
+type Handed struct {
+	Text, Key             string
+	Machine, Conversation string
 }
 
 // Started is a run's conversation as it was started: its first message, the source it is marked with, its title, and
@@ -75,6 +86,14 @@ func New(base *platformtest.FakeBase, database *ownerwordstest.Store) *Host {
 type store struct {
 	*platformtest.MemStore
 	*ownerwordstest.Store
+}
+
+// Setting is the database's Settings when they hold the key, else the host's.
+func (s store) Setting(ctx context.Context, key string, out any) (bool, error) {
+	if ok, err := s.Store.Setting(ctx, key, out); ok || err != nil {
+		return ok, err
+	}
+	return s.MemStore.Setting(ctx, key, out)
 }
 
 // Store is the database beside the host's settings.
@@ -108,8 +127,12 @@ func (h *Host) ArchiveConversation(_ context.Context, _, conversation string) (b
 	return true, nil
 }
 
-// ShowCard keeps v as the card's first version; a card that is no assistant card fails, as the apps would refuse it.
-func (h *Host) ShowCard(_ context.Context, machine, conversation, id string, v wire.View) error {
+// DrawCard keeps v as the card's next version, or with show as its first; a card that is no assistant card fails, as
+// the apps would refuse it.
+func (h *Host) DrawCard(ctx context.Context, machine, conversation, id string, v wire.View, show bool) error {
+	if !show {
+		return h.redraw(ctx, conversation, id, v)
+	}
 	if err := check(v); err != nil {
 		return err
 	}
@@ -129,8 +152,8 @@ func (h *Host) ShowCard(_ context.Context, machine, conversation, id string, v w
 	return nil
 }
 
-// DrawCard keeps v as the card's next version.
-func (h *Host) DrawCard(_ context.Context, conversation, id string, v wire.View) error {
+// redraw keeps v as the card's next version.
+func (h *Host) redraw(_ context.Context, conversation, id string, v wire.View) error {
 	if err := check(v); err != nil {
 		return err
 	}
@@ -161,16 +184,50 @@ func check(v wire.View) error {
 	return err
 }
 
-// CloseTask closes the task: it leaves the open tasks.
-func (h *Host) CloseTask(_ context.Context, id string) error {
+// SetTaskDone closes the task (it leaves the open tasks), or opens it again.
+func (h *Host) SetTaskDone(_ context.Context, id string, done bool) error {
 	h.mu.Lock()
-	h.closed = append(h.closed, id)
+	if done {
+		h.closed = append(h.closed, id)
+	} else {
+		h.reopened = append(h.reopened, id)
+	}
 	h.mu.Unlock()
-	h.Database.CloseTask(id)
+	if done {
+		h.Database.CloseTask(id)
+	} else {
+		h.Database.ReopenTask(id)
+	}
 	return nil
 }
 
 func (h *Host) AwaySetting(context.Context) []byte { return h.Away }
+
+// HandToMain keeps the hand-off (once per key) and answers the main chat; HandErr fails it.
+func (h *Host) HandToMain(_ context.Context, text, key string) (string, string, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.HandErr != nil {
+		return "", "", h.HandErr
+	}
+	if !slices.ContainsFunc(h.handed, func(x Handed) bool { return x.Key == key }) {
+		h.handed = append(h.handed, Handed{Text: text, Key: key, Machine: h.Main[0], Conversation: h.Main[1]})
+	}
+	return h.Main[0], h.Main[1], nil
+}
+
+// Handoffs are the sorts handed to the main chat, in order; Reopened the tasks reopened.
+func (h *Host) Handoffs() []Handed {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return slices.Clone(h.handed)
+}
+
+func (h *Host) Reopened() []string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return slices.Clone(h.reopened)
+}
 
 // SetView makes task id's to-do view the one in phase and section, as the To-dos list would have it now.
 func (h *Host) SetView(id string, phase assistantwire.TodoPhase, section assistantwire.TodoListSection) {
@@ -182,6 +239,20 @@ func (h *Host) SetView(id string, phase assistantwire.TodoPhase, section assista
 	h.views[id] = assistantwire.TodoSummary{Phase: phase, Section: section}
 }
 
+// SetRunning sets the main chat tray's In progress entry (nil clears it back to unknown).
+func (h *Host) SetRunning(running *assistantwire.ConversationTrayEntry) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if running == nil {
+		h.running = nil
+		return
+	}
+	cp := *running
+	cp.Rows = slices.Clone(running.Rows)
+	cp.Shelved = slices.Clone(running.Shelved)
+	h.running = &cp
+}
+
 // FailViews makes every read of the tasks' views fail with err from now on (nil: they are read again).
 func (h *Host) FailViews(err error) {
 	h.mu.Lock()
@@ -189,12 +260,12 @@ func (h *Host) FailViews(err error) {
 	h.viewsErr = err
 }
 
-// TaskViews are the views set of ids (SetView); FailViews fails them.
-func (h *Host) TaskViews(_ context.Context, ids map[string]bool) (map[string]assistantwire.TodoSummary, error) {
+// TaskViews are the views set of ids (SetView) and the main chat tray's running entry (SetRunning); FailViews fails them.
+func (h *Host) TaskViews(_ context.Context, ids map[string]bool) (map[string]assistantwire.TodoSummary, *assistantwire.ConversationTrayEntry, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.viewsErr != nil {
-		return nil, h.viewsErr
+		return nil, nil, h.viewsErr
 	}
 	out := map[string]assistantwire.TodoSummary{}
 	for id := range ids {
@@ -202,7 +273,14 @@ func (h *Host) TaskViews(_ context.Context, ids map[string]bool) (map[string]ass
 			out[id] = v
 		}
 	}
-	return out, nil
+	var running *assistantwire.ConversationTrayEntry
+	if h.running != nil {
+		cp := *h.running
+		cp.Rows = slices.Clone(h.running.Rows)
+		cp.Shelved = slices.Clone(h.running.Shelved)
+		running = &cp
+	}
+	return out, running, nil
 }
 
 // Conversations are the run conversations started, in order.

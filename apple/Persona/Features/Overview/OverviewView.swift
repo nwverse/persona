@@ -21,7 +21,7 @@ enum OverviewNavigation {
         case .calendar:
             #if os(iOS)
             // To-dos split (#24893): the day's calendar is Personal To-dos'
-            if TodosSplit.isOn(features: model.hubFeatures) {
+            if TodosSplit.isOn(in: model) {
                 return TodosSurfaceRequest.shared.openCalendar { model.showShellPage(.todos) }
             }
             TodoWorkspace.shared.open(TodoPlaceKind.today)
@@ -41,6 +41,8 @@ enum OverviewNavigation {
             #else
             path.wrappedValue.append(ShellRoute.routines)
             #endif
+        case .assistantChat(let key):
+            model.openAssistantConversation(model.inHub(key))
         case .agent(let key):
             model.openLinked(key, item: nil)
         }

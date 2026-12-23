@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/connectorwire"
+	"net/http"
 	"net/url"
 	"path"
 	"regexp"
 	"slices"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/sdk/go/wire"
@@ -18,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/secretref"
 )
 
 // Point is an extension point: a place in the hub a plugin contributes to (docs/plans/plan-extensions.md "contributes").
@@ -35,10 +38,11 @@ type Point struct {
 var connectorID = lazyre.New(`^[a-z][a-z0-9]*$`)
 
 // schemePattern is a secret_providers scheme (op), reservedSchemes the ones no provider may claim: addresses and the
-// app's own links, which a secret field never holds as a reference.
+// app's own links, which a secret field never holds as a reference. The canonical rules live in the secretref leaf so
+// the computer-use node module shares them.
 var (
-	schemePattern   = lazyre.New(`^[a-z][a-z0-9+.-]{0,15}$`)
-	reservedSchemes = []string{"http", "https", "file", "data", "persona", "about", "javascript"}
+	schemePattern   = secretref.SchemePattern
+	reservedSchemes = secretref.ReservedSchemes
 )
 
 // ConnectorItem is a contribution to connectors: the connector protocol's manifest (docs/protocol/connector-protocol.md), known
@@ -57,11 +61,17 @@ type ConnectorItem struct {
 	// WritePolicies are the connector's promises about some of its write actions (connector.Manifest.WritePolicies,
 	// docs/extensions/connectors.md "Write policies"): reversible, the resource argument and a hub-guarded ledger.
 	WritePolicies []connectorwire.WritePolicy `json:"write_policies,omitempty"`
-	PollSeconds   int                         `json:"poll_seconds,omitempty"`
-	Kinds         []string                    `json:"kinds,omitempty"`
+	// VisibleWrites, HandlePrefixes, Autolinks: visible-write boundary metadata (connector.Manifest).
+	VisibleWrites  []connectorwire.VisibleWritePolicy `json:"visible_writes,omitempty"`
+	HandlePrefixes []string                           `json:"handle_prefixes,omitempty"`
+	Autolinks      []string                           `json:"autolinks,omitempty"`
+	PollSeconds    int                                `json:"poll_seconds,omitempty"`
+	Kinds          []string                           `json:"kinds,omitempty"`
 	// KindDescriptions tell the models what each kind of its inbox things is (the "kind: ..." line in the inbox's prompts), by
 	// kind: a plugin's connector says it itself (a built-in one has prompts/inbox/kinds/<id>.md).
 	KindDescriptions map[string]string `json:"kind_descriptions,omitempty"`
+	// HistoryPageLimit caps archive.history reads. Zero leaves sizing to the profile.
+	HistoryPageLimit int `json:"history_page_limit,omitempty"`
 	// ArchiveSources are other names its archive files conversations under (connector.Manifest.ArchiveSources).
 	ArchiveSources []string `json:"archive_sources,omitempty"`
 	// MetaDescription says what its inbox events' meta is, for the model that relates new messages to them: required
@@ -139,6 +149,52 @@ func checkShortcut(s ShortcutItem) error {
 			return fmt.Errorf("shortcut %s: param %s: a choice has 1 to 50 choices", s.ID, p.Name)
 		case p.Kind != "choice" && len(p.Choices) > 0:
 			return fmt.Errorf("shortcut %s: param %s: only a choice has choices", s.ID, p.Name)
+		}
+	}
+	if q := s.Quick; q != nil {
+		if s.UI != "" || len(s.Params) > 0 {
+			return fmt.Errorf("shortcut %s: a quick action has no page or legacy params", s.ID)
+		}
+		if !slices.Contains(wire.QuickInputKinds, q.InputKind) {
+			return fmt.Errorf("shortcut %s: quick input_kind is one of %s", s.ID, strings.Join(wire.QuickInputKinds, ", "))
+		}
+		if q.Audience != wire.QuickAudienceFull && q.Audience != wire.QuickAudienceAnswer {
+			return fmt.Errorf("shortcut %s: quick audience is full or answer", s.ID)
+		}
+		if len(q.Sources) == 0 || len(q.Sources) > 3 {
+			return fmt.Errorf("shortcut %s: quick sources list 1 to 3 entries", s.ID)
+		}
+		seenSources := map[string]bool{}
+		for _, source := range q.Sources {
+			if !slices.Contains(wire.QuickSources, source) || seenSources[source] {
+				return fmt.Errorf("shortcut %s: quick source %q is unknown or repeated", s.ID, source)
+			}
+			seenSources[source] = true
+		}
+		if q.Min != nil && (*q.Min < -1_000_000_000 || *q.Min > 1_000_000_000) ||
+			q.Max != nil && (*q.Max < -1_000_000_000 || *q.Max > 1_000_000_000) ||
+			q.Min != nil && q.Max != nil && *q.Min > *q.Max {
+			return fmt.Errorf("shortcut %s: quick integer bounds are ordered and within ±1000000000", s.ID)
+		}
+		switch q.InputKind {
+		case wire.QuickInputKindInteger:
+			if q.MaxTextBytes != 0 {
+				return fmt.Errorf("shortcut %s: max_text_bytes belongs to text input", s.ID)
+			}
+		case wire.QuickInputKindText:
+			if q.MaxTextBytes < 1 || q.MaxTextBytes > 8192 {
+				return fmt.Errorf("shortcut %s: text input needs max_text_bytes from 1 to 8192", s.ID)
+			}
+			if q.Min != nil || q.Max != nil {
+				return fmt.Errorf("shortcut %s: integer bounds belong to integer input", s.ID)
+			}
+		default:
+			if q.Min != nil || q.Max != nil || q.MaxTextBytes != 0 {
+				return fmt.Errorf("shortcut %s: input bounds do not belong to %s", s.ID, q.InputKind)
+			}
+		}
+		if q.RequiresOccurrence && !seenSources[wire.QuickSourceNotification] {
+			return fmt.Errorf("shortcut %s: requires_occurrence needs the notification source", s.ID)
 		}
 	}
 	return nil
@@ -323,12 +379,23 @@ func validateModelChannelItem(raw json.RawMessage) (string, error) {
 type APIItem struct {
 	ID     string `json:"id"`
 	Prefix string `json:"prefix"`
+	// Routes optionally limits the prefix to these "<METHOD> /<subpath>" routes, relative to /api/v1/<prefix>.
+	// Empty keeps the whole prefix, as older manifests did.
+	Routes []string `json:"routes,omitempty"`
 	// Features are added to the hub's (hello, /health): the apps show what needs them.
 	Features []string `json:"features,omitempty"`
 	// Events are the types of the events it pushes to the apps (api.broadcast).
 	Events []string `json:"events,omitempty"`
 	// Receipts are its sends the hub keeps a receipt of (GET /api/v1/ops/{id}): a retry reaches the plugin once.
 	Receipts []APIReceipt `json:"receipts,omitempty"`
+}
+
+func validAPIRouteMethod(method string) bool {
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+		return true
+	}
+	return false
 }
 
 // AssistantItem is a contribution to assistant: skills and a part of the assistant's instructions, in the package
@@ -575,6 +642,15 @@ var Points = map[string]Point{
 		if err := connectorwire.CheckWritePolicies(c.ID, c.WritePolicies, connectorwire.KeptVerb); err != nil {
 			return c.ID, fmt.Errorf("connector %s: %w", c.ID, err)
 		}
+		if err := connectorwire.CheckVisibleWritePolicies(c.ID, c.VisibleWrites); err != nil {
+			return c.ID, fmt.Errorf("connector %s: %w", c.ID, err)
+		}
+		if err := connectorwire.CheckHandlePrefixes(c.HandlePrefixes); err != nil {
+			return c.ID, fmt.Errorf("connector %s: %w", c.ID, err)
+		}
+		if err := connectorwire.CheckAutolinks(c.Autolinks); err != nil {
+			return c.ID, fmt.Errorf("connector %s: %w", c.ID, err)
+		}
 		if len(c.ArchiveSources) > 4 {
 			return c.ID, errors.New("connector " + c.ID + ": more than 4 archive_sources")
 		}
@@ -714,6 +790,14 @@ var Points = map[string]Point{
 				return a.ID, fmt.Errorf("api %s: receipt %+v: a write method, a path from /, a kind (a-z0-9_)", a.ID, rc)
 			}
 		}
+		for _, route := range a.Routes {
+			method, path, ok := strings.Cut(route, " ")
+			if !ok || !validAPIRouteMethod(method) || !strings.HasPrefix(path, "/") ||
+				strings.Contains(path, "?") || strings.Contains(path, "#") || strings.ContainsFunc(path, unicode.IsSpace) ||
+				strings.Contains(path, "..") {
+				return a.ID, fmt.Errorf("api %s: route %q: <GET|HEAD|POST|PUT|PATCH|DELETE> /<path> under the prefix, without .., query or whitespace", a.ID, route)
+			}
+		}
 		return a.ID, nil
 	}},
 	"assistant": {Name: "assistant", Namespace: "assistant", Version: 1, Item: func(raw json.RawMessage) (string, error) {
@@ -829,6 +913,9 @@ var Points = map[string]Point{
 		}
 		if g := u.Group; g != nil && (u.Placement != "nav_page" || !uiGroupID.MatchString(g.ID) || g.Title == "" || utf8.RuneCountInString(g.Title) > 40) {
 			return u.ID, fmt.Errorf("ui %s: only a nav_page names a group, its id a-z0-9- (at most 32) and its title 1 to 40 characters", u.ID)
+		}
+		if err := checkUpload(u); err != nil {
+			return u.ID, err
 		}
 		if u.Opens != "" && u.Placement != "overview_card" && u.Placement != "capsule_card" && u.Placement != "widget" {
 			return u.ID, fmt.Errorf("ui %s: only an overview_card, capsule_card or widget opens a page", u.ID)
@@ -948,6 +1035,16 @@ var Points = map[string]Point{
 		}
 		return p.ID, nil
 	}},
+	// lark_token_providers: the access tokens of the user's Feishu / Lark apps instead of the app secret, for the apps
+	// whose token source is the contribution (lark_tokens.tenant / lark_tokens.user / lark_tokens.endpoint,
+	// docs/extensions/lark-token-providers.md).
+	"lark_token_providers": {Name: "lark_token_providers", Namespace: "lark_tokens", Version: 1, NeedsRPC: true, Item: func(raw json.RawMessage) (string, error) {
+		var p LarkTokenProviderItem
+		if err := strict(raw, &p); err != nil {
+			return "", err
+		}
+		return string(p.ID), checkLarkTokenProvider(p)
+	}},
 	// repository_providers: a code-hosting source for the repository catalog and a to-do's repositories and links on the
 	// exact hosts it names (repo.parse / repo.check / repo.link / repo.describe, docs/extensions/repository-providers.md).
 	// disk_offload: a provider that moves items from a computer to storage elsewhere and back (DiskOffloadItem,
@@ -974,6 +1071,15 @@ var Points = map[string]Point{
 			return "", err
 		}
 		return p.ID, checkRepositoryProvider(p)
+	}},
+	// deployment_verifiers: a read-only verifier that checks whether a target environment is running a commit
+	// for repositories on the declared hosts or exact repositories (deploy.check; deployment.schema.json).
+	"deployment_verifiers": {Name: "deployment_verifiers", Namespace: "deploy", Version: 1, NeedsRPC: true, Item: func(raw json.RawMessage) (string, error) {
+		var p DeploymentVerifierItem
+		if err := strict(raw, &p); err != nil {
+			return "", err
+		}
+		return string(p.ID), checkDeploymentVerifier(p)
 	}},
 	// text_lookup: a dictionary the apps ask for the meaning of a word the user taps (text_lookup.state / lookup / save /
 	// remove, docs/extensions/extensions.md "Looking up a word"). Only English for now.
@@ -1092,6 +1198,51 @@ var Points = map[string]Point{
 		}
 		return c.ID, nil
 	}},
+	// terminal_sessions: interactive PTY terminal sessions hosted by an extension (terminal.schema.json, #16741).
+	"terminal_sessions": {Name: "terminal_sessions", Namespace: "terminal", Version: 1, NeedsRPC: true, Item: func(raw json.RawMessage) (string, error) {
+		var item wire.TerminalSessionItem
+		if err := strict(raw, &item); err != nil {
+			return "", err
+		}
+		id := string(item.ID)
+		if !idPattern.MatchString(id) {
+			return id, fmt.Errorf("terminal_sessions id %q: a-z0-9_-", id)
+		}
+		if item.Title != "" && utf8.RuneCountInString(strings.TrimSpace(item.Title)) > 80 {
+			return id, fmt.Errorf("terminal_sessions %s: title longer than 80 characters", id)
+		}
+		if item.Description != "" && utf8.RuneCountInString(item.Description) > 200 {
+			return id, fmt.Errorf("terminal_sessions %s: description longer than 200 characters", id)
+		}
+		if item.MaxSessions < 0 || item.MaxSessions > 4 {
+			return id, fmt.Errorf("terminal_sessions %s: max_sessions must be between 1 and 4", id)
+		}
+		return id, nil
+	}},
+	"outbound": {Name: "outbound", Namespace: "outbound", Version: 1, NeedsRPC: true, Item: func(raw json.RawMessage) (string, error) {
+		var item wire.OutboundItem
+		if err := strict(raw, &item); err != nil {
+			return "", err
+		}
+		id := item.ID
+		if !idPattern.MatchString(id) {
+			return id, fmt.Errorf("outbound id %q: 1-32 chars of a-z0-9_- starting with a letter or digit", id)
+		}
+		if len(item.Surfaces) == 0 {
+			return id, fmt.Errorf("outbound %s: surfaces is required", id)
+		}
+		seen := make(map[string]bool, len(item.Surfaces))
+		for _, surface := range item.Surfaces {
+			if surface != wire.OutboundSurfaceMessage && surface != wire.OutboundSurfaceDocument {
+				return id, fmt.Errorf("outbound %s: surface %q must be %q or %q", id, surface, wire.OutboundSurfaceMessage, wire.OutboundSurfaceDocument)
+			}
+			if seen[surface] {
+				return id, fmt.Errorf("outbound %s: duplicate surface %q", id, surface)
+			}
+			seen[surface] = true
+		}
+		return id, nil
+	}},
 }
 
 // PointVersions are Points' versions, as initialize tells a program.
@@ -1101,4 +1252,35 @@ func PointVersions() map[string]int {
 		out[name] = p.Version
 	}
 	return out
+}
+
+// uploadAccept is one file name extension a page takes: lowercase, with its dot.
+var uploadAccept = lazyre.New(`^\.[a-z0-9]{1,15}$`)
+
+// checkUpload holds a ui contribution's upload to what the hub takes (docs/extensions/extensions.md "Files from the
+// user"): on a full page or a side panel, 1 to 16 distinct extensions, a size limit up to UploadMost and at most
+// UploadFilesMost files at once.
+func checkUpload(u UIItem) error {
+	up := u.Upload
+	if up == nil {
+		return nil
+	}
+	if !StackPage(u.Placement) {
+		return fmt.Errorf("ui %s: only a full page or a side panel takes files (upload)", u.ID)
+	}
+	if len(up.Accept) == 0 || len(up.Accept) > 16 {
+		return fmt.Errorf("ui %s: upload.accept lists 1 to 16 file name extensions", u.ID)
+	}
+	for i, a := range up.Accept {
+		if !uploadAccept.MatchString(a) || slices.Contains(up.Accept[:i], a) {
+			return fmt.Errorf("ui %s: upload.accept %q: a lowercase file name extension with its dot (\".epub\"), each once", u.ID, a)
+		}
+	}
+	if up.MaxBytes < 1 || up.MaxBytes > UploadMost {
+		return fmt.Errorf("ui %s: upload.max_bytes is 1 to %d", u.ID, UploadMost)
+	}
+	if up.MaxFiles < 0 || up.MaxFiles > UploadFilesMost {
+		return fmt.Errorf("ui %s: upload.max_files is 1 to %d", u.ID, UploadFilesMost)
+	}
+	return nil
 }

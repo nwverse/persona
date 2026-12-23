@@ -2,7 +2,10 @@
   "width": 900,
   "height": 640,
   "libraries": {
+    "app.savedPromptDraft": "Review the plan.",
+    "app.selectPromptConversation": null,
     "hub.clientID": "c-1",
+    "hub.followUpSteer": null,
     "hub.get": {
       "sequence": [
         {
@@ -81,6 +84,28 @@
           "value": {
             "items": [],
             "has_more": false
+          },
+          "delayMs": 5
+        },
+        {
+          "value": {
+            "items": [],
+            "has_more": false
+          },
+          "delayMs": 5
+        },
+        {
+          "value": {
+            "collaboration_roles": false,
+            "main": "main-1",
+            "background_supervisor": "bg",
+            "leaders": ["lead-x"]
+          },
+          "delayMs": 5
+        },
+        {
+          "value": {
+            "tasks": []
           },
           "delayMs": 5
         }

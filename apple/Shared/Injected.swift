@@ -6,19 +6,16 @@ import PersonaWire
 nonisolated enum Supervision {
     /// Only these bare tools or tools in Persona's exact MCP namespaces count, never unrelated servers with the same
     /// suffix. Plugin namespaces and the compatibility server id follow the web's `supervisionTool` contract.
-    static func tool(_ raw: String?) -> String? {
-        guard let raw else { return nil }
-        var name = HubNaming.canonicalMCPTool(raw)
-        if name.hasPrefix("mcp__") {
-            let rest = String(name.dropFirst(5))
-            guard let separator = rest.range(of: "__", options: .backwards) else { return nil }
-            var server = String(rest[..<separator.lowerBound])
-            if server.hasPrefix("plugin_") { server = String(server.dropFirst(7)) }
-            guard server == "persona" || server == LegacyNames.product else { return nil }
-            name = String(rest[separator.upperBound...])
-        }
+    static func tool(_ raw: String?, input: JSONValue? = nil) -> String? {
+        call(raw, input: input)?.name
+    }
+
+    static func call(_ raw: String?, input: JSONValue?) -> (name: String, input: JSONValue?)? {
+        let folded = HubNaming.foldedPersonaTool(raw, input: input)
+        guard let name = HubNaming.barePersonaTool(folded?.name ?? raw) else { return nil }
         switch name {
-        case "notify_user", "ask_user", "supervision_finish", "task_review": return name
+        case "notify_user", "ask_user", "supervision_finish", "task_review", "ask_escalate":
+            return (name, folded?.input ?? input)
         default: return nil
         }
     }
@@ -28,9 +25,11 @@ nonisolated enum Supervision {
     /// keeps its existing record line, while a failed or malformed receipt never removes history from the main chat.
     static func completedSilent(_ items: [Item], results: [String: Item], live: Bool,
                                 showReply: (Item) -> Bool = { _ in true },
-                                needsAttention: (Item) -> Bool = { _ in false }) -> Bool {
-        guard !live, !visible(items, results: results, live: live, showReply: showReply, needsAttention: needsAttention) else { return false }
-        for use in items where use.kind == .toolUse && tool(use.toolName) == "supervision_finish" {
+                                needsAttention: (Item) -> Bool = { _ in false },
+                                keepsFormalReply: Bool = true) -> Bool {
+        guard !live, !visible(items, results: results, live: live, showReply: showReply, needsAttention: needsAttention,
+                              keepsFormalReply: keepsFormalReply) else { return false }
+        for use in items where use.kind == .toolUse && tool(use.toolName, input: use.toolInput) == "supervision_finish" {
             guard let result = use.toolUseID.flatMap({ results[$0] }), result.isError != true,
                   finishVisibility(result) == "silent" else { continue }
             return true
@@ -38,47 +37,114 @@ nonisolated enum Supervision {
         return false
     }
 
-    /// `replyFallback`: a finished round's final reply makes it visible when nothing else decided (#10440). Off for an
-    /// unpromoted supervision round of the main conversation, which only an explicit promotion shows, missing or
-    /// rejected receipt included, as on the web (#22931, #24154).
+    /// `keepsFormalReply`: a finished round with a formal reply stays visible, whoever started it (#38608); off only
+    /// where background activity is moved to Notifications. `replyFallback`: a finished round's last words make it
+    /// visible when nothing else decided (#10440); off for an unpromoted supervision round of the main conversation.
     static func visible(_ items: [Item], results: [String: Item], live: Bool,
                         showReply: (Item) -> Bool = { _ in true },
                         needsAttention: (Item) -> Bool = { _ in false },
-                        replyFallback: Bool = true) -> Bool {
+                        replyFallback: Bool = true,
+                        keepsFormalReply: Bool = true) -> Bool {
         if items.contains(where: { it in
-            it.supervisionUser == true || it.fold?.supervisionUser == true ||
+            it.supervisionUser == true || it.fold?.supervisionUser == true || MessageSource.of(it)?.ownerVisible == true ||
                 (Injected.of(it).map { $0.isSupervision && $0.level == "user" } ?? false)
         }) { return true }
         var silent = false
         for use in items where use.kind == .toolUse {
-            guard let name = tool(use.toolName) else { continue }
-            guard let result = use.toolUseID.flatMap({ results[$0] }) else {
-                // ask_user needs the person before it can return; only a live pending question is visible.
-                if name == "ask_user", live { return true }
+            guard let call = Self.call(use.toolName, input: use.toolInput) else { continue }
+            let result = use.toolUseID.flatMap { results[$0] }
+            guard result?.isError != true else { continue }
+            if call.name == "ask_escalate" {
+                // An escalation to another supervisor leaves the card with that supervisor.
+                if receipt(result)?["background"]?.bool != true { return true }
                 continue
             }
-            guard result.isError != true else { continue }
-            if name == "task_review" {
-                if case .string(let verdict)? = use.toolInput?["verdict"], verdict == "accepted" || verdict == "needs_user" { return true }
-            } else if name != "supervision_finish" {
+            guard let result else {
+                // ask_user needs the person before it can return; only a live pending question is visible.
+                if call.name == "ask_user", live { return true }
+                continue
+            }
+            if call.name == "task_review" {
+                if case .string(let verdict)? = call.input?["verdict"], verdict == "accepted" || verdict == "needs_user" { return true }
+            } else if call.name != "supervision_finish" {
                 return true
             } else if let disposition = finishVisibility(result) {
                 if disposition == "user" { return true }
                 if disposition == "silent" { silent = true }
             }
         }
+        guard !live else { return false }
+        if keepsFormalReply, hasVisibleFormalReply(items, results: results) { return true }
         guard replyFallback else { return false }
         let reply = backgroundReply(items)
         let attention = reply.map(needsAttention) ?? false
-        return !live && (!silent || attention) && reply.map(showReply) == true
+        return (!silent || attention) && reply.map(showReply) == true
+    }
+
+    /// Finished assistant words for the owner, as the hub's formal reply (#38608): no progress narration, heartbeat,
+    /// runtime placeholder or retrying error.
+    static func isFormalReply(_ item: Item) -> Bool {
+        guard isAnswerText(item), item.narration != true, item.codexHeartbeatQuiet != true, item.isError != true,
+              item.modelRefusal == nil else { return false }
+        let text = (item.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if text.hasSuffix("（正在重试）") { return false } // i18n-ignore: transcript marker
+        let bare = text.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".。!！ ")) // i18n-ignore: punctuation
+        return item.fullSize != nil || !["no response requested", "(no content)", "no content", "[no content]"].contains(bare)
+    }
+
+    /// The round's closing formal reply. Later work displaces words written before it; the calls that only close a
+    /// round do not. Goes by transcript position: display lines can list a tool before words written ahead of it.
+    static func lastFormalReply(_ items: [Item]) -> Item? {
+        let last = items.lazy.filter { isFormalReply($0) || displacesReply($0) }
+            .max { ($0.seq, $0.part) < ($1.seq, $1.part) }
+        return last.flatMap { isFormalReply($0) ? $0 : nil }
+    }
+
+    /// The last call that closed the round quietly: a `supervision_finish` recorded silent (not a no-op or downgraded
+    /// one), or a scheduled run's `schedule_run_quiet` when every such call was confirmed.
+    static func quietClose(_ items: [Item], results: [String: Item]) -> Item? {
+        var finish: Item?, quietRun: Item?, unconfirmedRun = false
+        for use in items where use.kind == .toolUse {
+            let name = bareTool(use)
+            guard name == "supervision_finish" || name == "schedule_run_quiet" else { continue }
+            let said = receipt(use.toolUseID.flatMap { results[$0] })
+            if name == "supervision_finish" {
+                if said?["visibility"]?.string == "silent", said?["noop"]?.bool != true,
+                   said?["downgraded"]?.bool != true { finish = use }
+            } else if said?["quiet"]?.bool == true, said?["ok"]?.bool != false, (said?["error"]?.string ?? "").isEmpty {
+                quietRun = use
+            } else {
+                unconfirmedRun = true
+            }
+        }
+        return [finish, unconfirmedRun ? nil : quietRun].compactMap { $0 }.max { ($0.seq, $0.part) < ($1.seq, $1.part) }
+    }
+
+    /// Such a round stays on the main timeline (#38608).
+    static func hasVisibleFormalReply(_ items: [Item], results: [String: Item]) -> Bool {
+        lastFormalReply(items) != nil && quietClose(items, results: results) == nil
+    }
+
+    /// Work that makes words written before it progress narration.
+    static func displacesReply(_ item: Item) -> Bool {
+        if item.kind == .fold { return item.fold?.isBackground != true }
+        guard item.kind == .toolUse else { return false }
+        let name = bareTool(item)
+        return name != "supervision_finish" && name != "schedule_run_quiet"
+    }
+
+    private static func bareTool(_ use: Item) -> String? {
+        let folded = HubNaming.foldedPersonaTool(use.toolName, input: use.toolInput)
+        return HubNaming.barePersonaTool(folded?.name ?? use.toolName)
+    }
+
+    static func receipt(_ result: Item?) -> JSONValue? {
+        guard let result, result.isError != true, let text = result.text else { return nil }
+        return try? JSONDecoder().decode(JSONValue.self, from: Data(HubNaming.stripToolResultTimestampHeaders(text).utf8))
     }
 
     private static func finishVisibility(_ result: Item) -> String? {
-        guard let text = result.text else { return nil }
-        let cleaned = HubNaming.stripToolResultTimestampHeaders(text)
-        guard let receipt = try? JSONDecoder().decode(JSONValue.self, from: Data(cleaned.utf8)),
-              case .string(let disposition)? = receipt["visibility"] else { return nil }
-        return disposition
+        receipt(result)?["visibility"]?.string
     }
 
     /// A pending card in the main conversation's own attention list, not an Agent's general Needs-you state.
@@ -90,7 +156,7 @@ nonisolated enum Supervision {
         return interaction.kind == .permission && interaction.ownerProposal == true
     }
 
-    private static func backgroundReply(_ items: [Item]) -> Item? {
+    static func backgroundReply(_ items: [Item]) -> Item? {
         // Display lines can put a tool before the latest text even when the tool came after that text.
         let last = items.lazy.filter { item in
             item.wake == true || item.modelRefusal != nil || isTurnInterrupt(item) ||
@@ -230,7 +296,9 @@ nonisolated struct Injected: Codable, Hashable, Sendable {
         }
         if head.hasPrefix(lostTasksHead) {
             let n = rest.split(separator: "\n", omittingEmptySubsequences: false).filter { $0.hasPrefix("- ") }.count
-            return Injected(kind: "system", state: "lost_tasks", line: n > 0 ? String(localized: "The node restarted; \(n) background tasks stopped") : String(localized: "The node restarted; background tasks stopped"))
+            return Injected(kind: "system", state: "lost_tasks",
+                            line: n > 0 ? String(localized: "Persona restarted on the assistant's computer; \(n) background tasks stopped")
+                                : String(localized: "Persona restarted on the assistant's computer; background tasks stopped"))
         }
         return nil
     }

@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/channelroute"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -159,7 +160,7 @@ func TestBackgroundReviewFromThePreviousRound(t *testing.T) {
 	bg := withBackgroundBG1(t, s, f)
 	wakeRound(s, superviseSignal{Todo: todo.ID, Kind: sigReview, Key: "legacy-review"})
 	waitFor(t, "round 1", func() bool { return len(f.noticesTo(bg)) == 1 })
-	wakeRound(s, superviseSignal{Todo: todo.ID, Kind: sigStalled, Key: "k2", Minutes: 40})
+	wakeRound(s, superviseSignal{Todo: todo.ID, Kind: sigInterrupted, Key: "k2"})
 	waitFor(t, "round 2", func() bool { return len(f.noticesTo(bg)) == 2 })
 	for i, a := range assistantSendsTo(f, bg) {
 		if a[superviseRoundParam] != true {
@@ -192,6 +193,7 @@ func TestBackgroundSwitchFlippedWithAQueuedWake(t *testing.T) {
 	setSettings(t, s, func(v *Settings) { v.BackgroundSupervisorKeepsContext = &on })
 	s.drainRelays("server", listRound(f, bg, proto.StatusIdle, false))
 	waitFor(t, "the first message", func() bool { return len(assistantSendsTo(f, bg)) == 1 })
+	waitFor(t, "its relay to finish (#28031)", func() bool { s.relays.mu.Lock(); defer s.relays.mu.Unlock(); return !s.relays.draining[bg] })
 	if a := assistantSendsTo(f, bg)[0]; a[superviseRoundParam] != nil || !prompts.IsSuperviseRound(a["text"].(string)) {
 		t.Fatalf("rendered as a round, switched on: %v", a[superviseRoundParam])
 	}
@@ -201,6 +203,7 @@ func TestBackgroundSwitchFlippedWithAQueuedWake(t *testing.T) {
 	setSettings(t, s, func(v *Settings) { v.BackgroundSupervisorKeepsContext = &off })
 	s.drainRelays("server", listRound(f, bg, proto.StatusIdle, false))
 	waitFor(t, "the second message", func() bool { return len(assistantSendsTo(f, bg)) == 2 })
+	waitFor(t, "its relay to finish (#28031)", func() bool { s.relays.mu.Lock(); defer s.relays.mu.Unlock(); return !s.relays.draining[bg] })
 	if a := assistantSendsTo(f, bg)[1]; a[superviseRoundParam] != nil || prompts.IsSuperviseRound(a["text"].(string)) {
 		t.Fatalf("rendered whole, switched off: %v", a[superviseRoundParam])
 	}
@@ -304,6 +307,9 @@ func TestBackgroundWithoutAnchorMovesLegacyWorkToMain(t *testing.T) {
 
 	// Working: it stays, and the explicitly legacy wake queues for it.
 	listRound(f, old, proto.StatusWorking, false)
+	if _, _, err := s.updateSupervision(ctx, todo.ID, func(v *Supervision) bool { v.State = ""; return true }); err != nil {
+		t.Fatal(err)
+	}
 	wakeRound(s, superviseSignal{Todo: todo.ID, Kind: sigStalled, Key: "k1", Minutes: 50})
 	if got := s.settings(ctx).BackgroundSupervisor; got != old || len(conversationStarts(f)) != 0 || s.queuedFor(old) != 1 {
 		t.Fatalf("retired while it works: %q, %d starts, %d queued", got, len(conversationStarts(f)), s.queuedFor(old))
@@ -317,9 +323,7 @@ func TestBackgroundWithoutAnchorMovesLegacyWorkToMain(t *testing.T) {
 	wakeRound(s, superviseSignal{Todo: todo.ID, Kind: sigInterrupted, Key: "k2"})
 	// The moved conversation message may go in first, leaving this digest queued behind its turn. Let that turn finish,
 	// as the node's next idle session list does on a hub, before requiring both parts of the moved work.
-	waitFor(t, "the moved conversation message in main", func() bool {
-		return strings.Contains(strings.Join(f.noticesTo("conv1"), "\n"), "顺便看看")
-	})
+	waitFor(t, "the moved conversation message in main", func() bool { return strings.Contains(strings.Join(f.noticesTo("conv1"), "\n"), "顺便看看") })
 	s.drainRelays("server", listRound(f, old, proto.StatusIdle, false))
 	waitFor(t, "the moved legacy work in main", func() bool {
 		got := strings.Join(f.noticesTo("conv1"), "\n")
@@ -383,17 +387,20 @@ func TestRoundToolSet(t *testing.T) {
 		if set != "" {
 			params["tool_set"] = set
 		}
-		raw, _ := json.Marshal(params)
-		out, handled, err := s.NodeRequest(context.Background(), "server", "mcp.tools", raw)
-		if err != nil || !handled {
-			t.Fatalf("mcp.tools: %v %v", handled, err)
-		}
 		var got []string
-		for _, tool := range out.(map[string]any)["tools"].([]proto.Tool) {
+		for _, tool := range privacyRequest(t, s, "server", "mcp.tools", params).(map[string]any)["tools"].([]proto.Tool) {
 			got = append(got, tool.Name)
 		}
 		return got
 	}
+	if slices.Contains(names(toolSetSupervise), channelroute.ReplyTool) {
+		t.Fatal("a supervision round without a channel request lists channel_reply")
+	}
+	s.chans.mu.Lock()
+	s.chans.st.ChannelAnchor = s.chans.st.ChannelAnchor.With("server", "conv1", assistantwire.ChannelAnchor{
+		Contribution: "examplechat", ChatID: "chat", ReplyTo: "request", Sequence: 1,
+	})
+	s.chans.mu.Unlock()
 	all := names("")
 	var want []string
 	for _, n := range all {
@@ -413,9 +420,9 @@ func TestRoundToolSet(t *testing.T) {
 			t.Errorf("the round lacks %s", n)
 		}
 	}
-	// task_decided confirms the owner's answer a decision_reply entry brings; todo_list is where the snapshot sends it for
-	// the tasks it leaves out.
-	for _, n := range []string{"task_decided", "todo_list", "todo_get", "task_review", "notify_user"} {
+	// task_decided confirms the owner's answer a decision_reply entry brings; task_list (and its legacy alias todo_list)
+	// is where the snapshot sends it for the tasks it leaves out.
+	for _, n := range []string{"task_decided", "task_list", "task_get", "todo_list", "todo_get", "task_review", "notify_user"} {
 		if !slices.Contains(round, n) {
 			t.Errorf("the round lacks %s", n)
 		}
@@ -438,10 +445,7 @@ func TestBackgroundKeepsContextSetting(t *testing.T) {
 	t.Run("persona_settings", func(t *testing.T) {
 		s := newTestService(t, newFakeHub().withMachine())
 		const key = "assistant.background_supervisor_keeps_context"
-		tool := func(args string) (string, bool) {
-			r := s.Tool(ctx, ToolCall{Name: "persona_settings", Arguments: json.RawMessage(args), MachineID: "server", SessionID: "c1"})
-			return r.Content[0].Text, r.IsError
-		}
+		tool := settingsToolAs(ctx, s, "c1")
 		get := func() string { out, _ := tool(`{"action":"get","key":"` + key + `"}`); return out }
 		if got := get(); got != "false" {
 			t.Fatalf("default: %s", got)
@@ -451,7 +455,7 @@ func TestBackgroundKeepsContextSetting(t *testing.T) {
 		}
 		card := i18n.T(i18n.Default, "assistant-settings_tool.change_background_supervisor_keeps_context",
 			i18n.Args{"before": i18n.T(i18n.Default, "assistant-settings_tool.off"), "after": i18n.T(i18n.Default, "assistant-settings_tool.on")})
-		go func() {
+		testGo(t, func() {
 			q, ok := awaitCard(s)
 			if !ok || cardChange(q.Summary) != card {
 				t.Errorf("card %q (%v), want %q", q.Summary, ok, card)
@@ -462,7 +466,7 @@ func TestBackgroundKeepsContextSetting(t *testing.T) {
 			if _, err := s.Action(ctx, Action{Op: "answer", InteractionID: q.ID, Answer: raw}); err != nil {
 				t.Error(err)
 			}
-		}()
+		})
 		if out, _ := tool(`{"action":"set","key":"` + key + `","value":true}`); !strings.HasPrefix(out, key+" is true") || get() != "true" {
 			t.Fatalf("approved: %s", out)
 		}

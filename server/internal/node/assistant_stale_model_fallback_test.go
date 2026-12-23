@@ -1,3 +1,5 @@
+//go:build !node_shard || node_assistant
+
 package node
 
 import (
@@ -12,17 +14,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/testkit"
 )
-
-func writeFakeClaudeTranscript(t *testing.T, n *Node, id string) {
-	t.Helper()
-	dir := filepath.Join(n.home, ".claude", "projects", "-assistant")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(dir, id+".jsonl"), []byte(`{"type":"user"}`+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-}
 
 func TestAssistantCrossEngineResumeKeepsCompatibleSettingFollowingModel(t *testing.T) {
 	t.Setenv("CLAUDE_CONFIG_DIR", "")
@@ -231,8 +222,7 @@ func assertCachedCatalogCrossEngineResumeUsesDefault(t *testing.T) {
 	t.Setenv("CLAUDE_CONFIG_DIR", "")
 	f := cliTest(t)
 	probedLaunchers(t, map[string]string{codexKindLauncher: "codex"})
-	fp := f.n.executionFingerprint("claude", modelExecution{})
-	cacheKey := f.n.home + "\x00claude\x00claude\x00" + fp
+	cacheKey := f.n.home + "\x00claude\x00claude\x00" + f.n.catalogFingerprint("claude")
 	launcherModelsCache.Lock()
 	launcherModelsCache.at[cacheKey] = time.Now()
 	launcherModelsCache.got[cacheKey] = proto.LauncherModels{
@@ -451,9 +441,9 @@ while IFS= read -r line; do
         count=$(cat "$CLI_FAKE_DIR/primary-calls" 2>/dev/null || echo 0)
         count=$((count+1))
         echo "$count" > "$CLI_FAKE_DIR/primary-calls"
-        if [ "$count" -eq 1 ]; then
+        if [ "$count" -le 2 ]; then
           echo '{"type":"stream_event","event":{"type":"message_start","message":{"model":"primary-model","usage":{"input_tokens":5}}},"parent_tool_use_id":null}'
-          echo '{"type":"result","subtype":"error_during_execution","is_error":true,"result":"API Error: safeguards flagged this message"}'
+          echo '{"type":"result","subtype":"error_during_execution","is_error":true,"result":"There is an issue with the selected model (primary-model). It may not exist or you may not have access to it."}'
         else
           echo '{"type":"stream_event","event":{"type":"message_start","message":{"model":"primary-model","usage":{"input_tokens":5}}},"parent_tool_use_id":null}'
           echo '{"type":"stream_event","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"recovered ok"}},"parent_tool_use_id":null}'
@@ -619,7 +609,7 @@ func TestAssistantCodexPersistedModelNotFoundClearsSessionState(t *testing.T) {
 		p.launcher = "codex"
 		p.model = modelExecution{Model: "stale-codex", PersistedModel: true}
 		p.busy = true
-		n.procs[testThread] = p
+		n.processes.Register(testThread, "", p)
 		n.state.put(testThread, sessionState{
 			Launcher:         "codex",
 			Cwd:              p.cwd,
@@ -656,7 +646,7 @@ func TestAssistantCodexPersistedModelNotFoundClearsSessionState(t *testing.T) {
 		p.launcher = "codex"
 		p.model = modelExecution{Model: "explicit-codex", Fingerprint: "fp-pick", PersistedModel: false, FromRecovery: false}
 		p.busy = true
-		n.procs[testThread] = p
+		n.processes.Register(testThread, "", p)
 		n.state.put(testThread, sessionState{
 			Launcher:         "codex",
 			Cwd:              p.cwd,

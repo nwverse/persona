@@ -11,6 +11,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modelretry"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -128,20 +129,21 @@ func outageCausedText(text string) bool {
 	if userTurnError(code) || code == proto.TurnErrorToolSearchUnsupported {
 		return false
 	}
-	if code == proto.TurnErrorUpstreamUnavailable {
+	if code == proto.TurnErrorUpstreamUnavailable || code == proto.TurnErrorCapacityUnavailable {
 		return true
 	}
 	if modelretry.AccountExhausted(text) || modelretry.UpstreamServerError(text) {
 		return true
 	}
-	return rateLimited.MatchString(text)
+	return models.RateLimitTurnText(text)
 }
 
 func sessionOutageCaused(c proto.Session) bool {
 	if proto.SilentTurnKind(c.TurnErrorKind) || c.TurnErrorKind == proto.TurnErrorUnrecoverable {
 		return false
 	}
-	if sessionTurnErrorCode(c) == proto.TurnErrorUpstreamUnavailable || c.TurnErrorCode == proto.TurnErrorUpstreamUnavailable {
+	if sessionTurnErrorCode(c) == proto.TurnErrorUpstreamUnavailable || c.TurnErrorCode == proto.TurnErrorUpstreamUnavailable ||
+		sessionTurnErrorCode(c) == proto.TurnErrorCapacityUnavailable || c.TurnErrorCode == proto.TurnErrorCapacityUnavailable {
 		return true
 	}
 	if c.TurnErrorKind == proto.TurnErrorUsageLimit {
@@ -533,10 +535,7 @@ func absorbPendingOutageSiblingLocked(b *superviseBook, held superviseSignal) (s
 }
 
 func signalNotBeforePending(g superviseSignal, now time.Time) bool {
-	if g.Kind == sigOutageRecovery {
-		return g.NotBefore.After(now)
-	}
-	return g.NotBefore.After(now.Add(time.Second))
+	return g.hold.Pending(now) || supervisequeue.Holds(g.NotBefore, now, g.Kind == sigOutageRecovery)
 }
 
 // outageHoldStillValid verifies that a held sigOutageRecovery signal still describes an open,

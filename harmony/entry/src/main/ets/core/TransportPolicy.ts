@@ -6,6 +6,13 @@ export function isAgentMessagePost(method: string, path: string): boolean {
   return method === "POST" && /^\/api\/v1\/sessions\/[^/]+\/[^/]+\/messages$/.test(path);
 }
 
+/** `POST /api/v1/assistant/outbound-messages` returns HTTP 202 with `{approval_id, status: "pending"}` JSON. */
+export function isOutboundMessagesApprovalPost(method: string, path: string): boolean {
+  const verb = method.toUpperCase();
+  const pathOnly = path.split("?")[0];
+  return verb === "POST" && pathOnly === "/api/v1/assistant/outbound-messages";
+}
+
 export function isAssistantFeedGet(method: string, path: string): boolean {
   return method.toUpperCase() === "GET" && /^\/api\/v1\/assistant\/conversations\/[^/?]+\/feed(?:\?|$)/.test(path);
 }
@@ -52,6 +59,18 @@ export function heldReceipt202(body: string, operation: string): string {
   return "pending";
 }
 
+const decisionAcceptPath = /^\/api\/v1\/(?:todos|tasks)\/[^/?#]+\/accept(?:\?manager=[^&#]+)?$/;
+
+/** The manager has recorded the answer, not confirmed that the Agent received it. A pending Hub operation is not that receipt. */
+export function recordedDecision202(method: string, path: string, body: string): boolean {
+  if (method !== 'POST' || !decisionAcceptPath.test(path)) return false;
+  try {
+    const reply = JSON.parse(body) as Record<string, Object>;
+    return reply.ok === true && reply.delivered === 'pending' && reply.state === undefined &&
+      reply.error === undefined && reply.code === undefined && reply.recorded !== false;
+  } catch { return false; }
+}
+
 export interface PlanOverlapRef {
   readonly todoId: string;
   readonly todoTitle: string;
@@ -81,10 +100,12 @@ export function publicMutationError(method: string, path: string, status: number
   const direction = method === "PUT" && status >= 400 && status < 500 &&
     /^\/api\/v1\/assistant\/sessions\/[^/]+\/[^/]+\/direction$/.test(path);
   const brief = method === "POST" && [400, 403, 409, 423, 502, 503].includes(status) &&
-    /^\/api\/v1\/(?:todos\/[^/?]+\/accept|later\/[^/?]+\/handled)(?:\?manager=[^&#]+)?$/.test(path);
+    (decisionAcceptPath.test(path) || /^\/api\/v1\/later\/[^/?]+\/handled(?:\?manager=[^&#]+)?$/.test(path));
   const planOverlap = method === "POST" && status === 409 &&
     /^\/api\/v1\/task-plans\/[^/?]+\/start(?:\?manager=[^&#]+)?$/.test(path);
-  if (!direction && !brief && !planOverlap) return "";
+  const attendance = method === "PUT" && status >= 400 && status < 500 &&
+    /^\/api\/v1\/recordings\/[^/?]+\/attendance$/.test(path);
+  if (!direction && !brief && !planOverlap && !attendance) return "";
   try {
     const response = JSON.parse(body) as Record<string, Object>;
     if (planOverlap && response["code"] !== "plan_overlap") return "";
@@ -217,6 +238,13 @@ export function assistantProfileCacheKey(
 /** Bounded in-memory weak-ETag cache for plain `GET /api/v1/assistant` responses. */
 export class AssistantProfileEtagCache {
   private readonly entries: Map<string, AssistantProfileEtagEntry> = new Map();
+  private epoch: number = 0;
+
+  generation(): number { return this.epoch; }
+
+  matches(key: string, expected: AssistantProfileEtagEntry | undefined, generation: number): boolean {
+    return this.epoch === generation && this.entries.get(key) === expected;
+  }
 
   get(key: string): AssistantProfileEtagEntry | undefined {
     const entry = this.entries.get(key);
@@ -258,17 +286,21 @@ export class AssistantProfileEtagCache {
   touchEtag(key: string, rawEtag: string): void {
     const existing = this.entries.get(key);
     const validTag = normalizeHttpEtag(rawEtag);
-    if (!existing || !validTag) return;
+    if (!existing || !validTag || validTag === existing.etag) return;
+    const headers: Record<string, string> = {};
+    for (const name of Object.keys(existing.headers)) headers[name] = existing.headers[name];
+    headers['etag'] = validTag;
     this.entries.delete(key);
     this.entries.set(key, {
       etag: validTag,
       bytes: existing.bytes,
       contentType: existing.contentType,
-      headers: existing.headers
+      headers
     });
   }
 
   clear(): void {
+    this.epoch++;
     this.entries.clear();
   }
 

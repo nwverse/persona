@@ -2,10 +2,11 @@
 // Strictly used inside `todos_v2 === true` branches; legacy mode never calls these.
 
 import { t } from "../i18n";
-import { primaryWaitMatchesPR } from "../features/todos/primary-wait";
-import { shouldShowRowRepoGate } from "../features/todos/repo-gate";
-import { serverWaitReason, waitName, waitSummary } from "./state-labels";
-import { parkedLine } from "./supervision";
+import { primaryWaitMatchesPR } from "../features/tasks/primary-wait";
+import { shouldShowRowRepoGate } from "../features/tasks/repo-gate";
+import { serverWaitReason, waitName } from "./state-labels";
+import { waitSummary } from "./state-label-more";
+import { parkedLine } from "./supervision-more";
 import { cancellationReason, supersededSummary } from "./todo-details";
 import { isAgentTask } from "./todo-list-filter";
 import { isRawTodoId } from "./todo-shared-blockers";
@@ -167,7 +168,7 @@ function isPrerequisiteWait(todo: Todo, wait: TodoWait, resolvedFromTodo: boolea
 function prBlockerCue(wait: TodoWait): { tone: SlimCueTone; label: string } | undefined {
   const blockers = wait.pr_blockers;
   if (!blockers?.length) return undefined;
-  // Severity aligned with server/internal/assistant/todo_repo_gate.go: ci > conflict > changes.
+  // Severity aligned with server/internal/assistant/task/gates/repo_gate.go: ci > conflict > changes.
   if (blockers.includes("checks_failing") || (blockers as readonly string[]).includes("checks_failed")) {
     return { tone: "red", label: t("todos.slim_pr_ci_failed") };
   }

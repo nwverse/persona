@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -106,7 +107,8 @@ func TestAgentSkillsApply(t *testing.T) {
 			t.Fatalf("%s in the plugin: %q, %v", rel, got, err)
 		}
 	}
-	if st, err := os.Stat(filepath.Join(plugin, "skills", "trip-notes", "scripts", "run.sh")); err != nil || st.Mode()&0o111 == 0 {
+	// Windows has no executable bit: Claude Code runs a skill's script with bash there.
+	if st, err := os.Stat(filepath.Join(plugin, "skills", "trip-notes", "scripts", "run.sh")); err != nil || runtime.GOOS != "windows" && st.Mode()&0o111 == 0 {
 		t.Fatalf("the skill's script is not executable: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(plugin, "skills", "persona-office", "scripts", "office.sh")); err != nil {
@@ -259,7 +261,7 @@ func TestAgentStartLoadsTheAppliedSkills(t *testing.T) {
 		" --allowedTools "+shellQuote(pluginToolsRule(personaDir(home)))+
 		" --plugin-dir "+shellQuote(plugin)+
 		" --plugin-dir "+shellQuote(filepath.Join(personaDir(home), "claude-hooks"))+
-		" --plugin-dir "+shellQuote(filepath.Join(personaDir(home), liveRepliesDir)), shellQuote)
+		" --plugin-dir "+shellQuote(filepath.Join(personaDir(home), liveRepliesDir)), shellQuote) + " --strict-mcp-config"
 	if typed := f.trace("pane.send_input"); !slices.Contains(typed, call("pane.send_input", map[string]any{"pane_id": "w1:p2", "keys": []string{"Enter"}, "text": want})) {
 		t.Errorf("typed %v, want %s", typed, want)
 	}

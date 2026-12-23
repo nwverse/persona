@@ -3,7 +3,8 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { initI18n } from "../../i18n";
-import { loadRoutedItem, resetInboxForTests, useInbox, type InboxItem } from "../../lib/inbox";
+import { resetInboxForTests, useInbox, type InboxItem } from "../../lib/inbox";
+import { loadRoutedItem } from "../../lib/inbox-more";
 import { inboxReturnTo } from "../../lib/inbox-nav";
 import type { Todo } from "../../lib/todos";
 import { settleRosterDefault } from "../../lib/manager-choice";
@@ -58,6 +59,21 @@ it("shows the linked task and current business Agent, and both links actually na
   expect(host.querySelector("[data-inbox-task-links]")?.textContent).not.toContain("draft-processing");
   act(() => links[0].click()); expect(location.pathname + location.search).toBe("/todos?id=todo_linked");
   act(() => links[1].click()); expect(location.pathname).toBe("/s/worker/current");
+});
+
+it("reads a missing legacy task title by ID from the item's assistant", async () => {
+  const older = { ...todo, id: "closed-21", title: "Older completed task", agents: [], lineage: [], done_at: "2026-01-01T00:00:00Z" };
+  todos = [];
+  const fetcher = vi.fn(async (url: string, _init?: RequestInit) =>
+    Response.json(url === "/api/v1/todos/closed-21" ? { todo: older } : {}));
+  vi.stubGlobal("fetch", fetcher);
+  const linkedItem = { ...item, manager: "other", agent: { ...item.agent!, todo_id: older.id } };
+  await act(async () => root.render(<InboxTaskLinks item={linkedItem} />));
+
+  const reads = fetcher.mock.calls.filter(([url]) => url.startsWith("/api/v1/todos"));
+  expect(reads.map(([url]) => url)).toEqual(["/api/v1/todos/closed-21"]);
+  expect(new Headers(reads[0]?.[1]?.headers).get("X-Persona-Manager")).toBe("other");
+  expect(host.querySelector("[data-inbox-task-links] a")?.textContent).toContain(older.title);
 });
 
 it("keeps the task link while its Agent is starting and never substitutes an old worker", () => {
@@ -152,9 +168,9 @@ it("renders compact auto-forward badge, linked to-do fallback title, and fallbac
 });
 
 it.each([
-  ["en", "Routed to supervisor", "Forward failed", "The task is on hold", "No Agent is linked to this task", "No linked Agent is available", "The linked Agent has stopped", "The Agent's computer is offline"],
-  ["zh-Hans", "已转给督办对话", "自动转发失败", "任务搁置等待中", "此任务尚未关联 Agent", "没有可用的关联 Agent", "关联的 Agent 已停止", "Agent 所在的电脑已离线"],
-  ["ja", "監督チャットに転送", "自動転送に失敗", "タスクは保留中です", "このタスクにエージェントが紐づいていません", "利用できるエージェントがいません", "紐づいているエージェントが停止しています", "エージェントのコンピューターがオフラインです"],
+  ["en", "Routed to supervisor", "Forward failed", "The task is waiting", "No Agent is linked to this task", "No linked Agent is available", "The linked Agent has stopped", "The Agent's computer is offline"],
+  ["zh-Hans", "已转给督办对话", "自动转发失败", "任务等待中", "此任务尚未关联 Agent", "没有可用的关联 Agent", "关联的 Agent 已停止", "Agent 所在的电脑已离线"],
+  ["ja", "監督チャットに転送", "自動転送に失敗", "タスクは待機中です", "このタスクにエージェントが紐づいていません", "利用できるエージェントがいません", "紐づいているエージェントが停止しています", "エージェントのコンピューターがオフラインです"],
 ] as const)("renders routing feedback in %s and keeps diagnostics legible", async (lang, fallback, failed, parked, unlinked, unavailable, stopped, offline) => {
   await initI18n(lang);
   const renderForward = (status: "fallback" | "failed", reason: string) => {

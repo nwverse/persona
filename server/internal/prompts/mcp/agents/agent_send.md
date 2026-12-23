@@ -1,23 +1,43 @@
-Send the user's request; busy Agents may queue it. Resume stopped Agents with resume and resume_why, including unknown stops; user/exit stops need the owner's Resume. Give task unless it has your open task. Full contexts compact first. Use agent_start for unrelated work; ask_user if unsure. Unused branches start on first send. /exit or /quit stops and keeps the tab. Only the owner closes other chats' Agents.
-
-For dialog_open, retry with dismiss_notice only when Enter alone closes the notice. For permissions and pickers, tell the user or use interaction_answer.
-
-Give task for new work, with done_when in text. Your task keeps its title and updates criteria; a changed scope restarts user_check. Other titles or owners are refused. Failed sends create no task. Omit task for replies; blank fields are omitted. Same-feature follow-ups use this Agent, not a new task.
-
-Use `handoff` for your stopped to-do. A node ack starts its result wait. Resume a stopped Agent onto its own open to-do with `todo_id` (never `task`).
-
-`wait_seconds` observes up to 50s after dispatch. `Inline observation` JSON: `completed` (this input's `reply`), `question` (pending `interaction_id`), `timeout`/`cancelled`/`unavailable`/`interrupted`/`failed`, known input/session ids. It never answers questions, accepts tasks, resends or cancels work. Normal supervision via `task_review` applies. Older nodes may time out rather than return an unrelated reply.{{template "shared/mcp_language" .}}
+{{if .Sota}}Send to an Agent (`effort` sets running effort; `resume`+`resume_why` resumes); `agent_send_advanced` for tasks/handoffs/waits.
 
 ```json
 {
   "type": "object",
   "required": ["machine", "session_id", "text"],
   "properties": {
+    "machine": {"type": "string"},
+    "session_id": {"type": "string"},
+    "text": {"type": "string"},
+    "effort": {"type": "string", "enum": ["auto", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"]},
+    "resume": {"type": "boolean"},
+    "resume_why": {"type": "string"},
+    "attachments": {"type": "array", "maxItems": 8, "items": {"type": "string"}, "description": "Absolute paths of conversation attachments."}
+  },
+  "additionalProperties": false
+}
+```{{else}}Busy Agents may queue sends. /exit or /quit stops but keeps the tab. Reuse this Agent for same-feature follow-ups.
+
+dialog_open: retry with dismiss_notice only if Enter alone closes it. Permissions/pickers: notify user or use interaction_answer.
+
+Handoff: receiver confirms head or artifact_ref. Node ack starts result wait.
+
+`wait_seconds`: observe ≤50s inline after dispatch: completed (this input's reply), question (pending interaction_id), timeout/cancelled/unavailable/interrupted/failed, known input/session IDs. Never answers questions, accepts tasks, resends/cancels. task_review still supervises. Older nodes time out, no wrong reply.
+
+Ordinary non-handoff `reply_wake`: immediate (default), deferred or none (no reply-only wake, use agent_read). Completion/review/failure/blocked/question/decision signals unchanged.{{template "shared/mcp_language" .}}
+
+```json
+{
+  "type": "object",
+  "required": ["machine", "session_id", "text"],
+  "properties": {
+    "communication_scope": {"type":"object","description":"Main-only approval request; no dispatch"},
+    "communication_authorization_id": {"type":"string"},
     "wait_seconds": {
       "type": "integer",
       "minimum": 0,
       "description": "0/omitted: normal receipt"
     },
+    "reply_wake": {"type":"object","required":["mode"],"additionalProperties":false,"properties":{"mode":{"type":"string","enum":["immediate","deferred","none"]},"interval_seconds":{"type":"integer","minimum":1,"maximum":21600,"description":"deferred: default 600. immediate/none: reject before send"}}},
     "machine": {
       "type": "string"
     },
@@ -27,47 +47,57 @@ Use `handoff` for your stopped to-do. A node ack starts its result wait. Resume 
     "text": {
       "type": "string"
     },
+    "effort": {
+      "type": "string",
+      "enum": ["auto", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"],
+      "description": "Set running Agent effort before send (persists)"
+    },
     "inbox_item": {
       "type": "string",
-      "description": "Inbox ID to link to the task. Omit to skip linking."
+      "description": "Link task to Inbox ID"
     },
     "resume": {
       "type": "boolean",
-      "description": "resume this stopped agent with its context, text as its first message"
+      "description": "Resume in context with text first. Requires resume_why. Only owner can resume owner/exit stops"
     },
     "resume_why": {
       "type": "string",
-      "description": "shown to the user"
+      "description": "User-visible reason"
     },
     "todo_id": {
       "type": "string",
-      "description": "with resume: the stopped Agent's open unassigned to-do to re-link; omit for task adoption"
+      "description": "Resume own open/done to-do (done needs owner confirmation) or omit to adopt"
     },
     "dismiss_notice": {
       "type": "boolean",
-      "description": "Press Enter first to close a notice that only says \"Enter to continue\" (no options). Any other dialog still refuses the send."
+      "description": "Press Enter first. Other dialogs refused"
     },
     "attachments": {
       "type": "array",
       "maxItems": 8,
       "items": { "type": "string" },
-      "description": "absolute paths of pictures/files the user gave in this conversation (Claude Code path or app attachment); copied to the agent, appended to its message with mentions updated; others refused"
+      "description": "Only absolute paths to this chat's files/images. Copied and appended"
     },
     "handoff": {
       "type": "object",
-      "required": ["todo_id", "receiving_todo_id", "head", "check", "until"],
+      "required": ["todo_id", "receiving_todo_id", "check", "until"],
       "additionalProperties": false,
       "properties": {
         "todo_id": { "type": "string" },
         "receiving_todo_id": { "type": "string" },
         "head": { "type": "string", "description": "Full candidate commit ID" },
+        "artifact_ref": { "type": "string", "description": "Non-code: verified artifact URL/path instead of head" },
+        "stage": { "type": "string", "description": "e.g. research, review" },
+        "summary": { "type": "string", "description": "Gate scope" },
+        "deliverables": { "type": "array", "maxItems": 8, "items": { "type": "string" } },
+        "open_risks": { "type": "array", "maxItems": 8, "items": { "type": "string" } },
         "check": { "type": "string" },
         "until": { "type": "string", "description": "Duration or RFC 3339 deadline" }
       }
     },
     "task": {
       "type": ["object", "null"],
-      "description": "new work: make it your supervised task first (main or a lead); null for a reply",
+      "description": "Main/lead: supervise new work first with done_when. Repeat on open task: keep title, update criteria. Failed sends create none. Replies: omit/null. part_of/after: task_plan",
       "additionalProperties": false,
       "properties": {
         "title": {
@@ -78,14 +108,14 @@ Use `handoff` for your stopped to-do. A node ack starts its result wait. Resume 
           "type": "array",
           "maxItems": 6,
           "items": { "type": "string" },
-          "description": "results you can check when it says it is done (a PR merged, a sheet's link, what the live system answers)"
+          "description": "Verifiable results"
         },
         "expect_minutes": {
           "type": "integer",
-          "description": "how long it should take from now; longer without progress counts as stuck"
+          "description": "Minutes without progress until considered stuck"
         }
       }
     }
   }
 }
-```
+```{{end}}

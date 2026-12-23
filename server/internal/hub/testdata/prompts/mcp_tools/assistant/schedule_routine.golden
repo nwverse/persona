@@ -1,16 +1,18 @@
 {
   "name": "schedule_routine",
-  "description": "Create a routine, or pass `id` from list_followups to edit. Use `time` (+ optional `weekdays`) or 5-field `cron` in the user's zone (\u003e=5m; aliases; 0/7=Sun, Vixie OR; no seconds/@every/TZ=; check next runs).\n\nInherits Main launcher/model/effort unless set (or `tier`); permission mode stays the user's. `fresh_each_run: true` starts a new chat per run with a state note. `todo_id` links a supervised to-do (omit keeps; \"\" clears; progress from run 2, stalls ask). `page_id` refreshes a dashboard page (1/page, immutable, \u003e=60m; no push/inbox/report/todo_id; draft-held until Keep, data-only once kept). Create/edit runs directly only on an explicit owner request this turn (`user_requested: true`, server-verified); inferred/unattended/cross-turn calls show a phone card (75s, pending); pure pause (`enabled: false` alone) and `delete_routine` need no card.",
+  "description": "Create/edit routine (`id`: list_followups). `time` (HH:MM 24h)+`weekdays` (1=Mon-7=Sun; omit=daily) or `cron` (5-field or @hourly/@daily/@weekly/@monthly/@yearly) in user TZ (≥5m; 0/7=Sun; Vixie OR; no seconds/@every/TZ=; check next runs). Main launcher/model/effort by default (empty resets); `tier` replaces all. `fresh_each_run`: separate run chat + note. `todo_id`: supervised to-do (\"\"=clear). `page_id` (pg_): fixed dashboard. `report`: daily north-star lines. `until`: RFC3339 or 30m/2h/1d; null clears. `run_if`: owner-approved pre-run shell check (0 runs/1 skips; null removes). Recurring writes need approval unless `user_requested`, `autonomous`, pause or delete. Clear resolved radar alert: only `id`, `ack_alert` (row's alert_id), optional `ack_note`; responsible supervisor only; may recur.",
   "input_schema": {
     "type": "object",
     "properties": {
       "todo_id": {
-        "type": "string",
-        "description": "supervised to-do"
+        "type": "string"
       },
       "page_id": {
+        "type": "string"
+      },
+      "execution_machine_id": {
         "type": "string",
-        "description": "pg_ page (immutable, \u003c=1/h; no push/inbox/report/todo_id)"
+        "description": "Computer ID; empty=inherit"
       },
       "fresh_each_run": {
         "type": "boolean"
@@ -22,6 +24,15 @@
       "id": {
         "type": "string"
       },
+      "tags": {
+        "type": "array",
+        "items": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "maxItems": 16,
+        "description": "Trim; dedupe in order; omit=keep, []=clear."
+      },
       "title": {
         "type": "string"
       },
@@ -29,8 +40,7 @@
         "type": "string"
       },
       "time": {
-        "type": "string",
-        "description": "HH:MM (24h)"
+        "type": "string"
       },
       "weekdays": {
         "type": "array",
@@ -38,19 +48,16 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 7
-        },
-        "description": "1=Mon-7=Sun; omit=daily"
+        }
       },
       "cron": {
-        "type": "string",
-        "description": "5-field cron or @hourly/@daily/@weekly/@monthly/@yearly"
+        "type": "string"
       },
       "enabled": {
         "type": "boolean"
       },
       "report": {
-        "type": "boolean",
-        "description": "daily north-star lines"
+        "type": "boolean"
       },
       "push": {
         "type": "string",
@@ -58,7 +65,7 @@
           "every",
           "asked"
         ],
-        "description": "asked = watches only (default); every = push each run (briefings/reports pass explicitly)"
+        "description": "asked=watches only (default); every=push/run"
       },
       "inbox": {
         "type": "string",
@@ -67,18 +74,26 @@
           "worthy",
           "every"
         ],
-        "description": "off (default)/worthy/every"
+        "description": "default off"
+      },
+      "inbox_source": {
+        "type": "string",
+        "maxLength": 24,
+        "description": "label (\"\"=Scheduled Tasks; omit=keep)"
+      },
+      "inbox_folder": {
+        "type": "string",
+        "description": "\"\"=default; omit=keep"
       },
       "delivery": {
         "type": [
           "object",
           "null"
         ],
-        "description": "Feishu thread anchor for run results (ids from context); omit for DM.",
+        "description": "Opted-in Feishu group (oc_). Omit thread_id for a new card or reply to an omt_ thread or om_ root.",
         "required": [
           "channel",
-          "chat_id",
-          "thread_id"
+          "chat_id"
         ],
         "properties": {
           "channel": {
@@ -88,12 +103,10 @@
             ]
           },
           "chat_id": {
-            "type": "string",
-            "description": "oc_ chat id"
+            "type": "string"
           },
           "thread_id": {
-            "type": "string",
-            "description": "omt_ thread or root om_ message"
+            "type": "string"
           }
         }
       },
@@ -102,7 +115,6 @@
           "object",
           "null"
         ],
-        "description": "owner-approved pre-run shell check (0 runs/1 skips; null removes)",
         "properties": {
           "command": {
             "type": "string",
@@ -132,16 +144,19 @@
         "type": [
           "string",
           "null"
-        ],
-        "description": "RFC3339 or 30m/2h/1d; null clears"
+        ]
+      },
+      "catch_up_window_minutes": {
+        "type": "integer",
+        "minimum": 0,
+        "maximum": 1440,
+        "description": "daily/cron: max late minutes (0=30m; 30-1440); latest run only; omit=keep"
       },
       "launcher": {
-        "type": "string",
-        "description": "own launcher; empty=Main"
+        "type": "string"
       },
       "model": {
-        "type": "string",
-        "description": "model id; empty=default"
+        "type": "string"
       },
       "effort": {
         "type": "string",
@@ -154,8 +169,14 @@
         ]
       },
       "tier": {
+        "type": "string"
+      },
+      "ack_alert": {
+        "type": "string"
+      },
+      "ack_note": {
         "type": "string",
-        "description": "preset from 模型档位; replaces launcher/model/effort"
+        "maxLength": 300
       }
     }
   }

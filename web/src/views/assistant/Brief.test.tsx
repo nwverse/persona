@@ -14,7 +14,7 @@ vi.mock("../../lib/api", async (orig) => ({ ...(await orig<typeof import("../../
 const toast = vi.hoisted(() => vi.fn());
 vi.mock("../../ui/atoms", async (orig) => ({ ...(await orig<typeof import("../../ui/atoms")>()), toast }));
 import { FeedLineView } from "./Tasks";
-import { NeedsYouBody } from "./TaskRows";
+import { NeedsYouBody, VerifyPassRow } from "./TaskRows";
 import { AcceptRow, meta } from "./Brief";
 import { getState, putTodo, reset, updateTodoCache } from "../../lib/store";
 import { defaultManager, noteConversation } from "../../lib/manager-choice";
@@ -77,6 +77,93 @@ const clickAccept = (button: HTMLButtonElement) => act(async () => {
 });
 
 describe("a brief item", () => {
+  it("directs a live execution decision to its preview and offers no unqualified take button", async () => {
+    const task: Todo = { id: "review", title: "Review", created_at: ASKED, updated_at: ASKED,
+      ask: { asked_at: ASKED, outcome: "decide", verdict: "Begin fixes?", recommend: "Start fixes", options: [
+        { label: "Start fixes", leads_to: "Apply changes", grants_execute: true,
+          execution_permission: { mode: "auto", source: "role", allowed_modes: ["auto"], revision: "v1" } },
+        { label: "Keep report", leads_to: "" },
+      ] } };
+    await act(async () => root.render(<AcceptRow row={askRow(task, task.ask!)} verification={task} />));
+    const labels = [...host.querySelectorAll("button")].map((button) => button.textContent);
+    expect(labels).toContain(t("assistant-decisionrow.execution_review"));
+    expect(labels).not.toContain(t("assistant-brief.take"));
+    expect(api.mock.calls.filter(([path]) => path.endsWith("/accept"))).toHaveLength(0);
+  });
+
+  it("keeps changed delivery with its reason, blocks Pass and restores it only after fresh review", async () => {
+    const row: BriefRow = { id: "recheck", title: "Report", asked_at: ASKED, waited_s: 10 };
+    const task: Todo = { id: row.id, title: row.title, created_at: ASKED, updated_at: ASKED,
+      ask: { asked_at: ASKED, verdict: "Verify" }, supervision: { supervisor: "main", state: "user_check", acceptance_recheck: { reason: "repository", requested_at: ASKED, queued: true } } };
+    await act(async () => root.render(<AcceptRow row={row} verification={task} />));
+    const pass = () => [...host.querySelectorAll("button")].find((b) => b.textContent === "通过")!;
+    expect(host.querySelector('[role="status"]')?.textContent).toContain("已退回主管复核：交付关联信息有变化");
+    expect(pass().disabled).toBe(true);
+    await act(async () => pass().click());
+    expect(api.mock.calls.filter(([path]) => path.endsWith("/accept"))).toHaveLength(0);
+    await act(async () => root.render(<AcceptRow row={row} verification={{ ...task, supervision: { ...task.supervision!, acceptance_recheck: { reason: "links", requested_at: ASKED, queued: false } } }} />));
+    expect(host.querySelector('[role="status"]')?.textContent).toContain("正在等待发送");
+    await act(async () => root.render(<AcceptRow row={row} verification={{ ...task, supervision: { ...task.supervision!, acceptance_recheck: undefined } }} />));
+    expect(host.querySelector('[data-acceptance-recheck]')).toBeNull();
+    expect(pass().disabled).toBe(false);
+  });
+
+  it("refreshes the authoritative waiting state after delivery refusal instead of a toast alone", async () => {
+    const row: BriefRow = { id: "recheck", title: "Report", asked_at: ASKED, waited_s: 10 };
+    const task: Todo = { id: row.id, title: row.title, created_at: ASKED, updated_at: ASKED, ask: { asked_at: ASKED, verdict: "Verify" } };
+    api.mockImplementation(async (path) => {
+      if (path.endsWith("/accept")) throw new ApiError(422, "Changed", { code: "todo_accept_delivery_changed" });
+      return { todos: [task] };
+    });
+    await act(async () => root.render(<AcceptRow row={row} verification={task} />));
+    await clickAccept([...host.querySelectorAll("button")].find((b) => b.textContent === "通过")!);
+    await vi.waitFor(() => expect(api.mock.calls.some(([path]) => path === "/todos")).toBe(true));
+    expect(toast).not.toHaveBeenCalled();
+    expect(host.querySelector('[data-acceptance-recheck]')).not.toBeNull();
+  });
+
+  it("restores Pass when the review update arrives before the original refusal response", async () => {
+    const row: BriefRow = { id: "recheck-race", title: "Report", asked_at: ASKED, waited_s: 10 };
+    const task: Todo = { id: row.id, title: row.title, created_at: ASKED, updated_at: ASKED, ask: { asked_at: ASKED, verdict: "Verify" }, supervision: { supervisor: "main", state: "user_check", updated_at: ASKED } };
+    let reject!: (reason: unknown) => void;
+    api.mockImplementation((path) => path.endsWith("/accept") ? new Promise((_, fail) => { reject = fail; }) : Promise.resolve({}));
+    const pass = () => [...host.querySelectorAll("button")].find((b) => b.textContent === "通过")!;
+    await act(async () => root.render(<AcceptRow row={row} verification={task} />));
+    act(() => pass().click());
+    await act(async () => root.render(<AcceptRow row={row} verification={{ ...task, supervision: { ...task.supervision!, updated_at: "2026-12-01T01:00:01Z", acceptance_recheck: { reason: "links", requested_at: ASKED, queued: true } } }} />));
+    await act(async () => reject(new ApiError(422, "Changed", { code: "todo_accept_delivery_changed" })));
+    await act(async () => root.render(<AcceptRow row={row} verification={{ ...task, supervision: { ...task.supervision!, updated_at: "2026-12-01T01:00:02Z" } }} />));
+    expect(pass().disabled).toBe(false);
+    expect(host.querySelector('[data-acceptance-recheck]')).toBeNull();
+  });
+
+  it("blocks the recovered verification card even when its old ask is absent", async () => {
+    const task: Todo = { id: "recovered-recheck", title: "Report", created_at: ASKED, updated_at: ASKED,
+      supervision: { supervisor: "main", state: "user_check", acceptance_recheck: { reason: "links", requested_at: ASKED, queued: true } } };
+    await act(async () => root.render(<NeedsYouBody calmVerify item={{ kind: "task", key: "task:recovered-recheck", todo: task, status: "needs_you", asks: [], countsOpen: true }} />));
+    const pass = [...host.querySelectorAll("button")].find((b) => b.textContent === t("assistant-tasks.verify_pass"))!;
+    expect(pass.disabled).toBe(true);
+    expect(host.querySelector('[role="status"]')?.textContent).toContain("交付链接有变化");
+  });
+
+  it("shows acceptance recheck status and disables Pass in the verify drawer fallback row", async () => {
+    const task: Todo = { id: "drawer-recheck", title: "Report", created_at: ASKED, updated_at: ASKED,
+      supervision: { supervisor: "main", state: "user_check", acceptance_recheck: { reason: "delivery", requested_at: ASKED, queued: false } } };
+    await act(async () => root.render(<VerifyPassRow todo={task} verifyDrawerContent={<div>Details</div>} />));
+    const pass = [...host.querySelectorAll("button")].find((b) => b.textContent === t("assistant-tasks.verify_pass"))!;
+    expect(pass.disabled).toBe(true);
+    expect(host.querySelector('[data-acceptance-recheck]')?.textContent).toContain("交付内容有变化");
+    expect(host.querySelector('[data-acceptance-recheck]')?.textContent).toContain("会自动重试");
+  });
+
+  it("keeps ordinary decision detail directly readable in briefing rows", () => {
+    const detail = "Review the screenshot and preserve the current actions. ".repeat(12);
+    drawDecision({ id: "long-detail", title: "Release", detail, waited_s: 0, asked_at: ASKED });
+    const description = host.querySelector("[title]");
+    expect(host.textContent?.replace(/\s+/g, " ")).toContain(detail.replace(/\s+/g, " ").trim());
+    expect(host.querySelector(".line-clamp-4")).toBeNull();
+    expect(description?.getAttribute("title")).not.toBe(detail);
+  });
   it("puts the only pass and return pair below read-only criteria in the acceptance card", async () => {
     const prior = getState().features;
     getState().features = [...prior, "todo_criterion_review"];
@@ -224,6 +311,19 @@ describe("a brief item", () => {
       expect(handoffFrom()).toEqual({ path: "/persona/c1" });
     });
 
+    it("opens a done row's task, as the Today card's done rows do (#25455)", () => {
+      draw(item(body({ done: [{ id: "todo_done_1", title: "整理周报", at: new Date().toISOString() }], done_total: 1 })));
+      act(() => open("整理周报").click());
+      expect(getPanel()).toEqual({ kind: "task", todo: "todo_done_1" });
+    });
+
+    it("marks a row that did not go through in red, a failure's color (#25455)", () => {
+      draw(item(body({ failed: [{ kind: "task", id: "todo_f", title: "数据备份检查", at: new Date().toISOString(), why: "连接超时" }], failed_total: 1 })));
+      const row = host.querySelector<HTMLElement>('[data-digest-row="failed"]')!;
+      expect(row.innerHTML).toContain("text-red");
+      expect(row.innerHTML).not.toContain("text-attention");
+    });
+
     it("opens a card waiting in a Persona conversation as that conversation's page", () => {
       Object.assign(getState(), { assistant: { ...getState().assistant!, machine_id: "box", main: "main-1", conversations: [{ machine_id: "box", session_id: "c9", title: "Trip", cwd: "", status: "idle" }] } });
       history.replaceState(null, "", "/persona/c1");
@@ -290,7 +390,7 @@ describe("a brief item", () => {
     draw(item());
     const btn = [...host.querySelectorAll("button")].find((b) => b.textContent === "通过")!;
     await clickAccept(btn);
-    expect(api).toHaveBeenCalledWith("/todos/todo_v1/accept", { method: "POST", json: { asked_at: ASKED } });
+    expect(api).toHaveBeenCalledWith("/tasks/todo_v1/accept", { method: "POST", json: { asked_at: ASKED } });
     expect(host.querySelector("[data-brief-accepted=accepted]")?.textContent).toBe("已验收");
     expect([...host.querySelectorAll("button")].some((b) => b.textContent === "通过")).toBe(false);
   });
@@ -373,7 +473,7 @@ describe("a brief item", () => {
     try {
       draw({ ...item(), conversation });
       await clickAccept([...rows("accept")[0].querySelectorAll("button")].find((b) => b.textContent === t("assistant-brief.accept"))!);
-      expect(api).toHaveBeenCalledWith("/todos/todo_v1/accept", {
+      expect(api).toHaveBeenCalledWith("/tasks/todo_v1/accept", {
         method: "POST", headers: { "X-Persona-Manager": "other" }, json: { asked_at: ASKED },
       });
     } finally {
@@ -419,7 +519,7 @@ describe("a brief item", () => {
     expect(decide.textContent).toContain("推荐：先灰度 10%");
     const take = [...decide.querySelectorAll("button")].find((b) => b.textContent === "采用推荐")!;
     await clickAccept(take);
-    expect(api).toHaveBeenCalledWith("/todos/todo_d1/accept", { method: "POST", json: { asked_at: ASKED } });
+    expect(api).toHaveBeenCalledWith("/tasks/todo_d1/accept", { method: "POST", json: { asked_at: ASKED } });
     expect(decide.querySelector("[data-brief-accepted=accepted]")?.textContent).toBe("已采用推荐方案");
     expect(none.textContent).toContain("用哪个库");
     expect([...none.querySelectorAll("button")].map((b) => b.textContent)).toEqual(["打开"]); // a historical snapshot cannot finish a newer run
@@ -438,7 +538,7 @@ describe("a brief item", () => {
     expect(neutral.querySelector("[data-brief-verdict]")?.textContent).toBe("✅ 做完了：请验收结果");
     const pass = [...merged.querySelectorAll("button")].find((b) => b.textContent === "通过")!;
     await clickAccept(pass);
-    expect(api).toHaveBeenCalledWith("/todos/todo_m1/accept", { method: "POST", json: { asked_at: ASKED } });
+    expect(api).toHaveBeenCalledWith("/tasks/todo_m1/accept", { method: "POST", json: { asked_at: ASKED } });
   });
 
   it("offers direct completion in live Pending even without a recommendation", () => {
@@ -461,7 +561,8 @@ describe("a brief item", () => {
       expect(buttons[1].classList).toContain("shadow-btn");
       expect(buttons[2].classList).toContain("bg-ink");
       await act(async () => buttons[1].click());
-      expect(api.mock.calls.filter(([, opts]) => opts?.method && opts.method !== "GET")).toEqual([["/todos/todo_finish", { method: "PATCH", json: { done: true } }]]);
+      // W2-S5a: direct completion PATCH is sent to the canonical /tasks item twin.
+      expect(api.mock.calls.filter(([, opts]) => opts?.method && opts.method !== "GET")).toEqual([["/tasks/todo_finish", { method: "PATCH", json: { done: true } }]]);
       expect(getState().todos[0].done_at).toBe(ASKED);
       expect(getState().todos[0].ask).toBeUndefined();
       expect(host.querySelector("[data-brief-accepted=finished]")?.textContent).toBe("已完成，不再交由 Agent 处理");
@@ -496,7 +597,7 @@ describe("a brief item", () => {
     api.mockImplementationOnce(() => new Promise(() => {}));
     const buttons = [...rows("accept")[0].querySelectorAll("button")];
     act(() => { buttons[2].click(); buttons[1].click(); });
-    await vi.waitFor(() => expect(api.mock.calls).toEqual([["/todos/todo_finish/accept", { method: "POST", json: { asked_at: ASKED } }]]));
+    await vi.waitFor(() => expect(api.mock.calls).toEqual([["/tasks/todo_finish/accept", { method: "POST", json: { asked_at: ASKED } }]]));
     expect(buttons[1].disabled).toBe(true);
   });
 
@@ -637,7 +738,7 @@ describe("NeedsYouBody open acceptance ask", () => {
     expect(wrap.textContent).toContain("✅ 做完了：请验收");
     const pass = [...wrap.querySelectorAll("button")].find((b) => b.textContent === "通过")!;
     await clickAccept(pass);
-    expect(api).toHaveBeenCalledWith("/todos/todo_lazy_ask/accept", { method: "POST", json: { asked_at: ASKED } });
+    expect(api).toHaveBeenCalledWith("/tasks/todo_lazy_ask/accept", { method: "POST", json: { asked_at: ASKED } });
     expect(wrap.querySelector("[data-brief-accepted=accepted]")?.textContent).toBe("已验收");
   });
 });

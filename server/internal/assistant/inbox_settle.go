@@ -4,14 +4,14 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
-	"math/big"
-	"slices"
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/inboxcontext"
+	"github.com/nwverse/persona/server/internal/assistant/inboxreconcile"
+	"github.com/nwverse/persona/server/internal/assistant/triagepace"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/prompts"
 )
 
@@ -37,11 +37,10 @@ const (
 )
 
 const (
-	settleEvery   = 20 * time.Minute // an item is looked at again at most this often
-	settleSpacing = time.Minute      // passes start at most this often (rounds come every few seconds on chat events)
-	settlePerPass = 8                // items one pass looks at
-	settleAround  = 5                // messages either side of the event's newest the pass reads (the group tool cuts at 8 KB)
-	settleTimeout = time.Minute      // one item: the read and the model
+	settleSpacing = time.Minute // passes start at most this often (rounds come every few seconds on chat events)
+	settlePerPass = 8           // items one pass looks at
+	settleAround  = 5           // messages either side of the event's newest the pass reads (the group tool cuts at 8 KB)
+	settleTimeout = time.Minute // one item: the read and the model
 )
 
 // settleItem files an open item handled elsewhere: how is SettledReplied (done_by replied, a self_replied entry at
@@ -53,6 +52,7 @@ func (b *inboxBook) settleItem(it *InboxItem, how, why, position, evidence strin
 	closed := false
 	switch how {
 	case SettledReplied:
+		b.noteOwnerChatActive(it, now, now)
 		closed = b.clearSupersededReplyDraft(it, "self_replied", true, now)
 		link := &InboxChainLink{Type: LinkSource, Position: position}
 		b.chainAdd(it, InboxChainEntry{Kind: ChainSelfReplied, At: now.UTC(), Via: it.Source, Detail: why, Link: link,
@@ -85,45 +85,18 @@ type settleMsg struct {
 
 // settleMessages reads the messages of a group tool's answer, as many as are whole: the hub cuts an answer past 8 KB.
 func settleMessages(result string) []settleMsg {
-	dec := json.NewDecoder(strings.NewReader(result))
-	if t, err := dec.Token(); err != nil || t != json.Delim('{') {
+	parsed := inboxcontext.ParseSettleMessages(result)
+	if parsed == nil {
 		return nil
 	}
-	var out []settleMsg
-	for dec.More() {
-		key, err := dec.Token()
-		if err != nil {
-			return out
-		}
-		if key != "messages" {
-			var skip json.RawMessage
-			if dec.Decode(&skip) != nil {
-				return out
-			}
-			continue
-		}
-		if t, err := dec.Token(); err != nil || t != json.Delim('[') {
-			return out
-		}
-		for dec.More() {
-			var m settleMsg
-			if dec.Decode(&m) != nil {
-				return out
-			}
-			out = append(out, m)
-		}
-		return out
+	out := make([]settleMsg, len(parsed))
+	for i, m := range parsed {
+		out[i] = settleMsg{ID: m.ID(), Pos: m.Pos(), At: m.At(), Sender: m.Sender(), Text: m.Text(), ReplyTo: m.ReplyTo(), Thread: m.Thread(), Mine: m.Mine()}
 	}
 	return out
 }
 
-// positionAfter: position a comes after b, both a conversation's message positions (decimal numbers); false when
-// either is not one, so an unknown order never proves anything.
-func positionAfter(a, b string) bool {
-	x, ok1 := new(big.Int).SetString(a, 10)
-	y, ok2 := new(big.Int).SetString(b, 10)
-	return ok1 && ok2 && x.Cmp(y) > 0
-}
+func positionAfter(a, b string) bool { return inboxcontext.PositionAfter(a, b) }
 
 // settleAnchor returns the message id to anchor messages_around: InboxLark.ReplyTo when present, else the newest
 // message id named in Context ("… (id=<id>…)"), or "" when none is known.
@@ -134,23 +107,7 @@ func settleAnchor(it *InboxItem) string {
 	if anchor := strings.TrimSpace(it.Lark.ReplyTo); anchor != "" {
 		return anchor
 	}
-	matches := contextIDs.FindAllStringSubmatch(it.Context, -1)
-	if len(matches) == 0 {
-		return ""
-	}
-	return strings.TrimSpace(matches[len(matches)-1][1])
-}
-
-// settleGroupToolUnsupported reports errors showing a connector does not expose group.tool / messages_around.
-func settleGroupToolUnsupported(err error) bool {
-	if err == nil {
-		return false
-	}
-	if unsupported(err) {
-		return true
-	}
-	msg := err.Error()
-	return strings.Contains(msg, "does not relate batches") || strings.Contains(msg, "no group")
+	return inboxcontext.ExtractLastContextID(it.Context)
 }
 
 // settleConversation returns the connector and conversation thread to read through messages_around for a Lark item:
@@ -160,18 +117,11 @@ func settleConversation(it *InboxItem) (connectorID, thread string, ok bool) {
 	if it == nil || it.Lark == nil {
 		return "", "", false
 	}
+	var gc, gt string
 	if it.Group != nil {
-		if it.Group.Connector == "" || it.Group.Thread == "" {
-			return "", "", false
-		}
-		return it.Group.Connector, it.Group.Thread, true
+		gc, gt = it.Group.Connector, it.Group.Thread
 	}
-	if it.Source != migratedConnectorID || it.Connector != nil || it.Lark.IsGroup ||
-		it.Kind == KindGroup || it.Kind == KindMention || it.Kind == KindBot || it.Lark.FeedID == "" {
-		return "", "", false
-	}
-	thread = migratedThread(it)
-	return migratedConnectorID, thread, thread != ""
+	return inboxreconcile.ExtractSettleConversation(true, it.Group != nil, gc, gt, it.Source, migratedConnectorID, it.Connector != nil, it.Lark.IsGroup, it.Kind, it.Lark.FeedID, migratedThread(it))
 }
 
 // settleCandidate: an open "Needs you" Lark event (grouped, or an ungrouped migrated direct chat) without connector
@@ -199,16 +149,16 @@ func (b *inboxBook) settleCandidateLocked(it *InboxItem) bool {
 	return ok && !b.settleNoGroup[connectorID]
 }
 
-// settleInbox looks, in the background, at up to settlePerPass open "Needs you" events not looked at for settleEvery,
-// the longest unasked first, and files those handled elsewhere: a Lark event (grouped, or an ungrouped migrated direct
-// chat) by reading its conversation, an item whose connector reported the user's reply or reaction by judging that.
-// One pass at a time.
+// settleInbox looks, in the background, at up to settlePerPass open "Needs you" events not looked at for the recheck
+// interval, the longest unasked first, and files those handled elsewhere: a Lark event (grouped, or an ungrouped migrated
+// direct chat) by reading its conversation, an item whose connector reported the user's reply or reaction by judging
+// that. One pass at a time.
 func (s *Service) settleInbox(ctx context.Context) {
 	b := &s.inbox
-	if !b.settling.TryLock() {
+	if s.models().PurposeDisabled(ctx, purposeTriageRecheck) || !b.settling.TryLock() { // rechecks switched off: no pass
 		return
 	}
-	now := time.Now()
+	now, every := triagepace.Now(), triagepace.RecheckEvery(s.settings(ctx).InboxPaceSettings)
 	b.mu.Lock()
 	if b.settleAsked == nil {
 		b.settleAsked, b.settleSeen = map[string]time.Time{}, map[string]string{}
@@ -219,34 +169,14 @@ func (s *Service) settleInbox(ctx context.Context) {
 		return
 	}
 	b.settlePass = now
-	for id := range b.settleAsked { // what is no longer a candidate is forgotten (asked again if it becomes one)
-		if it := b.items[id]; it == nil || !b.settleCandidateLocked(it) && !ownerResponseCandidate(it) {
-			delete(b.settleAsked, id)
-		}
-	}
-	for id := range b.settleSeen { // keep seen positions while open so dismissing a committed to-do does not re-ask
-		if it := b.items[id]; it == nil || !it.open() {
-			delete(b.settleSeen, id)
-		}
-	}
-	var todo []*InboxItem
-	for _, it := range b.items {
-		cand := b.settleCandidateLocked(it)
-		ev := ownerResponseCandidate(it) && b.settleSeen[it.ID] != it.OwnerResponse.Position
-		if (cand || ev) && now.Sub(b.settleAsked[it.ID]) >= settleEvery {
-			todo = append(todo, it)
-		}
-	}
-	slices.SortFunc(todo, func(x, y *InboxItem) int {
-		if c := b.settleAsked[x.ID].Compare(b.settleAsked[y.ID]); c != 0 {
-			return c
-		}
-		return y.UpdatedAt.Compare(x.UpdatedAt)
-	})
-	todo = todo[:min(len(todo), settlePerPass)]
-	for _, it := range todo {
-		b.settleAsked[it.ID] = now
-	}
+	todo := inboxcontext.SelectSettleBatch(b.items, b.settleAsked, b.settleSeen, now, every, settlePerPass,
+		func(it *InboxItem) string { return it.ID },
+		func(it *InboxItem) bool { return it.open() },
+		func(it *InboxItem) time.Time { return it.UpdatedAt },
+		func(it *InboxItem) bool { return b.settleCandidateLocked(it) || ownerResponseCandidate(it) },
+		func(it *InboxItem) bool {
+			return b.settleCandidateLocked(it) || (ownerResponseCandidate(it) && b.settleSeen[it.ID] != it.OwnerResponse.Position)
+		})
 	b.mu.Unlock()
 	if len(todo) == 0 {
 		b.settling.Unlock()
@@ -262,7 +192,7 @@ func (s *Service) settleInbox(ctx context.Context) {
 			evidence := ownerResponseCandidate(it) && b.settleSeen[it.ID] != it.OwnerResponse.Position
 			skip := !evidence && !b.settleCandidateLocked(it)
 			b.mu.Unlock()
-			if skip {
+			if skip || s.models().PurposeDisabled(ctx, purposeTriageRecheck) { // switched off during the pass: the rest wait
 				continue
 			}
 			judge := s.settleOne
@@ -355,7 +285,7 @@ func (s *Service) settleOne(ctx context.Context, it *InboxItem) (*inboxWrite, bo
 	err := s.appCall(ctx, AppInbox, inboxGroupTool, map[string]any{"source": snap.connector,
 		"call": connector.GroupToolCall{Thread: snap.thread, Name: connector.GroupMessagesAround, Args: args}}, &res)
 	if err != nil {
-		if settleGroupToolUnsupported(err) {
+		if inboxcontext.SettleToolUnsupported(err) {
 			b.mu.Lock()
 			if b.settleNoGroup == nil {
 				b.settleNoGroup = map[string]bool{}
@@ -373,6 +303,11 @@ func (s *Service) settleOne(ctx context.Context, it *InboxItem) (*inboxWrite, bo
 	// answer files it, "I'll send it tomorrow" leaves it open with a to-do offered.
 	if newest == "" || newest == asked { // nothing after the event, or the model already said "open" to exactly these
 		return nil, false
+	}
+	// What concerns the owner, or anything no grouping model read in the group's batches (it would see a close).
+	if !inboxcontext.SettleConcernsOwner(snap.anchor, snap.context, snap.last, snap.start, snap.settledOf, asked, snap.group,
+		s.inbox.pace.ModelRead(snap.connector, snap.thread), settleIn(msgs), triagepace.Named(append([]string{s.hello(ctx).Owner}, s.settings(ctx).OwnerAliases...))) {
+		return nil, false // nothing after it concerns the owner (a group's own talk): it keeps its grade, no model asked
 	}
 	allowed, visibilityErr = s.inboxVisibilityModelAllowed(ctx, it)
 	if visibilityErr != nil || !allowed {
@@ -406,61 +341,19 @@ func (s *Service) settleOne(ctx context.Context, it *InboxItem) (*inboxWrite, bo
 	return w, tell
 }
 
-// contextIDs are the message ids an event's context names, as the Lark plugin writes its lines ("… (id=<id>, 回复 …)").
-var contextIDs = lazyre.New(`\(id=([^,()\s]+)`)
+const recalledText = inboxcontext.RecalledMessageText
 
-// settleFloor is the position after which messages are evidence: the event's newest, or what it was filed on once
-// (reopened by hand since, so only newer messages count).
-func settleFloor(snap settleSnapshot) string {
-	if positionAfter(snap.settledOf, snap.last) {
-		return snap.settledOf
-	}
-	return snap.last
+func settleVerdict(snap settleSnapshot, msgs []settleMsg) (how, at, newest string) {
+	return inboxcontext.EvalSettleVerdict(snap.anchor, snap.context, snap.last, snap.start, snap.settledOf, snap.group, snap.others, settleIn(msgs))
 }
 
-// recalledText is how the Lark plugin writes a recalled message: it says nothing.
-const recalledText = "(撤回了一条消息)" // i18n-ignore: the connector's own words, matched, never shown
-
-// settleVerdict decides from the messages after the event's newest (last) what it can without a model: the owner's
-// own message in a direct chat (with no other open event of the chat in between, which it may be answering
-// instead), or one in a group quoting or in the thread of the event's messages, is a reply (how SettledReplied, at the
-// newest such message's position). newest is the newest later message's position when there is something after the
-// event to go on ("" nothing, or nothing newer than what SettledOf already filed it on once); with how "" the model
-// reads it. A recalled message of the owner's counts for nothing.
-func settleVerdict(snap settleSnapshot, msgs []settleMsg) (how, at, newest string) {
-	ours := map[string]bool{snap.anchor: true} // the event's messages: its context names them, else the window's own
-	for _, m := range contextIDs.FindAllStringSubmatch(snap.context, -1) {
-		ours[m[1]] = true
+// settleIn is msgs as inboxcontext reads them.
+func settleIn(msgs []settleMsg) []inboxcontext.SettleMessage {
+	in := make([]inboxcontext.SettleMessage, len(msgs))
+	for i, m := range msgs {
+		in[i] = inboxcontext.NewSettleMessage(m.ID, m.Pos, m.At, m.Sender, m.Text, m.ReplyTo, m.Thread, m.Mine)
 	}
-	named := len(ours) > 1
-	floor := settleFloor(snap)
-	var later []settleMsg
-	for _, m := range msgs {
-		switch {
-		case positionAfter(m.Pos, floor):
-			if !m.Mine || m.Text != recalledText {
-				later = append(later, m)
-			}
-		case positionAfter(m.Pos, snap.last):
-		case !named && !m.Mine && (snap.start == "" || !positionAfter(snap.start, m.Pos)):
-			ours[m.ID] = true
-		}
-	}
-	if len(later) == 0 {
-		return "", "", ""
-	}
-	newest = later[len(later)-1].Pos
-	for _, m := range later {
-		if !m.Mine {
-			continue
-		}
-		targeted := ours[m.ReplyTo] || m.Thread != "" && ours[m.Thread]
-		between := slices.ContainsFunc(snap.others, func(o string) bool { return positionAfter(o, snap.last) && positionAfter(m.Pos, o) })
-		if targeted || !snap.group && !between {
-			how, at = SettledReplied, m.Pos
-		}
-	}
-	return how, at, newest
+	return in
 }
 
 // askSettled asks the triage model whether the event is over given what came after it (after settleFloor): how ""
@@ -469,23 +362,7 @@ func settleVerdict(snap settleSnapshot, msgs []settleMsg) (how, at, newest strin
 // message of the owner's after the event is taken as "over": the chain never says the owner replied when they didn't.
 // A "committed" (the owner took on more work) comes back as how settledCommitted, with todo the follow-up to offer.
 func (s *Service) askSettled(ctx context.Context, snap settleSnapshot, msgs []settleMsg) (how, why, todo, at string, answered bool) {
-	floor := settleFloor(snap)
-	var later []prompts.InboxSettledLine
-	mine := ""
-	for _, m := range msgs {
-		if !positionAfter(m.Pos, floor) || m.Mine && m.Text == recalledText {
-			continue
-		}
-		line := prompts.InboxSettledLine{Sender: m.Sender, Text: m.Text, Mine: m.Mine, ReplyTo: m.ReplyTo, Thread: m.Thread}
-		if t, err := time.Parse(time.RFC3339, m.At); err == nil {
-			line.At = t.Format("01-02 15:04")
-		}
-		later = append(later, line)
-		at = m.Pos
-		if m.Mine && mine == "" {
-			mine = m.Pos
-		}
-	}
+	later, newestPos, mine := inboxcontext.BuildSettlePromptLines(inboxcontext.SettleFloor(snap.settledOf, snap.last), settleIn(msgs))
 	if len(later) == 0 {
 		return "", "", "", "", false
 	}
@@ -493,15 +370,8 @@ func (s *Service) askSettled(ctx context.Context, snap settleSnapshot, msgs []se
 	if !ok {
 		return "", "", "", "", false
 	}
-	switch {
-	case v.state == SettledReplied && mine != "":
-		return SettledReplied, v.why, "", mine, true
-	case v.state == SettledReplied || v.state == SettledOver:
-		return SettledOver, v.why, "", at, true
-	case v.state == settledCommitted && mine != "":
-		return settledCommitted, v.why, v.todo, mine, true
-	}
-	return "", "", "", "", true // open, or a commitment nobody but the owner could make
+	how, why, todo, at = inboxcontext.MapSettledVerdict(v.state, v.why, v.todo, mine, newestPos)
+	return how, why, todo, at, true
 }
 
 // settledVerdict is the settle model's answer: state replied, over, committed or open; why its short reason; todo
@@ -520,7 +390,7 @@ func (s *Service) askSettledVerdict(ctx context.Context, title, summary, context
 		Reason string `json:"reason"`
 		Todo   string `json:"todo"`
 	}
-	if err := s.inboxModelJSON(ctx, purposeTriage, system, input, 0, &out); err != nil {
+	if err := s.inboxModelJSON(ctx, purposeTriageRecheck, system, input, 0, &out); err != nil {
 		s.logf("inbox: asking whether %q is over: %v", clip(title, 40), err)
 		return settledVerdict{}, false
 	}

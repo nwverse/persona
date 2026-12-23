@@ -79,7 +79,7 @@ func TestCardLinksEscalatePropagation(t *testing.T) {
 			e, ix := unattendedPermissionEnv(t, OriginTask)
 			e.raise(ix)
 			t.Cleanup(func() { _ = e.s.resolve(ix.ID, proto.Resolution{Dismiss: true}) })
-			args := map[string]any{"interaction_id": ix.ID, "reason": "Owner must decide", "recommend": "Allow"}
+			args := map[string]any{"interaction_id": ix.ID, "reason": "Owner must decide", "recommend": "Allow", "prior_decision": "none", "new_context": "new case"}
 			want := []visualLink{{Label: "Search", URL: "https://example.com/search"}, {Label: "API", URL: "https://example.com/api"}}
 			if legacy {
 				args["link"] = want[0].URL
@@ -104,23 +104,13 @@ func TestCardLinksEscalatePropagation(t *testing.T) {
 	}
 }
 
-func TestCardLinksReuseVisualPolicy(t *testing.T) {
-	links := normalizedCardLinks("https://example.com/old", []visualLink{{Label: " Labeled ", URL: "https://example.com/new"}, {Label: "Duplicate", URL: "https://example.com/new"}, {Label: "Bad", URL: "javascript:alert(1)"}})
-	if len(links) != 2 || links[0].Label != "Labeled" || links[1].URL != "https://example.com/old" {
-		t.Fatalf("unsafe or duplicate links: %+v", links)
-	}
-	if len(normalizedCardLinks("", nil)) != 0 {
-		t.Fatal("empty legacy card gained links")
-	}
-}
-
 func TestCardLinksTaskEscalation(t *testing.T) {
 	e := newRouteEnv(t, nil, true)
 	ix := askQuestion("linked-task", "worker-1")
 	e.raise(ix)
 	e.noticeWith("lead1", "interaction_id="+ix.ID)
 	links := []visualLink{{Label: "Search", URL: "https://example.com/search"}, {Label: "API", URL: "https://example.com/api"}}
-	if _, err := runJSON(t, e.s, "lead1", "ask_escalate", map[string]any{"todo_id": e.todo.ID, "reason": "Owner choice", "recommend": "Allow", "links": links}); err != nil {
+	if _, err := runJSON(t, e.s, "lead1", "ask_escalate", map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "todo_id": e.todo.ID, "reason": "Owner choice", "recommend": "Allow", "links": links}); err != nil {
 		t.Fatal(err)
 	}
 	shown := e.lastShown(ix.ID)

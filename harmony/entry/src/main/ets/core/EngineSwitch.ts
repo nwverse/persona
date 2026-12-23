@@ -1,8 +1,15 @@
+import { modelDisplayName } from './ModelDisplay.ts';
 // Pure logic for Agent Engine Switch (`pending_switch`, `apply_switch`, `engine_history`),
 // `<persona-context kind="engine-switch" ...>` divider parsing, read-only stretch slicing,
 // and `ModelChangeDivider` exchange boundary analysis. Strict ArkTS compatible.
 import type { TranscriptItem } from './Domain';
-import { legacyContextTag } from './WireCompatibility';
+import { legacyContextTag } from './WireCompatibility.ts';
+import {
+  normalizeDriverId,
+  parseDriverDescriptor,
+  resolveDriver
+} from './DriverDescriptor.ts';
+import type { DriverDescriptorWire } from './DriverDescriptor.ts';
 
 export const LAUNCHER_SWITCH_FEATURE: string = 'launcher_switch';
 export const ENGINE_SWITCH_FEATURE: string = 'engine_switch';
@@ -13,7 +20,42 @@ const LEADING_CONTEXT_TAG_RE: RegExp = new RegExp(
   '^<(persona-context|' + legacyContextTag + ')\\b([^>]*)>([\\s\\S]*?)<\\/(persona-context|' + legacyContextTag + ')>'
 );
 
-const SUPPORTED_ENGINES: readonly string[] = ['claude', 'codex', 'agy'];
+const VALID_ENGINE_ID_RE: RegExp = /^[A-Za-z0-9][A-Za-z0-9._:/-]*$/;
+
+/**
+ * Resolves an engine identifier for switch envelopes using optional catalog descriptors,
+ * built-in/static alias folding, and safe unknown-driver degradation (no closed allowlist).
+ */
+export function resolveEngineSwitchId(
+  raw: string,
+  catalog?: readonly (DriverDescriptorWire | string)[]
+): string {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return '';
+  const needle = normalizeDriverId(trimmed);
+  if (catalog && catalog.length > 0 && needle) {
+    for (let i = 0; i < catalog.length; i++) {
+      const entry = catalog[i];
+      if (typeof entry === 'string') {
+        if (normalizeDriverId(entry) === needle) return entry.trim().toLowerCase();
+      } else {
+        const parsed = parseDriverDescriptor(entry as Object);
+        if (!parsed) continue;
+        const candidateId = parsed.family || (parsed.ext_id || '').trim().toLowerCase() || (parsed.runtime_id || '').trim().toLowerCase();
+        if (candidateId && normalizeDriverId(candidateId) === needle) return candidateId;
+        if (parsed.display_name && normalizeDriverId(parsed.display_name) === needle) {
+          return candidateId || trimmed.toLowerCase();
+        }
+        if (parsed.aliases && parsed.aliases.some((alias: string) => normalizeDriverId(alias) === needle)) {
+          return candidateId || trimmed.toLowerCase();
+        }
+      }
+    }
+  }
+  const resolved = resolveDriver(trimmed);
+  if (resolved.knownCore || resolved.source === 'static') return resolved.id;
+  return VALID_ENGINE_ID_RE.test(trimmed) ? trimmed.toLowerCase() : '';
+}
 
 export interface PendingSwitchInfo {
   launcher: string;
@@ -35,6 +77,10 @@ export interface EngineSwitchContext {
   model: string;
   resumed: boolean;
   text: string;
+  handoffId?: string;
+  todoId?: string;
+  fromTier?: string;
+  toTier?: string;
 }
 
 export interface ParsedEngineSwitchText {
@@ -180,22 +226,41 @@ function readXmlAttr(attrsRaw: string, attrName: string): string {
   return m ? unescapeXmlAttr(m[1]).trim() : '';
 }
 
-export function engineSwitchOf(kind: string, attrsRaw: string, innerBody: string): EngineSwitchContext | undefined {
+export function engineSwitchOf(
+  kind: string,
+  attrsRaw: string,
+  innerBody: string,
+  collaborationRoles: boolean = false,
+  catalog?: readonly (DriverDescriptorWire | string)[]
+): EngineSwitchContext | undefined {
   if (kind !== ENGINE_SWITCH_KIND) return undefined;
-  const from = readXmlAttr(attrsRaw, 'from').toLowerCase();
-  const to = readXmlAttr(attrsRaw, 'to').toLowerCase();
-  if (!from || !to || from === to) return undefined;
-  if (!SUPPORTED_ENGINES.includes(from) || !SUPPORTED_ENGINES.includes(to)) return undefined;
+  const from = readXmlAttr(attrsRaw, 'from');
+  const to = readXmlAttr(attrsRaw, 'to');
+  if (!from || !to) return undefined;
   const model = readXmlAttr(attrsRaw, 'model');
   const resumed = readXmlAttr(attrsRaw, 'resumed') === '1';
-  return { from, to, model, resumed, text: innerBody.trim() };
+  const handoffId = readXmlAttr(attrsRaw, 'handoff_id');
+  const todoId = readXmlAttr(attrsRaw, 'todo_id');
+  const text = innerBody.trim();
+  if (collaborationRoles && handoffId && todoId) {
+    return { from, to, model, resumed, text, handoffId, todoId,
+      fromTier: readXmlAttr(attrsRaw, 'from_tier'), toTier: readXmlAttr(attrsRaw, 'to_tier') };
+  }
+  const resolvedFrom = resolveEngineSwitchId(from, catalog);
+  const resolvedTo = resolveEngineSwitchId(to, catalog);
+  if (!resolvedFrom || !resolvedTo || resolvedFrom === resolvedTo) return undefined;
+  return { from: resolvedFrom, to: resolvedTo, model, resumed, text };
 }
 
 /**
  * Extracts leading `<persona-context kind="engine-switch" ...>...</persona-context>` blocks from user prompt text
  * while preserving non-engine `<persona-context>` blocks (forwards/quotes/workspaces) verbatim for Compatibility.ts.
  */
-export function parseEngineSwitchText(input: string): ParsedEngineSwitchText {
+export function parseEngineSwitchText(
+  input: string,
+  collaborationRoles: boolean = false,
+  catalog?: readonly (DriverDescriptorWire | string)[]
+): ParsedEngineSwitchText {
   let remaining = input || '';
   let captured: EngineSwitchContext | undefined = undefined;
   const preservedPrefix: string[] = [];
@@ -208,7 +273,7 @@ export function parseEngineSwitchText(input: string): ParsedEngineSwitchText {
     const attrs = m[2];
     const body = m[3];
     const kind = readXmlAttr(attrs, 'kind');
-    const sw = tag === 'persona-context' ? engineSwitchOf(kind, attrs, body) : undefined;
+    const sw = tag === 'persona-context' ? engineSwitchOf(kind, attrs, body, collaborationRoles, catalog) : undefined;
     if (sw && !captured) {
       captured = sw;
     } else {
@@ -317,25 +382,7 @@ export function bareModel(raw: string): string {
 }
 
 export function replyModelName(raw: string): string {
-  const id = (raw || '').trim();
-  if (!id || id === '<synthetic>') return '';
-  const base = bareModel(id);
-  const claude = /^claude-([a-z]+)((?:-\d{1,2})*)(?:\[1m\])?$/i.exec(base);
-  if (claude) {
-    const family = claude[1].charAt(0).toUpperCase() + claude[1].slice(1).toLowerCase();
-    const version = claude[2].split('-').filter((p: string) => !!p).join('.');
-    const suffix = /\[1m\]$/i.test(base) ? ' (1M)' : '';
-    return [family, version].filter((p: string) => !!p).join(' ') + suffix;
-  }
-  if (/^gpt-/i.test(base)) {
-    return 'GPT-' + base.slice(4);
-  }
-  const gemini = /^gemini-([0-9.]+)-([a-z0-9-]+)/i.exec(base);
-  if (gemini) {
-    const variant = gemini[2].split('-').map((p: string) => p.charAt(0).toUpperCase() + p.slice(1)).join(' ');
-    return 'Gemini ' + gemini[1] + ' ' + variant;
-  }
-  return base;
+  return modelDisplayName(raw);
 }
 
 export function normalizeReplyModel(raw: string): string {

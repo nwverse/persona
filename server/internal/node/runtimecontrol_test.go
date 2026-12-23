@@ -1,3 +1,5 @@
+//go:build !node_shard || node_runtime
+
 package node
 
 import (
@@ -14,21 +16,6 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
-
-// paseoEngineHello is the Paseo runtime with a launcher per provider, the phone's modes and session takeovers.
-func paseoEngineHello() map[string]any {
-	h := paseoHello()
-	h["caps"] = map[string]any{"start": true, "send": true, "interrupt": true, "rename": true, "close": true, "modes": true, "resume": true}
-	h["launchers"] = []map[string]any{
-		{"name": "paseo-claude", "agent": "claude", "model": "Opus 5.5", "models": []map[string]any{
-			{"id": "claude-opus-5-5", "name": "Opus 5.5", "default": true, "efforts": []string{"low", "high", "max", "turbo"}},
-			{"id": "", "name": "no id"}}},
-		{"name": "paseo-codex", "agent": "paseo", "model": "GPT"},
-		{"name": "bad name!", "agent": "claude"},
-		{"name": "paseo-claude", "agent": "claude"},
-	}
-	return h
-}
 
 // A runtime running several agents offers a launcher for each, with its agent and models; what the form chose with
 // one reaches the runtime when the session starts; runtime.launchers replaces them.
@@ -341,7 +328,7 @@ func TestEngineRuntimeAnExtensionsResumeOfAnUnlistedAgent(t *testing.T) {
 		t.Fatal(err)
 	}
 	work := mkdir(t, filepath.Join(n.home, "errands"))
-	charts := mkdir(t, filepath.Join(identity.HealthDir(n.home), "charts"))
+	charts := mkdir(t, filepath.Join(identity.HealthDir(n.home), "work", "charts"))
 	host := dialRuntime(t, n, paseoEngineHello())
 	host.answer = func(method string, params json.RawMessage) (any, error) {
 		var p struct {
@@ -653,5 +640,96 @@ func TestRuntimeManualQuotaRefreshFlagIsForwarded(t *testing.T) {
 	}
 	if !refresh {
 		t.Fatal("explicit quota refresh was not forwarded to the runtime")
+	}
+}
+
+func TestRuntimeLauncherPromptOptionalPreservedOnHelloLauncher(t *testing.T) {
+	n, _ := runtimeNode(t)
+	h := paseoEngineHello()
+	h["launcher"] = "paseo-codex"
+	h["launcher_model"] = "GPT-Override"
+	h["launchers"] = []map[string]any{
+		{"name": "paseo-claude", "agent": "claude"},
+		{"name": "paseo-codex", "agent": "codex", "model": "GPT", "prompt_optional": true, "auto_accept": true},
+	}
+	dialRuntime(t, n, h)
+	enablePaseo(n)
+
+	raw, err := nodeCall(t, n, "launchers.list", map[string]any{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var res struct {
+		Launchers []proto.Launcher `json:"launchers"`
+	}
+	if err := json.Unmarshal(raw, &res); err != nil {
+		t.Fatal(err)
+	}
+	var found bool
+	for _, l := range res.Launchers {
+		if l.Source == "paseo" && l.Name == "paseo-codex" {
+			found = true
+			if !l.PromptOptional || !l.AutoAccept || l.Model != "GPT-Override" || l.Agent != "codex" {
+				t.Fatalf("paseo-codex launcher = %+v, want PromptOptional=true AutoAccept=true Model=GPT-Override Agent=codex", l)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("paseo-codex missing from launchers.list: %s", raw)
+	}
+}
+
+func TestCleanLaunchersDropsEmptyEfforts(t *testing.T) {
+	got := cleanLaunchers([]runtimeLauncher{{
+		Name:  "paseo-claude",
+		Agent: "claude",
+		Models: []proto.AgentModel{{
+			ID:      "claude-opus-5-5",
+			Efforts: []string{"", "low", "", "high", "turbo"},
+		}},
+	}})
+	if len(got) != 1 || len(got[0].Models) != 1 {
+		t.Fatalf("cleanLaunchers = %+v, want 1 launcher with 1 model", got)
+	}
+	want := []string{"low", "high"}
+	if gotEfforts := got[0].Models[0].Efforts; len(gotEfforts) != len(want) || gotEfforts[0] != want[0] || gotEfforts[1] != want[1] {
+		t.Fatalf("cleaned efforts = %q, want %q", gotEfforts, want)
+	}
+}
+
+func TestLiveRuntimeModelsHandlesNonIdentifierLauncherNameWithoutPanic(t *testing.T) {
+	n, _ := runtimeNode(t)
+	h := paseoEngineHello()
+	h["caps"].(map[string]any)["models"] = true
+	host := dialRuntime(t, n, h)
+	enablePaseo(n)
+
+	host.mu.Lock()
+	host.answer = func(method string, _ json.RawMessage) (any, error) {
+		if method == "launchers.models" {
+			return proto.LauncherModels{
+				Models: []proto.AgentModel{
+					{ID: "m1", Name: "Model 1", Efforts: []string{"", "low", "high", "turbo"}},
+					{ID: "", Name: "dropped"},
+				},
+			}, nil
+		}
+		return map[string]any{"ok": true}, nil
+	}
+	host.mu.Unlock()
+
+	rc := n.runtimeOf("paseo-claude")
+	if rc == nil {
+		t.Fatal("missing paseo runtime connection")
+	}
+	got, err := n.liveRuntimeModels(context.Background(), rc, "bad name!", "bad name!", false, proto.LauncherModels{Agent: "paseo"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Agent != "paseo" || len(got.Models) != 1 || got.Models[0].ID != "m1" {
+		t.Fatalf("models = %+v, want agent=paseo and single m1 model", got)
+	}
+	if e := got.Models[0].Efforts; len(e) != 2 || e[0] != "low" || e[1] != "high" {
+		t.Fatalf("efforts = %q, want [low high]", e)
 	}
 }

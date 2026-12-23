@@ -15,15 +15,20 @@ vi.mock("../../lib/store", async (orig) => {
   };
 });
 vi.mock("../../lib/router", async (orig) => ({ ...(await orig<typeof import("../../lib/router")>()), navigate: vi.fn() }));
+vi.mock("../../lib/sessions", async (orig) => {
+  const real = await orig<typeof import("../../lib/sessions")>();
+  return { ...real, useCompleteAgentSessions: vi.fn(real.useCompleteAgentSessions) };
+});
 vi.mock("../../ui/atoms", async (orig) => ({ ...(await orig<typeof import("../../ui/atoms")>()), toast: vi.fn() }));
 
 import { initI18n } from "../../i18n";
 import { recording } from "./module";
 import { setToken } from "../../lib/api";
 import { navigate } from "../../lib/router";
+import { useCompleteAgentSessions } from "../../lib/sessions";
 import type { Machine, Session } from "../../lib/types";
 import { toast } from "../../ui/atoms";
-import { handoffProblem, lastHandoff, meetingAgents, RecordingHandoffDialog, RecordingHandoffRow, type MeetingHandoff } from "./RecordingHandoff";
+import { handoffProblem, lastHandoff, meetingAgents, RecordingHandoffDialog, RecordingHandoffRow, useRecordingHandoff, type MeetingHandoff } from "./RecordingHandoff";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 type Request = { url: string; init: RequestInit; resolve: (value: Response) => void };
@@ -121,6 +126,11 @@ describe("handing a meeting to an Agent on the web (#8852)", () => {
     expect(radios()).toHaveLength(0);
     expect(document.querySelector('[role="status"]')?.textContent).toBe("No matching Agents");
     expect(button("Send").disabled).toBe(true);
+    // every word, in any order, in what the row shows; never its folder, which it doesn't show (#26991)
+    setQuery("code");
+    expect(radios()).toHaveLength(0);
+    setQuery("mac REVIEWER");
+    expect(radios().map((r) => r.textContent)).toEqual([expect.stringContaining("Delivery reviewer")]);
     setQuery("  RELEASE WORKSPACE  ");
     expect(radios()).toHaveLength(1);
     expect(radios()[0].textContent).toContain("Delivery reviewer");
@@ -179,6 +189,59 @@ describe("handing a meeting to an Agent on the web (#8852)", () => {
     await render({ again: handoff({ session_id: "board", title: "Data board", transcript: true, state: "failed", problem: "send_failed" }) });
     expect(radios()[1].getAttribute("aria-checked")).toBe("true");
     expect(document.querySelector<HTMLInputElement>("[data-testid=handoff-transcript]")!.checked).toBe(true);
+  });
+
+  it("ignores rapid duplicate submits before React commits busy state", async () => {
+    await render();
+    const area = document.querySelector<HTMLTextAreaElement>("textarea")!;
+    await act(async () => {
+      area.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", metaKey: true, bubbles: true }));
+      area.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", metaKey: true, bubbles: true }));
+    });
+    expect(requests).toHaveLength(1);
+    const kept = handoff();
+    await reply({ handoff: kept });
+    expect(done).toHaveBeenCalledTimes(1);
+    expect(closed).toHaveBeenCalledTimes(1);
+  });
+
+  it("suppresses onDone and onClose when unmounted while a hand-off is in flight", async () => {
+    await render();
+    await act(async () => button("Send").click());
+    expect(requests).toHaveLength(1);
+    await act(async () => root.unmount());
+    await reply({ handoff: handoff() });
+    expect(done).not.toHaveBeenCalled();
+    expect(closed).not.toHaveBeenCalled();
+  });
+
+  it("scopes locally recorded hand-offs in useRecordingHandoff to the active recording id", async () => {
+    let latest: MeetingHandoff | null = null;
+    let setMade: ((h: MeetingHandoff | null) => void) | null = null;
+    function Probe({ recId, meta }: { recId: string; meta?: Record<string, unknown> }) {
+      const h = useRecordingHandoff(meta, false, recId);
+      latest = h.latest;
+      setMade = h.setMade;
+      return null;
+    }
+    await act(() => root.render(<Probe recId="rec-a" />));
+    const hA = handoff({ id: "h-a" });
+    await act(() => setMade!(hA));
+    expect(latest).toEqual(hA);
+    await act(() => root.render(<Probe recId="rec-b" />));
+    expect(latest).toBeNull();
+  });
+
+  it("asks for the complete roster only while the meeting can be handed over", async () => {
+    // that hook starts the roster's read at once, whatever page is open (views/SidebarCompleteSessions.test.tsx)
+    function Probe({ canHand }: { canHand: boolean }) {
+      useRecordingHandoff(undefined, canHand);
+      return null;
+    }
+    await act(() => root.render(<Probe canHand={false} />));
+    expect(useCompleteAgentSessions).toHaveBeenLastCalledWith(false);
+    await act(() => root.render(<Probe canHand />));
+    expect(useCompleteAgentSessions).toHaveBeenLastCalledWith(true);
   });
 });
 

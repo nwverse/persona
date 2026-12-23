@@ -34,12 +34,18 @@ import (
 // `personad ext …` is the same, and so is `personad plugin …` (its name before #1844).
 
 const extensionUsage = `usage: personad extension <command> (also: personad ext, personad plugin)
+  drain [--resume | --status | --recording-writer <legacy|candidate>] [--manager <id>] [--timeout 30s] [--id <ext>] [--json]
+                                    pause background work, resume it or inspect cutover safety
   list                              the extensions and their state
   show <id>                         one extension: permissions, settings, secrets set or not
-  install <source> [--yes]          install (source: a directory, dir:/p, file:/p.tar.gz | .zip,
+  install <source> [--yes] [--discard-retained]
+                                    install (source: a directory, dir:/p, file:/p.tar.gz | .zip,
                                     https://…/p.tar.gz#sha256=<hex>, remote:rpc=/p.sock,http=/q.sock);
                                     shows what it may do and asks first unless --yes
+                                    --discard-retained permanently deletes saved data and backups on a fresh install
   upgrade <id> <source> [--yes]     a newer version of an installed extension
+  upgrade <id> --approve-builtin [--yes]
+                                    approve new permissions for an updated built-in extension
   rollback <id>                     back to the version before the last upgrade
   attach <id> remote:rpc=/p.sock,http=/q.sock
                                     reach an installed package's program, running on its own at the same version, on
@@ -54,7 +60,8 @@ const extensionUsage = `usage: personad extension <command> (also: personad ext,
   config <id> key=value …           set settings (a value is JSON when it parses, text otherwise)
   secret <id> <name>                set a secret, read from stdin (never an argument)
   secret <id> <name> --delete
-  uninstall <id> [--keep-data] [--cascade] [--members]
+  uninstall <id> [--keep-data | --purge] [--cascade] [--members]
+                                    --purge also deletes data kept after a previous uninstall
                                     --members: a pack's members go with it
   market list                       the extension markets this hub reads
   market add <spec> [--token] [--key=ed25519:…]
@@ -112,11 +119,17 @@ func ExtensionCommand(ctx context.Context, args []string, stdin io.Reader, stdou
 	}
 	positional := inv.positional // as many as extensionCommandArgs allows
 	if inv.writes {
-		if err := checkExtensionTarget(l, stdout, c, inv); err != nil {
+		target := stdout
+		if args[0] == "drain" && flag("--json") {
+			target = stderr
+		}
+		if err := checkExtensionTarget(l, target, c, inv); err != nil {
 			return err
 		}
 	}
 	switch args[0] {
+	case "drain":
+		return c.drain(ctx, inv, stdout)
 	case "dev":
 		return c.dev(ctx, dirArg(positional), stdout, stderr)
 	case "list":
@@ -152,6 +165,9 @@ func ExtensionCommand(ctx context.Context, args []string, stdin io.Reader, stdou
 		fmt.Fprintln(stdout, string(b))
 		return nil
 	case "install", "upgrade":
+		if args[0] == "upgrade" && flag("--approve-builtin") {
+			return c.approveBuiltin(ctx, positional[0], flag("--yes"), stdin, stdout)
+		}
 		upgrade, source := "", ""
 		if args[0] == "upgrade" {
 			upgrade, source = positional[0], positional[1]
@@ -167,7 +183,7 @@ func ExtensionCommand(ctx context.Context, args []string, stdin io.Reader, stdou
 			if err := c.do(ctx, "POST", "/api/v1/extensions/-/catalog/preview", map[string]string{"market": market, "extension": id, "plugin": id}, &pv); err != nil {
 				return err
 			}
-			if pv.Upgrade {
+			if args[0] == "install" && pv.Upgrade {
 				upgrade = pv.Manifest.ID
 				if pv.RenameFrom != "" {
 					upgrade = pv.RenameFrom
@@ -184,6 +200,12 @@ func ExtensionCommand(ctx context.Context, args []string, stdin io.Reader, stdou
 		var d ExtensionDetail
 		body := map[string]any{"preview_id": pv.ID, "permissions_digest": pv.Digest, "bundle": bundleRefs(&pv)}
 		path := "/api/v1/extensions/-/install"
+		if flag("--discard-retained") {
+			if upgrade != "" {
+				return extension.ErrIdentity
+			}
+			body["discard_retained"] = true
+		}
 		if upgrade != "" {
 			path = "/api/v1/extensions/" + url.PathEscape(upgrade) + "/-/upgrade"
 		}
@@ -472,16 +494,16 @@ func ExtensionCommand(ctx context.Context, args []string, stdin io.Reader, stdou
 		fmt.Fprintln(stdout, idStatus(l, d))
 		return nil
 	case "uninstall":
-		q := url.Values{}
-		for f, k := range map[string]string{"--keep-data": "keep_data", "--cascade": "cascade", "--members": "members"} {
+		q := url.Values{"keep_data": {"1"}}
+		if flag("--purge") {
+			q.Set("keep_data", "0")
+		}
+		for f, k := range map[string]string{"--cascade": "cascade", "--members": "members"} {
 			if flag(f) {
 				q.Set(k, "1")
 			}
 		}
-		path := "/api/v1/extensions/" + url.PathEscape(positional[0]) + "/-/"
-		if len(q) > 0 {
-			path += "?" + q.Encode()
-		}
+		path := "/api/v1/extensions/" + url.PathEscape(positional[0]) + "/-/?" + q.Encode()
 		var out struct {
 			Warnings []string `json:"warnings"`
 		}
@@ -544,14 +566,15 @@ func extensionWrite(min, max int, options ...string) extensionArgs {
 // extensionCommandArgs are the hub commands and their arguments; `audit` parses its own, and new / test / pack need
 // no hub.
 var extensionCommandArgs = map[string]extensionArgs{
+	"drain":           {options: []string{"--resume", "--status", "--json"}, valueOptions: append(slices.Clone(extensionTargetOptions), "--id", "--timeout", "--manager", "--recording-writer")},
 	"list":            {},
 	"upgrades":        {},
 	"show":            {min: 1, max: 1},
 	"rollback":        extensionWrite(1, 1),
 	"attach":          extensionWrite(2, 2),
 	"detach":          extensionWrite(1, 1),
-	"install":         extensionWrite(1, 1, "--yes"),
-	"upgrade":         extensionWrite(2, 2, "--yes"),
+	"install":         extensionWrite(1, 1, "--yes", "--discard-retained"),
+	"upgrade":         extensionWrite(1, 2, "--yes", "--approve-builtin"),
 	"enable":          extensionWrite(1, 1, "--cascade"),
 	"disable":         extensionWrite(1, 1, "--cascade"),
 	"restart":         extensionWrite(1, 1),
@@ -559,7 +582,7 @@ var extensionCommandArgs = map[string]extensionArgs{
 	"auth":            {min: 1, max: 2, valueOptions: extensionTargetOptions, writesWhen: extensionAuthWrites},
 	"config":          extensionWrite(2, -1),
 	"secret":          extensionWrite(2, 2, "--delete"),
-	"uninstall":       extensionWrite(1, 1, "--keep-data", "--cascade", "--members"),
+	"uninstall":       extensionWrite(1, 1, "--keep-data", "--purge", "--cascade", "--members"),
 	"search":          {max: -1},
 	"auto-upgrade":    extensionWrite(1, 2),
 	"dev":             extensionWrite(0, 1),
@@ -645,15 +668,52 @@ func checkExtensionArgs(args []string) (extensionInvocation, error) {
 			return inv, mistake("%q and %q do not go together", inv.options[0], a)
 		}
 	}
+	if name == "uninstall" && slices.Contains(inv.options, "--purge") && slices.Contains(inv.options, "--keep-data") {
+		return inv, mistake("--keep-data and --purge do not go together")
+	}
 	inv.writes = spec.writes
+	if name == "drain" {
+		inv.writes = !inv.hasOption("--status")
+		if manager, ok := inv.value("--manager"); ok && strings.TrimSpace(manager) == "" {
+			return inv, mistake("--manager needs a value")
+		}
+		if inv.hasOption("--resume") && inv.hasOption("--status") {
+			return inv, mistake("--resume and --status do not go together")
+		}
+		if id, ok := inv.value("--id"); ok && strings.TrimSpace(id) == "" {
+			return inv, mistake("--id needs a value")
+		}
+		if writer, ok := inv.value("--recording-writer"); ok {
+			if writer != "legacy" && writer != "candidate" {
+				return inv, mistake("--recording-writer must be legacy or candidate")
+			}
+			if inv.hasOption("--resume") || inv.hasOption("--status") {
+				return inv, mistake("--recording-writer is mutually exclusive with --resume and --status")
+			}
+			if id, _ := inv.value("--id"); id != recordingExtensionID {
+				return inv, mistake("--recording-writer requires --id recording")
+			}
+			if manager, _ := inv.value("--manager"); strings.TrimSpace(manager) == "" {
+				return inv, mistake("--recording-writer requires an explicit --manager")
+			}
+		}
+	}
 	if spec.writesWhen != nil {
 		inv.writes = spec.writesWhen(inv.positional)
 	}
-	if len(inv.positional) < spec.min {
+	minArgs, maxArgs := spec.min, spec.max
+	if name == "upgrade" {
+		if inv.hasOption("--approve-builtin") {
+			maxArgs = 1
+		} else {
+			minArgs = 2
+		}
+	}
+	if len(inv.positional) < minArgs {
 		return inv, errors.New(usage)
 	}
-	if spec.max >= 0 && len(inv.positional) > spec.max {
-		return inv, mistake("unexpected argument %q", inv.positional[spec.max])
+	if maxArgs >= 0 && len(inv.positional) > maxArgs {
+		return inv, mistake("unexpected argument %q", inv.positional[maxArgs])
 	}
 	return inv, nil
 }
@@ -739,6 +799,37 @@ func sameHub(actual, expected string) bool {
 		return false
 	}
 	return strings.EqualFold(actualHost, expectedHost) && actualPort == expectedPort
+}
+
+// approveBuiltin reviews and confirms a built-in extension's pending permission expansion.
+func (c *extensionClient) approveBuiltin(ctx context.Context, id string, yes bool, stdin io.Reader, stdout io.Writer) error {
+	l := c.l()
+	var current ExtensionDetail
+	if err := c.do(ctx, "GET", "/api/v1/extensions/"+url.PathEscape(id)+"/-/", nil, &current); err != nil {
+		return err
+	}
+	if current.PendingDigest == "" {
+		return errors.New(i18n.T(l, "extmgr-cli.no_pending_builtin", i18n.Args{"id": id}))
+	}
+	to := cmp.Or(current.PendingVersion, current.Version)
+	fmt.Fprintln(stdout, i18n.T(l, "extmgr-cli.preview_upgrade", i18n.Args{"id": current.ID, "from": current.Version, "to": to}))
+	fmt.Fprintln(stdout, i18n.T(l, "extmgr-cli.preview_more_permissions"))
+	for _, perm := range current.PendingPermissions {
+		fmt.Fprintln(stdout, "  · "+i18n.T(l, "extmgr-cli.preview_permission", i18n.Args{"title": perm.Title, "detail": perm.Detail}))
+	}
+	if !yes && !confirm(l, stdin, stdout) {
+		return errors.New(i18n.T(l, "extmgr-cli.builtin_approve_declined"))
+	}
+	var updated ExtensionDetail
+	body := map[string]any{"approve_builtin": true, "permissions_digest": current.PendingDigest}
+	if err := c.do(ctx, "POST", "/api/v1/extensions/"+url.PathEscape(id)+"/-/upgrade", body, &updated); err != nil {
+		return err
+	}
+	fmt.Fprintln(stdout, i18n.T(l, "extmgr-cli.installed", i18n.Args{"id": updated.ID, "version": updated.Version, "status": updated.Status}))
+	if len(updated.NeedsSetup) > 0 {
+		fmt.Fprintln(stdout, i18n.T(l, "extmgr-cli.needs_setup", i18n.Args{"list": cliList(l, updated.NeedsSetup)}))
+	}
+	return nil
 }
 
 // printPreview is what an install or upgrade will do, in l (the hub wrote the permission lines and warnings in the
@@ -900,14 +991,14 @@ func (c *extensionClient) call(ctx context.Context, method, path string, body, o
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Authorization", "Bearer "+c.cfg.Token)
+	req.Header = managerconf.CLIHubHeaders(req.URL.Path, c.cfg.Token)
 	req.Header.Set("Content-Type", "application/json")
 	// The hub's text (errors, permission lines, statuses it words) comes in the terminal's language, not the user
 	// language an app last set (#5520).
 	req.Header.Set("Accept-Language", string(c.l()))
 	transport := &http.Transport{Proxy: nil, DialContext: managerconf.CLIDial}
 	defer transport.CloseIdleConnections()
-	client := &http.Client{Timeout: 10 * time.Minute, Transport: transport} // a download may take a while
+	client := &http.Client{Timeout: maxDrainTimeout + 5*time.Second, Transport: transport} // a download may take a while
 	res, err := client.Do(req)
 	if err != nil {
 		var ne *net.OpError
@@ -995,4 +1086,85 @@ func signatureLabel(l i18n.Lang, s MarketSignatureView) string {
 		return i18n.T(l, "extmgr-cli.signature_key_changed", i18n.Args{"key": s.KeyID})
 	}
 	return i18n.T(l, "extmgr-cli.signature_unsigned")
+}
+
+func (c *extensionClient) drain(ctx context.Context, inv extensionInvocation, out io.Writer) error {
+	timeout := defaultDrainTimeout
+	if raw, ok := inv.value("--timeout"); ok {
+		d, err := time.ParseDuration(raw)
+		if err != nil || d < time.Millisecond || d > maxDrainTimeout {
+			return errors.New("drain timeout must be between 1ms and 10m")
+		}
+		timeout = d
+	}
+	req := ExtensionDrainRequest{Action: extension.DrainActionDrain, TimeoutMS: int(timeout.Milliseconds())}
+	if inv.hasOption("--resume") {
+		req.Action = extension.DrainActionResume
+	}
+	id, ok := inv.value("--id")
+	if ok {
+		req.ExtensionIDs = drainIDs([]string{id})
+	}
+	if writer, writerSet := inv.value("--recording-writer"); writerSet {
+		req.RecordingWriter = writer
+	}
+	var report ExtensionDrainReport
+	ctx, cancel := context.WithTimeout(ctx, timeout+2*time.Second)
+	defer cancel()
+	query := url.Values{}
+	if manager, named := inv.value("--manager"); named {
+		query.Set("manager", manager)
+	}
+	if inv.hasOption("--status") {
+		query.Set("timeout_ms", strconv.Itoa(req.TimeoutMS))
+		if ok {
+			query.Set("id", id)
+		}
+		if err := c.do(ctx, "GET", "/api/v1/extensions/-/drain-status?"+query.Encode(), nil, &report); err != nil {
+			return err
+		}
+	} else {
+		path := "/api/v1/extensions/-/drain"
+		if len(query) > 0 {
+			path += "?" + query.Encode()
+		}
+		if err := c.do(ctx, "POST", path, req, &report); err != nil {
+			return err
+		}
+	}
+	if inv.hasOption("--json") {
+		if err := json.NewEncoder(out).Encode(report); err != nil {
+			return err
+		}
+	} else if report.RecordingTrial != nil {
+		fmt.Fprintf(out, "recording_writer=%s previous=%s restart_required=%t saved_revision=%d\n",
+			report.RecordingTrial.Mode, report.RecordingTrial.Previous, report.RecordingTrial.RestartRequired,
+			report.RecordingTrial.SavedRevision)
+	} else {
+		for _, item := range report.Extensions {
+			fmt.Fprintf(out, "%s supported=%t drained=%t resumed=%t safe=%t committing=%t detail=%q error=%q\n", item.ID, item.Supported, item.Result.Drained, item.Result.Resumed, item.Result.SafeToCutover, item.Result.Committing, item.Result.Detail, item.Error)
+		}
+		fmt.Fprintf(out, "all_safe=%t timed_out=%t\n", report.AllSafe, report.TimedOut)
+	}
+	if writer, writerSet := inv.value("--recording-writer"); writerSet {
+		if report.RecordingTrial == nil || report.RecordingTrial.Mode != writer || !report.RecordingTrial.RestartRequired {
+			return errors.New("server did not complete the explicit recording writer trial protocol")
+		}
+		return nil
+	}
+	if inv.hasOption("--resume") {
+		if report.TimedOut {
+			return errors.New("extension resume timed out")
+		}
+		for _, item := range report.Extensions {
+			if item.Error != "" || item.Supported && !item.Result.Resumed {
+				return fmt.Errorf("extension %s did not resume", item.ID)
+			}
+		}
+		return nil
+	}
+	if !report.AllSafe {
+		return errors.New("extensions are not safe to cut over")
+	}
+	return nil
 }

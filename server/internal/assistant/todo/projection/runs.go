@@ -2,6 +2,7 @@ package projection
 
 import (
 	"cmp"
+	"slices"
 	"strings"
 	"time"
 
@@ -21,8 +22,8 @@ const (
 	usageLimitGrace            = 10 * time.Minute // a usage limit still holds this long past its reset
 	retryGrace                 = 5 * time.Minute  // a scheduled retry still counts this long past its wake_at (the hub's wakeGrace)
 	prFreshFor                 = 15 * time.Minute // PR facts count this long after they were checked
-	pendingReviewEscalateAfter = 24 * time.Hour   // todos_v2: pending_review stays in working this long, then surfaces to needs_you
-	canWaitEscalateAfter       = 48 * time.Hour   // todos_v2: non-critical can_wait decisions age into active needs_you after this long
+	pendingReviewEscalateAfter = 24 * time.Hour   // pending_review stays in working this long, then surfaces to needs_you
+	canWaitEscalateAfter       = 48 * time.Hour   // non-critical can_wait decisions age into active needs_you after this long
 	stoppedFollowupAfter       = time.Hour        // unfinished stops need follow-up only after a full hour
 )
 
@@ -48,11 +49,12 @@ const (
 // pending card it asks by (asksBefore; nil: none the hub holds). s and card point into the facts: a session is 1.5 KB,
 // and every read of the list makes a run of each active link.
 type run struct {
-	link  Agent
-	s     *proto.Session
-	found bool
-	kind  runKind
-	card  *proto.Interaction
+	link     Agent
+	s        *proto.Session
+	found    bool
+	orphaned bool
+	kind     runKind
+	card     *proto.Interaction
 }
 
 // noSession is the session of a run the hub does not list: the zero session, never written.
@@ -133,12 +135,13 @@ func linkedParkCard(f *Facts, a Agent) *proto.Interaction {
 // its session. A released, archived or deleted worker with the park's exact pending card remains for that request.
 func activeRuns(f *Facts, now time.Time) []run {
 	var out []run
+	orphaned := f.OrphanReason == "closed" || f.OrphanReason == "error"
 	for _, a := range f.Agents {
 		linked := linkedParkCard(f, a)
 		if (a.ReleasedAt != nil || a.DismissedAt != nil || a.StartError != "") && linked == nil {
 			continue // a run whose start failed counts as stopped
 		}
-		r := run{link: a, s: &noSession}
+		r := run{link: a, s: &noSession, orphaned: orphaned}
 		for i := range f.Sessions {
 			if s := &f.Sessions[i]; s.MachineID == a.MachineID && s.SessionID == a.SessionID {
 				r.s, r.found = s, true
@@ -193,11 +196,24 @@ func activeRuns(f *Facts, now time.Time) []run {
 			// Every pending card on this run (direct or folded) went to its supervising conversation (or Persona
 			// decides whether to answer it): Persona's work until that conversation passes it up, not the owner's.
 			r.kind = runPersona
-		} else if r.card == nil && r.kind == runAsks && r.s.Work != nil && string(r.s.Work.InteractionID) == parkInteractionID(f, a) {
+		} else if r.card == nil && r.kind == runAsks && r.s.Work != nil && r.s.Work.InteractionID != "" &&
+			string(r.s.Work.InteractionID) == parkInteractionID(f, a) {
 			// The exact linked card is gone; this is its stale session state, not a new owner question.
 			r.kind = runIdle
 		}
 		out = append(out, r)
+	}
+	if id := parkEvidenceInteractionID(f); id != "" && !slices.ContainsFunc(out, func(r run) bool {
+		return r.card != nil && r.card.ID == id
+	}) {
+		for i := range f.Interactions {
+			card := &f.Interactions[i]
+			if card.ID == id && !card.Delegating {
+				out = append(out, run{link: Agent{MachineID: card.MachineID, SessionID: card.SessionID, Title: f.Title},
+					s: &proto.Session{StateSince: card.CreatedAt, Asks: f.Supervision.Parked.Reason}, kind: runAsks, card: card})
+				break
+			}
+		}
 	}
 	return out
 }
@@ -216,7 +232,7 @@ func asksBefore(c, d *proto.Interaction) bool {
 }
 
 func externalRunActive(f *Facts) bool {
-	return f.TodosV2 && f.ExternalRun != nil &&
+	return f.ExternalRun != nil &&
 		(f.ExternalRun.Status == assistantwire.TodoExternalRunStatusRunning || f.ExternalRun.Status == assistantwire.TodoExternalRunStatusWaiting)
 }
 
@@ -227,7 +243,7 @@ func (r *reading) externalRunWorkLine(p *placement) {
 
 // externalRunWaits: the bound external run waits on the owner (a choice or permission card in the outside runner).
 func externalRunWaits(f *Facts) bool {
-	return f.TodosV2 && f.ExternalRun != nil && f.ExternalRun.Status == assistantwire.TodoExternalRunStatusWaiting
+	return f.ExternalRun != nil && f.ExternalRun.Status == assistantwire.TodoExternalRunStatusWaiting
 }
 
 // externalRunAsk files a waiting external run under Needs you as the asking Agent: reason and line agent_asks, with
@@ -243,7 +259,7 @@ func (r *reading) externalRunAsk(p *placement) {
 // externalRunEndLine: a failed or cancelled external run's line names the run and, when the runner gave one, why
 // (its summary, e.g. a usage limit or an offline computer) as reason.
 func (r *reading) externalRunEndLine(p *placement) {
-	if run := r.f.ExternalRun; r.f.TodosV2 && run != nil &&
+	if run := r.f.ExternalRun; run != nil &&
 		(run.Status == assistantwire.TodoExternalRunStatusFailed || run.Status == assistantwire.TodoExternalRunStatusCancelled) {
 		p.Line = line(assistantwire.TodoLineKeyFinished, assistantwire.TodoLineArgRun, run.Source,
 			assistantwire.TodoLineArgReason, run.Summary)
@@ -268,9 +284,9 @@ func runReading(r run, now time.Time) runKind {
 		return runPersona
 	case st == proto.StateWorking && !s.BackgroundWorking:
 		return runRunning
-	case runningBackground(s):
+	case runningBackground(s) && (!r.orphaned || st == proto.StateWorking || s.Status == proto.StatusWorking):
 		return runBackground
-	case s.Work != nil && s.Work.Phase == proto.WorkWorking:
+	case !r.orphaned && s.Work != nil && s.Work.Phase == proto.WorkWorking:
 		return runRunning
 	case usageLimited(s, now):
 		return runLimited
@@ -300,7 +316,7 @@ func runReading(r run, now time.Time) runKind {
 
 // A generic blocked/external hint is not execution. Keep actual background and child work distinct from it.
 func runningBackground(s proto.Session) bool {
-	if s.BackgroundWorking || len(s.Background) > 0 || s.Children().Working > 0 {
+	if s.BackgroundWorking || s.BlockingBackgroundCount() > 0 || s.Children().Working > 0 {
 		return true
 	}
 	for _, a := range s.Subagents {
@@ -504,7 +520,7 @@ func lastActivity(f *Facts, now time.Time) time.Time {
 	if f.Ask != nil {
 		last = later(last, &f.Ask.AskedAt)
 	}
-	if f.TodosV2 && f.ExternalRun != nil {
+	if f.ExternalRun != nil {
 		last = later(last, &f.ExternalRun.UpdatedAt)
 	}
 	last = later(last, f.RestoredAt)
@@ -565,7 +581,7 @@ func pendingReviewSince(f *Facts) time.Time {
 	return f.Supervision.UpdatedAt
 }
 
-// pendingReviewSLADuration returns the effective pending_review quiet window under todos_v2=true.
+// pendingReviewSLADuration returns the effective pending_review quiet window.
 // ok is false when quiet sinking is disabled (surfaces immediately to needs_you).
 func pendingReviewSLADuration(f *Facts) (time.Duration, bool) {
 	if f.PendingReviewSLADisabled {
@@ -577,7 +593,7 @@ func pendingReviewSLADuration(f *Facts) (time.Duration, bool) {
 	return pendingReviewEscalateAfter, true
 }
 
-// canWaitSLADuration returns the effective can_wait auto-escalation window under todos_v2=true.
+// canWaitSLADuration returns the effective can_wait auto-escalation window.
 // ok is false when auto-escalation is disabled (can_wait never ages into active needs_you).
 func canWaitSLADuration(f *Facts) (time.Duration, bool) {
 	if f.CanWaitSLADisabled {
@@ -587,6 +603,40 @@ func canWaitSLADuration(f *Facts) (time.Duration, bool) {
 		return time.Duration(f.CanWaitSLAHours) * time.Hour, true
 	}
 	return canWaitEscalateAfter, true
+}
+
+// BriefingHolds answers, for each to-do id, whether its decision held for a briefing still stands at clock() under an
+// SLA of hours (0: aging disabled) and when that hold ends. It copies what it needs from asks when called (held gives
+// an ask's asked-at time and whether it is held for a briefing), under the caller's lock on the acceptance book, so
+// answering later takes no lock (#39237). loaded false, a book that could not be read, holds nothing.
+func BriefingHolds[A any](loaded bool, asks map[string]A, held func(A) (time.Time, bool), hours int, clock func() time.Time) func(string) (bool, time.Time) {
+	asked := map[string]time.Time{}
+	for id, a := range asks {
+		if at, ok := held(a); loaded && ok {
+			asked[id] = at
+		}
+	}
+	return func(id string) (bool, time.Time) {
+		at, ok := asked[id]
+		if !ok {
+			return false, time.Time{}
+		}
+		return CanWaitHeld(at, clock(), hours, hours == 0)
+	}
+}
+
+// CanWaitHeld reports whether a can_wait decision asked at askedAt retains its deferred urgency at now, and the
+// finite SLA deadline that ends it. The projection and conversation work share this rule.
+func CanWaitHeld(askedAt, now time.Time, hours int, disabled bool) (bool, time.Time) {
+	if disabled {
+		return true, time.Time{}
+	}
+	duration := canWaitEscalateAfter
+	if hours > 0 {
+		duration = time.Duration(hours) * time.Hour
+	}
+	until := askedAt.Add(duration)
+	return now.Before(until), until
 }
 
 // openAsk is the to-do's own ask when a whole one waits.
@@ -626,40 +676,68 @@ func openPRs(f *Facts, now time.Time) []PRStatus {
 	return out
 }
 
+// dueDate reads f's due date as the calendar day it names in f's zone (UTC when unknown); false without a readable
+// one.
+func dueDate(f *Facts) (year int, month time.Month, day int, loc *time.Location, ok bool) {
+	if f.DueDate == "" { // most to-dos have no date: a failed parse would allocate its error on every read
+		return 0, 0, 0, nil, false
+	}
+	date, err := time.Parse("2006-01-02", f.DueDate)
+	if err != nil {
+		return 0, 0, 0, nil, false
+	}
+	loc = f.Loc
+	if loc == nil {
+		loc = time.UTC
+	}
+	year, month, day = date.Date()
+	return year, month, day, loc, true
+}
+
+// dayStart is the first instant of calendar date year-month-day in loc. Where the clocks jump forward at midnight
+// (America/Havana, America/Santiago), Go normalizes the nonexistent midnight back to 23:00 the evening before;
+// ZoneBounds resolves the transition instant that begins the day.
+func dayStart(year int, month time.Month, day int, loc *time.Location) time.Time {
+	y, m, d := time.Date(year, month, day, 0, 0, 0, 0, time.UTC).Date()
+	t := time.Date(y, m, d, 0, 0, 0, 0, loc)
+	if t.Year() != y || t.Month() != m || t.Day() != d {
+		_, end := t.ZoneBounds()
+		if !end.IsZero() {
+			return end.In(loc)
+		}
+	}
+	return t
+}
+
 // dueEnd is the moment the to-do stops being due ahead: its due_at, or the midnight that ends its due day in loc;
 // false without either.
 func dueEnd(f *Facts) (time.Time, bool) {
 	if f.DueAt != nil {
 		return *f.DueAt, true
 	}
-	if f.DueDate == "" { // most to-dos have no date: a failed parse would allocate its error on every read
+	year, month, day, loc, ok := dueDate(f)
+	if !ok {
 		return time.Time{}, false
 	}
-	loc := f.Loc
-	if loc == nil {
-		loc = time.UTC
-	}
-	day, err := time.ParseInLocation("2006-01-02", f.DueDate, loc)
-	if err != nil {
-		return time.Time{}, false
-	}
-	return day.AddDate(0, 0, 1), true
+	return dayStart(year, month, day+1, loc), true
 }
 
 // DueMoments is when f falls due (at: dueEnd, its due_at or the midnight that ends its due day) and the midnight in
 // f's zone that starts the day at falls in for the owner (day: a due day's own start); allDay says f is due on a day
 // rather than at a moment. ok is false without a due. The board's due buckets read it (assistant/todo/duegroups).
 func DueMoments(f *Facts) (at, day time.Time, allDay, ok bool) {
-	if at, ok = dueEnd(f); !ok {
+	if f.DueAt != nil {
+		loc := f.Loc
+		if loc == nil {
+			loc = time.UTC
+		}
+		at = *f.DueAt
+		y, m, d := at.In(loc).Date()
+		return at, dayStart(y, m, d, loc), false, true
+	}
+	year, month, date, loc, ok := dueDate(f)
+	if !ok {
 		return time.Time{}, time.Time{}, false, false
 	}
-	if f.DueAt == nil {
-		return at, at.AddDate(0, 0, -1), true, true
-	}
-	loc := f.Loc
-	if loc == nil {
-		loc = time.UTC
-	}
-	y, m, d := at.In(loc).Date()
-	return at, time.Date(y, m, d, 0, 0, 0, 0, loc), false, true
+	return dayStart(year, month, date+1, loc), dayStart(year, month, date, loc), true, true
 }

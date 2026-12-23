@@ -17,20 +17,24 @@ type AssistantTurn struct {
 	UpdatedAt                              time.Time
 }
 
-const assistantTurnColumns = `id::text, device_id, digest, state, input, result, updated_at`
+const assistantTurnColumns = `id::text, device_id, digest, state, target_key, input, result, updated_at`
 
 func scanAssistantTurn(row pgx.Row) (*AssistantTurn, error) {
 	var turn AssistantTurn
-	err := row.Scan(&turn.ID, &turn.DeviceID, &turn.Digest, &turn.State, &turn.Input, &turn.Result, &turn.UpdatedAt)
+	err := row.Scan(&turn.ID, &turn.DeviceID, &turn.Digest, &turn.State, &turn.TargetKey, &turn.Input, &turn.Result, &turn.UpdatedAt)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
 	return &turn, err
 }
 
-func (d *DB) EnqueueAssistantTurn(ctx context.Context, t AssistantTurn) (*AssistantTurn, error) {
-	row, err := scanAssistantTurn(d.pool.QueryRow(ctx, `INSERT INTO assistant_turn_queue (id, device_id, digest, input, target_key)
+func insertAssistantTurn(ctx context.Context, query conversationQuerier, t AssistantTurn) (*AssistantTurn, error) {
+	return scanAssistantTurn(query.QueryRow(ctx, `INSERT INTO assistant_turn_queue (id, device_id, digest, input, target_key)
 		VALUES ($1, $2, $3, $4, $5) ON CONFLICT (id) DO NOTHING RETURNING `+assistantTurnColumns, t.ID, t.DeviceID, t.Digest, t.Input, t.TargetKey))
+}
+
+func (d *DB) EnqueueAssistantTurn(ctx context.Context, t AssistantTurn) (*AssistantTurn, error) {
+	row, err := insertAssistantTurn(ctx, d.pool, t)
 	if err != nil || row != nil {
 		return row, err
 	}
@@ -65,7 +69,7 @@ func (d *DB) SettleAssistantTurn(ctx context.Context, t AssistantTurn, state str
 	_, err := d.pool.Exec(ctx, `UPDATE assistant_turn_queue
 		SET state = $3, result = $4, updated_at = now() + $5::bigint * interval '1 millisecond',
 		    input = CASE WHEN $3 IN ('done', 'failed') THEN NULL
-		                 WHEN $3 = 'recording' THEN input #- '{handoff,text}' ELSE input END
+		                 WHEN $3 = 'recording' THEN input #- '{handoff,text}' #- '{handoff,images}' ELSE input END
 		WHERE id = $1 AND state = 'running' AND updated_at = $2`,
 		t.ID, t.UpdatedAt, state, result, delay.Milliseconds())
 	return err

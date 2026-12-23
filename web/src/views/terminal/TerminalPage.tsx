@@ -8,14 +8,17 @@ import { openPanel } from "../../lib/panel";
 import { getSession, useStore } from "../../lib/store";
 import { usePanes } from "../../lib/terminal-panes";
 import { buildTerminalTree, paneCwd, paneHeaderInfo, sameTerminal, type OpenTerminal, type TermSpace } from "../../lib/terminals";
+import { usePublicUIPlacements } from "../../lib/ui-placements-client";
 import { NARROW, useMedia } from "../../lib/viewport";
 import { cx, IconButton } from "../../ui/atoms";
 import { onNodeChanged, setKnownTree } from "../../lib/node-palette";
 import { Icon } from "../../ui/icons";
 import { HistoryBrowser } from "../agents/HistoryBrowser";
 import { Empty } from "../session/files/parts";
+import { KeptPanelShownContext, useKeptPanelShown } from "../KeptPanelShown";
 import { TerminalPanel } from "../session/TerminalPanel";
 import { ShellHeaderSlots } from "../ShellSwitch";
+import { projectTerminalActions, TERMINAL_HISTORY } from "./terminal-actions-placements";
 import { interactiveSessionPane } from "./work-terminal-layout";
 import { useKeptTerminals } from "./kept-terminals";
 import { homeShells } from "../../lib/home-terminal";
@@ -34,6 +37,7 @@ export function TerminalPage({ route, onToggleSidebar, onNewAgent, detail, onWor
   detail?: { selected?: { mid: string; sid: string }; render: (terminalAvailable: boolean) => ReactNode };
   onWorkPane?: (pane?: { mid: string; sid: string }) => void;
 }) {
+  const parentShown = useKeptPanelShown();
   const machines = useScopedMachines();
   const allMachines = useStore((s) => s.machines);
   const sessions = useStore((s) => s.sessions);
@@ -59,6 +63,11 @@ export function TerminalPage({ route, onToggleSidebar, onNewAgent, detail, onWor
   }, [mid, sid, onWorkPane, terminalAvailable]);
   const hasDetail = Boolean(detail);
   const narrow = useMedia(NARROW);
+  const publicPlacements = usePublicUIPlacements();
+  const showHistory = useMemo(
+    () => projectTerminalActions(publicPlacements, narrow ? "compact" : "regular").visibility[TERMINAL_HISTORY] !== "hidden",
+    [publicPlacements, narrow],
+  );
   const hideList = hasDetail && narrow;
   const browse: TerminalRoute = { name: "terminal" };
 
@@ -104,17 +113,19 @@ export function TerminalPage({ route, onToggleSidebar, onNewAgent, detail, onWor
           const context = [info.workspace, machineName].filter(Boolean).join(" / ");
           return (
             <div key={`${item.mid}\n${item.id}`} inert={!on || undefined} className={cx("absolute inset-0 flex flex-col", !on && "pointer-events-none invisible")}>
-              <TerminalPanel
-                standalone
-                onToggleSidebar={onToggleSidebar}
-                mid={item.mid}
-                sid={item.id}
-                label={info.title || undefined}
-                context={context || undefined}
-                cwd={cwd}
-                onFiles={() => openPanel({ kind: "files", mid: item.mid, sid: item.id.startsWith("pane:") ? "" : item.id, cwd })}
-                onClose={() => close(item)}
-              />
+              <KeptPanelShownContext.Provider value={parentShown && on}>
+                <TerminalPanel
+                  standalone
+                  onToggleSidebar={onToggleSidebar}
+                  mid={item.mid}
+                  sid={item.id}
+                  label={info.title || undefined}
+                  context={context || undefined}
+                  cwd={cwd}
+                  onFiles={() => openPanel({ kind: "files", mid: item.mid, sid: item.id.startsWith("pane:") ? "" : item.id, cwd })}
+                  onClose={() => close(item)}
+                />
+              </KeptPanelShownContext.Provider>
             </div>
           );
         }) : (
@@ -132,7 +143,10 @@ export function TerminalPage({ route, onToggleSidebar, onNewAgent, detail, onWor
     <div className="flex h-full min-w-0 flex-col">
       <header className={cx("flex h-14 shrink-0 items-center gap-2 border-b border-line px-3 sm:px-4", hasDetail && "max-lg:hidden")}>
         <h1 className="hidden min-w-0 flex-1 truncate text-[14px] font-semibold text-ink lg:block">{t("work-entry.title")}</h1>
-        <ShellHeaderSlots page="agents" onToggleSidebar={onToggleSidebar} endWide end={<IconButton icon="plus" label={t("agentspage.new_agent")} onClick={onNewAgent} />} />
+        <ShellHeaderSlots page="agents" onToggleSidebar={onToggleSidebar} endWide end={
+          // host-owned new-agent launcher in history page header
+          <IconButton icon="plus" label={t("agentspage.new_agent")} onClick={onNewAgent} />
+        } />
       </header>
       {hasDetail && (
         <a href={href(browse)} onClick={(e) => onLinkClick(e, browse)} className="touch-hit flex h-14 shrink-0 items-center gap-2 border-b border-line px-3 text-[13px] text-accent-ink lg:hidden">
@@ -140,11 +154,13 @@ export function TerminalPage({ route, onToggleSidebar, onNewAgent, detail, onWor
         </a>
       )}
       <div className="relative flex min-h-0 flex-1">
-        <section aria-label={t("work-entry.sessions")} inert={hideList || undefined} className={cx("flex min-h-0 w-full min-w-0 flex-col lg:w-[320px] lg:shrink-0 lg:border-r lg:border-line", hasDetail && "max-lg:invisible max-lg:absolute max-lg:inset-0")}>
-          <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-2 pb-3">
-            <HistoryBrowser activeSession={selected ? { machineId: selected.mid, sessionId: selected.sid } : undefined} />
-          </div>
-        </section>
+        {showHistory && (
+          <section aria-label={t("work-entry.sessions")} data-ui-placement={TERMINAL_HISTORY} inert={hideList || undefined} className={cx("flex min-h-0 w-full min-w-0 flex-col lg:w-[320px] lg:shrink-0 lg:border-r lg:border-line", hasDetail && "max-lg:invisible max-lg:absolute max-lg:inset-0")}>
+            <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-2 pb-3">
+              <HistoryBrowser activeSession={selected ? { machineId: selected.mid, sessionId: selected.sid } : undefined} />
+            </div>
+          </section>
+        )}
         <section aria-label={t("work-entry.content")} className={cx("relative flex min-h-0 min-w-0 flex-1 flex-col", !hasDetail && "max-lg:hidden")}>
           {detail ? detail.render(terminalAvailable)
             : <Empty icon="chat" title={t("work-entry.pick_session")} detail={t("work-entry.pick_session_detail")} />}

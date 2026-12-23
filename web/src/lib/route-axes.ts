@@ -24,6 +24,8 @@ export interface AxisSource {
   channel?: string;
   /** Why it can't be picked here (a failed check, out of scope): carried to its channel option. */
   unavailable?: string;
+  /** Explicitly signed out on the target computer: disables the channel/engine rather than only muting it. */
+  notLoggedIn?: boolean;
   /** A direct API connection (the hub calls the model itself, no CLI): its own channel, labelled as one, never a
    *  second channel of the same name beside the gateway's CLI launcher. */
   direct?: boolean;
@@ -38,8 +40,9 @@ const RUNTIME_WORDS = ["claude code", "claude", "codex cli", "codex", "antigravi
 /** A launcher id that names a direct API connection by convention ("relaygate_api"). */
 const DIRECT_SUFFIX = /[_\s-]api$/i;
 
-/** The engine a source runs: its declared runtime, else its engine folded to a runtime id. */
+/** The engine a source runs: its declared runtime, else its engine folded to a runtime id (direct APIs stay "api"). */
 export function sourceRuntime(s: AxisSource): string {
+  if (!s.runtime && !s.engine && s.direct) return "api";
   return agentId(s.runtime || s.engine || "");
 }
 
@@ -55,6 +58,7 @@ const channelKey = (label: string) => label.toLowerCase().replace(/[^a-z0-9\u00c
 
 /** A runtime's own launcher: named as the runtime (or a known alias of it) with no channel of its own. */
 function isNativeSource(s: AxisSource, runtime: string): boolean {
+  if (runtime === "api" || isDirectSource(s)) return false;
   if (s.channel) return s.channel === `native:${runtime}` || s.channel.startsWith("native:");
   const id = s.id.trim().toLowerCase();
   return agentId(id) === runtime && !/[_\s]/.test(s.id) && (id === runtime || agentId(id) !== id);
@@ -71,6 +75,7 @@ export interface AxisEntry {
   runtime: string;
   channel: string;
   unavailable?: string;
+  notLoggedIn?: boolean;
   /** Another source of the same engine × channel (a hub-declared `execution:<channel>:<runtime>` route beside the
    *  launcher that already serves it): it maps to the same options, but the pair's primary source is the one chosen. */
   alias?: boolean;
@@ -81,6 +86,10 @@ export interface AxisOption {
   label: string;
   /** Greyed: can't be chosen with the other dimensions picked now. */
   disabled?: boolean;
+  /** True when disabled purely because the selected engine doesn't run on this channel (filtered in 4D column view). */
+  incompatible?: boolean;
+  /** True when disabled because the native sign-in channel is explicitly not signed in. */
+  notLoggedIn?: boolean;
   /** One short sentence why it is greyed. */
   reason?: string;
   /** Greyed but still choosable to see its models off and how to fix it (every route of it can't start here). */
@@ -95,6 +104,7 @@ export interface RouteAxes {
 
 /** The engine name people read: the product's own name, else the agent's. */
 export function runtimeName(runtime: string): string {
+  if (runtime === "api") return t("ui-modelpanel.direct_api");
   const known = runtimeLabel(runtime);
   return known && known !== runtime ? known : agentName(runtime);
 }
@@ -122,7 +132,11 @@ export function routeAxes(sources: readonly AxisSource[]): RouteAxes {
       channel = NATIVE_CHANNEL;
       label = t("ui-modelpanel.axis_native");
     } else if (isDirectSource(s)) {
-      const base = gatewayName(s.name.trim().replace(DIRECT_SUFFIX, "")) || gatewayName(s.id.replace(DIRECT_SUFFIX, "")) || s.name;
+      const strippedName = s.name.trim().replace(DIRECT_SUFFIX, "");
+      const strippedId = s.id.trim().replace(DIRECT_SUFFIX, "");
+      const base = runtime === "api"
+        ? strippedName || strippedId || s.name
+        : gatewayName(strippedName) || gatewayName(strippedId) || s.name;
       channel = `gw:${channelKey(base) || s.id}:api`;
       label = t("ui-modelpanel.axis_direct_api", { name: base });
       direct.add(channel);
@@ -130,7 +144,13 @@ export function routeAxes(sources: readonly AxisSource[]): RouteAxes {
       label = gatewayName(s.name) || s.name;
       channel = `gw:${channelKey(label) || s.id}`;
     }
-    const entry: AxisEntry = { id: s.id, runtime, channel, ...(s.unavailable ? { unavailable: s.unavailable } : {}) };
+    const entry: AxisEntry = {
+      id: s.id,
+      runtime,
+      channel,
+      ...(s.unavailable ? { unavailable: s.unavailable } : {}),
+      ...(s.notLoggedIn ? { notLoggedIn: true } : {}),
+    };
     let pair = `${runtime}\n${channel}`;
     const held = primary.get(pair);
     if (held !== undefined) {
@@ -188,6 +208,7 @@ export const entryOf = (axes: RouteAxes, id: string | undefined) => (id ? axes.e
 export function axisChoices(axes: RouteAxes, sel: { runtime?: string; channel?: string }): { runtimes: AxisOption[]; channels: AxisOption[] } {
   const runtimes = axes.runtimes.map((r): AxisOption => {
     const own = axes.entries.filter((e) => e.runtime === r.id);
+    if (own.length && own.every((e) => e.notLoggedIn)) return { ...r, disabled: true, notLoggedIn: true, reason: own[0].unavailable || t("ui-modelpanel.not_logged_in") };
     if (own.length && own.every((e) => e.unavailable)) return { ...r, muted: true, reason: own[0].unavailable };
     if (sel.channel && !own.some((e) => e.channel === sel.channel)) return { ...r, reason: t("ui-modelpanel.axis_runtime_other_channel") };
     return r;
@@ -195,9 +216,10 @@ export function axisChoices(axes: RouteAxes, sel: { runtime?: string; channel?: 
   const channels = axes.channels.map((c): AxisOption => {
     const { runtimes: served, ...rest } = c;
     if (sel.runtime && !served.includes(sel.runtime)) {
-      return { ...rest, disabled: true, reason: t("ui-modelpanel.axis_channel_not_runtime", { runtimes: served.map(runtimeName).join(" / ") }) };
+      return { ...rest, disabled: true, incompatible: true, reason: t("ui-modelpanel.axis_channel_not_runtime", { runtimes: served.map(runtimeName).join(" / ") }) };
     }
     const pair = axes.entries.find((e) => !e.alias && e.channel === c.id && (!sel.runtime || e.runtime === sel.runtime));
+    if (pair?.notLoggedIn) return { ...rest, disabled: true, notLoggedIn: true, reason: pair.unavailable || t("ui-modelpanel.not_logged_in") };
     if (pair?.unavailable) return { ...rest, muted: true, reason: pair.unavailable };
     return rest;
   });

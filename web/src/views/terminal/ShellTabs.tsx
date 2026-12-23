@@ -16,11 +16,20 @@ import { askText } from "../../lib/node-ask";
 import { defaultNodeDeps, nodeActions, termTabNode, type NodeActionDeps } from "../../lib/node-actions";
 import { href, navigate, type Route } from "../../lib/router";
 import type { TermSpace } from "../../lib/terminals";
+import { usePublicUIPlacements } from "../../lib/ui-placements-client";
+import { NARROW, useMedia } from "../../lib/viewport";
 import { cx, Menu, Spinner, toast, type MenuItem } from "../../ui/atoms";
 import { askConfirm } from "../../ui/confirm";
 import { contextMenuProps } from "../../ui/context-menu";
 import { Icon } from "../../ui/icons";
 import type { MenuAt } from "../../ui/menu-model";
+import { useSidewaysRow } from "../../ui/use-sideways-row";
+import {
+  projectTerminalActions,
+  TERMINAL_CLOSE_TAB,
+  TERMINAL_RENAME_TAB,
+} from "./terminal-actions-placements";
+import { shellTabPillClass } from "./TerminalAtoms";
 
 // ── what a tab's menu does ───────────────────────────────
 
@@ -60,6 +69,12 @@ export interface TabActions {
 
 export function useTabActions(input: TabActionsInput): TabActions {
   const { mid, online, listing, space, shells, shownId, reload, onShownClosed, onClosed, closed, setClosed, onGone, deps: given } = input;
+  const publicPlacements = usePublicUIPlacements();
+  const narrow = useMedia(NARROW);
+  const terminalPlacement = useMemo(
+    () => projectTerminalActions(publicPlacements, narrow ? "compact" : "regular"),
+    [publicPlacements, narrow],
+  );
   const [edits, setEdits] = useState<TabEdits>(NO_EDITS);
   // the hub calls; reading the listing again is the page's own (after the answer, so the strip has it)
   const deps = useMemo(() => given ?? defaultNodeDeps(() => {}), [given]);
@@ -180,12 +195,23 @@ export function useTabActions(input: TabActionsInput): TabActions {
   const items = useCallback(
     (s: StripShell): MenuItem[] => {
       const out: MenuItem[] = [];
-      if (actionOf(s, "node-rename")) out.push({ key: "shell-tab-rename", label: t("terminal-shellpage.rename_tab"), icon: "pencil", accel: "r", disabled: s.closing, onSelect: () => void rename(s) });
-      if (actionOf(s, "node-close-tab"))
-        out.push({ key: "shell-tab-close", label: t("lib-node-actions.close_tab"), icon: "x", danger: true, divider: out.length > 0, disabled: s.closing, onSelect: () => void close(s) });
+      const vis = terminalPlacement.visibility;
+      for (const id of terminalPlacement.order) {
+        if (id === TERMINAL_RENAME_TAB && vis[TERMINAL_RENAME_TAB] !== "hidden" && actionOf(s, "node-rename")) {
+          out.push(
+            // projected core/terminal.rename-tab row
+            { key: "shell-tab-rename", label: t("terminal-shellpage.rename_tab"), icon: "pencil", accel: "r", disabled: s.closing, onSelect: () => void rename(s) },
+          );
+        } else if (id === TERMINAL_CLOSE_TAB && vis[TERMINAL_CLOSE_TAB] !== "hidden" && actionOf(s, "node-close-tab")) {
+          out.push(
+            // projected core/terminal.close-tab row
+            { key: "shell-tab-close", label: t("lib-node-actions.close_tab"), icon: "x", danger: true, divider: out.length > 0, disabled: s.closing, onSelect: () => void close(s) },
+          );
+        }
+      }
       return out;
     },
-    [actionOf, rename, close],
+    [terminalPlacement, actionOf, rename, close],
   );
 
   return { shells: strip, items };
@@ -193,7 +219,7 @@ export function useTabActions(input: TabActionsInput): TabActions {
 
 // ── the strip ────────────────────────────────────────────
 
-/** A finger held this long on a tab opens its menu (the app's long press, views/chat/MessageActions.tsx). */
+/** A finger held this long on a tab opens its menu (the app's long press, views/shell/chat/MessageActions.tsx). */
 const HOLD_MS = 450;
 /** A finger that moves this far scrolls the strip instead. */
 const SLOP_PX = 8;
@@ -219,6 +245,7 @@ export function Strip({ mid, shells, shownId, pending, big, fine, items }: {
   items: (s: StripShell) => MenuItem[];
 }) {
   const ref = useRef<HTMLElement>(null);
+  const row = useSidewaysRow({ ref });
   const [menu, setMenu] = useState<{ id: string; at: MenuAt } | null>(null);
   const press = useRef<{ id: string; x: number; y: number; timer: ReturnType<typeof setTimeout> } | null>(null);
   // when a long press opened a menu: the lift's click and the browser's own contextmenu after it do nothing more
@@ -242,7 +269,7 @@ export function Strip({ mid, shells, shownId, pending, big, fine, items }: {
   const open = (s: StripShell, at: MenuAt) => items(s).length > 0 && setMenu({ id: s.id, at });
 
   return (
-    <nav ref={ref} aria-label={t("lib-terminals.my_terminals")} className="flex min-w-0 flex-1 items-center gap-1 self-stretch overflow-x-auto [scrollbar-width:none]">
+    <nav ref={row} aria-label={t("lib-terminals.my_terminals")} className="flex min-w-0 flex-1 items-center gap-1 self-stretch overflow-x-auto [scrollbar-width:none]">
       {mid && shells.map((s) => {
         const on = s.id === shownId;
         const to: Route = { name: "shell", mid, id: s.id };
@@ -280,13 +307,12 @@ export function Strip({ mid, shells, shownId, pending, big, fine, items }: {
                 e.stopPropagation();
               }
             }}
-            className={cx(
-              "group/tab flex shrink-0 items-center rounded-chip transition-[background-color,color,opacity] duration-150",
-              big ? "h-11" : "h-7",
-              on ? "bg-surface font-medium text-ink shadow-btn" : "text-ink-2 hover:bg-hover hover:text-ink",
-              s.closing && "opacity-50",
-              menu?.id === s.id && !on && "bg-hover text-ink",
-            )}
+            className={shellTabPillClass({
+              active: on,
+              big,
+              closing: s.closing,
+              menuOpen: menu?.id === s.id,
+            })}
           >
             <a
               href={href(to)}
@@ -317,6 +343,7 @@ export function Strip({ mid, shells, shownId, pending, big, fine, items }: {
               {on && !fine && has && <Icon name="more" size={big ? 15 : 13} className="shrink-0 text-ink-3" />}
             </a>
             {fine && has && (
+              // opens governed shell tab actions menu
               <button
                 type="button"
                 aria-haspopup="menu"
@@ -342,6 +369,7 @@ export function Strip({ mid, shells, shownId, pending, big, fine, items }: {
         </span>
       )}
       {menu && shown && menuItems.length > 0 && (
+        // dropdown container for governed shell tab actions
         <Menu
           items={menuItems}
           anchor={menu.at.anchor ?? null}

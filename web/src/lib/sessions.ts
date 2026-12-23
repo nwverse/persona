@@ -1,10 +1,11 @@
 // Derived lists the sidebar, the home page and the palette share.
 import { useEffect, useMemo, useSyncExternalStore } from "react";
-import { credentialOwner, errorText } from "./api";
+import { credentialOwner, errorText, isAppTooOld } from "./api";
 import { CompleteSessions } from "./complete-sessions";
 import { afterFirstMessages, isMainFirstScreenPending } from "./first-screen-gate";
-import { heldOnlyNeeds } from "./attention";
-import { supervisorHeldOnly, userCards } from "./supervisor-held";
+import { heldOnlyNeeds } from "./attention-reads";
+import { supervisorHeldOnly } from "./supervisor-held";
+import { quietUnread } from "./agent-filter";
 import { activityOf, backgroundWaiting, stateOf } from "./format";
 import { legacyAgentViews } from "./legacy-agent-view";
 import type { AgentView } from "./agent-view-wire";
@@ -12,19 +13,18 @@ import { isMuted } from "./session-actions";
 import { sameValue } from "./stable-lines";
 import type { AgentMutes } from "./agent-groups";
 import { defaultManager } from "./manager-choice";
-import { agentsNeedsYouCount, currentCountsHub } from "./counts-view";
+import { agentsNeedsYouCountState, currentCountsHub } from "./counts-view";
 import { useRoster } from "./managers";
 import { agentKey } from "./pins";
 import { foldedState } from "./child-sessions";
 import { foldRows } from "./folded-rows";
+import { sideFoldOn } from "./side-fold";
 import { heldLaunchRows, observeLaunchRows } from "./launch-handoff";
 import { cardSessionRow, getState, onHubEvent, subscribe, useStore, type State } from "./store";
-import { SESSIONS_LIST_FEATURE, type ListCounts } from "./session-list";
+import { AWAY_HINT_MS, onPageBack, pageAway, SESSIONS_LIST_FEATURE, type ListCounts } from "./session-list";
 import { runtimeAgents, runtimeSessions, supportsPagedAgents } from "./runtime-list";
-import { heldCounts, heldRows } from "./seen-outbox";
+import { heldRows } from "./seen-outbox";
 import { holdNotedSeen } from "./seen-rows";
-import { heldSidesOf, useHeldVersion } from "./use-child-sessions";
-import { useHideAgentIntroducedUnread } from "./agents-display";
 import type { Interaction, Session } from "./types";
 
 /** #8578: a directory-hidden session's pending cards leave the card lists and counts (Needs you, the sidebar, the Inbox,
@@ -38,6 +38,34 @@ export function directoryVisibleCards(cards: Interaction[]): Interaction[] {
 
 // Filter before folding: a hidden parent must not swallow a visible child, or a hidden child raise its parent’s state.
 const directoryVisible = (rows: Session[]) => rows.some((s) => s.hidden_by_directory) ? rows.filter((s) => !s.hidden_by_directory) : rows;
+
+// Several readers derive the same lists from the same store values in one commit (the Agents block, the sidebar's
+// counts and its pages), and each reader's useMemo did the work again, so every hub push (a working agent's new last
+// line, every couple of seconds) rebuilt the whole roster once per reader (#35518). The last few results are shared by
+// the identity of their inputs: the first reader of a push pays, the others reuse its result. The time a held row is
+// judged against is the first reader's, as a reader's own memo already keeps it until its inputs change.
+function shareRecent<A extends readonly unknown[], R>(compute: (...args: A) => R, size = 4): (...args: A) => R {
+  const recent: { args: A; out: R }[] = [];
+  return (...args: A) => {
+    const hit = recent.findIndex((entry) => entry.args.every((arg, i) => Object.is(arg, args[i])));
+    if (hit >= 0) {
+      const entry = recent[hit]!;
+      recent.splice(hit, 1);
+      recent.unshift(entry);
+      return entry.out;
+    }
+    const out = compute(...args);
+    recent.unshift({ args, out });
+    if (recent.length > size) recent.pop();
+    return out;
+  };
+}
+
+const flatRows = shareRecent((by: Record<string, Session[]>) => Object.values(by).flat());
+const launchHeld = shareRecent((rows: Session[], launches: Parameters<typeof heldLaunchRows>[1]) => heldLaunchRows(rows, launches, Date.now()));
+// listedAgents also reads the default manager and whether side sessions fold: both are part of the key.
+const listedShared = shareRecent((rows: Session[], cards: readonly Interaction[], mutes: AgentMutes | undefined, _manager: string, _sides: boolean) =>
+  listedAgents(rows, cards, mutes));
 
 // An unrelated fleet update must preserve memoized list rows. For an unchanged
 // session only its external cards, delegation and mute can change the view.
@@ -69,7 +97,9 @@ export function listedAgents(rows: Session[], cards: readonly Interaction[] = []
     }
     sessions = rows.map((s) => resolved.get(s) ?? s);
   }
-  return foldRows(directoryVisible(sessions)).filter((s) => !s.assistant && !s.archived);
+  const ordinary = foldRows(directoryVisible(sessions)).filter((s) => !s.assistant && !s.archived);
+  const moved = sessions.filter((s) => Boolean(s.assistant && s.listed_in_agents && !s.archived && !s.hidden_by_directory));
+  return moved.length ? [...ordinary, ...moved] : ordinary;
 }
 
 /** The agents the lists show and count: without the child sessions folded under one of them, each parent in its folded
@@ -82,7 +112,7 @@ export function useAgentSessions(): Session[] {
   const cards = useStore((s) => s.interactions);
   const mutes = useStore((s) => s.mutes);
   // folded before the assistant's conversations go: a child folded under one of them is no Agent of its own either
-  return useMemo(() => listedAgents(heldLaunchRows(bounded ? summaries : Object.values(by).flat(), launches, Date.now()), cards, mutes), [by, summaries, bounded, launches, cards, mutes]);
+  return useMemo(() => listedShared(launchHeld(bounded ? summaries : flatRows(by), launches), cards, mutes, defaultManager(), sideFoldOn()), [by, summaries, bounded, launches, cards, mutes]);
 }
 
 /** The complete list as its readers get it: `error` says why it has not loaded (its read failed; it is read again in a
@@ -119,9 +149,10 @@ function createFullCache(owner: string) {
   const hidden = () => document.visibilityState === "hidden";
   const valid = () => !stopped && credentialOwner() === owner && getState().features.includes(SESSIONS_LIST_FEATURE);
   const read = async (immediate = false) => {
-    if (!started || !valid()) return;
+    if (!started || !valid() || isAppTooOld()) return;
     if (!consumers || pending || (!immediate && hidden())) { dirty = true; urgent ||= immediate; return; }
-    const delay = nextReadAt - Date.now();
+    // nobody looking at the page (pageAway): AWAY_HINT_MS after the last read, until it is looked at again (onVis)
+    const delay = nextReadAt + (pageAway() ? AWAY_HINT_MS - FULL_LIST_REFRESH_MS : 0) - Date.now();
     if (!immediate && delay > 0) {
       // Hints share one fixed trailing deadline, even across consumer handoffs.
       trailing ??= setTimeout(() => {
@@ -159,8 +190,10 @@ function createFullCache(owner: string) {
           fullSnapshot = { ...fullSnapshot, error };
           fullChanged();
         }
-        dirty = true;
-        if (consumers) retry = setTimeout(() => { retry = undefined; void read(true); }, FULL_LIST_RETRY_MS);
+        if (!isAppTooOld()) {
+          dirty = true;
+          if (consumers) retry = setTimeout(() => { retry = undefined; void read(true); }, FULL_LIST_RETRY_MS);
+        }
       }
     } finally {
       pending = false;
@@ -180,9 +213,14 @@ function createFullCache(owner: string) {
     void read(event === "hello");
   }));
   const onVis = () => {
+    if (trailing !== undefined && !pageAway()) { // looked at again: the away wait gives way to the shown one
+      clearTimeout(trailing);
+      trailing = undefined;
+      dirty = true;
+    }
     if (!hidden() && valid() && consumers && dirty && !pending && retry === undefined) void read(urgent);
   };
-  document.addEventListener("visibilitychange", onVis);
+  const offBack = onPageBack(onVis);
   const dispose = () => {
     if (stopped) return;
     stopped = true;
@@ -190,7 +228,7 @@ function createFullCache(owner: string) {
     clearTimeout(retry);
     clearTimeout(trailing);
     clearTimeout(expiry);
-    document.removeEventListener("visibilitychange", onVis);
+    offBack();
     off.forEach((unsubscribe) => unsubscribe());
     fullCache = undefined;
     fullSnapshot = { ...EMPTY_FULL_LIST, epoch: fullSnapshot.epoch + 1 };
@@ -250,11 +288,13 @@ export function useFullAgentSessions(on = true, defer = false): FullAgentSession
   const full = useCompleteAgentSessions(on, defer);
   const cards = useStore((s) => s.interactions);
   const mutes = useStore((s) => s.mutes);
-  return useMemo(() => {
-    const sessions = listedAgents(full.sessions, cards, mutes);
-    return sessions === full.sessions ? full : { sessions, loaded: full.loaded, error: full.error };
-  }, [full, cards, mutes]);
+  return useMemo(() => fullListed(full, cards, mutes, defaultManager(), sideFoldOn()), [full, cards, mutes]);
 }
+
+const fullListed = shareRecent((full: FullAgentSessions, cards: readonly Interaction[], mutes: AgentMutes | undefined, manager: string, sides: boolean) => {
+  const sessions = listedShared(full.sessions, cards, mutes, manager, sides);
+  return sessions === full.sessions ? full : { sessions, loaded: full.loaded, error: full.error };
+});
 
 /** The complete roster before folding or hiding rows, for pickers that apply their own eligibility rules. */
 export function useCompleteAgentSessions(on: boolean, defer = false): FullAgentSessions {
@@ -262,11 +302,13 @@ export function useCompleteAgentSessions(on: boolean, defer = false): FullAgentS
   // the agents seen on this page that the complete list's last read still has Unread: seen in every reader of it (the
   // row, the quick filters' counts, the groups' unread counts) at once, not when it is read again (lib/seen-outbox.ts)
   const marks = useStore((s) => s.seen);
-  return useMemo(() => {
-    const sessions = heldRows(full.sessions, marks, Date.now());
-    return sessions === full.sessions ? full : { ...full, sessions };
-  }, [full, marks]);
+  return useMemo(() => seenHeld(full, marks), [full, marks]);
 }
+
+const seenHeld = shareRecent((full: FullAgentSessions, marks: Parameters<typeof heldRows>[1]) => {
+  const sessions = heldRows(full.sessions, marks, Date.now());
+  return sessions === full.sessions ? full : { ...full, sessions };
+});
 
 function useHubCompleteAgentSessions(on: boolean, defer: boolean): FullAgentSessions {
   const by = useStore((s) => s.sessions);
@@ -283,28 +325,31 @@ function useHubCompleteAgentSessions(on: boolean, defer: boolean): FullAgentSess
     fullCache ??= createFullCache(owner);
     return fullCache.retain(defer);
   }, [on, bounded, owner, snapshot.epoch, defer]);
-  return useMemo(() => {
-    // `on` false: the caller has no use for the list now and asks the hub for nothing
-    if (!on) return EMPTY_FULL_LIST;
-    if (!bounded) return { sessions: heldLaunchRows(Object.values(by).flat(), launches, Date.now()), loaded, error: "" };
-    // Wait for the first refresh's pins and grouping inputs before showing the complete snapshot.
-    if (!loaded) return EMPTY_FULL_LIST;
-    if (by === full.base) {
-      const held = heldLaunchRows(full.sessions, launches, Date.now());
-      return held === full.sessions ? full : { sessions: held, loaded: full.loaded, error: full.error };
-    }
-    // Reflect actions on retained details (rename, mark seen) without copying the complete list into the store.
-    // Unchanged cached details may predate this HTTP snapshot, so only apply rows changed since its request.
-    const key = (s: Session) => JSON.stringify([s.machine_id, s.session_id]);
-    const before = new Map(Object.values(full.base).flat().map((s) => [key(s), s]));
-    const current = new Map(Object.values(by).flat().map((s) => [key(s), s]));
-    const sessions = heldLaunchRows(full.sessions.filter((s) => !before.has(key(s)) || current.has(key(s))).map((s) => {
-      const next = current.get(key(s));
-      return next && next !== before.get(key(s)) ? next : s;
-    }), launches, Date.now());
-    return { sessions, loaded: full.loaded, error: full.error };
-  }, [on, bounded, loaded, full, by, launches]);
+  return useMemo(() => completeRows(on, bounded, loaded, full, by, launches), [on, bounded, loaded, full, by, launches]);
 }
+
+const completeRows = shareRecent((on: boolean, bounded: boolean, loaded: boolean, full: typeof EMPTY_FULL_LIST,
+  by: Record<string, Session[]>, launches: Parameters<typeof heldLaunchRows>[1]): FullAgentSessions => {
+  // `on` false: the caller has no use for the list now and asks the hub for nothing
+  if (!on) return EMPTY_FULL_LIST;
+  if (!bounded) return { sessions: launchHeld(flatRows(by), launches), loaded, error: "" };
+  // Wait for the first refresh's pins and grouping inputs before showing the complete snapshot.
+  if (!loaded) return EMPTY_FULL_LIST;
+  if (by === full.base) {
+    const held = heldLaunchRows(full.sessions, launches, Date.now());
+    return held === full.sessions ? full : { sessions: held, loaded: full.loaded, error: full.error };
+  }
+  // Reflect actions on retained details (rename, mark seen) without copying the complete list into the store.
+  // Unchanged cached details may predate this HTTP snapshot, so only apply rows changed since its request.
+  const key = (s: Session) => JSON.stringify([s.machine_id, s.session_id]);
+  const before = new Map(Object.values(full.base).flat().map((s) => [key(s), s]));
+  const current = new Map(Object.values(by).flat().map((s) => [key(s), s]));
+  const sessions = heldLaunchRows(full.sessions.filter((s) => !before.has(key(s)) || current.has(key(s))).map((s) => {
+    const next = current.get(key(s));
+    return next && next !== before.get(key(s)) ? next : s;
+  }), launches, Date.now());
+  return { sessions, loaded: full.loaded, error: full.error };
+});
 
 /** The agents by state. `badge` is the sidebar's "Needs you" count: without quiet tasks' agents, which the main conversation
  * tells about (#1731). */
@@ -328,7 +373,7 @@ export function stateCounts(all: Session[], interactions: readonly Interaction[]
       if (backgroundWaiting(s)) c.waiting++;
       else c.working++;
     } else if (activityOf(s) === "unread") {
-      if (!hideAgentIntroducedUnread || !(s.agent_introduced || s.is_subagent)) c.unread++;
+      if (!hideAgentIntroducedUnread || !quietUnread(s)) c.unread++;
     }
   }
   return c;
@@ -337,72 +382,59 @@ export function stateCounts(all: Session[], interactions: readonly Interaction[]
 /** A paging hub's counts as the lists read them (useCounts). Its State needs_you has in it the agents that wait only on
  *  cards a task's supervisor holds (`supervisor_held`, apart from `held_needs`): Working here, as stateCounts counts
  *  them, in neither the number nor the badge, graded or not. */
-export function boundedCounts(counts: Pick<ListCounts, "state" | "background_waiting" | "held_needs" | "supervisor_held" | "agent_introduced_unread">, grading: boolean, hideAgentIntroducedUnread = false) {
+export function boundedCounts(counts: Pick<ListCounts, "state" | "background_waiting" | "held_needs" | "supervisor_held" | "agent_introduced_unread" | "background_unread">, grading: boolean, hideAgentIntroducedUnread = false, selectiveOnly = false) {
   const supervised = Math.max(0, Math.min(counts.supervisor_held ?? 0, counts.state.needs_you ?? 0));
   const needs = Math.max(0, (counts.state.needs_you ?? 0) - supervised);
   // the hub leaves the ones that only wait in the background in state.working for older apps (protocol.md "Counts")
   const waiting = Math.min(counts.background_waiting ?? 0, counts.state.working ?? 0);
   const badge = grading ? Math.max(0, needs - (counts.held_needs ?? 0)) : needs;
   const rawUnread = counts.state.unread ?? 0;
-  const unread = hideAgentIntroducedUnread ? Math.max(0, rawUnread - (counts.agent_introduced_unread ?? 0)) : rawUnread;
+  const foldedUnread = selectiveOnly ? (counts.background_unread ?? 0) : (counts.agent_introduced_unread ?? 0);
+  const unread = hideAgentIntroducedUnread ? Math.max(0, rawUnread - foldedUnread) : rawUnread;
   return { needs, working: (counts.state.working ?? 0) - waiting + supervised, waiting, unread, badge };
 }
 
 /** `badge` without `open`, the agent on screen: it says it is waiting itself, so a count of only it would tell nothing.
  *  `quietCounted`: `badge` is the hub's own count, which has quiet agents in it. `held`: open agent was excluded for grading. */
 export function othersWaiting(badge: number, open: Session | undefined, quietCounted = false, held = false): number {
-  return Math.max(0, badge - (open && !open.assistant && !open.hidden_by_directory && (open.view ? open.view.counted : (quietCounted || !open.quiet) && !held && foldedState(open) === "needs_you") ? 1 : 0));
+  return Math.max(0, badge - (open && (!open.assistant || open.listed_in_agents) && !open.hidden_by_directory && (open.view ? open.view.counted : (quietCounted || !open.quiet) && !held && foldedState(open) === "needs_you") ? 1 : 0));
 }
 
 const scopedAgentCounts = () => runtimeAgents.getSnapshot().counts;
-const scopedAgentRows = () => runtimeAgents.getSnapshot().rows;
-const listedRows = () => runtimeSessions.getSnapshot().rows;
 
 /** A newer manager can supply views through a paging hub with an older hello. */
 export function hasAgentViews(s: Pick<State, "features" | "sessionSummaries">): boolean {
   return s.features.includes("agent_view") || (s.features.includes(SESSIONS_LIST_FEATURE) && s.sessionSummaries.some(row => !!row.view));
 }
 
-/** The canonical Agents badge, or undefined while this scope must use its frozen local fallback. */
-export function useServerAgentsBadge(manager?: string): number | undefined {
+/** Navigation's Agents badge, across all assistants or for the selected assistant when scoped. */
+export function useCounts(scope?: { id: string; has: (manager: string | undefined) => boolean }) {
   const roster = useRoster();
-  return useStore((s) => agentsNeedsYouCount(s.countsViews, currentCountsHub(), s.features, roster, manager));
-}
-
-export function useCounts() {
-  const serverBadge = useServerAgentsBadge();
+  // The hub only relays counts views to full-role sockets.
+  const serverBadge = useStore((s) => s.readOnlySession ? undefined :
+    agentsNeedsYouCountState(s.countsViews, currentCountsHub(), s.features, roster, scope?.id));
   const all = useAgentSessions();
   const typed = useStore(hasAgentViews);
-  const complete = useFullAgentSessions(typed, true);
+  const complete = useFullAgentSessions((typed || scope !== undefined) && serverBadge === undefined, true);
   const allInteractions = useStore((s) => s.interactions);
   const grading = useStore((s) => s.pushGrading);
-  const hideAgentIntroducedUnread = useHideAgentIntroducedUnread();
-  // the cards waiting on the user: not those a task's supervisor holds (lib/supervisor-held.ts)
-  const interactions = useMemo(() => userCards(directoryVisibleCards(allInteractions)).length, [allInteractions]);
   const { bounded, pagedAgents, aggregate } = useStore((s) => ({
     bounded: s.features.includes(SESSIONS_LIST_FEATURE),
     pagedAgents: supportsPagedAgents(s.features),
     aggregate: s.sessionCounts,
   }));
-  const scoped = useSyncExternalStore(runtimeAgents.subscribe, scopedAgentCounts, scopedAgentCounts);
-  // the rows read with those counts: an agent seen on this page that they still have Unread is not counted so
-  // (lib/seen-outbox.ts heldCounts), however long the list takes to read again
-  const agentRows = useSyncExternalStore(runtimeAgents.subscribe, scopedAgentRows, scopedAgentRows);
-  const rows = useSyncExternalStore(runtimeSessions.subscribe, listedRows, listedRows);
-  const marks = useStore((s) => s.seen);
-  // a parent whose unread side sessions were all seen here is not counted Unread either (heldCounts' sidesOf)
-  const heldAt = useHeldVersion();
-  const read = pagedAgents ? scoped : aggregate;
-  // only where a page's counts come with its rows (sessions_page_counts): two reads' rows and counts could disagree
-  const coupled = (pagedAgents ? runtimeAgents : runtimeSessions).usesPageCounts();
-  // eslint-disable-next-line react-hooks/exhaustive-deps -- heldAt: heldSidesOf reads the held rows, which it versions
-  const counts = useMemo(() => read && coupled ? heldCounts(read, pagedAgents ? agentRows : rows, marks, Date.now(), heldSidesOf) : read, [read, coupled, pagedAgents, agentRows, rows, marks, heldAt]);
+  const agentCounts = useSyncExternalStore(runtimeAgents.subscribe, scopedAgentCounts, scopedAgentCounts);
+  const counts = pagedAgents ? agentCounts : aggregate;
   return useMemo(() => {
-    const local = typed ? { ...stateCounts(complete.loaded ? complete.sessions : all, allInteractions, grading, hideAgentIntroducedUnread), interactions, quietCounted: false }
-      : !bounded || !counts ? { ...stateCounts(all, allInteractions, grading, hideAgentIntroducedUnread), interactions, quietCounted: false }
-        : { ...boundedCounts(counts, grading, hideAgentIntroducedUnread), interactions, quietCounted: true };
-    return serverBadge === undefined ? local : { ...local, needs: serverBadge, badge: serverBadge, quietCounted: false };
-  }, [all, allInteractions, grading, hideAgentIntroducedUnread, interactions, counts, bounded, typed, complete, serverBadge]);
+    if (typeof serverBadge === "number") return { badge: serverBadge, quietCounted: false };
+    if (scope) {
+      const selectedRows = (serverBadge === "pending" ? all : complete.sessions).filter((s) => scope.has(s.manager));
+      return { badge: stateCounts(selectedRows, allInteractions, grading).badge, quietCounted: false };
+    }
+    if (!typed && bounded && counts) return { badge: boundedCounts(counts, grading).badge, quietCounted: true };
+    const sessions = typed && complete.loaded ? complete.sessions : all;
+    return { badge: stateCounts(sessions, allInteractions, grading).badge, quietCounted: false };
+  }, [all, allInteractions, grading, counts, bounded, typed, complete, serverBadge, scope]);
 }
 
 // A read that follows a failed one counts as failed until one comes back: each attempt clears the list's error while it

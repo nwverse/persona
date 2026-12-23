@@ -164,16 +164,18 @@ Broadcast `assistant_view` with payload `{conversation, view: {id, version, view
 
 At most 64 KB per card, 200 cards per chat. Persist content first; push events are limited to once per second per card. Coalesce only notifications, never merely queue unsaved content in memory. Creation and updates do not send separate notifications; the assistant uses notify_user when the user needs reminding.
 
-**Pinned to the top (#23000).** The envelope's optional `pin` (`top`) moves a card out of the transcript into a count
-card under the conversation's top bar: the card's title, under it the text of its leading section keyed `status` (the
-progress card's update time), and its counts (`View.counts`: at most four `{label, count, color}`, the hub's words and
-colors, on the card's root only), that opens in place to the card itself (web `views/chat/PinnedCardSlot.tsx`, iOS
-`PinnedCard`). Open, the count row stays on top, so the card's first page leaves out its title and that status section;
-its other pages keep their titles. No client counts the card's rows or reads its fallback for this. Only the manager pins a card: today the progress
+**Pinned (#23000, #25535).** The envelope's optional `pin` (`top`) marks the card the conversation keeps in reach. The
+web draws it as the capsule row's last entry, Summary (`lib/summary-card.ts`, `views/assistant/Tasks.tsx`). The entry
+shows the card's `View.entry_count` (the one number a client folding the card into an entry shows, the hub's) and opens a
+tray holding the card. In the transcript it is one line of its title and counts (`View.counts`: at most four
+`{label, count, color}`, the hub's words and colors, on the card's root only) that opens the same tray. The iPhone does
+the same since #25581 (`SummaryCard.swift`, `ActionTray.summary`). Either way, its title and the text of its
+leading section keyed `status` (the progress card's update time) are said beside the card, so the card's first page
+leaves them out; its other pages keep their titles. No client counts the card's rows or reads its fallback for this. Only the manager pins a card: today the progress
 conversation's ([owner-utterances.md](owner-utterances.md) "Progress"); the model's `view_show` and `view_update` neither set
 nor keep it, and `view_update` refuses the progress card. A conversation has at most one pinned card
-(`assistant_views_one_pin`): a newer one takes the pin from the one before in the same write. A client without the
-bar draws the card where it was shown. Whether the pinned card still needs the owner's look is the card's own
+(`assistant_views_one_pin`): a newer one takes the pin from the one before in the same write. A client that draws no
+entry (or bar) draws the card where it was shown. Whether the pinned card still needs the owner's look is the card's own
 `View.needs_look` (#23246, the card's root only): the hub's answer, the same on every device; an app sends the card's
 action `opened` when the owner opens it and only reads the field ([owner-utterances.md](owner-utterances.md) "Progress").
 
@@ -228,7 +230,7 @@ Body diagnostics persist by machine / chat / item; replay of the same error does
 
 ### Next-turn feedback
 
-The Stop hook handles only Claude's current turn; for Codex, runtimes, and Claude replies not blocked by Stop, diagnostics accompany the next message (`assistant/context_view_errors.go`, `node/assistant_context.go`):
+The Stop hook handles only Claude's current turn; for Codex, runtimes, and Claude replies not blocked by Stop, diagnostics accompany the next message (`assistant/views/view_errors.go`, `node/assistant_context.go`):
 
 - **Placement**: append `<persona-view-errors>` after this message's `<persona-context>` as message content, not system prompt content (preserving prefix caching). Template `prompts/assistant/view_errors.md` explains this is validation feedback, not a new user request, authorization, or confirmation; do not repeat completed operations to fix a card, and do not redraw cards unrelated to the current topic.
 - **Not the user's words**: the transcript parser drops the block from user text like the snapshot (`transcript.ViewErrorsRe`, Claude and Codex), and so does the runtime SDK's `SNAPSHOT_RE` (DSH, Antigravity), so a current hub does not hand it to the apps as a user item; the watch's `WatchText` drops it too; web (`withoutViewErrors`), iOS (`ChatStore.withoutViewFeedback`) and Android (`withoutViewFeedback`) also drop it from items an older hub or cache still has (#4335).
@@ -243,11 +245,11 @@ The Stop hook handles only Claude's current turn; for Codex, runtimes, and Claud
 
 The assistant is always taught persona-view and the card tools (`view_show`, `view_update`, `view_get`); there is no switch (#5509). The hub no longer reads hub.json's `assistant.persona_view` or `assistant.html_views`: a file that still has them works as before, and the hub logs at start that they are ignored (`sayRetiredKeys`). `hello.features` always lists `assistant_views` and `assistant_html_bridge`; an HTML card runs only on a client whose execution path passed its security acceptance, and every other client shows its fallback. That per-client fallback is compatibility, not a switch: an app draws what it can, and each unknown component, an HTML card it may not run, the watch, notifications and summaries take the card's text. Lark answers write each card as its fallback too (`feishubot.PersonaCards`).
 
-Rolling upgrades: the hub still sends `persona_view: true` and `html_views: true` in the assistant's hello, so a manager from before keeps drawing cards; a current manager reads neither, so an older hub with its switches off changes nothing there (that hub's own features and checks still follow its switches until it is updated). Health conversations keep their own persona-card charts (`health_claude_md.md`).
+Rolling upgrades: the hub still sends `persona_view: true` and `html_views: true` in the assistant's hello, so a manager from before keeps drawing cards; a current manager reads neither, so an older hub with its switches off changes nothing there (that hub's own features and checks still follow its switches until it is updated). Health conversations are taught the same native components with their own picks and limits, and get a views-guide variant of their own (`health_claude_md.md`, `docs/assistant/health.md` "Charts").
 
 Prompts recommend tables for comparisons, metrics and charts for numbers, and live cards for progress. Brief replies stay in prose. Chat cards fit one phone screen, with details in named pages or the body, a fallback for each card, and conclusions in the body. Required or consequential decisions use `ask_user`, with read-only visual evidence when helpful.
 
-From `server/`, `go test ./internal/assistant/modeleval -run VisualAnswers` checks the synthetic visual-answer cases
+From `server/`, `go test ./internal/assistant/models/modeleval -run VisualAnswers` checks the synthetic visual-answer cases
 and their reference cards offline. Set `PERSONA_LIVE_AI` to a Messages API configuration, as for the supervision
 evaluation, and add `-v -count=1` to measure model behavior. The live run reports when the model uses cards, how
 often its first pass parses, whether sensitive cases stay declarative, and how closely its cards follow style and
@@ -259,14 +261,14 @@ The admin UI describes client support and previews static examples. Previews do 
 
 What you see is what you share (#7261). Share as Image (iOS `MessageShareCard`, Android `MessageShareCard`) draws a reply's cards as the chat draws them, never their JSON:
 
-- **Split by the chat's fence rules**: the picture splits the message as the chat does (iOS `ShareCardParts` over `AssistantViewBlocks`, Android `ChatMarkdownCards` over `AssistantFences`). A closed ```persona-view among the first three, within the limits and with its `fallback`, is a card; anything else is its fallback, or the placeholder when it has none. A ```persona-card in the words is drawn as always, in words when the app cannot draw it, else the placeholder. An example inside another code block stays code.
+- **Split by the chat's fence rules**: the picture splits the message as the chat does (iOS `ShareCardParts` over `AssistantViewBlocks`, Android `compileChatMarkdownBlocks` over `AssistantFences`). A closed ```persona-view among the first three, within the limits and with its `fallback`, is a card; anything else is its fallback, or the placeholder when it has none. A ```persona-card in the words is drawn as always, in words when the app cannot draw it, else the placeholder. An example inside another code block stays code.
 - **Drawn with nothing to use**: the same renderer, in a picture mode (iOS `extensionPicture`, Android `ViewBlocks.picture` without a conversation's card host). Buttons, fields, segmented choices and row controls are drawn as they look, so a decision card shows its choices; nothing on it answers. On iOS, where `ImageRenderer` draws no scroll views and no UIKit controls, progress bars, switches and segmented choices are shapes and the style's icons, and tables and Markdown wrap at the picture's width.
 - **Its fallback where it only draws live**: a card with an HTML page on its first page is its fallback on both. On iOS a card with pictures that load later (an `image`, a `grid` or `carousel`, a row's thumbnail or avatar picture) is its fallback too: the picture is drawn offscreen at once, and Android records the live card, so its pictures show once loaded.
 - **Never cut or widened by its source**: a card's JSON does not count as a wide code block (`ShareCardBlocks`). The 3,000-character cut never splits a card: iOS counts a card as long as its fallback and leaves out a card past the cut whole; Android cuts before a card the cut would split.
 - **Text stays text**: Copy and Share Text keep the message's text as it is.
 - **Several at once** (#9468): Export Image for picked messages (iOS `ChatExportRenderer`, docs/apple/ios.md "Forwarding a message") draws each reply's cards from the same parts (`ShareCardParts`), taking each message whole up to a forward's 20,000 characters instead of the single card's 3,000.
 
-- **On the web** (#9469): Export image for picked messages (`web/src/views/chat/ExportImage.tsx`, docs/web/web.md "Forwarding a message") draws each reply with the chat's own Markdown, so its cards are the chat's cards; nothing on them answers in a picture, and a code block's Copy and a diagram's tools are left out. The web has no share-as-image of a single message.
+- **On the web** (#9469): Export image for picked messages (`web/src/views/shell/chat/ExportImage.tsx`, docs/web/web.md "Forwarding a message") draws each reply with the chat's own Markdown, so its cards are the chat's cards; nothing on them answers in a picture, and a code block's Copy and a diagram's tools are left out. The web has no share-as-image of a single message.
 
 Tests: `ShareCardPartsTests` (iOS), `MessagePictureTest` and `AssistantCardsTest.whatAPictureDraws` (Android).
 

@@ -42,11 +42,29 @@ export interface MentionSessionItem {
   readonly assistant: boolean;
 }
 
-export type MentionGroupKind = 'files' | 'workspaces' | 'sessions';
-export type MentionEmptyState = 'reading' | 'no_match_in_folder' | 'no_match' | '';
+export interface MentionDirectionItem {
+  readonly id: string;
+  readonly name: string;
+  readonly title: string;
+  readonly machineId: string;
+  readonly sessionId: string;
+  readonly manager: string;
+  readonly external: boolean;
+  readonly lastText: string;
+}
+
+export type MentionGroupKind = 'roles' | 'files' | 'directions' | 'workspaces' | 'sessions';
+export type MentionEmptyState = 'reading' | 'reading_roles' | 'no_match_in_folder' | 'no_match' | '';
+
+export interface MentionRoleItem {
+  readonly handle: string;
+  readonly displayName: string;
+  readonly description: string;
+  readonly modelSummary: string;
+}
 
 export interface MentionRowItem {
-  readonly kind: 'file' | 'workspace' | 'session';
+  readonly kind: 'role' | 'file' | 'workspace' | 'session' | 'direction';
   readonly group: MentionGroupKind;
   readonly id: string;
   readonly title: string;
@@ -54,6 +72,7 @@ export interface MentionRowItem {
   readonly badge?: string;
   readonly insert?: string;
   readonly dir?: boolean;
+  readonly direction?: MentionDirectionItem;
   readonly workspace?: MentionWorkspaceItem;
   readonly session?: MentionSessionItem;
 }
@@ -63,6 +82,11 @@ export interface MentionContextPayload {
   readonly title: string;
   readonly url: string;
   readonly text: string;
+  readonly direction_id?: string;
+  readonly conversation_id?: string;
+  readonly session_id?: string;
+  readonly machine_id?: string;
+  readonly manager?: string;
   readonly machine?: string;
   readonly cwd?: string;
   readonly branch?: string;
@@ -82,6 +106,7 @@ export interface MentionContextLabels {
   readonly quoteCwd: string;
   readonly workspaceBranch: string;
   readonly quoteSession: string;
+  readonly quoteDirection?: string;
   readonly quoteLast: string;
   readonly untitled: string;
 }
@@ -90,6 +115,8 @@ export interface MentionBuildInput {
   readonly query: string;
   readonly cwd?: string;
   readonly isAssistant: boolean;
+  readonly roles?: readonly MentionRoleItem[];
+  readonly directions?: readonly MentionDirectionItem[];
   readonly selfKey?: string;
   readonly usedPaths: readonly string[];
   readonly dirEntries: readonly MentionFsEntry[];
@@ -285,7 +312,15 @@ function firstOfEachGroup(rows: readonly MentionRowItem[]): MentionRowItem[] {
   });
 }
 
-/** Builds ordered mention rows in 3 hairline-separated groups: Files -> Workspaces (assistant only) -> Sessions. */
+function roleMentionRank(role: MentionRoleItem, query: string): number {
+  const handle = role.handle.toLowerCase();
+  if (!query || handle === query) return 0;
+  if (handle.startsWith(query)) return 1;
+  if (handle.includes(query) || role.displayName.toLowerCase().includes(query)) return 2;
+  return role.description.toLowerCase().includes(query) ? 3 : -1;
+}
+
+/** Roles come first when supplied. Explicit file browsing continues to show only the current folder. */
 export function buildMentionRows(input: MentionBuildInput): MentionRowItem[] {
   const target = resolveMentionBrowseTarget(input.query, input.cwd);
   if (target !== null) {
@@ -315,6 +350,17 @@ export function buildMentionRows(input: MentionBuildInput): MentionRowItem[] {
   }
 
   const q = input.query.toLowerCase();
+  const roles = (input.roles ?? [])
+    .filter((role: MentionRoleItem) => roleMentionRank(role, q) >= 0)
+    .sort((a: MentionRoleItem, b: MentionRoleItem) => roleMentionRank(a, q) - roleMentionRank(b, q))
+    .map((role: MentionRoleItem): MentionRowItem => ({
+      kind: 'role',
+      group: 'roles',
+      id: 'role:' + role.handle,
+      title: '@' + role.handle,
+      detail: role.description.trim() || role.modelSummary,
+      insert: '@' + role.handle + ' '
+    }));
   const out: MentionRowItem[] = [];
   const used = new Set<string>();
 
@@ -364,6 +410,17 @@ export function buildMentionRows(input: MentionBuildInput): MentionRowItem[] {
   }
 
   if (input.isAssistant) {
+    const directions = (input.directions ?? []).filter((d: MentionDirectionItem) =>
+      d.machineId + '/' + d.sessionId !== input.selfKey && (!q || [d.name, d.title, d.id, d.sessionId]
+        .some((value: string) => value.toLowerCase().includes(q))));
+    for (const direction of rankMentionByPrefix(directions, (d: MentionDirectionItem) => d.name, q).slice(0, GROUP_ITEMS_LIMIT)) {
+      out.push({
+        kind: 'direction', group: 'directions', id: 'direction:' + direction.id,
+        title: direction.name, detail: direction.title === direction.name ? '' : direction.title,
+        badge: input.labels.asContextPill, direction
+      });
+    }
+
     const seenWorkspaces = new Set<string>();
     const matchedWorkspaces = input.workspaces.filter((w: MentionWorkspaceItem) => {
       if (!w.cwd) return false;
@@ -425,7 +482,7 @@ export function buildMentionRows(input: MentionBuildInput): MentionRowItem[] {
   }
 
   const limited = input.query.trim().length > 0 ? out : firstOfEachGroup(out);
-  return limited.slice(0, MAX_MENTION_ROWS);
+  return roles.concat(limited).slice(0, MAX_MENTION_ROWS);
 }
 
 export function resolveMentionEmptyState(
@@ -446,12 +503,12 @@ export function buildWorkspaceMentionContext(
 ): MentionContextPayload {
   const title = mentionWorkspaceTitle(workspace);
   const lines: string[] = [
-    labels.workspaceTitle.replace('{title}', title),
-    labels.workspaceMachine.replace('{machine}', machineName),
-    labels.quoteCwd.replace('{cwd}', workspace.cwd),
+    labels.workspaceTitle.replace('{title}', () => title),
+    labels.workspaceMachine.replace('{machine}', () => machineName),
+    labels.quoteCwd.replace('{cwd}', () => workspace.cwd),
   ];
   if (workspace.branch) {
-    lines.push(labels.workspaceBranch.replace('{branch}', workspace.branch));
+    lines.push(labels.workspaceBranch.replace('{branch}', () => workspace.branch));
   }
   const payload: MentionContextPayload = workspace.branch
     ? {
@@ -481,24 +538,40 @@ export function buildSessionMentionContext(
   const title = mentionSessionTitle(session, labels.untitled);
   const agent = mentionAgentLabel(session);
   const lines: string[] = [
-    labels.quoteSession.replace('{title}', title).replace('{agent}', agent),
-    labels.quoteCwd.replace('{cwd}', session.cwd),
+    labels.quoteSession.replace(/\{title\}|\{agent\}/g, (token: string): string =>
+      token === '{title}' ? title : agent
+    ),
+    labels.quoteCwd.replace('{cwd}', () => session.cwd),
   ];
   const last = session.lastText.trim();
   if (last) {
     const clipped = Array.from(last).slice(0, 600).join('');
-    lines.push(labels.quoteLast.replace('{text}', clipped));
+    lines.push(labels.quoteLast.replace('{text}', () => clipped));
   }
   return {
     kind: 'context',
     title,
-    url: 'persona://session/' + session.machineId + '/' + session.sessionId,
+    url: 'persona://session/' + encodeURIComponent(session.machineId) + '/' + encodeURIComponent(session.sessionId),
     text: lines.join('\n'),
   };
 }
 
+export function buildDirectionMentionContext(direction: MentionDirectionItem, labels: MentionContextLabels): MentionContextPayload {
+  const lines = [(labels.quoteDirection || '{title}').replace('{title}', () => direction.name)];
+  const excerpt = Array.from(direction.lastText.trim()).slice(0, 600).join('');
+  if (excerpt) lines.push(labels.quoteLast.replace('{text}', () => excerpt));
+  return {
+    kind: 'context', title: direction.name,
+    url: 'persona://session/' + encodeURIComponent(direction.machineId) + '/' + encodeURIComponent(direction.sessionId),
+    text: lines.join('\n'), direction_id: direction.id, machine_id: direction.machineId, session_id: direction.sessionId,
+    conversation_id: direction.external ? undefined : direction.sessionId, manager: direction.manager || undefined
+  };
+}
+
 function normPath(value: string): string {
-  return value.replace(/\/+$/, '');
+  if (!value) return '';
+  const stripped = value.replace(/\/+$/, '');
+  return stripped || '/';
 }
 
 /** Checks whether `existing` draft contexts already contain `candidate` to avoid duplicate attachments. */
@@ -524,6 +597,12 @@ export function isDuplicateMentionContext(
       const url = typeof item['url'] === 'string' ? (item['url'] as string) : '';
       const title = typeof item['title'] === 'string' ? (item['title'] as string) : '';
       const text = typeof item['text'] === 'string' ? (item['text'] as string) : '';
+      // A direction can refer to the same session as a separate Agent chip.
+      if (candidate.direction_id || item['direction_id']) {
+        if (candidate.direction_id && item['direction_id'] === candidate.direction_id && url === candidate.url &&
+          (item['manager'] || '') === (candidate.manager || '')) return true;
+        continue;
+      }
       if (candidate.url && url === candidate.url) return true;
       if (!candidate.url && title === candidate.title && text === candidate.text) return true;
     }

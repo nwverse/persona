@@ -8,6 +8,121 @@ import (
 	"github.com/nwverse/persona/server/internal/screen"
 )
 
+func TestLocalTerminalInputApprovalPreservesPayloadRisk(t *testing.T) {
+	cases := []struct {
+		input string
+		class proto.DecisionClass
+	}{
+		{`"Tool Permission"`, ""},
+		{`"send email to customer"`, proto.DecisionOutward},
+		{`"delete prod database"`, proto.DecisionIrreversible},
+		{`"购买"`, proto.DecisionMoney}, // i18n-ignore: matched against the card
+		{`"send input to terminal 7088"`, proto.DecisionOutward},
+		{"\"Tool Permission\"\nsend email to customer", proto.DecisionOutward},
+	}
+	for _, tool := range []string{"Codex", "send_command_input", "send_input"} {
+		for _, tc := range cases {
+			t.Run(tool+"/"+tc.input, func(t *testing.T) {
+				detail := "Environment: local\nInput: " + tc.input
+				ix := proto.Interaction{
+					ToolName:  tool,
+					Kind:      proto.IxPermission,
+					Agent:     "codex",
+					Reason:    "Send input to an existing terminal. This terminal was launched outside the sandbox, bypassing any managed network proxy...",
+					Summary:   "Would you like to send input to terminal 7088?\nEnvironment: local\nInput: " + tc.input,
+					ToolInput: json.RawMessage(`{"command":"","detail":` + quoteJSONString(detail) + `,"title":"Would you like to send input to terminal 7088?"}`),
+				}
+				if got := PermissionClass(ix); got != tc.class {
+					t.Errorf("PermissionClass = %q, want %q", got, tc.class)
+				}
+				if why := Approval(ix); (why != "") != tc.class.Valid() {
+					t.Errorf("Approval = %q, want owner-only = %v", why, tc.class.Valid())
+				}
+			})
+		}
+	}
+}
+
+func TestLocalTerminalInputToolInputStripsEscapedPrompt(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		toolInput string
+	}{
+		{
+			name:      "prompt in title",
+			toolInput: `{"command":"","detail":"Environment: local\nInput: \"Tool Permission\"","title":"Would you like to send input to terminal 7088?"}`,
+		},
+		{
+			name:      "prompt in detail",
+			toolInput: `{"command":"","detail":"Would you like to send input to terminal 7088?\nEnvironment: local\nInput: \"Tool Permission\"","title":"Would you like to send input to terminal 7088?"}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ix := proto.Interaction{
+				ToolName:  "Codex",
+				Kind:      proto.IxPermission,
+				Agent:     "codex",
+				Reason:    "Send input to an existing terminal. This terminal was launched outside the sandbox, bypassing any managed network proxy...",
+				Summary:   "Would you like to send input to terminal 7088?\nEnvironment: local\nInput: \"Tool Permission\"",
+				ToolInput: json.RawMessage(tc.toolInput),
+			}
+			if got := PermissionClass(ix); got != "" {
+				t.Errorf("PermissionClass = %q, want empty", got)
+			}
+			if got := Approval(ix); got != "" {
+				t.Errorf("Approval = %q, want empty", got)
+			}
+		})
+	}
+}
+
+func TestLocalTerminalInputPromptStrippingIsPrecise(t *testing.T) {
+	for _, tc := range []struct{ text, want string }{
+		{"Send input to an existing terminal. This terminal was launched outside the sandbox.", ". This terminal was launched outside the sandbox."},
+		{"WOULD YOU LIKE TO SEND INPUT TO TERMINAL 7088?\nEnvironment: local\niNpUt: send email", "\nEnvironment: local\niNpUt: send email"},
+		{"Send input to terminal Input: delete prod", " Input: delete prod"},
+		{"Send input to terminal send email", " send email"},
+		{"Send input to terminal 7088; delete prod", "; delete prod"},
+		{"Input: send input to terminal 7088?\nsend email", "Input: send input to terminal 7088?\nsend email"},
+		{"Send input to terminally send email", "Send input to terminally send email"},
+	} {
+		t.Run(tc.text, func(t *testing.T) {
+			if got := stripLocalTerminalInputPrompt(tc.text); got != tc.want {
+				t.Errorf("stripped text = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestLocalTerminalInputToolNamesAreExact(t *testing.T) {
+	for _, tc := range []struct {
+		tool  string
+		class proto.DecisionClass
+	}{
+		{"send_command_input", ""},
+		{"send_input", ""},
+		{"  SEND_COMMAND_INPUT\t", ""},
+		{"\tSend_Input ", ""},
+		{"mcp__mail__send_input", proto.DecisionOutward},
+		{"mcp__slack__send_message", proto.DecisionOutward},
+		{"mcp__terminal__send_command_input", proto.DecisionOutward},
+		{"__send_input", proto.DecisionOutward},
+		{"mail__send_input", proto.DecisionOutward},
+		{"send_message", proto.DecisionOutward},
+		{"send_input_extra", proto.DecisionOutward},
+	} {
+		t.Run(tc.tool, func(t *testing.T) {
+			ix := proto.Interaction{Kind: proto.IxPermission, ToolName: tc.tool}
+			if got := PermissionClass(ix); got != tc.class {
+				t.Errorf("PermissionClass = %q, want %q", got, tc.class)
+			}
+			if why := Approval(ix); (why != "") != tc.class.Valid() {
+				t.Errorf("Approval = %q, want owner-only = %v", why, tc.class.Valid())
+			}
+		})
+	}
+}
+
 // Owner-risk text matching must classify the action, not an identifier that happens to contain a risk
 // word. A permission to inspect sender, commentary or deletegate is ordinary work a supervisor decides;
 // before identifier boundaries, substring matching mis-stamped those cards as trusted outward or
@@ -292,5 +407,104 @@ func TestOwnerRiskScreenDialogRespectsIdentifierBoundaries(t *testing.T) {
 				t.Fatalf("ScreenClass = %q, want %q", got, tc.class)
 			}
 		})
+	}
+}
+
+// Approval keeps for the user what is theirs by the decision rights: forms and secrets, owner actions, what goes
+// out in their name, spending and deleting; pushing, merging and deploying are the supervisor's.
+func TestUserApproval(t *testing.T) {
+	for _, tc := range []struct {
+		ix   proto.Interaction
+		user bool
+	}{
+		{proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", ToolInput: []byte(`{"command":"git push origin feat/x"}`)}, false},
+		{proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", ToolInput: []byte(`{"command":"gh pr merge 12 --squash"}`)}, false},
+		{proto.Interaction{Kind: proto.IxPlan, Plan: "Merge the PR, then deploy to production."}, false},
+		{proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", ToolInput: []byte(`{"command":"gh issue comment 3 --body hi"}`)}, true},
+		{proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", ToolInput: []byte(`{"command":"send the release announcement"}`)}, true},
+		{proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", ToolInput: []byte(`{"command":"delete the old user records"}`)}, true},
+		{proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", ToolInput: []byte(`{"command":"为订阅付费"}`)}, true}, // i18n-ignore: synthetic payment command
+		{proto.Interaction{Kind: proto.IxPermission, ToolName: "mcp__mail__send", Summary: "Send mail to Bob"}, true},
+		{proto.Interaction{Kind: proto.IxPermission, ToolName: "Write", ToolInput: []byte(`{"file_path":"/work/notes.md","content":"删除旧数据，再发表评论"}`)}, false}, // i18n-ignore: synthetic file payload
+		{proto.Interaction{Kind: proto.IxPermission, ToolName: "Edit", EditableText: "Delete this comment", ToolInput: []byte(`{"file_path":"/work/notes.md","new_string":"Delete this comment"}`)}, false},
+		{proto.Interaction{Kind: proto.IxPermission, ToolName: "File /work/draft.md", ToolInput: []byte(`{"TargetFile":"/work/draft.md","CodeContent":"删除该字段"}`)}, false}, // i18n-ignore: synthetic Antigravity file payload
+		{proto.Interaction{Kind: proto.IxPermission, ToolName: "File /work/review.md", ToolInput: []byte(`{"Path":"/work/review.md","Content":"Replay the comment"}`)}, false},
+		{proto.Interaction{Kind: proto.IxPermission, ToolName: "File /work/edit.md", ToolInput: []byte(`{"TargetFile":"/work/edit.md","TargetContent":"old","ReplacementContent":"Delete this comment"}`)}, false},
+		{proto.Interaction{Kind: proto.IxPermission, ToolName: "File /work/run.json", ToolInput: []byte(`{"command":"send mail"}`)}, true},
+		{proto.Interaction{Kind: proto.IxPermission, ToolName: "Skill", ToolInput: []byte(`{"skill":"agent-browser","args":"只读检查、不发送邮件、不改设置"}`)}, false}, // i18n-ignore: synthetic skill arguments
+		{proto.Interaction{Kind: proto.IxPermission, ToolName: "Skill", ToolInput: []byte(`{"skill":"agent-browser","args":"Do not send mail or delete files"}`)}, false},
+		{proto.Interaction{Kind: proto.IxPermission, ToolName: "Skill", Fields: []proto.Field{{Key: "otp", Label: "OTP"}}}, true},
+		{proto.Interaction{Kind: proto.IxPermission, ToolName: "Skill", Secret: true}, true},
+		{proto.Interaction{Kind: proto.IxPermission, ToolName: "Skill", OwnerProposal: true}, true},
+		{proto.Interaction{Kind: proto.IxPermission, ToolName: "mcp__mail__reply", ToolInput: []byte(`{"body":"A plain project update."}`)}, true},
+		{proto.Interaction{Kind: proto.IxPermission, ToolName: "mcp__github__issue_comment", ToolInput: []byte(`{"body":"A plain project update."}`)}, true},
+		{proto.Interaction{Kind: proto.IxPermission, ToolName: "todo_remove", ToolInput: []byte(`{"id":"item"}`)}, true},
+		{proto.Interaction{Kind: proto.IxPermission, ToolName: "shop_charge", ToolInput: []byte(`{"item":"standard"}`)}, true},
+		{proto.Interaction{Kind: proto.IxPlan, Plan: "Delete the old user records."}, true},
+		{proto.Interaction{Kind: proto.IxPlan, Plan: "删除旧数据"}, true}, // i18n-ignore: synthetic card
+		{proto.Interaction{Kind: proto.IxPlan, Plan: "给账号充值"}, true}, // i18n-ignore: synthetic card
+		{proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", Fields: []proto.Field{{Key: "otp", Label: "OTP"}}}, true},
+		{proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", Secret: true}, true},
+		{proto.Interaction{Kind: proto.IxPermission, ToolName: proto.SecretHandoffTool}, true},
+		{proto.Interaction{Kind: proto.IxPermission, ToolName: "Bash", OwnerProposal: true}, true},
+	} {
+		if got := Approval(tc.ix) != ""; got != tc.user {
+			t.Errorf("%s %s %s: the user's = %v, want %v (%q)", tc.ix.ToolName, tc.ix.ToolInput, tc.ix.Plan, got, tc.user, Approval(tc.ix))
+		}
+	}
+}
+
+func TestReadOnlyShellInspectionsWithRiskNamedCodeIdentifiersStayRoutable(t *testing.T) {
+	jqCmd := `jq '{wrong:[.audit_candidates[]|select(any(.sites[];.source|test("SendGeneric|FailsBeforeSwitch")))]}' /tmp/out.json`
+	jqInput, _ := json.Marshal(map[string]any{"command": jqCmd, "description": "Inspect SendGeneric matches"})
+
+	for _, tc := range []struct {
+		name string
+		ix   proto.Interaction
+	}{
+		{
+			name: "manager-proven ReadOnlyCommand Bash",
+			ix: proto.Interaction{
+				Kind:            proto.IxPermission,
+				ToolName:        "Bash",
+				Summary:         jqCmd,
+				ToolInput:       jqInput,
+				ReadOnlyCommand: true,
+			},
+		},
+		{
+			name: "shellread-proven rg searching camelCase symbols",
+			ix: proto.Interaction{
+				Kind:      proto.IxPermission,
+				ToolName:  "Bash",
+				Summary:   "rg -n 'SendGeneric|DeleteHandler' ./internal",
+				ToolInput: []byte(`{"command":"rg -n 'SendGeneric|DeleteHandler' ./internal"}`),
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if why := Approval(tc.ix); why != "" {
+				t.Fatalf("Approval = %q, want empty", why)
+			}
+			if got := PermissionClass(tc.ix); got != "" {
+				t.Fatalf("PermissionClass = %q, want empty", got)
+			}
+		})
+	}
+
+	screenIx := proto.Interaction{
+		Kind: proto.IxScreen,
+		Dialog: &screen.Dialog{
+			Question:    "Do you want to proceed?",
+			Command:     "rg -n 'SendGeneric|DeleteHandler' ./internal",
+			Description: "Check SendGeneric references in ./internal",
+			Options:     []screen.Option{{Key: "1", Label: "Yes"}, {Key: "4", Label: "No"}},
+		},
+	}
+	if why := Screen(screenIx); why != "" {
+		t.Fatalf("Screen = %q, want empty", why)
+	}
+	if got := ScreenClass(screenIx); got != "" {
+		t.Fatalf("ScreenClass = %q, want empty", got)
 	}
 }

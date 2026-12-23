@@ -15,9 +15,12 @@ const hub = vi.hoisted(() => ({
 }));
 
 vi.mock("../../../lib/store", () => ({
+  onUIPlacementMessage: () => () => {},
+  onAppSocket: () => () => {},
   getState: () => ({ features: hub.features, conn: hub.conn, machines: hub.machines }),
   getSession: () => undefined,
   isOpen: () => hub.open,
+  appSocketReady: () => hub.open,
   send: (msg: Record<string, unknown>) => {
     if (hub.open) hub.sent.push(msg);
   },
@@ -121,7 +124,7 @@ vi.mock("../../../ui/atoms", async (load) => ({
 }));
 
 import { TerminalFeed } from "./feed";
-import { api } from "../../../lib/api";
+import { api, ApiError } from "../../../lib/api";
 import { t } from "../../../i18n";
 
 const TICK_MS = 250;
@@ -187,6 +190,33 @@ describe("a terminal read by screen (#19343)", () => {
 
   describe("in a desktop browser", () => {
     beforeEach(() => pointer(false));
+
+    it.each(["screen", "screen/before", "keys"])("stops polling and input after an unsupported %s", async (endpoint) => {
+      feed = await opened();
+      unsupported(); // Stream refusal alone still permits screen reads.
+      if (endpoint !== "screen") await vi.advanceTimersByTimeAsync(TICK_MS);
+      vi.mocked(api).mockRejectedValueOnce(new ApiError(409, "Messages only", { code: "unsupported" }));
+      if (endpoint === "screen/before") await feed.loadOlder();
+      if (endpoint === "keys") feed.pressKey("enter");
+      await vi.advanceTimersByTimeAsync(TICK_MS);
+      expect(vi.mocked(api).mock.calls.some(([path]) => path.split("?")[0].endsWith("/" + endpoint))).toBe(true);
+      expect(feed.snapshot()).toMatchObject({ unavailable: true, typing: false, screenKeys: false });
+      const reads = screenReads().length;
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(screenReads()).toHaveLength(reads);
+      expect(subscribes()).toHaveLength(1);
+    });
+
+    it("retries a transient screen failure and recovers", async () => {
+      feed = await opened();
+      unsupported();
+      vi.mocked(api).mockRejectedValueOnce(new ApiError(502, "Disconnected", { code: "internal" }));
+      await vi.advanceTimersByTimeAsync(TICK_MS);
+      expect(feed.snapshot().failure).toBeTruthy();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(screenReads().length).toBeGreaterThan(1);
+      expect(feed.snapshot()).toMatchObject({ failure: null, typing: true });
+    });
 
     it("keeps the computer's size and types through /keys", async () => {
       feed = await opened();
@@ -311,14 +341,14 @@ describe("a terminal read by screen (#19343)", () => {
       emit("terminal_control", { state: "fitted", cols: 46, rows: 30 });
       hub.sent = [];
       feed.setWants(false);
-      expect(hub.sent).toEqual([{ type: "terminal_subscribe", machine_id: "m1", session_id: SID }]); // no control: the hub gives the size back
+      expect(hub.sent).toEqual([{ type: "terminal_subscribe", machine_id: "m1", session_id: SID, pace: "mobile" }]); // no control: the hub gives the size back
       expect(feed.snapshot().typing).toBe(false);
       unsupported(); // the hub's word that follows
       expect(feed.snapshot().control).toBe("off");
 
       hub.sent = [];
       feed.setWants(true);
-      expect(subscribes()).toEqual([{ type: "terminal_subscribe", machine_id: "m1", session_id: SID, control: { cols: 46, rows: 30 }, fit: true }]);
+      expect(subscribes()).toEqual([{ type: "terminal_subscribe", machine_id: "m1", session_id: SID, pace: "mobile", control: { cols: 46, rows: 30 }, fit: true }]);
       expect(feed.snapshot().control).toBe("starting");
       emit("terminal_control", { state: "fitted", cols: 46, rows: 30 });
       expect(feed.snapshot().typing).toBe(true);
@@ -332,7 +362,7 @@ describe("a terminal read by screen (#19343)", () => {
       expect(hub.sent).toEqual([{ type: "terminal_unsubscribe", machine_id: "m1", session_id: SID }]);
       hub.sent = [];
       window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true })); // back from the back-forward cache
-      expect(subscribes()).toEqual([{ type: "terminal_subscribe", machine_id: "m1", session_id: SID, control: { cols: 46, rows: 30 }, fit: true }]);
+      expect(subscribes()).toEqual([{ type: "terminal_subscribe", machine_id: "m1", session_id: SID, pace: "mobile", control: { cols: 46, rows: 30 }, fit: true }]);
       emit("terminal_control", { state: "fitted", cols: 46, rows: 30 });
       hub.sent = [];
       feed.dispose();
@@ -344,7 +374,7 @@ describe("a terminal read by screen (#19343)", () => {
       emit("terminal_control", { state: "fitted", cols: 46, rows: 30 });
       hub.sent = [];
       emit("hello", {});
-      expect(subscribes()).toEqual([{ type: "terminal_subscribe", machine_id: "m1", session_id: SID, control: { cols: 46, rows: 30 }, fit: true }]);
+      expect(subscribes()).toEqual([{ type: "terminal_subscribe", machine_id: "m1", session_id: SID, pace: "mobile", control: { cols: 46, rows: 30 }, fit: true }]);
       expect(feed.snapshot().control).toBe("starting");
     });
 
@@ -360,7 +390,7 @@ describe("a terminal read by screen (#19343)", () => {
       expect(subscribes()).toEqual([]);
 
       feed.takeOver(); // the banner's Take control
-      expect(subscribes()).toEqual([{ type: "terminal_subscribe", machine_id: "m1", session_id: SID, control: { cols: 46, rows: 30 }, fit: true, takeover: true }]);
+      expect(subscribes()).toEqual([{ type: "terminal_subscribe", machine_id: "m1", session_id: SID, pace: "mobile", control: { cols: 46, rows: 30 }, fit: true, takeover: true }]);
     });
 
     it("in the page's words when the hub gives none", async () => {
@@ -378,7 +408,7 @@ describe("a terminal read by screen (#19343)", () => {
       expect(feed.snapshot().mode).toBe("poll");
       hub.sent = [];
       feed.takeOver();
-      expect(subscribes()).toEqual([{ type: "terminal_subscribe", machine_id: "m1", session_id: SID, control: { cols: 46, rows: 30 }, fit: true, takeover: true }]);
+      expect(subscribes()).toEqual([{ type: "terminal_subscribe", machine_id: "m1", session_id: SID, pace: "mobile", control: { cols: 46, rows: 30 }, fit: true, takeover: true }]);
       emit("terminal_control", { state: "fitted", cols: 46, rows: 30 });
       expect(feed.snapshot().control).toBe("fitted");
     });
@@ -420,6 +450,34 @@ describe("a terminal read by screen (#19343)", () => {
       hub.sent = [];
       feed = await opened("pane:w1:p3");
       expect(subscribes()[0].fit).toBeUndefined();
+    });
+
+    it("suspends hidden screen redraws while hidden and flushes once when shown again", async () => {
+      hub.features = [];
+      localStorage.setItem("persona.terminal.watch", "1");
+      feed = await opened();
+      feed.setWrap(true);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(feed.snapshot().screen?.rows.length).toBeGreaterThan(0);
+
+      const snapshots: number[] = [];
+      const stop = feed.subscribe(() => snapshots.push(feed.snapshot().screen?.rows.length ?? 0));
+      feed.setShown(false);
+      snapshots.length = 0;
+
+      // Hidden screen updates must not schedule rAF screen reads or keep polling.
+      const callsBefore = vi.mocked(api).mock.calls.length;
+      feed.setWrap(true);
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(snapshots).toHaveLength(0);
+      expect(vi.mocked(api).mock.calls.length).toBe(callsBefore);
+
+      // Showing the panel again resumes polling and flushes the deferred screen redraw.
+      feed.setShown(true);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(snapshots.length).toBeGreaterThanOrEqual(1);
+      expect(vi.mocked(api).mock.calls.length).toBeGreaterThan(callsBefore);
+      stop();
     });
   });
 });

@@ -6,6 +6,7 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -64,6 +65,15 @@ func snapshotChannel(l proto.Launcher, runtime string) (string, proto.ChannelKin
 	return proto.ShellChannel(l.Name), proto.ChannelExternalShell
 }
 
+// wrapsOwnRuntime reports whether l, a launcher a computer listed, is the computer's own command for runtime behind a
+// wrapper of its own: named as the runtime, with a Base URL the computer's shell or a PATH script sets. snapshotChannel
+// keeps it on its shell channel, yet it is still what the computer runs for runtime by default, with no gateway
+// Persona injects, so it also serves native:<runtime>.
+func wrapsOwnRuntime(l proto.Launcher, runtime string) bool {
+	_, kind := snapshotChannel(l, runtime)
+	return kind != proto.ChannelNative && l.Name == runtime
+}
+
 // execAdd is list with v added at its end unless it is there.
 func execAdd(list []string, v string) []string {
 	if v == "" || slices.Contains(list, v) {
@@ -102,11 +112,43 @@ func agentModelsToChannelModels(models []proto.AgentModel) []proto.ChannelModel 
 		if m.Default && defaultIdx < 0 {
 			defaultIdx = len(concrete)
 		}
+		efforts := slices.Clone(m.Efforts)
+		var effortMap map[string]string
+		for k, v := range m.EffortModels {
+			k, v = strings.TrimSpace(k), strings.TrimSpace(v)
+			if k == "" || v == "" {
+				continue
+			}
+			if effortMap == nil {
+				effortMap = map[string]string{}
+			}
+			effortMap[k] = v
+		}
+		for _, opt := range m.EffortOptions {
+			id := strings.TrimSpace(string(opt.ID))
+			if id == "" {
+				continue
+			}
+			if !slices.Contains(efforts, id) {
+				efforts = append(efforts, id)
+			}
+			if mod := strings.TrimSpace(opt.Model); mod != "" {
+				if effortMap == nil {
+					effortMap = map[string]string{}
+				}
+				effortMap[id] = mod
+			}
+		}
+		var effortWire *proto.EffortWire
+		if len(effortMap) > 0 {
+			effortWire = &proto.EffortWire{Via: proto.EffortModelSuffix, Map: effortMap}
+		}
 		concrete = append(concrete, proto.ChannelModel{
 			Canonical:     m.ID,
 			Name:          m.Name,
-			Efforts:       slices.Clone(m.Efforts),
+			Efforts:       efforts,
 			DefaultEffort: m.DefaultEffort,
+			EffortWire:    effortWire,
 		})
 	}
 	if defaultIdx > 0 {
@@ -124,6 +166,57 @@ func agentModelsToChannelModels(models []proto.AgentModel) []proto.ChannelModel 
 		return append([]proto.ChannelModel{defCM}, concrete...)
 	}
 	return concrete
+}
+
+// launcherOwnModels is l's model list with the models l names itself and the list leaves out: its default, small,
+// subagent and custom models, its tier slots, and active purpose/profile bindings that are not retired from its
+// gateway catalog. l runs them (with no model named it starts its default), Settings shows its default as checked and
+// the pickers offer every one of them (offeredGatewayModels), so a start that names one must not be refused as a model
+// l does not have. A Claude Code alias in a slot ("opus", "default") is no model of its own and is left out. A
+// launcher that lists no models stays as it was: its channel lists none, stays passthrough and takes the computer's rows.
+func launcherOwnModels(l StoredLauncher, activeBindings ...[]string) []proto.ProviderModel {
+	if len(l.Models) == 0 {
+		return nil
+	}
+	listed := make(map[string]bool, len(l.Models))
+	for _, m := range l.Models {
+		listed[strings.ToLower(proto.TrimModelWindow(m.ID))] = true
+	}
+	out := l.Models
+	add := func(raw string) {
+		id := proto.TrimModelWindow(strings.TrimSpace(raw))
+		key := strings.ToLower(id)
+		if id == "" || listed[key] || claudeCodeAlias(id) || !proto.ValidModelID(id) {
+			return
+		}
+		listed[key] = true
+		out = append(slices.Clip(out), proto.ProviderModel{ID: id})
+	}
+	for _, id := range []string{l.Model, l.SmallModel, l.SubagentModel, l.CustomModel, l.OpusModel, l.SonnetModel, l.HaikuModel, l.FableModel} {
+		add(id)
+	}
+	for _, group := range activeBindings {
+		for _, id := range group {
+			if _, unlisted := UnlistedGatewayModel(l, id); unlisted {
+				continue
+			}
+			add(id)
+		}
+	}
+	return out
+}
+
+// claudeCodeAlias reports whether id is one of the names Claude Code resolves itself rather than a model id: a tier
+// alias, or one of its own ("default", "best", "opusplan", "inherit"), in any case.
+func claudeCodeAlias(id string) bool {
+	if claudePickAlias(id) != "" {
+		return true
+	}
+	switch strings.ToLower(id) {
+	case "default", "best", "opusplan", "inherit":
+		return true
+	}
+	return false
 }
 
 // hydrateChannelModels fills missing Models (keeping passthrough policy) from cached node model rows.
@@ -166,18 +259,20 @@ func (c *Component) ExecDeclFor(ctx context.Context, purpose string) ExecDecl {
 
 func (s *Component) ExecDeclOf(ctx context.Context, computers bool, purpose string, preloaded []assistantwire.Device) ExecDecl {
 	ctx = WithSettingsMemo(ctx)
-	modelCtx := WithLauncherPurpose(ctx, purpose)
+	modelCtx := WithLauncherPurpose(ctx, cmp.Or(purpose, launcherPurpose(ctx)))
 	d := ExecDecl{
-		Runtimes:             MergeRuntimeCaps(BuiltinRuntimeCaps(), s.executionSettings(ctx).Runtimes),
-		Channels:             map[string]proto.ChannelSupply{},
-		Machines:             map[string]proto.MachineReadiness{},
-		purpose:              purpose,
-		modelAliases:         map[execModelScope]execModelAliases{},
-		noAliasContextMarker: map[string]bool{},
-		machineChannels:      map[string]map[string]proto.ChannelSupply{},
-		readonlyUnsupported:  map[string][]string{},
-		unhydratedChannels:   map[string]proto.ChannelSupply{},
-		skippedOwnService:    map[execModelScope]bool{},
+		Runtimes:                 MergeRuntimeCaps(BuiltinRuntimeCaps(), s.executionSettings(ctx).Runtimes),
+		Channels:                 map[string]proto.ChannelSupply{},
+		Machines:                 map[string]proto.MachineReadiness{},
+		purpose:                  purpose,
+		modelAliases:             map[execModelScope]execModelAliases{},
+		agyCatalogs:              map[execModelScope][]proto.AgentModel{},
+		noAliasContextMarker:     map[string]bool{},
+		machineChannels:          map[string]map[string]proto.ChannelSupply{},
+		readonlyUnsupported:      map[string][]string{},
+		enforcedReadonlyRuntimes: map[string][]string{},
+		unhydratedChannels:       map[string]proto.ChannelSupply{},
+		skippedOwnService:        map[execModelScope]bool{},
 	}
 	addRuntime := func(r string) {
 		if _, ok := d.Runtimes[r]; !ok && r != "" {
@@ -202,9 +297,10 @@ func (s *Component) ExecDeclOf(ctx context.Context, computers bool, purpose stri
 		}
 	}
 	storedByName := map[string]StoredLauncher{}
+	activeBindings := sync.OnceValue(func() map[string][]string { return s.launcherActiveBindings(ctx) })
 	for _, l := range stored {
-		if l.Kind == "api" && !MessagesAPI(l.API) {
-			continue // a Responses or Chat Completions connection runs no runtime: the API purposes call it
+		if l.Kind == proto.KindFallback || (l.Kind == "api" && !MessagesAPI(l.API)) {
+			continue // virtual fallback providers and non-Messages API connections run no runtime
 		}
 		storedByName[l.Name] = l
 		runtime := l.AgentType()
@@ -212,7 +308,7 @@ func (s *Component) ExecDeclOf(ctx context.Context, computers bool, purpose stri
 		channel := cmp.Or(l.Channel, l.Name)
 		if runtime == "claude" {
 			a := execModelAliases{}
-			for _, alias := range []string{"opus", "sonnet", "haiku", "fable"} {
+			for _, alias := range claudeTierAliases {
 				a.add(alias, apiTierAliases[alias](l))
 			}
 			d.modelAliases[execModelScope{launcher: l.Name}] = a
@@ -228,8 +324,12 @@ func (s *Component) ExecDeclOf(ctx context.Context, computers bool, purpose stri
 			// A Persona-managed launcher of its own (not yet folded into a channel) is a channel of one runtime:
 			// nothing else starts on it.
 			p := managedProtocol(l.ManagedLauncher, d.Runtimes)
+			var bound []string
+			if len(l.Models) > 0 {
+				bound = activeBindings()[l.Name]
+			}
 			sup := proto.ChannelSupply{Name: channel, DisplayName: l.DisplayName, Kind: proto.ChannelManaged,
-				Runtime: runtime, Models: channelModels(l.Models, p), Rev: l.SavedRev()}
+				Runtime: runtime, Models: channelModels(launcherOwnModels(l, bound), p), Rev: l.SavedRev()}
 			if p != "" {
 				sup.Endpoints = []proto.WireProtocol{p}
 			}
@@ -255,11 +355,11 @@ func (s *Component) ExecDeclOf(ctx context.Context, computers bool, purpose stri
 	var seen []ZshrcLaunchers
 	var devs []assistantwire.Device
 	if computers {
-		seen, _ = s.ZshrcLaunchersLastSeen(ctx, preloaded...)
-		if len(preloaded) > 0 {
-			devs = preloaded
-		} else {
-			devs = s.host.Devices(ctx)
+		var haveInventory bool
+		seen, _, devs, haveInventory = s.zshrcLaunchersLastSeen(ctx, preloaded...)
+		// An account with a manager always has a device, so an empty inventory read failed.
+		if !haveInventory || len(devs) == 0 {
+			devs = s.host.DeviceList(ctx)
 		}
 	}
 	_, managedClaude := storedByName["claude"]
@@ -269,6 +369,9 @@ func (s *Component) ExecDeclOf(ctx context.Context, computers bool, purpose stri
 		d.machineChannels[dev.ID] = localChannels
 		learnModels := func(ch proto.ChannelSupply, runtime, launcher string) {
 			rows := s.cachedLauncherModelRows(modelCtx, dev.ID, launcher)
+			if runtime == "agy" && len(rows) > 0 {
+				d.agyCatalogs[execModelScope{machine: dev.ID, launcher: launcher}] = rows
+			}
 			if runtime == "claude" && len(rows) > 0 {
 				a := execModelAliases{}
 				a.addRows(rows, d.noAliasContextMarker[launcher])
@@ -284,7 +387,7 @@ func (s *Component) ExecDeclOf(ctx context.Context, computers bool, purpose stri
 			}
 		}
 		for _, l := range stored {
-			if l.Kind == "api" && !MessagesAPI(l.API) || s.ScopeReason(l, dev.ID) != "" {
+			if l.Kind == proto.KindFallback || (l.Kind == "api" && !MessagesAPI(l.API)) || s.ScopeReason(l, dev.ID) != "" {
 				continue
 			}
 			if !s.usableOnAsking(ctx, l, dev.ID, false) {
@@ -306,8 +409,11 @@ func (s *Component) ExecDeclOf(ctx context.Context, computers bool, purpose stri
 			mr.Known = len(z.Launchers) > 0 || z.Sync.SyncedAt != nil
 			devSeen = append(devSeen, z.Launchers...)
 			for _, l := range z.Launchers {
-				if l.ReadonlyUnsupported && snapshotRuntime(l) == "codex" {
+				if l.ReadonlyUnsupported {
 					d.readonlyUnsupported[dev.ID] = execAdd(d.readonlyUnsupported[dev.ID], l.Name)
+				}
+				if l.Agent == "agy" && l.EnforceReadonly {
+					d.enforcedReadonlyRuntimes[dev.ID] = execAdd(d.enforcedReadonlyRuntimes[dev.ID], "agy")
 				}
 				if l.Source == "persona" || proto.IsExternalLauncher(l.Name) {
 					continue // a managed one is listed above; an external adapter is not a runtime
@@ -328,6 +434,18 @@ func (s *Component) ExecDeclOf(ctx context.Context, computers bool, purpose stri
 				}
 				d.Channels[channel] = ch
 				learnModels(ch, runtime, l.Name)
+				// A wrapper named as its runtime keeps its shell channel and alias for what already names them, and
+				// also serves native:<runtime>, unless a Persona-managed launcher owns the name.
+				if _, managed := storedByName[l.Name]; !managed && wrapsOwnRuntime(l, runtime) {
+					native := proto.NativeChannel(runtime)
+					mr.Channels = execAdd(mr.Channels, native)
+					nch, ok := d.Channels[native]
+					if !ok {
+						nch = proto.ChannelSupply{Name: native, Kind: proto.ChannelNative, Runtime: runtime}
+					}
+					d.Channels[native] = nch
+					learnModels(nch, runtime, l.Name)
+				}
 				if _, taken := aliases[l.Name]; !taken {
 					aliases[l.Name] = ExecAlias{Name: l.Name, Spec: proto.ExecutionSpec{Runtime: runtime, Channel: channel,
 						Model: l.Model}}
@@ -383,30 +501,7 @@ func (s *Component) ExecDeclOf(ctx context.Context, computers bool, purpose stri
 	if computers {
 		now := time.Now()
 		for _, rec := range s.HealthRecords(ctx, "", "") {
-			if rec.State == HealthNotLoggedIn {
-				// Only a sign-in check's recent "signed out" blocks the channel; words alone wait for one (#24277).
-				if rec.ChannelKind == proto.ChannelNative && rec.Channel != "" && rec.SignedOut(now) {
-					if d.channelNotLoggedIn == nil {
-						d.channelNotLoggedIn = map[string]map[string]bool{}
-					}
-					if d.channelNotLoggedIn[rec.Machine] == nil {
-						d.channelNotLoggedIn[rec.Machine] = map[string]bool{}
-					}
-					d.channelNotLoggedIn[rec.Machine][rec.Channel] = true
-				}
-				continue
-			}
-			if !rec.Failing() || rec.Machine == "" {
-				continue
-			}
-			rt, ch := d.unhealthyPairOf(rec)
-			if ch == "" {
-				continue
-			}
-			if d.unhealthyPairs == nil {
-				d.unhealthyPairs = map[string][][2]string{}
-			}
-			d.unhealthyPairs[rec.Machine] = append(d.unhealthyPairs[rec.Machine], [2]string{rt, ch})
+			d.foldDispatchHealth(rec, now)
 		}
 	}
 	d.Channels = RunnableRuntimes(d.Channels, d.Runtimes)
@@ -456,12 +551,69 @@ func (d ExecDecl) catalog(machine string) proto.ExecutionCatalog {
 		out.Channels = append(out.Channels, d.channelOn(name, machine))
 	}
 	for _, id := range machines {
-		out.Machines = append(out.Machines, d.Machines[id])
+		mr := d.Machines[id]
+		if len(d.channelNotLoggedIn[id]) > 0 {
+			mr.NotLoggedInChannels = slices.Sorted(maps.Keys(d.channelNotLoggedIn[id]))
+		}
+		out.Machines = append(out.Machines, mr)
 	}
 	for _, a := range d.Aliases {
 		out.Aliases = append(out.Aliases, proto.LauncherAlias{Launcher: a.Name, Spec: a.Spec})
 	}
 	return out
+}
+
+// HealthRecords retains sign-in history for recovery. Only recent evidence
+// blocks dispatch, and only a native channel has a local sign-in.
+func (d *ExecDecl) foldDispatchHealth(rec LauncherHealth, now time.Time) {
+	if rec.Machine == "" {
+		return
+	}
+	rt, channel := d.unhealthyPairOf(rec)
+	if channel == "" {
+		return
+	}
+	if rec.State == HealthNotLoggedIn {
+		age := now.Sub(rec.CheckedAt)
+		if rec.ChannelKind == proto.ChannelNative {
+			if !(rec.SignedOut(now) && !rec.SignedOutAt.After(now)) && (rec.CheckedAt.IsZero() || age < 0 || age >= HealthSignedOutTrust) {
+				return
+			}
+			if d.channelNotLoggedIn == nil {
+				d.channelNotLoggedIn = map[string]map[string]bool{}
+			}
+			if d.channelNotLoggedIn[rec.Machine] == nil {
+				d.channelNotLoggedIn[rec.Machine] = map[string]bool{}
+			}
+			d.channelNotLoggedIn[rec.Machine][channel] = true
+			return
+		}
+		if rec.CheckedAt.IsZero() || age < 0 || age >= HealthStale {
+			return
+		}
+	} else if !rec.Failing() || rec.AgyQuota() {
+		return
+	}
+	if d.unhealthyPairs == nil {
+		d.unhealthyPairs = map[string][][2]string{}
+	}
+	if d.unhealthyPairKinds == nil {
+		d.unhealthyPairKinds = map[string][]string{}
+	}
+	kind := rec.Kind
+	if rec.State == HealthNotLoggedIn && kind == "" {
+		kind = ErrKindAuth
+	}
+	d.unhealthyPairs[rec.Machine] = append(d.unhealthyPairs[rec.Machine], [2]string{rt, channel})
+	d.unhealthyPairKinds[rec.Machine] = append(d.unhealthyPairKinds[rec.Machine], kind)
+	if d.unhealthyPairRoutes == nil {
+		d.unhealthyPairRoutes = map[string][]LauncherHealth{}
+	}
+	var route LauncherHealth
+	if rec.RouteModelOnly() {
+		route = rec
+	}
+	d.unhealthyPairRoutes[rec.Machine] = append(d.unhealthyPairRoutes[rec.Machine], route)
 }
 
 // unhealthyPairOf maps one failing LauncherHealth record to the (runtime, channel) pair it affects,

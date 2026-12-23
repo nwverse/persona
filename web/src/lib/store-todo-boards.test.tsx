@@ -4,11 +4,10 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { MANAGER_HEADER } from "./manager-choice";
-import { todosV2LabsSource } from "./labs-todos-v2";
 import { setTodoSeen } from "./todo-seen";
 import { useTodoRead } from "./todo-owner-needs";
-import { dropTodo } from "../features/todos/todo-actions";
-import { connect, getState, patchAssistant, putTodo, refreshAssistant, refreshTodos, reset } from "./store";
+import { dropTodo } from "../features/tasks/todo-actions";
+import { connect, getState, onHubEvent, patchAssistant, putTodo, refreshAssistant, refreshTodos, reset } from "./store";
 import { deleteTodo, updateTodo, type Todo } from "./todos";
 import type { TodoBoardProjection, TodoBoardRead, TodoBoardSectionKey, TodoReadCapabilities, TodoReadMetadata } from "./todo-board-wire";
 
@@ -125,7 +124,8 @@ it("fills a legacy scoped board and rejects its reply after an atomic projection
   await act(async () => root.render(<BoardProbe id="assistant" />));
   await act(async () => vi.waitFor(() => expect(getState().scopedTodoBoard?.board?.counts.todo).toBe(1)));
   const scoped = reads.mock.calls.find(([, init]) => new Headers(init?.headers).has(MANAGER_HEADER));
-  expect(scoped?.[0]).toBe("/api/v1/todos?closed_limit=50&fields=list");
+  // Without the task-workspace module feature the scoped read keeps the legacy /todos transport.
+  expect(scoped?.[0]).toBe("/api/v1/todos?closed_limit=20&fields=list");
   expect(rendered.at(-1)).toEqual({ id: "assistant", rows: [a.id], entries: [a.id] });
 
   pending = deferred<Response>();
@@ -134,10 +134,33 @@ it("fills a legacy scoped board and rejects its reply after an atomic projection
   expect(rendered.at(-1)).toEqual({ id: "assistant", rows: [a.id], entries: [a.id] });
   reply = combined("atomic", [a, b], board([a, b]), { assistant: board([a, b]) });
   await act(async () => refreshTodos());
-  await act(async () => pending?.resolve(combined("legacy-scope", [a], board([a]))));
+  await act(async () => pending?.resolve(Response.json(board([a]))));
   expect(rendered.at(-1)).toEqual({ id: "assistant", rows: [a.id, b.id], entries: [a.id, b.id] });
   expect(getState().scopedTodoBoard).toBeUndefined();
   expect(reads).toHaveBeenCalledTimes(5);
+});
+
+it("reads the scoped board from the task-workspace module endpoint when advertised", async () => {
+  const a = row("primary");
+  const reads = vi.fn(async (url: string, init?: RequestInit) => {
+    const path = new URL(url, "http://hub").pathname;
+    if (path === "/api/v1/modules/task-workspace/board" && new Headers(init?.headers).has(MANAGER_HEADER)) {
+      return Response.json(board([a]));
+    }
+    return combined("legacy", [a], board([a]));
+  });
+  vi.stubGlobal("fetch", reads);
+  getState().features = ["module.task-workspace"];
+  await refreshTodos();
+  selected("assistant");
+  await act(async () => root.render(<BoardProbe id="assistant" />));
+  await act(async () => vi.waitFor(() => expect(getState().scopedTodoBoard?.board?.counts.todo).toBe(1)));
+  const moduleCall = reads.mock.calls.find(([url, init]) =>
+    new URL(String(url), "http://hub").pathname === "/api/v1/modules/task-workspace/board"
+    && new Headers(init?.headers).get(MANAGER_HEADER) === "assistant");
+  expect(moduleCall).toBeDefined();
+  expect(rendered.at(-1)?.entries).toEqual([a.id]);
+  getState().features = [];
 });
 
 it("advances write counts for the owning assistant and merged board only once per revision", async () => {
@@ -235,7 +258,7 @@ it("refreshes the assistant and invalidates the list when settings change in ano
   const a = row("primary");
   let enabled = true;
   const sent: (string | null)[] = [];
-  const assistant = () => Response.json({ manager: "assistant", todos_v2: enabled, conversations: [] });
+  const assistant = () => Response.json({ manager: "assistant", timeline_highlights: enabled, conversations: [] });
   const held = deferred<Response>();
   let hold = false;
   vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
@@ -260,21 +283,23 @@ it("refreshes the assistant and invalidates the list when settings change in ano
   connect();
   Socket.latest.push({ type: "hello", resumed: true });
   const changed = vi.fn();
-  const unsubscribe = todosV2LabsSource("assistant").subscribe!(changed);
+  const unsubscribe = onHubEvent("assistant_settings", (event) => {
+    if (event.manager === "assistant") changed();
+  });
   hold = true;
   const stale = refreshAssistant({ coalesce: true });
   const old = assistant();
   enabled = false;
   Socket.latest.push({ type: "assistant_settings", manager: "assistant" });
   await vi.waitFor(() => {
-    expect(getState().assistant?.todos_v2).toBe(false);
+    expect(getState().assistant?.timeline_highlights).toBe(false);
     expect(getState().todoBoard).toBeNull();
   });
   held.resolve(old);
   expect(await stale).toBe(false);
   expect(changed).toHaveBeenCalledOnce();
   expect(sent).toEqual([null, null]);
-  expect(getState().assistant?.todos_v2).toBe(false);
+  expect(getState().assistant?.timeline_highlights).toBe(false);
   unsubscribe();
 });
 
@@ -327,4 +352,39 @@ it.each([
   await act(async () => vi.waitFor(() => expect(reads.at(-1)).toEqual(expected(enabled))));
   expect(reads).not.toContainEqual({ layout: true, board: undefined });
   expect(reads).not.toContainEqual({ layout: false, board: current.id });
+});
+
+it("keeps To-dos layout, board, fold preference, and revision check working when /assistant omits retired todos_v2", async () => {
+  const active = row("decoupled");
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+    if (url.endsWith("/assistant")) {
+      return Response.json({
+        manager: "assistant",
+        settings_revision: "rev-1",
+        todo_contract: contract,
+        todos_v2_fold_children: false,
+        conversations: [],
+      });
+    }
+    if (url.includes("/todos")) {
+      return combined("rev-1", [active], board([active]), undefined, { settings_revision: "rev-1", todo_contract: contract });
+    }
+    return Response.json({});
+  }));
+
+  const snapshots: Array<{ layout: boolean | null; boardId: string | undefined; foldChildren: boolean }> = [];
+  function Probe() {
+    const read = useTodoRead({ ...scope("assistant"), several: false });
+    snapshots.push({
+      layout: read.layout,
+      boardId: read.board?.status_groups.find((g) => g.key === "todo")?.entries[0]?.todo_id,
+      foldChildren: read.foldChildren,
+    });
+    return null;
+  }
+
+  await refreshAssistant();
+  await refreshTodos();
+  await act(async () => root.render(<Probe />));
+  expect(snapshots.at(-1)).toEqual({ layout: true, boardId: active.id, foldChildren: false });
 });

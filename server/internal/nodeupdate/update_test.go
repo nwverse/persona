@@ -66,8 +66,18 @@ func TestMain(m *testing.M) {
 func fixtures(t *testing.T) (string, string) {
 	t.Helper()
 	fixtureOnce.Do(func() {
+		// The fixtures that run as a systemd-invoked node (INVOCATION_ID=fake-service) are user units, as they were
+		// before the watchdog read the cgroup (#35495): their fake systemd-run gets --user. Without this they would
+		// classify the test's own cgroup, and in a container or under a CI runner's system service an unprivileged
+		// node there refuses updates (systemdSystemUnsupervised) before the test begins one.
+		cgroup := filepath.Join(fixtureDir, "user-unit.cgroup")
+		if err := os.WriteFile(cgroup, []byte("0::/user.slice/user-1000.slice/user@1000.service/app.slice/persona-node.service\n"), 0o600); err != nil {
+			fixtureErr = err
+			return
+		}
 		for _, version := range []string{"old", "intermediate", "next"} {
-			cmd := exec.Command("go", "build", "-o", filepath.Join(fixtureDir, version), "-ldflags=-X main.version="+version, "./testdata")
+			ldflags := "-ldflags=-X main.version=" + version + " -X 'github.com/nwverse/persona/server/internal/nodeupdate.selfCgroup=" + cgroup + "'"
+			cmd := exec.Command("go", "build", "-o", filepath.Join(fixtureDir, version), ldflags, "./testdata")
 			if out, err := cmd.CombinedOutput(); err != nil {
 				fixtureErr = fmt.Errorf("build fixture: %w: %s", err, out)
 				return
@@ -379,9 +389,54 @@ func TestResumeRetriesLimitsConcurrencyAndCancellation(t *testing.T) {
 	if _, err := m.Chunk(proto.NodeUpdateChunkParams{ID: id, Data: chunk}); err == nil {
 		t.Fatal("aborted upload accepted data")
 	}
+	p.Size = 260 << 20
+	got, err := m.Begin(p)
+	if err != nil {
+		t.Fatalf("260 MiB upload rejected: %v", err)
+	}
+	if err := m.Abort(got.ID); err != nil {
+		t.Fatal(err)
+	}
 	p.Size = MaxSize + 1
 	if _, err := m.Begin(p); err == nil {
 		t.Fatal("unbounded upload accepted")
+	} else if !strings.Contains(err.Error(), fmt.Sprintf("%d", MaxSize+1)) ||
+		!strings.Contains(err.Error(), fmt.Sprintf("%d", MaxSize)) {
+		t.Fatalf("oversized Begin error must name the size and limit, got %q", err)
+	}
+}
+
+func TestBeginSizeDiagnosticNamesActualSizeAndLimit(t *testing.T) {
+	m, data, _ := testManager(t)
+	p := spec(data, "next")
+
+	p.Size = MaxSize + 1<<20 // one MiB over the cap
+	_, err := m.Begin(p)
+	if err == nil {
+		t.Fatal("oversized upload accepted")
+	}
+	msg := err.Error()
+	for _, want := range []string{
+		fmt.Sprintf("%d bytes", p.Size),
+		fmt.Sprintf("%d bytes", MaxSize),
+		fmt.Sprintf("%d MiB", MaxSize>>20),
+		"exceeds the maximum",
+	} {
+		if !strings.Contains(msg, want) {
+			t.Fatalf("error %q does not contain %q", msg, want)
+		}
+	}
+
+	p.Size = 0
+	if _, err := m.Begin(p); err == nil || !strings.Contains(err.Error(), "size must be greater than zero") {
+		t.Fatalf("zero size error = %v, want a positive-size diagnostic", err)
+	}
+
+	// A size within the cap still fails only on a malformed identity/version, never on the size guard.
+	p.Size = MaxSize
+	p.SHA256 = "not-a-hash"
+	if _, err := m.Begin(p); err == nil || strings.Contains(err.Error(), "exceeds the maximum") {
+		t.Fatalf("malformed hash error = %v, want the sha/version validation", err)
 	}
 }
 
@@ -897,6 +952,63 @@ func TestCapabilityRequiresResidentSupervisor(t *testing.T) {
 	}
 }
 
+func TestUnmanagedManagerPopulatesExecutableAndRefusesRemoteUpdate(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("XPC_SERVICE_NAME", "")
+	t.Setenv("INVOCATION_ID", "")
+	old, next := fixtures(t)
+	data, err := os.ReadFile(next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	exe := filepath.Join(dir, "personad")
+	if err := copyFile(old, exe); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "personad-link")
+	if err := os.Symlink(exe, link); err != nil {
+		t.Fatal(err)
+	}
+
+	oldCurrentExe := currentExecutable
+	t.Cleanup(func() { currentExecutable = oldCurrentExe })
+	currentExecutable = func() (string, error) { return link, nil }
+
+	m := New("old", func(string) {}, Options{})
+	t.Cleanup(m.Close)
+	if got := m.Executable(); got != exe {
+		t.Fatalf("Executable() = %q, want resolved %q", got, exe)
+	}
+	ok, reason := m.Capability()
+	if ok || reason == "" {
+		t.Fatalf("Capability() = (%v, %q), want (false, non-empty)", ok, reason)
+	}
+	if _, err := m.Begin(spec(data, "next")); err == nil || !strings.Contains(err.Error(), reason) {
+		t.Fatalf("Begin() error = %v, want error containing %q", err, reason)
+	}
+	if err := m.Confirm("old"); err == nil || !strings.Contains(err.Error(), reason) {
+		t.Fatalf("Confirm() error = %v, want error containing %q", err, reason)
+	}
+	if m.RestartRequired() {
+		t.Fatal("unmanaged node should not require restart")
+	}
+
+	// Best-effort executable resolution failure must preserve the unmanaged capability reason.
+	currentExecutable = func() (string, error) { return "", errors.New("procfs unavailable") }
+	mErr := New("old", func(string) {}, Options{})
+	t.Cleanup(mErr.Close)
+	if got := mErr.Executable(); got != "" {
+		t.Fatalf("Executable() after resolution failure = %q, want empty", got)
+	}
+	if ok2, reason2 := mErr.Capability(); ok2 || reason2 != reason {
+		t.Fatalf("Capability() = (%v, %q), want (false, %q)", ok2, reason2, reason)
+	}
+}
+
 func TestNewProcessCrashAndMissingConfirmationRollbackWithoutHub(t *testing.T) {
 	old, next := fixtures(t)
 	for _, crash := range []bool{true, false} {
@@ -1063,6 +1175,9 @@ func TestDeclaredSupervisorNeedsPsThatReportsStartTimes(t *testing.T) {
 	}
 	if got := i18n.T(i18n.ZhHans, "devices-deploy.node_mac_app_bundle"); got != macAppBundleUpdate {
 		t.Fatalf("hub catalog has %q for the node's %q", got, macAppBundleUpdate)
+	}
+	if got := i18n.T(i18n.ZhHans, "devices-deploy.node_systemd_system_unsupported"); got != systemdSystemUnsupervised {
+		t.Fatalf("hub catalog has %q for the node's %q", got, systemdSystemUnsupervised)
 	}
 }
 
@@ -1298,5 +1413,154 @@ func TestDeclaredSupervisorUpdateConfirmsOrRollsBack(t *testing.T) {
 				t.Fatal("a declared supervisor's update went through systemd-run")
 			}
 		})
+	}
+}
+
+func TestCheckEqualAndRuntimePackagesValidation(t *testing.T) {
+	a := Check{
+		Version:                 "v2",
+		OS:                      runtime.GOOS,
+		Arch:                    runtime.GOARCH,
+		Program:                 "personad",
+		ResidentHandover:        true,
+		RuntimePackages:         []string{"persona-antigravity-runtime", "persona-pi-runtime"},
+		RuntimePackagesReported: true,
+	}
+	b := a
+	b.RuntimePackages = append([]string(nil), a.RuntimePackages...)
+	if !a.Equal(b) {
+		t.Fatal("identical Checks compared unequal")
+	}
+	b.RuntimePackages = []string{"persona-antigravity-runtime"}
+	if a.Equal(b) {
+		t.Fatal("Checks with different RuntimePackages compared equal")
+	}
+
+	buildCheckBin := func(t *testing.T, withDistIndex bool, reportJSON string) string {
+		t.Helper()
+		src := t.TempDir()
+		if err := os.WriteFile(filepath.Join(src, "go.mod"), []byte("module example.test/check\n\ngo 1.21\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		cmdDir := filepath.Join(src, "cmd", "personad")
+		distDir := filepath.Join(cmdDir, "dist")
+		if err := os.MkdirAll(distDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(distDir, "README.md"), []byte("Generated\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if withDistIndex {
+			const part = "antigravity-0123456789abcdef.tar.gz"
+			if err := os.WriteFile(filepath.Join(distDir, part), []byte("packed"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(distDir, "index.json"), []byte(`{"persona-antigravity-runtime":["`+part+`"]}`+"\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		mainGo := `package main
+
+import (
+	"embed"
+	"fmt"
+	"os"
+)
+
+//go:embed all:dist
+var embedded embed.FS
+
+func main() {
+	_, _ = embedded.ReadDir("dist")
+	if len(os.Args) > 1 && os.Args[1] == "node-update-check" {
+		fmt.Println(` + "`" + reportJSON + "`" + `)
+	}
+}
+`
+		if err := os.WriteFile(filepath.Join(cmdDir, "main.go"), []byte(mainGo), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		out := filepath.Join(t.TempDir(), "personad")
+		cmd := exec.Command("go", "build", "-buildvcs=false", "-trimpath", "-ldflags", "-s -w", "-o", out, "./cmd/personad")
+		cmd.Dir = src
+		cmd.Env = append(os.Environ(), "CGO_ENABLED=0", "GOFLAGS=", "GOWORK=off")
+		if raw, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("go build fixture: %v\n%s", err, raw)
+		}
+		return out
+	}
+
+	makeSpec := func(t *testing.T, path string) proto.NodeUpdateBeginParams {
+		t.Helper()
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return spec(raw, "next")
+	}
+
+	reportedEmptyJSON, _ := json.Marshal(Check{
+		Version: "next", OS: runtime.GOOS, Arch: runtime.GOARCH, Program: "personad",
+		ResidentHandover: true, RuntimePackagesReported: true,
+	})
+	reportedValidJSON, _ := json.Marshal(Check{
+		Version: "next", OS: runtime.GOOS, Arch: runtime.GOARCH, Program: "personad",
+		ResidentHandover: true, RuntimePackagesReported: true,
+		RuntimePackages: []string{"persona-antigravity-runtime"},
+	})
+	legacyJSON, _ := json.Marshal(Check{
+		Version: "next", OS: runtime.GOOS, Arch: runtime.GOARCH, Program: "personad",
+		ResidentHandover: true,
+	})
+
+	emptyReported := buildCheckBin(t, false, string(reportedEmptyJSON))
+	validReported := buildCheckBin(t, true, string(reportedValidJSON))
+	legacyEmpty := buildCheckBin(t, false, string(legacyJSON))
+	legacyValid := buildCheckBin(t, true, string(legacyJSON))
+
+	if _, err := validateReplacement(t.Context(), emptyReported, makeSpec(t, emptyReported), true, true); err == nil ||
+		!strings.Contains(err.Error(), "built without go generate ./internal/runtimepkg") {
+		t.Fatalf("validateReplacement(emptyReported, required=true) = %v, want missing runtime packages error", err)
+	}
+	if _, err := validateReplacement(t.Context(), emptyReported, makeSpec(t, emptyReported), true, false); err != nil {
+		t.Fatalf("validateReplacement(emptyReported, required=false) = %v, want nil", err)
+	}
+	if got, err := validateReplacement(t.Context(), validReported, makeSpec(t, validReported), true, true); err != nil ||
+		!got.RuntimePackagesReported || len(got.RuntimePackages) != 1 {
+		t.Fatalf("validateReplacement(validReported, required=true) = %+v, %v", got, err)
+	}
+	if _, err := validateReplacement(t.Context(), legacyEmpty, makeSpec(t, legacyEmpty), true, true); err == nil ||
+		!strings.Contains(err.Error(), "built without go generate ./internal/runtimepkg") {
+		t.Fatalf("validateReplacement(legacyEmpty, required=true) = %v, want fallback rejection", err)
+	}
+	if _, err := validateReplacement(t.Context(), legacyValid, makeSpec(t, legacyValid), true, true); err != nil {
+		t.Fatalf("validateReplacement(legacyValid, required=true) = %v, want nil", err)
+	}
+}
+
+func TestReplaceProgram(t *testing.T) {
+	dir := t.TempDir()
+	src, dst := filepath.Join(dir, "staged.exe"), filepath.Join(dir, "node.exe")
+	for _, build := range []string{"first", "upgrade"} {
+		if err := os.WriteFile(src, []byte(build), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := ReplaceProgram(src, dst); err != nil {
+			t.Fatalf("%s: %v", build, err)
+		}
+		if got, err := os.ReadFile(dst); err != nil || string(got) != build {
+			t.Fatalf("%s: installed %q, %v", build, got, err)
+		}
+		if _, err := os.Stat(src); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s: staged file still present: %v", build, err)
+		}
+	}
+
+	// A missing staged file forces the second move on Windows to fail.
+	if err := ReplaceProgram(src, dst); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing source: %v", err)
+	}
+	if got, err := os.ReadFile(dst); err != nil || string(got) != "upgrade" {
+		t.Fatalf("failed install lost the previous program: %q, %v", got, err)
 	}
 }

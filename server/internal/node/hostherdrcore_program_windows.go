@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
-	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,7 +13,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/herdrcore"
 	"github.com/nwverse/persona/server/internal/host"
-	"github.com/nwverse/persona/server/internal/shellcmd"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr"
+	localws "github.com/nwverse/persona/server/internal/node/taskworkspace/local"
 )
 
 const herdrCoreNativeEnv = "PERSONA_HERDR_NATIVE"
@@ -92,73 +92,22 @@ func (n *Node) prepareHerdrCoreProgram(ctx context.Context, launch host.Launcher
 	if adoptedPane(ctx) != nil || keptClaimOf(ctx) != nil {
 		return ctx, errors.New("native Herdr App starts require a new terminal; start or resume in a new tab")
 	}
-	segs, ok := shellcmd.Split(command)
-	if !ok || len(segs) != 1 || segs[0].Subst || segs[0].Redirect != "" {
-		return ctx, errors.New("cannot prepare the Herdr App launcher as program arguments")
-	}
-	words := segs[0].Words
-	env := map[string]string{}
-	// terminal.run overlays the core's environment. Blank inherited assistant-only
-	// values here; native helpers remove the names before launching their children.
-	for _, key := range agentUnsetNames() {
-		env[key] = ""
-	}
-	env["PERSONA_HOME"], env["PERSONA_AGENT"], env[herdrCoreNativeEnv] = n.dir, "1", "1"
-	for _, kv := range opGuardEnvList(n.dir) {
-		k, v, _ := strings.Cut(kv, "=")
-		env[k] = v
-	}
-	if opGuardActive(n.dir) {
-		env["PATH"] = prependPathList(os.Getenv("PATH"), opGuardBinDir(n.dir))
-	}
-	for len(words) > 0 && shellcmd.AssignRe.MatchString(words[0]) {
-		key, value, _ := strings.Cut(words[0], "=")
-		// launcherCommandQ uses this form only for the configured Claude profile.
-		if key == "CLAUDE_CONFIG_DIR" {
-			value = strings.Replace(value, "$HOME", n.home, 1)
-		}
-		env[key] = value
-		words = words[1:]
-	}
-	if len(words) == 0 {
-		return ctx, errors.New("Herdr App launcher has no program")
-	}
-	argv := append([]string(nil), words...)
-	if path := herdrCoreNativeExecutable(words[0]); path != "" {
-		argv[0] = path
-		// Supported npm Codex shims resolve to their PE executable; other scripts
-		// use PowerShell below, retaining literal arguments in an encoded command.
-		if strings.EqualFold(filepath.Ext(path), ".cmd") && windowsShellName(path) == "codex.cmd" {
-			var e []string
-			path, e, err := codexStartProgram(path, true, nil)
-			if err != nil {
-				return ctx, err
-			}
-			argv[0] = path
-			for _, kv := range e {
-				k, v, _ := strings.Cut(kv, "=")
-				env[k] = v
-			}
-		}
-	}
-	if ext := strings.ToLower(filepath.Ext(argv[0])); ext != ".exe" && ext != ".com" {
-		ps, err := herdrCorePowerShell()
-		if err != nil {
-			return ctx, err
-		}
-		argv = herdrCorePowerShellArgv(ps, argv)
-	}
-	if err := codexStartCommandLine(argv); err != nil {
+	ps, err := windowsPowerShell()
+	if err != nil {
 		return ctx, err
 	}
-	program := &herdrCoreProgram{
-		RunOpts:           herdrcore.RunOpts{Argv: argv, Env: env},
-		expectedSessionID: expectedSessionID,
+	command = n.agentStartCommand(command, powerShellQuote, windowsPowerShellPane)
+	if backend := localws.LaunchFrom(ctx); backend != nil {
+		command = localDirectoryCommand(backend.Root(), command)
 	}
-	if backend := backendLaunchFrom(ctx); backend != nil {
-		program.Cwd = backend.executor.journal.Plan.RootPath
+	path, content, err := writeStartScriptContent(n.dir, command, "", windowsPowerShellPane)
+	if err != nil {
+		return ctx, err
 	}
-	return context.WithValue(ctx, herdrCoreProgramKey{}, program), nil
+	opts := herdrcore.RunOpts{Argv: []string{ps, "-NoLogo", "-NoExit", "-File", path}, Env: map[string]string{"PERSONA_HOME": n.dir, "PERSONA_AGENT": "1", herdrCoreNativeEnv: "1"}}
+	program := herdr.NewCoreProgram(opts, expectedSessionID, path, content)
+
+	return herdr.WithCoreProgram(ctx, program), nil
 }
 
 // Resolve only on disk: starting a terminal must never probe a Git Bash rc file.
@@ -180,20 +129,7 @@ func herdrCoreNativeExecutable(name string) string {
 	return ""
 }
 
-func herdrCorePowerShell() (string, error) {
-	if path, err := exec.LookPath("pwsh.exe"); err == nil {
-		return path, nil
-	}
-	for _, path := range []string{
-		filepath.Join(os.Getenv("ProgramFiles"), "PowerShell", "7", "pwsh.exe"),
-		filepath.Join(os.Getenv("SystemRoot"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe"),
-	} {
-		if st, err := os.Stat(path); err == nil && st.Mode().IsRegular() {
-			return path, nil
-		}
-	}
-	return "", fmt.Errorf("Herdr App launcher requires PowerShell; install PowerShell 7 or restore Windows PowerShell")
-}
+func herdrCorePowerShell() (string, error) { return windowsPowerShell() }
 
 func herdrCoreEncodedCommand(line string) string {
 	u := utf16.Encode([]rune(line))

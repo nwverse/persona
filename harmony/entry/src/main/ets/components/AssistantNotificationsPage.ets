@@ -1,3 +1,6 @@
+import { secondaryAction, secondaryPlacementLayout } from '../core/SecondaryPlacements';
+import type { UIPlacementFormFactor } from '../core/UIPlacementProjection';
+import { SecondaryMore } from './SecondaryPlacementActions';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { LengthMetrics } from '@kit.ArkUI';
 import { i18n } from '@kit.LocalizationKit';
@@ -35,6 +38,7 @@ import { ButtonStyles } from '../design/Controls';
 import { PersonaSheetHeader, PersonaStatusPill } from '../design/NormalizedPrimitives';
 import type { PersonaStatusTone } from '../design/NormalizedPrimitives';
 import { PhoneStyle } from '../design/PhoneStyle';
+import { formatCount } from '../core/LocalePluralize';
 import { tr } from '../design/Strings';
 import { Symbols } from '../design/Symbols';
 import { Tokens } from '../design/Tokens';
@@ -51,6 +55,7 @@ const RELATIVE_TIME_TICK_MS = 15000;
 @ComponentV2
 export struct AssistantNotificationsPage {
   @Require @Param model: ClientModel;
+  @Param placementFormFactor: UIPlacementFormFactor = 'compact';
   @Param embedded: boolean = false;
   @Param visible: boolean = true;
   @Param focusId: string = '';
@@ -524,7 +529,7 @@ export struct AssistantNotificationsPage {
 
   private runAccessibleText(run: HistoryRoutineRunRow): string {
     const title = run.taskTitle || tr('history_untitled_routine');
-    const countLabel = tr('history_run_all_done').replace('{count}', String(run.items.length));
+    const countLabel = formatCount(tr, 'history_run_all_done_one', 'history_run_all_done', run.items.length);
     const stateLabel = this.isRunExpanded(run.id) ? tr('control_expanded') : tr('control_collapsed');
     const exact = formatWhenExact(run.at || run.timestampMs, this.activeLocale());
     return [title, countLabel, stateLabel, exact].filter((s: string) => s.length > 0).join(', ');
@@ -611,6 +616,11 @@ export struct AssistantNotificationsPage {
     .width(Tokens.popupWidth)
   }
 
+  @Computed get historyRefreshPlacement(): string {
+    return secondaryPlacementLayout(this.model.publicPlacementRead, this.placementFormFactor, 'inboxList')
+      .visibility.get('core/inbox.history-refresh') ?? 'hidden';
+  }
+
   @Builder filterBar() {
     Column({ space: Tokens.spaceXs }) {
       Row({ space: Tokens.spaceS }) {
@@ -655,7 +665,7 @@ export struct AssistantNotificationsPage {
           })
           .id('notifications.search')
 
-        if (this.embedded && this.store.state !== 'unsupported') {
+        if (this.embedded && this.store.state !== 'unsupported' && this.historyRefreshPlacement === 'pinned') {
           Button({ type: ButtonType.Circle }) {
             SymbolGlyph(Symbols.refresh)
               .fontSize('16vp')
@@ -674,6 +684,17 @@ export struct AssistantNotificationsPage {
             void this.refreshList();
           })
           .id('notifications.center.refresh')
+        }
+        if (this.embedded && this.store.state !== 'unsupported' && this.historyRefreshPlacement === 'more') {
+          SecondaryMore({
+            items: [secondaryAction('core/inbox.history-refresh', tr('inbox_history_refresh'), !this.refreshing)],
+            run: () => {
+              if (this.historyRefreshPlacement === 'more' && !this.refreshing) {
+                Haptics.tap();
+                void this.refreshList();
+              }
+            }
+          })
         }
 
         Button({ type: ButtonType.Circle }) {
@@ -967,7 +988,7 @@ export struct AssistantNotificationsPage {
             .alignItems(VerticalAlign.Center)
           }
 
-          Text(tr('history_run_all_done').replace('{count}', String(run.items.length)))
+          Text(formatCount(tr, 'history_run_all_done_one', 'history_run_all_done', run.items.length))
             .fontSize(Tokens.typeSize('caption', this.env.isCompactSlab))
             .minFontScale(Tokens.typeMinScale('caption'))
             .maxFontScale(Tokens.typeMaxScale('caption'))

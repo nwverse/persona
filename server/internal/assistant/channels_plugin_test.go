@@ -15,6 +15,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/channelpace"
+	"github.com/nwverse/persona/server/internal/assistant/tonecards"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -319,7 +322,7 @@ func TestChannelAnswerSuccessKeepsSameIDReplacementAsk(t *testing.T) {
 	<-started
 	s.chans.mu.Lock()
 	s.chans.st.Asks = append(s.chans.st.Asks, channel.NewAsk("examplechat", replacement, time.Unix(200, 0)))
-	s.chans.noteEndedLocked(channel.NewAsk("examplechat", replacement, time.Unix(200, 0)))
+	s.chans.mem.NoteEnded(channel.NewAsk("examplechat", replacement, time.Unix(200, 0)), s.chans.clock())
 	s.saveChannelStateLocked()
 	s.chans.mu.Unlock()
 	close(release)
@@ -330,27 +333,13 @@ func TestChannelAnswerSuccessKeepsSameIDReplacementAsk(t *testing.T) {
 		t.Fatalf("the first answer removed the replacement ask: %+v", kept)
 	}
 	s.chans.mu.Lock()
-	ended, ok := s.chans.lastEnded["examplechat"]
+	ended, _, ok := s.chans.mem.LastEnded("examplechat")
 	s.chans.mu.Unlock()
-	if !ok || !ended.ask.CreatedAt.Equal(replacementAt) {
+	if !ok || ended == nil || !ended.CreatedAt.Equal(replacementAt) {
 		t.Fatalf("the first answer removed the replacement ended marker: %+v, present=%v", ended, ok)
 	}
 	if got := noteTexts(notes); !strings.Contains(got, "还有 1 个在等你回复") {
 		t.Fatalf("the preserved replacement was not counted as still waiting: %q", got)
-	}
-}
-
-func TestChannelDelayedEndKeepsNewerLateAnswerMarker(t *testing.T) {
-	firstAt := time.Date(2026, 11, 24, 10, 0, 0, 123456789, time.UTC)
-	first := proto.Interaction{ID: "ix_same", Kind: proto.IxPermission, CreatedAt: firstAt}
-	replacement := first
-	replacement.CreatedAt = firstAt.Add(time.Second)
-	book := channelsBook{now: func() time.Time { return time.Unix(1000, 0) }}
-	book.noteEndedLocked(channel.NewAsk("examplechat", replacement, time.Unix(200, 0)))
-	book.noteEndedLocked(channel.NewAsk("examplechat", first, time.Unix(100, 0)))
-	ended := book.lastEnded["examplechat"]
-	if ended.ask == nil || !ended.ask.CreatedAt.Equal(replacement.CreatedAt) {
-		t.Fatalf("an older delayed end replaced the newest late-answer marker: %+v", ended.ask)
 	}
 }
 
@@ -383,7 +372,7 @@ func TestChannelAnswerResolveInFlightNoMapRace(t *testing.T) {
 			ready := false
 			for _, x := range s.chans.st.Asks {
 				if x.ID == "ix_multi" && x.Step == len(x.Questions) {
-					rewindLastAnswer(x)
+					channelpace.RewindLastAnswer(x)
 					ready = true
 				}
 			}
@@ -488,6 +477,58 @@ func TestMentionChannelMainTurnCarriesOriginContextAndPublicCaution(t *testing.T
 	if len(*sent) != 1 || (*sent)[0]["text"] != "Only the documentation changed." || (*sent)[0]["kind"] != channel.OutAnswer ||
 		(*sent)[0]["reply_to"] != "om_request" {
 		t.Fatalf("extension answers: %+v", *sent)
+	}
+}
+
+// mentionTones is a tone cards Host and store over one set, the owner's card and an outward one for
+// public_professional: only what resolving a place reads.
+type mentionTones struct {
+	tonecards.Host
+	tonecards.Sets
+}
+
+func (h mentionTones) Store() tonecards.Sets                       { return h }
+func (h mentionTones) Now() time.Time                              { return time.Now() }
+func (h mentionTones) Owner(context.Context) string                { return "" }
+func (h mentionTones) AssistantName(context.Context) string        { return "" }
+func (h mentionTones) Lang(context.Context) assistantwire.ToneLang { return assistantwire.ToneLangEN }
+func (h mentionTones) Current(context.Context) (assistantwire.ToneSet, error) {
+	return assistantwire.ToneSet{Revision: 1, Cards: []assistantwire.ToneCard{
+		{ID: "tc_00000000000000c1", Version: 1, Name: "mine", Rules: "OWNER-TONE", Source: assistantwire.ToneCardSourceHandWritten},
+		{ID: "tc_00000000000000c2", Version: 1, Name: "formal", Rules: "OUTWARD-TONE", Source: assistantwire.ToneCardSourceHandWritten}},
+		Bindings: []assistantwire.ToneBinding{{Audience: assistantwire.ToneAudienceOwner, Card: "tc_00000000000000c1"},
+			{Setting: assistantwire.ToneSettingPublicProfessional, Card: "tc_00000000000000c2"}}}, nil
+}
+
+// A public mention's turn carries the outward tone card for its chat (nothing says it stays inside the organisation:
+// public_professional) after the public caution, and says the main chat's own card is not for this reply; the owner's
+// private message into main never carries either. The answer is sent with that card, for its ledger rows.
+func TestMentionChannelTurnCarriesItsToneCard(t *testing.T) {
+	for _, kind := range []channel.Kind{channel.KindMention, channel.KindIM} {
+		s, f, sent := channelServiceForKind(t, kind)
+		ctx, owner := context.Background(), true
+		v := channel.View{ID: "examplechat", Name: "Example Chat", Kind: kind, Source: channel.SourcePlugin}
+		if err := s.updateChannel(ctx, v, nil, &channel.Target{Kind: channel.TargetMain}, nil); err != nil {
+			t.Fatal(err)
+		}
+		s.rulebooksComponent.tone.Store(tonecards.New(mentionTones{}))
+		m := channel.Message{ID: "om_1", Text: "What changed?", Owner: &owner, ChatKind: channel.ChatKindDirect, ChatID: "oc_1"}
+		if err := s.channelForward(ctx, "examplechat", m); err != nil {
+			t.Fatal(err)
+		}
+		f.mu.Lock()
+		text, _ := f.sentOnce[len(f.sentOnce)-1]["text"].(string)
+		f.mu.Unlock()
+		caution, after, _ := strings.Cut(text, "</persona-context>")
+		notHere := strings.Contains(caution, "不适用于这条回复") || strings.Contains(caution, "does not apply to this reply")
+		if strings.Contains(text, "OWNER-TONE") || strings.Contains(after, "OUTWARD-TONE") != (kind == channel.KindMention) || notHere != (kind == channel.KindMention) {
+			t.Errorf("%s turn:\n%s", kind, text)
+		}
+		r, _ := s.channelRunByID("examplechat_om_1")
+		_ = extensionSink{s, "examplechat"}.answer(ctx, r, "Only the documentation changed.", "", 0, false, false, "")
+		if card, _ := (*sent)[len(*sent)-1]["tone_card"].(map[string]any); (card["id"] == "tc_00000000000000c2" && card["version"] == 1.0) != (kind == channel.KindMention) {
+			t.Errorf("%s answer: tone card %v", kind, card)
+		}
 	}
 }
 

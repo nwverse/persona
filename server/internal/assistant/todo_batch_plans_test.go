@@ -15,14 +15,12 @@ import (
 	"time"
 )
 
-// The batch plan read behind GET /api/v1/todos (#15683): a list whose request-gated pieces name plans reads every
-// plan in one TaskPlansByID call, never one TaskPlan per piece, and the paged answer keeps the byte-budget pass's
-// encoded rows, so repeated walks answer byte-identical bodies. Everything here is in memory and deterministic; no
-// time.Sleep and no external database.
+// Batch plan reads keep GET /api/v1/todos paged, byte-identical and free of per-row plan queries.
 
 // batchListGet is one GET /api/v1/todos as a device, failing unless it answers 200.
 func batchListGet(tb testing.TB, s *Service, query string) []byte {
 	tb.Helper()
+	s.setStore(s.storeAccessor())
 	r := httptest.NewRequest("GET", "/api/v1/todos"+query, nil).
 		WithContext(withBatchPlanCount(context.Background()))
 	w := httptest.NewRecorder()
@@ -36,6 +34,7 @@ func batchListGet(tb testing.TB, s *Service, query string) []byte {
 // batchExtensionGet is one GET of path with the extension role, failing unless it answers 200.
 func batchExtensionGet(tb testing.TB, s *Service, path string) []byte {
 	tb.Helper()
+	s.setStore(s.storeAccessor())
 	r := httptest.NewRequest("GET", path, nil).
 		WithContext(withBatchPlanCount(context.Background()))
 	r.Header.Set(RoleHeader, roleExtension)
@@ -110,6 +109,7 @@ func TestTodoListReadsGatedPlansInOneBatch(t *testing.T) {
 
 	// A real read failure keeps failing the whole list, as the old per-row error did.
 	st.fail.Store(true)
+	s.setStore(s.storeAccessor())
 	w := serve(s, "GET", "/api/v1/todos", "")
 	if w.Code != http.StatusServiceUnavailable {
 		t.Fatalf("a failed batch read answered %d, want 503", w.Code)
@@ -122,7 +122,7 @@ func TestTodoPageOfRowsEncodeLikeTheRowsDidBeforeTheRawMessageChange(t *testing.
 		{Todo: Todo{ID: "todo_one", Title: "One", CreatedAt: at, UpdatedAt: at}},
 		{Todo: Todo{ID: "todo_two", Title: "Two", CreatedAt: at.Add(time.Minute), UpdatedAt: at.Add(time.Minute)}},
 	}
-	raw, _, _, _ := todoPageOf(list, len(list), nil, false)
+	raw, _, _, _ := todoPageOf(list, len(list), nil, todoFieldsFull)
 	got, err := json.Marshal(struct {
 		Todos []json.RawMessage `json:"todos"`
 	}{Todos: raw})

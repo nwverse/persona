@@ -2,73 +2,42 @@ package assistant
 
 import (
 	"context"
-	"slices"
 
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/logicalrow"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// Physical equivalence comes from authenticated device configuration, never
-// node-supplied logical identities or the public transport projection.
 func (s *Service) physicalSameMachine(a, b string) bool {
-	if a == "" || b == "" {
-		return false
-	}
-	if d := s.physicalDevices(); d != nil {
-		return d.Canonical(a) == d.Canonical(b)
-	}
-	return a == b
+	return conversationhistory.SamePhysicalMachine(s.logicalHistory().PhysicalDevices(), a, b)
 }
 
 func (s *Service) physicalAliases(machine string) []string {
-	out := []string{machine}
-	if d := s.physicalDevices(); d != nil {
-		out = append(out, d.Canonical(machine))
-		if aliases, ok := d.(interface{ PhysicalAliases(string) []string }); ok {
-			out = append(out, aliases.PhysicalAliases(machine)...)
-		}
-	}
-	slices.Sort(out)
-	return slices.Compact(out)
+	return conversationhistory.PhysicalAliases(s.logicalHistory().PhysicalDevices(), machine)
 }
 
-// Read every physical alias authoritatively. Even an exact match must not hide
-// a conflicting root after devices were absorbed. Ambiguity fails closed.
-func (s *Service) physicalLogicalConversation(ctx context.Context, st logicalConversationStore, machine, session string) (*db.LogicalConversation, error) {
-	var found *db.LogicalConversation
-	for _, alias := range s.physicalAliases(machine) {
-		c, err := st.LogicalConversation(ctx, alias, session)
-		if err != nil {
-			return nil, err
-		}
-		if c == nil {
-			continue
-		}
-		if c.Deleted {
-			return nil, db.ErrConversationDeleted
-		}
-		if found != nil && (found.MachineID != c.MachineID || found.SessionID != c.SessionID) {
-			return nil, db.ErrConversationEpoch
-		}
-		found = c
+func (s *Service) physicalLogicalConversation(ctx context.Context, st logicalhistory.LogicalConversationStore, machine, session string) (*db.LogicalConversation, error) {
+	return conversationhistory.PhysicalConversation(ctx, st.LogicalConversation, s.physicalAliases(machine), session)
+}
+
+// historyLogicalConversation is the logical conversation machine's physical session sid belongs to; nil without one
+// or without a store that keeps them.
+func (s *Service) historyLogicalConversation(ctx context.Context, machine, sid string) (*db.LogicalConversation, error) {
+	if logical, ok := s.store().(logicalhistory.LogicalConversationStore); ok {
+		return s.physicalLogicalConversation(ctx, logical, machine, sid)
 	}
-	return found, nil
+	return nil, nil
 }
 
 func (s *Service) physicalLogicalIndex(index map[[2]string]*db.LogicalConversation, machine, session string) (*db.LogicalConversation, error) {
-	var found *db.LogicalConversation
-	for _, alias := range s.physicalAliases(machine) {
-		c := index[[2]string{alias, session}]
-		if c == nil {
-			continue
-		}
-		if found != nil && (found.MachineID != c.MachineID || found.SessionID != c.SessionID) {
-			return nil, db.ErrConversationEpoch
-		}
-		found = c
-	}
-	return found, nil
+	return conversationhistory.IndexLookup(index, s.physicalAliases)(machine, session)
+}
+
+// logicalSessionRoot maps a physical segment to its public root for memory matching; ordinary or unreadable ids stay as-is.
+func (s *Service) logicalSessionRoot(ctx context.Context, session string) string {
+	return s.logicalHistory().SessionRoot(s.assistantMachines(ctx, s.settings(ctx)), session)
 }
 
 func (s *Service) explicitAssistantOwner(cfg Settings, sid string) string {
@@ -92,16 +61,52 @@ func (s *Service) listsAssistantSession(machine, sid string) bool {
 }
 
 func (s *Service) dedupeAssistantConversations(cfg Settings, rows []proto.Session) []proto.Session {
-	logical, _, _ := s.readLogicalIndex(false)
+	logical, _, _ := s.logicalHistory().ReadLogicalIndex(false)
 	return logicalrow.DedupeConversations(rows, cfg.MachineID, func(id string) string { return s.explicitAssistantOwner(cfg, id) }, s.sameMachine, logical)
 }
 
 func (s *Service) isShadowedAssistant(cfg Settings, machine, sid string) bool {
-	logical, _, _ := s.readLogicalIndex(false)
+	logical, _, _ := s.logicalHistory().ReadLogicalIndex(false)
 	return logicalrow.IsShadowedAssistant(machine, sid, cfg.MachineID, func(id string) string { return s.explicitAssistantOwner(cfg, id) }, s.sameMachine, logical, s.listsAssistantSession)
 }
 
 func (s *Service) shadowedAssistantKeys(cfg Settings, machine string, rows []proto.Session) map[[2]string]bool {
-	logical, _, _ := s.readLogicalIndex(true)
+	logical, _, _ := s.logicalHistory().ReadLogicalIndex(true, true)
 	return logicalrow.ShadowedAssistantKeys(machine, rows, cfg.MachineID, func(id string) string { return s.explicitAssistantOwner(cfg, id) }, s.sameMachine, logical, s.listsAssistantSession)
+}
+
+func (s *Service) historySession(ctx context.Context, machine, sid string) (proto.Session, bool) {
+	if s.devs != nil {
+		if c, ok := s.logicalHistory().PhysicalDevices().Session(machine, sid); ok {
+			if m, exists := s.fleetMachine(machine); exists {
+				c.Assistant = m.isAssistant(c)
+			}
+			return c, true
+		}
+		// Never fall back to logicalhistory.LogicalDevices.Session on physical segment reads:
+		// the logical row carries the active tail segment's revision, not the retired root's.
+		if _, wrapped := s.devs.(*logicalhistory.LogicalDevices); wrapped && ctx.Value(logicalSourceKey{}) != nil {
+			return proto.Session{}, false
+		}
+	}
+	return s.session(ctx, machine, sid)
+}
+
+// historyEligible never enrolls a coding Agent merely because its launcher runs assistants, listed or quiet (#28304).
+func (s *Service) historyEligible(ctx context.Context, machine, sid string) bool {
+	if sid == "" || s.conversationAvailable(ctx, machine, sid) != nil {
+		return false
+	}
+	cfg := s.settings(ctx)
+	if s.isShadowedAssistant(cfg, machine, sid) {
+		return false
+	}
+	if c, ok := s.historySession(ctx, machine, sid); ok {
+		return c.Assistant && c.PaneID == ""
+	}
+	if c, ok := s.durableHistory().Quiet(machine, sid); ok { // its machine lists it no more: judged as a listed one
+		m, known := s.fleetMachine(machine)
+		return c.PaneID == "" && (known && m.isAssistant(c) || !known && c.Assistant)
+	}
+	return sid == cfg.Main && machine == cfg.mainRouteMachine()
 }

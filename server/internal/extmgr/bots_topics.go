@@ -25,9 +25,11 @@ import (
 // group in (the /topics command in it, or the bot's settings), and from then on, in that group:
 //
 //   - a message reaches the assistant when five things all hold: the bot is paired, the sender is the owner, the chat
-//     is on the list, the message is in a topic (it has a thread_id), and it is not the command below. A message from
-//     anyone else is judged by the group access policy instead (bots_guest.go): allowed, it runs as a guest; otherwise
-//     it is dropped without a word. A chat on the blocklist is dropped for everyone, the owner included.
+//     is on the list, the message is either in a topic (it has a thread_id) or a top-level message in an ordinary
+//     group that explicitly @-mentions the bot (handed over marked assistantwire.FeishuFromGroupMention), and it is not
+//     the command below. A message from anyone else is judged by the group access policy instead (bots_guest.go):
+//     allowed, it runs as a guest; otherwise it is dropped without a word. A chat on the blocklist is dropped for
+//     everyone, the owner included.
 //   - the bot may send into the chat (botChatAllowed).
 //
 // A group message never changes where the owner's pushes go (BotOwner.ChatID), which stays the private chat.
@@ -411,6 +413,9 @@ func (h *Manager) botGroupMessage(api botport.Client, set FeishuBotSettings, ev 
 			return
 		}
 	}
+	if h.botCollabRoundtable(api, set, ev) {
+		return // the owner's "@bot /roundtable …" with the Feishu liaison on (collab_lark.go): the hub's own
+	}
 	if msg.MessageType == "text" || msg.MessageType == "post" {
 		content := botcard.ParseContent(msg.MessageType, msg.Content, msg.Mentions)
 		if cmd, arg, ok := parseTopicsCmd(content.Text, msg.Mentions); ok && !content.Forward {
@@ -437,11 +442,18 @@ func (h *Manager) botGroupMessage(api botport.Client, set FeishuBotSettings, ev 
 		h.botAIElsewhere(api, set, ev, raw, since, pass)
 		return
 	}
+	from := ""
 	if msg.ThreadID == "" {
-		return
+		// In an ordinary (non-topic) opted-in group, top-level messages carry no thread_id.
+		// Accept them only when the owner explicitly @-mentions the bot; replying with reply_in_thread
+		// turns that message into a thread for follow-up replies. Unmentioned messages stay silent.
+		if msg.MessageID == "" || !mentionsBot(msg.Mentions, h.botOpenID(api)) {
+			return
+		}
+		from = assistantwire.FeishuFromGroupMention
 	}
 	// No action: a message in a topic answers no card (the assistant does not look for one), so none is issued.
-	h.handToAssistant(api, ev, raw, "", "", since, pass, true)
+	h.handToAssistant(api, ev, raw, "", from, since, pass, true)
 }
 
 // botAIElsewhere takes the owner's "@bot /ai …" from a group chat that is not on the list (#6146, docs/extensions/bots.md "Asking
@@ -683,6 +695,27 @@ func (h *Manager) messageChat(id string) string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.msgChat.m[id]
+}
+
+// rememberMessageKind notes the landed msg_type of a message the bot sent (the card path may
+// have degraded to post/text). Memory only and bounded like msgChat.
+func (h *Manager) rememberMessageKind(id, kind string) {
+	if id == "" || kind == "" {
+		return
+	}
+	b := &h.bots
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.msgKind.put(id, kind)
+}
+
+// messageKind returns the remembered msg_type of a bot-sent message, "" when the id is unknown
+// (a restart or an evicted ring entry): callers then let Feishu answer the PATCH.
+func (h *Manager) messageKind(id string) string {
+	b := &h.bots
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.msgKind.m[id]
 }
 
 var errBotReplyChat = &rpc.Error{Code: assistantwire.CodeChatDenied, Message: "feishu: a reply goes into the chat of the message it answers, and that chat is not one the bot may send into"}

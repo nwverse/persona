@@ -162,15 +162,19 @@ func takesTypedModel(res proto.LauncherModels) bool {
 // of a listed model (routed under a prefix, or with/without the 1M marker) counts too (proto.SameLauncherModel), so it
 // is not remembered again as a typed id.
 func ListsModel(res proto.LauncherModels, model string) bool {
+	if proto.ResolveCatalogModelEffort(res.Models, model, "", proto.CatalogResolveOptions{
+		AllowDefaultEffort: true, AllowAliasMatch: true,
+	}).Matched {
+		return true
+	}
+	// Remembered entries are selectable but cannot establish a variant family.
 	return slices.ContainsFunc(res.Models, func(m proto.AgentModel) bool {
-		return m.ID == model || m.Resolved == model || slices.Contains(m.Aliases, model) ||
-			proto.SameLauncherModel(model, m.ID) || proto.SameLauncherModel(model, m.Resolved) ||
-			slices.ContainsFunc(m.Aliases, func(a string) bool { return proto.SameLauncherModel(model, a) })
+		return m.Custom && (m.ID == model || proto.SameLauncherModel(model, m.ID))
 	})
 }
 
 // WithCustomModels adds the ids remembered for launcher name on machine to its /model list, after its own entries
-// and without the ones it lists itself (custom: true; no efforts: they are not known). A list of a launcher that takes
+// and without the ones it lists itself (custom: true; exact catalog levels when known). A list of a launcher that takes
 // no typed model is left as it is.
 func (c *Component) WithCustomModels(ctx context.Context, machine, name string, res proto.LauncherModels) proto.LauncherModels {
 	if proto.IsExternalLauncher(name) || !takesTypedModel(res) {
@@ -195,7 +199,15 @@ func (c *Component) WithCustomModels(ctx context.Context, machine, name string, 
 	for _, id := range custom {
 		if !seen[id] {
 			seen[id] = true
-			models = append(models, proto.AgentModel{ID: id, Name: id, Description: desc, Custom: true})
+			m := proto.AgentModel{ID: id, Name: id, Description: desc, Custom: true}
+			// A manually entered ID can still name a known model. Do not infer a restriction from an older generation.
+			if res.Agent == "" || res.Agent == "claude" {
+				if row, ok := CatalogModel(id); ok && row.InheritedFrom == "" {
+					m.Efforts = catalogClaudeEfforts(id)
+					m.NoEffort = row.NoEffort
+				}
+			}
+			models = append(models, m)
 		}
 	}
 	res.Models = models

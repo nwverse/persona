@@ -256,6 +256,9 @@ func normalizePoolConfig(in proto.ExecutionPoolConfig) proto.ExecutionPoolConfig
 	if out.Kind == "" {
 		out.Kind = proto.ExecutionPoolNode
 	}
+	out.Machines = cleanUniqueStrings(out.Machines)
+	out.Aliases = cleanUniqueStrings(out.Aliases)
+	out.Aliases = slices.DeleteFunc(out.Aliases, func(a string) bool { return a == out.ID.String() })
 	if out.Kind == proto.ExecutionPoolNode && out.MemberMode == "" {
 		if len(out.Machines) > 0 {
 			out.MemberMode = proto.PoolMembersExplicit
@@ -266,9 +269,6 @@ func normalizePoolConfig(in proto.ExecutionPoolConfig) proto.ExecutionPoolConfig
 	if out.Kind == proto.ExecutionPoolAPI {
 		out.MemberMode = ""
 	}
-	out.Machines = cleanUniqueStrings(out.Machines)
-	out.Aliases = cleanUniqueStrings(out.Aliases)
-	out.Aliases = slices.DeleteFunc(out.Aliases, func(a string) bool { return a == out.ID.String() })
 
 	out.Spec = out.Spec.Trimmed()
 	out.Launcher = strings.TrimSpace(out.Launcher)
@@ -391,14 +391,23 @@ func checkExecutionPool(in proto.ExecutionPoolConfig, existing []storedExecution
 		// A candidate starts under the launcher it names (resolvePoolCandidateVerdict), so one that also names a
 		// runtime or a channel that is not its launcher's says two things: the pool would start one while it shows
 		// and checks the other.
-		if aliasSpec, ok := decl.Alias(c.Launcher); ok && !launcherAgrees(aliasSpec, c.Spec) {
+		aliasSpec, hasAlias := decl.Alias(c.Launcher)
+		if hasAlias && !launcherAgrees(aliasSpec, c.Spec) {
 			return p, bad("launcher")
 		}
 		if p.Kind == proto.ExecutionPoolNode {
+			if c.Launcher != "" && hasAlias {
+				if cands[i].Spec.Runtime == "" {
+					cands[i].Spec.Runtime = aliasSpec.Runtime
+				}
+				if cands[i].Spec.Channel == "" {
+					cands[i].Spec.Channel = aliasSpec.Channel
+				}
+			}
 			// Native local-login channel ("native:<runtime>"): valid even before any computer reports the login online.
 			// Keep Launcher empty when the caller did not pin one so resolution binds to each computer's actual native
 			// launcher alias rather than hardcoding nativeRT.
-			if nativeRT, isNative := proto.NativeChannelRuntime(c.Spec.Channel); isNative {
+			if nativeRT, isNative := proto.NativeChannelRuntime(cands[i].Spec.Channel); isNative {
 				if cands[i].Spec.Runtime == "" {
 					cands[i].Spec.Runtime = nativeRT
 				} else if cands[i].Spec.Runtime != nativeRT {
@@ -407,8 +416,8 @@ func checkExecutionPool(in proto.ExecutionPoolConfig, existing []storedExecution
 				if !decl.HasRuntime(nativeRT) {
 					return p, i18n.Err("assistant-execution.reason_runtime_unknown", i18n.Args{"runtime": nativeRT})
 				}
-				_, reported, defaultOffered := decl.CheckChannelModel(cands[i].Spec.Channel, "default")
-				if cands[i].Spec.Model == "default" && (!reported || !defaultOffered) {
+				_, reported, defaultListed, _, _, _ := decl.CheckChannelModel(cands[i].Spec.Channel, "default")
+				if cands[i].Spec.Model == "default" && (!reported || !defaultListed) {
 					cands[i].Spec.Model = ""
 				}
 				if reported {
@@ -424,7 +433,7 @@ func checkExecutionPool(in proto.ExecutionPoolConfig, existing []storedExecution
 			// Fully specified (runtime, channel) without launcher: validate and project onto a concrete launcher alias.
 			if c.Launcher == "" && c.Spec.Runtime != "" && c.Spec.Channel != "" {
 				if cands[i].Spec.Model == "default" {
-					if _, chKnown, defaultOffered := decl.CheckChannelModel(cands[i].Spec.Channel, "default"); chKnown && !defaultOffered {
+					if _, chKnown, defaultListed, _, _, _ := decl.CheckChannelModel(cands[i].Spec.Channel, "default"); chKnown && !defaultListed {
 						cands[i].Spec.Model = ""
 					}
 				}
@@ -446,30 +455,49 @@ func checkExecutionPool(in proto.ExecutionPoolConfig, existing []storedExecution
 				if c.Spec.Channel != "" {
 					if _, isShell := proto.ShellChannelLauncher(c.Spec.Channel); !isShell {
 						if cands[i].Spec.Model == "default" {
-							if _, chKnown, defaultOffered := decl.CheckChannelModel(cands[i].Spec.Channel, "default"); chKnown && !defaultOffered {
+							_, chKnown, defaultListed, _, _, _ := decl.CheckChannelModel(cands[i].Spec.Channel, "default")
+							if !chKnown {
+								return p, i18n.Err("assistant-execution.reason_channel_unknown", i18n.Args{"channel": c.Spec.Channel})
+							}
+							if !defaultListed {
 								cands[i].Spec.Model = ""
 							}
 						}
-						displayName, chKnown, modelOK := decl.CheckChannelModel(c.Spec.Channel, cands[i].Spec.Model)
+						displayName, chKnown, listed, modelOK, canonical, suffixEffort := decl.CheckChannelModel(c.Spec.Channel, cands[i].Spec.Model)
 						if !chKnown {
 							return p, i18n.Err("assistant-execution.reason_channel_unknown", i18n.Args{"channel": c.Spec.Channel})
 						}
-						if cands[i].Spec.Model != "" && !modelOK {
-							return p, i18n.Err("assistant-execution.reason_model_not_offered", i18n.Args{
-								"channel": cmp.Or(displayName, c.Spec.Channel),
-								"model":   cands[i].Spec.Model,
-							})
+						if cands[i].Spec.Model != "" {
+							if listed {
+								cands[i].Spec.Model = canonical
+								if cands[i].Spec.Effort == "" {
+									cands[i].Spec.Effort = suffixEffort
+								}
+							} else if !modelOK {
+								return p, i18n.Err("assistant-execution.reason_model_not_offered", i18n.Args{
+									"channel": cmp.Or(displayName, c.Spec.Channel),
+									"model":   cands[i].Spec.Model,
+								})
+							}
 						}
 					}
 				}
-			} else if c.Launcher != "" && (c.Spec.Runtime == "" || c.Spec.Channel == "") {
-				if aliasSpec, ok := decl.Alias(c.Launcher); ok {
-					if cands[i].Spec.Runtime == "" {
-						cands[i].Spec.Runtime = aliasSpec.Runtime
+			} else if c.Launcher != "" && hasAlias && cands[i].Spec.Runtime != "" && cands[i].Spec.Channel != "" {
+				// Pinned launcher alias: validate channel/model and normalize default/effort while keeping c.Launcher.
+				if _, isShell := proto.ShellChannelLauncher(cands[i].Spec.Channel); !isShell {
+					if cands[i].Spec.Model == "default" {
+						if _, chKnown, defaultListed, _, _, _ := decl.CheckChannelModel(cands[i].Spec.Channel, "default"); chKnown && !defaultListed {
+							cands[i].Spec.Model = ""
+						}
 					}
-					if cands[i].Spec.Channel == "" {
-						cands[i].Spec.Channel = aliasSpec.Channel
+					v := decl.Resolve(cands[i].Spec, "")
+					if v.Blocked() {
+						return p, v.Err()
 					}
+					cands[i].Spec.Runtime = v.Spec().Runtime
+					cands[i].Spec.Channel = v.Spec().Channel
+					cands[i].Spec.Model = v.Spec().Model
+					cands[i].Spec.Effort = v.Spec().Effort
 				}
 			}
 		}
@@ -700,7 +728,7 @@ func (s *Service) buildExecutionPoolView(ctx context.Context, ep effectivePool, 
 	ready := []string{}
 	if ep.config.Kind == proto.ExecutionPoolNode {
 		cands := poolCandidates(ep.config)
-		for _, mID := range poolCandidateMachines(ep.config, decl, nil) {
+		for _, mID := range s.poolCandidateMachines(ctx, ep.config, decl, nil) {
 			if !decl.MachineOnline(mID) {
 				continue
 			}
@@ -715,7 +743,9 @@ func (s *Service) buildExecutionPoolView(ctx context.Context, ep effectivePool, 
 	}
 	active := s.countPoolActiveTasks(ctx, ep.config)
 	if ep.config.Kind == proto.ExecutionPoolNode {
-		active += s.poolGroupClaims(poolAdmissionGroupName(ep.config.ID))
+		if claims, err := s.poolGroupClaims(ctx, poolAdmissionGroupName(ep.config.ID)); err == nil {
+			active += claims
+		}
 	}
 	avail := -1
 	if ep.config.MaxConcurrentTasks > 0 {

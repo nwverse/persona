@@ -1,7 +1,6 @@
 package hub
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -13,87 +12,14 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
-
-func frames(seqs ...int) []termFrame {
-	var out []termFrame
-	for i, s := range seqs {
-		out = append(out, termFrame{Seq: s, Full: i == 0})
-	}
-	return out
-}
-
-func TestTerminalReplay(t *testing.T) {
-	r := &termRelay{epoch: "e1", frames: frames(4, 5, 6, 7)}
-	seqs := func(fs []termFrame) []int {
-		var out []int
-		for _, f := range fs {
-			out = append(out, f.Seq)
-		}
-		return out
-	}
-	for _, tc := range []struct {
-		epoch string
-		after int
-		want  []int
-	}{
-		{"e1", 5, []int{6, 7}},       // continues after its last frame
-		{"e1", 7, nil},               // has everything
-		{"e1", 2, []int{4, 5, 6, 7}}, // fell behind the kept frames: from the whole one
-		{"e0", 6, []int{4, 5, 6, 7}}, // another stream
-		{"", 0, []int{4, 5, 6, 7}},   // first subscribe
-	} {
-		if got := seqs(r.replay(tc.epoch, tc.after)); !equalInts(got, tc.want) {
-			t.Errorf("replay(%q, %d) = %v, want %v", tc.epoch, tc.after, got, tc.want)
-		}
-	}
-	if (&termRelay{}).replay("", 0) != nil {
-		t.Error("an empty relay replays nothing")
-	}
-}
-
-func equalInts(a, b []int) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
-}
-
-// TestTerminalPushEncodesAsItsMap: the typed frame push is byte for byte what the map[string]any it replaced was, so
-// the apps read the same JSON.
-func TestTerminalPushEncodesAsItsMap(t *testing.T) {
-	for _, f := range []termFrame{
-		{Seq: 7, Full: true, Cols: 120, Rows: 40, Data: "eA=="},
-		{Seq: 0, Full: false, Data: "a <b> & \"c\"\n\u2028 中文 ↓ \x1b[0m"},
-		{},
-	} {
-		for _, ids := range [][3]string{{"m1", "s1", "e1"}, {"<m>", "s&1", "\u2029"}, {}} {
-			got, err := json.Marshal(termMessage(ids[0], ids[1], ids[2], f))
-			if err != nil {
-				t.Fatal(err)
-			}
-			want, err := json.Marshal(map[string]any{"type": "terminal", "machine_id": ids[0], "session_id": ids[1], "epoch": ids[2],
-				"seq": f.Seq, "full": f.Full, "cols": f.Cols, "rows": f.Rows, "data": f.Data})
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !bytes.Equal(got, want) {
-				t.Errorf("\n got  %s\n want %s", got, want)
-			}
-		}
-	}
-}
 
 func TestTerminalFramesFanOutFromAWholeFrame(t *testing.T) {
 	h := &Hub{}
 	a := &client{out: make(chan []byte, 16)}
-	h.terms.relays = map[[2]string]*termRelay{{"m1", "s1"}: {subs: map[*client]map[string]bool{a: {"m1": true}}}}
+	h.terms.relays = map[[2]string]*termRelay{{"m1", "s1"}: {subs: map[*client]map[string]devicewire.TerminalPace{a: {"m1": ""}}}}
 	frame := func(epoch string, seq int, full bool) json.RawMessage {
 		b, _ := json.Marshal(map[string]any{"session_id": "s1", "epoch": epoch, "seq": seq, "full": full, "cols": 80, "rows": 24, "data": "eA=="})
 		return b
@@ -143,9 +69,10 @@ type termNode struct {
 	old     bool
 	// fits: the terminal cannot be streamed but can be fitted (Orca): a control with fit is answered fitted, any other
 	// watch unsupported (terminal_fit_test.go).
-	fits  bool
-	hub   *Hub
-	where *Machine
+	fits    bool
+	onWatch func()
+	hub     *Hub
+	where   *Machine
 }
 
 func newTermNode(t *testing.T) *termNode {
@@ -157,6 +84,9 @@ func newTermNode(t *testing.T) *termNode {
 	nodeSide := rpc.New("n", n2hW)
 	tn := &termNode{}
 	nodeSide.OnRequest = func(_ context.Context, method string, params json.RawMessage) (any, error) {
+		if method == "terminal.watch" && tn.onWatch != nil {
+			tn.onWatch()
+		}
 		var p struct {
 			Control *struct {
 				Cols, Rows int
@@ -466,5 +396,138 @@ func TestAnswerRoleCannotDriveTerminal(t *testing.T) {
 	say(subscribe)
 	if controller() != driver {
 		t.Fatal("an answer-only device took the terminal from the device driving it")
+	}
+}
+
+func awaitControlEvents(t *testing.T, c *client, want ...string) {
+	t.Helper()
+	var got []string
+	deadline := time.NewTimer(3 * time.Second)
+	defer deadline.Stop()
+	readEvent := func(b []byte) {
+		var m struct {
+			Type      string `json:"type"`
+			MachineID string `json:"machine_id"`
+			State     string `json:"state"`
+		}
+		_ = json.Unmarshal(b, &m)
+		if m.Type == "terminal_control" {
+			got = append(got, m.MachineID+":"+m.State)
+		}
+	}
+	for len(got) < len(want) {
+		select {
+		case b := <-c.out:
+			readEvent(b)
+		case <-deadline.C:
+			t.Fatalf("control events %v, want %v", got, want)
+		}
+	}
+	quiet := time.NewTimer(30 * time.Millisecond)
+	defer quiet.Stop()
+	for {
+		select {
+		case b := <-c.out:
+			readEvent(b)
+			if !quiet.Stop() {
+				select {
+				case <-quiet.C:
+				default:
+				}
+			}
+			quiet.Reset(30 * time.Millisecond)
+		case <-quiet.C:
+			if fmt.Sprint(got) != fmt.Sprint(want) {
+				t.Fatalf("control events %v, want %v", got, want)
+			}
+			return
+		}
+	}
+}
+
+func TestTerminalSyncSameClientDifferentMachineIDTakeover(t *testing.T) {
+	type tc struct {
+		name      string
+		setup     func(tn *termNode)
+		firstFit  bool
+		secondFit bool
+		wantLog   []string
+		wantState []string
+		wantClear bool
+	}
+	cases := []tc{
+		{
+			name:      "attach_busy does not wipe replacement page takeover",
+			setup:     func(tn *termNode) { tn.busy = true },
+			wantLog:   []string{"control 80x24 takeover=false", "control 120x40 takeover=true"},
+			wantState: []string{"alias:taken", "m1:active"},
+		},
+		{
+			name:      "active does not clear replacement page takeover or resize early",
+			wantLog:   []string{"control 80x24 takeover=false", "control 120x40 takeover=true"},
+			wantState: []string{"alias:taken", "m1:active"},
+		},
+		{
+			name:      "unsupported does not drop replacement page control reply",
+			setup:     func(tn *termNode) { tn.old = true },
+			wantLog:   []string{"control 80x24 takeover=false", "control 120x40 takeover=true"},
+			wantState: []string{"alias:taken", "m1:unsupported"},
+			wantClear: true,
+		},
+		{
+			name:      "fitted does not clear replacement page takeover",
+			setup:     func(tn *termNode) { tn.fits = true },
+			firstFit:  true,
+			secondFit: true,
+			wantLog:   []string{"fit 80x24 takeover=false", "fit 120x40 takeover=true"},
+			wantState: []string{"alias:taken", "m1:fitted"},
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			tn := newTermNode(t)
+			if c.setup != nil {
+				c.setup(tn)
+			}
+			h, ctx := tn.hub, context.Background()
+			h.devices.absorbed = map[string]string{"alias": "m1"}
+
+			entered := make(chan struct{})
+			release := make(chan struct{})
+			var once sync.Once
+			tn.onWatch = func() {
+				once.Do(func() {
+					close(entered)
+					<-release
+				})
+			}
+
+			app := &client{out: make(chan []byte, 64)}
+			h.terminalSubscribeFit(ctx, app, "alias", "s1", "", 0, &termCtl{80, 24}, false, c.firstFit)
+			select {
+			case <-entered:
+			case <-time.After(3 * time.Second):
+				t.Fatal("timed out waiting for first terminal.watch")
+			}
+
+			// Same client takes control under the canonical machine ID while the alias watch is in flight.
+			h.terminalSubscribeFit(ctx, app, "m1", "s1", "", 0, &termCtl{120, 40}, true, c.secondFit)
+			close(release)
+
+			awaitControlEvents(t, app, c.wantState...)
+			if got := tn.await(t, len(c.wantLog)); fmt.Sprint(got) != fmt.Sprint(c.wantLog) {
+				t.Fatalf("node log = %q, want %q", got, c.wantLog)
+			}
+			if c.wantClear {
+				h.terms.mu.Lock()
+				r := h.terms.relays[[2]string{"m1", "s1"}]
+				cleared := r != nil && r.controller == nil && r.controllerID == "" && !r.takeover && !r.fit
+				h.terms.mu.Unlock()
+				if !cleared {
+					t.Fatal("relay controller state not fully cleared after unsupported")
+				}
+			}
+		})
 	}
 }

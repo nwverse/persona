@@ -1,177 +1,27 @@
 package node
 
 import (
-	"bytes"
 	"context"
 	"errors"
-	"slices"
-	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/localext"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 const (
-	mcpSnapshotTTL           = 5 * time.Minute
-	mcpSnapshotMaxEntries    = 64
-	mcpDiscoverFlightTimeout = 15 * time.Second
+	mcpDiscoverFlightTimeout = 45 * time.Second
 	mcpPrewarmTimeout        = 10 * time.Second
 	mcpPrewarmMaxFlights     = 16
 )
 
-type mcpSnapshotKey struct {
-	session   string
-	assistant bool
-	guest     bool
-	toolSet   string
-	callerCwd string
-}
-
-type mcpSnapshotEntry struct {
-	transport uint64
-	epoch     uint64
-	reply     assistantwire.MCPToolsReply
-	lastUsed  time.Time
-	expiresAt time.Time
-}
-
-type mcpFlightKey struct {
-	transport uint64
-	epoch     uint64
-	key       mcpSnapshotKey
-}
-
-type mcpDiscoverFlight struct {
-	done chan struct{}
-	res  assistantwire.MCPToolsReply
-	err  error
-}
-
-type toolVisibilityCache struct {
-	mu        sync.Mutex
-	epoch     uint64
-	transport uint64
-	decisions map[string]assistantwire.ToolVisibilityDecision
-	snapshots map[mcpSnapshotKey]*mcpSnapshotEntry
-	flights   map[mcpFlightKey]*mcpDiscoverFlight
-	now       func() time.Time
-}
-
-func (c *toolVisibilityCache) nowTime() time.Time {
-	if c.now != nil {
-		return c.now()
-	}
-	return time.Now()
-}
-
-func (c *toolVisibilityCache) clearLocked() {
-	c.decisions = nil
-	c.snapshots = nil
-	c.flights = nil
-}
-
-func (c *toolVisibilityCache) getSnapshotLocked(key mcpSnapshotKey, transport, epoch uint64, now time.Time) (assistantwire.MCPToolsReply, bool) {
-	entry, ok := c.snapshots[key]
-	if !ok {
-		return assistantwire.MCPToolsReply{}, false
-	}
-	if entry.transport != transport || entry.epoch != epoch || !now.Before(entry.expiresAt) {
-		delete(c.snapshots, key)
-		return assistantwire.MCPToolsReply{}, false
-	}
-	entry.lastUsed = now
-	return cloneMCPToolsReply(entry.reply), true
-}
-
-func (c *toolVisibilityCache) putSnapshotLocked(key mcpSnapshotKey, transport, epoch uint64, res assistantwire.MCPToolsReply, now time.Time) {
-	if c.snapshots == nil {
-		c.snapshots = make(map[mcpSnapshotKey]*mcpSnapshotEntry)
-	}
-	for k, e := range c.snapshots {
-		if e.transport != transport || e.epoch != epoch || !now.Before(e.expiresAt) {
-			delete(c.snapshots, k)
-		}
-	}
-	if _, exists := c.snapshots[key]; !exists && len(c.snapshots) >= mcpSnapshotMaxEntries {
-		var oldestKey mcpSnapshotKey
-		var oldestTime time.Time
-		first := true
-		for k, e := range c.snapshots {
-			if first || e.lastUsed.Before(oldestTime) {
-				oldestKey, oldestTime, first = k, e.lastUsed, false
-			}
-		}
-		if !first {
-			delete(c.snapshots, oldestKey)
-		}
-	}
-	c.snapshots[key] = &mcpSnapshotEntry{
-		transport: transport,
-		epoch:     epoch,
-		reply:     cloneMCPToolsReply(res),
-		lastUsed:  now,
-		expiresAt: now.Add(mcpSnapshotTTL),
-	}
-}
-
-func (c *toolVisibilityCache) evictSessionSnapshotsLocked(session string) {
-	if session == "" || len(c.snapshots) == 0 {
-		return
-	}
-	for k := range c.snapshots {
-		if k.session == session {
-			delete(c.snapshots, k)
-		}
-	}
-}
-
-func cloneMCPToolsReply(res assistantwire.MCPToolsReply) assistantwire.MCPToolsReply {
-	out := res
-	if res.Tools != nil {
-		tools := make([]proto.Tool, len(res.Tools))
-		for i, t := range res.Tools {
-			t.InputSchema = bytes.Clone(t.InputSchema)
-			t.Shell = slices.Clone(t.Shell)
-			tools[i] = t
-		}
-		out.Tools = tools
-	}
-	if res.ToolVisibility != nil {
-		v := *res.ToolVisibility
-		v.Allowlist = slices.Clone(v.Allowlist)
-		v.Denylist = slices.Clone(v.Denylist)
-		out.ToolVisibility = &v
-	}
-	return out
-}
-
-func mcpSnapshotCacheableQuery(params assistantwire.MCPToolsQuery) (mcpSnapshotKey, bool) {
-	session := params.SessionID.String()
-	if session == "" || params.Revision != "" || params.VisibilityOnly || params.LeaderOnly || params.Guest {
-		return mcpSnapshotKey{}, false
-	}
-	return mcpSnapshotKey{
-		session:   session,
-		assistant: params.Assistant,
-		guest:     params.Guest,
-		toolSet:   params.ToolSet,
-		callerCwd: params.CallerCwd,
-	}, true
-}
-
-func mcpSnapshotCacheableReply(res assistantwire.MCPToolsReply) bool {
-	if res.Error != "" || res.Revision == "" || res.Unchanged {
-		return false
-	}
-	if res.ToolVisibility != nil && res.ToolVisibility.Mode == assistantwire.ToolVisibilityFailClosed {
-		return false
-	}
-	return true
-}
+type mcpFlightKey = assistantwire.FlightKey[localext.Key]
+type mcpDiscoverFlight = assistantwire.DiscoverFlight
+type toolVisibilityCache = assistantwire.VisibilityCache[localext.Key, localext.Snapshots]
 
 func init() {
 	nodeRPC(assistantwire.NodeMCPVisibilityInvalidate, (*Node).invalidateToolVisibility)
@@ -179,10 +29,10 @@ func init() {
 
 func (n *Node) invalidateToolVisibility(_ context.Context, _ struct{}) (struct{}, error) {
 	c := &n.toolVisibility
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.epoch++
-	c.clearLocked()
+	c.Mu.Lock()
+	defer c.Mu.Unlock()
+	c.Epoch++
+	localext.ClearLocked(c)
 	return struct{}{}, nil
 }
 
@@ -190,15 +40,15 @@ func (n *Node) invalidateToolVisibility(_ context.Context, _ struct{}) (struct{}
 func (n *Node) visibilityStateLocked() (epoch uint64, transport uint64, live bool) {
 	c := &n.toolVisibility
 	if n.peer == nil {
-		return c.epoch, c.transport, false
+		return c.Epoch, c.Transport, false
 	}
 	transport, live = n.peer.TransportEpoch()
-	if !live || transport != c.transport {
-		c.epoch++
-		c.transport = transport
-		c.clearLocked()
+	if !live || transport != c.Transport {
+		c.Epoch++
+		c.Transport = transport
+		localext.ClearLocked(c)
 	}
-	return c.epoch, c.transport, live
+	return c.Epoch, c.Transport, live
 }
 
 func (n *Node) visibilityEpochLocked() (uint64, bool) {
@@ -207,55 +57,101 @@ func (n *Node) visibilityEpochLocked() (uint64, bool) {
 }
 
 func (n *Node) normalizeMCPQuery(params assistantwire.MCPToolsQuery) assistantwire.MCPToolsQuery {
-	session := params.SessionID.String()
-	if params.ToolSet == "" && session != "" && n.assistantOrigin(session) == originAside {
-		// A side chat lists its read-only tools (assistant_aside.go) whichever agent runs it, before the manager's
-		// origin book may know it.
+	if params.ToolSet == "" && params.SessionID != "" && n.assistantOrigin(params.SessionID.String()) == originAside {
 		params.ToolSet = asideToolSet
 	}
+	params.ModelSourceKnown, params.ModelSourceRoutine = false, ""
+	if routine, known := n.assistantRoutineAttestation(params.SessionID.String()); known {
+		params.ModelSourceKnown, params.ModelSourceRoutine = true, routine
+	}
+	n.routerMCPAttestation(params.SessionID.String()).ApplyQuery(&params)
 	return params
 }
 
-func (n *Node) runMCPDiscoverFlight(ctx context.Context, peer *rpc.Peer, params assistantwire.MCPToolsQuery, key mcpSnapshotKey, fkey mcpFlightKey, flight *mcpDiscoverFlight) {
+// assistantRoutineAttestation reads only node-owned start/process metadata. Discovery fields arriving from a runtime
+// are deliberately overwritten above, so a model cannot turn a routine id into page authority.
+func (n *Node) assistantRoutineAttestation(id string) (string, bool) {
+	if id == "" {
+		return "", false
+	}
+	if n.state != nil {
+		if st, ok := n.state.get(id); ok && st.ModelSource.Role == "routine" && st.ModelSource.Routine != "" {
+			return st.ModelSource.Routine, true
+		}
+	}
+	read := func(p *assistantProc) (string, bool) {
+		if p == nil {
+			return "", false
+		}
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if p.model.Source.Role == "routine" && p.model.Source.Routine != "" {
+			return p.model.Source.Routine, true
+		}
+		return "", false
+	}
+	if p := n.processes.Session(id); p != nil {
+		return read(p)
+	}
+	if p := n.processes.Provisional(id); p != nil {
+		return read(p)
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if p := n.spare; p != nil && p.id == id {
+		return read(p)
+	}
+	return "", false
+}
+
+func (n *Node) runMCPDiscoverFlight(ctx context.Context, peer *rpc.Peer, params assistantwire.MCPToolsQuery, key localext.Key, fkey mcpFlightKey, flight *mcpDiscoverFlight) {
 	flightCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), mcpDiscoverFlightTimeout)
 	defer cancel()
 	var res assistantwire.MCPToolsReply
 	err := peer.Call(flightCtx, assistantwire.NodeMCPTools, params, &res)
 
 	c := &n.toolVisibility
-	c.mu.Lock()
-	if c.flights[fkey] == flight {
-		delete(c.flights, fkey)
+	c.Mu.Lock()
+	retired := c.Flights[fkey] != flight
+	if !retired {
+		delete(c.Flights, fkey)
 	}
 	if err == nil {
 		current, curTransport, curLive := n.visibilityStateLocked()
-		if !curLive || fkey.epoch != current || fkey.transport != curTransport {
+		if !curLive || fkey.Epoch != current || fkey.Transport != curTransport {
 			res = assistantwire.MCPToolsReply{}
 			err = i18n.Err("assistant-tool_visibility.unavailable")
-		} else if n.managerToolVisibility.Load() && (key.session != "" || params.VisibilityOnly) && res.Error == "" && res.ToolVisibility == nil {
+		} else if retired {
+			// The revision-aware watcher won the race. Give earlier callers the accepted directory when
+			// it covers their client variant, or let them retry without restoring the obsolete snapshot.
+			var ok bool
+			if res, ok = c.Snapshots.Get(key, curTransport, current, localext.NowTime(c)); !ok {
+				err = i18n.Err("assistant-tool_visibility.unavailable")
+			}
+		} else if n.managerToolVisibility.Load() && (params.SessionID.String() != "" || params.VisibilityOnly) && res.Error == "" && res.ToolVisibility == nil {
 			res = assistantwire.MCPToolsReply{}
 			err = i18n.Err("assistant-tool_visibility.unavailable")
 		} else {
-			if key.session != "" && res.Error == "" {
-				if c.decisions == nil {
-					c.decisions = make(map[string]assistantwire.ToolVisibilityDecision)
+			if params.SessionID.String() != "" && res.Error == "" {
+				if c.Decisions == nil {
+					c.Decisions = make(map[string]assistantwire.ToolVisibilityDecision)
 				}
-				c.decisions[key.session] = discoveryVisibility(res)
+				c.Decisions[params.SessionID.String()] = discoveryVisibility(res)
 			}
-			if mcpSnapshotCacheableReply(res) {
-				c.putSnapshotLocked(key, curTransport, current, res, c.nowTime())
+			if localext.Cacheable(res) {
+				c.Snapshots.Put(key, curTransport, current, res, localext.NowTime(c))
 			}
 		}
 	}
-	flight.res = res
-	flight.err = err
-	close(flight.done)
-	c.mu.Unlock()
+	flight.Res = res
+	flight.Err = err
+	close(flight.Done)
+	c.Mu.Unlock()
 }
 
 // prewarmMCPDiscovery starts a bounded, non-blocking tool-snapshot discovery for session so a cold cache miss
 // overlaps with runtime process startup instead of counting against a runtime's MCP preload deadline.
-func (n *Node) prewarmMCPDiscovery(session string, assistant bool) {
+func (n *Node) prewarmMCPDiscovery(session string, assistant bool, override ...assistantwire.MCPToolsQuery) {
 	if n == nil || session == "" {
 		return
 	}
@@ -265,32 +161,28 @@ func (n *Node) prewarmMCPDiscovery(session string, assistant bool) {
 	if isGuest, _, _, _, _ := n.guestSessionInfoFast(session, ""); session == "" || isGuest {
 		return
 	}
-	params := n.normalizeMCPQuery(assistantwire.MCPToolsQuery{
-		SessionID:      wireids.SessionID(session),
-		Assistant:      assistant,
-		WithVisibility: true,
-	})
-	key, cacheable := mcpSnapshotCacheableQuery(params)
+	params := n.normalizeMCPQuery(localext.PrewarmQuery(session, assistant, override...))
+	key, cacheable := localext.CacheKey(params)
 	if !cacheable {
 		return
 	}
 	c := &n.toolVisibility
-	c.mu.Lock()
+	c.Mu.Lock()
 	epoch, transport, live := n.visibilityStateLocked()
 	if !live {
-		c.mu.Unlock()
+		c.Mu.Unlock()
 		return
 	}
-	if _, ok := c.getSnapshotLocked(key, transport, epoch, c.nowTime()); ok {
-		c.mu.Unlock()
+	if _, ok := c.Snapshots.Get(key, transport, epoch, localext.NowTime(c)); ok {
+		c.Mu.Unlock()
 		return
 	}
-	fkey := mcpFlightKey{transport: transport, epoch: epoch, key: key}
-	if c.flights[fkey] != nil || len(c.flights) >= mcpPrewarmMaxFlights {
-		c.mu.Unlock()
+	fkey := mcpFlightKey{Transport: transport, Epoch: epoch, Key: key}
+	if c.Flights[fkey] != nil || len(c.Flights) >= mcpPrewarmMaxFlights {
+		c.Mu.Unlock()
 		return
 	}
-	c.mu.Unlock()
+	c.Mu.Unlock()
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), mcpPrewarmTimeout)
 		defer cancel()
@@ -301,60 +193,60 @@ func (n *Node) prewarmMCPDiscovery(session string, assistant bool) {
 func (n *Node) discoverMCP(ctx context.Context, params assistantwire.MCPToolsQuery) (assistantwire.MCPToolsReply, error) {
 	params = n.normalizeMCPQuery(params)
 	session := params.SessionID.String()
-	key, cacheable := mcpSnapshotCacheableQuery(params)
+	key, cacheable := localext.CacheKey(params)
 
 	c := &n.toolVisibility
-	c.mu.Lock()
+	c.Mu.Lock()
 	epoch, transport, live := n.visibilityStateLocked()
 	if !live {
-		c.mu.Unlock()
+		c.Mu.Unlock()
 		return assistantwire.MCPToolsReply{}, errors.New("Persona hub is not connected")
 	}
 	peer := n.peer
 	if cacheable {
-		if hit, ok := c.getSnapshotLocked(key, transport, epoch, c.nowTime()); ok {
+		if hit, ok := c.Snapshots.Get(key, transport, epoch, localext.NowTime(c)); ok {
 			if session != "" && hit.Error == "" {
-				if c.decisions == nil {
-					c.decisions = make(map[string]assistantwire.ToolVisibilityDecision)
+				if c.Decisions == nil {
+					c.Decisions = make(map[string]assistantwire.ToolVisibilityDecision)
 				}
-				c.decisions[session] = discoveryVisibility(hit)
+				c.Decisions[session] = discoveryVisibility(hit)
 			}
-			c.mu.Unlock()
+			c.Mu.Unlock()
 			return hit, nil
 		}
-		fkey := mcpFlightKey{transport: transport, epoch: epoch, key: key}
-		flight := c.flights[fkey]
+		fkey := mcpFlightKey{Transport: transport, Epoch: epoch, Key: key}
+		flight := c.Flights[fkey]
 		if flight == nil {
 			if err := ctx.Err(); err != nil {
-				c.mu.Unlock()
+				c.Mu.Unlock()
 				return assistantwire.MCPToolsReply{}, err
 			}
-			flight = &mcpDiscoverFlight{done: make(chan struct{})}
-			if c.flights == nil {
-				c.flights = make(map[mcpFlightKey]*mcpDiscoverFlight)
+			flight = &mcpDiscoverFlight{Done: make(chan struct{})}
+			if c.Flights == nil {
+				c.Flights = make(map[mcpFlightKey]*mcpDiscoverFlight)
 			}
-			c.flights[fkey] = flight
+			c.Flights[fkey] = flight
 			go n.runMCPDiscoverFlight(ctx, peer, params, key, fkey, flight)
 		}
-		c.mu.Unlock()
+		c.Mu.Unlock()
 		select {
 		case <-ctx.Done():
 			return assistantwire.MCPToolsReply{}, ctx.Err()
-		case <-flight.done:
-			if flight.err != nil {
-				return assistantwire.MCPToolsReply{}, flight.err
+		case <-flight.Done:
+			if flight.Err != nil {
+				return assistantwire.MCPToolsReply{}, flight.Err
 			}
-			return cloneMCPToolsReply(flight.res), nil
+			return localext.Clone(flight.Res), nil
 		}
 	}
-	c.mu.Unlock()
+	c.Mu.Unlock()
 
 	var res assistantwire.MCPToolsReply
 	if err := peer.Call(ctx, assistantwire.NodeMCPTools, params, &res); err != nil {
 		return res, err
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
+	c.Mu.Lock()
+	defer c.Mu.Unlock()
 	current, curTransport, curLive := n.visibilityStateLocked()
 	if !curLive || epoch != current || transport != curTransport {
 		return assistantwire.MCPToolsReply{}, i18n.Err("assistant-tool_visibility.unavailable")
@@ -363,22 +255,23 @@ func (n *Node) discoverMCP(ctx context.Context, params assistantwire.MCPToolsQue
 		return assistantwire.MCPToolsReply{}, i18n.Err("assistant-tool_visibility.unavailable")
 	}
 	if session != "" && res.Error == "" {
-		if c.decisions == nil {
-			c.decisions = make(map[string]assistantwire.ToolVisibilityDecision)
+		if c.Decisions == nil {
+			c.Decisions = make(map[string]assistantwire.ToolVisibilityDecision)
 		}
-		c.decisions[session] = discoveryVisibility(res)
+		c.Decisions[session] = discoveryVisibility(res)
 	}
 	if params.Revision != "" && session != "" && !res.Unchanged {
-		c.evictSessionSnapshotsLocked(session)
-		if !params.VisibilityOnly && !params.LeaderOnly && !params.Guest && mcpSnapshotCacheableReply(res) {
-			watchKey := mcpSnapshotKey{
-				session:   session,
-				assistant: params.Assistant,
-				guest:     params.Guest,
-				toolSet:   params.ToolSet,
-				callerCwd: params.CallerCwd,
+		c.Snapshots.Evict(session)
+		if params.WithSOTASurface && params.SOTAClient != nil {
+			for key := range c.Flights {
+				if key.Key.CompactFor(session) {
+					delete(c.Flights, key)
+				}
 			}
-			c.putSnapshotLocked(watchKey, curTransport, current, res, c.nowTime())
+		}
+		params.Revision = ""
+		if watchKey, ok := localext.CacheKey(params); ok && localext.Cacheable(res) {
+			c.Snapshots.Put(watchKey, curTransport, current, res, localext.NowTime(c))
 		}
 	}
 	return res, nil
@@ -393,11 +286,15 @@ func discoveryVisibility(res assistantwire.MCPToolsReply) assistantwire.ToolVisi
 }
 
 func (n *Node) localToolVisible(ctx context.Context, session, name string) bool {
+	return n.localToolVisibleThrough(ctx, session, name, name)
+}
+
+func (n *Node) localToolVisibleThrough(ctx context.Context, session, name, authority string) bool {
 	c := &n.toolVisibility
-	c.mu.Lock()
+	c.Mu.Lock()
 	_, live := n.visibilityEpochLocked()
-	decision := c.decisions[session]
-	c.mu.Unlock()
+	decision := c.Decisions[session]
+	c.Mu.Unlock()
 	if !live {
 		return false
 	}
@@ -410,7 +307,7 @@ func (n *Node) localToolVisible(ctx context.Context, session, name string) bool 
 	res, err := n.discoverMCP(ctx, assistantwire.MCPToolsQuery{
 		SessionID: wireids.SessionID(session), VisibilityOnly: true,
 	})
-	return err == nil && res.Error == "" && discoveryVisibility(res).Allows(name)
+	return err == nil && res.Error == "" && discoveryVisibility(res).AllowsAdapter(name, authority)
 }
 
 func toolVisibilityDenied() proto.ToolResult {

@@ -72,6 +72,30 @@ class BackgroundRoundsTest {
         }
     }
 
+    @Test fun ownerMarkedRoundsStayVisibleEvenWithSilentReceipts() {
+        for (kind in listOf("notice", "conversation", "patrol", "supervision")) {
+            val source = MessageSource(kind, title = "Persona")
+            for (owner in listOf(source.copy(ownerSubscribed = true), source.copy(ownerQuoted = true))) {
+                val items = listOf(user(1, "The user answered the card", owner),
+                    use(2, "supervision_finish"), result(3, 2, """{"visibility":"silent"}"""), reply(4, "I have applied your choice."))
+                val shown = project(items).foreground
+                assertTrue(folds(shown).isEmpty())
+                assertTrue(shown.any { it.id == "u1" })
+                assertTrue(shown.any { it.id == "a4" })
+            }
+        }
+    }
+
+    @Test fun foldedRoundSummarizesTheStructuredResultBeforeTheReply() {
+        val source = MessageSource("conversation", title = "Release review")
+        val finish = use(2, "supervision_finish", buildJsonObject { put("summary", "Previous summary") })
+        val receipt = result(3, 2, """{"visibility":"silent","summary":"**Merged** [review](https://example.com)."}""")
+        val items = listOf(user(1, "Release", source), finish, receipt, reply(4, "Reply"))
+        assertEquals(BackgroundSummary("Merged review."), folds(project(items).foreground).single().summary)
+        val answer = reply(2, """<persona-context kind="context">Do not show context</persona-context> **Merged** [review](https://example.com).""")
+        assertEquals(BackgroundSummary("Merged review."), backgroundSummary(listOf(items[0], answer), emptyMap(), source))
+    }
+
     @Test fun usageContinuationsWakeUpsAndUntitledFollowUpsAreNotFolded() {
         val items = listOf(user(1, "My question"), reply(2, "Partial answer"),
             user(3, "Continue after the usage limit", MessageSource("followup", title = "Usage limit"),
@@ -107,8 +131,18 @@ class BackgroundRoundsTest {
             use(4, "mcp__other__ask_user"), result(5, 4), use(6, "task_review", buildJsonObject { put("verdict", "rejected") }), result(7, 6),
             use(8, "supervision_finish"), result(9, 8, """{"visibility":"quiet"}"""))
         assertEquals(1, folds(project(quiet).foreground).size)
+        // Plan A (#36137): an autonomous accepted closeout without user_check folds; only an explicit owner
+        // confirmation request stays visible.
         val accepted = listOf(user(1, "Check", source), use(2, "task_review", buildJsonObject { put("verdict", "accepted") }), result(3, 2))
-        assertTrue(folds(project(accepted).foreground).isEmpty())
+        assertEquals(1, folds(project(accepted).foreground).size)
+        val acceptedWithUserCheck = listOf(
+            user(1, "Check", source),
+            use(2, "task_review", buildJsonObject { put("verdict", "accepted"); put("user_check", true) }),
+            result(3, 2),
+        )
+        assertTrue(folds(project(acceptedWithUserCheck).foreground).isEmpty())
+        val needsUser = listOf(user(1, "Check", source), use(2, "task_review", buildJsonObject { put("verdict", "needs_user") }), result(3, 2))
+        assertTrue(folds(project(needsUser).foreground).isEmpty())
         val finish = listOf(user(1, "Check", source), use(2, "mcp__persona__supervision_finish"), result(3, 2, """{"visibility":"user"}"""))
         assertTrue(folds(project(finish).foreground).isEmpty())
         // ask_user waiting for the user while the round runs: never buried
@@ -309,11 +343,12 @@ class BackgroundRoundsTest {
         )
         assertTrue(folds(project(userRound).foreground).isEmpty())
 
-        // Promotion tools (notify_user, ask_user, task_review accepted/needs_user) stay visible even alongside silent finish.
+        // Promotion tools (notify_user, ask_user, task_review needing the owner) stay visible even alongside silent finish.
+        // A plain autonomous accepted review is Plan A background and folds (covered separately above).
         val promotedCases = listOf(
             use(2, "mcp_persona_notify_user"),
             use(2, "mcp_persona_ask_user"),
-            use(2, "mcp_persona_task_review", buildJsonObject { put("verdict", "accepted") }),
+            use(2, "mcp_persona_task_review", buildJsonObject { put("verdict", "accepted"); put("user_check", true) }),
             use(2, "mcp_persona_task_review", buildJsonObject { put("verdict", "needs_user") }),
         )
         for (promoted in promotedCases) {

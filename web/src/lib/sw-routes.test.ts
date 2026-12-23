@@ -25,13 +25,17 @@ describe("service worker routes", () => {
   });
 
   it("passes public navigation and every standalone asset through without a shell or cache lookup", () => {
-    for (const p of ["/share", "/share/" + "A".repeat(64), "/share-assets", "/share-assets/viewer-hash.js", "/share-assets/viewer-hash.css", "/public-share/index.html", "/api/public/agent-shares/" + "A".repeat(64)]) {
+    for (const p of ["/share", "/share/" + "A".repeat(64), "/share-assets", "/share-assets/viewer-hash.js", "/share-assets/viewer-hash.css", "/public-share/index.html", "/api/public/agent-shares/" + "A".repeat(64), "/r", "/r/" + "A".repeat(43), "/review-assets", "/review-assets/main-hash.js", "/public-review/index.html", "/api/public/reviews/" + "A".repeat(43)]) {
       expect(at(p)).toBe("pass"); expect(at(p, "navigate")).toBe("pass");
     }
   });
   it("passes web_shell escape-hatch navigations directly to the hub", () => {
     expect(at("/?shell=builtin", "navigate")).toBe("pass");
     expect(at("/settings?tab=advanced&shell=builtin", "navigate")).toBe("pass");
+  });
+
+  it("keeps the diagram renderer from replacing or falling back to the app shell", () => {
+    expect(at("/mermaid-frame.js", "cors")).toBe("pass");
   });
 
   it("passes safe UI navigations through even on deep links and after a shell reset", () => {

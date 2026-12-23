@@ -20,17 +20,25 @@ export interface QueuedComposerItem {
   readonly relayed: boolean;
   readonly sender: string;
   readonly noWake: boolean;
+  readonly deferred?: boolean;
+  readonly unconfirmed?: boolean;
 }
 
 export interface ComposerQueueState {
   readonly items: QueuedComposerItem[];
   readonly ownCount: number;
   readonly relayedCount: number;
+  readonly unconfirmedCount: number;
+  readonly sendableOwnCount: number;
+  readonly awaitingProjectionCount: number;
   readonly preview: string;
   readonly steersQueue: boolean;
+  readonly editableQueue: boolean;
+  readonly reordersQueue: boolean;
 }
 
 interface ParsedQueueEntry {
+  readonly index: number;
   readonly id: string;
   readonly text: string;
   readonly explicitRelayed: boolean | undefined;
@@ -38,14 +46,14 @@ interface ParsedQueueEntry {
   readonly noWake: boolean;
 }
 
-const RELAY_PREFIX_PATTERN = /^来自「([^\n]*?)」(（不唤醒）)?：([\s\S]*)$/;
+const RELAY_PREFIX_PATTERN = /^来自「([^\n]*?)」(（(?:不唤醒|稍后唤醒)）)?：([\s\S]*)$/;
 
 function parseRelayMetadata(
   rawText: string,
   relayed: boolean,
   explicitSender: string,
   explicitNoWake: boolean
-): { text: string; sender: string; noWake: boolean } {
+): { text: string; sender: string; noWake: boolean; deferred?: boolean } {
   if (!relayed) {
     return { text: rawText, sender: explicitSender, noWake: false };
   }
@@ -58,7 +66,8 @@ function parseRelayMetadata(
       return {
         text: body || rawText,
         sender: explicitSender || parsedSender,
-        noWake: explicitNoWake || parsedNoWake
+        noWake: explicitNoWake || parsedNoWake,
+        deferred: match[2] === '（稍后唤醒）'
       };
     }
   }
@@ -71,6 +80,38 @@ function parseRelayMetadata(
  */
 export function canMutateQueueIndex(ownCount: number, index: number): boolean {
   return Number.isInteger(ownCount) && Number.isInteger(index) && ownCount > 0 && index >= 0 && index < ownCount;
+}
+
+/**
+ * Returns true when a queued item may be edited, deleted, or reordered.
+ * Items marked unconfirmed (awaiting review / projection per #34621) are locked until confirmed.
+ */
+export function canMutateQueueItem(ownCount: number, index: number, unconfirmed: boolean = false): boolean {
+  return !unconfirmed && canMutateQueueIndex(ownCount, index);
+}
+
+/**
+ * Returns true only when swapping `index` with `index + delta` keeps both endpoints within
+ * mutable user-owned items and neither endpoint is relayed or unconfirmed (#34621).
+ */
+export function canMoveQueueItem(queue: ComposerQueueState, index: number, delta: -1 | 1): boolean {
+  if (!queue.reordersQueue || queue.ownCount <= 1) return false;
+  const dst = index + delta;
+  if (!canMutateQueueIndex(queue.ownCount, index) || !canMutateQueueIndex(queue.ownCount, dst)) return false;
+  const src = queue.items[index];
+  const target = queue.items[dst];
+  if (!src || !target) return false;
+  return !src.relayed && !src.unconfirmed && !target.relayed && !target.unconfirmed;
+}
+
+/** Returns true when `Send now` should be offered (including awaiting-projection follow-ups per #34621). */
+export function canSendQueueNow(queue: ComposerQueueState): boolean {
+  return queue.steersQueue && (queue.sendableOwnCount > 0 || queue.awaitingProjectionCount > 0);
+}
+
+/** Returns true when the composer queue strip has queued items or awaiting-projection follow-ups. */
+export function hasVisibleComposerQueue(queue: ComposerQueueState): boolean {
+  return queue.items.length > 0 || queue.awaitingProjectionCount > 0;
 }
 
 /**
@@ -132,7 +173,10 @@ function normalizeSingleLine(text: string, maxLength: number = 140): string {
   const collapsed = text.replace(/\s+/g, ' ').trim();
   if (!collapsed) return '';
   if (collapsed.length <= maxLength) return collapsed;
-  return collapsed.slice(0, maxLength - 1) + '…';
+  let end = maxLength - 1;
+  const last = collapsed.charCodeAt(end - 1);
+  if (last >= 0xd800 && last <= 0xdbff) end--;
+  return collapsed.slice(0, end) + '…';
 }
 
 /**
@@ -140,10 +184,23 @@ function normalizeSingleLine(text: string, maxLength: number = 140): string {
  * Matches iOS `Session.ownQueuedCount` (`queued_relayed`) and `Session.steersQueue`
  * (`capabilities.queue_send_now`, Claude Code in a terminal pane, or Assistant with `canSend`).
  */
-export function extractComposerQueue(sessionData: Record<string, Object> | undefined | null): ComposerQueueState {
+export function extractComposerQueue(
+  sessionData: Record<string, Object> | undefined | null,
+  awaitingProjectionCount: number = 0
+): ComposerQueueState {
   const data = asRecord(sessionData);
   const rawQueued = data['queued'];
   const parsed: ParsedQueueEntry[] = [];
+  const unconfirmedSet = new Set<number>();
+  const rawUnconfirmed = data['queued_unconfirmed'];
+  if (Array.isArray(rawUnconfirmed)) {
+    for (let i = 0; i < rawUnconfirmed.length; i++) {
+      const idx = rawUnconfirmed[i];
+      if (typeof idx === 'number' && Number.isInteger(idx) && idx >= 0) {
+        unconfirmedSet.add(idx);
+      }
+    }
+  }
 
   if (Array.isArray(rawQueued)) {
     const entries = rawQueued as Object[];
@@ -153,6 +210,7 @@ export function extractComposerQueue(sessionData: Record<string, Object> | undef
         const text = entry.trim();
         if (!text) continue;
         parsed.push({
+          index: i,
           id: '',
           text: text,
           explicitRelayed: undefined,
@@ -173,6 +231,7 @@ export function extractComposerQueue(sessionData: Record<string, Object> | undef
         const explicitRelayed = typeof record['relayed'] === 'boolean' ? record['relayed'] as boolean : undefined;
         const noWake = record['no_wake'] === true || record['noWake'] === true;
         parsed.push({
+          index: i,
           id: rawId,
           text: text,
           explicitRelayed: explicitRelayed,
@@ -212,53 +271,45 @@ export function extractComposerQueue(sessionData: Record<string, Object> | undef
 
   if (hasQueuedRelayed) {
     const rawRelayed = data['queued_relayed'] as number;
-    const clampedRelayed = Math.min(Math.max(Math.floor(rawRelayed), 0), parsed.length);
-    ownCount = parsed.length - clampedRelayed;
-    relayedCount = clampedRelayed;
-    for (let i = 0; i < parsed.length; i++) {
-      const entry = parsed[i];
-      const relayed = i >= ownCount;
-      const meta = parseRelayMetadata(entry.text, relayed, entry.sender, entry.noWake);
-      items.push({
-        id: resolveId(entry.id, i),
-        text: meta.text,
-        relayed: relayed,
-        sender: meta.sender,
-        noWake: meta.noWake
-      });
-    }
+    // The Hub counts the raw tail. Skipping a blank relay must never promote an owner's line.
+    const boundary = (Array.isArray(rawQueued) ? rawQueued.length : 0) - Math.max(Math.floor(rawRelayed), 0);
+    ownCount = parsed.filter((item: ParsedQueueEntry) => item.index < boundary).length;
+    relayedCount = parsed.length - ownCount;
   } else if (hasOwnQueuedCount) {
     const rawOwn = data['own_queued_count'] as number;
-    ownCount = Math.min(Math.max(Math.floor(rawOwn), 0), parsed.length);
+    ownCount = parsed.filter((item: ParsedQueueEntry) => item.index < Math.floor(rawOwn)).length;
     relayedCount = parsed.length - ownCount;
-    for (let i = 0; i < parsed.length; i++) {
-      const entry = parsed[i];
-      const relayed = i >= ownCount;
-      const meta = parseRelayMetadata(entry.text, relayed, entry.sender, entry.noWake);
-      items.push({
-        id: resolveId(entry.id, i),
-        text: meta.text,
-        relayed: relayed,
-        sender: meta.sender,
-        noWake: meta.noWake
-      });
-    }
-  } else {
-    for (let i = 0; i < parsed.length; i++) {
-      const entry = parsed[i];
-      const relayed = entry.explicitRelayed !== undefined ? entry.explicitRelayed : !!entry.sender;
+  }
+  for (let i = 0; i < parsed.length; i++) {
+    const entry = parsed[i];
+    const relayed = hasQueuedRelayed || hasOwnQueuedCount ? i >= ownCount :
+      (entry.explicitRelayed !== undefined ? entry.explicitRelayed : !!entry.sender);
+    if (!hasQueuedRelayed && !hasOwnQueuedCount) {
       if (relayed) relayedCount++;
       else ownCount++;
-      const meta = parseRelayMetadata(entry.text, relayed, entry.sender, entry.noWake);
-      items.push({
-        id: resolveId(entry.id, i),
-        text: meta.text,
-        relayed: relayed,
-        sender: meta.sender,
-        noWake: meta.noWake
-      });
     }
+    const meta = parseRelayMetadata(entry.text, relayed, entry.sender, entry.noWake);
+    const unconfirmed = unconfirmedSet.has(entry.index);
+    items.push({
+      id: resolveId(entry.id, i),
+      text: meta.text,
+      relayed: relayed,
+      sender: meta.sender,
+      noWake: meta.noWake,
+      deferred: meta.deferred,
+      unconfirmed: unconfirmed
+    });
   }
+
+  let unconfirmedCount = 0;
+  let sendableOwnCount = 0;
+  for (let i = 0; i < items.length; i++) {
+    if (items[i].unconfirmed) unconfirmedCount++;
+    if (!items[i].relayed && !items[i].unconfirmed) sendableOwnCount++;
+  }
+  const safeAwaiting = Number.isFinite(awaitingProjectionCount) && awaitingProjectionCount > 0
+    ? Math.floor(awaitingProjectionCount)
+    : 0;
 
   const firstOwn = items.find((item) => !item.relayed);
   const previewSource = firstOwn ? firstOwn.text : (items.length > 0 ? items[0].text : '');
@@ -266,28 +317,45 @@ export function extractComposerQueue(sessionData: Record<string, Object> | undef
 
   const sourceKind = typeof data['source_kind'] === 'string' ? (data['source_kind'] as string).trim() : '';
   const hasSource = sourceKind.length > 0;
+  const readOnly = data['read_only'] === true ||
+    data['archived'] === true ||
+    data['deleted'] === true ||
+    sourceKind === 'identity_conflict';
   const rawCaps = data['capabilities'];
   const caps = rawCaps && typeof rawCaps === 'object' && !Array.isArray(rawCaps)
     ? rawCaps as Record<string, Object>
     : undefined;
-  const canSend = caps && typeof caps['send'] === 'boolean'
+  const canSend = !readOnly && (caps && typeof caps['send'] === 'boolean'
     ? caps['send'] === true
-    : !hasSource;
+    : !hasSource);
   const agent = typeof data['agent'] === 'string' ? (data['agent'] as string).trim().toLowerCase() : '';
   const isCodex = agent === 'codex' || sourceKind === 'codex_app_server' || sourceKind === 'codex_history';
   const isClaude = !isCodex && (agent === '' || agent === 'claude');
   const paneId = typeof data['pane_id'] === 'string' ? (data['pane_id'] as string).trim() : '';
   const assistant = data['assistant'] === true;
 
-  const steersQueue = (caps?.['queue_send_now'] === true) ||
-    (!assistant && !hasSource && isClaude && !!paneId && canSend) ||
-    (assistant === true && canSend);
+  const hasExplicitSendNow = !!caps && typeof caps['queue_send_now'] === 'boolean';
+  const steersQueue = canSend && (hasExplicitSendNow
+    ? caps['queue_send_now'] === true
+    : ((!assistant && !hasSource && isClaude && !!paneId) || assistant === true));
+  const hasExplicitQueueEdit = !!caps && typeof caps['queue_edit'] === 'boolean';
+  const editableQueue = canSend && (hasExplicitQueueEdit
+    ? caps['queue_edit'] === true
+    : (!(!assistant && sourceKind === 'runtime') && agent !== 'agy'));
+  const reordersQueue = canSend && (hasExplicitQueueEdit
+    ? caps['queue_edit'] === true
+    : (assistant === true || (!hasSource && isClaude && !!paneId)));
 
   return {
     items: items,
     ownCount: ownCount,
     relayedCount: relayedCount,
+    unconfirmedCount: unconfirmedCount,
+    sendableOwnCount: sendableOwnCount,
+    awaitingProjectionCount: safeAwaiting,
     preview: preview,
-    steersQueue: steersQueue
+    steersQueue: steersQueue,
+    editableQueue: editableQueue,
+    reordersQueue: reordersQueue
   };
 }

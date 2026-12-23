@@ -139,6 +139,7 @@ struct RootView: View {
         #if DEBUG || PERF_SIGNPOST
         let _ = PerfTrace.body("RootView")
         #endif
+        let extensionSource = ExtensionSlots.source(model)
         Group {
             if let ref = model.pairingEngineMachine {
                 PairingEngineView(ref: ref)
@@ -171,11 +172,12 @@ struct RootView: View {
             if model.checklistPending { await model.refreshReadiness() }
         }
         // The plugins' main-navigation entries and cards, for Settings' badge (docs/extensions/extensions.md「UI slots」).
-        .task(id: ExtensionSlots.source(model)) {
-            let hub = ExtensionSlots.source(model).hub
-            await ExtensionSlots.shared.reload(for: hub)
-            // Which inbox sources a plugin draws (placement inbox_item): known before an item is opened.
-            await InboxItemSlots.shared.reload(for: hub)
+        .task(id: extensionSource) {
+            await ExtensionSlots.shared.reload(for: extensionSource)
+        }
+        // Read the Inbox catalog independently, even while another extension is slow to list.
+        .task(id: extensionSource) {
+            await InboxItemSlots.shared.reload(for: extensionSource)
         }
         // The assistant's domain spaces, for the sidebar's Spaces section (#13500): read on every hello, cleared for
         // another hub.
@@ -257,16 +259,24 @@ struct RootView: View {
         // sheets too: drawn here, the tabs' Saved to Photos was under the image viewer and the share card (#1492). Where
         // there is no such window they are drawn here: a pairing link that failed on the welcome page said nothing (#4273).
         .overlay(alignment: .top) { if overlayToasts { ToastOverlay().padding(.top, toastClearance) } }
+        #if os(iOS)
+        // Save to Files downloads the app was killed in the middle of go on as it starts, and offer Save to Files here
+        // when each is whole, whatever page is in front (#37542).
+        .task { await SavedDownloads.shared.resume(model) }
+        .fileMover(isPresented: Binding(get: { SavedDownloads.shared.saving != nil }, set: { if !$0 { SavedDownloads.shared.saved() } }),
+                   file: SavedDownloads.shared.saving) { _ in SavedDownloads.shared.saved() }
+        #endif
         // Persistent Demo Mode strip (#25136, Guideline 2.1(a)): labels the bundled sample data on every screen and
         // offers one-tap exit back to the pairing page. Demo Mode is only reachable from the unpaired WelcomeView.
-        .safeAreaInset(edge: .top, spacing: 0) {
-            if model.isDemo { DemoModeBanner() }
-        }
+        .modifier(DemoStripAbove(shown: model.isDemo))
         // Settings › Appearance › Light & Dark on this scene's window (and any other open one) as it first shows.
         .onAppear {
             model.colorScheme.apply()
             #if DEBUG || PERF_SIGNPOST
             PerfTrace.firstFrame()
+            #endif
+            #if os(iOS) && canImport(Sentry)
+            SDKTelemetry.firstFrameShown() // the Sentry SDK, when it is to run, starts once this frame is out (#35649)
             #endif
         }
         #if os(iOS)
@@ -391,6 +401,8 @@ struct RootView: View {
 @MainActor @Observable final class PadRouter: TabRouter {
     /// What the Persona tab is asked to show; `serial` makes the same request count twice.
     private(set) var request: (page: ShellPage, serial: Int)?
+    /// Taken once by the Assistant stack beside the shared sidebar.
+    var sidebarDirectionAgent: SessionKey?
     /// The tab in front, for Settings to go back to.
     @ObservationIgnored private var front = AppTab.assistant
     /// The Sidebar layout (#6332): no tabs, one page beside the sidebar. A route to Persona goes back to the conversation
@@ -410,6 +422,11 @@ struct RootView: View {
 
     func attach(to model: AppModel) {
         model.tabRouter = self
+        if unified && model.selectedTab == .assistant {
+            // The sidebar starts on the conversation. Attachment leaves any fold carryover for Assistant to restore.
+            front = .assistant
+            return
+        }
         route(model.selectedTab, in: model)
     }
 
@@ -547,6 +564,7 @@ nonisolated struct FoldNavigationCarryover: Equatable, Sendable {
         var key: SessionKey
         var manager: String?
         var depth: Int
+        var fromDirection = false
     }
 
     struct AssistantRestore: Equatable, Sendable {
@@ -609,11 +627,12 @@ nonisolated struct FoldNavigationCarryover: Equatable, Sendable {
     }
 
     /// Records an Agent chat pushed onto Assistant's stack (e.g. from Main Chat, QuestionDock, To-dos, or Inbox).
-    mutating func recordAssistantAgent(key: SessionKey, manager: String?, depth: Int, tree: UUID, shown: UUID?) {
+    mutating func recordAssistantAgent(key: SessionKey, manager: String?, depth: Int, fromDirection: Bool = false,
+                                       tree: UUID, shown: UUID?) {
         guard Self.isActive(tree: tree, shown: shown) else { return }
         if assistantOwner == nil { assistantOwner = tree }
         guard assistantOwner == tree else { return }
-        assistantAgent = PushedAgent(key: key, manager: manager, depth: max(1, depth))
+        assistantAgent = PushedAgent(key: key, manager: manager, depth: max(1, depth), fromDirection: fromDirection)
         sidebarAgent = nil
     }
 
@@ -622,6 +641,13 @@ nonisolated struct FoldNavigationCarryover: Equatable, Sendable {
         guard Self.isActive(tree: tree, shown: shown), assistantOwner == tree else { return }
         if let pushed = assistantAgent, depth < pushed.depth {
             assistantAgent = nil
+        }
+    }
+
+    /// The wide direction Agent sits outside the value path, which can switch roots without changing depth.
+    mutating func dismissDirectionAgent(_ key: SessionKey, tree: UUID, shown: UUID?) {
+        if let agent = assistantAgent, agent.fromDirection, agent.key == key {
+            assistantPathDepthChanged(0, tree: tree, shown: shown)
         }
     }
 
@@ -682,14 +708,21 @@ nonisolated struct FoldNavigationCarryover: Equatable, Sendable {
         carryover.recordPlace(page, tree: tree.id, shown: shown?.tree?.id)
     }
 
-    func recordAssistantAgent(key: SessionKey, manager: String?, depth: Int, tree: BuiltTree?, shown: ShownTree?) {
+    func recordAssistantAgent(key: SessionKey, manager: String?, depth: Int, fromDirection: Bool = false,
+                              tree: BuiltTree?, shown: ShownTree?) {
         guard let tree else { return }
-        carryover.recordAssistantAgent(key: key, manager: manager, depth: depth, tree: tree.id, shown: shown?.tree?.id)
+        carryover.recordAssistantAgent(key: key, manager: manager, depth: depth, fromDirection: fromDirection,
+                                       tree: tree.id, shown: shown?.tree?.id)
     }
 
     func assistantPathDepthChanged(_ depth: Int, tree: BuiltTree?, shown: ShownTree?) {
         guard let tree else { return }
         carryover.assistantPathDepthChanged(depth, tree: tree.id, shown: shown?.tree?.id)
+    }
+
+    func dismissDirectionAgent(_ key: SessionKey, tree: BuiltTree?, shown: ShownTree?) {
+        guard let tree else { return }
+        carryover.dismissDirectionAgent(key, tree: tree.id, shown: shown?.tree?.id)
     }
 
     func clearAssistant(tree: BuiltTree?, shown: ShownTree?) {
@@ -930,3 +963,26 @@ struct InnerWidthChanges: Encodable, Equatable {
 }
 #endif
 #endif
+
+/// The Demo Mode strip over the whole app, taking its own room (#25371): everything below it starts below it.
+///
+/// Not `.safeAreaInset(edge: .top)`, which is what this was and which reserves room nothing in the shell takes: a
+/// page draws its top bar as an `.overlay(alignment: .top)` on the conversation (`AssistantView.conversationPage`),
+/// and an overlay aligns to its container's edge rather than to the safe area inside it, so the strip landed on the
+/// face and the Assistant | Agents switch. The room has to come out of the container, as the tab bar's does at the
+/// foot (`ShellView.room`, #25140).
+///
+/// The stack is always there, so turning Demo Mode on and off does not rebuild the app under it; the strip is drawn
+/// over its neighbour (`zIndex`), because a page below is free to spread its own background into the safe area.
+private struct DemoStripAbove: ViewModifier {
+    let shown: Bool
+
+    func body(content: Content) -> some View {
+        VStack(spacing: 0) {
+            if shown {
+                DemoModeBanner().zIndex(1)
+            }
+            content
+        }
+    }
+}

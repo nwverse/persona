@@ -24,13 +24,17 @@ vi.hoisted(() => {
   const g = globalThis as Record<string, unknown>;
   g.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
 });
-const panel = vi.hoisted(() => ({ props: null as ModelPanelProps | null }));
-vi.mock("../../ui/model-panel/ModelPanel", () => ({
-  ModelPanel: (p: ModelPanelProps) => {
-    panel.props = p;
-    return <div data-testid="panel">{p.header}</div>;
-  },
-}));
+const panel = vi.hoisted(() => ({ props: null as ModelPanelProps | null, renderRows: false }));
+vi.mock("../../ui/model-panel/ModelPanel", async (importOriginal) => {
+  const { ModelPanel } = await importOriginal<typeof import("../../ui/model-panel/ModelPanel")>();
+  return {
+    ModelPanel: (p: ModelPanelProps) => {
+      panel.props = p;
+      if (panel.renderRows || p.effortFocus) return <ModelPanel {...p} />;
+      return <div data-testid="panel">{p.header}</div>;
+    },
+  };
+});
 const toast = vi.hoisted(() => vi.fn());
 vi.mock("../../ui/atoms", async (orig) => ({ ...(await orig<typeof import("../../ui/atoms")>()), toast }));
 
@@ -121,6 +125,7 @@ beforeEach(() => {
 
 afterEach(() => {
   act(() => root.unmount());
+  panel.renderRows = false;
   host.remove();
   vi.unstubAllGlobals();
   pickLauncher(`${mid()}/c1`, undefined);
@@ -145,6 +150,41 @@ const strip = () => document.querySelector<HTMLElement>("[data-pick-strip]");
 const sent = (method: string) => calls.filter((c) => c.method === method && c.url.includes("/assistant/conversations/c1/model")).map((c) => c.body ?? null);
 
 describe("a Persona chat's pill on a hub that keeps picks", () => {
+  it("saves an explicit main-chat pick even when it matches the displayed default", async () => {
+    panel.renderRows = true;
+    await show(chat({ model: "claude-haiku-5-5", requested_model: "haiku" }));
+    await open();
+    const row = document.querySelector<HTMLElement>("[data-panel-row][data-current]");
+    expect(row?.textContent).toContain("Opus 5.5");
+    await act(async () => row!.click());
+    expect(sent("PUT")).toEqual([{ launcher: "claude", model: "opus", effort: "high", machine_id: mid() }]);
+  });
+
+  it("shows the running model and says High once before and after the catalog arrives", async () => {
+    Object.assign(getState().assistant!, { main: "main", launcher: "agy" });
+    const original = fetch;
+    let resolveModels!: (response: Response) => void;
+    const models = new Promise<Response>((resolve) => { resolveModels = resolve; });
+    vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/launchers?purpose=assistant")) return Promise.resolve(json({
+        launchers: [{ name: "agy", agent: "agy", assistant: true }],
+      }));
+      if (url.includes("/agy/models")) return models;
+      return original(input, init);
+    });
+    const model = "gemini-4-neon-high";
+    await show(chat({ agent: "agy", launcher: "agy", model, requested_model: "", effort: "high" }));
+    expect(pill().querySelector('[title="Gemini 4 Neon"]')).toBeTruthy();
+    expect(pill().textContent?.match(/High/g)).toHaveLength(1);
+    resolveModels(json({ agent: "agy", models: [
+      { id: "gemini-4-neon", name: "Neon", aliases: [model], effort_models: { high: model } },
+    ] }));
+    await flush();
+    expect(pill().querySelector('[title="Neon"]')).toBeTruthy();
+    expect(pill().textContent?.match(/High/g)).toHaveLength(1);
+  });
+
   it("keeps an Inbox conversation's model and effort when its launcher is absent from the Assistant picker", async () => {
     Object.assign(getState().assistant!, { main: "main", launcher: "agy" });
     const original = fetch;
@@ -182,20 +222,34 @@ describe("a Persona chat's pill on a hub that keeps picks", () => {
     expect(strip()!.textContent).toBe(t("chat-modelpill.header_default", { setup: "Claude Code · Opus 5.5" }));
   });
 
+  it("shows requested_model before the first reply arrives instead of the launcher default", async () => {
+    await show(chat({
+      session_id: "c2",
+      origin: "lark_agent",
+      model: "",
+      requested_model: "haiku",
+      effort: "low",
+    }));
+    expect(pill().textContent).toContain("Haiku 5.5");
+    expect(pill().textContent).not.toContain("Opus 5.5");
+    await open();
+    expect(panel.props!.state.current).toEqual({ provider: "claude", model: "haiku", effort: "low" });
+  });
+
   it("a default that names no model: the strip names the model Claude Code's default entry runs, as the pill; a pick of the entry says it follows", async () => {
     defaultSetup = { provider: "claude", model: "", effort: "high" };
     await show(chat({ model: undefined }));
     await open();
     expect(panel.props!.state.current).toMatchObject({ provider: "claude", model: "default" });
-    // the entry reads as New Agent's Default row
-    expect(panel.props!.providers[0].models![0]).toMatchObject({ id: "default", name: t("lib-new-agent-panel.follow_launcher"), description: "Opus 5.5", providerDefault: true });
+    // the entry reads in plain words, the model it runs now on its second line (#26534)
+    expect(panel.props!.providers[0].models![0]).toMatchObject({ id: "default", name: t("ui-modelpanel.default_row"), description: t("ui-modelpanel.default_row_runs", { model: "Opus 5.5" }), providerDefault: true });
     expect(pill().textContent).toContain("Opus 5.5");
     expect(strip()!.textContent).toBe(t("chat-modelpill.header_default", { setup: "Claude Code · Opus 5.5" }));
     act(() => root.render(<></>));
     await flush();
     await show(chat({ model_pick: { launcher: "claude" } }));
     await open();
-    expect(strip()!.querySelector("span")!.textContent).toBe(t("chat-modelpill.header_picked", { setup: `Claude Code · ${t("lib-new-agent-panel.follow_launcher")}` }));
+    expect(strip()!.querySelector("span")!.textContent).toBe(t("chat-modelpill.header_picked", { setup: `Claude Code · ${t("ui-modelpanel.default_row")}` }));
   });
 
   it("keeps a pick for the conversation (PUT), drawn at once, and follows the default again (DELETE)", async () => {
@@ -272,6 +326,25 @@ describe("a Persona chat's pill on a hub that keeps picks", () => {
     getState().assistant!.leaders = ["c1"];
     await show(chat({ launcher: "relay", model: "claude-haiku-5-5", model_pick: { launcher: "claude", model: "haiku" } }));
     expect(pill().textContent).toContain("Haiku 5.5");
+  });
+
+  it("shows a scheduled task's pinned model in its composer once the hub seeds the conversation pick", async () => {
+    // The task runs on its own launcher/model (here Haiku), while Main chat's default is Opus. The hub seeds the new
+    // task conversation with that binding as model_pick; the pill must show the pick, not the inherited default.
+    await show(chat({
+      origin: "task",
+      origin_ref: "fu_watch",
+      launcher: "claude",
+      model: "haiku",
+      effort: "high",
+      model_pick: { launcher: "claude", model: "haiku", effort: "high" },
+    }));
+    expect(pill().textContent).toContain("Haiku 5.5");
+    expect(pill().textContent).not.toContain("Opus 5.5");
+    await open();
+    expect(strip()!.getAttribute("data-pick-strip")).toBe("pick");
+    act(() => root.render(<></>));
+    await flush();
   });
 
   it("shows the background supervisor what its own model purpose runs, not Main chat's (#9248)", async () => {
@@ -391,18 +464,13 @@ describe("an older hub and the new-conversation page", () => {
     expect(toast).toHaveBeenCalledWith(t("chat-modelpill.pick_dropped", { launcher: "gone-gw" }), "info");
   });
 
-  it("the new-conversation page drops such a pick whole, its model and effort too, so none of it goes with the start", async () => {
+  it("the new-conversation page keeps the selected model when its launcher is gone", async () => {
     pickLauncher(NEW_CONVERSATION, "gone-gw");
     pickModel(NEW_CONVERSATION, "glm-5");
     pickEffort(NEW_CONVERSATION, "max");
     await show(undefined);
-    expect([pickedLauncher(NEW_CONVERSATION), pickedModel(NEW_CONVERSATION), pickedEffort(NEW_CONVERSATION)]).toEqual([undefined, undefined, undefined]);
-    expect(toast).toHaveBeenCalledWith(t("chat-modelpill.pick_dropped", { launcher: "gone-gw" }), "info");
-    // what it says now is the default's, effort included
-    expect(pill().textContent).toContain("Opus 5.5");
-    await open();
-    expect(strip()!.textContent).toBe(t("chat-modelpill.header_new", { setup: "Claude Code · Opus 5.5" }));
-    expect(panel.props!.state.current).toEqual({ provider: "claude", model: "opus", effort: "high" });
+    expect([pickedLauncher(NEW_CONVERSATION), pickedModel(NEW_CONVERSATION), pickedEffort(NEW_CONVERSATION)]).toEqual(["gone-gw", "glm-5", "max"]);
+    expect(pill().textContent).toContain("GLM 5");
   });
 
   it("the new-conversation page offers Fast only for a model whose catalog advertises it, independently of effort", async () => {
@@ -451,7 +519,7 @@ describe("an older hub and the new-conversation page", () => {
 
     expect(await act(() => panel.props!.onPick({ provider: "codex", model: "gpt-fast" }))).toBe(true);
     expect(await act(() => panel.props!.onApplyCurrent!({ speed: "ultrafast" }))).toBe(false);
-    expect(pickedServiceTier()).toBeUndefined();
+    expect(pickedServiceTier()).toBe("default");
     expect(pill().querySelector("[data-pill-speed]")).toBeNull();
   });
 
@@ -485,7 +553,7 @@ describe("an older hub and the new-conversation page", () => {
     expect(pickedLauncher(NEW_CONVERSATION)).toBe("codex");
     expect(pickedModel(NEW_CONVERSATION)).toBe("gpt-fast");
     expect(pickedEffort(NEW_CONVERSATION)).toBe("low");
-    expect(pickedServiceTier()).toBeUndefined();
+    expect(pickedServiceTier()).toBe("default");
     await act(async () => strip()!.querySelector("button")!.click());
     expect([pickedLauncher(NEW_CONVERSATION), pickedModel(NEW_CONVERSATION), pickedEffort(NEW_CONVERSATION)]).toEqual([undefined, undefined, undefined]);
     expect(pickedServiceTier()).toBeUndefined();
@@ -508,6 +576,26 @@ describe("an older hub and the new-conversation page", () => {
     expect(recent?.setup).toEqual({ provider: "codex", model: "gpt-fast", effort: "low", speed: "fast" });
     expect(await act(() => panel.props!.onPick(recent!.setup))).toBe(true);
     expect(pickedServiceTier()).toBe("priority");
+    expect([pickedLauncher(NEW_CONVERSATION), pickedModel(NEW_CONVERSATION), pickedEffort(NEW_CONVERSATION)]).toEqual(["codex", "gpt-fast", "low"]);
+  });
+
+  it("a Recent row for a fast-capable Codex model at Standard speed sends default service_tier (#32546)", async () => {
+    await show(undefined);
+    await open();
+    const recent = panelSections({
+      providers: panel.props!.providers,
+      state: panel.props!.state,
+      view: { kind: "recent" },
+      query: "",
+      favorites: [],
+      recent: [{ provider: "codex", model: "gpt-fast", effort: "low" }],
+      overrides: {},
+    }).flatMap((s) => s.rows).find((r) => r.kind === "recent");
+    expect(recent?.provider.unavailable).toBeUndefined();
+    expect(recent?.setup).toEqual({ provider: "codex", model: "gpt-fast", effort: "low", speed: "standard" });
+    expect(await act(() => panel.props!.onPick(recent!.setup))).toBe(true);
+    expect(pickedServiceTier()).toBe("default");
+    expect(pill().querySelector("[data-pill-speed]")).toBeNull();
     expect([pickedLauncher(NEW_CONVERSATION), pickedModel(NEW_CONVERSATION), pickedEffort(NEW_CONVERSATION)]).toEqual(["codex", "gpt-fast", "low"]);
   });
 
@@ -604,7 +692,7 @@ describe("an older hub and the new-conversation page", () => {
     // An older node's display placeholder means the launcher's default, never a model ID or English row label.
     expect(newModels.some(([id, name]) => id === "默认" || name === "默认")).toBe(false);
     expect(mainProviders.flatMap((p) => p.models ?? []).some((m) => m.id === "默认" || m.name === "默认")).toBe(false);
-    expect(panel.props!.state.current).toBeNull();
+    expect(panel.props!.state.current).toEqual({ provider: "runtime", model: "default", effort: "high" });
     expect(calls.every((c) => !c.url.includes("/launchers?") || c.url.includes("purpose=assistant"))).toBe(true);
   });
 });
@@ -686,7 +774,8 @@ describe("a model error's Fix it", () => {
   // the four dimensions' last working setup (POST …/model/restore): on the card of a chat whose pick the hub keeps
   it("restores the last working setup from the card, and says so when there is none", async () => {
     await showChat(chat({ turn_error_code: "model_route", model_pick: { launcher: "relay", model: "haiku" } }));
-    pickAnswer = () => json({ ok: true, model_pick: { launcher: "claude", model: "opus", effort: "high", runtime: "claude", channel: "native:claude" } });
+    const spec = { model: "opus", effort: "high", runtime: "claude", channel: "native:claude" };
+    pickAnswer = () => json({ ok: true, last_good: { spec, machine: mid() }, model_pick: { launcher: "claude", ...spec } });
     await act(async () => button(t("chat-modelpill.restore_last_good"))!.click());
     await act(async () => vi.dynamicImportSettled());
     await flush();
@@ -702,6 +791,41 @@ describe("a model error's Fix it", () => {
     Object.assign(getState(), { features: ["typed_models"] });
     await showChat(chat({ turn_error_code: "model_route" }));
     expect(button(t("chat-modelpill.restore_last_good"))).toBeUndefined();
+  });
+
+  it.each([["native:agy", "agy"], ["shell:agy@work", "agy@work"]])("binds %s to the verified computer and conversation epoch", async (channel, launcher) => {
+    await showChat(chat({ turn_error_code: "model_route", launcher, agent: "agy", execution_machine_id: "target" }));
+    const spec = { runtime: "agy", channel, model: "gemini", effort: "high" };
+    pickAnswer = () => json({ last_good: { machine: "target", spec } });
+    await act(async () => button(t("chat-modelpill.restore_last_good"))!.click());
+    await act(async () => vi.dynamicImportSettled());
+    await flush();
+    expect(calls.find(call => call.url.endsWith("/c1/switch"))?.body).toMatchObject({
+      ...spec, launcher, machine_id: "target", source_machine_id: mid(), expected_epoch: 4,
+    });
+    expect(calls.some(call => call.url.endsWith("/model/restore"))).toBe(false);
+  });
+
+  it("stops when a different client replaces the verified record during preparation", async () => {
+    await showChat(chat({ turn_error_code: "model_route", launcher: "agy", agent: "agy" }));
+    let reads = 0;
+    pickAnswer = () => json({ last_good: { machine: ++reads === 1 ? mid() : "other", spec: { channel: "native:agy", model: "gemini" } } });
+    await act(async () => button(t("chat-modelpill.restore_last_good"))!.click());
+    await act(async () => vi.dynamicImportSettled());
+    await flush();
+    expect(reads).toBeGreaterThanOrEqual(2);
+    expect(toast).toHaveBeenCalledWith(t("agy-profiles.choose", { machine: mid() }), "info");
+    expect(calls.some(call => call.url.endsWith("/model/restore") || call.url.endsWith("/switch"))).toBe(false);
+  });
+
+  it.each(["another-machine", ""])("does not restore a namesake AGY account from a different or unknown machine (%s)", async machine => {
+    await showChat(chat({ turn_error_code: "model_route", launcher: "agy@work", agent: "agy" }));
+    pickAnswer = () => json({ last_good: { machine, spec: { runtime: "agy", channel: "shell:agy@work", model: "gemini" } } });
+    await act(async () => button(t("chat-modelpill.restore_last_good"))!.click());
+    await act(async () => vi.dynamicImportSettled());
+    await flush();
+    expect(calls.some(call => call.url.endsWith("/model/restore"))).toBe(false);
+    expect(toast).toHaveBeenCalledWith(t("agy-profiles.choose", { machine: mid() }), "info");
   });
 });
 
@@ -765,6 +889,27 @@ it("keeps the shared default when an older hub returns no main-purpose binding",
   expect(panel.props!.state.current?.model).toBe("haiku");
 });
 describe("explicit logical conversation switch", () => {
+  it.each([true, false])("tries the AGY pick before offering handoff (loaded=%s)", async loaded => {
+    getState().features.push("assistant_segments");
+    const original = fetch;
+    vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
+      if (String(input).includes("/launchers?purpose=assistant")) return Promise.resolve(json({
+        launchers: [{ name: "agy", source: "agy", agent: "agy", assistant: true },
+          { name: "work", source: "path", agent: "agy", assistant: true }],
+        default: { provider: "agy" },
+      }));
+      return original(input, init);
+    });
+    await show(chat({ agent: "agy", launcher: "agy", source_kind: "runtime", source_instance_id: "agy" }));
+    await open();
+    if (!loaded) pickAnswer = () => json({ error: "Switch required", reason: "explicit_switch_required", delivered: "none" }, 409);
+    expect(await act(() => panel.props!.onPick({ provider: "work", model: "default" }))).toBe(loaded);
+    expect(sent("PUT")).toEqual([{ launcher: "work", machine_id: mid() }]);
+    expect(getSession(mid(), "c1")?.model_pick?.launcher).toBe(loaded ? "work" : undefined);
+    expect(panel.props!.held).toBe(!loaded);
+    expect(calls.some(c => c.url.endsWith("/switch"))).toBe(false);
+  });
+
   it("shows other engines on a capable hub and sends nothing before confirmation", async () => {
     getState().features.push("assistant_segments");
     await show(chat());
@@ -777,6 +922,53 @@ describe("explicit logical conversation switch", () => {
     await act(() => cancel.click());
     expect(sent("PUT")).toEqual([]);
     expect(calls.some((c) => c.url.endsWith("/switch"))).toBe(false);
+  });
+  it("keeps the requested variant separate from the current connection until the new pick arrives", async () => {
+    getState().features.push("assistant_segments");
+    const original = fetch;
+    const model = "gemini-4-hydrogen-medium";
+    Object.assign(getState().assistant!, { main: "main", launcher: "codex" });
+    vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes("/launchers?purpose=assistant")) return Promise.resolve(json({
+        launchers: [{ name: "codex", source: "builtin", agent: "codex" }, { name: "agy", source: "builtin", agent: "agy", assistant: true, display_name: "Antigravity" }],
+        default: { provider: "codex" },
+      }));
+      if (url.includes("/agy/models")) return Promise.resolve(json({ agent: "agy", models: [
+        { id: model, name: "Gemini 4 Hydrogen (Medium)", default_effort: "medium" },
+        { id: "gemini-4-hydrogen-high", name: "Gemini 4 Hydrogen (High)", default_effort: "high" },
+      ] }));
+      return original(input, init);
+    });
+    const session = chat({ agent: "codex", launcher: "codex", model: "gpt-fast" });
+    await show(session);
+    await open();
+    await act(() => panel.props!.onPick({ provider: "agy", model }));
+    const dialog = document.querySelector("[role=dialog]")!;
+    expect(dialog.textContent).toContain("Codex");
+    expect(dialog.textContent).toContain("Antigravity");
+    expect(dialog.textContent).toContain("Gemini 4 Hydrogen");
+    expect(dialog.textContent).toContain(t("lib-session-actions.effort_medium"));
+    const confirm = [...dialog.querySelectorAll("button")].find((b) => b.textContent === t("chat-modelpanel.switch_confirm"))!;
+    switchAnswer = () => json({ error: "Switch refused", delivered: "none" }, 409);
+    await act(() => confirm.click());
+    await flush();
+    expect(dialog.querySelector("[role=alert]")?.textContent).toContain("Switch refused");
+    expect(pill().dataset.modelPill).not.toBe("pending");
+    switchAnswer = () => json({ phase: "preparing" });
+    await act(() => confirm.click());
+    await flush();
+    expect(pill().dataset.modelPill).toBe("pending");
+    expect(calls.find((c) => c.url.endsWith("/switch"))?.body).toMatchObject({ launcher: "agy", model });
+    await open();
+    const status = () => document.querySelector("[data-testid=panel] [role=status]");
+    expect(status()?.textContent).toContain("Codex");
+    expect(status()?.textContent).toContain("Gemini 4 Hydrogen");
+    expect(status()?.textContent).toContain(t("lib-session-actions.effort_medium"));
+    expect(panel.props!.state.current?.provider).toBe("codex");
+    await act(async () => show({ ...session, model_pick: { launcher: "agy", model } }));
+    expect(status()).toBeNull();
+    expect(panel.props!.state.current?.provider).toBe("agy");
   });
   it("uses the explicit operation and preserves it after an unknown response", async () => {
     getState().features.push("assistant_segments");
@@ -900,6 +1092,39 @@ it("never fetches /launchers/execution:... models or quota when a session holds 
   });
   await flush();
   expect(calls.some((c) => c.url.includes("/launchers/execution"))).toBe(false);
+});
+
+it("renders the neutral direct API globe mark and display_name when the selected provider exists only in info.unavailable", async () => {
+  defaultSetup = { provider: "opencode", model: "gpt-5.4", effort: "" };
+  mainSetup = { provider: "opencode", model: "gpt-5.4", effort: "" };
+  const original = fetch;
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.includes("/launchers?purpose=assistant") && !url.includes("purpose=assistant.main") && !url.includes("purpose=assistant.supervise")) {
+      return json({
+        launchers: [{ name: "claude", source: "builtin" }],
+        default: defaultSetup,
+        unavailable: [
+          { name: "opencode", display_name: "OpenCode Direct", kind: "api", agent: "", api: "chat", code: "api_protocol", reason: "Chat Completions API" },
+        ],
+      });
+    }
+    return original(input, init);
+  }));
+
+  await show(chat());
+  expect(pill().querySelector("[data-pill-engine]")?.getAttribute("data-pill-engine")).toBe("api");
+  expect(pill().querySelector("[data-agent-mark]")?.getAttribute("data-agent-mark")).toBe("api");
+  expect(pill().querySelector('[data-agent-mark="api"] svg')).not.toBeNull();
+  expect(pill().title).toContain("OpenCode Direct");
+  expect(pill().title).not.toContain("Claude Code");
+  expect(pill().textContent).toContain("GPT-5.4");
+
+  await show(undefined);
+  expect(pill().querySelector("[data-pill-engine]")?.getAttribute("data-pill-engine")).toBe("api");
+  expect(pill().querySelector("[data-agent-mark]")?.getAttribute("data-agent-mark")).toBe("api");
+  expect(pill().title).toContain("OpenCode Direct");
+  expect(pill().title).not.toContain("Claude Code");
 });
 
 describe("the model pill on a cold main conversation", () => {
@@ -1038,4 +1263,20 @@ describe("the model pill on a cold main conversation", () => {
     await release();
     expect(launcherReads()).toEqual([]);
   });
+});
+
+
+it.each(["working", "needs_you"] as const)("sets only this chat's effort through the existing pick while %s", async (state) => {
+  await show(chat({ state, model_pick: { launcher: "claude", model: "haiku", effort: "high" } }));
+  expect(host.querySelectorAll("button[data-model-pill]")).toHaveLength(1);
+  const button = host.querySelector<HTMLElement>("button[data-model-pill] [data-effort-picker]")!;
+  await act(async () => button.click());
+  await act(async () => vi.dynamicImportSettled());
+  await flush();
+  expect(document.querySelector("[data-panel-row]")).toBeNull();
+  const levels = [...document.querySelectorAll<HTMLButtonElement>("[data-panel-level]")];
+  expect(levels).toHaveLength(2);
+  await act(async () => levels[0].click());
+  expect(sent("PUT")).toEqual([{ launcher: "claude", model: "haiku", effort: "low", machine_id: mid(), change: "effort" }]);
+  expect(calls.some((c) => c.method === "POST")).toBe(false);
 });

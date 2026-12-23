@@ -20,12 +20,17 @@ import (
 // flight is not: the row shows its status from before it), not kept, and older than offlineWindow or past the newest
 // maxAssistantOffline quiet ones; every other row stays, in its order.
 func (n *Node) boundQuietAgyAssistants(rows []proto.Session, now time.Time) []proto.Session {
+	return n.boundQuietAgyAssistantsIn(rows, now, nil)
+}
+
+// boundQuietAgyAssistantsIn uses the list pass's path resolutions and guest-directory memo (nil for fresh checks).
+func (n *Node) boundQuietAgyAssistantsIn(rows []proto.Session, now time.Time, pass *codexListPass) []proto.Session {
 	kept := n.keptSessions()
 	var quiet []int
 	for i := range rows {
 		s := &rows[i]
 		if s.Agent == agyAgent && !kept[s.SessionID] && quietAssistantRow(s) && n.runtimes.activeCompaction(s.SessionID) == nil &&
-			n.runtimeAssistant(s.SessionID) {
+			n.runtimeAssistantIn(s.SessionID, pass) {
 			quiet = append(quiet, i)
 		}
 	}
@@ -35,7 +40,7 @@ func (n *Node) boundQuietAgyAssistants(rows []proto.Session, now time.Time) []pr
 	slices.SortStableFunc(quiet, func(a, b int) int { return rows[b].UpdatedAt.Compare(rows[a].UpdatedAt) })
 	drop := make(map[int]bool)
 	for rank, i := range quiet {
-		if rank >= maxAssistantOffline || now.Sub(rows[i].UpdatedAt) > offlineWindow {
+		if old := now.Sub(rows[i].UpdatedAt) > offlineWindow; old || rank >= maxAssistantOffline && !n.agySwarmWorks(rows[i].SessionID) {
 			drop[i] = true
 		}
 	}

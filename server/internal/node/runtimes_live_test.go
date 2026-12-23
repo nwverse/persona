@@ -1,3 +1,5 @@
+//go:build !node_shard || node_runtime
+
 package node
 
 import (
@@ -75,7 +77,8 @@ func TestRuntimeLiveForwardSanitizeAndCleanup(t *testing.T) {
 	var out liveTestBuf
 	n.peer = rpc.New("test", &out)
 	n.runtimes = newRuntimeRegistry()
-	host := &RuntimeHost{reg: n.runtimes, node: n, logger: log.New(io.Discard, "", 0)}
+	host := &RuntimeHost{reg: n.runtimes, logger: log.New(io.Discard, "", 0)}
+	host.hub.Bind(n)
 
 	h := n.runtimes.add(nil)
 	h.ready = true
@@ -182,7 +185,7 @@ func TestRuntimeLiveCleanupOnUnwatchDisconnectAndHelloFeature(t *testing.T) {
 	n.logger = log.New(io.Discard, "", 0)
 	var out liveTestBuf
 	n.peer = rpc.New("test", &out)
-	rh := n.newRuntimeHost()
+	rh := newNodeTestRuntime(n, "")
 	rh.attach(n)
 
 	clientConn, serverConn := net.Pipe()
@@ -295,7 +298,8 @@ func TestRuntimeLiveDoesNotOverrideClaudePane(t *testing.T) {
 	var out liveTestBuf
 	n.peer = rpc.New("test", &out)
 	n.runtimes = newRuntimeRegistry()
-	host := &RuntimeHost{reg: n.runtimes, node: n, logger: log.New(io.Discard, "", 0)}
+	host := &RuntimeHost{reg: n.runtimes, logger: log.New(io.Discard, "", 0)}
+	host.hub.Bind(n)
 	h := n.runtimes.add(nil)
 	h.ready = true
 	h.hello.Runtime = "ext"

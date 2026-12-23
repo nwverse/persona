@@ -5,26 +5,34 @@ package nodecmd
 import (
 	"bytes"
 	"log"
+	"os"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/node"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/sessionhost"
 	"github.com/nwverse/persona/server/internal/sessionhost/handover"
 )
 
 func TestWindowsResidentStartupPreparesDACLDirsAndDetectsHandover(t *testing.T) {
-	home := t.TempDir()
+	home, err := os.MkdirTemp("", "nr")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(home) })
 	t.Setenv("PERSONA_HOME", home)
 
-	if err := prepareResidentSocketDirs(home); err != nil {
-		t.Fatalf("prepareResidentSocketDirs: %v", err)
+	tr, err := node.OpenResidentTransport(t.Context(), node.DefaultLocalConfig())
+	if err != nil {
+		t.Fatal(err)
 	}
-	if err := node.VerifyPrivateDirDACL(node.PrivateSocketDir(home)); err != nil {
+	t.Cleanup(tr.Close)
+	if err := nodekit.VerifyPrivateDirDACL(node.PrivateSocketDir(home)); err != nil {
 		t.Fatalf("VerifyPrivateDirDACL(sock): %v", err)
 	}
-	if err := node.VerifyPrivateDirDACL(node.WindowsHandoverDir(home)); err != nil {
+	if err := nodekit.VerifyPrivateDirDACL(node.WindowsHandoverDir(home)); err != nil {
 		t.Fatalf("VerifyPrivateDirDACL(handover): %v", err)
 	}
 

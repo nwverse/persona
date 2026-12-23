@@ -432,9 +432,13 @@ func (s *Session) udpMessage(t *transport, f *udpFlow, kind byte, b []byte) {
 		}
 		var resumed []byte
 		s.mu.Lock()
+		if t.dead || s.ended {
+			s.mu.Unlock()
+			return
+		}
 		for id, off := range want {
 			ch := s.chans[id]
-			if ch == nil || ch.finished || !ch.video() || t.dead {
+			if ch == nil || ch.finished || !ch.video() {
 				continue // RFB never rides UDP
 			}
 			if !s.movePhoneLocked(ch, t, off) {
@@ -552,6 +556,7 @@ func (s *Session) dropFramesLocked(ch *channel, reason string) {
 		ch.buf = append(ch.buf, m...)
 	}
 	s.logf("screenlink: %s: %d bytes dropped for a keyframe", reason, dropped)
+	s.cond.Broadcast()
 	go ch.upstream.inject(ch, keyframeRequest)
 }
 

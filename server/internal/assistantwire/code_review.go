@@ -123,6 +123,7 @@ type CodeReviewResult struct {
 	Outcome     AutoReviewOutcome
 	Turns       int
 	ToolCalls   int
+	Model       string `json:"model,omitempty"`
 }
 
 // CodeReviewBudgetLimits bounds one independent reviewer execution.
@@ -151,21 +152,24 @@ type DirectionAutoReviewPolicyResponse struct {
 
 // AutoReviewViewInput carries read-only observability facts into codereview text formatters.
 type AutoReviewViewInput struct {
-	TodoID      wireids.TodoID
-	RunState    AutoReviewRunState
-	Outcome     AutoReviewOutcome
-	Launcher    string
-	Model       string
-	StartedAt   time.Time
-	DeadlineAt  time.Time
-	Now         time.Time
-	Count       int
-	Blocking    int
-	ReworkRound int
-	Turns       int
-	ToolCalls   int
-	FailureText string
-	DedupJoined bool
+	TodoID           wireids.TodoID
+	RunState         AutoReviewRunState
+	Outcome          AutoReviewOutcome
+	Launcher         string
+	Model            string
+	WorkerLauncher   string
+	WorkerModel      string
+	SameModelWarning bool
+	StartedAt        time.Time
+	DeadlineAt       time.Time
+	Now              time.Time
+	Count            int
+	Blocking         int
+	ReworkRound      int
+	Turns            int
+	ToolCalls        int
+	FailureText      string
+	DedupJoined      bool
 }
 
 // SessionReviewRequest is POST /api/v1/sessions/{mid}/{sid}/review's optional request body.
@@ -196,6 +200,7 @@ type SessionReviewStartResponse struct {
 type SessionReviewStateResponse struct {
 	Running         bool                  `json:"running"`
 	HasChanges      bool                  `json:"has_changes"`
+	NotGitRepo      bool                  `json:"not_git_repo,omitempty"`
 	StartedAt       string                `json:"started_at"`
 	DefaultLauncher string                `json:"default_launcher,omitempty"`
 	DefaultModel    string                `json:"default_model,omitempty"`

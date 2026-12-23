@@ -1,10 +1,10 @@
 import { createElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
-import { useCounts } from "./sessions";
-import { applyCompleteSessions, connect, getSession, getState, rememberSessionRow, reset, upsertSession } from "./store";
+import { boundedCounts, useCounts } from "./sessions";
+import { applyCompleteSessions, connect, getSession, getState, patchAssistant, rememberSessionRow, reset, upsertSession } from "./store";
 import { archiveAgent, appArchiveDeps } from "./agent-archives";
-import { runtimeSessions } from "./runtime-list";
+import { runtimeAgents, runtimeSessions } from "./runtime-list";
 import { isWaiting } from "./agent-groups";
 import { backgroundCount, workflowShortLine } from "./workflows";
 import { t } from "../i18n";
@@ -94,7 +94,7 @@ describe("negotiated bounded runtime lists", () => {
     hello(["sessions_list", "sessions_lookup", "sessions_hierarchy", "sessions_agents_only"]);
     await settle();
 
-    expect(countsShown()).toMatchObject({ needs: 1, working: 3, unread: 2, badge: 1, quietCounted: true });
+    expect(countsShown()).toEqual({ badge: 1, quietCounted: true });
     const scoped = requests.filter((url) => url.searchParams.get("agents_only") === "1");
     expect(scoped).toHaveLength(2);
     expect(scoped.every((url) => url.searchParams.get("roots") === "1")).toBe(true);
@@ -103,7 +103,7 @@ describe("negotiated bounded runtime lists", () => {
     scopedNeeds = 0;
     Socket.last.push({ type: "sessions_list", revision: "r2" });
     await settleThrottled();
-    expect(countsShown()).toMatchObject({ needs: 0, badge: 0 });
+    expect(countsShown().badge).toBe(0);
   });
 
   it("takes the Agents that only wait in the background out of the hub's working count (#10938)", async () => {
@@ -111,14 +111,15 @@ describe("negotiated bounded runtime lists", () => {
     hello(["sessions_list", "sessions_lookup", "sessions_hierarchy", "sessions_agents_only"]);
     await settle();
 
-    expect(countsShown()).toMatchObject({ working: 1, waiting: 2, unread: 2 });
+    const { counts } = runtimeAgents.getSnapshot();
+    expect(counts && boundedCounts(counts, false)).toMatchObject({ working: 1, waiting: 2, unread: 2 });
   });
 
   it("retains the legacy aggregate on a paged hub without the scoped query", async () => {
     hello(["sessions_list", "sessions_lookup"]);
     await settle();
 
-    expect(countsShown()).toMatchObject({ needs: 3, working: 5, unread: 4, badge: 3, quietCounted: true });
+    expect(countsShown()).toEqual({ badge: 3, quietCounted: true });
     expect(requests.some((url) => url.searchParams.has("agents_only"))).toBe(false);
   });
 
@@ -211,15 +212,21 @@ describe("negotiated bounded runtime lists", () => {
   it("clears omitted queued fields on complete session upsert while preserving them on summary patches", async () => {
     hello(["sessions_list", "sessions_lookup"]);
     await settle();
-    upsertSession(session("s0", { waiting: undefined, queued: ["Queued item"], queued_relayed: 1 }));
-    expect(getSession("demo", "s0")?.queued).toEqual(["Queued item"]);
+    upsertSession(session("s0", { waiting: undefined, queued: ["Queued item", "Relay"], queued_unconfirmed: [0], queued_relayed: 1, withdrawn_queued_ids: ["msg-w1"] }));
+    expect(getSession("demo", "s0")?.queued).toEqual(["Queued item", "Relay"]);
+    expect(getSession("demo", "s0")?.queued_unconfirmed).toEqual([0]);
     expect(getSession("demo", "s0")?.queued_relayed).toBe(1);
+    expect(getSession("demo", "s0")?.withdrawn_queued_ids).toEqual(["msg-w1"]);
     upsertSession(session("s0", { waiting: true, title: "Summary patch" }));
-    expect(getSession("demo", "s0")?.queued).toEqual(["Queued item"]);
+    expect(getSession("demo", "s0")?.queued).toEqual(["Queued item", "Relay"]);
+    expect(getSession("demo", "s0")?.queued_unconfirmed).toEqual([0]);
     expect(getSession("demo", "s0")?.queued_relayed).toBe(1);
+    expect(getSession("demo", "s0")?.withdrawn_queued_ids).toEqual(["msg-w1"]);
     upsertSession(session("s0", { waiting: undefined, title: "Complete pushed row" }));
+    expect(getSession("demo", "s0")?.queued_unconfirmed).toBeUndefined();
     expect(getSession("demo", "s0")?.queued).toBeUndefined();
     expect(getSession("demo", "s0")?.queued_relayed).toBeUndefined();
+    expect(getSession("demo", "s0")?.withdrawn_queued_ids).toBeUndefined();
   });
   it("retains a clicked filtered-row hint without treating it as complete detail", async () => {
     hello(["sessions_list", "sessions_lookup"]);
@@ -344,11 +351,11 @@ describe("archive failure rollback with negotiated lists", () => {
     Socket.last.push({ type: "hello", features: ["sessions_list", "sessions_lookup", "sessions_hierarchy", "sessions_agents_only"], push_grading: false });
     await settle();
     expect(getState().pushGrading).toBe(false);
-    expect(countsShown()).toMatchObject({ needs: 3, badge: 3 });
+    expect(countsShown().badge).toBe(3);
 
     Socket.last.push({ type: "push_grading", enabled: true });
     expect(getState().pushGrading).toBe(true);
-    expect(countsShown()).toMatchObject({ needs: 3, badge: 1 });
+    expect(countsShown().badge).toBe(1);
 
     // A P1 interaction update refreshes bounded counts so held_needs updates without a session row change.
     const countsBefore = requests.filter((r) => r.searchParams.has("counts")).length;
@@ -356,9 +363,106 @@ describe("archive failure rollback with negotiated lists", () => {
     Socket.last.push({ type: "interaction", interaction: { id: "ix_p1", machine_id: "demo", session_id: "s1", kind: "permission", push_level: "P1" } });
     await settleThrottled();
     expect(requests.filter((r) => r.searchParams.has("counts")).length).toBeGreaterThan(countsBefore);
-    expect(countsShown()).toMatchObject({ needs: 3, badge: 0 });
+    expect(countsShown().badge).toBe(0);
 
     Socket.last.push({ type: "push_grading", enabled: false });
-    expect(countsShown()).toMatchObject({ needs: 3, badge: 3 });
+    expect(countsShown().badge).toBe(3);
+  });
+
+  it("clears stale blocking background tasks on summary upsert while preserving daemons and queued rows (#33727)", async () => {
+    hello(["sessions_list", "sessions_lookup"]);
+    await settle();
+    upsertSession(session("s0", {
+      waiting: undefined,
+      state: "working",
+      status: "working",
+      background_working: true,
+      queued: ["Follow-up"],
+      background: [
+        { id: "bg-shell", kind: "shell", command: "make check", started_at: "2026-12-18T00:00:00Z" },
+        { id: "bg-wf", kind: "workflow", description: "Review" },
+        { id: "bg-daemon", kind: "shell", command: "dev-server", daemon: true },
+      ],
+    }));
+
+    // Summary says shell tasks ended (background_tasks_count: 0) while a workflow is still running: drop only the shell task.
+    upsertSession(session("s0", {
+      waiting: true,
+      state: "working",
+      status: "working",
+      background_working: true,
+      background_count: 1,
+      background_tasks_count: 0,
+      running_workflows: 1,
+    }));
+    expect(getSession("demo", "s0")?.background).toEqual([
+      { id: "bg-wf", kind: "workflow", description: "Review" },
+      { id: "bg-daemon", kind: "shell", command: "dev-server", daemon: true },
+    ]);
+    expect(getSession("demo", "s0")?.queued).toEqual(["Follow-up"]);
+
+    // Summary transitions to idle with zero active background tasks: drop remaining blocking entries, keep non-blocking daemons.
+    upsertSession(session("s0", {
+      waiting: false,
+      state: "idle",
+      status: "done",
+      background_tasks_count: 0,
+    }));
+    expect(getSession("demo", "s0")?.background).toEqual([
+      { id: "bg-daemon", kind: "shell", command: "dev-server", daemon: true },
+    ]);
+    expect(getSession("demo", "s0")?.background_working).toBeUndefined();
+    expect(getSession("demo", "s0")?.queued).toEqual(["Follow-up"]);
+  });
+
+  it("clears stale blocking background tasks and omitted summary scalars on assistant conversation updates (#33727)", async () => {
+    hello(["sessions_list", "sessions_lookup"]);
+    await settle();
+    const initial = session("conv-1", {
+      waiting: undefined,
+      assistant: true,
+      state: "working",
+      status: "working",
+      background_working: true,
+      background_count: 1,
+      running_workflows: 1,
+      background_tasks_count: 1,
+      workflow_progress: { task_id: "wf-1", status: "running", running: true },
+      background: [{ id: "bg-1", kind: "shell", command: "npm test", started_at: "2026-12-18T00:00:00Z" }],
+    });
+    patchAssistant({
+      configured: true,
+      machine_id: "demo",
+      conversations: [initial],
+    } as NonNullable<ReturnType<typeof getState>["assistant"]>);
+    upsertSession(initial);
+
+    // Summary delta reports idle with zero background tasks (omitting background_count/running_workflows/workflow_progress).
+    changed = [session("conv-1", {
+      assistant: true,
+      waiting: false,
+      state: "idle",
+      status: "done",
+      background_tasks_count: 0,
+    })];
+    Socket.last.push({ type: "sessions_list", revision: "r2" });
+    await settleThrottled();
+
+    const conv = getState().assistant?.conversations.find((c) => c.session_id === "conv-1");
+    expect(conv?.state).toBe("idle");
+    expect(conv?.background).toBeUndefined();
+    expect(conv?.background_working).toBeUndefined();
+    expect(conv?.background_count).toBeUndefined();
+    expect(conv?.running_workflows).toBeUndefined();
+    expect(conv?.workflow_progress).toBeUndefined();
+    expect(getSession("demo", "conv-1")?.background).toBeUndefined();
+
+    // Complete row upserted later also clears stale background fields on assistant.conversations.
+    upsertSession({ ...initial, background: [{ id: "bg-2", kind: "shell", command: "sleep 60" }], background_working: true });
+    expect(getState().assistant?.conversations.find((c) => c.session_id === "conv-1")?.background).toHaveLength(1);
+    upsertSession(session("conv-1", { waiting: undefined, assistant: true, state: "idle", status: "done" }));
+    const reconciled = getState().assistant?.conversations.find((c) => c.session_id === "conv-1");
+    expect(reconciled?.background).toBeUndefined();
+    expect(reconciled?.background_working).toBeUndefined();
   });
 });

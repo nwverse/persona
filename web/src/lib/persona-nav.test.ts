@@ -94,7 +94,7 @@ describe("Persona is the front door (#1239)", () => {
 
   it("orders the pages under Persona like the app", () => {
     // the feature modules' pages (the health module's after Inbox) are placed by the sidebar (SidebarParts.tsx)
-    expect(NAV_PAGES).toEqual(["home", "inbox", "messages", "starred", "workspace-board", "todos", "tasks", "routines", "kb", "machines", "published", "terminal", "settings"]);
+    expect(NAV_PAGES).toEqual(["home", "inbox", "messages", "starred", "workspace-board", "todos", "review-center", "tasks", "routines", "kb", "machines", "published", "terminal", "settings"]);
   });
 });
 
@@ -124,5 +124,12 @@ describe("the Terminal page (/shell)", () => {
   it("goes back to the page itself when the assistant changes, since the computer may not be the new one's", () => {
     expect(routeAfterSwitch({ name: "shell", mid: "mac", id: "pane:w9:p1" })).toEqual({ name: "shell" });
     expect(routeAfterSwitch({ name: "shell" })).toBeNull();
+  });
+});
+
+describe("standalone task routeAfterSwitch", () => {
+  it("drops id and standalone when switching assistants from a standalone task", () => {
+    expect(routeAfterSwitch({ name: "todos", id: "t-ask", standalone: true })).toEqual({ name: "todos" });
+    expect(routeAfterSwitch({ name: "tasks", id: "t-ask", standalone: true })).toEqual({ name: "tasks" });
   });
 });

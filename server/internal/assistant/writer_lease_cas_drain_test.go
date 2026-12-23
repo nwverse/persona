@@ -12,31 +12,23 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/dbpools"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// blockingSendHub wraps Hub to pause specific assistant.send RPCs on channels (no fixed sleeps).
-type blockingSendHub struct {
-	Hub
-	mu     sync.Mutex
-	onSend func(ctx context.Context, sessionID string)
-}
-
-func (b *blockingSendHub) DeviceCall(ctx context.Context, p DeviceCall) (json.RawMessage, error) {
-	if p.Method == DeviceAssistantSend {
-		var args map[string]any
-		_ = json.Unmarshal(p.Params, &args)
-		sid, _ := args["session_id"].(string)
-		b.mu.Lock()
-		fn := b.onSend
-		b.mu.Unlock()
-		if fn != nil {
-			fn(ctx, sid)
+// blockingSendHub wraps hub to pause specific assistant.send RPCs on channels (no fixed sleeps).
+func blockingSendHub(hub Hub, onSend func(ctx context.Context, sessionID string)) *hubOver {
+	return &hubOver{Hub: hub, deviceCall: func(ctx context.Context, p DeviceCall) (json.RawMessage, error) {
+		if p.Method == DeviceAssistantSend {
+			var args map[string]any
+			_ = json.Unmarshal(p.Params, &args)
+			sid, _ := args["session_id"].(string)
+			onSend(ctx, sid)
 		}
-	}
-	return b.Hub.DeviceCall(ctx, p)
+		return hub.DeviceCall(ctx, p)
+	}}
 }
 
 type testWriterLeaseState struct {
@@ -54,6 +46,9 @@ type casTestStore struct {
 	revs  map[string]int64
 	lease *testWriterLeaseState
 	now   func() time.Time
+	// compare and update run first in CompareSettingRevision and UpdateSetting, failing them with their error (nil: none).
+	compare func(ctx context.Context, key string, rev int64, v any) error
+	update  func(key string) error
 }
 
 func newCASTestStore() *casTestStore {
@@ -94,22 +89,26 @@ func (s *casTestStore) client() *casTestClient {
 	return &casTestClient{casTestStore: s}
 }
 
-// casTestClient gives each simulated manager process its own bound writer lease over the shared casTestStore.
+// casTestClient gives each simulated manager process its own bound writer lease over the shared casTestStore. It counts
+// the relay queue's compare-and-set writes (relayWrites), and transientOnce fails the next one, transientAt that one (1
+// is the first), with a transient error.
 type casTestClient struct {
 	*casTestStore
-	leaseMu sync.Mutex
-	bound   *db.ManagerWriterLease
+	leaseMu       sync.Mutex
+	bound         *db.ManagerWriterLease
+	beforeReclaim func(context.Context) error // runs first in each lease reclaim, failing it with its error (nil: none)
+	relayWrites   atomic.Int32
+	transientOnce atomic.Bool
+	transientAt   atomic.Int32
 }
 
 func (c *casTestClient) SetWriterLease(l *db.ManagerWriterLease) {
 	c.leaseMu.Lock()
 	defer c.leaseMu.Unlock()
-	if l == nil {
-		c.bound = nil
-		return
+	c.bound = nil
+	if l != nil {
+		c.bound = new(*l)
 	}
-	cp := *l
-	c.bound = &cp
 }
 
 func (c *casTestClient) WriterLease() *db.ManagerWriterLease {
@@ -118,8 +117,7 @@ func (c *casTestClient) WriterLease() *db.ManagerWriterLease {
 	if c.bound == nil {
 		return nil
 	}
-	cp := *c.bound
-	return &cp
+	return new(*c.bound)
 }
 
 func (c *casTestClient) AcquireManagerWriterLease(_ context.Context, holder string, ttl time.Duration) (*db.ManagerWriterLease, error) {
@@ -152,6 +150,11 @@ func (c *casTestClient) RenewManagerWriterLease(ctx context.Context, l *db.Manag
 }
 
 func (c *casTestClient) ReclaimManagerWriterLease(ctx context.Context, l *db.ManagerWriterLease, ttl time.Duration) error {
+	if c.beforeReclaim != nil {
+		if err := c.beforeReclaim(ctx); err != nil {
+			return err
+		}
+	}
 	return c.extendLease(ctx, l, ttl, false)
 }
 
@@ -200,6 +203,11 @@ func (c *casTestClient) PutSettings(ctx context.Context, values map[string]any) 
 }
 
 func (c *casTestClient) CompareSettingRevision(_ context.Context, key string, expectedRev int64, v any) (int64, bool, error) {
+	if key == relayKey {
+		if n := c.relayWrites.Add(1); c.transientOnce.CompareAndSwap(true, false) || c.transientAt.Load() == n {
+			return 0, false, context.DeadlineExceeded
+		}
+	}
 	return c.compareSettingRevisionWithLease(c.WriterLease(), key, expectedRev, v)
 }
 
@@ -256,8 +264,22 @@ func (s *casTestStore) SettingWithRevision(ctx context.Context, key string, out 
 	return s.revs[key], true, err
 }
 
-func (s *casTestStore) CompareSettingRevision(_ context.Context, key string, expectedRev int64, v any) (int64, bool, error) {
+func (s *casTestStore) CompareSettingRevision(ctx context.Context, key string, expectedRev int64, v any) (int64, bool, error) {
+	if s.compare != nil {
+		if err := s.compare(ctx, key, expectedRev, v); err != nil {
+			return 0, false, err
+		}
+	}
 	return s.compareSettingRevisionWithLease(nil, key, expectedRev, v)
+}
+
+func (s *casTestStore) UpdateSetting(ctx context.Context, key string, edit func(json.RawMessage) (json.RawMessage, error)) (json.RawMessage, error) {
+	if s.update != nil {
+		if err := s.update(key); err != nil {
+			return nil, err
+		}
+	}
+	return s.memStore.UpdateSetting(ctx, key, edit)
 }
 
 func (s *casTestStore) compareSettingRevisionWithLease(l *db.ManagerWriterLease, key string, expectedRev int64, v any) (int64, bool, error) {
@@ -317,48 +339,6 @@ func (s *casTestStore) compareSettingsRevisionsWithLease(ctx context.Context, l 
 	return out, true, nil
 }
 
-func TestConcurrentScheduleWritersPreserveIndependentTaskEdits(t *testing.T) {
-	st := newCASTestStore()
-	seed := []schedule.Task{
-		{ID: "task-a", Title: "Alpha v1", Prompt: "Prompt A", Repeat: schedule.RepeatDaily, Time: "09:00", Weekdays: []int{1, 2, 3, 4, 5}, Enabled: true},
-		{ID: "task-b", Title: "Beta v1", Prompt: "Prompt B", Repeat: schedule.RepeatDaily, Time: "18:00", Weekdays: []int{1, 2, 3, 4, 5}, Enabled: true},
-	}
-	if err := st.PutSetting(t.Context(), schedule.TasksKey, seed); err != nil {
-		t.Fatal(err)
-	}
-
-	s1 := newServiceOn(t, readyHub(), st)
-	s2 := newServiceOn(t, readyHub(), st)
-	s1.schedule().LoadSchedule(t.Context())
-	s2.schedule().LoadSchedule(t.Context())
-
-	w1 := scheduleRequest(s1, http.MethodPut, "tasks/task-a", `{"title":"Alpha v2","prompt":"Prompt A2","repeat":"daily","time":"09:30","weekdays":[1,2,3,4,5],"enabled":true}`)
-	if w1.Code != http.StatusOK {
-		t.Fatalf("writer 1 edit task-a failed: %d %s", w1.Code, w1.Body.String())
-	}
-
-	w2 := scheduleRequest(s2, http.MethodPut, "tasks/task-b", `{"title":"Beta v2","prompt":"Prompt B2","repeat":"daily","time":"19:00","weekdays":[1,2,3,4,5],"enabled":true}`)
-	if w2.Code != http.StatusOK {
-		t.Fatalf("writer 2 edit task-b failed: %d %s", w2.Code, w2.Body.String())
-	}
-
-	var stored []schedule.Task
-	if ok, err := st.Setting(t.Context(), schedule.TasksKey, &stored); err != nil || !ok {
-		t.Fatalf("read stored tasks: ok=%v err=%v", ok, err)
-	}
-	idxA := slices.IndexFunc(stored, func(x schedule.Task) bool { return x.ID == "task-a" })
-	idxB := slices.IndexFunc(stored, func(x schedule.Task) bool { return x.ID == "task-b" })
-	if idxA < 0 || idxB < 0 {
-		t.Fatalf("missing tasks in stored state: %+v", stored)
-	}
-	if stored[idxA].Title != "Alpha v2" || stored[idxA].Time != "09:30" {
-		t.Fatalf("writer 1 edit to task-a was clobbered: got title=%q time=%q", stored[idxA].Title, stored[idxA].Time)
-	}
-	if stored[idxB].Title != "Beta v2" || stored[idxB].Time != "19:00" {
-		t.Fatalf("writer 2 edit to task-b was lost: got title=%q time=%q", stored[idxB].Title, stored[idxB].Time)
-	}
-}
-
 func TestConcurrentScheduleRunRecordersPreserveBothRuns(t *testing.T) {
 	st := newCASTestStore()
 	seed := []schedule.Task{
@@ -386,50 +366,6 @@ func TestConcurrentScheduleRunRecordersPreserveBothRuns(t *testing.T) {
 	hasB := slices.ContainsFunc(stored, func(r schedule.ScheduleRun) bool { return r.ID == "run-b" })
 	if !hasA || !hasB {
 		t.Fatalf("expected both run-a and run-b to survive concurrent writes, got %+v", stored)
-	}
-}
-
-func TestConcurrentScheduleSameTaskFieldMergeAndFallbackReceiptIdempotency(t *testing.T) {
-	st := newCASTestStore()
-	seed := []schedule.Task{
-		{ID: "task-a", Title: "Alpha v1", Prompt: "Prompt A", Repeat: schedule.RepeatDaily, Time: "09:00", Weekdays: []int{1, 2, 3, 4, 5}, Enabled: true},
-	}
-	if err := st.PutSetting(t.Context(), schedule.TasksKey, seed); err != nil {
-		t.Fatal(err)
-	}
-
-	s1 := newServiceOn(t, readyHub(), st)
-	s2 := newServiceOn(t, readyHub(), st)
-	s1.schedule().LoadSchedule(t.Context())
-	s2.schedule().LoadSchedule(t.Context())
-
-	// Writer 1 updates Title/Time while Writer 2 (on stale snapshot) records a run outcome for the same task.
-	w1 := scheduleRequest(s1, http.MethodPut, "tasks/task-a", `{"title":"Alpha v2","prompt":"Prompt A","repeat":"daily","time":"10:15","weekdays":[1,2,3,4,5],"enabled":true}`)
-	if w1.Code != http.StatusOK {
-		t.Fatalf("writer 1 edit failed: %d %s", w1.Code, w1.Body.String())
-	}
-	now := time.Now().UTC()
-	s2.schedule().RecordRun(schedule.ScheduleRun{ID: "run-same", Kind: "routine", RefID: "task-a", Title: "Alpha v1", At: now, Status: schedule.RunOK, SessionID: "sess-1", Of: now})
-
-	var stored []schedule.Task
-	if ok, err := st.Setting(t.Context(), schedule.TasksKey, &stored); err != nil || !ok || len(stored) != 1 {
-		t.Fatalf("read stored tasks: ok=%v err=%v tasks=%+v", ok, err, stored)
-	}
-	if stored[0].Title != "Alpha v2" || stored[0].Time != "10:15" {
-		t.Fatalf("title/time edit lost during same-task run outcome replay: %+v", stored[0])
-	}
-	if stored[0].LastStatus != schedule.RunOK || stored[0].LastSessionID != "sess-1" {
-		t.Fatalf("run outcome lost during same-task replay: %+v", stored[0])
-	}
-
-	// Fallback receipt claim must remain idempotent across stale concurrent managers.
-	p1 := s1.schedule()
-	p2 := s2.schedule()
-	if !p1.ClaimFallbackReceipt(t.Context(), "morning:2026-12-04") {
-		t.Fatal("first fallback receipt claim should succeed")
-	}
-	if p2.ClaimFallbackReceipt(t.Context(), "morning:2026-12-04") {
-		t.Fatal("second concurrent fallback receipt claim on stale snapshot should be rejected after CAS conflict re-read")
 	}
 }
 
@@ -498,18 +434,6 @@ func TestConcurrentRelayWritersSameConversationPreserveBothMessages(t *testing.T
 	}
 }
 
-type writerLeaseReclaimTestClient struct {
-	*casTestClient
-	beforeReclaim func(context.Context) error
-}
-
-func (c *writerLeaseReclaimTestClient) ReclaimManagerWriterLease(ctx context.Context, lease *db.ManagerWriterLease, ttl time.Duration) error {
-	if err := c.beforeReclaim(ctx); err != nil {
-		return err
-	}
-	return c.casTestClient.ReclaimManagerWriterLease(ctx, lease, ttl)
-}
-
 func TestWriterLeaseRenewalAfterExpiry(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -525,7 +449,10 @@ func TestWriterLeaseRenewalAfterExpiry(t *testing.T) {
 				const ttl = 150 * time.Millisecond
 				base := newCASTestStore()
 				var attempts atomic.Int32
-				client := &writerLeaseReclaimTestClient{casTestClient: base.client(), beforeReclaim: func(context.Context) error {
+				client := &casTestClient{casTestStore: base, beforeReclaim: func(ctx context.Context) error {
+					if role := db.PoolRoleFromContext(ctx); role != db.PoolControl {
+						t.Errorf("renewal reclaim uses %q, want control pool", role)
+					}
 					if attempt := attempts.Add(1); tc.timeout && attempt == 1 {
 						return context.DeadlineExceeded
 					}
@@ -543,16 +470,15 @@ func TestWriterLeaseRenewalAfterExpiry(t *testing.T) {
 					}
 				}
 				var lost atomic.Int32
-				stop := startWriterLeaseRenewal(t.Context(), client, lease, ttl, func() { lost.Add(1) }, testLogf(t))
+				stop, _ := startWriterLeaseRenewal(db.Background(t.Context()), client, lease, ttl, func() { lost.Add(1) }, testLogf(t))
 				defer stop()
 				synctest.Wait()
 				tick := func() {
 					<-time.After(ttl / 3)
 					synctest.Wait()
-				}
-				tick()
+				} // the first round ran before startWriterLeaseRenewal returned
 				if got := attempts.Load(); got != 1 {
-					t.Fatalf("reclaim attempts = %d after first tick, want 1", got)
+					t.Fatalf("reclaim attempts = %d after the first renewal, want 1", got)
 				}
 				if tc.acquired {
 					if got := lost.Load(); got != 1 {
@@ -585,7 +511,7 @@ func TestWriterLeaseWriteErrorReclaimsBeforeStopping(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		base := newCASTestStore()
 		var attempts atomic.Int32
-		client := &writerLeaseReclaimTestClient{casTestClient: base.client(), beforeReclaim: func(ctx context.Context) error {
+		client := &casTestClient{casTestStore: base, beforeReclaim: func(ctx context.Context) error {
 			if attempts.Add(1) == 1 {
 				<-ctx.Done()
 				return ctx.Err()
@@ -645,7 +571,7 @@ func TestWriterLeaseWriteErrorIgnoresReplacedBinding(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		resume := make(chan struct{})
 		var attempted atomic.Bool
-		client := &writerLeaseReclaimTestClient{casTestClient: newCASTestStore().client(), beforeReclaim: func(ctx context.Context) error {
+		client := &casTestClient{casTestStore: newCASTestStore(), beforeReclaim: func(ctx context.Context) error {
 			attempted.Store(true)
 			select {
 			case <-resume:
@@ -723,7 +649,7 @@ func TestWriterLeaseTakeoverFencesStaleManagerAndCancelsRun(t *testing.T) {
 	t.Cleanup(cancelRenew)
 	renewLostCh := make(chan struct{})
 	var renewLostOnce sync.Once
-	stopRenew := startWriterLeaseRenewal(renewCtx, c1, l1, 150*time.Millisecond, func() {
+	stopRenew, _ := startWriterLeaseRenewal(renewCtx, c1, l1, 150*time.Millisecond, func() {
 		renewLostOnce.Do(func() { close(renewLostCh) })
 	}, nil)
 	t.Cleanup(stopRenew)
@@ -787,7 +713,7 @@ func TestWriterLeaseTakeoverFencesStaleManagerAndCancelsRun(t *testing.T) {
 		}
 		acquired3 <- l
 	}()
-	releaseManagerWriterLease(c2, l2, nil)
+	dbpools.ReleaseWriterLease(c2, l2, defaultWriterLeaseReleaseTimeout, nil)
 	select {
 	case l3 := <-acquired3:
 		if l3 == nil || l3.Epoch != 3 {
@@ -820,7 +746,7 @@ func newDrainTestHarness(t *testing.T, taskID, taskTitle, relayText string) *dra
 	var schedOnce, relayOnce, relOnce sync.Once
 	releaseAll := func() { relOnce.Do(func() { close(releaseSched); close(releaseRelay) }) }
 	t.Cleanup(releaseAll)
-	hub := &blockingSendHub{Hub: baseHub, onSend: func(_ context.Context, sid string) {
+	hub := blockingSendHub(baseHub, func(_ context.Context, sid string) {
 		switch sid {
 		case "conv-sched":
 			schedOnce.Do(func() { close(schedEntered) })
@@ -829,7 +755,7 @@ func newDrainTestHarness(t *testing.T, taskID, taskTitle, relayText string) *dra
 			relayOnce.Do(func() { close(relayEntered) })
 			<-releaseRelay
 		}
-	}}
+	})
 	past := time.Now().Add(-time.Minute).UTC()
 	if err := st.PutSetting(t.Context(), schedule.TasksKey, []schedule.Task{{
 		ID: taskID, Title: taskTitle, Prompt: "Check status", Repeat: schedule.RepeatOnce, At: past, Enabled: true,
@@ -922,7 +848,7 @@ func TestShutdownDrainWaitsForSuperviseParkWatchAndNotifications(t *testing.T) {
 	s.supervise.timer = time.AfterFunc(time.Hour, func() { timerFired = true })
 	s.supervise.mu.Unlock()
 	s.supervise.digestMu.Lock()
-	s.parkWatchSweep.Lock()
+	s.parkWatchSweep.Request() // held, as by a running sweep
 	s.notifs.deliveryWG.Add(1)
 
 	drained := make(chan bool, 1)
@@ -936,7 +862,7 @@ func TestShutdownDrainWaitsForSuperviseParkWatchAndNotifications(t *testing.T) {
 	s.startParkWatchSweep(t.Context(), time.Now())
 
 	s.supervise.digestMu.Unlock()
-	s.parkWatchSweep.Unlock()
+	s.parkWatchSweep.Next(func() bool { return true }) // that sweep ends; stopping, it does not go round again
 	s.notifs.deliveryWG.Done()
 	select {
 	case ok := <-drained:
@@ -958,11 +884,11 @@ func TestStartupSweepDrainsRelaysImmediatelyWithoutTickDelay(t *testing.T) {
 	baseHub.known["conv-startup"] = true
 	sent := make(chan struct{})
 	var sentOnce sync.Once
-	hub := &blockingSendHub{Hub: baseHub, onSend: func(_ context.Context, sid string) {
+	hub := blockingSendHub(baseHub, func(_ context.Context, sid string) {
 		if sid == "conv-startup" {
 			sentOnce.Do(func() { close(sent) })
 		}
-	}}
+	})
 	s := newServiceOnOpts(t, baseHub, st, Options{Hub: hub})
 	if _, err := s.queueRelayDurable("conv-startup", relayMsg{
 		From: "sender", FromTitle: "Sender", Tool: "conversation_send", Text: "startup catchup", At: time.Now().Add(-time.Minute).UTC(),

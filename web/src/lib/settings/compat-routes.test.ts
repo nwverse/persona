@@ -5,12 +5,12 @@ import { resolveSettingsV2Route, SETTINGS_CATEGORY_GROUPS } from "./compat-route
 const resolve = (path: string) => resolveSettingsV2Route(new URL(path, "https://example.invalid"));
 
 describe("Settings v2 destinations", () => {
-  it("keeps the eighteen canonical categories in sidebar order", () => {
+  it("keeps the nineteen canonical categories in sidebar order", () => {
     expect(SETTINGS_CATEGORY_GROUPS).toEqual({
-      preferences: ["general", "appearance", "notifications", "shortcuts"],
-      intelligence: ["assistant", "memory", "knowledge", "automation", "safety"],
+      preferences: ["general", "appearance", "interface-layout", "notifications", "shortcuts"],
+      intelligence: ["assistant", "memory", "knowledge", "automation", "safety", "background-ai"],
       capabilities: ["models", "agents", "repositories", "skills", "integrations"],
-      system: ["modules", "devices", "hub", "labs"],
+      system: ["devices", "hub", "labs"],
     });
     for (const category of Object.values(SETTINGS_CATEGORY_GROUPS).flat()) {
       expect(resolve(`/settings?tab=${category}`)).toEqual({ category });
@@ -53,19 +53,28 @@ describe("Settings v2 destinations", () => {
   });
 
   it.each([
-    ["voice", "voice-meetings"],
-    ["meetings", "voice-meetings"],
-    ["recordings", "voice-meetings"],
-    ["voice-meetings", "voice-meetings"],
+    ["voice", "voice"],
+    ["meetings", "recording"],
+    ["recordings", "recording"],
     ["weekly-review", "weekly-review"],
     ["task-workspace", "task-workspace"],
-  ])("opens %s as a Modules subpage", (tab, subpage) => {
-    expect(resolve(`/settings?tab=${tab}`)).toEqual({ category: "modules", subpage });
-    expect(resolve(`/settings/modules/${tab}`)).toEqual({ category: "modules", subpage });
+  ])("resolves the existing %s client action to its integration detail", (tab, id) => {
+    expect(resolve(`/settings?tab=${tab}&manager=work`)).toEqual({
+      category: "integrations", integrationSub: `builtin_module:${id}`,
+    });
   });
 
   it.each([
     ["/settings?tab=general#theme", { category: "appearance", anchor: "theme" }],
+    ["/settings/appearance#sidebar-keep-place", { category: "appearance", anchor: "sidebar-keep-place" }],
+    ["/settings#sidebar-keep-place", { category: "appearance", anchor: "sidebar-keep-place" }],
+    ["/settings/agents#highlights", { category: "agents", anchor: "highlights" }],
+    ["/settings#highlights", { category: "agents", anchor: "highlights" }],
+    ["/settings#about-persona", { category: "general", anchor: "about-persona" }],
+    ["/settings?tab=general#about-persona", { category: "general", anchor: "about-persona" }],
+    ["/settings?tab=system&safe_ui=1#about-persona", { category: "general", anchor: "about-persona" }],
+    ["/settings?tab=hub#about-persona", { category: "general", anchor: "about-persona" }],
+    ["/settings/hub#about-persona", { category: "general", anchor: "about-persona" }],
     ["/settings?tab=advanced#glass-translucency", { category: "appearance", anchor: "glass-translucency" }],
     ["/settings?tab=advanced#outward-confirmation", { category: "safety", anchor: "outward-confirmation" }],
     ["/settings?tab=persona&manager=work#default-permissions", { category: "safety", anchor: "default-permissions" }],
@@ -78,22 +87,32 @@ describe("Settings v2 destinations", () => {
     ["/settings?tab=persona#watches", { category: "automation", anchor: "watches" }],
     ["/settings?tab=persona#inbox-todo-forward", { category: "automation", anchor: "inbox-todo-forward" }],
     ["/settings?tab=integrations&integration=-sources%3Arules#inbox-todo-forward", { category: "integrations", anchor: "inbox-todo-forward" }],
-    ["/settings?tab=general#configuration-features-example", { category: "modules", anchor: "configuration-features-example" }],
-    ["/settings?tab=persona#recordings", { category: "modules", subpage: "voice-meetings", anchor: "recordings" }],
-    ["/settings?tab=general#optional-features", { category: "modules", anchor: "optional-features" }],
-    ["/settings?tab=task-workspace#attention-prefs", { category: "modules", subpage: "task-workspace", anchor: "attention-prefs" }],
-    ["/settings?tab=modules&subpage=weekly-review#schedule", { category: "modules", subpage: "weekly-review", anchor: "schedule" }],
+    ["/settings?tab=persona#recordings", { category: "integrations", integrationSub: "builtin_module:recording", anchor: "recordings" }],
+    ["/settings?tab=persona#task-attention", { category: "automation", anchor: "task-attention" }],
+    ["/settings?tab=task-workspace#attention-prefs", { category: "integrations", integrationSub: "builtin_module:task-workspace", anchor: "attention-prefs" }],
+    ["/settings?tab=task-workspace&manager=work#repositories", { category: "repositories", anchor: "repositories" }],
+    ["/settings?tab=task-workspace#workspace-naming", { category: "automation", anchor: "workspace-naming" }],
+    ["/settings?tab=task-workspace#workspace-preference", { category: "automation", anchor: "workspace-preference" }],
+    ["/settings?tab=persona#workspace-naming", { category: "automation", anchor: "workspace-naming" }],
+    ["/settings?tab=persona#workspace-preference", { category: "automation", anchor: "workspace-preference" }],
+    ["/settings?tab=persona#workspace-cleanup-retention", { category: "automation", anchor: "workspace-cleanup-retention" }],
+    ["/settings?tab=persona#supervision-digest", { category: "automation", anchor: "supervision-digest" }],
     ["/settings?tab=notifications#system", { category: "notifications", anchor: "system" }],
+    ["/settings?tab=notifications#attention-decay", { category: "notifications", anchor: "attention-decay" }],
+    ["/settings?tab=notifications#extension-alerts", { category: "notifications", anchor: "extension-alerts" }],
     ["/settings?tab=system#system", { category: "hub", anchor: "system" }],
     ["/settings?tab=messaging#messages-sources", { category: "notifications", anchor: "messages-sources" }],
+    ["/settings?tab=messaging#messages-collab", { category: "notifications", anchor: "messages-collab" }],
     ["/settings?tab=translate#translate-auto", { category: "general", anchor: "translate-auto" }],
     ["/settings#settings-translation", { category: "general", anchor: "settings-translation" }],
     ["/settings#settings-providers", { category: "models", anchor: "settings-providers" }],
     ["/settings/knowledge#knowledge-items", { category: "knowledge", anchor: "knowledge-items" }],
+    ["/settings/knowledge#knowledge-source-overrides", { category: "knowledge", anchor: "knowledge-source-overrides" }],
     ["/settings?tab=model-config&purpose=assistant.supervise", { category: "models", anchor: "settings-model-config" }],
     ["/settings?tab=models&view=connections&add=1", { category: "models" }],
     ["/settings?tab=models&purpose=assistant.supervise#readonly-mode", { category: "models", anchor: "readonly-mode" }],
     ["/settings?tab=hub&page=recovery#recovery-bundles", { category: "hub", anchor: "recovery-bundles" }],
+    ["/settings/hub/recovery?safe_ui=1", { category: "hub", anchor: "hub-recovery" }],
     ["/settings?tab=hub&manager=work#mirrors", { category: "integrations", anchor: "mirrors" }],
     ["/settings?tab=hub&manager=work", { category: "integrations", anchor: "mirrors" }],
     ["/settings/connectors@work/github", { category: "integrations" }],
@@ -108,11 +127,34 @@ describe("Settings v2 destinations", () => {
     expect(resolve(path)).toEqual(destination);
   });
 
+  it.each([
+    "memory-files",
+    "memory-dreaming-switch",
+    "memory-quality",
+    "memory-quality-repeat-memory-cooldown",
+    "memory-quality-preference-source-evidence",
+    "memory-quality-task-outcome-evidence",
+    "memory-quality-style-regression-gate",
+    "memory-quality-weighted-lexical-ranking",
+    "memory-quality-unique-project-alias",
+    "memory-quality-budget-fairness",
+    "memory-quality-quality-report",
+  ])("routes the bare #%s anchor to Memory", (anchor) => {
+    expect(resolve(`/settings#${anchor}`)).toEqual({ category: "memory", anchor });
+  });
+
+  it.each(["memory-files-extra", "memory-quality-unknown", "memory-qualityful"])(
+    "leaves the unrelated bare #%s anchor on General",
+    (anchor) => {
+      expect(resolve(`/settings#${anchor}`)).toEqual({ category: "general", anchor });
+    },
+  );
+
   it("opens direction notes in Task Workspace when it owns them", () => {
     const url = new URL("https://example.invalid/settings?tab=persona#direction-notes");
     expect(resolveSettingsV2Route(url)).toEqual({ category: "memory", anchor: "direction-notes" });
     expect(resolveSettingsV2Route(url, { taskWorkspace: true })).toEqual({
-      category: "modules", subpage: "task-workspace", anchor: "direction-notes",
+      category: "integrations", integrationSub: "builtin_module:task-workspace", anchor: "direction-notes",
     });
   });
 
@@ -124,10 +166,15 @@ describe("Settings v2 destinations", () => {
     expect(url.hash).toBe("#import=payload");
   });
 
+  it("leaves the retired Modules tab and bookmarks without a redirect", () => {
+    expect(resolve("/settings?tab=modules")).toEqual({ category: "general" });
+    expect(resolve("/settings/modules")).toEqual({ category: "general" });
+    expect(resolve("/settings/modules/weekly-review")).toEqual({ category: "general" });
+  });
+
   it("uses General for a bare or unknown Settings tab and leaves other routes alone", () => {
     expect(resolve("/settings/")).toEqual({ category: "general" });
     expect(resolve("/settings?tab=constructor")).toEqual({ category: "general" });
-    expect(resolve("/settings?tab=modules&subpage=general")).toEqual({ category: "modules" });
     expect(resolve("/machines#settings-providers")).toBeNull();
   });
 });

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/assistant/reportline"
 	"github.com/nwverse/persona/server/internal/closeout"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -66,7 +67,7 @@ func TestGoldenAgentLanguageModelCalls(t *testing.T) {
 				t.Fatal("owner rules changed")
 			}
 			f.reportLine = "Report ready"
-			if got := s.reportLineFromModel(ctx, "Task 原文", "progress", "Report 原文\n`source-id`"); got != "Report ready" {
+			if got := reportline.Paraphrase(ctx, s.models().PurposeModel(reportline.Purpose), s.hello(ctx).Locale, "Task 原文", "progress", "Report 原文\n`source-id`", s.logf); got != "Report ready" {
 				t.Fatal(got)
 			}
 			if len(f.reportLineAsked) != 1 {
@@ -158,7 +159,7 @@ func TestAgentLanguageJudgeBoundaries(t *testing.T) {
 		sys := prompts.AgentDelegate{Language: lang, Rules: "Source policy 原文"}
 		in := prompts.AgentDelegateInput{Language: "wrong", Reply: "Original reply 原文"}
 		m := &cannedJSON{answer: `{"decision":"answer","answers":{"CI 过了，现在合并 PR 吗？":"合并"},"reason":"passed"}`}
-		res, err := judgeDelegateWith(context.Background(), m, sys, in, mergeQuestion())
+		res, err := judgeDelegateWith(context.Background(), m, sys, in, mergeQuestion(), "；")
 		if err != nil || res.Answer || res.Ask == nil {
 			t.Fatalf("red-line gate bypassed: %+v %v", res, err)
 		}

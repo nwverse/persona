@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-// Settings › Model providers › Add provider starts from the hub's presets (docs/assistant/onboarding.md 4.3 "Three paths" B): the built-in ones listed
+// Settings › Model providers › Add provider starts from the hub's presets (docs/assistant/onboarding.md 4.3 "Three routes" B): the built-in ones listed
 // first, the gateway typed by hand last; a preset takes only the key, tests it by itself with the preset, saves it with
 // assign and says what was assigned and what was kept.
 import { act } from "react";
@@ -12,10 +12,11 @@ vi.hoisted(() => {
 import { t } from "../../i18n";
 import { forgetProviderNames, loadProviderNames } from "../../lib/provider-names";
 import type { ProviderView } from "../../lib/providers";
+import { newForm } from "../../lib/providers";
 import { resetReadiness, type Readiness } from "../../lib/readiness";
 import { getState } from "../../lib/store";
 import { Toasts } from "../../ui/atoms";
-import { ProviderWizard } from "./ProviderWizard";
+import { ProviderWizard, switchProviderKind } from "./ProviderWizard";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -636,7 +637,7 @@ describe("ProviderWizard device scope", () => {
     type(keyInput(), "sk-test-123456");
     await waitAutoTest();
     act(() => button("电脑")!.click());
-    act(() => button("不分发到电脑（仅 hub 使用）")!.click());
+    act(() => button("不分发到电脑（仅 Persona 服务器使用）")!.click());
     await act(async () => button("保存")!.click());
     await flush();
     const post = calls.find((c) => c.method === "POST" && c.path.endsWith("/launchers"));
@@ -953,5 +954,25 @@ describe("ProviderWizard with many models", () => {
     act(() => button("下一步")!.click());
     await flush();
     expect(rows()).toEqual(["m1", "stale-old"]);
+  });
+});
+
+
+describe("switchProviderKind wire-protocol defaults", () => {
+  it("defaults Codex to OpenAI Responses, the protocol the Codex runtime speaks", () => {
+    const next = switchProviderKind(newForm(), "codex");
+    expect(next.agent).toBe("codex");
+    expect(next.api).toBe("responses");
+  });
+
+  it("keeps omp on Anthropic Messages", () => {
+    const next = switchProviderKind(newForm(), "omp");
+    expect(next.agent).toBe("omp");
+    expect(next.api).toBe("messages");
+  });
+
+  it("keeps the Antigravity kind on its agent-driven Gemini protocol", () => {
+    const next = switchProviderKind(newForm(), "agy");
+    expect(next.agent).toBe("agy");
   });
 });

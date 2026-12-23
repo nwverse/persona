@@ -112,6 +112,8 @@ func TestStartDefaultsAliasConflictsAndUnknownFields(t *testing.T) {
 		{"padded aliases still disagree", `{"start_defaults":{"rules":[{"when":{},"then":{"presets":[{"name":" deep "}],"candidates":[{"name":"deep"}]}}]}}`, http.StatusBadRequest},
 		{"both matches null", `{"start_defaults":{"rules":[{"when":null,"applies_when":null,"then":{"effort":"max"}}]}}`, http.StatusOK},
 		{"both lists null", `{"start_defaults":{"rules":[{"when":{},"then":{"presets":null,"candidates":null,"effort":"max"}}]}}`, http.StatusOK},
+		{"directions alias conflict", `{"start_defaults":{"rules":[{"when":{"directions":["d1"]},"applies_when":{"directions":["d2"]},"then":{"effort":"max"}}]}}`, http.StatusBadRequest},
+		{"directions and projects aliases agree", `{"start_defaults":{"rules":[{"when":{"directions":["d1"],"projects":["p1"]},"applies_when":{"directions":["d1"],"projects":["p1"]},"then":{"effort":"max"}}]}}`, http.StatusOK},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			if code, got := putStartDefaults(t, s, roleFull, "", c.body); code != c.code {
@@ -456,42 +458,6 @@ func TestStartDefaultsPreviewValidationLanguageFallbacks(t *testing.T) {
 	want := i18n.T(i18n.Ja, "assistant-start_defaults_preview.field_required", i18n.Args{"field": i18n.Verbatim("task.machine")})
 	if got.Error != want {
 		t.Fatalf("owner-language fallback = %q, want %q", got.Error, want)
-	}
-}
-
-// Tier-resolution errors used by both resolveStart and preview keep their legacy English Error() text and expose the
-// same typed message in every client language.
-func TestTierModelResolutionErrorsLocalized(t *testing.T) {
-	for _, tc := range []struct {
-		name, tier, key, wantEN string
-		args                    i18n.Args
-		setup                   func(*testing.T, *Service)
-	}{
-		{name: "no active profile", tier: "quick", key: "assistant-model_profiles.err_no_active_profile", wantEN: "no model profile is in use: switch to one with model_profile_switch, or leave tier out", setup: func(t *testing.T, s *Service) {
-			if err := s.models().PutSetting(context.Background(), models.ModelProfileStateKey, models.ModelProfileState{}); err != nil {
-				t.Fatal(err)
-			}
-		}},
-		{name: "deleted active profile", tier: "quick", key: "assistant-model_profiles.err_active_profile_missing", wantEN: "the model profile in use (gone) no longer exists: switch to another with model_profile_switch, or leave tier out", args: i18n.Args{"profile": i18n.Verbatim("gone")}, setup: func(t *testing.T, s *Service) {
-			putTierProfiles(t, s, "gone", map[string]models.ModelTier{"quick": {Launcher: "claude"}}, nil)
-		}},
-		{name: "unknown tier", tier: "typo", key: "assistant-model_profiles.err_tier_not_found", wantEN: "the model profile in use (P) has no tier typo; its tiers: deep, plain, quick", args: i18n.Args{"profile": i18n.Verbatim("P"), "tier": i18n.Verbatim("typo"), "tiers": i18n.Verbatim("deep, plain, quick")}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			s, _ := defaultsHub(t)
-			if tc.setup != nil {
-				tc.setup(t, s)
-			}
-			_, err := s.models().PickTierCandidate(context.Background(), tc.tier, models.TierFacts{})
-			if err == nil || err.Error() != tc.wantEN {
-				t.Fatalf("legacy error = %v, want %q", err, tc.wantEN)
-			}
-			for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
-				if got, want := i18n.Localize(err, lang), i18n.T(lang, tc.key, tc.args); got != want {
-					t.Fatalf("%s error = %q, want %q", lang, got, want)
-				}
-			}
-		})
 	}
 }
 
@@ -1254,8 +1220,14 @@ func TestStartDefaultsRoundTripStaysWithinBodyLimit(t *testing.T) {
 			// '<' takes six JSON bytes per rune and, unlike NUL, is valid in PostgreSQL jsonb storage.
 			cands = append(cands, map[string]any{"name": strings.Repeat("<", 64), "priority": startDefaultsMaxPriority, "weight": startDefaultsMaxWeight})
 		}
+		dirs := make([]string, startDefaultsMaxDirections)
+		projs := make([]string, startDefaultsMaxProjects)
+		for j := 0; j < startDefaultsMaxDirections; j++ {
+			dirs[j] = fmt.Sprintf("d%02d-%s", j, strings.Repeat("x", startDefaultsMaxMatcherIDBytes-4))
+			projs[j] = fmt.Sprintf("p%02d-%s", j, strings.Repeat("y", startDefaultsMaxMatcherIDBytes-4))
+		}
 		rules = append(rules, map[string]any{
-			"applies_when": map[string]any{"role": "worker", "supervisor": []string{"main", "leader", "background_supervisor", "scheduled", "other"}},
+			"applies_when": map[string]any{"role": "worker", "supervisor": dispatchClasses, "directions": dirs, "projects": projs},
 			"then":         map[string]any{"candidates": cands, "effort": "max"},
 		})
 	}
@@ -1358,9 +1330,7 @@ func TestStartDefaultsCandidateNameCanonicalizationRoundTrips(t *testing.T) {
 		if err := s.store().PutSetting(ctx, settingsKey, json.RawMessage(raw)); err != nil {
 			t.Fatal(err)
 		}
-		s.prefs.mu.Lock()
-		s.prefs.at = time.Time{}
-		s.prefs.mu.Unlock()
+		s.prefs.profile.Expire()
 		v, ok := s.savedSettings(ctx)
 		if !ok || v.Notes == nil || *v.Notes != "preserve me" || v.StartDefaults == nil {
 			t.Fatalf("legacy settings did not survive: %+v", v)
@@ -1379,19 +1349,7 @@ func TestStartDefaultsCandidateNameCanonicalizationRoundTrips(t *testing.T) {
 // injected source a start would read.
 func TestStartDefaultsPreviewMatchesRealStartSemantics(t *testing.T) {
 	s, _ := defaultsHub(t)
-	post := func(body string) map[string]any {
-		t.Helper()
-		req := httptest.NewRequest(http.MethodPost, "/api/v1/assistant/start-defaults/preview", strings.NewReader(body))
-		req.Header.Set(RoleHeader, roleFull)
-		rec := httptest.NewRecorder()
-		s.ServeHTTP(rec, req)
-		if rec.Code != http.StatusOK {
-			t.Fatalf("preview: %d %s", rec.Code, rec.Body.String())
-		}
-		var out map[string]any
-		_ = json.Unmarshal(rec.Body.Bytes(), &out)
-		return out
-	}
+	post := func(body string) map[string]any { return previewStartDefaults(t, s, body) }
 	// An omitted role is a worker: a worker-scoped rule matches a preview that never names a role.
 	out := post(`{"task":{"machine":"box"},"start_defaults":{"rules":[{"applies_when":{"role":"worker"},"then":{"effort":"max"}}]}}`)
 	if out["matched"] != true || out["effort"] != "max" {
@@ -1447,13 +1405,7 @@ func TestStartDefaultsPreviewLeavesAllSettingsUntouched(t *testing.T) {
 		`{"task":{"machine":"box"}}`,
 		`{"task":{"machine":"box"},"start_defaults":{"rules":[{"applies_when":{},"then":{"candidates":[{"name":"deep"}],"effort":"low","ultracode":true}}]}}`,
 	} {
-		req := httptest.NewRequest(http.MethodPost, "/api/v1/assistant/start-defaults/preview", strings.NewReader(body))
-		req.Header.Set(RoleHeader, roleFull)
-		rec := httptest.NewRecorder()
-		s.ServeHTTP(rec, req)
-		if rec.Code != http.StatusOK {
-			t.Fatalf("preview: %d %s", rec.Code, rec.Body.String())
-		}
+		previewStartDefaults(t, s, body)
 	}
 	after, _ := json.Marshal(s.settings(ctx))
 	if !reflect.DeepEqual(before, after) {
@@ -1484,26 +1436,6 @@ func TestStartDefaultsAliasAgreementKeepsTheMatch(t *testing.T) {
 	}
 }
 
-// The production roll really draws from the trusted entropy source: point it at a failing reader and the roll must
-// surface that failure (the package's panic precedent), never fall back to a predictable value.
-func TestPresetIntNReadsTheTrustedEntropySource(t *testing.T) {
-	oldReader, oldRoll := presetEntropy, presetIntN
-	t.Cleanup(func() { presetEntropy, presetIntN = oldReader, oldRoll })
-	presetIntN = oldRoll // the production implementation, not another test's stub
-	presetEntropy = failingEntropy{}
-	defer func() {
-		if recover() == nil {
-			t.Fatal("a failing entropy source did not fail the roll: the value came from somewhere else")
-		}
-	}()
-	presetIntN(4)
-}
-
-// failingEntropy always fails, to prove the roll reads the entropy source.
-type failingEntropy struct{}
-
-func (failingEntropy) Read([]byte) (int, error) { return 0, errors.New("entropy unavailable") }
-
 // codexDefaultsHub is launcherFitHub plus a Codex launcher cx on box and a codex-tier that runs on it, so a preview
 // and a real start can both be driven onto Codex rather than an assumed agent.
 func codexDefaultsHub(t *testing.T) (*Service, *fakeHub) {
@@ -1523,19 +1455,7 @@ func codexDefaultsHub(t *testing.T) (*Service, *fakeHub) {
 // and ultracode; a Codex goal off suppresses even the default. Claude Code takes no default goal.
 func TestStartDefaultsPreviewCodexAgent(t *testing.T) {
 	s, _ := codexDefaultsHub(t)
-	post := func(body string) map[string]any {
-		t.Helper()
-		req := httptest.NewRequest(http.MethodPost, "/api/v1/assistant/start-defaults/preview", strings.NewReader(body))
-		req.Header.Set(RoleHeader, roleFull)
-		rec := httptest.NewRecorder()
-		s.ServeHTTP(rec, req)
-		if rec.Code != http.StatusOK {
-			t.Fatalf("preview: %d %s", rec.Code, rec.Body.String())
-		}
-		var out map[string]any
-		_ = json.Unmarshal(rec.Body.Bytes(), &out)
-		return out
-	}
+	post := func(body string) map[string]any { return previewStartDefaults(t, s, body) }
 	// An explicit Codex launcher with no fitting rule: the Codex default goal applies; Claude Code takes none.
 	out := post(`{"task":{"machine":"box","done_when":2},"caller":{"launcher":"cx"}}`)
 	if out["goal_by_default"] != true {
@@ -1595,16 +1515,7 @@ func TestStartDefaultsPreviewAgentFromSelectedCandidate(t *testing.T) {
 		}}
 	})
 	// Preview: no explicit launcher/model/tier, two criteria.
-	req := httptest.NewRequest(http.MethodPost, "/api/v1/assistant/start-defaults/preview",
-		strings.NewReader(`{"task":{"machine":"box","done_when":2}}`))
-	req.Header.Set(RoleHeader, roleFull)
-	rec := httptest.NewRecorder()
-	s.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK {
-		t.Fatalf("preview: %d %s", rec.Code, rec.Body.String())
-	}
-	var out map[string]any
-	_ = json.Unmarshal(rec.Body.Bytes(), &out)
+	out := previewStartDefaults(t, s, `{"task":{"machine":"box","done_when":2}}`)
 	if out["sample"] != "codex-tier" || out["sample_agent"] != "codex" || out["goal_by_default"] != true {
 		t.Fatalf("preview did not resolve the Codex candidate: %v", out)
 	}
@@ -1651,6 +1562,16 @@ func assertStartDefaultsPreviewNoSideEffects(t *testing.T, s *Service, f *fakeHu
 	}
 }
 
+// previewStartDefaults posts a start-defaults preview that must succeed and returns its answer.
+func previewStartDefaults(t *testing.T, s *Service, body string) map[string]any {
+	t.Helper()
+	code, out := postStartDefaultsPreview(t, s, body)
+	if code != http.StatusOK {
+		t.Fatalf("preview: %d %v", code, out)
+	}
+	return out
+}
+
 func postStartDefaultsPreview(t *testing.T, s *Service, body string) (int, map[string]any) {
 	t.Helper()
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/assistant/start-defaults/preview", strings.NewReader(body))
@@ -1662,36 +1583,6 @@ func postStartDefaultsPreview(t *testing.T, s *Service, body string) (int, map[s
 		t.Fatalf("preview response: %v; body %.200s", err, rec.Body.String())
 	}
 	return rec.Code, out
-}
-
-// Candidate agent metadata follows real configured, last-seen and managed-launcher sources. A wrapper absent from all
-// readable metadata stays unknown rather than being guessed as Claude.
-func TestStartDefaultsCandidateAgentMetadataDoesNotGuessUnknownWrappers(t *testing.T) {
-	s, _ := defaultsHub(t)
-	ctx := context.Background()
-	if err := s.models().PutSetting(ctx, models.LaunchersZshrcKey, map[string][]proto.Launcher{
-		"box": {{Name: "seen", Source: "zshrc", Agent: "codex"}},
-	}); err != nil {
-		t.Fatal(err)
-	}
-	if err := s.models().PutSetting(ctx, models.LaunchersManagedKey, []models.StoredLauncher{{
-		ManagedLauncher: proto.ManagedLauncher{Name: "direct", Kind: "api", Agent: "codex", BaseURL: "http://example.test"},
-	}}); err != nil {
-		t.Fatal(err)
-	}
-	lastSeen := s.models().CandidateAgentLookup(ctx, "box", nil, false)
-	for name, want := range map[string]string{"claude": "claude", "seen": "codex", "direct": "codex", "absent": ""} {
-		if got := lastSeen(name); got != want {
-			t.Fatalf("last-seen metadata for %q = %q, want %q", name, got, want)
-		}
-	}
-	known := s.models().CandidateAgentLookup(ctx, "box", []proto.Launcher{{Name: "gateway", Source: "zshrc"}}, true)
-	if got := known("gateway"); got != "claude" {
-		t.Fatalf("ordinary gateway agent = %q, want claude", got)
-	}
-	if got := known("absent"); got != "" {
-		t.Fatalf("a known inventory's absent wrapper was guessed as %q", got)
-	}
 }
 
 // An explicitly selected hidden launcher carries its real metadata through candidate evaluation and the illustrative
@@ -1839,19 +1730,7 @@ func TestStartDefaultsPreviewEmptyDraft(t *testing.T) {
 // ultracode win, and a candidates-only rule with a caller effort reports no effort win.
 func TestStartDefaultsPreviewCallerMarkersOnlyWhenReal(t *testing.T) {
 	s, _ := defaultsHub(t)
-	post := func(body string) map[string]any {
-		t.Helper()
-		req := httptest.NewRequest(http.MethodPost, "/api/v1/assistant/start-defaults/preview", strings.NewReader(body))
-		req.Header.Set(RoleHeader, roleFull)
-		rec := httptest.NewRecorder()
-		s.ServeHTTP(rec, req)
-		if rec.Code != http.StatusOK {
-			t.Fatalf("preview: %d %s", rec.Code, rec.Body.String())
-		}
-		var out map[string]any
-		_ = json.Unmarshal(rec.Body.Bytes(), &out)
-		return out
-	}
+	post := func(body string) map[string]any { return previewStartDefaults(t, s, body) }
 	// An effort-only rule: the caller's launcher and ultracode off block nothing, because the rule names no candidates
 	// and no ultracode.
 	out := post(`{"task":{"machine":"box"},"caller":{"launcher":"claude","ultracode":false},"start_defaults":{"rules":[{"applies_when":{},"then":{"effort":"max"}}]}}`)

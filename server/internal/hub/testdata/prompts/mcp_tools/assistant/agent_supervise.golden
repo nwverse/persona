@@ -10,15 +10,15 @@
     "properties": {
       "machine": {
         "type": "string",
-        "description": "agents_list machine id or name"
+        "description": "ID/name"
       },
       "session_id": {
         "type": "string",
-        "description": "Agent session id or first 8 characters"
+        "description": "ID/first 8 chars"
       },
       "title": {
         "type": "string",
-        "description": "Chinese title under 20 chars. Defaults to Agent title."
+        "description": "Chinese ≤19 chars; default Agent title"
       },
       "role": {
         "type": "string",
@@ -33,7 +33,7 @@
           "research",
           "coordinate"
         ],
-        "description": "Default execute."
+        "description": "Default execute; research to review/test another PR"
       },
       "completion_mode": {
         "type": "string",
@@ -43,7 +43,8 @@
           "ready",
           "landed",
           "verified"
-        ]
+        ],
+        "description": "Omit unless stricter"
       },
       "done_when": {
         "type": "array",
@@ -51,11 +52,11 @@
         "items": {
           "type": "string"
         },
-        "description": "checkable completion criteria"
+        "description": "Checkable criteria"
       },
       "expect_minutes": {
         "type": "integer",
-        "description": "estimated minutes from now"
+        "description": "Minutes from now"
       }
     }
   }

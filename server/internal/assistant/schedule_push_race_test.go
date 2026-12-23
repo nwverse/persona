@@ -5,6 +5,9 @@ package assistant
 import (
 	"context"
 	"encoding/json"
+	"reflect"
+	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -75,10 +78,21 @@ func (e *patrolEnv) done(items []proto.Item, lastText string) {
 	e.ft.sessions("mac", e.sess)
 }
 
-// pushes waits out the finished push's delay and counts the completion notifications so far.
+// pushes counts the completion notifications once the finished push is decided and on the hub: the delayed decision
+// (notifyFinishedNow) has settled the turn done ended, which is then no longer followed, and returned, and a push it
+// decided has left the goroutine deliverCardThen started for it.
 func (e *patrolEnv) pushes(want int) int {
-	return len(e.ft.pushesOf(assistantwire.NotifyDone, want, 600*time.Millisecond))
+	deciding, delivering := funcName((*Service).notifyFinishedNow)+"(", "\ncreated by "+funcName((*Service).deliverCardThen)+" in goroutine "
+	waitFor(e.t, "the finished push's decision and delivery", func() bool {
+		return e.ft.s.turnsBook().StartOf("mac/"+e.sess.SessionID).IsZero() && !slices.ContainsFunc(goroutineStacks(), func(stack string) bool {
+			return strings.Contains(stack, deciding) || strings.Contains(stack, delivering)
+		})
+	})
+	return len(e.ft.pushesOf(assistantwire.NotifyDone, want, 0))
 }
+
+// funcName is fn's name as goroutine stacks show it.
+func funcName(fn any) string { return runtime.FuncForPC(reflect.ValueOf(fn).Pointer()).Name() }
 
 func (e *patrolEnv) mirrored() bool {
 	return !e.ft.s.quietTaskTurn(context.Background(), "mac", "lead1")
@@ -229,12 +243,6 @@ func TestQuietPatrolInputWrittenAfterUsersTurn(t *testing.T) {
 	if !e.mirrored() {
 		t.Error("the user's answer with a patrol input written after it would be hidden from channels")
 	}
-}
-
-// turnDurationItem is the item the transcript reader makes of Claude Code's system/turn_duration line: the turn it closes ended.
-func turnDurationItem() proto.Item {
-	return proto.Item{Role: "system", Kind: "turn_duration",
-		TurnDuration: &proto.TurnDuration{DurationMS: 4100, Source: "claude_turn_duration", ParentUUID: "p1"}}
 }
 
 // End to end: a patrol that checks with a tool and ends without text gets no completion push and is not mirrored;

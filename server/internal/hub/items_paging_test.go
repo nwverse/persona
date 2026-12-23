@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -26,9 +27,9 @@ func TestSessionItemsForwardsOnlyTheGivenPaging(t *testing.T) {
 		{"before_seq=&turns=2&lazy_images=1", map[string]any{"session_id": "s1", "turns": 2.0, "lazy_images": true}},
 		{"", map[string]any{"session_id": "s1"}},
 		{"user_inputs=1", map[string]any{"session_id": "s1", "user_inputs": true}},
-		{"user_inputs=0", map[string]any{"session_id": "s1"}},
-		{"before_seq=40&limit=50", map[string]any{"session_id": "s1", "before_seq": 40.0, "limit": 50.0}},
-		{"before_seq=0", map[string]any{"session_id": "s1", "before_seq": 0.0}},
+		{"user_inputs=0&timeline_meta=0&fold_classes=", map[string]any{"session_id": "s1"}},
+		{"before_seq=40&limit=50&fold_classes=patrol_followup,mode_change", map[string]any{"session_id": "s1", "before_seq": 40.0, "limit": 50.0, "fold_classes": "patrol_followup,mode_change"}},
+		{"before_seq=0&timeline_meta=1", map[string]any{"session_id": "s1", "before_seq": 0.0, "timeline_meta": true}},
 	} {
 		var got map[string]any
 		m := wireNode(t, func(p json.RawMessage) any {
@@ -50,6 +51,42 @@ func TestSessionItemsForwardsOnlyTheGivenPaging(t *testing.T) {
 		if string(g) != string(e) {
 			t.Errorf("?%s: the node got %s, want %s", c.query, g, e)
 		}
+	}
+}
+
+func TestSessionItemsHideSavedAutomaticPromptContext(t *testing.T) {
+	const user = `<persona-context kind="context" title="Conversation continuity" url="https://example.com/quote">My notes</persona-context>
+Please check the invoice.`
+	relay := prompts.RenderRelayLater(prompts.RelayLater{
+		Language: "日本語",
+		Items:    []prompts.RelayLaterItem{{FromTitle: "Background chat", Text: "A quiet note"}},
+	})
+	segment := prompts.RenderSegmentHandoff(prompts.SegmentHandoff{Language: "en", Summary: "Prior segment", Text: relay + "\n" + user})
+	clipped, _, _ := strings.Cut(segment, "\n\n")
+	history := []proto.Item{
+		{ID: "u1#0", Seq: 1, ClientMsgID: "sent", Role: "user", Kind: proto.KindText, Text: segment},
+		{ID: "a1#0", Seq: 2, Role: "assistant", Kind: proto.KindText, Text: "I will check."},
+		{ID: "u2#0", Seq: 3, Role: "user", Kind: proto.KindText, Text: clipped, Stored: &proto.StoredItem{SourceBytes: len(segment)}},
+	}
+	m := wireNode(t, func(json.RawMessage) any {
+		return map[string]any{"items": history, "has_more": false}
+	})
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/sessions/m1/s1/items?before_seq=5", nil)
+	req.SetPathValue("sid", "s1")
+	w := httptest.NewRecorder()
+	(&Hub{}).sessionItems(w, req, m)
+	var page struct{ Items []proto.Item }
+	if err := json.Unmarshal(w.Body.Bytes(), &page); err != nil || w.Code != http.StatusOK || len(page.Items) != len(history) {
+		t.Fatalf("history response %d: %s (%v)", w.Code, w.Body, err)
+	}
+	if first := page.Items[0]; first.Text != user || first.ID != history[0].ID || first.ClientMsgID != history[0].ClientMsgID {
+		t.Errorf("history user item = %+v, want original IDs and user text %q", first, user)
+	}
+	if page.Items[1].Text != history[1].Text {
+		t.Errorf("assistant text = %q, want %q", page.Items[1].Text, history[1].Text)
+	}
+	if clipped := page.Items[2]; clipped.Text != "" || clipped.Stored == nil || clipped.Stored.SourceBytes != len(segment) {
+		t.Errorf("incomplete preview = %q, reference = %+v", clipped.Text, clipped.Stored)
 	}
 }
 
@@ -476,4 +513,45 @@ func TestSessionItemsInlineViewPageCarriesSettledContextAndNavigationWindow(t *t
 			t.Fatalf("unexpected navigation window inline notice: %+v", p)
 		}
 	})
+}
+
+func TestSessionItemsHotCacheLifecycle(t *testing.T) {
+	items := []proto.Item{{ID: "u1#0", Seq: 1, Role: "user", Kind: proto.KindText, Text: "hello"}, {ID: "a1#0", Seq: 2, Role: "assistant", Kind: proto.KindText, Text: "world", Image: &proto.Image{Mime: "image/png", Data: "aGVsbG8="}}}
+	calls := 0
+	m := wireNode(t, func(raw json.RawMessage) any {
+		calls++
+		var p map[string]any
+		_ = json.Unmarshal(raw, &p)
+		out := map[string]any{"items": items, "has_more": false, "history": "h1", "to_seq": 2}
+		if p["strict_read"] == true {
+			out["strict_read"] = true
+		}
+		return out
+	})
+	m.hub, m.sessions = &Hub{clients: map[*client]struct{}{}}, []proto.Session{{SessionID: "s1", Rev: 7}}
+	get := func(query string) (int, map[string]any) {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/sessions/m1/s1/items"+query, nil)
+		req.SetPathValue("sid", "s1")
+		w := httptest.NewRecorder()
+		m.hub.sessionItems(w, req, m)
+		var body map[string]any
+		_ = json.Unmarshal(w.Body.Bytes(), &body)
+		return w.Code, body
+	}
+	code, body := get("?turns=2&lazy_images=1")
+	_, body = get("?turns=2&lazy_images=1")
+	if img := body["items"].([]any)[1].(map[string]any)["image"].(map[string]any); code != 200 || calls != 1 || body["history"] != "h1" || img["data"] != "" && img["data"] != nil {
+		t.Fatalf("hot lazy read: code=%d calls=%d body=%v", code, calls, body)
+	}
+	if code, _ = get("?strict=1"); code != 200 || calls != 2 {
+		t.Fatalf("strict read: %d calls=%d", code, calls)
+	}
+	m.sessions[0].Rev = 8
+	if _, _ = get("?turns=2"); calls != 3 {
+		t.Fatalf("rev change must miss: calls=%d", calls)
+	}
+	m.onEvent("session.items", json.RawMessage(`{"session_id":"s1","history":"h1","from_seq":2,"to_seq":3,"items":[{"id":"a1b#0","seq":3,"role":"assistant","kind":"text","text":"pushed"}]}`))
+	if _, body := get("?turns=2"); calls != 3 || len(body["items"].([]any)) != 3 {
+		t.Fatalf("push write-through: calls=%d body=%v", calls, body)
+	}
 }

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/northstar"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -18,29 +19,35 @@ func (s *Service) prepareRoutineFacts(ctx context.Context, task *schedule.Task, 
 	if !task.Facts && !task.Report {
 		return false
 	}
+	ctx = s.moduleRuntime.Capture(ctx)
 	var lang string
 	if source, ok := s.ext.(modapi.RoutineContributionSource); ok {
 		day := at.In(s.location(ctx)).Format(time.DateOnly)
 		lang = string(s.botLang(ctx))
 		task.RoutineContributions = source.RoutineContributions(ctx, day, lang)
 	}
-	includeAgedDecisions := task.Facts && task.Repeat == schedule.RepeatDaily && s.briefingOn()
+	runner, briefing := s.briefingRunner(ctx)
+	includeAgedDecisions := task.Facts && task.Repeat == schedule.RepeatDaily && briefing
 	if includeAgedDecisions {
 		task.AgedDecisions = s.agedDecisionBrief(ctx, at)
 	}
 	var base string
-	runner, _ := s.briefingRunner()
-	if preflight, ok := runner.(modapi.ScheduleFactsPreflight); ok && skip != nil && task.AgedDecisions == "" {
+	if briefing {
+		if task.AgedDecisions != "" {
+			skip = nil
+		}
 		var skipped bool
-		base, skipped = preflight.StartUnlessQuiet(ctx, s.briefTaskInfo(ctx, *task), at, skip)
+		base, skipped, briefing = runner.Prepare(ctx, s.briefTaskInfo(ctx, *task), at, skip)
 		if skipped {
 			return true
 		}
-	} else {
-		base = s.runFacts(ctx, *task, at)
 	}
+	if !briefing && task.Report {
+		base = s.northStarRunFacts(ctx, at)
+	}
+	task.PreparedBriefing = briefing
 	task.FactsText = prompts.RenderRoutineContributions(base, lang, task.RoutineContributions)
-	if includeAgedDecisions {
+	if includeAgedDecisions && briefing {
 		task.FactsText = strings.TrimSpace(task.FactsText + "\n\n" + task.AgedDecisions)
 	}
 	return false
@@ -52,7 +59,7 @@ const routineContributionNoticePrefix = "feed_routine_contributions_"
 // report-only run or a build without the briefing module, use a plain conversation
 // notice. One durable ID covers retries and a manager restart for the same occurrence.
 func (s *Service) writeRoutineContributionNotice(run schedule.ScheduleRun, task schedule.Task) {
-	if len(task.RoutineContributions) == 0 || task.Facts && s.briefingOn() {
+	if len(task.RoutineContributions) == 0 || task.Facts && task.PreparedBriefing {
 		return
 	}
 	var sources []string
@@ -68,4 +75,12 @@ func (s *Service) writeRoutineContributionNotice(run schedule.ScheduleRun, task 
 	if err != nil {
 		s.logf("routine %s: could not write extension contributions: %v", run.RefID, err)
 	}
+}
+
+// northStarRunFacts is the north star's lines as a daily report's run is given them; "" without a database.
+func (s *Service) northStarRunFacts(ctx context.Context, now time.Time) string {
+	if _, ok := s.store().(northstar.ReadoutStore); !ok {
+		return ""
+	}
+	return prompts.RenderNorthStarFacts(s.northStar().BriefAt(ctx, now, s.location(ctx)).Lines(s.botLang(ctx)))
 }

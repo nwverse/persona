@@ -197,6 +197,46 @@ func TestClaudeTurnSucceededEvidence(t *testing.T) {
 	}
 }
 
+func TestClaudeTurnHasProgress(t *testing.T) {
+	thought := strings.Replace(replyLine, `"done"`, `"\u001b[2;3m💭 Thinking\u001b[0m\nreading\n\u001b[2;3m💭 Thought for 1s\u001b[0m"`, 1)
+	stop, skill := prompt("i", "[Request interrupted by user]"), prompt("s", "<command-name>/review</command-name>")
+	image := `{"type":"user","uuid":"p","message":{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AA=="}}]}}`
+	oldBranch := &tline{}
+	oldBranch.user("first", "parent", "first question", 1)
+	oldBranch.reply("answered", "first", "answer", 2)
+	oldBranch.user("second", "parent", "second question", 3)
+	oldBranch.thinking("thought", "second", 4)
+	oldBranch.reply("late", "answered", "old answer", 5)
+	for _, tc := range []struct {
+		name  string
+		lines []string
+		tail  string
+		want  bool
+	}{
+		{"thinking only", []string{thinkingLine}, "", false},
+		{"thinking rendered as text", []string{thought}, "", false},
+		{"interrupted then skill", []string{replyLine, stop, skill}, "", false},
+		{"interrupted then skill thinking", []string{replyLine, stop, skill, thinkingLine}, "", false},
+		{"new image", []string{replyLine, image}, "", false},
+		{"late reply on abandoned branch", []string{oldBranch.b.String()}, "", false},
+		{"thinking then text", []string{thinkingLine, replyLine}, "", true},
+		{"closed", []string{replyLine, turnEndLine}, "", false},
+		{"new prompt", []string{replyLine, prompt("u2", "go")}, "", false},
+		{"incomplete record", []string{replyLine}, `{"type":"user"`, false},
+		{"error after text", []string{replyLine, apiErrorLine(t, "e", "API Error: 529 Overloaded", nil)}, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := NewFile(writeFile(t, t.TempDir(), append([]string{prompt("u", "start")}, tc.lines...), tc.tail))
+			if _, err := f.Refresh(); err != nil {
+				t.Fatal(err)
+			}
+			if got := f.ClaudeTurnHasProgress(); got != tc.want {
+				t.Fatalf("ClaudeTurnHasProgress = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestTailSettleReplaysVisibleTurnOutcome(t *testing.T) {
 	const failure = "API Error: 529 Overloaded"
 	bEnd := strings.Replace(strings.Replace(turnEndLine, `"uuid":"d"`, `"uuid":"db"`, 1), `"parentUuid":"x"`, `"parentUuid":"b"`, 1)
@@ -467,7 +507,8 @@ func TestClaudeLimitResumes(t *testing.T) {
 }
 
 // AfterWork: the failed turn did something before the error (a continuation the limit refused again did not); a turn
-// that ended between does not lend its work to Claude Code's own continuation.
+// that ended between does not lend its work to Claude Code's own continuation. Upstream stream failures additionally
+// treat thinking-only output as no progress.
 func TestClaudeTurnErrorAfterWork(t *testing.T) {
 	limit := apiErrorLine(t, "e", fixtureLimit, map[string]any{"error": "rate_limit", "quotaLimits": map[string]any{"status": "rejected", "resetsAt": 1767284400}})
 	autoPrompt := `{"type":"user","uuid":"c","timestamp":"2026-01-01T12:00:00Z","isMeta":true,"origin":{"kind":"auto-continuation"},"message":{"role":"user","content":"Continue."}}`
@@ -636,8 +677,8 @@ func TestUpstreamErrorStreakAndCode(t *testing.T) {
 		t.Fatalf("after recovery + single 503: streak=%d code=%q, want 1 / empty", m.UpstreamErrorStreak, m.TurnErrorCode)
 	}
 
-	// 4. A turn that did work before failing resets the streak instead of triggering >= 2.
-	for i, l := range []string{prompt("u5", "work"), thinkingLine, fail503("e5"), turnEndLine} {
+	// 4. A turn with a visible reply or tool call before failing resets the streak instead of triggering >= 2.
+	for i, l := range []string{prompt("u5", "work"), replyLine, fail503("e5"), turnEndLine} {
 		ParseLine(30+i, []byte(l), &m)
 	}
 	if m.UpstreamErrorStreak != 0 || m.TurnErrorCode != "" || !m.TurnErrorAfterWork {
@@ -696,5 +737,24 @@ func TestUpstreamErrorStreakAndCode(t *testing.T) {
 	ParseLine(6, []byte(cxOK), &cx)
 	if cx.UpstreamErrorStreak != 0 || cx.TurnErrorCode != "" {
 		t.Fatalf("codex recovery: streak=%d code=%q", cx.UpstreamErrorStreak, cx.TurnErrorCode)
+	}
+}
+
+func TestClaudeProgressRequiresUnchangedTranscript(t *testing.T) {
+	path := writeFile(t, t.TempDir(), []string{prompt("u", "start"), replyLine}, "")
+	f := NewFile(path)
+	if _, err := f.Refresh(); err != nil || !f.ClaudeTurnHasProgress() {
+		t.Fatalf("expected text progress: %v", err)
+	}
+	replacement := prompt("u2", "new prompt")
+	if err := os.WriteFile(path, []byte(prompt("u", "start")+"\n"+replacement+strings.Repeat(" ", len(replyLine)-len(replacement))+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	at := time.Unix(100, 0)
+	if err := os.Chtimes(path, at, at); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Refresh(); err != nil || f.ClaudeTurnHasProgress() {
+		t.Fatalf("stale progress after same-size rewrite: %v", err)
 	}
 }

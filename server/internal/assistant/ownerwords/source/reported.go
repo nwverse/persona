@@ -30,6 +30,8 @@ func ReportedLine(l assistantwire.OwnerLine) (source, why string, skip bool) {
 			return ownerSourceSystem, "Persona or the runtime wrote it (" + string(m) + ")", false
 		case assistantwire.OwnerLineMarkBot:
 			return ownerSourceAgent, "a bot host's trigger or bot message", false
+		case assistantwire.OwnerLineMarkProgram:
+			return ownerSourceAgent, "a program ran Claude Code's command line with it (claude -p)", false
 		}
 		if !m.Known() {
 			return ownerSourceUnverified, "a mark this build does not know (" + string(m) + ")", false
@@ -53,6 +55,9 @@ func ReportedLine(l assistantwire.OwnerLine) (source, why string, skip bool) {
 
 // OwnerTyped is owner_typed, the source the queue keeps of a reported line.
 const OwnerTyped = ownerSourceTyped
+
+// Unverified is unverified: a line whose sender could not be looked for.
+const Unverified = ownerSourceUnverified
 
 func hasMark(l assistantwire.OwnerLine, m assistantwire.OwnerLineMark) bool {
 	for _, x := range l.Marks {

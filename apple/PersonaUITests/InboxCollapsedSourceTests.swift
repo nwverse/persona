@@ -56,7 +56,8 @@ final class InboxCollapsedSourceTests: XCTestCase {
         openDetail(Self.chatItem)
         let toggle = element("inbox.detail.source")
         requireHittable(toggle, "View original on the collapsed chat")
-        assertLabel("看原文", on: toggle, "the collapsed chat source toggle")
+        assertLabel("原文", on: toggle, "the collapsed chat source toggle")
+        assertValue("已折叠", on: toggle, "the collapsed chat source toggle")
         XCTAssertFalse(app.textFields["lark.box"].exists,
                        "the chat was built before View original:\n\(app.debugDescription)")
 
@@ -66,37 +67,33 @@ final class InboxCollapsedSourceTests: XCTestCase {
         toggle.tap()
         XCTAssertTrue(app.textFields["lark.box"].waitForExistence(timeout: 15),
                       "View original did not build the chat:\n\(app.debugDescription)")
-        assertLabel("收起", on: toggle, "the expanded chat source toggle")
+        assertLabel("原文", on: toggle, "the expanded chat source toggle")
+        assertValue("已展开", on: toggle, "the expanded chat source toggle")
         XCTAssertGreaterThan(try waitForReports(after: baseline, fetch: chatReadReports).count, baseline,
                              "View original did not report the \(Self.chatFeed) chat as read")
 
         toggle.tap()
         XCTAssertTrue(app.textFields["lark.box"].waitForNonExistence(timeout: 5), "Collapse left the chat on the page")
-        assertLabel("看原文", on: toggle, "the collapsed chat source toggle again")
+        assertLabel("原文", on: toggle, "the collapsed chat source toggle again")
+        assertValue("已折叠", on: toggle, "the collapsed chat source toggle again")
     }
 
-    @MainActor func testMailIsBuiltOnlyAfterViewOriginal() throws {
+    @MainActor func testMailOpensInlineWithoutAutoMarkingSeenAndMarksOnTap() throws {
         try requireDefaultMailFixture()
         try resetFixture(Self.mailItem)
         let baseline = try mailSeenReports().count
         openDetail(Self.mailItem)
-        let toggle = element("inbox.detail.source")
-        requireHittable(toggle, "View original on the collapsed mail")
-        assertLabel("看原文", on: toggle, "the collapsed mail source toggle")
-        XCTAssertFalse(mailBodyElement().exists, "the mail reader was built before View original:\n\(app.debugDescription)")
+        XCTAssertTrue(mailBodyElement().waitForExistence(timeout: 15),
+                      "opening the mail detail did not load the mail reader inline:\n\(app.debugDescription)")
 
         sleep(2)
-        XCTAssertEqual(try mailSeenReports().count, baseline, "opening the mail detail reported it seen before View original")
+        XCTAssertEqual(try mailSeenReports().count, baseline, "opening the mail detail silently reported it seen")
 
-        toggle.tap()
-        XCTAssertTrue(mailBodyElement().waitForExistence(timeout: 15),
-                      "View original did not build the mail reader:\n\(app.debugDescription)")
+        let markRead = element("mail.markRead")
+        requireHittable(markRead, "explicit Mark as Read control on unread mail")
+        markRead.tap()
         XCTAssertGreaterThan(try waitForReports(after: baseline, fetch: mailSeenReports).count, baseline,
-                             "View original did not report mail UID \(Self.mailUID) as seen")
-        assertLabel("收起", on: toggle, "the expanded mail source toggle")
-
-        toggle.tap()
-        XCTAssertTrue(mailBodyElement().waitForNonExistence(timeout: 5), "Collapse left the mail reader on the page")
+                             "explicit Mark as Read did not report mail UID \(Self.mailUID) as seen")
     }
 
     /// Collapsed, the page is still the chat's page: it names the chat in its bar, as the chat itself did before it was
@@ -134,7 +131,8 @@ final class InboxCollapsedSourceTests: XCTestCase {
         nextRow.tapCenter()
         let next = element("inbox.detail.source")
         requireHittable(next, "\(Self.otherTitle)'s source toggle")
-        assertLabel("看原文", on: next, "the next item's source toggle")
+        assertLabel("原文", on: next, "the next item's source toggle")
+        assertValue("已折叠", on: next, "the next item's source toggle")
         XCTAssertFalse(app.textFields["lark.box"].exists, "the previous chat stayed open on the next item")
         // The detail's own bar names the item open: the list it came from is behind the page, not beside it.
         XCTAssertTrue(app.navigationBars[Self.otherTitle].firstMatch.waitForExistence(timeout: 10),
@@ -145,7 +143,8 @@ final class InboxCollapsedSourceTests: XCTestCase {
         XCTAssertTrue(app.textFields["lark.box"].waitForExistence(timeout: 15), "View original did not build the next chat")
         next.tap()
         XCTAssertTrue(app.textFields["lark.box"].waitForNonExistence(timeout: 5), "Collapse left the next chat on the page")
-        assertLabel("看原文", on: next, "the next item's source toggle after Collapse")
+        assertLabel("原文", on: next, "the next item's source toggle after Collapse")
+        assertValue("已折叠", on: next, "the next item's source toggle after Collapse")
     }
 
     // MARK: - Driving the app
@@ -304,6 +303,14 @@ final class InboxCollapsedSourceTests: XCTestCase {
         let expectation = XCTNSPredicateExpectation(predicate: predicate, object: element)
         let met = XCTWaiter().wait(for: [expectation], timeout: timeout) == .completed
         XCTAssertTrue(met, "\(what) is not on screen:\n\(app.debugDescription)")
+    }
+
+    /// The fold says Original either way (3.10.1, #23900); whether it is open is its value.
+    @MainActor private func assertValue(_ value: String, on element: XCUIElement, _ what: String,
+                                        timeout: TimeInterval = 5) {
+        let expectation = XCTNSPredicateExpectation(predicate: NSPredicate(format: "value == %@", value), object: element)
+        XCTAssertEqual(XCTWaiter().wait(for: [expectation], timeout: timeout), .completed,
+                       "\(what) is not \(value): \(String(describing: element.value))")
     }
 
     @MainActor private func assertLabel(_ label: String, on element: XCUIElement, _ what: String,

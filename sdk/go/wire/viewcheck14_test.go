@@ -451,3 +451,162 @@ func TestHasV14FeaturesNestedHolders(t *testing.T) {
 		})
 	}
 }
+
+func TestV14ExprFmtSinglePassNoRescanOrAmplification(t *testing.T) {
+	model := map[string]any{
+		"note":  "see {1}",
+		"other": "secret",
+	}
+	tests := []struct {
+		name string
+		expr string
+		want string
+	}{
+		{
+			name: "literal placeholder in substituted value",
+			expr: `{"$expr":["fmt","{0}: {1}",["get","note"],["get","other"]]}`,
+			want: "see {1}: secret",
+		},
+		{
+			name: "swapped placeholders",
+			expr: `{"$expr":["fmt","{0} {1}","{1}","{0}"]}`,
+			want: "{1} {0}",
+		},
+		{
+			name: "chained placeholders do not amplify exponentially",
+			expr: `{"$expr":["fmt","{0}{0}{0}{0}","{1}{1}{1}{1}","{2}{2}{2}{2}","{3}{3}{3}{3}","{4}{4}{4}{4}","0123456789"]}`,
+			want: strings.Repeat("{1}", 16),
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := EvalExpr(json.RawMessage(tc.expr), model)
+			if err != nil {
+				t.Fatalf("EvalExpr failed: %v", err)
+			}
+			if got != tc.want {
+				t.Fatalf("got %q (len=%d), want %q (len=%d)", got, len(fmt.Sprint(got)), tc.want, len(tc.want))
+			}
+		})
+	}
+}
+
+func TestV14ExprStringOutputBoundsAndPercentOverflow(t *testing.T) {
+	t.Run("nested_fmt_amplification_rejected", func(t *testing.T) {
+		// Depth 5, 11 AST nodes, valid schema: 10^5 * 10 = 1 MB without an output cap.
+		expr := `{"$expr":["fmt","{0}{0}{0}{0}{0}{0}{0}{0}{0}{0}",` +
+			`["fmt","{0}{0}{0}{0}{0}{0}{0}{0}{0}{0}",` +
+			`["fmt","{0}{0}{0}{0}{0}{0}{0}{0}{0}{0}",` +
+			`["fmt","{0}{0}{0}{0}{0}{0}{0}{0}{0}{0}",` +
+			`["fmt","{0}{0}{0}{0}{0}{0}{0}{0}{0}{0}","0123456789"]]]]]}`
+		if err := CheckExprNode(json.RawMessage(expr)); err != nil {
+			t.Fatalf("test setup: expression must be schema-valid: %v", err)
+		}
+		got, err := EvalExpr(json.RawMessage(expr), nil)
+		if err == nil {
+			t.Fatalf("expected nested fmt exceeding %d bytes to fail, got len=%d", DataModelBytesMost, len(fmt.Sprint(got)))
+		}
+	})
+
+	t.Run("unbounded_concat_rejected", func(t *testing.T) {
+		chunk := strings.Repeat("a", DataModelStringMost)
+		model := map[string]any{"s": chunk}
+		// Two nested concats yielding 20 * 2000 = 40,000 bytes (> DataModelBytesMost = 32,768).
+		ten := `["concat",["get","s"],["get","s"],["get","s"],["get","s"],["get","s"],["get","s"],["get","s"],["get","s"],["get","s"],["get","s"]]`
+		expr := `{"$expr":["concat",` + ten + `,` + ten + `]}`
+		if err := CheckExprNode(json.RawMessage(expr)); err != nil {
+			t.Fatalf("test setup: expression must be schema-valid: %v", err)
+		}
+		got, err := EvalExpr(json.RawMessage(expr), model)
+		if err == nil {
+			t.Fatalf("expected concat exceeding %d bytes to fail, got len=%d", DataModelBytesMost, len(fmt.Sprint(got)))
+		}
+	})
+
+	t.Run("fmt_placeholder_edge_cases", func(t *testing.T) {
+		// Verify exact single-pass placeholder matching: double-digit index, leading-zero literal, unclosed brace, unknown index.
+		expr := `{"$expr":["fmt","{0} {00} {10} {15} {x} { {0","a0","a1","a2","a3","a4","a5","a6","a7","a8","a9","a10"]}`
+		got, err := EvalExpr(json.RawMessage(expr), nil)
+		if err != nil {
+			t.Fatalf("EvalExpr failed: %v", err)
+		}
+		want := "a0 {00} a10 {15} {x} { {0"
+		if got != want {
+			t.Fatalf("got %q, want %q", got, want)
+		}
+	})
+
+	t.Run("percent_overflow_returns_empty", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			expr string
+		}{
+			{"positive_overflow", `{"$expr":["percent",1e308,1]}`},
+			{"negative_overflow", `{"$expr":["percent",-1e308,2]}`},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				got, err := EvalExpr(json.RawMessage(tc.expr), nil)
+				if err != nil {
+					t.Fatalf("EvalExpr failed: %v", err)
+				}
+				if got != "" {
+					t.Fatalf("got %q, want empty string on percent overflow", got)
+				}
+			})
+		}
+	})
+}
+
+func TestV14ExprNumericTruthinessNormalizationAndArrayIndex(t *testing.T) {
+	model := map[string]any{
+		"int_nonzero":     5,
+		"int_zero":        0,
+		"int64_nonzero":   int64(7),
+		"int64_zero":      int64(0),
+		"num_nonzero":     json.Number("3"),
+		"num_zero":        json.Number("0"),
+		"num_overflow":    json.Number("1e999"),
+		"nums":            []any{json.Number("5"), json.Number("0"), json.Number("1e999")},
+		"arr":             []any{"a", "b", "c"},
+		"idx_int":         1,
+		"idx_int64":       int64(2),
+		"idx_num":         json.Number("1"),
+		"lookup_overflow": map[string]any{"big": json.Number("1e999")},
+	}
+	tests := []struct {
+		name string
+		expr string
+		want any
+	}{
+		{"if_int_nonzero", `{"$expr":["if",["get","int_nonzero"],"yes","no"]}`, "yes"},
+		{"if_int_zero", `{"$expr":["if",["get","int_zero"],"yes","no"]}`, "no"},
+		{"if_int64_nonzero", `{"$expr":["if",["get","int64_nonzero"],"yes","no"]}`, "yes"},
+		{"if_int64_zero", `{"$expr":["if",["get","int64_zero"],"yes","no"]}`, "no"},
+		{"if_index_json_number_nonzero", `{"$expr":["if",["index",["get","nums"],0],"yes","no"]}`, "yes"},
+		{"if_index_json_number_zero", `{"$expr":["if",["index",["get","nums"],1],"yes","no"]}`, "no"},
+		{"and_int_nonzero", `{"$expr":["and",["get","int_nonzero"],["get","int64_nonzero"]]}`, true},
+		{"or_int_nonzero", `{"$expr":["or",["get","int_zero"],["get","int_nonzero"]]}`, true},
+		{"not_int_nonzero", `{"$expr":["not",["get","int_nonzero"]]}`, false},
+		{"not_int_zero", `{"$expr":["not",["get","int_zero"]]}`, true},
+		{"map_if_item_json_number", `{"$expr":["map",["get","nums"],["if",["get","$item"],"truthy","falsy"]]}`, []any{"truthy", "falsy", "falsy"}},
+		{"map_item_normalizes_json_number", `{"$expr":["map",["get","nums"],["get","$item"]]}`, []any{5.0, 0.0, nil}},
+		{"index_normalizes_json_number", `{"$expr":["index",["get","nums"],0]}`, 5.0},
+		{"index_overflow_json_number_is_nil", `{"$expr":["index",["get","nums"],2]}`, nil},
+		{"get_overflow_json_number_is_nil", `{"$expr":["get","num_overflow"]}`, nil},
+		{"lookup_overflow_json_number_is_nil", `{"$expr":["lookup","big",["get","lookup_overflow"]]}`, nil},
+		{"get_array_by_int_index", `{"$expr":["get","arr",["get","idx_int"]]}`, "b"},
+		{"get_array_by_int64_index", `{"$expr":["get","arr",["get","idx_int64"]]}`, "c"},
+		{"get_array_by_json_number_index", `{"$expr":["get","arr",["get","idx_num"]]}`, "b"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := EvalExpr(json.RawMessage(tc.expr), model)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("got %#v (%T), want %#v (%T)", got, got, tc.want, tc.want)
+			}
+		})
+	}
+}

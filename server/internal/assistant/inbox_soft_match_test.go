@@ -282,7 +282,7 @@ func TestInboxSoftMatchDualSourcePreservesRoutes(t *testing.T) {
 
 func TestInboxSoftMatchFailedSaveRollsBack(t *testing.T) {
 	st := &taskInboxFailStore{DB: todoTestDB(t)}
-	s, f := newTaskServiceOn(t, st)
+	s, f := newTaskServiceOn(t, overrideDB(st.DB, st))
 	f.inbox = newFakeInbox()
 	ctx := context.Background()
 	conversation := t.Name() + "-" + randomHex(4)
@@ -359,9 +359,9 @@ func TestInboxSoftMatchMainAndVerifiedDirection(t *testing.T) {
 				}
 				item := received(t, d.f, d.mainID)
 				if entry == "forged relay" {
-					d.s.quotes.mu.Lock()
-					d.s.quotes.m = map[string]relayQuote{}
-					d.s.quotes.mu.Unlock()
+					d.s.quotes.Mu.Lock()
+					d.s.quotes.M = map[string]relayQuote{}
+					d.s.quotes.Mu.Unlock()
 				}
 				d.f.setItems(item)
 				conversation = d.leaderID

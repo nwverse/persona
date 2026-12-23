@@ -116,7 +116,7 @@ The package carried by node is the version to run (see `docs/integrations/runtim
   With no session open in pi-web, there is nothing to reload. The next session still opens with cached old code, then switches immediately after opening.
 - **Companion process**: likewise fetches and installs the package, then exits; launchd / systemd restarts it with the new code (without supervision it would stay stopped, so supervision is required).
 - If switching fails (old pi cannot register commands, or the reload returns the old version): stay on the old version and do not retry that version in this process; retry after pi restarts.
-- To see the running version: node logs `runtime pi-web <version> #N connected`; extension logs require `PERSONA_PI_DEBUG=1`.
+- To see the running version: node logs `msg="runtime connected" ... event=connected runtime=pi-web ... detail=<version>` (older builds print `runtime pi-web <version> #N connected`); extension logs require `PERSONA_PI_DEBUG=1`.
 
 The first switch (from a version without this mechanism, or an installation from a checkout) must be manual: run `install.mjs`, `pi install` the new path, run the companion from the new path, and restart pi-web and the companion.
 These are all terminal commands on that computer (or ask an Agent to do it); there is no UI to click through.
@@ -167,9 +167,9 @@ usage, cache warming's `usage` entries and the compaction and branch summaries' 
 
 ## Validation
 
-- `cd integrations/pi && npm test`: mapping, lists, pagination, sending (steer, images), interrupting, renaming, push continuity and branches, the companion's disk listing and pi-web APIs,
+- `cd integrations/pi && npm test`: mapping, lists, pagination, sending (steer, images), interrupting, renaming, push continuity and branches, live model catalogs and session model/thinking changes, scoped-model priority, unsupported effort and permission refusals, busy mode changes, the pi-web default-only catalog, the companion's disk listing and pi-web APIs,
   approval (phone / local dialog / block if nobody answers), `ask_user`, pane reporting in herdr, recording the host, `resume_argv`, and “herdr sessions are not handed to pi-web.”
-- node: `server/internal/node/pi_test.go` (fake herdr): one herdr session row, call routing, recognizing sessions from the extension's pane, missing extensions, resuming in herdr, and rejecting when herdr is absent.
+- node: `server/internal/node/pi_test.go` (fake herdr and runtime): one herdr session row, call routing, recognizing sessions from the extension's pane, missing extensions, resuming in herdr, rejecting when herdr is absent, and serving pi models without taking over shell starts.
 - End-to-end (`DSH_CHECKOUT` is used only for its fake model service):
   - All three use the SDK's common acceptance tests (`runtime-sdk/testing/conformance.mjs`: text turns, approval, denial with a reason, questions, token-by-token output, interrupting, continuous pushes).
   - `node integrations/pi/e2e/herdr.mjs`: pi TUI in real herdr (a separate named session, configuration in a temporary directory, herdr pi integration installed), real `personad node`, and the companion:
@@ -191,11 +191,20 @@ user message text; closing the execution session revokes its hooks. Tools verify
 the actual session context on every call.
 
 The pi-web launcher advertises one default model row. Choosing it sends no model
-or effort override: this adapter keeps the model selected inside pi. It refuses
-unsupported explicit model/effort choices and permission modes before releasing
-input; it supports default approvals and bypassPermissions. No permission upgrade
-is inferred during a logical conversation switch. Unit contracts use fake pi
-extension APIs and a fake web backend, without a provider call.
+or effort override, so pi keeps the model selected inside the new session. A live
+pi session can change models and thinking levels from Persona; the catalog comes
+from the session's scoped models when available, and otherwise from pi's model
+registry. Thinking levels are Persona's low, medium, high, xhigh and max; the
+last two appear only when that model explicitly supports them. A terminal pi can
+provide the live catalog for the `pi` launcher, while new starts still follow the
+terminal's shell path.
+
+Permission mode `default` leaves pi's own approval behavior in place. The existing
+pi-web Assistant path also accepts `bypassPermissions` for Assistant sessions.
+Other permission modes, including `plan`, are unsupported for pi sessions. No
+permission upgrade is inferred during a logical conversation switch. Unit
+contracts use fake pi extension APIs and a fake web backend, without a provider
+call.
 
 Native shell actions still obey Persona command gates in bypassPermissions. The
 adapter reads current tool rules for the actual session, rejects matching shell
@@ -210,3 +219,22 @@ The normal durable delivery path waits for idle, so the next `before_agent_start
 can apply the fresh snapshot and policy together. An answer to the current turn's
 own question may resolve that question without changing its role or permissions.
 Ordinary coding Agent steering is unchanged.
+
+### Visitor sessions
+
+With `guest_dm_full_session` enabled, the `pi-web` launcher can host a full
+visitor DM. Visitor Agents can use `pi-web` or the terminal `pi` launcher.
+Both require a node announcing `visitor_isolation_v1` and `visitor_pi_start.v1`.
+The separate narrow guest mode still requires a guest-isolated runtime.
+
+Pi chooses its own session ID. The disk companion prepares the web session
+with `ensure_session`, or the extension reports the ID of the new terminal
+pane. The node records the visitor mark and the manager checks the ID against
+existing sessions and concurrent starts. Only after saving the actual ID and
+binding the full DM's reply target does the manager send the first message.
+This also covers tool discovery on a different live Pi connection.
+A failed prepare releases no input. Descendants cannot reply as the DM.
+
+Persona restricts its own tools and omits owner memory. Pi retains its local
+file and shell permissions. Use a computer and working directory appropriate
+for the access you intend to grant.

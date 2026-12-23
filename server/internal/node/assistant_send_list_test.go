@@ -3,9 +3,12 @@ package node
 import (
 	"context"
 	"encoding/json"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/testkit"
 )
 
 // A message's send returns once its line is written, without building the session list: with the list unable to be
@@ -16,7 +19,7 @@ func TestAssistantSendDoesNotWaitForTheList(t *testing.T) {
 	old := listPushWait
 	listPushWait = 100 * time.Millisecond
 	t.Cleanup(func() { listPushWait = old })
-	interjectClaude(t, "2.1.200")
+	fakeClaudeHome(t, testkit.BusyClaude("2.1.200"))
 	n := codexTestNode(t)
 	withFakeHub(t, n)
 	id, err := n.assistantSend(context.Background(), "", t.TempDir(), "claude", "first", nil, "", "")
@@ -25,7 +28,7 @@ func TestAssistantSendDoesNotWaitForTheList(t *testing.T) {
 	}
 	t.Cleanup(func() { n.stopAssistant(id) })
 	n.mu.Lock()
-	p := n.procs[id]
+	p := n.processes.Session(id)
 	n.mu.Unlock()
 	cliWait(t, "its init", func() bool {
 		p.mu.Lock()
@@ -94,40 +97,40 @@ func TestNotifySessionsSoonFoldsAsks(t *testing.T) {
 }
 
 // A message under a once_id goes in once: the manager tries a relay again under the same id when no answer came in its
-// time, and that try, whether the first still runs or has been answered, writes nothing more. The id is no
-// client_msg_id: no line is tied to it, since a tied line reads as the owner's own message. Another id goes in as usual.
+// time, and that try writes nothing more and answers with its first send's receipt, as a duplicate. The id is no
+// client_msg_id: no line is tied to it (it would read as the owner's). Another goes in as usual; into a busy turn: queued.
+// The node says which message each turn of its process runs (session.turn): the first opened turn 1, the relays joined it.
 func TestAssistantSendWithAOnceIDGoesOnce(t *testing.T) {
-	interjectClaude(t, "2.1.200")
+	fakeClaudeHomeBash(t, testkit.LifecycleClaude("2.1.200"))
 	n := codexTestNode(t)
-	withFakeHub(t, n)
+	hub := withFakeHub(t, n)
 	id, err := n.assistantSend(context.Background(), "", t.TempDir(), "claude", "first", nil, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { n.stopAssistant(id) })
-	n.mu.Lock()
-	p := n.procs[id]
-	n.mu.Unlock()
-	cliWait(t, "its init", func() bool {
-		p.mu.Lock()
-		defer p.mu.Unlock()
-		return p.claudeVersion != ""
-	})
-	send := func(text, onceID string) {
+	turns := func() string {
+		hub.mu.Lock()
+		defer hub.mu.Unlock()
+		return regexp.MustCompile(`"process":"\w+"`).ReplaceAllString(strings.Join(hub.byEvent["session.turn"], "\n"), `"process":"P"`)
+	}
+	opened := `{"session_id":"` + id + `","process":"P","turn":1}`
+	cliWait(t, "its init, and the turn its first message opened", func() bool { return turns() == opened })
+	send := func(text, onceID string, repeat bool) {
 		t.Helper()
 		params, _ := json.Marshal(map[string]any{"session_id": id, "text": text, "once_id": onceID, "resume_only": true})
 		out, err := n.handle(context.Background(), "assistant.send", params)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got, _ := out.(map[string]any)["session_id"].(string); got != id {
-			t.Fatalf("answered %v, want the conversation %s", out, id)
+		if res := out.(map[string]any); res["session_id"] != id || res["queued"] != true || (res["duplicate"] == true) != repeat {
+			t.Fatalf("answered %v, want the conversation %s and queued: true, a repeat's its first send's, duplicate: %v", out, id, repeat)
 		}
 	}
-	send("relayed once", "relay-1")
-	send("relayed once", "relay-1")
-	send("relayed once", "relay-1")
-	send("another one", "relay-2")
+	send("relayed once", "relay-1", false)
+	send("relayed once", "relay-1", true)
+	send("relayed once", "relay-1", true)
+	send("another one", "relay-2", false)
 	waitFor(t, "the other message", func() bool { return strings.Contains(interjectLog(t), "another one") })
 	if got := strings.Count(interjectLog(t), "relayed once"); got != 1 {
 		t.Fatalf("a message sent three times under one id was written %d times, want once", got)
@@ -135,12 +138,20 @@ func TestAssistantSendWithAOnceIDGoesOnce(t *testing.T) {
 	if n.echoes.known(id) {
 		t.Fatal("a once_id was recorded to tie a line to: the relayed line would read as the owner's")
 	}
+	joined := "\n" + `{"session_id":"` + id + `","once_id":"relay-1","process":"P","turn":1,"joined":true}`
+	joined += strings.ReplaceAll(joined, "relay-1", "relay-2") // the relays, each once
+	cliWait(t, "the relays' reports", func() bool { return turns() == opened+joined })
+	p, _ := n.assistantQueueProc(id) // its result, as its stdout would say it, ends the turn
+	n.readAssistant(p, strings.NewReader(`{"type":"result","subtype":"success","result":"done"}`+"\n"))
+	cliWait(t, "its end", func() bool {
+		return turns() == opened+joined+"\n"+`{"session_id":"`+id+`","process":"P","turn":1,"ended":true}`
+	})
 }
 
 // Normally the list that shows the conversation working goes out before the send answers, as when it was built inside
 // the send: the manager drains its queues and counts rounds by the lists it is pushed.
 func TestAssistantSendAnswersAfterItsList(t *testing.T) {
-	interjectClaude(t, "2.1.200")
+	fakeClaudeHome(t, testkit.BusyClaude("2.1.200"))
 	n := codexTestNode(t)
 	withFakeHub(t, n)
 	id, err := n.assistantSend(context.Background(), "", t.TempDir(), "claude", "first", nil, "", "")

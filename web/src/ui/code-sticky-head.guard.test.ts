@@ -29,7 +29,7 @@ describe("hand-written code bars share the sticky-head contract (#25169)", () =>
     const toolRow = src.indexOf('className="flex h-10 items-center gap-2 border-b border-line px-3"', titleBar);
     expect(toolRow).toBeGreaterThan(titleBar);
     // the code body keeps its own horizontal scroll and is not the head
-    expect(src).toContain('className={cx("code-hl bg-inset font-mono text-[12px] outline-none", !wrap && "overflow-x-auto")}');
+    expect(src).toContain('className={cx("code-hl bg-inset font-mono text-label outline-none", !wrap && "overflow-x-auto")}');
   });
 
   it("the Mermaid source view pins its hover strip through the sticky anchor; the diagram overlay stays absolute", () => {
@@ -41,7 +41,7 @@ describe("hand-written code bars share the sticky-head contract (#25169)", () =>
     expect(src).toContain("[@media(hover:none)]:opacity-100");
     // the sticky anchor is the first child, before the source <pre>, so sticky travel starts at the block top
     const anchorAt = src.indexOf('data-mermaid-source-head=""');
-    const preAt = src.indexOf("<pre className={cx(!svg && !error");
+    const preAt = src.indexOf('<pre className={cx(pending && "opacity-60")}');
     expect(anchorAt).toBeGreaterThan(0);
     expect(preAt).toBeGreaterThan(anchorAt);
   });

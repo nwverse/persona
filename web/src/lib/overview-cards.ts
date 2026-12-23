@@ -7,14 +7,12 @@
 //
 // Which cards there are is the hub's list (lib/extension-slots.ts, in its order: by extension, then the manifest's);
 // the sections are SECTIONS, above the cards by default (the cards last, #11147). A card or section the arrangement
-// names comes in its place. A card it does not name (an extension installed since) comes after the last card it names
-// (none: at the end, where the cards are by default), half a row and shown, in the hub's order; a section it does not
-// name (one added since) where it is by default, right after the section before it by default (Needs you: first), so
-// a section the user put first stays first. An entry naming a card that is not
+// names comes in its place. New items in a saved arrangement appear only in the editor until shown. A cards-only
+// arrangement (#9745) implicitly includes the sections shipped before that rule. An entry naming a card that is not
 // there now (such as another assistant's card) is passed over when drawing and kept at its anchor when another
 // arrangement is saved; one naming a section this web does not have (a newer web's) is kept where it is. Changing it is
-// lib/overview-edit.ts's, loaded with Overview's editor: the first screen only draws.
-import { useSyncExternalStore } from "react";
+// lib/overview-edit.ts's, loaded with Overview's editor: the first screen only draws. Arranging the cards for drawing,
+// saving and the hooks that redraw on a change are lib/overview-card-more.ts's, loaded with Overview and its editor.
 import { feedCacheScope, scopedKey } from "./feed-cache";
 
 const KEY = "overview.cards";
@@ -43,50 +41,13 @@ export type ArrangedCard<T> = { card: T; key: string; hidden: boolean; span: Car
 /** A section as Overview draws it: which, whether it is hidden. */
 export type ArrangedSection = { section: SectionId; key: string; hidden: boolean };
 export type ArrangedItem<T> = ArrangedCard<T> | ArrangedSection;
-
-/** A card's key: `<extension>/<id>`. */
-export const cardKey = (c: { extension: string; id: string }) => `${c.extension}/${c.id}`;
-/** A section's key: `section:<id>`, never a card's (a card's has a "/"). */
-export const sectionKey = (id: string) => `section:${id}`;
 export const isSection = (e: OverviewEntry): e is SectionEntry => typeof (e as SectionEntry).section === "string";
-export const entryKey = (e: OverviewEntry) => (isSection(e) ? sectionKey(e.section) : cardKey(e));
 
 /** An arrangement as stored or as the hub sends it (anything else is none; the hub checked its shape). */
 export const readOverview = (v: unknown): OverviewEntry[] =>
   Array.isArray(v) ? v.filter((e) => typeof e?.section === "string" || (typeof e?.extension === "string" && typeof e.id === "string")) : [];
 
-/** Overview's cards and sections in the user's arrangement: the named ones in their place, hidden and wide as chosen;
- *  the sections it does not name each after the one before it by default (Needs you: first); the cards it does not
- *  name after the last one it names (none: at the end), in the hub's order, half a row and shown. Without an
- *  arrangement, Overview's default (#11147): the sections in their order, then the cards. */
-export function arrangeOverview<T extends { extension: string; id: string }>(cards: readonly T[], prefs: readonly OverviewEntry[]): ArrangedItem<T>[] {
-  const byKey = new Map<string, T>();
-  for (const c of cards) if (!byKey.has(cardKey(c))) byKey.set(cardKey(c), c);
-  const out: ArrangedItem<T>[] = [];
-  const placed = new Set<string>();
-  for (const e of prefs) {
-    const key = entryKey(e);
-    if (placed.has(key)) continue; // named twice
-    if (isSection(e)) {
-      if (!(SECTIONS as readonly string[]).includes(e.section)) continue; // a newer web's
-      out.push({ section: e.section as SectionId, key, hidden: e.hidden === true && !ALWAYS_SHOWN.includes(e.section) });
-    } else {
-      const card = byKey.get(key);
-      if (!card) continue; // not there now
-      out.push({ card, key, hidden: e.hidden === true, span: e.span === "full" ? "full" : "half" });
-    }
-    placed.add(key);
-  }
-  // in their order: the one before each is in place by then
-  SECTIONS.forEach((id, i) => {
-    const key = sectionKey(id);
-    if (!placed.has(key)) out.splice(i ? out.findIndex((x) => x.key === sectionKey(SECTIONS[i - 1])) + 1 : 0, 0, { section: id, key, hidden: false });
-  });
-  const last = out.findLastIndex((i) => "card" in i);
-  let at = last < 0 ? out.length : last + 1;
-  for (const [key, card] of byKey) if (!placed.has(key)) out.splice(at++, 0, { card, key, hidden: false, span: "half" });
-  return out;
-}
+type OverviewCard = { extension: string; id: string; placement?: string };
 
 /** What a list of only cards from the hub leaves of `stored` while the sections are this browser's alone (a default
  *  manager from before them, #9745's, keeps cards only): the manager's own rule (server/internal/assistant/navigation.go
@@ -165,7 +126,6 @@ export const overviewChosen = () => getOverviewPrefs().length > 0;
 // Bumped by each arrangement kept here (made here or taken from the hub) and each change another tab made to this
 // sign-in's copy: one equal to an earlier (another Reset) is newer all the same (OverviewArrange's Undo).
 let revision = 0;
-export const overviewRevision = () => revision;
 
 // Bumped by each change another tab made to this sign-in's copy: a hello's read begun before it is older (lib/start-page.ts).
 let elsewhere = 0;
@@ -178,12 +138,6 @@ export const onOverviewSaved = (f: (p: OverviewEntry[]) => void) => void (told =
 /** Takes the hub's arrangement as this browser's. */
 export function adoptOverview(v: unknown) {
   keep(readOverview(v));
-}
-
-/** Keeps `list` as the arrangement and sends it to the hub (none: the cards as they always were). */
-export function saveOverview(list: OverviewEntry[]) {
-  keep(list);
-  told?.(list);
 }
 
 function keep(p: OverviewEntry[]) {
@@ -265,11 +219,6 @@ if (typeof window !== "undefined") {
   });
 }
 
-const subscribe = (l: () => void) => {
-  listeners.add(l);
-  return () => void listeners.delete(l);
-};
-
-export const useOverviewPrefs = () => useSyncExternalStore(subscribe, getOverviewPrefs, getOverviewPrefs);
-export const useOverviewKept = () => useSyncExternalStore(subscribe, overviewKept, overviewKept);
-export const useSectionsLocal = () => useSyncExternalStore(subscribe, sectionsLocal, sectionsLocal);
+// The stored arrangement's state, for lib/overview-card-more.ts only: Overview's half, which loads with Overview and its
+// editor rather than with the first screen.
+export { type OverviewCard, listeners, revision, told, keep };

@@ -4,6 +4,7 @@ import { tr } from '../design/Strings';
 import { Tokens } from '../design/Tokens';
 import { ButtonStyles } from '../design/Controls';
 import { NativeDictation, DictationListener } from '../platform/NativeDictation';
+import type { HubDictationSocket } from '../core/HubDictationSession';
 import { nativeEnvironment } from '../platform/NativeEnvironment';
 
 @ComponentV2
@@ -14,12 +15,15 @@ export struct PhoneDictationControl {
   @Param resting: boolean = false;
   @Require @Param owner: string;
   @Param active: boolean = true;
+  @Param showButton: boolean = true;
+  @Param openRequest: number = 0;
   @Param language: string = 'default';
   @Event chooseLanguage: () => string = () => '';
   @Event onListeningIn: (locale: string) => void = (_locale: string) => {};
   @Event allowed: (owner: string) => boolean = (_owner: string) => false;
   @Event insert: (text: string, owner: string) => boolean = (_text: string, _owner: string) => false;
   @Event keyboard: () => void = () => {};
+  @Event prepareHubDictation: () => (() => HubDictationSocket | undefined) = () => (): HubDictationSocket | undefined => undefined;
   @Local shown: boolean = false;
   @Local phase: string = '';
   @Local transcript: string = '';
@@ -41,6 +45,8 @@ export struct PhoneDictationControl {
     this.keyboardOwner = '';
     this.close();
   }
+
+  @Monitor('openRequest') openRequested(): void { this.start(); }
 
   aboutToDisappear(): void {
     this.keyboardOwner = '';
@@ -85,7 +91,8 @@ export struct PhoneDictationControl {
       },
       cancelled: (): void => { if (this.run === run) this.close(); }
     };
-    run = new NativeDictation(listener, owner);
+    const hubFactory = this.prepareHubDictation();
+    run = new NativeDictation(listener, owner, hubFactory);
     this.run = run;
     run.start(context, language);
   }
@@ -134,17 +141,20 @@ export struct PhoneDictationControl {
   }
 
   build() {
-    Button({type: ButtonType.Circle}) {
-      SymbolGlyph($r('sys.symbol.mic')).fontSize(String(this.symbolSize) + 'vp')
-        .fontWeight(FontWeight.Medium).fontColor([this.ink])
-        .symbolEffect(new PulseSymbolEffect(), !nativeEnvironment.reduceMotion && this.shown && this.phase === 'listening')
-        // The two native microphone outlines have the same height. The iPhone outline is 7% narrower.
-        .scale({ x: this.resting && !this.shown ? 0.93 : 1, y: 1 })
+    Column() {
+      if (this.showButton) {
+        Button({type: ButtonType.Circle}) {
+          SymbolGlyph($r('sys.symbol.mic')).fontSize(String(this.symbolSize) + 'vp')
+            .fontWeight(FontWeight.Medium).fontColor([this.ink])
+            .symbolEffect(new PulseSymbolEffect(), !nativeEnvironment.reduceMotion && this.shown && this.phase === 'listening')
+            // The two native microphone outlines have the same height. The iPhone outline is 7% narrower.
+            .scale({ x: this.resting && !this.shown ? 0.93 : 1, y: 1 })
+        }.attributeModifier(ButtonStyles.quiet).width(this.target).height(this.target).padding(0)
+          .responseRegion(ButtonStyles.touchRegion(this.target))
+          .accessibilityText(tr('phone_chat_dictation')).bindTips(tr('phone_chat_dictation')).enabled(this.active)
+          .id('chat.dictation').onClick(() => this.start())
+      }
     }
-      .attributeModifier(ButtonStyles.quiet).width(this.target).height(this.target).padding(0)
-      .responseRegion(ButtonStyles.touchRegion(this.target))
-      .accessibilityText(tr('phone_chat_dictation')).bindTips(tr('phone_chat_dictation')).enabled(this.active)
-      .id('chat.dictation').onClick(() => this.start())
       .bindSheet($$this.shown, this.panel(), {title: {title: tr('phone_chat_dictation')}, height: SheetSize.MEDIUM,
         detents: [SheetSize.MEDIUM, SheetSize.LARGE], showClose: true,
         onDisappear: () => {

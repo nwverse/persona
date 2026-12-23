@@ -1,6 +1,7 @@
 package lark
 
 import (
+	"cmp"
 	"context"
 	"strconv"
 	"strings"
@@ -38,7 +39,11 @@ type digestDriver[E any] interface {
 	renderFirst(ctx context.Context, key string, e E) (*botcard.Card, string)
 	// renderSummary renders the coalesced summary from the retained latest entries and the total.
 	renderSummary(ctx context.Context, key string, entries []E, total int) (*botcard.Card, string)
-	digestPost(ctx context.Context, card *botcard.Card, fallback string) (messageID string, err error)
+	// digestPost posts the card and returns the landed message id and its msg_type
+	// (botcard.TypeInteractive for a card, botcard.TypePost/TypeText when the hub degraded to a
+	// fallback; "" when the type could not be read). A known non-card kind keeps later PATCHes off
+	// that message id.
+	digestPost(ctx context.Context, card *botcard.Card, fallback string) (messageID, kind string, err error)
 	digestUpdate(ctx context.Context, messageID string, card *botcard.Card) error
 	// rememberFirst/rememberSummary bind a posted card so a reply to it routes to the right conversation.
 	rememberFirst(ctx context.Context, messageID, key string, e E)
@@ -78,6 +83,14 @@ type digestWindowState[E any] struct {
 	cardPostedAt time.Time
 	total        int
 	messageID    string
+	// messageKind is the landed msg_type of messageID ("" unknown; botcard.TypeInteractive is an
+	// editable card; botcard.TypePost/TypeText is a degraded fallback that no card PATCH can target).
+	messageKind string
+	// nonCard is the effective "messageID is not an editable card" gate: set from a known fallback
+	// kind or a confirmed NotCard answer and cleared by a card-kind post or a successful edit. It
+	// stays sticky across a replacement whose new kind is unknown, so a fallback storm cannot put a
+	// replacement on every arrival.
+	nonCard      bool
 	entries      []E
 	seen         map[string]struct{} // dedup ids already counted in this window
 	dirty        bool                // holds arrivals not yet announced by a fresh post
@@ -152,6 +165,7 @@ func (c *keyedCoalescer[E]) Add(ctx context.Context, key string, e E) {
 	w.mu.Lock()
 	if w.opened.IsZero() || now.Sub(w.opened) >= c.window {
 		w.opened, w.cardPostedAt, w.total, w.messageID, w.entries, w.dirty = now, time.Time{}, 0, "", nil, false
+		w.messageKind, w.nonCard = "", false
 		w.seen = map[string]struct{}{}
 		w.retryAttempt, w.retryPending = 0, false
 		w.flushGen++
@@ -187,7 +201,7 @@ func (c *keyedCoalescer[E]) Add(ctx context.Context, key string, e E) {
 		}
 	}
 	windowOpened := w.opened
-	first, messageID, cardPostedAt := w.total == 1, w.messageID, w.cardPostedAt
+	first, messageID, cardPostedAt, nonCard := w.total == 1, w.messageID, w.cardPostedAt, w.nonCard
 	entries, total := cloneDigestEntries(w.entries), w.total
 	w.mu.Unlock()
 
@@ -204,7 +218,22 @@ func (c *keyedCoalescer[E]) Add(ctx context.Context, key string, e E) {
 	if messageID == "" || cardPostedAt.IsZero() || now.Sub(cardPostedAt) >= c.renotify {
 		// No card recorded yet, or the current card has only been silently edited for at least
 		// renotify (edits do not notify): post a fresh summary card.
-		c.postSummary(ctx, w, key, windowOpened, messageID, now, card, fallback, true)
+		if err := c.postSummary(ctx, w, key, windowOpened, messageID, now, card, fallback, true); err != nil {
+			if messageID == "" {
+				c.armUnpostedRetry(w, key, windowOpened, err)
+			} else if botcard.Transient(err) {
+				c.armFlush(w, windowOpened, messageID)
+			}
+		}
+		return
+	}
+	if nonCard {
+		// The tracked message is a known text/rich-text fallback (or was proven not to be a card):
+		// a card PATCH can never target it, and posting a replacement on every arrival would build a
+		// chain of fallback messages. Coalesce the replacement to the debounced trailing flush, which
+		// posts one fresh summary after the burst settles; a replacement that lands as a card clears
+		// nonCard and normal in-place editing resumes.
+		c.armFlush(w, windowOpened, messageID)
 		return
 	}
 	if err := c.driver.digestUpdate(ctx, messageID, card); err != nil {
@@ -213,6 +242,25 @@ func (c *keyedCoalescer[E]) Add(ctx context.Context, key string, e E) {
 			// Do not post a replacement under rate limiting; keep the messageID and rely on the
 			// trailing flush (or a later arrival) once the burst settles.
 			c.armFlush(w, windowOpened, messageID)
+			return
+		}
+		if botcard.NotCard(err) {
+			// The target is a fallback/non-card even though its kind was unknown: mark it so later
+			// arrivals skip the PATCH. Replace once immediately so the new result is not delayed;
+			// the replacement's landed kind decides whether further arrivals edit or debounce.
+			w.mu.Lock()
+			if w.opened.Equal(windowOpened) && w.messageID == messageID {
+				w.nonCard = true
+				if w.messageKind == "" {
+					w.messageKind = botcard.TypePost // generic non-card marker until the replacement reports its kind
+				}
+			}
+			w.mu.Unlock()
+			if err := c.postSummary(ctx, w, key, windowOpened, messageID, now, card, fallback, true); err != nil {
+				if botcard.Transient(err) {
+					c.armFlush(w, windowOpened, messageID)
+				}
+			}
 			return
 		}
 		replaceID := messageID
@@ -229,9 +277,24 @@ func (c *keyedCoalescer[E]) Add(ctx context.Context, key string, e E) {
 			replaceID = ""
 		}
 		// Fall back to posting a fresh summary so the result is not silently lost.
-		c.postSummary(ctx, w, key, windowOpened, replaceID, now, card, fallback, true)
+		if err := c.postSummary(ctx, w, key, windowOpened, replaceID, now, card, fallback, true); err != nil {
+			if replaceID == "" {
+				c.armUnpostedRetry(w, key, windowOpened, err)
+			} else if botcard.Transient(err) {
+				c.armFlush(w, windowOpened, replaceID)
+			}
+		}
 		return
 	}
+	// The PATCH succeeded: the tracked message is an editable card again.
+	w.mu.Lock()
+	if w.opened.Equal(windowOpened) && w.messageID == messageID {
+		w.nonCard = false
+		if w.messageKind != botcard.TypeInteractive {
+			w.messageKind = botcard.TypeInteractive
+		}
+	}
+	w.mu.Unlock()
 	c.driver.rememberSummary(ctx, messageID, key)
 	c.armFlush(w, windowOpened, messageID)
 }
@@ -241,7 +304,7 @@ func (c *keyedCoalescer[E]) Add(ctx context.Context, key string, e E) {
 // Caller must hold w.postMu.
 func (c *keyedCoalescer[E]) postFirst(ctx context.Context, w *digestWindowState[E], key string, e E, windowOpened, now time.Time) error {
 	card, fallback := c.driver.renderFirst(ctx, key, e)
-	mid, err := c.driver.digestPost(ctx, card, fallback)
+	mid, kind, err := c.driver.digestPost(ctx, card, fallback)
 	if err != nil {
 		c.driver.digestLog("first card: %v", err)
 		if mid == "" {
@@ -253,6 +316,7 @@ func (c *keyedCoalescer[E]) postFirst(ctx context.Context, w *digestWindowState[
 	updated := w.opened.Equal(windowOpened) && w.messageID == ""
 	if updated {
 		w.messageID = mid
+		setPostedKindLocked(w, kind)
 		w.cardPostedAt = now
 		w.dirty = false
 		w.retryAttempt, w.retryPending = 0, false
@@ -269,7 +333,7 @@ func (c *keyedCoalescer[E]) postFirst(ctx context.Context, w *digestWindowState[
 // postSummary posts a new summary card and tracks it on the window. When arm is true it also arms
 // the trailing flush for the new card. Caller must hold w.postMu.
 func (c *keyedCoalescer[E]) postSummary(ctx context.Context, w *digestWindowState[E], key string, windowOpened time.Time, replaceID string, now time.Time, card *botcard.Card, fallback string, arm bool) error {
-	mid, err := c.driver.digestPost(ctx, card, fallback)
+	mid, kind, err := c.driver.digestPost(ctx, card, fallback)
 	if err != nil {
 		c.driver.digestLog("summary post: %v", err)
 		if mid == "" {
@@ -281,6 +345,7 @@ func (c *keyedCoalescer[E]) postSummary(ctx context.Context, w *digestWindowStat
 	updated := w.opened.Equal(windowOpened) && (w.messageID == replaceID || w.messageID == "")
 	if updated {
 		w.messageID = mid
+		setPostedKindLocked(w, kind)
 		w.cardPostedAt = now
 		w.dirty = false
 		w.retryAttempt, w.retryPending = 0, false
@@ -412,6 +477,37 @@ func cloneDigestEntries[E any](in []E) []E {
 	return append([]E(nil), in...)
 }
 
+// setPostedKindLocked records the landed msg_type of a newly tracked message. A known card clears
+// the non-card gate; a known fallback type sets it. An unknown kind ("") leaves the gate as it is:
+// a NotCard-confirmed fallback stays coalesced across a replacement whose type could not be read,
+// while a normal card post with an unreadable type keeps the ordinary edit attempt.
+// Caller holds w.mu.
+func setPostedKindLocked[E any](w *digestWindowState[E], kind string) {
+	w.messageKind = kind
+	switch kind {
+	case botcard.TypeInteractive:
+		w.nonCard = false
+	case "":
+		// keep the existing gate
+	default:
+		w.nonCard = true
+	}
+}
+
+// digestMessageKind reads the landed msg_type of a just-posted digest message. The hub's post
+// chain knows the final type (a refused card degrades to post/text), and the message read is the
+// authoritative record; an empty result means "unknown" and the PATCH/NotCard path still covers it.
+func digestMessageKind(ctx context.Context, s core, messageID string) string {
+	if messageID == "" {
+		return ""
+	}
+	items, err := s.botMessages(ctx, messageID)
+	if err != nil || len(items) == 0 {
+		return ""
+	}
+	return items[0].MsgType
+}
+
 // ---- scheduled-task digest (Feishu-PR1) ----
 
 // taskDigestKeySep separates machine and session in a task window key; IDs never contain NUL.
@@ -443,24 +539,19 @@ func (l *Layer) TaskDigestMirror(ctx context.Context, to assistantwire.LarkMirro
 	ctx, cancel := context.WithTimeout(s.sendAs(ctx, "task", to.MachineID, to.SessionID), pushTimeout)
 	defer cancel()
 	f, ready := s.feishuFeatures(ctx)
-	if !ready || !f.Pushes {
+	if !ready || !f.Pushes && to.ThreadChatID == "" {
 		return
 	}
-	// A notifications companion that is registered and polling takes scheduled-task results via
-	// postMirror's diversion (companions.go): delegate to the full Mirror path so companion users
-	// keep their existing routing and the cards never pour into the owner DM through the digest poster.
-	if s.noticesTaken(ctx) {
+	// The DM digest discards group destinations and bypasses notification companions.
+	if to.ThreadChatID != "" || s.noticesTaken(ctx) {
 		l.Mirror(ctx, to, s.botLang(ctx), turn)
 		return
 	}
-	head := strings.TrimSpace(turn.Question)
-	if head == "" {
-		head = strings.TrimSpace(oneLine(to.Label))
-	}
+	label := strings.TrimSpace(oneLine(to.Label))
 	entry := taskDigestEntry{
 		to:     to.SessionRef,
-		label:  strings.TrimSpace(oneLine(to.Label)),
-		head:   clip(head, 80),
+		label:  label,
+		head:   clip(cmp.Or(strings.TrimSpace(turn.Question), label), 80),
 		text:   turn.Answer,
 		turnID: turn.Turn,
 		at:     s.h.PostNow(),
@@ -483,44 +574,29 @@ func (d taskDigestDriver) digestLog(format string, args ...any) {
 	d.core().h.Logf("bots: task digest: "+format, args...)
 }
 
-// renderFirst draws the window's first arrival as the ordinary, full per-run task card — the same
-// layout Layer.Mirror produces (answerCards over the whole answer, the task label as the header, the
-// open button). Independent sessions whose task runs once per window land here (total==1), so they
-// must not be degraded into a clipped "汇总 · 1" row. The compact taskDigestCard summary is used from
-// the second arrival on (or when one long answer is split into several answer cards), and the coalescer
-// edits the first card into that summary in place.
+// The first arrival uses the normal mirror layout when it fits a single editable card.
 func (d taskDigestDriver) renderFirst(ctx context.Context, _ string, e taskDigestEntry) (*botcard.Card, string) {
 	s := d.core()
 	lang := s.botLang(ctx)
-	cards := answerCards(lang, s.linkNamer(ctx), e.text, false, nil, "")
-	if len(cards) == 0 {
+	cards := answerCards(ctx, lang, s.linkNamer(ctx), e.text, false, nil, "", nil, nil)
+	if len(cards) != 1 {
 		return taskDigestCard(lang, s, ctx, []taskDigestEntry{e}, 1)
 	}
-	// A long first turn split into multiple answer cards cannot be carried by the window's single
-	// editable message: fall back to the one-card compact digest row for this entry.
-	if len(cards) > 1 {
-		return taskDigestCard(lang, s, ctx, []taskDigestEntry{e}, 1)
-	}
-	ac := cards[0]
-	if ac.card.Header == nil && e.label != "" {
-		color := botcard.Blue
-		if strings.HasPrefix(strings.TrimSpace(e.text), "API Error:") {
-			color = botcard.Orange
-		}
-		ac.card.Header = botcard.NewCard(clip(e.label, 50), color, "").Header
-	} else if e.label != "" {
-		ac.card.Note(e.label)
-	}
-	ac.card.AppendToLinks(s.openButton(ctx, e.to.MachineID, e.to.SessionID))
-	return ac.card, ac.fallback
+	s.finishMirrorCards(ctx, cards, e.to, e.label, e.text)
+	return cards[0].card, cards[0].fallback
 }
 
 func (d taskDigestDriver) renderSummary(ctx context.Context, _ string, entries []taskDigestEntry, total int) (*botcard.Card, string) {
 	return taskDigestCard(d.core().botLang(ctx), d.core(), ctx, entries, total)
 }
 
-func (d taskDigestDriver) digestPost(ctx context.Context, card *botcard.Card, fallback string) (string, error) {
-	return d.core().botPost(ctx, "", card, fallback)
+func (d taskDigestDriver) digestPost(ctx context.Context, card *botcard.Card, fallback string) (string, string, error) {
+	s := d.core()
+	mid, err := s.botPost(ctx, "", card, fallback)
+	if err != nil {
+		return mid, "", err
+	}
+	return mid, digestMessageKind(ctx, s, mid), nil
 }
 
 func (d taskDigestDriver) digestUpdate(ctx context.Context, messageID string, card *botcard.Card) error {

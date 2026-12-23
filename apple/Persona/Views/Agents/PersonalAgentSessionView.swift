@@ -1,3 +1,4 @@
+import PersonaKit
 import SwiftUI
 import PersonaWire
 
@@ -74,7 +75,8 @@ struct PersonalAgentSessionView: View {
                 }
             }
             ToolbarItem(placement: .topBarTrailing) {
-                Button { showSettings = true } label: { ThemedIcon(Theme.Icon.moreMenu) }
+                Button { showSettings = true } label: { ToolbarIcon(Theme.Icon.more) }
+                    .tint(.primary)
                     .accessibilityLabel(String(localized: "personalAgent.settings.title", defaultValue: "Conversation Settings",
                                                comment: "Personal Agent conversation: the settings sheet's title"))
                     .accessibilityIdentifier("personalAgent.settings.open")
@@ -270,7 +272,7 @@ struct PersonalAgentBubble: View {
             .padding(.horizontal, Theme.Space.s).padding(.vertical, Theme.Space.xxs)
             .background(Capsule().fill(Theme.Fill.chip))
         case "tool-call", "tool-result":
-            DisclosureGroup {
+            DisclosureSection {
                 Text(Self.summary(b.raw)).font(Theme.Font.label.monospaced()).textSelection(.enabled)
             } label: {
                 Label([b.name ?? b.type, b.status, b.summary].compactMap { $0 }.joined(separator: " · "),
@@ -278,6 +280,8 @@ struct PersonalAgentBubble: View {
                     .font(Theme.Font.label).foregroundStyle(.secondary).lineLimit(1)
             }
             .padding(.horizontal, Theme.Space.m)
+        case "attachment":
+            PersonalAgentAttachmentView(attachment: PersonalAgentAttachment(b))
         default:
             Text("[\(b.type)] " + Self.summary(b.raw)).font(Theme.Font.label).foregroundStyle(.secondary).lineLimit(3)
         }
@@ -286,6 +290,34 @@ struct PersonalAgentBubble: View {
     static func summary(_ v: JSONValue) -> String {
         guard let d = try? JSONEncoder().encode(v), let s = String(data: d, encoding: .utf8) else { return "" }
         return s.count > 2000 ? String(s.prefix(2000)) + "…" : s
+    }
+}
+
+/// An attachment block (#31778): a picture with a safe https:// address is a reply picture (`ReplyPictureRun`: loaded
+/// through the hub's remote image route, its box its final size, a tap opens the viewer); anything else is a chip with
+/// its file name only, and a safe address it has opens in the browser.
+struct PersonalAgentAttachmentView: View {
+    let attachment: PersonalAgentAttachment
+
+    var body: some View {
+        if attachment.isImage, let url = attachment.url {
+            ReplyPictureRun(block: ReplyImageBlock(all: [ReplyImage(url: url, alt: label)], shown: 0 ..< 1))
+        } else if let url = attachment.url, let link = URL(string: url) {
+            Link(destination: link) { chip }
+        } else {
+            chip
+        }
+    }
+
+    private var label: String {
+        attachment.name.isEmpty ? String(localized: "Attachment") : attachment.name
+    }
+
+    private var chip: some View {
+        Label(label, systemImage: attachment.isImage ? Theme.Icon.photo : Theme.Icon.file)
+            .font(Theme.Font.label).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+            .padding(.horizontal, Theme.Space.s).padding(.vertical, Theme.Space.xxs)
+            .background(Capsule().fill(Theme.Fill.chip))
     }
 }
 

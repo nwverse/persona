@@ -1,4 +1,4 @@
-//go:build linux || darwin
+//go:build (linux || darwin) && (!node_shard || node_codex)
 
 package node
 
@@ -151,6 +151,10 @@ func TestCodexTakeoverRespectsActiveThreadWriterLock(t *testing.T) {
 	_ = sharedCalled
 }
 
+// TestCodexTakeoverNeverQuitsAnUnknownViewOrDraft moved to
+// agentexec/codex/codextakeover/composer_whitebox_test.go with
+// ComposerQuitReady (#33387, W10-1a3).
+
 func TestCodexTakeoverSafeQuitTmuxPane(t *testing.T) {
 	writer := codexWriter{os.Getpid(), procStartMark(os.Getpid())}
 	if writer.Start == "" {
@@ -221,7 +225,7 @@ esac
 				t.Fatal(err)
 			}
 			n := remoteTestNode(t)
-			n.hosts = host.NewRegistry(&tmuxHost{c: tmux.Client{Bin: bin}})
+			n.hosts = host.NewRegistry(newTmuxHostWithClient(tmux.Client{Bin: bin}))
 
 			oldRead := readCodexWriterProcess
 			oldFG := checkTmuxWriterForeground
@@ -278,7 +282,7 @@ esac
 			t.Fatal(err)
 		}
 		n := remoteTestNode(t)
-		n.hosts = host.NewRegistry(&tmuxHost{c: tmux.Client{Bin: bin}})
+		n.hosts = host.NewRegistry(newTmuxHostWithClient(tmux.Client{Bin: bin}))
 		oldRead := readCodexWriterProcess
 		oldFG := checkTmuxWriterForeground
 		readCodexWriterProcess = func(pid int) (codexProcess, bool) {

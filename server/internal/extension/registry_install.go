@@ -18,7 +18,7 @@ import (
 // Install installs a previewed package, digest being the one the user was shown. It is on at once, so CanEnable is
 // asked first (a refusal keeps the preview).
 func (r *Registry) Install(ctx context.Context, previewID, digest, actor string) (*Extension, error) {
-	p, err := r.applyPlan(ctx, "", previewID, digest, nil, actor, false)
+	p, err := r.applyPlan(ctx, "", previewID, digest, nil, actor, false, false)
 	if errors.Is(err, errPlanDigest) {
 		r.Discard(previewID)
 	} // legacy single-package consent consumes the refused preview
@@ -34,7 +34,7 @@ func (r *Registry) dropStaging(pv *Preview) {
 // Upgrade installs a previewed newer version of id. The digest is needed when it asks for more than was granted. A
 // plugin that is on stays on, so CanEnable is asked about the new version first (a refusal keeps the preview).
 func (r *Registry) Upgrade(ctx context.Context, id, previewID, digest, actor string) (*Extension, error) {
-	p, err := r.applyPlan(ctx, id, previewID, digest, nil, actor, false)
+	p, err := r.applyPlan(ctx, id, previewID, digest, nil, actor, false, false)
 	if errors.Is(err, errPlanDigest) {
 		r.Discard(previewID)
 	}
@@ -52,11 +52,10 @@ func (r *Registry) prune(id string, keep ...string) {
 	r.pruneTools(id, keep...)
 }
 
-// hasYielded: a built-in of id is put aside for the installed plugin that took its place.
-func (r *Registry) hasYielded(id string) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.yielded[id] != nil
+// A handoff may lose its version anchor after package rollback in a build
+// without the built-in. Only a yielded program can satisfy either case.
+func (row Record) rollbackToBuiltin() bool {
+	return row.BuiltinPredecessor && (row.PreviousOrigin == builtinOrigin(row.ID) || row.PreviousVersion == "")
 }
 
 // RollbackTargetFor is the server-computed rollback affordance for a detail response: it reports
@@ -79,21 +78,20 @@ func (r *Registry) RollbackTargetFor(p *Extension) (version string, builtin bool
 		return "", false, false
 	}
 	id := p.Record.ID
-	anchored := p.Record.PreviousOrigin == builtinOrigin(id)
-	anchorlessWithYield := p.Record.PreviousVersion == "" && r.hasYielded(id)
-	if p.Record.BuiltinPredecessor && (anchored || anchorlessWithYield) {
-		// Exactly Registry.Rollback's built-in branch: rollbackBuiltin accepts only a verified
-		// predecessor with a yielded snapshot of this build; otherwise it returns ErrIdentity.
+	if p.Record.rollbackToBuiltin() {
 		if p.Record.VerifiedBuiltinPredecessor() {
-			if back := r.yieldedSnapshot(id); back != nil {
+			if back := r.yieldedSnapshot(id); back != nil && (!back.Record.standardBuiltin || !MorePermissions(p, back.Full)) {
 				return back.Record.Version, true, true
 			}
 		}
 		return "", false, false
 	}
 	prev := p.Record.PreviousVersion
-	if prev == "" || p.Record.Remote != nil {
+	if prev == "" || prev == p.Record.Version || p.Record.Remote != nil {
 		return "", false, false
+	}
+	if p.Record.PreviousPackageDigest == "" && previousPackageOfficial(p.Record) {
+		return "", false, false // verifyPreviousPackage refuses this missing fingerprint
 	}
 	return prev, false, true
 }
@@ -103,6 +101,48 @@ func (r *Registry) yieldedSnapshot(id string) *Extension {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return snapshotExtension(r.yielded[id])
+}
+
+// ErrNoRollback means there is no earlier package or built-in to restore.
+var ErrNoRollback = i18n.Err("extension-identity.no_rollback")
+
+// officialMarketID is the market id production records for the official market.
+func officialMarketID() string {
+	spec, err := ParseMarket(Official.Spec)
+	if err != nil {
+		return ""
+	}
+	return MarketID(spec)
+}
+
+// previousPackageOfficial reports whether the version a rollback would restore came from the official market.
+// A missing fingerprint for one of these rows fails closed instead of trusting an unverified directory.
+func previousPackageOfficial(row Record) bool {
+	if id := FromMarket(row.PreviousOrigin); id != "" && id == officialMarketID() {
+		return true
+	}
+	return row.PreviousMarketKey != "" && (row.PreviousMarketKey == Official.SigningKey ||
+		slices.Contains(Official.PreviousSigningKeys, row.PreviousMarketKey))
+}
+
+// verifyPreviousPackage binds the directory a rollback would restore to the fingerprint captured by the upgrade.
+// Legacy non-official rows predate fingerprint storage and remain rollbackable with a logged diagnostic.
+func (r *Registry) verifyPreviousPackage(id, version, dir string, web webBundleSnapshots, row Record) error {
+	fingerprint, err := packageFingerprint(dir, web)
+	if err != nil {
+		return fmt.Errorf("verify previous package %s %s: %w", id, version, err)
+	}
+	switch {
+	case row.PreviousPackageDigest != "":
+		if fingerprint != row.PreviousPackageDigest {
+			return i18n.Err("extension-identity.rollback_digest_mismatch", i18n.Args{"version": version})
+		}
+	case previousPackageOfficial(row):
+		return i18n.Err("extension-identity.rollback_digest_missing", i18n.Args{"version": version})
+	default:
+		r.logf("extensions: %s %s: previous package has no saved fingerprint; allowing a legacy non-official rollback without full-directory verification", id, version)
+	}
+	return nil
 }
 
 // Rollback goes back to the version installed before the last upgrade.
@@ -123,16 +163,18 @@ func (r *Registry) Rollback(ctx context.Context, id, actor string) (*Extension, 
 	if old.Record.AttachedPackage() {
 		return nil, i18n.Err("extension-status.attached_detach_first", i18n.Args{"id": id})
 	}
-	if old.Record.BuiltinPredecessor && (old.Record.PreviousOrigin == builtinOrigin(id) || old.Record.PreviousVersion == "" && r.hasYielded(id)) {
-		// The second case: a build without the built-in rolled the package back to its first version, which dropped
-		// the anchor (no built-in to name); a build with it put the built-in aside again at Load (#16263).
+	if old.Record.rollbackToBuiltin() {
+		if back := r.yieldedSnapshot(id); back != nil && back.Record.standardBuiltin && MorePermissions(old, back.Full) {
+			return nil, errPlanDigest
+		}
 		return r.rollbackBuiltin(ctx, old, actor, unlock)
 	}
 	prev := old.Record.PreviousVersion
-	if prev == "" || old.Record.Remote != nil {
-		return nil, errors.New("没有可以回到的上一个版本")
+	if prev == "" || prev == old.Record.Version || old.Record.Remote != nil {
+		return nil, ErrNoRollback
 	}
-	data, err := os.ReadFile(ManifestPath(r.installedDir(old.Record.StorageKey(), prev)))
+	previousDir := r.installedDir(old.Record.StorageKey(), prev)
+	data, err := os.ReadFile(ManifestPath(previousDir))
 	if err != nil {
 		return nil, fmt.Errorf("上一个版本 %s 的包不在了", prev)
 	}
@@ -147,8 +189,11 @@ func (r *Registry) Rollback(ctx context.Context, id, actor string) (*Extension, 
 	if m.ID != previousID || m.Version != prev {
 		return nil, ErrIdentity
 	}
-	sealed, err := verifyWebPackage(ctx, m, r.installedDir(old.Record.StorageKey(), prev), r.platform)
+	sealed, err := verifyWebPackage(ctx, m, previousDir, r.platform)
 	if err != nil {
+		return nil, err
+	}
+	if err := r.verifyPreviousPackage(previousID, prev, previousDir, sealed, old.Record); err != nil {
 		return nil, err
 	}
 	var p *Extension
@@ -184,6 +229,7 @@ func (r *Registry) Rollback(ctx context.Context, id, actor string) (*Extension, 
 			return err
 		}
 		row := snapshotExtension(cur).Record
+		row.pinBaseline(cur.Record)
 		row.Config, err = rollbackFixedSlots(cur.Full, m, row.Config)
 		if err != nil {
 			return err
@@ -195,12 +241,15 @@ func (r *Registry) Rollback(ctx context.Context, id, actor string) (*Extension, 
 		}
 		row.Aliases = slices.DeleteFunc(row.Aliases, func(alias string) bool { return alias == row.ID })
 		row.Version, row.PreviousVersion, row.UpdatedAt = prev, "", r.now()
+		// Restore the old package's own verified fingerprint and provenance; the current version's must not
+		// travel back with it. An empty previous fingerprint is the legacy-row case.
+		row.PackageDigest = row.PreviousPackageDigest
 		// The old version's own provenance, never the current one's: a verified key goes back only with a snapshot.
 		row.MarketKey = ""
 		if row.PreviousOrigin != "" {
 			row.Origin, row.MarketKey = row.PreviousOrigin, row.PreviousMarketKey
 		}
-		row.PreviousOrigin, row.PreviousMarketKey = "", ""
+		row.PreviousOrigin, row.PreviousMarketKey, row.PreviousPackageDigest = "", "", ""
 		if row.BuiltinPredecessor {
 			if !row.VerifiedBuiltinPredecessor() {
 				return ErrIdentity
@@ -248,6 +297,10 @@ func (r *Registry) Uninstall(ctx context.Context, id string, keepData bool, acto
 	defer unlock()
 	old := r.Get(id)
 	if old == nil {
+		if !keepData {
+			unlock()
+			return r.PurgeRetained(ctx, id, actor)
+		}
 		return i18n.Err("extension-status.extension_missing", i18n.Args{"id": id})
 	}
 	if old.Record.Source == SourceDev {
@@ -275,6 +328,17 @@ func (r *Registry) Uninstall(ctx context.Context, id string, keepData bool, acto
 			return fmt.Errorf("扩展 %s 在卸载之前变了，请重试", id)
 		}
 		old = snapshotExtension(cur)
+		store, supportsRetention := r.store.(StorageRetentionStore)
+		retired := old.Record
+		if supportsRetention && keepData {
+			retired.Config = old.Schema.preferences(retired.Config)
+			if retired.MarketKey == "" && retired.PackageDigest == "" && old.Dir != "" {
+				retired.PackageDigest, err = packageFingerprint(old.Dir, old.webBundles)
+				if err != nil {
+					return err
+				}
+			}
+		}
 		slot := old.Record.StorageKey()
 		dirs := []string{filepath.Join("installed", slot), filepath.Join("tools", slot)}
 		if !keepData {
@@ -287,8 +351,22 @@ func (r *Registry) Uninstall(ctx context.Context, id string, keepData bool, acto
 		if err != nil {
 			return err
 		}
-		if store, ok := r.store.(StorageRetentionStore); ok {
-			err = store.DeleteExtensionRecordRetainingData(ctx, old.Record, keepData)
+		back := r.yielded[id]
+		stoppedShell := back != nil && r.handoffs[id] && (back.Record.standardBuiltin || old.Record.VerifiedBuiltinPredecessor())
+		if stoppedShell {
+			back = snapshotExtension(back)
+			back.Record.Enabled, back.Record.Config = false, json.RawMessage(`{}`)
+			back.Record.DisabledContributions, back.Record.PackOff = back.Full.StartsOff(nil, nil), nil
+			back.Record.InstalledAt, back.Record.UpdatedAt = r.revisionAfter(old.Record.InstalledAt), time.Time{}
+			back.Manifest = back.Full.Without(back.Record.DisabledContributions)
+		}
+		if replacement, ok := r.store.(interface {
+			ReplaceExtensionWithBuiltin(context.Context, Record, bool, Record) error
+		}); ok && stoppedShell && back.builtinDefaultEnabled {
+			back.Record.UpdatedAt = back.Record.InstalledAt
+			err = replacement.ReplaceExtensionWithBuiltin(ctx, retired, keepData, back.Record)
+		} else if supportsRetention {
+			err = store.DeleteExtensionRecordRetainingData(ctx, retired, keepData)
 		} else if store, ok := r.store.(IdentityDeleteStore); ok {
 			err = store.DeleteExtensionRecord(ctx, old.Record)
 		} else {
@@ -312,15 +390,7 @@ func (r *Registry) Uninstall(ctx context.Context, id string, keepData bool, acto
 		}
 		trash = aside
 		delete(r.extensions, id)
-		back := r.yielded[id]
 		if back != nil {
-			if r.handoffs[id] {
-				back = snapshotExtension(back)
-				back.Record.Enabled, back.Record.Config = back.builtinDefaultEnabled, nil
-				back.Record.DisabledContributions, back.Record.PackOff = nil, nil
-				back.Record.InstalledAt, back.Record.UpdatedAt = time.Time{}, time.Time{}
-				back.Manifest = back.Full
-			}
 			delete(r.yielded, id)
 			r.extensions[id] = back
 		}
@@ -372,8 +442,9 @@ type asideMoves struct {
 	ID string `json:"id"`
 	// Version and InstalledAt (Unix seconds: the database keeps less than nanoseconds) say which install moved: only
 	// a row of the same install gets the files back.
-	Version     string `json:"version"`
-	InstalledAt int64  `json:"installed_at"`
+	Version     string    `json:"version"`
+	InstalledAt int64     `json:"installed_at"`
+	Retention   time.Time `json:"retention,omitzero"`
 	Moves       []struct {
 		From string `json:"from"`
 		To   string `json:"to"`
@@ -385,7 +456,7 @@ type asideMoves struct {
 // existed). On an error what moved is put back; when that fails too the directory is kept and named in the error.
 func (r *Registry) moveAside(row Record, dirs []string) (string, error) {
 	id := row.StorageKey()
-	plan := asideMoves{ID: id, Version: row.Version, InstalledAt: row.InstalledAt.Unix()}
+	plan := asideMoves{ID: id, Version: row.Version, InstalledAt: row.InstalledAt.Unix(), Retention: row.ExpectedRetention}
 	for i, d := range dirs {
 		if _, err := os.Lstat(filepath.Join(r.dir, d)); errors.Is(err, os.ErrNotExist) {
 			continue
@@ -482,8 +553,9 @@ func ownDir(id, rel string) bool {
 // recoverUninstalls finishes the uninstalls a crash interrupted (staging/uninstall-*). The directories go back only
 // when the uninstall had not deleted the row (no committed marker) and the row there now is the same install
 // (version, installed-at); otherwise, a reinstall of the same id included, they are removed. Failures go to Logf
-// and keep the directory for the next start.
-func (r *Registry) recoverUninstalls(rows []Record) {
+// and keep the directory for the next start. A retained purge checks its settings
+// generation instead, since the live plugin may be a different installation.
+func (r *Registry) recoverUninstalls(ctx context.Context, rows []Record) {
 	root := filepath.Join(r.dir, "staging")
 	entries, _ := os.ReadDir(root)
 	for _, e := range entries {
@@ -505,6 +577,21 @@ func (r *Registry) recoverUninstalls(rows []Record) {
 		same := slices.ContainsFunc(rows, func(row Record) bool {
 			return row.StorageKey() == plan.ID && row.Source == SourceInstalled && row.Version == plan.Version && row.InstalledAt.Unix() == plan.InstalledAt
 		})
+		if plan.Version == "" {
+			same = !slices.ContainsFunc(rows, func(row Record) bool { return row.StorageKey() == plan.ID || row.ID == plan.ID })
+		}
+		if !committed && !plan.Retention.IsZero() {
+			store, ok := r.store.(retainedSpaceStore)
+			if !ok {
+				r.logf("extensions: cannot check retained settings for %s, leaving %s", plan.ID, aside)
+				continue
+			}
+			same, err = store.HasRetainedSettings(ctx, plan.ID, plan.Retention)
+			if err != nil {
+				r.logf("extensions: checking retained settings for %s: %v, leaving %s", plan.ID, err, aside)
+				continue
+			}
+		}
 		if !committed && same {
 			if err := r.moveBack(aside); err != nil {
 				r.logf("extensions: %s: putting back the files of an interrupted uninstall: %v (they are in %s)", plan.ID, err, aside)

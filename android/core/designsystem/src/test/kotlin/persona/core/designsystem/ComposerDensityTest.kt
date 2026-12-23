@@ -87,7 +87,7 @@ class ComposerDensityTest {
                     accessory = {},
                     leading = {
                         JIconButton(PhIcons.Plus, null, {}, Modifier.testTag("attach"))
-                        if (expanded) JIconButton(PhIcons.Keyboard, null, {}, Modifier.testTag("keyboard"))
+                        if (expanded) JIconButton(PhIcons.SlidersHorizontal, null, {}, Modifier.testTag("mode"))
                     },
                 ) { Box(Modifier.size(40.dp)) }
             }
@@ -102,12 +102,12 @@ class ComposerDensityTest {
         rule.runOnIdle { expanded = true }
         val open = rule.onNodeWithTag("frame").getUnclippedBoundsInRoot()
         val openAttach = rule.onNodeWithTag("attach").getUnclippedBoundsInRoot()
-        val keyboard = rule.onNodeWithTag("keyboard").getUnclippedBoundsInRoot()
+        val mode = rule.onNodeWithTag("mode").getUnclippedBoundsInRoot()
         assertEquals(116f, (open.bottom - open.top).value, 0.5f)
         assertEquals(42f, ((openAttach.right + openAttach.left) / 2 - open.left).value, 0.5f)
-        assertEquals(48f, (keyboard.right - keyboard.left).value, 0.5f)
-        assertEquals(0f, (keyboard.left - openAttach.right).value, 0.5f)
-        assertEquals(36f, (open.bottom - (keyboard.bottom + keyboard.top) / 2).value, 0.5f)
+        assertEquals(48f, (mode.right - mode.left).value, 0.5f)
+        assertEquals(0f, (mode.left - openAttach.right).value, 0.5f)
+        assertEquals(36f, (open.bottom - (mode.bottom + mode.top) / 2).value, 0.5f)
     }
 
     @Test fun emptyAccessoryAddsNoExtraHeightInAnyStyle() {
@@ -288,14 +288,15 @@ class ComposerDensityTest {
         for (s in AppStyle.entries) {
             rule.runOnIdle { style = s; fontScale = 1f }
             val strip = rule.onNodeWithTag("queue").getUnclippedBoundsInRoot()
+            val header = rule.onNodeWithContentDescription("排队中 1 条 · Persona 忙完会依次处理，已展开")
+            val headerBounds = header.getUnclippedBoundsInRoot()
+            assertTrue("$s queue header touch height (${headerBounds.height}) >= 48dp", headerBounds.height >= Tokens.MinTouch.android)
             val row = rule.onNodeWithContentDescription("第 1 条：为什么这条排队消息占了这么高")
             val rowBounds = row.getUnclippedBoundsInRoot()
             val minRow = if (s == AppStyle.Glass) JChipTokens.height else Tokens.Size.slimBar
             assertTrue("$s queue row height (${rowBounds.height}) >= $minRow", rowBounds.height >= minRow)
-            if (s != AppStyle.Glass) {
-                // Single-line PlainQueueStrip tightened from ~88dp to <= 76dp.
-                assertTrue("$s single-item queue height (${strip.height}) <= 76dp", strip.height <= 76.dp)
-            }
+            // Single-item expanded strip keeps header (48dp) + one row compact across all styles.
+            assertTrue("$s single-item expanded queue height (${strip.height}) <= 104dp", strip.height <= 104.dp)
             picked.clear()
             row.performClick()
             rule.waitForIdle()

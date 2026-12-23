@@ -1,9 +1,0 @@
-{
-  "$schema": "../../../../schema/module.schema.json",
-  "id": "cache-monitor",
-  "api": 1,
-  "origin": "builtin",
-  "title": "Cache monitor",
-  "feature": "module.cache-monitor",
-  "default": "off"
-}

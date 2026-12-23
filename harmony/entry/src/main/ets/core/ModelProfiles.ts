@@ -35,8 +35,11 @@ export const LAUNCHER_MODEL_FIELDS: readonly string[] = [
 ];
 
 export const EFFORT_LEVELS: readonly string[] = ['low', 'medium', 'high', 'xhigh', 'max'];
+const CODEX_EFFORT_LEVELS: readonly string[] = ['minimal'].concat(EFFORT_LEVELS.slice()).concat('ultra');
 export const TIER_SPEEDS: readonly string[] = ['', 'fast', 'ultrafast'];
 export const VALID_SPEEDS: readonly string[] = ['', 'standard', 'fast', 'ultrafast'];
+export const CANDIDATE_POLICIES: readonly string[] = ['pace', 'ordered'];
+export const DELEGATION_MODES: readonly string[] = ['prefer', 'always'];
 export const PERMISSION_MODES: readonly string[] = [
   'default',
   'acceptEdits',
@@ -115,6 +118,10 @@ export interface ModelProfileTier {
   readonly speed?: string;
   readonly permission_mode?: string;
   readonly candidate_policy?: string;
+  // "always" means the assistant hands this role's work to an Agent on it; absent means the default "prefer".
+  readonly delegation_mode?: string;
+  // A hard role constraint: every dispatch on this role runs read-only; a write request is refused.
+  readonly readonly?: boolean;
   readonly host?: string;
   readonly description?: string;
   readonly candidates?: readonly ModelProfileTierCandidate[];
@@ -269,8 +276,68 @@ export interface ModelProviderInfo {
   readonly name: string;
   readonly kind?: string;
   readonly agent?: string;
+  readonly source?: string;
+  readonly api?: string;
   readonly model?: string;
   readonly hidden?: boolean;
+}
+
+function profilePurposeKind(id: string, purpose?: ModelPurposeInfo): string | undefined {
+  if (purpose?.kind) return purpose.kind;
+  switch (id) {
+    case 'assistant':
+    case 'agent.new': return 'launcher';
+    case 'kb':
+    case 'inbox.triage':
+    case 'agent.delegate':
+    case 'translate': return 'api';
+    default: return undefined;
+  }
+}
+
+function profileEffortAgent(providerId: string, providers: readonly ModelProviderInfo[], purposeKind?: string): string | undefined {
+  const provider = providers.find((p: ModelProviderInfo): boolean => p.id === providerId);
+  if (provider?.kind && provider.kind !== 'launcher') return provider.kind;
+  if (providerId.startsWith('api.') || (purposeKind === 'api' && provider?.source === 'persona' && (!provider.api || provider.api === 'messages'))) {
+    return 'api';
+  }
+  if (!providerId.startsWith('launcher.')) return undefined;
+  if (provider?.agent) return provider.agent;
+  const launcher = providerId.slice('launcher.'.length);
+  return ['claude', 'codex', 'agy', 'omp', 'traex', 'pi', 'cursor'].includes(launcher) ? launcher : undefined;
+}
+
+function supportsCodexEfforts(agent: string | undefined, purposeKind?: string): boolean {
+  return agent === 'codex' || (agent === 'traex' && purposeKind === 'launcher');
+}
+
+function acceptsProfileEffort(effort: string, agent: string | undefined, purposeKind?: string): boolean {
+  if (purposeKind === 'api' && (effort === 'off' || effort === 'none')) return true;
+  return (agent === undefined || supportsCodexEfforts(agent, purposeKind) ? CODEX_EFFORT_LEVELS : EFFORT_LEVELS).includes(effort);
+}
+
+export function profileEffortOptions(
+  providerId: string,
+  providers: readonly ModelProviderInfo[],
+  currentEffort: string,
+  purposeKind?: string
+): string[] {
+  const agent = profileEffortAgent(providerId.trim(), providers, purposeKind);
+  const current = currentEffort.trim();
+  const levels = supportsCodexEfforts(agent, purposeKind) ? CODEX_EFFORT_LEVELS : EFFORT_LEVELS;
+  if (current && !levels.includes(current) && acceptsProfileEffort(current, agent, purposeKind)) {
+    return levels.concat(current);
+  }
+  return levels.slice();
+}
+
+export function profilePurposeEffortOptions(
+  id: string,
+  entry: ModelProfilePurposeDraft,
+  purpose: ModelPurposeInfo | undefined,
+  providers: readonly ModelProviderInfo[]
+): string[] {
+  return profileEffortOptions(entry.provider.trim() || purpose?.effective?.provider || '', providers, entry.effort, profilePurposeKind(id, purpose));
 }
 
 const PROFILE_ID_REGEX = /^[a-z0-9][a-z0-9_-]{0,31}$/;
@@ -504,7 +571,8 @@ export function validateNewProfile(
 
 export function validateProfileDraft(
   draft: ModelProfileDraft,
-  providers: readonly ModelProviderInfo[] = []
+  providers: readonly ModelProviderInfo[] = [],
+  purposes: readonly ModelPurposeInfo[] = []
 ): string[] {
   const problems: string[] = [];
   const isAgyProvider = (providerId: string): boolean => {
@@ -537,9 +605,8 @@ export function validateProfileDraft(
     }
     const effort = entry.effort.trim();
     if (effort) {
-      if (modelVal && isOrchestratorModelId(modelVal)) {
-        problems.push(`${id} thinking effort "${effort}" is not supported.`);
-      } else if (!EFFORT_LEVELS.includes(effort)) {
+      const kind = profilePurposeKind(id, purposes.find((p: ModelPurposeInfo): boolean => p.id === id));
+      if (isOrchestratorModelId(modelVal) || !acceptsProfileEffort(effort, profileEffortAgent(providerVal, providers, kind), kind)) {
         problems.push(`${id} thinking effort "${effort}" is not supported.`);
       }
     }
@@ -590,9 +657,7 @@ export function validateProfileDraft(
 
     const effort = tier.effort.trim();
     if (effort) {
-      if (model && isOrchestratorModelId(model)) {
-        problems.push(`${label} thinking effort "${effort}" is not supported.`);
-      } else if (!EFFORT_LEVELS.includes(effort)) {
+      if (isOrchestratorModelId(model) || !acceptsProfileEffort(effort, profileEffortAgent(`launcher.${launcher}`, providers))) {
         problems.push(`${label} thinking effort "${effort}" is not supported.`);
       }
     }
@@ -685,7 +750,7 @@ function parseTierCandidate(raw: Object | undefined): ModelProfileTierCandidate 
   };
 }
 
-function parseTier(raw: Object | undefined): ModelProfileTier {
+export function parseTier(raw: Object | undefined): ModelProfileTier {
   const rec = asRecord(raw);
   const rawCandidates = rec['candidates'];
   const candidates: ModelProfileTierCandidate[] = [];
@@ -702,6 +767,8 @@ function parseTier(raw: Object | undefined): ModelProfileTier {
     speed: optStr(rec, 'speed'),
     permission_mode: optStr(rec, 'permission_mode'),
     candidate_policy: optStr(rec, 'candidate_policy'),
+    delegation_mode: optStr(rec, 'delegation_mode'),
+    readonly: rec['readonly'] === true ? true : undefined,
     host: optStr(rec, 'host'),
     description: optStr(rec, 'description'),
     candidates: candidates.length > 0 ? candidates : undefined,
@@ -1291,6 +1358,15 @@ export function tierRunsSummary(
     trimOrUndefined(tier.permission_mode),
     speedLabel
   ].filter((v: string | undefined): boolean => !!v).join(' · ');
+}
+
+/** Non-default role policies a settings row marks, using stable tokens the UI localizes. */
+export function tierPolicyTags(tier: ModelProfileTier): string[] {
+  const tags: string[] = [];
+  if (tier.readonly === true) tags.push('readonly');
+  if (tier.delegation_mode === 'always') tags.push('always');
+  if (tier.candidate_policy === 'ordered' && (tier.candidates?.length ?? 0) > 1) tags.push('ordered');
+  return tags;
 }
 
 export function describeProfileChange(

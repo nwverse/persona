@@ -205,6 +205,25 @@ export type OwnerAskLockscreen = string;
 export const OWNER_ASK_LOCKSCREENS: readonly string[] = ["answer", "open_only"];
 
 /**
+ * The manager's permission offer for a writable continuation of this specific read-only assignment. An empty
+ * allowed_modes blocks execution. Only the owner's explicit selection can authorize a new mode.
+ */
+export interface TodoExecutionPermission {
+  revision?: string;
+  role_handle?: string;
+  machine?: string;
+  agent?: string;
+  launcher?: string;
+  host?: string;
+  mode: string;
+  source: string;
+  allowed_modes: string[];
+  reason?: string;
+  workspace?: string;
+  role_label?: string;
+}
+
+/**
  * One option of a decision, as its card lists it.
  */
 export interface OwnerAskOption {
@@ -212,6 +231,19 @@ export interface OwnerAskOption {
   label: string;
   /** What choosing it leads to, in one line; absent when the ask did not say. */
   leads_to?: string;
+  execution_permission?: TodoExecutionPermission;
+}
+
+/**
+ * One validated external http(s) link attached to an owner ask.
+ */
+export interface OwnerAskLink {
+  /** Human-readable label for the link. */
+  label: string;
+  /** Validated http(s) URL. */
+  url: string;
+  /** Optional link kind (preview, recording, report, dashboard, diff). */
+  kind?: string;
 }
 
 /**
@@ -240,8 +272,20 @@ export interface OwnerAsk {
   run?: TodoRunRef;
   /** The label of the option the hub recommends; absent when none is. */
   recommend?: string;
+  /**
+   * blocked: the owner answered this round and the answer is recorded, but the Agent's computer refused it before
+   * anything was typed (a dialog in its terminal). The round stays open until it is answered again, which resends the
+   * recorded answer (#25490). Absent otherwise.
+   */
+  delivery?: string;
+  /** With delivery blocked: the answer recorded for this round (an option's label, or the owner's words). */
+  chosen?: string;
   /** A decision's options, the recommended one first; absent when the ask has none. */
   options?: OwnerAskOption[];
+  /** Validated external http(s) link for this ask, excluding self to-do links; absent when none. */
+  link?: string;
+  /** Validated external http(s) links for this ask; absent when none. */
+  links?: OwnerAskLink[];
   /** It can wait for the briefing: listed under Can wait, not counted. Written only when true. */
   can_wait?: boolean;
   /** When Persona takes the recommendation unless the owner answers first; absent when it never does. */
@@ -621,6 +665,8 @@ export interface TodoDecidePush {
    * cut the alert under 500 characters when the push would not fit otherwise, never the category, lockscreen or ask.
    */
   options?: string[];
+  /** Validated external http(s) link for the decision, excluding self to-do links; absent when none or redacted. */
+  link?: string;
 }
 
 /**
@@ -651,6 +697,10 @@ export const TODO_ASK_ANSWER_OUTCOMES: readonly string[] = ["later", "decline", 
 export interface TodoAskAnswer {
   /** The label of one of a decision's options, as its ask lists it; the recommended one takes the recommendation. */
   option?: string;
+  /** With an option offering execution permission, the mode the owner chose for this continuation. */
+  execution_mode?: string;
+  /** The displayed execution permission revision, to reject a stale offer before recording any decision. */
+  execution_revision?: string;
   /**
    * A fixed answer to a decision that says the owner cannot answer it as asked: nothing is taken, and the to-do's
    * supervisor is told.
@@ -661,10 +711,39 @@ export interface TodoAskAnswer {
    * they are, and kept with its decisions.
    */
   text?: string;
+  /**
+   * With a text answer and collaboration roles enabled, the runtime explicitly requested for a new worker if the
+   * existing session cannot continue. Does not switch a live or resumed session.
+   */
+  successor_runtime?: string;
   outcome?: TodoAskAnswerOutcome;
   /** With outcome undo: the receipt the decline answered. */
   receipt?: string;
 }
+
+/**
+ * What the task's Agent still runs when the owner closed the task from an app (#25811): the owner's press closes it
+ * at once, and the reply says this so the app can say it, with a way to that Agent's background tasks and an Undo.
+ * Absent when nothing runs, and from a hub before it (which asked through a permission card instead).
+ */
+export interface TodoStillRunning {
+  /** The Agent's computer. */
+  machine_id: MachineID;
+  /** The Agent's session. */
+  session_id: SessionID;
+  /** The Agent's title, as its rows say it. */
+  agent: string;
+  /**
+   * What it still runs, in this order: a /loop, background work (a command or a running subagent), a monitor, a
+   * scheduled wake. Clients word each kind.
+   */
+  kinds: TodoStillRunningKind[];
+  /** When its scheduled wake is due, with kind wake. */
+  wake_at?: string;
+}
+
+export type TodoStillRunningKind = string;
+export const TODO_STILL_RUNNING_KINDS: readonly string[] = ["loop", "background", "monitor", "wake"];
 
 /**
  * The answer of POST /api/v1/todos/{id}/asks/{ask}/answer (#10465): what came of the answer, and the to-do as it
@@ -680,6 +759,12 @@ export interface TodoAskAnswered {
    * Absent when it reached the Agent or nothing had to be sent.
    */
   delivered?: string;
+  /**
+   * With delivered pending: the reference of the answer's delivery receipt, by which the hub settles the receipts of
+   * the writes that were answered pending once the manager says how the delivery went (todo_answer_delivery, #25289).
+   * Apps need not read it.
+   */
+  delivery_ref?: string;
   /** With outcome declined: the receipt outcome undo takes. */
   receipt?: string;
   /**

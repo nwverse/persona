@@ -87,7 +87,16 @@ struct QuestionDockTests {
 
     // MARK: Non-occlusion & scroll-linked collapse (#22140)
 
-    @MainActor @Test func underFooterIsZeroWheneverDockOrTrayIsShowing() {
+    @MainActor @Test func footerFogDependsOnComposerStyle() {
+        let overlap = ChatView.underDock
+        #expect(ChatView.footerFog(under: overlap, floatsComposer: true) == nil)
+        let fog = ChatView.footerFog(under: overlap, floatsComposer: false)
+        #expect(fog?.height == ChatView.newestGap + overlap)
+        #expect(fog?.solid == ChatView.underDockSolid)
+        #expect(ChatView.footerFog(under: 0, floatsComposer: false)?.solid == 0)
+    }
+
+    @MainActor @Test func nonfloatingUnderFooterIsZeroWheneverDockOrTrayIsShowing() {
         // Plain assistant chat with capsules only keeps the under-dock fade room.
         #expect(ChatView.underFooterHeight(isAssistant: true, backgroundActivity: false, viewing: false,
                                            inVoiceCall: false, dockShowing: false, trayOpen: false) == ChatView.underDock)
@@ -236,5 +245,33 @@ struct QuestionDockTests {
         state.syncCards(["new"])
         #expect(state.collapseReason == nil)
         #expect(state.showing(["new"]) && state.isShowingCard)
+    }
+
+    @MainActor @Test func draggingNearBottomDoesNotAutoExpandUntilScrollSettles() {
+        let state = QuestionDockState()
+        let ids = ["q1"]
+        state.syncCards(ids)
+
+        // Scroll up past collapse threshold auto-collapses with reason .scroll.
+        #expect(state.handleScroll(gap: 80, userDragging: true, now: 10.0))
+        #expect(!state.showing(ids) && !state.isShowingCard && state.collapseReason == .scroll)
+
+        // Passing through <= 24 pt while the user is still dragging/gliding must not expand mid-gesture.
+        #expect(state.evaluateScroll(gap: 24, userDragging: true, now: 11.0) == nil)
+        #expect(state.evaluateScroll(gap: 12, userDragging: true, now: 11.05) == nil)
+        #expect(state.evaluateScroll(gap: 0, userDragging: true, now: 11.1) == nil)
+        #expect(!state.showing(ids) && !state.isShowingCard && state.collapseReason == .scroll)
+
+        // If the user drags back away before letting go, settling far from the bottom keeps the dock collapsed.
+        #expect(state.evaluateScroll(gap: 90, userDragging: true, now: 11.2) == nil)
+        #expect(state.evaluateScroll(gap: 90, userDragging: false, now: 11.3) == nil)
+        #expect(!state.showing(ids) && state.collapseReason == .scroll)
+
+        // Dragging near the bottom still waits until idle, then auto-expands cleanly on settle.
+        #expect(state.evaluateScroll(gap: 10, userDragging: true, now: 12.0) == nil)
+        let action = state.evaluateScroll(gap: 10, userDragging: false, now: 12.1)
+        #expect(action == .expand)
+        state.apply(.expand, now: 12.1)
+        #expect(state.showing(ids) && state.isShowingCard && state.collapseReason == nil)
     }
 }

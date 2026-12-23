@@ -9,19 +9,24 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
 // The owner's restore and Someday (#10226, docs/assistant/todos.md "Restores and Someday"), kept on the to-do so every
 // device agrees, as seen is (todo_seen.go). Restore brings a to-do back from Inactive: restored_at is activity for its
-// status only. Someday puts an open to-do off until someday_until (db.SomedayNoDate: no date); reopening or retrying it
-// takes it out again (db.TodoEdit.Apply, db.RetryTodo). Neither mark is an edit: updated_at stays, as it does for seen.
+// status only. Someday puts an open to-do off until someday_until (db.SomedayNoDate: no date); reopening or retrying it,
+// or starting a plan that takes it over, takes it out again (db.TodoEdit.Apply, db.RetryTodo, db.TakeTodoRun). Neither
+// mark is an edit: updated_at stays, as it does for seen.
 // The refusals carry stable codes, so a client tells them from a route an older hub lacks (404 not_found there too).
 
 // markTodo writes one of the owner's marks on todo id: with the store through write, else on the memory row through
-// edit. Taken under todoBook.writing as seeTodo is, and the apps are told. db.ErrTodoNotFound when it is not there.
+// edit. Taken under todoBook.writing for all marks, and the apps are told. db.ErrTodoNotFound when it is not there.
 func (s *Service) markTodo(ctx context.Context, id string, write func(todoStore) (*db.TodoRow, error), edit func(*db.TodoRow) error) (Todo, error) {
+	if err := s.todos.warm(ctx, id); err != nil {
+		return Todo{}, err
+	}
 	s.todos.writing.Lock()
 	cur, ok := s.todoNow(id)
 	if !ok {
@@ -70,6 +75,7 @@ func (s *Service) setTodoSomeday(ctx context.Context, id string, until *time.Tim
 				return db.ErrTodoCompleted
 			}
 			r.SomedayUntil = until
+			r.OwnerPriorityOverride = r.OwnerPriorityOverride || (until != nil && r.OwnerRequested)
 			return nil
 		})
 }
@@ -102,6 +108,7 @@ func answerMark(w http.ResponseWriter, t Todo, err error) {
 }
 
 func (s *Service) todoMarkRoutes() {
+	s.handleTask(assistantwire.RouteTaskRestored, s.restoreTask)
 	// PUT /api/v1/todos/{id}/restored: Restore on an inactive to-do.
 	s.handle("PUT /api/v1/todos/{id}/restored", func(w http.ResponseWriter, r *http.Request) {
 		if !s.markAllowed(w, r) {

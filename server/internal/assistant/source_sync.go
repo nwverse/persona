@@ -6,8 +6,10 @@ import (
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/externalsources"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/deeplink"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -33,11 +35,15 @@ func (s *Service) readSourceSyncFacts(ctx context.Context, now time.Time, lang i
 	defer cancel()
 	incidents, err := source.SourceSyncIncidents(ctx)
 	var lines []string
+	web, webLoaded := "", false
 	for _, incident := range incidents {
 		if !incident.Health.AlertableAt(now) || brief && incident.Health.State != connectorwire.SyncReconnect && !incident.SustainedFor(now, time.Hour) {
 			continue
 		}
-		lines = append(lines, sourceSyncCopy(lang, incident))
+		if !webLoaded {
+			web, webLoaded = s.webBase(ctx), true
+		}
+		lines = append(lines, externalsources.Copy(lang, incident, web))
 	}
 	slices.Sort(lines)
 	return slices.Compact(lines), err
@@ -51,32 +57,10 @@ func (s *Service) addSourceSyncToSnapshot(ctx context.Context, snapshot *prompts
 	}
 }
 
-func sourceSyncCopy(lang i18n.Lang, incident connectorwire.SyncIncident) string {
-	key := "source-sync.behind"
-	if incident.Health.State == connectorwire.SyncReconnect {
-		key = "source-sync.reconnect"
-	}
-	category, repair := "source-sync.connector", "source-sync.inbox_settings"
-	entry := deeplink.Settings("sources", "")
-	switch incident.Category {
-	case connectorwire.SyncCategoryMail:
-		category = "source-sync.mail"
-		if incident.Health.State == connectorwire.SyncReconnect {
-			repair = "source-sync.mail_settings"
-			entry = deeplink.Settings("connectors", "mail")
-		}
-	case connectorwire.SyncCategoryLark:
-		category, repair = "source-sync.lark", "source-sync.lark_settings"
-		entry = deeplink.Settings("connectors", "feishu-bot")
-	case connectorwire.SyncCategorySubscription:
-		category = "source-sync.subscription"
-	}
-	return i18n.T(lang, key, i18n.Args{"source": i18n.T(lang, category), "repair": i18n.T(lang, repair), "entry": entry})
-}
-
 const sourceSyncTick = 30 * time.Second
 
 type sourceSyncQueue interface {
+	sourceSyncReader
 	QueueSourceSyncNotices(context.Context, time.Time, func(connectorwire.SyncNotice) assistantwire.Notification) error
 }
 
@@ -87,51 +71,58 @@ type sourceSyncCleanup interface {
 // Sweep on its own clock so an hour or day threshold can elapse between source
 // runs. The briefing can be off and cannot change the push thresholds.
 func (s *Service) sourceSyncLoop(ctx context.Context) {
+	ctx = db.Background(ctx)
 	b, ok := s.currentHub().(*BusHub)
 	if !ok || b.out == nil {
 		return
 	}
-	source, ok := s.ext.(sourceSyncQueue)
-	if !ok {
+	source, canQueue := s.ext.(sourceSyncQueue)
+	store, canClean := b.out.store.(sourceSyncCleanup)
+	if !canQueue || !canClean {
 		return
 	}
-	reader, ok := s.ext.(sourceSyncReader)
-	if !ok {
-		return
-	}
-	store, ok := b.out.store.(sourceSyncCleanup)
-	if !ok {
-		return
-	}
-	if ready, ok := s.ext.(interface{ Started() <-chan struct{} }); ok {
+	var stopped <-chan struct{}
+	if host, ok := source.(interface {
+		Started() <-chan struct{}
+		Stopped() <-chan struct{}
+	}); ok {
+		stopped = host.Stopped()
 		select {
 		case <-ctx.Done():
 			return
-		case <-ready.Started():
+		case <-stopped:
+			return
+		case <-host.Started():
 		}
 	}
 	tick := time.NewTicker(sourceSyncTick)
 	defer tick.Stop()
 	for {
-		if err := s.sweepSourceSync(ctx, b, source, store, reader); err != nil && ctx.Err() == nil {
+		if err := s.sweepSourceSync(ctx, b, source, store); err != nil && ctx.Err() == nil {
 			s.logf("source sync: could not queue or reconcile notices")
 		}
 		select {
 		case <-ctx.Done():
+			return
+		case <-stopped:
 			return
 		case <-tick.C:
 		}
 	}
 }
 
-func (s *Service) sweepSourceSync(ctx context.Context, b *BusHub, source sourceSyncQueue, store sourceSyncCleanup, reader sourceSyncReader) error {
+func (s *Service) sweepSourceSync(ctx context.Context, b *BusHub, source sourceSyncQueue, store sourceSyncCleanup) error {
+	if b.drQuarantined() {
+		return nil
+	}
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 	at := time.Now().UTC().Truncate(time.Microsecond)
 	lang := s.lang(ctx)
+	web := s.webBase(ctx)
 	// Reconcile canceled rows even while the hub is offline. handOver does the
 	// same check again against current health before sending.
-	incidents, cleanupErr := reader.SourceSyncIncidents(ctx)
+	incidents, cleanupErr := source.SourceSyncIncidents(ctx)
 	if cleanupErr == nil {
 		var keep []string
 		for _, n := range connectorwire.SyncNotices(incidents, at, false) {
@@ -145,7 +136,10 @@ func (s *Service) sweepSourceSync(ctx context.Context, b *BusHub, source sourceS
 			level = assistantwire.LevelP0
 		}
 		return Notification{ID: n.ID(), Kind: NotifyPush, Level: level, RelatedKey: n.RelatedKey(),
-			Title: i18n.T(lang, "source-sync.heading"), Body: sourceSyncCopy(lang, n.Incident), Link: deeplink.Settings("", "")}
+			Title: i18n.T(lang, "source-sync.heading"), Body: externalsources.Copy(lang, n.Incident, web),
+			// PushLinkOK permits only a bare in-app path; the absolute repair
+			// destination remains in Body for clients rendering message text.
+			Link: deeplink.Settings("", "")}
 	})
 	// Each source transaction is independent. Earlier commits still need a
 	// wake-up when a later source could not be read or written.

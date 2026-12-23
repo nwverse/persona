@@ -24,7 +24,7 @@ func (s *Service) followLinkedDeliveryPRs(ctx context.Context, now time.Time) {
 	s.todos.mu.RLock()
 	var tasks []Todo
 	for _, t := range s.todos.todos {
-		if t.DoneAt == nil && (t.Supervision != nil || t.isConcern()) && !isAskTodo(t.ID) {
+		if prsStillFollowed(*t, now) && (t.Supervision != nil || t.isConcern()) && !isAskTodo(t.ID) {
 			tasks = append(tasks, copyTodoLocked(t))
 		}
 	}
@@ -98,17 +98,15 @@ func (s *Service) followStagePRs(ctx context.Context, id string, urls []string) 
 		return
 	}
 	cur.PRs = prs
-	if st := s.store(); st != nil {
-		stages := make(map[string]todoStage, len(b.stages))
-		for k, v := range b.stages {
-			stages[k] = v
-		}
-		stages[id] = cur
-		if err := st.PutSetting(ctx, reportStagesKey, stages); err != nil {
-			b.mu.Unlock()
-			s.logf("task %s: follow linked delivery PRs: %v", id, err)
-			return
-		}
+	stages := make(map[string]todoStage, len(b.stages))
+	for k, v := range b.stages {
+		stages[k] = v
+	}
+	stages[id] = cur
+	if err := s.putStages(ctx, stages); err != nil {
+		b.mu.Unlock()
+		s.logf("task %s: follow linked delivery PRs: %v", id, err)
+		return
 	}
 	b.stages[id] = cur
 	b.mu.Unlock()

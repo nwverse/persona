@@ -1,3 +1,5 @@
+//go:build !node_shard || node_launcher
+
 package node
 
 import (
@@ -95,6 +97,61 @@ func TestGatewayModelsFollowsClaudeCodeDiscovery(t *testing.T) {
 	}
 }
 
+func TestGatewayModelsScopesDiscoveryHeaders(t *testing.T) {
+	const otherGatewayHeaders = "X-Api-Key: other-gateway-key\nX-Route: other-gateway"
+	for _, tc := range []struct {
+		name, userHeaders, profileHeaders, launcherHeaders, wantRoute string
+	}{
+		{name: "inherited settings headers", userHeaders: otherGatewayHeaders},
+		{name: "inherited process headers"},
+		{name: "launcher headers", userHeaders: otherGatewayHeaders, launcherHeaders: "X-Route: launcher", wantRoute: "launcher"},
+		{name: "explicit profile headers", userHeaders: otherGatewayHeaders, profileHeaders: "X-Route: profile", wantRoute: "profile"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if got := r.Header.Get("X-Api-Key"); got != "launcher-key" {
+					t.Errorf("x-api-key = %q, want the launcher key", got)
+				}
+				if got := r.Header.Get("Authorization"); got != "" {
+					t.Errorf("unexpected authorization header %q", got)
+				}
+				if got := r.Header.Get("X-Route"); got != tc.wantRoute {
+					t.Errorf("discovery route = %q, want %q", got, tc.wantRoute)
+				}
+				io.WriteString(w, `{"data":[{"id":"gateway-model"}]}`)
+			}))
+			defer gateway.Close()
+			n := gatewayNode(t, "")
+			t.Setenv("ANTHROPIC_CUSTOM_HEADERS", "Authorization: Bearer other-gateway-token\nX-Route: process")
+			writeSettings := func(dir, headers string) {
+				t.Helper()
+				env := map[string]string{gatewayDiscoveryVar: "1", "HTTPS_PROXY": gateway.URL}
+				if headers != "" {
+					env["ANTHROPIC_CUSTOM_HEADERS"] = headers
+				}
+				data, err := json.Marshal(map[string]any{"env": env})
+				if err != nil {
+					t.Fatal(err)
+				}
+				writeFile(t, filepath.Join(dir, "settings.json"), string(data))
+			}
+			writeSettings(n.defaultClaudeDir(), tc.userHeaders)
+			l := proto.ManagedLauncher{Name: "gateway", BaseURL: gateway.URL, APIKey: "launcher-key", Headers: tc.launcherHeaders}
+			if tc.profileHeaders != "" {
+				profile := t.TempDir()
+				writeSettings(profile, tc.profileHeaders)
+				l.Env = "CLAUDE_CONFIG_DIR=" + profile
+			}
+			if got := n.gatewayEnv(l)["HTTPS_PROXY"]; got != gateway.URL {
+				t.Errorf("HTTPS_PROXY = %q, want the inherited proxy", got)
+			}
+			if got := modelIDs(n.gatewayModels(t.Context(), l)); !slices.Equal(got, []string{"gateway-model"}) {
+				t.Errorf("discovered models = %v, want the gateway model", got)
+			}
+		})
+	}
+}
+
 func TestGatewayModelsUserAgent(t *testing.T) {
 	srv, got, _ := gatewayFixture(t)
 	n := gatewayNode(t, `{"env":{"`+gatewayDiscoveryVar+`":"1"}}`)
@@ -127,6 +184,8 @@ func TestGatewayModelsOnlyWhenDiscoveryIsOn(t *testing.T) {
 		{"set off", `{"env":{"` + gatewayDiscoveryVar + `":"0"}}`, l},
 		{"provider env turns it off", `{"env":{"` + gatewayDiscoveryVar + `":"1"}}`,
 			proto.ManagedLauncher{Name: "gw", BaseURL: srv.URL, APIKey: "sk-test", Env: gatewayDiscoveryVar + "=0"}},
+		{"provider env clears the gateway", `{"env":{"` + gatewayDiscoveryVar + `":"1"}}`,
+			proto.ManagedLauncher{Name: "gw", BaseURL: srv.URL, APIKey: "sk-test", Env: "ANTHROPIC_BASE_URL="}},
 		{"no key", `{"env":{"` + gatewayDiscoveryVar + `":"1"}}`, proto.ManagedLauncher{Name: "gw", BaseURL: srv.URL}},
 		// The user's settings carry another gateway's token: never sent to this one.
 		{"only another gateway's key", `{"env":{"` + gatewayDiscoveryVar + `":"1","ANTHROPIC_AUTH_TOKEN":"theirs","ANTHROPIC_API_KEY":"theirs"}}`,
@@ -148,6 +207,11 @@ func TestGatewayModelsOnlyWhenDiscoveryIsOn(t *testing.T) {
 	if got := n.gatewayModels(context.Background(), on); len(got) == 0 {
 		t.Fatal("provider env on: no models")
 	}
+	on.BaseURL = ""
+	on.Env += "\nANTHROPIC_BASE_URL=" + srv.URL + "/v1"
+	if got := n.gatewayModels(context.Background(), on); len(got) == 0 {
+		t.Fatal("provider env base URL: no models")
+	}
 }
 
 // A gateway that does not answer with a list adds nothing.
@@ -164,20 +228,6 @@ func TestGatewayModelsIgnoresAFailedList(t *testing.T) {
 
 // The gateway's models go after the CLI's list, without those it has already (by id or as an alias resolves, with or
 // without [1m]), so a list the CLI made from its cache of this gateway is not doubled.
-func TestWithGatewayModelsAddsWhatIsMissing(t *testing.T) {
-	cli := []proto.AgentModel{
-		{ID: "default", Default: true},
-		{ID: "opus", Resolved: "claude-opus-5-5[1m]"},
-		{ID: "claude-opus-4-8", Description: "From gateway"},
-	}
-	gw := []proto.AgentModel{{ID: "claude-opus-5-5"}, {ID: "claude-opus-4-8"}, {ID: "anthropic-compat/glm-5.3"}, {ID: "anthropic-compat/glm-5.3"}}
-	if got, want := modelIDs(withGatewayModels(cli, gw)), []string{"default", "opus", "claude-opus-4-8", "anthropic-compat/glm-5.3"}; !slices.Equal(got, want) {
-		t.Fatalf("got %v, want %v", got, want)
-	}
-	if got := withGatewayModels(cli, nil); len(got) != len(cli) {
-		t.Fatalf("nothing from the gateway: %v", modelIDs(got))
-	}
-}
 
 func TestLauncherModelsCarriesOnlyExactGatewayEvidence(t *testing.T) {
 	home := fakeCLIHome(t)
@@ -246,11 +296,3 @@ echo '{"type":"control_response","response":{"subtype":"success","request_id":"p
 }
 
 // Anthropic's own API is not a gateway: Claude Code asks it for no list, and neither does the node.
-func TestGatewayModelsSkipsAnthropicsOwnAPI(t *testing.T) {
-	for base, want := range map[string]bool{"https://api.anthropic.com": true, "https://API.Anthropic.com/v1": true,
-		"https://gw.example.com": false, "https://anthropic.example.com": false} {
-		if got := firstPartyHost(base); got != want {
-			t.Errorf("%s: %v", base, got)
-		}
-	}
-}

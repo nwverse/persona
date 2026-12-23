@@ -67,6 +67,16 @@ func TestUsageLimitReset(t *testing.T) {
 		// A date already past this year is next year's.
 		{"You've hit your weekly limit · resets Jan 2, 9am (UTC)", time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC),
 			time.Date(2027, 1, 2, 9, 0, 0, 0, time.UTC), true},
+		// Leap day: rolls into a leap year, stays valid in a leap year, and never fabricates Mar 1 in a non-leap year.
+		{"You've hit your weekly limit · resets Feb 29, 4pm (UTC)", time.Date(2027, 12, 30, 10, 0, 0, 0, time.UTC),
+			time.Date(2028, 2, 29, 16, 0, 0, 0, time.UTC), true},
+		{"You've hit your weekly limit · resets Feb 29, 4pm (UTC)", time.Date(2028, 2, 28, 10, 0, 0, 0, time.UTC),
+			time.Date(2028, 2, 29, 16, 0, 0, 0, time.UTC), true},
+		{"You've hit your weekly limit · resets Feb 29, 4pm (UTC)", time.Date(2028, 3, 1, 10, 0, 0, 0, time.UTC),
+			time.Time{}, false},
+		{"You've hit your weekly limit · resets Feb 29, 2027, 4pm (UTC)", at, time.Time{}, false},
+		{"You've hit your weekly limit · resets Feb 29, 2028, 4pm (UTC)", at,
+			time.Date(2028, 2, 29, 16, 0, 0, 0, time.UTC), true},
 		// No time zone: the clock of a machine the reader may not be on.
 		{"You've hit your usage limit. Try again at 3:05 PM.", at, time.Time{}, false},
 		{"Usage limit reached · limit resets 4:20pm", at, time.Time{}, false},
@@ -81,6 +91,28 @@ func TestUsageLimitReset(t *testing.T) {
 		}
 		if ok && got.Location() != time.UTC {
 			t.Errorf("UsageLimitReset(%q): %v is not UTC", c.text, got)
+		}
+	}
+}
+
+// A gateway names when an exhausted account is back; the bare clock form is the next such moment in UTC, the dated
+// form is read as written. Other words name no time.
+func TestGatewayAvailableAgain(t *testing.T) {
+	at := time.Date(2026, 11, 14, 15, 16, 0, 0, time.UTC)
+	for _, c := range []struct {
+		text string
+		want time.Time
+		ok   bool
+	}{
+		{"an account becomes available again at 15:48 UTC (in 32m)", time.Date(2026, 11, 14, 15, 48, 0, 0, time.UTC), true},
+		{"an account becomes available again at 09:00 UTC (in 17h44m)", time.Date(2026, 11, 15, 9, 0, 0, 0, time.UTC), true},
+		{"available again at 2026-11-17 04:03 UTC (in 2d12h)", time.Date(2026, 11, 17, 4, 3, 0, 0, time.UTC), true},
+		{"API Error: Rate limit reached", time.Time{}, false},
+		{"available again at 25:00 UTC", time.Time{}, false},
+	} {
+		got, ok := GatewayAvailableAgain(c.text, at)
+		if ok != c.ok || !got.Equal(c.want) {
+			t.Errorf("%q: %v %v, want %v %v", c.text, got, ok, c.want, c.ok)
 		}
 	}
 }

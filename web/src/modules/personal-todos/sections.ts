@@ -1,10 +1,13 @@
 // Pure helpers for Personal To-dos views (List / Board / Calendar) and custom section ordering,
 // validation (64-rune backend cap), and lightweight local persistence of empty custom sections (#19908 P4-15d).
+import { parseDayKey, startOfDay, type CalendarMode } from "../../lib/todo-calendar";
+import { TODO_BOARD_DUE_KEYS, type TodoBoardDue, type TodoBoardDueKey } from "../../lib/todo-board-wire";
 import { PERSONAL_TODO_SECTION_MAX, type PersonalTodo } from "./api";
 
 export type PersonalTodoViewMode = "list" | "board" | "calendar";
 
 const VIEW_STORAGE_KEY = "persona.personal-todos.view";
+const CALENDAR_MODE_KEY = "persona.personal-todos.calendar-mode";
 const SECTIONS_STORAGE_PREFIX = "persona.personal-todos.sections.";
 
 function storage(): Storage | undefined {
@@ -272,4 +275,74 @@ export function buildListSectionGroups(
   }
 
   return groups;
+}
+
+/** Whether `item` matches a search (D2, #24893): its title, notes, section or a checklist step has the query, case
+ *  ignored, the query's ends trimmed. An empty query matches everything. As the To-dos page, it only narrows what the
+ *  current filter shows; the filters' counts stay whole. */
+export function matchesPersonalSearch(item: PersonalTodo, query: string): boolean {
+  const q = query.trim().toLocaleLowerCase();
+  if (!q) return true;
+  const has = (text: string | undefined) => (text ?? "").toLocaleLowerCase().includes(q);
+  return has(item.title) || has(item.notes) || has(item.section) || (item.checklist ?? []).some((step) => has(step.title));
+}
+
+const CALENDAR_MODES: readonly CalendarMode[] = ["day", "week", "month", "year"];
+const isCalendarMode = (v: string | undefined | null): v is CalendarMode => CALENDAR_MODES.includes(v as CalendarMode);
+
+/** The calendar's level (D3, #24893): the address's (`/personal-todos/calendar/<mode>`), else the one last used, else
+ *  the month. */
+export function calendarModeAt(path: readonly string[]): CalendarMode {
+  if (path[0] === "calendar" && isCalendarMode(path[1])) return path[1];
+  const saved = storage()?.getItem(CALENDAR_MODE_KEY);
+  return isCalendarMode(saved) ? saved : "month";
+}
+
+/** The calendar's day: the address's (`/personal-todos/calendar/<mode>/<YYYY-MM-DD>`), else today. */
+export function calendarDayAt(path: readonly string[], now = Date.now()): number {
+  const day = path[0] === "calendar" && path[2] ? parseDayKey(path[2]) : undefined;
+  return day ?? startOfDay(now);
+}
+
+export function saveCalendarMode(mode: CalendarMode): void {
+  try {
+    storage()?.setItem(CALENDAR_MODE_KEY, mode);
+  } catch {
+    // the level is only a preference
+  }
+}
+
+/** One of the module's due buckets (#25804) as the list draws it: its items shown, in the module's order, and the
+ *  number its title shows. */
+export interface PersonalDueGroup {
+  key: TodoBoardDueKey;
+  items: PersonalTodo[];
+  count: number;
+}
+
+/**
+ * The module's due buckets joined to the items the list shows (`shown`, in its filter and search), as the To-dos page
+ * joins the board's (`consumeBoardDue`): in the module's order, an item not shown or already drawn skipped, a bucket
+ * this app does not know and one left empty dropped; its number is the module's count, or the items shown while a
+ * search narrows the list. Nothing is bucketed here. `rest` are the shown items no bucket names yet (one just added or
+ * moved, until the module's next read), drawn after the buckets as they are.
+ */
+export function buildDueGroups(
+  due: TodoBoardDue,
+  shown: readonly PersonalTodo[],
+  narrowed: boolean,
+): { groups: PersonalDueGroup[]; rest: PersonalTodo[] } {
+  const byId = new Map(shown.map((item) => [item.id, item] as const));
+  const drawn = new Set<string>();
+  const groups = due.groups.flatMap((group) => {
+    if (!TODO_BOARD_DUE_KEYS.includes(group.key)) return [];
+    const items = group.todo_ids.flatMap((id) => {
+      const item = byId.get(id);
+      if (!item || drawn.has(id)) return [];
+      drawn.add(id);
+      return [item];
+    });
+    return items.length ? [{ key: group.key, items, count: narrowed ? items.length : group.total_count }] : [];
+  });
+  return { groups, rest: shown.filter((item) => !drawn.has(item.id)) };
 }

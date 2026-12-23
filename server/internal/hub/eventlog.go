@@ -200,7 +200,7 @@ func (h *Hub) loadEventLog(ctx context.Context) {
 				err := json.Unmarshal(e.Body, &envelope)
 				if err == nil && envelope.Type == string(proto.HubUpdateEventType) {
 					var redacted []byte
-					redacted, err = envelope.redacted(h.userLang())
+					redacted, err = redactUpdateEnvelope(envelope, h.userLang())
 					if err == nil {
 						e.Body = stampEvent(redacted, e.Seq)
 					}
@@ -228,6 +228,25 @@ func resumeOf(r *http.Request) (stream string, after int64, resuming bool) {
 	stream = q.Get("event_stream")
 	after, err := strconv.ParseInt(q.Get("event_seq"), 10, 64)
 	return stream, after, stream != "" && err == nil
+}
+
+func (h *Hub) registerAndReplay(r *http.Request, c *client, hello wsHello) bool {
+	stream, after, resuming := resumeOf(r)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.socketUnavailableLocked(c) {
+		return false
+	}
+	audience := h.audienceLocked()
+	h.clients[c] = struct{}{}
+	audience.add(c)
+	if c.role == roleScoped || c.role == roleExtension {
+		c.sendJSON(hello)
+	} else {
+		h.helloLocked(c, hello, stream, after, resuming)
+	}
+	c.bootstrap.publish(c.out, false)
+	return true
 }
 
 // helloLocked queues the hello, which says where the client's stream stands (event_stream, event_seq) and whether it

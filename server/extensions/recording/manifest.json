@@ -1,0 +1,63 @@
+{
+  "manifest_version": 1,
+  "id": "recording",
+  "name": "Recording",
+  "description": "Recording HTTP API, capture live transcription, durable document writers and recovery background work. Bundled and off by default while the host module retains the legacy implementation.",
+  "version": "0.1.0",
+  "engines": {
+    "extension_protocol": 1
+  },
+  "runtime": {
+    "command": {
+      "linux-amd64": "bin/recording-linux-amd64",
+      "linux-arm64": "bin/recording-linux-arm64",
+      "darwin-amd64": "bin/recording-darwin-amd64",
+      "darwin-arm64": "bin/recording-darwin-arm64"
+    },
+    "rpc": "stdio",
+    "http": true
+  },
+  "activation_events": ["on_startup"],
+  "permissions": {
+    "hub": ["kb.read", "models"]
+  },
+  "contributes": {
+    "api": [
+      {
+        "id": "recording",
+        "prefix": "recordings",
+        "routes": [
+          "PUT /{id}",
+          "POST /{id}/minutes",
+          "POST /{id}/minutes/todos",
+          "PUT /{id}/title",
+          "POST /{id}/segments",
+          "POST /{id}/live",
+          "GET /{id}/live",
+          "POST /{id}/ask",
+          "PUT /{id}/private",
+          "POST /{id}/just-me",
+          "POST /{id}/followup",
+          "POST /{id}/handoff",
+          "POST /{id}/photos",
+          "DELETE /{id}/photos/{n}",
+          "PUT /{id}/audio",
+          "POST /{id}/audio/complete",
+          "POST /{id}/speakers",
+          "PUT /{id}/speakers/turns",
+          "POST /{id}/stop",
+          "POST /{id}/keep",
+          "PUT /{id}/attendance",
+          "GET /{id}/audio"
+        ],
+        "events": ["meeting_live"]
+      }
+    ],
+    "events": [
+      {
+        "id": "recording",
+        "subscribe": ["kb.changed"]
+      }
+    ]
+  }
+}

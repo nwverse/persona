@@ -1,3 +1,5 @@
+//go:build !node_shard || node_launcher
+
 package node
 
 import (
@@ -11,8 +13,6 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/proto"
 )
-
-const agySwitchConv = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeee0001"
 
 // writeAgySwitchTranscript writes a native Antigravity transcript.jsonl under ~/.gemini/antigravity-cli/brain/<conv>.
 func writeAgySwitchTranscript(t *testing.T, home, conv string, lines ...map[string]any) {
@@ -32,57 +32,6 @@ func writeAgySwitchTranscript(t *testing.T, home, conv string, lines ...map[stri
 	}
 }
 
-// withAgyLauncher registers agy in the shell launcher cache alongside any extra launchers.
-func withAgyLauncher(t *testing.T) {
-	t.Helper()
-	launcherCache.Lock()
-	oldAt, oldList := launcherCache.at, launcherCache.list
-	launcherCache.at = time.Now()
-	launcherCache.list = append(append([]proto.Launcher(nil), oldList...), proto.Launcher{Name: agyAgent, Agent: agyAgent})
-	launcherCache.Unlock()
-	t.Cleanup(func() {
-		launcherCache.Lock()
-		launcherCache.at, launcherCache.list = oldAt, oldList
-		launcherCache.Unlock()
-	})
-}
-
-// agyAgentRow builds a fake herdr snapshot entry for a terminal agy pane, optionally reporting a native conversation UUID.
-func agyAgentRow(status, pane, tab, ws, cwd, conv string) map[string]any {
-	row := agentOf(agyAgent, "", status, pane, tab, ws, cwd, agyAgent)
-	if conv != "" {
-		row["agent_session"] = map[string]any{
-			"source": "herdr:antigravity_cli",
-			"agent":  agyAgent,
-			"kind":   "id",
-			"value":  conv,
-		}
-	}
-	return row
-}
-
-// agyComesUp plays Antigravity CLI in pane w1:p1 when HERDR_AGENT=agy is typed into the shell.
-func agyComesUp(t *testing.T, f *fakeHerdr, cwd, conv string, up bool) func() []string {
-	t.Helper()
-	var cmds []string
-	f.after(func(c herdrCall) {
-		if c.Method != "pane.send_input" || str(c.Params["pane_id"]) != "w1:p1" {
-			return
-		}
-		typed := str(c.Params["text"])
-		if !strings.Contains(typed, "HERDR_AGENT=agy") {
-			return
-		}
-		cmds = append(cmds, typed)
-		if !up {
-			return
-		}
-		f.setScreens("w1:p1", "? for shortcuts\n", "? for shortcuts\n")
-		f.reply("session.snapshot", snapshot(nil, nil, []any{agyAgentRow(proto.StatusIdle, "w1:p1", "w1:t1", "w1", cwd, conv)}, nil))
-	})
-	return func() []string { return append([]string(nil), cmds...) }
-}
-
 func TestEngineSwitchClaudeToAgyOnNextMessage(t *testing.T) {
 	n, f, _, cwd, _ := switchNode(t, proto.StatusIdle, longTurn)
 	withAgyLauncher(t)
@@ -94,7 +43,7 @@ func TestEngineSwitchClaudeToAgyOnNextMessage(t *testing.T) {
 	if err := pick(t, n, map[string]any{"launcher": "agy", "model": "gemini-4-neon-high"}); err != nil {
 		t.Fatal(err)
 	}
-	ps := rowOf(t, n, sidA).PendingSwitch
+	ps := rowOf(t, n, sidA).PendingSwitchValue()
 	if ps == nil || ps.Launcher != "agy" || ps.Agent != "agy" || ps.Model != "gemini-4-neon-high" {
 		t.Fatalf("pending switch = %+v", ps)
 	}
@@ -356,5 +305,46 @@ func TestEngineSwitchToRemoteAgyDoesNotResumeLocalConversation(t *testing.T) {
 	got := cmds()
 	if len(got) != 1 || !strings.Contains(got[0], "agy --remote-agent") || strings.Contains(got[0], "--conversation") {
 		t.Fatalf("remote switch typed %v, want a fresh `agy --remote-agent` start", got)
+	}
+}
+
+func TestAgyParkedAndQuitStillOpenUseExtraAccountRoot(t *testing.T) {
+	n, _ := testNode(t)
+	defaultRoot := t.TempDir()
+	extraRoot := t.TempDir()
+	t.Setenv("ANTIGRAVITY_CLI_CONFIG_DIR", defaultRoot)
+	n.agyRoots.mu.Lock()
+	n.agyRoots.extra = []string{extraRoot}
+	n.agyRoots.mu.Unlock()
+
+	cwd := t.TempDir()
+	const conv = "bbbb1111-2222-4333-8444-555566667777"
+	agyTestFile(t, extraRoot, conv, `{"step_index":0,"type":"USER_INPUT","source":"USER_EXPLICIT","content":"extra account parked"}`+"\n")
+
+	wantLock := filepath.Join(extraRoot, "presence", conv+".lock")
+	held := false
+	oldProbe := agyPresenceLockProbe
+	t.Cleanup(func() { agyPresenceLockProbe = oldProbe })
+	agyPresenceLockProbe = func(path string) agyLockState {
+		if held && path == wantLock {
+			return agyLockHeld
+		}
+		return agyLockMissing
+	}
+
+	gotCwd, why := n.agyParked(t.Context(), agyAgent+"-"+conv, cwd)
+	if why != "" || gotCwd != cwd {
+		t.Fatalf("agyParked(extra root, unlocked) = (%q, %q), want (%q, \"\")", gotCwd, why, cwd)
+	}
+	if err := n.quitStillOpen(agyAgent+"-"+conv, agyAgent); err != nil {
+		t.Fatalf("quitStillOpen(extra root, unlocked) = %v, want nil", err)
+	}
+
+	held = true
+	if _, why := n.agyParked(t.Context(), agyAgent+"-"+conv, cwd); why != "an Antigravity process has it open" {
+		t.Fatalf("agyParked(extra root, locked) why = %q, want open refusal", why)
+	}
+	if err := n.quitStillOpen(agyAgent+"-"+conv, agyAgent); err == nil {
+		t.Fatal("quitStillOpen(extra root, locked) = nil, want open-conversation error")
 	}
 }

@@ -2,12 +2,9 @@ package node
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -18,29 +15,61 @@ import (
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/host"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/runtimerelay"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// specSum is what makes two starts the same: everything in it, Init (configuration, secrets) included.
-func specSum(s proto.PluginNodeStart) string {
-	s.LeaseSeconds = 0 // a renewal, not another start
-	b, _ := json.Marshal(s)
-	sum := sha256.Sum256(b)
-	return hex.EncodeToString(sum[:])
+func (ph *pluginHost) renewLease(r *pluginRun, seconds int, now time.Time) {
+	r.spec.LeaseSeconds = seconds
+	r.leaseUntil = r.runtimeRelay.RenewDeadline(nodekit.PluginLeaseDeadline(seconds, now))
+}
+func (ph *pluginHost) expireLocked(r *pluginRun, now time.Time) bool {
+	return r != nil && nodekit.PluginLeaseExpire(&r.expired, r.spec.Keep == extension.KeepAlways, r.leaseUntil, now)
 }
 
-func (ph *pluginHost) lease(s proto.PluginNodeStart) time.Time {
-	d := time.Duration(s.LeaseSeconds) * time.Second
-	if d <= 0 {
-		d = pluginLeaseDefault
+// stopProgram stops the child before its relay, once; replacement starts wait through stop.
+func (r *pluginRun) stopProgram() {
+	r.stopOnce.Do(func() {
+		if r.proc != nil {
+			r.proc.Stop()
+		}
+		_ = r.runtimeRelay.Close() // nil-safe: no relay unless agent_runtimes
+	})
+}
+
+// reapExpired starts first-owner process and relay shutdown off the caller's goroutine.
+func (ph *pluginHost) reapExpired(due []*pluginRun) {
+	for _, r := range due {
+		if ph.logf != nil {
+			ph.logf("plugin %s: the hub did not renew its lease; stopped until it is back", r.spec.ID)
+		}
+		go func(r *pluginRun) {
+			r.stopProgram()
+			ph.send("plugin.node.state", proto.PluginNodeState{ID: r.spec.ID, Version: r.spec.Version, Revision: r.spec.Revision, State: pluginLeaseExpired})
+		}(r)
 	}
-	return ph.now().Add(d)
 }
 
-// start runs s: nothing changes when it runs already as s says (the lease is renewed); another version or other
-// settings stop the one running first. A new version that does not come up within ReadyWithin is stopped, and the
-// version that ran before it is started again.
+// leaseCurrent snapshots id under ph.mu and reaps a newly expired run after unlocking; r, when supplied, must still be registered.
+func (ph *pluginHost) leaseCurrent(id string, r *pluginRun) (*pluginRun, bool) {
+	now := nodekit.PluginNow(ph.now)
+	ph.mu.Lock()
+	if r == nil {
+		r = ph.running[id]
+	}
+	var due []*pluginRun
+	if ph.expireLocked(r, now) {
+		due = append(due, r)
+	}
+	live := r != nil && !r.expired && ph.running[id] == r
+	ph.mu.Unlock()
+	ph.reapExpired(due)
+	return r, live
+}
+
+// start renews the same running start, replaces another version/settings, and rolls back a failed new version.
 func (ph *pluginHost) start(ctx context.Context, s proto.PluginNodeStart) (proto.PluginNodeState, error) {
 	ph.lifecycle.Lock()
 	defer ph.lifecycle.Unlock()
@@ -52,7 +81,7 @@ func (ph *pluginHost) start(ctx context.Context, s proto.PluginNodeStart) (proto
 	if err := checkProgram(proto.PluginNodeProgram{ID: s.ID, Version: s.Version}); err != nil {
 		return state, err
 	}
-	if _, ok := builtinPrograms[id]; ok && !builtinHandoffs[id] { // never a package: it is this process (builtin.go); a hand-off id may be replaced by an installed package (#16271)
+	if slices.Contains(builtinProgramIDs, id) && !builtinHandoffs[id] { // never a package: it is this process (builtin.go); a hand-off id may be replaced by an installed package (#16271)
 		return state, fmt.Errorf("plugin %s is built into personad", s.ID)
 	}
 	if s.Keep != extension.KeepLease && s.Keep != extension.KeepAlways {
@@ -63,11 +92,14 @@ func (ph *pluginHost) start(ctx context.Context, s proto.PluginNodeStart) (proto
 		state.State = pluginStateMissing
 		return state, nil
 	}
-	sum := specSum(s)
+	sum := nodekit.PluginSpecSum(s)
+	now := nodekit.PluginNow(ph.now)
 	ph.mu.Lock()
 	cur := ph.running[id]
+	// A late start is not a renewal: an expired current run is stopped and started fresh below.
+	ph.expireLocked(cur, now)
 	if cur != nil && cur.sum == sum && !cur.expired {
-		cur.leaseUntil = ph.lease(s)
+		ph.renewLease(cur, s.LeaseSeconds, now)
 		st, why := cur.proc.Status()
 		ph.mu.Unlock()
 		state.State, state.Error = st, why
@@ -95,7 +127,7 @@ func (ph *pluginHost) start(ctx context.Context, s proto.PluginNodeStart) (proto
 	if err != nil && before != nil {
 		// The new version did not come up: back to the one that ran (its package is still here).
 		ph.stop(id)
-		if _, rerr := ph.run(*before, specSum(*before)); rerr == nil {
+		if _, rerr := ph.run(*before, nodekit.PluginSpecSum(*before)); rerr == nil {
 			ph.logf("plugin %s: %s did not come up (%v); running %s again", s.ID, s.Version, err, before.Version)
 			return state, fmt.Errorf("%s 没有起来，退回了 %s：%v", s.Version, before.Version, err)
 		}
@@ -139,19 +171,27 @@ func (ph *pluginHost) run(s proto.PluginNodeStart, sum string) (*pluginRun, erro
 		}
 		spec.Env = append(spec.Env, k+"="+v)
 	}
-	// The macOS privacy attribution the node itself runs under, so a package that takes over a built-in program
-	// (#16271) names the same Full Disk Access program in its denial guide. Empty off darwin / when unknown. These
-	// PERSONA_* names are reserved (compat.ReservedEnv), so no manifest env can set or override them.
+	// macOS privacy attribution for the same Full Disk Access program; empty off darwin/unknown.
 	privacy := nodePrivacyValues()
 	spec.Env = append(spec.Env, nodePrivacyEnv(runtime.GOOS, privacy.via, privacy.program)...)
 	if s.HTTP {
 		spec.Socket = filepath.Join(ph.dir, s.StorageKey(), "run.sock")
 		spec.Env = append(spec.Env, "PERSONA_PLUGIN_SOCKET="+spec.Socket, "PERSONA_EXTENSION_SOCKET="+spec.Socket)
 	}
+	var rtRelay *runtimerelay.Relay
+	if s.AgentRuntimes {
+		if ph.runtimeRelayTarget == nil {
+			return nil, errors.New("plugin runtime relay target is unavailable")
+		}
+		relay, env, rerr := runtimerelay.StartForPlugin(id, s.StorageKey(), s.Revision, filepath.Join(ph.dir, s.StorageKey()), ph.runtimeRelayTarget(id))
+		if rerr != nil {
+			return nil, fmt.Errorf("plugin %s: runtime relay: %w", id, rerr)
+		}
+		rtRelay = relay
+		spec.Env = append(spec.Env, env...)
+	}
 	spec.Init = func(context.Context) (extension.InitializeParams, error) { return params, nil }
-	r := &pluginRun{spec: s, sum: sum, leaseUntil: ph.lease(s)}
-	// A program on a computer has no hub_api: it reaches the hub only through this connection, for the methods
-	// proto.PluginNodeHubMethod lists, which the hub answers with its extension's own scopes (plugin.node.hub_call).
+	r := &pluginRun{spec: s, sum: sum, leaseUntil: rtRelay.RenewDeadline(nodekit.PluginLeaseDeadline(s.LeaseSeconds, nodekit.PluginNow(ph.now))), runtimeRelay: rtRelay}
 	spec.Handle = ph.programCalls(r)
 	spec.OnEvent = func(event string, params json.RawMessage) {
 		ph.sendRun(r, "plugin.node.event", proto.PluginNodeEvent{ID: s.ID, Revision: s.Revision, Event: event, Params: proto.PluginNodeEventParams(params)})
@@ -176,21 +216,23 @@ func (ph *pluginHost) sendRun(r *pluginRun, event string, params any) {
 	}
 }
 
-// programCalls answers r's program's calls: the methods proto.PluginNodeHubMethod lists go to the hub, the rest are
-// unknown here.
+// programCalls relays closed-set NodeSafe methods to the hub and rejects the rest as unknown.
 func (ph *pluginHost) programCalls(r *pluginRun) func(context.Context, string, json.RawMessage) (any, error) {
 	return func(ctx context.Context, method string, params json.RawMessage) (any, error) {
-		if !proto.PluginNodeHubMethod(method) {
+		if !proto.PluginNodeRelayAllowed(method, r.spec.CallbackMethods) {
 			return nil, &rpc.Error{Code: extension.CodeUnknownMethod, Message: "unknown method " + method + " (not one a program on a computer may call)"}
 		}
-		return ph.hubCall(ctx, r, proto.PluginNodeHubCall{ID: r.spec.ID, Revision: r.spec.Revision, Method: method, Params: proto.PluginNodeHubCallParams(params)})
+		req, ok := proto.NewPluginNodeHubCall(r.spec.ID, r.spec.Revision, method, params, host.InvocationRun(ctx))
+		if !ok {
+			return nil, &rpc.Error{Code: extension.CodePermissionDenied, Message: method + ": missing host process run"}
+		}
+		return ph.hubCall(ctx, r, req)
 	}
 }
 
-// hubCall asks the hub on behalf of r's program, while it is the one running and its lease holds.
 func (ph *pluginHost) hubCall(ctx context.Context, r *pluginRun, p proto.PluginNodeHubCall) (any, error) {
+	_, active := ph.leaseCurrent(r.spec.ID.String(), r)
 	ph.mu.Lock()
-	active := ph.running[r.spec.ID.String()] == r && !r.expired
 	call := ph.hubCaller
 	ph.mu.Unlock()
 	if !active {
@@ -219,24 +261,40 @@ func (ph *pluginHost) stop(id string) {
 	ph.mu.Lock()
 	r := ph.running[id]
 	delete(ph.running, id)
+	if r != nil {
+		r.expired = true // a call that already holds the pointer must not pass a later expiry check
+	}
 	ph.mu.Unlock()
 	if r != nil {
-		r.proc.Stop()
+		r.stopProgram()
 	}
 }
 
 func (ph *pluginHost) renew(p proto.PluginNodeRenew) {
+	now := nodekit.PluginNow(ph.now)
 	ph.mu.Lock()
-	defer ph.mu.Unlock()
+	var due []*pluginRun
 	for _, id := range p.IDs {
-		if r := ph.running[id.String()]; r != nil && !r.expired {
-			r.spec.LeaseSeconds = p.LeaseSeconds
-			r.leaseUntil = ph.lease(r.spec)
+		r := ph.running[id.String()]
+		if r == nil {
+			continue
 		}
+		// A late renewal cannot revive the run; only a fresh start does.
+		if ph.expireLocked(r, now) {
+			due = append(due, r)
+			continue
+		}
+		if r.expired {
+			continue
+		}
+		ph.renewLease(r, p.LeaseSeconds, now)
 	}
+	ph.mu.Unlock()
+	ph.reapExpired(due)
 }
 
 func (ph *pluginHost) status() proto.PluginNodeStates {
+	ph.expireLeases() // the same deadline as calls and renewal, before reporting a process as running
 	ph.mu.Lock()
 	defer ph.mu.Unlock()
 	out := proto.PluginNodeStates{Programs: []proto.PluginNodeState{}}
@@ -253,27 +311,23 @@ func (ph *pluginHost) status() proto.PluginNodeStates {
 	return out
 }
 
-// callHandoff asks an installed package that has taken over a built-in program's id (#16271). ok is false when no
-// package of that id is running with a live lease, so the caller falls back to the built-in answer. When a package
-// is running, its raw answer and its error are returned exactly as the ordinary package path does, including RPC
-// error codes the package produced.
-func (ph *pluginHost) callHandoff(ctx context.Context, id, method string, params json.RawMessage) (json.RawMessage, bool, error) {
-	ph.mu.Lock()
-	r := ph.running[id]
-	// Snapshot the expiration flag under the same lock expireLeases writes it under; reading it after unlocking is a
-	// data race and can call a package that is being stopped instead of falling back to the built-in reader (#22643
-	// follow-up, Refs #16271).
-	expired := r == nil || r.expired
-	ph.mu.Unlock()
-	if expired {
+// callHandoff calls an installed package taking over a built-in id; ok=false means no live package, so the caller falls back.
+func (ph *pluginHost) callHandoff(ctx context.Context, p proto.PluginNodeCall) (json.RawMessage, bool, error) {
+	id := p.ID.String()
+	// Snapshot and expire under the same lock as the sweeper, before the next 30-second tick (#22643).
+	r, live := ph.leaseCurrent(id, nil)
+	if !live {
 		return nil, false, nil
+	}
+	if err := nodekit.PluginRevisionCurrent(r.spec.Version, r.spec.Revision, p); err != nil {
+		return nil, true, err
 	}
 	var out json.RawMessage
 	var callParams any
-	if len(params) > 0 {
-		callParams = params
+	if len(p.Params) > 0 {
+		callParams = json.RawMessage(p.Params)
 	}
-	if err := r.proc.Call(ctx, method, callParams, &out); err != nil {
+	if err := r.proc.Call(ctx, p.Method, callParams, &out); err != nil {
 		return nil, true, err
 	}
 	return out, true, nil
@@ -282,21 +336,22 @@ func (ph *pluginHost) callHandoff(ctx context.Context, id, method string, params
 func (ph *pluginHost) call(ctx context.Context, p proto.PluginNodeCall) (json.RawMessage, error) {
 	id := p.ID.String()
 	if builtinHandoffs[id] { // an installed package may take over this built-in id while it runs (#16271)
-		if out, ok, err := ph.callHandoff(ctx, id, p.Method, json.RawMessage(p.Params)); ok {
+		if out, ok, err := ph.callHandoff(ctx, p); ok {
 			return out, err
 		}
 	}
-	if _, ok := builtinPrograms[id]; ok { // cua, ego, imessage, iphone: in this process, always there (builtin.go)
+	if slices.Contains(builtinProgramIDs, id) { // cua, ego, imessage, iphone: in this process, always there (builtin.go)
 		ph.mu.Lock()
 		lcu := ph.lcu
 		ph.mu.Unlock()
 		return callBuiltin(ctx, id, p.Method, json.RawMessage(p.Params), lcu)
 	}
-	ph.mu.Lock()
-	r := ph.running[id]
-	ph.mu.Unlock()
-	if r == nil || r.expired {
+	r, live := ph.leaseCurrent(id, nil)
+	if !live {
 		return nil, &rpc.Error{Code: pluginNotRunning, Message: "plugin " + id + " is not running on this computer"}
+	}
+	if err := nodekit.PluginRevisionCurrent(r.spec.Version, r.spec.Revision, p); err != nil {
+		return nil, err
 	}
 	var out json.RawMessage
 	var params any
@@ -309,57 +364,32 @@ func (ph *pluginHost) call(ctx context.Context, p proto.PluginNodeCall) (json.Ra
 	return out, nil
 }
 
-// watchLeases stops the programs kept on a lease once it runs out (the hub has not been there for that long);
-// "always" ones go on. A hub that comes back starts them again (plugin.node.start).
+// watchLeases stops lease-kept programs when their lease runs out; "always" ones go on. A returning hub starts them again.
 func (ph *pluginHost) watchLeases() {
-	t := time.NewTicker(30 * time.Second)
-	defer t.Stop()
-	for range t.C {
-		ph.expireLeases()
-	}
+	nodekit.WatchPluginLeases(ph.expireLeases)
 }
 
 func (ph *pluginHost) expireLeases() {
-	now := ph.now()
+	now := nodekit.PluginNow(ph.now)
 	ph.mu.Lock()
 	var due []*pluginRun
 	for _, r := range ph.running {
-		if r.spec.Keep != extension.KeepAlways && !r.expired && now.After(r.leaseUntil) {
-			r.expired = true
+		if ph.expireLocked(r, now) {
 			due = append(due, r)
 		}
 	}
 	ph.mu.Unlock()
-	for _, r := range due {
-		ph.logf("plugin %s: the hub did not renew its lease; stopped until it is back", r.spec.ID)
-		r.proc.Stop()
-		ph.send("plugin.node.state", proto.PluginNodeState{ID: r.spec.ID, Version: r.spec.Version, Revision: r.spec.Revision, State: pluginLeaseExpired})
-	}
+	ph.reapExpired(due)
 }
 
-// dialPlugin connects stream id to plugin's HTTP socket (a program running here with http): the hub relays the app's
-// requests to it, WebSockets included (extmgr/extension_nodes.go, /api/v1/plugins/{id}/-/machines/{mid}/…).
+// dialPlugin connects stream id to the plugin's HTTP socket for the hub's relay.
 func (n *Node) dialPlugin(ctx context.Context, ph *pluginHost, id, plugin string) error {
-	ph.mu.Lock()
-	r := ph.running[plugin]
-	ph.mu.Unlock()
-	if r == nil || r.expired || !r.spec.HTTP {
+	r, live := ph.leaseCurrent(plugin, nil)
+	if !live || !r.spec.HTTP {
 		return &rpc.Error{Code: pluginNotRunning, Message: "plugin " + plugin + " serves no HTTP on this computer"}
 	}
 	if n.streams == nil {
 		return errors.New("plugin.node.dial: no streams on this connection")
 	}
-	var d net.Dialer
-	dctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
-	c, err := d.DialContext(dctx, "unix", r.proc.Spec().Socket)
-	if err != nil {
-		return &rpc.Error{Code: pluginNotRunning, Message: "plugin " + plugin + " is not answering on this computer"}
-	}
-	if err := n.streams.Open(id); err != nil {
-		_ = c.Close()
-		return err
-	}
-	n.streams.Start(id, c)
-	return nil
+	return nodekit.PluginDialHTTP(ctx, n.streams, r.proc.Spec().Socket, id, plugin)
 }

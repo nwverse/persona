@@ -43,6 +43,8 @@ A pending plan-approval card is reliable; `working` and a reply mentioning a pla
 
 Every path that closes a task has to apply the delivery rule, not only the judge's finish: a supervisor's `task_review accepted` used to close a task with an open draft PR while `done_needs_delivery` was on and the stage ledger already said "not in the running hub" (#6428). Set `completion_mode` to `draft` or `ready` when the task ends at a PR.
 
+An explicit completion mode is the planner's word, not evidence of code (#36757). Planners put `landed` or `verified` on operations and audit tasks ("published", "confirmed live"), and the PR requirement then left a finished task with no code unclosable except through an owner card. Ask for a PR only when the hub observes code: a bound repository, a named PR, a recorded change, code words in the goal or `done_when`, or a change in the Agent's directory. Fail closed when any of these cannot be read.
+
 Keep a reported wait independent from delivery evidence (#17256). A PR can merge while a task still waits for a
 decision, translation or publication window. Match the exact linked PR (and check its observed head) before treating
 an external wait as CI. Apply build observations to the linked PR under the stage lock so a delayed comparison
@@ -101,6 +103,14 @@ A satisfied dependency is another delivery projection, not an immutable fact. If
 leaves the prerequisite open, revalidate it at the readiness boundary and reopen only eligible unfinished, unstarted
 dependents into a new epoch. Completed prerequisites and started or completed dependents keep their old round.
 
+## Write nothing a closure guard reads between verification and the closure (#30444)
+
+An accepted review verifies the delivery first, then closes under a guard that compares what it verified with what is
+persisted (#18538). The stage book is one settings row that each manager writes whole from memory. Any write of it in
+between, even one that only keeps an advisory field such as the task's check, puts this manager's copy over a change
+another writer made meanwhile. The guard then finds nothing changed, and the other change is lost. Keep such evidence
+in the review itself, or keep it before the verification starts.
+
 ## A reported wait needs a durable wake
 
 A blocked report is a message, not a timer. Normalize a timed supervisor handoff into a date wait before testing
@@ -149,6 +159,11 @@ guard failures before the storage wrapper at the HTTP boundary. Keep a failed ap
 A deferred owner Pass may outlive the supervisor's delivery snapshot. Keep the delivery guard: a changed link set
 requires a fresh supervisor review, even if all new PRs are merged. Compare saved round times as instants with
 nanosecond precision; UTC string equality rejects equivalent offsets and fractional representations.
+
+Test Pass as the first request after a restart (#30850). A saved card can load before the in-memory task list. Read
+the task before deciding whether the card needs delivery verification. A missing host connection is not a failed
+save: leave the card open and tell the owner how to restore access. An inherited live gate can accept a confirmed
+merge with no applicable deployment target, never a failed lookup or an explicit verification commitment.
 
 ## Queue receipts must preserve the admitted reminder
 

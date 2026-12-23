@@ -8,6 +8,7 @@ import type {
 } from "../../spec/desktop-bridge.js";
 import { allowPinnedSessionRequest } from "./tls-pin.js";
 import type { HubPin } from "./tls-pin.js";
+import { parseDeepLink } from "./urls.js";
 
 /** Mode advertised over DesktopBridge.htmlSandbox when Electron Tier 1 guards are active. */
 export const HTML_SANDBOX_MODE = "electron-webrequest" as const;
@@ -48,6 +49,7 @@ const DETACHED_CSP_META = `<meta http-equiv="Content-Security-Policy" content="$
 
 const INLINE_DATA_IMAGE = /^data:image\/(?:png|gif|jpeg|jpg|webp|avif);base64,[A-Za-z0-9+/=\s]+$/i;
 const INLINE_DATA_FONT = /^data:font\/(?:woff2|woff|ttf|otf);base64,[A-Za-z0-9+/=\s]+$/i;
+const OPAQUE_MODULE_BLOB = /^blob:null\/[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 export const VALID_HTML_SANDBOX_VIEW_ID = /^[A-Za-z0-9_.:-]{1,128}$/;
 
 /** Structural subset of Electron's `WebFrameMain` for pure policy tests. */
@@ -131,7 +133,7 @@ export function isSandboxedFrame(
     }
     current = current.parent;
   }
-  return false;
+  return Boolean(current && current.parent !== null);
 }
 
 /**
@@ -183,9 +185,8 @@ export function isSandboxedSessionRequest(
 /**
  * Unified `webRequest.onBeforeRequest` verdict for the hub session (`hubPartition`).
  *
- * Sandboxed subframes are restricted to an allowlist (`about:srcdoc` subframe load and safe inline raster/font
- * `data:` subresources), unconditionally cancelling all network and local-file egress (`http:`, `https:`, `ws:`,
- * `wss:`, `file:`, `ftp:`, `blob:`, etc.). Non-sandboxed hub requests preserve existing SPKI pin restrictions.
+ * Sandboxed subframes may load `about:srcdoc` and inline raster/font data. Only the direct opaque Web bundle
+ * frame may also load local `blob:null` module scripts. Non-sandboxed hub requests keep their SPKI pin restrictions.
  */
 export function allowHubSessionRequest(
   details: BeforeRequestLike,
@@ -194,6 +195,11 @@ export function allowHubSessionRequest(
 ): boolean {
   if (isSandboxedSessionRequest(details, trackedIds)) {
     if (details.resourceType === "subFrame" && isAboutSrcdocURL(details.url)) return true;
+    if (details.resourceType === "script") {
+      const { frame } = details;
+      return frame?.parent?.parent === null && frame.origin === "null" && isAboutSrcdocURL(frame.url)
+        && frame.name === `${HTML_SANDBOX_FRAME_MARKER}web-bundle` && OPAQUE_MODULE_BLOB.test(details.url);
+    }
     return isAllowedInlineDataSubresource(details.url, details.resourceType);
   }
   return allowPinnedSessionRequest(details.url, pin);
@@ -218,16 +224,119 @@ export function allowDetachedSandboxRequest(
   return isAllowedInlineDataSubresource(details.url, details.resourceType);
 }
 
-/** Ensure a detached HTML document carries a strict offline CSP meta tag as defense-in-depth. */
+function isHtmlWhitespace(ch: number): boolean {
+  return ch === 0x20 || ch === 0x09 || ch === 0x0a || ch === 0x0c || ch === 0x0d;
+}
+
+/** Skip optional leading BOM, ASCII whitespace, HTML5 comments, and leading `<!DOCTYPE ...>` declarations. */
+function skipHtmlPrologue(html: string, start: number, allowDoctype: boolean): number {
+  let i = start;
+  const len = html.length;
+  if (i === 0 && html.charCodeAt(0) === 0xfeff) i++;
+  while (i < len) {
+    if (isHtmlWhitespace(html.charCodeAt(i))) {
+      i++;
+      continue;
+    }
+    if (html.startsWith("<!--", i)) {
+      if (html.startsWith("<!-->", i)) {
+        i += 5;
+        continue;
+      }
+      if (html.startsWith("<!--->", i)) {
+        i += 6;
+        continue;
+      }
+      const endMatch = /--!?>/g;
+      endMatch.lastIndex = i + 4;
+      const m = endMatch.exec(html);
+      if (!m) return len;
+      i = m.index + m[0].length;
+      continue;
+    }
+    if (allowDoctype && /^<!doctype\b/i.test(html.slice(i, i + 10))) {
+      // Per HTML5 DOCTYPE tokenization, the first `>` terminates the DOCTYPE regardless of quotes.
+      const gt = html.indexOf(">", i + 9);
+      if (gt === -1) return len;
+      i = gt + 1;
+      continue;
+    }
+    break;
+  }
+  return i;
+}
+
+/**
+ * If `html` at `start` starts with an opening `<tagName ...>` tag (following HTML5 attribute tokenization),
+ * return the index immediately after its closing `>`; otherwise return -1.
+ */
+function matchOpenTagEnd(html: string, start: number, tagName: string): number {
+  const len = html.length;
+  const prefixLen = 1 + tagName.length;
+  if (start + prefixLen >= len || html.charCodeAt(start) !== 0x3c) return -1;
+  if (html.slice(start + 1, start + prefixLen).toLowerCase() !== tagName) return -1;
+  const afterName = html.charCodeAt(start + prefixLen);
+  if (afterName !== 0x3e && afterName !== 0x2f && !isHtmlWhitespace(afterName)) return -1;
+
+  let state: "before_name" | "name" | "after_name" | "before_value" | "quoted" | "unquoted" = "before_name";
+  let quote = 0;
+  for (let i = start + prefixLen; i < len; i++) {
+    const ch = html.charCodeAt(i);
+    if (state === "before_name") {
+      if (isHtmlWhitespace(ch) || ch === 0x2f) continue;
+      if (ch === 0x3e) return i + 1;
+      state = "name";
+    } else if (state === "name") {
+      if (ch === 0x3e) return i + 1;
+      if (ch === 0x3d) state = "before_value";
+      else if (isHtmlWhitespace(ch)) state = "after_name";
+      // HTML5 §13.2.5.33 -> §13.2.5.40: '/' enters self-closing start tag state, so any
+      // following non-'>' character (including '=') reconsumes in before_attribute_name.
+      else if (ch === 0x2f) state = "before_name";
+    } else if (state === "after_name") {
+      if (isHtmlWhitespace(ch)) continue;
+      if (ch === 0x3d) state = "before_value";
+      else if (ch === 0x3e) return i + 1;
+      else if (ch === 0x2f) state = "before_name";
+      else state = "name";
+    } else if (state === "before_value") {
+      if (isHtmlWhitespace(ch)) continue;
+      if (ch === 0x22 || ch === 0x27) {
+        quote = ch;
+        state = "quoted";
+      } else if (ch === 0x3e) {
+        return i + 1;
+      } else {
+        state = "unquoted";
+      }
+    } else if (state === "quoted") {
+      if (ch === quote) state = "before_name";
+    } else {
+      // Unquoted HTML5 attribute values treat quotes as literal characters and terminate on whitespace or `>`.
+      if (isHtmlWhitespace(ch)) state = "before_name";
+      else if (ch === 0x3e) return i + 1;
+    }
+  }
+  return -1;
+}
+
+/** Ensure a detached HTML document always carries a strict offline CSP meta tag in its real head as defense-in-depth. */
 export function prepareDetachedHtmlDocument(html: string): string {
-  if (/http-equiv\s*=\s*["']?content-security-policy/i.test(html)) {
-    return html;
+  // Always inject DETACHED_CSP_META: browsers intersect multiple CSP meta tags, so untrusted HTML
+  // containing a permissive CSP (or literal `http-equiv=content-security-policy` text) cannot suppress ours.
+  const firstTag = skipHtmlPrologue(html, 0, true);
+  const headEnd = matchOpenTagEnd(html, firstTag, "head");
+  if (headEnd !== -1) {
+    return `${html.slice(0, headEnd)}${DETACHED_CSP_META}${html.slice(headEnd)}`;
   }
-  if (/<head(?:\s[^>]*)?>/i.test(html)) {
-    return html.replace(/<head(?:\s[^>]*)?>/i, match => `${match}${DETACHED_CSP_META}`);
-  }
-  if (/<html(?:\s[^>]*)?>/i.test(html)) {
-    return html.replace(/<html(?:\s[^>]*)?>/i, match => `${match}<head>${DETACHED_CSP_META}</head>`);
+  const htmlEnd = matchOpenTagEnd(html, firstTag, "html");
+  if (htmlEnd !== -1) {
+    const afterHtml = skipHtmlPrologue(html, htmlEnd, false);
+    const nestedHeadEnd = matchOpenTagEnd(html, afterHtml, "head");
+    if (nestedHeadEnd !== -1) {
+      return `${html.slice(0, nestedHeadEnd)}${DETACHED_CSP_META}${html.slice(nestedHeadEnd)}`;
+    }
+    return `${html.slice(0, htmlEnd)}<head>${DETACHED_CSP_META}</head>${html.slice(htmlEnd)}`;
   }
   return `<!doctype html><html><head><meta charset="utf-8">${DETACHED_CSP_META}</head><body>${html}</body></html>`;
 }
@@ -248,7 +357,9 @@ export function isAllowedBridgeOpenURL(raw: string): boolean {
     return false;
   }
   if (parsed.username || parsed.password) return false;
-  return parsed.protocol === "https:" || parsed.protocol === "persona:";
+  if (parsed.protocol === "https:") return true;
+  if (parsed.protocol === "persona:") return parseDeepLink(raw)?.kind === "open";
+  return false;
 }
 
 function parseBounds(value: unknown): DesktopHtmlSandboxBounds | undefined {

@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/telemetry"
 	"github.com/nwverse/persona/server/internal/webasset"
 )
 
@@ -45,11 +46,19 @@ var webDist embed.FS
 // dir's files revalidate by their Last-Modified; the built-in copy's have no modification time, so they carry an ETag
 // of their content (rootTags).
 func webApp(dir string) http.Handler {
+	return webAppWithIdentity(dir, nil)
+}
+
+func webAppWithIdentity(dir string, identity func(*http.Request) *indexSignInMeta) http.Handler {
 	embedded, _ := fs.Sub(webDist, "webdist")
-	return webFrom(dir, embedded)
+	return webFromWithIdentity(dir, embedded, identity)
 }
 
 func webFrom(dir string, embedded fs.FS) http.Handler {
+	return webFromWithIdentity(dir, embedded, nil)
+}
+
+func webFromWithIdentity(dir string, embedded fs.FS, identity func(*http.Request) *indexSignInMeta) http.Handler {
 	tags := &rootTags{}
 	var hasEmbedded bool
 	var embeddedAt time.Time
@@ -123,7 +132,7 @@ func webFrom(dir string, embedded fs.FS) http.Handler {
 			w.Header().Set("Content-Security-Policy", htmlRuntimeWorkerCSP)
 		}
 		if file == "index.html" {
-			serveIndex(w, r, site, builtIn, tags)
+			serveIndex(w, r, site, builtIn, tags, identity)
 			return
 		}
 		if builtIn && asset && brotliWanted(r) && serveBrotli(w, r, site, name) {
@@ -394,7 +403,7 @@ func htmlRuntimeWorker(name string) bool {
 	return strings.HasPrefix(name, "assets/html-runtime.worker-") && strings.HasSuffix(name, ".js") && !strings.Contains(strings.TrimPrefix(name, "assets/"), "/")
 }
 
-func serveIndex(w http.ResponseWriter, r *http.Request, site fs.FS, builtIn bool, tags *rootTags) {
+func serveIndex(w http.ResponseWriter, r *http.Request, site fs.FS, builtIn bool, tags *rootTags, identity func(*http.Request) *indexSignInMeta) {
 	b, err := fs.ReadFile(site, "index.html")
 	if err != nil {
 		http.NotFound(w, r)
@@ -405,9 +414,21 @@ func serveIndex(w http.ResponseWriter, r *http.Request, site fs.FS, builtIn bool
 		mod = st.ModTime()
 	}
 	w.Header().Add("Vary", "X-Forwarded-Prefix")
-	prefix := forwardedPrefix(r)
+	if telemetry.EnvelopesOn() { // the web app's Sentry SDK may profile its own page (docs/web/web.md "Sentry SDK")
+		w.Header().Set("Document-Policy", "js-profiling")
+	}
+	prefix := webasset.ForwardedPrefix(r)
 	body := withBase(b, prefix)
-	if builtIn {
+	if identity != nil {
+		w.Header().Add("Vary", "Accept-Language")
+		if meta := identity(r); meta != nil {
+			body = withSignInIdentity(body, meta)
+		}
+		// Dynamic sign-in identity can change without changing index.html's disk mtime: key revalidation
+		// on the rendered content ETag so look/name updates never receive a stale 304.
+		mod = time.Time{}
+		setETag(w, r, contentTag(body), int64(len(body)), "index.html")
+	} else if builtIn {
 		tag, ok := contentTag(body), true
 		if prefix == "" {
 			tag, ok = tags.of(site, "index.html")
@@ -417,35 +438,6 @@ func serveIndex(w http.ResponseWriter, r *http.Request, site fs.FS, builtIn bool
 		}
 	}
 	http.ServeContent(w, r, "index.html", mod, bytes.NewReader(body))
-}
-
-// maxPrefix bounds X-Forwarded-Prefix: a proxy's sub-path is a few short segments.
-const maxPrefix = 256
-
-// forwardedPrefix is the sub-path a reverse proxy serves the hub under, from its X-Forwarded-Prefix ("/persona",
-// trailing slashes dropped), or "" at the root. Only plain path segments count: no dot segments, nothing that could
-// leave the attribute (quotes, angle brackets, spaces, control characters, percent escapes); anything else is ignored.
-func forwardedPrefix(r *http.Request) string {
-	v := r.Header.Get("X-Forwarded-Prefix")
-	if v == "" || len(v) > maxPrefix || v[0] != '/' {
-		return ""
-	}
-	p := strings.TrimRight(v, "/")
-	if p == "" {
-		return ""
-	}
-	for _, seg := range strings.Split(p[1:], "/") {
-		if seg == "" || seg == "." || seg == ".." {
-			return ""
-		}
-		for i := 0; i < len(seg); i++ {
-			c := seg[i]
-			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '-' || c == '_' || c == '.' || c == '~') {
-				return ""
-			}
-		}
-	}
-	return p
 }
 
 // baseTag is index.html's <base> as web/index.html writes it (and Vite keeps it).

@@ -59,6 +59,8 @@ type meshNode struct {
 	// failWatch: the next session.watch calls of a session that fail (a node still starting).
 	pushWatchedOnly bool
 	failWatch       map[string]int
+	// codexBlocked: the codex_dirs_blocked of each node.configure that named it, in order.
+	codexBlocked [][]string
 }
 
 type whoAt struct {
@@ -237,6 +239,24 @@ func (f *meshNode) handle(method string, params json.RawMessage) (any, error) {
 		return map[string]any{"listening": true}, nil
 	case "claude.dirs.list":
 		return map[string]any{"dirs": []proto.ClaudeDir{{Path: "/home/user/.automation/claude-a", Sessions: 1}}}, nil
+	case "node.configure":
+		var c struct {
+			CodexBlocked *[]string `json:"codex_dirs_blocked"`
+		}
+		_ = json.Unmarshal(params, &c)
+		if c.CodexBlocked != nil {
+			f.codexBlocked = append(f.codexBlocked, *c.CodexBlocked)
+		}
+	case "codex.dirs.list":
+		var blocked []string
+		if len(f.codexBlocked) > 0 {
+			blocked = f.codexBlocked[len(f.codexBlocked)-1]
+		}
+		dirs := []proto.CodexDir{{Path: "/home/user/.codex", Default: true, Source: "default"}}
+		for _, d := range []string{"/home/user/.codex-work", "/home/user/multica_workspaces_1/w/i/codex-home"} {
+			dirs = append(dirs, proto.CodexDir{Path: d, Source: "found", Blocked: proto.CodexDirBlocked(d, "/home/user", blocked)})
+		}
+		return map[string]any{"dirs": dirs}, nil
 	}
 	return map[string]any{}, nil
 }
@@ -417,8 +437,7 @@ func (mh *testHub) do(t *testing.T, method, path, token, body string) (int, []by
 	t.Helper()
 	req, err := http.NewRequest(method, mh.srv.URL+path, strings.NewReader(body))
 	meshNoError(t, err)
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Content-Type", "application/json")
+	req.Header = http.Header{"Authorization": {"Bearer " + token}, "X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}, "Content-Type": {"application/json"}}
 	resp, err := insecureClient.Do(req)
 	if err != nil {
 		t.Fatalf("%s %s: %v", method, path, err)
@@ -500,7 +519,7 @@ func dialApp(t *testing.T, mh *testHub, token string) *app {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	conn, _, err := websocket.Dial(ctx, "wss"+strings.TrimPrefix(mh.srv.URL, "https")+"/api/v1/ws",
-		&websocket.DialOptions{HTTPClient: insecureClient, HTTPHeader: http.Header{"Authorization": {"Bearer " + token}}})
+		&websocket.DialOptions{HTTPClient: insecureClient, HTTPHeader: http.Header{"Authorization": {"Bearer " + token}, "X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}}})
 	if err != nil {
 		t.Fatalf("app dial: %v", err)
 	}
@@ -607,7 +626,7 @@ func TestMeshDuplicateLink(t *testing.T) {
 	b := startTestHub(t, hubB, "Office", nil, nil)
 	pairHubs(t, a, b)
 	kept := a.h.peerLinkTo(hubB)
-	meshEqual(t, "preferred dialer", kept.dialer, hubA)
+	meshEqual(t, "preferred dialer", kept.Dialer, hubA)
 	row, _ := b.h.pairedWith(hubA)
 	token, err := b.h.openKey(row.Token)
 	meshNoError(t, err)
@@ -620,7 +639,7 @@ func TestMeshDuplicateLink(t *testing.T) {
 		t.Fatal("the second link was served")
 	}
 	time.Sleep(200 * time.Millisecond)
-	if a.h.peerLinkTo(hubB) != kept || b.h.peerLinkTo(hubA) == nil || b.h.peerLinkTo(hubA).dialer != hubA {
+	if a.h.peerLinkTo(hubB) != kept || b.h.peerLinkTo(hubA) == nil || b.h.peerLinkTo(hubA).Dialer != hubA {
 		t.Fatal("the link the smaller hub_id dialed did not stay")
 	}
 }

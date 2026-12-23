@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -87,7 +88,7 @@ func (e *edge) serveControl(c net.Conn) {
 		}
 		registered = true // the external slot now owns the socket
 	case MsgHold, MsgUnhold:
-		req := holdReq{hold: m.T == MsgHold, done: make(chan error, 1)}
+		req := holdReq{hold: m.T == MsgHold, kind: m.Kind, done: make(chan error, 1)}
 		select {
 		case e.holds <- req:
 			err = <-req.done
@@ -131,16 +132,23 @@ func (e *edge) controlResult(err error) Msg {
 }
 
 func (e *edge) status() Msg {
+	var replaced bool
+	if e.startFile != nil {
+		current, err := os.Stat(e.o.Binary)
+		replaced = err == nil && !os.SameFile(e.startFile, current)
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	gate := e.o.AdmitStart != nil && e.o.AdmitSwitch != nil
-	st := Msg{T: MsgStatus, Proto: Proto, Edge: e.o.Version, RecoveryGate: gate, Controlled: gate,
-		ExternalSlots: e.o.ExternalSlots, Held: e.held}
+	st := Msg{T: MsgStatus, Proto: Proto, Edge: e.o.Version, EdgeReplaced: replaced, RecoveryGate: gate,
+		ClientCompatOverride: gate, Controlled: gate,
+		EdgeRefresh: e.canRefresh(), ExternalSlots: e.o.ExternalSlots, Held: e.held}
 	if gate && e.o.ClaimActivationRollback != nil && e.o.RestoreUpdate != nil {
 		st.CutoverProto = CutoverProto
 	}
 	if p := e.active; p != nil {
 		h := p.helloMsg()
+		st.NativeIdle = h.NativeIdle
 		st.Version, st.Build, st.PID, st.Slot, st.Binary = h.Version, h.Build, h.PID, p.name, p.binary
 		if p.cmd != nil && p.cmd.Process != nil {
 			st.PID = p.cmd.Process.Pid

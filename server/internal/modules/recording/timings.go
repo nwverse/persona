@@ -27,6 +27,8 @@ type timings struct {
 	interimShown     time.Duration // GET …/live shows a caption at most this old
 	finalEvery       time.Duration // the final passes are looked at this often (and when kicked)
 	finalGapWait     time.Duration // the final pass waits at most this long after the complete upload for gaps
+	replaySecond     time.Duration // the final pass's wall time per second of audio: its job's speed is a second over this
+	liveEvery        time.Duration // the least time between two meeting_live events of one recording (meeting_events.go)
 	stopGrace        time.Duration // a recorder told to stop (meeting_stop.go) has this long to end before the hub ends it
 	guardEvery       time.Duration // the reminders while a meeting records are looked at this often (meeting_guard.go)
 	guardAutoEnd     time.Duration // with the auto-end on, a quiet reminder nobody answered ends the meeting this long after
@@ -56,6 +58,7 @@ func defaultTimings() timings {
 		jobIdle: time.Minute, jobAwayIdle: 10 * time.Second, jobStall: 30 * time.Second, jobDoneWait: 5 * time.Minute,
 		echoHoldMost: 3 * time.Minute, hubSegmentsEvery: 15 * time.Second, hubTick: 250 * time.Millisecond,
 		interimShown: 10 * time.Second, finalEvery: time.Minute, finalGapWait: 30 * time.Minute, stopGrace: 30 * time.Second,
+		replaySecond: 250 * time.Millisecond, liveEvery: time.Second, // replaySecond: the final pass at four times real time
 		guardEvery: 5 * time.Second, guardAutoEnd: 10 * time.Minute, guardKeep: time.Hour,
 		finalRetries:            []time.Duration{time.Minute, 5 * time.Minute},
 		finalUnreachableRetries: []time.Duration{time.Minute, 5 * time.Minute, 15 * time.Minute, 30 * time.Minute, time.Hour},
@@ -68,20 +71,17 @@ func defaultTimings() timings {
 // defaults are defaultTimings, made once: read only.
 var defaults = defaultTimings()
 
-// tm are the module's times now: the defaults with what the core's Host.Timings overrides at the moment (a test may
-// change them between calls).
+// tm are the module's times now: the defaults with what the injected knobs override at the moment (a test may change
+// them between calls).
 func (s *Recordings) tm() timings {
-	if s.h == nil {
-		return defaults
-	}
-	one, lists := s.h.Timings()
+	one, lists := s.knobs.Timings()
 	if len(one) == 0 && len(lists) == 0 {
 		return defaults
 	}
 	return timingsWith(one, lists, nil)
 }
 
-// byName are tm's times by their names, which Host.Timings uses.
+// byName are tm's times by their names, which the knobs use.
 func (tm *timings) byName() map[string]*time.Duration {
 	return map[string]*time.Duration{
 		"audioStartWait": &tm.audioStartWait, "audioAckEvery": &tm.audioAckEvery, "audioPingEvery": &tm.audioPingEvery,
@@ -89,6 +89,7 @@ func (tm *timings) byName() map[string]*time.Duration {
 		"jobReadyWait": &tm.jobReadyWait, "jobIdle": &tm.jobIdle, "jobAwayIdle": &tm.jobAwayIdle, "jobStall": &tm.jobStall,
 		"jobDoneWait": &tm.jobDoneWait, "echoHoldMost": &tm.echoHoldMost, "hubSegmentsEvery": &tm.hubSegmentsEvery,
 		"hubTick": &tm.hubTick, "interimShown": &tm.interimShown, "finalEvery": &tm.finalEvery, "finalGapWait": &tm.finalGapWait,
+		"replaySecond": &tm.replaySecond, "liveEvery": &tm.liveEvery,
 		"stopGrace": &tm.stopGrace, "guardEvery": &tm.guardEvery, "guardAutoEnd": &tm.guardAutoEnd, "guardKeep": &tm.guardKeep,
 		"liveAhead": &tm.liveAhead, "replayAhead": &tm.replayAhead, "askHold": &tm.askHold, "askLiveWait": &tm.askLiveWait,
 		"askTimeout": &tm.askTimeout, "askLivePoll": &tm.askLivePoll, "askRoomPoll": &tm.askRoomPoll, "askRoomWait": &tm.askRoomWait,

@@ -8,28 +8,11 @@ import (
 	"reflect"
 	"slices"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
 )
-
-type countingBlockerQueueStore struct {
-	*memBlockerQueueStore
-	sweeps atomic.Int32
-}
-
-func newCountingBlockerQueueStore() *countingBlockerQueueStore {
-	return &countingBlockerQueueStore{
-		memBlockerQueueStore: newMemBlockerQueueStore(),
-	}
-}
-
-func (c *countingBlockerQueueStore) TaskPlansQueued(ctx context.Context, now time.Time) ([]db.TaskPlanRow, error) {
-	c.sweeps.Add(1)
-	return c.memBlockerQueueStore.TaskPlansQueued(ctx, now)
-}
 
 func TestTodosV2BlockerExternalPRCaseInsensitiveFastPath(t *testing.T) {
 	cases := []struct {
@@ -94,7 +77,7 @@ func TestTodosV2BlockerExternalPRCaseInsensitiveFastPath(t *testing.T) {
 }
 
 func TestTodosV2BlockerBatchUnblockDeduplicatesSweep(t *testing.T) {
-	st := newCountingBlockerQueueStore()
+	st := newMemBlockerQueueStore()
 	s, _ := newQuietServiceOn(t, st)
 	s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
 	s.briefsOptional = true
@@ -172,32 +155,5 @@ func TestTodosV2BlockerBatchUnblockDeduplicatesSweep(t *testing.T) {
 	}
 	if gotSweeps := st.sweeps.Load(); gotSweeps != perSweep {
 		t.Fatalf("expected 1 immediate sweep (%d queries) on single DELETE unblock, got %d", perSweep, gotSweeps)
-	}
-}
-
-func TestTodosV2BlockerConsistencyFlagOffNoSideEffects(t *testing.T) {
-	st := newCountingBlockerQueueStore()
-	f := newFakeHub().withMachine()
-	s := newServiceOn(t, f, st)
-	s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
-	s.briefsOptional = true
-
-	setTodosV2Enabled(t, s, false)
-	ctx := context.Background()
-	td := mustCreateTodo(t, ctx, s, "Flag off task", "No side effects")
-
-	w := doBlockerHTTP(s, http.MethodDelete, "/api/v1/todos/"+td.ID+"/blockers/blk_any", "full", "")
-	if w.Code != http.StatusConflict {
-		t.Fatalf("expected 409 when todos_v2=false, got %d body=%s", w.Code, w.Body.String())
-	}
-	sum, err := s.reconcileTodoBlockersForPR(ctx, TodoPRStatus{
-		URL:   "https://github.com/example/repo/pull/42",
-		State: "merged",
-	})
-	if err != nil || sum.Evaluated != 0 || len(sum.UnblockedTodoIDs) != 0 {
-		t.Fatalf("expected zero-op reconcile when todos_v2=false, got sum=%+v err=%v", sum, err)
-	}
-	if got := st.sweeps.Load(); got != 0 {
-		t.Fatalf("expected 0 sweeps when todos_v2=false, got %d", got)
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/attachments"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -64,81 +65,6 @@ func newFakeFiles(f *fakeHub, on map[string][]byte) *fakeFiles {
 		return proto.UploadedFile{Path: "/home/me/.persona/uploads/terminal/2026-11-09/ab12-" + strings.TrimPrefix(p.UploadID, "u")}, nil
 	})
 	return ff
-}
-
-// The tools take only absolute paths, at most attachmentsMost, repeats dropped.
-func TestCleanAttachments(t *testing.T) {
-	got, err := cleanAttachments([]string{" /a.png ", "/a.png", "~/b.txt"})
-	if err != nil || len(got) != 2 || got[0] != "/a.png" || got[1] != "~/b.txt" {
-		t.Fatalf("%q %v", got, err)
-	}
-	if _, err := cleanAttachments([]string{"notes.txt"}); err == nil {
-		t.Fatal("a relative path should be refused")
-	}
-	many := make([]string, attachmentsMost+1)
-	for i := range many {
-		many[i] = "/f" + string(rune('a'+i))
-	}
-	if _, err := cleanAttachments(many); err == nil {
-		t.Fatal("too many should be refused")
-	}
-}
-
-func TestCleanAttachmentsAcceptsOnlyAbsoluteRemotePaths(t *testing.T) {
-	valid := []string{
-		"/tmp/photo.jpg", `C:\Users\example\AppData\Local\Temp\photo-20261203-003848.jpg`,
-		"E:/uploads/photo.jpg", `\\server\share\photo.jpg`, `\\server\share`, "~/a.jpg", `~\b.jpg`,
-	}
-	if got, err := cleanAttachments(valid); err != nil || !slices.Equal(got, valid) {
-		t.Fatalf("cleanAttachments = %q, %v", got, err)
-	}
-	for _, bad := range []string{
-		"", " \t ", "photo.jpg", "../photo.jpg", "C:photo.jpg", "C:", `\photo.jpg`, `C:\`, `\\server`,
-		`\\server\\share\photo.jpg`, `\\?\C:\Temp\photo.jpg`, `\\.\share\photo.jpg`,
-		"\nC:/photo.jpg", "C:/bad\rphoto.jpg", "C:/bad\x00photo.jpg", "C:/photo.jpg\r",
-		`C:\uploads\..\photo.jpg`, `C:/uploads/../photo.jpg`, `\\server\share\..\photo.jpg`,
-		`C:\uploads\.. \photo.jpg`, `~\uploads\..\photo.jpg`,
-	} {
-		if _, err := cleanAttachments([]string{bad}); err == nil {
-			t.Errorf("cleanAttachments accepted %q", bad)
-		}
-	}
-}
-
-func TestWindowsAttachmentRulesPreserveDirectoryAndTextBoundaries(t *testing.T) {
-	r := attachmentRules{
-		home:    `C:\Users\example`,
-		uploads: "C:/Users/example/.persona/uploads/",
-		self:    "conv1",
-		said:    func() string { return `See E:/tmp/exact.jpg and ~\docs\report.txt and \\server\share\scan.jpg.bak` },
-	}
-	for _, allowed := range []string{
-		`c:/Users/example/.persona/uploads//photo.jpg`, `\\server\share\conv1\images\photo.jpg`,
-		`E:\tmp\exact.jpg`, `C:\Users\example\docs\report.txt`, `~/docs/report.txt`, `\\server\share\scan.jpg.bak`,
-	} {
-		if !r.given(allowed) {
-			t.Errorf("attachment rules refused %q", allowed)
-		}
-	}
-	for _, bad := range []string{
-		`C:\Users\example\.persona\uploads-other\photo.jpg`, `\\server\share\conv2\images\photo.jpg`,
-		`\\server\share\conv1\images\..\photo.jpg`, `~\docs\..\report.txt`,
-		`\\server\share\scan.jpg`, `E:\tmp\exact`, `/tmp/exact.jpg`,
-	} {
-		if r.given(bad) {
-			t.Errorf("attachment rules accepted %q", bad)
-		}
-	}
-	if got := r.resolve(`~\docs/report.txt`); got != `C:\Users\example\docs\report.txt` {
-		t.Errorf("resolved Windows home path = %q", got)
-	}
-	if got := r.resolve(`\\server\share\folder//photo.jpg`); got != `\\server\share\folder\photo.jpg` {
-		t.Errorf("resolved UNC path = %q", got)
-	}
-	unix := attachmentRules{home: "/home/example", said: func() string { return `~\docs\report.txt` }}
-	if unix.given("/home/example/docs/report.txt") {
-		t.Error("a POSIX filename containing a backslash must not authorize a different file")
-	}
 }
 
 func TestWindowsAttachmentsAreCopiedAndReplacedInAgentText(t *testing.T) {
@@ -209,7 +135,7 @@ func TestAttachmentsOnTheSameComputerAreNotCopied(t *testing.T) {
 func TestAttachmentsAreCopiedToAnotherComputer(t *testing.T) {
 	s, f := newTaskService(t)
 	f.sessions["server"] = nil
-	big := make([]byte, attachmentMostBytes+1)
+	big := make([]byte, attachments.MostBytes+1)
 	ff := newFakeFiles(f, map[string][]byte{"/x/conv1/images/1.png": []byte("png-bytes"), "/tmp/n-20261109-120000.txt": []byte("SECRET"), "/tmp/big.bin": big})
 	h := s.handAttachments(context.Background(), "server", "box", []string{"/x/conv1/images/1.png", "/tmp/n-20261109-120000.txt", "/tmp/gone.txt", "/tmp/big.bin"}, nil)
 	if !h.Copied || len(h.Pictures) != 1 || len(h.Files) != 1 || len(h.Missing) != 2 {
@@ -320,5 +246,26 @@ func TestMentionedAttachments(t *testing.T) {
 	got := s.mentionedAttachments(context.Background(), "server", "conv1", text, []string{"/x/other.png"})
 	if strings.Join(got, ",") != "/x/conv1/images/1.png,/tmp/a-20261109-120000.txt" {
 		t.Fatalf("%q", got)
+	}
+}
+
+func TestMissingAttachmentDetailFollowsUserLanguage(t *testing.T) {
+	for _, tt := range []struct{ locale, want string }{
+		{"en", "/tmp/missing.txt (no such file)"},
+		{"zh-Hans", "/tmp/missing.txt（no such file）"},
+		{"ja", "/tmp/missing.txt（no such file）"},
+	} {
+		t.Run(tt.locale, func(t *testing.T) {
+			s, f := newTaskService(t)
+			f.mu.Lock()
+			f.hello.Locale = tt.locale
+			f.sessions["server"] = nil
+			f.mu.Unlock()
+			newFakeFiles(f, nil)
+			h := s.handAttachments(context.Background(), "server", "box", []string{"/tmp/missing.txt"}, nil)
+			if len(h.Missing) != 1 || h.Missing[0] != tt.want {
+				t.Fatalf("missing detail: %v want %s", h.Missing, tt.want)
+			}
+		})
 	}
 }

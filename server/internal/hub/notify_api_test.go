@@ -3,170 +3,125 @@ package hub
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extwire"
+	"github.com/nwverse/persona/server/internal/hub/pushburst"
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-func TestNotifyRequestValidate(t *testing.T) {
-	long := strings.Repeat("长", notifyTitleMost+1)
-	for _, tc := range []struct {
-		name, body, err, level string
-	}{
-		{"default level", `{"title":"t"}`, "", levelActive},
-		{"time-sensitive", `{"body":"b","level":"time-sensitive"}`, "", levelTimeSensitive},
-		{"empty", `{"title":"  ","body":""}`, "title or body is required", ""},
-		{"critical refused", `{"title":"t","level":"critical"}`, "level must be", ""},
-		{"passive refused", `{"title":"t","level":"passive"}`, "level must be", ""},
-		{"session without machine", `{"title":"t","session_id":"s"}`, "go together", ""},
-		{"title too long", `{"title":"` + long + `"}`, "too long", ""},
-		{"id too long", `{"title":"t","id":"` + strings.Repeat("x", notifyIDMost+1) + `"}`, "too long", ""},
-		{"ui too long", `{"title":"t","ui":"` + strings.Repeat("u", notifyUIMost+1) + `"}`, "ui is too long", ""},
-		{"state too long", `{"title":"t","state":"` + strings.Repeat("s", notifyStateMost+1) + `"}`, "state is too long", ""},
-		{"actions max 3", `{"title":"t","actions":[{"id":"1","title":"a"},{"id":"2","title":"b"},{"id":"3","title":"c"},{"id":"4","title":"d"}]}`, "cannot have more than 3", ""},
-		{"action id required", `{"title":"t","actions":[{"id":"","title":"a"}]}`, "action id is required", ""},
-		{"action id too long", `{"title":"t","actions":[{"id":"` + strings.Repeat("i", notifyActionIDMost+1) + `","title":"a"}]}`, "action id is too long", ""},
-		{"action id duplicate", `{"title":"t","actions":[{"id":"dup","title":"a"},{"id":"dup","title":"b"}]}`, "action ids must be unique", ""},
-		{"action title required", `{"title":"t","actions":[{"id":"1","title":"  "}]}`, "action title is required", ""},
-		{"action title too long", `{"title":"t","actions":[{"id":"1","title":"` + strings.Repeat("字", notifyActionTitleMost+1) + `"}]}`, "action title is too long", ""},
-		{"action role bad", `{"title":"t","actions":[{"id":"1","title":"a","role":"unknown"}]}`, "role must be normal or destructive", ""},
-		{"action placeholder too long", `{"title":"t","actions":[{"id":"1","title":"a","input":{"placeholder":"` + strings.Repeat("p", notifyActionInputPlaceholderMost+1) + `"}}]}`, "placeholder is too long", ""},
-		{"valid actions", `{"title":"t","actions":[{"id":"raise","title":"预算加 ¥10"},{"id":"note","title":"回复","input":{"placeholder":"说点什么"}},{"id":"stop","title":"停用","role":"destructive","foreground":true}],"ui":"usage","state":"range=1d"}`, "", levelActive},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var r notifyRequest
-			if err := json.Unmarshal([]byte(tc.body), &r); err != nil {
-				t.Fatal(err)
-			}
-			err := r.validate()
-			if tc.err == "" {
-				if err != nil || r.Level != tc.level {
-					t.Fatalf("err %v level %q", err, r.Level)
-				}
-				return
-			}
-			if err == nil || !strings.Contains(err.Error(), tc.err) {
-				t.Fatalf("err %v, want %q", err, tc.err)
-			}
-		})
+func TestNotifyOccurrencePostgres(t *testing.T) {
+	h := newTestHub(t)
+	h.store = testDB(t)
+	disablePushGradingForTest(t, h.push)
+	setGradingClock(h, time.Date(2026, 12, 9, 23, 30, 0, 0, time.UTC))
+	phone := &client{role: roleFull, device: "phone", out: make(chan []byte, 12), meta: clientMeta{features: map[string]bool{"ws_notify": true}}}
+	addTestClient(h, phone)
+	defer removeTestClient(h, phone)
+	api := http.NewServeMux()
+	h.notifyRoutes(api)
+	owner := principal{Role: roleExtension, Manager: assistantwire.AssistantID, Extension: "cat-ext", notifyInstallation: randomToken()}
+	post := func(body string, want int) wire.NotifyResult {
+		t.Helper()
+		recorder := httptest.NewRecorder()
+		ctx := context.WithValue(t.Context(), principalKey{}, owner)
+		api.ServeHTTP(recorder, httptest.NewRequestWithContext(ctx, "POST", "/api/v1/notify", strings.NewReader(body)))
+		if recorder.Code != want {
+			t.Fatalf("%s: %d %s", body, recorder.Code, recorder.Body)
+		}
+		var result wire.NotifyResult
+		requireNoError(t, json.Unmarshal(recorder.Body.Bytes(), &result))
+		return result
+	}
+	const body = `{"title":"Ready","id":"current","occurrence_key":"ready:2026-W53","destination":{"review":"2026-W53"}}`
+	for _, field := range []string{`"link":"/reviews/2026-W53"`, `"destination":"https://example.com"`, `"destination":{"url":"/other"}`,
+		`"destination":{"review":"2026-W53","link":"/other"}`, `"destination":{"review":"2026-W53"},"route":"/other"`, `"occurrence_key":"../path"`} {
+		post(`{"title":"Alert",`+field+`}`, 400)
+	}
+	for _, week := range []string{"../other", "2026-W53/..", "2026-W53%2F", "2026-W53?next=/", "2025-W53", "2026-W00", "0000-W01", "2026-w01"} {
+		post(strings.ReplaceAll(body, "2026-W53", week), 400)
+	}
+	installation := owner.notifyInstallation
+	owner.notifyInstallation = ""
+	post(body, 403)
+	owner.notifyInstallation = installation
+	requireNoError(t, h.push.setPrefs("phone", NotifyPrefs{Input: true, Quiet: QuietHours{Enabled: true, Start: "22:00", End: "07:00", TZ: "UTC"}}))
+	if !post(body, 200).Sent || !post(body, 200).Duplicate || len(phone.out) != 1 {
+		t.Fatalf("expected one accepted event, got %d", len(phone.out))
+	}
+	var message struct {
+		Link  string `json:"link"`
+		Quiet bool   `json:"quiet"`
+		ID    string `json:"id"`
+	}
+	requireNoError(t, json.Unmarshal(<-phone.out, &message))
+	id, _ := extensionNotifyIDs(owner.Manager, owner.Extension, "current")
+	if message.Link != "/reviews/2026-W53" || !message.Quiet || message.ID != id {
+		t.Fatalf("projected alert: %+v", message)
+	}
+	h.store = testDB(t)
+	if !post(body, 200).Duplicate {
+		t.Fatal("lost acceptance after reconnect")
+	}
+	owner.notifyInstallation = randomToken()
+	if !post(body, 200).Sent || !post(strings.Replace(body, "ready:", "time:", 1), 200).Sent || len(phone.out) != 2 {
+		t.Fatal("a different installation or occurrence was deduplicated by collapse ID")
+	}
+	requireNoError(t, h.push.setPrefs("phone", NotifyPrefs{Input: false}))
+	moveGradingClock(h, h.push.now().Add(pushburst.DefaultWindow)) // three went out: a fourth would hit the subject cap
+	if got := post(strings.Replace(body, "ready:", "remind:", 1), 200); got.Reason != "filtered" {
+		t.Fatalf("preference bypass: %+v", got)
+	}
+	h.keepExtReport(owner.Manager, catReport(cat("reminders", "P2", false)))
+	muted := strings.Replace(body, `"id":`, `"category":"reminders","id":`, 1)
+	muted = strings.Replace(muted, "ready:", "missed:", 1)
+	if got := post(muted, 200); got.Reason != "muted" || len(phone.out) != 2 {
+		t.Fatalf("category mute bypass: %+v", got)
 	}
 }
 
-func TestNotifyPayload(t *testing.T) {
-	p := notifyPayload(notifyRequest{Title: "卡住了", Body: "API 错误 30 分钟", MachineID: "m1", SessionID: "s1", Level: levelTimeSensitive}, "笔记本", "")
-	aps := p["aps"].(map[string]any)
-	if aps["interruption-level"] != levelTimeSensitive || aps["thread-id"] != "s1" || aps["sound"] != "default" {
-		t.Fatalf("aps %v", aps)
+func TestNotifyRoutePayloadAndBudget(t *testing.T) {
+	h := newTestHub(t)
+	api := http.NewServeMux()
+	h.notifyRoutes(api)
+	disablePushGradingForTest(t, h.push)
+	c := &client{role: roleFull, out: make(chan []byte, 4), meta: clientMeta{features: map[string]bool{"ws_notify": true}}}
+	addTestClient(h, c)
+	defer removeTestClient(h, c)
+	post := func(p principal, in notifyRequest) int {
+		t.Helper()
+		raw, err := json.Marshal(in)
+		requireNoError(t, err)
+		r := httptest.NewRequest(http.MethodPost, "/api/v1/notify", strings.NewReader(string(raw)))
+		w := httptest.NewRecorder()
+		api.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), principalKey{}, p)))
+		return w.Code
 	}
-	alert := aps["alert"].(map[string]any)
-	if alert["title"] != "卡住了" || alert["subtitle"] != "笔记本" || alert["body"] != "API 错误 30 分钟" {
-		t.Fatalf("alert %v", alert)
+	const route = "/reports/today"
+	for _, p := range []principal{{Role: roleFull}, {Role: roleExtension, Extension: "reports"}} {
+		in := notifyRequest{Title: "Report ready", Route: route}
+		requireEqual(t, notifyPayload(in, "", extensionOf(p))["route"], route, "APNs route")
+		requireEqual(t, post(p, in), http.StatusOK, "accepted notification route")
+		var event map[string]any
+		requireNoError(t, json.Unmarshal(receiveWithin(t, c.out, time.Second, "no route event"), &event))
+		requireEqual(t, event["route"], route, "WebSocket route")
 	}
-	if p["machine_id"] != "m1" || p["session_id"] != "s1" {
-		t.Fatalf("ids %v", p)
-	}
-	if _, ok := p["extension_notification"]; ok {
-		t.Fatalf("extension_notification for non-extension caller: %v", p)
-	}
-	// Without a session: no thread, no subtitle, nothing to open.
-	p = notifyPayload(notifyRequest{Title: "t", Level: levelActive}, "", "")
-	aps = p["aps"].(map[string]any)
-	if _, ok := aps["thread-id"]; ok {
-		t.Fatalf("thread-id without a session: %v", aps)
-	}
-	if _, ok := aps["alert"].(map[string]any)["subtitle"]; ok {
-		t.Fatalf("subtitle without a machine: %v", aps)
-	}
-	// The pair is still there, empty: Android decodes the WebSocket event's ids as non-null strings.
-	if p["machine_id"] != "" || p["session_id"] != "" {
-		t.Fatalf("ids without a session: %v", p)
-	}
-
-	// Extension caller with actions, ui, and state:
-	actions := []wire.NotifyAction{
-		{ID: "raise", Title: "预算加 ¥10"},
-		{ID: "note", Title: "回复", Input: &wire.NotifyActionInput{Placeholder: "说点什么"}},
-		{ID: "stop", Title: "停用这个 Key", Role: "destructive", Foreground: true},
-	}
-	req := notifyRequest{
-		Title:   "Example 网关面板",
-		Body:    "今天的预算用了 90%",
-		UI:      "usage",
-		State:   "range=1d",
-		Actions: actions,
-		Level:   levelActive,
-	}
-	p = notifyPayload(req, "", "example-gateway")
-	aps = p["aps"].(map[string]any)
-	if aps["thread-id"] != "extension.example-gateway" {
-		t.Fatalf("thread-id for extension: %v", aps["thread-id"])
-	}
-	expectedHash := actionIDsHash(actions)
-	if len(expectedHash) != 8 {
-		t.Fatalf("actionIDsHash length: %d, want 8", len(expectedHash))
-	}
-	if aps["category"] != "ext.example-gateway."+expectedHash {
-		t.Fatalf("category: %v, want ext.example-gateway.%s", aps["category"], expectedHash)
-	}
-	en, ok := p["extension_notification"].(map[string]any)
-	if !ok || en["extension"] != "example-gateway" || en["ui"] != "usage" || en["state"] != "range=1d" {
-		t.Fatalf("extension_notification %v", p["extension_notification"])
-	}
-	enActions, ok := en["actions"].([]wire.NotifyAction)
-	if !ok || len(enActions) != 3 || enActions[0].ID != "raise" {
-		t.Fatalf("extension actions: %v", enActions)
-	}
-
-	// Extension caller with session_id: threads by session instead of extension.<id>.
-	req.SessionID, req.MachineID = "sess-1", "m1"
-	p = notifyPayload(req, "笔记本", "example-gateway")
-	aps = p["aps"].(map[string]any)
-	if aps["thread-id"] != "sess-1" {
-		t.Fatalf("thread-id with session: %v", aps["thread-id"])
-	}
-}
-
-func TestNotifyPayloadMutableContent(t *testing.T) {
-	for _, tc := range []struct {
-		name    string
-		extID   string
-		actions []wire.NotifyAction
-		silent  bool
-		session string
-		mutable bool
-	}{
-		{name: "ordinary alert"},
-		{name: "ordinary caller cannot set a dynamic category", actions: []wire.NotifyAction{{ID: "reply", Title: "Reply"}}},
-		{name: "extension metadata only", extID: "example"},
-		{name: "empty actions", extID: "example", actions: []wire.NotifyAction{}},
-		{name: "extension buttons", extID: "example", actions: []wire.NotifyAction{{ID: "reply", Title: "Reply"}}, mutable: true},
-		{name: "silent extension buttons", extID: "example", actions: []wire.NotifyAction{{ID: "reply", Title: "Reply"}}, silent: true, mutable: true},
-		{name: "session extension buttons", extID: "example", actions: []wire.NotifyAction{{ID: "reply", Title: "Reply"}}, session: "session-1", mutable: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			payload := notifyPayload(notifyRequest{Title: "Example alert", Level: levelTimeSensitive, UI: "details", State: "range=1d", Actions: tc.actions, Silent: tc.silent, SessionID: tc.session}, "", tc.extID)
-			aps := payload["aps"].(map[string]any)
-			if value, present := aps["mutable-content"]; tc.mutable {
-				if !present || value != 1 {
-					t.Fatalf("mutable-content = %v, want 1 for dynamic buttons", value)
-				}
-			} else if present {
-				t.Fatalf("mutable-content = %v for notification without dynamic buttons", value)
-			}
-			if aps["interruption-level"] != levelTimeSensitive {
-				t.Fatalf("interruption-level changed: %v", aps)
-			}
-			if _, present := aps["sound"]; present == tc.silent {
-				t.Fatalf("silent behavior changed: %v", aps)
-			}
-		})
-	}
+	p := principal{Role: roleExtension, Extension: "reports"}
+	in := notifyRequest{Title: "Report ready", Body: strings.Repeat("x", 970) + strings.Repeat("&", 30), State: extwire.NotifyActionState(strings.Repeat("x", 2000))}
+	requireEqual(t, post(p, in), http.StatusOK, "payload without route fits")
+	in.Route = "/" + strings.Repeat("a", 255)
+	requireEqual(t, post(p, in), http.StatusBadRequest, "route counts toward payload budget")
 }
 
 func TestNotifyAPI(t *testing.T) {
@@ -182,7 +137,7 @@ func TestNotifyAPI(t *testing.T) {
 	post := func(token, body string) (int, map[string]any) {
 		t.Helper()
 		req, _ := http.NewRequest("POST", srv.URL+"/api/v1/notify", strings.NewReader(body))
-		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header = http.Header{"Authorization": {"Bearer " + token}, "X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}}
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil {
 			t.Fatal(err)
@@ -231,10 +186,10 @@ func TestNotifyAPI(t *testing.T) {
 		t.Fatalf("ws notify: %v", m)
 	}
 	// Without a session the ids are empty strings, never null.
-	if code, _ := post(h.cfg.Token, `{"title":"只是告诉你"}`); code != 200 {
+	if code, _ := post(h.cfg.Token, `{"title":"只是告诉你","route":"/reports"}`); code != 200 {
 		t.Fatalf("send: %d", code)
 	}
-	if m := next(); m == nil || m["machine_id"] != "" || m["session_id"] != "" {
+	if m := next(); m == nil || m["machine_id"] != "" || m["session_id"] != "" || m["route"] != "/reports" {
 		t.Fatalf("ws notify without a session: %v", m)
 	}
 	// The caller's id rides along, so Android replaces the earlier alert as APNs does (#5614); none without one.
@@ -247,7 +202,7 @@ func TestNotifyAPI(t *testing.T) {
 	if code, _ := post(h.cfg.Token, `{"title":"t"}`); code != 200 {
 		t.Fatalf("send: %d", code)
 	}
-	if m := next(); m == nil || m["id"] != nil {
+	if m := next(); m == nil || m["id"] != nil || m["route"] != nil {
 		t.Fatalf("ws notify id without one: %v", m)
 	}
 	// Too big for APNs once encoded (escapes count): refused instead of reported as sent.
@@ -260,12 +215,12 @@ func TestNotifyAPI(t *testing.T) {
 
 	// Extension with notify scope calling notify with actions / ui / state:
 	extTok := extTokensOf(t, h).issue("example-gateway", "Example Gateway", []string{extension.ScopeNotify})
-	code, out = post(extTok, `{"title":"Example 网关面板","body":"今天的预算用了 90%","ui":"usage","state":"range=1d","actions":[{"id":"raise","title":"预算加 ¥10"},{"id":"note","title":"回复","input":{"placeholder":"说点什么"}},{"id":"stop","title":"停用这个 Key","role":"destructive","foreground":true}]}`)
+	code, out = post(extTok, `{"title":"Example 网关面板","body":"今天的预算用了 90%","ui":"usage","state":"range=1d","route":"/usage?range=1d","actions":[{"id":"raise","title":"预算加 ¥10"},{"id":"note","title":"回复","input":{"placeholder":"说点什么"}},{"id":"stop","title":"停用这个 Key","role":"destructive","foreground":true}]}`)
 	if code != 200 || out["sent"] != true {
 		t.Fatalf("extension send: %d %v", code, out)
 	}
 	m = next()
-	if m == nil || m["type"] != "notify" || m["title"] != "Example 网关面板" {
+	if m == nil || m["type"] != "notify" || m["title"] != "Example 网关面板" || m["route"] != "/usage?range=1d" {
 		t.Fatalf("ws notify from extension: %v", m)
 	}
 	en, ok := m["extension_notification"].(map[string]any)
@@ -329,20 +284,20 @@ func TestNotifyAPNs(t *testing.T) {
 	post := func(token, body string) {
 		t.Helper()
 		req, _ := http.NewRequest("POST", srv.URL+"/api/v1/notify", strings.NewReader(body))
-		req.Header.Set("Authorization", "Bearer "+token)
+		req.Header = http.Header{"Authorization": {"Bearer " + token}, "X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}}
 		resp, err := http.DefaultClient.Do(req)
 		if err != nil || resp.StatusCode != 200 {
 			t.Fatalf("notify: %v %v", err, resp)
 		}
 		resp.Body.Close()
 	}
-	post(h.cfg.Token, `{"title":"卡住了","body":"b","machine_id":"m1","session_id":"s1","level":"time-sensitive","id":"alert-1"}`)
+	post(h.cfg.Token, `{"title":"卡住了","body":"b","machine_id":"m1","session_id":"s1","level":"time-sensitive","id":"alert-1","route":"/reports"}`)
 	calls := f.calls(t, 2) // the phone and the Mac
 	for _, c := range calls {
 		var body map[string]any
 		_ = json.Unmarshal(c.Body, &body)
 		aps := body["aps"].(map[string]any)
-		if c.Type != "alert" || aps["interruption-level"] != levelTimeSensitive || aps["thread-id"] != "s1" {
+		if c.Type != "alert" || aps["interruption-level"] != levelTimeSensitive || aps["thread-id"] != "s1" || body["route"] != "/reports" {
 			t.Fatalf("push %s: %s", c.Token, c.Body)
 		}
 		if _, ok := aps["mutable-content"]; ok {
@@ -358,14 +313,14 @@ func TestNotifyAPNs(t *testing.T) {
 	// Extension notification carries aps.category, thread-id, and extension_notification:
 	extTok := extTokensOf(t, h).issue("example-gateway", "Example Gateway", []string{extension.ScopeNotify})
 	beforeExt := len(f.calls(t, 2))
-	post(extTok, `{"title":"预算超了","body":"90%","ui":"usage","state":"range=1d","actions":[{"id":"raise","title":"加预算"},{"id":"stop","title":"停用","role":"destructive"}]}`)
+	post(extTok, `{"title":"预算超了","body":"90%","ui":"usage","state":"range=1d","route":"/usage","actions":[{"id":"raise","title":"加预算"},{"id":"stop","title":"停用","role":"destructive"}]}`)
 	callsExt := f.calls(t, beforeExt+2)[beforeExt:]
 	for _, c := range callsExt {
 		var body map[string]any
 		_ = json.Unmarshal(c.Body, &body)
 		aps := body["aps"].(map[string]any)
-		if aps["thread-id"] != "extension.example-gateway" {
-			t.Fatalf("apns thread-id: %v", aps["thread-id"])
+		if aps["thread-id"] != "extension.example-gateway" || body["route"] != "/usage" {
+			t.Fatalf("apns extension payload: %s", c.Body)
 		}
 		cat, ok := aps["category"].(string)
 		if !ok || !strings.HasPrefix(cat, "ext.example-gateway.") || len(cat) != len("ext.example-gateway.")+8 {
@@ -436,13 +391,13 @@ func TestNodeScriptNotify(t *testing.T) {
 	<-c.out // client_hello_ack
 	h.mutes = &Pins{Spaces: []string{}, Sessions: []string{"box1/muted"}}
 	m := &Machine{hub: h, cfg: MachineConfig{ID: "box1", Name: "Studio"}}
-	call := func(params string) (map[string]any, error) {
+	call := func(params string) (wire.NotifyResult, error) {
 		t.Helper()
 		out, err := m.onRequest(context.Background(), "notify", json.RawMessage(params))
 		if err != nil {
-			return nil, err
+			return wire.NotifyResult{}, err
 		}
-		return out.(map[string]any), nil
+		return out.(wire.NotifyResult), nil
 	}
 	next := func() map[string]any {
 		t.Helper()
@@ -457,7 +412,7 @@ func TestNodeScriptNotify(t *testing.T) {
 	}
 
 	out, err := call(`{"title":"⚠️ Tests failed","body":"3 failed","level":"time-sensitive","silent":true,"session_id":"s1","actions":[{"id":"x","title":"x"}],"ui":"u"}`)
-	if err != nil || out["sent"] != true {
+	if err != nil || !out.Sent {
 		t.Fatalf("send: %v %v", out, err)
 	}
 	msg := next()
@@ -470,14 +425,14 @@ func TestNodeScriptNotify(t *testing.T) {
 	}
 
 	// Without a session: the machine's name still says where it came from.
-	if out, err = call(`{"title":"Build done"}`); err != nil || out["sent"] != true {
+	if out, err = call(`{"title":"Build done"}`); err != nil || !out.Sent {
 		t.Fatalf("send: %v %v", out, err)
 	}
 	if msg = next(); msg == nil || msg["machine_id"] != "" || msg["session_id"] != "" || msg["subtitle"] != "Studio" {
 		t.Fatalf("ws notify without a session: %v", msg)
 	}
 
-	if out, err = call(`{"title":"t","session_id":"muted"}`); err != nil || out["sent"] != false || out["reason"] != "muted" {
+	if out, err = call(`{"title":"t","session_id":"muted"}`); err != nil || out.Sent || out.Reason != "muted" {
 		t.Fatalf("muted: %v %v", out, err)
 	}
 	if msg = next(); msg != nil {
@@ -492,17 +447,17 @@ func TestNodeScriptNotify(t *testing.T) {
 	if err := h.push.setPrefs(c.device, NotifyPrefs{Input: false}); err != nil {
 		t.Fatal(err)
 	}
-	if out, err = call(`{"title":"Build finished"}`); err != nil || out["sent"] != false || out["reason"] != "filtered" {
+	if out, err = call(`{"title":"Build finished"}`); err != nil || out.Sent || out.Reason != "filtered" {
 		t.Fatalf("all recipients filtered: %v %v", out, err)
 	}
 	if msg = next(); msg != nil {
 		t.Fatalf("filtered notification sent: %v", msg)
 	}
 	removeTestClient(h, c)
-	if out, err = call(`{"title":"Build finished"}`); err != nil || out["sent"] != false || out["reason"] != "no_device" {
+	if out, err = call(`{"title":"Build finished"}`); err != nil || out.Sent || out.Reason != "no_device" {
 		t.Fatalf("no recipient: %v %v", out, err)
 	}
-	if out, err = call(`{"title":"Build finished","session_id":"muted"}`); err != nil || out["reason"] != "muted" {
+	if out, err = call(`{"title":"Build finished","session_id":"muted"}`); err != nil || out.Reason != "muted" {
 		t.Fatalf("muted session with no recipient: %v %v", out, err)
 	}
 }
@@ -543,7 +498,7 @@ func TestNodeScriptNotifyCutsToFit(t *testing.T) {
 		in := notifyRequest{Title: strings.Repeat("标", notifyTitleMost), Body: body, Level: levelActive} // as validate leaves it
 		params, _ := json.Marshal(in)
 		out, err := m.onRequest(context.Background(), "notify", params)
-		if err != nil || out.(map[string]any)["sent"] != true {
+		if err != nil || !out.(wire.NotifyResult).Sent {
 			t.Fatalf("body of %d bytes: %v %v", len(body), out, err)
 		}
 		cut := fitBody(in, "Studio")
@@ -569,24 +524,313 @@ func TestNodeScriptNotifyUnderDefaultPushGrading(t *testing.T) {
 	h.onClientMessage(context.Background(), c, []byte(`{"type":"client_hello","features":["ws_notify"]}`))
 	<-c.out
 	m := &Machine{hub: h, cfg: MachineConfig{ID: "box1", Name: "Studio"}}
-	call := func(params string) map[string]any {
+	call := func(params string) wire.NotifyResult {
 		t.Helper()
 		out, err := m.onRequest(context.Background(), "notify", json.RawMessage(params))
 		if err != nil {
 			t.Fatalf("scriptNotify(%s): %v", params, err)
 		}
-		return out.(map[string]any)
+		return out.(wire.NotifyResult)
 	}
 	// Plain notify omits push_level -> hub defaults to P1 and holds under default-on push grading.
-	if out := call(`{"title":"Build done","level":"active"}`); out["sent"] != false || out["held"] != true || out["reason"] != interceptReasonP1 {
+	if out := call(`{"title":"Build done","level":"active"}`); out.Sent || !out.Held || out.Reason != interceptReasonP1 {
 		t.Fatalf("plain notify under grading = %v, want held/%s", out, interceptReasonP1)
 	}
 	// --error defaults push_level to P0 on the node -> delivers immediately under default-on push grading.
-	if out := call(`{"title":"⚠️ Deploy failed","body":"exit 1","level":"time-sensitive","push_level":"P0"}`); out["sent"] != true {
+	if out := call(`{"title":"⚠️ Deploy failed","body":"exit 1","level":"time-sensitive","push_level":"P0"}`); !out.Sent {
 		t.Fatalf("P0 error notify under grading = %v, want sent=true", out)
 	}
 	// Explicit P1 override stays held even when level is time-sensitive.
-	if out := call(`{"title":"⚠️ Minor error","level":"time-sensitive","push_level":"P1"}`); out["sent"] != false || out["held"] != true || out["reason"] != interceptReasonP1 {
+	if out := call(`{"title":"⚠️ Minor error","level":"time-sensitive","push_level":"P1"}`); out.Sent || !out.Held || out.Reason != interceptReasonP1 {
 		t.Fatalf("explicit P1 notify under grading = %v, want held/%s", out, interceptReasonP1)
+	}
+}
+
+func TestNotifyMethodDuplicateHandover(t *testing.T) {
+	h := ringHub(t)
+	handler := busMethods[assistantwire.NotifyMethod.Name]
+	params := json.RawMessage(`{"notification":{"id":"ntf_retry","kind":"assistant","title":"Report ready"}}`)
+	for _, want := range []string{`{"devices":0,"ok":true,"reason":"no_device"}`, `{"devices":0,"ok":true,"reason":"no_device"}`} {
+		out, err := handler(h, t.Context(), nil, params)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := json.Marshal(out)
+		if err != nil || string(got) != want {
+			t.Fatalf("notify.request JSON = %s, %v, want %s", got, err, want)
+		}
+	}
+}
+
+func TestNotifyMethodInvalidParams(t *testing.T) {
+	out, err := busMethods[assistantwire.NotifyMethod.Name](nil, t.Context(), nil, json.RawMessage(`[]`))
+	var re *rpc.Error
+	if out != nil || !errors.As(err, &re) || re.Code != bus.CodeInvalidParams || !strings.HasPrefix(re.Message, "notify.request: ") {
+		t.Fatalf("notify.request [] = %v, %v, want invalid_params with prefix %q", out, err, "notify.request: ")
+	}
+}
+
+// catReport builds an extensions.report for the assistant manager carrying the given categories.
+func catReport(cats ...extwire.ExtensionAlertCategory) *extwire.Report {
+	return &extwire.Report{NotifyCategoriesDeclared: true, NotifyCategories: cats}
+}
+
+func cat(id, priority string, enabled bool) extwire.ExtensionAlertCategory {
+	return extwire.ExtensionAlertCategory{
+		Extension:     "cat-ext",
+		ExtensionName: "Cat Extension",
+		ID:            extwire.ExtensionAlertCategoryID(id),
+		Title:         "Category " + id,
+		Priority:      extwire.ExtensionAlertPriority(priority),
+		Enabled:       enabled,
+	}
+}
+
+// categoryTestServer wires a test hub with one ws_notify client and the fake extension token issuer.
+func categoryTestServer(t *testing.T) (h *Hub, srv *httptest.Server, post func(token, body string) (int, map[string]any), next func() map[string]any, drain func()) {
+	t.Helper()
+	h = newTestHub(t)
+	disablePushGradingForTest(t, h.push)
+	c := &client{device: "phone-1", out: make(chan []byte, 16)}
+	addTestClient(h, c)
+	h.onClientMessage(context.Background(), c, []byte(`{"type":"client_hello","features":["ws_notify"]}`))
+	<-c.out // client_hello_ack
+	srv = httptest.NewServer(h.routes())
+	t.Cleanup(srv.Close)
+	post = func(token, body string) (int, map[string]any) {
+		t.Helper()
+		req, _ := http.NewRequest(http.MethodPost, srv.URL+"/api/v1/notify", strings.NewReader(body))
+		req.Header = http.Header{"Authorization": {"Bearer " + token}, "X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		var out map[string]any
+		_ = json.NewDecoder(resp.Body).Decode(&out)
+		return resp.StatusCode, out
+	}
+	next = func() map[string]any {
+		t.Helper()
+		select {
+		case raw := <-c.out:
+			var m map[string]any
+			_ = json.Unmarshal(raw, &m)
+			return m
+		default:
+			return nil
+		}
+	}
+	drain = func() {
+		t.Helper()
+		for {
+			select {
+			case <-c.out:
+			default:
+				return
+			}
+		}
+	}
+	return h, srv, post, next, drain
+}
+
+func extensionNotification(t *testing.T, m map[string]any) map[string]any {
+	t.Helper()
+	en, ok := m["extension_notification"].(map[string]any)
+	if !ok {
+		t.Fatalf("ws notify has no extension_notification: %v", m)
+	}
+	return en
+}
+
+// TestNotifyCategoriesAPI exercises the HTTP contract end to end: credential gate, the four resolution outcomes,
+// the payload field, the muted path with no event or intercept, scriptNotify dropping category, and the hello flag.
+func TestNotifyCategoriesAPI(t *testing.T) {
+	h, _, post, next, drain := categoryTestServer(t)
+	ext := extTokensOf(t, h)
+	catTok := ext.issue("cat-ext", "Cat Extension", []string{extension.ScopeNotify})
+
+	// A non-extension credential (the master token) may not name a category.
+	if code, out := post(h.cfg.Token, `{"title":"t","category":"reminders"}`); code != http.StatusBadRequest ||
+		!strings.Contains(out["error"].(string), "category is only accepted for extension callers") {
+		t.Fatalf("non-extension category: code=%d out=%v", code, out)
+	}
+
+	// A malformed category id is rejected by validate with the spec message.
+	if code, out := post(catTok, `{"title":"t","category":"Bad Id!"}`); code != http.StatusBadRequest ||
+		!strings.Contains(out["error"].(string), "category is not a category id") {
+		t.Fatalf("bad category id: code=%d out=%v", code, out)
+	}
+
+	// An older manager (no declared flag): any category is accepted unchecked and echoed in the payload.
+	h.keepExtReport(assistantwire.AssistantID, &extwire.Report{})
+	if code, out := post(catTok, `{"title":"Old manager alert","category":"legacy-cat"}`); code != http.StatusOK || out["sent"] != true {
+		t.Fatalf("older manager category: code=%d out=%v", code, out)
+	}
+	m := next()
+	if m == nil || m["type"] != "notify" {
+		t.Fatalf("ws notify for older manager: %v", m)
+	}
+	en := extensionNotification(t, m)
+	if en["extension"] != "cat-ext" || en["category"] != "legacy-cat" {
+		t.Fatalf("older manager payload: %v", en)
+	}
+
+	// An uncategorized alert from an extension caller carries extension_notification but no category key.
+	if code, out := post(catTok, `{"title":"No category"}`); code != http.StatusOK || out["sent"] != true {
+		t.Fatalf("extension without category on older manager: code=%d out=%v", code, out)
+	}
+	m = next()
+	if m == nil {
+		t.Fatal("ws notify missing")
+	}
+	en = extensionNotification(t, m)
+	if _, ok := en["category"]; ok {
+		t.Fatalf("category must be absent when the request named none: %v", en)
+	}
+
+	// The report declares categories only for another extension: this caller's category is accepted unchecked.
+	h.keepExtReport(assistantwire.AssistantID, catReport(
+		extwire.ExtensionAlertCategory{Extension: "some-other-ext", ID: "news", Priority: extwire.ExtensionAlertPriorityP1, Enabled: true},
+	))
+	if code, out := post(catTok, `{"title":"Report not caught up","category":"anything"}`); code != http.StatusOK || out["sent"] != true {
+		t.Fatalf("extension absent from categories: code=%d out=%v", code, out)
+	}
+	m = next()
+	if m == nil {
+		t.Fatal("ws notify missing")
+	}
+	if en := extensionNotification(t, m); en["category"] != "anything" {
+		t.Fatalf("unchecked category payload: %v", en)
+	}
+
+	// The extension declares categories now: a request without one is 400 category_required.
+	h.keepExtReport(assistantwire.AssistantID, catReport(
+		cat("reminders", "P2", true),
+		cat("failures", "P0", true),
+	))
+	drain()
+	if code, out := post(catTok, `{"title":"Missing category"}`); code != http.StatusBadRequest || out["code"] != codeCategoryRequired {
+		t.Fatalf("category_required: code=%d out=%v", code, out)
+	}
+	if m := next(); m != nil {
+		t.Fatalf("category_required must not notify: %v", m)
+	}
+
+	// An unknown id is 400 unknown_category.
+	if code, out := post(catTok, `{"title":"Unknown","category":"nope"}`); code != http.StatusBadRequest || out["code"] != codeUnknownCategory {
+		t.Fatalf("unknown_category: code=%d out=%v", code, out)
+	}
+	if m := next(); m != nil {
+		t.Fatalf("unknown_category must not notify: %v", m)
+	}
+
+	// An enabled category is delivered and the WS/push payload carries its id.
+	if code, out := post(catTok, `{"title":"Time for a water break","body":"drink","category":"reminders"}`); code != http.StatusOK || out["sent"] != true {
+		t.Fatalf("enabled category: code=%d out=%v", code, out)
+	}
+	m = next()
+	if m == nil || m["type"] != "notify" || m["title"] != "Time for a water break" {
+		t.Fatalf("ws notify for enabled category: %v", m)
+	}
+	if en := extensionNotification(t, m); en["category"] != "reminders" || en["extension"] != "cat-ext" {
+		t.Fatalf("categorized payload: %v", en)
+	}
+
+	// A switched-off category answers the existing muted path: no delivery, no WS event, no intercept record.
+	h.keepExtReport(assistantwire.AssistantID, catReport(
+		cat("reminders", "P2", false),
+		cat("failures", "P0", true),
+	))
+	drain()
+	if code, out := post(catTok, `{"title":"Muted kind","category":"reminders"}`); code != http.StatusOK ||
+		out["sent"] != false || out["reason"] != "muted" {
+		t.Fatalf("muted category: code=%d out=%v", code, out)
+	}
+	if m := next(); m != nil {
+		t.Fatalf("muted category produced a ws notify: %v", m)
+	}
+	if view := h.push.heldPushesView("", 0); len(view) != 0 {
+		t.Fatalf("muted category recorded intercepts: %+v", view)
+	}
+
+	// `personad notify` (the node's notify method) never carries a category even if the params include one.
+	machine := &Machine{hub: h, cfg: MachineConfig{ID: "box1", Name: "Studio"}}
+	out, err := machine.onRequest(context.Background(), "notify", json.RawMessage(
+		`{"title":"Script alert","session_id":"s1","category":"reminders","actions":[{"id":"x","title":"x"}],"ui":"u"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, ok := out.(wire.NotifyResult)
+	if !ok || !res.Sent {
+		t.Fatalf("script notify: %#v", out)
+	}
+	sm := next()
+	if sm == nil || sm["machine_id"] != "box1" {
+		t.Fatalf("script ws notify: %v", sm)
+	}
+	if _, ok := sm["extension_notification"]; ok {
+		t.Fatalf("personad notify must not carry extension_notification/category: %v", sm)
+	}
+	if _, ok := sm["category"]; ok {
+		t.Fatalf("personad notify must not carry category at top level: %v", sm)
+	}
+
+	// The hub advertises the new feature in its hello.
+	if !slices.Contains(h.hello().Features, proto.FeatureExtensionNotifyCategories) {
+		t.Fatalf("hello features %v lack %q", h.hello().Features, proto.FeatureExtensionNotifyCategories)
+	}
+}
+
+// TestNotifyCategoriesPriorityDefault proves the category priority becomes the default push_level only when the
+// request omitted push_level: with push grading at its default (on), a P2 category is graded P2 and held silent,
+// while an explicit P0 on the same category is delivered; an explicit P2 on a P0 category is held as P2.
+func TestNotifyCategoriesPriorityDefault(t *testing.T) {
+	h, _, post, next, _ := categoryTestServer(t)
+	// categoryTestServer disables grading; re-enable the in-memory default switch explicitly.
+	sw, cache := h.push.gradingRuntimes()
+	sw.Override(true, true)
+	cache.invalidate()
+
+	ext := extTokensOf(t, h)
+	tok := ext.issue("prio-ext", "Prio Extension", []string{extension.ScopeNotify})
+	h.keepExtReport(assistantwire.AssistantID, catReport(
+		extwire.ExtensionAlertCategory{Extension: "prio-ext", ID: "quiet", Title: "Quiet", Priority: extwire.ExtensionAlertPriorityP2, Enabled: true},
+		extwire.ExtensionAlertCategory{Extension: "prio-ext", ID: "loud", Title: "Loud", Priority: extwire.ExtensionAlertPriorityP0, Enabled: true},
+	))
+
+	// P2 category, no push_level: the category priority is the effective level and grading silences it.
+	code, out := post(tok, `{"title":"Quiet category","category":"quiet"}`)
+	if code != http.StatusOK || out["sent"] != false || out["held"] != true || out["reason"] != interceptReasonP2 {
+		t.Fatalf("P2 default grading: code=%d out=%v", code, out)
+	}
+	view := h.push.heldPushesView(assistantwire.AssistantID, 0)
+	if len(view) != 1 || view[0].Level != assistantwire.LevelP2 || view[0].Reason != interceptReasonP2 {
+		t.Fatalf("P2 intercept record: %+v", view)
+	}
+	if m := next(); m != nil {
+		t.Fatalf("held P2 alert must not reach ws: %v", m)
+	}
+
+	// Explicit push_level P0 wins over the P2 category priority: delivered with the category in the payload.
+	code, out = post(tok, `{"title":"Explicit P0","category":"quiet","push_level":"P0"}`)
+	if code != http.StatusOK || out["sent"] != true {
+		t.Fatalf("explicit P0 over P2 category: code=%d out=%v", code, out)
+	}
+	m := next()
+	if m == nil {
+		t.Fatal("explicit P0 alert missing ws event")
+	}
+	if en := extensionNotification(t, m); en["category"] != "quiet" {
+		t.Fatalf("explicit-level payload category: %v", en)
+	}
+
+	// Explicit P2 wins over a P0 category: graded P2 and held silent.
+	code, out = post(tok, `{"title":"Explicit P2","category":"loud","push_level":"P2"}`)
+	if code != http.StatusOK || out["reason"] != interceptReasonP2 {
+		t.Fatalf("explicit P2 over P0 category: code=%d out=%v", code, out)
+	}
+	if m := next(); m != nil {
+		t.Fatalf("explicit P2 held must not reach ws: %v", m)
 	}
 }

@@ -37,6 +37,8 @@ import Testing
             hasMessages: false,
             hasStarred: false,
             hasTodos: true,
+            todosSplit: false,
+            hasPersonalTodos: false,
             hasHealth: false,
             extensionPages: []
         )
@@ -198,6 +200,166 @@ import Testing
         #expect(controller.confirmedArrangement.visibility(of: SidebarNavigationCatalog.inbox) == .hidden)
     }
 
+    @Test func omissionsSkipGroupedAndMoreEntriesWithoutChangingAccess() async throws {
+        let hub = FakeHub()
+        let layout = #"""
+            {"shown":["inbox"],"hidden":["routines","kb"],"groups":[{"id":"work"}],"assign":{"inbox":"work"}}
+            """#
+        hub.on("GET", Self.path, json: #"""
+            {"pages":\#(layout),"sidebar_omitted":["settings","inbox","routines","machines","home","messages","published","persona"]}
+            """#)
+        let controller = SidebarNavigationController()
+        controller.bind(group: "", linkID: nil, api: hub.client)
+        let event = Data(#"{"type":"navigation","sidebar_omitted":["inbox"]}"#.utf8)
+        guard case .navigation(let frame)? = ServerEvent.decode(event) else {
+            Issue.record("Expected a sidebar-only navigation event")
+            return
+        }
+        await controller.receiveWebSocketFrame(frame, group: "", linkID: nil)?.value
+        let omitted = controller.snapshot.sidebarOmitted
+        let arrangement = controller.confirmedArrangement
+        #expect(!omitted.contains(NavigationPageID(rawValue: "settings")))
+        #expect(SidebarNavigationCatalog.hiddenHubPages(in: arrangement) == [.routines])
+        #expect(arrangement.assign?["inbox"] == "work")
+        #expect(arrangement.visibility(of: SidebarNavigationCatalog.inbox) == .shown)
+        let pages = SidebarNavigationCatalog.availablePages(
+            hasMessages: true, hasStarred: false, hasTodos: true, todosSplit: false,
+            hasPersonalTodos: false, hasHealth: false, extensionPages: []
+        )
+        let visible = SidebarNavigationCatalog.visiblePages(pages, using: arrangement, sidebarOmitted: omitted)
+        #expect(visible.map(\.id) == [SidebarNavigationCatalog.todos])
+        #expect(SidebarNavigationCatalog.resolve(SidebarNavigationCatalog.inbox, in: pages) != nil)
+
+        func card(_ id: String) -> MorePage.Card {
+            .init(id: id, title: id, symbol: Theme.Icon.inbox, color: Theme.Hue.orange, target: .route(.inbox))
+        }
+        let main = ["home", "inbox", "messages", "published-pages", "todos"].map(card)
+        #expect(!SidebarNavigationCatalog.showsEntry("assistant", omitting: omitted))
+        #expect(SidebarNavigationCatalog.showsEntry("settings", omitting: omitted))
+        let more = MorePage.visibleCards(main: main, away: ["routines", "kb"].map(card), omitting: omitted)
+        #expect(more.main.map(\.id) == ["todos"])
+        #expect(more.away.map(\.id) == ["kb"])
+
+        // Restoring a row alone must not publish a change to legacy page visibility.
+        controller.onConfirmedChange = { _, _, _ in Issue.record("Unexpected change to page access") }
+        hub.on("GET", Self.path, json: #"{"pages":\#(layout),"sidebar_omitted":[]}"#)
+        await controller.receiveWebSocketFrame(frame, group: "", linkID: nil)?.value
+        #expect(controller.snapshot.sidebarOmitted.isEmpty)
+        #expect(controller.confirmedArrangement == arrangement)
+    }
+
+    @Test func sidebarEntryWritesRequireTheFeatureAndFullAccessAndProtectSettings() async throws {
+        let hub = FakeHub()
+        let features: Set<String> = ["navigation_sidebar_visibility_v1"]
+        hub.on("GET", Self.path, json: #"{"pages":{"hidden":["todos"]},"sidebar_omitted":["inbox"]}"#)
+        hub.on("PATCH", Self.path, json: #"{"sidebar_omitted":[]}"#)
+        let controller = SidebarNavigationController()
+        let inbox = SidebarNavigationCatalog.inbox
+        controller.bind(group: "", linkID: nil, api: hub.client, hasFullAccess: false)
+        await controller.refresh()?.value
+        #expect(controller.updateSidebar(.restore, page: inbox, features: features) == nil)
+        controller.bind(group: "", linkID: nil, api: hub.client)
+        await controller.refresh()?.value
+        #expect(controller.updateSidebar(.restore, page: inbox, features: []) == nil)
+        #expect(controller.updateSidebar(.omit, page: .init(rawValue: "settings"), features: features) == nil)
+        #expect(hub.sent("PATCH", Self.path).isEmpty)
+        let restore = controller.updateSidebar(.restore, page: inbox, features: features)
+        #expect(controller.updatingEntry == inbox)
+        #expect(controller.updateSidebar(.restore, page: inbox, features: features) == nil)
+        await restore?.value
+        let request = try #require(hub.sent("PATCH", Self.path).first)
+        let fields = try JSONDecoder().decode([String: String].self, from: #require(request.body))
+        #expect(fields == ["op": "restore_page", "page": "inbox"])
+        #expect(controller.snapshot.sidebarOmitted.isEmpty)
+        #expect(controller.confirmedArrangement.hidden == [SidebarNavigationCatalog.todos])
+        #expect(hub.sent("PUT", Self.path).isEmpty)
+    }
+
+    @Test func sidebarEntryFailureAndStaleRetryCannotChangeAnotherHub() async {
+        let hub = FakeHub(), next = FakeHub()
+        let features: Set<String> = ["navigation_sidebar_visibility_v1"]
+        hub.on("GET", Self.path, json: #"{"sidebar_omitted":["inbox"]}"#)
+        hub.on("PATCH", Self.path) { _ in throw APIError(status: 503, message: "Unavailable") }
+        let controller = SidebarNavigationController()
+        controller.bind(group: "first", linkID: nil, api: hub.client)
+        await controller.refresh()?.value
+        let inbox = SidebarNavigationCatalog.inbox
+        await controller.updateSidebar(.restore, page: inbox, features: features)?.value
+        #expect(controller.sidebarFailure == .httpStatus(503))
+        #expect(controller.snapshot.sidebarOmitted == [inbox])
+        let gate = AsyncGate()
+        hub.onAsync("PATCH", Self.path) { _ in await gate.wait() }
+        let retry = controller.updateSidebar(.restore, page: inbox, features: features)
+        await gate.arrived()
+        next.on("GET", Self.path, json: #"{"sidebar_omitted":["routines"]}"#)
+        controller.bind(group: "second", linkID: nil, api: next.client)
+        await controller.refresh()?.value
+        gate.resume(Data(#"{"sidebar_omitted":[]}"#.utf8))
+        await retry?.value
+        #expect(controller.sidebarFailure == nil)
+        #expect(controller.updatingEntry == nil)
+        #expect(controller.snapshot.sidebarOmitted == [SidebarNavigationCatalog.routines])
+    }
+
+    @Test func sidebarEditorSeparatesHiddenShortcutsFromPageAccessAndOrder() {
+        let pages = SidebarNavigationCatalog.availablePages(hasMessages: false, hasStarred: false, hasTodos: true,
+                                                           todosSplit: false, hasPersonalTodos: false, hasHealth: false, extensionPages: [])
+        let inbox = SidebarNavigationCatalog.inbox
+        let todos = SidebarNavigationCatalog.todos
+        let home = NavigationPageID(rawValue: "home")
+        let arrangement = NavigationArrangement(order: [inbox, todos], hidden: [todos])
+        let editor = SidebarNavigationCatalog.EditorPages(pages, arrangement: arrangement,
+                                                         omitted: [inbox, home, .init(rawValue: "settings")])
+        #expect(editor.hidden.map(\.id) == [inbox, home])
+        #expect(editor.pages.first?.id == todos)
+        #expect(!editor.pages.contains { $0.id == inbox })
+    }
+
+    /// Meetings is offered with its library (`RecordingModule.showsLibrary`: a current grant, or meetings to read) or
+    /// while a recording runs (#15214, #28869). Starred and Terminal keep their own checks (`starred_messages`,
+    /// `pane_home_space`), and the editable catalog's pages do not change.
+    @Test func meetingsFollowsTheLibraryAndTheRecorderAndNothingElseChanges() {
+        func places(showsLibrary: Bool, runs: Bool = false) -> SidebarPlaceAvailability {
+            SidebarPlaceAvailability(showsLibrary: showsLibrary, recordingRuns: runs)
+        }
+        let off = places(showsLibrary: false)
+        #expect(!off.offers("recordings"))
+        #expect(places(showsLibrary: false, runs: true).offers("recordings"), "a running recording keeps its way back")
+        #expect(places(showsLibrary: true).offers("recordings"), "a grant, or meetings to read")
+        #expect(SidebarPlaceAvailability.allOffered == places(showsLibrary: true))
+        for key in ["starred", "terminal", "published-pages", "inbox", "routines", "kb", "machines"] {
+            #expect(off.offers(key), "\(key) keeps its own check")
+        }
+
+        // What the app reads: the library's own rule (a current grant, or meetings to read) and the recorder.
+        #expect(SidebarPlaceAvailability.current
+            == places(showsLibrary: RecordingModule.showsLibrary, runs: RecordingCapture.shared.state != .idle))
+
+        // The editable catalog has no Meetings page: Starred still follows only its own flag there.
+        func catalog(starred: Bool) -> [SidebarNavigationCatalog.PageItem] {
+            SidebarNavigationCatalog.availablePages(hasMessages: false, hasStarred: starred, hasTodos: true, todosSplit: false,
+                                                    hasPersonalTodos: false, hasHealth: false, extensionPages: [])
+        }
+        let pages = catalog(starred: true)
+        #expect(pages.contains { $0.id == SidebarNavigationCatalog.starred })
+        #expect(!catalog(starred: false).contains { $0.id == SidebarNavigationCatalog.starred })
+        #expect(!pages.contains { $0.id.rawValue == "recordings" })
+
+        // Edit Pages' hidden list: an omitted Meetings is listed only while the hub offers it; Terminal stays as it was.
+        let inbox = SidebarNavigationCatalog.inbox
+        let recordings = NavigationPageID(rawValue: "recordings")
+        let terminal = NavigationPageID(rawValue: "terminal")
+        let omitted: Set<NavigationPageID> = [inbox, recordings, terminal]
+        let offered = SidebarNavigationCatalog.EditorPages(pages, arrangement: NavigationArrangement(), omitted: omitted)
+        #expect(offered.hidden.map(\.id) == [inbox, recordings, terminal])
+        #expect(SidebarNavigationCatalog.EditorPages(pages, arrangement: NavigationArrangement(), omitted: omitted,
+                                                     places: places(showsLibrary: true)).hidden.map(\.id) == [inbox, recordings, terminal])
+        let notOffered = SidebarNavigationCatalog.EditorPages(pages, arrangement: NavigationArrangement(), omitted: omitted,
+                                                              places: off)
+        #expect(notOffered.hidden.map(\.id) == [inbox, terminal])
+        #expect(notOffered.pages.map(\.id) == offered.pages.map(\.id))
+    }
+
     @Test func explicitHiddenWinsOverShownAndDefaults() {
         let arrangement = NavigationArrangement(
             order: [SidebarNavigationCatalog.routines, SidebarNavigationCatalog.inbox, SidebarNavigationCatalog.todos],
@@ -208,6 +370,8 @@ import Testing
             hasMessages: false,
             hasStarred: false,
             hasTodos: true,
+            todosSplit: false,
+            hasPersonalTodos: false,
             hasHealth: false,
             extensionPages: []
         )
@@ -215,6 +379,23 @@ import Testing
         #expect(!visible.contains { $0.id == SidebarNavigationCatalog.inbox })
         #expect(visible.first?.id == SidebarNavigationCatalog.routines)
         #expect(visible.map(\.id).prefix(2) == [SidebarNavigationCatalog.routines, SidebarNavigationCatalog.todos])
+    }
+
+    @Test func savedVisibilityCannotShowAnUnloadedPersonalToDosPage() {
+        let personal = SidebarNavigationCatalog.personalTodos
+        let arrangement = NavigationArrangement(order: [personal], shown: [personal])
+        let catalog = SidebarNavigationCatalog.availablePages(
+            hasMessages: false,
+            hasStarred: false,
+            hasTodos: true,
+            todosSplit: true,
+            hasPersonalTodos: false,
+            hasHealth: false,
+            extensionPages: []
+        )
+        let visible = SidebarNavigationCatalog.visiblePages(catalog, using: arrangement).map(\.id)
+        #expect(visible.contains(SidebarNavigationCatalog.tasks))
+        #expect(!visible.contains(personal))
     }
 
     private final class AsyncGate {

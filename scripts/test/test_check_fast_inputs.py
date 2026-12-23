@@ -31,6 +31,9 @@ except ImportError:  # Windows
 # test_check_fast.py.
 from test_check_fast import GUARD_SUITES, PASSING, copy_check_fast
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # scripts/, for host_bash
+import host_bash  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -43,9 +46,10 @@ FAKE_GOFMT = ('#!/bin/sh\nprintf "%s|%s\\n" "${PERSONA_HEAVY_SLOT_HELD:-}" "$*" 
               '[ "$1" = -l ] && shift\nfor f in "$@"; do grep -l "' + UNFORMATTED + '" "$f"; done\nexit 0\n')
 # The package lists of check-fast's two repo-wide guard calls: whole packages, and the named guard and contract tests
 # (-run) of packages whose other tests are slow or need Postgres (#12842).
-GUARD_PACKAGES = "./internal/lazyre ./internal/archguard ./internal/tzguard ./plugins ./internal/i18n ./internal/prompts"
-GUARD_RUN_PACKAGES = ("./internal/hub ./internal/assistant ./internal/update ./cmd/persona-hub ./cmd/persona-manager "
-                      "./cmd/persona-node")
+GUARD_PACKAGES = ("./internal/lazyre ./internal/archguard ./internal/tzguard ./plugins ./internal/i18n ./internal/prompts "
+                  "./internal/hub/storeguard")
+GUARD_RUN_PACKAGES = ("./internal/hub ./internal/assistant ./internal/assistant/models ./internal/update "
+                      "./cmd/persona-hub ./cmd/persona-manager ./cmd/persona-node ./internal/upgrade ./internal/hubcli")
 
 
 @unittest.skipUnless(shutil.which("timeout") or shutil.which("gtimeout"), "check-fast.sh needs GNU timeout")
@@ -96,8 +100,10 @@ class CheckFastServerInputsTests(unittest.TestCase):
         (bin_dir / "npm").chmod(0o755)
         self.go_log = bin_dir / "calls.log"
         self.gofmt_log = bin_dir / "gofmt.log"
-        # The fake go records GOOS only as check-fast's Windows vet sets it.
-        self.env = {**{key: value for key, value in os.environ.items() if key not in ("GOOS", "GOARCH")},
+        # The fake go records GOOS only as check-fast's Windows vet sets it; the test binaries' DWARF switch (#26136)
+        # stays at its default.
+        self.env = {**{key: value for key, value in os.environ.items()
+                       if key not in ("GOOS", "GOARCH", "PERSONA_GO_TEST_DWARF")},
                     "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", "FAKE_GO_LOG": str(self.go_log),
                     "FAKE_GOFMT_LOG": str(self.gofmt_log)}
 
@@ -110,7 +116,7 @@ class CheckFastServerInputsTests(unittest.TestCase):
         subprocess.run(["git", "-C", str(self.repo), *args], check=True, capture_output=True)
 
     def check_fast(self, code=0, env=None, args=()):
-        run = subprocess.run(["bash", "scripts/test/check-fast.sh", "--base", "base", *args], cwd=self.repo,
+        run = subprocess.run([host_bash.bash(), "scripts/test/check-fast.sh", "--base", "base", *args], cwd=self.repo,
                              env={**self.env, **(env or {})}, capture_output=True, text=True, timeout=300)
         out = run.stdout + run.stderr
         self.assertEqual(code, run.returncode, out)
@@ -213,7 +219,7 @@ class CheckFastServerInputsTests(unittest.TestCase):
         self.git("checkout", "-q", "--", "apple")
         self.write("android/core/contracts/src/Calls.kt", "class Calls(val id: Int)\n")
         # A plan only: the android checks it also queues need the real checkers.
-        run = subprocess.run(["bash", "scripts/test/check-fast.sh", "--dry-run", "--base", "base"], cwd=self.repo,
+        run = subprocess.run([host_bash.bash(), "scripts/test/check-fast.sh", "--dry-run", "--base", "base"], cwd=self.repo,
                              env=self.env, capture_output=True, text=True, timeout=300)
         self.assertEqual(0, run.returncode, run.stdout + run.stderr)
         self.assertIn("queued: server go test ./internal/contract/...", run.stdout)
@@ -221,7 +227,7 @@ class CheckFastServerInputsTests(unittest.TestCase):
 
     def plan(self, listed, env=None):
         """check-fast's plan for the listed paths: (exit code, output)."""
-        run = subprocess.run(["bash", "scripts/test/check-fast.sh", "--dry-run", "--changed-from", "-"], cwd=self.repo,
+        run = subprocess.run([host_bash.bash(), "scripts/test/check-fast.sh", "--dry-run", "--changed-from", "-"], cwd=self.repo,
                              env=env or self.env, input="".join(p + "\n" for p in listed), capture_output=True,
                              text=True, timeout=300)
         return run.returncode, run.stdout + run.stderr
@@ -432,7 +438,7 @@ class CheckFastServerInputsTests(unittest.TestCase):
     def test_all_vets_and_formats_the_whole_trees_as_ci_does(self):
         # --all vets the whole module on both platforms and runs gofmt over server/ and sdk/go/, as scripts/ci/server.sh
         # does. Other checks of --all have nothing to run on in this tree; only these calls matter here.
-        subprocess.run(["bash", "scripts/test/check-fast.sh", "--all"], cwd=self.repo, env=self.env,
+        subprocess.run([host_bash.bash(), "scripts/test/check-fast.sh", "--all"], cwd=self.repo, env=self.env,
                        capture_output=True, text=True, timeout=300)
         self.assertEqual(["server|vet -ldflags= ./...", "server|GOOS=windows vet -ldflags= ./..."], self.vet_calls())
         calls = self.gofmt_calls()
@@ -577,10 +583,12 @@ class CheckFastServerInputsTests(unittest.TestCase):
                                  self.assistant_packages(packages), out)
                 self.assertIn("PASS     server go build ./internal/assistant", out)
                 self.assertIn("server|build ./internal/assistant", self.go_calls())
-                # The root package's guard tests are root package tests: the guard job leaves the package out.
+                # The root package's guard tests are root package tests: the guard job leaves the package out (and
+                # keeps the component packages that have guard tests, internal/assistant/models).
                 self.assertEqual(1, len(self.guard_run_call()), out)
                 self.assertTrue(self.guard_run_call()[0].endswith(
-                    " ./internal/hub ./internal/update ./cmd/persona-hub ./cmd/persona-manager ./cmd/persona-node"), out)
+                    " ./internal/hub ./internal/assistant/models ./internal/update ./cmd/persona-hub"
+                    " ./cmd/persona-manager ./cmd/persona-node ./internal/upgrade ./internal/hubcli"), out)
                 self.assertIn(self.ASSISTANT_INFO_COMPONENTS + " (internal/assistant/launch)", out)
                 self.assertIn("left to the PR gate (scripts/ci/affected.sh) and CI on main", out)
 
@@ -679,9 +687,306 @@ class CheckFastServerInputsTests(unittest.TestCase):
         self.assertIn("server|build ./internal/assistant", self.go_calls())
         self.assertIn(self.ASSISTANT_INFO_COMPONENTS + " (internal/assistant/kbsent)", out)
 
-    def test_go_runs_with_trimpath_and_the_callers_flags(self):
-        # Worktrees share compiled packages only under -trimpath (#10614): check-fast adds it with
-        # scripts/test/go_trimpath.sh, which keeps a user-set GOFLAGS.
+    # The node component rule (#33387): the same mechanism for ./internal/node/..., which will hold agentexec and
+    # sessionexec after their move into the node namespace. The root package imports the changed components, so it
+    # is excluded from the importer walk and only has to compile; its tests stay with the PR gate.
+    NODE_BASE = {
+        "server/internal/node/node.go":
+            'package node\n\nimport "example.com/server/internal/node/agyswarm"\n',
+        "server/internal/node/prompts/answer.md": "answer\n",  # embedded by the root: no .go file here
+        "server/internal/node/agyswarm/swarm.go": "package agyswarm\n",
+        "server/internal/node/agyswarm/testdata/case.json": "{}\n",
+        "server/internal/node/mcpcatalog/catalog.go": "package mcpcatalog\n",
+        # A direct non-test importer and one that imports it in turn.
+        "server/internal/node/swarmuser/user.go":
+            'package swarmuser\n\nimport "example.com/server/internal/node/agyswarm"\n',
+        "server/internal/node/swarmconsumer/consumer.go":
+            'package swarmconsumer\n\nimport "example.com/server/internal/node/swarmuser"\n',
+        # A test-only importer runs, but what imports it is not reached through it.
+        "server/internal/node/swarmtestonly/link_test.go":
+            'package swarmtestonly\n\nimport "example.com/server/internal/node/agyswarm"\n',
+        "server/internal/node/swarmtestonly/swarmtestonly.go": "package swarmtestonly\n",
+        "server/internal/node/aftertestonly/after.go":
+            'package aftertestonly\n\nimport "example.com/server/internal/node/swarmtestonly"\n',
+        # A node package reached through an importer outside internal/node; the outside package itself is not tested.
+        "server/internal/bridge/bridge.go":
+            'package bridge\n\nimport "example.com/server/internal/node/agyswarm"\n',
+        "server/internal/node/viabridge/via.go":
+            'package viabridge\n\nimport "example.com/server/internal/bridge"\n',
+        # Not importers: a comment and a directory go leaves out.
+        "server/internal/node/ignored/ignored.go":
+            'package ignored\n\n// Like "example.com/server/internal/node/agyswarm".\n',
+        "server/internal/node/testdata/planted/planted.go":
+            'package planted\n\nimport "example.com/server/internal/node/agyswarm"\n',
+        "server/internal/hub/hub.go": "package hub\n",
+        # A root package test that reads a fixture.
+        "server/internal/node/root_read_test.go":
+            'package node\n\nconst cases = "spec/fixtures/node-case"\n',
+        "spec/fixtures/node-case/a.json": "{}\n",
+    }
+    NODE_INFO_COMPONENTS = ("INFO  node: every changed server/ and sdk/go/ path is in a component package "
+                            "under internal/node")
+
+    def node_repo(self):
+        for path, text in self.NODE_BASE.items():
+            self.write(path, text)
+        self.git("add", "-A")
+        self.git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "node")
+        self.git("tag", "-f", "base")
+
+    def node_packages(self, packages):
+        return [package for package in packages if package.startswith("./internal/node")]
+
+    def test_a_node_component_change_runs_the_affected_subtree_and_builds_the_root(self):
+        self.node_repo()
+        for changed, text in (("server/internal/node/agyswarm/swarm.go",
+                               "package agyswarm\n\n// changed\n"),
+                              ("server/internal/node/agyswarm/testdata/case.json",
+                               '{"changed": true}\n')):  # testdata is its package's
+            with self.subTest(changed=changed):
+                self.git("checkout", "-q", "--", ".")
+                self.git("clean", "-fdq", "--", "server")
+                self.go_log.unlink(missing_ok=True)
+                self.write(changed, text)
+                out, packages = self.check_fast()
+                self.assertIn("./internal/node/agyswarm/...", self.node_packages(packages), out)
+                self.assertNotIn("./internal/node/...", self.node_packages(packages), out)
+                self.assertNotIn("./internal/node", self.node_packages(packages), out)
+                self.assertIn("PASS     server go build ./internal/node", out)
+                self.assertIn("server|build ./internal/node", self.go_calls())
+                self.assertNotIn("server|build ./internal/assistant", self.go_calls())
+                # The repo-wide guards stay; the node root is not one of the guard packages compiled by name.
+                self.assertEqual(1, len(self.guard_run_call()), out)
+                self.assertTrue(self.guard_run_call()[0].endswith(" " + GUARD_RUN_PACKAGES), out)
+                self.assertIn(self.NODE_INFO_COMPONENTS + " (internal/node/agyswarm)", out)
+                self.assertIn("left to the PR gate (scripts/ci/affected.sh) and CI on main", out)
+
+    def test_a_node_root_change_runs_the_whole_node_subtree(self):
+        self.node_repo()
+        for changed, text in (("server/internal/node/node.go", "package node\n\n// changed\n"),
+                              ("server/internal/node/prompts/answer.md", "changed\n")):
+            with self.subTest(changed=changed):
+                self.git("checkout", "-q", "--", ".")
+                self.git("clean", "-fdq", "--", "server")
+                self.go_log.unlink(missing_ok=True)
+                self.write(changed, text)
+                out, packages = self.check_fast()
+                self.assertEqual(["./internal/node/..."], self.node_packages(packages), out)
+                self.assertNotIn("server|build ./internal/node", self.go_calls())
+                self.assertTrue(self.guard_run_call()[0].endswith(" " + GUARD_RUN_PACKAGES), out)
+                self.assertIn("INFO  node: %s is in the root package, so go test ./internal/node/... runs whole"
+                              % changed, out)
+
+    def test_a_node_root_test_reading_a_changed_input_runs_the_whole_node_subtree(self):
+        self.node_repo()
+        self.write("server/internal/node/agyswarm/swarm.go", "package agyswarm\n\n// changed\n")
+        self.write("spec/fixtures/node-case/a.json", '{"changed": true}\n')
+        out, packages = self.check_fast()
+        self.assertEqual(["./internal/node/..."], self.node_packages(packages), out)
+        self.assertIn("INFO  node: a test of the root package reads a changed file", out)
+
+    def test_a_node_component_and_another_server_or_sdk_path_run_the_whole_node_subtree(self):
+        self.node_repo()
+        for other in ("server/internal/hub/hub.go", "server/go.mod", "sdk/go/x.go"):
+            with self.subTest(other=other):
+                self.git("checkout", "-q", "--", ".")
+                self.git("clean", "-fdq", "--", "server", "sdk")
+                self.go_log.unlink(missing_ok=True)
+                self.write("server/internal/node/agyswarm/swarm.go", "package agyswarm\n\n// changed\n")
+                self.write(other, "package hub\n\n// changed\n" if other == "server/internal/hub/hub.go" else
+                           ("package x\n" if other.endswith(".go") else "module example.com/server\n\n// x\n"))
+                out, packages = self.check_fast()
+                self.assertEqual(["./internal/node/..."], self.node_packages(packages), out)
+                self.assertNotIn("server|build ./internal/node", self.go_calls())
+                self.assertTrue(self.guard_run_call()[0].endswith(" " + GUARD_RUN_PACKAGES), out)
+                self.assertIn("INFO  node: %s changes too, outside internal/node" % other, out)
+                if other == "server/internal/hub/hub.go":
+                    self.assertIn("./internal/hub/...", packages, out)
+
+    def test_node_importers_are_followed_transitively_but_only_inside_the_root(self):
+        self.node_repo()
+        self.write("server/internal/node/agyswarm/swarm.go", "package agyswarm\n\n// changed\n")
+        out, packages = self.check_fast()
+        self.assertEqual([
+            "./internal/node/agyswarm/...",
+            "./internal/node/swarmconsumer/...",
+            "./internal/node/swarmtestonly/...",
+            "./internal/node/swarmuser/...",
+            "./internal/node/viabridge/...",
+        ], self.node_packages(packages), out)
+        self.assertNotIn("./internal/node/aftertestonly/...", packages, out)  # reached through a test-only edge
+        self.assertNotIn("./internal/bridge/...", packages, out)  # outside the root: the PR gate's packages
+        self.assertNotIn("./internal/node/mcpcatalog/...", packages, out)
+        self.assertNotIn("./internal/node/ignored/...", packages, out)
+        self.assertNotIn("./internal/node/testdata/planted/...", packages, out)
+
+    def test_a_non_node_change_does_not_trigger_the_node_rule(self):
+        self.node_repo()
+        self.write("server/internal/hub/hub.go", "package hub\n\n// changed\n")
+        out, packages = self.check_fast()
+        self.assertEqual(["./internal/hub/..."],
+                         [package for package in packages if package.startswith("./internal/hub/")], out)
+        self.assertNotIn("INFO  node:", out)
+        self.assertNotIn("server|build ./internal/node", self.go_calls())
+
+    # The hub component rule (#34788): the same mechanism for ./internal/hub/.... Its root package is one of
+    # GO_GUARD_TEST_PKGS, so a component-only change also leaves ./internal/hub out of the guard job's named-test
+    # command; ./internal/hub/storeguard is a separate whole-package guard and must keep running.
+    HUB_BASE = {
+        "server/internal/hub/hub.go":
+            'package hub\n\nimport "example.com/server/internal/hub/pushburst"\n',
+        # No .go file here: the directory belongs to the root package that embeds it.
+        "server/internal/hub/webdist/index.html": "<html></html>\n",
+        "server/internal/hub/pushburst/push.go": "package pushburst\n",
+        "server/internal/hub/pushburst/testdata/case.json": "{}\n",
+        "server/internal/hub/routeowner/owner.go": "package routeowner\n",
+        # A direct non-test importer and one that imports it in turn.
+        "server/internal/hub/pushuser/user.go":
+            'package pushuser\n\nimport "example.com/server/internal/hub/pushburst"\n',
+        "server/internal/hub/pushconsumer/consumer.go":
+            'package pushconsumer\n\nimport "example.com/server/internal/hub/pushuser"\n',
+        # A test-only importer runs, but what imports it is not reached through it.
+        "server/internal/hub/pushtestonly/link_test.go":
+            'package pushtestonly\n\nimport "example.com/server/internal/hub/pushburst"\n',
+        "server/internal/hub/pushtestonly/pushtestonly.go": "package pushtestonly\n",
+        "server/internal/hub/aftertestonly/after.go":
+            'package aftertestonly\n\nimport "example.com/server/internal/hub/pushtestonly"\n',
+        # A hub package reached through an importer outside internal/hub; the outside package itself is not tested.
+        "server/internal/bridge/bridge.go":
+            'package bridge\n\nimport "example.com/server/internal/hub/pushburst"\n',
+        "server/internal/hub/viabridge/via.go":
+            'package viabridge\n\nimport "example.com/server/internal/bridge"\n',
+        # Not importers: a comment and a directory go leaves out.
+        "server/internal/hub/ignored/ignored.go":
+            'package ignored\n\n// Like "example.com/server/internal/hub/pushburst".\n',
+        "server/internal/hub/testdata/planted/planted.go":
+            'package planted\n\nimport "example.com/server/internal/hub/pushburst"\n',
+        "server/internal/node/node.go": "package node\n",
+        # A root package test that reads a fixture.
+        "server/internal/hub/root_read_test.go":
+            'package hub\n\nconst cases = "spec/fixtures/hub-case"\n',
+        "spec/fixtures/hub-case/a.json": "{}\n",
+    }
+    HUB_INFO_COMPONENTS = ("INFO  hub: every changed server/ and sdk/go/ path is in a component package "
+                           "under internal/hub")
+    # GO_GUARD_RUN_PACKAGES without the hub root, which the narrowed rule skips in the named-test command.
+    HUB_GUARD_RUN_PACKAGES = ("./internal/assistant ./internal/assistant/models ./internal/update "
+                             "./cmd/persona-hub ./cmd/persona-manager ./cmd/persona-node ./internal/upgrade "
+                             "./internal/hubcli")
+
+    def hub_repo(self):
+        for path, text in self.HUB_BASE.items():
+            self.write(path, text)
+        self.git("add", "-A")
+        self.git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "hub")
+        self.git("tag", "-f", "base")
+
+    def hub_packages(self, packages):
+        # The first whole-package guard command ends with ./internal/hub/storeguard; it is not a planned test group.
+        return [package for package in packages
+                if (package == "./internal/hub" or package.startswith("./internal/hub/"))
+                and package != "./internal/hub/storeguard"]
+
+    def test_a_hub_component_change_runs_the_affected_subtree_builds_the_root_and_skips_its_guard_tests(self):
+        self.hub_repo()
+        for changed, text in (("server/internal/hub/pushburst/push.go", "package pushburst\n\n// changed\n"),
+                              ("server/internal/hub/pushburst/testdata/case.json", '{"changed": true}\n')):
+            with self.subTest(changed=changed):
+                self.git("checkout", "-q", "--", ".")
+                self.git("clean", "-fdq", "--", "server")
+                self.go_log.unlink(missing_ok=True)
+                self.write(changed, text)
+                out, packages = self.check_fast()
+                self.assertEqual([
+                    "./internal/hub/pushburst/...",
+                    "./internal/hub/pushconsumer/...",
+                    "./internal/hub/pushtestonly/...",
+                    "./internal/hub/pushuser/...",
+                    "./internal/hub/viabridge/...",
+                ], self.hub_packages(packages), out)
+                self.assertNotIn("./internal/hub/...", self.hub_packages(packages), out)
+                self.assertNotIn("./internal/hub", self.hub_packages(packages), out)
+                self.assertIn("PASS     server go build ./internal/hub", out)
+                self.assertIn("server|build ./internal/hub", self.go_calls())
+                # The hub root's named guard tests are skipped with the root test binary, while the separate
+                # storeguard package in the whole-package guard command still runs.
+                self.assertEqual(1, len(self.guard_run_call()), out)
+                self.assertTrue(self.guard_run_call()[0].endswith(" " + self.HUB_GUARD_RUN_PACKAGES), out)
+                self.assertTrue(any(call.endswith("./internal/hub/storeguard") for call in self.go_calls()), out)
+                self.assertIn(self.HUB_INFO_COMPONENTS + " (internal/hub/pushburst)", out)
+                self.assertIn("left to the PR gate (scripts/ci/affected.sh) and CI on main", out)
+
+    def test_a_hub_root_change_runs_the_whole_hub_subtree(self):
+        self.hub_repo()
+        for changed, text in (("server/internal/hub/hub.go", "package hub\n\n// changed\n"),
+                              ("server/internal/hub/webdist/index.html", "<html>changed</html>\n")):
+            with self.subTest(changed=changed):
+                self.git("checkout", "-q", "--", ".")
+                self.git("clean", "-fdq", "--", "server")
+                self.go_log.unlink(missing_ok=True)
+                self.write("server/internal/hub/pushburst/push.go", "package pushburst\n\n// changed\n")
+                self.write(changed, text)
+                out, packages = self.check_fast()
+                self.assertEqual(["./internal/hub/..."], self.hub_packages(packages), out)
+                self.assertNotIn("server|build ./internal/hub", self.go_calls())
+                self.assertTrue(self.guard_run_call()[0].endswith(" " + GUARD_RUN_PACKAGES), out)
+                self.assertIn("INFO  hub: %s is in the root package, so go test ./internal/hub/... runs whole"
+                              % changed, out)
+
+    def test_a_hub_root_test_reading_a_changed_input_runs_the_whole_hub_subtree(self):
+        self.hub_repo()
+        self.write("server/internal/hub/pushburst/push.go", "package pushburst\n\n// changed\n")
+        self.write("spec/fixtures/hub-case/a.json", '{"changed": true}\n')
+        out, packages = self.check_fast()
+        self.assertEqual(["./internal/hub/..."], self.hub_packages(packages), out)
+        self.assertIn("INFO  hub: a test of the root package reads a changed file", out)
+        self.assertTrue(self.guard_run_call()[0].endswith(" " + GUARD_RUN_PACKAGES), out)
+
+    def test_the_hub_root_tests_run_on_request(self):
+        self.hub_repo()
+        self.write("server/internal/hub/pushburst/push.go", "package pushburst\n\n// changed\n")
+        for env, args in (({"CHECK_FAST_HUB_ROOT_TESTS": "1"}, ()), ({}, ("--hub-root-tests",))):
+            with self.subTest(env=env, args=args):
+                self.git("checkout", "-q", "--", ".")
+                self.git("clean", "-fdq", "--", "server")
+                self.write("server/internal/hub/pushburst/push.go", "package pushburst\n\n// changed again\n")
+                self.go_log.unlink(missing_ok=True)
+                out, packages = self.check_fast(env=env, args=args)
+                self.assertEqual(["./internal/hub/..."], self.hub_packages(packages), out)
+                self.assertNotIn("server|build ./internal/hub", self.go_calls())
+                self.assertTrue(self.guard_run_call()[0].endswith(" " + GUARD_RUN_PACKAGES), out)
+                self.assertIn("INFO  hub: the root package's tests run, on request", out)
+
+    def test_a_hub_component_and_another_server_or_sdk_path_run_the_whole_hub_subtree(self):
+        self.hub_repo()
+        for other in ("server/internal/foo/x.go", "server/go.mod", "sdk/go/x.go"):
+            with self.subTest(other=other):
+                self.git("checkout", "-q", "--", ".")
+                self.git("clean", "-fdq", "--", "server", "sdk")
+                self.go_log.unlink(missing_ok=True)
+                self.write("server/internal/hub/pushburst/push.go", "package pushburst\n\n// changed\n")
+                self.write(other, "package foo\n" if other.endswith(".go") else "module example.com/server\n\n// x\n")
+                out, packages = self.check_fast()
+                self.assertEqual(["./internal/hub/..."], self.hub_packages(packages), out)
+                self.assertNotIn("server|build ./internal/hub", self.go_calls())
+                self.assertTrue(self.guard_run_call()[0].endswith(" " + GUARD_RUN_PACKAGES), out)
+                self.assertIn("INFO  hub: %s changes too, outside internal/hub" % other, out)
+                if other == "server/internal/foo/x.go":
+                    self.assertIn("./internal/foo/...", packages, out)  # its own row applies too
+
+    def test_a_non_hub_change_does_not_trigger_the_hub_rule(self):
+        self.hub_repo()
+        self.write("server/internal/node/node.go", "package node\n\n// changed\n")
+        out, packages = self.check_fast()
+        self.assertEqual(["./internal/node/..."],
+                         [package for package in packages if package.startswith("./internal/node")], out)
+        self.assertNotIn("INFO  hub:", out)
+        self.assertNotIn("server|build ./internal/hub", self.go_calls())
+
+    def go_flags_of_each_call(self):
+        """Run check-fast with the real GOFLAGS helper on a change to one server package, a top-level server/ file and
+        sdk/go; return its go test calls in server/ and its other go calls (vet, build, sdk/go's go test), each as
+        [cwd, GOFLAGS, args]."""
         shutil.copy(ROOT / "scripts/test/go_trimpath.sh", self.repo / "scripts/test/go_trimpath.sh")
         self.git("add", "-A")
         self.git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-q", "-m", "helper")
@@ -692,14 +997,41 @@ class CheckFastServerInputsTests(unittest.TestCase):
             'printf "%s|%s|%s\\n" "${PWD##*/}" "$GOFLAGS" "$*" >> "$FAKE_GO_LOG"\n')
         self.env["GOFLAGS"] = "-mod=readonly"
         self.write("server/internal/foo/x.go", "package foo\n")
+        self.write("server/notes.txt", "notes\n")  # no package group covers it: go build ./...
+        self.write("sdk/go/x.go", "package sdk\n")  # sdk/go's own go test
         self.check_fast()
         calls = [line.split("|", 2) for line in self.go_log.read_text().splitlines()]
         tests = [call for call in calls if call[0] == "server" and call[2].startswith("test ")]
         self.assertEqual(3, len(tests), calls)  # the package and the two guard calls
         vets = [call for call in calls if call[0] == "server" and call[2].startswith("vet ")]
         self.assertEqual(2, len(vets), calls)  # the module and the changed group for Windows
-        for _, goflags, _ in tests + vets:
-            self.assertEqual("-mod=readonly -trimpath", goflags)
+        builds = [call for call in calls if call[0] == "server" and call[2].startswith("build ")]
+        self.assertEqual(1, len(builds), calls)
+        sdk_tests = [call for call in calls if call[0] == "go" and call[2].startswith("test ")]
+        self.assertEqual(1, len(sdk_tests), calls)
+        return tests, vets + builds + sdk_tests
+
+    def test_go_runs_with_trimpath_and_the_callers_flags(self):
+        # Worktrees share compiled packages only under -trimpath (#10614): check-fast adds it with
+        # scripts/test/go_trimpath.sh, which keeps a user-set GOFLAGS. Its go test runs also take the helper's --test
+        # flags, so the test binaries carry no DWARF (#26136); go vet, go build and sdk/go's tests keep the plain value.
+        dwarf_off = "-gcflags=github.com/nwverse/persona/server/internal/assistant=-dwarf=false -ldflags=-w"
+        tests, others = self.go_flags_of_each_call()
+        for _, goflags, args in tests:
+            with self.subTest(call=args):
+                self.assertEqual("-mod=readonly -trimpath " + dwarf_off, goflags)
+        for _, goflags, args in others:
+            with self.subTest(call=args):
+                self.assertEqual("-mod=readonly -trimpath", goflags)
+
+    def test_the_dwarf_switch_keeps_the_plain_value_for_go_test(self):
+        # PERSONA_GO_TEST_DWARF=1 keeps the debug information (#26136): every call sees the plain value. That the
+        # partitioned runner still splits a command under the --test value is test_go_trimpath.py's check.
+        self.env["PERSONA_GO_TEST_DWARF"] = "1"
+        tests, others = self.go_flags_of_each_call()
+        for _, goflags, args in tests + others:
+            with self.subTest(call=args):
+                self.assertEqual("-mod=readonly -trimpath", goflags)
 
     @unittest.skipIf(fcntl is None, "heavy build slots need fcntl (not on Windows)")
     def test_go_and_vitest_run_in_a_heavy_slot_outside_their_timeout(self):
@@ -787,7 +1119,7 @@ class CheckFastServerInputsTests(unittest.TestCase):
         env = {key: value for key, value in self.env.items() if not key.startswith("PERSONA_HEAVY_SLOT")}
         env.update(PERSONA_HEAVY_SLOT_DIR=str(slots), PERSONA_HEAVY_SLOTS_GO="1", PERSONA_HEAVY_SLOT_TIMEOUT="0")
         self.write("server/internal/foo/x.go", "package foo\n")
-        run = subprocess.run(["bash", "scripts/test/check-fast.sh", "--base", "base"], cwd=self.repo, env=env,
+        run = subprocess.run([host_bash.bash(), "scripts/test/check-fast.sh", "--base", "base"], cwd=self.repo, env=env,
                              capture_output=True, text=True, timeout=300)
         out = run.stdout + run.stderr
         self.assertEqual(124, run.returncode, out)
@@ -817,7 +1149,7 @@ class CheckFastServerInputsTests(unittest.TestCase):
         output = Path(tempfile.mkdtemp(prefix="check-fast-out-"))
         self.addCleanup(shutil.rmtree, output)
         with (output / "out").open("w") as out, (output / "err").open("w") as err:
-            proc = subprocess.Popen(["bash", "scripts/test/check-fast.sh", "--base", "base"], cwd=self.repo, env=env,
+            proc = subprocess.Popen([host_bash.bash(), "scripts/test/check-fast.sh", "--base", "base"], cwd=self.repo, env=env,
                                     stdout=out, stderr=err, start_new_session=True)
         self.addCleanup(self.stop_group, proc)
         waiting = "check-fast: go test ./internal/foo/...: waiting for a go slot (1 busy, up to 2m)"
@@ -980,7 +1312,7 @@ class CheckFastWebInputsTests(unittest.TestCase):
 
     def check_fast(self, *args, code=0):
         self.npm_log.unlink(missing_ok=True)
-        run = subprocess.run(["bash", "scripts/test/check-fast.sh", *(args or ("--base", "base"))], cwd=self.repo,
+        run = subprocess.run([host_bash.bash(), "scripts/test/check-fast.sh", *(args or ("--base", "base"))], cwd=self.repo,
                              env=self.env, capture_output=True, text=True, timeout=300)
         out = run.stdout + run.stderr
         if code is not None:
@@ -1177,7 +1509,7 @@ class CheckFastPlanTests(unittest.TestCase):
         subprocess.run(["git", "-C", str(self.repo), *args], check=True, capture_output=True)
 
     def check_fast(self, *args, stdin=None, code=0, cwd=None):
-        run = subprocess.run(["bash", str(self.repo / "scripts/test/check-fast.sh"), *args], cwd=cwd or self.repo,
+        run = subprocess.run([host_bash.bash(), str(self.repo / "scripts/test/check-fast.sh"), *args], cwd=cwd or self.repo,
                              env=self.env, input=stdin, capture_output=True, text=True, timeout=300)
         out = run.stdout + run.stderr
         self.assertEqual(code, run.returncode, out)
@@ -1231,7 +1563,7 @@ class CheckFastPlanTests(unittest.TestCase):
                 grep.write_text(f'#!/bin/sh\nprintf "%s\\n" "$*" >> "{counter}"\nexec "{real_grep}" "$@"\n')
                 grep.chmod(0o755)
                 env = dict(self.env, PATH=f"{bin_dir}{os.pathsep}{self.env['PATH']}")
-                run = subprocess.run(["bash", str(self.repo / "scripts/test/check-fast.sh"), "--dry-run",
+                run = subprocess.run([host_bash.bash(), str(self.repo / "scripts/test/check-fast.sh"), "--dry-run",
                                       "--changed-from", "listed.txt", "--each"], cwd=self.repo, env=env,
                                      capture_output=True, text=True, timeout=300)
                 self.assertEqual(0, run.returncode, run.stdout + run.stderr)
@@ -1381,9 +1713,9 @@ class WebPlanTests(unittest.TestCase):
             self.assertNotIn(pattern, ("*", "**"))
 
     def test_a_view_change_runs_its_related_tests_and_the_tests_that_read_files(self):
-        mode, _, files = self.paths.web_plan(["web/src/views/chat/ChatView.tsx"])
+        mode, _, files = self.paths.web_plan(["web/src/views/shell/chat/ChatView.tsx"])
         self.assertEqual("related", mode)
-        self.assertEqual("src/views/chat/ChatView.tsx", files[0])
+        self.assertEqual("src/views/shell/chat/ChatView.tsx", files[0])
         # Tests that read sources and fixtures from disk run on every related run, found by the scan.
         for reader in ("src/lib/inbox-bar.test.ts", "src/views/chat/sync/sync-scenarios.test.tsx",
                        "src/lib/extension-ui-stream.test.ts"):
@@ -1404,7 +1736,7 @@ class WebPlanTests(unittest.TestCase):
                      "web/package.json", "web/package-lock.json",
                      "web/scripts/installed-deps.mjs"):
             with self.subTest(path=path):
-                self.assertEqual("full", self.paths.web_plan([path, "web/src/views/chat/ChatView.tsx"])[0])
+                self.assertEqual("full", self.paths.web_plan([path, "web/src/views/shell/chat/ChatView.tsx"])[0])
 
     def test_what_the_vitest_setup_file_imports_runs_the_whole_suite(self):
         # web/src/i18n/test-setup.ts loads the admin catalog before every test, though no test needs to import it.

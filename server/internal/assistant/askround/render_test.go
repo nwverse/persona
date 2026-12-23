@@ -24,6 +24,7 @@ func answerGolden(t *testing.T, name, got string) {
 
 func TestRenderAnswerGoldens(t *testing.T) {
 	answerGolden(t, "ask_release.tool_result", prompts.RenderQuestionReleased(prompts.QuestionAskedLater{ID: "ix_0a1b2c", Until: "11-08 17:04"}))
+	answerGolden(t, "ask_release.tool_result_internal", prompts.RenderQuestionReleased(prompts.QuestionAskedLater{ID: "ix_0a1b2c", Until: "11-08 17:04", Internal: true}))
 	answerGolden(t, "ask_later.tool_result", prompts.RenderQuestionAskedLater(prompts.QuestionAskedLater{ID: "ix_0a1b2c", Until: "11-08 17:04"}))
 	answerGolden(t, "ask_later.expired_after_user_wrote", prompts.RenderAskLater(prompts.AskLater{When: "11-08 15:04", Questions: []string{"Merge the release PR now?"}, Spoke: true}))
 	answerGolden(t, "ask_later.expired", prompts.RenderAskLater(prompts.AskLater{When: "11-08 15:04", Questions: []string{"Merge the release PR now?"},
@@ -33,7 +34,9 @@ func TestRenderAnswerGoldens(t *testing.T) {
 		TodoID: "todo_ask_0a1b2c", Title: "Merge the release PR now?",
 	}))
 	answerGolden(t, "assistant_snapshot.asked", prompts.RenderSnapshot(prompts.Snapshot{Now: at, Zone: "UTC",
-		Asked: []prompts.SnapshotAsked{{TodoID: "todo_ask_0a1b2c", Question: "Merge the release PR now?", At: at.Add(-3 * time.Hour)}}}))
+		Asked: []prompts.SnapshotAsked{{TodoID: "todo_ask_0a1b2c", Question: "Merge the release PR now?", At: at.Add(-3 * time.Hour)},
+			{TodoID: "todo_ask_3d4e5f", Question: "Delete the old bucket?", At: at.Add(-2 * time.Hour), Mine: true, UserSince: true, Irreversible: true},
+			{TodoID: "todo_ask_6a7b8c", Question: "Rename the project?", At: at.Add(-time.Hour), UserSince: true}}}))
 	answerGolden(t, "ask_todo.tool_result_default_later", prompts.RenderQuestionMovedToTodo(prompts.QuestionMovedToTodo{
 		TodoID: "todo_ask_0a1b2c", Title: "Merge the release PR now?", DefaultAt: "11-08 21:04",
 	}))

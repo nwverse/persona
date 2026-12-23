@@ -16,6 +16,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import java.time.Instant
 import persona.core.contracts.BriefBody
 import persona.core.contracts.BriefDone
 import persona.core.contracts.BriefFailed
@@ -24,7 +25,10 @@ import persona.core.contracts.BriefRow
 import persona.core.contracts.BriefSetup
 import persona.core.contracts.BriefTake
 import persona.core.contracts.FeedItem
+import persona.core.contracts.api.AssistantManagerChoice
+import persona.core.contracts.api.ManagerRoster
 import persona.core.contracts.brief
+import persona.core.designsystem.DecisionVisualEvidenceSection
 import persona.core.designsystem.JButton
 import persona.core.designsystem.TodoCardLinks
 import persona.core.designsystem.JButtonKind
@@ -203,8 +207,20 @@ private fun BriefAccept(brief: BriefBody, host: AssistantTaskHost) {
 private fun BriefAcceptRow(row: BriefRow, host: AssistantTaskHost) {
     val busy by host.tasks.busy.collectAsStateWithLifecycle()
     val outcomes by host.tasks.briefOutcomes.collectAsStateWithLifecycle()
+    val todos by host.tasks.todos.collectAsStateWithLifecycle()
     val outcome = outcomes[briefAcceptOutcomeKey(row.id, row.askedAt.orEmpty())]
-    val askedAt = row.askedAt.orEmpty()
+    val managerChoice by AssistantManagerChoice.current.collectAsStateWithLifecycle()
+    val defaultManagerId = managerChoice.defaultId.ifBlank { ManagerRoster.ASSISTANT_MANAGER }
+    val askedAt = row.askedAt?.trim().orEmpty()
+    val expectedManager = normalizeBriefManager(host.manager, defaultManagerId)
+    val liveTodo = if (askedAt.isNotEmpty()) {
+        todos.firstOrNull { candidate ->
+            candidate.id == row.id &&
+                normalizeBriefManager(candidate.manager, defaultManagerId) == expectedManager &&
+                briefAskedAtMatches(askedAt, candidate.ask?.askedAt)
+        }
+    } else null
+    val liveVisualEvidence = liveTodo?.ask?.visualEvidence
     val sending = "accept:${row.id}" in busy
     Column(Modifier.fillMaxWidth().padding(vertical = Tokens.Space.xs), verticalArrangement = Arrangement.spacedBy(Tokens.Space.xxs)) {
         Text(row.title, style = PersonaTheme.type.bodyStrong, color = PersonaTheme.palette.ink)
@@ -214,24 +230,52 @@ private fun BriefAcceptRow(row: BriefRow, host: AssistantTaskHost) {
             Text(stringResource(R.string.chat_tray_recommended, it), style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink2)
         }
         TodoCardLinks(row.links, row.evidenceLink)
+        if (liveVisualEvidence != null) {
+            DecisionVisualEvidenceSection(
+                todoId = row.id,
+                evidence = liveVisualEvidence,
+                manager = liveTodo?.manager ?: host.manager,
+                todoImages = host.tasks,
+                testTagPrefix = "brief-visual-evidence-${row.id}",
+            )
+        }
         Text(briefMeta(row), style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink2)
         if (outcome != null) {
-            val text = when (outcome) {
+            val (text, color) = when (outcome) {
                 BriefOutcome.Taken -> stringResource(when (row.take) {
                     BriefTake.Accept, null -> R.string.chat_brief_accepted
                     BriefTake.GotIt -> R.string.chat_brief_noted
                     BriefTake.Recommendation -> R.string.chat_brief_recommendation_taken
-                })
-                BriefOutcome.Completed -> stringResource(R.string.chat_tray_done)
-                BriefOutcome.AlreadyHandled -> stringResource(R.string.chat_brief_already_handled)
-                BriefOutcome.HubTooOld -> stringResource(R.string.chat_brief_hub_too_old)
-                else -> ""
+                }) to PersonaTheme.palette.ink2
+                BriefOutcome.Pending -> stringResource(
+                    persona.core.designsystem.R.string.designsystem_recorded_answer_pending,
+                ) to PersonaTheme.palette.working.text
+                BriefOutcome.RecordedForSupervisor -> stringResource(
+                    persona.core.designsystem.R.string.designsystem_recorded_answer_supervisor,
+                ) to PersonaTheme.palette.ink2
+                BriefOutcome.RecordedRefused -> stringResource(
+                    persona.core.designsystem.R.string.designsystem_recorded_answer_refused,
+                ) to PersonaTheme.palette.needsYou.text
+                BriefOutcome.Completed -> stringResource(R.string.chat_tray_done) to PersonaTheme.palette.ink2
+                BriefOutcome.AlreadyHandled -> stringResource(R.string.chat_brief_already_handled) to PersonaTheme.palette.ink2
+                BriefOutcome.HubTooOld -> stringResource(R.string.chat_brief_hub_too_old) to PersonaTheme.palette.ink2
+                else -> "" to PersonaTheme.palette.ink2
             }
-            Text(text, Modifier.testTag("brief-outcome-${row.id}"), style = PersonaTheme.type.caption, color = PersonaTheme.palette.ink2)
+            Text(text, Modifier.testTag("brief-outcome-${row.id}"), style = PersonaTheme.type.caption, color = color)
         }
         FlowRow(horizontalArrangement = Arrangement.spacedBy(Tokens.Space.s), verticalArrangement = Arrangement.spacedBy(Tokens.Space.s)) {
             val take = row.take
-            if (outcome == null && take != null) {
+            if (outcome == BriefOutcome.RecordedRefused) {
+                JButton(
+                    text = stringResource(persona.core.designsystem.R.string.designsystem_recorded_answer_send_again),
+                    onClick = { host.tasks.acceptBrief(row.id, askedAt, host.onError, host.manager, allowRetry = true) },
+                    modifier = Modifier.testTag("brief-resend-${row.id}"),
+                    enabled = askedAt.isNotBlank() && !sending,
+                    kind = JButtonKind.Primary,
+                    size = JButtonSize.Small,
+                    loading = sending,
+                )
+            } else if (outcome == null && take != null) {
                 val label = stringResource(when (take) {
                     BriefTake.Accept -> R.string.chat_brief_accept_action
                     BriefTake.GotIt -> R.string.chat_brief_got_it
@@ -356,4 +400,21 @@ private fun BriefProgress(brief: BriefBody, host: AssistantTaskHost) {
         }
         BriefMore(brief.progressMore)
     }
+}
+
+internal fun normalizeBriefManager(manager: String?, defaultManagerId: String): String =
+    manager?.trim()?.takeIf(String::isNotEmpty) ?: defaultManagerId.ifBlank { ManagerRoster.ASSISTANT_MANAGER }
+
+/**
+ * Confirms that a briefing row and a live task ask refer to the exact same decision round.
+ * Returns false whenever either timestamp is missing/blank so legacy briefings never attach newer-round screenshots.
+ */
+internal fun briefAskedAtMatches(briefAskedAt: String?, liveAskedAt: String?): Boolean {
+    val a = briefAskedAt?.trim().orEmpty()
+    val b = liveAskedAt?.trim().orEmpty()
+    if (a.isEmpty() || b.isEmpty()) return false
+    if (a == b) return true
+    val parsedA = runCatching { Instant.parse(a) }.getOrNull()
+    val parsedB = runCatching { Instant.parse(b) }.getOrNull()
+    return parsedA != null && parsedB != null && parsedA == parsedB
 }

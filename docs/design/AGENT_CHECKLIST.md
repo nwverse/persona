@@ -28,12 +28,17 @@ Read this before changing a UI, interaction, setting or default. The product pri
 
 ## Design spec for UI changes
 
+- **[Core UI governance](../architecture/core-ui-governance.md)** (#28869): classify each new independent entry
+  and identify its owner, even in `pending` regions. Exclude plugin- and extension-maintained pages. New optional entries
+  start `hidden`, never in More. Ordinary settings must not change behavior or advertise themselves by default;
+  Labs graduation must not switch existing users on upgrade or rollout. Run `python3 scripts/ci/ui_placement_ratchet.py`.
 - **Design principles**: `docs/design/PRINCIPLES.md` holds the seven product principles (defaults first, progressive disclosure,
   user control, consistency first, model and product separate, checkable rules, fast/local-first/stateful), each with how to check it. They apply to UI,
   settings and defaults, and how numbers are counted; acceptance criteria and the PR template's self-check are written against them.
 - **Reversible UI interaction rollouts & Labs**: follow `docs/design/PRINCIPLES.md` ("Reversible rollout for existing UI
   interaction changes") for when an existing UI interaction change requires a reversible switch or qualifies for an
-  exemption, and [Labs](../web/web.md#labs) for the 3-stage Labs lifecycle and permanent preference placement.
+  exemption, and [Labs](../web/web.md#labs) for the Labs lifecycle (dev, beta, stable:
+  `docs/architecture/feature-channels.md`) and permanent preference placement.
 - **Read the spec first**: before adding or changing any UI or interaction (any client, watch and web included), read
   `docs/design/PRINCIPLES.md` and the sections of `docs/design/DESIGN_SYSTEM.md` your change touches. Follow them; they win over
   habits copied from other screens. Known gaps against Apple's guidelines are in `docs/design/HIG_AUDIT.md`; don't add new ones.

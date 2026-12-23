@@ -54,6 +54,58 @@ class IntegrationsProjectionMockTests(Hub, unittest.TestCase):
         status, answer = self.call("PUT", "/api/v1/assistant", {"integrations_v2": False}, {"X-Persona-Manager": "assistant"})
         self.assertEqual((status, answer["code"]), (409, "integrations_v2_graduated"))
 
+    def test_capabilities_catalog_is_negotiated_per_manager_and_localized(self):
+        roster = self.call("GET", "/api/v1/managers")[1]
+        managers = {m["id"]: m for m in roster["managers"]}
+        self.assertTrue(managers["assistant"].get("capabilities_catalog_v1"))
+        self.assertIsNone(managers["m-3fa21c"].get("capabilities_catalog_v1"))
+
+        status, catalog = self.call("GET", "/api/v1/assistant/capabilities?lang=zh-Hans", headers={"X-Persona-Manager": "assistant"})
+        self.assertEqual(status, 200)
+        self.assertEqual(catalog["total"], len(catalog["items"]))
+        self.assertEqual({item["ref"]["manager"] for item in catalog["items"]}, {"assistant"})
+        cats = {c["id"]: c for c in catalog["categories"]}
+        self.assertEqual(cats["channels"]["label"], "渠道与消息")
+        self.assertIn("study-notes", cats)
+        self.assertTrue(any(item["availability"]["state"] == "module_off" for item in catalog["items"]))
+
+        detail_status, detail = self.call("GET", "/api/v1/assistant/capabilities/builtin_module/execution-pools", headers={"X-Persona-Manager": "assistant"})
+        self.assertEqual(detail_status, 200)
+        self.assertEqual(detail["item"]["ref"], {"manager": "assistant", "kind": "builtin_module", "id": "execution-pools"})
+        self.assertTrue(detail["item"].get("contributions"))
+        self.assertTrue(any(c.get("names") for c in detail["item"]["contributions"]))
+
+        # Hot module toggle applies live without setting restart_required.
+        status, view = self.call("PUT", "/api/v1/assistant/modules", {"module": "second-opinion", "state": "disabled"}, {"X-Persona-Manager": "assistant"})
+        self.assertEqual(status, 200)
+        self.assertNotIn("second-opinion", view["loaded"])
+        self.assertFalse(view["restart_required"])
+        status, off_detail = self.call("GET", "/api/v1/assistant/capabilities/builtin_module/second-opinion", headers={"X-Persona-Manager": "assistant"})
+        self.assertEqual(status, 200)
+        self.assertEqual(off_detail["item"]["availability"]["state"], "module_off")
+        self.assertFalse(off_detail["item"]["module_lifecycle"]["restart_required"])
+
+        # Hot re-enable restores available state immediately.
+        status, view = self.call("PUT", "/api/v1/assistant/modules", {"module": "second-opinion", "state": "enabled"}, {"X-Persona-Manager": "assistant"})
+        self.assertEqual(status, 200)
+        self.assertIn("second-opinion", view["loaded"])
+        self.assertFalse(view["restart_required"])
+
+        # Cold dormant module re-enable sets restart_required until restart runs.
+        status, view = self.call("PUT", "/api/v1/assistant/modules", {"module": "mail", "state": "enabled"}, {"X-Persona-Manager": "assistant"})
+        self.assertEqual(status, 200)
+        self.assertTrue(view["restart_required"])
+        status, mail_detail = self.call("GET", "/api/v1/assistant/capabilities/service/mail", headers={"X-Persona-Manager": "assistant"})
+        self.assertEqual(status, 200)
+        self.assertTrue(mail_detail["item"]["module_lifecycle"]["restart_required"])
+        self.assertTrue(mail_detail["item"]["module_lifecycle"]["enabled"])
+        self.assertFalse(mail_detail["item"]["module_lifecycle"]["loaded"])
+
+        self.assertEqual(self.call("GET", "/api/v1/assistant/capabilities", headers={"X-Persona-Manager": "m-3fa21c"})[0], 404)
+        self.assertEqual(self.call("GET", "/api/v1/assistant/capabilities", headers={"X-Persona-Manager": "assistant", "X-Mock-Role": "answer"})[0], 403)
+        status, offline = self.call("GET", "/api/v1/assistant/capabilities", headers={"X-Persona-Manager": "m-8b04d2"})
+        self.assertEqual((status, offline["code"]), (503, "assistant_offline"))
+
 
 class LegacyIntegrationsMockTests(Hub, unittest.TestCase):
     def test_retains_the_old_hub_and_labs_round_trip(self):

@@ -6,7 +6,9 @@ import {
   encodeTopicSegment,
   groupConversationTopics,
   hasSubstantiveTopicsPresence,
-  parseConversationTopicsRead
+  normalizeTopicResolutionNote,
+  parseConversationTopicsRead,
+  validTopicResolutionNote
 } from '../core/ConversationTopics';
 import type {
   ConversationTopic,
@@ -46,7 +48,8 @@ export class ConversationTopicsCell {
   @Trace grouped: GroupedConversationTopics = { needsAction: [], handedOff: [], resolved: [], other: [] };
 
   applyRead(read: ConversationTopicsRead, preservingActionError: boolean = false): void {
-    const nextActionError = preservingActionError && this.state === 'ready' ? this.actionError : '';
+    const hasBoard = (this.state === 'ready' || this.state === 'empty') && this.board !== null;
+    const nextActionError = preservingActionError && hasBoard ? this.actionError : '';
     if (read.capability !== 'available' || !read.board) {
       const msg = read.labels.unavailable.trim();
       this.setState('unavailable', null, read.labels, false, false, msg);
@@ -55,7 +58,7 @@ export class ConversationTopicsCell {
     if (hasSubstantiveTopicsPresence(read.board)) {
       this.setState('ready', read.board, read.labels, false, false, nextActionError);
     } else {
-      this.setState('empty', read.board, read.labels, false, false, '');
+      this.setState('empty', read.board, read.labels, false, false, nextActionError);
     }
   }
 
@@ -95,6 +98,9 @@ export class ConversationTopicsStore {
   private cells: Map<string, ConversationTopicsCell> = new Map();
   private order: string[] = [];
   private inflightEpoch: Map<string, number> = new Map();
+  private mutationEpoch: Map<string, number> = new Map();
+  private activeMutations: Map<string, number> = new Map();
+  private pendingInvalidateVersion: Map<string, number> = new Map();
 
   private scopeKey(group: string, conversationId: string): string {
     return JSON.stringify([group, conversationId]);
@@ -111,6 +117,9 @@ export class ConversationTopicsStore {
       const oldest = this.order.shift() || '';
       if (!oldest) continue;
       this.inflightEpoch.delete(oldest);
+      this.mutationEpoch.delete(oldest);
+      this.activeMutations.delete(oldest);
+      this.pendingInvalidateVersion.delete(oldest);
       this.cells.delete(oldest);
     }
   }
@@ -132,6 +141,35 @@ export class ConversationTopicsStore {
     return next;
   }
 
+  private nextMutationEpoch(key: string): number {
+    const next = (this.mutationEpoch.get(key) || 0) + 1;
+    this.mutationEpoch.set(key, next);
+    return next;
+  }
+
+  private beginMutation(key: string): number {
+    this.nextEpoch(key);
+    this.activeMutations.set(key, (this.activeMutations.get(key) || 0) + 1);
+    return this.nextMutationEpoch(key);
+  }
+
+  private endMutation(model: ClientModel, conversationId: string, key: string, cell: ConversationTopicsCell): void {
+    const remaining = Math.max(0, (this.activeMutations.get(key) || 1) - 1);
+    if (remaining === 0) {
+      this.activeMutations.delete(key);
+      const pendingVersion = this.pendingInvalidateVersion.get(key);
+      if (pendingVersion !== undefined) {
+        this.pendingInvalidateVersion.delete(key);
+        const current = cell.currentVersion();
+        if (current === null || pendingVersion <= 0 || current < pendingVersion) {
+          void this.load(model, conversationId, true);
+        }
+      }
+    } else {
+      this.activeMutations.set(key, remaining);
+    }
+  }
+
   private canApply(
     model: ClientModel,
     generation: number,
@@ -141,6 +179,21 @@ export class ConversationTopicsStore {
   ): boolean {
     if (!model.owns(generation, scope)) return false;
     return this.inflightEpoch.get(key) === epoch;
+  }
+
+  private canApplyMutation(
+    model: ClientModel,
+    generation: number,
+    scope: string,
+    key: string,
+    mutEpoch: number
+  ): boolean {
+    if (!model.owns(generation, scope)) return false;
+    return this.mutationEpoch.get(key) === mutEpoch;
+  }
+
+  private isBoardCell(cell: ConversationTopicsCell): boolean {
+    return (cell.state === 'ready' || cell.state === 'empty') && cell.board !== null;
   }
 
   private supportsTopics(model: ClientModel): boolean {
@@ -200,6 +253,11 @@ export class ConversationTopicsStore {
     const key = this.scopeKey(group, conversationId);
     const cell = this.cells.get(key);
     if (!cell) return;
+    if ((this.activeMutations.get(key) || 0) > 0) {
+      const prev = this.pendingInvalidateVersion.get(key) || 0;
+      this.pendingInvalidateVersion.set(key, version > prev ? version : prev);
+      return;
+    }
     const current = cell.currentVersion();
     if (current !== null && version > 0 && current >= version && !(cell.state === 'ready' && cell.refreshing)) {
       return;
@@ -231,13 +289,14 @@ export class ConversationTopicsStore {
     const group = model.profile.id || (model.demo ? 'demo' : '');
     const cell = this.cell(group, conversationId);
     const key = this.scopeKey(group, conversationId);
-    const epoch = this.nextEpoch(key);
+    const mutEpoch = this.beginMutation(key);
     const generation = model.connectionGeneration();
     const scope = model.scope();
 
-    if (cell.state === 'ready' && cell.board) {
-      cell.setState('ready', cell.board, cell.labels, true, cell.mutating, '');
+    if (this.isBoardCell(cell)) {
+      cell.setState(cell.state, cell.board, cell.labels, true, cell.mutating, '');
     }
+    let shouldReload = false;
     try {
       const repo = model.repo();
       await repo.call(
@@ -245,11 +304,17 @@ export class ConversationTopicsStore {
         'POST',
         {}
       );
-      if (!this.canApply(model, generation, scope, key, epoch)) return;
-      await this.load(model, conversationId, true);
+      if (!this.canApplyMutation(model, generation, scope, key, mutEpoch)) return;
+      this.nextEpoch(key);
+      shouldReload = true;
     } catch (error) {
-      if (!this.canApply(model, generation, scope, key, epoch)) return;
+      if (!this.canApplyMutation(model, generation, scope, key, mutEpoch)) return;
       this.handleMutationError(model, conversationId, cell, error as Error);
+    } finally {
+      this.endMutation(model, conversationId, key, cell);
+    }
+    if (shouldReload) {
+      await this.load(model, conversationId, true);
     }
   }
 
@@ -261,19 +326,25 @@ export class ConversationTopicsStore {
     resolution: string
   ): Promise<boolean> {
     const trimmedTitle = title.trim();
-    const trimmedResolution = resolution.trim();
-    if (!trimmedTitle || (resolved && !trimmedResolution) || (!model.connected && !model.demo)) return false;
+    const trimmedResolution = normalizeTopicResolutionNote(resolution);
+    if (!trimmedTitle || (!model.connected && !model.demo)) return false;
     const group = model.profile.id || (model.demo ? 'demo' : '');
     const cell = this.cell(group, conversationId);
+    if (resolved && !validTopicResolutionNote(trimmedResolution)) {
+      if (this.isBoardCell(cell)) {
+        cell.setState(cell.state, cell.board, cell.labels, cell.refreshing, false, 'topics_resolve_note_required');
+      }
+      return false;
+    }
     const version = cell.currentVersion();
     if (version === null) return false;
     const key = this.scopeKey(group, conversationId);
-    const epoch = this.nextEpoch(key);
+    const mutEpoch = this.beginMutation(key);
     const generation = model.connectionGeneration();
     const scope = model.scope();
 
-    if (cell.state === 'ready' && cell.board) {
-      cell.setState('ready', cell.board, cell.labels, cell.refreshing, true, '');
+    if (this.isBoardCell(cell)) {
+      cell.setState(cell.state, cell.board, cell.labels, cell.refreshing, true, '');
     }
     try {
       const keys: string[] = ['expected_version', 'title', 'status'];
@@ -287,13 +358,16 @@ export class ConversationTopicsStore {
         'POST',
         Wire.payload(keys, vals)
       );
-      if (!this.canApply(model, generation, scope, key, epoch)) return false;
+      if (!this.canApplyMutation(model, generation, scope, key, mutEpoch)) return false;
+      this.nextEpoch(key);
       cell.applyRead(parseConversationTopicsRead(raw));
       return true;
     } catch (error) {
-      if (!this.canApply(model, generation, scope, key, epoch)) return false;
+      if (!this.canApplyMutation(model, generation, scope, key, mutEpoch)) return false;
       this.handleMutationError(model, conversationId, cell, error as Error);
       return false;
+    } finally {
+      this.endMutation(model, conversationId, key, cell);
     }
   }
 
@@ -303,8 +377,17 @@ export class ConversationTopicsStore {
     topic: ConversationTopic,
     resolution: string
   ): Promise<boolean> {
-    const trimmed = resolution.trim();
-    if (!trimmed) return false;
+    const trimmed = normalizeTopicResolutionNote(resolution);
+    const group = model.profile.id || (model.demo ? 'demo' : '');
+    if (!validTopicResolutionNote(trimmed)) {
+      if (conversationId) {
+        const cell = this.cell(group, conversationId);
+        if (this.isBoardCell(cell)) {
+          cell.setState(cell.state, cell.board, cell.labels, cell.refreshing, false, 'topics_resolve_note_required');
+        }
+      }
+      return false;
+    }
     const patch: TopicPatchPayload = {
       status: 'resolved',
       resolution: trimmed
@@ -336,8 +419,8 @@ export class ConversationTopicsStore {
 
   dismissError(group: string, conversationId: string): void {
     const cell = this.cell(group, conversationId);
-    if (cell.state === 'ready' && cell.board) {
-      cell.setState('ready', cell.board, cell.labels, cell.refreshing, cell.mutating, '');
+    if (this.isBoardCell(cell)) {
+      cell.setState(cell.state, cell.board, cell.labels, cell.refreshing, cell.mutating, '');
     }
   }
 
@@ -351,6 +434,9 @@ export class ConversationTopicsStore {
       } catch (_) {}
       if (parsedGroup === group) {
         this.inflightEpoch.delete(key);
+        this.mutationEpoch.delete(key);
+        this.activeMutations.delete(key);
+        this.pendingInvalidateVersion.delete(key);
         this.cells.delete(key);
       } else {
         nextOrder.push(key);
@@ -361,6 +447,9 @@ export class ConversationTopicsStore {
 
   forget(): void {
     this.inflightEpoch.clear();
+    this.mutationEpoch.clear();
+    this.activeMutations.clear();
+    this.pendingInvalidateVersion.clear();
     this.cells.clear();
     this.order = [];
   }
@@ -376,12 +465,12 @@ export class ConversationTopicsStore {
     const cell = this.cell(group, conversationId);
     const version = cell.currentVersion() ?? 0;
     const key = this.scopeKey(group, conversationId);
-    const epoch = this.nextEpoch(key);
+    const mutEpoch = this.beginMutation(key);
     const generation = model.connectionGeneration();
     const scope = model.scope();
 
-    if (cell.state === 'ready' && cell.board) {
-      cell.setState('ready', cell.board, cell.labels, cell.refreshing, true, '');
+    if (this.isBoardCell(cell)) {
+      cell.setState(cell.state, cell.board, cell.labels, cell.refreshing, true, '');
     }
     const keys: string[] = ['expected_version'];
     const vals: Object[] = [version];
@@ -395,13 +484,16 @@ export class ConversationTopicsStore {
         'PATCH',
         Wire.payload(keys, vals)
       );
-      if (!this.canApply(model, generation, scope, key, epoch)) return false;
+      if (!this.canApplyMutation(model, generation, scope, key, mutEpoch)) return false;
+      this.nextEpoch(key);
       cell.applyRead(parseConversationTopicsRead(raw));
       return true;
     } catch (error) {
-      if (!this.canApply(model, generation, scope, key, epoch)) return false;
+      if (!this.canApplyMutation(model, generation, scope, key, mutEpoch)) return false;
       this.handleMutationError(model, conversationId, cell, error as Error);
       return false;
+    } finally {
+      this.endMutation(model, conversationId, key, cell);
     }
   }
 
@@ -416,11 +508,12 @@ export class ConversationTopicsStore {
       return;
     }
     const isConflict = error instanceof HttpFailure && error.message === 'conversation_topics_conflict';
+    const serverMsg = error instanceof HttpFailure ? (error.userMessage || error.message) : error.message;
     const message = isConflict
       ? 'conversation_topics_conflict'
-      : (error.message || 'failed');
-    if (cell.state === 'ready' && cell.board) {
-      cell.setState('ready', cell.board, cell.labels, false, false, message);
+      : (serverMsg || 'failed');
+    if (this.isBoardCell(cell)) {
+      cell.setState(cell.state, cell.board, cell.labels, false, false, message);
     }
     if (isConflict) {
       void this.load(model, conversationId, true);

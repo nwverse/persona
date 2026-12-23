@@ -8,54 +8,9 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// ST3b display/tracking wiring (#23568 §4.4): the three node name-resolution
+// Display and tracking wiring (#23568): the three node name-resolution
 // sites named in the design (Codex live tools, tool-view correlation, runtime
 // permission interactions) must map a folded meta-call to the real inner tool.
-
-func TestCodexLiveNameCanonicalizesFoldCall(t *testing.T) {
-	envelope := func(inner string) json.RawMessage {
-		raw, _ := json.Marshal(map[string]any{"name": inner, "arguments": map[string]any{}})
-		return raw
-	}
-	cases := []struct {
-		name string
-		item codexLiveItem
-		want string
-	}{
-		{
-			name: "canonical persona meta call shows inner",
-			item: codexLiveItem{Type: "McpToolCall", Server: "persona", Tool: compat.FoldCallTool, Arguments: envelope("mail_send")},
-			want: "mcp__persona__mail_send",
-		},
-		{
-			name: "legacy pre-rename persona_call alias shows inner with legacy namespace",
-			item: codexLiveItem{Type: "McpToolCall", Server: compat.MCPServer, Tool: compat.FoldCallAlias, Arguments: envelope("todo_create")},
-			want: "mcp__" + compat.MCPServer + "__todo_create",
-		},
-		{
-			name: "malformed arguments fall back to the qualified meta name",
-			item: codexLiveItem{Type: "McpToolCall", Server: "persona", Tool: compat.FoldCallTool, Arguments: json.RawMessage(`{"name":"mail_send","arguments":"bad"}`)},
-			want: "mcp__persona__" + compat.FoldCallTool,
-		},
-		{
-			name: "missing arguments fall back to the qualified meta name",
-			item: codexLiveItem{Type: "McpToolCall", Server: "persona", Tool: compat.FoldCallTool},
-			want: "mcp__persona__" + compat.FoldCallTool,
-		},
-		{
-			name: "ordinary MCP tool name unchanged",
-			item: codexLiveItem{Type: "McpToolCall", Server: "persona", Tool: "kb_search", Arguments: envelope("kb_search")},
-			want: "mcp__persona__kb_search",
-		},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := tc.item.liveName(); got != tc.want {
-				t.Fatalf("liveName() = %q, want %q", got, tc.want)
-			}
-		})
-	}
-}
 
 func TestPendingMatchesUseCorrelatesFoldEnvelope(t *testing.T) {
 	envelope := func(inner string) json.RawMessage {

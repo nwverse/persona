@@ -29,6 +29,8 @@ final class AssistantEntriesFixtureTests: XCTestCase {
         var interactions: [Interaction]
         var plans: [String: TaskPlan]
         var feed: [FeedItem]
+        /// Optional hub view summaries for the Apple harness, which reads views separately from TodoItem.
+        var views: [String: TodoSummary]?
     }
 
     private struct Expected: Decodable {
@@ -62,7 +64,8 @@ final class AssistantEntriesFixtureTests: XCTestCase {
             let i = c.input
             let now = try XCTUnwrap(JSON.parseDate(i.now), c.name)
             let got = AssistantEntries.split(conversation: i.conversation, main: i.main, todos: i.todos, sessions: i.sessions,
-                                             interactions: i.interactions, plans: i.plans, feed: i.feed, now: now)
+                                             interactions: i.interactions, plans: i.plans, feed: i.feed, now: now,
+                                             views: i.views ?? [:])
             let expectedVerify = c.expected.web_verify ?? []
             let expectedNeeds = c.expected.needs_you.filter { !expectedVerify.contains($0) }
             XCTAssertEqual(got.needsYou.map(\.id), expectedNeeds, "\(c.name): needs you")
@@ -78,7 +81,8 @@ final class AssistantEntriesFixtureTests: XCTestCase {
             XCTAssertEqual(content.count(.needsYou), expectedNeeds.count, c.name)
             XCTAssertEqual(content.count(.verify), expectedVerify.count, c.name)
             XCTAssertEqual(content.count(.running), c.expected.running.count, c.name)
-            XCTAssertEqual(content.count(.finished), (c.expected.finished ?? []).count, c.name)
+            // Finished counts its new rows only (#25668, the web's): the hub's seen_at, not every row listed
+            XCTAssertEqual(content.count(.finished), (c.expected.finished_new ?? []).count, c.name)
             // the badge is the list: grouped by supervising conversation (the main chat folding background rounds), the
             // tray lists every Needs You row once and nothing else (#12974)
             let groups = ActionTrayContent.grouped(content.needsYou, conversation: i.conversation,

@@ -312,14 +312,14 @@ node web/e2e/extension-graph.mjs <loopback-web-origin> <artifact-directory> [Chr
 
 Against an exclusively owned mock-backed web server (Vite or `vite preview`), in English, light and dark. It opens a made-up
 "Work" page (a 200-node tree, one part folded by the view, a step selected) and checks what jsdom cannot lay out: the canvas
-holds to 50%–100% on opening, centred on the selected node; the visible nodes in reading order with the group frames, edges
+holds to 50%–125% on opening, centred on the selected node; the visible nodes in reading order with the group frames, edges
 in one SVG and the selected node's ring; the fold beside a node both folds (hiding its subtree behind a +N) and presses a
 node through to its own page and back; a drag pans and the zoom buttons zoom, with Fit centring everything (down to 25%,
 and kept as the person's view across a redraw — Fit survives a live graph's polls); the person's fold, pan and zoom survive
 the page's own redraw with the same key; Full screen covers the window and Esc closes it, the focus returning to the button
 that opened it (the page's Full screen button, a card's preview button); at 390 × 844 the canvas is 70% of the visible height
 clamped to 320–900; and the Overview card draws the same
-graph as a 200-px still preview whose only press is opening Full screen. It waits for the page's finite animations to end,
+graph as a still preview 200–320 px tall whose only press is opening Full screen. It waits for the page's finite animations to end,
 never for a fixed time. Only the mock's own requests leave the browser. Screenshots and `results.json` go to the artifact
 directory; a 180-second watchdog ends the run, and the last line is the verdict.
 
@@ -353,7 +353,7 @@ The URL is an origin without a route or token. The runner uses `playwright-core`
 Checks run in light and dark at 1440 × 900 and 390 × 844. Wide cases verify the visible resting rail in the right
 gutter clear of the scrollbar, leftward bell-shaped expansion, a card opening leftward over the transcript, a bold single-line query and up to three lines of reply, a continuous hover
 bridge, and immediate preview dismissal after mouse-out. They verify body-scroll ownership, click and drag landing,
-keyboard previews and jumps, Escape cancellation and Tab reachability after idle. At 390 px this short fixture has symmetric padding and a separate scrollbar. The 240-input conversation
+keyboard previews and jumps, Escape cancellation and Tab reachability after idle. At 390 px the same 16-input conversation has no rail (#26432), symmetric padding and a separate scrollbar. The 240-input conversation
 reaches every input by keyboard, jumps to three positions and checks native wheel scrolling and viewport-bounded
 rendering with 7–8 px rows.
 
@@ -381,7 +381,7 @@ node web/e2e/user-history-navigation.mjs <loopback-web-origin> <artifact-directo
 
 Serve the production web build on an isolated loopback origin. The runner intercepts data requests and the
 WebSocket with an invented conversation, so this scenario needs only a web server. The default starts with two
-input bodies and a 120-input compact index. Light and dark runs at 1440 × 900 and 390 × 844 check the pixel-sized
+input bodies and a 120-input compact index. Light and dark runs at 1440 × 900 (a phone-width pane has no rail, #26432) check the pixel-sized
 native wheel step, lazy excerpt batches, the visible loading label, a direct context jump and return to the live
 tail after a WebSocket reply. It saves all three states per run and writes the observed requests to `results.json`.
 Pass `120 main 2 large` for the largest app text size.
@@ -653,6 +653,21 @@ opens the long Inbox and records how many rows were there at the first draw (at 
 end, the elements under `main` and the long tasks. Screenshots and `results.json` go to the artifact directory; a
 four-minute watchdog ends the run, and it prints a final pass / fail / timeout line.
 
+## Long tasks with chats side by side (#39416)
+
+```sh
+node web/e2e/split-stream-long-tasks.mjs <web origin> <artifact-directory> [--secs <s>] [--items <n>] [--panes <1-3>] [--slow <cpu x>] [--away <s>] [--plain] [--chromium <executable>]
+```
+
+Opens the split stage with `--panes` Agent chats (3) of `--items` items (2,500) each, as the check below does: invented
+data, no hub. For `--secs` seconds (600) each chat gets five tool calls a second for seven seconds and then an answer
+written over three, a large output now and then, and somebody types in the first one. It prints for every minute how
+many tasks took 50 ms or more, the longest and their sum, how long a key waited to be drawn, and the memory in use. It
+fails when one task takes over a second. What to look at is whether the minutes grow: a page that falls behind does so
+slowly. `--slow 6` stands for a slower computer. `--away 60` stops the page halfway for that long,
+as a computer that sleeps does while the hub goes on, and tells what its return cost. `--plain` leaves the subagents out of the history, so that the page cuts
+each chat to about its newest 128 items, as it does with most chats.
+
 ## Long tasks in a long conversation (#9795)
 
 ```sh
@@ -747,6 +762,22 @@ Three moments on each side, from the first row with the hands on the keyboard: �
 (the record's details), Esc (the details closed and the focus back on the row). Before the change the arrows move
 nothing and Esc leaves the panel open, which is what the pair of each shot shows.
 
+## An open main chat catches up after an empty reply (#33472)
+
+```sh
+MOCK_MANAGERS=1 MOCK_ASSISTANT_WORKING=1 web/e2e/capture/before-after.sh <before worktree> <after worktree> web/e2e/chat-catchup.mjs <out directory>
+```
+
+For the merged #33472 comparison, use `dc8f56a563` before and `da55b11c79` after. Append `--skip-build` to reuse
+existing builds of the two revisions. The switches select the mock hub's built-in manager and start its main chat
+working. The script presses Shift after the chat mounts to let IndexedDB hydration finish. The browser supplies one
+unanswered turn with narration, then an idle update. Once the chat confirms **No response returned**, only a newest-page
+read can reveal the final reply and a later owner message.
+After 20 seconds, the before run requires the warning to remain visible with zero newest-page reads during the wait.
+The after run requires both messages, the warning gone, and one to six newest-page reads. The chat stays open
+throughout the wait and the hub receives no writes. Each side adds light and dark desktop transcript crops at
+confirmation and after the wait, plus its checks and read counts in `results.json`.
+
 ## The Terminal page and My terminals (#24421)
 
 ```sh
@@ -785,3 +816,45 @@ shell. Then a 360 × 740 window with a mouse (`360-light-mouse`: no key bar, the
 inside the window. Screenshots: `<run>-saved-commands`, `-command-filled`, `-tab-menu`, `-rename-dialog`, `-renamed`,
 `-rename-refused`, `-other-tab-menu`, `-close-confirm`, `-all-closed`, `360-light-mouse-saved-commands`; a failing run
 leaves `<run>-FAILED.png`.
+
+## Extension side panel pages (#29519)
+
+```sh
+MOCK_EXTENSIONS=1 MOCK_EXTENSION_SIDE_PANEL=1 PORT=18791 python3 scripts/mock/mock_hub.py
+PERSONA_HUB_URL=http://127.0.0.1:18791 npx vite --port 18792
+node web/e2e/extension-side-panel.mjs http://127.0.0.1:18792 <artifact-directory> [Chromium executable]
+```
+
+A made-up reader extension (`scripts/mock/extension_side_panel_mock.py`) has a Library `nav_page` and a Reading
+`side_panel`. The script opens the panel from the Library page's header and turns two of its pages. It then moves the
+app to Overview, the Inbox and the main chat without a reload, and checks that the panel is the same DOM element at the
+same page each time. It closes the panel with ×, opens it again from ⌘K, and checks that the page it was on comes
+back. The run covers light and dark at 1280×800 and one shot at a phone's width. Screenshots and `results.json` go to
+the artifact directory; a 240-second watchdog bounds the run.
+
+## Files from the user on an extension page (#29546)
+
+```sh
+node web/e2e/extension-upload.mjs http://127.0.0.1:18792 <artifact-directory> [Chromium executable]
+```
+
+The same mock and Vite as "Extension side panel pages" above. The made-up reader's Library page has an Import button
+(`action.upload`; the page declares `.txt` and `.epub` up to 1 MB, three at a time). The script picks a `.pdf` first
+and checks that it is refused before anything goes up. It then picks a 150 KB text and a small epub, with each chunk held
+for a moment, and checks that the progress shows, that the text goes in three 64 KB chunks in order, and that both books
+reach the shelf. The run covers light and dark.
+
+## Long pictures cut into slices (#35106)
+
+```sh
+PORT=18977 python3 scripts/mock/mock_hub.py &
+(cd web && PERSONA_HUB_URL=http://127.0.0.1:18977 npx vite --host 127.0.0.1 --port 5977 --strictPort &)
+node web/e2e/long-image-slices.mjs http://127.0.0.1:5977 --shots <directory> [--executable <chromium>]
+```
+
+Picks a made-up 1080 × 8400 capture, drawn in the page, into the main chat's composer. The script checks that it shows
+as one tile labelled **Split into 6**, that the tile keeps its slices across a reload, and that removing the tile
+removes them all. It then sends the capture and reads the request: six pictures 1080 wide and at most 1600 tall, top to
+bottom (told by a strip down the capture's left edge whose red grows with the row), and the slice note after the
+words. A made-up 4:3 photo still goes as one picture. Light and dark; the tile close-ups and `results.json` go to the
+directory.

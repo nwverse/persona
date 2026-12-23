@@ -133,6 +133,8 @@ func Project(ctx context.Context, lang i18n.Lang, ids []string, hints Hints,
 	if len(ids) == 0 || len(hints) == 0 && links == nil {
 		return nil, nil
 	}
+	ctx, projected := projecting(ctx)
+	defer projected(len(ids))
 	var rows []db.InboxTodoLink
 	var err error
 	if links != nil {
@@ -319,7 +321,9 @@ func projectItem(lang i18n.Lang, item Item, links []db.InboxTodoLink,
 		}
 		seen[id] = true
 		ws := batch.progress[id]
-		leaderName, leaderMachineID, leaderSessionID := batch.owners.Resolve(batch.hints[id], ws)
+		taskHints := batch.hints[id]
+		leaderName, leaderMachineID, leaderSessionID := batch.owners.Resolve(taskHints, ws)
+		effectiveWS := effectiveWorkspaceProgressForHints(task, ws, taskHints)
 		linked := assistantwire.InboxLinkedTask{
 			ID:              task.ID,
 			Title:           task.Title,
@@ -334,16 +338,14 @@ func projectItem(lang i18n.Lang, item Item, links []db.InboxTodoLink,
 			LeaderName:      leaderName,
 			LeaderMachineID: leaderMachineID,
 			LeaderSessionID: leaderSessionID,
-			StatusLine:      FormatTaskStatusLine(lang, task, ws, leaderName),
+			StatusLine:      formatTaskStatusLine(lang, task, effectiveWS, leaderName),
 		}
-		if !isTerminalTaskPhase(task.Phase) {
-			if state := assistantwire.TaskProgressState(strings.TrimSpace(ws.ProgressState)); state.Valid() {
-				linked.ProgressState = state
-				linked.ProgressSummary = strings.TrimSpace(ws.ProgressSummary)
-				linked.ProgressOn = strings.TrimSpace(ws.ProgressOn)
-				if !ws.ProgressAt.IsZero() {
-					linked.ProgressAt = ws.ProgressAt.UTC()
-				}
+		if state := assistantwire.TaskProgressState(strings.TrimSpace(effectiveWS.ProgressState)); state.Valid() {
+			linked.ProgressState = state
+			linked.ProgressSummary = strings.TrimSpace(effectiveWS.ProgressSummary)
+			linked.ProgressOn = strings.TrimSpace(effectiveWS.ProgressOn)
+			if !effectiveWS.ProgressAt.IsZero() {
+				linked.ProgressAt = effectiveWS.ProgressAt.UTC()
 			}
 		}
 		out.LinkedTasks = append(out.LinkedTasks, linked)
@@ -419,11 +421,14 @@ func AppendProjections(raws [][]byte, ids []string, projections map[string]assis
 	}
 	for i, id := range ids {
 		if projection, ok := projections[id]; ok && !empty(projection) {
-			fields, _ := json.Marshal(projection) // Contains only strings, bools, and their records and slices.
-			raw := raws[i]
-			raws[i] = slices.Concat(raw[:len(raw)-1], []byte{','}, fields[1:])
+			raws[i] = appendFields(raws[i], projection)
 		}
 	}
+}
+
+func appendFields(raw []byte, projection assistantwire.InboxItemProjection) []byte {
+	fields, _ := json.Marshal(projection)
+	return slices.Concat(raw[:len(raw)-1], []byte{','}, fields[1:])
 }
 
 func empty(projection assistantwire.InboxItemProjection) bool {

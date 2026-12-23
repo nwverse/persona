@@ -494,3 +494,47 @@ func TestExternalWatchCoexistsWithDirectionRoutingWithoutCallingTriage(t *testin
 		t.Fatal("direction binding lost its delivery when coexisting with a watch")
 	}
 }
+
+// The event of a connector's newest message carries its last_text as Body (none without it, so watch rules match the
+// preview), and the item no longer holds the text once that event is built.
+func TestInboxConnectorEventCarriesTheNewestMessageFullTextOnce(t *testing.T) {
+	long := strings.Repeat("status update, nothing to do yet. ", 8) + "Please review https://git.example.com/group/repo/-/merge_requests/1"
+	for _, lastText := range []string{long, ""} {
+		h := newInboxHub(t)
+		h.Service.inbox.externalCapture = true
+		thing := connector.InboxThing{Thread: "oc_example", Kind: KindGroup, Title: "Ops chat", Preview: clipRunesTo(long, 200),
+			LastText: lastText, Mentioned: true, Last: "om_1", At: time.Now(), Tags: []connector.Tag{{Key: connector.TagChat, Value: "oc_example"}}}
+		h.Service.inbox.mu.Lock()
+		h.Service.inbox.applyConnector("larkx", "LarkX", []connector.InboxThing{thing}, time.Now())
+		it := h.Service.inbox.items[connectorInboxItemID("larkx", thing.Thread, thing.Last)]
+		h.Service.inbox.mu.Unlock()
+		if it == nil || len(it.externalMoves) != 1 || it.externalMoves[0].Body != lastText || it.externalMoves[0].Summary != thing.Preview || !slices.Equal(it.externalMoves[0].Mentions, []string{w.ExternalMentionMe}) {
+			t.Fatalf("item %+v; want one event with body %q, the preview as summary and the owner's mention", it, lastText)
+		}
+		if it.lastText != "" || it.lastTextOf != "" || it.lastMentioned {
+			t.Fatal("the item still holds the full text or the mention flag after its message's event was built")
+		}
+	}
+}
+
+// Kept full text never goes with another message's event or outlives a thing without last_text, for connector and
+// migrated things; it is folded to one line before it is cut, so blank lines do not push its words out.
+func TestInboxExternalUpdateSendsFullTextOnlyForItsOwnMessage(t *testing.T) {
+	fills := map[string]func(*InboxItem, connector.InboxThing){"connector": fillConnectorItem, "migrated": fillMigrated}
+	for name, fill := range fills {
+		it, extra := &InboxItem{ID: "larkx:oc_example:om_1", Source: "larkx"}, &connector.ThingExtra{}
+		fill(it, connector.InboxThing{Thread: "oc_example", Kind: KindGroup, Last: "om_2", Extra: extra, Mentioned: true,
+			LastText: strings.Repeat("\n", inboxLastTextMax) + "Please review it"})
+		if ev := inboxExternalUpdate(it); ev.Body != "Please review it" || ev.Kind != KindGroup || !slices.Equal(ev.Mentions, []string{w.ExternalMentionMe}) {
+			t.Fatalf("%s: event body %q, kind %q and mentions %q, want the newest message's full text, kind %q and the owner's mention", name, ev.Body, ev.Kind, ev.Mentions, KindGroup)
+		}
+		it.Last = "om_1"
+		if ev := inboxExternalUpdate(it); ev.Body != "" || len(ev.Mentions) != 0 {
+			t.Fatalf("%s: an event of the earlier message carried the newer message's text %q or mentions %q", name, ev.Body, ev.Mentions)
+		}
+		fill(it, connector.InboxThing{Thread: "oc_example", Kind: KindGroup, Last: "om_3", Extra: extra})
+		if ev := inboxExternalUpdate(it); it.lastText != "" || it.lastMentioned || ev.Body != "" || len(ev.Mentions) != 0 {
+			t.Fatalf("%s: a thing without last_text or mentioned kept %q and sent %q with mentions %q", name, it.lastText, ev.Body, ev.Mentions)
+		}
+	}
+}

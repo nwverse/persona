@@ -1,7 +1,9 @@
 // What the file viewer's views share: a binary file's bytes and the code coloring's classes. Kept out of FileView,
 // which imports the notebook and Office views, so they never import it back.
 import { fileDownloadURL } from "../../../lib/api";
-import { base64Bytes, type FileContent } from "../../../lib/files";
+import { fetchWithAuth } from "../../../lib/url-sign";
+import { type FileContent } from "../../../lib/files";
+import { base64Bytes } from "../../../lib/file-panels";
 import type { TokenKind } from "../../../lib/files-syntax";
 import { t } from "../../../i18n";
 import { DocumentPreviewLimit } from "../../../lib/document-preview-limits";
@@ -33,7 +35,7 @@ export async function fileBytes(mid: string, f: FileContent, cwd: string | undef
     if (Math.floor(f.data.length * 3 / 4) - padding > maxBytes) throw new DocumentPreviewLimit();
     return base64Bytes(f.data).buffer;
   }
-  const res = await fetch(f.download_url ?? fileDownloadURL(mid, f.path, cwd), { signal });
+  const res = await fetchWithAuth(f.download_url ?? fileDownloadURL(mid, f.path, cwd), { signal });
   if (!res.ok) {
     const error = await previewResponseBytes(res, signal, 16 << 10).then(data => JSON.parse(new TextDecoder().decode(data))?.error).catch(() => undefined);
     signal.throwIfAborted();

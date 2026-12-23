@@ -1,7 +1,7 @@
 import SwiftUI
 import PersonaWire
 
-/// An extension's View drawn with the app's design system (docs/extensions/extensions.md「Declarative UI」「UI 版本 3」): each section a
+/// An extension's View drawn with the app's design system (docs/extensions/extensions.md「Declarative UI」「UI version 3」): each section a
 /// section of the form (a divider starts another one), each component a row: text, Markdown, a number with what it is,
 /// a bar, a list row (with an icon, an avatar or a thumbnail), a table, a button, a link opened in the app, a field to
 /// fill in, an empty state, a spinner. Tones are the app's role colors. Controls that ask first ask; the ones that
@@ -11,6 +11,8 @@ import PersonaWire
 /// Without a model (the assistant's cards, docs/extensions/extensions.md「Assistant cards: `persona-view` and `persona-card`」) nothing can be used: rows and buttons do
 /// nothing, fields, search, filter and more are not drawn; links open as usual.
 struct ExtensionViewRenderer: View {
+    @State private var localFolds = ExtensionSectionFolds()
+    private var folds: ExtensionSectionFolds { (model as? ExtensionViewModel)?.sectionFolds ?? localFolds }
     @Environment(\.assistantHTMLRendering) private var htmlContext
     @Environment(\.extensionV14Runtime) private var v14Runtime
     /// UI version 8: the page's width, where its page measured it (rows side by side need it), and the text size.
@@ -34,7 +36,7 @@ struct ExtensionViewRenderer: View {
                 .listRowBackground(Color.clear)
         }
         let runtime = v14Runtime ?? (model as? ExtensionViewModel)?.v14Runtime
-        ForEach(ExtensionParts.of(view, heading: heading, includeHTML: htmlContext != nil, liveModel: runtime?.model)) { g in
+        ForEach(ExtensionParts.of(view, heading: heading, includeHTML: htmlContext != nil, liveModel: runtime?.model, folds: folds)) { g in
             Section {
                 if sideBySide(g) {
                     // UI version 8: a run of rows side by side is one list row (no hairlines between them, as on the
@@ -67,7 +69,7 @@ struct ExtensionViewRenderer: View {
             } header: {
                 // UI version 8: a section's icon and link beside its title; one without them keeps its plain title.
                 if let s = g.head {
-                    ExtensionSectionHead(section: s, title: g.title, place: .list, model: model, link: $link)
+                    ExtensionSectionHead(section: s, title: g.title, index: g.sectionIndex, folds: folds, place: .list, model: model, link: $link)
                 } else if let t = g.title, !t.isEmpty { SettingsHeading(t) }
             } footer: {
                 if let f = g.footer, !f.isEmpty { Text(f) }
@@ -108,16 +110,22 @@ struct ExtensionParts: Identifiable {
     var items: [Item]
     /// UI version 8: the section, on its first part, when its title has an icon or a link beside it.
     var head: ExtensionSection? = nil
+    var sectionIndex = 0
     /// UI version 8: how many of its rows sit side by side where there is room (its section's `columns`).
     var columns = 1
 
     static func of(_ view: ExtensionView, heading: String? = nil, includeHTML: Bool = false,
-                   liveModel: [String: JSONValue]? = nil) -> [ExtensionParts] {
+                   liveModel: [String: JSONValue]? = nil, folds: ExtensionSectionFolds? = nil) -> [ExtensionParts] {
         let model = liveModel ?? view.model?.additionalProperties ?? [:]
         var out: [ExtensionParts] = []
         for entry in ExtensionViewStack.sections(in: view, model: model) {
             let i = entry.index
             let s = entry.section
+            if folds?.collapsed(s, at: i) == true {
+                out.append(ExtensionParts(id: entry.id, title: s.title ?? (i == 0 ? heading : nil),
+                                          items: [], head: s, sectionIndex: i))
+                continue
+            }
             var parts: [(index: Int, items: [Item])] = [(0, [])]
             var leftOut = false
             for (j, c) in s.items.enumerated() {
@@ -150,9 +158,10 @@ struct ExtensionParts: Identifiable {
             for (j, part) in parts.enumerated() {
                 let title = j == 0 ? (s.title?.isEmpty == false ? s.title : (out.isEmpty ? heading : nil)) : nil
                 let last = j == parts.count - 1
-                out.append(ExtensionParts(id: s.key.map { "k:" + $0 + ".part:\(part.index)" } ?? "\(i).\(part.index)", title: title, footer: last ? s.footer : nil, more: last ? s.more : nil,
+                let id = j == 0 ? entry.id : entry.id + ".part:\(part.index)"
+                out.append(ExtensionParts(id: id, title: title, footer: last ? s.footer : nil, more: last ? s.more : nil,
                                           items: part.items, head: j == 0 && ExtensionSectionHead.wanted(s) ? s : nil,
-                                          columns: ExtensionColumns.rowColumns(s)))
+                                          sectionIndex: i, columns: ExtensionColumns.rowColumns(s)))
             }
         }
         return out
@@ -614,6 +623,8 @@ extension EnvironmentValues {
 /// heading and a card of its components, a divider a line between them. The same components as
 /// `ExtensionViewRenderer`, drawn by `ExtensionItemRow`.
 struct ExtensionViewStack: View {
+    @State private var localFolds = ExtensionSectionFolds()
+    private var folds: ExtensionSectionFolds { (model as? ExtensionViewModel)?.sectionFolds ?? v14Runtime?.sectionFolds ?? localFolds }
     struct SectionEntry: Identifiable {
         var index: Int
         var section: ExtensionSection
@@ -653,19 +664,19 @@ struct ExtensionViewStack: View {
                     if ExtensionSectionHead.wanted(s) {
                         // UI version 8: its icon and link beside the title; with them, a card that draws no section
                         // titles (an overview card) shows the section's own, so the link says where it goes.
-                        ExtensionSectionHead(section: s, title: title ?? s.title, place: .stack, model: model, link: $link)
+                        ExtensionSectionHead(section: s, title: title ?? s.title, index: i, folds: folds, place: .stack, model: model, link: $link)
                             .padding(.horizontal, Theme.Space.xs)
                     } else if let t = title, !t.isEmpty {
                         Text(t).font(Theme.Font.sectionHeader).foregroundStyle(.secondary).lineLimit(1)
                             .padding(.horizontal, Theme.Space.xs)
                     }
-                    if s.items.contains(where: {
+                    if !folds.collapsed(s, at: i), s.items.contains(where: {
                         !Self.leftOut($0, html: htmlContext != nil) && ExtensionVisibility.shows($0.visibility, model: visibleModel)
                     }) || (s.more != nil && model != nil) {
                         let body = ExtensionSectionItems(section: s, index: i, model: model, link: $link)
                         if cards { body.environment(\.extensionCardInset, CardStyle.padding).card() } else { body }
                     }
-                    if let f = s.footer, !f.isEmpty {
+                    if !folds.collapsed(s, at: i), let f = s.footer, !f.isEmpty {
                         Text(f).font(Theme.Font.label).foregroundStyle(.secondary).padding(.horizontal, Theme.Space.xs)
                     }
                 }
@@ -726,7 +737,8 @@ private struct ExtensionLinkSheet: ViewModifier {
 }
 
 /// A page an extension pushes: its extension, which of its interfaces (its `ui`), the state it starts with.
-nonisolated struct ExtensionPushTarget: Hashable, Sendable {
+nonisolated struct ExtensionPushTarget: Hashable, Identifiable, Sendable {
+    var id: Self { self }
     var plugin: String
     var ui: String
     var state: String?
@@ -760,6 +772,29 @@ private struct ExtensionPushes: ViewModifier {
         let target = asking.flatMap { m in
             m.pushed.map { ExtensionPushTarget(model: m, push: $0) }
         }
+        let isSheet = asking?.pushed?.presentation == .sheet
+        page(content, asking: asking, target: isSheet ? nil : target)
+            .sheet(item: Binding(get: { isSheet ? target : nil }, set: { new in
+                if new == nil { close(asking) }
+            })) { t in
+                NavigationStack {
+                    ExtensionPageView(plugin: t.plugin, ui: t.ui, title: t.title, state: t.state, depth: t.depth,
+                                      group: t.group, context: t.context, manager: t.manager)
+                        .toolbar {
+                            SheetClose(id: "plugin-ui-sheet-close") { close(asking) }
+                        }
+                }
+                .environment(\.splitPush, nil)
+            }
+    }
+
+    private func close(_ model: ExtensionViewModel?) {
+        guard let model, model.pushed != nil else { return }
+        model.pushed = nil
+        Task { await model.refresh() }
+    }
+
+    @ViewBuilder private func page(_ content: Content, asking: ExtensionViewModel?, target: ExtensionPushTarget?) -> some View {
         if let splitPush {
             content
                 .onChange(of: target) { _, t in
@@ -798,9 +833,73 @@ extension View {
     }
 }
 
+private struct ExtensionPageSource: Hashable {
+    let group: String
+    let manager: String?
+    let plugin: String
+    var ui: String
+    let context: ExtensionUIContext
+    let state: String?
+    let depth: Int
+    let opening: UUID?
+}
+
 /// Settings › Extensions › an extension › one of its pages (placement extension_page / plugin_page), and the pages it pushes: its
 /// View as a page of its own, with its search field when it has one.
 struct ExtensionPageView: View {
+    @Environment(AppModel.self) private var app
+    private let source: ExtensionPageSource
+    private let title: String
+    private let initial: ExtensionSystemOpen?
+
+    init(plugin: String, ui: String, title: String, state: String? = nil, depth: Int = 1,
+         group: String? = nil, context: ExtensionUIContext = .here(), initial: ExtensionSystemOpen? = nil,
+         manager: String? = nil) {
+        source = ExtensionPageSource(group: group ?? AppModel.shared.hub?.group ?? "", manager: manager,
+                                     plugin: plugin, ui: ui, context: context, state: state, depth: depth, opening: initial?.id)
+        self.title = title
+        self.initial = initial
+    }
+
+    var body: some View {
+        ExtensionConversationHostContainer(defaultTitle: title) {
+            destination
+                .id(source)
+                .id(app.link(source.group).map(ObjectIdentifier.init))
+        }
+    }
+
+    @ViewBuilder private var destination: some View {
+        #if os(iOS)
+        if let route = ExtensionSlots.shared.webPage(owner: source.plugin, ui: source.ui, group: source.group,
+                                                      manager: source.manager), let api = app.api(source.group) {
+            WebBundlePage(client: .init(api: api.manager(source.manager), route: route),
+                          socket: app.socket(source.group), title: title) { fallback in
+                declarative(fallback)
+            }
+            .id(route)
+        } else {
+            declarative(source.ui)
+        }
+        #else
+        declarative(source.ui)
+        #endif
+    }
+
+    private func declarative(_ ui: String) -> some View {
+        var target = source
+        target.ui = ui
+        return MountedExtensionPage(source: target, title: title, initial: initial).id(target)
+    }
+
+    static func headerTitle(plugin: String, ui: String, view: String?, opened: String) -> String {
+        DashboardsUI.owns(plugin) ? DashboardsUI.title(view: view, place: opened, ui: ui) : view ?? opened
+    }
+}
+
+/// An incoming route change replaces the entire page, including its stream and
+/// drafts. A redraw of that route keeps the existing model.
+private struct MountedExtensionPage: View {
     @State private var page: ExtensionViewModel
     @State private var link: LinkTarget?
     @Environment(\.dismiss) private var dismiss
@@ -812,15 +911,12 @@ struct ExtensionPageView: View {
     var title: String
     var initial: ExtensionSystemOpen?
 
-    init(plugin: String, ui: String, title: String, state: String? = nil, depth: Int = 1,
-         group: String? = nil, context: ExtensionUIContext = .here(), initial: ExtensionSystemOpen? = nil,
-         manager: String? = nil) {
-        let deps: ExtensionViewModel.Deps = group.map { group in
-            .init(api: { AppModel.shared.api(group) }, connection: { AppModel.shared.socket(group) })
-        } ?? .live
-        // A whole page draws UI version 4's code-hosting parts (#2961); cards and sections keep the shared version.
-        _page = State(initialValue: ExtensionViewModel(plugin: plugin, ui: ui, context: context.forPage(), state: state, depth: depth,
-                                                       deps: deps, manager: manager))
+    @Environment(\.extensionConversationHost) private var conversationHost
+
+    init(source: ExtensionPageSource, title: String, initial: ExtensionSystemOpen?) {
+        _page = State(initialValue: ExtensionViewModel(plugin: source.plugin, ui: source.ui,
+            context: source.context.forPage(), state: source.state, depth: source.depth,
+            deps: .live(group: source.group), manager: source.manager))
         self.title = title
         self.initial = initial
     }
@@ -865,6 +961,9 @@ struct ExtensionPageView: View {
         .onTabVisibility(appear: { pageVisible = true; updateVisibility() },
                          disappear: { pageVisible = false; updateVisibility() })
         .onChange(of: phase) { _, _ in updateVisibility() }
+        .onChange(of: resolvedConversationAccess) { _, _ in
+            page.mountConversationHost(conversationHost)
+        }
         .onChange(of: page.popped) { _, popped in
             guard popped else { return }
             if page.depth > 1 { dismiss() }
@@ -880,18 +979,24 @@ struct ExtensionPageView: View {
         .refreshable { await page.load() }
     }
 
+    private var resolvedConversationAccess: ExtensionViewModel.ConversationAccess? {
+        guard page.isExtensionPage, page.hasValidConversationOriginIDs else { return nil }
+        return page.access(for: conversationHost)
+    }
+
     private func updateVisibility() {
         let foreground = phase == .active
-        page.setVisible(pageVisible && tabActive && foreground)
+        if pageVisible && tabActive && foreground {
+            page.mountConversationHost(conversationHost)
+            page.setVisible(true)
+        } else {
+            page.setVisible(false)
+        }
     }
 
     /// The bar's title: the View's, else the one the page was opened with; a Dashboards page never shows its raw id
     /// (`DashboardsUI.title`).
-    private var headerTitle: String { Self.headerTitle(plugin: page.plugin, ui: page.ui, view: page.view?.title, opened: title) }
-
-    static func headerTitle(plugin: String, ui: String, view: String?, opened: String) -> String {
-        DashboardsUI.owns(plugin) ? DashboardsUI.title(view: view, place: opened, ui: ui) : view ?? opened
-    }
+    private var headerTitle: String { ExtensionPageView.headerTitle(plugin: page.plugin, ui: page.ui, view: page.view?.title, opened: title) }
 
     private var form: some View {
         SettingsForm {
@@ -933,7 +1038,7 @@ private struct ExtensionSearchField: ViewModifier {
                             prompt: s.placeholder?.isEmpty == false ? s.placeholder! : String(localized: "Search"))
                 .task(id: page.query) {
                     // Only what was typed since the last search: coming back to the page asks nothing again.
-                    guard page.query != page.searchedQuery else { return }
+                    guard s.action.copy == nil, page.query != page.searchedQuery else { return }
                     let query = page.query
                     var chosen = ["q": query]
                     if let filter = page.view?.filter { chosen[filter.name] = page.values[filter.name] ?? filter.value }
@@ -944,7 +1049,7 @@ private struct ExtensionSearchField: ViewModifier {
                     if let execute { o = await execute(); page.searched(query, outcome: o) }
                     else { o = await page.search() }
                     if let e = o.error { app.toast = Toast(e, style: .error) }
-                    else { _ = ExtensionOutcome.openCompose(o, app: app) }
+                    else { _ = ExtensionOutcome.openHandoff(o, app: app) }
                 }
         } else {
             content

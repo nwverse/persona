@@ -95,7 +95,29 @@ class ModuleRegistryTest {
         // Each hub module answers for itself.
         assertTrue(ModuleRegistry.isActive(HubModule.Recording, setOf("modules", "module.recording")))
         assertFalse(ModuleRegistry.isActive(HubModule.Recording, setOf("modules", "module.lark")))
-        assertEquals(listOf(HubModule.Recording, HubModule.Lark, HubModule.Mail), HubModule.entries)
+        assertEquals(listOf(HubModule.Recording, HubModule.Health, HubModule.Lark, HubModule.Mail), HubModule.entries)
+    }
+
+    /** The hub's Health and Recording opt-in modules require an explicit live handshake with BOTH `modules` and their own flag. */
+    @Test fun theHubsHealthModuleFollowsTheSameRule() {
+        assertEquals("health", HubModule.Health.id)
+        assertEquals("module.health", HubModule.Health.feature)
+        for (mod in listOf(HubModule.Health, HubModule.Recording)) {
+            assertFalse(ModuleRegistry.isOptInActive(mod, emptySet(), connected = false))
+            assertFalse(ModuleRegistry.isOptInActive(mod, setOf("modules", mod.feature), connected = false))
+            assertFalse(ModuleRegistry.isOptInActive(mod, setOf("modules"), connected = true))
+            assertFalse(ModuleRegistry.isOptInActive(mod, setOf("extensions", "inbox_sources"), connected = true))
+            assertFalse(ModuleRegistry.isOptInActive(mod, setOf(mod.feature), connected = true))
+            assertTrue(ModuleRegistry.isOptInActive(mod, setOf("modules", mod.feature), connected = true))
+        }
+        // Independent toggles when connected to a publishing hub.
+        assertTrue(ModuleRegistry.isOptInActive(HubModule.Recording, setOf("modules", "module.recording"), connected = true))
+        assertFalse(ModuleRegistry.isOptInActive(HubModule.Health, setOf("modules", "module.recording"), connected = true))
+        assertTrue(ModuleRegistry.isOptInActive(HubModule.Health, setOf("modules", "module.health"), connected = true))
+        assertFalse(ModuleRegistry.isOptInActive(HubModule.Recording, setOf("modules", "module.health"), connected = true))
+        // Default-on modules (Lark, Mail) keep legacy compatibility without `modules`.
+        assertTrue(ModuleRegistry.isActive(HubModule.Lark, setOf("extensions", "inbox_sources")))
+        assertTrue(ModuleRegistry.isActive(HubModule.Mail, setOf("extensions", "inbox_sources")))
     }
 
     /** The hub's mail module (#15995): the same rule under its own flag. */
@@ -165,6 +187,7 @@ class ModuleRegistryTest {
     @Test fun theContractsDefaultsAddNothing() {
         val bare = object : PersonaModule { override val id = "bare" }
         assertEquals(null, bare.feature)
+        assertFalse(bare.keepsHistory)
         assertEquals(null, bare.services(hub))
         assertTrue(bare.settingsPages().isEmpty())
         assertTrue(bare.audioUses.isEmpty())
@@ -187,5 +210,25 @@ class ModuleRegistryTest {
         val registry = ModuleRegistry(listOf(first, second))
         assertSame(first, registry.modules[0])
         assertSame(second, registry.active(emptySet())[1])
+    }
+
+    @Test fun keepsHistoryModulesStayInPageModulesWhileInactive() {
+        val page = ModuleSettingsPage("weekly-review", 0, persona.core.designsystem.icons.PersonaIcons.recent, Page)
+        val historyModule = object : PersonaModule {
+            override val id = "weekly-review"
+            override val feature = ModuleRegistry.moduleFeature(id)
+            override val keepsHistory = true
+            override fun settingsPages() = listOf(page)
+        }
+        val registry = ModuleRegistry(listOf(gated, historyModule))
+        val offFeatures = setOf(ModuleRegistry.MODULES_MARKER)
+        assertTrue(registry.active(offFeatures).isEmpty())
+        assertTrue(registry.settingsPages(offFeatures).isEmpty())
+        assertEquals(listOf(historyModule), registry.pageModules(offFeatures))
+
+        val onFeatures = setOf(ModuleRegistry.MODULES_MARKER, ModuleRegistry.moduleFeature("weekly-review"))
+        assertEquals(listOf(historyModule), registry.active(onFeatures))
+        assertEquals(listOf(page), registry.settingsPages(onFeatures))
+        assertEquals(listOf(historyModule), registry.pageModules(onFeatures))
     }
 }

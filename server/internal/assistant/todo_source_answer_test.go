@@ -164,27 +164,6 @@ func TestSourceReportMainAnswerWaitsForItsBackgroundWork(t *testing.T) {
 	})
 }
 
-func TestSourceMainReplyMatchesWakeForAHeldRun(t *testing.T) {
-	items := []proto.Item{
-		{Seq: 2, Kind: proto.KindToolUse, ToolUseID: "background_call"},
-		{Seq: 3, Role: "assistant", Kind: proto.KindText, Text: "Still running."},
-		{ID: "interim", Seq: 4, Kind: schedule.TurnDurationKind},
-	}
-	if reply, wait := sourceMainReplyItems(items, 4, false); len(reply) != 0 || wait != channel.HeldMost {
-		t.Fatalf("the held turn must wait for background work, got %v with wait %s", reply, wait)
-	}
-	items = append(items,
-		proto.Item{Seq: 5, Kind: proto.KindNotice, Wake: true, Task: &proto.TaskNote{ToolUseID: "background_call", Status: "completed"}},
-		proto.Item{Seq: 6, Role: "assistant", Kind: proto.KindText, Text: "Work finished."},
-		proto.Item{ID: "final", Seq: 7, Kind: schedule.TurnDurationKind},
-	)
-	for _, heldThrough := range []int{4, -1} {
-		if reply, wait := sourceMainReplyItems(items, heldThrough, false); len(reply) != 1 || reply[0].Text != "Work finished." || wait != 0 {
-			t.Fatalf("the matching wake supplies the final reply with heldThrough %d, got %v with wait %s", heldThrough, reply, wait)
-		}
-	}
-}
-
 func TestSourceReportImmediateAnswerWaitsForLateHandoff(t *testing.T) {
 	needsLarkLayer(t)
 	forStores(t, func(t *testing.T, e *askEnv, _ *db.DB) {
@@ -243,7 +222,9 @@ func TestSourceReportBackgroundWaitSurvivesUnclearReads(t *testing.T) {
 	e := newAskEnv(t, nil)
 	minutes := 0
 	e.fullReply, e.reportDelay = true, &minutes
+	e.f.mu.Lock()
 	e.f.pageTurns = true
+	e.f.mu.Unlock()
 	e.ask(ownerAsk("om_long_background", "/ai Check the release"))
 	todo := onlyTodo(e.s)
 	items := backgroundHandoff(todo.Source.Handoff)
@@ -298,7 +279,9 @@ func TestSourceReportEndsAtAnotherRequest(t *testing.T) {
 	e := newAskEnv(t, nil)
 	minutes := 0
 	e.fullReply, e.reportDelay = true, &minutes
+	e.f.mu.Lock()
 	e.f.pageTurns = true
+	e.f.mu.Unlock()
 	e.ask(ownerAsk("om_interrupted", "/ai Check the release"))
 	todo := onlyTodo(e.s)
 	items := backgroundHandoff(todo.Source.Handoff)
@@ -327,98 +310,6 @@ func TestSourceReportEndsAtAnotherRequest(t *testing.T) {
 	e.clock.advance(5 * time.Second)
 	if got := reportsTo(e.f, askSrc, "om_interrupted"); len(got) != 1 || got[0]["text"] != "The check is still running." || got[0]["full_answer"] != true {
 		t.Fatalf("expected the handoff's own last words, got %v", got)
-	}
-}
-
-func TestSourceMainReplyEndsAtAnotherRequest(t *testing.T) {
-	launch := []proto.Item{
-		{Seq: 2, Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "tool_check"},
-		{Seq: 3, Role: "user", Kind: proto.KindToolResult, ToolUseID: "tool_check", Text: "Command running in background with ID: check1."},
-	}
-	other := []proto.Item{
-		{Seq: 6, Role: "user", Kind: proto.KindText, Text: "Other request"},
-		{Seq: 7, Role: "assistant", Kind: proto.KindText, Text: "Other answer"},
-		{ID: "other_end", Seq: 8, Kind: schedule.TurnDurationKind},
-	}
-	interim := []proto.Item{
-		{Seq: 4, Role: "assistant", Kind: proto.KindText, Text: "Interim."},
-		{ID: "interim_end", Seq: 5, Kind: schedule.TurnDurationKind},
-	}
-	wake := []proto.Item{
-		{Seq: 9, Kind: proto.KindNotice, Wake: true, Task: &proto.TaskNote{TaskID: "check1", Status: "completed"}},
-		{Seq: 10, Role: "assistant", Kind: proto.KindText, Text: "Continuation."},
-		{ID: "wake_end", Seq: 11, Kind: schedule.TurnDurationKind},
-	}
-	cases := []struct {
-		name  string
-		items []proto.Item
-		held  int
-		want  string
-	}{
-		{"the handoff's wake after another request", slices.Concat(launch, interim, other, wake), -1, "Interim."},
-		{"background that never reports", slices.Concat(launch, interim, other), -1, "Interim."},
-		{"a held run", slices.Concat(launch, interim, other), 5, "Interim."},
-		{"a request taken before any words", slices.Concat(launch, other, wake), -1, ""},
-		{"a picture sent before any words", slices.Concat(launch, []proto.Item{{Seq: 6, Role: "user", Kind: proto.KindImage}}, interim), -1, ""},
-	}
-	for _, c := range cases {
-		reply, wait := sourceMainReplyItems(c.items, c.held, false)
-		var got string
-		if len(reply) == 1 {
-			got = reply[0].Text
-		}
-		if len(reply) > 1 || got != c.want || wait != 0 {
-			t.Errorf("%s: got %v with wait %s, want %q at once", c.name, reply, wait, c.want)
-		}
-	}
-}
-
-func TestSourceMainReplyReadsToolLines(t *testing.T) {
-	// A call's result and the picture it returns are user lines in a transcript, not requests.
-	items := []proto.Item{
-		{Seq: 2, Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "shot"},
-		{Seq: 3, Role: "user", Kind: proto.KindToolResult, ToolUseID: "shot", Text: "Screenshot taken"},
-		{Seq: 4, Role: "user", Kind: proto.KindImage, ToolUseID: "shot"},
-		{Seq: 5, Role: "assistant", Kind: proto.KindText, Text: "The page renders."},
-		{ID: "end", Seq: 6, Kind: schedule.TurnDurationKind},
-	}
-	if reply, wait := sourceMainReplyItems(items, -1, false); len(reply) != 1 || reply[0].Text != "The page renders." || wait != 0 {
-		t.Fatalf("tool lines: got %v with wait %s", reply, wait)
-	}
-	// A Monitor reports events, not an end: the answer does not wait for it.
-	items = []proto.Item{
-		{Seq: 2, Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "watch"},
-		{Seq: 3, Role: "user", Kind: proto.KindToolResult, ToolUseID: "watch", Text: "Monitor started (task m1, expires in 30m unless stopped)"},
-		{Seq: 4, Role: "assistant", Kind: proto.KindText, Text: "Watching the deploy."},
-		{ID: "end", Seq: 5, Kind: schedule.TurnDurationKind},
-	}
-	if reply, wait := sourceMainReplyItems(items, -1, false); len(reply) != 1 || reply[0].Text != "Watching the deploy." || wait != 0 {
-		t.Fatalf("a Monitor: got %v with wait %s", reply, wait)
-	}
-}
-
-func TestSourceMainReplyWaitsForAllItsBackgroundWork(t *testing.T) {
-	items := []proto.Item{
-		{Seq: 2, Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "call_a"},
-		{Seq: 3, Role: "user", Kind: proto.KindToolResult, ToolUseID: "call_a", Text: "Command running in background with ID: a1."},
-		{Seq: 4, Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "call_b"},
-		{Seq: 5, Role: "user", Kind: proto.KindToolResult, ToolUseID: "call_b", Text: "Command running in background with ID: b1."},
-		{Seq: 6, Role: "assistant", Kind: proto.KindText, Text: "Both are running."},
-		{ID: "first_end", Seq: 7, Kind: schedule.TurnDurationKind},
-		{Seq: 8, Kind: proto.KindNotice, Wake: true, Task: &proto.TaskNote{ToolUseID: "call_a", Status: "completed"}},
-		{Seq: 9, Role: "assistant", Kind: proto.KindText, Text: "A passed; B is still running."},
-		{ID: "a_end", Seq: 10, Kind: schedule.TurnDurationKind},
-	}
-	if reply, wait := sourceMainReplyItems(items, -1, false); len(reply) != 0 || wait != channel.HeldMost {
-		t.Fatalf("one of two tasks reported: got %v with wait %s", reply, wait)
-	}
-	items = append(items,
-		proto.Item{Seq: 11, Kind: proto.KindNotice, Wake: true, Task: &proto.TaskNote{ToolUseID: "call_b", Status: "completed"}},
-		proto.Item{Seq: 12, Role: "assistant", Kind: proto.KindText, Text: "Both passed."},
-		proto.Item{ID: "b_end", Seq: 13, Kind: schedule.TurnDurationKind},
-	)
-	if reply, wait := sourceMainReplyItems(items, -1, false); len(reply) != 1 || reply[0].Text != "Both passed." || wait != 0 {
-		t.Fatalf("both tasks reported: got %v with wait %s", reply, wait)
 	}
 }
 

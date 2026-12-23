@@ -33,14 +33,38 @@ post-clear segments from the Manager conversation ledger and builds a single san
 projection used for both preview and publication so the preview is byte-identical to
 the published content.
 
-Only two classes of content can be published:
+Only two classes of content can be published as messages:
 
 - **Owner-typed text**: captured before context injection into `assistant_share_receipts`
   (`server/internal/assistant/sharedelegation/assistant_receipt.go`) when the owner sends
   a message directly from an authenticated client.
-- **Final assistant reply per completed turn**: intermediate work, thinking, and tool
-  narration are omitted; there is no `show_tools` toggle for assistant shares (`show_tools`
-  is always `false`).
+- **Final assistant reply per completed turn**: intermediate replies and tool calls are
+  not messages of their own.
+
+**Work details (`show_tools`)** use the same option as Agent session shares and are off by
+default. The projection attaches the turn's work to its final reply as `execution`, in
+conversation order: each intermediate reply (`kind:"text"`) and each tool call
+(`kind:"tool"`, with `name`, `arguments` and the `results` matched by tool-use ID). Names,
+arguments and results are sanitized like an Agent session's (credential redaction, display
+clipping); `tool_id` is a hash of the tool-use ID, re-hashed per share namespace. A component
+that cannot be published whole (a cut ledger row, a result over the ledger limit, text the
+sanitizer refuses, a call that never got a result) is skipped without failing the share. Thinking, images,
+visualizations and folds are never published, and turns the filter drops (relayed,
+unattended, cards, delegation briefs, incomplete prompts; see below) never contribute work
+details. With
+`show_tools:false` readers, previews and the owner's message pages receive no `execution`
+field at all. Work details can include tool output such as mail or calendar data, which is
+why the owner turns them on explicitly and sees them in the preview first.
+
+Turning `show_tools` on is a widening update, like Agent shares: it needs
+`expected_content_version` and a matching preview (the server prepares one when the request
+has no `preview_id`). Turning it off is narrowing. Both advance the content version. New
+shares keep their work details sealed even with `show_tools` off, as Agent shares do, so
+turning it on later reveals them; shares sealed before work details existed have none, and
+turning `show_tools` on for them reveals work only for turns ingested afterwards. Work
+details never cost a share text it could carry without them: the oldest turns lose their
+work details first when a snapshot or live share would otherwise grow past the budget in
+`fitAssistantShareWork` (`server/internal/devices/sharing_assistant.go`).
 
 Categories dropped structurally by record type and envelope markers (never by keyword
 guessing) are reported in `omissions` and `omission_counts`:
@@ -50,7 +74,7 @@ guessing) are reported in `omissions` and `omission_counts`:
 | `context_snapshot` | Injected context snapshots and system context |
 | `forwarded_content` | Forwarded originals and `<persona-context>` attachments |
 | `relayed_turn` | Relayed turns (external/guest/peer inputs) and the assistant's reply to them |
-| `tool_output` | Tool calls, results, thinking, and intermediate narration |
+| `tool_output` | Tool calls, results, thinking, and intermediate narration as messages (calls, results and narration still appear as work details when `show_tools` is on) |
 | `unattended_turn` | Unattended turns (supervision wakes, patrols, follow-ups, scheduled runs) in mixed conversations |
 | `compaction_summary` | Context compaction summaries |
 | `card_or_approval` | Approval, live, plan, review, and question cards |
@@ -92,10 +116,12 @@ than requiring per-conversation claims:
 | `PUT /api/v1/admin/managers/{id}/owner` | `{owner_subject,expected_revision,reason}` binds or rebinds the manager and writes `manager_owner_binding_audit` |
 | `DELETE /api/v1/admin/managers/{id}/owner` | `{expected_revision,reason}` unbinds the manager and writes `manager_owner_binding_audit` |
 
-Every assistant management request and every public read verifies the live manager-owner
-binding on the primary hub (`server/internal/hub/sharing_admin_assistant.go`):
+The primary hub checks the current manager-owner binding for assistant management
+and public reads (`server/internal/hub/publicshare/sharing_admin_assistant.go`).
 
-- Unbound managers return `manager_owner_unbound` (pointing to **Hub Admin › Sharing › Sharing owners › Assistants**).
+- An unbound manager returns `manager_owner_unbound` for creation, `/link`, and widening
+  (pointing to **Hub Admin › Sharing › Sharing owners › Assistants**). The recorded owner
+  can still view, narrow, or revoke an existing share.
 - Enrolled devices belonging to a different owner subject receive uniform `404 not_found`
   with no existence leak.
 - Managers without attached computers still receive a manager-scoped sharing routing
@@ -118,23 +144,48 @@ Lifecycle semantics (`server/internal/devices/sharing_assistant.go`):
 ## Management API
 
 Assistant sharing routes use the same enrolled device bearer header, explicit
-`X-Persona-Manager`, JSON write checks, and one-time capability semantics as Agent
-session sharing:
+`X-Persona-Manager`, JSON write checks, and owner-only link recovery as Agent
+session sharing.
 
 | Request | Response |
 | --- | --- |
 | `GET /api/v1/assistant-shares/conversations/{mid}/{sid}/share-catalog?limit=100` | Catalog with `omissions`, `omission_counts`, `automated_summary_warning`, and `reason:"empty_after_filter"` when nothing publishable remains |
-| `POST /api/v1/assistant-shares/conversations/{mid}/{sid}/share-preview` | Byte-identical preview with `can_create`, `omissions`, `omission_counts`, `automated_summary_warning` (`show_tools` must be `false`) |
+| `POST /api/v1/assistant-shares/conversations/{mid}/{sid}/share-preview` | Byte-identical preview with `can_create`, `omissions`, `omission_counts`, `automated_summary_warning`; messages carry `execution` when `show_tools` is `true` |
 | `GET /api/v1/assistant-shares/conversations/{mid}/{sid}/share-preview/{preview_id}` | Paginated preview |
-| `POST /api/v1/assistant-shares` | 201 `{share,public_url}`; refuses empty previews and `show_tools:true` |
-| `GET /api/v1/assistant-shares?machine=&session_id=` | Tokenless share metadata for the conversation |
-| `GET /api/v1/assistant-shares/{share_id}` | `{share,can_widen,reason}` |
+| `POST /api/v1/assistant-shares` | 201 `{share,public_url}`; refuses empty previews; `show_tools` (default `false`) must match the acknowledged preview |
+| `GET /api/v1/assistant-shares?machine=&session_id=` | `{shares:ShareMetadata[]}` for the conversation, with `public_url` on recoverable active shares |
+| `GET /api/v1/assistant-shares/{share_id}` | `{share,can_widen,reason}`, with `share.public_url` when recoverable |
 | `GET /api/v1/assistant-shares/{share_id}/messages` | Sealed messages for offline narrowing |
-| `PATCH /api/v1/assistant-shares/{share_id}` | Narrowing, expiry, replacement, or `include_future` update (`show_tools:true` refused) |
+| `PATCH /api/v1/assistant-shares/{share_id}` | Narrowing, expiry, replacement, `include_future`, or `show_tools` update → `{share}`, with `share.public_url` when recoverable |
+| `POST /api/v1/assistant-shares/{share_id}/link` | Empty body or `{}` → 200 `{share,public_url,preserved_previous}`. Recovers the copyable link or issues the share's single additional link. |
 | `DELETE /api/v1/assistant-shares/{share_id}` | Owner revocation with `{expected_revision}` |
 
+Assistant shares use the same `agent_shares` storage and
+[link recovery contract](agent-sharing.md#recover-or-issue-a-link). The manager
+stores SHA-256 hashes in `token_hash` and `secondary_token_hash` and encrypts the
+copyable token in `token_sealed` with AES-256-GCM under its `secret.key`. The
+column participates in key rotation and is cleared on revocation, including
+revocation during conversation deletion. Plaintext tokens and URLs are excluded
+from stored metadata and logs.
+
+The enrolled owner can recover a URL from an active, unexpired share when
+the token matches the current public routing handle and a stored hash. `/link`
+also requires a current manager-owner binding and returns the same URL on
+repeat calls when recovery succeeds. For a legacy hash-only share it can issue
+one additional link and set `preserved_previous:true`
+while keeping the original token hash. If the share already has a secondary
+hash and recovery fails, `/link` returns `409 share_link_unrecoverable` and
+preserves both hashes and the ciphertext. Either token can serve the same
+publication until expiry or revocation while its routing and authority remain
+valid.
+
 Public reads continue to use `GET /api/public/agent-shares/{token}` on the configured
-independent sharing origin (`sharing.public_origin`).
+independent sharing origin (`sharing.public_origin`). They verify the presented
+token against the stored hashes. The response carries the authoritative
+`target_kind` (`assistant`; every legacy/agent value normalizes to `agent`) so the
+web viewer labels assistant messages with the frozen assistant `agent_label`
+(Persona by default) and keeps the generic Agent word for Agent sessions; older
+hubs without the field fail safe to Agent.
 
 ## Audited admin revoke
 
@@ -154,10 +205,11 @@ and Agent-session shares—via `DELETE /api/v1/admin/shares/{share_id}`:
 
 ## Client surfaces
 
-- **Web chat** (`web/src/views/chat/ChatView.tsx`, `web/src/sharing/SharingDialog.tsx`):
+- **Web chat** (`web/src/views/shell/chat/ChatView.tsx`, `web/src/sharing/SharingDialog.tsx`):
   every assistant conversation exposes **Share…** in its header menu (`⋯`, or the main
-  chat title menu), routes to `/api/v1/assistant-shares`, hides the work-details toggle,
-  shows hidden-category breakdowns and automated-summary warnings, and blocks empty links.
+  chat title menu), routes to `/api/v1/assistant-shares`, offers the same work-details
+  toggle as Agent shares (off by default), shows hidden-category breakdowns and
+  automated-summary warnings, and blocks empty links.
 - **Hub Admin** (`web/src/admin/pages/Sharing.tsx`): adds the **Assistants** binding card
   (bind, change owner, unbind), displays both assistant and Agent share metadata, and
   provides **Revoke…** with a required reason dialog.

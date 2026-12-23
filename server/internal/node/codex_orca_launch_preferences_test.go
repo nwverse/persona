@@ -1,3 +1,5 @@
+//go:build !node_shard || node_codex
+
 package node
 
 import (
@@ -64,11 +66,11 @@ func (f *orcaCodexPreferenceFixture) capture(text string) error {
 	if !ok {
 		return fmt.Errorf("typed command %q has no start file", text)
 	}
-	match := startFileRE.FindStringSubmatch(cmd)
-	if match == nil {
+	path := codexStartFilePath(cmd)
+	if path == "" {
 		return fmt.Errorf("start command %q is not codex-start", cmd)
 	}
-	b, err := os.ReadFile(match[1])
+	b, err := os.ReadFile(path)
 	if err != nil {
 		return fmt.Errorf("read Codex start file: %w", err)
 	}
@@ -137,29 +139,8 @@ func (f *orcaCodexPreferenceFixture) requireArgv(t *testing.T, want []string) {
 	}
 }
 
-func orcaCodexPreferenceSettings(args string) map[string]any {
-	return map[string]any{
-		"agentDefaultArgs":  map[string]string{"codex": args},
-		"agentCmdOverrides": map[string]string{},
-		"environmentNames":  map[string]any{},
-	}
-}
-
-func orcaCodexPreferenceAnswer(settings map[string]any) map[string]any {
-	return map[string]any{"settings": settings}
-}
-
 func (f *orcaCodexPreferenceFixture) answerPreferences(answer any) {
 	f.o.Handle("settings.getAgentLaunch", func(map[string]any) any { return answer })
-}
-
-func assertNoOrcaSettingsMutations(t *testing.T, o *orcarttest.Fake) {
-	t.Helper()
-	for _, method := range []string{"settings.mutate", "settings.mutateAgentLaunch", "settings.update"} {
-		if got := o.Count(method); got != 0 {
-			t.Errorf("%s calls = %d, want zero", method, got)
-		}
-	}
 }
 
 func TestOrcaCodexLaunchPreferencesSupplyPermissionModelAndEffort(t *testing.T) {
@@ -282,7 +263,11 @@ func TestOrcaCodexLaunchPreferencesBypassConfiguredLaunchersAndExplicitModes(t *
 			if err := f.start(t, extra); err != nil {
 				t.Fatalf("session.start: %v", err)
 			}
-			f.requireArgv(t, tc.want)
+			want := tc.want
+			if tc.mode == "plan" {
+				want = wantReadonlyReports(slices.Clone(want), f.n.bin)
+			}
+			f.requireArgv(t, want)
 			if got := f.o.Count("settings.getAgentLaunch"); got != 0 {
 				t.Errorf("settings.getAgentLaunch calls = %d, want zero", got)
 			}

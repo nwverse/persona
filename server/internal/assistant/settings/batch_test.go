@@ -234,7 +234,9 @@ func TestPrepareAndApplyBatchUnitConflictsAndStale(t *testing.T) {
 	state := map[string]string{"a": "v1", "b": "v1"}
 	var applyLog []string
 
+	writeErr := errors.New("write disk full")
 	makeHooks := func(failKey string) BatchHooks {
+		staged := map[string]string{}
 		return NewBatchHooks(
 			nil,
 			nil,
@@ -249,16 +251,24 @@ func TestPrepareAndApplyBatchUnitConflictsAndStale(t *testing.T) {
 					return NewPreparedSettingNoop(key + " is unchanged"), nil
 				}
 				entry := NewBatchCardEntry(key, key, action, key+": "+before+" -> "+next, value, nil, false, ProposalDigest(key, action, before, next))
+				staged[key] = next
 				return NewPreparedSetting(entry, proto.DecisionDirection, false, func(context.Context) (string, error) {
-					if key == failKey {
-						return "", errors.New("write disk full")
-					}
-					state[key] = next
-					applyLog = append(applyLog, key+"="+next)
-					return key + " updated", nil
+					t.Fatal("batch invoked a single-item writer")
+					return "", nil
 				}), nil
 			},
-		)
+		).WithAtomicCommit(func(context.Context, map[string]bool) (BatchCommit, error) {
+			return func(context.Context) (map[string]string, error) {
+				if _, fail := staged[failKey]; fail {
+					return nil, writeErr
+				}
+				maps.Copy(state, staged)
+				for _, key := range slices.Sorted(maps.Keys(staged)) {
+					applyLog = append(applyLog, key+"="+staged[key])
+				}
+				return staged, nil
+			}, nil
+		})
 	}
 
 	// Coupled alias conflict rejected.
@@ -299,13 +309,13 @@ func TestPrepareAndApplyBatchUnitConflictsAndStale(t *testing.T) {
 		t.Fatalf("stale batch applied partial state: log=%v state=%v", applyLog, state)
 	}
 
-	// Restore "b" and verify partial mid-write failure reports stopping position cleanly.
+	// A failed commit leaves both values and the write log unchanged.
 	state["b"] = "v1"
-	if _, err := ApplyBatch(ctx, req, i18n.En, makeHooks("b"), plan, plan.Summary(), plan.Digest()); err == nil || !strings.Contains(err.Error(), "applied 1 of 2 changes before b failed") {
-		t.Fatalf("expected explicit partial failure error, got %v", err)
+	if _, err := ApplyBatch(ctx, req, i18n.En, makeHooks("b"), plan, plan.Summary(), plan.Digest()); !errors.Is(err, writeErr) {
+		t.Fatalf("expected commit failure, got %v", err)
 	}
-	if !slices.Equal(applyLog, []string{"a=v2"}) {
-		t.Fatalf("unexpected applyLog = %v", applyLog)
+	if len(applyLog) != 0 || state["a"] != "v1" || state["b"] != "v1" {
+		t.Fatalf("failed commit changed state: log=%v state=%v", applyLog, state)
 	}
 
 	// Durable execution (prepared == nil) re-prepares from scratch, verifies summary+digest, and applies all items.
@@ -369,5 +379,67 @@ func TestMarshalAndParseBatchDurable(t *testing.T) {
 
 	if _, err := ParseBatchDurable(json.RawMessage(`{"changes":[],"unknown":1}`)); err == nil {
 		t.Fatal("expected unknown field in durable payload to fail")
+	}
+}
+
+func TestPrepareAndApplyBatchModelTiersMergeAndConflicts(t *testing.T) {
+	ctx := t.Context()
+	var calls []int
+	hooks := NewBatchHooks(nil, nil, nil, nil, nil, nil,
+		func(callCtx context.Context, action, key string, value json.RawMessage, _ i18n.Lang) (PreparedSetting, error) {
+			n := 1
+			if st := batchTierStateFrom(callCtx); st != nil {
+				n = len(st.items)
+			}
+			calls = append(calls, n)
+			e := NewBatchCardEntry(key, key, action, key+": "+string(value), value, nil, false, ProposalDigest(key, action, "", string(value)))
+			return NewPreparedSetting(e, proto.DecisionDirection, true, func(context.Context) (string, error) { return "applied " + key, nil }), nil
+		},
+	)
+	parseTiers := func(vals ...string) BatchRequest {
+		t.Helper()
+		parts := make([]string, len(vals))
+		for i, v := range vals {
+			parts[i] = `{"action":"set","key":"model_profiles.tiers","value":` + v + `}`
+		}
+		req, ok, err := ParseBatchRequest(json.RawMessage(`{"action":"batch","changes":[` + strings.Join(parts, ",") + `]}`))
+		if err != nil || !ok {
+			t.Fatalf("ParseBatchRequest=(%v,%v)", ok, err)
+		}
+		return req
+	}
+
+	// Distinct tiers plus exact duplicate merge into one prepareSetting call with 2 unique items.
+	req := parseTiers(`{"tier":"core","launcher":"agy","model":"core_m"}`, `{"tier":"core","launcher":"agy","model":"core_m"}`, `{"tier":"dev","launcher":"agy","model":"coding_m"}`)
+	plan, err := PrepareBatch(ctx, req, i18n.En, hooks)
+	if err != nil || !slices.Equal(calls, []int{2}) || len(plan.entries) != 1 || plan.FooterKeys() != modelTiersSettingKey {
+		t.Fatalf("PrepareBatch=(%v,%v)", calls, err)
+	}
+	if out, err := ApplyBatch(ctx, req, i18n.En, hooks, plan, plan.Summary(), plan.Digest()); err != nil || !strings.Contains(out, "duplicate change skipped") {
+		t.Fatalf("ApplyBatch=(%q,%v)", out, err)
+	}
+
+	// Same tier across disjoint profiles merges cleanly (RestoreArgs shape).
+	calls = nil
+	if _, err := PrepareBatch(ctx, parseTiers(`{"tier":"dev","launcher":"fast","profiles":["economy"]}`, `{"tier":"dev","launcher":"codex","profiles":["performance"]}`), i18n.En, hooks); err != nil || !slices.Equal(calls, []int{2}) {
+		t.Fatalf("disjoint=(%v,%v)", calls, err)
+	}
+
+	// Conflicting same (profile, tier) edits and invalid payloads fail before prepareSetting.
+	const conflict = "change #2 (model_profiles.tiers): conflicts with an earlier change"
+	for _, tc := range []struct{ name, a, b, want string }{
+		{"same default", `{"tier":"core","model":"a"}`, `{"tier":"core","model":"b"}`, conflict},
+		{"at prefix", `{"tier":"core","model":"a"}`, `{"tier":"@core","model":"b"}`, conflict},
+		{"all vs explicit", `{"tier":"dev","model":"a"}`, `{"tier":"dev","model":"b","profiles":["economy"]}`, conflict},
+		{"explicit vs all", `{"tier":"dev","model":"a","profiles":["economy"]}`, `{"tier":"dev","model":"b"}`, conflict},
+		{"overlap explicit", `{"tier":"dev","model":"a","profiles":["economy","performance"]}`, `{"tier":"dev","model":"b","profiles":["performance"]}`, conflict},
+		{"invalid item 2", `{"tier":"core","model":"a"}`, `{"tier":"dev","unknown_field":true}`, "change #2 (model_profiles.tiers):"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls = nil
+			if _, err := PrepareBatch(ctx, parseTiers(tc.a, tc.b), i18n.En, hooks); err == nil || !strings.Contains(err.Error(), tc.want) || len(calls) != 0 {
+				t.Fatalf("err=%v calls=%v want %q", err, calls, tc.want)
+			}
+		})
 	}
 }

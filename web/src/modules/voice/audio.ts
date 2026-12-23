@@ -21,6 +21,7 @@
 import type { VoiceAudio, VoiceAudioEvent } from "./conversation";
 import { VoiceAudioError } from "./conversation";
 import { openContexts, type VoiceContexts } from "./audio-contexts";
+import type { AvatarMediaStamp } from "./avatar-wire";
 import { CapturePace } from "./capture-pace";
 import { cueSamples, type VoiceCue } from "./cues";
 import { meterLevel, pcmFloats } from "./resample";
@@ -40,6 +41,10 @@ const DRAIN_GRACE_MS = 120;
 export const KEEP_AWAKE_LEVEL = 2 ** -26;
 /** How often the microphone's pace is checked against the wall clock. */
 const PACE_CHECK_MS = 5000;
+/** DTX gaps shorter than 30 ms inside a reply are normal packet jitter and append back-to-back. */
+const AVATAR_GAP_TOLERANCE_US = 30_000;
+/** Gaps of 2 s or longer are treated as a discontinuity rather than a speech pause within a reply. */
+const AVATAR_LONGEST_GAP_US = 2_000_000;
 
 export class BrowserVoiceAudio implements VoiceAudio {
   private readonly capture: AudioContext;
@@ -55,6 +60,8 @@ export class BrowserVoiceAudio implements VoiceAudio {
   private ownSuspend = false;
   /** Muted now: a mute tapped while the microphone's permission is being asked must reach the worklet made after it. */
   private muted = false;
+  /** Count commands on this worklet port only. Frames posted before a quick mute/unmute stay silent. */
+  private muteVersion = 0;
   /** The input rate asked for last (`ready` may name another one while the microphone is still being opened). */
   private rate = 0;
   private inputLevel = 0;
@@ -65,11 +72,15 @@ export class BrowserVoiceAudio implements VoiceAudio {
   private sources = new Set<AudioBufferSourceNode>();
   /** The chunks' play times and levels, for the orb. */
   private spans: { start: number; end: number; level: number }[] = [];
+  /** Timed avatar audio buffers on the player timeline, for the audio playout clock. */
+  private marks: { start: number; end: number; stamp: AvatarMediaStamp }[] = [];
+  /** End of the last scheduled stamped chunk, so DTX pauses inside a reply schedule against the reply anchor instead of accumulating delay. */
+  private lastMark: { gen: number; endPtsUs: number; endTime: number } | null = null;
   private playing = false;
   private drainTimer: ReturnType<typeof setTimeout> | undefined;
   /** Inside a protocol-2 `reply` span (`reply{start}`..`reply{end}`): buffer a small cushion when idle or after a gap. */
   private inReply = false;
-  private held: { samples: Float32Array<ArrayBuffer>; rate: number }[] = [];
+  private held: { samples: Float32Array<ArrayBuffer>; rate: number; stamp?: AvatarMediaStamp }[] = [];
   private heldSeconds = 0;
   private holdTimer: ReturnType<typeof setTimeout> | undefined;
   cancelsEcho: boolean | undefined;
@@ -85,7 +96,7 @@ export class BrowserVoiceAudio implements VoiceAudio {
     this.keepAwake.start();
   }
 
-  async start(o: { inputRate: number; muted: boolean; onFrame: (frame: Int16Array, rate: number) => void; onEvent: (e: VoiceAudioEvent) => void }): Promise<void> {
+  async start(o: { inputRate: number; muted: boolean; onFrame: (frame: Int16Array, rate: number, rms?: number) => void; onEvent: (e: VoiceAudioEvent) => void }): Promise<void> {
     this.onEvent = o.onEvent;
     this.muted = o.muted;
     this.rate = o.inputRate;
@@ -116,9 +127,12 @@ export class BrowserVoiceAudio implements VoiceAudio {
     node.port.onmessage = (e: MessageEvent<CaptureFrame>) => {
       if (this.stopped) return;
       this.pace.frame(performance.now(), this.capture.currentTime);
-      this.inputLevel = this.muted ? 0 : e.data.level;
+      const silent = this.muted || this.muteVersion !== e.data.muteVersion;
+      this.inputLevel = silent ? 0 : e.data.level;
       // the rate the worklet made it at: a frame already on its way when a new rate was asked for is still the old one
-      o.onFrame(new Int16Array(e.data.pcm), e.data.rate);
+      const frame = new Int16Array(e.data.pcm);
+      if (silent) frame.fill(0);
+      o.onFrame(frame, e.data.rate, silent ? 0 : e.data.rms);
     };
     const source = this.capture.createMediaStreamSource(stream);
     // the microphone goes into the worklet and nowhere else: nothing of it is played back
@@ -153,7 +167,10 @@ export class BrowserVoiceAudio implements VoiceAudio {
 
   setMuted(on: boolean): void {
     this.muted = on;
-    this.node?.port.postMessage({ type: "mute", on } satisfies CaptureCommand);
+    if (this.node) {
+      this.muteVersion++;
+      this.node.port.postMessage({ type: "mute", on } satisfies CaptureCommand);
+    }
     if (on) this.inputLevel = 0;
   }
 
@@ -161,19 +178,27 @@ export class BrowserVoiceAudio implements VoiceAudio {
     if (this.stopped) return;
     const samples = pcmFloats(pcm);
     if (!samples.length) return;
+    this.playFloat(samples, rate);
+  }
+
+  /** Plays mono Float32 PCM (used directly by decoded Opus packets with their avatar timeline stamp). */
+  playFloat(samples: Float32Array<ArrayBuffer>, rate: number, stamp?: AvatarMediaStamp): void {
+    if (this.stopped || !samples.length) return;
     if (!this.inReply) {
-      this.enqueue(samples, rate);
-      this.watchDrain();
+      this.enqueue(samples, rate, stamp);
+      this.watchPlayback();
       return;
     }
-    // Inside an open reply: while audio is still playing and nothing is waiting, append straight behind it with no gap.
-    // Once the player is idle (start of the reply, or after a gap between sentences), gather a small cushion first.
-    if (this.held.length === 0 && this.next > this.player.currentTime) {
-      this.enqueue(samples, rate);
-      this.watchDrain();
+    // Inside an open reply: while audio is still playing and nothing is waiting, append straight behind it (or at its
+    // reply-anchored pts time across a DTX pause). After a pause whose anchored time is still ahead of the player clock,
+    // schedule directly at that anchor so later words stay at the initial reply cushion instead of accumulating pause time.
+    const now = this.player.currentTime;
+    if (this.held.length === 0 && (this.next > now || this.anchoredStart(stamp, now) !== null)) {
+      this.enqueue(samples, rate, stamp);
+      this.watchPlayback();
       return;
     }
-    this.held.push({ samples, rate });
+    this.held.push({ samples, rate, stamp });
     this.heldSeconds += samples.length / rate;
     if (this.heldSeconds + 1e-6 >= REPLY_CUSHION_S) {
       this.flushHeld();
@@ -187,16 +212,33 @@ export class BrowserVoiceAudio implements VoiceAudio {
     }
   }
 
+  /** Where the avatar's speech currently being heard sits on the avatar's timeline, or null when none plays. */
+  playhead(): AvatarMediaStamp | null {
+    if (this.stopped || this.marks.length === 0) return null;
+    const heard = this.player.currentTime - this.outputLatency();
+    for (let i = this.marks.length - 1; i >= 0; i--) {
+      const mark = this.marks[i]!;
+      if (mark.start <= heard && heard < mark.end) {
+        return {
+          gen: mark.stamp.gen,
+          ptsUs: Math.round(mark.stamp.ptsUs + (heard - mark.start) * 1_000_000),
+        };
+      }
+    }
+    return null;
+  }
+
+  /** Seconds of what `play` was given not yet heard: held for the cushion, and scheduled ahead of the speaker. */
+  pending(): number {
+    if (this.stopped) return 0;
+    return this.heldSeconds + Math.max(0, this.next - (this.player.currentTime - this.outputLatency()));
+  }
+
   /** Marks a protocol-2 reply boundary (`reply{start}` / `reply{end}`): opens jitter buffering, or drains held audio at once. */
   reply(open: boolean): void {
     if (this.stopped) return;
-    if (open) {
-      if (this.held.length > 0) this.flushHeld();
-      this.inReply = true;
-    } else {
-      this.inReply = false;
-      this.flushHeld();
-    }
+    this.inReply = open;
+    this.flushHeld();
   }
 
   clear(): void {
@@ -211,6 +253,8 @@ export class BrowserVoiceAudio implements VoiceAudio {
     }
     this.sources.clear();
     this.spans = [];
+    this.marks = [];
+    this.lastMark = null;
     this.next = 0;
     clearTimeout(this.drainTimer);
     if (this.playing) {
@@ -267,23 +311,64 @@ export class BrowserVoiceAudio implements VoiceAudio {
       `the capture context's clock moved ${lag.contextSeconds.toFixed(1)} s (${this.capture.state})`);
   }
 
-  private enqueue(samples: Float32Array<ArrayBuffer>, rate: number): void {
+  /** Current audio output latency in seconds (0 when unavailable or implausible). */
+  outputLatency(): number {
+    const lat = (this.player as AudioContext & { outputLatency?: number }).outputLatency;
+    return typeof lat === "number" && Number.isFinite(lat) && lat > 0 && lat < 2 ? lat : 0;
+  }
+
+  /**
+   * Returns the player time for a stamped chunk that follows a DTX pause (30 ms..2 s) in the same reply generation,
+   * provided that anchored time is still safely ahead of `now + LEAD_S`. When an earlier late burst pushed the
+   * anchor well ahead of the reply cushion (`REPLY_CUSHION_S + LEAD_S`), trims the excess on a pause long enough
+   * to absorb it (at least the excess minus the reply cushion) so latency recovers instead of ratcheting for the
+   * rest of the reply.
+   */
+  private anchoredStart(stamp: AvatarMediaStamp | undefined, now: number): number | null {
+    if (!stamp || !this.lastMark || this.lastMark.gen !== stamp.gen) return null;
+    const gapUs = stamp.ptsUs - this.lastMark.endPtsUs;
+    if (gapUs <= AVATAR_GAP_TOLERANCE_US || gapUs >= AVATAR_LONGEST_GAP_US) return null;
+    const target = this.lastMark.endTime + gapUs / 1_000_000;
+    if (target < now + LEAD_S) return null;
+    const targetLatency = REPLY_CUSHION_S + LEAD_S;
+    if (target > now + targetLatency + AVATAR_GAP_TOLERANCE_US / 1_000_000) {
+      if (this.next <= now) return null;
+      if (this.next + LEAD_S <= now + targetLatency) return now + targetLatency;
+    }
+    return Math.max(target, this.next);
+  }
+
+  private enqueue(samples: Float32Array<ArrayBuffer>, rate: number, stamp?: AvatarMediaStamp): void {
     const buffer = this.player.createBuffer(1, samples.length, rate);
     buffer.copyToChannel(samples, 0);
     const node = this.player.createBufferSource();
     node.buffer = buffer;
     node.connect(this.player.destination);
     const now = this.player.currentTime;
-    const at = Math.max(now + (this.next > now ? 0 : LEAD_S), this.next);
+    const anchored = this.anchoredStart(stamp, now);
+    const at = anchored !== null ? anchored : Math.max(now + (this.next > now ? 0 : LEAD_S), this.next);
     node.start(at);
     this.next = at + buffer.duration;
     this.sources.add(node);
     node.onended = () => this.sources.delete(node);
     this.spans.push({ start: at, end: this.next, level: meterLevel(rmsOf(samples)) });
     if (this.spans.length > 400) this.spans.splice(0, this.spans.length - 400);
-    if (!this.playing) {
-      this.playing = true;
-      this.onEvent({ kind: "playing", on: true });
+    if (stamp) {
+      // Keep recently played marks for max(1 s, outputLatency + 0.5 s) so outputLatency subtraction
+      // (which accepts values up to 2 s) still resolves the heard position during continuous speech.
+      const keepFrom = now - Math.max(1, this.outputLatency() + 0.5);
+      if (this.marks.length > 0 && this.marks[0]!.end < keepFrom) {
+        this.marks = this.marks.filter((m) => m.end >= keepFrom);
+      }
+      this.marks.push({ start: at, end: this.next, stamp });
+      if (this.marks.length > 400) this.marks.splice(0, this.marks.length - 400);
+      this.lastMark = {
+        gen: stamp.gen,
+        endPtsUs: stamp.ptsUs + Math.round(buffer.duration * 1_000_000),
+        endTime: this.next,
+      };
+    } else {
+      this.lastMark = null;
     }
   }
 
@@ -294,8 +379,8 @@ export class BrowserVoiceAudio implements VoiceAudio {
     const chunks = this.held;
     this.held = [];
     this.heldSeconds = 0;
-    for (const chunk of chunks) this.enqueue(chunk.samples, chunk.rate);
-    this.watchDrain();
+    for (const chunk of chunks) this.enqueue(chunk.samples, chunk.rate, chunk.stamp);
+    this.watchPlayback();
   }
 
   private dropHeld(): void {
@@ -306,17 +391,23 @@ export class BrowserVoiceAudio implements VoiceAudio {
     this.inReply = false;
   }
 
-  /** "playing" off once the queue has played out. */
-  private watchDrain(): void {
+  /** Announce playback after scheduling a batch and turn it off once the queue drains. */
+  private watchPlayback(): void {
     clearTimeout(this.drainTimer);
     const generation = this.generation;
     const left = Math.max(0, (this.next - this.player.currentTime) * 1000) + DRAIN_GRACE_MS;
     this.drainTimer = setTimeout(() => {
       if (generation !== this.generation || this.stopped) return;
-      if (this.player.currentTime < this.next) return this.watchDrain();
+      if (this.player.currentTime < this.next) return this.watchPlayback();
       this.playing = false;
       this.onEvent({ kind: "playing", on: false });
     }, left);
+    // A listener can synchronously interrupt on "playing". Finish scheduling the entire
+    // batch first so clear() can cancel every source and its timer in one go.
+    if (!this.playing) {
+      this.playing = true;
+      this.onEvent({ kind: "playing", on: true });
+    }
   }
 }
 

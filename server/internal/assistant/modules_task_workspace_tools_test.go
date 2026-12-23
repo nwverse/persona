@@ -19,7 +19,7 @@ var taskWorkspaceTools = []string{
 	"workspace_directions", "workspace_profiles", "workspace_attention_prefs",
 	"workspace_hierarchy_get", "workspace_hierarchy_set", "workspace_split", "workspace_merge",
 	"workspace_write_conflicts", "workspace_merge_train",
-	"workspace_decision_groups", "workspace_decisions_batch", "workspace_reorganize", "workspace_retitle", "workspace_task_trace",
+	"workspace_decision_groups", "workspace_decisions_batch", "workspace_reorganize", "workspace_retitle", "workspace_task_trace", "workspace_okr_get", "workspace_okr_cycle_save", "workspace_okr_observation_record", "workspace_okr_controls_set", "workspace_okr_guidance_propose", "workspace_okr_proposal_decide", "workspace_okr_cycle_rollover",
 }
 
 func TestTaskWorkspaceToolsStayDeferred(t *testing.T) {
@@ -36,10 +36,7 @@ func TestTaskWorkspaceToolsStayDeferred(t *testing.T) {
 		e.f.mu.Lock()
 		e.f.hello.Assistant.MachineID = "macbook"
 		e.f.mu.Unlock()
-		out, handled, err := e.s.NodeRequest(t.Context(), "macbook", "mcp.tools", json.RawMessage(`{"assistant":true,"session_id":"owner"}`))
-		if err != nil || !handled {
-			t.Fatalf("mcp.tools: handled %v, error %v", handled, err)
-		}
+		out := privacyRequest(t, e.s, "macbook", "mcp.tools", map[string]any{"assistant": true, "session_id": "owner"})
 		tools, ok := out.(map[string]any)["tools"].([]proto.Tool)
 		if !ok || len(tools) == 0 {
 			t.Fatal("assistant discovery list is empty")
@@ -144,7 +141,7 @@ func TestTaskWorkspaceOrchestrationToolsPostgres(t *testing.T) {
 
 func TestTaskWorkspaceGovernanceToolsPostgres(t *testing.T) {
 	e, st := workspaceOrchestrationPostgres(t)
-	setSettings(t, e.s, func(v *Settings) { v.Main = "c1" })
+	setSettings(t, e.s, func(v *Settings) { v.Main, v.Leaders = "c1", []string{"dir_release"} })
 	task := e.create("Publish the package")
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
@@ -214,11 +211,7 @@ func TestTaskWorkspaceConfigToolWritesAwaitTheOwnerPostgres(t *testing.T) {
 	}
 	st := repositorystore.New(todoTestDB(t))
 	enableTaskWorkspaceConfig(t, st)
-	if err := st.PutSetting(t.Context(), directionsKey, map[string]*direction{
-		"dir_release": {Name: "Release", At: time.Now()},
-	}); err != nil {
-		t.Fatal(err)
-	}
+	mustDo(t, st.PutSetting(t.Context(), directionsKey, map[string]*direction{"dir_release": {Name: "Release", At: time.Now()}}))
 	e := taskWorkspaceEnv(t, st)
 	setSettings(t, e.s, func(v *Settings) {
 		v.Main = "c1"

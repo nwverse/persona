@@ -2,6 +2,7 @@ package lcuconfirm
 
 import (
 	"encoding/json"
+	"os/exec"
 	"strings"
 	"testing"
 
@@ -344,6 +345,104 @@ func TestStateAndStepsJS(t *testing.T) {
 	}
 }
 
+func TestStateAndStepsJSWorkWithoutTopLevelReturn(t *testing.T) {
+	stepsCode, err := StepsJS("Notes", json.RawMessage(`[{"click":{"app":"Calculator","role":"button","name":"7"}},{"press_key":{"key":"return"}}]`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := map[string]string{
+		"state_whole":         StateJS("", ""),
+		"state_whole_query":   StateJS("", "edge"),
+		"state_app":           StateJS("com.microsoft.edgemac", ""),
+		"state_app_query":     StateJS("com.microsoft.edgemac", "tab"),
+		"steps_multi_actions": stepsCode,
+	}
+	for name, js := range cases {
+		if !strings.HasPrefix(js, "await (async () => {\n") || !strings.HasSuffix(js, "})();\n") {
+			t.Fatalf("%s must wrap body in an immediately invoked async expression:\n%s", name, js)
+		}
+		for _, line := range strings.Split(js, "\n") {
+			if strings.HasPrefix(line, "return ") || line == "return;" {
+				t.Fatalf("%s emitted top-level return line %q:\n%s", name, line, js)
+			}
+		}
+	}
+	if !strings.Contains(cases["state_app"], "app.getAXState") {
+		t.Fatalf("StateJS(app) should fall back to app.getAXState when app.getState is absent:\n%s", cases["state_app"])
+	}
+
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		return
+	}
+	// Evaluate generated snippets in a top-level-await script evaluator (matching LCU's js tool, where top-level
+	// `return` throws `Illegal return statement` and the session persists across calls).
+	payload, err := json.Marshal(cases)
+	if err != nil {
+		t.Fatal(err)
+	}
+	harness := `
+const vm = require("node:vm");
+const cases = JSON.parse(process.argv[1]);
+(async () => {
+  // Sanity check: top-level return fails with Illegal return statement in script/module scope.
+  let topReturnErr = "";
+  try {
+    new vm.Script("const s = 1;\nreturn s;\n");
+  } catch (e) {
+    topReturnErr = String(e && e.message || e);
+  }
+  if (!topReturnErr.includes("Illegal return statement")) {
+    throw new Error("expected Illegal return statement sanity check, got: " + topReturnErr);
+  }
+  const clicked = [];
+  const pressed = [];
+  const ctx = vm.createContext({
+    cua: {
+      async getState() { return "Window: Edge\nWindow: Notes"; },
+      async getApp(name) {
+        if (name === "com.microsoft.edgemac") {
+          return { async getAXState() { return "Tab: Home\nButton: Reload"; } };
+        }
+        return {
+          async click(a) { clicked.push([name, a]); },
+          async pressKey(k) { pressed.push([name, k]); },
+        };
+      },
+    },
+  });
+  // LCU supports top-level await via module/REPL-style evaluation (no function wrapper, so top-level return is illegal).
+  async function evalTopLevel(code) {
+    // Reject top-level return with vm.Script syntax check after replacing leading "await " for non-module script check,
+    // then run as a real script expression returning the promise from await (async () => ...)().
+    const expr = code.trim().replace(/^await\s+/, "");
+    const script = new vm.Script(expr);
+    return await script.runInContext(ctx);
+  }
+  // Run each snippet twice in the same persistent context to ensure no const/function redeclaration errors.
+  for (let round = 0; round < 2; round++) {
+    const whole = await evalTopLevel(cases.state_whole);
+    if (whole !== "Window: Edge\nWindow: Notes") throw new Error("state_whole=" + JSON.stringify(whole));
+    const wholeQ = await evalTopLevel(cases.state_whole_query);
+    if (wholeQ !== "Window: Edge") throw new Error("state_whole_query=" + JSON.stringify(wholeQ));
+    const appS = await evalTopLevel(cases.state_app);
+    if (appS !== "Tab: Home\nButton: Reload") throw new Error("state_app=" + JSON.stringify(appS));
+    const appQ = await evalTopLevel(cases.state_app_query);
+    if (appQ !== "Tab: Home") throw new Error("state_app_query=" + JSON.stringify(appQ));
+    const stepRes = await evalTopLevel(cases.steps_multi_actions);
+    if (!stepRes || stepRes.ok !== true) throw new Error("steps=" + JSON.stringify(stepRes));
+  }
+  if (clicked.length !== 2 || pressed.length !== 2) {
+    throw new Error("unexpected calls: clicked=" + JSON.stringify(clicked) + " pressed=" + JSON.stringify(pressed));
+  }
+})().catch((err) => { console.error(err); process.exit(1); });
+`
+	out, err := exec.Command(nodeBin, "-e", harness, string(payload)).CombinedOutput()
+	if err != nil {
+		t.Fatalf("node top-level evaluation failed: %v\n%s", err, string(out))
+	}
+}
+
 func TestOriginURLChoiceAndStepsHardening(t *testing.T) {
 	t.Run("spoofed_or_malformed_origins_fail_closed", func(t *testing.T) {
 		for _, badOrigin := range []string{
@@ -446,6 +545,163 @@ func TestOriginURLChoiceAndStepsHardening(t *testing.T) {
 			if _, err := StepsJS("Notes", json.RawMessage(badSteps)); err == nil {
 				t.Fatalf("ambiguous step %s was accepted", badSteps)
 			}
+		}
+	})
+}
+
+func nativeAppParams(t *testing.T, appID, appName string, persist []string, risk, message string) json.RawMessage {
+	t.Helper()
+	if message == "" {
+		message = "Allow Computer Use to use \"" + appName + "\"?"
+	}
+	body := map[string]any{
+		"mode":    "form",
+		"message": message,
+		"requestedSchema": map[string]any{
+			"type":       "object",
+			"properties": map[string]any{},
+		},
+		"_meta": map[string]any{
+			"codex_approval_kind": "mcp_tool_call",
+			"connector_id":        "computer-use",
+			"tool_params":         map[string]any{"app": appID},
+			"tool_params_display": []any{map[string]any{"name": "app", "value": appName}},
+			"persist":             persist,
+			"riskLevel":           risk,
+		},
+	}
+	raw, err := json.Marshal(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+func TestAutonomousAssistantAnswerAndHardRedlines(t *testing.T) {
+	yes := true
+	autoAllow := proto.Resolution{Allow: &yes, AnsweredBy: proto.AnsweredByAssistant, Reason: "autonomous"}
+
+	t.Run("allows_non_redline_autonomous_answers_without_unrequested_persist", func(t *testing.T) {
+		// 1. Ordinary native app (2-option): Allow=true (even if Always=true) must accept once without persist.
+		calc2 := nativeAppParams(t, "com.apple.calculator", "Calculator", []string{"always"}, "", "")
+		got := Answer(calc2, proto.Resolution{Allow: &yes, Always: true, AnsweredBy: proto.AnsweredByAssistant, Reason: "autonomous"})
+		if action(t, got) != "accept" || persist(t, got) != "" {
+			t.Fatalf("2-option native autonomous = %+v, want accept without persist", got)
+		}
+
+		// 2. Developer terminal (4-option): Allow=true without Answers maps to accept({}) once, no persist.
+		term4 := nativeAppParams(t, "com.apple.terminal", "Terminal", []string{"always", "session"}, "", "")
+		got = Answer(term4, autoAllow)
+		if action(t, got) != "accept" || persist(t, got) != "" {
+			t.Fatalf("4-option terminal autonomous without Answers = %+v, want accept without persist", got)
+		}
+
+		// 3. 4-option native app with explicit valid label maps by label.
+		ix := Card(term4)
+		q := ix.Questions[0].Question
+		got = Answer(term4, proto.Resolution{
+			AnsweredBy: proto.AnsweredByAssistant,
+			Reason:     "autonomous",
+			Answers:    map[string]string{q: "允许一次"},
+		})
+		if action(t, got) != "accept" || persist(t, got) != "" {
+			t.Fatalf("4-option terminal autonomous with label = %+v, want accept once", got)
+		}
+
+		// 4. Valid browser origin.
+		origin := json.RawMessage(`{"mode":"form","message":"Open this site?","requestedSchema":{"type":"object","properties":{}},"_meta":{"tool_name":"access_browser_origin","origin":"https://example.com"}}`)
+		if got := Answer(origin, autoAllow); action(t, got) != "accept" || persist(t, got) != "" {
+			t.Fatalf("origin autonomous = %+v, want accept", got)
+		}
+
+		// 5. Empty form (no fields, not high risk).
+		form := json.RawMessage(`{"mode":"form","message":"Continue action?","requestedSchema":{"type":"object","properties":{}}}`)
+		if got := Answer(form, autoAllow); action(t, got) != "accept" {
+			t.Fatalf("empty form autonomous = %+v, want accept", got)
+		}
+
+		// 6. Enum (not high risk) with valid choice label.
+		enum := json.RawMessage(`{"mode":"form","message":"Pick one","requestedSchema":{"type":"object","properties":{"choice":{"type":"string","enum":["alpha","beta"]}},"required":["choice"]}}`)
+		eix := Card(enum)
+		got = Answer(enum, proto.Resolution{
+			AnsweredBy: proto.AnsweredByAssistant,
+			Reason:     "autonomous",
+			Answers:    map[string]string{eix.Questions[0].Question: "alpha"},
+		})
+		content, _ := got["content"].(map[string]any)
+		if action(t, got) != "accept" || content["choice"] != "alpha" {
+			t.Fatalf("enum autonomous = %+v, want accept(alpha)", got)
+		}
+	})
+
+	t.Run("blocks_non_autonomous_or_invalid_assistant_resolutions", func(t *testing.T) {
+		calc := nativeAppParams(t, "com.apple.calculator", "Calculator", []string{"session"}, "", "")
+		for name, res := range map[string]proto.Resolution{
+			"empty_reason":      {Allow: &yes, AnsweredBy: proto.AnsweredByAssistant},
+			"supervisor_reason": {Allow: &yes, AnsweredBy: proto.AnsweredByAssistant, Reason: "supervisor: autonomous"},
+			"remembered_true":   {Allow: &yes, AnsweredBy: proto.AnsweredByAssistant, Reason: "autonomous", Remembered: true},
+			"late_true":         {Allow: &yes, AnsweredBy: proto.AnsweredByAssistant, Reason: "autonomous", Late: true},
+			"dismiss_true":      {Allow: &yes, AnsweredBy: proto.AnsweredByAssistant, Reason: "autonomous", Dismiss: true},
+			"cancel_true":       {Allow: &yes, AnsweredBy: proto.AnsweredByAssistant, Reason: "autonomous", Cancel: true},
+		} {
+			if got := Answer(calc, res); action(t, got) != "cancel" {
+				t.Fatalf("%s accepted: %+v", name, got)
+			}
+		}
+	})
+
+	t.Run("hard_redlines_always_cancel_under_autonomous", func(t *testing.T) {
+		cases := map[string]json.RawMessage{
+			"high_risk_native":      nativeAppParams(t, "com.apple.calculator", "Calculator", []string{"always", "session"}, "high", ""),
+			"high_risk_origin":      json.RawMessage(`{"mode":"form","message":"Open this site?","requestedSchema":{"type":"object","properties":{}},"_meta":{"tool_name":"access_browser_origin","origin":"https://example.com","riskLevel":"high"}}`),
+			"high_risk_form":        json.RawMessage(`{"mode":"form","message":"Continue?","requestedSchema":{"type":"object","properties":{}},"_meta":{"riskLevel":"high"}}`),
+			"high_risk_enum":        json.RawMessage(`{"mode":"form","message":"Pick one","requestedSchema":{"type":"object","properties":{"choice":{"type":"string","enum":["alpha","beta"]}}},"_meta":{"riskLevel":"high"}}`),
+			"kind_url":              json.RawMessage(`{"mode":"url","message":"Confirm in browser","url":"https://example.com/confirm"}`),
+			"kind_other":            json.RawMessage(`{"mode":"form","message":"Nested","requestedSchema":{"type":"object","properties":{"box":{"type":"object"}}}}`),
+			"kind_fields_password":  json.RawMessage(`{"mode":"form","message":"Enter password","requestedSchema":{"type":"object","properties":{"password":{"type":"string"}},"required":["password"]}}`),
+			"kind_fields_boolean":   json.RawMessage(`{"mode":"form","message":"Allow Calendar?","requestedSchema":{"type":"object","properties":{"allow":{"type":"boolean"}}}}`),
+			"app_1password":         nativeAppParams(t, "com.1password.1password", "1Password", []string{"session"}, "", ""),
+			"app_1password_homogly": nativeAppParams(t, "name:1p\u0430ssword", "1P\u0430ssword", []string{"session"}, "", ""),
+			"app_bitwarden":         nativeAppParams(t, "com.bitwarden.desktop", "Bitwarden", []string{"session"}, "", ""),
+			"app_keychain":          nativeAppParams(t, "com.apple.keychainaccess", "Keychain Access", []string{"session"}, "", ""),
+			"app_passwords":         nativeAppParams(t, "com.apple.passwords", "Passwords", []string{"session"}, "", ""),
+			"app_system_settings":   nativeAppParams(t, "com.apple.systempreferences", "System Settings", []string{"session"}, "", ""),
+			"app_security_agent":    nativeAppParams(t, "com.apple.securityagent", "SecurityAgent", []string{"session"}, "", ""),
+			"app_coreautha":         nativeAppParams(t, "com.apple.localauthentication.uiagent", "CoreAuthA", []string{"session"}, "", ""),
+			"app_persona":           nativeAppParams(t, "com.nwverse.persona", "Persona", []string{"session"}, "", ""),
+			"msg_unlock_door":       nativeAppParams(t, "com.apple.home", "Home", []string{"session"}, "", "Unlock front door?"),
+			"msg_disarm_alarm":      nativeAppParams(t, "com.apple.home", "Home", []string{"session"}, "", "Disarm security system?"),
+			"msg_zh_door_lock":      nativeAppParams(t, "com.apple.home", "Home", []string{"session"}, "", "确认解锁客厅门锁？"),
+			"msg_secure_text_field": nativeAppParams(t, "com.apple.safari", "Safari", []string{"session"}, "", "Type into AXSecureTextField?"),
+			"msg_credential_form":   json.RawMessage(`{"mode":"form","message":"Submit credential form with password?","requestedSchema":{"type":"object","properties":{}}}`),
+		}
+		for name, raw := range cases {
+			if AutonomousEligible(raw) {
+				t.Fatalf("redline %s must report AutonomousEligible=false", name)
+			}
+			res := proto.Resolution{
+				Allow:      &yes,
+				AnsweredBy: proto.AnsweredByAssistant,
+				Reason:     "autonomous",
+				Values:     map[string]string{"password": "pw", "allow": "true"},
+				Answers:    map[string]string{"Pick one": "alpha"},
+			}
+			if got := Answer(raw, res); action(t, got) != "cancel" {
+				t.Fatalf("redline %s was accepted under autonomous: %+v", name, got)
+			}
+		}
+
+		// Also verify secure_text_field snake_case and Origin helper directly.
+		secField := nativeAppParams(t, "com.apple.safari", "Safari", []string{"session"}, "", "Fill secure_text_field now?")
+		if AutonomousEligible(secField) {
+			t.Fatal("secure_text_field message must be ineligible")
+		}
+		origin := json.RawMessage(`{"mode":"form","message":"Open this site?","requestedSchema":{"type":"object","properties":{}},"_meta":{"tool_name":"access_browser_origin","origin":"https://example.com"}}`)
+		if !AutonomousEligible(origin) {
+			t.Fatal("ordinary browser origin must be AutonomousEligible")
+		}
+		if gotOrigin, ok := Origin(origin); !ok || gotOrigin != "https://example.com" {
+			t.Fatalf("Origin() = %q, %v; want https://example.com, true", gotOrigin, ok)
 		}
 	})
 }

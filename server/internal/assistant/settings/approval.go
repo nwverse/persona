@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -19,11 +20,19 @@ import (
 // Preview is the complete non-sensitive before and after text for the approval card.
 type Preview struct {
 	before, after, note string
+	hasText             bool
+	diff                *CardDiff
+	details             json.RawMessage
 }
 
 // NewPreview creates the before and after content shown for a setting change.
 func NewPreview(before, after, note string) *Preview {
-	return &Preview{before: before, after: after, note: note}
+	return &Preview{before: before, after: after, note: note, hasText: true}
+}
+
+// NewDetailsPreview keeps exact values in Original without offering a line diff.
+func NewDetailsPreview(details json.RawMessage) *Preview {
+	return &Preview{details: details}
 }
 
 const maxSettingPreviewBytes = 64 * 1024
@@ -39,37 +48,6 @@ func ProposalDigest(key, action, before, after string) string {
 	write(before)
 	write(after)
 	return hex.EncodeToString(h.Sum(nil))
-}
-
-// SensitiveKey reports whether key names a password, key, token, secret or credential setting whose
-// plaintext must never appear in approval card summaries, diffs or ToolInput.
-func SensitiveKey(key string) bool {
-	key = strings.TrimSpace(key)
-	if key == "" {
-		return false
-	}
-	// Numeric context-window token thresholds and direction prompts are non-sensitive.
-	switch key {
-	case "assistant.idle_auto_compact_tokens", "assistant.agy_idle_auto_compact_tokens", "assistant.main_auto_compact_tokens":
-		return false
-	case "mail.accounts":
-		return true
-	}
-	if _, ok := DirectionPromptID(key); ok {
-		return false
-	}
-	if _, ok := DirectionAutoReviewPolicyID(key); ok {
-		return false
-	}
-	if proto.SecretKey(key) {
-		return true
-	}
-	for _, seg := range strings.FieldsFunc(key, func(r rune) bool { return r == '.' || r == '/' || r == ':' }) {
-		if proto.SecretKey(seg) {
-			return true
-		}
-	}
-	return false
 }
 
 // ChangedExcerpt returns the changed span with surrounding context when either side exceeds the 120-rune
@@ -151,7 +129,7 @@ func cardToolInputPayload(key, title, action string, value json.RawMessage, prev
 		return map[string]any{"setting": title, "key": key, "action": action, "redacted": true}
 	}
 	payload := map[string]any{"setting": title, "key": key, "action": action}
-	if preview != nil {
+	if preview != nil && preview.hasText {
 		before, cutBefore := clipPreviewBytes(preview.before, maxSettingPreviewBytes)
 		after, cutAfter := clipPreviewBytes(preview.after, maxSettingPreviewBytes)
 		payload["before"] = before
@@ -162,9 +140,20 @@ func cardToolInputPayload(key, title, action string, value json.RawMessage, prev
 		if cutBefore || cutAfter {
 			payload["truncated"] = true
 		}
+	} else if preview != nil && preview.details != nil {
+		if len(preview.details) <= maxSettingPreviewBytes {
+			if redacted := proto.RedactArgs(preview.details); redacted != "" {
+				payload["details"] = json.RawMessage(redacted)
+			}
+		}
 	} else if len(bytes.TrimSpace(value)) > 0 {
 		if redacted := proto.RedactArgs(value); redacted != "" {
 			payload["value"] = json.RawMessage(redacted)
+		}
+	}
+	if preview != nil {
+		if diff := cardDiffJSON(preview.diff); diff != nil {
+			payload["settings_diff"] = diff
 		}
 	}
 	return payload
@@ -180,18 +169,8 @@ func CardToolInput(toolName, key, title, action string, value json.RawMessage, p
 	return shown
 }
 
-// AutoApproveReversibleSettingsKey is the administrator switch recorded in the decision history.
+// AutoApproveReversibleSettingsKey is the owner switch recorded in the decision history.
 const AutoApproveReversibleSettingsKey = "assistant.auto_approve_reversible_settings"
-
-// ReversibleSettingAutoApproved is the complete allowlist. Adding a setter descriptor alone cannot bypass a card.
-func ReversibleSettingAutoApproved(key string) bool {
-	switch key {
-	case "assistant.main_background_folded", "assistant.recent_task_chats", "assistant.briefing_waits":
-		return true
-	default:
-		return false
-	}
-}
 
 type approvalHost interface {
 	AskSetting(context.Context, proto.Interaction) (proto.Resolution, error)
@@ -224,6 +203,27 @@ type decisionHistory interface {
 	MarkResolvedInteractionOutcome(context.Context, string, time.Time, string, time.Time) error
 }
 
+// ReversibleAudit describes one audited, cardless reversible operation written to interactions/history before mutation.
+type ReversibleAudit struct {
+	switchKey     string
+	toolName      string
+	operation     string
+	setting       string
+	before        json.RawMessage
+	after         json.RawMessage
+	restoreTool   string
+	restoreArgs   json.RawMessage
+	decisionClass proto.DecisionClass
+}
+
+// NewReversibleAudit constructs a ReversibleAudit descriptor for ApplyReversibleWith.
+func NewReversibleAudit(switchKey, toolName, operation, setting string, before, after json.RawMessage, restoreTool string, restoreArgs json.RawMessage, class proto.DecisionClass) ReversibleAudit {
+	return ReversibleAudit{
+		switchKey: switchKey, toolName: toolName, operation: operation, setting: setting,
+		before: before, after: after, restoreTool: restoreTool, restoreArgs: restoreArgs, decisionClass: class,
+	}
+}
+
 // ApplyReversible records the decision before saving, then updates the same record with its outcome. If recording
 // the decision fails the setting is left alone. A failed outcome update leaves "attempted" in history.
 func ApplyReversible(ctx context.Context, writer decisionHistory, ix proto.Interaction, key string, before, after json.RawMessage,
@@ -233,11 +233,42 @@ func ApplyReversible(ctx context.Context, writer decisionHistory, ix proto.Inter
 		Key    string          `json:"key"`
 		Value  json.RawMessage `json:"value"`
 	}{Action: "set", Key: key, Value: before})
+	return ApplyReversibleWith(ctx, writer, ix, NewReversibleAudit(
+		AutoApproveReversibleSettingsKey, ToolName, "persona_settings.set", key, before, after, ToolName, restoreArguments, "",
+	), logf, save)
+}
+
+// ApplyReversibleWith records an audited cardless reversible operation before executing save, then marks the record
+// "saved" or "not_saved" only for a known outcome. A lost commit reply leaves
+// the original "attempted" record for reconciliation without replaying the edit.
+func ApplyReversibleWith(ctx context.Context, writer decisionHistory, ix proto.Interaction, a ReversibleAudit,
+	logf func(string, ...any), save func(context.Context) error) error {
+	if a.switchKey == "" {
+		a.switchKey = AutoApproveReversibleSettingsKey
+	}
+	if a.toolName == "" {
+		a.toolName = ToolName
+	}
+	if a.operation == "" {
+		a.operation = a.toolName + ".set"
+	}
+	if a.restoreTool == "" {
+		a.restoreTool = a.toolName
+	}
+	if len(bytes.TrimSpace(a.before)) == 0 {
+		a.before = json.RawMessage("null")
+	}
+	if len(bytes.TrimSpace(a.after)) == 0 {
+		a.after = json.RawMessage("null")
+	}
+	if len(bytes.TrimSpace(a.restoreArgs)) == 0 {
+		a.restoreArgs = json.RawMessage("{}")
+	}
 	restore, _ := json.Marshal(struct {
 		Arguments json.RawMessage `json:"arguments"`
 		Tool      string          `json:"tool"`
 		Switch    string          `json:"while_switch_enabled"`
-	}{Arguments: restoreArguments, Tool: ToolName, Switch: AutoApproveReversibleSettingsKey})
+	}{Arguments: a.restoreArgs, Tool: a.restoreTool, Switch: a.switchKey})
 	audit, _ := json.Marshal(struct {
 		Actor       string          `json:"actor"`
 		Operation   string          `json:"operation"`
@@ -249,24 +280,30 @@ func ApplyReversible(ctx context.Context, writer decisionHistory, ix proto.Inter
 		CardSkipped bool            `json:"card_skipped"`
 		Switch      string          `json:"switch"`
 		Restore     json.RawMessage `json:"restore"`
-	}{Actor: proto.AnsweredByAssistant, Operation: "persona_settings.set", Setting: key, Before: before, After: after,
-		Proposal: ix.Summary, Outcome: "attempted", CardSkipped: true, Switch: AutoApproveReversibleSettingsKey, Restore: restore})
+	}{Actor: proto.AnsweredByAssistant, Operation: a.operation, Setting: a.setting, Before: a.before, After: a.after,
+		Proposal: ix.Summary, Outcome: "attempted", CardSkipped: true, Switch: a.switchKey, Restore: restore})
 	allow := true
 	now := time.Now().UTC()
 	resolution := &proto.Resolution{Allow: &allow, AnsweredBy: proto.AnsweredByAssistant,
-		Reason: AutoApproveReversibleSettingsKey + "; exactly reversible; restore with persona_settings " + string(restoreArguments)}
-	ix.Kind, ix.ToolName, ix.SessionTitle = proto.IxPermission, ToolName, "Persona"
+		Reason: a.switchKey + "; exactly reversible; restore with " + a.restoreTool + " " + string(a.restoreArgs)}
+	ix.Kind, ix.ToolName, ix.SessionTitle = proto.IxPermission, a.toolName, "Persona"
+	if a.decisionClass.Valid() {
+		ix.DecisionClass = a.decisionClass
+	}
 	ix.CreatedAt, ix.ToolInput = now, audit
 	if err := writer.InsertResolvedInteraction(db.WithEndedBy(ctx, db.EndedByAssistant), ix, resolution); err != nil {
 		return fmt.Errorf("%w: write the reversible-setting history record: %v", approval.ErrNotApplied, err)
 	}
 	err := save(ctx)
+	if errors.Is(err, ErrCommitUnknown) {
+		return err
+	}
 	outcome := "not_saved"
 	if err == nil {
 		outcome = "saved"
 	}
 	if writeErr := writer.MarkResolvedInteractionOutcome(ctx, ix.ID, ix.CreatedAt, outcome, time.Now().UTC()); writeErr != nil {
-		logf("reversible setting %s: record %s outcome for %s: %v", key, outcome, ix.ID, writeErr)
+		logf("reversible setting %s: record %s outcome for %s: %v", a.setting, outcome, ix.ID, writeErr)
 	}
 	return err
 }

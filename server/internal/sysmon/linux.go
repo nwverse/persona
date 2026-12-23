@@ -25,6 +25,7 @@ func ReadSystem(ctx context.Context) proto.System {
 	}
 	s := linuxSystem(parseOSRelease(osr))
 	s.Arch, s.Cores = runtime.GOARCH, runtime.NumCPU()
+	s.Timezone = LocalTimezone()
 	if b, err := os.ReadFile("/proc/sys/kernel/osrelease"); err == nil {
 		s.Kernel = strings.TrimSpace(string(b))
 	}
@@ -45,9 +46,6 @@ func ReadSystem(ctx context.Context) proto.System {
 	}
 	return s
 }
-
-// cgroupRoot is where the cgroup hierarchy is mounted (cgroupMemory).
-const cgroupRoot = "/sys/fs/cgroup"
 
 type linuxCollector struct {
 	cpu   cpuTimes
@@ -124,6 +122,7 @@ func (c *linuxCollector) Sample(now time.Time) proto.MetricSample {
 	if c.gpus != nil {
 		s.GPUs = c.gpus.latest(now)
 	}
+	attachExternal(&s, now)
 	return s
 }
 

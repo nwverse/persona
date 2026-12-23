@@ -17,9 +17,26 @@ beforeEach(() => {
 });
 afterEach(() => { act(() => root.unmount()); host.remove(); });
 const original: HiddenAgentDirsState = { rules: [{ pattern: "~/work/*", enabled: true }, { pattern: "*scratch*", enabled: false }], home: "/home/me" };
+async function expand() {
+ const group = host.querySelector<HTMLElement>('[data-settings-group="agent-folders"]')!;
+ const toggle = group.querySelector<HTMLButtonElement>('[data-group-title] button[aria-expanded]')!;
+ expect(toggle.getAttribute("aria-expanded")).toBe("false");
+ expect(group.querySelector("[data-row]")!.closest("[inert]")).not.toBeNull();
+ await act(async () => toggle.click());
+ expect(toggle.getAttribute("aria-expanded")).toBe("true");
+ expect(group.querySelector("[data-row]")!.closest("[inert]")).toBeNull();
+ await act(async () => toggle.click());
+ await act(async () => { await new Promise((resolve) => setTimeout(resolve, 500)); });
+ expect(toggle.getAttribute("aria-expanded")).toBe("false");
+ expect(group.querySelector("[data-row]")!.closest("[inert]")).not.toBeNull();
+ await act(async () => toggle.click());
+ expect(toggle.getAttribute("aria-expanded")).toBe("true");
+ expect(group.querySelector("[data-row]")!.closest("[inert]")).toBeNull();
+}
 async function show() {
  await act(async () => root.render(<HiddenAgentDirs />));
  await act(async () => calls[0].resolve(original));
+ await expand();
 }
 it("loads an offline computer's own list and toggles one rule by saving that computer's whole list", async () => {
  await show();
@@ -139,5 +156,50 @@ describe("a save still out when the view changes", () => {
   await act(async () => calls[3].resolve(otherRules));
   await act(async () => calls[1].resolve(calls[1].json));
   await expectOtherView();
+ });
+
+ it("clears draft input on computer switch, preserves concurrent edits during add, fences empty-machines/unmount, and rejects malformed replies", async () => {
+  await show();
+  const getInput = () => host.querySelector<HTMLInputElement>(`input[aria-label="${t("hidden-agent-dirs.pattern")}"]`)!;
+  const setVal = (value: string) => act(async () => {
+   const el = getInput();
+   Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(el, value);
+   el.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  const addBtn = () => [...host.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent === t("hidden-agent-dirs.add"))!;
+
+  // Draft input typed for one computer is cleared when switching to another.
+  await setVal("/opt/for-computer");
+  const select = host.querySelector<HTMLSelectElement>("select")!;
+  await act(async () => { select.value = "other"; select.dispatchEvent(new Event("change", { bubbles: true })); });
+  await act(async () => calls.at(-1)!.resolve({ rules: [] }));
+  expect(getInput().value).toBe("");
+
+  // Typing a new pattern while add() PUT is in flight is not clobbered when PUT resolves.
+  await setVal("/opt/first");
+  await act(async () => addBtn().click());
+  const addCall = calls.at(-1)!;
+  await setVal("/opt/second");
+  await act(async () => addCall.resolve({ rules: [{ pattern: "/opt/first", enabled: true, action: "block" }] }));
+  expect(getInput().value).toBe("/opt/second");
+
+  // Malformed PUT reply (non-array rules) rolls back cleanly instead of crashing render.
+  await act(async () => sw().click());
+  await act(async () => calls.at(-1)!.resolve({ rules: "bad" }));
+  expect(sw().getAttribute("aria-checked")).toBe("true");
+  expect(host.textContent).toContain(t("hidden-agent-dirs.retry"));
+
+  // Leaving all machines while a PUT is in flight invalidates that PUT so it cannot leak back.
+  await act(async () => sw().click());
+  const stalePut = calls.at(-1)!;
+  scope.machines = [];
+  await act(async () => root.render(<HiddenAgentDirs />));
+  await act(async () => stalePut.reject(new Error("stale-empty-err")));
+  scope.machines = [bothMachines[1]];
+  await act(async () => root.render(<HiddenAgentDirs />));
+  expect(host.textContent).not.toContain("stale-empty-err");
+  await act(async () => calls.at(-1)!.resolve({ rules: [{ pattern: "/opt/first", enabled: true, action: "block" }] }));
+  await expand();
+  expect(sw().disabled).toBe(false);
  });
 });

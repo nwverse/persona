@@ -69,6 +69,7 @@ func TestGenerate(t *testing.T) {
 		"pi/package.json": "{}", "pi/index.js": "x", "pi/companion.mjs": "c", "pi/lib/pi.js": "p", "pi/e2e/run.mjs": "no",
 		"antigravity/package.json": "{}", "antigravity/companion.mjs": "c", "antigravity/desktop.mjs": "d", "antigravity/mcp-proxy.mjs": "m", "antigravity/media-guard.mjs": "g", "antigravity/lib/runtime.js": "a", "antigravity/install.mjs": "no", "antigravity/test/map.test.js": "no",
 		"opencode/package.json": "{}", "opencode/index.js": "x", "opencode/companion.mjs": "c", "opencode/lib/companion.js": "o", "opencode/install.mjs": "no", "opencode/test/companion.test.js": "no",
+		"kiro/package.json": "{}", "kiro/companion.mjs": "c", "kiro/lib/runtime.js": "k", "kiro/README.md": "no", "kiro/test/runtime.test.js": "no",
 		"paseo/package.json": "{}", "paseo/bridge.mjs": "b", "paseo/lib/bridge.js": "l", "paseo/test/bridge.test.js": "no",
 		"claude-code-plugin/.claude-plugin/plugin.json": "{}", "claude-code-plugin/hooks/hooks.json": "{}",
 		"claude-code-plugin/hooks/register.ts": "r", "claude-code-plugin/hooks/register.test.ts": "no",
@@ -99,9 +100,9 @@ func TestGenerate(t *testing.T) {
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("copied %v, want %v", got, want)
 	}
-	// One part per directory: the five packages that take runtime-sdk share one blob. The stale files are gone.
+	// One part per directory: the six packages that take runtime-sdk share one blob. The stale files are gone.
 	parts, _ := filepath.Glob(filepath.Join(out, "*"+partSuffix))
-	if entries, _ := os.ReadDir(out); len(parts) != 7 || len(entries) != 9 || string(mustRead(t, filepath.Join(out, "README.md"))) != "old" {
+	if entries, _ := os.ReadDir(out); len(parts) != 8 || len(entries) != 10 || string(mustRead(t, filepath.Join(out, "README.md"))) != "old" {
 		t.Fatalf("wrote %d parts, %d entries", len(parts), len(entries))
 	}
 	for _, part := range parts {
@@ -154,6 +155,14 @@ func TestGenerate(t *testing.T) {
 	want = []string{"opencode/package.json", "opencode/index.js", "opencode/companion.mjs", "opencode/lib/companion.js", "runtime-sdk/package.json", "runtime-sdk/index.js", "runtime-sdk/lib/r.js"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("opencode copied %v, want %v", got, want)
+	}
+	got = got[:0]
+	for _, f := range files["persona-kiro-runtime"] {
+		got = append(got, f.Path)
+	}
+	want = []string{"kiro/package.json", "kiro/companion.mjs", "kiro/lib/runtime.js", "runtime-sdk/package.json", "runtime-sdk/index.js", "runtime-sdk/lib/r.js"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("kiro copied %v, want %v", got, want)
 	}
 	got = got[:0]
 	for _, f := range files["persona-paseo-runtime"] {
@@ -260,7 +269,7 @@ func sha256FileHex(t *testing.T, path string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// TestAntigravityBuildManifestSync verifies that integrations/antigravity TypeScript sources and their compiled
+// TestAntigravityBuildManifestSync verifies that integrations/antigravity sources and their compiled
 // lib/*.js outputs match .build-manifest.json without requiring Node or npm in pure-Go test runs.
 func TestAntigravityBuildManifestSync(t *testing.T) {
 	integrationsDir := filepath.Join("..", "..", "..", "integrations")
@@ -318,11 +327,11 @@ func TestAntigravityBuildManifestSync(t *testing.T) {
 			typeDecls = append(typeDecls, rel)
 			return nil
 		}
-		if !strings.HasSuffix(d.Name(), ".ts") {
+		if ext := filepath.Ext(d.Name()); ext != ".ts" && ext != ".js" {
 			return nil
 		}
 		if strings.Contains(rel, "/") {
-			t.Errorf("unsupported nested TypeScript file src/%s (expected src/<name>.ts)", rel)
+			t.Errorf("unsupported nested source src/%s (expected a file directly under src/)", rel)
 			return nil
 		}
 		sources = append(sources, d.Name())
@@ -354,6 +363,7 @@ func TestAntigravityBuildManifestSync(t *testing.T) {
 	}
 
 	seenKeys := make(map[string]bool, len(sources))
+	seenOutputs := make(map[string]bool, len(sources))
 	for _, name := range sources {
 		srcKey := "src/" + name
 		seenKeys[srcKey] = true
@@ -362,7 +372,11 @@ func TestAntigravityBuildManifestSync(t *testing.T) {
 			t.Errorf("%s is missing from .build-manifest.json (run cd integrations/antigravity && npm run build)", srcKey)
 			continue
 		}
-		wantOut := "lib/" + strings.TrimSuffix(name, ".ts") + ".js"
+		wantOut := "lib/" + strings.TrimSuffix(name, filepath.Ext(name)) + ".js"
+		if seenOutputs[wantOut] {
+			t.Errorf("multiple sources build to %s", wantOut)
+		}
+		seenOutputs[wantOut] = true
 		if entry.Out != wantOut {
 			t.Errorf("%s maps to %q, want %q", srcKey, entry.Out, wantOut)
 			continue
@@ -388,4 +402,42 @@ func mustRead(t *testing.T, path string) []byte {
 		t.Fatal(err)
 	}
 	return data
+}
+
+func TestDistEmbeddedNames(t *testing.T) {
+	t.Run("empty dist returns nil", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("Generated\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		d := &dist{fsys: os.DirFS(dir), root: "."}
+		if got := d.embeddedNames(); got != nil {
+			t.Fatalf("empty dist embeddedNames() = %v, want nil", got)
+		}
+	})
+
+	t.Run("index with empty parts returns nil", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, indexFile), []byte(`{"persona-antigravity-runtime":[]}`+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		d := &dist{fsys: os.DirFS(dir), root: "."}
+		if got := d.embeddedNames(); got != nil {
+			t.Fatalf("empty-part index embeddedNames() = %v, want nil", got)
+		}
+	})
+
+	t.Run("populated dist returns sorted package names without unpacking", func(t *testing.T) {
+		dir := t.TempDir()
+		index := `{"persona-pi-runtime":["pi-0123456789abcdef.tar.gz"],"persona-antigravity-runtime":["antigravity-0123456789abcdef.tar.gz"]}` + "\n"
+		if err := os.WriteFile(filepath.Join(dir, indexFile), []byte(index), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		d := &dist{fsys: os.DirFS(dir), root: "."}
+		got := d.embeddedNames()
+		want := []string{"persona-antigravity-runtime", "persona-pi-runtime"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("embeddedNames() = %v, want %v", got, want)
+		}
+	})
 }

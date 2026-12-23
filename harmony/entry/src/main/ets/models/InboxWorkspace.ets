@@ -5,6 +5,21 @@ import { MutationRecord } from './MutationStore';
 import { ResourceRow, Wire } from './Wire';
 import { HttpFailure } from '../platform/HubTransport';
 import type { ThreadChat, ThreadMessage } from '../core/ConnectorThread';
+import type {
+  ExternalEntityDisplayInfo,
+  ExternalEntityLike,
+  InboxFallbackBanner,
+  InboxSuggestionOutcome
+} from '../core/TasksKernel';
+import {
+  formatExternalEntityDisplay,
+  hasInboxCurrentSuggestion,
+  isInboxRecordDone,
+  parseExternalEntities,
+  parseInboxSuggestionFailure,
+  resolveInboxFallbackBanner,
+  shouldCloseSuggestionSheet
+} from '../core/TasksKernel';
 import {
   buildConnectorThreadPath,
   buildConnectorThreadReplyBody,
@@ -23,6 +38,13 @@ import type {
   InboxDocChange,
   InboxDraftResult,
   InboxDueKind,
+  InboxHandoffDestination,
+  InboxHandoffMachineInput,
+  InboxHandoffMemoryEntry,
+  InboxHandoffMemoryReadResult,
+  InboxHandoffOffers,
+  InboxHandoffSessionInput,
+  InboxHandoffTarget,
   InboxItemTarget,
   InboxMergeReply,
   InboxMute,
@@ -37,10 +59,12 @@ import type {
   InboxTriageStatus
 } from '../core/InboxActions';
 import {
+  assistantTurnReceiptPath,
   buildCreateInboxMuteBody,
   buildCreateInboxPolicyBody,
   buildInboxBulkBody,
   buildInboxDoneBatchBody,
+  buildInboxHandoffQueueRequest,
   buildInboxMergeBody,
   buildInboxMergeUndoBody,
   buildInboxParentBody,
@@ -49,9 +73,20 @@ import {
   buildReplyDocChangesPayload,
   buildUpdateInboxPolicyBody,
   canMergeCount,
+  evaluateAgentHandoffDestination,
+  formatStoredHandoffTarget,
+  handoffUnavailableLabelKey,
+  INBOX_HANDOFF_MEMORY_KEY,
+  inboxBulkBatchIds,
+  inboxBulkBatches,
   inboxBulkPath,
   inboxDoneBatchPath,
   inboxDraftPath,
+  inboxHandoffPagePath,
+  inboxHandoffQueuePath,
+  inboxHandoffReceiptMatches,
+  InboxHandoffPendingRetryTracker,
+  inboxHandoffSourceKey,
   inboxMergePath,
   inboxMergeUndoPath,
   inboxMutePath,
@@ -64,16 +99,28 @@ import {
   inboxTreePath,
   isAgentSessionKeyAvailable,
   isParentCycleError,
+  listInboxHandoffDestinations,
+  mergeInboxBulkReplies,
+  orderInboxHandoffDestinations,
   parseAgentDocChanges,
+  parseHandoffMemoryEntries,
   parseInboxBulkReply,
+  parseInboxHandoffOffers,
+  parseInboxHandoffReceipt,
   parseInboxMergeReply,
   parseInboxMute,
   parseInboxMutesList,
+  parseInboxMuteOptions,
   parseInboxPoliciesList,
   parseInboxPolicy,
   parseInboxTodoReply,
   parseInboxTreeData,
-  parseInboxTriageStatus
+  parseInboxTriageStatus,
+  recallHandoffMemory,
+  rememberHandoffMemory,
+  resolveHandoffOwner,
+  resolveRememberedHandoffTarget,
+  serializeInboxHandoffQueueRequest
 } from '../core/InboxActions';
 import type {
   InboxFiledItemLike,
@@ -360,6 +407,74 @@ function itemSource(row: ResourceRow, detail: Record<string, Object> = row.data(
 }
 
 /** Account and source folder as shown on both the inbox row and its detail header. */
+export const INBOX_SOURCE_LABEL_PREFIX: string = 'label:';
+export const INBOX_SOURCE_LABELS_FEATURE: string = 'inbox_source_labels';
+export const INBOX_NOISE_REVIEW_WINDOW_MS: number = 24 * 60 * 60 * 1000;
+const INBOX_MEANINGFUL_SINCE_MS: number = Date.UTC(2020, 0, 1);
+
+export interface InboxSourceOption {
+  readonly source: string;
+  readonly source_label: string;
+  readonly name: string;
+}
+
+export function isMeaningfulInboxTimestamp(value: string | number | undefined | null, nowMs: number = Date.now()): boolean {
+  const ms = typeof value === 'number' ? value : typeof value === 'string' ? Date.parse(value.trim()) : Number.NaN;
+  return Number.isFinite(ms) && ms >= INBOX_MEANINGFUL_SINCE_MS && ms <= nowMs + 86_400_000;
+}
+
+/** #25965 / #26002: Folded noise keeps a 24-hour owner review window before auto-filing. */
+export function isFoldedNoiseInReviewWindow(updatedAt: string | number | undefined | null, nowMs: number = Date.now()): boolean {
+  const ms = typeof updatedAt === 'number' ? updatedAt : typeof updatedAt === 'string' ? Date.parse(updatedAt.trim()) : Number.NaN;
+  if (!isMeaningfulInboxTimestamp(ms, nowMs)) return false;
+  return nowMs - ms <= INBOX_NOISE_REVIEW_WINDOW_MS;
+}
+
+export function inboxSourceLabelFilter(source: string): string {
+  return source.startsWith(INBOX_SOURCE_LABEL_PREFIX) ? source.slice(INBOX_SOURCE_LABEL_PREFIX.length) : '';
+}
+
+export function inboxDisplaySourceLabel(data: Record<string, Object>): string {
+  const label = Wire.text(data, 'source_label');
+  if (!label) return '';
+  return Wire.text(data, 'source_label_name') || label;
+}
+
+export function parseInboxSourceOptions(raw: Object | undefined | null): InboxSourceOption[] {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return [];
+  const rec = raw as Record<string, Object>;
+  const list = Wire.rows(rec, 'source_options');
+  const out: InboxSourceOption[] = [];
+  for (const item of list) {
+    const slug = Wire.text(item, 'source_label');
+    if (!slug) continue;
+    out.push({
+      source: Wire.text(item, 'source'),
+      source_label: slug,
+      name: Wire.text(item, 'name') || slug
+    });
+  }
+  return out;
+}
+
+export function collectInboxLabelChoices(
+  rows: readonly ResourceRow[],
+  options: readonly InboxSourceOption[]
+): Map<string, string> {
+  const labels = new Map<string, string>();
+  for (const row of rows) {
+    const data = row.readData();
+    const slug = Wire.text(data, 'source_label');
+    if (slug) labels.set(slug, Wire.text(data, 'source_label_name') || slug);
+  }
+  for (const option of options) {
+    if (option.source_label) {
+      labels.set(option.source_label, option.name || option.source_label);
+    }
+  }
+  return labels;
+}
+
 export function inboxRowSourceLabel(data: Record<string, Object>, source: string): string {
   const account = Wire.text(data, 'account_name', Wire.text(data, 'account'));
   const mailbox = Wire.text(Wire.object(data, 'mail'), 'mailbox');
@@ -436,7 +551,8 @@ function inboxTimeGroup(row: ResourceRow, now: Date): string {
   if (row.kind === 'session') return 'agents';
   const data = row.data();
   const date = new Date(Wire.text(data, 'updated_at') || Wire.text(data, 'at') || Wire.text(data, 'created_at'));
-  if (!Number.isFinite(date.getTime())) return 'time:month';
+  const ms = date.getTime();
+  if (!Number.isFinite(ms) || ms < INBOX_MEANINGFUL_SINCE_MS) return 'time:month';
   const localDay = (value: Date): number => Date.UTC(value.getFullYear(), value.getMonth(), value.getDate()) / 86400000;
   const days = localDay(now) - localDay(date);
   if (days <= 0) return 'time:today';
@@ -478,6 +594,7 @@ export class InboxWorkspace {
   @Trace detail: Record<string, Object> = {};
   @Trace kbChat: Record<string, Object> = {};
   @Trace sourceFilter: string = 'all';
+  @Trace sourceLabelOptions: InboxSourceOption[] = [];
   @Trace accountFilter: string = 'all';
   @Trace kindFilter:string = '';
   @Trace folderFilter: string = '';
@@ -542,9 +659,26 @@ export class InboxWorkspace {
   @Trace attachmentBusy: boolean = false;
   @Trace handoffDraft: string = '';
   @Trace handoffBusy: boolean = false;
+  @Trace handoffChats: InboxHandoffDestination[] = [];
+  @Trace handoffUnavailableChats: InboxHandoffDestination[] = [];
+  @Trace handoffAgents: InboxHandoffDestination[] = [];
+  @Trace handoffDestination: InboxHandoffTarget | null = { kind: 'main', machine_id: '', session_id: '', title: '' };
+  @Trace handoffDestinationTab: 'chats' | 'agents' = 'chats';
+  @Trace handoffMoreOpen: boolean = false;
+  @Trace handoffSearchQuery: string = '';
+  @Trace handoffMarkDone: boolean = false;
+  @Trace handoffDestinationsLoading: boolean = false;
+  @Trace handoffDestinationsError: string = '';
+  @Trace handoffRestoreNotice: string = '';
+  @Trace handoffRequiresChoice: boolean = false;
+  @Trace handoffLastTime: boolean = false;
   @Trace retryBusy: boolean = false;
   @Trace retryError: string = '';
   @Trace retryNotice: string = '';
+  @Trace suggestionBusy: boolean = false;
+  @Trace suggestionError: string = '';
+  @Trace suggestionNotice: string = '';
+  @Trace detailExternalEntities: ExternalEntityLike[] = [];
   @Trace referenceMode: boolean = false;
   @Trace referenceThreadId: string = '';
   @Trace referenceThreadTitle: string = '';
@@ -636,9 +770,68 @@ export class InboxWorkspace {
   private sendersCacheScope: string = '';
   private uncertainClientIds: Map<string, string> = new Map();
   private taskLinkInFlight: Set<string> = new Set();
+  private handoffDestinationsSeq: number = 0;
+  private handoffOffers: InboxHandoffOffers | undefined = undefined;
+  private handoffRetryTracker: InboxHandoffPendingRetryTracker = new InboxHandoffPendingRetryTracker();
 
   constructor(now: () => number = (): number => Date.now()) {
     this.sendersCache = new OutboundSendersCache(now);
+  }
+
+  setSourceFilter(value: string, forceReset: boolean = false): void {
+    const next = (value || '').trim() || 'all';
+    if (!forceReset && this.sourceFilter === next) return;
+    this.sourceFilter = next;
+    this.historyRevision++;
+    this.historyBusy = false;
+    this.historyEnded = false;
+    this.historyBefore = '';
+    this.historyBeforeID = '';
+    this.doneItems = [];
+  }
+
+  private matchesRowFilters(row: ResourceRow, query: string, mentionLabel: string, nowMs: number): boolean {
+    const data = row.data();
+    const source = itemSource(row, data);
+    const account = Wire.text(data, 'account');
+    if (!this.kindMatches(data, mentionLabel)) return false;
+    if (this.folderFilter && !matchesInboxFolderFilter(itemFolderPath(data), this.folderFilter)) return false;
+    const selectedLabel = inboxSourceLabelFilter(this.sourceFilter);
+    if (selectedLabel) {
+      if (Wire.text(data, 'source_label') !== selectedLabel) return false;
+    } else if (this.sourceFilter !== 'all' && source !== this.sourceFilter &&
+      !(this.sourceFilter === 'connector' && Object.keys(Wire.object(data, 'connector')).length > 0)) {
+      return false;
+    }
+    if (this.accountFilter !== 'all' && account !== this.accountFilter) return false;
+    if (query && ![row.title, row.detail, Wire.text(data, 'sender'), Wire.text(data, 'where'), Wire.text(data, 'preview'), Wire.text(data, 'account_name')].join(' ').toLocaleLowerCase().includes(query)) {
+      return false;
+    }
+    const tier = inboxTier(data);
+    const rawNoiseAt = Wire.text(data, 'updated_at') || Wire.text(data, 'at') || Wire.text(data, 'created_at');
+    if (
+      tier === 'noise' &&
+      !query &&
+      Object.keys(Wire.object(data, 'suggestion')).length === 0 &&
+      isMeaningfulInboxTimestamp(rawNoiseAt, nowMs) &&
+      !isFoldedNoiseInReviewWindow(rawNoiseAt, nowMs)
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  clearableTargetsForTier(tier: string, mentionLabel: string = '', now: Date = new Date()): InboxItemTarget[] {
+    const query = this.search.trim().toLocaleLowerCase();
+    const nowMs = now.getTime();
+    const out: InboxItemTarget[] = [];
+    for (const row of this.items) {
+      if (row.kind !== 'inbox' || done(row)) continue;
+      if (inboxTier(row.data()) !== tier) continue;
+      if (!this.matchesRowFilters(row, query, mentionLabel, nowMs)) continue;
+      out.push(this.itemTargetFor(row));
+    }
+    return out;
   }
 
   setSearch(value:string):void {
@@ -666,18 +859,13 @@ export class InboxWorkspace {
         if (!query || [session.title,session.detail,requestLabel(session)].join(' ').toLocaleLowerCase().includes(query)) buckets.get('action')!.rows.push(session);
       }
     }
+    const nowMs = now.getTime();
     for (const row of this.items.concat(this.doneItems)) {
       const identity = row.key();
       if (seen.has(identity)) continue;
       seen.add(identity);
-      const data = row.data(), source = itemSource(row,data), account = Wire.text(data,'account');
-      if (!this.kindMatches(data,mentionLabel)) continue;
-      if (this.folderFilter && !matchesInboxFolderFilter(itemFolderPath(data), this.folderFilter)) continue;
-      if (this.sourceFilter !== 'all' && source !== this.sourceFilter &&
-        !(this.sourceFilter === 'connector' && Object.keys(Wire.object(data,'connector')).length > 0)) continue;
-      if (this.accountFilter !== 'all' && account !== this.accountFilter) continue;
-      if (query && ![row.title,row.detail,Wire.text(data,'sender'),Wire.text(data,'where'),Wire.text(data,'preview'),Wire.text(data,'account_name')].join(' ').toLocaleLowerCase().includes(query)) continue;
-      buckets.get(inboxTier(data))!.rows.push(row);
+      if (!this.matchesRowFilters(row, query, mentionLabel, nowMs)) continue;
+      buckets.get(inboxTier(row.data()))!.rows.push(row);
     }
     const result = new InboxListView();
     const chosen = this.statusFilter;
@@ -736,6 +924,9 @@ export class InboxWorkspace {
     const rev = this.historyRevision;
     const admit = ():boolean => this.owns(owner,false) && this.historyRevision === rev;
     const query = Wire.payload(['sources','limit'],['all','100']);
+    const selectedLabel = inboxSourceLabelFilter(this.sourceFilter);
+    if (selectedLabel) query['source_label'] = selectedLabel;
+    else if (this.sourceFilter !== 'all' && this.sourceFilter !== 'connector') query['source'] = this.sourceFilter;
     if (this.historyBefore && this.historyBeforeID) { query['before']=this.historyBefore; query['before_id']=this.historyBeforeID; }
     this.historyBusy = true;
     try {
@@ -795,9 +986,36 @@ export class InboxWorkspace {
     } catch (_) { /* Older Hubs still list recent completed items in the main response. */ }
   }
 
+  labelChoices(): Map<string, string> {
+    return collectInboxLabelChoices(this.items, this.sourceLabelOptions);
+  }
+  get labelFilterOptions(): string[] {
+    const out: string[] = [];
+    this.labelChoices().forEach((_name: string, slug: string) => {
+      out.push(INBOX_SOURCE_LABEL_PREFIX + slug);
+    });
+    return out;
+  }
+  labelDisplayName(slug: string): string {
+    if (!slug) return '';
+    return this.labelChoices().get(slug) || slug;
+  }
+  private async readInboxSources(owner: OwnerSnapshot, current: () => boolean): Promise<void> {
+    if (!owner.client || !Array.isArray(owner.client.features) || !owner.client.features.includes(INBOX_SOURCE_LABELS_FEATURE)) {
+      if (current()) this.sourceLabelOptions = [];
+      return;
+    }
+    try {
+      const result = await owner.repo.call('/api/v1/inbox/sources' + managerQuery(owner.managerId));
+      if (!current()) return;
+      this.sourceLabelOptions = parseInboxSourceOptions(result);
+    } catch (_) {
+      // Older or offline managers still retain source_label choices from listed items.
+    }
+  }
   get sourceOptions(): string[] {
     const values = this.items.map((row: ResourceRow) => itemSource(row)).filter((value: string, index: number, all: string[]) => value && all.indexOf(value) === index);
-    return ['all'].concat(values);
+    return ['all'].concat(values).concat(this.labelFilterOptions);
   }
   get accountOptions(): string[] {
     const values = this.items.map((row: ResourceRow) => Wire.text(row.data(), 'account')).filter((value: string, index: number, all: string[]) => value && all.indexOf(value) === index);
@@ -837,6 +1055,8 @@ export class InboxWorkspace {
   }
   canComposeMail():boolean { return this.mailAllowed() && this.active && !!this.client?.connected && Object.keys(this.filterAddresses).length>0 && this.canWrite(); }
   sourceName(value: string): string {
+    const label = inboxSourceLabelFilter(value);
+    if (label) return this.labelDisplayName(label);
     if (value === 'all') return 'all';
     if (value === 'mail') return 'mail';
     if (value === 'lark') return 'inbox_source_lark';
@@ -1231,7 +1451,7 @@ export class InboxWorkspace {
     this.sendersCache.clear(); this.sendersCacheScope = ''; this.clearAllUncertainClientIds();
     this.pendingRow = row ? this.cloneRow(row) : undefined;
     this.selected = new ResourceRow(); this.selectedKey = ''; this.detail = {}; this.items = [];
-    this.error = ''; this.writeState = ''; this.sourceFilter = 'all'; this.accountFilter = 'all'; this.kindFilter=''; this.folderFilter = ''; this.foldersEnabled = false; this.folderRules = ''; this.folders = []; this.foldersSupported = false; this.foldersBusy = false; this.foldersError = ''; this.filterAddresses={}; this.statusFilter = 'action'; this.search = ''; this.beforeSearch = '';
+    this.error = ''; this.writeState = ''; this.sourceFilter = 'all'; this.sourceLabelOptions = []; this.accountFilter = 'all'; this.kindFilter=''; this.folderFilter = ''; this.foldersEnabled = false; this.folderRules = ''; this.folders = []; this.foldersSupported = false; this.foldersBusy = false; this.foldersError = ''; this.filterAddresses={}; this.statusFilter = 'action'; this.search = ''; this.beforeSearch = '';
     this.historyRevision++; this.historyBusy=false; this.historyEnded=false; this.historyBefore=''; this.historyBeforeID=''; this.doneItems=[]; this.waitingAgents=[]; this.haveDoneDays=false;
     this.triageStatus = null; this.listAsOf = ''; this.selecting = false; this.selectedIds = []; this.actionBusy = false;
     this.lastBulkUndoIds = []; this.lastMergeUndoId = ''; this.lastTodoUndoItems = [];
@@ -1361,7 +1581,16 @@ export class InboxWorkspace {
     this.sourceStatus = {}; this.sourceMe = {}; this.quickReactions = []; this.mailTranslation = {}; this.translationError = '';
     this.translatedMailUid = 0; this.translationBusy = false; this.showOriginal = true; this.writeState = ''; this.writeOutbound = false; this.attachment = undefined; this.attachmentBusy = false;
     this.threadReplyTo = ''; this.threadReply = false; this.handoffDraft = ''; this.handoffBusy = false;
+    this.handoffDestinationsSeq++; this.handoffOffers = undefined;
+    this.handoffChats = []; this.handoffUnavailableChats = []; this.handoffAgents = [];
+    this.handoffDestination = { kind: 'main', machine_id: '', session_id: '', title: '' };
+    this.handoffDestinationTab = 'chats'; this.handoffMoreOpen = false; this.handoffSearchQuery = '';
+    this.handoffDestinationsLoading = false; this.handoffDestinationsError = '';
+    this.handoffRestoreNotice = ''; this.handoffRequiresChoice = false; this.handoffLastTime = false;
+    this.handoffRetryTracker.clear();
     this.retryBusy = false; this.retryError = ''; this.retryNotice = '';
+    this.suggestionBusy = false; this.suggestionError = ''; this.suggestionNotice = '';
+    this.detailExternalEntities = [];
     this.referenceMode = false; this.referenceThreadId = ''; this.referenceThreadTitle = '';
     this.currentThreadRootMessage = ''; this.currentThreadCanReply = false; this.referenceThreadLoaded = false;
     this.kbChat = {};
@@ -1395,7 +1624,43 @@ export class InboxWorkspace {
     this.detailFollow = parseInboxFollow(data);
     this.detailNowState = normalizeInboxNowState(Wire.text(data, 'now'));
     this.detailConnectorThreadState = normalizeConnectorThreadState(Wire.text(Wire.object(data, 'connector'), 'thread_state'));
+    this.detailExternalEntities = parseExternalEntities(data['external_entities'] as Object | undefined);
     this.syncSelectedTaskLinkBusy();
+  }
+
+  private applyEmbeddedInboxItem(data: Record<string, Object>, row: ResourceRow): boolean {
+    const id = Wire.text(data, 'id').trim();
+    if (!id || id !== row.id) return false;
+    try {
+      const updated = this.detailRow(data, row);
+      updated.id = row.id;
+      this.selected = updated;
+      this.selectedKey = updated.key();
+      this.detail = data;
+      this.syncDetailProjection(data);
+      this.items = updateResourceList(this.items, updated);
+      this.doneItems = done(updated)
+        ? updateResourceList(this.doneItems, updated)
+        : this.doneItems.filter((item: ResourceRow) => item.key() !== updated.key());
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  externalEntityDisplays(): ExternalEntityDisplayInfo[] {
+    return this.detailExternalEntities.map((item: ExternalEntityLike) => formatExternalEntityDisplay(item));
+  }
+
+  fallbackSuggestionBanner(translatedError: string = '', translatedNotice: string = ''): InboxFallbackBanner | null {
+    const isDone = this.isHandled();
+    const hasSuggestion = Object.keys(Wire.object(this.detail, 'suggestion')).length > 0;
+    return resolveInboxFallbackBanner(
+      isDone,
+      hasSuggestion,
+      translatedError || this.suggestionError,
+      translatedNotice || this.suggestionNotice
+    );
   }
 
   private capture(row: ResourceRow | undefined = this.selected): OwnerSnapshot {
@@ -1453,6 +1718,7 @@ export class InboxWorkspace {
         this.readDoneDays(owner,current); this.readWaitingAgents(owner,current);
         this.readFilterAccounts(owner,current);
         this.readFolders(owner,current);
+        void this.readInboxSources(owner, current);
       }
       try {
         const sources = await owner.repo.call('/api/v1/messaging' + managerQuery(owner.managerId));
@@ -2356,6 +2622,485 @@ export class InboxWorkspace {
     finally { if (this.owns(owner)) this.handoffBusy = false; }
   }
 
+  private collectHandoffAgentRows(
+    client: ClientModel,
+    ownerId: string,
+    defaultMgr: string,
+    offers: InboxHandoffOffers
+  ): InboxHandoffDestination[] {
+    const rawMachines: ResourceRow[] = Array.isArray(client.machines) ? client.machines : [];
+    const machineMap = new Map<string, InboxHandoffMachineInput>();
+    for (const m of rawMachines) {
+      const mData = m.readData();
+      const mid = (m.id || Wire.text(mData, 'id')).trim();
+      if (!mid) continue;
+      machineMap.set(mid, {
+        id: mid,
+        title: (m.title || Wire.text(mData, 'title') || mid).trim(),
+        manager: m.manager || Wire.text(mData, 'manager'),
+        online: Wire.bool(mData, 'online', m.state !== 'offline'),
+        pending: Wire.bool(mData, 'pending', false)
+      });
+    }
+    const rawSessions: ResourceRow[] = Array.isArray(client.sessions) ? client.sessions : [];
+    const candidateAgents: InboxHandoffDestination[] = [];
+    for (const s of rawSessions) {
+      const sData = s.readData();
+      const caps = Wire.object(sData, 'capabilities');
+      const hasRead = Wire.has(caps, 'read') ? Wire.bool(caps, 'read', true) : undefined;
+      const hasSend = Wire.has(caps, 'send') ? Wire.bool(caps, 'send', true) : undefined;
+      const hasTerminal = Wire.has(caps, 'terminal') ? Wire.bool(caps, 'terminal', false) : undefined;
+      const sessionInput: InboxHandoffSessionInput = {
+        machine_id: (s.machine || Wire.text(sData, 'machine_id')).trim(),
+        session_id: (s.session || s.id || Wire.text(sData, 'session_id')).trim(),
+        manager: s.manager || Wire.text(sData, 'manager'),
+        title: (s.title || Wire.text(sData, 'title')).trim(),
+        cwd: Wire.text(sData, 'cwd'),
+        updated_at: Wire.text(sData, 'updated_at'),
+        activity_at: Wire.text(sData, 'activity_at'),
+        assistant: Wire.bool(sData, 'assistant', false),
+        is_agent_introduced: Wire.bool(sData, 'is_agent_introduced', false),
+        origin: Wire.text(sData, 'origin'),
+        deleted: Wire.bool(sData, 'deleted', false),
+        archived: Wire.bool(sData, 'archived', false),
+        hidden_by_directory: Wire.bool(sData, 'hidden_by_directory', false),
+        folded_under: Wire.text(sData, 'folded_under'),
+        status: s.state || Wire.text(sData, 'status'),
+        state: s.state || Wire.text(sData, 'state'),
+        stopped: s.state === 'stopped' || Wire.text(sData, 'status') === 'stopped',
+        turn_error_kind: Wire.text(sData, 'turn_error_kind'),
+        read_only_reason: Wire.text(sData, 'read_only_reason'),
+        capabilities_read: hasRead,
+        capabilities_send: hasSend,
+        capabilities_terminal: hasTerminal,
+        capabilities_stop_cause: Wire.text(caps, 'stop_cause')
+      };
+      const dest = evaluateAgentHandoffDestination(
+        sessionInput,
+        machineMap.get(sessionInput.machine_id),
+        ownerId,
+        defaultMgr,
+        offers
+      );
+      if (dest) candidateAgents.push(dest);
+    }
+    const rawPins = Wire.strings(Wire.object(Wire.parse(client.sidebarConfig || '{}'), 'pins'), 'sessions');
+    return orderInboxHandoffDestinations(
+      candidateAgents,
+      rawPins,
+      (dest: InboxHandoffDestination): string => dest.machine_id + '/' + dest.session_id
+    );
+  }
+
+  private collectHandoffChatRows(
+    client: ClientModel,
+    offers: InboxHandoffOffers
+  ): InboxHandoffDestination[] {
+    const pinIds: string[] = typeof client.pinnedConversationIds === 'function' ? client.pinnedConversationIds() : [];
+    const combined: InboxHandoffDestination[] = [];
+    for (const c of offers.conversations) combined.push(c);
+    for (const u of offers.unavailable) combined.push(u);
+    return orderInboxHandoffDestinations(
+      combined,
+      pinIds,
+      (dest: InboxHandoffDestination): string => dest.session_id
+    );
+  }
+
+  private async readHandoffMemoryEntries(client: ClientModel): Promise<InboxHandoffMemoryReadResult> {
+    if (typeof client.captureView !== 'function') return { ok: true, entries: [] };
+    try {
+      const raw = await client.captureView(INBOX_HANDOFF_MEMORY_KEY).read();
+      return parseHandoffMemoryEntries(raw);
+    } catch (_) {
+      return { ok: false, entries: [] };
+    }
+  }
+
+  private async writeHandoffMemoryEntry(client: ClientModel, target: InboxHandoffTarget): Promise<void> {
+    if (typeof client.captureView !== 'function') return;
+    const detailRec = Object.keys(this.detail).length ? this.detail : this.selected.readData();
+    const source = Wire.text(detailRec, 'source');
+    const mutes = parseInboxMuteOptions(detailRec);
+    const defaultMgr = (client.rosterDefaultId || client.profile.manager || '').trim();
+    const ownerMgr = resolveHandoffOwner(this.selected.manager || Wire.text(detailRec, 'manager'), defaultMgr);
+    const key = inboxHandoffSourceKey(source, mutes, ownerMgr === defaultMgr ? '' : ownerMgr);
+    if (!key) return;
+    const stored = formatStoredHandoffTarget(target);
+    if (!stored) return;
+    try {
+      const current = await this.readHandoffMemoryEntries(client);
+      const next = rememberHandoffMemory(current.ok ? current.entries : [], key, stored);
+      await client.captureView(INBOX_HANDOFF_MEMORY_KEY).write(JSON.stringify(next));
+    } catch (_) {
+      // Storage overflow only drops local memory preference.
+    }
+  }
+
+  async loadHandoffDestinations(): Promise<void> {
+    const row = this.selected;
+    if (this.referenceMode || !row.id || !this.client || !this.boundRepo) return;
+    const seq = ++this.handoffDestinationsSeq;
+    let owner: OwnerSnapshot;
+    try {
+      owner = this.capture(row);
+    } catch (_) {
+      return;
+    }
+    this.handoffDestinationsLoading = true;
+    this.handoffDestinationsError = '';
+    try {
+      const pageRaw = await owner.repo.call(inboxHandoffPagePath(row.id, row.manager));
+      if (!this.owns(owner) || this.handoffDestinationsSeq !== seq) return;
+      const itemObj = Wire.object(pageRaw, 'item');
+      const pageItem = Object.keys(itemObj).length ? itemObj : pageRaw;
+      const returnedId = Wire.text(pageItem, 'id');
+      if (returnedId && returnedId !== row.id) throw new Error('inbox_handoff_conversation_unavailable');
+
+      const offers = parseInboxHandoffOffers(pageRaw);
+      this.handoffOffers = offers;
+      const defaultMgr = (owner.client.rosterDefaultId || owner.client.profile.manager || '').trim();
+      const ownerId = resolveHandoffOwner(row.manager || Wire.text(pageItem, 'manager'), defaultMgr);
+      const chats = this.collectHandoffChatRows(owner.client, offers);
+      const agents = this.collectHandoffAgentRows(owner.client, ownerId, defaultMgr, offers);
+      this.handoffChats = chats;
+      this.handoffUnavailableChats = offers.unavailable.slice();
+      this.handoffAgents = agents;
+
+      const mem = await this.readHandoffMemoryEntries(owner.client);
+      if (!this.owns(owner) || this.handoffDestinationsSeq !== seq) return;
+      const detailRec = Object.keys(pageItem).length ? pageItem : row.readData();
+      const mutes = parseInboxMuteOptions(detailRec);
+      const source = Wire.text(detailRec, 'source');
+      const isDefaultAssistant = ownerId === '' || ownerId === defaultMgr;
+      const storedTarget = mem.ok
+        ? recallHandoffMemory(mem.entries, source, mutes, ownerId === defaultMgr ? '' : ownerId, isDefaultAssistant)
+        : null;
+      const resolved = resolveRememberedHandoffTarget(
+        storedTarget,
+        !mem.ok,
+        chats,
+        agents,
+        offers.unavailable
+      );
+      this.handoffDestination = resolved.target;
+      this.handoffLastTime = resolved.lastTime;
+      this.handoffRequiresChoice = resolved.requiresExplicitChoice;
+      this.handoffRestoreNotice = resolved.reasonKey;
+      if (resolved.target?.kind === 'agent') this.handoffDestinationTab = 'agents';
+      else if (resolved.target?.kind === 'conversation') this.handoffDestinationTab = 'chats';
+    } catch (error) {
+      if (this.owns(owner) && this.handoffDestinationsSeq === seq) {
+        this.handoffDestinationsError = this.errorCode(error as Error);
+      }
+    } finally {
+      if (this.owns(owner) && this.handoffDestinationsSeq === seq) {
+        this.handoffDestinationsLoading = false;
+      }
+    }
+  }
+
+  selectHandoffDestination(target: InboxHandoffTarget): void {
+    this.handoffDestination = target;
+    this.handoffRequiresChoice = false;
+    this.handoffRestoreNotice = '';
+    this.handoffLastTime = false;
+    this.error = '';
+  }
+
+  visibleHandoffChats(): InboxHandoffDestination[] {
+    return listInboxHandoffDestinations(
+      this.handoffChats,
+      this.handoffMoreOpen && this.handoffDestinationTab === 'chats',
+      this.handoffSearchQuery
+    );
+  }
+
+  visibleHandoffAgents(): InboxHandoffDestination[] {
+    return listInboxHandoffDestinations(
+      this.handoffAgents,
+      this.handoffMoreOpen && this.handoffDestinationTab === 'agents',
+      this.handoffSearchQuery
+    );
+  }
+
+  handoffDestinationTitleKey(target: InboxHandoffTarget | null = this.handoffDestination): string {
+    if (!target) return 'inbox_handoff_choose_target';
+    if (target.kind === 'main') return 'inbox_handoff_target_main';
+    if (target.kind === 'new') return 'inbox_handoff_target_new';
+    return target.title || (target.kind === 'conversation' ? 'inbox_handoff_untitled_chat' : 'inbox_handoff_agent_label');
+  }
+
+  async handoffToDestination(text: string, markDone: boolean = this.handoffMarkDone): Promise<ResourceRow | undefined> {
+    if (this.referenceMode || !this.canWrite()) return undefined;
+    const value = text.trim();
+    if (!value || !this.selectedKey) {
+      this.error = 'text_required';
+      return undefined;
+    }
+    const chosen = this.handoffDestination;
+    if (!chosen) {
+      this.error = 'inbox_handoff_choose_target';
+      return undefined;
+    }
+    if (chosen.kind === 'new') {
+      const legacyTarget = await this.handoff(value);
+      if (legacyTarget && this.client) {
+        await this.writeHandoffMemoryEntry(this.client, chosen);
+        this.handoffRetryTracker.clear();
+      }
+      return legacyTarget;
+    }
+
+    const row = this.selected;
+    const owner = this.capture(row);
+    const defaultMgr = (owner.client.rosterDefaultId || owner.client.profile.manager || '').trim();
+    const expectedOwner = resolveHandoffOwner(row.manager, defaultMgr);
+    this.handoffBusy = true;
+    this.writeOutbound = false;
+    this.writeState = 'sending';
+    this.handoffDraft = value;
+    this.error = '';
+
+    const detailVersion = Wire.text(this.detail, 'version', Wire.text(row.data(), 'version'));
+    const retryUncertain = this.handoffRetryTracker.isUncertain(this.selectedKey, value, chosen);
+    const clientId = this.handoffRetryTracker.clientIdFor(
+      this.selectedKey,
+      value,
+      chosen,
+      value,
+      detailVersion,
+      (): string => util.generateRandomUUID()
+    );
+
+    try {
+      if (chosen.kind === 'agent') {
+        const pageRaw = await owner.repo.call(inboxHandoffPagePath(row.id, row.manager));
+        if (!this.owns(owner)) return undefined;
+        const offers = parseInboxHandoffOffers(pageRaw);
+        const agents = this.collectHandoffAgentRows(owner.client, expectedOwner, defaultMgr, offers);
+        const matched = agents.find((a: InboxHandoffDestination): boolean =>
+          a.machine_id === chosen.machine_id && a.session_id === chosen.session_id);
+        if (!matched || matched.reason !== '') {
+          const reasonKey = matched ? handoffUnavailableLabelKey(matched.reason) : 'inbox_handoff_agent_unavailable';
+          this.writeState = 'failed';
+          this.error = reasonKey;
+          this.handoffRequiresChoice = true;
+          this.handoffRestoreNotice = reasonKey;
+          return undefined;
+        }
+        const msgPath = '/api/v1/machines/' + segment(chosen.machine_id) + '/sessions/' + segment(chosen.session_id) + '/messages';
+        await owner.repo.call(msgPath, 'POST', Wire.payload(['text', 'client_msg_id'], [value, clientId]), clientId, () => this.admitWrite(owner));
+        if (!this.owns(owner)) return undefined;
+        this.writeState = 'handed_off';
+        this.handoffDraft = '';
+        this.handoffRetryTracker.clear();
+        await this.writeHandoffMemoryEntry(owner.client, chosen);
+        if (markDone) {
+          await owner.repo.call(this.targetActionPath(row, 'done'), 'POST', Wire.payload(['done'], [true]), util.generateRandomUUID(), () => this.admitWrite(owner));
+        }
+        const targetRow = handoffConversation(Wire.payload(['machine_id', 'session_id'], [chosen.machine_id, chosen.session_id]), row.manager);
+        if (targetRow) targetRow.kind = 'session';
+        return targetRow;
+      }
+
+      if (chosen.kind === 'conversation' && !retryUncertain) {
+        const pageRaw = await owner.repo.call(inboxHandoffPagePath(row.id, row.manager));
+        if (!this.owns(owner)) return undefined;
+        const itemObj = Wire.object(pageRaw, 'item');
+        const pageItem = Object.keys(itemObj).length ? itemObj : pageRaw;
+        const pageOwner = resolveHandoffOwner(Wire.text(pageItem, 'manager') || row.manager, defaultMgr);
+        if ((Wire.text(pageItem, 'id') && Wire.text(pageItem, 'id') !== row.id) || pageOwner !== expectedOwner) {
+          this.writeState = 'failed';
+          this.error = 'inbox_handoff_conversation_unavailable';
+          return undefined;
+        }
+        const offers = parseInboxHandoffOffers(pageRaw);
+        const blocked = offers.unavailable.find((u: InboxHandoffDestination): boolean =>
+          u.machine_id === chosen.machine_id && u.session_id === chosen.session_id);
+        const live = offers.conversations.find((c: InboxHandoffDestination): boolean =>
+          c.machine_id === chosen.machine_id && c.session_id === chosen.session_id && c.reason === '');
+        if (blocked || !live) {
+          const reasonKey = blocked ? handoffUnavailableLabelKey(blocked.reason) : 'inbox_handoff_conversation_unavailable';
+          this.writeState = 'failed';
+          this.error = reasonKey;
+          this.handoffRequiresChoice = true;
+          this.handoffRestoreNotice = reasonKey;
+          return undefined;
+        }
+      }
+
+      const req = buildInboxHandoffQueueRequest({
+        target: chosen,
+        text: value,
+        version: detailVersion,
+        markDone,
+        clientId
+      });
+      const payload = serializeInboxHandoffQueueRequest(req);
+      let rawReceipt = await owner.repo.call(inboxHandoffQueuePath(row.id, row.manager), 'POST', payload, clientId, () => this.admitWrite(owner));
+      if (!this.owns(owner)) return undefined;
+
+      for (let poll = 0; poll < 40; poll++) {
+        const receipt = parseInboxHandoffReceipt(rawReceipt);
+        if (!receipt || !inboxHandoffReceiptMatches(receipt, req)) {
+          this.handoffRetryTracker.markUncertain(clientId);
+          this.writeState = 'unknown';
+          this.error = 'inbox_handoff_uncertain_delivery';
+          return undefined;
+        }
+        if (receipt.state === 'recording' || receipt.state === 'done') {
+          const targetSess = receipt.session || req.session;
+          this.writeState = 'handed_off';
+          this.handoffDraft = '';
+          this.handoffRetryTracker.clear();
+          await this.writeHandoffMemoryEntry(owner.client, chosen);
+          if (targetSess) {
+            return handoffConversation(
+              Wire.payload(['machine_id', 'session_id'], [targetSess.machine_id, targetSess.session_id]),
+              row.manager
+            );
+          }
+          return undefined;
+        }
+        if (receipt.state === 'failed') {
+          this.handoffRetryTracker.clear();
+          this.writeState = 'failed';
+          this.error = receipt.error_code || receipt.error_detail || 'failed';
+          return undefined;
+        }
+        if (receipt.state !== 'queued' && receipt.state !== 'running' && receipt.state !== 'pending') {
+          this.handoffRetryTracker.markUncertain(clientId);
+          this.writeState = 'unknown';
+          this.error = 'inbox_handoff_uncertain_delivery';
+          return undefined;
+        }
+        await new Promise<void>((resolve: () => void) => { setTimeout(() => resolve(), 500); });
+        if (!this.owns(owner)) return undefined;
+        try {
+          rawReceipt = await owner.repo.call(assistantTurnReceiptPath(req.client_id, row.manager));
+          if (!this.owns(owner)) return undefined;
+        } catch (_) {
+          this.handoffRetryTracker.markUncertain(clientId);
+          this.writeState = 'unknown';
+          this.error = 'inbox_handoff_uncertain_delivery';
+          return undefined;
+        }
+      }
+      this.handoffRetryTracker.markUncertain(clientId);
+      this.writeState = 'unknown';
+      this.error = 'inbox_handoff_uncertain_delivery';
+      return undefined;
+    } catch (error) {
+      if (this.owns(owner)) {
+        if (chosen.kind === 'main' && error instanceof HttpFailure && (error.status === 404 || error.status === 405)) {
+          this.handoffBusy = false;
+          this.writeState = '';
+          this.handoffRetryTracker.clear();
+          const fallbackTarget = await this.handoff(value);
+          if (fallbackTarget) await this.writeHandoffMemoryEntry(owner.client, chosen);
+          return fallbackTarget;
+        }
+        const failState = this.writeFailureState(error as Error);
+        if (failState === 'unknown') {
+          this.handoffRetryTracker.markUncertain(clientId);
+          this.writeState = 'unknown';
+          this.error = 'inbox_handoff_uncertain_delivery';
+        } else {
+          this.handoffRetryTracker.clear();
+          this.writeState = failState;
+          this.error = this.errorCode(error as Error);
+        }
+      }
+      return undefined;
+    } finally {
+      if (this.owns(owner)) this.handoffBusy = false;
+    }
+  }
+
+  async confirmSuggestion(): Promise<InboxSuggestionOutcome> {
+    return this.runSuggestionAction('confirm', '');
+  }
+
+  async instructSuggestion(text: string): Promise<InboxSuggestionOutcome> {
+    return this.runSuggestionAction('instruct', text);
+  }
+
+  private async runSuggestionAction(action: 'confirm' | 'instruct', rawText: string): Promise<InboxSuggestionOutcome> {
+    const row = this.selected;
+    if (this.referenceMode || !row.id || this.suggestionBusy || !this.canWrite()) {
+      return { kind: 'failed', messageKey: 'failed', rawMessage: '', delivered: '', retryable: true };
+    }
+    const cleanText = rawText.trim();
+    if (action === 'instruct' && !cleanText) {
+      return { kind: 'failed', messageKey: 'text_required', rawMessage: '', delivered: '', retryable: true };
+    }
+    let owner: OwnerSnapshot;
+    try {
+      owner = this.capture(row);
+    } catch (error) {
+      const msg = error instanceof Error ? error.message : 'offline';
+      this.suggestionError = msg;
+      return { kind: 'failed', messageKey: msg, rawMessage: '', delivered: '', retryable: true };
+    }
+    const suggestion = Wire.object(this.detail, 'suggestion');
+    const version = Wire.number(suggestion, 'version');
+    const path = this.targetActionPath(row, 'suggestion');
+    const clientId = util.generateRandomUUID();
+    const payload: Record<string, Object> = {};
+    payload['action'] = action;
+    payload['client_id'] = clientId;
+    if (version > 0) payload['version'] = version;
+    if (action === 'instruct') payload['text'] = cleanText;
+
+    this.suggestionBusy = true;
+    this.suggestionError = '';
+    this.suggestionNotice = '';
+    try {
+      const result = await owner.repo.call(
+        path,
+        'POST',
+        payload,
+        clientId,
+        () => this.admitWrite(owner),
+        false,
+        this.acknowledgeEntry(row)
+      );
+      if (!this.owns(owner)) {
+        return { kind: 'failed', messageKey: '', rawMessage: '', delivered: '', retryable: false };
+      }
+      const data = this.receiptEntry(result);
+      this.applyEmbeddedInboxItem(data, row);
+      return { kind: 'done', item: data, messageKey: '', rawMessage: '', delivered: 'sent', retryable: false };
+    } catch (error) {
+      if (!this.owns(owner)) {
+        return { kind: 'failed', messageKey: '', rawMessage: '', delivered: '', retryable: false };
+      }
+      const outcome = parseInboxSuggestionFailure(error as Object, row.id, false);
+      if (outcome.item) {
+        this.applyEmbeddedInboxItem(outcome.item, row);
+      }
+      const msg = outcome.rawMessage || outcome.messageKey || this.errorCode(error as Error);
+      if (outcome.kind === 'stale') {
+        this.suggestionNotice = msg;
+      } else {
+        this.suggestionError = msg;
+      }
+      if (!outcome.item) {
+        this.refreshDetail().catch(() => {});
+      }
+      return outcome;
+    } finally {
+      if (this.owns(owner)) this.suggestionBusy = false;
+    }
+  }
+
+  shouldCloseSuggestionSheetForOutcome(outcome: InboxSuggestionOutcome): boolean {
+    if (shouldCloseSuggestionSheet(outcome)) return true;
+    if (isInboxRecordDone(this.detail) || !hasInboxCurrentSuggestion(this.detail)) return true;
+    return false;
+  }
+
   async retryInboxItem(): Promise<boolean> {
     if (!this.canRetryHandling() || !this.canWrite() || this.retryBusy) return false;
     const row = this.selected;
@@ -2372,12 +3117,7 @@ export class InboxWorkspace {
       const result = await owner.repo.call(path, 'POST', {}, '', () => this.owns(owner));
       if (!this.owns(owner)) return false;
       const data = this.receiptEntry(result);
-      const updated = this.detailRow(data, row);
-      this.selected = updated;
-      this.selectedKey = updated.key();
-      this.detail = data;
-      this.syncDetailProjection(data);
-      this.items = updateResourceList(this.items, updated);
+      this.applyEmbeddedInboxItem(data, row);
       return true;
     } catch (error) {
       if (!this.owns(owner)) return false;
@@ -2394,28 +3134,37 @@ export class InboxWorkspace {
           );
           if (!this.owns(owner)) return false;
           const data = this.receiptEntry(fallback);
-          const updated = this.detailRow(data, row);
-          this.selected = updated;
-          this.selectedKey = updated.key();
-          this.detail = data;
-          this.syncDetailProjection(data);
-          this.items = updateResourceList(this.items, updated);
+          this.applyEmbeddedInboxItem(data, row);
           return true;
         } catch (fallbackError) {
-          if (this.owns(owner)) this.retryError = this.errorCode(fallbackError as Error);
+          if (this.owns(owner)) {
+            const fallbackOutcome = parseInboxSuggestionFailure(fallbackError as Object, row.id, false);
+            if (fallbackOutcome.item) {
+              this.applyEmbeddedInboxItem(fallbackOutcome.item, row);
+            }
+            const msg = fallbackOutcome.rawMessage || fallbackOutcome.messageKey || this.errorCode(fallbackError as Error);
+            if (fallbackOutcome.kind === 'stale') {
+              this.retryNotice = msg;
+            } else {
+              this.retryError = msg;
+            }
+          }
           return false;
         }
       }
-      if (error instanceof HttpFailure && error.status === 409) {
-        if (error.code === 'inbox_retry_stale' || !error.code || error.code === 'request_failed') {
-          this.retryNotice = error.userMessage || 'inbox_retry_stale';
-        } else {
-          this.retryError = error.userMessage || this.errorCode(error as Error);
-        }
-        this.refreshDetail().catch(() => {});
-        return false;
+      const outcome = parseInboxSuggestionFailure(error as Object, row.id, true);
+      if (outcome.item) {
+        this.applyEmbeddedInboxItem(outcome.item, row);
       }
-      this.retryError = this.errorCode(error as Error);
+      const msg = outcome.rawMessage || outcome.messageKey || (outcome.kind === 'stale' ? 'inbox_retry_stale' : this.errorCode(error as Error));
+      if (outcome.kind === 'stale') {
+        this.retryNotice = msg;
+      } else {
+        this.retryError = msg;
+      }
+      if (!outcome.item) {
+        this.refreshDetail().catch(() => {});
+      }
       return false;
     } finally {
       if (this.owns(owner)) this.retryBusy = false;
@@ -3017,13 +3766,32 @@ export class InboxWorkspace {
     this.actionBusy = true; this.error = '';
     try {
       const effectiveAsOf = asOf || (filter ? (this.listAsOf || new Date().toISOString()) : undefined);
-      const body = buildInboxBulkBody(action, targets, ids, filter, effectiveAsOf);
-      const raw = await owner.repo.call(inboxBulkPath(owner.managerId), 'POST', body, util.generateRandomUUID(), () => this.ownsScope(owner));
-      if (!this.ownsScope(owner)) return null;
-      const reply = parseInboxBulkReply(raw);
+      // Named items go in batches, one after another (a hub from before #31188 refuses more than INBOX_BULK_BATCH in
+      // one request); a batch that fails keeps its items and the others' still count.
+      const replies: InboxBulkReply[] = [];
+      let lost: string[] = [];
+      let firstError: Error | null = null;
+      for (const batch of inboxBulkBatches(targets, ids, filter !== undefined)) {
+        try {
+          const body = buildInboxBulkBody(action, batch.targets, batch.ids, filter, effectiveAsOf);
+          const raw = await owner.repo.call(inboxBulkPath(owner.managerId), 'POST', body, util.generateRandomUUID(), () => this.ownsScope(owner));
+          if (!this.ownsScope(owner)) return null;
+          replies.push(parseInboxBulkReply(raw));
+        } catch (error) {
+          if (!this.ownsScope(owner)) return null;
+          if (!firstError) firstError = error as Error;
+          lost = lost.concat(inboxBulkBatchIds(batch));
+        }
+      }
+      if (!replies.length) {
+        this.error = this.errorCode(firstError || new Error('offline'));
+        return null;
+      }
+      const reply = mergeInboxBulkReplies(replies, lost);
       this.applyUpdatedInboxRecords(reply.changed);
       this.lastBulkUndoIds = reply.undoIds.length ? reply.undoIds : reply.ids;
-      if (reply.ids.length || reply.changed.length) void this.refresh();
+      if (reply.ids.length || reply.changed.length || lost.length) void this.refresh();
+      if (firstError) this.error = this.errorCode(firstError); // after refresh() clears it
       return reply;
     } catch (error) {
       if (this.ownsScope(owner)) this.error = this.errorCode(error as Error);
@@ -3912,7 +4680,7 @@ export class InboxWorkspace {
             await owner.repo.deleteExternalBinding(task.binding_id.trim(), targetManager, (): boolean => this.owns(owner), defaultOwner);
           } catch (bindError) {
             if (!(bindError instanceof HttpFailure && bindError.status === 404)) {
-              throw bindError;
+              throw (bindError instanceof Error ? bindError : new Error(String(bindError)));
             }
           }
           shouldRefresh = true;

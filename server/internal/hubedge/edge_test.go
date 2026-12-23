@@ -25,12 +25,19 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// Symlink names select the fake slot behavior when the edge launches the test binary.
-const envTestPort = "HUBEDGE_TEST_PORT"
-
 func TestMain(m *testing.M) {
 	if os.Getenv(EnvSlot) != "" {
+		if os.Getenv(edgeHelperEnv) != "" {
+			os.Exit(fakeSlot(helperVersion()))
+		}
 		os.Exit(fakeSlot(filepath.Base(os.Args[0])))
+	}
+	if control := os.Getenv(edgeHelperEnv); control != "" {
+		if err := runEdgeHelper(control); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		os.Exit(0)
 	}
 	os.Exit(m.Run())
 }
@@ -51,6 +58,14 @@ func fakeSlot(name string) int {
 	if name == "bad-standby" {
 		return 1
 	}
+	if name == "gate-standby" && s.Standby {
+		if addr := os.Getenv("HUBEDGE_TEST_STANDBY_ADDR"); addr != "" {
+			if c, err := net.DialTimeout("tcp", addr, 2*time.Second); err == nil {
+				_, _ = io.ReadAll(c)
+				_ = c.Close()
+			}
+		}
+	}
 	if s.Standby {
 		if err := s.StandbyReady(context.Background()); err != nil {
 			return 0
@@ -69,11 +84,19 @@ func fakeSlot(name string) int {
 		<-s.Released()
 		return 0
 	}
-	ln, err := s.Listen("127.0.0.1:" + os.Getenv(envTestPort))
-	if err != nil {
-		s.Failed(err.Error())
-		return 1
-	}
+	var busy atomic.Bool
+	s.SetIdle(func() error {
+		if busy.Load() {
+			return errors.New("device \"local\": conversation_turn")
+		}
+		return nil
+	})
+	s.SetReleaseCheck(func() error {
+		if os.Getenv("HUBEDGE_TEST_OFFLINE_DEVICE") == "1" {
+			return errors.New("device \"remote\": device_offline")
+		}
+		return nil
+	})
 	var websockets sync.WaitGroup
 	srv := &http.Server{ConnContext: func(ctx context.Context, c net.Conn) context.Context {
 		return context.WithValue(ctx, localKey{}, c.LocalAddr().String())
@@ -93,16 +116,49 @@ func fakeSlot(name string) int {
 			return
 		case "/crash":
 			os.Exit(1)
+		case "/pid":
+			fmt.Fprintf(w, "%s %d %d", name, os.Getppid(), os.Getpid())
+			return
+		case "/refresh":
+			if r.URL.Query().Get("confirm") == "1" {
+				s.Confirmed()
+			}
+			fmt.Fprint(w, s.RefreshEdge(r.Context(), filepath.Join(filepath.Dir(os.Args[0]), "control.sock"), func(context.Context) bool {
+				return r.URL.Query().Get("hold") != "1"
+			}))
+			return
+		case "/busy":
+			busy.Store(r.URL.Query().Get("on") == "1")
+			fmt.Fprintf(w, "busy=%v", busy.Load())
+			return
 		case "/switch":
 			q := r.URL.Query()
 			expect, _ := strconv.ParseInt(q.Get("expect"), 10, 64)
-			err := s.Switch(context.Background(), q.Get("to"), "", q.Get("kind"), expect)
+			var err error
+			if q.Get("controlled") == "1" {
+				err = s.SwitchControlled(context.Background(), q.Get("to"), expect, true)
+			} else if q.Get("idle") == "1" {
+				err = s.SwitchIfIdle(context.Background(), q.Get("to"), "", q.Get("kind"), expect)
+			} else {
+				err = s.Switch(context.Background(), q.Get("to"), "", q.Get("kind"), expect)
+			}
+			if errors.Is(err, ErrBusy) {
+				fmt.Fprint(w, "switch: busy")
+				return
+			}
 			fmt.Fprintf(w, "switch: %v", err)
 			return
 		}
 		fmt.Fprintf(w, "%s %s %s %s", name, s.Name, r.RemoteAddr, r.Context().Value(localKey{}))
 	})
-	go func() { _ = srv.Serve(ln) }()
+	for port := range s.sockets {
+		listener, err := s.Listen("127.0.0.1:" + port)
+		if err != nil {
+			s.Failed(err.Error())
+			return 1
+		}
+		go srv.Serve(listener)
+	}
 	s.Ready()
 	<-s.Released()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -152,8 +208,6 @@ func edgeFixture(t *testing.T, first string) (*testEdge, Options) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	requireNoError(t, err)
 	t.Cleanup(func() { _ = ln.Close() })
-	_, port, _ := net.SplitHostPort(ln.Addr().String())
-	t.Setenv(envTestPort, port)
 	te := &testEdge{t: t, dir: dir, url: "http://" + ln.Addr().String(), control: filepath.Join(dir, "control.sock"),
 		done: make(chan struct{}), logs: &strings.Builder{}}
 	o := Options{Listeners: []net.Listener{ln}, Binary: te.binary(first), RunDir: filepath.Join(dir, "run"),
@@ -231,6 +285,27 @@ func TestRelaySaysWhom(t *testing.T) {
 	if len(f) != 4 || !strings.HasPrefix(f[2], "127.0.0.1:") || f[3] != strings.TrimPrefix(te.url, "http://") {
 		t.Fatalf("GET / = %q, want v1 <slot> 127.0.0.1:<port> %s", body, strings.TrimPrefix(te.url, "http://"))
 	}
+}
+
+func TestStatusTracksTheResidentEdgeFileAcrossSwitches(t *testing.T) {
+	te := startEdge(t, "v1", nil)
+	first := te.binary("v1")
+	_, err := Switch(te.control, te.binary("v2"), first, time.Minute, nil)
+	requireNoError(t, err)
+	check := func(want bool) {
+		t.Helper()
+		st, err := Status(te.control)
+		requireNoError(t, err)
+		if st.EdgeReplaced != want || st.Build != 2 {
+			t.Fatalf("status after switch = %+v, want edge replaced %t and serving build 2", st, want)
+		}
+	}
+	check(false)
+	next := filepath.Join(te.dir, "replacement")
+	requireNoError(t, os.WriteFile(next, []byte("new image"), 0700))
+	requireNoError(t, os.Rename(next, first))
+	check(true)
+	te.waitFor("v2")
 }
 
 // A switch moves the route to the new binary with no request refused or failed meanwhile.
@@ -754,6 +829,39 @@ func TestShutdownDuringUpdateHandoverDoesNotRestoreUpdate(t *testing.T) {
 			t.Fatalf("RestoreUpdate called %d times when ctx already canceled, want 0", got)
 		}
 	})
+}
+
+func TestSwitchDeployForwardsAllowClientIncompatToAdmitSwitch(t *testing.T) {
+	var seen []bool
+	var mu sync.Mutex
+	te := startEdge(t, "v1", func(o *Options) {
+		o.AdmitStart = func(string) (bool, error) { return false, nil }
+		o.AdmitSwitch = func(m Msg) error {
+			mu.Lock()
+			seen = append(seen, m.AllowClientIncompat)
+			mu.Unlock()
+			if !m.AllowClientIncompat {
+				return errors.New("client_compat_warning")
+			}
+			return nil
+		}
+	})
+	st, err := Status(te.control)
+	if err != nil || !st.RecoveryGate || !st.ClientCompatOverride {
+		t.Fatalf("status = %+v, err = %v, want RecoveryGate=true ClientCompatOverride=true", st, err)
+	}
+	if _, err := Switch(te.control, te.binary("v2"), "", time.Minute, nil); err == nil || !strings.Contains(err.Error(), "client_compat_warning") {
+		t.Fatalf("default Switch err = %v, want client_compat_warning", err)
+	}
+	if _, err := SwitchDeploy(te.control, te.binary("v2"), "", true, time.Minute, nil); err != nil {
+		t.Fatalf("SwitchDeploy(allowClientIncompat=true) err = %v", err)
+	}
+	te.waitFor("v2")
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seen) != 2 || seen[0] || !seen[1] {
+		t.Fatalf("AdmitSwitch saw AllowClientIncompat=%v, want [false true]", seen)
+	}
 }
 
 // The HTTP accept loop starts before the control listener; a serving slot alone does not make Switch ready.

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -95,7 +95,8 @@ test('recent terminal activity samples quota on demand and the quota-only worker
   assert.equal(list.sessions[0].session_id, `agy-${NATIVE_ID}`)
   const report = await until('quota from terminal activity', () => node.last('usage.windows'))
   assert.equal(report.windows[0].used_percent, 25)
-  assert.equal(report.name, 'me@example.com')
+  assert.equal(report.name, 'Google AI Pro')
+  assert.equal(report.account_label, 'me@example.com')
   assert.equal(report.plan, 'Google AI Pro')
   const [pid] = starts()
   assert.deepEqual(calls(), [
@@ -210,7 +211,7 @@ test('agy enriches usage windows with signed-in account name and plan from GetUs
   const { session } = await node.peer.call('session.start', { cwd: home })
   const first = await until('session open publishes account name and plan', () => {
     const report = node.last('usage.windows')
-    return report?.name === 'alice@example.com' ? report : undefined
+    return report?.name === 'Google AI Ultra' && report.account_label === 'alice@example.com' ? report : undefined
   })
   assert.equal(first.provider, 'agy')
   assert.equal(first.plan, 'Google AI Ultra')
@@ -248,7 +249,8 @@ test('agy enriches usage windows with signed-in account name and plan from GetUs
     const report = node.last('usage.windows')
     return report?.windows?.[0]?.used_percent === 70 ? report : undefined
   })
-  assert.equal(switched.name, 'b'.repeat(128))
+  assert.equal(switched.name, 'Google AI Pro')
+  assert.equal(switched.account_label, 'b'.repeat(128))
   assert.equal(switched.plan, 'Google AI Pro')
 
   await until('worker still retires after idle window with GetUserStatus enabled', () => {
@@ -275,6 +277,40 @@ test('a natively running conversation starts no ACP worker for quota', async (t)
   await new Promise((resolve) => setTimeout(resolve, 150))
   assert.deepEqual(starts(), [])
   assert.deepEqual(calls(), [])
+})
+
+test('a quota read during a turn in another workspace reuses that workspace\'s live worker', async (t) => {
+  // A task runs in its own directory, so its ACP worker is a session pool worker rather than the default one in the
+  // home directory. The session-list and hub-reconnect reads name no worker; they must still find this live one
+  // instead of skipping the read for the whole turn.
+  const { home, node, quotaFile, calls, starts } = await fixture(t, ['usage_windows'], {
+    sharedAcpIdleMs: 60_000, usageWindowsTtlMs: 50,
+  })
+  const workspace = join(home, 'task-workspace')
+  mkdirSync(workspace)
+  const { session } = await node.peer.call('session.start', { cwd: workspace })
+  await until('session open samples quota from the workspace worker', () => node.last('usage.windows')?.windows?.[0]?.used_percent === 25)
+  assert.equal(starts().length, 1)
+  const workerPid = starts()[0]
+
+  writeFileSync(join(home, 'prompt-hold'), '')
+  t.after(() => rmSync(join(home, 'prompt-hold'), { force: true }))
+  const sent = node.peer.call('session.send', { session_id: session.session_id, text: 'long task turn' })
+  sent.catch(() => {})
+  await until('the turn is running', () => existsSync(join(home, 'prompt-held')))
+  writeFileSync(quotaFile, JSON.stringify({ buckets: [
+    { bucketId: '3p-5h', window: '18000s', remainingFraction: 0.4, resetTime: '2099-01-01T00:00:00Z' },
+  ] }))
+  await new Promise((resolve) => setTimeout(resolve, 120)) // the last sample is now older than usageWindowsTtlMs
+
+  await refreshOnHubReconnect(node)
+  await until('a read during the turn publishes the new quota', () => node.last('usage.windows')?.windows?.[0]?.used_percent === 60)
+  assert.equal(existsSync(join(home, 'prompt-hold')), true, 'the turn is still running')
+  assert.deepEqual(starts(), [workerPid], 'no extra ACP worker starts for quota')
+  assert.equal(calls().filter((c) => c.method === 'RetrieveUserQuotaSummary').at(-1)?.worker, workerPid)
+
+  rmSync(join(home, 'prompt-hold'))
+  await sent
 })
 
 test('availability checks explicitly query native quota while idle and debounce fresh samples', async (t) => {
@@ -318,7 +354,8 @@ async function knownAccount(t, extraOptions = {}) {
   writeNativeTranscript(f.home)
   await refreshOnHubReconnect(f.node)
   const first = await until('quota and account from the ACP worker', () => f.node.last('usage.windows'))
-  assert.equal(first.name, 'me@example.com')
+  assert.equal(first.name, 'Google AI Ultra')
+  assert.equal(first.account_label, 'me@example.com')
   assert.equal(first.windows[0].used_percent, 25)
   const [pid] = f.starts()
   await waitForWorkerExit(pid)
@@ -337,7 +374,8 @@ test('with the account known, agy usage --json replaces a cold ACP worker for qu
   clock.advanceMs = 16 * 60_000
   await refreshOnHubReconnect(node)
   const report = await until('quota from agy usage --json', () => node.last('usage.windows')?.windows?.[0]?.used_percent === 60 && node.last('usage.windows'))
-  assert.equal(report.name, 'me@example.com')
+  assert.equal(report.name, 'Google AI Ultra')
+  assert.equal(report.account_label, 'me@example.com')
   assert.equal(report.plan, 'Google AI Ultra')
   assert.equal(report.account_key, first.account_key)
   assert.deepEqual(report.windows, [
@@ -358,7 +396,7 @@ test('a changed sign-in or a stale account reads through ACP, never an anonymous
   writeFileSync(join(home, 'user-status.json'), JSON.stringify({ userStatus: { email: 'other@example.com' } }))
   clock.advanceMs = 16 * 60_000
   await refreshOnHubReconnect(node)
-  await until('quota from a new ACP worker', () => node.last('usage.windows')?.name === 'other@example.com')
+  await until('quota from a new ACP worker', () => node.last('usage.windows')?.account_label === 'other@example.com')
   assert.equal(starts().length, 2)
   assert.deepEqual(cliCalls(), [])
   await waitForWorkerExit(starts()[1])
@@ -417,4 +455,272 @@ test('refreshUsageWindows never selects a guest worker after a guest turn or hub
   const guestCalls = calls().filter((c) => c.worker === guestPid)
   assert.deepEqual(guestCalls, [], 'guest worker must never be used for owner usage-window native calls')
   assert.equal(node.last('usage.windows'), undefined)
+})
+
+test('refreshUsageWindows and launchers.check never poll non-native OAuth wrapper channels for runtime:agy quota', async (t) => {
+  const { home, node, calls, starts } = await fixture(t, ['usage_windows'], { usageWindowsEveryMs: 0 })
+  const workDir = join(home, 'work-repo')
+  mkdirSync(workDir, { recursive: true })
+  const wrapperChannel = {
+    id: 'agy-work',
+    auth_mode: 'oauth',
+    rev: 'rev-work-1',
+    env: { AGY_ACCOUNT: 'work' },
+  }
+
+  const started = await node.peer.call('session.start', {
+    cwd: workDir,
+    assistant: true,
+    channel: wrapperChannel,
+  })
+  const sid = started.session.session_id
+  await node.peer.call('session.send', {
+    session_id: sid,
+    assistant: true,
+    channel: wrapperChannel,
+    text: 'hello from wrapper account',
+  })
+  await until('wrapper turn completed', () => node.last('runtime.sessions')?.sessions?.some((s) => s.session_id === sid && s.status !== 'working'))
+  await refreshOnHubReconnect(node)
+
+  const wrapperCheck = await node.peer.call('launchers.check', {
+    cwd: workDir,
+    prompt: 'Reply with OK',
+    channel: wrapperChannel,
+    refresh_quota: true,
+  })
+  assert.equal(wrapperCheck.ok, true)
+  assert.equal(wrapperCheck.quota_refreshed, false)
+
+  const wrapperPids = new Set(starts())
+  assert.ok(wrapperPids.size > 0, 'wrapper workers started')
+  assert.deepEqual(calls(), [], 'non-native OAuth wrapper workers must never be queried for runtime:agy quota')
+  assert.equal(node.last('usage.windows'), undefined)
+
+  // Native OAuth check still refreshes runtime:agy quota using a native worker, never the live wrapper worker.
+  const nativeCheck = await node.peer.call('launchers.check', {
+    cwd: home,
+    prompt: 'Reply with OK',
+    refresh_quota: true,
+  })
+  assert.equal(nativeCheck.ok, true)
+  assert.equal(nativeCheck.quota_refreshed, true)
+  assert.equal(node.last('usage.windows')?.windows?.[0]?.used_percent, 25)
+  assert.ok(calls().length > 0)
+  for (const call of calls()) {
+    assert.equal(wrapperPids.has(call.worker), false, `native quota call unexpectedly hit wrapper worker ${call.worker}`)
+  }
+})
+
+test('a quota without GetUserStatus expires on sign-in change after worker exit', async t => {
+  let stamp = 'first'
+  const { home, node, starts, calls } = await fixture(t, ['usage_windows'], {
+    sharedAcpIdleMs: 150, credentialCheckMs: 60_000, readCredentialStamp: async () => stamp,
+  })
+  const check = () => node.peer.call('launchers.check', { cwd: home, prompt: 'Reply OK', refresh_quota: true })
+  assert.equal((await check()).quota_refreshed, true)
+  await waitForWorkerExit(starts().at(-1))
+  stamp = 'second'
+  writeFileSync(join(home, 'user-status.json'), JSON.stringify({ userStatus: { email: 'second@example.com' } }))
+  assert.equal((await check()).quota_refreshed, true)
+  assert.equal(calls().filter(c => c.method === 'RetrieveUserQuotaSummary').length, 2)
+  assert.equal(node.last('usage.windows').account_label, 'second@example.com')
+})
+
+test('hub reconnect checks the sign-in before replaying a fresh quota', async t => {
+  let stamp = 'first'
+  const { home, node } = await fixture(t, ['usage_windows'], {
+    credentialCheckMs: 60_000, readCredentialStamp: async () => stamp,
+  })
+  writeFileSync(join(home, 'user-status.json'), JSON.stringify({ userStatus: { email: 'first@example.com' } }))
+  await node.peer.call('launchers.check', { cwd: home, prompt: 'Reply OK', refresh_quota: true })
+  assert.equal(node.last('usage.windows').account_label, 'first@example.com')
+  stamp = 'second'
+  await refreshOnHubReconnect(node)
+  assert.equal(node.all('usage.windows').length, 1)
+})
+
+test('a sign-in change during the quota request discards the result without a credential poll', async t => {
+  let stamp = 'first'
+  const { home, node } = await fixture(t, ['usage_windows'], {
+    credentialCheckMs: 0, readCredentialStamp: async () => stamp,
+  })
+  writeFileSync(join(home, 'quota-hold'), '1')
+  const check = node.peer.call('launchers.check', { cwd: home, prompt: 'Reply OK', refresh_quota: true })
+  await until('first quota is pending', () => existsSync(join(home, 'quota-held')))
+  stamp = 'second'
+  rmSync(join(home, 'quota-hold'))
+  assert.equal((await check).quota_refreshed, false)
+  assert.equal(node.last('usage.windows'), undefined)
+})
+
+test('quota_refreshed cannot acknowledge an earlier sign-in after the check prompt returns', async t => {
+  let stamp = 'first'
+  const { home, node, runtime } = await fixture(t, ['usage_windows'], {
+    credentialCheckMs: 0, readCredentialStamp: async () => stamp,
+  })
+  writeFileSync(join(home, 'prompt-hold'), '1')
+  const check = node.peer.call('launchers.check', { cwd: home, prompt: 'Reply OK', refresh_quota: true })
+  await until('prompt after quota', () => existsSync(join(home, 'prompt-held')))
+  assert.ok(node.last('usage.windows'))
+  stamp = 'second'
+  await runtime._checkCredentials(true)
+  rmSync(join(home, 'prompt-hold'))
+  assert.equal((await check).quota_refreshed, false)
+})
+
+test('account switch invalidates cached usage windows within 30s for both live and idle workers', async (t) => {
+  const stamp = { value: 'file:account:a keychain:off' }
+  const { home, node, quotaFile, starts } = await fixture(t, ['usage_windows'], {
+    usageWindowsEveryMs: 0,
+    sharedAcpIdleMs: 250,
+    credentialCheckMs: 60_000,
+    readCredentialStamp: async () => stamp.value,
+  })
+  writeFileSync(quotaFile, JSON.stringify({ buckets: [
+    { bucketId: '3p-5h', window: '18000s', remainingFraction: 0.25, resetTime: '2099-01-01T00:00:00Z' },
+  ] }))
+  writeFileSync(join(home, 'user-status.json'), JSON.stringify({ userStatus: { email: 'a@example.com' } }))
+
+  const checkA = await node.peer.call('launchers.check', { cwd: home, prompt: 'Reply with OK', refresh_quota: true })
+  assert.equal(checkA.ok, true)
+  assert.equal(checkA.quota_refreshed, true)
+  assert.equal(node.last('usage.windows')?.account_label, 'a@example.com')
+  assert.equal(node.last('usage.windows')?.windows?.[0]?.used_percent, 75)
+
+  // Switch accounts while worker A is still live and immediately refresh quota within 30s.
+  stamp.value = 'file:account:b keychain:off'
+  writeFileSync(quotaFile, JSON.stringify({ buckets: [
+    { bucketId: '3p-5h', window: '18000s', remainingFraction: 0.75, resetTime: '2099-01-01T00:00:00Z' },
+  ] }))
+  writeFileSync(join(home, 'user-status.json'), JSON.stringify({ userStatus: { email: 'b@example.com' } }))
+
+  const checkB = await node.peer.call('launchers.check', { cwd: home, prompt: 'Reply with OK', refresh_quota: true })
+  assert.equal(checkB.ok, true)
+  assert.equal(checkB.quota_refreshed, true)
+  assert.equal(node.last('usage.windows')?.account_label, 'b@example.com')
+  assert.equal(node.last('usage.windows')?.windows?.[0]?.used_percent, 25)
+
+  // Let worker B exit idle, switch to Account C on disk, and immediately refresh quota within 30s.
+  const workerB = starts().at(-1)
+  await waitForWorkerExit(workerB)
+  stamp.value = 'file:account:c keychain:off'
+  writeFileSync(quotaFile, JSON.stringify({ buckets: [
+    { bucketId: '3p-5h', window: '18000s', remainingFraction: 0.5, resetTime: '2099-01-01T00:00:00Z' },
+  ] }))
+  writeFileSync(join(home, 'user-status.json'), JSON.stringify({ userStatus: { email: 'c@example.com' } }))
+
+  const checkC = await node.peer.call('launchers.check', { cwd: home, prompt: 'Reply with OK', refresh_quota: true })
+  assert.equal(checkC.ok, true)
+  assert.equal(checkC.quota_refreshed, true)
+  assert.equal(node.last('usage.windows')?.account_label, 'c@example.com')
+  assert.equal(node.last('usage.windows')?.windows?.[0]?.used_percent, 50)
+
+  // Rapidly switch back to retired Account A within reversionGuardMs after worker C exits idle.
+  const workerC = starts().at(-1)
+  await waitForWorkerExit(workerC)
+  stamp.value = 'file:account:a keychain:off'
+  writeFileSync(quotaFile, JSON.stringify({ buckets: [
+    { bucketId: '3p-5h', window: '18000s', remainingFraction: 0.25, resetTime: '2099-01-01T00:00:00Z' },
+  ] }))
+  writeFileSync(join(home, 'user-status.json'), JSON.stringify({ userStatus: { email: 'a@example.com' } }))
+
+  const checkBackA = await node.peer.call('launchers.check', { cwd: home, prompt: 'Reply with OK', refresh_quota: true })
+  assert.equal(checkBackA.ok, true)
+  assert.equal(checkBackA.quota_refreshed, true)
+  assert.equal(node.last('usage.windows')?.account_label, 'a@example.com')
+  assert.equal(node.last('usage.windows')?.windows?.[0]?.used_percent, 75)
+})
+
+test('in-flight usage window response from a retired account is discarded after sign-in switch', async (t) => {
+  const stamp = { value: 'file:account:a keychain:off' }
+  const { home, node, runtime, quotaFile } = await fixture(t, ['usage_windows'], {
+    usageWindowsEveryMs: 0,
+    sharedAcpIdleMs: 60_000,
+    readCredentialStamp: async () => stamp.value,
+  })
+  writeFileSync(quotaFile, JSON.stringify({ buckets: [
+    { bucketId: '3p-5h', window: '18000s', remainingFraction: 0.1, resetTime: '2099-01-01T00:00:00Z' },
+  ] }))
+  writeFileSync(join(home, 'user-status.json'), JSON.stringify({ userStatus: { email: 'a@example.com' } }))
+
+  // Start worker A via a non-quota check so its credential stamp is recorded as account A without caching usage windows.
+  const warm = await node.peer.call('launchers.check', { cwd: home, prompt: 'Reply with OK' })
+  assert.equal(warm.ok, true)
+  assert.equal(node.last('usage.windows'), undefined)
+  await runtime._checkCredentials(true)
+
+  // Hold Account A's RetrieveUserQuotaSummary in flight, then switch to Account B before it returns.
+  writeFileSync(join(home, 'quota-hold'), '1')
+  writeNativeTranscript(home)
+  await refreshOnHubReconnect(node)
+  await until('account A quota request is in flight', () => existsSync(join(home, 'quota-held')))
+
+  stamp.value = 'file:account:b keychain:off'
+  await runtime._checkCredentials(true)
+  rmSync(join(home, 'quota-hold'), { force: true })
+  await new Promise((resolve) => setTimeout(resolve, 120))
+
+  assert.equal(node.last('usage.windows'), undefined, 'stale account A quota response must be discarded')
+
+  // Subsequent refresh for Account B succeeds cleanly and publishes Account B's quota.
+  writeFileSync(quotaFile, JSON.stringify({ buckets: [
+    { bucketId: '3p-5h', window: '18000s', remainingFraction: 0.75, resetTime: '2099-01-01T00:00:00Z' },
+  ] }))
+  writeFileSync(join(home, 'user-status.json'), JSON.stringify({ userStatus: { email: 'b@example.com' } }))
+  const checkB = await node.peer.call('launchers.check', { cwd: home, prompt: 'Reply with OK', refresh_quota: true })
+  assert.equal(checkB.ok, true)
+  assert.equal(checkB.quota_refreshed, true)
+  assert.equal(node.last('usage.windows')?.account_label, 'b@example.com')
+  assert.equal(node.last('usage.windows')?.windows?.[0]?.used_percent, 25)
+})
+
+test('runtime.binary_update clears model-discovery backoffs, channel catalogs, and usage --json 24h blacklist', async (t) => {
+  const { home, node, starts, cliCalls, clock } = await knownAccount(t, { catalogEveryMs: 60_000 })
+
+  // 1. Trigger v1 usage --json unsupported refusal (sets 24h usageCliRetryAt blacklist) via idle reconnect.
+  clock.advanceMs = 16 * 60_000
+  const reports1 = node.all('usage.windows').length
+  await refreshOnHubReconnect(node)
+  await until('v1 falls back from usage --json to ACP', () => node.all('usage.windows').length > reports1)
+  assert.equal(cliCalls().length, 1)
+  assert.equal(starts().length, 2)
+  await waitForWorkerExit(starts()[1])
+
+  // 2. Make v1 `agy models` fail so both defaultCatalog and a non-default OAuth channel catalog enter backoff.
+  const wrapperChannel = { id: 'agy-work', auth_mode: 'oauth', rev: 'rev-1', env: { AGY_ACCOUNT: 'work' } }
+  writeFileSync(join(home, 'models-error'), 'v1 binary models failed\n')
+  await assert.rejects(
+    () => node.peer.call('launchers.models', { refresh: true }),
+    /v1 binary models failed/,
+  )
+  await assert.rejects(
+    () => node.peer.call('launchers.models', { refresh: true, channel: wrapperChannel }),
+    /v1 binary models failed/,
+  )
+
+  // 3. Upgrade live via runtime.binary_update to v2 which succeeds on models and supports `usage --json`.
+  rmSync(join(home, 'models-error'), { force: true })
+  writeFileSync(join(home, 'usage-cli.json'), CLI_ANSWER)
+  const binaryV2 = join(home, 'fake-agy-v2')
+  writeFileSync(binaryV2, `#!/bin/sh\nFAKE_AGY_MODELS='v2-model\tV2 Model' exec '${process.execPath}' '${FAKE}' '${home}' "$@"\n`)
+  chmodSync(binaryV2, 0o700)
+
+  const updated = await node.peer.call('runtime.binary_update', { path: binaryV2 })
+  assert.equal(updated.ok, true)
+
+  // 4. Non-forced launchers.models on both default and channel catalogs must immediately discover v2 models.
+  const defModels = await node.peer.call('launchers.models', {})
+  assert.equal(defModels.models.some((m) => m.id === 'v2-model'), true, `expected v2-model in default catalog, got ${JSON.stringify(defModels.models)}`)
+  const chModels = await node.peer.call('launchers.models', { channel: wrapperChannel })
+  assert.equal(chModels.models.some((m) => m.id === 'v2-model'), true, `expected v2-model in channel catalog, got ${JSON.stringify(chModels.models)}`)
+
+  // 5. After 16m TTL (still well inside 24h usageCliRetryMs), quota refresh must use v2's `agy usage --json` without spawning an ACP worker.
+  clock.advanceMs += 16 * 60_000
+  writeNativeTranscript(home, new Date(Date.now()))
+  await refreshOnHubReconnect(node)
+  const report2 = await until('v2 quota via usage --json', () => node.last('usage.windows')?.windows?.[0]?.used_percent === 60 && node.last('usage.windows'))
+  assert.equal(report2.windows[0].used_percent, 60)
+  assert.ok(cliCalls().length >= 2, `v2 usage --json should be retried immediately after binary_update, calls=${cliCalls().length}`)
+  assert.equal(starts().length, 2, 'v2 usage --json should avoid spawning a cold ACP worker')
 })

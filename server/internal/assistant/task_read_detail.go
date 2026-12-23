@@ -10,11 +10,13 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
+	"github.com/nwverse/persona/server/internal/assistant/task/gates"
 	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 type taskDetails struct {
@@ -26,40 +28,55 @@ type taskDetails struct {
 	Decisions []db.TodoDecisionRow           `json:"decisions"`
 	Links     []assistantwire.TaskLinkRecord `json:"links,omitempty"`
 	Gates     []assistantwire.TaskGateRecord `json:"gates,omitempty"`
+	Blocks    []assistantwire.TaskDependent  `json:"blocks,omitempty"` // open tasks waiting for this one (#26743)
 	Handoffs  []TodoContextHandoff           `json:"handoffs,omitempty"`
 }
 
 type taskDetailRow struct {
 	assistantwire.TaskSummary
-	Notes           string                         `json:"notes"`
-	CreatedAt       time.Time                      `json:"created_at"`
-	Origin          string                         `json:"origin,omitempty"`
-	PlanID          string                         `json:"plan_id,omitempty"`
-	DoneAt          *time.Time                     `json:"done_at"`
-	DoneBy          string                         `json:"done_by,omitempty"`
-	DoneReason      string                         `json:"done_reason,omitempty"`
-	CancelledAt     *time.Time                     `json:"cancelled_at,omitempty"`
-	CancelledReason string                         `json:"cancelled_reason,omitempty"`
-	ReopenedAt      *time.Time                     `json:"reopened_at,omitempty"`
-	SeenAt          *time.Time                     `json:"seen_at,omitempty"`
-	StartError      string                         `json:"start_error,omitempty"`
-	StartFailure    *startfailure.Failure          `json:"start_failure,omitempty"`
-	RetryWith       []string                       `json:"retry_with,omitempty"`
-	Quiet           bool                           `json:"quiet"`
-	Agents          []TodoAgent                    `json:"agents"`
-	Images          []TodoImage                    `json:"images,omitempty"`
-	Brief           *TaskBrief                     `json:"brief,omitempty"`
-	Supervision     *Supervision                   `json:"supervision,omitempty"`
-	Ask             *todoAsk                       `json:"ask,omitempty"`
-	DecisionReview  *decisionReview                `json:"decision_review,omitempty"`
-	Delivery        *TodoDelivery                  `json:"delivery,omitempty"`
-	Check           *TodoCheck                     `json:"check,omitempty"`
-	ResultReport    *taskResultReport              `json:"result_report,omitempty"`
-	Stage           string                         `json:"stage,omitempty"`
-	StageKind       string                         `json:"stage_kind,omitempty"`
-	RuntimePhase    assistantwire.TaskPhase        `json:"runtime_phase,omitempty"`
-	WaitState       *assistantwire.TaskWaitState   `json:"wait_state,omitempty"`
-	ExternalRun     *assistantwire.TaskExternalRun `json:"external_run,omitempty"`
+	Notes           string                           `json:"notes"`
+	Origin          string                           `json:"origin,omitempty"`
+	PlanID          string                           `json:"plan_id,omitempty"`
+	DoneBy          string                           `json:"done_by,omitempty"`
+	DoneReason      string                           `json:"done_reason,omitempty"`
+	CancelledReason string                           `json:"cancelled_reason,omitempty"`
+	ReopenedAt      *time.Time                       `json:"reopened_at,omitempty"`
+	StartError      string                           `json:"start_error,omitempty"`
+	StartFailure    *startfailure.Failure            `json:"start_failure,omitempty"`
+	RetryWith       []string                         `json:"retry_with,omitempty"`
+	PlannedRun      *assistantwire.TaskPlannedRun    `json:"planned_run,omitempty"`
+	Quiet           bool                             `json:"quiet"` // always present: strict detail decoders require the key, even when false
+	Agents          []TodoAgent                      `json:"agents"`
+	Images          []TodoImage                      `json:"images,omitempty"`
+	Brief           *TaskBrief                       `json:"brief,omitempty"`
+	Supervision     *Supervision                     `json:"supervision,omitempty"`
+	Ask             *todoAsk                         `json:"ask,omitempty"`
+	DecisionReview  *decisionReview                  `json:"decision_review,omitempty"`
+	DecisionLater   *assistantwire.TodoDecisionLater `json:"decision_later,omitempty"`
+	Delivery        *TodoDelivery                    `json:"delivery,omitempty"`
+	Check           *TodoCheck                       `json:"check,omitempty"`
+	ResultReport    *taskResultReport                `json:"result_report,omitempty"`
+	Stage           string                           `json:"stage,omitempty"`
+	StageKind       string                           `json:"stage_kind,omitempty"`
+	RuntimePhase    assistantwire.TaskPhase          `json:"runtime_phase,omitempty"`
+	WaitState       *assistantwire.TaskWaitState     `json:"wait_state,omitempty"`
+	ExternalRun     *assistantwire.TaskExternalRun   `json:"external_run,omitempty"`
+}
+
+// waitingCardRow is a detail row with its long parts cut as fields=list cuts them (todoListRow).
+type waitingCardRow struct {
+	taskDetailRow
+	Notes        struct{}             `json:"notes,omitzero"`
+	NotesPreview string               `json:"notes_preview,omitempty"`
+	Brief        *todoListBrief       `json:"brief,omitempty"`
+	Supervision  *todoListSupervision `json:"supervision,omitempty"`
+}
+
+// waitingCard is row's whole detail row and the short one its card carries in the list (assistantwire.WaitingCard).
+func (s *Service) waitingCard(ctx context.Context, row listedTodo) (taskDetailRow, waitingCardRow) {
+	row.Todo, row.ResultReport = s.withBrief(row.Todo), s.taskResultReport(ctx, row.Todo)
+	detail, short := taskDetailOf(row, false), row.listRow()
+	return detail, waitingCardRow{taskDetailRow: detail, NotesPreview: short.NotesPreview, Brief: short.Brief, Supervision: short.Supervision}
 }
 
 // taskStartFailureOf is t's start failure for the task page (startfailure) and the launchers suggested instead, or nil.
@@ -73,6 +90,19 @@ func (s *Service) taskStartFailureOf(ctx context.Context, t Todo) (*startfailure
 	}
 	f, with := startfailure.Of(t.StartError, pt.ErrorCode, pt.ErrorArgs, s.machineName(pt.Machine), pt.RetryWith, t.failedStart(), t.Origin != "")
 	return f.SignedInAgain(ctx, s.models(), pt.Machine, t.DoneAt), with // Retry once signed in there again (#24471)
+}
+
+// taskPlannedRun is who t's started plan names for it while no Agent has worked on it (TaskPlannedRun), or nil.
+func (s *Service) taskPlannedRun(ctx context.Context, t Todo) *assistantwire.TaskPlannedRun {
+	worked := func(a TodoAgent) bool { return a.StartError == "" && a.DismissedAt == nil }
+	if t.Cancelled() || t.DoneAt != nil && t.StartError == "" || slices.ContainsFunc(t.Agents, worked) {
+		return nil
+	}
+	task, err := s.readinessPlan(ctx, t)
+	if err != nil {
+		s.logf("task %s: who its plan names: %v", t.ID, err)
+	}
+	return taskview.PlannedRun(task.Resolved)
 }
 
 func writeTaskNotFound(w http.ResponseWriter) {
@@ -120,6 +150,7 @@ func (s *Service) readTaskDetail(w http.ResponseWriter, r *http.Request) {
 	if !ext {
 		// why its Agent did not start, by code, and what Retry can do (#24265): the task page's card
 		result.Task.StartFailure, result.Task.RetryWith = s.taskStartFailureOf(ctx, t.Todo)
+		result.Task.PlannedRun = s.taskPlannedRun(ctx, t.Todo)
 	}
 	if fullRole(r) {
 		if err := s.readTaskRecords(ctx, id, &result); err != nil {
@@ -148,14 +179,17 @@ func taskCriteria(t Todo) []BriefCriterion {
 
 func taskDetailOf(t listedTodo, ext bool) taskDetailRow {
 	row := taskDetailRow{
-		TaskSummary: *t.taskSummary, Notes: t.Notes, CreatedAt: t.CreatedAt, Origin: t.Origin, PlanID: t.PlanID, DoneAt: t.DoneAt,
-		DoneBy: t.DoneBy, DoneReason: t.DoneReason, CancelledAt: t.CancelledAt, CancelledReason: t.CancelledReason,
-		ReopenedAt: t.ReopenedAt, SeenAt: t.SeenAt, StartError: t.StartError, Quiet: t.Quiet,
+		TaskSummary: *t.taskSummary, Notes: t.Notes, Origin: t.Origin, PlanID: t.PlanID,
+		DoneBy: t.DoneBy, DoneReason: t.DoneReason, CancelledReason: t.CancelledReason,
+		ReopenedAt: t.ReopenedAt, StartError: t.StartError, Quiet: t.Quiet,
 		Agents: nonNilSlice(t.Agents), Brief: t.Brief, Supervision: t.Supervision,
 		Stage: t.Stage, StageKind: t.StageKind, RuntimePhase: t.Phase, WaitState: t.WaitState,
 		Ask: t.Ask, DecisionReview: t.DecisionReview, Delivery: t.Delivery, Check: t.Check, ResultReport: t.ResultReport, ExternalRun: taskview.ExternalRun(t.ExternalRun),
 	}
+	// The detail neighborhood resolves direction with the sibling-aware pass; override the summary's pass with it.
+	row.EffectiveDirectionID, row.EffectiveDirectionName = wireids.ConversationID(t.EffectiveDirectionID), t.EffectiveDirectionName
 	if !ext {
+		row.DecisionLater = t.DecisionLater
 		row.Images = slices.Clone(t.Images)
 		for i := range row.Images {
 			row.Images[i].URL = "/api/v1/tasks/" + url.PathEscape(t.ID) + "/images/" + url.PathEscape(row.Images[i].ID) +
@@ -175,7 +209,7 @@ func (s *Service) readTaskRecords(ctx context.Context, id string, out *taskDetai
 	if err != nil {
 		return err
 	}
-	out.Gates = gates
+	out.Gates, out.Blocks = gates, s.readTaskBlocks(ctx, id)
 	if s.todoHandoffDB() != nil {
 		out.Handoffs, err = s.listTodoContextHandoffs(ctx, id)
 	}
@@ -187,21 +221,27 @@ func (s *Service) readTaskGates(ctx context.Context, id string) ([]assistantwire
 	if err != nil {
 		return nil, err
 	}
-	gates := make([]assistantwire.TaskGateRecord, 0, len(rows))
+	records := make([]assistantwire.TaskGateRecord, 0, len(rows))
 	for _, row := range rows {
-		gates = append(gates, taskGateRecord(row))
+		records = append(records, gates.Record(row))
 	}
-	return gates, nil
+	return taskview.NameGateTargets(records, s.resolveBlockerTodos(ctx, taskview.TodoDoneTargets(len(rows), func(i int) (string, string, string, string) {
+		return rows[i].TodoID, rows[i].Kind, rows[i].TargetRef, rows[i].State
+	}))), nil
 }
 
-func taskGateRecord(g db.TodoBlockerRow) assistantwire.TaskGateRecord {
-	gate := assistantwire.TaskGateRecord{
-		ID: assistantwire.TodoBlockerID(g.ID), Kind: assistantwire.TaskGateKind(g.Kind), Target: g.TargetRef,
-		Condition: assistantwire.TaskGateCondition(g.ConditionJSON), State: assistantwire.TaskGateState(g.State), EdgeEpoch: g.EdgeEpoch,
-		CreatedAt: g.CreatedAt, UpdatedAt: g.UpdatedAt,
+// readTaskBlocks is the open tasks waiting for task id to be done, for its page's Blocks (#26743).
+func (s *Service) readTaskBlocks(ctx context.Context, id string) []assistantwire.TaskDependent {
+	st := s.todoBlockerDB()
+	if st == nil {
+		return nil
 	}
-	if g.ResolvedAt != nil {
-		gate.ResolvedAt = *g.ResolvedAt
+	rows, err := st.ListActiveTodoBlockersByTarget(ctx, id)
+	if err != nil {
+		s.logf("task %s: what waits for it: %v", id, err)
 	}
-	return gate
+	return taskview.Dependents(len(rows), func(i int) (string, string) { return rows[i].TodoID, rows[i].Kind }, func(id string) (string, bool) {
+		t, ok := s.todoNow(id)
+		return t.Title, ok && t.DoneAt == nil
+	})
 }

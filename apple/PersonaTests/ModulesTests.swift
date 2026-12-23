@@ -13,7 +13,8 @@ struct ModulesTests {
     }
 
     @Test func theListRegistersWithoutProblems() {
-        let all = ModuleRegistry<PersonaHostApp>(modules: Modules.builtIn, isEnabled: { _ in true })
+        let all = ModuleRegistry<PersonaHostApp>(modules: Modules.builtIn, isEnabled: { _ in true },
+            hub: HubModules(hello: ["modules"] + Modules.builtIn.compactMap { $0.descriptor.feature }))
         #expect(all.problems.isEmpty)
         #expect(all.active.map(\.id) == ["glasses", "screen-share", "health", "voice", "weekly-review"])
         #expect(Modules.registry.problems.isEmpty)
@@ -31,7 +32,7 @@ struct ModulesTests {
         #expect(off.composerAction(id: "glasses") == nil)
         let sources = PromptItems.attachments(camera: true, modules: off.composerActions).map(\.id)
         #expect(sources == ["photo", "camera", "file"])
-        let rows = AttachMoreSection.common(camera: {}, scan: {}, modules: off.composerActions, open: { _ in }, mention: {}).flatMap(\.rows).map(\.id)
+        let rows = AttachMenuSection.common(camera: {}, scan: {}, modules: off.composerActions, open: { _ in }, mention: { _ in }).flatMap(\.rows).map(\.id)
         #expect(!rows.contains("attach-glasses"))
         #expect(rows == ["composer-menu-camera", "composer-menu-scan", "composer-menu-mention"])
     }
@@ -44,7 +45,7 @@ struct ModulesTests {
         if case .symbol(let name) = sources[2].icon { #expect(name == Theme.Icon.glasses) } else { Issue.record("not a symbol") }
         #expect(sources[2].name == String(localized: "Glasses Photo"))
         var opened: [String] = []
-        let rows = AttachMoreSection.common(camera: {}, scan: {}, modules: on.composerActions, open: { opened.append($0.id) }, mention: {}).flatMap(\.rows)
+        let rows = AttachMenuSection.common(camera: {}, scan: {}, modules: on.composerActions, open: { opened.append($0.id) }, mention: { _ in }).flatMap(\.rows)
         #expect(rows.map(\.id) == ["composer-menu-camera", "composer-menu-scan", "attach-glasses", "composer-menu-mention"])
         let glasses = rows[2]
         #expect(glasses.title == String(localized: "Glasses Photo"))
@@ -118,10 +119,53 @@ struct ModulesTests {
     }
 
     @Test func healthOnServesItsPage() {
-        let on = ModuleRegistry<PersonaHostApp>(modules: Modules.builtIn, isEnabled: { $0.descriptor.id == "health" })
+        let on = ModuleRegistry<PersonaHostApp>(modules: Modules.builtIn, isEnabled: { $0.descriptor.id == "health" },
+            hub: HubModules(hello: ["modules", "module.health"]))
         #expect(on.problems.isEmpty)
         #expect(on.shellPages.map(\.id) == [SidebarRoute.healthPage])
         #expect(on.shellPage(id: SidebarRoute.healthPage)?.module == "health")
+    }
+
+    @Test func optedInModulesNeverInheritCachedGrants() {
+        withDefaults { d in
+            let state = ModuleState(group: "home", defaults: d, isEnabled: { $0.descriptor.id == "health" })
+            let both: Set<String> = ["modules", "module.health", "module.recording"]
+            state.heard(both, from: "home", isHub: true, defaults: d)
+            #expect(state.registry.isActive("health") && RecordingAllowance(hub: state.registry.hub).offersWrites)
+            let cold = ModuleState(group: "home", defaults: d, isEnabled: { $0.descriptor.id == "health" })
+            #expect(!cold.registry.isActive("health") && !RecordingAllowance(hub: cold.registry.hub).offersWrites)
+            state.heard([], from: "home", isHub: true, defaults: d)
+            #expect(!state.registry.isActive("health") && !RecordingAllowance(hub: state.registry.hub).offersWrites)
+            state.heard(both, from: "home", isHub: true, defaults: d)
+            #expect(state.registry.isActive("health") && RecordingAllowance(hub: state.registry.hub).offersWrites)
+        }
+    }
+
+    @Test func weeklyReviewOnlyRunsWithItsOwnLiveGrant() {
+        let descriptor = WeeklyReviewModule().descriptor
+        #expect(descriptor.feature == "module.weekly-review" && descriptor.requiresLiveHello)
+        withDefaults { d in
+            let state = ModuleState(group: "home", defaults: d, isEnabled: { _ in true })
+            let both: Set<String> = ["modules", "module.weekly-review", "module.external-review"]
+            #expect(!state.registry.isActive(descriptor.id))
+            state.heard(both, from: "other", isHub: false, defaults: d)
+            #expect(!state.registry.isActive(descriptor.id))
+            for (flags, on) in [(["modules"], false), (["modules", "module.external-review"], false),
+                                (["modules", "module.weekly-review"], true), (Array(both), true),
+                                ([], false), (Array(both), true), (["module.weekly-review"], false),
+                                (["file_upload"], false), (Array(both), true), (["modules"], false)] {
+                state.heard(Set(flags), from: "home", isHub: true, defaults: d)
+                #expect(state.registry.isActive(descriptor.id) == on)
+                #expect((state.registry.capability((any ReviewMeetingCall).self) != nil) == on)
+                #expect(state.registry.settingsEntry(id: WeeklyReviewModule.page) != nil, "History still has a destination")
+                if !flags.isEmpty && !flags.contains("modules") { #expect(state.registry.isActive("voice")) }
+                if on {
+                    let cold = ModuleState(group: "home", defaults: d, isEnabled: { _ in true })
+                    #expect(!cold.registry.isActive(descriptor.id))
+                    #expect(cold.registry.capability((any ReviewMeetingCall).self) == nil)
+                }
+            }
+        }
     }
 
     @Test func healthFollowsItsHubFlag() {
@@ -129,7 +173,7 @@ struct ModulesTests {
         withDefaults { d in
             let s = ModuleState(group: "home", defaults: d, isEnabled: { $0.descriptor.id == "health" })
             s.heard(["file_upload"], from: "home", isHub: true, defaults: d)
-            #expect(s.registry.isActive("health"), "an older hub leaves it on")
+            #expect(!s.registry.isActive("health"), "no explicit grant")
             s.heard(["modules", "module.health"], from: "home", isHub: true, defaults: d)
             #expect(s.registry.shellPage(id: SidebarRoute.healthPage) != nil)
             s.heard(["modules", "module.screen-share"], from: "home", isHub: true, defaults: d)
@@ -193,9 +237,9 @@ struct ModulesTests {
         withDefaults { d in
             let s = ModuleState(group: "home", defaults: d, isEnabled: { $0.descriptor.id == "voice" })
             @MainActor func allowance() -> RecordingAllowance { RecordingAllowance(hub: s.registry.hub) }
-            #expect(allowance() == .on, "nothing heard yet")
+            #expect(allowance() == .off, "nothing heard yet")
             s.heard(["file_upload"], from: "home", isHub: true, defaults: d)
-            #expect(allowance() == .on, "an older hub leaves it on")
+            #expect(allowance() == .off, "no explicit grant")
             s.heard(["modules", "module.recording"], from: "home", isHub: true, defaults: d)
             #expect(allowance() == .on)
             s.heard(["modules", "module.voice"], from: "home", isHub: true, defaults: d)
@@ -211,7 +255,7 @@ struct ModulesTests {
             #expect(allowance() == .off)
             // The remembered answer, before the next launch's hello.
             #expect(RecordingAllowance(hub: HubModuleMemory.remembered("work", in: d)) == .off)
-            #expect(RecordingAllowance(hub: HubModuleMemory.remembered("home", in: d)) == .on)
+            #expect(RecordingAllowance(hub: HubModuleMemory.remembered("home", in: d)) == .off)
         }
     }
 

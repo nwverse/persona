@@ -34,7 +34,7 @@ func (s *Service) agyReaderSpace(ctx context.Context, machine, recipient string)
 	}
 	row, ok := s.session(ctx, machine, recipient)
 	row.MachineID = machine
-	if !ok || !s.isAssistantRow(row) || s.isLogicalOfflineRow(row) || row.IsDeleted() || row.Archived || row.HiddenByDirectory() || !s.assistantCaller(ctx, machine, recipient) {
+	if !ok || !s.isAssistantRow(row) || s.logicalHistory().IsLogicalOfflineRow(row) || row.IsDeleted() || row.Archived || row.HiddenByDirectory() || !s.assistantCaller(ctx, machine, recipient) {
 		return "", false
 	}
 	// Meeting rooms and reply handoffs have a dedicated dispatcher ahead of ordinary tool calls.
@@ -136,7 +136,7 @@ func (s *Service) agyCandidatesLocked(todo string, ref unlinkedPane, dir, space 
 	}
 	var rows []proto.Session
 	for _, c := range list {
-		if c.Agent != "agy" || c.SourceKind != proto.SourceRuntime || c.PaneID != "" || c.AgentSurface == "desktop" || s.isAssistantRow(c) ||
+		if c.Agent != "agy" || c.SourceKind != proto.SourceRuntime || c.PaneID != "" || c.AgentSurface == "desktop" || s.isAssistantRow(c) || c.IsSubagent ||
 			c.Archived || c.IsDeleted() || c.HiddenByDirectory() || runSpace(c) != space || c.SessionID == "" || c.UpdatedAt.Before(ref.LinkedAt) ||
 			proto.NodeKey(sessionDir(c)) != dir || taken[c.SessionID] || slices.ContainsFunc(c.Aliases(), func(id string) bool { return taken[id] }) {
 			continue

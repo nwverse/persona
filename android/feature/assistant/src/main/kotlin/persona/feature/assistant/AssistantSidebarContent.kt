@@ -12,9 +12,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
 import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
 import persona.core.contracts.api.AssistantManagerChoice
@@ -22,6 +20,7 @@ import persona.core.contracts.api.AssistantManagement
 import persona.core.contracts.api.AssistantConfigUpdate
 import persona.core.contracts.api.AssistantRepository
 import persona.core.contracts.api.AssistantSnapshot
+import persona.core.contracts.api.SidebarNavigationState
 import persona.core.contracts.api.SidebarNavigationStore
 import persona.core.contracts.api.SidebarPrefs
 import persona.core.designsystem.*
@@ -37,8 +36,12 @@ object AssistantSidebarShade {
     const val Inbox = "inbox"
     const val Messages = "messages"
     const val Todos = "todos"
+    const val Tasks = "tasks"
+    const val PersonalTodos = "personal-todos"
     const val Knowledge = "knowledge"
     const val Machines = "machines"
+    const val Terminal = "terminal"
+    const val Published = "published"
     const val Schedule = "schedule"
     const val Health = "health"
     const val None = "none"
@@ -49,6 +52,12 @@ object AssistantSidebarShade {
     /** A domain space's row (#13500). */
     fun space(slug: String) = "space:$slug"
 }
+
+/** Split sidebar navigation for Tasks Kernel: Core Tasks and optional Personal To-dos. */
+data class SidebarTasksSplit(
+    val onCoreTasks: (() -> Unit)? = null,
+    val onPersonalTodos: (() -> Unit)? = null,
+)
 
 /** The Agents list supplies the scroll viewport and places the footer below its Needs You jump. */
 class MergedSidebarContent(
@@ -61,6 +70,41 @@ class MergedSidebarContent(
     val agentsInFront: Boolean,
     val showKnowledge: Boolean,
     val herdrTabNameHubs: Set<String?> = emptySet(),
+    val searchAgentSessions: (suspend (query: String, limit: Int) -> persona.core.contracts.api.AgentSearchResult?)? = null,
+    val onSearchAgentSession: ((Session) -> Unit)? = null,
+)
+
+/** Stable latest-value holders for archive callbacks that outlive the click-time composition (#33698 P1-1). */
+private class SidebarArchiveLatest(
+    val active: State<SessionKey?>,
+    val main: State<SessionKey?>,
+    val previewedSnapshot: State<AssistantSnapshot>,
+    val words: State<ConversationWords>,
+    val conversationTreeEnabled: State<Boolean>,
+    val conversationInFront: State<Boolean>,
+    val onOpen: State<(SessionKey) -> Unit>,
+    val onAction: State<(AssistantSidebarAction) -> Unit>,
+)
+
+@Composable
+private fun rememberSidebarArchiveLatest(
+    active: SessionKey?,
+    mainSession: SessionKey?,
+    previewedSnapshot: AssistantSnapshot,
+    words: ConversationWords,
+    conversationTreeEnabled: Boolean,
+    conversationInFront: Boolean,
+    onOpen: (SessionKey) -> Unit,
+    onAction: (AssistantSidebarAction) -> Unit,
+): SidebarArchiveLatest = SidebarArchiveLatest(
+    active = rememberUpdatedState(active),
+    main = rememberUpdatedState(mainSession),
+    previewedSnapshot = rememberUpdatedState(previewedSnapshot),
+    words = rememberUpdatedState(words),
+    conversationTreeEnabled = rememberUpdatedState(conversationTreeEnabled),
+    conversationInFront = rememberUpdatedState(conversationInFront),
+    onOpen = rememberUpdatedState(onOpen),
+    onAction = rememberUpdatedState(onAction),
 )
 
 /** The real shared history remains available even while a secondary page hides the Assistant root. */
@@ -118,6 +162,11 @@ fun AssistantSidebarContent(
     onOverview: (() -> Unit)? = null,
     overviewCount: Int = 0,
     overviewDot: Boolean = false,
+    tasksSplit: SidebarTasksSplit? = null,
+    onHomeTerminal: (() -> Unit)? = null,
+    onPublishedPages: (() -> Unit)? = null,
+    pendingRequests: List<persona.core.contracts.Interaction> = emptyList(),
+    hubConnected: Boolean = true,
 ) {
     val choice by AssistantManagerChoice.current.collectAsStateWithLifecycle()
     val received = snapshot.takeIf { it.managerId == choice.shown }
@@ -167,70 +216,113 @@ fun AssistantSidebarContent(
     }
     var ending by remember { mutableStateOf<Pair<Session, AssistantManagement>?>(null) }
     var busy by remember { mutableStateOf(false) }
-    var leaderBusy by remember { mutableStateOf(false) }
-    // The 设为常驻 / 取消常驻 menu asks before the hub call (#6214).
-    var leaderConfirm by remember { mutableStateOf<Session?>(null) }
+    // Direction role transitions (Make / End / Convert to pinned) ask before the hub call (#6214, #31269).
+    var leaderConfirm by remember { mutableStateOf<DirectionActionConfirm?>(null) }
+    var directionMembership by remember(management, demo) { mutableStateOf<Session?>(null) }
     var leaderArchiveConfirm by remember(management, demo) { mutableStateOf<Session?>(null) }
     var failure by remember { mutableStateOf<String?>(null) }
     fun failed(error: Exception) {
         failure = operationFeedback(error).text.resolve(resources)
         feedback?.failure(error)
     }
-    fun performArchive(session: Session) {
-        val target = management?.takeUnless { demo } ?: return
-        if (session.key in history.archiving) return
-        history.beginArchiving(session.key)
-        // As iOS: a tap now, "Archived" once the hub has it (DESIGN_SYSTEM.md 4.3).
-        haptics(persona.core.designsystem.Haptic.Tap)
-        operationScope.launch {
-            var finishArchive: suspend (Boolean) -> Unit = {}
-            val wrote = try {
-                finishArchive = repository.beginConversationArchive(session.key, archived = true)
-                target.archiveConversation(session.key)
-                finishArchive(true)
-                feedback?.notice(archivedWords, persona.core.designsystem.FeedbackStyle.Success)
-                true
-            } catch (cancelled: CancellationException) {
-                withContext(NonCancellable) { finishArchive(false) }
-                history.rollbackArchiving(session.key)
-                throw cancelled
-            } catch (error: Exception) {
-                finishArchive(false)
-                history.rollbackArchiving(session.key)
-                failed(error)
-                false
-            }
-            if (wrote) {
-                // Archiving only hides the row; End below is what retires an open conversation.
-                assistantAttempt { repository.refresh() }
-                history.commitArchiving(session.key)
-            }
-        }
+    val mutations = remember(management, demo, repository, operationScope, haptics, feedback, toast, resources) {
+        AssistantConversationMutations(
+            management = management?.takeUnless { demo },
+            repository = repository,
+            scope = operationScope,
+            haptics = haptics,
+            feedback = feedback,
+            toast = toast,
+            resources = resources,
+            onFailure = { failure = operationFeedback(it).text.resolve(resources) },
+        )
     }
-    // A chat is made a leader (常驻) or stops being one on the hub, for every device (#4331).
-    fun setLeader(session: Session) {
-        val target = management?.takeUnless { demo } ?: return
-        if (leaderBusy) return
-        leaderBusy = true
-        val leader = session.sessionId in received.leaders
-        operationScope.launch {
-            try {
-                if (leader) target.endDirection(session.key) else target.makeDirection(session.key)
-                repository.refresh()
-            } catch (cancelled: CancellationException) { throw cancelled }
-            catch (error: Exception) { failed(error) }
-            finally { leaderBusy = false }
-        }
-    }
+    val foldContext = androidx.compose.ui.platform.LocalContext.current
+    val foldStore = remember(foldContext) { SidebarFoldStore(foldContext) }
+    val groupController = rememberSidebarConversationGroupController(
+        management = management?.takeUnless { demo },
+        repository = repository,
+        scope = operationScope,
+        resources = resources,
+        haptics = haptics,
+        feedback = feedback,
+        toast = toast,
+        onRenameFold = foldStore::renameTagGroupFold,
+        onFailure = { failure = it },
+    )
+    // The visual projection performArchive's navigation order must match; declared before the function because the
+    // async archive/undo callbacks read them.
     val orderedSnapshot = if (conversationArrangeUi.arranging || conversationArrangeUi.pending > 0) {
         received.copy(conversationOrder = conversationArrangeUi.order)
     } else received
-    val groups = remember(orderedSnapshot, query, ended, archived, history.deleted, words, history.titles, history.tagEdits, history.activeTag) {
-        conversationGroups(orderedSnapshot.copy(conversations = history.tagged(orderedSnapshot.conversations.filter {
+    val previewedSnapshot = groupController.applyPreview(orderedSnapshot)
+    val conversationTreeEnabled = sidebarConversationTreeEnabled()
+    // The coordinator outlives the composition that started an archive (a late undo-failure callback can land seconds
+    // later); read the current selection, projection and navigation callbacks through stable remembered state so those
+    // callbacks never capture a stale parameter (#33698 P1-1). Bundled in one holder to keep the large composable
+    // under the Compose remember budget.
+    val archiveLatest = rememberSidebarArchiveLatest(
+        active = active,
+        mainSession = received.mainSession,
+        previewedSnapshot = previewedSnapshot,
+        words = words,
+        conversationTreeEnabled = conversationTreeEnabled,
+        conversationInFront = shadedPlace == null || shadedPlace == AssistantSidebarShade.Conversation,
+        onOpen = onOpen,
+        onAction = onAction,
+    )
+    val latestActive = archiveLatest.active
+    val latestMain = archiveLatest.main
+    val latestPreviewedSnapshot = archiveLatest.previewedSnapshot
+    val latestWords = archiveLatest.words
+    val latestConversationTreeEnabled = archiveLatest.conversationTreeEnabled
+    val latestConversationInFront = archiveLatest.conversationInFront
+    val latestOnOpen = archiveLatest.onOpen
+    val latestOnAction = archiveLatest.onAction
+    fun performArchive(session: Session) {
+        if (management?.takeUnless { demo } == null) return
+        if (session.key in history.archiving) return
+        // One state machine and Undo path for the standalone sidebar and the page root (#33698).
+        mutations.archive(
+            session, archivedWords, resources.getString(R.string.assistant_archive_undo),
+            ConversationArchiveCoordinator.Interaction(
+                hide = { history.beginArchiving(session.key) },
+                reveal = { history.rollbackArchiving(session.key) },
+                commit = { history.commitArchiving(session.key, repository.assistant.value.conversations) },
+                isActive = { latestConversationInFront.value && latestActive.value == session.key },
+                moveAway = {
+                    val liveSnapshot = latestPreviewedSnapshot.value
+                    val mainKey = latestMain.value
+                    val target = nextArchiveTargetKey(
+                        archiveVisibleOrderKeys(
+                            snapshot = liveSnapshot.copy(
+                                conversations = history.tagged(liveSnapshot.conversations),
+                            ),
+                            words = latestWords.value,
+                            archivedKey = session.key,
+                            excludedKeys = history.archiving + history.deleted,
+                            activeTag = history.activeTag,
+                            conversationTreeEnabled = latestConversationTreeEnabled.value,
+                        ),
+                        session.key, mainKey,
+                    )
+                    if (target != null) latestOnOpen.value(target)
+                    else latestOnAction.value(AssistantSidebarAction.MainConversation)
+                    target ?: mainKey
+                },
+                moveBack = { latestOnOpen.value(session.key) },
+                isShowing = { target ->
+                    latestConversationInFront.value && latestActive.value == target
+                },
+            ),
+        )
+    }
+    val groups = remember(conversationTreeEnabled, previewedSnapshot, query, ended, archived, history.deleted, words, history.titles, history.tagEdits, history.activeTag) {
+        orthogonalConversationGroups(previewedSnapshot.copy(conversations = history.tagged(previewedSnapshot.conversations.filter {
             !it.deleted && it.key !in archived && it.key !in history.deleted
         }.map {
             if (it.key in ended) it.copy(status = "offline", state = "offline") else it
-        })), query, words, activeTag = history.activeTag)
+        })), query, words, activeTag = history.activeTag, conversationTreeEnabled = conversationTreeEnabled)
     }
     val latestArrangeActivityIds = rememberUpdatedState(groups.others.map { it.sessionId })
     val beginArrange: (() -> Unit)? = conversationArranger?.let { controller ->
@@ -272,7 +364,7 @@ fun AssistantSidebarContent(
     }
     val tagChoices = remember(knownChats) { inUseConversationTags(knownChats) }
     val (foundChats, searchPartial) = rememberFoundChats(
-        query, remember(groups) { (groups.directions + groups.others).distinctBy { it.sessionId } },
+        query, remember(groups) { (groups.directions + groups.pinned + groups.others).distinctBy { it.sessionId } },
         knownChats.withConversationTag(history.activeTag), searchOn, management, "${choice.hubId.orEmpty()}|${choice.shown}",
         activeTag = history.activeTag)
     val fullSearchChats = remember(openChats, groups.directions, groups.externalDirections) {
@@ -286,6 +378,7 @@ fun AssistantSidebarContent(
                 others = if (conversationArrangeUi.arranging) groups.others
                     else groups.others.filterNot { chat -> groups.recent.any { it.key == chat.key } },
             )
+            CompositionLocalProvider(LocalSidebarPublishedPagesAction provides onPublishedPages) {
             AssistantDrawer(query, { query = it }, visibleGroups, active = active, hasMain = received.mainSession != null,
                 onEnd = management?.takeUnless { demo }?.let { target -> { session: Session -> ending = session to target } },
                 onMain = { received.mainSession?.let(onOpen) ?: onAction(AssistantSidebarAction.MainConversation) },
@@ -297,8 +390,9 @@ fun AssistantSidebarContent(
                     AssistantInfo.Launcher, AssistantInfo.Settings -> onAction(AssistantSidebarAction.Launcher)
                 } },
                 onNew = { onAction(AssistantSidebarAction.NewConversation) },
-                // The health space (docs/assistant/health.md): the Assistant page opens its newest chat or its new-chat page.
-                onHealth = if (demo || (merged != null && repository !is persona.core.contracts.api.AssistantConversations)) null
+                // The health space (docs/assistant/health.md): the Assistant page opens its newest chat or its new-chat page when module.health is active.
+                onHealth = if (demo || !persona.core.moduleapi.ModuleRegistry.isOptInActive(persona.core.moduleapi.HubModule.Health, LocalHubFeatures.current, connected = hubConnected) ||
+                    (merged != null && repository !is persona.core.contracts.api.AssistantConversations)) null
                     else ({ onAction(AssistantSidebarAction.Health) }),
                 onSettings = onSettings,
                 onInbox = onInbox, inboxCount = inboxCount,
@@ -311,9 +405,22 @@ fun AssistantSidebarContent(
                 }) else null,
                 onDelete = if (deleteSupported) ({ session: Session -> history.requestDelete(session) }) else null,
                 canDelete = { session -> conversationDeleteAllowed(session, deleteSupported, received.mainSession, received.backgroundSupervisor) },
+                onPin = if (management != null && !demo && received.conversationPinsSupported) ({ session: Session ->
+                    mutations.togglePin(session, session.sessionId in groups.pinnedIds, received.conversationPins)
+                }) else null,
                 onLeader = if (management != null && !demo) ({ session: Session ->
-                    // Open the confirmation first; setLeader runs only on the second choice.
-                    leaderConfirm = session
+                    if (received.conversationPinsOrthogonal) {
+                        directionMembership = session
+                    } else {
+                        leaderConfirm = if (session.sessionId in received.leaders) {
+                            DirectionActionConfirm.End(session)
+                        } else {
+                            DirectionActionConfirm.Make(session)
+                        }
+                    }
+                }) else null,
+                onEndDirectionAndPin = if (management != null && !demo && received.conversationPinsSupported && !received.conversationPinsOrthogonal) ({ session: Session ->
+                    leaderConfirm = DirectionActionConfirm.EndAndPin(session)
                 }) else null,
                 onRename = if (management != null && !demo) ({ session: Session -> history.renaming = session }) else null,
                 onEditTags = if (management != null && !demo) ({ session: Session -> history.editingTags = session }) else null,
@@ -340,7 +447,7 @@ fun AssistantSidebarContent(
                 onTodos = onTodos, todoCount = todoCount, showTodos = showTodos,
                 settingsCount = settingsCount, settingsDot = settingsDot, settingsBadge = settingsBadge,
                 pages = pages, onPage = onPage, onOpenTodo = onOpenTodo, onOpenAgent = onOpenAgent, switcher = switcher,
-                found = foundChats, searchPartial = searchPartial,
+                found = foundChats, searchPartial = searchPartial, pendingRequests = pendingRequests,
                 fullWindowSearch = fullWindowSearch,
                 onFullSearch = { if (fullWindowSearch) openSearch(merged?.agentsInFront == true) },
                 shadedPlace = shadedPlace,
@@ -349,12 +456,17 @@ fun AssistantSidebarContent(
                 showSchedule = merged == null || (management != null && !demo),
                 onAgentSearch = { openSearch(true) },
                 arranger = conversationArranger, arrangeScope = operationScope, onArrange = beginArrange,
+                groupController = if (management != null && !demo) groupController else null,
                 spaces = spaces?.sidebar,
                 onSpace = { slug -> sidebarHost?.openSpace = slug; onAction(AssistantSidebarAction.Space) },
                 onNewSpace = { sidebarHost?.openSpace = SpacesModel.NEW; onAction(AssistantSidebarAction.Space) },
                 frontSpace = sidebarHost?.spaceInFront,
-                sidebarPrefs = sidebarNavigation?.state?.collectAsStateWithLifecycle()?.value?.prefs ?: sidebarPrefs,
-                onOverview = onOverview, overviewCount = overviewCount, overviewDot = overviewDot)
+                navigation = sidebarNavigation?.state?.collectAsStateWithLifecycle()?.value ?: SidebarNavigationState(sidebarPrefs),
+                onOverview = onOverview, overviewCount = overviewCount, overviewDot = overviewDot,
+                tasksSplit = tasksSplit,
+                onHomeTerminal = onHomeTerminal,
+                orthogonalPins = received.conversationPinsOrthogonal)
+            }
             JToastHost(toast, Modifier.align(Alignment.TopCenter))
         }
     }
@@ -385,6 +497,13 @@ fun AssistantSidebarContent(
                 fullSearchOpen = false
                 if (merged != null) merged.onSearchAgent(key) else onOpenAgent?.invoke(key)
             }),
+            agentSearch = merged?.searchAgentSessions,
+            onOpenAgentSession = merged?.onSearchAgentSession?.let { open ->
+                { session ->
+                    fullSearchOpen = false
+                    open(session)
+                }
+            },
         )
     }
     ConversationHistoryDialogs(history, received.conversations, operationScope, onOpen = onOpen,
@@ -413,21 +532,31 @@ fun AssistantSidebarContent(
                 }
             }, dismiss = stringResource(R.string.assistant_cancel) to { if (!busy) ending = null })
     }
-    leaderConfirm?.let { session ->
-        val leader = session.sessionId in received.leaders
-        val title = session.conversationTitle(words)
-        JDialog(onDismiss = { if (!leaderBusy) leaderConfirm = null },
-            title = stringResource(if (leader) R.string.assistant_end_leader_title else R.string.assistant_make_leader_title),
-            text = if (leader) stringResource(R.string.assistant_end_leader_text, title)
-                   else stringResource(R.string.assistant_make_leader_text),
-            // Reversible (pin again any time), so the confirm is the ordinary primary button, not a destructive one.
-            confirmEnabled = !leaderBusy,
-            confirm = stringResource(if (leader) R.string.assistant_end_leader else R.string.assistant_make_leader) to {
-                // setLeader owns the busy flag, the hub call and the failure notice.
-                setLeader(session)
-                leaderConfirm = null
-            }, dismiss = stringResource(R.string.assistant_cancel) to { if (!leaderBusy) leaderConfirm = null })
-    }
+    DirectionActionConfirmDialog(
+        pending = leaderConfirm,
+        directionNames = received.directionNames,
+        words = words,
+        busy = false,
+        onDismiss = { leaderConfirm = null },
+        onConfirm = { action ->
+            leaderConfirm = null
+            when (action) {
+                is DirectionActionConfirm.Make, is DirectionActionConfirm.End -> mutations.setLeader(action.session, received.leaders)
+                is DirectionActionConfirm.EndAndPin -> mutations.endDirectionAndPin(action.session)
+            }
+        },
+    )
+    DirectionMembershipSheet(
+        session = directionMembership,
+        snapshot = received,
+        words = words,
+        onDismiss = { directionMembership = null },
+        onMakeDirection = { mutations.setLeader(it, received.leaders) },
+        onEndDirection = { mutations.setLeader(it, received.leaders) },
+        onFileToDirection = { session, directionId, directionName ->
+            mutations.fileToDirection(session, directionId, directionName)
+        },
+    )
     LeaderArchiveConfirmDialog(
         pending = leaderArchiveConfirm,
         snapshot = received,

@@ -47,6 +47,8 @@ type larkMeetingE2EPlatform struct {
 	eventsHits       atomic.Int32
 	realtimeEndpoint string
 	endpointHits     atomic.Int32
+	sentCards        []string
+	updatedCards     []struct{ messageID, content string }
 }
 
 func newLarkMeetingE2EPlatform(t *testing.T, meetingID, topic string) *larkMeetingE2EPlatform {
@@ -141,6 +143,28 @@ func (p *larkMeetingE2EPlatform) handle(w http.ResponseWriter, r *http.Request) 
 			"code": 0,
 			"data": map[string]any{"websocket_url": ep},
 		})
+	case r.Method == http.MethodPost && r.URL.Path == "/open-apis/im/v1/messages":
+		var body struct {
+			Content string `json:"content"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		p.mu.Lock()
+		p.sentCards = append(p.sentCards, body.Content)
+		p.mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"code": 0,
+			"data": map[string]any{"message_id": "om_e2e_card", "chat_id": "oc_p2p"},
+		})
+	case r.Method == http.MethodPatch && strings.HasPrefix(r.URL.Path, "/open-apis/im/v1/messages/"):
+		msgID := strings.TrimPrefix(r.URL.Path, "/open-apis/im/v1/messages/")
+		var body struct {
+			Content string `json:"content"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		p.mu.Lock()
+		p.updatedCards = append(p.updatedCards, struct{ messageID, content string }{msgID, body.Content})
+		p.mu.Unlock()
+		_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]any{}})
 	default:
 		http.NotFound(w, r)
 	}
@@ -157,6 +181,7 @@ type larkMeetingE2EHost struct {
 	prefTr      string
 	prefAtt     string
 	dialAudio   func(ctx context.Context, kind string) (botport.MeetingAudioConn, error)
+	dialVoice   func(ctx context.Context) (botport.MeetingVoiceConn, error)
 	logMu       sync.Mutex
 	logs        []string
 }
@@ -175,6 +200,12 @@ func (h *larkMeetingE2EHost) DialMeetingAudio(ctx context.Context, kind string) 
 	}
 	return h.dialAudio(ctx, kind)
 }
+func (h *larkMeetingE2EHost) DialVoice(ctx context.Context) (botport.MeetingVoiceConn, error) {
+	if h.dialVoice == nil {
+		return nil, errors.New("no voice extension")
+	}
+	return h.dialVoice(ctx)
+}
 func (h *larkMeetingE2EHost) MeetingPreferences(context.Context) (string, string) {
 	return h.prefTr, h.prefAtt
 }
@@ -186,7 +217,12 @@ func (h *larkMeetingE2EHost) Logf(format string, args ...any) {
 	h.logMu.Unlock()
 	h.t.Log(msg)
 }
-func (h *larkMeetingE2EHost) UserLang() i18n.Lang                           { return i18n.En }
+func (h *larkMeetingE2EHost) UserLang() i18n.Lang          { return i18n.En }
+func (h *larkMeetingE2EHost) UserLocation() *time.Location { return time.UTC }
+func (h *larkMeetingE2EHost) WebBase() string              { return "https://hub.example.test" }
+func (h *larkMeetingE2EHost) DecorateOwnerCard(_ context.Context, c string) string {
+	return c
+}
 func (h *larkMeetingE2EHost) Audit(context.Context, string, map[string]any) {}
 func (h *larkMeetingE2EHost) IsMember() bool                                { return false }
 
@@ -201,6 +237,10 @@ func (c *e2eWSMeetingAudioConn) Read(ctx context.Context) (bool, []byte, error) 
 
 func (c *e2eWSMeetingAudioConn) WriteText(ctx context.Context, data []byte) error {
 	return c.conn.Write(ctx, websocket.MessageText, data)
+}
+
+func (c *e2eWSMeetingAudioConn) WriteBinary(ctx context.Context, data []byte) error {
+	return c.conn.Write(ctx, websocket.MessageBinary, data)
 }
 
 func (c *e2eWSMeetingAudioConn) Close() error { return c.conn.CloseNow() }
@@ -231,14 +271,16 @@ func (c *e2eIdleMeetingAudioConn) WriteText(_ context.Context, data []byte) erro
 	return nil
 }
 
+func (c *e2eIdleMeetingAudioConn) WriteBinary(context.Context, []byte) error { return nil }
+
 func (c *e2eIdleMeetingAudioConn) Close() error {
 	c.once.Do(func() { close(c.closed) })
 	return nil
 }
 
 func startMinutesAndFinalWorkers(env *captureE2EEnv) {
-	go env.layer.FinalPasses(env.host.runCtx)
-	go func() {
+	env.workers.Go(func() { env.layer.FinalPasses(env.host.runCtx) })
+	env.workers.Go(func() {
 		for {
 			select {
 			case <-env.host.runCtx.Done():
@@ -247,7 +289,7 @@ func startMinutesAndFinalWorkers(env *captureE2EEnv) {
 				env.host.eng.RecordingProvider().WriteMinutes(env.host.runCtx, 10)
 			}
 		}
-	}()
+	})
 }
 
 func TestLarkMeetingEndToEndCaptionsToMinutes(t *testing.T) {
@@ -764,4 +806,309 @@ func TestLarkMeetingEndToEndAudioExtensionAndCaptionsToFinalPassAndMinutes(t *te
 	if strings.Contains(allLogs, secretTicket) || strings.Contains(allLogs, "realtime.example.com") {
 		t.Fatalf("realtime endpoint URL leaked into logs:\n%s", allLogs)
 	}
+}
+
+// TestLarkMeetingLiveCardToFinalMinutesE2E verifies the complete end-to-end live-to-final card flow
+// over a real KB and recording module: live card sent on join -> persisted in meeting.json -> updated
+// in place with shared docs -> transcribing on end -> transformed in place into final minutes card
+// without triggering the legacy generic ChannelsPushed Feishu push.
+func TestLarkMeetingLiveCardToFinalMinutesE2E(t *testing.T) {
+	env := newCaptureE2EEnv(t,
+		voice.Config{Providers: []voice.Provider{{ID: "dev", Dialect: voice.DialectFake}}},
+		`{"title":"Architecture Sync","headline":"Aligned on live-to-final card delivery","conclusions":[{"text":"Ship the live card next week","line":1}],"topics":[{"title":"Live Card","group":"Delivery","icon":"progress","decisions":[{"text":"Use in-place PATCH card updates instead of streaming","line":1,"artifact":"A1"}]}],"actions":[{"who":"Alex","what":"Publish rollout checklist","by":"Friday","line":1}]}`)
+	startMinutesAndFinalWorkers(env)
+
+	plat := newLarkMeetingE2EPlatform(t, "7000888111222", "Architecture Sync")
+	plat.eventPages = []map[string]any{
+		{
+			"code": 0,
+			"data": map[string]any{
+				"has_more":   false,
+				"page_token": "tok_1",
+				"events": []any{
+					map[string]any{
+						"event_type": "transcript_received",
+						"transcript_received_items": []any{
+							map[string]any{
+								"sentence_id":   "s1",
+								"speaker":       map[string]any{"id": map[string]any{"open_id": "ou_owner"}, "user_name": "Alex"},
+								"text":          "We agreed to ship the new live card next week.",
+								"start_time_ms": 1000,
+								"end_time_ms":   5000,
+							},
+						},
+					},
+					map[string]any{
+						"event_type": "magic_share_started",
+						"magic_share_started_items": []any{
+							map[string]any{
+								"share_id":   "sh_e2e_1",
+								"start_time": 2000,
+								"sharer":     map[string]any{"id": map[string]any{"open_id": "ou_owner"}, "user_name": "Alex"},
+								"share_doc": map[string]any{
+									"title":      "Live Card Spec",
+									"url":        "https://docs.example.test/docx/design",
+									"obj_type":   "docx",
+									"file_token": "doxcnDesign",
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	host := &larkMeetingE2EHost{
+		t:           t,
+		runCtx:      env.host.runCtx,
+		client:      feishubot.New("cli_e2e", "secret_e2e", plat.srv.URL),
+		ownerOpenID: "ou_owner",
+		botOpenID:   "ou_bot_e2e",
+		enabled:     true,
+		cap:         env.cap,
+		prefTr:      recordingwire.TranscriptionDevice,
+	}
+	svc := botport.NewMeetingService(host).(*meetingbot.Service)
+	svc.SetIntervals(15*time.Millisecond, 60*time.Millisecond)
+	svc.SetCardInterval(30 * time.Millisecond)
+
+	svc.Start(env.host.runCtx)
+	svc.OnInvite(env.host.runCtx, larkmeetingwire.Invite{
+		EventID:       "evt_card_e2e_1",
+		MeetingNo:     "888111222",
+		Topic:         "Architecture Sync",
+		InviterOpenID: "ou_owner",
+		InviterName:   "Alex",
+	})
+
+	recID := meetingbot.RecordingID("7000888111222")
+
+	// Live card sent once on join, then updated in place with shared document.
+	waitUntil(t, "live card sent and updated with shared spec", func() bool {
+		plat.mu.Lock()
+		defer plat.mu.Unlock()
+		if len(plat.sentCards) != 1 || len(plat.updatedCards) == 0 {
+			return false
+		}
+		last := plat.updatedCards[len(plat.updatedCards)-1]
+		return last.messageID == "om_e2e_card" && strings.Contains(last.content, "Live Card Spec")
+	})
+
+	// Verify persisted card ID in real KB meeting.json via ActiveCaptures.
+	actives, err := env.cap.ActiveCaptures(env.host.runCtx, recordingwire.CaptureKindLark)
+	if err != nil || len(actives) != 1 || actives[0].Capture.CardMessageID != "om_e2e_card" {
+		t.Fatalf("persisted active capture missing CardMessageID: %+v %v", actives, err)
+	}
+
+	// End meeting -> minutes written -> same card updated in place to Final Minutes.
+	svc.OnEnded(env.host.runCtx, larkmeetingwire.Ended{MeetingID: "7000888111222"})
+	if err := svc.Wait(env.host.runCtx); err != nil {
+		t.Fatalf("svc.Wait: %v", err)
+	}
+
+	waitUntil(t, "minutes ready and final card delivered in place", func() bool {
+		r, ok := env.host.eng.Store.Recording(recID)
+		if !ok || r.MinutesState != recordingwire.MinutesReady {
+			return false
+		}
+		plat.mu.Lock()
+		defer plat.mu.Unlock()
+		if len(plat.updatedCards) == 0 {
+			return false
+		}
+		last := plat.updatedCards[len(plat.updatedCards)-1]
+		return last.messageID == "om_e2e_card" &&
+			strings.Contains(last.content, "Aligned on live-to-final card delivery") &&
+			strings.Contains(last.content, "Ship the live card next week") &&
+			strings.Contains(last.content, "Publish rollout checklist") &&
+			strings.Contains(last.content, "Open full minutes") &&
+			strings.Contains(last.content, "Live Card Spec")
+	})
+
+	plat.mu.Lock()
+	sentCount := len(plat.sentCards)
+	plat.mu.Unlock()
+	if sentCount != 1 {
+		t.Fatalf("expected exactly 1 Feishu card sent (in-place updates only), got %d", sentCount)
+	}
+	env.host.mu.Lock()
+	legacyPushes := env.host.channelsPushedCnt
+	env.host.mu.Unlock()
+	if legacyPushes != 0 {
+		t.Fatalf("legacy ChannelsPushed called %d times, want 0 (replaced by live-to-final card)", legacyPushes)
+	}
+}
+
+// End-to-end auto-leave when everyone leaves a hub-mode Lark meeting that received zero audio bytes:
+// with real finalGapWait (30 minutes), the bot auto-leaves once alone, finalizes the recording,
+// leaves Lark, skips the 30-minute gap hold, ends the transcription final from its captions, generates
+// minutes promptly from them, and updates the live card into the final minutes card in place.
+func TestLarkMeetingEndToEndAutoLeaveAloneNoAudioMinutesPromptly(t *testing.T) {
+	env := newCaptureE2EEnv(t,
+		voice.Config{Providers: []voice.Provider{{ID: "dev", Dialect: voice.DialectFake}}},
+		`{"title":"Stability Review","headline":"Reviewed cache stability and next steps.","conclusions":[{"text":"Add auto-leave safeguards","line":1}],"topics":[{"title":"Auto-leave","group":"Reliability","icon":"progress","decisions":[{"text":"Finalize no-audio meetings promptly","line":1}]}],"actions":[{"who":"Alex","what":"Roll out the meeting bot fix","line":1}]}`)
+	env.host.knobs.MergeTimings(map[string]time.Duration{"finalGapWait": 30 * time.Minute}, nil)
+	startMinutesAndFinalWorkers(env)
+
+	plat := newLarkMeetingE2EPlatform(t, "7000999888111", "Stability Review")
+	plat.eventPages = []map[string]any{
+		{
+			"code": 0,
+			"data": map[string]any{
+				"page_token": "tok_noaudio_1",
+				"events": []any{
+					map[string]any{
+						"event_type": "transcript_received",
+						"payload": map[string]any{
+							"transcript_received_items": []any{
+								map[string]any{
+									"speaker":       map[string]any{"user_name": "Alex", "id": "ou_owner"},
+									"text":          "Add auto-leave safeguards and finalize no-audio meetings promptly.",
+									"sentence_id":   "s_na_1",
+									"start_time_ms": "1000",
+									"end_time_ms":   "4000",
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	var clkMu sync.Mutex
+	curNow := time.Now().UTC().Add(-2 * time.Minute)
+	nowFn := func() time.Time {
+		clkMu.Lock()
+		defer clkMu.Unlock()
+		return curNow
+	}
+	advance := func(d time.Duration) {
+		clkMu.Lock()
+		curNow = curNow.Add(d)
+		clkMu.Unlock()
+	}
+
+	// Hub transcription mode is selected (dialAudio != nil) while the audio stream sends 0 bytes of PCM.
+	host := &larkMeetingE2EHost{
+		t:           t,
+		runCtx:      env.host.runCtx,
+		client:      feishubot.New("cli_e2e", "secret_e2e", plat.srv.URL),
+		ownerOpenID: "ou_owner",
+		botOpenID:   "ou_bot_e2e",
+		enabled:     true,
+		cap:         env.cap,
+		prefTr:      recordingwire.TranscriptionHub,
+		dialAudio: func(ctx context.Context, _ string) (botport.MeetingAudioConn, error) {
+			return &e2eIdleAudioConn{closed: make(chan struct{})}, nil
+		},
+	}
+	svc := botport.NewMeetingService(host).(*meetingbot.Service)
+	svc.SetClock(nowFn)
+	svc.SetIntervals(15*time.Millisecond, 50*time.Millisecond)
+	svc.SetStatusPollInterval(20 * time.Millisecond)
+	svc.SetAutoLeaveTimeouts(2*time.Minute, 15*time.Minute, 4*time.Hour)
+	svc.SetCardInterval(30 * time.Millisecond)
+
+	svc.Start(env.host.runCtx)
+	svc.OnInvite(env.host.runCtx, larkmeetingwire.Invite{
+		EventID:       "evt_na_e2e",
+		MeetingNo:     "999888111",
+		Topic:         "Stability Review",
+		InviterOpenID: "ou_owner",
+		InviterName:   "Alex",
+	})
+
+	recID := meetingbot.RecordingID("7000999888111")
+	waitUntil(t, "initial caption poll", func() bool { return plat.eventsHits.Load() >= 2 })
+
+	// Everyone leaves via participant_left (meeting status remains 2 = in progress because bot is still inside).
+	plat.mu.Lock()
+	plat.eventPages = append(plat.eventPages, map[string]any{
+		"code": 0,
+		"data": map[string]any{
+			"page_token": "tok_noaudio_2",
+			"events": []any{
+				map[string]any{
+					"event_id":   "ev_alex_left",
+					"event_type": "participant_left",
+					"payload": map[string]any{
+						"participant_left_items": []any{
+							map[string]any{"participant": map[string]any{"id": "ou_owner", "user_name": "Alex"}},
+						},
+					},
+				},
+			},
+		},
+	})
+	plat.mu.Unlock()
+
+	beforeHits := plat.eventsHits.Load()
+	waitUntil(t, "participant_left ingested", func() bool { return plat.eventsHits.Load() >= beforeHits+2 })
+
+	// Advance clock past the 2-minute alone timeout -> bot auto-leaves, finalizes recording, leaves Lark,
+	// FinalPasses does not hold 30 minutes, minutes generate promptly, and live card becomes Final Minutes.
+	advance(2*time.Minute + 5*time.Second)
+
+	waitCtx, waitCancel := context.WithTimeout(env.host.runCtx, 10*time.Second)
+	defer waitCancel()
+	if err := svc.Wait(waitCtx); err != nil {
+		t.Fatalf("bot did not auto-leave when alone: %v", err)
+	}
+
+	waitUntil(t, "no-audio minutes ready promptly without 30m wait", func() bool {
+		r, ok := env.host.eng.Store.Recording(recID)
+		if !ok || !r.Complete || r.MinutesState != recordingwire.MinutesReady {
+			return false
+		}
+		// Its captions are its transcript: final with no gaps (#28501), not failed with a gap over the whole meeting.
+		if r.Conv == nil || r.Conv.Transcription == nil || r.Conv.Transcription.State != recordingwire.TranscriptionFinal ||
+			len(r.Conv.Transcription.Gaps) != 0 {
+			return false
+		}
+		plat.mu.Lock()
+		defer plat.mu.Unlock()
+		if len(plat.updatedCards) == 0 {
+			return false
+		}
+		last := plat.updatedCards[len(plat.updatedCards)-1]
+		return last.messageID == "om_e2e_card" && strings.Contains(last.content, "Add auto-leave safeguards")
+	})
+
+	plat.mu.Lock()
+	leaves := slices.Clone(plat.leaveCalls)
+	plat.mu.Unlock()
+	if len(leaves) != 1 || leaves[0] != "7000999888111" {
+		t.Fatalf("leaveCalls = %v, want [7000999888111]", leaves)
+	}
+}
+
+type e2eIdleAudioConn struct {
+	closed chan struct{}
+	once   sync.Once
+}
+
+func (c *e2eIdleAudioConn) Read(ctx context.Context) (bool, []byte, error) {
+	select {
+	case <-c.closed:
+		return false, nil, errors.New("closed")
+	case <-ctx.Done():
+		return false, nil, ctx.Err()
+	}
+}
+
+func (c *e2eIdleAudioConn) WriteText(_ context.Context, data []byte) error {
+	var f extwire.MeetingAudioFrame
+	if json.Unmarshal(data, &f) == nil && f.Type == extwire.MAFStop {
+		_ = c.Close()
+	}
+	return nil
+}
+
+func (c *e2eIdleAudioConn) WriteBinary(context.Context, []byte) error { return nil }
+
+func (c *e2eIdleAudioConn) Close() error {
+	c.once.Do(func() { close(c.closed) })
+	return nil
 }

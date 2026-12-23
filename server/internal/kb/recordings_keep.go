@@ -52,9 +52,11 @@ func (e *Engine) DeleteRecording(rawID string, now time.Time) (bool, error) {
 	}
 	st.recFilesMu.Lock()
 	st.recordingAudio().AudioDropped(recordingwire.ID(id), ErrRecordingDeleted)
+	st.audioRangeDropped(id, ErrRecordingDeleted)
 	err := os.RemoveAll(st.path(KindRecording, id))
 	st.recFilesMu.Unlock()
 	st.recordingAudio().AudioClosed(recordingwire.ID(id))
+	st.audioRangeClosed(id)
 	if err != nil {
 		return false, err
 	}
@@ -123,6 +125,11 @@ func (e *Engine) pruneRecordings(now time.Time) int {
 	defer st.recMu.Unlock()
 	var gone []string
 	for _, r := range st.Recordings() {
+		if r.Kind == recordingwire.RecordingDay && !r.Trimmed() {
+			if err := st.expireDayAudio(r.ID, now); err != nil {
+				e.logf("recording %s: expire day audio: %v", r.ID, err)
+			}
+		}
 		if !textExpires || !r.StartedAt.Before(cut) {
 			// Within recording_days only a trimmed one has anything to do: the files an interrupted trim left (a crash
 			// after its meta.json, a failed removal) go even once recording_days made longer lets it back in the window.
@@ -137,9 +144,11 @@ func (e *Engine) pruneRecordings(now time.Time) int {
 		}
 		st.recFilesMu.Lock()
 		st.recordingAudio().AudioDropped(recordingwire.ID(r.ID), ErrNotFound)
+		st.audioRangeDropped(string(r.ID), ErrNotFound)
 		err := os.RemoveAll(st.path(KindRecording, string(r.ID)))
 		st.recFilesMu.Unlock()
 		st.recordingAudio().AudioClosed(recordingwire.ID(r.ID))
+		st.audioRangeClosed(string(r.ID))
 		if err == nil {
 			e.unlinkRecording(string(r.ID), r.Projects)
 			st.notify(KindRecording, string(r.ID), "metadata")
@@ -172,7 +181,7 @@ func (e *Engine) pruneRecordings(now time.Time) int {
 // (PartPhotos, PartTranscription), which the caller tells MeetingChanged once it let recMu go.
 func (e *Engine) trimPruned(r *Recording, now time.Time) (parts []string) {
 	st := e.Store
-	trimmed, photos, err := st.trimRecording(r, now)
+	trimmed, photos, artifacts, err := st.trimRecording(r, now)
 	if err != nil {
 		e.logf("recording %s: trim: %v", r.ID, err)
 	} else if trimmed {
@@ -183,6 +192,9 @@ func (e *Engine) trimPruned(r *Recording, now time.Time) (parts []string) {
 	}
 	if photos {
 		parts = append(parts, PartPhotos)
+	}
+	if artifacts {
+		parts = append(parts, PartArtifacts)
 	}
 	if err == nil {
 		parts = append(parts, e.trimTranscription(string(r.ID), now)...)

@@ -14,11 +14,13 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistant/decisionformat"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/testkit/decisioncard"
 )
 
 // extractBatchButtons parses a rendered CardKit 2.0 JSON string and returns all "batch_decide"
@@ -60,7 +62,7 @@ func assertStyledBatchPanel(t *testing.T, p parsedCollapsible) {
 	}
 }
 
-func inspectBatchCardJSON(t *testing.T, raw string) (card renderedCard, buttons []parsedBatchButton, panels []parsedCollapsible, allMarkdown string) {
+func inspectBatchCardJSON(t *testing.T, raw string) (card decisioncard.RenderedCard, buttons []parsedBatchButton, panels []parsedCollapsible, allMarkdown string) {
 	t.Helper()
 	if err := botcard.ValidateOverflowActions(raw); err != nil {
 		t.Fatalf("batch card violated overflow invariant: %v\n%s", err, raw)
@@ -75,7 +77,7 @@ func inspectBatchCardJSON(t *testing.T, raw string) (card renderedCard, buttons 
 	if err := json.Unmarshal([]byte(raw), &root); err == nil {
 		if body, ok := root["body"].(map[string]any); ok {
 			if bodyEls, ok := body["elements"].([]any); ok {
-				if total := countFeishuCardComponents(bodyEls); total > 200 {
+				if total := decisioncard.CountFeishuCardComponents(bodyEls); total > 200 {
 					t.Fatalf("batch card component count = %d, exceeds Feishu limit 200", total)
 				}
 			}
@@ -225,7 +227,7 @@ func safePriorityDecision(headline, detail, recommend, alt, link, cost string) m
 	if cost == "" {
 		cost = "Delays the next step until confirmed."
 	}
-	d := map[string]any{
+	d := map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context",
 		"verdict":         "needs_user",
 		"why_owner":       whyPriority,
 		"headline":        headline,
@@ -250,16 +252,6 @@ func clearAskRecommend(s *Service, todoID string) {
 		a.Recommend = ""
 	}
 	s.accept.mu.Unlock()
-}
-
-func setTodoPRURL(s *Service, prURL string, todos ...Todo) {
-	s.todos.mu.Lock()
-	for _, td := range todos {
-		if cur := s.todos.todos[td.ID]; cur != nil {
-			cur.PRURL = prURL
-		}
-	}
-	s.todos.mu.Unlock()
 }
 
 // TestLarkBatchDecisionGroupingAndSafetyIsolation verifies that /decisions groups reversible
@@ -298,7 +290,7 @@ func TestLarkBatchDecisionGroupingAndSafetyIsolation(t *testing.T) {
 	))
 
 	// 2: P0 irreversible (even with a recommend + shared PR URL) -> MUST NEVER be batched!
-	raiseDecision(t, s, f, todos[2], todos, map[string]any{
+	raiseDecision(t, s, f, todos[2], todos, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context",
 		"verdict":         "needs_user",
 		"why_owner":       whyIrreversible,
 		"headline":        "Drop legacy migration table in production?",
@@ -312,7 +304,7 @@ func TestLarkBatchDecisionGroupingAndSafetyIsolation(t *testing.T) {
 	})
 
 	// 3: P0 visible_to_others (even with a recommend) -> MUST NEVER be batched!
-	raiseDecision(t, s, f, todos[3], todos, map[string]any{
+	raiseDecision(t, s, f, todos[3], todos, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context",
 		"verdict":         "needs_user",
 		"why_owner":       whyVisible,
 		"headline":        "Post incident postmortem summary to the partner channel?",
@@ -326,7 +318,7 @@ func TestLarkBatchDecisionGroupingAndSafetyIsolation(t *testing.T) {
 	})
 
 	// 4: P0 only_owner_knows -> MUST NEVER be batched!
-	raiseDecision(t, s, f, todos[4], todos, map[string]any{
+	raiseDecision(t, s, f, todos[4], todos, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context",
 		"verdict":         "needs_user",
 		"why_owner":       whyOnlyOwnerKnow,
 		"headline":        "Which billing account should own the sandbox budget?",
@@ -339,7 +331,7 @@ func TestLarkBatchDecisionGroupingAndSafetyIsolation(t *testing.T) {
 	})
 
 	// 5: P0 acceptance -> MUST NEVER be batched!
-	raiseDecision(t, s, f, todos[5], todos, map[string]any{
+	raiseDecision(t, s, f, todos[5], todos, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context",
 		"verdict":         "needs_user",
 		"why_owner":       whyAcceptance,
 		"headline":        "Accept the final deliverable for Milestone A?",
@@ -352,7 +344,7 @@ func TestLarkBatchDecisionGroupingAndSafetyIsolation(t *testing.T) {
 	})
 
 	// 6: priority but explicitly reversible=false -> MUST NEVER be batched!
-	raiseDecision(t, s, f, todos[6], todos, map[string]any{
+	raiseDecision(t, s, f, todos[6], todos, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context",
 		"verdict":         "needs_user",
 		"why_owner":       whyPriority,
 		"headline":        "Rotate legacy signing key immediately?",
@@ -460,7 +452,7 @@ func TestLarkBatchDecisionGroupingAndSafetyIsolation(t *testing.T) {
 		}
 	}
 	source := longDetail + " " + waitCost + " Enable incremental cache warmup on staging worker pool? Switch nightly benchmark threshold to p95 comparison? Drop legacy migration table in production? Post incident postmortem summary to the partner channel? Which billing account should own the sandbox budget? Accept the final deliverable for Milestone A? Rotate legacy signing key immediately? Choose default theme palette for preview docs?"
-	assertNoMidWordCut(t, "batch card markdown", allMD, source)
+	decisioncard.AssertNoMidWordCut(t, "batch card markdown", allMD, source)
 }
 
 // TestLarkBatchDecisionCallbackHappyPathAndRedraw verifies clicking the grouped confirm button
@@ -479,7 +471,7 @@ func TestLarkBatchDecisionCallbackHappyPathAndRedraw(t *testing.T) {
 	raiseDecision(t, s, f, todos[1], todos, safePriorityDecision(
 		"Enable parallel doc checks in CI?", "", "Parallelize", "Keep serial", sharedPR, "",
 	))
-	raiseDecision(t, s, f, todos[2], todos, map[string]any{
+	raiseDecision(t, s, f, todos[2], todos, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context",
 		"verdict":         "needs_user",
 		"why_owner":       whyIrreversible,
 		"headline":        "Delete archived snapshots permanently?",
@@ -651,31 +643,31 @@ func TestLarkBatchDecisionCallbackServerSideTamperRejection(t *testing.T) {
 	ctx := context.Background()
 
 	// 0: irreversible
-	raiseDecision(t, s, f, todos[0], todos, map[string]any{
+	raiseDecision(t, s, f, todos[0], todos, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context",
 		"verdict": "needs_user", "why_owner": whyIrreversible, "headline": "Purge production cache?",
 		"recommend": "Purge", "cost_of_waiting": "Old cache entries stay warm.",
 		"options": []map[string]string{{"label": "Purge", "leads_to": "Purges"}, {"label": "Keep", "leads_to": "Keeps"}},
 	})
 	// 1: visible_to_others
-	raiseDecision(t, s, f, todos[1], todos, map[string]any{
+	raiseDecision(t, s, f, todos[1], todos, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context",
 		"verdict": "needs_user", "why_owner": whyVisible, "headline": "Publish release notes externally?",
 		"recommend": "Publish", "cost_of_waiting": "Release notes stay unpublished.",
 		"options": []map[string]string{{"label": "Publish", "leads_to": "Publishes"}, {"label": "Wait", "leads_to": "Waits"}},
 	})
 	// 2: only_owner_knows
-	raiseDecision(t, s, f, todos[2], todos, map[string]any{
+	raiseDecision(t, s, f, todos[2], todos, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context",
 		"verdict": "needs_user", "why_owner": whyOnlyOwnerKnow, "headline": "Which owner owns this service?",
 		"recommend": "Team A", "cost_of_waiting": "Ownership stays unassigned.",
 		"options": []map[string]string{{"label": "Team A", "leads_to": "Team A"}, {"label": "Team B", "leads_to": "Team B"}},
 	})
 	// 3: acceptance
-	raiseDecision(t, s, f, todos[3], todos, map[string]any{
+	raiseDecision(t, s, f, todos[3], todos, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context",
 		"verdict": "needs_user", "why_owner": whyAcceptance, "headline": "Accept final audit?",
 		"recommend": "Accept", "cost_of_waiting": "Audit remains open.",
 		"options": []map[string]string{{"label": "Accept", "leads_to": "Accepts"}, {"label": "Reject", "leads_to": "Rejects"}},
 	})
 	// 4: priority + reversible=false
-	raiseDecision(t, s, f, todos[4], todos, map[string]any{
+	raiseDecision(t, s, f, todos[4], todos, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context",
 		"verdict": "needs_user", "why_owner": whyPriority, "headline": "Force-overwrite branch?",
 		"recommend": "Overwrite", "reversible": false, "cost_of_waiting": "Branch update waits.",
 		"options": []map[string]string{{"label": "Overwrite", "leads_to": "Overwrites"}, {"label": "Abort", "leads_to": "Aborts"}},
@@ -898,7 +890,7 @@ func TestLarkBatchDecisionCommandRoutingEmptyAndLocales(t *testing.T) {
 	s, f, todos := newLarkBatchDecisionEnv(t, 3)
 	raiseDecision(t, s, f, todos[0], todos, safePriorityDecision("Enable retry jitter?", "Detailed evidence note.", "Enable", "Keep fixed", sharedPR, ""))
 	raiseDecision(t, s, f, todos[1], todos, safePriorityDecision("Enable structured JSON logs?", "", "JSON logs", "Plain text", sharedPR, ""))
-	raiseDecision(t, s, f, todos[2], todos, map[string]any{
+	raiseDecision(t, s, f, todos[2], todos, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context",
 		"verdict": "needs_user", "why_owner": whyIrreversible, "headline": "Delete staging database?",
 		"recommend": "Keep DB", "cost_of_waiting": "Staging database stays provisioned.",
 		"options": []map[string]string{{"label": "Keep DB", "leads_to": "Keeps DB"}, {"label": "Drop DB", "leads_to": "Drops DB"}},
@@ -1293,10 +1285,8 @@ func TestLarkBatchDecisionReloadFailureNotAllClear(t *testing.T) {
 	}
 }
 
-// TestLarkBatchDecisionTodosV2BlockerGuard verifies that pendingDecisionGroups ignores legacy
-// todo_blockers rows when todos_v2=false (while still allowing /decisions to work via PR/parent/
-// singleton grouping) and uses shared_blocker grouping when todos_v2=true.
-func TestLarkBatchDecisionTodosV2BlockerGuard(t *testing.T) {
+// TestLarkBatchDecisionSharedBlockerGrouping verifies that saved blockers group related decisions.
+func TestLarkBatchDecisionSharedBlockerGrouping(t *testing.T) {
 	needsLarkLayer(t)
 	s, f, todos := newLarkBatchDecisionEnv(t, 2)
 	wireFakeFeishuForBatch(f, i18n.En, "https://hub.example.com")
@@ -1315,22 +1305,6 @@ func TestLarkBatchDecisionTodosV2BlockerGuard(t *testing.T) {
 	}
 	s.setStore(func() Store { return st })
 
-	// With todos_v2=false (default): legacy v2 blocker rows MUST be ignored; /decisions still works!
-	off, on := false, true
-	setSettings(t, s, func(v *Settings) { v.TodosV2 = &off })
-	offGroups := s.pendingDecisionGroups(ctx, false)
-	for _, g := range offGroups.Groups {
-		if g.CauseKind == assistantwire.TodoDecisionCauseKindSharedBlocker {
-			t.Fatalf("todos_v2=false must not group by legacy shared_blocker rows: %+v", offGroups.Groups)
-		}
-	}
-	cardsOff, _ := s.decisionGroupsCards(ctx)
-	if len(cardsOff) != 1 || !strings.Contains(cardsOff[0].JSON(), "Other safe recommendations") {
-		t.Fatalf("todos_v2=false /decisions should still render singleton group cleanly:\n%s", cardsOff[0].JSON())
-	}
-
-	// With todos_v2=true: active blocker rows ARE used for shared_blocker grouping.
-	setSettings(t, s, func(v *Settings) { v.TodosV2 = &on })
 	onGroups := s.pendingDecisionGroups(ctx, false)
 	foundBlocker := false
 	for _, g := range onGroups.Groups {
@@ -1343,7 +1317,7 @@ func TestLarkBatchDecisionTodosV2BlockerGuard(t *testing.T) {
 	}
 }
 
-// TestLarkBatchDecisionCollapsiblePreservesValidTagsAndMarkdown verifies that appendBoundedCollapsible
+// TestLarkBatchDecisionCollapsiblePreservesValidTagsAndMarkdown verifies that decisionformat.AppendBoundedCollapsible
 // drops whole sections/lines first and sanitizes any single-line clip so CardKit <text_tag>, links,
 // and bold markers never break under tight byte budgets.
 func TestLarkBatchDecisionCollapsiblePreservesValidTagsAndMarkdown(t *testing.T) {
@@ -1352,7 +1326,7 @@ func TestLarkBatchDecisionCollapsiblePreservesValidTagsAndMarkdown(t *testing.T)
 	c.Markdown(strings.Repeat("x", botcard.MaxBytes-1300))
 	sec1 := "**Task A**\n" + botcard.InlineTag("Irreversible", botcard.Red) + "\n[Take a look](https://example.com/a)"
 	sec2 := "**Task B**\n" + botcard.InlineTag("Visible to others", botcard.Red) + "\n" + strings.Repeat("details ", 160)
-	appendBoundedCollapsible(c, i18n.En, []string{sec1, sec2})
+	decisionformat.AppendBoundedCollapsible(c, i18n.En, []string{sec1, sec2})
 	js := c.JSON()
 	if len(js) > botcard.MaxBytes {
 		t.Fatalf("card exceeds MaxBytes: %d > %d", len(js), botcard.MaxBytes)
@@ -1366,18 +1340,6 @@ func TestLarkBatchDecisionCollapsiblePreservesValidTagsAndMarkdown(t *testing.T)
 		t.Fatalf("expected sec1 intact and sec2 dropped whole:\n%s", panels[0].markdown)
 	}
 
-	// Case 2: single line with trailing <text_tag> and markdown link clipped under tight budget -> tags stay balanced.
-	sanitized := sanitizeTruncatedMarkdown("**Important** context <text_tag color='red'>Irrevers")
-	if strings.Count(sanitized, "<text_tag") != strings.Count(sanitized, "</text_tag>") {
-		t.Fatalf("unbalanced text_tag after sanitize: %q", sanitized)
-	}
-	if strings.Count(sanitized, "**")%2 != 0 {
-		t.Fatalf("unbalanced bold markers after sanitize: %q", sanitized)
-	}
-	sanitizedLink := sanitizeTruncatedMarkdown("**Note** details [Open](https://example.com/very/long")
-	if strings.Contains(sanitizedLink, "[Open](") {
-		t.Fatalf("broken markdown link survived sanitize: %q", sanitizedLink)
-	}
 }
 
 // TestLarkBatchDecisionPageBtnAndTrimmedOptionAlignment verifies that in-app /todos/<id> links

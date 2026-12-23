@@ -37,14 +37,19 @@ type Config struct {
 	HubName     string     `json:"hub_name,omitempty"`
 	MachineName string     `json:"machine_name,omitempty"` // the last display name received from the hub
 	FP          string     `json:"fp"`                     // pins the hub's TLS SubjectPublicKeyInfo by its base64url SHA-256 digest
+	FPNext      string     `json:"fp_next,omitempty"`      // staged next SPKI pin during zero-downtime TLS rotation
 	Trust       string     `json:"trust,omitempty"`        // TrustSystem enables CA and hostname verification only when FP is empty
 	Token       string     `json:"token"`
 	Endpoints   []Endpoint `json:"endpoints"`
 	SSH         *SSH       `json:"ssh,omitempty"`          // the optional SSH tunnel for active mode (docs/operations/link.md "SSH tunnel")
 	Proxy       string     `json:"proxy,omitempty"`        // an outbound HTTP(S) CONNECT proxy; "off" disables environment proxies
 	ProxyAlways bool       `json:"proxy_always,omitempty"` // SSH.Always takes precedence over ProxyAlways
-	Mode        string     `json:"mode,omitempty"`         // ModeActive (also when empty: files from before passive mode) or ModePassive
-	Passive     *Passive   `json:"passive,omitempty"`
+	ProxyFirst  bool       `json:"proxy_first,omitempty"`
+	// Via: the entry hubs the hub named (its pairing link, then its endpoints updates), through which Link reaches it
+	// when it does not answer directly (entry.go). An outbound proxy set here comes first.
+	Via     []Entry  `json:"via,omitempty"`
+	Mode    string   `json:"mode,omitempty"` // ModeActive (also when empty: files from before passive mode) or ModePassive
+	Passive *Passive `json:"passive,omitempty"`
 }
 
 // The two modes (docs/operations/link.md "Passive mode").
@@ -352,9 +357,11 @@ func pairingFingerprint(c *Config) string {
 		Hub, Machine, Token, FP, Trust, ConfigProxy, Proxy, NoProxy string
 		SSH                                                         *SSH
 		ProxyAlways                                                 bool `json:",omitempty"`
+		ProxyFirst                                                  bool `json:",omitempty"`
 	}{
 		Hub: c.Hub, Machine: c.Machine, Token: c.Token, FP: c.FP, Trust: c.Trust,
 		ConfigProxy: c.Proxy, Proxy: proxy, NoProxy: noProxy, SSH: c.SSH, ProxyAlways: c.ProxyAlways,
+		ProxyFirst: c.ProxyFirst,
 	})
 }
 
@@ -430,7 +437,9 @@ func interfaceIP(a net.Addr) netip.Addr {
 	return p.Addr().Unmap().WithZone("")
 }
 
-func isFallbackKind(kind string) bool { return kind == KindProxy || kind == KindSSH }
+func isFallbackKind(kind string) bool {
+	return kind == KindProxy || kind == KindSSH || kind == KindEntry
+}
 
 // Only the joined network watcher can invalidate the active loop's route hint while serving.
 type routeMemory struct {
@@ -596,6 +605,7 @@ func SetProxy(path, raw string) error {
 		c.Proxy = raw
 		if raw == ProxyOff || raw == "" {
 			c.ProxyAlways = false
+			c.ProxyFirst = false
 		}
 		return nil
 	})
@@ -611,8 +621,28 @@ func SetProxyAlways(path string, on bool) error {
 			if c.SSH != nil && c.SSH.Always {
 				return ErrProxyAlwaysSSHAlways
 			}
+			c.ProxyFirst = false
 		}
 		c.ProxyAlways = on
+		return nil
+	})
+}
+
+func SetProxyFirst(path string, on bool) error {
+	return Update(path, func(c *Config) error {
+		if on {
+			if c.Proxy == "" || c.Proxy == ProxyOff {
+				return ErrProxyFirstNeedsURL
+			}
+			if _, err := ParseProxy(c.Proxy); err != nil {
+				return err
+			}
+			if c.SSH != nil && c.SSH.Always {
+				return ErrProxyFirstSSHAlways
+			}
+			c.ProxyAlways = false
+		}
+		c.ProxyFirst = on
 		return nil
 	})
 }
@@ -816,6 +846,9 @@ func (c *Config) setSSH(ssh *SSH) error {
 	}
 	if norm.Always && c.ProxyAlways {
 		return ErrSSHAlwaysProxyAlways
+	}
+	if norm.Always && c.ProxyFirst {
+		return ErrProxyFirstSSHAlways
 	}
 	c.SSH = norm
 	return nil

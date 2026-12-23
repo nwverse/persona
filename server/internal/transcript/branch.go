@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"strings"
 	"time"
 	"unicode"
@@ -253,14 +254,23 @@ func (t *branchTree) earlierPromptUnder(parent, excludeUUID string) string {
 }
 
 // manualRootOf is the manual root an abandoned line lies under, "" when it lies under another.
+// The walk stops round a cycle (a corrupt file) with Brent's cycle check, matching goesOnFrom.
 func (t *branchTree) manualRootOf(uuid string) string {
-	for u := uuid; t.hidden[u]; u = t.up[u] {
+	if !t.hidden[uuid] {
+		return ""
+	}
+	if t.manual[uuid] {
+		return uuid
+	}
+	tortoise, power, lam := uuid, 1, 1
+	for u, ok := t.up[uuid]; ok && t.hidden[u] && u != tortoise; u, ok = t.up[u] {
 		if t.manual[u] {
 			return u
 		}
-		if _, ok := t.up[u]; !ok {
-			break
+		if lam == power {
+			tortoise, power, lam = u, power*2, 0
 		}
+		lam++
 	}
 	return ""
 }
@@ -346,6 +356,23 @@ func (t *branchTree) kept() branchTree {
 	return branchTree{manual: t.manual, marked: t.marked, told: t.told}
 }
 
+// keptCopy is kept with maps of its own, for a tree built away from this one's lock (cold_scan.go): building it
+// changes told.
+func (t *branchTree) keptCopy() branchTree {
+	if t == nil {
+		return branchTree{}
+	}
+	return branchTree{manual: maps.Clone(t.manual), marked: maps.Clone(t.marked), told: maps.Clone(t.told)}
+}
+
+// sameKept says t keeps what k kept: nothing set a root, marked a line or told of a withdrawn message since.
+func (t *branchTree) sameKept(k branchTree) bool {
+	if t == nil {
+		return len(k.manual) == 0 && len(k.marked) == 0 && len(k.told) == 0
+	}
+	return maps.Equal(t.manual, k.manual) && maps.Equal(t.marked, k.marked) && maps.Equal(t.told, k.told)
+}
+
 // subtree is a line and everything that grew from it, abandoned or not.
 func (t *branchTree) subtree(uuid string) []string {
 	var out []string
@@ -414,15 +441,17 @@ func setOf(uuids []string) map[string]bool {
 }
 
 // trackLine puts a line just parsed into the tree. drop says it is on an abandoned branch: its items must not be
-// kept. When it abandons an earlier branch, that branch's items are taken out of *kept and *sent (either may be nil).
-func trackLine(t *branchTree, meta *Meta, items []proto.Item, kept, sent *[]proto.Item) (drop bool) {
+// kept. changed reports whether the line hid an earlier branch or flipped any withdrawal flag.
+// When it abandons an earlier branch, that branch's items are taken out of *kept and *sent (either may be nil).
+func trackLine(t *branchTree, meta *Meta, items []proto.Item, kept, sent *[]proto.Item) (drop, changed bool) {
 	tl := meta.tree
 	meta.tree = treeLine{}
 	if tl.uuid == "" || tl.sidechain || meta.Sidechain || meta.Codex {
-		return false
+		return false, false
 	}
 	drop, newly := t.add(tl.rec(items))
 	if len(newly) > 0 {
+		changed = true
 		gone := setOf(newly)
 		if kept != nil {
 			*kept = withoutLines(*kept, gone)
@@ -433,6 +462,7 @@ func trackLine(t *branchTree, meta *Meta, items []proto.Item, kept, sent *[]prot
 	}
 	// A message marked or unmarked withdrawn (withdrawn.go): its items, kept and in this batch, and the line's own.
 	if len(t.flips) > 0 {
+		changed = true
 		var k, s []proto.Item
 		if kept != nil {
 			k = *kept
@@ -447,7 +477,14 @@ func trackLine(t *branchTree, meta *Meta, items []proto.Item, kept, sent *[]prot
 			items[i].Withdrawn = true
 		}
 	}
-	return drop
+	return drop, changed
+}
+
+// hasEphemeralState reports whether t carries terminal-only manual rewind or
+// withdrawal hints that are not encoded in the JSONL file and must not be
+// persisted into the shared per-path items index.
+func (t *branchTree) hasEphemeralState() bool {
+	return t != nil && (len(t.manual) > 0 || len(t.told) > 0)
 }
 
 // primaryPromptItemID returns the item ID of the primary visible user text block on a parsed line,
@@ -724,7 +761,7 @@ func (t *Tail) Settle(meta *Meta) bool {
 	meta.turnEndedAt, meta.turnEndSeq, meta.turnEndLine = replay.turnEndedAt, replay.turnEndSeq, replay.turnEndLine
 	meta.localTurn, meta.beforeLocal = replay.localTurn, replay.beforeLocal
 	meta.LastTurnWake, meta.ModelFallback = replay.LastTurnWake, replay.ModelFallback
-	meta.turnWorked, meta.turnSucceeded = replay.turnWorked, replay.turnSucceeded
+	meta.turnWorked, meta.turnProgress, meta.turnSucceeded = replay.turnWorked, replay.turnProgress, replay.turnSucceeded
 	meta.turnErrorCounted, meta.upstreamStreakReset = replay.turnErrorCounted, replay.upstreamStreakReset
 	meta.UpstreamErrorStreak, meta.upstreamErrorLines = replay.UpstreamErrorStreak, replay.upstreamErrorLines
 	meta.TurnError, meta.TurnErrorKind, meta.TurnErrorCode = replay.TurnError, replay.TurnErrorKind, replay.TurnErrorCode
@@ -809,7 +846,7 @@ func (f *File) rewoundAt(uuid string) (Span, bool) {
 		f.tree.marked[u] = true
 	}
 	f.items = withoutLines(f.items, setOf(f.tree.hideFrom(uuid)))
-	return Span{f.history(), f.lines, f.lines}, true
+	return Span{History: f.history(), From: f.lines, To: f.lines}, true
 }
 
 // userMessage says an item is one of the user's own messages (isMessage).
@@ -1005,16 +1042,23 @@ func (t *branchTree) activeSiblingPrompt(directParent, anchor, rootUUID string) 
 // items are returned; when exceeded, head and tail halves are kept and partial is true.
 func (f *File) BranchSubtree(rootUUID string, foldWork bool) (items []proto.Item, partial bool, err error) {
 	f.mu.Lock()
-	if f.tree == nil || rootUUID == "" || !f.tree.roots[rootUUID] {
+	if f.tree == nil || rootUUID == "" || f.meta.Codex || f.meta.Sidechain {
 		f.mu.Unlock()
 		return nil, false, fmt.Errorf("branch %s not found", rootUUID)
 	}
-	for f.base > 0 {
-		if f.loadOlder() == 0 {
-			break
+	if f.base > 0 && f.coldInputs == nil && f.coldHighlights == nil {
+		for f.base > 0 {
+			if f.loadOlder() == 0 {
+				break
+			}
 		}
 	}
+	if !f.tree.roots[rootUUID] {
+		f.mu.Unlock()
+		return nil, false, fmt.Errorf("branch %s not found", rootUUID)
+	}
 	want := setOf(f.tree.subtree(rootUUID))
+	withdrawn := maps.Clone(f.tree.withdrawn)
 	path := f.Path
 	sidechain := f.meta.Sidechain
 	codex := f.meta.Codex
@@ -1042,6 +1086,9 @@ func (f *File) BranchSubtree(rootUUID string, foldWork bool) (items []proto.Item
 				if tl.uuid != "" && !tl.sidechain && want[tl.uuid] {
 					for _, it := range parsed {
 						kept, _ := light(it, false)
+						if withdrawn[tl.uuid] {
+							kept.Withdrawn = true
+						}
 						all = append(all, kept)
 					}
 				}

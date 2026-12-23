@@ -55,12 +55,12 @@ func TestSettingsCopyThroughHub(t *testing.T) {
 	h := newTestHub(t)
 	h.bus.idents = newMemManagerStore()
 	srv := serveTestBusHub(t, h)
-	const source, saved, changed, disabled = "m-source", "m-saved", "m-changed", "m-disabled"
+	const source, saved, changed, legacyOff = "m-source", "m-saved", "m-changed", "m-legacy-off"
 	const offline, older, missing = "m-offline", "m-older", "m-missing"
-	connectSettingsCopyManager(t, h, srv, source, `{"settings_v2":false,"main_tasks_quiet":false,"recent_task_chats":true,"notes":"source notes","default_permission_mode":"plan","machine_id":"source-computer","owner_aliases":["Source alias"]}`)
+	sourceStore := connectSettingsCopyManager(t, h, srv, source, `{"settings_v2":false,"main_tasks_quiet":false,"recent_task_chats":true,"notes":"source notes","default_permission_mode":"plan","machine_id":"source-computer","owner_aliases":["Source alias"]}`)
 	savedStore := connectSettingsCopyManager(t, h, srv, saved, `{"settings_v2":true,"notes":"target notes","default_permission_mode":"default","machine_id":"target-computer","owner_aliases":["Target alias"]}`)
 	changedStore := connectSettingsCopyManager(t, h, srv, changed, `{"settings_v2":true}`)
-	disabledStore := connectSettingsCopyManager(t, h, srv, disabled, `{"settings_v2":true}`)
+	legacyStore := connectSettingsCopyManager(t, h, srv, legacyOff, `{"settings_v2":false}`)
 	busToken(t, h, offline, offline)
 	connectGuardManager(t, h, srv.URL, older, func(string, json.RawMessage) (any, error) { return struct{}{}, nil })
 	const copyPath = "/api/v1/assistant/settings/copy"
@@ -71,8 +71,7 @@ func TestSettingsCopyThroughHub(t *testing.T) {
 		requireNoError(t, err)
 		r, err := http.NewRequestWithContext(t.Context(), method, srv.URL+path, bytes.NewReader(raw))
 		requireNoError(t, err)
-		r.Header.Set("Authorization", "Bearer "+h.cfg.Token)
-		r.Header.Set("Content-Type", "application/json")
+		r.Header = http.Header{"Authorization": {"Bearer " + h.cfg.Token}, "X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}, "Content-Type": {"application/json"}}
 		if manager != "" {
 			r.Header.Set(assistantwire.ManagerHeader, manager)
 		}
@@ -87,19 +86,14 @@ func TestSettingsCopyThroughHub(t *testing.T) {
 		return out
 	}
 	var in assistantwire.SettingsCopyRequest
-	for _, target := range []assistantwire.ManagerID{offline, changed, disabled, older, saved, missing} {
+	for _, target := range []assistantwire.ManagerID{offline, changed, legacyOff, older, saved, missing} {
 		in.Targets = append(in.Targets, assistantwire.SettingsCopySelection{Manager: target})
 	}
-	for _, path := range []string{previewPath, copyPath} {
-		raw := request(http.MethodPost, path, source, in, http.StatusForbidden)
-		var refused struct{ Code string }
-		requireNoError(t, json.Unmarshal(raw, &refused))
-		if refused.Code != assistantwire.CodeSettingsCopyDisabled {
-			t.Fatalf("disabled response = %s", raw)
-		}
-	}
 	request(http.MethodPost, previewPath, older, in, http.StatusNotFound)
-	request(http.MethodPut, "/api/v1/assistant", source, json.RawMessage(`{"settings_v2":true}`), http.StatusOK)
+	raw := request(http.MethodPatch, "/api/v1/assistant", source, json.RawMessage(`{"settings_v2":true}`), http.StatusOK)
+	if bytes.Contains(raw, []byte(`"settings_v2"`)) || sourceStore.profileWrites.Load() > 1 {
+		t.Fatalf("retired settings_v2 ack emitted or wrote %d times: %s", sourceStore.profileWrites.Load(), raw)
+	}
 	request(http.MethodPost, previewPath+"?manager="+saved, source, in, http.StatusBadRequest)
 
 	var preview assistantwire.SettingsCopyResult
@@ -145,14 +139,18 @@ func TestSettingsCopyThroughHub(t *testing.T) {
 		in.Targets[i].Revision = result.Revision
 	}
 	request(http.MethodPut, "/api/v1/assistant", changed, json.RawMessage(`{"main_tasks_quiet":true}`), http.StatusOK)
-	request(http.MethodPut, "/api/v1/assistant", disabled, json.RawMessage(`{"settings_v2":false}`), http.StatusOK)
+	legacyRaw := request(http.MethodPut, "/api/v1/assistant", legacyOff, json.RawMessage(`{"settings_v2":false}`), http.StatusOK)
+	if bytes.Contains(legacyRaw, []byte(`"settings_v2"`)) || legacyStore.profileWrites.Load() > 1 {
+		t.Fatalf("retired opt-out emitted or wrote %d: %s", legacyStore.profileWrites.Load(), legacyRaw)
+	}
+	legacyWritesBeforeCopy := legacyStore.profileWrites.Load()
 	request(http.MethodPut, "/api/v1/assistant", source, json.RawMessage(`{"main_tasks_quiet":true}`), http.StatusOK)
 	request(http.MethodPost, copyPath, source, in, http.StatusConflict)
 	request(http.MethodPut, "/api/v1/assistant", source, json.RawMessage(`{"main_tasks_quiet":false}`), http.StatusOK)
 	var copied assistantwire.SettingsCopyResult
 	requireNoError(t, json.Unmarshal(request(http.MethodPost, copyPath, source, in, http.StatusOK), &copied))
 	checkTargets(copied, []assistantwire.SettingsCopyStatus{
-		assistantwire.SettingsCopyOffline, assistantwire.SettingsCopyConflict, assistantwire.SettingsCopyDenied,
+		assistantwire.SettingsCopyOffline, assistantwire.SettingsCopyConflict, assistantwire.SettingsCopyOK,
 		assistantwire.SettingsCopyUnknown, assistantwire.SettingsCopyOK, assistantwire.SettingsCopyUnknown,
 	})
 	var persisted struct {
@@ -172,9 +170,19 @@ func TestSettingsCopyThroughHub(t *testing.T) {
 		persisted.DefaultPermissionMode != "default" || persisted.MachineID != "target-computer" || !slices.Equal(persisted.OwnerAliases, []string{"Target alias"}) {
 		t.Fatalf("saved target = %+v", persisted)
 	}
-	for _, store := range []*settingsCopyStore{savedStore, changedStore, disabledStore} {
-		if writes := store.profileWrites.Load(); writes != 1 {
-			t.Fatalf("target got %d writes, want one copy or one legacy edit", writes)
+	var legacy map[string]json.RawMessage
+	_, err = legacyStore.Setting(t.Context(), "assistant", &legacy)
+	requireNoError(t, err)
+	if string(legacy["settings_v2"]) != "false" || string(legacy["recent_task_chats"]) != "true" {
+		t.Fatalf("copy onto a legacy opt-out: %+v", legacy)
+	}
+	for _, tc := range []struct {
+		name string
+		got  int64
+		want int64
+	}{{"saved", savedStore.profileWrites.Load(), 1}, {"changed", changedStore.profileWrites.Load(), 1}, {"legacy", legacyStore.profileWrites.Load(), legacyWritesBeforeCopy + 1}} {
+		if tc.got != tc.want {
+			t.Fatalf("%s target got %d writes, want %d", tc.name, tc.got, tc.want)
 		}
 	}
 }

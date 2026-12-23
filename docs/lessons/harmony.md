@@ -1,5 +1,11 @@
 # HarmonyOS client lessons
 
+## Check every Live View publisher
+
+The quick command preview and recording updates can publish independently of the session list. Check the saved
+switch in each path and test that disabling it still lets the system remove existing views. A missing preference
+must leave publishing off. Keep the lock screen detail choice when the switch changes.
+
 ## Preserve the Hub name across socket family selection
 
 A DNS name can resolve exclusively to IPv6. On API 26, select the TCP family from the resolved numeric peer.
@@ -93,6 +99,10 @@ The native page's local confirmation and the Hub's saved-action permission gate 
 ## Invalidation retires presentation as well as authority
 
 Disabling a navigation contribution must remove the old form, including loaded code/diff context. Clear that result cache and change the presentation generation so retained native controls cannot restore it under the same component key. Preserve ordinary drafts and captured write outcomes separately. Close known stream sessions before dropping their identifiers; detach pending opens so a late snapshot can be closed. A legacy page must also wait for a fresh render after reauthorization.
+
+## Share navigation IDs across visibility gates (#28869)
+
+Normalize the saved key and the lookup key through the same page ID mapping. Verify a hidden page in the drawer and its other entry points. Knowledge also has deep links, quick commands, an Overview tile, and an inbox chat card.
 
 ## Observe shared state at the rendering boundary
 

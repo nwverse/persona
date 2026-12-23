@@ -30,12 +30,16 @@ func TestTaskWorkspaceRunsTheProgressConversation(t *testing.T) {
 	}
 	var names []string
 	for _, tool := range h.tools {
+		if strings.HasPrefix(tool.Name, "workspace_okr_") {
+			continue // The OKR tools are registered independently of the progress port.
+		}
 		names = append(names, tool.Name)
 		if !slices.Contains(info.MCPTools, tool.Name) {
 			t.Errorf("tool %s is not in the manifest", tool.Name)
 		}
 	}
-	if want := []string{"workspace_progress", "workspace_progress_read", "workspace_progress_write", "workspace_progress_done"}; !slices.Equal(names, want) {
+	if want := []string{"workspace_progress", "workspace_progress_read", "workspace_progress_write", "workspace_progress_done",
+		"workspace_sorting_items", "workspace_sorting_apply", "workspace_sorting_done"}; !slices.Equal(names, want) {
 		t.Fatalf("tools %v, want %v", names, want)
 	}
 
@@ -50,7 +54,7 @@ func TestTaskWorkspaceRunsTheProgressConversation(t *testing.T) {
 
 	call := func(name, args string) string {
 		t.Helper()
-		i := slices.Index(names, name)
+		i := slices.IndexFunc(h.tools, func(tool modapi.MCPTool) bool { return tool.Name == name })
 		res, err := h.tools[i].Run(t.Context(), modapi.ToolCall{Machine: "mac-hub", Session: "progress-1", Args: modapi.ToolArgs(args)})
 		if err != nil {
 			t.Fatal(err)
@@ -68,8 +72,18 @@ func TestTaskWorkspaceRunsTheProgressConversation(t *testing.T) {
 	call("workspace_progress_write", `{"task":"todo_a","read":"tok","responses":[{"utterance":"7","summary":"Fixed.","kind":"answered"}],
 		"progress":{"summary":"Done.","state":"done_for_review"},"decisions":[{"question":"Merge?","options":["Yes","No"]}]}`)
 	call("workspace_progress_done", `{"note":"Told the owner."}`)
+	// a sort's tools pass the call (its conversation) and the steps on
+	if text := call("workspace_sorting_items", `{}`); text != "items" {
+		t.Errorf("workspace_sorting_items: %q", text)
+	}
+	call("workspace_sorting_apply", `{"items":[{"item":"i2","do":"create","title":"Dentist","with":["i3"],"question":"Create it?","why":"you said yes"}]}`)
+	call("workspace_sorting_done", `{}`)
+	if s := words.progress.sorted; len(s) != 1 || s[0].Item != "i2" || s[0].Do != modapi.OwnerWordsSortCreate || s[0].With[0] != "i3" ||
+		s[0].Question != "Create it?" || words.progress.sortCalls != 3 {
+		t.Errorf("what the sort's tools passed on: %+v, %d calls", s, words.progress.sortCalls)
+	}
 	p := words.progress
-	if len(p.read) != 1 || p.read[0].Task != "todo_a" || len(p.finished) != 1 || p.finished[0] != "Told the owner." || len(p.callers) != 3 ||
+	if len(p.read) != 1 || p.read[0].Task != "todo_a" || len(p.finished) != 1 || p.finished[0] != "Told the owner." || len(p.callers) != 6 ||
 		p.callers[0].Session != "progress-1" {
 		t.Fatalf("what the tools passed on: %+v", p)
 	}
@@ -125,8 +139,27 @@ func TestProgressAwaySetting(t *testing.T) {
 	}
 }
 
+func TestProgressAwaySettingNullUsesDefault(t *testing.T) {
+	s := progressAwaySetting(testPrompts{})
+	for _, raw := range []string{"null", " null "} {
+		msg := json.RawMessage(raw)
+		if _, err := parseProgressAway(msg); err == nil {
+			t.Errorf("parseProgressAway(%s) succeeded; want error", raw)
+		}
+		if got := progressAwayAfter(msg); got != 2*time.Hour {
+			t.Errorf("progressAwayAfter(%s) = %v; want 2h", raw, got)
+		}
+		if got := string(s.Value(msg)); got != "2" {
+			t.Errorf("Value(%s) = %q; want %q", raw, got, "2")
+		}
+		if got, want := s.Describe(msg, "en"), "en:assistant-settings_tool.progress_away_on{hours=2}"; got != want {
+			t.Errorf("Describe(%s) = %q; want %q", raw, got, want)
+		}
+	}
+}
+
 // refuseTarget is a workspace's manager check that refuses every request, as one for another manager is.
-type refuseTarget struct{ workspaceHTTPPort }
+type refuseTarget struct{}
 
 func (refuseTarget) CheckTarget(w http.ResponseWriter, _ *http.Request) bool {
 	http.Error(w, http.StatusText(http.StatusForbidden), http.StatusForbidden)

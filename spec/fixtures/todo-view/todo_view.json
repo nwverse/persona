@@ -576,6 +576,176 @@
       }
     },
     {
+      "name": "owner_decides_execution_permission",
+      "description": "The to-do's own decision carrying a writable continuation's execution permission offer: the listed option names the mode, target and workspace the manager can launch with.",
+      "source": [
+        "spec/fixtures/todo-view/README.md \"asks\"",
+        "server/internal/assistant/decision_permission.go executionOffer"
+      ],
+      "input": {
+        "now": "2026-11-10T12:00:00Z",
+        "todo": {
+          "id": "todo_d1",
+          "title": "Book the ryokan",
+          "notes": "",
+          "done_at": null,
+          "created_at": "2026-11-09T08:00:00Z",
+          "updated_at": "2026-11-10T09:00:00Z",
+          "origin": "conv_main",
+          "spaces": [],
+          "agents": [
+            {
+              "machine_id": "m1",
+              "session_id": "s-book",
+              "linked_at": "2026-11-09T08:01:00Z",
+              "title": "Ryokan booking",
+              "cwd": "/home/user/project",
+              "agent": "claude",
+              "source": "manual"
+            }
+          ],
+          "quiet": false,
+          "supervision": {
+            "supervisor": "conv_main",
+            "done_when": [
+              "A ryokan is booked for Apr 3 to 5"
+            ],
+            "criteria": [],
+            "state": "needs_user",
+            "round": 0,
+            "reviews": [
+              {
+                "at": "2026-11-10T09:00:00Z",
+                "verdict": "needs_user",
+                "reason": "Which ryokan?",
+                "recommend": "Ryokan Hanami",
+                "options": [
+                  {
+                    "label": "Ryokan Hanami",
+                    "leads_to": "Two nights for 42,000 yen, dinner included"
+                  },
+                  {
+                    "label": "Kiyomizu Inn",
+                    "leads_to": "Two nights for 51,000 yen, a short walk to the temple"
+                  }
+                ]
+              }
+            ],
+            "updated_at": "2026-11-10T09:00:00Z"
+          },
+          "ask": {
+            "outcome": "decide",
+            "verdict": "Needs your decision",
+            "recommend": "Ryokan Hanami",
+            "asked_at": "2026-11-10T09:00:00Z",
+            "risk": "safe",
+            "question": "Which ryokan?",
+            "options": [
+              {
+                "label": "Ryokan Hanami",
+                "leads_to": "Two nights for 42,000 yen, dinner included",
+                "execution_permission": {
+                  "revision": "offer-r1",
+                  "role_handle": "dev",
+                  "machine": "m1",
+                  "agent": "claude",
+                  "launcher": "claude",
+                  "host": "herdr",
+                  "mode": "bypassPermissions",
+                  "source": "agent",
+                  "allowed_modes": [
+                    "default",
+                    "acceptEdits",
+                    "auto",
+                    "bypassPermissions"
+                  ],
+                  "workspace": "/home/user/project",
+                  "role_label": "开发工程"
+                }
+              },
+              {
+                "label": "Kiyomizu Inn",
+                "leads_to": "Two nights for 51,000 yen, a short walk to the temple"
+              }
+            ],
+            "responses": [
+              "decide_yourself",
+              "not_what_i_asked",
+              "explain_first"
+            ]
+          }
+        },
+        "sessions": [
+          {
+            "machine_id": "m1",
+            "session_id": "s-book",
+            "title": "Ryokan booking",
+            "status": "idle",
+            "state": "idle",
+            "state_since": "2026-11-10T08:50:00Z",
+            "updated_at": "2026-11-10T08:50:00Z",
+            "pending_interactions": 0
+          }
+        ]
+      },
+      "expected": {
+        "view": {
+          "phase": "needs_you",
+          "section": "needs_you",
+          "reason": "owner_decides",
+          "line": {
+            "key": "decision",
+            "args": {
+              "text": "Which ryokan?",
+              "recommend": "Ryokan Hanami"
+            }
+          },
+          "since": "2026-11-10T09:00:00Z",
+          "rank": 0,
+          "asks": [
+            {
+              "id": "todo:decision@2026-11-10T09:00:00Z",
+              "kind": "decision",
+              "home": "todo",
+              "round": "2026-11-10T09:00:00Z",
+              "text": "Which ryokan?",
+              "recommend": "Ryokan Hanami",
+              "options": [
+                {
+                  "label": "Ryokan Hanami",
+                  "leads_to": "Two nights for 42,000 yen, dinner included",
+                  "execution_permission": {
+                    "revision": "offer-r1",
+                    "role_handle": "dev",
+                    "machine": "m1",
+                    "agent": "claude",
+                    "launcher": "claude",
+                    "host": "herdr",
+                    "mode": "bypassPermissions",
+                    "source": "agent",
+                    "allowed_modes": [
+                      "default",
+                      "acceptEdits",
+                      "auto",
+                      "bypassPermissions"
+                    ],
+                    "workspace": "/home/user/project",
+                    "role_label": "开发工程"
+                  }
+                },
+                {
+                  "label": "Kiyomizu Inn",
+                  "leads_to": "Two nights for 51,000 yen, a short walk to the temple"
+                }
+              ],
+              "risk": "safe",
+              "lockscreen": "answer"
+            }
+          ]
+        }
+      }
+    },
+    {
       "name": "can_wait_decision",
       "description": "A decision that can wait for the briefing (for_briefing) is filed under Can wait, not counted; Persona takes the recommendation at the deadline unless the owner answers.",
       "source": [
@@ -678,14 +848,14 @@
       "expected": {
         "view": {
           "phase": "needs_you",
-          "section": "can_wait",
+          "section": "needs_you",
           "reason": "can_wait",
           "line": {
             "key": "decision_default",
             "args": {
-              "text": "Which spot for the picnic?",
+              "default_at": "2026-11-13T09:00:00Z",
               "recommend": "Maruyama Park",
-              "default_at": "2026-11-13T09:00:00Z"
+              "text": "Which spot for the picnic?"
             }
           },
           "since": "2026-11-10T10:00:00Z",
@@ -2542,31 +2712,18 @@
         "view": {
           "phase": "needs_you",
           "section": "needs_you",
-          "reason": "agent_asks",
+          "reason": "can_wait",
           "line": {
-            "key": "agent_asks",
+            "key": "decision",
             "args": {
-              "run": "Guide booking",
-              "text": "Which guide should I book?",
-              "step": "Book the deer park guide"
+              "recommend": "Morning",
+              "text": "Go in the morning or the afternoon?"
             }
           },
-          "since": "2026-11-10T11:00:00Z",
+          "since": "2026-11-10T09:00:00Z",
           "rank": 0,
+          "can_wait": true,
           "asks": [
-            {
-              "id": "step:todo_sb2/run:m1/s-guide@2026-11-10T11:00:00Z",
-              "kind": "question",
-              "home": "run",
-              "text": "Which guide should I book?",
-              "run": {
-                "machine_id": "m1",
-                "session_id": "s-guide",
-                "title": "Guide booking"
-              },
-              "risk": "open",
-              "lockscreen": "open_only"
-            },
             {
               "id": "todo:decision@2026-11-10T09:00:00Z",
               "kind": "decision",
@@ -2587,6 +2744,19 @@
               "can_wait": true,
               "risk": "safe",
               "lockscreen": "answer"
+            },
+            {
+              "id": "step:todo_sb2/run:m1/s-guide@2026-11-10T11:00:00Z",
+              "kind": "question",
+              "home": "run",
+              "text": "Which guide should I book?",
+              "run": {
+                "machine_id": "m1",
+                "session_id": "s-guide",
+                "title": "Guide booking"
+              },
+              "risk": "open",
+              "lockscreen": "open_only"
             }
           ],
           "steps": {
@@ -2733,20 +2903,44 @@
       },
       "expected": {
         "view": {
-          "phase": "working",
-          "section": "working",
-          "reason": "agent_running",
+          "phase": "needs_you",
+          "section": "needs_you",
+          "reason": "can_wait",
           "line": {
-            "key": "working",
+            "key": "decision",
             "args": {
-              "run": "Dinner search",
-              "text": "comparing two izakaya",
-              "step": "Find a dinner place"
+              "recommend": "The 18:00 cruise",
+              "step": "Choose the river cruise",
+              "text": "The 18:00 or the 19:30 cruise?"
             }
           },
-          "since": "2026-11-10T11:30:00Z",
+          "since": "2026-11-10T10:00:00Z",
           "next_change_at": "2026-11-10T14:10:00Z",
           "rank": 0,
+          "can_wait": true,
+          "asks": [
+            {
+              "id": "step:todo_sw4/todo:decision@2026-11-10T10:00:00Z",
+              "kind": "decision",
+              "home": "todo",
+              "round": "2026-11-10T10:00:00Z",
+              "text": "The 18:00 or the 19:30 cruise?",
+              "recommend": "The 18:00 cruise",
+              "options": [
+                {
+                  "label": "The 18:00 cruise",
+                  "leads_to": "Back by 19:00, dinner after"
+                },
+                {
+                  "label": "The 19:30 cruise",
+                  "leads_to": "The lights on the river, a late dinner"
+                }
+              ],
+              "can_wait": true,
+              "risk": "safe",
+              "lockscreen": "answer"
+            }
+          ],
           "steps": {
             "done": 0,
             "total": 3
@@ -5321,6 +5515,139 @@
           "next_change_at": "2026-11-19T11:30:00Z",
           "rank": 0,
           "seen": true
+        }
+      }
+    },
+    {
+      "name": "decision_with_links",
+      "description": "A needs_user decision carries validated http(s) link and links onto OwnerAsk while filtering unsafe schemes.",
+      "source": [
+        "docs/design/proposals/todos-redesign.md 6.3 row 3"
+      ],
+      "input": {
+        "now": "2026-11-10T12:00:00Z",
+        "todo": {
+          "id": "todo_oauth",
+          "title": "Authorize external connector",
+          "notes": "",
+          "done_at": null,
+          "created_at": "2026-11-10T08:00:00Z",
+          "updated_at": "2026-11-10T09:00:00Z",
+          "origin": "conv_main",
+          "spaces": [],
+          "agents": [],
+          "quiet": false,
+          "supervision": {
+            "supervisor": "conv_main",
+            "done_when": [
+              "Account is authorized"
+            ],
+            "criteria": [],
+            "state": "needs_user",
+            "round": 0,
+            "reviews": [
+              {
+                "at": "2026-11-10T09:00:00Z",
+                "verdict": "needs_user",
+                "reason": "Open the authorization page and confirm when ready.",
+                "recommend": "Authorized, continue",
+                "options": [
+                  {
+                    "label": "Authorized, continue",
+                    "leads_to": "Resume the setup after sign-in"
+                  },
+                  {
+                    "label": "Cancel",
+                    "leads_to": "Stop without authorizing"
+                  }
+                ]
+              }
+            ],
+            "updated_at": "2026-11-10T09:00:00Z"
+          },
+          "ask": {
+            "outcome": "decide",
+            "verdict": "Needs your decision",
+            "recommend": "Authorized, continue",
+            "asked_at": "2026-11-10T09:00:00Z",
+            "risk": "safe",
+            "question": "Open the authorization page and confirm when ready.",
+            "why_owner": "only_owner_knows",
+            "link": "https://example.com/oauth/bind",
+            "links": [
+              {
+                "label": "Authorize",
+                "url": "https://example.com/oauth/bind",
+                "kind": "preview"
+              },
+              {
+                "label": "Unsafe",
+                "url": "javascript:alert(1)"
+              }
+            ],
+            "options": [
+              {
+                "label": "Authorized, continue",
+                "leads_to": "Resume the setup after sign-in"
+              },
+              {
+                "label": "Cancel",
+                "leads_to": "Stop without authorizing"
+              }
+            ],
+            "responses": [
+              "decide_yourself",
+              "not_what_i_asked",
+              "explain_first"
+            ]
+          }
+        },
+        "sessions": []
+      },
+      "expected": {
+        "view": {
+          "phase": "needs_you",
+          "section": "needs_you",
+          "reason": "owner_decides",
+          "line": {
+            "key": "decision",
+            "args": {
+              "text": "Open the authorization page and confirm when ready.",
+              "recommend": "Authorized, continue"
+            }
+          },
+          "since": "2026-11-10T09:00:00Z",
+          "rank": 0,
+          "asks": [
+            {
+              "id": "todo:decision@2026-11-10T09:00:00Z",
+              "kind": "decision",
+              "home": "todo",
+              "round": "2026-11-10T09:00:00Z",
+              "text": "Open the authorization page and confirm when ready.",
+              "recommend": "Authorized, continue",
+              "options": [
+                {
+                  "label": "Authorized, continue",
+                  "leads_to": "Resume the setup after sign-in"
+                },
+                {
+                  "label": "Cancel",
+                  "leads_to": "Stop without authorizing"
+                }
+              ],
+              "link": "https://example.com/oauth/bind",
+              "links": [
+                {
+                  "label": "Authorize",
+                  "url": "https://example.com/oauth/bind",
+                  "kind": "preview"
+                }
+              ],
+              "risk": "safe",
+              "lockscreen": "answer"
+            }
+          ]
         }
       }
     }

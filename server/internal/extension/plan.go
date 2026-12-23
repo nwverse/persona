@@ -18,7 +18,10 @@ import (
 
 // PreviewRef is the consent for one package in an install plan. It is internal to the registry; existing HTTP
 // preview_id/permissions_digest/bundle fields stay unchanged.
-type PreviewRef struct{ PreviewID, Digest string }
+type PreviewRef struct {
+	PreviewID, Digest string
+	DiscardRetained   bool
+}
 
 // PlanStore commits the records and their requested secret deletions as one batch; a plain error means nothing was
 // committed, and a lost confirmation must return CommitUnknownError.
@@ -84,6 +87,7 @@ var errPlanDigest = errors.New("权限摘要对不上：装的不是你看过的
 
 type plannedRecord struct {
 	preview               *Preview
+	discardRetained       bool
 	old                   *Extension
 	row                   Record
 	next                  *Extension
@@ -97,9 +101,9 @@ type packageMove struct {
 
 // planTools installs the command-line programs of the plan's packages (StepTools) before anything is committed: a
 // tool that does not install leaves the extension as it was. It answers the manifests it installed tools for.
-func (r *Registry) planTools(ctx context.Context, id, previewID, digest string, refs []PreviewRef, complete bool) ([]plannedRecord, error) {
+func (r *Registry) planTools(ctx context.Context, id, previewID, digest string, refs []PreviewRef, complete, autoHandoff bool) ([]plannedRecord, error) {
 	r.mu.Lock()
-	plans, err := r.validatePlan(ctx, id, previewID, digest, refs, complete)
+	plans, err := r.validatePlan(ctx, id, previewID, digest, refs, complete, autoHandoff)
 	r.mu.Unlock()
 	if err != nil {
 		return nil, nil // commitPlan says why
@@ -146,18 +150,26 @@ func (r *Registry) dropPlanTools(plans []plannedRecord) {
 
 // InstallPlan/UpgradePlan execute the complete confirmation, not a sequence of independently activated installs.
 func (r *Registry) InstallPlan(ctx context.Context, previewID, digest string, refs []PreviewRef, actor string) (*Extension, error) {
-	return r.applyPlan(ctx, "", previewID, digest, refs, actor, true)
+	return r.applyPlan(ctx, "", previewID, digest, refs, actor, true, false)
 }
 func (r *Registry) UpgradePlan(ctx context.Context, id, previewID, digest string, refs []PreviewRef, actor string) (*Extension, error) {
-	return r.applyPlan(ctx, id, previewID, digest, refs, actor, true)
+	return r.applyPlan(ctx, id, previewID, digest, refs, actor, true, false)
 }
 
-func (r *Registry) applyPlan(ctx context.Context, id, previewID, digest string, refs []PreviewRef, actor string, complete bool) (*Extension, error) {
-	tooled, err := r.planTools(ctx, id, previewID, digest, refs, complete)
+// AutoUpgradePlan is the unattended upgrade entry point. Besides the ordinary
+// digest and identity checks it enforces the explicit auto-handoff policy and
+// refuses a retained-slot collision instead of adopting another install's
+// slot or configuration.
+func (r *Registry) AutoUpgradePlan(ctx context.Context, id, previewID, digest string, refs []PreviewRef, actor string) (*Extension, error) {
+	return r.applyPlan(ctx, id, previewID, digest, refs, actor, true, true)
+}
+
+func (r *Registry) applyPlan(ctx context.Context, id, previewID, digest string, refs []PreviewRef, actor string, complete, autoHandoff bool) (*Extension, error) {
+	tooled, err := r.planTools(ctx, id, previewID, digest, refs, complete, autoHandoff)
 	if err != nil {
 		return nil, err
 	}
-	plans, main, err := r.commitPlan(ctx, id, previewID, digest, refs, complete)
+	plans, main, err := r.commitPlan(ctx, id, previewID, digest, refs, complete, autoHandoff)
 	if err != nil {
 		r.dropPlanTools(tooled)
 		return nil, err
@@ -171,13 +183,16 @@ func (r *Registry) applyPlan(ctx context.Context, id, previewID, digest string, 
 			if plan.preview.RenameFrom != "" {
 				kind = "renamed"
 			}
-			detail = map[string]any{"from": plan.row.PreviousVersion, "to": plan.row.Version, "permissions": plan.row.Granted}
+			detail = map[string]any{"from": plan.preview.From, "to": plan.row.Version, "permissions": plan.row.Granted}
 			if unlock, err := r.beginOperation(); err == nil {
 				if current := r.Snapshot(plan.row.ID); current != nil && current.Record.Version == plan.row.Version {
 					r.prune(plan.row.StorageKey(), plan.row.Version, plan.row.PreviousVersion)
 				}
 				unlock()
 			}
+		}
+		if plan.discardRetained {
+			detail["discard_retained"] = true
 		}
 		r.dropStaging(plan.preview)
 		r.audit(ctx, plan.row.ID, action, actor, detail)
@@ -187,7 +202,7 @@ func (r *Registry) applyPlan(ctx context.Context, id, previewID, digest string, 
 	return main, nil
 }
 
-func (r *Registry) commitPlan(ctx context.Context, id, previewID, digest string, refs []PreviewRef, complete bool) (plans []plannedRecord, main *Extension, err error) {
+func (r *Registry) commitPlan(ctx context.Context, id, previewID, digest string, refs []PreviewRef, complete, autoHandoff bool) (plans []plannedRecord, main *Extension, err error) {
 	unlock, err := r.beginOperation()
 	if err != nil {
 		return nil, nil, err
@@ -198,7 +213,7 @@ func (r *Registry) commitPlan(ctx context.Context, id, previewID, digest string,
 	}
 	r.expire()
 	r.mu.Lock()
-	plans, err = r.validatePlan(ctx, id, previewID, digest, refs, complete)
+	plans, err = r.validatePlan(ctx, id, previewID, digest, refs, complete, autoHandoff)
 	r.mu.Unlock()
 	if err != nil {
 		return nil, nil, &PlanError{"校验", err}
@@ -238,7 +253,7 @@ func (r *Registry) commitPlan(ctx context.Context, id, previewID, digest string,
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	// Recheck previews after callbacks; callbacks may read the registry, but no operation can update installed rows.
-	plans, err = r.validatePlan(ctx, id, previewID, digest, refs, complete)
+	plans, err = r.validatePlan(ctx, id, previewID, digest, refs, complete, autoHandoff)
 	if err != nil {
 		return nil, nil, &PlanError{"校验", err}
 	}
@@ -271,7 +286,7 @@ func (r *Registry) commitPlan(ctx context.Context, id, previewID, digest string,
 			}
 		}
 		if len(failures) > 0 {
-			r.planProblem = &PlanError{"恢复未完成，已保留包和备份，请重新加载 hub 后核对", errors.Join(append([]error{cause}, failures...)...)}
+			r.planProblem = &PlanError{"恢复未完成，已保留包和备份，请重新加载 Persona 服务器后核对", errors.Join(append([]error{cause}, failures...)...)}
 			return nil, nil, r.planProblem
 		}
 		_ = os.RemoveAll(backupRoot)
@@ -309,8 +324,12 @@ func (r *Registry) commitPlan(ctx context.Context, id, previewID, digest string,
 		moves[len(moves)-1].moved = true
 	}
 	rows := make([]Record, 0, len(plans))
+	var discardID string
 	for _, plan := range plans {
 		rows = append(rows, plan.row)
+		if plan.discardRetained {
+			discardID = plan.row.ID
+		}
 	}
 	for i := range plans {
 		plan := &plans[i]
@@ -319,7 +338,9 @@ func (r *Registry) commitPlan(ctx context.Context, id, previewID, digest string,
 			plan.oldMutation = r.settingsWriteLocked(plan.old.Record.ID)
 		}
 	}
-	if store, ok := r.store.(PlanStore); ok {
+	if discardID != "" {
+		err = r.discardRetained(ctx, discardID, rows)
+	} else if store, ok := r.store.(PlanStore); ok {
 		err = store.PutExtensionPlan(ctx, rows)
 	} else if len(rows) == 1 {
 		err = r.store.PutExtension(ctx, rows[0])
@@ -333,7 +354,7 @@ func (r *Registry) commitPlan(ctx context.Context, id, previewID, digest string,
 		}
 		var unknown *CommitUnknownError
 		if errors.As(err, &unknown) {
-			r.planProblem = &PlanError{"提交确认丢失，未激活；已保留包和备份，请重新加载 hub 后核对", err}
+			r.planProblem = &PlanError{"提交确认丢失，未激活；已保留包和备份，请重新加载 Persona 服务器后核对", err}
 			return nil, nil, r.planProblem
 		}
 		return restore(err)
@@ -343,7 +364,12 @@ func (r *Registry) commitPlan(ctx context.Context, id, previewID, digest string,
 		plan.next = r.fromRow(plan.row)
 		plan.next.webBundles = plan.preview.webBundles
 		if plan.preview.builtinHandoff || r.yielding(r.extensions[plan.row.ID]) {
-			r.yielded[plan.row.ID] = r.extensions[plan.row.ID]
+			back := r.extensions[plan.row.ID]
+			if back.Record.SupersedesPackage() {
+				back = snapshotExtension(back)
+				back.Record.superseded = nil // the approved package now owns the row
+			}
+			r.yielded[plan.row.ID] = back
 		}
 		if plan.old != nil && plan.old.Record.ID != plan.row.ID {
 			delete(r.extensions, plan.old.Record.ID)
@@ -360,10 +386,14 @@ func (r *Registry) commitPlan(ctx context.Context, id, previewID, digest string,
 }
 
 // validatePlan is called with r.mu held. It validates the complete candidate graph and namespace before any write.
-func (r *Registry) validatePlan(ctx context.Context, id, previewID, digest string, refs []PreviewRef, complete bool) ([]plannedRecord, error) {
+func (r *Registry) validatePlan(ctx context.Context, id, previewID, digest string, refs []PreviewRef, complete, autoHandoff bool) ([]plannedRecord, error) {
 	main := r.previews[previewID]
 	if main == nil || !r.now().Before(main.ExpiresAt) {
 		return nil, errors.New("预览过期了，重新预览一次")
+	}
+	consent, _ := ctx.Value(installConsentKey{}).(PreviewRef)
+	if consent.DiscardRetained && (consent.PreviewID != previewID || consent.Digest != digest) {
+		return nil, errPlanDigest
 	}
 	if main.Upgrade != (id != "") || id != "" && main.UpgradeID() != r.canonicalID(id) {
 		return nil, errors.New("安装/升级预览和请求对不上")
@@ -379,7 +409,7 @@ func (r *Registry) validatePlan(ctx context.Context, id, previewID, digest strin
 		if pv == nil || !r.now().Before(pv.ExpiresAt) {
 			return nil, errors.New("一起装的预览过期了，重新预览一次")
 		}
-		if pv != expected || ref.Digest != pv.Digest {
+		if pv != expected || ref.Digest != pv.Digest || ref.DiscardRetained {
 			return nil, fmt.Errorf("一起装的 %s 和预览对不上", expected.Manifest.ID)
 		}
 		all = append(all, pv)
@@ -456,11 +486,16 @@ func (r *Registry) validatePlan(ctx context.Context, id, previewID, digest strin
 		row := Record{ID: m.ID, Source: SourceInstalled, Origin: pv.source.String(), Version: m.Version, Granted: m.Permissions, GrantedDigest: pv.Digest, Enabled: true, Config: json.RawMessage(`{}`), InstalledAt: r.now(), UpdatedAt: r.now()}
 		if pv.Upgrade {
 			if old != nil && (pv.builtinHandoff || old.Record.BuiltinPredecessor) {
-				if err := r.checkHandoffPreview(old, pv, requested); err != nil {
+				if autoHandoff && pv.builtinHandoff {
+					if err := r.checkAutoHandoffPreview(ctx, old, pv, requested); err != nil {
+						return nil, err
+					}
+				} else if err := r.checkHandoffPreview(old, pv, requested); err != nil {
 					return nil, err
 				}
 			}
-			if old == nil || (!pv.builtinHandoff && old.Record.Source != SourceInstalled) || old.Record.Version != pv.From {
+			if old == nil || (!pv.builtinHandoff && old.Record.Source != SourceInstalled) || old.Record.Version != pv.From ||
+				(pv.marketRebind && (pv.source.Kind != "market" || pv.Market == "" || FromMarket(old.Record.Origin) != "" || m.Version != old.Record.Version)) {
 				return nil, errors.New("扩展在预览之后变了，重新预览一次")
 			}
 			if old.Record.AttachedPackage() {
@@ -473,7 +508,7 @@ func (r *Registry) validatePlan(ctx context.Context, id, previewID, digest strin
 				return nil, errPlanDigest
 			}
 			row = snapshotExtension(old).Record
-			row.ExpectedID, row.ExpectedVersion = old.Record.ID, old.Record.Version
+			row.pinBaseline(old.Record.settingsRow())
 			if pv.RenameFrom != "" {
 				row.StorageID = old.Record.StorageKey()
 				row.PreviousID = old.Record.ID
@@ -486,16 +521,31 @@ func (r *Registry) validatePlan(ctx context.Context, id, previewID, digest strin
 				row.PreviousID = old.Record.ID
 			}
 			row.DisabledContributions = m.StartsOff(old.Full, row.DisabledContributions)
-			row.PreviousVersion, row.Version, row.UpdatedAt = row.Version, m.Version, r.now()
-			// The replaced version's provenance goes with it, for a rollback to restore.
-			row.PreviousOrigin, row.PreviousMarketKey = old.Record.Origin, old.Record.MarketKey
+			if pv.marketRebind {
+				// Same-version rebind swaps installed/<slot>/<version> in place via backupRoot, so the
+				// replaced non-market copy has no distinct directory left on disk. Clear rollback fields
+				// instead of pointing rollback at the active directory with stale provenance.
+				row.PreviousID, row.PreviousVersion, row.PreviousOrigin, row.PreviousMarketKey, row.PreviousPackageDigest = "", "", "", "", ""
+			} else {
+				row.PreviousVersion = row.Version
+				// The replaced version's provenance and verified package fingerprint go with it, for a
+				// rollback to restore and re-verify. A legacy row may have no fingerprint yet.
+				row.PreviousOrigin, row.PreviousMarketKey = old.Record.Origin, old.Record.MarketKey
+				row.PreviousPackageDigest = old.Record.PackageDigest
+			}
+			row.Version, row.UpdatedAt = m.Version, r.now()
 			row.Origin = pv.source.String()
 			row.Granted, row.GrantedDigest = m.Permissions, pv.Digest
 			if pv.builtinHandoff {
-				row.Source, row.BuiltinPredecessor = SourceInstalled, true
+				row.Source, row.BuiltinPredecessor, row.superseded = SourceInstalled, true, nil
 				row.PreviousOrigin = builtinOrigin(m.ID)
+				row.PreviousPackageDigest = "" // the rollback target is the compiled-in built-in, not a package directory
 			}
-			if row.BuiltinPredecessor {
+			if pv.builtinHandoff && old.Record.freshBuiltinShell() {
+				row.NewInstallation = true
+				row.LegacyDataOwner = false
+				row.clearBaseline()
+			} else if row.BuiltinPredecessor {
 				if err := r.guardHandoff(ctx, old, &row); err != nil {
 					return nil, err
 				}
@@ -515,7 +565,7 @@ func (r *Registry) validatePlan(ctx context.Context, id, previewID, digest strin
 			}
 			row.DisabledContributions = m.StartsOff(nil, nil)
 			row.NewInstallation = !r.yielding(old)
-			if held, ok := r.dormant[m.ID]; ok { // a row Load set aside: adopted in place, or refused (dormant.go)
+			if held, ok := r.dormantFor(m.ID); ok { // a row Load set aside: adopted in place, or refused (dormant.go)
 				if err := r.adoptDormant(ctx, held, pv, m, requested, &row); err != nil {
 					return nil, err
 				}
@@ -523,6 +573,28 @@ func (r *Registry) validatePlan(ctx context.Context, id, previewID, digest strin
 		}
 		// Overwrite on every install/upgrade, including a return to unsigned code.
 		row.MarketKey = pv.verifiedMarketKey
+		row.PackageDigest = pv.fingerprint
+		discard := pv == main && consent.DiscardRetained
+		if discard {
+			freshHandoff := pv.builtinHandoff && old != nil && old.Record.freshBuiltinShell()
+			if !row.NewInstallation || !freshHandoff && (old != nil || pv.Upgrade || row.BuiltinPredecessor) {
+				return nil, ErrIdentity
+			}
+		} else if row.NewInstallation || pv.builtinHandoff || r.yielding(old) {
+			if pv.builtinHandoff && autoHandoff {
+				// The unattended handoff only continues the live installation.
+				// An uninstalled retained slot may hold another generation's
+				// configuration; adopting it here would silently rebind the
+				// slot, so the automatic path fails closed and leaves the
+				// explicit restore/reinstall action to the owner.
+				if err := r.checkRetainedSlotCollision(ctx, &row); err != nil {
+					return nil, err
+				}
+			}
+			if err := r.prepareReinstall(ctx, &row); err != nil {
+				return nil, err
+			}
+		}
 		row.WebBundleLineage = nextWebBundleLineage(old, row.MarketKey, pv.webBundles)
 		row.Manifest, _ = json.Marshal(m)
 		if pv.source.Kind == "remote" {
@@ -557,6 +629,14 @@ func (r *Registry) validatePlan(ctx context.Context, id, previewID, digest strin
 		if err != nil {
 			return nil, err
 		}
+		if !row.ExpectedRetention.IsZero() {
+			if pv.builtinHandoff && string(compactConfig(old.Record.Config)) != "{}" {
+				row.Config = old.Record.Config
+			} else {
+				row.Config = candidate.Schema.preferences(row.Config)
+			}
+			candidate.Record.Config = row.Config
+		}
 		if err = candidate.Schema.CheckSaved(row.Config); err != nil {
 			return nil, fmt.Errorf("扩展 %s 的已保存配置不符合新清单：%w", m.ID, err)
 		}
@@ -564,7 +644,7 @@ func (r *Registry) validatePlan(ctx context.Context, id, previewID, digest strin
 			return nil, err
 		}
 		combined[m.ID] = candidate
-		plans = append(plans, plannedRecord{preview: pv, old: old, row: row})
+		plans = append(plans, plannedRecord{preview: pv, old: old, row: row, discardRetained: discard})
 		manifests = append(manifests, m)
 	}
 	if len(all) > 1 {

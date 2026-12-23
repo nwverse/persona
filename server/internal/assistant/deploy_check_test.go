@@ -14,31 +14,12 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// The hub's commit: the build's (without -dirty), else the -g<hash> of its version; nothing when neither says.
-func TestHubCommitOf(t *testing.T) {
-	for _, tc := range []struct{ version, commit, want string }{
-		{"v0.3.0-12-gabc1234-202611101200", "abc1234def5678abc1234def5678abc1234def56-dirty", "abc1234def5678abc1234def5678abc1234def56"},
-		{"v0.3.0-12-gabc1234-202611101200", "", "abc1234"},
-		{"v0.3.0-12-gabc1234-dirty-202611101200", "", "abc1234"},
-		{"4420a9d0c-202611100810", "", "4420a9d0c"}, // deploy.sh with no tag: git describe --always
-		{"4420a9d0c-dirty-202611100810", "", "4420a9d0c"},
-		{"v0.3.0-202611100810", "", ""}, // a tag alone names no commit
-		{"cafe-202611100810", "", ""},   // too short to be a commit
-
-		{"dev", "", ""},
-		{"1.2.3", "not-a-commit", ""},
-	} {
-		if got := hubCommitOf(tc.version, tc.commit); got != tc.want {
-			t.Errorf("hubCommitOf(%q, %q) = %q, want %q", tc.version, tc.commit, got, tc.want)
-		}
-	}
-}
-
 // Merged but not in the running hub: the turn that says "deployed" leaves the task at merge, its delivery "merged, not
 // deployed" saying why, with no "Please verify". Once the hub runs a commit that contains the merge, the task is
 // deployed and — not a big feature — accepted by the supervising assistant, still with no card to the owner.
 func TestMergedNotDeployedIsHeldUntilTheHubHasIt(t *testing.T) {
 	s, f, posts, hub, forge := deployService(t)
+	setDeliveryGate(t, s, deliveryGateLive)
 	todo := startedTask(t, s, f)
 	agentTurn(s, f, proto.StatusWorking, "", 0)
 	agentTurn(s, f, proto.StatusDone, deployedReply, 0)
@@ -95,6 +76,7 @@ func TestMergedNotDeployedIsHeldUntilTheHubHasIt(t *testing.T) {
 
 func TestDeployWatchKeepsConfirmedMergeAcrossBuildsDuringForgeOutage(t *testing.T) {
 	s, _, _, hub, forge := deployService(t)
+	setDeliveryGate(t, s, deliveryGateLive)
 	ctx := t.Context()
 	now := time.Now()
 	const pr = "https://github.com/o/r/pull/9"
@@ -198,6 +180,10 @@ func TestJudgedLiveIsGated(t *testing.T) {
 	s, _, _, hub, _ := deployService(t)
 	ctx := context.Background()
 	todo := Todo{ID: "todo_g", PRURL: "https://github.com/o/r/pull/9"}
+	if d := s.gateDelivery(ctx, todo, TodoDelivery{State: deliveryLive}, "", false); d.State != deliveryMerged || d.Gate != "" || d.Unblock == unblockOther {
+		t.Fatalf("the default floor must check the build without requiring deployment: %+v", d)
+	}
+	setDeliveryGate(t, s, deliveryGateLive)
 	if d := s.gateDelivery(ctx, todo, TodoDelivery{State: deliveryLive}, "", false); d.State != deliveryMerged || d.Unblock != unblockOther {
 		t.Fatalf("not deployed: %+v", d)
 	}
@@ -223,45 +209,6 @@ func TestBusHubReadsTheHubBuild(t *testing.T) {
 	v, c, err := NewBusHub(BusOptions{Hub: srv.URL}).HubBuild(context.Background())
 	if err != nil || v != "v1-gabc1234-202611101200" || c != "abc1234def" {
 		t.Fatalf("%q %q %v", v, c, err)
-	}
-}
-
-// GitHub's answers as the forge reads them: a merged PR's merge commit; compare's status (ahead / identical: the hub
-// has it, behind / diverged: not); 404 a commit the repository does not have. Through the connector, its 404 error is
-// the same "not found".
-func TestGitHubForge(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/repos/o/r/pulls/9":
-			_, _ = w.Write([]byte(`{"merged":true,"merge_commit_sha":"` + mergeSHA + `"}`))
-		case "/repos/o/r/compare/" + mergeSHA + "..." + newHub:
-			_, _ = w.Write([]byte(`{"status":"ahead"}`))
-		case "/repos/o/r/compare/" + mergeSHA + "..." + oldHub:
-			_, _ = w.Write([]byte(`{"status":"behind"}`))
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	defer srv.Close()
-	ctx := context.Background()
-	g := githubForge{base: srv.URL, client: srv.Client()}
-	if merged, sha, err := g.PRMerge(ctx, "o/r", 9); !merged || sha != mergeSHA || err != nil {
-		t.Fatalf("PR: %v %q %v", merged, sha, err)
-	}
-	for head, want := range map[string][2]bool{newHub: {true, true}, oldHub: {false, true}, "ddddddd": {false, false}} {
-		in, found, err := g.Contains(ctx, "o/r", mergeSHA, head)
-		if err != nil || in != want[0] || found != want[1] {
-			t.Errorf("%s: %v %v %v, want %v", head, in, found, err, want)
-		}
-	}
-	if _, _, err := g.PRMerge(ctx, "o/r", 10); !errors.Is(err, errForgeNotFound) {
-		t.Fatalf("missing PR: %v", err)
-	}
-	via := githubForge{base: "http://127.0.0.1:1", client: srv.Client(), via: func(_ context.Context, path string, out any) (bool, error) {
-		return true, errors.New("GitHub GET " + path + ": 404 Not Found")
-	}}
-	if _, found, err := via.Contains(ctx, "o/r", mergeSHA, "ddddddd"); found || err != nil {
-		t.Fatalf("connector 404: %v %v", found, err)
 	}
 }
 

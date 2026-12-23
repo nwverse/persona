@@ -14,6 +14,7 @@ final class TasksStore {
     static let shared = TasksStore(viewStore: .shared)
 
     var todos: [String: TodoItem] { todoStore.byID }
+    var views: [String: TodoSummary] { todoStore.views }
     private(set) var plans: [String: TaskPlan] = [:]
     /// Conversation id → its feed, oldest first.
     private(set) var feeds: [String: [FeedItem]] = [:]
@@ -30,6 +31,9 @@ final class TasksStore {
     /// The agent whose page the assistant page pushes full screen (the sheet's Full Screen): the page takes it and clears it.
     var fullAgent: SessionKey?
     var showBoard = false
+    /// A tray a card asked to open over a conversation's composer (the Today card's "N tasks in progress" opens In
+    /// Progress, the card audit's S16): that conversation's action bar opens it and clears this.
+    var trayRequest: TrayRequest?
     /// A task or an agent picked on the board, opened when the board has gone down.
     var openAfterBoard: String?
     var openAgentAfterBoard: SessionKey?
@@ -343,12 +347,24 @@ final class TasksStore {
             }
         }
         // As a `todos` push: spaced, and only when the hub's revision moved (`TodoStore.pushed`).
-        if item.kind == .task || item.kind == .receipt || item.kind == .review || item.kind == .report { todoStore.pushed() }
+        if item.kind == .plan || item.kind == .task || item.kind == .receipt || item.kind == .review || item.kind == .report {
+            todoStore.pushed()
+        }
+        if item.kind == .task, let id = item.ref, todoStore.byID[id] == nil {
+            todoStore.ensureTodo(id, writeSeq: item.todoWriteSeq)
+        }
+        if item.kind == .plan, let plan = item.plan { received(plan) }
     }
 
     func received(_ plan: TaskPlan) {
         if plans[plan.id] != plan { plans[plan.id] = plan }
-        if plan.state != .open { planOverlaps[plan.id] = nil }
+        if !plan.isPendingStart { planOverlaps[plan.id] = nil }
+        // A plan can name a to-do whose `todos` notification is still in the delayed/backoff path: fetch it now.
+        for task in plan.tasks {
+            if let id = task.todoID, todoStore.byID[id] == nil {
+                todoStore.ensureTodo(id, writeSeq: task.todoWriteSeq)
+            }
+        }
     }
 
     /// A suggested rule was answered, or is no longer offered (#5802): the plans held here drop it. The hub sends no
@@ -427,7 +443,23 @@ final class TasksStore {
         return todo.activeAgents.compactMap { lookup(SessionKey(group: group, machineID: $0.machineID, sessionID: $0.sessionID)) }
     }
 
+    /// Calm superseded info when a failed start is covered by a related active or finished to-do, or marked superseded
+    /// by the hub's view (#21809).
+    func supersededInfo(for todo: TodoItem, now: Date = .now) -> TodoSupersededInfo? {
+        let view = todoStore.views[todo.id]
+        let target: TodoSupersededTarget? = (todo.failedToStart || view?.isSuperseded == true)
+            ? TodoTriageLogic.supersededFailedStartTargets(todoStore.todos, now: now, views: todoStore.views)[todo.id]
+            : nil
+        return TodoTriageLogic.supersededSummary(
+            view: view,
+            superseded: target != nil,
+            target: target,
+            titleOf: { self.todoStore.byID[$0]?.title }
+        )
+    }
+
     func state(_ todo: TodoItem) -> TaskState {
+        if supersededInfo(for: todo) != nil { return .done }
         let state = TaskState(todo: todo, sessions: sessions(todo))
         // A hub from before #1077 leaves the todo open when the agent did not start; its plan still says why.
         if state == .notStarted, todo.agents.isEmpty, planError(todo) != nil { return .failed }
@@ -461,7 +493,8 @@ final class TasksStore {
     }
 
     private func planError(_ todo: TodoItem) -> String? {
-        guard let error = planTask(todo)?.error, !error.isEmpty else { return nil }
+        guard let task = planTask(todo), !task.isCoveredOrSkipped,
+              let error = task.error, !error.isEmpty else { return nil }
         return error
     }
 
@@ -681,6 +714,7 @@ final class TasksStore {
     /// offers Undo for a few seconds. 409: the round moved on, so the list is read again.
     @discardableResult
     func dismissDecision(_ todo: TodoItem, api injected: APIClient? = nil) async -> Bool {
+        if let ask = todo.ask, ask.keptAnswer != nil { return await handBlockedAnswer(todo, ask: ask, api: injected) }
         guard let round = todo.decisionReview?.reviewAt, let key = Self.decisionKey(todo), !busyDecisions.contains(todo.id),
               let api = (injected ?? AppModel.shared.api)?.manager(todoStore.named(todo.id)) else { return false }
         busyDecisions.insert(todo.id)
@@ -698,6 +732,32 @@ final class TasksStore {
                             action: receipt.isEmpty ? nil : Toast.Action(title: String(localized: "Undo")) { [weak self] in
                                 Task { await self?.undoDecisionDismissal(todo, receipt: receipt, api: api, expectedGeneration: ticket) }
                             }, duration: Theme.Motion.draftUndo))
+            return true
+        } catch {
+            guard generation == ticket else { return false }
+            showToast(Toast(String(localized: "Couldn't dismiss: \(error.localizedDescription)"), style: .error))
+            if let e = error as? APIError, e.status == 409 { reloadTodos(api: injected) }
+            return false
+        }
+    }
+
+    /// Don't handle on a blocked round (#25490): the asks route's decline hands its kept answer to the to-do's supervisor
+    /// to pass on (#25534), and the round leaves the asks. Not a dismissal: nothing to undo.
+    private func handBlockedAnswer(_ todo: TodoItem, ask: TodoAsk, api injected: APIClient?) async -> Bool {
+        guard !busyDecisions.contains(todo.id),
+              let api = (injected ?? AppModel.shared.api)?.manager(todoStore.named(todo.id)) else { return false }
+        let listed = todoStore.askID(todo: todo.id, round: ask.askedAt)
+        busyDecisions.insert(todo.id)
+        let ticket = generation
+        defer { if generation == ticket { busyDecisions.remove(todo.id) } }
+        do {
+            _ = try await api.answerAsk(todo: todo.id, ask: listed.isEmpty ? "todo:decision@\(ask.askedAt)" : listed,
+                                        TodoAskAnswer(outcome: "decline"), opID: UUID())
+            guard generation == ticket else { return false }
+            reloadTodos(api: injected)
+            Haptics.success()
+            showToast(Toast(String(localized: "Recorded. It couldn't reach the Agent, so the supervisor will pass it on [To-dos Answers]"),
+                            style: .success))
             return true
         } catch {
             guard generation == ticket else { return false }
@@ -750,6 +810,11 @@ final class TasksStore {
             guard generation == ticket else { return false }
             Haptics.success()
             return true
+        } catch let apiError as APIError where apiError.code == TodoAskRefusal.executionPermissionChanged {
+            guard generation == ticket else { return false }
+            showToast(Toast(String(localized: "Retry paused because the confirmed permissions can’t be verified. Review the launch settings before retrying."), style: .info))
+            reloadTodos(api: injected)
+            return false
         } catch {
             guard generation == ticket else { return false }
             showToast(Toast(String(localized: "Couldn't start it again: \(error.localizedDescription)"), style: .error))
@@ -827,21 +892,41 @@ final class TasksStore {
         return model.api?.manager(model.feedManager(of: plan.conversation, group: model.hub?.group ?? ""))
     }
 
+    enum PlanStartResult: Equatable, Sendable {
+        case started, overlap, permissionChanged, failed
+    }
+
+    func previewPlanPermissions(_ plan: TaskPlan, edits: [PlanTask]? = nil,
+                                api injected: APIClient? = nil) async throws -> PlanPermissionReview {
+        guard let api = injected ?? client(for: plan) else {
+            throw APIError(status: 0, message: String(localized: "Not connected to a hub [Todo Store 04f822]"))
+        }
+        return try await api.previewPlanPermissions(plan.id, edits: edits)
+    }
+
+    @discardableResult
     func start(_ plan: TaskPlan, edits: [PlanTask]? = nil, remember: Bool = false, scheduleGrant: Bool = false,
-               api injected: APIClient? = nil) async {
-        guard let api = injected ?? client(for: plan), !busyPlans.contains(plan.id) else { return }
+               permissions: [TaskPermissionPreview]? = nil, startReadyOnly: Bool = false, confirmUnverified: [Int] = [],
+               api injected: APIClient? = nil) async -> PlanStartResult {
+        guard let api = injected ?? client(for: plan), !busyPlans.contains(plan.id) else { return .failed }
         let ticket = generation
         planOverlaps[plan.id] = nil
         busyPlans.insert(plan.id)
         defer { if generation == ticket { busyPlans.remove(plan.id) } }
         do {
-            let started = try await api.startPlan(plan.id, edits: edits, remember: remember, scheduleGrant: scheduleGrant)
-            guard generation == ticket else { return }
+            let started = try await api.startPlan(plan.id, edits: edits, remember: remember, scheduleGrant: scheduleGrant,
+                                                  permissions: permissions, startReadyOnly: startReadyOnly,
+                                                  confirmUnverified: confirmUnverified)
+            guard generation == ticket else { return .failed }
             received(started)
             reloadTodos(api: injected)
             Haptics.success()
+            return .started
+        } catch let apiError as APIError where apiError.code == "permission_preview_changed" {
+            guard generation == ticket else { return .failed }
+            return .permissionChanged
         } catch let apiError as APIError where apiError.code == "plan_overlap" {
-            guard generation == ticket else { return }
+            guard generation == ticket else { return .failed }
             let notice = PlanOverlapNotice(error: apiError) ?? PlanOverlapNotice(message: apiError.message)
             planOverlaps[plan.id] = notice
             self.error = notice.message
@@ -849,10 +934,12 @@ final class TasksStore {
                 self?.openPlanOverlap(notice)
             } : nil
             showToast(Toast(notice.message, style: .error, action: action))
+            return .overlap
         } catch {
-            guard generation == ticket else { return }
+            guard generation == ticket else { return .failed }
             self.error = error.localizedDescription
             showToast(Toast(String(localized: "Didn't start: \(error.localizedDescription) [Tasks Store 38bbb7]"), style: .error))
+            return .failed
         }
     }
 
@@ -878,6 +965,12 @@ final class TasksStore {
                 #endif
             }
         }
+    }
+
+    /// Opens the covering to-do referenced by a superseded failed start or covered plan task, reusing the same
+    /// native-first routing as `openPlanOverlap` (#21809).
+    func openCoveringTodo(id: String?, url: URL? = nil) {
+        openPlanOverlap(PlanOverlapNotice(message: "", todoID: id, todoURL: url))
     }
 
     private func openExistingTodo(_ id: String) {

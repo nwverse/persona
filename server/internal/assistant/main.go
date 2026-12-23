@@ -3,15 +3,12 @@ package assistant
 import (
 	"bufio"
 	"context"
-	"crypto/sha256"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -20,17 +17,24 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/nwverse/persona/server/internal/assistant/idleness"
 
 	"github.com/nwverse/persona/sdk/go/wire"
 
-	approvalops "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
 	"github.com/nwverse/persona/server/internal/assistant/dbpools"
+	"github.com/nwverse/persona/server/internal/assistant/devupdate"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
+	"github.com/nwverse/persona/server/internal/assistant/managerhost"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/nodeupdate"
+	"github.com/nwverse/persona/server/internal/assistant/ownconfig"
+	"github.com/nwverse/persona/server/internal/assistant/owndb"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/assistant/reviews"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistant/views"
-	"github.com/nwverse/persona/server/internal/assistant/webbundlereview"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/db"
@@ -38,6 +42,7 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/errreport"
 	"github.com/nwverse/persona/server/internal/extmgr"
+	"github.com/nwverse/persona/server/internal/extmgr/larkxdm"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
@@ -45,7 +50,8 @@ import (
 	"github.com/nwverse/persona/server/internal/managerupdate"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/recordinghost"
+	"github.com/nwverse/persona/server/internal/spendcap"
+	"github.com/nwverse/persona/server/internal/stoploss"
 	"github.com/nwverse/persona/server/internal/update"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -62,7 +68,7 @@ func Main(ctx context.Context, build update.Build, stdin io.Reader) error {
 // MainHooks are what a caller of MainWith / RunManagerWith gets of the running manager besides.
 type MainHooks struct {
 	// PrepareDatabase admits and provisions the standalone Manager database before configuration can move.
-	PrepareDatabase func(context.Context, string, *ManagerConfig) error
+	PrepareDatabase func(context.Context, string, *managerconf.ManagerConfig) error
 	// BeforeDatabaseClose observes the active store after shutdown writes and before the pool closes.
 	BeforeDatabaseClose func(*db.DB)
 	// Ready is given the manager's Idle once it is made (before it connects to the hub).
@@ -73,6 +79,9 @@ type MainHooks struct {
 	HubVersion func(func() string)
 	// PreferManagerPackage lets an opted-in standalone cutover own the switch even on a shared launcher.
 	PreferManagerPackage func(func() bool)
+	// Handover receives the hot-handover runner once the manager is ready so service/standalone restarts can
+	// execute Freeze -> Drain -> Snapshot -> Lease Handover -> execChild -> automatic TakeBack on failure.
+	Handover func(func(ctx context.Context, execChild func(ctx context.Context, handoverSpec string) error) (tookBack, canContinue bool, err error))
 	// HostDataDir is the host's Persona data directory (~/.persona) captured before PERSONA_HOME is redirected to an
 	// independent manager's directory, so manager.hello can read the co-located node's machine-uid.
 	HostDataDir string
@@ -93,7 +102,7 @@ func MainWith(ctx context.Context, build update.Build, stdin io.Reader, h MainHo
 	if deploy == "" {
 		deploy = "external"
 	}
-	var token, hub, fingerprint string
+	var token, hub, fingerprint, fingerprintNext string
 	if deploy == DeployService {
 		// A service of its own on the hub's machine (hub.json assistant.mode service): bound once with a one-time
 		// code (`persona-manager join --builtin`), its hub, token and fingerprint in its manager.json; no stdin.
@@ -101,14 +110,14 @@ func MainWith(ctx context.Context, build update.Build, stdin io.Reader, h MainHo
 		if err != nil {
 			return err
 		}
-		token, hub, fingerprint = b.Token, b.Hub, b.Fingerprint
+		token, hub, fingerprint, fingerprintNext = b.Token, b.Hub, b.Fingerprint, b.FingerprintNext
 		// The hub takes the token before anything else of it happens (its configuration and files moved, its own
 		// database made or its data moved, its computers and extensions run): any refusal is a revoke.
 		var client *http.Client
 		if fingerprint != "" {
-			client = pinnedHTTPClient(fingerprint)
+			client = pinnedHTTPClient(fingerprint, fingerprintNext)
 		}
-		if err := tokenTaken(ctx, hub, token, client, logger.Printf); err != nil {
+		if err := managerhost.TokenTaken(ctx, hub, token, client, logger.Printf); err != nil {
 			return err
 		}
 	} else {
@@ -130,7 +139,7 @@ func MainWith(ctx context.Context, build update.Build, stdin io.Reader, h MainHo
 		if token == "" {
 			return errors.New("no bus token: set PERSONA_ASSISTANT_TOKEN (personad hub assistant-token prints one)")
 		}
-		if hub, fingerprint, err = externalHub(deploy, cfg.Listen); err != nil {
+		if hub, fingerprint, fingerprintNext, err = managerhost.ExternalHub(deploy, cfg.Listen); err != nil {
 			return err
 		}
 	}
@@ -149,37 +158,20 @@ func MainWith(ctx context.Context, build update.Build, stdin io.Reader, h MainHo
 	o.ID, o.Hub, o.Token, o.Deploy, o.Errors = assistantwire.AssistantID, hub, token, deploy, errs
 	// Its own service stops once the hub refuses its token (bound again, or a hub that starts the built-in manager
 	// itself again): nothing of it runs next to the one that has the token (manager.RunBuiltin waits for a new one).
-	o.Fingerprint, o.StopWhenRevoked, o.TokenFirst = fingerprint, deploy == DeployService, deploy == DeployService
+	o.Fingerprint, o.FingerprintNext = fingerprint, fingerprintNext
+	o.StopWhenRevoked, o.TokenFirst = deploy == DeployService, deploy == DeployService
 	o.RotateSecretKey = true
 	o.Logf, o.ExtConfig, o.Ready, o.PendingRestart = logger.Printf, ext, h.Ready, h.PendingRestart
-	o.HubVersion = h.HubVersion
+	o.HubVersion, o.Handover = h.HubVersion, h.Handover
 	o.HostDataDir = h.HostDataDir
 	if o.HostDataDir == "" {
 		o.HostDataDir = home
 	}
-	// Its own database, its data moved there once (owndb.go); the hub's while that cannot be yet.
-	if o.DatabaseURL, o.OnHubDatabase, err = builtinDatabase(ctx, home, cfg.DatabaseURL, provisionOwn, logger.Printf); err != nil {
+	// Its own database, its data moved there once (internal/assistant/owndb); the hub's while that cannot be yet.
+	if o.DatabaseURL, o.OnHubDatabase, err = owndb.BuiltinDatabase(ctx, home, cfg.DatabaseURL, owndb.ProvisionOwn, logger.Printf); err != nil {
 		return err
 	}
 	return run(ctx, build, o)
-}
-
-// tokenTaken dials the hub's bus once with token and hangs up (no handshake: no connection of the manager's is taken
-// over): bus.ErrRevoked when the hub refuses the token in any way, nil when it took it, and nil too when it did not
-// answer (the hub away: the manager runs as usual, and its bus stops it on a refusal later).
-func tokenTaken(ctx context.Context, hub, token string, client *http.Client, logf func(string, ...any)) error {
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	ws, err := bus.Dial(ctx, hub, token, client)
-	switch {
-	case err == nil:
-		_ = ws.Close(websocket.StatusNormalClosure, "token check")
-		return nil
-	case errors.Is(err, bus.ErrRevoked), errors.Is(err, bus.ErrRejected):
-		return fmt.Errorf("%w (%v)", bus.ErrRevoked, err)
-	}
-	logf("the hub did not answer (%v): starting; the bus connects when it can", err)
-	return nil
 }
 
 // DeployService is PERSONA_ASSISTANT_DEPLOY for the built-in manager as a service of its own on the hub's machine
@@ -198,52 +190,19 @@ func builtinFiles(home string) runOptions {
 		KBDir:      managerconf.KBDir(home)}
 }
 
-// moveFiles copies the built-in manager's keys from the data directory into its own directory, once
-// (managerconf.MoveFiles), and says what it did; one it could not copy is read where it was (managerconf.OwnFile).
-func moveFiles(home string, logf func(string, ...any)) {
-	copied, err := managerconf.MoveFiles(home)
-	if len(copied) > 0 {
-		logf("files: copied %s from %s into %s (once; the data directory keeps them for an older build)",
-			strings.Join(copied, ", "), home, managerconf.DefaultDir(home))
-	}
-	if err != nil {
-		logf("files: %s: %v (a key not copied is read where it was)", managerconf.DefaultDir(home), err)
-	}
-}
+// moveFiles copies the built-in manager's keys from the data directory into its own directory, once.
+func moveFiles(home string, logf func(string, ...any)) { managerhost.MoveFiles(home, logf) }
 
-// moveConfig takes the manager's sections out of the hub.json in hubDir into its manager.json, once
-// (managerconf.MoveExcept), says what it did, and reads the configuration the extensions, connectors and bots run with
-// (extmgr.LoadConfig), which run hands on as it is. A failed move, or a configuration that does not read, is an error
-// the manager does not start with: it would run without its sections, the user's gate rules (lark_gate,
-// connector_gate) among them, and the node would fall back to its own, which let every read through. Whatever starts
-// it again (the hub's backoff for the built-in manager, the service for one made in the app) has it say why again,
-// until the file is fixed.
+// moveConfig takes the manager's sections out of hub.json into manager.json, once, and loads them.
 func moveConfig(hubDir, file string, drop []string, logf func(string, ...any)) (*extmgr.Config, error) {
-	rep, err := managerconf.MoveExcept(hubDir, file, drop)
-	if err != nil {
-		return nil, fmt.Errorf("configuration: %w (%s)", err, notStarting)
-	}
-	if len(rep.Moved) > 0 {
-		logf("configuration: moved %s from hub.json into %s (once; hub.json keeps its copy for an older build, "+
-			"which nothing here reads; the sections as they were are in %s)", strings.Join(rep.Moved, ", "), file, rep.Backup)
-	}
-	if len(rep.Ignored) > 0 {
-		logf("configuration: %s: hub.json's copy differs from %s's, which is the one read; hub.json's is not used "+
-			"(kept in %s)", strings.Join(rep.Ignored, ", "), file, rep.Backup)
-	}
-	if len(rep.Stale) > 0 {
-		logf("configuration: hub.json's %s changed after they moved to %s, which is the one read: make the change there",
-			strings.Join(rep.Stale, ", "), file)
-	}
-	for _, u := range rep.Untrimmed {
-		logf("configuration: could not cut a copy of hub.json down to the moved sections (it may still hold "+
-			"hub.json's secrets): %s", u)
+	if err := managerhost.MoveConfigReport(hubDir, file, drop, notStarting, logf); err != nil {
+		return nil, err
 	}
 	cfg, err := extmgr.LoadConfig(hubDir, file)
 	if err != nil {
 		return nil, fmt.Errorf("configuration: %w (%s)", err, notStarting)
 	}
-	if _, err := readOwnConfig(file); err != nil { // the hello's sections (owner, Agents, kb, models: ownconfig.go)
+	if _, err := ownconfig.Read(file, maxSupervisionBatchMinutes); err != nil {
 		return nil, fmt.Errorf("configuration: %s: %w (%s)", file, err, notStarting)
 	}
 	return cfg, nil
@@ -257,7 +216,7 @@ const notStarting = "the manager does not start without its configuration: fix i
 type runOptions struct {
 	ID, Hub, Token, Deploy string
 	// Fingerprint pins the hub's TLS key (its public port's self-signed certificate); "" trusts the system's CAs.
-	Fingerprint string
+	Fingerprint, FingerprintNext string
 	// Dir is its data directory: the extensions; and, unless the fields below say otherwise, the knowledge base
 	// (data/), secret.key and handles.key.
 	Dir string
@@ -270,7 +229,8 @@ type runOptions struct {
 	ExtConfig   *extmgr.Config
 	DatabaseURL string
 	// OnHubDatabase: DatabaseURL is the database the built-in manager shares with the hub (its data not moved into
-	// its own yet, owndb.go): it holds the move's lock share there while it runs, so another process's move waits.
+	// its own yet, internal/assistant/owndb): it holds the move's lock share there while it runs, so another
+	// process's move waits.
 	OnHubDatabase bool
 	// RotateSecretKey: the built-in manager's, whose secret.key started as a copy of the hub's, rotates it to a key
 	// of its own once it runs on its own database (keyrotate.go). A manager made in the app made its own.
@@ -288,6 +248,7 @@ type runOptions struct {
 	PendingRestart       func(func(bool))
 	HubVersion           func(func() string)
 	PreferManagerPackage func(func() bool)
+	Handover             func(func(ctx context.Context, execChild func(ctx context.Context, handoverSpec string) error) (tookBack, canContinue bool, err error))
 	BeforeDatabaseClose  func(*db.DB)
 	// HostDataDir is the host's Persona data directory (~/.persona) used to read machine-uid for manager.hello.
 	HostDataDir string
@@ -318,20 +279,17 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 	if o.KBDir == "" {
 		o.KBDir = filepath.Join(home, "data")
 	}
-	var httpClient *http.Client
-	if o.Fingerprint != "" {
-		httpClient = pinnedHTTPClient(o.Fingerprint)
-	}
+	httpClient, onHubPins := managerhost.PinnedHubClient(hub, token, o.Fingerprint, o.FingerprintNext, o.ConfigFile, logf)
 	ctx, stop := context.WithCancel(ctx)
 	defer stop()
 	if o.OnHubDatabase {
 		// Still on the hub's database: the share of the move's lock while it runs, on a connection of its own let go
-		// last (after the database closes), so another process's move waits for it (owndb.go).
+		// last (after the database closes), so another process's move waits for it (internal/assistant/owndb).
 		share, err := db.HoldManagerShare(ctx, o.DatabaseURL)
 		if err != nil {
 			return fmt.Errorf("database: %w", err)
 		}
-		if movedOut(ctx, o.DatabaseURL) { // another start moved its data while this one waited for the share
+		if owndb.MovedOut(ctx, o.DatabaseURL) { // another start moved its data while this one waited for the share
 			share.Release()
 			return errors.New("database: its data moved into its own database meanwhile (or the hub's database cannot tell): the next start runs there")
 		}
@@ -340,7 +298,7 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 		watched := make(chan struct{})
 		go func() {
 			defer close(watched)
-			holdShare(ctx, share, o.DatabaseURL, cancel, logf)
+			owndb.HoldShare(ctx, share, o.DatabaseURL, cancel, logf)
 		}()
 		defer func() { // after the database closed (deferred later): the watcher stopped, then the share goes
 			cancel()
@@ -359,35 +317,28 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 		database.Close()
 	}()
 	poolLimits.CheckCapacity(ctx, database, logf)
-	// Acquire the single-writer manager lease with a strictly monotonic epoch before starting background loops or
-	// state writers; fence every manager setting write against this epoch and release it after in-flight work drains.
-	writerLease, err := acquireManagerWriterLease(ctx, database, writerLeaseHolderID(o.ID), defaultWriterLeaseTTL, defaultWriterLeaseRetry, logf)
+	holder := writerLeaseHolderID(o.ID)
+	leaseStart, err := dbpools.StartMainWriterLeaseSession(ctx, database, database, holder, defaultWriterLeaseTTL, defaultWriterLeaseRetry, defaultWriterLeaseReleaseTimeout, stop, logf)
 	if err != nil {
 		return fmt.Errorf("writer lease: %w", err)
 	}
-	stopWriterLease := startWriterLeaseRenewal(ctx, database, writerLease, defaultWriterLeaseTTL, stop, logf)
+	leaseSession, handoverGen, inProbation, isTakeBack := leaseStart.Session(), leaseStart.HandoverGen(), leaseStart.InProbation(), leaseStart.TakeBack()
+	defer leaseSession.StopAndRelease()
 	defer func() {
-		stopWriterLease()
-		releaseManagerWriterLease(database, writerLease, logf)
+		_ = spendcap.Default().ShutdownWithTimeout(3 * time.Second)
+		spendcap.Default().Configure(spendcap.WithWindowStore(nil))
 	}()
-	// Its own secret.key (keyrotate.go), before anything of it reads a secret; the old key's watcher, if any, stops
-	// before the database closes.
-	keyDone := make(chan struct{})
-	if o.RotateSecretKey && !o.OnHubDatabase {
-		pending, err := models.RotateSecretKey(ctx, database, home, o.SecretKey, logf)
-		if err != nil {
-			return err
-		}
-		if pending {
-			go func() {
-				defer close(keyDone)
-				models.KeepDroppingOldKey(ctx, database, home, o.SecretKey, logf)
-			}()
-		} else {
-			close(keyDone)
-		}
-	} else {
-		close(keyDone)
+	var stageBReady chan struct{}
+	if inProbation {
+		stageBReady = make(chan struct{})
+	}
+	keyDone, err := managerhost.StartSecretKeyRotation(ctx, o.RotateSecretKey && !o.OnHubDatabase, stageBReady,
+		func(rctx context.Context) (bool, error) {
+			return models.RotateSecretKey(rctx, database, home, o.SecretKey, logf)
+		},
+		func(rctx context.Context) { models.KeepDroppingOldKey(rctx, database, home, o.SecretKey, logf) }, logf)
+	if err != nil {
+		return err
 	}
 	defer func() {
 		stop()
@@ -396,46 +347,44 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 	// The user's computers are the manager's: it connects them itself (internal/devices, docs/server/machines.md "Who connects to computers").
 	var bh *BusHub
 	var svc *Service
-	var ext *extmgr.Manager
-	machineAliases := loadMachineAliases(o.ConfigFile, logf)
+	report := func(err error) { logf("extension host: %v", err) }
+	dialRelay := func(ctx context.Context, query string) (*websocket.Conn, error) {
+		return bus.DialAt(ctx, hub, token, httpClient, devicewire.RelayPath, query)
+	}
+	machineAliases := managerconf.MachineAliases(o.ConfigFile, logf)
 	// ConfigFile: its usage section (the account-pool gateways and their keys) is the devices', read and written there.
-	devs := devices.New(devices.Options{Edition: build.Edition, PackageHub: func() *bus.Client { return bh.Client() }, Store: database, ConfigFile: o.ConfigFile, TailcatKey: o.TailcatKey, ManagerID: o.ID,
+	peers, devs := managerhost.New(devices.Options{Edition: build.Edition, PackageHub: func() *bus.Client { return bh.Client() }, Store: database, ConfigFile: o.ConfigFile, SecretKey: o.SecretKey, TailcatKey: o.TailcatKey, ManagerID: o.ID,
 		MachineAliases: machineAliases,
-		Logf:           log.New(stderr, "devices: ", log.LstdFlags).Printf,
-		ProjectState:   func(st devicewire.States) devicewire.States { return svc.logicalProjectStates(st) },
+		UsageOwners:    managerhost.DeferredUsageOwners(&svc, (*Service).usageOwners),
+		OnSessionUsage: func(ctx context.Context, machine wireids.MachineID, session wireids.SessionID, _ string, byModel map[string]proto.UsageCounts, incremental bool) {
+			budgetRuntime(svc).RecordSessionUsage(ctx, machine, session, byModel, incremental)
+		},
+		StopLossSnapshot: func(ctx context.Context) (proto.StopLossSnapshot, error) {
+			return stopLossCtrl(svc).Hydrate(ctx)
+		},
+		StopLossCheck: func(ctx context.Context, target stoploss.Target) stoploss.Decision {
+			return evalStopLossTarget(svc, ctx, target)
+		},
+		Logf:         log.New(stderr, "devices: ", log.LstdFlags).Printf,
+		ProjectState: func(st devicewire.States) devicewire.States { return svc.logicalHistory().LogicalProjectStates(st) },
 		Answer: func(ctx context.Context, machine, method string, params json.RawMessage) (any, bool, error) {
 			if !waitsOnPerson(method) && method != "mcp.tools" { // discovery watches reconnect after restart; actual tool calls hold idle
 				svc.nodeAnswering.Add(1)
 				defer svc.nodeAnswering.Add(-1)
 			}
-			if err := svc.machineTrust(ctx, machine); err != nil { // not confirmed yet: nothing of the assistant's (machine_trust.go)
-				return nil, true, err
-			}
-			if out, ok, err := svc.NodeAnswer(ctx, machine, method, params); ok {
-				return out, ok, err
-			}
-			return svc.NodeRequest(ctx, machine, method, params) // the interactions, the MCP tools (fleet_events.go)
+			// Not confirmed yet: nothing of the assistant's (machine_trust.go). Past that, the interactions and the MCP tools too (fleet_events.go).
+			return svc.logicalHistory().AnswerNode(ctx, machine, method, params, svc.machineTrust)
 		},
-		Event:                  func(machine, event string, params json.RawMessage) bool { return svc.NodeEvent(machine, event, params) },
+		Event: func(machine, event string, params json.RawMessage) bool {
+			return svc.logicalHistory().NodeEvent(machine, event, params)
+		},
 		Detached:               func(machine string) { svc.NodeDetached(machine) },
 		HiddenAgentDirsChanged: func(machine string) { svc.HiddenAgentDirsChanged(machine) },
 		Location:               func() *time.Location { return svc.location(context.Background()) },
 		UpdateHandoffGrace:     func() time.Duration { return nodeupdate.HandoffGrace(svc.hello(context.Background())) },
 		PromptLanguage:         func() string { return answerLanguage(svc.hello(context.Background()).Locale) },
-		// The extensions' part of a node's connection and its events (internal/extmgr).
-		Own: func(ctx context.Context, machine string) map[string]json.RawMessage { return ext.Own(ctx, machine) },
-		OnConnected: func(machine string) {
-			ext.NodeConnected(machine)
-			if svc != nil {
-				svc.NodeConnected(ctx, machine)
-			}
-		},
-		OnResumed: func(machine string) {
-			if svc != nil {
-				svc.startNodeReachable(ctx, machine)
-			}
-		},
-		OnEvent: func(machine, event string, params json.RawMessage) bool { return ext.NodeEvent(machine, event, params) },
+		OnConnected:            func(machine string) { svc.NodeConnected(ctx, machine) },
+		OnResumed:              func(machine string) { svc.NodeConnected(ctx, machine) },
 		// The messages held for a machine's Agents changed (devices held.go): its rows again, nothing else of a list.
 		HeldChanged: func(machine string) { svc.publishSessions(machine) },
 		NodeUpdateFailed: func(machine, name, from, target string) { // an automatic update failed for good (#24921): the owner is pushed
@@ -443,136 +392,118 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 		},
 		// Manager-side checks appended to node.doctor / node.doctor.fix (execution_doctor.go).
 		DoctorChecks: func(ctx context.Context, machine string, lang i18n.Lang, fix bool) []devicewire.DoctorCheck {
-			if svc == nil {
-				return nil
-			}
 			return svc.models().MachineDoctorChecks(ctx, machine, lang, fix)
 		},
 		SyncAssistantHistory: func(ctx context.Context, machine, session string) {
-			if svc != nil {
-				if live, ok := svc.session(ctx, machine, session); ok {
-					_ = svc.historySync(ctx, database, machine, live)
-				}
+			if live, ok := svc.session(ctx, machine, session); ok {
+				_ = svc.historySync(ctx, database, machine, live)
 			}
 		},
 		// A new connection gets its settings and Persona's launchers (models_launchers_push.go), and is asked for its Agents'
 		// lines (#25219); one waiting to be confirmed gets them when it is (trustChanged, machine_trust.go).
 		NodeCalls: func(ctx context.Context, machine string) []devicewire.NodeCall {
 			calls := svc.models().NodeConnectCalls(ctx, machine)
-			if c, ok := svc.ownerWords().NodeConfigureCall(machine, svc.physicalDevices()); ok && !svc.machinePending(ctx, machine) {
+			if c, ok := svc.ownerWords().NodeConfigureCall(machine, svc.logicalHistory().PhysicalDevices()); ok && !svc.machinePending(ctx, machine) {
 				calls = append(calls, c)
 			}
 			return calls
 		},
-		DialRelay: func(ctx context.Context, query string) (*websocket.Conn, error) {
-			return bus.DialAt(ctx, hub, token, httpClient, devicewire.RelayPath, query)
-		},
+		DialRelay: dialRelay,
 		Connected: func() bool { return bh.Client().Peer() != nil },
 		// The official DeepSeek launchers' prepaid balances (#11825): the manager holds their sealed keys.
-		LauncherBalances: func(ctx context.Context) ([]proto.UsageAccount, bool) { return svc.models().LauncherBalances(ctx) },
-		// Usage sources of type extension (#12402): the extensions are made below; ext is read when a source is due.
-		UsageExtension: func(ctx context.Context, id, launcher string) (json.RawMessage, error) {
-			if ext == nil {
-				return nil, errors.New("extensions are not running")
-			}
-			return ext.UsageQuery(ctx, id, launcher)
-		},
-		DirectUsageSources: func() []devices.DirectUsageSource { return ext.DirectUsageSources() },
-		DirectUsageQuery: func(ctx context.Context, source devices.DirectUsageSource) (json.RawMessage, error) {
-			return ext.DirectUsageQuery(ctx, source)
-		},
-		Hub: lazyHost{c: func() *bus.Client { return bh.Client() }, devicesChanged: func() {
-			if svc != nil {
-				svc.invalidateDevicesList()
-			}
-		}}})
-	// The run-time module switch (the modules settings row), read once here, before the extensions: the kernel and every
-	// provider seam (moduleswitch) get the same list, so a module switched off is absent as one built out.
+		LauncherBalances:    func(ctx context.Context) ([]proto.UsageAccount, bool) { return svc.models().LauncherBalances(ctx) },
+		WriterEpoch:         leaseSession.Epoch,
+		IsProbation:         func() bool { l := leaseSession.Handle().Current(); return l != nil && l.Probation },
+		SideEffectGate:      leaseSession.Gate(),
+		OnStaleManagerEpoch: func() { svc.observeStoreWriteErr(db.ErrWriterLeaseLost) },
+		Hub:                 lazyHost{c: func() *bus.Client { return bh.Client() }, devicesChanged: func() { svc.invalidateDevicesList() }}}, report)
+	if stageBReady != nil {
+		peers.SetStartGate(stageBReady)
+	}
 	assistantStore := repositorystore.New(database)
 	modulesOff := ReadModuleSwitch(ctx, assistantStore, logf)
+	var stopForRestart func()
+	if managerhost.RestartSupervised(o.ID, deploy, os.Getpid()) {
+		stopForRestart = stop
+	}
+	var restoredHandoverGen atomic.Int64
+	var onProbationReady func(context.Context) error
+	var onStageBReady func()
+	var onFirstHello func(context.Context)
+	if inProbation {
+		onProbationReady = func(cctx context.Context) error {
+			return dbpools.ConfirmMainProbationWithHealth(cctx, database, leaseSession, handoverGen, restoredHandoverGen.Load(),
+				func(sctx context.Context, g int64) error { return ConfirmHandoverSnapshot(sctx, svc, g) },
+				bh.SendManagerHandover, bh.CloseConn, devs.BroadcastHandover, logf)
+		}
+		onStageBReady = func() { close(stageBReady) }
+	} else if isTakeBack {
+		onFirstHello = func(fctx context.Context) {
+			dbpools.NotifyTakeBackAborted(fctx, leaseSession, handoverGen, bh.SendManagerHandover, devs.BroadcastHandover, logf)
+		}
+	}
+	bh = NewBusHub(BusOptions{ID: o.ID, Hub: hub, Token: token, HTTPClient: httpClient, OnHubPins: onHubPins, Version: version, Deploy: deploy,
+		HostDataDir: o.HostDataDir, ConfigFile: o.ConfigFile, Outbox: database,
+		Logf: logf, Devices: devs, StopWhenRevoked: o.StopWhenRevoked, StopWhenRejected: o.TokenFirst,
+		StopForRestart: stopForRestart, OnWake: leaseSession.VerifyWake, SideEffectGate: leaseSession.Gate(),
+		HandoverGen: handoverGen, OnProbationReady: onProbationReady, OnStageBReady: onStageBReady, OnFirstHello: onFirstHello})
+	bh.initDRQuarantine(ctx)
+	svc = New(Options{Hub: bh, Store: func() Store { return assistantStore }, Logf: logf, Devices: devs,
+		ModulesOff: modulesOff,
+		KB:         &knowledge.Options{Dir: o.KBDir, KeyDir: o.HandlesDir}, SecretKey: o.SecretKey,
+		Trust: devs, AgentDirs: devs, HerdrSessions: devs, OrcaChats: devs, ID: o.ID, Build: version, RepositoryConfig: o.ConfigFile,
+		RemoteImageCache: filepath.Join(home, "cache", "remote-images"),
+		HealthCatalogDir: filepath.Join(home, "health-assets", "catalog")})
+	// Bind document delivery before exposing the service to requests or reconnects.
+	svc.initSpaceDocs(ctx)
+	_ = stopLossCtrl(svc)
 	// The assistant's pages (Dashboards, #15017) are the built-in manager's: the hub relays the extensions' routes to
 	// the default manager, and no other has pages (views/pages_ui.go).
 	var pages extmgr.Pages
 	if o.ID == assistantwire.AssistantID {
-		pages = views.PagesHook(func() *views.Component {
-			if svc == nil {
-				return nil
-			}
-			return svc.viewsComp()
-		})
+		pages = views.PagesHook(svc.viewsComp)
 	}
 	// The extensions, connectors and bots (internal/extmgr): the data directory here, its own sections in manager.json
 	// (as moveConfig read and checked them) and its own secret.key.
-	ext = extmgr.New(extmgr.Options{Modules: moduleswitch.Off(modulesOff...), Dir: home, ConfigFile: o.ConfigFile, Config: o.ExtConfig, SecretKey: o.SecretKey,
-		Store: database, Build: build, ManagerID: o.ID, HubURL: hub, HubClient: httpClient, HubProofKey: extwire.ProofKey(token),
+	ext := peers.NewExtensions(extmgr.Options{Modules: moduleswitch.Off(modulesOff...), Dir: home, ConfigFile: o.ConfigFile, Config: o.ExtConfig, SecretKey: o.SecretKey,
+		// Composition root wires the concrete visitor-DM component behind the
+		// neutral extmgr/guestdm port; the manager root never imports larkxdm.
+		GuestDM:              &larkxdm.Service{},
+		ScopedReview:         svc.sessionReviews.scoped,
+		BuiltinBootstraps:    settings.BuiltinBootstraps(reviews.WeeklyBootstrap(svc.location(ctx))),
+		BuiltinModuleAliases: settings.BuiltinModuleAliases(),
+		ModuleAliasesChanged: bh.PublishManagerStatus,
+		Store:                database, Build: build, ManagerID: o.ID, HubURL: hub, HubClient: httpClient, HubProofKey: extwire.ProofKey(token), HubRemote: deploy != "child",
+		WorkspaceTurns: func() extmgr.WorkspaceTurns {
+			return svc.workspaceTurns()
+		},
 		Logf: log.New(stderr, "extensions: ", log.LstdFlags).Printf,
-		Hub:  lazyHost{c: func() *bus.Client { return bh.Client() }, b: func() *BusHub { return bh }}, Devices: devs,
-		Assistant: func(ctx context.Context, method string, params json.RawMessage) (json.RawMessage, error) {
-			return bh.Answer(ctx, method, params)
-		},
-		AssistantEvent: func(event string, params json.RawMessage) { bh.TellLocal(event, params) },
-		WebBundleReviewOptions: func(ctx context.Context) []extwire.WebBundleReviewOption {
-			if !svc.hello(ctx).WebBundleReviewSelection {
-				return nil
-			}
-			return svc.models().WebBundleReviewCatalog(ctx, devs).Options()
-		},
-		WebBundleReviewer: func(ctx context.Context, selection *extwire.WebBundleReviewerSelection) (wireids.MachineID, webbundlereview.Run, error) {
-			return svc.models().WebBundleReviewCatalog(ctx, devs).Select(selection)
-		},
-		// A meeting's audio socket (assistantwire.SocketRoutes): svc is made below, before the extensions run.
-		AssistantSocket:  func(w http.ResponseWriter, r *http.Request) { svc.ServeSocket(w, r) },
-		RecordingCapture: func() recordinghost.Capture { return svc.RecordingCapture() },
-		TranscriptionChanged: func() {
-			if svc != nil {
-				svc.transcriptionReadinessChanged()
-			}
-		},
-		TracksChanged: func() {
-			if svc != nil {
-				svc.tracksChanged()
-			}
-		},
-		MCPToolsChanged: func() {
-			if svc != nil {
-				svc.extensionToolsChanged()
-			}
-		},
-		AssistantTools: func() []proto.Tool { return svc.toolsNow() },
+		Hub:  lazyHost{c: bh.Client, b: func() *BusHub { return bh }}, Devices: devs,
+		TranscriptionChanged: svc.transcriptionReadinessChanged,
+		TracksChanged:        svc.tracksChanged,
+		MCPToolsChanged:      svc.extensionToolsChanged,
+		AssistantTools:       svc.toolsNow,
 		// The model providers' keys that are references, for their provider extensions' details (launcher_secrets.go).
-		LauncherReferences: func(ctx context.Context) []extmgr.LauncherReference { return svc.models().LauncherReferences(ctx) },
+		LauncherReferences: svc.models().LauncherReferences,
 		AssistantMachine:   func() string { return svc.mainMachine(context.Background()) },
-		// A browser fill's readiness and hand-off card (secret_fill.go).
-		SecretFillReady: func(ctx context.Context, machine string) error { return svc.SecretFillReady(ctx, machine) },
-		ApproveSecretFill: func(ctx context.Context, convMachine, session, machine, site string, items []string, card proto.SecretHandoffInput) (string, string, error) {
-			return svc.ApproveSecretFill(ctx, convMachine, session, machine, site, items, card)
-		},
-		Ask: func(ctx context.Context, ix proto.Interaction) (proto.Resolution, error) { return svc.AskCard(ctx, ix) },
-		AskPrepared: func(ctx context.Context, ix proto.Interaction, op approvalops.Operation) (approvalops.Outcome, error) {
-			return svc.AskPreparedCard(ctx, ix, op)
-		},
-		DialRelay: func(ctx context.Context, query string) (*websocket.Conn, error) {
-			return bus.DialAt(ctx, hub, token, httpClient, devicewire.RelayPath, query)
-		},
-		Connected: func() bool { return bh.Client().Peer() != nil },
+		DialRelay:          dialRelay,
 		Connection: func() any {
 			if p := bh.Client().Peer(); p != nil {
 				return p
 			}
 			return nil
 		},
-		Lang:     func() i18n.Lang { return svc.lang(context.Background()) },
-		Timezone: func() string { return svc.userTZ() },
-		Pages:    pages})
-	o.Errors.ext.Store(ext)
-	var stopForRestart func()
-	if managerRestartSupervised(o.ID, deploy, os.Getpid()) {
-		stopForRestart = stop
+		Lang:         func() i18n.Lang { return svc.lang(context.Background()) },
+		Timezone:     svc.userTZ,
+		OnSendFact:   svc.approvalDurable().NotifySentRow,
+		DRQuarantine: bh.drQuarantined, RestartManager: stopForRestart,
+		Pages: pages, LegacyUIPlaces: legacyUIPlacementFeed, PublicURL: func() string { return svc.hello(context.Background()).PublicURL }}, bh, svc)
+	bh.opts.Extensions = ext.SocketRelay(extmgr.Options{DialRelay: dialRelay, AssistantSocket: svc.ServeSocket, Logf: logf})
+	if ext != nil {
+		svc.SetExtensions(ext)
+		o.Errors.ext.Store(ext)
+		defer o.Errors.ext.Store(nil)
 	}
-	bh = NewBusHub(BusOptions{ID: o.ID, Hub: hub, Token: token, HTTPClient: httpClient, Version: version, Deploy: deploy,
-		HostDataDir: o.HostDataDir, ConfigFile: o.ConfigFile, Outbox: database, Features: func() []string { return svc.moduleFeatures() },
-		Logf: logf, Devices: devs, Extensions: ext, StopWhenRevoked: o.StopWhenRevoked, StopWhenRejected: o.TokenFirst,
-		StopForRestart: stopForRestart})
 	if o.PendingRestart != nil {
 		o.PendingRestart(bh.SetPendingRestart)
 	}
@@ -582,38 +513,44 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 	if o.PreferManagerPackage != nil {
 		o.PreferManagerPackage(func() bool { return devs.ManagerPackagePreferred(version) })
 	}
-	// The knowledge base in its directory, kept as its manager.json's kb section says (over the hub's hello). The model
-	// providers' keys are sealed with its own secret.key.
-	svc = New(Options{Hub: bh, Store: func() Store { return assistantStore }, Logf: logf, Devices: devs,
-		ModulesOff: modulesOff, // the built-in modules switched off (modules.go)
-		KB:         &knowledge.Options{Dir: o.KBDir, KeyDir: o.HandlesDir}, SecretKey: o.SecretKey,
-		Trust: devs, AgentDirs: devs, HerdrSessions: devs, OrcaChats: devs, ID: o.ID, Build: version, RepositoryConfig: o.ConfigFile,
-		RemoteImageCache: filepath.Join(home, "cache", "remote-images")})
-	// A node can reconnect before the scheduler starts. Its restored approval
-	// timers and storage retries belong to this manager's lifetime too.
+	if filepath.IsAbs(o.HostDataDir) && svc.decisionScratchRoot == "" {
+		svc.decisionScratchRoot = filepath.Join(o.HostDataDir, "assistant", ".scratch")
+	}
 	svc.running.Store(&ctx)
-	svc.setWriterLeaseLostHandler(stop)
-	svc.SetExtensions(ext) // the connectors', Cua's and ego's tools, in this process (fleet_tools.go)
-	// When the north star's recording began (north_star.go).
-	go svc.northStarStarted(ctx)
+	svc.setWriterLeaseLostHandler(leaseSession.TriggerLost)
+	svc.writerLease.SetFence(leaseSession.Fence())
+	svc.writerLease.SetRenewPaused(leaseSession.RenewPaused())
+	handoverCtrl := newServiceHandoverController(database, database, leaseSession, bh, svc, devs, holder, logf)
+	bh.SetHandoverController(handoverCtrl)
+	if o.Handover != nil {
+		o.Handover(func(hctx context.Context, execChild func(context.Context, string) error) (bool, bool, error) {
+			out, herr := handoverCtrl.Coordinator().RunParentHandover(hctx, func(cctx context.Context, prep *dbpools.PreparedHandover) error {
+				return execChild(cctx, prep.EnvSpec())
+			})
+			return out.RolledBack(), out.RolledBack() || !errors.Is(herr, dbpools.ErrHandoverTakeBackFailed), herr
+		})
+	}
+	restoredGen, err := dbpools.SettleMainHandoverRestoreWithHealth(ctx, database, database, leaseSession, leaseStart,
+		func(rctx context.Context) (int64, error) { return RestoreHandoverSnapshot(rctx, svc) },
+		func(cctx context.Context, g int64) error { return ConfirmHandoverSnapshot(cctx, svc, g) }, logf)
+	if err != nil {
+		return err
+	}
+	restoredHandoverGen.Store(restoredGen)
+	go func() {
+		if stageBReady != nil {
+			select {
+			case <-stageBReady:
+			case <-ctx.Done():
+				return
+			}
+		}
+		svc.northStar().RecordingStarted(ctx)
+	}()
 	if o.Ready != nil {
-		o.Ready(func(ctx context.Context) (bool, string) { return managerIdle(ctx, bh, svc, ext) })
+		o.Ready(func(ctx context.Context) idleness.Report { return managerIdle(ctx, bh, svc, peers) })
 	}
 	logf("connecting to %s as %s", hub, o.ID)
-	// Keep devices and extensions alive while bh.Run drains in-flight scheduled tasks and relay handlers on SIGTERM,
-	// then stop them cleanly before releasing the writer lease and closing the database.
-	depCtx, stopDeps := context.WithCancel(context.WithoutCancel(ctx))
-	defer stopDeps()
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		_ = devs.Run(depCtx) // after depCtx: hands the machines over to the next manager, then lets them go
-	}()
-	extDone := make(chan struct{})
-	go func() {
-		defer close(extDone)
-		_ = ext.Run(depCtx) // after depCtx: stops the extensions' programs (they are the manager's children)
-	}()
 	var developmentDone chan *managerupdate.DevelopmentImage
 	if o.ID != assistantwire.AssistantID || o.Deploy == DeployService {
 		updateDir := home
@@ -630,8 +567,8 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 				if err := managerupdate.MarkReady(home, build); err != nil {
 					logf("manager update readiness: %v", err)
 				}
-				image = followDevelopment(ctx, updateDir, o.HostDataDir, build, devs, func(ctx context.Context) (bool, string) {
-					return managerIdle(ctx, bh, svc, ext)
+				image = devupdate.Follow(ctx, updateDir, o.HostDataDir, build, devs, func(ctx context.Context) idleness.Report {
+					return managerIdle(ctx, bh, svc, peers)
 				}, logf, activeDatabase)
 				if image != nil {
 					stop()
@@ -639,11 +576,16 @@ func run(ctx context.Context, build update.Build, o runOptions) error {
 			}
 		}()
 	}
-	err = bh.Run(ctx, svc)
-	stop()     // a refused token ends Run before ctx: stop background work
-	stopDeps() // in-flight tasks/relays have drained: stop computers and extensions before releasing the writer lease
-	<-done
-	<-extDone
+	err = peers.Run(ctx, stop, func(ctx context.Context) error { return bh.Run(ctx, svc) })
+	if !handoverCtrl.Prepared() {
+		if l := database.WriterLease(); l == nil || !l.Probation {
+			snapCtx, snapCancel := context.WithTimeout(db.Control(context.Background()), defaultWriterLeaseReleaseTimeout)
+			if _, serr := CaptureHandoverSnapshot(snapCtx, svc); serr != nil {
+				logf("handover snapshot capture on stop: %v", serr)
+			}
+			snapCancel()
+		}
+	}
 	if developmentDone != nil {
 		if image := <-developmentDone; image != nil {
 			return image
@@ -678,7 +620,7 @@ func (l lazyHost) Call(ctx context.Context, method string, params, out any) erro
 func (l lazyHost) Notify(event string, params any) error {
 	if bc, ok := params.(Broadcast); ok && event == assistantwire.EventBroadcast && l.b != nil {
 		if bh := l.b(); bh != nil && bh.out != nil {
-			return bh.sendBroadcast(context.Background(), bc)
+			return bh.sendBroadcast(bh.serveCtx(), bc)
 		}
 	}
 	return l.c().Notify(event, params)
@@ -696,58 +638,16 @@ func readHubConfig() (hubConfig, error) {
 	cfg, err := readHubConfigAt(identity.HomeDir())
 	if err == nil {
 		// How long a logical conversation's input may wait for its receipt before it expires (logical_undelivered.go).
-		if d, ok := logicalInputDeadlineFrom(identity.Getenv("PERSONA_INPUT_DELIVERY_DEADLINE")); ok {
-			logicalInputDeliveryDeadline = d
+		if d, ok := logicalhistory.LogicalInputDeadlineFrom(identity.Getenv("PERSONA_INPUT_DELIVERY_DEADLINE")); ok {
+			logicalhistory.LogicalInputDeliveryDeadline = d
 		}
 	}
 	return cfg, err
 }
 
 func readHubConfigAt(home string) (hubConfig, error) {
-	cfg := hubConfig{Listen: ":18660"}
-	b, err := os.ReadFile(filepath.Join(home, "hub.json"))
-	switch {
-	case err == nil:
-		if err := json.Unmarshal(b, &cfg); err != nil {
-			return cfg, fmt.Errorf("hub.json: %w", err)
-		}
-	case !os.IsNotExist(err):
-		return cfg, err
-	}
-	if v := identity.Getenv("PERSONA_DATABASE_URL"); v != "" {
-		cfg.DatabaseURL = v
-	}
-	if v := identity.Getenv("PERSONA_LISTEN"); v != "" {
-		cfg.Listen = v
-	}
-	return cfg, nil
-}
-
-// externalHub is the hub an assistant the hub didn't bind connects to, and its TLS pin. PERSONA_ASSISTANT_HUB is the
-// hub (the one on this machine, from listen, without it). PERSONA_ASSISTANT_FINGERPRINT pins an https hub's public key,
-// the fp `personad hub pair` prints (docs/operations/network.md): what an assistant elsewhere (assistant.external)
-// needs to reach a hub with its own self-signed certificate, as a manager's manager.json has it (#1255). Without it
-// the system's CAs are trusted. The hub's own child dials its local address and takes no pin.
-func externalHub(deploy, listen string) (hub, fingerprint string, err error) {
-	hub = strings.TrimSpace(identity.Getenv("PERSONA_ASSISTANT_HUB"))
-	if hub == "" {
-		hub = managerconf.LocalHubURL(listen)
-	}
-	if deploy == "child" {
-		return hub, "", nil
-	}
-	fingerprint = strings.TrimSpace(identity.Getenv("PERSONA_ASSISTANT_FINGERPRINT"))
-	if fingerprint == "" {
-		return hub, "", nil
-	}
-	if sum, err := base64.RawURLEncoding.DecodeString(fingerprint); err != nil || len(sum) != sha256.Size {
-		return "", "", errors.New("PERSONA_ASSISTANT_FINGERPRINT is not a hub fingerprint: 43 characters of base64url, " +
-			"the fp personad hub pair prints")
-	}
-	if u, err := url.Parse(hub); err != nil || u.Scheme != "https" {
-		return "", "", fmt.Errorf("PERSONA_ASSISTANT_FINGERPRINT pins an https hub, and PERSONA_ASSISTANT_HUB is %q", hub)
-	}
-	return hub, fingerprint, nil
+	url, listen, err := managerhost.ReadHubConfigAt(home)
+	return hubConfig{DatabaseURL: url, Listen: listen}, err
 }
 
 // errorTee is the manager process's log writer: lines go to stderr, and its error lines become the manager's error
@@ -759,16 +659,59 @@ type errorTee struct {
 
 func newErrorTee(build update.Build) *errorTee {
 	ref := &atomic.Pointer[extmgr.Manager]{}
-	return &errorTee{ext: ref, Tee: &errreport.Tee{W: os.Stderr, Build: managerErrorBuild(build),
+	b := errreport.Build{Source: wire.ErrorSourceManager, Release: build.Version, Commit: build.Commit}
+	if build.Number > 0 {
+		b.Build = strconv.FormatInt(build.Number, 10)
+	}
+	return &errorTee{ext: ref, Tee: &errreport.Tee{W: os.Stderr, Build: b,
 		On:   func() bool { return ref.Load().ErrorReportsAsked() },
 		Sink: func(r wire.ErrorReport) { ref.Load().ReportOwn(r) }}}
 }
 
-// managerErrorBuild is what the manager says of itself in its error reports.
-func managerErrorBuild(b update.Build) errreport.Build {
-	out := errreport.Build{Source: wire.ErrorSourceManager, Release: b.Version, Commit: b.Commit}
-	if b.Number > 0 {
-		out.Build = strconv.FormatInt(b.Number, 10)
+// usageOwners snapshots the same books the direction tree uses, once per
+// background write batch. It never asks a node or reads a transcript.
+func (s *Service) usageOwners(ctx context.Context, sessions map[string][]string) (devices.UsageOwnerLookup, error) {
+	saved, ok := s.settingsLastGood(ctx)
+	if !ok {
+		return nil, errAssistantSettingsUnread
 	}
-	return out
+	cfg := s.effective(ctx, saved)
+	_, index, err := s.logicalHistory().ReadLogicalIndex(false, true)
+	if err != nil {
+		return nil, err
+	}
+	special, known, err := s.directionSpecialSessions(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	records, err := s.directionSessionRecords(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.ensureTodosLoaded(ctx); err != nil {
+		return nil, err
+	}
+	for key := range special {
+		if d := s.directionOf(key[1]); d != nil && d.Outside != nil {
+			delete(special, key) // registered for workers, no leader conversation
+		}
+	}
+	owners, err := managerhost.NewUsageMembershipWithStore(ctx, s.store(), cfg.Main, special, known, sessions, s.physicalAliases)
+	if err != nil {
+		return nil, err
+	}
+	for key, e := range s.directionEntries(records) {
+		owners.File(key, e.Direction, e.live())
+	}
+	s.todos.mu.RLock()
+	for _, t := range s.todos.todos {
+		for _, a := range t.Agents {
+			owners.Link(a.MachineID, a.SessionID, t.ID, t.DirectionID, t.directionStored, a.LinkedAt, a.ReleasedAt, a.DismissedAt)
+		}
+	}
+	s.todos.mu.RUnlock()
+	return owners.Lookup(s.canonical, conversationhistory.IndexLookup(index, s.physicalAliases), func(directions map[string]string) map[string]string {
+		items := s.treeTodos()
+		return s.directionOwners(items).resolveEffectiveDirections(items, directions)
+	}), nil
 }

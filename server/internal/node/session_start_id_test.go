@@ -1,3 +1,5 @@
+//go:build !node_shard || node_session
+
 package node
 
 import (
@@ -33,7 +35,7 @@ func TestSyncStartUsesTheHubNamedSessionID(t *testing.T) {
 		t.Fatalf("answered session id %q, want the hub-named %q", s.SessionID, named)
 	}
 	typed := f.trace("pane.send_input")
-	want := startCmd("claude", "--session-id "+named, personaDir(home))
+	want := startCmd("claude", "--session-id "+named, personaDir(home)) + " --strict-mcp-config"
 	if !slices.Contains(typed, call("pane.send_input", map[string]any{"pane_id": "w1:p2", "keys": []string{"Enter"}, "text": want})) {
 		t.Fatalf("typed %v, want a start under %s", typed, named)
 	}

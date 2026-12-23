@@ -9,6 +9,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/assistant/inboxtranslate"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -47,11 +48,9 @@ func TestReplyTranslationUsesTranslatePurposeAndCache(t *testing.T) {
 func TestReplyTranslationDoesNotReuseClippedShortText(t *testing.T) {
 	h := newInboxHub(t)
 	model, calls := captureModel(t, `{"texts":["Translation"]}`)
-	h.in.mu.Lock()
-	h.in.models[models.PurposeTranslate] = model
-	h.in.mu.Unlock()
-	text := strings.Repeat("x", translateText+20)
-	if _, err := h.Service.translateTexts(context.Background(), []string{text}, "en"); err != nil {
+	h.in.setPurposeModel(models.PurposeTranslate, model)
+	text := strings.Repeat("x", inboxtranslate.ShortTextMax+20)
+	if _, err := h.Service.inboxtranslate().Texts(context.Background(), []string{text}, "en"); err != nil {
 		t.Fatal(err)
 	}
 	body, _ := json.Marshal(map[string]string{"text": text, "target": "en"})
@@ -64,9 +63,7 @@ func TestReplyTranslationDoesNotReuseClippedShortText(t *testing.T) {
 func TestReplyTranslationRejectsInvalidInputWithoutCallingModel(t *testing.T) {
 	h := newInboxHub(t)
 	model, calls := captureModel(t, `{"texts":["Translation"]}`)
-	h.in.mu.Lock()
-	h.in.models[models.PurposeTranslate] = model
-	h.in.mu.Unlock()
+	h.in.setPurposeModel(models.PurposeTranslate, model)
 	for _, text := range []string{"", "   ", strings.Repeat("x", 32001)} {
 		body, _ := json.Marshal(map[string]string{"text": text, "target": "en"})
 		if code, _ := inboxCall(t, h.routes(), "POST", "/api/v1/translate/message", string(body)); code != http.StatusBadRequest {
@@ -82,9 +79,7 @@ func TestReplyTranslationRejectsEmptyModelOutput(t *testing.T) {
 	for _, text := range []string{"", " \t "} {
 		h := newInboxHub(t)
 		answer, _ := json.Marshal(map[string][]string{"texts": {text}})
-		h.in.mu.Lock()
-		h.in.models[models.PurposeTranslate] = fakeModel(t, string(answer))
-		h.in.mu.Unlock()
+		h.in.setPurposeModel(models.PurposeTranslate, fakeModel(t, string(answer)))
 		if code, _ := inboxCall(t, h.routes(), "POST", "/api/v1/translate/message", `{"text":"Original","target":"en"}`); code != http.StatusBadGateway {
 			t.Fatalf("empty translation returned HTTP %d", code)
 		}
@@ -95,10 +90,8 @@ func TestReplyTranslationHonorsIndependentModelChanges(t *testing.T) {
 	h := newInboxHub(t)
 	var mu sync.Mutex
 	var modelList []string
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var in struct {
-			Model string `json:"model"`
-		}
+	upstream := httptest.NewServer(noCatalog(func(w http.ResponseWriter, r *http.Request) {
+		var in struct{ Model string }
 		if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
 			t.Error(err)
 		}

@@ -20,6 +20,7 @@ import (
 	"github.com/nwverse/persona/server/internal/cachewarm"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
+	"github.com/nwverse/persona/server/internal/node/netdiag"
 	"github.com/nwverse/persona/server/internal/noderunner/runnerproto"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -56,7 +57,7 @@ type assistantCachePool struct {
 type cacheWarmRoute struct{ launcher, upstream string }
 
 func (n *Node) cacheWarmPool() *assistantCachePool {
-	if k := n.keeper; k != nil {
+	if k := n.keeper(); k != nil {
 		k.mu.Lock()
 		defer k.mu.Unlock()
 		if k.cacheWarm == nil {
@@ -190,13 +191,14 @@ func (p *assistantProc) cacheWarmTripped() bool {
 // recycleTrippedCacheWarm runs under assistantLife. The result reader starts it separately so an in-flight send
 // can finish waiting for controls or compaction without waiting on the reader.
 func (n *Node) recycleTrippedCacheWarm(p *assistantProc) bool {
+	subagentActive := p.agent == "claude" && p.alive() && n.hasRunningSubagent(p.id)
 	n.mu.Lock()
-	if n.procs[p.id] != p {
+	if n.processes.Session(p.id) != p {
 		n.mu.Unlock()
 		return true
 	}
 	p.mu.Lock()
-	working := p.workingLocked()
+	working := p.workingLocked() || subagentActive
 	busy, turnErr, turnKind := p.busy, p.turnError, p.turnErrorKind
 	p.mu.Unlock()
 	if p.alive() && working {
@@ -240,7 +242,11 @@ func (n *Node) startCacheWarmWith(id, launcher, cwd, settings, configPath string
 		return nil, "", ""
 	}
 	b := n.cacheWarmPool()
-	p, err := cachewarm.NewWithProxy(id, resources.CacheUpstream, cacheWarmProxyFunc(resources.ProxyEnv), n.logf)
+	var adapter cachewarm.ProviderAdapter = cachewarm.AnthropicAdapter{}
+	if h := n.assistantRuntime(launcher); h != nil && h.agent() == agyAgent {
+		adapter = cachewarm.CloudCodeAdapter{}
+	}
+	p, err := cachewarm.NewWithProxy(id, resources.CacheUpstream, cacheWarmProxyFunc(resources.ProxyEnv), n.logf, adapter)
 	if err != nil {
 		return nil, "", ""
 	}
@@ -255,6 +261,9 @@ func (n *Node) startCacheWarmWith(id, launcher, cwd, settings, configPath string
 
 // cacheWarmResources gives local and hosted starts identical scope, breaker checks, and precedence.
 func (n *Node) cacheWarmResources(id, launcher, cwd, settings, configPath string, c assistantCompaction, e modelExecution, excluded bool) (runnerproto.Resources, cacheWarmRoute, string, bool) {
+	if h := n.assistantRuntime(launcher); h != nil && h.agent() == agyAgent {
+		return n.agyCacheWarmResources(h, launcher, c, e, excluded)
+	}
 	if e.CacheKeepalive == nil || !e.CacheKeepalive.Valid() {
 		return runnerproto.Resources{}, cacheWarmRoute{}, "", false
 	}
@@ -312,7 +321,7 @@ func (n *Node) claudeEffectiveProxyEnv(launcher, cwd, settings, configPath strin
 			own = withInheritedNoProxy(own, func(k string) string { return cmp.Or(userNP[k], shell[k]) })
 		}
 		procList := append(withoutEnv(envList(resolveProxyEnvFromLayers(nil, shell)), clear), own...)
-		procList = withoutDeadProxies(procList, own, c.endpoint, nil)
+		procList = netdiag.WithoutDeadProxies(procList, own, c.endpoint, nil)
 		base := envListToMap(procList)
 
 		var layers []map[string]string
@@ -596,17 +605,25 @@ func (n *Node) sweepCacheWarm(ctx context.Context, now time.Time) {
 			check, cancel := context.WithTimeout(ctx, 15*time.Second)
 			defer cancel()
 			launcher, current, known := n.assistantModelDecision(check, id)
-			if n.executionFingerprint(e.launcher, modelExecution{}) != e.stamp || !known || launcher != e.launcher || current.Model != e.execution.Model || current.Effort != e.execution.Effort || current.Fingerprint != e.execution.Fingerprint || current.IsMain != e.execution.IsMain || current.Interactive != e.execution.Interactive || current.SupervisionInstructions != e.execution.SupervisionInstructions || assistantOriginToolPolicy(current.Origin) != assistantOriginToolPolicy(e.execution.Origin) {
+			if current.Visitor || n.isVisitorSession(id) || current.IsRouter() || n.isRouterSession(id) || n.executionFingerprint(e.launcher, modelExecution{}) != e.stamp || !known || launcher != e.launcher || current.Model != e.execution.Model || current.Effort != e.execution.Effort || current.Fingerprint != e.execution.Fingerprint || current.IsMain != e.execution.IsMain || current.Interactive != e.execution.Interactive || current.SupervisionInstructions != e.execution.SupervisionInstructions || current.StyleResolved && current.StyleInstructions != e.execution.StyleInstructions || current.SystemPromptResolved && current.SystemPrompt != e.execution.SystemPrompt || assistantOriginToolPolicy(current.Origin) != assistantOriginToolPolicy(e.execution.Origin) {
 				e.proxy.Forget()
 				return
 			}
 			n.mu.Lock()
-			p := n.procs[id]
+			p := n.processes.Session(id)
 			n.mu.Unlock()
-			idle := true
+			idle := !runtimeSessionID(id)
+			if h, _, ok := n.runtimes.belongs(id); ok && h != nil {
+				status := n.runtimeStatus(h, id)
+				idle = status == proto.StatusIdle || status == proto.StatusDone
+				if n.runtimes.activeCompaction(id) != nil {
+					idle = false
+				}
+			}
 			if p != nil {
+				subagentActive := p.agent == "claude" && p.alive() && n.hasRunningSubagent(id)
 				p.mu.Lock()
-				idle = !p.busy && !p.compacting
+				idle = !p.workingLocked() && !subagentActive
 				p.mu.Unlock()
 			}
 			e.proxy.Tick(ctx, now, current.CacheKeepalive, idle)

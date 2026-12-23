@@ -106,6 +106,15 @@ func (d *Devices) saveFleetMap(uids bool) {
 		f.mu.Unlock()
 	}
 }
+
+// waits: the hub.json entry id waits for its owner to confirm it (the hub's handover; hub machine_trust.go). The uid
+// its node reports is the node's own word, so until then it is remembered and stands for nothing. The entry is not
+// grouped on it (fleetRegroup): its connection would carry a confirmed computer's calls. Nor is it on the entry's
+// card (decorate): the hub lists one card a uid, and the apps confirm or reject the entry on its own. It counts once
+// the handover no longer lists the entry. While the hub cannot say which wait (PendingUnknown) uids count as before:
+// it and the assistant keep every computer out until it can.
+func waits(cfg devicewire.Config, id string) bool { return slices.Contains(cfg.Pending, id) }
+
 func (d *Devices) fleetRegroup() {
 	f := &d.fleet
 	f.mu.Lock()
@@ -132,7 +141,7 @@ func (d *Devices) fleetRegroup() {
 	byKey := make(map[string]*group, len(all))
 	for _, p := range all {
 		k := "p:" + p.key
-		if uid := f.uids[p.key]; uid != "" {
+		if uid := f.uids[p.key]; uid != "" && (p.src == nil || !waits(cfgSnapshot, p.src.cfg.ID)) {
 			k = "u:" + uid
 		}
 		if byKey[k] == nil {
@@ -196,6 +205,9 @@ func (d *Devices) fleetRegroup() {
 			}
 			taken[id], cfg.ID, cfg.Kind, cfg.Name = true, id, kindHub, cmp.Or(cfg.Name, ps[0].mid)
 			m = newMachine(d, cfg)
+			if prev := f.derivedByID[id]; prev != nil {
+				m.advanceConnEpoch(prev.connEpoch.Load())
+			}
 			m.raw, m.derived = ps[0].rec.Cfg, true
 		} else {
 			var cfg struct{ Name string }
@@ -218,20 +230,25 @@ func (d *Devices) fleetRegroup() {
 	d.mu.Lock()
 	ctx := d.ctx
 	d.mu.Unlock()
-	var started [][2]string
+	type derivedStart struct {
+		m     *Machine
+		mctx  context.Context
+		hubID string
+	}
+	var started []derivedStart
 	for _, m := range newDerived {
 		if f.cancel[m] == nil {
 			var hubID string
 			if ps := newPaths[m]; len(ps) > 0 {
 				hubID = ps[0].hub
 			}
-			started = append(started, [2]string{m.cfg.ID, hubID})
+			var mctx context.Context
 			if ctx != nil {
-				mctx, cancel := context.WithCancel(ctx)
+				var cancel context.CancelFunc
+				mctx, cancel = context.WithCancel(ctx)
 				f.cancel[m], m.ctx = cancel, mctx
-				d.workers.Add(1)
-				go func(m *Machine, mctx context.Context) { defer d.workers.Done(); m.run(mctx) }(m, mctx)
 			}
+			started = append(started, derivedStart{m: m, mctx: mctx, hubID: hubID})
 		}
 	}
 	changed := len(gone) > 0 || len(started) > 0 || !maps.Equal(newAbsorbed, f.absorbed) || !samePaths(f.paths, newPaths)
@@ -254,13 +271,21 @@ func (d *Devices) fleetRegroup() {
 		if cancel != nil {
 			cancel()
 		}
+		d.metrics.raiseEpochFloor(m.cfg.ID, m.connEpoch.Load())
 		d.logf("[%s] no longer reachable through any hub of the group: removed", m.cfg.ID)
-		if d.machineByID(m.cfg.ID) == nil {
+		if cur := d.machineByID(m.cfg.ID); cur == nil {
 			d.forgetMachine(m.cfg.ID)
+		} else if cur != m {
+			cur.advanceConnEpoch(max(m.connEpoch.Load(), d.metrics.activeEpochOf(m.cfg.ID), d.metrics.activeEpochOf(cur.cfg.ID)))
 		}
 	}
 	for _, sd := range started {
-		d.logf("[%s] a member's computer: reached through %s", sd[0], hubNameCfg(cfgSnapshot, sd[1]))
+		d.logf("[%s] a member's computer: reached through %s", sd.m.cfg.ID, hubNameCfg(cfgSnapshot, sd.hubID))
+		if sd.mctx != nil {
+			sd.m.advanceConnEpoch(d.metrics.activeEpochOf(sd.m.cfg.ID))
+			d.workers.Add(1)
+			go func(m *Machine, mctx context.Context) { defer d.workers.Done(); m.run(mctx) }(sd.m, sd.mctx)
+		}
 	}
 	for _, m := range wake {
 		m.wake()
@@ -315,8 +340,11 @@ func (d *Devices) wakeOwnerOf(m *Machine) {
 	}
 }
 func (d *Devices) parkReason(m *Machine) string {
+	if d.isMachineRevoked(m) {
+		return "revoked"
+	}
 	if mesh := d.config().Mesh; mesh != nil && mesh.Member {
-		return "由中心 hub「" + mesh.CenterName + "」连着"
+		return "由中心 Persona 服务器「" + mesh.CenterName + "」连着"
 	}
 	d.fleet.mu.Lock()
 	defer d.fleet.mu.Unlock()

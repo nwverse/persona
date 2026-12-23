@@ -28,7 +28,9 @@ import { draftLine, rowLine } from "../../lib/row-line";
 import { useLeftDraft } from "../../lib/drafts";
 import { rememberSessionRow, useStore } from "../../lib/store";
 import type { Session } from "../../lib/types";
+import { usePublicUIPlacements } from "../../lib/ui-placements-client";
 import { ultracodeMarkShown } from "../../lib/ultracode";
+import { PHONE, useMedia } from "../../lib/viewport";
 import { CodingAgentAvatar } from "../../ui/CodingAgentAvatar";
 import { BackgroundStallHint } from "../../ui/BackgroundStallHint";
 import { cx } from "../../ui/atoms";
@@ -38,6 +40,10 @@ import { UltraMark } from "../chat/Ultracode";
 import { CURRENT_ROW, type GoFn, type RegFn, type RowMenuFn, useRowMenuSource } from "../SidebarParts";
 import { sidebarRowHover } from "../SidebarRowHover";
 import { FACET_PAGES, resetOf } from "./agent-filter-shared";
+import { AGENT_ROW_PIN, projectAgentRowMenu } from "./agent-row-menu-placements";
+import { projectAgentsDirectory } from "./agents-directory-placements";
+import { agentSelectionDomKey, isSelectableAgentSession } from "../../lib/agent-selection-key";
+import { useAgentSelection } from "../../lib/agent-selection-context";
 
 export { applyDimensionFilters, buildAgentFacets } from "../../lib/agent-chatlist-filter";
 
@@ -56,6 +62,9 @@ export function AgentFilterChips({
   plan?: SearchPlan;
 }) {
   const [editingPlan, setEditingPlan] = useState(false);
+  const publicPlacements = usePublicUIPlacements();
+  const formFactor = useMedia(PHONE) ? "compact" : "regular";
+  const dirPlacements = useMemo(() => projectAgentsDirectory(publicPlacements, formFactor), [publicPlacements, formFactor]);
   const activeScope = SEARCH_SCOPES.find((s) => s.key === filters.scope) ?? SEARCH_SCOPES[0];
 
   const chips: { key: string; label: string; onRemove: () => void; onEdit?: () => void }[] = [];
@@ -87,7 +96,7 @@ export function AgentFilterChips({
   if (filters.since) {
     chips.push({ key: "since", label: `since:${filters.since}`, onRemove: () => onChange({ ...filters, since: undefined }) });
   }
-  if (chips.length === 0 && !filters.searchAsCode) return null;
+  if (!dirPlacements.showFilters || (chips.length === 0 && !filters.searchAsCode)) return null;
 
   return (
     <div className="mt-1.5 flex flex-col gap-1.5 px-1" data-testid="agent-filter-chips">
@@ -100,12 +109,14 @@ export function AgentFilterChips({
               className="inline-flex max-w-full items-center gap-1 rounded-full bg-inset py-0.5 pr-1 pl-2 font-medium text-ink shadow-hairline"
             >
               {chip.onEdit ? (
+                /* edits the active query chip inside projected filter strip */
                 <button type="button" onClick={chip.onEdit} title={t("sidebar.search_sessions")} className="min-w-0 truncate text-left hover:text-accent-ink">
                   {chip.label}
                 </button>
               ) : (
                 <span className="min-w-0 truncate">{chip.label}</span>
               )}
+              {/* removes one active filter chip */}
               <button
                 type="button"
                 aria-label={t("lib-agent-filter.remove_filter", { name: chip.label })}
@@ -116,6 +127,7 @@ export function AgentFilterChips({
               </button>
             </span>
           ))}
+          {/* resets active filter chips */}
           <button
             type="button"
             data-testid="scoped-filter-reset"
@@ -147,6 +159,7 @@ export function AgentFilterChips({
               className="min-w-0 flex-1 bg-transparent font-mono text-ink outline-none"
             />
           ) : (
+            /* edits the search-as-code query plan */
             <button
               type="button"
               onClick={() => setEditingPlan(true)}
@@ -156,6 +169,7 @@ export function AgentFilterChips({
               {plan.code}
             </button>
           )}
+          {/* turns off search-as-code plan bar */}
           <button
             type="button"
             data-testid="search-as-code-off"
@@ -235,6 +249,15 @@ export const AgentChatListRow = memo(function AgentChatListRow({
   const source = sessionSource(s);
   const regRow = useMemo(() => reg(k), [reg, k]);
   const readSource = useRowMenuSource(ownRow(s));
+  const publicPlacements = usePublicUIPlacements();
+  const formFactor = useMedia(PHONE) ? "compact" : "regular";
+  const showPinButton = useMemo(
+    () => projectAgentRowMenu(publicPlacements, formFactor).visibility[AGENT_ROW_PIN] !== "hidden",
+    [publicPlacements, formFactor],
+  );
+  const selection = useAgentSelection();
+  const selecting = Boolean(selection?.active && isSelectableAgentSession(s));
+  const selected = selecting && selection!.isSelected(s);
 
   return (
     <div
@@ -243,27 +266,60 @@ export const AgentChatListRow = memo(function AgentChatListRow({
       data-pinned={pinned ? "true" : "false"}
       className={cx(
         "group/row relative rounded-[10px] transition-colors",
-        pinned && !active && "bg-inset/45 ring-1 ring-line/60",
+        pinned && !active && !selected && "bg-inset/45 ring-1 ring-line/60",
       )}
     >
       <a
         ref={regRow}
         href={href(to)}
+        role={selecting ? "checkbox" : undefined}
+        aria-checked={selecting ? selected : undefined}
+        aria-label={selecting ? title : undefined}
+        data-agent-select-key={selecting ? agentSelectionDomKey(s) : undefined}
+        data-agent-selected={selecting ? (selected ? "true" : "false") : undefined}
         onClick={(e) => {
+          if (selecting) {
+            e.preventDefault();
+            e.stopPropagation();
+            selection!.toggle(s);
+            return;
+          }
           rememberSessionRow(s);
           go(to)(e);
         }}
-        {...(onMenu ? contextMenuProps((at, el) => onMenu(s, el, at, readSource)) : {})}
+        {...(selecting
+          ? {
+              onKeyDown: (e: React.KeyboardEvent) => {
+                if (e.key !== " " && e.key !== "Enter") return;
+                e.preventDefault();
+                e.stopPropagation();
+                selection!.toggle(s);
+              },
+            }
+          : onMenu ? contextMenuProps((at, el) => onMenu(s, el, at, readSource)) : {})}
         {...sidebarRowHover(() => ({ title, session: row, draft, tab: associatedTab }))}
         onMouseEnter={() => hover(k)}
         onFocus={() => hover(k)}
         onBlur={() => hover(null)}
-        aria-current={active ? "page" : undefined}
+        aria-current={!selecting && active ? "page" : undefined}
         className={cx(
           "relative z-10 flex w-full items-start gap-2.5 rounded-[10px] px-2.5 py-2 transition-colors",
-          active ? CURRENT_ROW : "hover:bg-hover",
+          selecting && "cursor-pointer select-none",
+          selected ? "bg-accent-tint ring-1 ring-inset ring-accent" : active ? CURRENT_ROW : "hover:bg-hover",
         )}
       >
+        {selecting && (
+          <span
+            aria-hidden
+            data-agent-select-checkbox={selected ? "checked" : "unchecked"}
+            className={cx(
+              "mt-1.5 flex size-4 shrink-0 items-center justify-center rounded-[4px] border transition-colors",
+              selected ? "border-accent bg-accent text-white" : "border-line-strong bg-surface",
+            )}
+          >
+            {selected && <Icon name="check" size={11} stroke={2.6} />}
+          </span>
+        )}
         {/* Left: Bare colored Agent mark + top-right live status + bottom-right cutout hosting engine badge */}
         <CodingAgentAvatar
           session={row}
@@ -367,41 +423,47 @@ export const AgentChatListRow = memo(function AgentChatListRow({
       </a>
 
       {/* Hover / right actions: One-click Pin/Unpin button + More menu button */}
-      <div className="absolute top-1.5 right-1.5 z-20 hidden items-center gap-0.5 group-hover/row:flex [@media(hover:none)]:flex">
-        <button
-          type="button"
-          data-testid="agent-row-pin-button"
-          aria-label={pinned ? t("sidebar.unpin") : t("sidebar.pin")}
-          title={pinned ? t("sidebar.unpin") : t("sidebar.pin")}
-          onClick={(e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            void flipPin(s);
-          }}
-          className={cx(
-            "flex size-6 items-center justify-center rounded-[6px] bg-hover transition-colors hover:bg-hover-2",
-            pinned ? "text-accent" : "text-ink-3 hover:text-ink",
+      {(showPinButton || onMenu) && (
+        <div className={cx("absolute top-1.5 right-1.5 z-20 hidden items-center gap-0.5 group-hover/row:flex [@media(hover:none)]:flex", selecting && "!hidden")}>
+          {showPinButton && (
+            /* projected core/agents.row-pin quick action */
+            <button
+              type="button"
+              data-testid="agent-row-pin-button"
+              aria-label={pinned ? t("sidebar.unpin") : t("sidebar.pin")}
+              title={pinned ? t("sidebar.unpin") : t("sidebar.pin")}
+              onClick={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                void flipPin(s);
+              }}
+              className={cx(
+                "flex size-6 items-center justify-center rounded-[6px] bg-hover transition-colors hover:bg-hover-2",
+                pinned ? "text-accent" : "text-ink-3 hover:text-ink",
+              )}
+            >
+              <Icon name="pin" size={12} stroke={2.1} />
+            </button>
           )}
-        >
-          <Icon name="pin" size={12} stroke={2.1} />
-        </button>
-        {onMenu && (
-          <button
-            type="button"
-            aria-label={t("sidebar.agent_actions")}
-            aria-haspopup="menu"
-            title={t("sidebar.more")}
-            onClick={(e) => {
-              e.preventDefault();
-              e.stopPropagation();
-              onMenu(s, e.currentTarget.parentElement ?? e.currentTarget, undefined, readSource);
-            }}
-            className="flex size-6 items-center justify-center rounded-[6px] bg-hover text-ink-3 hover:bg-hover-2 hover:text-ink"
-          >
-            <Icon name="more" size={13} />
-          </button>
-        )}
-      </div>
+          {onMenu && (
+            /* host-protected row overflow trigger */
+            <button
+              type="button"
+              aria-label={t("sidebar.agent_actions")}
+              aria-haspopup="menu"
+              title={t("sidebar.more")}
+              onClick={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                onMenu(s, e.currentTarget.parentElement ?? e.currentTarget, undefined, readSource);
+              }}
+              className="flex size-6 items-center justify-center rounded-[6px] bg-hover text-ink-3 hover:bg-hover-2 hover:text-ink"
+            >
+              <Icon name="more" size={13} />
+            </button>
+          )}
+        </div>
+      )}
     </div>
   );
 });

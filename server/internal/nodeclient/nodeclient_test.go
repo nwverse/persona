@@ -337,3 +337,108 @@ func TestDialWithFallbackPrefersPrimaryAndRespectsAway(t *testing.T) {
 		t.Fatalf("primary dial = (%q, %v), want primary response", string(got), err)
 	}
 }
+
+func TestRunHookNegotiatesResultContext(t *testing.T) {
+	dir, err := os.MkdirTemp("", "hook")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	t.Setenv("PERSONA_HOME", dir)
+	socket := SocketPath()
+	if err := os.MkdirAll(filepath.Dir(socket), 0700); err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	const reply = `{"hookSpecificOutput":{"hookEventName":"PostToolUse","additionalContext":"Delegated permission"}}`
+	for _, enabled := range []bool{false, true} {
+		got := make(chan Request, 1)
+		go func() {
+			c, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			defer c.Close()
+			var req Request
+			if json.NewDecoder(c).Decode(&req) != nil {
+				return
+			}
+			got <- req
+			_, _ = c.Write([]byte(`{"output":` + reply + "}\n"))
+		}()
+		var args []string
+		if enabled {
+			args = []string{ResultContextFlag}
+		}
+		var out bytes.Buffer
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		RunHook(ctx, args, strings.NewReader(`{"hook_event_name":"PostToolUse","session_id":"session","tool_name":"Bash"}`), &out)
+		select {
+		case req := <-got:
+			if req.ResultContext != enabled || strings.TrimSpace(out.String()) != reply {
+				t.Errorf("negotiation=%t output=%q", req.ResultContext, out.String())
+			}
+		case <-ctx.Done():
+			t.Error("hook request missing")
+		}
+		cancel()
+	}
+}
+
+func TestResultHooksDialOnce(t *testing.T) {
+	for _, event := range []string{"PostToolUse", "PostToolUseFailure", "SubagentStop", "PreCompact"} {
+		attempts := 0
+		_, err := dialHook(t.Context(), event, Request{}, func(ctx context.Context, _ any) ([]byte, error) {
+			attempts++
+			deadline, ok := ctx.Deadline()
+			if !ok || time.Until(deadline) > 2*time.Second {
+				t.Fatal("unbounded result hook")
+			}
+			if attempts > 1 {
+				t.Fatal("retried result hook during restart")
+			}
+			return []byte(`{"retry":true}`), nil
+		})
+		if err != nil || attempts != 1 {
+			t.Fatalf("%s: attempts=%d err=%v", event, attempts, err)
+		}
+	}
+}
+
+func TestRunHookPreCompactPlainEvidence(t *testing.T) {
+	dir, err := os.MkdirTemp("", "hook")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(dir)
+	t.Setenv("PERSONA_HOME", dir)
+	if err := os.MkdirAll(filepath.Dir(SocketPath()), 0700); err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("unix", SocketPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	const want = `<session-evidence>{"Question":["scope"],"Corrections":["keep \\ and <data>"]}</session-evidence>`
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		var req Request
+		if json.NewDecoder(c).Decode(&req) == nil {
+			_ = json.NewEncoder(c).Encode(map[string]string{"output": want})
+		}
+	}()
+	var out bytes.Buffer
+	RunHook(t.Context(), nil, strings.NewReader(`{"hook_event_name":"PreCompact","session_id":"room"}`), &out)
+	if out.String() != want+"\n" {
+		t.Fatalf("hook output %q", out.String())
+	}
+}

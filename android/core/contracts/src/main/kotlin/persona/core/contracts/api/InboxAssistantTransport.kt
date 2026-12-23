@@ -1,5 +1,7 @@
 package persona.core.contracts.api
 
+import persona.core.contracts.InboxFolderMove
+import persona.core.contracts.InboxFolderSettingsPatch
 import persona.core.contracts.MessagingOutboundRequest
 import persona.core.contracts.SessionKey
 import kotlinx.coroutines.flow.StateFlow
@@ -172,11 +174,12 @@ interface InboxAssistantTransport {
     /**
      * The direction tree of the default manager (`GET /api/v1/assistant/directions/tree`, #4352): `{directions: [{id,
      * name, secretary?, counts: {working, needs_you, stuck, review}, external?, machine_id?, session_id?}]}`, the current
-     * directions in the leaders' order. Outside metadata is additive and absent from older hubs.
+     * directions in the leaders' order. With [conversationHomes], the hub can also return ordinary conversations
+     * as separate task homes. Older hubs omit `conversations` and keep their original task placement.
      * The hub answers it for the default manager alone. A transport without it says so (as an older hub's 404 does), and
      * the drawer keeps the flat direction rows.
      */
-    suspend fun directionsTreeOf(manager: String?): JsonObject =
+    suspend fun directionsTreeOf(manager: String?, conversationHomes: Boolean = false): JsonObject =
         throw UnsupportedOperationException("Direction tree unavailable")
     /** [createConversation] for one manager (null: the default), as [assistantOf]. */
     suspend fun createConversationOf(manager: String?, main: Boolean, launcher: String? = null): JsonObject =
@@ -251,6 +254,17 @@ interface InboxAssistantTransport {
     /** `DELETE /api/v1/inbox/policies/{id}`. */
     suspend fun removeInboxPolicy(id: String): Unit = throw UnsupportedOperationException("Inbox policies unavailable")
 
+    // Folders (docs/assistant/inbox.md "Folders"): automatic filing settings and manual/AI item folder moves.
+    /** `GET /api/v1/inbox/folders[?sources=all]`: `{enabled, rules, folders: [{path, count, open}]}`. */
+    suspend fun inboxFolders(sources: String? = "all"): JsonObject =
+        throw UnsupportedOperationException("Inbox folders unavailable")
+    /** `PUT /api/v1/inbox/folders[?sources=all]` `{enabled?, rules?}`: `{enabled, rules, folders}`. */
+    suspend fun updateInboxFolders(patch: InboxFolderSettingsPatch, sources: String? = "all"): JsonObject =
+        throw UnsupportedOperationException("Inbox folders unavailable")
+    /** `PUT /api/v1/inbox/{id}/folder` `{folder: "<path>" | "" | null}`: updated listed item. */
+    suspend fun moveInboxItemFolder(itemId: String, move: InboxFolderMove): JsonObject =
+        throw UnsupportedOperationException("Inbox folders unavailable")
+
     // A Feishu chat's pinned messages (iOS `LarkChatPins`): reading the list marks the pins read upstream.
     /** `GET /api/v1/lark/conversations/{feed}/pins?limit=50&account_id=&cursor=`. */
     suspend fun larkChatPins(feedId: String, accountId: String?, cursor: String?): JsonObject =
@@ -264,6 +278,18 @@ interface InboxAssistantTransport {
     /** `POST /api/v1/lark/conversations/{feed}/read-states` `{message_ids}`: receipts of my messages. */
     suspend fun larkReadStates(feedId: String, messageIds: List<String>): JsonObject =
         throw UnsupportedOperationException("Read receipts unavailable")
+    /** `POST /api/v1/lark/conversations/{feed}/images`: JSON with base64 `data`, optional `reply_to` and `thread`. */
+    suspend fun sendLarkImage(
+        feedId: String,
+        upload: LarkAttachmentUpload,
+        manager: String? = null,
+    ): JsonObject = throw UnsupportedOperationException("Lark image upload unavailable")
+    /** `POST /api/v1/lark/conversations/{feed}/files`: raw `application/octet-stream` body with query metadata. */
+    suspend fun sendLarkFile(
+        feedId: String,
+        upload: LarkAttachmentUpload,
+        manager: String? = null,
+    ): JsonObject = throw UnsupportedOperationException("Lark file upload unavailable")
 }
 
 interface InboxAssistantConnection {

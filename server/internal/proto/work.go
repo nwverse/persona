@@ -3,6 +3,7 @@ package proto
 import (
 	"bytes"
 	"encoding/json"
+	"slices"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -36,10 +37,19 @@ func (p WorkPhase) Valid() bool {
 	}
 }
 
-// WorkState is a session's work state (Session.Work).
+// WorkState is a session's work state (Session.Work). Besides the hub's turn triage, the same object carries the
+// unified conversation-work counts (#29846): the todos, native subagents, workflows and child sessions that belong to
+// the conversation. A row with no triage state keeps Phase empty and carries only those counts.
 type WorkState struct {
 	Phase WorkPhase `json:"phase"`
-	On    string    `json:"on,omitempty"`
+	// Running, NeedsYou, Failed and DoneRecent summarize the conversation's child work, regardless of whether it came
+	// from a managed todo or a runtime-native background agent. DoneRecent counts units that finished within the
+	// manager's 24-hour window. They are optional and omitted when zero, so older hubs and clients stay compatible.
+	Running    int    `json:"running,omitempty"`
+	NeedsYou   int    `json:"needs_you,omitempty"`
+	Failed     int    `json:"failed,omitempty"`
+	DoneRecent int    `json:"done_recent,omitempty"`
+	On         string `json:"on,omitempty"`
 	// Line is one line for the lists: the conclusion when done, what it waits for when blocked.
 	Line string `json:"line,omitempty"`
 	// Wait / Then: what it waits for and what it will do then (agent, external).
@@ -90,6 +100,11 @@ type WorkState struct {
 	By     string    `json:"by,omitempty"`
 }
 
+// ConversationWork is the unified child-work summary carried by WorkState. It is an alias rather than a second
+// pointer on Session: `work` already names the session's work object on the wire, and Session has no room for another
+// pointer in its allocation size class. Code that handles only the aggregate counts can use this name.
+type ConversationWork = WorkState
+
 // workTime gives a zero time the same null-clearing behavior a *time.Time had.
 type workTime struct {
 	time.Time
@@ -109,6 +124,7 @@ func (w *WorkState) UnmarshalJSON(data []byte) error {
 	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
 		return nil
 	}
+	cp := cloneWorkState(*w)
 	type plain WorkState
 	decoded := struct {
 		WakeAt        workTime `json:"wake_at"`
@@ -117,20 +133,56 @@ func (w *WorkState) UnmarshalJSON(data []byte) error {
 		RetiredTurnAt workTime `json:"retired_turn_at"`
 		*plain
 	}{
-		WakeAt:        workTime{Time: w.WakeAt},
-		ResetsAt:      workTime{Time: w.ResetsAt},
-		RetiredAt:     workTime{Time: w.RetiredAt},
-		RetiredTurnAt: workTime{Time: w.RetiredTurnAt},
-		plain:         (*plain)(w),
+		WakeAt:        workTime{Time: cp.WakeAt},
+		ResetsAt:      workTime{Time: cp.ResetsAt},
+		RetiredAt:     workTime{Time: cp.RetiredAt},
+		RetiredTurnAt: workTime{Time: cp.RetiredTurnAt},
+		plain:         (*plain)(&cp),
 	}
 	if err := json.Unmarshal(data, &decoded); err != nil {
 		return err
 	}
-	w.WakeAt = decoded.WakeAt.Time
-	w.ResetsAt = decoded.ResetsAt.Time
-	w.RetiredAt = decoded.RetiredAt.Time
-	w.RetiredTurnAt = decoded.RetiredTurnAt.Time
+	cp.WakeAt = decoded.WakeAt.Time
+	cp.ResetsAt = decoded.ResetsAt.Time
+	cp.RetiredAt = decoded.RetiredAt.Time
+	cp.RetiredTurnAt = decoded.RetiredTurnAt.Time
+	*w = cp
 	return nil
+}
+
+func cloneWorkState(w WorkState) WorkState {
+	if w.Agent != nil {
+		v := *w.Agent
+		w.Agent = &v
+	}
+	if w.Link != nil {
+		v := *w.Link
+		w.Link = &v
+	}
+	if w.Artifacts != nil {
+		w.Artifacts = slices.Clone(w.Artifacts)
+	}
+	if w.Closeout != nil {
+		v := *w.Closeout
+		v.Did = slices.Clone(v.Did)
+		if v.Checked != nil {
+			c := *v.Checked
+			v.Checked = &c
+		}
+		w.Closeout = &v
+	}
+	if w.CI != nil {
+		v := *w.CI
+		w.CI = &v
+	}
+	if w.Questions != nil {
+		qs := slices.Clone(w.Questions)
+		for i := range qs {
+			qs[i].Options = slices.Clone(qs[i].Options)
+		}
+		w.Questions = qs
+	}
+	return w
 }
 
 // A closeout's status, and its answers on merged and deployed.
@@ -222,18 +274,20 @@ func (l *WorkLink) UnmarshalJSON(data []byte) error {
 	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
 		return nil
 	}
+	cp := *l
 	type plain WorkLink
 	decoded := struct {
 		ExpiresAt workTime `json:"expires_at"`
 		*plain
 	}{
-		ExpiresAt: workTime{Time: l.ExpiresAt},
-		plain:     (*plain)(l),
+		ExpiresAt: workTime{Time: cp.ExpiresAt},
+		plain:     (*plain)(&cp),
 	}
 	if err := json.Unmarshal(data, &decoded); err != nil {
 		return err
 	}
-	l.ExpiresAt = decoded.ExpiresAt.Time
+	cp.ExpiresAt = decoded.ExpiresAt.Time
+	*l = cp
 	return nil
 }
 

@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -144,21 +145,39 @@ func escapePathID(kind, id string) (string, error) {
 	return url.PathEscape(id), nil
 }
 
+// HubHeaders declares this SDK's HTTP and WebSocket protocol. A local extension
+// may receive an ordinary Hub credential instead of a scoped extension token.
+func HubHeaders(token string) http.Header {
+	return http.Header{
+		"Authorization":              {"Bearer " + token},
+		"X-Persona-Client":           {"go-sdk/1"},
+		"X-Persona-Client-Protocol":  {"3"},
+		"X-Persona-Min-Hub-Protocol": {"1"},
+	}
+}
+
 func (c *HubHTTPClient) doJSON(ctx context.Context, method, path string, query url.Values, reqBody, out any) error {
+	_, err := c.doJSONHeaders(ctx, method, path, query, reqBody, out)
+	return err
+}
+
+// doJSONHeaders is doJSON plus the successful response headers, needed when a
+// protocol marker travels in a header rather than the envelope body.
+func (c *HubHTTPClient) doJSONHeaders(ctx context.Context, method, path string, query url.Values, reqBody, out any) (http.Header, error) {
 	if c == nil {
-		return errors.New("ext: nil hub HTTP client")
+		return nil, errors.New("ext: nil hub HTTP client")
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
-		return err
+		return nil, err
 	}
 	var bodyReader io.Reader
 	if reqBody != nil {
 		raw, err := json.Marshal(reqBody)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		bodyReader = bytes.NewReader(raw)
 	}
@@ -168,16 +187,16 @@ func (c *HubHTTPClient) doJSON(ctx context.Context, method, path string, query u
 	}
 	req, err := http.NewRequestWithContext(ctx, method, target, bodyReader)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	req.Header.Set("Authorization", "Bearer "+c.token)
+	req.Header = HubHeaders(c.token)
 	req.Header.Set("Accept", "application/json")
 	if reqBody != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
 	resp, err := c.client.Do(req)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer func() {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
@@ -204,25 +223,26 @@ func (c *HubHTTPClient) doJSON(ctx context.Context, method, path string, query u
 				httpErr.Message = parsed.Message
 			}
 		}
-		return httpErr
+		return nil, httpErr
 	}
+	headers := resp.Header.Clone()
 	if out == nil {
-		return nil
+		return headers, nil
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, hubHTTPMaxSuccessBody+1))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if len(raw) > hubHTTPMaxSuccessBody {
-		return fmt.Errorf("ext: hub HTTP %s %s response exceeds %d bytes", method, path, hubHTTPMaxSuccessBody)
+		return nil, fmt.Errorf("ext: hub HTTP %s %s response exceeds %d bytes", method, path, hubHTTPMaxSuccessBody)
 	}
 	if len(bytes.TrimSpace(raw)) == 0 {
-		return fmt.Errorf("ext: hub HTTP %s %s returned empty body", method, path)
+		return nil, fmt.Errorf("ext: hub HTTP %s %s returned empty body", method, path)
 	}
 	if err := json.Unmarshal(raw, out); err != nil {
-		return fmt.Errorf("ext: decode hub HTTP %s %s response: %w", method, path, err)
+		return nil, fmt.Errorf("ext: decode hub HTTP %s %s response: %w", method, path, err)
 	}
-	return nil
+	return headers, nil
 }
 
 // --- Decisions (scope: decisions.raise) ---
@@ -405,29 +425,30 @@ const (
 
 // NotifyRequest is the body of POST /api/v1/notify (scope: notify).
 type NotifyRequest struct {
-	Title     string `json:"title,omitempty"`
-	Body      string `json:"body,omitempty"`
-	MachineID string `json:"machine_id,omitempty"`
-	SessionID string `json:"session_id,omitempty"`
-	Level     string `json:"level,omitempty"`
-	ID        string `json:"id,omitempty"`
-	Silent    bool   `json:"silent,omitempty"`
-	PushLevel string `json:"push_level,omitempty"`
+	OccurrenceKey wire.NotifyOccurrenceKey `json:"occurrence_key,omitempty"`
+	Destination   *wire.NotifyDestination  `json:"destination,omitempty"`
+	Title         string                   `json:"title,omitempty"`
+	Body          string                   `json:"body,omitempty"`
+	MachineID     string                   `json:"machine_id,omitempty"`
+	SessionID     string                   `json:"session_id,omitempty"`
+	Level         string                   `json:"level,omitempty"`
+	ID            string                   `json:"id,omitempty"`
+	Silent        bool                     `json:"silent,omitempty"`
+	PushLevel     string                   `json:"push_level,omitempty"`
 	// Category is one of the manifest's notification_categories ids for this alert (#13402). Check
 	// Init.On("notification_categories", category) first and skip a category the owner switched off; a hub without
 	// the extension_notify_categories feature ignores the field and delivers the alert uncategorized.
-	Category string              `json:"category,omitempty"`
-	UI       string              `json:"ui,omitempty"`
-	State    string              `json:"state,omitempty"`
-	Actions  []wire.NotifyAction `json:"actions,omitempty"`
+	Category string `json:"category,omitempty"`
+	UI       string `json:"ui,omitempty"`
+	State    string `json:"state,omitempty"`
+	// Actions are at most three buttons. A traditional action runs the notification's ui.action; an action with
+	// Quick set instead runs that declared shortcut and must not carry the legacy Input prompt. Quick-only alerts
+	// cannot name UI/State: older clients then fail closed rather than invoking the unapproved ui.action fallback.
+	Actions []wire.NotifyAction `json:"actions,omitempty"`
 }
 
 // NotifyResult is the response of POST /api/v1/notify.
-type NotifyResult struct {
-	Sent   bool   `json:"sent"`
-	Held   bool   `json:"held,omitempty"`
-	Reason string `json:"reason,omitempty"`
-}
+type NotifyResult = wire.NotifyResult
 
 // SendNotify sends an alert notification to the owner's devices via POST /api/v1/notify (scope: notify).
 func (c *HubHTTPClient) SendNotify(ctx context.Context, req NotifyRequest) (NotifyResult, error) {
@@ -436,6 +457,26 @@ func (c *HubHTTPClient) SendNotify(ctx context.Context, req NotifyRequest) (Noti
 		return NotifyResult{}, err
 	}
 	return res, nil
+}
+
+func (h *Hub) RuntimeInfo(ctx context.Context) (wire.HubInfo, error) {
+	return callHub[wire.HubInfo](ctx, h, "hub.context", struct{}{})
+}
+
+func (c *HubHTTPClient) SendOccurrence(ctx context.Context, hub *Hub, req NotifyRequest) error {
+	info, err := hub.RuntimeInfo(ctx)
+	if err != nil {
+		return err
+	}
+	switch {
+	case slices.Contains(info.Capabilities, "notify_occurrences"):
+		_, err := c.SendNotify(ctx, req)
+		return err
+	case slices.Contains(info.Capabilities, "notify_compat"):
+		return hub.Call(ctx, "notify.compat", req, nil)
+	default:
+		return errors.New("notification occurrences unavailable")
+	}
 }
 
 // --- To-dos (scopes: todos.read, todos.write) ---
@@ -511,6 +552,9 @@ type Todo struct {
 	ParentTitle            string                     `json:"parent_title,omitempty"`
 	EffectiveDirectionID   string                     `json:"effective_direction_id,omitempty"`
 	EffectiveDirectionName string                     `json:"effective_direction_name,omitempty"`
+	// Ask is the raw waiting-question object when the to-do blocks on the
+	// owner's decision; absent or null for ordinary to-dos.
+	Ask json.RawMessage `json:"ask,omitempty"`
 }
 
 // ListTodosOptions configures optional pagination or closed-row bounding for GET /api/v1/todos.
@@ -646,6 +690,11 @@ type todoExternalRunEnvelope struct {
 }
 
 // ListTodos lists to-dos visible to this extension via GET /api/v1/todos (scope: todos.read).
+//
+// Deprecated: the mixed /todos ledger is the compatibility-window N-1 read.
+// New code reads ListTasks and ListPersonalTodoItems separately (or
+// ReadOwnerLedger). This method disappears with the /todos prefix after
+// client_protocol=3 adoption; it is retained for older hubs only.
 func (c *HubHTTPClient) ListTodos(ctx context.Context, opts ListTodosOptions) (TodoListResult, error) {
 	if opts.Limit < 0 {
 		return TodoListResult{}, errors.New("ext: limit must be non-negative")
@@ -674,6 +723,10 @@ func (c *HubHTTPClient) ListTodos(ctx context.Context, opts ListTodosOptions) (T
 }
 
 // GetTodo fetches one to-do and its optional detail metadata via GET /api/v1/todos/{id} (scope: todos.read).
+//
+// Deprecated: use GetTask for a Core task or GetPersonalTodoItem for a
+// personal checklist item. This compatibility method remains until the
+// /todos prefix retires.
 func (c *HubHTTPClient) GetTodo(ctx context.Context, id string) (TodoDetail, error) {
 	escaped, err := escapePathID("todo", id)
 	if err != nil {
@@ -702,6 +755,10 @@ func (c *HubHTTPClient) GetTodo(ctx context.Context, id string) (TodoDetail, err
 }
 
 // CreateTodo creates a to-do via POST /api/v1/todos (scope: todos.write).
+//
+// Deprecated: use CreateTask for a Core AI-execution task or
+// CreatePersonalTodoItem for a personal checklist item. This compatibility
+// method remains until the /todos prefix retires.
 func (c *HubHTTPClient) CreateTodo(ctx context.Context, req CreateTodoRequest) (Todo, error) {
 	var env todoEnvelope
 	if err := c.doJSON(ctx, http.MethodPost, "/api/v1/todos", nil, req, &env); err != nil {
@@ -714,6 +771,10 @@ func (c *HubHTTPClient) CreateTodo(ctx context.Context, req CreateTodoRequest) (
 }
 
 // UpdateTodo edits a to-do via PATCH /api/v1/todos/{id} (scope: todos.write).
+//
+// Deprecated: use UpdateTask for a Core task or UpdatePersonalTodoItem for a
+// personal checklist item. This compatibility method remains until the
+// /todos prefix retires.
 func (c *HubHTTPClient) UpdateTodo(ctx context.Context, id string, req UpdateTodoRequest) (Todo, error) {
 	escaped, err := escapePathID("todo", id)
 	if err != nil {
@@ -730,6 +791,9 @@ func (c *HubHTTPClient) UpdateTodo(ctx context.Context, id string, req UpdateTod
 }
 
 // RecordTodoOutcome writes an outcome decision on a to-do via POST /api/v1/todos/{id}/decisions (scope: todos.write).
+//
+// Deprecated: use RecordTaskOutcome for a Core task. This compatibility
+// method remains for N-1 hubs until the /todos prefix retires.
 func (c *HubHTTPClient) RecordTodoOutcome(ctx context.Context, todoID string, req TodoOutcomeRequest) (TodoOutcomeResult, error) {
 	escaped, err := escapePathID("todo", todoID)
 	if err != nil {
@@ -763,6 +827,9 @@ func (c *HubHTTPClient) RecordTodoOutcome(ctx context.Context, todoID string, re
 
 // PutTodoExternalRun links or updates an external workflow run on a to-do via PUT /api/v1/todos/{id}/external-run
 // (scope: todos.write).
+//
+// Deprecated: use SetTaskExternalRun for a Core task. This compatibility
+// method remains for N-1 hubs until the /todos prefix retires.
 func (c *HubHTTPClient) PutTodoExternalRun(ctx context.Context, todoID string, run wire.TodoEventExternalRun) (TodoExternalRunResult, error) {
 	escaped, err := escapePathID("todo", todoID)
 	if err != nil {
@@ -780,6 +847,9 @@ func (c *HubHTTPClient) PutTodoExternalRun(ctx context.Context, todoID string, r
 
 // DeleteTodoExternalRun unlinks any external workflow run from a to-do via DELETE /api/v1/todos/{id}/external-run
 // (scope: todos.write).
+//
+// Deprecated: use ClearTaskExternalRun for a Core task. This compatibility
+// method remains for N-1 hubs until the /todos prefix retires.
 func (c *HubHTTPClient) DeleteTodoExternalRun(ctx context.Context, todoID string) (TodoExternalRunResult, error) {
 	escaped, err := escapePathID("todo", todoID)
 	if err != nil {

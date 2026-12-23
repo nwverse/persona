@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -16,9 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// handoffPackage is testPackage built under the imessage id: testPackage fixes the package id to "notes", while the
-// hand-off takes the built-in program's id (#16271). The tarball's embedded manifest id is not what the node starts
-// (the start names id and command), so only the program id changes.
+// handoffPackage builds testPackage under the imessage id; the start names id and command, so only the program id changes.
 func handoffPackage(t *testing.T, version string) (proto.PluginNodeProgram, []byte) {
 	t.Helper()
 	prog, pkg := testPackage(t, version)
@@ -26,7 +25,7 @@ func handoffPackage(t *testing.T, version string) (proto.PluginNodeProgram, []by
 	return prog, pkg
 }
 
-// handoffStart is startParams for the imessage id running the fake connector mode (runTestPlugin's "imessage").
+// handoffStart is startParams for the imessage id running the fake connector mode.
 func handoffStart(version, mode string) proto.PluginNodeStart {
 	s := startParams(version, mode)
 	s.ID = imessagewire.ID
@@ -34,7 +33,7 @@ func handoffStart(version, mode string) proto.PluginNodeStart {
 	return s
 }
 
-// handoffCall invokes plugin.node.call {id: imessage, method} and returns the answer's raw JSON.
+// handoffCall invokes plugin.node.call for imessage and returns the answer's raw JSON.
 func handoffCall(t *testing.T, n *Node, method string, params json.RawMessage) (json.RawMessage, error) {
 	t.Helper()
 	res, err := pluginCall(t, n, "plugin.node.call", proto.PluginNodeCall{
@@ -53,7 +52,7 @@ func handoffCall(t *testing.T, n *Node, method string, params json.RawMessage) (
 	return raw, nil
 }
 
-// packageConnectorList is the fake package's connector.list answer (plugins_test.go's runTestPlugin "imessage" mode).
+// packageConnectorList asserts the fake package's one running Messages connector and returns its row.
 func packageConnectorList(t *testing.T, raw json.RawMessage) map[string]any {
 	t.Helper()
 	var got struct {
@@ -72,23 +71,19 @@ func packageConnectorList(t *testing.T, raw json.RawMessage) map[string]any {
 	return c
 }
 
-// TestPluginIMessageHandoff covers T16271-3: an installed package of id imessage takes over the built-in program while
-// its lease is live; the built-in answers otherwise; RPC codes pass through; the legacy connector.* names route too.
+// TestPluginIMessageHandoff covers package takeover while its lease is live, built-in fallback, RPC codes and legacy routing.
 func TestPluginIMessageHandoff(t *testing.T) {
 	n, events := pluginTestNode(t)
 	ph := n.plugins()
 	t.Cleanup(func() { ph.stop(imessagewire.ID) })
 
-	// (a) node.info announces builtin_handoffs ["imessage"]; builtin_programs is exactly what it was before.
+	// A trimmed node can accept a lease without advertising a local reader.
 	info := n.info(context.Background())
 	if !slices.Equal(info.BuiltinHandoffs, []string{imessagewire.ID}) {
 		t.Fatalf("builtin_handoffs %v", info.BuiltinHandoffs)
 	}
 	if !slices.Equal(info.BuiltinPrograms, builtinProgramsInfo()) {
 		t.Fatalf("builtin_programs %v != builtinProgramsInfo() %v", info.BuiltinPrograms, builtinProgramsInfo())
-	}
-	if !slices.Contains(info.BuiltinPrograms, imessagewire.ID) {
-		t.Fatalf("imessage missing from builtin_programs: %v", info.BuiltinPrograms)
 	}
 	res, err := pluginCall(t, n, "node.info", map[string]any{})
 	if err != nil {
@@ -236,17 +231,11 @@ func TestNodePrivacyEnv(t *testing.T) {
 	}
 }
 
-// TestPluginHandoffCallHandoffLockedExpiry is the regression for the data race found after #22643 (Refs #16271):
-// callHandoff read pluginRun.expired without ph.mu while expireLeases writes it under ph.mu, so a stale read could
-// call a package that is being stopped instead of falling back to the built-in reader. The run and the flag must be
-// snapshotted under ph.mu. Run with `go test -race`: readers call callHandoff in a tight loop while the expirer
-// re-arms the flag under ph.mu and runs the real expireLeases writer. On the unlocked code the race detector reports
-// the read at plugins_run.go's callHandoff against the locked expiry writes; the locked snapshot is clean.
+// TestPluginHandoffCallHandoffLockedExpiry races callHandoff readers with the locked expiry writer under -race.
 func TestPluginHandoffCallHandoffLockedExpiry(t *testing.T) {
 	n, events := pluginTestNode(t)
 	ph := n.plugins()
 	t.Cleanup(func() { ph.stop(imessagewire.ID) })
-
 	prog, pkg := handoffPackage(t, "1.0.0")
 	if err := put(t, n, prog, pkg); err != nil {
 		t.Fatal(err)
@@ -267,6 +256,15 @@ func TestPluginHandoffCallHandoffLockedExpiry(t *testing.T) {
 	stop := make(chan struct{})
 	rctx, rcancel := context.WithCancel(context.Background())
 	defer rcancel()
+	// Install the clock before any reader goroutine starts; only the atomic switch changes afterwards.
+	future := time.Now().Add(2 * time.Hour)
+	var ahead atomic.Bool
+	ph.now = func() time.Time {
+		if ahead.Load() {
+			return future
+		}
+		return time.Now()
+	}
 	var readerWG sync.WaitGroup
 	for range readers {
 		readerWG.Add(1)
@@ -279,7 +277,7 @@ func TestPluginHandoffCallHandoffLockedExpiry(t *testing.T) {
 				default:
 				}
 				// Errors are expected while the lease expires and the package is stopped; the race is the target.
-				_, _, _ = ph.callHandoff(rctx, imessagewire.ID, "connector.list", nil)
+				_, _, _ = ph.callHandoff(rctx, proto.PluginNodeCall{ID: proto.PluginNodeExtensionID(imessagewire.ID), Method: "connector.list"})
 			}
 		}()
 	}
@@ -289,8 +287,7 @@ func TestPluginHandoffCallHandoffLockedExpiry(t *testing.T) {
 		defer close(expirerDone)
 		// A clock two hours ahead makes the run due on every expireLeases pass; the flag is re-armed under ph.mu so
 		// the production writer performs the locked expired=true write repeatedly against the readers.
-		future := time.Now().Add(2 * time.Hour)
-		ph.now = func() time.Time { return future }
+		ahead.Store(true)
 		for range expiryRounds {
 			ph.mu.Lock()
 			if r := ph.running[imessagewire.ID]; r != nil {
@@ -299,7 +296,7 @@ func TestPluginHandoffCallHandoffLockedExpiry(t *testing.T) {
 			ph.mu.Unlock()
 			ph.expireLeases()
 		}
-		ph.now = time.Now
+		ahead.Store(false)
 		close(stop)
 	}()
 	<-expirerDone

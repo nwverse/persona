@@ -254,6 +254,8 @@ extension InboxHistoryLook.Tone {
     var ink: Color {
         switch self {
         case .positive: Theme.positive
+        case .working: StatusPalette.working.dot
+        case .caution: Theme.caution
         case .danger: Theme.danger
         case .info: Theme.Hue.blue
         case .quiet: Color.secondary
@@ -264,10 +266,12 @@ extension InboxHistoryLook.Tone {
         self == .quiet ? Theme.Fill.chip : Theme.softTint(ink)
     }
 
-    /// The outcome word's color: success green, failure red, anything else the line's own gray.
+    /// The outcome word's color: success green, failure red, working/caution in their readable inks, others gray.
     var word: Color {
         switch self {
         case .positive: Theme.positive
+        case .working: StatusPalette.working.text
+        case .caution: Theme.cautionText
         case .danger: Theme.danger
         case .info, .quiet: Color.secondary
         }
@@ -278,6 +282,9 @@ extension InboxHistoryLook.Status {
     var text: String {
         switch self {
         case .done: String(localized: "Done [History]")
+        case .received: String(localized: "Received [Schedule Phase]")
+        case .running: String(localized: "Running [Schedule Phase]")
+        case .unconfirmed: String(localized: "Result unconfirmed [Schedule Phase]")
         case .failed: String(localized: "Failed [History]")
         case .skipped: String(localized: "Skipped [History]")
         case .held: String(localized: "Held [History]")
@@ -290,6 +297,7 @@ enum InboxHistoryOpen {
     static func label(for destination: AssistantNotificationDestination) -> String {
         switch destination {
         case .conversation, .session: String(localized: "Open Conversation [History]")
+        case .sourceConversation: String(localized: "Open Original Chat [Schedule Phase]")
         case .todo: String(localized: "Open To-do [History]")
         case .url: String(localized: "Open Link [Notifications]")
         }
@@ -297,7 +305,7 @@ enum InboxHistoryOpen {
 
     static func icon(for destination: AssistantNotificationDestination) -> String {
         switch destination {
-        case .conversation, .session: Theme.Icon.conversation
+        case .conversation, .sourceConversation, .session: Theme.Icon.conversation
         case .todo: Theme.Icon.todo
         case .url: Theme.Icon.open
         }
@@ -315,6 +323,9 @@ enum InboxHistoryOpen {
             } else {
                 model.openAssistantConversation(key)
             }
+        case .sourceConversation(let machineID, let sessionID):
+            let key = SessionKey(group: defaultGroup, machineID: machineID, sessionID: sessionID)
+            model.openAssistantConversation(key)
         case .session(let group, let machineID, let sessionID):
             let key = SessionKey(group: group.isEmpty ? defaultGroup : group, machineID: machineID, sessionID: sessionID)
             model.openInPage(key, push: conversationAgentPush(pushChat))
@@ -388,7 +399,7 @@ private struct InboxHistoryRunsRow: View {
         } label: {
             InboxHistoryLine(icon: Theme.Icon.schedule, tone: .positive, title: runs.title,
                              word: String(localized: "All \(runs.entries.count) runs done [History]"), rest: nil,
-                             date: runs.date, timed: timed)
+                             date: runs.date, timed: timed, fold: opened)
         }
         .buttonStyle(.plain)
         .accessibilityValue(opened ? String(localized: "Expanded") : String(localized: "Collapsed"))
@@ -408,6 +419,8 @@ struct InboxHistoryLine: View {
     let rest: String?
     let date: Date?
     let timed: Bool
+    /// A line that folds others under it (a task's runs): the shared chevron at its end, open or not (3.10.1, #23900).
+    var fold: Bool? = nil
 
     private var detail: String? {
         let parts = [word, rest].compactMap { $0 }
@@ -443,6 +456,11 @@ struct InboxHistoryLine: View {
                         .font(Theme.Font.caption)
                         .lineLimit(1)
                 }
+            }
+            if let fold {
+                DisclosureChevron(open: fold)
+                    .font(Theme.Font.labelHeavy)
+                    .foregroundStyle(Theme.accent)
             }
         }
         .contentShape(.rect)

@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/settingcard"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -59,6 +60,19 @@ func (r BatchRequest) Reason() string         { return r.reason }
 func (r BatchRequest) UserQuote() string      { return r.userQuote }
 func (r BatchRequest) Raw() json.RawMessage   { return r.raw }
 
+// PrepareBatchProfile rereads the profile for a menu proposal without expiring
+// the published profile or its pairing. Other batches keep their lazy reload.
+func (b *ProfileCache[P]) PrepareBatchProfile(ctx context.Context, req BatchRequest, store func() platform.Store, withDigest func(P, *int) P, logf func(string, ...any), unread error) error {
+	if !slices.ContainsFunc(req.changes, func(c BatchChange) bool { return c.key == "labs."+mainContextMenu.id }) {
+		b.Expire()
+		return nil
+	}
+	if _, ok := b.load(ctx, store, withDigest, logf, true); !ok {
+		return unread
+	}
+	return nil
+}
+
 // BatchCardEntry describes one effective change rendered onto a batch approval card.
 type BatchCardEntry struct {
 	title     string
@@ -95,6 +109,7 @@ func (e BatchCardEntry) Preview() *Preview { return e.preview }
 
 // PreparedSetting is the opaque dry-run result of preparing one non-tasks.trust managed setting.
 type PreparedSetting struct {
+	layoutRestore       json.RawMessage
 	changed             bool
 	noopSummary         string
 	entry               BatchCardEntry
@@ -110,6 +125,9 @@ func NewPreparedSettingNoop(summary string) PreparedSetting {
 
 // NewPreparedSetting builds an effective prepared setting result.
 func NewPreparedSetting(entry BatchCardEntry, class proto.DecisionClass, applyChecksProposal bool, apply func(context.Context) (string, error)) PreparedSetting {
+	if !class.Valid() {
+		class = proto.SettingDecisionClass(entry.key, entry.action, false)
+	}
 	return PreparedSetting{
 		changed:             true,
 		entry:               entry,
@@ -119,9 +137,19 @@ func NewPreparedSetting(entry BatchCardEntry, class proto.DecisionClass, applyCh
 	}
 }
 
+// WithLayoutRestore binds the inverse to the exact proposal ApplyBatch will execute.
+func (p PreparedSetting) WithLayoutRestore(restore json.RawMessage) PreparedSetting {
+	p.layoutRestore = restore
+	return p
+}
+
+// BatchCommit persists all effective changes together and returns receipts by setting key.
+type BatchCommit func(context.Context) (map[string]string, error)
+
 // BatchHooks bridges pure batch orchestration to the assistant service without widening Host.
 type BatchHooks struct {
-	withPlanCtx       func(context.Context) context.Context
+	prepareCommit     func(context.Context, map[string]bool) (BatchCommit, error)
+	withPlanCtx       func(context.Context, BatchRequest) (context.Context, error)
 	checkLocation     func(context.Context, string, string, json.RawMessage) error
 	loadTrust         func(context.Context) (map[string]bool, map[string]TrustHome, error)
 	lookupTrustDevice func(context.Context, string) TrustDevice
@@ -132,7 +160,7 @@ type BatchHooks struct {
 
 // NewBatchHooks constructs a BatchHooks value.
 func NewBatchHooks(
-	withPlanCtx func(context.Context) context.Context,
+	withPlanCtx func(context.Context, BatchRequest) (context.Context, error),
 	checkLocation func(context.Context, string, string, json.RawMessage) error,
 	loadTrust func(context.Context) (map[string]bool, map[string]TrustHome, error),
 	lookupTrustDevice func(context.Context, string) TrustDevice,
@@ -151,6 +179,12 @@ func NewBatchHooks(
 	}
 }
 
+// WithAtomicCommit binds the host's transaction to the same dry run that built the card.
+func (h BatchHooks) WithAtomicCommit(prepare func(context.Context, map[string]bool) (BatchCommit, error)) BatchHooks {
+	h.prepareCommit = prepare
+	return h
+}
+
 type batchPlanItem struct {
 	order               int
 	entry               BatchCardEntry
@@ -161,6 +195,8 @@ type batchPlanItem struct {
 
 // BatchPlan holds a completely validated batch ready for confirmation or execution.
 type BatchPlan struct {
+	commit        BatchCommit
+	layoutRestore json.RawMessage
 	items         []batchPlanItem
 	entries       []BatchCardEntry
 	skipped       []string
@@ -206,7 +242,11 @@ func (p *BatchPlan) ReplacementKey() string {
 func PrepareBatch(ctx context.Context, req BatchRequest, l i18n.Lang, hooks BatchHooks) (*BatchPlan, error) {
 	planCtx := ctx
 	if hooks.withPlanCtx != nil {
-		planCtx = hooks.withPlanCtx(ctx)
+		var err error
+		planCtx, err = hooks.withPlanCtx(ctx, req)
+		if err != nil {
+			return nil, err
+		}
 	}
 	seenNonTrust := map[string]struct{ key, action, value string }{}
 	type pendingTrust struct {
@@ -218,11 +258,24 @@ func PrepareBatch(ctx context.Context, req BatchRequest, l i18n.Lang, hooks Batc
 	var trustHomes map[string]TrustHome
 	var trustSteps []pendingTrust
 	var items []batchPlanItem
+	var layoutRestore json.RawMessage
 	var skipped []string
 	var batchClass proto.DecisionClass
 	anySensitive := false
 
-	for _, c := range req.Changes() {
+	changes := req.Changes()
+	tierSetCount := 0
+	for _, c := range changes {
+		if c.key == modelTiersSettingKey && c.action == "set" {
+			tierSetCount++
+		}
+	}
+	tiersMerged := false
+
+	for idx, c := range changes {
+		if tiersMerged && c.key == modelTiersSettingKey && c.action == "set" {
+			continue
+		}
 		if hooks.checkLocation != nil {
 			if err := hooks.checkLocation(planCtx, c.action, c.key, c.value); err != nil {
 				return nil, fmt.Errorf("change #%d (%s): %w", c.index, c.key, err)
@@ -264,9 +317,54 @@ func PrepareBatch(ctx context.Context, req BatchRequest, l i18n.Lang, hooks Batc
 			return nil, fmt.Errorf("change #%d (%s): conflicts with an earlier change to %s in the same batch", c.index, c.key, prev.key)
 		}
 		seenNonTrust[group] = struct{ key, action, value string }{c.key, c.action, c.canonicalValue}
-		prep, err := hooks.prepareSetting(planCtx, c.action, c.key, c.value, l)
+
+		prepCtx := planCtx
+		prepVal := c.value
+		var tierState *batchTierState
+		if c.key == modelTiersSettingKey && c.action == "set" && tierSetCount > 1 {
+			tiersMerged = true
+			seenCanon := map[string]bool{c.canonicalValue: true}
+			uniqueTiers := []batchTierItem{{index: c.index, raw: c.value}}
+			for _, later := range changes[idx+1:] {
+				if later.key != modelTiersSettingKey || later.action != "set" {
+					continue
+				}
+				if hooks.checkLocation != nil {
+					if err := hooks.checkLocation(planCtx, later.action, later.key, later.value); err != nil {
+						return nil, fmt.Errorf("change #%d (%s): %w", later.index, later.key, err)
+					}
+				}
+				if seenCanon[later.canonicalValue] {
+					skipped = append(skipped, fmt.Sprintf("%s: duplicate change skipped", later.key))
+					continue
+				}
+				seenCanon[later.canonicalValue] = true
+				uniqueTiers = append(uniqueTiers, batchTierItem{index: later.index, raw: later.value})
+			}
+			if len(uniqueTiers) > 1 {
+				if err := checkStaticBatchTierEdits(uniqueTiers); err != nil {
+					var itemErr batchItemError
+					if errors.As(err, &itemErr) {
+						return nil, fmt.Errorf("change #%d (%s): %w", itemErr.index, itemErr.key, itemErr.err)
+					}
+					return nil, fmt.Errorf("change #%d (%s): %w", c.index, c.key, err)
+				}
+				tierState = &batchTierState{items: uniqueTiers}
+				prepCtx = withBatchTierState(planCtx, tierState)
+				prepVal = marshalBatchTierValues(uniqueTiers)
+			}
+		}
+
+		prep, err := hooks.prepareSetting(prepCtx, c.action, c.key, prepVal, l)
 		if err != nil {
+			var itemErr batchItemError
+			if errors.As(err, &itemErr) {
+				return nil, fmt.Errorf("change #%d (%s): %w", itemErr.index, itemErr.key, itemErr.err)
+			}
 			return nil, fmt.Errorf("change #%d (%s): %w", c.index, c.key, err)
+		}
+		if tierState != nil && len(tierState.skipped) > 0 {
+			skipped = append(skipped, tierState.skipped...)
 		}
 		if !prep.changed {
 			msg := strings.TrimSpace(prep.noopSummary)
@@ -275,6 +373,9 @@ func PrepareBatch(ctx context.Context, req BatchRequest, l i18n.Lang, hooks Batc
 			}
 			skipped = append(skipped, msg)
 			continue
+		}
+		if c.key == UIPlacementsKey {
+			layoutRestore = prep.layoutRestore
 		}
 		batchClass = proto.HigherDecisionClass(batchClass, prep.decisionClass)
 		anySensitive = anySensitive || prep.entry.sensitive
@@ -312,7 +413,28 @@ func PrepareBatch(ctx context.Context, req BatchRequest, l i18n.Lang, hooks Batc
 	if trustChanged {
 		extraDigest = TrustDigest(initialTrust, workingTrust)
 	}
+	// A trust-only batch already has a single writer, as does a merged tier edit.
+	var commit BatchCommit
+	if layoutRestore != nil || len(items) > 1 && slices.ContainsFunc(items, func(it batchPlanItem) bool { return it.trustStep == nil }) {
+		if hooks.prepareCommit == nil {
+			return nil, errors.New("this store cannot commit these settings together")
+		}
+		var trust map[string]bool
+		if trustChanged {
+			trust = workingTrust
+		}
+		var err error
+		commit, err = hooks.prepareCommit(planCtx, trust)
+		if err != nil {
+			return nil, err
+		}
+		if commit == nil {
+			return nil, approval.ErrNotApplied
+		}
+	}
 	return &BatchPlan{
+		commit:        commit,
+		layoutRestore: layoutRestore,
 		items:         items,
 		entries:       entries,
 		skipped:       skipped,
@@ -326,8 +448,7 @@ func PrepareBatch(ctx context.Context, req BatchRequest, l i18n.Lang, hooks Batc
 	}, nil
 }
 
-// ApplyBatch re-validates every item against current state before any write, then commits
-// tasks.trust atomically (if changed) and applies every remaining item in request order.
+// ApplyBatch revalidates the entire approval before invoking exactly one writer.
 func ApplyBatch(ctx context.Context, req BatchRequest, l i18n.Lang, hooks BatchHooks, prepared *BatchPlan, wantSummary, wantDigest string) (string, error) {
 	fresh, err := PrepareBatch(ctx, req, l, hooks)
 	if err != nil {
@@ -336,42 +457,43 @@ func ApplyBatch(ctx context.Context, req BatchRequest, l i18n.Lang, hooks BatchH
 	if len(fresh.entries) == 0 || fresh.summary != wantSummary || fresh.digest != wantDigest || (prepared != nil && len(fresh.items) != len(prepared.items)) {
 		return "", approval.ErrStale
 	}
-	appliedCount := 0
-	if fresh.trustChanged {
-		if err := hooks.applyTrust(ctx, fresh.initialTrust, fresh.workingTrust); err != nil {
-			return "", err
+	var receipts map[string]string
+	switch {
+	case fresh.commit != nil:
+		// A layout inverse is tied to the original proposal's generated revision.
+		commit := fresh.commit
+		if prepared != nil && prepared.layoutRestore != nil {
+			commit = prepared.commit
 		}
-		for _, it := range fresh.items {
-			if it.trustStep != nil {
-				appliedCount++
-			}
+		receipts, err = commit(ctx)
+	case fresh.trustChanged:
+		err = hooks.applyTrust(ctx, fresh.initialTrust, fresh.workingTrust)
+	case len(fresh.items) == 1:
+		item := fresh.items[0]
+		if prepared != nil && prepared.items[0].applyChecksProposal {
+			item = prepared.items[0]
 		}
+		var text string
+		text, err = item.apply(ctx)
+		receipts = map[string]string{item.entry.key: text}
+	default:
+		return "", approval.ErrNotApplied
+	}
+	if err != nil {
+		return "", err
 	}
 	results := make([]string, 0, len(fresh.items))
-	for i, it := range fresh.items {
+	for _, it := range fresh.items {
 		if it.trustStep != nil {
 			results = append(results, it.trustStep.AppliedText())
-			continue
+		} else {
+			results = append(results, receipts[it.entry.key])
 		}
-		exec := it.apply
-		if prepared != nil && prepared.items[i].applyChecksProposal && prepared.items[i].apply != nil {
-			exec = prepared.items[i].apply
-		}
-		text, runErr := exec(ctx)
-		if runErr != nil {
-			if appliedCount == 0 {
-				return "", runErr
-			}
-			return "", fmt.Errorf("applied %d of %d changes before %s failed: %w", appliedCount, len(fresh.items), it.entry.key, runErr)
-		}
-		appliedCount++
-		results = append(results, text)
 	}
 	return FormatBatchAppliedResult(results, fresh.skipped), nil
 }
 
-// RunBatch validates req, asks for a single approval card when changes are needed, and applies
-// all changes atomically on approval.
+// RunBatch validates req, asks for one approval and commits the approved batch.
 func RunBatch(
 	ctx context.Context,
 	h approvalHost,
@@ -393,14 +515,15 @@ func RunBatch(
 	}
 	now := time.Now().UTC()
 	replacement := call.MachineID + "\x00" + call.SessionID + "\x00setting\x00" + plan.ReplacementKey()
+	footer := settingcard.Text(ctx, l, plan.FooterTitle(l), plan.FooterKeys(), plan.DecisionClass(), plan.Sensitive())
 	card := proto.Interaction{
 		ID:            cardID,
 		MachineID:     call.MachineID,
 		SessionID:     call.SessionID,
 		Kind:          proto.IxPermission,
 		ToolName:      ToolName,
-		Summary:       plan.Summary() + settingcard.Text(ctx, l, plan.FooterTitle(l), plan.FooterKeys(), plan.DecisionClass(), plan.Sensitive()),
-		ToolInput:     plan.ToolInput(),
+		Summary:       plan.Summary() + footer,
+		ToolInput:     batchCardToolInput(plan.entries, footer),
 		SessionTitle:  "Persona",
 		DecisionClass: plan.DecisionClass(),
 		CreatedAt:     now,
@@ -413,10 +536,11 @@ func RunBatch(
 		durable = buildDurable(card, replacement, deniedText, unansweredText, plan)
 	}
 	op := approval.Operation{
-		Replacement: replacement,
-		Denied:      deniedText,
-		Unanswered:  unansweredText,
-		Durable:     durable,
+		LayoutRestore: plan.layoutRestore,
+		Replacement:   replacement,
+		Denied:        deniedText,
+		Unanswered:    unansweredText,
+		Durable:       durable,
 		Apply: func(ctx context.Context, _ proto.Resolution) (string, error) {
 			return ApplyBatch(ctx, req, l, hooks, plan, plan.Summary(), plan.Digest())
 		},
@@ -623,8 +747,8 @@ func BatchConflictGroup(key string) string {
 		return "assistant.auto_supervision_mode"
 	case "assistant.agent_cards_to_owner", "assistant.agent_card_supervision":
 		return "assistant.agent_card_supervision"
-	case "assistant.delivery_gate", "assistant.done_needs_delivery":
-		return "assistant.delivery_gate"
+	case DeliveryGateKey, DoneNeedsDeliveryKey:
+		return DeliveryGateKey
 	default:
 		return key
 	}
@@ -697,19 +821,45 @@ func BatchDigest(entries []BatchCardEntry, extraDigest string) string {
 
 // BatchCardToolInput builds the structured, redacted ToolInput payload for a batch persona_settings card.
 func BatchCardToolInput(entries []BatchCardEntry) json.RawMessage {
+	return batchCardToolInput(entries, "")
+}
+
+func batchCardToolInput(entries []BatchCardEntry, footer string) json.RawMessage {
 	if len(entries) == 1 {
 		e := entries[0]
-		return CardToolInput(ToolName, e.key, e.title, e.action, e.value, e.preview, e.sensitive)
+		p := e.preview
+		if p != nil && p.diff != nil && !e.sensitive {
+			p = WithCardDiff(p, p.diff, footer)
+		}
+		return CardToolInput(ToolName, e.key, e.title, e.action, e.value, p, e.sensitive)
 	}
+	var diff CardDiff
+	var sensitive bool
 	items := make([]map[string]any, 0, len(entries))
 	for _, e := range entries {
-		items = append(items, cardToolInputPayload(e.key, e.title, e.action, e.value, e.preview, e.sensitive))
+		sensitive = sensitive || e.sensitive
+		item := cardToolInputPayload(e.key, e.title, e.action, e.value, e.preview, e.sensitive)
+		delete(item, "settings_diff") // The preview covers the complete batch at the top level.
+		items = append(items, item)
+		if e.preview != nil && e.preview.diff != nil && !e.sensitive {
+			diff.Version, diff.Labels = e.preview.diff.Version, e.preview.diff.Labels
+			diff.Groups = append(diff.Groups, e.preview.diff.Groups...)
+		} else {
+			diff.Groups = append(diff.Groups, CardDiffGroup{Title: e.title, Note: e.summary})
+		}
 	}
-	shown, _ := json.Marshal(map[string]any{
+	payload := map[string]any{
 		"action":  BatchAction,
 		"count":   len(items),
 		"changes": items,
-	})
+	}
+	if !sensitive && diff.Version != 0 {
+		diff.Context = strings.TrimSpace(footer)
+		if data := cardDiffJSON(&diff); data != nil {
+			payload["settings_diff"] = data
+		}
+	}
+	shown, _ := json.Marshal(payload)
 	return shown
 }
 

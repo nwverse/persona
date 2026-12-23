@@ -60,7 +60,7 @@ final class DemoModeTests: XCTestCase {
     /// No page asked the demo hub for something it does not have, and nothing failed out loud.
     @MainActor private func noErrors(_ page: String) {
         XCTAssertFalse(anything("体验模式里没有这项数据").exists, "\(page): the demo hub had nothing for a request")
-        XCTAssertFalse(anything("连不上 hub").exists, "\(page): tried to reach a hub")
+        XCTAssertFalse(anything("连不上 Persona 服务器").exists, "\(page): tried to reach a hub")
     }
 
     /// The page's own Back (a chat page has two, the folded header's and the hidden full one, both "hittable"): each
@@ -295,7 +295,6 @@ final class DemoModeTests: XCTestCase {
         let mail = text("下周的分享能不能提前到周二")
         for _ in 0..<3 where !(mail.exists && mail.isHittable) { app.swipeUp() }
         mail.tap()
-        expandSource()
         see(text("周四我临时要出差"), "the mail")
         shot("mail")
         back()

@@ -15,7 +15,8 @@ import { managerOf, useRoster } from "../../lib/managers";
 import { modelPurpose, modelSummary, type ModelPurposeBody } from "../../lib/model-config";
 import { setNeedsYouAutoOpen, useNeedsYouAutoOpen } from "../../lib/needs-you-auto-open";
 import { defaultReplyMode, setDefaultReplyMode, type ReplyTranslationMode } from "../../lib/reply-translation-mode";
-import { ordered, showTurnedOnPage, useSidebarPrefs } from "../../lib/sidebar-pages";
+import { ordered, useSidebarPrefs } from "../../lib/sidebar-pages";
+import { showTurnedOnPage } from "../../lib/sidebar-page-more";
 import { setStarredEnabled, useStarredSetting } from "../../lib/starred-summary";
 import {
   startPageGone,
@@ -36,11 +37,13 @@ import { Button, cx, Dialog, IconButton, Loading } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
 import { setReplyMotionEnabled, useReplyMotionSetting } from "../../ui/stream/motion";
 import { LarkAvatar } from "../inbox/InboxParts";
-import { useNavPages } from "../Sidebar";
+import { useNavPages } from "../SidebarParts";
 import { AccountLanguageRow } from "../settings/AccountLanguageRow";
 import { DevModeRows } from "../settings/DevModeSettings";
+import { ReplyMotionPreview, TranslationDisplayPreview } from "../settings/GeneralSettingPreviews";
 import { LanguageRow } from "../settings/LanguageRow";
 import {
+  CompactRowHints,
   Group,
   Row,
   SettingMetaBadge,
@@ -97,7 +100,7 @@ function TranslationCard({ onModel }: { onModel: () => void }) {
 
   return (
     <>
-      <Group title={t("settings-nav.tab_translate")} anchor="settings-translation">
+      <Group title={t("settings-nav.tab_translate")} anchor="settings-translation" collapsible>
         <Row
           icon="translate"
           anchor="translate-auto"
@@ -120,27 +123,32 @@ function TranslationCard({ onModel }: { onModel: () => void }) {
           onClick={other ? undefined : onModel}
         />
 
-        <Row
-          anchor="translate-reply-display"
-          label={t("settings-translationsettings.reply_display")}
-          hint={t("settings-translationsettings.reply_footer")}
-          wrapHint
-          stackOnNarrow
-        >
-          <select
-            value={replyMode}
-            onChange={(e) => {
-              const mode = e.target.value as ReplyTranslationMode;
-              setDefaultReplyMode(mode);
-              setReplyMode(mode);
-            }}
-            className={cx(settingsFieldClass, "min-w-36 max-sm:w-full")}
-            aria-label={t("settings-translationsettings.reply_display")}
-          >
-            <option value="bilingual">{t("chat-messageactions.translation_bilingual")}</option>
-            <option value="translation">{t("chat-messageactions.translation_only")}</option>
-          </select>
-        </Row>
+        <CompactRowHints.Provider value={false}>
+          <div>
+            <Row
+              anchor="translate-reply-display"
+              label={t("settings-translationsettings.reply_display")}
+              hint={t("settings-general.reply_display_hint")}
+              wrapHint
+              stackOnNarrow
+            >
+              <select
+                value={replyMode}
+                onChange={(e) => {
+                  const mode = e.target.value as ReplyTranslationMode;
+                  setDefaultReplyMode(mode);
+                  setReplyMode(mode);
+                }}
+                className={cx(settingsFieldClass, "min-w-36 max-sm:w-full")}
+                aria-label={t("settings-translationsettings.reply_display")}
+              >
+                <option value="bilingual">{t("chat-messageactions.translation_bilingual")}</option>
+                <option value="translation">{t("chat-messageactions.translation_only")}</option>
+              </select>
+            </Row>
+            <TranslationDisplayPreview mode={replyMode} />
+          </div>
+        </CompactRowHints.Provider>
 
         {prefs.enabled && (
           <>
@@ -382,7 +390,7 @@ function StartAndChatCard() {
   const returnPosition = useMainChatReturnPosition();
 
   return (
-    <Group title={t("settings-v2.section_main_chat")} anchor="start-page">
+    <Group title={t("settings-v2.section_main_chat")} anchor="start-page" collapsible>
       <Row
         anchor="open-on"
         label={
@@ -421,18 +429,23 @@ function StartAndChatCard() {
         </select>
       </Row>
 
-      <Row
-        label={t("settings.reply_motion")}
-        hint={t("settings.reply_motion_hint")}
-        wrapHint
-        anchor="reply-motion"
-      >
-        <Switch
-          on={replyMotion}
-          onChange={setReplyMotionEnabled}
-          label={t("settings.reply_motion")}
-        />
-      </Row>
+      <CompactRowHints.Provider value={false}>
+        <div>
+          <Row
+            label={t("settings.reply_motion")}
+            hint={t("settings.reply_motion_hint")}
+            wrapHint
+            anchor="reply-motion"
+          >
+            <Switch
+              on={replyMotion}
+              onChange={setReplyMotionEnabled}
+              label={t("settings.reply_motion")}
+            />
+          </Row>
+          <ReplyMotionPreview />
+        </div>
+      </CompactRowHints.Provider>
 
       <Row
         label={t("settings.starred_messages")}
@@ -492,7 +505,7 @@ function AboutPersonaCard() {
     typeof window !== "undefined" ? window.personaDesktop?.openLocalSettings : undefined;
 
   return (
-    <Group title={t("settings.about_persona")} anchor="about-persona">
+    <Group title={t("settings.about_persona")} anchor="about-persona" collapsible>
       {typeof openDesktopSettings === "function" && (
         <Row
           anchor="desktop-options"

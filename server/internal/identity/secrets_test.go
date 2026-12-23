@@ -37,6 +37,26 @@ func TestDataSecretName(t *testing.T) {
 	}
 }
 
+func TestDataSecretNameCaseInsensitive(t *testing.T) {
+	secret := []string{
+		"HUB.JSON", "Hub.Json.Bak", "APNS.json", "Manager.JSON", "RELAY.SECRET", "Mail_Accounts.json",
+		"AuthKey_12345.P8", "Private.PEM", "Secret.KEY", "Secret.KEY.BAK", "Edge.TOKEN~1", "Cert.CRT", "DB.PASSWORD-old",
+	}
+	for _, name := range secret {
+		if !DataSecretName(name) {
+			t.Errorf("%q: want a credential name regardless of case", name)
+		}
+	}
+	readable := []string{
+		"MCP.JSON", "NOTES.MD", "Notes.KEYWORDS", "Edge.TOKENS", ".HUB.JSON.12345",
+	}
+	for _, name := range readable {
+		if DataSecretName(name) {
+			t.Errorf("%q: want an ordinary name", name)
+		}
+	}
+}
+
 func TestDataCredentialGlobs(t *testing.T) {
 	for _, name := range []string{
 		"secret.key", ".key", "secret.key.bak", "secret.key.", "handles.key~", "handles.key~1", "hub.key-old",
@@ -54,6 +74,40 @@ func TestDataCredentialGlobs(t *testing.T) {
 		}
 		if got != want {
 			t.Errorf("%q: glob match=%v, credential pattern match=%v", name, got, want)
+		}
+	}
+}
+
+// The managed Antigravity profiles folder is closed whole by its fixed home-relative path: disabled or
+// deregistered profiles leave their OAuth token files on disk, so the classification never consults a registry.
+func TestAgyManagedProfilePath(t *testing.T) {
+	inside := []string{
+		AgyManagedProfileDir,
+		".persona/agy-profiles/",
+		".persona//agy-profiles//work",
+		".persona/agy-profiles/work",
+		".persona/agy-profiles/work/home/.gemini/antigravity-cli/antigravity-oauth-token",
+		".Persona/Agy-Profiles/Left/home", // the caller folds case; the classifier normalizes it too
+		" .persona/agy-profiles/left ",
+		"./.persona/agy-profiles/profiles.json",
+	}
+	for _, rel := range inside {
+		if !AgyManagedProfilePath(rel) {
+			t.Errorf("%q: want a managed profile path", rel)
+		}
+	}
+	outside := []string{
+		"", ".", "..", ".persona", ".persona/agy-profile",
+		".persona/agy-profiles-backup",
+		".persona/agy-profiles-backup/work/antigravity-oauth-token", // lookalike sibling must stay open
+		".persona/other/agy-profiles/work",                          // anchored at the home root, not any depth
+		"work/.persona/agy-profiles",
+		"../.persona/agy-profiles",
+		".gemini/antigravity-cli/antigravity-oauth-token",
+	}
+	for _, rel := range outside {
+		if AgyManagedProfilePath(rel) {
+			t.Errorf("%q: want an ordinary path", rel)
 		}
 	}
 }

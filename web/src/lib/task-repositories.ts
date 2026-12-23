@@ -1,9 +1,15 @@
 import type { Todo, TodoCreateOptions } from "./todos";
-import { confirmTodoCreate } from "./todos";
+import { confirmCoreTaskCreate } from "./todos";
 import { api, ApiError, credentialOwner, getToken, pastHub } from "./api";
 import { safeWebURL } from "./format";
 import { MANAGER_HEADER } from "./manager-choice";
+import { apiTaskTwin } from "./task-twin";
+import { normalizeTaskWriteReply } from "./task-write-ack";
 import { parseRepository, type RepositoryIdentity } from "./repository-identity";
+
+/** Canonical task-workspace module prefix for the item repository twin (#34745 Wave 0 S3). */
+const TASK_WORKSPACE_REPOSITORIES_PATH = (todoId: string) =>
+  `/modules/task-workspace/tasks/${encodeURIComponent(todoId)}/repositories`;
 
 export type RepositoryTaskWorkflow = "isolated" | "shared_branch";
 export type RepositoryVerificationStatus = "verified" | "unverified";
@@ -86,57 +92,6 @@ export function repositoryDraft(rows: TaskRepository[]): TaskRepositoryInput[] {
       const kept = repositoryLinkTitle(title);
       return { kind, number, ...(kept ? { title: kept } : {}), ...(role === "delivery" || role === "reference" ? { role } : {}) };
     }) }));
-}
-
-/**
- * Delivery role of a bound repository in the multi-repo matrix (#14685):
- * - `"target"` (Target Repo): no links or at least one gating (`delivery` or unset) link — governs delivery gate (weakest-link rule).
- * - `"reference"` (Reference Repo): at least one link and every link is `role === "reference"` — read-only context, never blocks closure.
- */
-export type TaskRepositoryRole = "target" | "reference";
-export type TaskRepositoryMatrixEntry = { repository: TaskRepository; role: TaskRepositoryRole };
-
-export function isReferenceRepositoryLink(link: Pick<TaskRepositoryLink, "role">): boolean {
-  return link.role === "reference";
-}
-
-export function classifyTaskRepositoryRole(repo: Pick<TaskRepository, "links">): TaskRepositoryRole {
-  const links = repo.links ?? [];
-  if (links.length === 0) return "target";
-  return links.every(isReferenceRepositoryLink) ? "reference" : "target";
-}
-
-/**
- * Partitions bound repositories for the `todos_v2` multi-repo matrix: Target Repos first, Reference Repos second,
- * keeping relative order stable within each group.
- */
-export function partitionTaskRepositories(repositories: readonly TaskRepository[]): {
-  target: TaskRepository[];
-  reference: TaskRepository[];
-  ordered: TaskRepositoryMatrixEntry[];
-} {
-  const target: TaskRepository[] = [];
-  const reference: TaskRepository[] = [];
-  for (const repository of repositories) {
-    if (classifyTaskRepositoryRole(repository) === "reference") reference.push(repository);
-    else target.push(repository);
-  }
-  return {
-    target,
-    reference,
-    ordered: [
-      ...target.map((repository) => ({ repository, role: "target" as const })),
-      ...reference.map((repository) => ({ repository, role: "reference" as const })),
-    ],
-  };
-}
-
-/** Compact label for a non-default requested_ref; undefined when using the repository's default branch. */
-export function formatRequestedRef(ref?: RequestedRef): string | undefined {
-  if (!ref || ref.kind === "default") return undefined;
-  const value = ref.value.trim();
-  if (!value) return undefined;
-  return ref.kind === "commit" ? value.slice(0, 7) : value;
 }
 
 const EXTENSION_PROVIDER = /^ext:[a-z0-9][a-z0-9_-]{0,31}\/[a-z0-9][a-z0-9_-]{0,31}$/;
@@ -552,15 +507,23 @@ export async function loadRepositoryProviders(context: RepositoryRequestContext)
   return result.providers;
 }
 export async function loadTaskRepositories(context: RepositoryRequestContext, todoId: string): Promise<TaskRepositorySet> {
-  const result = await api<TaskRepositorySet>(`/todos/${encodeURIComponent(todoId)}/repositories`, repositoryRequestOptions(context));
+  const result = await apiTaskTwin<TaskRepositorySet>(
+    TASK_WORKSPACE_REPOSITORIES_PATH(todoId),
+    `/todos/${encodeURIComponent(todoId)}/repositories`,
+    repositoryRequestOptions(context),
+  );
   if (!context.isCurrent() || !validRepositorySet(result, context.manager, todoId)) throw new Error("Invalid repository association response");
   return result;
 }
 export async function saveTaskRepositories(context: RepositoryRequestContext, todoId: string, revision: number, catalogRevision: number, rows: TaskRepositoryInput[]): Promise<TaskRepositorySet> {
-  const result = await api<TaskRepositorySet>(`/todos/${encodeURIComponent(todoId)}/repositories`, {
-    ...repositoryRequestOptions(context), method: "PUT", timeout: pastHub(8_000),
-    json: { expected_revision: revision, expected_catalog_revision: catalogRevision, repositories: rows },
-  });
+  const result = await apiTaskTwin<TaskRepositorySet>(
+    TASK_WORKSPACE_REPOSITORIES_PATH(todoId),
+    `/todos/${encodeURIComponent(todoId)}/repositories`,
+    {
+      ...repositoryRequestOptions(context), method: "PUT", timeout: pastHub(8_000),
+      json: { expected_revision: revision, expected_catalog_revision: catalogRevision, repositories: rows },
+    },
+  );
   if (!context.isCurrent() || !validRepositorySet(result, context.manager, todoId) || result.revision !== revision + 1) throw new Error("Invalid repository association response");
   return result;
 }
@@ -586,10 +549,17 @@ export async function createTodoWithRepositories(context: RepositoryRequestConte
   if (!bindings || !revision(bindings.catalog_revision) || !hasIdentities || !validRepositoryDraft(repositories, identities)) throw new Error("Invalid repository association draft");
   const withImages = Boolean(creation?.images?.length);
   const request = repositoryRequestOptions(context);
-  const result = await api<{ todo?: Todo; state?: string }>("/todos", {
+  // Repository bindings are a Core Task (AI/Agent association) create: POST /tasks first with the strict
+  // pre-handler N-1 fallback to POST /todos. The same manager/auth request options drive confirmation and the
+  // image-mismatch compensation DELETE, so the created domain and owner never diverge.
+  const raw = await apiTaskTwin<unknown>("/tasks", "/todos", {
     ...request, method: "POST",
     headers: withImages ? { ...request.headers, "X-Persona-Op-Id": creation!.operationId! } : request.headers,
     json: { title: title.trim(), notes: notes.trim() || undefined, ...due, repository_bindings: { ...bindings, repositories }, ...(withImages ? { images: creation!.images } : {}) },
   });
-  return confirmTodoCreate(result, creation?.images, request);
+  const reply = normalizeTaskWriteReply(raw);
+  const result: { todo?: Todo; state?: string } = { todo: reply.todo as Todo | undefined };
+  // The Core POST receipt is the narrow scalar without images: read the authoritative detail once so a genuinely
+  // saved image set is not mistaken for a missing one and rolled back by the compensation DELETE.
+  return confirmCoreTaskCreate(result, creation?.images, request);
 }

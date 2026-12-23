@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"os"
 	"os/exec"
@@ -33,6 +34,12 @@ const RunCommand = "__sandbox-run"
 // ProxyPort is that port inside the sandbox (its network namespace is its own, so it is the same in every one).
 const ProxyPort = 3128
 
+// ExtensionEnv is set to 1 in every extension process started in the extension sandbox (Linux, including strict
+// source runtimes, and macOS). Extensions must test it instead of inferring the sandbox from proxy variables: an
+// unsandboxed process can inherit the hub's proxies too. The process host reserves the name against the hub's
+// environment and extension configuration; only the sandbox wrapper can set it.
+const ExtensionEnv = "PERSONA_EXTENSION_SANDBOXED"
+
 // SelfPath is where personad is inside a Linux sandbox.
 const SelfPath = "/run/persona/personad"
 
@@ -45,7 +52,10 @@ type Plan struct {
 	// the proxy's, ProxySocket).
 	Pkg, Data, Run string
 	// Tools are its command-line programs (manifest.tools), read-only; "" when it has none.
-	Tools       string
+	Tools string
+	// Grants (macOS) are the extra paths the owner let it read and the helpers it may run (ResolveGrant, #31778);
+	// none for every extension the owner granted nothing.
+	Grants      []GrantedPath
 	ProxySocket string
 	// ProxyURL (macOS) is the hub's proxy on loopback with the extension's credential; its port is the only one the
 	// profile lets the program reach (Darwin).
@@ -270,7 +280,7 @@ func bwrapNamespaces() []string {
 func bwrapProbeArgs(pkg, data, run, trueBin string) []string {
 	args := []string{"--die-with-parent"}
 	args = append(args, bwrapNamespaces()...)
-	for _, d := range systemDirs {
+	for _, d := range sandboxSystemDirs() {
 		args = append(args, "--ro-bind-try", d, d)
 	}
 	args = append(args,
@@ -293,6 +303,57 @@ func bwrapProbeArgs(pkg, data, run, trueBin string) []string {
 // certificates, time zones) a program needs; never the user's home.
 var systemDirs = []string{"/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/libx32", "/etc", "/opt", "/nix/store"}
 
+// boundSystemDirs is the part of systemDirs a Linux sandbox binds on the machine whose root directory is root ("/"
+// outside tests), and the entries it leaves out, each as "<entry> -> <real path>". bwrap follows a symlinked source, so
+// an entry that is a link brings its whole target in under the system name: with /opt -> /data on a data disk that also
+// holds home directories, a sandbox could read them at /opt/home/<user> (#31217). So an entry is bound when it is not
+// a link (or is missing: --ro-bind-try skips it), or when its real path is, or is inside, a system directory, as
+// merged-usr's /bin -> usr/bin is. Any other link is left out, and so is a dangling one (there is nothing to bind).
+func boundSystemDirs(root string) (bound, skipped []string) {
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		realRoot = root
+	}
+	for _, d := range systemDirs {
+		p := filepath.Join(root, d)
+		if fi, err := os.Lstat(p); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+			bound = append(bound, d)
+			continue
+		}
+		real, err := filepath.EvalSymlinks(p)
+		if err != nil {
+			continue
+		}
+		rel, err := filepath.Rel(realRoot, real)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, "../") {
+			skipped = append(skipped, d+" -> "+real)
+			continue
+		}
+		if in := filepath.Join("/", rel); slices.ContainsFunc(systemDirs, func(s string) bool { return in == s || strings.HasPrefix(in, s+"/") }) {
+			bound = append(bound, d)
+		} else {
+			skipped = append(skipped, d+" -> "+in)
+		}
+	}
+	return bound, skipped
+}
+
+// loggedSystemDirSkips holds the skips sandboxSystemDirs has logged, so each is logged once per run.
+var loggedSystemDirSkips sync.Map
+
+// sandboxSystemDirs is boundSystemDirs on this machine; the first time a link is left out it says so in the log, so the
+// owner can see why a program under it is missing in the sandbox.
+func sandboxSystemDirs() []string {
+	bound, skipped := boundSystemDirs("/")
+	for _, s := range skipped {
+		if _, seen := loggedSystemDirSkips.LoadOrStore(s, true); !seen {
+			log.Printf("extension sandbox: not binding %s: a symlinked system directory whose target is not a system directory "+
+				"(it could hold home directories), so programs under it are unavailable to extensions", s)
+		}
+	}
+	return bound
+}
+
 // Linux is the command line that runs plan in bubblewrap (in a systemd scope with plan.Scope), and the environment it
 // adds. The program sees HTTP(S)_PROXY on its loopback (RunCommand carries it to plan.ProxySocket), HOME its data.
 func Linux(bwrap string, plan Plan) (string, []string, []string) {
@@ -301,7 +362,11 @@ func Linux(bwrap string, plan Plan) (string, []string, []string) {
 		launch = append(launch, "--development-limits")
 		launch = append(launch, plan.Development.args()...)
 	}
-	launch = append(launch, "--", plan.Command)
+	command := plan.Command
+	if command == plan.Self && !plan.Strict {
+		command = SelfPath
+	}
+	launch = append(launch, "--", command)
 	args := append(linuxSetup(plan), append([]string{"--"}, launch...)...)
 	args = append(args, plan.Args...)
 	proxy := "http://127.0.0.1:" + strconv.Itoa(ProxyPort)
@@ -337,6 +402,17 @@ func Linux(bwrap string, plan Plan) (string, []string, []string) {
 	return "systemd-run", append(scope, args...), env
 }
 
+// systemMounts are the namespaces and mounts every (not strict) Linux start makes before its own directories: the
+// system directories read-only, procfs, devices, and an empty /tmp and /run. ToolCheckArgs runs a machine's program
+// under the same ones before the hub reuses it (#31218).
+func systemMounts() []string {
+	args := bwrapNamespaces()
+	for _, d := range sandboxSystemDirs() {
+		args = append(args, "--ro-bind-try", d, d)
+	}
+	return append(args, "--ro-bind", "/proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", "/run")
+}
+
 // linuxSetup is bwrap's options for plan, everything before the program: Linux runs the program after them, probe
 // runs true after them, so the probe tries what a start does.
 func linuxSetup(plan Plan) []string {
@@ -354,12 +430,13 @@ func linuxSetup(plan Plan) []string {
 		}
 		return append(args, "--setenv", "HOME", "/tmp", "--setenv", "TMPDIR", "/tmp", "--unsetenv", "DBUS_SESSION_BUS_ADDRESS", "--unsetenv", "XDG_RUNTIME_DIR", "--remount-ro", "/", "--chdir", "/tmp")
 	}
-	args = append(args, bwrapNamespaces()...)
-	for _, d := range systemDirs {
-		args = append(args, "--ro-bind-try", d, d)
+	args = append(args, systemMounts()...)
+	workDir := plan.Data
+	if plan.Pkg != "" {
+		args = append(args, "--ro-bind", plan.Pkg, plan.Pkg)
+		workDir = plan.Pkg
 	}
-	args = append(args, "--ro-bind", "/proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "--tmpfs", "/run",
-		"--ro-bind", plan.Pkg, plan.Pkg,
+	args = append(args,
 		"--bind", plan.Data, plan.Data,
 		"--bind", plan.Run, plan.Run,
 		"--ro-bind", plan.Self, SelfPath,
@@ -373,16 +450,17 @@ func linuxSetup(plan Plan) []string {
 		// The sandbox's own root (the directories made for the mounts) read-only too: only its data, run and /tmp take
 		// writes.
 		"--remount-ro", "/",
-		"--chdir", plan.Pkg)
+		"--chdir", workDir)
 	return args
 }
 
-// ProxyEnv points every common HTTP client at proxy, and nothing past it. Node's own fetch and WebSocket ignore these
-// variables unless NODE_USE_ENV_PROXY is set (Node 24.0 / 22.21 and later; older versions ignore it), so a sandboxed
-// Node program would otherwise dial straight out and fail with ENETUNREACH before the proxy ever sees it (#15707).
-// With no proxy (strict sandboxes, which address their broker explicitly) Node is not told to use one.
+// ProxyEnv points every common HTTP client at proxy, and nothing past it. It also sets ExtensionEnv, even when proxy
+// is empty (strict sandboxes address their broker explicitly), so the program has one authoritative sandbox signal.
+// Node's own fetch and WebSocket ignore these variables unless NODE_USE_ENV_PROXY is set (Node 24.0 / 22.21 and
+// later; older versions ignore it), so a sandboxed Node program would otherwise dial straight out and fail with
+// ENETUNREACH before the proxy ever sees it (#15707). With no proxy Node is not told to use one.
 func ProxyEnv(proxy string) []string {
-	env := []string{"HTTP_PROXY=" + proxy, "HTTPS_PROXY=" + proxy, "http_proxy=" + proxy, "https_proxy=" + proxy,
+	env := []string{ExtensionEnv + "=1", "HTTP_PROXY=" + proxy, "HTTPS_PROXY=" + proxy, "http_proxy=" + proxy, "https_proxy=" + proxy,
 		"ALL_PROXY=" + proxy, "all_proxy=" + proxy, "NO_PROXY=", "no_proxy="}
 	if proxy != "" {
 		env = append(env, "NODE_USE_ENV_PROXY=1")
@@ -400,7 +478,7 @@ func toolsRule(tools string, real func(string) string) string {
 
 // Darwin is the command line that runs plan under sandbox-exec, and the environment it adds: no network but the hub's
 // proxy on loopback, no writing but its data and run directories, no reading the home directory but its package,
-// data and run directories.
+// data and run directories, and the paths the owner granted it (plan.Grants, read-only).
 func Darwin(plan Plan) (string, []string, []string) {
 	home, _ := os.UserHomeDir()
 	real := func(p string) string {
@@ -421,7 +499,11 @@ func Darwin(plan Plan) (string, []string, []string) {
 	// directory, so without these every such path fails (execvp: Operation not permitted). Each link is allowed on
 	// its own (literal): reading it gives only where it points, and what is behind it is checked by its real path.
 	var links []string
-	for _, p := range []string{plan.Pkg, plan.Data, plan.Run, tmp, plan.Command, plan.Tools} {
+	paths := []string{plan.Pkg, plan.Data, plan.Run, tmp, plan.Command, plan.Tools}
+	for _, g := range plan.Grants {
+		paths = append(paths, g.path)
+	}
+	for _, p := range paths {
 		if p == "" {
 			continue
 		}
@@ -439,7 +521,11 @@ func Darwin(plan Plan) (string, []string, []string) {
 		}
 		linkRule = "(allow file-read* " + strings.Join(lits, " ") + ")"
 	}
-	profile := strings.Join([]string{
+	programRead := `(literal ` + q(real(plan.Command)) + `)`
+	if plan.Pkg != "" {
+		programRead = `(subpath ` + q(real(plan.Pkg)) + `)`
+	}
+	rules := []string{
 		"(version 1)",
 		"(allow default)",
 		"(deny network-outbound)",
@@ -448,10 +534,13 @@ func Darwin(plan Plan) (string, []string, []string) {
 		"(deny file-write*)",
 		`(allow file-write* (subpath ` + q(real(plan.Data)) + `) (subpath ` + q(real(plan.Run)) + `) (subpath "/dev"))`,
 		`(deny file-read* (subpath ` + q(real(home)) + `))`,
-		`(allow file-read* (subpath ` + q(real(plan.Pkg)) + `) (subpath ` + q(real(plan.Data)) + `) (subpath ` + q(real(plan.Run)) + `))`,
+		`(allow file-read* ` + programRead + ` (subpath ` + q(real(plan.Data)) + `) (subpath ` + q(real(plan.Run)) + `))`,
 		toolsRule(plan.Tools, real),
 		linkRule,
-	}, "\n")
+	}
+	// The owner's grants come last and only allow reading (and running a granted helper): the network and write
+	// denials above stay whole.
+	profile := strings.Join(append(rules, grantRules(plan.Grants)...), "\n")
 	args := append([]string{"-p", profile, plan.Command}, plan.Args...)
 	env := append(ProxyEnv(plan.ProxyURL), "HOME="+plan.Data, "TMPDIR="+tmp)
 	return "/usr/bin/sandbox-exec", args, env

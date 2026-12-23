@@ -7,6 +7,13 @@ import (
 	"github.com/nwverse/persona/server/internal/sessionhost"
 )
 
+// CodeNodeUpdating: a read of a computer (a conversation's history, one of its items, its swarm board, a file's
+// details) while Persona updates the program there (Machine.Deploying, DeployPhase), refused instead of waiting out the
+// read's deadline (#35788): at once while the program restarts, after a short try while it is sent, installed,
+// switched over to or confirmed. 503, retryable, delivered none: nothing was done there, and the same read works once
+// the update ends.
+const CodeNodeUpdating = "node_updating"
+
 type Machine struct {
 	ID string `json:"id"`
 	// Manager is the manager it belongs to (docs/assistant/managers.md, "Ownership"); the hub stamps it on what it sends the apps.
@@ -35,6 +42,10 @@ type Machine struct {
 	// is decided by its protocol and capabilities (docs/protocol/protocol.md "Node handshake").
 	NodeVersion  string `json:"node_version,omitempty"`
 	NodeMismatch bool   `json:"node_mismatch,omitempty"`
+	// NodePinned is true while an online node's resolved target build comes from a manually pinned local personad
+	// binary (a .version sidecar differing from the hub's version without a matching hub-published
+	// package-manifest.json), rather than the hub's own build or a release fallback.
+	NodePinned bool `json:"node_pinned,omitempty"`
 	// NodeProtocol is the node protocol the node announced (0: from before the handshake). NodeIncompatible is a
 	// code when its manager cannot drive it (it then refuses everything but updating it): node_protocol_old (an older
 	// protocol, or a required capability missing: update the node) or node_protocol_new (it needs a newer manager).
@@ -42,6 +53,8 @@ type Machine struct {
 	NodeIncompatible string `json:"node_incompatible,omitempty"`
 	// SessionImagePreview is available through this hub on nodes that announced it.
 	SessionImagePreview bool `json:"session_image_preview,omitempty"`
+	// SessionClear reports whether the connected node can clear a terminal session. Older peers omit it.
+	SessionClear SessionClearSupport `json:"session_clear,omitempty"`
 	// Deploying: the hub is installing its own node build there (POST …/deploy); DeployError: why the last one failed.
 	Deploying   bool   `json:"deploying,omitempty"`
 	DeployError string `json:"deploy_error,omitempty"`
@@ -120,6 +133,17 @@ type Machine struct {
 	// Paths: every way the center has to this computer (docs/archive/operations/plan-hub-center.md 5), when there is more than one or it
 	// is a member hub's; the machine detail and the admin page show them.
 	Paths []MachinePath `json:"paths,omitempty"`
+}
+
+// SessionClearUnreported is the zero value left when an older peer omits the field.
+const SessionClearUnreported SessionClearSupport = ""
+
+// SessionClearSupportOf is the reported state for the current node connection.
+func SessionClearSupportOf(available bool) SessionClearSupport {
+	if available {
+		return SessionClearSupportSupported
+	}
+	return SessionClearSupportUnsupported
 }
 
 // OrcaChatStarts is Machine.OrcaChatStarts, a closed set: the switch "Start new Agents as Orca chats" on a computer
@@ -385,4 +409,7 @@ type System struct {
 	Cores    int    `json:"cores"`               // logical CPUs
 	Memory   int64  `json:"memory"`              // bytes
 	BootTime int64  `json:"boot_time,omitempty"` // Unix seconds
+	// Timezone is the node's IANA local time zone, when it can name one; older nodes omit it and the hub falls back
+	// to the assistant's configured zone (#26889).
+	Timezone string `json:"timezone,omitempty"`
 }

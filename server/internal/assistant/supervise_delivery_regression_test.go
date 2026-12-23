@@ -16,8 +16,109 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+func TestWorkerReportBookkeepsWhenAutomaticSupervisionIsOff(t *testing.T) {
+	s, _, task := newSupervisedServiceOn(t, newContainerWorkspaceMemStore())
+	setSettings(t, s, func(v *Settings) { v.AutoSupervisionMode = supervisionModeOff })
+	now := time.Now()
+	ctx := context.WithValue(t.Context(), queuedReportDeliveryKey{}, true)
+	a := task.Agents[0]
+	s.taskSpaces.mu.Lock()
+	locksBefore := len(s.taskSpaces.locks)
+	s.taskSpaces.mu.Unlock()
+	args, _ := json.Marshal(map[string]any{"kind": upReportBlocked, "text": "blocked", "report_id": "11111111-1111-4111-8111-111111111111", "reported_at": now})
+	if _, err := s.reportToSupervisor(ctx, a.MachineID, a.SessionID, args, now); err != nil {
+		t.Fatalf("worker report rejected with supervision off: %v", err)
+	}
+	s.taskSpaces.mu.Lock()
+	locksAfter := len(s.taskSpaces.locks)
+	s.taskSpaces.mu.Unlock()
+	if locksAfter != locksBefore {
+		t.Fatalf("report UUID retained a task-space lock: before=%d after=%d", locksBefore, locksAfter)
+	}
+	if pending := storedSupervisePending(t, s); len(pending) != 0 {
+		t.Fatalf("supervision-off report was spooled as a wake: %+v", pending)
+	}
+	current, _ := s.todoNow(task.ID)
+	if progress := current.Supervision.Progress; progress == nil || progress.Kind != upReportBlocked {
+		t.Fatalf("missing report progress: %+v", progress)
+	}
+	items, err := s.feedItems(ctx, task.Supervision.Supervisor, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range items {
+		if item.Kind == feedReport && item.Ref == task.ID && strings.Contains(string(item.Body), "blocked") {
+			return
+		}
+	}
+	t.Fatal("report is missing from the supervisor's feed")
+}
+
+func TestRejectedWorkerReportDoesNotRepeatBlockedNotice(t *testing.T) {
+	store := newContainerWorkspaceMemStore()
+	s, _, todo := newSupervisedServiceOn(t, store)
+	ctx := t.Context()
+	now := time.Now().UTC()
+	a := todo.Agents[0]
+	args := map[string]any{
+		"kind": "progress", "text": "Waiting for publication", "delivery_pr": "https://github.com/example/project/issues/42",
+		"phase": "waiting", "reported_at": now, "report_id": "00000000-0000-4000-8000-000000000001",
+		"wait_state": map[string]any{"waiting_on": "external", "wait_target": map[string]string{"ref": "Publisher"}, "reason": "Publisher is processing"},
+	}
+	for i := range 3 {
+		if i == 2 {
+			args["report_id"] = "00000000-0000-4000-8000-000000000002"
+			args["reported_at"] = now.Add(time.Second)
+		}
+		raw, _ := json.Marshal(args)
+		if _, err := s.reportToSupervisor(ctx, a.MachineID, a.SessionID, raw, now); err == nil || !strings.Contains(err.Error(), "delivery_pr must be a full pull request URL") {
+			t.Fatalf("attempt %d rejection: %v", i, err)
+		}
+		items, err := s.feedItems(ctx, todo.Supervision.Supervisor, time.Time{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := 0
+		for _, item := range items {
+			if item.Kind == feedReport && item.Ref == todo.ID && strings.Contains(string(item.Body), "delivery_pr must be a full pull request URL") {
+				n++
+			}
+		}
+		if want := 1 + i/2; n != want {
+			t.Fatalf("attempt %d: got %d blocked notices, want %d", i, n, want)
+		}
+	}
+}
+
+func TestAlreadyQueuedSupervisionSignalIsNotReservedAgain(t *testing.T) {
+	s, _ := newQuietServiceOn(t, newContainerWorkspaceMemStore())
+	ctx := t.Context()
+	now := time.Now().UTC()
+	g := superviseSignal{Todo: "todo", Kind: sigReport, Report: upReportBlocked, Key: "report-key", To: "conv1"}
+	entry := prompts.SuperviseEntry{ID: g.Todo, Kind: g.Kind, Report: g.Report}
+	_, kept, _, err := s.reserveSupervision(ctx, []prompts.SuperviseEntry{entry}, []superviseSignal{g}, now)
+	if err != nil || len(kept) != 1 {
+		t.Fatalf("initial reservation: %v, %v", kept, err)
+	}
+	if n, err := s.queueRelayDurable(g.To, digestRelayMsg(kept, now)); err != nil || n != 1 {
+		t.Fatalf("queue admission: %d, %v", n, err)
+	}
+	s.updateSupervisePending(func(pending map[string]superviseSignal) { pending[g.id()] = g })
+	g.At = now.Add(time.Minute)
+	_, kept, _, err = s.reserveSupervision(ctx, []prompts.SuperviseEntry{entry}, []superviseSignal{g}, g.At)
+	if err != nil || len(kept) != 0 {
+		t.Fatalf("already queued key reserved again: %v, %v", kept, err)
+	}
+	g.Key = "new-report-key"
+	entry.Last = "Different report"
+	_, kept, _, err = s.reserveSupervision(ctx, []prompts.SuperviseEntry{entry}, []superviseSignal{g}, g.At)
+	if err != nil || len(kept) != 1 {
+		t.Fatalf("new key with a different report was dropped: %v, %v", kept, err)
+	}
+}
+
 func TestRuntimeRejectionKeepsActualErrorAfterPRBinding(t *testing.T) {
-	for _, reason := range []string{"time", "permission", "CI"} {
+	for _, reason := range []string{"permission", "CI"} {
 		t.Run(reason, func(t *testing.T) {
 			s, f := newQuietServiceOn(t, repositorystore.New(todoTestDB(t)))
 			todo := artifactTask(t, s, f)
@@ -30,11 +131,6 @@ func TestRuntimeRejectionKeepsActualErrorAfterPRBinding(t *testing.T) {
 			f.answerNode("git.pr", func(string, json.RawMessage) (any, error) { return nil, errors.New(nodeError) })
 			args := map[string]any{"kind": "progress", "text": "Waiting for checks", "delivery_pr": artifactPR}
 			want := nodeError
-			if reason == "time" {
-				want = "external wait requires an explicit until"
-				args["phase"] = "waiting"
-				args["wait_state"] = map[string]any{"waiting_on": "external", "wait_target": map[string]string{"ref": "Publisher"}, "reason": "Publisher is processing"}
-			}
 			raw, _ := json.Marshal(args)
 			if _, err := s.reportToSupervisor(t.Context(), a.MachineID, a.SessionID, raw, time.Now()); err == nil || !strings.Contains(err.Error(), want) {
 				t.Fatalf("actual rejection: %v", err)
@@ -70,8 +166,8 @@ func TestRuntimeAssociationRecheckedBeforeDelivery(t *testing.T) {
 			a := todo.Agents[0]
 			f.answerNode("git.pr", func(string, json.RawMessage) (any, error) { return map[string]any{}, nil })
 			raw, _ := json.Marshal(map[string]any{"kind": "progress", "text": "Ready for review", "delivery_pr": artifactPR})
-			if _, err := s.reportToSupervisor(t.Context(), a.MachineID, a.SessionID, raw, time.Now()); !errors.Is(err, errRuntimeDeliveryAssociation) {
-				t.Fatalf("expected association rejection: %v", err)
+			if _, err := s.reportToSupervisor(t.Context(), a.MachineID, a.SessionID, raw, time.Now()); !errors.Is(err, errRuntimeDeliveryAssociation) || !strings.Contains(err.Error(), "todo_repository_links_add") || !strings.Contains(err.Error(), "acceptance or research") {
+				t.Fatalf("expected association rejection with Agent repair hint: %v", err)
 			}
 			var report superviseSignal
 			for _, g := range storedSupervisePending(t, s) {
@@ -103,7 +199,7 @@ func TestRuntimeAssociationRecheckedBeforeDelivery(t *testing.T) {
 			}
 			// Queue retry and fresh digest rendering must agree, including after a previous send attempt.
 			for _, tried := range []bool{false, true} {
-				if _, ok := s.digestEntryRecheck(t.Context(), report, "", tried); ok != (binding != "same") {
+				if _, ok, _ := s.digestEntryRecheck(t.Context(), report, "", tried); ok != (binding != "same") {
 					t.Fatalf("binding=%s tried=%v rendered=%v", binding, tried, ok)
 				}
 			}
@@ -347,4 +443,84 @@ func TestMissingDeliverySourceHonorsLegacyAcknowledgment(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestDeliveryPRRepairRootWiringMem is the Postgres-independent root wiring test for m5 and S1. It
+// drives the real reportToSupervisor on the in-memory repository store with a fresh service per case so
+// queued signals cannot merge across reports.
+func TestReportToSupervisorDeliveryPRRepairMem(t *testing.T) {
+	setup := func(t *testing.T, seedReference bool) (*Service, *fakeHub, Todo, TodoAgent) {
+		t.Helper()
+		mem := newMemRepoStore()
+		s, f := newQuietServiceOn(t, mem)
+		todo := artifactTask(t, s, f)
+		s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
+		a := todo.Agents[0]
+		f.answerNode("git.pr", func(string, json.RawMessage) (any, error) { return map[string]any{}, nil })
+		if seedReference {
+			mem.sets[todo.ID] = repository.TaskSet{SchemaVersion: 1, TodoID: todo.ID, Revision: 1,
+				Repositories: []repository.TaskRepository{{RepoID: "repo-mem-1", Links: []repository.TaskLink{{
+					Kind: "pull_request", CanonicalURL: artifactPR, Role: repository.LinkRoleReference,
+				}}}}}
+		}
+		return s, f, todo, a
+	}
+	raw, _ := json.Marshal(map[string]any{"kind": "progress", "text": "Ready for review", "delivery_pr": artifactPR})
+
+	t.Run("unbound carries decodable command to agent and detail", func(t *testing.T) {
+		s, _, todo, a := setup(t, false)
+		_, err := s.reportToSupervisor(t.Context(), a.MachineID, a.SessionID, raw, time.Now())
+		if !errors.Is(err, errRuntimeDeliveryAssociation) {
+			t.Fatalf("want association error: %v", err)
+		}
+		msg := err.Error()
+		i := strings.Index(msg, "todo_repository_links_add ")
+		if i < 0 {
+			t.Fatalf("Agent error lacks repair command: %v", err)
+		}
+		var args json.RawMessage
+		if decErr := json.NewDecoder(strings.NewReader(msg[i+len("todo_repository_links_add "):])).Decode(&args); decErr != nil {
+			t.Fatalf("repair JSON not parseable: %v", decErr)
+		}
+		var in struct {
+			ID   string   `json:"id"`
+			Role string   `json:"role"`
+			URLs []string `json:"urls"`
+		}
+		if decErr := decodeTaskRepositoryInput(args, &in); decErr != nil || in.ID != todo.ID || in.Role != "delivery" || len(in.URLs) != 1 || in.URLs[0] != artifactPR {
+			t.Fatalf("repair JSON rejected or wrong target: %+v %v", in, decErr)
+		}
+		var detail string
+		for _, g := range storedSupervisePending(t, s) {
+			if g.Kind == sigReport {
+				detail += g.Detail + "\n"
+			}
+		}
+		if !strings.Contains(detail, "todo_repository_links_add") {
+			t.Fatalf("unbound supervisor detail should carry the repair command: %q", detail)
+		}
+	})
+
+	t.Run("reference omits command from agent and detail", func(t *testing.T) {
+		s, _, _, a := setup(t, true)
+		_, err := s.reportToSupervisor(t.Context(), a.MachineID, a.SessionID, raw, time.Now())
+		if !errors.Is(err, errRuntimeDeliveryAssociation) {
+			t.Fatalf("want reference association error: %v", err)
+		}
+		if strings.Contains(err.Error(), "todo_repository_links_add") || !strings.Contains(err.Error(), "acceptance or research") {
+			t.Fatalf("reference Agent error must omit the add command but keep role guidance: %v", err)
+		}
+		var detail string
+		for _, g := range storedSupervisePending(t, s) {
+			if g.Kind == sigReport {
+				detail += g.Detail + "\n"
+			}
+		}
+		if !strings.Contains(detail, "recorded as a reference") {
+			t.Fatalf("reference detail should record the reference role: %q", detail)
+		}
+		if strings.Contains(detail, "todo_repository_links_add") {
+			t.Fatalf("reference supervisor detail must not append a delivery add command: %q", detail)
+		}
+	})
 }

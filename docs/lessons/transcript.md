@@ -8,6 +8,15 @@ An inline reference's trailer ends one text item. A forward can join another ite
 can cut it partway. Hide the trailer line in both cases. Global chat search also has to strip trailers from rows
 already in its index, before cutting snippets. Preserve the complete wire body for edit and replay.
 
+## Live pushes and folded reads must agree on what a reply is (#38608)
+
+The socket sends an automated round raw and a `fold_background=1` read sends it compressed. When the fold rule ignored
+the closing answer, a reply was readable while it streamed and vanished with the turn's end. When history reconciliation
+compared the two forms item by item, each refresh looked like a rewrite and replaced the page. Decide visibility from
+the closing reply and explicit receipts, not from what started the round, and compare a placeholder with the range it
+stands for. An app already installed cannot learn a new rule: give it a field it already obeys, on the display copy only.
+Such a field cannot be taken back, so set it only on a round that has ended, and never send it behind the app's cursor.
+
 ## Inline HTML is not one Markdown node (#9420)
 
 An inline script or style can have its tags in separate raw HTML nodes and its body in ordinary text, emphasis or code-span nodes. Track the hidden element across nodes when building searchable prose, but keep literal code examples and ordinary preview formatting. Render separate source fields independently so an unclosed tag in one cannot hide text from another; test the real search index, not only the text helper.
@@ -69,6 +78,11 @@ Use synthetic conversations for screenshots, not the user's real main conversati
   must return an empty list rather than not found for these "starting" sessions (`startingSession`). Once watch sees the file appear, it must first replay the lines already written, or the chat page briefly flashes an error.
   Only a session that may not have written yet counts (running, waiting for its first message, starting, or started within the start bound): an empty list for every known session showed a conversation whose file Claude Code had cleaned up as an empty chat, as if nothing had been said. The rest answer `not_found` with `reason: no_transcript`; a watch still waits for any known session (#11388).
   "May not have written yet" has more forms than a record's start time: a Codex app-server thread before its first message has no rollout, a Codex waiting row is known only by its record until a host refresh after a reconnect, and a Resume keeps the record's first start time while `healClaudeRefusalTranscript` may have just removed the file. An older page (`before_seq`) must still end paging with an empty page: released apps ask an older page again on an error (#11450).
+- A missing list row, a readable archive and `no_transcript` all leave execution uncertain. For a supervised external wait,
+  request `session.info` with `check_stopped` after a complete list miss. Only a fresh, matching `confirmed_stopped`
+  reply establishes that retained history is idle. A history row still needs its native turn end before settlement.
+  Keep proof of absence separate for replacement and inbox reconciliation. An older node can ignore the new request
+  field, so its normal successful reply or saved stop cause cannot establish a current stop.
 - On the clients, an exact 404 `not_found` ends the history read: the latest page shows the hub's sentence instead of its loading placeholder, and an older page goes through the same continuity input as an empty `has_more: false` page so the paging effect cannot restart. Match both status and code, and apply the terminal input only while the requested history is still current; a late response must not close a replacement's paging. A plain 404 or another failure keeps the previous loading and explicit-retry behavior. Cover the synchronous and asynchronous continuity paths (#11451).
   A rename is the same: the Feishu /agent names its conversation right after starting it, and the custom-title line had nowhere to go, so the node
   answered "transcript … not found" and the manager kept no title. The node now keeps the title of a running assistant conversation and writes it once the
@@ -317,6 +331,23 @@ A view that fetches once per id cannot recover when the store puts the same id b
 
 ## A rollout line is told by its own top-level type (#3159)
 
+- Codex rollouts can include `cache_write_input_tokens` in the last request's usage. Counting those tokens as
+  fresh input inflated the Assistant report. Check the same request against `CodexCounts.Tokens` and distinguish
+  an explicit zero from an omitted count (#39675).
+- Resolve the Codex home once for both diagnostics. Ignoring `CODEX_HOME` counted the wrong profile's versions,
+  while joining an empty value with `sessions` counted rollouts under the working directory (#39281).
+- Check every explicit input before scanning transcripts. Silently skipping a missing path made partial token
+  totals look complete. Report the argument position so the error can be shared without local paths (#38756).
+- Open UTF-8 exports with `utf-8-sig` so the decoder consumes an optional byte order mark at the start of each file.
+  Otherwise the JSON parser rejects the first record, losing version metadata or leaving a line-one fixture empty (#35034).
+- A transcript directory named `[a]` selected its sibling `a` in both diagnostics. Escape each literal root before
+  appending a glob pattern, including directories returned by a previous glob. Keep the filename patterns intact (#34439).
+- The Assistant token report lost a whole rollout when an empty or damaged line preceded its session metadata.
+  Use the same first typed record for discovery and accounting. Stop there even if the directory does not match,
+  so later metadata cannot pull an unrelated session into the report (#31656).
+- A JSON escape can decode to a lone surrogate even when every input byte is valid UTF-8. Strictly encoding that
+  prompt again stopped the whole token report. Count the six bytes of its escape in round and supervision sizes,
+  as the request inventory does, so later usage still counts (#33356).
 - `ParseLine` switches a file to the Codex parser for good on the first rollout line. A substring test for
   `"type":"event_msg"` and `"payload"` also matched a Claude line whose tool input had that shape (an MCP call is
   enough), and every later line of the session then parsed to nothing. `isCodexLine` keeps the substring test as a cheap
@@ -358,10 +389,11 @@ A view that fetches once per id cannot recover when the store puts the same id b
   repo_root` is the main checkout. Read as written, one repository was two projects of the same name (91 sessions under
   one and 56 under the other on a real hub), and a main checkout whose host named its project was a linked worktree of
   itself.
-- Resolve the directory first and then walk up to `.git`, as git does (`physicalGitPlace` in `node/gitplace.go`):
-  walking up the path as written puts a link into a repository (`~/.config/nvim` → `~/dotfiles/nvim`) in no project,
-  and a link that leads out of one in the wrong project. Resolve what a host names too: only one side resolved is the
-  same split again. Leave `cwd` as recorded: it is what the session's own record says.
+- Resolve the directory first and then walk up to `.git`, as git does (`physicalGitPlace` in
+  `node/workspace/gitops/gitplace.go`): walking up the path as written puts a link into a repository (`~/.config/nvim` →
+  `~/dotfiles/nvim`) in no project, and a link that leads out of one in the wrong project. Resolve what a host names
+  too: only one side resolved is the same split again. Leave `cwd` as recorded: it is what the session's own record
+  says.
 - A test that makes a repository under `t.TempDir()` and compares paths needs the physical temporary directory
   (`physicalTempDir`): macOS's is behind a link, so the test passes on Linux and fails on a Mac.
 
@@ -377,6 +409,19 @@ A view that fetches once per id cannot recover when the store puts the same id b
   when the call was not read; it only takes a result that starts with those words and names a run.
 - Before blaming the line limit, measure the lines: in the same session the earlier runs' calls were 2–27 KB and listed
   fine; the 69–115 KB lines near them were request blobs and attachments.
+
+## A quoted marker slows the cold line scan; a window needs the plan before it (2026-12-11, #29553)
+
+- A big transcript opened cold is parsed from a window at its end (`transcript/window.go`), so anything a result carries
+  that depends on earlier lines has to be seeded from them. Each plan call's result carries the whole plan
+  (`Item.PlanSnapshot`): without a seed, the window's first results counted only the tasks made inside the window. The
+  line scan now notes the plan calls' lines and `planSeed` parses them, and the results that answer them, before the
+  window.
+- The scan searches each marker with `bytes.Index`, which stops at every byte that starts the marker. Nearly every few
+  bytes of a transcript are a quote: five quoted markers (`"name":"TaskCreate"` …) made the cold scan of the 96 MB
+  benchmark transcript 55–95% slower. Markers that start with a rarer byte (`Task`, then a check of the rest and of the
+  quote before it; `TodoWrite"`; `__update_plan"`) add a few percent. Measure a new marker's scan with and without it
+  before adding it.
 
 ## A per-row lookup slower than its cache's life is never cached (2026-11-12)
 
@@ -394,6 +439,25 @@ A view that fetches once per id cannot recover when the store puts the same id b
   `rolloutAgent`). Claude rows still look again every half minute; a shared read per list pass would bound them, but it
   must not hide a newer copy that appears in another config directory meanwhile
   (`TestAssistantResumeKeepsARunningProcessProfile`).
+
+## A whole-file read behind a request must not hold the file's lock, nor start over (2026-12-10, #28382)
+
+- The user input index (`items?user_inputs=1&meta_only=1`) needs every line before the parsed window
+  (`ensureColdInputStructure`). It ran under `File.mu` with the request's context. On a 1.83 GB, 158k-line live
+  transcript it took 2 min 39 s, and the hub cancels a node call at 29.5 s. Each cancelled request threw away what it had
+  read, so the next one started from line 1 and the index never finished. Meanwhile every other read of the session
+  (pages, catch-up, watch, info, the send path) queued behind the lock for up to 29.5 s. The page showed only its last few
+  messages, and sends failed with 502.
+- A read whose cost grows with the file runs off the lock on its own goroutine, keeps its progress, and is installed
+  under the lock only if the file, its window and its tree's kept roots are still the ones it read
+  (`transcript/cold_scan.go`). A request waits for it until its own deadline only.
+- Most of the 2 min 39 s was not decoding (about 5 s) but building the branch tree. `goesOnFrom` walked a line's
+  ancestry once per withdrawn message and allocated a `seen` map each time: 56k records × 13 withdrawn messages. One
+  walk that checks the withdrawn set as it goes gives the same result. The index then builds in 11 s, and the lock is
+  never held longer than 55 ms. Profile on the real file (`go test -cpuprofile` on a throwaway test that reads it, timings
+  only) before choosing what to move off the lock: moving the work to the install step held the lock for 65 s instead.
+- Paging is not cut at a compaction: `before_compact` only limits rewind and edit. When a long session seems to stop at
+  its last compaction, look for reads queuing behind one slow read first.
 
 ## Structural tool-input clipping must count its own marker (#2907)
 
@@ -433,6 +497,18 @@ A view that fetches once per id cannot recover when the store puts the same id b
   instructions in a constrained preview. The quiet decision is an answer with no updates, not protocol text or a signal
   to close a turn early; `task_complete` still determines completion and recorded duration.
 
+## Progress while an Assistant process is busy (#34274)
+
+A process can receive a child event or a tool-use stop reason while the parent is still waiting for a tool. Those
+events advance liveness but cannot hide that tool (#34339). Record parent text as it arrives, including deltas still
+waiting to be forwarded. Use the latest live or transcript exchange for the row and keep the original start of the
+tool for its activity. A file timestamp alone does not show progress. Check an open turn, the gap before the next
+prompt reaches disk, a recovery handoff and a late command after completion.
+
+Carry the parent text timestamp with the partial answer through runner handover (#34359). A child event can move
+the process clock again before the snapshot. Test adoption with a pending tool approval and rollback from a
+periodic record, both before any new text can repair a missing timestamp.
+
 ## Late Codex completions are not new turns
 
 Codex can append a command completion after `task_complete`. It remains visible in the transcript but must not
@@ -453,6 +529,52 @@ step's creation time for completion. Cron iterations and heartbeat messages leav
 - Terminal Codex paginated history needs the database originator and CLI source to include its running turn. Keep the
   old-schema sidebar fallback, decode compressed rollout metadata as a stream, and bump the projection cache version
   when adding item types so existing history rebuilds instead of retaining dropped items (#17768).
+- A Codex desktop chat without a live subscription can report Working while its history projection still ends at the
+  previous turn. Verify the active continuation, desktop process, and recent activity in that turn before sending
+  stored assistant text. Stopped turns can remain indexed as running. At the live preview limit, keep the newest
+  text. The completed transcript uses the ordinary append path (#33662).
+
+## Antigravity can defer task completions until the next turn (#25468)
+
+A CLI exit can leave a finished reply and running task entries in the export. A restart or completion notice may
+arrive only after a user resumes the conversation. Check the live owner before counting those entries as work.
+Use the completed transcript for history and keep task outcomes tied to the native records.
+
+## Antigravity keeps an error that ends a turn out of its export (#26936)
+
+On a quota error (HTTP 429, `Individual quota reached` or `Third-party quota reached`) agy ends the turn about a second
+after the input. The CLI shows `⚠ <message>` and `Error ID: <conversation>-<step index>` on its screen and logs
+`agent executor error: …`. `transcript.jsonl` and `transcript_full.jsonl` skip that step index (agy 1.5.25–1.5.27), while
+503 capacity retries are exported as `API error (attempt N)` steps. A turn with nothing after its input is therefore not
+proof that the model returned nothing: read the screen's `Error ID` block before calling it empty, and accept it only for
+the pane's own conversation and an index after the input.
+
+## Antigravity's live steps and its export do not line up step for step (#35542)
+
+While a turn runs, the companion builds its live steps from ACP updates: a tool call gets a synthetic
+`live_call_<turn>_<n>` id, while the export names it `call_<line>_<n>`. Keep one `PLANNER_RESPONSE` step per model
+response (`thinking`, `content`, and parallel `tool_calls` together, reserving each call's `GENERIC` result slot at
+`step_index + 1 + callIndex` so out-of-order completions still align; #35572). Concatenate streamed text chunks arriving
+across tool calls or in-flight sibling completions onto the open `PLANNER_RESPONSE` (preserving whitespace-only chunks
+when continuing existing `content`), and reserve the optional `content` sub-index before `tool_calls` in `map.js` (with
+`:tool-slots` in both CLI `historyOf` and Desktop `transcriptHistory`) so late post-tool text fills `#0`/`#1` without
+overwriting an already-pushed `tool_use` ID in client `mergeItems`. Close `PLANNER_RESPONSE` (`status: DONE`,
+`liveStep = null`) only once every known call on that step has a result: this keeps parallel siblings open on early
+completion while opening a fresh step for consecutive thoughtless/textless tool rounds (ACP carries no model-response
+delimiter). Flush deferred mid-turn steers only once the prior reply step is already committed (`completedReply`): an
+incoming `agent_thought_chunk` closes the prior reply before flushing, while uncommitted `streamingText` ahead of a tool
+call or text chunk stays intact until export (`publishSteeredInput`) because ACP has no response delimiter to tell a
+steered continuation apart from the prior round's pre-tool narration or reply continuation. Keep live
+`PERSONA_AUTONOMOUS_WAKE` at `nextStepIndex` (reserving a model-step gap only on unexported tool/thinking wakes and
+allowing exact-ID wake notices to advance `seq` forward at handoff): text-only wakes with 0, 1, or 2+ `SYSTEM_MESSAGE`
+steps and 1-notice thinking/tool wakes hand off without false `field=seq` rotations, while 0- or 2+-notice thinking/tool
+wakes safely rotate because ACP does not expose the final system-message count before export. In `pendingReplaced`, match
+earlier pre-tool narration steps strictly on `PLANNER_RESPONSE` with matching content (`matchesReply`, never `GENERIC`
+tool results) and release stalled `waitForInput` or partial exports after the settle window so rewritten narration,
+dropped steers, branch rewrites, and truncated tails still reach `projectedHandoff` and rotate history. When the export
+replaces the live steps, match tool calls by pairing each live id with exactly one exported id, never by the literal id.
+Any remaining shape mismatch moves items to other slots: that is a real divergence, and the history token has to rotate.
+The rotation log names both kinds (`field=kind kinds=<shown>/<exported>`).
 
 ## Fold range reads carry the source history generation (#22899)
 
@@ -468,3 +590,14 @@ reachable machine, an empty page before sequence one identifies the source gener
 serve the requested item or page from the runtime and refill durable history from sequence zero.
 Check the generation on each source page before recording coverage. Frozen segments keep their
 pinned history. Text that quotes a truncation marker is valid message content.
+
+## Incremental re-reads must replace a synthetic tail, not merge beside it (#26915)
+
+A live synthetic projection can push `covered` past persisted history while the page reports `committed_to_seq`.
+When the line is persisted it may keep its `seq` but get a new item id, so merging by id leaves both copies: the user
+sees their message twice, and the first copy looks like a turn with no reply. An incremental read that starts at or
+below the watermark (or continues such a read page by page) is complete for its range: drop uncommitted items in
+`(max(watermark, from_seq), to_seq]` before merging, and let it settle the watermark once it reaches the tip. A live
+push above the watermark and an empty answer change nothing. Never cache the synthetic tail as committed history: an
+Android cache stores only the prefix up to the watermark, and a cache from an older build that holds two copies of one
+user message is cut before that line so catch-up reads it again.

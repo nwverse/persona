@@ -8,6 +8,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/briefingadapt"
+	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -35,7 +37,7 @@ type boardRow struct {
 	link     string
 	nudged   bool // the bot nudged under its card in the chat (the lark module's nudge.go, #6084)
 	// machine and session are the chat a card or a question that can wait came from, empty when it came from none; the
-	// apps open it from the brief item (modules/briefing/feed.go).
+	// apps open it from the brief item (briefingadapt/feed.go).
 	machine, session string
 	// asked is when the "Please verify" ask of a to-do waiting to be verified was made (its card, if it has one, went out then) (zero: the row is not one); id is the to-do.
 	asked time.Time
@@ -96,9 +98,9 @@ func boardSummary(l i18n.Lang, ix proto.Interaction) string {
 	case proto.IxPermission:
 		return i18n.T(l, "assistant-feishu_cards.board_needs_approval")
 	case proto.IxScreen:
-		return answeredT(l, "needs_you")
+		return cardanswer.Text(l, "needs_you")
 	}
-	return clip(oneLine(interactionQuestion(l, ix)), boardSummaryRunes)
+	return clip(oneLine(cardanswer.Question(l, ix)), boardSummaryRunes)
 }
 
 // boardFrom says who asked: Persona (a conversation of its own) or the Agent, by its title.
@@ -119,21 +121,7 @@ func (s *Service) boardFrom(l i18n.Lang, machine, session, title string) string 
 }
 
 // boardWait is how long something has waited, in l: "2 min", "1 h 20 min", "3 d".
-func boardWait(l i18n.Lang, d time.Duration) string {
-	switch {
-	case d < time.Minute:
-		return i18n.T(l, "assistant-feishu_cards.board_wait_now")
-	case d < time.Hour:
-		return i18n.T(l, "assistant-feishu_cards.board_wait_minutes", i18n.Args{"count": int(d / time.Minute)})
-	case d < 24*time.Hour:
-		h, m := int(d/time.Hour), int(d%time.Hour/time.Minute)
-		if m == 0 {
-			return i18n.T(l, "assistant-feishu_cards.board_wait_hours", i18n.Args{"count": h})
-		}
-		return i18n.T(l, "assistant-feishu_cards.board_wait_hours_minutes", i18n.Args{"hours": h, "minutes": m})
-	}
-	return i18n.T(l, "assistant-feishu_cards.board_wait_days", i18n.Args{"count": int(d / (24 * time.Hour))})
-}
+func boardWait(l i18n.Lang, d time.Duration) string { return briefingadapt.WaitDuration(l, d) }
 
 // awaitingAccept is a to-do waiting for the owner to verify it.
 type awaitingAccept struct {
@@ -155,10 +143,12 @@ func (s *Service) awaitingAcceptance(ctx context.Context) []awaitingAccept {
 // acceptanceRounds reads open asks. includeReturned is for the recheck sweep itself; every owner-facing projection
 // leaves returned rounds out, including legacy undecidable reviews and rechecks persisted by an older release.
 func (s *Service) acceptanceRounds(ctx context.Context, includeReturned bool) []awaitingAccept {
-	return s.acceptanceRoundsOf(ctx, includeReturned, nil)
+	return s.acceptanceRoundsOf(ctx, includeReturned, nil, false)
 }
 
-func (s *Service) acceptanceRoundsOf(ctx context.Context, includeReturned bool, ids map[string]bool) []awaitingAccept {
+// acceptanceRoundsOf: keepBlocked keeps a round whose recorded answer the Agent's computer refused open (answerBlocked,
+// #25490), for the owner's own lists only: no reminder, board, briefing or default takes it up again.
+func (s *Service) acceptanceRoundsOf(ctx context.Context, includeReturned bool, ids map[string]bool, keepBlocked bool) []awaitingAccept {
 	b := &s.accept
 	b.mu.Lock()
 	if !s.loadAcceptLocked(ctx) {
@@ -168,7 +158,7 @@ func (s *Service) acceptanceRoundsOf(ctx context.Context, includeReturned bool, 
 	}
 	asks := map[string]acceptAsk{}
 	add := func(id string, a *acceptAsk) {
-		if a != nil && !a.AskedAt.IsZero() && a.AcceptedAt.IsZero() {
+		if a != nil && !a.AskedAt.IsZero() && (a.AcceptedAt.IsZero() || keepBlocked && answerBlocked(a)) {
 			asks[id] = *a
 		}
 	}
@@ -182,10 +172,11 @@ func (s *Service) acceptanceRoundsOf(ctx context.Context, includeReturned bool, 
 		}
 	}
 	b.mu.Unlock()
+	policy := s.settings(ctx).OrchestrationPolicy
 	var out []awaitingAccept
 	for id, a := range asks {
 		t, ok := s.todoNow(id)
-		if !ok || !acceptRoundWaits(&a, t, includeReturned) {
+		if !ok || !acceptRoundWaits(&a, t, includeReturned, policy) && !(answerBlocked(&a) && t.DoneAt == nil && !acceptAskStale(&a, t)) {
 			continue
 		}
 		var review *TaskReview
@@ -204,8 +195,8 @@ func (s *Service) acceptanceRoundsOf(ctx context.Context, includeReturned bool, 
 }
 
 // acceptRoundWaits applies the same lifecycle rules to current lists and historical brief actions.
-func acceptRoundWaits(a *acceptAsk, t Todo, includeReturned bool) bool {
-	return !acceptAskEnded(a, t) && !acceptAskStale(a, t) &&
+func acceptRoundWaits(a *acceptAsk, t Todo, includeReturned bool, policy string) bool {
+	return !acceptAskEndedForPolicy(a, t, policy) && !acceptAskStale(a, t) &&
 		(includeReturned || a.RecheckAt.IsZero() && !ownerDecisionReturned(t.Supervision))
 }
 

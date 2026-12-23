@@ -32,6 +32,36 @@ const (
 	KindFold = "fold"
 )
 
+// FoldScope says what a KindFold placeholder groups. The zero value and FoldScopeWork are the existing single-turn
+// tool-call fold; FoldScopeBackground groups a run of heterogeneous cross-turn background rounds (patrols, follow-ups,
+// relays, scheduled tasks, settled approvals) into one placeholder (#35466).
+type FoldScope string
+
+const (
+	FoldScopeWork       FoldScope = "work"
+	FoldScopeBackground FoldScope = "background"
+)
+
+// FoldBackgroundCategory is the closed classification of one background round counted in Fold.Categories. The values
+// mirror the web client's BackgroundFoldCategory and the transcript's source kinds.
+type FoldBackgroundCategory string
+
+const (
+	FoldCategorySupervision     FoldBackgroundCategory = "supervision"
+	FoldCategoryConversation    FoldBackgroundCategory = "conversation"
+	FoldCategoryPatrol          FoldBackgroundCategory = "patrol"
+	FoldCategoryScheduledTask   FoldBackgroundCategory = "scheduled_task"
+	FoldCategoryExtension       FoldBackgroundCategory = "extension"
+	FoldCategoryNotice          FoldBackgroundCategory = "notice"
+	FoldCategorySettledApproval FoldBackgroundCategory = "settled_approval"
+)
+
+// FoldCategoryCount counts background rounds of one category inside a scope="background" fold, in first-seen order.
+type FoldCategoryCount struct {
+	Kind  FoldBackgroundCategory `json:"kind"`
+	Count int                    `json:"count"`
+}
+
 // Fold is what a KindFold item stands for: a run of tool calls with their results and thoughts, from the item it is
 // named after ("fold:" + its id, at its seq and time) through ThroughID. A chat shows the run folded into counts;
 // opening it fetches the run (session.items with from_seq / through_seq), which replaces the fold.
@@ -39,6 +69,13 @@ type Fold struct {
 	Items    int `json:"items"`
 	Tools    int `json:"tools"`
 	Thoughts int `json:"thoughts"` // thoughts with words (blank ones are not shown)
+	// Scope distinguishes the legacy in-turn work fold (empty/"work") from a cross-turn background-round fold
+	// ("background", #35466). Older clients ignore the additive fields.
+	Scope FoldScope `json:"scope,omitempty"`
+	// Rounds is the number of real background rounds merged into a scope="background" fold.
+	Rounds int `json:"rounds,omitempty"`
+	// Categories counts the merged background rounds by FoldBackgroundCategory, in first-seen order.
+	Categories []FoldCategoryCount `json:"categories,omitempty"`
 	// Errors: how many of the run's tool results were errors, and ToolNames the tools it called, each once in the
 	// order first called, at most FoldToolNamesMax: what a reader needs to tell a run that went wrong without opening
 	// it (docs/protocol/protocol.md "Folded work"). ToolNames is always a list: a fold without it (an older node) says
@@ -49,6 +86,9 @@ type Fold struct {
 	ThroughSeq int                `json:"through_seq"`
 	ThroughID  string             `json:"through_id"`
 	Tasks      []FoldTaskSnapshot `json:"tasks,omitempty"`
+	// PlanSnapshot: the plan as the run's last call that changed it left it (Item.PlanSnapshot of that call's result),
+	// so a chat draws it without opening the run. Absent when no call of the run changed the plan, and from older nodes.
+	PlanSnapshot *PlanSnapshot `json:"plan_snapshot,omitempty"`
 	// Images: the images the run's calls looked at, in order (FoldImage): a chat shows its turn's under the answer
 	// without opening the run.
 	Images []FoldImage `json:"images,omitempty"`
@@ -59,6 +99,14 @@ type Fold struct {
 	LatestThinking *Item `json:"latest_thinking,omitempty"`
 	// SupervisionUser preserves an explicit user-visible action hidden inside this work range.
 	SupervisionUser bool `json:"supervision_user,omitempty"`
+	// OwnerAlert records whether this fold contained an attempted owner-facing alert/question/review/escalation call
+	// (including failed calls). New nodes emit FoldOwnerAlertNone or FoldOwnerAlertAttempt; empty indicates an older
+	// node without this evidence so strict detachment fails visible on potentially owner-facing tool_names.
+	OwnerAlert FoldOwnerAlert `json:"owner_alert,omitempty"`
+	// UnrecoveredError records whether any failed tool call inside this fold remained unrecovered by a later
+	// matching tool success in the same turn. New nodes emit FoldErrorNone or FoldErrorUnrecovered; empty indicates
+	// an older node without this evidence (strict detachment treats Errors > 0 as unrecovered).
+	UnrecoveredError FoldErrorState `json:"unrecovered_error,omitempty"`
 	// Changes: the files the run's successful edits changed, in the order first edited (FoldChange), so a chat shows its
 	// turn's changed-files card without opening the run. Always a list, empty when the run edited nothing: a fold
 	// without it (an older node) leaves the edits unknown.
@@ -72,6 +120,46 @@ type Fold struct {
 	// ToolViews: the out-of-band declarative views returned by the run's connector tool calls (FoldToolView), rendered
 	// beside Images under the assistant's reply without opening the fold.
 	ToolViews []FoldToolView `json:"tool_views,omitempty"`
+}
+
+// FoldOwnerAlert records whether a folded run attempted an owner-facing alert, question, review, or escalation call
+// (including failed calls). Empty means an older node omitted this field.
+type FoldOwnerAlert string
+
+const (
+	FoldOwnerAlertUnknown FoldOwnerAlert = ""
+	FoldOwnerAlertNone    FoldOwnerAlert = "none"
+	FoldOwnerAlertAttempt FoldOwnerAlert = "attempt"
+)
+
+// Valid reports whether a is an explicit known FoldOwnerAlert state.
+func (a FoldOwnerAlert) Valid() bool {
+	return a == FoldOwnerAlertNone || a == FoldOwnerAlertAttempt
+}
+
+// IsAlert reports whether a indicates an owner-facing alert attempt (or an unrecognized future non-none value).
+func (a FoldOwnerAlert) IsAlert() bool {
+	return a != FoldOwnerAlertUnknown && a != FoldOwnerAlertNone
+}
+
+// FoldErrorState records whether any tool error inside a folded run remained unrecovered in its turn.
+// Empty means an older node omitted this field.
+type FoldErrorState string
+
+const (
+	FoldErrorUnknown     FoldErrorState = ""
+	FoldErrorNone        FoldErrorState = "none"
+	FoldErrorUnrecovered FoldErrorState = "unrecovered"
+)
+
+// Valid reports whether s is an explicit known FoldErrorState.
+func (s FoldErrorState) Valid() bool {
+	return s == FoldErrorNone || s == FoldErrorUnrecovered
+}
+
+// IsUnrecovered reports whether s indicates an unrecovered tool error (or an unrecognized future non-none value).
+func (s FoldErrorState) IsUnrecovered() bool {
+	return s != FoldErrorUnknown && s != FoldErrorNone
 }
 
 // FoldSourcesMax bounds Fold.Sources.
@@ -238,6 +326,9 @@ type NativeLoopID string
 
 // Item is one content block of a Claude Code transcript.
 type Item struct {
+	// AssistantRound binds blocks emitted by one native assistant message.
+	// Absent when the source cannot prove the boundary. Never a tool-call id.
+	AssistantRound string `json:"assistant_round,omitempty"`
 	// Stored identifies an incomplete durable copy. Its source can be requested from
 	// the existing full-item/image routes; availability still depends on the runtime.
 	Stored    *StoredItem     `json:"stored,omitempty"`
@@ -259,6 +350,11 @@ type Item struct {
 	// Outcome: what a tool_result's call came to (status, exit code, patch, git…), set by the node from the
 	// runtime's record; absent on other items and from older nodes (ToolOutcome).
 	Outcome *ToolOutcome `json:"outcome,omitempty"`
+	// PlanSnapshot: the agent's whole plan right after this tool_result's call changed it (TodoWrite, Claude Code's task
+	// tools, Claude Desktop's plan), counted by the node from the whole transcript with the rules that make
+	// Session.plan (docs/integrations/agent-goal.md "Plan", #29553). Absent on other items, on a call that changed
+	// nothing, and from older nodes.
+	PlanSnapshot *PlanSnapshot `json:"plan_snapshot,omitempty"`
 	// ClientMsgID: this item came from the message an app sent with this client_msg_id (session.send): its words,
 	// its pictures, or the notice it became (/compact). Set by the node, which ties the transcript's line to the send
 	// (node/echo.go); absent for anything else and from older nodes. docs/protocol/protocol.md "Matching pending messages".
@@ -318,6 +414,12 @@ type Item struct {
 	// (never its "<synthetic>" placeholder), a Codex turn's turn_context model. Absent when the transcript does not
 	// say, on other roles, and from older nodes. Clients draw a divider where the model of the replies changes.
 	Model string `json:"model,omitempty"`
+	// ModelSwitch is the model a switch of the model went to, on the notice Claude Code writes when it confirms one
+	// ("Set model to …"): the id the switch passed (Persona's own live switch, a /model typed into the terminal), else
+	// the name the confirmation gives. The apps draw it as a marker on the next reply, never as a message the owner
+	// typed (#26534). Absent on every other item and from older nodes, which reported a switch as a user message
+	// "/model <id>" followed by that notice.
+	ModelSwitch string `json:"model_switch,omitempty"`
 	// TextLang is the language an assistant text item is written in: "zh", "ja" or "en" (textlang.Of). Set by the
 	// node on every path that hands items to the hub, which forwards it to the apps; they offer Translate under a reply
 	// only when it is not in their language (#21695). Absent when the node can't tell, on other items, and from older
@@ -343,6 +445,9 @@ type Item struct {
 	// TTFTMS is the observed time-to-first-token in milliseconds from turn send/request start to the first
 	// assistant token/chunk during live streaming execution. Nil when not observed (such as historical replays).
 	TTFTMS *int64 `json:"ttft_ms,omitempty"`
+	// StreamTextSpanMS sums first-to-last text chunk intervals within uninterrupted
+	// runs on a live item. This includes transport delays, not provider decode time.
+	StreamTextSpanMS *int64 `json:"stream_text_span_ms,omitempty"`
 	// ToolViews are out-of-band declarative views attached to a tool_result by the node when recording the turn,
 	// rendered inline in conversation UIs and never included in model context.
 	ToolViews []wire.View `json:"tool_views,omitempty"`
@@ -564,6 +669,14 @@ type MessageSource struct {
 	ScheduleRunID string `json:"schedule_run_id,omitempty"`
 	// TaskResultTurnID is present on a dedicated result wake in its originating conversation.
 	TaskResultTurnID TaskResultTurnID `json:"task_result_turn_id,omitempty"`
+	// OwnerSubscribed marks a source the owner asked to hear from (a routine, follow-up or watch), or a notice that
+	// carries their direct answer to a card. It is read-only metadata for deciding what reaches the owner; the runtime
+	// role is unchanged. Transcripts and clients written before the field lack it, and an absent key reads as false.
+	OwnerSubscribed bool `json:"owner_subscribed,omitempty"`
+	// OwnerQuoted marks a relay that carries the owner's own words, as the hub verified them against a message in the
+	// sending conversation (conversation_send / conversation_new quote). It says nothing about other sources: absent,
+	// the relay quoted nobody. Read-only, and absent on messages written before the field, which read as false.
+	OwnerQuoted bool `json:"owner_quoted,omitempty"`
 }
 
 const (
@@ -572,7 +685,7 @@ const (
 	SourceConversation  = "conversation"
 	SourcePatrol        = "patrol"
 	SourceFollowup      = "followup"
-	SourceAutoContinue  = "auto-continue" // a hub-generated continuation after a transient error or usage-limit reset
+	SourceAutoContinue  = "auto-continue" // an automatic continuation of existing work, including after a non-owner refusal
 	SourceSupervision   = "supervision"
 	SourceNotice        = "notice"         // a notice relayed by Persona
 	SourceScheduledTask = "scheduled_task" // a scheduler outside Persona, e.g. a Codex heartbeat
@@ -646,13 +759,16 @@ const (
 	CompactionFailed  = "failed"
 )
 
-// Compaction is a compaction the user asked for: State running, done or failed (Error says why).
+// Compaction tracks standalone context maintenance. Compaction within an ordinary turn does not set it.
 type Compaction struct {
 	State      string     `json:"state"`
 	Error      string     `json:"error,omitempty"`
 	StartedAt  time.Time  `json:"started_at"`
 	FinishedAt *time.Time `json:"finished_at,omitempty"`
 }
+
+// Running reports whether the session is performing standalone context maintenance.
+func (c *Compaction) Running() bool { return c != nil && c.State == CompactionRunning }
 
 // TurnDuration preserves a recorded whole-turn duration and its native association.
 type TurnDuration struct {

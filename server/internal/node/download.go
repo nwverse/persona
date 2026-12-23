@@ -6,13 +6,15 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/workspace"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/rpc"
 )
 
-// errFileChanged: the file is not at the revision a download (or a transfer) pinned. The message is what older hubs
-// show; the code lets a transfer say so in its own words (docs/protocol/file-transfer.md).
-var errFileChanged = &rpc.Error{Code: proto.CodeFileChanged, Message: "file changed during download; reopen it to try again"}
+// errFileChanged: the file is not at the revision a download (or a transfer) pinned. The canonical sentinel lives in
+// node/nodekit so the computer-use browser downloads return the identical wire error; this alias keeps the node root's
+// file-transfer call sites and errors.Is checks on the same pointer.
+var errFileChanged = nodekit.ErrFileChanged
 
 func (n *Node) readFileChunk(p proto.FileChunkRequest) (*proto.FileChunk, error) {
 	if p.Offset < 0 || p.Length < 0 || p.Length > proto.FileDownloadChunkBytes {
@@ -23,6 +25,9 @@ func (n *Node) readFileChunk(p proto.FileChunkRequest) (*proto.FileChunk, error)
 		return nil, err
 	}
 	defer f.Close()
+	if !workspace.InsideVisible(absPath(path), p.Within, n.home, n.realPath) {
+		return nil, readMissing(os.ErrNotExist)
+	}
 	revision := fileRevision(st)
 	if p.Revision != "" && p.Revision != revision {
 		return nil, errFileChanged
@@ -31,7 +36,7 @@ func (n *Node) readFileChunk(p proto.FileChunkRequest) (*proto.FileChunk, error)
 		return nil, fmt.Errorf("offset is outside the file")
 	}
 	out := &proto.FileChunk{Path: path, Name: filepath.Base(path), Size: st.Size(),
-		Modified: st.ModTime(), Revision: revision, Offset: p.Offset}
+		Modified: st.ModTime(), Revision: revision, Offset: p.Offset, Within: p.Within}
 	if p.Length == 0 { // the first call, for what the hub sends as Content-Type: sniff when the name says nothing
 		out.Mime = fileMime(path, readHead(f))
 		return out, nil

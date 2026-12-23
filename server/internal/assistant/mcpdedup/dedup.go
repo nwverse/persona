@@ -11,6 +11,7 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
@@ -61,6 +62,7 @@ type Outcome struct {
 	err       error
 	retryable bool
 	uncertain bool
+	external  bool // the result is third-party content (ExternalData)
 }
 
 // Done constructs a terminal Outcome whose ToolResult is cached as done (when !IsError) or failed (when IsError).
@@ -175,6 +177,7 @@ type flight struct {
 	execCancel  context.CancelFunc
 	detachGrace time.Duration
 	detachTimer *time.Timer
+	detachGen   uint64
 	finished    bool
 }
 
@@ -185,6 +188,7 @@ func (f *flight) addWaiter() bool {
 		return false
 	}
 	f.waiters++
+	f.detachGen++
 	if f.detachTimer != nil {
 		f.detachTimer.Stop()
 		f.detachTimer = nil
@@ -206,6 +210,11 @@ func (f *flight) releaseWaiter() {
 	grace := f.detachGrace
 	fn := f.execCancel
 	if grace <= 0 {
+		f.detachGen++
+		if f.detachTimer != nil {
+			f.detachTimer.Stop()
+			f.detachTimer = nil
+		}
 		f.mu.Unlock()
 		if fn != nil {
 			fn()
@@ -215,8 +224,14 @@ func (f *flight) releaseWaiter() {
 	if f.detachTimer != nil {
 		f.detachTimer.Stop()
 	}
+	f.detachGen++
+	gen := f.detachGen
 	f.detachTimer = time.AfterFunc(grace, func() {
 		f.mu.Lock()
+		if f.detachGen != gen {
+			f.mu.Unlock()
+			return
+		}
 		shouldCancel := !f.finished && f.waiters == 0
 		cancel := f.execCancel
 		f.detachTimer = nil
@@ -367,6 +382,8 @@ func Digest(machine string, req Request) string {
 		VisibilitySessionID    string `json:"visibility_session_id"`
 		VisibilityUnattributed bool   `json:"visibility_unattributed"`
 		VerifiedEventCaller    bool   `json:"verified_event_caller"`
+		VerifiedLaneCaller     bool   `json:"verified_lane_caller,omitempty"`
+		CompactScheduleOnce    bool   `json:"compact_schedule_once,omitempty"`
 	}{
 		Machine:                machine,
 		SessionID:              req.sessionID,
@@ -377,6 +394,8 @@ func Digest(machine string, req Request) string {
 		VisibilitySessionID:    req.visibilitySessionID.String(),
 		VisibilityUnattributed: req.visibilityUnattributed,
 		VerifiedEventCaller:    req.verifiedEventCaller,
+		VerifiedLaneCaller:     req.verifiedLaneCaller,
+		CompactScheduleOnce:    req.compactScheduleOnce,
 	}
 	raw, _ := json.Marshal(payload)
 	sum := sha256.Sum256(raw)
@@ -420,6 +439,9 @@ func (d *Deduper) Do(
 		out := run(ctx)
 		return out.result, out.err
 	}
+	if err := ctx.Err(); err != nil {
+		return proto.ToolResult{}, err
+	}
 
 	key := opKey{machine: machine, session: req.sessionID, opID: opID}
 	digest := Digest(machine, req)
@@ -434,7 +456,7 @@ func (d *Deduper) Do(
 		}
 		if existing.addWaiter() {
 			d.mu.Unlock()
-			return waitFlight(ctx, existing)
+			return waitFlight(ctx, existing, req)
 		}
 	}
 	execCtx, execCancel := context.WithCancel(context.WithoutCancel(ctx))
@@ -476,15 +498,23 @@ func (d *Deduper) Do(
 	if ctx.Err() != nil && execCtx.Err() != nil && out.err == nil && len(out.result.Content) == 0 && !out.result.IsError {
 		return proto.ToolResult{}, ctx.Err()
 	}
+	req.noteExternal(out.external)
 	return out.result, out.err
 }
 
-func waitFlight(ctx context.Context, f *flight) (proto.ToolResult, error) {
+func (r Request) noteExternal(external bool) {
+	if external && r.external != nil {
+		r.external.Store(true)
+	}
+}
+
+func waitFlight(ctx context.Context, f *flight, req Request) (proto.ToolResult, error) {
 	select {
 	case <-f.done:
 		if !f.hasResult {
 			return uncertainResult(), nil
 		}
+		req.noteExternal(f.outcome.external)
 		return f.outcome.result, f.outcome.err
 	case <-ctx.Done():
 		f.releaseWaiter()
@@ -495,6 +525,7 @@ func waitFlight(ctx context.Context, f *flight) (proto.ToolResult, error) {
 func (d *Deduper) finishFlight(key opKey, f *flight, out Outcome, hasResult bool) {
 	f.mu.Lock()
 	f.finished = true
+	f.detachGen++
 	if f.detachTimer != nil {
 		f.detachTimer.Stop()
 		f.detachTimer = nil
@@ -577,13 +608,47 @@ func (d *Deduper) isExpired(op *db.MCPCallOp) bool {
 	return !d.now().Before(op.CreatedAt.UTC().Add(d.retention()))
 }
 
+type privateReceiptKey struct{}
+
+type externalDataKey struct{}
+
+// ExternalData notes that the operation run under ctx hands its caller third-party content: the result of a tool
+// declaring external_data, which taints the turn it reaches. The operation's receipt keeps the note, so a replay of it
+// taints its turn too (Request.ExternalData) though the tool is no longer offered by then.
+func ExternalData(ctx context.Context) {
+	if external, ok := ctx.Value(externalDataKey{}).(*atomic.Bool); ok {
+		external.Store(true)
+	}
+}
+
+// storedReceipt is a receipt's result as mcp_call_ops keeps it: the tool result, and whether it is third-party content
+// (ExternalData). A manager before taints_turn reads the tool result alone.
+type storedReceipt struct {
+	proto.ToolResult
+	TaintsTurn bool `json:"taints_turn,omitempty"`
+}
+
+// PrivateReceipt keeps a successful operation id spent, but never persists a
+// result whose visibility depends on a live grant. A retry needs a fresh read.
+func PrivateReceipt(ctx context.Context) {
+	if private, ok := ctx.Value(privateReceiptKey{}).(*atomic.Bool); ok {
+		private.Store(true)
+	}
+}
+
 func (d *Deduper) executeAndPersist(
 	ctx context.Context,
 	st Store,
 	key opKey,
 	run func(context.Context) Outcome,
 ) Outcome {
-	out := run(ctx)
+	var private, external atomic.Bool
+	out := run(context.WithValue(context.WithValue(ctx, privateReceiptKey{}, &private), externalDataKey{}, &external))
+	out.external = external.Load()
+	receipt := storedReceipt{out.result, out.external}
+	if private.Load() {
+		receipt = storedReceipt{ToolResult: proto.TextResult("This read requires a fresh request. Check your task access and call the tool again.", true)}
+	}
 
 	// Persist outcome on a detached context so a caller disconnect after execution cannot drop the receipt.
 	pctx, pcancel := context.WithTimeout(context.Background(), DefaultPersistTimeout)
@@ -591,7 +656,7 @@ func (d *Deduper) executeAndPersist(
 
 	switch {
 	case !out.retryable && !out.uncertain && out.err == nil && !out.result.IsError:
-		raw, err := json.Marshal(out.result)
+		raw, err := json.Marshal(receipt)
 		if err != nil {
 			d.logf("marshal mcp.call receipt %s: %v", key.opID, err)
 			_ = st.FinishMCPCallOp(pctx, key.machine, key.session, key.opID, db.MCPCallOpUnknown, nil)
@@ -619,7 +684,7 @@ func (d *Deduper) executeAndPersist(
 
 	default:
 		// Deterministic terminal tool error (IsError == true, err == nil, caller did not cancel).
-		raw, err := json.Marshal(out.result)
+		raw, err := json.Marshal(receipt)
 		if err != nil {
 			d.logf("marshal failed mcp.call receipt %s: %v", key.opID, err)
 			_ = st.FinishMCPCallOp(pctx, key.machine, key.session, key.opID, db.MCPCallOpUnknown, nil)
@@ -654,7 +719,7 @@ func (d *Deduper) resolveExisting(
 			if !ok {
 				return Uncertain(uncertainResult(), nil), false
 			}
-			return Done(res), false
+			return Outcome{result: res.ToolResult, external: res.TaintsTurn}, false
 		case db.MCPCallOpUnknown:
 			if !d.MayStillFinish(op, d.now()) {
 				return Uncertain(uncertainResult(), nil), false
@@ -691,13 +756,13 @@ func (d *Deduper) resolveExisting(
 	}
 }
 
-func decodeToolResult(raw json.RawMessage) (proto.ToolResult, bool) {
+func decodeToolResult(raw json.RawMessage) (storedReceipt, bool) {
 	if len(bytes.TrimSpace(raw)) == 0 {
-		return proto.ToolResult{}, false
+		return storedReceipt{}, false
 	}
-	var res proto.ToolResult
+	var res storedReceipt
 	if err := json.Unmarshal(raw, &res); err != nil {
-		return proto.ToolResult{}, false
+		return storedReceipt{}, false
 	}
 	return res, true
 }

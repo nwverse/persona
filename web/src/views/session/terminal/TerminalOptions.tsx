@@ -1,7 +1,7 @@
 // "Terminal settings" (iOS TerminalSettingsView, the parts a browser needs): long rows fold or scroll while watching, the key bar,
 // the font size (pinching on iOS; ⌘+ / ⌘− stay the browser's zoom), light / dark apart from the page's (iOS's terminal
-// colors), the cursor (shape, blinking) and the saved commands. Kept in this browser. The renderer is chosen in Settings › Labs
-// (lib/labs.ts); this menu only says what draws this terminal and opens Labs over the page (never away from it).
+// colors), the cursor (shape, blinking) and the saved commands. Kept in this browser. Every terminal draws with WebGL and falls
+// back to the standard renderer when it cannot (the Labs choice graduated in #36568); this menu only says what draws it.
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { cx, EASE } from "../../../ui/atoms";
@@ -11,14 +11,17 @@ import { CURSOR_STYLES } from "../../../lib/terminal-details";
 import { APPEARANCES, setTerminalAppearance, useTerminalAppearance, type TerminalAppearance } from "../../../lib/terminal-appearance";
 import { MOUSE_MODES } from "../../../lib/terminal-mouse";
 import { FONT_SIZES, type FeedView, type TerminalFeed } from "./feed";
+import type { TerminalRendererState } from "./webgl-manager";
 import { t } from "../../../i18n";
+
+// Keep the configuration form out of the terminal bundle until someone opens Labs.
 
 const ROW = "flex min-h-10 items-center gap-2.5 px-3";
 // An option row's label and its hint under it, as every row writes them.
 const LABEL = "truncate text-[12.5px] text-ink";
 const HINT = "truncate text-[11px] text-ink-3";
 
-/** A gear's menu: a card under `anchor`, closed by a press outside it or Esc (Single pane's options, Full view's Appearance). */
+/** A gear's menu: a card under `anchor`, closed by a press outside it or Esc (Single pane and Full view). */
 export function OptionsPopover({ anchor, label, onClose, children }: { anchor: HTMLElement; label: string; onClose: () => void; children: React.ReactNode }) {
   const ref = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState<React.CSSProperties>({ visibility: "hidden" });
@@ -65,7 +68,6 @@ export function TerminalOptions({
   keyBar,
   onKeyBar,
   onEditShortcuts,
-  onOpenLabs,
   onClose,
 }: {
   anchor: HTMLElement;
@@ -74,8 +76,6 @@ export function TerminalOptions({
   keyBar: boolean;
   onKeyBar: (on: boolean) => void;
   onEditShortcuts: () => void;
-  /** Labs over the page (the panel's LabsDialog), as Edit shortcuts opens its editor: the menu closes first. */
-  onOpenLabs: () => void;
   onClose: () => void;
 }) {
   // typing, xterm draws the screen (also one read by screen, #19343): Wrap waits for Watch
@@ -180,13 +180,7 @@ export function TerminalOptions({
         </div>
         <Switch checked={v.cursorBlink} onChange={(on) => feed.setCursorBlink(on)} label={t("session-terminal-terminaloptions.cursor_blink")} />
       </div>
-      <RendererRow
-        v={v}
-        onOpenLabs={() => {
-          onClose();
-          onOpenLabs();
-        }}
-      />
+      <RendererRow v={v} />
       <div className="mx-3 my-1 border-t border-line" />
       <button
         type="button"
@@ -203,11 +197,8 @@ export function TerminalOptions({
   );
 }
 
-/** What draws this terminal (it opened with Settings › Labs › Terminal renderer, feed.ts rendererChosen), and the way to
- *  Labs to change it for the next terminal. Not a switch: one per terminal would be a second, separate setting. Labs opens
- *  in a dialog over the page rather than navigating to Settings, so the chat beside the terminal (its composer and an
- *  unsent draft's images, which live only in that component) stays mounted. */
-export function RendererRow({ v, onOpenLabs }: { v: Pick<FeedView, "renderer" | "rendererFellBack">; onOpenLabs: () => void }) {
+/** What draws this terminal now: WebGL, or the standard renderer it fell back to. */
+export function RendererRow({ v }: { v: TerminalRendererState }) {
   const now = v.rendererFellBack
     ? t("session-terminal-terminaloptions.renderer_fell_back")
     : v.renderer === "webgl"
@@ -222,15 +213,6 @@ export function RendererRow({ v, onOpenLabs }: { v: Pick<FeedView, "renderer" | 
           {now}
         </div>
       </div>
-      <button
-        type="button"
-        aria-haspopup="dialog"
-        onClick={onOpenLabs}
-        className="flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-control px-2 text-label font-medium text-accent-ink hover:bg-hover"
-      >
-        {t("session-terminal-terminaloptions.renderer_open_labs")}
-        <Icon name="chevronRight" size={11} stroke={2} />
-      </button>
     </div>
   );
 }

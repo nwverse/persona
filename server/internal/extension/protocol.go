@@ -9,6 +9,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+
+	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/browsersite"
+	"github.com/nwverse/persona/server/internal/extension/negotiation"
 )
 
 // Protocol is the version of the process plugin protocol: the hub sends it with initialize, the program answers with
@@ -45,10 +49,17 @@ func hasManifest(dir string) bool {
 const (
 	MInitialize = "initialize"
 	MPing       = "ping"
+	MDrain      = "drain"
 	// MManifest answers persona-plugin.json, before initialize too: how the hub learns what a plugin elsewhere is
 	// (remote: installs). A program the hub starts from its package need not answer it.
 	MManifest = "manifest"
 )
+
+// EventBusy is the event a program sends with {"sessions": n} while it serves long-lived work the host cannot see (a
+// media session in another service, for example): until it reports zero, its run ends or the report expires
+// (host.BusyExpiry after the last one), the host counts it as in use, so automatic upgrades and idle stops wait
+// (docs/extensions/extensions.md "Process extension protocol (extension protocol 1)").
+const EventBusy = "host.busy"
 
 // Error codes (rpc.Error.Code), for callers that act on the kind of failure.
 const (
@@ -59,8 +70,9 @@ const (
 	CodeNoContribution   = "no_contribution"
 	CodePermissionDenied = "permission_denied"
 	// CodeBrowserSiteDenied: browser.run tried to navigate an extension task space to an origin not in
-	// permissions.browser.sites. Data carries {"origin":"https://…"}.
-	CodeBrowserSiteDenied = "browser_site_denied"
+	// permissions.browser.sites. Data carries {"origin":"https://…"}. The wire-stable value is owned by the
+	// browsersite leaf so the node module emits the identical code without importing this core package.
+	CodeBrowserSiteDenied = browsersite.CodeDenied
 	// CodeBrowserSiteGuardUnavailable: the paired node cannot enforce an extension's declared browser sites, so
 	// browser.run is refused rather than silently running without the allowlist.
 	CodeBrowserSiteGuardUnavailable = "browser_site_guard_unavailable"
@@ -131,6 +143,11 @@ type HubInfo struct {
 	// Locale is the user's language (zh-Hans, en, ja; docs/protocol/i18n.md "Protocol"): what a plugin writes for people itself
 	// (its status, sign-in hints, a bot's replies) reads in it. Read at each start; empty means zh-Hans.
 	Locale string `json:"locale,omitempty"`
+	// OwnerRef and InstallationRef are manager-generated pseudonyms for plugins
+	// that need stable business binding metadata. They never carry a database ID,
+	// and InstallationRef survives an explicit data restore.
+	OwnerRef        string `json:"owner_ref,omitempty"`
+	InstallationRef string `json:"installation_ref,omitempty"`
 	// Capabilities are what this hub does that a plugin may go by ("inbox_group": it relates a connector's batches of
 	// new messages to inbox events, docs/assistant/inbox.md "Event grouping"). Absent or without one: the hub does not do it.
 	Capabilities []string `json:"capabilities,omitempty"`
@@ -162,18 +179,56 @@ const (
 	// HubToolViews: a connector's tools.call answer may carry out-of-band declarative views (views) rendered inline
 	// alongside assistant and agent turns without inflating model text. It is listed in HubCapabilities.
 	HubToolViews = "tool_views"
+	// HubMemoryApplicability accepts and independently validates the optional where/who/when memory-entry
+	// dimensions: an invalid dimension is ignored alone while the entry and its other dimensions survive.
+	HubMemoryApplicability = "memory_applicability"
+	// HubMemoryApplicabilityReincluded accepts where.reincluded and its deepest-cover precedence semantics.
+	HubMemoryApplicabilityReincluded = "memory_applicability_reincluded"
+	// HubAssistantSessionPlaces advertises the bounded assistant.session_places batch lookup of logical roots and
+	// conversation place coordinates for extensions with assistant.read.
+	HubAssistantSessionPlaces = "assistant_session_places"
+	// HubStyleCards answers style.resolve, style.current, style.propose and style.proposal (tone cards, scopes
+	// style.read and style.write; docs/extensions/extensions.md "Tone cards (style.*)").
+	HubStyleCards   = "style_cards"
+	HubAppointments = "appointments"
+	// HubModelCandidateEffort accepts an ordered candidates list whose entries may carry their own reasoning effort
+	// on model.complete and reports the effective effort in the result and failed attempts.
+	HubModelCandidateEffort = "model_candidate_effort"
+	HubAppointmentCalls     = "appointment_calls"
+	// HubModelCacheSystem accepts cache_system on model.complete.
+	HubModelCacheSystem = "model_cache_system"
+	HubExtensionDrain   = "extension_drain"
+	// HubQuickActions advertises scoped shortcut declarations, manager-issued tickets and typed receipts.
+	HubQuickActions = "quick_actions"
+	// HubStorageRecords advertises the three structured record RPCs and exact
+	// per-collection grants. It never implies KV, blob or queue access.
+	HubStorageRecords = "storage_records"
 )
 
 // HubCapabilities are this hub's.
 func HubCapabilities() []string {
-	return []string{HubInboxGroup, HubInboxGroupState, HubToolImages, HubToolViews, HubReleaseEntities}
+	return []string{HubInboxGroup, HubInboxGroupState, HubToolImages, HubToolViews, HubReleaseEntities,
+		HubMemoryApplicability, HubMemoryApplicabilityReincluded, HubAssistantSessionPlaces, HubStyleCards, HubAppointments, HubModelCandidateEffort, HubAppointmentCalls, HubModelCacheSystem, HubExtensionDrain, HubQuickActions, HubStorageRecords}
 }
+
+// Drain is optional in protocol v1. Keep the process contract identical to the SDK.
+type DrainAction = wire.DrainAction
+type DrainParams = wire.DrainParams
+type DrainResult = wire.DrainResult
+
+const (
+	DrainActionDrain  = wire.DrainActionDrain
+	DrainActionResume = wire.DrainActionResume
+	DrainActionStatus = wire.DrainActionStatus
+)
 
 // ExtensionInfo is the plugin as the hub installed it.
 type ExtensionInfo struct {
 	ID      string `json:"id"`
 	Version string `json:"version"`
 	Dir     string `json:"dir,omitempty"`
+	// DataDir is the extension's local data directory. See "Backup before an upgrade" in docs/extensions/extensions.md
+	// for how snapshots and rollbacks handle its top-level cache/ directory.
 	DataDir string `json:"data_dir,omitempty"`
 }
 
@@ -183,6 +238,9 @@ type InitializeResult struct {
 	ID          string                     `json:"id"`
 	Version     string                     `json:"version"`
 	Contributes map[string]json.RawMessage `json:"contributes,omitempty"`
+	// HostCapabilities is the extension's explicit declaration of host features it supports. Nil means an older peer
+	// with no declaration; a non-nil empty list opts into negotiation without claiming any capability.
+	HostCapabilities negotiation.Set `json:"host_capabilities,omitempty"`
 	// UIPageCancellation negotiates request-ID scoped rpc.cancel for page lifecycle calls only.
 	UIPageCancellation int `json:"ui_page_cancellation,omitempty"`
 }

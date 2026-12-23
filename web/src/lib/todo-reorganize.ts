@@ -1,10 +1,8 @@
-import { api } from "./api";
-import { directionTitle, leaderDirections, type Direction, type DirectionTree } from "./direction-tree";
-import { currentHeaders } from "./manager-choice";
+import { directionTitle, leaderDirections, type DirectionTree } from "./direction-tree";
 import type { Todo } from "./todos";
 import type { Session } from "./types";
 
-/** Maximum number of to-do IDs accepted by POST /api/v1/todos/reorganize. */
+/** Maximum number of task ids accepted by one reorganize request. */
 export const MAX_REORGANIZE_IDS = 100;
 
 /**
@@ -35,7 +33,8 @@ export interface ReorganizeDraft {
   activeDirectionIds?: ReadonlySet<string>;
 }
 
-/** Wire request body for `POST /api/v1/todos/reorganize` (#14704). */
+/** Wire request body for a task reorganize call (#14704). The HTTP transport is owned by the
+ *  workspace module client; this headless core file keeps only the pure payload rules. */
 export interface TodoReorganizeRequest {
   ids: string[];
   part_of?: string;
@@ -44,9 +43,21 @@ export interface TodoReorganizeRequest {
   transfer_supervision: boolean;
 }
 
-/** Wire response body for `POST /api/v1/todos/reorganize` (#14704). */
+/**
+ * One reorganized row's narrowed receipt: only these four fields are consumed by the UI, so callers must not read the
+ * rest of a full task from it. The reorganize reply happens to carry full task rows, but this type is
+ * the narrowed common contract the UI consumes.
+ */
+export interface ReorganizedTaskSummary {
+  id: string;
+  title: string;
+  part_of: string;
+  direction_id: string;
+}
+
+/** Wire response body for a reorganize call. */
 export interface TodoReorganizeResponse {
-  updated: Todo[];
+  updated: ReorganizedTaskSummary[];
   transferred_ids?: string[];
 }
 
@@ -65,7 +76,7 @@ export function canTransferSupervision(
 }
 
 /**
- * Builds a validated `POST /api/v1/todos/reorganize` payload from the UI draft.
+ * Builds a validated reorganize payload from the UI draft.
  * Returns `null` if no valid IDs are selected, too many IDs are selected, neither
  * `part_of` nor `direction_id` is being changed, or a `set` target has an empty ID.
  */
@@ -166,136 +177,4 @@ export function reorganizeDirectionOptions(
   }
 
   return out;
-}
-
-/**
- * Calls `POST /api/v1/todos/reorganize` with multi-manager headers.
- */
-export async function reorganizeTodos(req: TodoReorganizeRequest): Promise<TodoReorganizeResponse> {
-  return api<TodoReorganizeResponse>("/todos/reorganize", {
-    method: "POST",
-    headers: currentHeaders(),
-    json: req,
-  });
-}
-
-export interface ResolvedDirectionSection {
-  d: Direction;
-  todos: Todo[];
-  title: string;
-}
-
-/**
- * Resolves "By direction" sections for the Web To-dos list (#15653, #17181).
- *
- * - When `todosV2 === false`: preserves 100% of the legacy `directionTree` runtime grouping.
- * - When `todosV2 === true`: prioritizes each open to-do's explicit `direction_id`, falling back
- *   to its server-resolved `effective_direction_id` (such as unanimous-child umbrella goals) before
- *   runtime `directionTree` membership. If a target direction is not present in `tree.directions`,
- *   a synthetic direction section is added before the uncategorized group using `resolveFallbackName`
- *   or `effective_direction_name` so no task is lost or misbucketed.
- */
-export function resolveDirectionSections({
-  tree,
-  openTodos,
-  todosV2,
-  resolveDirectionName,
-  resolveFallbackName,
-}: {
-  tree: DirectionTree;
-  openTodos: readonly Todo[];
-  todosV2: boolean;
-  resolveDirectionName: (d: Direction) => string;
-  resolveFallbackName?: (id: string) => string | undefined;
-}): ResolvedDirectionSection[] {
-  const openById = new Map(openTodos.map((td) => [td.id, td]));
-
-  if (!todosV2) {
-    return tree.directions
-      .map((d) => ({
-        d,
-        todos: (d.tasks ?? []).map((task) => openById.get(task.id)).filter((td): td is Todo => !!td),
-      }))
-      .filter((g) => g.todos.length > 0)
-      .map(({ d, todos }) => ({ d, todos, title: resolveDirectionName(d) }));
-  }
-
-  const targetDirByTodo = new Map<string, string>();
-  const effectiveNameByDirId = new Map<string, string>();
-  for (const td of openTodos) {
-    const explicitId = td.direction_id?.trim();
-    const effectiveId = td.effective_direction_id?.trim();
-    const dirId = explicitId || effectiveId;
-    if (dirId) {
-      targetDirByTodo.set(td.id, dirId);
-      const effName = td.effective_direction_name?.trim();
-      if (effName && (!effectiveId || effectiveId === dirId) && !effectiveNameByDirId.has(dirId)) {
-        effectiveNameByDirId.set(dirId, effName);
-      }
-    }
-  }
-
-  const placed = new Set<string>();
-  const sections: ResolvedDirectionSection[] = [];
-  const sectionsById = new Map<string, ResolvedDirectionSection>();
-
-  for (const d of tree.directions) {
-    const todos: Todo[] = [];
-    for (const task of d.tasks ?? []) {
-      const td = openById.get(task.id);
-      if (!td || placed.has(td.id)) continue;
-      const target = targetDirByTodo.get(td.id);
-      if (target && target !== d.id) continue;
-      todos.push(td);
-      placed.add(td.id);
-    }
-    const section: ResolvedDirectionSection = { d, todos, title: resolveDirectionName(d) };
-    sections.push(section);
-    if (!sectionsById.has(d.id)) sectionsById.set(d.id, section);
-  }
-
-  // Place open to-dos whose explicit or effective direction was not listed in that direction's `tasks`
-  // (for example after reorganizing with `transfer_supervision=false`, inferred umbrella goals, or an unknown direction).
-  const syntheticSections: ResolvedDirectionSection[] = [];
-  const syntheticById = new Map<string, ResolvedDirectionSection>();
-
-  for (const td of openTodos) {
-    if (placed.has(td.id)) continue;
-    const target = targetDirByTodo.get(td.id);
-    if (!target) continue;
-
-    const existing = sectionsById.get(target);
-    if (existing) {
-      existing.todos.push(td);
-      placed.add(td.id);
-      continue;
-    }
-
-    let synth = syntheticById.get(target);
-    if (!synth) {
-      const label = resolveFallbackName?.(target)?.trim() || effectiveNameByDirId.get(target) || target;
-      const d: Direction = {
-        id: target,
-        name: label,
-        counts: { working: 0, needs_you: 0, stuck: 0, review: 0 },
-        running: false,
-      };
-      synth = { d, todos: [], title: label };
-      syntheticById.set(target, synth);
-      syntheticSections.push(synth);
-    }
-    synth.todos.push(td);
-    placed.add(td.id);
-  }
-
-  if (syntheticSections.length > 0) {
-    const secretaryIndex = sections.findIndex((s) => s.d.secretary);
-    if (secretaryIndex >= 0) {
-      sections.splice(secretaryIndex, 0, ...syntheticSections);
-    } else {
-      sections.push(...syntheticSections);
-    }
-  }
-
-  return sections.filter((s) => s.todos.length > 0);
 }

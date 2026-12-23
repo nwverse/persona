@@ -315,7 +315,88 @@ func (mk *orphanTestMarket) preview(t *testing.T, reg *extension.Registry, raw [
 	if err != nil {
 		t.Fatal(err)
 	}
-	return reg.PreviewMarket(t.Context(), &extension.Market{Spec: spec, Client: srv.Client(), TrustedKey: mk.key}, mk.id, &verified.Index.Extensions[0], "")
+	market := &extension.Market{Spec: spec, Client: srv.Client(), TrustedKey: mk.key}
+	if !extension.IsOfficialMarket(mk.spec) {
+		// As extmgr's market() has it: a private market's keys are its trusted keys; its single pin is cleared on load.
+		market.TrustedKey, market.TrustedKeys = "", []string{mk.key}
+	}
+	return reg.PreviewMarket(t.Context(), market, mk.id, &verified.Index.Extensions[0], "")
+}
+
+// A built-in row whose registration was retired has no module-hold entry in the new build. It must still be held
+// dormant: an ordinary upload cannot take the slot, and the verified official adoption path still works with the
+// database origin CAS pinning the row's empty origin.
+func TestUnregisteredOrphanDormantProtectionThroughRegistry(t *testing.T) {
+	d, ctx := open(t), t.Context()
+	const id = "unreg-orphan-test"
+	cleanupStorageFixture(t, d, id)
+	t.Cleanup(func() {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, _ = d.pool.Exec(cleanupCtx, `DELETE FROM plugin_audit WHERE plugin=$1; DELETE FROM plugin_secrets WHERE plugin=$1; DELETE FROM plugin_identities WHERE plugin=$1`, id)
+	})
+	now := time.Date(2026, 12, 22, 10, 0, 0, 0, time.UTC)
+	if err := d.PutExtension(ctx, extension.Record{
+		ID: id, Source: extension.SourceBuiltin, Version: "9.0.0", Manifest: orphanTestManifest(t, id, "9.0.0"),
+		Config: json.RawMessage(`{"saved":"kept"}`), Enabled: true, InstalledAt: now, UpdatedAt: now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.PutExtensionSecret(ctx, id, "api_key", "synthetic-value"); err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	store := &planTestStore{DB: d}
+	reg := extension.NewRegistry(root, store, planTestSealer{}, 202611100000)
+	if err := reg.Load(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if reg.Get(id) != nil || !slices.Contains(reg.DormantKeys(), id) {
+		t.Fatalf("unregistered orphan was not held dormant: dormant=%v", reg.DormantKeys())
+	}
+	raw := func() string {
+		t.Helper()
+		var row string
+		if err := d.pool.QueryRow(ctx, `SELECT to_jsonb(p)::text FROM plugins p WHERE id=$1`, id).Scan(&row); err != nil {
+			t.Fatal(err)
+		}
+		return row
+	}
+	before := raw()
+	secretsBefore, err := d.ExtensionSecrets(ctx, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, extension.ManifestFile), orphanTestManifest(t, id, "1.0.0"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	pv, err := reg.Preview(ctx, "dir:"+dir, "")
+	if err == nil {
+		_, err = reg.Install(ctx, pv.ID, pv.Digest, "test")
+	}
+	if !errors.Is(err, extension.ErrIdentity) {
+		t.Fatalf("local upload over an unregistered dormant row: %v", err)
+	}
+	if raw() != before {
+		t.Fatal("refused upload changed the dormant row")
+	}
+	if secrets, err := d.ExtensionSecrets(ctx, id); err != nil || !reflect.DeepEqual(secrets, secretsBefore) {
+		t.Fatalf("refused upload changed its secrets: %v %v", secrets, err)
+	}
+
+	officialPV, err := newOrphanTestMarket(t, true).preview(t, reg, orphanTestManifest(t, id, "1.0.0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := reg.Install(ctx, officialPV.ID, officialPV.Digest, "test")
+	if err != nil {
+		t.Fatalf("official adoption of the unregistered dormant row: %v", err)
+	}
+	if p.Record.Source != extension.SourceInstalled || !p.Record.BuiltinPredecessor ||
+		!p.Record.InstalledAt.Equal(now) || p.Record.PreviousPackageDigest != "" {
+		t.Fatalf("adopted row %+v", p.Record)
+	}
 }
 
 // A build without a module finds its built-in's row (#16263). Before the dormant table, installing the official

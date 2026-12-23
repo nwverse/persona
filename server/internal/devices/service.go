@@ -28,10 +28,11 @@ import (
 	"github.com/nwverse/persona/server/internal/link"
 	"github.com/nwverse/persona/server/internal/netproxy"
 	"github.com/nwverse/persona/server/internal/textfmt"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 const (
-	kindService, errConnectorInvalid = "service", "连接器已经配对给了别的 hub，原来的凭据失效：在管理界面重新配对这台电脑"
+	kindService, errConnectorInvalid = "service", "连接器已经配对给了别的 Persona 服务器，原来的凭据失效：在管理界面重新配对这台电脑"
 	connectorDialTimeout             = 10 * time.Second
 )
 
@@ -67,6 +68,9 @@ func connectorClient(tr *http.Transport) *http.Client {
 	return &http.Client{Transport: tr, Timeout: 2 * connectorDialTimeout, CheckRedirect: noSvcRedirect}
 }
 func (m *Machine) connectorCred(ctx context.Context) (*connectorCred, int, error) {
+	if m.d != nil && m.d.isMachineRevoked(m) {
+		return nil, 0, errMachineRevoked
+	}
 	m.mu.Lock()
 	cached, gen := m.svc.cred, m.svc.pairGen
 	m.mu.Unlock()
@@ -83,6 +87,9 @@ func (m *Machine) connectorCred(ctx context.Context) (*connectorCred, int, error
 	cred := &connectorCred{fp: c.FP, token: c.Token}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.d != nil && m.d.isRevoked(wireids.MachineID(m.cfg.ID), devicewire.NodeUID(m.uid)) {
+		return nil, 0, errMachineRevoked
+	}
 	if m.svc.invalid {
 		return nil, 0, errors.New(errConnectorInvalid)
 	}
@@ -145,7 +152,7 @@ func connectorError(resp *http.Response) *connectorHTTPError {
 	case resp.StatusCode == http.StatusTooManyRequests:
 		return &connectorHTTPError{retry: retryAfterOf(resp), msg: "连接器那边试错太多次，暂时拒绝：稍后再试"}
 	case resp.StatusCode == http.StatusUnauthorized:
-		return &connectorHTTPError{retry: connectorRefusedWait, msg: "连接器不认这台 hub 的凭据：重新配对"}
+		return &connectorHTTPError{retry: connectorRefusedWait, msg: "连接器不认这台 Persona 服务器的凭据：重新配对"}
 	case e.Error == "node_unavailable" && strings.HasPrefix(msg, link.NodeDownSelf+link.NodeDownMarker):
 		return &connectorHTTPError{msg: clip("这台电脑的"+strings.TrimPrefix(msg, link.NodeDownSelf), 200)}
 	case e.Error == "node_unavailable" && strings.Contains(msg, link.NodeDownMarker):
@@ -169,6 +176,9 @@ func retryAfterOf(resp *http.Response) time.Duration {
 	return time.Minute
 }
 func (m *Machine) dialService(ctx context.Context) (*nodePipe, error) {
+	if m.d != nil && m.d.isMachineRevoked(m) {
+		return nil, errMachineRevoked
+	}
 	m.mu.Lock()
 	st := m.svc
 	m.mu.Unlock()
@@ -312,6 +322,9 @@ func (m *Machine) serviceWhy() string {
 	return "连接器暂时拒绝，稍后再试"
 }
 func (m *Machine) probeService(ctx context.Context) {
+	if m.d != nil && m.d.isMachineRevoked(m) {
+		return
+	}
 	m.mu.Lock()
 	if m.svc.invalid || time.Now().Before(m.svc.wait) || m.cfg.Address == "" {
 		m.mu.Unlock()
@@ -416,6 +429,9 @@ func validHostPort(a string) bool {
 	return !strings.Contains(a, "/") && err == nil && h != "" && link.ValidPort(p)
 }
 func (d *Devices) PairConnector(ctx context.Context, p devicewire.PairConnector) (string, string, error) {
+	if d.isRevoked(wireids.MachineID(p.MachineID), d.uidOfMachine(p.MachineID)) {
+		return "", "", errMachineRevoked
+	}
 	addrs, fp, code, err := link.ParseConnectorLink(p.Link)
 	if err != nil {
 		return "", "", err

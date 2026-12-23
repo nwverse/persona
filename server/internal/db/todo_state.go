@@ -8,11 +8,16 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db/settingmap"
 )
 
 // ErrTodoStateConflict means the to-do, its supervision round, or its repository associations changed after the
 // caller read them. The caller must read again before attempting a new transition.
 var ErrTodoStateConflict = errors.New("todo state changed")
+
+// ErrTodoWorkspaceReclaiming is retryable once the Node accounts for its cleanup attempt.
+var ErrTodoWorkspaceReclaiming = fmt.Errorf("%w: workspace cleanup is in progress", ErrTodoStateConflict)
 
 // ErrTodoRunChanged identifies a dispatch that belongs to an obsolete execution attempt.
 var ErrTodoRunChanged = fmt.Errorf("%w: execution run changed", ErrTodoStateConflict)
@@ -102,7 +107,7 @@ func (d *DB) ListTodoStates(ctx context.Context, ids []string) (map[string]TodoS
 	return states, rows.Err()
 }
 
-const todoStateSelect = `SELECT t.id, t.xmin::text, t.state_revision, COALESCE(s.xmin::text, ''), s.updated_at,
+var todoStateSelect = `SELECT t.id, t.xmin::text, t.state_revision, COALESCE(s.xmin::text, ''), s.updated_at,
 		COALESCE(r.revision, 0), COALESCE(t.state_legacy_basis->0 = basis.value->0, false),
 		COALESCE(t.state_legacy_basis->1 = basis.value->1, false),
 		COALESCE(t.lifecycle, ''), COALESCE(t.close_reason, ''), COALESCE(t.execution_state, ''),
@@ -112,7 +117,7 @@ const todoStateSelect = `SELECT t.id, t.xmin::text, t.state_revision, COALESCE(s
 		t.done_at, t.someday_until, t.seen_at, t.reopened_at, t.done_by, t.done_reason, t.start_error,
 		t.auto_seen_undone, t.updated_at, COALESCE(s.state, ''), last_review.value, s.waits,
 		CASE WHEN s.state = 'needs_user' AND t.state_legacy_basis->1 IS DISTINCT FROM basis.value->1
-			THEN (SELECT value->t.id FROM settings WHERE key = 'assistant.acceptance') END
+			THEN (SELECT ` + settingmap.Entry("t.id") + ` FROM settings WHERE key = 'assistant.acceptance') END
 	FROM todos t
 	LEFT JOIN todo_supervision s ON s.todo_id = t.id
 	LEFT JOIN todo_repository_sets r ON r.todo_id = t.id
@@ -170,6 +175,18 @@ func WriteTodoStateTx(ctx context.Context, tx pgx.Tx, prior TodoStateRow, next T
 	if err := lockTodoState(ctx, tx, prior); err != nil {
 		return err
 	}
+	if prior.Legacy.DoneAt != nil && projection.Todo.DoneAt == nil {
+		// Reclaim claims are installed under the same todo row lock. Keep a
+		// task closed until the Node accounts for an in-flight removal.
+		var reclaiming bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM task_workspace_operations
+			WHERE todo_id=$1 AND record ? 'reclaim_claim')`, prior.id).Scan(&reclaiming); err != nil {
+			return err
+		}
+		if reclaiming {
+			return ErrTodoWorkspaceReclaiming
+		}
+	}
 	if ledger := projection.Supervision; ledger != nil {
 		if ledger.TodoID != prior.id {
 			return errors.New("todo supervision belongs to a different todo")
@@ -207,6 +224,11 @@ func WriteTodoStateTx(ctx context.Context, tx pgx.Tx, prior TodoStateRow, next T
 		legacy.SomedayUntil, legacy.SeenAt, legacy.ReopenedAt, legacy.AutoSeenUndone, legacy.UpdatedAt)
 	if err != nil {
 		return err
+	}
+	if (prior.Legacy.DoneAt == nil) != (legacy.DoneAt == nil) || projection.Supervision != nil {
+		if err := projectMatterReviewTx(ctx, tx, prior.id, legacy.DoneAt != nil, projection.Supervision); err != nil {
+			return err
+		}
 	}
 	if legacy.DoneBy == DoneByCancelled && prior.Legacy.DoneBy != DoneByCancelled ||
 		next.Lifecycle == "cancelled" && prior.State.Lifecycle != "cancelled" ||
@@ -340,10 +362,7 @@ func (e todoStateEdit) completed() bool {
 }
 
 // TodoRun identifies the to-do round and execution attempt a caller observed before starting work.
-type TodoRun struct {
-	ReopenEpoch int64 `json:"reopen_epoch"`
-	RunEpoch    int64 `json:"run_epoch"`
-}
+type TodoRun = assistantwire.TodoRun
 
 func (e todoStateEdit) run() TodoRun {
 	return TodoRun{ReopenEpoch: e.record.ReopenEpoch, RunEpoch: e.record.RunEpoch}
@@ -367,7 +386,19 @@ func (d *DB) ReadTodoRun(ctx context.Context, id string) (TodoRun, error) {
 }
 
 // QueueTodoRun starts an execution round or picks up the existing queue for that round.
-func (d *DB) QueueTodoRun(ctx context.Context, id string, restart bool, expected *TodoRun) (run TodoRun, err error) {
+func (d *DB) QueueTodoRun(ctx context.Context, id string, restart bool, expected *TodoRun) (TodoRun, error) {
+	_, run, err := d.queueTodoRun(ctx, id, restart, expected, false)
+	return run, err
+}
+
+// TakeTodoRun is QueueTodoRun for a to-do that a started plan has just taken over. The same write takes it out of
+// Someday, as a Retry does (RetryTodo): starting the plan is being on it again, whether its Agent starts at once or has
+// to wait (#39648). A later start of the same task goes through QueueTodoRun, so a to-do put off after that stays so.
+func (d *DB) TakeTodoRun(ctx context.Context, id string, restart bool, expected *TodoRun) (*TodoRow, TodoRun, error) {
+	return d.queueTodoRun(ctx, id, restart, expected, true)
+}
+
+func (d *DB) queueTodoRun(ctx context.Context, id string, restart bool, expected *TodoRun, take bool) (row *TodoRow, run TodoRun, err error) {
 	err = d.Transaction(ctx, func(tx pgx.Tx) error {
 		cur, edit, err := lockTodoStateEdit(ctx, tx, id, d.todoState)
 		if err != nil {
@@ -379,21 +410,31 @@ func (d *DB) QueueTodoRun(ctx context.Context, id string, restart bool, expected
 		if edit.completed() || cur.StartError != "" {
 			return ErrTodoCompleted
 		}
-		run = edit.run()
-		if edit.record.ExecutionState == "queued" {
+		row, run = cur, edit.run()
+		var change TodoStateRecord
+		if edit.record.ExecutionState != "queued" {
+			if edit.record.ExecutionState != "idle" && !restart {
+				return ErrTodoStateConflict
+			}
+			change.ExecutionState = "queued"
+		}
+		legacy, putOff := edit.row.Legacy, take && cur.SomedayUntil != nil
+		if putOff {
+			cur.SomedayUntil, legacy.SomedayUntil = nil, nil
+			if edit.record.Lifecycle == "someday" {
+				change.Lifecycle = "open"
+			}
+		}
+		if change.ExecutionState == "" && !putOff {
 			return nil
 		}
-		if edit.record.ExecutionState != "idle" && !restart {
-			return ErrTodoStateConflict
-		}
-		if err := edit.write(ctx, tx, TodoStateRecord{ExecutionState: "queued"}, edit.record.AskID,
-			TodoStateProjection{Todo: edit.row.Legacy}); err != nil {
+		if err := edit.write(ctx, tx, change, edit.record.AskID, TodoStateProjection{Todo: legacy}); err != nil {
 			return err
 		}
 		run = edit.run()
 		return nil
 	})
-	return run, err
+	return row, run, err
 }
 
 // linkTodoRunTx records dispatch in the same transaction as its Agent membership.
@@ -433,4 +474,27 @@ func (d *DB) StartTodoWork(ctx context.Context, id string) error {
 		}
 		return edit.write(ctx, tx, TodoStateRecord{ExecutionState: "running"}, "", TodoStateProjection{Todo: edit.row.Legacy})
 	})
+}
+
+// SettleTodoWork records that the observed attempt stopped while its to-do is still open.
+// A pending decision, review or wait keeps its own execution state.
+func (d *DB) SettleTodoWork(ctx context.Context, id string, expected *TodoRun) (changed bool, err error) {
+	err = d.Transaction(ctx, func(tx pgx.Tx) error {
+		_, edit, err := lockTodoStateEdit(ctx, tx, id, d.todoState)
+		if err != nil {
+			return err
+		}
+		if err := edit.checkRun(expected); err != nil {
+			return err
+		}
+		if edit.completed() || edit.record.ExecutionState != "running" {
+			return nil
+		}
+		if err := edit.write(ctx, tx, TodoStateRecord{ExecutionState: "idle"}, "", TodoStateProjection{Todo: edit.row.Legacy}); err != nil {
+			return err
+		}
+		changed = true
+		return nil
+	})
+	return changed && err == nil, err
 }

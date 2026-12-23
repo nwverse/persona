@@ -118,6 +118,53 @@ describe("a gateway that refused on-demand tools (tool_search_unsupported)", () 
   });
 });
 
+describe("a request the model service refused with its bare 400 (upstream_invalid_argument)", () => {
+  const bare = "API Error: INVALID_ARGUMENT (code 400): Request contains an invalid argument. (not run: run_command)";
+
+  it("offers switching the chat's model beside Retry, in words of its own", () => {
+    const host = document.createElement("div");
+    document.body.append(host);
+    const root = createRoot(host);
+    const onPickModel = vi.fn(() => true);
+    const onRetry = vi.fn();
+    const fix = { ...turnErrorFix("upstream_invalid_argument", "agy")!, onPickModel };
+    act(() => root.render(<ErrorBanner line={line(bare)} assistant fix={fix} onRetry={onRetry} onDismiss={() => {}} />));
+    expect(host.textContent).toContain("agy · 模型服务拒绝了这次请求");
+    expect(host.textContent).toContain("计划中的步骤也还没执行");
+    const buttons = [...host.querySelectorAll("button")];
+    expect(buttons.some((b) => b.textContent === "修复")).toBe(false);
+    act(() => buttons.find((b) => b.textContent === "换个模型")!.click());
+    expect(onPickModel).toHaveBeenCalledTimes(1);
+    act(() => buttons.find((b) => b.textContent === "重试")!.click());
+    expect(onRetry).toHaveBeenCalledTimes(1);
+    act(() => root.unmount());
+    host.remove();
+  });
+
+  it("omits a fabricated request ID from expanded error details", () => {
+    const host = document.createElement("div");
+    document.body.append(host);
+    const root = createRoot(host);
+    const error = "API Error: transport error (InvalidArgument, HTTP 400): Request contains an invalid argument.: INVALID_ARGUMENT (code 400): Request contains an invalid argument.";
+    act(() => root.render(<ErrorBanner line={line(error)} assistant fix={turnErrorFix("upstream_invalid_argument", "agy")} onRetry={() => {}} onDismiss={() => {}} />));
+    act(() => [...host.querySelectorAll("button")].find((b) => b.textContent === "详情")!.click());
+    const details = host.querySelector("[data-error-details]")!;
+    expect(details.textContent).not.toContain("请求 ID");
+    expect(details.querySelector('[aria-label="复制请求 ID"]')).toBeNull();
+    act(() => [...details.querySelectorAll("button")].find((b) => b.textContent === "原文")!.click());
+    expect(details.querySelector("pre")!.textContent).toBe(error);
+    act(() => root.unmount());
+    host.remove();
+  });
+
+  it("is only Persona's own conversations' card; model_route keeps Fix it without Retry", () => {
+    expect(banner(bare, false, { fix: turnErrorFix("upstream_invalid_argument") })).not.toContain("换个模型");
+    const route = banner("There's an issue with the selected model (x).", true, { fix: turnErrorFix("model_route") });
+    expect(route).toContain("修复");
+    expect(route).not.toContain(">重试</button>");
+  });
+});
+
 describe("a model the chat can't run (model_route)", () => {
   const route = "There's an issue with the selected model (x). It may not exist or you may not have access to it.";
 
@@ -500,5 +547,33 @@ describe("context-too-long turn failures (#24951)", () => {
       act(() => root.unmount());
       host.remove();
     }
+  });
+});
+
+describe("an Antigravity quota refusal (#26984)", () => {
+  const quota = "API Error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 91h5m36s.";
+  const said = "2026-12-09T05:23:17Z";
+  const quotaLine = (): ErrorLine => {
+    const item = { id: "e2", seq: 2, role: "assistant", kind: "text", text: quota, ts: said } as Item;
+    return { kind: "apiError", id: "err-e2", item, info: parseAPIError(quota)!, count: 1 };
+  };
+  const resets = `用量上限 · ${usageLimitClock(new Date(Date.parse(said) + (91 * 3600 + 5 * 60 + 36) * 1000).toISOString())} 重置`;
+
+  it("reads as the usage-limit line in an earlier turn, with when it resets", () => {
+    const html = renderToStaticMarkup(<ChatLineView line={quotaLine()} mid="m" sid="s" expandFold={async () => {}} />);
+    expect(html).toContain(resets);
+    expect(html).not.toContain("模型请求失败");
+    expect(html).not.toContain("详情");
+  });
+
+  it("reads the same over the composer, with no Retry", () => {
+    const html = renderToStaticMarkup(<ErrorBanner line={quotaLine()} onRetry={() => {}} onDismiss={() => {}} />);
+    expect(html).toContain(resets);
+    expect(html).not.toContain(">重试</button>");
+  });
+
+  it("keeps the session's own limit line when the hub sends one", () => {
+    const html = renderToStaticMarkup(<ChatLineView line={quotaLine()} mid="m" sid="s" expandFold={async () => {}} limit="用量上限 · 15:00 重置" />);
+    expect(html).toContain("用量上限 · 15:00 重置");
   });
 });

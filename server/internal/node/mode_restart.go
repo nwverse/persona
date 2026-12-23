@@ -6,8 +6,11 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/herdr"
+	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/claude"
+	"github.com/nwverse/persona/server/internal/node/agentexec/termhost/herdr/classic"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // Allow All for a running Claude Code Agent that cannot reach it with shift+tab (#6476).
@@ -45,35 +48,78 @@ const (
 	modeRestartRetry    = 3 * time.Second
 	modeRestartMaxRetry = time.Minute
 	// modeRestartMaxAge: how long a pick waits for the turn to end. Long enough for a long turn, short enough that a pick
-	// the owner has forgotten does not run hours later (#10296; a launcher switch's switchMaxAge is a day).
-	modeRestartMaxAge = 2 * time.Hour
+	// the owner has forgotten does not run hours later (#10296; a launcher switch's switchMaxAge is a day). The value
+	// lives with the moved retry body in the claude sink so the log and the books share one source.
+	modeRestartMaxAge = claude.ModeRestartMaxAge
 )
 
 // errRestartProcessUnknown: Allow All by a restart is refused where Persona cannot tell which claude process the pick
 // is for, so it could not tell when that process is gone (#10296). Coded so the hub returns 409 instead of 502.
 var errRestartProcessUnknown = refusal(
 	proto.CodeModesProcessUnknown,
-	"Persona cannot tell which Claude Code process runs this session yet, so it cannot restart it in Allow All; try again once the agent has answered",
+	"Persona cannot tell which Claude Code process runs this session, so it cannot restart it in Full access; check the terminal or stop and resume the session, then try again",
 	map[string]any{"delivered": "none", "retryable": true},
 )
 
+// listUserProcessArgv is the machine-wide process argv scan used when locating an unmapped live Claude process;
+// tests override it to avoid scanning the host's live process table.
+var listUserProcessArgv = userProcessArgv
+
+// paneForegroundProcesser is an optional host capability (herdr) that returns raw foreground process entries
+// including full argv and how the host's Linux PID namespace relates to this node's.
+type paneForegroundProcesser interface {
+	PaneForegroundProcesses(ctx context.Context, pane host.PaneRef) ([]herdr.Process, pidNSState, string, error)
+}
+
+// liveClaudeProc identifies a running Claude Code process for a session.
+// Normally pid is the process's PID in this node's PID namespace (including after translating a container PID
+// via Linux NSpid). When the terminal host runs in a sibling PID namespace whose processes are not visible in
+// this node's /proc, pid is 0 and pane + panePID identify the live process through the terminal host's own
+// pane.process_info, with argv from the host.
+type liveClaudeProc struct {
+	pid     int
+	start   string
+	pane    string
+	panePID int
+	argv    []string
+}
+
+func (p liveClaudeProc) known() bool {
+	return p.pid > 0 || (p.pane != "" && p.panePID > 0)
+}
+
+func (p liveClaudeProc) canBypass() bool {
+	if p.pid > 0 && claudeCanBypass(p.pid) {
+		return true
+	}
+	return argsCanBypass(p.argv)
+}
+
 // modeRestart is a restart of a session in mode that waits for its turn to end, for the claude process pid (started
-// at start) it was picked for.
+// at start) it was picked for, or for panePID inside pane when the host runs in a host-invisible PID namespace.
 type modeRestart struct {
 	mode     string
 	at       time.Time
 	pid      int
 	start    string
+	pane     string
+	panePID  int
 	applying bool
 	retryAt  time.Time
 	delay    time.Duration
 }
 
-// errRestartLater: the restart cannot go now (busy, a draft, a dialog) and waits for a later look.
-var errRestartLater = errors.New("the agent is busy: the restart waits for its turn to end")
+// errRestartLater: the restart cannot go now (busy, a draft, a dialog) and waits for a later look. It is the same
+// sentinel the moved try/restart body in the claude sink compares against.
+var errRestartLater = claude.ErrRestartLater
 
 // setRestart queues a restart of session id in mode for the claude process pid / start ("" drops one).
 func (s *switchShare) setRestart(id, mode string, now time.Time, pid int, start string) {
+	s.setRestartFor(id, mode, now, liveClaudeProc{pid: pid, start: start})
+}
+
+// setRestartFor queues a restart of session id in mode for the identified live claude process ("" drops one).
+func (s *switchShare) setRestartFor(id, mode string, now time.Time, proc liveClaudeProc) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if mode == "" {
@@ -83,10 +129,10 @@ func (s *switchShare) setRestart(id, mode string, now time.Time, pid int, start 
 	if s.restarts == nil {
 		s.restarts = map[string]*modeRestart{}
 	}
-	if r := s.restarts[id]; r != nil && r.mode == mode && r.pid == pid && r.start == start {
+	if r := s.restarts[id]; r != nil && r.mode == mode && r.pid == proc.pid && r.start == proc.start && r.pane == proc.pane && r.panePID == proc.panePID {
 		return // already waiting: keep its place and its backoff
 	}
-	s.restarts[id] = &modeRestart{mode: mode, at: now, pid: pid, start: start}
+	s.restarts[id] = &modeRestart{mode: mode, at: now, pid: proc.pid, start: proc.start, pane: proc.pane, panePID: proc.panePID}
 }
 
 // restartProcess is the claude process session id's waiting restart was picked for, 0 when none waits.
@@ -97,6 +143,16 @@ func (s *switchShare) restartProcess(id string) (pid int, start string) {
 		return r.pid, r.start
 	}
 	return 0, ""
+}
+
+// restartTarget returns the full process identity (host pid/start or foreign-namespace pane/panePID) for session id's waiting restart.
+func (s *switchShare) restartTarget(id string) (pid int, start, pane string, panePID int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if r := s.restarts[id]; r != nil {
+		return r.pid, r.start, r.pane, r.panePID
+	}
+	return 0, "", "", 0
 }
 
 // expireRestart drops session id's restart when it was picked over modeRestartMaxAge ago and is not being carried
@@ -185,27 +241,31 @@ func (n *Node) canBypassKnown(ctx context.Context, id string) (canBypass, known 
 }
 
 func (n *Node) canBypassKnownIn(ctx context.Context, id string, pass *codexListPass) (canBypass, known bool) {
-	if n.hooks.canBypass(id) {
+	if n.hooks.CanBypass(id) {
 		return true, true
 	}
-	if hp, hs := n.hooks.process(id); hp > 0 && processAlive(hp, hs) {
+	if hp, hs := n.hooks.Process(id); hp > 0 && processAlive(hp, hs) {
 		return false, true
 	}
-	var pid int
-	var start string
+	var proc liveClaudeProc
 	if ctx != nil {
-		pid, start = n.liveClaudeProcess(ctx, id)
+		proc = n.liveClaudeProcessInfo(ctx, id)
 	} else {
-		pid, start = n.agentProcessIn(id, pass)
+		proc.pid, proc.start = n.agentProcessIn(id, pass)
 	}
-	if pid <= 0 {
+	if !proc.known() {
 		return false, false
 	}
-	if n.hooks != nil {
-		n.hooks.agent(id, pid, start, time.Now())
-		return n.hooks.canBypass(id), true
+	if proc.pid > 0 {
+		if n.hooks != nil {
+			n.hooks.Agent(id, proc.pid, proc.start, time.Now())
+			if n.hooks.CanBypass(id) {
+				return true, true
+			}
+		}
+		return proc.canBypass(), true
 	}
-	return claudeCanBypass(pid), true
+	return proc.canBypass(), true
 }
 
 // restartable says why session id cannot be restarted in its terminal by the node, nil when it can: a Claude Code
@@ -228,30 +288,7 @@ func (n *Node) restartable(ctx context.Context, id string) error {
 // queueModeRestart queues session id's restart in mode for the claude process it runs in now, and has it tried at once
 // (it waits when the agent is busy). Where that process cannot be told, nothing is queued (errRestartProcessUnknown).
 func (n *Node) queueModeRestart(ctx context.Context, id, mode string) error {
-	pid, start := n.liveClaudeProcess(ctx, id)
-	if pid <= 0 {
-		n.logf("session %s: restart in permission mode %s refused: its claude process is not known", id, mode)
-		return errRestartProcessUnknown
-	}
-	// The Allow All pick queues a restart that later quits this process and resumes the same launcher/profile.
-	// Run the same pre-start sign-in gate synchronously here, before the restart is queued and before anything
-	// is quit, so an authoritative signed-out profile answers session.modes with the structured 409 and its
-	// sign-in guidance instead of queueing a restart whose asynchronous failure would carry an empty reason.
-	own, known := n.ownLauncher(id)
-	if !known {
-		n.logf("session %s: restart in permission mode %s refused: its launcher is not known", id, mode)
-		return errRestartProcessUnknown
-	}
-	prev, _ := n.state.get(id)
-	execution := n.ranExecution(id, prev)
-	if err := n.claudeStartSignInRefusal(ctx, own, execution); err != nil {
-		return err
-	}
-	n.switches().setRestart(id, mode, time.Now(), pid, start)
-	n.logf("session %s: restart in permission mode %s waits for the agent's turn to end (claude %d)", id, mode, pid)
-	n.notifySessions()
-	go n.tryModeRestart(id)
-	return nil
+	return claude.QueueModeRestart(ctx, n.modeReflowPort(), id, mode)
 }
 
 // dropModeRestart drops a restart session id waits for, as a pick of another mode, picked, does, and reports whether
@@ -283,10 +320,8 @@ func (n *Node) reportModeRestart(id, mode, outcome, reason string) {
 }
 
 // restartGoneError: the claude a restart was picked for is gone (restartGone), so it is dropped, not failed: why in
-// words for the log, and as a ModeRestartReason… code.
-type restartGoneError struct{ why, code string }
-
-func (e restartGoneError) Error() string { return e.why }
+// words for the log, and as a ModeRestartReason… code. It is the sink type the moved try body matches on.
+type restartGoneError = claude.RestartGoneError
 
 // agentProcess is the claude process session id runs in: as its hooks last reported it, else as the sessions/<pid>.json
 // of a running claude with that session open says, else the process scan's record or cached pane pid; 0 when none can tell.
@@ -295,7 +330,7 @@ func (n *Node) agentProcess(id string) (pid int, start string) {
 }
 
 func (n *Node) agentProcessIn(id string, pass *codexListPass) (pid int, start string) {
-	if pid, start := n.hooks.process(id); pid > 0 && processAlive(pid, start) {
+	if pid, start := n.hooks.Process(id); pid > 0 && processAlive(pid, start) {
 		return pid, start
 	}
 	if c, ok := n.liveClaudeByIDIn(id, pass); ok {
@@ -304,82 +339,168 @@ func (n *Node) agentProcessIn(id string, pass *codexListPass) (pid int, start st
 	if r, ok := n.sessionRun(id); ok && r.PID > 0 && processAlive(r.PID, r.Start) {
 		return r.PID, r.Start
 	}
-	if a, ok := n.agent(id); ok && a.PaneID != "" {
-		n.mu.Lock()
-		cached := n.panePIDs[a.PaneID].pid
-		n.mu.Unlock()
-		if cached > 0 && n.claudePIDMatchesSession(cached, id) {
-			return cached, procStartMark(cached)
-		}
+	n.mu.Lock()
+	a, ok := n.agents[id]
+	var cached int
+	if ok && a.PaneID != "" {
+		cached = n.panePIDs[a.PaneID].pid
+	}
+	n.mu.Unlock()
+	if cached > 0 && n.claudePIDMatchesSession(cached, id) {
+		return cached, procStartMark(cached)
 	}
 	return 0, ""
 }
 
-// liveClaudeProcess is agentProcess, falling back to the terminal host's live foreground processes when hooks and
-// session files do not identify the running claude process yet.
+// liveClaudeProcess is agentProcess, falling back to the terminal host's live foreground processes,
+// Linux PID-namespace translation (NSpid), pane metadata/descendants, and machine-wide session-ID scan
+// (--session-id / --resume / open transcript fd) when hooks and session files do not identify the running
+// claude process yet.
 func (n *Node) liveClaudeProcess(ctx context.Context, id string) (pid int, start string) {
-	if pid, start := n.agentProcess(id); pid > 0 {
-		return pid, start
-	}
-	if ctx == nil {
-		return 0, ""
-	}
-	pane := ""
-	if a, ok := n.agent(id); ok && a.PaneID != "" {
-		pane = a.PaneID
-	} else if p, err := n.paneFor(ctx, id); err == nil {
-		pane = p
-	}
-	if pane == "" {
-		return 0, ""
-	}
-	pids, err := n.paneProcesses(ctx, pane)
+	proc := n.liveClaudeProcessInfo(ctx, id)
+	return proc.pid, proc.start
+}
+
+var listProcessTable = listProcs
+
+// argsHasPrintFlag reports whether a Claude CLI command line runs in non-interactive print mode (-p / --print)
+// before "--" (for example `personad runner` running `claude -p`).
+func argsHasPrintFlag(argv []string) bool { return claude.ArgsHasPrintFlag(argv) }
+
+// argvSessionID extracts the explicit session UUID from --session-id / --resume / -r arguments before "--".
+// Returns "" when none is present, the value is not a valid session ID, or --fork-session is set (a forked
+// process runs a new session rather than the original ID).
+func argvSessionID(argv []string) string { return claude.ArgvSessionID(argv, validID) }
+
+func rawHerdrProcessIsClaude(p herdr.Process) bool {
+	return claude.RawHerdrProcessIsClaude(p, isClaudeCmd)
+}
+
+func (n *Node) paneForegroundProcesses(ctx context.Context, pane string) ([]herdr.Process, pidNSState, string, error) {
+	h, ref, err := n.paneHost(pane)
 	if err != nil {
-		return 0, ""
+		return nil, pidNSUnknown, "", err
 	}
-	for _, p := range pids {
-		if p <= 0 || !processAlive(p, "") {
-			continue
-		}
-		if readClaudeSessionID(n.claudeSessionFile(p)) == id {
-			return p, procStartMark(p)
+	fp, ok := h.(paneForegroundProcesser)
+	if !ok {
+		return nil, pidNSUnknown, "", host.ErrUnsupported
+	}
+	return fp.PaneForegroundProcesses(ctx, ref)
+}
+
+// paneFromMetadata looks up a pane belonging to session id across cached terminal layouts, pane bindings,
+// and persisted state when n.agents[id] has not mapped it yet.
+func (n *Node) paneFromMetadata(id string) string {
+	if !validID(id) {
+		return ""
+	}
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	for _, layout := range n.layouts {
+		for _, p := range layout.panes {
+			if p.PaneID != "" && (p.SessionID() == id || p.Tokens[personaTabToken] == id || n.panes[p.PaneID] == id) {
+				return p.PaneID
+			}
 		}
 	}
-	for _, p := range pids {
-		if p > 0 && n.claudePIDMatchesSession(p, id) {
-			return p, procStartMark(p)
+	for pane, sid := range n.panes {
+		if sid == id && pane != "" {
+			return pane
 		}
 	}
-	return 0, ""
+	if n.state != nil {
+		if st, ok := n.state.get(id); ok && st.Pane != "" {
+			for _, layout := range n.layouts {
+				for _, p := range layout.panes {
+					if p.PaneID == st.Pane {
+						return st.Pane
+					}
+				}
+			}
+		}
+	}
+	return ""
+}
+
+func (n *Node) procDescendants(ctx context.Context, roots []int) []int {
+	return claude.ProcDescendants(ctx, n.modeReflowPort(), roots)
+}
+
+func (n *Node) liveClaudeProcessInfo(ctx context.Context, id string) liveClaudeProc {
+	p := claude.LiveClaudeProcessInfo(ctx, n.modeReflowPort(), id)
+	return liveClaudeProc{pid: p.PID(), start: p.Start(), pane: p.Pane(), panePID: p.PanePID(), argv: p.Argv()}
+}
+
+// findLiveClaudeBySessionID scans this user's live processes for a Claude Code process matching session id
+// via start-time-verified sessions/<pid>.json (including container inner NSpid via liveClaudeForPID),
+// --session-id / --resume argv, or an open transcript fd.
+func (n *Node) findLiveClaudeBySessionID(id, wantPane, wantNS string) liveClaudeProc {
+	found := claude.FindLiveClaudeBySessionID(context.Background(), n.modeReflowPort(), id, wantPane, wantNS)
+	return liveClaudeProc{pid: found.PID(), start: found.Start(), pane: found.Pane(), panePID: found.PanePID(), argv: found.Argv()}
 }
 
 // claudePIDMatchesSession reports whether pid is a live Claude Code process that does not belong to another session.
 func (n *Node) claudePIDMatchesSession(pid int, id string) bool {
-	if pid <= 0 || !processAlive(pid, "") {
-		return false
-	}
-	if sid := readClaudeSessionID(n.claudeSessionFile(pid)); sid != "" {
-		return sid == id
-	}
-	argv, err := processArgv(pid)
-	return err == nil && isClaudeCmd(argv)
+	return claude.ClaudePIDMatchesSession(n.modeReflowPort(), pid, id)
+}
+
+// paneProcessStopped reports whether session id's recorded terminal pane no longer hosts a live Claude Code
+// process (for example a stale herdr pane left in status "unknown" after Claude exited back to its shell,
+// or a pane the host reports gone/finished). Live panes in idle/working/blocked/done states return false so
+// modes_process_unknown and modes_no_composer still apply to unmapped live processes.
+func (n *Node) paneProcessStopped(ctx context.Context, id, pane string) bool {
+	return claude.PaneProcessStopped(ctx, n.modeReflowPort(), id, pane)
 }
 
 // restartGone says why session id's waiting restart no longer belongs to a running agent, "" while it does: the claude
 // process it was picked for has exited, or the hooks report the session in another process (a resume) since. code is
 // the same as a ModeRestartReason….
 func (n *Node) restartGone(id string) (why, code string) {
-	pid, start := n.switches().restartProcess(id)
+	pid, start, pane, panePID := n.switches().restartTarget(id)
 	if pid <= 0 {
-		return "it was not picked for a known claude process", proto.ModeRestartReasonProcessUnknown
+		if pane == "" || panePID <= 0 {
+			return "it was not picked for a known claude process", proto.ModeRestartReasonProcessUnknown
+		}
+		if a, ok := n.agent(id); !ok || a.PaneID != pane {
+			return fmt.Sprintf("claude %d in %s, the process it was picked for, has exited", panePID, pane), proto.ModeRestartReasonProcessExited
+		}
+		if hp, hs := n.hooks.Process(id); hp > 0 && processAlive(hp, hs) {
+			return fmt.Sprintf("the session runs in claude %d now, not in pane %s pid %d it was picked for", hp, pane, panePID), proto.ModeRestartReasonProcessReplaced
+		}
+		return "", ""
 	}
 	if !processAlive(pid, start) {
 		return fmt.Sprintf("claude %d, the process it was picked for, has exited", pid), proto.ModeRestartReasonProcessExited
 	}
-	if hp, hs := n.hooks.process(id); hp > 0 && (hp != pid || hs != "" && start != "" && hs != start) {
+	if hp, hs := n.hooks.Process(id); hp > 0 && (hp != pid || hs != "" && start != "" && hs != start) {
 		return fmt.Sprintf("the session runs in claude %d now, not in claude %d it was picked for", hp, pid), proto.ModeRestartReasonProcessReplaced
 	}
 	return "", ""
+}
+
+// restartGoneCtx checks restartGone and, for a host-invisible foreign-namespace process tracked by pane+panePID,
+// confirms through the terminal host that panePID is still running in pane.
+func (n *Node) restartGoneCtx(ctx context.Context, id string) (why, code string) {
+	if why, code := n.restartGone(id); why != "" {
+		return why, code
+	}
+	pid, _, pane, panePID := n.switches().restartTarget(id)
+	if pid > 0 || pane == "" || panePID <= 0 {
+		return "", ""
+	}
+	procs, _, _, err := n.paneForegroundProcesses(ctx, pane)
+	if err != nil {
+		if herdr.IsPaneNotFound(err) || errors.Is(err, host.ErrNotRunning) || errors.Is(err, errTerminalFinished) {
+			return fmt.Sprintf("claude %d in %s, the process it was picked for, has exited", panePID, pane), proto.ModeRestartReasonProcessExited
+		}
+		return "", ""
+	}
+	for _, p := range procs {
+		if p.PID == panePID && rawHerdrProcessIsClaude(p) {
+			return "", ""
+		}
+	}
+	return fmt.Sprintf("claude %d in %s, the process it was picked for, has exited", panePID, pane), proto.ModeRestartReasonProcessExited
 }
 
 // dropGoneRestart drops session id's waiting restart when its process is gone (restartGone), and says whether it did.
@@ -402,11 +523,12 @@ func (n *Node) dropGoneRestart(id string) bool {
 
 // modeRestartRow marks a row whose agent waits for a restart in Allow All, and starts it once the row is idle.
 func (n *Node) modeRestartRow(s *proto.Session) {
+	n.terminalEdits().ProjectPermission(s)
 	mode := n.switches().restartMode(s.SessionID)
 	if mode == "" {
 		return
 	}
-	if s.PermissionMode == mode && s.BypassAvailable {
+	if s.PermissionMode == mode && s.BypassAvailable && !n.switches().restartApplying(s.SessionID) {
 		n.switches().setRestart(s.SessionID, "", time.Time{}, 0, "") // in it already (set at the computer)
 		n.reportModeRestart(s.SessionID, mode, proto.ModeRestartDone, proto.ModeRestartReasonAlreadyIn)
 		return
@@ -423,37 +545,7 @@ func (n *Node) modeRestartRow(s *proto.Session) {
 
 // tryModeRestart tries session id's queued restart, when one is due (takeRestart), and settles it.
 func (n *Node) tryModeRestart(id string) {
-	if mode := n.switches().expireRestart(id, time.Now()); mode != "" {
-		why := fmt.Sprintf("picked over %v ago", modeRestartMaxAge)
-		n.logf("session %s: restart in permission mode %s dropped: %s", id, mode, why)
-		n.reportModeRestart(id, mode, proto.ModeRestartDropped, proto.ModeRestartReasonExpired)
-		n.notifySessions()
-		return
-	}
-	mode := n.switches().takeRestart(id, time.Now())
-	if mode == "" {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), switchProbeWait)
-	defer cancel()
-	err := n.runModeRestart(ctx, id, mode)
-	if !n.switches().settleRestart(id, mode, err, time.Now()) {
-		return
-	}
-	var gone restartGoneError
-	switch {
-	case err == nil:
-		n.logf("session %s: restarted in permission mode %s", id, mode)
-		n.reportModeRestart(id, mode, proto.ModeRestartDone, "")
-	case errors.Is(err, errRestartLater):
-	case errors.As(err, &gone):
-		n.logf("session %s: restart in permission mode %s dropped: %v", id, mode, err)
-		n.reportModeRestart(id, mode, proto.ModeRestartDropped, gone.code)
-	default:
-		n.logf("session %s: restart in permission mode %s dropped: %v", id, mode, err)
-		n.reportModeRestart(id, mode, proto.ModeRestartFailed, restartFailure(err))
-	}
-	n.notifySessions()
+	claude.TryModeRestart(n.modeReflowPort(), id)
 }
 
 // runModeRestart restarts session id in mode when its turn is over, holding the input as a message does.
@@ -466,18 +558,34 @@ func (n *Node) runModeRestart(ctx context.Context, id, mode string) error {
 	if n.switches().restartMode(id) != mode {
 		return nil // dropped while it waited for the input
 	}
-	if why, code := n.restartGone(id); why != "" {
-		return restartGoneError{why, code} // the claude it was picked for is gone: a later one is never restarted by it (#10296)
+	if why, code := n.restartGoneCtx(ctx, id); why != "" {
+		return claude.NewRestartGoneError(why, code) // the claude it was picked for is gone: a later one is never restarted by it (#10296)
 	}
-	if why := n.switchBusy(ctx, id); why != "" {
+	if guest, _, _, _, _ := n.guestSessionInfo(id, ""); guest || n.isDispatchReadonly(id) {
+		return errGuestAgent
+	}
+	if why := n.switchBusy(ctx, id); why != "" || n.terminalAwaitingInput(id) {
 		return errRestartLater
 	}
 	pane, err := n.paneFor(ctx, id)
 	if err != nil {
 		return err
 	}
-	if err := n.checkPaneFor(ctx, pane, "claude", sendOpts{}); err != nil {
-		return errRestartLater // a draft or a dialog: nothing typed over it
+	// Drain picks against the original, verified process. Resuming consumes
+	// the confirmed settings; never retarget a stale pick to a different PID.
+	if q := n.queuedModelOf(id); q != nil && q.Error == "" {
+		n.applyQueuedModelLocked(ctx, id)
+		if q := n.queuedModelOf(id); q != nil && q.Error == "" {
+			return errRestartLater
+		}
+	}
+	defer n.switches().modesInput.Take(id)()
+	n.terminalEdits().ApplyTerminalEffort(ctx, id)
+	if c := n.switches().EffortChange(id); c.Target() != "" && !c.Failed() {
+		return errRestartLater
+	}
+	if err := n.restartInputReady(ctx, id, pane); err != nil {
+		return err
 	}
 	return n.restartInMode(ctx, id, mode)
 }
@@ -485,83 +593,18 @@ func (n *Node) runModeRestart(ctx context.Context, id, mode string) error {
 // restartInMode quits session id's agent and resumes it in the same terminal, on its own launcher and model, in mode.
 // A start that does not come up is followed by one in the mode it had, as a failed launcher switch comes back.
 func (n *Node) restartInMode(ctx context.Context, id, mode string) error {
-	defer n.markSwitching(id)()
-	a, h, ref, err := n.switchSession(ctx, id, false)
-	if err != nil {
-		return err
-	}
-	own, known := n.ownLauncher(id)
-	cwd := n.switchCwd(id, a)
-	if !known || cwd == "" {
-		return switchUnsupported("Persona cannot tell the launcher or the folder to resume it with")
-	}
-	prev, had := n.state.get(id)
-	r := n.resumeWith(id, sendOpts{})
-	execution := n.ranExecution(id, prev)
-	// The last look before the first Ctrl+C.
-	if why := n.switchBusy(ctx, id); why != "" {
-		return errRestartLater
-	}
-	// The Allow All restart resumes the same profile after quitting this process. Run the same
-	// pre-start sign-in gate here, before the quit, so an authoritative signed-out profile leaves
-	// the running session untouched instead of destroying it and then refusing the resume.
-	if err := n.claudeStartSignInRefusal(ctx, own, execution); err != nil {
-		return err
-	}
-	row := proto.Session{SessionID: id, Cwd: cwd, Launcher: own, Agent: "claude", Status: proto.StatusIdle, Starting: true,
-		StartedByPersona: had, UpdatedAt: time.Now().UTC(), WorkspaceID: a.WorkspaceID, PermissionMode: r.mode, BypassPending: true}
-	if !n.switches().begin(id, row) {
-		return switchUnderWay()
-	}
-	defer func() {
-		if serving := n.switches().end(id); serving != nil && serving != n {
-			serving.notifySessions()
-		}
-		n.notifySessions()
-	}()
-	// From the first Ctrl+C on, on its own clock: the agent is never left half restarted.
-	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), switchBudget)
-	defer cancel()
-	n.logf("session %s: restarting in %s on launcher %s in %s", id, mode, own, a.PaneID)
-	if quit, err := n.quitAgent(wctx, id, a.PaneID); err != nil || !quit {
-		return refusal(proto.CodeSwitchNotStopped, fmt.Sprintf("the agent did not quit (%v); it runs on as before", err), nil)
-	}
-	shells, dir, err := n.shellAfterQuit(wctx, id, "claude", a, h, ref)
-	if err != nil {
-		return refusal(proto.CodeSwitchFailedStopped, fmt.Sprintf("the agent quit, but its terminal did not come back to a shell prompt: %v", err), nil)
-	}
-	start := func(mode string, shells []string, dir string) error {
-		sctx, cancel := switchStartCtx(wctx, a, h, ref, shells, dir, cwd)
-		defer cancel()
-		_, err := n.start(sctx, cwd, own, "", id, a.WorkspaceID, mode, r.effort, "", "", "claude", execution)
-		return err
-	}
-	startErr := start(mode, shells, dir)
-	if startErr == nil {
-		n.noteModes(id, mode, "")
-		return nil
-	}
-	n.logf("session %s: the agent did not come up in %s: %v", id, mode, startErr)
-	n.state.restoreLaunch(id, prev, had, own)
-	if shells, dir, err = n.clearPane(wctx, id, a, h, ref); err == nil {
-		err = start(r.mode, shells, dir)
-		n.state.restoreLaunch(id, prev, had, own)
-	}
-	if err != nil {
-		return refusal(proto.CodeSwitchFailedStopped, fmt.Sprintf("the agent did not come up in %s (%v), nor again as before (%v); it has stopped", mode, startErr, err), nil)
-	}
-	return refusal(proto.CodeSwitchFailed, fmt.Sprintf("the agent did not come up in %s (%v); it runs as before", mode, startErr), nil)
+	return claude.RestartInMode(ctx, n.modeReflowPort(), id, mode)
 }
 
-// modesAnswer is session.modes' answer once it took a pick of mode (#10297): applied "restart" when a restart into it
+// modesAnswer is session.modes' answer once it took a pick (#10297): applied "restart" when a restart into it
 // waits for the turn to end, "resume" when recorded on a stopped session for its next Resume, "now" otherwise.
 func (n *Node) modesAnswer(id, mode, applied string) map[string]any {
 	out := map[string]any{"ok": true}
-	if mode == "" {
-		return out
-	}
 	if applied != "" {
 		out["applied"] = applied
+		return out
+	}
+	if mode == "" {
 		return out
 	}
 	out["applied"] = "now"
@@ -572,22 +615,236 @@ func (n *Node) modesAnswer(id, mode, applied string) map[string]any {
 }
 
 // restartFailure is the ModeRestartReason… of a restart that did not work, "" for one the node cannot name.
-func restartFailure(err error) string {
-	var re *rpc.Error
-	if !errors.As(err, &re) {
-		return ""
-	}
-	switch re.Code {
-	case proto.CodeSwitchNotStopped:
-		return proto.ModeRestartReasonNotStopped
-	case proto.CodeSwitchFailed:
-		return proto.ModeRestartReasonStartFailed
-	case proto.CodeSwitchFailedStopped:
-		return proto.ModeRestartReasonStopped
-	case proto.CodeClaudeNotLoggedIn:
-		// The synchronous pick gate normally answers this before the restart is queued; this covers the narrow race
-		// where the probe failed open at pick time or the profile signed out while the restart waited for the turn.
-		return proto.ModeRestartReasonClaudeNotLoggedIn
-	}
-	return ""
+func restartFailure(err error) string { return claude.RestartFailure(err) }
+
+// --- ModeReflowPort Node adapter (moved in from mode_reflow_w9b_port.go to keep the node root file count flat) ---
+// modePort is the Node side of the lean ModeReflowPort seam: every method is a thin delegation to the Node or to a
+// node-owned package variable the white-box tests reassign. It keeps the moved mode-restart bodies in
+// node/agentexec/claude/modereflow_w9b.go without exposing the switch-share books or Node state types across the seam.
+type modePort struct{ n *Node }
+
+func (n *Node) modeReflowPort() claude.ModeReflowPort { return modePort{n: n} }
+
+func (p modePort) AgentProcess(id string) (int, string) { return p.n.agentProcess(id) }
+
+func (p modePort) Agent(id string) (host.Agent, bool) { return p.n.agent(id) }
+
+func (p modePort) PaneFromMetadata(id string) string { return p.n.paneFromMetadata(id) }
+
+func (p modePort) PaneFor(ctx context.Context, id string) (string, error) {
+	return p.n.paneFor(ctx, id)
 }
+
+func (p modePort) TranscriptPath(id string) string { return p.n.transcriptPath(id) }
+
+func (p modePort) PaneForegroundProcesses(ctx context.Context, pane string) ([]herdr.Process, classic.PIDNSState, string, error) {
+	return p.n.paneForegroundProcesses(ctx, pane)
+}
+
+func (p modePort) PaneProcesses(ctx context.Context, pane string) ([]int, error) {
+	return p.n.paneProcesses(ctx, pane)
+}
+
+func (p modePort) ProcessTablePPIDs(ctx context.Context) (map[int]int, error) {
+	if listProcessTable == nil {
+		return nil, nil
+	}
+	table, err := listProcessTable(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[int]int, len(table))
+	for pid, pr := range table {
+		out[pid] = pr.ppid
+	}
+	return out, nil
+}
+
+func (p modePort) LiveClaudeForPID(pid int) (string, string, bool) {
+	c, ok := p.n.liveClaudeForPID(pid)
+	return c.SessionID, c.Kind, ok
+}
+
+func (p modePort) ProcessArgv(pid int) ([]string, error) { return processArgv(pid) }
+
+func (p modePort) ProcessAlive(pid int, start string) bool { return processAlive(pid, start) }
+
+func (p modePort) ProcStartMark(pid int) string { return procStartMark(pid) }
+
+func (p modePort) ProcHasOpenFile(pid int, path string) bool { return procHasOpenFile(pid, path) }
+
+func (p modePort) ProcPIDNSOf(pid int) string { return procPIDNSOf(pid) }
+
+func (p modePort) TranslateNSPID(nsPID int, targetNS string) int {
+	return translateNSPID(nsPID, targetNS)
+}
+
+func (p modePort) PaneEnvRefs(pid int) []string {
+	if paneEnvOfPID == nil {
+		return nil
+	}
+	return p.n.enginePaneRefs(paneEnvOfPID(pid))
+}
+
+func (p modePort) ListUserProcessArgv(fresh bool) (map[int][]string, bool, bool) {
+	if listUserProcessArgv == nil {
+		return nil, false, false
+	}
+	return listUserProcessArgv(fresh)
+}
+
+func (p modePort) IsClaudeCmd(argv []string) bool { return isClaudeCmd(argv) }
+
+func (p modePort) ValidID(id string) bool { return validID(id) }
+
+func (p modePort) PaneHost(pane string) (host.Host, host.PaneRef, error) { return p.n.paneHost(pane) }
+
+func (p modePort) ReadPane(ctx context.Context, pane, source string, lines int) (string, error) {
+	return p.n.readPane(ctx, pane, source, lines)
+}
+
+func (p modePort) AllShells(names []string) bool { return allShells(names) }
+
+func (p modePort) TUIComposerVisible(text string) bool { return tuiComposerVisible(text) }
+
+func (p modePort) Logf(format string, args ...any) { p.n.logf(format, args...) }
+
+func (p modePort) NotifySessions() { p.n.notifySessions() }
+
+func (p modePort) ExpireRestart(id string, now time.Time) string {
+	return p.n.switches().expireRestart(id, now)
+}
+
+func (p modePort) TakeRestart(id string, now time.Time) string {
+	return p.n.switches().takeRestart(id, now)
+}
+
+func (p modePort) SettleRestart(id, mode string, err error, now time.Time) bool {
+	return p.n.switches().settleRestart(id, mode, err, now)
+}
+
+func (p modePort) SetRestartFor(id, mode string, now time.Time, proc claude.LiveProc) {
+	p.n.terminalEdits().DropPermission(id, mode)
+	p.n.switches().setRestartFor(id, mode, now, liveClaudeProc{
+		pid:     proc.PID(),
+		start:   proc.Start(),
+		pane:    proc.Pane(),
+		panePID: proc.PanePID(),
+		argv:    proc.Argv(),
+	})
+}
+
+func (p modePort) ReportModeRestart(id, mode, outcome, reason string) {
+	p.n.reportModeRestart(id, mode, outcome, reason)
+}
+
+func (p modePort) ProcessUnknownError() error { return errRestartProcessUnknown }
+
+func (p modePort) GoTryModeRestart(id string) { go p.n.tryModeRestart(id) }
+
+func (p modePort) ProbeWait() time.Duration { return switchProbeWait }
+
+func (p modePort) RunModeRestart(ctx context.Context, id, mode string) error {
+	return p.n.runModeRestart(ctx, id, mode)
+}
+
+func (p modePort) MarkSwitching(id string) func() { return p.n.markSwitching(id) }
+
+func (p modePort) SwitchSession(ctx context.Context, id string, engine bool) (host.Agent, host.Host, host.PaneRef, error) {
+	return p.n.switchSession(ctx, id, engine)
+}
+
+func (p modePort) OwnLauncher(id string) (string, bool) { return p.n.ownLauncher(id) }
+
+func (p modePort) SwitchCwd(id string, a host.Agent) string { return p.n.switchCwd(id, a) }
+
+func (p modePort) StateGet(id string) (any, bool) {
+	prev, had := p.n.state.get(id)
+	return prev, had
+}
+
+func (p modePort) RanExecution(id string, prev any) any {
+	return p.n.ranExecution(id, prev.(sessionState))
+}
+
+func (p modePort) ResumeWith(id string) (string, string) {
+	r := p.n.resumeWith(id, sendOpts{})
+	return r.mode, r.effort
+}
+
+func (p modePort) SwitchBusy(ctx context.Context, id string) string { return p.n.switchBusy(ctx, id) }
+
+func (p modePort) ClaudeStartSignInRefusal(ctx context.Context, launcher string, execution any) error {
+	return p.n.claudeStartSignInRefusal(ctx, launcher, execution.(modelExecution))
+}
+
+func (p modePort) SwitchBegin(id string, row proto.Session) bool {
+	return p.n.switches().begin(id, row)
+}
+
+func (p modePort) EndSwitch(id string) {
+	if serving := p.n.switches().end(id); serving != nil && serving != p.n {
+		serving.notifySessions()
+	}
+}
+
+func (p modePort) SwitchBudget() time.Duration { return switchBudget }
+
+func (n *Node) restartInputReady(ctx context.Context, id, pane string) error {
+	if n.terminalAwaitingInput(id) || n.agentsListRefusal(id) != nil || n.isDriving(id) {
+		return errRestartLater
+	}
+	a, err := n.terminalEdits().RefreshAgent(ctx, id, pane)
+	if err != nil || !modelAtRest(a.AgentStatus) {
+		return errRestartLater
+	}
+	if why, code := n.restartGoneCtx(ctx, id); why != "" {
+		return claude.NewRestartGoneError(why, code)
+	}
+	if err := n.checkPaneFor(ctx, pane, "claude", sendOpts{readBox: true}); err != nil {
+		return errRestartLater
+	}
+	text, err := n.readPane(ctx, pane, "visible", 60)
+	if err != nil || terminalInputHeld(text) || n.terminalAwaitingInput(id) {
+		return errRestartLater
+	}
+	return nil
+}
+
+func (p modePort) QuitAgent(ctx context.Context, id, pane string) (bool, error) {
+	return p.n.quitAgentChecked(ctx, id, pane, func() error {
+		text, err := p.n.readPane(ctx, pane, "visible", 60)
+		if err != nil || terminalInputHeld(text) || p.n.terminalAwaitingInput(id) {
+			return errRestartLater
+		}
+		return nil
+	})
+}
+
+func (p modePort) ShellAfterQuit(ctx context.Context, id, engine string, a host.Agent, h host.Host, ref host.PaneRef) ([]string, string, error) {
+	return p.n.shellAfterQuit(ctx, id, engine, a, h, ref)
+}
+
+func (p modePort) SwitchStartCtx(ctx context.Context, a host.Agent, h host.Host, ref host.PaneRef, shells []string, dir, cwd string) (context.Context, context.CancelFunc) {
+	return switchStartCtx(ctx, a, h, ref, shells, dir, cwd)
+}
+
+func (p modePort) Start(ctx context.Context, cwd, launcher, prompt, resume, workspaceID, mode, effort, tabName, newID, agentType string, execution any) (*proto.Session, error) {
+	return p.n.start(ctx, cwd, launcher, prompt, resume, workspaceID, mode, effort, tabName, newID, agentType, execution.(modelExecution))
+}
+
+func (p modePort) NoteModes(id, mode, effort string) { p.n.noteModes(id, mode, effort) }
+
+func (p modePort) StateRestoreLaunch(id string, prev any, had bool, launcher string) {
+	p.n.state.restoreLaunch(id, prev.(sessionState), had, launcher)
+}
+
+func (p modePort) ClearPane(ctx context.Context, id string, a host.Agent, h host.Host, ref host.PaneRef) ([]string, string, error) {
+	return p.n.clearPane(ctx, id, a, h, ref)
+}
+
+func (p modePort) Refusal(code, message string) error { return refusal(code, message, nil) }
+
+func (p modePort) SwitchUnsupported(message string) error { return switchUnsupported(message) }
+
+func (p modePort) SwitchUnderWay() error { return switchUnderWay() }

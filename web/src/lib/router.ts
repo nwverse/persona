@@ -2,7 +2,7 @@ import { machineLocation, machinePath, type MachineLocation } from "./machine-ro
 import { assistantPath } from "./compatibility";
 // A tiny history router: the hub serves index.html for every path that isn't a file.
 import { useSyncExternalStore } from "react";
-import { takeOverlayEntry } from "./back-close";
+import { navigateOverlay } from "./back-close";
 import { BASE, stripBase } from "./base";
 import { decodeURIComponentSafe } from "./uri";
 import { moduleExtensionAt, moduleKBKindAt, modulePath, moduleRouteAt } from "../core/module-host";
@@ -15,6 +15,8 @@ import { preserveSafeUi } from "./settings/safe-ui";
 // (docs/extensions/extensions.md "UI slots" nav_page).
 /** What the middle of an agent's page shows (docs/web/web.md "Terminal ⇄ chat"): its conversation, or its terminal in place. */
 export type SessionView = "chat" | "term";
+
+type TaskAddress = { id?: string; manager?: string; conversation?: string; direction?: string; standalone?: true };
 
 export type Route =
   | { name: "home" }
@@ -53,6 +55,12 @@ export type Route =
   | { name: "messages"; path: string[] }
   | { name: "starred" }
   | { name: "published"; draft?: string }
+  // where a published page's owner sign-in redirects to mint a one-time claim URL (/artifacts/sign-in?return_to=...)
+  | { name: "artifact-sign-in"; returnTo?: string }
+  // tokenless file open / download handoff (/file?machine=...&path=... or /file?target=...)
+  | { name: "file-open"; mid?: string; path?: string; cwd?: string; inline?: boolean; target?: string; download?: boolean; fileName?: string }
+  // task-private Markdown report rendered full-page from a decision/acceptance card link (/report/<todo>/<id>)
+  | { name: "report"; todoId: string; reportId: string; manager?: string }
   | { name: "routines" }
   | { name: "kb"; kind?: string; id?: string }
   | { name: "machines" }
@@ -67,9 +75,12 @@ export type Route =
   // `id` the shell shown ("pane:<pane>"). Without them, the computer and the shell this browser used last.
   | { name: "shell"; mid?: string; id?: string }
   | { name: "settings" }
+  | { name: "review-center"; id?: string }
   | { name: "agents"; id?: string }
   // the phone's "Agents" page (#1996): the sidebar's Agents block on a page of its own, next to the assistant
   | { name: "agent-list" }
+  // the staged new-agent conversation page (/agents/new)
+  | { name: "agent-new" }
   // the agents archived from the Agents list (lib/agent-archives.ts), to find and restore
   | { name: "agent-archives" }
   // the runs of one New agent start side by side (#8916, lib/compare-runs.ts)
@@ -78,10 +89,11 @@ export type Route =
   | { name: "split" }
   // view=calendar: the to-dos' calendar (#2029), its mode and the day it shows ("YYYY-MM-DD"); view=board: the read-only
   // progress board (#12713). Either view keeps the open to-do beside it.
-  | { name: "todos"; id?: string; direction?: string; manager?: string; view?: "list" | "calendar" | "board"; mode?: "day" | "week" | "month" | "year"; date?: string }
+  | ({ name: "todos"; view?: "list" | "calendar" | "board"; mode?: "day" | "week" | "month" | "year"; date?: string } & TaskAddress)
   // Core Task Kernel flat list and independent (manager, id) cold-read detail (#19908).
-  | { name: "tasks"; id?: string; manager?: string }
+  | ({ name: "tasks" } & TaskAddress)
   | { name: "extension"; extension: string; ui: string; state?: string }
+  | { name: "ext-terminal"; extension: string; target: string }
   // the source subscription pages (#2041), their first state in ?state=
   | { name: "subscriptions" }
   // where Feishu / Lark sends the owner back after allowing a bot's app to read as them (`?code=&state=`, the daily sync's
@@ -125,6 +137,35 @@ function parseAuthorizeHash(hash: string): Route | null {
   return authorizeBrowserRoute(q >= 0 ? raw.slice(q + 1) : "");
 }
 
+function legacyReviewCenterRoute(p: readonly string[]): Route | null {
+  if (p[0] === "reviews" && (!p[1] || !/^\d{4}-W\d{2}$/i.test(p[1]))) {
+    return p[1] ? { name: "review-center", id: p[1] } : { name: "review-center" };
+  }
+  return null;
+}
+
+function taskAddress(q: URLSearchParams, pathId?: string): TaskAddress {
+  const id = pathId || q.get("id");
+  const manager = q.get("manager");
+  const conversation = q.get("conversation");
+  const direction = q.get("direction");
+  const standalone = Boolean(id) && q.get("standalone") === "1";
+  return {
+    ...(id && { id }),
+    ...(manager && { manager }),
+    ...(conversation && { conversation }),
+    ...(direction && { direction }),
+    ...(standalone && { standalone: true as const }),
+  };
+}
+
+function writeTaskScope(q: URLSearchParams, route: TaskAddress) {
+  if (route.direction) q.set("direction", route.direction);
+  if (route.conversation) q.set("conversation", route.conversation);
+  if (route.manager) q.set("manager", route.manager);
+  if (route.id && route.standalone) q.set("standalone", "1");
+}
+
 export function parse(path: string, search = "", hash = ""): Route {
   // a malformed escape must still route: parse runs outside every error boundary
   const p = path.split("/").filter(Boolean).map(decodeURIComponentSafe);
@@ -152,6 +193,16 @@ export function parse(path: string, search = "", hash = ""): Route {
   if (p[0] === "lark-oauth" && !p[1]) return { name: "lark-oauth" };
   if (p[0] === "authorize-browser" && !p[1]) return authorizeBrowserRoute(search);
   if (p[0] === "history") return p[1] ? { name: "history", origin: p[1] } : { name: "history" };
+  if (p[0] === "review-center") return p[1] ? { name: "review-center", id: p[1] } : { name: "review-center" };
+  if (p[0] === "report" && p[1] && p[2]) {
+    const q = new URLSearchParams(search);
+    const manager = q.get("manager")?.trim() || undefined;
+    return { name: "report", todoId: p[1], reportId: p[2], ...(manager && { manager }) };
+  }
+  // External Review Center owns `/review-center/...` plus legacy `/reviews` and `/reviews/<snapshot_id>`, while the
+  // weekly-review module owns ISO-week paths (`/reviews/YYYY-WNN/...`). Handled via helper so `reviews` stays out of CORE_PATHS.
+  const legacyReview = legacyReviewCenterRoute(p);
+  if (legacyReview) return legacyReview;
   const moduleQuery = new URLSearchParams(search);
   const trackAt = moduleQuery.get("at") ?? undefined;
   const module = moduleRouteAt(p, moduleQuery.get("manager") ?? undefined);
@@ -179,6 +230,28 @@ export function parse(path: string, search = "", hash = ""): Route {
     const draft = new URLSearchParams(search).get("draft")?.trim() || undefined;
     return draft ? { name: "published", draft } : { name: "published" };
   }
+  if (p[0] === "artifacts" && p[1] === "sign-in" && !p[2]) {
+    const returnTo = new URLSearchParams(search).get("return_to")?.trim() || undefined;
+    return returnTo ? { name: "artifact-sign-in", returnTo } : { name: "artifact-sign-in" };
+  }
+  if (p[0] === "file" && p.length === 1) {
+    const q = new URLSearchParams(search);
+    const mid = q.get("machine")?.trim() || undefined;
+    const filePath = q.get("path")?.trim() || undefined;
+    const cwd = q.get("cwd") || undefined;
+    const target = q.get("target")?.trim() || undefined;
+    const fileName = q.get("name")?.trim() || undefined;
+    return {
+      name: "file-open",
+      ...(mid && { mid }),
+      ...(filePath && { path: filePath }),
+      ...(cwd && { cwd }),
+      ...(q.get("inline") === "1" && { inline: true }),
+      ...(target && { target }),
+      ...(q.get("download") === "1" && { download: true }),
+      ...(fileName && { fileName }),
+    };
+  }
   if (p[0] === "notifications" && p.length <= 2) return inboxHistory(p[1]);
   if (p[0] === "routines") return { name: "routines" };
   // An entry of a kind only a feature module draws is unknown while that module is off. Existing recordings are the
@@ -200,34 +273,29 @@ export function parse(path: string, search = "", hash = ""): Route {
   }
   if (p[0] === "shell") return p[1] ? { name: "shell", mid: p[1], ...(p[2] && { id: p[2] }) } : { name: "shell" };
   if (p[0] === "a") return { name: "agents", id: p[1] };
-  if (p[0] === "agents") return p[1] === "archived" ? { name: "agent-archives" } : { name: "agent-list" };
+  if (p[0] === "agents") return p[1] === "new" && !p[2] ? { name: "agent-new" } : p[1] === "archived" ? { name: "agent-archives" } : { name: "agent-list" };
   if (p[0] === "compare" && p[1] && !p[2]) return { name: "compare", id: p[1] };
   if (p[0] === "split" && !p[1]) return { name: "split" };
   if (p[0] === "settings") return { name: "settings" };
   if (p[0] === "subscriptions") return { name: "subscriptions" };
   // /plugin/<id>/<ui>: the same page under its name before #1845 (bookmarks)
   if ((p[0] === "extension" || p[0] === "plugin") && p[1] && p[2]) {
+    if (p[2] === "terminal" && p[3] && !p[4]) {
+      return { name: "ext-terminal", extension: p[1], target: p[3] };
+    }
     // a reserved id a feature module draws is unknown while the module is off (core/module-host.ts)
     if (moduleExtensionAt(p[1]) === "absent") return notFound(path, search);
     const state = new URLSearchParams(search).get("state");
     return state ? { name: "extension", extension: p[1], ui: p[2], state } : { name: "extension", extension: p[1], ui: p[2] };
   }
   if (p[0] === "tasks") {
-    const q = new URLSearchParams(search);
-    const id = p[1] || q.get("id") || undefined;
-    const manager = q.get("manager") || undefined;
-    return { name: "tasks", ...(id && { id }), ...(manager && { manager }) };
+    return { name: "tasks", ...taskAddress(new URLSearchParams(search), p[1]) };
   }
   if (p[0] === "todos") {
-    // the link's own query (#9930): reading the page's made routeAt() on a /todos?id= link open the to-do on screen
+    // Read the link's own query, including the manager of list and calendar links without an item.
     const q = new URLSearchParams(search);
-    const id = p[1] || q.get("id") || undefined;
-    const manager = q.get("manager");
-    const direction = q.get("direction");
-    if (!id && direction) return { name: "todos", direction, ...(manager && { manager }) };
-    const r: Route = { name: "todos", id, ...(id && manager && { manager }) };
+    const r = { name: "todos" as const, ...taskAddress(q, p[1]) };
     const view = q.get("view");
-    if (view === "board" || view === "list") return { ...r, view };
     if (view === "calendar") {
       const mode = q.get("mode");
       const date = q.get("date");
@@ -238,6 +306,8 @@ export function parse(path: string, search = "", hash = ""): Route {
         ...(date && /^\d{4}-\d{2}-\d{2}$/.test(date) ? { date } : {}),
       };
     }
+    if (view === "list" || r.conversation) return { ...r, view: "list" };
+    if (view === "board") return { ...r, view };
     return r;
   }
   return notFound(path, search);
@@ -261,6 +331,12 @@ export function routeAt(url: string): Route | null {
 /** The address of a route as this page reaches it: under the sub-path the hub is served at (lib/base.ts), if any. */
 export function href(r: Route, base = BASE): string {
   return base + routePath(r);
+}
+
+/** The main chat's address for a link a browser may open itself (⌘-click, a middle click, a new tab): `/` opens the
+ *  Start page in a new tab (lib/start-page.ts), `/persona` always the main chat. */
+export function mainChatHref(base = BASE): string {
+  return `${base}/persona`;
 }
 
 /** A route's path in the app, without the sub-path (what parse reads). */
@@ -305,6 +381,26 @@ export function routePath(r: Route): string {
       return "/starred";
     case "published":
       return r.draft ? `/published?draft=${encodeURIComponent(r.draft)}` : "/published";
+    case "artifact-sign-in":
+      return r.returnTo ? `/artifacts/sign-in?return_to=${encodeURIComponent(r.returnTo)}` : "/artifacts/sign-in";
+    case "file-open": {
+      const q = new URLSearchParams();
+      if (r.mid) q.set("machine", r.mid);
+      if (r.path) q.set("path", r.path);
+      if (r.cwd) q.set("cwd", r.cwd);
+      if (r.inline) q.set("inline", "1");
+      if (r.target) q.set("target", r.target);
+      if (r.download) q.set("download", "1");
+      if (r.fileName) q.set("name", r.fileName);
+      const query = q.toString();
+      return query ? `/file?${query}` : "/file";
+    }
+    case "report": {
+      const q = new URLSearchParams();
+      if (r.manager) q.set("manager", r.manager);
+      const query = q.toString();
+      return `/report/${encodeURIComponent(r.todoId)}/${encodeURIComponent(r.reportId)}${query ? `?${query}` : ""}`;
+    }
     case "routines":
       return "/routines";
     case "kb":
@@ -329,6 +425,8 @@ export function routePath(r: Route): string {
       return r.id ? `/a/${encodeURIComponent(r.id)}` : "/a";
     case "agent-list":
       return "/agents";
+    case "agent-new":
+      return "/agents/new";
     case "agent-archives":
       return "/agents/archived";
     case "compare":
@@ -336,8 +434,10 @@ export function routePath(r: Route): string {
     case "split":
       return "/split";
     case "tasks": {
-      const query = r.manager ? `?manager=${encodeURIComponent(r.manager)}` : "";
-      return r.id ? `/tasks/${encodeURIComponent(r.id)}${query}` : `/tasks${query}`;
+      const q = new URLSearchParams();
+      writeTaskScope(q, r);
+      const query = q.toString();
+      return `/tasks${r.id ? `/${encodeURIComponent(r.id)}` : ""}${query ? `?${query}` : ""}`;
     }
     case "todos": {
       const q = new URLSearchParams();
@@ -347,15 +447,18 @@ export function routePath(r: Route): string {
         if (r.date) q.set("date", r.date);
       }
       if (r.id) q.set("id", r.id);
-      else if (r.direction) q.set("direction", r.direction);
-      if ((r.id || r.direction) && r.manager) q.set("manager", r.manager);
+      writeTaskScope(q, r);
       const s = q.toString();
       return s ? `/todos?${s}` : "/todos";
     }
     case "extension":
       return `/extension/${encodeURIComponent(r.extension)}/${encodeURIComponent(r.ui)}${r.state ? `?state=${encodeURIComponent(r.state)}` : ""}`;
+    case "ext-terminal":
+      return `/extension/${encodeURIComponent(r.extension)}/terminal/${encodeURIComponent(r.target)}`;
     case "subscriptions":
       return "/subscriptions";
+    case "review-center":
+      return r.id ? `/review-center/${encodeURIComponent(r.id)}` : "/review-center";
     case "lark-oauth":
       return "/lark-oauth";
     case "authorize-browser":
@@ -459,11 +562,9 @@ export function navigate(r: Route | string, replace = false, state: Record<strin
     state = { ...state, extensionBack: location.pathname + location.search };
   }
   returnedTo = "";
-  // From inside an open overlay (a drawer's link, a sheet's action): the new page takes the overlay's entry, so Back
-  // from it goes to the page under the overlay, not to a dead copy of it (#1996). A replace keeps the entry's state:
-  // an overlay open over the page keeps its marker.
+  // From inside an open overlay stack: unwind the overlay entries and navigate, or carry a replace down to the base (#1996, #11643).
+  if (navigateOverlay(to, state, replace, routeChanged)) return;
   if (replace) history.replaceState(state ?? history.state, "", to);
-  else if (takeOverlayEntry()) history.replaceState(state, "", to);
   else history.pushState(state, "", to);
   routeChanged();
 }

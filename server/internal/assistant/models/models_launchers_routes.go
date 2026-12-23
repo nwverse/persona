@@ -14,10 +14,12 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/devicelist"
+	"github.com/nwverse/persona/server/internal/assistant/models/fallback"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
@@ -34,15 +36,19 @@ func (c *Component) LauncherRoutes() {
 			ctx, _ = devicelist.LiveContext(ctx)
 			zshrc = c.ZshrcLaunchers(ctx, true)
 		}
-		views := c.withKeyMachines(ctx, c.launcherViewsOf(ctx, zshrc))
+		extension := r.Header.Get(assistantwire.RoleHeader) == roleExtension
+		views := c.withKeyMachines(ctx, c.launcherViewsFrom(ctx, zshrc, c.StoredLaunchers(ctx), !extension))
 		if b, ok := c.builtinClaude(ctx, zshrc); ok {
 			views = append(views, b)
 		}
-		if r.Header.Get(assistantwire.RoleHeader) == roleExtension {
+		if extension {
 			// The named launchers.read scope's redacted selector view; "sync" names machines, shells and rc files, so
 			// it stays with full credentials (extwire/launchers_scopes.go).
 			apierr.WriteJSON(w, map[string]any{"launchers": launchersForExtension(views)})
 			return
+		}
+		if views == nil {
+			views = []LauncherView{} // No launchers is an empty list, never null (#28600).
 		}
 		apierr.WriteJSON(w, map[string]any{"launchers": views, "sync": launcherSyncList(zshrc)})
 	})
@@ -50,6 +56,10 @@ func (c *Component) LauncherRoutes() {
 		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 		defer cancel()
 		name := r.PathValue("name")
+		if l, ok := c.ManagedNamed(ctx, name); ok {
+			c.writeGatewayLauncherView(w, ctx, l, false)
+			return
+		}
 		if b, ok := c.builtinClaude(ctx, c.ZshrcLaunchers(ctx, false)); ok && name == b.Name {
 			apierr.WriteJSON(w, map[string]any{"launcher": b})
 			return
@@ -159,6 +169,12 @@ func (c *Component) LauncherRoutes() {
 					d := c.presetDisplayName(ctx, in.Preset, n)
 					in.DisplayName = &d
 				}
+			} else if in.Kind == proto.KindFallback {
+				in.Name, n = customLauncherName(display, "fallback", taken)
+				if display == "" {
+					d := numberedName("Fallback", n)
+					in.DisplayName = &d
+				}
 			} else {
 				// Without a preset (launcher_auto_name, #5029): named after the display name, else after the gateway's
 				// host, which then is the display name too.
@@ -169,6 +185,10 @@ func (c *Component) LauncherRoutes() {
 					in.DisplayName = &d
 				}
 			}
+		}
+		if in.Kind == proto.KindFallback && in.Fallbacks == nil {
+			empty := []proto.FallbackTarget{}
+			in.Fallbacks = &empty
 		}
 		if err := in.Check(); err != nil {
 			apierr.Write(w, http.StatusBadRequest, err)
@@ -193,7 +213,7 @@ func (c *Component) LauncherRoutes() {
 		l, err := c.SaveLauncher(ctx, in, nil)
 		if err != nil {
 			status := http.StatusInternalServerError
-			if errors.Is(err, ErrAPITransport) || errors.Is(err, ErrChatTransport) || errors.Is(err, errChatLaunchSettings) || errors.Is(err, errRuntimeHeaders) || errors.Is(err, errScopeEmpty) {
+			if errors.Is(err, ErrAPITransport) || errors.Is(err, ErrChatTransport) || errors.Is(err, errChatLaunchSettings) || errors.Is(err, errRuntimeHeaders) || errors.Is(err, errScopeEmpty) || errors.Is(err, fallback.ErrValidation) {
 				status = http.StatusBadRequest
 			}
 			apierr.Write(w, status, err)
@@ -226,8 +246,32 @@ func (c *Component) LauncherRoutes() {
 				break
 			}
 		}
-		if old != nil && in.Agent == "" && in.Kind != "api" {
+		if old != nil && old.Kind == proto.KindFallback && in.Kind == "" {
+			in.Kind = proto.KindFallback
+		}
+		if old != nil && in.Agent == "" && in.Kind != "api" && in.Kind != proto.KindFallback {
 			in.Agent = old.Agent
+		}
+		if old == nil && (in.DefaultPermissionMode != nil || !in.hasManagedPayload()) && c.isCursorLauncher(r.Context(), in.Name) {
+			mode := c.CursorDefaultPermissionMode(r.Context())
+			if in.DefaultPermissionMode != nil {
+				var err error
+				mode, err = c.SetCursorDefaultPermissionMode(r.Context(), *in.DefaultPermissionMode)
+				if err != nil {
+					apierr.Write(w, http.StatusBadRequest, err)
+					return
+				}
+			}
+			views := c.LauncherViewsFrom(r.Context(), c.ZshrcLaunchers(r.Context(), false), stored)
+			for _, v := range views {
+				if v.Name == in.Name {
+					v.DefaultPermissionMode = mode
+					apierr.WriteJSON(w, map[string]any{"launcher": v})
+					return
+				}
+			}
+			apierr.WriteJSON(w, map[string]any{"launcher": LauncherView{Name: in.Name, Agent: "cursor", DefaultPermissionMode: mode}})
+			return
 		}
 		if err := in.Check(); err != nil {
 			apierr.Write(w, http.StatusBadRequest, err)
@@ -255,8 +299,11 @@ func (c *Component) LauncherRoutes() {
 		}
 		saved, err := c.SaveLauncher(r.Context(), in, old)
 		if err != nil {
+			if c.writeTriageError(r.Context(), w, err) {
+				return
+			}
 			status := http.StatusInternalServerError
-			if errors.Is(err, errChatProtocolChange) || errors.Is(err, ErrAPITransport) || errors.Is(err, ErrChatTransport) || errors.Is(err, errChatLaunchSettings) || errors.Is(err, errRuntimeHeaders) || errors.Is(err, errScopeEmpty) {
+			if errors.Is(err, errChatProtocolChange) || errors.Is(err, ErrAPITransport) || errors.Is(err, ErrChatTransport) || errors.Is(err, errChatLaunchSettings) || errors.Is(err, errRuntimeHeaders) || errors.Is(err, errScopeEmpty) || errors.Is(err, fallback.ErrValidation) {
 				status = http.StatusBadRequest
 			}
 			apierr.Write(w, status, err)
@@ -297,21 +344,21 @@ func (c *Component) LauncherRoutes() {
 				return
 			}
 			c.forgetLauncherSecrets(name) // what was kept of its keys (launcher_secrets.go)
+			c.invalidateGatewayModelRows(name)
 			apierr.WriteJSON(w, map[string]any{"ok": true, "deleted": true})
 			return
 		}
 		// an rc-file launcher, or plain claude (#4384): hidden in Persona, the file is not touched; a start that names it,
-		// or a default that runs it, still runs it. Under the lock, like an import's hiding and a restore.
-		hidden, err := c.readHiddenLaunchers(ctx)
-		if err == nil && !slices.Contains(hidden, name) {
-			err = c.PutSetting(ctx, LaunchersHiddenKey, append(hidden, name))
-		}
+		// or a default that runs it, still runs it. The shared writer takes the same lock as imports and restores.
 		c.models.Mu.Unlock()
-		if err != nil {
-			apierr.Write(w, http.StatusInternalServerError, err)
+		if err := c.updateHiddenLauncher(ctx, name, true); err != nil {
+			status := http.StatusInternalServerError
+			if errors.Is(err, errHiddenLauncherName) {
+				status = http.StatusBadRequest
+			}
+			apierr.Write(w, status, err)
 			return
 		}
-		c.InvalidateLauncherListCache("")
 		apierr.WriteJSON(w, map[string]any{"ok": true, "hidden": true})
 	})
 	// "Test": one real request through the launcher on a machine (default: the assistant's).
@@ -325,8 +372,8 @@ func (c *Component) LauncherRoutes() {
 		defer cancel()
 		provider := ModelProvider{ID: LauncherProvider(name), Kind: "launcher"}
 		for _, l := range c.StoredLaunchers(ctx) {
-			if l.Name == name && l.Kind == "api" {
-				provider.Kind, provider.Model = "api", l.Model
+			if l.Name == name && (l.Kind == "api" || l.Kind == proto.KindFallback) {
+				provider.Kind, provider.Model = l.Kind, l.Model
 				break
 			}
 		}
@@ -348,6 +395,15 @@ func (c *Component) LauncherRoutes() {
 	// "Refresh key": the provider extension is asked again for the launcher's keys that are references (the secret was
 	// rotated in it); until then what is kept answers every use (launcher_secrets.go). Never a value in the answer.
 	c.host.Handle("POST /api/v1/launchers/{name}/refresh-key", c.refreshLauncherKey)
+	c.host.Handle("POST /api/v1/launchers/{name}/refresh-models", func(w http.ResponseWriter, r *http.Request) {
+		ctx := r.Context()
+		l, ok := c.ManagedNamed(ctx, r.PathValue("name"))
+		if !ok || !canSyncGatewayModels(l) {
+			apierr.Write(w, http.StatusNotFound, i18n.Err("assistant-models_launchers.err_no_models"))
+			return
+		}
+		c.writeGatewayLauncherView(w, ctx, l, true)
+	})
 	// What still names a launcher as its own (Model configuration's purposes, extensions' too, scheduled tasks, model
 	// profiles and their tiers), in words, for the hide confirmation (#4661): hiding an rc-file launcher only takes it
 	// out of the pickers, and these keep running on it.
@@ -365,18 +421,14 @@ func (c *Component) LauncherRoutes() {
 		apierr.WriteJSON(w, map[string]any{"uses": append([]string{}, uses...)})
 	})
 	c.host.Handle("POST /api/v1/launchers/{name}/restore", func(w http.ResponseWriter, r *http.Request) {
-		ctx, name := r.Context(), r.PathValue("name")
-		c.models.Mu.Lock() // launchers.hidden changes one at a time (the import, hiding, restoring)
-		hidden, err := c.readHiddenLaunchers(ctx)
-		if err == nil {
-			err = c.PutSetting(ctx, LaunchersHiddenKey, slices.DeleteFunc(hidden, func(n string) bool { return n == name }))
-		}
-		c.models.Mu.Unlock()
-		if err != nil {
-			apierr.Write(w, http.StatusInternalServerError, err)
+		if err := c.updateHiddenLauncher(r.Context(), r.PathValue("name"), false); err != nil {
+			status := http.StatusInternalServerError
+			if errors.Is(err, errHiddenLauncherName) {
+				status = http.StatusBadRequest
+			}
+			apierr.Write(w, status, err)
 			return
 		}
-		c.InvalidateLauncherListCache("")
 		apierr.WriteJSON(w, map[string]any{"ok": true})
 	})
 }
@@ -424,22 +476,29 @@ var ErrUnknownMachine = errors.New("unknown machine")
 // shown on that candidate (the first one it has, in the tier's order; Candidate is its position, 0 the first).
 type PickerTier struct {
 	ModelTier
-	Name      string `json:"name"`
-	Candidate int    `json:"candidate,omitempty"`
+	Name           string   `json:"name"`
+	Candidate      int      `json:"candidate,omitempty"`
+	ResolvedModel  string   `json:"resolved_model,omitempty"`
+	ResolvedEffort string   `json:"resolved_effort,omitempty"`
+	FallbackModels []string `json:"fallback_models,omitempty"`
 }
 
-// PickerTiers are the presets the New Agent form offers on a machine with these launchers: the tiers of the profile
-// in use, by name. Under an explicit ordered policy (or single-candidate tier) each is shown on its first candidate the
+// PickerTiers are the live roles the New Agent form offers on a machine with these launchers, by name. Under an explicit ordered policy (or single-candidate tier) each is shown on its first candidate the
 // machine has; under the default pace policy multi-candidate tiers align with pickTierCandidate's default priority
 // (agy > Claude family > other non-Codex > Codex fallback). Tiers with no candidate the machine has (a direct API
-// provider is in no machine's list) or whose latest check failed are omitted. None when no profile is in use or it
-// cannot be read: the form then has no preset row.
+// provider is in no machine's list) or whose latest check failed are omitted.
 func (s *Component) PickerTiers(ctx context.Context, machine string, launchers []assistantwire.ConfiguredLauncher) (*ModelProfile, []PickerTier) {
-	p, _, err := s.ActiveModelProfile(ctx)
+	return s.pickerTiersForPurpose(ctx, machine, launchers, "")
+}
+
+func (s *Component) pickerTiersForPurpose(ctx context.Context, machine string, launchers []assistantwire.ConfiguredLauncher, purpose string) (*ModelProfile, []PickerTier) {
+	p, err := s.ActiveTiers(ctx)
 	if err != nil || p == nil {
 		return nil, nil
 	}
 	hidden := s.HiddenLaunchers(ctx)
+	stored := s.StoredLaunchers(ctx)
+	decl := s.ExecDecl(ctx)
 	agentByLauncher := make(map[string]string, len(launchers))
 	for _, l := range launchers {
 		if l.Name != "" && agentByLauncher[l.Name] == "" {
@@ -469,6 +528,11 @@ func (s *Component) PickerTiers(ctx context.Context, machine string, launchers [
 			}
 			if slices.Contains(hidden, c.Launcher) {
 				if hiddenList, known, usable := s.hiddenLauncherInventory(ctx, machine, c.Launcher); usable { // hidden still runs (#4661)
+					if purpose == PurposeAgent {
+						if fit, _ := s.MainChatFit(context.WithValue(ctx, InboxAssistantFitKey{}, true), machine, c.Launcher); fit != MainChatFits {
+							continue
+						}
+					}
 					agent := s.CandidateAgentLookup(ctx, machine, hiddenList, known)(c.Launcher)
 					matched = append(matched, matchedCandidate{index: i, cand: c, agent: agent})
 					if t.Policy() == CandidatePolicyOrdered || len(list) <= 1 {
@@ -487,7 +551,27 @@ func (s *Component) PickerTiers(ctx context.Context, machine string, launchers [
 			}, IsRunbookOpsTier(name, t.Description))
 			chosen = ordered[0]
 		}
-		out = append(out, PickerTier{ModelTier: t.On(chosen.cand), Name: name, Candidate: chosen.index})
+		resolvedModel, resolvedEffort := s.ResolveConcreteModelAndEffortOn(ctx, machine, bindingForTierCandidate(chosen.cand), true, stored)
+		resolvedEffort = decl.tierDisplayEffort(machine, chosen.cand, resolvedModel, resolvedEffort)
+		var fallbacks []string
+		for i, c := range list {
+			if i == chosen.index {
+				continue
+			}
+			fbModel, fbEffort := s.ResolveConcreteModelAndEffortOn(ctx, machine, bindingForTierCandidate(c), true, stored)
+			c.Effort = decl.tierDisplayEffort(machine, c, fbModel, fbEffort)
+			if label := formatResolvedCandidateSummary(c, fbModel, c.Effort); label != "" {
+				fallbacks = append(fallbacks, label)
+			}
+		}
+		out = append(out, PickerTier{
+			ModelTier:      t.On(chosen.cand),
+			Name:           name,
+			Candidate:      chosen.index,
+			ResolvedModel:  cmp.Or(resolvedModel, chosen.cand.Model),
+			ResolvedEffort: resolvedEffort,
+			FallbackModels: fallbacks,
+		})
 	}
 	return p, out
 }
@@ -546,8 +630,8 @@ func (c *Component) MachineLauncherRoutes() {
 		switch purpose {
 		case "assistant", PurposeSupervise:
 			if !d.ExternalInventory {
-				// Leave a short window for own-service checks even when the shell uses its full sync timeout.
-				ctx = context.WithValue(ctx, PickerDiscoveryDeadline{}, time.Now().Add(LauncherSyncTimeout+time.Second))
+				// Own-service checks keep a slack past the shell's full sync timeout and the node's held list's slack.
+				ctx = context.WithValue(ctx, PickerDiscoveryDeadline{}, time.Now().Add(LauncherSyncTimeout+2*PickerSlack()))
 			}
 			all, list, unavailable, err = c.AssistantPickerLaunchers(ctx, d, refresh, c.host.RequestLang(r))
 		case "task":
@@ -560,6 +644,18 @@ func (c *Component) MachineLauncherRoutes() {
 				list, err = c.AssistantLaunchersOf(ctx, mid, all)
 				if err == nil {
 					unavailable = c.mainChatUnavailable(ctx, mid, all, list, c.host.RequestLang(r))
+				}
+			}
+		case PurposeAgent:
+			callCtx := ctx
+			if refresh {
+				callCtx = WithLauncherRefresh(ctx)
+			}
+			all, err = c.PickerLaunchersOn(callCtx, mid, "")
+			if err == nil {
+				list, err = c.inboxLaunchersOf(ctx, mid, all)
+				if err == nil {
+					unavailable = c.purposeUnavailable(ctx, mid, PurposeAgent, all, list, c.host.RequestLang(r))
 				}
 			}
 		default:
@@ -591,7 +687,7 @@ func (c *Component) MachineLauncherRoutes() {
 		if purpose == "assistant" {
 			healthKeep = "" // Assistant keeps failed defaults visible in unavailable, never as pickable launchers.
 		}
-		shown, left := c.WithHealth(ctx, mid, list, healthKeep)
+		shown, left := c.WithHealthForPurpose(ctx, d, purpose, list, healthKeep, refresh)
 		if (purpose == "" || purpose == "agent.new") && host == "" {
 			// a default a sign-in check found signed out here is left out above: what a start that keeps the default
 			// runs instead (#24277), the person seeing it before they start
@@ -620,6 +716,9 @@ func (c *Component) MachineLauncherRoutes() {
 		for i, l := range left {
 			left[i].DisplayName = shownName(l.ConfiguredLauncher)
 		}
+		if purpose == "" || purpose == "agent.new" {
+			c.populateDefaultPermissionModes(ctx, mid, d.Reachable, shown, stored)
+		}
 		out := map[string]any{"launchers": shown, "default": def}
 		if purpose == "assistant" {
 			// Match the separate assistant.main request, which resolves the default without a picker list.
@@ -628,24 +727,27 @@ func (c *Component) MachineLauncherRoutes() {
 		if unavailable != nil {
 			out["unavailable"] = unavailable
 		}
-		if purpose == "" || purpose == "agent.new" {
-			// where a start that keeps the default opens, when the computer starts New Agents as Orca chats (#17650)
-			if opens := c.host.OrcaChatDefault(ctx, d, def, r.URL.Query().Get("host")); opens != nil {
-				out["default_opens"] = opens
+		if purpose == "" || purpose == "agent.new" || purpose == PurposeAgent {
+			if purpose == "" || purpose == "agent.new" {
+				// where a start that keeps the default opens, when the computer starts New Agents as Orca chats (#17650)
+				if opens := c.orcaChatDefault(ctx, d, def, r.URL.Query().Get("host")); opens != nil {
+					out["default_opens"] = opens
+				}
 			}
 			usable := make([]assistantwire.ConfiguredLauncher, 0, len(shown))
 			for _, l := range shown {
 				usable = append(usable, l.ConfiguredLauncher)
 			}
-			if p, tiers := c.PickerTiers(ctx, mid, usable); len(tiers) > 0 {
+			if p, tiers := c.pickerTiersForPurpose(ctx, mid, usable, purpose); len(tiers) > 0 {
 				out["tiers"], out["tiers_profile"] = tiers, map[string]string{"id": p.ID, "name": p.Name}
 			}
 		}
-		if purpose == "" || purpose == "agent.new" || purpose == "assistant" || purpose == PurposeSupervise {
+		if purpose == "" || purpose == "agent.new" || purpose == "assistant" || purpose == "task" || purpose == PurposeSupervise || purpose == PurposeAgent {
 			// The launchers whose latest check failed, and the providers left out here for their
 			// own-service rule (#8109), as the main chat's has them: listed off, with why
 			lang := c.host.RequestLang(r)
-			skipped := append(unavailable, UnhealthyUnavailable(lang, textfmt.FirstNonEmpty(d.Name, mid), left)...)
+			skipped := slices.Clone(unavailable)
+			skipped = append(skipped, UnhealthyUnavailable(lang, textfmt.FirstNonEmpty(d.Name, mid), left)...)
 			if purpose == "" || purpose == "agent.new" {
 				skipped = append(skipped, c.ownServiceSkipped(ctx, mid, list, lang)...)
 			}
@@ -677,10 +779,12 @@ func (c *Component) MachineLauncherRoutes() {
 			return
 		}
 		models := c.WithCustomModels(ctx, mid, r.PathValue("name"), res)
+		limits, pending := c.LauncherModelQuotaView(ctx, mid, r.PathValue("name"), models)
 		apierr.WriteJSON(w, struct {
 			proto.LauncherModels
-			UnavailableModels map[string]*time.Time `json:"unavailable_models,omitempty"`
-		}{models, c.LauncherModelQuotaView(ctx, mid, r.PathValue("name"), models)})
+			UnavailableModels  map[string]*time.Time `json:"unavailable_models,omitempty"`
+			PendingQuotaModels []string              `json:"pending_quota_models,omitempty"`
+		}{models, limits, pending})
 	})
 	c.customModelRoutes()
 	c.host.Handle("GET /api/v1/launchers/presets", func(w http.ResponseWriter, r *http.Request) {
@@ -691,7 +795,7 @@ func (c *Component) MachineLauncherRoutes() {
 // pickMachine is the machine to ask about a launcher the machines in has have: want when it has it, else the
 // assistant's, the hub's own, then the others; the first of them online. false when none is.
 func (c *Component) pickMachine(ctx context.Context, has []string, want string) (string, bool) {
-	devices := c.host.Devices(ctx)
+	devices := c.host.DeviceList(ctx)
 	local := ""
 	for _, d := range devices {
 		if d.Kind == "local" {
@@ -716,6 +820,7 @@ func (c *Component) pickMachine(ctx context.Context, has []string, want string) 
 // launcher (pickMachine), and the answer says which. Other providers have no list to ask for: a plugin's comes with
 // it, an API connection has none.
 func (c *Component) providerModels(w http.ResponseWriter, r *http.Request) {
+	extension := r.Header.Get(assistantwire.RoleHeader) == roleExtension
 	ctx, cancel := context.WithTimeout(r.Context(), 70*time.Second)
 	defer cancel()
 	// pickMachine chooses the node to query from a live inventory. WithRequestDeviceMemo also enables WithSettingsMemo.
@@ -738,7 +843,7 @@ func (c *Component) providerModels(w http.ResponseWriter, r *http.Request) {
 		found = true
 		if compat.Source(v.Source) == "persona" { // personad launch runs on every computer in the provider's scope
 			if l, ok := c.ManagedNamed(ctx, name); ok {
-				for _, d := range c.host.Devices(ctx) {
+				for _, d := range c.host.DeviceList(ctx) {
 					if c.ScopeReason(l, d.ID) == "" {
 						has = append(has, d.ID)
 					}
@@ -760,18 +865,30 @@ func (c *Component) providerModels(w http.ResponseWriter, r *http.Request) {
 	}
 	if everywhere {
 		has = has[:0]
-		for _, d := range c.host.Devices(ctx) {
+		for _, d := range c.host.DeviceList(ctx) {
 			has = append(has, d.ID)
 		}
 	}
-	machine, ok := c.pickMachine(ctx, has, r.URL.Query().Get("machine"))
+	wantMachine := r.URL.Query().Get("machine")
+	if extension {
+		wantMachine = "" // The extension gets the default online reader, never a machine of its choosing.
+	}
+	machine, ok := c.pickMachine(ctx, has, wantMachine)
 	if !ok {
 		apierr.Write(w, http.StatusServiceUnavailable, i18n.Err("assistant-models_launchers.err_all_offline"))
 		return
 	}
 	res, err := c.AskLauncherModels(ctx, machine, name, r.URL.Query().Get("refresh") == "1")
 	if err != nil {
+		if extension {
+			writeExtensionModelCatalogError(w, http.StatusBadGateway)
+			return
+		}
 		writeLauncherModelsErr(w, err)
+		return
+	}
+	if extension {
+		apierr.WriteJSON(w, providerModelsForExtension(res))
 		return
 	}
 	apierr.WriteJSON(w, struct {
@@ -787,5 +904,153 @@ func writeLauncherModelsErr(w http.ResponseWriter, err error) {
 		apierr.WriteCode(w, http.StatusNotFound, proto.CodeNodeOutdated, i18n.Err("assistant-models_launchers.err_node_outdated"))
 		return
 	}
+	var re *rpc.Error
+	if errors.As(err, &re) && (re.Code == "internal" || re.Code == "") {
+		if msg := launcherModelHint(i18n.OfWriter(w), re.Message); msg != "" {
+			body := apierr.CallStatusBody(w, http.StatusBadGateway, err)
+			body["user_message"] = msg
+			apierr.WriteBody(w, http.StatusBadGateway, body)
+			return
+		}
+	}
 	apierr.Call(w, err)
+}
+
+// Older companions report these failures as text. Keep arbitrary CLI output out of the picker.
+func launcherModelHint(lang i18n.Lang, message string) string {
+	switch message {
+	case "agy uses a Gemini API key provider but GEMINI_API_KEY is not set for the Persona companion",
+		"GEMINI_API_KEY is not set. Set it on the managed agy launcher or companion.":
+		return i18n.T(lang, "assistant-models_launchers.err_gemini_key")
+	}
+	if status, ok := strings.CutPrefix(message, "Gemini provider model list answered HTTP "); ok {
+		if code, err := strconv.Atoi(status); err == nil && code >= 400 && code <= 599 && len(status) == 3 {
+			return i18n.T(lang, "assistant-models_launchers.err_gemini_http", i18n.Args{"status": status})
+		}
+	}
+	return ""
+}
+
+const claudeSettingsReadTimeout = 2 * time.Second
+
+func isClaudePickerLauncher(l assistantwire.ConfiguredLauncher) bool {
+	if proto.IsExternalLauncher(l.Name) || l.Source == proto.ExternalLauncherSource || l.Source == "claude_desktop" || l.Source == proto.SourceCodexApp {
+		return false
+	}
+	agent := cmp.Or(l.AgentType, l.Agent)
+	return agent == "" || agent == "claude"
+}
+
+func launcherArgsPermissionMode(args []string) string {
+	mode := ""
+	skip := false
+	for i, a := range args {
+		switch {
+		case a == "--":
+			if mode != "" {
+				return mode
+			}
+			if skip {
+				return proto.ModeBypass
+			}
+			return ""
+		case a == "--dangerously-skip-permissions":
+			skip = true
+		case strings.HasPrefix(a, "--permission-mode="):
+			mode = strings.TrimPrefix(a, "--permission-mode=")
+		case a == "--permission-mode" && i+1 < len(args):
+			mode = args[i+1]
+		}
+	}
+	if mode != "" {
+		return mode
+	}
+	if skip {
+		return proto.ModeBypass
+	}
+	return ""
+}
+
+// claudeDefaultModeOn reads permissions.defaultMode from machine's Claude Code settings; returns "" on error or unset.
+func (c *Component) claudeDefaultModeOn(ctx context.Context, mid string) string {
+	readCtx, cancel := context.WithTimeout(ctx, claudeSettingsReadTimeout)
+	defer cancel()
+	var res struct {
+		Settings []struct {
+			Key   string `json:"key"`
+			Value any    `json:"value"`
+		} `json:"settings"`
+	}
+	if err := c.host.Call(readCtx, mid, assistantwire.DeviceClaudeSettings, map[string]any{}, &res); err != nil {
+		return ""
+	}
+	for _, s := range res.Settings {
+		if mode, _ := s.Value.(string); s.Key == proto.ClaudeDefaultModeSetting && slices.Contains(proto.PermissionModes, mode) {
+			return mode
+		}
+	}
+	return ""
+}
+
+// populateDefaultPermissionModes fills DefaultPermissionMode on each launcher so the New Agent dialog shows the mode
+// that "Launcher default" actually runs in. Matches the node's claudeGatewayDefaultMode fallback for Claude gateways
+// without a configured auto-mode classifier server.
+func (c *Component) populateDefaultPermissionModes(ctx context.Context, mid string, reachable bool, shown []LauncherWithHealth, stored []StoredLauncher) {
+	hasClaude := slices.ContainsFunc(shown, func(l LauncherWithHealth) bool {
+		return isClaudePickerLauncher(l.ConfiguredLauncher)
+	})
+	machineClaudeDefault := ""
+	if hasClaude && reachable {
+		machineClaudeDefault = c.claudeDefaultModeOn(ctx, mid)
+	}
+	for i := range shown {
+		l := shown[i].ConfiguredLauncher
+		if isClaudePickerLauncher(l) {
+			var explicitArgMode string
+			var gateway bool
+			var hasAutoServer bool
+			if proto.CanonicalLauncherSource(l.Source) == "persona" {
+				if j := slices.IndexFunc(stored, func(m StoredLauncher) bool { return m.Name == l.Name }); j >= 0 {
+					m := stored[j]
+					explicitArgMode = launcherArgsPermissionMode(m.Args)
+					gateway = !proto.AnthropicAPI(c.effectiveBaseURL(m))
+					if m.EnvSealed != "" {
+						if env, err := c.OpenKey(m.EnvSealed); err == nil {
+							if v, ok := EnvValue(env, "CLAUDE_CODE_AUTO_MODE_SERVER"); ok && strings.TrimSpace(v) != "" {
+								hasAutoServer = true
+							}
+						}
+					}
+				}
+			} else if strings.TrimSpace(l.BaseURL) != "" {
+				gateway = !proto.AnthropicAPI(l.BaseURL)
+			}
+			switch {
+			case explicitArgMode != "" && slices.Contains(proto.PermissionModes, explicitArgMode):
+				shown[i].DefaultPermissionMode = explicitArgMode
+			case gateway && !hasAutoServer:
+				if machineClaudeDefault != "" && machineClaudeDefault != "auto" {
+					shown[i].DefaultPermissionMode = machineClaudeDefault
+				} else {
+					shown[i].DefaultPermissionMode = proto.ModeDefault
+				}
+			case machineClaudeDefault != "":
+				shown[i].DefaultPermissionMode = machineClaudeDefault
+			}
+			continue
+		}
+		if modes := l.PermissionModes.List(); len(modes) == 1 {
+			shown[i].DefaultPermissionMode = modes[0]
+			continue
+		}
+		agent := cmp.Or(l.AgentType, l.Agent)
+		switch agent {
+		case "agy":
+			shown[i].DefaultPermissionMode = proto.ModeBypass
+		case "cursor":
+			shown[i].DefaultPermissionMode = c.CursorDefaultPermissionMode(ctx)
+		case "codex", "traex":
+			shown[i].DefaultPermissionMode = proto.ModeDefault
+		}
+	}
 }

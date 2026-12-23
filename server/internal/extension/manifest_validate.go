@@ -18,6 +18,10 @@ import (
 // Validate checks everything a manifest can be checked for on its own (docs/plans/plan-extensions.md "Key decisions"). What depends on
 // the hub (the platform's command, engines, ids other plugins use) is the registry's.
 func (m *Manifest) Validate() error {
+	return m.validate(admitPackage)
+}
+
+func (m *Manifest) validate(installed bool) error {
 	var errs []error
 	bad := func(format string, args ...any) { errs = append(errs, fmt.Errorf(format, args...)) }
 	if m.ManifestVersion != ManifestVersion {
@@ -40,8 +44,21 @@ func (m *Manifest) Validate() error {
 	if err := checkTags(m.Tags); err != nil {
 		bad("tags: %v", err)
 	}
+	for _, category := range m.Categories {
+		if slug := category.String(); !categorySlugPattern.MatchString(slug) {
+			errs = append(errs, i18n.Err("extension-catalog.invalid_slug", i18n.Args{"slug": slug}))
+		}
+	}
 	if err := m.Clients.check(wire.Platforms); err != nil {
 		bad("clients: %v", err)
+	}
+	for index, declaration := range m.ConversationScopes {
+		if _, err := m.conversationScope(declaration); err != nil {
+			bad("conversation_scopes[%d]: %v", index, err)
+		}
+		if slices.ContainsFunc(m.ConversationScopes[:index], func(earlier wire.ConversationScope) bool { return earlier.ID == declaration.ID }) {
+			bad("conversation_scopes: %q twice", declaration.ID)
+		}
 	}
 	if m.Engines.Persona != "" {
 		if _, err := ParseRange(m.Engines.Persona); err != nil {
@@ -87,6 +104,9 @@ func (m *Manifest) Validate() error {
 		}
 		if (u.Prepare || u.HealthCheck) && !m.Runtime.SpeaksRPC() {
 			bad("upgrade.prepare and upgrade.health_check need a runtime that speaks the protocol")
+		}
+		if u.WriterDrain && !m.Runtime.SpeaksRPC() && !m.Node.SpeaksRPC() {
+			bad("upgrade.writer_drain needs a runtime that speaks the protocol")
 		}
 	}
 	for _, name := range sortedKeys(m.Contributes) {
@@ -199,6 +219,20 @@ func (m *Manifest) Validate() error {
 				}
 			}
 		}
+		if name == "deployment_verifiers" {
+			// One (environment, repository) or (environment, host) pair is one verifier's, within a manifest as
+			// across extensions (claimClashes).
+			claimed := map[string]string{}
+			for _, it := range m.DeploymentVerifiers() {
+				cid := string(it.ID)
+				for _, scope := range deploymentVerifierScopeKeys(it) {
+					if other, ok := claimed[scope]; ok && other != cid {
+						bad("contributes.deployment_verifiers: scope %q is in both %s and %s", formatDeploymentScope(scope), other, cid)
+					}
+					claimed[scope] = cid
+				}
+			}
+		}
 		if name == "memory_sources" && len(items) > 1 {
 			bad("contributes.memory_sources: one per extension")
 		}
@@ -230,6 +264,9 @@ func (m *Manifest) Validate() error {
 				bad("contributes.ui: %v", err)
 			}
 			for i, u := range uis {
+				if !installed && !u.WebBundle.withinBudget() {
+					errs = append(errs, webPackageError("page_limit", u.WebBundleDir()))
+				}
 				if u.Placement == "launcher_section" && !m.Permissions.LauncherKeys {
 					bad("contributes.ui: %s sits on launchers' pages and reaches their gateways: permissions.launcher_keys", u.ID)
 				}
@@ -290,6 +327,9 @@ func (m *Manifest) Validate() error {
 	var entryLists []Field
 	if schema, err := ParseSchema(m.Configuration); err == nil {
 		entryLists = schema.EntryListFields()
+		if err := m.checkSpeechProvider(schema); err != nil {
+			errs = append(errs, err)
+		}
 	}
 	if len(m.Secrets)+len(entryLists) > SecretsMost {
 		bad("secrets: more than %d fixed and entry-list declarations", SecretsMost)
@@ -445,6 +485,11 @@ func (r *NodeRuntime) validate(m *Manifest) []error {
 			bad("node.permissions.network: %q is not a host name (lowercase, no scheme, port or path; *. allowed first)", h)
 		}
 	}
+	// agent_runtimes hands the program a relay to the machine's runtime socket, so it must be a real packaged program
+	// with a per-platform command the node can start; a built-in or commandless node cannot own that relay.
+	if r.Permissions.AgentRuntimes && (r.Builtin() || len(r.Command.ByPlatform) == 0) {
+		bad("node.permissions.agent_runtimes: requires a legal node.command with one program per platform (not builtin)")
+	}
 	f := m.NodeMachines()
 	switch {
 	case r.Machines == "":
@@ -478,6 +523,11 @@ func checkCommandPath(p string) error {
 // the old way, configuration properties that look like secrets.
 func (m *Manifest) Lint() []string {
 	var out []string
+	for _, item := range m.WebBundleItems() {
+		if !item.WebBundle.withinBudget() {
+			out = append(out, webPackageError("page_limit", item.WebBundleDir()).Error())
+		}
+	}
 	for _, name := range sortedKeys(m.Contributes) {
 		if _, ok := ItemOf(name); !ok {
 			out = append(out, i18n.T(i18n.En, "extension-status.unknown_point", i18n.Args{"name": name}))
@@ -499,7 +549,7 @@ func (m *Manifest) Lint() []string {
 			if looksSecret(f.Name) {
 				out = append(out, i18n.T(i18n.En, "extension-status.plaintext_secret", i18n.Args{"name": f.Name}))
 			}
-			if f.EntryList() {
+			if f.EntryList() || f.ObjectList() {
 				for _, sub := range f.Items.Fields {
 					if looksSecret(sub.Name) {
 						out = append(out, i18n.T(i18n.En, "extension-status.plaintext_secret", i18n.Args{"name": f.Name + "[]." + sub.Name}))

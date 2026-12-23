@@ -10,7 +10,6 @@ import (
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -93,8 +92,8 @@ type Host interface {
 	// OverviewDigest is the server-owned read-only projection consumed by overviewcard.
 	OverviewDigest(ctx context.Context, axis string, limit int) (assistantwire.OverviewDigest, error)
 	FeishuCardChartsEnabled(ctx context.Context) bool
-	// SecondOpinion returns the opt-in second-opinion port while the second-opinion module is loaded; nil otherwise.
-	SecondOpinion() modapi.SecondOpinionPort
+	// SecondOpinion returns the card client for the installed review extension.
+	SecondOpinion() assistantwire.CardReview
 	FleetReady() bool
 	// InboxDone files an item (dismissed: muted along with it); InboxMute mutes what is tagged tag = value in source.
 	InboxDone(ctx context.Context, id string, dismissed bool) error
@@ -120,7 +119,8 @@ type Host interface {
 	SessionExists(ctx context.Context, machine, session string) bool
 	TargetLabel(ctx context.Context, t assistantwire.ChatTarget) string
 	Allowed(l i18n.Lang, f assistantwire.FeishuFeatures, t assistantwire.ChatTarget) error
-	StartRun(ctx context.Context, rt assistantwire.ChatResolved, t assistantwire.ChatTarget, messageID, text string, images []proto.Image, probe, reaction string, ext map[string]string) error
+	StartRun(ctx context.Context, rt assistantwire.ChatResolved, t assistantwire.ChatTarget, messageID, text string, images []proto.Image, probe, reaction string, ext map[string]string, start *proto.ExecutionSpec) error
+	PVactKey(ctx context.Context) []byte
 	Hello(ctx context.Context) assistantwire.Hello
 	// AnswerLanguage is the language a prompt asks the answer in, for the owner's locale ("" for the default).
 	AnswerLanguage(locale string) string
@@ -161,12 +161,10 @@ type Host interface {
 	FeishuRuns() int
 	VisiblePending() []proto.Interaction
 	PendingQuestion(ix proto.Interaction) string
-	// MainChat is the main conversation and the machine it runs on ("" without one); MainModel what it runs on now.
+	// MainChat is the main conversation and the machine it runs on ("" without one).
 	MainChat(ctx context.Context) (main, machine string)
-	MainModel(ctx context.Context, machine, main string, l i18n.Lang) (launcher, model, effort string, err error)
-	LauncherModels(ctx context.Context, machine, launcher string) (proto.LauncherModels, error)
-	ListsModel(res proto.LauncherModels, model string) bool
-	PickModel(ctx context.Context, main, machine string, pick proto.ModelPick, l i18n.Lang) error
+	SessionModelCatalog(context.Context, assistantwire.ChatModelQuery) (assistantwire.ChatModelCatalog, error)
+	SwitchSessionModel(context.Context, assistantwire.ChatModelSwitchReq) (assistantwire.ChatModelSwitchResult, error)
 
 	// The cards' presses and typed answers (card_actions.go, text_answer.go): an interaction answered, closed or
 	// asked about, a card's words, a decision or acceptance pressed (kind is the toast's), a later question handled,
@@ -174,7 +172,7 @@ type Host interface {
 	EndedText(l i18n.Lang, status, fallback string) string
 	ResolutionText(l i18n.Lang, ix proto.Interaction, r proto.Resolution) string
 	ResolveInteraction(ctx context.Context, id string, r proto.Resolution, action string) (bool, error)
-	ResolveInteractionAt(ctx context.Context, id string, r proto.Resolution, action string, expected *time.Time) (bool, error)
+	ResolveInteractionAt(ctx context.Context, id string, r proto.Resolution, action string, expected *time.Time) (assistantwire.InteractionResolveReceipt, error)
 	ValidateClarifyQuestion(text string) error
 	ClarifyInteraction(ctx context.Context, id, question, clientMsgID, action, chatID, messageID string) (bool, error)
 	ClarifyInteractionAt(ctx context.Context, id, question, clientMsgID, action, chatID, messageID string, expected *time.Time) (bool, error)
@@ -249,6 +247,9 @@ type Layer struct {
 	// per-conversation scheduled-task digest coalescer (Feishu-PR1). Both share keyedCoalescer.
 	done  *keyedCoalescer[agentDigestEntry]
 	tasks *keyedCoalescer[taskDigestEntry]
+	// blocks coalesces repeated identical Blocked/AwaitsReply agent_done cards into one editable
+	// per-session card (the highest-ROI Feishu noise path).
+	blocks *blockCoalescer
 }
 
 // New is the layer of one manager's host.
@@ -256,6 +257,7 @@ func New(h Host) *Layer {
 	l := &Layer{h: h, turns: newTurns(h)}
 	l.done = newKeyedCoalescer[agentDigestEntry](digestWindow, digestRenotify, digestMost, agentDigestDriver{l: l})
 	l.tasks = newKeyedCoalescer[taskDigestEntry](digestWindow, digestRenotify, digestMost, taskDigestDriver{l: l})
+	l.blocks = newBlockCoalescer(l)
 	// Same turn replayed (mirror retry/redrive) counts once per task window via turn.Turn.
 	l.tasks.dedupKey = func(e taskDigestEntry) string { return e.turnID }
 	return l
@@ -289,7 +291,7 @@ func (l *Layer) Reply(ctx context.Context, to assistantwire.ChannelTarget, reply
 
 // AnswerCards lays out an answer as the bot's cards, each with the text it goes as when the card is refused.
 func (l *Layer) AnswerCards(lang i18n.Lang, name func(*url.URL) string, answer string, quiet bool, steps []string, foot string) ([]*botcard.Card, []string) {
-	return answerCardParts(answerCards(lang, name, answer, quiet, steps, foot))
+	return answerCardParts(answerCards(context.Background(), lang, name, answer, quiet, steps, foot, nil, nil))
 }
 
 func answerCardParts(acs []botAnswerCard) ([]*botcard.Card, []string) {
@@ -379,6 +381,12 @@ func (l *Layer) Message(ctx context.Context, p assistantwire.FeishuMessage) erro
 	return l.chat().FeishuMessage(ctx, p)
 }
 
+// Menu takes the owner's press on the bot's menu (feishu.menu): in line with the messages, once, and in the
+// background (menu.go).
+func (l *Layer) Menu(ctx context.Context, p assistantwire.FeishuMenu) error {
+	return l.chat().FeishuMenu(ctx, p)
+}
+
 // Action answers a press of one of the bot's cards (feishu.card_action, or a companion's); action is the owner's
 // action for the card it presses.
 func (l *Layer) Action(ctx context.Context, a *botcard.CardAction, action string) *botcard.CardResponse {
@@ -461,8 +469,8 @@ func (l *Layer) Book(ctx context.Context, f func(assistantwire.ChatBook)) {
 func (l *Layer) AskAnnounced(ix proto.Interaction) { l.chat().feishuInteraction(ix) }
 
 // AskPost posts ix's card whatever the cards switches say, once, unless it ended meanwhile.
-func (l *Layer) AskPost(ctx context.Context, ix proto.Interaction) {
-	l.chat().postInteractionCard(ctx, ix)
+func (l *Layer) AskPost(ctx context.Context, ix proto.Interaction) error {
+	return l.chat().postInteractionCard(ctx, ix)
 }
 
 // AskWanted: the bot posts a card for ix when it is announced.

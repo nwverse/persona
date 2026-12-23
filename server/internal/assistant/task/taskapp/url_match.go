@@ -10,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/repositorywire"
 )
 
 var (
@@ -44,7 +45,9 @@ func GitHubRef(repo string, n uint64) string {
 	return "github.com/" + strings.ToLower(repo) + "#" + strconv.FormatUint(n, 10)
 }
 
-// InboxLinkRef normalizes a URL for deterministic Inbox-to-Task matching.
+// InboxLinkRef normalizes a URL for deterministic Inbox-to-Task matching: a GitHub PR or issue by its repository and
+// number (they share one sequence), any other PR, MR or issue as its NormalizeTaskLinkURL root, lower case, so a
+// comment anchor, query, trailing slash, page below it or case changes nothing.
 func InboxLinkRef(raw string) (string, string) {
 	u, err := url.Parse(strings.TrimRight(raw, ".,;:!?)]}，。；：！）》」』")) // i18n-ignore: URL punctuation, not displayed text
 	if err != nil || u.Host == "" || u.User != nil || u.Scheme != "http" && u.Scheme != "https" {
@@ -52,23 +55,90 @@ func InboxLinkRef(raw string) (string, string) {
 	}
 	path := strings.Trim(u.EscapedPath(), "/")
 	parts := strings.Split(path, "/")
-	github := strings.EqualFold(u.Hostname(), "github.com")
-	if (len(parts) == 4 || github && len(parts) > 4) && parts[0] != "" && parts[1] != "" && (parts[2] == "pull" || parts[2] == "issues") {
-		if n, err := strconv.ParseUint(parts[3], 10, 64); err == nil && n != 0 {
-			kind := "issue"
-			if parts[2] == "pull" {
-				kind = "pull_request"
-			}
-			if github {
+	if host := strings.ToLower(u.Hostname()); (host == "github.com" || host == "www.github.com") && len(parts) >= 4 && parts[0] != "" && parts[1] != "" {
+		if kind := map[string]string{"pull": "pull_request", "issues": "issue"}[strings.ToLower(parts[2])]; kind != "" {
+			if n, err := strconv.ParseUint(parts[3], 10, 64); err == nil && n != 0 {
 				return GitHubRef(parts[0]+"/"+parts[1], n), kind
 			}
-			return strings.ToLower(u.Host) + "/" + strings.Join(parts[:3], "/") + "/" + strconv.FormatUint(n, 10), kind
 		}
 	}
 	if canonical, kind, ok := NormalizeTaskLinkURL(raw); ok {
-		return canonical, kind
+		return strings.ToLower(canonical), kind
 	}
 	return u.Scheme + "://" + strings.ToLower(u.Host) + "/" + path, ""
+}
+
+// ForwardSourceLinks is the ForwardLink of each object link an Inbox item carries, once each: its connector's links, and
+// the GitHub PR or issue its mail's Message-ID names.
+func ForwardSourceLinks(connectorLinks []string, mailMessageID string) []string {
+	var links []string
+	if m := githubMailMessageIDRe.FindStringSubmatch(mailMessageID); m != nil {
+		connectorLinks = append(connectorLinks, fmt.Sprintf("https://github.com/%s/%s/%s", m[1], strings.ToLower(m[2]), m[3]))
+	}
+	for _, raw := range connectorLinks {
+		if key := ForwardLink(raw); key != "" && !slices.Contains(links, key) {
+			links = append(links, key)
+		}
+	}
+	return links
+}
+
+// PRKey is the one comparison key of a pull or merge request (NormalizePRURL's): the same for its comment anchors,
+// query, trailing slash, the pages below it (/files, /diffs, /commits…) and the case of its host and path; "" when raw
+// names no PR or MR.
+func PRKey(raw string) string {
+	if canonical, kind, ok := NormalizeTaskLinkURL(raw); ok && kind == "pull_request" {
+		return strings.ToLower(canonical)
+	}
+	return ""
+}
+
+// PRKeys is the PRKey of each link in raws that names a PR or MR, once each.
+func PRKeys(raws []string) []string {
+	var keys []string
+	for _, raw := range raws {
+		if key := PRKey(raw); key != "" && !slices.Contains(keys, key) {
+			keys = append(keys, key)
+		}
+	}
+	return keys
+}
+
+// InboxItemPRs is which pull or merge requests an Inbox item is about, as PRKey keys. An item about one object decides
+// by it alone, own reporting whether that object is a PR: the first of its connector's links (its address, its open
+// link, then its object, MR and PR tags) naming a PR, MR or issue, or for a mail with no connector the GitHub PR or
+// issue its Message-ID names. Only an item about no such object counts the PRs and MRs its mail text links, all of
+// them; a link in the text never moves an item about one object.
+func InboxItemPRs(connectorLinks []string, mailMessageID string, mailTexts []string) (prs []string, own bool) {
+	if m := githubMailMessageIDRe.FindStringSubmatch(mailMessageID); m != nil {
+		connectorLinks = append(connectorLinks, fmt.Sprintf("https://github.com/%s/%s/%s", m[1], strings.ToLower(m[2]), m[3]))
+	}
+	for _, raw := range connectorLinks {
+		if canonical, kind, ok := NormalizeTaskLinkURL(raw); ok && kind == "pull_request" {
+			return []string{strings.ToLower(canonical)}, true
+		} else if ok {
+			return nil, false // an issue's thread is the issue's
+		}
+	}
+	for _, text := range mailTexts {
+		prs = append(prs, inboxTaskURLRe.FindAllString(text, -1)...)
+	}
+	return PRKeys(prs), false
+}
+
+// WaitsOnPR says a task whose wait (its parked or runtime wait link) is wait waits on one of prs, the PRs an Inbox item
+// of kind kind is about (InboxItemPRs): a PR it has not made a reference or removed (excluded, by PRKey). A merge
+// conflict notice is never a wait's: it is the delivering task's alone.
+func WaitsOnPR(wait, kind string, prs []string, excluded map[string]bool) bool {
+	pr := PRKey(wait)
+	return kind != "review_conflict" && slices.Contains(prs, pr) && !WaitExcluded(wait, excluded)
+}
+
+// WaitExcluded says wait names a PR its task made a reference or removed (excluded, by PRKey): nothing reaches the
+// task through that wait. A wait on anything else is never excluded.
+func WaitExcluded(wait string, excluded map[string]bool) bool {
+	pr := PRKey(wait)
+	return pr != "" && excluded[pr]
 }
 
 // InboxRefs reads normalized task references from prose.
@@ -100,137 +170,31 @@ func InboxBareRefs(text string) []uint64 {
 
 // IsValidGitHubSegment reports whether a decoded GitHub owner or repository segment is safe and valid.
 func IsValidGitHubSegment(s string) bool {
-	if s == "" || s == "." || s == ".." {
-		return false
-	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' {
-			continue
-		}
-		return false
-	}
-	return true
+	return repositorywire.IsValidGitHubSegment(s)
 }
 
 // NormalizeGitHubTaskURL normalizes a GitHub PR or Issue URL to canonical form.
 func NormalizeGitHubTaskURL(raw string) (canonical, kind string, ok bool) {
-	trimmed := strings.TrimSpace(raw)
-	trimmed = strings.TrimRight(trimmed, ".,;:!?)]}>\"'，。；：！）》」』") // i18n-ignore: URL punctuation, not displayed text
-	u, err := url.Parse(trimmed)
-	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.User != nil {
-		return "", "", false
-	}
-	host := strings.ToLower(u.Hostname())
-	if host != "github.com" && host != "www.github.com" {
-		return "", "", false
-	}
-	rawParts := strings.Split(strings.Trim(u.EscapedPath(), "/"), "/")
-	if len(rawParts) < 4 {
-		return "", "", false
-	}
-	parts := make([]string, len(rawParts))
-	for i, rawSeg := range rawParts {
-		dec, err := url.PathUnescape(rawSeg)
-		if err != nil || dec == "" || strings.ContainsAny(dec, "/\\\x00") {
-			return "", "", false
-		}
-		parts[i] = dec
-	}
-	owner, repo := strings.ToLower(parts[0]), strings.ToLower(parts[1])
-	if !IsValidGitHubSegment(owner) || !IsValidGitHubSegment(repo) {
-		return "", "", false
-	}
-	seg := strings.ToLower(parts[2])
-	n, err := strconv.ParseUint(parts[3], 10, 64)
-	if err != nil || n == 0 {
-		return "", "", false
-	}
-	switch seg {
-	case "pull":
-		if len(parts) > 4 {
-			switch strings.ToLower(parts[4]) {
-			case "files", "commits", "checks", "changes":
-			default:
-				return "", "", false
-			}
-		}
-		return fmt.Sprintf("https://github.com/%s/%s/pull/%d", owner, repo, n), "pull_request", true
-	case "issues":
-		if len(parts) != 4 {
-			return "", "", false
-		}
-		return fmt.Sprintf("https://github.com/%s/%s/issues/%d", owner, repo, n), "issue", true
-	default:
-		return "", "", false
-	}
+	return repositorywire.NormalizeGitHubTaskURL(raw)
 }
 
 // GitHubCanonicalRepoNum extracts "owner/repo#num" from a canonical GitHub PR/Issue URL.
 func GitHubCanonicalRepoNum(canonical string) string {
-	rest, ok := strings.CutPrefix(canonical, "https://github.com/")
-	if !ok {
+	parsed, err := url.Parse(canonical)
+	if err != nil {
 		return ""
 	}
-	parts := strings.Split(rest, "/")
-	if len(parts) != 4 {
+	root, _, rootPath := repositorywire.GitHubTaskRoot(parsed)
+	if !rootPath || root != canonical {
 		return ""
 	}
+	parts := strings.Split(strings.TrimPrefix(parsed.Path, "/"), "/")
 	return parts[0] + "/" + parts[1] + "#" + parts[3]
 }
 
 // NormalizeTaskLinkURL normalizes a PR, MR, or Issue URL across supported code hosts.
 func NormalizeTaskLinkURL(raw string) (canonical, kind string, ok bool) {
-	if canonical, kind, ok := NormalizeGitHubTaskURL(raw); ok {
-		return canonical, kind, true
-	}
-	trimmed := strings.TrimSpace(raw)
-	trimmed = strings.TrimRight(trimmed, ".,;:!?)]}>\"'，。；：！）》」』") // i18n-ignore: URL punctuation, not displayed text
-	if trimmed == "" || len(trimmed) > 2048 {
-		return "", "", false
-	}
-	u, err := url.Parse(trimmed)
-	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.User != nil || u.Host == "" {
-		return "", "", false
-	}
-	u.RawQuery, u.ForceQuery = "", false
-	u.Fragment, u.RawFragment = "", ""
-	if strings.EqualFold(u.Hostname(), "www.gitlab.com") && u.Port() == "" {
-		u.Host = "gitlab.com"
-	}
-	u.Path = strings.TrimRight(u.Path, "/")
-	if u.RawPath != "" {
-		u.RawPath = strings.TrimRight(u.RawPath, "/")
-	}
-	if _, link, err := repository.ParseTaskLink(u.String()); err == nil {
-		return link.CanonicalURL, link.Kind, true
-	}
-	if u.RawPath != "" {
-		return "", "", false
-	}
-	parts := strings.Split(strings.TrimPrefix(u.Path, "/"), "/")
-	for i := len(parts) - 1; i >= 3; i-- {
-		seg := strings.ToLower(parts[i-1])
-		switch seg {
-		case "merge_requests", "pulls", "pull-requests", "pull":
-		default:
-			continue
-		}
-		if _, err := strconv.ParseUint(parts[i], 10, 64); err != nil {
-			continue
-		}
-		if i+1 < len(parts) {
-			switch strings.ToLower(parts[i+1]) {
-			case "diffs", "diff", "commits", "pipelines", "checks", "changes", "files", "overview", "activity", "notes":
-				u.Path = "/" + strings.Join(parts[:i+1], "/")
-				if _, link, err := repository.ParseTaskLink(u.String()); err == nil {
-					return link.CanonicalURL, link.Kind, true
-				}
-			}
-		}
-		break
-	}
-	return "", "", false
+	return repositorywire.NormalizeTaskLinkURL(raw)
 }
 
 // NormalizePRURL canonicalizes a pull-request or merge-request URL for triage and status comparisons,

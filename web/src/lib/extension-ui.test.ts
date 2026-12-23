@@ -1,9 +1,14 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { currentLanguage, initI18n } from "../i18n";
 import { ApiError } from "./api";
 import {
-  actUI, applyBadge, askText, barSpans, blocks, chartExtent, compactNumber, composeText, edgeLabels, extensionSettingsIntent, extensionTrackRoute, fieldValues, inboxItemPlace, inboxSourceItem, isHttps, isUnsupported, labelWidth, linear, niceTicks, numberProblem, outcome,
-  percent, placesOf, pointText, readView, refreshDelay, renderUI, seriesColors, stackedShare, submitValues, thinLabels, toneOf, uiContext, uiIcon, uiPlaces, UI_VERSION, type UIPlace, type UIView,
+  actUI, applyBadge, askText, composeText, extensionSettingsIntent, extensionTrackRoute, fieldValues, inboxItemPlace, inboxSourceItem, isUnsupported, outcome,
+  placesOf, readView, refreshDelay, renderUI, submitValues, toneOf, uiContext, uiIcon, uiPlaces, UI_VERSION, type UIPlace, type UIView,
 } from "./extension-ui";
+import {
+  barSpans, blocks, chartExtent, compactNumber, edgeLabels, isHttps, labelWidth, linear, niceTicks, numberProblem, percent, pointText, seriesColors,
+  stackedShare, thinLabels,
+} from "./extension-ui-presentation";
 
 // The hub's features as the extension routes read them (lib/extension-api.ts): a hub with the new routes, unless a test
 // says otherwise.
@@ -175,11 +180,21 @@ describe("UI 版本 2：上下文", () => {
   it("says where it is drawn, for whom: time zone, language, platform, version", () => {
     vi.stubGlobal("navigator", { language: "zh-CN" });
     const c = uiContext({ machine: "m1", size: "compact" });
-    expect(c).toMatchObject({ platform: "web", ui_version: UI_VERSION, locale: "zh-CN", machine: "m1", size: "compact" });
-    expect(UI_VERSION).toBe(15);
+    expect(c).toMatchObject({ platform: "web", ui_version: UI_VERSION, locale: currentLanguage(), machine: "m1", size: "compact" });
+    expect(UI_VERSION).toBe(18);
     expect(c.tz).toBe(Intl.DateTimeFormat().resolvedOptions().timeZone);
     expect(uiContext()).not.toHaveProperty("launcher");
     expect(uiContext({ launcher: "work" }).launcher).toBe("work");
+  });
+  it("sends the app language instead of navigator.language in context.locale", async () => {
+    const prev = currentLanguage();
+    vi.stubGlobal("navigator", { language: "zh-CN" });
+    try {
+      await initI18n("en");
+      expect(uiContext().locale).toBe("en");
+    } finally {
+      await initI18n(prev);
+    }
   });
   it("negotiates the Web platform inside Electron and preserves the legacy render context (#13020)", async () => {
     vi.stubGlobal("window", { personaDesktop: {} });

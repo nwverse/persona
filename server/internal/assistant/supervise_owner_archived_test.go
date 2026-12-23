@@ -8,9 +8,18 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+func reviewOwnerDelivery(t *testing.T, s *Service, todo Todo, field string) error {
+	t.Helper()
+	_, err := s.runTool(t.Context(), "server", todo.Origin, "task_review", reviewRaw(t, todo.ID, map[string]any{
+		"verdict": reviewAccepted, field: investigationAnswer,
+	}))
+	return err
+}
 
 func archivedOwnerAliasRow(agent TodoAgent, session string) proto.Session {
 	row := proto.Session{
@@ -24,11 +33,7 @@ func archivedOwnerAliasRow(agent TodoAgent, session string) proto.Session {
 func TestOwnerResultArchivedAgent(t *testing.T) {
 	t.Run("closed transcript accepts in cardless original supervision round", func(t *testing.T) {
 		s, _, _, todo, at := archivedOwnerDeliveryTask(t, true)
-		_, err := s.runTool(t.Context(), "server", todo.Origin, "task_review", reviewRaw(t, todo.ID, map[string]any{
-			"verdict": reviewAccepted,
-			"note":    investigationAnswer,
-		}))
-		if err != nil {
+		if err := reviewOwnerDelivery(t, s, todo, "note"); err != nil {
 			t.Fatalf("the independently proven archived result must accept: %v", err)
 		}
 		assertOwnerResultClosed(t, s, todo.ID, assistantwire.TodoPhaseDone)
@@ -36,16 +41,13 @@ func TestOwnerResultArchivedAgent(t *testing.T) {
 	})
 
 	t.Run("closed transcript after compaction accepts", func(t *testing.T) {
-		s, f, todo, at := ownerDeliveryTask(t, nil)
+		devs := newOwnerDeliveryDevs()
+		s, f, todo, at := ownerDeliveryTaskWithDevs(t, nil, devs)
 		installCompactTailPoison(t, s, f, todo, at, compactMetaTail(at)...)
-		archiveOwnerDeliveryWorker(s, true)
+		archiveOwnerDeliveryWorker(devs, true)
 		ownerDeliveryHistory(f, todo.Origin, ownerDeliveryInput(at.Add(time.Nanosecond), true))
 
-		_, err := s.runTool(t.Context(), "server", todo.Origin, "task_review", reviewRaw(t, todo.ID, map[string]any{
-			"verdict": reviewAccepted,
-			"reason":  investigationAnswer,
-		}))
-		if err != nil {
+		if err := reviewOwnerDelivery(t, s, todo, "reason"); err != nil {
 			t.Fatalf("an archived worker with only a compaction tail must accept: %v", err)
 		}
 		assertOwnerResultClosed(t, s, todo.ID, assistantwire.TodoPhaseDone)
@@ -56,14 +58,10 @@ func TestOwnerResultArchivedAgent(t *testing.T) {
 		s, _, devs, todo, _ := archivedOwnerDeliveryTask(t, true)
 		agent := todo.Agents[0]
 		devs.setSessions(agent.MachineID, []proto.Session{archivedOwnerAliasRow(agent, "pane-alias-live")})
-		if physicalSessionUnlisted(devs, agent.MachineID, agent.SessionID) {
+		if logicalhistory.PhysicalSessionUnlisted(devs, agent.MachineID, agent.SessionID) {
 			t.Fatal("an alias-only live row must not count as an unlisted archived session")
 		}
-		_, err := s.runTool(t.Context(), "server", todo.Origin, "task_review", reviewRaw(t, todo.ID, map[string]any{
-			"verdict": reviewAccepted,
-			"note":    investigationAnswer,
-		}))
-		assertOwnerResultRefused(t, s, todo.ID, err)
+		assertOwnerResultRefused(t, s, todo.ID, reviewOwnerDelivery(t, s, todo, "note"))
 	})
 
 	t.Run("live probe rediscovering alias refuses", func(t *testing.T) {
@@ -78,12 +76,7 @@ func TestOwnerResultArchivedAgent(t *testing.T) {
 			return map[string]any{}, nil
 		}
 		devs.mu.Unlock()
-
-		_, err := s.runTool(t.Context(), "server", todo.Origin, "task_review", reviewRaw(t, todo.ID, map[string]any{
-			"verdict": reviewAccepted,
-			"note":    investigationAnswer,
-		}))
-		assertOwnerResultRefused(t, s, todo.ID, err)
+		assertOwnerResultRefused(t, s, todo.ID, reviewOwnerDelivery(t, s, todo, "note"))
 	})
 
 	t.Run("alias fork refuses", func(t *testing.T) {
@@ -102,12 +95,7 @@ func TestOwnerResultArchivedAgent(t *testing.T) {
 			return map[string]any{}, nil
 		}
 		devs.mu.Unlock()
-
-		_, err := s.runTool(t.Context(), "server", todo.Origin, "task_review", reviewRaw(t, todo.ID, map[string]any{
-			"verdict": reviewAccepted,
-			"note":    investigationAnswer,
-		}))
-		assertOwnerResultRefused(t, s, todo.ID, err)
+		assertOwnerResultRefused(t, s, todo.ID, reviewOwnerDelivery(t, s, todo, "note"))
 	})
 
 	t.Run("alias reappearing before commit refuses final guard", func(t *testing.T) {
@@ -137,21 +125,12 @@ func TestOwnerResultArchivedAgent(t *testing.T) {
 			return map[string]any{}, nil
 		}
 		devs.mu.Unlock()
-
-		_, err := s.runTool(t.Context(), "server", todo.Origin, "task_review", reviewRaw(t, todo.ID, map[string]any{
-			"verdict": reviewAccepted,
-			"note":    investigationAnswer,
-		}))
-		assertOwnerResultRefused(t, s, todo.ID, err)
+		assertOwnerResultRefused(t, s, todo.ID, reviewOwnerDelivery(t, s, todo, "note"))
 	})
 
 	t.Run("offline machine refuses", func(t *testing.T) {
 		s, _, _, todo, _ := archivedOwnerDeliveryTask(t, false)
-		_, err := s.runTool(t.Context(), "server", todo.Origin, "task_review", reviewRaw(t, todo.ID, map[string]any{
-			"verdict": reviewAccepted,
-			"note":    investigationAnswer,
-		}))
-		assertOwnerResultRefused(t, s, todo.ID, err)
+		assertOwnerResultRefused(t, s, todo.ID, reviewOwnerDelivery(t, s, todo, "note"))
 	})
 
 	t.Run("open transcript refuses", func(t *testing.T) {
@@ -164,12 +143,7 @@ func TestOwnerResultArchivedAgent(t *testing.T) {
 			t.Fatalf("worker fixture has no complete result turn: %+v", items)
 		}
 		ownerDeliveryHistory(f, agent.SessionID, items[:len(items)-1]...)
-
-		_, err := s.runTool(t.Context(), "server", todo.Origin, "task_review", reviewRaw(t, todo.ID, map[string]any{
-			"verdict": reviewAccepted,
-			"note":    investigationAnswer,
-		}))
-		assertOwnerResultRefused(t, s, todo.ID, err)
+		assertOwnerResultRefused(t, s, todo.ID, reviewOwnerDelivery(t, s, todo, "note"))
 	})
 
 	t.Run("pending interaction refuses", func(t *testing.T) {
@@ -179,12 +153,7 @@ func TestOwnerResultArchivedAgent(t *testing.T) {
 			ID: "archived-worker-pending", MachineID: agent.MachineID, SessionID: agent.SessionID,
 			Kind: proto.IxPermission, ToolName: "Read", CreatedAt: time.Now().UTC(),
 		}})
-
-		_, err := s.runTool(t.Context(), "server", todo.Origin, "task_review", reviewRaw(t, todo.ID, map[string]any{
-			"verdict": reviewAccepted,
-			"note":    investigationAnswer,
-		}))
-		assertOwnerResultRefused(t, s, todo.ID, err)
+		assertOwnerResultRefused(t, s, todo.ID, reviewOwnerDelivery(t, s, todo, "note"))
 	})
 
 	t.Run("session reappearing before commit refuses final guard", func(t *testing.T) {

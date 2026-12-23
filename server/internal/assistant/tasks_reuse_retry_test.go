@@ -18,9 +18,8 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// countingPlanHistoryStore counts the plan execution history reads through it.
 type countingPlanHistoryStore struct {
-	*repositorystore.Store
+	Store        *repositorystore.Store
 	reads        atomic.Int64
 	bindingReads atomic.Int64
 }
@@ -28,6 +27,11 @@ type countingPlanHistoryStore struct {
 func (c *countingPlanHistoryStore) TaskPlansMadeSince(ctx context.Context, since time.Time) ([]db.TaskPlanRow, error) {
 	c.reads.Add(1)
 	return c.Store.TaskPlansMadeSince(ctx, since)
+}
+
+func (c *countingPlanHistoryStore) TaskPlansMadeSinceWindow(ctx context.Context, since time.Time, limit int) ([]db.TaskPlanRow, error) {
+	c.reads.Add(1)
+	return c.Store.TaskPlansMadeSinceWindow(ctx, since, limit)
 }
 
 func (c *countingPlanHistoryStore) StartedTaskPlansForTodo(ctx context.Context, todoID string) ([]db.TaskPlanRow, error) {
@@ -38,7 +42,7 @@ func (c *countingPlanHistoryStore) StartedTaskPlansForTodo(ctx context.Context, 
 func TestCurrentPlanAssignmentReadsOnlyMatchingPlans(t *testing.T) {
 	store := &countingPlanHistoryStore{Store: repositorystore.New(taskRecoveryDatabase(t))}
 	service := withKnowledge(&Service{})
-	service.setStore(func() Store { return store })
+	service.setStore(func() Store { return overrideRepos(store.Store, store) })
 	ctx := t.Context()
 	at := time.Now().UTC().Truncate(time.Microsecond)
 	for _, plan := range []TaskPlan{
@@ -95,14 +99,47 @@ func TestCurrentPlanAssignmentReadsOnlyMatchingPlans(t *testing.T) {
 	}
 }
 
-// A task that runs on an existing to-do through task_plan's todo_id keeps that to-do's plan id, which a piece of a
-// leader's direction (todo_create) does not have: only the plan task's todo_id binds it to the plan. When its agent does
-// not start, task_retry, the HTTP retry and the start remedies find that plan as they find a continuation's (#8770); a
-// to-do no started plan binds, or no conversation opened, is still not started again. Ids are placeholders.
+func TestSharedPlanHistoryChecksExactBindings(t *testing.T) {
+	binding := db.TaskPlanRow{ID: "binding", Conversation: "previous-owner", State: planStarted,
+		Tasks: marshalPlanTasks([]PlanTask{{Title: "Unbound"}, {TodoID: "reused"}, {TodoID: "ambiguous"}})}
+	store := &planMemStore{memStore: &memStore{}, plans: map[string]db.TaskPlanRow{"binding": binding, "other": {ID: "other", State: planStarted, Tasks: marshalPlanTasks([]PlanTask{{TodoID: "ambiguous"}})}}}
+	service := withKnowledge(&Service{})
+	service.setStore(func() Store { return store })
+	todo := Todo{ID: "reused", Origin: "current-owner", CreatedAt: time.Now().Add(-31 * 24 * time.Hour)}
+	plan, index, err := service.currentPlanAssignmentIn(t.Context(), todo, func(context.Context) ([]*TaskPlan, error) { return nil, nil })
+	if want := planFromRow(binding); err != nil || index != 1 || !reflect.DeepEqual(plan, want) {
+		t.Fatalf("cold assignment = %+v at %d (%v); want exact binding at 1", plan, index, err)
+	}
+	plans := make([]*TaskPlan, planHistoryLimit)
+	for i := range plans {
+		plans[i] = new(TaskPlan)
+	}
+	plans[0] = planFromRow(binding)
+	todo = Todo{ID: "ambiguous", Origin: "current-owner", CreatedAt: time.Now()}
+	plan, _, err = service.currentPlanAssignmentIn(t.Context(), todo, func(context.Context) ([]*TaskPlan, error) { return plans, nil })
+	if !errors.Is(err, errTaskNotInPlan) || plan != nil {
+		t.Fatalf("truncated assignment error = %v; want the exact duplicate check", err)
+	}
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	recent := db.TaskPlanRow{ID: "recent", Conversation: "previous-owner", State: planStarted, CreatedAt: now.Add(-31 * 24 * time.Hour),
+		UpdatedAt: now, Tasks: marshalPlanTasks([]PlanTask{{TodoID: "recent"}})}
+	store.plans["recent"] = recent
+	todo = Todo{ID: "recent", PlanID: "recent", Origin: "current-owner", CreatedAt: now}
+	plan, index, err = service.currentPlanAssignmentIn(t.Context(), todo, service.planHistoryOnce())
+	if err != nil || index != 0 || plan == nil || plan.ID != "recent" {
+		t.Fatalf("recent assignment at %d (%v); want the recently active old plan", index, err)
+	}
+}
 
-// failedDirectionTodoStart is a piece of leader c1x1x1's direction that the leader's read-only plan ran an agent on
-// through todo_id, and that plan, after the start failed with failure: a refusal that kept its tab leaves the start
-// being remedied, any other fails the to-do.
+// Plan-less direction pieces use the plan task's exact to-do binding for retries and remedies.
+
+func recoveryStore(t *testing.T, backend string) Store {
+	if backend == "database" {
+		return taskRecoveryDatabase(t)
+	}
+	return nil
+}
+
 func failedDirectionTodoStart(t *testing.T, e *threadEnv, failure error) (Todo, *TaskPlan) {
 	t.Helper()
 	ctx := context.Background()
@@ -131,19 +168,11 @@ func failedDirectionTodoStart(t *testing.T, e *threadEnv, failure error) (Todo, 
 }
 
 func TestDirectionTodoFailedStartRetriesCurrentAssignment(t *testing.T) {
-	// The fake returns DeadlineExceeded on the first start. Shorten only the search for that missing session so
-	// the healthy retry still has its normal budget for database reads and starting the agent.
-	oldWait := taskStartAdoptWait
-	taskStartAdoptWait = time.Second
-	t.Cleanup(func() { taskStartAdoptWait = oldWait })
+	shortTaskStartAdopt(t)
 	for _, backend := range []string{"memory", "database"} {
 		for _, entry := range []string{"http", "mcp"} {
 			t.Run(backend+"/"+entry, func(t *testing.T) {
-				var store Store
-				if backend == "database" {
-					store = taskRecoveryDatabase(t)
-				}
-				e := newThreadEnv(t, store)
+				e := newThreadEnv(t, recoveryStore(t, backend))
 				ctx := context.Background()
 				piece, plan := failedDirectionTodoStart(t, e, context.DeadlineExceeded)
 				if piece.DoneAt == nil || piece.StartError == "" {
@@ -162,8 +191,6 @@ func TestDirectionTodoFailedStartRetriesCurrentAssignment(t *testing.T) {
 						t.Fatalf("task_retry: %v", err)
 					}
 				}
-				// Which part of the wait was missing, should it run out (#13712: it did once, under load, with no log
-				// after the retry began).
 				t.Cleanup(func() {
 					if !t.Failed() {
 						return
@@ -194,9 +221,6 @@ func TestDirectionTodoFailedStartRetriesCurrentAssignment(t *testing.T) {
 						return err == nil && p.Tasks[0].Start != nil && p.Tasks[0].Start.State == remedyStarted && p.Tasks[0].Start.Attempt == 1
 					})
 				}
-				// The to-do is open again with its agent linked. Retrying an open to-do tells it to go on rather than
-				// starting a third agent: nothing is cut off, so the answer is the to-do's view and no new session.start
-				// reaches the node (#8770 removed the old empty-plan-id refusal on this branch too).
 				if w := e.do(http.MethodPost, "/api/v1/todos/"+piece.ID+"/retry", ""); w.Code != http.StatusOK {
 					t.Fatalf("HTTP retry of an open to-do: %d %s", w.Code, w.Body.String())
 				}
@@ -212,11 +236,7 @@ func TestDirectionTodoWithoutAssignmentStaysNotRetryable(t *testing.T) {
 	shortTaskStartAdopt(t)
 	for _, backend := range []string{"memory", "database"} {
 		t.Run(backend, func(t *testing.T) {
-			var store Store
-			if backend == "database" {
-				store = taskRecoveryDatabase(t)
-			}
-			e := newThreadEnv(t, store)
+			e := newThreadEnv(t, recoveryStore(t, backend))
 			ctx := context.Background()
 			retryTool := func(id string) error {
 				args, _ := json.Marshal(map[string]string{"todo_id": id, "reason": "Start it again."})
@@ -224,8 +244,6 @@ func TestDirectionTodoWithoutAssignmentStaysNotRetryable(t *testing.T) {
 				return err
 			}
 			piece, plan := failedDirectionTodoStart(t, e, context.DeadlineExceeded)
-			// No started plan binds it now (a later plan retires an earlier one's binding so): the plan still names it
-			// as the to-do it was made for, which says nothing of what runs it now.
 			if err := e.s.patchPlanTask(ctx, plan.ID, 0, func(task *PlanTask) { task.TodoID = "" }); err != nil {
 				t.Fatal(err)
 			}
@@ -238,12 +256,10 @@ func TestDirectionTodoWithoutAssignmentStaysNotRetryable(t *testing.T) {
 			if cur := todoNow(e.s, piece.ID); cur.DoneAt == nil || cur.StartError == "" {
 				t.Fatalf("a refused retry reopened the to-do: %+v", cur)
 			}
-			// The HTTP 409 alone cannot tell the two sentinels apart: pin retryTask's own answer for each case.
 			if _, err := e.s.retryTask(ctx, piece.ID); !errors.Is(err, errTaskNotInPlan) {
 				t.Fatalf("retryTask with no binding: %v", err)
 			}
 
-			// A to-do no conversation opened (the user's own) is nobody's task to start again, even with a binding.
 			if _, err := runJSON(t, e.s, "m1", "todo_create", map[string]any{"title": "Buy milk"}); err != nil {
 				t.Fatal(err)
 			}
@@ -272,17 +288,11 @@ func TestDirectionTodoWithoutAssignmentStaysNotRetryable(t *testing.T) {
 	}
 }
 
-// Two started plans binding the same plan-less to-do is ambiguous: every retry and remedy entry fails closed instead
-// of guessing which plan owns it, the same guarantee continuation to-dos already had (#8770).
 func TestDirectionTodoAmbiguousAssignmentStaysNotRetryable(t *testing.T) {
 	shortTaskStartAdopt(t)
 	for _, backend := range []string{"memory", "database"} {
 		t.Run(backend, func(t *testing.T) {
-			var store Store
-			if backend == "database" {
-				store = taskRecoveryDatabase(t)
-			}
-			e := newThreadEnv(t, store)
+			e := newThreadEnv(t, recoveryStore(t, backend))
 			ctx := context.Background()
 			piece, _ := failedDirectionTodoStart(t, e, context.DeadlineExceeded)
 			second := &TaskPlan{ID: "plan_second", Conversation: piece.Origin, State: planStarted,
@@ -308,16 +318,10 @@ func TestDirectionTodoAmbiguousAssignmentStaysNotRetryable(t *testing.T) {
 	}
 }
 
-// A piece of a direction whose agent's new tab stopped on a question is remedied, and the supervisor's sweep gives
-// the start up once the computer no longer keeps the tab, as it does any task's.
 func TestDirectionTodoRemedyExpiresWithItsTab(t *testing.T) {
 	for _, backend := range []string{"memory", "database"} {
 		t.Run(backend, func(t *testing.T) {
-			var store Store
-			if backend == "database" {
-				store = taskRecoveryDatabase(t)
-			}
-			e := newThreadEnv(t, store)
+			e := newThreadEnv(t, recoveryStore(t, backend))
 			ctx := context.Background()
 			piece, plan := failedDirectionTodoStart(t, e, keptRefusal(proto.CodeShellWaiting))
 			if piece.DoneAt != nil {
@@ -345,12 +349,8 @@ func TestDirectionTodoRemedyExpiresWithItsTab(t *testing.T) {
 func TestRemedyWatchSharesTheSweepsPlanHistoryRead(t *testing.T) {
 	for _, backend := range []string{"memory", "database"} {
 		t.Run(backend, func(t *testing.T) {
-			var base Store
-			if backend == "database" {
-				base = taskRecoveryDatabase(t)
-			}
+			base := recoveryStore(t, backend)
 			s, f := newQuietServiceOn(t, base)
-			// Hold the supervision digests: their messages also resolve plans, which is not what this sweep measures.
 			s.superviseTimes = superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour}
 			ctx := context.Background()
 			setSettings(t, s, func(v *Settings) { v.Leaders = []string{"lead1"} })
@@ -388,7 +388,7 @@ func TestRemedyWatchSharesTheSweepsPlanHistoryRead(t *testing.T) {
 			var counting *countingPlanHistoryStore
 			if base != nil {
 				counting = &countingPlanHistoryStore{Store: s.store().(*repositorystore.Store)}
-				s.setStore(func() Store { return counting })
+				s.setStore(func() Store { return overrideRepos(counting.Store, counting) })
 			}
 			s.superviseWatch(ctx, time.Now())
 			for _, plan := range plans {
@@ -423,7 +423,7 @@ func TestSuperviseTickSharesPlanHistoryRead(t *testing.T) {
 		t.Fatal(err)
 	}
 	counting := &countingPlanHistoryStore{Store: s.store().(*repositorystore.Store)}
-	s.setStore(func() Store { return counting })
+	s.setStore(func() Store { return overrideRepos(counting.Store, counting) })
 
 	s.superviseWatch(ctx, started.Add(2*stuckAfter))
 
@@ -462,7 +462,7 @@ func TestSuperviseTickSeesPlanUpdatedByExpiredRemedy(t *testing.T) {
 		t.Fatal(err)
 	}
 	counting := &countingPlanHistoryStore{Store: s.store().(*repositorystore.Store)}
-	s.setStore(func() Store { return counting })
+	s.setStore(func() Store { return overrideRepos(counting.Store, counting) })
 
 	s.superviseWatch(ctx, time.Now().Add(stuckAfter/2))
 

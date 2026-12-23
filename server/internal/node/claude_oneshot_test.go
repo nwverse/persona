@@ -1,3 +1,5 @@
+//go:build !node_shard || node_claude
+
 package node
 
 import (
@@ -12,26 +14,6 @@ import (
 	"github.com/nwverse/persona/server/internal/identity"
 )
 
-// writeClaudeRun writes a Claude transcript in dir whose lines carry these entrypoints, one exchange each.
-func writeClaudeRun(t *testing.T, dir, id string, age time.Duration, entrypoints ...string) string {
-	t.Helper()
-	var b strings.Builder
-	for i, ep := range entrypoints {
-		fmt.Fprintf(&b, `{"type":"user","uuid":"u%d","timestamp":"2026-11-05T07:31:12Z","cwd":"/src/app","entrypoint":%q,"message":{"role":"user","content":[{"type":"text","text":"summarize the diff"}]}}`+"\n", i, ep)
-		fmt.Fprintf(&b, `{"type":"assistant","uuid":"a%d","timestamp":"2026-11-05T07:31:20Z","entrypoint":%q,"message":{"role":"assistant","content":[{"type":"text","text":"done"}]}}`+"\n", i, ep)
-	}
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	p := filepath.Join(dir, id+".jsonl")
-	if err := os.WriteFile(p, []byte(b.String()+strings.Repeat(" ", 4096)+"\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	at := time.Now().Add(-age)
-	_ = os.Chtimes(p, at, at)
-	return p
-}
-
 // writeRecords appends at least n bytes of the lines Claude Code 2.1.32x writes after a run's last message, none of which
 // carries an entrypoint (#4551).
 func writeRecords(f *os.File, n int) {
@@ -42,20 +24,11 @@ func writeRecords(f *os.File, n int) {
 }
 
 // The last entrypoint is found wherever its key falls against the chunks read back from the end.
-func TestReadEntrypointsAcrossChunks(t *testing.T) {
-	dir := t.TempDir()
-	for pad := oneShotTail - 64; pad <= oneShotTail+64; pad++ {
-		p := filepath.Join(dir, fmt.Sprint(pad)+".jsonl")
-		line := `{"type":"assistant","entrypoint":"sdk-cli"}` + "\n" + `{"type":"api-request-blob","blob":"` + strings.Repeat("b", pad) + `"}` + "\n"
-		if err := os.WriteFile(p, []byte(`{"type":"user","entrypoint":"sdk-cli"}`+"\n"+line), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		st, _ := os.Stat(p)
-		if first, last := readEntrypoints(p, st.Size()); first != "sdk-cli" || last != "sdk-cli" {
-			t.Fatalf("pad %d: first %q last %q", pad, first, last)
-		}
-	}
-}
+
+// A first record can carry a long prompt or snapshot: the first entrypoint is found past the old 64 KiB head bound,
+// but still within the bound shared with the assistant launch detection.
+
+// The first search carries a key and its value over each 8 KiB read boundary.
 
 func listedIDs(n *Node) map[string]bool {
 	got := map[string]bool{}
@@ -90,6 +63,8 @@ func TestOfflineListLeavesOneShotRunsOut(t *testing.T) {
 		cliThenP  = "5d500000-0000-4000-8000-00000000000d" // the user's terminal session, then `claude -p -c`
 		legacy    = "5d500000-0000-4000-8000-00000000000e" // under the older state directory's name
 		farTail   = "5d500000-0000-4000-8000-000000000010" // its last entrypoint is past the reach
+		longFirst = "5d500000-0000-4000-8000-000000000011" // its first entrypoint is past 64 KiB
+		longCli   = "5d500000-0000-4000-8000-000000000012" // a terminal start past 64 KiB, then a program's continuation
 	)
 	n.kept, n.forked = map[string]bool{kept: true}, map[string]bool{fork: true}
 	n.state.Sessions[driven] = sessionState{Cwd: "/src/app"}
@@ -117,7 +92,7 @@ func TestOfflineListLeavesOneShotRunsOut(t *testing.T) {
 	writeClaudeRun(t, dir, cliThenP, 13*time.Minute, "cli", "sdk-cli")
 	far := writeClaudeRun(t, dir, farTail, 16*time.Minute, "sdk-cli")
 	f, _ = os.OpenFile(far, os.O_APPEND|os.O_WRONLY, 0o600)
-	writeRecords(f, oneShotReach)
+	writeRecords(f, oneShotLastReach)
 	f.Close()
 	_ = os.Chtimes(far, time.Now().Add(-16*time.Minute), time.Now().Add(-16*time.Minute))
 	writeClaudeRun(t, under(filepath.Join(home, compat.StateDir), "guest"), legacy, 14*time.Minute, "sdk-cli")
@@ -129,10 +104,29 @@ func TestOfflineListLeavesOneShotRunsOut(t *testing.T) {
 		`{"type":"assistant","uuid":"a0","timestamp":"2026-11-05T07:31:20Z","entrypoint":"sdk-cli","message":{"role":"assistant","content":[{"type":"text","text":"done"}]}}`+"\n"), 0o600)
 	_ = os.Chtimes(lp, time.Now().Add(-15*time.Minute), time.Now().Add(-15*time.Minute))
 
+	// Keyless records before the first message can put the first entrypoint past 64 KiB. A one-shot start is still
+	// left out; a terminal start followed by a program's continuation stays listed.
+	for _, c := range []struct {
+		id, first string
+		age       time.Duration
+	}{{longFirst, "sdk-cli", 17 * time.Minute}, {longCli, "cli", 18 * time.Minute}} {
+		p := writeClaudeRun(t, dir, c.id, c.age, c.first, "sdk-cli")
+		data, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		prefix := []byte(`{"type":"summary","padding":"` + strings.Repeat("x", 120<<10) + `"}` + "\n")
+		if err := os.WriteFile(p, append(prefix, data...), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		at := time.Now().Add(-c.age)
+		_ = os.Chtimes(p, at, at)
+	}
+
 	got := listedIDs(n)
 	for id, want := range map[string]bool{oneShot: false, resumed: true, cli: true, sdkHost: true, kept: true, fork: true,
 		assistant: true, manager: true, health: true, guest: true, driven: true, hugeTail: false, cliThenP: true, legacy: true, longPrompt: false,
-		farTail: true} {
+		farTail: true, longFirst: false, longCli: true} {
 		if got[id] != want {
 			t.Errorf("%s listed=%v, want %v", id, got[id], want)
 		}

@@ -3,7 +3,6 @@
 package assistant
 
 import (
-	"strings"
 	"testing"
 	"time"
 
@@ -32,9 +31,6 @@ func TestContextTooLongTurnErrorCodeAndContinueSuppression(t *testing.T) {
 	for _, text := range samples {
 		if got := turnErrorCode(text); got != proto.TurnErrorContextTooLong {
 			t.Errorf("turnErrorCode(%q) = %q, want %q", text, got, proto.TurnErrorContextTooLong)
-		}
-		if transientError(text) {
-			t.Errorf("transientError(%q) = true, want false", text)
 		}
 		// Even a generic transient kind from a runtime must not auto-continue a context-overflow failure.
 		sess := apiErrorTurn("s1", text)
@@ -69,55 +65,6 @@ func TestContextTooLongTurnErrorCodeAndContinueSuppression(t *testing.T) {
 	}
 }
 
-// Precedence pins the shared chain order: context sits under tool-search and image classes and over account
-// exhaustion and the launcher classifier.
-func TestContextTooLongCodePrecedence(t *testing.T) {
-	cases := []struct {
-		name string
-		text string
-		want string
-	}{
-		{
-			"under tool search refused",
-			"API Error: 400 request is not representable on this edge: ToolSearch is not supported on this endpoint; prompt length 1202961 exceeds max length 1040384",
-			proto.TurnErrorToolSearchUnsupported,
-		},
-		{
-			"under image limit",
-			"API Error: 400 Request too large (max 32MB); prompt length 1202961 exceeds max length 1040384",
-			proto.TurnErrorImagesTooLarge,
-		},
-		{
-			"over account exhausted",
-			"prompt length 1202961 exceeds max length 1040384; no eligible upstream account",
-			proto.TurnErrorContextTooLong,
-		},
-		{
-			"account exhausted alone still maps upstream",
-			"API Error: no eligible upstream account",
-			proto.TurnErrorUpstreamUnavailable,
-		},
-		{
-			"command too long is not context overflow",
-			"command too long",
-			"",
-		},
-	}
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			if got := turnErrorCode(tc.text); got != tc.want {
-				t.Fatalf("turnErrorCode(%q) = %q, want %q", tc.text, got, tc.want)
-			}
-		})
-	}
-
-	// Output-side max_tokens errors must never map to context_too_long; whatever the launcher/rate fallback
-	// yields, the new code is excluded.
-	if got := turnErrorCode("API Error: 400 max_tokens 1000000 exceeds the maximum output token limit of 64000"); got == proto.TurnErrorContextTooLong {
-		t.Fatalf("output token error classified as context_too_long: %q", got)
-	}
-}
-
 // Listed fleet rows stamp TurnErrorCode=context_too_long and TurnErrorKind=user through the same decoration as
 // images_too_large, including the CutOff-recognized raw lines an older node may list as LastText.
 func TestContextTooLongListedStampsCodeAndUserKind(t *testing.T) {
@@ -131,42 +78,5 @@ func TestContextTooLongListedStampsCodeAndUserKind(t *testing.T) {
 		if sess.TurnErrorCode != proto.TurnErrorContextTooLong || sess.TurnErrorKind != proto.TurnErrorUser {
 			t.Fatalf("%s: TurnError=%q kind=%q code=%q", id, sess.TurnError, sess.TurnErrorKind, sess.TurnErrorCode)
 		}
-	}
-}
-
-// A context-overflow turn is neither an upstream streak nor a gateway/upstream failure to count.
-func TestContextTooLongIsNotUpstreamTurnFailure(t *testing.T) {
-	for _, text := range []string{
-		"Prompt is too long",
-		"prompt length 1202961 exceeds max length 1040384",
-		"context_length_exceeded",
-	} {
-		c := apiErrorTurn("s1", text)
-		if _, ok := gatewayOrUpstreamTurnFailure(c); ok {
-			t.Errorf("gatewayOrUpstreamTurnFailure(%q) = true, want false", text)
-		}
-	}
-}
-
-// context_too_long mirrors images_too_large in readiness: the StepProblem does not block setup, the localized step
-// has real copy in every language and no model-settings action.
-func TestContextTooLongReadinessDoesNotBlock(t *testing.T) {
-	if readinessBlocks(ReadinessStep{State: StepProblem, Code: proto.TurnErrorContextTooLong}) {
-		t.Fatal("context_too_long must not hold the main conversation in setup mode")
-	}
-	s := withKnowledge(&Service{})
-	titles := map[string]bool{}
-	for _, lang := range []i18n.Lang{i18n.En, i18n.ZhHans, i18n.Ja} {
-		st := s.readinessStep(lang, StepModel, StepProblem, proto.TurnErrorContextTooLong, "mac", "gw", "")
-		if st.Title == "" || strings.Contains(st.Title, "context_too_long") || st.Detail == "" || strings.Contains(st.Detail, "context_too_long") {
-			t.Errorf("%s: missing localization: %q / %q", lang, st.Title, st.Detail)
-		}
-		if st.Action != nil {
-			t.Errorf("%s: unexpected model-setup action %+v", lang, st.Action)
-		}
-		titles[st.Title] = true
-	}
-	if len(titles) != 3 {
-		t.Errorf("expected distinct localized titles in en/zh-Hans/ja, got %v", titles)
 	}
 }

@@ -8,10 +8,44 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/assistant/supervisepure"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
+
+const supervisionFinishNoopMessage = "This turn is not an active supervision wake-up; no finish disposition is needed. End normally."
+
+var (
+	errSupervisionFinishExpired   = errors.New("the supervision hold for this turn expired or was cleared, so a silent finish cannot hide it. End normally without calling supervision_finish")
+	errSupervisionFinishInactive  = errors.New("no active supervision hold matches this exact turn, so a finish disposition cannot be recorded. End normally; if this is a supervision retry, start a new supervision wake-up instead")
+	errSupervisionFinishUncertain = errors.New("the current turn could not be verified against its supervision hold, so the finish was refused. Retry when the conversation history is readable; do not use it on an ordinary user turn")
+)
+
+func supervisionFinishNoopReceipt() (string, error) {
+	body, err := json.Marshal(map[string]any{
+		"ok": true, "noop": true, "message": supervisionFinishNoopMessage,
+	})
+	return string(body), err
+}
+
+// supervisionFinishRefusal separates "there is no supervision wake-up here" from a real conflict with an existing
+// one. The no-op receipt deliberately has no visibility field: transcript folding accepts only a successful
+// visibility="silent" receipt, so a stale or misdirected call can never hide the turn.
+func supervisionFinishRefusal(initial supervisionHold, now time.Time, activeCount int, hasPending, needCheck, readOK bool) (bool, error) {
+	if !initial.At.IsZero() && !initial.active(now) {
+		return false, errSupervisionFinishExpired
+	}
+	if initial.At.IsZero() && activeCount == 0 && !hasPending && !needCheck {
+		// This is an ordinary turn with no supervision wake-up to finish. The harmless receipt has no visibility
+		// field, so transcript folding can never treat it as a successful silent supervision disposition.
+		return true, nil
+	}
+	if needCheck && !readOK {
+		return false, errSupervisionFinishUncertain
+	}
+	return false, errSupervisionFinishInactive
+}
 
 // promoteSupervision is monotone within a wake-up: a later silent finish cannot hide a user action.
 func (s *Service) promoteSupervision(self string) error {
@@ -146,10 +180,6 @@ func (s *Service) promoteSupervisionLockedForRelay(ctx context.Context, key, mat
 // Remove ONLY this lease from activeHolds (preserving any other concurrent active leases
 // without resurrecting already-deferred leases) and record it in pendingHolds[key][relayID]
 // so the finishing tool can verify this exact relay ID in the transcript before restoring it.
-func (s *Service) deferSupervisionHold(id string, at time.Time) {
-	s.deferSupervisionHoldLease(id, supervisionHoldLease{at: at}, false)
-}
-
 func (s *Service) deferSupervisionHoldLease(id string, lease supervisionHoldLease, queued bool) {
 	if lease.at.IsZero() {
 		return
@@ -219,14 +249,14 @@ func (s *Service) currentSupervisionRelayID(ctx context.Context, machine, id str
 		if it.Wake || it.Kind == proto.KindNotice && it.Text == userStoppedNotice {
 			return "", true
 		}
-		if !transcript.IsSupervisionRoundInput(page.Items, i) {
+		opening := transcript.SupervisionRoundOpeningInput(page.Items, i)
+		if len(opening) == 0 {
 			continue
 		}
 		// A send queued by the RPC has no transcript item yet. An item with
 		// Queued set was already absorbed mid-turn and may be the owner's words.
-		src := prompts.ItemSource(it)
-		if !it.Queued && src != nil && src.Kind == proto.SourceSupervision {
-			return prompts.RelayMessageID(it.Text), true
+		if relayID, ok := transcript.SupervisionRoundRelayID(opening); ok {
+			return relayID, true
 		}
 		return "", true
 	}
@@ -257,7 +287,7 @@ func (s *Service) quietInternalAcceptedReview(ctx context.Context, todoID string
 		return false
 	}
 	task := plan.Tasks[index]
-	if task.UserRequested {
+	if task.UserRequested || task.OwnerDelivery || t.Audience == db.AudienceHuman {
 		return false
 	}
 	if task.Parent != "" || t.Supervision.Round > 0 {
@@ -296,6 +326,7 @@ func (s *Service) toolSupervisionFinish(ctx context.Context, self string, args j
 		anyPushReleased bool
 		lookupMachine   string
 		hasPending      bool
+		endedUncertain  supervisionHold
 	)
 	for _, entry := range b.activeHolds[key] {
 		if !entry.active(now) {
@@ -321,6 +352,7 @@ func (s *Service) toolSupervisionFinish(ctx context.Context, self string, args j
 			lookupMachine = p.hold.Machine
 		}
 	}
+	endedUncertain = b.endedUncertainHolds[key]
 	// Only a single unreleased active lease with no pending holds may skip live transcript
 	// verification. Whenever any lease is PushReleased, multiple active leases coexist, or
 	// any pending hold exists, verify the live turn's relay ID and fail closed on uncertainty.
@@ -413,8 +445,20 @@ func (s *Service) toolSupervisionFinish(ctx context.Context, self string, args j
 		}
 	}
 	if !hold.active(time.Now()) || a.Visibility == "silent" && hold.Visible {
+		if endedUncertain.active(now) {
+			b.mu.Unlock()
+			return "", errSupervisionFinishInactive
+		}
+		if a.Visibility == "silent" && hold.active(recheckNow) && hold.Visible {
+			b.mu.Unlock()
+			return supervisepure.PromotedSilentFinishReceipt(a.Summary)
+		}
+		noop, reason := supervisionFinishRefusal(initialHold, now, activeCount, hasPending, needCheck, readOK)
 		b.mu.Unlock()
-		return "", errors.New("this is not an unpromoted supervision turn; normal user messages cannot be hidden")
+		if noop {
+			return supervisionFinishNoopReceipt()
+		}
+		return "", reason
 	}
 	level := "triage"
 	if a.Visibility == "user" {
@@ -428,6 +472,5 @@ func (s *Service) toolSupervisionFinish(ctx context.Context, self string, args j
 		return "", err
 	}
 	b.mu.Unlock()
-	body, err := json.Marshal(map[string]string{"visibility": a.Visibility, "summary": a.Summary, "level": level})
-	return string(body), err
+	return supervisepure.FinishReceipt(a.Visibility, a.Summary, level)
 }

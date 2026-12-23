@@ -110,6 +110,16 @@ class ExtensionCodegenTests(unittest.TestCase):
         self.assertIn("[]requiredJSONNative", go)
         self.assertNotIn("var fields map[string]json.RawMessage", go)
 
+    def test_optional_json_null_stays_distinct_from_absence(self):
+        definitions = self.definitions({
+            "Value": {"oneOf": [{"type": "null"}, {"type": "string"}],
+                      "x-untagged": True, "x-json-value": True},
+            "Reply": {"type": "object", "properties": {"data": {"$ref": "#/$defs/Value"}}},
+        })
+        go = GEN.gofmt(GEN.gen_go(definitions))
+        self.assertIn("type Value = json.RawMessage", go)
+        self.assertIn('Data Value `json:"data,omitempty"`', go)
+
     def test_typed_json_dependencies_respect_application_boundary(self):
         definitions = self.definitions({
             "Private": {"type": "object", "properties": {"value": {"type": "string"}}},
@@ -195,6 +205,16 @@ class ExtensionCodegenTests(unittest.TestCase):
             r"public init\(`extension`: String = \"\", ui: String\? = nil, state: String\? = nil, "
             r"actions: \[ExtensionNotifyAction\]\? = nil, category: ExtensionNotificationCategoryID\? = nil\)",
         )
+
+    def test_swift_union_splits_equality_and_hashing_into_never_inlined_helpers(self):
+        # #38731: compiler-synthesized Equatable / Hashable on large tagged unions allocates stack slots for every
+        # variant simultaneously in -Onone builds. Generated Swift unions must dispatch == and hash(into:) through
+        # one indirect function value into @inline(never) per-variant helpers.
+        swift = GEN.gen_swift(GEN.for_apps(GEN.load()))
+        self.assertIn("public static func == (lhs: Self, rhs: Self) -> Bool {", swift)
+        self.assertIn("private static func equalText(_ lhs: Self, _ rhs: Self) -> Bool {", swift)
+        self.assertIn("public func hash(into hasher: inout Hasher) {", swift)
+        self.assertIn("private static func hashText(_ value: Self, into hasher: inout Hasher) {", swift)
 
 
 if __name__ == "__main__":

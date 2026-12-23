@@ -23,57 +23,63 @@ func (c *Component) ModelPurpose(ctx context.Context, id string, providers []Mod
 	if err != nil {
 		return p, err
 	}
-	p.Launch = p.LaunchForm()
-	recordID := ModelRecordID(p)
-	r, err := c.ModelRecord(ctx, recordID)
-	if err != nil {
-		return p, err
+	p, _, err = c.modelPurpose(ctx, p, providers)
+	return p, err
+}
+
+func (c *Component) modelPurpose(ctx context.Context, p ModelPurpose, providers []ModelProvider) (ModelPurpose, modelEvaluation, error) {
+	stored, known := c.StoredLaunchersKnown(ctx)
+	if known {
+		ctx = WithManagedSnapshot(ctx, stored)
 	}
+	e := c.modelEvaluator(ctx)
+	resolution, err := e.evaluate(p, nil, nil)
+	if err != nil {
+		return p, resolution, err
+	}
+	return c.describeModelPurpose(ctx, p, providers, stored, resolution), resolution, nil
+}
+
+func (c *Component) describeModelPurpose(ctx context.Context, p ModelPurpose, providers []ModelProvider, stored []StoredLauncher, resolution modelEvaluation) ModelPurpose {
+	id, recordID := p.ID, ModelRecordID(p)
+	p.Launch = p.LaunchForm()
+	r := resolution.record
 	p.Override, p.Revision = r.Binding, r.Revision
+	if c.poolPort != nil && poolPurpose(id) {
+		p.Pool = r.Pool
+	}
 	readOnly := recordID != id
 	if readOnly {
 		p.Override = assistantwire.ModelBinding{}
 	}
-	p.Effective, err = c.ResolveModel(ctx, id)
-	if err != nil {
-		return p, err
+	p.Effective = resolution.effective
+	if p.CanDisable = assistantwire.PurposeCanDisable(id); p.CanDisable {
+		p.Disabled = c.PurposeDisabled(ctx, id)
 	}
-	base, from, err := c.ModelBaseline(ctx, p)
-	if err != nil {
-		return p, err
-	}
-	p.InheritedFrom = inheritedLabel(c.RequestCtxLang(ctx), p, base, from, providers)
-	if isExtensionPurpose(p.ID) && !readOnly {
+	p.InheritedFrom = inheritedLabel(c.RequestCtxLang(ctx), p, resolution, providers)
+	if modelCandidatePurpose(p) && !readOnly {
 		p.Candidates = c.purposeCandidates(ctx, p.ID, r.Candidates, p.Effective)
+	}
+	if launcherFallbackPurpose(p) && !readOnly {
+		p.Fallbacks = c.visibleLauncherFallbacks(ctx, r.FallbackList())
 	}
 	if p.Kind == "api" && p.ID != PurposeReviewPlan {
 		p.MachineID = c.host.Settings(ctx).machineID // where a launcher picked for it runs (models_run.go)
 	}
-	stored := c.StoredLaunchers(ctx)
 	var roomHere []assistantwire.ConfiguredLauncher // the assistant's computer's launchers as last seen: what each runs there
 	if p.ID == kb.PurposeMeetingRoom {
 		roomHere = c.roomLaunchers(ctx, p.MachineID, "", false)
 	}
 	p.Fields = []string{"provider", "model"}
-	p.ProviderIDs = []string{}
+	p.ProviderIDs = c.purposeProviderIDs(p, providers, stored, roomHere)
+	var effectiveProvider ModelProvider
 	for _, v := range providers {
-		offered := c.ModelProviderCompatible(p, v, stored)
-		if p.ID == kb.PurposeMeetingRoom { // Claude Code or opt-in verified GuestIsolation runtime, as the assistant's computer runs it (models_room.go)
-			here, ok, isolatedRuntime := onRoomMachine(v, stored, roomHere)
-			if isolatedRuntime {
-				here.guestMachines = []string{cmp.Or(p.MachineID, "_")}
-				here.Agent = ""
-			}
-			offered = ok && c.ModelProviderCompatible(p, here, stored)
-		}
-		if offered {
-			p.ProviderIDs = append(p.ProviderIDs, v.ID)
-		}
 		if v.ID == p.Effective.Provider {
+			effectiveProvider = v
 			if p.Effective.Model == "" {
 				p.Effective.Model = v.Model
 			}
-			if p.Kind == "api" && (v.API == "responses" || v.API == "messages" || v.API == "chat" || v.API == "") {
+			if p.Kind == "api" && providerOffersAPIEffort(v) {
 				p.Fields = append(p.Fields, "effort")
 			}
 		}
@@ -129,6 +135,11 @@ func (c *Component) ModelPurpose(ctx context.Context, id string, providers []Mod
 		}
 	} else if p.Kind == "api" {
 		config, e := c.ApiConfig(ctx, p.Effective)
+		_, snapshot := inheritanceSnapshotFrom(ctx)
+		hasKey := config.APIKey != "" || config.APIKeyFile != ""
+		if snapshot && config.BaseURL != "" {
+			hasKey, _ = c.hasSavedAPIKey(ctx, effectiveProvider, config.ViaMachine)
+		}
 		switch {
 		case config.RunLauncher != "": // the launcher's own model when none is chosen
 			if e != nil {
@@ -136,18 +147,24 @@ func (c *Component) ModelPurpose(ctx context.Context, id string, providers []Mod
 			} else if d, ok := c.host.Device(ctx, config.ViaMachine); ok && !d.Online {
 				p.Status = Mc(l, "status_machine_offline")
 			}
+		case effectiveProvider.Kind == proto.KindFallback:
+			if e != nil {
+				p.Status = i18n.Localize(e, l)
+			} else if pause := ai.HeldActive(config); pause != nil {
+				p.Status, p.Limit = pause.Text(), pause
+			}
 		case p.Effective.Model == "":
 			p.Status = Mc(l, "status_no_model")
 		case e != nil:
 			p.Status = i18n.Localize(e, l)
-		case config.APIKey == "" && config.APIKeyFile == "":
+		case !hasKey:
 			p.Status = Mc(l, "status_no_credentials")
 		default:
 			if pause := ai.Held(config); pause != nil {
 				p.Status, p.Limit = pause.Text(), pause
 			}
 		}
-		if circuit := c.purposeHealth.PurposeSnapshot(p.ID, p.Effective.Provider, cmp.Or(config.Model, p.Effective.Model)); circuit != nil {
+		if circuit := c.circuitFor(ctx, p, config); circuit != nil {
 			p.Circuit = circuit
 			if p.Status == ModelUnverified {
 				switch circuit.State {
@@ -181,14 +198,62 @@ func (c *Component) ModelPurpose(ctx context.Context, id string, providers []Mod
 				break
 			}
 		}
-	} else if p.Kind == "launcher" && p.MachineID != "" {
-		if d, ok := c.host.Device(ctx, p.MachineID); ok {
-			if !d.Online {
-				p.Status = Mc(l, "status_machine_offline")
-			} else if d.Version != "" && !d.ModelConfiguration {
-				p.Status = Mc(l, "status_node_outdated")
+	} else if p.Kind == "launcher" {
+		if p.MachineID != "" {
+			if d, ok := c.host.Device(ctx, p.MachineID); ok {
+				if !d.Online {
+					p.Status = Mc(l, "status_machine_offline")
+				} else if d.Version != "" && !d.ModelConfiguration {
+					p.Status = Mc(l, "status_node_outdated")
+				}
 			}
 		}
+		backupChain := c.launcherFallbackChain(ctx, p, r)
+		var excludedModels []string
+		for _, fb := range backupChain {
+			if fb.Provider == p.Effective.Provider && fb.Model != "" {
+				excludedModels = append(excludedModels, fb.Model)
+			}
+		}
+		for _, fb := range r.FallbackList() {
+			if fb.Provider == p.Effective.Provider && fb.Model != "" && !slices.Contains(excludedModels, fb.Model) {
+				excludedModels = append(excludedModels, fb.Model)
+			}
+		}
+		circuit := c.purposeHealth.LauncherPurposeSnapshot(p.ID, p.Effective.Provider, p.Effective.Model, excludedModels...)
+		if circuit == nil && resolution.effective.Model == "" && p.Effective.Model != "" {
+			circuit = c.purposeHealth.LauncherPurposeSnapshot(p.ID, p.Effective.Provider, "", excludedModels...)
+		}
+		if circuit != nil {
+			p.Circuit = circuit
+			if p.Status == ModelUnverified && len(backupChain) > 0 {
+				switch circuit.State {
+				case assistantwire.PurposeCircuitHalfOpen:
+					p.Status = Mc(l, "status_circuit_half_open", i18n.Args{
+						"failures": circuit.WindowFailures, "calls": circuit.WindowCalls,
+					})
+				case assistantwire.PurposeCircuitOpen:
+					untilText := "-"
+					if !circuit.OpenUntil.IsZero() {
+						untilText = circuit.OpenUntil.In(c.host.Location(ctx)).Format("15:04")
+					}
+					if circuit.ActiveFallback != "" {
+						p.Status = Mc(l, "status_circuit_open_fallback", i18n.Args{
+							"failures": circuit.WindowFailures, "calls": circuit.WindowCalls,
+							"fallback": circuit.ActiveFallback, "until": untilText,
+						})
+					} else {
+						p.Status = Mc(l, "status_circuit_open", i18n.Args{
+							"failures": circuit.WindowFailures, "calls": circuit.WindowCalls,
+							"until": untilText,
+						})
+					}
+				}
+			}
+		}
+	}
+	if p.Disabled { // switched off (triage_operations.go): nothing runs, so no warning about how it would run
+		p.Status, p.Limit, p.Circuit, p.APIWarning = ModelUnverified, nil, nil, ""
 	}
 	if readOnly {
 		p.Fields = []string{}
@@ -199,9 +264,40 @@ func (c *Component) ModelPurpose(ctx context.Context, id string, providers []Mod
 			}
 		}
 	}
-	p.EffectiveResolved = c.resolvePurposeBinding(ctx, l, p, base, from, providers)
-	p.EffectivePermission = c.resolvePurposePermission(ctx, l, p, base, providers, stored)
-	return p, nil
+	p.EffectiveResolved = c.resolvePurposeBinding(ctx, l, p, providers, stored)
+	p.EffectivePermission = c.resolvePurposePermission(ctx, l, p, resolution.permissionBase, providers, stored)
+	return p
+}
+
+func providerOffersAPIEffort(p ModelProvider) bool {
+	return MessagesAPI(p.API) || p.API == "responses" || p.API == "chat"
+}
+
+func (c *Component) purposeProviderIDs(p ModelPurpose, providers []ModelProvider, stored []StoredLauncher, roomHere []assistantwire.ConfiguredLauncher) []string {
+	ids := []string{}
+	for _, v := range providers {
+		if v.Kind == proto.KindFallback {
+			if c.fallbackProviderCompatibleWith(p, v, providers, stored, roomHere, false) {
+				ids = append(ids, v.ID)
+			}
+			continue
+		}
+		if p.ID == kb.PurposeMeetingRoom { // Claude Code or opt-in verified GuestIsolation runtime on the assistant's computer.
+			here, ok, isolatedRuntime := onRoomMachine(v, stored, roomHere)
+			if !ok {
+				continue
+			}
+			if isolatedRuntime {
+				here.guestMachines = []string{cmp.Or(p.MachineID, "_")}
+				here.Agent = ""
+			}
+			v = here
+		}
+		if c.ModelProviderCompatible(p, v, stored) {
+			ids = append(ids, v.ID)
+		}
+	}
+	return ids
 }
 
 // purposeEffectiveCompatibility classifies an unoffered effective provider on p into:
@@ -330,9 +426,15 @@ func (c *Component) larkAgentIncompatibleStatus(ctx context.Context, l i18n.Lang
 }
 
 func (c *Component) ModelConfigRoutes() {
+	c.host.Handle("GET /api/v1/model-config/catalog", c.serveExtensionModelCatalog)
 	c.host.Handle("GET /api/v1/model-config", func(w http.ResponseWriter, r *http.Request) {
 		// Every purpose shares the provider list, settings reads and device inventory.
-		ctx := c.host.WithRequestDeviceMemo(withLocalDefaultProbe(r.Context()))
+		ctx := c.host.WithRequestDeviceMemo(r.Context())
+		if r.URL.Query().Get("view") == "inheritance" {
+			c.serveInheritanceCatalog(c.withInheritanceSnapshot(ctx), w)
+			return
+		}
+		ctx = withLocalDefaultProbe(ctx)
 		providers := c.ModelProviders(ctx)
 		purposes := []ModelPurpose{}
 		for _, id := range ModelConfigIDs {
@@ -361,7 +463,11 @@ func (c *Component) ModelConfigRoutes() {
 	})
 	detail := func(ctx context.Context, w http.ResponseWriter, r *http.Request) {
 		providers := c.ModelProviders(ctx)
-		p, err := c.ModelPurpose(ctx, r.PathValue("id"), providers)
+		p, err := c.ModelPurposeDef(ctx, r.PathValue("id"))
+		var evaluated modelEvaluation
+		if err == nil {
+			p, evaluated, err = c.modelPurpose(ctx, p, providers)
+		}
 		if err != nil {
 			status := http.StatusInternalServerError
 			if errors.Is(err, ErrModelPurposeNotFound) {
@@ -370,6 +476,20 @@ func (c *Component) ModelConfigRoutes() {
 			apierr.Write(w, status, err)
 			return
 		}
+		if r.Method == http.MethodGet {
+			_, snapshotOnly := inheritanceSnapshotFrom(ctx)
+			if !snapshotOnly {
+				ctx = c.withInheritanceSnapshot(ctx)
+				// The legacy fields can open credentials or discover a task's launcher. The reset preview uses
+				// the same saved facts as the inheritance catalog, including for the baseline's model policy.
+				evaluated, err = c.modelEvaluator(ctx).evaluate(p, nil, nil)
+				if err != nil {
+					apierr.Write(w, http.StatusInternalServerError, err)
+					return
+				}
+			}
+			p.Inheritance = c.purposeInheritance(ctx, p, evaluated, providers)
+		}
 		apierr.WriteJSON(w, map[string]any{
 			"purpose":                 p,
 			"providers":               providers,
@@ -377,13 +497,20 @@ func (c *Component) ModelConfigRoutes() {
 		})
 	}
 	c.host.Handle("GET /api/v1/model-config/purposes/{id}", func(w http.ResponseWriter, r *http.Request) {
-		detail(c.host.WithRequestDeviceMemo(withLocalDefaultProbe(r.Context())), w, r)
+		ctx := c.host.WithRequestDeviceMemo(r.Context())
+		if r.URL.Query().Get("view") == "inheritance" {
+			ctx = c.withInheritanceSnapshot(ctx)
+		} else {
+			// Keep the existing detail fields' local default and launcher discovery for older clients.
+			ctx = withLocalDefaultProbe(ctx)
+		}
+		detail(ctx, w, r)
 	})
 	c.host.Handle("GET /api/v1/model-config/providers/{id}/models", c.providerModels)
 	// Both verbs keep sparse updates and the same revision-checked write path.
 	update := func(w http.ResponseWriter, r *http.Request) {
 		var in ModelPatch
-		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
+		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192))
 		dec.DisallowUnknownFields()
 		if err := dec.Decode(&in); err != nil {
 			apierr.Write(w, 400, err)
@@ -393,9 +520,23 @@ func (c *Component) ModelConfigRoutes() {
 			apierr.Write(w, 400, i18n.Err("assistant-models.err_revision_required"))
 			return
 		}
+		ctx, id := r.Context(), r.PathValue("id")
+		superviseChanged := false
+		defer func() {
+			if superviseChanged {
+				c.host.ProfileChanged(ctx)
+				state, _ := c.ReadModelProfileState(ctx)
+				c.ProfileEvent(ctx, state.Active)
+			}
+		}()
 		c.models.Mu.Lock()
 		defer c.models.Mu.Unlock()
-		ctx, id := r.Context(), r.PathValue("id")
+		freshCtx, err := c.withFreshManagedSnapshot(ctx)
+		if err != nil {
+			apierr.Write(w, http.StatusInternalServerError, err)
+			return
+		}
+		ctx = freshCtx
 		providers := c.ModelProviders(ctx)
 		p, err := c.ModelPurpose(ctx, id, providers)
 		if err != nil {
@@ -444,43 +585,54 @@ func (c *Component) ModelConfigRoutes() {
 				return
 			}
 		}
-		if p.Kind == "launcher" { // passed to an agent as --model: a model id (#1644)
-			if err := CheckModelID(b.Model); err != nil {
+		if in.Fallbacks != nil && !launcherFallbackPurpose(p) {
+			apierr.Write(w, 400, i18n.Err("assistant-models.err_field_invalid"))
+			return
+		}
+		var disable *bool
+		if in.Disabled != nil {
+			var v bool
+			if string(in.Disabled) != "null" {
+				if err := json.Unmarshal(in.Disabled, &v); err != nil {
+					apierr.Write(w, 400, i18n.Err("assistant-models.err_disabled_type"))
+					return
+				}
+			}
+			if v && !assistantwire.PurposeCanDisable(id) {
+				apierr.Write(w, 400, i18n.Err("assistant-models.err_cannot_disable"))
+				return
+			}
+			disable = &v
+		}
+		var poolPatch *proto.ExecutionPoolID
+		if in.Pool != nil {
+			if poolPatch, err = c.patchPurposePool(ctx, id, in.Pool); err != nil {
 				apierr.Write(w, 400, err)
 				return
 			}
 		}
-		base, _, err := c.ModelBaseline(ctx, p)
-		if err != nil {
-			apierr.Write(w, 500, err)
-			return
-		}
-		effective := EffectiveModel(p, base, b)
-		if body, err := c.TriageInUse(ctx, id, effective); err != nil {
-			apierr.Write(w, http.StatusServiceUnavailable, err)
-			return
-		} else if body != nil { // plugins that need it are on
-			apierr.WriteBody(w, http.StatusUnprocessableEntity, body)
-			return
-		}
-		if in.Effort != nil && string(in.Effort) != "null" && p.Kind == "api" {
-			config, e := c.ApiConfig(ctx, effective)
-			if e != nil {
-				apierr.Write(w, 400, e)
-				return
-			}
-			if !MessagesAPI(config.API) && config.API != "responses" && config.API != "chat" {
-				apierr.Write(w, 400, i18n.Err("assistant-models.err_api_effort"))
+		// A request that only switches the use off or on saves the record as it is, unchecked: a connection removed since
+		// the record was saved must not keep the owner from switching it off.
+		switchOnly := disable != nil && b == p.Override && in.Candidates == nil && in.Fallbacks == nil && poolPatch == nil
+		var effective assistantwire.ModelBinding
+		if !switchOnly {
+			var refused bool
+			effective, refused = c.refuseModelEdit(ctx, w, p, in, b, providers)
+			if refused {
 				return
 			}
 		}
-		if b != (assistantwire.ModelBinding{}) {
-			if err = c.ValidateModel(ctx, p, effective, providers); err != nil {
+		var fallbacks []assistantwire.PurposeFallbackBinding
+		setFallbacks := in.Fallbacks != nil
+		if in.Fallbacks != nil {
+			if fallbacks, err = c.patchLauncherFallbacks(ctx, p, effective, providers, in.Fallbacks); err != nil {
 				apierr.Write(w, 400, err)
 				return
 			}
+		} else if !switchOnly && launcherFallbackPurpose(p) {
+			fallbacks, setFallbacks = c.reconcileSparseLauncherFallbacks(ctx, id, effective, providers)
 		}
-		if err = c.WriteModelRecord(ctx, id, p.Revision, b, candidates, in.Candidates != nil); err != nil {
+		if err = c.writeModelRecordSwitch(ctx, id, p.Revision, b, candidates, in.Candidates != nil, fallbacks, setFallbacks, poolPatch, disable); err != nil {
 			status := 500
 			if errors.Is(err, ErrModelConflict) {
 				status = 409
@@ -491,9 +643,70 @@ func (c *Component) ModelConfigRoutes() {
 		if id == PurposeReviewPlan {
 			c.host.ProfileChanged(ctx)
 		}
+		superviseChanged = id == PurposeSupervise
 		// Read the saved settings with a memo created after the write.
 		detail(WithSettingsMemo(ctx), w, r)
 	}
 	c.host.Handle("PATCH /api/v1/model-config/purposes/{id}", update)
 	c.host.Handle("PUT /api/v1/model-config/purposes/{id}", update)
+	c.host.Handle(assistantwire.RouteModelOverrideReset, c.serveOverrideReset)
+	c.host.Handle(assistantwire.RouteModelOverrideRestore, c.serveOverrideRestore)
+	c.host.Handle(assistantwire.RouteModelSwitchAll, c.serveSwitchAll)
+	c.host.Handle(assistantwire.RouteModelSwitchSources, c.serveSwitchSources)
+	c.host.Handle(assistantwire.RouteModelConversationPicks, c.serveConversationPicks)
+	c.host.Handle(assistantwire.RouteModelDirectionPins, c.serveDirectionPins)
+	c.host.Handle(assistantwire.RouteModelDirectionPinPut, c.serveDirectionPinPut)
+	c.host.Handle(assistantwire.RouteModelDirectionPinDelete, c.serveDirectionPinDelete)
+	c.registerTerminalCooldownRoutes()
+}
+
+// refuseModelEdit checks edit b of purpose p (the request in) before it is saved and writes the refusal; false when
+// b may be saved, returning the post-edit effective binding. The caller holds models.Mu.
+func (c *Component) refuseModelEdit(ctx context.Context, w http.ResponseWriter, p ModelPurpose, in ModelPatch, b assistantwire.ModelBinding, providers []ModelProvider) (assistantwire.ModelBinding, bool) {
+	if p.Kind == "launcher" { // passed to an agent as --model: a model id (#1644)
+		if err := CheckModelID(b.Model); err != nil {
+			apierr.Write(w, 400, err)
+			return assistantwire.ModelBinding{}, true
+		}
+	}
+	effective, err := c.ResolveModelEdit(ctx, p, b)
+	if err != nil {
+		if !c.writeTriageError(ctx, w, err) {
+			status := http.StatusInternalServerError
+			if ExternalProvider(effective.Provider) {
+				status = http.StatusBadRequest
+			}
+			apierr.Write(w, status, err)
+		}
+		return assistantwire.ModelBinding{}, true
+	}
+	if in.Effort != nil && string(in.Effort) != "null" && p.Kind == "api" {
+		config, e := c.ApiConfig(ctx, effective)
+		if e != nil {
+			apierr.Write(w, 400, e)
+			return assistantwire.ModelBinding{}, true
+		}
+		if !MessagesAPI(config.API) && config.API != "responses" && config.API != "chat" {
+			apierr.Write(w, 400, i18n.Err("assistant-models.err_api_effort"))
+			return assistantwire.ModelBinding{}, true
+		}
+	}
+	clearsOverride := len(modelOverrideFields(p.Override)) != 0 && len(modelOverrideFields(b)) == 0
+	switch {
+	case clearsOverride:
+		if err = c.validateClearedOverride(ctx, p, b, effective, providers); err != nil {
+			apierr.Write(w, http.StatusBadRequest, err)
+			return assistantwire.ModelBinding{}, true
+		}
+	case b != (assistantwire.ModelBinding{}):
+		if err = c.ValidateModel(ctx, p, effective, providers); err != nil {
+			if errors.Is(err, errOrchestratorOverride) {
+				apierr.WriteCode(w, http.StatusBadRequest, proto.CodeOrchestratorOverrideUnsupported, err)
+				return assistantwire.ModelBinding{}, true
+			}
+			apierr.Write(w, 400, err)
+			return assistantwire.ModelBinding{}, true
+		}
+	}
+	return effective, false
 }

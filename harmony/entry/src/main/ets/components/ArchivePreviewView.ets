@@ -1,3 +1,7 @@
+import { secondaryAction, secondaryPlacementLayout } from '../core/SecondaryPlacements';
+import type { SecondaryAction } from '../core/SecondaryPlacements';
+import type { NativePlacementActions, UIPlacementFormFactor } from '../core/UIPlacementProjection';
+import { SecondaryMore } from './SecondaryPlacementActions';
 import { common } from '@kit.AbilityKit';
 import { pasteboard } from '@kit.BasicServicesKit';
 import { fileIo, picker } from '@kit.CoreFileKit';
@@ -8,6 +12,7 @@ import { Colors } from '../design/Colors';
 import { ButtonStyles } from '../design/Controls';
 import { IconActions } from '../design/IconActions';
 import { PhoneStyle } from '../design/PhoneStyle';
+import { formatCount, formatCountWith } from '../core/LocalePluralize';
 import { tr } from '../design/Strings';
 import { Symbols } from '../design/Symbols';
 import { Tokens } from '../design/Tokens';
@@ -74,6 +79,8 @@ function formatArchiveString(key: string, pairs: TemplatePair[]): string {
 @ComponentV2
 export struct ArchivePreviewView {
   @Require @Param model: ClientModel;
+  @Param placementFormFactor: UIPlacementFormFactor = 'compact';
+  @Local private archiveFilterRevealed: boolean = false;
   @Require @Param machineId: string;
   @Require @Param filePath: string;
   @Param fileName: string = '';
@@ -113,6 +120,48 @@ export struct ArchivePreviewView {
 
   private currentSourceKey(): string {
     return this.machineId + '\n' + this.cwd + '\n' + this.filePath;
+  }
+
+  @Computed get archivePlacement(): NativePlacementActions {
+    return secondaryPlacementLayout(this.model.publicPlacementRead, this.placementFormFactor, 'filePreview');
+  }
+
+  @Monitor('archivePlacement')
+  archivePlacementChanged(): void {
+    if (this.archivePlacement.visibility.get('core/files.archive-filter') === 'hidden' && this.filterQuery) this.applyFilter('');
+  }
+
+  private downloadTarget(entry: ArchiveEntry): string {
+    return this.model.scope() + ':' + String(this.model.connectionGeneration()) + ':' +
+      this.machineId + ':' + this.filePath + ':' + entry.path;
+  }
+
+  @Builder entryDownload(entry: ArchiveEntry, identity: string, primary: boolean, tap: boolean = false) {
+    if (this.archivePlacement.visibility.get('core/files.archive-entry-download') === 'pinned') {
+      if (primary) {
+        Button(tr('archive_preview_download_entry')).attributeModifier(ButtonStyles.primary).enabled(!this.actionBusy)
+          .onClick(() => { void this.downloadSingleEntry(entry); })
+      } else {
+        Button({ type: ButtonType.Circle }) {
+          SymbolGlyph(IconActions.symbol('download')).fontSize(Tokens.symbolFont).fontColor([IconActions.color('download', false)])
+        }.attributeModifier(ButtonStyles.icon).accessibilityText(tr('archive_preview_download_entry'))
+          .bindTips(tr('archive_preview_download_entry')).enabled(!this.actionBusy)
+          .onClick(() => { if (tap) Haptics.tap(); void this.downloadSingleEntry(entry); })
+          .id(identity)
+      }
+    } else if (this.archivePlacement.visibility.get('core/files.archive-entry-download') === 'more') {
+      SecondaryMore({
+        items: [secondaryAction('core/files.archive-entry-download', tr('archive_preview_download_entry'),
+          !this.actionBusy, this.downloadTarget(entry))],
+        run: (item: SecondaryAction) => {
+          if (this.active && this.downloadTarget(entry) === item.identity && !this.actionBusy &&
+            this.archivePlacement.visibility.get(item.id) === 'more') {
+            if (tap) Haptics.tap();
+            void this.downloadSingleEntry(entry);
+          }
+        }
+      })
+    }
   }
 
   private setFilterFocus(focused: boolean): void {
@@ -451,11 +500,8 @@ export struct ArchivePreviewView {
 
   private folderAccessibilityLabel(row: ArchiveFlatRow): string {
     const stateLabel = tr(row.expanded ? 'archive_preview_state_expanded' : 'archive_preview_state_collapsed');
-    return formatArchiveString('archive_preview_a11y_folder_toggle', [
-      { key: 'name', value: row.node.name },
-      { key: 'count', value: String(row.node.childCount) },
-      { key: 'state', value: stateLabel }
-    ]);
+    return formatCountWith(tr, 'archive_preview_a11y_folder_toggle_one', 'archive_preview_a11y_folder_toggle',
+      row.node.childCount, ['name', 'state'], [row.node.name, stateLabel]);
   }
 
   private entrySizeText(entry: ArchiveEntry): string {
@@ -484,7 +530,7 @@ export struct ArchivePreviewView {
   }
 
   private summarySubtitle(): string {
-    const base = formatArchiveString('archive_preview_summary', [
+    const base = formatArchiveString('archive_preview_summary_counts', [
       { key: 'files', value: String(this.counts.files) },
       { key: 'folders', value: String(this.counts.folders) }
     ]);
@@ -658,17 +704,7 @@ export struct ArchivePreviewView {
           .id('archive.preview.entry.external')
         }
 
-        Button({ type: ButtonType.Circle }) {
-          SymbolGlyph(IconActions.symbol('download'))
-            .fontSize(Tokens.symbolFont)
-            .fontColor([IconActions.color('download', false)])
-        }
-        .attributeModifier(ButtonStyles.icon)
-        .accessibilityText(tr('archive_preview_download_entry'))
-        .bindTips(tr('archive_preview_download_entry'))
-        .enabled(!this.actionBusy)
-        .onClick(() => { void this.downloadSingleEntry(entry); })
-        .id('archive.preview.entry.download')
+        this.entryDownload(entry, 'archive.preview.entry.download', false)
       }
       .width('100%')
 
@@ -730,10 +766,7 @@ export struct ArchivePreviewView {
             .lineHeight(Tokens.typeLineHeightVp('secondary', this.env.fontScale, this.isCompact))
             .fontColor(Colors.secondary)
             .textAlign(TextAlign.Center)
-          Button(tr('archive_preview_download_entry'))
-            .attributeModifier(ButtonStyles.primary)
-            .enabled(!this.actionBusy)
-            .onClick(() => { void this.downloadSingleEntry(entry); })
+          this.entryDownload(entry, '', true)
         }
         .width('100%')
         .layoutWeight(1)
@@ -744,7 +777,7 @@ export struct ArchivePreviewView {
         classifyArchiveEntryRenderKind(entry.name, this.entryMime) === 'audio') {
         RichFileContentView({
           fileName: entry.name,
-          filePath: entry.path,
+          filePath: entry.path, modePlacement: this.archivePlacement.visibility.get('core/files.view-mode') ?? 'pinned',
           mime: this.entryMime,
           text: this.entryText,
           isText: this.entryIsText,
@@ -796,10 +829,7 @@ export struct ArchivePreviewView {
                 .enabled(!this.actionBusy)
                 .onClick(() => { void this.openSelectedEntryExternal(); })
             }
-            Button(tr('archive_preview_download_entry'))
-              .attributeModifier(ButtonStyles.primary)
-              .enabled(!this.actionBusy)
-              .onClick(() => { void this.downloadSingleEntry(entry); })
+            this.entryDownload(entry, '', true)
           }
           .width('100%')
         }
@@ -962,20 +992,7 @@ export struct ArchivePreviewView {
           })
 
           if (isArchiveEntryPreviewable(row.node.entry, this.maxEntryLimitBytes())) {
-            Button({ type: ButtonType.Circle }) {
-              SymbolGlyph(IconActions.symbol('download'))
-                .fontSize(Tokens.symbolFont)
-                .fontColor([IconActions.color('download', false)])
-            }
-            .attributeModifier(ButtonStyles.icon)
-            .accessibilityText(tr('archive_preview_download_entry'))
-            .bindTips(tr('archive_preview_download_entry'))
-            .enabled(!this.actionBusy)
-            .onClick(() => {
-              Haptics.tap();
-              void this.downloadSingleEntry(row.node.entry);
-            })
-            .id('archive.preview.download_entry.' + row.node.path)
+            this.entryDownload(row.node.entry, 'archive.preview.download_entry.' + row.node.path, false, true)
           }
         }
       }
@@ -1046,9 +1063,7 @@ export struct ArchivePreviewView {
         .width('100%')
 
       if (listing.unsafeEntries > 0) {
-        Text(formatArchiveString('archive_preview_unsafe_skipped', [
-          { key: 'count', value: String(listing.unsafeEntries) }
-        ]))
+        Text(formatCount(tr, 'archive_preview_unsafe_skipped_one', 'archive_preview_unsafe_skipped', listing.unsafeEntries))
           .fontSize(Tokens.typeSize('caption', this.isCompact))
           .minFontScale(Tokens.typeMinScale('caption'))
           .maxFontScale(Tokens.typeMaxScale('caption'))
@@ -1094,7 +1109,21 @@ export struct ArchivePreviewView {
       }
       .width('100%')
 
-      if (shouldShowArchiveFilter(listing, this.treeRoots, this.filterQuery)) {
+      if (shouldShowArchiveFilter(listing, this.treeRoots, this.filterQuery) &&
+        this.archivePlacement.visibility.get('core/files.archive-filter') === 'more') {
+        SecondaryMore({
+          items: [secondaryAction('core/files.archive-filter', tr('archive_preview_filter_placeholder'), true,
+            this.filePath, this.archiveFilterRevealed || !!this.filterQuery)],
+          run: (item: SecondaryAction) => {
+            if (this.filePath !== item.identity || this.archivePlacement.visibility.get(item.id) !== 'more') return;
+            this.archiveFilterRevealed = !(this.archiveFilterRevealed || !!this.filterQuery);
+            if (!this.archiveFilterRevealed) this.applyFilter('');
+          }
+        })
+      }
+      if (shouldShowArchiveFilter(listing, this.treeRoots, this.filterQuery) &&
+        (this.archivePlacement.visibility.get('core/files.archive-filter') === 'pinned' ||
+          this.archivePlacement.visibility.get('core/files.archive-filter') === 'more' && (this.archiveFilterRevealed || !!this.filterQuery))) {
         Search({ value: this.filterQuery, placeholder: tr('archive_preview_filter_placeholder') })
           .width('100%')
           .constraintSize({ minHeight: Tokens.controlBar })

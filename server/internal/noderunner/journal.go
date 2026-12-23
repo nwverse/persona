@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/noderunner/runnerproto"
 )
@@ -162,6 +163,32 @@ func (j *journal) finish(err error) {
 		j.exitError = err.Error()
 	}
 	j.notify()
+}
+
+// waitEnded says whether the child's output ended (finish) within d.
+func (j *journal) waitEnded(d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	for {
+		j.mu.Lock()
+		ended, wake := j.ended, j.wake
+		j.mu.Unlock()
+		if ended {
+			return true
+		}
+		select {
+		case <-wake:
+		case <-timer.C:
+			return false
+		}
+	}
+}
+
+// status returns whether the child's output ended and the channel closed on the next change.
+func (j *journal) status() (bool, <-chan struct{}) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.ended, j.wake
 }
 
 // last is the sequence of the last output appended.

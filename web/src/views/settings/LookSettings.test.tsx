@@ -4,26 +4,29 @@
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-const hub = vi.hoisted(() => ({ result: null as unknown, fail: false }));
+const hub = vi.hoisted(() => ({ result: null as unknown, fail: false, token: "" }));
 vi.mock("../../lib/api", async (orig) => {
   const real = await orig<typeof import("../../lib/api")>();
+  const { mockUrlSignResponse } = await import("../../test/url-sign-fixture");
   return {
     ...real,
-    getToken: () => "",
+    getToken: () => hub.token,
     // An older hub (no /looks): the packages from /personas, the choice this browser's (Persona.test.tsx has /looks).
-    api: vi.fn((path: string) =>
-      hub.fail ? Promise.reject(new Error("offline")) : path === "/looks" ? Promise.reject(new real.ApiError(404, "not found", {})) : Promise.resolve(hub.result)),
+    api: vi.fn((path: string, init?: { json?: unknown }) =>
+      path === "/auth/url-sign" ? Promise.resolve(mockUrlSignResponse(init))
+      : hub.fail ? Promise.reject(new Error("offline")) : path === "/looks" ? Promise.reject(new real.ApiError(404, "not found", {})) : Promise.resolve(hub.result)),
   };
 });
 import { t } from "../../i18n";
 import { applyFonts, fontPreference } from "../../ui/font-preference";
 import { BUILTIN_PERSONA, type PersonaInfo } from "../../lib/persona";
-import { ACCENT_PRESETS, applyLook, savedPersonaAccent, setAccentChoice, setGlassTranslucency, setPersonaAccent, setSurfaceStyle } from "../../ui/look";
+import { ACCENT_PRESETS, applyLook, REPLY_HIGHLIGHT_KEY, REPLY_HIGHLIGHTS, savedPersonaAccent, setAccentChoice, setGlassTranslucency, setPersonaAccent, setReplyHighlight, setSurfaceStyle } from "../../ui/look";
+import { TONES } from "../../ui/tone";
 import { choosePersona, refreshPersonas } from "../assistant/Persona";
-import { AgentIconStyleRows, ConversationTopicsBarRow, FontRows, NavRailSideRow, SurfaceStyleRow, ThemeColorPicker, ToneRow, TurnLoadingStyleRows } from "./LookSettings";
+import { AgentIconStyleRows, AssistantTokenSpeedRow, ConversationTopicsBarRow, FontRows, NavRailSideRow, ReplyHighlightRow, SurfaceStyleRow, ThemeColorPicker, ToneRow, TurnLoadingStyleRows } from "./LookSettings";
+import { ASSISTANT_TOKEN_SPEED_KEY, setAssistantTokenSpeedShown } from "../../lib/assistant-token-speed";
 import { setAgentEngineBadgeShown, setAgentIconBackdrop } from "../../lib/agent-avatar-style";
 import { setTurnLoadingIcon, setTurnLoadingSurface } from "../../lib/turn-loading-style";
-import { conversationTopicsBarShown, setConversationTopicsBarShown } from "../../lib/conversation-topics-bar";
 import { NAV_RAIL_SIDE_KEY, navRailSide, setNavRailSide } from "../../lib/nav-rail-side";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -51,7 +54,8 @@ it("shows the light and the dark tone in the same place whatever the scheme, and
   try {
     act(() => root.render(<ToneRow />));
     const before = layout();
-    expect(before).toEqual([[t("ui-look.tone_light_label"), 5], [t("ui-look.tone_dark_label"), 5]]);
+    expect(TONES).toEqual(["default", "graphite", "dimmed", "warm", "midnight", "oled", "forest", "lavender", "paper"]);
+    expect(before).toEqual([[t("ui-look.tone_light_label"), TONES.length], [t("ui-look.tone_dark_label"), TONES.length]]);
     const inUse = () => [...host.querySelectorAll("[data-tone-scheme]")].filter((s) => s.textContent?.includes(t("ui-look.tone_in_use"))).map((s) => s.getAttribute("data-tone-scheme"));
     expect(inUse()).toEqual(["light"]);
     await act(async () => document.documentElement.classList.add("dark"));
@@ -64,6 +68,36 @@ it("shows the light and the dark tone in the same place whatever the scheme, and
   }
 });
 
+it("previews the actual bubbles and check colors for each scheme and respects a fixed accent", () => {
+  localStorage.clear();
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  try {
+    act(() => root.render(<ToneRow />));
+    const card = (scheme: string, tone: typeof TONES[number]) =>
+      host.querySelectorAll<HTMLButtonElement>(`[data-tone-scheme="${scheme}"] [role="radio"]`)[TONES.indexOf(tone)];
+    const paper = card("light", "paper"), slate = card("dark", "dimmed");
+    act(() => { paper.click(); slate.click(); });
+    const bubble = (el: HTMLElement) => el.querySelector<HTMLElement>(".ml-auto")!.style.background;
+    const check = (el: HTMLElement) => el.querySelector<HTMLElement>(".absolute")!.style;
+    expect(bubble(paper)).toBe("rgb(220, 234, 255)");
+    expect(bubble(slate)).toBe("rgb(29, 53, 87)");
+    expect(check(paper).background).toBe("rgb(53, 109, 163)");
+    expect(check(paper).color).toBe("rgb(255, 255, 255)");
+    expect(check(slate).color).toBe("rgb(17, 17, 19)");
+    act(() => setAccentChoice("lark"));
+    expect(bubble(paper)).toBe("rgb(209, 227, 255)");
+    expect(bubble(slate)).toBe("rgb(19, 48, 99)");
+    expect(check(paper).background).not.toBe("rgb(53, 109, 163)");
+  } finally {
+    act(() => root.unmount());
+    setAccentChoice("default");
+    localStorage.clear();
+    delete document.documentElement.dataset.darkTheme;
+    delete document.documentElement.dataset.lightTheme;
+  }
+});
+
 it("picks each scheme's tone on its own and can return to Default", () => {
   localStorage.clear();
   const host = document.createElement("div");
@@ -73,7 +107,7 @@ it("picks each scheme's tone on its own and can return to Default", () => {
     act(() => root.render(<ToneRow />));
     const [light, dark] = [...host.querySelectorAll('[role="radiogroup"]')].map((g) => g.querySelectorAll<HTMLButtonElement>('[role="radio"]'));
     expect([...light].map((radio) => radio.textContent)).toEqual(
-      ["default", "graphite", "dimmed", "warm", "midnight"].map((tone) => t(`ui-look.tone_${tone}`)),
+      TONES.map((tone) => t(`ui-look.tone_${tone}`)),
     );
     expect(light[0].getAttribute("aria-label")).toBe(t("ui-look.tone_option", { scheme: t("ui-look.tone_light_label"), name: t("ui-look.tone_default") }));
     expect([light[0], dark[0]].map((r) => r.getAttribute("aria-checked"))).toEqual(["true", "true"]);
@@ -101,6 +135,10 @@ it("picks each scheme's tone on its own and can return to Default", () => {
 describe("the persona store keeps 跟随形象's accent", () => {
   beforeEach(() => {
     hub.fail = false;
+    hub.token = "tok";
+  });
+  afterEach(() => {
+    hub.token = "";
   });
 
   it("saves the chosen pack's accent, keeps it through a failed load, and clears it for a built-in or a pack gone", async () => {
@@ -200,6 +238,55 @@ describe("主题色's options", () => {
     expect(document.documentElement.dataset.accent).toBe("persona");
     expect(document.getElementById("persona-accent")?.textContent).toContain("--accent: #2255a0;");
   });
+
+  it("keeps Reply highlighting out of the theme color picker", async () => {
+    const radios = await draw();
+    expect(radios).toHaveLength(1 + ACCENT_PRESETS.length);
+    expect(radios.some((radio) => radio.getAttribute("aria-label")?.includes(t("ui-look.reply_highlight")))).toBe(false);
+  });
+});
+
+describe("Reply highlighting", () => {
+  let host: HTMLDivElement;
+  let root: Root;
+  beforeEach(async () => {
+    localStorage.clear();
+    setAccentChoice("coral");
+    setReplyHighlight("off");
+    host = document.createElement("div");
+    document.body.appendChild(host);
+    root = createRoot(host);
+    await act(async () => root.render(<ReplyHighlightRow />));
+  });
+  afterEach(() => {
+    act(() => root.unmount());
+    host.remove();
+    localStorage.clear();
+    applyLook();
+  });
+
+  const cards = () => [...host.querySelectorAll<HTMLButtonElement>('[data-settings-row="reply-highlight"] [role="radio"]')];
+  const checked = () => cards().filter((card) => card.getAttribute("aria-checked") === "true").map((card) => card.getAttribute("aria-label"));
+
+  it("offers every palette as a card that shows its own colors", () => {
+    expect(cards().map((card) => card.getAttribute("aria-label"))).toEqual(REPLY_HIGHLIGHTS.map((v) => t(`ui-look.reply_highlight_${v}`)));
+    expect(cards().map((card) => card.querySelector<HTMLElement>("[data-reply-highlight-preview]")!.dataset.replyHighlight))
+      .toEqual(REPLY_HIGHLIGHTS.map((v) => (v === "off" ? undefined : v)));
+  });
+
+  it("applies the chosen palette at once, independently of the selected accent, and restores Off", () => {
+    expect(checked()).toEqual([t("ui-look.reply_highlight_off")]);
+    for (const [i, value] of REPLY_HIGHLIGHTS.entries()) {
+      act(() => cards()[i]!.click());
+      expect(checked()).toEqual([t(`ui-look.reply_highlight_${value}`)]);
+      expect(localStorage.getItem(REPLY_HIGHLIGHT_KEY)).toBe(value);
+      expect(document.documentElement.dataset.replyHighlight).toBe(value === "off" ? undefined : value);
+      expect(localStorage.getItem("persona.accent")).toBe("coral");
+      expect(document.documentElement.dataset.accent).toBe("coral");
+    }
+    act(() => cards()[0]!.click());
+    expect(document.documentElement.dataset.replyHighlight).toBeUndefined();
+  });
 });
 
 describe("Appearance font settings", () => {
@@ -291,25 +378,26 @@ describe("Window style & glass translucency controls", () => {
     applyLook();
   });
 
-  it("hides the translucency slider under Default and shows + updates it under Liquid Glass", async () => {
-    expect(host.querySelector('input[type="range"]')).toBeNull();
+  it("keeps a saved translucency ready under Default and applies it when Frosted Glass is selected", async () => {
+    const slider = host.querySelector<HTMLInputElement>('input[type="range"]')!;
+    expect(slider.value).toBe("75");
+    expect(slider.step).toBe("5");
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(slider, "90");
+      slider.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    expect(slider.value).toBe("90");
+    expect(document.documentElement.style.getPropertyValue("--glass-t")).toBe("");
+
     const liquidGlassBtn = [...host.querySelectorAll("button")].find((b) => b.textContent === t("ui-look.surface_liquid_glass"))!;
     await act(async () => liquidGlassBtn.click());
-
-    const slider = host.querySelector<HTMLInputElement>('input[type="range"]');
-    expect(slider).not.toBeNull();
-    expect(slider!.value).toBe("75");
-    expect(slider!.step).toBe("5");
-    await act(async () => {
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(slider!, "90");
-      slider!.dispatchEvent(new Event("change", { bubbles: true }));
-    });
     expect(document.documentElement.style.getPropertyValue("--glass-t")).toBe("0.90");
-    expect(host.textContent).toContain("90%");
 
     const defaultBtn = [...host.querySelectorAll("button")].find((b) => b.textContent === t("ui-look.surface_default"))!;
     await act(async () => defaultBtn.click());
-    expect(host.querySelector('input[type="range"]')).toBeNull();
+    expect(host.querySelector('input[type="range"]')).toBe(slider);
+    expect(slider.value).toBe("90");
+    expect(document.documentElement.style.getPropertyValue("--glass-t")).toBe("");
   });
 });
 
@@ -417,10 +505,10 @@ describe("Turn loading indicator and capsule controls", () => {
 describe("Top conversation topics bar setting", () => {
   let host: HTMLDivElement;
   let root: Root;
+  const storageKey = "persona.conversation-topics-bar";
 
   beforeEach(async () => {
     localStorage.clear();
-    setConversationTopicsBarShown(true);
     host = document.createElement("div");
     document.body.appendChild(host);
     root = createRoot(host);
@@ -431,38 +519,33 @@ describe("Top conversation topics bar setting", () => {
     act(() => root.unmount());
     host.remove();
     localStorage.clear();
-    setConversationTopicsBarShown(true);
   });
 
-  it("defaults to on, persists browser-local toggle changes, and syncs across tabs", async () => {
+  it("defaults to off, persists an opt-in, and syncs across tabs", async () => {
     const sw = host.querySelector<HTMLButtonElement>('[data-settings-row="conversation-topics-bar"] [role="switch"]')!;
     expect(sw).not.toBeNull();
-    expect(sw.getAttribute("aria-checked")).toBe("true");
-    expect(conversationTopicsBarShown()).toBe(true);
-    expect(localStorage.getItem("persona.conversation-topics-bar")).toBeNull();
-
-    await act(async () => sw.click());
     expect(sw.getAttribute("aria-checked")).toBe("false");
-    expect(conversationTopicsBarShown()).toBe(false);
-    expect(localStorage.getItem("persona.conversation-topics-bar")).toBe("false");
+    expect(localStorage.getItem(storageKey)).toBeNull();
 
     await act(async () => sw.click());
     expect(sw.getAttribute("aria-checked")).toBe("true");
-    expect(conversationTopicsBarShown()).toBe(true);
-    expect(localStorage.getItem("persona.conversation-topics-bar")).toBeNull();
+    expect(localStorage.getItem(storageKey)).toBe("true");
 
-    // Cross-tab storage sync
-    localStorage.setItem("persona.conversation-topics-bar", "false");
-    await act(async () => {
-      dispatchEvent(new StorageEvent("storage", { key: "persona.conversation-topics-bar" }));
-    });
+    await act(async () => sw.click());
     expect(sw.getAttribute("aria-checked")).toBe("false");
+    expect(localStorage.getItem(storageKey)).toBeNull();
 
-    localStorage.setItem("persona.conversation-topics-bar", "true");
+    localStorage.setItem(storageKey, "true");
     await act(async () => {
-      dispatchEvent(new StorageEvent("storage", { key: "persona.conversation-topics-bar" }));
+      dispatchEvent(new StorageEvent("storage", { key: storageKey, newValue: "true" }));
     });
     expect(sw.getAttribute("aria-checked")).toBe("true");
+
+    localStorage.removeItem(storageKey);
+    await act(async () => {
+      dispatchEvent(new StorageEvent("storage", { key: storageKey, oldValue: "true" }));
+    });
+    expect(sw.getAttribute("aria-checked")).toBe("false");
   });
 });
 
@@ -515,5 +598,58 @@ describe("Message navigation bar position setting", () => {
       dispatchEvent(new StorageEvent("storage", { key: null }));
     });
     expect(radios().map((r) => r.getAttribute("aria-checked"))).toEqual(["true", "false"]);
+  });
+});
+
+describe("Show token speed (TPS) in Assistant chats setting (#26174)", () => {
+  let host: HTMLDivElement;
+  let root: Root;
+
+  beforeEach(async () => {
+    localStorage.clear();
+    setAssistantTokenSpeedShown(false);
+    host = document.createElement("div");
+    document.body.appendChild(host);
+    root = createRoot(host);
+    await act(async () => root.render(<AssistantTokenSpeedRow />));
+  });
+
+  afterEach(() => {
+    act(() => root.unmount());
+    host.remove();
+    localStorage.clear();
+    setAssistantTokenSpeedShown(false);
+  });
+
+  it("defaults to off, persists an opt-in, and syncs across tabs", async () => {
+    const sw = host.querySelector<HTMLButtonElement>('[data-settings-row="assistant-token-speed"] [role="switch"]')!;
+    expect(sw).not.toBeNull();
+    expect(sw.getAttribute("aria-checked")).toBe("false");
+    expect(localStorage.getItem(ASSISTANT_TOKEN_SPEED_KEY)).toBeNull();
+
+    await act(async () => sw.click());
+    expect(sw.getAttribute("aria-checked")).toBe("true");
+    expect(localStorage.getItem(ASSISTANT_TOKEN_SPEED_KEY)).toBe("1");
+
+    await act(async () => sw.click());
+    expect(sw.getAttribute("aria-checked")).toBe("false");
+    expect(localStorage.getItem(ASSISTANT_TOKEN_SPEED_KEY)).toBeNull();
+
+    localStorage.setItem(ASSISTANT_TOKEN_SPEED_KEY, "1");
+    await act(async () => {
+      dispatchEvent(new StorageEvent("storage", { key: ASSISTANT_TOKEN_SPEED_KEY, newValue: "1" }));
+    });
+    expect(sw.getAttribute("aria-checked")).toBe("true");
+
+    const { resolveSettingsV2Route } = await import("../../lib/settings/compat-routes");
+    const { detectModifiedCategories, searchV2Settings } = await import("../settings-v2/registry");
+    expect(resolveSettingsV2Route(new URL("/settings#assistant-token-speed", "https://example.invalid"))).toEqual({
+      category: "appearance",
+      anchor: "assistant-token-speed",
+    });
+    expect(searchV2Settings("tok/s").items).toContainEqual(
+      expect.objectContaining({ category: "appearance", anchor: "assistant-token-speed" }),
+    );
+    expect(detectModifiedCategories().has("appearance")).toBe(true);
   });
 });

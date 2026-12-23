@@ -41,11 +41,15 @@ func (e *Engine) Matches(kind, id, query string, limit int) []Match {
 		var raw []byte
 		var err error
 		if base := filepath.Base(p); kind == KindRecording && base != "summary.md" && base != "minutes.md" && base != recapMarkdown && base != photosText {
-			raw = recording[base] // the uploaded files, as committed (summary, minutes, recap and photos are the hub's)
+			raw = e.Store.recordingSearchText(recording, base) // the uploaded files, as committed (summary, minutes, recap and photos are the hub's)
 		} else {
 			raw, err = os.ReadFile(p)
 		}
-		if err != nil || !hasAll(fold(string(raw)), ws) {
+		if err != nil {
+			return
+		}
+		raw = searchableReplayText(p, raw)
+		if !hasAll(fold(string(raw)), ws) {
 			return
 		}
 		rel, _ := filepath.Rel(e.Store.Dir, p)

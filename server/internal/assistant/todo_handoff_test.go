@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"strings"
 	"testing"
 	"time"
@@ -18,7 +19,7 @@ import (
 
 func reportHandoffTest(s *Service, session, kind string, receipt map[string]string) (string, error) {
 	args, _ := json.Marshal(map[string]any{"kind": kind, "text": "The release check ran.",
-		"evidence": []string{"check-release: 4 passed"}, "handoff_receipt": receipt})
+		"evidence": []string{"check-release: 4 passed"}, "handoff_receipt": receipt, "findings": []any{}})
 	return s.reportToSupervisor(context.Background(), "box", session, args, time.Now())
 }
 
@@ -106,6 +107,7 @@ func TestConfirmedTaskHandoffsWakeOnlyMatchingOrigin(t *testing.T) {
 		t.Fatal(err)
 	}
 	later := time.Now().Add(61 * time.Minute)
+	quietDigest(s) // the watch's own wakes stay pending while it looks for unattended matters (sweepMatters), as at any pace
 	s.superviseWatch(ctx, later)
 	for _, id := range []string{a.ID, b.ID} {
 		current := todoNow(s, id)
@@ -117,8 +119,9 @@ func TestConfirmedTaskHandoffsWakeOnlyMatchingOrigin(t *testing.T) {
 		if sigs := pendingKinds(s, id); len(sigs) != 0 {
 			t.Fatalf("%s stopped while waiting: %v", current.Title, sigs)
 		}
-		t.Logf("%s after 61 minutes: %s, %s", current.Title, view.Section, current.Supervision.Parked.Reason)
 	}
+	setSuperviseTimings(s, shortSuperviseTimings) // and go out now, at the test's usual pace
+	releaseDigest(s)
 	if ra["id"] == "" || rb["id"] == "" || ra["id"] == rb["id"] {
 		t.Fatalf("the two sends need different receipt IDs: %v, %v", ra, rb)
 	}
@@ -131,10 +134,7 @@ func TestConfirmedTaskHandoffsWakeOnlyMatchingOrigin(t *testing.T) {
 		{"todo_id", b.ID, "receiver"},
 		{"head", head, "origin-b"},
 	} {
-		copyReceipt := make(map[string]string, len(ra))
-		for key, value := range ra {
-			copyReceipt[key] = value
-		}
+		copyReceipt := maps.Clone(ra)
 		copyReceipt[bad.key] = bad.value
 		if got, err := reportHandoffTest(s, bad.session, "done", copyReceipt); err == nil {
 			t.Fatalf("unmatched receipt accepted: %s (%s)", bad.key, got)
@@ -183,7 +183,61 @@ func TestConfirmedTaskHandoffsWakeOnlyMatchingOrigin(t *testing.T) {
 	if st := todoNow(restarted, b.ID).Supervision.State; st != reviewParked {
 		t.Fatalf("waiting sibling after restart = %s", st)
 	}
-	t.Log("one matching receipt: A=pending_review B=parked; duplicate after Postgres reload: 0 new wakes")
+}
+
+// A non-code stage gates on a verifiable artifact instead of a commit head, while a head-only gate keeps working.
+func TestTaskHandoffGatesOnAVerifiableArtifact(t *testing.T) {
+	s, f, a, _, receiving := handoffTestTodos(t, nil)
+	ref := "https://github.com/nwverse/persona/pull/30501"
+	args := func(handoff map[string]any) map[string]any {
+		return map[string]any{"machine": "box", "session_id": "receiver", "text": "Please review the proposal.",
+			"handoff": handoff}
+	}
+	base := func() map[string]any {
+		return map[string]any{"todo_id": a.ID, "receiving_todo_id": receiving.ID, "check": handoffCheck, "until": "2h"}
+	}
+	noEvidence := base()
+	if _, err := s.runTool(context.Background(), "server", "conv1", "agent_send", mustJSON(args(noEvidence))); err == nil ||
+		!strings.Contains(err.Error(), "head, or a verifiable artifact_ref") || len(sentToAgent(f)) != 0 {
+		t.Fatalf("a handoff without evidence was accepted or sent: %v", err)
+	}
+	handoff := base()
+	handoff["artifact_ref"], handoff["stage"] = ref, "review"
+	handoff["summary"], handoff["deliverables"], handoff["open_risks"] = "Review the implementation plan",
+		[]string{"reviewed plan"}, []string{"scope may grow"}
+	if _, err := s.runTool(context.Background(), "server", "conv1", "agent_send", mustJSON(args(handoff))); err != nil {
+		t.Fatal(err)
+	}
+	sent := strings.Join(sentToAgent(f), "\n")
+	for _, want := range []string{"Please review the proposal.", "<todo-handoff>", "Stage: review", "Gate artifact: " + ref,
+		"Contract summary: Review the implementation plan", "- reviewed plan", "- scope may grow"} {
+		if !strings.Contains(sent, want) {
+			t.Fatalf("the receiving prompt lacks %q:\n%s", want, sent)
+		}
+	}
+	var receipt map[string]string
+	for _, line := range strings.Split(sent, "\n") {
+		if strings.HasPrefix(line, "{") && json.Unmarshal([]byte(line), &receipt) == nil && receipt["todo_id"] == a.ID {
+			break
+		}
+	}
+	if receipt["artifact_ref"] != ref || receipt["head"] != "" || receipt["check"] != handoffCheck {
+		t.Fatalf("the receipt does not name the artifact gate: %v", receipt)
+	}
+	wrong := maps.Clone(receipt)
+	wrong["artifact_ref"] = "https://github.com/nwverse/persona/pull/1"
+	if got, err := reportHandoffTest(s, "receiver", "done", wrong); err == nil {
+		t.Fatalf("a receipt for another artifact was accepted: %s", got)
+	}
+	if got, err := reportHandoffTest(s, "receiver", "done", receipt); err != nil {
+		t.Fatal(err)
+	} else if !strings.Contains(got, "recorded") {
+		t.Fatalf("artifact receipt: %s", got)
+	}
+	settleService(t, s)
+	if cur := todoNow(s, a.ID); cur.Supervision.State != reviewPending {
+		t.Fatalf("the artifact gate did not return the origin to review: %+v", cur.Supervision)
+	}
 }
 
 func TestTaskHandoffRequiresDeliveryConfirmation(t *testing.T) {

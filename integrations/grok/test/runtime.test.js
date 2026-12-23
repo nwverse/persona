@@ -1147,7 +1147,7 @@ test('failed overlapping scan clears rescanning so subsequent scans recover', as
   assert.equal(rows4.some((r) => r.session_id === ID), true)
 })
 
-// ---- Wave 2 (#24036): uncapped listHistory and persisted timestamp fidelity ----
+// ---- #24036: uncapped listHistory and persisted timestamp fidelity ----
 
 const HISTORY_UUIDS = {
   oldTerminal: 'aaaaaaaa-0000-4000-8000-000000000001',
@@ -1297,4 +1297,225 @@ test('session items from a rediscovered transcript carry the persisted event tim
   const page = await f.node.peer.call('session.items', { session_id: `grok-chat-${raw}` })
   assert.equal(page.items[0].text, 'Old persisted question')
   assert.equal(page.items[0].ts, eventAt)
+})
+
+test('queued turn reloads the session on a restarted ACP process before applying settings or prompting', async (t) => {
+  const f = await fixture(t)
+  await f.start()
+  const origReady = f.acp.ready.bind(f.acp)
+  const origCall = f.acp.call.bind(f.acp)
+  let crashed = false
+  const callGenerations = []
+  f.acp.ready = async () => {
+    if (crashed) {
+      crashed = false
+      f.acp.generation++
+    }
+    return origReady()
+  }
+  f.acp.call = async (method, params, timeout) => {
+    await f.acp.ready()
+    callGenerations.push({ method, generation: f.acp.generation, params })
+    return origCall(method, params, timeout)
+  }
+
+  await f.send('First turn', { client_msg_id: 'turn-1' })
+  await until('first prompt starts', () => f.acp.prompts.length === 1)
+  const queued = await f.send('Second turn', { client_msg_id: 'turn-2', effort: 'low' })
+  assert.equal(queued.queued, true)
+
+  // Write Turn 1's transcript so readTranscript() runs during Turn 2's reload without clobbering Turn 2's user echo.
+  const dir = join(f.home, '.grok', 'sessions', encodeURIComponent(f.cwd), RAW)
+  await mkdir(dir, { recursive: true })
+  await writeFile(
+    join(dir, 'updates.jsonl'),
+    JSON.stringify({ method: 'session/update', params: { update: { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'First turn' } } } }) + '\n',
+  )
+
+  // Simulate the ACP child exiting mid-turn (GrokAcp.lost rejects pending RPCs and emits 'gone').
+  crashed = true
+  const exitErr = new Error('Grok exited (SIGTERM)')
+  f.acp.prompts[0].reject(exitErr)
+  f.acp.emit('gone', exitErr)
+
+  await until('second prompt starts on successor ACP process', () => f.acp.prompts.length === 2)
+  const gen2Calls = callGenerations.filter((c) => c.generation === 2)
+  assert.equal(gen2Calls[0]?.method, 'session/load', 'successor ACP process must receive session/load before config/prompt')
+  assert.equal(gen2Calls[0]?.params?.sessionId, RAW)
+  assert.equal(gen2Calls[0]?.params?.mcpServers?.length, 1)
+  assert.ok(gen2Calls[0]?.params?._meta?.['x.ai/hooks'])
+  assert.deepEqual(
+    gen2Calls.map((c) => c.method),
+    ['session/load', 'session/set_config_option', 'session/prompt'],
+  )
+  assert.ok(
+    f.runtime.sessions.get(ID).items.some((i) => i.role === 'user' && i.text === 'Second turn'),
+    'queued turn user message must remain visible after reload',
+  )
+  await f.done('Recovered reply')
+  await f.runtime.sessions.get(ID).tail
+  assert.equal(f.runtime.sessions.get(ID).lastText, 'Recovered reply')
+})
+
+test('ACP gone clears loaded generation so terminal ownership is detected before the next restart', async (t) => {
+  const f = await fixture(t)
+  await f.start()
+  f.acp.emit('gone', new Error('Grok exited (SIGTERM)'))
+  await holdInTerminal(f, RAW)
+  await assert.rejects(f.send('While held in terminal'), (err) => err.code === 'terminal_open')
+})
+
+test('listHistory preserves fresher live updated_at over stale disk active_at and fresher disk summary over stale memory', async (t) => {
+  const f = await fixture(t)
+  const tenDaysAgo = new Date(Date.now() - 10 * 24 * 3600 * 1000).toISOString()
+  const fiveMinAgo = new Date(Date.now() - 5 * 60 * 1000).toISOString()
+  const idA = `grok-chat-${HISTORY_UUIDS.assistantA}`
+  const idB = `grok-chat-${HISTORY_UUIDS.assistantB}`
+
+  await writeHistorySession(f, { raw: HISTORY_UUIDS.assistantA, cwd: f.cwd, updatedAt: tenDaysAgo, title: 'Resumed live chat' })
+  await writeHistorySession(f, { raw: HISTORY_UUIDS.assistantB, cwd: f.cwd, updatedAt: tenDaysAgo, title: 'Disk-advanced chat' })
+  await f.runtime.driver.listSessions()
+
+  // Continue assistantA live without rewriting its older summary.json on disk.
+  await f.runtime.driver.send({ session_id: idA, text: 'Resume this older thread', client_msg_id: 'hist-live-1' })
+  await until('resumed prompt started', () => f.acp.prompts.length === 1)
+  f.acp.prompts[0].resolve({ stopReason: 'end_turn' })
+  await f.runtime.sessions.get(idA).tail
+
+  // Advance assistantB on disk more recently than the in-memory copy without re-scanning.
+  await writeHistorySession(f, { raw: HISTORY_UUIDS.assistantB, cwd: f.cwd, updatedAt: fiveMinAgo, title: 'Disk-advanced chat' })
+
+  const recent = await f.runtime.driver.listHistory({
+    since: new Date(Date.now() - 3600 * 1000).toISOString(),
+    until: new Date(Date.now() + 3600 * 1000).toISOString(),
+    limit: 200,
+  })
+  assert.deepEqual(
+    recent.rows.map((r) => r.session_id),
+    [idA, idB],
+    'live-updated session must stay in recent history window ahead of older disk-updated session',
+  )
+  const rowA = recent.rows[0]
+  assert.equal(rowA.active_at, rowA.updated_at)
+  assert.ok(Date.parse(rowA.active_at) > Date.parse(fiveMinAgo), 'fresher live timestamp must not be shadowed by stale disk active_at')
+
+  const rowB = recent.rows[1]
+  assert.equal(rowB.active_at, fiveMinAgo)
+  assert.equal(rowB.updated_at, fiveMinAgo, 'fresher disk summary timestamp must also advance merged updated_at')
+})
+
+test('stop() aborts active turns, drops queued turns, and drains metadata writes without persisting synthetic failures', async (t) => {
+  const f = await fixture(t)
+  // Mirror real GrokAcp.stop(), which rejects pending RPCs and subsequent calls with a stop error.
+  let acpStopped = false
+  const origReady = f.acp.ready.bind(f.acp)
+  const origCall = f.acp.call.bind(f.acp)
+  f.acp.ready = async () => {
+    if (acpStopped) throw new Error('Grok runtime is stopped')
+    return origReady()
+  }
+  f.acp.call = async (method, params, timeout) => {
+    if (acpStopped) throw new Error('Grok runtime is stopped')
+    return origCall(method, params, timeout)
+  }
+  f.acp.stop = async () => {
+    acpStopped = true
+    for (const p of f.acp.prompts.splice(0)) p.reject(new Error('Grok runtime stopped'))
+  }
+
+  await f.start()
+  await f.send('Active turn')
+  await until('active prompt dispatched', () => f.acp.prompts.length === 1)
+  const queued = await f.send('Queued turn')
+  assert.equal(queued.queued, true)
+
+  await f.runtime.stop()
+
+  const s = f.runtime.sessions.get(ID)
+  assert.equal(s.running, false)
+  assert.equal(s.queued, 0)
+  assert.equal(s.failure, null, 'stopping cleanly must not record a synthetic failure on the active turn')
+  assert.equal(f.acp.calls.filter((c) => c.method === 'session/prompt').length, 1, 'queued turns must not start after stop()')
+  const dir = join(f.home, '.grok', 'sessions', encodeURIComponent(f.cwd), RAW)
+  const meta = JSON.parse(await readFile(join(dir, 'persona-runtime.json'), 'utf8'))
+  assert.equal(meta.failure, undefined, 'stop() must not persist a synthetic shutdown failure to persona-runtime.json')
+})
+
+test('session.start forwards image-only initial prompts and permission prompts fall back to stored tool details', async (t) => {
+  const f = await fixture(t)
+  await f.node.peer.call('session.start', {
+    cwd: f.cwd,
+    assistant: true,
+    permission_mode: 'default',
+    prompt: '',
+    images: [{ data: 'aGVsbG8=', mime: 'image/png' }],
+    client_msg_id: 'start-img-only',
+  })
+  await until('image-only start prompt sent', () => f.acp.prompts.length === 1)
+  assert.deepEqual(
+    f.acp.prompts[0].params.prompt.find((b) => b.type === 'image'),
+    { type: 'image', data: 'aGVsbG8=', mimeType: 'image/png' },
+  )
+
+  // Grok ACP emits tool details in tool_call and may omit title/rawInput on session/request_permission.
+  f.acp.update({
+    sessionUpdate: 'tool_call',
+    toolCallId: 'perm-stored',
+    _meta: { 'x.ai/tool': { name: 'run_terminal_command' } },
+    title: 'Run command',
+    rawInput: { command: 'ls -la /tmp' },
+  })
+  f.node.resolve = () => ({ allow: true })
+  const perm = await f.acp.request('session/request_permission', {
+    sessionId: RAW,
+    toolCall: { toolCallId: 'perm-stored' },
+    options: [{ kind: 'allow_once', optionId: 'yes' }],
+  })
+  assert.deepEqual(perm, { outcome: { outcome: 'selected', optionId: 'yes' } })
+  assert.equal(f.node.asked.length, 1)
+  assert.equal(f.node.asked[0].tool_name, 'Bash')
+  assert.deepEqual(f.node.asked[0].tool_input, { command: 'ls -la /tmp' })
+  await f.done()
+})
+
+test('watch/cursor, item, image, modes, and send discover on-disk conversations lazily without a prior listSessions scan', async (t) => {
+  const logs = []
+  const f = await fixture(t, { log: (m) => logs.push(m) })
+  const { dir } = await nativeSummary(f)
+  const transcript = [
+    { method: 'session/update', params: { update: { sessionUpdate: 'user_message_chunk', content: { type: 'text', text: 'hello from disk' } } } },
+    { method: 'session/update', params: { update: { sessionUpdate: 'user_message_chunk', content: { type: 'image', mimeType: 'image/png', data: 'aGVsbG8=' } } } },
+  ].map((line) => JSON.stringify(line)).join('\n') + '\n'
+  await writeFile(join(dir, 'updates.jsonl'), transcript)
+
+  // Each RPC must independently discover the on-disk session when the in-memory map is cold.
+  f.runtime.sessions.clear()
+  await f.node.peer.call('session.watch', { session_id: ID, since_seq: 0 })
+  assert.equal(f.runtime.sessions.has(ID), true, 'session.watch cursor lookup must discover on-disk session')
+  assert.equal(logs.some((m) => m.includes('catch up')), false, `unexpected watch catch-up error: ${logs.join('; ')}`)
+  await f.node.peer.call('session.unwatch', { session_id: ID })
+
+  f.runtime.sessions.clear()
+  const it = await f.node.peer.call('session.item', { session_id: ID, item_id: '1#0' })
+  assert.equal(it.text, 'hello from disk')
+
+  f.runtime.sessions.clear()
+  const img = await f.node.peer.call('session.image', { session_id: ID, item_id: '2#0' })
+  assert.equal(img.mime, 'image/png')
+  assert.equal(img.data, 'aGVsbG8=')
+
+  f.runtime.sessions.clear()
+  await f.node.peer.call('session.modes', { session_id: ID, permission_mode: 'acceptEdits' })
+  assert.equal(f.runtime.sessions.get(ID)?.mode, 'acceptEdits')
+
+  f.runtime.sessions.clear()
+  await f.send('follow up after restart')
+  await until('lazy-discovered send prompt dispatched', () => f.acp.prompts.length === 1)
+  assert.equal(f.acp.prompts[0].params.sessionId, RAW)
+  await f.done()
+
+  await assert.rejects(
+    f.node.peer.call('session.send', { session_id: 'grok-chat-00000000-0000-4000-8000-000000000000', text: 'missing' }),
+    /unavailable|not_found/,
+  )
 })

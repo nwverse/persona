@@ -79,26 +79,30 @@ func AboveInputBox(screen string) []string {
 	return lines
 }
 
-// run is a stretch of characters drawn with the same dim / inverse state.
+// run is a stretch of characters drawn with the same dim / inverse / grey state.
 type run struct {
 	text         string
 	dim, inverse bool
+	// grey: the foreground is set to a mid grey (greyColor). Claude Code 2.1.3xx draws its suggested next prompt with
+	// one (`38;2;95;95;95` on a light theme, #33511) where 2.1.312 used dim; what the user types has no color of its own.
+	grey bool
 }
 
 var escRE = lazyre.New(`\x1b(?:\[([0-?]*)[ -/]*([@-~])|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_])`)
 
-// sgrRuns splits an ANSI line by dim (SGR 2) and inverse (SGR 7); 38/48/58 colors are skipped whole, so the 2 of
-// `38;2;r;g;b` is not dim.
+// sgrRuns splits an ANSI line by dim (SGR 2), inverse (SGR 7) and a mid-grey foreground; 38/48/58 colors are
+// skipped whole, so the 2 of `38;2;r;g;b` is not dim, and colon-subparameter SGR codes (e.g. `38:2::r:g:b`, `4:3`)
+// do not reset state.
 func sgrRuns(line string) []run {
 	var out []run
-	dim, inverse := false, false
+	dim, inverse, grey := false, false, false
 	off := 0
 	for _, m := range escRE.FindAllStringSubmatchIndex(line, -1) {
 		if m[0] > off {
-			out = append(out, run{line[off:m[0]], dim, inverse})
+			out = append(out, run{line[off:m[0]], dim, inverse, grey})
 		}
 		off = m[1]
-		if m[4] < 0 || line[m[4]:m[5]] != "m" {
+		if m[4] < 0 || line[m[4]:m[5]] != "m" || !sgrParams.MatchString(line[m[0]:m[1]]) {
 			continue
 		}
 		params := "0"
@@ -107,19 +111,48 @@ func sgrRuns(line string) []run {
 		}
 		codes := strings.Split(params, ";")
 		for i := 0; i < len(codes); i++ {
-			c := atoi(codes[i])
+			c, hasSub, ok := parseSGRCode(codes[i])
+			if !ok {
+				continue
+			}
+			if hasSub {
+				if c == 38 {
+					grey = greyColor(strings.Split(codes[i], ":")[1:])
+				}
+				continue
+			}
 			switch c {
 			case 38, 48, 58:
 				if i+1 < len(codes) {
-					switch atoi(codes[i+1]) {
+					next, nextSub, nextOK := parseSGRCode(codes[i+1])
+					if !nextOK {
+						continue
+					}
+					if nextSub {
+						i++
+						continue
+					}
+					var color []string
+					switch next {
 					case 5:
+						color = codes[i+1 : min(i+3, len(codes))]
 						i += 2
 					case 2:
+						color = codes[i+1 : min(i+5, len(codes))]
 						i += 4
+					}
+					if c == 38 {
+						grey = greyColor(color)
 					}
 				}
 			case 0:
-				dim, inverse = false, false
+				dim, inverse, grey = false, false, false
+			case 39:
+				grey = false
+			case 90:
+				grey = true // bright black
+			case 30, 31, 32, 33, 34, 35, 36, 37, 91, 92, 93, 94, 95, 96, 97:
+				grey = false
 			case 22:
 				dim = false
 			case 2:
@@ -132,9 +165,88 @@ func sgrRuns(line string) []run {
 		}
 	}
 	if off < len(line) {
-		out = append(out, run{line[off:], dim, inverse})
+		out = append(out, run{line[off:], dim, inverse, grey})
 	}
 	return out
+}
+
+// greyColor: an extended foreground color, its parameters after the 38 (`2;r;g;b`, `2::r:g:b` with an empty color
+// space, `5;n`), is a mid grey — equal channels between greyLow and greyHigh. Pure black and white are left out: a
+// theme may draw typed text in them, never a suggestion.
+func greyColor(p []string) bool {
+	if len(p) == 0 {
+		return false
+	}
+	var rgb []int
+	switch atoi(p[0]) {
+	case 2:
+		p = p[1:]
+		if len(p) == 4 {
+			p = p[1:] // `38:2:<color space>:r:g:b`
+		}
+		if len(p) != 3 {
+			return false
+		}
+		rgb = []int{atoi(p[0]), atoi(p[1]), atoi(p[2])}
+	case 5:
+		if len(p) != 2 || p[1] == "" {
+			return false
+		}
+		rgb = xterm256(atoi(p[1]))
+	default:
+		return false
+	}
+	return rgb != nil && rgb[0] == rgb[1] && rgb[1] == rgb[2] && rgb[0] >= greyLow && rgb[0] <= greyHigh
+}
+
+// The mid-grey range of greyColor.
+const (
+	greyLow  = 64
+	greyHigh = 192
+)
+
+// xterm256 is the RGB of an xterm 256-color index, nil outside 0–255 (the 16 system colors are only approximated:
+// 8 is bright black, 7 light grey).
+func xterm256(n int) []int {
+	switch {
+	case n == 8:
+		return []int{128, 128, 128}
+	case n == 7:
+		return []int{192, 192, 192}
+	case n >= 0 && n < 16:
+		return []int{0, 0, 1} // a hue: no grey
+	case n >= 16 && n < 232:
+		level := func(v int) int {
+			if v == 0 {
+				return 0
+			}
+			return 55 + 40*v
+		}
+		n -= 16
+		return []int{level(n / 36), level(n / 6 % 6), level(n % 6)}
+	case n >= 232 && n < 256:
+		v := 8 + 10*(n-232)
+		return []int{v, v, v}
+	}
+	return nil
+}
+
+func parseSGRCode(s string) (code int, hasSub, ok bool) {
+	if s == "" {
+		return 0, false, true
+	}
+	head, _, hasSub := strings.Cut(s, ":")
+	if head == "" {
+		return 0, hasSub, false
+	}
+	n := 0
+	for i := 0; i < len(head); i++ {
+		if head[i] < '0' || head[i] > '9' {
+			return 0, hasSub, false
+		}
+		n = n*10 + int(head[i]-'0')
+	}
+	return n, hasSub, true
 }
 
 func atoi(s string) int {
@@ -256,7 +368,7 @@ func ClaudeInput(ansi string) Input {
 	return in
 }
 
-// typed: anything after the ❯ that is not dim, other than Claude's own cursor (inverse, on the first grey character).
+// typed: anything after the ❯ that is neither dim nor grey (run.grey), other than Claude's own cursor (inverse, on the first grey character).
 func typed(b *box, after string) bool {
 	pill := len([]rune(idePillRE.FindString(after)))
 	prompt, first, cursor, grey := false, true, false, false
@@ -275,7 +387,7 @@ func typed(b *box, after string) bool {
 					continue
 				}
 				switch {
-				case r.dim:
+				case r.dim || r.grey:
 					grey = true
 				case first && r.inverse:
 					cursor = true
@@ -311,7 +423,7 @@ func suggestion(b *box, after string) string {
 					sb.WriteRune(' ')
 					continue
 				}
-				if r.dim || (first && r.inverse) {
+				if r.dim || r.grey || (first && r.inverse) {
 					sb.WriteRune(c)
 				}
 				first = false
@@ -468,8 +580,12 @@ func withoutBlankTail(lines []string) []string {
 // agent's own answer is often a numbered list (#2872: its numbers were read as the notice's options, so dismiss_notice
 // refused the notice and the phone offered the agent's prose as buttons).
 func dialogTop(lines []string) int {
+	return dialogTopWithin(lines, DialogLines)
+}
+
+func dialogTopWithin(lines []string, rows int) int {
 	end := len(withoutBlankTail(lines)) // blank rows under the dialog are no part of it (ParseDialog)
-	top := max(0, end-DialogLines)
+	top := max(0, end-rows)
 	start := top
 	for i := end - 1; i >= top; i-- {
 		if isHistory(lines[i]) {

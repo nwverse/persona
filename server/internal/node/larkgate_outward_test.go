@@ -1,3 +1,5 @@
+//go:build !node_shard || node_larkgate
+
 package node
 
 import (
@@ -13,75 +15,20 @@ import (
 
 func TestLarkCheckTagsConnectorOutwardWrites(t *testing.T) {
 	for _, tc := range []struct {
-		name, mode, command string
-		wantOutward         bool
+		name, command string
+		wantOutward   bool
 	}{
-		{
-			name:        "command gate post message",
-			mode:        proto.ModeBypass,
-			command:     `ex POST /conversations/oc_example/messages '{"text":"hello"}'`,
-			wantOutward: true,
-		},
-		{
-			name:        "command gate delete",
-			mode:        proto.ModeBypass,
-			command:     `ex DELETE /chats/oc_example/members/u1`,
-			wantOutward: true,
-		},
-		{
-			name:        "command gate confirm-required read",
-			mode:        proto.ModeDefault,
-			command:     `ex GET /links/open --url-query 'url=https://example.test'`,
-			wantOutward: false,
-		},
-		{
-			name:        "lark-cli send as owner",
-			mode:        proto.ModeBypass,
-			command:     `lark-cli im +messages-send --as user --chat-id oc_example --text hello`,
-			wantOutward: true,
-		},
-		{
-			name:        "lark-cli api post as owner",
-			mode:        proto.ModeBypass,
-			command:     `lark-cli api POST /open-apis/im/v1/messages --data '{"msg_type":"text"}'`,
-			wantOutward: true,
-		},
-		{
-			name:        "lark-cli send as bot in default mode",
-			mode:        proto.ModeDefault,
-			command:     `lark-cli im +messages-send --as bot --chat-id oc_example --text hello`,
-			wantOutward: false,
-		},
-		{
-			name:        "whole-command lark-cli write in loop",
-			mode:        proto.ModeBypass,
-			command:     `for c in oc_a oc_b; do lark-cli im +messages-send --chat-id $c --text hello; done`,
-			wantOutward: true,
-		},
-		{
-			name:        "whole-command lark-cli bot-only send with other command",
-			mode:        proto.ModeDefault,
-			command:     `lark-cli im +messages-send --as bot --chat-id oc_example --text hello; ls /tmp`,
-			wantOutward: false,
-		},
-		{
-			name:        "whole-command connector gate delete in loop",
-			mode:        proto.ModeBypass,
-			command:     `for i in 1 2; do ex DELETE /messages/$i; done`,
-			wantOutward: true,
-		},
-		{
-			name:        "whole-command lark read beside variable command",
-			mode:        proto.ModeBypass,
-			command:     `lark-cli docs +fetch --doc-id ex; $CMD POST /api/v1/items`,
-			wantOutward: true,
-		},
-		{
-			name:        "whole-command unnamed dynamic command",
-			mode:        proto.ModeBypass,
-			command:     `CMD=$SCRIPT_PATH; $CMD POST /api/v1/items`,
-			wantOutward: false,
-		},
+		{"command gate post message", `ex POST /conversations/oc_example/messages '{"text":"hello"}'`, true},
+		{"command gate delete", `ex DELETE /chats/oc_example/members/u1`, true},
+		{"command gate confirm-required read", `ex GET /links/open --url-query 'url=https://example.test'`, false},
+		{"lark-cli send as owner", `lark-cli im +messages-send --as user --chat-id oc_example --text hello`, true},
+		{"lark-cli api post as owner", `lark-cli api POST /open-apis/im/v1/messages --data '{"msg_type":"text"}'`, true},
+		{"lark-cli send as bot in default mode", `lark-cli im +messages-send --as bot --chat-id oc_example --text hello`, false},
+		{"whole-command lark-cli write in loop", `for c in oc_a oc_b; do lark-cli im +messages-send --chat-id $c --text hello; done`, true},
+		{"whole-command lark-cli bot-only send with other command", `lark-cli im +messages-send --as bot --chat-id oc_example --text hello; ls /tmp`, false},
+		{"whole-command connector gate delete in loop", `for i in 1 2; do ex DELETE /messages/$i; done`, true},
+		{"whole-command lark read beside variable command", `lark-cli docs +fetch --doc-id ex; $CMD POST /api/v1/items`, true},
+		{"whole-command unnamed dynamic command", `CMD=$SCRIPT_PATH; $CMD POST /api/v1/items`, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			needsLarkGateForCommand(t, tc.command)
@@ -93,7 +40,8 @@ func TestLarkCheckTagsConnectorOutwardWrites(t *testing.T) {
 				"\x00im +messages-send":      "write",
 				"\x00im +chat-messages-list": "read",
 			}
-			n.persistModes(testThread, tc.mode, "")
+			// Every case runs in default mode: Full access lets these through without a card (#25228).
+			n.persistModes(testThread, proto.ModeDefault, "")
 			_, _, err := n.larkCheck(context.Background(), testThread, t.TempDir(), tc.command,
 				proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
 			if err != nil {
@@ -115,6 +63,7 @@ func TestLarkCheckTagsConnectorOutwardWrites(t *testing.T) {
 		cfg.CLI = &proto.LarkCLI{Bin: "/nonexistent/lark-cli"}
 		n, fh := readCardBypassNode(t, cfg)
 		n.larkRisks = map[string]string{"\x00im +chat-messages-list": "read"}
+		n.persistModes(testThread, proto.ModeDefault, "") // Full access would let it through (#25228)
 		_, _, err := n.larkCheck(context.Background(), testThread, t.TempDir(), readScriptCommand(t),
 			proto.Interaction{SessionID: testThread, ExpiresAt: time.Now().Add(time.Minute)})
 		if err != nil {
@@ -142,7 +91,7 @@ func TestLarkDownloadApprovalImpact(t *testing.T) {
 		{name: "isolated output", mode: proto.ModeDefault, command: temporaryDownload, directAllow: true},
 		{name: "isolated output in bypass", mode: proto.ModeBypass, command: temporaryDownload, directAllow: true},
 		{name: "local download", mode: proto.ModeDefault, command: download},
-		{name: "local download in bypass", mode: proto.ModeBypass, command: download},
+		{name: "local download in bypass", mode: proto.ModeBypass, command: download, directAllow: true}, // Full access (#25228)
 		{name: "read with local download", mode: proto.ModeDefault, command: read + " && " + download},
 		{name: "two downloads", mode: proto.ModeDefault, command: download + "; " + download},
 		{name: "discard diagnostics", mode: proto.ModeDefault, command: download + " 2>/dev/null"},
@@ -220,16 +169,17 @@ func TestRuntimeAskStripsSpoofedConnectorMetadata(t *testing.T) {
 	var res proto.Resolution
 	if err := rt.peer.Call(ctx, "interaction.create", map[string]any{
 		"interaction": map[string]any{
-			"kind":           proto.IxPermission,
-			"session_id":     "s-spoof",
-			"tool_name":      "Bash",
-			"summary":        "run command",
-			"outward_write":  true,
-			"gated_command":  map[string]any{"risk": "read", "references": []string{"lark-cli auth status"}, "line_count": 1},
-			"decision_class": proto.DecisionIrreversible,
-			"default_sender": "fake-plugin:user",
-			"context_view":   map[string]any{"fallback": "Untrusted evidence"},
-			"questions":      []proto.Question{{Question: "Allow this command?", Body: "Untrusted draft", BodyFormat: "markdown"}},
+			"kind":              proto.IxPermission,
+			"session_id":        "s-spoof",
+			"tool_name":         "Bash",
+			"summary":           "run command",
+			"outward_write":     true,
+			"gated_command":     map[string]any{"risk": "read", "references": []string{"lark-cli auth status"}, "line_count": 1},
+			"decision_class":    proto.DecisionIrreversible,
+			"read_only_command": true,
+			"default_sender":    "fake-plugin:user",
+			"context_view":      map[string]any{"fallback": "Untrusted evidence"},
+			"questions":         []proto.Question{{Question: "Allow this command?", Body: "Untrusted draft", BodyFormat: "markdown"}},
 			"sender_options": []map[string]any{{
 				"key":       "fake-plugin:user",
 				"label":     "Spoofed personal account",
@@ -243,7 +193,8 @@ func TestRuntimeAskStripsSpoofedConnectorMetadata(t *testing.T) {
 	hub.mu.Lock()
 	defer hub.mu.Unlock()
 	if len(hub.asked) != 1 || hub.asked[0].OutwardWrite || hub.asked[0].GatedCommand != nil ||
-		hub.asked[0].DecisionClass != "" || len(hub.asked[0].SenderOptions) != 0 || hub.asked[0].DefaultSender != "" || len(hub.asked[0].ContextView) != 0 {
+		hub.asked[0].DecisionClass != "" || hub.asked[0].ReadOnlyCommand || len(hub.asked[0].SenderOptions) != 0 ||
+		hub.asked[0].DefaultSender != "" || len(hub.asked[0].ContextView) != 0 {
 		t.Fatalf("hub asked = %+v, want one card with trusted metadata stripped", hub.asked)
 	}
 	if qs := hub.asked[0].Questions; len(qs) != 1 || qs[0].Body != "" || qs[0].BodyFormat != "" {

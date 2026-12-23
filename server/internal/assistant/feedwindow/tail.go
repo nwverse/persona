@@ -12,11 +12,26 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/timelinewire"
 )
 
 // PendingLimit is the number of pending units (each a plan, active task, or standalone card) per page.
 const PendingLimit = 100
 const tailLimit = 500
+
+// FeedItemOfRow maps a stored feed row explicitly; FeedItem has live-only fields that are not stored as columns.
+func FeedItemOfRow(row db.FeedRow) assistantwire.FeedItem {
+	return assistantwire.FeedItem{
+		ID: row.ID, Conversation: row.Conversation, At: row.At, Kind: row.Kind, Ref: row.Ref, Body: row.Body,
+	}
+}
+
+// FeedRowOfItem is the inverse for a live item that a review persists before broadcasting.
+func FeedRowOfItem(item assistantwire.FeedItem) db.FeedRow {
+	return db.FeedRow{
+		ID: item.ID, Conversation: item.Conversation, At: item.At, Kind: item.Kind, Ref: item.Ref, Body: item.Body,
+	}
+}
 
 type tailRequest struct {
 	now   time.Time
@@ -147,7 +162,7 @@ func LoadTail(ctx context.Context, store any, conversation string, read Read, fl
 		}
 		slices.Reverse(rows)
 		for _, row := range rows {
-			p.items = append(p.items, assistantwire.FeedItem(row))
+			p.items = append(p.items, FeedItemOfRow(row))
 			p.timeline[row.ID] = true
 		}
 	}
@@ -176,7 +191,7 @@ func LoadTail(ctx context.Context, store any, conversation string, read Read, fl
 			}
 			for _, row := range unit.Items {
 				if !p.timeline[row.ID] && !seen[row.ID] {
-					p.items = append(p.items, assistantwire.FeedItem(row))
+					p.items = append(p.items, FeedItemOfRow(row))
 					seen[row.ID] = true
 				}
 			}
@@ -226,5 +241,26 @@ func (p TailPage) AddFields(out map[string]any, items []assistantwire.FeedItem) 
 	}
 	if p.lane == "tail" {
 		out["watermark"] = p.watermark
+	}
+	// Metadata is projected before this split. Keep only rows actually exposed in either lane; an answered message
+	// can be omitted from both, and its id must not survive as a locatable entry the response does not contain.
+	if raw, ok := out["timeline_entries"]; ok {
+		entries, ok := raw.([]timelinewire.TimelineEntryMeta)
+		if ok {
+			visible := make(map[string]bool, len(timeline)+len(pending))
+			for _, item := range timeline {
+				visible[item.ID] = true
+			}
+			for _, item := range pending {
+				visible[item.ID] = true
+			}
+			kept := make([]timelinewire.TimelineEntryMeta, 0, len(entries))
+			for _, entry := range entries {
+				if visible[string(entry.Anchor.ItemID)] {
+					kept = append(kept, entry)
+				}
+			}
+			out["timeline_entries"] = kept
+		}
 	}
 }

@@ -44,6 +44,10 @@ nonisolated struct TodoRowContent: Equatable, Sendable {
     var agentWaits = false
     /// In Someday: its swipe and menu take it out again.
     var someday = false
+    /// Whether the row offers filing under a project: a Core Task field; Personal to-dos do not carry projects.
+    var projectEditable = true
+    /// Whether the row offers Someday: a Personal to-dos field; Core Tasks have no Someday write route.
+    var somedayAllowed = true
     /// Finished and seen, still open ("Finished Tue"): line 2 ends in Mark Done.
     var markDone = false
     /// Its answers at its foot, after line 3 (OK or Retry, and Options ⌄), and what this device did with its ask ("✓ You
@@ -57,6 +61,8 @@ nonisolated struct TodoRowContent: Equatable, Sendable {
     var spokenAround = TodoSpokenAround()
     /// The tick's value: Done or Not done (its label is the title).
     var tickValue = ""
+    /// The covering to-do ID when this failed start is superseded (#21809).
+    var supersededTodoID: String? = nil
 
     /// Line 2 of a search's result (`TodosListModel.Row.search`): the sentence of the notes it was found by, unless line 2
     /// says this device's own word on a write; nil for one found by its title, which keeps its own line.
@@ -110,17 +116,21 @@ nonisolated enum TodoRowActionList {
         if c.saving { return [] }
         if c.struck { return [.undo] }
         if c.closed { return [.reopen] }
-        return [.done, c.someday ? .outOfSomeday : .someday]
+        return c.somedayAllowed ? [.done, c.someday ? .outOfSomeday : .someday] : [.done]
     }
 
     /// The long press: Undo or Reopen first where the swipe has it, else Today, Date…, Project and Someday; then Copy
-    /// Link and Delete….
+    /// Link and Delete…. Project is offered for Core Tasks only; Someday for Personal to-dos only.
     static func menu(_ c: TodoRowContent) -> [TodoRowAction] {
         if c.unsure { return [.tryAgain, .remove] }
         if c.saving { return [] }
         if c.struck { return [.undo, .copyLink, .delete] }
         if c.closed { return [.reopen, .copyLink, .delete] }
-        return [.today, .date, .project, c.someday ? .outOfSomeday : .someday, .copyLink, .delete]
+        var actions: [TodoRowAction] = [.today, .date]
+        if c.projectEditable { actions.append(.project) }
+        if c.somedayAllowed { actions.append(c.someday ? .outOfSomeday : .someday) }
+        actions += [.copyLink, .delete]
+        return actions
     }
 
     /// VoiceOver's and Switch Control's actions on the row: the swipe's, then Delete…; the menu's other items are its
@@ -437,7 +447,8 @@ nonisolated enum TodoRowContentLogic {
     static func content(_ filed: TodoFiled, item: TodoItem, view: TodoSummary?, byProject: Bool = false, inProject: Bool = false,
                         underItsDay: Bool = false, now: Date, words: TodoWords = TodoWords(), calendar: Calendar = .current,
                         projectName: (String) -> String = { $0 }, pending: TodoRowWrite? = nil,
-                        answered: TodoAnswerMark? = nil) -> TodoRowContent {
+                        answered: TodoAnswerMark? = nil, titleOf: ((String) -> String?)? = nil,
+                        supersededTarget: TodoSupersededTarget? = nil) -> TodoRowContent {
         var c = TodoRowContent(id: filed.id, title: item.title, closed: filed.closed, inactive: filed.inactive)
         c.highPriority = item.priority == "high"
         let since = view?.since.flatMap(JSON.parseDate)
@@ -474,7 +485,7 @@ nonisolated enum TodoRowContentLogic {
             c.asks = view?.asks?.count ?? 0
         } else if let view {
             c.said = TodoLineText.said(view.line, since: since, closedReason: item.doneReason.flatMap(firstLine), now: now,
-                                       words: words, calendar: calendar)
+                                       words: words, calendar: calendar, titleOf: titleOf)
             c.asks = view.asks?.count ?? 0
             // A run's plan or tool approval is named by the request's title (DESIGN_SYSTEM 5.6), not by what it is about:
             // the row has no door, and its tap opens the to-do, where the request is.
@@ -482,6 +493,27 @@ nonisolated enum TodoRowContentLogic {
                 let who = ask.run?.title.flatMap { $0.isEmpty ? nil : $0 } ?? view.line?.args?["run"] ?? words("An Agent [To-dos Line]")
                 c.said = TodoLineText.Said(lead: words("\(who): \(title) [To-dos Line]"), tone: .needs)
             }
+        }
+        let supersededInfo = TodoTriageLogic.supersededSummary(
+            view: view,
+            superseded: supersededTarget != nil,
+            target: supersededTarget,
+            titleOf: titleOf
+        ) { title in
+            if let title {
+                return words("Covered by “\(title)” [To-dos Line]")
+            }
+            return words("Covered by another task [To-dos Line]")
+        }
+        c.supersededTodoID = supersededInfo?.todoID
+        // An older hub's superseded line carries no `todo_title` (#21809): when a replacement was matched locally, say
+        // its title instead of the parameterless "Covered by another task". A line that already named the covering
+        // to-do renders the same words, so this only ever adds the title.
+        if let supersededInfo, supersededInfo.todoTitle != nil,
+           view?.line.map({ TodoLineKey(rawValue: $0.key) }) == .superseded {
+            c.said = TodoLineText.Said(lead: supersededInfo.text)
+        } else if c.said == nil, let supersededInfo {
+            c.said = TodoLineText.Said(lead: supersededInfo.text)
         }
         // A row filed by the app's own rules (an older manager's), and one whose line this build cannot say (a newer
         // manager's key), say their section's word: the mark is drawn on line 2, and Working must not lose its ◐.
@@ -514,6 +546,8 @@ nonisolated enum TodoRowContentLogic {
         c.working = filed.section == TodoListSection.working && !filed.closed
         c.agentWaits = !filed.closed && (view?.asks ?? []).contains { $0.run != nil }
         c.someday = filed.section == TodoListSection.someday
+        c.projectEditable = item.allowsProjectEdit
+        c.somedayAllowed = item.allowsSomedayAction
         c.markDone = view?.line.map({ TodoLineKey(rawValue: $0.key) }) == .finishedSeen && !filed.closed
         c.answers = TodoRowAnswersLogic.answers(view, section: filed.section, closed: filed.closed, mark: answered)
         switch pending?.write {
@@ -561,6 +595,9 @@ nonisolated enum TodoRowContentLogic {
         case .chosen(let label, _)?: parts.append(label)
         case .elsewhere?: parts.append(words("Answered elsewhere [To-dos Answers]"))
         case .unsure?: parts.append(words("Not sure your answer went through [To-dos Answers]"))
+        case .onItsWay?: parts.append(words("Choice recorded. Delivering it to the Agent… [To-dos Answers]"))
+        case .recorded?: parts.append(words("Recorded. It couldn't reach the Agent, so the supervisor will pass it on [To-dos Answers]"))
+        case .notReached(let option)?: parts.append(words("Recorded “\(option)”, but it didn't reach the Agent [To-dos Answers]"))
         default: if let said = c.said { parts.append(said.spoken(separator: separator)) }
         }
         return ((parts + tail).joined(separator: separator),

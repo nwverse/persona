@@ -1,16 +1,25 @@
-import { LengthMetrics } from '@kit.ArkUI';
+import { pendingModelNote } from '../core/QueuedModelChange';
+import type { UIPlacementFormFactor, UIPlacementRegion } from '../core/UIPlacementProjection';
+import { entryIn, projectUIPlacements } from '../core/UIPlacementProjection';
+import { catalogModelName, formatModelSourceDetail, modelDisplayName, modelRowDescription, explicitEffort } from '../core/ModelDisplay';
+import { ComposeListItemV2, ContentItemV2, LengthMetrics, OperateCheckV2, OperateIconV2, OperateItemV2, SymbolGlyphModifier } from '@kit.ArkUI';
 import type { ClientModel } from '../models/ClientModel';
-import { ResourceRow } from '../models/Wire';
+import { ResourceRow, Wire } from '../models/Wire';
 import { AssistantModelSwitchController } from '../models/AssistantModelSwitch';
-import type { AssistantLauncherOption, AssistantModelOption } from '../core/AssistantModelSwitchLogic';
-import { configuredFallback } from '../core/AssistantModelSwitchLogic';
+import type { AssistantLauncherOption, AssistantModelOption, SegmentCarryMode } from '../core/AssistantModelSwitchLogic';
+import {
+  ASSISTANT_NEW_SEGMENT_FEATURE,
+  canStartNewSegment,
+  configuredFallback,
+  isNewSegmentBusy
+} from '../core/AssistantModelSwitchLogic';
 import type { AssistantLaunchComputer } from '../core/MultiComputerLaunch';
-import { validComposerModelID } from '../models/SessionComposerModes';
+import { SessionComposerModes, validComposerModelID } from '../models/SessionComposerModes';
 import { Colors } from '../design/Colors';
 import { Tokens } from '../design/Tokens';
 import { Symbols } from '../design/Symbols';
 import { ButtonStyles } from '../design/Controls';
-import { tr } from '../design/Strings';
+import { tr, trError } from '../design/Strings';
 import { Haptics } from '../platform/Haptics';
 import { nativeEnvironment } from '../platform/NativeEnvironment';
 import { toastCenter } from '../models/ToastCenter';
@@ -20,28 +29,103 @@ export struct AssistantModelSheet {
   @Require @Param model: ClientModel;
   @Require @Param conversationRow: ResourceRow;
   @Param startOnSwitch: boolean = false;
+  @Param placementFormFactor: UIPlacementFormFactor = 'compact';
+  @Local queueModes: SessionComposerModes = new SessionComposerModes();
   @Event onClose: () => void = () => {};
 
-  @Local private controller: AssistantModelSwitchController = new AssistantModelSwitchController();
+  @Local controller: AssistantModelSwitchController = new AssistantModelSwitchController();
   @Local private otherOpen: boolean = false;
   @Local private typedModelId: string = '';
+  private lastNewSegmentDoneRev: number = 0;
+  private lastNewSegmentConversationKey: string = '';
 
   aboutToAppear(): void {
+    this.syncQueue();
+    this.lastNewSegmentConversationKey = this.conversationRow.key();
+    this.lastNewSegmentDoneRev = this.controller.newSegmentDoneRevision;
     void this.controller.load(this.model, this.conversationRow, false, this.startOnSwitch);
   }
 
   aboutToDisappear(): void {
+    this.queueModes.clear();
     this.controller.dispose();
   }
 
-  @Monitor('conversationRow')
+  @Monitor('conversationRow', 'model', 'model.connected', 'model.profile', 'model.mainMachineId', 'model.demo')
   conversationChanged(): void {
+    this.syncQueue();
+    if (!this.controller.sameConversation(this.model, this.conversationRow)) {
+      this.otherOpen = false;
+      this.typedModelId = '';
+      this.lastNewSegmentConversationKey = this.conversationRow.key();
+      this.lastNewSegmentDoneRev = this.controller.newSegmentDoneRevision;
+    }
     void this.controller.load(this.model, this.conversationRow, false, this.startOnSwitch);
+  }
+
+  @Monitor('controller.newSegmentDoneRevision')
+  newSegmentCompleted(): void {
+    if (!this.controller.sameConversation(this.model, this.conversationRow) ||
+      this.conversationRow.key() !== this.lastNewSegmentConversationKey) {
+      return;
+    }
+    if (this.controller.newSegmentDoneRevision > this.lastNewSegmentDoneRev) {
+      this.lastNewSegmentDoneRev = this.controller.newSegmentDoneRevision;
+      Haptics.success();
+      toastCenter.success(tr('assistant_new_segment_done'));
+    }
+  }
+
+  private canOfferNewSegment(): boolean {
+    const row = this.conversationRow;
+    const data = row.data();
+    const sid = (row.session || row.id || '').trim();
+    const isMain = !!sid && !!this.model.mainId && sid === this.model.mainId &&
+      (!this.model.mainMachineId || row.machine === this.model.mainMachineId);
+    const sidebar = Wire.parse(this.model.sidebarConfig);
+    const bgSupervisor = Wire.text(sidebar, 'background_supervisor');
+    const isSupervisor = (!!bgSupervisor && sid === bgSupervisor) || Wire.bool(data, 'supervisor') || Wire.text(data, 'origin') === 'supervisor';
+    const isSubagent = sid.includes('@') || Wire.bool(data, 'is_subagent') || Wire.text(data, 'source_kind') === 'subagent_transcript';
+    return canStartNewSegment({
+      supportsNewSegment: Array.isArray(this.model.features) && this.model.features.includes(ASSISTANT_NEW_SEGMENT_FEATURE),
+      demo: this.model.demo,
+      isAssistantConversation: row.kind === 'conversation' || Wire.bool(data, 'assistant'),
+      isMainChat: isMain,
+      isBackgroundSupervisor: isSupervisor,
+      archived: Wire.bool(data, 'archived'),
+      guest: Wire.bool(data, 'guest'),
+      paneId: Wire.text(data, 'pane_id'),
+      isSubagent,
+      viewerRole: this.model.viewerRole
+    });
+  }
+
+  private isSegmentRotationBlocked(): boolean {
+    const data = this.conversationRow.data();
+    const compaction = Wire.object(data, 'compaction');
+    return isNewSegmentBusy({
+      starting: Wire.bool(data, 'starting'),
+      status: Wire.text(data, 'status') || this.conversationRow.state,
+      compactionRunning: Wire.text(compaction, 'state') === 'running',
+      switchPending: this.controller.switchPending
+    });
+  }
+
+  private isDirectionRow(): boolean {
+    const sid = (this.conversationRow.session || this.conversationRow.id || '').trim();
+    return !!sid && Wire.strings(Wire.parse(this.model.sidebarConfig), 'leaders').includes(sid);
+  }
+
+  private confirm(carry: SegmentCarryMode): void {
+    if (!this.canOfferNewSegment() || this.isSegmentRotationBlocked() || this.controller.newSegmentBusy) return;
+    Haptics.tap();
+    void this.controller.startNewSegment(this.model, this.conversationRow, carry, this.isSegmentRotationBlocked());
   }
 
   private headerSubtitle(): string {
     const setup = this.controller.effectiveSetup;
-    const parts = [setup.launcher, setup.model || tr('default'), setup.effort].filter((v: string) => !!v);
+    const parts = [setup.launcher, modelDisplayName(setup.model) || tr('rm_default_row'),
+      explicitEffort(setup.effort) ? this.effortName(setup.effort) : ''].filter((v: string) => !!v);
     const value = parts.join(' · ');
     if (setup.source === 'pick') return tr('assistant_model_header_picked').replace('{value}', value);
     if (setup.source === 'default') return tr('assistant_model_header_default').replace('{value}', value);
@@ -55,17 +139,134 @@ export struct AssistantModelSheet {
     return tr('assistant_model_footer_main');
   }
 
+  private hasQueuedPick(): boolean {
+    const queue = this.model.modelQueue(this.conversationRow);
+    return queue.enabled && !!queue.pending;
+  }
+
   private undoButtonLabel(): string {
     return this.controller.defaultRule === 'own' ? tr('assistant_model_undo_pick') : tr('assistant_model_follow_default');
   }
 
+  private pinVisible(): boolean {
+    const read = this.model.publicPlacementRead;
+    if (!read) return true;
+    // Until this Hub binds the switch to Harmony, it lives only in the on-demand model sheet.
+    const id = 'core/composer.pin-conversation-model';
+    const region: UIPlacementRegion = { id: 'core/composer.actions', entries: [id], variants: [] };
+    const layout = projectUIPlacements(read.layout, read.recommendation, region, this.placementFormFactor);
+    return entryIn(layout, id)?.visibility !== 'hidden';
+  }
+
+  @Monitor('model.sessions', 'model.conversations', 'model.decision')
+  syncQueue(): void {
+    const state = this.model.modelQueue(this.conversationRow);
+    if (state.enabled && (state.busy || state.pending)) void this.queueModes.load(this.model);
+    else this.queueModes.clear();
+  }
+
+  private queueNote(): string {
+    return pendingModelNote(this.model.modelQueue(this.conversationRow).pending,
+      modelDisplayName(this.queueModes.runningModel(this.model)), this.queueModes.catalog, tr);
+  }
+
+  private queueLauncher(): boolean {
+    return this.controller.inspectedLauncher === this.queueModes.currentLauncher(this.model) &&
+      !this.controller.isCrossComputerSwitch(this.conversationRow, this.model);
+  }
+
+  private queueChange(field: string, value: string): void {
+    const key = this.conversationRow.key();
+    const current = (): boolean => this.conversationRow.key() === key &&
+      this.controller.sameConversation(this.model, this.conversationRow) && !this.controller.saving &&
+      (field === 'cancel_queued_model' || this.queueLauncher());
+    void this.queueModes.change(this.model, field, value, current).then((saved: boolean): void => {
+      if (!saved && current() && this.queueModes.error) toastCenter.show(trError(this.queueModes.error));
+    });
+  }
+
+  private canReadCatalog(): boolean {
+    return (this.model.connected || this.model.demo) && !this.controller.loading &&
+      !this.controller.modelsLoading && !this.controller.saving && !this.queueModes.saving;
+  }
+
+  private catalogMessage(): string {
+    if (!this.model.connected && !this.model.demo) return 'offline';
+    return this.controller.error || this.controller.modelsError;
+  }
+
+  private activeLauncherEligible(): boolean {
+    if (!this.controller.sameConversation(this.model, this.conversationRow) || !this.controller.canPickFromCatalog()) return false;
+    const queue = this.model.modelQueue(this.conversationRow);
+    if (queue.busy && (!queue.enabled || !this.queueLauncher() || this.queueModes.loading || this.queueModes.saving ||
+      !this.queueModes.acceptsModel(this.model))) return false;
+    const opt = this.activeLauncherOption();
+    return !opt || this.controller.launcherEligibleForRule(opt);
+  }
+
+  private effortName(key: string): string {
+    if (!explicitEffort(key)) return tr('rm_effort_default');
+    return ['low','medium','high','xhigh','max'].includes(key) ? tr(key) : key;
+  }
+
+  private rowTitle(entry: AssistantModelOption): string {
+    return entry.isDefault ? tr('rm_default_row') : catalogModelName(entry.id, entry.name);
+  }
+
+  private rowDescription(entry: AssistantModelOption): string {
+    if (entry.isDefault && entry.resolved) {
+      return tr('rm_default_row_runs').replace('{model}', () => modelDisplayName(entry.resolved));
+    }
+    const base = modelRowDescription(entry.description, entry.id, entry.efforts, tr);
+    return formatModelSourceDetail(entry.ownedBy, base, (owner: string) => tr('wave61_model_source').replace('{owner}', () => owner));
+  }
+
   private handleModelPick(launcherName: string, modelId: string): void {
+    if (!this.controller.sameConversation(this.model, this.conversationRow) ||
+      !this.activeLauncherEligible() || this.controller.saving) return;
+    const opt = this.controller.launchers.find((l: AssistantLauncherOption) => l.name === launcherName);
+    if (opt && !this.controller.launcherEligibleForRule(opt)) {
+      this.controller.error = 'assistant_supervision_unavailable';
+      return;
+    }
     Haptics.selection();
+    if (this.queueModes.queuesNow(this.model) && this.queueLauncher()) {
+      const id = modelId || 'default';
+      const listed = this.queueModes.catalog.some((item: Record<string, Object>): boolean => Wire.text(item, 'id') === id);
+      this.queueChange(listed ? 'model' : 'custom_model', id);
+      return;
+    }
+    const previous = this.controller.currentEffortForSheet();
+    const lost = previous && !this.controller.carriedEffort(modelId, this.conversationRow);
+    const target = modelDisplayName(modelId) || tr('rm_default_row');
     void this.controller.chooseModelOrStageSwitch(this.model, this.conversationRow, launcherName, modelId)
+      .then((saved: boolean) => {
+        if (lost && (saved || this.controller.pendingSwitchTargetLauncher === launcherName)) {
+          toastCenter.show(tr('rm_effort_not_kept').replace('{model}', () => target)
+            .replace('{effort}', () => this.effortName(previous)));
+        }
+        if (saved && this.controller.notice) {
+          if (!lost) toastCenter.success(tr(this.controller.notice));
+          this.onClose();
+        }
+      });
+  }
+
+  private handleEffortPick(level: string): void {
+    if (!this.activeLauncherEligible() || this.controller.saving) return;
+    if (!this.controller.canSwitchEffortOnRow(this.conversationRow)) {
+      this.controller.error = 'pi_effort_default_mode_required';
+      return;
+    }
+    Haptics.selection();
+    if (this.queueModes.queuesNow(this.model) && this.queueLauncher()) {
+      this.queueChange('effort', level || 'auto');
+      return;
+    }
+    void this.controller.chooseEffort(this.model, this.conversationRow, level)
       .then((saved: boolean) => {
         if (saved && this.controller.notice) {
           toastCenter.success(tr(this.controller.notice));
-          this.onClose();
         }
       });
   }
@@ -114,12 +315,16 @@ export struct AssistantModelSheet {
           .layoutWeight(1)
 
           Button({ type: ButtonType.Circle }) {
-            SymbolGlyph(Symbols.refresh).fontSize('16vp').fontColor([Colors.ink])
+            if (this.controller.hasModelCatalog && (this.controller.loading || this.controller.modelsLoading)) {
+              LoadingProgress().width(18).height(18).color(Colors.secondary)
+            } else {
+              SymbolGlyph(Symbols.refresh).fontSize('16vp').fontColor([Colors.ink])
+            }
           }
           .attributeModifier(ButtonStyles.icon)
           .width(Tokens.touch)
           .height(Tokens.touch)
-          .enabled(!this.controller.loading && !this.controller.saving)
+          .enabled(this.canReadCatalog())
           .accessibilityText(tr('agent_refresh_models'))
           .onClick(() => {
             Haptics.tap();
@@ -150,10 +355,41 @@ export struct AssistantModelSheet {
                   .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
                   .fontColor(Colors.link)
                   .constraintSize({ minHeight: Tokens.touch })
-                  .enabled(!this.controller.saving)
+                  .enabled(this.canReadCatalog())
                   .onClick(() => this.handleUndoPick())
                   .id('assistant.model.undo_pick')
               }.width('100%')
+            }
+
+            if (this.hasQueuedPick()) {
+              Row() {
+                ComposeListItemV2({
+                  contentItemV2: new ContentItemV2({ primaryText: this.queueNote(), secondaryText: tr('model_queue_keep_current') }),
+                  operateItemV2: new OperateItemV2({ icon: new OperateIconV2({
+                    symbolStyle: new SymbolGlyphModifier($r('sys.symbol.xmark')),
+                    accessibilityText: tr('model_queue_keep_current'),
+                    action: (): void => this.queueChange('cancel_queued_model', 'keep')
+                  }) })
+                })
+              }.enabled(this.canReadCatalog()).id('assistant.model.keep_current')
+            } else if (this.model.modelQueue(this.conversationRow).pending) {
+              Text(this.queueNote()).fontSize(Tokens.typeSize('bodyUi', nativeEnvironment.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('bodyUi')).maxFontScale(Tokens.typeMaxScale('bodyUi'))
+                .fontColor(this.model.modelQueue(this.conversationRow).pending?.error ? Colors.danger : Colors.secondary)
+            }
+
+            if (this.controller.canPinCurrentPick(this.model, this.conversationRow) && this.pinVisible()) {
+              Row() {
+                ComposeListItemV2({
+                  contentItemV2: new ContentItemV2({ primaryText: tr('wave61_pick_pin_label'), secondaryText: tr('wave61_pick_pin_hint') }),
+                  operateItemV2: new OperateItemV2({ toggle: new OperateCheckV2({
+                    isCheck: this.controller.pickPinned, accessibilityText: tr('wave61_pick_pin_label'),
+                    onChange: (next: boolean): void => {
+                      void this.controller.setPickPinned(this.model, this.conversationRow, next, (): boolean => this.pinVisible());
+                    }
+                  }) })
+                })
+              }.enabled(this.canReadCatalog()).id('core/composer.pin-conversation-model')
             }
 
             if (this.controller.missingSavedLauncher) {
@@ -172,6 +408,7 @@ export struct AssistantModelSheet {
                   .backgroundColor(Colors.control)
                   .fontColor(Colors.ink)
                   .constraintSize({ minHeight: Tokens.touch })
+                  .enabled(this.canReadCatalog())
                   .onClick(() => this.handleUndoPick())
               }
               .width('100%')
@@ -214,22 +451,26 @@ export struct AssistantModelSheet {
 
             if (this.controller.switchUncertain) {
               Column({ space: Tokens.spaceS }) {
-                Text(tr('assistant_model_switch_uncertain'))
+                Text(tr(this.controller.canRetrySwitch() ? 'assistant_model_switch_uncertain' : 'inbox_write_pending'))
                   .fontSize(Tokens.typeSize('secondary', nativeEnvironment.isCompactSlab))
                   .minFontScale(Tokens.typeMinScale('secondary'))
                   .maxFontScale(Tokens.typeMaxScale('secondary'))
                   .fontColor(Colors.danger)
                   .width('100%')
-                Button(tr('retry'), { type: ButtonType.Capsule })
+                Button(tr(this.controller.canRetrySwitch() ? 'retry' : 'check_status'), { type: ButtonType.Capsule })
                   .fontSize(Tokens.typeSize('buttonPrimary', nativeEnvironment.isCompactSlab))
                   .minFontScale(Tokens.typeMinScale('buttonPrimary'))
                   .maxFontScale(Tokens.typeMaxScale('buttonPrimary'))
                   .backgroundColor(Colors.action)
                   .fontColor(Colors.onAction)
                   .constraintSize({ minHeight: Tokens.touch })
-                  .enabled(!this.controller.saving)
+                  .enabled(this.canReadCatalog())
                   .onClick(() => {
-                    void this.controller.submitSwitch(this.model, this.conversationRow, true);
+                    if (this.controller.canRetrySwitch()) {
+                      void this.controller.submitSwitch(this.model, this.conversationRow, true);
+                    } else {
+                      void this.controller.load(this.model, this.conversationRow, true);
+                    }
                   })
                   .id('assistant.model.retry_switch')
               }
@@ -237,16 +478,6 @@ export struct AssistantModelSheet {
               .padding(Tokens.inset)
               .backgroundColor(Colors.sheetCard)
               .borderRadius(Tokens.radiusControl)
-            }
-
-            if (this.controller.error) {
-              Text(tr(this.controller.error))
-                .fontSize(Tokens.typeSize('caption', nativeEnvironment.isCompactSlab))
-                .minFontScale(Tokens.typeMinScale('caption'))
-                .maxFontScale(Tokens.typeMaxScale('caption'))
-                .fontColor(Colors.danger)
-                .width('100%')
-                .id('assistant.model.error')
             }
 
             if (this.controller.segmentsSupported) {
@@ -275,7 +506,7 @@ export struct AssistantModelSheet {
                   .fontColor(this.controller.segmentsEnabled ? Colors.ink : Colors.onAction)
                   .backgroundColor(this.controller.segmentsEnabled ? Colors.control : Colors.action)
                   .constraintSize({ minHeight: Tokens.touch })
-                  .enabled(!this.controller.saving)
+                  .enabled(this.canReadCatalog())
                   .onClick(() => {
                     void this.controller.toggleSegments(this.model, this.conversationRow, !this.controller.segmentsEnabled);
                   })
@@ -287,6 +518,114 @@ export struct AssistantModelSheet {
               .borderRadius(Tokens.radiusCard)
             }
 
+            if (this.canOfferNewSegment() && this.controller.segmentsEnabled) {
+              Column({ space: Tokens.spaceS }) {
+                Text(tr('assistant_new_segment_title'))
+                  .fontSize(Tokens.typeSize('bodyUi', nativeEnvironment.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('bodyUi'))
+                  .maxFontScale(Tokens.typeMaxScale('bodyUi'))
+                  .fontWeight(FontWeight.Medium)
+                  .fontColor(Colors.ink)
+                  .width('100%')
+                Text(tr(this.isDirectionRow() ? 'assistant_new_segment_direction_body' : 'assistant_new_segment_body'))
+                  .fontSize(Tokens.typeSize('label', nativeEnvironment.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('label'))
+                  .maxFontScale(Tokens.typeMaxScale('label'))
+                  .fontColor(Colors.secondary)
+                  .width('100%')
+                Column({ space: Tokens.spaceXxs }) {
+                  Button(
+                    this.controller.newSegmentOpId && !this.controller.newSegmentBusy && this.controller.newSegmentCarry === 'summary'
+                      ? tr('retry')
+                      : tr('assistant_new_segment_summary'),
+                    { type: ButtonType.Capsule }
+                  )
+                    .attributeModifier(ButtonStyles.primaryFor(nativeEnvironment.isCompactSlab))
+                    .fontSize(Tokens.typeSize('buttonPrimary', nativeEnvironment.isCompactSlab))
+                    .minFontScale(Tokens.typeMinScale('buttonPrimary'))
+                    .maxFontScale(Tokens.typeMaxScale('buttonPrimary'))
+                    .width('100%')
+                    .constraintSize({ minHeight: Tokens.touch })
+                    .enabled(
+                      !this.isSegmentRotationBlocked() &&
+                      !this.controller.newSegmentBusy &&
+                      !this.controller.newSegmentEpochInvalidated &&
+                      this.controller.segmentEpoch >= 1 &&
+                      (!this.controller.newSegmentCarry || this.controller.newSegmentCarry === 'summary')
+                    )
+                    .onClick(() => this.confirm('summary'))
+                    .id('assistant.model.new_segment.summary')
+                  Text(tr('assistant_new_segment_summary_hint'))
+                    .fontSize(Tokens.typeSize('label', nativeEnvironment.isCompactSlab))
+                    .minFontScale(Tokens.typeMinScale('label'))
+                    .maxFontScale(Tokens.typeMaxScale('label'))
+                    .fontColor(Colors.secondary)
+                    .textAlign(TextAlign.Center)
+                    .width('100%')
+                }.width('100%')
+                Column({ space: Tokens.spaceXxs }) {
+                  Button(
+                    this.controller.newSegmentOpId && !this.controller.newSegmentBusy && this.controller.newSegmentCarry === 'none'
+                      ? tr('retry')
+                      : tr('assistant_new_segment_none'),
+                    { type: ButtonType.Capsule }
+                  )
+                    .attributeModifier(ButtonStyles.secondaryFor(nativeEnvironment.isCompactSlab))
+                    .fontSize(Tokens.typeSize('buttonSecondary', nativeEnvironment.isCompactSlab))
+                    .minFontScale(Tokens.typeMinScale('buttonSecondary'))
+                    .maxFontScale(Tokens.typeMaxScale('buttonSecondary'))
+                    .width('100%')
+                    .constraintSize({ minHeight: Tokens.touch })
+                    .enabled(
+                      !this.isSegmentRotationBlocked() &&
+                      !this.controller.newSegmentBusy &&
+                      !this.controller.newSegmentEpochInvalidated &&
+                      this.controller.segmentEpoch >= 1 &&
+                      (!this.controller.newSegmentCarry || this.controller.newSegmentCarry === 'none')
+                    )
+                    .onClick(() => this.confirm('none'))
+                    .id('assistant.model.new_segment.none')
+                  Text(tr('assistant_new_segment_none_hint'))
+                    .fontSize(Tokens.typeSize('label', nativeEnvironment.isCompactSlab))
+                    .minFontScale(Tokens.typeMinScale('label'))
+                    .maxFontScale(Tokens.typeMaxScale('label'))
+                    .fontColor(Colors.secondary)
+                    .textAlign(TextAlign.Center)
+                    .width('100%')
+                }.width('100%')
+                if (this.controller.newSegmentBusy ||
+                  this.controller.newSegmentError ||
+                  this.isSegmentRotationBlocked() ||
+                  this.controller.newSegmentEpochInvalidated ||
+                  this.controller.segmentEpoch < 1) {
+                  Text(this.controller.newSegmentBusy
+                    ? tr('assistant_new_segment_busy')
+                    : (this.controller.newSegmentError
+                      ? trError(this.controller.newSegmentError)
+                      : (this.controller.segmentEpoch < 1
+                        ? tr('assistant_new_segment_unavailable')
+                        : tr('assistant_new_segment_busy'))))
+                    .fontSize(Tokens.typeSize('label', nativeEnvironment.isCompactSlab))
+                    .minFontScale(Tokens.typeMinScale('label'))
+                    .maxFontScale(Tokens.typeMaxScale('label'))
+                    .fontColor(this.controller.newSegmentError ? Colors.danger : Colors.secondary)
+                    .width('100%')
+                    .id('assistant.model.new_segment.error')
+                }
+              }
+              .width('100%')
+              .padding(Tokens.inset)
+              .backgroundColor(Colors.sheetCard)
+              .borderRadius(Tokens.radiusCard)
+              .alignItems(HorizontalAlign.Start)
+              .id('assistant.model.new_segment')
+            }
+
+            if (this.model.eligibleLaunchComputers().length > 1 || this.controller.launchers.length > 1) {
+              Text(tr('rm_advanced_routing')).fontSize(Tokens.caption)
+                .minFontScale(Tokens.typeMinScaleFor(Tokens.caption)).maxFontScale(Tokens.interfaceScaleFor(Tokens.caption))
+                .fontColor(Colors.secondary).width('100%').id('assistant.model.advanced')
+            }
             if (this.model.eligibleLaunchComputers().length > 1) {
               Column({ space: Tokens.spaceXs }) {
                 Text(tr('launch_computer_target_label'))
@@ -315,7 +654,7 @@ export struct AssistantModelSheet {
                       .fontSize(Tokens.typeSize('caption', nativeEnvironment.isCompactSlab))
                       .minFontScale(Tokens.typeMinScale('caption'))
                       .maxFontScale(Tokens.typeMaxScale('caption'))
-                      .enabled(!this.controller.saving)
+                      .enabled(this.canReadCatalog())
                       .onClick(() => {
                         Haptics.selection();
                         this.controller.setTargetMachine(comp.id, this.model, this.conversationRow);
@@ -348,8 +687,13 @@ export struct AssistantModelSheet {
                         .minFontScale(Tokens.typeMinScale('caption'))
                         .maxFontScale(Tokens.typeMaxScale('caption'))
                         .fontWeight(this.controller.inspectedLauncher === opt.name ? FontWeight.Bold : FontWeight.Medium)
-                        .fontColor(this.controller.inspectedLauncher === opt.name ? Colors.onAction : Colors.ink)
-                      if (this.controller.requiresExplicitSwitch(this.conversationRow, opt)) {
+                        .fontColor(!this.controller.launcherEligibleForRule(opt) ? Colors.tertiary
+                          : this.controller.inspectedLauncher === opt.name ? Colors.onAction : Colors.ink)
+                      if (!this.controller.launcherEligibleForRule(opt)) {
+                        SymbolGlyph($r('sys.symbol.lock_shield'))
+                          .fontSize('11vp')
+                          .fontColor([Colors.tertiary])
+                      } else if (this.controller.requiresExplicitSwitch(this.conversationRow, opt)) {
                         SymbolGlyph($r('sys.symbol.arrow_left_arrow_right'))
                           .fontSize('11vp')
                           .fontColor([this.controller.inspectedLauncher === opt.name ? Colors.onAction : Colors.secondary])
@@ -358,21 +702,25 @@ export struct AssistantModelSheet {
                     .padding({ left: Tokens.spaceM, right: Tokens.spaceM, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
                     .backgroundColor(this.controller.inspectedLauncher === opt.name ? Colors.action : Colors.sheetCard)
                     .borderRadius(Tokens.radiusCapsule)
+                    .opacity(this.controller.launcherEligibleForRule(opt) ? 1 : 0.6)
                   }
                   .padding(0)
                   .backgroundColor(Color.Transparent)
                   .constraintSize({ minHeight: Tokens.touch })
+                  .enabled(this.canReadCatalog() && this.controller.launchersFresh && this.controller.launcherEligibleForRule(opt))
+                  .bindTips(this.controller.launcherEligibleForRule(opt) ? (opt.displayName || opt.name) : tr('assistant_supervision_unavailable'))
                   .onClick(() => {
+                    if (!this.canReadCatalog() || !this.controller.launchersFresh || !this.controller.launcherEligibleForRule(opt)) return;
                     Haptics.selection();
                     void this.controller.loadModelsForLauncher(this.model, this.conversationRow, opt.name);
                   })
                   .id('assistant.model.launcher.' + opt.name)
-                }, (opt: AssistantLauncherOption) => opt.name + ':' + opt.displayName + ':' + (this.controller.inspectedLauncher === opt.name ? '1' : '0'))
+                }, (opt: AssistantLauncherOption) => opt.name + ':' + opt.displayName + ':' + (this.controller.inspectedLauncher === opt.name ? '1' : '0') + ':' + (this.controller.launcherEligibleForRule(opt) ? 'e' : 'd'))
               }
               .width('100%')
             }
 
-            if (this.controller.loading || this.controller.modelsLoading) {
+            if ((this.controller.loading || this.controller.modelsLoading) && !this.controller.hasModelCatalog) {
               Row({ space: Tokens.gap }) {
                 LoadingProgress().width(18).height(18).color(Colors.secondary)
                 Text(tr('loading'))
@@ -398,26 +746,30 @@ export struct AssistantModelSheet {
                   Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
                     Row({ space: Tokens.gap }) {
                       Column({ space: 2 }) {
-                        Text(entry.name || entry.id)
+                        Text(this.rowTitle(entry))
                           .fontSize(Tokens.typeSize('bodyUi', nativeEnvironment.isCompactSlab))
                           .minFontScale(Tokens.typeMinScale('bodyUi'))
                           .maxFontScale(Tokens.typeMaxScale('bodyUi'))
                           .fontWeight(FontWeight.Medium)
                           .fontColor(Colors.ink)
-                        if (entry.description || entry.resolved) {
-                          Text(entry.description || entry.resolved)
-                            .fontSize(Tokens.typeSize('label', nativeEnvironment.isCompactSlab))
-                            .minFontScale(Tokens.typeMinScale('label'))
-                            .maxFontScale(Tokens.typeMaxScale('label'))
-                            .fontColor(Colors.secondary)
-                            .maxLines(2)
-                            .textOverflow({ overflow: TextOverflow.Ellipsis })
+                        Text(this.rowDescription(entry))
+                          .fontSize(Tokens.typeSize('label', nativeEnvironment.isCompactSlab))
+                          .minFontScale(Tokens.typeMinScale('label')).maxFontScale(Tokens.typeMaxScale('label'))
+                          .fontColor(Colors.secondary).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+                        if (!entry.isDefault || entry.resolved) {
+                          Text(entry.isDefault ? entry.resolved : entry.id).fontFamily('monospace')
+                            .fontSize(Tokens.caption).minFontScale(Tokens.typeMinScaleFor(Tokens.caption))
+                            .maxFontScale(Tokens.interfaceScaleFor(Tokens.caption))
+                            .fontColor(Colors.secondary).wordBreak(WordBreak.BREAK_ALL)
                         }
                       }
                       .alignItems(HorizontalAlign.Start)
                       .layoutWeight(1)
 
-                      if (this.controller.selectedModelIdFor(this.controller.inspectedLauncher) === (entry.isDefault ? '' : entry.id)) {
+                      if (this.queueLauncher() && this.queueModes.queuedRow(this.model, entry.id)) {
+                        SymbolGlyph($r('sys.symbol.clock')).fontSize(Tokens.symbolFont).fontColor([Colors.link])
+                          .accessibilityText(tr('model_queue_waiting'))
+                      } else if (this.controller.selectedModelIdFor(this.controller.inspectedLauncher) === (entry.isDefault ? '' : entry.id)) {
                         SymbolGlyph(Symbols.check).fontSize('16vp').fontColor([Colors.link])
                       }
                     }
@@ -429,16 +781,16 @@ export struct AssistantModelSheet {
                   .padding(0)
                   .backgroundColor(Color.Transparent)
                   .constraintSize({ minHeight: Tokens.touch })
-                  .enabled(!this.controller.saving && !this.controller.unavailableModelMap[entry.id])
+                  .enabled(!this.controller.saving && !this.controller.unavailableModelMap[entry.id] && this.activeLauncherEligible())
                   .width('100%')
                   .onClick(() => this.handleModelPick(this.controller.inspectedLauncher, entry.isDefault ? '' : entry.id))
                   .id('assistant.model.item.' + entry.id)
-                }, (entry: AssistantModelOption) => this.controller.inspectedLauncher + ':' + entry.id + ':' + entry.resolved + ':' + (this.controller.selectedModelIdFor(this.controller.inspectedLauncher) === (entry.isDefault ? '' : entry.id) ? '1' : '0') + ':' + (this.controller.unavailableModelMap[entry.id] ? 'u' : 'a'))
+                }, (entry: AssistantModelOption) => this.controller.inspectedLauncher + ':' + entry.id + ':' + entry.name + ':' + entry.efforts.join(',') + ':' + entry.description + ':' + (entry.ownedBy || '') + ':' + entry.resolved + ':' + (this.controller.selectedModelIdFor(this.controller.inspectedLauncher) === (entry.isDefault ? '' : entry.id) ? '1' : '0') + ':' + (this.controller.unavailableModelMap[entry.id] ? 'u' : 'a'))
 
                 if (this.activeLauncherOption() && configuredFallback(this.activeLauncherOption()!, this.controller.visibleModels, this.controller.modelsLocked)) {
                   Button({ type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL }) {
                     Row({ space: Tokens.gap }) {
-                      Text(configuredFallback(this.activeLauncherOption()!, this.controller.visibleModels, this.controller.modelsLocked)!.id)
+                      Text(modelDisplayName(configuredFallback(this.activeLauncherOption()!, this.controller.visibleModels, this.controller.modelsLocked)!.id))
                         .fontSize(Tokens.typeSize('bodyUi', nativeEnvironment.isCompactSlab))
                         .minFontScale(Tokens.typeMinScale('bodyUi'))
                         .maxFontScale(Tokens.typeMaxScale('bodyUi'))
@@ -456,11 +808,58 @@ export struct AssistantModelSheet {
                   .padding(0)
                   .backgroundColor(Color.Transparent)
                   .constraintSize({ minHeight: Tokens.touch })
+                  .enabled(!this.controller.saving && this.activeLauncherEligible())
                   .onClick(() => {
+                    if (this.controller.saving || !this.activeLauncherEligible()) return;
                     const fb = configuredFallback(this.activeLauncherOption()!, this.controller.visibleModels, this.controller.modelsLocked)!;
                     this.handleModelPick(this.controller.inspectedLauncher, fb.sendsDefault ? '' : fb.id);
                   })
                   .id('assistant.model.fallback')
+                }
+
+                if (this.controller.effortChoices().length > 0) {
+                  Column({ space: Tokens.spaceXs }) {
+                    Text(tr('effort'))
+                      .fontSize(Tokens.typeSize('caption', nativeEnvironment.isCompactSlab))
+                      .minFontScale(Tokens.typeMinScale('caption'))
+                      .maxFontScale(Tokens.typeMaxScale('caption'))
+                      .fontColor(Colors.secondary)
+                      .width('100%')
+                    Flex({
+                      wrap: FlexWrap.Wrap,
+                      alignItems: ItemAlign.Center,
+                      alignContent: FlexAlign.Center,
+                      space: { main: LengthMetrics.vp(Tokens.gap), cross: LengthMetrics.vp(Tokens.gap) }
+                    }) {
+                      ForEach(this.controller.effortChoices(), (level: string) => {
+                        Button(this.effortName(level), { type: ButtonType.Normal, buttonStyle: ButtonStyleMode.TEXTUAL })
+                          .fontSize(Tokens.typeSize('caption', nativeEnvironment.isCompactSlab))
+                          .minFontScale(Tokens.typeMinScale('caption'))
+                          .maxFontScale(Tokens.typeMaxScale('caption'))
+                          .fontWeight(this.controller.currentEffortForSheet() === level ? FontWeight.Bold : FontWeight.Medium)
+                          .fontColor(this.controller.currentEffortForSheet() === level ? Colors.onAction : Colors.ink)
+                          .padding({ left: Tokens.spaceM, right: Tokens.spaceM, top: Tokens.spaceXs, bottom: Tokens.spaceXs })
+                          .backgroundColor(this.controller.currentEffortForSheet() === level ? Colors.action : Colors.sheetCard)
+                          .borderRadius(Tokens.radiusCapsule)
+                          .constraintSize({ minHeight: Tokens.touch })
+                          .enabled(!this.controller.saving && this.activeLauncherEligible() && this.controller.canSwitchEffortOnRow(this.conversationRow))
+                          .onClick(() => this.handleEffortPick(level))
+                          .id('assistant.model.effort.' + (level || 'default'))
+                      }, (level: string) => level + ':' + (this.controller.currentEffortForSheet() === level ? '1' : '0'))
+                    }
+                    .width('100%')
+                    if (!this.controller.canSwitchEffortOnRow(this.conversationRow)) {
+                      Text(tr('pi_effort_default_mode_required'))
+                        .fontSize(Tokens.typeSize('caption', nativeEnvironment.isCompactSlab))
+                        .minFontScale(Tokens.typeMinScale('caption'))
+                        .maxFontScale(Tokens.typeMaxScale('caption'))
+                        .fontColor(Colors.secondary)
+                        .width('100%')
+                        .id('assistant.model.effort.pi_mode_hint')
+                    }
+                  }
+                  .width('100%')
+                  .padding({ top: Tokens.spaceXs })
                 }
 
                 if (!this.controller.modelsLocked) {
@@ -482,6 +881,7 @@ export struct AssistantModelSheet {
                   .padding(0)
                   .backgroundColor(Color.Transparent)
                   .constraintSize({ minHeight: Tokens.touch })
+                  .enabled(this.controller.canPickFromCatalog())
                   .onClick(() => this.otherOpen = !this.otherOpen)
                   .id('assistant.model.other_toggle')
 
@@ -505,7 +905,7 @@ export struct AssistantModelSheet {
                         .backgroundColor(Colors.action)
                         .fontColor(Colors.onAction)
                         .constraintSize({ minHeight: Tokens.touch })
-                        .enabled(validComposerModelID(this.typedModelId.trim()) && !this.controller.saving)
+                        .enabled(validComposerModelID(this.typedModelId.trim()) && !this.controller.saving && this.activeLauncherEligible())
                         .onClick(() => this.submitTypedModel())
                         .id('assistant.model.other.apply')
                     }.width('100%')
@@ -552,6 +952,18 @@ export struct AssistantModelSheet {
         .width('100%')
         .layoutWeight(1)
         .align(Alignment.Top)
+        .id('assistant.model.list')
+
+        if (this.catalogMessage()) {
+          Text(tr(this.catalogMessage()))
+            .fontSize(Tokens.typeSize('caption', nativeEnvironment.isCompactSlab))
+            .minFontScale(Tokens.typeMinScale('caption'))
+            .maxFontScale(Tokens.typeMaxScale('caption'))
+            .fontColor(Colors.danger)
+            .width('100%')
+            .padding({ left: Tokens.page, right: Tokens.page, top: Tokens.gap, bottom: Tokens.gap })
+            .id('assistant.model.error')
+        }
       }
       .width('100%')
       .height('100%')
@@ -594,6 +1006,7 @@ export struct AssistantModelSheet {
                 .backgroundColor(Colors.action)
                 .fontColor(Colors.onAction)
                 .constraintSize({ minHeight: Tokens.touch })
+                .enabled(this.canReadCatalog() && this.controller.canPickFromCatalog())
                 .onClick(() => {
                   void this.controller.submitSwitch(this.model, this.conversationRow, false)
                     .then((switched: boolean) => {

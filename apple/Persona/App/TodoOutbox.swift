@@ -81,9 +81,13 @@ final class TodoOutbox {
         /// The step whose ask this is, lifted onto its parent's row (`step:<id>/…`): today's routes answer it on the step,
         /// and the device keeps it by the step's round, as the tray does.
         var step: String? = nil
+        var executionMode: String? = nil
+        var executionRevision: String? = nil
 
         /// The asks route's body: none for a retry, which is the ask's one action.
-        var body: TodoAskAnswer { TodoAskAnswer(option: option, response: response) }
+        var body: TodoAskAnswer {
+            TodoAskAnswer(option: option, executionMode: executionMode, executionRevision: executionRevision, response: response)
+        }
     }
 
     nonisolated struct Entry: Codable, Equatable, Identifiable, Sendable {
@@ -148,6 +152,24 @@ final class TodoOutbox {
         /// sent, since the words may be with the Agent: the row says it is not sure, and the next read of the view shows
         /// whether the ask still waits.
         case inDoubt
+        /// An answer the hub took and recorded before its Agent has it (#24952, #25289: `delivered: "pending"`): on its
+        /// way. The hub's final `todo_send_state` for its op id says how it went; taken, as `.done`.
+        case pending
+        /// An answer the hub took and recorded that no Agent could take: the supervisor passes it on (`delivered:
+        /// "none"`). Taken, as `.done`.
+        case recorded
+        /// An answer the hub kept (`recorded: true`) though the Agent's computer refused it before anything was typed
+        /// (a dialog in its terminal): not a failed answer. Never sent again by itself; the round waits blocked (#25490)
+        /// and takes that answer again (Send again).
+        case notReached
+
+        /// The hub took it, whatever became of it on the way to the Agent.
+        var taken: Bool {
+            switch self {
+            case .done, .pending, .recorded: true
+            case .notSent, .unknown, .refused, .elsewhere, .inDoubt, .notReached: false
+            }
+        }
     }
 
     /// A to-do as the list last read it: what a write sent again is checked against.
@@ -621,7 +643,8 @@ final class TodoOutbox {
 
     private func finish(_ entry: Entry, _ sent: Sent) {
         defer { armTimer() }
-        if case .done(let created) = sent {
+        if sent.taken {
+            let created: String? = if case .done(let made) = sent { made } else { nil }
             // Told no answer (a to-do already gone): as if it had been, its reverse going now if it was taken back.
             if entries.first(where: { $0.id == entry.id })?.answered == false {
                 answered(entry.id, Answer(created: created, read: lastRead))
@@ -637,9 +660,9 @@ final class TodoOutbox {
         let back = takenBack.remove(entry.id) != nil
         guard let i = entries.firstIndex(where: { $0.id == entry.id }) else { return }
         switch sent {
-        case .done:
+        case .done, .pending, .recorded:
             return
-        case .elsewhere, .inDoubt:
+        case .elsewhere, .inDoubt, .notReached:
             entries.remove(at: i)
             save()
             deps.settled(entry, sent)
@@ -843,8 +866,15 @@ final class TodoOutbox {
         let api = error as? APIError
         if case .answer(let a) = write {
             // The ask no longer waits: the first answer anywhere won. Today's accept route says so with a bare 409.
+            // A blocked round takes only its recorded answer (#25534): said, as the hub words it, not as answered elsewhere.
+            if let api, api.code == TodoAskRefusal.executionPermissionChanged {
+                return .refused(String(localized: "Permissions changed. Check them and choose again."))
+            }
+            if let api, api.code == TodoAskRefusal.answerRecorded { return .refused(api.userMessage != nil ? api.localizedDescription : api.message) }
             if TodoAskRefusal.answeredElsewhere(error) || (api?.status == 409 && a.kind != OwnerAskKind.retry) { return .elsewhere }
             if let api {
+                // Kept by the manager though the Agent's computer refused it, nothing typed (#25289): not reached.
+                if api.fields["recorded"] == "true", api.fields["delivered"] == "none" { return .notReached }
                 // The words reached the Agent and what followed failed: taken, and never sent again.
                 if api.fields["delivered"] == "yes" { return .done(created: nil) }
                 // Nobody can say whether they did: the receipt says the same to a repeat, so it is not sent again.
@@ -913,13 +943,25 @@ extension TodoStore {
     func send(_ entry: TodoOutbox.Entry, answered: @escaping @MainActor (TodoOutbox.Answer) -> Void = { _ in },
               api injected: APIClient? = nil) async -> TodoOutbox.Sent {
         do {
-            let created = try await write(entry.write, todo: entry.todo, manager: entry.manager, opID: entry.id,
+            let written = try await write(entry.write, todo: entry.todo, manager: entry.manager, opID: entry.id,
                                           answered: answered, api: injected)
-            return .done(created: created)
+            // How an answer went on the way to its Agent (#25289): recorded and on its way, or with the supervisor.
+            switch written.delivered {
+            case "pending": return .pending
+            case "none": return .recorded
+            default: return .done(created: written.created)
+            }
         } catch {
             return TodoOutbox.outcome(error, of: entry.write)
         }
     }
+}
+
+/// What a to-do write came to on the hub (`TodoStore.write`): a new to-do's id, and how an answer went on the way to its
+/// Agent (the asks route's `delivered`).
+nonisolated struct TodoWritten: Equatable, Sendable {
+    var created: String?
+    var delivered: String?
 }
 
 private extension Duration {

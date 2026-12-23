@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // ---- the turn, as it looks in Feishu ----
@@ -87,8 +88,11 @@ func (f feishuSink) progress(ctx context.Context, r *channel.Run, took time.Dura
 		s.readWorking(ctx, r, took)
 		return
 	}
+	v := s.h.RunProgress(r)
 	scope := s.cotScope(r)
 	switch {
+	case v.Waiting == "checking":
+		// This notice must also reach a chat using an agent message for progress.
 	case f.cotWorked(ctx, r, scope):
 		// Queued as this returns, after the card: the worker's persistence takes the channels' lock, which a
 		// progress tick holds across this call, so queuing first would keep that tick, and the next one's card,
@@ -100,7 +104,10 @@ func (f feishuSink) progress(ctx context.Context, r *channel.Run, took time.Dura
 	case f.cotProgressNow(ctx, r):
 		return
 	}
-	c := progressCard(s.botLang(ctx), r.Label, took, steps, live, s.h.RunProgress(r))
+	c := progressCard(s.botLang(ctx), r.Label, took, steps, live, v)
+	if v.Waiting == "checking" {
+		c.AppendToLinks(s.openButton(ctx, r.MachineID, r.SessionID))
+	}
 	prog := s.live(r.ID)
 	if prog == nil {
 		prog = &runLive{} // a run not followed any more: nothing to remember
@@ -196,7 +203,33 @@ func (f feishuSink) recalled(ctx context.Context, m channel.Folded) {
 	}
 }
 
-// answer writes the answer into the progress card (more cards when long), and marks the messages DONE. When nothing
+// A nonblocking ask_user can outlive its turn. Only report the wait to the
+// matching run, without copying the question or its choices into the answer.
+func (s core) waitingForOwner(ctx context.Context, r *channel.Run) bool {
+	if r.ReplyTo == "" || r.SessionID == "" || readRun(r.Ext) {
+		return false
+	}
+	for _, ix := range s.h.VisiblePending() {
+		if ix.Private || ix.MachineID != r.MachineID || ix.SessionID != r.SessionID ||
+			ix.CreatedAt.Before(r.Started) || (ix.Kind != proto.IxQuestion && ix.Kind != proto.IxPermission && ix.Kind != proto.IxPlan) {
+			continue
+		}
+		if ended, pending := s.h.AskStateFor(ix); ended || !pending {
+			continue
+		}
+		route := s.h.AskRoute(ctx, ix)
+		if chat := r.Ext["chat"]; chat != "" {
+			if route.Private == nil && route.Topic != nil && route.Topic.To.ChatID == chat && route.Topic.ReplyTo == r.ReplyTo {
+				return true
+			}
+		} else if route.Private != nil && route.Private.ReplyTo == r.ReplyTo {
+			return true
+		}
+	}
+	return false
+}
+
+// answer writes the answer into the progress card (more cards when long), and marks settled messages DONE. When nothing
 // of it got out because the hub could not be reached it says so (tried again later); once a piece is out, the rest
 // is best effort (a card sent twice would show twice). The card's last line says how the run ended; a quiet end
 // still turns the progress card into that line — or, when that card was refused or the run gave it back on a held
@@ -207,7 +240,16 @@ func (f feishuSink) answer(ctx context.Context, r *channel.Run, answer, note str
 	ctx = s.sendAs(ctx, "answer", r.MachineID, r.SessionID)
 	l := s.botLang(ctx)
 	all := f.s.runSteps(r.ID)
-	foot := endFoot(l, r.Label, took, len(all), final, end)
+	features, ready := s.feishuFeatures(ctx)
+	waiting := final && end == channel.EndDone && s.waitingForOwner(ctx, r)
+	foot := endFoot(l, r.Label, took, len(all), final && !waiting, end)
+	if waiting {
+		key := "assistant-feishu.wait_for_owner"
+		if ready && !features.Cards {
+			key = "assistant-feishu.wait_cards_off"
+		}
+		foot = i18n.T(l, key) + "\n" + foot
+	}
 	if note != "" {
 		foot += "\n" + note
 	}
@@ -219,12 +261,13 @@ func (f feishuSink) answer(ctx context.Context, r *channel.Run, answer, note str
 	var repair *cotFallback
 	scope := s.cotScope(r)
 	read := readRun(r.Ext)
+	images := botcard.FeishuDiagramImageUploaderForOwnerDM(s.h.Call, r.Ext, read)
 	card := r.Ext["card"]
 	fin := &cotFinal{end: end}
 	worked := f.cotWorked(ctx, r, scope)
 	if worked && end == channel.EndDone && !quiet && !read && card == "" && f.cotUnified(ctx, scope) {
-		if plain := answerCards(l, s.linkNamer(ctx), answer, false, nil, foot); len(plain) == 1 && plain[0].fallback != "" {
-			fin.answer = plain[0].fallback + "\n\n" + foot
+		if plain := answerCards(ctx, l, s.linkNamer(ctx), answer, false, nil, foot, botcard.PVactScopeFor(s.h.PVactKey(ctx), botTargetOf(r), r.Ext, read), images); len(plain) == 1 && plain[0].fallback != "" {
+			fin.answer = plain[0].fallback // answerCards already appends the foot tail; do not add foot twice in unified mode
 		}
 	}
 	if worked {
@@ -236,7 +279,7 @@ func (f feishuSink) answer(ctx context.Context, r *channel.Run, answer, note str
 		out, ok := worker.result(ctx, s.timing("cot_answer_wait"))
 		if ok && out.answered {
 			*delivery = assistantwire.FeishuAnswerDelivery{Complete: true}
-			f.markDone(ctx, r, final, end)
+			f.finishReactions(ctx, r, final, end, waiting)
 			return nil
 		}
 		// The outcome is known: nothing to repair later, so the worker skips its repair wait.
@@ -268,17 +311,17 @@ func (f feishuSink) answer(ctx context.Context, r *channel.Run, answer, note str
 	// With answer_new_card the answer is a card of its own at the bottom of the chat (Lark notifies on a new message,
 	// not on an edit) and the progress card folds into the process (#5396); a quiet ending stays in the progress card.
 	newCard := false
-	if f, ready := s.feishuFeatures(ctx); ready && f.AnswerNewCard && card != "" && !quiet {
+	if ready && features.AnswerNewCard && card != "" && !quiet {
 		newCard = true
 	}
 	answerSteps := steps
 	if newCard {
 		answerSteps = nil // they go into the folded progress card
 	}
-	cards := answerCards(l, s.linkNamer(ctx), answer, quiet, answerSteps, foot)
+	cards := answerCards(ctx, l, s.linkNamer(ctx), answer, quiet, answerSteps, foot, botcard.PVactScopeFor(s.h.PVactKey(ctx), botTargetOf(r), r.Ext, read), images)
 	var fallbackCards []botAnswerCard
 	if worker != nil && native && !read {
-		fallbackCards = answerCards(l, s.linkNamer(ctx), answer, quiet, all, foot)
+		fallbackCards = answerCards(ctx, l, s.linkNamer(ctx), answer, quiet, all, foot, botcard.PVactScopeFor(s.h.PVactKey(ctx), botTargetOf(r), r.Ext, read), images)
 	}
 	if quiet {
 		c := botcard.NewCard("", "", foot)
@@ -298,7 +341,7 @@ func (f feishuSink) answer(ctx context.Context, r *channel.Run, answer, note str
 		if err := f.holdRead(ctx, r, cards, quiet, end); err != nil {
 			return err
 		}
-		f.markDone(ctx, r, final, end)
+		f.finishReactions(ctx, r, final, end, waiting)
 		return nil
 	}
 	to := runTo(r.Ext)
@@ -448,7 +491,7 @@ func (f feishuSink) answer(ctx context.Context, r *channel.Run, answer, note str
 		}
 	}
 	delivery.Complete = !quiet && len(missing) == 0
-	f.markDone(ctx, r, final, end)
+	f.finishReactions(ctx, r, final, end, waiting)
 	return nil
 }
 
@@ -475,8 +518,8 @@ func (f feishuSink) holdRead(ctx context.Context, r *channel.Run, cards []botAns
 	return nil
 }
 
-// markDone takes the reaction off the run's messages and marks them DONE once the run is over (final).
-func (f feishuSink) markDone(ctx context.Context, r *channel.Run, final bool, end channel.End) {
+// Only a successful final answer earns a completion reaction.
+func (f feishuSink) finishReactions(ctx context.Context, r *channel.Run, final bool, end channel.End, waiting bool) {
 	s := f.s
 	if !final {
 		return
@@ -488,8 +531,8 @@ func (f feishuSink) markDone(ctx context.Context, r *channel.Run, final bool, en
 		if rx := m.Ext["reaction"]; rx != "" {
 			s.botUnreact(ctx, m.ReplyTo, rx)
 		}
-		if end == channel.EndRecalled {
-			continue // the message is gone: nothing to mark done
+		if end != channel.EndDone || waiting {
+			continue
 		}
 		if _, err := s.botReact(ctx, m.ReplyTo, "DONE"); err != nil {
 			s.logf("bots: react: %v", err)

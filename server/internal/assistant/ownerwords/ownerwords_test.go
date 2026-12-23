@@ -11,12 +11,12 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/chatsearch"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords/ownerwordstest"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords/source"
 	"github.com/nwverse/persona/server/internal/assistant/ownerwords/utterance/utteranceadapt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/chatsearch/searchtext"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -29,11 +29,11 @@ func queue(t *testing.T) (ownerwords.Words, *ownerwordstest.Store) {
 	return ownerwords.New(ownerwordstest.Host{Database: st, Log: t.Logf}), st
 }
 
-// indexRows is what the chat search index keeps of a page (its searchRows: chatsearch.IndexText).
+// indexRows is what the chat search index keeps of a page (aisearch.IndexRows: searchtext.IndexText).
 func indexRows(items []proto.Item) []db.SearchItemRow {
 	var rows []db.SearchItemRow
 	for _, it := range items {
-		if text, ok := chatsearch.IndexText(it); ok {
+		if text, ok := searchtext.IndexText(it); ok {
 			rows = append(rows, db.SearchItemRow{Seq: it.Seq, ItemID: it.ID, Role: it.Role, TS: it.TS, Body: text})
 		}
 	}
@@ -52,6 +52,289 @@ func evidence(t *testing.T, r db.OwnerUtteranceRow) map[string]any {
 // A page's lines join the queue by the index's own rule and the weekly review's: never a relay, a notice, a message
 // Persona injected, a command, a reply, a line from before the retention or without a time; once each, however often
 // the page is read; the conversation named once, and only when a line is kept.
+// The same message read first as a runtime's live projection and then as its exported line (one client message id,
+// two item ids) stays one line of the owner's, at its exported place.
+func TestConversationLinesKeepOneLinePerClientMessage(t *testing.T) {
+	at := time.Date(2026, 12, 4, 9, 0, 0, 0, time.UTC)
+	read := func(id string) []proto.Item {
+		return []proto.Item{{ID: id, Seq: 9, Role: "user", Kind: proto.KindText, Text: "Plan the trip.", TS: at, ClientMsgID: "c-9"}}
+	}
+	w, st := queue(t)
+	c := proto.Session{MachineID: "server", SessionID: "main"}
+	for _, id := range []string{"9@live#0", "9@exported#0", "9@exported#0"} {
+		w.ConversationLines(context.Background(), c, func() string { return "Main" }, indexRows(read(id)), read(id), at.Add(-time.Hour))
+	}
+	if rows := st.Rows(); len(rows) != 1 || rows[0].ItemID != "9@exported#0" {
+		t.Fatalf("want one line at the exported place, got %+v", rows)
+	}
+}
+
+// A side chat copies its parent's earlier items without changing their ids. Only those copies are duplicates: a new
+// question in each side and the same words in an unrelated conversation are messages in their own right.
+func TestConversationLinesDropOnlyForkCopies(t *testing.T) {
+	at := time.Date(2026, 12, 4, 9, 0, 0, 0, time.UTC)
+	copied := proto.Item{ID: "old-1", Seq: 1, Role: "user", Kind: proto.KindText, Text: "go on", TS: at}
+	fresh := func(id string) proto.Item {
+		return proto.Item{ID: id, Seq: 2, Role: "user", Kind: proto.KindText, Text: "ok", TS: at.Add(time.Minute)}
+	}
+	w, st := queue(t)
+	st.Lines = []db.SearchHitRow{{MachineID: "server", SessionID: "main", ItemID: "old-1"}}
+	st.Origins = map[string]db.ConversationOrigin{
+		"main": {Origin: "user"}, "side-a": {Origin: "aside", Ref: "main"},
+		"side-b": {Origin: "aside", Ref: "main"}, "other": {Origin: "user"},
+	}
+	write := func(session, origin, parent string, items ...proto.Item) {
+		t.Helper()
+		c := proto.Session{MachineID: "server", SessionID: session, Origin: origin, OriginRef: parent}
+		w.ConversationLines(context.Background(), c, func() string { return session }, indexRows(items), items, at.Add(-time.Hour))
+	}
+	write("main", "user", "", copied)
+	write("side-a", "aside", "main", copied, fresh("new-a"))
+	write("side-b", "aside", "main", copied, fresh("new-b"))
+	write("other", "user", "", proto.Item{ID: "other-1", Seq: 1, Role: "user", Kind: proto.KindText, Text: "go on", TS: at})
+	write("main", "user", "", copied)
+	write("side-a", "aside", "main", copied, fresh("new-a"))
+	rows := st.Rows()
+	if len(rows) != 4 {
+		t.Fatalf("fork history produced %d rows, want the original, two new questions and an independent line: %+v", len(rows), rows)
+	}
+	for session, item := range map[string]string{"main": "old-1", "side-a": "new-a", "side-b": "new-b", "other": "other-1"} {
+		if !slices.ContainsFunc(rows, func(r db.OwnerUtteranceRow) bool { return r.SessionID == session && r.ItemID == item }) {
+			t.Errorf("missing %s/%s: %+v", session, item, rows)
+		}
+	}
+}
+
+// Copy identity is the item's place in an ancestor, never a comparison of clocks. A record-only side's first question
+// predates its origin on the hub but has a new item id; a copied item may carry exactly the origin's time.
+func TestConversationLinesMatchForkCopiesByItem(t *testing.T) {
+	at := time.Date(2026, 12, 4, 9, 0, 0, 0, time.UTC)
+	w, st := queue(t)
+	st.Lines = []db.SearchHitRow{{MachineID: "server", SessionID: "main", ItemID: "old-1"}}
+	st.Origins = map[string]db.ConversationOrigin{
+		"main": {Origin: "user"}, "fork": {Origin: "aside", Ref: "main", At: at},
+		"record": {Origin: "aside", Ref: "main", At: at.Add(time.Hour)},
+	}
+	write := func(session string, item proto.Item) {
+		t.Helper()
+		c := proto.Session{MachineID: "server", SessionID: session, Origin: "aside", OriginRef: "main"}
+		w.ConversationLines(context.Background(), c, func() string { return session }, indexRows([]proto.Item{item}), []proto.Item{item}, at.Add(-24*time.Hour))
+	}
+	write("fork", proto.Item{ID: "old-1", Role: "user", Kind: proto.KindText, Text: "go on", TS: at})
+	write("record", proto.Item{ID: "record-1", Role: "user", Kind: proto.KindText, Text: "ok", TS: at.Add(-time.Minute)})
+	if rows := st.Rows(); len(rows) != 1 || rows[0].SessionID != "record" || rows[0].ItemID != "record-1" {
+		t.Fatalf("want only the record-only side's first question, got %+v", rows)
+	}
+}
+
+// Positional ids are local to a transcript. A record-only side can independently get the same id as its parent for
+// different words, while a real copy has both the same id and the same indexed body. Native ids need no text match.
+func TestConversationLinesComparePositionalCopyText(t *testing.T) {
+	at := time.Date(2026, 12, 4, 9, 0, 0, 0, time.UTC)
+	if !proto.PositionalItemID("line1#0") || proto.PositionalItemID("native-1") {
+		t.Fatal("the fixture does not exercise the intended id forms")
+	}
+	w, st := queue(t)
+	st.Lines = []db.SearchHitRow{
+		{MachineID: "server", SessionID: "root", ItemID: "line1#0", Body: "Parent question"},
+		{MachineID: "server", SessionID: "root", ItemID: "native-1", Body: "Inherited native item"},
+	}
+	st.Origins = map[string]db.ConversationOrigin{
+		"root": {Origin: "user"}, "record": {Origin: "aside", Ref: "root"}, "fork": {Origin: "aside", Ref: "root"},
+	}
+	write := func(session, item, text string) {
+		t.Helper()
+		it := proto.Item{ID: item, Role: "user", Kind: proto.KindText, Text: text, TS: at}
+		c := proto.Session{MachineID: "server", SessionID: session, Origin: "aside", OriginRef: "root"}
+		w.ConversationLines(context.Background(), c, func() string { return session }, indexRows([]proto.Item{it}), []proto.Item{it}, at.Add(-time.Hour))
+	}
+	write("record", "line1#0", "A different first question")
+	write("fork", "line1#0", "Parent question")
+	write("fork", "native-1", "Inherited native item")
+	if rows := st.Rows(); len(rows) != 1 || rows[0].SessionID != "record" || rows[0].Text != "A different first question" {
+		t.Fatalf("want only the record-only side's different question, got %+v", rows)
+	}
+}
+
+func TestBackfillComparesPositionalCopyText(t *testing.T) {
+	at := time.Date(2026, 12, 4, 9, 0, 0, 0, time.UTC)
+	line := func(session, item, text string) db.SearchHitRow {
+		return db.SearchHitRow{MachineID: "hub", SessionID: session, ItemID: item, Role: "user", TS: at, Body: text}
+	}
+	st := &ownerwordstest.Store{
+		Lines: []db.SearchHitRow{
+			line("root", "line1#0", "Parent question"), line("root", "native-1", "Inherited native item"),
+			line("record", "line1#0", "A different first question"),
+			line("fork", "line1#0", "Parent question"), line("fork", "native-1", "Inherited native item"),
+		},
+		Origins: map[string]db.ConversationOrigin{
+			"root": {Origin: "user"}, "record": {Origin: "aside", Ref: "root"}, "fork": {Origin: "aside", Ref: "root"},
+		},
+	}
+	if err := ownerwords.Backfill(context.Background(), st, at.Add(-time.Hour), at.Add(time.Hour), false, 0, &bytes.Buffer{}); err != nil {
+		t.Fatal(err)
+	}
+	rows := st.Rows()
+	if len(rows) != 3 {
+		t.Fatalf("want two roots and the record-only side's different question, got %+v", rows)
+	}
+	for _, r := range rows {
+		if r.SessionID == "fork" {
+			t.Fatalf("a copied item survived backfill: %+v", r)
+		}
+	}
+	if !slices.ContainsFunc(rows, func(r db.OwnerUtteranceRow) bool {
+		return r.SessionID == "record" && r.Text == "A different first question"
+	}) {
+		t.Fatalf("the record-only side's question was dropped: %+v", rows)
+	}
+}
+
+// Multiple historical rows can share one positional item id. A differing body makes the match ambiguous in either row
+// order, so both live indexing and backfill keep the side's own words.
+func TestConversationLinesKeepAmbiguousPositionalCopies(t *testing.T) {
+	at := time.Date(2026, 12, 4, 9, 0, 0, 0, time.UTC)
+	origins := func() map[string]db.ConversationOrigin {
+		return map[string]db.ConversationOrigin{"root": {Origin: "user"}, "side": {Origin: "aside", Ref: "root"}}
+	}
+	for _, reverse := range []bool{false, true} {
+		name := "matching row first"
+		if reverse {
+			name = "matching row last"
+		}
+		t.Run(name, func(t *testing.T) {
+			root := []db.SearchHitRow{
+				{MachineID: "server", SessionID: "root", ItemID: "line1#0", Seq: 1, Role: "user", TS: at, Body: "Child question"},
+				{MachineID: "server", SessionID: "root", ItemID: "line1#0", Seq: 2, Role: "user", TS: at, Body: "Different parent text"},
+			}
+			if reverse {
+				root[0], root[1] = root[1], root[0]
+			}
+			w, live := queue(t)
+			live.Lines, live.Origins = slices.Clone(root), origins()
+			it := proto.Item{ID: "line1#0", Role: "user", Kind: proto.KindText, Text: "Child question", TS: at}
+			c := proto.Session{MachineID: "server", SessionID: "side", Origin: "aside", OriginRef: "root"}
+			w.ConversationLines(context.Background(), c, func() string { return "side" }, indexRows([]proto.Item{it}), []proto.Item{it}, at.Add(-time.Hour))
+			if rows := live.Rows(); len(rows) != 1 || rows[0].SessionID != "side" {
+				t.Fatalf("an ambiguous live match dropped the side's words: %+v", rows)
+			}
+
+			lines := append(slices.Clone(root), db.SearchHitRow{MachineID: "server", SessionID: "side", ItemID: "line1#0", Seq: 3, Role: "user", TS: at, Body: "Child question"})
+			backfill := &ownerwordstest.Store{Lines: lines, Origins: origins()}
+			if err := ownerwords.Backfill(context.Background(), backfill, at.Add(-time.Hour), at.Add(time.Hour), false, 0, &bytes.Buffer{}); err != nil {
+				t.Fatal(err)
+			}
+			rows := backfill.Rows()
+			if len(rows) != 2 || !slices.ContainsFunc(rows, func(r db.OwnerUtteranceRow) bool { return r.SessionID == "side" && r.Text == "Child question" }) {
+				t.Fatalf("an ambiguous backfill match dropped the side's words: %+v", rows)
+			}
+		})
+	}
+}
+
+// A grandchild can prove a copy from its root even when the intermediate side has not been indexed.
+func TestConversationLinesFollowForkAncestors(t *testing.T) {
+	at := time.Date(2026, 12, 4, 9, 0, 0, 0, time.UTC)
+	w, st := queue(t)
+	st.Lines = []db.SearchHitRow{{MachineID: "server", SessionID: "root", ItemID: "old-1"}}
+	st.Origins = map[string]db.ConversationOrigin{
+		"root": {Origin: "user"}, "side-b": {Origin: "aside", Ref: "root"}, "side-c": {Origin: "aside", Ref: "side-b"},
+	}
+	write := func(item proto.Item) {
+		t.Helper()
+		c := proto.Session{MachineID: "server", SessionID: "side-c", Origin: "aside", OriginRef: "side-b"}
+		w.ConversationLines(context.Background(), c, func() string { return "side-c" }, indexRows([]proto.Item{item}), []proto.Item{item}, at.Add(-time.Hour))
+	}
+	write(proto.Item{ID: "old-1", Role: "user", Kind: proto.KindText, Text: "go on", TS: at})
+	write(proto.Item{ID: "new-c", Role: "user", Kind: proto.KindText, Text: "ok", TS: at})
+	if rows := st.Rows(); len(rows) != 1 || rows[0].ItemID != "new-c" {
+		t.Fatalf("want only the grandchild's new question, got %+v", rows)
+	}
+}
+
+// No origin, no indexed parent, a read error or a broken lineage is not proof that a line is a copy.
+func TestConversationLinesKeepLinesWithoutCopyProof(t *testing.T) {
+	at := time.Date(2026, 12, 4, 9, 0, 0, 0, time.UTC)
+	side := db.ConversationOrigin{Origin: "aside", Ref: "main"}
+	for _, tc := range []struct {
+		name    string
+		origins map[string]db.ConversationOrigin
+		lines   []db.SearchHitRow
+		readErr error
+	}{
+		{name: "missing origin"},
+		{name: "parent not indexed", origins: map[string]db.ConversationOrigin{"side": side}},
+		{name: "item read fails", origins: map[string]db.ConversationOrigin{"side": side}, readErr: errors.New("read failed"),
+			lines: []db.SearchHitRow{{MachineID: "server", SessionID: "main", ItemID: "old-1"}}},
+		{name: "lineage cycle", origins: map[string]db.ConversationOrigin{
+			"side": {Origin: "aside", Ref: "other"}, "other": {Origin: "aside", Ref: "side"},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w, st := queue(t)
+			st.Origins, st.Lines, st.ItemsError = tc.origins, tc.lines, tc.readErr
+			item := proto.Item{ID: "old-1", Role: "user", Kind: proto.KindText, Text: "go on", TS: at}
+			c := proto.Session{MachineID: "server", SessionID: "side", Origin: "aside", OriginRef: "main"}
+			w.ConversationLines(context.Background(), c, func() string { return "side" }, indexRows([]proto.Item{item}), []proto.Item{item}, at.Add(-time.Hour))
+			if rows := st.Rows(); len(rows) != 1 || rows[0].ItemID != "old-1" {
+				t.Fatalf("a line without copy proof was dropped: %+v", rows)
+			}
+		})
+	}
+}
+
+// Backfill applies the same fork rule when the parent and both of its copies are read in one window, and on a replay.
+func TestBackfillDropsOnlyForkCopies(t *testing.T) {
+	at := time.Date(2026, 12, 4, 9, 0, 0, 0, time.UTC)
+	line := func(session, item, text string, offset time.Duration) db.SearchHitRow {
+		return db.SearchHitRow{MachineID: "hub", SessionID: session, ItemID: item, Role: "user", TS: at.Add(offset), Body: text}
+	}
+	st := &ownerwordstest.Store{
+		Lines: []db.SearchHitRow{
+			line("main", "old-1", "go on", 0), line("side-a", "old-1", "go on", 0), line("side-b", "old-1", "go on", 0),
+			line("side-c", "old-1", "go on", 0), line("side-a", "new-a", "ok", time.Minute),
+			line("side-b", "new-b", "ok", time.Minute), line("other", "other-1", "go on", 0),
+			line("record", "record-1", "first question", -time.Minute),
+		},
+		Origins: map[string]db.ConversationOrigin{
+			"main": {Origin: "user"}, "side-a": {Origin: "aside", Ref: "main", At: at},
+			"side-b": {Origin: "aside", Ref: "main", At: at}, "side-c": {Origin: "aside", Ref: "side-a", At: at},
+			"other": {Origin: "user"}, "record": {Origin: "aside", Ref: "main", At: at},
+		},
+	}
+	for range 2 {
+		if err := ownerwords.Backfill(context.Background(), st, at.Add(-time.Hour), at.Add(time.Hour), false, 0, &bytes.Buffer{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows := st.Rows()
+	if len(rows) != 5 {
+		t.Fatalf("backfill stored %d rows, want the original, three new questions and an independent line: %+v", len(rows), rows)
+	}
+	for session, item := range map[string]string{"main": "old-1", "side-a": "new-a", "side-b": "new-b", "other": "other-1", "record": "record-1"} {
+		if !slices.ContainsFunc(rows, func(r db.OwnerUtteranceRow) bool { return r.SessionID == session && r.ItemID == item }) {
+			t.Errorf("missing %s/%s: %+v", session, item, rows)
+		}
+	}
+}
+
+func TestBackfillKeepsLinesWithoutCopyProof(t *testing.T) {
+	at := time.Date(2026, 12, 4, 9, 0, 0, 0, time.UTC)
+	st := &ownerwordstest.Store{
+		Lines: []db.SearchHitRow{
+			{MachineID: "hub", SessionID: "side", ItemID: "old-1", Role: "user", TS: at, Body: "go on"},
+			{MachineID: "hub", SessionID: "unknown", ItemID: "old-2", Role: "user", TS: at, Body: "ok"},
+		},
+		Origins: map[string]db.ConversationOrigin{"side": {Origin: "aside", Ref: "absent"}},
+	}
+	if err := ownerwords.Backfill(context.Background(), st, at.Add(-time.Hour), at.Add(time.Hour), false, 0, &bytes.Buffer{}); err != nil {
+		t.Fatal(err)
+	}
+	if rows := st.Rows(); len(rows) != 2 {
+		t.Fatalf("lines without copy proof were dropped: %+v", rows)
+	}
+}
+
 func TestConversationLinesKeepOnlyTheOwnersWords(t *testing.T) {
 	now := time.Date(2026, 12, 4, 9, 0, 0, 0, time.UTC)
 	line := func(seq int, role, text string, extra ...func(*proto.Item)) proto.Item {
@@ -122,6 +405,23 @@ func TestConversationLinesKeepOnlyTheOwnersWords(t *testing.T) {
 	}
 	if got := len(st.Rows()); got != 2 {
 		t.Fatalf("the queue holds %d lines after conversations extensions opened, want the owner's two", got)
+	}
+
+	// A guest that answers someone else holds that person's words or its opener's script (#25203): an extension's live
+	// check a full device's token opened with guest tools has origin user and no opener, and still adds nothing. A
+	// meeting's room is the owner's to ask in.
+	st.Origins["check"], st.Origins["room"] = db.ConversationOrigin{Origin: "user"}, db.ConversationOrigin{Origin: "meeting"}
+	st.Guests = map[string]string{"check": "", "teammate": "bot_group", "proxy": "bot_handoff", "room": "meeting"}
+	ask := []proto.Item{line(31, "user", "Run one search with the example tool and reply only Done.")}
+	for _, guest := range []string{"check", "teammate", "proxy"} {
+		w.ConversationLines(context.Background(), proto.Session{MachineID: "server", SessionID: guest}, title, indexRows(ask), ask, since)
+	}
+	if got := len(st.Rows()); got != 2 {
+		t.Fatalf("the queue holds %d lines after guests that answer someone else, want the owner's two", got)
+	}
+	w.ConversationLines(context.Background(), proto.Session{MachineID: "server", SessionID: "room", Origin: "meeting"}, title, indexRows(ask), ask, since)
+	if got := st.Rows(); len(got) != 3 || got[2].SessionID != "room" {
+		t.Fatalf("the owner's question in a meeting's room was not kept: %+v", got)
 	}
 }
 
@@ -285,8 +585,11 @@ func TestBackfill(t *testing.T) {
 			{MachineID: "hub", SessionID: "main", ItemID: "i4", Role: "user", TS: until, Body: "After the window."},
 			// an extension's opening prompt in the conversation it opened (#24949): not the owner's
 			{MachineID: "hub", SessionID: "duty", ItemID: "d1", Role: "user", TS: in, Body: "Example duty has an event to handle."},
+			// a live check a full token opened as a guest (#25203): not the owner's either
+			{MachineID: "hub", SessionID: "check", ItemID: "g1", Role: "user", TS: in, Body: "Run one search and reply only Done."},
 		},
-		Origins: map[string]db.ConversationOrigin{"duty": {Origin: "extension", Ext: "example-duty"}, "main": {Origin: "user"}},
+		Origins: map[string]db.ConversationOrigin{"duty": {Origin: "extension", Ext: "example-duty"}, "main": {Origin: "user"}, "check": {Origin: "user"}},
+		Guests:  map[string]string{"check": ""},
 		Events: []db.WorkEvent{
 			{At: in, MachineID: "mbp", SessionID: "a-1", Kind: source.OwnerInputEvent, Detail: ownerwords.WithClientMsgID(map[string]any{"text": "Ship it."}, "c-1")},
 			{At: in.Add(time.Hour), MachineID: "mbp", SessionID: "a-1", Kind: source.OwnerInputEvent, Detail: map[string]any{"text": "Before the queue."}},
@@ -303,7 +606,7 @@ func TestBackfill(t *testing.T) {
 	}
 	text := out.String()
 	// read, kept, left out, same place, stored, already there
-	if got := reportRow(text, "chat_search_index"); !slices.Equal(got, []string{"3", "1", "2", "0", "-", "-"}) {
+	if got := reportRow(text, "chat_search_index"); !slices.Equal(got, []string{"4", "1", "3", "0", "-", "-"}) {
 		t.Fatalf("the index's row %q:\n%s", got, text)
 	}
 	if got := reportRow(text, "owner_input"); !slices.Equal(got, []string{"2", "2", "0", "0", "-", "-"}) {
@@ -336,7 +639,7 @@ func TestBackfill(t *testing.T) {
 	if err := ownerwords.Backfill(ctx, st, since, until, false, 0, &out); err != nil {
 		t.Fatal(err)
 	}
-	if got := reportRow(out.String(), "total"); len(st.Rows()) != 3 || !slices.Equal(got, []string{"5", "3", "2", "0", "0", "3"}) {
+	if got := reportRow(out.String(), "total"); len(st.Rows()) != 3 || !slices.Equal(got, []string{"6", "3", "3", "0", "0", "3"}) {
 		t.Fatalf("a second run (%q):\n%s", got, out.String())
 	}
 }
@@ -396,5 +699,43 @@ func TestStoredNamesAreTheTables(t *testing.T) {
 		if c[0] != c[1] {
 			t.Errorf("the port names %q where the table stores %q", c[0], c[1])
 		}
+	}
+}
+
+// The source may be deleted between reading the window and writing the line.
+type backfillWriteFailure struct {
+	*ownerwordstest.Store
+	err error
+}
+
+func (s backfillWriteFailure) PutOwnerUtterance(ctx context.Context, r db.OwnerUtteranceRow) (bool, error) {
+	if r.SessionID == "gone" {
+		return false, s.err
+	}
+	return s.Store.PutOwnerUtterance(ctx, r)
+}
+
+func TestBackfillDeletionDuringWrite(t *testing.T) {
+	at := time.Now().UTC()
+	st := backfillWriteFailure{Store: &ownerwordstest.Store{Lines: []db.SearchHitRow{
+		{MachineID: "hub", SessionID: "gone", ItemID: "first", Role: "user", TS: at, Body: "Private reminder."},
+		{MachineID: "hub", SessionID: "kept", ItemID: "second", Role: "user", TS: at, Body: "Plan the trip."},
+	}}}
+	var out bytes.Buffer
+	run := func() error {
+		out.Reset()
+		return ownerwords.Backfill(t.Context(), st, at, at.Add(time.Minute), false, 2, &out)
+	}
+	st.err = errors.New("store unavailable")
+	if err := run(); !errors.Is(err, st.err) {
+		t.Fatalf("unexpected store error: %v", err)
+	}
+	st.err = db.ErrConversationDeleted
+	if err := run(); err != nil {
+		t.Fatal(err)
+	}
+	if got := reportRow(out.String(), "total"); !slices.Equal(got, []string{"2", "1", "1", "0", "1", "0"}) ||
+		strings.Contains(out.String(), "Private reminder") || !strings.Contains(out.String(), "Plan the trip.") {
+		t.Fatalf("unexpected report after deletion: %s", out.String())
 	}
 }

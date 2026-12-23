@@ -56,8 +56,24 @@ test('100 cached reads open and scan the database once and reuse parsed rows', (
         ['file:///workspace/demo', 'file:///workspace/demo-12'])
       for (let i = 0; i < 99; i++) assert.equal(store.states(), first, 'unchanged signature returns the same Map')
       assert.deepEqual(store.stats, {
-        opens: 1, closes: 0, fullScans: 1, pointLookups: 0, cacheHits: 99, reopens: 0, probes: 0, modeReads: 0,
+        opens: 1, closes: 0, fullScans: 1, pointLookups: 0, cacheHits: 99, reopens: 0, probes: 0, modeReads: 0, contextReads: 0,
       })
+    } finally {
+      store.close()
+    }
+  })
+})
+
+test('idle summary aliases are canonical on point reads and full scans', () => {
+  withFixture(({ dbPath, writer }) => {
+    const store = createSummaryStateStore(dbPath)
+    try {
+      for (const status of ['DONE', 'IDLE', 'FUTURE_STATUS']) {
+        writer.prepare('UPDATE conversation_summaries SET status = ? WHERE conversation_id = ?').run(status, RAW)
+        const expected = status === 'FUTURE_STATUS' ? status : 'CASCADE_RUN_STATUS_IDLE'
+        assert.equal(store.point(RAW).status, expected)
+        assert.equal(store.states().get(RAW).status, expected)
+      }
     } finally {
       store.close()
     }
@@ -92,7 +108,7 @@ test('replacing the database file (new inode) closes and reopens the long connec
   writer.close()
   const store = createSummaryStateStore(dbPath)
   try {
-    assert.equal(store.states().get(RAW).status, 'IDLE')
+    assert.equal(store.states().get(RAW).status, 'CASCADE_RUN_STATUS_IDLE')
     assert.equal(store.stats.opens, 1)
 
     const replacement = join(dir, 'replacement.db')
@@ -145,15 +161,15 @@ test('checkedStates preserves agy exclusive-lock read failures while cached stat
   writer.prepare('INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?)').run(RAW, 'IDLE', 0, 0, 1, 't', '[]', 'x')
   const store = createSummaryStateStore(dbPath)
   try {
-    assert.equal(store.checkedStates().get(RAW).status, 'IDLE')
+    assert.equal(store.checkedStates().get(RAW).status, 'CASCADE_RUN_STATUS_IDLE')
     writer.exec('BEGIN EXCLUSIVE')
     assert.throws(() => store.checkedStates(), /database is locked/)
     assert.equal(store.connected, false)
     assert.equal(store.stats.opens, store.stats.closes)
     // The pure snapshot accessor does not probe the lock and keeps serving cache.
-    assert.equal(store.states().get(RAW).status, 'IDLE')
+    assert.equal(store.states().get(RAW).status, 'CASCADE_RUN_STATUS_IDLE')
     writer.exec('ROLLBACK')
-    assert.equal(store.checkedStates().get(RAW).status, 'IDLE')
+    assert.equal(store.checkedStates().get(RAW).status, 'CASCADE_RUN_STATUS_IDLE')
   } finally {
     try { writer.exec('ROLLBACK') } catch {}
     writer.close()
@@ -171,7 +187,7 @@ test('transient exclusive lock during cold or reopened probe/states does not poi
   const store = createSummaryStateStore(dbPath)
   try {
     // 1. Warm snapshot, then lose connection under exclusive lock so probe() must reopen while locked.
-    assert.equal(store.checkedStates().get(RAW).status, 'IDLE')
+    assert.equal(store.checkedStates().get(RAW).status, 'CASCADE_RUN_STATUS_IDLE')
     writer.exec('BEGIN EXCLUSIVE')
     assert.throws(() => store.point(RAW), /database is locked/)
     assert.equal(store.connected, false)
@@ -180,7 +196,7 @@ test('transient exclusive lock during cold or reopened probe/states does not poi
     assert.equal(store.connected, false)
     writer.exec('ROLLBACK')
     // After lock release, checkedStates() must recover instead of throwing TypeError on undefined probeStmt.
-    assert.equal(store.checkedStates().get(RAW).status, 'IDLE')
+    assert.equal(store.checkedStates().get(RAW).status, 'CASCADE_RUN_STATUS_IDLE')
     assert.equal(store.connected, true)
 
     // 2. Cold probe() under exclusive lock must not leave a half-initialized connection or corrupt stats.
@@ -196,7 +212,7 @@ test('transient exclusive lock during cold or reopened probe/states does not poi
       assert.equal(cold.stats.closes, 0)
       writer.exec('ROLLBACK')
       cold.probe()
-      assert.equal(cold.checkedStates().get(RAW).status, 'IDLE')
+      assert.equal(cold.checkedStates().get(RAW).status, 'CASCADE_RUN_STATUS_IDLE')
     } finally {
       cold.close()
       assert.equal(cold.stats.opens, cold.stats.closes)

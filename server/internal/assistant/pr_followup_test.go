@@ -17,7 +17,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -73,21 +72,6 @@ func keptFollowupNotices(s *Service) []string {
 		}
 	}
 	return tools
-}
-
-func TestGoldenPRFollowupLanguages(t *testing.T) {
-	for _, locale := range []string{"zh-Hans", "en", "ja"} {
-		for _, event := range []string{"merged", "closed", "conflict", "changes_requested"} {
-			text := prompts.RenderPRFollowupNotice(prompts.PRFollowupNotice{
-				ID: fupTodo, Title: "Task 原文", PRURL: fupPR, Event: event,
-				Language: answerLanguage(locale),
-			})
-			if !strings.Contains(text, "Task 原文") || !strings.Contains(text, fupPR) {
-				t.Fatalf("%s/%s lost the source title or PR URL: %s", locale, event, text)
-			}
-			golden(t, "pr_followup."+event+"."+locale, text)
-		}
-	}
 }
 
 func TestPRFollowupTerminalNoticeRequiresPostClosureTransition(t *testing.T) {
@@ -282,25 +266,22 @@ func TestAcceptedTodoCreatesFollowupThroughReviewPath(t *testing.T) {
 }
 
 func TestPRFollowupHostNotConnectedOnCreation(t *testing.T) {
-	t.Run("github disconnected under default merged gate records host_not_connected immediately for all github PRs", func(t *testing.T) {
+	t.Run("disconnected GitHub blocks acceptance and only creates follow-ups under off", func(t *testing.T) {
 		const secondGHPR = "https://github.com/o/r/pull/78"
 		st := repositorystore.New(todoTestDB(t))
 		s, _, todo := newSupervisedServiceOn(t, st)
-		s.deploy.forge = &statusForge{
-			fakeForge: fakeForge{err: errGitHubUnconfigured},
-			statusErr: errGitHubUnconfigured,
-		}
+		s.deploy.forge = &fakeForge{err: errGitHubUnconfigured}
 		s.deploy.hubBuild = func(context.Context) (string, string, error) { return "dev", "", nil }
 		s.deploy.listPaths = []string{}
 		s.setTaskStage(context.Background(), todo.ID, "review", secondGHPR)
 		s.setTaskStage(context.Background(), todo.ID, "review", fupPR)
 
-		res, err := acceptReview(s, todo.ID, map[string]any{"link": fupPR})
-		if err != nil {
-			t.Fatalf("acceptance with disconnected GitHub should degrade gracefully: %v", err)
+		if _, err := acceptReview(s, todo.ID, map[string]any{"link": fupPR}); err == nil || !strings.Contains(err.Error(), "github.com") || len(followupRows(t, s)) != 0 {
+			t.Fatalf("disconnected GitHub must block acceptance before follow-ups: %v", err)
 		}
-		if !strings.Contains(res, "github.com") {
-			t.Fatalf("expected delivery_host_not_connected note in reply, got %q", res)
+		setDeliveryGate(t, s, deliveryGateOff)
+		if _, err := acceptReview(s, todo.ID, nil); err != nil {
+			t.Fatal(err)
 		}
 		rows := followupRows(t, s)
 		if len(rows) != 2 {
@@ -324,12 +305,8 @@ func TestPRFollowupHostNotConnectedOnCreation(t *testing.T) {
 		s.deploy.listPaths = []string{}
 		s.setTaskStage(context.Background(), todo.ID, "review", unsupportedMR)
 
-		res, err := acceptReview(s, todo.ID, map[string]any{"link": unsupportedMR})
-		if err != nil {
-			t.Fatalf("acceptance on unsupported host failed: %v", err)
-		}
-		if !strings.Contains(res, "git.example.test") {
-			t.Fatalf("expected host note in reply, got %q", res)
+		if _, err := acceptReview(s, todo.ID, map[string]any{"link": unsupportedMR}); err != nil {
+			t.Fatal(err)
 		}
 		rows := followupRows(t, s)
 		if len(rows) != 1 {

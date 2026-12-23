@@ -11,12 +11,13 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/timelinewire"
 )
 
 // The record of permission mode changes (#10297, docs/protocol/protocol.md「Session mode changes」). A mode picked
 // through the hub's /modes route or by the assistant reaches the node as session.modes with a trusted actor: the manager keeps who
-// asked, from which mode to which, and whether it took effect at once or by a restart into Full access that waits for
-// the turn to end (the node's restart_queued). What became of such a restart comes as the node's session.mode_restart
+// asked, from which mode to which, and whether it took effect at once, was saved for resume or waits for a safe
+// boundary. What became of a deferred change or restart comes as the node's session.mode_restart
 // event (node/mode_restart.go). The apps read one session's rows to draw a line in its chat.
 
 // errModeChangesRole: the record is the owner's devices' to read, not a watch's or an extension's.
@@ -51,7 +52,7 @@ func (m *Machine) modeSetFrom(p devicewire.NodeCall, params json.RawMessage) (si
 }
 
 // recordModeSet keeps a session.modes call the node took: who asked, from and to, and how it took effect (its answer's
-// applied: "now" or "restart"; an older node says neither, kept as ""). A pick of the mode the session runs in already
+// applied: "now", "queued", "restart" or "resume"; older nodes omit it). A pick of the mode the session runs in already
 // changed nothing and is not kept: with a restart into Full access waiting, it called that off, and the node's
 // session.mode_restart event (cancelled) is the record of it (#11089).
 func (m *Machine) recordModeSet(actor *devicewire.Actor, sid, from, to string, out json.RawMessage) {
@@ -60,14 +61,18 @@ func (m *Machine) recordModeSet(actor *devicewire.Actor, sid, from, to string, o
 		return
 	}
 	var answer struct {
-		Applied string `json:"applied"`
+		Applied        string `json:"applied"`
+		PermissionMode string `json:"permission_mode"`
 	}
 	_ = json.Unmarshal(out, &answer)
+	if effective := strings.TrimSpace(answer.PermissionMode); effective != "" && answer.Applied != db.ModeAppliedQueued && answer.Applied != db.ModeAppliedRestart {
+		to = effective
+	}
 	applied := ""
-	if answer.Applied == db.ModeAppliedNow || answer.Applied == db.ModeAppliedRestart || answer.Applied == db.ModeAppliedResume {
+	if answer.Applied == db.ModeAppliedQueued || answer.Applied == db.ModeAppliedNow || answer.Applied == db.ModeAppliedRestart || answer.Applied == db.ModeAppliedResume {
 		applied = answer.Applied
 	}
-	if from != "" && from == to && applied != db.ModeAppliedRestart && applied != db.ModeAppliedResume {
+	if from != "" && from == to && applied != db.ModeAppliedQueued && applied != db.ModeAppliedRestart && applied != db.ModeAppliedResume {
 		return
 	}
 	c := db.SessionModeChange{MachineID: m.cfg.ID, SessionID: sid, Kind: db.ModeChangeSet, From: from, To: to, Applied: applied,
@@ -82,7 +87,7 @@ func (m *Machine) recordModeSet(actor *devicewire.Actor, sid, from, to string, o
 	}
 }
 
-// onModeRestart keeps what became of a queued restart into Full access (the node's session.mode_restart event).
+// onModeRestart keeps what became of a queued permission edit or restart (the node's session.mode_restart event).
 func (m *Machine) onModeRestart(params json.RawMessage) {
 	st, ok := m.d.opts.Store.(modeChangeStore)
 	if !ok {
@@ -111,6 +116,58 @@ func (m *Machine) onModeRestart(params json.RawMessage) {
 	}
 }
 
+// onModeObserved keeps a runtime's observed effective mode when it differs from the requested mode. The node sends
+// this only after an observed-mode transition; the latest row check also keeps a reconnect or a repeated report from
+// appending the same observation again. There is no actor: nobody picked this mode through the hub.
+func (m *Machine) onModeObserved(params json.RawMessage) {
+	st, ok := m.d.opts.Store.(modeChangeStore)
+	if !ok {
+		return
+	}
+	var e proto.ModeObservedEvent
+	if json.Unmarshal(params, &e) != nil || e.SessionID == "" {
+		return
+	}
+	e.To = strings.TrimSpace(e.To)
+	e.Requested = strings.TrimSpace(e.Requested)
+	e.From = strings.TrimSpace(e.From)
+	sid := e.SessionID.String()
+	if proto.PermissionModeSetOf(e.To) == 0 || proto.PermissionModeSetOf(e.Requested) == 0 || e.To == e.Requested {
+		return
+	}
+	if proto.PermissionModeSetOf(e.From) == 0 {
+		e.From = e.Requested
+	}
+	if e.From == e.To {
+		return
+	}
+	reason := strings.TrimSpace(e.Reason)
+	if reason == "" {
+		reason = proto.ModeObservedReasonDrift
+	}
+	reason = clip(reason, 300)
+
+	ctx, cancel := m.storeCtx()
+	defer cancel()
+	if rows, err := st.SessionModeChanges(ctx, m.cfg.ID, sid, modeChangesShown); err == nil {
+		for i := len(rows) - 1; i >= 0; i-- {
+			last := rows[i]
+			if last.Kind != db.ModeChangeRuntimeObserved {
+				continue
+			}
+			if last.From == e.From && last.To == e.To && last.Reason == reason {
+				return
+			}
+			break // the newest observed transition differs: this is a new one
+		}
+	}
+	c := db.SessionModeChange{MachineID: m.cfg.ID, SessionID: sid, Kind: db.ModeChangeRuntimeObserved,
+		From: e.From, To: e.To, Reason: reason}
+	if err := st.AddSessionModeChange(ctx, c); err != nil {
+		m.d.logf("machine %s: session %s: observed mode change not recorded: %v", m.cfg.ID, sid, err)
+	}
+}
+
 // getModeChanges is GET /api/v1/sessions/{mid}/{sid}/mode-changes: a session's latest mode changes, oldest first, for
 // the owner's devices (a full role).
 func (d *Devices) getModeChanges(w http.ResponseWriter, r *http.Request, m *Machine) {
@@ -128,7 +185,16 @@ func (d *Devices) getModeChanges(w http.ResponseWriter, r *http.Request, m *Mach
 		}
 		changes = append(changes, list...)
 	}
-	writeJSON(w, map[string]any{"changes": changes})
+	var timelineEntries *[]timelinewire.TimelineEntryMeta
+	if r.URL.Query().Get(timelinewire.MetaQuery) == "1" {
+		entries := timelineModeChanges(changes)
+		timelineEntries = &entries
+	}
+	response := struct {
+		Changes         []db.SessionModeChange            `json:"changes"`
+		TimelineEntries *[]timelinewire.TimelineEntryMeta `json:"timeline_entries,omitempty"`
+	}{Changes: changes, TimelineEntries: timelineEntries}
+	writeJSON(w, response)
 }
 
 // onModeSet keeps a plan hook's returned setMode, using the node's actual plan-then choice.

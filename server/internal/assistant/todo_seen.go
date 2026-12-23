@@ -20,39 +20,19 @@ import (
 
 // seeTodo marks todo id seen now, or with seen false takes the mark off (Undo); db.ErrTodoNotFound when it is not there.
 func (s *Service) seeTodo(ctx context.Context, id string, seen bool) (Todo, error) {
-	s.todos.writing.Lock()
-	cur, ok := s.todoNow(id)
-	if !ok {
-		s.todos.writing.Unlock()
-		return Todo{}, db.ErrTodoNotFound
-	}
 	var at *time.Time
 	if seen {
-		now := time.Now().UTC()
-		at = &now
+		at = new(time.Now().UTC())
 	}
-	var row *db.TodoRow
-	if st := s.todoDB(); st != nil {
-		var err error
-		if row, err = st.SeeTodo(ctx, id, at); err != nil {
-			s.todos.writing.Unlock()
-			return Todo{}, err
-		}
-	} else {
-		r := todoRowOf(cur)
-		r.SeenAt = at
-		if at == nil {
-			r.AutoSeenUndone = true
-		}
-		row = &r
-	}
-	out, _, applied := s.setTodoRow(id, *row, nil)
-	s.todos.writing.Unlock()
-	if !applied {
-		return Todo{}, db.ErrTodoNotFound // deleted meanwhile
-	}
-	s.todosChanged(ctx) // the other devices read the list again: it moves there too
-	return out, nil
+	return s.markTodo(ctx, id, func(st todoStore) (*db.TodoRow, error) { return st.SeeTodo(ctx, id, at) },
+		func(r *db.TodoRow) error {
+			r.SeenAt = at
+			if at == nil {
+				r.AutoSeenUndone = true
+			}
+			return nil
+		})
+
 }
 
 // todoCompletion is one completion of a to-do as the writer that closed it saw it: the to-do, when it was closed and
@@ -108,15 +88,13 @@ func sameTodoCompletion(current Todo, completed todoCompletion) bool {
 		sameTime(current.ReopenedAt, completed.reopenedAt)
 }
 
-// autoSeeAcceptedTodo settles an accepted autonomous to-do when todos_v2 is enabled (#14639, #16098):
+// autoSeeAcceptedTodo settles an accepted autonomous to-do (#14639, #16098):
 // it sets seen_at on the to-do and marks its finished linked worker sessions as read according to
-// todos_v2_auto_seen ("off", "subtasks", or "all_autonomous").
-// Never applies when todos_v2 is off, mode is "off", mode is "subtasks" on a top-level to-do,
-// audience != autonomous, user_check is true, outcome != done,
-// or the owner called Undo in this completion round (DELETE /api/v1/todos/{id}/seen -> AutoSeenUndone == true).
+// todos_v2_auto_seen ("off", "subtasks", or "all_autonomous"). The to-do must be done in the current
+// completion round, with no user check or Undo for that round.
 func (s *Service) autoSeeAcceptedTodo(ctx context.Context, completed todoCompletion, outcome string, userCheck bool) {
 	cfg := s.settings(ctx)
-	if userCheck || outcome != outcomeDone || !cfg.todosV2On() {
+	if userCheck || outcome != outcomeDone {
 		return
 	}
 	mode := cfg.todosV2AutoSeenMode()
@@ -189,8 +167,7 @@ func (s *Service) todoSeenRoutes() {
 				apierr.Write(w, http.StatusForbidden, errors.New("read-only role cannot modify todos"))
 				return
 			}
-			if err := s.ensureTodosLoaded(r.Context()); err != nil {
-				apierr.Write(w, http.StatusServiceUnavailable, errTodosUnavailable)
+			if !s.todosReadable(r.Context(), w) {
 				return
 			}
 			ctx, id := r.Context(), r.PathValue("id")

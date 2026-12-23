@@ -1,11 +1,15 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { t } from "../i18n";
 import { agentId, agentName } from "../lib/agent-kind";
 import { awaitsReply, justFinished, replyAsk, sessionSource, sourceName } from "../lib/agent-groups";
-import { fetchMessages, mergeMessages, personalAgentDraftKey, providerLabel, type AgentSession } from "../lib/agents";
+import { providerLabel, type AgentSession } from "../lib/agents";
+import { fetchMessages, mergeMessages, personalAgentDraftKey } from "../lib/agent-more";
 import { sessionHarnessLabel } from "../lib/agent-chatlist-filter";
+import { agentRef, conversationDirections, DIRECTION_STATE_TONE, directionStateName, hasConversationHomes, hasDirectionChildren, taskAgents, useDirectionTree } from "../lib/direction-tree";
+import { computeConversationSubtaskStatuses, type ConversationSubtaskStatus } from "../lib/conversation-subtask-status";
 import { storedPageDraft } from "../lib/drafts";
+import { useFeed } from "../lib/feed";
 import { backgroundWaiting, sessionCan, sessionPreview, sourceSubtitle, stateOf } from "../lib/format";
 import { executionMachineId, machineWithHub } from "../lib/mesh";
 import { plainMarkdown } from "../lib/plain-markdown";
@@ -14,56 +18,193 @@ import { exactTime, relativeTime } from "../lib/relative-time";
 import { draftLine, rowLine } from "../lib/row-line";
 import { modelLabel } from "../lib/session-models";
 import { stateName } from "../lib/state-labels";
-import { useStore } from "../lib/store";
+import { useSidebarConversationTreeEnabled } from "../lib/sidebar-conversation-tree";
+import { taskSessionLookup, useStore } from "../lib/store";
 import { rowCards } from "../lib/supervisor-held";
 import type { Session } from "../lib/types";
+import { answeredLookup } from "./assistant/answered-lookup";
+import { usePublicUIPlacements } from "../lib/ui-placements-client";
+import { NARROW, useMedia } from "../lib/viewport";
 import { NAV_RAIL_METRICS } from "../ui/nav-rail-metrics";
-import { Icon, type IconName } from "../ui/icons";
+import { cx } from "../ui/atoms";
 import { StatusMark } from "../ui/StatusMark";
 import type { RowHover, RowHoverDetail } from "./SidebarRowHover";
 import { spaceLabel } from "../lib/space-name";
+import {
+  NAV_HOVER_ACTIVITY,
+  NAV_HOVER_BRANCH,
+  NAV_HOVER_CHIPS,
+  NAV_HOVER_MACHINE,
+  NAV_HOVER_PREVIEW,
+  NAV_HOVER_SOURCE,
+  NAV_HOVER_TODO,
+  NAV_HOVER_WORKSPACE,
+  projectSidebarHoverCard,
+  type ProjectedSidebarHoverCard,
+} from "./sidebar-hover-card-placements";
 
-// The card is read at a glance (the owner, 2026-12-02: the label column read as a lump of text): the state, the tool
-// and the model as chips under the preview, then one line each with its mark, the labels kept for screen readers.
-function Detail({ label, icon, children }: { label: string; icon: IconName; children: ReactNode }) {
-  if (!children) return null;
-  return (
-    <div className="flex min-w-0 items-start gap-2">
-      <Icon name={icon} size={13} className="mt-0.5 shrink-0 text-ink-3" />
-      <dt className="sr-only">{label}</dt>
-      <dd className="min-w-0 wrap-anywhere text-ink-2">{children}</dd>
-    </div>
-  );
-}
+import { HoverCardChipVisual as Chip, HoverCardDetailVisual as Detail, HOVER_CARD_SURFACE_CLASS } from "./SidebarLazyAtoms";
 
-/** A chip under the preview: what the Agent is (its state, its tool, its model). */
-function Chip({ label, icon, children }: { label: string; icon?: IconName; children: ReactNode }) {
-  if (!children) return null;
-  return (
-    <span className="flex max-w-full min-w-0 items-center gap-1 rounded-full bg-hover px-2 py-0.5 text-ink-2">
-      {icon && <Icon name={icon} size={12} className="shrink-0 text-ink-3" />}
-      <span className="sr-only">{label}</span>
-      <span className="min-w-0 truncate">{children}</span>
-    </span>
-  );
-}
-
-function Activity({ at }: { at?: string }) {
+function Activity({ at, placementId }: { at?: string; placementId?: string }) {
   const exact = exactTime(at).slice(0, -3);
   if (!exact) return null;
-  return <Detail label={t("sidebar-row-hover.active")} icon="clock">
+  return <Detail label={t("sidebar-row-hover.active")} icon="clock" placementId={placementId}>
     <time dateTime={at} className="tabular-nums">{relativeTime(at, Date.now(), true)} <span className="text-ink-3">· <span className="whitespace-nowrap">{exact}</span></span></time>
   </Detail>;
 }
 
-function CardContent({ title, titleDetail, preview, chips, children }: { title: string; titleDetail?: string; preview?: string; chips?: ReactNode; children: ReactNode }) {
+function CardContent({ title, titleDetail, preview, chips, progress, details }: { title: string; titleDetail?: string; preview?: string; chips?: ReactNode; progress?: ReactNode; details?: readonly ReactNode[] }) {
   return <>
-    <p className="wrap-anywhere text-sm font-semibold leading-snug text-ink">{title}</p>
+    <p data-ui-protected="true" className="wrap-anywhere text-sm font-semibold leading-snug text-ink">{title}</p>
     {titleDetail && <p className="mt-1 wrap-anywhere text-submeta text-ink-3">{titleDetail}</p>}
-    {preview && <p data-sidebar-hover-preview className="mt-2 line-clamp-3 wrap-anywhere text-meta leading-snug text-ink-2">{preview}</p>}
-    {chips && <div data-sidebar-hover-chips className="mt-3 flex flex-wrap gap-1.5 text-submeta">{chips}</div>}
-    <dl className="mt-3 flex flex-col gap-1.5 border-t border-line pt-3 text-submeta leading-snug">{children}</dl>
+    {preview && <p data-sidebar-hover-preview data-ui-placement={NAV_HOVER_PREVIEW} className="mt-2 line-clamp-3 wrap-anywhere text-meta leading-snug text-ink-2">{preview}</p>}
+    {chips && <div data-sidebar-hover-chips data-ui-placement={NAV_HOVER_CHIPS} className="mt-3 flex flex-wrap gap-1.5 text-submeta">{chips}</div>}
+    {progress}
+    {details && details.length > 0 && (
+      <dl className="mt-3 flex flex-col gap-1.5 border-t border-line pt-3 text-submeta leading-snug">{details}</dl>
+    )}
   </>;
+}
+
+const PROGRESS_STATES = ["needs_you", "working", "starting", "review"] as const;
+type ProgressState = (typeof PROGRESS_STATES)[number];
+
+function progressState(states: string[]): ProgressState | undefined {
+  return PROGRESS_STATES.find((state) => states.includes(state));
+}
+
+function progressStateLabel(state: ProgressState): string {
+  return state === "starting" ? t("sidebar.subtask_starting") : directionStateName(state);
+}
+
+function progressStateTone(state: ProgressState): string {
+  return state === "starting" ? "text-orange" : DIRECTION_STATE_TONE[state];
+}
+
+function ProgressStateMark({ state }: { state: ProgressState }) {
+  if (state === "needs_you") return <StatusMark state="needs_you" size="sm" label={false} />;
+  if (state === "working") return <StatusMark state="working" size="sm" label={false} />;
+  if (state === "starting") return <StatusMark state="working" starting size="sm" label={false} />;
+  return null;
+}
+
+function ConversationProgress({ id, initialSubtask }: { id: string; initialSubtask?: ConversationSubtaskStatus }) {
+  const tree = useDirectionTree();
+  const enabled = useSidebarConversationTreeEnabled();
+  const direction = tree?.directions.find((d) => d.id === id);
+  const pinned = direction && !direction.secretary;
+  const node = pinned ? direction : enabled && hasConversationHomes(tree)
+    ? direction ?? conversationDirections(tree).find((d) => d.id === id)
+    : undefined;
+  const todos = useStore((s) => s.todos);
+  const sessionsMap = useStore((s) => s.sessions);
+  const sessionSummaries = useStore((s) => s.sessionSummaries);
+  const taskRows = useStore((s) => s.taskRows);
+  const interactions = useStore((s) => s.interactions);
+  const answered = useStore((s) => s.answered);
+  const mainId = useStore((s) => s.assistant?.main);
+  const backgroundSupervisor = useStore((s) => s.assistant?.background_supervisor);
+  const plans = useFeed((s) => s.plans);
+  const trays = useFeed((s) => s.trays);
+  const deferred = useFeed((s) => s.later);
+
+  const liveSubtask = useMemo(() => {
+    if (!initialSubtask && !node && !todos.length) return undefined;
+    if (!todos.length && !node) return initialSubtask;
+    const lookup = answeredLookup(
+      taskSessionLookup({ sessions: sessionsMap, sessionSummaries, taskRows }),
+      interactions,
+      answered,
+    );
+    return computeConversationSubtaskStatuses({
+      directionTree: tree,
+      conversationNodes: enabled && hasConversationHomes(tree) ? conversationDirections(tree) : [],
+      todos,
+      interactions,
+      plans,
+      trays,
+      deferred,
+      lookup,
+      knownConversationIds: new Set([id]),
+      mainId,
+      backgroundSupervisor,
+    }).get(id);
+  }, [initialSubtask, node, todos, sessionsMap, sessionSummaries, taskRows, interactions, answered, tree, enabled, plans, trays, deferred, id, mainId, backgroundSupervisor]);
+  const subtask = liveSubtask ?? (node ? undefined : initialSubtask);
+  const hasNode = hasDirectionChildren(node);
+  const hasSubtask = Boolean(subtask && (subtask.activeCount > 0 || subtask.items.length > 0 || subtask.phase !== "idle"));
+  if (!hasNode && !hasSubtask) return null;
+
+  const tasks = node?.tasks ?? [];
+  const sessions = node?.sessions ?? [];
+  const taskSessions = new Set(tasks.flatMap(taskAgents).map(agentRef));
+  const standalone = sessions.filter((session) => !taskSessions.has(agentRef(session)));
+  const agentCount = new Set([...taskSessions, ...standalone.map(agentRef)]).size;
+  const phaseSummary = subtask && subtask.phase !== "idle"
+    ? subtask.phase === "needs_you"
+      ? t("sidebar.leader_needs_you", { count: subtask.needsYou })
+      : subtask.phase === "starting"
+        ? `${t("sidebar.subtask_starting")}${subtask.activeCount > 0 ? ` · ${subtask.activeCount}` : ""}`
+        : `${stateName("working")}${subtask.activeCount > 0 ? ` · ${subtask.activeCount}` : ""}`
+    : "";
+  const treeSummary = [
+    tasks.length ? t("sidebar-row-hover.task_count", { count: tasks.length }) : "",
+    agentCount ? t("sidebar.agent_count", { count: agentCount }) : "",
+  ].filter(Boolean).join(" · ");
+  const summary = treeSummary || phaseSummary;
+
+  const subtaskPhaseByKey = new Map(
+    (subtask?.items ?? []).map((item) => [item.key, item.phase === "running" ? "working" as const : item.phase]),
+  );
+  const items: Array<{ key: string; title: string; state?: ProgressState }> = [];
+  const seenKeys = new Set<string>();
+  for (const task of tasks) {
+    const key = `task:${task.id}`;
+    seenKeys.add(key);
+    const classified = subtaskPhaseByKey.get(key);
+    const state = classified ?? progressState([task.state, ...taskAgents(task).map((a) => a.state)]);
+    items.push({ key, title: task.title, state });
+  }
+  for (const session of standalone) {
+    const ref = agentRef(session);
+    const key = `session:${ref}`;
+    seenKeys.add(key);
+    const classified = subtaskPhaseByKey.get(key);
+    items.push({ key, title: session.title, state: classified ?? progressState([session.state]) });
+  }
+  for (const item of subtask?.items ?? []) {
+    if (seenKeys.has(item.key)) continue;
+    seenKeys.add(item.key);
+    items.push({
+      key: item.key,
+      title: item.title,
+      state: item.phase === "running" ? "working" : item.phase,
+    });
+  }
+
+  const activeItems = (["needs_you", "working", "starting"] as const).flatMap((state) =>
+    items.filter((item) => item.state === state).map((item) => ({ ...item, state })),
+  );
+  const reviewItems = items.filter((item) => item.state === "review").map((item) => ({ ...item, state: "review" as const }));
+  const shown = activeItems.length >= 2
+    ? activeItems.slice(0, 4)
+    : [...activeItems, ...reviewItems].slice(0, 2);
+  const label = t("sidebar-row-hover.background_work");
+  return <section aria-label={label} data-sidebar-hover-progress className="mt-3 border-t border-line pt-3 text-submeta leading-snug">
+    <div className="flex items-baseline justify-between gap-2">
+      <span className="font-semibold text-ink-2">{label}</span>
+      <span className="text-right text-ink-3 tabular-nums">{summary}</span>
+    </div>
+    {shown.length > 0 && <ul className="mt-1.5 flex flex-col gap-1">
+      {shown.map(({ key, title, state }) => <li key={key} className="flex min-w-0 items-center justify-between gap-2">
+        <span className="flex min-w-0 items-center gap-1.5">
+          <ProgressStateMark state={state} />
+          <span className="min-w-0 truncate text-ink-2">{title || t("lib-format.untitled_session")}</span>
+        </span>
+        <span className={`shrink-0 ${progressStateTone(state)}`}>{progressStateLabel(state)}</span>
+      </li>)}
+    </ul>}
+  </section>;
 }
 
 function Launcher({ session, launcher, tool }: { session: Session; launcher: string; tool: string }) {
@@ -74,15 +215,16 @@ function Launcher({ session, launcher, tool }: { session: Session; launcher: str
   return <>{tool && tool.toLowerCase() !== label.toLowerCase() ? `${tool} · ${label}` : label}</>;
 }
 
-function SessionDetails({ detail, row }: { detail: Extract<RowHoverDetail, { session: Session }>; row: HTMLElement }) {
+function SessionDetails({ detail, row, placement }: { detail: Extract<RowHoverDetail, { session: Session }>; row: HTMLElement; placement: ProjectedSidebarHoverCard }) {
   const { session: s } = detail;
   const { machine, ix, awaiting, finished } = useStore((store) => {
     const runningMachineId = executionMachineId(s);
     const machine = runningMachineId ? machineWithHub(runningMachineId, store.machines) : "";
-    const { ix } = rowCards(store.interactions, s.machine_id, s.session_id);
+    const { ix: rowAsk } = rowCards(store.interactions, s.machine_id, s.session_id);
+    const ix = detail.directionId && (rowAsk?.session_id !== s.session_id || rowAsk?.machine_id !== s.machine_id || rowAsk.mirror_of) ? undefined : rowAsk;
     return { machine, ix, awaiting: awaitsReply(s, store.mutes), finished: justFinished(s, store.mutes) };
   });
-  const state = s.view ? stateOf(s) : ix ? "needs_you" : detail.working ? "working" : stateOf(s);
+  const state = s.view ? stateOf(s) : ix ? "needs_you" : !detail.directionId && detail.working ? "working" : stateOf(s);
   const waiting = backgroundWaiting(s);
   const status = state === "idle" && awaiting ? "awaits_reply" : state === "idle" && finished ? "just_finished" : state === "working" && waiting ? "bg_waiting" : state;
   const draft = detail.draft ?? draftLine({ text: storedPageDraft(`${s.machine_id}/${s.session_id}`), quoted: false });
@@ -107,17 +249,37 @@ function SessionDetails({ detail, row }: { detail: Extract<RowHoverDetail, { ses
   </>;
   // where it runs, on one line: the tab, then where it came from
   const where = [detail.tab, sourceDetail].filter(Boolean).join(" · ");
-  return <CardContent title={detail.title} titleDetail={detail.titleDetail} preview={preview} chips={chips}>
-    <Activity at={s.updated_at} />
-    <Detail label={t("sidebar-row-hover.computer")} icon="machine">{machine}</Detail>
-    <Detail label={t("sidebar-row-hover.workspace")} icon="folder">{workspace}</Detail>
-    <Detail label={t("sidebar-row-hover.branch")} icon="branch">{s.branch}</Detail>
-    <Detail label={`${t("sidebar-row-hover.tab")} · ${t("sidebar-row-hover.source")}`} icon="terminal">{where}</Detail>
-    <Detail label={t("sidebar-row-hover.todo")} icon="todo">{s.todo?.title}</Detail>
-  </CardContent>;
+  const hasActivity = Boolean(exactTime(s.updated_at).slice(0, -3));
+  const details: ReactNode[] = [];
+  for (const id of placement.detailOrder) {
+    if (id === NAV_HOVER_ACTIVITY && hasActivity) {
+      details.push(<Activity key={id} at={s.updated_at} placementId={id} />);
+    } else if (id === NAV_HOVER_MACHINE && machine) {
+      details.push(<Detail key={id} label={t("sidebar-row-hover.computer")} icon="machine" placementId={id}>{machine}</Detail>);
+    } else if (id === NAV_HOVER_WORKSPACE && workspace) {
+      details.push(<Detail key={id} label={t("sidebar-row-hover.workspace")} icon="folder" placementId={id}>{workspace}</Detail>);
+    } else if (id === NAV_HOVER_BRANCH && s.branch) {
+      details.push(<Detail key={id} label={t("sidebar-row-hover.branch")} icon="branch" placementId={id}>{s.branch}</Detail>);
+    } else if (id === NAV_HOVER_SOURCE && where) {
+      details.push(<Detail key={id} label={`${t("sidebar-row-hover.tab")} · ${t("sidebar-row-hover.source")}`} icon="terminal" placementId={id}>{where}</Detail>);
+    } else if (id === NAV_HOVER_TODO && s.todo?.title) {
+      details.push(<Detail key={id} label={t("sidebar-row-hover.todo")} icon="todo" placementId={id}>{s.todo.title}</Detail>);
+    }
+  }
+  const progressId = detail.directionId ?? (detail.subtask ? s.session_id : undefined);
+  return (
+    <CardContent
+      title={detail.title}
+      titleDetail={detail.titleDetail}
+      preview={placement.showPreview ? preview : undefined}
+      chips={placement.showChips ? chips : undefined}
+      progress={progressId && <ConversationProgress id={progressId} initialSubtask={detail.subtask} />}
+      details={details}
+    />
+  );
 }
 
-function PersonalDetails({ title, agent }: { title: string; agent: AgentSession }) {
+function PersonalDetails({ title, agent, placement }: { title: string; agent: AgentSession; placement: ProjectedSidebarHoverCard }) {
   const draft = draftLine({ text: storedPageDraft(personalAgentDraftKey(agent.id)), quoted: false });
   const hasDraft = Boolean(draft);
   const [latest, setLatest] = useState("");
@@ -134,13 +296,23 @@ function PersonalDetails({ title, agent }: { title: string; agent: AgentSession 
     return () => controller.abort();
   }, [agent.id, hasDraft]);
   const at = new Date(agent.rankTimeMs);
+  const atIso = agent.rankTimeMs > 0 && Number.isFinite(at.getTime()) ? at.toISOString() : undefined;
+  const hasActivity = Boolean(atIso && exactTime(atIso).slice(0, -3));
   const chips = <>
     <Chip label={t("sidebar-row-hover.status")}>{stateName(agent.unreadCount > 0 ? "unread" : "idle")}</Chip>
     <Chip label={t("sidebar-row-hover.source")} icon="link">{providerLabel(agent.provider)}</Chip>
   </>;
-  return <CardContent title={title} preview={draft ? draft.lead + draft.text : latest} chips={chips}>
-    <Activity at={agent.rankTimeMs > 0 && Number.isFinite(at.getTime()) ? at.toISOString() : undefined} />
-  </CardContent>;
+  const details = placement.showActivity && hasActivity
+    ? [<Activity key={NAV_HOVER_ACTIVITY} at={atIso} placementId={NAV_HOVER_ACTIVITY} />]
+    : [];
+  return (
+    <CardContent
+      title={title}
+      preview={placement.showPreview ? (draft ? draft.lead + draft.text : latest) : undefined}
+      chips={placement.showChips ? chips : undefined}
+      details={details}
+    />
+  );
 }
 
 const { previewGap: gap, previewWidth } = NAV_RAIL_METRICS;
@@ -148,6 +320,12 @@ const { previewGap: gap, previewWidth } = NAV_RAIL_METRICS;
 export default function SidebarRowHoverCard({ hover: { row, sidebar, detail }, onClose }: { hover: RowHover; onClose: () => void }) {
   const id = useId();
   const panel = useRef<HTMLDivElement>(null);
+  const publicPlacements = usePublicUIPlacements();
+  const narrow = useMedia(NARROW);
+  const placement = useMemo(
+    () => projectSidebarHoverCard(publicPlacements, narrow ? "compact" : "regular"),
+    [publicPlacements, narrow],
+  );
   useLayoutEffect(() => {
     const card = panel.current!;
     const place = () => {
@@ -180,8 +358,8 @@ export default function SidebarRowHoverCard({ hover: { row, sidebar, detail }, o
   }, [id, row, sidebar, onClose]);
 
   return createPortal(
-    <div ref={panel} id={id} role="tooltip" data-sidebar-row-hover-card className="pointer-events-none fixed z-40 overflow-hidden rounded-nav-preview border border-line bg-surface p-4 text-left shadow-nav-preview">
-      {"session" in detail ? <SessionDetails detail={detail} row={row} /> : <PersonalDetails title={detail.title} agent={detail.agent} />}
+    <div ref={panel} id={id} role="tooltip" data-sidebar-row-hover-card className={cx("pointer-events-none fixed z-40", HOVER_CARD_SURFACE_CLASS)}>
+      {"session" in detail ? <SessionDetails detail={detail} row={row} placement={placement} /> : <PersonalDetails title={detail.title} agent={detail.agent} placement={placement} />}
     </div>,
     document.body,
   );

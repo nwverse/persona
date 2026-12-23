@@ -146,11 +146,32 @@ func ExternalPolicyTime(at time.Time, policy w.ExternalPolicy) (time.Time, bool)
 	}
 }
 
+func ExternalEventMentions(ownerMentioned, everyoneMentioned bool, kind string) []string {
+	var mentions []string
+	if ownerMentioned {
+		mentions = append(mentions, w.ExternalMentionMe)
+	}
+	if everyoneMentioned {
+		mentions = append(mentions, w.ExternalMentionAll)
+	}
+	if w.InboxItemKind(kind) == w.InboxItemKindDM {
+		mentions = append(mentions, w.ExternalMentionDirect)
+	}
+	return mentions
+}
+
 func ExternalFilterMatches(filter *w.ExternalPreFilter, ev w.ExternalInboxEvent) bool {
 	if filter == nil {
 		return true
 	}
-	text := strings.ToLower(ev.Title + "\n" + ev.Summary)
+	// Keywords and @ mentions are looked for in the title and the newest message: its full text when the source sent
+	// it (Body), else its short preview (Summary), as before. Payload is never searched: it also holds the
+	// conversation's earlier messages, so a word said once would match every later update in that conversation.
+	newest := ev.Summary
+	if strings.TrimSpace(ev.Body) != "" {
+		newest = ev.Body
+	}
+	text := strings.ToLower(ev.Title + "\n" + newest)
 	if len(filter.Keywords) > 0 && !slices.ContainsFunc(filter.Keywords, func(keyword string) bool {
 		return strings.Contains(text, strings.ToLower(keyword))
 	}) {
@@ -158,6 +179,11 @@ func ExternalFilterMatches(filter *w.ExternalPreFilter, ev w.ExternalInboxEvent)
 	}
 	if len(filter.Senders) > 0 && !slices.ContainsFunc(filter.Senders, func(term string) bool {
 		return slices.ContainsFunc(ev.Senders, func(sender string) bool { return strings.EqualFold(sender, term) })
+	}) {
+		return false
+	}
+	if len(filter.Kinds) > 0 && !slices.ContainsFunc(filter.Kinds, func(kind string) bool {
+		return strings.EqualFold(string(ev.Kind), kind)
 	}) {
 		return false
 	}
@@ -169,6 +195,9 @@ func ExternalFilterMatches(filter *w.ExternalPreFilter, ev w.ExternalInboxEvent)
 	})
 	return slices.ContainsFunc(filter.Mentions, func(term string) bool {
 		term = strings.TrimPrefix(strings.ToLower(term), "@")
+		if term == w.ExternalMentionDirect {
+			return slices.Contains(ev.Mentions, term)
+		}
 		return slices.Contains(mentions, "@"+term) || slices.Contains(ev.Mentions, term)
 	})
 }

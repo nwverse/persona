@@ -7,7 +7,9 @@ import { href, parse } from "../lib/router";
 import { getState, reset, subscribe } from "../lib/store";
 
 const setState = (patch: Partial<ReturnType<typeof getState>>) => Object.assign(getState(), patch);
-import { cardRendererOf, CHAT_SLOTS, chatSlotFillers, SHELL_SLOTS, shellSlotFillers, connectModuleHub, CORE_CARD_KINDS, enabledSettingsContributions, enabledSettingsTabs, hubServes, loadedModule, MODULE_API, MODULES_FEATURE, moduleFeature, enabledNavItems, moduleExtensionAt, moduleKBKindAt, loadModule, moduleNavKey, moduleRouteAt, moduleState, moduleTitle, registeredModules, registerModule, resetModulesForTest, settingsRowFillers, standaloneAt, standaloneOn, subscribeModules, takeAnsweredCall, TASKS_SLOTS, tasksSlotFillers, type ModuleDescriptor } from "./module-host";
+import { settingsRowFillers, tasksSlotFillers, takeAnsweredCall } from "./module-page-slots";
+import { enabledSettingsContributions, enabledSettingsTabs } from "./module-settings";
+import { cardRendererOf, CHAT_SLOTS, chatSlotFillers, SHELL_SLOTS, shellSlotFillers, connectModuleHub, CORE_CARD_KINDS, hubServes, loadedModule, MODULE_API, MODULES_FEATURE, moduleFeature, enabledNavItems, moduleExtensionAt, moduleKBKindAt, loadModule, moduleNavKey, moduleRouteAt, moduleState, moduleTitle, registeredModules, registerModule, resetModulesForTest, standaloneAt, standaloneOn, subscribeModules, TASKS_SLOTS, type ModuleDescriptor } from "./module-host";
 import { forgetModuleSwitches, moduleSwitchedOff, setModuleSwitchedOff } from "./module-switch";
 
 const code = vi.fn(async () => ({ Page: () => null }));
@@ -342,7 +344,7 @@ describe("loading", () => {
 
 describe("chat slots, Settings categories and card renderers", () => {
   const Part = () => null;
-  const fills = { chat: { "composer.trailingAction": Part, "chat.tail": Part, "chat.bar": Part, "interaction.asked": Part } };
+  const fills = { chat: { "composer.trailingAction": Part, "chat.tail": Part, "chat.bar": Part, "interaction.asked": Part, "starter.trailingAction": Part } };
 
   it("refuses, by name, a slot the shell does not have, a core or foreign Settings category, and a core or taken card kind", () => {
     expect(() => registerModule(garden({ chatSlots: ["chat.footer" as never] }))).toThrow(/chat slot "chat.footer"/);
@@ -434,6 +436,34 @@ describe("chat slots, Settings categories and card renderers", () => {
     setState({ loaded: true, features: [MODULES_FEATURE] });
     expect(enabledSettingsTabs()).toEqual([]);
     expect(cardRendererOf("garden-card")).toBeUndefined();
+  });
+
+  it("scopes enabledSettingsTabs and manager-change notifications to the explicit target manager", () => {
+    const subs = new Set<() => void>();
+    const perManager: Record<string, string[]> = {
+      home: [MODULES_FEATURE],
+      work: [MODULES_FEATURE, "module.garden"],
+    };
+    connectModuleHub(getState, subscribe, {
+      read: (id = "home") => perManager[id],
+      subscribe: (l) => (subs.add(l), () => subs.delete(l)),
+    });
+    registerModule(garden({
+      settingsTabs: [{ key: "garden", label: () => "Garden", hint: () => "", icon: "heart", group: "assistant" }],
+    }));
+
+    expect(enabledSettingsTabs()).toEqual([]);
+    expect(enabledSettingsTabs(undefined, "home")).toEqual([]);
+    expect(enabledSettingsTabs(undefined, "work").map((x) => x.key)).toEqual(["garden"]);
+
+    // Updating non-selected manager (`work`) must notify module subscribers even though selected (`home`) did not change.
+    const seen = vi.fn();
+    const stop = subscribeModules(seen);
+    perManager.work = [MODULES_FEATURE];
+    subs.forEach((l) => l());
+    expect(seen).toHaveBeenCalledTimes(1);
+    expect(enabledSettingsTabs(undefined, "work")).toEqual([]);
+    stop();
   });
 
   it("projects the four Settings mounts from enabled descriptors without loading module code", () => {

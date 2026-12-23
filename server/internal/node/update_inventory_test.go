@@ -105,7 +105,7 @@ func TestUpdateInventoryProducerIncludesStartingAssistantKeysAndSpare(t *testing
 			p := &assistantProc{cmd: &exec.Cmd{Process: &os.Process{Pid: 123}}, exited: make(chan struct{})}
 			switch name {
 			case "key":
-				n.akeys = map[string]*assistantProc{"key": p}
+				n.processes.Register("", "key", p)
 			case "spare":
 				n.spare = p
 			case "resident":
@@ -132,7 +132,7 @@ func TestUpdateInventoryExemptsUpdateOnlyExternalAgyConnections(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	n, target := updateInventoryFixture(t)
-	host := NewRuntimeHost("test-v2", "runtime.sock")
+	host := testRuntimeHost(t, "test-v2", "runtime.sock")
 	host.autoCompanions = true
 	n.runtimeHost = host
 	n.runtimes = host.reg

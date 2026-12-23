@@ -1,11 +1,15 @@
 package views
 
 import (
+	"context"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -14,7 +18,8 @@ func TestExtractTurnPayloadSkipsTaskPlanAndNonOwnerDecisionCards(t *testing.T) {
 	turn := []proto.Item{
 		{ID: "u1#0", Seq: 1, Role: "user", Kind: proto.KindText, Text: "Start work"},
 		{ID: "tp#0", Seq: 2, Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "c1", ToolName: "mcp__persona__task_plan"},
-		{ID: "tpr#0", Seq: 3, Role: "user", Kind: proto.KindToolResult, ToolUseID: "c1", Text: "Queued 1 task(s) for dispatch without asking."},
+		{ID: "tpr#0", Seq: 3, Role: "user", Kind: proto.KindToolResult, ToolUseID: "c1",
+			Text: "Queued 1 task(s) for dispatch without asking.\nTo-do links:\n- [Review the export](https://hub.example.com/todos/todo_example)"},
 		{ID: "au#0", Seq: 4, Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "c2", ToolName: "mcp__persona__ask_user"},
 		{ID: "aur#0", Seq: 5, Role: "user", Kind: proto.KindToolResult, ToolUseID: "c2", Text: "The designated supervisor answered as the assistant:\n- Branch → main\n"},
 		{ID: "a1#0", Seq: 6, Role: "assistant", Kind: proto.KindText, Text: "Dispatched."},
@@ -26,7 +31,8 @@ func TestExtractTurnPayloadSkipsTaskPlanAndNonOwnerDecisionCards(t *testing.T) {
 
 	ownerTurn := []proto.Item{
 		{ID: "u2#0", Seq: 7, Role: "user", Kind: proto.KindText, Text: "Confirm target"},
-		{ID: "au2#0", Seq: 8, Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "c3", ToolName: "mcp__persona__ask_user"},
+		{ID: "au2#0", Seq: 8, Role: "assistant", Kind: proto.KindToolUse, ToolUseID: "c3", ToolName: "mcp__persona__persona_call",
+			ToolInput: []byte(`{"name":"ask_user","arguments":{}}`)},
 		{ID: "aur2#0", Seq: 9, Role: "user", Kind: proto.KindToolResult, ToolUseID: "c3", Text: "The user answered:\n- Target → Production\n"},
 		{ID: "a2#0", Seq: 10, Role: "assistant", Kind: proto.KindText, Text: "Proceeding with Production."},
 	}
@@ -99,5 +105,70 @@ func TestTimelineImportanceOmittedMarksTreatedAsEmpty(t *testing.T) {
 	}
 	if rows[1].ItemID != "t2" || !slices.Equal(rows[1].Marks, []string{proto.MarkDecision}) {
 		t.Fatalf("rows[1] = %+v, want t2 with [decision]", rows[1])
+	}
+}
+
+// deadlineTimelineChatModel records how long each call had before its context's deadline.
+type deadlineTimelineChatModel struct {
+	mu   sync.Mutex
+	left []time.Duration // time.Until(deadline) per call; -1 when the call had no deadline
+	fn   func(call int) (ai.Reply, error)
+}
+
+func (m *deadlineTimelineChatModel) Chat(ctx context.Context, _ ai.Request) (ai.Reply, error) {
+	left := time.Duration(-1)
+	if dl, ok := ctx.Deadline(); ok {
+		left = time.Until(dl)
+	}
+	m.mu.Lock()
+	m.left = append(m.left, left)
+	call := len(m.left)
+	m.mu.Unlock()
+	return m.fn(call)
+}
+
+// unpausedHost holds no model connection paused, so the judge retries a timed-out call.
+type unpausedHost struct{ onStore }
+
+func (unpausedHost) ModelPaused(error) (bool, bool) { return false, false }
+
+// A CLI-launched background model needs seconds just to start, so each importance call (the first try and every
+// retry) gets at least 45 seconds before its deadline, not the 20 seconds that timed out a quarter of the calls, and
+// a job's own deadline does not cut the last retry short (#36161).
+func TestTimelineImportanceCallDeadlineLeavesRoomForCLIModels(t *testing.T) {
+	if all := (timelineImportanceMaxRetries + 1) * timelineImportanceCallTimeout; timelineImportanceJobTimeout <= all {
+		t.Fatalf("job timeout %v leaves no room past %d attempts of %v", timelineImportanceJobTimeout, timelineImportanceMaxRetries+1, timelineImportanceCallTimeout)
+	}
+	s := New(unpausedHost{onStore{fakeHub: newFakeHub().withMachine(), store: &platformtest.MemStore{}}})
+	// The first two attempts time out (as a slow CLI model does); the third answers.
+	stub := &deadlineTimelineChatModel{fn: func(call int) (ai.Reply, error) {
+		if call < 3 {
+			return ai.Reply{}, context.DeadlineExceeded
+		}
+		return ai.Reply{Text: `{"marks":["decision"],"reason":"User picked the earlier train."}`}, nil
+	}}
+	s.timelineImportanceChat = stub
+	// The job's context, as runTimelineImportanceJob makes it.
+	ctx, cancel := context.WithTimeout(t.Context(), timelineImportanceJobTimeout)
+	defer cancel()
+	turn := timelineTurnMaterial{item: "u1#0", seq: 1, ask: "Book the earlier train", answer: "Booked the 08:10 train.", hash: "h1"}
+	marks, _, err := s.judgeTimelineTurnSingle(ctx, turn, nil)
+	if err != nil {
+		t.Fatalf("judgeTimelineTurnSingle: %v", err)
+	}
+	if !slices.Equal(marks, []string{proto.MarkDecision}) {
+		t.Fatalf("marks = %v, want [decision] from the retried call", marks)
+	}
+	stub.mu.Lock()
+	left := slices.Clone(stub.left)
+	stub.mu.Unlock()
+	if len(left) != 3 {
+		t.Fatalf("calls = %d, want 3 (two timed-out attempts retried, then the answer)", len(left))
+	}
+	const floor = 45 * time.Second
+	for i, d := range left {
+		if d < floor {
+			t.Errorf("attempt %d had %v before its deadline, want at least %v", i+1, d, floor)
+		}
 	}
 }

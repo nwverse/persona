@@ -14,6 +14,10 @@
 // Agent from its pane or Codex thread, as for `personad mcp`, and the manager decides each call for that Agent (a
 // worker gets no task_plan, todo_decisions reads only its own to-do). It never grants the assistant's connector tools.
 //
+// report_to_supervisor accepts --op-id <uuid> before its arguments. A retry uses the same ID and payload.
+// Scheduled tasks also accept repeatable --tag labels after schedule_routine or schedule_followup;
+// the node verifies the assistant caller and the manager keeps the normal schedule consent checks.
+//
 // Output is for a program: one line of JSON on stdout, or text for a person. A failure is one line of JSON on stderr
 // ({error, kind, retry_after}), or "<name>: …" with --format text, and an exit code by its kind; a mistake in the
 // command line is one too (kind usage), found before anything is called.
@@ -39,6 +43,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/nodeclient"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -116,10 +121,17 @@ func readStdin(stdin io.Reader) ([]byte, error) {
 // it expires (replaced by tests).
 var dial nodeclient.Dialer = nodeclient.DialInterruptible
 
+// The operation ID travels in the socket envelope, outside the tool's business arguments.
+type reportOpKey struct{}
+
 // call asks the node to authorize and run a tool (replaced by tests).
 var call = func(ctx context.Context, name string, args any) (proto.ToolResult, error) {
-	line, err := dial(ctx, map[string]any{"kind": "cli.call", "name": name, "args": args, "pane": nodeclient.HookPane(os.Getenv),
-		"codex_thread_id": os.Getenv("CODEX_THREAD_ID")})
+	req := map[string]any{"kind": "cli.call", "name": name, "args": args, "pane": nodeclient.HookPane(os.Getenv),
+		"codex_thread_id": os.Getenv("CODEX_THREAD_ID")}
+	if id, ok := ctx.Value(reportOpKey{}).(string); ok {
+		req["op_id"] = id
+	}
+	line, err := nodeclient.DurableReportCall(ctx, req, dial)
 	if err != nil {
 		return proto.ToolResult{}, err
 	}
@@ -131,10 +143,11 @@ var call = func(ctx context.Context, name string, args any) (proto.ToolResult, e
 }
 
 const (
-	usageTool = "personad tool <tool> [<json args> | -]"
+	usageTool = "personad tool <tool> [<json args> | - | --json-file <path> | --schema | --example]"
 	usageCLI  = "personad tool --cli <connector> [--format json|text] <words…>"
 	usage     = "personad tool: a connector's tools from the assistant's shell, through the Persona hub\n  " + usageTool + "\n  " + usageCLI +
-		"\n  from an Agent's pane: its own tools (task_spawn, todo_decisions, a task leader's task_plan, …), as its MCP server calls them" +
+		"\n  from an Agent's pane: its own tools (task_spawn, todo_decisions, report_to_supervisor, a task leader's task_plan, …), as its MCP server calls them" +
+		"\n  report_to_supervisor [--op-id <uuid>] <args>: reuse the same ID and arguments for retries only. Omit the ID for a new report." +
 		"\n  a2a_sessions, a2a_read, a2a_send, a2a_get, a2a_report, a2a_cancel: communicate through Persona A2A" +
 		"\n  onepassword_vaults, onepassword_search, onepassword_item: read-only 1Password metadata (no values, no desktop prompts)" +
 		"\n  personad tool secret_store --from-file <private metadata manifest | ->: phone-approved encrypted writes from local field files"
@@ -156,25 +169,79 @@ func Main(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io
 		return commandLine(ctx, args[1:], stdin, stdout, stderr)
 	}
 	out := failer{name: "personad tool", stderr: stderr}
+	if len(args) == 2 && (args[0] == "--schema" || args[0] == "--example") && args[1] != "" && !strings.HasPrefix(args[1], "-") {
+		if args[0] == "--schema" {
+			return printToolSchema(args[1], stdout, out)
+		}
+		return printToolExample(args[1], stdout, out)
+	}
+	if len(args) > 1 && args[0] == "report_to_supervisor" && args[1] == "--op-id" {
+		if len(args) < 4 || !nodeproto.ValidReportOpID(args[2]) {
+			return out.fail(exitUsage, "expected report_to_supervisor --op-id <uuid> <args>", 0)
+		}
+		out.reportOp = strings.ToLower(args[2])
+		args = append([]string{args[0]}, args[3:]...)
+	}
+	args, tags, tagErr := routineTagArgs(args)
+	if tagErr != nil {
+		return out.fail(exitUsage, tagErr.Error(), 0)
+	}
 	var toolArgs json.RawMessage = json.RawMessage(`{}`)
 	switch {
 	case len(args) == 0 || args[0] == "":
 		return out.fail(exitUsage, "no tool named: "+usageTool+", or "+usageCLI, 0)
 	case strings.HasPrefix(args[0], "-"):
 		return out.fail(exitUsage, "unknown option "+args[0]+": "+usageTool+", or "+usageCLI, 0)
-	case len(args) > 2:
-		return out.fail(exitUsage, "one tool and one JSON object of its arguments", 0)
+	case len(args) == 2 && args[1] == "--schema":
+		return printToolSchema(args[0], stdout, out)
+	case len(args) == 2 && args[1] == "--example":
+		return printToolExample(args[0], stdout, out)
 	case len(args) == 2 && args[1] == "-":
 		b, err := readStdin(stdin)
 		if err != nil {
 			return out.fail(exitUsage, err.Error(), 0)
 		}
 		toolArgs = b
+	case len(args) == 2 && strings.HasPrefix(args[1], "--json-file="):
+		b, err := readJSONFile(strings.TrimPrefix(args[1], "--json-file="), stdin)
+		if err != nil {
+			return out.fail(exitUsage, err.Error(), 0)
+		}
+		toolArgs = b
+	case len(args) == 3 && args[1] == "--json-file":
+		b, err := readJSONFile(args[2], stdin)
+		if err != nil {
+			return out.fail(exitUsage, err.Error(), 0)
+		}
+		toolArgs = b
+	case len(args) == 2 && args[1] == "--json-file":
+		return out.fail(exitUsage, "--json-file needs a file path (or - for stdin)", 0)
+	case len(args) > 2:
+		return out.fail(exitUsage, "one tool and one JSON object of its arguments (or --json-file <path>)", 0)
 	case len(args) == 2:
 		toolArgs = json.RawMessage(args[1])
 	}
-	if mistake := argsMistake(toolArgs); mistake != "" {
+	if tags != nil {
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(toolArgs, &fields); err != nil || fields == nil {
+			return out.fail(exitUsage, "arguments must be a JSON object", 0)
+		}
+		fields["tags"], _ = json.Marshal(tags)
+		toolArgs, _ = json.Marshal(fields)
+	}
+	if mistake := argsMistakeFor(args[0], toolArgs); mistake != "" {
 		return out.fail(exitUsage, mistake, 0)
+	}
+	// Only a stable worker binding enters DurableReportCall's receipt protocol.
+	if args[0] == "report_to_supervisor" {
+		if nodeclient.HookPane(os.Getenv) != "" || os.Getenv("CODEX_THREAD_ID") != "" {
+			if out.reportOp == "" {
+				out.reportOp = nodeclient.NewAttempt()
+			}
+			ctx = context.WithValue(ctx, reportOpKey{}, out.reportOp)
+		} else if out.reportOp != "" {
+			return out.fail(exitUsage, "--op-id requires a worker pane or Codex thread", 0)
+		}
 	}
 	wait, read := deadline(args[0])
 	ctx, stop := context.WithTimeout(ctx, wait)
@@ -189,7 +256,7 @@ func Main(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io
 	text := firstText(res)
 	if res.IsError {
 		code, retry := classify(res)
-		return out.fail(code, text, retry)
+		return out.fail(code, enrichToolError(args[0], code, text), retry)
 	}
 	fmt.Fprintln(stdout, text)
 	return exitOK
@@ -354,9 +421,10 @@ func formatFlag(args []string) (format string, words []string, mistake string) {
 
 // failer writes a failure as the format says: "<name>: …" for people, one line of JSON for a program.
 type failer struct {
-	name   string
-	text   bool
-	stderr io.Writer
+	reportOp string
+	name     string
+	text     bool
+	stderr   io.Writer
 }
 
 func (f failer) fail(code int, msg string, retry int) int {
@@ -369,6 +437,10 @@ func (f failer) fail(code int, msg string, retry int) int {
 		kind = "failed"
 	}
 	out := map[string]any{"error": msg, "kind": kind}
+	if f.reportOp != "" && (code == exitUnavailable || code == exitRateLimited || code == exitInterrupted) {
+		out["op_id"] = f.reportOp
+		out["error"] = msg + " Retry the same report with --op-id " + f.reportOp + " before the original arguments."
+	}
 	if retry > 0 {
 		out["retry_after"] = retry
 	}

@@ -5,6 +5,7 @@ package assistant
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"html"
@@ -12,6 +13,7 @@ import (
 	"image/color"
 	"image/png"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -23,8 +25,10 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/testkit/decisioncard"
 )
 
 func visualTestPNG(t *testing.T) []byte {
@@ -39,27 +43,27 @@ func visualTestPNG(t *testing.T) []byte {
 }
 
 type uploadTimeoutHub struct {
-	*fakeHub
+	Hub         Hub
 	uploadCalls atomic.Int32
 }
 
-func (u *uploadTimeoutHub) AppCall(ctx context.Context, p AppCall) (json.RawMessage, error) {
+func (u *uploadTimeoutHub) appCall(ctx context.Context, p AppCall) (json.RawMessage, error) {
 	if p.AppID == AppFeishu && p.Method == FeishuUploadImage {
 		u.uploadCalls.Add(1)
 		<-ctx.Done()
 		return nil, ctx.Err()
 	}
-	return u.fakeHub.AppCall(ctx, p)
+	return u.Hub.AppCall(ctx, p)
 }
 
 type uploadGateHub struct {
-	*fakeHub
+	Hub         Hub
 	enteredOnce sync.Once
 	entered     chan struct{}
 	release     chan struct{}
 }
 
-func (u *uploadGateHub) AppCall(ctx context.Context, p AppCall) (json.RawMessage, error) {
+func (u *uploadGateHub) appCall(ctx context.Context, p AppCall) (json.RawMessage, error) {
 	if p.AppID == AppFeishu && p.Method == FeishuUploadImage {
 		u.enteredOnce.Do(func() { close(u.entered) })
 		select {
@@ -69,93 +73,78 @@ func (u *uploadGateHub) AppCall(ctx context.Context, p AppCall) (json.RawMessage
 		}
 		return json.Marshal(map[string]any{"image_key": "img_v3_race_safe_001"})
 	}
-	return u.fakeHub.AppCall(ctx, p)
+	return u.Hub.AppCall(ctx, p)
 }
 
-func inspectVisualDecisionCard(t *testing.T, raw string) (
-	card renderedCard,
-	preButtonRunes int,
-	preButtonBlocks []string,
-	btnIdx int,
-	panelIdx int,
-	panelTitle string,
-	panelImgKeys []string,
-	panelMetricRows []map[string]any,
-	panelMarkdown string,
-) {
-	t.Helper()
-	assertStyledDecisionPanelAndCardLimits(t, raw, true)
-	if err := botcard.ValidateCardNesting(raw); err != nil {
-		t.Fatalf("card violated Feishu Card JSON 2.0 nesting invariant: %v\n%s", err, raw)
-	}
-	if err := json.Unmarshal([]byte(raw), &card); err != nil {
-		t.Fatalf("unmarshal card JSON: %v\n%s", err, raw)
-	}
-	btnIdx, panelIdx = -1, -1
-	for i, el := range card.Body.Elements {
-		tag, _ := el["tag"].(string)
-		switch tag {
-		case "markdown":
-			content, _ := el["content"].(string)
-			if btnIdx < 0 {
-				preButtonRunes += visibleCardMarkdownRunes(content)
-				preButtonBlocks = append(preButtonBlocks, content)
-			}
-		case "img", "table":
-			if btnIdx < 0 {
-				t.Errorf("rich visual element %q appeared before action buttons on first screen", tag)
-			}
-		case "column_set":
-			if btnIdx < 0 {
-				btnIdx = i
-			}
-		case "collapsible_panel":
-			panelIdx = i
-			if hdr, ok := el["header"].(map[string]any); ok {
-				if titleObj, ok := hdr["title"].(map[string]any); ok {
-					panelTitle, _ = titleObj["content"].(string)
-				}
-			}
-			panelEls, _ := el["elements"].([]any)
-			for _, rawPE := range panelEls {
-				pe, ok := rawPE.(map[string]any)
-				if !ok {
-					continue
-				}
-				switch pe["tag"] {
-				case "table":
-					t.Errorf("Feishu Card JSON 2.0 forbids tag=table inside collapsible_panel:\n%s", raw)
-				case "img":
-					if k, _ := pe["img_key"].(string); k != "" {
-						panelImgKeys = append(panelImgKeys, k)
-					}
-				case "column_set":
-					panelMetricRows = append(panelMetricRows, pe)
-				case "markdown":
-					if c, _ := pe["content"].(string); c != "" {
-						panelMarkdown += c + "\n"
-					}
-				}
-			}
+func TestDecisionScratchScreenshotHTTP(t *testing.T) {
+	for _, alias := range []bool{false, true} {
+		name := "real-path"
+		if alias {
+			name = "symlink-path"
 		}
+		t.Run(name, func(t *testing.T) { testDecisionScratchScreenshotHTTP(t, alias) })
 	}
-	if btnIdx < 0 {
-		t.Fatalf("decision card missing action button row:\n%s", raw)
-	}
-	if panelIdx < 0 || panelIdx <= btnIdx {
-		t.Fatalf("collapsible_panel (idx=%d) must appear after action buttons (idx=%d):\n%s", panelIdx, btnIdx, raw)
-	}
-	return
 }
 
-// TestVisualEvidenceDecisionCardEndToEndAllLocales exercises a full UI/data deliverable decision
-// card across en, zh-Hans, and ja with:
-//   - a pre-uploaded Feishu img_key,
-//   - a local artifact uploaded from s.visualEvidenceRoot (and persisted to avoid re-upload),
-//   - an agent-machine screenshot strictly inside the bound agent Cwd (/code/app/...) fetched via node file.chunk RPC,
-//   - a screenshot whose upload fails with a Feishu permission error (gracefully degrades to preview_url without blocking card delivery),
-//   - compact before/after metric comparison rows rendered via Card JSON 2.0 legal column_set (no nested table!), and
-//   - preview/recording direct links (with duplicate URL deduplication).
+func testDecisionScratchScreenshotHTTP(t *testing.T, alias bool) {
+	t.Helper()
+	s, f, todo, _, _ := conclusionService(t, true)
+	s.decisionScratchRoot = t.TempDir()
+	file := filepath.Join(s.decisionScratchRoot, "review.png")
+	png, err := base64.StdEncoding.DecodeString(pngData(t, 2, 3))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, png, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if alias {
+		link := filepath.Join(t.TempDir(), "scratch-alias")
+		if err := os.Symlink(s.decisionScratchRoot, link); err != nil {
+			t.Fatal(err)
+		}
+		file = filepath.Join(link, filepath.Base(file))
+	}
+	const key = "img_v3_scratch_review"
+	f.answerApp(AppFeishu, FeishuUploadImage, func(raw json.RawMessage) (any, error) {
+		var upload struct{ Data []byte }
+		if err := json.Unmarshal(raw, &upload); err != nil {
+			return nil, err
+		}
+		if string(upload.Data) != string(png) {
+			return nil, errors.New("upload did not receive the original PNG")
+		}
+		return map[string]string{"image_key": key}, nil
+	})
+	machine := s.settings(context.Background()).MachineID
+	if machine == "" {
+		t.Fatal("fixture requires a host machine")
+	}
+	waitsForReview(t, s, f, todo.ID, "Ready for review.")
+	reviewTask(t, s, todo.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context",
+		"verdict": "needs_user", "reason": "Choose the release.", "why_owner": whyIrreversible,
+		"recommend": "Approve", "cost_of_waiting": "None.",
+		"options":         []map[string]any{{"label": "Approve", "leads_to": "Ships."}, {"label": "Hold", "leads_to": "Waits."}},
+		"visual_evidence": map[string]any{"screenshots": []map[string]any{{"label": "Review", "path": file, "machine_id": machine}}},
+	})
+	evidence := listedAsk(t, s, todo.ID)["visual_evidence"].(map[string]any)
+	shot := evidence["screenshots"].([]any)[0].(map[string]any)
+	if shot["img_key"] != key {
+		t.Errorf("task_review did not prepare the scratch screenshot: img_key = %v", shot["img_key"])
+	}
+	imageURL, _ := shot["image_url"].(string)
+	if !strings.HasPrefix(imageURL, "/api/v1/tasks/") {
+		t.Fatalf("decision image URL = %q, want the tasks prefix", imageURL)
+	}
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, imageURL, nil))
+	if rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "image/png" || string(rec.Body.Bytes()) != string(png) {
+		t.Fatalf("scratch screenshot: HTTP %d, %d bytes", rec.Code, rec.Body.Len())
+	}
+}
+
+// TestVisualEvidenceDecisionCardEndToEndAllLocales exercises localized decision cards
+// with uploaded images, private image reads, upload fallback, metrics, and preview links.
 func TestVisualEvidenceDecisionCardEndToEndAllLocales(t *testing.T) {
 	needsLarkLayer(t)
 	pngBytes := visualTestPNG(t)
@@ -232,7 +221,7 @@ func TestVisualEvidenceDecisionCardEndToEndAllLocales(t *testing.T) {
 			waitsForReview(t, s, f, todo.ID, "Dashboard redesign verified with screenshots and benchmark metrics.")
 			beforePosts := len(posts())
 
-			res := reviewTask(t, s, todo.ID, map[string]any{
+			res := reviewTask(t, s, todo.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context",
 				"verdict":         "needs_user",
 				"why_owner":       whyIrreversible,
 				"headline":        "Dashboard visual checks passed — ship redesigned analytics view to production?",
@@ -290,7 +279,7 @@ func TestVisualEvidenceDecisionCardEndToEndAllLocales(t *testing.T) {
 				t.Fatalf("got %d posted cards, want 1 (upload failure must never block card send)", len(after))
 			}
 
-			_, preRunes, preBlocks, _, _, panelTitle, imgKeys, metricRows, panelMD := inspectVisualDecisionCard(t, after[0])
+			_, preRunes, preBlocks, _, _, panelTitle, imgKeys, metricRows, panelMD := decisioncard.InspectVisualDecisionCard(t, after[0])
 			if preRunes > decisionCardFirstScreenMaxRunes {
 				t.Fatalf("pre-button runes = %d, exceeds %d", preRunes, decisionCardFirstScreenMaxRunes)
 			}
@@ -298,9 +287,9 @@ func TestVisualEvidenceDecisionCardEndToEndAllLocales(t *testing.T) {
 			if len(preBlocks) < 2 {
 				t.Fatalf("expected headline + options blocks before buttons, got %v", preBlocks)
 			}
-			headlinePlusMeta := visibleCardMarkdownRunes(preBlocks[0])
+			headlinePlusMeta := decisioncard.VisibleCardMarkdownRunes(preBlocks[0])
 			if len(preBlocks) >= 3 {
-				headlinePlusMeta += visibleCardMarkdownRunes(preBlocks[2])
+				headlinePlusMeta += decisioncard.VisibleCardMarkdownRunes(preBlocks[2])
 			}
 			if headlinePlusMeta > 200 {
 				t.Errorf("headline + meta = %d runes, want <= 200:\n%v", headlinePlusMeta, preBlocks)
@@ -399,6 +388,16 @@ func TestVisualEvidenceDecisionCardEndToEndAllLocales(t *testing.T) {
 				t.Fatalf("listedAsk missing visual_evidence: %+v", listed)
 			}
 			veRaw, _ := json.Marshal(veObj)
+			shots := veObj["screenshots"].([]any)
+			imageURL, _ := shots[2].(map[string]any)["image_url"].(string)
+			if imageURL == "" {
+				t.Fatal("path-backed remote screenshot lacks its private image URL")
+			}
+			image := httptest.NewRecorder()
+			s.ServeHTTP(image, httptest.NewRequest(http.MethodGet, imageURL, nil))
+			if image.Code != http.StatusOK || image.Header().Get("Content-Type") != "image/png" || string(image.Body.Bytes()) != string(pngBytes) {
+				t.Fatalf("remote screenshot: HTTP %d, %d bytes", image.Code, image.Body.Len())
+			}
 			for _, forbidden := range []string{"dashboard-after.png", "latency-chart.png", "machine_id", "upload_error"} {
 				if strings.Contains(string(veRaw), forbidden) {
 					t.Errorf("todoAsk.visual_evidence leaked %q: %s", forbidden, string(veRaw))
@@ -411,8 +410,8 @@ func TestVisualEvidenceDecisionCardEndToEndAllLocales(t *testing.T) {
 			}
 			q, _ := listed["question"].(string)
 			for _, want := range []string{"LCP (p95)", "https://preview.example.com/staging", "Overview (pre-uploaded)"} {
-				if head, _ := listed["headline"].(string); !strings.Contains(q, want) || head == "" || strings.Contains(head, want) || listed["detail"] != nil {
-					t.Errorf("todoAsk question %q, headline %q, detail %v: want visual plain summary %q in the question alone (#23229)", q, head, listed["detail"], want)
+				if head, detail := stringOf(listed["headline"]), stringOf(listed["detail"]); !strings.Contains(q, want) || head == "" || strings.Contains(head, want) || strings.Contains(detail, want) || !strings.Contains(detail, "none in fixture") {
+					t.Errorf("todoAsk question %q, headline %q, detail %q: want visual plain summary %q in the question alone (#23229), the detail only the decision brief", q, head, detail, want)
 				}
 			}
 		})
@@ -590,8 +589,8 @@ func TestVisualEvidencePrivacyGateFailClosed(t *testing.T) {
 
 	t.Run("justMeNow private turn on task agent", func(t *testing.T) {
 		runBlockedCase(t, nil, func(_ *testing.T, s *Service, _ *fakeHub, _ *Todo, _ *acceptAsk) {
-			s.justMeSent("box", "s1")
-			s.justMeStarted("box", "s1", true, false)
+			s.meetingHooks().JustMeSent("box", "s1")
+			s.meetingHooks().JustMeStarted("box", "s1", true, false)
 		})
 	})
 }
@@ -711,11 +710,11 @@ func TestVisualEvidencePostAskPreparedNoDataRace(t *testing.T) {
 	var gh *uploadGateHub
 	s, _, todo, _, _ := conclusionServiceWithHub(t, nil, true, func(f *fakeHub) Hub {
 		gh = &uploadGateHub{
-			fakeHub: f,
+			Hub:     f,
 			entered: make(chan struct{}),
 			release: make(chan struct{}),
 		}
-		return gh
+		return &hubOver{Hub: f, appCall: gh.appCall}
 	})
 
 	root := t.TempDir()
@@ -852,7 +851,7 @@ func TestVisualEvidenceRetryPersistsImgKeyOnTransientPostError(t *testing.T) {
 	})
 
 	waitsForReview(t, s, f, todo.ID, "Ready for retry test.")
-	reviewTask(t, s, todo.ID, map[string]any{
+	reviewTask(t, s, todo.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context",
 		"verdict":         "needs_user",
 		"why_owner":       whyIrreversible,
 		"headline":        "Retry persistence check?",
@@ -1030,7 +1029,7 @@ func TestVisualEvidenceValidationAndSecurityNegativeCases(t *testing.T) {
 			t.Fatal("expected decision card to be posted")
 		}
 		cardJSON := posts()[len(posts())-1]
-		_, _, _, _, _, _, imgKeys, _, panelMD := inspectVisualDecisionCard(t, cardJSON)
+		_, _, _, _, _, _, imgKeys, _, panelMD := decisioncard.InspectVisualDecisionCard(t, cardJSON)
 		if len(imgKeys) != 0 {
 			t.Fatalf("expected 0 embedded images for blocked screenshots, got %v", imgKeys)
 		}
@@ -1068,8 +1067,8 @@ func TestVisualEvidenceValidationAndSecurityNegativeCases(t *testing.T) {
 
 		var th *uploadTimeoutHub
 		s, f, todo, posts, _ := conclusionServiceWithHub(t, nil, false, func(f *fakeHub) Hub {
-			th = &uploadTimeoutHub{fakeHub: f}
-			return th
+			th = &uploadTimeoutHub{Hub: f}
+			return &hubOver{Hub: f, appCall: th.appCall}
 		})
 		f.setLocale(string(i18n.En))
 
@@ -1111,7 +1110,7 @@ func TestVisualEvidenceValidationAndSecurityNegativeCases(t *testing.T) {
 			t.Fatalf("persisted screenshot = %+v, want upload_error=timeout", persisted)
 		}
 		cardJSON := posts()[len(posts())-1]
-		_, _, _, _, _, _, imgKeys, _, panelMD := inspectVisualDecisionCard(t, cardJSON)
+		_, _, _, _, _, _, imgKeys, _, panelMD := decisioncard.InspectVisualDecisionCard(t, cardJSON)
 		if len(imgKeys) != 0 || !strings.Contains(panelMD, "https://preview.example.com/slow") {
 			t.Fatalf("timed-out upload did not degrade cleanly: imgKeys=%v panelMD=%s", imgKeys, panelMD)
 		}
@@ -1123,7 +1122,7 @@ func TestVisualEvidenceValidationAndSecurityNegativeCases(t *testing.T) {
 		waitsForReview(t, s, f, todo.ID, "Ready.")
 		beforePosts := len(posts())
 
-		reviewTask(t, s, todo.ID, map[string]any{
+		reviewTask(t, s, todo.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context",
 			"verdict":         "needs_user",
 			"why_owner":       whyIrreversible,
 			"headline":        "Verify escaped visual payload?",
@@ -1160,7 +1159,7 @@ func TestVisualEvidenceValidationAndSecurityNegativeCases(t *testing.T) {
 		if len(after) != 1 {
 			t.Fatalf("posted cards = %d, want 1", len(after))
 		}
-		_, _, _, _, _, _, _, metricRows, panelMD := inspectVisualDecisionCard(t, after[0])
+		_, _, _, _, _, _, _, metricRows, panelMD := decisioncard.InspectVisualDecisionCard(t, after[0])
 		if strings.Contains(panelMD, "[spoof](https://evil.test)") || strings.Contains(panelMD, "[evil](https://evil.test)") {
 			t.Fatalf("unescaped spoofed Markdown link in panel:\n%s", panelMD)
 		}
@@ -1242,7 +1241,7 @@ func TestVisualEvidenceCardComponentAndByteCapStress(t *testing.T) {
 	}
 
 	cardJSON := s.decisionConclusionCard(context.Background(), todoNow(s, todo.ID), a).JSON()
-	_, preRunes, _, _, _, _, imgKeys, _, _ := inspectVisualDecisionCard(t, cardJSON)
+	_, preRunes, _, _, _, _, imgKeys, _, _ := decisioncard.InspectVisualDecisionCard(t, cardJSON)
 	if preRunes > decisionCardFirstScreenMaxRunes {
 		t.Fatalf("stress pre-button runes = %d, exceeds %d", preRunes, decisionCardFirstScreenMaxRunes)
 	}
@@ -1337,7 +1336,7 @@ func TestVisualEvidenceExtremeChineseAndLongLinkFitsMaxBytes(t *testing.T) {
 	}
 	body, _ := root["body"].(map[string]any)
 	els, _ := body["elements"].([]any)
-	if total := countFeishuCardComponents(els); total > botcard.MaxFeishuCardComponents {
+	if total := decisioncard.CountFeishuCardComponents(els); total > botcard.MaxFeishuCardComponents {
 		t.Fatalf("component count = %d, exceeds %d", total, botcard.MaxFeishuCardComponents)
 	}
 }
@@ -1412,7 +1411,7 @@ func TestVisualEvidenceM2bBatchCompatibilityAndLegacyIdentity(t *testing.T) {
 	// Legacy card keeps exact legacy panel title and omits visual_evidence from todoAsks JSON.
 	legacyAsk.EvidenceDetail = "Plain text evidence without visual artifacts."
 	legacyJSON := s.decisionConclusionCard(ctx, todos[0], *legacyAsk).JSON()
-	_, _, _, _, _, legacyPanelTitle, legacyImgs, legacyMetricRows, _ := inspectVisualDecisionCard(t, legacyJSON)
+	_, _, _, _, _, legacyPanelTitle, legacyImgs, legacyMetricRows, _ := decisioncard.InspectVisualDecisionCard(t, legacyJSON)
 	wantLegacyTitle := i18n.T(s.botLang(ctx), "assistant-reports.decision_details_title")
 	if html.UnescapeString(legacyPanelTitle) != wantLegacyTitle {
 		t.Fatalf("legacy panel title = %q, want %q", legacyPanelTitle, wantLegacyTitle)
@@ -1434,5 +1433,252 @@ func TestVisualEvidenceM2bBatchCompatibilityAndLegacyIdentity(t *testing.T) {
 	}
 	if utf8.RuneCountInString(legacyAsk.Headline) == 0 {
 		t.Fatal("sanity check")
+	}
+}
+
+// todoImageReadStore counts private image reads on the supervised fixture's in-memory store.
+type todoImageReadStore struct {
+	*memRepoStore
+	reads  atomic.Int32
+	images map[string][]byte
+}
+
+func (s *todoImageReadStore) TodoImageContent(_ context.Context, todoID, imageID string) (db.TodoImage, error) {
+	s.reads.Add(1)
+	data, ok := s.images[imageID]
+	if !ok {
+		return db.TodoImage{}, db.ErrTodoImageNotFound
+	}
+	return db.TodoImage{TodoID: todoID, ID: imageID, Mime: "image/png", Data: data}, nil
+}
+
+func (s *todoImageReadStore) TodoImageContents(_ context.Context, todoID string) ([]db.TodoImage, error) {
+	s.reads.Add(1)
+	var out []db.TodoImage
+	for id, data := range s.images {
+		out = append(out, db.TodoImage{TodoID: todoID, ID: id, Mime: "image/png", Data: data})
+	}
+	return out, nil
+}
+
+// attachTodoImages puts privately stored bytes on the fixture's to-do, as CreateTodo does.
+func attachTodoImages(s *Service, todoID string, png []byte, count int) {
+	s.todos.mu.Lock()
+	defer s.todos.mu.Unlock()
+	cur := s.todos.todos[todoID]
+	if cur == nil {
+		return
+	}
+	cur.Images = nil
+	cur.imageData = map[string][]byte{}
+	for i := 0; i < count; i++ {
+		id := "todo-img-" + string(rune('a'+i))
+		cur.Images = append(cur.Images, TodoImage{ID: id, Mime: "image/png", Name: "capture-" + string(rune('a'+i)) + ".png", Size: len(png)})
+		cur.imageData[id] = png
+	}
+}
+
+func todoImageDecisionAsk() acceptAsk {
+	return acceptAsk{
+		Conclusion: true,
+		Outcome:    outcomeDecide,
+		WhyOwner:   whyIrreversible,
+		Headline:   "Choose the release path",
+		Reason:     "Choose the release path",
+		Recommend:  "Approve",
+		AskedAt:    time.Now().UTC(),
+		MachineID:  "box",
+		SessionID:  "s1",
+		Options: []DecisionOption{
+			{Label: "Approve", LeadsTo: "Ships."},
+			{Label: "Hold", LeadsTo: "Waits."},
+		},
+	}
+}
+
+func TestDecisionTodoImagesUploadAndRender(t *testing.T) {
+	needsLarkLayer(t)
+	png := visualTestPNG(t)
+	st := &todoImageReadStore{memRepoStore: newMemRepoStore(), images: map[string][]byte{}}
+	for i := 0; i < visualEvidenceMaxScreenshots+2; i++ {
+		st.images["todo-img-"+string(rune('a'+i))] = png
+	}
+	s, f, todo, posts, _ := conclusionServiceOn(t, st, true)
+	attachTodoImages(s, todo.ID, png, visualEvidenceMaxScreenshots+2)
+
+	var uploads atomic.Int32
+	f.answerApp(AppFeishu, FeishuUploadImage, func(raw json.RawMessage) (any, error) {
+		var in struct {
+			Data []byte `json:"data"`
+		}
+		if err := json.Unmarshal(raw, &in); err != nil || string(in.Data) != string(png) {
+			t.Errorf("upload did not receive the stored to-do PNG")
+		}
+		n := uploads.Add(1)
+		return map[string]any{"image_key": "img_v3_todo_capture_" + string(rune('a'+n-1))}, nil
+	})
+
+	a := todoImageDecisionAsk()
+	s.accept.mu.Lock()
+	if s.accept.asks == nil {
+		s.accept.asks = map[string]*acceptAsk{}
+	}
+	s.accept.asks[todo.ID] = &acceptAsk{}
+	s.accept.loaded = true
+	s.accept.mu.Unlock()
+	if !s.postAsk(context.Background(), todoNow(s, todo.ID), a) {
+		t.Fatal("decision card did not post")
+	}
+	if got := uploads.Load(); got != visualEvidenceMaxScreenshots {
+		t.Fatalf("uploads = %d, want the first %d to-do images", got, visualEvidenceMaxScreenshots)
+	}
+	if got := f.appParams(AppFeishu, FeishuPost); len(got) != 1 {
+		t.Fatalf("FeishuPost calls = %d, want 1", len(got))
+	}
+	got := posts()
+	if len(got) != 1 {
+		t.Fatalf("posts = %d, want 1", len(got))
+	}
+	card := got[0]
+	for _, want := range []string{
+		"img_v3_todo_capture_a", "img_v3_todo_capture_d",
+		"capture-a.png", "capture-d.png", "Approve", "Hold",
+	} {
+		if !strings.Contains(card, want) {
+			t.Errorf("decision card missing %q:\n%s", want, card)
+		}
+	}
+	if strings.Contains(card, "todo-img-") {
+		t.Fatalf("decision card leaked a private to-do image id:\n%s", card)
+	}
+	var root struct {
+		Body struct {
+			Elements []map[string]any `json:"elements"`
+		} `json:"body"`
+	}
+	if err := json.Unmarshal([]byte(card), &root); err != nil {
+		t.Fatal(err)
+	}
+	buttonRow := -1
+	for i, el := range root.Body.Elements {
+		if el["tag"] == "column_set" {
+			buttonRow = i
+			break
+		}
+	}
+	openImageGroup := false
+	for i, el := range root.Body.Elements {
+		if el["tag"] != "collapsible_panel" || buttonRow < 0 || i <= buttonRow || el["expanded"] != true {
+			continue
+		}
+		kids, _ := el["elements"].([]any)
+		for _, raw := range kids {
+			if kid, _ := raw.(map[string]any); kid["tag"] == "img" && kid["img_key"] == "img_v3_todo_capture_a" {
+				openImageGroup = true
+			}
+		}
+	}
+	if !openImageGroup {
+		t.Fatalf("to-do screenshots are not in an open group below the action row:\n%s", card)
+	}
+	decisioncard.AssertStyledDecisionPanelAndCardLimits(t, card, true)
+}
+
+func TestDecisionTodoImageUploadFailureStillPostsCard(t *testing.T) {
+	needsLarkLayer(t)
+	png := visualTestPNG(t)
+	s, f, todo, posts, _ := conclusionService(t, true)
+	attachTodoImages(s, todo.ID, png, 1)
+	f.answerApp(AppFeishu, FeishuUploadImage, func(json.RawMessage) (any, error) {
+		return nil, errors.New("feishu upload unavailable")
+	})
+
+	a := todoImageDecisionAsk()
+	s.accept.mu.Lock()
+	if s.accept.asks == nil {
+		s.accept.asks = map[string]*acceptAsk{}
+	}
+	s.accept.asks[todo.ID] = &acceptAsk{}
+	s.accept.loaded = true
+	s.accept.mu.Unlock()
+	if !s.postAsk(context.Background(), todoNow(s, todo.ID), a) {
+		t.Fatal("decision card did not post")
+	}
+	if got := f.appParams(AppFeishu, FeishuPost); len(got) != 1 {
+		t.Fatalf("FeishuPost calls = %d, want 1", len(got))
+	}
+	got := posts()
+	if len(got) != 1 {
+		t.Fatalf("posts = %d, want 1", len(got))
+	}
+	card := got[0]
+	for _, want := range []string{"capture-a.png", "Approve", "Hold"} {
+		if !strings.Contains(card, want) {
+			t.Errorf("degraded decision card missing %q:\n%s", want, card)
+		}
+	}
+	if strings.Contains(card, `"tag":"img"`) || strings.Contains(card, "feishu upload unavailable") || strings.Contains(card, "todo-img-a") {
+		t.Fatalf("failed upload leaked an image, error or private id:\n%s", card)
+	}
+}
+
+func TestDecisionTodoImagesPrivacyGateReadsAndUploadsNothing(t *testing.T) {
+	needsLarkLayer(t)
+	png := visualTestPNG(t)
+	st := &todoImageReadStore{memRepoStore: newMemRepoStore(), images: map[string][]byte{"todo-img-a": png}}
+	s, f, todo, posts, _ := conclusionServiceOn(t, st, true)
+	attachTodoImages(s, todo.ID, png, 1)
+	var uploads atomic.Int32
+	f.answerApp(AppFeishu, FeishuUploadImage, func(json.RawMessage) (any, error) {
+		uploads.Add(1)
+		return map[string]any{"image_key": "img_v3_must_not_upload"}, nil
+	})
+	s.meetingHooks().JustMeSent("box", "s1")
+	s.meetingHooks().JustMeStarted("box", "s1", true, false)
+
+	a := todoImageDecisionAsk()
+	s.accept.mu.Lock()
+	if s.accept.asks == nil {
+		s.accept.asks = map[string]*acceptAsk{}
+	}
+	s.accept.asks[todo.ID] = &acceptAsk{}
+	s.accept.loaded = true
+	s.accept.mu.Unlock()
+	if !s.postAsk(context.Background(), todoNow(s, todo.ID), a) {
+		t.Fatal("decision card did not post")
+	}
+	if uploads.Load() != 0 || st.reads.Load() != 0 {
+		t.Fatalf("privacy-blocked to-do images: uploads=%d reads=%d, want 0/0", uploads.Load(), st.reads.Load())
+	}
+	card := posts()[0]
+	if strings.Contains(card, "capture-a.png") || strings.Contains(card, "img_v3_must_not_upload") {
+		t.Fatalf("privacy-blocked card carried to-do image evidence:\n%s", card)
+	}
+}
+
+// TestPrepareDecisionTodoImagesKeepsWireViewClean covers the Web projection: stored attachments
+// already have their own Todo.images entry, so the decision's visual_evidence must not duplicate
+// them or turn an unuploaded manager reference into an "unavailable" screenshot.
+func TestPrepareDecisionTodoImagesKeepsWireViewClean(t *testing.T) {
+	png := visualTestPNG(t)
+	s, _, todo, _, _ := conclusionService(t, true)
+	attachTodoImages(s, todo.ID, png, 1)
+	s.todos.mu.Lock()
+	s.todos.todos[todo.ID].Images[0].Name = "/home/owner/private/capture.png"
+	s.todos.mu.Unlock()
+	a := todoImageDecisionAsk()
+	s.prepareDecisionTodoImages(todoNow(s, todo.ID), &a)
+	if got := a.VisualEvidence.Screenshots[0].Label; got != "capture.png" {
+		t.Fatalf("to-do image label = %q, want its basename only", got)
+	}
+	view := a.VisualEvidence.ToTodoView()
+	if view != nil {
+		t.Fatalf("to-do-only images must stay in Todo.images, got visual_evidence %+v", view)
+	}
+	if plain := formatVisualEvidencePlain(i18n.En, a.VisualEvidence); plain != "" {
+		t.Fatalf("to-do-only images produced a plain push summary: %q", plain)
+	}
+	if risk := askRisk(&a, nil); risk != assistantwire.OwnerAskRiskOpen {
+		t.Fatalf("to-do images must require individual inspection, risk = %q", risk)
 	}
 }

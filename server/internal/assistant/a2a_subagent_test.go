@@ -21,7 +21,7 @@ import (
 
 // Verifies default-enabled cross-machine & same-machine cross-harness A2A subagent launches,
 // config opt-outs, permission_mode capping, durable subagent provenance across restarts,
-// peer preservation, and a2aDiscoverable vs a2aTaskEndpointAllowed decoupling without Postgres.
+// peer preservation, and relaypriority.A2ADiscoverable vs a2aTaskEndpointAllowed decoupling without Postgres.
 func TestA2ADefaultSubagentFlowWithoutPostgres(t *testing.T) {
 	s, h, st, parent, peer := memA2AFixture(t)
 	ctx := t.Context()
@@ -84,21 +84,8 @@ func TestA2ADefaultSubagentFlowWithoutPostgres(t *testing.T) {
 		t.Fatalf("same-machine launch permission_mode not honored: %+v", h.starts)
 	}
 
-	// 3. Permission policy: every proto.PermissionModes member is explicitly ranked; "auto" is never
-	// treated as "plan", unknown modes fail closed, and prompting attestation caps at "default".
-	for _, m := range proto.PermissionModes {
-		rank, ok := a2aPermissionRank(m)
-		if !ok {
-			t.Fatalf("proto.PermissionModes entry %q missing from a2aPermissionRank", m)
-		}
-		if (m == "plan") != (rank == 0) {
-			t.Fatalf("mode %q rank=%d, only plan may have rank 0", m, rank)
-		}
-	}
-	if _, ok := a2aPermissionRank("unknown_mode"); ok {
-		t.Fatal("unknown permission mode must fail closed")
-	}
-	// Prompting attestation allows "default" but rejects "acceptEdits", "auto", and "bypassPermissions".
+	// 3. Permission policy (each mode's rank: dispatchcap's TestPermissionModeRank): prompting attestation caps at
+	// "default", allowing it but rejecting "acceptEdits", "auto", and "bypassPermissions".
 	for _, mode := range []string{"acceptEdits", "auto", "bypassPermissions", "dontAsk"} {
 		rawMode, _ := json.Marshal(map[string]any{
 			"machine_id": "box", "cwd": "/code/app", "permission_mode": mode,
@@ -144,7 +131,7 @@ func TestA2ADefaultSubagentFlowWithoutPostgres(t *testing.T) {
 	st.rows[tk.ID] = oldRow
 	st.mu.Unlock()
 	restarted := New(Options{Hub: h, Store: func() Store { return st }, Logf: testLogf(t)})
-	subRef := tk.target()
+	subRef := tk.Target()
 	boxRows := []proto.Session{
 		{MachineID: peer.Machine, SessionID: peer.Session, Status: proto.StatusIdle, Agent: "pi",
 			SourceKind: "runtime", Capabilities: &proto.SessionCapabilities{Send: true, Read: true}},
@@ -204,6 +191,21 @@ func TestA2ADefaultSubagentFlowWithoutPostgres(t *testing.T) {
 	doneArgs, _ := json.Marshal(map[string]any{"task_id": tk.ID, "message_id": "r-done", "state": a2aComplete, "text": "All green."})
 	if r := restarted.mcpCall(ctx, subRef.Machine, subRef.Session, "a2a_report", doneArgs, false); r.IsError {
 		t.Fatalf("subagent completion report failed: %s", resultText(r))
+	}
+	for _, withTask := range []bool{true, false} {
+		args := map[string]any{"message_id": "p-after-done-" + map[bool]string{true: "task", false: "session"}[withTask], "text": "One more check."}
+		if withTask {
+			args["task_id"] = tk.ID
+		} else {
+			args["machine_id"], args["session_id"] = subRef.Machine, subRef.Session
+		}
+		raw, _ := json.Marshal(args)
+		r := restarted.mcpCall(ctx, parent.Ref.Machine, parent.Ref.Session, "a2a_send", raw, false)
+		got := resultText(r)
+		if !r.IsError || !strings.Contains(got, "agent_send") || !strings.Contains(got, subRef.Machine) ||
+			!strings.Contains(got, subRef.Session) || strings.Contains(got, "start a new task without task_id") {
+			t.Fatalf("closed child continuation (task=%v) lacks the executable agent_send guide: %s", withTask, got)
+		}
 	}
 
 	// 7. Offline queued launch fails IMMEDIATELY when agents.a2a.launch=false (even while target is still
@@ -664,8 +666,8 @@ func TestSubagentCheckedRetainsArchivedAcrossPublishAndRefresh(t *testing.T) {
 			t.Fatalf("decoratedApart leaked archived row %s into shown", row.SessionID)
 		}
 	}
-	if len(archived.rows) != 3 || len(archived.keys) != 3 {
-		t.Fatalf("archived partition = %d rows / %d keys, want 3 / 3", len(archived.rows), len(archived.keys))
+	if len(archived.Rows) != 3 || len(archived.Keys) != 3 {
+		t.Fatalf("archived partition = %d rows / %d keys, want 3 / 3", len(archived.Rows), len(archived.Keys))
 	}
 	// Archived cross-machine row must NOT enter foldMeta or crossParents during decoratedApart.
 	s.fleet.foldMu.Lock()
@@ -791,4 +793,44 @@ func BenchmarkSubagentCheckedAlternatingPublishAndRefresh(b *testing.B) {
 	queries := st.launchQueries - startQueries
 	st.mu.Unlock()
 	b.ReportMetric(float64(queries)/float64(n), "queries/op")
+}
+
+// Small fix 1: a plain agent_interrupt converges the linked auth_required A2A task to canceled (idempotent); non-A2A no-op.
+func TestInterruptConvergesWaitingA2ATask(t *testing.T) {
+	s, h, st, parent, peer := memA2AFixture(t)
+	ctx := t.Context()
+	task := &a2aTask{
+		A2ARow:   db.A2ARow{ID: randomHex(16), Owner: parent.Owner, Request: "req-interrupt-converge", Context: randomHex(16), TargetMachine: peer.Machine, TargetSession: peer.Session, SourceMachine: parent.Ref.Machine, SourceSession: parent.Ref.Session},
+		TaskBody: a2aBody{Wake: true, Launch: &a2aLaunch{CWD: "/code/app", Subagent: true, Pending: false}},
+	}
+	task.Append(a2aEvent{ID: "m1", Kind: "message", Text: "do the work", State: a2aSubmitted, Delivery: a2aDelivered})
+	task.Append(a2aEvent{ID: "auth1", Kind: "status", State: a2aAuth, Text: "waiting for an interaction in Persona", Delivery: a2aQueued})
+	body, err := json.Marshal(task.TaskBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task.Body = body
+	seeded, err := decodeA2A(st.A2ACreate(ctx, task.A2ARow))
+	if err != nil || seeded == nil {
+		t.Fatalf("A2ACreate/decode seed: %v %v", seeded, err)
+	}
+	s.recordA2ASubagent(seeded)
+	h.setSessions(peer.Machine, proto.Session{SessionID: peer.Session, MachineID: peer.Machine, Status: proto.StatusBlocked, Agent: "pi", SourceKind: "runtime", Capabilities: &proto.SessionCapabilities{Send: true, Read: true}})
+	s.convergeInterruptedA2ATask(ctx, peer.Machine, peer.Session, parent.Ref.Machine, parent.Ref.Session)
+	got, err := decodeA2A(st.A2AGet(ctx, task.ID))
+	if err != nil || got == nil {
+		t.Fatalf("reload task: %v %v", got, err)
+	}
+	if got.State != a2aCanceled {
+		t.Fatalf("state=%q want %q", got.State, a2aCanceled)
+	}
+	if last := got.Events[len(got.Events)-1]; last.Kind != "status" || last.State != a2aCanceled {
+		t.Fatalf("last event=%+v", last)
+	}
+	s.convergeInterruptedA2ATask(ctx, peer.Machine, peer.Session, parent.Ref.Machine, parent.Ref.Session)
+	again, err := decodeA2A(st.A2AGet(ctx, task.ID))
+	if err != nil || again == nil || again.State != a2aCanceled {
+		t.Fatalf("idempotent convergence failed: again=%v err=%v", again, err)
+	}
+	s.convergeInterruptedA2ATask(ctx, peer.Machine, "plain-terminal-session", parent.Ref.Machine, parent.Ref.Session)
 }

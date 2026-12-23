@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -21,7 +22,7 @@ import (
 
 // Limits keep huge tool outputs and images from flooding the phone. Parsing keeps up to maxTextLen of any text, what
 // "View full text" shows; pages and pushes carry a light copy (light): a tool's output cut to pageOutputLen,
-// assistant replies to pageReplyLen (staying within conversationlog.MaxItemBytes when marshaled), other text to
+// assistant replies to pageReplyLen (staying within logwire.MaxItemBytes when marshaled), other text to
 // pageTextLen, images without their data.
 const (
 	maxTextLen    = 1 << 20
@@ -36,6 +37,7 @@ type entry struct {
 	Type             string          `json:"type"`
 	Subtype          string          `json:"subtype"`
 	UUID             string          `json:"uuid"`
+	SessionID        string          `json:"sessionId"`
 	ParentUUID       string          `json:"parentUuid"`
 	DurationMS       json.RawMessage `json:"durationMs"`
 	Timestamp        time.Time       `json:"timestamp"`
@@ -55,26 +57,15 @@ type entry struct {
 		Content    json.RawMessage       `json:"content"`
 		Usage      *tokenuse.ClaudeUsage `json:"usage"`
 	} `json:"message"`
-	AITitle        string `json:"aiTitle"`
-	CustomTitle    string `json:"customTitle"`
-	GitBranch      string `json:"gitBranch"`
-	Version        string `json:"version"`
-	Entrypoint     string `json:"entrypoint"` // the client Claude Code runs in: "cli", "claude-desktop", "sdk-cli"…
-	PermissionMode string `json:"permissionMode"`
-	Effort         string `json:"effort"` // assistant lines: the effort level the reply was generated with
-	Operation      string `json:"operation"`
-	Attachment     *struct {
-		Type             string          `json:"type"`
-		Prompt           json.RawMessage `json:"prompt"`
-		CommandMode      string          `json:"commandMode"`
-		ReminderType     string          `json:"reminderType"` // ultra_effort_enter: full or sparse
-		claudeGoalStatus                 // type goal_status (goal.go)
-		Origin           *struct {
-			Kind string `json:"kind"`
-			Name string `json:"name"` // kind "peer": the Claude session that sent it
-			Body string `json:"body"`
-		} `json:"origin"`
-	} `json:"attachment"`
+	AITitle        string      `json:"aiTitle"`
+	CustomTitle    string      `json:"customTitle"`
+	GitBranch      string      `json:"gitBranch"`
+	Version        string      `json:"version"`
+	Entrypoint     string      `json:"entrypoint"` // the client Claude Code runs in: "cli", "claude-desktop", "sdk-cli"…
+	PermissionMode string      `json:"permissionMode"`
+	Effort         string      `json:"effort"` // assistant lines: the effort level the reply was generated with
+	Operation      string      `json:"operation"`
+	Attachment     *attachment `json:"attachment"`
 	// Origin: where a user line came from; a subagent handing back its report carries the report here (Claude Code
 	// 2.1.318+), on a hidden line its task notification then only points at (handbackOf). Raw: a shape not known yet
 	// must not lose the line.
@@ -106,6 +97,29 @@ type entry struct {
 	ContextBreakdown *proto.ContextBreakdown `json:"context_breakdown"`
 }
 
+// attachment is the transcript record Claude Code writes around queued input and engine-injected context. The raw
+// payload fields are decoded only by context accounting for the attachment kinds that carry system text.
+type attachment struct {
+	Type             string          `json:"type"`
+	Prompt           json.RawMessage `json:"prompt"`
+	CommandMode      string          `json:"commandMode"`
+	ReminderType     string          `json:"reminderType"` // ultra_effort_enter: full or sparse
+	claudeGoalStatus                 // type goal_status (goal.go)
+	Origin           *struct {
+		Kind string `json:"kind"`
+		Name string `json:"name"` // kind "peer": the Claude session that sent it
+		Body string `json:"body"`
+	} `json:"origin"`
+	Content      json.RawMessage `json:"content"`     // skill listing, nested memory, hook context
+	Files        json.RawMessage `json:"files"`       // instruction files
+	AddedBlocks  json.RawMessage `json:"addedBlocks"` // MCP instruction deltas
+	AddedNames   json.RawMessage `json:"addedNames"`
+	RemovedNames json.RawMessage `json:"removedNames"`
+	AddedLines   json.RawMessage `json:"addedLines"`   // agent/tool listing deltas
+	SystemPrompt json.RawMessage `json:"systemPrompt"` // prompt snapshot
+	Context      json.RawMessage `json:"context"`      // session context
+}
+
 type block struct {
 	Type      string          `json:"type"`
 	Text      string          `json:"text"`
@@ -126,6 +140,9 @@ type block struct {
 
 // Meta is session-level information collected while parsing.
 type Meta struct {
+	// Only the immediately following SDK stop summary may close this reply.
+	sdkReply, sdkSession string
+	sdkPending           map[string]bool
 	// Developer info for the chat header (all from fields Claude Code writes on each line).
 	GitBranch string
 	Version   string
@@ -133,6 +150,9 @@ type Meta struct {
 	// line, in a terminal), "" when the transcript does not say (an SDK, an older version). Claude Code writes its
 	// entrypoint on every line, a Codex rollout its originator on the first (surface.go).
 	Surface string
+	// Entrypoint is the entrypoint the latest Claude Code line that named one was written through ("cli", "sdk-cli"…):
+	// a line of a one-shot run says "sdk-cli" (ClaudeOneShot) whatever the session said before or says after it.
+	Entrypoint string
 	// VersionAt is when the line that said Version was written (zero when it had no timestamp).
 	VersionAt      time.Time
 	PermissionMode string
@@ -217,6 +237,10 @@ type Meta struct {
 	desktopPlanDeltas []string              // accepted relative updates to the current checklist
 	planUses          map[string]proto.Item // tool_use_id → a plan tool's call, waiting for its result
 	planPending       [][]byte              // planUses' ids (PlanPending)
+	// planSeeding: planSeed's Meta, which only needs the list: results count Plan and make no snapshot, and planAt keeps
+	// the time of the last one, for planSeed to count Plan once at the end.
+	planSeeding bool
+	planAt      time.Time
 	// LastActivity is the time of the last real exchange (user input, assistant output, tool calls). Claude Code
 	// also appends recaps, titles and mode lines to idle sessions, so the file mtime is not "last used".
 	LastActivity time.Time
@@ -235,6 +259,10 @@ type Meta struct {
 	// turn_duration / an interrupt), no turn started after it. Unlike !TurnOpen it is false when the lines say nothing
 	// (a tail read from mid-turn).
 	TurnClosed bool
+	// GoalTurn says the latest Codex turn was started by the thread goal's own continuation. It remains set through
+	// that turn's completion until another turn starts, so a missed start recovered at the end does not look like a
+	// user/supervisor wake. Empty/false for ordinary turns and other runtimes.
+	GoalTurn bool
 	// CodexClosedTurnID is the id on the closing record, when the rollout supplies it.
 	CodexClosedTurnID string
 	// The closing record, even when it produces no visible item (e.g. Codex without a duration).
@@ -270,6 +298,7 @@ type Meta struct {
 	// UpstreamErrorStreak: consecutive turns that ended in an upstream 5xx/capacity failure with no assistant work in
 	// between (#13372); turnErrorCounted ensures at most one increment per turn.
 	turnWorked          bool
+	turnProgress        bool // visible text or a tool call, unlike thinking-only deltas that a cut-off stream may leave
 	turnSucceeded       bool
 	turnErrorCounted    bool
 	upstreamStreakReset bool
@@ -289,6 +318,8 @@ type Meta struct {
 	// A native plan event and the successful update_plan tool receipt can describe the same revision.
 	codexPlanCalls []codexPlanCall
 	codexLastPlan  json.RawMessage
+	// CodexPlanAt includes explicit clears, whose Plan is nil.
+	CodexPlanAt time.Time
 	// codexPending: the ids of backgrounded commands whose terminal record has not been read. A command can finish in
 	// a later turn, so task_started does not clear it; the id leaves when its completed/failed record is read.
 	// codexPendingIDs keeps them oldest first and codexPendingKept (codex.go) bounds them.
@@ -297,6 +328,16 @@ type Meta struct {
 	// codexTurnModel: the model the turn under way runs on (its turn_context), which the turn's agent items carry.
 	// task_started clears it, as a window starting there has none.
 	codexTurnModel string
+	// CodexModelSwitchAt dates a native settings change to the current model. The
+	// initial choice and a turn reporting a different model are not switches.
+	CodexModelSwitchAt time.Time
+	// ClaudeModelSet / ClaudeModelSetAt: the model the latest main-thread `/model <id>` set once Claude Code confirmed
+	// it ("Set model to …"), as typed ("default" included), and when (ObserveClaudeModelSet). Zero At: none seen.
+	ClaudeModelSet   string
+	ClaudeModelSetAt time.Time
+	// claudeModelAsked / claudeModelArgs: a main-thread /model with an argument, waiting for its output line.
+	claudeModelAsked bool
+	claudeModelArgs  string
 	// LastTurnWake: the latest turn was started by a background task reporting back, not by a message (no
 	// "finished" push for it).
 	LastTurnWake bool
@@ -307,6 +348,12 @@ type Meta struct {
 	tree treeLine
 	// localInput: the line being parsed is input the terminal handles itself (a slash command, "! cmd"), no message.
 	localInput bool
+	// systemCommand: the line being parsed is a newer Claude Code's system local_command line, which its /rewind list
+	// never counts (rewindlist.go); an older one's user line is counted there, so the app keeps it as a message.
+	systemCommand bool
+	// modelSwitch: the model a /model command named, kept until Claude Code confirms the switch ("Set model to …"),
+	// whose notice carries it (Item.ModelSwitch, #26534).
+	modelSwitch string
 	// localTurn: the open turn was started by a local command (localInput), with no reply from the agent since; its
 	// local output ends it, putting back the turn state from before it (beforeLocal) (#4661).
 	localTurn   bool
@@ -338,6 +385,9 @@ type Meta struct {
 
 func (m *Meta) observeCodexSettings(s CodexThreadSettings, at time.Time) {
 	if s.Model != "" && !at.Before(m.ModelAt) {
+		if m.Model != s.Model {
+			m.CodexModelSwitchAt = time.Time{}
+		}
 		m.Model, m.ModelAt = s.Model, at
 	}
 	if s.ReasoningEffort != nil && *s.ReasoningEffort != "" && !at.Before(m.EffortAt) {
@@ -352,6 +402,24 @@ func (m *Meta) observeCodexSettings(s CodexThreadSettings, at time.Time) {
 			m.ServiceTier, m.ServiceTierAt = tier, at
 		}
 	}
+}
+
+// applyCodexSettings returns the previous model only for a confirmed switch.
+func (m *Meta) applyCodexSettings(s CodexThreadSettings, at time.Time) string {
+	previous := m.Model
+	m.observeCodexSettings(s, at)
+	if previous == "" || previous == m.Model {
+		return ""
+	}
+	m.CodexModelSwitchAt = at
+	return previous
+}
+
+// NamingMarkers are the byte substrings ObserveNamingMetadata looks for in a transcript line.
+var NamingMarkers = [][]byte{
+	[]byte(`"custom-title"`), []byte(`"ai-title"`), []byte(`"usage"`), []byte(`"turn_context"`),
+	[]byte(`"compact_boundary"`), []byte(`"compacted"`), []byte(`"context_compacted"`),
+	[]byte(`"token_count"`), []byte(`"thread_settings_applied"`),
 }
 
 // ObserveNamingMetadata reads title provenance, usage and Codex turn settings during an existing incremental scan.
@@ -385,7 +453,7 @@ func (m *Meta) ObserveNamingMetadata(line []byte) {
 			ThreadSettings *CodexThreadSettings `json:"thread_settings"` // thread_settings_applied (codex.go)
 		} `json:"payload"`
 	}
-	if json.Unmarshal(line, &e) != nil {
+	if unmarshalLine(line, &e) != nil {
 		return
 	}
 	switch e.Type {
@@ -424,7 +492,7 @@ func (m *Meta) ObserveNamingMetadata(line []byte) {
 		case "thread_settings_applied":
 			// A /model typed between turns is a small line too: a long tool result after it can push it out of the tail.
 			if e.Payload.ThreadSettings != nil {
-				m.observeCodexSettings(*e.Payload.ThreadSettings, e.Timestamp)
+				m.applyCodexSettings(*e.Payload.ThreadSettings, e.Timestamp)
 			}
 		case "token_count":
 			if info := e.Payload.Info; info != nil {
@@ -512,7 +580,7 @@ var tagRe = lazyre.New(`(?s)<(command-name|command-message|command-args|local-co
 const APIRetrying = "（正在重试）"
 
 // OmpStoppedNotice is what a stopped omp session (listed from omp's own session files, node/ompdisk.go) shows in
-// place of its conversation. The hub puts it into the reader's language (hub/transcript_text.go noticeText).
+// place of its conversation. The hub puts it into the reader's language (hub/transcripttext/text.go noticeText).
 const OmpStoppedNotice = "这个 omp 会话已停止。发一条消息会在电脑上新开一个终端标签页，用 omp --resume 接着它。"
 
 // InterruptedNotice is the notice a turn stopped by the user becomes (Claude Code and Codex); APIErrorPrefix starts
@@ -536,7 +604,7 @@ const CompactNotice = "压缩上下文"
 // (RuntimeErrorLead, then the cause; RuntimeError alone when nothing was said of it); after a failed command's output,
 // its exit code (RuntimeExitHead, the code, RuntimeExitTail); a tool call cancelled before it gave anything back
 // (RuntimeCanceled); and agy's refused Auto mode falling back to Persona-side automatic approval. The hub rewrites them
-// in the reader's language (hub/transcript_text.go, assistant/fleet_text.go).
+// in the reader's language (hub/transcripttext/text.go, assistant/fleet_text.go).
 // The bridges write them word for word: change both sides together.
 const (
 	RuntimeError                = "出错了"
@@ -575,10 +643,13 @@ func ParseLine(seq int, line []byte, meta *Meta) []proto.Item {
 		}
 		if !meta.Codex {
 			meta.observeActivity(*it)
+			meta.trackSDKTools(*it)
 		}
 		meta.trackActivity(*it)
-		meta.trackPlan(*it)
-		if it.Wake || it.Role == "user" && !it.Queued && (it.Kind == proto.KindText || it.Kind == proto.KindImage) {
+		if snapshot := meta.trackPlan(*it); snapshot != nil {
+			it.PlanSnapshot = snapshot
+		}
+		if it.Wake || it.Role == "user" && !it.Queued && it.ToolUseID == "" && (it.Kind == proto.KindText || it.Kind == proto.KindImage) {
 			// A new turn's words start afresh (TurnAnswer): a photo with no caption and a command that runs the model
 			// start one too, though they do not reach ClaudeTurnStarted.
 			meta.turnParts = nil
@@ -602,6 +673,9 @@ func ParseLine(seq int, line []byte, meta *Meta) []proto.Item {
 				meta.tree.turnStart = true
 				// A local command (a slash command, "! cmd") is not sent to the model: it does not end a limit.
 				meta.ClaudeTurnStarted(it.Wake)
+				if !it.Wake && !continuesUpstreamStreak(*it) {
+					meta.resetUpstreamStreak() // a real human instruction starts a fresh failure chain; an automatic Continue does not
+				}
 			}
 			meta.TurnOpen, meta.TurnClosed = true, false // a Claude turn starts; parseLine closes it
 		}
@@ -650,7 +724,50 @@ var lineJSON = jsonv2.JoinOptions(json.DefaultOptionsV1(), json.ReportErrorsWith
 // unmarshalLine is json.Unmarshal reading data once (lineJSON); err only says whether it failed.
 func unmarshalLine(data []byte, v any) error { return jsonv2.Unmarshal(data, v, lineJSON) }
 
+// A summary must never clear a tool call still waiting for a result.
+func (m *Meta) trackSDKTools(it proto.Item) {
+	if m.Entrypoint != "sdk-cli" {
+		return
+	}
+	switch {
+	case it.Role == "user" && it.Kind == proto.KindText && !it.Queued, it.Kind == "turn_duration":
+		clear(m.sdkPending)
+	case it.Kind == proto.KindToolUse:
+		if m.sdkPending == nil {
+			m.sdkPending = make(map[string]bool)
+		}
+		m.sdkPending[it.ToolUseID] = true
+	case it.Kind == proto.KindToolResult && it.ToolUseID != "":
+		delete(m.sdkPending, it.ToolUseID)
+	}
+}
+
+// The SDK can omit turn_duration. A hook invocation alone cannot prove that
+// the remaining hooks allowed the turn to finish.
+func cleanStopSummary(line []byte) bool {
+	var summary struct {
+		HookInfos []struct {
+			Command string `json:"command"`
+		} `json:"hookInfos"`
+		HookErrors []json.RawMessage `json:"hookErrors"`
+		Failed     []int             `json:"failedHookErrorIndexes"`
+		Prevented  *bool             `json:"preventedContinuation"`
+	}
+	if json.Unmarshal(line, &summary) != nil || summary.Prevented == nil || *summary.Prevented ||
+		summary.HookErrors == nil || len(summary.HookErrors) > 0 || len(summary.Failed) > 0 {
+		return false
+	}
+	for _, info := range summary.HookInfos {
+		if strings.TrimSpace(info.Command) != "" {
+			return true
+		}
+	}
+	return false
+}
+
 func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
+	reply, session := meta.sdkReply, meta.sdkSession
+	meta.sdkReply, meta.sdkSession = "", ""
 	var e entry
 	if err := unmarshalLine(line, &e); err != nil {
 		return nil
@@ -674,7 +791,14 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 		meta.Version, meta.VersionAt = e.Version, e.Timestamp
 	}
 	if e.Entrypoint != "" {
-		meta.Surface = ClaudeSurface(e.Entrypoint)
+		meta.Entrypoint = e.Entrypoint
+		if surface := ClaudeSurface(e.Entrypoint); meta.Surface != SurfaceT3Code || surface == SurfaceDesktop || surface == SurfaceT3Code {
+			meta.Surface = surface
+		}
+	}
+	if !meta.Codex && meta.Surface != SurfaceDesktop && meta.Surface != SurfaceT3Code &&
+		(e.Type == "attachment" || e.Type == "system") && T3CodeClaudeLine(line) {
+		meta.Surface = SurfaceT3Code
 	}
 	if meta.StartedAt.IsZero() && !e.Timestamp.IsZero() {
 		meta.StartedAt = e.Timestamp
@@ -754,6 +878,7 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 		// Input typed while Claude was working is queued, then absorbed into the running turn; it is stored as a
 		// queued_command attachment instead of a user message, so without this it never shows up in the chat.
 		a := e.Attachment
+		meta.observeSystemAttachment(a)
 		if a != nil && !e.IsSidechain && (a.Type == "ultra_effort_enter" || a.Type == "ultra_effort_exit") {
 			return meta.claudeUltracodeAttachment(a.Type, a.ReminderType, e.Timestamp, func() proto.Item { return mk(0, "system", proto.KindNotice) })
 		}
@@ -846,13 +971,24 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 		}
 		var text string
 		switch e.Subtype {
+		case "stop_hook_summary":
+			if reply == "" || e.ParentUUID != reply || e.SessionID != session || e.Entrypoint != "sdk-cli" ||
+				e.IsSidechain || e.UUID == "" || len(meta.sdkPending) > 0 || !cleanStopSummary(line) {
+				return nil
+			}
+			meta.tree.turnEnd = true
+			fallthrough
 		case "turn_duration":
 			meta.endTurn(seq, e.Timestamp)
 			meta.turnSucceeded = meta.turnWorked && meta.TurnError == ""
 			if meta.turnSucceeded {
 				meta.resetUpstreamStreak()
 			}
-			meta.turnWorked, meta.turnErrorCounted = false, false // the turn's work is done: Claude Code's own continuation after a limit opens with no prompt
+			meta.turnWorked, meta.turnProgress, meta.turnErrorCounted = false, false, false // the turn's work is done: Claude Code's own continuation after a limit opens with no prompt
+			if e.Subtype == "stop_hook_summary" {
+				// Use the existing end marker without inventing an elapsed time.
+				return []proto.Item{mk(0, "system", "turn_duration")}
+			}
 			ms, ok := recordedMilliseconds(e.DurationMS)
 			if !ok || strings.TrimSpace(e.ParentUUID) == "" {
 				return nil
@@ -864,7 +1000,8 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 			text = CompactedNotice
 		case "api_error":
 			// Claude Code writes one line per retry (retryAttempt 1..maxRetries): show the first and, if it never
-			// got through, the last.
+			// got through, the last. Every attempt is failure evidence for context attribution.
+			meta.ObserveFailedModelTurn()
 			if e.RetryAttempt > 1 && (e.MaxRetries == 0 || e.RetryAttempt < e.MaxRetries) {
 				return nil
 			}
@@ -878,7 +1015,10 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 		case "local_command":
 			// Newer Claude Code writes slash commands and their output as system lines (older ones as user lines):
 			// "<command-name>/model</command-name>…" is what the user typed, "<local-command-stdout>…" the answer.
-			return userText(mk, rawString(e.Content), meta)
+			meta.systemCommand = true
+			items := userText(mk, rawString(e.Content), meta)
+			meta.systemCommand = false
+			return items
 		case "scheduled_task_fire":
 			// A /loop or cron job firing: the turn that follows was started by the schedule, not by a message.
 			meta.cronFired(e.LoopTaskID, e.Cron)
@@ -928,7 +1068,9 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 			meta.handedBack(agent, report)
 		}
 		if e.IsCompactSummary {
-			meta.ContextStats.SystemBytes += estimateWeightedBytes(rawString(e.Message.Content))
+			// The compaction summary is condensed conversation history, not engine rules. Counting it as system
+			// context made system_and_rules grow with the previous conversation instead of the actual prompt prefix.
+			meta.ContextStats.ConversationBytes += estimateWeightedBytes(rawString(e.Message.Content))
 			it := mk(0, "system", proto.KindNotice)
 			it.Text = CompactSummaryNotice
 			return []proto.Item{it}
@@ -1059,11 +1201,19 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 					}
 					continue
 				}
-				it := mk(i, "assistant", proto.KindText)
-				it.Text = clip(b.Text)
-				it.Narration = e.Message.StopReason == "tool_use" && !e.IsAPIErrorMessage
-				meta.said(b.Text, e.Timestamp)
-				out = append(out, it)
+				clean, vizRefs := SplitVisualizations(b.Text)
+				if clean != "" || len(vizRefs) == 0 {
+					it := mk(i, "assistant", proto.KindText)
+					it.Text = clip(clean)
+					it.Narration = e.Message.StopReason == "tool_use" && !e.IsAPIErrorMessage
+					meta.said(clean, e.Timestamp)
+					out = append(out, it)
+				}
+				for k, ref := range vizRefs {
+					v := mk(i*100+k+1, "assistant", proto.KindVisualization)
+					v.Visualization = &proto.Visualization{Path: ref.Path, Mode: ref.Mode, Title: ref.Title}
+					out = append(out, v)
+				}
 			case "thinking":
 				if strings.TrimSpace(b.Thinking) == "" {
 					continue
@@ -1097,11 +1247,25 @@ func parseLine(seq int, line []byte, meta *Meta) []proto.Item {
 			}
 		}
 		meta.claudeReply(&e, blocks, len(out) > 0)
+		var round string
+		if mid := strings.TrimSpace(e.Message.ID); mid != "" && !e.IsAPIErrorMessage && !e.IsSidechain && !meta.Sidechain {
+			sum := sha256.Sum256([]byte("claude-message\x00" + mid))
+			round = hex.EncodeToString(sum[:])
+		}
 		for i := range out {
+			if out[i].Kind == proto.KindToolUse || out[i].Kind == proto.KindText {
+				out[i].AssistantRound = round
+			}
 			out[i].Model = model
 		}
 		if len(out) > 0 {
 			meta.replyUsage(&e, &out[0])
+			last := out[len(out)-1]
+			if e.Entrypoint == "sdk-cli" && e.SessionID != "" && !e.IsSidechain && !meta.Sidechain &&
+				e.Message.StopReason == "end_turn" && !e.IsAPIErrorMessage && e.Message.Model != "<synthetic>" &&
+				last.Kind == proto.KindText && strings.TrimSpace(last.Text) != "" && !ReplyPlaceholder(last.Text) && !assistantwire.CutOff(last.Text) {
+				meta.sdkReply, meta.sdkSession = e.UUID, e.SessionID
+			}
 		}
 		return out
 	}

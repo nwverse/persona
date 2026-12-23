@@ -33,6 +33,10 @@ const (
 	ExprArgsMost = 16
 	// SetActionKeysMost is the maximum keys mutated by a single Action.set target.
 	SetActionKeysMost = 16
+
+	// exprStringBytesMost caps the UTF-8 byte length returned by fmt and concat so nested expressions
+	// cannot amplify memory exponentially beyond the bounded DataModel size.
+	exprStringBytesMost = DataModelBytesMost
 )
 
 var forbiddenProtoKeys = []string{"__proto__", "constructor", "prototype"}
@@ -605,15 +609,15 @@ func evalCall(arr []any, model map[string]any, item any, depth int, budget *int)
 		if len(vals) == 0 {
 			return "", nil
 		}
-		tpl := exprString(vals[0])
-		for i := 1; i < len(vals); i++ {
-			tpl = strings.ReplaceAll(tpl, "{"+strconv.Itoa(i-1)+"}", exprString(vals[i]))
-		}
-		return tpl, nil
+		return evalFmt(exprString(vals[0]), vals[1:], exprStringBytesMost)
 	case ExprOpConcat:
 		var b strings.Builder
 		for _, v := range vals {
-			b.WriteString(exprString(v))
+			s := exprString(v)
+			if len(s) > exprStringBytesMost-b.Len() {
+				return nil, fmt.Errorf("expr: concatenated string exceeds %d bytes", exprStringBytesMost)
+			}
+			b.WriteString(s)
 		}
 		return b.String(), nil
 	case ExprOpFixed:
@@ -645,11 +649,15 @@ func evalCall(arr []any, model map[string]any, item any, depth int, budget *int)
 				digits = int(math.Max(0, math.Min(10, math.Trunc(d))))
 			}
 		}
-		return strconv.FormatFloat(n*100, 'f', digits, 64) + "%", nil
+		scaled := n * 100
+		if math.IsNaN(scaled) || math.IsInf(scaled, 0) {
+			return "", nil
+		}
+		return strconv.FormatFloat(scaled, 'f', digits, 64) + "%", nil
 	case ExprOpGet:
 		var cur any = model
 		if len(vals) == 1 && vals[0] == "$item" {
-			return item, nil
+			return normalizeExprNumber(item), nil
 		}
 		start := 0
 		if len(vals) > 0 {
@@ -674,23 +682,23 @@ func evalCall(arr []any, model map[string]any, item any, depth int, budget *int)
 					}
 					cur = m[part]
 				}
-			case float64:
-				arrVal, ok := cur.([]any)
-				idx := int(math.Trunc(s))
-				if !ok || idx < 0 || idx >= len(arrVal) {
+			default:
+				idxNum, ok := toNumber(seg)
+				if !ok {
 					return nil, nil
 				}
-				cur = arrVal[idx]
-			default:
-				return nil, nil
+				arrVal, ok := cur.([]any)
+				if !ok {
+					return nil, nil
+				}
+				t := math.Trunc(idxNum)
+				if t < 0 || t >= float64(len(arrVal)) {
+					return nil, nil
+				}
+				cur = arrVal[int(t)]
 			}
 		}
-		if num, ok := cur.(json.Number); ok {
-			if f, err := strconv.ParseFloat(num.String(), 64); err == nil {
-				return finiteOrNil(f), nil
-			}
-		}
-		return cur, nil
+		return normalizeExprNumber(cur), nil
 	case ExprOpLen:
 		if len(vals) < 1 {
 			return float64(0), nil
@@ -713,9 +721,9 @@ func evalCall(arr []any, model map[string]any, item any, depth int, budget *int)
 		if !ok {
 			return nil, nil
 		}
-		idx := int(math.Trunc(idxNum))
-		if list, ok := vals[0].([]any); ok && idx >= 0 && idx < len(list) {
-			return list[idx], nil
+		t := math.Trunc(idxNum)
+		if list, ok := vals[0].([]any); ok && t >= 0 && t < float64(len(list)) {
+			return normalizeExprNumber(list[int(t)]), nil
 		}
 		return nil, nil
 	case ExprOpLookup:
@@ -728,12 +736,7 @@ func evalCall(arr []any, model map[string]any, item any, depth int, budget *int)
 		}
 		if tbl, ok := vals[1].(map[string]any); ok {
 			if v, exists := tbl[key]; exists {
-				if num, ok := v.(json.Number); ok {
-					if f, err := strconv.ParseFloat(num.String(), 64); err == nil {
-						return finiteOrNil(f), nil
-					}
-				}
-				return v, nil
+				return normalizeExprNumber(v), nil
 			}
 			if len(vals) >= 3 {
 				return vals[2], nil
@@ -746,14 +749,26 @@ func evalCall(arr []any, model map[string]any, item any, depth int, budget *int)
 	}
 }
 
+func normalizeExprNumber(v any) any {
+	if num, ok := v.(json.Number); ok {
+		f, ok := toNumber(num)
+		if !ok {
+			return nil
+		}
+		return f
+	}
+	return v
+}
+
 func truthy(v any) bool {
 	switch x := v.(type) {
 	case nil:
 		return false
 	case bool:
 		return x
-	case float64:
-		return x != 0 && !math.IsNaN(x)
+	case float64, int, int64, json.Number:
+		n, ok := toNumber(x)
+		return ok && n != 0
 	case string:
 		return x != ""
 	case []any:
@@ -856,4 +871,61 @@ func exprString(v any) string {
 	default:
 		return fmt.Sprint(x)
 	}
+}
+
+// evalFmt performs single-pass left-to-right "{0}".."{N-1}" substitution while refusing to allocate
+// past maxBytes.
+func evalFmt(tpl string, vals []any, maxBytes int) (string, error) {
+	if len(vals) == 0 {
+		if len(tpl) > maxBytes {
+			return "", fmt.Errorf("expr: formatted string exceeds %d bytes", maxBytes)
+		}
+		return tpl, nil
+	}
+	args := make([]string, len(vals))
+	for i, v := range vals {
+		args[i] = exprString(v)
+	}
+	var b strings.Builder
+	for i := 0; i < len(tpl); {
+		if tpl[i] == '{' {
+			if idx, end, ok := matchFmtPlaceholder(tpl, i, len(args)); ok {
+				s := args[idx]
+				if len(s) > maxBytes-b.Len() {
+					return "", fmt.Errorf("expr: formatted string exceeds %d bytes", maxBytes)
+				}
+				b.WriteString(s)
+				i = end
+				continue
+			}
+		}
+		if b.Len() >= maxBytes {
+			return "", fmt.Errorf("expr: formatted string exceeds %d bytes", maxBytes)
+		}
+		b.WriteByte(tpl[i])
+		i++
+	}
+	return b.String(), nil
+}
+
+func matchFmtPlaceholder(tpl string, start, argCount int) (idx, end int, ok bool) {
+	j := start + 1
+	if j >= len(tpl) || tpl[j] < '0' || tpl[j] > '9' {
+		return 0, 0, false
+	}
+	if tpl[j] == '0' && j+1 < len(tpl) && tpl[j+1] >= '0' && tpl[j+1] <= '9' {
+		return 0, 0, false
+	}
+	n := 0
+	for j < len(tpl) && tpl[j] >= '0' && tpl[j] <= '9' {
+		n = n*10 + int(tpl[j]-'0')
+		if n >= argCount {
+			return 0, 0, false
+		}
+		j++
+	}
+	if j >= len(tpl) || tpl[j] != '}' {
+		return 0, 0, false
+	}
+	return n, j + 1, true
 }

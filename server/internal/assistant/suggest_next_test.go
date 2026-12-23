@@ -14,7 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// The hub-made next-message suggestion (suggest_next.go, #4644).
+// The hub-made next-message suggestion (suggestnext/suggest_next.go, #4644).
 
 // suggestTest is a fleet with the switch on and a node answering session.items with items; done gets every call's end.
 type suggestTest struct {
@@ -52,7 +52,7 @@ func newSuggestTest(t *testing.T, on bool) *suggestTest {
 			<-hold
 		}
 	}})
-	ft.s.nextSug.done = func(_, _, text string) { st.done <- text }
+	ft.s.suggestNext().OnCallEndForTest(func(_, _, text string) { st.done <- text })
 	return st
 }
 
@@ -123,7 +123,7 @@ func codexSession() proto.Session {
 func TestSuggestNextAfterACodexTurn(t *testing.T) {
 	st := newSuggestTest(t, true)
 	st.f.replies = []string{"Fix both"}
-	st.d.watch("mac", "cx1", true)
+	watchSession(st.d, "mac", "cx1", true)
 	st.turn(codexSession(), proto.StatusDone)
 	if got := st.waitDone(t); got != "Fix both" {
 		t.Fatalf("suggestion %q", got)
@@ -162,7 +162,7 @@ func TestSuggestNextForAnAssistantConversation(t *testing.T) {
 	st := newSuggestTest(t, true)
 	st.f.replies = []string{"Go on"}
 	sess := proto.Session{SessionID: "as1", Agent: "claude", Cwd: "/home/u/.persona/assistant"} // headless: no pane
-	st.d.watch("mac", "as1", true)
+	watchSession(st.d, "mac", "as1", true)
 	st.turn(sess, proto.StatusIdle)
 	if got := st.waitDone(t); got != "Go on" {
 		t.Fatalf("suggestion %q", got)
@@ -192,9 +192,9 @@ func TestSuggestNextOnlyWhereTheRulesSay(t *testing.T) {
 		t.Run(c.name, func(t *testing.T) {
 			st := newSuggestTest(t, c.on)
 			st.f.replies = []string{"Fix both"}
-			st.d.watch("mac", c.sess.SessionID, c.watched)
+			watchSession(st.d, "mac", c.sess.SessionID, c.watched)
 			st.turn(c.sess, c.status)
-			if c.name == "switch off" || c.name == "nobody has it open" || claudeInTerminal(&c.sess) {
+			if c.name == "switch off" || c.name == "nobody has it open" || c.name == "Claude Code in a terminal has its own" {
 				if got := st.waitDone(t); got != "" {
 					t.Fatalf("ordinary reply offered %q", got)
 				}
@@ -204,7 +204,7 @@ func TestSuggestNextOnlyWhereTheRulesSay(t *testing.T) {
 	}
 	// Claude Code's own suggestion still reaches the apps, as it is.
 	st := newSuggestTest(t, true)
-	st.d.watch("mac", "cl1", true)
+	watchSession(st.d, "mac", "cl1", true)
 	claude.Status = proto.StatusDone
 	st.sessions("mac", claude)
 	got := shownSuggestion(t, st.lastList("mac"), "cl1")
@@ -220,7 +220,7 @@ func TestSuggestNextCancelledByANewTurn(t *testing.T) {
 	st.mu.Lock()
 	st.hold = hold
 	st.mu.Unlock()
-	st.d.watch("mac", "cx1", true)
+	watchSession(st.d, "mac", "cx1", true)
 	st.turn(codexSession(), proto.StatusDone)
 	sess := codexSession()
 	sess.Status = proto.StatusWorking // the user wrote on the computer: a new turn while the call reads
@@ -237,7 +237,7 @@ func TestSuggestNextCancelledByANewTurn(t *testing.T) {
 func TestSuggestNextDroppedWhenAMessageGoesIn(t *testing.T) {
 	st := newSuggestTest(t, true)
 	st.f.replies = []string{"Fix both"}
-	st.d.watch("mac", "cx1", true)
+	watchSession(st.d, "mac", "cx1", true)
 	st.turn(codexSession(), proto.StatusDone)
 	st.waitDone(t)
 	st.s.UserSpoke(t.Context(), SessionRef{MachineID: "mac", SessionID: "cx1"})
@@ -250,7 +250,7 @@ func TestSuggestNextNothingSensibleShowsNothing(t *testing.T) {
 	for _, reply := range []string{"NONE", "", "line one\nline two", strings.Repeat("long ", 60)} {
 		st := newSuggestTest(t, true)
 		st.f.replies = []string{reply}
-		st.d.watch("mac", "cx1", true)
+		watchSession(st.d, "mac", "cx1", true)
 		st.turn(codexSession(), proto.StatusDone)
 		if got := st.waitDone(t); got != "" {
 			t.Fatalf("reply %q suggested %q", reply, got)
@@ -261,112 +261,10 @@ func TestSuggestNextNothingSensibleShowsNothing(t *testing.T) {
 	}
 }
 
-func TestSuggestionTurnsCap(t *testing.T) {
-	var items []proto.Item
-	for i := range 12 {
-		role := "user"
-		if i%2 == 1 {
-			role = "assistant"
-		}
-		items = append(items, proto.Item{Seq: i + 1, Role: role, Kind: proto.KindText, Text: strings.Repeat("x", 2000)})
-	}
-	items = append(items, proto.Item{Role: "user", Kind: proto.KindText, Text: "injected", Injected: &proto.Injected{Kind: proto.InjectedFollowup}},
-		proto.Item{Role: "user", Kind: proto.KindText, Text: "a picture", Image: &proto.Image{}})
-	got := suggestionTurns(items)
-	if len(got) > suggestMaxMessages {
-		t.Fatalf("%d messages", len(got))
-	}
-	total := 0
-	for _, m := range got {
-		total += len([]rune(m.Text))
-		if m.Text == "injected" || m.Text == "a picture" {
-			t.Fatalf("read %q", m.Text)
-		}
-	}
-	if total > suggestMaxChars {
-		t.Fatalf("%d characters", total)
-	}
-	if got[len(got)-1].Role != "assistant" { // oldest first: the newest visible message last
-		t.Fatalf("order: %+v", got[len(got)-1].Role)
-	}
-}
-
-func TestSuggestionRisky(t *testing.T) {
-	for _, c := range []struct {
-		text  string
-		risky bool
-	}{
-		{"Fix both", false},
-		{"Do 1 and 3", false},
-		{"继续", false},
-		{"Yes, go ahead", false},
-		{"Make it shorter", false},
-		{"Delete the old branch", true},
-		{"push it", true},
-		{"Deploy to staging", true},
-		{"发布吧", true},
-		{"Send the reply", true},
-		{"run `make test`", true},
-		{"git reset --hard", true},
-		{"rm -rf build", true},
-		{"Docker compose up", true},
-		{"运行npm test", true},
-		{"Open ~/Downloads/report.pdf", true},
-		{"Look at src/app/main.go", true},
-		{"Check /etc/hosts/", true},
-		{"See https://example.com/x", true},
-		{"Try example.com", true},
-		{"Use sk-abcdef123456789", true},
-		{"The token is a8f3k29dk3l2m4n5b6v7c8x9z0q1", true},
-	} {
-		if got := suggestionRisky(c.text); got != c.risky {
-			t.Errorf("%q: risky=%v, want %v", c.text, got, c.risky)
-		}
-	}
-}
-
-func TestCleanSuggestion(t *testing.T) {
-	for in, want := range map[string]string{
-		"  Fix both  ": "Fix both",
-		`"Fix both"`:   "Fix both",
-		"「继续」":         "继续",
-		"NONE":         "",
-		"none.":        "",
-		"a\nb":         "",
-		"":             "",
-		"`ls`":         "ls",
-		"Do 1 and 3":   "Do 1 and 3",
-	} {
-		if got := cleanSuggestion(in); got != want {
-			t.Errorf("%q: %q, want %q", in, got, want)
-		}
-	}
-}
-
-// A risky suggestion of Claude Code's own is marked too.
-func TestDecorateSuggestionMarksRisky(t *testing.T) {
-	sess := proto.Session{SessionID: "cl1", Agent: "claude", PaneID: "p1", Suggestion: "push to main"}
-	decorateSuggestion(&sess, nil)
-	if !sess.SuggestionRisky {
-		t.Fatal("not risky")
-	}
-	cx := codexSession()
-	cx.Status = proto.StatusWorking
-	decorateSuggestion(&cx, map[string]suggestedReply{"cx1": {text: "Fix both"}})
-	if cx.Suggestion != "" {
-		t.Fatal("suggested while working")
-	}
-	cx.Status = proto.StatusDone
-	decorateSuggestion(&cx, map[string]suggestedReply{"cx1": {text: "Fix both"}})
-	if cx.Suggestion != "Fix both" || cx.SuggestionRisky {
-		t.Fatalf("%q %v", cx.Suggestion, cx.SuggestionRisky)
-	}
-}
-
 func TestGoldenNextMessage(t *testing.T) {
 	st := newSuggestTest(t, true)
 	st.f.replies = []string{"Fix both"}
-	st.d.watch("mac", "cx1", true)
+	watchSession(st.d, "mac", "cx1", true)
 	st.turn(codexSession(), proto.StatusDone)
 	st.waitDone(t)
 	c := st.suggestAsked()[0]
@@ -392,7 +290,7 @@ func TestFinishedReportOffersItsNextStep(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			st := newSuggestTest(t, tc.model)
-			st.d.watch("mac", tc.session.SessionID, true)
+			watchSession(st.d, "mac", tc.session.SessionID, true)
 			st.f.setItems(
 				proto.Item{Seq: 1, Kind: proto.KindText, Role: "user", Text: "Review the proposals"},
 				proto.Item{Seq: 2, ID: "answer", Kind: proto.KindText, Role: "assistant", Text: question + tc.form},
@@ -440,7 +338,7 @@ func TestReportedNextStepBelongsToLatestAnswer(t *testing.T) {
 		{"unidentified preview", []proto.Item{{Kind: proto.KindText, Role: "assistant", Text: report, FullSize: 9000}}, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := s.reportedNextStep(t.Context(), "fixture", "session", tc.items); got != tc.want {
+			if got := s.suggestNext().ReportedStepForTest(t.Context(), "fixture", "session", tc.items); got != tc.want {
 				t.Fatalf("suggestion = %q, want %q", got, tc.want)
 			}
 		})
@@ -458,12 +356,12 @@ func TestReportedNextStepRemainsOptionalWhenChatOpensLater(t *testing.T) {
 	if got := st.waitDone(t); got != step {
 		t.Fatalf("read %q", got)
 	}
-	st.d.watch("mac", sess.SessionID, true)
+	watchSession(st.d, "mac", sess.SessionID, true)
 	got := shownSuggestion(t, st.lastList("mac"), sess.SessionID)
 	if got.Suggestion != step || !got.SuggestionRisky || len(st.suggestAsked()) != 0 || len(st.f.sentToAgents()) != 0 {
 		t.Fatalf("late opener got %q, risky=%v", got.Suggestion, got.SuggestionRisky)
 	}
-	if got := st.s.hubSuggestions("another-machine"); len(got) != 0 {
+	if got := st.s.suggestNext().Suggestions("another-machine"); len(got) != 0 {
 		t.Fatalf("another machine got %v", got)
 	}
 	st.s.UserSpoke(t.Context(), SessionRef{MachineID: "mac", SessionID: sess.SessionID})
@@ -504,7 +402,7 @@ func TestReportedNextStepReadsTheFullAnswer(t *testing.T) {
 				reads++
 				return tc.item, tc.err
 			})
-			got := st.s.reportedNextStep(t.Context(), "mac", "cx1", []proto.Item{preview})
+			got := st.s.suggestNext().ReportedStepForTest(t.Context(), "mac", "cx1", []proto.Item{preview})
 			if got != tc.want || reads != 1 {
 				t.Fatalf("got %q after %d reads, want %q after one read", got, reads, tc.want)
 			}
@@ -527,19 +425,19 @@ func TestOwnerReplyCancelsPendingReportSuggestion(t *testing.T) {
 	}})
 	sess := codexSession()
 	sess.Status = proto.StatusDone
-	st.s.suggestTurnEnded("mac", sess)
+	st.s.suggestNext().TurnEnded("mac", sess)
 	select {
 	case <-reading:
 	case <-time.After(5 * time.Second):
 		close(release)
 		t.Fatal("report read did not start")
 	}
-	st.s.suggestDrop("mac", sess.SessionID)
+	st.s.suggestNext().Drop("mac", sess.SessionID)
 	close(release)
 	if got := st.waitDone(t); got != "" {
 		t.Fatalf("late report published %q", got)
 	}
-	if len(st.s.hubSuggestions("mac")) != 0 || len(st.f.sentToAgents()) != 0 {
+	if len(st.s.suggestNext().Suggestions("mac")) != 0 || len(st.f.sentToAgents()) != 0 {
 		t.Fatal("an expired suggestion was offered or sent")
 	}
 }

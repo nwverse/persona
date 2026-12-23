@@ -8,6 +8,12 @@ vi.mock("./ModelProfiles", () => ({ ModelProfiles: () => null }));
 vi.mock("../../lib/managers", () => ({
   useRoster: () => ({ default: "assistant", managers: [{ id: "assistant", name: "Personal" }, { id: "work", name: "Work" }] }),
   managerOrder: (r: { managers: unknown[] }) => r.managers,
+  managerOf: () => null,
+}));
+// AutomationPage reads UI placements at module scope; this follow-up setting test
+// does not exercise the hidden task-outcomes row, so present the unloaded snapshot.
+vi.mock("../../lib/ui-placements-client", () => ({
+  usePublicUIPlacements: () => undefined,
 }));
 vi.mock("../assistant/Persona", () => ({ usePersona: () => ({ name: "Persona" }), PersonaAvatar: () => null }));
 vi.mock("./Skills", () => ({ SkillsGroup: () => null }));
@@ -79,7 +85,7 @@ afterEach(async () => {
 });
 
 async function render(v2 = false) {
-  await act(async () => root.render(v2 ? <AutomationPage onTriageModel={() => {}} onOpenTaskWorkspace={() => {}} /> : <AssistantSettings />));
+  await act(async () => root.render(v2 ? <AutomationPage onTriageModel={() => {}} /> : <AssistantSettings />));
   await flush();
 }
 
@@ -145,4 +151,19 @@ it("hides the row when talking to an older hub that omits interject_background",
   stored = { assistant: undefined, work: undefined };
   await render();
   expect(selector()).toBeNull();
+});
+
+it.each([
+  ["en", "Assistant", "Agents"],
+  ["zh-Hans", "助手", "Agent"],
+  ["ja", "アシスタント", "エージェント"],
+] as const)("explains unified Assistant and Agents follow-up behavior in %s across legacy and v2 settings", async (lang, assistantWord, agentWord) => {
+  await initI18n(lang);
+  for (const v2 of [false, true]) {
+    await render(v2);
+    const footer = t("settings-assistantsettings.follow_up_behavior_footer");
+    expect(footer).toContain(assistantWord);
+    expect(footer).toContain(agentWord);
+    expect(host.textContent).toContain(footer);
+  }
 });

@@ -16,12 +16,52 @@ type Tool struct {
 	// (integrations/dsh), and points at the tool.
 	Shell []string `json:"shell,omitempty"`
 	// DeferLoading: an assistant tool used too rarely to send in full with every request; the manager marks them
-	// (assistant/tool_loading.go). personad mcp leaves Claude Code's alwaysLoad off such a tool, so it waits behind
-	// ToolSearch. Absent (an older manager, node or MCP server) is loaded up front, as before.
+	// (assistant/tool_loading.go, by toolfold.Decide). personad mcp leaves Claude Code's alwaysLoad off such a tool,
+	// so it waits behind ToolSearch. Absent (an older manager, node or MCP server) is loaded up front, as before.
 	DeferLoading bool `json:"defer_loading,omitempty"`
+	// PinnedLoading marks an explicit user choice that passed visibility and sensitivity checks.
+	PinnedLoading bool `json:"pinned_loading,omitempty"`
 	// WorkGuideTool is discoverable on demand in an opted-in Assistant conversation.
 	// Older MCP servers ignore it and keep advertising the original tool.
 	WorkGuideTool bool `json:"work_guide_tool,omitempty"`
+	// Access is the domain-neutral read/write classification projected by the manager
+	// from the authoritative extmgr.ToolAccess registry plus the built-in read-only
+	// table. Empty (an older manager, node or MCP server) means unknown; callers must
+	// keep enforcing the manager's own gates and must not treat empty as read.
+	Access ToolAccess `json:"access,omitempty"`
+}
+
+// ToolAccess is the closed, domain-neutral read/write classification of a tool. It is
+// a named type (not a bare string) so wire ratchets and rolling-upgrade schema checks
+// keep it strongly typed. An empty value is "unknown", never implicitly read.
+type ToolAccess string
+
+const (
+	// ToolAccessRead marks a tool that only reads; it is the allow-list class for
+	// read-only code aggregation.
+	ToolAccessRead ToolAccess = "read"
+	// ToolAccessWrite marks a tool that can change state or reach an external action.
+	ToolAccessWrite ToolAccess = "write"
+)
+
+// Valid reports whether a is one of the closed ToolAccess values.
+func (a ToolAccess) Valid() bool {
+	switch a {
+	case ToolAccessRead, ToolAccessWrite:
+		return true
+	default:
+		return false
+	}
+}
+
+// ToolAccessFromClass maps a registry classification (known, readOnly) to the wire
+// value. An unknown tool is projected as write (fail closed for aggregation), so a
+// classification gap never lets an unclassified tool into a read-only batch.
+func ToolAccessFromClass(known, readOnly bool) ToolAccess {
+	if known && readOnly {
+		return ToolAccessRead
+	}
+	return ToolAccessWrite
 }
 
 // Content is an MCP tool result content block.

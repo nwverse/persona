@@ -4,9 +4,10 @@
 // switch of its own).
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { t } from "../../../i18n";
-import { AppearanceRow, RendererRow } from "./TerminalOptions";
+import { AppearanceRow, RendererRow, TerminalOptions } from "./TerminalOptions";
+import type { FeedView, TerminalFeed } from "./feed";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -60,20 +61,60 @@ describe("Renderer in Terminal settings", () => {
     [{ renderer: "webgl", rendererFellBack: false }, "session-terminal-terminaloptions.renderer_webgl"],
     [{ renderer: "standard", rendererFellBack: true }, "session-terminal-terminaloptions.renderer_fell_back"],
   ] as const)("says what draws this terminal (%o) and has no switch", (v, line) => {
-    act(() => root.render(<RendererRow v={v} onOpenLabs={() => {}} />));
+    act(() => root.render(<RendererRow v={v} />));
     expect(host.textContent).toContain(t("session-terminal-terminaloptions.renderer"));
     expect(host.textContent).toContain(t(line));
     expect(host.querySelector('[role="switch"]')).toBeNull();
   });
 
-  it("opens Labs over the page, without leaving it", () => {
-    const at = location.pathname + location.search;
-    let opened = 0;
-    act(() => root.render(<RendererRow v={{ renderer: "standard", rendererFellBack: false }} onOpenLabs={() => opened++} />));
-    const open = [...host.querySelectorAll("button")].find((b) => b.textContent === t("session-terminal-terminaloptions.renderer_open_labs"))!;
-    expect(open.getAttribute("aria-haspopup")).toBe("dialog");
-    act(() => open.click());
-    expect(opened).toBe(1);
-    expect(location.pathname + location.search).toBe(at);
+  it("offers no way to Labs: the renderer choice graduated (#36568)", () => {
+    act(() => root.render(<RendererRow v={{ renderer: "webgl", rendererFellBack: false }} />));
+    expect(host.querySelector("button")).toBeNull();
+    expect(host.textContent).not.toContain(t("settings-nav.tab_labs"));
+  });
+});
+
+describe("Mouse in Terminal settings", () => {
+  it("lists Select locally first as the default and switches to Send to program", () => {
+    const anchor = document.createElement("button");
+    document.body.append(anchor);
+    const setMouse = vi.fn();
+    const feed = { setMouse, setWrap: vi.fn(), setFontSize: vi.fn(), setCursorStyle: vi.fn(), setCursorBlink: vi.fn() } as unknown as TerminalFeed;
+    const v = {
+      typing: true,
+      control: "active",
+      wrap: false,
+      fontSize: 13,
+      mouse: "local",
+      cursorStyle: "block",
+      cursorBlink: true,
+      renderer: "standard",
+      rendererFellBack: false,
+    } as unknown as FeedView;
+
+    act(() =>
+      root.render(
+        <TerminalOptions
+          anchor={anchor}
+          feed={feed}
+          v={v}
+          keyBar={false}
+          onKeyBar={() => {}}
+          onEditShortcuts={() => {}}
+          onClose={() => {}}
+        />,
+      ),
+    );
+
+    const group = document.querySelector(`[role="radiogroup"][aria-label="${t("terminal-mouse.label")}"]`)!;
+    const options = [...group.querySelectorAll<HTMLButtonElement>('[role="radio"]')];
+    expect(options.map((b) => b.textContent)).toEqual([t("terminal-mouse.mode_local"), t("terminal-mouse.mode_program")]);
+    expect(options[0].getAttribute("aria-checked")).toBe("true");
+    expect(options[1].getAttribute("aria-checked")).toBe("false");
+    expect(document.body.textContent).toContain(t("terminal-mouse.hint_local"));
+
+    act(() => options[1].click());
+    expect(setMouse).toHaveBeenCalledWith("program");
+    anchor.remove();
   });
 });

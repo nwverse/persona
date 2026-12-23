@@ -3,7 +3,9 @@ package assistantwire
 import (
 	"context"
 	"encoding/json"
+	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
@@ -13,7 +15,7 @@ import (
 // ---- what the hub sends the assistant (Handler) ----
 
 // RoleHeader carries the role of the device a relayed request came from (the hub's auth decides it and sets the
-// header, replacing any the client sent). Absent (a test's own request) means a full device.
+// header, replacing any the client sent). An absent header conveys no authority.
 const RoleHeader = "X-Persona-Role"
 
 // ExtensionHeader carries the extension a relayed request came from when RoleHeader is "extension" (set by the hub
@@ -33,7 +35,7 @@ const DeviceNameHeader = "X-Persona-Device-Name"
 // DeviceIDHeader carries the hub-authenticated paired device ID (for example "dev_...") of the device a relayed
 // request came from ("" when the caller is not a paired user device), set by the hub like RoleHeader, never the
 // client's.
-const DeviceIDHeader = "X-Persona-Device-ID"
+const DeviceIDHeader = "X-Persona-Device-Id"
 
 // ClientHeader carries the sanitized client platform/version (for example "web/1" or "ios-app/3.0+400") parsed by the
 // hub from the caller's request, normalized from legacy headers when needed.
@@ -43,6 +45,26 @@ const ClientHeader = "X-Persona-Client"
 // hub's token or a pairing code), set by the hub like RoleHeader, never the client's: what may change a message held
 // for an Agent while its computer is away (#10661), whose delivery carries that person's provenance.
 const PersonHeader = "X-Persona-Person"
+
+// SessionHandoff identifies a source admitted by the Hub. Only the trusted
+// HTTP envelope can request preparation. Client headers and bodies cannot.
+type SessionHandoff struct {
+	ManagerID ManagerID         `json:"manager_id"`
+	MachineID wireids.MachineID `json:"machine_id"`
+	SessionID wireids.SessionID `json:"session_id"`
+	Space     string            `json:"space,omitempty"`
+}
+
+type sessionHandoffKey struct{}
+
+func WithSessionHandoff(ctx context.Context, source *SessionHandoff) context.Context {
+	return context.WithValue(ctx, sessionHandoffKey{}, source)
+}
+
+func SessionHandoffOf(ctx context.Context) *SessionHandoff {
+	source, _ := ctx.Value(sessionHandoffKey{}).(*SessionHandoff)
+	return source
+}
 
 // HandoffApprover is the device the hub found may approve a hand-off card (proto.SecretHandoffTool): a full device
 // whose app shows the card (docs/extensions/secret-providers.md "Who may approve a hand-off"). It travels in
@@ -179,6 +201,28 @@ func ConversationParamIDs(params any) [3]string {
 	return [3]string{string(p.SessionID), string(p.Resume), string(p.New)}
 }
 
+// IsListNodeEvent reports whether event is a list- or host-level node event
+// that never carries a single conversation identifier.
+func IsListNodeEvent(event string) bool {
+	switch event {
+	case "sessions.changed", "sessions.revs", "metrics", "usage", "claude.dirs", "codex.inventory":
+		return true
+	}
+	return false
+}
+
+// UserSpokeSender classifies the input that caused a session.user_spoke event.
+type UserSpokeSender string
+
+const (
+	UserSpokeSenderPerson UserSpokeSender = "person"
+	UserSpokeSenderOther  UserSpokeSender = "other"
+)
+
+func (s UserSpokeSender) Valid() bool {
+	return s == UserSpokeSenderPerson || s == UserSpokeSenderOther
+}
+
 // UserSpokeParams carries text only when the hub authenticated a person's own app, for both
 // Agent conversations and the assistant's own supervisor / direction conversations. The event
 // reaches the manager before the message is persisted, so a direction's decision cards rely on
@@ -196,6 +240,18 @@ type UserSpokeParams struct {
 	// irreversible step (#13041). An older hub sends none; an older manager ignores it.
 	ClientMsgID wireids.ClientMsgID `json:"client_msg_id,omitempty"`
 	At          time.Time           `json:"at,omitempty"`
+	// Sender is person for input from a person's own app, including a first message sent with a start.
+	// The hub sends other for other senders and the Agent-message route. Older hubs omit it.
+	Sender UserSpokeSender `json:"sender,omitempty"`
+	// Indirect is true when the message carried a non-empty via marker (Siri, the share sheet, a voice handover), so
+	// the manager preserves external-data-turn marks whatever order the events arrive in.
+	Indirect bool `json:"indirect,omitempty"`
+}
+
+// CountsAsPersonInput reports whether this event records session engagement. An omitted sender keeps the
+// older hub's behavior. Unknown values from newer hubs do not count as person input.
+func (p UserSpokeParams) CountsAsPersonInput() bool {
+	return p.Sender == "" || p.Sender == UserSpokeSenderPerson
 }
 
 // The routes a UserSpokeParams.Source names.
@@ -218,6 +274,7 @@ const (
 // (ContextResult.ViewErrors) was delivered, and answers nothing.
 type ContextParams struct {
 	RecoveryID      string             `json:"recovery_id,omitempty"`
+	Checkpoint      string             `json:"checkpoint,omitempty"`
 	RecoveryOnly    bool               `json:"recovery_only,omitempty"`
 	PrepareRecovery bool               `json:"prepare_recovery,omitempty"`
 	SessionID       string             `json:"session_id"`
@@ -233,9 +290,12 @@ type ContextParams struct {
 // Receipts also carry what else the hub wants confirmed as delivered with the message (the background supervisor's
 // announcement, item_id "background_supervisor"): the node sends them all back as they are.
 type ContextResult struct {
-	RecoveryID          string             `json:"recovery_id,omitempty"`
-	Recovery            string             `json:"recovery,omitempty"`
-	CompactInstructions string             `json:"compact_instructions,omitempty"`
+	RecoveryID string `json:"recovery_id,omitempty"`
+	Recovery   string `json:"recovery,omitempty"`
+	// CompactInstructions is non-nil whenever the hub intentionally supplies an instruction, including the empty
+	// string of "none" mode. Recovery-only answers leave it nil so an older node keeps its cached instruction (#32648).
+	CompactProfile      CompactionProfile  `json:"compact_profile,omitzero"`
+	CompactInstructions *string            `json:"compact_instructions,omitempty"`
 	Text                string             `json:"text"`
 	Revision            int64              `json:"revision,omitempty"` // orders one conversation's snapshots: the node asks again rather than send an older one that came late
 	ViewErrors          string             `json:"view_errors,omitempty"`
@@ -328,6 +388,10 @@ var APIErrorMarkers = []string{"API Error:", "There's an issue with the selected
 // list. Only as the start of the answer, never inside one (a reply may quote them).
 var refusalMarkers = []string{"Please run /login", "Login expired ·", "OAuth token revoked ·", "Login reached its time limit ·"}
 
+var unsupportedAccountModel = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(`^The '[^'\r\n]+' model is not supported when using [^\r\n]+$`)
+})
+
 // InterruptedSummary is what is said of a turn the model service cut off, instead of its last words (the error is no
 // conclusion, #1516): an interrupted task's receipt, the push.
 const InterruptedSummary = "模型服务出错，中断了"
@@ -343,7 +407,8 @@ func CutOff(answer string) bool {
 		return true
 	}
 	return startsWithAny(answer, APIErrorMarkers) || startsWithAny(answer, refusalMarkers) ||
-		UsageLimitText(answer) || ContextTooLongCanonicalLine(answer)
+		UsageLimitText(answer) || ContextTooLongCanonicalLine(answer) || InlineMediaBudgetCanonicalLine(answer) ||
+		unsupportedAccountModel().MatchString(answer)
 }
 
 func startsWithAny(s string, prefixes []string) bool {
@@ -355,26 +420,45 @@ func startsWithAny(s string, prefixes []string) bool {
 	return false
 }
 
-// StartEnded is session.start_ended's params: how an app's start that the node ran before answering went (a resume, a
-// Codex, an older app; one answered at once is followed in the session lists), for launcher health
-// (docs/server/launcher-health.md). Launcher is the one the start ran ("" : claude); Error and Code, Data are the
-// node's answer when it failed (its rpc.Error's code and data, when it had them). Started is the new session a start
-// made in Claude's desktop app, for the manager to name (an older hub sends none).
+// StartEnded carries the node's reply to an app start. SessionID identifies a
+// resume target. Launcher is the planned launcher with Result, or the one that
+// ran for legacy senders. Started hands a new desktop session to the namer.
 type StartEnded struct {
-	MachineID string          `json:"machine_id"`
-	SessionID string          `json:"session_id,omitempty"`
-	Launcher  string          `json:"launcher,omitempty"`
-	OK        bool            `json:"ok"`
-	Error     string          `json:"error,omitempty"`
-	Code      string          `json:"code,omitempty"`
-	Data      json.RawMessage `json:"data,omitempty"`
-	Started   *StartedSession `json:"started,omitempty"`
+	// Result is present only on a negotiated app start. An accepted background
+	// start still needs a terminal session row before its model can count.
+	Result    *AgentStartResult `json:"result,omitempty"`
+	MachineID string            `json:"machine_id"`
+	SessionID string            `json:"session_id,omitempty"`
+	Launcher  string            `json:"launcher,omitempty"`
+	OK        bool              `json:"ok"`
+	Error     string            `json:"error,omitempty"`
+	Code      string            `json:"code,omitempty"`
+	Data      json.RawMessage   `json:"data,omitempty"`
+	Started   *StartedSession   `json:"started,omitempty"`
+	Start     StartKey          `json:"start,omitempty"`
+}
+
+// AgentStartResultID identifies one node dispatch, including a refusal with no session.
+type AgentStartResultID string
+
+// AgentStartResult carries facts from the request, accepted plan and node reply.
+// Instead names rejected choices. Launcher and Model are the returned session's.
+type AgentStartResult struct {
+	ID           AgentStartResultID  `json:"id"`
+	SessionID    wireids.SessionID   `json:"session_id,omitempty"`
+	Starting     bool                `json:"starting,omitempty"`
+	PickedModel  string              `json:"picked_model,omitempty"`
+	PlannedModel string              `json:"planned_model,omitempty"`
+	Launcher     string              `json:"launcher,omitempty"`
+	Model        string              `json:"model,omitempty"`
+	Instead      *proto.StartInstead `json:"instead,omitempty"`
 }
 
 // StartedSession is a new session an app's start made in Claude's desktop app (#13728): the node seeds it under a
 // placeholder title, never its first message, and the manager names it from NameFrom with the model once the start
-// has ended (assistant/desktop_start_naming.go). SessionID and Title are the node's answer; NameFrom is the start's
-// first message, or the name hint when the app sends the message after the start, cut to StartedNameFromRunes.
+// has ended (assistant/agentnaming/desktop_start_naming.go). SessionID and Title are the node's answer; NameFrom is
+// the start's first message, or the name hint when the app sends the message after the start, cut to
+// StartedNameFromRunes.
 // SessionID is an AgentSessionID, as for the late tab name of agents.tab_name_started (agents.go).
 type StartedSession struct {
 	SessionID AgentSessionID `json:"session_id"`

@@ -7,144 +7,51 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"net/http"
-	"path"
 	"slices"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/agentdesc"
 	"github.com/nwverse/persona/server/internal/ai"
-	"github.com/nwverse/persona/server/internal/assistant/webbundlereview"
+	"github.com/nwverse/persona/server/internal/assistant/models/fallback"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compat"
-	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 func (c *Component) ModelBaseline(ctx context.Context, p ModelPurpose) (assistantwire.ModelBinding, string, error) {
-	return c.modelBaselineWith(ctx, p, (*Component).ResolveModel)
+	b, from, err := c.modelEvaluator(ctx).baseline(p, []string{p.ID})
+	if from == modelDesktopFallback {
+		from = Mc(c.RequestCtxLang(ctx), from)
+	}
+	return b, from, err
 }
 
-func (s *Component) modelBaselineWith(ctx context.Context, p ModelPurpose, resolveDep func(*Component, context.Context, string) (assistantwire.ModelBinding, error)) (assistantwire.ModelBinding, string, error) {
-	l := s.RequestCtxLang(ctx)
-	if p.Parent != "" {
-		if IsTaskPurpose(p.ID) && p.Parent == "assistant" {
-			b, err := s.host.TaskModelBaseline(ctx, p.MachineID)
-			return b, p.Parent, err
-		}
-		b, err := resolveDep(s, ctx, p.Parent)
-		if err == nil && p.LaunchForm() == "headless" && s.desktopAppProvider(ctx, b.Provider) {
-			// The Inbox AI twin and Lark /agent run headless, which Agents' desktop app cannot (models_desktop.go).
-			return assistantwire.ModelBinding{Provider: LauncherProvider("claude"), ConfigDir: b.ConfigDir}, Mc(l, "source_desktop_fallback"), nil
-		}
-		return b, p.Parent, err
+// PermissionParent is the use whose permission mode p follows when p sets none: its parent, except Lark /agent. Since
+// #25834 Lark /agent's provider, model and effort follow the Conversation defaults, while its permission mode still
+// follows Agents (agent.new), as before: moving the model did not change what it may do without asking.
+func PermissionParent(p ModelPurpose) string {
+	if p.ID == PurposeLarkAgent {
+		return "agent.new"
 	}
-	if p.ID == "agent.delegate" { // "Sorting"'s connection, with a stronger model on it (delegateModel)
-		b, err := resolveDep(s, ctx, "inbox.triage")
-		if err == nil {
-			b = s.delegateBaseline(ctx, b)
-		}
-		return b, "inbox.triage", err // inheritedLabel names the connection and the model
-	}
-	if p.ID == "translate" {
-		b, err := resolveDep(s, ctx, "inbox.triage")
-		if err != nil {
-			return b, "inbox.triage", err
-		}
-		return s.translateBaseline(ctx, b), "inbox.triage", nil
-	}
-	if p.ID == PurposeReviewPlan {
-		return assistantwire.ModelBinding{}, "", nil
-	}
-	if p.Kind == "api" {
-		provider := "legacy.ai"
-		if p.ID == "inbox.triage" {
-			provider = "legacy.triage"
-		}
-		if p.ID == "kb" {
-			provider = "legacy.kb"
-		}
-		c := s.legacyModelConfig(ctx, provider)
-		if c.BaseURL == "" {
-			// No hub.json connection for this use: fall back to a provider the assistant can call itself, instead of
-			// failing while a keyed Claude connection sits unused (#388). Not stored, so a later explicit choice still
-			// wins.
-			if name := s.FallbackAPIProvider(ctx); name != "" {
-				return assistantwire.ModelBinding{Provider: "launcher." + name, Effort: c.ReasoningEffort}, Mc(l, modelAutoSource), nil
-			}
-		}
-		return assistantwire.ModelBinding{Provider: provider, Model: c.Model, Effort: c.ReasoningEffort}, Mc(l, "source_hub_config"), nil
-	}
-	if p.ID == "assistant" { // the assistant's own launcher (its settings, else hub.json's)
-		return assistantwire.ModelBinding{Provider: "launcher." + s.host.Settings(ctx).launcher}, Mc(l, "source_assistant_default"), nil
-	}
-	if p.ID == PurposeReviewCode {
-		if r := s.host.Hello(ctx).Agents.Review; r.On() {
-			return assistantwire.ModelBinding{
-				Provider: LauncherProvider(strings.TrimSpace(r.Launcher)),
-				Model:    strings.TrimSpace(r.Model),
-				Effort:   strings.TrimSpace(r.Effort),
-			}, Mc(l, "source_hub_config"), nil
-		}
-		return assistantwire.ModelBinding{}, "", nil
-	}
-	if p.Kind == "launcher" {
-		return assistantwire.ModelBinding{Provider: "launcher.claude"}, Mc(l, "source_default"), nil
-	}
-	return assistantwire.ModelBinding{Provider: p.ID}, Mc(l, "source_extension_default"), nil
-}
-
-const translationHaikuModel = "claude-haiku-5-5"
-
-// delegateModel is what "Answering agents' questions" runs on unless the user picks another (2026-11-05, the user's call): it decides for the
-// user whether an agent's question is theirs, a cheap triage model is not up to that.
-const delegateModel = "claude-opus-5-5"
-
-// translateBaseline applies translationHaikuModel / haiku override and off effort when b points to a Messages Claude model.
-func (s *Component) translateBaseline(ctx context.Context, b assistantwire.ModelBinding) assistantwire.ModelBinding {
-	c, err := s.ApiConfig(ctx, b)
-	if err == nil && MessagesAPI(c.API) && strings.HasPrefix(c.Model, "claude-") {
-		b.Model = translationHaikuModel
-		if name, ok := strings.CutPrefix(b.Provider, "launcher."); ok {
-			for _, launcher := range s.StoredLaunchers(ctx) {
-				if launcher.Name == name && launcher.HaikuModel != "" {
-					b.Model = launcher.HaikuModel
-					break
-				}
-			}
-		}
-		b.Effort = "off"
-	}
-	return b
-}
-
-// delegateBaseline is "Sorting"'s binding b with delegateModel on it when its connection serves Claude models (its
-// model is one); b as it is otherwise: a connection to another vendor's models, or one that cannot be called, keeps
-// its own model.
-func (s *Component) delegateBaseline(ctx context.Context, b assistantwire.ModelBinding) assistantwire.ModelBinding {
-	if b.Provider == "" {
-		return b
-	}
-	c, err := s.ApiConfig(ctx, b)
-	if err != nil || (c.API != "" && c.API != "messages") || !strings.HasPrefix(c.Model, "claude-") {
-		return b
-	}
-	b.Model, b.Effort = delegateModel, ""
-	return b
+	return p.Parent
 }
 
 // modelAutoSource is (the catalog name of) what modelBaseline calls the default of an API use that runs on
 // fallbackAPIProvider's pick; "Inherited from" names the pick (inheritedLabel).
 const modelAutoSource = "source_auto"
+const modelDesktopFallback = "source_desktop_fallback"
 
-// inheritedLabel is what "Inherited from" says for p, whose default is base (from: what modelBaseline calls it). Nothing when
-// p picks its own connection: none of it is inherited. Where the default is not a fixed place it names what it
-// actually runs on: "Answering agents' questions"'s connection and the model on it (Opus only when that connection serves Claude models,
-// delegateBaseline), the connection an unconfigured API use falls back to.
-func inheritedLabel(l i18n.Lang, p ModelPurpose, base assistantwire.ModelBinding, from string, providers []ModelProvider) string {
+func backgroundModelChild(id string) bool {
+	return id == "inbox.triage" || id == "agent.delegate" || id == PurposeTranslate
+}
+
+// inheritedLabel describes the evaluated baseline, including any model derived from a parent's connection.
+func inheritedLabel(l i18n.Lang, p ModelPurpose, result modelEvaluation, providers []ModelProvider) string {
 	if p.Override.Provider != "" {
 		return ""
 	}
+	base, from := result.base, result.from
 	name, model := base.Provider, base.Model
 	for _, v := range providers {
 		if v.ID == base.Provider {
@@ -157,10 +64,10 @@ func inheritedLabel(l i18n.Lang, p ModelPurpose, base assistantwire.ModelBinding
 		return Mc(l, "source_delegate_connection", i18n.Args{"provider": name}) // the model is the user's pick, or the connection's own
 	case p.ID == "agent.delegate" || p.ID == PurposeTranslate:
 		return Mc(l, "source_delegate_default", i18n.Args{"provider": name, "model": model})
-	case p.Parent != "" && from != p.Parent: // a use that cannot follow its category's provider (models_desktop.go)
-		return from
-	case OwnModelRecord(p.ID), isExtensionPurpose(p.ID):
-		return PurposeName(l, p.Parent)
+	case from == modelDesktopFallback:
+		return Mc(l, from)
+	case p.modelParent != "" && ModelRecordID(p) == p.ID:
+		return PurposeName(l, p.modelParent)
 	case from == Mc(l, modelAutoSource):
 		return Mc(l, "source_auto_named", i18n.Args{"provider": name})
 	}
@@ -172,13 +79,20 @@ const ModelNoAPIStatus = "status_no_api"
 
 // modelRunAgentSupported reports whether a launcher running agent can answer API-kind background purposes via
 // model.run with strict zero-tool, zero-MCP, zero-hook, and no-session-persistence isolation (#12027).
+// An empty agent leaves the source/provenance checks to decide; a known family is admitted only when its
+// DriverDescriptor declares the ModelRun behavior.
 func modelRunAgentSupported(agent string) bool {
-	return agent == "" || agent == "claude" || agent == "codex" || agent == "agy"
+	if agent == "" {
+		return true
+	}
+	d, ok := agentdesc.DescriptorForFamily(agent)
+	return ok && d.Behaviors.ModelRun
 }
 
 // modelRunSourceSupported reports whether a launcher with the given source, agent, and built-in companion provenance
 // can answer API-kind background purposes via model.run. Shell/PATH/built-in/Persona CLIs are permitted for supported
-// agents; among runtime-backed launchers, only the verified built-in Antigravity companion is permitted.
+// agents; among runtime-backed launchers, only an Antigravity companion the node verified to run on its own agy is
+// permitted: the built-in one, or an external one on the node's own agy sign-in (proto.Launcher.ModelRun, #28936).
 func modelRunSourceSupported(source, agent string, builtinCompanion bool) bool {
 	if !modelRunAgentSupported(agent) {
 		return false
@@ -189,25 +103,68 @@ func modelRunSourceSupported(source, agent string, builtinCompanion bool) bool {
 	return true
 }
 
-// modelRunViewSupported reports whether launcher name is known to the manager and backed by a CLI or verified built-in
-// Antigravity companion that model.run can execute (on machine when one is set, or on any machine otherwise).
-func (c *Component) modelRunViewSupported(ctx context.Context, name, machine string) bool {
-	for _, v := range c.LauncherViews(ctx) {
+func modelRunLauncherSupported(l proto.Launcher) bool {
+	agent := viewAgent(LauncherView{Name: l.Name, Agent: l.Agent})
+	return modelRunSourceSupported(l.Source, agent, l.BuiltinCompanion || l.ModelRun) && !l.RemoteAgent
+}
+
+// The zero modelRunViewStatus is a refusal.
+type modelRunViewStatus struct {
+	value string
+}
+
+var (
+	modelRunViewRefused     = modelRunViewStatus{}
+	modelRunViewSupported   = modelRunViewStatus{value: "supported"}
+	modelRunViewUnavailable = modelRunViewStatus{value: "unavailable"}
+	modelRunViewUnlisted    = modelRunViewStatus{value: "unlisted"}
+)
+
+// modelRunView reports whether the target can run the launcher or needs a fresh launcher list.
+func (c *Component) modelRunView(ctx context.Context, name, machine string) modelRunViewStatus {
+	// Catalog reconciliation resolves model bindings and can reach this check again.
+	views := c.LauncherViewsFrom(ctx, c.ZshrcLaunchers(ctx, false), c.StoredLaunchers(ctx))
+	for _, v := range views {
 		if v.Name != name {
 			continue
 		}
 		if v.Source == "persona" {
-			return modelRunAgentSupported(viewAgent(v))
-		}
-		if v.ModelRunMachines != nil {
-			if machine == "" {
-				return len(v.ModelRunMachines) > 0
+			if modelRunAgentSupported(viewAgent(v)) {
+				return modelRunViewSupported
 			}
-			return slices.Contains(v.ModelRunMachines, machine)
+			return modelRunViewRefused
 		}
-		return modelRunSourceSupported(v.Source, viewAgent(v), v.builtinCompanion)
+		if v.ModelRunMachines == nil {
+			if modelRunSourceSupported(v.Source, viewAgent(v), v.builtinCompanion) {
+				return modelRunViewSupported
+			}
+			return modelRunViewRefused
+		}
+		if machine == "" {
+			if len(v.ModelRunMachines) > 0 {
+				return modelRunViewSupported
+			}
+			return modelRunViewRefused
+		}
+		if slices.Contains(v.ModelRunMachines, machine) {
+			return modelRunViewSupported
+		}
+		if slices.Contains(v.Machines, machine) {
+			return modelRunViewRefused // the target listed it without model.run support
+		}
+		break
 	}
-	return false
+	// The projected view only includes computers in the hub's current inventory (#31796).
+	for _, l := range c.discoveredSeenSnapshot(ctx)[machine] {
+		if l.Name != name {
+			continue
+		}
+		if listedRCLauncher(l) && modelRunLauncherSupported(l) && c.IsDiscoveredAllowed(ctx, machine, l) {
+			return modelRunViewUnavailable
+		}
+		return modelRunViewRefused
+	}
+	return modelRunViewUnlisted
 }
 
 // NoAPIStatus is the catalog key for an unconfigured API use, on the settings row and on a done judge's task alike.
@@ -227,7 +184,11 @@ func MessagesAPI(api string) bool { return api == "" || api == "messages" }
 // ones without an address, a default model or a key are skipped. "" when there is none.
 func FallbackAPIProviderFrom(stored []StoredLauncher, hidden []string) string {
 	usable := func(l StoredLauncher) bool {
-		return !proto.IsExternalLauncher(l.Name) && !slices.Contains(hidden, l.Name) && l.BaseURL != "" && l.Model != "" && l.KeySealed != ""
+		if l.Kind == proto.KindFallback || proto.IsExternalLauncher(l.Name) || slices.Contains(hidden, l.Name) || l.BaseURL == "" || l.Model == "" || l.KeySealed == "" {
+			return false
+		}
+		_, unlisted := UnlistedGatewayModel(l, "")
+		return !unlisted
 	}
 	for _, l := range stored {
 		if l.Kind == "api" && usable(l) {
@@ -282,46 +243,44 @@ func MergeModel(base, over assistantwire.ModelBinding) assistantwire.ModelBindin
 	return base
 }
 
-// EffectiveModel applies purpose defaults after merging, so choosing another provider cannot clear triage's default.
+// EffectiveModel merges a sparse binding and fills purpose defaults.
 func EffectiveModel(p ModelPurpose, base, over assistantwire.ModelBinding) assistantwire.ModelBinding {
+	if p.ID == "inbox.triage" && p.modelParent != "" && over.Provider != "" {
+		// An explicit triage connection owns its model and effort, even when KB uses the same connection.
+		base = assistantwire.ModelBinding{ConfigDir: base.ConfigDir}
+	}
 	b := MergeModel(base, over)
-	if p.ID == "inbox.triage" && b.Effort == "" {
+	if (p.ID == "inbox.triage" || TriageOperation(p.ID)) && b.Effort == "" {
+		// Sorting's operations are its short calls: one set to a connection of its own does not think either.
 		b.Effort = "off"
 	}
 	return b
 }
 
-// ResolveModel reads category defaults, except the opt-in overrides of Agents (agentsOverride), a task's own and
-// independent plugin models.
+// ResolveModel evaluates a purpose with the live model records and launchers.
 func (c *Component) ResolveModel(ctx context.Context, id string) (assistantwire.ModelBinding, error) {
 	return c.ResolveModelRecord(ctx, id, nil)
 }
 
 // ResolveModelRecord is resolveModel on id's record r when the caller has read it already (nil: it reads it).
 func (c *Component) ResolveModelRecord(ctx context.Context, id string, r *ModelRecord) (assistantwire.ModelBinding, error) {
-	p, err := c.ModelPurposeDef(ctx, id)
+	b, _, err := c.resolveModelRecord(ctx, id, r)
+	return b, err
+}
+
+// resolveModelRecord also returns the evaluated record, including the owner record of a shared purpose.
+func (c *Component) resolveModelRecord(ctx context.Context, id string, r *ModelRecord) (assistantwire.ModelBinding, ModelRecord, error) {
+	e := c.modelEvaluator(ctx)
+	p, err := e.definition(id)
 	if err != nil {
-		return assistantwire.ModelBinding{}, err
+		return assistantwire.ModelBinding{}, ModelRecord{}, err
 	}
-	if recordID := ModelRecordID(p); recordID != id { // r is id's, not recordID's
-		return c.ResolveModel(ctx, recordID)
-	}
-	base, _, err := c.ModelBaseline(ctx, p)
+	result, err := e.evaluate(p, r, nil)
 	if err != nil {
-		return base, err
+		return result.effective, result.record, err
 	}
-	if r == nil {
-		read, err := c.ModelRecord(ctx, id)
-		if err != nil {
-			return base, i18n.Err("assistant-models.err_read_config", i18n.Args{"error": err.Error()})
-		}
-		r = &read
-	}
-	b := EffectiveModel(p, base, r.Binding)
-	if err := checkExternalPurpose(b); err != nil {
-		return b, err
-	}
-	return b, nil
+	result.effective, err = c.resolveConfiguredFamilyAlias(ctx, result.effective)
+	return result.effective, result.record, err
 }
 
 func LauncherProvider(name string) string {
@@ -333,6 +292,12 @@ func LauncherProvider(name string) string {
 
 // ApiConfig is the connection an API binding calls, with its key opened.
 func (s *Component) ApiConfig(ctx context.Context, b assistantwire.ModelBinding) (ai.Config, error) {
+	_, snapshot := inheritanceSnapshotFrom(ctx)
+	return s.apiConfig(ctx, b, !snapshot)
+}
+
+// apiConfig also resolves the stored selection without checking node availability or opening credentials.
+func (s *Component) apiConfig(ctx context.Context, b assistantwire.ModelBinding, connect bool) (ai.Config, error) {
 	var c ai.Config
 	if err := checkExternalPurpose(b); err != nil {
 		return c, err
@@ -342,8 +307,25 @@ func (s *Component) ApiConfig(ctx context.Context, b assistantwire.ModelBinding)
 		c = s.legacyModelConfig(ctx, b.Provider)
 	} else if name, ok := strings.CutPrefix(b.Provider, "launcher."); ok {
 		found := false
-		for _, l := range s.StoredLaunchers(ctx) {
+		stored := s.StoredLaunchers(ctx)
+		for _, l := range stored {
 			if l.Name == name {
+				if l.Kind == proto.KindFallback {
+					return s.fallbackAPIConfig(ctx, stored, name, b, connect)
+				}
+				if b.Model == "" {
+					if model, unlisted := UnlistedGatewayModel(l, ""); unlisted {
+						if connect {
+							if refreshed := s.refreshExpiredGatewayCatalog(ctx, l); refreshed.GatewayCatalog != l.GatewayCatalog {
+								l = refreshed
+								model, unlisted = UnlistedGatewayModel(l, "")
+							}
+						}
+						if unlisted {
+							return c, i18n.Err("assistant-model_profiles.err_tier_model_not_listed", i18n.Args{"launcher": l.Name, "model": model})
+						}
+					}
+				}
 				if l.Kind != "api" && !MessagesAPI(l.API) {
 					break // no gateway the manager can call: its CLI answers on a computer (models_run.go)
 				}
@@ -357,33 +339,9 @@ func (s *Component) ApiConfig(ctx context.Context, b assistantwire.ModelBinding)
 					return c, err
 				}
 				c.Model, b.Model = model, ""
-				// Routed and manager-owned calls share the selection/opening path (#23745), as do provider probes.
-				key, _, via, err := s.openRoutedManagedKey(ctx, l, l.ViaMachine)
-				if err != nil {
-					return c, err
-				}
-				c.APIKey, c.ViaMachine = key, via
-				if l.HeadersSealed != "" {
-					headers, err := s.OpenKey(l.HeadersSealed)
-					if err != nil {
-						return c, i18n.Err("assistant-models_probe.err_open_headers")
-					}
-					if err := checkHeaders(headers); err != nil {
+				if connect {
+					if err := s.openAPIConfig(ctx, l, &c); err != nil {
 						return c, err
-					}
-					if l.Kind != "api" && !l.CustomHeadersSupported() {
-						return c, errRuntimeHeaders
-					}
-					for _, header := range parseHeaders(headers) {
-						name := http.CanonicalHeaderKey(header[0])
-						if c.Headers == nil {
-							c.Headers = map[string]string{}
-						}
-						c.Headers[name] = header[1]
-						if strings.EqualFold(header[0], "User-Agent") {
-							value := header[1]
-							c.UserAgent = &value
-						}
 					}
 				}
 				found = true
@@ -395,11 +353,20 @@ func (s *Component) ApiConfig(ctx context.Context, b assistantwire.ModelBinding)
 			// backed by a CLI or the verified built-in Antigravity companion: a deleted or unsupported launcher/runtime
 			// is an error (#12027).
 			viaMachine := s.host.Settings(ctx).machineID
-			if name != "claude" && !s.modelRunViewSupported(ctx, name, viaMachine) {
-				return c, i18n.Err("assistant-models.err_not_callable")
+			if connect && name != "claude" {
+				status := s.modelRunView(ctx, name, viaMachine)
+				if status != modelRunViewSupported {
+					if viaMachine != "" && (status == modelRunViewUnavailable || status == modelRunViewUnlisted) {
+						s.refreshModelRunLauncher(ctx, viaMachine, name, false)
+						if status == modelRunViewUnavailable {
+							return c, modelRunUnavailable(name)
+						}
+					}
+					return c, i18n.Err("assistant-models.err_not_callable")
+				}
 			}
 			c = ai.Config{RunLauncher: name, ViaMachine: viaMachine}
-			if c.ViaMachine == "" {
+			if connect && c.ViaMachine == "" {
 				return c, i18n.Err("assistant-models.err_run_no_machine")
 			}
 		}
@@ -430,6 +397,40 @@ func (s *Component) ApiConfig(ctx context.Context, b assistantwire.ModelBinding)
 	return c, nil
 }
 
+func (s *Component) openAPIConfig(ctx context.Context, launcher StoredLauncher, c *ai.Config) error {
+	// Routed and manager-owned calls share the selection/opening path (#23745), as do provider probes.
+	key, _, via, err := s.openRoutedManagedKey(ctx, launcher, launcher.ViaMachine)
+	if err != nil {
+		return err
+	}
+	c.APIKey, c.ViaMachine = key, via
+	if launcher.HeadersSealed == "" {
+		return nil
+	}
+	headers, err := s.OpenKey(launcher.HeadersSealed)
+	if err != nil {
+		return i18n.Err("assistant-models_probe.err_open_headers")
+	}
+	if err := checkHeaders(headers); err != nil {
+		return err
+	}
+	if launcher.Kind != "api" && !launcher.CustomHeadersSupported() {
+		return errRuntimeHeaders
+	}
+	for _, header := range parseHeaders(headers) {
+		name := http.CanonicalHeaderKey(header[0])
+		if c.Headers == nil {
+			c.Headers = map[string]string{}
+		}
+		c.Headers[name] = header[1]
+		if strings.EqualFold(header[0], "User-Agent") {
+			value := header[1]
+			c.UserAgent = &value
+		}
+	}
+	return nil
+}
+
 func apiModelEffort(api string, models []proto.ProviderModel, model, effort string) string {
 	switch {
 	case proto.IsOrchestratorModelID(model):
@@ -441,149 +442,6 @@ func apiModelEffort(api string, models []proto.ProviderModel, model, effort stri
 	default:
 		return effort
 	}
-}
-
-func (c *Component) WebBundleReviewCatalog(ctx context.Context, fleet webbundlereview.Fleet) webbundlereview.Catalog {
-	ctx = WithSettingsMemo(ctx)
-	binding, err := c.ResolveModel(ctx, "assistant")
-	if err != nil {
-		binding = assistantwire.ModelBinding{}
-	}
-	catalog := webbundlereview.NewCatalog(binding)
-	machine, trusted := webbundlereview.TrustedMachine(ctx, fleet, c.host.MainMachine(ctx))
-	directAllowed, lang := c.host.Hello(ctx).WebBundleReviewSelection, c.RequestCtxLang(ctx)
-	var launchers []ZshrcLaunchers
-	var local ZshrcLaunchers
-	if trusted {
-		list := c.ZshrcLaunchers(ctx, false)
-		if i := slices.IndexFunc(list, func(m ZshrcLaunchers) bool { return m.MachineID == machine.ID }); i >= 0 {
-			local, launchers = list[i], list[i:i+1]
-		}
-	}
-	ctx = WithManagedSnapshot(ctx, c.StoredLaunchers(ctx))
-	providers, hidden := c.connectionProviders(ctx, launchers), c.HiddenLaunchers(ctx)
-	claude := local.webBundleClaudeLauncher()
-	for _, p := range providers {
-		name, _ := strings.CutPrefix(p.ID, "launcher.")
-		if p.Hidden || slices.Contains(hidden, name) || proto.IsExternalLauncher(name) {
-			continue
-		}
-		option := extwire.WebBundleReviewOption{Label: p.Name,
-			WebBundleReviewerSelection: extwire.WebBundleReviewerSelection{Provider: p.ID, Model: p.Model, Effort: p.Effort}}
-		direct := p.Kind == "api"
-		var managed *StoredLauncher
-		if directAllowed && p.Source == "persona" && (direct || p.HasKey && MessagesAPI(p.API)) {
-			if launcher, ok := c.ManagedNamed(ctx, name); ok {
-				managed = &launcher
-				direct = direct || managed.BaseURL != "" && (managed.Model != "" || binding.Provider == p.ID && binding.Model != "")
-			}
-		}
-		switch {
-		case directAllowed && direct:
-			model := option.Model
-			if binding.Provider == p.ID {
-				model = cmp.Or(model, binding.Model)
-			}
-			option.Agent, option.Direct = p.webBundleAPIAgent(model), true
-			option.Models = p.webBundleReviewModels(option.Agent, option.Direct, managed)
-			catalog.Offer(option, func(b extwire.WebBundleReviewerSelection) (wireids.MachineID, webbundlereview.Run, error) {
-				return webbundlereview.APIReviewer(ctx, fleet, c.host.AssistantID(), b, lang, func(ctx context.Context) (ai.Config, error) {
-					cfg, err := c.ApiConfig(ctx, assistantwire.ModelBinding{Provider: b.Provider, Model: b.Model, Effort: b.Effort})
-					if b.Model != "" && b.Model != p.Model && b.Effort == "" {
-						// ApiConfig inherits the connection's effort. A model-only review pick uses the model's own default.
-						cfg.ReasoningEffort = ""
-					}
-					return cfg, err
-				}, c.AiClient)
-			})
-		case trusted && p.Kind == "launcher":
-			agent := cmp.Or(p.Agent, "claude")
-			switch {
-			case agent == "claude" && name == "claude" && p.Source == "builtin" && claude,
-				agent == "claude" && p.Source == "persona" && (claude || local.ClaudeVersion != "") && c.LauncherScopeErr(ctx, machine.ID, name) == nil,
-				machine.WebBundleReviewModels && (name == "codex" || name == "agy") && agent == name &&
-					slices.Contains(p.modelRunMachines, machine.ID):
-				option.Agent, option.MachineID = agent, wireids.MachineID(machine.ID)
-				option.Models = p.webBundleReviewModels(agent, option.Direct, nil)
-				catalog.Offer(option, func(b extwire.WebBundleReviewerSelection) (wireids.MachineID, webbundlereview.Run, error) {
-					return webbundlereview.LocalReviewer(fleet, c.host.AssistantID(), machine.ID, agent, p.Models, b, lang)
-				})
-			}
-		}
-	}
-	return catalog
-}
-
-func (p ModelProvider) webBundleAPIAgent(model string) string {
-	if p.Agent != "" {
-		return p.Agent
-	}
-	switch proto.ModelFamily(proto.ChannelModel{}, path.Base(model)) {
-	case "claude":
-		return "claude"
-	case "gpt":
-		return "codex"
-	case "gemini":
-		return "gemini"
-	}
-	switch {
-	case MessagesAPI(p.API):
-		return "claude"
-	case p.API == "responses":
-		return "codex"
-	default:
-		return "api"
-	}
-}
-
-func (p ModelProvider) webBundleReviewModels(agent string, direct bool, managedAPI *StoredLauncher) []extwire.WebBundleReviewModel {
-	var models []extwire.WebBundleReviewModel
-	for _, m := range p.Models {
-		if !proto.ValidModelID(m.ID) || !direct && agent == "agy" && proto.IsOrchestratorModelID(m.ID) {
-			continue
-		}
-		model, declared := m.ID, []proto.ProviderModel{m}
-		if managedAPI != nil {
-			resolved, err := resolveAPITierAlias(*managedAPI, model)
-			if err != nil {
-				continue
-			}
-			if resolved != model {
-				model, declared = resolved, p.Models
-			}
-		}
-		efforts, noEffort := ai.ProviderModelCapabilities(declared, model)
-		row := extwire.WebBundleReviewModel{ID: extwire.WebBundleReviewModelID(m.ID), Name: m.Name, NoEffort: noEffort}
-		accepts := func(effort string) bool {
-			if !direct {
-				return proto.ValidModelRunEffort(agent, effort)
-			}
-			return webbundlereview.SupportsAPIEffort(ai.Config{API: p.API, Model: model,
-				ModelNoEffort: noEffort, ModelEfforts: efforts,
-				ReasoningEffort: apiModelEffort(p.API, declared, model, effort)}, effort)
-		}
-		for _, effort := range efforts {
-			if accepts(effort) {
-				row.Efforts = append(row.Efforts, effort)
-			}
-		}
-		if !noEffort && m.DefaultEffort != "" && (slices.Contains(row.Efforts, m.DefaultEffort) || len(efforts) == 0 && accepts(m.DefaultEffort)) {
-			row.DefaultEffort = m.DefaultEffort
-		}
-		models = append(models, row)
-	}
-	return models
-}
-
-// A runtime can offer a launcher named claude even when the computer has the
-// real CLI installed. The plain choice must refer to the local launcher.
-func (m ZshrcLaunchers) webBundleClaudeLauncher() bool {
-	for _, l := range m.Launchers {
-		if l.Name == "claude" {
-			return !l.RemoteAgent && cmp.Or(l.Agent, "claude") == "claude" && !RuntimeSource(l.Source)
-		}
-	}
-	return m.ClaudeVersion != ""
 }
 
 // PurposeModel is purpose id's model, resolved at the start of every request.
@@ -632,17 +490,55 @@ func (c *Component) bindingFingerprint(ctx context.Context, b assistantwire.Mode
 		raw = append(raw, v...)
 	}
 	if name, ok := strings.CutPrefix(b.Provider, "launcher."); ok {
-		for _, l := range c.StoredLaunchers(ctx) {
+		stored := c.StoredLaunchers(ctx)
+		for _, l := range stored {
 			if l.Name == name {
+				l.GatewayCatalog = nil // discovery is catalog data, not a change of execution settings
 				v, _ := json.Marshal(l)
 				if process {
 					v = []byte(l.ProcRevFor(l.KeySealed))
 				}
 				raw = append(raw, v...)
+				if l.Kind == proto.KindFallback {
+					for _, t := range fallback.Expand(managedLaunchersOf(stored), name, b.Model, b.Effort) {
+						raw = append(raw, []byte(c.bindingFingerprint(ctx, assistantwire.ModelBinding{Provider: t.Provider, Model: t.Model, Effort: t.Effort}, process))...)
+					}
+				}
 				break
 			}
 		}
 	}
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:])
+}
+
+func (s *Component) fallbackAPIConfig(ctx context.Context, stored []StoredLauncher, name string, b assistantwire.ModelBinding, connect bool) (ai.Config, error) {
+	var firstCfg ai.Config
+	hasFirst := false
+	hidden := s.HiddenLaunchers(ctx)
+	for _, t := range fallback.Expand(managedLaunchersOf(stored), name, b.Model, b.Effort) {
+		if _, unlisted := unlistedFallbackTarget(stored, t, b.Model); unlisted {
+			continue
+		}
+		if ln, ok := strings.CutPrefix(t.Provider, "launcher."); ok && (proto.IsExternalLauncher(ln) || slices.Contains(hidden, ln)) {
+			continue
+		}
+		cfg, err := s.apiConfig(ctx, assistantwire.ModelBinding{Provider: t.Provider, Model: t.Model, Effort: t.Effort}, connect)
+		if err != nil || cfg.RunLauncher != "" || !cfg.Configured() {
+			continue
+		}
+		if !hasFirst {
+			firstCfg, hasFirst = cfg, true
+		}
+		if !connect {
+			return cfg, nil
+		}
+		if ai.HeldActive(cfg) == nil && !s.terminalCooldown.CoolingDown(terminalCooldownKey{Provider: t.Provider, Model: cmp.Or(cfg.Model, t.Model)}) && !s.viaMachineUnavailable(ctx, cfg.ViaMachine) {
+			return cfg, nil
+		}
+	}
+	if hasFirst {
+		return firstCfg, nil
+	}
+	return ai.Config{}, i18n.Err("assistant-models_launchers.err_fallback_no_target", i18n.Args{"name": name})
 }

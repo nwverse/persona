@@ -6,8 +6,10 @@ import (
 	"errors"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/task/gates"
 	"github.com/nwverse/persona/server/internal/assistant/todo/topology"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -30,7 +32,7 @@ type addTodoBlockerResponse struct {
 	Blocker todoBlockerHTTPItem `json:"blocker"`
 }
 
-// todoBlockersRoutes registers additive manual blocker CRUD endpoints strictly gated under todos_v2=true (#16198).
+// todoBlockersRoutes registers manual blocker routes for to-dos and Core tasks.
 func (s *Service) todoBlockersRoutes() {
 	s.handleTodoAndTask("POST /api/v1/todos/{id}/blockers", assistantwire.RouteTaskAddGate, func(w http.ResponseWriter, r *http.Request) {
 		if !fullRole(r) {
@@ -39,12 +41,7 @@ func (s *Service) todoBlockersRoutes() {
 		}
 		ctx := r.Context()
 		core := taskItemRequest(r)
-		if !core && !s.settings(ctx).todosV2On() {
-			apierr.Write(w, http.StatusConflict, errors.New("todo blockers require todos_v2 to be enabled"))
-			return
-		}
-		if err := s.ensureTodosLoaded(ctx); err != nil {
-			apierr.Write(w, http.StatusServiceUnavailable, errTodosUnavailable)
+		if !s.todosReadable(ctx, w) {
 			return
 		}
 		todoID := strings.TrimSpace(r.PathValue("id"))
@@ -84,7 +81,7 @@ func (s *Service) todoBlockersRoutes() {
 			return
 		}
 		if core {
-			apierr.WriteJSON(w, assistantwire.TaskGateReply{Gate: taskGateRecord(*row)})
+			apierr.WriteJSON(w, assistantwire.TaskGateReply{Gate: gates.Record(*row)})
 			return
 		}
 		s.todosChanged(ctx)
@@ -109,6 +106,9 @@ func (s *Service) todoBlockersRoutes() {
 func (s *Service) addTaskGate(ctx context.Context, id string, in assistantwire.TaskGateInput) (*db.TodoBlockerRow, error) {
 	row, err := s.bindTodoBlocker(ctx, id, string(in.Kind), in.Target, string(in.Condition))
 	if err == nil && row != nil {
+		if t, ok := s.todoNow(id); ok {
+			s.reconcileUndispatchedWait(ctx, t, time.Now())
+		}
 		s.todosChanged(ctx)
 	}
 	return row, err
@@ -136,12 +136,7 @@ func (s *Service) finishTodoBlockerRoute(manual bool) http.HandlerFunc {
 		}
 		ctx := r.Context()
 		core := taskItemRequest(r)
-		if !core && !s.settings(ctx).todosV2On() {
-			apierr.Write(w, http.StatusConflict, errors.New("todo blockers require todos_v2 to be enabled"))
-			return
-		}
-		if err := s.ensureTodosLoaded(ctx); err != nil {
-			apierr.Write(w, http.StatusServiceUnavailable, errTodosUnavailable)
+		if !s.todosReadable(ctx, w) {
 			return
 		}
 		id, blocker := strings.TrimSpace(r.PathValue("id")), strings.TrimSpace(r.PathValue("blockerId"))

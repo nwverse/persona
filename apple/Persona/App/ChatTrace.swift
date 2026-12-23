@@ -68,8 +68,28 @@ final class ChatTrace {
         let range = seqs.min().map { lo in "\(lo)-\(seqs.max() ?? lo)" } ?? "-"
         let kinds = Dictionary(grouping: items, by: { kindCode($0) }).map { "\($0.key)\($0.value.count)" }.sorted().joined(separator: ",")
         return "items n=\(items.count) seq=\(range) [\(kinds)] span=\(span.from.map(String.init) ?? "end")..\(span.to.map(String.init) ?? "?")"
+            + (span.committedToSeq.map { " committed=\($0)" } ?? "")
             + (backlog ? " backlog" : "") + " gap=\(gap) covered=\(covered) resets=\(resets)"
     }
+
+    #if DEBUG
+    /// A socket's state for the trace: the failure's words are the system's or the app's own, never a message's.
+    static func linkState(_ state: LiveConnection.State) -> String {
+        switch state {
+        case .idle: "idle"
+        case .connecting: "connecting"
+        case .connected: "connected"
+        case .failed(let why): "failed(\(why))"
+        }
+    }
+
+    /// Why a history read failed, for the trace: the error's domain and code, and the hub's status and code if it answered.
+    static func failure(_ error: Error) -> String {
+        if let api = error as? APIError { return "hub status=\(api.status) code=\(api.code ?? "-")" }
+        let ns = error as NSError
+        return "\(ns.domain) \(ns.code)" + (error.isCancellation ? " cancelled" : "")
+    }
+    #endif
 
     /// The end of the chat as drawn: its last lines, newest last, with what the view had then.
     static func screen(_ lines: [ChatLine], live: Int, streaming: Bool, running: Bool, frozen: Bool, withheld: Int) -> String {
@@ -81,7 +101,11 @@ final class ChatTrace {
     static func code(_ line: ChatLine) -> String {
         switch line.content {
         case .supervision(_, let trace, let live, let source): "\(source == nil ? "supervision" : "background")(\(trace.count)\(live ? ",live" : ""))"
+        case .backgroundGroup(_, let members, let live, let summary): "bg-group(\(summary.total),\(members.count)\(live ? ",live" : ""))"
+        case .backgroundFold(let item): "bg-fold(\(item.fold?.roundCount ?? 1))"
+        case .backgroundFoldStatus: "bg-fold-status"
         case .supervisionInput(let item): "supervision-input\(item.seq)"
+        case .collaboration(let activity): "collaboration\(activity.call.use.seq)"
         case .row(let r):
             switch r {
             case .user(let i): "u\(i.seq)"
@@ -91,6 +115,7 @@ final class ChatTrace {
             case .notice(let i): (i.wake == true ? "wake" : "n") + "\(i.seq)"
             case .image(let i): "img\(i.seq)"
             case .recap(let i): "recap\(i.seq)"
+            case .backgroundFold(let i): "bg\(i.seq)"
             }
         case .work(_, let items, let live, _, _): "work(\(items.count)\(live ? ",live" : ""))"
         case .userImages(_, let items): "photos\(items.count)"

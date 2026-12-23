@@ -47,6 +47,7 @@ beforeEach(async () => {
     const path = url.split("/api/v1")[1];
     if (path === "/managers") return Promise.resolve(Response.json(servedRoster));
     if (!path.startsWith(ledger)) return Promise.resolve(Response.json({ conversations: [] }));
+    if (path === `${ledger}/auto-allow-rules`) return Promise.resolve(Response.json({ rules: [] }));
     return new Promise<Response>(resolve => {
       calls.push({ path, init, answer: (body, status = 200) => resolve(Response.json(body, { status })) });
     });
@@ -71,7 +72,7 @@ it("retains a failed durable revoke and exact opaque id when GET omits it, then 
   const path = `${rules}/${encodeURIComponent(rule.id)}`;
   expect(mutations()[0].path).toBe(path);
   await answer(mutations()[0], { code: "store_failed", error: "synthetic storage error" }, 500);
-  expect(text()).toContain("may return after the hub restarts");
+  expect(text()).toContain("may return after the Persona server restarts");
   await answer(reads(rules).at(-1)!, { rules: [], most: 500 }); await answer(reads(ledger).at(-1)!, { items: [], next: null });
   expect(text()).toContain(rule.chat); await click("Retry revoke");
   expect(mutations()).toHaveLength(2); expect(mutations()[1].path).toBe(path);
@@ -173,8 +174,8 @@ it("keeps current 401 logout but fences an old generation's 401", async () => {
   await loaded([], [rule]); await click("Revoke…"); await click("Revoke rule"); const old = mutations()[0];
   expect(new Headers(old.init.headers).get("Authorization")).toBe("Bearer synthetic-a");
   await act(async () => setToken("synthetic-b"));
-  await answer(old, {}, 401); expect(unauthorized).not.toHaveBeenCalled();
-  await answer(reads(ledger).at(-1)!, {}, 401); expect(unauthorized).toHaveBeenCalledOnce();
+  await answer(old, { error: "invalid token" }, 401); expect(unauthorized).not.toHaveBeenCalled();
+  await answer(reads(ledger).at(-1)!, { error: "invalid token" }, 401); expect(unauthorized).toHaveBeenCalledOnce();
   expect(new Headers(reads(ledger).at(-1)!.init.headers).get("Authorization")).toBe("Bearer synthetic-b");
 });
 

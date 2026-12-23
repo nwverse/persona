@@ -2,12 +2,14 @@ package extmgr
 
 import (
 	"cmp"
+	"net/http"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 )
 
 // MarketView is a market as the apps list it.
@@ -59,6 +61,10 @@ type CatalogItem struct {
 	Tags               []string                   `json:"tags"`
 	Contributes        map[string][]string        `json:"contributes"`
 	Permissions        []extension.PermissionLine `json:"permissions"`
+	// Kind is the first extension point the entry contributes to (m.Kind()), "extension_pack" for a pack.
+	Kind string `json:"kind,omitempty"`
+	// PackMemberCount is how many extensions an extension pack brings; 0 and omitted for any other entry.
+	PackMemberCount int `json:"pack_member_count,omitempty"`
 	// Problem: why this hub cannot install it (no package for its platform, a newer hub needed); "" when it can.
 	Problem string `json:"problem,omitempty"`
 	// A newer release that needs an updated hub, independent of the active version's installability.
@@ -70,6 +76,27 @@ type CatalogItem struct {
 	InstalledSource string `json:"installed_source,omitempty"`
 	FromThisMarket  bool   `json:"from_this_market,omitempty"`
 	Upgradable      bool   `json:"upgradable,omitempty"`
+}
+
+// catalogResponse is the market catalog as GET /api/v1/extensions/-/catalog answers it. Extensions is the current
+// response key; Plugins is what the legacy /api/v1/plugins path reads (extKey).
+type catalogResponse struct {
+	Markets    any               `json:"markets"`
+	Extensions *[]CatalogItem    `json:"extensions,omitempty"`
+	Plugins    *[]CatalogItem    `json:"plugins,omitempty"`
+	Platform   string            `json:"platform"`
+	Edition    nodeproto.Edition `json:"edition"`
+}
+
+// newCatalogResponse builds the catalog answer for r under edition, with items under the key r expects.
+func newCatalogResponse(r *http.Request, markets any, items []CatalogItem, edition nodeproto.Edition) catalogResponse {
+	resp := catalogResponse{Markets: markets, Platform: extension.Platform(), Edition: edition}
+	if legacyExtensionRequest(r) {
+		resp.Plugins = &items
+	} else {
+		resp.Extensions = &items
+	}
+	return resp
 }
 
 // marketBefore orders markets: the official one first, then by when they were added.
@@ -170,19 +197,20 @@ func (h *Manager) catalogIn(l i18n.Lang, q, market string) []CatalogItem {
 // entries of a market compare equal, so the entries a filter keeps are in the order the whole catalog has them
 // (marketChannels sorts only the ones it builds).
 func officialCatalogOrder(a, b CatalogItem) int {
-	count := func(it CatalogItem) int64 {
-		if it.Downloads != nil {
-			return *it.Downloads
-		}
-		return 0
-	}
-	if c := cmp.Compare(count(b), count(a)); c != 0 {
+	if c := cmp.Compare(downloadCount(b.Downloads), downloadCount(a.Downloads)); c != 0 {
 		return c
 	}
 	if c := strings.Compare(strings.ToLower(a.Name), strings.ToLower(b.Name)); c != 0 {
 		return c
 	}
 	return strings.Compare(a.ID, b.ID)
+}
+
+func downloadCount(downloads *int64) int64 {
+	if downloads == nil {
+		return 0
+	}
+	return *downloads
 }
 
 // marketStates are the markets with the indexes they have now, in the catalog's order (marketBefore).
@@ -201,10 +229,21 @@ func (h *Manager) marketStates() []*marketState {
 // catalogItem is entry e of market s as the catalog shows it in l (ts are e's translations), with what this hub has
 // of it.
 func (h *Manager) catalogItem(l i18n.Lang, s *marketState, e *extension.MarketEntry, ts extension.Translations) CatalogItem {
+	it, cur := h.catalogCandidate(l, s, e, ts, h.extensions.reg.SnapshotExact)
+	it.Contributes = e.Parsed.Contributions()
+	if cur != nil && (cur.Record.Source == extension.SourceInstalled || it.Upgradable) {
+		it.Permissions = extension.ExplainWith(l, e.Parsed, h.extensions.reg.SavedConfig(cur))
+	} else {
+		it.Permissions = extension.ExplainIn(l, e.Parsed)
+	}
+	return it
+}
+
+func (h *Manager) catalogCandidate(l i18n.Lang, s *marketState, e *extension.MarketEntry, ts extension.Translations, lookup func(string) *extension.Extension) (CatalogItem, *extension.Extension) {
 	m := e.Parsed
 	it := CatalogItem{Replaces: e.Replaces, Market: s.rec.ID, MarketName: marketName(l, s.rec), ID: m.ID, Name: ts.Name(l, m.Name), Version: m.Version, Description: ts.Description(l, m.Description),
 		Publisher: m.Publisher, Homepage: m.Homepage, Clients: m.Clients, IconURL: catalogIconURL(s.rec.ID, e), Downloads: e.Downloads, DownloadsUpdatedAt: s.index.DownloadsUpdatedAt,
-		Tags: append([]string{}, e.Tags...), Contributes: m.Contributions(), Permissions: extension.ExplainIn(l, m)}
+		Tags: append([]string{}, ts.Tags(l, e.Tags)...), Kind: m.Kind(), PackMemberCount: len(m.ExtensionPack)}
 	verified := marketVerified(s.rec)
 	if verified {
 		if version, reason := e.LatestIncompatible(); reason != nil {
@@ -220,9 +259,9 @@ func (h *Manager) catalogItem(l i18n.Lang, s *marketState, e *extension.MarketEn
 	} else if err := h.cantRunHere(m); err != nil {
 		it.Problem = i18n.Localize(err, l)
 	}
-	cur := h.extensions.reg.GetExact(m.ID)
+	cur := lookup(m.ID)
 	if cur == nil && e.Replaces != "" {
-		if old := h.extensions.reg.GetExact(e.Replaces); old != nil && old.Record.Source == extension.SourceInstalled && old.Record.Origin == "market:"+s.rec.ID+"/"+e.Replaces {
+		if old := lookup(e.Replaces); old != nil && old.Record.Source == extension.SourceInstalled && old.Record.Origin == extension.MarketOrigin(s.rec.ID, e.Replaces) {
 			cur, it.RenameFrom = old, old.Record.ID
 		}
 	}
@@ -236,20 +275,18 @@ func (h *Manager) catalogItem(l i18n.Lang, s *marketState, e *extension.MarketEn
 		case cur.Record.BuiltinPredecessor:
 			it.Upgradable = it.Upgradable && cur.Record.VerifiedBuiltinPredecessor() && h.builtinMarketUpgrade(s.rec, e)
 		}
-		if cur.Record.Source == extension.SourceInstalled || it.Upgradable { // an upgrade keeps its settings: the address config: lines name (#8570)
-			it.Permissions = extension.ExplainWith(l, m, h.extensions.reg.SavedConfig(cur))
-		}
 	}
-	return it
+	return it, cur
 }
 
-// translatedWords are the names and descriptions of every translation an entry carries: the catalog's search finds
+// translatedWords are the names, descriptions and tags of every translation an entry carries: the catalog's search finds
 // an extension by them whatever the language shown.
 func translatedWords(ts extension.Translations) []string {
 	var out []string
 	for _, l := range i18n.Langs {
 		if t := ts[l]; t != nil {
 			out = append(out, t.Name, t.Description)
+			out = append(out, t.Tags...)
 		}
 	}
 	return out

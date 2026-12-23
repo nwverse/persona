@@ -2,10 +2,11 @@
 // also a card in that conversation (#5932, docs/assistant/inbox.md "Item actions"). The card is the suggestion as it was
 // handed in; the item says whether it can still be sent and how it ended, so nothing here is stored on the card.
 
-import { isDone, sameItem, type InboxItem } from "./inbox";
-import { scoped, type Scope } from "./current-assistant";
+import { isDone, type InboxItem } from "./inbox";
 import type { FeedItem } from "./feed";
 import type { InboxMention, InboxSuggestionAttempt } from "./inbox-events";
+
+export { conversationWrapUps, WRAP_UP_MAX, wrapUpItems } from "./wrap-ups";
 
 /** The card's body (assistant/inbox_handoff_card.go handoffCard). */
 export interface HandoffCardBody {
@@ -80,9 +81,6 @@ function handoffCardAttempt(card: HandoffCardBody, conversation: string, item: I
   return item?.suggestion_attempts?.find((a) => a.version === card.version && (!a.conversation || a.conversation.session_id === conversation));
 }
 
-/** How many "Wrap up" chips a conversation shows at most, newest hand-off first. */
-export const WRAP_UP_MAX = 2;
-
 /** What a "Wrap up" chip says besides its title: a reply waiting to be sent, another suggestion (a conclusion, an
  *  Agent to start) waiting to be confirmed, or nothing while the item is still being worked on. */
 export type WrapUpWait = "send" | "confirm" | undefined;
@@ -93,27 +91,4 @@ export function wrapUpWait(it: InboxItem): WrapUpWait {
   if (!s || s.target_stale) return undefined;
   if (it.suggestion_attempts?.some((a) => a.version === s.version)) return undefined;
   return s.kind === "reply" ? "send" : "confirm";
-}
-
-/** The open items handed to conversation sid, newest hand-off first: each gets a "Wrap up" chip over the composer.
- *  An item whose handling is done with no suggestion waiting has nothing left to wrap up: it stays in the Inbox,
- *  the one home of the request, and gets no chip. The items themselves, so the list compares equal while they do. */
-export function wrapUpItems(items: InboxItem[], sid: string): InboxItem[] {
-  const at = (it: InboxItem) => {
-    const h = [...(it.handoffs ?? [])].reverse().find((x) => x.session_id === sid);
-    return h ? Date.parse(h.at ?? "") || 0 : -1;
-  };
-  return items
-    .filter((it) => !isDone(it) && at(it) >= 0 && !(it.handling?.state === "done" && !it.suggestion))
-    .sort((a, b) => at(b) - at(a))
-    .slice(0, WRAP_UP_MAX);
-}
-
-/** The items the Wrap up entry counts and its tray draws (#24989): the Inbox's own rows plus any routed item only its
- *  history still holds, scoped to the assistant being shown, each item once, then wrapUpItems. The capsule row and the
- *  rows read the same list, so the number on the entry is what opening it shows. */
-export function conversationWrapUps(items: InboxItem[], history: InboxItem[], scope: Scope, sid: string): InboxItem[] {
-  const routed = history.filter((it) => !isDone(it) && !items.some((row) => sameItem(row, it)));
-  const rows = scoped(routed.length ? [...items, ...routed] : items, scope);
-  return wrapUpItems(rows.filter((row, i) => rows.findIndex((other) => sameItem(other, row)) === i), sid);
 }

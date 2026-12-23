@@ -1,3 +1,5 @@
+//go:build !hub_shard || hub_update
+
 package hub
 
 import (
@@ -400,7 +402,7 @@ func TestDevelopmentFailedRestoreRetainsRecovery(t *testing.T) {
 	u.rollback(p, "fixture: missing preimage")
 	// A refused retry of the same build also must not delete retained staging.
 	u.installCandidate(context.Background(), false, &update.Published{
-		Manifest: &update.Manifest{Build: p.ToBuild}, Development: p.Development})
+		Manifest: &update.Manifest{Build: p.ToBuild}, Development: p.Development}, nil)
 	// A normal startup must not discard material retained by a failed restore.
 	u.pruneDownloads(0)
 	for _, path := range []string{update.PendingPath(u.dir), update.DevelopmentAdoptionPath(u.dir), artifact} {
@@ -464,14 +466,4 @@ func TestDevelopmentCrashRecoveryFailureBlocksAttemptedBuild(t *testing.T) {
 			}
 		})
 	}
-}
-
-// Most startup fixtures expect recovery to complete without an error.
-func bootUpdater(t *testing.T, u *updater) bool {
-	t.Helper()
-	pending, err := u.boot()
-	if err != nil {
-		t.Fatal(err)
-	}
-	return pending
 }

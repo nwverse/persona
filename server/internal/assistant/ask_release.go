@@ -3,7 +3,7 @@ package assistant
 import (
 	"context"
 	"errors"
-	"slices"
+	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/proto"
@@ -18,7 +18,7 @@ import (
 // phone, no second push; its record is kept and its card made resumable as wait false does it (ask_later.go), so it
 // outlives a restart; the call returns saying the answer comes later as a message, and the turn ends, letting the
 // queued message in. A question lets go only once it has waited askReleaseAfter: a confirmation the owner answers
-// within a minute or two keeps its turn.
+// within a minute or two keeps its turn. An internal question nobody reviewed lets go at once (releaseUnreviewed).
 
 // askReleaseAfter is how long a waiting ask_user keeps its turn while a message waits for its conversation: about as
 // long as a message from the system waits while the owner is talking there (ownerPresentFor). A variable for the
@@ -26,7 +26,7 @@ import (
 var askReleaseAfter = 2 * time.Minute
 
 // errReleased is what ask returns for an ask_user question that let go of its turn (releaseAsk).
-var errReleased = errors.New("the question no longer holds the turn: a message waits for the conversation")
+var errReleased = errors.New("the question no longer holds the turn")
 
 // resumableMarker is a store that marks a pending card as outliving a restart (db.DB); one without it keeps no cards.
 type resumableMarker interface {
@@ -79,7 +79,7 @@ func (q *question) holdsTurn() bool {
 // releaseAsk has q, an ask_user a call waits on, let go of its turn: its record is kept first and its card made
 // resumable (a card whose end could reach nobody after a restart does not stop being waited on), then it is a
 // question asked without waiting and the call returns (errReleased). false when it stays as it was: it was answered
-// or taken back meanwhile, at most askLaterMax questions are out without waiting already, or its card could not be
+// or taken back meanwhile, at most askround.AskLaterMax questions are out without waiting already, or its card could not be
 // kept; the message then waits behind the turn as before.
 func (s *Service) releaseAsk(ctx context.Context, q *question) bool {
 	s.questions.mu.Lock()
@@ -141,41 +141,47 @@ func (s *Service) releaseAsk(ctx context.Context, q *question) bool {
 		s.show(shown) // the apps and the hub learn it is resumable now; no second push
 	}
 	s.publish(context.WithoutCancel(ctx))
-	s.logf("ask_user %s: no longer holds the turn of %s: a message waits for it; its answer comes as a message", ix.ID, short(ix.SessionID))
+	s.logf("ask_user %s: no longer holds the turn of %s; its answer comes as a message", ix.ID, short(ix.SessionID))
 	return true
+}
+
+// releaseUnreviewed has the internal question id let go of its turn once it is back in the owner's app because nobody
+// could review it or its hold ran out: nothing rings for it, so nobody may look for hours. Its answer then comes as a
+// message. One that cannot be kept that way ends unanswered instead; one asked without waiting holds no turn.
+func (s *Service) releaseUnreviewed(id string) {
+	waiting := func() *question {
+		s.questions.mu.Lock()
+		defer s.questions.mu.Unlock()
+		if q := s.questions.m[id]; q != nil && q.holdsTurn() {
+			return q
+		}
+		return nil
+	}
+	if q := waiting(); q != nil && !s.releaseAsk(context.Background(), q) && waiting() == q {
+		_ = s.resolveRemembered(id, proto.Resolution{Dismiss: true, Reason: "internal_reviewer_unavailable"}, false)
+	}
 }
 
 // keepAskLater adds ix's record to those of the questions asked without waiting (ask_later.go), as askLaterStart does.
 func (s *Service) keepAskLater(ctx context.Context, ix proto.Interaction) error {
 	b := &s.askLaters
 	s.loadAskLater(ctx) // the ones a manager before this one left go back first: this read must not stand in for theirs
-	b.mu.Lock()
-	defer b.mu.Unlock()
+	b.Lock()
+	defer b.Unlock()
 	if !s.loadAskLaterLocked(ctx) {
 		return errors.New("the questions asked without waiting can't be read")
 	}
-	if len(b.list) >= askLaterMax {
+	full, err := askround.Add(ctx, s, b, askround.AskLater{Interaction: ix})
+	if full {
 		return errors.New("too many questions are out without waiting")
 	}
-	b.list = append(b.list, askLater{Interaction: ix})
-	if err := s.saveAskLaterLocked(ctx); err != nil {
-		b.list = slices.DeleteFunc(b.list, func(a askLater) bool { return a.Interaction.ID == ix.ID })
-		return err
-	}
-	return nil
+	return err
 }
 
 // forgetAskLater drops the record of question id, one that did not let go of its turn after all.
 func (s *Service) forgetAskLater(ctx context.Context, id string) {
 	b := &s.askLaters
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	n := len(b.list)
-	b.list = slices.DeleteFunc(b.list, func(a askLater) bool { return a.Interaction.ID == id })
-	if len(b.list) == n {
-		return
-	}
-	if err := s.saveAskLaterLocked(context.WithoutCancel(ctx)); err != nil {
-		s.logf("ask_user %s: forget its record: %v", id, err)
-	}
+	b.Lock()
+	defer b.Unlock()
+	_, _ = askround.Forget(context.WithoutCancel(ctx), s, b, id)
 }

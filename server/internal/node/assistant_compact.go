@@ -1,21 +1,23 @@
 package node
 
 import (
-	"bufio"
 	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/compat"
+	"github.com/nwverse/persona/server/internal/compaction"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/node/compactbeforeinput"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 // The user compacting an assistant conversation (docs/assistant/assistant.md "Manual compaction"): /compact to claude, the way an idle
@@ -33,23 +35,30 @@ const assistantCompactTimeout = 10 * time.Minute
 // process was replaced/exited or gained work during the scan; the caller then skips the kill and keeps the ordinary
 // in-place compaction path, so a message already delivered to the process is never lost to a strong kill (#24951
 // review).
-func (n *Node) takeWarmOverflowHeal(id string, p *assistantProc) (*assistantProc, bool) {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if n.procs[id] != p || !p.alive() || p.workingLocked() {
+func (n *Node) takeWarmOverflowHeal(id string, p *assistantProc) (taken *assistantProc, claimed bool) {
+	if p != nil && p.agent == "claude" && n.hasRunningSubagent(id) {
 		return nil, false
 	}
-	return n.takeAssistantLocked(id), true
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	defer func() { n.retireAuthority(claimed, taken, false) }() // after p's unlock defer: n->k (#33387)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if n.processes.Session(id) != p || !p.alive() || p.workingLocked() {
+		return nil, false
+	}
+	return n.takeAssistantLocked(id), true // named taken/claimed reach the retire defer after p unlock
 }
 
 // assistantCompact starts compacting conversation id, resuming its process when it is not running; with onlyRunning
 // (the hub compacting a meeting's room, #8253) it refuses not_running instead: a process that exited since the hub saw it
 // running is never started only to be compacted.
 func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool, origin ...string) (compactErr error) {
+	if err := n.awaitStateLoaded(ctx); err != nil {
+		return err
+	}
 	if n.runtimeAssistant(id) {
-		return n.assistantCompactRuntime(ctx, id, onlyRunning)
+		return n.assistantCompactRuntime(ctx, id, onlyRunning, origin...)
 	}
 	if !validID(id) {
 		return errors.New("invalid session id")
@@ -59,7 +68,7 @@ func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool
 		ctx, finish = n.beginExternalStartup(ctx, id)
 		defer finish()
 	}
-	defer n.assistantLife.lock(id)() // not while a send or a restore has this conversation's process (model_restore.go)
+	defer n.assistantExec().Life().Take(id)() // not while a send or a restore has this conversation's process (model_restore.go)
 	// As in assistantSend, a start after pruning the only, refused turn counts as starting only while it can still come up.
 	drop := func() {}
 	defer func() {
@@ -68,7 +77,7 @@ func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool
 		}
 	}()
 	n.mu.Lock()
-	p := n.procs[id]
+	p := n.processes.Session(id)
 	n.mu.Unlock()
 	if err := n.checkLiveAssistantDir(p); err != nil {
 		return err
@@ -147,8 +156,8 @@ func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool
 			return err
 		}
 		st, _ := n.state.get(id)
-		isGuest, isRoom, _, guestTools, infoCwd := n.guestSessionInfo(id, st.Cwd)
-		if isGuest && checkGuestTools(guestTools) != nil {
+		isGuest, isRoom, guestKind, guestTools, infoCwd := n.guestSessionInfo(id, st.Cwd)
+		if isGuest && checkGuestToolsForKind(guestKind, guestTools) != nil {
 			if isRoom {
 				return errRoomRecord
 			}
@@ -166,6 +175,9 @@ func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool
 		}
 		var agentKind string
 		if !proto.IsExternalLauncher(launcher) {
+			if err := n.ensureManaged(ctx, launcher); err != nil {
+				return err
+			}
 			var err error
 			agentKind, err = n.assistantAgent(ctx, launcher)
 			if err != nil {
@@ -180,15 +192,23 @@ func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool
 		// A guest (a meeting's room too) starts as on any resume: spawnClaude reads its tools and kind from its record
 		// (no built-in tools, strict MCP config, project setting sources, its own settings and profile), and
 		// spawnAssistant refuses one whose launcher runs another agent by now.
-		execution := modelExecution{Source: st.ModelSource, Model: st.Model, Effort: st.ModelEffort, UseEffort: st.ModelFingerprint != "", Fingerprint: st.ModelFingerprint, IsMain: st.IsMain, MainCompactWindow: st.MainCompactWindow, ConfigDir: st.ConfigDir, SupervisionInstructions: st.SupervisionInstructions, SupervisionRole: st.SupervisionRole, Origin: st.Origin, OriginKnown: st.OriginKnown}
-		resolved, current, _ := n.assistantModelDecision(ctx, id)
+		execution := modelExecution{Source: st.ModelSource, Model: st.Model, Effort: st.ModelEffort, UseEffort: st.ModelFingerprint != "", Fingerprint: st.ModelFingerprint, IsMain: st.IsMain, MainCompactWindow: st.MainCompactWindow, ConfigDir: st.ConfigDir, SupervisionInstructions: st.SupervisionInstructions, SupervisionRole: st.SupervisionRole, StyleInstructions: st.StyleInstructions, Origin: st.Origin, OriginKnown: st.OriginKnown, Visitor: st.Visitor, FollowsSetting: st.FollowsSetting, PersistedModel: st.Model != "" && !isGuest && !st.Visitor}
+		resolved, current, answered := n.assistantModelDecision(ctx, id)
+		if !isGuest && current.Visitor && !st.Visitor && !n.isVisitorSession(id) {
+			return nodekit.ErrVisitorMismatch
+		}
+		execution.Visitor = !isGuest && (st.Visitor || n.isVisitorSession(id))
+		execution.IsMain = n.startsAsMain(id, execution.IsMain, current, answered) && !execution.Visitor
 		if current.OriginKnown {
 			execution.Origin, execution.OriginKnown = current.Origin, true
 		}
-		if !isGuest && !execution.OriginKnown {
+		if !isGuest && !execution.Visitor && !execution.OriginKnown {
 			// Cold compaction spawns directly rather than passing through assistantSend. Apply the same fail-closed
 			// boundary: a successful empty model answer and an older hub are not ordinary-origin attestations.
 			return errAssistantOriginUnknown
+		}
+		if execution.Visitor && (proto.IsExternalLauncher(launcher) || agentKind != "claude") {
+			n.logVisitorWithoutIsolation(id, cmp.Or(agentKind, launcher))
 		}
 		if proto.IsExternalLauncher(launcher) {
 			if resolved != launcher || current.External == nil {
@@ -210,9 +230,17 @@ func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool
 			if held := n.takeAssistant(id); held != nil {
 				stopAndWait([]*assistantProc{held})
 			}
-		} else if agentKind == "claude" && !isGuest && current.MainCompactWindow > 0 {
-			// An older or unavailable hub leaves the saved window in effect.
-			execution.MainCompactWindow = n.mainWindowOn(launcher, current.MainCompactWindow)
+		} else {
+			if execution.PersistedModel && execution.Model != "" {
+				n.sanitizePersistedModel(ctx, id, launcher, st, &execution, false, st.IsMain || st.FollowsSetting, "")
+			}
+			if execution.Effort != "" && validModesFor(agentKind, "", execution.Effort) != nil {
+				execution.Effort = ""
+			}
+			if agentKind == "claude" && !isGuest && current.MainCompactWindow > 0 {
+				// An older or unavailable hub leaves the saved window in effect.
+				execution.MainCompactWindow = n.mainWindowOn(launcher, current.MainCompactWindow)
+			}
 		}
 		if agentKind == "codex" {
 			if cwd, err = n.codexAssistantResumeDir(id, st); err != nil {
@@ -231,20 +259,31 @@ func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool
 		if current.SupervisionRoleResolved {
 			execution.SupervisionRole = current.SupervisionRole
 		}
+		// The manager's current tone card, when it says one (absent: the card the conversation ran with); never a
+		// guest's. The compacted conversation starts on it, so a card survives a compaction and a new one lands there.
+		if current.StyleResolved {
+			execution.StyleInstructions = current.StyleInstructions
+		}
+		if isGuest || execution.Visitor {
+			execution.StyleInstructions = ""
+		}
 		// It starts as a send would: in interactive Claude Code while the setting is on (#10058; tuiWanted leaves guests
 		// and plan mode in print mode), so neither the compaction nor the next message runs a process of the other kind.
-		execution.Interactive = current.Interactive
+		execution.Interactive = current.Interactive && !execution.Visitor
 		// The manager's current refresh role, read afresh (#12786): a main or lead conversation compacted cold
 		// starts with its proxy again (a new, empty one: the compacted prefix is captured anew), anything else
 		// without one.
 		execution.CacheKeepalive = current.CacheKeepalive
+		if execution.Visitor {
+			execution.SupervisionInstructions, execution.SupervisionRole, execution.CacheKeepalive, execution.MainCompactWindow = "", assistantwire.SupervisionRoleNone, nil, 0
+		}
 		if proto.IsExternalLauncher(launcher) {
 			execution.StartupContext = ctx
 		}
-		if st.Origin != execution.Origin || st.OriginKnown != execution.OriginKnown {
+		if st.Origin != execution.Origin || st.OriginKnown != execution.OriginKnown || (!st.Visitor && execution.Visitor) {
 			// Tool selection reads session state during spawn. Record the explicit decision before the process can start.
-			n.state.updateOrCreate(id, sessionState{Launcher: launcher, Cwd: cwd}, func(v *sessionState) bool {
-				v.Origin, v.OriginKnown = execution.Origin, execution.OriginKnown
+			n.state.updateOrCreate(id, sessionState{Launcher: launcher, Cwd: cwd, Visitor: execution.Visitor}, func(v *sessionState) bool {
+				v.Origin, v.OriginKnown, v.Visitor = execution.Origin, execution.OriginKnown, v.Visitor || execution.Visitor
 				v.Cwd = cmp.Or(v.Cwd, cwd)
 				return true
 			})
@@ -268,10 +307,12 @@ func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool
 		if p, err = n.spawnAssistant(id, cwd, launcher, agentKind == "codex" || n.transcriptPath(id) != "", false, execution); err != nil {
 			return err
 		}
-		if st.SupervisionInstructions != execution.SupervisionInstructions || st.SupervisionRole != execution.SupervisionRole {
+		if st.SupervisionInstructions != execution.SupervisionInstructions || st.SupervisionRole != execution.SupervisionRole ||
+			st.StyleInstructions != execution.StyleInstructions {
 			n.state.updateOrCreate(id, sessionState{Launcher: launcher, Cwd: cwd}, func(v *sessionState) bool {
 				v.SupervisionInstructions = execution.SupervisionInstructions
 				v.SupervisionRole = execution.SupervisionRole
+				v.StyleInstructions = execution.StyleInstructions
 				v.Cwd = cmp.Or(v.Cwd, cwd)
 				return true
 			})
@@ -287,6 +328,22 @@ func (n *Node) assistantCompact(ctx context.Context, id string, onlyRunning bool
 		return err
 	}
 	return finishExternalStartup(ctx)
+}
+
+// startsAsMain reports whether a start the manager may not decide for (a cold compaction, lost-task recovery) starts
+// conversation id as the main conversation. The manager's own answer (one with origin_known) decides, and its word
+// that the conversation is not the main one forgets what is kept for it. Without one (no answer, or an empty one such
+// as a refusal's), the stored state's mark, or a write boundary kept for its replacement (launchWritePolicy), which
+// only the main conversation's process leaves, in memory or in the record of protected starts
+// (write_boundary_starts.go), says it is: otherwise the start would leave the main conversation's write boundary out.
+func (n *Node) startsAsMain(id string, stored bool, current modelExecution, answered bool) bool {
+	if answered && current.OriginKnown { // the manager's own answer goes first, over a stored mark
+		if !current.IsMain {
+			n.forgetWriteLaunchKept(id)
+		}
+		return current.IsMain
+	}
+	return stored || current.IsMain || n.hasWriteLaunchKept(id)
 }
 
 // compactAssistantProc starts an in-place compaction while assistantLife is held.
@@ -321,6 +378,63 @@ func (n *Node) compactAssistantProc(ctx context.Context, p *assistantProc, start
 	}
 	n.logger.Printf("assistant %s: compacting in place", short(id))
 	return nil
+}
+
+// explicitCompactBeforeInput adapts compactbeforeinput.RunExplicit; the A2A short-deadline marker is node-private.
+func (n *Node) explicitCompactBeforeInput(ctx context.Context, p *assistantProc, text string, images []proto.Image) (bool, error) {
+	if _, a2a := ctx.Value(a2aIdleKey{}).(bool); a2a {
+		return false, nil
+	}
+	return compactbeforeinput.RunExplicit(ctx, &compactGate{n: n, p: p}, compactbeforeinput.NewRequest(p.id, text, images))
+}
+
+// compactGate adapts *Node/*assistantProc to compactbeforeinput.Gate; reads keep the p.mu -> p.cx.mu order.
+type compactGate struct {
+	n *Node
+	p *assistantProc
+}
+
+func (g *compactGate) View() compactbeforeinput.View {
+	p := g.p
+	p.mu.Lock()
+	v := compactbeforeinput.NewView(p.agent).WithContext(p.context, p.declaredWindow).
+		WithProcess(p.busy, p.compacting, p.manual, p.releaseCompaction, slices.ContainsFunc(p.written, p.holdsLocked))
+	if p.cx != nil {
+		p.cx.mu.Lock()
+		v = v.WithTurn(p.cx.turnID, len(p.cx.asks))
+		p.cx.mu.Unlock()
+	}
+	p.mu.Unlock()
+	return v
+}
+
+func (g *compactGate) Compacting() bool {
+	g.p.mu.Lock()
+	defer g.p.mu.Unlock()
+	return g.p.compacting
+}
+
+func (g *compactGate) Exited() <-chan struct{}          { return g.p.exited }
+func (g *compactGate) Logf(format string, args ...any)  { g.n.logf(format, args...) }
+func (g *compactGate) ShortID(id string) string         { return short(id) }
+func (g *compactGate) ContextUse(id string) (int, int)  { return g.n.contextUse(id) }
+func (g *compactGate) CompactionTimeout() time.Duration { return assistantCompactTimeout }
+func (g *compactGate) IdleWait() time.Duration          { return g.n.idleCompactWait }
+func (g *compactGate) StartCompaction(ctx context.Context, at time.Time, origin string) error {
+	return g.n.compactAssistantProc(ctx, g.p, at, origin)
+}
+func (g *compactGate) Refusal(code, message string, data map[string]any) error {
+	return refusal(code, message, data)
+}
+func (g *compactGate) CompactionOf(id string) *proto.Compaction {
+	st, _ := g.n.state.get(id)
+	return st.Compaction
+}
+func (g *compactGate) RecordIdleContext(id string, tokens int) {
+	g.n.recordIdleCompactionContext(id, tokens)
+}
+func (g *compactGate) ClaimIdleAttempt(id string, policy *assistantwire.IdleCompaction, now time.Time) bool {
+	return g.n.claimIdleCompactionAttempt(id, policy, now)
 }
 
 // setCompaction records where the user's compaction is at and pushes the session list.
@@ -468,7 +582,7 @@ func (n *Node) sweepCompactions() {
 		}
 		recordStart := st.Compaction.StartedAt
 		n.mu.Lock()
-		p := n.procs[id]
+		p := n.processes.Session(id)
 		n.mu.Unlock()
 		switch {
 		case p == nil || !p.alive():
@@ -485,7 +599,7 @@ func (n *Node) sweepCompactions() {
 
 // compactionInProgress reports whether the process is itself running a compaction: an idle compaction
 // (p.compacting), an explicit /compact (p.manual, whose end is reported on the turn result/boundary), or the
-// main-chat compaction before an idle release (p.releaseCompaction). Callers need not hold p.mu; the flags are
+// compaction before an idle release (p.releaseCompaction). Callers need not hold p.mu; the flags are
 // read under the lock.
 func (p *assistantProc) compactionInProgress() bool {
 	p.mu.Lock()
@@ -506,47 +620,68 @@ func (p *assistantProc) compactionGenerationMatches(startedAt time.Time) bool {
 }
 
 // claudeCompactionCanceled is the local command source emitted in stream-json by Claude Code 2.1.326 and 2.1.329.
-const claudeCompactionCanceled = "<local-command-stdout>Compaction canceled.</local-command-stdout>"
+const claudeCompactionCanceled = assistant.CompactCanceledMarker
 
 // compactFailure describes a /compact that ended without a boundary.
 func compactFailure(lang i18n.Lang, canceled, isError bool, result string, details ...string) string {
-	result = strings.TrimSpace(result)
-	if result == "" {
-		if isError {
-			if detail := strings.TrimSpace(strings.Join(details, " ")); detail != "" {
-				return snippet(detail)
-			}
-			return "压缩出错了"
-		}
-		if canceled {
-			return i18n.T(lang, "node-assistant-compact.canceled")
-		}
-		return "没有压缩：对话太短，或者 Claude Code 没有执行 /compact"
-	}
-	return snippet(result)
+	return assistant.CompactFailure(lang, canceled, isError, result, details...)
 }
 
 // ---- what a new main conversation is told about the old one ----
 
-const (
-	handoffSummaryMax = 12000 // characters of the compaction summary
-	handoffTurnMax    = 800   // characters of each recent message
-	handoffRecentMax  = 6000  // characters of the recent messages together
-	handoffTurns      = 12
-	handoffPageLimit  = 400
-)
+const handoffPageLimit = 400
 
-// HandoffTurn is one recent message of a conversation handed off: role user or assistant.
-type HandoffTurn struct {
-	Role string `json:"role"`
-	Text string `json:"text"`
+// HandoffTurn is the wire representation of a recent message. The node-free
+// shape and projection live in sessionexec/assistant.
+type HandoffTurn = assistant.HandoffTurn
+
+func recentTurns(items []proto.Item, after int, skipBackground bool) []HandoffTurn {
+	return assistant.RecentTurns(items, after, skipBackground)
 }
 
 // Handoff is what assistant.handoff reads from a conversation: its latest compaction summary ("" when it was never
 // compacted) and the messages after it, the newest last.
-type Handoff struct {
-	Summary string        `json:"summary"`
-	Recent  []HandoffTurn `json:"recent"`
+type Handoff = assistant.Handoff
+
+// handoffReference resolves a local file without reading its contents, even when the manager already has a summary.
+func (n *Node) handoffReference(id string) (string, string) {
+	id = n.resolveSessionAlias("assistant.handoff", id)
+	native := id
+	var path string
+	if conv := n.agyHandoffConversation(id); conv != "" {
+		native = conv
+		if localAgyCompactionRuntime(n.runtimes.ownerOf(id)) {
+			path = n.agyTranscriptFilePath(conv)
+			if !n.scopedTranscriptAllows(path) {
+				path = ""
+			}
+		}
+	} else {
+		if src, ok := n.codexSource(id); ok && src.thread != "" {
+			native = src.thread
+		} else if alias := n.runtimes.transcriptOf(id); alias != "" {
+			native = alias
+		} else if runtimeSessionID(id) {
+			if thread := n.runtimeCodexThreadOf(id); thread != "" {
+				native, id = thread, thread
+			}
+		}
+		if validID(native) || runtimeSessionID(id) {
+			path = n.transcriptPath(id)
+		}
+	}
+	if path == "" {
+		return native, ""
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return native, ""
+	}
+	defer f.Close()
+	if info, err := f.Stat(); err != nil || !info.Mode().IsRegular() {
+		return native, ""
+	}
+	return native, path
 }
 
 // assistantHandoff reads what a new main conversation should know of conversation id (docs/assistant/assistant.md
@@ -567,7 +702,7 @@ func (n *Node) assistantHandoff(ctx context.Context, id string, skipBackground b
 	if err != nil {
 		return Handoff{}, err
 	}
-	summary, at := lastCompactSummary(r)
+	summary, at := compaction.LastSummary(r)
 	r.Close()
 	f, err := n.file(id)
 	if err != nil {
@@ -575,101 +710,7 @@ func (n *Node) assistantHandoff(ctx context.Context, id string, skipBackground b
 	}
 	n.refresh(id, f)
 	page, _, _ := f.Page(0, handoffPageLimit)
-	return Handoff{Summary: clipHandoff(summary, handoffSummaryMax), Recent: recentTurns(page, at, skipBackground)}, nil
-}
-
-// lastCompactSummary is the summary of a transcript's last compaction (Claude Code's JSONL or a Codex rollout) and
-// its line (1-based; 0 when it was never compacted).
-func lastCompactSummary(r io.Reader) (summary string, at int) {
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 64*1024), 64*1024*1024)
-	for seq := 1; sc.Scan(); seq++ {
-		if s, ok := compactSummary(sc.Bytes()); ok {
-			summary, at = s, seq
-		}
-	}
-	return summary, at
-}
-
-// recentTurns are the text of the user's and the assistant's messages after line `after`, the newest last, within
-// handoffTurns messages and handoffRecentMax characters. With skipBackground, the messages of background rounds
-// (prompts.BackgroundRounds: supervision, follow-ups, patrols, other conversations' messages, task notices, and the
-// replies to them) are left out, so only the owner's own exchanges are carried.
-func recentTurns(items []proto.Item, after int, skipBackground bool) []HandoffTurn {
-	out := []HandoffTurn{}
-	var rounds prompts.BackgroundRounds
-	for _, it := range items {
-		if background := rounds.In(it); skipBackground && background {
-			continue
-		}
-		if it.Seq <= after || it.Kind != proto.KindText || (it.Role != "user" && it.Role != "assistant") {
-			continue
-		}
-		text := strings.TrimSpace(compat.StripContextBlocks(it.Text, "", true))
-		if text == "" {
-			continue
-		}
-		out = append(out, HandoffTurn{Role: it.Role, Text: clipHandoff(text, handoffTurnMax)})
-	}
-	if len(out) > handoffTurns {
-		out = out[len(out)-handoffTurns:]
-	}
-	total := 0
-	for i := len(out) - 1; i >= 0; i-- { // the newest are kept
-		total += len([]rune(out[i].Text))
-		if total > handoffRecentMax {
-			return out[i+1:]
-		}
-	}
-	return out
-}
-
-// compactSummary is the summary a transcript line carries: Claude Code's user line with isCompactSummary, or a
-// Codex rollout's compacted line.
-func compactSummary(line []byte) (string, bool) {
-	var e struct {
-		Type             string `json:"type"`
-		IsCompactSummary bool   `json:"isCompactSummary"`
-		Message          *struct {
-			Content json.RawMessage `json:"content"`
-		} `json:"message"`
-		Payload struct {
-			Message string `json:"message"`
-		} `json:"payload"`
-	}
-	if json.Unmarshal(line, &e) != nil {
-		return "", false
-	}
-	switch {
-	case e.Type == "user" && e.IsCompactSummary && e.Message != nil:
-		var s string
-		if json.Unmarshal(e.Message.Content, &s) == nil {
-			return strings.TrimSpace(s), true
-		}
-		var blocks []struct {
-			Type string `json:"type"`
-			Text string `json:"text"`
-		}
-		_ = json.Unmarshal(e.Message.Content, &blocks)
-		var b strings.Builder
-		for _, bl := range blocks {
-			if bl.Type == "text" {
-				b.WriteString(bl.Text)
-			}
-		}
-		return strings.TrimSpace(b.String()), true
-	case e.Type == "compacted" && strings.TrimSpace(e.Payload.Message) != "":
-		return strings.TrimSpace(e.Payload.Message), true
-	}
-	return "", false
-}
-
-func clipHandoff(s string, max int) string {
-	r := []rune(s)
-	if len(r) <= max {
-		return s
-	}
-	return string(r[:max]) + "…"
+	return Handoff{Summary: textfmt.ClipHandoffSummaryBytes(summary, textfmt.HandoffSummaryMaxBytes), Recent: recentTurns(page, at, skipBackground)}, nil
 }
 
 // assistantCompactCommand supplies configured instructions for explicit and idle Claude compactions. Automatic
@@ -683,8 +724,8 @@ func (n *Node) assistantCompactCommand(id string) string {
 }
 func (n *Node) assistantCompactInstructions(id string) string {
 	if n.peer != nil {
-		if instructions := n.assistantContext(id).CompactInstructions; instructions != "" {
-			return instructions
+		if p := n.assistantContext(id).CompactInstructions; p != nil && *p != "" {
+			return *p
 		}
 	}
 	st, _ := n.state.get(id)

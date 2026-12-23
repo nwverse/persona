@@ -5,7 +5,7 @@ import { registerHooks, stripTypeScriptTypes } from 'node:module';
 
 registerHooks({
   resolve(specifier, context, next) {
-    if (context.parentURL?.endsWith('.ets') && ['../core/OutboundSenders', '../core/SurfaceStream', '../core/ViewExpr', '../core/FeedTailProtocol'].includes(specifier)) {
+    if (context.parentURL?.endsWith('.ets') && ['../core/ChatDiagnostics', '../core/OutboundSenders', '../core/SurfaceStream', '../core/DecisionEvidenceState', '../core/ViewExpr', '../core/FeedTailProtocol', '../core/ExecutionPermission'].includes(specifier)) {
       return {url:new URL(specifier+'.ts',context.parentURL).href,shortCircuit:true};
     }
     if (context.parentURL?.endsWith('.ets') && specifier.startsWith('.')) {
@@ -71,11 +71,22 @@ test('a decision and a repeated copy of its round share one in-flight and one re
   const task=s.act('accept');assert.equal(s.feed.briefOutcome('accept',s.row),'busy');
   assert.equal(await s.feed.performBriefAction(copy,'accept',s.row,'accept',visible),false);
   release();assert.equal(await task,true);
-  assert.equal(s.calls.length,1);assert.deepEqual(s.calls[0].body,{asked_at:round});assert.equal(s.calls[0].path,'/api/v1/todos/todo%2Fa/accept?manager=work');
+  assert.equal(s.calls.length,1);assert.deepEqual(s.calls[0].body,{asked_at:round});assert.equal(s.calls[0].path,'/api/v1/tasks/todo%2Fa/accept?manager=work');
   assert.equal(s.feed.briefOutcome('accept',s.row),'recommended');
   const reopened=new AssistantFeedModel();await reopened.open(s.client,s.session,false);reopened.items=[copy];
   assert.equal(reopened.briefOutcome('accept',s.row),'recommended');assert.equal(await reopened.performBriefAction(copy,'accept',s.row,'complete',visible),false);
   assert.equal(reopened.briefOutcome('accept',{...s.row,asked_at:'next-round'}),'');
+});
+test('a recommendation recorded for later delivery stays pending on the briefing row',async()=>{
+  const s=await scenario(()=>({ok:true,delivered:'pending'}),{row:{outcome:'decide',recommend:'Yes'}});
+  assert.equal(await s.act('accept'),true);
+  assert.equal(s.feed.briefOutcome('accept',s.row),'recorded_pending');
+  assert.equal(s.feed.briefError('accept',s.row),'');
+  const waiting=await scenario(()=>{throw Object.assign(new Error('pending'),{status:202,resultPending:true});});
+  assert.equal(await waiting.act('accept'),false);
+  assert.equal(waiting.feed.briefOutcome('accept',waiting.row),'pending');
+  assert.equal(await waiting.act('accept'),false); assert.equal(waiting.calls.length,1);
+  assert.equal(await s.act('accept'),false); assert.equal(s.calls.length,1);
 });
 test('handled names the briefing manager, has no request body, and never sends a chat message',async()=>{
   const s=await scenario(()=>({ok:true}),{manager:'team / α'});assert.equal(await s.act('handled'),true);
@@ -86,12 +97,13 @@ test('handled names the briefing manager, has no request body, and never sends a
 });
 test('direct completion verifies a current writable decision and writes only done=true to its own task',async()=>{
   const todo={id:'todo/a',manager:'work',ask:{outcome:'decide',asked_at:round}};
-  const s=await scenario(({method})=>({todo:method==='GET'?todo:{...todo,done_at:round}}),{row:{outcome:'decide'}});
+  // H1: canonical /tasks detail/PATCH answers the {task} envelope (the strict fallback may answer {todo}).
+  const s=await scenario(({method})=>({task:method==='GET'?todo:{...todo,done_at:round}}),{row:{outcome:'decide'}});
   assert.equal(s.feed.canBriefAction(s.item,'accept',s.row,'accept'),false);
-  assert.equal(await s.act('complete'),true);assert.deepEqual(s.calls.map(c=>[c.method,c.path,c.body]),[['GET','/api/v1/todos/todo%2Fa?manager=work',{}],['PATCH','/api/v1/todos/todo%2Fa?manager=work',{done:true}]]);
+  assert.equal(await s.act('complete'),true);assert.deepEqual(s.calls.map(c=>[c.method,c.path,c.body]),[['GET','/api/v1/tasks/todo%2Fa?manager=work',{}],['PATCH','/api/v1/tasks/todo%2Fa?manager=work',{done:true}]]);
   assert.equal(s.feed.briefOutcome('accept',s.row),'completed');
   for(const changed of [{id:'wrong'},{manager:'other'},{can_write:false},{done_at:round},{done:true},{ask:{outcome:'decide',asked_at:'new'}},{ask:{outcome:'done',asked_at:round}}]){
-    const x=await scenario(()=>({todo:{...todo,...changed}}),{row:{outcome:'decide'}});assert.equal(await x.act('complete'),false);
+    const x=await scenario(()=>({task:{...todo,...changed}}),{row:{outcome:'decide'}});assert.equal(await x.act('complete'),false);
     assert.equal(x.calls.length,1);assert.equal(x.calls[0].method,'GET');
   }
   const plain=await scenario(()=>({ok:true}));assert.equal(await plain.act('complete'),false);assert.equal(plain.calls.length,0);
@@ -116,7 +128,7 @@ test('a known task on the same Hub uses its real manager repository; an unverifi
   const remote={async call(path,method,body,op,allow){assert.ok(allow());written.push([path,method,body]);return {ok:true}}};
   const foreign={profile:{id:s.group,manager:'other'},connected:true,connectionGeneration:()=>1,scope:()=>s.group+'/other',owns:(e,k)=>e===1 && k===s.group+'/other',repo:()=>remote,operationBlocked:()=>false};
   s.client.viewFor=async row=>{assert.equal(row.manager,'other');return foreign};
-  assert.equal(await s.act('accept'),true);assert.equal(written[0][0],'/api/v1/todos/todo%2Fa/accept?manager=other');
+  assert.equal(await s.act('accept'),true);assert.equal(written[0][0],'/api/v1/tasks/todo%2Fa/accept?manager=other');
   const hostile=await scenario(()=>({ok:true}),{row:{manager:'foreign'}});assert.equal(await hostile.act('accept'),false);assert.equal(hostile.calls.length,0);
 });
 
@@ -140,4 +152,11 @@ test('a receipt belongs to the task owner even when two managers use the same id
   s.client.todos=[second];assert.equal(s.feed.briefOutcome('accept',s.row),'');assert.equal(await s.act('accept'),true);
   s.client.todos=[first];assert.equal(s.feed.briefOutcome('accept',s.row),'accepted');assert.equal(await s.act('accept'),false);
   assert.deepEqual(written.map(x=>x[0]),['first','second']);
+});
+
+test('422 todo_accept_delivery_changed sets recheck_waiting without error and refreshes todos',async()=>{
+  const s=await scenario(()=>{throw Object.assign(new Error('delivery changed'),{status:422,code:'todo_accept_delivery_changed'})});
+  assert.equal(await s.act('accept'),false);
+  assert.equal(s.feed.briefOutcome('accept',s.row),'recheck_waiting');
+  assert.equal(s.feed.briefError('accept',s.row),'');
 });

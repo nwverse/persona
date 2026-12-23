@@ -367,7 +367,7 @@ func (e *env) builtinBinding(ctx context.Context, home string, j builtinJoin) (b
 		if j.hub == "" || j.code == "" {
 			return b, false, nil
 		}
-		c := &assistant.ManagerConfig{ID: assistantwire.AssistantID, Hub: b.Hub, Token: b.Token, Fingerprint: b.Fingerprint}
+		c := &managerconf.ManagerConfig{ID: assistantwire.AssistantID, Hub: b.Hub, Token: b.Token, Fingerprint: b.Fingerprint, FingerprintNext: b.FingerprintNext}
 		if probeToken(ctx, c) == nil {
 			return b, false, nil // the code stays unspent and runs out
 		}
@@ -384,8 +384,47 @@ func (e *env) builtinBinding(ctx context.Context, home string, j builtinJoin) (b
 	return b, err == nil, err
 }
 
+// builtinBinaryStale checks whether an active built-in manager service is running an outdated or deleted
+// executable relative to bin. Live process inspection (Linux /proc/<pid>/exe or macOS launchctl+lsof) takes
+// precedence when conclusive; otherwise it falls back to the recorded SHA-256 stamp of bin.
+func (e *env) builtinBinaryStale(ctx context.Context, home, bin, unitOrLabel, printOut string) (sum string, stale bool) {
+	stamp := managerconf.BuiltinServiceStamp(home)
+	var stampChanged, hasBin bool
+	sum, stampChanged, hasBin = update.BinaryStampChanged(stamp, bin)
+	var liveStale, liveCurrent bool
+	switch e.goos {
+	case "linux":
+		if out, err := e.systemctl(ctx, "show", "-p", "MainPID", "--value", unitOrLabel); err == nil {
+			if pid, perr := strconv.Atoi(strings.TrimSpace(out)); perr == nil && pid > 0 {
+				inspect := e.inspectPID
+				if inspect == nil {
+					inspect = update.InspectLinuxProcessExe
+				}
+				if exe, deleted, info, ok := inspect(pid); ok {
+					liveStale, liveCurrent = update.LinuxExecutableState(exe, deleted, info, bin, false)
+				}
+			}
+		}
+	case "darwin":
+		if pid, prog := update.ParseLaunchdRunningPID(printOut); pid > 0 {
+			if lsofOut, err := e.run(ctx, "/usr/sbin/lsof", "-a", "-p", strconv.Itoa(pid), "-d", "txt", "-F0fiDn"); err == nil {
+				liveStale, liveCurrent = update.LaunchdExecutableState(lsofOut, bin, prog)
+			}
+		}
+	}
+	switch {
+	case liveStale:
+		return sum, true
+	case liveCurrent:
+		return sum, false
+	default:
+		return sum, hasBin && stampChanged
+	}
+}
+
 // builtinService writes the built-in manager's unit (or agent) and makes sure it runs: started when it was not,
-// restarted when the unit changed or bounce says so (a new binding), else left running.
+// restarted when the unit changed, bounce says so (a new binding), or its binary changed / running executable was
+// replaced or deleted, else left running.
 func (e *env) builtinService(ctx context.Context, home, bin string, bounce bool) error {
 	id := assistantwire.AssistantID
 	switch e.goos {
@@ -404,11 +443,22 @@ func (e *env) builtinService(ctx context.Context, home, bin string, bounce bool)
 			}
 		}
 		_, activeErr := e.systemctl(ctx, "is-active", "--quiet", unit)
+		moved := programSwitch("the unit", string(before), bin)
+		binSum, binStale := "", false
+		if activeErr == nil {
+			binSum, binStale = e.builtinBinaryStale(ctx, home, bin, unit, "")
+		} else {
+			binSum, _ = update.FileSHA256(bin)
+		}
 		steps := [][]string{{"daemon-reload"}, {"enable", unit}}
 		what := "running already, left as it was"
 		switch {
 		case activeErr != nil:
 			steps, what = append(steps, []string{"restart", unit}), "started"
+		case changed && moved != "":
+			steps, what = append(steps, []string{"restart", unit}), "restarted"
+		case binStale:
+			steps, what = append(steps, []string{"restart", unit}), managerconf.BuiltinRestartedNewVersion
 		case changed || bounce:
 			steps, what = append(steps, []string{"restart", unit}), "restarted"
 		}
@@ -417,7 +467,8 @@ func (e *env) builtinService(ctx context.Context, home, bin string, bounce bool)
 				return fmt.Errorf("systemctl --user %s failed: %s", strings.Join(step, " "), firstLine(out+" "+err.Error()))
 			}
 		}
-		fmt.Fprintf(e.stdout, "Service: systemd user unit %s, %s%s.\n  Log: journalctl --user -u %s -f\n", unit, what, programSwitch("the unit", string(before), bin), unit)
+		update.WriteBinaryStamp(managerconf.BuiltinServiceStamp(home), binSum)
+		fmt.Fprintf(e.stdout, "Service: systemd user unit %s, %s%s.\n  Log: journalctl --user -u %s -f\n", unit, what, moved, unit)
 		if e.user != "" && !fileExists("/var/lib/systemd/linger/"+e.user) {
 			fmt.Fprintf(e.stdout, "  Linger is off: it stops when you log out. sudo loginctl enable-linger %s keeps it running\n", e.user)
 		}
@@ -440,7 +491,14 @@ func (e *env) builtinService(ctx context.Context, home, bin string, bounce bool)
 			}
 		}
 		domain := "gui/" + strconv.Itoa(e.uid)
-		_, loadedErr := e.run(ctx, "launchctl", "print", domain+"/"+label)
+		printOut, loadedErr := e.run(ctx, "launchctl", "print", domain+"/"+label)
+		moved := programSwitch("the agent", string(before), bin)
+		binSum, binStale := "", false
+		if loadedErr == nil {
+			binSum, binStale = e.builtinBinaryStale(ctx, home, bin, label, printOut)
+		} else {
+			binSum, _ = update.FileSHA256(bin)
+		}
 		what := "running already, left as it was"
 		switch {
 		case changed || loadedErr != nil:
@@ -449,13 +507,21 @@ func (e *env) builtinService(ctx context.Context, home, bin string, bounce bool)
 				return fmt.Errorf("launchctl bootstrap failed: %s", firstLine(out+" "+err.Error()))
 			}
 			what = "started"
+			if loadedErr == nil && binStale && moved == "" {
+				what = managerconf.BuiltinRestartedNewVersion
+			}
+		case binStale:
+			if out, err := e.run(ctx, "launchctl", "kickstart", "-k", domain+"/"+label); err != nil {
+				return fmt.Errorf("launchctl kickstart failed: %s", firstLine(out+" "+err.Error()))
+			}
+			what = managerconf.BuiltinRestartedNewVersion
 		case bounce:
 			if out, err := e.run(ctx, "launchctl", "kickstart", "-k", domain+"/"+label); err != nil {
 				return fmt.Errorf("launchctl kickstart failed: %s", firstLine(out+" "+err.Error()))
 			}
 			what = "restarted"
 		}
-		moved := programSwitch("the agent", string(before), bin)
+		update.WriteBinaryStamp(managerconf.BuiltinServiceStamp(home), binSum)
 		fmt.Fprintf(e.stdout, "Service: launchd agent %s, %s%s; it runs whenever you are logged in.\n  Log: %s\n", label, what,
 			moved, filepath.Join(managerconf.DefaultDir(home), "manager.log"))
 		if moved != "" {
@@ -474,7 +540,7 @@ func cmdUninstallBuiltin(ctx context.Context, e *env, args []string) error {
 			return errUsage
 		}
 	}
-	if err := e.removeService(ctx, &assistant.ManagerConfig{ID: assistantwire.AssistantID}); err != nil {
+	if err := e.removeService(ctx, &managerconf.ManagerConfig{ID: assistantwire.AssistantID}); err != nil {
 		return err
 	}
 	fmt.Fprintf(e.stdout, "Its binding and its data stay (%s). While the hub has assistant.mode service nothing runs the "+
@@ -853,8 +919,8 @@ func (w *binaryWatch) waitIdle(ctx context.Context, target os.FileInfo, idle fun
 				go func(ch chan<- idleAnswer, most time.Duration) {
 					pctx, cancel := context.WithTimeout(ctx, most)
 					defer cancel()
-					ok, busy := p(pctx)
-					ch <- idleAnswer{ok, busy}
+					report := p(pctx)
+					ch <- idleAnswer{report.Idle(), report.Reason()}
 				}(asked, idleCheck) // read here: the check may outlive this wait
 			}
 			why = noAnswer
@@ -926,6 +992,41 @@ func (w *binaryWatch) prepareExitForNew(ctx context.Context) bool {
 	return true
 }
 
+// execHotHandover validates the replacement binary and execs it in place carrying PERSONA_MANAGER_HANDOVER=spec.
+// Returning an error triggers RunParentHandover's automatic TakeBack so the parent resumes with zero 503s.
+func (w *binaryWatch) execHotHandover(ctx context.Context, env []string, spec string) error {
+	if restart == nil {
+		return errors.New("in-place exec restart unavailable")
+	}
+	fi, err := os.Stat(w.path)
+	switch {
+	case ctx.Err() != nil:
+		return ctx.Err()
+	case !w.confirmedReplacement(ctx):
+		return errors.New("replacement binary not confirmed")
+	case err != nil:
+		return fmt.Errorf("new binary %s unavailable: %w", w.path, err)
+	case sameFile(fi, w.seen):
+		return fmt.Errorf("binary %s unchanged", w.path)
+	case w.loopGuarded(fi):
+		w.seen = fi
+		return fmt.Errorf("restart onto %s blocked by restart-loop guard", w.path)
+	}
+	if err := checkBinary(ctx, w.path); err != nil {
+		if ctx.Err() == nil {
+			w.seen = fi
+		}
+		return fmt.Errorf("new binary %s failed check: %w", w.path, err)
+	}
+	w.recordRestartAttempt(fi)
+	fmt.Fprintf(w.out, "%s: hot-handover exec onto new %s (%s)\n", w.prefix(), w.path, spec)
+	if err := restart(assistantwire.WithHandoverEnv(env, spec)); err != nil {
+		w.seen = fi
+		return fmt.Errorf("hot-handover exec %s: %w", w.path, err)
+	}
+	return nil
+}
+
 // restartOnNew starts this process again in place on the new file (the manager stopped). It checks the file once
 // more first; a file that does not run then, or an exec that fails, leaves it running the code it has (RunBuiltin
 // runs the manager again), and that file is not tried again. Tests (restart nil): as though it had started again.
@@ -970,7 +1071,7 @@ func BindBuiltin(ctx context.Context, home, hub string, code func(context.Contex
 	b, err := managerconf.ReadBinding(home)
 	switch {
 	case err == nil:
-		c := &assistant.ManagerConfig{ID: assistantwire.AssistantID, Hub: b.Hub, Token: b.Token, Fingerprint: b.Fingerprint}
+		c := &managerconf.ManagerConfig{ID: assistantwire.AssistantID, Hub: b.Hub, Token: b.Token, Fingerprint: b.Fingerprint, FingerprintNext: b.FingerprintNext}
 		if probeToken(ctx, c) == nil {
 			return false, nil
 		}

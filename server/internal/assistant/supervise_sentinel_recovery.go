@@ -145,11 +145,7 @@ func (s *Service) loadSentinelRecovery(ctx context.Context) sentinelRecoveryDoc 
 // mutateSentinelDoc instead.
 func (s *Service) saveSentinelRecovery(ctx context.Context, doc sentinelRecoveryDoc) {
 	if st := s.store(); st != nil {
-		cctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		defer cancel()
-		if err := st.PutSetting(cctx, sentinelRecoveryKey, doc); err != nil {
-			s.logf("sentinel recovery: save budget: %v", err)
-		}
+		s.tasks.turns.judging.LogErr(s.tasks.turns.judging.DetachPut(ctx, 5*time.Second, st, sentinelRecoveryKey, doc), s.logf, "sentinel recovery: save budget: %v")
 		return
 	}
 	// Storeless fallback: publish the document through the atomic pointer. Production writes reach here only
@@ -485,7 +481,7 @@ func (s *Service) dispatchSentinelNudge(sweepCtx context.Context, t Todo, d sent
 	// Shutdown drain has set stopping and is about to wait on sentinelWg (writer_lease.go). The Add must happen
 	// under the same lock the drain fences on before Wait; a dispatch that observes stopping here must not Add,
 	// otherwise Add can race Wait's zero counter and panic ("Add called concurrently with Wait") during shutdown
-	// (#19627 ARK R11 P3, inline 4814060761; same guard as relay_presence.go).
+	// (#19627 ARK R11 P3, inline 4814060761; same guard as relay_drain.go).
 	if s.stopping.Load() {
 		b.sentinelInflightMu.Unlock()
 		return
@@ -500,9 +496,9 @@ func (s *Service) dispatchSentinelNudge(sweepCtx context.Context, t Todo, d sent
 			delete(b.sentinelInflight, t.ID)
 			b.sentinelInflightMu.Unlock()
 		}()
-		// Detach from the sweep's context: the loop's context is tied to manager lifetime, while a resume is allowed
-		// its own multi-minute budget exactly like the background offline-resume path in sendTaskInput.
-		s.deliverSentinelNudge(context.WithoutCancel(sweepCtx), t, d)
+		nctx, cancel := s.tasks.turns.judging.Ctx(context.WithoutCancel(sweepCtx))
+		defer cancel()
+		s.deliverSentinelNudge(nctx, t, d)
 	}()
 }
 

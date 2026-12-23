@@ -30,6 +30,8 @@ extension AppModel {
 
 /// Where a hub link leads in the app (#2696, HubPageLink): which paired group it is a page of, and the key it opens.
 extension AppModel {
+    private static let sessionPrefixMinimum = 6
+
     /// Every address `group`'s hubs are known by: what was paired, where the socket is, the mesh's endpoints and the
     /// hub's `public_url` (the one its links are written with, often not the address this device uses).
     func hubAddresses(_ group: String) -> [URL] {
@@ -78,9 +80,40 @@ extension AppModel {
         let sessions = sessionsByMachine[MachineRef(group: group, id: machine)] ?? []
         if !sessions.contains(where: { $0.sessionID == session }) {
             let matches = sessions.filter { $0.sessionID.hasPrefix(session) }
-            if session.count >= 6, matches.count == 1 { return SessionKey(group: group, machineID: machine, sessionID: matches[0].sessionID) }
+            if session.count >= Self.sessionPrefixMinimum, matches.count == 1 { return SessionKey(group: group, machineID: machine, sessionID: matches[0].sessionID) }
         }
         return SessionKey(group: group, machineID: machine, sessionID: session)
+    }
+
+    /// A short link can name an archive absent from the active list. Resolve its identity before opening the transcript
+    /// so the history request and any message jump use the full ID.
+    func openLinkedAgent(_ key: SessionKey, item: String?) {
+        let id = key.sessionID
+        guard latest(key) == nil, id.count >= Self.sessionPrefixMinimum, UUID(uuidString: id) == nil,
+              !id.contains("/"), let api = api(key.group) else {
+            openLinked(key, item: item)
+            return
+        }
+        archivedLinkLookup?.cancel()
+        archivedLinkLookup = Task {
+            var row: Session?
+            if api.sessionLookup {
+                row = try? await api.sessionListDetailAnswer(key, title: "", includingArchived: true).row
+            }
+            if row == nil, !Task.isCancelled,
+               let archives = try? await api.archivedAgents(machine: key.machineID) {
+                row = Self.archivedLinkMatch(key, in: archives)
+            }
+            guard !Task.isCancelled else { return }
+            archivedLinkLookup = nil
+            if let row, row.isArchivedAgent { holdArchivedAgent(row) }
+            openLinked(row?.key ?? key, item: item)
+        }
+    }
+
+    static func archivedLinkMatch(_ key: SessionKey, in rows: [Session]) -> Session? {
+        let matches = rows.filter { $0.isArchivedAgent && $0.machineRef == key.machineRef && $0.sessionID.hasPrefix(key.sessionID) }
+        return matches.first { $0.sessionID == key.sessionID } ?? (matches.count == 1 ? matches.first : nil)
     }
 
     /// The key of a Persona conversation a link names (`/persona/<id>`): the session of that id in the group's lists, else
@@ -96,6 +129,8 @@ extension AppModel {
     /// Opens a chat a link leads to, at `item` when it names one: a Persona conversation in the Persona tab, an agent's
     /// in Agents (as a notification does).
     func openLinked(_ key: SessionKey, item: String?) {
+        archivedLinkLookup?.cancel()
+        archivedLinkLookup = nil
         messageJump = item.map { MessageJump(key: key, item: $0) }
         if session(key)?.assistant == true || key == assistantMain {
             openAssistantConversation(key)
@@ -145,7 +180,7 @@ extension AppModel {
         #endif
         switch page {
         case .agent(let machine, let session, let item):
-            openLinked(linkedSession(group, machine: machine, session: session), item: item)
+            openLinkedAgent(linkedSession(group, machine: machine, session: session), item: item)
         case .conversation(let id, let item):
             guard let key = linkedConversation(group, id: id) else { return nil }
             openLinked(key, item: item)
@@ -159,7 +194,7 @@ extension AppModel {
         case .knowledgeEntry(let kind, let id):
             guard hubLevel else { return nil }
             return .sheet(.knowledge(KBEntry(kind: kind, id: id, name: id, relevance: 0)))
-        case .machine(let id):
+        case .machine(let id), .machineTerminal(let id):
             return .sheet(.machine(MachineRef(group: group, id: id)))
         case .extensionPage(let ext, let ui, let state):
             return openExtension(ExtensionSystemLink(owner: ext, ui: ui, group: group, state: state)) ? .opened : nil
@@ -168,7 +203,7 @@ extension AppModel {
         #if os(iOS)
         case .machines:
             showShellPage(.machines)
-        case .persona, .newConversation, .inbox, .inboxItem, .inboxHistory, .todos, .knowledge, .settings:
+        case .persona, .newConversation, .inbox, .inboxItem, .inboxHistory, .todos, .todosCalendar, .knowledge, .settings:
             guard hubLevel else { return nil }
             openHubLevel(page)
         #else
@@ -199,12 +234,14 @@ extension AppModel {
         case .inboxHistory(let focus):
             openInboxHistory(focus: focus)
         #if os(iOS)
-        case .todos:
-            // To-dos split (#24893): its page is Tasks, where what needs the owner is, as `/todos` opens on the web
-            if TodosSplit.isOn(features: hubFeatures) {
-                TodosSurfaceRequest.shared.open(.core) { showShellPage(.todos) }
-            } else {
+        case .todos, .todosCalendar:
+            if !TodosSplit.isOn(in: self) {
                 showShellPage(.todos)
+            } else if page == .todosCalendar {
+                TodosSurfaceRequest.shared.openCalendar { showShellPage(.todos) }
+            } else {
+                // A plain /todos link opens Tasks, where the work that needs the owner is.
+                TodosSurfaceRequest.shared.open(.core) { showShellPage(.todos) }
             }
         case .knowledge:
             showShellPage(.knowledge)
@@ -233,7 +270,14 @@ extension AppModel {
         case "agents": [.agents]
         case "appearance": [.appearance]
         case "channels": [.channels] + (item.map { [.channel($0)] } ?? [])
-        case "connectors": item.map { [.connector($0)] } ?? []
+        case "connectors":
+            switch item {
+            case "mail": [.mail()]
+            case "feishu": [.feishu()]
+            case "feishu-bot": [.feishuBot]
+            case let id?: [.connector(id)]
+            case nil: []
+            }
         case "sources": [.inboxSources]
         case "extensions": [.plugins]
         case "notifications": [.notifications]

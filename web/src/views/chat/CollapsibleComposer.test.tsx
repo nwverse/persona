@@ -3,8 +3,11 @@ import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ComposerSurfaceContext } from "../../lib/composer-collapse";
+import { fromDraftImage, setComposerImages } from "../../lib/composer-images";
+import { addComposerPasted, getComposerPasted, removeComposerPasted } from "../../lib/composer-pasted";
 import { sendDraft, storeDraft } from "../../lib/drafts";
-import { CollapsibleComposer, EXPAND_COMPOSER_EVENT } from "./CollapsibleComposer";
+import { EXPAND_COMPOSER_EVENT } from "../../core/ui-contracts";
+import { CollapsibleComposer } from "../shell/chat/CollapsibleComposer";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -88,6 +91,52 @@ describe("CollapsibleComposer", () => {
       window.dispatchEvent(new Event(EXPAND_COMPOSER_EVENT));
     });
     expect(host.querySelector("[data-composer-collapsed-bar]")).toBeNull();
+  });
+
+  it("renders the optional modelSummary only inside the collapsed bar (#26163)", () => {
+    act(() => {
+      root.render(
+        <ComposerSurfaceContext.Provider value="split">
+          <CollapsibleComposer
+            draftKey="m1/s1"
+            isEmptyWelcome={false}
+            placeholder="Send"
+            modelSummary={<span data-collapsed-model="test">Codex · GPT-5.5</span>}
+          >
+            {() => <textarea data-testid="box" />}
+          </CollapsibleComposer>
+        </ComposerSurfaceContext.Provider>,
+      );
+    });
+    const bar = host.querySelector("[data-composer-collapsed-bar]")!;
+    const summary = bar.querySelector("[data-collapsed-model='test']");
+    expect(summary).not.toBeNull();
+    expect(summary?.textContent).toContain("GPT-5.5");
+
+    // Expanding removes the collapsed bar (and its summary); the expanded composer owns the full ModelPill.
+    act(() => {
+      (bar as HTMLButtonElement).click();
+    });
+    expect(host.querySelector("[data-composer-collapsed-bar]")).toBeNull();
+    expect(host.querySelector("[data-collapsed-model='test']")).toBeNull();
+  });
+
+  it("does not render a modelSummary on the always-expanded desktop surface", () => {
+    act(() => {
+      root.render(
+        <ComposerSurfaceContext.Provider value="normal">
+          <CollapsibleComposer
+            draftKey="m1/s1"
+            isEmptyWelcome={false}
+            modelSummary={<span data-collapsed-model="test">Codex · GPT-5.5</span>}
+          >
+            {() => <textarea data-testid="box" />}
+          </CollapsibleComposer>
+        </ComposerSurfaceContext.Provider>,
+      );
+    });
+    expect(host.querySelector("[data-composer-collapsed-bar]")).toBeNull();
+    expect(host.querySelector("[data-collapsed-model='test']")).toBeNull();
   });
 
   it("never auto-collapses on normal desktop view, and auto-collapses after idle timeout in mobile/split when empty while protecting unsaved text", () => {
@@ -294,5 +343,65 @@ describe("CollapsibleComposer", () => {
     });
     expect(pane1.querySelector("[data-composer-collapsed-bar]")).toBeNull();
     expect(pane2.querySelector("[data-composer-collapsed-bar]")).not.toBeNull();
+  });
+
+  it("stays expanded on narrow switches when a session holds pending images or pasted blocks, while honoring manual collapse", () => {
+    URL.createObjectURL ??= () => "blob:collapsible/1";
+    URL.revokeObjectURL ??= () => {};
+    stubMedia(true);
+    const imgKey = "m1/with-img";
+    const emptyKey = "m1/empty-chat";
+    const pastedKey = "m1/with-pasted";
+    const img = fromDraftImage({ name: "photo.png", mime: "image/png", data: btoa("img") });
+    setComposerImages(imgKey, [img]);
+    addComposerPasted(pastedKey, "Large pasted snippet");
+    try {
+      act(() => {
+        root.render(
+          <CollapsibleComposer draftKey={imgKey} isEmptyWelcome={false}>
+            {() => <textarea data-testid="box" />}
+          </CollapsibleComposer>,
+        );
+      });
+      expect(host.querySelector("[data-composer-collapsed-bar]")).toBeNull();
+
+      // Switching to an empty session collapses cleanly; switching back to the session with an image expands again.
+      act(() => {
+        root.render(
+          <CollapsibleComposer draftKey={emptyKey} isEmptyWelcome={false}>
+            {() => <textarea data-testid="box" />}
+          </CollapsibleComposer>,
+        );
+      });
+      expect(host.querySelector("[data-composer-collapsed-bar]")).not.toBeNull();
+
+      act(() => {
+        root.render(
+          <CollapsibleComposer draftKey={imgKey} isEmptyWelcome={false}>
+            {() => <textarea data-testid="box" />}
+          </CollapsibleComposer>,
+        );
+      });
+      expect(host.querySelector("[data-composer-collapsed-bar]")).toBeNull();
+
+      // Explicit manual collapse stays collapsed until the session changes or new content arrives.
+      act(() => {
+        host.querySelector<HTMLButtonElement>("[data-composer-collapse-btn]")!.click();
+      });
+      expect(host.querySelector("[data-composer-collapsed-bar]")).not.toBeNull();
+
+      // Switching to a session with a pasted block expands it immediately.
+      act(() => {
+        root.render(
+          <CollapsibleComposer draftKey={pastedKey} isEmptyWelcome={false}>
+            {() => <textarea data-testid="box" />}
+          </CollapsibleComposer>,
+        );
+      });
+      expect(host.querySelector("[data-composer-collapsed-bar]")).toBeNull();
+    } finally {
+      setComposerImages(imgKey, []);
+      for (const block of getComposerPasted(pastedKey)) removeComposerPasted(pastedKey, block.id);
+    }
   });
 });

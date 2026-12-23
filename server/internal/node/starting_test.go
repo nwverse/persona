@@ -36,7 +36,7 @@ func TestItemsOfStartingSession(t *testing.T) {
 	n.state.put(sessions["just started"], sessionState{Cwd: home + "/.persona/assistant", StartedAt: time.Now().UTC()})
 	n.state.put(sessions["waiting for its first message"], sessionState{Cwd: home + "/.persona/assistant", StartedAt: long, AwaitingFirstMessage: true})
 	n.agents[sessions["a live agent"]] = host.Agent{PaneID: "w1:p1"}
-	n.procs[sessions["a running assistant process"]] = &assistantProc{}
+	n.processes.Register(sessions["a running assistant process"], "", &assistantProc{})
 	if err := n.starts.add(sessions["a start under way"], &startRec{done: make(chan struct{})}); err != nil {
 		t.Fatal(err)
 	}
@@ -62,6 +62,40 @@ func TestItemsOfStartingSession(t *testing.T) {
 	_, err := n.handle(context.Background(), "session.items", json.RawMessage(`{"session_id":"99999999-2222-3333-4444-555555555555"}`))
 	if rpcCode(err) != codeNotFound || notFoundReason(err) != proto.NotFoundUnknownSession {
 		t.Fatalf("an unknown session should still fail, got %v", err)
+	}
+}
+
+func TestStartAsyncReportsRequestedModelBeforeProcessStarts(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		requested string
+	}{
+		{name: "explicit model", requested: "relay/ark/kuka-t[1m]"},
+		{name: "launcher default", requested: ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			n, _ := testNode(t)
+			n.modes = map[string]sessionModes{}
+			id := "11111111-2222-3333-4444-555555555556"
+			s, err := n.startAsync(id, "", "claude", "", "", "", "", "", modelExecution{Model: tc.requested})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if s.RequestedModel == nil || *s.RequestedModel != tc.requested {
+				t.Fatalf("starting session requested_model = %v, want %q", s.RequestedModel, tc.requested)
+			}
+			st, ok := n.state.get(id)
+			if !ok || st.Model != tc.requested {
+				t.Fatalf("initial start state = %+v, ok=%v; want Model %q", st, ok, tc.requested)
+			}
+			if st.MCPPolicy == nil || st.MCPPolicy.Mode != agentMCPPersonaOnly {
+				t.Fatalf("initial async MCP policy = %+v, want persona_only before startOnce", st.MCPPolicy)
+			}
+			r := n.starts.get(id)
+			if r != nil {
+				<-r.done // no terminal host in this fixture: let the expected start failure finish before cleanup
+			}
+		})
 	}
 }
 

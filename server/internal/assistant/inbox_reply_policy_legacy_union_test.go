@@ -112,10 +112,7 @@ func TestInboxReplyPolicyFreshAdmissionAndHandback(t *testing.T) {
 		h := agentHub(t)
 		h.enableTwin()
 		h.setConfig(func(c *assistantwire.InboxConfig) { c.ReplyPolicy = replyPolicyTestConfig() })
-		h.Service.inbox.cfgMu.Lock()
-		h.Service.inbox.cfg = assistantwire.InboxConfig{}
-		h.Service.inbox.cfgAt = time.Now()
-		h.Service.inbox.cfgMu.Unlock()
+		h.cacheConfig(assistantwire.InboxConfig{})
 		it := actionItem("lark:fresh-queue", time.Now())
 		it.Source = "lark"
 		it.Agent = &InboxAgent{State: AgentQueued}
@@ -132,10 +129,7 @@ func TestInboxReplyPolicyFreshAdmissionAndHandback(t *testing.T) {
 	t.Run("suggestion observes a newly enabled policy", func(t *testing.T) {
 		h, _, it := handledHub(t)
 		h.setConfig(func(c *assistantwire.InboxConfig) { c.ReplyPolicy = replyPolicyTestConfig() })
-		h.Service.inbox.cfgMu.Lock()
-		h.Service.inbox.cfg = assistantwire.InboxConfig{}
-		h.Service.inbox.cfgAt = time.Now()
-		h.Service.inbox.cfgMu.Unlock()
+		h.cacheConfig(assistantwire.InboxConfig{})
 		// A restricted response makes the fresh policy observable: a stale disabled cache would publish this reply,
 		// while a live policy must reject it rather than merely failing because no classifier was configured.
 		h.in.model = fakeModel(t, `{"category":"approval_permission"}`)
@@ -151,10 +145,7 @@ func TestInboxReplyPolicyFreshAdmissionAndHandback(t *testing.T) {
 		oldWait := inboxDraftWait
 		inboxDraftWait = 200 * time.Millisecond
 		t.Cleanup(func() { inboxDraftWait = oldWait })
-		h.Service.inbox.cfgMu.Lock()
-		h.Service.inbox.cfg = assistantwire.InboxConfig{}
-		h.Service.inbox.cfgAt = time.Now()
-		h.Service.inbox.cfgMu.Unlock()
+		h.cacheConfig(assistantwire.InboxConfig{})
 		h.in.mu.Lock()
 		h.in.configQueue = []assistantwire.InboxConfig{{}, {ReplyPolicy: replyPolicyTestConfig()}}
 		h.in.mu.Unlock()
@@ -181,10 +172,7 @@ func TestInboxReplyPolicyFreshAdmissionAndHandback(t *testing.T) {
 		oldWait := inboxDraftWait
 		inboxDraftWait = 200 * time.Millisecond
 		t.Cleanup(func() { inboxDraftWait = oldWait })
-		h.Service.inbox.cfgMu.Lock()
-		h.Service.inbox.cfg = assistantwire.InboxConfig{}
-		h.Service.inbox.cfgAt = time.Now()
-		h.Service.inbox.cfgMu.Unlock()
+		h.cacheConfig(assistantwire.InboxConfig{})
 		h.in.mu.Lock()
 		h.in.configQueue = []assistantwire.InboxConfig{{}, {}}
 		reads := 0
@@ -245,10 +233,7 @@ func TestInboxReplyPolicyFreshAdmissionAndHandback(t *testing.T) {
 	t.Run("stale disabled cache does not skip an edited handback veto", func(t *testing.T) {
 		h := agentHub(t)
 		h.setConfig(func(c *assistantwire.InboxConfig) { c.ReplyPolicy = replyPolicyTestConfig() })
-		h.Service.inbox.cfgMu.Lock()
-		h.Service.inbox.cfg = assistantwire.InboxConfig{}
-		h.Service.inbox.cfgAt = time.Now()
-		h.Service.inbox.cfgMu.Unlock()
+		h.cacheConfig(assistantwire.InboxConfig{})
 		it := disabledTwinItem(h, "policy-handback-edit", HandlingDone, AgentSkipped, "parent-session")
 		it.Source = "lark"
 		it.Context = "Synthetic original handback conversation"
@@ -270,10 +255,7 @@ func TestInboxReplyPolicyFreshAdmissionAndHandback(t *testing.T) {
 		oldCfg := assistantwire.InboxConfig{ReplyPolicy: replyPolicyTestConfig()}
 		newCfg := assistantwire.InboxConfig{ReplyPolicy: replyPolicyTestConfig()}
 		newCfg.ReplyPolicy.Revision = "test-v2"
-		h.Service.inbox.cfgMu.Lock()
-		h.Service.inbox.cfg = oldCfg
-		h.Service.inbox.cfgAt = time.Now()
-		h.Service.inbox.cfgMu.Unlock()
+		h.cacheConfig(oldCfg)
 		h.in.mu.Lock()
 		h.in.configQueue = []assistantwire.InboxConfig{oldCfg, newCfg}
 		h.in.mu.Unlock()
@@ -376,7 +358,7 @@ func TestInboxReplyPolicyAgentConfirmationGate(t *testing.T) {
 		snapshotReplyPolicy(g, it, replyPolicyTestConfig())
 		replyPolicyTestSetCategory(it, "approval_permission")
 		replyPolicyTestSetRoute(it, ReplyRouteOwnerOnly)
-		_, err := h.Service.confirmHandedAgent(context.Background(), it, g, g.Text, false, SessionRef{MachineID: "server", SessionID: "handoff-session"}, "Synthetic")
+		_, err := h.Service.confirmHandedAgent(context.Background(), it, g, g.Text, false, nil, nil, SessionRef{MachineID: "server", SessionID: "handoff-session"}, "Synthetic")
 		if !replyPolicyDenied(err) {
 			t.Fatalf("handed-off restricted Agent error = %v", err)
 		}
@@ -433,15 +415,14 @@ func TestInboxReplyPolicyDraftDoesNotReturnUnpersistedText(t *testing.T) {
 	h.setConfig(func(c *assistantwire.InboxConfig) { c.ReplyPolicy = replyPolicyTestConfig() })
 	legacyUnionSetClassification(it, "ordinary_coordination", ReplyRouteOwnerDraft)
 	replyPolicyOrdinaryDraftModel(t, h, "Draft whose publication write fails")
-	st := &replyPolicyDraftFailStore{inboxMemStore: h.st}
-	st.before = func() {
+	st := replyPolicyDraftFail(h.st, func() {
 		// Another device rejects the mirror while this write is outstanding. Its newer state prevents rollback, so
 		// the exact suggestion created by this request was never persisted even though the old mirror is gone.
 		h.Service.inbox.mu.Lock()
 		it.Suggestion = nil
 		it.Agent.State, it.Agent.Draft = AgentSkipped, ""
 		h.Service.inbox.mu.Unlock()
-	}
+	})
 	h.Service.setStore(func() Store { return st })
 	text, err := h.Service.draftReply(t.Context(), it.ID, "")
 	if err == nil || text != "" {

@@ -53,7 +53,8 @@ const (
 
 // Host is what the progress needs of the manager: the triage's host (platform.Base, the purpose models, the Task
 // Kernel's create path and gate), and the few things only the assistant does: its main chat, starting and archiving a
-// run's conversation, its live card there, closing a task, the tasks' to-do views, and the module's stored setting.
+// run's conversation, its live card there, closing a task, the tasks' to-do views, the module's stored setting, and
+// handing a sort to the main chat.
 type Host interface {
 	triage.Host
 	// MainConversation is the main chat: its computer and id; "" for none.
@@ -64,22 +65,27 @@ type Host interface {
 	StartConversation(ctx context.Context, text string, source *proto.MessageSource, title string) (machine, conversation string, err error)
 	// ArchiveConversation archives a run's conversation when the run ends; it says whether that changed anything.
 	ArchiveConversation(ctx context.Context, machine, conversation string) (bool, error)
-	// ShowCard puts v into conversation's feed as the live card id, made on machine, pinned to the conversation's top:
-	// it takes the pin from the conversation's card before it. DrawCard redraws card id of conversation as v.
-	ShowCard(ctx context.Context, machine, conversation, id string, v wire.View) error
-	DrawCard(ctx context.Context, conversation, id string, v wire.View) error
-	// CloseTask closes a task through the Task Kernel's path (the owner says it is none).
-	CloseTask(ctx context.Context, id string) error
+	// DrawCard draws card id of conversation as v. With show it first puts the card into the conversation's feed as
+	// a live card made on machine, pinned to the conversation's top: it takes the pin from the card before it.
+	DrawCard(ctx context.Context, machine, conversation, id string, v wire.View, show bool) error
+	// SetTaskDone closes a task through the Task Kernel's path (the owner says it is none), or opens it again (done
+	// false: a sort's close undone).
+	SetTaskDone(ctx context.Context, id string, done bool) error
 	// TaskViews are the to-do views of the tasks ids as the To-dos list has them now, by id (none for a task that is
-	// gone): the card places its task rows by them (#23246).
-	TaskViews(ctx context.Context, ids map[string]bool) (map[string]assistantwire.TodoSummary, error)
+	// gone), and the main chat tray's In progress entry (nil before the manager's first tray round): the card places its
+	// task rows by them (#23246, #23240, #25810 D6).
+	TaskViews(ctx context.Context, ids map[string]bool) (map[string]assistantwire.TodoSummary, *assistantwire.ConversationTrayEntry, error)
 	// AwaySetting is the module's stored setting the away threshold is read from, JSON; nil when never set.
 	AwaySetting(ctx context.Context) []byte
+	// HandToMain sends text to the main chat as the owner's request, once per key (a second call with the same key
+	// finds it sent): a sort the owner handed over from the card. It answers the main chat's computer and id.
+	HandToMain(ctx context.Context, text, key string) (machine, conversation string, err error)
 }
 
 // Store is what a run reads and writes of the manager's database (db/owner_words_progress.go, db/task_workspace_words.go,
 // the background leases) besides its state note (platform.Store's settings).
 type Store interface {
+	RetainedOwnerUtterances(ctx context.Context, ids []int64, task string) (map[int64]bool, error)
 	ProgressTasks(ctx context.Context, limit int) ([]db.ProgressTask, error)
 	ProgressLines(ctx context.Context, tasks []string, since time.Time, perTask int) ([]db.ProgressLine, error)
 	UnsureOwnerUtterances(ctx context.Context, since time.Time, limit int) ([]db.OwnerUtteranceRow, error)
@@ -88,6 +94,10 @@ type Store interface {
 	CorrectOwnerUtterance(ctx context.Context, c db.OwnerUtteranceCorrection) error
 	SeeTaskWordsTask(ctx context.Context, task string, at time.Time) error
 	TaskOwnerUtterances(ctx context.Context, task string) ([]db.OwnerUtteranceRow, error)
+	SortOwnerUtteranceInto(ctx context.Context, s db.OwnerUtteranceSorting) error
+	RestoreOwnerUtterance(ctx context.Context, id int64, link *db.TaskWordsLink) error
+	UnseeTaskWordsTask(ctx context.Context, task string) error
+	Interactions(ctx context.Context, machine, session string, limit int) ([]db.InteractionRecord, error)
 	Setting(ctx context.Context, key string, out any) (bool, error)
 	PutSetting(ctx context.Context, key string, v any) error
 	AcquireManagerBackgroundLease(ctx context.Context, name, holder string, ttl time.Duration) (*db.ManagerBackgroundLease, error)
@@ -103,19 +113,23 @@ var errNoStore = errors.New("no database on this hub")
 // Progress is the progress conversation of one manager. It holds the run under way in this process (none between
 // runs) and the owner's presence as last told; what lasts is in the database and the state note.
 type Progress struct {
-	host    Host
-	triage  *triage.Triage
-	holder  string
-	running atomic.Bool
-	kicks   chan kick
-	reads   chan struct{}
+	host   Host
+	triage *triage.Triage
+	holder string
+	loop   atomic.Pointer[progressLoop]
+	reads  chan struct{}
 
 	mu        sync.Mutex
-	away      func(stored json.RawMessage) time.Duration
 	run       *run
 	presence  presence
 	writeNote sync.Mutex // one read-modify-write of the state note at a time
 	drawing   sync.Mutex // one drawing of the card at a time
+}
+
+// progressLoop accepts starts only for the lifetime of one job. An old request cannot enqueue work for a later job.
+type progressLoop struct {
+	kicks chan kick
+	away  func(stored json.RawMessage) time.Duration
 }
 
 // kick asks the loop for a run: one the owner asked for, or their return after away. A kick with a barrier asks for no
@@ -140,7 +154,7 @@ func New(host Host, t *triage.Triage) *Progress {
 	b := make([]byte, 8)
 	_, _ = rand.Read(b)
 	return &Progress{host: host, triage: t, holder: "owner-words-progress-" + hex.EncodeToString(b),
-		kicks: make(chan kick, 1), reads: make(chan struct{}, readsAtOnce)}
+		reads: make(chan struct{}, readsAtOnce)}
 }
 
 var _ modapi.OwnerWordsProgressPort = (*Progress)(nil)
@@ -154,21 +168,27 @@ func (p *Progress) store() Store {
 // Run is the progress's loop until ctx ends: it starts the runs the presence signal and Start ask for, one at a time,
 // ends a run that stayed quiet longer than quietMost, and between runs keeps the card current (refresh).
 func (p *Progress) Run(ctx context.Context, away func(stored json.RawMessage) time.Duration) error {
-	if !p.running.CompareAndSwap(false, true) {
+	loop := &progressLoop{kicks: make(chan kick, 1), away: away}
+	if !p.loop.CompareAndSwap(nil, loop) {
 		return modapi.ErrOwnerWordsProgressRunning
 	}
-	defer p.running.Store(false)
-	p.mu.Lock()
-	p.away = away
-	p.mu.Unlock()
+	defer p.loop.Store(nil)
+	defer p.end(ctx, "stopped")
 	tk := time.NewTicker(tick)
 	defer tk.Stop()
-	for {
+	for ctx.Err() == nil {
+		var finished <-chan struct{}
+		p.mu.Lock()
+		if p.run != nil {
+			finished = p.run.finished
+		}
+		p.mu.Unlock()
 		select {
 		case <-ctx.Done():
-			p.end(context.WithoutCancel(ctx), "stopped")
 			return nil
-		case k := <-p.kicks:
+		case <-finished:
+			p.end(ctx, "done")
+		case k := <-loop.kicks:
 			if k.barrier != nil {
 				close(k.barrier)
 				continue
@@ -176,14 +196,23 @@ func (p *Progress) Run(ctx context.Context, away func(stored json.RawMessage) ti
 			p.begin(ctx, k)
 		case <-tk.C:
 			p.lapse(ctx)
+			p.sortLapse(ctx)
 			p.refresh(ctx)
 		}
 	}
+	return nil
+}
+
+// mainCaller checks the current binding, including a change of the owner's main chat after a hand-off.
+func (p *Progress) mainCaller(ctx context.Context, call modapi.ToolCall) bool {
+	machine, session := p.host.MainConversation(ctx)
+	return machine != "" && session != "" && string(call.Machine) == machine && string(call.Session) == session
 }
 
 // Start asks for a run now. While one runs it answers that one; with no loop running, the progress is unavailable.
-func (p *Progress) Start(ctx context.Context) (modapi.OwnerWordsProgressStart, error) {
-	if !p.running.Load() {
+func (p *Progress) Start(ctx context.Context, caller *modapi.ToolCall) (modapi.OwnerWordsProgressStart, error) {
+	loop := p.loop.Load()
+	if loop == nil || caller != nil && !p.mainCaller(ctx, *caller) {
 		return modapi.OwnerWordsProgressStart{}, modapi.ErrOwnerWordsProgressUnavailable
 	}
 	if p.store() == nil {
@@ -197,7 +226,7 @@ func (p *Progress) Start(ctx context.Context) (modapi.OwnerWordsProgressStart, e
 		return modapi.OwnerWordsProgressStart{Tasks: tasks, Waiting: waiting}, nil
 	}
 	select {
-	case p.kicks <- kick{asked: true}:
+	case loop.kicks <- kick{asked: true}:
 	default: // one is asked for already
 	}
 	return modapi.OwnerWordsProgressStart{Started: true}, nil
@@ -206,7 +235,8 @@ func (p *Progress) Start(ctx context.Context) (modapi.OwnerWordsProgressStart, e
 // Presence takes the owner's presence: an app came online, they spoke, or the last app went offline. Coming back after
 // longer away than the module's setting asks for a run.
 func (p *Progress) Presence(at time.Time, kind modapi.OwnerPresence) {
-	if !p.running.Load() {
+	loop := p.loop.Load()
+	if loop == nil {
 		return
 	}
 	st := p.store()
@@ -239,20 +269,19 @@ func (p *Progress) Presence(at time.Time, kind modapi.OwnerPresence) {
 	if save {
 		pr.saved = at
 	}
-	awayFor := p.away
 	p.mu.Unlock()
 	if save {
 		p.updateState(p.host.RunCtx(), func(s *state) { s.Seen = at })
 	}
-	if kind == modapi.OwnerPresenceOffline || wasOnline || prev.IsZero() || awayFor == nil {
+	if kind == modapi.OwnerPresenceOffline || wasOnline || prev.IsZero() || loop.away == nil {
 		return // present all along, or never seen: no return to tell
 	}
-	threshold := awayFor(json.RawMessage(p.host.AwaySetting(p.host.RunCtx())))
+	threshold := loop.away(json.RawMessage(p.host.AwaySetting(p.host.RunCtx())))
 	if threshold <= 0 || at.Sub(prev) < threshold {
 		return
 	}
 	select {
-	case p.kicks <- kick{away: at.Sub(prev)}:
+	case loop.kicks <- kick{away: at.Sub(prev)}:
 	default:
 	}
 }

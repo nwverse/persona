@@ -9,8 +9,10 @@ import (
 	"strings"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -105,8 +107,8 @@ func TestTaskPlanStartHost(t *testing.T) {
 	}
 }
 
-// A host no Agent starts in is refused when the task is planned, and the companion runs nothing but agy: nothing is
-// started either way.
+// A host no Agent starts in is refused when the task is planned, and so is a launcher the companion cannot run, since
+// the companion runs nothing but agy (#30253): no task is created and nothing is started either way.
 func TestTaskPlanRefusesHostsItCannotStartIn(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s, f := readonlyTaskService(t)
@@ -119,16 +121,12 @@ func TestTaskPlanRefusesHostsItCannotStartIn(t *testing.T) {
 			t.Fatalf("unknown host: %v", err)
 		}
 		task.Launcher, task.Host = "claude", proto.HostAgy
-		if _, err := s.toolTaskPlan(ctx, "host-chat", readonlyTaskArgs(t, task)); err != nil {
-			t.Fatal(err)
+		if _, err := s.toolTaskPlan(ctx, "host-chat", readonlyTaskArgs(t, task)); err == nil ||
+			!strings.Contains(err.Error(), "runs only the Antigravity CLI") || !strings.Contains(err.Error(), "launcher claude") {
+			t.Fatalf("claude on the companion: %v", err)
 		}
-		p := readonlyFeedPlan(t, s, "host-chat")
-		if _, err := s.startPlan(ctx, p.ID, nil, false); err != nil {
-			t.Fatal(err)
-		}
-		synctest.Wait()
-		if got := readonlyFeedPlan(t, s, "host-chat").Tasks[0]; !strings.Contains(got.Error, "runs only the Antigravity CLI") {
-			t.Fatalf("claude on the companion = %+v", got)
+		if _, plans, _ := s.feed(ctx, "host-chat", time.Time{}); len(plans) != 0 {
+			t.Fatalf("a refused task_plan left plans %v", plans)
 		}
 		if hosts := startHosts(f); len(hosts) != 0 {
 			t.Fatalf("a start went to the node: %q", hosts)
@@ -183,5 +181,116 @@ func TestAgentStartHost(t *testing.T) {
 		json.RawMessage(`{"machine":"box","cwd":"/code/app","prompt":"inspect","launcher":"agy","host":"tmux"}`))
 	if err == nil || !strings.Contains(err.Error(), "no agent was started") || len(startHosts(f)) != 0 {
 		t.Fatalf("unknown host: %v, starts %q", err, startHosts(f))
+	}
+}
+
+// A top-level agent session started via agent_start (origin="assistant_start") must stay visible
+// as a root session in the sidebar instead of being tagged IsSubagent / folded under the assistant
+// conversation, while genuine subagent origins (a2a, dispatch, spawned) still fold under their parent.
+func TestAgentStartSessionNotFoldedAsSubagent(t *testing.T) {
+	s, f := newTaskService(t)
+	f.launcherList = []proto.Launcher{{Name: "cursor", Agent: "cursor"}}
+	ctx := context.Background()
+
+	out, err := s.runTool(ctx, "server", "conv-main", "agent_start",
+		json.RawMessage(`{"machine":"box","cwd":"/code/app","prompt":"hello","launcher":"cursor"}`))
+	if err != nil {
+		t.Fatalf("agent_start: %v", err)
+	}
+	if !strings.Contains(out, "session s1") {
+		t.Fatalf("unexpected agent_start output = %s", out)
+	}
+	startedID := "s1"
+
+	rows := []proto.Session{{
+		SessionID: startedID,
+		Agent:     "cursor",
+		Cwd:       "/code/app",
+		Status:    proto.StatusDone,
+	}}
+	s.decorateSubagents(ctx, "box", rows)
+	if rows[0].IsSubagent || rows[0].ParentSessionID != "" {
+		t.Fatalf("agent_start session misclassified as subagent: IsSubagent=%v ParentSessionID=%q Origin=%q",
+			rows[0].IsSubagent, rows[0].ParentSessionID, rows[0].SubagentOrigin())
+	}
+	if !rows[0].AgentIntroduced() {
+		t.Fatalf("agent_start session lost AgentIntroduced provenance")
+	}
+	if _, ok := s.resolvedLaunchFor(ctx, "box", startedID); !ok {
+		t.Fatalf("agent_start session lost resolvedLaunchFor entry")
+	}
+
+	// Genuine subagent origins still tag IsSubagent and ParentSessionID.
+	rl, _ := s.resolvedLaunchFor(ctx, "box", startedID)
+	s.recordCustodyResolvedLaunch(ctx, "box", "child-a2a", rl, launchCustodyMeta{
+		ParentKind:    db.CustodyParentAgent,
+		ParentMachine: "box",
+		ParentSession: startedID,
+		Origin:        proto.SubagentOriginA2A,
+		A2ATaskID:     "task-1",
+	})
+	childRows := []proto.Session{{
+		SessionID: "child-a2a",
+		Agent:     "cursor",
+		Cwd:       "/code/app",
+		Status:    proto.StatusDone,
+	}}
+	s.decorateSubagents(ctx, "box", childRows)
+	if !childRows[0].IsSubagent || childRows[0].ParentSessionID != startedID {
+		t.Fatalf("a2a child session was not tagged as subagent: IsSubagent=%v ParentSessionID=%q",
+			childRows[0].IsSubagent, childRows[0].ParentSessionID)
+	}
+}
+
+type custodyMemStore struct {
+	*memStore
+	custody map[[2]string]db.CustodyRow
+}
+
+func (c *custodyMemStore) PutCustody(_ context.Context, row db.CustodyRow) error {
+	if c.custody == nil {
+		c.custody = map[[2]string]db.CustodyRow{}
+	}
+	c.custody[[2]string{row.ChildMachine, row.ChildSession}] = row
+	return nil
+}
+
+func (c *custodyMemStore) Custody(_ context.Context, machine, session string) (*db.CustodyRow, error) {
+	row, ok := c.custody[[2]string{machine, session}]
+	if !ok {
+		return nil, nil
+	}
+	cp := row
+	return &cp, nil
+}
+
+func TestRecordAndResolveCustodyRestoresTodoID(t *testing.T) {
+	ctx := t.Context()
+	st := &custodyMemStore{memStore: &memStore{}}
+	s := newServiceOn(t, newFakeHub(), st)
+	s.recordCustodyResolvedLaunch(ctx, "box", "s-writer", assistantwire.ResolvedLaunchWire{
+		Machine: "box", Runtime: "claude", Capability: "full", LegacyMode: proto.ModeBypass, Workdir: "/wt/task",
+	}, launchCustodyMeta{
+		ParentKind: db.CustodyParentConversation, ParentSession: "conv-main", Origin: "task_plan", TodoID: "todo_bind_1",
+	})
+	gotMem, ok := s.resolvedLaunchFor(ctx, "box", "s-writer")
+	if !ok || gotMem.Todo != "todo_bind_1" {
+		t.Fatalf("in-memory custody omitted Todo: ok=%v got=%+v", ok, gotMem)
+	}
+	// Simulate pre-fix DB custody row whose resolved_launch omitted "todo" while TodoID column is populated.
+	if err := st.PutCustody(ctx, db.CustodyRow{
+		ChildMachine:   "box",
+		ChildSession:   "s-writer",
+		ParentKind:     db.CustodyParentConversation,
+		ParentSession:  "conv-main",
+		Origin:         "task_plan",
+		TodoID:         "todo_bind_1",
+		ResolvedLaunch: json.RawMessage(`{"machine":"box","runtime":"claude","capability":"full","legacy_mode":"bypassPermissions","workdir":"/wt/task"}`),
+	}); err != nil {
+		t.Fatalf("PutCustody: %v", err)
+	}
+	gotDB, ok := s.resolvedLaunchFor(ctx, "box", "s-writer")
+	if !ok || gotDB.Todo != "todo_bind_1" {
+		t.Fatalf("DB custody reload omitted Todo restoration: ok=%v got=%+v", ok, gotDB)
 	}
 }

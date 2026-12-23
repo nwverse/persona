@@ -2,9 +2,10 @@
 // one gateway serving several runtimes is one channel, and choices that don't fit grey out with a reason instead of
 // disappearing.
 import { describe, expect, it } from "vitest";
-import { axisChoices, effortChoicesFor, NATIVE_CHANNEL, pairSource, routeAxes, routeWords, sourceFor, type AxisSource } from "./route-axes";
+import { t } from "../i18n";
+import { axisChoices, effortChoicesFor, NATIVE_CHANNEL, pairSource, routeAxes, routeWords, runtimeName, sourceFor, sourceRuntime, type AxisSource } from "./route-axes";
 
-// What a computer's launcher list looks like in the field: native runtimes mixed with gateway launchers.
+// What a typical computer's launcher list looks like: native runtimes mixed with gateway launchers.
 const sources: AxisSource[] = [
   { id: "claude", name: "Claude Code", engine: "claude" },
   { id: "codex", name: "Codex", engine: "codex" },
@@ -98,7 +99,7 @@ describe("linkage", () => {
   });
 });
 
-// The shape a live hub sends (synthetic names): each runtime's own sign-in, one gateway's CLI launchers, its direct API
+// The shape a Hub contract response uses (synthetic names): each runtime's own sign-in, one gateway's CLI launchers, its direct API
 // launcher under the same display name, and the execution catalog's `execution:<channel>:<runtime>` routes for the same
 // gateway, Oh My Pi among them.
 const live: AxisSource[] = [
@@ -168,5 +169,49 @@ describe("live data: launchers, hub routes and a direct API together", () => {
     const labels = axes.channels.map((c) => c.label);
     expect(labels).toEqual(["RelayGate", "RelayGate（直接 API）", "RelayGate (relaygate-2)"]);
     expect(new Set(labels.map((l) => l.toLowerCase())).size).toBe(labels.length);
+  });
+
+  it("keeps direct API sources on their own 'api' runtime with localized label and direct-API channel", () => {
+    expect(sourceRuntime({ id: "opencode-direct", name: "opencode", engine: "api", direct: true })).toBe("api");
+    expect(sourceRuntime({ id: "opencode-direct", name: "opencode", engine: "", direct: true })).toBe("api");
+    expect(runtimeName("api")).toBe(t("ui-modelpanel.direct_api"));
+
+    const axes = routeAxes([
+      { id: "claude", name: "Claude Code", engine: "claude" },
+      { id: "opencode", name: "OpenCode", engine: "opencode" },
+      { id: "opencode-direct", name: "opencode", engine: "api", direct: true, unavailable: "Chat Completions only" },
+      { id: "api", name: "api", engine: "api", direct: true, unavailable: "Responses only" },
+    ]);
+    expect(axes.runtimes).toEqual([
+      { id: "claude", label: "Claude Code" },
+      { id: "opencode", label: t("agent-mark.opencode") },
+      { id: "api", label: t("ui-modelpanel.direct_api") },
+    ]);
+    // A direct API named "api" or "opencode" never becomes Native sign-in and stays labeled as Direct API.
+    expect(axes.entries.find((e) => e.id === "api")?.channel).not.toBe(NATIVE_CHANNEL);
+    expect(axes.channels.map((c) => c.label)).toContain(t("ui-modelpanel.axis_direct_api", { name: "opencode" }));
+    expect(axes.channels.map((c) => c.label)).toContain(t("ui-modelpanel.axis_direct_api", { name: "api" }));
+  });
+
+  it("disables a not_logged_in native channel without disabling an authenticated gateway channel on the same engine", () => {
+    const axes = routeAxes([
+      { id: "claude", name: "Claude Code", engine: "claude", unavailable: "Not signed in on box", notLoggedIn: true },
+      { id: "gw_claude", name: "RelayGate Claude", engine: "claude" },
+      { id: "codex", name: "Codex", engine: "codex", unavailable: "Not signed in on box", notLoggedIn: true },
+    ]);
+    const choices = axisChoices(axes, { runtime: "claude" });
+    const claudeRuntime = choices.runtimes.find((r) => r.id === "claude")!;
+    const codexRuntime = choices.runtimes.find((r) => r.id === "codex")!;
+    const nativeChannel = choices.channels.find((c) => c.id === NATIVE_CHANNEL)!;
+    const gwChannel = choices.channels.find((c) => c.label === "RelayGate")!;
+
+    expect(claudeRuntime.disabled).toBeUndefined();
+    expect(codexRuntime.disabled).toBe(true);
+    expect(codexRuntime.notLoggedIn).toBe(true);
+    expect(nativeChannel.disabled).toBe(true);
+    expect(nativeChannel.notLoggedIn).toBe(true);
+    expect(nativeChannel.incompatible).toBeUndefined();
+    expect(gwChannel.disabled).toBeUndefined();
+    expect(sourceFor(axes, "claude")).toBe("gw_claude");
   });
 });

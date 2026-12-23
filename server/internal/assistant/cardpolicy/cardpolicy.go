@@ -1,5 +1,5 @@
 // Package cardpolicy holds pure card-routing and decision-rights classification rules shared by the assistant's
-// card lifecycle, internal review, and escalation chain (the unified dispatch and supervision design, section 3.3.2).
+// card lifecycle, internal review, and escalation chain.
 //
 //persona:layer library
 package cardpolicy
@@ -33,6 +33,13 @@ func AskUserDecisionClass(whyOwner, ownerAction string) proto.DecisionClass {
 	default:
 		return ""
 	}
+}
+
+// InternalQuestion reports whether ix is an ask_user question about the work itself, for a reviewer rather than the
+// owner. When nobody reviewed it the owner finds it in the app, able to answer, but it never rings the phone; a
+// sign-in link is the owner's to open whatever its scope says.
+func InternalQuestion(ix proto.Interaction) bool {
+	return ix.ToolName == "ask_user" && QuestionOwnerSource(ix) == "" && !ix.DecisionClass.Valid() && !OwnerAuthLinkQuestion(ix)
 }
 
 // QuestionOwnerSource reads decision rights at the ask_user source. The metadata is kept in ToolInput so asynchronous
@@ -199,4 +206,23 @@ func PushLevelForSource(source string, cat int, ix proto.Interaction) string {
 		return assistantwire.LevelP0
 	}
 	return assistantwire.LevelP1
+}
+
+// DirectUserInteraction is the main conversation's card rule: agent plans, ordinary permissions and terminal dialogs
+// belong to the supervisor, while an owner proposal, a detachable assistant command-gate permission, or a six-class
+// owner permission (typed DecisionClass, outward write, secret, or form fields) is the owner's own to approve (a
+// supervisor cannot answer an assistant-owned interaction). It moved here from the root package, which keeps no room
+// for it (docs/server/architecture.md "The assistant root package").
+func DirectUserInteraction(ix proto.Interaction) bool {
+	if ix.Delegating || !ix.NeedsAnswer() {
+		return false
+	}
+	switch ix.Kind {
+	case proto.IxQuestion, proto.IxElicitation:
+		return true
+	case proto.IxPermission:
+		return ix.OwnerProposal || ix.Detachable || ix.DecisionClass.Valid() || ix.OutwardWrite || ix.Secret || len(ix.Fields) > 0
+	default:
+		return false
+	}
 }

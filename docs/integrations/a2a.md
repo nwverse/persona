@@ -64,7 +64,7 @@ themselves, and nodes with no verified absolute executable keep the plain
 | Tool | Purpose |
 | --- | --- |
 | `a2a_sessions` | Discover eligible session addresses, harnesses and states; with `presets`, also the computers a subagent can start on and their Agent presets |
-| `a2a_read` | Read a session's recent conversation: the user's messages, its replies and one line per tool call |
+| `a2a_read` | Read a session's recent conversation: the user's messages, its replies and summarized tool calls (each call with `include_tools`) |
 | `a2a_send` | Send a request to a session, start an Agent, or answer its request for input |
 | `a2a_get` | Get a task and its delivery receipts, or list the caller's incoming and outgoing tasks |
 | `a2a_report` | Report progress, request input, complete the task, or report a failure |
@@ -200,6 +200,15 @@ with what each runs (launcher, model, effort, speed) and its description. The
 list is filtered as New Agent's is: only presets whose launcher that computer
 has, a preset whose launcher failed its latest check marked `unavailable`, and
 `presets_unread` on an online computer whose launcher list could not be read.
+Without `machine_id`, `a2a_sessions` orders peers round-robin across online
+machines (active and recently updated sessions first within each machine) before
+applying `session_limit` (default 50, max 200) and the byte cap so every online
+computer is represented. Non-presets calls keep the bare JSON array when all
+matching sessions fit; whenever either cap truncates the list, every response
+shape (`presets`, `catalog_only`, and non-presets) returns the envelope with
+`session_total`, `session_returned`, `session_truncated: true`, and
+`truncation_hint` advising the caller to pass `machine_id` or raise
+`session_limit`.
 
 When Agent dispatch is enabled, `dispatch_start` uses A2A for new tasks and
 keeps the existing launcher, worktree and supervision options. It returns the
@@ -218,9 +227,12 @@ When the receiving Agent needs something from the sender, it reports an
 `a2a_send` using the same `task_id` and a new `message_id`. Once a task reaches
 a terminal state (`completed`, `failed`, or `canceled`), it is immutable and no
 longer accepts replies on the same `task_id` (sending with that `task_id` is
-rejected with an error explaining the terminal state; to send a follow-up or
-confirmation, start a new task without `task_id`, optionally reusing
-`context_id`). Persona also
+rejected with an error explaining the terminal state). For an ordinary peer,
+start a new task without `task_id`, optionally reusing `context_id`. An
+A2A-launched child does not accept a fresh unsolicited A2A task: continue its
+underlying Agent session with `agent_send` and the `machine` and `session_id`
+named in the error. A stopped Agent still follows `agent_send`'s resume and
+supervised-task requirements; `context_id` is not a reopen mechanism. Persona also
 supports this exchange through chat. The recipient can start its final reply
 with `A2A <task ID> input_required` or `A2A <task ID> failed` and put the
 question or reason on the following line. The sender can reply to a question
@@ -249,11 +261,20 @@ session ends the task and sends the parent a status update.
 ## Read a session
 
 `a2a_read` takes a session's exact `machine_id` and `session_id` and an
-optional `turns` (2 by default, at most 10). It returns the session's recent
-conversation as text: a line with its title, harness, computer, state and
-folder, then the user's messages, its replies and one line per tool call, cut
-to the last 40,000 bytes. It reads the sessions `a2a_send` can address in the
-same scope, and also read-only sessions in that scope, which take no messages.
+optional `turns` (2 by default, at most 10), `mode` (`full` by default;
+`summary` returns a `[summary: N user, M assistant, K tool calls]` count line
+with the last question and answer, and `final_only` returns only the latest
+reply), `include_tools` (false by default; listing individual tool calls
+applies to `full` only) and `max_bytes` (9,000 by default, at most 40,000). It returns the session's
+recent conversation as text: a line with its title, harness, computer, state and
+folder, then the user's messages and its replies; tool calls are counted into
+`[N tool calls]` summary lines by default, and `include_tools: true` lists each
+call and its errors. The result keeps the newest tail within `max_bytes`; when it is cut, its first line
+says so (`[TRUNCATED: …]`: the transcript's size, the byte range shown and omitted, the budget in effect), and
+`offset` (a byte of the rendered transcript) returns the page starting there, headed `[PAGE: …]` with the next
+offset, so a caller can read the omitted part (#31561).
+It reads the sessions `a2a_send` can address in the same scope, and also
+read-only sessions in that scope, which take no messages.
 It never reads guest, pending, hidden, archived or health sessions,
 or the assistant's own conversations. `a2a_sessions` lists visible assistant
 conversations with `"assistant": true` so Agents can message them via `a2a_send`,
@@ -304,6 +325,7 @@ notification and interaction APIs.
 | OpenCode ACP companion | Uses its existing per-session MCP route to discover and call A2A tools |
 | Antigravity CLI through Persona ACP | Attaches the A2A tool catalog to Persona Agent chats through a session-scoped MCP ticket |
 | Paseo | Attaches a session-scoped A2A MCP server when Persona starts an Agent on a provider that supports external MCP servers. Other writable sessions can participate through chat |
+| T3 Code threads on Claude | Have no Persona MCP tools: run the node's executable with `tool <name>` from their shell, and the node binds the call to the thread whose row names the caller's live Claude session, a child of the T3 server ([engines.md](engines.md), "T3 Code") |
 | Cindy host, Orca structured Claude chats, Antigravity Desktop, Claude Desktop and Codex App | Writable sessions can receive tasks and participate through chat where the bridge exposes the matching turn. Agent-initiated structured calls require a tool bridge or a verified CLI caller |
 | Runtime SDK or daemon with A2A tools wired into its harness | Can call A2A through the session-scoped runtime tool API. Remote daemons require the local daemon setting |
 | Cindy database fallback, other read-only integrations and historical sessions | Can be viewed through the ordinary session client |

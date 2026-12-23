@@ -15,6 +15,20 @@ struct ModelFallbackTests {
         return try JSON.decoder.decode(Session.self, from: Data(json.utf8))
     }
 
+    @Test func agyLimitUsesExecutionComputerAndOnlyAssistantGetsAHandoff() throws {
+        var source = try session(#","turn_error_kind":"usage_limit","launcher":"agy@work","execution_machine_id":"other""#)
+        let account = try #require(AgyQuotaNotice.exhaustedAccount(source))
+        #expect(account.machine.id == "other" && account.launcher == "agy@work")
+        #expect(!AgyQuotaNotice.usesHandoff(source, main: nil))
+        #expect(AgyQuotaNotice.usesHandoff(source, main: source.key))
+        source.assistant = true
+        #expect(AgyQuotaNotice.usesHandoff(source, main: nil))
+        source.launcher = "agy"
+        #expect(AgyQuotaNotice.applies(to: source))
+        source.turnErrorKind = "timeout"
+        #expect(!AgyQuotaNotice.applies(to: source))
+    }
+
     private func item(_ seq: Int, _ kind: ItemKind, role: String, text: String?) -> Item {
         Item(id: "\(seq)#0", seq: seq, ts: nil, role: role, kind: kind, text: text, toolUseID: nil, toolName: nil, toolInput: nil, isError: nil, image: nil)
     }
@@ -100,7 +114,7 @@ struct ModelFallbackTests {
         }
         #expect(refused("restore_busy") == "这个对话正在工作，没有关闭任何东西。等它停下再试。")
         #expect(refused("restore_nothing") == "这个会话已经没有在用回退模型了。")
-        #expect(refused("node_outdated") == "这台电脑上的 personad 太旧，还不会回到配置的模型，需要更新。")
+        #expect(refused("node_outdated") == "这台电脑上的 Persona 太旧，还不会回到配置的模型，需要更新。")
         #expect(refused("restore_gone") == "hub words")
     }
 

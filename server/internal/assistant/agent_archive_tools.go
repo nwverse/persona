@@ -5,10 +5,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/archiveread"
 	"github.com/nwverse/persona/server/internal/assistant/custody"
+	"github.com/nwverse/persona/server/internal/assistant/nativearchive"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
@@ -17,11 +18,10 @@ import (
 // manager-owned, reversible archive the apps use (setAgentArchive, agent_archives.go), and with close the apps'
 // "Archive and close" (archiveAndCloseAgentSession, agent_archive_close.go). Nothing is ever deleted.
 //
-// Archiving and restoring change nothing on the computer and are undone with one call, so they are not confirmed
-// (as conversation_archive is not). Closing the agent on its computer is confirmed on the phone every time (a
-// permission card, as persona_settings asks), and a busy agent is refused before the card is shown; the manager checks
-// again when it closes. The answer says what happened in the words the assistant repeats to the user: archived or
-// not, what the agent's own tool did (native archive), and whether the agent was closed, or why it is still open.
+// Archiving/restoring is reversible and needs no confirmation (like conversation_archive). Closing the agent goes
+// through custody.Release(close): callers on the target's custody chain (dispatching conversation, Space lead,
+// ancestor, main conversation) close directly with no phone card, and so do most outside it (custodyReleaseClose); a
+// busy agent is refused before any card. The reply states what the tool did (native archive) and whether it closed.
 
 func (s *Service) toolAgentArchive(ctx context.Context, machine, self string, args json.RawMessage, archived bool) (string, error) {
 	var a struct {
@@ -66,7 +66,7 @@ func (s *Service) toolAgentArchive(ctx context.Context, machine, self string, ar
 		}
 		s.logf("agent_unarchive %s on %s (from %s)", short(c.SessionID), am.ID, short(self))
 		return fmt.Sprintf("Restored %s to the Agents list. Nothing was reopened on the computer; a message to it (agent_send) resumes it.%s",
-			who, nativeArchiveWords(s.nativeArchiveAwaited(ctx, am.ID, archiveSessionOf(c)))), nil
+			who, nativearchive.Words(s.nativeArchiveAwaited(ctx, am.ID, archiveread.SessionIDOf(c)))), nil
 	case a.Force:
 		rel, err := s.custodyRelease(ctx, custodyReleaseRequest{
 			CallerMachine: machine,
@@ -90,7 +90,7 @@ func (s *Service) toolAgentArchive(ctx context.Context, machine, self string, ar
 		if self != "" {
 			s.dismissAgentSendReplyTarget(self, SessionRef{MachineID: am.ID, SessionID: c.SessionID}, time.Now())
 		}
-		return fmt.Sprintf("%s was archived already. Nothing changed.%s", who, nativeArchiveWords(s.nativeArchiveView(am.ID, archiveSessionOf(c)))), nil
+		return fmt.Sprintf("%s was archived already. Nothing changed.%s", who, nativearchive.Words(s.nativeArchiveView(am.ID, archiveread.SessionIDOf(c)))), nil
 	}
 	actx := withArchiveSource(ctx, &proto.ArchiveSource{
 		Kind:      proto.ArchiveSourceAssistant,
@@ -107,15 +107,15 @@ func (s *Service) toolAgentArchive(ctx context.Context, machine, self string, ar
 	s.logf("agent_archive %s on %s (from %s)", short(c.SessionID), am.ID, short(self))
 	still := ""
 	if c.Status != proto.StatusOffline {
-		still = " Its agent was not closed: it is still open on the computer (agent_archive with close closes it, once the user confirms)."
+		still = " Its agent was not closed: it is still open on the computer (agent_archive with close closes it; outside your custody chain the user may be asked on the phone first)."
 	}
 	return fmt.Sprintf("Archived %s: it left the Agents list and is under Archived in the app; nothing was deleted, and agent_unarchive "+
 		"brings it back. New activity in it brings it back by itself.%s%s", who, still,
-		nativeArchiveWords(s.nativeArchiveAwaited(ctx, am.ID, archiveSessionOf(c)))), nil
+		nativearchive.Words(s.nativeArchiveAwaited(ctx, am.ID, archiveread.SessionIDOf(c)))), nil
 }
 
 // archiveAndCloseTool translates agent_archive with close into custody.Release(close): custody ancestors, the space
-// lead, and main close directly without a card; callers outside the target's custody chain confirm on the phone.
+// lead, and main close directly without a card; callers outside the chain too, unless custodyReleaseClose asks first.
 func (s *Service) archiveAndCloseTool(ctx context.Context, machine, self string, am Device, c proto.Session, who string, args json.RawMessage) (string, error) {
 	rel, err := s.custodyRelease(ctx, custodyReleaseRequest{
 		CallerMachine: machine,
@@ -134,7 +134,7 @@ func (s *Service) archiveAndCloseTool(ctx context.Context, machine, self string,
 	}
 	res := rel.CloseResult
 	l := s.lang(ctx)
-	native := nativeArchiveWords(s.nativeArchiveAwaited(ctx, am.ID, archiveSessionOf(c)))
+	native := nativearchive.Words(s.nativeArchiveAwaited(ctx, am.ID, archiveread.SessionIDOf(c)))
 	switch res.Outcome {
 	case archiveCloseClosed:
 		return fmt.Sprintf("Archived %s and closed its agent on the computer (close: closed): its tab and process are gone, its transcript "+
@@ -160,29 +160,4 @@ func archiveToolError(who string, err error) error {
 		return refusal.err
 	}
 	return fmt.Errorf("refused: %s. Nothing changed. %s", who, i18n.Localize(refusal.err, i18n.En))
-}
-
-// nativeArchiveWords say what the agent's own tool did with Persona's archive or restore ("" when it was not asked).
-func nativeArchiveWords(n *proto.NativeArchive) string {
-	if n == nil {
-		return ""
-	}
-	what := "archive"
-	if !n.Archived {
-		what = "restore"
-	}
-	switch n.State {
-	case nativeArchiveDone:
-		return fmt.Sprintf(" Its own tool has the %s too (native: done).", what)
-	case nativeArchiveUnsupported:
-		if e := strings.TrimSpace(n.Error); e != "" {
-			return fmt.Sprintf(" Its own tool could not follow the %s (native: unsupported, %s).", what, clip(oneLine(e), 200))
-		}
-		return " Its own tool has no archive Persona can drive, so the archive is Persona's alone (native: unsupported)."
-	}
-	out := fmt.Sprintf(" Its own tool has not followed the %s yet; Persona tries again by itself (native: pending", what)
-	if e := strings.TrimSpace(n.Error); e != "" {
-		out += ", " + clip(oneLine(e), 200)
-	}
-	return out + ")."
 }

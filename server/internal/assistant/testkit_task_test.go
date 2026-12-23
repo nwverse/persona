@@ -15,10 +15,12 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
-	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/autonomy"
+	"github.com/nwverse/persona/server/internal/assistant/managedworkspace"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
@@ -38,6 +40,18 @@ import (
 // Test helpers of the task tests that tests in other files also use. A testkit_*_test.go file
 // holds helpers only (no Test, Benchmark, Fuzz or Example functions) and carries no shard
 // build tag, so every shard build of this package compiles it.
+
+// waitSignal blocks until ch is closed or fails the test after a bounded deadline, without fixed sleeps.
+func waitSignal(t *testing.T, ch <-chan struct{}, what string) {
+	t.Helper()
+	timeout := time.NewTimer(5 * time.Second)
+	defer timeout.Stop()
+	select {
+	case <-ch:
+	case <-timeout.C:
+		t.Fatalf("timed out waiting for %s", what)
+	}
+}
 
 const (
 	delegateAnswer = "answer" // the assistant answers for the user
@@ -96,7 +110,7 @@ func (sc delegateScenario) input() prompts.AgentDelegateInput {
 
 // judge runs delegation on sc as the hub does, with m as the model.
 func (sc delegateScenario) judge(ctx context.Context, m jsonModel) (DelegateResult, error) {
-	return judgeDelegateWith(ctx, m, prompts.AgentDelegate{Owner: "Alex", Rules: sc.Rules}, sc.input(), sc.interaction())
+	return judgeDelegateWith(ctx, m, prompts.AgentDelegate{Owner: "Alex", Rules: sc.Rules}, sc.input(), sc.interaction(), "；")
 }
 
 func delegateDecision(res DelegateResult) string {
@@ -211,12 +225,8 @@ func newDispatchPolicyHarnessOn(t *testing.T, st Store) *dispatchPolicyHarness {
 	h := newSpawnHarnessOn(t, st)
 	h.f.hello.Locale = string(i18n.En) // assertions below match the English refusal catalog
 	d := &dispatchPolicyHarness{
-		spawnHarness: h,
-		mainID:       "main-dp-1",
-		leaderID:     "leader-dp-1",
-		bgID:         "bg-dp-1",
-		patrolID:     "patrol-dp-1",
-		sideID:       "side-dp-1",
+		spawnHarness: h, mainID: "main-dp-1", leaderID: "leader-dp-1", bgID: "bg-dp-1", patrolID: "patrol-dp-1",
+		sideID: "side-dp-1",
 	}
 	setSettings(t, h.s, func(v *Settings) {
 		v.Main = d.mainID
@@ -276,7 +286,11 @@ func newDispatchService(t *testing.T, on bool) (*Service, *fakeHub, *memStore) {
 }
 
 func dispatchCall(s *Service, machine, session, name, args string) proto.ToolResult {
-	return s.mcpCall(context.Background(), machine, session, name, json.RawMessage(args), false)
+	ctx := context.Background()
+	if name == "dispatch_start" {
+		ctx = devicewire.WithSourcePermission(ctx, testSourcePermission(session, name, json.RawMessage(args), "bypass"))
+	}
+	return s.mcpCall(ctx, machine, session, name, json.RawMessage(args), false)
 }
 
 func setStatus(f *fakeHub, machine, id, status string) {
@@ -296,61 +310,6 @@ func toolListed(tools []proto.Tool, name string) bool {
 		}
 	}
 	return false
-}
-
-func discoveredTestService(t *testing.T) (*Service, *fakeHub) {
-	t.Helper()
-	f := newFakeHub().withMachine()
-	f.devices = []Device{
-		{ID: "box-a", Name: "Workstation A", Online: true, Reachable: true, ClaudeVersion: "2.1.0"},
-		{ID: "box-b", Name: "Worker B", Online: true, Reachable: true, ClaudeVersion: "2.1.0"},
-	}
-	boxALaunchers := []proto.Launcher{
-		{Name: "claude", Source: "builtin", Agent: "claude"},
-		{Name: "codex", Source: "zshrc", Agent: "codex"},
-		{Name: "agy", Source: "agy", Agent: "agy", BuiltinCompanion: true, Assistant: true},
-		{Name: "dsh", Source: "dsh", Agent: "dsh"},
-		{Name: "provider-a", Source: "dsh", Agent: "dsh"},
-		{Name: "embedded-rt", Source: "embedded-rt", Agent: "dsh"},
-		{Name: "pi-web", Source: "pi-files", Agent: "pi"},
-		{Name: "pi", Source: "zshrc", Agent: "pi"},
-		{Name: "claude-desktop", Source: proto.SourceClaudeDesktop, Agent: "claude"},
-		{Name: "codex-app", Source: proto.SourceCodexApp, Agent: "codex"},
-		{Name: "work-shell", Source: "zshrc"},
-	}
-	boxBLaunchers := []proto.Launcher{
-		{Name: "claude", Source: "builtin", Agent: "claude"},
-		{Name: "codex", Source: "zshrc", Agent: "codex"},
-		{Name: "pi", Source: "zshrc", Agent: "pi"},
-		{Name: "provider-b", Source: "dsh", Agent: "dsh"},
-	}
-	f.zshrc = map[string][]proto.Launcher{
-		"box-a": boxALaunchers,
-		"box-b": boxBLaunchers,
-	}
-	s := newServiceOn(t, f, &memStore{})
-	s.models().AllowAllDiscovered(false) // exercise production opt-in gate
-	if New(Options{}).models().DiscoveredAllowsAll() {
-		t.Fatal("production Service must enforce discovered opt-in by default")
-	}
-	ctx := context.Background()
-	if err := s.store().PutSetting(ctx, models.LaunchersZshrcKey, f.zshrc); err != nil {
-		t.Fatal(err)
-	}
-	// Add one Persona-managed launcher to verify Core managed entries always stay visible.
-	managed := []models.StoredLauncher{{
-		ManagedLauncher: proto.ManagedLauncher{
-			Name:    "gw-primary",
-			Agent:   "claude",
-			BaseURL: "https://gw.example.com",
-			Model:   "claude-opus-5-5",
-		},
-		Share: models.ShareAll,
-	}}
-	if err := s.store().PutSetting(ctx, models.LaunchersManagedKey, managed); err != nil {
-		t.Fatal(err)
-	}
-	return s, f
 }
 
 // withOptIn is the switched-off list ReadModuleSwitch returns for disabled on a switch that enables nothing.
@@ -433,12 +392,10 @@ func sideReviewFixture(t *testing.T) (*Service, *fakeHub, Todo) {
 	f.known["side1"] = true
 	listSide(f, proto.StatusIdle)
 	raw, _ := json.Marshal(map[string]any{"tasks": []map[string]any{{
-		"title": "修登录崩溃", "prompt": "iPad 横屏时登录页崩溃，修好并补测试", "machine": "box", "cwd": "/code/app", "readonly": true,
+		"title": "修登录崩溃", "prompt": "iPad 横屏时登录页崩溃，修好并补测试", "machine": "box", "cwd": "/code/app",
 		"why": "这个仓库最近在 box 上", "done_when": []string{"PR 合并到 main"}, "expect_minutes": 30,
 	}}})
-	if _, err := s.toolTaskPlan(context.Background(), "side1", raw); err != nil {
-		t.Fatal(err)
-	}
+	planAndStart(t, s, "side1", raw)
 	waitFor(t, "the link", func() bool { return len(onlyTodo(s).Agents) == 1 })
 	return s, f, deliverPendingReview(t, s, f, onlyTodo(s), "side1")
 }
@@ -575,11 +532,17 @@ func briefServiceOn(t testing.TB, st Store, said string) (*Service, *fakeHub, ti
 // tool is a model's call of an assistant tool from conv1, as the hub passes it on.
 func tool(t testing.TB, s *Service, name string, args any) (string, bool) {
 	t.Helper()
+	return toolFrom(t, s, "conv1", name, args)
+}
+
+// toolFrom runs tool name as conversation session.
+func toolFrom(t testing.TB, s *Service, session, name string, args any) (string, bool) {
+	t.Helper()
 	raw, err := json.Marshal(args)
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := s.Tool(context.Background(), ToolCall{Name: name, Arguments: raw, MachineID: "server", SessionID: "conv1"})
+	r := s.Tool(context.Background(), ToolCall{Name: name, Arguments: raw, MachineID: "server", SessionID: session})
 	if len(r.Content) == 0 {
 		t.Fatalf("%s: no answer", name)
 	}
@@ -625,7 +588,7 @@ func setTaskViewer(t *testing.T, s *Service, machine, session string, viewing bo
 }
 
 type reviewActivityStore struct {
-	*db.DB
+	DB                 *db.DB
 	beforeCommit       func()
 	beforeActivitySave func()
 }
@@ -677,18 +640,18 @@ func startEstimateTask(t *testing.T, st Store, over map[string]any) (*Service, *
 }
 
 type taskHandoffTestHub struct {
-	*fakeHub
+	Hub       Hub
 	info      map[string]proto.NodeInfo
 	infoErr   error
 	infoWait  bool
 	infoCalls []string
 }
 
-func (h *taskHandoffTestHub) DeviceCall(ctx context.Context, p DeviceCall) (json.RawMessage, error) {
+func (h *taskHandoffTestHub) deviceCall(ctx context.Context, p DeviceCall) (json.RawMessage, error) {
 	if p.Method == "node.info" {
-		h.mu.Lock()
+		h.Hub.(*fakeHub).mu.Lock()
 		h.infoCalls = append(h.infoCalls, p.Device)
-		h.mu.Unlock()
+		h.Hub.(*fakeHub).mu.Unlock()
 		if h.infoWait {
 			<-ctx.Done()
 			return nil, ctx.Err()
@@ -698,7 +661,7 @@ func (h *taskHandoffTestHub) DeviceCall(ctx context.Context, p DeviceCall) (json
 		}
 		return json.Marshal(h.info[p.Device])
 	}
-	return h.fakeHub.DeviceCall(ctx, p)
+	return h.Hub.DeviceCall(ctx, p)
 }
 
 func taskHandoffTestExecutable(t *testing.T, prompt string) string {
@@ -717,8 +680,8 @@ func taskHandoffTestExecutable(t *testing.T, prompt string) string {
 
 // nodeInfoAsked is the machines node.info was asked of, in order.
 func (h *taskHandoffTestHub) nodeInfoAsked() []string {
-	h.mu.Lock()
-	defer h.mu.Unlock()
+	h.Hub.(*fakeHub).mu.Lock()
+	defer h.Hub.(*fakeHub).mu.Unlock()
 	return append([]string(nil), h.infoCalls...)
 }
 
@@ -767,6 +730,7 @@ func stoppedTaskLeader(t *testing.T) (*Service, *fakeHub, Todo) {
 }
 
 var planIDRe = regexp.MustCompile(`plan_[0-9a-f]+`)
+var outsideDataTurn = autonomy.WithExternalDataTurnContext // in such a turn a plan waits for Start, a setting for its card (#32259)
 
 // leaderPlanArgs is a main-conversation task_plan for one writable task leader.
 func leaderPlanArgs(role string) json.RawMessage {
@@ -790,19 +754,34 @@ func workerArgs(extra map[string]any) json.RawMessage {
 	return raw
 }
 
+func assertTaskPlanAudited(t testing.TB, s *Service, planID string) {
+	t.Helper()
+	list, err := s.autonomyEngine().List(t.Context(), s.store(), autonomy.NewListFilter(20))
+	if err != nil || !slices.ContainsFunc(list.Entries, func(e assistantwire.AutonomousAuditEntry) bool {
+		return e.ActionKind == assistantwire.AutonomousActionTaskPlan && e.Target == planID
+	}) {
+		t.Fatalf("missing task_plan audit entry for %s: %+v (err=%v)", planID, list.Entries, err)
+	}
+}
+
+func startOrAssertAuditedPlan(t testing.TB, s *Service, res string) {
+	t.Helper()
+	if id := planIDRe.FindString(res); strings.Contains(res, "without asking") {
+		assertTaskPlanAudited(t, s, id)
+	} else if _, err := s.startPlan(context.Background(), id, nil, false); err != nil {
+		t.Fatalf("%s: %v", res, err)
+	}
+}
+
 // startTaskLeader makes a task leader of the main conversation's task (its agent s1 on box, listed and idle) and waits for
 // the link.
 func startTaskLeader(t *testing.T, s *Service, f *fakeHub) Todo {
 	t.Helper()
-	ctx := context.Background()
-	res, err := s.toolTaskPlan(ctx, "conv1", leaderPlanArgs("leader"))
+	res, err := s.toolTaskPlan(context.Background(), "conv1", leaderPlanArgs("leader"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	// A writable task waits for the user's Start on its card.
-	if _, err := s.startPlan(ctx, planIDRe.FindString(res), nil, false); err != nil {
-		t.Fatalf("%s: %v", res, err)
-	}
+	startOrAssertAuditedPlan(t, s, res)
 	waitFor(t, "the leader's link", func() bool { return len(onlyTodo(s).Agents) == 1 })
 	f.setSessions("box", proto.Session{SessionID: "s1", MachineID: "box", Cwd: "/code/app", Agent: "claude", Title: "leader",
 		Status: proto.StatusIdle, UpdatedAt: time.Now()})
@@ -937,12 +916,9 @@ func appendTestLesson(t *testing.T, e *kb.Engine, slug, id, kind, text string, a
 
 func repositoryDuplicateService(t *testing.T, links ...string) (*Service, *fakeHub, *db.DB, Todo) {
 	t.Helper()
-	database, err := db.Open(t.Context(), newDatabase(t), db.ManagerSet)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(database.Close)
+	database := taskRecoveryDatabase(t) // a copy of the migrated template: these tests are about the plan, not the schema
 	s, f := newQuietServiceOn(t, database)
+	f.setItems(proto.Item{Role: "user", Kind: proto.KindText, Text: "Proceed"})
 	s.briefsOptional = false
 	todo, err := s.createTodo(t.Context(), "Repair the parser", "Existing work", "conv1", "")
 	if err != nil {
@@ -1124,7 +1100,7 @@ func restartTask(extra map[string]any) json.RawMessage {
 // planRestartTask plans task in conv1 and answers its plan's id.
 func planRestartTask(t *testing.T, s *Service, extra map[string]any) string {
 	t.Helper()
-	res, err := s.toolTaskPlan(context.Background(), "conv1", restartTask(extra))
+	res, err := s.toolTaskPlan(outsideDataTurn(context.Background()), "conv1", restartTask(extra))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1135,10 +1111,8 @@ func planRestartTask(t *testing.T, s *Service, extra map[string]any) string {
 // until its start is over, and answers the to-do and what its session.start carried.
 func startRestartPlan(t *testing.T, s *Service, f *fakeHub, id string, failure error) (string, map[string]any) {
 	t.Helper()
-	f.mu.Lock()
-	f.failStart = failure
-	before := len(f.starts)
-	f.mu.Unlock()
+	f.setFailStart(failure)
+	before := len(startsOf(f))
 	if _, err := s.startPlan(context.Background(), id, nil, false); err != nil {
 		t.Fatal(err)
 	}
@@ -1152,9 +1126,7 @@ func startRestartPlan(t *testing.T, s *Service, f *fakeHub, id string, failure e
 		over := len(cur.Agents) == 1 || failure != nil && (cur.StartError != "" || inRemedy)
 		return over && len(startsOf(f)) > before && s.taskStarting.Load() == 0
 	})
-	f.mu.Lock()
-	f.failStart = nil
-	f.mu.Unlock()
+	f.setFailStart(nil)
 	return todo, startsOf(f)[before]
 }
 
@@ -1210,7 +1182,7 @@ func assertAnswerDismissal(t *testing.T, s *Service, st Store, id string, want t
 	}
 }
 
-func dismissalEnv(t *testing.T, st *memStore, at time.Time, ask bool) *todoEnv {
+func dismissalEnv(t *testing.T, st Store, at time.Time, ask bool) *todoEnv {
 	t.Helper()
 	e := newTodoEnv(t, st)
 	e.s.todos.loaded = true
@@ -1388,12 +1360,6 @@ func repoMachine(f *fakeHub, offline *bool) {
 
 var planIDPattern = regexp.MustCompile(`plan_[0-9a-f]+`)
 
-func fakeStarts(f *fakeHub) int {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return len(f.starts)
-}
-
 func trustFixture(t *testing.T) (*Service, *fakeHub) {
 	t.Helper()
 	f := newFakeHub().withMachine()
@@ -1406,7 +1372,7 @@ func trustFixture(t *testing.T) (*Service, *fakeHub) {
 // runtime closed the turn, its end as the transcript reader maps it (Codex's task_complete, transcript/codex.go).
 // An open turn ends on a tool call still running.
 func turnPage(turn, reply string, closed bool) []proto.Item {
-	at := time.Now().UTC()
+	at := turnStamp().UTC()
 	items := []proto.Item{{ID: turn + "-ask#0", Kind: proto.KindText, Role: "user", Text: "iPad 横屏时登录页崩溃，修好并补测试", TS: at}}
 	if reply != "" {
 		items = append(items, proto.Item{ID: turn + "-reply#0", Kind: proto.KindText, Role: "assistant", Text: reply, TS: at})
@@ -1430,7 +1396,14 @@ func turnRow(status string, rev int64, text string) proto.Session {
 		state = proto.StateUnknown
 	}
 	return proto.Session{SessionID: "s1", MachineID: "box", Cwd: "/code/app", Agent: "codex", Status: status, State: state,
-		LastText: text, Rev: rev, UpdatedAt: time.Now()}
+		LastText: text, Rev: rev, UpdatedAt: turnStamp()}
+}
+
+// turnStamp is a row's or a page's time, after the step before it: a turn stamped as the ledger began or its agent was
+// linked is one from before them. Outside a turnBubble the sleep is a short real one that yields the goroutine.
+func turnStamp() time.Time {
+	time.Sleep(time.Microsecond) // sleep-ok: in a turnBubble, returns once all its goroutines wait: steps go one at a time
+	return time.Now()
 }
 
 // nodeListed has box's node list row, and the manager hear that list (setSessions): all the manager is told of a session
@@ -1448,9 +1421,7 @@ func countTurns(t *testing.T, s *Service, todo string, hubs ...*fakeHub) (n turn
 	t.Helper()
 	n.receipts = len(recoveryReceipts(t, s, todo))
 	for _, f := range hubs {
-		f.mu.Lock()
-		n.judgments += f.judged
-		f.mu.Unlock()
+		n.judgments += judgeCalls(f)
 		n.messages += len(f.notices())
 	}
 	return n
@@ -1481,6 +1452,26 @@ func stillTurns(t *testing.T, what string, want turnCounts, s *Service, todo str
 		t.Fatalf("%s: receipts=%d judgments=%d supervision messages=%d, want %d, %d, %d", what, got.receipts, got.judgments, got.messages,
 			want.receipts, want.judgments, want.messages)
 	}
+}
+
+// turnBubble runs fn on newSupervisedService's task in a synctest bubble: waitFor's polls and stillTurns' window pass on
+// its clock, and the window ends only once nothing in the bubble can run before its end, so a late duplicate still lands
+// in it. The fake model's server starts outside (its accept loop would hold the clock); each call closes its connection.
+func turnBubble(t *testing.T, fn func(t *testing.T, s *Service, f *fakeHub, todo Todo)) {
+	f := newFakeHub()
+	f.sessions["box"], f.settings = nil, &Settings{Timezone: "Asia/Shanghai"}
+	f.fakeModel(t)
+	f.hello.Models.AI.Headers = map[string]string{"Connection": "close"} // a custom header: model errors here read "close" as "***"
+	synctest.Test(t, func(t *testing.T) {
+		s, todo := newSupervisedServiceOnHub(t, f, nil, Options{})
+		endFleetQueue(t, s)
+		fn(t, s, f, todo)
+	})
+}
+
+// runTurnBubble is turnBubble as t's subtest name.
+func runTurnBubble(t *testing.T, name string, fn func(t *testing.T, s *Service, f *fakeHub, todo Todo)) {
+	t.Run(name, func(t *testing.T) { turnBubble(t, fn) })
 }
 
 // workMark is when the manager last took a start of todo's work (zero: none).
@@ -1517,8 +1508,15 @@ func shortTurnRetries(t *testing.T, base time.Duration) {
 // second time. The test's first manager is not stopped the way a process is, and what it still runs reads them.
 func restartedOn(t *testing.T, st Store) (*Service, *fakeHub) {
 	t.Helper()
+	return restartedOnTimed(t, st, shortSuperviseTimings)
+}
+
+// restartedOnTimed is restartedOn with times as the supervision timings, set before main is listed: a restored
+// digest can go out from there on.
+func restartedOnTimed(t *testing.T, st Store, times superviseTimings) (*Service, *fakeHub) {
+	t.Helper()
 	s, f := newTaskServiceOn(t, st)
-	shortSupervise(t, s)
+	superviseTimed(t, s, times)
 	f.mu.Lock()
 	f.hello.Assistant.MachineID = "server"
 	f.known["conv1"] = true
@@ -1552,7 +1550,7 @@ func pureCoreJSON[T any](t *testing.T, data []byte) T {
 
 func workspaceQueueService(t *testing.T, database *db.DB) (*Service, *fakeHub) {
 	t.Helper()
-	f := newFakeHub()
+	f := newFakeHub().withMachine()
 	f.devices = []Device{
 		{ID: "server", Name: "Server", Home: "/home/me", Online: true, Reachable: true},
 		{ID: "box", Name: "Box", Home: "/home/me", Online: true, Reachable: true},
@@ -1582,12 +1580,16 @@ func workspaceQueueService(t *testing.T, database *db.DB) (*Service, *fakeHub) {
 		s = newStorelessService(t, f)
 	}
 	s.briefsOptional = true
-	setSettings(t, s, func(v *Settings) { v.Main = "conv1" })
+	setSettings(t, s, func(v *Settings) { v.Main, v.MachineID = "conv1", "server" })
+	seedVerifiedOwnerTurn(t, s, f, "server", "conv1", "Proceed")
 	return s, f
 }
 
 func planWorkspaceQueueTask(t *testing.T, s *Service, chat string, task map[string]any) (string, *TaskPlan) {
 	t.Helper()
+	if f, ok := s.hub.(*fakeHub); ok && chat != "" {
+		seedVerifiedOwnerTurn(t, s, f, s.mainMachine(context.Background()), chat, fmt.Sprint(task["title"]))
+	}
 	if _, ok := task["role"]; !ok {
 		task["role"] = "worker"
 	}
@@ -1686,13 +1688,9 @@ type containerWorkspaceMemStore struct {
 
 func newContainerWorkspaceMemStore() *containerWorkspaceMemStore {
 	return &containerWorkspaceMemStore{
-		memRepoStore: newMemRepoStore(),
-		rules:        map[string]repositorystore.WorkspaceRulesRecord{},
-		naming:       map[string]workspacenaming.Plan{},
-		workspaces:   map[string]*taskworkspace.Record{},
-		heads:        map[string]string{},
-		todos:        map[string]db.TodoRow{},
-		feed:         map[string][]db.FeedRow{},
+		memRepoStore: newMemRepoStore(), rules: map[string]repositorystore.WorkspaceRulesRecord{},
+		naming: map[string]workspacenaming.Plan{}, workspaces: map[string]*taskworkspace.Record{},
+		heads: map[string]string{}, todos: map[string]db.TodoRow{}, feed: map[string][]db.FeedRow{},
 	}
 }
 
@@ -1976,15 +1974,9 @@ func (m *containerWorkspaceMemStore) BeginTaskWorkspace(ctx context.Context, tod
 		return nil, taskworkspace.Failure("operation_conflict", "manager", op, "", "")
 	}
 	r := &taskworkspace.Record{
-		SchemaVersion: 1,
-		WorkspaceID:   "ws_" + taskworkspace.Hash([]string{manager, todo, op})[:24],
-		OperationID:   op,
-		Plan:          plan,
-		InputDigest:   taskworkspace.InputKey(plan),
-		State:         "preparing",
-		Repositories:  []taskworkspace.Instance{},
-		Revision:      1,
-		Uses:          []string{},
+		SchemaVersion: 1, WorkspaceID: "ws_" + taskworkspace.Hash([]string{manager, todo, op})[:24], OperationID: op,
+		Plan: plan, InputDigest: taskworkspace.InputKey(plan), State: "preparing",
+		Repositories: []taskworkspace.Instance{}, Revision: 1, Uses: []string{},
 	}
 	// As repositorystore: a cancelled head hands its Node receipt to the new operation.
 	if current != nil && current.State == "cancelled" {
@@ -2002,7 +1994,7 @@ func (m *containerWorkspaceMemStore) BeginTaskWorkspace(ctx context.Context, tod
 	return cloneWorkspaceRecord(r), nil
 }
 
-func (m *containerWorkspaceMemStore) MutateTaskWorkspace(_ context.Context, todo, op string, version int64, action, use string, closedBefore ...time.Time) (*taskworkspace.Record, error) {
+func (m *containerWorkspaceMemStore) MutateTaskWorkspace(_ context.Context, todo, op string, version int64, action, use string) (*taskworkspace.Record, error) {
 	m.wmu.Lock()
 	defer m.wmu.Unlock()
 	r, ok := m.workspaces[op]
@@ -2073,9 +2065,7 @@ func seedContainerCatalog(t *testing.T, st Store, repos ...struct{ id, url strin
 			t.Fatal(err)
 		}
 		doc.Repositories = append(doc.Repositories, RepositoryBinding{
-			Identity:   id,
-			ID:         r.id,
-			VerifiedAt: time.Now().UTC(),
+			Identity: id, ID: r.id, VerifiedAt: time.Now().UTC(),
 		})
 	}
 	if err := st.PutSetting(context.Background(), repositoriesKey, doc); err != nil {
@@ -2105,7 +2095,7 @@ type containerTestHarness struct {
 
 type workspaceFixtureStore interface {
 	Store
-	workspaceNamingStore
+	managedworkspace.PlanStore
 	todoRepositoryStore
 }
 
@@ -2127,10 +2117,7 @@ func newWorkspaceTestHarness(t *testing.T, st workspaceFixtureStore) *containerT
 
 func workspaceTestHarnessOn(st workspaceFixtureStore, s *Service, f *fakeHub) *containerTestHarness {
 	h := &containerTestHarness{
-		s:        s,
-		f:        f,
-		st:       st,
-		physical: map[string]*taskworkspace.Record{},
+		s: s, f: f, st: st, physical: map[string]*taskworkspace.Record{},
 	}
 	f.nodes = map[string]nodeAnswer{
 		"worktree.status": func(string, json.RawMessage) (any, error) {
@@ -2158,14 +2145,9 @@ func workspaceTestHarnessOn(st workspaceFixtureStore, s *Service, f *fakeHub) *c
 			h.prepareCalls++
 			h.lastPrepare = req
 			r := taskworkspace.Record{
-				SchemaVersion:   1,
-				WorkspaceID:     req.WorkspaceID,
-				OperationID:     req.OperationID,
-				NodeOperationID: req.OperationID,
-				Plan:            req.Plan,
-				InputDigest:     taskworkspace.InputKey(req.Plan),
-				State:           "ready",
-				Uses:            []string{},
+				SchemaVersion: 1, WorkspaceID: req.WorkspaceID, OperationID: req.OperationID,
+				NodeOperationID: req.OperationID, Plan: req.Plan, InputDigest: taskworkspace.InputKey(req.Plan),
+				State: "ready", Uses: []string{},
 			}
 			for i, p := range req.Plan.Repositories {
 				commit := strings.Repeat(fmt.Sprintf("%x", i+1), 40)
@@ -2175,15 +2157,9 @@ func workspaceTestHarnessOn(st workspaceFixtureStore, s *Service, f *fakeHub) *c
 					commit, common = input.Local.Commit, input.Local.CommonDir
 				}
 				r.Repositories = append(r.Repositories, taskworkspace.Instance{
-					RepoID:         p.RepoID,
-					Input:          input,
-					RelativePath:   p.RelativePath,
-					Path:           p.AbsolutePath,
-					CommonDir:      common,
-					TaskBranch:     p.TaskBranch,
-					ResolvedRef:    "refs/heads/main",
-					ResolvedCommit: commit,
-					State:          "ready",
+					RepoID: p.RepoID, Input: input, RelativePath: p.RelativePath, Path: p.AbsolutePath,
+					CommonDir: common, TaskBranch: p.TaskBranch, ResolvedRef: "refs/heads/main", ResolvedCommit: commit,
+					State: "ready",
 				})
 			}
 			h.physical[req.OperationID] = &r
@@ -2355,7 +2331,7 @@ func taskInboxArgs(items ...string) json.RawMessage {
 }
 
 type taskInboxFailStore struct {
-	*db.DB
+	DB           *db.DB
 	failCreate   atomic.Bool
 	failEdit     atomic.Bool
 	failInbox    atomic.Bool
@@ -2496,11 +2472,7 @@ func readonlyEngineLaunchers() []proto.Launcher {
 
 func taskRecoveryDatabase(t *testing.T) *db.DB {
 	t.Helper()
-	database, err := db.Open(context.Background(), newMigratedDatabase(t, db.ManagerSet), db.ManagerSet)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(database.Close)
+	database := managerDB(t)
 	return database
 }
 
@@ -2644,6 +2616,7 @@ type ctxAwareLinkStore struct {
 	rows        []db.TodoRow
 	linked      int
 	failSession string
+	decisions   []db.TodoDecisionRow // what ListTodoDecisions answers
 }
 
 func newCtxAwareLinkStore() *ctxAwareLinkStore {
@@ -2675,7 +2648,7 @@ func (st *ctxAwareLinkStore) ListTodoSources(context.Context) (map[string]db.Tod
 }
 
 func (st *ctxAwareLinkStore) ListTodoDecisions(context.Context, string, bool) ([]db.TodoDecisionRow, error) {
-	return nil, nil
+	return append([]db.TodoDecisionRow(nil), st.decisions...), nil
 }
 
 func (st *ctxAwareLinkStore) CreateTodo(_ context.Context, t db.TodoRow) error {
@@ -2731,7 +2704,7 @@ func shortTaskStartReconcile(t *testing.T) {
 // successorGateHub holds session.start at a gate, outside the fake's own lock, the way a node that is still building
 // the session holds its answer; fail answers that many of the held starts with an error once the gate opens.
 type successorGateHub struct {
-	*fakeHub
+	Hub
 	arrived  chan struct{}
 	gate     chan struct{}
 	mu       sync.Mutex
@@ -2756,7 +2729,7 @@ func (h *successorGateHub) DeviceCall(ctx context.Context, p DeviceCall) (json.R
 			return nil, errors.New("the node could not start the agent")
 		}
 	}
-	return h.fakeHub.DeviceCall(ctx, p)
+	return h.Hub.DeviceCall(ctx, p)
 }
 
 // stoppedTaskOnGate is newQuietService with h as the service's hub from the start, and a task whose only agent has
@@ -2775,7 +2748,7 @@ func stoppedTaskOnGate(t *testing.T) (*Service, *successorGateHub, Todo) {
 	// No fake model server: its listener would never count as durably blocked in the test's bubble, and nothing here
 	// asks a model.
 	f.ownModels = true
-	h := &successorGateHub{fakeHub: f, arrived: make(chan struct{}, 4), gate: make(chan struct{})}
+	h := &successorGateHub{Hub: f, arrived: make(chan struct{}, 4), gate: make(chan struct{})}
 	s := withSettings(t, f, New(Options{Hub: h, Logf: testLogf(t)}))
 	t.Cleanup(s.stopQuietTimers)
 	shortSupervise(t, s)
@@ -2848,6 +2821,39 @@ func (s *Service) toolTaskPlan(ctx context.Context, sessionID string, args json.
 	return s.toolTaskPlanFrom(ctx, s.mainMachine(ctx), sessionID, args)
 }
 
+func seedInteractiveTurn(t testing.TB, s *Service, f *fakeHub, machine, session, words string) string {
+	t.Helper()
+	machine = firstNonEmpty(machine, "server")
+	msgID := "cm_" + randomHex(6)
+	f.mu.Lock()
+	f.hello.Assistant.MachineID = firstNonEmpty(f.hello.Assistant.MachineID, machine)
+	if !slices.Contains(f.hello.Assistant.Machines, machine) {
+		f.hello.Assistant.Machines = append(f.hello.Assistant.Machines, machine)
+	}
+	if _, ok := f.sessions[machine]; !ok {
+		f.sessions[machine] = nil
+	}
+	if f.sentItems == nil {
+		f.sentItems = map[string][]proto.Item{}
+	}
+	f.sentItems[session] = []proto.Item{{ClientMsgID: msgID, Role: "user", Kind: proto.KindText, Text: words}}
+	f.mu.Unlock()
+	if s.store() != nil {
+		setSettings(t, s, func(v *Settings) { v.MachineID = machine })
+	}
+	return msgID
+}
+
+func seedVerifiedOwnerTurn(t testing.TB, s *Service, f *fakeHub, machine, session, words string) {
+	t.Helper()
+	msgID := seedInteractiveTurn(t, s, f, machine, session, words)
+	f.mu.Lock()
+	f.sentItems[session][0].ID = msgID
+	f.mu.Unlock()
+	s.originSet(context.Background(), firstNonEmpty(machine, "server"), session, OriginUser, "", "")
+	s.humanSent.note(session, msgID, words)
+}
+
 // newTaskService is an assistant on a fake hub with machine box, whose task agents are followed at once.
 func newTaskService(t *testing.T) (*Service, *fakeHub) {
 	t.Helper()
@@ -2881,10 +2887,10 @@ func planArgs(readonly bool) json.RawMessage {
 	return raw
 }
 
-// waitFor returns as soon as ok holds; the long cap only matters on a machine loaded enough to starve the goroutine being waited on.
+// waitFor returns as soon as ok holds, so work a test needs finished beyond ok gets a wait of its own; the long cap only matters on a machine loaded enough to starve the goroutine being waited on.
 func waitFor(t testing.TB, what string, ok func() bool) {
 	t.Helper()
-	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) { // sleep-ok: poll interval of a deadline loop; moved unchanged from tasks_test.go (#22546)
+	for start := time.Now(); time.Since(start) < 30*time.Second; time.Sleep(min(time.Since(start)+time.Millisecond, 10*time.Millisecond)) { // sleep-ok: poll interval of a deadline loop, doubling from 1 ms to 10 ms: most conditions hold within a few ms (#26136)
 		if ok() {
 			return
 		}
@@ -2907,7 +2913,10 @@ func startedTask(t *testing.T, s *Service, f *fakeHub) Todo {
 	if _, err := s.toolTaskPlan(context.Background(), "conv1", planArgs(true)); err != nil {
 		t.Fatal(err)
 	}
-	waitFor(t, "the link", func() bool { return len(onlyTodo(s).Agents) == 1 })
+	waitFor(t, "the link", func() bool { return len(onlyTodo(s).Agents) == 1 && s.taskStarting.Load() == 0 })
+	// The start's detached tab naming asks agent.title; on a busy runner it came after a test swapped in its capturing
+	// model and was counted as one of that test's calls. Let it finish first.
+	waitAgentTabNaming(t, s)
 	return onlyTodo(s)
 }
 

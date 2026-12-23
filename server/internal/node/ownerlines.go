@@ -42,9 +42,18 @@ import (
 // owner left out (a blocked folder or herdr session never reaches the list; with "Persona-started sessions only" on,
 // only those). Each carries its masked text, whether the transcript counts it as a typed turn, the marks the line
 // itself has about its sender (ownerMarks) and, for a line Persona's send route wrote, the client_msg_id the node's
-// echo ties it to. A typed line with none of these is looked up with the node's one sender matcher (findSenders,
+// echo ties it to, and the end of the Agent's latest reply before it (#29254: what a short answer such as "ok" answers;
+// the reader keeps it as it reads, and one that starts over from a saved position, as after a restart, reads back the
+// reply before it once the transcript grows).
+// A line Claude Code wrote for a one-shot run of its command line (`claude -p`: the line's own
+// entrypoint is "sdk-cli", transcript.ClaudeOneShot) is a program's prompt and goes marked program (#29255), unless its
+// session is one where that entrypoint is the owner's: a runtime's row (Paseo runs the command line itself), the desktop
+// app's (New Agent starts with it, #15522), one Persona started or forked, or a transcript a runtime names as its own
+// (oneShotIsProgram, the exceptions the offline list makes, claude_oneshot.go). The offline list leaves such runs out, but
+// only when it finds their entrypoint near the transcript's end, which a run still being written may not have there. A typed line with none of these is looked up with the node's one sender matcher (findSenders,
 // senders.go, #22324): the session whose tool call carried its words just before it. The query holds only the runs of
-// the line's words the matcher compares (proto.SenderQueryFor, from the text before masking), and only until the line
+// the line's words the matcher compares (proto.LineSenderQueryFor, from the text before masking; a line under six runes,
+// an owner's "ok", whole, against the calls that may have gone to its session, #28730), and only until the line
 // is resolved; a search that could not read everything (Stats.Complete false) is asked again the next round, up to
 // ownerLinesSearchTries rounds, after which the line goes marked incomplete. It judges nothing: the manager decides with
 // the owner_messages rule.
@@ -58,9 +67,11 @@ import (
 // 0600, written whole and renamed), and leave it only when the manager says it took them: a manager away or one that
 // refuses keeps them, and a later connection (a resident node carries the report from one connection's Node to the
 // next, attach.go) sends them. A position is saved only up to the lines already queued, so a node that stops between
-// reading a line and queuing it reads it again. The queue keeps the newest ownerLinesQueueMost lines and
-// ownerLinesQueueBytes, none older than ownerLinesQueueAge. The manager keys a line on (machine, session, item); the
-// copies resume and fork write of earlier lines (same second, same words, another session) are sent once (Copies).
+// reading a line and queuing it reads it again. While rounds run, a position-only save can wait up to a minute.
+// On restart the node rereads that tail, and the copy keys saved at enqueue time keep previously queued user lines
+// out of the queue. The manager also deduplicates on (machine, session, item). The queue keeps the newest
+// ownerLinesQueueMost lines and ownerLinesQueueBytes, none older than ownerLinesQueueAge. The copies resume and fork
+// write of earlier lines (same second, same words, another session) are sent once (Copies).
 //
 // A transcript seen for the first time (a new session, or one the file does not name) is read from at most its last
 // ownerLinesColdBytes, and its lines count only after Since (when this computer first ran the report: nothing written
@@ -73,17 +84,21 @@ const ownerLinesFile = "owner-lines.json"
 func OwnerLinesPath() string { return filepath.Join(identity.HomeDir(), ownerLinesFile) }
 
 const (
-	ownerLinesColdBytes   = 4 << 20        // a transcript first seen is read from at most this much before its end
-	ownerLinesReadMost    = 16 << 20       // bytes one round reads of one transcript; the rest the next round
-	ownerLinesBackfill    = 24 * time.Hour // a line of a transcript first seen counts only this far back
-	ownerLinesCopyKeep    = 24 * time.Hour // how long a line's copy key is kept
-	ownerLinesTailKeep    = 7 * 24 * time.Hour
-	ownerLinesSendWait    = 30 * time.Second
-	ownerLinesRetryFirst  = 5 * time.Second
-	ownerLinesRetryMost   = 5 * time.Minute
-	ownerLinesBatchBytes  = 1 << 20
-	ownerLinesSearchWait  = 20 * time.Second // how long one round's sender search may take
-	ownerLinesSearchTries = 10               // rounds a line waits for a complete search before it goes as incomplete
+	ownerLinesColdBytes         = 4 << 20        // a transcript first seen is read from at most this much before its end
+	ownerLinesReadMost          = 16 << 20       // bytes one round reads of one transcript; the rest the next round
+	ownerLinesBackfill          = 24 * time.Hour // a line of a transcript first seen counts only this far back
+	ownerLinesCopyKeep          = 24 * time.Hour // how long a line's copy key is kept
+	ownerLinesTailKeep          = 7 * 24 * time.Hour
+	ownerLinesPositionSaveEvery = time.Minute
+	ownerLinesSendWait          = 30 * time.Second
+	ownerLinesRetryFirst        = 5 * time.Second
+	ownerLinesRetryMost         = 5 * time.Minute
+	ownerLinesBatchBytes        = 1 << 20
+	ownerLinesSearchWait        = 20 * time.Second // how long one round's sender search may take
+	ownerLinesSearchTries       = 10               // rounds a line waits for a complete search before it goes as incomplete
+	// ownerLinesSettleAfter: a search that found no sender settles a line only once it ran this long after the line
+	// arrived; the sending call may reach its transcript a moment after the line reaches its own (#25394).
+	ownerLinesSettleAfter = 10 * time.Second
 )
 
 var (
@@ -117,17 +132,21 @@ type ownerTailMark struct {
 	Seen  time.Time `json:"seen"`
 }
 
-// ownerRow is one listed session whose transcript grew.
+// ownerRow is one listed session whose transcript grew. program: a line a one-shot run of Claude Code wrote here is a
+// program's (oneShotIsProgram).
 type ownerRow struct {
 	session, path                             string
 	runtime, workspace, tab, cwd, title, pane string
+	program                                   bool
 }
 
 // ownerHeld is a line read in one round and queued in the next.
 type ownerHeld struct {
-	row   ownerRow
-	item  proto.Item
-	typed bool // the transcript counts it as a typed turn
+	row     ownerRow
+	item    proto.Item
+	typed   bool   // the transcript counts it as a typed turn
+	program bool   // a program's one-shot run of Claude Code wrote it (ownerRow.program and the line's entrypoint)
+	reply   string // the end of the Agent's latest reply before it, unmasked
 }
 
 // ownerTail reads one transcript as it grows.
@@ -140,6 +159,82 @@ type ownerTail struct {
 	meta    transcript.Meta
 	cold    bool // read from a position no file named: its lines count only after Since and within the backfill
 	seen    time.Time
+	// reply is the end of the Agent's latest reply read so far (its text items since the user line before them, at
+	// most ownerReplyKeep bytes, unmasked); replied: a user line came after it, so the Agent's next text starts another.
+	// resumed: the reader starts from a saved position and has not read back the reply before it yet (seedReply).
+	reply   []byte
+	replied bool
+	resumed bool
+}
+
+// ownerReplySeedBytes is how much of a transcript before a saved position a resumed reader reads back for the reply
+// before it: the reply ends where the reader stopped, so its text is in the last few KiB.
+const ownerReplySeedBytes = 64 << 10
+
+// noteItem notes what an item says of the reply: an Agent's text is part of it; a user line ends it.
+func (t *ownerTail) noteItem(it proto.Item) {
+	switch {
+	case it.Role == "assistant" && it.Kind == proto.KindText && strings.TrimSpace(it.Text) != "":
+		t.noteReply(strings.TrimSpace(it.Text))
+	case ownerUserText(it):
+		t.replied = true
+	}
+}
+
+// ownerUserText: a user line with words, not a tool's result.
+func ownerUserText(it proto.Item) bool {
+	return it.Role == "user" && it.Kind == proto.KindText && it.ToolUseID == "" && strings.TrimSpace(it.Text) != ""
+}
+
+// seedReply reads back the reply before a resumed reader's position (#29254): a node restarted between the Agent's
+// reply and the owner's answer to it (every upgrade restarts it) would otherwise send the answer with none. It reads
+// at most ownerReplySeedBytes before the position, from the first whole line in them.
+func (t *ownerTail) seedReply(fh *os.File) {
+	t.resumed = false
+	start := max(0, t.off-ownerReplySeedBytes)
+	buf := make([]byte, t.off-start)
+	n, err := fh.ReadAt(buf, start)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return
+	}
+	buf = buf[:n]
+	if start > 0 { // the window starts inside a line
+		i := bytes.IndexByte(buf, '\n')
+		if i < 0 {
+			return
+		}
+		buf = buf[i+1:]
+	}
+	var meta transcript.Meta
+	for line := range bytes.SplitSeq(buf, []byte{'\n'}) {
+		if len(bytes.TrimSpace(line)) == 0 {
+			continue
+		}
+		for _, it := range transcript.ParseLine(0, line, &meta) {
+			t.noteItem(it)
+		}
+	}
+}
+
+// ownerReplyKeep is how much of a reply a reader keeps before masking: room for what masking takes away.
+const ownerReplyKeep = 2 * assistantwire.OwnerLineReplyMax
+
+// noteReply adds an Agent's text item to the reply it belongs to: the latest, or a new one after a user line.
+func (t *ownerTail) noteReply(text string) {
+	if t.replied {
+		t.reply, t.replied = t.reply[:0], false
+	}
+	if len(t.reply) > 0 {
+		t.reply = append(t.reply, '\n')
+	}
+	t.reply = append(t.reply, text...)
+	if len(t.reply) > ownerReplyKeep {
+		cut := len(t.reply) - ownerReplyKeep
+		for cut < len(t.reply) && !utf8.RuneStart(t.reply[cut]) {
+			cut++
+		}
+		t.reply = append(t.reply[:0], t.reply[cut:]...)
+	}
 }
 
 // ownerRound is what a round reads, and how it sends and ties lines to Persona's sends.
@@ -166,15 +261,18 @@ type ownerLineReport struct {
 	running bool
 
 	// mu: the round's side, held through a round.
-	mu        sync.Mutex
-	loaded    bool
-	state     ownerLinesState
-	tails     map[string]*ownerTail
-	committed map[string]ownerTailMark // the positions up to the lines queued: what the file gets
-	held      []ownerHeld
-	dirty     bool
-	retryAt   time.Time
-	retryWait time.Duration
+	mu             sync.Mutex
+	loaded         bool
+	stopped        bool
+	state          ownerLinesState
+	tails          map[string]*ownerTail
+	committed      map[string]ownerTailMark // the positions up to the lines queued: what the file gets
+	held           []ownerHeld
+	immediateDirty bool
+	positionDirty  bool // committed positions or expired copy keys awaiting a save
+	lastSaved      time.Time
+	retryAt        time.Time
+	retryWait      time.Duration
 }
 
 func newOwnerLineReport(path string, logf func(string, ...any)) *ownerLineReport {
@@ -238,10 +336,13 @@ func (r *ownerLineReport) drain() {
 	}
 }
 
-// round queues the lines the previous round held, reads what the rows' transcripts gained, saves the file and sends.
+// round queues the lines the previous round held, reads what the rows' transcripts gained, saves if due and sends.
 func (r *ownerLineReport) round(round *ownerRound) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.stopped {
+		return
+	}
 	now := r.now()
 	r.load(now)
 	before := r.positions() // the positions after the lines held: what the file gets once they are queued
@@ -249,11 +350,13 @@ func (r *ownerLineReport) round(round *ownerRound) {
 	r.lookForSenders(round)
 	r.held = r.read(round, now)
 	if !maps.Equal(before, r.committed) {
-		r.dirty = true
+		r.positionDirty = true
 	}
 	r.committed = before
 	r.prune(now)
-	if r.dirty {
+	// Queue changes and their copy keys must reach disk together. A stale position only costs a reread because
+	// those keys are already on disk. Only committed positions are eligible for either kind of save.
+	if r.immediateDirty || r.positionDirty && r.now().Sub(r.lastSaved) >= ownerLinesPositionSaveEvery {
 		r.save()
 	}
 	if round.send != nil && !now.Before(r.retryAt) {
@@ -280,7 +383,7 @@ func (r *ownerLineReport) load(now time.Time) {
 	}
 	if r.state.Since.IsZero() {
 		r.state.Since = now
-		r.dirty = true
+		r.immediateDirty = true
 	}
 	if r.state.Copies == nil {
 		r.state.Copies = map[string]time.Time{}
@@ -317,10 +420,9 @@ func (r *ownerLineReport) read(round *ownerRound, now time.Time) []ownerHeld {
 			continue
 		}
 		off := t.off
-		items := t.readNew()
+		items, oneShot := t.readNew()
 		if t.off != off {
 			t.seen = now
-			r.dirty = true
 		}
 		after := r.state.Since
 		if t.cold {
@@ -335,11 +437,17 @@ func (r *ownerLineReport) read(round *ownerRound, now time.Time) []ownerHeld {
 			typed[ownerItemStem(p.ID)] = true
 		}
 		for _, it := range items {
-			if it.Role != "user" || it.Kind != proto.KindText || it.ToolUseID != "" || strings.TrimSpace(it.Text) == "" ||
-				it.TS.IsZero() || !it.TS.After(after) {
+			if !ownerUserText(it) {
+				t.noteItem(it)
 				continue
 			}
-			held = append(held, ownerHeld{row: row, item: it, typed: typed[ownerItemStem(it.ID)]})
+			reply := string(t.reply)
+			t.noteItem(it)
+			if it.TS.IsZero() || !it.TS.After(after) {
+				continue
+			}
+			stem := ownerItemStem(it.ID)
+			held = append(held, ownerHeld{row: row, item: it, typed: typed[stem], program: row.program && oneShot[stem], reply: reply})
 		}
 	}
 	return held
@@ -357,7 +465,7 @@ func (r *ownerLineReport) tail(path string, now time.Time) *ownerTail {
 	}
 	t := &ownerTail{path: path, seen: now}
 	if m, ok := r.committed[path]; ok {
-		t.off, t.lines, t.head = m.Off, m.Lines, m.Head
+		t.off, t.lines, t.head, t.resumed = m.Off, m.Lines, m.Head, m.Off > 0
 	} else {
 		if now.Sub(st.ModTime()) > ownerLinesBackfill {
 			return nil
@@ -365,7 +473,6 @@ func (r *ownerLineReport) tail(path string, now time.Time) *ownerTail {
 		t.cold = true
 	}
 	r.tails[path] = t
-	r.dirty = true
 	return t
 }
 
@@ -401,12 +508,12 @@ func (r *ownerLineReport) queueHeld(round *ownerRound, now time.Time) {
 		r.state.Copies[key] = now
 		e := ownerQueued{Line: r.line(h)}
 		if round.senders != nil && ownerNeedsSender(e.Line) {
-			if q, ok := proto.SenderQueryFor(ownerQueryKey(e.Line), h.item.TS, h.row.session, h.row.pane, h.item.Text); ok {
+			if q, ok := proto.LineSenderQueryFor(ownerQueryKey(e.Line), h.item.TS, h.row.session, h.row.pane, h.item.Text); ok {
 				e.Query = &q
 			}
 		}
 		r.state.Queue = append(r.state.Queue, e)
-		r.dirty = true
+		r.immediateDirty = true
 	}
 }
 
@@ -417,7 +524,8 @@ func (r *ownerLineReport) line(h ownerHeld) assistantwire.OwnerLine {
 	return assistantwire.OwnerLine{
 		SessionID: wireids.SessionID(h.row.session), Item: assistantwire.TranscriptItemID(it.ID), At: it.TS.UTC(),
 		Runtime: h.row.runtime, Workspace: h.row.workspace, Tab: h.row.tab, Cwd: h.row.cwd, Title: h.row.title,
-		Text: text, Clipped: clipped, TypedTurn: h.typed, Marks: ownerMarks(it), From: it.From,
+		Text: text, Clipped: clipped, Reply: tailBytes(transcript.MaskSecrets(h.reply), assistantwire.OwnerLineReplyMax),
+		TypedTurn: h.typed, Marks: ownerMarks(it, h.program), From: it.From,
 		ClientMsgID: wireids.ClientMsgID(it.ClientMsgID),
 	}
 }
@@ -478,17 +586,20 @@ func (r *ownerLineReport) lookForSenders(round *ownerRound) {
 		case ok:
 			m.Key = string(e.Line.Item)
 			e.Line.Sender, e.Line.Search = &m, assistantwire.OwnerLineSearchComplete
+		case res.Stats.Complete && r.now().Sub(e.Line.At) < ownerLinesSettleAfter:
+			continue // too soon to call it no one's: looked for again the next round
 		case res.Stats.Complete:
 			e.Line.Search = assistantwire.OwnerLineSearchComplete
 		default:
 			if e.Tries++; e.Tries < ownerLinesSearchTries {
+				r.immediateDirty = true
 				continue
 			}
 			e.Line.Search = assistantwire.OwnerLineSearchIncomplete
 		}
 		e.Query, e.Tries = nil, 0
+		r.immediateDirty = true
 	}
-	r.dirty = true
 }
 
 // prune drops what is past its time or over the queue's bounds.
@@ -496,14 +607,14 @@ func (r *ownerLineReport) prune(now time.Time) {
 	for k, at := range r.state.Copies {
 		if now.Sub(at) > ownerLinesCopyKeep {
 			delete(r.state.Copies, k)
-			r.dirty = true
+			r.positionDirty = true
 		}
 	}
 	for path, m := range r.committed {
 		if now.Sub(m.Seen) > ownerLinesTailKeep {
 			delete(r.committed, path)
 			delete(r.tails, path)
-			r.dirty = true
+			r.positionDirty = true
 		}
 	}
 	r.state.Tails = r.committed
@@ -523,14 +634,13 @@ func (r *ownerLineReport) prune(now time.Time) {
 	}
 	if drop > 0 {
 		r.state.Queue = slices.Clone(q[drop:])
-		r.dirty = true
+		r.immediateDirty = true
 		r.logf("owner lines: the queue was full or old: %d of the oldest lines dropped", drop)
 	}
 }
 
-// save writes the file whole (a crash leaves the old one or the new one).
+// save writes the file whole under mu (a crash leaves the old one or the new one).
 func (r *ownerLineReport) save() {
-	r.dirty = false
 	raw, err := json.Marshal(r.state)
 	if err == nil {
 		err = os.MkdirAll(filepath.Dir(r.path), 0o700)
@@ -540,6 +650,19 @@ func (r *ownerLineReport) save() {
 	}
 	if err != nil {
 		r.logf("owner lines: save %s: %v", r.path, err)
+		return
+	}
+	r.immediateDirty, r.positionDirty = false, false
+	r.lastSaved = r.now()
+}
+
+// stop flushes committed progress when the node exits. A late poll cannot write after this flush.
+func (r *ownerLineReport) stop() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.stopped = true
+	if r.immediateDirty || r.positionDirty {
+		r.save()
 	}
 }
 
@@ -566,6 +689,7 @@ func (r *ownerLineReport) sendQueue(send func(context.Context, []assistantwire.O
 			taken[ownerQueryKey(l)] = true
 		}
 		r.state.Queue = slices.DeleteFunc(r.state.Queue, func(e ownerQueued) bool { return e.Query == nil && taken[ownerQueryKey(e.Line)] })
+		r.immediateDirty = true
 		r.save()
 	}
 }
@@ -589,45 +713,48 @@ func ownerBatch(q []ownerQueued) []assistantwire.OwnerLine {
 
 // ownerLineSize is about what a line takes in the file and on the wire.
 func ownerLineSize(l assistantwire.OwnerLine) int {
-	return len(l.Text) + len(l.Cwd) + len(l.Title) + 256
+	return len(l.Text) + len(l.Reply) + len(l.Cwd) + len(l.Title) + 256
 }
 
 // readNew parses what was appended since the last read (at most ownerLinesReadMost of it), starting over when the
 // file was rewritten or replaced. A cold reader starts at most ownerLinesColdBytes before the end, counting the lines
 // before it so that a line's seq (and the id of a line that has none) is what the session's own reader gives it.
-func (t *ownerTail) readNew() []proto.Item {
+// oneShot holds the item stems of the lines Claude Code wrote for a one-shot run (their own entrypoint "sdk-cli").
+func (t *ownerTail) readNew() (out []proto.Item, oneShot map[string]bool) {
 	fh, err := os.Open(t.path)
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 	defer fh.Close()
 	st, err := fh.Stat()
 	if err != nil || !st.Mode().IsRegular() {
-		return nil
+		return nil, nil
 	}
 	size := st.Size()
 	if t.off > 0 && (size < t.off || t.head != 0 && firstLineHash(fh) != t.head) {
-		t.off, t.lines, t.head, t.partial, t.meta, t.cold = 0, 0, 0, nil, transcript.Meta{}, true
+		t.off, t.lines, t.head, t.partial, t.meta, t.cold, t.resumed = 0, 0, 0, nil, transcript.Meta{}, true, false
 	}
 	if t.cold && t.off == 0 && size > ownerLinesColdBytes {
 		lines, at, ok := countLinesBefore(fh, size-ownerLinesColdBytes)
 		if !ok {
-			return nil
+			return nil, nil
 		}
 		t.off, t.lines, t.head = at, lines, firstLineHash(fh)
 	}
 	if size == t.off {
-		return nil
+		return nil, nil
+	}
+	if t.resumed { // only once it grows: a transcript no one writes to again needs no reply
+		t.seedReply(fh)
 	}
 	end := min(size, t.off+ownerLinesReadMost)
 	buf := make([]byte, end-t.off)
 	n, err := fh.ReadAt(buf, t.off)
 	if err != nil && !errors.Is(err, io.EOF) {
-		return nil
+		return nil, nil
 	}
 	data := append(t.partial, buf[:n]...)
 	t.off += int64(n)
-	var out []proto.Item
 	for {
 		i := bytes.IndexByte(data, '\n')
 		if i < 0 {
@@ -642,13 +769,21 @@ func (t *ownerTail) readNew() []proto.Item {
 		if len(bytes.TrimSpace(line)) == 0 {
 			continue
 		}
-		out = append(out, transcript.ParseLine(t.lines, line, &t.meta)...)
+		t.meta.Entrypoint = "" // only this line's own entrypoint counts
+		items := transcript.ParseLine(t.lines, line, &t.meta)
+		if len(items) > 0 && items[0].Role == "user" && transcript.ClaudeOneShot(t.meta.Entrypoint) {
+			if oneShot == nil {
+				oneShot = map[string]bool{}
+			}
+			oneShot[ownerItemStem(items[0].ID)] = true
+		}
+		out = append(out, items...)
 	}
 	t.partial = append([]byte(nil), data...)
 	if len(t.partial) > ownerLinesReadMost { // a line this long is no turn: let go
 		t.partial = nil
 	}
-	return out
+	return out, oneShot
 }
 
 // countLinesBefore counts the lines that end before start and returns them with where the line after them begins.
@@ -687,8 +822,8 @@ func firstLineHash(fh *os.File) uint32 {
 	return crc32.ChecksumIEEE(buf[:n])
 }
 
-// ownerMarks are the marks a line carries about its sender.
-func ownerMarks(it proto.Item) []assistantwire.OwnerLineMark {
+// ownerMarks are the marks a line carries about its sender; program: a program's one-shot run of Claude Code wrote it.
+func ownerMarks(it proto.Item, program bool) []assistantwire.OwnerLineMark {
 	var out []assistantwire.OwnerLineMark
 	add := func(ok bool, m assistantwire.OwnerLineMark) {
 		if ok {
@@ -704,6 +839,7 @@ func ownerMarks(it proto.Item) []assistantwire.OwnerLineMark {
 	add(it.Botmux != nil, assistantwire.OwnerLineMarkBot)
 	add(it.ClientMsgID != "", assistantwire.OwnerLineMarkSendRoute)
 	add(it.Queued, assistantwire.OwnerLineMarkQueued)
+	add(program, assistantwire.OwnerLineMarkProgram)
 	return out
 }
 
@@ -731,6 +867,18 @@ func clipBytes(s string, most int) (string, bool) {
 	return s[:end], true
 }
 
+// tailBytes is s's last most bytes, cut on a rune boundary, trimmed.
+func tailBytes(s string, most int) string {
+	if len(s) > most {
+		cut := len(s) - most
+		for cut < len(s) && !utf8.RuneStart(s[cut]) {
+			cut++
+		}
+		s = s[cut:]
+	}
+	return strings.TrimSpace(s)
+}
+
 func latest(a, b time.Time) time.Time {
 	if a.After(b) {
 		return a
@@ -742,7 +890,7 @@ func latest(a, b time.Time) time.Time {
 
 // feedOwnerLines hands the report the poll's rows whose transcript grew, while the manager takes it
 // (managerOwnerLines).
-func (n *Node) feedOwnerLines(list []proto.Session) {
+func (n *Node) feedOwnerLines(list []proto.Session, pass *codexListPass) {
 	if !n.managerOwnerLines.Load() || n.peer == nil {
 		return
 	}
@@ -755,19 +903,36 @@ func (n *Node) feedOwnerLines(list []proto.Session) {
 		}
 	}
 	var rows []ownerRow
+	var unlisted, forked map[string]bool
+	var persona []string
+	programs := sync.OnceFunc(func() { // read only when a row is handed on
+		unlisted, persona = n.runtimes.unlistedTranscripts(), n.personaProjectDirs()
+		n.mu.Lock()
+		forked = maps.Clone(n.forked)
+		n.mu.Unlock()
+	})
 	for i := range list {
 		s := &list[i]
 		id := s.SessionID
 		if !validID(id) || s.Assistant || strings.Contains(id, subagentSep) || identity.SpaceOf(s.Cwd) == identity.SpaceHealth ||
-			(visible != nil && !visible[id]) || n.isAssistantSession(id) || !r.grew(id, s.Rev) {
+			(visible != nil && !visible[id]) {
 			continue
 		}
-		path := n.transcriptPath(id)
+		rowPass := pass
+		if pass != nil && pass.unavailable[id] {
+			// A carried-forward row has no current transcript observation in the list pass.
+			rowPass = nil
+		}
+		if n.isAssistantSessionIn(id, rowPass) || !r.grew(id, s.Rev) {
+			continue
+		}
+		path := n.transcriptPathIn(id, rowPass)
 		if path == "" {
 			continue
 		}
+		programs()
 		rows = append(rows, ownerRow{session: id, path: path, runtime: s.Agent, workspace: s.SpaceName, tab: s.SlotName,
-			cwd: s.Cwd, title: s.Title, pane: s.PaneID})
+			cwd: s.Cwd, title: s.Title, pane: s.PaneID, program: n.oneShotIsProgram(s, path, unlisted, forked, persona)})
 	}
 	peer := n.peer
 	r.feed(&ownerRound{

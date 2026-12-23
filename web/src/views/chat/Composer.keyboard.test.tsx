@@ -2,11 +2,12 @@
 // Keyboard sending must not depend on a browser's sometimes-wrong precise-pointer media query (#8249).
 import { act, type ComponentProps } from "react";
 import { createRoot, type Root } from "react-dom/client";
+import { pinFollowUpMode } from "../../test/follow-up-placement";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { loadPages } from "../../lib/lazy-page";
 import { onModelPicker } from "../../lib/model-switch";
 import { onPermissionPicker } from "../../lib/permissions-command";
-import { Composer, type Outgoing } from "./Composer";
+import { Composer, type Outgoing } from "../shell/chat/Composer";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -42,6 +43,7 @@ afterEach(() => {
 const mount = (props: Partial<ComponentProps<typeof Composer>> = {}) =>
   act(() => root.render(<Composer draftKey="keyboard" placeholder="" onSend={async () => true} {...props} />));
 const box = () => host.querySelector<HTMLTextAreaElement>("textarea")!;
+const sendButton = () => host.querySelector<HTMLButtonElement>('[data-testid="composer-send"]')!;
 const valueSetter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!;
 const setValue = (el: HTMLTextAreaElement, value: string) => {
   valueSetter.call(el, value);
@@ -77,6 +79,37 @@ const plainEnter = async () => {
 };
 const rowReady = async (selector: string) => act(async () => {
   await vi.waitFor(() => expect(host.querySelector(selector)).not.toBeNull());
+});
+
+describe("composer Send button", () => {
+  it("prevents clicks on empty and disabled drafts", async () => {
+    const onSend = vi.fn(async (_message: Outgoing) => true);
+    mount({ onSend });
+    expect(sendButton().disabled).toBe(true);
+    act(() => sendButton().click());
+
+    await type("Keep this draft");
+    expect(sendButton().disabled).toBe(false);
+    mount({ disabled: true, onSend });
+    expect(sendButton().disabled).toBe(true);
+    act(() => sendButton().click());
+    expect(onSend).not.toHaveBeenCalled();
+    expect(box().value).toBe("Keep this draft");
+  });
+
+  it.each(["click", "Ctrl+Enter"])("submits the draft once with %s", async (activation) => {
+    const onSend = vi.fn(async (_message: Outgoing) => true);
+    mount({ onSend });
+    await type("Send this draft");
+    expect(sendButton().disabled).toBe(false);
+
+    if (activation === "click") await act(async () => sendButton().click());
+    else expect((await press({ ctrlKey: true })).defaultPrevented).toBe(true);
+
+    expect(onSend).toHaveBeenCalledExactlyOnceWith({ text: "Send this draft", images: [] });
+    expect(box().value).toBe("");
+    expect(sendButton().disabled).toBe(true);
+  });
 });
 
 describe.sequential("composer keyboard sending without a reliable pointer query", () => {
@@ -252,4 +285,81 @@ describe.sequential("composer keyboard sending without a reliable pointer query"
     await press({ ctrlKey: true });
     expect(onSendNow).not.toHaveBeenCalled();
   });
+
+  it("uses single-message followUpOverride on Ctrl/Cmd+Enter when canSteer is enabled", async () => {
+    const onSend = vi.fn(async (_m: Outgoing) => true);
+    const onSendNow = vi.fn();
+    mount({ working: true, deliveryMode: "queue", canSteer: true, onSend, onSendNow });
+    await type("Steer this once");
+    await press({ ctrlKey: true });
+    expect(onSend).toHaveBeenLastCalledWith({ text: "Steer this once", images: [], followUpOverride: "immediate" });
+    expect(onSendNow).not.toHaveBeenCalled();
+
+    mount({ working: true, deliveryMode: "immediate", canSteer: true, onSend, onSendNow });
+    await type("Queue this once");
+    await press({ metaKey: true });
+    expect(onSend).toHaveBeenLastCalledWith({ text: "Queue this once", images: [], followUpOverride: "queue" });
+    expect(onSendNow).not.toHaveBeenCalled();
+  });
+
+  it("keeps a newly offered follow-up control out of the old hub toolbar", () => {
+    mount({ working: true, deliveryMode: "queue", canSteer: true, followUpMode: { steer: false, onToggle: vi.fn() } });
+    expect(host.querySelector('[data-testid="composer-follow-up-mode"]')).toBeNull();
+    expect(sendButton()).toBeTruthy();
+  });
+
+  it("renders an adopted follow-up toggle only when offered and toggles without stealing focus", async () => {
+    pinFollowUpMode();
+    const onToggle = vi.fn();
+    mount({ working: false, deliveryMode: "send" });
+    expect(host.querySelector('[data-testid="composer-follow-up-mode"]')).toBeNull();
+
+    mount({ working: true, deliveryMode: "queue", canSteer: true, followUpMode: { steer: false, onToggle } });
+    const pill = host.querySelector<HTMLButtonElement>('[data-testid="composer-follow-up-mode"]')!;
+    expect(pill).not.toBeNull();
+    expect(pill.getAttribute("aria-pressed")).toBe("false");
+    expect(pill.getAttribute("data-follow-up-mode")).toBe("queue");
+    act(() => {
+      box().focus();
+      pill.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
+      pill.click();
+    });
+    expect(onToggle).toHaveBeenCalledTimes(1);
+    expect(document.activeElement).toBe(box());
+
+    mount({ working: true, deliveryMode: "immediate", canSteer: true, followUpMode: { steer: true, onToggle } });
+    const steerPill = host.querySelector<HTMLButtonElement>('[data-testid="composer-follow-up-mode"]')!;
+    expect(steerPill.getAttribute("aria-pressed")).toBe("true");
+    expect(steerPill.getAttribute("data-follow-up-mode")).toBe("immediate");
+  });
+});
+
+it("resizes the picker highlight to the active row and places it immediately on hover", async () => {
+  const top = vi.spyOn(HTMLElement.prototype, "offsetTop", "get").mockImplementation(function (this: HTMLElement) {
+    return this.textContent === "review" ? 36 : 0;
+  });
+  const height = vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(function (this: HTMLElement) {
+    return this.textContent === "review" ? 44 : 36;
+  });
+  cleanups.push(() => { top.mockRestore(); height.mockRestore(); });
+  mount({ commands: [
+    { word: "/draft", desc: "", text: "/draft" },
+    { word: "/review", desc: "", text: "/review" },
+  ] });
+  await type("/");
+  await rowReady("[data-slash-palette] [role=option]");
+  const list = host.querySelector("[data-slash-palette] [role=listbox]")!;
+  const highlight = list.querySelector<HTMLElement>(":scope > span[aria-hidden]")!;
+  const [first, second] = list.querySelectorAll<HTMLButtonElement>("[role=option]");
+
+  await press({ key: "ArrowDown" });
+  expect(second.getAttribute("aria-selected")).toBe("true");
+  expect(highlight.style.height).toBe("44px");
+  expect(highlight.style.transform).toBe("translateY(36px)");
+
+  act(() => first.dispatchEvent(new MouseEvent("mousemove", { bubbles: true, clientX: 5, clientY: 5 })));
+  expect(first.getAttribute("aria-selected")).toBe("true");
+  expect(highlight.style.height).toBe("36px");
+  expect(highlight.style.transform).toBe("translateY(0px)");
+  expect(highlight.style.transitionProperty).toBe("none");
 });

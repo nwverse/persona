@@ -196,15 +196,63 @@ test('a message sent mid-turn moves the unfinished plan under it, above the work
 test('the pinned plan says where it is from and keeps its progress mark running', () => {
   const read = (path) => readFileSync(new URL(path, import.meta.url), 'utf8');
   const page = read('../entry/src/main/ets/components/Conversation.ets');
-  assert.ok(page.includes("card.planPinned = planPinned(lines, plan, this.model.turnWorking());"));
-  assert.ok(page.includes("planPosition(lines, plan.sourceId, card.planPinned)"));
-  assert.ok(page.includes("(line.plan && !line.planPinned ? planOwner?.id || '' : '')"), 'it does not fold with the earlier turn');
-  assert.ok(page.includes("running: this.planRunning(entry.item.plan!, entry.item.planPinned)"));
-  assert.ok(page.includes("note: entry.item.planPinned ? tr('plan_before_last_message') : ''"));
+  assert.ok(page.includes('this.messages.syncTimeline()'));
+  const messages = read('../entry/src/main/ets/models/ConversationMessages.ets');
+  assert.ok(messages.includes('if (plan) this.insertTimelinePlan(lines, plan)'));
+  assert.ok(messages.includes("card.planPinned = planPinned(lines, plan, this.model.turnWorking());"));
+  assert.ok(messages.includes("planPosition(lines, plan.sourceId, card.planPinned)"));
+  assert.ok(messages.includes("(line.plan && !line.planPinned ? planOwner?.id || '' : '')"), 'it does not fold with the earlier turn');
+  const list = read('../entry/src/main/ets/components/ConversationTranscriptList.ets');
+  assert.ok(list.includes("running: this.planRunning(entry.item.plan!, entry.item.planPinned)"));
+  assert.ok(list.includes("note: entry.item.planPinned ? tr('plan_before_last_message') : ''"));
   const card = read('../entry/src/main/ets/components/ConversationPlanCard.ets');
   assert.ok(card.includes(".id('chat.plan.note')"));
   for (const [locale, text] of [['base', 'Plan from before your last message'], ['zh_CN', '你最新消息之前的计划'], ['ja_JP', '最新のメッセージより前の計画']]) {
     const strings = JSON.parse(read('../entry/src/main/resources/' + locale + '/element/string.json')).string;
     assert.equal(strings.find((entry) => entry.name === 'plan_before_last_message')?.value, text);
   }
+});
+
+// #31047: the desktop app's turn ends with mcp__ccd_turn__wrap_up, which checks off its task list without a final
+// update_plan. Before this, the replay kept the last step running, and the owner's next message pinned the old list.
+test('wrap_up closes the update_plan list, so a later message does not revive it as running', () => {
+  const name = 'mcp__ccd_turn__update_plan';
+  const p = new ConversationPlanReplay();
+  p.accept(pair(1, name, {items:[{content:'Read',status:'completed'},{content:'Fix',status:'completed'},{content:'Check',status:'in_progress'}]}, 'Plan shown (3 steps).'));
+  assert.deepEqual(p.view().steps.map(s => s.status), ['completed','completed','in_progress']);
+  p.accept(pair(4, 'mcp__ccd_turn__wrap_up', {recap:'Done.'}, 'Nothing is pending, so the app draws no box; the recap is the session\'s status.'));
+  const plan = p.view();
+  assert.deepEqual(plan.steps.map(s => s.status), ['completed','completed','completed']);
+  assert.equal(plan.done, 3);
+  assert.equal(plan.current, '');
+  assert.equal(plan.sourceId, 'call-1-use', 'the card stays beside the update that recorded it');
+
+  const ended = {agent:'claude',turnId:'old',latestExchange:false,running:false,inspectionSteps:[{id:'call-1-use'},{id:'call-4-use'}]};
+  const next = {agent:'claude',turnId:'new',latestExchange:true,running:true,inspectionSteps:[{id:'edit'}]};
+  const lines = [{message:{role:'user'}}, {message:{role:'work',work:ended}}, {message:{role:'assistant'}},
+    {message:{role:'user'}}, {message:{role:'work',work:next}}, {message:{role:'live_activity'}}];
+  assert.equal(planPinned(lines, plan, true), false, 'the new message does not pin the finished list');
+  assert.equal(planPosition(lines, plan.sourceId, false), 1, 'it stays at its own turn');
+});
+
+test('a failed wrap_up, or one with no task list, changes nothing', () => {
+  const name = 'mcp__ccd_turn__update_plan';
+  const p = new ConversationPlanReplay();
+  p.accept(pair(1, name, {items:[{content:'A',status:'completed'},{content:'B',status:'in_progress'}]}, 'Plan shown (2 steps).'));
+  p.accept(pair(4, 'mcp__ccd_turn__wrap_up', {recap:'x'}, 'refused', {is_error:true}));
+  assert.deepEqual(p.view().steps.map(s => s.status), ['completed','in_progress']);
+  const empty = new ConversationPlanReplay();
+  empty.accept(pair(1, 'mcp__ccd_turn__wrap_up', {recap:'x'}, 'Nothing is pending.'));
+  assert.equal(empty.view(), undefined);
+});
+
+test('wrap_up leaves Claude Code task lists and skipped steps alone', () => {
+  const p = new ConversationPlanReplay();
+  p.accept(pair(1, 'TaskCreate', {subject:'Ship'}, 'Task #1 created successfully: Ship'));
+  p.accept(pair(4, 'mcp__ccd_turn__wrap_up', {recap:'x'}, 'Nothing is pending.'));
+  assert.ok(p.view().steps.every(s => s.status !== 'completed'), 'only the desktop app\'s own list is checked off');
+  const q = new ConversationPlanReplay();
+  q.accept(pair(1, 'mcp__ccd_turn__update_plan', {items:[{content:'A',status:'skipped'},{content:'B',status:'pending'}]}, 'Plan shown (2 steps).'));
+  q.accept(pair(4, 'mcp__ccd_turn__wrap_up', {recap:'x'}, 'Nothing is pending.'));
+  assert.deepEqual(q.view().steps.map(s => s.status), ['skipped','completed']);
 });

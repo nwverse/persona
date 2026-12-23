@@ -70,7 +70,7 @@ func TestOpGuardSwitchOffAndOn(t *testing.T) {
 	if !opGuardAllowed(nodeDir) || opGuardActive(nodeDir) {
 		t.Fatalf("after op_guard false: allowed %t, active %t", opGuardAllowed(nodeDir), opGuardActive(nodeDir))
 	}
-	if fi, err := os.Stat(opGuardAllowPath(nodeDir)); err != nil || fi.Mode().Perm() != 0o600 {
+	if fi, err := os.Stat(opGuardAllowPath(nodeDir)); err != nil || runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600 {
 		t.Fatalf("marker: %v %v", fi, err)
 	}
 	in := []string{"PATH=/usr/bin:/bin", opConfigDirEnv + "=/home/me/.config/op"}
@@ -128,9 +128,10 @@ func TestOpGuardMarkerMustBeRegularFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.Symlink(target, opGuardAllowPath(nodeDir)); err != nil {
-		t.Fatal(err)
-	}
-	if opGuardAllowed(nodeDir) {
+		if runtime.GOOS != "windows" { // an account there may not be allowed to create links
+			t.Fatal(err)
+		}
+	} else if opGuardAllowed(nodeDir) {
 		t.Fatal("a link counted as the marker")
 	}
 	if err := setOpGuardAllowed(nodeDir, true); err != nil {

@@ -83,8 +83,48 @@ func (d *DB) RecoverClientOps(ctx context.Context) error {
 }
 
 func (d *DB) CleanupClientOps(ctx context.Context, before time.Time) error {
+	// Use the existing Hub cleanup cycle. Start input echoes only need the
+	// one-day reconnect window, independently of the client operation TTL.
+	if d.sets&HubSet != 0 {
+		if _, err := d.pool.Exec(ctx, `DELETE FROM session_start_echoes WHERE created_at <= now() - interval '1 day'`); err != nil {
+			return err
+		}
+	}
 	_, err := d.pool.Exec(ctx, `DELETE FROM client_ops WHERE created_at < $1`, before)
 	return err
+}
+
+// SettledOp is a receipt SettleClientOps settled: its op id, and the to-do its write named.
+type SettledOp struct {
+	ID, Todo string
+}
+
+// SettleClientOps settles the receipts of kinds that are still unknown and whose result keeps the settle of manager
+// with ref (the hub's to-do writes a manager answered as recorded but not yet delivered, #25289) to state, done or
+// failed, and returns them. One settled already, or never answered that way, is left as it is.
+func (d *DB) SettleClientOps(ctx context.Context, kinds []string, manager, ref, state string) ([]SettledOp, error) {
+	rows, err := d.pool.Query(ctx, `UPDATE client_ops SET state = $4, updated_at = now()
+		WHERE state = 'unknown' AND kind = ANY($1) AND result->'settle'->>'manager' = $2 AND result->'settle'->>'ref' = $3
+		RETURNING id::text, COALESCE(result->'settle'->>'todo', '')`, kinds, manager, ref, state)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (SettledOp, error) {
+		var op SettledOp
+		return op, row.Scan(&op.ID, &op.Todo)
+	})
+}
+
+// ReopenClientOp takes back a finished operation still in state, for one whose recorded answer says it did nothing (a
+// message that reached no session): its retry runs it again. False when its state changed
+// meanwhile (another retry took it first).
+func (d *DB) ReopenClientOp(ctx context.Context, id, state string) (bool, error) {
+	tag, err := d.pool.Exec(ctx, `UPDATE client_ops SET state = 'pending', result = NULL, recovered_at = NULL, updated_at = now()
+		WHERE id = $1 AND state = $2 AND state <> 'pending'`, id, state)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
 }
 
 // ReclaimClientOp takes back an operation a restart left unknown, for a kind whose call may run again (a meeting's

@@ -1,6 +1,7 @@
 package larkcli
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha1"
 	"encoding/hex"
@@ -197,6 +198,7 @@ type watchedDocument struct {
 
 type documentInbox struct {
 	mu        sync.Mutex
+	gen       uint64
 	options   DocumentOptions
 	docs      map[string]*watchedDocument
 	things    map[string]connectorwire.InboxThing
@@ -220,7 +222,11 @@ func (d *documentInbox) setOptions(o DocumentOptions) {
 	o = o.normalized()
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	d.gen++
 	d.options = o
+	if !o.OwnedAllComments {
+		d.owned, d.ownedAt = nil, time.Time{}
+	}
 	allowed := make(map[string]struct{}, len(o.Documents))
 	for _, link := range o.Documents {
 		allowed[link] = struct{}{}
@@ -257,9 +263,18 @@ func (d *documentInbox) warning(lang i18n.Lang) string {
 	return strings.Join(parts, " · ")
 }
 
-func (d *documentInbox) markUnreadable(link, title string, now time.Time) {
+func (d *documentInbox) generation() uint64 {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	return d.gen
+}
+
+func (d *documentInbox) markUnreadable(gen uint64, link, title string, now time.Time) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.gen != gen {
+		return
+	}
 	if title == "" {
 		title = link
 	}
@@ -279,9 +294,12 @@ func (d *documentInbox) skipUnreadable(doc *watchedDocument, now time.Time) bool
 }
 
 // markReadable clears an unreadable mark after a probe succeeded.
-func (d *documentInbox) markReadable(link string) {
+func (d *documentInbox) markReadable(gen uint64, link string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.gen != gen {
+		return
+	}
 	if doc := d.docs[link]; doc != nil {
 		doc.Unreadable, doc.RetryAt = false, time.Time{}
 	}
@@ -373,9 +391,12 @@ func (c *Connector) pollDocumentsRound(ctx context.Context) bool {
 	granted := append([]string(nil), auth.GrantedScopes...)
 	sort.Strings(granted)
 	c.docs.setLogin(auth.OpenID + "\x00" + strings.Join(granted, " "))
-	c.refreshOwned(ctx, auth.OpenID)
-	resolved := c.resolveWatched(ctx)
-	c.syncWatched(resolved)
+	gen := c.docs.generation()
+	c.refreshOwned(ctx, auth.OpenID, gen)
+	resolved := c.resolveWatched(ctx, gen)
+	if !c.syncWatched(resolved, gen) {
+		return false
+	}
 	if len(resolved) == 0 {
 		return false
 	}
@@ -387,18 +408,26 @@ func (c *Connector) pollDocumentsRound(ctx context.Context) bool {
 	moved := false
 	for _, link := range links {
 		c.docs.mu.Lock()
+		if c.docs.gen != gen {
+			c.docs.mu.Unlock()
+			return false
+		}
 		doc := c.docs.docs[link]
 		now := c.currentTime()
 		skip := doc == nil || c.docs.skipUnreadable(doc, now) || doc.Auto && now.Before(doc.NextPoll)
-		if !skip && doc.Auto {
-			doc.NextPoll = now.Add(ownedPollEvery)
+		docTitle := ""
+		if !skip {
+			docTitle = doc.Title
+			if doc.Auto {
+				doc.NextPoll = now.Add(ownedPollEvery)
+			}
 		}
 		c.docs.mu.Unlock()
 		if skip {
 			continue
 		}
-		c.lookUpOwner(ctx, doc)
-		changed, err := c.pollDocument(ctx, doc, auth.OpenID, c.lang(ctx))
+		c.lookUpOwner(ctx, doc, gen)
+		changed, err := c.pollDocument(ctx, doc, auth.OpenID, c.lang(ctx), gen)
 		if scopes, ok := scopeError(err); ok {
 			// The login lacks a comment scope: every document would fail the same way, so none is marked and the
 			// round stops. Settings shows the missing scope; a new login clears it.
@@ -412,7 +441,7 @@ func (c *Connector) pollDocumentsRound(ctx context.Context) bool {
 			case adapter.KindTimeout:
 				c.docs.setRateLimit(c.currentTime().Add(documentTimeoutBackoff))
 			case adapter.KindMissingPermission:
-				c.docs.markUnreadable(link, doc.Title, c.currentTime())
+				c.docs.markUnreadable(gen, link, docTitle, c.currentTime())
 			}
 			if adapter.KindOf(err) == adapter.KindRateLimited || adapter.KindOf(err) == adapter.KindTimeout {
 				break
@@ -421,18 +450,24 @@ func (c *Connector) pollDocumentsRound(ctx context.Context) bool {
 		}
 		// A document read fine: the login has the comment scopes again (re-granted on the Open Platform without a new
 		// login, say), so the missing-scope state goes too.
-		c.docs.markReadable(link)
+		c.docs.markReadable(gen, link)
 		c.docs.setMissingScopes(nil)
 		if changed {
 			moved = true
 		}
 	}
+	if c.docs.generation() != gen {
+		return false
+	}
 	return moved
 }
 
-func (c *Connector) syncWatched(resolved map[string]watchedDocument) {
+func (c *Connector) syncWatched(resolved map[string]watchedDocument, gen uint64) bool {
 	c.docs.mu.Lock()
 	defer c.docs.mu.Unlock()
+	if c.docs.gen != gen {
+		return false
+	}
 	direct := make(map[string]struct{}, len(c.docs.options.Documents))
 	for _, link := range c.docs.options.Documents {
 		direct[link] = struct{}{}
@@ -470,18 +505,25 @@ func (c *Connector) syncWatched(resolved map[string]watchedDocument) {
 			old.Things = map[string]connectorwire.InboxThing{}
 		}
 	}
+	return true
 }
 
-func (c *Connector) resolveWatched(ctx context.Context) map[string]watchedDocument {
-	o := func() DocumentOptions {
-		c.docs.mu.Lock()
-		defer c.docs.mu.Unlock()
-		return c.docs.options.normalized()
-	}()
+func (c *Connector) resolveWatched(ctx context.Context, gen uint64) map[string]watchedDocument {
+	c.docs.mu.Lock()
+	if c.docs.gen != gen {
+		c.docs.mu.Unlock()
+		return nil
+	}
+	o := c.docs.options.normalized()
+	c.docs.mu.Unlock()
 	out := map[string]watchedDocument{}
 	for _, link := range o.Documents {
 		metadata := watchedDocument{URL: link, Type: documentType(link), Title: link}
 		c.docs.mu.Lock()
+		if c.docs.gen != gen {
+			c.docs.mu.Unlock()
+			return nil
+		}
 		cached := c.docs.docs[link]
 		if c.docs.skipUnreadable(cached, c.currentTime()) {
 			metadata.Canonical, metadata.Title, metadata.Type = cached.Canonical, cached.Title, cached.Type
@@ -501,7 +543,7 @@ func (c *Connector) resolveWatched(ctx context.Context) map[string]watchedDocume
 			metadata.Title = documentFirstNonEmpty(info.Title, link)
 			metadata.Type = normalizeDocumentType(documentFirstNonEmpty(info.Type, metadata.Type))
 		} else if adapter.KindOf(err) == adapter.KindMissingPermission {
-			c.docs.markUnreadable(link, link, c.currentTime())
+			c.docs.markUnreadable(gen, link, link, c.currentTime())
 			out[link] = metadata
 			continue
 		} else if adapter.KindOf(err) == adapter.KindRateLimited {
@@ -515,6 +557,9 @@ func (c *Connector) resolveWatched(ctx context.Context) map[string]watchedDocume
 	}
 	if len(o.WikiSpaces) > 0 {
 		for _, space := range o.WikiSpaces {
+			if c.docs.generation() != gen {
+				return nil
+			}
 			for _, node := range c.expandWikiSpace(ctx, space) {
 				link := node.URL
 				if link == "" {
@@ -525,6 +570,10 @@ func (c *Connector) resolveWatched(ctx context.Context) map[string]watchedDocume
 				}
 				metadata := watchedDocument{URL: link, Type: normalizeDocumentType(node.ObjectType), Title: node.Title}
 				c.docs.mu.Lock()
+				if c.docs.gen != gen {
+					c.docs.mu.Unlock()
+					return nil
+				}
 				cached := c.docs.docs[link]
 				if c.docs.skipUnreadable(cached, c.currentTime()) {
 					metadata.Canonical, metadata.Title, metadata.Type = cached.Canonical, cached.Title, cached.Type
@@ -544,7 +593,7 @@ func (c *Connector) resolveWatched(ctx context.Context) map[string]watchedDocume
 					metadata.Title = documentFirstNonEmpty(info.Title, metadata.Title, link)
 					metadata.Type = normalizeDocumentType(documentFirstNonEmpty(info.Type, metadata.Type))
 				} else if adapter.KindOf(err) == adapter.KindMissingPermission {
-					c.docs.markUnreadable(link, documentFirstNonEmpty(metadata.Title, link), c.currentTime())
+					c.docs.markUnreadable(gen, link, documentFirstNonEmpty(metadata.Title, link), c.currentTime())
 					out[link] = metadata
 					continue
 				} else if adapter.KindOf(err) == adapter.KindRateLimited {
@@ -559,9 +608,15 @@ func (c *Connector) resolveWatched(ctx context.Context) map[string]watchedDocume
 		}
 	}
 	c.docs.mu.Lock()
-	for link, doc := range c.docs.owned {
-		if _, ok := out[link]; !ok {
-			out[link] = doc // a document in the watch list stays a watched one
+	if c.docs.gen != gen {
+		c.docs.mu.Unlock()
+		return nil
+	}
+	if c.docs.options.OwnedAllComments {
+		for link, doc := range c.docs.owned {
+			if _, ok := out[link]; !ok {
+				out[link] = doc // a document in the watch list stays a watched one
+			}
 		}
 	}
 	c.docs.mu.Unlock()
@@ -640,20 +695,25 @@ func (c *Connector) expandWikiSpace(ctx context.Context, selected string) []adap
 	return out
 }
 
-func (c *Connector) pollDocument(ctx context.Context, doc *watchedDocument, me string, lang i18n.Lang) (bool, error) {
+func (c *Connector) pollDocument(ctx context.Context, doc *watchedDocument, me string, lang i18n.Lang, gen uint64) (bool, error) {
 	if doc == nil {
 		return false, nil
 	}
 	cursor := ""
 	c.docs.mu.Lock()
-	if current := c.docs.docs[doc.URL]; current != nil {
-		cursor = current.Cursor
+	if c.docs.gen != gen || c.docs.docs[doc.URL] != doc {
+		c.docs.mu.Unlock()
+		return false, nil
 	}
+	cursor = doc.Cursor
 	c.docs.mu.Unlock()
 	pageToken := ""
 	moved := false
 	pages := 0
 	for pages < maxCommentPages {
+		if c.docs.generation() != gen {
+			return false, nil
+		}
 		page, err := c.runner.ListComments(ctx, doc.URL, pageToken, 100)
 		if err != nil {
 			return moved, err
@@ -666,11 +726,14 @@ func (c *Connector) pollDocument(ctx context.Context, doc *watchedDocument, me s
 			if comment.UpdateTime == nil && comment.CreateTime == nil {
 				comment.UpdateTime = json.RawMessage(strconv.FormatInt(time.Now().Unix(), 10))
 			}
+			if c.docs.generation() != gen {
+				return false, nil
+			}
 			replies, err := c.commentReplies(ctx, doc.URL, comment)
 			if err != nil {
 				return moved, err
 			}
-			if changed, latest := c.consumeComment(doc, comment, replies, me, cursor, lang); changed {
+			if changed, latest := c.consumeComment(doc, comment, replies, me, cursor, lang, gen); changed {
 				moved = true
 				cursor = maxCursor(cursor, latest)
 			} else if latest != "" {
@@ -683,8 +746,8 @@ func (c *Connector) pollDocument(ctx context.Context, doc *watchedDocument, me s
 		pageToken = page.PageToken
 	}
 	c.docs.mu.Lock()
-	if current := c.docs.docs[doc.URL]; current != nil {
-		current.Cursor = cursor
+	if c.docs.gen == gen && c.docs.docs[doc.URL] == doc {
+		doc.Cursor = cursor
 	}
 	c.docs.mu.Unlock()
 	return moved, nil
@@ -730,7 +793,7 @@ type commentEvent struct {
 	Root    bool
 }
 
-func (c *Connector) consumeComment(doc *watchedDocument, comment adapter.Comment, replies []adapter.Reply, me, cursor string, lang i18n.Lang) (bool, string) {
+func (c *Connector) consumeComment(doc *watchedDocument, comment adapter.Comment, replies []adapter.Reply, me, cursor string, lang i18n.Lang, gen uint64) (bool, string) {
 	events := make([]commentEvent, 0, len(replies)+1)
 	rootContent := comment.Content
 	if len(rootContent) == 0 && len(replies) > 0 {
@@ -740,8 +803,9 @@ func (c *Connector) consumeComment(doc *watchedDocument, comment adapter.Comment
 	// creation time so the newest reply can win the Inbox preview.
 	events = append(events, commentEvent{ID: comment.ID, UserID: comment.UserID, Content: rootContent, At: wireTime(comment.CreateTime, comment.UpdateTime), Mention: rawMentions(rootContent, me), Root: true})
 	for i, reply := range replies {
-		// The first reply on the first page is the root comment body.
-		if i == 0 && (comment.Content == nil || reply.ID == comment.ID || reply.UserID == comment.UserID) {
+		// The first reply on the first page can repeat the root comment body.
+		if i == 0 && (len(comment.Content) == 0 || reply.ID == comment.ID ||
+			(reply.UserID == comment.UserID && bytes.Equal(bytes.TrimSpace(reply.Content), bytes.TrimSpace(comment.Content)))) {
 			continue
 		}
 		id := reply.ID
@@ -752,6 +816,10 @@ func (c *Connector) consumeComment(doc *watchedDocument, comment adapter.Comment
 	}
 	participated := comment.UserID == me
 	c.docs.mu.Lock()
+	if c.docs.gen != gen || c.docs.docs[doc.URL] != doc {
+		c.docs.mu.Unlock()
+		return false, ""
+	}
 	ownedAll := c.docs.options.OwnedAllComments && me != "" && doc.Owner == me
 	c.docs.mu.Unlock()
 	for _, event := range events {
@@ -767,6 +835,10 @@ func (c *Connector) consumeComment(doc *watchedDocument, comment adapter.Comment
 		}
 		revision := eventRevision(event)
 		c.docs.mu.Lock()
+		if c.docs.gen != gen || c.docs.docs[doc.URL] != doc {
+			c.docs.mu.Unlock()
+			return false, ""
+		}
 		seen := doc.Seen[event.ID]
 		if cursor != "" && revision <= cursor && seen != "" {
 			c.docs.mu.Unlock()
@@ -800,6 +872,10 @@ func (c *Connector) consumeComment(doc *watchedDocument, comment adapter.Comment
 		// Seen still makes it idempotent, while this guard avoids rewinding an
 		// item's timestamp after a cursor has advanced.
 		c.docs.mu.Lock()
+		if c.docs.gen != gen || c.docs.docs[doc.URL] != doc {
+			c.docs.mu.Unlock()
+			return false, ""
+		}
 		if old, ok := doc.Things[thread]; ok && !thing.At.After(old.At) {
 			c.docs.mu.Unlock()
 			return false, latest
@@ -807,6 +883,10 @@ func (c *Connector) consumeComment(doc *watchedDocument, comment adapter.Comment
 		c.docs.mu.Unlock()
 	}
 	c.docs.mu.Lock()
+	if c.docs.gen != gen || c.docs.docs[doc.URL] != doc {
+		c.docs.mu.Unlock()
+		return false, ""
+	}
 	doc.Things[thread] = thing
 	c.docs.things[thread] = thing
 	c.docs.mu.Unlock()
@@ -814,11 +894,14 @@ func (c *Connector) consumeComment(doc *watchedDocument, comment adapter.Comment
 }
 
 func (c *Connector) documentThing(doc *watchedDocument, comment adapter.Comment, event commentEvent, me, thread string, lang i18n.Lang) connectorwire.InboxThing {
+	c.docs.mu.Lock()
+	docURL, docCanonical, docType, docTitle := doc.URL, doc.Canonical, doc.Type, doc.Title
+	c.docs.mu.Unlock()
 	at := event.At
 	if at.IsZero() {
 		at = time.Now()
 	}
-	preview := oneLine(documentRawText(event.Content))
+	preview := oneLine(documentRawText(event.Content, me, lang))
 	if preview == "" {
 		preview = oneLine(comment.Quote)
 	}
@@ -832,18 +915,19 @@ func (c *Connector) documentThing(doc *watchedDocument, comment adapter.Comment,
 	} else if event.Root {
 		notice = "comment" // a new comment on a document the user owns (OwnedAllComments)
 	}
-	commentURL := commentLink(doc.URL, comment.ID)
+	commentURL := commentLink(docURL, comment.ID)
 	docBlock, _ := json.Marshal(map[string]any{
-		"url": commentURL, "link": documentFirstNonEmpty(doc.Canonical, doc.URL), "type": normalizeDocumentType(doc.Type),
+		"url": commentURL, "link": documentFirstNonEmpty(docCanonical, docURL), "type": normalizeDocumentType(docType),
 		"notice": notice, "notice_id": comment.ID, "quote": quote,
 	})
-	contextText := fmt.Sprintf("Document: %s\nQuoted text: %s\nComment: %s", documentFirstNonEmpty(doc.Title, doc.URL), quote, preview)
+	contextText := fmt.Sprintf("Document: %s\nQuoted text: %s\nComment: %s", documentFirstNonEmpty(docTitle, docURL), quote, preview)
 	if event.UserID != "" && event.UserID != me {
 		contextText += "\nAuthor: " + event.UserID
 	}
+	contextText += "\nNotice: " + notice
 	last := event.ID + "@" + eventRevision(event)
 	thing := connectorwire.InboxThing{
-		Thread: thread, Kind: "doc", Label: i18n.T(lang, "hub-connectors.doc_comment_label"), Title: documentFirstNonEmpty(doc.Title, doc.URL), Sender: event.UserID,
+		Thread: thread, Kind: "doc", Label: i18n.T(lang, "hub-connectors.doc_comment_label"), Title: documentFirstNonEmpty(docTitle, docURL), Sender: event.UserID,
 		Preview: preview, Context: contextText, At: at, Last: last, URL: commentURL,
 		Extra: &connectorwire.ThingExtra{Count: 1, Doc: docBlock}, Rules: c.rules(),
 	}
@@ -910,38 +994,49 @@ func rawMentions(raw json.RawMessage, me string) bool {
 		}
 		return false
 	}
-	var walk func(any) bool
-	walk = func(v any) bool {
-		switch x := v.(type) {
-		case map[string]any:
-			for key, value := range x {
-				switch strings.ToLower(strings.ReplaceAll(key, "_", "")) {
-				case "userid", "openid", "unionid":
-					if fmt.Sprint(value) == me {
-						return true
-					}
-				}
-				if walk(value) {
+	return valueMentions(value, me)
+}
+
+// valueMentions reports whether a decoded JSON value names id anywhere in its tree: a userid/openid/unionid-shaped
+// key with that value, or a string containing it. Shared by rawMentions (an already-unmarshaled raw block) and
+// documentRawText (a mention element found while rendering a comment's content).
+func valueMentions(v any, id string) bool {
+	if id == "" {
+		return false
+	}
+	switch x := v.(type) {
+	case map[string]any:
+		for key, value := range x {
+			switch strings.ToLower(strings.ReplaceAll(key, "_", "")) {
+			case "userid", "openid", "unionid":
+				if fmt.Sprint(value) == id {
 					return true
 				}
 			}
-		case []any:
-			for _, value := range x {
-				if walk(value) {
-					return true
-				}
-			}
-		case string:
-			if x != me && strings.Contains(x, me) {
+			if valueMentions(value, id) {
 				return true
 			}
 		}
-		return false
+	case []any:
+		for _, value := range x {
+			if valueMentions(value, id) {
+				return true
+			}
+		}
+	case string:
+		if x != id && strings.Contains(x, id) {
+			return true
+		}
 	}
-	return walk(value)
+	return false
 }
 
-func documentRawText(raw json.RawMessage) string {
+// documentRawText renders a document comment's raw content to plain text. It feeds both the model's Context and the
+// user-visible Preview, so its own words are localized (lang); an inline @ mention (mention_user) has only an id
+// here, no readable display name, so it renders as an anonymous placeholder. The one case this function can resolve
+// is the user themselves, flagged the same way the Lark context lines flag it: that marker (i18n-ignore below) is
+// the established stored source marker (tiers.md), not localized UI text, unlike the placeholder around it.
+func documentRawText(raw json.RawMessage, me string, lang i18n.Lang) string {
 	if len(raw) == 0 {
 		return ""
 	}
@@ -966,7 +1061,15 @@ func documentRawText(raw json.RawMessage) string {
 						continue
 					}
 				}
-				if lower == "type" || strings.HasSuffix(lower, "_id") || lower == "id" || lower == "mention_user" {
+				if lower == "mention_user" {
+					label := i18n.T(lang, "hub-connectors.doc_mention_placeholder")
+					if valueMentions(value, me) {
+						label += "（@了我）" // i18n-ignore: the established stored source marker, read by tiers.md
+					}
+					parts = append(parts, label)
+					continue
+				}
+				if lower == "type" || strings.HasSuffix(lower, "_id") || lower == "id" {
 					continue
 				}
 				walk(value)
@@ -1118,8 +1221,12 @@ func documentFirstNonEmpty(values ...string) string {
 
 // lookUpOwner reads a watched document's owner once, when OwnedAllComments is on. A failure leaves it unknown for
 // the next round; the document's comments are still kept by the mention and participation rules meanwhile.
-func (c *Connector) lookUpOwner(ctx context.Context, doc *watchedDocument) {
+func (c *Connector) lookUpOwner(ctx context.Context, doc *watchedDocument, gen uint64) {
 	c.docs.mu.Lock()
+	if c.docs.gen != gen || c.docs.docs[doc.URL] != doc {
+		c.docs.mu.Unlock()
+		return
+	}
 	need := c.docs.options.OwnedAllComments && doc.Owner == "" && doc.Token != "" && doc.Type != ""
 	token, docType := doc.Token, doc.Type
 	c.docs.mu.Unlock()
@@ -1131,16 +1238,22 @@ func (c *Connector) lookUpOwner(ctx context.Context, doc *watchedDocument) {
 		return
 	}
 	c.docs.mu.Lock()
-	doc.Owner = owner
+	if c.docs.gen == gen && c.docs.docs[doc.URL] == doc {
+		doc.Owner = owner
+	}
 	c.docs.mu.Unlock()
 }
 
 // refreshOwned lists the user's own documents for owned_all_comments: edited or opened within ownedWindow, newest
 // edit first, at most maxOwnedDocuments, every ownedRefresh. Their reads are spread over ownedPollEvery. A failed
 // listing keeps the previous list; turning the option off drops it.
-func (c *Connector) refreshOwned(ctx context.Context, me string) {
+func (c *Connector) refreshOwned(ctx context.Context, me string, gen uint64) {
 	now := c.currentTime()
 	c.docs.mu.Lock()
+	if c.docs.gen != gen {
+		c.docs.mu.Unlock()
+		return
+	}
 	on := c.docs.options.OwnedAllComments
 	due := now.Sub(c.docs.ownedAt) >= ownedRefresh
 	if !on {
@@ -1153,6 +1266,9 @@ func (c *Connector) refreshOwned(ctx context.Context, me string) {
 	owned := map[string]watchedDocument{}
 	token := ""
 	for page := 0; page < maxOwnedPages && len(owned) < maxOwnedDocuments; page++ {
+		if c.docs.generation() != gen {
+			return
+		}
 		docs, next, err := c.runner.OwnedDocuments(ctx, token)
 		if err != nil {
 			if adapter.KindOf(err) == adapter.KindRateLimited {
@@ -1175,6 +1291,8 @@ func (c *Connector) refreshOwned(ctx context.Context, me string) {
 		token = next
 	}
 	c.docs.mu.Lock()
-	c.docs.owned, c.docs.ownedAt = owned, now
+	if c.docs.gen == gen && c.docs.options.OwnedAllComments {
+		c.docs.owned, c.docs.ownedAt = owned, now
+	}
 	c.docs.mu.Unlock()
 }

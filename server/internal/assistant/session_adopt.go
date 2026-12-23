@@ -1,11 +1,13 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"fmt"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/startfailure"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -23,22 +25,63 @@ func newStartSessionID() string {
 	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 
-// openTodoSessionIDs is the sessions on machine linked to a still-open todo. An adoption must never take one: it
-// already belongs to another task, however fresh and same-directory it looks. The bool is false when the todo book
-// could not be read, in which case callers fail closed and skip the heuristic for this attempt.
-func (s *Service) openTodoSessionIDs(ctx context.Context, machine string) (map[string]bool, bool) {
+// knownTodoSessionIDs is every session on machine linked to any todo (open,
+// closed, cancelled, released, or dismissed). Recovery and retry adoption must
+// never steal a session that belongs to another todo, even after that todo closed.
+// Returns false when the todo book could not be read so callers fail closed.
+func (s *Service) knownTodoSessionIDs(ctx context.Context, machine string) (map[string]bool, bool) {
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return nil, false
 	}
+	eff := s.effectiveBoardMachine(machine)
+	var pairs [][2]string
 	s.todos.mu.RLock()
-	defer s.todos.mu.RUnlock()
-	out := make(map[string]bool)
 	for key := range s.todos.activeBySession {
-		if key[0] == machine {
-			out[key[1]] = true
+		pairs = append(pairs, key)
+	}
+	for _, td := range s.todos.todos {
+		for _, a := range td.Agents {
+			if a.SessionID != "" {
+				pairs = append(pairs, [2]string{a.MachineID, a.SessionID})
+			}
+		}
+	}
+	s.todos.mu.RUnlock()
+	out := make(map[string]bool)
+	for _, p := range pairs {
+		if p[0] == machine || s.effectiveBoardMachine(p[0]) == eff {
+			out[p[1]] = true
 		}
 	}
 	return out, true
+}
+
+// knownBefore snapshots ownership before a visitor start. Incomplete history blocks dispatch or adoption.
+func (s *Service) knownBefore(ctx context.Context, machine string, prebound string) (func(id string) (bool, error), error) {
+	m, at, cfg := s.canonical(machine), time.Now(), s.settings(ctx)
+	listed, read, whole := nodeSessionsSnapshot(s, m, nil, false) // not whole yet since a restart or reconnect: unread
+	todos, todosRead := s.knownTodoSessionIDs(ctx, m)
+	origins, noted := s.conversationOrigins()
+	if !read || !whole || !todosRead {
+		return nil, fmt.Errorf("its list %v, the to-dos %v", read && whole, todosRead)
+	}
+	_, switching := larkxComponent(s).Carries(listed, true)("") // one listed now may make its session after the list shows none
+	known, unnoted := map[string]bool{cfg.Main: true, cfg.BackgroundSupervisor: true}, map[bool]error{false: fmt.Errorf("the origins could not be read before it was sent")}[noted]
+	for _, c := range listed {
+		known[c.SessionID] = true
+	}
+	return func(id string) (bool, error) {
+		_, n := origins[id]
+		n = n && !(prebound == id && s.origins.holds.Fresh(id)) // startConversationOn just wrote its own note
+		before, err := false, unnoted                           // a custody record of id from before (custody_ledger.go); else what is untold
+		if st := s.custodyStore(); st != nil {
+			r, e := st.Custody(ctx, m, id)
+			before, err = r != nil && r.UpdatedAt.Before(at), cmp.Or(e, err)
+		}
+		rows, read, whole := nodeSessionsSnapshot(s, m, nil, false) // as listed now
+		carried, untold := larkxComponent(s).Carries(rows, read && whole)(id)
+		return id == "" || known[id] || todos[id] || n || s.isRoom(id) || before || carried, cmp.Or(err, untold, switching)
+	}, nil
 }
 
 // sessionMatchesTaskDir reports whether sess runs in cwd on the target machine,
@@ -57,40 +100,21 @@ func sessionMatchesTaskDir(dirKey func(string) string, sess proto.Session, cwd s
 	return sess.WorkspaceCwd != "" && dirKey(sess.WorkspaceCwd) == want
 }
 
-// sessionLinkedToOpenTodo reports whether sess or any of its aliases is already
-// linked to an open to-do in linked.
-func sessionLinkedToOpenTodo(linked map[string]bool, sess proto.Session) bool {
-	if linked[sess.SessionID] {
-		return true
-	}
-	for _, al := range sess.Aliases() {
-		if linked[al] {
-			return true
-		}
-	}
-	return false
-}
-
 // adoptStartedSession finds the session an unanswered start created.
 //
-// First choice is expectID, the session id the hub itself put on this session.start: only the session that start
-// created can carry this random id, so it is an exact match with no other condition — a session the owner started by
-// hand and two workspace-none tasks in one directory can never be mistaken for each other. A node too old to honor
-// session_id simply never lists it, and the call falls back to the heuristic below.
-//
-// The heuristic takes a session not in the pre-start snapshot (knownIDs), hub-started, a non-assistant agent of the
-// same launcher and directory, with a fresh sign of life, that no open todo has linked yet; newest wins. It lists
-// twice, since the hub's held sessions can lag the node by a changed event. nil knownIDs (the pre-start list failed)
-// disables only this heuristic: the exact expectID above still needs no snapshot and must keep running (#7772).
-//
-// Limits of the fallback (only reachable on a node too old to honor session_id): two unanswered starts in the same
-// directory and launcher at the same instant cannot be told apart, so one could adopt the other's session (a
-// mislabeled card, never a duplicate agent); newest-wins is the best guess and the neutral fallback stays safe
-// otherwise. A session the owner started by hand is indistinguishable from a hub-started one once it is on no open
-// todo (both carry StartedByPersona), so such a session can still be adopted — the exact-id path on an up-to-date
-// node is what closes that risk. A session already on an open todo is never taken, so a task can never steal another
-// task's agent; and an unreadable todo book fails closed instead of guessing.
-func (s *Service) adoptStartedSession(ctx context.Context, m Device, launcher, cwd, expectID string, knownIDs map[string]bool) (proto.Session, bool) {
+// Match the assigned id first. A visitor's session can only be adopted this way.
+// For an owner on a node that assigns its own id, try two listings for one new,
+// unlinked Persona Agent matching the launcher and directory. Both snapshots
+// must be complete. An owner starting the same launcher in that directory by
+// hand is indistinguishable from a lost answer on older nodes (#7772).
+func (s *Service) adoptStartedSession(ctx context.Context, m Device, launcher, cwd, expectID string, knownIDs map[string]bool, todoID ...string) (proto.Session, bool) {
+	wantTodo := ""
+	if len(todoID) > 0 {
+		wantTodo = todoID[0]
+	}
+	if larkxComponent(s).AdoptsOnlyByID(ctx, expectID) || s.visitorTodo(ctx, wantTodo) != "" {
+		knownIDs = nil // never guess a visitor's thread from a directory, even if the answer was lost
+	}
 	if knownIDs == nil && expectID == "" {
 		return proto.Session{}, false
 	}
@@ -100,7 +124,7 @@ func (s *Service) adoptStartedSession(ctx context.Context, m Device, launcher, c
 	var linked map[string]bool
 	if expectID == "" {
 		var ok bool
-		linked, ok = s.openTodoSessionIDs(ctx, m.ID)
+		linked, ok = s.knownTodoSessionIDs(ctx, m.ID)
 		if !ok {
 			return proto.Session{}, false
 		}
@@ -140,7 +164,7 @@ func (s *Service) adoptStartedSession(ctx context.Context, m Device, launcher, c
 			// heuristic without taking a session another open todo already links.
 			if linked == nil {
 				var ok bool
-				linked, ok = s.openTodoSessionIDs(ctx, m.ID)
+				linked, ok = s.knownTodoSessionIDs(ctx, m.ID)
 				if !ok {
 					return proto.Session{}, false
 				}
@@ -158,7 +182,7 @@ func (s *Service) adoptStartedSession(ctx context.Context, m Device, launcher, c
 				launcherMatch = wantAgent == "agy"
 			}
 			if knownIDs[sess.SessionID] || !sess.StartedByPersona || sess.Assistant || !launcherMatch ||
-				!sessionMatchesTaskDir(dirKey, sess, cwd) || sess.UpdatedAt.IsZero() || sessionLinkedToOpenTodo(linked, sess) {
+				!sessionMatchesTaskDir(dirKey, sess, cwd) || sess.UpdatedAt.IsZero() || startfailure.SessionBelongsToOtherTodo(sess, wantTodo, linked) {
 				continue
 			}
 			if time.Since(sess.UpdatedAt) > agentStartAdoptWindow || found && !sess.UpdatedAt.After(best.UpdatedAt) {

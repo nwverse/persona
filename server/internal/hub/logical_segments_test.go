@@ -3,7 +3,6 @@ package hub
 import (
 	"context"
 	"encoding/json"
-	"io"
 	"net/http"
 	"slices"
 	"strings"
@@ -13,11 +12,12 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/nwverse/persona/server/internal/assistant"
-	"github.com/nwverse/persona/server/internal/conversationlog"
+	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 type segmentTestDevices struct {
@@ -143,6 +143,9 @@ func TestLogicalSessionImagePreviewOwnership(t *testing.T) {
 			return nil, err
 		}
 		if method == "session.item" {
+			if p.ItemID == "gone#media0" || p.ItemID == "saved#media0" {
+				return nil, &rpc.Error{Code: proto.CodeNotFound, Message: "item not found"}
+			}
 			seq := 1
 			if p.ItemID == "late#0" {
 				seq = 2
@@ -161,18 +164,21 @@ func TestLogicalSessionImagePreviewOwnership(t *testing.T) {
 	if err := database.BeginConversationSwitch(ctx, "root", conversationID, db.ConversationSwitch{OperationID: switchID, ExpectedEpoch: 1, SourceSegment: sourceSegmentID, Request: json.RawMessage(`{}`)}); err != nil {
 		t.Fatal(err)
 	}
-	var target conversationlog.Segment
+	var target logwire.Segment
 	target.ID = targetSegmentID
 	target.MachineID = "target"
 	target.SessionID = targetSessionID
 	target.Engine = "claude"
 	target.SourceHistory = "target-history"
-	if err := database.PrepareConversationSegment(ctx, "root", conversationID, switchID, target, db.SegmentRoute{}, 1); err != nil {
-		t.Fatal(err)
-	}
-	if err := database.ActivateConversationSegment(ctx, "root", conversationID, switchID, 1); err != nil {
-		t.Fatal(err)
-	}
+	requireNoError(t, database.PrepareConversationSegment(ctx, "root", conversationID, switchID, target, db.SegmentRoute{}, 1))
+	requireNoError(t, database.ActivateConversationSegment(ctx, "root", conversationID, switchID, 1))
+	requireNoError(t, database.PutConversationPage(ctx, db.ConversationPage{
+		MachineID: "root", SessionID: conversationID, History: "source-history", ThroughSeq: 1, Tail: true,
+		Items: []proto.Item{
+			{ID: "saved#media0", Seq: 1, Role: "user", Kind: proto.KindImage, Image: &proto.Image{Mime: "image/png", Data: "eQ=="}},
+			{ID: "gone#media0", Seq: 1, Role: "user", Kind: proto.KindImage, Image: &proto.Image{Mime: "image/png", Lazy: true}},
+		},
+	}))
 	dialAssistantWithStore(t, h, srv.URL, false, database, func(o *assistant.BusOptions) { o.Devices = raw; o.Logf = func(string, ...any) {} })
 	h.applyDeviceStatesFrom(devicesOwner, devicewire.States{Machines: []devicewire.State{
 		{Machine: proto.Machine{ID: "root", Online: true}, Info: proto.NodeInfo{Home: "/home/example"}, Connected: true},
@@ -183,25 +189,18 @@ func TestLogicalSessionImagePreviewOwnership(t *testing.T) {
 	}
 	get := func(path string) (int, string) {
 		t.Helper()
-		req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/api/v1/sessions/"+path, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		req.Header.Set("Authorization", "Bearer "+h.cfg.Token)
-		resp, err := srv.Client().Do(req)
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer resp.Body.Close()
-		body, err := io.ReadAll(resp.Body)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return resp.StatusCode, string(body)
+		status, body := historyGet(t, srv, h.cfg.Token, "/api/v1/sessions/"+path)
+		return status, string(body)
 	}
 	const logicalItems = "root/" + conversationID + "/items/"
 	if status, body := get(logicalItems + "segment:" + targetSegmentID + ":line1%230/image?preview=800"); status != http.StatusOK || body != "x" || imageReads.Load() != 1 {
 		t.Fatalf("visible preview status=%d body=%q source calls=%d", status, body, imageReads.Load())
+	}
+	if status, body := get(logicalItems + "saved%23media0/image"); status != http.StatusOK || body != "y" || imageReads.Load() != 1 {
+		t.Fatalf("archived image status=%d body=%q source calls=%d", status, body, imageReads.Load())
+	}
+	if status, body := get(logicalItems + "gone%23media0/image?preview=800"); status != http.StatusNotFound || !strings.Contains(body, `"code":"not_found"`) || imageReads.Load() != 1 {
+		t.Fatalf("missing retired image status=%d body=%q source calls=%d", status, body, imageReads.Load())
 	}
 	for _, path := range []string{logicalItems + "late%230", logicalItems + "segment:image-other:line1%230", "target/" + targetSessionID + "/items/line1%230"} {
 		if status, body := get(path + "/image?preview=800"); status < 400 || imageReads.Load() != 1 {
@@ -229,7 +228,7 @@ func TestLogicalSegmentWebSocketSubscriptionLiveAndReconnect(t *testing.T) {
 	if err := database.BeginConversationSwitch(ctx, "root", "chat", db.ConversationSwitch{OperationID: "forced-same-engine", ExpectedEpoch: 1, SourceSegment: "first", Request: json.RawMessage(`{}`)}); err != nil {
 		t.Fatal(err)
 	}
-	if err := database.PrepareConversationSegment(ctx, "root", "chat", "forced-same-engine", conversationlog.Segment{ID: "second", MachineID: "target", SessionID: "physical-target", Engine: "claude", SourceHistory: "target-history"}, db.SegmentRoute{}, 1); err != nil {
+	if err := database.PrepareConversationSegment(ctx, "root", "chat", "forced-same-engine", logwire.Segment{ID: "second", MachineID: "target", SessionID: "physical-target", Engine: "claude", SourceHistory: "target-history"}, db.SegmentRoute{}, 1); err != nil {
 		t.Fatal(err)
 	}
 	if err := database.ActivateConversationSegment(ctx, "root", "chat", "forced-same-engine", 1); err != nil {
@@ -243,7 +242,7 @@ func TestLogicalSegmentWebSocketSubscriptionLiveAndReconnect(t *testing.T) {
 		{Machine: proto.Machine{ID: "target", Online: true}, Info: proto.NodeInfo{Home: "/home/example"}, Connected: true},
 	}})
 	dial := func() *websocket.Conn {
-		conn, _, err := websocket.Dial(ctx, strings.Replace(srv.URL, "http", "ws", 1)+"/api/v1/ws?token="+h.cfg.Token, nil)
+		conn, _, err := websocket.Dial(ctx, strings.Replace(srv.URL, "http", "ws", 1)+"/api/v1/ws?token="+h.cfg.Token, &websocket.DialOptions{HTTPHeader: http.Header{"X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -349,7 +348,7 @@ func TestDirectionClearFloorTransports(t *testing.T) {
 	if err := database.BeginConversationSwitch(ctx, "root", "clear-chat", db.ConversationSwitch{OperationID: "clear", ExpectedEpoch: 1, SourceSegment: "clear-first", Request: json.RawMessage(`{"direction_clear":{}}`)}); err != nil {
 		t.Fatal(err)
 	}
-	var target conversationlog.Segment
+	var target logwire.Segment
 	target.ID, target.MachineID, target.SessionID = "clear-second", "target", "empty-chat"
 	target.Engine, target.SourceHistory = "claude", "target-history"
 	if err := database.PrepareConversationSegment(ctx, "root", "clear-chat", "clear", target, db.SegmentRoute{}, 2); err != nil {
@@ -369,7 +368,7 @@ func TestDirectionClearFloorTransports(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		req.Header.Set("Authorization", "Bearer "+h.cfg.Token)
+		req.Header = http.Header{"Authorization": {"Bearer " + h.cfg.Token}, "X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}}
 		resp, err := srv.Client().Do(req)
 		if err != nil {
 			t.Fatal(err)
@@ -398,7 +397,7 @@ func TestDirectionClearFloorTransports(t *testing.T) {
 	})
 	webSocketRead := func(t *testing.T, since int) {
 		start := sourceReads.Load()
-		conn, _, err := websocket.Dial(ctx, strings.Replace(srv.URL, "http", "ws", 1)+"/api/v1/ws?token="+h.cfg.Token, nil)
+		conn, _, err := websocket.Dial(ctx, strings.Replace(srv.URL, "http", "ws", 1)+"/api/v1/ws?token="+h.cfg.Token, &websocket.DialOptions{HTTPHeader: http.Header{"X-Persona-Client-Protocol": {"2"}, "X-Persona-Min-Hub-Protocol": {"1"}}})
 		if err != nil {
 			t.Fatal(err)
 		}

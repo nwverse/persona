@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -15,174 +14,11 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/dialogwire"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // The finished push's decision and the unified states (fleet_push.go, fleet.go), moved from the hub's tests.
-
-func TestTurnTracker(t *testing.T) {
-	t0 := time.Date(2026, 10, 29, 10, 0, 0, 0, time.UTC)
-	at := func(sec int) time.Time { return t0.Add(time.Duration(sec) * time.Second) }
-	done := proto.Session{Status: proto.StatusDone}
-	hold := time.Hour
-
-	t.Run("finished and left alone: push with the turn's length", func(t *testing.T) {
-		tr := newTurnTracker()
-		tr.working("k", at(0))
-		gen := tr.ended("k", at(90), false)
-		v, took := tr.settle("k", gen, done, false, false, false, at(150), hold)
-		if v != finishPush || took != 90*time.Second {
-			t.Fatalf("%v %v", v, took)
-		}
-		// Settled: a second check for the same end does nothing.
-		if v, _ := tr.settle("k", gen, done, false, false, false, at(151), hold); v != finishStale {
-			t.Fatalf("again: %v", v)
-		}
-	})
-
-	t.Run("seen in herdr (idle) or in the app: no push", func(t *testing.T) {
-		tr := newTurnTracker()
-		tr.working("k", at(0))
-		gen := tr.ended("k", at(90), false)
-		if v, _ := tr.settle("k", gen, proto.Session{Status: proto.StatusIdle}, false, false, false, at(150), hold); v != finishDrop {
-			t.Fatalf("idle: %v", v)
-		}
-		tr.working("k", at(200))
-		gen = tr.ended("k", at(300), false)
-		if v, _ := tr.settle("k", gen, done, true, false, false, at(360), hold); v != finishDrop {
-			t.Fatalf("seen: %v", v)
-		}
-	})
-
-	t.Run("resumed within the delay: same turn, counted from its first start", func(t *testing.T) {
-		tr := newTurnTracker()
-		tr.working("k", at(0))
-		first := tr.ended("k", at(20), false)
-		tr.working("k", at(30)) // status flickers between tool calls
-		if v, _ := tr.settle("k", first, done, false, false, false, at(80), hold); v != finishStale {
-			t.Fatalf("first end: %v", v)
-		}
-		gen := tr.ended("k", at(100), false)
-		v, took := tr.settle("k", gen, done, false, false, false, at(160), hold)
-		if v != finishPush || took != 100*time.Second {
-			t.Fatalf("%v %v", v, took)
-		}
-	})
-
-	t.Run("still working at check time: wait for the next end", func(t *testing.T) {
-		tr := newTurnTracker()
-		tr.working("k", at(0))
-		gen := tr.ended("k", at(10), false)
-		if v, _ := tr.settle("k", gen, proto.Session{Status: proto.StatusWorking}, false, false, false, at(70), hold); v != finishStale {
-			t.Fatalf("%v", v)
-		}
-	})
-
-	t.Run("background work: hold, then one push when the woken turn ends", func(t *testing.T) {
-		tr := newTurnTracker()
-		tr.working("k", at(0))
-		gen := tr.ended("k", at(30), false)
-		busy := proto.Session{Status: proto.StatusDone, Background: []proto.BackgroundTask{{ID: "b1", Kind: "shell"}}}
-		if v, _ := tr.settle("k", gen, busy, false, false, false, at(90), hold); v != finishHold {
-			t.Fatalf("hold: %v", v)
-		}
-		// The task reports back: Claude works on the report, then finishes.
-		tr.working("k", at(600))
-		gen = tr.ended("k", at(620), false)
-		v, took := tr.settle("k", gen, proto.Session{Status: proto.StatusDone, WokeByTask: true}, false, false, false, at(680), hold)
-		if v != finishPush || took != 620*time.Second {
-			t.Fatalf("after background: %v %v", v, took)
-		}
-	})
-
-	t.Run("background that reports back within the delay: the woken turn's end is the push (#4187)", func(t *testing.T) {
-		tr := newTurnTracker()
-		tr.working("k", at(0))
-		first := tr.ended("k", at(30), true) // stops with a background command running
-		// It reports back at once: the agent works on the report and finishes before the first check.
-		tr.working("k", at(40))
-		gen := tr.ended("k", at(50), false)
-		if v, _ := tr.settle("k", first, done, false, false, false, at(90), hold); v != finishStale {
-			t.Fatalf("first end: %v", v)
-		}
-		v, took := tr.settle("k", gen, proto.Session{Status: proto.StatusDone, WokeByTask: true}, false, false, false, at(110), hold)
-		if v != finishPush || took != 50*time.Second {
-			t.Fatalf("woken turn: %v %v", v, took)
-		}
-	})
-
-	t.Run("running subagent counts as background", func(t *testing.T) {
-		tr := newTurnTracker()
-		tr.working("k", at(0))
-		gen := tr.ended("k", at(30), false)
-		s := proto.Session{Status: proto.StatusDone, Subagents: []proto.Subagent{{ID: "a", Running: true}}}
-		if v, _ := tr.settle("k", gen, s, false, false, false, at(90), hold); v != finishHold {
-			t.Fatalf("%v", v)
-		}
-	})
-
-	t.Run("a running workflow counts as background (#2935)", func(t *testing.T) {
-		tr := newTurnTracker()
-		tr.working("k", at(0))
-		gen := tr.ended("k", at(30), false)
-		s := proto.Session{Status: proto.StatusDone, Workflows: []proto.Workflow{{TaskID: "w1", Status: proto.WorkflowRunning, Running: true}}}
-		if v, _ := tr.settle("k", gen, s, false, false, false, at(90), hold); v != finishHold {
-			t.Fatalf("%v", v)
-		}
-		// The workflow's notification wakes it; that turn's end is the push.
-		tr.working("k", at(900))
-		gen = tr.ended("k", at(960), false)
-		s = proto.Session{Status: proto.StatusDone, WokeByTask: true, Workflows: []proto.Workflow{{TaskID: "w1", Status: proto.WorkflowCompleted}}}
-		if v, _ := tr.settle("k", gen, s, false, false, false, at(1020), hold); v != finishPush {
-			t.Fatalf("after the workflow: %v", v)
-		}
-	})
-
-	t.Run("background that never finishes is given up", func(t *testing.T) {
-		tr := newTurnTracker()
-		tr.working("k", at(0))
-		gen := tr.ended("k", at(30), false)
-		busy := proto.Session{Status: proto.StatusDone, Background: []proto.BackgroundTask{{ID: "b1"}}}
-		if v, _ := tr.settle("k", gen, busy, false, false, false, at(30).Add(2*hold), hold); v != finishDrop {
-			t.Fatalf("%v", v)
-		}
-	})
-
-	t.Run("a turn woken by a task on its own: no push", func(t *testing.T) {
-		tr := newTurnTracker()
-		tr.working("k", at(0))
-		gen := tr.ended("k", at(120), false)
-		if v, _ := tr.settle("k", gen, proto.Session{Status: proto.StatusDone, WokeByTask: true}, false, false, false, at(180), hold); v != finishDrop {
-			t.Fatalf("%v", v)
-		}
-	})
-
-	t.Run("muted, or the assistant already pushed: no push", func(t *testing.T) {
-		tr := newTurnTracker()
-		tr.working("k", at(0))
-		gen := tr.ended("k", at(120), false)
-		if v, _ := tr.settle("k", gen, done, false, true, false, at(180), hold); v != finishDrop {
-			t.Fatalf("muted: %v", v)
-		}
-		tr.working("k", at(200))
-		gen = tr.ended("k", at(400), false)
-		if v, _ := tr.settle("k", gen, done, false, false, true, at(460), hold); v != finishDrop {
-			t.Fatalf("assistant: %v", v)
-		}
-	})
-
-	t.Run("sessions are independent", func(t *testing.T) {
-		tr := newTurnTracker()
-		tr.working("a", at(0))
-		tr.working("b", at(50))
-		ga := tr.ended("a", at(100), false)
-		tr.ended("b", at(100), false)
-		if v, took := tr.settle("a", ga, done, false, false, false, at(160), hold); v != finishPush || took != 100*time.Second {
-			t.Fatalf("%v %v", v, took)
-		}
-	})
-}
 
 // The question and the turn have independent lifetimes. Exercise the inventory used by
 // both the assistant conversation snapshot and the published Agent lists.
@@ -224,30 +60,6 @@ func TestPendingCardUnseenResult(t *testing.T) {
 	}
 }
 
-func TestMainCardAfterSilentRound(t *testing.T) {
-	s := newFleetTestNoStore(t).s
-	at := time.Now().UTC()
-	row := proto.Session{MachineID: "mac", SessionID: "main", State: proto.StateNeedsYou, Rev: 2,
-		PendingInteractions: 1, SeenAt: at, UnseenResult: true}
-	s.applyMainConversationAttention(&row, "main", "mac")
-	if row.UnseenResult || row.State != proto.StateNeedsYou {
-		t.Fatal("a pending visibility check exposed the main conversation's silent work")
-	}
-	row.UnseenResult = true
-	s.putConversationAttention(t.Context(), "mac", "main", conversationAttentionEntry{
-		Rev: 2, Silent: true, HasVisible: true, VisibleAt: at.Add(-time.Minute),
-	})
-	s.applyMainConversationAttention(&row, "main", "mac")
-	if row.UnseenResult || row.State != proto.StateNeedsYou || row.PendingInteractions != 1 {
-		t.Fatal("a silent round revived an already read reply or cleared its pending card")
-	}
-	row.UnseenResult, row.SeenAt = true, at.Add(-time.Hour)
-	s.applyMainConversationAttention(&row, "main", "mac")
-	if !row.UnseenResult || row.State != proto.StateNeedsYou {
-		t.Fatal("a silent round hid a previous unread reply behind its pending card")
-	}
-}
-
 func TestPublishedStateMarksIgnoreReads(t *testing.T) {
 	const machine = "mac"
 	reads := []struct {
@@ -256,7 +68,7 @@ func TestPublishedStateMarksIgnoreReads(t *testing.T) {
 	}{
 		{"decoratedInto", func(_ *testing.T, s *Service) ([]proto.Session, error) {
 			kept := map[string][]proto.Session{machine: make([]proto.Session, 0, 2)}
-			s.fleetInputsInto(kept)
+			s.fleetLive().FleetInputsInto(kept)
 			return kept[machine], nil
 		}},
 		{"decorated", func(_ *testing.T, s *Service) ([]proto.Session, error) {
@@ -384,6 +196,86 @@ func TestPublishedStateMarksTrackPublish(t *testing.T) {
 	}
 }
 
+func TestPublishedStateMarksKeepUnlistedOnIncompleteList(t *testing.T) {
+	full := []proto.Session{{SessionID: "keep", Status: proto.StatusIdle}, {SessionID: "changed", Status: proto.StatusIdle}, {SessionID: "missing", Status: proto.StatusOffline}}
+	partial := []proto.Session{{SessionID: "keep", Status: proto.StatusIdle}, {SessionID: "changed", Status: proto.StatusWorking}}
+	mutate := func(d *fleetDevs, fn func(*fleetNode)) { d.mu.Lock(); fn(d.machines["mac"]); d.mu.Unlock() }
+	for _, tc := range []struct {
+		name         string
+		apply, clear func(*fleetNode)
+	}{
+		{"reconnecting_unlisted", func(n *fleetNode) { n.unlisted = true }, func(n *fleetNode) { n.unlisted = false }},
+		{"offline", func(n *fleetNode) { n.away = true }, func(n *fleetNode) { n.away = false }},
+		{"grace_window", func(n *fleetNode) { n.shownUntil = time.Now().Add(time.Minute) }, func(n *fleetNode) { n.shownUntil = time.Time{} }},
+		{"node_incomplete", func(n *fleetNode) { n.incomplete = true }, func(n *fleetNode) { n.incomplete = false }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ft := newFleetTestNoStore(t)
+			ft.d.setSessions("mac", full)
+			ft.s.publishListAtArchiveMark("mac")
+			ft.s.fleet.hooked = map[[2]string]bool{{"mac", "missing"}: true}
+			wantMissing, ok := ft.s.fleet.stateMarks.Get("mac", "missing")
+			mutate(ft.d, tc.apply)
+			ft.d.setSessions("mac", partial)
+			ft.s.publishListAtArchiveMark("mac")
+			if got, gok := ft.s.fleet.stateMarks.Get("mac", "changed"); !ok || !gok || got.State() != proto.StateWorking {
+				t.Fatalf("listed session mark not updated during %s: %+v ok=%v", tc.name, got, gok)
+			}
+			if got, ok := ft.s.fleet.stateMarks.Get("mac", "missing"); !ok || got != wantMissing || !ft.s.hasHooks("mac", proto.Session{SessionID: "missing"}) {
+				t.Fatalf("incomplete publish during %s pruned unlisted session: mark=%+v ok=%v want=%+v", tc.name, got, ok, wantMissing)
+			}
+			mutate(ft.d, tc.clear)
+			ft.d.setSessions("mac", full)
+			ft.s.publishListAtArchiveMark("mac")
+			if got, ok := ft.s.fleet.stateMarks.Get("mac", "missing"); !ok || got != wantMissing {
+				t.Fatalf("recovery reset unlisted session mark: got=%+v ok=%v want=%+v", got, ok, wantMissing)
+			}
+			ft.d.setSessions("mac", full[:1])
+			ft.s.publishListAtArchiveMark("mac")
+			if _, ok := ft.s.fleet.stateMarks.Get("mac", "missing"); ok || ft.s.hasHooks("mac", proto.Session{SessionID: "missing"}) {
+				t.Fatal("complete publish after recovery did not prune removed session")
+			}
+		})
+	}
+	t.Run("atomic_snapshot_ignores_later_complete_flip", func(t *testing.T) {
+		ft := newFleetTestNoStore(t)
+		ft.d.setSessions("mac", full)
+		ft.s.publishListAtArchiveMark("mac")
+		want, ok := ft.s.fleet.stateMarks.Get("mac", "missing")
+		mutate(ft.d, func(n *fleetNode) { n.incomplete = true })
+		ft.d.setSessions("mac", partial)
+		ft.s.devs = &toctouHeldDevs{ft.d, func() { mutate(ft.d, func(n *fleetNode) { n.incomplete, n.sessions = false, full }) }}
+		ft.s.publishListAtArchiveMark("mac")
+		if got, still := ft.s.fleet.stateMarks.Get("mac", "missing"); !ok || !still || got != want {
+			t.Fatalf("stale incomplete snapshot pruned mark: got=%+v ok=%v want=%+v", got, still, want)
+		}
+	})
+	t.Run("logical_index_node_incomplete", func(t *testing.T) {
+		ft, _ := newLogicalIndexFleet(t, false)
+		ft.s.publishListAtArchiveMark("mac")
+		want, ok := ft.s.fleet.stateMarks.Get("mac", "offline")
+		mutate(ft.d, func(n *fleetNode) { n.incomplete = true })
+		ft.d.setSessions("mac", partial)
+		ft.s.publishListAtArchiveMark("mac")
+		if got, still := ft.s.fleet.stateMarks.Get("mac", "offline"); !ok || !still || got != want {
+			t.Fatalf("logical index incomplete publish pruned mark: got=%+v ok=%v want=%+v", got, still, want)
+		}
+	})
+}
+
+type toctouHeldDevs struct {
+	*fleetDevs
+	onHeld func()
+}
+
+func (d *toctouHeldDevs) HeldMessages(m string, lang i18n.Lang) map[string][]proto.UndeliveredMessage {
+	if d.onHeld != nil {
+		d.onHeld()
+		d.onHeld = nil
+	}
+	return d.fleetDevs.HeldMessages(m, lang)
+}
+
 func TestWaitKeyUsesPublishedStateMarks(t *testing.T) {
 	s := newFleetTestNoStore(t).s
 	at := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
@@ -396,11 +288,11 @@ func TestWaitKeyUsesPublishedStateMarks(t *testing.T) {
 		t.Fatalf("wait on an unpublished card got key %q, want run|card", got)
 	}
 	delete(s.fleet.interactions, "card")
-	s.fillStateMarks("mac", []proto.Session{{SessionID: "run", State: proto.StateWorking}}, at, true)
+	s.fillStateMarks("mac", []proto.Session{{SessionID: "run", State: proto.StateWorking}}, at, fleetstate.FillPublishComplete())
 	if got := s.waitKey("mac", "run", row); got != "" {
 		t.Fatalf("wait read ahead of the published state got key %q", got)
 	}
-	s.fillStateMarks("mac", []proto.Session{row}, at.Add(time.Minute), true)
+	s.fillStateMarks("mac", []proto.Session{row}, at.Add(time.Minute), fleetstate.FillPublishComplete())
 	want := "run|" + row.State + "@" + at.Add(time.Minute).Format(time.RFC3339Nano)
 	if got := s.waitKey("old-mac", "run", row); got != want {
 		t.Fatalf("published wait got key %q, want %q", got, want)
@@ -413,54 +305,6 @@ func TestWaitKeyUsesPublishedStateMarks(t *testing.T) {
 }
 
 // The history keeps that a secret field was filled in, not what with; the answer itself is not changed.
-func TestRedacted(t *testing.T) {
-	r := proto.Resolution{Values: map[string]string{"code": "example-password", "api_key": "example-key", "name": "example"}}
-	kept := redacted(proto.Interaction{Fields: []proto.Field{{Key: "code", Secret: true}}}, r)
-	if kept.Values["code"] != redactedValue || kept.Values["api_key"] != redactedValue || kept.Values["name"] != "example" || r.Values["code"] != "example-password" || r.Values["api_key"] != "example-key" {
-		t.Fatal("redaction changed the answer or leaked a secret")
-	}
-}
-
-func TestRedactedText(t *testing.T) {
-	for _, tc := range []struct {
-		name string
-		ix   proto.Interaction
-		want string
-	}{
-		{"secret", proto.Interaction{Secret: true}, redactedValue},
-		{"secret terminal", proto.Interaction{Secret: true, Dialog: &dialogwire.Dialog{}}, redactedValue},
-		{"terminal", proto.Interaction{Dialog: &dialogwire.Dialog{}}, "synthetic input"},
-		{"ordinary", proto.Interaction{}, "synthetic input"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			r := proto.Resolution{Text: "synthetic input"}
-			if kept := redacted(tc.ix, r); kept.Text != tc.want || r.Text != "synthetic input" {
-				t.Fatal("text redaction changed the answer or kept the wrong value")
-			}
-			if kept := redacted(tc.ix, proto.Resolution{}); kept.Text != "" {
-				t.Fatal("empty text was changed")
-			}
-		})
-	}
-}
-
-func TestRedactedContent(t *testing.T) {
-	ix := proto.Interaction{Elicitation: &proto.Elicitation{RequestedSchema: json.RawMessage(`{"properties":{"code":{"format":"password"},"hidden":{"writeOnly":true},"label":{"type":"string"}}}`)}}
-	content := map[string]any{"code": "example-code", "hidden": "example-hidden", "access_token": "example-token", "label": "example", "count": float64(3), "enabled": true}
-	r := proto.Resolution{Content: content}
-	kept := redacted(ix, r)
-	want := map[string]any{"code": redactedValue, "hidden": redactedValue, "access_token": redactedValue, "label": "example", "count": float64(3), "enabled": true}
-	if !reflect.DeepEqual(kept.Content, want) || r.Content["code"] != "example-code" || r.Content["hidden"] != "example-hidden" || r.Content["access_token"] != "example-token" {
-		t.Fatal("content redaction changed the answer or kept the wrong values")
-	}
-	for _, elicitation := range []*proto.Elicitation{nil, {RequestedSchema: json.RawMessage(`invalid`)}} {
-		kept := redacted(proto.Interaction{Elicitation: elicitation}, r)
-		if kept.Content["access_token"] != redactedValue || kept.Content["label"] != "example" {
-			t.Fatal("credential names were not redacted without a valid schema")
-		}
-	}
-}
-
 func TestSnapshotPartsTheFleetReads(t *testing.T) {
 	ft := newFleetTestNoStore(t)
 	s := ft.s
@@ -476,8 +320,8 @@ func TestSnapshotPartsTheFleetReads(t *testing.T) {
 			Quiet: []SessionRef{ref("q1")}},
 		Channels: &ChannelsReport{Turns: []ChannelTurn{{MachineID: "mac", SessionID: "c1"}}},
 	})
-	if !s.isInboxAgent("in1") || s.isInboxAgent("t1") {
-		t.Fatal("isInboxAgent")
+	if !s.isInboxAgent("in1") || s.isInboxAgent("t1") || s.fleet.rep.sessions["provisional"].SessionID != "" {
+		t.Fatal("isInboxAgent, or the complete report kept the seeded cache's provisional view")
 	}
 	if !s.quietSession("mac", "q1") || s.quietSession("mac", "t1") {
 		t.Fatal("quietSession")
@@ -501,46 +345,19 @@ func TestSnapshotPartsTheFleetReads(t *testing.T) {
 	}
 }
 
-// The node's word on a failed turn comes first (a Codex turn's error is no words of its answer, #2185), and only
-// while the agent has stopped.
-func TestTurnErrorFromNode(t *testing.T) {
-	codex := proto.Session{State: proto.StateUnread, LastText: "我先跑一下测试", TurnError: "unexpected status 503 Service Unavailable",
-		TurnErrorKind: proto.TurnErrorTransient}
-	if got, kind := turnError(codex); got != codex.TurnError || kind != proto.TurnErrorTransient {
-		t.Errorf("stopped: %q, %q", got, kind)
+func TestFleetKeepSnapshotPartialDoesNotSkipSeed(t *testing.T) {
+	ctx, ft := t.Context(), newFleetTest(t)
+	if err := ft.st.PutSetting(ctx, originsKey, map[string]*convOrigin{"conv-1": {MachineID: "mac", Origin: OriginUser}}); err != nil {
+		t.Fatal(err)
 	}
-	codex.State = proto.StateIdle
-	if got, _ := turnError(codex); got != codex.TurnError {
-		t.Errorf("seen: %q", got)
+	s := ft.s
+	s.fleetKeepSnapshot(Snapshot{Partial: true, Sessions: []SessionView{{MachineID: "mac", SessionID: "provisional"}}})
+	if s.fleet.rep.got || s.fleet.rep.sessions["provisional"].SessionID == "" {
+		t.Fatal("the initial partial snapshot did not stay provisional")
 	}
-	codex.State = proto.StateWorking // it took the "Continue" up: the old error is gone
-	if got, kind := turnError(codex); got != "" || kind != "" {
-		t.Errorf("working: %q, %q", got, kind)
-	}
-	// Without the node's word, Claude Code's answer still says it.
-	claude := proto.Session{State: proto.StateUnread, LastText: "API Error: 529 Overloaded"}
-	if got, kind := turnError(claude); got != claude.LastText || kind != "" {
-		t.Errorf("claude: %q, %q", got, kind)
-	}
-}
-
-func TestTurnError(t *testing.T) {
-	for _, tc := range []struct {
-		state, text string
-		cut         bool
-	}{
-		{proto.StateUnread, "API Error: Connection lost mid-response.", true},
-		{proto.StateIdle, "  API Error: 529 Overloaded", true},
-		{proto.StateUnread, "There's an issue with the selected model (x). It may not exist.", true},
-		{proto.StateUnread, "修好了 API Error: Connection lost 时的崩溃", false},
-		{proto.StateUnread, "修好了", false},
-		{proto.StateWorking, "API Error: Connection lost mid-response.", false},
-		{proto.StateNeedsYou, "API Error: Connection lost mid-response.", false},
-	} {
-		got, kind := turnError(proto.Session{State: tc.state, LastText: tc.text})
-		if (got != "") != tc.cut || kind != "" {
-			t.Errorf("turnError(%s, %q) = %q, %q", tc.state, tc.text, got, kind)
-		}
+	s.viewConversations(withRequestDevices(ctx, Device{ID: "mac"}), Settings{MachineID: "mac"}, false, "")
+	if got := s.fleet.rep.sessions["conv-1"]; got.Origin != OriginUser || !s.fleet.rep.seedComplete || s.fleet.rep.sessions["provisional"].SessionID == "" {
+		t.Fatalf("seed after partial snapshot kept no provisional view or missed the book: complete=%t view=%+v", s.fleet.rep.seedComplete, got)
 	}
 }
 

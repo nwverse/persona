@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -88,54 +89,56 @@ func TestDelegateLeavesItToTheUser(t *testing.T) {
 }
 
 // The assistant not deciding in time, or failing, leaves the question to the user as it came: it never waits on the
-// assistant.
+// assistant. On a bubble's clock (synctest), where its second passes at once; the asks end with the test (t.Context).
 func TestDelegateTimesOut(t *testing.T) {
-	release := make(chan struct{})
-	t.Cleanup(func() { close(release) })
-	df := newDelegateFleet(t, func(DelegateParams) (DelegateResult, error) {
-		<-release
-		return DelegateResult{}, nil
-	})
-	df.f.setHello(func(h *Hello) { h.Agents.Delegate.TimeoutSeconds = 1 })
-	ix := delegateQuestion("ix_d3")
-	df.ask(ix)
-	time.Sleep(300 * time.Millisecond)
-	if df.pushedFor(ix.ID) != nil {
-		t.Fatal("pushed before the assistant had its time")
-	}
-	waitDelegate(t, "the push after the timeout", func() bool { return df.pushedFor(ix.ID) != nil })
-	if list := df.s.pendingInteractions(); len(list) != 1 || list[0].Delegating || list[0].Delegate != nil {
-		t.Fatalf("pending %+v", list)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		df := newDelegateFleet(t, func(DelegateParams) (DelegateResult, error) {
+			<-t.Context().Done() // the assistant never decides
+			return DelegateResult{}, nil
+		})
+		df.f.setHello(func(h *Hello) { h.Agents.Delegate.TimeoutSeconds = 1 })
+		ix := delegateQuestion("ix_d3")
+		go func() { _, _ = df.s.waitInteraction(t.Context(), ix) }()
+		time.Sleep(300 * time.Millisecond) // sleep-ok: synctest fake clock, instant in real time
+		if df.pushedFor(ix.ID) != nil {
+			t.Fatal("pushed before the assistant had its time")
+		}
+		waitDelegate(t, "the push after the timeout", func() bool { return df.pushedFor(ix.ID) != nil })
+		if list := df.s.pendingInteractions(); len(list) != 1 || list[0].Delegating || list[0].Delegate != nil {
+			t.Fatalf("pending %+v", list)
+		}
 
-	failing := newDelegateFleet(t, func(DelegateParams) (DelegateResult, error) {
-		return DelegateResult{}, context.DeadlineExceeded
+		failing := newDelegateFleet(t, func(DelegateParams) (DelegateResult, error) {
+			return DelegateResult{}, context.DeadlineExceeded
+		})
+		go func() { _, _ = failing.s.waitInteraction(t.Context(), delegateQuestion("ix_d3b")) }()
+		waitDelegate(t, "the push after a failure", func() bool { return failing.pushedFor("ix_d3b") != nil })
 	})
-	failing.ask(delegateQuestion("ix_d3b"))
-	waitDelegate(t, "the push after a failure", func() bool { return failing.pushedFor("ix_d3b") != nil })
 }
 
 // An answer the user gives while the assistant thinks wins: the assistant's comes too late and nothing is pushed.
 func TestDelegateUserAnswersFirst(t *testing.T) {
-	release := make(chan struct{})
-	df := newDelegateFleet(t, func(DelegateParams) (DelegateResult, error) {
-		<-release
-		return DelegateResult{Answer: true, Answers: map[string]string{"用哪个分支？": "feat/x"}}, nil
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		df := newDelegateFleet(t, func(DelegateParams) (DelegateResult, error) {
+			<-release
+			return DelegateResult{Answer: true, Answers: map[string]string{"用哪个分支？": "feat/x"}}, nil
+		})
+		ix := delegateQuestion("ix_d4")
+		answered := df.ask(ix)
+		waitDelegate(t, "the assistant asked", func() bool { return df.delegateCalls() == 1 })
+		if err := df.s.resolve(ix.ID, proto.Resolution{Answers: map[string]string{"用哪个分支？": "main"}}); err != nil {
+			t.Fatal(err)
+		}
+		if res := answerOf(t, answered); res.Answers["用哪个分支？"] != "main" || res.AnsweredBy != "" {
+			t.Fatalf("resolution %+v", res)
+		}
+		close(release)
+		time.Sleep(300 * time.Millisecond) // sleep-ok: on the bubble's clock, it ends once the late answer was handled
+		if df.pushedFor(ix.ID) != nil {
+			t.Fatal("pushed a question the user answered")
+		}
 	})
-	ix := delegateQuestion("ix_d4")
-	answered := df.ask(ix)
-	waitDelegate(t, "the assistant asked", func() bool { return df.delegateCalls() == 1 })
-	if err := df.s.resolve(ix.ID, proto.Resolution{Answers: map[string]string{"用哪个分支？": "main"}}); err != nil {
-		t.Fatal(err)
-	}
-	if res := answerOf(t, answered); res.Answers["用哪个分支？"] != "main" || res.AnsweredBy != "" {
-		t.Fatalf("resolution %+v", res)
-	}
-	close(release)
-	time.Sleep(300 * time.Millisecond)
-	if df.pushedFor(ix.ID) != nil {
-		t.Fatal("pushed a question the user answered")
-	}
 }
 
 // Permissions, plans, the assistant's own ask_user and forms are not the assistant's to answer: pushed at once, the
@@ -182,7 +185,7 @@ func TestOrcaOwnerItemStaysWithTheOwner(t *testing.T) {
 	if df.delegateCalls() != 0 {
 		t.Fatalf("delegated %d times", df.delegateCalls())
 	}
-	ok, err := df.s.answerQuestion("mac", "s1", ix.ID, map[string]string{"用哪个分支？": "main"}, "because")
+	ok, _, err := df.s.answerQuestion(context.Background(), "mac", "s1", ix.ID, map[string]string{"用哪个分支？": "main"}, "because", "")
 	if ok || err == nil || !strings.Contains(err.Error(), "only the owner can answer") {
 		t.Fatalf("answerQuestion = %v, %v", ok, err)
 	}
@@ -483,24 +486,6 @@ func TestDelegateFailedCallForgets(t *testing.T) {
 	answerOf(t, firstAnswered)
 }
 
-func TestSameAsk(t *testing.T) {
-	for _, c := range []struct {
-		a, b string
-		same bool
-	}{
-		{"等 runner 恢复 + im-extension 0.14.0 发版", "等 runner 恢复和 im-extension 0.14.0 发版", true},
-		{"用哪个分支？", "用哪个分支?", true},
-		{"用哪个分支？", "要不要合并？", false},
-		{"PR #100 还是 Draft，下一步？", "PR #3407 的 CI 一直排队，接下来怎么处理？", false},
-	} {
-		a := delegateText(proto.Interaction{Questions: []proto.Question{{Question: c.a}}})
-		b := delegateText(proto.Interaction{Questions: []proto.Question{{Question: c.b}}})
-		if got := sameAsk(a, b); got != c.same {
-			t.Errorf("sameAsk(%q, %q) = %v", c.a, c.b, got)
-		}
-	}
-}
-
 func TestFleetDelegateCoversRoutineAskUserOnAgyAndBlocksP0(t *testing.T) {
 	df := newDelegateFleet(t, func(p DelegateParams) (DelegateResult, error) {
 		q := p.Interaction.Questions[0]
@@ -599,7 +584,7 @@ func (m *restartMem) kinds(id string) []string {
 	events, _ := m.WorkEvents(context.Background(), time.Time{})
 	var out []string
 	for _, e := range events {
-		if e.Detail["id"] == id {
+		if e.Detail["id"] == id && strings.HasPrefix(e.Kind, "delegate_") { // the delegation's marks, not the delegated note
 			out = append(out, e.Kind)
 		}
 	}

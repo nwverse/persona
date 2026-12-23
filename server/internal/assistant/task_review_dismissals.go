@@ -11,7 +11,6 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/modapi"
 )
 
 const taskReviewDismissalsKey = "assistant.task_review_dismissals"
@@ -31,10 +30,12 @@ type taskReviewDismissal struct {
 type taskReviewDismissalBook struct {
 	// actions serializes dismiss/Undo/accept for one task, including its network send.
 	// Take it before accept.mu or todos.mu. Never hold mu while acquiring those locks.
-	actions cardLocks
-	mu      sync.Mutex // only load, map reads and persistence; never a network send
-	loaded  bool
-	byTodo  map[string]taskReviewDismissal
+	actions     cardLocks
+	mu          sync.Mutex // only load, map reads and persistence; never a network send
+	loaded      bool
+	byTodo      map[string]taskReviewDismissal
+	laterLoaded bool
+	laterByTodo map[string]assistantwire.TodoDecisionLater
 }
 
 func currentDecisionReview(t Todo) *decisionReview {
@@ -106,7 +107,7 @@ func (s *Service) prepareDismissalForAnswer(ctx context.Context, t Todo) (func()
 		return nil, errAcceptStore
 	}
 	// Fail before sending if storage is unavailable, leaving the durable dismissal intact throughout the send.
-	if err := st.PutSetting(ctx, taskReviewDismissalsKey, b.byTodo); err != nil {
+	if err := s.tasks.turns.judging.Gated(st).PutSetting(ctx, taskReviewDismissalsKey, b.byTodo); err != nil {
 		return nil, errAcceptStore
 	}
 	return func() {
@@ -118,9 +119,9 @@ func (s *Service) prepareDismissalForAnswer(ctx context.Context, t Todo) (func()
 		next := d
 		next.Undone = true
 		b.byTodo[t.ID] = next
-		if err := st.PutSetting(context.WithoutCancel(ctx), taskReviewDismissalsKey, b.byTodo); err != nil {
+		if err := s.tasks.turns.judging.DetachPut(ctx, 5*time.Second, st, taskReviewDismissalsKey, b.byTodo); err != nil {
 			b.byTodo[t.ID] = d
-			s.logf("task %s: answer delivered, dismissal retained: %v", t.ID, err)
+			s.tasks.turns.judging.LogErr(err, s.logf, "task %s: answer delivered, dismissal retained: %v", t.ID)
 		}
 	}, nil
 }
@@ -132,6 +133,10 @@ func (s *Service) listDecisionReviews(ctx context.Context, list []listedTodo) er
 	if err := s.loadTaskReviewDismissalsLocked(ctx); err != nil {
 		return err
 	}
+	if err := s.loadDecisionLatersLocked(ctx); err != nil {
+		return err
+	}
+	now := s.todoViewNow()
 	for i := range list {
 		r := currentDecisionReview(list[i].Todo)
 		if r != nil {
@@ -139,6 +144,9 @@ func (s *Service) listDecisionReviews(ctx context.Context, list []listedTodo) er
 				r.DismissalID = d.DismissalID
 			}
 			list[i].DecisionReview = r
+		}
+		if later := b.laterByTodo[list[i].ID]; later.LaterUntil.After(now) && later.RoundAt.Equal(decisionLaterRound(list[i])) {
+			list[i].DecisionLater = &later
 		}
 	}
 	return nil
@@ -209,7 +217,7 @@ func (s *Service) changeDecisionDismissalLocked(ctx context.Context, id string, 
 		next = taskReviewDismissal{decisionReview: decisionReview{ReviewAt: r.ReviewAt, DismissalID: "dismiss_" + randomHex(16)}}
 	}
 	b.byTodo[id] = next
-	if err := st.PutSetting(ctx, taskReviewDismissalsKey, b.byTodo); err != nil {
+	if err := s.tasks.turns.judging.Gated(st).PutSetting(ctx, taskReviewDismissalsKey, b.byTodo); err != nil {
 		if exists {
 			b.byTodo[id] = old
 		} else {
@@ -256,7 +264,7 @@ func (s *Service) taskReviewDismissalRoutes() {
 				return
 			}
 			if !undo {
-				s.recordSecondOpinionDecisionOutcome(r.Context(), r.PathValue("id"), modapi.SecondOpinionActionRejected, preHash)
+				s.recordSecondOpinionDecisionOutcome(r.Context(), r.PathValue("id"), assistantwire.SecondOpinionActionRejected, preHash)
 			}
 			s.askChanged(r.Context())
 			apierr.WriteJSON(w, state)
