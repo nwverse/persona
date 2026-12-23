@@ -21,8 +21,8 @@ type stubHost struct {
 	relay     func(context.Context, json.RawMessage) (assistantwire.DevicePrefReply, error)
 }
 
-func (s stubHost) IsFull(*http.Request) bool                 { return *s.allowFull }
-func (s stubHost) Targets() assistantwire.DevicePrefTargets  { return s.targets() }
+func (s stubHost) IsFull(*http.Request) bool                { return *s.allowFull }
+func (s stubHost) Targets() assistantwire.DevicePrefTargets { return s.targets() }
 func (s stubHost) Relay(ctx context.Context, raw json.RawMessage) (assistantwire.DevicePrefReply, error) {
 	return s.relay(ctx, raw)
 }

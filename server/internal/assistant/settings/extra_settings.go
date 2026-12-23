@@ -40,19 +40,23 @@ const (
 	WorkflowBudgetSettingToolKey      = "assistant.workflow_budget"
 )
 
-// AllLabsWithProfile builds every manager-scoped Lab entry plus all extra user-visible profile settings
-// using pointer-field getters supplied by the caller.
-func (c LabCatalog[P, C]) AllLabsWithProfile(
+// AllLabsWithProfile builds every manager-scoped Lab entry, all extra user-visible profile settings,
+// plus spending_cap and workflow_budget, returning the adapted slice directly so the root package stays flat.
+func BindAllLabsAndExtra[P, C, T any](
+	c LabCatalog[P, C],
 	uiLabs func(*P) *assistantwire.UILabs,
 	bools func(string, *P) **bool,
 	strs func(string, *P) *string,
 	ints func(string, *P) **int,
-) []Lab[P, C] {
+	store func() platform.Store,
+	budget func() *workflowbudget.Controller,
+	adapt func(string, func(i18n.Lang) string, func(context.Context) (string, error), error) (C, error),
+	bind func(assistantwire.Setting, func(i18n.Lang) string, func(P) string, func(context.Context) (string, error), func(context.Context, json.RawMessage) (C, error)) T,
+) []T {
 	b := func(name string) func(*P) **bool { return func(p *P) **bool { return bools(name, p) } }
 	s := func(name string) func(*P) *string { return func(p *P) *string { return strs(name, p) } }
 	i := func(name string) func(*P) **int { return func(p *P) **int { return ints(name, p) } }
-	entries := c.UI(uiLabs)
-	return append(entries,
+	entries := append(c.UI(uiLabs),
 		c.Bool("timeline_highlights", b("timeline_highlights"), false),
 		c.Bool("agents_highlights", b("agents_highlights"), false),
 		c.Density(s("visual_answers_density")),
@@ -82,6 +86,16 @@ func (c LabCatalog[P, C]) AllLabsWithProfile(
 		c.profileBoolEntry(SupervisionDigestEnabledKey, "supervision_digest_enabled", b("supervision_digest_enabled"), false),
 		c.profileBoolEntry(SupervisionDirectionDenoiseKey, "supervision_direction_denoise", b("supervision_direction_denoise"), false),
 	)
+	out := make([]T, 0, len(entries)+2)
+	for _, entry := range entries {
+		out = append(out, BindLab(entry, bind))
+	}
+	getSet := []string{"get", "set"}
+	out = append(out,
+		bind(ManagerEntry(SpendingCapSettingToolKey, getSet), nil, nil, SpendingCapGet(nil), SpendingCapSet(store, nil, adapt)),
+		bind(ManagerEntry(WorkflowBudgetSettingToolKey, getSet), nil, nil, WorkflowBudgetGet(budget), WorkflowBudgetSet(store, budget, adapt)),
+	)
+	return out
 }
 
 func (c LabCatalog[P, C]) featureChannelEntry(field func(*P) *string) Lab[P, C] {
