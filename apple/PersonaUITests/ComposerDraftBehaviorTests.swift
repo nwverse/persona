@@ -136,8 +136,14 @@ final class ComposerDraftBehaviorTests: XCTestCase {
     @MainActor private func clearDraft() {
         guard let text = field.value as? String,
               text.hasPrefix("Draft") || text.hasPrefix("1\n") || text == "1" else { return }
-        field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: text.count + 2))
+        // After scrolling and collapsing, the caret need not be at the end of the draft.
+        if !app.keyboards.firstMatch.exists { field.tap() }
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+        app.typeKey("a", modifierFlags: .command)
+        field.typeText(XCUIKeyboardKey.delete.rawValue)
         pause(1)
+        let remaining = field.value as? String ?? ""
+        XCTAssertTrue(remaining.isEmpty || remaining == field.placeholderValue, "the mock draft was not cleared")
     }
 
     private func pause(_ seconds: TimeInterval) { Thread.sleep(forTimeInterval: seconds) }
