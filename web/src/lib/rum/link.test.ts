@@ -23,6 +23,7 @@ function harness(opts: { takes?: boolean; live?: boolean } = {}) {
   const connection = new Conn();
   const nav = { onLine: true, connection };
   let socket: ((live: boolean, code?: number) => void) | null = null;
+  let heard: number | undefined; // when the hub last said something, by the wall clock
   const stateListeners = new Set<() => void>();
   let state = { nextTry: 0, restarting: false };
   const deps: LinkDeps = {
@@ -45,6 +46,7 @@ function harness(opts: { takes?: boolean; live?: boolean } = {}) {
       return () => (socket = null);
     },
     socketLive: () => opts.live ?? true,
+    quietMs: () => (heard === undefined ? undefined : t + slept - heard),
     subscribe: (fn) => {
       stateListeners.add(fn);
       return () => stateListeners.delete(fn);
@@ -73,6 +75,7 @@ function harness(opts: { takes?: boolean; live?: boolean } = {}) {
     nav,
     connection,
     advance,
+    hear: () => { heard = t + slept; },
     fire: (target: EventTarget, type: string) => target.dispatchEvent(new Event(type)),
     win,
     doc,
@@ -169,6 +172,30 @@ describe("startLink", () => {
     hidden.fire(hidden.doc, "visibilitychange");
     hidden.socket(true);
     expect(hidden.spans[0]!.attrs).toMatchObject({ cause: "hidden", hidden_ms: 30_000 });
+  });
+
+  it("says what the page and the computer did in the silence before it", () => {
+    const h = harness();
+    h.advance(5_000);
+    h.doc.visibilityState = "hidden"; // hidden before the hub last spoke: that part is no silence
+    h.fire(h.doc, "visibilitychange");
+    h.advance(10_000);
+    h.hear();
+    h.advance(20_000);
+    h.sleep(600_000);
+    h.advance(2_000);
+    h.doc.visibilityState = "visible";
+    h.fire(h.doc, "visibilitychange");
+    h.advance(1_000);
+    h.socket(false); // the page is back, and finds the socket quiet
+    h.advance(300);
+    h.socket(true);
+    expect(h.spans[0]!.attrs).toMatchObject({ cause: "other", hidden_ms: 0, slept_ms: 0, down_ms: 300, quiet_ms: 623_000, quiet_hidden_ms: 22_000, quiet_frozen_ms: 0, quiet_slept_ms: 600_000 });
+    // a hub that never spoke: nothing to say
+    const none = harness();
+    none.socket(false);
+    none.socket(true);
+    expect(Object.keys(none.spans[0]!.attrs!).filter((key) => key.startsWith("quiet"))).toEqual([]);
   });
 
   it("says how the socket closed, and how long of the drop the page was frozen and the computer asleep", () => {

@@ -6,8 +6,9 @@
 //  - net.offline: from the browser's `offline` to its `online`;
 //  - ws.drop: from the app's socket going down (lib/store.ts onAppSocket) to its next hello, with the attempts it took,
 //    why it went (the server restarting, the browser offline, the page hidden, or other), the socket's close code, and
-//    how long of it the page was hidden, offline or frozen and the computer asleep (lib/rum/page-life.ts); a drop still
-//    open when the page goes away (pagehide) is sent then, `cancelled`;
+//    how long of it the page was hidden, offline or frozen and the computer asleep (lib/rum/page-life.ts), and the same
+//    of the silence before it (`quiet_…`: since the hub last said anything); a drop still open when the page goes away
+//    (pagehide) is sent then, `cancelled`;
 //  - http.retry: a request sent again after it failed (lib/api.ts resends a GET after a network failure or a 502, 503 or
 //    504, and lib/ops.ts a write with the same X-Persona-Op-Id), from its first try to its last answer, with its tries
 //    and the last status.
@@ -80,6 +81,8 @@ export interface LinkDeps {
   onAppSocket?(fn: (live: boolean, code?: number) => void): () => void;
   /** Whether the app's socket is live now. */
   socketLive?(): boolean;
+  /** How long ago the hub last said anything on it, by the wall clock. */
+  quietMs?(): number | undefined;
   /** Called whenever the app's state changes (lib/store.ts subscribe). */
   subscribe?(fn: () => void): () => void;
   /** The socket's reconnect state: when it tries next, whether the server said it is restarting. */
@@ -116,6 +119,7 @@ interface Drop extends Stretch {
   code: number | undefined;
   offlineAtStart: boolean;
   hiddenAtStart: boolean;
+  before: Attrs;
 }
 
 interface Chain {
@@ -249,6 +253,18 @@ export function startLink(deps: LinkDeps): Link {
 
   // ── the app's socket ───────────────────────────────────
 
+  /** The silence a drop at `at` ended: how long the hub had said nothing, and how long of it the page was hidden or
+   *  frozen and the computer asleep. By then the page is often back, so the drop itself no longer says so. */
+  function quietBefore(at: number): Attrs {
+    const quiet = deps.quietMs?.();
+    if (quiet === undefined || !Number.isFinite(quiet) || quiet < 0) return {};
+    const ms = (value: number) => Math.round(Math.min(value, DAY_MS));
+    // the page's clock stands still while the computer sleeps: the silence began that much later on it
+    const slept = deps.life?.away(at - quiet, at).slept_ms ?? 0;
+    const away = deps.life?.away(at - Math.max(0, quiet - slept), at);
+    return { quiet_ms: ms(quiet), ...(away && { quiet_hidden_ms: ms(away.hidden_ms), quiet_frozen_ms: ms(away.frozen_ms), quiet_slept_ms: ms(away.slept_ms) }) };
+  }
+
   let live = deps.socketLive?.() ?? false;
   let drop: Drop | null = null;
   if (deps.onAppSocket) {
@@ -262,7 +278,7 @@ export function startLink(deps: LinkDeps): Link {
         } else if (live) {
           live = false;
           const s = open(at);
-          drop = { ...s, attempts: 0, lastTry: deps.link?.().nextTry, restart: Boolean(deps.link?.().restarting), code, offlineAtStart: s.offlineSince !== null, hiddenAtStart: s.hiddenSince !== null };
+          drop = { ...s, attempts: 0, lastTry: deps.link?.().nextTry, restart: Boolean(deps.link?.().restarting), code, offlineAtStart: s.offlineSince !== null, hiddenAtStart: s.hiddenSince !== null, before: quietBefore(at) };
         }
       }),
     );
@@ -276,7 +292,7 @@ export function startLink(deps: LinkDeps): Link {
     if (!d) return;
     close(d, at);
     const cause = d.restart ? "restart" : d.offlineAtStart || d.offline > 0 ? "offline" : d.hiddenAtStart ? "hidden" : "other";
-    const attrs: Attrs = { ...d.snapshot, attempts: Math.max(1, d.attempts), cause, ...lengths(d, at) };
+    const attrs: Attrs = { ...d.snapshot, attempts: Math.max(1, d.attempts), cause, ...lengths(d, at), ...d.before };
     // a close event's code (1000-4999); none when the app closed the socket itself
     if (d.code !== undefined && Number.isInteger(d.code) && d.code >= 1000 && d.code <= 4999) attrs.close_code = d.code;
     send("ws.drop", d.at, at, status, attrs);

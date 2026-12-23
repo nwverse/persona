@@ -976,6 +976,8 @@ export function onUIPlacementMessage(listener: HubListener) {
   uiPlacementListeners.add(listener);
   return () => { uiPlacementListeners.delete(listener); };
 }
+/** How long ago the hub last said anything on the app's socket, by the wall clock; undefined before it did. */
+export const socketQuietMs = () => (lastMessage ? Date.now() - lastMessage : undefined);
 /** Called at each hello (true) and when the socket goes down (false, with its close event's code when it closed). */
 export function onAppSocket(listener: (connected: boolean, code?: number) => void) {
   socketListeners.add(listener);
