@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/db"
@@ -96,9 +97,10 @@ func (c *Component) takeOverTimelineJudgments(ctx context.Context, jst timelineT
 			r.Seq = t.seq
 			valid[t.item] = r
 			taken = append(taken, r)
+		case partial(i) && !sameStart: // its words may be others now: neither its summary nor its marks count
 		case i < from:
 			valid[t.item] = r
-		case partial(i) && sameStart:
+		case partial(i):
 			r.Seq = t.seq
 			valid[t.item], lent[t.item] = r, true
 			taken = append(taken, r)
@@ -109,6 +111,7 @@ func (c *Component) takeOverTimelineJudgments(ctx context.Context, jst timelineT
 	}
 	if err := store.MoveTimelineTurnJudgments(ctx, history, taken); err != nil {
 		c.host.Logf("timeline importance: take over judgments of %s: %v", textfmt.Short(string(job.session)), err)
+		c.timelineImportanceWorkers.noteFailure(job.machine, job.session, time.Now()) // a later read tries again
 		for _, r := range taken {
 			if !lent[r.ItemID] {
 				delete(valid, r.ItemID)

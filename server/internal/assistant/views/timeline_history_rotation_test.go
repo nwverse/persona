@@ -3,14 +3,17 @@ package views
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -27,6 +30,27 @@ type rotationHost struct {
 	prev   []string                           // the last single judgment's prev
 	prevs  map[proto.UserInputItemID][]string // each batched turn's latest prev
 	events chan struct{}
+	store  platform.Store // nil: the component's own
+}
+
+func (h *rotationHost) Store() platform.Store {
+	if h.store != nil {
+		return h.store
+	}
+	return h.Host.Store()
+}
+
+// failingMove is the database while it moves no judgment to another token (fail).
+type failingMove struct {
+	*db.DB
+	fail bool
+}
+
+func (s *failingMove) MoveTimelineTurnJudgments(ctx context.Context, history string, rows []db.TimelineTurnJudgment) error {
+	if s.fail {
+		return errors.New("the database is read-only")
+	}
+	return s.DB.MoveTimelineTurnJudgments(ctx, history, rows)
 }
 
 func (h *rotationHost) ConversationEvent(context.Context, string, any) { h.events <- struct{}{} }
@@ -285,6 +309,71 @@ func TestTimelineHistoryRotationPG(t *testing.T) {
 			if got := h.prevs["u13#0"]; len(got) != 2 || got[0] != "U: question 11 | A: "+tc.summary {
 				t.Errorf("with %q, u13 was judged with prev %q, want the summary %q", tc.answer, got, tc.summary)
 			}
+		}
+	})
+	// Turns before the latest 40 only lend their summaries. Where a bounded read begins among them, they too have to have
+	// the words they were judged with.
+	for answer, summary := range map[string]string{"answer 17": "[decision] chose 17", "another answer": "another answer"} {
+		t.Run("a_lender_where_the_read_begins/"+answer, func(t *testing.T) {
+			h := &rotationHost{timelineCacheHost: newTimelineCacheHost(0), events: make(chan struct{}, 8), most: 42}
+			h.Host = newComponent(t, newFakeHub().withMachine(), d).host
+			for n := range 57 {
+				h.say(n)
+			}
+			h.history = "agy:branch:::wake:1"
+			job := timelineImportanceJob{machine: "m", session: wireids.SessionID(prefix + "lender" + answer), backfill: true, first: "u0#0"}
+			New(h).executeTimelineImportanceJob(ctx, job)
+			if want := ids(17, 57); !slices.Equal(h.asked, want) {
+				t.Fatalf("the fixture judged %v, want %v", h.asked, want)
+			}
+			h.say(57)
+			h.say(58) // the read now begins at u17, and the latest 40 turns at u19
+			rows, err := d.TimelineTurnJudgments(ctx, job.machine, job.session, h.history)
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.history, h.items[2*17+1].Text, h.prevs = "agy:branch:::wake:2", answer, nil
+			u19 := rows["u19#0"] // judged after the same words, but with other summaries: it is judged again
+			source, _, _ := strings.Cut(u19.ContentHash, ":")
+			u19.History, u19.ContentHash = h.history, source+":0"
+			if err := d.UpsertTimelineTurnJudgments(ctx, []db.TimelineTurnJudgment{u19}); err != nil {
+				t.Fatal(err)
+			}
+			New(h).executeTimelineImportanceJob(ctx, job)
+			if got := h.prevs["u19#0"]; len(got) != 2 || got[0] != "U: question 17 | A: "+summary {
+				t.Errorf("u19 was judged with prev %q, want the summary %q", got, summary)
+			}
+		})
+	}
+	// Judgments the database would not move are not given up: the next backfill moves them, and no model is asked.
+	t.Run("a_move_that_fails", func(t *testing.T) {
+		store := &failingMove{DB: d}
+		h := &rotationHost{timelineCacheHost: newTimelineCacheHost(0), events: make(chan struct{}, 8), most: 20, store: store}
+		h.Host = newComponent(t, newFakeHub().withMachine(), d).host
+		for n := range 30 {
+			h.say(n)
+		}
+		h.history = "agy:branch:::wake:1"
+		job := timelineImportanceJob{machine: "m", session: wireids.SessionID(prefix + "fails"), backfill: true, first: "u0#0"}
+		c := New(h)
+		c.executeTimelineImportanceJob(ctx, job)
+		h.say(30)
+		h.history, h.asked, store.fail = "agy:branch:::wake:2", nil, true
+		job.missingIDs = ids(0, 31)
+		c.executeTimelineImportanceJob(ctx, job)
+		if want := ids(13, 31); !slices.Equal(h.asked, want) {
+			t.Errorf("without the move it asked %v, want %v", h.asked, want)
+		}
+		for _, id := range ids(11, 13) {
+			if c.timelineImportanceWorkers.isSkipped(job.machine, job.session, h.history, id) {
+				t.Errorf("%s is given up", id)
+			}
+		}
+		h.asked, store.fail, job.missingIDs = nil, false, ids(11, 13)
+		c.executeTimelineImportanceJob(ctx, job)
+		rows, err := d.TimelineTurnJudgments(ctx, job.machine, job.session, h.history)
+		if err != nil || len(h.asked) != 0 || rows["u11#0"].Reason != "chose 11" || rows["u12#0"].ItemID == "" {
+			t.Errorf("the next backfill asked %v and has %+v, %+v (err %v)", h.asked, rows["u11#0"], rows["u12#0"], err)
 		}
 	})
 	// A conversation whose first message has no words begins with it all the same: its first turn is judged like any.

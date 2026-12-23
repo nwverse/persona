@@ -543,7 +543,11 @@ func (c *Component) executeTimelineImportanceJob(ctx context.Context, job timeli
 		// highlights=1 reads do not re-enqueue backfill in an infinite refresh loop.
 		var unresolved []proto.UserInputItemID
 		for _, id := range job.missingIDs {
-			if existing, hit := cached[id]; !hit || existing.PromptVersion != TimelineImportancePromptVer {
+			existing, hit := cached[id]
+			if !hit && lent[id] {
+				continue // it has a judgment that could not be moved: the next backfill tries again
+			}
+			if !hit || existing.PromptVersion != TimelineImportancePromptVer {
 				unresolved = append(unresolved, id)
 			}
 		}
