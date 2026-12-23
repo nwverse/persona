@@ -112,18 +112,6 @@ type setupBlock struct {
 	Suggestions []setupSuggestion
 }
 
-// lines are the block's lines as the model is given them.
-func (b *setupBlock) lines() []string {
-	if b == nil {
-		return nil
-	}
-	out := make([]string, 0, len(b.Suggestions))
-	for _, sg := range b.Suggestions {
-		out = append(out, sg.Text)
-	}
-	return out
-}
-
 // setupWeek names the week of now in loc: its ISO year and week (Monday first).
 func setupWeek(now time.Time, loc *time.Location) string {
 	y, w := now.In(loc).ISOWeek()
@@ -337,7 +325,7 @@ func (st setupState) suggests(id string, c setupNumber) bool {
 	case setupStanding, setupTrust:
 		return c.n >= setupMin
 	case setupSupervisorTier:
-		return c.lower != "" && c.n >= setupTierMin && c.reopened*setupTierReopenedIn <= c.n
+		return c.lower != "" && c.n >= availability.SetupTierMin && c.reopened*availability.SetupTierReopenedIn <= c.n
 	}
 	return false
 }
@@ -438,8 +426,12 @@ func (s *Service) setupFor(ctx context.Context, now time.Time, loc *time.Locatio
 		return nil
 	}
 	counts, state := setupCount(ev, now.Add(-setupWindow), now), s.setupStateNow(ctx)
-	if c, ok := s.setupTier(ctx, ev, now); ok {
-		counts[setupSupervisorTier] = c
+	cfg := s.settings(ctx)
+	model, name, lowerName, ok := s.availability().SupervisorTier(ctx,
+		s.backgroundOn(cfg) && cfg.BackgroundSupervisor != "" && cfg.BackgroundSupervisor != cfg.Main)
+	if ok {
+		n, reopened := availability.SetupTierCount(ev.reviews, model, now.Add(-setupLookback), now)
+		counts[setupSupervisorTier] = setupNumber{n: n, reopened: reopened, model: name, lower: lowerName}
 	}
 	for _, id := range setupOrder {
 		c := counts[id]

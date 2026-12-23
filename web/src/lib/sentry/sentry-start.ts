@@ -31,6 +31,7 @@ import {
   eventFiltersIntegration,
   fetchStreamPerformanceIntegration,
   functionToStringIntegration,
+  getActiveSpan,
   getClient,
   getRootSpan,
   httpClientIntegration,
@@ -38,6 +39,7 @@ import {
   init,
   linkedErrorsIntegration,
   reportingObserverIntegration,
+  spanStreamingIntegration,
   uiProfiler,
   userTimingIntegration,
   type BrowserOptions,
@@ -48,8 +50,9 @@ import { api, ApiError } from "../api";
 import { BASE, stripBase } from "../base";
 import { parse } from "../router";
 import { entryBuild, pageType, regionOf, testidOp } from "../rum/names";
-import { connectionAttributes, ResourceSizes, responseHeaderAttributes } from "./net";
-import { REQUEST_HEADERS, RESPONSE_HEADERS, scrubBreadcrumb, scrubEnvelope, scrubEvent, scrubSpan, type Scrubbers } from "./scrub";
+import { pageLife } from "../rum/page-life";
+import { awayAttributes, connectionAttributes, loadAttributes, ResourceSizes, responseHeaderAttributes } from "./net";
+import { FOREIGN_USER_TIMING, REQUEST_HEADERS, RESPONSE_HEADERS, scrubBreadcrumb, scrubEnvelope, scrubEvent, scrubSpan, type Scrubbers } from "./scrub";
 
 export const SDK_FEATURE = "telemetry_sdk";
 /** The forwarding route, under the API (api() adds /api/v1). */
@@ -88,6 +91,17 @@ async function prepared(body: string | Uint8Array, s: Scrubbers): Promise<{ body
     return { body: gz, size: gz.byteLength, gzip: true };
   }
   return { body: bytes as BodyInit, size: bytes.length, gzip: false };
+}
+
+/**
+ * The SDK streams spans (`traceLifecycle: "stream"`, its default) and, left as it is, sends a trace's spans 500 ms after
+ * each segment ends. A request the page makes outside a page load or a navigation is a segment of its own, so that is
+ * an envelope per request, and a busy minute ran into the server's 120 envelopes a minute (#38015). Without
+ * `flushOnSegmentEnd` a trace's spans go every 5 s, or at 1,000 spans or 5 MB; the SDK still sends what it holds when the
+ * page is hidden (its client flushes on `visibilitychange`, browserTracingIntegration on `pagehide`).
+ */
+export function spanStreaming() {
+  return spanStreamingIntegration({ flushOnSegmentEnd: false });
 }
 
 /** What the page hands the SDK: the error reporter's scrubbing (passed in so this chunk shares none of its code). */
@@ -136,6 +150,9 @@ function apiTransport(off: () => void, s: Scrubbers): NonNullable<BrowserOptions
         return { statusCode: 200 };
       } catch (e) {
         if (!(e instanceof ApiError)) throw e; // no answer: the SDK counts it as a network error
+        // the Persona server could not reach its backend: no answer either, which a replay sends again (after 5, 10 and
+        // 30 s), where for a status it ends for good (extmgr/sdk_envelope.go: 502 is for an SDK to try again)
+        if (e.status === 502) throw e;
         return { statusCode: e.status, headers: { "retry-after": e.retryAfter === undefined ? null : String(e.retryAfter), "x-sentry-rate-limits": null } };
       }
     });
@@ -169,6 +186,8 @@ export async function startSentry(deps: SentryDeps): Promise<SentryHandle | null
     let stopReplay: (() => void) | null = null;
     let rotate: ReturnType<typeof setInterval> | undefined;
     const sizes = new ResourceSizes();
+    // when each request started on the page's clock, for its awayAttributes
+    const requestStarts = new WeakMap<object, number>();
     const stop = () => {
       if (stopped) return;
       stopped = true;
@@ -208,8 +227,13 @@ export async function startSentry(deps: SentryDeps): Promise<SentryHandle | null
         browserTracingIntegration({
           beforeStartSpan: (options) => ({ ...options, name: pageOf(location.href) }),
           shouldCreateSpanForRequest: (url) => !OWN_REPORTS.test(url),
-          onRequestSpanStart: (span) => span.setAttributes(connectionAttributes()),
-          onRequestSpanEnd: (span, info) => span.setAttributes(responseHeaderAttributes(info.headers)),
+          onRequestSpanStart: (span) => {
+            span.setAttributes(connectionAttributes());
+            requestStarts.set(span, pageLife()?.mark() ?? performance.now()); // a sleep before it is not the request's
+          },
+          // and how much of the request the page was hidden or frozen and the computer asleep (net.ts, #38414)
+          onRequestSpanEnd: (span, info) =>
+            span.setAttributes({ ...responseHeaderAttributes(info.headers), ...awayAttributes(requestStarts.get(span), performance.now()) }),
           enableInp: true,
           enableLongTask: true,
           enableLongAnimationFrame: true,
@@ -226,7 +250,10 @@ export async function startSentry(deps: SentryDeps): Promise<SentryHandle | null
         httpContextIntegration(),
         fetchStreamPerformanceIntegration(),
         bfcacheMetricsIntegration(),
-        userTimingIntegration(),
+        // a trace's spans every 5 s (#38015), not one envelope per request
+        spanStreaming(),
+        // the app's own marks and measures only (scrub.ts)
+        userTimingIntegration({ ignore: [FOREIGN_USER_TIMING] }),
         elementTimingIntegration(),
       ],
       // every error; traces at the server's own ratio
@@ -246,13 +273,20 @@ export async function startSentry(deps: SentryDeps): Promise<SentryHandle | null
       beforeSend: (event) => scrubEvent(event, scrubbers),
       beforeSendSpan: (span) => {
         sizes.fill(span.attributes as Record<string, unknown>, span.start_timestamp, location.origin);
+        // whether the page loaded visible, and when it was first shown (net.ts loadAttributes)
+        if ((span.attributes as Record<string, unknown>)["sentry.op"] === "pageload") Object.assign(span.attributes as object, loadAttributes());
         return scrubSpan(span, scrubbers);
       },
     });
+    // the page's hidden, frozen and asleep stretches from now on, for the requests' awayAttributes
+    pageLife();
     // a trace's root span (a page load, a navigation, an interaction) carries the connection as it started
     getClient()?.on("spanStart", (span) => {
       if (getRootSpan(span) === span) span.setAttributes(connectionAttributes());
     });
+    // the page load's began with init, before that hook was there
+    const loading = getActiveSpan();
+    if (loading) getRootSpan(loading).setAttributes(connectionAttributes());
     uiProfiler.startProfiler();
     if (typeof (globalThis as { Profiler?: unknown }).Profiler === "function") {
       // stopping sends the chunk so far; starting at once begins the next under the same profiler id

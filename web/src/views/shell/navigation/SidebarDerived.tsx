@@ -46,6 +46,7 @@ import { sameManager, useShownManager } from "../../../lib/manager-choice";
 import type { Session } from "../../../lib/types";
 import { Collapse, cx, Menu } from "../../../ui/atoms";
 import { onSegmentKey, SegmentedTrack } from "../../../ui/Segmented";
+import { campSegmentClass } from "../../SidebarLazyAtoms";
 import { Icon } from "../../../ui/icons";
 import { ListLoading } from "../../../ui/ListError";
 import { StateTally } from "../../../ui/StatusMark";
@@ -69,8 +70,9 @@ import { NoComputers, useAddComputer } from "../../machines/AddComputerEntry";
 import { SectionAdd } from "../../SectionAdd";
 import { SidebarFilterSegments } from "../../SidebarFilterSegments";
 import { BADGE_CLASS, DOT_CLASS, type GoFn, GROUP_FILL, HISTORY_ICON, morePagesLabel, morePagesMenu, type NavPage, pageIconStyle, pageLabel, type RegFn, Section, TITLE_ICON_TOUCH, useActiveKey, useGo, useNavPages, useSidebarGlide } from "../../SidebarParts";
+import { GroupCount } from "../../SidebarSection";
 import { NavPageIcon } from "../../extensions/NavPageIcon";
-import { InGroupFill, InSidebarRoot, NavRow, PersonalAgents, PersonaRow, SessionRow, SidebarConversationsPlacementContext, SubHeading, unreadShown } from "./SidebarRows";
+import { InGroupFill, InSidebarRoot, NavRow, PersonalAgents, PersonaRow, SessionRow, SidebarConversationsPlacementContext, SidebarFooterLink, SubHeading, unreadShown } from "./SidebarRows";
 import type { WorkspaceTreeActions } from "../../SidebarTree";
 import { CollapseButton, PagesTally } from "./SidebarRail";
 import type { PageSection } from "../../../lib/sidebar-pages";
@@ -88,6 +90,7 @@ import {
   NAV_CONVERSATION_PINNED_SECTION,
   NAV_CONVERSATION_RECENT_SECTION,
   NAV_CONVERSATION_TAG_GROUPS,
+  NAV_CONVERSATION_VIEW_ALL,
   NAV_FULLSCREEN,
   NAV_OPEN_SPLIT,
   NAV_SEARCH_CHATS,
@@ -235,15 +238,23 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
     [displayedPinnedChats, assistantMachine],
   );
   const taskChats = useTaskChatFallback(allConversations, assistant?.main, background);
-  const mainline = useMemo(() => allConversations.filter((c) => !autoOrigin(c, background, taskChats) && !isContinuation(c)), [allConversations, background, taskChats]);
-  const { continuations, tasks } = useMemo(() => {
+  const { mainline, continuations, tasks } = useMemo(() => {
     const live = new Map(liveChats.filter((c) => c.assistant && sameManager(c.manager, manager)).map((c) => [c.session_id, c]));
     const current = (c: Session) => ({ ...c, ...live.get(c.session_id) });
-    const others = allConversations.filter((c) => c.session_id !== assistant?.main && (orthogonal || !leaders.includes(c.session_id)) && !displayedPinIds.has(c.session_id));
-    return {
-      continuations: newestFirst(others.filter((c) => isContinuation(c) && autoOrigin(c, background, taskChats) !== "task").map(current)),
-      tasks: newestFirst(others.filter((c) => autoOrigin(c, background, taskChats) === "task").map(current)),
-    };
+    const leaderIds = new Set(leaders);
+    const mainline: Session[] = [];
+    const continuations: Session[] = [];
+    const tasks: Session[] = [];
+    for (const c of allConversations) {
+      const leader = leaderIds.has(c.session_id);
+      if (c.session_id === assistant?.main || displayedPinIds.has(c.session_id) || (leader && !orthogonal)) continue;
+      // A direction belongs in Mine regardless of how its conversation was created.
+      const origin = leader ? undefined : autoOrigin(c, background, taskChats);
+      if (origin !== "task" && isContinuation(c)) continuations.push(current(c));
+      else if (origin) tasks.push(current(c));
+      else mainline.push(c);
+    }
+    return { mainline, continuations: newestFirst(continuations), tasks: newestFirst(tasks) };
   }, [allConversations, liveChats, manager, assistant?.main, background, taskChats, leaders, displayedPinIds, orthogonal]);
   const conversationById = useMemo(
     () => new Map(allConversations.map((c) => [c.session_id, c])),
@@ -285,7 +296,7 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
     lastPointerType.current = "";
     return nonMouse;
   }, []);
-  const [allChats, setAllChats] = useState<{ anchor: HTMLElement; keyboard: boolean } | null>(null);
+  const [allChats, setAllChats] = useState<{ anchor: HTMLElement; keyboard: boolean; source: "main" | "footer" } | null>(null);
   const [derivedPopover, setDerivedPopover] = useState<{ target: DerivedPopoverTarget; anchor: HTMLElement; keyboard: boolean } | null>(null);
   const [allChatsReady, setAllChatsReady] = useState(AllChatsPopover.ready);
   const [derivedReady, setDerivedReady] = useState(DerivedChatsPopover.ready);
@@ -302,7 +313,7 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
     const keyboard = consumeNonMouseActivation();
     setDerivedPopover(null);
     setPreMountLeftAnchor(null);
-    setAllChats((cur) => (cur ? null : { anchor: el, keyboard }));
+    setAllChats((cur) => (cur?.source === "main" ? null : { anchor: el, keyboard, source: "main" }));
   }, [consumeNonMouseActivation]);
   const onChatRowClick = useCallback((s: Session, anchor: HTMLElement) => {
     const keyboard = consumeNonMouseActivation();
@@ -323,9 +334,9 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
   }, [consumeNonMouseActivation]);
   useLayoutEffect(() => {
     const pending = allChats && !allChatsReady
-      ? { anchor: allChats.anchor, keyboard: allChats.keyboard, close: closeAllChats, preload: AllChatsPopover.preload, markReady: () => setAllChatsReady(true) }
+      ? { anchor: allChats.anchor, autoClose: allChats.source === "main" && !allChats.keyboard, close: closeAllChats, preload: AllChatsPopover.preload, markReady: () => setAllChatsReady(true) }
       : derivedPopover && !derivedReady
-        ? { anchor: derivedPopover.anchor, keyboard: derivedPopover.keyboard, close: closeDerivedPopover, preload: DerivedChatsPopover.preload, markReady: () => setDerivedReady(true) }
+        ? { anchor: derivedPopover.anchor, autoClose: !derivedPopover.keyboard, close: closeDerivedPopover, preload: DerivedChatsPopover.preload, markReady: () => setDerivedReady(true) }
         : null;
     if (!pending) return;
 
@@ -343,7 +354,7 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
       pending.markReady();
     }).catch(() => {});
 
-    if (pending.keyboard) {
+    if (!pending.autoClose) {
       return () => { alive = false; };
     }
 
@@ -389,7 +400,7 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
     assistant?.main,
     orthogonal ? [] : leaders,
     background,
-    false,
+    true, // Already classified above. Keep directions that started as scheduled tasks.
     canArrangeRecent ? assistant?.conversation_order : undefined,
     heldMainline.timeOf,
     displayedPinIds,
@@ -491,8 +502,7 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
           storeValue(SIDEBAR_PRIMARY_TAB_KEY, "chats");
           setSavedPrimaryTab("chats");
         }
-        if (directions.some((d) => d.id === sid || d.conversation?.session_id === sid) || displayedPinnedChats.some((c) => c.session_id === sid)) setChatSubTab("mine");
-        else if (continuations.some((c) => c.session_id === sid)) setChatSubTab("continuations");
+        if (continuations.some((c) => c.session_id === sid)) setChatSubTab("continuations");
         else if (tasks.some((c) => c.session_id === sid)) setChatSubTab("tasks");
         else setChatSubTab("mine");
         return;
@@ -516,6 +526,23 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
   });
   const revealKey = locate.request?.key ?? activeKey;
   const { nav, track, reg, hover, hoverOver, highlight } = useSidebarGlide(activeKey, { request: locate.request, onSettled: locate.markRevealed, opening });
+  const historyRef = useMemo(() => reg("history"), [reg]);
+  const openAllChats = useCallback<GoFn>((to, open) => (e) => {
+    if (narrow || e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return go(to, open)(e);
+    e.preventDefault();
+    const anchor = e.currentTarget as HTMLElement;
+    const keyboard = consumeNonMouseActivation();
+    setDerivedPopover(null);
+    setPreMountLeftAnchor(null);
+    setAllChats((cur) => (cur?.source === "footer" ? null : { anchor, keyboard, source: "footer" }));
+  }, [narrow, go, consumeNonMouseActivation]);
+  const footerAllChatsVisible = chats && primaryTab === "chats" && convPlacement.showViewAll;
+  useEffect(() => {
+    if (allChats?.source === "footer" && (!footerAllChatsVisible || narrow)) closeAllChats();
+  }, [allChats?.source, footerAllChatsVisible, narrow, closeAllChats]);
+  const allChatsOpen = allChats !== null && (allChats.source !== "footer" || (footerAllChatsVisible && !narrow));
+  const allChatsAutoClose = allChats?.source === "main";
+  const footerAllChatsOpen = allChatsOpen && allChats?.source === "footer";
   const regularRecent = firstAndCurrent(ungroupedChats, recentCount, (c) => revealKey === `j:${c.session_id}`);
   const recent = conversationNodes.length
     ? ungroupedChats.filter((c) => regularRecent.includes(c) || conversationTrees.get(c.session_id)?.running)
@@ -667,6 +694,7 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
     ...pinnedTagGroups.flatMap((g) => isTagGroupFolded(g.tag) ? [] : g.items.map((c) => c.session_id)),
     ...(showRecent && !(hasSubgroups && recentFolded) ? recent.map((c) => c.session_id) : []),
   ]);
+  const historyRoute: Route = { name: "history" };
   const mainCounts = mainDirectionCounts(secretary, mainWaiting, sidebarHomes(directionTree, conversationNodes, visible, background));
   const mainChat = {
     active: activeKey === "persona",
@@ -678,7 +706,7 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
     background: conversationTreeEnabled ? mainCounts : undefined,
     onMenu: onMainMenu,
     unarchivedCount: chats ? unarchived : undefined,
-    allChatsOpen: allChats !== null,
+    allChatsOpen: allChatsOpen && allChats?.source === "main",
     onToggleAllChats: narrow ? undefined : toggleAllChats,
     reg,
   };
@@ -787,7 +815,7 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
         {(chats || showWorkTabs) && (
           <div data-sidebar-workspace className="mt-2 border-t border-line pt-2">
             {chats && (
-              <div className="mb-1.5 flex items-start gap-0.5">
+              <div data-conv-variant={convPlacement.variant} className="mb-1.5 flex items-start gap-1">
                 <div className="min-w-0 flex-1">
                   {narrow ? (
                     <PersonaRow {...mainChat} row />
@@ -795,12 +823,16 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
                     <SidebarMainChatTasks node={secretary} isHiddenFiledSession={isHiddenFiledSession} row={(leading) => <PersonaRow {...mainChat} row leading={leading} />} reg={reg} hover={hover} go={go} onNavigate={onNavigate} />
                   )}
                 </div>
-                {convPlacement.actions.map((id) =>
-                  id === NAV_CONVERSATION_DISPLAY ? (
-                    <SidebarRowDisplayButton key={id} placementId={id} />
-                  ) : (
-                    <SectionAdd key={id} placementId={id} icon="compose" label={t("sidebar.new_chat")} to={{ name: "persona-new" }} go={go} active={activeKey === "j:new"} className="[@media(pointer:coarse)]:size-11" />
-                  ),
+                {convPlacement.actions.length > 0 && (
+                  <div data-conv-actions="" className="sidebar-row flex shrink-0 items-center gap-1 [@media(pointer:coarse)]:h-11">
+                    {convPlacement.actions.map((id) =>
+                      id === NAV_CONVERSATION_DISPLAY ? (
+                        <SidebarRowDisplayButton key={id} placementId={id} />
+                      ) : (
+                        <SectionAdd key={id} placementId={id} label={t("sidebar.new_chat")} to={{ name: "persona-new" }} go={go} active={activeKey === "j:new"} className="[@media(pointer:coarse)]:size-11" />
+                      ),
+                    )}
+                  </div>
                 )}
               </div>
             )}
@@ -821,7 +853,7 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
             )}
 
             {chats && primaryTab === "chats" && (
-              <div data-sidebar-chats-panel className="flex flex-col gap-1.5">
+              <div data-sidebar-chats-panel data-conv-variant={convPlacement.variant} className="flex flex-col gap-1.5">
                 <SidebarFilterSegments
                   label={t("sidebar.camp_chats")}
                   value={effectiveChatSubTab}
@@ -975,6 +1007,33 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
                     </div>
                   </InGroupFill.Provider>
                 )}
+
+                {convPlacement.showViewAll && (
+                  <div
+                    data-conv-indent={useConvIndent ? convIndent.anchor : undefined}
+                    style={convIndentStyle}
+                  >
+                    <div data-conv-rows="">
+                      <SidebarFooterLink
+                        ref={historyRef}
+                        data-ui-placement={NAV_CONVERSATION_VIEW_ALL}
+                        label={t("sidebar.view_all_chats")}
+                        href={href(historyRoute)}
+                        onClick={openAllChats(historyRoute)}
+                        onMouseEnter={() => hover("history")}
+                        onFocus={() => hover("history")}
+                        onBlur={() => hover(null)}
+                        aria-current={activeKey === "history" || footerAllChatsOpen ? "page" : undefined}
+                        aria-haspopup={narrow ? undefined : "dialog"}
+                        aria-expanded={narrow ? undefined : footerAllChatsOpen}
+                      >
+                        {(unarchived > 0 || assistant?.sidebar?.unarchived_chat_count === 0) && (
+                          <GroupCount n={unarchived} label={t("sidebar.unarchived_chat_count", { count: unarchived })} className="ml-auto shrink-0" />
+                        )}
+                      </SidebarFooterLink>
+                    </div>
+                  </div>
+                )}
               </div>
             )}
 
@@ -1017,18 +1076,22 @@ export function SidebarDerived({ route, onSearch, onNewAgent, onNavigate, worksp
 
         {/* kept mounted once opened (lazyDialog), so closing plays its way out instead of vanishing */}
         <AllChatsPopover
-          open={allChats !== null}
+          open={allChatsOpen}
           onClose={closeAllChats}
           anchor={allChats?.anchor ?? null}
+          main={mainChat.main}
           chats={listedChats}
           background={background}
           taskChats={taskChats}
+          counts={counts}
+          mainWaiting={mainChat.badge}
+          mainBackground={mainChat.background}
           activeKey={activeKey}
           routeOf={chatRoute}
           originFilters
-          closeOnPointerLeave
+          closeOnPointerLeave={allChatsAutoClose}
           openedByKeyboard={allChats?.keyboard}
-          initialPointerOutside={Boolean(allChats && preMountLeftAnchor === allChats.anchor)}
+          initialPointerOutside={Boolean(allChatsAutoClose && allChats && preMountLeftAnchor === allChats.anchor)}
         />
         {derivedPopover && resolvedDerivedTarget && (
           <DerivedChatsPopover
@@ -1278,7 +1341,7 @@ function CampSegments<T extends string>({ options, value, onChange, label, class
             {...o.attrs}
             onClick={() => onChange(o.id)}
             onKeyDown={(e) => onSegmentKey(e, i, options.length, (j) => onChange(options[j]!.id))}
-            className={cx("relative z-[1] flex h-7 min-w-0 items-center justify-center rounded-chip text-label transition-colors", o.segment, on ? "font-medium text-ink" : "text-ink-2 hover:text-ink")}
+            className={campSegmentClass(o.segment, on)}
           >
             <span className="truncate">{o.label}</span>
             {o.count > 0 && <span className={cx("shrink-0 rounded-full bg-field px-1.5 text-submeta font-medium tabular-nums", o.countClass ?? "text-ink-2")}>{o.count}</span>}

@@ -19,12 +19,12 @@ export interface MathSpan {
 }
 
 function openingFence(trimmed: string): FenceInfo | undefined {
-  const m = /^(`{3,}|~{3,})(.*)$/.exec(trimmed);
-  if (!m) return undefined;
-  const char = m[1][0];
-  const info = m[2].trim();
-  if (char === '`' && info.includes('`')) return undefined;
-  return { char, length: m[1].length };
+  const char = trimmed[0];
+  if (char !== '`' && char !== '~') return undefined;
+  let length = 1;
+  while (trimmed[length] === char) length++;
+  if (length < 3 || (char === '`' && trimmed.includes('`', length))) return undefined;
+  return { char, length };
 }
 
 function closesFence(trimmed: string, fence: FenceInfo): boolean {
@@ -43,6 +43,10 @@ function isDigitChar(ch: string): boolean {
 
 function findCharPair(value: string, first: string, second: string, from: number): number {
   for (let i = from; i + 1 < value.length; i++) {
+    if (first === '\\' && value[i] === '\\' && value[i + 1] === '\\') {
+      i++;
+      continue;
+    }
     if (value[i] === first && value[i + 1] === second) return i;
   }
   return -1;
@@ -65,6 +69,9 @@ export function inlineMathSpans(line: string): MathSpan[] {
   const spans: MathSpan[] = [];
   let i = 0;
   let tick = 0;
+  // An unsuccessful search has already scanned the rest of this line. Do not rescan
+  // each suffix of a malformed stream of openers; keep looking for other kinds of math.
+  let noParenCloser = false;
   while (i < line.length) {
     if (line[i] === '`') {
       let n = 0;
@@ -78,16 +85,17 @@ export function inlineMathSpans(line: string): MathSpan[] {
       continue;
     }
     if (line[i] === '\\' && i + 1 < line.length) {
-      if (line[i + 1] === '(') {
+      if (!noParenCloser && line[i + 1] === '(') {
         const end = findCharPair(line, '\\', ')', i + 2);
         if (end >= 0) {
-          const tex = line.slice(i + 2, end);
-          if (tex.trim().length > 0) {
-            spans.push({ start: i, end: end + 2, tex });
+          if (end - i - 2 <= 16 * 1024) {
+            const tex = line.slice(i + 2, end);
+            if (tex.trim().length > 0) spans.push({ start: i, end: end + 2, tex });
           }
           i = end + 2;
           continue;
         }
+        noParenCloser = true;
       }
       i += 2;
       continue;
@@ -146,8 +154,34 @@ function escapeMathLabel(tex: string): string {
   return tex.replace(/\[/g, '(').replace(/\]/g, ')').replace(/\n/g, ' ');
 }
 
+function replaceLoneSurrogates(value: string): string {
+  let out = '';
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff) {
+      if (i + 1 < value.length) {
+        const next = value.charCodeAt(i + 1);
+        if (next >= 0xdc00 && next <= 0xdfff) {
+          out += value[i] + value[i + 1];
+          i++;
+          continue;
+        }
+      }
+      out += '\uFFFD';
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      out += '\uFFFD';
+    } else {
+      out += value[i];
+    }
+  }
+  return out;
+}
+
 export function mathUriForTex(tex: string): string {
-  return MATH_SCHEME + ':' + encodeURIComponent(tex);
+  const encoded = encodeURIComponent(replaceLoneSurrogates(tex))
+    .replace(/\(/g, '%28')
+    .replace(/\)/g, '%29');
+  return MATH_SCHEME + ':' + encoded;
 }
 
 export function texFromMathUri(uri: string): string | undefined {
@@ -183,7 +217,7 @@ export function rewriteMathMarkdown(md: string): string {
   const out: string[] = [];
   let fence: FenceInfo | undefined = undefined;
   let blockEnd = '';
-  let blockLines: string[] = [];
+  let blockStart = 0;
 
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i];
@@ -191,12 +225,9 @@ export function rewriteMathMarkdown(md: string): string {
     if (blockEnd) {
       if (trimmed === blockEnd) {
         out.push('```' + MATH_FENCE);
-        for (let k = 0; k < blockLines.length; k++) out.push(blockLines[k]);
+        for (let k = blockStart + 1; k < i; k++) out.push(lines[k]);
         out.push('```');
         blockEnd = '';
-        blockLines = [];
-      } else {
-        blockLines.push(line);
       }
       continue;
     }
@@ -217,7 +248,7 @@ export function rewriteMathMarkdown(md: string): string {
     }
     if (trimmed === '$$' || trimmed === '\\[') {
       blockEnd = trimmed === '$$' ? '$$' : '\\]';
-      blockLines = [];
+      blockStart = i;
       continue;
     }
     const single = displayMathLine(trimmed);
@@ -231,8 +262,7 @@ export function rewriteMathMarkdown(md: string): string {
   }
 
   if (blockEnd) {
-    out.push(blockEnd === '$$' ? '$$' : '\\[');
-    for (let k = 0; k < blockLines.length; k++) out.push(blockLines[k]);
+    for (let k = blockStart; k < lines.length; k++) out.push(lines[k]);
   }
   return out.join('\n');
 }

@@ -183,8 +183,18 @@ const AGENT_CORE = /^(?:task_|report_to_supervisor$|todo_|dispatch_|resource_|fi
 const AGENT_BUDGET = 26e3;
 const ASST_GATE = /_api$/;
 const ASST_CORE = /^(?:ask_user|notify_user|agents_list)$/;
-const ASST_HOT = /^(?:agent_read|todo_list|todo_get|kb_search|kb_get|conversations_list|conversation_read|interaction_answer)$/;
+const ASST_HOT = /^(?:agent_read|todo_list|todo_get|kb_search|kb_get|decisions_query|conversations_list|conversation_read|interaction_answer)$/;
 const ASST_BUDGET = 16e3;
+// A Space conversation's list says so itself (_meta persona/space, from the node that knows the conversation); it
+// must start with these tools, direct or reachable through the discovery pair.
+const SPACE_REQUIRED = ["kb_search", "kb_get", "decisions_query"];
+// Keep in sync with toolfold.MissingSpaceTools.
+function missingSpaceTools(reachable) {
+  const has = (n) => reachable.has(n);
+  const folded = has(FOLD_SEARCH) && has(FOLD_CALL);
+  if (folded && has("leader_progress")) return [];
+  return SPACE_REQUIRED.filter((n) => !has(n) && !(folded && n === "decisions_query"));
+}
 const LEADER_PRIORITY = [
   "supervision_finish", "agent_read", "todo_create", "agent_send",
   "task_plan", "task_review", "leader_progress", "todo_update",
@@ -199,19 +209,26 @@ const AGY_LAZY_TOOLS = agyMajor * 1e6 + agyMinor * 1e3 + agyPatch >= 1005026;
 const receipt = process.argv[2] === "--receipt" ? process.argv[3] : undefined;
 // Pin this launch's inode before discovery. A later resume can unlink and reuse the
 // name without receiving this proxy's late list replies or exit notification.
-let receiptFd;
+let receiptFd, receiptPoll;
 if (receipt) {
-  // Neither step is caught. When the receipt is missing, or goes before the watch begins, agy started this proxy for a
-  // load the companion already gave up on after its ACP timeout, and removed the receipt. agy would reuse such a proxy
-  // for every later preload of the session, and none could be confirmed (#34063). The throw ends this process before
-  // its server starts, as a retired proxy ends, and agy starts a fresh one on the next preload.
+  // A missing receipt means the companion already gave up on this load. Fail before starting the server so agy
+  // cannot cache a proxy that will never confirm discovery (#34063).
   const path = isAbsolute(receipt) ? receipt : join(process.env.PERSONA_AGY_RECEIPT_DIR, receipt);
   receiptFd = openSync(path, constants.O_WRONLY | constants.O_APPEND | constants.O_NOFOLLOW);
   // agy reuses live proxies with identical configurations. Retire this one on
   // invalidation so the next preload performs discovery again.
-  watch(path, () => {
+  const retireIfUnlinked = () => {
     if (!fstatSync(receiptFd).nlink) shutdown();
-  }).on("error", () => shutdown());
+  };
+  try {
+    watch(path, retireIfUnlinked).on("error", () => shutdown());
+  } catch (err) {
+    if (!["EMFILE", "ENFILE", "ENOSPC"].includes(err.code)) throw err;
+    if (!fstatSync(receiptFd).nlink) throw err;
+    // Watch capacity is shared across processes. The open inode can still confirm discovery and detect retirement.
+    process.stderr.write(`persona mcp proxy: receipt watch capacity exhausted (${err.code})\n`);
+    receiptPoll = setInterval(retireIfUnlinked, 250).unref();
+  }
 }
 const offset = receipt ? 4 : 2;
 const AGENT_MODE = process.argv[offset] === "--agent";
@@ -235,6 +252,7 @@ let killTimer;
 function shutdown(signal = "SIGTERM", code = 0) {
   if (closing) return;
   closing = true;
+  clearInterval(receiptPoll);
   exitCode = code;
   process.stdin.pause();
   child.stdin.end();
@@ -713,7 +731,16 @@ createInterface({ input: child.stdout, crlfDelay: 1 / 0 }).on("line", (line) => 
       }
       msg.result.tools = advertised;
       line = JSON.stringify(msg);
-      reportDiscovery(process.pid);
+      const space = !AGENT_MODE && msg.result._meta?.["persona/space"] === true;
+      // What the model can call: the advertised tools, and with a dispatcher the ones left out of the list.
+      const reachable = new Set(advertised.map((t) => t.name));
+      if (reachable.has(DISPATCH) || reachable.has(FOLD_CALL)) for (const name of hidden.keys()) reachable.add(name);
+      const missing = space ? missingSpaceTools(reachable) : [];
+      if (missing.length) {
+        process.stderr.write(`persona mcp proxy: event=persona_mcp_unavailable runtime=agy space=true reason=missing_tools missing=${missing.join(",")}\n`);
+      }
+      // The companion refuses prompts on discovery_failed, so the model never runs without them.
+      reportDiscovery(missing.length ? "discovery_failed" : process.pid);
     }
   }
   process.stdout.write(line + "\n");

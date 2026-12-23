@@ -2,6 +2,8 @@
 /tasks/revision, /tasks/{id}, /tasks/{id}/timeline) over a few made-up tasks, idle ones saying why they are idle
 (`idle`, schema/wire/task-core.schema.json), with the hello's tasks_contracts_v1 / tasks_write_routes_v1 and the
 roster's per-manager flags. MOCK_CORE_TASKS=old sends the same tasks without `idle`, as a hub from before #24266.
+MOCK_CORE_TASKS=ledger lists the to-do ledger's own tasks instead (`ledger_tasks`), ids shared with GET /api/v1/todos,
+so a client that reads both (a conversation's All tasks page, #38938) gets the store's narrow copy of the rows it read.
 Read-only: the write routes are not served.
 
 The task that waits on you ("Confirm the release date") is in the to-do ledger too, as the hub keeps it: its row on GET
@@ -22,8 +24,12 @@ item type. The gate routes (GET / POST /api/v1/tasks/{id}/gates, POST …/gates/
 them until /mock/reset. =before answers as a hub before #26743: no titles on the wait or the gates, no `blocks`, an extra
 container task the assistant had to make for the link, and "Release check" left out of the list (Personal To-dos, off,
 was its home)."""
+import copy
 import os
+import re
+import threading
 from datetime import datetime, timedelta, timezone
+from time import monotonic
 
 MODE = os.environ.get("MOCK_CORE_TASKS", "")
 ANSWER = os.environ.get("MOCK_CORE_TASKS_ANSWER", "")
@@ -44,7 +50,132 @@ def _at(hours):
     return (datetime.now(timezone.utc) - timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+# the mock hub (mock_hub.py's namespace) when MOCK_CORE_TASKS=ledger: its to-do ledger is the task list
+_LEDGER_HUB = None
+
+
+def _ledger_sessions(hub, row):
+    """The sessions of a ledger row's Agents that are not released, as the hub's runs read them."""
+    out = []
+    for agent in row.get("agents") or []:
+        if agent.get("released_at"):
+            continue
+        session = next((x for x in hub.SESSIONS if x.get("machine_id") == agent.get("machine_id")
+                        and x.get("session_id") == agent.get("session_id")), None)
+        if session:
+            out.append(session)
+    return out
+
+
+def _ledger_phase(hub, row):
+    """The Core phase of one to-do ledger row, as the hub's projection files it: closed, the owner's check, the
+    supervisor's review (working), the owner's answer (an ask, the supervisor's needs_user, a failed start, or a linked
+    Agent waiting on the user), working, a named wait, or idle."""
+    supervision = (row.get("supervision") or {}).get("state")
+    if row.get("done_at") and not row.get("start_error"):
+        return "done"
+    if row.get("start_error"):
+        # a failed start: the owner's to retry, its supervisor's when it has one (task/projection phaseOf)
+        return "idle" if (row.get("supervision") or {}).get("supervisor") else "needs_you"
+    if supervision == "user_check":
+        return "pending_review"
+    if supervision == "pending_review":
+        return "working"
+    if supervision == "needs_user" or (row.get("view") or {}).get("section") == "needs_you" or row["id"] in getattr(hub, "TODO_ASKS", {}):
+        return "needs_you"
+    states = {x.get("state") for x in _ledger_sessions(hub, row)}
+    if "needs_you" in states:
+        return "needs_you"
+    if "working" in states:
+        return "working"
+    return "waiting" if row.get("wait") else "idle"
+
+
+# the To-dos wait kinds the manager folds into the Core ones (task/projection waitOf)
+_CORE_WAIT = {"person_reply": "user", "external_event": "external", "merge_review": "external", "pr_merge": "external",
+              "todo_handoff": "dependency"}
+
+
+def _ledger_direction(hub, row):
+    """The row's resolved direction: an explicit one, else its supervisor or origin when that is a leader."""
+    leaders = set(getattr(hub, "MOCK_LEADERS", []) or [])
+    explicit = row.get("effective_direction_id") or row.get("direction_id")
+    if explicit:
+        return explicit
+    for conv in ((row.get("supervision") or {}).get("supervisor"), row.get("origin")):
+        if conv and conv in leaders:
+            return conv
+    return ""
+
+
+def _ledger_why(hub, row, phase):
+    """Why the row works, idles or needs the owner (#38669), from its supervision, its Agents' sessions and its view."""
+    sessions = _ledger_sessions(hub, row)
+    view = row.get("view") or {}
+    if phase == "working":
+        if (row.get("supervision") or {}).get("state") == "pending_review":
+            return {"working": {"reason": "reviewing"}}
+        if any(x.get("starting") for x in sessions):
+            return {"working": {"reason": "starting"}}
+        if any(x.get("background_working") for x in sessions):
+            return {"working": {"reason": "background"}}
+        return {"working": {"reason": "running"}}
+    if phase == "needs_you":
+        if row.get("start_error"):
+            return {"needs": {"kind": "retry"}}
+        if any(x.get("state") == "needs_you" for x in sessions):
+            return {"needs": {"kind": "question"}}
+        return {"needs": {"kind": "decision"}}
+    if phase == "idle":
+        if row.get("start_error"):
+            return {"idle": {"reason": "start_failed"}}
+        if view.get("phase") == "someday":
+            return {}
+        if view.get("reason") == "queued":
+            return {"idle": {"reason": "queued"}}
+        if sessions:
+            unseen = any(x.get("state") == "unread" for x in sessions)
+            return {"idle": {"reason": "finished" if unseen else "stopped"}}
+        return {"idle": {"reason": "not_started"}}
+    return {}
+
+
+def ledger_tasks(hub):
+    """MOCK_CORE_TASKS=ledger: each to-do ledger row as the narrow Core summary GET /api/v1/tasks lists, same id."""
+    out = []
+    for row in hub.TODOS:
+        phase = _ledger_phase(hub, row)
+        t = {"id": row["id"], "manager": row.get("manager") or "assistant", "title": row["title"], "phase": phase,
+             "updated_at": row.get("updated_at") or row.get("created_at")}
+        if row.get("created_at"):
+            t["created_at"] = row["created_at"]
+        if row.get("done_at"):
+            t["done_at"] = row["done_at"]
+        t.update(_ledger_why(hub, row, phase))
+        wait = row.get("wait")
+        if phase == "waiting" and wait:
+            t["wait"] = {"kind": _CORE_WAIT.get(wait.get("kind"), wait.get("kind")), **({"reason": wait["reason"]} if wait.get("reason") else {})}
+        direction = _ledger_direction(hub, row)
+        if direction:
+            t["effective_direction_id"] = direction
+        if row.get("start_error"):
+            t["failed_start_superseded"] = False
+        if row.get("ask") or row["id"] in getattr(hub, "TODO_ASKS", {}):
+            t["ask_pending"] = True
+        if row.get("quiet"):
+            t["quiet"] = True
+        # when the owner last looked, and whose subtask it is (#39005), as the manager sends them
+        if row.get("seen_at"):
+            t["seen_at"] = row["seen_at"]
+        if row.get("part_of"):
+            t["part_of"] = row["part_of"]
+        out.append(t)
+    return out
+
+
 def _tasks():
+    if MODE == "ledger" and _LEDGER_HUB is not None:
+        return ledger_tasks(_LEDGER_HUB)
     if BLOCKERS:
         return _blocker_tasks()  # the scenario's tasks alone, as in the report behind #26743
     rows = [
@@ -117,11 +248,103 @@ def _blocks(tid):
             and any(g["state"] == "active" and g["kind"] == "todo_done" and g["target"] == tid for g in gates)]
 
 
+def _review_fixture(d, session):
+    """Observe real task and Git routes; reclaim only the in-memory report checkout."""
+    lock = threading.Lock()
+    requests = []
+    # The active report is still open. Only a previous, closed run is past retention.
+    workspace = {"resource_id": "87" * 32, "resource_kind": "managed_worktree",
+                 "path": session["cwd"] + "/.worktrees/previous-report", "task_title": "Previous forecast report", "can_reclaim": True}
+    previews = {}
+    removed, serial = False, 0
+
+    def reset():
+        nonlocal removed
+        with lock:
+            requests.clear()
+            previews.clear()
+            removed = False  # Keep serial monotonic so a pre-reset preview cannot be reused.
+
+    def record_locked(h, req):
+        body = req.json()
+        row = {"method": req.method, "path": req.path, "query": req.query,
+               "manager": h.headers.get("X-Persona-Manager", ""), "body": body}
+        if req.method == "DELETE":
+            row["empty_object"] = bool(req.body) and body == {}
+        requests.append(row)
+        return body
+
+    def observe(h, req):
+        with lock:
+            try:
+                record_locked(h, req)
+            except ValueError:
+                pass  # A non-JSON body is not ours to reject.
+        return False  # Let the ordinary task and Git handlers answer.
+
+    def review_log(h, req):
+        with lock:
+            snapshot = copy.deepcopy({"requests": requests, "preview": next(reversed(previews), "")})
+        h.send_json(snapshot)
+
+    def inventory_locked(token=""):
+        row = dict(workspace, preview_token=token) if token else workspace
+        return {"machine_id": session["machine_id"], "managed_worktrees": [] if removed else [row]}
+
+    def storage_locked(h, req):
+        nonlocal removed, serial
+        invalid = {"error": "invalid reclaim request", "code": "invalid_storage_selection"}
+        try:
+            body = record_locked(h, req)
+        except ValueError:
+            return invalid, 400
+        if req.method == "GET":
+            return inventory_locked(), 200
+        if not isinstance(body, dict):
+            return invalid, 400
+        if body.get("dry_run") is True and len(body) == 1:
+            if removed:
+                return inventory_locked(), 200
+            serial += 1
+            token = "report-preview-%d" % serial
+            previews[token] = monotonic() + 600
+            return inventory_locked(token), 200
+        selections = body.get("selections")
+        if (body.get("confirm") is not True or len(body) != 2 or not isinstance(selections, list) or len(selections) != 1
+                or not isinstance(selections[0], dict) or len(selections[0]) != 2):
+            return invalid, 400
+        rid, token = selections[0].get("resource_id"), selections[0].get("preview_token")
+        if not isinstance(rid, str) or not re.fullmatch("[0-9a-fA-F]{64}", rid) or not isinstance(token, str) or not token:
+            return invalid, 400
+        if rid != workspace["resource_id"] or previews.get(token, 0) <= monotonic():
+            return {"error": "workspace preview changed", "code": "storage_preview_changed"}, 409
+        removed = True
+        previews.clear()
+        receipt = {"resource_id": workspace["resource_id"], "resource_kind": workspace["resource_kind"], "removed": True}
+        return {"machine_id": session["machine_id"], "items": [receipt]}, 200
+
+    def storage(h, req):
+        with lock:
+            snapshot, status = copy.deepcopy(storage_locked(h, req))
+        h.send_json(snapshot, status)
+
+    d.on_reset(reset)
+    d.route("GET", "/mock/core-tasks-review", review_log)
+    d.route("GET", r"/api/v1/tasks(?:/todo_demo_[a-z]+)?", observe)
+    d.route("DELETE", r"/api/v1/tasks/[^/]+/gates/[^/]+", observe)
+    d.route("GET", r"/api/v1/machines/macbook/git/(?:status|diff|review)", observe)
+    d.route("GET", "/api/v1/machines/macbook/storage/git", storage)
+    d.route("POST", "/api/v1/machines/macbook/storage/reclaim", storage)
+
+
 def register(d):
     d.help("MOCK_CORE_TASKS=1  Core Task reads with idle tasks that say why (#24266); =old: the same tasks, no idle; "
+           "=ledger: the to-do ledger's own tasks, ids shared with GET /api/v1/todos (#38938); "
            "the waiting task's ask and decisions in the to-do ledger (#24893); MOCK_CORE_TASKS_ANSWER=pending|refused: how answering it ends; "
            "MOCK_CORE_TASKS_SEARCH=off: no tasks_search_v1, the list ignores q; =refuse: listed, but q answers 409 (#24893); "
            "MOCK_TASK_BLOCKERS=1: a task blocked by another, with titles, and a waiting one; =before: as a hub before #26743")
+    d.help("MOCK_CORE_TASKS_REVIEW=1 with MOCK_TASK_BLOCKERS=1 and MOCK_TURN_CHANGES=1: report links, "
+           "in-memory workspace reclaim and /mock/core-tasks-review request log")
     # The route exists in both modes: with Core Tasks off it emulates a hub
     # whose manager lacks the contracts (server answer: 409
     # tasks_contracts_unavailable from hub/task_reads.go taskConnections);
@@ -140,6 +363,15 @@ def register(d):
     d.route("GET", r"/api/v1/tasks/revision", revision)
     if not MODE:
         return
+    if MODE == "ledger":
+        global _LEDGER_HUB
+        _LEDGER_HUB = d.hub
+
+    review = None
+    if BLOCKERS == "1" and os.environ.get("MOCK_CORE_TASKS_REVIEW") == "1":
+        review = next((s for s in d.hub.SESSIONS if s["session_id"] == d.hub.TURN_CHANGES), None)
+        if review:
+            _review_fixture(d, review)
 
     d.feature("tasks_contracts_v1", "tasks_write_routes_v1")
     if SEARCH:
@@ -171,13 +403,22 @@ def register(d):
                                 "code": "task_search_unavailable"}, 409)
         if SEARCH and words:
             shown = [t for t in shown if words in t["title"].lower() or words in NOTES.lower()]
-        h.send_json({"tasks": shown, "counts": counts(rows)})
+        # Mirror the Core contract: include=owner_rows is honored and marked so the Web backbone accepts the
+        # projection instead of falling back to the legacy /todos ledger.
+        include = (req.query.get("include") or [""])[0]
+        headers = {"X-Persona-Tasks-Owner-Rows": "1"} if "owner_rows" in include.split(",") else None
+        h.send_json({"tasks": shown, "counts": counts(rows)}, headers=headers)
 
     def detail(h, req):
         t = next((x for x in _tasks() if x["id"] == req.match["id"]), None)
         if t is None:
             return h.send_json({"error": "task not found", "code": "task_not_found"}, 404)
         task = dict(t, notes=NOTES, created_at=_at(28 * 24), done_at=None, quiet=False, agents=[])
+        if MODE == "ledger":
+            # the ledger row's own notes, clocks and Agents, as the hub's detail reads them
+            row = next((x for x in d.hub.TODOS if x["id"] == t["id"]), {})
+            task.update(notes=row.get("notes") or NOTES, created_at=t.get("created_at", task["created_at"]),
+                        done_at=t.get("done_at"), agents=[a for a in row.get("agents") or [] if not a.get("released_at")])
         out = {"task": task, "criteria": [], "rounds": [], "decisions": []}
         if BLOCKERS and t["id"] in TITLES:
             task["notes"] = ("Starts once the prep → report chain's first step is done." if BEFORE and t["id"] == REPORT
@@ -185,6 +426,14 @@ def register(d):
             out["gates"] = [_gate_record(g) for g in _gates().get(t["id"], [])]
             if not BEFORE:
                 out["blocks"] = _blocks(t["id"])
+        if review and t["id"] == REPORT:
+            task["agents"] = [{k: review[k] for k in ("session_id", "machine_id", "title", "cwd", "agent")}]
+            out["rounds"] = [{"id": "round_prep"}, {"id": "round_report"}]
+            out["links"] = [
+                {"id": "changes", "kind": "diff", "label": "Review forecast changes",
+                 "url": "persona://session/macbook/" + review["session_id"]},
+                {"id": "summary", "kind": "report", "label": "Forecast report", "url": "https://example.org/report"},
+            ]
         h.send_json(out)
 
     ask = {"id": "ask_release_day", "kind": "decision", "home": "todo", "round": "r1",

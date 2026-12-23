@@ -227,6 +227,24 @@ test('assistant worker PID snapshots report updates and replay only live workers
   await until('empty snapshot', () => Object.keys(node.last('runtime.assistant_pids').pids).length === 0)
 })
 
+test('assistantPid reports write_sandboxed and write_profiles snapshot when assistantWriteBoundary is enabled', async (t) => {
+  const node = await startFakeNode(t, { features: ['assistant_pids'] })
+  const rt = createRuntime(minimal({ start: async () => ({}), send: async () => {} }), { runtime: 'toy', assistant: true, assistantEnvironment: true, assistantWriteBoundary: true, socketPath: node.path, refreshMs: 0 })
+  t.after(() => rt.stop())
+  await rt.start()
+  rt.assistantPid('s1', 110, { writeSandboxed: true, writeProfile: 'prof-1' })
+  await until('sandboxed worker', () => node.last('runtime.assistant_pids')?.write_profiles?.s1 === 'prof-1')
+  assert.deepEqual(node.last('runtime.assistant_pids'), { pids: { s1: 110 }, write_sandboxed: { s1: true }, write_profiles: { s1: 'prof-1' } })
+  rt.assistantPid('s1', 110, { writeSandboxed: true, writeProfile: 'prof-2' })
+  await until('updated profile', () => node.last('runtime.assistant_pids')?.write_profiles?.s1 === 'prof-2')
+  assert.deepEqual(node.last('runtime.assistant_pids'), { pids: { s1: 110 }, write_sandboxed: { s1: true }, write_profiles: { s1: 'prof-2' } })
+  rt.assistantPid('s1', 110, { writeSandboxed: false })
+  await until('unsandboxed clears', () => node.last('runtime.assistant_pids')?.write_sandboxed?.s1 === undefined && node.last('runtime.assistant_pids')?.write_profiles?.s1 === undefined)
+  rt.assistantPid('s1', 0)
+  await until('exit clears both', () => Object.keys(node.last('runtime.assistant_pids').pids).length === 0)
+  assert.deepEqual(node.last('runtime.assistant_pids'), { pids: {}, write_sandboxed: {}, write_profiles: {} })
+})
+
 test('the last assistant worker exiting while the hub is down replays an empty snapshot when it returns', async (t) => {
   const node = await startFakeNode(t, { features: ['assistant_pids'] })
   const rt = createRuntime(minimal({ start: async () => ({}), send: async () => {} }), {
@@ -1447,6 +1465,24 @@ test('session.modes forwards optional settled permission_mode returned by the dr
   assert.deepEqual(await n.peer.call('session.modes', { session_id: 's1', permission_mode: 'plan' }), { ok: true })
 })
 
+test('session.modes forwards what the driver says of a queued model change, and nothing else (#38181)', async (t) => {
+  const n = await startFakeNode(t)
+  const replies = {
+    a: { queued: true, extra: 'x' },
+    b: { cancelled: true, permission_mode: 'plan' },
+    c: { applied: true },
+    d: { queued: 'yes', applied: 'now' },
+  }
+  const rt = createRuntime(minimal({ modes: async (p) => replies[p.model] }), { runtime: 'agy', socketPath: n.path, retryMs: 20 })
+  t.after(() => rt.stop())
+  rt.start()
+  await n.ready
+  assert.deepEqual(await n.peer.call('session.modes', { session_id: 's1', model: 'a' }), { ok: true, queued: true })
+  assert.deepEqual(await n.peer.call('session.modes', { session_id: 's1', model: 'b' }), { ok: true, permission_mode: 'plan', cancelled: true })
+  assert.deepEqual(await n.peer.call('session.modes', { session_id: 's1', model: 'c' }), { ok: true, applied: true })
+  assert.deepEqual(await n.peer.call('session.modes', { session_id: 's1', model: 'd' }), { ok: true })
+})
+
 test('archive: caps.archive only with both ways, calls reach the driver, one way alone is not offered', async (t) => {
   const n = await startFakeNode(t)
   const got = []
@@ -1772,12 +1808,13 @@ test('supervision_policy and assistant_environment are explicit assistant-only c
   const full = await startFakeNode(t)
   const capable = createRuntime(
     minimal({ start: async () => ({ session: { session_id: 's1', status: 'idle' } }), send: async () => {} }),
-    { runtime: 'agy-like', socketPath: full.path, retryMs: 20, assistant: true, supervisionPolicy: true, assistantEnvironment: true },
+    { runtime: 'agy-like', socketPath: full.path, retryMs: 20, assistant: true, supervisionPolicy: true, standingMemory: true, assistantEnvironment: true },
   )
   t.after(() => capable.stop())
   capable.start()
   await full.ready
   assert.equal(full.hello.caps.assistant, true)
+  assert.equal(full.hello.caps.standing_memory, true)
   assert.equal(full.hello.caps.supervision_policy, true)
   assert.equal(full.hello.caps.assistant_environment, true)
 
@@ -1790,30 +1827,33 @@ test('supervision_policy and assistant_environment are explicit assistant-only c
   plainAsst.start()
   await legacy.ready
   assert.equal(legacy.hello.caps.assistant, true)
+  assert.equal(legacy.hello.caps.standing_memory, undefined)
   assert.equal(legacy.hello.caps.supervision_policy, undefined, 'absent unless explicitly opted in')
   assert.equal(legacy.hello.caps.assistant_environment, undefined, 'environment is absent unless explicitly opted in')
 
   const noAsst = await startFakeNode(t)
   const nonAsst = createRuntime(
     minimal({ start: async () => ({ session: { session_id: 's1', status: 'idle' } }), send: async () => {} }),
-    { runtime: 'plain', socketPath: noAsst.path, retryMs: 20, assistant: false, supervisionPolicy: true, assistantEnvironment: true },
+    { runtime: 'plain', socketPath: noAsst.path, retryMs: 20, assistant: false, supervisionPolicy: true, standingMemory: true, assistantEnvironment: true },
   )
   t.after(() => nonAsst.stop())
   nonAsst.start()
   await noAsst.ready
   assert.equal(noAsst.hello.caps.assistant, false)
+  assert.equal(noAsst.hello.caps.standing_memory, undefined)
   assert.equal(noAsst.hello.caps.supervision_policy, undefined, 'never advertised without assistant')
   assert.equal(noAsst.hello.caps.assistant_environment, undefined)
 
   const noSend = await startFakeNode(t)
   const incomplete = createRuntime(
     minimal({ start: async () => ({ session: { session_id: 's1', status: 'idle' } }) }),
-    { runtime: 'half-asst', socketPath: noSend.path, retryMs: 20, assistant: true, supervisionPolicy: true, assistantEnvironment: true },
+    { runtime: 'half-asst', socketPath: noSend.path, retryMs: 20, assistant: true, supervisionPolicy: true, standingMemory: true, assistantEnvironment: true },
   )
   t.after(() => incomplete.stop())
   incomplete.start()
   await noSend.ready
   assert.equal(noSend.hello.caps.assistant, false)
+  assert.equal(noSend.hello.caps.standing_memory, undefined)
   assert.equal(noSend.hello.caps.supervision_policy, undefined, 'never advertised when start/send are incomplete')
   assert.equal(noSend.hello.caps.assistant_environment, undefined)
 })
@@ -2780,10 +2820,25 @@ test('an idle probe reads the driver again and checks native activity even when 
   const check = () => n.peer.call('runtime.check_idle', {})
   assert.deepEqual(await check(), { idle: true })
   for (const patch of [{ status: 'working' }, { status: 'unknown' }, { status: undefined }, { state: 'unknown' },
+    { compaction: {} }, { compaction: { state: 'future' } }, { compaction: null },
+    { state: null }, { state: false }, { queued: {} }, { subagents: [null] }, { workflows: [null] },
+    { workflows: [{ status: 'stalled' }] }, { workflows: [{ status: 'failed', phase_stats: [{ running: 1 }] }] },
+    { workflows: [{ status: 'completed', agents: [{ status: 'running' }] }] },
+    { background_working: true }, { background_waiting: true }, { pending_switch: {} }, { compaction: { state: 'running' } },
+    { workflows: [{ running: true, status: 'completed' }] }, { workflows: [{ status: 'running' }] },
+    { workflows: [{ status: 'completed', agents_running: 1 }] }, { workflows: [{ status: 'future' }] },
     { pending_interactions: 1 }, { queued: ['queued'] }, { background: [{}] }, { subagents: [{ running: true }] }]) {
     rows = [{ session_id: 's', status: 'idle', ...patch }]
     assert.deepEqual(await check(), { idle: false })
   }
+  rows = [{ session_id: 's', status: 'interrupted', state: '', workflows: [{ status: 'completed', agents: [{ status: 'done' }] }] }]
+  assert.deepEqual(await check(), { idle: true })
+  for (const state of ['done', 'failed']) {
+    rows[0].compaction = { state }
+    assert.deepEqual(await check(), { idle: true })
+  }
+  rows[0].workflows[0].running = true
+  assert.deepEqual(await check(), { idle: false })
   rows = null
   assert.deepEqual(await check(), { idle: false })
   rows = []

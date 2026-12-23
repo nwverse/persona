@@ -421,7 +421,7 @@ func (s *Component) relayDefaultModel(ctx context.Context, machine, sid, purpose
 		return // the adapter check reads the machine's launchers: the supervisor follows its model when they can't be read
 	}
 	p := maps.Clone(params)
-	if err := preservePermissionMode(p, func() error { return def.Apply(ctx, p) }); err != nil {
+	if err := PreservePermissionMode(p, func() error { return def.Apply(ctx, p) }); err != nil {
 		s.host.Logf("[%s] %s: the relay model of %s: %v; it keeps what it ran last", machine, textfmt.Short(sid), purpose, err)
 		return
 	}
@@ -528,6 +528,20 @@ func (c *Component) PickModelWithSource(ctx context.Context, sid, machine string
 	// conversation on machine.
 	if !c.KeepsPickOn(ctx, sid, machine) {
 		return ModelPick{}, RefusePick(http.StatusBadRequest, i18n.Err("assistant-model_pick.err_not_assistant"))
+	}
+	if vh, ok := c.host.(interface {
+		IsVisitorConversation(context.Context, string, string) bool
+	}); ok && vh.IsVisitorConversation(ctx, machine, sid) {
+		row, known := c.host.Session(ctx, machine, sid)
+		cur := strings.TrimSpace(row.Launcher)
+		if cur == "" {
+			if prev, had := c.ModelPickOf(ctx, machine, sid); had {
+				cur = strings.TrimSpace(prev.Launcher)
+			}
+		}
+		if (known || cur != "") && cur != "" && in.Launcher != cur {
+			return ModelPick{}, RefusePick(http.StatusBadRequest, i18n.Err("assistant-conversation_segments.visitor_switch_unsupported"))
+		}
 	}
 	launcherMachine := c.host.LogicalExecutionMachine(ctx, machine, sid)
 	external := proto.IsExternalLauncher(in.Launcher)

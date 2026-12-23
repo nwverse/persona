@@ -40,8 +40,12 @@ import persona.core.contracts.UIPlacementAccess
 import persona.core.contracts.UIPlacementBatchEdit
 import persona.core.contracts.UIPlacementEditResult
 import persona.core.contracts.UIPlacementGroupedUndoEdit
+import persona.core.contracts.UIPlacementPresetEdit
+import persona.core.contracts.UIPlacementPresetPlan
 import persona.core.contracts.UIPlacementSnapshot
 import persona.core.contracts.UIPlacementVisibilityEdit
+import persona.core.contracts.CompactFocusPresetId
+import persona.core.contracts.planOverallLayoutAdoption
 import persona.core.contracts.UIPlacementsChangedEvent
 import persona.core.contracts.UIPlacementsFeature
 import persona.core.contracts.api.AssistantManagerChoice
@@ -50,7 +54,10 @@ import persona.core.contracts.api.HubConnection
 import persona.core.contracts.api.RequestManager
 import persona.core.contracts.api.SocketHello
 import persona.core.contracts.generated.UIPlacementAdoptRecommendation
+import persona.core.contracts.generated.UIPlacementBinding
+import persona.core.contracts.generated.UIPlacementBucket
 import persona.core.contracts.generated.UIPlacementClearOverride
+import persona.core.contracts.generated.UIPlacementEntry
 import persona.core.contracts.generated.UIPlacementEntryVariantID
 import persona.core.contracts.generated.UIPlacementID
 import persona.core.contracts.generated.UIPlacementInvalidation
@@ -60,6 +67,7 @@ import persona.core.contracts.generated.UIPlacementManagerID
 import persona.core.contracts.generated.UIPlacementOwnerKind
 import persona.core.contracts.generated.UIPlacementOwnerRef
 import persona.core.contracts.generated.UIPlacementPatch
+import persona.core.contracts.generated.UIPlacementPreset
 import persona.core.contracts.generated.UIPlacementProtectedUndo
 import persona.core.contracts.generated.UIPlacementReceipt
 import persona.core.contracts.generated.UIPlacementRecommendation
@@ -329,6 +337,121 @@ class UIPlacementsReaderTest {
         assertEquals(listOf(UIPlacementScope("global")), after.protectedUndo?.scopes)
         // The marker must be bound to the exact revision the projection and subsequent undo use.
         assertEquals(after.layout.revision, after.protectedUndo?.revision)
+        assertNoRequests()
+    }
+
+    @Test fun overallRecommendationBatchSharesTheAtomicWriteAndProtectedUndoPath() = withHub {
+        val global = UIPlacementScope("global")
+        val client = UIPlacementScope("android:compact")
+        val region = UIPlacementRegionID("core/conversation.header")
+        val id = UIPlacementID("core/conversation.files")
+        val accepted = UIPlacementEntry(
+            id = id,
+            binding = UIPlacementBinding(hosts = listOf("android")),
+            visibility = UIPlacementVisibility.Pinned,
+        )
+        val recommendation = listOf(
+            UIPlacementBucket(
+                scope = global, regionId = region,
+                entries = listOf(accepted.copy(visibility = UIPlacementVisibility.Hidden)),
+            ),
+        )
+        val previewSnapshot = UIPlacementSnapshot(
+            layout = UIPlacementLayout(
+                owner = owner,
+                revision = UIPlacementRevision("base"),
+                baseline = listOf(UIPlacementBucket(scope = global, regionId = region, entries = listOf(accepted))),
+                overrides = listOf(UIPlacementBucket(scope = client, regionId = region, entries = listOf(accepted))),
+            ),
+            recommendation = UIPlacementRecommendation(digest = "digest-overall", baseline = recommendation),
+        )
+        getReply.set(MockResponse().setBody(JsonCodec.encodeToString(UIPlacementSnapshot.serializer(), previewSnapshot)))
+        request("GET")
+        val preview = ready()
+        val plan = planOverallLayoutAdoption(preview, client)
+        assertEquals(1, plan.overrideCount)
+
+        patchReply.set(MockResponse().setBody(JsonCodec.encodeToString(UIPlacementReceipt.serializer(),
+            UIPlacementReceipt(
+                layout(owner, "overall").layout,
+                UIPlacementProtectedUndo(revision = UIPlacementRevision("overall")),
+            ))))
+        assertEquals(
+            UIPlacementEditResult.Saved,
+            reader.adoptOverallRecommendation(preview, plan, plan.changes.mapTo(hashSetOf()) { it.key }),
+        )
+
+        val patch = JsonCodec.decodeFromString<UIPlacementPatch>(request("PATCH").body.readUtf8())
+        assertNull(patch.presetId)
+        assertEquals(UIPlacementRevision("base"), patch.revision)
+        val adoption = patch.operations.first() as UIPlacementAdoptRecommendation
+        assertEquals("digest-overall", adoption.recommendationDigest)
+        assertEquals(UIPlacementLeaf.Visibility, adoption.confirmed.single().leaf)
+        val clear = patch.operations[1] as UIPlacementClearOverride
+        assertEquals(UIPlacementLeaf.Visibility, clear.leaf)
+        assertEquals(client, clear.target.scope)
+
+        val after = ready()
+        assertEquals(UIPlacementRevision("overall"), after.layout.revision)
+        assertEquals(UIPlacementRevision("overall"), after.protectedUndo?.revision)
+        assertNoRequests()
+    }
+
+    @Test fun presetPatchCarriesPresetIdAndReceiptKeepsCatalogAndUndoTag() = withHub {
+        val presetId = CompactFocusPresetId
+        val presetSnapshot = UIPlacementSnapshot(
+            layout = UIPlacementLayout(owner, UIPlacementRevision("base")),
+            recommendation = UIPlacementRecommendation(
+                digest = "digest-1",
+                presets = listOf(UIPlacementPreset(id = presetId)),
+            ),
+        )
+        getReply.set(MockResponse().setBody(JsonCodec.encodeToString(UIPlacementSnapshot.serializer(), presetSnapshot)))
+        request("GET")
+        val preview = ready()
+        assertTrue(preview.recommendation.presets?.any { it.id == presetId } == true)
+
+        val plan = UIPlacementPresetPlan(
+            available = true,
+            presetId = presetId,
+            scope = UIPlacementScope("android:compact"),
+            revision = UIPlacementRevision("base"),
+            operations = listOf(
+                UIPlacementSetVisibility(
+                    target = UIPlacementTarget(
+                        scope = UIPlacementScope("global"),
+                        regionId = UIPlacementRegionID("core/message"),
+                        id = UIPlacementID("core/message.background-activity"),
+                    ),
+                    visibility = UIPlacementVisibility.Hidden,
+                ),
+            ),
+        )
+        val presetReceipt = MockResponse().setBody(
+            JsonCodec.encodeToString(
+                UIPlacementReceipt.serializer(),
+                UIPlacementReceipt(
+                    layout(owner, "applied").layout,
+                    UIPlacementProtectedUndo(
+                        revision = UIPlacementRevision("applied"),
+                        presetId = presetId,
+                    ),
+                ),
+            ),
+        )
+        patchReply.set(presetReceipt)
+        assertEquals(UIPlacementEditResult.Saved, reader.edit(preview, UIPlacementPresetEdit(plan)))
+
+        val rawPatch = request("PATCH").body.readUtf8()
+        assertTrue(rawPatch.contains("\"preset_id\":\"compact_focus\""))
+        val patch = JsonCodec.decodeFromString<UIPlacementPatch>(rawPatch)
+        assertEquals(presetId, patch.presetId)
+        assertEquals(UIPlacementRevision("base"), patch.revision)
+
+        val after = ready()
+        assertEquals(presetId, after.protectedUndo?.presetId)
+        // The receipt merge only replaces layout/protected_undo, so the advertised catalog survives the save.
+        assertTrue(after.recommendation.presets?.any { it.id == presetId } == true)
         assertNoRequests()
     }
 

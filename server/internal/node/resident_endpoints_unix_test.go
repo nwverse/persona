@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/hooks"
+	"github.com/nwverse/persona/server/internal/node/hooks"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -95,6 +95,10 @@ func TestResidentEndpointsSurviveManagerChanges(t *testing.T) {
 		peer.OnRequest = handler
 		go func() { _ = peer.Serve(ctx, c) }()
 		if err := peer.Call(ctx, "ping", nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		// A manager's first call on a connection is node.info; its answer releases the stop-loss sync barrier.
+		if err := peer.Call(ctx, "node.info", map[string]any{}, nil); err != nil {
 			t.Fatal(err)
 		}
 		return c

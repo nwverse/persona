@@ -13,8 +13,8 @@ import (
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/lazyre"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/sessionexec"
 )
 
 const offlineWindow = sessionexec.OfflineWindow
@@ -438,7 +438,7 @@ func (n *Node) codexAssistantsAtRestIn(seen map[string]bool, pass *codexListPass
 		m := n.meta(c.path, c.st)
 		s := proto.Session{
 			SessionID: c.id, Title: m.title, Cwd: c.cwd, Status: proto.StatusOffline, Model: m.model, Agent: "codex",
-			LastText: snippet(m.lastText), UpdatedAt: lastUsed(m, c.st), Rev: c.st.Size(),
+			LastText: snippet(m.lastText), UpdatedAt: lastUsed(m, c.st), Rev: c.st.Size(), Plan: m.plan,
 		}
 		m.putActivity(&s)
 		setContext(&s, m)

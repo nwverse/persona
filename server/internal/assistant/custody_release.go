@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/archiveread"
@@ -91,16 +92,15 @@ func (s *Service) custodyReleaseStop(ctx context.Context, req custodyReleaseRequ
 	err := s.call(ctx, am.ID, "session.interrupt", map[string]any{"session_id": c.SessionID}, &callRes)
 	var re *rpc.Error
 	res.Over = errors.As(err, &re) && re.Code == proto.CodeTurnOverBackground
+	// Rejecting a pending request does not confirm that the turn stopped.
 	if err != nil && !res.Over {
-		if !res.BlockedRejected {
-			return custodyReleaseResult{}, fmt.Errorf("stop: %w", err)
-		}
-		res.Settled = true
-	} else if !res.Over {
-		if callRes.NotRunning && !res.BlockedRejected {
+		return res, fmt.Errorf("stop: %w", err)
+	}
+	if !res.Over {
+		if callRes.NotRunning {
 			res.Active = false
 		} else {
-			res.Settled = callRes.Settled || res.BlockedRejected || s.interruptLanded(ctx, am.ID, c.SessionID)
+			res.Settled = callRes.Settled || s.interruptLanded(ctx, am.ID, c)
 		}
 	}
 	s.logf("custody release stop %s on %s (from %s, tool=%s)", short(c.SessionID), am.ID, short(req.CallerSession), req.Tool)
@@ -145,7 +145,7 @@ func (s *Service) custodyReleaseClose(ctx context.Context, req custodyReleaseReq
 	am, c := req.Target, req.Session
 	who := fmt.Sprintf("%s on %s (session %s)", agentLabel(c), am.Name, c.SessionID)
 	if archiveread.CloseBusy(c) {
-		return custodyReleaseResult{}, archiveToolError(who, archiveBusyRefusal(c, true))
+		return custodyReleaseResult{}, archiveToolError(who, archiveRefusal(http.StatusConflict, "agent_busy", i18n.ErrEnglish("hub-agent_archives."+archiveread.BusyRefusalKey(c, true))))
 	}
 	if req.SystemAuto {
 		refused := req.Refused
@@ -327,6 +327,9 @@ func (s *Service) closeDoneA2ASubagents(ctx context.Context, refused taskCloseRe
 	}
 	var ready []a2aRow
 	for _, cand := range cands {
+		if ctx.Err() != nil {
+			return
+		}
 		key := [2]string{cand.machine, cand.session}
 		_, hasTodo := s.taskOf(ctx, cand.machine, cand.session)
 		openTask, _, _ := s.openTaskOf(key)
@@ -407,6 +410,9 @@ func (s *Service) closeDoneA2ASubagents(ctx context.Context, refused taskCloseRe
 		ready = append(ready, a2aRow{cand: cand, key: key, dev: dev, c: c, doneAt: doneAt, w: seen.see(key, doneAt, c, now, false)})
 	}
 	for _, item := range ready {
+		if ctx.Err() != nil {
+			return
+		}
 		cand, key, dev, c, doneAt, w := item.cand, item.key, item.dev, item.c, item.doneAt, item.w
 		if seen.resumedFor(cand.machine, c, w) || !idleclose.RetirableAfter(c, seen.sinceFor(cand.machine, c, doneAt, ""), now, taskCloseIdle) ||
 			s.autoRetireBlocked(ctx, refused, cand.machine, c, now, "") {

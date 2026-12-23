@@ -97,7 +97,6 @@ internal/larkhost
 internal/lcuconfirm
 internal/link
 internal/linktray
-internal/machineops
 internal/mailwire
 internal/manager
 internal/managercli
@@ -141,8 +140,9 @@ internal/node
 internal/node/clipshare
 internal/node/imessageport
 internal/node/iphoneport
+internal/node/machineops
 internal/node/nodekit
-internal/node/transcripttail
+internal/node/sessionexec/transcripttail
 internal/nodeclient
 internal/nodecmd
 internal/nodecmd/commandport

@@ -11,7 +11,6 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/botcard"
-	"github.com/nwverse/persona/server/internal/channel"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -155,7 +154,14 @@ func (s core) feishuMessage(ev botcard.MessageEvent, st FeishuStatus, action str
 		if cmd == "/new" || cmd == "/新对话" { // i18n-ignore: command alias typed by the user
 			// The first message explicitly starts a conversation, even when replying to an old card.
 			// Keep the reply metadata for quoted context, but do not answer or route by that card.
-			target = botTarget{Kind: targetPersona}
+			_, original, _ := parseBotCommand(botcard.ParseContent(msg.MessageType, msg.Content, msg.Mentions).Text)
+			_, task := newTaskWords(original)
+			target = botTarget{Kind: targetPersona, Task: task}
+			if task {
+				target.TaskText = content.Text
+				// An independent task does not inherit an implicit quote from an older card.
+				ev.Message.RootID, ev.Message.ParentID = "", ""
+			}
 		}
 	}
 	if target.Kind == "" {
@@ -346,6 +352,9 @@ func (s core) sendResolved(ctx context.Context, ev *botcard.MessageEvent, conten
 		}
 	}
 	if err := s.retryInbound(ctx, "start_run", botcard.IsInboundNotDelivered, func() error {
+		if t.Task {
+			t.TaskText = in.Text
+		}
 		return s.h.StartRun(ctx, rt, t, msg.MessageID, text, images, botProbe(in.Text, in), reaction, ext, start)
 	}); err != nil {
 		return err
@@ -358,17 +367,7 @@ func (s core) sendResolved(ctx context.Context, ev *botcard.MessageEvent, conten
 }
 
 // botProbe picks what of a message to look for in the transcript: its first line, else something only it has.
-func botProbe(text string, in prompts.BotMessage) string {
-	var fallbacks []string
-	if len(in.Files) > 0 {
-		fallbacks = append(fallbacks, in.Files[0])
-	}
-	fallbacks = append(fallbacks, in.Forward)
-	if in.Quote != nil {
-		fallbacks = append(fallbacks, in.Quote.Text)
-	}
-	return channel.Probe(text, fallbacks...)
-}
+func botProbe(text string, in prompts.BotMessage) string { return botcard.MessageProbe(text, in) }
 
 // botQuote is the message a message replies to, and the pictures and files in it.
 func (s core) botQuote(ctx context.Context, id string, lang i18n.Lang, it botcard.Item) (*prompts.BotQuote, []botcard.Media) {

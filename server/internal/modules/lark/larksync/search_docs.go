@@ -466,24 +466,7 @@ func looseUnix(raw json.RawMessage) int64 {
 //   - 0: create_time window alone (all minutes visible to the user in that window)
 //   - 1: owner_ids=[owner] + create_time window
 //   - 2: participant_ids=[owner] + create_time window
-type minuteSearchProgress struct {
-	Version        int    `json:"v,omitempty"`
-	Done           bool   `json:"done,omitempty"`
-	WindowEnd      int64  `json:"window_end,omitempty"`
-	Floor          int64  `json:"floor,omitempty"`
-	Phase          int    `json:"phase,omitempty"`
-	Page           string `json:"page,omitempty"`
-	EmptyWindows   int    `json:"empty_windows,omitempty"`
-	WindowHits     int    `json:"window_hits,omitempty"`
-	Since          int64  `json:"since,omitempty"`
-	Started        int64  `json:"started,omitempty"`
-	LastRunAt      int64  `json:"last_run_at,omitempty"`
-	LastHits       int    `json:"last_hits"`
-	WindowsChecked int    `json:"windows_checked,omitempty"`
-	ZeroRuns       int    `json:"zero_runs,omitempty"`
-	PassHits       int    `json:"pass_hits,omitempty"`
-	PassWindows    int    `json:"pass_windows,omitempty"`
-}
+type minuteSearchProgress = docSearchProgress
 
 // readMinuteSearch lists accessible minutes in bounded create_time windows (newest first) and reads each with its
 // transcript, keyed by its token like a linked one. Every request carries an explicit create_time window so enterprise
@@ -627,13 +610,16 @@ func (r *run) readMinuteSearch(ctx context.Context) error {
 	winEnd := inc.Started
 	if winEnd < winStart {
 		winEnd = winStart
+		inc.Started = winEnd
 	}
 	restarted := false
 	for pages := 0; inc.Phase < phaseCount; {
 		if r.overBudget() || pages >= minuteSearchPages {
 			r.partial = true
-			inc.LastRunAt = r.start.Unix()
-			save(inc)
+			if prog.Started != 0 || inc.Phase > 0 || inc.Page != "" {
+				inc.LastRunAt = r.start.Unix()
+				save(inc)
+			}
 			return nil
 		}
 		items, more, tok, err := r.searchMinutesWindow(ctx, inc.Phase, winStart, winEnd, inc.Page)
@@ -652,8 +638,10 @@ func (r *run) readMinuteSearch(ctx context.Context) error {
 		}
 		if over || r.overBudget() {
 			r.partial = true
-			inc.LastRunAt = r.start.Unix()
-			save(inc)
+			if prog.Started != 0 || inc.Phase > 0 || inc.Page != "" {
+				inc.LastRunAt = r.start.Unix()
+				save(inc)
+			}
 			return nil
 		}
 		inc.PassHits += len(items)

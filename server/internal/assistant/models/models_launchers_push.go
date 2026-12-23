@@ -94,6 +94,12 @@ func (c *Component) ManagedForNodes(ctx context.Context) ([]proto.ManagedLaunche
 	if err != nil {
 		return nil, err
 	}
+	for i, l := range stored {
+		stored[i], err = resolveLauncherFamilyAliases(l)
+		if err != nil {
+			return nil, err
+		}
+	}
 	return c.NodeLaunchers(stored)
 }
 
@@ -199,18 +205,29 @@ func zshrcLauncherSnapshot(devices []assistantwire.Device, seen map[string][]pro
 // ZshrcLaunchersLastSeen answers the persisted snapshot without asking a node, and whether one existed. Sync's state
 // stays empty until a refresh has one, while its persisted shell, rc file and time still describe the last answer.
 func (c *Component) ZshrcLaunchersLastSeen(ctx context.Context, preloaded ...assistantwire.Device) ([]ZshrcLaunchers, bool) {
+	seen, known, _, _ := c.zshrcLaunchersLastSeen(ctx, preloaded...)
+	return seen, known
+}
+
+// zshrcLaunchersLastSeen also returns the inventory and whether it was supplied or read, even if empty.
+func (c *Component) zshrcLaunchersLastSeen(ctx context.Context, preloaded ...assistantwire.Device) ([]ZshrcLaunchers, bool, []assistantwire.Device, bool) {
 	if snapshot, ok := inheritanceSnapshotFrom(ctx); ok {
-		return snapshot.launchers, snapshot.known
+		return snapshot.launchers, snapshot.known, preloaded, len(preloaded) > 0
 	}
+	store := c.host.Store()
 	st := &c.models
 	st.ZshrcMu.Lock()
+	startGen := st.zshrcGen
 	seen, states := st.Zshrc, st.ZshrcSync
+	missAge := time.Since(st.zshrcMissAt)
+	missHit := seen == nil && store != nil && !st.zshrcMissAt.IsZero() && missAge >= 0 && missAge < managedLaunchersCacheTTL &&
+		st.zshrcMissComparable && st.zshrcMissStore == store
 	st.ZshrcMu.Unlock()
 	cached := seen != nil
 	fleetTurn := ctx.Value(fleetTurnInventoryKey{}) == true
 	devices := preloaded
 	if len(devices) == 0 {
-		if seen == nil && !fleetTurn {
+		if seen == nil && !missHit && !fleetTurn {
 			// Restoring offline labels needs the hub's latest connection state.
 			ctx, _ = devicelist.LiveContext(ctx)
 		}
@@ -221,14 +238,16 @@ func (c *Component) ZshrcLaunchersLastSeen(ctx context.Context, preloaded ...ass
 		if store := c.host.Store(); store != nil {
 			cached, _ = MemoSetting(ctx, store, LaunchersZshrcKey, &seen)
 		}
-		return zshrcLauncherSnapshot(devices, seen, nil), cached
+		return zshrcLauncherSnapshot(devices, seen, nil), cached, devices, true
 	}
-	if seen == nil {
+	if seen == nil && !missHit {
 		seen = map[string][]proto.Launcher{}
 		meta := map[string]launcherMeta{}
-		if store := c.host.Store(); store != nil {
-			found, _ := store.Setting(ctx, LaunchersZshrcKey, &seen)
-			foundMeta, _ := store.Setting(ctx, launchersMetaKey, &meta)
+		var errSeen, errMeta error
+		if store != nil {
+			var found, foundMeta bool
+			found, errSeen = store.Setting(ctx, LaunchersZshrcKey, &seen)
+			foundMeta, errMeta = store.Setting(ctx, launchersMetaKey, &meta)
 			cached = found || foundMeta
 		}
 		states = map[string]LauncherSync{}
@@ -250,12 +269,17 @@ func (c *Component) ZshrcLaunchersLastSeen(ctx context.Context, preloaded ...ass
 		if st.Zshrc != nil {
 			seen, states = st.Zshrc, st.ZshrcSync
 			cached = true
-		} else if cached {
+		} else if cached && errSeen == nil && errMeta == nil && st.zshrcGen == startGen {
 			st.Zshrc, st.ZshrcSync = seen, states
+			st.zshrcMissAt, st.zshrcMissStore, st.zshrcMissComparable = time.Time{}, nil, false
+		} else if !cached && st.zshrcGen == startGen && store != nil && errSeen == nil && errMeta == nil && storeIsComparable(store) {
+			st.zshrcMissAt = time.Now()
+			st.zshrcMissStore = store
+			st.zshrcMissComparable = true
 		}
 		st.ZshrcMu.Unlock()
 	}
-	return zshrcLauncherSnapshot(devices, seen, states), cached
+	return zshrcLauncherSnapshot(devices, seen, states), cached, devices, true
 }
 
 // RefreshZshrcLaunchers runs one bounded refresh behind the request; its result is visible to a later read.
@@ -410,6 +434,7 @@ func (c *Component) ZshrcLaunchers(ctx context.Context, refresh bool, only ...st
 		st.ZshrcMu.Lock()
 		if loaded {
 			st.Zshrc, st.ZshrcSync = seen, states
+			st.zshrcMissAt, st.zshrcMissStore, st.zshrcMissComparable = time.Time{}, nil, false
 		}
 		st.ZshrcMu.Unlock()
 		st.zshrcWrite.Unlock()

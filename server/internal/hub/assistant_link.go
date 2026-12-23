@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/compat"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -20,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/buswire"
+	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/hub/clientop"
 	"github.com/nwverse/persona/server/internal/hub/routeowner"
@@ -140,7 +140,7 @@ func (h *Hub) assistantRoutesRelayed(api *http.ServeMux) {
 			api.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) { h.mergeList(w, r, key, h.forwardHTTP) })
 			continue
 		}
-		if pattern == todoPlacesRoute { // the To-dos places: every manager's, joined (todo_view.go)
+		if pattern == todoPlacesRoute || pattern == assistantwire.TaskWorkspaceWave0Places { // the To-dos places: every manager's, joined (todo_view.go); the module alias is the same read
 			api.HandleFunc(pattern, h.mergeTodoPlaces)
 			continue
 		}
@@ -210,7 +210,7 @@ func (h *Hub) assistantRoutesRelayed(api *http.ServeMux) {
 			relay = h.withoutTerminalControls(relay)
 		}
 		if kind, ok := meetingReceiptRoutes[pattern]; ok {
-			relay = h.withBodyIDReceipt(kind, relay) // meeting_receipts.go
+			relay = clientop.OwnedReceipt(func(w http.ResponseWriter, r *http.Request) (string, bool) { return h.owner(w, r, by) }, withManager, func(next http.HandlerFunc) http.HandlerFunc { return h.withBodyIDReceipt(kind, next) }, func(w http.ResponseWriter, r *http.Request) { h.forwardHTTP(w, r, managerOfContext(r)) })
 		}
 		if todoReceipt {
 			relay = h.withTodoReceipt(todoKind, relay) // todo_receipts.go
@@ -256,6 +256,12 @@ func (h *Hub) startConversationOnce() http.HandlerFunc {
 				r = withShareTurnStartProof(r, proof)
 			}
 		}
+		turnDone, ok := h.waitHandoverHoldTurnHTTP(w, r, id, false)
+		if !ok {
+			return
+		}
+		defer turnDone()
+		r = r.WithContext(rpc.WithAfterDispatched(r.Context(), turnDone))
 		h.bus.mu.Lock()
 		c := h.bus.current[id]
 		if c == nil || c.replaced {
@@ -318,7 +324,7 @@ func (l assistantLink) helloBase() assistantwire.Hello {
 	// receipts of recorded answers (todo.answer_delivery, todo_receipts.go).
 	out := assistantwire.Hello{Locale: string(h.userLang()), SecretHandoffGate: true, ArchivedApart: true, ApprovalMirrors: true,
 		SessionsPatch: proto.DecodeChangedSessions, ContextViewPush: true, QuestionBodyPush: true, TodoAnswerDelivery: true,
-		ModelOverrideWrites: true, ModelSwitchAll: true, NotifyOccurrences: true}
+		ModelOverrideWrites: true, ModelSwitchAll: true, NotifyOccurrences: true, UnverifiedP0Held: true}
 	if m, ok := h.mutesEvent(); ok { // the hub's mutes, before the manager pushes anything (fleet_link.go)
 		out.Mutes = m.Mutes
 	}
@@ -676,7 +682,14 @@ func init() {
 				return assistantwire.NotifyResult{}, &rpc.Error{Code: bus.CodeStoreUnavailable, Message: "hub writes are paused"}
 			}
 			if !first {
-				return assistantwire.NotifyResult{OK: true}, nil // delivered already: it came again (outbox_relay.go)
+				res, ok, rerr := h.handedOver.RecallResult(ctx, h.store, from, id, h.logf)
+				if rerr != nil {
+					return assistantwire.NotifyResult{}, &rpc.Error{Code: bus.CodeStoreUnavailable, Message: "handover result read failed"}
+				}
+				if !ok {
+					res = clientop.UnknownOutboxResult()
+				}
+				return res, nil
 			}
 			release = rel
 		}
@@ -691,7 +704,11 @@ func init() {
 			}
 			return assistantwire.NotifyResult{}, busCodedError(err)
 		}
-		return notifyAnswer(out), nil
+		res := notifyAnswer(out)
+		if id != "" {
+			h.handedOver.RememberResult(ctx, h.store, from, id, res, h.logf)
+		}
+		return res, nil
 	})
 	handleTypedBus(assistantwire.SnapshotMethod, assistantwire.MethodSnapshot+": ", func(h *Hub, _ context.Context, c *busConn, s assistantwire.Snapshot) (assistantwire.SnapshotResult, error) {
 		res, err := assistantLink{h}.keepSnapshot(c, s)
@@ -978,7 +995,7 @@ func (a assistantRemote) callAsIs(ctx context.Context, method string, params, ou
 
 // assistantOffline is a bus call's error as the assistant's callers get it: assistant_offline while it is not connected.
 func assistantOffline(err error) error {
-	if errors.Is(err, errBusOffline) {
+	if errors.Is(err, errBusOffline) || errors.Is(err, bus.ErrHandoverHoldOverflow) || errors.Is(err, bus.ErrHandoverHoldTimeout) || errors.Is(err, bus.ErrHandoverAborted) {
 		return &rpc.Error{Code: assistantwire.CodeAssistantOffline, Message: errAssistantOffline.Error()}
 	}
 	return err

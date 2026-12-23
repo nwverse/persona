@@ -11,11 +11,13 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/coder/websocket"
 
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/sessionlist"
 )
 
 func TestBoundedSocketWritesOversizedItemSnapshotAsPageRequest(t *testing.T) {
@@ -53,8 +55,8 @@ func TestBoundedSocketWritesOversizedItemSnapshotAsPageRequest(t *testing.T) {
 }
 
 func TestSocketRecoveryHintWireFields(t *testing.T) {
-	paged := &client{urlFeatures: map[string]bool{featureSnapshotPages: true}}
-	padding := bytes.Repeat([]byte(" "), socketFrameBytes)
+
+	padding := bytes.Repeat([]byte(" "), proto.SocketFrameBytes)
 	for _, tc := range []struct {
 		name, frame, code string
 		fields            map[string]any
@@ -71,10 +73,10 @@ func TestSocketRecoveryHintWireFields(t *testing.T) {
 			want := map[string]any{"type": "error", "code": tc.code, "retryable": false}
 			maps.Copy(want, tc.fields)
 			var got map[string]any
-			if err := json.Unmarshal(paged.boundedSocketFrame(frame), &got); err != nil || !maps.Equal(got, want) {
+			if err := json.Unmarshal(proto.BoundedSocketFrame(frame, true), &got); err != nil || !maps.Equal(got, want) {
 				t.Fatalf("got %v (%v), want %v", got, err, want)
 			}
-			if !bytes.Equal((&client{}).boundedSocketFrame(frame), frame) {
+			if !bytes.Equal(proto.BoundedSocketFrame(frame, false), frame) {
 				t.Fatal("legacy socket changed the original frame")
 			}
 		})
@@ -583,33 +585,28 @@ func TestOversizedRewriteDowngradePreservesIncrementalSmallInitialAndBacklog(t *
 	}
 }
 
-// A whole session list over the threshold says how many rows it has and which row is biggest, without the rows'
-// content: whether many rows or a few big ones made it big.
+// A whole session list over the threshold says how many rows it has, which row is biggest and which field makes that
+// row big, never their content. Each whole list an app gets counts per platform, beside whether its socket deflates.
 func TestOversizedSessionsFrameNamesRowsAndLargestRow(t *testing.T) {
-	var buf bytes.Buffer
-	c := &client{hub: &Hub{logger: log.New(&buf, "", 0)}}
+	h, buf := trafficTestLog()
+	c := &client{hub: h, device: "d", traffic: trafficAttribution{platform: "ios"}}
+	c.startSocketTraffic(true)
 	const secret = "PRIVATE_LAST_TEXT_DO_NOT_LOG"
-	rows := []map[string]any{}
-	for i := range 300 {
-		rows = append(rows, map[string]any{"session_id": fmt.Sprintf("s-%d", i), "last_text": secret + strings.Repeat("x", 100)})
-	}
-	rows = append(rows, map[string]any{"session_id": "s-big", "last_text": strings.Repeat("y", 4000)})
+	rows := []map[string]any{{"session_id": "s-1", "last_text": secret}, {"session_id": "s-big", "plan": map[string]any{"steps": strings.Repeat("y", wsLargeFrameWarnBytes)}}}
 	frame, _ := json.Marshal(map[string]any{"type": "sessions", "machine_id": "m-list", "sessions": rows})
-	c.warnOversizedFrameAt(frame, len(frame)/2)
+	c.noteWritten(frame)
+	c.noteWritten(sessionlist.DeltaMessage("m-list", nil, []string{"s-1"}))
+	h.flushTraffic(time.Now(), true)
 	logged := buf.String()
-	for _, want := range []string{`type="sessions"`, `machine_id="m-list"`, "rows=301", `largest_row_session_id="s-big"`, "largest_row_bytes=40"} {
-		if !strings.Contains(logged, want) {
-			t.Fatalf("warning lacks %s: %q", want, logged)
-		}
+	for _, want := range []string{`type="sessions"`, `machine_id="m-list"`, "rows=2", `largest_row_session_id="s-big"`,
+		`largest_field="plan.steps"`, fmt.Sprintf("largest_field_bytes=%d", wsLargeFrameWarnBytes+2), "platform=ios ",
+		"event=websocket_compression action=deflate status=0 count=1 ", fmt.Sprintf("event=websocket_list action=sessions status=0 count=1 body_bytes=%d ", len(frame))} {
+		requireThat(t, strings.Contains(logged, want), "log lacks %s: %q", want, logged)
 	}
-	if strings.Contains(logged, secret) {
-		t.Fatalf("warning leaked a row's content: %q", logged)
-	}
+	requireThat(t, !strings.Contains(logged, secret), "a row's content was logged: %q", logged)
 	buf.Reset()
 	c.warnOversizedFrameAt(frame, len(frame)+1)
-	if buf.Len() != 0 {
-		t.Fatalf("a frame under the threshold warned: %q", buf.String())
-	}
+	requireThat(t, buf.Len() == 0, "a frame under the threshold warned: %q", buf.String())
 }
 
 func TestMarshalItemsFramesPreservesCommittedToSeqAcrossSplit(t *testing.T) {

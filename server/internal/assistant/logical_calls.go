@@ -4,16 +4,17 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"maps"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/callerror"
+	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/swarmboard"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
 	"github.com/nwverse/persona/server/internal/assistant/turnresume"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
@@ -58,7 +59,7 @@ func logicalRefusal(ctx context.Context, code string) error {
 
 // logicalSwitchingReason is the reason a send refused while its conversation moves to another launcher carries
 // (logicalSwitchingRefusal), so a client can say so instead of a generic "busy".
-const logicalSwitchingReason = "switching"
+const logicalSwitchingReason = convswitch.SwitchingReason
 
 // logicalSwitchInFlight loads the logical conversation once and returns it while its switch has not activated yet.
 // It returns nil when the store holds no logical conversation, the row is missing or deleted, it has no switch, or
@@ -84,79 +85,18 @@ func (s *Service) logicalSwitchUnderWay(ctx context.Context, machine, id string)
 // it instead of sleeping.
 var logicalSwitchRefusalNow = time.Now
 
-// logicalSwitchRefusalTarget is the optional target block of a switching refusal: only the fields the requested
-// switch named. Every field omits itself when empty, and the block is absent entirely when none of them is set.
-type logicalSwitchRefusalTarget struct {
-	Launcher string `json:"launcher,omitempty"`
-	Model    string `json:"model,omitempty"`
-	Runtime  string `json:"runtime,omitempty"`
-	Channel  string `json:"channel,omitempty"`
-}
-
-// logicalSwitchRefusalTargetFrom parses either a regular switch request or a direction-clear envelope for its
-// requested target. An unreadable request never fails the refusal: its target is simply omitted.
-func logicalSwitchRefusalTargetFrom(raw json.RawMessage) *logicalSwitchRefusalTarget {
-	if len(raw) == 0 {
-		return nil
-	}
-	var p logicalSwitchRequest
-	if err := json.Unmarshal(raw, &p); err != nil {
-		return nil
-	}
-	var clear logicalhistory.DirectionClearOperation
-	if err := json.Unmarshal(raw, &clear); err != nil {
-		return nil
-	}
-	if clear.Clear != nil {
-		p = clear.Clear.Target
-	}
-	if p.Launcher == "" && p.Model == "" && p.Runtime == "" && p.Channel == "" {
-		return nil
-	}
-	return &logicalSwitchRefusalTarget{Launcher: p.Launcher, Model: p.Model, Runtime: p.Runtime, Channel: p.Channel}
-}
-
-// logicalSwitchingRefusal refuses a send that could not even be queued because its conversation's switch held it at
-// that moment. It stays a busy refusal (409, code busy: the hub keeps the owner's message and sends it once the
-// conversation takes messages again), says plainly why, and marks itself retryable: nothing went in, and the same
-// message can go again. A switch that never finishes is rolled back within logicalSwitchPrepareLimit. When the
-// in-flight switch is known, its operation id, phase, preparation deadline and requested target are added as
-// optional read-only fields so a client can render progress and poll the operation; with no switch (c == nil) the
-// body is the original minimum, byte for byte.
+// logicalSwitchingRefusal delegates the exact busy-refusal body to convswitch. The root supplies its production
+// clock, preparation bound, and direction-clear envelope decoder without making convswitch import logicalhistory.
 func logicalSwitchingRefusal(ctx context.Context, c *db.LogicalConversation) error {
-	data := map[string]any{
-		"delivered": "none",
-		"reason":    logicalSwitchingReason,
-		"retryable": true,
-	}
-	if c != nil && c.Switch != nil {
-		sw := c.Switch
-		if sw.OperationID != "" {
-			data["operation_id"] = sw.OperationID
-		}
-		if sw.Phase != "" {
-			data["phase"] = sw.Phase
-		}
-		if !sw.CreatedAt.IsZero() && (sw.Phase == "preparing" || sw.Phase == "prepared" || sw.Phase == "in_doubt") {
-			expiresAt := sw.CreatedAt.Add(logicalSwitchPrepareLimit)
-			data["expires_at"] = expiresAt.UTC().Format(time.RFC3339Nano)
-			retryAfter := expiresAt.Sub(logicalSwitchRefusalNow()).Milliseconds()
-			if retryAfter < 0 {
-				retryAfter = 0
+	opts := convswitch.NewSwitchingRefusalOptions(logicalSwitchRefusalNow(), logicalSwitchPrepareLimit,
+		func(raw json.RawMessage) (*convswitch.LogicalSwitchRequest, error) {
+			var clear logicalhistory.DirectionClearOperation
+			if err := json.Unmarshal(raw, &clear); err != nil || clear.Clear == nil {
+				return nil, err
 			}
-			data["retry_after_ms"] = retryAfter
-		}
-		if target := logicalSwitchRefusalTargetFrom(sw.Request); target != nil {
-			data["target"] = target
-		}
-	}
-	raw, err := json.Marshal(data)
-	if err != nil {
-		// String and number values cannot fail to marshal; keep the historical minimum body as a safe fallback.
-		raw = json.RawMessage(`{"delivered":"none","reason":"` + logicalSwitchingReason + `","retryable":true}`)
-	}
-	return &rpc.Error{Code: assistantwire.CodeConversationBusy, Message: i18n.T(i18n.From(ctx), "assistant-conversation_segments.switching"),
-		Data: raw}
+			return &clear.Clear.Target, nil
+		})
+	return convswitch.SwitchingRefusal(ctx, c, opts)
 }
 
 // logicalTransportKey is the logicalhistory transport marker, aliased so the root dispatch and the component's
@@ -196,9 +136,15 @@ func (s *Service) logicalPhysical(pc PhysicalCtx, machine, method string, params
 	if err := s.checkRoutedWake(ctx, method); err != nil {
 		return nil, err
 	}
+	ctx, unfence, err := roundbind.FenceSend(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer unfence()
 	if logicalSendMethod(method) || method == "assistant.segment.prepare" {
 		defer func() { err = callerror.WithStartupDelivery(err) }()
 	}
+	defer larkxComponent(s).Starting(machine, method)(&result, &err) // a segment's: under way until it answers (larkxdm/visitor_starts.go)
 	if d := s.logicalHistory().PhysicalDevices(); d != nil {
 		if original, ok := ctx.Value(logicalTransportKey{}).(devicewire.NodeCall); ok {
 			original.MachineID, original.Method, original.Params = machine, method, raw
@@ -230,7 +176,7 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 	}
 	if method == DeviceSessionGet || method == DeviceSessionFollow || method == DeviceSessionUnfollow {
 		// Session lookup and fleet follow/unfollow are manager-side fleet methods
-		// (logicalDevices.Session and logicalDevices.Follow translate the public root
+		// (logicalhistory.LogicalDevices.Session and logicalhistory.LogicalDevices.Follow translate the public root
 		// to its active segment and call session.watch/session.unwatch on the node):
 		// nodes implement neither session.get nor session.follow/session.unfollow.
 		return nil, false, nil
@@ -446,17 +392,21 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 					return e
 				}
 				seen, e := st.ConversationInputReceipt(ctx, machine, id, client, body)
-				if e != nil {
+				if e = logicalhistory.InputReceiptError(seen, e); e != nil {
 					return e
 				}
 				if seen != "" || needsQueue {
 					if seen == "" {
-						if e = st.EnqueueConversationInput(ctx, machine, id, client, current.Epoch, body); e != nil {
+						payload, e := marshalQueuedInput(ctx, method, logicalhistory.QueuedInputParams(p), false)
+						if e != nil {
 							return e
+						}
+						if e = st.EnqueueConversationInput(db.WithConversationInputIdentity(ctx, body), machine, id, client, current.Epoch, payload); e != nil {
+							return logicalhistory.InputReceiptError("", e)
 						}
 					}
 					s.notesSendOutcome(ctx, activeCarry, false)
-					reply := logicalhistory.LogicalQueuedReply{OK: true, Queued: seen != "accepted" && seen != "rejected" && seen != db.ConversationInputDismissed, Duplicate: seen != "", SessionID: wireids.SessionID(id), ClientMsgID: wireids.ClientMsgID(client)}
+					reply := logicalhistory.LogicalQueuedReply{OK: true, Queued: seen != "accepted" && seen != "rejected", Duplicate: seen != "", SessionID: wireids.SessionID(id), ClientMsgID: wireids.ClientMsgID(client)}
 					if reply.Queued {
 						reply.QueuedDurable = true // EnqueueConversationInput succeeded or the store found the pending receipt.
 						// Not gone in yet: the sender sees its bubble with why at once (logical_undelivered.go), and so does
@@ -651,20 +601,15 @@ func (s *Service) applyPreparedPolicyToDirectInput(ctx context.Context, st logic
 // Automatic role context is resolved again at delivery and must not change a
 // client's idempotency identity or leave another copy in the durable queue.
 func marshalLogicalInput(ctx context.Context, method string, p map[string]any) (json.RawMessage, error) {
-	params := maps.Clone(p)
-	delete(params, "supervision_instructions")
-	delete(params, "supervision_role")
-	delete(params, "direct_leader")
-	delete(params, "style_instructions")
+	return marshalQueuedInput(ctx, method, logicalhistory.CanonicalizeLogicalInputParams(p), true)
+}
+
+func marshalQueuedInput(ctx context.Context, method string, params map[string]any, forReceipt bool) (json.RawMessage, error) {
 	queued := logicalInput{Method: method, Params: params}
 	if wake, ok := ctx.Value(routedWakeKey{}).(routedWake); ok {
 		queued.Wake = &wake
 	}
-	if original, ok := ctx.Value(logicalTransportKey{}).(devicewire.NodeCall); ok {
-		original.Params, original.Fallback = nil, nil
-		original.Request = ""
-		queued.Transport = &original
-	}
+	queued.Transport = logicalhistory.InputTransport(ctx, forReceipt)
 	return json.Marshal(queued)
 }
 
@@ -807,7 +752,7 @@ func (s *Service) resolveLogicalSendModel(ctx context.Context, machine, session 
 			}
 			delete(p, "model")
 			purpose := s.conversationModelPurpose(ctx, machine, session)
-			if err := preservePermissionMode(p, func() error { return s.models().ApplyModel(ctx, purpose, p) }); err != nil {
+			if err := models.PreservePermissionMode(p, func() error { return s.models().ApplyModel(ctx, purpose, p) }); err != nil {
 				return true, err
 			}
 			if !inherited && askedLauncher != "" {
@@ -844,7 +789,7 @@ func (s *Service) sendOnLogicalPin(ctx context.Context, machine, sid string, p m
 	if mode, _ := p["permission_mode"].(string); mode == "" {
 		p["permission_mode"] = a.PermissionMode
 	}
-	return preservePermissionMode(p, func() error {
+	return models.PreservePermissionMode(p, func() error {
 		return s.models().ApplyAndCheckPickFor(ctx, pin.MachineID, s.conversationModelPurpose(ctx, machine, sid), p, pin)
 	})
 }
@@ -881,7 +826,7 @@ func (s *Service) fingerprintSegmentTurn(ctx context.Context, params map[string]
 	if strings.TrimSpace(model) == "" {
 		delete(params, "model")
 	}
-	err := preservePermissionMode(params, func() error { return s.models().ApplyPickedModel(ctx, params) })
+	err := models.PreservePermissionMode(params, func() error { return s.models().ApplyPickedModel(ctx, params) })
 	if _, set := params["model"]; had && !set {
 		params["model"] = "" // the launcher's own default, sent as before
 	}

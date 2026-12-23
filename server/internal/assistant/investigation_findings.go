@@ -79,22 +79,70 @@ func (r *investigationFindings) clone() *investigationFindings {
 	copy.Rejections = r.Rejections.Clone()
 	return &copy
 }
-func cleanInvestigationFindings(in []investigationFinding) ([]investigationFinding, error) {
+
+func cleanInvestigationFindings(in []json.RawMessage) ([]investigationFinding, error) {
 	if len(in) > maxInvestigationFindings {
 		return nil, fmt.Errorf("report at most %d investigation findings", maxInvestigationFindings)
 	}
 	out := make([]investigationFinding, 0, len(in))
 	seen := make(map[string]bool, len(in))
-	for _, f := range in {
+	for _, raw := range in {
+		var f investigationFinding
 		var err error
-		if f.ID, f.Summary, f.Next, f.Source, err = taskapp.CleanInvestigationFinding(f.ID, f.Summary, f.Next, f.Source, seen); err != nil {
+		if f.ID, f.Summary, f.Next, f.Source, err = taskapp.DecodeReportedFinding(raw, seen); err != nil {
 			return nil, err
 		}
 		out = append(out, f)
 	}
 	return out, nil
 }
-func findingDropID(question string) (string, bool) { return taskapp.FindingDropNames(question) }
+func hasFindingDropOption(options []DecisionOption) bool {
+	return slices.ContainsFunc(options, func(o DecisionOption) bool { return len(o.DropsFindings) > 0 })
+}
+
+func findingDropNotice(l i18n.Lang, i int, o DecisionOption) string {
+	return i18n.T(l, "assistant-reports.finding_drop_option", i18n.Args{
+		"n": i + 1, "label": o.Label, "ids": strings.Join(o.DropsFindings, ", "),
+	})
+}
+
+// Treat every answer on a drop card (including Keep) as owner-only.
+func findingDropCard(question string, options []DecisionOption) bool {
+	if hasFindingDropOption(options) {
+		return true
+	}
+	_, legacy := taskapp.FindingDropIDs(question)
+	return legacy
+}
+
+func findingDropScope(options []DecisionOption) []string {
+	var scope []string
+	for _, o := range options {
+		scope = append(scope, o.DropsFindings...)
+	}
+	return scope
+}
+
+// Recheck at settlement too. A new report can reuse an ID while a card is open.
+func validateFindingDropOptions(t Todo, options []DecisionOption, asked time.Time) error {
+	v := t.Supervision
+	if v == nil || v.Investigation == nil || !v.Investigation.current(t, v) {
+		return errors.New("drops_findings requires a current investigation report")
+	}
+	scope := findingDropScope(options)
+	if !taskapp.ValidFindingDropIDs(scope) {
+		return errors.New("drops_findings requires at most 30 distinct valid finding IDs across the options")
+	}
+	for _, id := range scope {
+		if !slices.ContainsFunc(v.Investigation.Items, func(f recordedFinding) bool {
+			return f.ID == id && (asked.IsZero() || !f.ReportedAt.Truncate(time.Microsecond).After(asked))
+		}) {
+			return fmt.Errorf("drops_findings: %q is missing or changed in the current investigation report", id)
+		}
+	}
+	return nil
+}
+
 func (d findingDisposition) followUpIDs() []string {
 	if len(d.FollowUps) > 0 {
 		return d.FollowUps
@@ -399,14 +447,14 @@ func followUpFact(parent, target Todo) closeoutgate.FollowUp {
 	}
 	return closeoutgate.NewFollowUp(target.ID, parent.ID, target.PartOf, target.Title, target.Notes, target.DoneBy, target.StartError, doneWhen, criteria, target.After, target.DoneAt, target.Cancelled(), target.isConcern(), target.Supervision != nil && target.Supervision.Supervisor != "").WithBindRoot(parent.PartOf)
 }
-func (s *Service) investigationActionCovered(ctx context.Context, parent Todo, f recordedFinding) bool {
+func (s *Service) investigationActionCovered(ctx context.Context, parent Todo, f recordedFinding, closing bool) bool {
 	ids := f.Disposition.followUpIDs()
 	if len(ids) == 0 {
 		return false
 	}
 	for _, id := range ids {
 		target, ok := s.todoNow(id)
-		if !ok || (!followUpFact(parent, target).OpenCovered(parent.DoneAt != nil, f.Next) &&
+		if !ok || (!followUpFact(parent, target).OpenCovered(closing || parent.DoneAt != nil, f.Next) &&
 			!s.ownerAbandonedFollowUp(ctx, target, f)) {
 			return false
 		}
@@ -561,7 +609,7 @@ func (s *Service) investigationTransitionErrorWithProbe(ctx context.Context, t T
 		switch {
 		case d.Done != "" && (s.findingDoneCovered(t, v, f.Next) || d.DoneScoped):
 			continue
-		case len(d.followUpIDs()) > 0 && s.investigationActionCovered(ctx, t, f):
+		case len(d.followUpIDs()) > 0 && s.investigationActionCovered(ctx, t, f, park == nil):
 			continue
 		case d.NeedsUser != "" && s.investigationDecisionMatches(ctx, t, f, true):
 			continue

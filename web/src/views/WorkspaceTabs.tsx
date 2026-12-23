@@ -9,9 +9,7 @@
 import { lazy, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { standaloneOn } from "../core/module-host";
 import { t } from "../i18n";
-import type { AgentPhase } from "../lib/agent-view-wire";
 import { stateOf } from "../lib/format";
-import { taskChatAgents } from "../lib/handoff";
 import { executionMachineId } from "../lib/mesh";
 import { outboxKey } from "../lib/outbox";
 import { getPanel, type Panel } from "../lib/panel";
@@ -21,9 +19,8 @@ import { SCREEN_PAGE, showsScreen } from "../lib/screen-offer";
 import { canShowTerminal, terminalWaits } from "../lib/session-view";
 import { chordOfEvent } from "../lib/shortcuts";
 import { getSession, getState, hubHas, useStore, type State } from "../lib/store";
-import type { Todo } from "../lib/todos";
 import { REVIEW_FEATURE, type Session } from "../lib/types";
-import { chatTasks, chooseSubject, chooseTab, closeTempTab, homeTab, openNewTab, openWorkerTab, pageOfRoute, pickPage, replacementSubject, subscribeWorkspace, useWorkspaceLab, watchWorkspace, workspaceOf, workspaceVersion, type WorkspacePage, type WorkspaceSubject, type WorkspaceTab } from "../lib/workspace";
+import { chatAgents, chatTasks, chooseSubject, chooseTab, closeTempTab, homeTab, openNewTab, openWorkerTab, pageOfRoute, pickPage, replacementSubject, subscribeWorkspace, useWorkspaceLab, watchWorkspace, workspaceOf, workspaceVersion, type ChatAgent, type WorkspacePage, type WorkspaceSubject, type WorkspaceTab } from "../lib/workspace";
 import type { IconName } from "../ui/icons";
 import type { TabItem } from "../ui/Tabs";
 
@@ -90,33 +87,7 @@ export interface WorkspaceView {
   pickerFor?: (p: Panel) => ReactNode | undefined;
 }
 
-/** One of a Persona chat's Agents: an Agent working on one of its to-dos. */
-export interface ChatAgent {
-  key: string;
-  todo: Todo;
-  mid: string;
-  sid: string;
-  label: string;
-  state?: AgentPhase;
-}
-
-const RANK: Partial<Record<AgentPhase, number>> = { needs_you: 0, working: 1 };
-
-/** A Persona chat's Agents, the most pressing first: waiting for you, then working, then the rest, newest first. */
-function chatAgents(todos: readonly Todo[], sessions: State["sessions"]): ChatAgent[] {
-  const list = todos.flatMap((todo) => {
-    const agents = taskChatAgents(todo);
-    return agents.map((a): ChatAgent => {
-      const session = (sessions[a.machine_id] ?? []).find((x) => x.session_id === a.session_id);
-      const own = session?.title || a.title || a.agent || "";
-      return {
-        key: `${a.machine_id}/${a.session_id}`, todo, mid: a.machine_id, sid: a.session_id,
-        label: agents.length > 1 && own ? `${todo.title} · ${own}` : todo.title, state: session ? stateOf(session) : undefined,
-      };
-    });
-  });
-  return list.sort((a, b) => (RANK[a.state!] ?? 2) - (RANK[b.state!] ?? 2) || Date.parse(b.todo.updated_at) - Date.parse(a.todo.updated_at));
-}
+export { chatAgents, type ChatAgent };
 
 /** A page the New tab offers: the tab it shows in ("temp": the New tab's own place) and its panel there. */
 interface NewTabChoice {
@@ -125,7 +96,8 @@ interface NewTabChoice {
   panel: Panel;
   label: string;
   icon: IconName;
-  detail?: string;
+  /** A Persona chat's page of its followed Agent: that Agent's name, written once over its pages. */
+  agent?: string;
 }
 
 const sameAgent = (a: { mid?: string; sid?: string }, b?: { mid?: string; sid?: string }) => Boolean(b && a.mid && a.mid === b.mid && a.sid === b.sid);
@@ -286,11 +258,11 @@ export function useWorkspaceRow(panel: Panel | null, narrow: boolean, sidebarExp
   const followed = subject && (agents.find((a) => sameAgent(a, subject)) ?? agents.find((a) => a.todo.id === subject.todo));
   // the New tab's pages (#35847): what the conversation can open now, each tab's own page in the row's order (one there
   // while it is hidden too, as a Persona chat's terminal is until it waits), then an Agent chat's review and preview. A
-  // Persona chat's pages but Tasks are the followed Agent's, which they name
+  // Persona chat's pages but Tasks are the followed Agent's, named once over them
   const pages: NewTabChoice[] = (persona ? PERSONA_TABS : AGENT_TABS).flatMap((id) => {
     const p = own[id];
-    const detail = persona && id !== "tasks" ? followed?.label : undefined;
-    return p ? [{ id, tab: id, panel: p, label: words[id][0], icon: words[id][1], ...(detail ? { detail } : {}) }] : [];
+    const agent = persona && id !== "tasks" ? followed?.label : undefined;
+    return p ? [{ id, tab: id, panel: p, label: words[id][0], icon: words[id][1], ...(agent ? { agent } : {}) }] : [];
   });
   if (!persona && session?.cwd) {
     const at = { mid: session.machine_id, sid: session.session_id, cwd: session.cwd };

@@ -109,6 +109,16 @@ func (in *LauncherInput) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
+// hasManagedPayload reports whether the decoded PUT body carries any managed-provider field beyond
+// Name and DefaultPermissionMode, so legacy Cursor PUT requests carrying only removed fields
+// (such as assistant_enabled) can be ignored cleanly without treating them as managed-provider edits.
+func (in LauncherInput) hasManagedPayload() bool {
+	in.Name = ""
+	in.DefaultPermissionMode = nil
+	in.modelsNamed = nil
+	return !reflect.ValueOf(in).IsZero()
+}
+
 // checkEffort: a thinking level Claude Code takes (CLAUDE_CODE_EFFORT_LEVEL), or none. whose is the error's key
 // (err_effort_<whose>: default, model, model_default), model the model it names.
 func checkEffort(whose, model, e string) error {
@@ -707,6 +717,7 @@ func (c *Component) storeManagedWithKeys(ctx context.Context, list []StoredLaunc
 		if err := batch.PutSettings(ctx, writes); err != nil {
 			return err
 		}
+		c.onSettingsWritten(writes)
 	} else {
 		if !slices.Equal(old, keys) {
 			if err := c.PutSetting(ctx, LaunchersMachineKeysKey, keys); err != nil {

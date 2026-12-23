@@ -10,6 +10,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/hub/publicshare"
+	"github.com/nwverse/persona/server/internal/hub/reviewshares/reviewsections"
 )
 
 type reviewCommentCreateResponse struct {
@@ -93,14 +94,17 @@ func (owner Owner) Comment(w http.ResponseWriter, r *http.Request) {
 		parentID = &pid
 		if sectionKey == "" {
 			sectionKey = parent.SectionKey
+		} else if !publicshare.ValidSectionKey(sectionKey) {
+			apierr.WriteCode(w, http.StatusBadRequest, "invalid_section", errors.New("invalid section anchor"))
+			return
 		}
-		sectionLabel = owner.host.SectionLabel(snap.Markdown, parent.SectionKey, parent.SectionLabel, parent.QuoteText)
+		sectionLabel = reviewsections.Label(snap.Markdown, parent.SectionKey, parent.SectionLabel, parent.QuoteText)
 	} else {
 		if !publicshare.ValidSectionKey(sectionKey) {
 			apierr.WriteCode(w, http.StatusBadRequest, "invalid_section", errors.New("invalid section anchor"))
 			return
 		}
-		sectionLabel = owner.host.SectionLabel(snap.Markdown, sectionKey, "", "")
+		sectionLabel = reviewsections.Label(snap.Markdown, sectionKey, "", "")
 	}
 
 	cid, err := publicshare.NewID()

@@ -176,6 +176,9 @@ type UpgradeSpec struct {
 	// Once the new version is up the hub calls its upgrade.health; an error rolls the upgrade back and restores the
 	// snapshot.
 	HealthCheck bool `json:"health_check,omitempty"`
+	// Declares a persistent writer whose package replacement needs a fresh drain receipt bound to the running instance
+	// and manifest revision. Storage, connector, channel and node declarations imply the same requirement.
+	WriterDrain bool `json:"writer_drain,omitempty"`
 }
 
 type Dependency struct {
@@ -402,6 +405,7 @@ type Contributes struct {
 	SecretProviders        []SecretProviderItem       `json:"secret_providers,omitempty"`
 	LarkTokenProviders     []LarkTokenProviderItem    `json:"lark_token_providers,omitempty"`
 	RepositoryProviders    []RepositoryProviderItem   `json:"repository_providers,omitempty"`
+	DeploymentVerifiers    []DeploymentVerifierItem   `json:"deployment_verifiers,omitempty"`
 	TextLookup             []TextLookupItem           `json:"text_lookup,omitempty"`
 	MemorySources          []MemorySourceItem         `json:"memory_sources,omitempty"`
 	DiskOffload            []DiskOffloadItem          `json:"disk_offload,omitempty"`
@@ -422,7 +426,7 @@ func (v *Contributes) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	declared := map[string]json.RawMessage{}
-	for _, key := range []string{"connectors", "voice", "transcription", "meeting_audio", "speech", "computer", "browser", "iphone", "quota", "usage", "providers", "model_channels", "api", "assistant", "mcp_servers", "mcp_tools", "prompt_sections", "ui", "track_kinds", "agent_sources", "channel", "events", "shortcuts", "skills", "prompts", "themes", "looks", "triage_templates", "agent_filters", "tunnels", "routine_facts", "schedules", "notification_categories", "inbox_scopes", "error_reports", "auth_relay", "secret_providers", "lark_token_providers", "repository_providers", "text_lookup", "memory_sources", "disk_offload", "web_shells", "web_surfaces", "cloud_hosts", "code_intelligence", "terminal_sessions", "outbound", "messaging"} {
+	for _, key := range []string{"connectors", "voice", "transcription", "meeting_audio", "speech", "computer", "browser", "iphone", "quota", "usage", "providers", "model_channels", "api", "assistant", "mcp_servers", "mcp_tools", "prompt_sections", "ui", "track_kinds", "agent_sources", "channel", "events", "shortcuts", "skills", "prompts", "themes", "looks", "triage_templates", "agent_filters", "tunnels", "routine_facts", "schedules", "notification_categories", "inbox_scopes", "error_reports", "auth_relay", "secret_providers", "lark_token_providers", "repository_providers", "deployment_verifiers", "text_lookup", "memory_sources", "disk_offload", "web_shells", "web_surfaces", "cloud_hosts", "code_intelligence", "terminal_sessions", "outbound", "messaging"} {
 		if value, ok := extra[key]; ok {
 			declared[key] = value
 			delete(extra, key)
@@ -454,7 +458,7 @@ func (v Contributes) MarshalJSON() ([]byte, error) {
 	}
 	for key, value := range v.AdditionalProperties {
 		switch key {
-		case "connectors", "voice", "transcription", "meeting_audio", "speech", "computer", "browser", "iphone", "quota", "usage", "providers", "model_channels", "api", "assistant", "mcp_servers", "mcp_tools", "prompt_sections", "ui", "track_kinds", "agent_sources", "channel", "events", "shortcuts", "skills", "prompts", "themes", "looks", "triage_templates", "agent_filters", "tunnels", "routine_facts", "schedules", "notification_categories", "inbox_scopes", "error_reports", "auth_relay", "secret_providers", "lark_token_providers", "repository_providers", "text_lookup", "memory_sources", "disk_offload", "web_shells", "web_surfaces", "cloud_hosts", "code_intelligence", "terminal_sessions", "outbound", "messaging":
+		case "connectors", "voice", "transcription", "meeting_audio", "speech", "computer", "browser", "iphone", "quota", "usage", "providers", "model_channels", "api", "assistant", "mcp_servers", "mcp_tools", "prompt_sections", "ui", "track_kinds", "agent_sources", "channel", "events", "shortcuts", "skills", "prompts", "themes", "looks", "triage_templates", "agent_filters", "tunnels", "routine_facts", "schedules", "notification_categories", "inbox_scopes", "error_reports", "auth_relay", "secret_providers", "lark_token_providers", "repository_providers", "deployment_verifiers", "text_lookup", "memory_sources", "disk_offload", "web_shells", "web_surfaces", "cloud_hosts", "code_intelligence", "terminal_sessions", "outbound", "messaging":
 			continue
 		}
 		fields[key] = value
@@ -885,6 +889,30 @@ type RepositoryProviderItem struct {
 	// What else the program answers (#11584): pr_status, the state of a pull request for delivery checks
 	// (repo.pr_status). Without it the manager reads repo.describe's state. Each at most once.
 	Capabilities []string `json:"capabilities,omitempty"`
+}
+
+// DeploymentVerifierContributionID: identifies one deployment_verifiers contribution within its extension.
+type DeploymentVerifierContributionID string
+
+// String returns the ID as it is on the wire.
+func (v DeploymentVerifierContributionID) String() string { return string(v) }
+
+// DeploymentVerifierItem: A read-only external deployment verifier for the declared environments and hosts or
+// repositories: the manager asks the program (deploy.check; deployment.schema.json) and re-checks every answer. Needs
+// the program to speak the protocol. Reserved environment local_hub is refused, and any (environment, repository) or
+// (environment, host) pair already claimed by another installed extension or item fails validation.
+type DeploymentVerifierItem struct {
+	ID DeploymentVerifierContributionID `json:"id"`
+	// Display name for this deployment verifier (1 to 80 characters, not only spaces, no control characters).
+	Name string `json:"name"`
+	// The deployment environments this verifier checks (1 to 16 distinct identifiers; local_hub is reserved).
+	Environments []string `json:"environments"`
+	// Exact lowercase repository host names this verifier covers (1 to 16; not an IP address). At least one of hosts or
+	// repositories is required.
+	Hosts []string `json:"hosts,omitempty"`
+	// Exact canonical repositories (<host>/<path>) this verifier covers (1 to 64). At least one of hosts or repositories
+	// is required.
+	Repositories []string `json:"repositories,omitempty"`
 }
 
 // TextLookupContributionID: identifies one text_lookup dictionary within its extension.
@@ -1485,8 +1513,10 @@ type ModelChannelItem struct {
 }
 
 type APIItem struct {
-	ID       string       `json:"id"`
-	Prefix   string       `json:"prefix"`
+	ID     string `json:"id"`
+	Prefix string `json:"prefix"`
+	// Optional "<METHOD> /<subpath>" routes relative to /api/v1/<prefix>; empty keeps the whole prefix.
+	Routes   []string     `json:"routes,omitempty"`
 	Features []string     `json:"features,omitempty"`
 	Events   []string     `json:"events,omitempty"`
 	Receipts []APIReceipt `json:"receipts,omitempty"`
@@ -3292,7 +3322,8 @@ var ButtonRoles = []string{"normal", "destructive"}
 
 // Placement: A slot in the apps an extension draws at (docs "UI slots"). extension_page is plugin_page's new name (UI
 // version 3): the hub takes both and answers the new API with extension_page, the old one with plugin_page.
-// side_panel is a page the Web opens in the right-hand panel beside any page; clients that do not know it ignore it.
+// side_panel is a page the Web opens in the right-hand panel beside any page; meetings_section is a section on the
+// Meetings page; clients that do not know either ignore it.
 const (
 	PlacementPluginPage      = "plugin_page"
 	PlacementLauncherSection = "launcher_section"
@@ -3304,10 +3335,11 @@ const (
 	PlacementWidget          = "widget"
 	PlacementCapsuleCard     = "capsule_card"
 	PlacementSidePanel       = "side_panel"
+	PlacementMeetingsSection = "meetings_section"
 )
 
 // Placements are the values of Placement, in order.
-var Placements = []string{"plugin_page", "launcher_section", "nav_page", "overview_card", "machine_section", "inbox_item", "extension_page", "widget", "capsule_card", "side_panel"}
+var Placements = []string{"plugin_page", "launcher_section", "nav_page", "overview_card", "machine_section", "inbox_item", "extension_page", "widget", "capsule_card", "side_panel", "meetings_section"}
 
 // Size: how much room a view has: compact (a card), full (a page, a section), or for a widget the family it is drawn
 // for (WidgetFamily).
@@ -7947,6 +7979,8 @@ type ConnectorKBItem struct {
 	Title  string    `json:"title"`
 	URL    string    `json:"url,omitempty"`
 	At     time.Time `json:"at,omitzero"`
+	// When an event or meeting ended, when known.
+	EndAt time.Time `json:"end_at,omitzero"`
 	// Where it came from (a chat id, calendar…).
 	Where    string    `json:"where,omitempty"`
 	Projects []string  `json:"projects,omitempty"`
@@ -8734,6 +8768,20 @@ type KBEntry struct {
 	// A recording's imported meeting: the id of the meetings item it overlaps, as the meetings list has it (#8872);
 	// absent on other kinds, before a match and from an older hub.
 	MeetingID string `json:"meeting_id,omitempty"`
+	// When an event or recording started, when known.
+	StartAt time.Time `json:"start_at,omitzero"`
+	// When an event or recording ended, when known.
+	EndAt time.Time `json:"end_at,omitzero"`
+	// A recording's length in seconds, when known.
+	Duration float64 `json:"duration,omitempty"`
+	// A validated http(s) link for an event list entry; unsafe schemes are omitted.
+	URL string `json:"url,omitempty"`
+	// An event's location or calendar origin, when known.
+	Where string `json:"where,omitempty"`
+	// The calendar event or imported meeting a recording matched.
+	MeetingRef *KBEntryRef `json:"meeting_ref,omitempty"`
+	// A recording's minutes lifecycle; absent when not applicable.
+	MinutesState KBMinutesState `json:"minutes_state,omitempty"`
 	// A recording whose stored state is in flight (an upload not complete, minutes or a day recap pending, a hub
 	// transcription not final) while nothing can settle it: module_off when the recording module is off. Derived when
 	// read, never stored; absent otherwise and from an older hub.
@@ -8742,6 +8790,41 @@ type KBEntry struct {
 	ProjectMode string              `json:"project_mode,omitempty"`
 	Freshness   *KBProjectFreshness `json:"freshness,omitempty"`
 	Sources     []KBProjectSource   `json:"sources,omitempty"`
+}
+
+// KBEntryRefKind: A referenced knowledge-base entity's kind.
+// A value this side does not know keeps its raw string and is not Valid.
+type KBEntryRefKind string
+
+const (
+	KBEntryRefKindEvents     KBEntryRefKind = "events"
+	KBEntryRefKindMeetings   KBEntryRefKind = "meetings"
+	KBEntryRefKindRecordings KBEntryRefKind = "recordings"
+)
+
+// KBEntryRefKinds are the values of KBEntryRefKind, in order.
+var KBEntryRefKinds = []KBEntryRefKind{KBEntryRefKindEvents, KBEntryRefKindMeetings, KBEntryRefKindRecordings}
+
+// Valid reports whether v is one of KBEntryRefKinds.
+func (v KBEntryRefKind) Valid() bool {
+	switch v {
+	case KBEntryRefKindEvents, KBEntryRefKindMeetings, KBEntryRefKindRecordings:
+		return true
+	}
+	return false
+}
+
+// KBEntryRefID: A referenced knowledge-base entity's identifier.
+type KBEntryRefID string
+
+// String returns the ID as it is on the wire.
+func (v KBEntryRefID) String() string { return string(v) }
+
+// KBEntryRef: A reference from one list entry to another knowledge-base entity.
+type KBEntryRef struct {
+	Kind KBEntryRefKind `json:"kind"`
+	ID   KBEntryRefID   `json:"id"`
+	Name string         `json:"name,omitempty"`
 }
 
 // KBRecentParams: kb.recent (kb.read): what came in from every source in [since, until), newest first, across kinds:
@@ -11758,11 +11841,58 @@ type DeviceRelayCredentialID string
 // String returns the ID as it is on the wire.
 func (v DeviceRelayCredentialID) String() string { return string(v) }
 
+// DeviceRelayManagerID: hub-authenticated manager identity derived from the live bus session.
+type DeviceRelayManagerID string
+
+// String returns the ID as it is on the wire.
+func (v DeviceRelayManagerID) String() string { return string(v) }
+
+// DeviceRelayInstallationID: anonymous per-installation pseudonym derived by the manager from its stable storage
+// identity and install generation.
+type DeviceRelayInstallationID string
+
+// String returns the ID as it is on the wire.
+func (v DeviceRelayInstallationID) String() string { return string(v) }
+
 // DeviceRelayCallID: identifier of one targeted device relay call.
 type DeviceRelayCallID string
 
 // String returns the ID as it is on the wire.
 func (v DeviceRelayCallID) String() string { return string(v) }
+
+// DeviceRelayOriginRequest: request one host-verified installation origin binding for a call or cancel. Presence
+// requires the target device to support the named binding version; the extension cannot supply or override any
+// identity claim.
+type DeviceRelayOriginRequest struct {
+	Version int `json:"version"`
+}
+
+// DeviceRelayOriginSupport: origin-binding versions and policy advertised by a device channel. required=true means
+// every call on this channel must carry a verified binding. Device registration uses the same object; it is reported
+// through device.relay.devices.
+type DeviceRelayOriginSupport struct {
+	Version  int  `json:"version"`
+	Required bool `json:"required,omitempty"`
+}
+
+// DeviceRelayOriginBinding: host-issued, non-self-reported origin of one targeted relay operation. The manager
+// derives installation_id and installation_generation from the authenticated running installation and signs the
+// claims for the hub; the hub verifies the manager, extension, expiry, channel, device, operation and exact grant
+// before forwarding a fresh binding to the device. It never contains the extension's public name or business payload.
+type DeviceRelayOriginBinding struct {
+	Version        int                       `json:"version"`
+	ManagerID      DeviceRelayManagerID      `json:"manager_id"`
+	InstallationID DeviceRelayInstallationID `json:"installation_id"`
+	// Installation epoch in microseconds: unchanged by upgrades, new after uninstall and reinstall.
+	InstallationGeneration int64               `json:"installation_generation"`
+	Channel                string              `json:"channel"`
+	DeviceID               DeviceRelayDeviceID `json:"device_id"`
+	Operation              string              `json:"operation"`
+	// The exact named grant device.relay:<channel> checked by the manager.
+	Scope     string    `json:"scope"`
+	IssuedAt  time.Time `json:"issued_at"`
+	ExpiresAt time.Time `json:"expires_at"`
+}
 
 // DeviceRelayMeta: opaque channel-specific JSON object advertised by the device (<= 16 KiB).
 // It stays opaque: Device relay channel metadata is defined by each extension/device channel protocol and forwarded
@@ -11811,18 +11941,19 @@ type DeviceRelayDevicesParams struct {
 
 // DeviceRelayDevice: one online paired full-access device advertising a named relay channel.
 type DeviceRelayDevice struct {
-	DeviceID        DeviceRelayDeviceID     `json:"device_id"`
-	CredentialID    DeviceRelayCredentialID `json:"credential_id,omitempty"`
-	Name            string                  `json:"name"`
-	Platform        string                  `json:"platform"`
-	AppVersion      string                  `json:"app_version,omitempty"`
-	Online          bool                    `json:"online"`
-	Primary         bool                    `json:"primary"`
-	Channel         string                  `json:"channel"`
-	ProtocolVersion int                     `json:"protocol_version"`
-	Meta            DeviceRelayMeta         `json:"meta,omitempty"`
-	ConnectedSince  time.Time               `json:"connected_since,omitzero"`
-	LastSeen        time.Time               `json:"last_seen,omitzero"`
+	DeviceID        DeviceRelayDeviceID       `json:"device_id"`
+	CredentialID    DeviceRelayCredentialID   `json:"credential_id,omitempty"`
+	Name            string                    `json:"name"`
+	Platform        string                    `json:"platform"`
+	AppVersion      string                    `json:"app_version,omitempty"`
+	Online          bool                      `json:"online"`
+	Primary         bool                      `json:"primary"`
+	Channel         string                    `json:"channel"`
+	ProtocolVersion int                       `json:"protocol_version"`
+	OriginBinding   *DeviceRelayOriginSupport `json:"origin_binding,omitempty"`
+	Meta            DeviceRelayMeta           `json:"meta,omitempty"`
+	ConnectedSince  time.Time                 `json:"connected_since,omitzero"`
+	LastSeen        time.Time                 `json:"last_seen,omitzero"`
 }
 
 type DeviceRelayDevicesResult struct {
@@ -11832,11 +11963,12 @@ type DeviceRelayDevicesResult struct {
 // DeviceRelayCallParams: device.relay.call (device.relay:<channel>): relay one opaque JSON payload to a specific
 // paired device without cross-device fallback.
 type DeviceRelayCallParams struct {
-	DeviceID  DeviceRelayDeviceID `json:"device_id"`
-	Channel   string              `json:"channel"`
-	CallID    DeviceRelayCallID   `json:"call_id,omitempty"`
-	TimeoutMs int                 `json:"timeout_ms,omitempty"`
-	Payload   DeviceRelayPayload  `json:"payload,omitempty"`
+	DeviceID      DeviceRelayDeviceID       `json:"device_id"`
+	Channel       string                    `json:"channel"`
+	CallID        DeviceRelayCallID         `json:"call_id,omitempty"`
+	TimeoutMs     int                       `json:"timeout_ms,omitempty"`
+	OriginBinding *DeviceRelayOriginRequest `json:"origin_binding,omitempty"`
+	Payload       DeviceRelayPayload        `json:"payload,omitempty"`
 }
 
 // DeviceRelayError: structured device-side error returned inside DeviceRelayCallResult when ok is false.
@@ -11857,10 +11989,11 @@ type DeviceRelayCallResult struct {
 // DeviceRelayCancelParams: device.relay.cancel (device.relay:<channel>): cancel an in-flight relay call owned by this
 // extension.
 type DeviceRelayCancelParams struct {
-	DeviceID DeviceRelayDeviceID `json:"device_id"`
-	Channel  string              `json:"channel"`
-	CallID   DeviceRelayCallID   `json:"call_id"`
-	Reason   string              `json:"reason,omitempty"`
+	DeviceID      DeviceRelayDeviceID       `json:"device_id"`
+	Channel       string                    `json:"channel"`
+	CallID        DeviceRelayCallID         `json:"call_id"`
+	OriginBinding *DeviceRelayOriginRequest `json:"origin_binding,omitempty"`
+	Reason        string                    `json:"reason,omitempty"`
 }
 
 type DeviceRelayCancelResult struct {
@@ -12756,6 +12889,77 @@ type RepoPRStatusResult struct {
 	Author string `json:"author,omitempty"`
 	// Whether the account the program uses opened it; left out when it cannot tell.
 	ViewerIsAuthor *bool `json:"viewer_is_author,omitempty"`
+}
+
+// DeployErrorCode: error.code a verifier answers besides the base ErrorCode: not_found (target environment or
+// deployment not found), not_signed_in (the user has to sign in to the deployment platform first), refused (the
+// platform refused the read: say why in message), failed (anything else, say why in message). The manager folds every
+// error into unknown (fail-closed) and shows the message on one line, clipped.
+const (
+	DeployErrorCodeNotFound    = "not_found"
+	DeployErrorCodeNotSignedIn = "not_signed_in"
+	DeployErrorCodeRefused     = "refused"
+	DeployErrorCodeFailed      = "failed"
+)
+
+// DeployErrorCodes are the values of DeployErrorCode, in order.
+var DeployErrorCodes = []string{"not_found", "not_signed_in", "refused", "failed"}
+
+// DeployState: deployment verification state: in (environment is running and includes commit), out (environment is
+// healthy and running a version that does not include commit), unverified (repository has no deployment mapping in
+// this environment), unknown (unreachable, timed out, auth expired, rolling deploy in progress, or unverifiable;
+// fail-closed).
+// A value this side does not know keeps its raw string and is not Valid.
+type DeployState string
+
+const (
+	DeployStateIn         DeployState = "in"
+	DeployStateOut        DeployState = "out"
+	DeployStateUnverified DeployState = "unverified"
+	DeployStateUnknown    DeployState = "unknown"
+)
+
+// DeployStates are the values of DeployState, in order.
+var DeployStates = []DeployState{DeployStateIn, DeployStateOut, DeployStateUnverified, DeployStateUnknown}
+
+// Valid reports whether v is one of DeployStates.
+func (v DeployState) Valid() bool {
+	switch v {
+	case DeployStateIn, DeployStateOut, DeployStateUnverified, DeployStateUnknown:
+		return true
+	}
+	return false
+}
+
+// DeployCheckParams: deploy.check: whether environment is currently running commit for repository. Read-only; commit
+// is a full 40-character lowercase hex SHA; pr_url is optional and normalized without credentials.
+type DeployCheckParams struct {
+	// The deployment_verifiers item's id.
+	Contribution DeploymentVerifierContributionID `json:"contribution"`
+	// The deployment environment identifier (never local_hub).
+	Environment string `json:"environment"`
+	// Canonical repository identifier (<host>/<path>).
+	Repository string `json:"repository"`
+	// Full 40-character lowercase hexadecimal commit SHA to verify.
+	Commit string `json:"commit"`
+	// Optional normalized pull/merge request URL without credentials.
+	PrURL string `json:"pr_url,omitempty"`
+}
+
+// DeployCheckResult: the deployment verification answer. When state is "in", at least one of running_commit or
+// running_version must be present and valid, otherwise the manager refuses the answer and fails closed to unknown.
+type DeployCheckResult struct {
+	State DeployState `json:"state"`
+	// Full 40-character lowercase hex SHA currently running in the environment.
+	RunningCommit string `json:"running_commit,omitempty"`
+	// Human-readable release or build version currently running in the environment.
+	RunningVersion string `json:"running_version,omitempty"`
+	// RFC 3339 timestamp when the environment was checked.
+	CheckedAt time.Time `json:"checked_at,omitzero"`
+	// Short explanation of the verification result; kept on one line and clipped to 200 characters by the manager.
+	Detail string `json:"detail,omitempty"`
+	// Optional https URL to the deployment dashboard or release record.
+	TargetURL string `json:"target_url,omitempty"`
 }
 
 // MemoryErrorCode: error.code a memory source answers besides the base ErrorCode: not_ready (its entries are not
@@ -16251,6 +16455,7 @@ var newDef = map[string]func() any{
 	"SecretProviderItem":                  func() any { return new(SecretProviderItem) },
 	"LarkTokenProviderItem":               func() any { return new(LarkTokenProviderItem) },
 	"RepositoryProviderItem":              func() any { return new(RepositoryProviderItem) },
+	"DeploymentVerifierItem":              func() any { return new(DeploymentVerifierItem) },
 	"TextLookupItem":                      func() any { return new(TextLookupItem) },
 	"CodeIntelligenceItem":                func() any { return new(CodeIntelligenceItem) },
 	"DiskOffloadItem":                     func() any { return new(DiskOffloadItem) },
@@ -16693,6 +16898,7 @@ var newDef = map[string]func() any{
 	"KBListParams":                        func() any { return new(KBListParams) },
 	"KBListResult":                        func() any { return new(KBListResult) },
 	"KBEntry":                             func() any { return new(KBEntry) },
+	"KBEntryRef":                          func() any { return new(KBEntryRef) },
 	"KBRecentParams":                      func() any { return new(KBRecentParams) },
 	"KBRecentResult":                      func() any { return new(KBRecentResult) },
 	"KBGetParams":                         func() any { return new(KBGetParams) },
@@ -16862,6 +17068,9 @@ var newDef = map[string]func() any{
 	"BrowserMachinesResult":               func() any { return new(BrowserMachinesResult) },
 	"BrowserRunParams":                    func() any { return new(BrowserRunParams) },
 	"BrowserRunResult":                    func() any { return new(BrowserRunResult) },
+	"DeviceRelayOriginRequest":            func() any { return new(DeviceRelayOriginRequest) },
+	"DeviceRelayOriginSupport":            func() any { return new(DeviceRelayOriginSupport) },
+	"DeviceRelayOriginBinding":            func() any { return new(DeviceRelayOriginBinding) },
 	"DeviceRelayDevicesParams":            func() any { return new(DeviceRelayDevicesParams) },
 	"DeviceRelayDevice":                   func() any { return new(DeviceRelayDevice) },
 	"DeviceRelayDevicesResult":            func() any { return new(DeviceRelayDevicesResult) },
@@ -16935,6 +17144,8 @@ var newDef = map[string]func() any{
 	"RepoDescribeResult":                  func() any { return new(RepoDescribeResult) },
 	"RepoPRStatusParams":                  func() any { return new(RepoPRStatusParams) },
 	"RepoPRStatusResult":                  func() any { return new(RepoPRStatusResult) },
+	"DeployCheckParams":                   func() any { return new(DeployCheckParams) },
+	"DeployCheckResult":                   func() any { return new(DeployCheckResult) },
 	"MemoryEntriesParams":                 func() any { return new(MemoryEntriesParams) },
 	"MemoryEntriesResult":                 func() any { return new(MemoryEntriesResult) },
 	"MemoryEntry":                         func() any { return new(MemoryEntry) },
@@ -17219,6 +17430,7 @@ var Calls = map[string]Call{
 	"repo.link":                        {Name: "repo.link", From: "hub", Params: "RepoLinkParams", Result: "RepoLinkResult"},
 	"repo.describe":                    {Name: "repo.describe", From: "hub", Params: "RepoDescribeParams", Result: "RepoDescribeResult"},
 	"repo.pr_status":                   {Name: "repo.pr_status", From: "hub", Params: "RepoPRStatusParams", Result: "RepoPRStatusResult"},
+	"deploy.check":                     {Name: "deploy.check", From: "hub", Params: "DeployCheckParams", Result: "DeployCheckResult"},
 	"memory.entries":                   {Name: "memory.entries", From: "hub", Params: "MemoryEntriesParams", Result: "MemoryEntriesResult"},
 	"offload.inventory":                {Name: "offload.inventory", From: "hub", Params: "OffloadInventoryParams", Result: "OffloadInventory"},
 	"offload.run":                      {Name: "offload.run", From: "hub", Params: "OffloadRunParams", Result: "OffloadRunResult"},

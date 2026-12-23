@@ -189,6 +189,11 @@ export interface UpgradeSpec {
    * snapshot.
    */
   health_check?: boolean;
+  /**
+   * Declares a persistent writer whose package replacement needs a fresh drain receipt bound to the running instance
+   * and manifest revision. Storage, connector, channel and node declarations imply the same requirement.
+   */
+  writer_drain?: boolean;
 }
 
 export interface Dependency {
@@ -464,6 +469,7 @@ export interface Contributes {
   secret_providers?: SecretProviderItem[];
   lark_token_providers?: LarkTokenProviderItem[];
   repository_providers?: RepositoryProviderItem[];
+  deployment_verifiers?: DeploymentVerifierItem[];
   text_lookup?: TextLookupItem[];
   memory_sources?: MemorySourceItem[];
   disk_offload?: DiskOffloadItem[];
@@ -875,6 +881,39 @@ export interface RepositoryProviderItem {
    * (repo.pr_status). Without it the manager reads repo.describe's state. Each at most once.
    */
   capabilities?: RepositoryCapability[];
+}
+
+/**
+ * Identifies one deployment_verifiers contribution within its extension.
+ */
+export type DeploymentVerifierContributionID = string & { readonly __brand: "DeploymentVerifierContributionID" };
+/** A DeploymentVerifierContributionID from its raw string. */
+export function deploymentVerifierContributionID(raw: string): DeploymentVerifierContributionID {
+  return raw as DeploymentVerifierContributionID;
+}
+
+/**
+ * A read-only external deployment verifier for the declared environments and hosts or repositories: the manager asks
+ * the program (deploy.check; deployment.schema.json) and re-checks every answer. Needs the program to speak the
+ * protocol. Reserved environment local_hub is refused, and any (environment, repository) or (environment, host) pair
+ * already claimed by another installed extension or item fails validation.
+ */
+export interface DeploymentVerifierItem {
+  id: DeploymentVerifierContributionID;
+  /** Display name for this deployment verifier (1 to 80 characters, not only spaces, no control characters). */
+  name: string;
+  /** The deployment environments this verifier checks (1 to 16 distinct identifiers; local_hub is reserved). */
+  environments: string[];
+  /**
+   * Exact lowercase repository host names this verifier covers (1 to 16; not an IP address). At least one of hosts or
+   * repositories is required.
+   */
+  hosts?: string[];
+  /**
+   * Exact canonical repositories (<host>/<path>) this verifier covers (1 to 64). At least one of hosts or
+   * repositories is required.
+   */
+  repositories?: string[];
 }
 
 /**
@@ -1534,6 +1573,8 @@ export interface ModelChannelItem {
 export interface APIItem {
   id: string;
   prefix: string;
+  /** Optional "<METHOD> /<subpath>" routes relative to /api/v1/<prefix>; empty keeps the whole prefix. */
+  routes?: string[];
   features?: string[];
   events?: string[];
   receipts?: APIReceipt[];
@@ -3307,10 +3348,11 @@ export const BUTTON_ROLES = ["normal", "destructive"] as const;
 /**
  * A slot in the apps an extension draws at (docs "UI slots"). extension_page is plugin_page's new name (UI version
  * 3): the hub takes both and answers the new API with extension_page, the old one with plugin_page. side_panel is a
- * page the Web opens in the right-hand panel beside any page; clients that do not know it ignore it.
+ * page the Web opens in the right-hand panel beside any page; meetings_section is a section on the Meetings page;
+ * clients that do not know either ignore it.
  */
-export type Placement = "plugin_page" | "launcher_section" | "nav_page" | "overview_card" | "machine_section" | "inbox_item" | "extension_page" | "widget" | "capsule_card" | "side_panel" | (string & {});
-export const PLACEMENTS = ["plugin_page", "launcher_section", "nav_page", "overview_card", "machine_section", "inbox_item", "extension_page", "widget", "capsule_card", "side_panel"] as const;
+export type Placement = "plugin_page" | "launcher_section" | "nav_page" | "overview_card" | "machine_section" | "inbox_item" | "extension_page" | "widget" | "capsule_card" | "side_panel" | "meetings_section" | (string & {});
+export const PLACEMENTS = ["plugin_page", "launcher_section", "nav_page", "overview_card", "machine_section", "inbox_item", "extension_page", "widget", "capsule_card", "side_panel", "meetings_section"] as const;
 
 /**
  * How much room a view has: compact (a card), full (a page, a section), or for a widget the family it is drawn for
@@ -8176,6 +8218,8 @@ export interface ConnectorKBItem {
   title: string;
   url?: string;
   at?: string;
+  /** When an event or meeting ended, when known. */
+  end_at?: string;
   /** Where it came from (a chat id, calendar…). */
   where?: string;
   projects?: string[];
@@ -9061,6 +9105,20 @@ export interface KBEntry {
    * absent on other kinds, before a match and from an older hub.
    */
   meeting_id?: string;
+  /** When an event or recording started, when known. */
+  start_at?: string;
+  /** When an event or recording ended, when known. */
+  end_at?: string;
+  /** A recording's length in seconds, when known. */
+  duration?: number;
+  /** A validated http(s) link for an event list entry; unsafe schemes are omitted. */
+  url?: string;
+  /** An event's location or calendar origin, when known. */
+  where?: string;
+  /** The calendar event or imported meeting a recording matched. */
+  meeting_ref?: KBEntryRef;
+  /** A recording's minutes lifecycle; absent when not applicable. */
+  minutes_state?: KBMinutesState;
   /**
    * A recording whose stored state is in flight (an upload not complete, minutes or a day recap pending, a hub
    * transcription not final) while nothing can settle it: module_off when the recording module is off. Derived when
@@ -9071,6 +9129,45 @@ export interface KBEntry {
   project_mode?: string;
   freshness?: KBProjectFreshness;
   sources?: KBProjectSource[];
+}
+
+/**
+ * A referenced knowledge-base entity's kind.
+ */
+export type KBEntryRefKind = "events" | "meetings" | "recordings";
+export const KBENTRY_REF_KINDS: readonly KBEntryRefKind[] = ["events", "meetings", "recordings"];
+
+/** A KBEntryRefKind this app does not know, kept as it came. */
+export interface UnknownKBEntryRefKind {
+  unknown: string;
+}
+
+/** A raw KBEntryRefKind: one this app knows, or UnknownKBEntryRefKind with the raw value. */
+export function parseKBEntryRefKind(raw: string): KBEntryRefKind | UnknownKBEntryRefKind {
+  const known = KBENTRY_REF_KINDS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownKBEntryRefKind = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * A referenced knowledge-base entity's identifier.
+ */
+export type KBEntryRefID = string & { readonly __brand: "KBEntryRefID" };
+/** A KBEntryRefID from its raw string. */
+export function kBEntryRefID(raw: string): KBEntryRefID {
+  return raw as KBEntryRefID;
+}
+
+/**
+ * A reference from one list entry to another knowledge-base entity.
+ */
+export interface KBEntryRef {
+  kind: KBEntryRefKind;
+  id: KBEntryRefID;
+  name?: string;
 }
 
 /**
@@ -12164,12 +12261,70 @@ export function deviceRelayCredentialID(raw: string): DeviceRelayCredentialID {
 }
 
 /**
+ * Hub-authenticated manager identity derived from the live bus session.
+ */
+export type DeviceRelayManagerID = string & { readonly __brand: "DeviceRelayManagerID" };
+/** A DeviceRelayManagerID from its raw string. */
+export function deviceRelayManagerID(raw: string): DeviceRelayManagerID {
+  return raw as DeviceRelayManagerID;
+}
+
+/**
+ * Anonymous per-installation pseudonym derived by the manager from its stable storage identity and install
+ * generation.
+ */
+export type DeviceRelayInstallationID = string & { readonly __brand: "DeviceRelayInstallationID" };
+/** A DeviceRelayInstallationID from its raw string. */
+export function deviceRelayInstallationID(raw: string): DeviceRelayInstallationID {
+  return raw as DeviceRelayInstallationID;
+}
+
+/**
  * Identifier of one targeted device relay call.
  */
 export type DeviceRelayCallID = string & { readonly __brand: "DeviceRelayCallID" };
 /** A DeviceRelayCallID from its raw string. */
 export function deviceRelayCallID(raw: string): DeviceRelayCallID {
   return raw as DeviceRelayCallID;
+}
+
+/**
+ * Request one host-verified installation origin binding for a call or cancel. Presence requires the target device to
+ * support the named binding version; the extension cannot supply or override any identity claim.
+ */
+export interface DeviceRelayOriginRequest {
+  version: number;
+}
+
+/**
+ * Origin-binding versions and policy advertised by a device channel. required=true means every call on this channel
+ * must carry a verified binding. Device registration uses the same object; it is reported through
+ * device.relay.devices.
+ */
+export interface DeviceRelayOriginSupport {
+  version: number;
+  required?: boolean;
+}
+
+/**
+ * Host-issued, non-self-reported origin of one targeted relay operation. The manager derives installation_id and
+ * installation_generation from the authenticated running installation and signs the claims for the hub; the hub
+ * verifies the manager, extension, expiry, channel, device, operation and exact grant before forwarding a fresh
+ * binding to the device. It never contains the extension's public name or business payload.
+ */
+export interface DeviceRelayOriginBinding {
+  version: number;
+  manager_id: DeviceRelayManagerID;
+  installation_id: DeviceRelayInstallationID;
+  /** Installation epoch in microseconds: unchanged by upgrades, new after uninstall and reinstall. */
+  installation_generation: number;
+  channel: string;
+  device_id: DeviceRelayDeviceID;
+  operation: string;
+  /** The exact named grant device.relay:<channel> checked by the manager. */
+  scope: string;
+  issued_at: string;
+  expires_at: string;
 }
 
 /**
@@ -12211,6 +12366,7 @@ export interface DeviceRelayDevice {
   primary: boolean;
   channel: string;
   protocol_version: number;
+  origin_binding?: DeviceRelayOriginSupport;
   meta?: DeviceRelayMeta;
   connected_since?: string;
   last_seen?: string;
@@ -12229,6 +12385,7 @@ export interface DeviceRelayCallParams {
   channel: string;
   call_id?: DeviceRelayCallID;
   timeout_ms?: number;
+  origin_binding?: DeviceRelayOriginRequest;
   payload?: DeviceRelayPayload;
 }
 
@@ -12256,6 +12413,7 @@ export interface DeviceRelayCancelParams {
   device_id: DeviceRelayDeviceID;
   channel: string;
   call_id: DeviceRelayCallID;
+  origin_binding?: DeviceRelayOriginRequest;
   reason?: string;
 }
 
@@ -13170,6 +13328,74 @@ export interface RepoPRStatusResult {
   author?: string;
   /** Whether the account the program uses opened it; left out when it cannot tell. */
   viewer_is_author?: boolean;
+}
+
+/**
+ * error.code a verifier answers besides the base ErrorCode: not_found (target environment or deployment not found),
+ * not_signed_in (the user has to sign in to the deployment platform first), refused (the platform refused the read:
+ * say why in message), failed (anything else, say why in message). The manager folds every error into unknown
+ * (fail-closed) and shows the message on one line, clipped.
+ */
+export type DeployErrorCode = "not_found" | "not_signed_in" | "refused" | "failed" | (string & {});
+export const DEPLOY_ERROR_CODES = ["not_found", "not_signed_in", "refused", "failed"] as const;
+
+/**
+ * Deployment verification state: in (environment is running and includes commit), out (environment is healthy and
+ * running a version that does not include commit), unverified (repository has no deployment mapping in this
+ * environment), unknown (unreachable, timed out, auth expired, rolling deploy in progress, or unverifiable;
+ * fail-closed).
+ */
+export type DeployState = "in" | "out" | "unverified" | "unknown";
+export const DEPLOY_STATES: readonly DeployState[] = ["in", "out", "unverified", "unknown"];
+
+/** A DeployState this app does not know, kept as it came. */
+export interface UnknownDeployState {
+  unknown: string;
+}
+
+/** A raw DeployState: one this app knows, or UnknownDeployState with the raw value. */
+export function parseDeployState(raw: string): DeployState | UnknownDeployState {
+  const known = DEPLOY_STATES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownDeployState = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * deploy.check: whether environment is currently running commit for repository. Read-only; commit is a full
+ * 40-character lowercase hex SHA; pr_url is optional and normalized without credentials.
+ */
+export interface DeployCheckParams {
+  /** The deployment_verifiers item's id. */
+  contribution: DeploymentVerifierContributionID;
+  /** The deployment environment identifier (never local_hub). */
+  environment: string;
+  /** Canonical repository identifier (<host>/<path>). */
+  repository: string;
+  /** Full 40-character lowercase hexadecimal commit SHA to verify. */
+  commit: string;
+  /** Optional normalized pull/merge request URL without credentials. */
+  pr_url?: string;
+}
+
+/**
+ * The deployment verification answer. When state is "in", at least one of running_commit or running_version must be
+ * present and valid, otherwise the manager refuses the answer and fails closed to unknown.
+ */
+export interface DeployCheckResult {
+  state: DeployState;
+  /** Full 40-character lowercase hex SHA currently running in the environment. */
+  running_commit?: string;
+  /** Human-readable release or build version currently running in the environment. */
+  running_version?: string;
+  /** RFC 3339 timestamp when the environment was checked. */
+  checked_at?: string;
+  /** Short explanation of the verification result; kept on one line and clipped to 200 characters by the manager. */
+  detail?: string;
+  /** Optional https URL to the deployment dashboard or release record. */
+  target_url?: string;
 }
 
 /**
@@ -16265,6 +16491,7 @@ export const CALLS: Record<string, Call> = {
   "repo.link": { from: "hub", params: "RepoLinkParams", result: "RepoLinkResult" },
   "repo.describe": { from: "hub", params: "RepoDescribeParams", result: "RepoDescribeResult" },
   "repo.pr_status": { from: "hub", params: "RepoPRStatusParams", result: "RepoPRStatusResult" },
+  "deploy.check": { from: "hub", params: "DeployCheckParams", result: "DeployCheckResult" },
   "memory.entries": { from: "hub", params: "MemoryEntriesParams", result: "MemoryEntriesResult" },
   "offload.inventory": { from: "hub", params: "OffloadInventoryParams", result: "OffloadInventory" },
   "offload.run": { from: "hub", params: "OffloadRunParams", result: "OffloadRunResult" },

@@ -13,8 +13,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/runtimereg"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/agentexec/runtimereg"
 	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -1640,16 +1640,6 @@ func (b *runtimeRegistry) abortGuestStartIfUnattested(rec *pendingGuestStart) (s
 	return runtimereg.AbortIfUnattested(b.guestStarts, rec)
 }
 
-func (b *runtimeRegistry) releaseGuestStartForCall(token string, queued bool, err error) {
-	if b == nil || token == "" {
-		return
-	}
-	b.mu.Lock()
-	rec := b.guestStarts[token]
-	b.mu.Unlock()
-	b.releaseGuestStartRecForCall(rec, queued, err)
-}
-
 func (b *runtimeRegistry) releaseGuestStartRecForCall(rec *pendingGuestStart, queued bool, err error) {
 	if b == nil || rec == nil {
 		return
@@ -2387,6 +2377,7 @@ func (b *runtimeRegistry) takeSessionList(h *runtimeConn, list []proto.Session, 
 	}
 	h.mu.Lock()
 	h.sessions = list
+	h.sessionsGen.Add(1)
 	if !h.sessionsListed {
 		b.initialListGen++
 		b.lastFirstListed = cmp.Or(h.hello.Name, h.hello.Runtime)
@@ -3073,6 +3064,9 @@ func (b *runtimeRegistry) markClosedAtGen(h *runtimeConn, id string, expectGen u
 		}
 		h.closed[id] = true
 		h.closeGen[id]++
+		if c := b.compactions[id]; c != nil && c.runtime == h && c.generation != "" {
+			c.settle("the session closed during compaction")
+		}
 		return true
 	})
 }
@@ -3082,7 +3076,7 @@ func (b *runtimeRegistry) setSessionManualTitleAtGen(h *runtimeConn, id string, 
 		return false
 	}
 	return b.mutateConnAtGen(h, expectGen, checkGen, false, func() bool {
-		h.setSessionManualTitleLocked(id, title)
+		h.sessions = runtimeextras.SetRowManualTitle(h.sessions, id, title)
 		return true
 	})
 }
@@ -3164,25 +3158,21 @@ func (b *runtimeRegistry) clearCloseStateAtGen(h *runtimeConn, id string, expect
 	})
 }
 
-// setSessionManualTitle updates h's cached row title after session.rename succeeds so list reads reflect it immediately
-// without waiting for the runtime's next asynchronous runtime.sessions push.
+// setSessionManualTitle updates h's cached row title immediately after session.rename succeeds.
 func (h *runtimeConn) setSessionManualTitle(id, title string) {
 	if h == nil || id == "" || title == "" {
 		return
 	}
 	h.mu.Lock()
-	defer h.mu.Unlock()
-	h.setSessionManualTitleLocked(id, title)
+	h.sessions = runtimeextras.SetRowManualTitle(h.sessions, id, title)
+	h.mu.Unlock()
 }
 
-func (h *runtimeConn) setSessionManualTitleLocked(id, title string) {
-	for i := range h.sessions {
-		if h.sessions[i].SessionID == id {
-			next := slices.Clone(h.sessions)
-			next[i].Title, next[i].TitleManual, next[i].TitleSource = title, true, proto.TitleSourceManual
-			h.sessions = next
-			return
-		}
+func (h *runtimeConn) clearSessionQueueIfUnchanged(id string, gen uint64) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.sessionsGen.Load() == gen {
+		h.sessions, _ = runtimeextras.ClearRowQueue(h.sessions, id)
 	}
 }
 
@@ -3359,15 +3349,6 @@ func (b *runtimeRegistry) unlistedDesktopByPrefixLocked(id string) (runtimeID st
 	return "", false, false
 }
 
-func (b *runtimeRegistry) listedDesktopPeersByPrefix(id string) []runtimePeerGen {
-	if b == nil || id == "" {
-		return nil
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.listedDesktopPeersByPrefixLocked(id)
-}
-
 func (b *runtimeRegistry) listedDesktopPeersByPrefixLocked(id string) []runtimePeerGen {
 	var out []runtimePeerGen
 	for _, h := range b.conns {
@@ -3410,15 +3391,6 @@ func (b *runtimeRegistry) desktopPeerSummary(id string) (hasPreHello, unlistedSi
 		}
 	}
 	return hasPreHello, total == 1 && unlistedSingle, total > 1, unlistedLabel
-}
-
-func (b *runtimeRegistry) desktopMemRev() uint64 {
-	if b == nil {
-		return 0
-	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	return b.desktopMembershipRev
 }
 
 func (b *runtimeRegistry) desktopProbeSnapshot(id string) (peers []runtimePeerGen, memRev uint64, awayLabel string, ok bool) {

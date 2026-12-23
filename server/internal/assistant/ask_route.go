@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -108,22 +109,7 @@ type escalatedCard struct {
 	whyOwner string
 	inApp    bool
 }
-type persistedEscalatedCard struct {
-	Todo     string    `json:"todo,omitempty"`
-	At       time.Time `json:"at"`
-	Explicit bool      `json:"explicit,omitempty"`
-	Level    string    `json:"level,omitempty"`
-	Key      string    `json:"key,omitempty"`
-	WhyOwner string    `json:"why_owner,omitempty"`
-	InApp    bool      `json:"in_app,omitempty"`
-}
-type persistedEscalatedState struct {
-	IDs          map[string]persistedEscalatedCard `json:"ids,omitempty"`
-	Fingerprints map[string]time.Time              `json:"fingerprints,omitempty"`
-}
-
-// maxDialogChoices is how many of a terminal dialog's choices its text names (the bot's card shows as many buttons).
-const maxDialogChoices = 8
+type persistedEscalatedState = cardburst.EscalatedSnapshot
 
 // escalatedKeep bounds how long an escalated card is remembered unanswered (it expired, was cancelled or its node went).
 const (
@@ -165,49 +151,33 @@ func (s *Service) ensureEscalatedLoaded(ctx context.Context) {
 	if s.askUp.fingerprints == nil {
 		s.askUp.fingerprints = map[string]time.Time{}
 	}
-	for id, c := range stored.IDs {
-		if now.Sub(c.At) <= escalatedKeep {
-			if _, exists := s.askUp.escalated[id]; !exists {
-				// Persisted entries from earlier builds predate Explicit/InApp and came from ringAsks.
-				explicit := c.Explicit || !c.InApp && (c.Level != "" || c.Key != "" || c.WhyOwner != "" || c.Todo != "")
-				s.askUp.escalated[id] = escalatedCard{todo: c.Todo, at: c.At, explicit: explicit, level: c.Level, key: c.Key, whyOwner: c.WhyOwner, inApp: c.InApp}
-			}
-		}
-	}
-	for fp, at := range stored.Fingerprints {
-		if now.Sub(at) <= escalatedFPKeep {
-			if _, exists := s.askUp.fingerprints[fp]; !exists {
-				s.askUp.fingerprints[fp] = at
-			}
-		}
-	}
+	cardburst.RestoreEscalated(stored, now, escalatedKeep, escalatedFPKeep,
+		func(id string) bool { _, ok := s.askUp.escalated[id]; return ok },
+		func(id, todo string, at time.Time, explicit bool, level, key, whyOwner string, inApp bool) {
+			s.askUp.escalated[id] = escalatedCard{todo: todo, at: at, explicit: explicit, level: level, key: key, whyOwner: whyOwner, inApp: inApp}
+		},
+		func(fp string) bool { _, ok := s.askUp.fingerprints[fp]; return ok },
+		func(fp string, at time.Time) { s.askUp.fingerprints[fp] = at },
+	)
 	s.askUp.loaded = true
 }
 func (s *Service) snapshotEscalatedLocked(now time.Time) persistedEscalatedState {
-	for id, c := range s.askUp.escalated {
-		if now.Sub(c.at) > escalatedKeep {
-			delete(s.askUp.escalated, id)
-		}
-	}
-	for fp, at := range s.askUp.fingerprints {
-		if now.Sub(at) > escalatedFPKeep {
-			delete(s.askUp.fingerprints, fp)
-		}
-	}
-	snap := persistedEscalatedState{}
-	if len(s.askUp.escalated) > 0 {
-		snap.IDs = make(map[string]persistedEscalatedCard, len(s.askUp.escalated))
-		for id, c := range s.askUp.escalated {
-			snap.IDs[id] = persistedEscalatedCard{Todo: c.todo, At: c.at, Explicit: c.explicit, Level: c.level, Key: c.key, WhyOwner: c.whyOwner, InApp: c.inApp}
-		}
-	}
-	if len(s.askUp.fingerprints) > 0 {
-		snap.Fingerprints = make(map[string]time.Time, len(s.askUp.fingerprints))
-		for fp, at := range s.askUp.fingerprints {
-			snap.Fingerprints[fp] = at
-		}
-	}
-	return snap
+	return cardburst.PruneAndSnapshotEscalated(now, escalatedKeep, escalatedFPKeep, len(s.askUp.escalated), len(s.askUp.fingerprints),
+		func(keep func(string, string, time.Time, bool, string, string, string, bool) bool) {
+			for id, c := range s.askUp.escalated {
+				if !keep(id, c.todo, c.at, c.explicit, c.level, c.key, c.whyOwner, c.inApp) {
+					delete(s.askUp.escalated, id)
+				}
+			}
+		},
+		func(keep func(string, time.Time) bool) {
+			for fp, at := range s.askUp.fingerprints {
+				if !keep(fp, at) {
+					delete(s.askUp.fingerprints, fp)
+				}
+			}
+		},
+	)
 }
 func (s *Service) saveEscalatedAsks(ctx context.Context, snap persistedEscalatedState) {
 	st := s.store()
@@ -250,23 +220,52 @@ func (s *Service) wasEscalated(ctx context.Context, ix proto.Interaction) bool {
 	return ok
 }
 
-// terminalQuestion is a parsed ordinary choice: a question with plain options and nothing about a command, a warning
-func terminalQuestion(ix proto.Interaction) bool {
-	d := ix.Dialog
-	if !supervisedScreen(ix) || d.Command != "" || d.Warning != "" || d.Risk != "" || d.Deadline != "" || d.DeadlineAction != "" {
+// The owner's own cards by what they say (ownercard), and a node's shell card whose command only reads (shellread).
+func userApproval(ix proto.Interaction) string                 { return ownercard.Approval(ix) }
+func permissionClass(ix proto.Interaction) proto.DecisionClass { return ownercard.PermissionClass(ix) }
+func readOnlyCommand(ix proto.Interaction) bool                { return shellread.PermissionCard(ix) }
+func userScreen(ix proto.Interaction) string                   { return ownercard.Screen(ix) }
+func supervisedScreen(ix proto.Interaction) bool               { return ownercard.SupervisedScreen(ix) }
+func safeScreenDialog(ix proto.Interaction) bool               { return ownercard.SafeScreenDialog(ix) }
+
+// screenTrustedStartup reports hub-verified startup trust for ix: the session already runs with
+// bypassPermissions enabled or inside a directory covered by tasks.trust.
+func (s *Service) screenTrustedStartup(ctx context.Context, ix proto.Interaction, live *proto.Session) bool {
+	if ix.Kind != proto.IxScreen || ix.MachineID == "" || ix.SessionID == "" {
 		return false
 	}
-	return userScreen(ix) == ""
+	machine := s.canonical(ix.MachineID)
+	var sess proto.Session
+	hasSess := false
+	if live != nil {
+		sess, hasSess = *live, true
+	} else if c, ok := s.nodeSession(machine, ix.SessionID); ok {
+		sess, hasSess = c, true
+	} else if c, ok := s.session(ctx, machine, ix.SessionID); ok {
+		sess, hasSess = c, true
+	}
+	if hasSess && sess.PermissionMode == proto.ModeBypass {
+		return true
+	}
+	cwd := strings.TrimSpace(ix.Cwd)
+	if cwd == "" && hasSess {
+		cwd = strings.TrimSpace(sess.Cwd)
+	}
+	if cwd == "" {
+		return false
+	}
+	covered := s.trustCover(ctx)
+	return covered(trustFolderKey(PlanTask{Machine: machine, Cwd: cwd})) ||
+		covered(trustFolderKey(PlanTask{Machine: machine, Cwd: cwd, Readonly: true}))
 }
 
-// The owner's own cards by what they say (ownercard), and a node's shell card whose command only reads (shellread).
-func userApproval(ix proto.Interaction) string                     { return ownercard.Approval(ix) }
-func permissionClass(ix proto.Interaction) proto.DecisionClass     { return ownercard.PermissionClass(ix) }
-func readOnlyCommand(ix proto.Interaction) bool                    { return shellread.PermissionCard(ix) }
-func userScreen(ix proto.Interaction) string                       { return ownercard.Screen(ix) }
-func screenDecisionClass(ix proto.Interaction) proto.DecisionClass { return ownercard.ScreenClass(ix) }
-func supervisedScreen(ix proto.Interaction) bool                   { return ownercard.SupervisedScreen(ix) }
-func safeScreenDialog(ix proto.Interaction) bool                   { return ownercard.SafeScreenDialog(ix) }
+func (s *Service) userScreenFor(ctx context.Context, ix proto.Interaction) string {
+	return ownercard.ScreenForTrusted(ix, s.screenTrustedStartup(ctx, ix, nil))
+}
+
+func (s *Service) screenDecisionClassFor(ctx context.Context, sess proto.Session, ix proto.Interaction) proto.DecisionClass {
+	return ownercard.ScreenClassForTrusted(ix, s.screenTrustedStartup(ctx, ix, &sess))
+}
 
 // dedicatedTaskWorkspaceCard resolves the Persona to-do owning the dedicated
 func (s *Service) dedicatedTaskWorkspaceCard(ctx context.Context, ix proto.Interaction) (Todo, bool) {
@@ -301,7 +300,7 @@ func (s *Service) cardTask(ctx context.Context, ix proto.Interaction) (Todo, boo
 
 // ownerTurnQuestion is an Agent question the owner answers on the spot. They started this turn, and no open Persona
 func (s *Service) ownerTurnQuestion(ctx context.Context, ix proto.Interaction) bool {
-	if !agentQuestionForOwner(ix) {
+	if !ownercard.AgentQuestionForOwner(ix) {
 		return false
 	}
 	if s.openTaskSupervises(ctx, ix) {
@@ -325,39 +324,6 @@ func (s *Service) claimOwnerTurnQuestion(ix proto.Interaction) bool {
 	return true
 }
 
-// agentQuestionForOwner is a question the owner can answer in the conversation: a hook AskUserQuestion, or the same
-func agentQuestionForOwner(ix proto.Interaction) bool {
-	if secretOrForm(ix) || ix.Private || ix.OutwardWrite || ix.OwnerProposal || ix.ApprovalBatchID != "" {
-		return false
-	}
-	switch ix.Kind {
-	case proto.IxQuestion:
-		return ix.ToolName != "ask_user" && len(ix.Questions) > 0
-	case proto.IxScreen:
-		return ownerQuestionScreen(ix)
-	default:
-		return false
-	}
-}
-
-// ownerQuestionScreen is a parsed terminal question with nothing about a command. Folder trust, bypass permissions
-func ownerQuestionScreen(ix proto.Interaction) bool {
-	d := ix.Dialog
-	if d == nil || strings.TrimSpace(d.Command) != "" || d.Risk == screen.RiskDelete {
-		return false
-	}
-	for _, o := range d.Options {
-		label := strings.ToLower(strings.TrimSpace(o.Label))
-		if label == "yes, i trust this folder" || label == "yes, allow external imports" {
-			return false
-		}
-		if label == "yes, i accept" && strings.Contains(d.Detail+" "+d.Question, "Bypass Permissions mode") {
-			return false
-		}
-	}
-	return supervisedScreen(ix)
-}
-
 // openTaskSupervises reports whether an open Persona task supervises machine/session. A failure to load the tasks
 func (s *Service) openTaskSupervises(ctx context.Context, ix proto.Interaction) bool {
 	if ix.MachineID == "" || ix.SessionID == "" {
@@ -378,45 +344,9 @@ func (s *Service) openTaskSupervises(ctx context.Context, ix proto.Interaction) 
 	}
 }
 
-// terminalQuestionText is the question and its choice labels, as plain text in the
-func terminalQuestionText(ix proto.Interaction) string {
-	d := ix.Dialog
-	choices := make([]string, 0, len(d.Options))
-	for _, o := range d.Options {
-		if o.Kind == "" && o.Label != "" {
-			choices = append(choices, clip(oneLine(o.Label), 60))
-			if len(choices) == maxDialogChoices {
-				break
-			}
-		}
-	}
-	question := clip(oneLine(d.Question), 300)
-	if d.Command != "" {
-		question += " · $ " + clip(oneLine(d.Command), 300)
-	}
-	if d.Warning != "" {
-		question += " · ⚠ " + clip(oneLine(d.Warning), 160)
-	}
-	if len(choices) == 0 {
-		return question
-	}
-	return question + " · " + strings.Join(choices, " / ")
-}
-
 // routable: ix is a card a supervisor can decide on or pass up. Unparsed
 func routable(ix proto.Interaction) bool {
-	if orcaOwnerItemCard(ix) || len(ix.Fields) > 0 {
-		return false
-	}
-	switch ix.Kind {
-	case proto.IxQuestion:
-		return len(ix.Questions) > 0 && (ix.ToolName != "ask_user" || questionOwnerSource(ix) == "") && asksForInput(ix)
-	case proto.IxPermission, proto.IxPlan:
-		return true
-	case proto.IxScreen:
-		return supervisedScreen(ix)
-	}
-	return false
+	return cardpolicy.Routable(ix, asksForInput(ix))
 }
 
 // supervisorConversation identifies supervising sessions. Their ordinary internal
@@ -432,8 +362,8 @@ func (s *Service) askLadder(ctx context.Context, ix proto.Interaction) (ladder [
 	if cfg.Main == "" || sid == "" || ix.Private {
 		return nil, "", "", false
 	}
-	if ownerAuthLinkQuestion(ix) {
-		return nil, "", "", false // external login / OAuth / SSO authorization links go straight to the owner
+	if s.hardOwnerOnlyDirect(ctx, ix) {
+		return nil, "", "", false // hard owner-only cards go straight to the owner
 	}
 	// The asker is never a rung of its own card: a card that would wait on its own conversation (it supervises its
 	defer func() {
@@ -569,6 +499,16 @@ func ownerAuthLinkQuestion(ix proto.Interaction) bool {
 
 // routeAsk sends new card ix to its supervisor instead of the user (announce); false when it is not one to route.
 func (s *Service) routeAsk(ix proto.Interaction) bool {
+	if !ix.Private {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		direct := s.hardOwnerOnlyDirect(ctx, ix)
+		if direct {
+			s.tellDirectOwner(ctx, ix)
+			cancel()
+			return true
+		}
+		cancel()
+	}
 	if s.activeInternalCard(ix) {
 		return s.handNonOwnerCard(ix)
 	}
@@ -644,6 +584,10 @@ func (s *Service) repeatToOwner(ix proto.Interaction) {
 
 // signalAsk tells conversation to that task todo's card ix (step: the rung it reached) waits for it: in its turn at its
 func (s *Service) signalAsk(todo, to string, ix proto.Interaction, step int) {
+	if s.relays.setup.Unreachable().Has(to) { // as relayChainCard (#38697)
+		go s.askTick(time.Now())
+		return
+	}
 	var machine string
 	held := time.Time{}
 	s.fleet.mu.Lock()
@@ -772,6 +716,8 @@ func (s *Service) routedTo(id, self string, main bool) (string, bool) {
 
 // askTick moves each card held past askHoldFor one rung up, to the next conversation. The time a card has spent with
 func (s *Service) askTick(now time.Time) {
+	s.supervise.askTickMu.Lock()
+	defer s.supervise.askTickMu.Unlock()
 	type up struct {
 		todo, to string
 		ix       proto.Interaction
@@ -781,12 +727,25 @@ func (s *Service) askTick(now time.Time) {
 	var ups, reminds []up
 	var chained []chainUp
 	var standalone, rehand []proto.Interaction
-	toUser := map[string][]string{}
+	type ownerCandidate struct {
+		id, todo string
+		ix       proto.Interaction
+		parked   bool
+	}
+	var ownerCandidates []ownerCandidate
+	toUser, toOwner := map[string][]string{}, map[string][]string{}
+	dead, why := s.relays.setup.Unreachable(), i18n.T(s.lang(context.Background()), "assistant-supervisors.unreachable")
 	s.fleet.mu.Lock()
 	for id, p := range s.fleet.interactions {
 		r := p.route
-		if r == nil || p.claimed || p.ix.Kind == proto.IxScreen {
-			continue // A terminal question stays with its supervisor until an explicit escalation.
+		if r == nil || p.claimed {
+			continue
+		}
+		// A rung whose conversation takes no message is passed at once; with none left to go to, the owner decides (#38697).
+		if dead.Has(r.at()) && !cardpolicy.RungLeft(r.step, len(r.ladder), r.onChain, r.parked, func(i int) bool { return dead.Has(r.ladder[i]) }) {
+			p.ix.Delegate = cardpolicy.WithOwnerReason(p.ix.Delegate, why)
+			toOwner[cmp.Or(r.todo, r.work)] = append(toOwner[cmp.Or(r.todo, r.work)], id) // a chain card's task, as routedTo has it
+			continue
 		}
 		if !r.standaloneUntil.IsZero() {
 			if !now.Before(r.standaloneUntil) && now.Before(p.ix.ExpiresAt) {
@@ -797,6 +756,10 @@ func (s *Service) askTick(now time.Time) {
 			continue
 		}
 		if len(r.ladder) == 0 {
+			if p.ix.Kind == proto.IxScreen {
+				// Terminal questions stay with their supervisor until explicit escalation; never hand to user.
+				continue
+			}
 			if s.internalCard(p.ix) {
 				p.route = nil
 				p.ix.Delegating = false
@@ -811,7 +774,7 @@ func (s *Service) askTick(now time.Time) {
 		if !release {
 			// cardpolicy pauses a busy rung's hold, and moves an idle, failed or nearly expired undelivered chain
 			shown := r.onChain && r.delivered || !r.onChain && r.shownInTurn()
-			action := cardpolicy.AskCardHold(now, r.held, r.since, p.ix.ExpiresAt, r.onChain, shown, r.busyLocked(s), r.deliveryFailedAt.Equal(r.held), askHoldFor, askBusyMax)
+			action := cardpolicy.AskCardHold(now, r.held, r.since, p.ix.ExpiresAt, r.onChain, shown, r.busyLocked(s), r.deliveryFailedAt.Equal(r.held), dead.Has(r.at()), askHoldFor, askBusyMax)
 			if action != cardpolicy.HoldMove {
 				if action == cardpolicy.HoldPause {
 					r.since = now
@@ -827,6 +790,21 @@ func (s *Service) askTick(now time.Time) {
 			}
 			continue
 		}
+		if !r.parked && r.step+1 < len(r.ladder) {
+			r.step++
+			r.since, r.held, r.delivered, r.wakeInFlight = now, now, false, false
+			reason := fmt.Sprintf("not handled in %v", askHoldFor)
+			if release {
+				reason = "its supervisor needs the user"
+			}
+			ups = append(ups, up{r.todo, r.at(), p.ix, r.step, reason})
+			continue
+		}
+		if !p.ix.Private && cardpolicy.MayBeHardOwnerOnly(p.ix) {
+			r.since, r.held, r.delivered, r.wakeInFlight = now, now, false, false
+			ownerCandidates = append(ownerCandidates, ownerCandidate{id: id, todo: r.todo, ix: p.ix, parked: r.parked})
+			continue
+		}
 		if r.parked {
 			r.since, r.held = now, now
 			if r.reminders < askRemindMax {
@@ -835,21 +813,38 @@ func (s *Service) askTick(now time.Time) {
 			}
 			continue
 		}
-		r.step++
-		r.since, r.held, r.delivered, r.wakeInFlight = now, now, false, false
-		if to := r.at(); to != "" {
-			reason := fmt.Sprintf("not handled in %v", askHoldFor)
-			if release {
-				reason = "its supervisor needs the user"
-			}
-			ups = append(ups, up{r.todo, to, p.ix, r.step, reason})
-			continue
-		}
 		// Past its last rung: back to the task's supervisor, not the user, and kept there.
 		r.step, r.reminded, r.parked, r.reminders = 0, true, true, 1
+		r.since, r.held, r.delivered, r.wakeInFlight = now, now, false, false
 		reminds = append(reminds, up{r.todo, r.ladder[0], p.ix, 1, ""})
 	}
 	s.fleet.mu.Unlock()
+	if len(ownerCandidates) > 0 {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		for _, c := range ownerCandidates {
+			if s.hardOwnerOnlyDirect(ctx, c.ix) {
+				s.stampHardOwnerClass(ctx, c.ix)
+				s.workEvent(c.ix.MachineID, c.ix.SessionID, "ask_owner_fallback", map[string]any{"id": c.id, "todo": c.todo, "kind": c.ix.Kind})
+				toUser[c.todo] = append(toUser[c.todo], c.id)
+				continue
+			}
+			s.fleet.mu.Lock()
+			if p := s.fleet.interactions[c.id]; p != nil && !p.claimed && p.route != nil && len(p.route.ladder) > 0 {
+				r := p.route
+				if c.parked {
+					if r.reminders < askRemindMax {
+						r.reminders++
+						reminds = append(reminds, up{r.todo, r.at(), p.ix, r.reminders, ""})
+					}
+				} else {
+					r.step, r.reminded, r.parked, r.reminders = 0, true, true, 1
+					reminds = append(reminds, up{r.todo, r.ladder[0], p.ix, 1, ""})
+				}
+			}
+			s.fleet.mu.Unlock()
+		}
+	}
 	for _, u := range ups {
 		s.logf("ask %s: %s, up to %s", u.ix.ID, u.reason, u.to)
 		s.signalAsk(u.todo, u.to, u.ix, u.step)
@@ -861,6 +856,10 @@ func (s *Service) askTick(now time.Time) {
 	for todo, ids := range toUser {
 		s.logf("asks %v of task %s: no supervisor holds them, to the user", ids, todo)
 		s.ringAsks(todo, ids, nil, escalation{})
+	}
+	for todo, ids := range toOwner {
+		s.logf("asks %v of task %q: no conversation they could go to takes messages, to the user", ids, todo)
+		s.ringAsks(todo, ids, nil, escalation{level: assistantwire.LevelP1}) // recorded as an escalation, as repeatToOwner does
 	}
 	for _, ix := range rehand {
 		if !s.handNonOwnerCard(ix) {
@@ -1013,16 +1012,7 @@ type escalation struct {
 	held                 bool
 }
 
-// quietPushWhys are the why_owner values whose escalation still pushes in low-distraction mode: what cannot be undone, what other
-var quietPushWhys = []string{whyIrreversible, whyVisible, whyOnlyOwnerKnow}
-
-// escalateLevel is the push level of an escalation that says why the owner must decide (why_owner) and whether the
-func escalateLevel(why string, p0 bool) string {
-	if p0 || slices.Contains(quietPushWhys, why) {
-		return assistantwire.LevelP0
-	}
-	return assistantwire.LevelP1
-}
+func escalateLevel(why string, p0 bool) string { return cardburst.EscalateLevel(why, p0) }
 
 // askEscalateArgs is what ask_escalate is called with, checked and trimmed (parseAskEscalateArgs).
 type askEscalateArgs struct {
@@ -1286,10 +1276,35 @@ func (s *Service) deliverAttribution(ctx context.Context, ix proto.Interaction, 
 	return sent, err
 }
 
+func (s *Service) planApprovalMode(ix proto.Interaction) string {
+	if ix.Kind != proto.IxPlan {
+		return proto.ModeDefault
+	}
+	s.fleet.mu.Lock()
+	ro, prevMode := s.sessionPlanStateLocked(ix.MachineID, ix.SessionID)
+	s.fleet.mu.Unlock()
+	var livePerm string
+	for _, m := range []string{ix.MachineID, s.canonical(ix.MachineID)} {
+		if sess, ok := s.nodeSession(m, ix.SessionID); ok && m != "" {
+			ro = ro || sess.ReadOnlyReason != ""
+			livePerm = cmp.Or(livePerm, sess.PermissionMode)
+		}
+	}
+	return cardanswer.ResolvePlanMode(ix.PlanThen, prevMode, livePerm, ro)
+}
+func (s *Service) sessionPlanStateLocked(machine, sid string) (bool, string) {
+	for _, m := range []string{machine, s.canonical(machine)} {
+		if cur := s.fleet.prev[m][sid]; m != "" && sid != "" && (cur.ReadOnly || cur.LastNonPlanMode != "") {
+			return cur.ReadOnly, cur.LastNonPlanMode
+		}
+	}
+	return false, ""
+}
+
 // answeredApproval records a supervisor decision; its result reports whether the attribution reached the runtime.
 func (s *Service) answeredApproval(ctx context.Context, todo, self string, ix proto.Interaction, allow bool, reason string) (bool, error) {
 	actor := s.cardAnswerActor(ctx, ix, self)
-	r := cardreceipt.Approval(s.lang(ctx), ix.Kind == proto.IxPlan, actor, allow, reason, autonomy.SanitizeSupervisorApprovalReason(reason))
+	r := cardreceipt.ApprovalForMode(s.lang(ctx), ix.Kind == proto.IxPlan, actor, allow, s.planApprovalMode(ix), reason, autonomy.SanitizeSupervisorApprovalReason(reason))
 	sent, err := s.resolveAttributed(ctx, ix, r, false, allow)
 	if err != nil {
 		return false, err
