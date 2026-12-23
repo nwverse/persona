@@ -82,6 +82,35 @@ describe("@ an Agent beyond the loaded page (#39500)", () => {
     expect(host.textContent).not.toContain(t("runtime-search.searching"));
   });
 
+  it("shows an archived Agent only for a typed query and after the live ones, whether the page holds it or the hub found it", async () => {
+    const shelved = row("shelved", { title: "Weather backup", archived: true, updated_at: "2026-11-20T12:30:00Z" });
+    const oldShelved = row("old-shelved", { title: "Weather log", archived: true, updated_at: "2026-10-02T09:00:00Z" });
+    LISTED.push(shelved);
+    try {
+      await act(async () => { await runtimeSessions.load(); });
+      act(() => root.render(<Composer draftKey="laptop/here" placeholder="" mention={SOURCE} onSend={async () => true} />));
+      await type("@");
+      expect(options().join("|")).not.toContain("Weather backup");
+      await type("@weather");
+      expect(options()).toEqual([expect.stringContaining("Weather app redesign"), expect.stringContaining("Weather backup")]);
+      await wait(300);
+      // the hub ranks the archived one higher; the panel puts it after the live find, as it does the rows it holds
+      await act(async () => answer!({
+        sessions: [oldShelved, OLDER],
+        search_hits: { [key(oldShelved)]: { score: 99 }, [key(OLDER)]: { score: 85 } },
+        has_more: false, revision: "r1", total: 2,
+      }));
+      expect(options()).toEqual([
+        expect.stringContaining("Weather app redesign"),
+        expect.stringContaining("Weather backup"),
+        expect.stringContaining("Weather station notes"),
+        expect.stringContaining("Weather log"),
+      ]);
+    } finally {
+      LISTED.pop();
+    }
+  });
+
   it("asks nothing for a path typed after @", async () => {
     act(() => root.render(<Composer draftKey="laptop/here" placeholder="" mention={SOURCE} onSend={async () => true} />));
     await type("@src/");

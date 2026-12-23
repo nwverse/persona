@@ -16,7 +16,7 @@ import type { FsListing } from "../../../lib/files";
 import { stateOf } from "../../../lib/format";
 import { rowKey } from "../../../lib/child-sessions";
 import { displayTitle } from "../../../lib/mentions";
-import { browseTarget, byPrefix, EMPTY_SESSION_LIMIT, foldSearch, nameMatches, otherSessions, pageSessions, rankMentionSessions, relPath, sessionDetail, sessionQuote } from "../../../lib/mentions-panel";
+import { browseTarget, byPrefix, EMPTY_SESSION_LIMIT, foldSearch, isMentionSessionFinished, nameMatches, otherSessions, pageSessions, rankMentionSessions, relPath, sessionDetail, sessionQuote } from "../../../lib/mentions-panel";
 import { useHubAgentSearch, type HubAgentFind, type HubAgentSearch } from "../../palette/hub-agent-search";
 import { HubSearchStatus, hubSearchLine } from "../../palette/HubSearchStatus";
 import { machineWithHub } from "../../../lib/mesh";
@@ -320,9 +320,10 @@ function useMentionRowsCore(
           });
         }
         // the hub's finds the page does not hold, matched by the hub already (a row the page holds and the panel left
-        // out stays out)
+        // out stays out); finished and archived ones last, as the panel ranks the rows it holds
         const held = new Set(candidateSessions.map((s) => rowKey(s.machine_id, s.session_id)));
-        for (const { s } of hubFinds) {
+        const done = (s: Session) => isMentionSessionFinished(s);
+        for (const { s } of [...hubFinds.filter((f) => !done(f.s)), ...hubFinds.filter((f) => done(f.s))]) {
           const key = rowKey(s.machine_id, s.session_id);
           if (s.assistant || s.deleted || held.has(key) || `${s.machine_id}/${s.session_id}` === source.self) continue;
           held.add(key);
