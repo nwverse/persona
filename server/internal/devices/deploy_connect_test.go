@@ -32,7 +32,7 @@ type buildNode struct {
 	updates int
 	rows    []proto.Session
 	onList  func(context.Context) ([]proto.Session, error)
-	onStart func() // session.start answers once this returns
+	onStart func() // a call that puts an Agent up (putsAgentUp) answers once this returns
 }
 
 func (n *buildNode) dial(context.Context) (net.Conn, error) {
@@ -48,6 +48,9 @@ func (n *buildNode) dial(context.Context) (net.Conn, error) {
 			n.updates++
 		}
 		n.mu.Unlock()
+		if putsAgentUp(method) && onStart != nil {
+			onStart()
+		}
 		switch method {
 		case "node.info":
 			return info, nil
@@ -64,10 +67,6 @@ func (n *buildNode) dial(context.Context) (net.Conn, error) {
 				rows = []proto.Session{}
 			}
 			return map[string]any{"sessions": rows}, nil
-		case "session.start":
-			if onStart != nil {
-				onStart()
-			}
 		case "node.update.begin":
 			return map[string]any{"id": "update-one", "offset": 0}, nil
 		}

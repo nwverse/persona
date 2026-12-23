@@ -156,9 +156,9 @@ type Machine struct {
 	// deployIdleSkip: set while an automatic update of a node that cannot hand over waits for its machine to be idle
 	// (deploy.go waitAutoDeployIdle); a manual Redeploy closes it, and the run goes on at once.
 	deployIdleSkip chan struct{}
-	// startsOut counts this hub's session starts the node has yet to answer, a Resume included: no row of its list says
-	// one is under way (deploy_idle.go stdioRestartHolders).
-	startsOut atomic.Int64
+	// startsOut counts the calls that start or bring back a session (putsAgentUp) the node has yet to answer: no row of
+	// its list says one is under way. startsBegun counts every one there was (deploy_idle.go stdioRestartHolders).
+	startsOut, startsBegun atomic.Int64
 	// deployNotice: the last target a failed automatic update was told to the owner for (deploy_notice.go), under its
 	// own lock: deciding reads and writes the Store.
 	deployNotice deployNoticeState

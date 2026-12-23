@@ -488,16 +488,48 @@ func TestAutoUpdateWaitsWhileAnInterruptedRowIsInDoubt(t *testing.T) {
 	}
 }
 
-// A Resume the node has yet to answer holds the update: the session's row still reads as stopped, and the reconnect
-// would cut the call before its message is typed. The update goes once the node has answered.
-func TestAutoUpdateWaitsForAResumeUnderWay(t *testing.T) {
+// A call that brings a session back holds the update until the node answers it: the session's row still reads as
+// stopped, and the reconnect would cut the call before its message is typed.
+func TestStoppedRowBeingResumedHoldsTheRestart(t *testing.T) {
+	const says = "1 session is being started or resumed"
+	for _, method := range []string{"session.start", "session.a2a.wake", "session.fork", "panes.agent", codexTakeover.commitMethod, proto.ClaudeTakeoverCommit} {
+		t.Run(method, func(t *testing.T) {
+			answer := make(chan struct{})
+			_, m, n, _ := stdioMachineWith(t, t.Context(), false, []proto.Session{stoppedRow("0123456789abcdef")})
+			n.mu.Lock()
+			n.onStart = func() { <-answer }
+			n.mu.Unlock()
+			done := make(chan error, 1)
+			go func() { done <- m.call(t.Context(), method, map[string]any{"session_id": "0123456789abcdef"}, nil) }()
+			eventually(t, 5*time.Second, "the call at the node", func() bool { return n.seen(method) > 0 })
+			if holders, err := m.stdioRestartHolders(t.Context()); err != nil || !holders.busy() || holders.describe().text != says {
+				t.Errorf("before the answer: %+v %v", holders, err)
+			}
+			close(answer)
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			if holders, err := m.stdioRestartHolders(t.Context()); err != nil || holders.busy() {
+				t.Errorf("after the answer: %+v %v", holders, err)
+			}
+			// Begun and answered while the node made its list: the list may not show it yet.
+			n.setOnList(func(context.Context) ([]proto.Session, error) {
+				n.setOnList(nil)
+				return []proto.Session{stoppedRow("0123456789abcdef")}, m.call(t.Context(), method, map[string]any{}, nil)
+			})
+			if holders, err := m.stdioRestartHolders(t.Context()); err != nil || holders.describe().text != says {
+				t.Errorf("answered during the list: %+v %v", holders, err)
+			}
+		})
+	}
+}
+
+// The update itself waits for it, and goes once the node has answered.
+func TestAutoUpdateGoesOnceAResumeIsAnswered(t *testing.T) {
 	ctx, shutdown := context.WithCancel(context.Background())
 	defer shutdown()
-	logs := &benchLog{}
 	answer := make(chan struct{})
-	_, m, n, calls := stdioMachineWith(t, ctx, false, []proto.Session{stoppedRow("0123456789abcdef")}, func(d *Devices, _ *Machine) {
-		d.logf = func(f string, a ...any) { logs.add(fmt.Sprintf(f, a...)) }
-	})
+	_, m, n, calls := stdioMachineWith(t, ctx, true, busyRows)
 	n.mu.Lock()
 	n.onStart = func() { <-answer }
 	n.mu.Unlock()
@@ -506,20 +538,18 @@ func TestAutoUpdateWaitsForAResumeUnderWay(t *testing.T) {
 		done <- m.call(ctx, "session.start", map[string]any{"resume_session_id": "0123456789abcdef"}, nil)
 	}()
 	eventually(t, 5*time.Second, "the Resume at the node", func() bool { return n.seen("session.start") > 0 })
-	holders, err := m.stdioRestartHolders(ctx)
-	if err != nil || !holders.busy() || holders.describe().text != "1 session is being started or resumed" {
-		t.Fatalf("during the Resume: %+v %v", holders, err)
-	}
+	n.mu.Lock()
+	n.rows = []proto.Session{stoppedRow("0123456789abcdef")}
+	n.mu.Unlock()
+	waitAskedAgain(t, n, calls)
 	if got := len(sshCalls(t, calls)); got != 0 {
-		t.Fatalf("the build was sent (%d ssh calls)", got)
+		t.Fatalf("the build was sent during the Resume (%d ssh calls)", got)
 	}
 	close(answer)
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
-	if holders, err := m.stdioRestartHolders(ctx); err != nil || holders.busy() {
-		t.Fatalf("after the Resume: %+v %v", holders, err)
-	}
+	eventually(t, 5*time.Second, "the build sent once the Resume was answered", func() bool { return len(sshCalls(t, calls)) > 0 })
 }
 
 // A wait whose holders stay the same is logged again now and then: it has no time limit.

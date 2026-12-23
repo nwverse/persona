@@ -126,7 +126,8 @@ func taskExecutionCall(method string, params any) bool {
 
 // callWithSnapshot leaves a successful call's actual RPC attempt in snapshot, including after a wait or retry.
 func (m *Machine) callWithSnapshot(ctx context.Context, method string, params any, out any, snapshot *sessionSnapshot) (err error) {
-	if devicewire.IsSessionStart(method) {
+	if putsAgentUp(method) {
+		m.startsBegun.Add(1)
 		m.startsOut.Add(1)
 		defer m.startsOut.Add(-1)
 	}

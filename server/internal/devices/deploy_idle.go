@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -47,12 +48,13 @@ func (m *Machine) nodeUpdateBusy(ctx context.Context, handoff bool) (bool, error
 // So does a start or Resume the node has yet to answer: the restart would cut the call, and a resumed session's row
 // still reads as stopped meanwhile.
 func (m *Machine) stdioRestartHolders(ctx context.Context) (updateHolders, error) {
+	begun := m.startsBegun.Load()
 	list, err := m.listForUpdate(ctx, false)
 	if err != nil {
 		return updateHolders{}, err
 	}
-	// Read after the list: a start answered by now has its Agent in its own terminal, or a row that says it starts.
-	h := updateHolders{unread: list.unread, starts: int(m.startsOut.Load())}
+	// One begun while the node made its list counts even if answered by now: that list may be too old to show it.
+	h := updateHolders{unread: list.unread, starts: int(max(m.startsOut.Load(), m.startsBegun.Load()-begun))}
 	if list.unread {
 		return h, nil // its rows are not evidence of anything
 	}
@@ -69,6 +71,15 @@ func (m *Machine) stdioRestartHolders(ctx context.Context) (updateHolders, error
 	}
 	h.own = list.ownBusy != nil && *list.ownBusy
 	return h, nil
+}
+
+// putsAgentUp: method has the node start an Agent, or bring a stopped session back, before it answers.
+func putsAgentUp(method string) bool {
+	switch method {
+	case "session.a2a.wake", "session.fork", "panes.agent", codexTakeover.commitMethod, proto.ClaudeTakeoverCommit:
+		return true
+	}
+	return devicewire.IsSessionStart(method)
 }
 
 // updateHolders is what holds the automatic update of a node that cannot hand over, by kind. The zero value is nothing:
