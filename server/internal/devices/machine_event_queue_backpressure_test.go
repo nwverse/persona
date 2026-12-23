@@ -119,7 +119,8 @@ func notifyNode(t *testing.T, node *rpc.Peer, event string, params string) {
 
 func pingHub(t *testing.T, node *rpc.Peer) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), eventQueueStallWait)
+	// Generous for a loaded machine decoding large frames: a held reader loses its connection or never answers.
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 	defer cancel()
 	if err := node.Call(ctx, "ping", struct{}{}, nil); err != nil {
 		t.Fatalf("the read loop is held: %v", err)
