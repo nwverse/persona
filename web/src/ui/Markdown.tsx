@@ -29,7 +29,7 @@ import { ReplyPicturesContext } from "./reply-pictures-context";
 import { LocalImageRun, ReplyImagesRun, useReplyImages } from "./reply-images-lazy";
 import { AssistantCard, CARD_LANGUAGES, CardItem } from "./AssistantCard";
 import { assistantBlocks, cardTooLarge, type AssistantBlock } from "../lib/assistant-card-text";
-import { MachinePathLink, openPathRef, pathHref, prefixGlyph, textPaths, writtenText } from "./PathLinks";
+import { MachinePathLink, openPathRef, pathHref, prefixGlyph, textPaths, useFileLabel, writtenText } from "./PathLinks";
 import { bareSessionLabel, conversationPrefix, sessionTarget, type SessionTarget } from "./session-links";
 import { linkify, normalizeMath, hasMath } from "./markdown-syntax";
 import { usePathLinks } from "../lib/path-presence";
@@ -144,7 +144,7 @@ function Link({ href, children, mid, cwd, line, title: hover, detected, readOnly
   const path = mid && href && !sessionLink ? resolveRef(cwd ?? "", href) : "";
   const targetLine = line ?? (path && href ? linkLine(href) : undefined);
   if (path && mid && !readOnly && MD_LINK_PATH.test(path)) {
-    return <MarkdownReviewLink mid={mid} cwd={cwd} path={path} targetLine={targetLine} hover={hover} detected={detected} sourceSession={activeAssistantSid}>{children}</MarkdownReviewLink>;
+    return <MarkdownReviewLink mid={mid} cwd={cwd} path={path} address={href!} targetLine={targetLine} hover={hover} detected={detected} sourceSession={activeAssistantSid}>{children}</MarkdownReviewLink>;
   }
   if (mid && href && path) {
     return <MachinePathLink mid={mid} cwd={cwd} path={href} line={targetLine} sid={activeAssistantSid} title={hover} detected={detected} readOnly={readOnly}>{children}</MachinePathLink>;
@@ -258,6 +258,7 @@ function MarkdownReviewLink({
   mid,
   cwd,
   path,
+  address,
   targetLine,
   hover,
   detected,
@@ -266,7 +267,9 @@ function MarkdownReviewLink({
 }: {
   mid: string;
   cwd?: string;
+  /** The file, resolved in `cwd`; `address` is the link's own, as written. */
   path: string;
+  address: string;
   targetLine?: number;
   hover?: string;
   detected?: boolean;
@@ -276,6 +279,7 @@ function MarkdownReviewLink({
   const externalReviewOn = useStore((s) => s.conn === "online" && s.loaded && s.features.includes("modules") && s.features.includes("module.external-review"));
   const [pop, setPop] = useState(false);
   const [mounted, setMounted] = useState(false);
+  const { marked, label } = useFileLabel({ mid, cwd, path: address, detected, children });
   const anchorRef = useRef<HTMLAnchorElement>(null);
   const timer = useRef(0);
   const touchRef = useRef(false);
@@ -303,7 +307,7 @@ function MarkdownReviewLink({
         href={pathHref(mid, cwd, path, targetLine)}
         title={pop ? undefined : hover}
         aria-label={detected ? hover : undefined}
-        className={detected ? "path-link" : undefined}
+        className={marked ? "path-link" : undefined}
         data-path={path}
         target="_blank"
         rel="noreferrer noopener"
@@ -336,7 +340,7 @@ function MarkdownReviewLink({
           if (e.key === "Escape") closeNow();
         }}
       >
-        {children}
+        {label}
       </a>
       {mounted && (
         <MarkdownReviewPopover
