@@ -45,6 +45,29 @@ const key = (el: Element, k: string) => act(() => el.dispatchEvent(new KeyboardE
 const settle = () => act(() => new Promise((r) => setTimeout(r, 0)));
 
 describe("QueuePanel row actions", () => {
+  it("returns to its own preview editor after deleting a queued message", async () => {
+    const { registerPreviewEditor } = await import("../../lib/dock-focus");
+    vi.stubGlobal("matchMedia", (query: string) => ({ matches: query.includes("fine"), addEventListener() {} }));
+    vi.mocked(api).mockResolvedValue({ queue: session.queued });
+    render(<>
+      <textarea data-composer-input="" />
+      <div>
+        <div data-composer-top=""><QueuePanel session={session} draftKey="qp-preview" canEdit /></div>
+        <div data-composer-input="" tabIndex={0} />
+      </div>
+    </>);
+    const edit = vi.fn();
+    const unregister = registerPreviewEditor(host.querySelector<HTMLElement>("div[data-composer-input]")!, edit);
+    try {
+      click(within(0, "[data-queue-delete]"));
+      await settle();
+      expect(edit).toHaveBeenCalledTimes(1);
+    } finally {
+      unregister();
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("keeps unconfirmed rows reviewable and hides only the next unsent input on Send now", async () => {
     const runtime: Session = {
       ...session, agent: "agy", source_kind: "runtime", capabilities: { queue_edit: true, queue_send_now: true },
@@ -946,19 +969,28 @@ describe("QueuePanel status, always-visible Send now and photo thumbnails (#1087
       expect(img.src).toContain("sig=v1.test");
       expect(img.src).not.toContain("token=");
 
-      // first error: fall back to inline file download
+      const thumb = () => rows()[0].querySelector<HTMLImageElement>("[data-queue-photo-thumb]")!;
+      // first error: the same thumbnail signed again (#39379), then the inline file download
       errorImg(img);
       await settle();
-      const inlineImg = rows()[0].querySelector<HTMLImageElement>("[data-queue-photo-thumb]")!;
+      expect(thumb().src).toContain("/file/thumb?");
+      errorImg(thumb());
+      await settle();
+      const inlineImg = thumb();
       expect(inlineImg.src).toContain("/file/download?");
       expect(inlineImg.src).toContain("inline=1");
       expect(inlineImg.src).toContain("sig=v1.test");
 
-      // second error: fall back gracefully to photo icon
+      // the download fails too and the file is gone (the probe's 404): fall back gracefully to photo icon
+      vi.stubGlobal("fetch", vi.fn(async () => new Response("", { status: 404 })));
       errorImg(inlineImg);
+      await settle();
+      errorImg(thumb());
+      await settle();
       expect(rows()[0].querySelector("[data-queue-photo-thumb]")).toBeNull();
       expect(rows()[0].querySelector("[data-queue-photo-fallback] svg")).not.toBeNull();
     } finally {
+      vi.unstubAllGlobals();
       resetSignedURLCache();
     }
   });

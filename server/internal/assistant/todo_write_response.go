@@ -9,8 +9,9 @@ import (
 )
 
 type todoWriteResponse struct {
-	Todo *Todo `json:"todo,omitempty"`
-	OK   bool  `json:"ok,omitempty"`
+	Todo          *Todo                            `json:"todo,omitempty"`
+	OK            bool                             `json:"ok,omitempty"`
+	CloseWarnings []assistantwire.TodoCloseBlocker `json:"close_warnings,omitempty"`
 	assistantwire.TodoWriteDelta
 }
 
@@ -74,6 +75,9 @@ func (s *Service) projectTodoWriteWindow(ctx context.Context, obs *todoWriteObse
 		return nil, todoProjection{}, err
 	}
 	p := s.projectTodoRows(ctx, rows, obs.now, s.todoSupersededFor(rows, obs.now), obs.cfg, true)
+	if p.taskListErr != nil {
+		return nil, todoProjection{}, p.taskListErr
+	}
 	applyTodoProjection(rows, p)
 	return rows, p, p.err
 }

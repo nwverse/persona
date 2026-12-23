@@ -866,13 +866,15 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		}
 	}
 	if ledger {
-		var ownerResultChanged, curOpen bool
+		var ownerResultChanged, curOpen, carryFindings bool
 		var followUpErr error
 		var coverTargetErr error
 		var guard func(Todo) bool
-		if structuredDrop || selectorsResolved || a.FollowUpTodoID != "" || coverReg.targetID != "" || verdict == reviewParked || verdict == reviewAccepted || verdict == reviewCancelled {
+		if restartUserCheck || structuredDrop || selectorsResolved || a.FollowUpTodoID != "" || coverReg.targetID != "" || verdict == reviewParked || verdict == reviewAccepted || verdict == reviewCancelled {
 			guard = func(cur Todo) bool {
 				curOpen = cur.DoneAt == nil
+				carryFindings = restartUserCheck && curOpen && cur.Supervision.state(cur) == reviewUserCheck &&
+					cur.Supervision.Investigation != nil && cur.Supervision.Investigation.current(cur, cur.Supervision)
 				if structuredDrop {
 					if findingErr = validateFindingDropOptions(cur, decision.Options, time.Time{}); findingErr != nil {
 						return false
@@ -1071,6 +1073,9 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 				r.Reason, r.Link = strings.TrimSpace(a.Reason), validWebURL(a.Link)
 			}
 			reviewedAt = r.At
+			if carryFindings && (verdict == reviewNeedsUser || verdict == reviewParked) {
+				v.Investigation.RestartAt = reviewedAt
+			}
 			v.applyChecks(checks, r.At, "supervisor:"+self)
 			if verdict == reviewNeedsUser {
 				r.DecisionKey = intent.Key()
@@ -1466,11 +1471,11 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		if held && escalates && s.supervisionRoleOf(ctx, v.Supervisor).IsLeader() {
 			if wake, ok := s.directionWakeCheck(ctx, self, t.ID, time.Now()); ok && wake.OnlyHeldDecisionLeft() && s.markAskMainTold(ctx, t.ID) {
 				heldMainTold = true
-				s.escalateToMain(ctx, self, t, v.Round, cmp.Or(conclusion.Headline, conclusion.Reason, note), decision.Recommend, true, false)
+				s.escalateToMain(ctx, self, t, v.Round, conclusion.AskedAt, cmp.Or(conclusion.Headline, conclusion.Reason, note), decision.Recommend, true, false)
 			}
 		}
-		if !held && escalates {
-			s.escalateToMain(ctx, self, t, v.Round, cmp.Or(conclusion.Headline, conclusion.Reason, note), decision.Recommend, false, false)
+		if !held && escalates && !carded {
+			s.escalateToMain(ctx, self, t, v.Round, conclusion.AskedAt, cmp.Or(conclusion.Headline, conclusion.Reason, note), decision.Recommend, false, false)
 		}
 		// A recommendation is also pushed to their phone, whose OK takes it (todo_ask.go), with the bot on or off. The hub
 		// taking the push does not say a device got it, nor that the app shows its OK: without a card the supervisor still

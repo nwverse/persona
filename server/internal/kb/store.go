@@ -22,6 +22,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/kbwire"
+	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 	"github.com/nwverse/persona/server/internal/textfmt"
@@ -378,6 +379,22 @@ type Store struct {
 	indexMu        sync.Mutex
 	indexRequested atomic.Uint64
 	indexWritten   uint64 // requests covered by the last successful render, under indexMu
+	// mutationVersion advances on every store mutation so short-TTL read caches invalidate immediately.
+	mutationVersion atomic.Uint64
+}
+
+// MutationVersion returns the store's monotonic write counter for cache invalidation.
+func (s *Store) MutationVersion() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.mutationVersion.Load()
+}
+
+func (s *Store) bumpMutationVersion() {
+	if s != nil {
+		s.mutationVersion.Add(1)
+	}
 }
 
 func NewStore(dir string) (*Store, error) {
@@ -387,7 +404,10 @@ func NewStore(dir string) (*Store, error) {
 		}
 	}
 	s := &Store{Dir: dir}
+	s.meta.configureFromEnv()
 	s.itemMeta.configureFromEnv()
+	s.projectList.configureFromEnv()
+	s.peopleList.configureFromEnv()
 	if err := s.recoverRecordings(); err != nil {
 		return nil, err
 	}
@@ -750,6 +770,28 @@ func (s *Store) PutSummary(kind, id, text string) error {
 	return s.putSummary(kind, id, text, false)
 }
 
+// Match only explicit main-chat headers. A date or time alone may be part of the update.
+var personaLogPrefix = lazyre.New(`^(?:(?:(?:\d{4}-)?\d{2}-\d{2}[ T])?\d{2}:\d{2} · )?Persona · `)
+
+// sanitizeLogBody keeps the text in one column so guest readers can reject ambiguous legacy lines.
+func sanitizeLogBody(source, line string) string {
+	body := strings.Join(strings.Fields(line), " ")
+	if source == "Persona" {
+		for {
+			prefix := personaLogPrefix.FindString(body)
+			if prefix == "" {
+				break
+			}
+			body = body[len(prefix):]
+		}
+	}
+	// Adjacent separators share a space, so one pass can miss every other dot.
+	for strings.Contains(body, logSep) {
+		body = strings.ReplaceAll(body, logSep, " — ")
+	}
+	return clip(body, 200)
+}
+
 // AppendLog adds a line to a project's timeline (its time in the archive's zone).
 func (s *Store) AppendLog(slug string, at time.Time, source, line string) error {
 	return s.appendProjectLog(slug, at, source, line, "")
@@ -781,7 +823,7 @@ func (s *Store) appendProjectLog(slug string, at time.Time, source, line, opID s
 	timestamp := at.In(zone).Format("2006-01-02 15:04")
 	if opID == "" {
 		changed = true
-		return appendFile(path, logHeader(zone), fmt.Sprintf("- %s · %s · %s\n", timestamp, source, oneLine(line)))
+		return appendFile(path, logHeader(zone), fmt.Sprintf("- %s · %s · %s\n", timestamp, source, sanitizeLogBody(source, line)))
 	}
 	record := keyedProjectLogRecord(source, line, opID)
 	changed, err = appendKeyedProjectLog(path, logHeader(zone), timestamp, record)
@@ -1127,6 +1169,9 @@ func (s *Store) PruneBySource(now time.Time, textDays int, attachmentDays func(s
 		}
 	}
 	removed += s.sweepAttachmentPoolLocked(livePool)
+	if removed > 0 {
+		s.bumpMutationVersion()
+	}
 	return removed
 }
 

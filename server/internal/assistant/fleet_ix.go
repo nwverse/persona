@@ -26,7 +26,9 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/fleetview"
 	"github.com/nwverse/persona/server/internal/assistant/larkfamily"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
+	"github.com/nwverse/persona/server/internal/assistant/mcpdedup"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
+	"github.com/nwverse/persona/server/internal/assistant/ownercard"
 	"github.com/nwverse/persona/server/internal/assistant/screencard"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -218,7 +220,7 @@ func (s *Service) holdUnroutedInternalAgentCard(ix proto.Interaction, reason str
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	if !s.internalAgentReviewExpected(ctx, ix) {
+	if ix.ToolName != cardAskUser && !s.internalAgentReviewExpected(ctx, ix) {
 		return false
 	}
 	src := s.inputCardSource(ix, false)
@@ -233,6 +235,7 @@ func (s *Service) holdUnroutedInternalAgentCard(ix proto.Interaction, reason str
 	shown := p.ix
 	s.fleet.mu.Unlock()
 	s.show(shown)
+	s.releaseUnreviewed(ix.ID)
 	s.workEvent(ix.MachineID, ix.SessionID, "ask_internal_unavailable", map[string]any{
 		"id": ix.ID, "source": src, "reason": reason,
 	})
@@ -454,12 +457,13 @@ func (s *Service) show(ix proto.Interaction) {
 // ending the id would take it off the hub. cardTell keeps a newer card's tell from coming between the check and the
 // end told here; it is not fleet.mu, since a tell is a write on the hub's connection.
 func (s *Service) tellCard(ix proto.Interaction) {
+	s.fleet.told.Card(toldHost{s}, ix.MachineID, fleetinventory.CardTodos([]proto.Interaction{ix}, s.sessionRuns))
 	s.fleet.cardTell.Lock()
 	defer s.fleet.cardTell.Unlock()
 	if !screencard.CurrentOccurrence(ix, s.pendingIx) {
 		return // do not publish a late announcement for a withdrawn screen
 	}
-	if err := s.hub.Tell(assistantwire.EventFleetInteraction, assistantwire.FleetInteraction{Interaction: ix}); err != nil {
+	if err := s.hub.Tell(assistantwire.EventFleetInteraction, assistantwire.FleetInteraction{Interaction: ix, Titles: ix.Titles}); err != nil {
 		return // the hub did not get it: nothing of it to take back (its handshake gets the pending cards again)
 	}
 	held := func() bool {
@@ -689,6 +693,9 @@ func (s *Service) waitInteractionReadyResult(ctx context.Context, ix proto.Inter
 }
 
 func (s *Service) waitRegisteredInteraction(ctx context.Context, ix proto.Interaction, prepared *approvaldurable.Prepared, registered func(*pending)) (proto.Resolution, error) {
+	if err := mcpdedup.StartCodeApproval(ctx); err != nil {
+		return proto.Resolution{}, err
+	}
 	// The node may send its first request while FleetUp is still restoring the last manager's cards.
 	// Do not let that recovery cancel a card this process is about to persist.
 	if s.fleetOn() {
@@ -711,7 +718,7 @@ func (s *Service) waitRegisteredInteraction(ctx context.Context, ix proto.Intera
 	}
 	// A Just me turn's card, the node's or the manager's own (ask_user, a confirmation): pushed without its content,
 	// never to Lark or a channel (meeting_justme.go).
-	ix.Private = ix.Private || s.justMeNow(ix.MachineID, ix.SessionID)
+	ix.Private = ix.Private || s.meetingHooks().JustMeNow(ix.MachineID, ix.SessionID)
 	ix = s.resolveInteractionSessionTitle(ctx, ix)
 	if ix.CreatedAt.IsZero() && prepared != nil {
 		ix.CreatedAt = time.Now().UTC()
@@ -969,6 +976,7 @@ func (s *Service) waitRegisteredInteraction(ctx context.Context, ix proto.Intera
 	if registered != nil {
 		registered(p)
 	}
+	mcpdedup.ReportCodeApproval(ctx, ix)
 	if prepared != nil && prepared.OneShot && !s.fleetOn() {
 		s.publish(context.WithoutCancel(ctx))
 		defer s.publish(context.WithoutCancel(ctx))
@@ -1924,7 +1932,7 @@ func (s *Service) tellPendingInteractions(ctx context.Context) {
 	defer s.fleet.cardTell.Unlock()
 	s.fleet.cardEnd.Lock()
 	defer s.fleet.cardEnd.Unlock()
-	s.hub.Tell(assistantwire.EventFleetInteractions, assistantwire.FleetInteractions{Interactions: s.pendingDisplayInteractions(ctx)})
+	s.hub.Tell(assistantwire.EventFleetInteractions, fleetinventory.TellCards(s.pendingDisplayInteractions(ctx)))
 }
 
 func (s *Service) tellResolved(done assistantwire.FleetResolved) {
@@ -2184,6 +2192,9 @@ func (s *Service) askHub(ctx context.Context, ix proto.Interaction) (proto.Resol
 		return s.waitInteraction(ctx, s.ownCard(ctx, ix))
 	}
 	if ix.Kind == proto.IxPermission && !ix.OwnerProposal && len(ix.ToolInput) > 0 {
+		if answer, planned, err := ownercard.PlanCardAnswer(ctx, ix); planned {
+			return answer, err
+		}
 		if book, ok := newOwnerActionBook(s.store()); ok {
 			granted, err := book.Consume(ctx, ix.MachineID, ix.SessionID, ix.ToolName, ix.ToolInput)
 			if err != nil {

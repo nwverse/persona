@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/infotagcap"
 	"github.com/nwverse/persona/server/internal/assistant/sceneuse"
 	"github.com/nwverse/persona/server/internal/assistant/spacestore"
 	"github.com/nwverse/persona/server/internal/assistant/trackdispatch"
@@ -68,6 +69,12 @@ const (
 )
 
 var infoCategories = []string{categoryHealth, categoryFinance, categoryRelationships, categoryEmotion, categoryLegalID}
+
+// normalCategories are cats as the manager keeps them: known ones only, each once, in order. ok is false when one was
+// not a known category (it is left out). The tagging normalizes the same way, on the list its Host hands over.
+func normalCategories(cats []string) (out []string, ok bool) {
+	return infotagcap.Normalize(cats, infoCategories)
+}
 
 // validCategories: every one of cats is a known information category.
 func validCategories(cats []string) bool {
@@ -313,6 +320,7 @@ func (s *Service) invalidateTracks(slug, kind string) {
 		}
 	}
 	r.mu.Unlock()
+	s.fleet.told.RulesChanged(toldHost{s})
 }
 
 // trackEntryOf is the registered track slug, archived or not.
@@ -328,6 +336,12 @@ func (s *Service) trackEntryOf(ctx context.Context, slug string) (trackEntry, bo
 	return trackEntry{}, false
 }
 
+// trackFocus is the registered track entry's default categories and effective tag focus.
+func (s *Service) trackFocus(ctx context.Context, space string) ([]string, []string, bool) {
+	e, ok := s.trackEntryOf(ctx, space)
+	return e.DefaultCategories, e.Config.TagFocus, ok
+}
+
 // trackPolicy is the policy of track space, from what its information carries at least: the main space's (none) has
 // every switch off, a registered track's (archived or not) follows its default categories (the health space's, health,
 // turns every switch on), and a slug the registry does not know is taken for sensitive (strictPolicy).
@@ -340,6 +354,11 @@ func (s *Service) trackPolicy(ctx context.Context, space string) TrackPolicy {
 		return policyOf(infoUse{SourceTrack: space})
 	}
 	return e.policy()
+}
+
+// denyMainRead: space's track keeps its conversations' pages from the main conversation (TrackPolicy.DenyMainRead).
+func (s *Service) denyMainRead(ctx context.Context, space string) bool {
+	return s.trackPolicy(ctx, space).DenyMainRead
 }
 
 func (e trackEntry) policy() TrackPolicy {
