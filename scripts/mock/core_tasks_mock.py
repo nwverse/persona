@@ -45,7 +45,7 @@ ANSWER = os.environ.get("MOCK_CORE_TASKS_ANSWER", "")
 SEARCH = os.environ.get("MOCK_CORE_TASKS_SEARCH", "") != "off"
 REFUSE = os.environ.get("MOCK_CORE_TASKS_SEARCH", "") == "refuse"
 BLOCKERS = os.environ.get("MOCK_TASK_BLOCKERS", "")
-MANY = int(os.environ.get("MOCK_CORE_TASKS_MANY", "0") or 0)
+MANY = int(os.environ.get("MOCK_CORE_TASKS_MANY", "0")) if os.environ.get("MOCK_CORE_TASKS_MANY", "").isdigit() else 0
 READS = {"pages": 0, "not_modified": 0, "later_pages": 0}
 # When each first page was asked for (epoch seconds), for /mock/core-tasks-reads?log=1.
 FIRST_PAGES = []
@@ -232,7 +232,7 @@ def _tag(value):
 def _paged_list(h, req, shown, counts):
     """The list as the hub pages it (MOCK_CORE_TASKS_MANY): newest first, `limit` 1-200, an offset cursor, a weak ETag per
     page (304 for it) and the whole list's revision in X-Persona-Tasks-Revision."""
-    rows = sorted(shown, key=lambda t: (t["updated_at"], t["id"]), reverse=True)
+    rows = sorted(shown, key=lambda t: (t.get("updated_at") or t.get("created_at") or "", t["id"]), reverse=True)
     try:
         limit = max(1, min(200, int((req.query.get("limit") or ["50"])[0])))
     except ValueError:
@@ -271,7 +271,7 @@ def _churn(h, req, hub):
         except ValueError:
             return int(default)
 
-    rounds, ms = number("n", "20"), number("ms", "4000")
+    rounds, ms = max(0, number("n", "20")), max(0, number("ms", "4000"))
 
     def run():
         for i in range(rounds):
@@ -453,7 +453,8 @@ def register(d):
            "MOCK_TASK_BLOCKERS=1: a task blocked by another, with titles, and a waiting one; =before: as a hub before #26743")
     d.help("MOCK_CORE_TASKS_MANY=<n> with MOCK_CORE_TASKS=1: n more tasks, the list paged as the hub pages it (limit up to 200, "
            "next_cursor, a weak ETag per page, X-Persona-Tasks-Revision); GET /mock/core-tasks-churn?n=&ms= touches one each "
-           "round and pushes todos; GET /mock/core-tasks-reads[?reset=1] counts the list reads")
+           "round and pushes todos; GET /mock/core-tasks-mark touches one and pushes once; "
+           "GET /mock/core-tasks-reads[?log=1][&reset=1] counts the list reads")
     d.help("MOCK_CORE_TASKS_REVIEW=1 with MOCK_TASK_BLOCKERS=1 and MOCK_TURN_CHANGES=1: report links, "
            "in-memory workspace reclaim and /mock/core-tasks-review request log")
     # The route exists in both modes: with Core Tasks off it emulates a hub
