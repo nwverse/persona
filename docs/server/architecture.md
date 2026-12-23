@@ -1630,15 +1630,17 @@ freezes and the rolling-upgrade gates — is recorded in
   the loop that rings a missed matter once more and then pushes and reminds, `urgent_call.go`, `urgent_call_loop.go`
   and `urgent_call_tool.go` moved with the codemod (`server/scripts/assistant_extract/urgentcall.map` has the replay
   command). Its state (the loop's wake-up) is the component's, held by the `Service` in one field in its place; the
-  root reaches it through `s.urgentcall()` (`urgentcall_wire.go`, with its `Host` over `platform.Base` and
-  `platform.Routes`), which makes it on first use. What the component asks of the rest stays behind the `Host` in
-  narrow words (whether a text or its track is redacted, the main conversation a test call rings for, the call's card
-  source, the hub's ring), so no root type is in its signatures; `BusHub.CallRing` stays in the wire file as a method
-  of the root's hub client. The owner's "what counts as urgent" list in `persona_settings` stays in
-  `urgent_call_rules.go`, because it is built from the settings tool's own types. The review meeting's call words the
-  calls share (its why, its review, how long it may last) moved into the component; the appointments adapter
-  uses them there. The root's integration tests stay in the root while they ring through a `Service`, and run
-  the loop's due steps, start from the default settings and count the day's matters through `hooks.go`; the live
+  root reaches it through `s.urgentcall()`, whose construction and narrow root ports live in
+  `urgent_call_rules.go`; `kernel/assembly` supplies the `Host` over `platform.Base` and `platform.Routes` and
+  registers its routes, `urgent_call` tool and background loop through `kernel/seam`. What the component asks of the
+  rest stays behind the `Host` in narrow function ports (whether a text or its track is redacted, the main
+  conversation a test call rings for, the call's card source, the hub's ring), so no root type is in its signatures;
+  `BusHub.CallRing` lives in `bus.go` as a method of the root's hub client. The owner's "what counts as urgent" list
+  in `persona_settings` stays in `urgent_call_rules.go`, because it is built from the settings tool's own types. The
+  review meeting's call words the calls share (its why, its review, how long it may last) moved into the component;
+  the appointments adapter uses them there. The root's integration tests stay in the root while they ring through a
+  `Service`, and run the loop's due steps, start from the default settings and count the day's matters through
+  `hooks.go`; the live
   judge's cases and checks (`urgentcall/testdata/judge/urgent_call.json`) and the owner-quote table, which need no
   root production code, are the component's own. No file of #19908's lane changed.
 - **The agent naming component** is `assistant/agentnaming` (#7891): the background pass that names a coding Agent's
@@ -1662,8 +1664,9 @@ freezes and the rolling-upgrade gates — is recorded in
   and guard, `owner_style_samples.go` and `outbound_tone.go` moved with the codemod
   (`server/scripts/assistant_extract/ownerstyle.map` has the replay command). The tone adaptation's model and its cap on
   adaptations in flight are the component's state, so the `Service` loses two fields for one; the root reaches it
-  through `s.ownerstyle()` (`ownerstyle_wire.go`, with its `Host` over `platform.Base` and `platform.Routes`), which
-  makes it on first use. The pure helpers the two files shared with the rest of the root moved down first (a message's
+  through `s.ownerstyle()` (`inbox_visibility.go`), which makes it on first use. `kernel/assembly` supplies its `Host`
+  over `platform.Base` and `platform.Routes`, and registers the tone route through `kernel/seam`. The pure helpers the
+  two files shared with the rest of the root moved down first (a message's
   target and a Lark chat's feed into `outboundvoice`, the own-device check and the answer-only error into `requestrole`,
   the raw `<at>` tag pattern into `outboundtext`), so the root's names for them are one-line forwarders. The inbox's
   side of owner style stays in the root, because it reads the inbox's book under its lock (the target an inbox item
@@ -1736,11 +1739,12 @@ freezes and the rolling-upgrade gates — is recorded in
   `conversations_switch.go` and the marks the automatic batches carry moved with the codemod
   (`server/scripts/assistant_extract/convswitch.map` has the replay command and the hand edits). Its book (the lock,
   the schedule and the idle `fresh_segment` rotation's cooldowns) is the component's, held by the `Service` in one
-  field in its place; the root reaches it through `s.convswitch()` (`convswitch_wire.go`, with its `Host` over
-  `platform.Base` and `platform.Routes`), which makes it on first use. What the book asks of the rest stays behind the
-  `Host` as values or single steps (the assistant's own machine rather than its settings, what a conversation runs on
-  now, the logical switch's refusal, whether a node link is down), and it reads the logical switch store as
-  `ports.LogicalSwitchStore`. The request a logical switch begins from moved down with it
+  field in its place; the root reaches it through `s.convswitch()`, whose construction and root ports live in
+  `logical_switch.go`. `kernel/assembly` supplies the `Host` over `platform.Base` and `platform.Routes` and registers
+  the batch and logical-switch routes together with the `conversations_switch` tool through `kernel/seam`. What the
+  book asks of the rest stays behind the `Host` as values or single steps (the assistant's own machine rather than its
+  settings, what a conversation runs on now, the logical switch's refusal, whether a node link is down), and it reads
+  the logical switch store as `ports.LogicalSwitchStore`. The request a logical switch begins from moved down with it
   (`convswitch.LogicalSwitchRequest`); the root keeps `logicalSwitchRequest` as an alias, so the logical switch and the
   direction clear read it as before. The root's automatic batches stay in the root (the usage-limit fallback, the
   cross-machine failover, the idle `fresh_segment` rotation and an existing Lark `/agent` conversation's runtime
@@ -1756,15 +1760,17 @@ freezes and the rolling-upgrade gates — is recorded in
   `GET /api/v1/assistant/search`, three files moved with the codemod (`server/scripts/assistant_extract/searchindex.map`
   has the replay command). Its state (the cursors, the retries, and the store and the reads a test fakes) is the
   component's, so the `Service`'s field holds one atomic pointer where it held the index; the root reaches it through
-  `s.searchIndex()` (`searchindex_wire.go`, with its `Host` over `platform.Base` and `platform.Routes`), which makes it
-  on first use, also for a `Service` a test builds as a literal. The `Host` asks for values (the conversations,
-  whether one is available or deleted, the deletion ledger read once per sweep, the machine, whether the store is
-  durable) and for the read side of the lock a deletion takes, not for the settings or the store's to-dos. The root
-  keeps what a deletion takes along besides the index (`finishDeletedConversation` in `conversation_delete.go`).
-  The command that empties the index lives in `managercli/database_commands.go` (`searchReindexCommand`, which reads
-  `hub.json` through `managerhost.ReadHubConfigAt`; the emptying itself moved on to `assistant/owndb`), and the
-  `searchKey` and `searchTitleOf` that `supervise_owner_result.go` and
-  `investigation_findings.go`, which #19908's lane owns, read unchanged. The root's integration tests of the index stay
+  `s.searchIndex()`, whose construction and deletion-ledger read live in `conversation_delete.go`, also for a
+  `Service` a test builds as a literal. `kernel/assembly` supplies the `Host` over `platform.Base` and
+  `platform.Routes` and registers the search route and sweep through `kernel/seam`. The `Host` asks for values (the
+  conversations, whether one is available or deleted, the deletion ledger read once per sweep, the machine, whether
+  the store is durable) and for the read side of the lock a deletion takes, not for the settings or the store's
+  to-dos. The root keeps what a deletion takes along besides the index (`finishDeletedConversation` in
+  `conversation_delete.go`). The command that empties the index lives in `managercli/database_commands.go`
+  (`searchReindexCommand`, which reads `hub.json` through `managerhost.ReadHubConfigAt`; the emptying itself moved on
+  to `assistant/owndb`). The `searchKey` in `durablehistory_wire.go` keeps the spelling
+  `supervise_owner_result.go` needs, and `searchTitleOf` in `investigation_findings.go` stays beside its only root
+  caller, so the files #19908's lane owns remain unchanged. The root's integration tests of the index stay
   in the root while they build a `Service`, and take its fakes, sweeps, reads, cursors, retries and lock through
   `hooks.go`; the tests that need no root production code are the component's own.
 - **The readiness component** is `assistant/readiness` (#7891): the main conversation's readiness (its machine,
@@ -1841,8 +1847,8 @@ freezes and the rolling-upgrade gates — is recorded in
   and its two routes. `notifications_log.go` moved by hand, along the names in
   `server/scripts/assistant_extract/notifylog.map`, whose header says why the codemod's rewrite does not fit: the log
   shares the `Service`'s `notifs` book with root code that stays. The book keeps the log's lock and records
-  (`notifylog_wire.go`), and `New` is handed both, because the delivery follow-ups (`push_delivery_followup.go`), the
-  owner quotes (`notifygate_wire.go`) and the snapshot's read (`notified_snapshot.go`) take the same lock, the
+  (`notifylog_wire.go`), and `New` is handed both, because the delivery follow-ups (`push_delivery_followup.go`)
+  and the snapshot's read (`notified_snapshot.go`) take the same lock, the
   follow-ups mark records in place, and a test of #19908's lane reads the records; the log's own state (what it read,
   the acknowledged and reopened runs, the early delivery failures and the lock-free view) is the component's, so the
   `Service` gains no field. The root reaches it through `s.notifyLog()`, with its `Host` over `platform.Base` and
@@ -1964,11 +1970,12 @@ freezes and the rolling-upgrade gates — is recorded in
   cache (`persona_settings` `assistant.conversation_attention.v2`), the bounded scan of the conversation's tail that
   classifies a finished revision off the node's read loop (#16214), and the main row's decoration from the cached
   verdict. `conversation_attention.go` moved with the codemod (`server/scripts/assistant_extract/convattention.map`
-  has the replay command). The cache is the component's; the root reaches it through `s.conversationAttention()`
-  (`convattention_wire.go`, with its `Host` over `platform.Base` and `platform.SessionLookup`), which makes it on first
-  use in the `Service`'s own `convAttention` field, now an atomic pointer, so the move adds no field. The settings come
-  in as the two values the cache reads (the main conversation and its route's machine). `supervise_owner_result.go`
-  (#19908's lane) compiles unchanged through a one-line forwarder of the scan's page bound. The fan-out of
+  has the replay command). The cache is the component's; the root reaches it through `s.conversationAttention()`,
+  whose construction lives beside the session-list fan-out in `fleet_sessions.go` and makes it on first use in the
+  `Service`'s own `convAttention` atomic pointer. `kernel/assembly` supplies its `Host` over `platform.Base` and
+  `platform.SessionLookup` through narrow function ports. The settings come in as the two values the cache reads (the
+  main conversation and its route's machine). `supervise_owner_result.go` (#19908's lane) compiles unchanged through
+  the scan's page bound in `fleet_sessions.go`. The fan-out of
   `conversation_fanout.go` stays in the root: it reaches the relay book's types. The root's tests that run the scan
   through the session lists stay in the root and read a revision's verdict through `hooks.go`; the cache's, the
   scan's and the row decoration's own tests, which need no root production code, are the component's.
@@ -2154,15 +2161,18 @@ freezes and the rolling-upgrade gates — is recorded in
   run on a `platformtest.FakeBase`.
 - **The notify decision gate** is `assistant/notifygate` (#7891): the decision-rights gate that says which
   `notify_user` and `phone_notify` calls may ring the phone (an owner-subscribed scheduled or watch task, a one-time
-  `owner_quote` verified against the owner's own recent words, an uncapped P0), the same gate under push grading and
+  `owner_quote` verified against the owner's own recent words: a message they typed in the conversation, or their answer
+  on one of its `ask_user` cards as the card history records it, `card_answer_quote.go`), the same gate under push grading and
   attention mode for `phone_notify`, the conversations whose scheduled tasks are internal, the gate's arguments in the
   phone's `phone_notify` schema and the answer a held `phone_notify` gives. `notify_decision_gate.go` moved with the
   codemod (`server/scripts/assistant_extract/notifygate.map` has the replay command and the hand edits). It holds no
   state, so the `Service` gains no field: the root makes it at each use through `s.notifyGate()`
   (`notifygate_wire.go`, with its `Host` over `platform.Base`). Its `Host` asks in its own words, so no root type is
   in its signatures: the task a conversation was opened for rather than the origin book, the main and supervisor
-  conversations rather than the settings, and whether an owner quote was used up. The quotes used up stay in the
-  root, in the wire file, because they live on the notifications book under its lock (`notifylog_wire.go`).
+  conversations rather than the settings, and the one book of owner requests that rang (`quotes.go`'s `Quotes`, held by
+  the root's notifications book, `notifylog_wire.go`). A tool about to notify asks a `Reserving` gate: checking a
+  request and holding it is one step, so parallel calls that quote it cannot both ring, and the caller's deferred
+  `Release` gives it back unless the notice went out (`Use`).
   `card_layers.go`'s two card sources (its test parses that file by name) and `fleet_push.go`'s `reportLead` are
   handed to `New`, so none is copied. `fleet_tools.go` and `tools.go` compile unchanged through one-line forwarders
   in the wire file, and the schedule's adapter asks the component for the internal callers. The hub's low-distraction
@@ -2183,13 +2193,14 @@ freezes and the rolling-upgrade gates — is recorded in
   (`server/scripts/assistant_extract/infotag.map` has the replay command and the hand edits). It holds no state of its
   own: the kept answers with their failure book (`infotagcap`) and the turns waiting to be tagged (`infotagwait`) stay
   the `Service`'s fields, which its `Host` hands over, so the `Service` gains no field and `service.go` is not edited.
-  The root makes it at each use through `infoTagOf(s)` (`infotag_wire.go`, with its `Host` over `platform.Base` and
-  `platform.SessionLookup`). The `Host` asks in its own words: the categories the manager knows with their version, a
-  conversation's track, a track's floor and its focus (two values of the registry's entry rather than the entry), the
-  models and the two books. The root keeps its own normalization of categories (`normalCategories`, which a dozen of
-  its files call, `start.go` and `track_kinds.go` among them) and the uses of what was tagged (`info_use.go`);
-  `service.go` and `memory_assemble_entry.go` compile unchanged through one-line forwarders, in the wire file and
-  `info_use.go`'s `infoTagTurnStart`. The root's integration tests run the tagging through a whole `Service` and reach
+  The root makes it at each use through `infoTagOf(s)` (`info_use.go`), and `kernel/assembly` supplies its `Host` over
+  `platform.Base` and `platform.SessionLookup`. The `Host` asks in its own words: the categories the manager knows with
+  their version, a conversation's track, a track's floor and its focus (the registry entry's default categories and
+  tag focus), the models and the two books. The root keeps its own normalization of categories (`normalCategories`,
+  in `track_registry.go`, which a dozen of its files call, `start.go` and `track_kinds.go` among them) and the uses of
+  what was tagged (`info_use.go`). `service.go` calls the settled-turn entry in `info_use.go`, and
+  `memory_assemble_entry.go` names `infotag.CategoryStore` and `infotag.StoreTimeout` directly. The root's integration
+  tests run the tagging through a whole `Service` and reach
   the turn's budget and a direct tagging through `hooks.go`; the failure text and the budget's default are the
   component's own tests, on a `platformtest.FakeBase`.
 - **The next-message suggestion** is `assistant/suggestnext` (#7891): when a turn ends, the next step the agent's
@@ -2265,13 +2276,14 @@ freezes and the rolling-upgrade gates — is recorded in
   too. `extension_transcribe.go`, `meeting_transcribe_ext.go` and `meeting_transcribe_job.go` moved with the codemod
   (`server/scripts/assistant_extract/exttranscribe.map` has the replay command and the hand edits). It holds no state:
   the jobs running now stay the `Service`'s `extTr`, which its `Host` hands over, and the `Service`'s `extTr` and
-  `trans` keep their names, their types being the root's aliases of the component's `Jobs` and `Transcribers`, so the
-  `Service` gains no field and `service.go` is not edited. The root makes it at each use through `s.extTranscribe()`
-  (`exttranscribe_wire.go`, with its `Host` over `platform.Base`). The `Host` asks in its own words: the jobs, the
+  `trans` keep their names with the component's `Jobs` and `Transcribers` types, so the `Service` gains no field. The
+  root makes it at each use through `s.extTranscribe()` (`extensions.go`), and `kernel/assembly` supplies its `Host`
+  over `platform.Base`. The `Host` asks in its own words: the jobs, the
   contributions, and the contribution a job dials now (the meetings' choice's reference, so `Settings` stays out of
   it). The info probe's timeout is handed to `New` from `meeting_transcription_settings.go`, and the strict params
-  decode is a copy of `conversations_rpc.go`'s in `shared.go`. `bus.go`, `recording_host.go` and the dictation
-  socket's `Host` (`sockets.go`) call it through one-line forwarders in the wire file; archguard's bus guard reads the
+  decode is a copy of `conversations_rpc.go`'s in `shared.go`. `bus.go` reaches `Request` through the
+  `transcriptionRequest` entry in `extensions.go`; `recording_host.go` and the dictation socket's Host (`sockets.go`)
+  dial through the component directly. archguard's bus guard reads the
   component's `Request` as one more function `BusHub.request` hands the method to. The root's integration tests run
   the jobs through a whole `Service` on a fake contribution and reach a job's times and the jobs held through
   `hooks.go`; the calls' validation and the log's label are the component's own tests, on a `platformtest.FakeBase`.
@@ -2344,9 +2356,10 @@ freezes and the rolling-upgrade gates — is recorded in
   (`livecalls_wire.go`, with its `Host` over `platform.Base` and `platform.Routes`). Beyond those, the `Host` asks only
   for the apps' `live_calls` message, which the root's adapter builds and sends with the receiver `s`, where the hub's
   `TestBroadcastTypes` reads it; a device's name is the hub's `devices.describe`, through `AppCall`. `New` binds the
-  component's routes itself (`s.liveCallsOf().Routes()`), and `urgentcall_wire.go` compiles unchanged through a one-line
-  forwarder in the wire file (`reviewCallLive`). The root's `TestLiveReviewCall` answers a review call through the
-  urgent calls' state route on a whole `Service` and reads the registry through `hooks.go`; the registry and the routes
+  component's routes itself (`s.liveCallsOf().Routes()`), and the urgent-call assembly port reaches it through the
+  root's review-call callback in `urgent_call_rules.go`. The root's `TestLiveReviewCall` answers a review call through
+  the urgent calls' state route on a whole `Service` and reads the registry through `hooks.go`; the registry and the
+  routes
   are the component's own tests, on a `platformtest.FakeBase`.
 - **The saved places** are `assistant/savedplaces` (#7891, #1598): the places the user names (home, the office) with
   their coordinates and reminder radius, kept in the manager's settings (`assistant.places`), the routes the app adds,
@@ -2366,13 +2379,14 @@ freezes and the rolling-upgrade gates — is recorded in
   switch book, behind which the input waits. `models_lark_agent_existing.go` moved with the codemod
   (`server/scripts/assistant_extract/larkagentmodel.map` has the replay command, which runs after the commit that
   prepared the root's side, and the hand edits). It holds no state, so the root makes it at each use through
-  `s.larkAgentModel()` (`larkagentmodel_wire.go`, with its `Host` over `platform.Base`) and the `Service` gains no
-  field. Its `Host` asks in narrow words: whether a conversation is a Lark /agent one and whether its origin is the
-  unified larkx channel's (two reads of the origin book under its lock, which stay in the wire file), the execution
-  identity the node resolves for a launcher and whether it prepares a segment (rather than the logical switch's
-  target), what a conversation runs on now and the agent a session row runs (`logical_switch.go`'s, not copied), and
-  the models, the switch book and the logical send's model step. `start.go` and `logical_calls.go` compile unchanged,
-  through one-line forwarders and a constant in the wire file. The root's tests of it send through a whole `Service`
+  `s.larkAgentModel()` (`logical_switch.go`), `kernel/assembly` supplies its `Host` over `platform.Base`, and the
+  `Service` gains no field. Its `Host` asks in narrow words: whether a conversation is a Lark /agent one and whether
+  its origin is the unified larkx channel's (two reads of the origin book under its lock, which stay in `origins.go`),
+  the execution identity the node resolves for a launcher and whether it prepares a segment (rather than the logical
+  switch's target), what a conversation runs on now and the agent a session row runs (`logical_switch.go`'s, not
+  copied), and the models, the switch book and the logical send's model step. `start.go` calls the model steps on the
+  component directly, while the inherited-model key stays as a root constant in `logical_calls.go`. The root's tests
+  of it send through a whole `Service`
   (the model and conversation switch rigs), one of them queuing the switch through `hooks.go`; the component's own
   tests hold its decisions to a `platformtest.FakeBase`.
 - **Logical history's navigation reads** (#7891): a logical conversation's user-input previews and its window of

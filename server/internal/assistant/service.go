@@ -32,6 +32,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
 	"github.com/nwverse/persona/server/internal/assistant/clubagentread"
 	"github.com/nwverse/persona/server/internal/assistant/commandgate"
+	"github.com/nwverse/persona/server/internal/assistant/convattention"
 	"github.com/nwverse/persona/server/internal/assistant/convorganize"
 	"github.com/nwverse/persona/server/internal/assistant/convpins"
 	"github.com/nwverse/persona/server/internal/assistant/convproject"
@@ -40,6 +41,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/devicelist"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchguard"
 	"github.com/nwverse/persona/server/internal/assistant/exttools"
+	"github.com/nwverse/persona/server/internal/assistant/exttranscribe"
+	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
 	"github.com/nwverse/persona/server/internal/assistant/handoffstats"
 	"github.com/nwverse/persona/server/internal/assistant/healthtell"
 	"github.com/nwverse/persona/server/internal/assistant/hometerm"
@@ -82,6 +85,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/saved"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistant/screencard"
+	"github.com/nwverse/persona/server/internal/assistant/searchindex"
 	"github.com/nwverse/persona/server/internal/assistant/secondopinionadapt"
 	"github.com/nwverse/persona/server/internal/assistant/sessionauth"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
@@ -241,8 +245,8 @@ type Service struct {
 	channelPicture func(ctx context.Context, caller, rawURL string, size int) (*remoteimage.Image, error)
 	// inboxExt is what the extensions wrote for the Inbox, read at most once a minute (extension_context.go).
 	inboxExt inboxExtensionCache
-	// extTr are the extensions' transcription jobs running now (extension_transcribe.go).
-	extTr extTranscriptions
+	// extTr are the extensions' transcription jobs running now (extensions.go).
+	extTr exttranscribe.Jobs
 	// integrationReads is the owning extension manager's settings reader, installed before Run.
 	integrationReads integrationReads
 	// id is Options.ID: the manager this assistant is.
@@ -310,9 +314,9 @@ type Service struct {
 	}
 	// refs is the provider extensions' values for launcher keys that are references (launcher_secrets.go); nil: none.
 	refs models.LauncherSecrets
-	// trans reaches the transcription contributions (meeting_transcribe_ext.go): the extensions' when they offer it
-	// (SetExtensions); nil: none (tests).
-	trans              transcribers
+	// trans reaches the transcription contributions: the extensions' when they offer it (SetExtensions); nil: none
+	// (tests).
+	trans              exttranscribe.Transcribers
 	transcriptionReady transcriptionReadiness
 	dictationReady     dictationReadiness
 	dictationComp      dictationSocketRef // the dictation socket, made on first use (sockets.go)
@@ -382,8 +386,8 @@ type Service struct {
 	// inbox.triage / supervision_triage purpose. Tests inject deterministic verdicts and failures.
 	digestUrgencyModel jsonModel
 	driftChecks        driftCheckBook
-	// ownerstyleComponent is the owner style component (ownerstyle_wire.go: ownerstyle() reads it, and makes it for a
-	// Service a test builds as a literal): the tone adaptation's model and its cap on adaptations in flight.
+	// ownerstyleComponent is the owner style component (inbox_visibility.go: ownerstyle() reads it, and makes it for
+	// a Service a test builds as a literal): the tone adaptation's model and its cap on adaptations in flight.
 	ownerstyleComponent atomic.Pointer[ownerstyle.Component]
 
 	// kernel is the registry the modules register through (kernel/seam; seam_slots.go): sealed once New returns, it
@@ -465,7 +469,7 @@ type Service struct {
 	preempt          preemptBook                           // owner_preempt.go
 	tbriefs          taskBriefBook                         // task_brief.go
 	handoffs         todoHandoffRecordStore                // test store, used only when the manager has no database
-	search           searchIndexRef                        // searchindex_wire.go: the chat search index (internal/assistant/searchindex)
+	search           atomic.Pointer[searchindex.Component] // the chat search index (internal/assistant/searchindex)
 	// knowledge is the knowledge base (internal/assistant/knowledge; knowledge_wire.go). Only New builds one, and
 	// only through it is a Service's knowledge base reachable: a test that builds a zero-value Service{} and takes a
 	// path that reads the knowledge base (any kbGet, kbDir or kbWritable caller) wraps it in withKnowledge first
@@ -576,17 +580,17 @@ type Service struct {
 	devicesList   *devicelist.Cache[devicesListReply]
 	mcpWaits      mcpwaitreport.Calls // live opted-in mcp.call requests, by their validated call id
 	agentArchives agentArchiveBook
-	spaceCloses   spaceCloseBook                        // close a space's previews and undos (space_close.go)
-	orphans       orphanBook                            // tasks_orphan.go: the open to-dos nobody works on
-	agentNative   agentNativeBook                       // the tools' own archives (agent_archive_native.go)
-	switchQ       switchQueue                           // agents_switch's switches waiting for their agents' turns to end (internal/assistant/agentswitch)
-	fleet         fleetBook                             // what comes from the nodes (fleet.go)
-	convAttention convAttentionComponentRef             // the main conversation's silent-round unread cache (convattention_wire.go)
-	nextSug       atomic.Pointer[suggestnext.Component] // the hub-made next-message suggestions
-	askUp         escalationBook                        // cards that reached the user through an escalation (ask_route.go), under fleet.mu
-	qTimeout      cardpolicy.Book                       // due questions left waiting for the owner (ask_timeout.go)
-	// convswitchComponent is the conversation switch book's component, the Assistant's conversation batch switches
-	// (convswitch_wire.go: convswitch() reads it, and makes it for a Service a test builds as a literal).
+	spaceCloses   spaceCloseBook                          // close a space's previews and undos (space_close.go)
+	orphans       orphanBook                              // tasks_orphan.go: the open to-dos nobody works on
+	agentNative   agentNativeBook                         // the tools' own archives (agent_archive_native.go)
+	switchQ       switchQueue                             // agents_switch's switches waiting for their agents' turns to end (internal/assistant/agentswitch)
+	fleet         fleetBook                               // what comes from the nodes (fleet.go)
+	convAttention atomic.Pointer[convattention.Component] // the main conversation's silent-round unread cache
+	nextSug       atomic.Pointer[suggestnext.Component]   // the hub-made next-message suggestions
+	askUp         escalationBook                          // cards that reached the user through an escalation (ask_route.go), under fleet.mu
+	qTimeout      cardpolicy.Book                         // due questions left waiting for the owner (ask_timeout.go)
+	// convswitchComponent is the conversation switch book's component; convswitch() makes it on first use, including
+	// for a Service built as a literal.
 	convswitchComponent atomic.Pointer[convswitch.Component]
 	// delegateHook stands in for Delegate in tests (fleet_delegate.go).
 	delegateHook func(context.Context, DelegateParams) (DelegateResult, error)
@@ -648,7 +652,7 @@ type Service struct {
 	navMu            sync.Mutex
 	idleArchiveAudit idleArchiveAuditBook   // agent_archive_idle.go: audited guarded idle archive-and-close records
 	commandGate      *commandgate.Component // assistant/commandgate: the file-only assistant.command_gate policy
-	// repomirrorsComponent is the repomirrors component (repomirrors_wire.go: repomirrors() reads it, and makes it for a
+	// repomirrorsComponent is the repomirrors component (repositories.go: repomirrors() reads it, and makes it for a
 	// Service a test builds as a literal).
 	repomirrorsComponent atomic.Pointer[repomirrors.Component]
 	// topicsComponent is the conversation topics component (topics_wire.go: topics() reads it, and makes it for a
@@ -722,7 +726,6 @@ func New(o Options) *Service {
 	s.conversationDeleteRoutes()
 	s.logicalSwitchRoutes()
 	s.logicalHistory().Routes()
-	s.convswitch().Routes()
 	s.machineHandoffRoutes()
 	s.models().ModelPickRoutes()
 	s.models().LastGoodRoutes()  // execution_lastgood.go
@@ -739,11 +742,9 @@ func New(o Options) *Service {
 	s.keptMessages().Routes()
 	s.standingAuthorizationRoutes()
 	s.outboundMessageRoutes()
-	s.ownerstyle().Routes()
 	outboundcomposeadapt.RegisterDocBriefRoute(s.handle, s.outboundComposers)
 	s.ruleSuggestionRoutes()
 	s.selfCheckRoutes()
-	s.urgentcall().Routes()                                                                                             // urgentcall/urgent_call.go
 	livecalls.NewWired(s, s, s.broadcastLiveCalls, &s.calls, func() bool { return !s.writerLease.D3Closed() }).Routes() // livecalls/live_calls.go
 	s.attentionRoutes()                                                                                                 // attention.go
 	s.reporterRoutes()
@@ -794,6 +795,10 @@ func New(o Options) *Service {
 		func(ctx context.Context) (string, string) { cfg := s.settings(ctx); return cfg.MachineID, cfg.Main },
 		s.spaceCwd)
 	assembly.RegisterReporting(reg, s.availability(), s.northStar(), healthTell, s.skillImport())
+	assembly.RegisterConvSwitch(reg, s.convswitch(), s.beginLogicalSwitch)
+	assembly.RegisterOwnerStyle(reg, s.ownerstyle())
+	assembly.RegisterSearchIndex(reg, s.searchIndex())
+	assembly.RegisterUrgentCall(reg, s.urgentcall())
 	if s.healthOn() {
 		assembly.RegisterWorkouts(reg, s.workouts())
 	}
@@ -842,7 +847,6 @@ func New(o Options) *Service {
 	s.knowledge.LoadUI() // the knowledge history import's module (knowledge/knowledge_ui.go)
 	reg.Register(bgjob.WithExtensions(s, s.knowledge, &s.extEvents.jobs))
 	reg.Register(knowledge.NewModule(s.knowledge)) // the knowledge base's entries, through its own Kernel
-	s.searchIndex().Routes()
 	s.durableHistory().Routes()
 	reg.Register(newInboxModule(s)) // the Inbox's routes, bus methods, hooks and snapshot part (inbox_module.go)
 	s.models().ModelConfigRoutes()
@@ -899,7 +903,7 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		apierr.Call(w, err)
 		return
 	}
-	s.moduleRuntime.ServeHTTP(w, s.extensionReaderRequest(r))
+	s.serveTold(w, r, s.moduleRuntime.ServeHTTP)
 }
 
 // fullRole: the request came from a device that may do everything (RoleHeader; none: a test's own request). The
@@ -1584,7 +1588,7 @@ func (s *Service) broadcastEvent(ctx context.Context, ev any) {
 func (s *Service) publish(ctx context.Context) { s.publishSnapshot(ctx, true) }
 
 func (s *Service) publishSnapshot(ctx context.Context, directions bool) {
-	s.seedFleetSessionViews(ctx)
+	s.seedFleetSessionViews(fleetinventory.WithDeferredSeedTagRefresh(ctx))
 	// A first load of the to-dos or the work writes, and a write publishes: it runs here, never under pubMu.build.
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		s.logf("assistant: snapshot: to-dos: %v", err)
@@ -1599,6 +1603,9 @@ func (s *Service) publishSnapshot(ctx context.Context, directions bool) {
 	finishFleet := s.fleetKeepSnapshot(snap)
 	if finishFleet != nil {
 		snap.Interactions = nil
+	} else if s.fleetOn() {
+		// A stale sequence skips the fleet update, but the seed may still have marked machines for refresh.
+		finishFleet = s.refreshUnknownTagMachines
 	}
 	if directions {
 		s.directionTreeSoon()

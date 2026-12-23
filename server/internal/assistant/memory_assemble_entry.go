@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/entrysources"
+	"github.com/nwverse/persona/server/internal/assistant/infotag"
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/assistant/ownconfig"
 	"github.com/nwverse/persona/server/internal/db"
@@ -49,11 +50,11 @@ func (s *Service) memoryEntryUses(ctx context.Context, entries []proto.Assistant
 		spaces := s.conversationSpaces(ctx, ids)
 		return func(id string) (string, bool) { v := spaces[id]; return v.space, v.known }
 	}, func(ids []string) (map[string][]db.InfoCategory, bool) {
-		st, ok := s.store().(infoCategoryStore)
+		st, ok := s.store().(infotag.CategoryStore)
 		if !ok || len(ids) == 0 {
 			return nil, true
 		}
-		rctx, cancel := context.WithTimeout(ctx, infoCategoryStoreTimeout)
+		rctx, cancel := context.WithTimeout(ctx, infotag.StoreTimeout)
 		defer cancel()
 		rows, err := st.InfoCategories(rctx, db.InfoCategoryConversation, ids)
 		if err != nil {

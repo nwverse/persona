@@ -4,13 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"slices"
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/callerror"
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
+	"github.com/nwverse/persona/server/internal/assistant/larkagentmodel"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/swarmboard"
@@ -31,6 +30,10 @@ type logicalRefusalError struct {
 	code string
 	rpc  *rpc.Error
 }
+
+// larkAgentInheritedModelKey marks a send's params whose model the Lark /agent purpose's binding set (start.go and
+// logical_calls.go read it).
+const larkAgentInheritedModelKey = larkagentmodel.InheritedModelKey
 
 func (e *logicalRefusalError) Error() string { return e.rpc.Error() }
 func (e *logicalRefusalError) Unwrap() error { return e.rpc }
@@ -652,24 +655,7 @@ func (s *Service) logicalCaller(ctx context.Context, machine, session string) (s
 	return c.MachineID, c.SessionID, c, nil
 }
 
-func logicalNotTaken(err error) bool {
-	if err == nil || relayInDoubt(err) {
-		return false
-	}
-	switch nodeDelivered(callerror.WithStartupDelivery(err)) {
-	case "none":
-		return true
-	case "unknown", "yes":
-		return false
-	}
-	if errors.Is(err, apierr.ErrOffline) || errors.Is(err, rpc.ErrNotSent) || errors.Is(err, rpc.ErrNotWritten) {
-		return true
-	}
-	// Older peers also signal some pre-dispatch refusals by code alone.
-	code, _ := relayErrCode(err)
-	return code == proto.CodeNotFound || code == CodeMachineOffline || code == devicewire.CodeNodeReconnecting ||
-		slices.Contains(relaySetupCodes, code)
-}
+func logicalNotTaken(err error) bool { return logicalhistory.LogicalNotTaken(err) }
 
 // A switched conversation has an explicit execution choice. Global new-chat
 // defaults cannot silently select its retired engine on the next internal send.
