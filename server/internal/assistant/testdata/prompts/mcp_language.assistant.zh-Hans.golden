@@ -12,7 +12,7 @@
       "required": []
     },
     "defer_loading": true,
-    "access": "read"
+    "access": "write"
   },
   {
     "name": "ask_user",
@@ -1087,7 +1087,7 @@
     },
     "defer_loading": true,
     "work_guide_tool": true,
-    "access": "read"
+    "access": "write"
   },
   {
     "name": "agent_switch",
@@ -2750,7 +2750,7 @@
       "additionalProperties": false
     },
     "defer_loading": true,
-    "access": "read"
+    "access": "write"
   },
   {
     "name": "secret_run",
@@ -3016,7 +3016,7 @@
       ]
     },
     "defer_loading": true,
-    "access": "read"
+    "access": "write"
   },
   {
     "name": "launcher_import",
@@ -3184,7 +3184,7 @@
       }
     },
     "defer_loading": true,
-    "access": "read"
+    "access": "write"
   },
   {
     "name": "view_update",
@@ -5086,7 +5086,7 @@
       "additionalProperties": false
     },
     "defer_loading": true,
-    "access": "read"
+    "access": "write"
   },
   {
     "name": "todo_repositories_get",
@@ -5839,7 +5839,7 @@
     },
     "defer_loading": true,
     "work_guide_tool": true,
-    "access": "read"
+    "access": "write"
   },
   {
     "name": "leader_progress",
@@ -5871,7 +5871,7 @@
     },
     "defer_loading": true,
     "work_guide_tool": true,
-    "access": "read"
+    "access": "write"
   },
   {
     "name": "decision_record",
@@ -5908,7 +5908,7 @@
       "additionalProperties": false
     },
     "defer_loading": true,
-    "access": "read"
+    "access": "write"
   },
   {
     "name": "decisions_query",
@@ -5969,7 +5969,7 @@
       "additionalProperties": false
     },
     "defer_loading": true,
-    "access": "read"
+    "access": "write"
   },
   {
     "name": "rulebook_read",
@@ -6663,7 +6663,7 @@
       }
     },
     "defer_loading": true,
-    "access": "read"
+    "access": "write"
   },
   {
     "name": "direction_get",
@@ -6913,7 +6913,7 @@
     },
     "defer_loading": true,
     "work_guide_tool": true,
-    "access": "read"
+    "access": "write"
   },
   {
     "name": "task_links",
@@ -6977,7 +6977,7 @@
     },
     "defer_loading": true,
     "work_guide_tool": true,
-    "access": "read"
+    "access": "write"
   },
   {
     "name": "task_decisions",
@@ -7017,7 +7017,7 @@
     },
     "defer_loading": true,
     "work_guide_tool": true,
-    "access": "read"
+    "access": "write"
   },
   {
     "name": "task_external_run",
