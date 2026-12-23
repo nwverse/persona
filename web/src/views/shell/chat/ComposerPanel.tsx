@@ -371,7 +371,7 @@ function useMentionRowsCore(
  *  the panel is open. */
 const NO_FINDS: readonly HubAgentFind[] = [];
 
-/** What typed after @ also asks the hub for Agents beyond the loaded page (#39473): the words, never a path; "" when
+/** What is typed after @ that also asks the hub for Agents beyond the loaded page (#39500): the words, never a path; "" when
  *  the panel lists no sessions. */
 export function mentionHubText(query: string, source: MentionSource | undefined, from: "at" | "plus" | undefined): string {
   if (!source || source.sessions === false || (from ?? "at") !== "at" || query.includes("/")) return "";

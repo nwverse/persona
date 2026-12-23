@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-// @ an Agent beyond the loaded page (#39473): what is typed after @ also asks the hub's ranked search (sessions_search),
+// @ an Agent beyond the loaded page (#39500): what is typed after @ also asks the hub's ranked search (sessions_search),
 // whose finds come after the panel's own rows, with "Searching all Agents…" while it is asked; a path asks nothing.
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
@@ -69,7 +69,7 @@ async function type(text: string) {
 const options = () => [...host.querySelectorAll('[role="option"]:not([data-panel-action])')].map((o) => o.textContent ?? "");
 const searches = () => api.mock.calls.filter(([path]) => String(path).includes("search="));
 
-describe("@ an Agent beyond the loaded page (#39473)", () => {
+describe("@ an Agent beyond the loaded page (#39500)", () => {
   it("lists the page's match at once and the hub's find after it, saying it searches meanwhile", async () => {
     act(() => root.render(<Composer draftKey="laptop/here" placeholder="" mention={SOURCE} onSend={async () => true} />));
     await type("@weather");
