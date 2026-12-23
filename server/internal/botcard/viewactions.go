@@ -577,6 +577,44 @@ func LockPVactFreeze(cardMessageID string) func() {
 	}
 }
 
+// FreezePVactCard reads the pressed persona-view card via call (feishu.messages with user_card_content=true) and
+// patches it in place (feishu.update_card) so the clicked button becomes read-only. Concurrent updates for the same
+// card message are serialized via LockPVactFreeze. Any read-back or PATCH failure is logged and ignored so the
+// durable claim stays intact and the run is never replayed.
+func FreezePVactCard(
+	ctx context.Context,
+	a *CardAction,
+	l i18n.Lang,
+	call func(ctx context.Context, method string, params, out any) error,
+	logf func(format string, args ...any),
+) {
+	if a == nil || call == nil {
+		return
+	}
+	mid := strings.TrimSpace(a.Context.MessageID)
+	if mid == "" {
+		return
+	}
+	unlock := LockPVactFreeze(mid)
+	defer unlock()
+	var res struct {
+		Items []Item `json:"items"`
+	}
+	if err := call(ctx, assistantwire.FeishuMessages, map[string]any{"message_id": mid, "user_card_content": true}, &res); err != nil {
+		if logf != nil {
+			logf("bots: pvact freeze read %s: %v", mid, err)
+		}
+		return
+	}
+	frozen, ok := FreezeViewActionCardItems(res.Items, a, l)
+	if !ok {
+		return
+	}
+	if err := call(ctx, assistantwire.FeishuUpdateCard, map[string]any{"message_id": mid, "card": frozen}, nil); err != nil && logf != nil {
+		logf("bots: pvact freeze update %s: %v", mid, err)
+	}
+}
+
 // FreezeViewActionCardItems locates the pressed interactive card message in items and freezes only the matching
 // pvact button into a read-only sent indicator, preserving charts, tables, prose, and other non-pvact buttons.
 // It returns ("", false) when the message is missing, deleted, non-interactive, belongs to another chat, or does

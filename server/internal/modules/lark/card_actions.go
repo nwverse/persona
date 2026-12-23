@@ -154,40 +154,12 @@ func (s core) botCardAction(ctx context.Context, a *botcard.CardAction, action s
 		return s.runCardToastAction(ctx, botcard.PVactInFlightKey(a), a.Context.ChatID, a.Context.MessageID, 2*time.Minute, false, func(rctx context.Context) (string, string) {
 			kind, text := botcard.PVactRun(rctx, a, s.h, s)
 			if kind == "success" {
-				s.freezePVactCardAsync(a)
+				s.goWorker(15*time.Second, func(fctx context.Context) { botcard.FreezePVactCard(fctx, a, s.botLang(fctx), s.appCall, s.logf) })
 			}
 			return kind, text
 		})
 	}
 	return toast("info", i18n.T(l, "assistant-feishu_cards.card_expired"))
-}
-
-// freezePVactCardAsync refreshes the pressed persona-view card in place after a successful pvact send,
-// outside Feishu's 3 s callback budget. Any read-back or PATCH failure is logged and ignored so the
-// durable claim stays intact and the run is never replayed.
-func (s core) freezePVactCardAsync(a *botcard.CardAction) {
-	mid := strings.TrimSpace(a.Context.MessageID)
-	if mid == "" {
-		return
-	}
-	s.goWorker(15*time.Second, func(ctx context.Context) {
-		unlock := botcard.LockPVactFreeze(mid)
-		defer unlock()
-		var res struct {
-			Items []botcard.Item `json:"items"`
-		}
-		if err := s.appCall(ctx, FeishuMessages, map[string]any{"message_id": mid, "user_card_content": true}, &res); err != nil {
-			s.logf("bots: pvact freeze read %s: %v", mid, err)
-			return
-		}
-		frozen, ok := botcard.FreezeViewActionCardItems(res.Items, a, s.botLang(ctx))
-		if !ok {
-			return
-		}
-		if err := s.appCall(ctx, assistantwire.FeishuUpdateCard, map[string]any{"message_id": mid, "card": frozen}, nil); err != nil {
-			s.logf("bots: pvact freeze update %s: %v", mid, err)
-		}
-	})
 }
 
 // cardAnswerWait is how long a press waits for its answer to go through before it says "Processing…": the hub has
