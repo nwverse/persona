@@ -4140,6 +4140,7 @@ class SpatialAppController(
                 mainAssistantId = mainAssistantId,
                 expectedSnapshotSeq = expectedSnapshotSeq,
             )
+            if (!res.applied) return
             Triple(runtime.lifecycleGen, res.confirmedRemovalKeys, res.promotedTerminalKeys)
         }
         confirmedRemovals.forEach { key ->

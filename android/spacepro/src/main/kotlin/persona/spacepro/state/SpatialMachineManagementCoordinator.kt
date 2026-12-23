@@ -767,11 +767,14 @@ internal class SpatialMachineManagementCoordinator(
                         }.onFailure { failure ->
                             val (_, detailErr) = SpatialMachineManagementModel.classifyFailure(failure, treat404AsNotFound = false)
                             updateMachineLocked(cleanId) { cur ->
-                                val prev = cur.quotaByLauncher[cleanName] ?: SpatialLauncherQuotaState()
+                                val prev = cur.quotaByLauncher[cleanName]
+                                // Preserve real cached quota data on refresh failure, but drop any earlier error-only answer so it cannot shadow the latest failure.
+                                val preservedQuotaAnswer = prev?.answer?.takeIf { it.quota != null }
                                 cur.copy(
                                     quotaByLauncher = cur.quotaByLauncher + (
-                                        cleanName to prev.copy(
+                                        cleanName to SpatialLauncherQuotaState(
                                             loading = false,
+                                            answer = preservedQuotaAnswer,
                                             error = detailErr,
                                             failed = true,
                                         )
@@ -1302,6 +1305,16 @@ internal class SpatialMachineManagementCoordinator(
                         ) {
                             return@createLazyTrackedJob
                         }
+                        if (!SpatialMachineManagementModel.canRename(isDemo = false, hubFeatures = currentHubFeaturesLocked())) {
+                            state.update { current ->
+                                current.copy(
+                                    machineManagement = current.machineManagement.copy(
+                                        renameDraft = current.machineManagement.renameDraft?.takeUnless { it.machineId == cleanId },
+                                    ),
+                                )
+                            }
+                            return@createLazyTrackedJob
+                        }
                         res.onSuccess { serverName ->
                             succeeded = true
                             val canOptimisticallyApply = currentMachinesRosterAuthoritySeqLocked() == startRosterAuthoritySeq
@@ -1485,6 +1498,24 @@ internal class SpatialMachineManagementCoordinator(
                     if (err is CancellationException) throw err
                     synchronized(hubStorageLock) {
                         if (!isLiveAuthorityValidLocked(hubGen, conn) || removeSeq != seq) {
+                            return@createLazyTrackedJob
+                        }
+                        if (!SpatialMachineManagementModel.canRemove(isDemo = false, hubFeatures = currentHubFeaturesLocked())) {
+                            removeConfirmSeq++
+                            state.update { current ->
+                                val mm = current.machineManagement
+                                val nextBy = if (cleanId in mm.byMachine) {
+                                    mm.byMachine + (cleanId to mm.byMachine.getValue(cleanId).copy(removing = false))
+                                } else {
+                                    mm.byMachine
+                                }
+                                current.copy(
+                                    machineManagement = mm.copy(
+                                        removePrompt = mm.removePrompt?.takeUnless { it.machineId == cleanId },
+                                        byMachine = nextBy,
+                                    ),
+                                )
+                            }
                             return@createLazyTrackedJob
                         }
                         res.onSuccess { removeResult ->

@@ -164,6 +164,18 @@ internal class SpatialServerEventDispatcher(
         when (event) {
             is MachinesEvent -> synchronized(runtime.hubStorageLock) {
                 if (runtime.lifecycleGen != hubGen) return
+                val isRevokedLive = (state.value.workspaceMode as? WorkspaceMode.Live)?.connectionState ==
+                    persona.core.contracts.api.ConnectionState.Revoked
+                if (liveConnection != null) {
+                    if (runtime.activeLiveConnection !== liveConnection ||
+                        liveConnection.state.value == persona.core.contracts.api.ConnectionState.Revoked ||
+                        isRevokedLive
+                    ) {
+                        return
+                    }
+                } else if (runtime.activeDemoHub == null && isRevokedLive) {
+                    return
+                }
                 runtime.machinesEventSeq += 1L
                 runtime.machinesRosterAuthoritySeq += 1L
                 state.update { current ->

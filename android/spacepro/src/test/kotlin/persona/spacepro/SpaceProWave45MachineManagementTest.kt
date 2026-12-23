@@ -350,6 +350,34 @@ class SpaceProWave45MachineManagementTest {
         assertFalse(redactedGhPat.contains("github_pat_11ABCDEF"))
         assertFalse(redactedGhPat.contains("secret"))
 
+        // Unicode-escaped JSON keys, JSON-escaped URL slashes, truncated quotes, structured object secrets, and standalone auth schemes.
+        val leakedUnicodeKey = """{"pass\u0077ord":["UNICODE_SENTINEL"]}"""
+        val redactedUnicodeKey = SpatialMachineManagementModel.redactErrorText(leakedUnicodeKey)!!
+        assertFalse(redactedUnicodeKey.contains("UNICODE_SENTINEL"))
+
+        val leakedEscapedUrl = """{"url":"https:\/\/user:SLASH_SENTINEL@example.invalid"}"""
+        val redactedEscapedUrl = SpatialMachineManagementModel.redactErrorText(leakedEscapedUrl)!!
+        assertFalse(redactedEscapedUrl.contains("SLASH_SENTINEL"))
+
+        val leakedTruncatedQuote = """{"password":"first TRUNC_SENTINEL"""
+        val redactedTruncatedQuote = SpatialMachineManagementModel.redactErrorText(leakedTruncatedQuote)!!
+        assertFalse(redactedTruncatedQuote.contains("TRUNC_SENTINEL"))
+
+        val leakedObjectSecret = """{"secret":{"nested":"OBJ_SENTINEL"}}"""
+        val redactedObjectSecret = SpatialMachineManagementModel.redactErrorText(leakedObjectSecret)!!
+        assertFalse(redactedObjectSecret.contains("OBJ_SENTINEL"))
+
+        val standaloneNegotiate = "Kerberos failed: Negotiate YII_NEGOTIATE_SENTINEL"
+        assertFalse(SpatialMachineManagementModel.redactErrorText(standaloneNegotiate)!!.contains("YII_NEGOTIATE_SENTINEL"))
+
+        val standaloneDigest = """Challenge rejected: Digest username="u", response="DIGEST_STANDALONE_SENTINEL""""
+        assertFalse(SpatialMachineManagementModel.redactErrorText(standaloneDigest)!!.contains("DIGEST_STANDALONE_SENTINEL"))
+
+        val standaloneAws4 = "Sig mismatch: AWS4-HMAC-SHA256 Credential=AKIA_STANDALONE/us-east-1, Signature=AWS4_SIG_SENTINEL"
+        val redactedStandaloneAws4 = SpatialMachineManagementModel.redactErrorText(standaloneAws4)!!
+        assertFalse(redactedStandaloneAws4.contains("AKIA_STANDALONE"))
+        assertFalse(redactedStandaloneAws4.contains("AWS4_SIG_SENTINEL"))
+
         val leakedAws = "Authorization: AWS4-HMAC-SHA256 Credential=AKIA1234567890ABCDEF/us-east-1, Signature=feedface1234"
         val redactedAws = SpatialMachineManagementModel.redactErrorText(leakedAws)!!
         assertFalse(redactedAws.contains("AKIA1234567890ABCDEF"))
@@ -524,6 +552,22 @@ class SpaceProWave45MachineManagementTest {
         assertNotNull(uncachedBlankErr.answer)
         assertNull(uncachedBlankErr.answer?.quota)
         assertFalse(uncachedBlankErr.answer!!.unsupported)
+
+        // Two-request sequence (P2-2): uncached HTTP 200 error-only answer followed by transport failure MUST drop obsolete answer so latest error wins!
+        h.wire.launcherQuotaHandler = { mid, _, _ ->
+            LauncherQuotaAnswer(machine = mid, quota = null, unsupported = false, error = "old upstream error")
+        }
+        h.coordinator.loadLauncherQuota("m1", "codex", forceRefresh = true, expectedHubGen = 4L)
+        h.coordinator.awaitActiveJobsForTest()
+        assertEquals("old upstream error", h.state.value.machineManagement.forMachine("m1").quotaByLauncher["codex"]?.error)
+
+        h.wire.launcherQuotaHandler = { _, _, _ -> throw IllegalStateException("new transport error") }
+        h.coordinator.loadLauncherQuota("m1", "codex", forceRefresh = true, expectedHubGen = 4L)
+        h.coordinator.awaitActiveJobsForTest()
+        val afterRetryFailure = h.state.value.machineManagement.forMachine("m1").quotaByLauncher["codex"]!!
+        assertNull("Earlier error-only answer must not survive subsequent transport failure", afterRetryFailure.answer)
+        assertTrue(afterRetryFailure.failed)
+        assertEquals("new transport error", afterRetryFailure.error)
     }
 
     @Test
@@ -647,6 +691,60 @@ class SpaceProWave45MachineManagementTest {
         paused.scheduler.advanceUntilIdle()
         h.coordinator.awaitActiveJobsForTest()
         assertTrue("Stale UI Online mode must not bypass live connection Revoked state", h.wire.removeCalls.isEmpty())
+
+        // 7) Live capability withdrawal at completion (while HTTP rename/remove is suspended on wire, with stale UI hubFeatures)
+        //    must discard both completion results without applying roster mutations or calling onMachinesChanged!
+        val h2 = Harness(
+            SpatialUiState(
+                workspaceMode = WorkspaceMode.Live("hub-1", "http://127.0.0.1:18499", ConnectionState.Online),
+                machines = listOf(m1),
+                hubFeatures = setOf("machine_rename", "machine_remove"),
+                machineManagement = SpatialMachineManagementState(hubGeneration = 10L),
+            ),
+        )
+        h2.liveConnState = ConnectionState.Online
+        h2.liveServerFeatures = setOf("machine_rename", "machine_remove")
+        val renameEntered = CompletableDeferred<Unit>()
+        val allowRenameFinish = CompletableDeferred<Unit>()
+        h2.wire.renameHandler = { _, name ->
+            renameEntered.complete(Unit)
+            allowRenameFinish.await()
+            name
+        }
+        h2.coordinator.openRename("m1", expectedHubGen = 10L)
+        h2.coordinator.submitRename("m1", overrideName = "Should Not Commit", expectedHubGen = 10L)
+        renameEntered.await()
+        synchronized(h2.lock) {
+            // Withdraw machine_rename on live connection while state.value.hubFeatures STILL contains it!
+            h2.liveServerFeatures = setOf("machine_remove")
+        }
+        allowRenameFinish.complete(Unit)
+        h2.coordinator.awaitActiveJobsForTest()
+        assertEquals("Target Box", h2.state.value.machines.first().name)
+        assertNull(h2.state.value.machineManagement.renameDraft)
+        assertTrue(h2.machinesChangedGens.isEmpty())
+
+        val removeEntered = CompletableDeferred<Unit>()
+        val allowRemoveFinish = CompletableDeferred<Unit>()
+        h2.wire.removeHandler = {
+            removeEntered.complete(Unit)
+            allowRemoveFinish.await()
+            MachineRemoveResult(restartRequired = false)
+        }
+        h2.coordinator.openRemoveConfirm("m1", expectedHubGen = 10L)
+        val suspendRmTok = h2.state.value.machineManagement.removePrompt!!.confirmToken
+        h2.coordinator.confirmRemove("m1", expectedConfirmToken = suspendRmTok, expectedHubGen = 10L)
+        removeEntered.await()
+        synchronized(h2.lock) {
+            // Withdraw machine_remove on live connection while state.value.hubFeatures STILL contains it!
+            h2.liveServerFeatures = emptySet()
+        }
+        allowRemoveFinish.complete(Unit)
+        h2.coordinator.awaitActiveJobsForTest()
+        assertEquals(1, h2.state.value.machines.size)
+        assertNull(h2.state.value.machineManagement.removePrompt)
+        assertFalse(h2.state.value.machineManagement.forMachine("m1").removing)
+        assertTrue(h2.machinesChangedGens.isEmpty())
     }
 
     @Test
@@ -822,11 +920,37 @@ class SpaceProWave45MachineManagementTest {
         }
         val postRevokeSnapshotSeq = controller.connectionCoordinatorForTest().currentSnapshotSeqForTest()
         assertTrue("Revocation must advance snapshotSeq", postRevokeSnapshotSeq > preRevokeSnapshotSeq)
-        controller.reconcileLiveSnapshotForTest(
-            machines = listOf(m1.copy(name = "Stale Completed Fetch Name")),
-            expectedSnapshotSeq = preRevokeSnapshotSeq,
-        )
+        val rejectedResult = synchronized(controller.runtimeForTest().hubStorageLock) {
+            controller.connectionCoordinatorForTest().reconcileLiveSnapshotLocked(
+                machines = listOf(m1.copy(name = "Stale Completed Fetch Name")),
+                sessions = listOf(
+                    persona.core.contracts.Session(machineId = "m1", sessionId = "s-revoked", title = "Should Not Apply"),
+                ),
+                interactions = null,
+                mainAssistantId = null,
+                expectedSnapshotSeq = preRevokeSnapshotSeq,
+            )
+        }
+        assertFalse("Revoked/stale snapshot must explicitly report applied=false", rejectedResult.applied)
         assertEquals("Pre-Revoke Name", controller.state.value.machines.first { it.id == "m1" }.name)
+        assertTrue("Rejected snapshot must not mutate sessions", controller.state.value.sessions.none { it.sessionId == "s-revoked" })
+
+        // Queued MachinesEvent arriving after ConnectionState.Revoked MUST be ignored completely (P2-3)!
+        controller.mutateStateForTest {
+            it.copy(
+                workspaceMode = WorkspaceMode.Live("hub-1", "http://127.0.0.1:18499", ConnectionState.Revoked),
+                machines = listOf(m1.copy(name = "Pre-Revoke Name"), m2),
+                selectedMachineFilterId = "m2",
+                remoteScreenTargets = mapOf("m2" to RemoteScreenTarget(machineId = "m2", machineName = "Second Box", os = null)),
+            )
+        }
+        val seqBeforeRevokedEvent = controller.currentMachinesRosterAuthoritySeqForTest()
+        controller.applyServerEventForTest(MachinesEvent(listOf(m1.copy(name = "Post-Revoke Event Name"))))
+        assertEquals(seqBeforeRevokedEvent, controller.currentMachinesRosterAuthoritySeqForTest())
+        assertEquals(2, controller.state.value.machines.size)
+        assertEquals("Pre-Revoke Name", controller.state.value.machines.first { it.id == "m1" }.name)
+        assertEquals("m2", controller.state.value.selectedMachineFilterId)
+        assertTrue("m2" in controller.state.value.remoteScreenTargets)
     }
 
     @Test

@@ -282,6 +282,7 @@ internal class SpatialConnectionCoordinator(
         val terminalsToResubscribe: List<SessionKey>,
         val confirmedRemovalKeys: List<SessionKey> = emptyList(),
         val promotedTerminalKeys: List<SessionKey> = emptyList(),
+        val applied: Boolean = true,
     )
 
     fun reconnectHub() {
@@ -1850,6 +1851,7 @@ internal class SpatialConnectionCoordinator(
                 terminalsToResubscribe = emptyList(),
                 confirmedRemovalKeys = emptyList(),
                 promotedTerminalKeys = emptyList(),
+                applied = false,
             )
         }
         var newlySelectedAssistant: SessionKey? = null
@@ -2069,6 +2071,7 @@ internal class SpatialConnectionCoordinator(
                 mainAssistantId = mainAssistantId,
                 expectedSnapshotSeq = fetchSnapshotSeq,
             )
+            if (!result.applied) return false
             // R31-P2-13 / R37-P2-15: Record per-session full-snapshot coverage ONLY for sessions actually converged in
             // authoritativeSessions OR confirmed removed (excluding stale before-image rows protected locally)!
             if (authoritativeSessions != null) {
