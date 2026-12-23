@@ -269,17 +269,24 @@ func (c *Component) Answer(ctx context.Context, machine, sid string, items []pro
 // item (FullSize set) and session.item failed, was unavailable, or still returned a clipped or empty item.
 func (c *Component) AnswerWhole(ctx context.Context, machine, sid string, items []proto.Item, text string) (string, bool) {
 	var id string
+	clipped := false
 	for i := len(items) - 1; i >= 0; i-- {
 		it := items[i]
 		if it.Role == "assistant" && it.Kind == proto.KindText && strings.TrimSpace(it.Text) != "" {
 			if it.FullSize > 0 {
+				clipped = true
 				id = it.ID
 			}
 			break
 		}
 	}
-	if id == "" {
+	if !clipped {
 		return text, true
+	}
+	// The page clipped the item but carries no item id to re-fetch: the preview is not the whole report and
+	// must not be reported complete. Acceptance callers fail closed and retry.
+	if id == "" {
+		return text, false
 	}
 	if sid == "" {
 		return text, false

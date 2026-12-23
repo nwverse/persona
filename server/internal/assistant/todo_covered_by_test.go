@@ -139,7 +139,7 @@ func TestCoveredByTerminalTargetEmitsOneLookback(t *testing.T) {
 	}
 	target := seedCoveringTask(t, s, "Landing work")
 	enableCoveredByTask(t, s)
-	if err := s.persistCoveredBy(ctx, source.ID, target.ID); err != nil {
+	if err := s.persistCoveredBy(ctx, source.ID, target.ID, ""); err != nil {
 		t.Fatal(err)
 	}
 	// Completing the covering task fires the terminal hook.

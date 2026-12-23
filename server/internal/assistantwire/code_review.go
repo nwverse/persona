@@ -170,7 +170,10 @@ type AutoReviewViewInput struct {
 	ToolCalls        int
 	FailureText      string
 	Findings         string
-	DedupJoined      bool
+	// FindingsTruncated reports that the persisted findings lost middle content to bounded clipping, so
+	// text coverage can only prove head/tail binding, never coverage of every finding.
+	FindingsTruncated bool
+	DedupJoined       bool
 	// ReworkStartedAt is when the worker actually began a new work round after this review's rework.
 	ReworkStartedAt time.Time
 	ReviewID        AutoReviewID

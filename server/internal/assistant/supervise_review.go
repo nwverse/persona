@@ -862,7 +862,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		if verdict == reviewCancelled {
 			reason = "取消：" + cmp.Or(clip(oneLine(note), 80), "不做了")
 		}
-		closing = &taskReviewClose{reason: reason, accepted: verdict == reviewAccepted, exempt: exempt, ownerDelivery: ownerDelivery, expected: delivery.guard(db.TodoReviewGuard{Run: run, CoveredBy: coverReg.targetID})}
+		closing = &taskReviewClose{reason: reason, accepted: verdict == reviewAccepted, exempt: exempt, ownerDelivery: ownerDelivery, expected: delivery.guard(db.TodoReviewGuard{Run: run, CoveredBy: coverReg.targetID, CoveredByScope: &db.CoveredByScopeGuard{Fingerprint: coverReg.fingerprint, RequireActiveAgent: true}})}
 	}
 	if a.OwnerCancelDecisionID != "" {
 		if err := s.recordFollowUpAbandonment(ctx, self, t, strings.TrimSpace(a.OwnerCancelDecisionID)); err != nil {
@@ -948,10 +948,13 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 					gapDisposition = gapDisposition.WithFollowUp(followUp.Title, followUp.Notes, criteria...)
 				}
 				if coverReg.targetID != "" {
-					// Re-validate inside the write boundary: the target may have closed or changed scope meanwhile.
-					target, err := s.validateCoveredByTarget(cur.ID, coverReg.targetID)
+					target, err := s.validateCoveredByTarget(cur.ID, coverReg.targetID) // open + active agent; retryable on scope drift
 					if err != nil {
 						coverTargetErr = err
+						return false
+					}
+					if coverReg.fingerprint != "" && coveredByScopeFingerprint(target) != coverReg.fingerprint {
+						coverTargetErr = db.ErrTodoCoveredByChanged
 						return false
 					}
 					gapDisposition = coveredByGapDisposition(gapDisposition, target)
@@ -1299,7 +1302,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	}
 	if coverReg.targetID != "" && closing == nil {
 		// A closing review wrote the relation in its own transaction (expected.CoveredBy); other verdicts record it here.
-		if err := s.persistCoveredBy(ctx, t.ID, coverReg.targetID); err != nil {
+		if err := s.persistCoveredBy(ctx, t.ID, coverReg.targetID, coverReg.fingerprint); err != nil {
 			return "", err
 		}
 		if cur, ok := s.todoNow(t.ID); ok {
@@ -1656,8 +1659,14 @@ func (s *Service) ReworkHandoff(ctx context.Context, id, _, launcher, model, eff
 		req.Tier = "" // Use the guarded explicit handoff for the already-resolved legacy candidate.
 	}
 	handoff, _, _, err := s.executeOwnerTodoHandoff(ctx, id, req)
-	if pick != nil && err == nil && handoff.DeliveryStatus == handoffDeliveryAccepted {
-		reworkescalation.RecordLegacyPick(ctx, s.models(), *pick, id, string(handoff.TargetMachine), string(handoff.TargetSession))
+	if err == nil && handoff != nil && handoff.DeliveryStatus == handoffDeliveryAccepted {
+		if pick != nil {
+			reworkescalation.RecordLegacyPick(ctx, s.models(), *pick, id, string(handoff.TargetMachine), string(handoff.TargetSession))
+		}
+		m, ssn := string(handoff.TargetMachine), string(handoff.TargetSession)
+		s.updateReviewRework(ctx, id, func(v *Supervision, a *AutoReview) bool {
+			return codereview.BindCurrentEscalatedReworkTarget(&a.ReworkState, time.Now().UTC(), m, ssn, a.Round, v.Round, a.ReworkStartedAt, a.State)
+		})
 	}
 	return err
 }
@@ -2062,6 +2071,7 @@ func (s *Service) sendTaskInput(ctx context.Context, t Todo, text string, wait b
 	if len(live) > 0 {
 		c = pickTaskAgent(live)
 	}
+	codereview.NotifyReworkTargetBound(ctx, c.MachineID, c.SessionID)
 	if resumeStopped {
 		if _, ok := s.device(ctx, c.MachineID); !ok {
 			return "", errors.New("its machine is offline")

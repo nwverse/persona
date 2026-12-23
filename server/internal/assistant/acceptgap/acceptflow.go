@@ -156,33 +156,45 @@ func (d Disposition) closeoutFollowUpCovers(gap Gap) bool {
 		return false
 	}
 	scopeParts := ScopeParts(d.scope)
-	// Both sides must bind the exact gap: a scope naming the item and a carrier carrying it.
-	if strictAnyPart(scopeParts, gap.text) && strictAnyPart(d.followUp, gap.text) {
-		return true
-	}
-	// Title bridge: the scope strictly names the linked task's title while the carrier's own
-	// notes/done_when strictly carry the gap (the legal "scope = follow-up title" pattern).
-	if title := strings.TrimSpace(d.followUpTitle); title != "" &&
-		strictAnyPart(scopeParts, title) && strictAnyPart(d.followUp, gap.text) {
-		return true
-	}
-	// A specific carrier part must bind both the scope statement and the gap.
+	// The linked carrier's own text is the authoritative hand-off: at least one carrier part must strictly
+	// carry every distinctive token of the Closeout gap (requirement -> candidate, no reversal). A short or
+	// swapped carrier (staging/cancellation) cannot pass this.
+	carrierCovers := false
 	for _, part := range d.followUp {
-		if strictAnyPart(scopeParts, part) && strictSameWork(gap.text, part) {
+		if CoversRequirement(gap.text, part) {
+			carrierCovers = true
+			break
+		}
+	}
+	if !carrierCovers {
+		return false
+	}
+	// The deferred scope must name the same work. It may be the full gap wording, or a canonical clause/title
+	// whose identity is carried by a carrier part (a multi-clause scope naming "Production canary validation"
+	// while the carrier note details the live-cluster validation). The carrier strict-cover above is what keeps
+	// a generic scope from redirecting the gap to unrelated work.
+	for _, scope := range scopeParts {
+		if CoversRequirement(gap.text, scope) {
 			return true
+		}
+		for _, part := range d.followUp {
+			if CoversRequirement(scope, part) {
+				return true
+			}
 		}
 	}
 	return false
 }
 
-// strictCheckBridgeCovered reports whether an unmet check may contribute its texts to the
-// Closeout bridge set. A linked follow-up needs BOTH the deferred scope and the carrier task's
-// own content to bind the check; a covered-by carrier is the sole hand-off and must strictly
-// carry the check itself. Scope-only coverage can never bridge a Closeout gap through an
-// unrelated carrier.
+// strictCheckBridgeCovered reports whether an unmet check's stable criterion may contribute its criterion
+// text to the Closeout bridge set. Unverified check.Evidence is NEVER bridgeable: evidence can describe a
+// different item than the criterion and must not blank out another Closeout gap. A linked follow-up needs BOTH
+// the deferred scope and the carrier task's own content to cover the criterion; a covered-by carrier is the sole
+// hand-off and must strictly carry the criterion itself. Scope-only coverage can never bridge a Closeout gap
+// through an unrelated carrier.
 func (d Disposition) strictCheckBridgeCovered(gap Gap) bool {
 	targets := []string{gap.text}
-	if gap.criterion != "" {
+	if gap.criterion != "" && gap.criterion != gap.text {
 		targets = append(targets, gap.criterion)
 	}
 	if d.coveredByID != "" {
@@ -200,19 +212,12 @@ func (d Disposition) strictCheckBridgeCovered(gap Gap) bool {
 		return false
 	}
 	scopeParts := ScopeParts(d.scope)
-	title := strings.TrimSpace(d.followUpTitle)
 	for _, target := range targets {
 		if target == "" {
 			continue
 		}
-		if !strictAnyPart(scopeParts, target) {
-			return false
-		}
-		if strictAnyPart(d.followUp, target) {
-			continue
-		}
-		// Title bridge: the scope names the carrier title and a carrier part carries the check.
-		if title == "" || !strictAnyPart(scopeParts, title) || !strictAnyPart(d.followUp, target) {
+		// Both sides must cover the criterion itself; neither scope alone nor carrier alone qualifies.
+		if !strictAnyPart(scopeParts, target) || !strictAnyPart(d.followUp, target) {
 			return false
 		}
 	}
@@ -245,6 +250,19 @@ func AcceptedGapError(checks []assistantwire.ReviewCheck, closeout []Gap, note, 
 	declineText := note + "\n" + reason
 	var coveredCheckTexts []string
 	for i, check := range checks {
+		if check.Met {
+			// A reviewer-verified criterion is a legitimate cross-source bridge reference: its wording may
+			// reconcile a verbose or reworded Closeout line. Only the criterion is used; Met:true evidence stays
+			// advisory and never bridges.
+			criterion := strings.TrimSpace(check.Criterion)
+			if stable := StableCriterion(criterion, d.doneWhen); stable != "" {
+				criterion = stable
+			}
+			if criterion != "" {
+				coveredCheckTexts = append(coveredCheckTexts, check.Criterion, criterion)
+			}
+			continue
+		}
 		gap, ok := CriterionGap(check, i, d.doneWhen)
 		if !ok {
 			continue
@@ -252,10 +270,11 @@ func AcceptedGapError(checks []assistantwire.ReviewCheck, closeout []Gap, note, 
 		if !d.Covers(gap) && !Declines(declineText, gap.text, gap.criterion, match) {
 			return RefusalError(gap.source, gap.checkIndex, gap.text, gap.criterion)
 		}
-		// Only a check bound by both the deferred scope and the carrier's own content may bridge
-		// a Closeout gap; otherwise an unrelated follow-up could absorb an identical Missing line.
+		// Only a check criterion bound by both the deferred scope and the carrier's own content may bridge
+		// a Closeout gap; unverified evidence is deliberately excluded so an evidence wording can never
+		// absorb a different Missing line.
 		if d.strictCheckBridgeCovered(gap) {
-			coveredCheckTexts = append(coveredCheckTexts, gap.text, gap.criterion, gap.evidence)
+			coveredCheckTexts = append(coveredCheckTexts, gap.text, gap.criterion)
 		}
 	}
 	for _, gap := range closeout {

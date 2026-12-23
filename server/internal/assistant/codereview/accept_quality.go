@@ -208,6 +208,12 @@ func reviewDispositionCoverage(in assistantwire.AutoReviewViewInput, d AcceptDis
 	if d.cannot() || d.userCheck || d.verifiedOwnerDecision != "" || d.waiverReason != "" {
 		return nil
 	}
+	// Text coverage only proves the visible head/tail statements match. When the persisted findings lost middle
+	// content to bounded clipping, an intermediate blocking finding could be hidden; fail closed and require
+	// rework, owner verification/decision, or an explicit waiver instead of a follow-up/covered_by text match.
+	if FindingsTextTruncated(in.FindingsTruncated, in.Findings) {
+		return fmt.Errorf("cannot accept task %s: the independent auto-review findings were truncated to a bounded preview, so text coverage cannot prove every finding was handled; send the review back with rework, use user_check or a verified owner decision, or record an explicit auto_review_waiver", in.TodoID)
+	}
 	if d.linkedFollowUp() {
 		if !acceptgap.ReviewCovered(d.deferredScope, d.followUpID, d.followUpTitle, d.followUpNotes, d.followUpCriteria, in.Findings, in.FailureText) {
 			return fmt.Errorf("cannot accept task %s: linked follow-up %s and deferred_scope do not cover the independent auto-review findings: name the review findings in the follow-up and deferred_scope, or use user_check, a verified owner decision, or an explicit auto_review_waiver", in.TodoID, d.followUpID)

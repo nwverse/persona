@@ -246,9 +246,11 @@ func TestAcceptanceGapFollowUpConvergence(t *testing.T) {
 				const c2 = "完成线上灰度验收"
 				fx.seedParentWithReport("todo_parent", "sess_parent", "完成代码合入和线上灰度验收", []string{c1, c2}, closeoutReport("Missing", "Production canary validation on live release"))
 				fx.seedTodo(db.TodoRow{
-					ID:     "todo_follow",
-					Title:  c2 + "跟进",
-					Notes:  "负责" + c2 + "的收尾与证据归档",
+					ID:    "todo_follow",
+					Title: c2 + "跟进",
+					// The carrier itself carries the English closeout wording: unverified check evidence can no
+					// longer bridge a cross-language Closeout gap, so the follow-up text must bind it directly.
+					Notes:  "负责" + c2 + "的收尾与证据归档。Production canary validation on live release.",
 					PartOf: "todo_parent",
 					Origin: "conv1",
 				}, nil)
@@ -348,7 +350,7 @@ func TestAcceptanceGapFollowUpConvergence(t *testing.T) {
 				fx.seedTodo(db.TodoRow{
 					ID:     "todo_follow",
 					Title:  "Post-merge rollout verification",
-					Notes:  "Production canary validation on live release cluster.\nTelemetry alert pipeline verification.",
+					Notes:  "Production canary validation on live release cluster.\nTelemetry alert pipeline verification pending real traffic.",
 					PartOf: "todo_parent",
 					Origin: "conv1",
 				}, nil)
@@ -722,6 +724,28 @@ func TestAcceptanceGapClippedCloseoutRefetchFailureIsRetryable(t *testing.T) {
 	res = fx.tool("conv1", "task_review", map[string]any{"todo_id": "todo_parent", "verdict": "accepted", "checks": checks, "note": "Done"})
 	if !res.IsError || !strings.Contains(toolResultText(res), "outstanding acceptance gap") || !strings.Contains(toolResultText(res), "Production validation") {
 		t.Fatalf("retry after refetch failure did not enforce the full clipped report: %+v", res)
+	}
+}
+
+func TestAcceptanceGapClippedCloseoutWithoutItemIDIsRetryable(t *testing.T) {
+	fx := newDispositionFixture(t)
+	fx.setPolicy("autonomous")
+	const c1 = "Ship code fix"
+	preview := "The analysis is ready.\n\n### Persona 工作报告\n\n- Status: done\n- Miss"
+	fx.seedParentWithReport("todo_parent", "sess_parent", "Ship code fix", []string{c1}, preview)
+	now := time.Now().UTC().Truncate(time.Second)
+	// FullSize marks the preview clipped, but the item carries no id so the full report cannot be re-fetched.
+	fx.hub.setConvItems("sess_parent",
+		proto.Item{Role: "user", Kind: proto.KindText, Text: "Ship code fix", TS: now.Add(-time.Minute)},
+		proto.Item{Role: "assistant", Kind: proto.KindText, Text: preview, FullSize: 4000, TS: now},
+	)
+	checks := []map[string]any{{"criterion": c1, "met": true, "evidence": "Tests pass"}}
+	res := fx.tool("conv1", "task_review", map[string]any{"todo_id": "todo_parent", "verdict": "accepted", "checks": checks, "note": "Done"})
+	if !res.IsError || !strings.Contains(toolResultText(res), "could not be read in full") {
+		t.Fatalf("clipped preview without item id must fail closed retryably, got %+v", res)
+	}
+	if row, err := fx.store.GetTodo(t.Context(), "todo_parent"); err != nil || row.DoneAt != nil {
+		t.Fatalf("unverifiable clipped report closed task: row=%+v err=%v", row, err)
 	}
 }
 

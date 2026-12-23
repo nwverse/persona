@@ -7,91 +7,197 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
-func TestReworkDispatchBindsPendingTurnToTargetSession(t *testing.T) {
-	now := time.Now().UTC()
-	var r assistantwire.ReworkState
-	if !BeginReworkDispatch(&r, now, "worker-sess", "box") {
+func beginTestDispatch(t *testing.T, r *assistantwire.ReworkState, now time.Time, token, machine, session string) {
+	t.Helper()
+	if !BeginReworkDispatch(r, now, "rv_1", 2, token, machine, session) {
 		t.Fatal("begin dispatch failed")
-	}
-	if !ReworkDispatchPending(r.ReworkDispatch) {
-		t.Fatal("dispatch should be pending")
-	}
-	workerOK := func() bool { return true }
-
-	// A turn from another session never matches the pending delivery target.
-	if MatchReworkTarget(r, "other-sess", func(m string) bool { return m == "box" }, true, now.Add(time.Second), workerOK) {
-		t.Fatal("pending turn from a different session matched the delivery target")
-	}
-	// A turn from another machine is rejected too.
-	if MatchReworkTarget(r, "worker-sess", func(m string) bool { return m == "other-box" }, true, now.Add(time.Second), workerOK) {
-		t.Fatal("pending turn from a different machine matched")
-	}
-	// The bound worker session matches.
-	if !MatchReworkTarget(r, "worker-sess", func(m string) bool { return m == "box" }, true, now.Add(time.Second), workerOK) {
-		t.Fatal("bound worker session should match pending target")
-	}
-	// A turn earlier than the pending attempt is ignored.
-	if MatchReworkTarget(r, "worker-sess", func(m string) bool { return m == "box" }, true, now.Add(-time.Second), workerOK) {
-		t.Fatal("turn before dispatch should not match")
 	}
 }
 
-func TestReworkDispatchJoinsEarlyTurnWithReceipt(t *testing.T) {
+func TestReworkDispatchBindsPendingToExactTarget(t *testing.T) {
+	now := time.Now().UTC()
+	var r assistantwire.ReworkState
+	beginTestDispatch(t, &r, now, "tok-1", "box", "worker-sess")
+	if !ReworkDispatchPending(r.ReworkDispatch) {
+		t.Fatal("dispatch should be pending")
+	}
+
+	// An empty target is rejected at registration.
+	var empty assistantwire.ReworkState
+	if BeginReworkDispatch(&empty, now, "rv_1", 2, "tok", "", "s") {
+		t.Fatal("empty machine target must not register a pending attempt")
+	}
+	if BeginReworkDispatch(&empty, now, "rv_1", 2, "tok", "box", "") {
+		t.Fatal("empty session target must not register a pending attempt")
+	}
+
+	// A turn from another session/machine never matches the bound target.
+	if r.ReworkDispatch.MatchesTarget("box", "other-sess") {
+		t.Fatal("different session matched")
+	}
+	if r.ReworkDispatch.MatchesTarget("other-box", "worker-sess") {
+		t.Fatal("different machine matched")
+	}
+	if !r.ReworkDispatch.MatchesTarget("box", "worker-sess") {
+		t.Fatal("bound target should match")
+	}
+}
+
+func TestReworkDispatchJoinsOnlyMatchingEarlyTurn(t *testing.T) {
 	t0 := time.Now().UTC()
 	var r assistantwire.ReworkState
-	BeginReworkDispatch(&r, t0, "worker-sess", "box")
+	beginTestDispatch(t, &r, t0, "tok-1", "box", "worker-B")
 
-	early := t0.Add(200 * time.Millisecond)
-	if !ObserveReworkTurn(&r, early, true) {
-		t.Fatal("early matched turn not observed")
+	// Old worker A starts early but the rework is bound to B: it must not be recorded or unlock anything.
+	if ObservePendingReworkTurn(&r, t0.Add(100*time.Millisecond), "box", "worker-A") {
+		t.Fatal("early turn from non-target worker A must not be observed")
+	}
+	if !r.ReworkDispatch.TurnSeenAt.IsZero() {
+		t.Fatal("non-target early turn must not be stored")
+	}
+	if !ObservePendingReworkTurn(&r, t0.Add(200*time.Millisecond), "box", "worker-B") {
+		t.Fatal("bound worker B early turn must be observed")
 	}
 	if !r.ReworkStartedAt.IsZero() {
 		t.Fatal("an early pending turn must not stamp ReworkStartedAt before the receipt")
 	}
-	if r.ReworkDispatch.TurnSeenAt.IsZero() {
-		t.Fatal("early turn time must be retained for the receipt to join")
-	}
 
-	receipt := t0.Add(500 * time.Millisecond)
-	if !ConfirmReworkDispatch(&r, receipt, "worker-sess", "box") {
-		t.Fatal("confirm failed")
+	// A receipt for A (cross-target) is ignored.
+	if ConfirmReworkDispatch(&r, t0.Add(400*time.Millisecond), "tok-1", "rv_1", 2, "box", "worker-A") {
+		t.Fatal("cross-target receipt must not confirm")
 	}
-	if r.ReworkDispatchedAt != receipt || r.ReworkTargetSession != "worker-sess" {
+	// The correct B receipt joins the stored B turn.
+	receipt := t0.Add(500 * time.Millisecond)
+	if !ConfirmReworkDispatch(&r, receipt, "tok-1", "rv_1", 2, "box", "worker-B") {
+		t.Fatal("matching receipt failed")
+	}
+	if r.ReworkDispatchedAt != receipt || r.ReworkTargetSession != "worker-B" {
 		t.Fatalf("receipt not recorded: %+v", r)
 	}
-	if !r.ReworkStartedAt.Equal(early) {
-		t.Fatalf("receipt did not join the early turn: started=%v want=%v", r.ReworkStartedAt, early)
+	if want := t0.Add(200 * time.Millisecond); !r.ReworkStartedAt.Equal(want) {
+		t.Fatalf("receipt did not join B early turn: started=%v want=%v", r.ReworkStartedAt, want)
 	}
 	if !r.ReworkDispatch.IsZero() {
 		t.Fatal("confirm must clear the pending dispatch")
 	}
 }
 
-func TestReworkDispatchTurnAfterReceiptStampsNow(t *testing.T) {
-	now := time.Now().UTC()
+func TestReworkDispatchLateWorkerBUnlocksAfterConfirm(t *testing.T) {
+	t0 := time.Now().UTC()
 	var r assistantwire.ReworkState
-	BeginReworkDispatch(&r, now, "worker-sess", "box")
-	ConfirmReworkDispatch(&r, now.Add(time.Second), "worker-sess", "box")
-	turnAt := now.Add(2 * time.Second)
-	if !ObserveReworkTurn(&r, turnAt, true) {
-		t.Fatal("post-receipt turn not observed")
+	beginTestDispatch(t, &r, t0, "tok-1", "box", "worker-B")
+	if !ConfirmReworkDispatch(&r, t0.Add(time.Second), "tok-1", "rv_1", 2, "box", "worker-B") {
+		t.Fatal("confirm failed")
+	}
+	// B's late turn (even though the review originally ran on A) confirms the new round.
+	turnAt := t0.Add(2 * time.Second)
+	if !ObserveConfirmedReworkTurn(&r, turnAt, "box", "worker-B") {
+		t.Fatal("confirmed target B turn must unlock the new round")
 	}
 	if !r.ReworkStartedAt.Equal(turnAt) {
 		t.Fatalf("ReworkStartedAt=%v want %v", r.ReworkStartedAt, turnAt)
+	}
+	// A's turn after B's confirmation does not move the stamp.
+	if ObserveConfirmedReworkTurn(&r, t0.Add(3*time.Second), "box", "worker-A") {
+		t.Fatal("non-target A turn must not confirm")
+	}
+}
+
+func TestReworkDispatchStaleReceiptCannotConsumeNewAttempt(t *testing.T) {
+	t0 := time.Now().UTC()
+	var r assistantwire.ReworkState
+	beginTestDispatch(t, &r, t0, "tok-old", "box", "worker-B")
+	// First attempt failed send and was cancelled.
+	if !CancelReworkDispatch(&r) {
+		t.Fatal("cancel failed")
+	}
+	// A new retry attempt with a fresh token and seq.
+	if !BeginReworkDispatch(&r, t0.Add(time.Minute), "rv_1", 2, "tok-new", "box", "worker-B") {
+		t.Fatal("retry begin failed")
+	}
+	if r.ReworkAttemptSeq != 2 || r.ReworkDispatch.AttemptSeq != 2 {
+		t.Fatalf("attempt seq should be monotonic 2, state=%+v", r)
+	}
+	// The old attempt's async receipt arrives late with its old token: ignored.
+	if ConfirmReworkDispatch(&r, t0.Add(2*time.Minute), "tok-old", "rv_1", 2, "box", "worker-B") {
+		t.Fatal("old-token receipt must not consume the new pending attempt")
+	}
+	if r.ReworkDispatch.PendingAt.IsZero() {
+		t.Fatal("new pending attempt must survive the stale receipt")
+	}
+	// A receipt for a different review round is ignored too.
+	if ConfirmReworkDispatch(&r, t0.Add(2*time.Minute), "tok-new", "rv_1", 3, "box", "worker-B") {
+		t.Fatal("wrong review round receipt must be ignored")
+	}
+	// The current token confirms.
+	if !ConfirmReworkDispatch(&r, t0.Add(2*time.Minute), "tok-new", "rv_1", 2, "box", "worker-B") {
+		t.Fatal("current receipt must confirm")
+	}
+}
+
+func TestReworkDispatchReviewIdentityMismatchRejected(t *testing.T) {
+	now := time.Now().UTC()
+	var r assistantwire.ReworkState
+	beginTestDispatch(t, &r, now, "tok-1", "box", "worker-B")
+	if ConfirmReworkDispatch(&r, now.Add(time.Second), "tok-1", "rv_other", 2, "box", "worker-B") {
+		t.Fatal("different review run receipt must be ignored")
+	}
+	if !ConfirmReworkDispatch(&r, now.Add(time.Second), "tok-1", "rv_1", 2, "box", "worker-B") {
+		t.Fatal("matching review receipt must confirm")
 	}
 }
 
 func TestReworkDispatchCancelDropsPending(t *testing.T) {
 	now := time.Now().UTC()
 	var r assistantwire.ReworkState
-	BeginReworkDispatch(&r, now, "worker-sess", "box")
+	beginTestDispatch(t, &r, now, "tok-1", "box", "worker-sess")
 	if !CancelReworkDispatch(&r) {
 		t.Fatal("cancel should clear a pending attempt")
 	}
 	if ReworkDispatchPending(r.ReworkDispatch) {
 		t.Fatal("pending dispatch survived cancel")
 	}
-	if ConfirmReworkDispatch(&r, now, "worker-sess", "box") {
+	if ConfirmReworkDispatch(&r, now, "tok-1", "rv_1", 2, "box", "worker-sess") {
 		t.Fatal("confirm after cancel must fail closed")
+	}
+}
+
+func TestBindCurrentEscalatedReworkTargetGuard(t *testing.T) {
+	now := time.Now().UTC()
+	var r assistantwire.ReworkState
+	if BindCurrentEscalatedReworkTarget(&r, now, "box", "B", 1, 1, time.Time{}, "blocking") {
+		t.Fatal("a non-ahead task round must not bind")
+	}
+	if !BindCurrentEscalatedReworkTarget(&r, now, "box", "B", 0, 1, time.Time{}, "blocking") {
+		t.Fatal("current-round blocking review should bind the ladder target")
+	}
+	if m, s, _, ok := r.ConfirmedTarget(); !ok || m != "box" || s != "B" {
+		t.Fatalf("ladder target not bound: %+v", r)
+	}
+	r = assistantwire.ReworkState{ReworkStartedAt: now}
+	if BindCurrentEscalatedReworkTarget(&r, now, "box", "C", 0, 1, now, "blocking") {
+		t.Fatal("an already-started round must not be retargeted")
+	}
+	r = assistantwire.ReworkState{}
+	if BindCurrentEscalatedReworkTarget(&r, now, "box", "B", 0, 1, time.Time{}, "clean") {
+		t.Fatal("clean review must not be retargeted")
+	}
+}
+
+func TestBindEscalatedReworkTargetReplacesStaleTarget(t *testing.T) {
+	now := time.Now().UTC()
+	var r assistantwire.ReworkState
+	beginTestDispatch(t, &r, now, "tok-1", "box", "worker-A")
+	// Ladder handoff to B supersedes the in-flight A attempt.
+	ResetReworkAttempt(&r)
+	if !BindEscalatedReworkTarget(&r, now.Add(time.Second), "box2", "worker-B") {
+		t.Fatal("escalated target bind failed")
+	}
+	m, s, since, ok := r.ConfirmedTarget()
+	if !ok || m != "box2" || s != "worker-B" || !since.Equal(now.Add(time.Second)) {
+		t.Fatalf("escalated target not bound: m=%q s=%q since=%v ok=%v", m, s, since, ok)
+	}
+	if !ObserveConfirmedReworkTurn(&r, now.Add(2*time.Second), "box2", "worker-B") {
+		t.Fatal("new ladder worker B must confirm the round")
 	}
 }

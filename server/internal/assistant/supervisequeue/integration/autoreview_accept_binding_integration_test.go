@@ -13,6 +13,42 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+// TestAutoReviewTruncatedFindingsRefuseTextCoverage pins review P1 #6 end-to-end: a historical ClipMiddle marker
+// means an intermediate blocking finding may be hidden, so a follow-up covering only the visible head/tail is
+// refused; user_check remains a lawful owner path.
+func TestAutoReviewTruncatedFindingsRefuseTextCoverage(t *testing.T) {
+	now := time.Now().UTC()
+	findings := "P1 head authentication token refresh race\n" + strings.Repeat("middle filler word ", 4000) + "\n…\nP2 tail rollback drill"
+	raw := autoReviewSeedFindings(t, "rv_truncated", "blocking", now.Add(-5*time.Minute), time.Time{}, now.Add(-4*time.Minute),
+		assistantwire.AutoReviewOutcomeBlocking, "", findings, 0)
+	svc, st, _ := newAutoReviewEnv(t, autoReviewAcceptWorker(now), nil, raw)
+	st.mu.Lock()
+	st.todos = append(st.todos, db.TodoRow{
+		ID: "todo_ar_follow_trunc", Title: "Fix auth token refresh race and rollback drill", Notes: "head and tail only",
+		PartOf: arTodoID, Origin: arMainConv, CreatedAt: now, UpdatedAt: now,
+	})
+	st.mu.Unlock()
+	text, failed := acceptAutoReview(t, svc, map[string]any{
+		"todo_id": arTodoID, "verdict": "accepted", "note": "covered by follow-up",
+		"deferred_scope": "auth token refresh race rollback drill", "follow_up_todo_id": "todo_ar_follow_trunc",
+		"checks": autoReviewAcceptChecks(),
+	})
+	if !failed || !strings.Contains(text, "truncated") {
+		t.Fatalf("truncated findings must refuse text coverage, failed=%v text=%s", failed, text)
+	}
+	if autoReviewTodoDone(st) {
+		t.Fatal("truncated text coverage closed the task")
+	}
+	// Owner verification is an explicit non-text disposition and still passes.
+	text, failed = acceptAutoReview(t, svc, map[string]any{
+		"todo_id": arTodoID, "verdict": "accepted", "note": "owner checked", "user_check": true,
+		"checks": autoReviewAcceptChecks(),
+	})
+	if failed {
+		t.Fatalf("user_check must remain available for truncated findings: %s", text)
+	}
+}
+
 func TestAutoReviewAcceptGateHistoricalUnavailableFailsClosed(t *testing.T) {
 	now := time.Now().UTC()
 	t.Run("historical readonly_unsupported unavailable refused", func(t *testing.T) {
@@ -175,6 +211,127 @@ func TestAutoReviewAcceptGateOtherSessionDoesNotClearReworkBlock(t *testing.T) {
 		ar, ok := st.persistedAutoReview(arTodoID)
 		_, has := ar["rework_started_at"]
 		return ok && has
+	})
+}
+
+// TestAutoReviewReworkReplacementWorkerBUnlocksWhenOldWorkerAStartsFirst pins review P1 #4: the rework is bound to
+// the concrete delivery target worker-B. An early turn from the old reviewed worker A must not unlock it, while B's
+// later turn does even though worker_session_id still names A.
+func TestAutoReviewReworkReplacementWorkerBUnlocksWhenOldWorkerAStartsFirst(t *testing.T) {
+	now := time.Now().UTC()
+	const workerA = "worker-a-old"
+	const workerB = "worker-b-new"
+	doc := map[string]any{
+		"id": "rv_replace_worker", "state": "blocking", "work": now.Add(-10 * time.Minute).Format(time.RFC3339Nano),
+		"round": 0, "rework_round": 1, "machine_id": "box", "cwd": arWorktree, "launcher": "codex", "model": "gpt-5",
+		"started_at": now.Add(-9 * time.Minute), "ended_at": now.Add(-5 * time.Minute),
+		"outcome": assistantwire.AutoReviewOutcomeBlocking,
+		// The review originally ran against worker A; the escalation/handoff moved delivery to B.
+		"worker_session_id":    workerA,
+		"rework_dispatched_at": now.Add(-time.Minute), "rework_target_session": workerB, "rework_target_machine": "box",
+	}
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, st, hub := newAutoReviewEnv(t, autoReviewAcceptWorker(now), nil, raw)
+	st.mu.Lock()
+	for i := range st.supervision {
+		if st.supervision[i].TodoID == arTodoID {
+			st.supervision[i].State = "rework"
+			st.supervision[i].Round = 1
+		}
+	}
+	for _, sess := range []string{workerA, workerB} {
+		st.agents = append(st.agents, db.TodoAgentRow{
+			TodoID: arTodoID, MachineID: "box", SessionID: sess, Title: "Worker " + sess,
+			Cwd: arWorktree, Agent: "claude", LinkedAt: now.Add(-20 * time.Minute),
+		})
+	}
+	st.mu.Unlock()
+	hub.mu.Lock()
+	for _, sess := range []string{workerA, workerB} {
+		hub.sessions["box"] = append(hub.sessions["box"], proto.Session{
+			SessionID: sess, MachineID: "box", Cwd: arWorktree, Status: proto.StatusIdle, UpdatedAt: now,
+		})
+	}
+	hub.mu.Unlock()
+
+	// Old worker A starts first: it is not the bound target B and must not stamp the new round.
+	svc.TurnStarted(t.Context(), assistant.SessionRef{MachineID: "box", SessionID: workerA})
+	if ar, ok := st.persistedAutoReview(arTodoID); !ok {
+		t.Fatal("missing persisted auto-review")
+	} else if _, has := ar["rework_started_at"]; has {
+		t.Fatalf("old worker A unlocked a rework bound to B: %+v", ar)
+	}
+	// Replacement worker B starts and confirms the new round despite the stale worker_session_id=A.
+	svc.TurnStarted(t.Context(), assistant.SessionRef{MachineID: "box", SessionID: workerB})
+	waitAutoReview(t, hub, "replacement worker B stamps rework_started_at", func() bool {
+		ar, ok := st.persistedAutoReview(arTodoID)
+		_, has := ar["rework_started_at"]
+		return ok && has
+	})
+}
+
+// TestAutoReviewPendingReworkEarlyTurnFromTargetIsJoinsReceipt is the Service-level companion to the codereview
+// tuple tests: an early turn from the bound pending target is retained until the receipt confirms.
+func TestAutoReviewPendingReworkEarlyTurnOnlyFromBoundTarget(t *testing.T) {
+	now := time.Now().UTC()
+	const workerA = "worker-a-old"
+	const workerB = "worker-b-new"
+	doc := map[string]any{
+		"id": "rv_pending_identity", "state": "blocking", "work": now.Add(-10 * time.Minute).Format(time.RFC3339Nano),
+		"round": 0, "rework_round": 1, "machine_id": "box", "cwd": arWorktree, "launcher": "codex", "model": "gpt-5",
+		"started_at": now.Add(-9 * time.Minute), "ended_at": now.Add(-5 * time.Minute),
+		"outcome": assistantwire.AutoReviewOutcomeBlocking, "worker_session_id": workerA,
+		"rework_dispatch": map[string]any{
+			"pending_at": now.Add(-30 * time.Second), "pending_session": workerB, "pending_machine": "box",
+			"review_id": "rv_pending_identity", "review_round": 0, "attempt_seq": 1, "attempt_token": "tok-1",
+		},
+	}
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, st, hub := newAutoReviewEnv(t, autoReviewAcceptWorker(now), nil, raw)
+	st.mu.Lock()
+	for i := range st.supervision {
+		if st.supervision[i].TodoID == arTodoID {
+			st.supervision[i].State = "rework"
+			st.supervision[i].Round = 1
+		}
+	}
+	for _, sess := range []string{workerA, workerB} {
+		st.agents = append(st.agents, db.TodoAgentRow{
+			TodoID: arTodoID, MachineID: "box", SessionID: sess, Title: "Worker " + sess,
+			Cwd: arWorktree, Agent: "claude", LinkedAt: now.Add(-20 * time.Minute),
+		})
+	}
+	st.mu.Unlock()
+	hub.mu.Lock()
+	for _, sess := range []string{workerA, workerB} {
+		hub.sessions["box"] = append(hub.sessions["box"], proto.Session{
+			SessionID: sess, MachineID: "box", Cwd: arWorktree, Status: proto.StatusIdle, UpdatedAt: now,
+		})
+	}
+	hub.mu.Unlock()
+
+	svc.TurnStarted(t.Context(), assistant.SessionRef{MachineID: "box", SessionID: workerA})
+	if ar, ok := st.persistedAutoReview(arTodoID); !ok {
+		t.Fatal("missing persisted auto-review")
+	} else if d, _ := ar["rework_dispatch"].(map[string]any); d != nil {
+		if _, has := d["turn_session"]; has {
+			t.Fatalf("non-target A early turn was stored: %+v", d)
+		}
+	}
+	svc.TurnStarted(t.Context(), assistant.SessionRef{MachineID: "box", SessionID: workerB})
+	waitAutoReview(t, hub, "bound B early turn is recorded", func() bool {
+		ar, ok := st.persistedAutoReview(arTodoID)
+		if !ok {
+			return false
+		}
+		d, _ := ar["rework_dispatch"].(map[string]any)
+		return d != nil && d["turn_session"] == workerB
 	})
 }
 

@@ -63,13 +63,14 @@ func CoversWithTitle(scope, followUpID, followUpTitle string, followUp []string,
 	return false
 }
 
-// BridgesCoveredGap reports whether a Closeout gap strictly binds to an already-settled check gap
-// (its criterion, text, or recorded evidence), settling cross-source or cross-language duplicates
-// without covering unrelated Closeout items. The match is swap-resistant: a word replacement such
-// as production/staging or acceptance/cancellation no longer bridges.
+// BridgesCoveredGap reports whether a Closeout gap strictly binds to an already-settled check criterion
+// (its stable criterion/text, never unverified evidence), settling cross-source or cross-language duplicates
+// without covering unrelated Closeout items. Direction is criterion -> Closeout statement: every distinctive
+// token of the settled criterion must occur in the Closeout line, which may add context words. The match is
+// swap-resistant: a word replacement such as production/staging or acceptance/cancellation no longer bridges.
 func BridgesCoveredGap(gapText string, coveredTexts []string) bool {
 	for _, ref := range coveredTexts {
-		if strictSameWork(gapText, ref) {
+		if CoversRequirement(ref, gapText) {
 			return true
 		}
 	}

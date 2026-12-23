@@ -167,19 +167,24 @@ func TestCoversWithTitle(t *testing.T) {
 }
 
 func TestBridgesCoveredGap(t *testing.T) {
+	// Only stable criterion text is ever added to the bridge set; the directional criterion -> Closeout
+	// containment lets a verbose Closeout line carry extra context while rejecting swapped work.
 	covered := []string{
 		"完成线上灰度验收",
-		"Production canary validation is pending live release",
-		"Not run",
+		"Production canary validation",
 	}
 	if !BridgesCoveredGap("Production canary validation on live release", covered) {
-		t.Fatal("expected covered check evidence to bridge matching Closeout gap")
+		t.Fatal("expected criterion to bridge matching Closeout gap")
 	}
 	if BridgesCoveredGap("Database migration rollback drill", covered) {
 		t.Fatal("unrelated Closeout gap must not be bridged")
 	}
-	if BridgesCoveredGap("Another task not run", covered) {
-		t.Fatal("generic single-token check evidence must not bridge unrelated Closeout gap")
+	if BridgesCoveredGap("Another task not run", []string{"Not run"}) {
+		t.Fatal("a function-word-only criterion must not bridge an unrelated Closeout gap")
+	}
+	// Unverified evidence wording is not a bridge reference even when it overlaps the Closeout line.
+	if BridgesCoveredGap("Run production smoke tests", []string{"Run staging smoke tests"}) {
+		t.Fatal("swapped qualifier must not bridge")
 	}
 }
 

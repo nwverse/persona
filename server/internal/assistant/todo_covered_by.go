@@ -87,8 +87,17 @@ func (s *Service) validateCoveredByTarget(sourceID, targetID string) (Todo, erro
 
 // coveredByRegistration is the resolved argument for one review call.
 type coveredByRegistration struct {
-	targetID string
-	target   Todo
+	targetID    string
+	target      Todo
+	fingerprint string
+}
+
+func coveredByScopeFingerprint(target Todo) string {
+	var dw []string
+	if target.Supervision != nil {
+		dw = target.Supervision.DoneWhen
+	}
+	return db.CoveredByScopeFingerprint(target.Title, target.Notes, dw)
 }
 
 // resolveCoveredByRegistration enforces the feature gate and the target rules for a review call. It returns a zero
@@ -103,35 +112,33 @@ func (s *Service) resolveCoveredByRegistration(ctx context.Context, sourceID, id
 	if err != nil {
 		return coveredByRegistration{}, err
 	}
-	return coveredByRegistration{targetID: id, target: target}, nil
+	return coveredByRegistration{targetID: id, target: target, fingerprint: coveredByScopeFingerprint(target)}, nil
 }
 
-// todoCoveredByStore is the narrow Postgres capability for the covered-by column (#31238).
-type todoCoveredByStore interface {
-	SetTodoCoveredBy(ctx context.Context, id, target string, at time.Time) (*db.TodoRow, error)
-}
-
-// persistCoveredBy stores the edge on the source row and updates the in-memory copy. It is called after the review
-// ledger/closure write so the relation column never races the terminal update.
-func (s *Service) persistCoveredBy(ctx context.Context, sourceID, targetID string) error {
+func (s *Service) persistCoveredBy(ctx context.Context, sourceID, targetID, fingerprint string) error {
 	targetID = strings.TrimSpace(targetID)
 	if sourceID == "" || targetID == "" {
 		return nil
 	}
 	now := time.Now().UTC()
-	if st, ok := s.store().(todoCoveredByStore); ok {
-		row, err := st.SetTodoCoveredBy(ctx, sourceID, targetID, now)
+	if st, ok := s.store().(interface {
+		SetTodoCoveredByGuarded(context.Context, string, string, time.Time, string, bool) (*db.TodoRow, error)
+	}); ok {
+		row, err := st.SetTodoCoveredByGuarded(ctx, sourceID, targetID, now, fingerprint, true)
 		if err != nil {
 			return err
 		}
 		s.setTodoRow(sourceID, *row, nil)
 		return nil
 	}
-	// Storeless / in-memory test path: update memory directly.
+	if fingerprint != "" { // storeless path: re-check snapshot and active agent in memory
+		if target, ok := s.todoNow(targetID); !ok || coveredByScopeFingerprint(target) != fingerprint || !todoHasActiveAgent(target) {
+			return db.ErrTodoCoveredByChanged
+		}
+	}
 	s.todos.mu.Lock()
 	if t := s.todos.todos[sourceID]; t != nil {
-		t.CoveredBy = targetID
-		t.UpdatedAt = now
+		t.CoveredBy, t.UpdatedAt = targetID, now
 	}
 	s.todos.mu.Unlock()
 	return nil

@@ -1253,6 +1253,12 @@ func writeTodoCompletion(ctx context.Context, tx pgx.Tx, cur *TodoRow, edit todo
 // It only updates the relation column and timestamp; it never closes or topology-merges the source, unlike
 // ProjectMerged. The caller validates the target and the feature gate.
 func (d *DB) SetTodoCoveredBy(ctx context.Context, id, target string, at time.Time) (*TodoRow, error) {
+	return d.SetTodoCoveredByGuarded(ctx, id, target, at, "", false)
+}
+
+// SetTodoCoveredByGuarded is SetTodoCoveredBy with the same in-transaction scope fingerprint and active-agent
+// re-check used by ReviewTodo, so a target that drifted after the assistant precheck cannot absorb the edge.
+func (d *DB) SetTodoCoveredByGuarded(ctx context.Context, id, target string, at time.Time, fingerprint string, requireActiveAgent bool) (*TodoRow, error) {
 	at = at.UTC()
 	id = strings.TrimSpace(id)
 	target = strings.TrimSpace(target)
@@ -1267,6 +1273,11 @@ func (d *DB) SetTodoCoveredBy(ctx context.Context, id, target string, at time.Ti
 				return err
 			}
 			if err := reviewCoveredByTargetError(coveredTarget, target); err != nil {
+				return err
+			}
+			if err := checkCoveredByScopeTx(ctx, tx, coveredTarget, &CoveredByScopeGuard{
+				Fingerprint: fingerprint, RequireActiveAgent: requireActiveAgent,
+			}); err != nil {
 				return err
 			}
 		} else if _, err := LockTodoTx(ctx, tx, id); err != nil {

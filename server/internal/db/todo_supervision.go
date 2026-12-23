@@ -3,6 +3,8 @@ package db
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,6 +25,33 @@ var ErrTodoDeliveryChanged = errors.New("todo delivery changed during verificati
 
 // ErrTodoCoveredByInvalid means a review's covered_by target is missing, closed, cancelled or failed.
 var ErrTodoCoveredByInvalid = errors.New("covered_by target is not an open task")
+
+// ErrTodoCoveredByChanged means the covered_by target's scope snapshot or active-agent binding drifted after the
+// review precheck. It wraps ErrTodoStateConflict so callers classify it as a retryable conflict.
+var ErrTodoCoveredByChanged = fmt.Errorf("%w: covered_by target scope or active agent changed after precheck", ErrTodoStateConflict)
+
+// CoveredByScopeFingerprint is the deterministic snapshot of a covered_by target's carrying scope: title, notes and
+// current done_when criteria. The assistant precheck and the transaction recheck hash the same canonical parts so a
+// post-precheck scope rewrite (or active-agent release) rolls the whole review back.
+func CoveredByScopeFingerprint(title, notes string, doneWhen []string) string {
+	h := sha256.New()
+	writePart := func(part string) {
+		_, _ = h.Write([]byte(strings.TrimSpace(part)))
+		_, _ = h.Write([]byte{0})
+	}
+	writePart(title)
+	writePart(notes)
+	for _, criterion := range doneWhen {
+		writePart(criterion)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// CoveredByScopeGuard binds the covered_by target to its precheck fingerprint and active-agent requirement.
+type CoveredByScopeGuard struct {
+	Fingerprint        string
+	RequireActiveAgent bool
+}
 
 const TodoStagesKey = "assistant.todo_stages"
 
@@ -376,6 +405,9 @@ type TodoReviewGuard struct {
 	// CoveredBy records the open task carrying the remaining work, written in the same transaction
 	// as the closure and ledger so a failure cannot leave a closed task without its carrier edge.
 	CoveredBy string
+	// CoveredByScope re-validates the CoveredBy target's precheck scope fingerprint and active-agent binding
+	// inside the close transaction after both rows are locked; a drift rolls the entire review back.
+	CoveredByScope *CoveredByScopeGuard
 	// Pipeline writes the collaboration pipeline row in the same transaction as the task closure and ledger, so a
 	// conflict rolls the whole review back for a retryable result.
 	Pipeline *TodoRolePipelineWrite
@@ -500,6 +532,11 @@ func reviewDoneTodo(ctx context.Context, tx pgx.Tx, id, reason string, accepted 
 		if err := reviewCoveredByTargetError(coveredTarget, coveredBy); err != nil {
 			return nil, false, err
 		}
+		if expected.CoveredByScope != nil {
+			if err := checkCoveredByScopeTx(ctx, tx, coveredTarget, expected.CoveredByScope); err != nil {
+				return nil, false, err
+			}
+		}
 	}
 	if expected.OwnerPassAt != nil {
 		// Acceptance belongs to the round that asked for it. Closing and reopening
@@ -581,6 +618,40 @@ func reviewCoveredByTargetError(target *TodoRow, targetID string) error {
 	}
 	if target.DoneAt != nil || target.DoneBy == DoneByCancelled || target.StartError != "" {
 		return fmt.Errorf("%w: task %q is already closed", ErrTodoCoveredByInvalid, targetID)
+	}
+	return nil
+}
+
+// checkCoveredByScopeTx re-validates a covered_by target inside the review transaction after the source and target
+// rows are locked in ID order. It fails closed (rolling the review back) when the target's scope fingerprint
+// drifted from the precheck snapshot or its last active agent was released/dismissed.
+func checkCoveredByScopeTx(ctx context.Context, tx pgx.Tx, target *TodoRow, guard *CoveredByScopeGuard) error {
+	if target == nil || guard == nil {
+		return nil
+	}
+	if guard.Fingerprint != "" {
+		// Read done_when only when a fingerprint is actually bound: older partial-migration fixtures may lack
+		// later supervision columns, and an unbound edge must keep working exactly as before.
+		var doneWhen []string
+		if sup, ok, err := GetTodoSupervisionTx(ctx, tx, target.ID); err != nil {
+			return err
+		} else if ok {
+			doneWhen = sup.DoneWhen
+		}
+		if current := CoveredByScopeFingerprint(target.Title, target.Notes, doneWhen); current != guard.Fingerprint {
+			return fmt.Errorf("%w: task %q scope changed after precheck", ErrTodoCoveredByChanged, target.ID)
+		}
+	}
+	if guard.RequireActiveAgent {
+		var active int
+		if err := tx.QueryRow(ctx,
+			`SELECT count(*) FROM todo_agents WHERE todo_id = $1 AND released_at IS NULL AND dismissed_at IS NULL`,
+			target.ID).Scan(&active); err != nil {
+			return err
+		}
+		if active == 0 {
+			return fmt.Errorf("%w: task %q has no active agent after precheck", ErrTodoCoveredByChanged, target.ID)
+		}
 	}
 	return nil
 }

@@ -117,7 +117,7 @@ func TestAcceptanceGapsDeferredScopeAliases(t *testing.T) {
 					checks[0] = ReviewCheck{Criterion: criterion, Met: false, Evidence: "Not run"}
 				case "closeout by title":
 					reply = gapReport("Missing", "Production sign-off and validation")
-					title, scope = "Production validation", "Track production validation separately"
+					title, scope = "Production sign-off and validation", "Track production sign-off and validation separately"
 				case "closeout by notes":
 					reply = gapReport("Waiting", "Production sign-off and validation")
 					title, notes = "Follow-up actions", "Production sign-off and validation on a real release"
