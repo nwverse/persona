@@ -32,6 +32,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/agents"
 	"github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/connectorwire"
@@ -43,6 +44,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/mcpwait"
+	"github.com/nwverse/persona/server/internal/modapi"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -73,6 +75,9 @@ type Options struct {
 	// Modules seeds this manager's effective module choices before the first live update. The zero value has every
 	// module on.
 	Modules moduleswitch.Set
+	// ClaimedModule is the owning host adapter's exact installation contract and durable authority source for one
+	// module whose records survive package replacement. Nil keeps ordinary extension behavior.
+	ClaimedModule modapi.ClaimedModulePolicy
 	// Dir is the data directory (~/.persona): hub.json, extensions/ in it, and secret.key unless SecretKey says.
 	Dir string
 	// SecretKey is the manager's own key file (the built-in manager's in its directory, managerconf.OwnFile); "":
@@ -124,6 +129,15 @@ type Options struct {
 	// RecordingBridge returns the independent host-Ports provider for the recording UDS seams. It does not depend on
 	// a live legacy Capture; nil falls back to type-asserting RecordingCapture for older embedders.
 	RecordingBridge func() any
+	// RecordingRuntime is the same Manager-scoped selector used by the Assistant. It decides both candidate seals,
+	// route fail-closed behavior and readiness; nil in older embedders preserves the default legacy seal.
+	RecordingRuntime *meetingbook.RecordingRuntime
+	// RestartManager performs the supervised full Manager restart after a trial selection is committed. Nil refuses
+	// the trial before freezing the current writer; an in-process writer swap is never substituted.
+	RestartManager func()
+	// BuiltinExecutable overrides the binary used for compiled standard extensions. Production leaves it empty and
+	// runs the current personad executable; an integration harness can point it at a separately built personad.
+	BuiltinExecutable string
 	// TranscriptionChanged invalidates the assistant's availability cache after an extension registry change.
 	// It must not block or call back into the registry; nil means no observer.
 	TranscriptionChanged func()

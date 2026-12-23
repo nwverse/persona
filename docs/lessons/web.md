@@ -303,6 +303,18 @@ commit. The icon library's path writer (`web/src/ui/icon-library/path-data.mjs`)
 of such a run. A generator that compacts numbers needs the same guard, or the commit hook stops it on the first icon
 that happens to spell an address.
 
+## A module that arrives between a drawing and its effect is missed for good (#39882)
+
+`LaterNodes` drew an empty frame while the later icons loaded, and subscribed in an effect that began with
+`if (later) return`. When the icons came after the drawing and before the effect, nothing drew them again and the
+frame stayed empty. It was rare while only one module loaded late; once the table of file icons loaded on demand too,
+both modules landed together and most file links in a reply kept an empty icon in four runs of six.
+
+Use `onDemand(...).useModule()` (`web/src/lib/on-demand.ts`): `useSyncExternalStore` reads the value again when it
+subscribes, and a failed load is asked for again. A hand-written effect has to draw again when the value is already
+there. `Icon.later.test.tsx` holds React's scheduler tasks back (`setImmediate`, stubbed before `react-dom` loads) to
+put the arrival between the two every time.
+
 ## The first screen's icon list comes from what it draws, not from what its code names (#31830)
 
 A static scan of the first screen's modules finds about twice the icon names the first screen draws: extension
@@ -807,8 +819,10 @@ changes: merge it, keep its note, and append yours with a new pair.
 - It runs in a state updater, so React does it while it draws, and again for each waiting update when a draw is
   interrupted. With three such chats in the split stage the merges took longer than the items took to come. The waiting
   ones piled up, each draw had more to do than the last, and one frame reached 26 s.
-- A chat the page follows is cut to about its newest 128 items, but kept whole once an older item started a subagent or
-  is queued. The chats that do the most are the ones that only grow.
+- A chat the page follows is cut to about its newest 128 items, but was kept whole once an older item had started a
+  subagent or was queued. The chats that do the most were the ones that only grew. `followingWindowStart` now lets a
+  finished subagent go (#39468): what still needs its place keeps its own turn and all after it, never a hole, because
+  an older page is read from the window's first item.
 - `appendLive` (`web/src/lib/turns.ts`) now puts a batch at the end, or renews its items in place, and gives up for the
   whole merge when the batch may do anything else. `turns.live-merge.test.ts` holds both to the same result over
   thousands of made-up conversations, has one case for each condition, and counts how much of the chat is read.
@@ -2286,6 +2300,10 @@ with the all-account Refresh action: another provider's collector can time out a
 waiting. Propagate readback failures to the check button instead of swallowing them and reporting success. Preserve the
 shared reading sequence and credential fence so stale polls or another sign-in cannot overwrite the new result. Regress
 both a successful native check followed by changed readings and a successful check followed by a failed readback.
+
+A browser's `no-store` does not invalidate the manager's merged usage cache (#33701). When an explicit check
+publishes a new snapshot, invalidate the merge even if another machine is still answering the collector round.
+Test both completion orders and distinguish a successful request from a current reading for each sign-in.
 
 ## New Agent directory labels are not launch paths (#21085)
 

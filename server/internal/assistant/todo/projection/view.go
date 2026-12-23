@@ -2,6 +2,7 @@ package projection
 
 import (
 	"cmp"
+	"net/url"
 	"reflect"
 	"slices"
 	"strconv"
@@ -53,13 +54,29 @@ func View(f Facts, now time.Time) assistantwire.TodoSummary {
 // place is f's placement at now, next_change_at included.
 func place(f *Facts, now time.Time) placement {
 	p := read(f, now).place()
-	if f.Canonical == nil && p.Reason != assistantwire.TodoReasonQueued {
+	if (f.Canonical == nil || f.hasCanonicalFollowUpStartFailure()) && p.Reason != assistantwire.TodoReasonQueued {
 		p.NextChangeAt = nextChange(f, now, p.TodoSummary)
 	}
 	if until := f.DecisionLaterUntil; until.After(now) {
 		p.NextChangeAt = earliest(p.NextChangeAt, until)
 	}
 	return p
+}
+
+func (f *Facts) hasCanonicalFollowUpStartFailure() bool {
+	return f.Canonical != nil && f.Canonical.Lifecycle == "open" && f.Canonical.ExecutionState == "start_failed" &&
+		f.HasPriorAgentRound() && !f.Superseded && !f.cancelledStart()
+}
+
+func boardSectionForLegacy(p placement) string {
+	switch p.Section {
+	case assistantwire.TodoListSectionJustFinished:
+		return string(assistantwire.TodoBoardSectionKeyPendingReview)
+	case assistantwire.TodoListSectionCanWait:
+		return "needs_you"
+	default:
+		return string(p.Section)
+	}
 }
 
 // place is used when rendering a related row without its next change.
@@ -77,6 +94,18 @@ func (r *reading) place() placement {
 			facts := *r.f
 			facts.Canonical = nil
 			return read(&facts, r.now).legacyPlace()
+		}
+		// A follow-up or retry start failure on a task that already ran a prior agent round must not
+		// overwrite the task's headline status to start_failed: project from the prior round's completed/live
+		// state while keeping start_error/start_failure available as a follow-up retry error (#39513).
+		if r.f.hasCanonicalFollowUpStartFailure() {
+			facts := *r.f
+			facts.Canonical = nil
+			p := read(&facts, r.now).legacyPlace()
+			if p.boardSection == "" {
+				p.boardSection = boardSectionForLegacy(p)
+			}
+			return p
 		}
 		return r.canonicalPlace()
 	}
@@ -139,7 +168,7 @@ func (r *reading) legacyOwn() placement {
 	if p, ok := r.closedWork(); ok { // rows 6, 7
 		return p
 	}
-	if r.f.StartError != "" { // row 1, then 12 to 14
+	if r.f.StartError != "" && !r.f.HasPriorAgentRound() { // row 1, then 12 to 14
 		return r.failedStart()
 	}
 	for _, row := range []func() (placement, bool){
@@ -526,11 +555,56 @@ func (r *reading) ownAsk() (assistantwire.OwnerAsk, *Ask) {
 	round := listed(a.AskedAt)
 	out := assistantwire.OwnerAsk{ID: DecisionAskID(a.AskedAt), Kind: assistantwire.OwnerAskKindDecision,
 		Home: assistantwire.OwnerAskHomeTodo, Round: round, Text: a.Question, Recommend: a.Recommend,
-		Options: a.Options, CanWait: r.canWaitAsk(a), Delivery: a.Delivery, Chosen: a.Chosen}
+		Options: a.Options, Link: validOwnerAskURL(a.Link), Links: validOwnerAskLinks(a.Links),
+		CanWait: r.canWaitAsk(a), Delivery: a.Delivery, Chosen: a.Chosen}
 	if a.Default == defaultTaken && a.Deadline != nil {
 		out.DefaultAt = utc(*a.Deadline)
 	}
 	return withRisk(out, a.Risk), a
+}
+
+// validOwnerAskURL keeps only valid http(s) URLs without whitespace, control characters, or embedded credentials.
+func validOwnerAskURL(raw string) string {
+	u := strings.TrimSpace(raw)
+	if u == "" {
+		return ""
+	}
+	for _, r := range u {
+		if r <= 0x20 || r == 0x7f || r == '<' || r == '>' {
+			return ""
+		}
+	}
+	parsed, err := url.Parse(u)
+	if err != nil || parsed.Host == "" || parsed.User != nil {
+		return ""
+	}
+	switch strings.ToLower(parsed.Scheme) {
+	case "http", "https":
+		return u
+	default:
+		return ""
+	}
+}
+
+// validOwnerAskLinks keeps only valid http(s) links, deduplicated by URL.
+func validOwnerAskLinks(links []proto.TodoCardLink) []assistantwire.OwnerAskLink {
+	if len(links) == 0 {
+		return nil
+	}
+	out := make([]assistantwire.OwnerAskLink, 0, len(links))
+	seen := make(map[string]bool, len(links))
+	for _, lk := range links {
+		u := validOwnerAskURL(lk.URL)
+		if u == "" || seen[u] {
+			continue
+		}
+		seen[u] = true
+		out = append(out, assistantwire.OwnerAskLink{Label: lk.Label, URL: u, Kind: string(lk.Kind)})
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // canWaitDecision: a decision that can wait for the briefing.
@@ -925,7 +999,7 @@ func (r *reading) rest() placement {
 
 func (r *reading) markInactive(p *placement) {
 	f := r.f
-	failed := f.Canonical == nil && f.StartError != "" || f.Canonical != nil && f.Canonical.ExecutionState == "start_failed"
+	failed := !f.HasPriorAgentRound() && (f.Canonical == nil && f.StartError != "" || f.Canonical != nil && f.Canonical.ExecutionState == "start_failed")
 	linked := slices.ContainsFunc(f.Agents, func(a Agent) bool { return a.DismissedAt == nil })
 	if f.Unreached || !failed && (f.Kind == kindConcern || !linked && f.Origin == "") {
 		return

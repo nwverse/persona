@@ -83,6 +83,8 @@ type Facts struct {
 	WaitingOn   string `json:"waiting_on,omitempty"`
 	// ExternalRun is the generic workflow run bound to the to-do (#16160); nil unless one is linked.
 	ExternalRun *assistantwire.TodoExternalRun `json:"external_run,omitempty"`
+	// StateRevision is the monotonic server-owned revision advanced on every committed edit or lifecycle transition (#39867).
+	StateRevision int64 `json:"state_revision,omitempty"`
 	// Ask is the to-do's own open ask, DecisionReview its decision round and whether the owner chose Don't handle on it.
 	Ask                *Ask            `json:"ask,omitempty"`
 	DecisionReview     *DecisionReview `json:"decision_review,omitempty"`
@@ -168,6 +170,8 @@ type Ask struct {
 	Risk        string                         `json:"risk,omitempty"`
 	Question    string                         `json:"question,omitempty"`
 	Options     []assistantwire.OwnerAskOption `json:"options,omitempty"`
+	Link        string                         `json:"link,omitempty"`
+	Links       []proto.TodoCardLink           `json:"links,omitempty"`
 	Deadline    *time.Time                     `json:"deadline,omitempty"`
 	Default     string                         `json:"default,omitempty"`
 	ForBriefing bool                           `json:"for_briefing,omitempty"`
@@ -441,7 +445,37 @@ func cancelledFacts(f Facts) bool {
 		f.Canonical != nil && f.Canonical.Lifecycle == "cancelled"
 }
 
+// HasPriorAgentRound reports whether the task already ran a prior non-dismissed
+// agent round (not itself a failed start), so a subsequent start_error reflects
+// a follow-up/retry failure rather than the task never starting (#39513).
+func (f *Facts) HasPriorAgentRound() bool {
+	if f == nil {
+		return false
+	}
+	for _, a := range f.Agents {
+		if a.SessionID == "" || a.DismissedAt != nil || a.StartError != "" {
+			continue
+		}
+		failed := false
+		for i := range f.Sessions {
+			if s := &f.Sessions[i]; s.MachineID == a.MachineID && s.SessionID == a.SessionID {
+				if s.StartError != "" || s.Starting {
+					failed = true
+				}
+				break
+			}
+		}
+		if !failed {
+			return true
+		}
+	}
+	return false
+}
+
 func isFailedStart(f Facts) bool {
+	if f.HasPriorAgentRound() {
+		return false
+	}
 	if f.Canonical != nil {
 		return f.Canonical.ExecutionState == "start_failed"
 	}

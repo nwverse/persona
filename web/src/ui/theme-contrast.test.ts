@@ -4,10 +4,11 @@ import { describe, expect, it, vi } from "vitest";
 vi.mock("../styles.css?raw", () => ({ default: "" }));
 import { extensionThemeTokens } from "./apply-extension-theme";
 import { contrast, meetContrast, MIN_ROLE_CONTRAST, MIN_TEXT_CONTRAST, pageToken } from "./extension-theme";
-import { ACCENT_PRESETS, accentTokens, PRESET_COLORS } from "./look";
+import { ACCENT_PRESETS, accentTokens, PRESET_COLORS, REPLY_HIGHLIGHTS } from "./look";
 import { COLORS } from "../lib/extension-ui-v6";
 import { BUILTIN_PAGE_COLORS } from "../lib/sidebar-icons";
 import { MODULES } from "../modules";
+import { fileKind } from "../views/session/files/file-kinds";
 import { pageTokens } from "../../page-tokens";
 import { TONES } from "./tone";
 
@@ -42,23 +43,57 @@ function tokens(scheme: "light" | "dark"): Record<string, string> {
 }
 
 describe("Reply highlights contrast", () => {
-  for (const [index, scheme] of (["light", "dark"] as const).entries()) {
-    it(`${scheme}: every Codex Markdown role reads on every built-in tone`, () => {
-      const color = (role: string) => [...css.matchAll(new RegExp(`--reply-highlight-${role}:\\s*(#[0-9a-f]{6})\\b`, "gi"))][index]?.[1] ?? "";
-      for (const role of ["strong", "h2", "heading", "code", "link", "marker", "quote"]) {
-        const foreground = color(role);
-        expect(foreground, role).toMatch(/^#[0-9a-f]{6}$/i);
-        for (const tone of TONES) {
+  const ROLES = ["strong", "h2", "heading", "code", "link", "marker", "quote"];
+  // A palette's values as the stylesheet writes them, by the selector that opens its block.
+  const palette = (selector: string) => {
+    const start = css.indexOf(`\n${selector} {\n  --reply-highlight-`);
+    expect(start, selector).toBeGreaterThan(-1);
+    const block = css.slice(start, css.indexOf("}", start));
+    return Object.fromEntries([...block.matchAll(/--reply-highlight-([\w-]+):\s*([^;]+);/g)].map((m) => [m[1]!, m[2]!]));
+  };
+  const selectors = (name: string, scheme: "light" | "dark") => {
+    if (name === "auto") return scheme === "light" ? ':root, [data-reply-highlight="auto"]' : '.dark, .dark [data-reply-highlight="auto"]';
+    return `${scheme === "light" ? "" : ":is(.dark, .dark *)"}[data-reply-highlight="${name}"]`;
+  };
+
+  for (const scheme of ["light", "dark"] as const) {
+    for (const name of REPLY_HIGHLIGHTS.filter((v) => v !== "off" && v !== "accent")) {
+      it(`${scheme}: every ${name} role reads on every built-in tone`, () => {
+        const colors = palette(selectors(name, scheme));
+        expect(Object.keys(colors)).toEqual(ROLES);
+        for (const role of ROLES) {
+          expect(colors[role], role).toMatch(/^#[0-9a-f]{6}$/i);
+          for (const tone of TONES) for (const background of BACKGROUNDS) {
+            expect(contrast(colors[role]!, pageToken(background, scheme, tone)), `${tone} ${role} on ${background}`).toBeGreaterThanOrEqual(4.5);
+          }
+        }
+      });
+    }
+
+    it(`${scheme}: every Theme color role reads on every built-in tone, whichever theme color is chosen`, () => {
+      const colors = palette('[data-reply-highlight="accent"]');
+      expect(Object.keys(colors)).toEqual(ROLES);
+      const short: string[] = [];
+      for (const tone of TONES) {
+        const token = (role: string) => pageToken(role, scheme, tone);
+        const inks = [token("accent-ink"), ...ACCENT_PRESETS.map((preset) => accentTokens(PRESET_COLORS[preset].accent, undefined, { [scheme]: tone })[scheme]["--accent-ink"]!)];
+        for (const accentInk of inks) for (const role of ROLES) {
+          const value = colors[role]!;
+          const share = /^color-mix\(in srgb, var\(--accent-ink\) (\d+)%, var\(--ink\)\)$/.exec(value);
+          const color = share ? mix(token("ink"), accentInk, Number(share[1]) / 100) : value === "var(--accent-ink)" ? accentInk : token(/^var\(--([\w-]+)\)$/.exec(value)![1]!);
+          expect(color, `${role}: ${value}`).toMatch(/^#[0-9a-f]{6}$/i);
           for (const background of BACKGROUNDS) {
-            expect(contrast(foreground, pageToken(background, scheme, tone)), `${tone} ${role} on ${background}`).toBeGreaterThanOrEqual(4.5);
+            const ratio = contrast(color, token(background));
+            if (ratio < 4.5) short.push(`${tone} ${role} (${accentInk}) on ${background}: ${ratio.toFixed(2)}`);
           }
         }
       }
+      expect(short).toEqual([]);
     });
   }
 
   it("uses the independent preference and leaves bubbles and metadata alone", () => {
-    expect(css).toContain(':root[data-reply-highlight="auto"]');
+    expect(css).toContain(":root[data-reply-highlight]:not([data-extension-theme]");
     expect(css).toContain("& h1:not(");
     expect(css).toContain("& h2:not(");
     expect(css).toContain("& :is(h3, h4, h5, h6):not(");
@@ -229,6 +264,35 @@ describe("default palette contrast", () => {
         for (const bg of ["canvas", "hover"]) expect(contrast(hueOf(name), t[bg]), `${entry} --hue-${name} on --${bg}`).toBeGreaterThanOrEqual(MIN_ROLE_CONTRAST);
       }
       expect(contrast(t.ink, t["hover-2"])).toBeGreaterThanOrEqual(4.5);
+    });
+    it(`${scheme}: every colored file icon reads at 3:1 on each background, selected chip and user bubble, in every tone and theme color`, () => {
+      const icons = ["a.pdf", "a.md", "a.pptx", "a.csv", "a.png", "a.mp4", "a.mp3"].map((name) => {
+        const [, color, share] = /^var\(--file-icon, color-mix\(in srgb, var\(--hue-([a-z]+)\) (\d+)%, var\(--ink\)\)\)$/.exec(fileKind(name).color ?? "") ?? [];
+        expect(color, name).toBeDefined();
+        return { name, hue: hueOf(color!), share: Number(share) / 100 };
+      });
+      const defaultBubble = [...css.matchAll(/--user-bubble:\s*(#[0-9a-f]{6})/gi)][scheme === "light" ? 0 : 1][1]!;
+      const short: string[] = [];
+      for (const tone of TONES) {
+        const token = (role: string) => pageToken(role, scheme, tone);
+        // an accent's tint and bubble as accentTokens writes them: the accent over the tone's surface
+        const paint = (value: string) => {
+          const share = /^color-mix\(in srgb, (#[0-9a-f]{6}) (\d+)%, var\(--surface\)\)$/i.exec(value);
+          return share ? mix(token("surface"), share[1]!, Number(share[2]) / 100) : value;
+        };
+        const grounds: [string, string][] = [...BACKGROUNDS, "accent-tint"].map((role) => [role, token(role)]);
+        grounds.push(["user bubble", defaultBubble]);
+        for (const preset of ACCENT_PRESETS) {
+          const set = accentTokens(PRESET_COLORS[preset].accent, PRESET_COLORS[preset].bubble, { [scheme]: tone })[scheme];
+          grounds.push([`${preset} bubble`, paint(set["--user-bubble"]!)], [`${preset} chip`, paint(set["--accent-tint"]!)]);
+        }
+        for (const { name, hue, share } of icons) for (const [ground, color] of grounds) {
+          expect(color, `${tone} ${ground}`).toMatch(/^#[0-9a-f]{3,6}$/i);
+          const ratio = contrast(mix(token("ink"), hue, share), color);
+          if (ratio < MIN_ROLE_CONTRAST) short.push(`${tone} ${name} on ${ground}: ${ratio.toFixed(2)}`);
+        }
+      }
+      expect(short).toEqual([]);
     });
     it(`${scheme}: usage timeline hues (--hue-teal, --hue-blue) keep >= 3:1 contrast on surface and inset`, () => {
       for (const name of ["teal", "blue"]) {

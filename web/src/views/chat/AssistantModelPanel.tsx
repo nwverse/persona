@@ -33,7 +33,7 @@ import { Icon } from "../../ui/icons";
 import { ModelPanel, type ModelPanelProps } from "../../ui/model-panel/ModelPanel";
 import { ASSISTANT_SEGMENTS_FEATURE, assistantEngineId, assistantSpecSwitchNeeded, conversationSwitchState, prepareConversationSwitch, submitConversationSwitch, type ConversationSwitchRequest, type ConversationSwitchState } from "../../lib/conversation-switch";
 import { followConversationSwitch } from "../../lib/conversation-switch-progress";
-import { sessionWrite, setServiceTier } from "./SessionDialogs";
+import { sessionWrite, setServiceTier } from "./session-mode-writes";
 import {
   channelLabel,
   executionProviderId,
@@ -835,7 +835,9 @@ function AssistantModelPanelView({
       }
       onClose();
     } catch (error) {
-      const uncertain = submitted && !(error instanceof ApiError && error.body.delivered === "none");
+      const notDelivered = error instanceof ApiError && error.body.delivered === "none";
+      if (notDelivered) switchRequest.current = null;
+      const uncertain = submitted && !notDelivered;
       setSwitchUncertain(uncertain);
       setSwitchError(uncertain ? t("chat-modelpanel.switch_unconfirmed", { error: errorText(error) }) : errorText(error));
     }
