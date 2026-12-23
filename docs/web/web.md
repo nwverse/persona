@@ -151,8 +151,23 @@ changes presentation only, not stored source text, decision options, submission 
 **The open tray's room.** An open tray and the composer share the chat dock. With enough content, the dock takes about half
 of the visible viewport without covering the conversation. The tray header (title, **All**, close) stays while only
 `[data-tray-list]` scrolls, so a plan card's sticky Start row stays at the list's bottom edge, not under the header.
-**All tasks** goes to To-dos. In an ordinary chat the list opens with this conversation's items selected by the hub.
-The main chat opens the all-work view so items from its other directions remain reachable.
+**All tasks** opens the Tasks page. In an ordinary chat it is that conversation's page (`/tasks?conversation=`, #32798):
+the tasks the hub relates to the conversation, in the trays' rows under the Tasks page's Active / Needs you / Done filters,
+with the conversation's name and **All tasks ›** on to the full list (`pages/related-tasks/RelatedTasksPage.tsx`).
+The tray header, the task dock's **All** capsule and the pipeline panel's **All tasks** all open it; a row opens the task,
+whose Back returns to the page. On a Manager without Core Tasks the same page draws the old To-dos address, read only.
+The hub files each row: its Core phase, through the Tasks page's own predicates (`isNeedsYouTaskPhase`, so Needs you is
+`needs_you` or `pending_review`), or its To-dos view where it has no Core phase; the page only tallies and orders the rows
+that read returns, because the counts `GET /api/v1/todos` answers cover the manager's whole list, not one conversation.
+The store's narrow Core copies update only the fields a summary carries, so a row keeps the read's view, Agents and
+progress (#38938). Those copies name no conversation and a store list can miss a row it failed to read, so whenever the
+store's task list changes the page re-reads its own list, silently: one read at a time (a change while one is out asks
+for one more after it), once the store is still for 800 ms but within 5 s of the first change, not while hidden, the old
+rows kept until the new ones arrive. New tasks join and deleted ones leave with it, or at once on a 404 (#38994).
+What a summary does not carry (a start error, an ask) waits for that re-read, so a failed start the hub keeps under
+Needs you or Working, with its done_at, reads failed, never Done. A failed re-read is tried once more 5 s later, then
+waits for the next change or the page showing again; a change made while the opening read was out is read at once (#39041).
+The main chat opens the full Tasks list so items from its other directions remain reachable.
 `python3 web/e2e/assistant-tray-room.py <preview URL> --shots <output directory>` checks synthetic data at wide (1280×900)
 and phone (390×844) widths, in light and dark: half-height dock, separate chat and tray, pinned header, reachable approval
 and Start, dismissal from the composer and outside the tray, and navigation to To-dos.
@@ -994,6 +1009,12 @@ use it only on the intranet / VPN, and put an HTTPS reverse proxy in front befor
     row has the photo mark when this browser sent the message with photos. Messages from other conversations come last (`queued_relayed`),
     folded into one line (#6394), **N messages from other chats · Arrives when this chat is free** (its turn ended and the owner not talking in it, `docs/assistant/assistant.md` "Messages from the system wait for the owner"), which opens to their rows: each names the chat it came from once, read off the hub's 「来自「<title>」：」 prefix (`relayedFrom` in `lib/queue-relayed.ts`, off the first screen; a task's notice or supervision, which have no such prefix, show as they are), then its words; a line cut short opens in place to its whole text, selectable, from its chevron or a click on the row. They have no handle and no buttons. With none of the owner's messages queued, neither their empty list nor the hairline that parts the two groups is drawn (#9749). A runtime's Agent (Paseo's, #8142) only shows its queue the same way: the node takes no `session.queue.*` for it, so its rows have no handle, Send now, Edit or Delete. A Claude takes queued messages at its next step (Claude Code gives a queued message to the running turn at the next tool boundary), and **Send now** (#6088) gives it the whole queue at once, which its tooltip says with what happens, at one press (no confirmation since #7155, `DESIGN_SYSTEM.md` 4.4): `POST …/queue/send-now`, Claude Code's own send-now, so a command it runs goes on in the background and a reply it is writing starts again with the message. A failure (nothing queued any more, a Claude Code without send-now, not sure it went) is a toast with the hub's reason.
   - **The toolbar** (#5324; it follows cindy's composer at the owner's request, 2026-11-12, built with Persona's tokens): left, a bare round **+** (30 px, no frame until hover or while open, as the model pill; a spinner while a file uploads; tooltip **More actions**) and the **permission picker**; right, the model pill, a second **Stop** while the Agent works and something is typed, voice, and one dark 28 px round button: **Send** (the up arrow, also used in the fullscreen composer), **Queue message** while the Agent works or needs you (the message waits in its queue, `Session.queued`), **Stop** (a small square in the same shell, not red) while it works and nothing is typed, round voice in an empty box of an idle Agent, or the main conversation's not-ready button as a pill. A button it can't press is faded to 40%. There is no @ or / button: typing them opens their menus.
+  - **Session settings while replying**: in a Claude Code or Codex chat, use the existing permission and model slots.
+    The effort label in the model pill opens the same panel at the current or queued model's levels. The model panel
+    still handles launcher changes and handoff confirmation. Keep the controls available while working or waiting for
+    approval. Selecting a setting never submits the draft or an approval. Serialize writes per session and owner;
+    show pending targets separately from confirmed values and keep Full access visible until a downgrade is confirmed.
+    A retained conversation pick is for that conversation's next message, including in the main chat.
   - **The + / @ panel** (`ComposerPanel.tsx`, lazy, its words in `chat-composerpanel`; `lib/mentions.ts`): **+** opens it over the box, growing up from the +, with a search box on top that has the keys (↑ ↓ move, Enter picks, Esc or Backspace in an empty search closes it and puts the caret back in the box, a click outside closes it; on a touch screen alone the keyboard goes down and the search box waits for a tap, so no key lands in the covered box; opening it closes the `/` palette, one panel at a time; turning the box off closes it); typing `@` in the input opens the same panel above the box, filtered by the text after `@`, the keys staying in the input. 480 px wide and never wider than the composer, 12 px corners, 36 px rows (44 px on touch; icon, name, the folder or computer on the right in 12 px). An empty query shows **Add** first — **Add files or images…** (**Add images…** where the chat has no computer: images attach, other files upload to the session's computer, `docs/protocol/protocol.md` "Sending files") and **Plan mode** as a check row where the session has modes — then all available skills and up to three of each other resource; a typed query lists the matching resources first and an Add row after them only when one of its words starts with the query (so `@a` + Enter picks `api.ts`, not the file picker); with an `@` and nothing after it, a line under the rows says **Type a keyword to search files and sessions**. The resources: files this chat's tools have used, the first level of the session directory (type `/` to go down level by level, `/machines/{mid}/fs`; from the +, picking a folder opens it in the search box), the hub's workspaces in Persona's conversations, other sessions (every Agent this page holds, each once: the chats opened here as their complete rows and the Agents list's rows of the rest, since a paging hub pushes no sessions, #12983; child sessions fold into their parent, assistant conversations stay out);
     picking a file inserts `@path ` (from the +, at the caret); picking a session or a workspace inserts no text but adds a context pill (sent with the message as `<persona-context>`); picking an Add row from a typed `@` removes the `@` first. An @ inside an email address does not pop it up. When tool steps are folded (`fold_work`), files in unexpanded steps are not in the list.
     Assistant and ordinary Claude Code/Codex Agent conversations offer **skills** (Web only): name/description matching, a compact icon, name and description on each row, with the full description and authorized source in the selected row’s detail, and the existing keyboard/pointer selection. A skill becomes a removable context chip, not `@name` text. Duplicate names keep distinct opaque identities. The catalog is read once per panel opening/environment, not per keystroke; manager/computer/session/launcher/profile changes invalidate rows and late responses cannot repopulate another environment. The `/` palette below is a second entry to this same catalog and selection path (#6171).
@@ -2288,7 +2309,7 @@ Two-column pages (Inbox, Knowledge) switch to one column according to their own 
   - States: opening (spinner), reconnecting (the last picture dimmed; 1, 2, 4, 8, 15 s), nothing listening on the port, no browser on that computer (install one or set `PERSONA_CHROME`), the computer offline, a node from before previews.
 - **HTML preview** (#1413, `session/files/HtmlPreview.tsx`, `lib/html-preview.ts`; iOS / Mac #1297): .html / .htm / .xhtml default to Preview, with a Source switch. The rendered iframe always has an opaque origin, and changing either toggle creates a fresh iframe. Use Source to comment on selected text and include its line range.
   Scripts off by default (no `allow-scripts` in sandbox), network off (CSP `default-src 'none'` inserted after the doctype, allowing only data: / blob: images and inline styles). Scripts and Network toolbar toggles enable each independently, only for this opening of this file; current state shown beside them. Reload opens it again.
-  Inject `<base target="_blank">` so links open in new tabs. Same-folder resources referenced by the page (images, stylesheets including `@import` / `url()` fonts and images, scripts, icons) are read via the hub and embedded in the page (data: URLs, inline `<style>` / `<script>`, `lib/html-inline.ts`, DOMParser parsing without loading or executing anything). At most 150 resources, 10 MB each, 40 MB total; toolbar counts loaded and unavailable resources. Local dev-server site previews are separate (the **Preview** panel below). Whole file at most 16 MB; larger files show source.
+  Inject `<base target="_blank">` so links open in new tabs. Same-folder resources referenced by the page (images, stylesheets including `@import` / `url()` fonts and images, scripts, icons) are read via the hub and embedded in the page (data: URLs, inline `<style>` / `<script>`, `lib/html-inline.ts`, DOMParser parsing without loading or executing anything). At most 150 resources, 10 MB each, 40 MB total; toolbar counts loaded and unavailable resources. With Scripts and Network both on, only the resources below the page's folder or the conversation's folder are read, with no hidden name below that folder and of a kind a page loads (`lib/html-read-scope.ts`, the iPhone's rule, `spec/fixtures/html-preview-reads`); when the page's folder is `/`, the home folder or above it only the files directly in it count, and the conversation's folder counts only when it is none of those, so a page in a project's subfolder still reads `../css/x.css`. Those reads also send the folders as `file/download`'s `within`, and the computer reads a file only if it lies inside them with links followed. A computer whose Persona cannot confine the read answers 409 `node_outdated`, and the preview reads the file again without `within`, on purpose; an older Persona server drops `within` without a word, so the preview never takes a read as confined and its read scope decides what is asked for either way. Turning either toggle reads the page in again, and a page read in for other toggles is never shown. Local dev-server site previews are separate (the **Preview** panel below). Whole file at most 16 MB; larger files show source.
 - **Media** (#1422, `ui/Media.tsx`, `chat/FileCards.tsx`): video and audio on file pages play directly from `file/download?inline=1`, with browser Range requests, allowing seeking before the download finishes. Unsupported codecs (HEVC in Chrome / Firefox, most MKV) get an explanation and Download.
 - **Archives** (#23801, `session/files/ArchiveView.tsx`, `session/files/archive.ts`, hub feature `file_archive`): `.zip`, `.tar`, `.tar.gz`/`.tgz`, `.tar.bz2`/`.tbz2`/`.tbz`, `.tar.xz`/`.txz`, `.tar.zst`/`.tzst`, `.7z`, `.rar`, and single-file `.gz`/`.bz2`/`.xz`/`.zst` load lazily into a collapsible directory tree (name, size, modified time, virtual scrolling via `useWindow`, search filter for larger archives, symlink and encrypted indicators) through `GET /api/v1/machines/{mid}/file/archive`. Clicking a regular readable entry previews it in place with existing viewers (code, Markdown, JSON, HTML, Notebook, CSV/TSV, images, PDF, video/audio, and browser-rendered Office/workbooks) or downloads just that entry via `GET …/file/archive/entry`; whole-archive download stays in the header. Office and iWork ZIP formats keep their dedicated viewers. Older hubs without `file_archive` and older nodes answering `409 node_outdated` keep the existing download-only view. All code and `session-files-archiveview` translations stay off the first screen.
   SVG displays as an image (scripts do not run in `<img>`), with Source switch. HEIC / HEIF: Safari displays directly; after `<img>` fails in other browsers, use a preview generated by that computer (`file/thumb`, longest side 1024), otherwise offer Download.
@@ -2515,7 +2536,7 @@ Requests carry only these fields (anything else is dropped) and cannot specify a
 
 - Workspace titles select the exact workspace and toggle its remembered disclosure, just like the leading arrow, at every depth. Empty and populated rows behave alike; open a conversation through its Agent row.
 - **Repository display membership**: runtime logical spaces with verified Git worktree metadata join the unique catalog workspace at the same checkout on that computer and manager. `repositoryWorkspace` supplies display membership and pinned navigation. Workspace action attribution uses `sessionWorkspace` and the native catalog identity. Ambiguous checkout matches retain their separate rows.
-- **Workspace actions**: catalog-backed rows in **By repo** share a menu in the sidebar and phone Agents page (`views/WorktreeActions.tsx`, `lib/worktree-actions.ts`). Pointer, context-menu and keyboard entries use the same credential/manager/computer/host/runtime ID. Full-device access and current engine availability gate mutations. **Open worktree** opens a direct Agent, or offers New Agent at that existing destination; **New agent…** preserves its exact host, workspace ID and directory without creating another checkout. **Open parent worktree** selects the actual catalog parent and reveals its ancestors. Copy name/path remains separate from mutation rights.
+- **Workspace actions**: catalog-backed rows in **By repo** share a menu in the sidebar and phone Agents page (`views/WorktreeActions.tsx`, `lib/worktree-actions.ts`). Pointer, context-menu and keyboard entries use the same credential/manager/computer/host/runtime ID. Full-device access and current engine availability gate mutations. **Open worktree** opens a direct Agent, or offers New Agent at that existing destination; **New agent…** preserves its exact host, workspace ID and directory without creating another checkout. **Open parent worktree** selects the actual catalog parent and reveals its ancestors, in the By repo tree. That is navigation, not a choice of grouping (#39064): this page alone shows the tree, over the hub's shared grouping and over Highlights, and nothing is saved. It lasts until the user chooses a grouping, which is shared as always, or Code projects or Pending, signs in elsewhere, switches assistant or reloads the page (`setWorkspaceTree` in `lib/sidebar-api.ts`). Code projects, which draws the same tree, stays and shows the parent there. Copy name/path remains separate from mutation rights.
 - **New child worktree…** uses `views/NewWorktree.tsx` and `lib/worktree-creation.ts`. The Git source project/workspace and base choose the starting code; the independently selected parent controls nesting. Advanced Orca choices are read from `worktree/prepare` with `composer:true`: generated or optional display name, actual refs, capability-gated branch override, GitHub source, note and sparse preset. The engine owns the resulting directory and IDs. Missing advanced support leaves an explicit basic branch/path mode; edited advanced choices are never silently downgraded. Legacy terminal-menu `New worktree…` continues to use the same host and helpers in `lib/worktree.ts`.
   The browser persists one exact request and UUID before sending it with `X-Persona-Op-Id`. Closing or reloading retains pending/unknown requests; **Check result** inspects/replays that receipt and never invents a fresh UUID after an uncertain result. Acknowledged creation displays the actual path/branch, refreshes the catalog and offers **Start agent in this worktree** through New Agent. No Agent is selected by default, engine setup tabs are preserved, and Agent launch retries never recreate the checkout.
 - **Rename worktree…** changes the workspace display name, independently of Agent names. The catalog refreshes only after acknowledgement; a failed rename keeps its old label.
@@ -3000,7 +3021,16 @@ away from the current grouping automatically; selecting it remembers the choice 
 the server-ranked projection (`GET /api/v1/agents/highlights`) with three mutually exclusive tiers (`needs_you`, `focused`,
 and `recent_quiet`), row-order locking while hovered or focused, and zero cold first-screen bundle growth. Turning the switch
 off—or connecting to an older hub that omits `agents_highlights` or answers 404—hides the tab and falls back cleanly to the
-previous ordinary grouping while preserving all session engagement data. Graduation or removal is tracked in #18803.
+hub's shared grouping, else the previous ordinary one, while preserving all session engagement data. Graduation or removal is
+tracked in #18803.
+
+The hub's shared `grouping` (#18750) wins over an ordinary one kept in the browser, but has no word for Highlights. So
+Highlights, once chosen, stays in that browser until it chooses another grouping, also when another device changes the shared
+one (#38983). `shownGrouping` in `web/src/lib/sidebar-api.ts` is the only place that decides this: the sidebar, the local
+Agents tab and the command palette read it through `useShownGrouping` (`web/src/lib/agents-grouping.ts`), and the
+switch-grouping shortcut starts from it. A choice in the menu or by the shortcut goes through `chooseAgentGrouping`, which
+shares all but Highlights. Leaving Highlights by **View all Agents** or a 404 (`leaveHighlights`), and opening a workspace in
+the tree (`setAgentGrouping`), change this browser alone and save nothing to the hub.
 
 ### Adding, graduating and removing an entry
 
@@ -3359,49 +3389,8 @@ spans and sends them as `spans` in the same `POST /api/v1/telemetry/web`, at mos
   long counting took (`counts_us`; rules are counted again only when the number of sheets changes). Last come whether
   the page has shown the inbox (`inbox`, 0 or 1) and the seconds since the last route change and since the page
   loaded (`since_route_s`, `age_s`). Numbers only: no selector, font name or text. It exists because every forced
-  layout on a page once cost two to three times more after one visit to the inbox, and nothing outside the user's page
-  showed why.
-- **Style sheet bisect** (`lib/rum/sheet-bisect.ts`, #36547): a temporary diagnostic. Delete it, its call in
-  `lib/rum/rum.ts` and this entry once the cause is known. On one user's page every style pass and layout cost time in
-  proportion to the page's elements, already at rest, and about four times more per element after a visit to Tasks;
-  the mock hub showed neither.
-  - When: once a probe finds the number of style sheets changed, the next idle moment (or within 10 s) makes one run.
-    There are at most `BISECT_RUNS` (8) runs a page session, and only while the Sentry SDK runs, which sends it.
-  - How: one synchronous block, so no frame comes between and nothing on screen changes. It times a hidden box's style
-    pass and layout with every sheet on, then with each candidate sheet off in turn, putting each back. It stops before
-    a sheet that would likely end past `BISECT_BUDGET_MS` (150 ms) and says how many it left. Turning a sheet off and
-    back on restyles and lays out the page twice, so a run can end one sheet past the budget. On the mock, with the CPU
-    slowed four times, 10 sheets took 175 ms; without the slowdown 11 took 42 ms.
-  - Order: sheets not ours first, then our own, newest first. Sheets measured earlier in the page session are skipped.
-    The page's base styles (the entry sheet, the font faces, index.html's inline `<style>`) are never turned off.
-  - What leaves: the span `layout.sheets` (op `ui.probe`), with attributes under `persona.probe.`:
-    - the browser's brand (`chrome`, `edge`, `opera`, `brave`, `chromium` or `other`) and major version, from the
-      low-entropy client hints, when the browser has them;
-    - the run's number, the page's elements and sheets, the times with every sheet on, how many sheets it measured and
-      left, and how long the run took;
-    - for each sheet, under `sheet.<n>.`: its source (an own chunk's file name without the hash, or `other` for another
-      origin, an extension, an inline `<style>` or an adopted sheet), its kind (`link`, `style`, `adopted`), its rule
-      and `:has()` rule counts, and the times with it off. An inline `<style>` the app writes itself (`OWN_STYLE`) is
-      `own-style`.
-
-    No address, selector or text.
-  - The entry sheet's `:has()` rules (#36675): on a minute no sheet run is due, one run (at most `HAS_RUNS`, 6, a page
-    session; same idle moment, budget and single synchronous block). It turns each rule off by setting its selector to
-    one that matches nothing, then puts the rule's own selector back.
-    - The first run times the page with every `:has()` rule of the entry sheet off at once. When that saves neither
-      time a third (and at least 0.5 ms), the rules are not taken one by one.
-    - Otherwise the runs go through them one at a time, each run going on where the last stopped.
-    - Each run is a `layout.has_rules` span: the times with every rule on, the times with all of them off (first run),
-      and for each rule measured, under `rule.<k>.`, its number in the order the entry sheet has them and its times.
-      The number is read against the deployed build's entry sheet; no selector leaves the page.
-    - On the mock, with the CPU slowed four times, 14 rules took 152 ms in one run. Every selector came back as it was,
-      and no frame came between.
-  - What else is on the page (#36675): with each probe, a `layout.page` span, sent again only when what something else
-    added changes (at most 20 a page session). It carries counts only:
-    - elements outside the app's root, and of them the ones in no subtree React made;
-    - open shadow roots (the app makes none);
-    - style sheets, `<style>` elements and stylesheet `<link>` elements that are not the app's;
-    - the page's elements.
+  layout on a page once cost two to three times more after one visit to the inbox. The cause was `:has()` rules on the
+  page's root and the app shell (#38721, [the lesson](../lessons/web.md)).
 - **Build**: every span carries `build`, the hash in the file name of the page's entry script (`assets/main-<hash>.js`),
   which changes with any of the app's code; a tab still on an older page says so. A development build has none.
 - **Trace context**: a same-origin request under `/api/v1/` made during a sampled operation carries `traceparent`
@@ -3578,6 +3567,15 @@ when a hello no longer says it. The first screen and the early catalogs carry no
   before it leaves (`scrub.ts` `scrubEnvelope`: every URL in an attribute, a style or a text as its template, no
   host, the page's address as its type, no console breadcrumbs, no clicked element's text); a recording it cannot read
   is not sent. The transport gzips any envelope over 16 KB (`Content-Encoding: gzip`).
+  **After the frame** (`lib/sentry/replay-defer.ts`, #39011): the recorder does not work through each batch of DOM
+  changes before the frame that shows them, as the SDK has it, but at the browser's next idle moment, within a second
+  (`WAIT_MS`), with the batches since as one. Its own listeners for scrolls, focus moves, the selection and media wait
+  behind the changes before them, or they would name elements it has not written down yet. A click, a tap or an input
+  sends the changes waiting first, and so do hiding and leaving the page; a batch never grows past `MOST_WAITING`, under
+  the SDK's `mutationLimit`. What is lost: states of the page that came and went between two idle moments, and the
+  element under some mouse positions on content just drawn (never the position). It takes over the `startRecording` of
+  the SDK's replay container, for that call only, so no other observer or listener is touched; an SDK without it
+  records as before, and `sentry-replay.recorder.test.ts`, which runs the SDK's own recorder, fails.
 - **Cost** (measured on the mock data with the production build in headless Chromium, the CPU slowed 4×, four
   alternating runs each of: 60 key presses in a long chat, 60 more while a reply streams, 20 chat switches, sidebar
   scrolling, then idle to three minutes): a key press in a quiet chat took the same with the SDK off, with the SDK as

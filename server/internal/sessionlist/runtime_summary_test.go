@@ -345,3 +345,25 @@ func TestRuntimeSummaryOriginCompatibility(t *testing.T) {
 		}
 	}
 }
+
+func TestSessionModelQueueInSummary(t *testing.T) {
+	s := proto.Session{Capabilities: &proto.SessionCapabilities{ModelQueue: true}}
+	s.SetPendingChanges(nil, &proto.QueuedModel{Model: "opus"})
+	raw, err := json.Marshal(RuntimeSummary(s))
+	if err != nil || !strings.Contains(string(raw), `"model_queue":true`) ||
+		!strings.Contains(string(raw), `"pending_model":{"model":"opus"`) {
+		t.Fatalf("session summary = %s, %v", raw, err)
+	}
+}
+
+func TestRuntimeSummaryKeepsPermissionTargetSeparate(t *testing.T) {
+	s := proto.Session{PermissionMode: proto.ModeBypass, PendingInteractions: 1}
+	s.SetPendingPermission(proto.ModeDefault, true)
+	s.SetPendingChanges(nil, &proto.QueuedModel{Model: "next"})
+	b, err := json.Marshal(RuntimeSummary(s))
+	for _, fragment := range []string{`"permission_mode":"bypassPermissions"`, `"pending_permission_mode":"default"`, `"permission_change_failed":true`, `"pending_model":`, `"pending_interactions":1`} {
+		if err != nil || !strings.Contains(string(b), fragment) {
+			t.Fatalf("missing %s: %s %v", fragment, b, err)
+		}
+	}
+}

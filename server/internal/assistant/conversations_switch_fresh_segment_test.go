@@ -17,6 +17,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/assistant/models"
+	"github.com/nwverse/persona/server/internal/assistant/ownconfig"
 	"github.com/nwverse/persona/server/internal/assistant/segmentrotate"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -265,7 +266,7 @@ func TestConversationSwitchFreshSegmentRefusesPendingInteraction(t *testing.T) {
 		r.s.fleet.mu.Lock()
 		r.s.fleet.interactions = map[string]*pending{"ix_alias": {ix: proto.Interaction{ID: "ix_alias", SessionID: "busy-chat", MachineID: tc.card}}}
 		r.s.fleet.mu.Unlock()
-		ordinaryBlocked := r.s.conversationSwitchBlocked(tc.machine, "busy-chat", proto.Session{})
+		ordinaryBlocked := r.s.conversationExecutionView(tc.machine, "busy-chat", proto.Session{}, false).SwitchBlocked()
 		hostBlocked, _ := (convswitchHost{s: r.s}).ConversationSwitchBlocked(tc.machine, "busy-chat", proto.Session{}, false)
 		if ordinaryBlocked != tc.want || hostBlocked != tc.want {
 			t.Fatalf("blocked with card %q and machine %q: ordinary=%v host=%v, want %v", tc.card, tc.machine, ordinaryBlocked, hostBlocked, tc.want)
@@ -342,7 +343,7 @@ func TestAutoFreshSegmentManagerConfigAndBoundedRender(t *testing.T) {
 		t.Fatalf("unexpected auto_fresh_segment policy/targets: %+v %+v", p, targets)
 	}
 	mustDo(t, os.WriteFile(file, []byte(`{"assistant":{"auto_fresh_segment":{"enabled":true,"min_compactions":0,"max_items":0}}}`), 0o600))
-	if _, err := readOwnConfig(file); err == nil || s.autoFreshSegmentPolicy().Enabled() {
+	if _, err := ownconfig.Read(file, maxSupervisionBatchMinutes); err == nil || s.autoFreshSegmentPolicy().Enabled() {
 		t.Fatal("invalid manager.json must be rejected and fail closed")
 	}
 	s.todos.mu.Lock()

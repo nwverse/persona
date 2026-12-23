@@ -625,7 +625,11 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 	if err := s.checkRequestStart(ctx, *t); err != nil {
 		return "", "", err
 	}
-	if err := permconfirm.ValidateTaskPermissionStart(t.PermissionConfirmation, t.Readonly, t.Permission, t.Capability, m.ID, m.Engine, permissionWorkspace(*t), t.backendHost(), resolved, fit); err != nil {
+	confirmation, err := t.launchConfirmation()
+	if err != nil {
+		return "", "", err
+	}
+	if err := permconfirm.ValidateTaskPermissionStart(confirmation, t.Readonly, t.Permission, t.Capability, m.ID, m.Engine, permissionWorkspace(*t), t.backendHost(), resolved, fit); err != nil {
 		return "", "", err
 	}
 	if t.ExecutionDecisionID != "" {
@@ -918,7 +922,11 @@ func (s *Service) startTaskAgent(ctx context.Context, t *PlanTask, retry bool) (
 		}
 		params["permission_mode"] = mode
 	} // else none, plan included: a read-only task's first message carries the constraint (above)
-	if err := permconfirm.CheckLaunchParams(t.ExecutionDecisionID, t.PermissionConfirmation, sourceCwd, t.Permission, params); err != nil {
+	confirmation, err = t.launchConfirmation()
+	if err != nil {
+		return "", "", err
+	}
+	if err := permconfirm.CheckLaunchParams(t.ExecutionDecisionID, confirmation, sourceCwd, t.Permission, params); err != nil {
 		return "", "", err
 	}
 	if t.Ultracode != nil && *t.Ultracode {
@@ -1490,10 +1498,10 @@ func (s *Service) taskKeep(ctx context.Context, t *PlanTask) *models.TierKeep {
 		return nil
 	}
 	keep := &models.TierKeep{Prev: *prev}
-	if todo != "" {
-		if td, ok, err := s.todo(ctx, todo); err == nil && ok && td.Supervision != nil {
-			keep.Rework = td.Supervision.Round
-		}
+	if td, ok, err := s.todo(ctx, todo); todo != "" && err == nil && ok && td.Supervision != nil {
+		keep.Rework = dc.KeepReworkRounds(td.ReopenedAt, len(td.Supervision.Reviews), func(i int) (time.Time, string, string, bool) {
+			return td.Supervision.Reviews[i].At, td.Supervision.Reviews[i].Verdict, td.Supervision.Reviews[i].ReworkKind, td.Supervision.Reviews[i].UserCheck
+		})
 	}
 	return keep
 }

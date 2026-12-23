@@ -39,10 +39,26 @@ export function visibleRegionVariants({ region, variant, offeredVariants }: Reso
   return variants.length > 1 ? variants : [];
 }
 
-function limitNeighbors(options: readonly number[], limit: number | undefined) {
+type LimitStep = number | "unlimited";
+
+function limitNeighbors(options: readonly number[], limit: number | undefined, clearable: boolean): {
+  lower?: LimitStep;
+  higher?: LimitStep;
+} {
   const index = limit === undefined ? -1 : options.indexOf(limit);
-  if (index >= 0) return { lower: options[index - 1], higher: options[index + 1] };
-  if (limit === undefined || limit === 0) return { lower: options.at(-1), higher: undefined };
+  if (index >= 0) {
+    return {
+      lower: options[index - 1],
+      higher: options[index + 1] ?? (clearable && index === options.length - 1 ? "unlimited" : undefined),
+    };
+  }
+  if (limit === undefined) return { lower: options.at(-1), higher: undefined };
+  if (limit === 0) {
+    // Zero first means "none exposed"; zero last is the Sidebar's historical All boundary.
+    return options[0] === 0
+      ? { lower: undefined, higher: options[1] }
+      : { lower: options.at(-1), higher: undefined };
+  }
 
   const allLast = options.at(-1) === 0;
   const counts = allLast ? options.slice(0, -1) : options;
@@ -59,18 +75,18 @@ export function RegionLimitStepper({ resolved, controller, popover = false }: {
 }) {
   const { region, limit, hubBacked, liveEntryIds } = resolved;
   if (!region.limitConfig) return null;
-  const { options, labelKey } = region.limitConfig;
+  const { options, labelKey, defaultLimit } = region.limitConfig;
+  const clearable = defaultLimit === undefined;
   const header = region.id === "core/conversation.header";
   const automatic = header && limit === undefined && !liveEntryIds.length;
   const editable = controller.status.canWritePlacements && hubBacked && !automatic;
-  const { lower, higher } = limitNeighbors(options, limit);
+  const { lower, higher } = limitNeighbors(options, limit, clearable);
   const value = limit ?? (automatic ? "auto" : "unlimited");
   const label = automatic ? t("execution.automatic")
     : limit === undefined ? t("settings-ui-layout.limit_unlimited")
-    : header && limit === 0 ? `${t("settings-ui-layout.limit_all_items")} → ${t("settings-ui-layout.nav_group_more")} (0)`
     : formatLimitTextFor(region, limit);
 
-  const step = (direction: "dec" | "inc", next: number | undefined) => (
+  const step = (direction: "dec" | "inc", next: number | "unlimited" | undefined) => (
     <button
       type="button"
       className="uil-step-btn"
@@ -91,7 +107,7 @@ export function RegionLimitStepper({ resolved, controller, popover = false }: {
   return (
     <div className="uil-stepper" role="group" aria-label={t(labelKey)}>
       {step("dec", lower)}
-      <span className="uil-step-val whitespace-nowrap" data-limit-value={popover ? undefined : value} data-rpop-limit-value={popover ? value : undefined}>
+      <span className="uil-step-val whitespace-nowrap" data-limit-value={popover ? undefined : value} data-limit-region={region.id} data-rpop-limit-value={popover ? value : undefined}>
         {label}
       </span>
       {step("inc", higher)}
@@ -188,7 +204,7 @@ export function RegionEditorBody({
     onFilterInteraction?.(region.id);
     commitVariantChange(r, id);
   };
-  const stepperController: WorkbenchController = onFilterInteraction
+  const regionControlsController: WorkbenchController = onFilterInteraction
     ? {
         ...controller,
         edits: {
@@ -196,6 +212,14 @@ export function RegionEditorBody({
           handleLimitChange: (r, next) => {
             onFilterInteraction(region.id);
             controller.edits.handleLimitChange(r, next);
+          },
+          handleIndentChange: (r, patch) => {
+            onFilterInteraction(region.id);
+            controller.edits.handleIndentChange(r, patch);
+          },
+          handleResetIndent: (r) => {
+            onFilterInteraction(region.id);
+            controller.edits.handleResetIndent(r);
           },
         },
       }
@@ -214,16 +238,27 @@ export function RegionEditorBody({
   const supportsReorder = supportsWorkbenchReorder(region.id);
   const reorderableCount = isOverviewCards
     ? items.length
-    : items.filter((e) => !e.item.hostProtected && (e.source === "live" || e.source === "adoptable")).length;
+    : items.filter(
+        (e) =>
+          !e.item.hostProtected &&
+          (!e.item.targetRegionId || e.item.targetRegionId === region.id) &&
+          (e.source === "live" || e.source === "adoptable"),
+      ).length;
 
   const renderActionRow = (entry: ResolvedWorkbenchItem) => {
     const { item, visibility, source } = entry;
     const isFocused = focusedItemId === item.id;
     const isLive = source === "live";
     const isAdoptable = source === "adoptable";
+    const isFoldedCrossRegion = Boolean(item.targetRegionId && item.targetRegionId !== region.id);
     const isDraggable = isOverviewCards
       ? items.length > 1
-      : supportsReorder && item.id !== MESSAGE_BACKGROUND_ACTIVITY && (isLive || isAdoptable) && canWritePlacements && reorderableCount > 1;
+      : supportsReorder &&
+        !isFoldedCrossRegion &&
+        item.id !== MESSAGE_BACKGROUND_ACTIVITY &&
+        (isLive || isAdoptable) &&
+        canWritePlacements &&
+        reorderableCount > 1;
     const isDragging = dragId === item.id;
     const dropPos = dropTarget?.id === item.id ? dropTarget.pos : undefined;
     const canEditRow = isOverviewCards ? true : canWritePlacements && (isLive || isAdoptable);
@@ -280,7 +315,7 @@ export function RegionEditorBody({
           }}
         >
           <div className="uil-linear-row-top">
-            <div className="uil-linear-main" title={t(item.descKey)}>
+            <div className="uil-linear-main">
               {supportsReorder && (
                 <button
                   type="button"
@@ -307,20 +342,26 @@ export function RegionEditorBody({
               <span className="uil-linear-icon">
                 <Icon name={item.icon} size={14} stroke={1.85} />
               </span>
-              <span className="uil-linear-name">{t(item.titleKey)}</span>
-              {entry.overridden && (
-                <span className="uil-modified-dot" title={t("settings-ui-layout.feed_modified_badge")} />
-              )}
-              {isAdoptable && visibility === "hidden" && (
-                <span
-                  className="uil-new-dot"
-                  data-default-hidden-badge={item.id}
-                  title={t("settings-ui-layout.default_hidden_hint")}
-                >
-                  {t("settings-ui-layout.new_badge")}
+              <div className="uil-linear-copy">
+                <div className="uil-linear-title-line">
+                  <span className="uil-linear-name">{t(item.titleKey)}</span>
+                  {entry.overridden && (
+                    <span className="uil-modified-dot" title={t("settings-ui-layout.feed_modified_badge")} />
+                  )}
+                  {isAdoptable && visibility === "hidden" && (
+                    <span
+                      className="uil-new-dot"
+                      data-default-hidden-badge={item.id}
+                      title={t("settings-ui-layout.default_hidden_hint")}
+                    >
+                      {t("settings-ui-layout.new_badge")}
+                    </span>
+                  )}
+                </div>
+                <span className="uil-linear-sub" data-deck-desc={item.id}>
+                  {t(item.descKey)}
                 </span>
-              )}
-              {!compact && <span className="uil-linear-sub">{t(item.descKey)}</span>}
+              </div>
             </div>
 
             <div className="uil-linear-rich-actions">
@@ -442,8 +483,8 @@ export function RegionEditorBody({
           setDropTarget(null);
         }}
       >
-        {/* Column 1: Drag handle + Icon + Concise Name */}
-        <div className="uil-linear-main" title={t(item.descKey)}>
+        {/* Column 1: Drag handle + Icon + Concise Name & Explanation */}
+        <div className="uil-linear-main">
           {supportsReorder && <button
             type="button"
             className="uil-drag-handle"
@@ -470,17 +511,23 @@ export function RegionEditorBody({
           <span className="uil-linear-icon">
             <Icon name={item.icon} size={14} stroke={1.85} />
           </span>
-          <span className="uil-linear-name">{t(item.titleKey)}</span>
-          {isAdoptable && visibility === "hidden" && (
-            <span
-              className="uil-new-dot"
-              data-default-hidden-badge={item.id}
-              title={t("settings-ui-layout.default_hidden_hint")}
-            >
-              {t("settings-ui-layout.new_badge")}
+          <div className="uil-linear-copy">
+            <div className="uil-linear-title-line">
+              <span className="uil-linear-name">{t(item.titleKey)}</span>
+              {isAdoptable && visibility === "hidden" && (
+                <span
+                  className="uil-new-dot"
+                  data-default-hidden-badge={item.id}
+                  title={t("settings-ui-layout.default_hidden_hint")}
+                >
+                  {t("settings-ui-layout.new_badge")}
+                </span>
+              )}
+            </div>
+            <span className="uil-linear-sub" data-deck-desc={item.id}>
+              {t(item.descKey)}
             </span>
-          )}
-          {!compact && <span className="uil-linear-sub">{t(item.descKey)}</span>}
+          </div>
         </div>
 
         {/* Column 2: Honest container-archetype placement switch (or host-protected lock) */}
@@ -635,13 +682,13 @@ export function RegionEditorBody({
       {!onlyHidden && region.limitConfig && (
         <div className="uil-limit-row" data-testid={compact ? "uil-limit-control" : `uil-limit-${region.id}`}>
           <span className="uil-limit-row-label">{t(region.limitConfig.labelKey)}</span>
-          <RegionLimitStepper resolved={resolved} controller={stepperController} />
+          <RegionLimitStepper resolved={resolved} controller={regionControlsController} />
         </div>
       )}
 
       {/* Scoped list indentation controls (shown only when Hub declares indent_choices for this scope & region) */}
       {!onlyHidden && resolved.indentChoices && resolved.indent && (
-        <RegionIndentControls resolved={resolved} controller={controller} />
+        <RegionIndentControls resolved={resolved} controller={regionControlsController} />
       )}
 
       {/* Archetype 1: Grouped Navigation (`core/navigation.sidebar-pages`) */}

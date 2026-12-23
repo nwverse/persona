@@ -9,9 +9,9 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/codex/appdb"
-	"github.com/nwverse/persona/server/internal/agentexec/codex/codexdesktop"
-	cdxdesktop "github.com/nwverse/persona/server/internal/agentexec/codex/codexdesktop"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/appdb"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
+	cdxdesktop "github.com/nwverse/persona/server/internal/node/agentexec/codex/codexdesktop"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/sqlitecli"
 )
@@ -360,6 +360,7 @@ func (n *Node) linkCodexSidesIn(list []proto.Session, pass *codexListPass) {
 		}
 	}
 	linkSideSessions(list, parents)
+	n.codexPendingRows(list)
 }
 
 // querySQLite runs q against a SQLite database with the system sqlite3 and decodes the json rows into into
