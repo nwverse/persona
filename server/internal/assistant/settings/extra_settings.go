@@ -189,8 +189,13 @@ func (c LabCatalog[P, C]) timezoneEntry(tzField func(*P) *string, pickedField fu
 				return zero, c.unread
 			}
 			before := strings.TrimSpace(*tzField(&v))
-			nextState := tzState{Timezone: next, Picked: next != ""}
-			return c.prepare(newLabChange(TimezoneKey, snapshot, v, nextState, func(p *P) {
+			current := fieldValue(tzField)
+			var after any = next
+			if bytes.Equal(current(v), SettingJSON(next)) {
+				current = snapshot
+				after = tzState{Timezone: next, Picked: next != ""}
+			}
+			return c.prepare(newLabChange(TimezoneKey, current, v, after, func(p *P) {
 				*tzField(p) = next
 				if next == "" {
 					*pickedField(p) = nil
