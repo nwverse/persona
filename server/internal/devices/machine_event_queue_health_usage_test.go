@@ -154,7 +154,7 @@ func TestEventQueueMetricsCoalescePreservesStatePutAndFlushBarrier(t *testing.T)
 		q.enqueue(nil, "metrics", json.RawMessage(`{"m":1}`))
 		q.enqueue(nil, "metrics", json.RawMessage(`{"m":2}`))
 		q.enqueue(nil, "usage", json.RawMessage(`{"u":1}`))
-		if q.enqueue(nil, "sessions.revs", json.RawMessage(`{"r":1}`)) {
+		if q.enqueue(nil, "interaction.cancel", json.RawMessage(`{"r":1}`)) {
 			t.Fatal("expected backpressure on the full session lane")
 		}
 
@@ -349,7 +349,7 @@ func TestMachineHealthAndUsageStayCurrentUnderFullSessionLoad(t *testing.T) {
 
 // TestEventQueueUsageLaneBoundedUnderUsageOnlyFlood verifies that the dedicated usage lane still
 // enforces its own memory bound when usage reports alone flood without a consumer, retaining the
-// accepted reports in order and requesting handoff for the excess.
+// accepted reports in order and making the excess wait.
 func TestEventQueueUsageLaneBoundedUnderUsageOnlyFlood(t *testing.T) {
 	var got []string
 	q := &machineEventQueue{

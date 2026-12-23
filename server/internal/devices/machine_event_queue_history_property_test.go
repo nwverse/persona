@@ -76,7 +76,7 @@ func generateQueueHistory(master, history uint64) (int, []queueHistoryOp) {
 			historyList, historyPatch, historyPatch, historyOrdinary,
 			historyConsume, historyConsume, historyPatch, historyFlush,
 		})
-	case 3: // The final revision waits for capacity while usage survives and flush completes.
+	case 3: // The final revision gives way to the state write while usage survives and flush completes.
 		capacity = 1
 		copy(ops[len(ops)-5:], []queueHistoryOp{historyFlush, historyPut, historyUsage, historyRevs, historyFlush})
 	case 4: // Multiple metrics coalesce to the latest while usage stays ordered and sessions advance.
@@ -122,6 +122,17 @@ func (m *queueHistoryModel) send(op queueHistoryOp, token string) bool {
 	case historyUsage:
 		m.usage = append(m.usage, entry)
 		return true
+	}
+	if len(m.waiting) == m.capacity {
+		oldest := slices.IndexFunc(m.waiting, func(e queueHistoryEntry) bool { return e.op == historyRevs })
+		if oldest >= 0 || op == historyRevs {
+			m.dropped++
+		}
+		if oldest >= 0 {
+			m.waiting = slices.Delete(m.waiting, oldest, oldest+1)
+		} else if op == historyRevs {
+			return true
+		}
 	}
 	if len(m.waiting) == m.capacity {
 		// Only a list whose next list event is a patch can be evicted.
@@ -240,16 +251,7 @@ func replayQueueHistory(ctx context.Context, capacity int, ops []queueHistoryOp)
 			if want := r.model.send(op, token); accepted != want {
 				err = fmt.Errorf("enqueue(%s) accepted=%t, want %t", op, accepted, want)
 			} else if !accepted {
-				// A direct transfer runs after all admitted work and before
-				// the same producer can send anything else.
-				if err = r.flush(ctx); err == nil {
-					r.trace = r.trace[:0]
-					go r.queue.handoff(queuedMachineEvent{event: string(op), params: json.RawMessage(token)})
-					synctest.Wait()
-					r.model.send(op, token)
-					err = r.consume(nil)
-					synctest.Wait()
-				}
+				err = r.push(op, token)
 			}
 		}
 		if err == nil {
@@ -260,6 +262,31 @@ func replayQueueHistory(ctx context.Context, capacity int, ops []queueHistoryOp)
 		}
 	}
 	return len(ops), nil
+}
+
+// push sends an event the full queue refused, as the read loop does, and completes queued events one at a time. The
+// push must return exactly when the model has room for it.
+func (r *queueHistoryRun) push(op queueHistoryOp, token string) error {
+	pushed := make(chan error, 1)
+	go func() { pushed <- r.queue.push(nil, 0, string(op), json.RawMessage(token)) }()
+	synctest.Wait()
+	for admitted := false; !admitted; admitted = r.model.send(op, token) {
+		select {
+		case err := <-pushed:
+			return fmt.Errorf("push(%s) returned %v while the queue was full", op, err)
+		default:
+		}
+		if err := r.consume(nil); err != nil {
+			return err
+		}
+		synctest.Wait()
+	}
+	select {
+	case err := <-pushed:
+		return err
+	default:
+		return fmt.Errorf("push(%s) still waits with room in the queue", op)
+	}
 }
 
 func (r *queueHistoryRun) checkQueue() error {
@@ -289,14 +316,17 @@ func (r *queueHistoryRun) checkQueue() error {
 			return fmt.Errorf("queue[%d]=%s %s, want %s %s", i, queued.event, queued.params, want.op, want.token)
 		}
 	}
-	size := len(r.queue.pendingMetrics.params)
-	for _, lane := range [][]queuedMachineEvent{r.queue.items, r.queue.usageItems} {
-		for _, ev := range lane {
+	for _, lane := range []struct {
+		items []queuedMachineEvent
+		load  laneLoad
+	}{{r.queue.items, r.queue.load}, {r.queue.usageItems, r.queue.usageLoad}} {
+		size := 0
+		for _, ev := range lane.items {
 			size += len(ev.params)
 		}
-	}
-	if size != r.queue.queuedBytes {
-		return fmt.Errorf("queued bytes=%d, want %d", r.queue.queuedBytes, size)
+		if size != lane.load.bytes || lane.load.oversized {
+			return fmt.Errorf("lane load=%+v, want %d bytes", lane.load, size)
+		}
 	}
 	if dropped := r.queue.dropped.Load(); dropped != r.model.dropped {
 		return fmt.Errorf("dropped=%d, want %d", dropped, r.model.dropped)

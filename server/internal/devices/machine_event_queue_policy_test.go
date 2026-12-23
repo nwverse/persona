@@ -35,8 +35,11 @@ func TestEventQueueOverflowKeepsQueuedStateWrite(t *testing.T) {
 	if !q.enqueue(nil, "state.put", json.RawMessage(stateA)) {
 		t.Fatal("live queue refused state.put(A)")
 	}
-	if q.enqueue(nil, "sessions.revs", json.RawMessage(`{}`)) {
-		t.Fatal("full queue accepted sessions.revs without a handoff")
+	if q.enqueue(nil, "interaction.cancel", json.RawMessage(`{}`)) {
+		t.Fatal("full queue accepted a control event without room")
+	}
+	if !q.enqueue(nil, "sessions.revs", json.RawMessage(`{}`)) {
+		t.Fatal("telemetry must never make the reader wait")
 	}
 	q.drain()
 	flushed := q.flush(t.Context())
@@ -44,10 +47,10 @@ func TestEventQueueOverflowKeepsQueuedStateWrite(t *testing.T) {
 	if !flushed || !slices.Equal(got, want) {
 		t.Fatalf("drain dispatched %v, want %v (flush=%t)", got, want, flushed)
 	}
-	if dropped := q.dropped.Load(); dropped != 0 {
-		t.Fatalf("dropped = %d, want 0", dropped)
+	if dropped := q.dropped.Load(); dropped != 1 {
+		t.Fatalf("dropped = %d, want 1", dropped)
 	}
-	if len(logs) != 1 || !strings.Contains(logs[0], "direct handoff for \"sessions.revs\"") {
+	if len(logs) != 1 || !strings.Contains(logs[0], "dropped \"sessions.revs\"") {
 		t.Fatalf("drop logs = %q, want one entry reporting sessions.revs", logs)
 	}
 }
@@ -97,8 +100,8 @@ func TestEventQueueOverflowStateLoadReadsPersistedWrite(t *testing.T) {
 		// Health readings live in their own latest-wins lane: they keep state.put intact AND survive (#32292).
 		sample := json.RawMessage(fmt.Sprintf(`{"sample":{"t":%d}}`, time.Now().Unix()))
 		m.dispatchPeerEvent(nil, "metrics", sample)
-		// A revision delta at capacity waits behind the state write.
-		go m.dispatchPeerEvent(nil, "sessions.revs", json.RawMessage(`{"revs":{"A":2}}`))
+		// A revision delta at capacity gives way to the state write instead of holding the read loop.
+		m.dispatchPeerEvent(nil, "sessions.revs", json.RawMessage(`{"revs":{"A":2}}`))
 		synctest.Wait()
 
 		type loadResult struct {
@@ -129,8 +132,8 @@ func TestEventQueueOverflowStateLoadReadsPersistedWrite(t *testing.T) {
 		default:
 			t.Fatal("state.load still waiting after the worker completed")
 		}
-		if dropped := queue.dropped.Load(); dropped != 0 {
-			t.Fatalf("dropped = %d, want 0", dropped)
+		if dropped := queue.dropped.Load(); dropped != 1 {
+			t.Fatalf("dropped = %d, want 1", dropped)
 		}
 		if got := devices.metrics.now(m.cfg.ID, time.Now()); got == nil {
 			t.Fatal("latest health reading did not reach the manager after worker unblocked")

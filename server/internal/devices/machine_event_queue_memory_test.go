@@ -29,8 +29,8 @@ func TestEventQueueConsecutiveSnapshots(t *testing.T) {
 		}
 	}
 	clear(raw)
-	if len(q.items) != 1 || string(q.items[0].params) != last || q.queuedBytes != len(last) || q.coalesced != 100 || q.dropped.Load() != 0 {
-		t.Fatalf("pending=%+v bytes=%d coalesced=%d", q.items, q.queuedBytes, q.coalesced)
+	if len(q.items) != 1 || string(q.items[0].params) != last || q.load.bytes != len(last) || q.coalesced != 100 || q.dropped.Load() != 0 {
+		t.Fatalf("pending=%+v bytes=%d coalesced=%d", q.items, q.load.bytes, q.coalesced)
 	}
 	ev, _ := q.popLocked()
 	if ev.barrierSeq != 1 || ev.seq != 101 || q.doneUpToLocked(1) {
@@ -52,13 +52,23 @@ func TestEventQueueConsecutiveSnapshots(t *testing.T) {
 			t.Fatalf("merged across %s", next)
 		}
 	}
-	for _, event := range []string{"state.put", "session.items", "session.turn", "sessions.revs", nodeproto.EventSessionsPatch, "usage", "metrics", proto.EventLiveRate, "interaction.cancel"} {
+	for _, event := range []string{"state.put", "session.items", "session.turn", "sessions.revs", nodeproto.EventSessionsPatch, proto.EventLiveRate, "interaction.cancel"} {
 		q := &machineEventQueue{}
 		q.enqueue(nil, "sessions.changed", []byte(first))
 		q.enqueue(nil, event, []byte(`{}`))
 		q.enqueue(nil, "sessions.changed", []byte(last))
-		if q.coalesced != 0 || q.queuedBytes != len(first)+len(last)+2 {
+		if q.coalesced != 0 || q.load.bytes != len(first)+len(last)+2 {
 			t.Fatalf("merged across %s", event)
+		}
+	}
+	// Health and usage have lanes of their own and no order with the session lane.
+	for _, event := range []string{"usage", "metrics"} {
+		q := &machineEventQueue{}
+		q.enqueue(nil, "sessions.changed", []byte(first))
+		q.enqueue(nil, event, []byte(`{}`))
+		q.enqueue(nil, "sessions.changed", []byte(last))
+		if len(q.items) != 1 || q.coalesced != 1 || q.items[0].barrierSeq != 1 || q.doneUpToLocked(1) {
+			t.Fatalf("%s kept two snapshots apart: %+v", event, q.items)
 		}
 	}
 	q = &machineEventQueue{}
@@ -91,22 +101,22 @@ func TestEventQueueBytePressureResync(t *testing.T) {
 			m.onEvent("sessions.changed", []byte(`{"sessions":[{"session_id":"a"}]}`))
 			q := newMachineEventQueue(m, m.handleQueuedPeerEvent)
 			full := []byte(`{"sessions":[{"session_id":"a","title":"new"}]}`)
-			q.maxBytes = len(full) + 4
+			q.maxBytes = len(full)
 			q.enqueue(m.peer, "sessions.changed", full)
 			q.enqueue(nil, "metrics", []byte(`{}`))
 			q.enqueue(nil, "usage", []byte(`{}`))
-			if q.queuedBytes != q.maxBytes || q.dropped.Load() != 0 {
-				t.Fatal("exact budget must fit across all lanes")
+			if q.load.bytes != q.maxBytes || q.usageLoad.bytes != 2 || !q.hasMetrics || q.dropped.Load() != 0 {
+				t.Fatal("a full session lane must leave health and usage their own room")
 			}
-			if !q.enqueue(nil, "interaction.cancel", []byte(`{}`)) || q.queuedBytes != 6 || q.dropped.Load() != 1 || !q.items[0].resync || q.items[0].params != nil {
-				t.Fatalf("expected recovery marker, queued=%+v bytes=%d", q.items, q.queuedBytes)
+			if !q.enqueue(nil, "interaction.cancel", []byte(`{}`)) || q.load.bytes != 2 || q.dropped.Load() != 1 || !q.items[0].resync || q.items[0].params != nil {
+				t.Fatalf("expected recovery marker, queued=%+v bytes=%d", q.items, q.load.bytes)
 			}
 			if patch {
 				q.enqueue(nil, nodeproto.EventSessionsPatch, []byte(`{"base":0,"rows":{}}`))
 			}
 			q.drain()
 			notes.resyncs(t, 1)
-			if len(*sent) != 2 || (*sent)[1].event != "interaction.cancel" || q.queuedBytes != 0 {
+			if len(*sent) != 2 || (*sent)[1].event != "interaction.cancel" || q.load != (laneLoad{}) {
 				t.Fatalf("unexpected events after eviction: %+v", *sent)
 			}
 			m.onEvent("sessions.changed", full)
@@ -124,14 +134,16 @@ func TestEventQueuePressureWithOnlyControlBacklog(t *testing.T) {
 	full := []byte(`{"sessions":[]}`)
 	q.maxBytes = len(full)
 	q.enqueue(nil, "interaction.cancel", []byte(`{}`))
-	if q.enqueue(m.peer, "sessions.changed", full) || q.queuedBytes != 2 {
-		t.Fatal("legacy peer needs direct handoff without evicting control traffic")
+	if q.enqueue(m.peer, "sessions.changed", full) || q.load.bytes != 2 {
+		t.Fatal("legacy peer must wait without evicting control traffic")
 	}
 	m.info.Capabilities = []string{nodeproto.SessionListPatch}
-	if !q.enqueue(m.peer, "sessions.changed", full) || q.queuedBytes != 2 || !q.items[1].resync {
+	if !q.enqueue(m.peer, "sessions.changed", full) || q.load.bytes != 2 || !q.items[1].resync {
 		t.Fatal("incoming list needs a payload-free recovery marker")
 	}
-	q.enqueue(m.peer, "sessions.changed", full)
+	if q.enqueue(m.peer, "sessions.changed", full); len(q.items) != 2 {
+		t.Fatal("recovery markers of one connection must share a slot")
+	}
 	q.drain()
 	notes.resyncs(t, 1)
 	if m.canResyncSessionList(m.peer) {
@@ -142,9 +154,9 @@ func TestEventQueuePressureWithOnlyControlBacklog(t *testing.T) {
 func TestEventQueueReleasesBurstStorage(t *testing.T) {
 	for _, event := range []string{"usage", "session.items"} {
 		q := &machineEventQueue{handle: func(*rpc.Peer, string, json.RawMessage) {}}
-		lane := &q.items
+		lane, load := &q.items, &q.load
 		if event == "usage" {
-			lane = &q.usageItems
+			lane, load = &q.usageItems, &q.usageLoad
 		}
 		for range 256 {
 			q.enqueue(new(rpc.Peer), event, []byte(`{"x":1}`))
@@ -154,12 +166,12 @@ func TestEventQueueReleasesBurstStorage(t *testing.T) {
 			ev, _ := q.popLocked()
 			q.dispatch(ev)
 		}
-		if cap(*lane) >= cap(burst) || q.queuedBytes != 16*7 {
-			t.Fatalf("%s retained capacity=%d bytes=%d", event, cap(*lane), q.queuedBytes)
+		if cap(*lane) >= cap(burst) || load.bytes != 16*7 {
+			t.Fatalf("%s retained capacity=%d bytes=%d", event, cap(*lane), load.bytes)
 		}
 		tail := *lane
 		q.drain()
-		if *lane != nil || q.queuedBytes != 0 {
+		if *lane != nil || load.bytes != 0 {
 			t.Fatalf("%s retained storage on drain", event)
 		}
 		for _, slot := range slices.Concat(burst, tail) {
@@ -182,7 +194,7 @@ func TestEventQueueExpiredDrainReleasesReferences(t *testing.T) {
 		<-time.After(2 * time.Second)
 		close(gate)
 		synctest.Wait()
-		if q.flush(t.Context()) || !q.emptyLocked() || q.queuedBytes != 0 || q.items != nil || q.usageItems != nil || q.dropped.Load() != 2 {
+		if q.flush(t.Context()) || !q.emptyLocked() || q.load != (laneLoad{}) || q.usageLoad != (laneLoad{}) || q.items != nil || q.usageItems != nil || q.dropped.Load() != 2 {
 			t.Fatal("expired drain retained payloads or claimed completion")
 		}
 	})
@@ -207,7 +219,7 @@ func TestEventQueueConcurrentControlPressure(t *testing.T) {
 	defer m.stop()
 	q := m.ensureEventQueue()
 	q.mu.Lock()
-	q.maxBytes, q.maxDepth = 6, 2
+	q.maxBytes, q.maxDepth, q.stallWait = 6, 2, time.Minute
 	q.mu.Unlock()
 	events := []string{"interaction.cancel", "session.turn", "session.items", "terminal.end"}
 	var wg sync.WaitGroup
@@ -225,8 +237,8 @@ func TestEventQueueConcurrentControlPressure(t *testing.T) {
 		t.Fatal("control backlog did not flush")
 	}
 	m.stop()
-	if !q.waitDone(time.Second) || q.dropped.Load() != 0 || q.pressure == 0 || q.queuedBytes != 0 {
-		t.Fatal("expected lossless handoff and empty queue")
+	if !q.waitDone(time.Second) || q.dropped.Load() != 0 || q.pressure == 0 || q.load != (laneLoad{}) {
+		t.Fatal("expected lossless waiting and empty queue")
 	}
 	for id, stream := range got {
 		if len(stream) != count {
