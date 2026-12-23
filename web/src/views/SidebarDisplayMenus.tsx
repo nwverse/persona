@@ -7,6 +7,7 @@ import { DEFAULT_ROW_DISPLAY, useSidebarRowDisplay } from "../lib/sidebar-displa
 import { isDefaultRowDisplay, resetSidebarRowDisplay, restoreSidebarRowDisplay, toggleSidebarRowDisplayOption } from "../lib/sidebar-display-settings";
 import {
   DIRECTIONS_ORDER_DEFAULT,
+  DIRECTIONS_ORDER_OPTIONS,
   isDefaultTimeSort,
   TIME_SORT_DEFAULT,
   useDirectionsOrder,
@@ -15,7 +16,6 @@ import {
   type SidebarTimeSortMode,
 } from "../lib/sidebar-time-sort";
 import {
-  DIRECTIONS_ORDER_OPTIONS,
   setDirectionsOrder,
   setSidebarTimeSort,
   TIME_SORT_MODES,

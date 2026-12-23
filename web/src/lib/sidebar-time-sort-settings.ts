@@ -11,7 +11,6 @@ import {
   type SidebarTimeSortMode,
 } from "./sidebar-time-sort";
 
-export const DIRECTIONS_ORDER_OPTIONS = ["manual", "recent"] as const;
 export const TIME_SORT_MODES = ["off", "minute", "hour", "day"] as const;
 
 function writeLocal(key: string, raw: string | null) {

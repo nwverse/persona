@@ -21,29 +21,28 @@ func (h *Hub) appendScalarSelfSettings(out []selfSetting, withStore, withPush bo
 	var rm func(context.Context) (bool, error)
 	var sm func(context.Context, bool) error
 	if withStore {
-		rd = func(ctx context.Context) (i18n.Lang, bool, error) {
-			st, err := h.accountLanguage(ctx)
+		rd = func(c context.Context) (i18n.Lang, bool, error) {
+			st, err := h.accountLanguage(c)
 			return st.Locale, st.Configured, err
 		}
-		wr = func(ctx context.Context, l i18n.Lang) (bool, error) {
-			_, c, err := h.setAccountLanguage(ctx, l)
-			return c, err
+		wr = func(c context.Context, l i18n.Lang) (bool, error) {
+			_, ch, err := h.setAccountLanguage(c, l)
+			return ch, err
 		}
 		rm, sm = h.manualRead, h.saveManualRead
 	}
-	httpauth.HubSelfSettingSpecs(h.userLang, pushOn, setPush, rd, wr, h.assistantUpdated, rm, sm,
-		func(k, t, a, v string, g func(context.Context) (string, error), fn func(context.Context, json.RawMessage) (string, func(context.Context) (string, error), error)) {
-			out = append(out, selfSetting{key: k, title: t, about: a, value: v, get: g, set: func(ctx context.Context, raw json.RawMessage) (*selfChange, error) {
-				summary, apply, err := fn(ctx, raw)
-				if err != nil {
-					return nil, err
-				}
-				sc := &selfChange{summary: summary}
-				if apply != nil {
-					sc.apply = func(ctx context.Context, _ map[string]string) (string, error) { return apply(ctx) }
-				}
-				return sc, nil
-			}})
-		})
+	httpauth.HubSelfSettingSpecs(h.userLang, pushOn, setPush, rd, wr, h.assistantUpdated, rm, sm, func(k, t, a, v string, g func(context.Context) (string, error), fn func(context.Context, json.RawMessage) (string, func(context.Context) (string, error), error)) {
+		out = append(out, selfSetting{key: k, title: t, about: a, value: v, get: g, set: func(c context.Context, r json.RawMessage) (*selfChange, error) {
+			s, ap, err := fn(c, r)
+			if err != nil {
+				return nil, err
+			}
+			sc := &selfChange{summary: s}
+			if ap != nil {
+				sc.apply = func(c context.Context, _ map[string]string) (string, error) { return ap(c) }
+			}
+			return sc, nil
+		}})
+	})
 	return out
 }

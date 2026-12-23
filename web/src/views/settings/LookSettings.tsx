@@ -28,13 +28,13 @@ import { useSidebarConversationTreeEnabled, writeSidebarConversationTreeEnabled 
 import { useDirectionsMaxVisible } from "../../lib/sidebar-directions";
 import { DIRECTIONS_MAX_VISIBLE_PRESETS, setDirectionsMaxVisible } from "../../lib/sidebar-directions-settings";
 import {
+  DIRECTIONS_ORDER_OPTIONS,
   useDirectionsOrder,
   useSidebarTimeSort,
   type DirectionsOrder,
   type SidebarTimeSortMode,
 } from "../../lib/sidebar-time-sort";
 import {
-  DIRECTIONS_ORDER_OPTIONS,
   setDirectionsOrder,
   setSidebarTimeSort,
   TIME_SORT_MODES,

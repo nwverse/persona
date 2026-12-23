@@ -7,7 +7,8 @@ import { timeMs } from "./times";
 // ── Directions ordering preference ──────────────────────────────────────────
 
 export const DIRECTIONS_ORDER_KEY = "persona.sidebar-directions-order";
-export type DirectionsOrder = "manual" | "recent";
+export const DIRECTIONS_ORDER_OPTIONS = ["manual", "recent"] as const;
+export type DirectionsOrder = (typeof DIRECTIONS_ORDER_OPTIONS)[number];
 export const DIRECTIONS_ORDER_DEFAULT: DirectionsOrder = "manual";
 
 export function parseDirectionsOrder(raw: string | null): DirectionsOrder {
