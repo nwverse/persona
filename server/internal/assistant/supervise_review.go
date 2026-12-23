@@ -393,6 +393,9 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			return "", taskapp.NotHandedOutError(t.ID)
 		}
 	}
+	if err := rolepipeline.CheckReviewArchive(ctx, s.rolePipelineManagerHost(), t.ID); err != nil {
+		return "", err
+	}
 	if len(a.Links) > 0 || strings.TrimSpace(a.Link) != "" {
 		st, _ := s.store().(cardreport.Store)
 		roots := []string{strings.TrimSpace(s.visualEvidenceRoot), strings.TrimSpace(s.decisionScratchRoot)}
@@ -524,8 +527,10 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		return "", err
 	}
 	verdict, note := a.Verdict, clip(a.Note, 2000)
+	var rerouteRequired bool
 	if verdict == reviewRework {
-		if err := s.preflightRolePipelineRework(ctx, t, note, checks, time.Now().UTC()); err != nil {
+		rerouteRequired, err = rolepipeline.CheckPreflightRework(ctx, s.rolePipelineManagerHost(), t.ID, note, checks, time.Now().UTC())
+		if err != nil {
 			return "", err
 		}
 	}
@@ -891,19 +896,22 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	if verdict == reviewAccepted && t.DoneAt == nil {
 		deferredScopeAdvisory += s.reviewNextStepAdvisory(ctx, t, a.Note, a.Reason, a.DeferredScope, a.FollowUpTodoID)
 	}
-	var pipelineCommit *rolePipelineReviewCommit
+	var pipelineCommit *rolepipeline.ReviewCommit
 	var pipelineWrite *db.TodoRolePipelineWrite
 	pipelinePlannedVerdict := verdict
 	pipelineSkipped := false
 	if ledger && !a.UserCheck && (verdict == reviewAccepted || verdict == reviewCancelled || verdict == reviewRework) {
 		var planErr error
-		pipelineCommit, planErr = s.planRolePipelineReview(ctx, t, verdict, note, checks, "", time.Now().UTC(), verdict == reviewRework)
+		pipelineCommit, planErr = rolepipeline.PlanReviewOperation(ctx, s.rolePipelineManagerHost(), t.ID, verdict, note, checks, "", time.Now().UTC(), verdict == reviewRework)
 		if planErr != nil {
 			if verdict == reviewRework || pipelineCommit == nil {
 				return "", planErr
 			}
 			s.logf("task %s: task_review pipeline plan: %v", t.ID, planErr)
 			pipelineCommit = nil
+		}
+		if rerouteRequired && (pipelineCommit == nil || !pipelineCommit.Plan.Sync.Rerouted) {
+			return "", errors.New("the collaboration pipeline changed before the rework could be applied; retry task_review")
 		}
 		if pipelineCommit != nil && pipelineCommit.Write != nil {
 			pipelineWrite = pipelineCommit.Write
@@ -1272,7 +1280,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 				saved.UpdatedAt = pipelineWrite.At
 				rolePipelineStoreHost{s}.SetCached(t.ID, saved)
 				s.todosChanged(ctx)
-				pipelineErr = s.finishRolePipelineReviewCommit(context.WithoutCancel(ctx), t, pipelineCommit, saved)
+				pipelineErr = rolepipeline.FinishReviewCommit(context.WithoutCancel(ctx), s.rolePipelineManagerHost(), t.ID, pipelineCommit, saved)
 			}
 		} else if !a.UserCheck && (verdict == reviewAccepted || verdict == reviewCancelled || verdict == reviewRework) {
 			pipelineSync, pipelineErr = s.syncRolePipelineTaskReviewRequest(ctx, t, verdict, note, checks, "", reviewedAt)
@@ -2035,7 +2043,7 @@ func (s *Service) afterReviewClose(ctx context.Context, before Todo, row db.Todo
 		s.evaluateTodoAfterDependents(ctx, id)
 		s.evaluateParentCloseoutForChild(ctx, id)
 	}
-	rolepipeline.SyncTaskReviewByID(ctx, s.rolePipelineManagerHost(), func(id string) bool { _, ok := s.todoNow(id); return ok && row.DoneAt != nil }, id, rolepipeline.TaskReviewVerdict(accepted), row.UpdatedAt)
+	s.syncRolePipelineLifecycle(ctx, *todoFromRow(row), rolepipeline.TaskReviewVerdict(accepted), row.UpdatedAt)
 }
 
 // pickTaskAgent is the agent of a task that most needs what is sent to it: one waiting for the user, then working,

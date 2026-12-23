@@ -152,6 +152,9 @@ func (s *Service) replayDecisionAnswer(ctx context.Context, id, asked, choice st
 	if a == nil {
 		return acceptResult{}, false, nil
 	}
+	if err := s.ensureTodosLoaded(ctx); err != nil {
+		return acceptResult{}, true, err
+	}
 	if choice == "" {
 		choice = a.Recommend // the one-click accept omits option and means this round's recommendation
 	}
@@ -190,6 +193,7 @@ func (s *Service) replayDecisionAnswer(ctx context.Context, id, asked, choice st
 			return result, true, err
 		}
 	}
+	s.resumeRolePipelineForDecisionReceipt(ctx, id, *a)
 	return decisionAnswerResult(a), true, nil
 }
 
@@ -354,6 +358,7 @@ func (s *Service) deliverDecisionAnswerOnce(ctx context.Context, id string, aske
 		return acceptResult{}, cmp.Or(err, errAskStale)
 	}
 	if a.Answer.Delivery != decisionAnswerPending && !answerBlocked(a) {
+		s.resumeRolePipelineForDecisionReceipt(ctx, id, *a)
 		return decisionAnswerResult(a), nil // another attempt finished before we acquired the send lock
 	}
 	t, ok := s.todoNow(id)
@@ -517,6 +522,7 @@ func (s *Service) updateDecisionAnswerDelivery(ctx context.Context, id string, a
 		b.mu.Unlock()
 		return nil
 	}
+	prior := *cur
 	settled := cur.Answer.Delivery == decisionAnswerPending // a write may have been answered pending: tell the hub (#25289)
 	cur.Answer = &receipt
 	switch receipt.Delivery {
@@ -528,6 +534,7 @@ func (s *Service) updateDecisionAnswerDelivery(ctx context.Context, id string, a
 		cur.TextDelivery = ""
 	}
 	if err := s.saveAcceptErrLocked(ctx); err != nil {
+		*cur = prior
 		b.mu.Unlock()
 		return err
 	}
@@ -535,6 +542,7 @@ func (s *Service) updateDecisionAnswerDelivery(ctx context.Context, id string, a
 	b.mu.Unlock()
 	s.askChanged(ctx)
 	s.updateAskCards(ctx, id, cp)
+	s.resumeRolePipelineForDecisionReceipt(ctx, id, cp)
 	if settled {
 		s.tellAnswerDelivery(id, askedAt, receipt.Delivery)
 	}
@@ -555,7 +563,7 @@ func (s *Service) tellAnswerDelivery(id string, askedAt time.Time, delivery stri
 // settled within retell are told to the hub again (#25289): one whose write it was still keeping as the delivery
 // settled, or that it missed while away (a reconnect tells the last day's), settles now.
 func (s *Service) replayPendingDecisionAnswers(ctx context.Context, retell time.Duration) {
-	if s.hello(ctx).Assistant.DRQuarantine {
+	if s.hello(ctx).Assistant.DRQuarantine || s.ensureTodosLoaded(ctx) != nil {
 		return
 	}
 	b := &s.accept
@@ -565,12 +573,12 @@ func (s *Service) replayPendingDecisionAnswers(ctx context.Context, retell time.
 		return
 	}
 	var pending [][2]any
-	var settled [][3]any
+	var settled [][2]any
 	for id, a := range b.asks {
 		if a != nil && a.Answer != nil && a.Answer.Delivery == decisionAnswerPending {
 			pending = append(pending, [2]any{id, a.AskedAt})
 		} else if a != nil && a.Answer != nil && time.Since(a.Answer.UpdatedAt) < retell {
-			settled = append(settled, [3]any{id, a.AskedAt, a.Answer.Delivery})
+			settled = append(settled, [2]any{id, *a})
 		}
 	}
 	b.mu.Unlock()
@@ -578,6 +586,8 @@ func (s *Service) replayPendingDecisionAnswers(ctx context.Context, retell time.
 		s.scheduleDecisionAnswer(item[0].(string), item[1].(time.Time))
 	}
 	for _, item := range settled {
-		s.tellAnswerDelivery(item[0].(string), item[1].(time.Time), item[2].(string))
+		id, ask := item[0].(string), item[1].(acceptAsk)
+		s.tellAnswerDelivery(id, ask.AskedAt, ask.Answer.Delivery)
+		s.resumeRolePipelineForDecisionReceipt(ctx, id, ask)
 	}
 }

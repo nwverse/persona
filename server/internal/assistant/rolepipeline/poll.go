@@ -14,23 +14,10 @@ func PollPending(ctx context.Context, pending map[string]*assistantwire.RolePipe
 	reconcileDelivery func(ctx context.Context, id string, p *assistantwire.RolePipeline, now time.Time) error,
 	reconcileRecovery func(ctx context.Context, id string, now time.Time) error,
 	logf func(string, ...any)) {
-	for id, p := range pending {
-		facts, ok := todoFacts(id)
-		if !ok {
-			continue
-		}
-		if p.Delivery == nil && FactsBlockAuto(facts) {
-			continue
-		}
-		if err := reconcileDelivery(ctx, id, p, now); err != nil {
-			logf("task %s: check handoff: %v", id, err)
-		}
-		if HasPendingRecovery(p) {
-			if err := reconcileRecovery(ctx, id, now); err != nil {
-				logf("task %s: check pending recovery: %v", id, err)
-			}
-		}
-	}
+	PollPendingTodo(ctx, pending, now, todoFacts, func(f TaskFacts) TaskFacts { return f },
+		func(ctx context.Context, id string, _ TaskFacts, p *assistantwire.RolePipeline, at time.Time) error {
+			return reconcileDelivery(ctx, id, p, at)
+		}, reconcileRecovery, logf)
 }
 
 // PollPendingTodo is PollPending for managers that resolve their task value on each pass.
@@ -43,13 +30,15 @@ func PollPendingTodo[T any](ctx context.Context, pending map[string]*assistantwi
 		if !ok {
 			continue
 		}
-		if p.Delivery == nil && FactsBlockAuto(factsOf(t)) {
-			continue
+		// A pending operation owns its retry. Do not race it with a fresh
+		// automatic reminder, but always reconcile an actual delivery claim.
+		recovering := HasPendingRecovery(p)
+		if p.Delivery != nil || !recovering && !FactsBlockAuto(factsOf(t)) {
+			if err := reconcileDelivery(ctx, id, t, p, now); err != nil {
+				logf("task %s: check handoff: %v", id, err)
+			}
 		}
-		if err := reconcileDelivery(ctx, id, t, p, now); err != nil {
-			logf("task %s: check handoff: %v", id, err)
-		}
-		if HasPendingRecovery(p) {
+		if recovering {
 			if err := reconcileRecovery(ctx, id, now); err != nil {
 				logf("task %s: check pending recovery: %v", id, err)
 			}
@@ -80,23 +69,21 @@ func PollPersonalTurns(ctx context.Context, on, ext bool, ids func(context.Conte
 
 // DispatchParallelVerify starts one parallel verification stage's seats once per document generation. The start fence
 // is keyed by the stage generation so an old in-flight dispatch cannot swallow a retried round's dispatch.
-func DispatchParallelVerify(ctx context.Context, todoID string, stageIndex int,
-	load func(context.Context) (*assistantwire.RolePipeline, error), logf func(string, ...any),
-	tryStart func(ParallelStart) bool, endStart func(ParallelStart),
-	dispatch func(context.Context, *assistantwire.RolePipeline)) {
-	p, err := load(ctx)
+func DispatchParallelVerify(ctx context.Context, todoID string, requested *assistantwire.RolePipeline, h ParallelHost, book *Book) {
+	p, err := h.Load(ctx)
 	if err != nil {
-		logf("task %s: load verification stage: %v", todoID, err)
+		h.Logf("task %s: load verification stage: %v", todoID, err)
 		return
 	}
-	if !ParallelStageActive(p, stageIndex) {
+	if !sameParallelSeat(requested, p, "") || string(p.TodoID) != todoID {
 		return
 	}
-	key := ParallelStart{TodoID: todoID, CreatedAt: p.CreatedAt.UTC(), Stage: stageIndex, Round: p.ReworkRounds,
+	stageIndex := p.Current
+	key := parallelStart{TodoID: todoID, CreatedAt: p.CreatedAt.UTC(), Stage: stageIndex, Round: p.ReworkRounds,
 		Generation: p.Stages[stageIndex].VerifyGeneration}
-	if !tryStart(key) {
+	if !book.tryStart(key) {
 		return
 	}
-	defer endStart(key)
-	dispatch(ctx, p)
+	defer book.endStart(key)
+	DispatchParallel(ctx, h, p)
 }

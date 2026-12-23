@@ -118,8 +118,29 @@ func SeatForSession(st *assistantwire.RolePipelineStage, machine assistantwire.R
 // is running or reworking and that stage is both current and parallel. Terminal pipelines (cancelled, needs_user,
 // pending_review, completed) refuse further seat writes.
 func ParallelStageActive(p *assistantwire.RolePipeline, stageIndex int) bool {
-	return p != nil && (p.State == assistantwire.RolePipelineRunning || p.State == assistantwire.RolePipelineStateRework) &&
+	return p != nil && p.ArchivedAt.IsZero() && !p.HandedOffToSupervisor && (p.State == assistantwire.RolePipelineRunning || p.State == assistantwire.RolePipelineStateRework) &&
 		p.Current == stageIndex && stageIndex >= 0 && stageIndex < len(p.Stages) && len(p.Stages[stageIndex].ParallelRoles) > 0
+}
+
+// A REST caller has no reporting session to prove seat ownership. Bind its
+// receipt to a unique start or to the exact document revision it observed.
+func checkReceiptRequest(p *assistantwire.RolePipeline, in assistantwire.RolePipelineReceiptRequest) error {
+	if p == nil {
+		return ErrNotFound
+	}
+	if !p.ArchivedAt.IsZero() || in.ExpectedRevision != 0 && in.ExpectedRevision != p.Revision {
+		return ErrConflict
+	}
+	index := in.Receipt.StageIndex
+	if in.SeatStartKey != "" {
+		seat := findSeat(p, index, in.Receipt.SeatRole)
+		if seat == nil || seat.StartKey != in.SeatStartKey || !ParallelStageActive(p, index) {
+			return ErrConflict
+		}
+	} else if in.ExpectedRevision == 0 && (in.Receipt.SeatRole != "" || index >= 0 && index < len(p.Stages) && len(p.Stages[index].ParallelRoles) != 0) {
+		return ErrConflict
+	}
+	return nil
 }
 
 // ActiveSeatForSession finds the seat that still owns machine/session in the active parallel stage at stageIndex.
@@ -144,7 +165,9 @@ func SeatStarted(p *assistantwire.RolePipeline, index int, role assistantwire.Co
 	seat.State = assistantwire.RolePipelineSeatStateRunning
 	seat.MachineID = machine
 	seat.SessionID = session
-	seat.StartedAt = now
+	// LinkedAt is stored by the task ledger at microsecond precision. The
+	// release fence must still name this exact assignment after a restart.
+	seat.StartedAt = now.UTC().Truncate(time.Microsecond)
 	return true
 }
 
@@ -519,7 +542,7 @@ func sameParallelSeat(p, current *assistantwire.RolePipeline, role assistantwire
 		return true
 	}
 	a, b := findSeat(p, p.Current, role), findSeat(current, p.Current, role)
-	return a != nil && b != nil && a.Head == b.Head && a.MachineID == b.MachineID && a.SessionID == b.SessionID && a.State == b.State
+	return a != nil && b != nil && a.Head == b.Head && a.StartKey == b.StartKey && a.MachineID == b.MachineID && a.SessionID == b.SessionID && a.State == b.State
 }
 
 // ApplyReceipt applies one receipt with compare-and-set retries against the durable document. A conflict reloads

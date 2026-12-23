@@ -10,9 +10,9 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// RouteHostAdapter implements RouteHost and RecoverHost from injected functions, so the manager root package keeps
+// routeHostAdapter implements RouteHost and RecoverHost from injected functions, so the manager root package keeps
 // only the Service-specific closures and the route bodies stay in this component.
-type RouteHostAdapter struct {
+type routeHostAdapter struct {
 	HandleTodoAndTaskFn  func(todoRoute, taskRoute string, fn http.HandlerFunc)
 	HandleFn             func(pattern string, fn http.HandlerFunc)
 	FullRoleFn           func(r *http.Request) bool
@@ -25,7 +25,7 @@ type RouteHostAdapter struct {
 	DispatchFn           func(ctx context.Context, todoID string, p *assistantwire.RolePipeline) error
 	MarkReviewFn         func(ctx context.Context, todoID string, p *assistantwire.RolePipeline, now time.Time) error
 	SaveFn               func(ctx context.Context, p *assistantwire.RolePipeline, expected int64, now time.Time) (*assistantwire.RolePipeline, error)
-	ReleaseSeatsFn       func(ctx context.Context, todoID string, seats []assistantwire.RolePipelineVerifySeat)
+	ReleaseSeatsFn       func(ctx context.Context, todoID string, seats []assistantwire.RolePipelineVerifySeat) error
 	ApplyReceiptFn       func(ctx context.Context, todoID string, in assistantwire.RolePipelineReceipt, expected int64, now time.Time) (*assistantwire.RolePipeline, assistantwire.RolePipelineDecision, error)
 	HotSwapFn            func(ctx context.Context, todoID string, in assistantwire.RolePipelineHotSwapRequest, now time.Time) (*assistantwire.RolePipeline, error)
 	ResumeFn             func(ctx context.Context, todoID string, now time.Time) (*assistantwire.RolePipeline, error)
@@ -36,7 +36,7 @@ type RouteHostAdapter struct {
 	LangFn               func(ctx context.Context) string
 	TaskFactsFn          func(ctx context.Context, todoID string) TaskFacts
 	AgentsFn             func(ctx context.Context, todoID string) []proto.Session
-	RetryStartFn         func(ctx context.Context, todoID string) (bool, error)
+	RetryStartFn         func(ctx context.Context, todoID string, failedAt time.Time) (bool, error)
 	RedispatchFn         func(ctx context.Context, todoID string, p *assistantwire.RolePipeline, now time.Time) error
 	RedispatchKeyedFn    func(ctx context.Context, todoID string, p *assistantwire.RolePipeline, key string, now time.Time) error
 	NudgeReceiptFn       func(ctx context.Context, todoID string, p *assistantwire.RolePipeline, now time.Time) error
@@ -44,60 +44,63 @@ type RouteHostAdapter struct {
 	SkipReviewFn         func(ctx context.Context, todoID string, p *assistantwire.RolePipeline, now time.Time) error
 }
 
-func (h *RouteHostAdapter) HandleTodoAndTask(todoRoute, taskRoute string, fn http.HandlerFunc) {
+// NewRouteHost returns the adapter used by the manager to bind the route and recovery ports.
+func NewRouteHost() *routeHostAdapter { return &routeHostAdapter{} }
+
+func (h *routeHostAdapter) HandleTodoAndTask(todoRoute, taskRoute string, fn http.HandlerFunc) {
 	h.HandleTodoAndTaskFn(todoRoute, taskRoute, fn)
 }
-func (h *RouteHostAdapter) Handle(pattern string, fn http.HandlerFunc) { h.HandleFn(pattern, fn) }
-func (h *RouteHostAdapter) FullRole(r *http.Request) bool              { return h.FullRoleFn(r) }
-func (h *RouteHostAdapter) Enabled(ctx context.Context) bool           { return h.EnabledFn(ctx) }
-func (h *RouteHostAdapter) Load(ctx context.Context, todoID string) (*assistantwire.RolePipeline, error) {
+func (h *routeHostAdapter) Handle(pattern string, fn http.HandlerFunc) { h.HandleFn(pattern, fn) }
+func (h *routeHostAdapter) FullRole(r *http.Request) bool              { return h.FullRoleFn(r) }
+func (h *routeHostAdapter) Enabled(ctx context.Context) bool           { return h.EnabledFn(ctx) }
+func (h *routeHostAdapter) Load(ctx context.Context, todoID string) (*assistantwire.RolePipeline, error) {
 	return h.LoadFn(ctx, todoID)
 }
-func (h *RouteHostAdapter) EnsureTodosLoaded(ctx context.Context) error {
+func (h *routeHostAdapter) EnsureTodosLoaded(ctx context.Context) error {
 	return h.EnsureTodosLoadedFn(ctx)
 }
-func (h *RouteHostAdapter) TodoOpen(ctx context.Context, todoID string) bool {
+func (h *routeHostAdapter) TodoOpen(ctx context.Context, todoID string) bool {
 	return h.TodoOpenFn(ctx, todoID)
 }
-func (h *RouteHostAdapter) CreateDocument(ctx context.Context, todoID string, in assistantwire.RolePipelineStartRequest, now time.Time) (*assistantwire.RolePipeline, error) {
+func (h *routeHostAdapter) CreateDocument(ctx context.Context, todoID string, in assistantwire.RolePipelineStartRequest, now time.Time) (*assistantwire.RolePipeline, error) {
 	return h.CreateDocumentFn(ctx, todoID, in, now)
 }
-func (h *RouteHostAdapter) BeginPersonal(ctx context.Context, todoID string, p *assistantwire.RolePipeline, device string) (*assistantwire.RolePipeline, error) {
+func (h *routeHostAdapter) BeginPersonal(ctx context.Context, todoID string, p *assistantwire.RolePipeline, device string) (*assistantwire.RolePipeline, error) {
 	return h.BeginPersonalFn(ctx, todoID, p, device)
 }
-func (h *RouteHostAdapter) Dispatch(ctx context.Context, todoID string, p *assistantwire.RolePipeline) error {
+func (h *routeHostAdapter) Dispatch(ctx context.Context, todoID string, p *assistantwire.RolePipeline) error {
 	return h.DispatchFn(ctx, todoID, p)
 }
-func (h *RouteHostAdapter) MarkReview(ctx context.Context, todoID string, p *assistantwire.RolePipeline, now time.Time) error {
+func (h *routeHostAdapter) MarkReview(ctx context.Context, todoID string, p *assistantwire.RolePipeline, now time.Time) error {
 	return h.MarkReviewFn(ctx, todoID, p, now)
 }
-func (h *RouteHostAdapter) Save(ctx context.Context, p *assistantwire.RolePipeline, expected int64, now time.Time) (*assistantwire.RolePipeline, error) {
+func (h *routeHostAdapter) Save(ctx context.Context, p *assistantwire.RolePipeline, expected int64, now time.Time) (*assistantwire.RolePipeline, error) {
 	return h.SaveFn(ctx, p, expected, now)
 }
-func (h *RouteHostAdapter) ReleaseSeats(ctx context.Context, todoID string, seats []assistantwire.RolePipelineVerifySeat) {
-	h.ReleaseSeatsFn(ctx, todoID, seats)
+func (h *routeHostAdapter) ReleaseSeats(ctx context.Context, todoID string, seats []assistantwire.RolePipelineVerifySeat) error {
+	return h.ReleaseSeatsFn(ctx, todoID, seats)
 }
-func (h *RouteHostAdapter) ApplyReceipt(ctx context.Context, todoID string, in assistantwire.RolePipelineReceipt, expected int64, now time.Time) (*assistantwire.RolePipeline, assistantwire.RolePipelineDecision, error) {
+func (h *routeHostAdapter) ApplyReceipt(ctx context.Context, todoID string, in assistantwire.RolePipelineReceipt, expected int64, now time.Time) (*assistantwire.RolePipeline, assistantwire.RolePipelineDecision, error) {
 	return h.ApplyReceiptFn(ctx, todoID, in, expected, now)
 }
-func (h *RouteHostAdapter) HotSwap(ctx context.Context, todoID string, in assistantwire.RolePipelineHotSwapRequest, now time.Time) (*assistantwire.RolePipeline, error) {
+func (h *routeHostAdapter) HotSwap(ctx context.Context, todoID string, in assistantwire.RolePipelineHotSwapRequest, now time.Time) (*assistantwire.RolePipeline, error) {
 	return h.HotSwapFn(ctx, todoID, in, now)
 }
-func (h *RouteHostAdapter) Resume(ctx context.Context, todoID string, now time.Time) (*assistantwire.RolePipeline, error) {
+func (h *routeHostAdapter) Resume(ctx context.Context, todoID string, now time.Time) (*assistantwire.RolePipeline, error) {
 	return h.ResumeFn(ctx, todoID, now)
 }
-func (h *RouteHostAdapter) CollaborationRoles(ctx context.Context) []assistantwire.CollaborationRole {
+func (h *routeHostAdapter) CollaborationRoles(ctx context.Context) []assistantwire.CollaborationRole {
 	return h.CollaborationRolesFn(ctx)
 }
-func (h *RouteHostAdapter) PersonalAgents(ctx context.Context) []assistantwire.RolePersonalAgent {
+func (h *routeHostAdapter) PersonalAgents(ctx context.Context) []assistantwire.RolePersonalAgent {
 	return h.PersonalAgentsFn(ctx)
 }
-func (h *RouteHostAdapter) CurrentMachine(todoID string) string { return h.CurrentMachineFn(todoID) }
-func (h *RouteHostAdapter) Project(ctx context.Context, todoID string, p *assistantwire.RolePipeline, now time.Time) *assistantwire.RolePipelineSummary {
+func (h *routeHostAdapter) CurrentMachine(todoID string) string { return h.CurrentMachineFn(todoID) }
+func (h *routeHostAdapter) Project(ctx context.Context, todoID string, p *assistantwire.RolePipeline, now time.Time) *assistantwire.RolePipelineSummary {
 	return h.ProjectFn(ctx, todoID, p, now)
 }
-func (h *RouteHostAdapter) Lang(ctx context.Context) string { return h.LangFn(ctx) }
-func (h *RouteHostAdapter) TaskFacts(ctx context.Context, todoID string) TaskFacts {
+func (h *routeHostAdapter) Lang(ctx context.Context) string { return h.LangFn(ctx) }
+func (h *routeHostAdapter) TaskFacts(ctx context.Context, todoID string) TaskFacts {
 	facts := h.TaskFactsFn(ctx, todoID)
 	if h.AgentsFn != nil {
 		if p, err := h.Load(ctx, todoID); err == nil && p != nil {
@@ -106,10 +109,10 @@ func (h *RouteHostAdapter) TaskFacts(ctx context.Context, todoID string) TaskFac
 	}
 	return facts
 }
-func (h *RouteHostAdapter) RetryStart(ctx context.Context, todoID string) (bool, error) {
-	return h.RetryStartFn(ctx, todoID)
+func (h *routeHostAdapter) RetryStart(ctx context.Context, todoID string, failedAt time.Time) (bool, error) {
+	return h.RetryStartFn(ctx, todoID, failedAt)
 }
-func (h *RouteHostAdapter) Redispatch(ctx context.Context, todoID string, p *assistantwire.RolePipeline, now time.Time) error {
+func (h *routeHostAdapter) Redispatch(ctx context.Context, todoID string, p *assistantwire.RolePipeline, now time.Time) error {
 	if h.RedispatchFn != nil {
 		return h.RedispatchFn(ctx, todoID, p, now)
 	}
@@ -120,19 +123,19 @@ func (h *RouteHostAdapter) Redispatch(ctx context.Context, todoID string, p *ass
 }
 
 // RedispatchWithKey redispaches a recovered stage with its stable idempotency key, when the host supports it.
-func (h *RouteHostAdapter) RedispatchWithKey(ctx context.Context, todoID string, p *assistantwire.RolePipeline, key string, now time.Time) error {
+func (h *routeHostAdapter) RedispatchWithKey(ctx context.Context, todoID string, p *assistantwire.RolePipeline, key string, now time.Time) error {
 	if h.RedispatchKeyedFn != nil {
 		return h.RedispatchKeyedFn(ctx, todoID, p, key, now)
 	}
 	return h.RedispatchFn(ctx, todoID, p, now)
 }
-func (h *RouteHostAdapter) NudgeReceipt(ctx context.Context, todoID string, p *assistantwire.RolePipeline, now time.Time) error {
+func (h *routeHostAdapter) NudgeReceipt(ctx context.Context, todoID string, p *assistantwire.RolePipeline, now time.Time) error {
 	return h.NudgeReceiptFn(ctx, todoID, p, now)
 }
-func (h *RouteHostAdapter) NotifySupervisor(ctx context.Context, todoID string, p *assistantwire.RolePipeline, key, note string, now time.Time) error {
+func (h *routeHostAdapter) NotifySupervisor(ctx context.Context, todoID string, p *assistantwire.RolePipeline, key, note string, now time.Time) error {
 	return h.NotifySupervisorFn(ctx, todoID, p, key, note, now)
 }
-func (h *RouteHostAdapter) SkipReview(ctx context.Context, todoID string, p *assistantwire.RolePipeline, now time.Time) error {
+func (h *routeHostAdapter) SkipReview(ctx context.Context, todoID string, p *assistantwire.RolePipeline, now time.Time) error {
 	return h.SkipReviewFn(ctx, todoID, p, now)
 }
 
@@ -215,13 +218,13 @@ func NudgeReceiptFor(ctx context.Context, id string, p *assistantwire.RolePipeli
 	return nil
 }
 
-// NotifySupervisorFor validates the handoff supervisor and queues the idempotent supervisor signal. A dropped or
-// unqueued notification is returned as an error so the caller never records the handoff as notified.
+// NotifySupervisorFor validates the recipient and sends the idempotent handoff signal.
+// The sender must confirm receipt before returning success.
 func NotifySupervisorFor(ctx context.Context, id string, p *assistantwire.RolePipeline, key, note string, now time.Time, lang string, supervisor func(string) string, signal func(id, key, detail string, at time.Time) error) error {
 	if sup := supervisor(id); sup == "" || p.Supervisor == "" || sup != p.Supervisor {
 		return localizedErr(ErrNotAllowed, lang, "assistant-role_pipeline.err_no_supervisor")
 	}
-	sigKey, detail := SupervisorHandoffSignal(id, key, note)
+	sigKey, detail := SupervisorHandoffSignal(id, p.CreatedAt.UTC().Format(time.RFC3339Nano)+":"+key, note)
 	if err := signal(id, sigKey, detail, now); err != nil {
 		return localizedErr(ErrSupervisorNotify, lang, "assistant-role_pipeline.err_supervisor_notify_failed")
 	}

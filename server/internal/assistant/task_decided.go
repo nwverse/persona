@@ -227,7 +227,7 @@ func (s *Service) decisionToldLocked(ctx context.Context, id, label, machine, se
 	case label == a.Recommend && a.Check == "":
 		chosen = "" // as "OK" takes it; a check's keeps the option, so its card does not say the Agent was not told
 	}
-	s.endAskWithTextDelivery(ctx, id, a.AskedAt, "", chosen, delivery)
+	s.endAskWithTextDelivery(ctx, id, a.AskedAt, "", chosen, delivery, a.Check == "")
 	completeDismissal()
 	return true, nil
 }

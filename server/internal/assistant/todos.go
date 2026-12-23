@@ -1,6 +1,7 @@
 package assistant
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -2372,15 +2373,16 @@ func (s *Service) linkTodoAgentWithSourceAllowingDone(ctx context.Context, todoI
 }
 
 type todoAgentLinkMode struct {
-	allowDone   bool
-	recovered   *proto.Session // A recovered Agent must still be unlinked when the link commits.
-	started     bool           // The session was started for this link: it has no turn before it (RoundBases.Linked).
-	still       func() bool    // A decision made before the write lock must still hold under it (errTodoLinksChanged).
-	planID      string
-	beforeWrite func() error
-	storeLink   func(time.Time) ([]string, error)
-	linkedAt    *time.Time      // Returns the committed link time for cleanup after an asynchronous start.
-	handedOver  func(Todo) bool // Somebody hands it to this Agent, asked under the write lock while it is put off: it leaves Someday (#39661).
+	allowDone     bool
+	recovered     *proto.Session // A recovered Agent must still be unlinked when the link commits.
+	started       bool           // The session was started for this link: it has no turn before it (RoundBases.Linked).
+	still         func() bool    // A decision made before the write lock must still hold under it (errTodoLinksChanged).
+	planID        string
+	beforeWrite   func() error
+	storeLink     func(time.Time) ([]string, error)
+	linkedAt      *time.Time      // Returns the committed link time for cleanup after an asynchronous start.
+	handedOver    func(Todo) bool // Somebody hands it to this Agent, asked under the write lock while it is put off: it leaves Someday (#39661).
+	fixedLinkedAt time.Time       // Replay of a previously claimed collaboration seat uses its stored link identity.
 }
 
 var errTodoLinksChanged = errors.New("the to-do's Agents changed since this was decided")
@@ -2476,7 +2478,7 @@ func (s *Service) writeTodoAgentMembership(ctx context.Context, todoID, mid, sid
 		via = taskapp.ConversationVia
 	}
 	now := time.Now().UTC()
-	linkedAt := managerhost.EffectiveLinkTime(ctx, now)
+	linkedAt := cmp.Or(mode.fixedLinkedAt, managerhost.EffectiveLinkTime(ctx, now))
 	before, _ := s.todoNow(todoID)
 	leavesSomeday := mode.handedOver != nil && before.SomedayUntil != nil && mode.handedOver(before)
 	if mode.recovered != nil {
@@ -2703,7 +2705,7 @@ func (s *Service) failTodoWithPlan(ctx context.Context, planID, id, reason strin
 	}
 	s.linksChanged(ctx)
 	s.todosChanged(ctx)
-	rolepipeline.SyncTaskReviewByID(ctx, s.rolePipelineManagerHost(), func(id string) bool { _, ok := s.todoNow(id); return ok }, id, rolepipeline.TaskReviewStartFailed, time.Now().UTC())
+	s.syncRolePipelineLifecycle(ctx, after, rolepipeline.TaskReviewStartFailed, after.UpdatedAt)
 	s.onTodoWorkspaceReleased(ctx, before, false)
 	if becameFailed {
 		s.evaluateTodoAfterDependents(ctx, id)
@@ -2793,7 +2795,7 @@ func (s *Service) autoDoneTodoWithGuard(ctx context.Context, id, reason string, 
 	}
 	var before Todo
 	var activityErr error
-	_, doneKeys, ok := s.setTodoRow(id, row, func(t *Todo) bool {
+	completed, doneKeys, ok := s.setTodoRow(id, row, func(t *Todo) bool {
 		if st == nil {
 			if activityErr = s.taskCloseSnapshotError(*t, s.taskActivityNow()); activityErr != nil {
 				return false
@@ -2814,7 +2816,7 @@ func (s *Service) autoDoneTodoWithGuard(ctx context.Context, id, reason string, 
 		return false, nil
 	}
 	s.todoRowSet(ctx, doneKeys)
-	rolepipeline.SyncTaskReviewByID(ctx, s.rolePipelineManagerHost(), func(id string) bool { _, ok := s.todoNow(id); return ok }, id, rolepipeline.TaskReviewCompleted, now)
+	s.syncRolePipelineLifecycle(ctx, completed, rolepipeline.TaskReviewCompleted, now)
 	if row.DoneAt != nil {
 		s.goRecordTaskOutcome(before, *row.DoneAt) // what the task came to (todo_outcome.go, #2820)
 		s.onTodoWorkspaceReleased(ctx, before, true)
@@ -2894,7 +2896,7 @@ func (s *Service) reopenFailedTodo(ctx context.Context, id string, failureAt ...
 	s.todos.writing.Unlock()
 	if applied {
 		s.todoRowSet(ctx, doneKeys)
-		rolepipeline.SyncTaskReviewByID(ctx, s.rolePipelineManagerHost(), func(id string) bool { _, ok := s.todoNow(id); return ok }, id, rolepipeline.TaskReviewReopened, now)
+		s.syncRolePipelineLifecycle(ctx, out, rolepipeline.TaskReviewReopened, now)
 	}
 	s.resetTodoReadyWake(ctx, id)
 	s.resetParentCloseoutWake(ctx, id)

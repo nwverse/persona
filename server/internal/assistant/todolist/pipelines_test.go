@@ -32,3 +32,23 @@ func TestProjectionPipelineUsesViewClockAndActiveLinks(t *testing.T) {
 		}
 	}
 }
+
+func TestPipelineFactsUseProjectedDecisionAndCurrentStart(t *testing.T) {
+	now := time.Now().UTC()
+	row := projection.Facts{DoneAt: &now, StartError: "start failed", Ask: &projection.Ask{Outcome: "decide"}}
+	owner := rolepipeline.TaskFacts{Lang: "ja", SupervisorSession: "owner"}
+	failed := PipelineFacts(&row, assistantwire.ReconcileReviewUserCheck, false, owner)
+	if !failed.StartFailed || failed.Done || !failed.StartFailedAt.Equal(now) || !failed.DecisionOpen || failed.SupervisorSession != "owner" {
+		t.Fatalf("failed start: %+v", failed)
+	}
+	row.DoneAt, row.StartError = nil, ""
+	reopened := PipelineFacts(&row, assistantwire.ReconcileReviewParked, true, failed)
+	if reopened.StartFailed || !reopened.StartFailedAt.IsZero() || reopened.TechnicalDetail != "" || reopened.Done || reopened.DecisionOpen || !reopened.Waiting {
+		t.Fatalf("reopened task: %+v", reopened)
+	}
+	row.DoneAt = &now
+	done := PipelineFacts(&row, assistantwire.ReconcileReviewNeedsUser, false, reopened)
+	if !done.Done || done.DecisionOpen || done.Waiting {
+		t.Fatalf("completed task: %+v", done)
+	}
+}

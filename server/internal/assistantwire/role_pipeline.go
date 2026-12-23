@@ -157,13 +157,18 @@ type RolePersonalTurn struct {
 // RolePipelineVerifySeat is one read-only seat of a parallel verification stage. The stage locks the exact upstream
 // commit in Head; State is the closed set generated from schema/wire/task-core.schema.json.
 type RolePipelineVerifySeat struct {
-	Role      CollaborationRoleSlug `json:"role"`
-	State     RolePipelineSeatState `json:"state"`
-	SessionID RolePipelineSessionID `json:"session_id,omitempty"`
-	MachineID RolePipelineMachineID `json:"machine_id,omitempty"`
-	Head      string                `json:"head,omitempty"`
-	Summary   string                `json:"summary,omitempty"`
-	Findings  []string              `json:"findings,omitempty"`
+	// StartKey belongs to this seat in one document, round and generation. All
+	// retries on the same computer reuse it, including after a manager restart.
+	StartKey proto.StartIdempotencyKey `json:"start_key,omitempty"`
+	// PendingAgent is kept with a started session until its task link commits.
+	PendingAgent string                `json:"pending_agent,omitempty"`
+	Role         CollaborationRoleSlug `json:"role"`
+	State        RolePipelineSeatState `json:"state"`
+	SessionID    RolePipelineSessionID `json:"session_id,omitempty"`
+	MachineID    RolePipelineMachineID `json:"machine_id,omitempty"`
+	Head         string                `json:"head,omitempty"`
+	Summary      string                `json:"summary,omitempty"`
+	Findings     []string              `json:"findings,omitempty"`
 	// StartedAt: when this seat's read-only Agent was started, for the bounded timeout.
 	StartedAt time.Time `json:"started_at,omitzero"`
 }
@@ -276,12 +281,12 @@ type RoleStageDelivery struct {
 // RolePipelineReceiptNudge tracks the bounded, idempotent automatic reminder for a stage that stopped without a
 // receipt, and the escalation to needs_user when the reminder budget is spent.
 type RolePipelineReceiptNudge struct {
-	StageIndex int    `json:"stage_index"`
-	Round      int    `json:"round"`
-	MachineID  string `json:"machine_id,omitempty"`
-	SessionID  string `json:"session_id,omitempty"`
-	Count      int    `json:"count"`
-	Max        int    `json:"max"`
+	StageIndex int                   `json:"stage_index"`
+	Round      int                   `json:"round"`
+	MachineID  RolePipelineMachineID `json:"machine_id,omitempty"`
+	SessionID  RolePipelineSessionID `json:"session_id,omitempty"`
+	Count      int                   `json:"count"`
+	Max        int                   `json:"max"`
 	// Attempts counts the send attempts spent on the current reminder, including retries of an unconfirmed one.
 	Attempts    int               `json:"attempts,omitempty"`
 	LastKey     string            `json:"last_key,omitempty"`
@@ -301,24 +306,33 @@ type RolePipelineRecoveryOp struct {
 	Revision int64                      `json:"revision"`
 	At       time.Time                  `json:"at"`
 	// Pending marks an operation whose state change is persisted but whose side effect has not completed yet.
-	Pending bool `json:"pending,omitempty"`
+	Pending        bool `json:"pending,omitempty"`
+	DecisionResume bool `json:"decision_resume,omitempty"`
 	// Target binding: the document identity and stage the operation was applied to, so a pending operation is never
 	// resumed against a task that has since advanced or a new document.
-	DocCreatedAt    time.Time           `json:"doc_created_at,omitzero"`
-	StageIndex      int                 `json:"stage_index,omitempty"`
-	StageID         RolePipelineStageID `json:"stage_id,omitempty"`
-	ReworkRounds    int                 `json:"rework_rounds,omitempty"`
-	StageGeneration int                 `json:"stage_generation,omitempty"`
-	MachineID       string              `json:"machine_id,omitempty"`
-	SessionID       string              `json:"session_id,omitempty"`
-	Supervisor      string              `json:"supervisor,omitempty"`
-	Note            string              `json:"note,omitempty"`
+	DocCreatedAt    time.Time             `json:"doc_created_at,omitzero"`
+	StageIndex      int                   `json:"stage_index,omitempty"`
+	StageID         RolePipelineStageID   `json:"stage_id,omitempty"`
+	ReworkRounds    int                   `json:"rework_rounds,omitempty"`
+	StageGeneration int                   `json:"stage_generation,omitempty"`
+	MachineID       RolePipelineMachineID `json:"machine_id,omitempty"`
+	SessionID       RolePipelineSessionID `json:"session_id,omitempty"`
+	Supervisor      string                `json:"supervisor,omitempty"`
+	Note            string                `json:"note,omitempty"`
 	// EffectKey is the stable idempotency key of the side effect (delivery message/start key, receipt reminder key or
 	// handoff signal key), reused across retries so an interrupted send is never issued under a new key.
 	EffectKey string `json:"effect_key,omitempty"`
+	// StartFailedAt binds a start retry to the failed task instance the owner saw.
+	StartFailedAt time.Time `json:"start_failed_at,omitzero"`
+	// DeliveryTarget keeps the original delivery kind (empty session for start, bound session for send).
+	// The successful receipt is committed together with the new stage binding.
+	DeliveryTarget   *RolePipelineStageSession `json:"delivery_target,omitempty"`
+	DeliveredAt      time.Time                 `json:"delivered_at,omitzero"`
+	DeliveredSession RolePipelineSessionID     `json:"delivered_session,omitempty"`
 	// RetiredSeats are the previous parallel verification seats replaced by this operation, released exactly once
 	// even when the operation is resumed after a restart.
-	RetiredSeats []RolePipelineVerifySeat `json:"retired_seats,omitempty"`
+	RetiredSeats    []RolePipelineVerifySeat `json:"retired_seats,omitempty"`
+	SeatsReleasedAt time.Time                `json:"seats_released_at,omitzero"`
 	// ClaimedAt and ClaimUntil lease side-effect execution to exactly one caller; an expired lease may be reclaimed
 	// after a crash. CompletedAt and Stale mark terminal operation outcomes.
 	ClaimedAt   time.Time `json:"claimed_at,omitzero"`
@@ -364,6 +378,10 @@ type RolePipeline struct {
 	ArchivedAt time.Time `json:"archived_at,omitzero"`
 	// CancelKey records the idempotency key of the cancel request that closed this pipeline.
 	CancelKey string `json:"cancel_key,omitempty"`
+	// ReopenPending keeps the task's reopen until the previous operation releases its assignments.
+	ReopenPending bool `json:"reopen_pending,omitempty"`
+	// RetiredSeats keeps cancelled assignments until their exact links have been released.
+	RetiredSeats []RolePipelineVerifySeat `json:"retired_seats,omitempty"`
 }
 
 // RolePipelineStageSession records the Agent a stage actually ran or started on. It lets a newly launched Stage 0
@@ -407,8 +425,10 @@ type RolePipelineStartRequest struct {
 // RolePipelineReceiptRequest is POST /api/v1/todos/{id}/pipeline/receipt.
 type RolePipelineReceiptRequest struct {
 	Receipt RolePipelineReceipt `json:"receipt"`
-	// ExpectedRevision refuses a receipt based on a stale view (optional).
-	ExpectedRevision int64 `json:"expected_revision,omitempty"`
+	// A parallel receipt needs either the exact revision or the seat's unique
+	// start key. The key remains valid while sibling seats commit their reports.
+	SeatStartKey     proto.StartIdempotencyKey `json:"seat_start_key,omitempty"`
+	ExpectedRevision int64                     `json:"expected_revision,omitempty"`
 }
 
 // RolePipelineHotSwapRequest is POST /api/v1/todos/{id}/pipeline/hot-swap: the role (and optional runtime, model or

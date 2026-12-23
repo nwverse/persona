@@ -2,10 +2,8 @@ package rolepipeline
 
 import (
 	"context"
-	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // HydrateHost exposes the manager's pipeline cache and timer arming to the list hydration pass.
@@ -36,29 +34,4 @@ func Hydrate(ctx context.Context, host HydrateHost, ids []string) map[string]*as
 		}
 	}
 	return loaded
-}
-
-// ProjectRow is one to-do's pipeline projection input: the stored document, its task facts and a lazy session
-// reader used only while the pipeline observes a live bound session.
-type ProjectRow struct {
-	Pipeline *assistantwire.RolePipeline
-	Facts    TaskFacts
-	Agents   func() []proto.Session
-}
-
-// ProjectRows projects each row's authoritative pipeline summary into set.
-func ProjectRows(rows []ProjectRow, now time.Time, set func(i int, sum *assistantwire.RolePipelineSummary)) {
-	for i := range rows {
-		row := &rows[i]
-		if row.Pipeline == nil {
-			continue
-		}
-		var agents []proto.Session
-		if ObservesLive(row.Pipeline) || row.Pipeline.State == assistantwire.RolePipelineNeedsUser {
-			if row.Agents != nil {
-				agents = row.Agents()
-			}
-		}
-		set(i, SummaryWithFacts(row.Pipeline, agents, now, row.Facts))
-	}
 }

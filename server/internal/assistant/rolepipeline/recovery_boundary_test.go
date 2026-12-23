@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -251,7 +252,7 @@ func TestResumePreservesReceiptBudgetStrictSessionsAndFreshFacts(t *testing.T) {
 	}
 	working := []proto.Session{{MachineID: "box", SessionID: "s1", State: proto.StateWorking}}
 	h := &resumeFixture{testCASStore: newTestCASStore(blocked())}
-	if !ResumeStageRequest(ctx, h, "t1", TaskFacts{Lang: "en"}, working, ResumeOnWorking, now) {
+	if !ResumeStageRequest(ctx, h, "t1", TaskFacts{Lang: "en"}, working, ResumeOnWorking(), now) {
 		t.Fatal("bound working session did not resume")
 	}
 	got, _ := h.load()
@@ -276,14 +277,14 @@ func TestResumePreservesReceiptBudgetStrictSessionsAndFreshFacts(t *testing.T) {
 		{MachineID: "box", SessionID: "s1", State: proto.StateWorking, PendingInteractions: 1},
 	} {
 		h2 := &resumeFixture{testCASStore: newTestCASStore(blocked())}
-		if ResumeStageRequest(ctx, h2, "t1", TaskFacts{Lang: "en"}, []proto.Session{s}, ResumeOnWorking, now) {
+		if ResumeStageRequest(ctx, h2, "t1", TaskFacts{Lang: "en"}, []proto.Session{s}, ResumeOnWorking(), now) {
 			t.Fatalf("waiting session %+v resumed the stage", s)
 		}
 	}
 	// Facts are re-read inside the compare-and-set: a host reporting a new open decision refuses even if the caller
 	// passed stale empty facts.
 	h3 := &factResumeHost{resumeFixture: &resumeFixture{testCASStore: newTestCASStore(blocked())}, facts: TaskFacts{DecisionOpen: true}}
-	if ResumeStageRequest(ctx, h3, "t1", TaskFacts{Lang: "en"}, working, ResumeOnWorking, now) {
+	if ResumeStageRequest(ctx, h3, "t1", TaskFacts{Lang: "en"}, working, ResumeOnWorking(), now) {
 		t.Fatal("stale caller facts bypassed a live open decision")
 	}
 	if cur, _ := h3.load(); cur.State != assistantwire.RolePipelineNeedsUser {
@@ -292,7 +293,7 @@ func TestResumePreservesReceiptBudgetStrictSessionsAndFreshFacts(t *testing.T) {
 	// A decision landing immediately after the write rolls the resumed state back to needs_user.
 	h4 := &factResumeHost{resumeFixture: &resumeFixture{testCASStore: newTestCASStore(blocked())}}
 	h4.afterSave = func() { h4.setFacts(TaskFacts{DecisionOpen: true}) }
-	if ResumeStageRequest(ctx, h4, "t1", TaskFacts{Lang: "en"}, working, ResumeOnWorking, now) {
+	if ResumeStageRequest(ctx, h4, "t1", TaskFacts{Lang: "en"}, working, ResumeOnWorking(), now) {
 		t.Fatal("decision landing after save was ignored")
 	}
 	if cur, _ := h4.load(); cur.State != assistantwire.RolePipelineNeedsUser || cur.ReceiptNudge == nil || !cur.ReceiptNudge.Escalated {
@@ -383,7 +384,7 @@ func TestRouteHostTaskFactsUsesBoundSessionAndStrictWorkingState(t *testing.T) {
 	now := time.Now().UTC()
 	p := stoppedStagePipeline(t, now)
 	p.State = assistantwire.RolePipelineNeedsUser
-	h := &RouteHostAdapter{
+	h := &routeHostAdapter{
 		LoadFn: func(context.Context, string) (*assistantwire.RolePipeline, error) { return p, nil },
 		TaskFactsFn: func(context.Context, string) TaskFacts {
 			return TaskFacts{Lang: "en"}
@@ -443,7 +444,7 @@ func TestSummarySanitizesReworkAndLocalizesFallback(t *testing.T) {
 	p.Reworks = []assistantwire.RolePipelineRework{{FromStage: 1, ToStage: 1, Round: 1,
 		Findings: []string{"claude -p --dangerously-skip-permissions failed"}}}
 	sum := SummaryOf(p)
-	if sum.LastFinding != "" || strings.Contains(sum.LastFinding, "claude") {
+	if sum.LastFinding == "" || sum.LastFinding != sum.HumanReason || strings.Contains(sum.LastFinding, "claude") {
 		t.Fatalf("raw rework command reached last_finding: %q", sum.LastFinding)
 	}
 	if !strings.Contains(sum.TechnicalDetail, "claude -p") {
@@ -455,12 +456,16 @@ func TestSummarySanitizesReworkAndLocalizesFallback(t *testing.T) {
 	if zh.LastFinding != zh.HumanReason || !strings.Contains(zh.LastFinding, "流水线") {
 		t.Fatalf("last_finding fallback not localized: finding=%q reason=%q", zh.LastFinding, zh.HumanReason)
 	}
-	if got := publicFinding("The computer is offline."); got != "The computer is offline." {
-		t.Fatalf("human finding dropped: %q", got)
-	}
-	for _, raw := range []string{"claude -p failed", "codex exec exited 1", "node /opt/app.js failed"} {
-		if got := publicFinding(raw); got != "" {
-			t.Fatalf("diagnostic %q leaked as %q", raw, got)
+	for _, raw := range []string{"git status", "go test", "main.go:12", "claude -p failed", "codex exec exited 1", "node /opt/app.js failed", "Free-form rework feedback"} {
+		p.Reworks[0].Findings = []string{raw}
+		blocked.Attempts = []assistantwire.RolePipelineAttempt{{Kind: assistantwire.RoleReceiptBlocked, Summary: raw}}
+		for _, doc := range []*assistantwire.RolePipeline{p, blocked} {
+			for _, lang := range []string{"en", "zh-Hans", "ja"} {
+				got := SummaryWithFacts(doc, nil, now, TaskFacts{Lang: lang})
+				if got.LastFinding == "" || got.LastFinding != got.HumanReason || strings.Contains(got.LastFinding, raw) || !strings.Contains(got.TechnicalDetail, raw) {
+					t.Fatalf("unsafe %s projection of %q: %+v", lang, raw, got)
+				}
+			}
 		}
 	}
 }
@@ -547,7 +552,7 @@ func TestReworkBoundaryFailureSequenceChain(t *testing.T) {
 		t.Fatalf("missing receipt did not escalate: %+v nudge=%+v", escalated, escalated.ReceiptNudge)
 	}
 	rh := &resumeFixture{testCASStore: newTestCASStore(escalated)}
-	if !ResumeStageRequest(ctx, rh, "t1", TaskFacts{Lang: "en"}, []proto.Session{{MachineID: "box", SessionID: "s1", State: proto.StateWorking}}, ResumeOnWorking, at.Add(time.Second)) {
+	if !ResumeStageRequest(ctx, rh, "t1", TaskFacts{Lang: "en"}, []proto.Session{{MachineID: "box", SessionID: "s1", State: proto.StateWorking}}, ResumeOnWorking(), at.Add(time.Second)) {
 		t.Fatal("working event did not resume escalated receipt")
 	}
 	resumed, _ := rh.load()
@@ -614,7 +619,7 @@ func TestCancelReplayReleasesSeatsAndArchiveKeepsDelivery(t *testing.T) {
 	var mu sync.Mutex
 	var released [][]assistantwire.RolePipelineVerifySeat
 	var cancelHandler http.HandlerFunc
-	host := &RouteHostAdapter{
+	host := &routeHostAdapter{
 		HandleTodoAndTaskFn: func(todoRoute, _ string, fn http.HandlerFunc) {
 			if todoRoute == assistantwire.RouteTodoRolePipelineCancel {
 				cancelHandler = fn
@@ -628,10 +633,11 @@ func TestCancelReplayReleasesSeatsAndArchiveKeepsDelivery(t *testing.T) {
 		SaveFn: func(_ context.Context, q *assistantwire.RolePipeline, expected int64, at time.Time) (*assistantwire.RolePipeline, error) {
 			return store.save(q, expected, at)
 		},
-		ReleaseSeatsFn: func(_ context.Context, _ string, seats []assistantwire.RolePipelineVerifySeat) {
+		ReleaseSeatsFn: func(_ context.Context, _ string, seats []assistantwire.RolePipelineVerifySeat) error {
 			mu.Lock()
 			released = append(released, append([]assistantwire.RolePipelineVerifySeat(nil), seats...))
 			mu.Unlock()
+			return nil
 		},
 		LangFn: func(context.Context) string { return "en" },
 		ProjectFn: func(_ context.Context, _ string, q *assistantwire.RolePipeline, _ time.Time) *assistantwire.RolePipelineSummary {
@@ -679,5 +685,32 @@ func TestCancelReplayReleasesSeatsAndArchiveKeepsDelivery(t *testing.T) {
 	}
 	if arch.Delivery == nil || arch.Delivery.Key != "inflight" || arch.ArchivedAt.IsZero() {
 		t.Fatalf("archive dropped in-flight delivery or failed to archive: %+v", arch)
+	}
+}
+
+func TestPipelineResponseRejectsMixedRevisionsAndLocalizesEarlierErrors(t *testing.T) {
+	p := testPipeline(t, 2)
+	p.Revision = 3
+	host := &routeHostAdapter{
+		LangFn: func(context.Context) string { return "ja" },
+		ProjectFn: func(_ context.Context, _ string, q *assistantwire.RolePipeline, _ time.Time) *assistantwire.RolePipelineSummary {
+			if q != p {
+				t.Fatal("the caller's snapshot was replaced")
+			}
+			sum := SummaryOf(q)
+			sum.Revision++
+			return sum
+		},
+	}
+	w := httptest.NewRecorder()
+	writePipelineResponse(w, httptest.NewRequest(http.MethodGet, "/", nil), host, assistantwire.RolePipelineResponse{Pipeline: p}, time.Now())
+	if w.Code != http.StatusConflict || strings.Contains(w.Body.String(), `"summary"`) || !strings.Contains(w.Body.String(), i18n.T(i18n.Ja, "assistant-role_pipeline.err_conflict")) {
+		t.Fatalf("mixed revisions were not rejected: %d %s", w.Code, w.Body.String())
+	}
+	w = httptest.NewRecorder()
+	previous := localizedErr(ErrNotAllowed, "en", "assistant-role_pipeline.err_no_supervisor")
+	WriteHTTPError(w, previous, "ja")
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), i18n.T(i18n.Ja, "assistant-role_pipeline.err_no_supervisor")) || strings.Contains(w.Body.String(), previous.Error()) {
+		t.Fatalf("an earlier caller's language crossed the HTTP boundary: %d %s", w.Code, w.Body.String())
 	}
 }

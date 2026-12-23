@@ -27,7 +27,12 @@ func applyAttention(sum *assistantwire.RolePipelineSummary, p *assistantwire.Rol
 	sum.VisibleInDock = &visible
 	sum.SuggestedActions = suggestedActions(p, facts, effective)
 	sum.HumanReason = humanReason(p, facts, effective)
-	if sum.LastFinding == "" && (effective == assistantwire.RolePipelineEffectiveStateBlocked || effective == assistantwire.RolePipelineEffectiveStateFailed || effective == assistantwire.RolePipelineEffectiveStateInterrupted || effective == assistantwire.RolePipelineEffectiveStateNeedsUser) {
+	// Only controlled strings belong on compact rows, even for plain text with no path or flag.
+	sum.LastFinding = ""
+	switch effective {
+	case assistantwire.RolePipelineEffectiveStateBlocked, assistantwire.RolePipelineEffectiveStateFailed,
+		assistantwire.RolePipelineEffectiveStateInterrupted, assistantwire.RolePipelineEffectiveStateNeedsUser,
+		assistantwire.RolePipelineEffectiveStateRework:
 		sum.LastFinding = sum.HumanReason
 	}
 	sum.TechnicalDetail = technicalDetail(p, effective, facts)
@@ -81,7 +86,17 @@ func SupervisorHandoffSignal(todoID, key, note string) (string, string) {
 	if note != "" {
 		detail += " Note: " + note
 	}
-	return fmt.Sprintf("role-pipeline-handoff:%s:%s", todoID, key), detail
+	return fmt.Sprintf("%s%s:%s", supervisorHandoffPrefix, todoID, key), detail
+}
+
+const supervisorHandoffPrefix = "role-pipeline-handoff:"
+
+// SupervisorHandoffReceiptKey requires a transcript receipt for this exact wake.
+func SupervisorHandoffReceiptKey(wake string) string {
+	if strings.HasPrefix(wake, supervisorHandoffPrefix) {
+		return wake
+	}
+	return ""
 }
 
 func ownerHandler() *assistantwire.RolePipelineHandler {
@@ -159,8 +174,11 @@ func stageName(p *assistantwire.RolePipeline) (string, string) {
 	if p == nil || p.Current < 0 || p.Current >= len(p.Stages) {
 		return "1", ""
 	}
-	stage := p.Stages[p.Current]
-	return fmt.Sprintf("%d", p.Current+1), string(stage.Role)
+	role := string(p.Stages[p.Current].Role)
+	if !ValidRoleSlug(role) {
+		role = ""
+	}
+	return fmt.Sprintf("%d", p.Current+1), role
 }
 
 func humanReason(p *assistantwire.RolePipeline, facts TaskFacts, effective assistantwire.RolePipelineEffectiveState) string {
@@ -225,6 +243,9 @@ func humanReason(p *assistantwire.RolePipeline, facts TaskFacts, effective assis
 	case assistantwire.RolePipelineEffectiveStateUsageLimit:
 		return i18n.T(lang, "assistant-role_pipeline.reason_usage_limit", args())
 	case assistantwire.RolePipelineEffectiveStatePendingReview:
+		if !FinalPassed(p) {
+			return i18n.T(lang, "assistant-role_pipeline.reason_pending_review_unconfirmed")
+		}
 		return i18n.T(lang, "assistant-role_pipeline.reason_pending_review")
 	case assistantwire.RolePipelineEffectiveStateTaskWaiting:
 		return i18n.T(lang, "assistant-role_pipeline.reason_task_waiting")
@@ -257,6 +278,9 @@ func technicalDetail(p *assistantwire.RolePipeline, effective assistantwire.Role
 	}
 	if n := len(p.Reworks); n > 0 {
 		last := p.Reworks[n-1]
+		if note := strings.TrimSpace(last.Summary); note != "" {
+			parts = append(parts, "last_rework="+textfmt.ClipRunes(textfmt.OneLine(note), 200))
+		}
 		if len(last.Findings) > 0 {
 			parts = append(parts, "last_rework_findings="+textfmt.ClipRunes(textfmt.OneLine(strings.Join(last.Findings, " | ")), 400))
 		}
@@ -277,42 +301,6 @@ func technicalDetail(p *assistantwire.RolePipeline, effective assistantwire.Role
 		parts = append(parts, "task="+textfmt.ClipRunes(textfmt.OneLine(detail), 400))
 	}
 	return textfmt.ClipRunes(strings.Join(parts, "; "), 600)
-}
-
-// publicFinding keeps a short human-readable finding for compact rows and strips raw paths, commands and stack-like
-// diagnostics, which belong only to technical_detail.
-func publicFinding(raw string) string {
-	s := strings.TrimSpace(textfmt.OneLine(raw))
-	if s == "" {
-		return ""
-	}
-	lower := strings.ToLower(s)
-	if strings.ContainsAny(s, "/\\`\"'|&;<>$(){}[]=") || strings.Contains(s, "--") || strings.HasPrefix(s, "-") {
-		return ""
-	}
-	if strings.Contains(lower, "exec:") || strings.Contains(lower, "spawn") || strings.Contains(lower, "no such file") ||
-		strings.Contains(lower, "$path") || strings.Contains(lower, "bin/") || strings.Contains(lower, "command not found") ||
-		strings.Contains(lower, "permission denied") || strings.Contains(lower, "exit status") {
-		return ""
-	}
-	for _, field := range strings.Fields(lower) {
-		token := strings.Trim(field, ".,:;!?")
-		if strings.HasPrefix(token, "-") || launchCommandToken(token) {
-			return ""
-		}
-	}
-	return textfmt.ClipRunes(s, 200)
-}
-
-// launchCommandToken matches common launcher/CLI executable names that must never reach a compact row even when the
-// failure text carries no path or flag.
-func launchCommandToken(token string) bool {
-	switch token {
-	case "claude", "codex", "opencode", "herdr", "paseo", "node", "npm", "npx", "pnpm", "yarn", "bun",
-		"python", "python3", "bash", "zsh", "lldb", "xcrun", "gradle", "cargo", "rustc", "launchctl":
-		return true
-	}
-	return strings.HasSuffix(token, ".exe") || strings.HasSuffix(token, "()") || strings.HasPrefix(token, "./")
 }
 
 func currentNudge(p *assistantwire.RolePipeline) *assistantwire.RolePipelineReceiptNudge {

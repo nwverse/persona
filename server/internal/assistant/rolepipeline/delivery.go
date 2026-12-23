@@ -20,10 +20,19 @@ type DeliveryHost interface {
 	Release(context.Context, assistantwire.RolePipelineMachineID, assistantwire.RolePipelineSessionID)
 }
 
+func ownsDelivery(p *assistantwire.RolePipeline, op *assistantwire.RoleStageDelivery) bool {
+	if p == nil || op == nil || p.Delivery == nil || p.Delivery.Key != op.Key || p.Current != op.Target.StageIndex {
+		return false
+	}
+	target := p.Delivery.Target
+	return target.MachineID == op.Target.MachineID && target.SessionID == op.Target.SessionID &&
+		target.StageIndex == op.Target.StageIndex && target.At.Equal(op.Target.At)
+}
+
 // StillClaimed checks cancellation again after slow workspace preparation.
 func StillClaimed(ctx context.Context, h DeliveryHost, op *assistantwire.RoleStageDelivery) bool {
 	p, err := h.Load(ctx)
-	if err != nil || !h.On(ctx) || p == nil || p.Delivery == nil || p.Delivery.Key != op.Key {
+	if err != nil || !h.On(ctx) || !ownsDelivery(p, op) {
 		return false
 	}
 	if settled(p) {
@@ -31,15 +40,26 @@ func StillClaimed(ctx context.Context, h DeliveryHost, op *assistantwire.RoleSta
 		_, _ = h.Save(ctx, p, p.Revision, time.Now())
 		return false
 	}
-	return delivering(p) && p.Current == op.Target.StageIndex
+	return delivering(p)
 }
 
 func settled(p *assistantwire.RolePipeline) bool {
-	return p.State == assistantwire.RolePipelineCancelled || p.State == assistantwire.RolePipelineCompleted
+	return !p.ArchivedAt.IsZero() || isTerminalState(p)
 }
 
 func delivering(p *assistantwire.RolePipeline) bool {
-	return p != nil && p.Current >= 0 && p.Current < len(p.Stages) && (p.State == assistantwire.RolePipelineRunning || p.State == assistantwire.RolePipelineStateRework)
+	return p != nil && p.ArchivedAt.IsZero() && p.Current >= 0 && p.Current < len(p.Stages) && (p.State == assistantwire.RolePipelineRunning || p.State == assistantwire.RolePipelineStateRework)
+}
+
+func deliveryRecovery(p *assistantwire.RolePipeline, key proto.StartIdempotencyKey) *assistantwire.RolePipelineRecoveryOp {
+	for i := range p.RecoveryOps {
+		op := &p.RecoveryOps[i]
+		if op.EffectKey == string(key) && op.DocCreatedAt.Equal(p.CreatedAt) &&
+			(op.Action == assistantwire.RolePipelineRecoveryActionRetryStage || op.Action == assistantwire.RolePipelineRecoveryActionUnblock) {
+			return op
+		}
+	}
+	return nil
 }
 
 // ClaimDelivery fences concurrent dispatchers before the node sees any work.
@@ -59,6 +79,12 @@ func ClaimDeliveryWithKey(ctx context.Context, h DeliveryHost, p *assistantwire.
 	if deliveryKey == "" {
 		deliveryKey = proto.NewStartIdempotencyKey(now)
 	}
+	if recovery := deliveryRecovery(next, deliveryKey); recovery != nil {
+		if !recovery.Pending || recovery.DeliveryTarget != nil || !recoveryTargetMatches(next, *recovery) {
+			return nil, ErrConflict
+		}
+		recovery.DeliveryTarget = &target
+	}
 	next.Delivery = &assistantwire.RoleStageDelivery{Key: deliveryKey, PriorState: p.State, Target: target, Previous: previous}
 	return h.Save(ctx, next, p.Revision, now)
 }
@@ -74,6 +100,16 @@ func PrepareDelivery(next *assistantwire.RolePipeline, target assistantwire.Role
 	return nil
 }
 
+func releaseDelivery(ctx context.Context, h DeliveryHost, machine assistantwire.RolePipelineMachineID, session assistantwire.RolePipelineSessionID) error {
+	if checked, ok := h.(interface {
+		ReleaseDelivery(context.Context, assistantwire.RolePipelineMachineID, assistantwire.RolePipelineSessionID) error
+	}); ok {
+		return checked.ReleaseDelivery(ctx, machine, session)
+	}
+	h.Release(ctx, machine, session)
+	return nil
+}
+
 // FinishDelivery commits only the operation that still owns the stage. An unknown
 // outcome stays claimed until the node confirms it. Never replay a write here.
 func FinishDelivery(ctx context.Context, h DeliveryHost, op *assistantwire.RoleStageDelivery, session assistantwire.RolePipelineSessionID, agent string, refusal error, now time.Time) error {
@@ -81,14 +117,16 @@ func FinishDelivery(ctx context.Context, h DeliveryHost, op *assistantwire.RoleS
 	if err != nil {
 		return err
 	}
-	if !h.On(ctx) || p == nil || p.Delivery == nil || p.Delivery.Key != op.Key || p.Current != op.Target.StageIndex {
+	if !h.On(ctx) || !ownsDelivery(p, op) {
 		return ErrConflict
 	}
-	target := op.Target
+	target := p.Delivery.Target
 	p.Delivery = nil
 	if settled(p) {
 		if target.SessionID == "" && session != "" && session != op.Previous {
-			h.Release(ctx, target.MachineID, session)
+			if err := releaseDelivery(ctx, h, target.MachineID, session); err != nil {
+				return err
+			}
 		}
 		if _, err := h.Save(ctx, p, p.Revision, now); err != nil {
 			return err
@@ -122,6 +160,14 @@ func FinishDelivery(ctx context.Context, h DeliveryHost, op *assistantwire.RoleS
 		}
 	}
 	BindStageSession(p, target, now)
+	if recovery := deliveryRecovery(p, op.Key); recovery != nil {
+		// Commit the dispatch kind and receipt in the same CAS as the stage
+		// binding. A crash before recovery settlement cannot turn a start
+		// into a send to the just-created session.
+		original := op.Target
+		recovery.DeliveryTarget = &original
+		recovery.DeliveredAt, recovery.DeliveredSession = now, target.SessionID
+	}
 	if n := len(p.HotSwaps); n > 0 {
 		swap := &p.HotSwaps[n-1]
 		if swap.StageIndex == p.Current && swap.ToRole == p.Stages[p.Current].Role {
@@ -132,7 +178,7 @@ func FinishDelivery(ctx context.Context, h DeliveryHost, op *assistantwire.RoleS
 		// Cancellation can be followed by a replacement while Link is in flight.
 		if cur, e := h.Load(ctx); e == nil && cur != nil && (settled(cur) || !cur.CreatedAt.Equal(p.CreatedAt)) &&
 			op.Target.SessionID == "" && !StageBoundToAgent(cur, target.MachineID, target.SessionID) {
-			h.Release(ctx, target.MachineID, target.SessionID)
+			return errors.Join(err, releaseDelivery(ctx, h, target.MachineID, target.SessionID))
 		}
 		return err
 	}
@@ -250,7 +296,7 @@ func SendClaimedStage(ctx context.Context, h DeliveryHost, op *assistantwire.Rol
 func Outstanding(byTodo map[string]*assistantwire.RolePipeline) map[string]*assistantwire.RolePipeline {
 	var out map[string]*assistantwire.RolePipeline
 	for id, p := range byTodo {
-		if p != nil && (p.Delivery != nil || NeedsReceiptWatch(p) || hasPendingRecovery(p)) {
+		if p != nil && (p.Delivery != nil || NeedsReceiptWatch(p) || hasPendingRecovery(p) || PendingParallelStarts(p)) {
 			if out == nil {
 				out = map[string]*assistantwire.RolePipeline{}
 			}
@@ -278,10 +324,27 @@ func PrepareWorkspace(ctx context.Context, h DeliveryHost, p *assistantwire.Role
 		}
 	}
 	if cwd != p.Delivery.Target.Cwd {
-		p.Delivery.Target.Cwd = cwd
-		if _, err := h.Save(ctx, p, p.Revision, time.Now()); err != nil {
+		// Recovery may settle its dispatch claim while the worktree is being
+		// prepared. Merge only the prepared path into that same delivery.
+		_, _, err := Update(func() (*assistantwire.RolePipeline, error) { return h.Load(ctx) },
+			func(cur *assistantwire.RolePipeline, expected int64, now time.Time) (*assistantwire.RolePipeline, error) {
+				return h.Save(ctx, cur, expected, now)
+			}, time.Now(), func(cur *assistantwire.RolePipeline) (assistantwire.RolePipelineDecision, bool, error) {
+				if !sameStageRound(p, cur) || !ownsDelivery(cur, p.Delivery) || !delivering(cur) {
+					return assistantwire.RolePipelineDecision{}, false, ErrConflict
+				}
+				cur.Delivery.Target.Cwd = cwd
+				return assistantwire.RolePipelineDecision{}, true, nil
+			})
+		if err != nil {
 			return "", err
 		}
+		p.Delivery.Target.Cwd = cwd
 	}
 	return cwd, nil
+}
+
+// SameLinkTime compares the exact assignment at the store's timestamp precision.
+func SameLinkTime(a, b time.Time) bool {
+	return a.Truncate(time.Microsecond).Equal(b.Truncate(time.Microsecond))
 }

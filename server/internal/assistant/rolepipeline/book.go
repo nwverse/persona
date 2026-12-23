@@ -7,9 +7,9 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
-// ParallelStart identifies one parallel verification round's dispatch slot, so concurrent dispatches for different
+// parallelStart identifies one parallel verification round's dispatch slot, so concurrent dispatches for different
 // documents or rounds do not suppress each other.
-type ParallelStart struct {
+type parallelStart struct {
 	TodoID     string
 	CreatedAt  time.Time
 	Stage      int
@@ -21,7 +21,7 @@ type ParallelStart struct {
 type Book struct {
 	mu       sync.Mutex
 	byTodo   map[string]*assistantwire.RolePipeline
-	starting map[ParallelStart]bool
+	starting map[parallelStart]bool
 }
 
 // Cached returns an independent copy of the cached pipeline document, or nil.
@@ -82,12 +82,12 @@ func (b *Book) SaveCached(p *assistantwire.RolePipeline, expected int64) (*assis
 	return saved, err
 }
 
-// TryStart claims one parallel-dispatch start slot for key.
-func (b *Book) TryStart(key ParallelStart) bool {
+// tryStart claims one parallel-dispatch start slot for key.
+func (b *Book) tryStart(key parallelStart) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.starting == nil {
-		b.starting = map[ParallelStart]bool{}
+		b.starting = map[parallelStart]bool{}
 	}
 	if b.starting[key] {
 		return false
@@ -96,8 +96,8 @@ func (b *Book) TryStart(key ParallelStart) bool {
 	return true
 }
 
-// EndStart releases the parallel-dispatch slot for key.
-func (b *Book) EndStart(key ParallelStart) {
+// endStart releases the parallel-dispatch slot for key.
+func (b *Book) endStart(key parallelStart) {
 	b.mu.Lock()
 	delete(b.starting, key)
 	b.mu.Unlock()

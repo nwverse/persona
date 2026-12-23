@@ -104,7 +104,6 @@ func (s *Service) resumeForOwnerAnswer(ctx context.Context, t Todo, c proto.Sess
 	if answer.feedErr != nil {
 		return FeedItem{}, true, wordsSent{answer.feedErr}
 	}
-	resumeRolePipelineAfterUserAction(ctx, s, t.ID, true)
 	return answer.item, true, nil
 }
 

@@ -1396,7 +1396,7 @@ func (s *Service) queueSignalReplacing(old *superviseSignal, g superviseSignal) 
 	sourceBacked := g.BgJob != nil || g.Kind == sigAcceptanceRecheck || g.Kind == sigInbox && g.Inbox != nil && g.Inbox.ToAgent == "unhandled" || g.PREventID != "" || g.inboxForwardFailed()
 	if (b.sent[g.id()] == g.Key || b.taken[g.id()] == g.Key) && !sourceBacked && g.Key != "" {
 		b.mu.Unlock()
-		return strings.HasPrefix(g.Key, "role-pipeline-handoff:") // told, or being told by the digest that took it (#17838)
+		return false // told, or being told by the digest that took it (#17838)
 	}
 	if g.askOnly {
 		b.mu.Unlock()

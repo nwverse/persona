@@ -12,6 +12,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/reqbody"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
@@ -32,7 +33,6 @@ type RouteHost interface {
 	Dispatch(ctx context.Context, todoID string, p *assistantwire.RolePipeline) error
 	MarkReview(ctx context.Context, todoID string, p *assistantwire.RolePipeline, now time.Time) error
 	Save(ctx context.Context, p *assistantwire.RolePipeline, expected int64, now time.Time) (*assistantwire.RolePipeline, error)
-	ReleaseSeats(ctx context.Context, todoID string, seats []assistantwire.RolePipelineVerifySeat)
 	ApplyReceipt(ctx context.Context, todoID string, in assistantwire.RolePipelineReceipt, expected int64, now time.Time) (*assistantwire.RolePipeline, assistantwire.RolePipelineDecision, error)
 	HotSwap(ctx context.Context, todoID string, in assistantwire.RolePipelineHotSwapRequest, now time.Time) (*assistantwire.RolePipeline, error)
 	Resume(ctx context.Context, todoID string, now time.Time) (*assistantwire.RolePipeline, error)
@@ -43,90 +43,132 @@ type RouteHost interface {
 	RecoverHost
 }
 
+type taskRouteKey struct{}
+
+// TaskRoute selects the task's own placement. The to-do alias includes the child rollup.
+func TaskRoute(ctx context.Context) bool { return ctx.Value(taskRouteKey{}) == true }
+
+func writePipelineResponse(w http.ResponseWriter, r *http.Request, s RouteHost, out assistantwire.RolePipelineResponse, now time.Time) {
+	ctx := r.Context()
+	if out.Pipeline != nil {
+		out.Summary = s.Project(ctx, r.PathValue("id"), out.Pipeline, now)
+	}
+	if out.Pipeline == nil || out.Summary == nil {
+		WriteHTTPError(w, errors.New("pipeline projection unavailable"), s.Lang(ctx))
+		return
+	}
+	if out.Summary.Revision != int(out.Pipeline.Revision) {
+		WriteHTTPError(w, ErrConflict, s.Lang(ctx))
+		return
+	}
+	apierr.WriteJSON(w, out)
+}
+
 // RegisterRoutes installs the collaboration pipeline HTTP routes on the manager.
 func RegisterRoutes(s RouteHost, sanitizeDevice func(string) string) {
-	s.HandleTodoAndTask(assistantwire.RouteTodoRolePipelineDispatch, assistantwire.RouteTaskRolePipelineDispatch, func(w http.ResponseWriter, r *http.Request) {
+	writeError := func(w http.ResponseWriter, r *http.Request, err error) {
+		WriteHTTPError(w, err, s.Lang(r.Context()))
+	}
+	forbidden := func(w http.ResponseWriter, r *http.Request) {
+		lang := i18n.FromRequest(r).Or(i18n.From(r.Context()))
+		apierr.Write(w, http.StatusForbidden, errors.New(i18n.Localize(requestrole.ErrAnswerOnly, lang)))
+	}
+	badRequest := func(w http.ResponseWriter, r *http.Request) {
+		lang := i18n.FromRequest(r).Or(i18n.Lang(s.Lang(r.Context())))
+		apierr.Write(w, http.StatusBadRequest, errors.New(i18n.T(lang, "http-status.bad_request")))
+	}
+	handle := func(todo, task string, handler http.HandlerFunc) {
+		s.HandleTodoAndTask(todo, task, func(w http.ResponseWriter, r *http.Request) {
+			ctx := i18n.With(r.Context(), i18n.FromRequest(r))
+			ctx = context.WithValue(ctx, taskRouteKey{}, assistantwire.IsTaskItemRoute(r.Pattern))
+			handler(w, r.WithContext(ctx))
+		})
+	}
+	handle(assistantwire.RouteTodoRolePipelineDispatch, assistantwire.RouteTaskRolePipelineDispatch, func(w http.ResponseWriter, r *http.Request) {
 		device := DispatchDevice(r, sanitizeDevice)
 		if device == "" {
-			apierr.Write(w, http.StatusForbidden, requestrole.ErrAnswerOnly)
+			forbidden(w, r)
 			return
 		}
 		ctx := r.Context()
 		if !s.Enabled(ctx) {
-			WriteHTTPError(w, ErrOff)
+			writeError(w, r, ErrOff)
 			return
 		}
 		var in struct {
 			Revision int64 `json:"expected_revision"`
 		}
 		if err := decodeRoleBody(w, r, &in); err != nil {
-			apierr.Write(w, http.StatusBadRequest, err)
+			badRequest(w, r)
 			return
 		}
 		if err := s.EnsureTodosLoaded(ctx); err != nil {
-			apierr.Write(w, http.StatusServiceUnavailable, err)
+			writeError(w, r, err)
 			return
 		}
 		id := r.PathValue("id")
 		p, err := s.Load(ctx, id)
 		if err != nil {
-			WriteHTTPError(w, err)
+			writeError(w, r, err)
 			return
 		}
-		if !s.TodoOpen(ctx, id) || !PersonalStage(p) || p.Revision != in.Revision || p.PersonalTurn == nil || p.PersonalTurn.ID != "" {
-			WriteHTTPError(w, ErrConflict)
+		if !s.TodoOpen(ctx, id) || !PersonalStage(p) || !p.ArchivedAt.IsZero() || p.Revision != in.Revision || p.PersonalTurn == nil || p.PersonalTurn.ID != "" {
+			writeError(w, r, ErrConflict)
 			return
 		}
 		saved, err := s.BeginPersonal(ctx, id, p, device)
 		if err != nil {
-			WriteHTTPError(w, err)
+			writeError(w, r, err)
 			return
 		}
 		apierr.WriteJSON(w, assistantwire.RolePipelineResponse{Pipeline: saved})
 	})
-	s.HandleTodoAndTask(assistantwire.RouteTodoRolePipeline, assistantwire.RouteTaskRolePipeline, func(w http.ResponseWriter, r *http.Request) {
+	handle(assistantwire.RouteTodoRolePipeline, assistantwire.RouteTaskRolePipeline, func(w http.ResponseWriter, r *http.Request) {
 		if !s.FullRole(r) {
-			apierr.Write(w, http.StatusForbidden, errors.New("read-only role cannot read a pipeline"))
+			forbidden(w, r)
 			return
 		}
 		if !s.Enabled(r.Context()) {
-			apierr.WriteCode(w, http.StatusConflict, "collaboration_roles_off", ErrOff)
+			writeError(w, r, ErrOff)
+			return
+		}
+		if err := s.EnsureTodosLoaded(r.Context()); err != nil {
+			writeError(w, r, err)
 			return
 		}
 		p, err := s.Load(r.Context(), r.PathValue("id"))
 		if err != nil {
-			apierr.Write(w, http.StatusServiceUnavailable, err)
+			writeError(w, r, err)
 			return
 		}
 		if p == nil {
-			apierr.WriteCode(w, http.StatusNotFound, "pipeline_not_found", ErrNotFound)
+			writeError(w, r, ErrNotFound)
 			return
 		}
-		apierr.WriteJSON(w, assistantwire.RolePipelineResponse{Pipeline: p,
-			Summary: s.Project(r.Context(), r.PathValue("id"), p, time.Now())})
+		writePipelineResponse(w, r, s, assistantwire.RolePipelineResponse{Pipeline: p}, time.Now())
 	})
-	s.HandleTodoAndTask(assistantwire.RouteTodoRolePipelineStart, assistantwire.RouteTaskRolePipelineStart, func(w http.ResponseWriter, r *http.Request) {
+	handle(assistantwire.RouteTodoRolePipelineStart, assistantwire.RouteTaskRolePipelineStart, func(w http.ResponseWriter, r *http.Request) {
 		if !s.FullRole(r) {
-			apierr.Write(w, http.StatusForbidden, errors.New("read-only role cannot change a pipeline"))
+			forbidden(w, r)
 			return
 		}
 		ctx := r.Context()
 		if !s.Enabled(ctx) {
-			apierr.WriteCode(w, http.StatusConflict, "collaboration_roles_off", ErrOff)
+			writeError(w, r, ErrOff)
 			return
 		}
 		var in assistantwire.RolePipelineStartRequest
 		if err := decodeRoleBody(w, r, &in); err != nil {
-			apierr.Write(w, http.StatusBadRequest, err)
+			badRequest(w, r)
 			return
 		}
 		if err := s.EnsureTodosLoaded(ctx); err != nil {
-			apierr.Write(w, http.StatusServiceUnavailable, err)
+			writeError(w, r, err)
 			return
 		}
 		id := r.PathValue("id")
 		if !s.TodoOpen(ctx, id) {
-			apierr.WriteCode(w, http.StatusConflict, "todo_not_open", errors.New("the to-do is not open"))
+			apierr.WriteCode(w, http.StatusConflict, "todo_not_open", actionNotAllowedErr(s.Lang(ctx)))
 			return
 		}
 		now := time.Now()
@@ -139,99 +181,107 @@ func RegisterRoutes(s RouteHost, sanitizeDevice func(string) string) {
 			}
 		}
 		if err != nil {
-			WriteHTTPError(w, err)
+			writeError(w, r, err)
 			return
 		}
-		apierr.WriteJSON(w, assistantwire.RolePipelineResponse{Pipeline: p, Summary: s.Project(ctx, id, p, now)})
+		writePipelineResponse(w, r, s, assistantwire.RolePipelineResponse{Pipeline: p}, now)
 	})
-	s.HandleTodoAndTask(assistantwire.RouteTodoRolePipelineReceipt, assistantwire.RouteTaskRolePipelineReceipt, func(w http.ResponseWriter, r *http.Request) {
+	handle(assistantwire.RouteTodoRolePipelineReceipt, assistantwire.RouteTaskRolePipelineReceipt, func(w http.ResponseWriter, r *http.Request) {
 		if !s.FullRole(r) {
-			apierr.Write(w, http.StatusForbidden, errors.New("read-only role cannot change a pipeline"))
+			forbidden(w, r)
 			return
 		}
 		ctx := r.Context()
 		if !s.Enabled(ctx) {
-			apierr.WriteCode(w, http.StatusConflict, "collaboration_roles_off", ErrOff)
+			writeError(w, r, ErrOff)
 			return
 		}
 		var in assistantwire.RolePipelineReceiptRequest
 		if err := decodeRoleBody(w, r, &in); err != nil {
-			apierr.Write(w, http.StatusBadRequest, err)
+			badRequest(w, r)
 			return
 		}
 		if err := s.EnsureTodosLoaded(ctx); err != nil {
-			apierr.Write(w, http.StatusServiceUnavailable, err)
+			writeError(w, r, err)
 			return
 		}
 		id := r.PathValue("id")
 		now := time.Now()
-		saved, decision, err := s.ApplyReceipt(ctx, id, in.Receipt, in.ExpectedRevision, now)
+		current, err := s.Load(ctx, id)
+		if err == nil {
+			err = checkReceiptRequest(current, in)
+		}
+		if err != nil {
+			writeError(w, r, err)
+			return
+		}
+		saved, decision, err := s.ApplyReceipt(ctx, id, in.Receipt, current.Revision, now)
 		// Only a matching, already committed receipt may retry the ledger write. Keep revision conflicts intact.
 		if errors.Is(err, ErrInvalid) && matchesFinalReport(saved, in.Receipt) {
 			decision = assistantwire.RolePipelineDecision{Accepted: true, WaitReview: true, State: saved.State, NextStage: saved.Current}
 			err = nil
 		}
 		if err != nil {
-			WriteHTTPError(w, err)
+			writeError(w, r, err)
 			return
 		}
 		if decision.WaitReview {
 			if err := s.MarkReview(ctx, id, saved, now); err != nil {
-				WriteHTTPError(w, fmt.Errorf("receipt recorded, but review could not be started: %w", err))
+				writeError(w, r, fmt.Errorf("receipt recorded, but review could not be started: %w", err))
 				return
 			}
 		}
 		if decision.Rework || (decision.Accepted && !decision.Waiting && decision.State == assistantwire.RolePipelineRunning) {
 			if err := s.Dispatch(ctx, id, saved); err != nil {
-				WriteHTTPError(w, fmt.Errorf("receipt recorded, but the next stage could not be dispatched: %w", err))
+				writeError(w, r, fmt.Errorf("receipt recorded, but the next stage could not be dispatched: %w", err))
 				return
 			}
 		}
 		if cur, lerr := s.Load(ctx, id); lerr == nil && cur != nil {
 			saved = cur
 		}
-		apierr.WriteJSON(w, assistantwire.RolePipelineResponse{Pipeline: saved, Decision: &decision, Summary: s.Project(ctx, id, saved, now)})
+		writePipelineResponse(w, r, s, assistantwire.RolePipelineResponse{Pipeline: saved, Decision: &decision}, now)
 	})
-	s.HandleTodoAndTask(assistantwire.RouteTodoRolePipelineHotSwap, assistantwire.RouteTaskRolePipelineHotSwap, func(w http.ResponseWriter, r *http.Request) {
+	handle(assistantwire.RouteTodoRolePipelineHotSwap, assistantwire.RouteTaskRolePipelineHotSwap, func(w http.ResponseWriter, r *http.Request) {
 		if !s.FullRole(r) {
-			apierr.Write(w, http.StatusForbidden, errors.New("read-only role cannot change a pipeline"))
+			forbidden(w, r)
 			return
 		}
 		ctx := r.Context()
 		if !s.Enabled(ctx) {
-			apierr.WriteCode(w, http.StatusConflict, "collaboration_roles_off", ErrOff)
+			writeError(w, r, ErrOff)
 			return
 		}
 		var in assistantwire.RolePipelineHotSwapRequest
 		if err := decodeRoleBody(w, r, &in); err != nil {
-			apierr.Write(w, http.StatusBadRequest, err)
+			badRequest(w, r)
 			return
 		}
 		if err := s.EnsureTodosLoaded(ctx); err != nil {
-			apierr.Write(w, http.StatusServiceUnavailable, err)
+			writeError(w, r, err)
 			return
 		}
 		id := r.PathValue("id")
 		now := time.Now()
 		p, err := s.HotSwap(ctx, id, in, now)
 		if err != nil {
-			WriteHTTPError(w, err)
+			writeError(w, r, err)
 			return
 		}
-		apierr.WriteJSON(w, assistantwire.RolePipelineResponse{Pipeline: p, Summary: s.Project(ctx, id, p, now)})
+		writePipelineResponse(w, r, s, assistantwire.RolePipelineResponse{Pipeline: p}, now)
 	})
-	s.HandleTodoAndTask(assistantwire.RouteTodoRolePipelineResume, assistantwire.RouteTaskRolePipelineResume, func(w http.ResponseWriter, r *http.Request) {
+	handle(assistantwire.RouteTodoRolePipelineResume, assistantwire.RouteTaskRolePipelineResume, func(w http.ResponseWriter, r *http.Request) {
 		if !s.FullRole(r) {
-			apierr.Write(w, http.StatusForbidden, errors.New("read-only role cannot change a pipeline"))
+			forbidden(w, r)
 			return
 		}
 		ctx := r.Context()
 		if !s.Enabled(ctx) {
-			apierr.WriteCode(w, http.StatusConflict, "collaboration_roles_off", ErrOff)
+			writeError(w, r, ErrOff)
 			return
 		}
 		if err := s.EnsureTodosLoaded(ctx); err != nil {
-			apierr.Write(w, http.StatusServiceUnavailable, err)
+			writeError(w, r, err)
 			return
 		}
 		id := r.PathValue("id")
@@ -239,21 +289,22 @@ func RegisterRoutes(s RouteHost, sanitizeDevice func(string) string) {
 			apierr.WriteCode(w, http.StatusConflict, "todo_not_open", errors.New("the to-do is not open"))
 			return
 		}
-		p, err := s.Resume(ctx, id, time.Now())
+		now := time.Now()
+		p, err := s.Resume(ctx, id, now)
 		if err != nil {
-			WriteHTTPError(w, err)
+			writeError(w, r, err)
 			return
 		}
-		apierr.WriteJSON(w, assistantwire.RolePipelineResponse{Pipeline: p})
+		writePipelineResponse(w, r, s, assistantwire.RolePipelineResponse{Pipeline: p}, now)
 	})
-	s.HandleTodoAndTask(assistantwire.RouteTodoRolePipelineCancel, assistantwire.RouteTaskRolePipelineCancel, func(w http.ResponseWriter, r *http.Request) {
+	handle(assistantwire.RouteTodoRolePipelineCancel, assistantwire.RouteTaskRolePipelineCancel, func(w http.ResponseWriter, r *http.Request) {
 		if !s.FullRole(r) {
-			apierr.Write(w, http.StatusForbidden, errors.New("read-only role cannot change a pipeline"))
+			forbidden(w, r)
 			return
 		}
 		ctx := r.Context()
 		if !s.Enabled(ctx) {
-			apierr.WriteCode(w, http.StatusConflict, "collaboration_roles_off", ErrOff)
+			writeError(w, r, ErrOff)
 			return
 		}
 		var in struct {
@@ -262,12 +313,12 @@ func RegisterRoutes(s RouteHost, sanitizeDevice func(string) string) {
 		}
 		if r.ContentLength != 0 {
 			if err := decodeRoleBody(w, r, &in); err != nil && !errors.Is(err, io.EOF) {
-				apierr.Write(w, http.StatusBadRequest, err)
+				badRequest(w, r)
 				return
 			}
 		}
 		if err := s.EnsureTodosLoaded(ctx); err != nil {
-			apierr.Write(w, http.StatusServiceUnavailable, err)
+			writeError(w, r, err)
 			return
 		}
 		id := r.PathValue("id")
@@ -279,11 +330,15 @@ func RegisterRoutes(s RouteHost, sanitizeDevice func(string) string) {
 			now := time.Now()
 			p, err := s.Load(ctx, id)
 			if err != nil {
-				apierr.Write(w, http.StatusServiceUnavailable, err)
+				writeError(w, r, err)
 				return
 			}
 			if p == nil {
-				apierr.WriteCode(w, http.StatusNotFound, "pipeline_not_found", ErrNotFound)
+				writeError(w, r, ErrNotFound)
+				return
+			}
+			if !p.ArchivedAt.IsZero() {
+				writeError(w, r, actionNotAllowedErr(lang))
 				return
 			}
 			if key != "" && p.State == assistantwire.RolePipelineCancelled && p.CancelKey == key {
@@ -291,17 +346,20 @@ func RegisterRoutes(s RouteHost, sanitizeDevice func(string) string) {
 				break
 			}
 			if in.ExpectedRevision != 0 && p.Revision != in.ExpectedRevision {
-				WriteHTTPError(w, staleRevisionErr(lang))
+				writeError(w, r, staleRevisionErr(lang))
 				return
 			}
 			if p.State == assistantwire.RolePipelinePendingReview || p.State == assistantwire.RolePipelineCompleted || p.State == assistantwire.RolePipelineCancelled {
-				apierr.WriteCode(w, http.StatusConflict, "pipeline_not_running", errors.New("the pipeline is not running"))
+				apierr.WriteCode(w, http.StatusConflict, "pipeline_not_running", actionNotAllowedErr(lang))
 				return
 			}
 			next := Clone(p)
 			next.State = assistantwire.RolePipelineCancelled
 			next.ClosedReason, next.ClosedAt = assistantwire.RolePipelineClosedTaskCancelled, now
-			next.CancelKey = key
+			next.CancelKey, next.ReopenPending = key, false
+			if p.Current >= 0 && p.Current < len(p.Stages) {
+				next.RetiredSeats = append(next.RetiredSeats, p.Stages[p.Current].VerifySeats...)
+			}
 			// Keep any in-flight start delivery claim so FinishDelivery/ReconcileDelivery can still reconcile and
 			// release the worker under its original idempotency key.
 			next.PersonalTurn, next.ReceiptNudge = nil, nil
@@ -310,66 +368,71 @@ func RegisterRoutes(s RouteHost, sanitizeDevice func(string) string) {
 			saved, err = s.Save(ctx, next, p.Revision, now)
 			if errors.Is(err, ErrConflict) {
 				if key != "" {
-					if cur, lerr := s.Load(ctx, id); lerr == nil && cur != nil && cur.State == assistantwire.RolePipelineCancelled && cur.CancelKey == key {
+					if cur, lerr := s.Load(ctx, id); lerr == nil && cur != nil && cur.ArchivedAt.IsZero() && cur.State == assistantwire.RolePipelineCancelled && cur.CancelKey == key {
 						saved, replayed = cur, true
 						break
 					}
 				}
 				if in.ExpectedRevision != 0 {
-					WriteHTTPError(w, staleRevisionErr(lang))
+					writeError(w, r, staleRevisionErr(lang))
 					return
 				}
 				continue
 			}
 			if err != nil {
-				WriteHTTPError(w, err)
+				writeError(w, r, err)
 				return
 			}
 			break
 		}
 		if saved == nil {
-			WriteHTTPError(w, ErrConflict)
+			writeError(w, r, ErrConflict)
 			return
 		}
-		// Release verification seats for both the first cancel and an idempotent replay whose earlier release may
-		// not have completed.
-		if saved.Current >= 0 && saved.Current < len(saved.Stages) {
-			s.ReleaseSeats(ctx, id, saved.Stages[saved.Current].VerifySeats)
+		var releaseErr error
+		if len(saved.RetiredSeats) > 0 {
+			saved, releaseErr = reconcileRetiredSeats(ctx, s, id, saved, time.Now())
+		} else if replayed && saved.Current >= 0 && saved.Current < len(saved.Stages) && len(saved.Stages[saved.Current].VerifySeats) > 0 {
+			// A cancellation persisted by an older manager may still have linked seats.
+			releaseErr = s.ReleaseSeats(ctx, id, saved.Stages[saved.Current].VerifySeats)
 		}
-		apierr.WriteJSON(w, assistantwire.RolePipelineResponse{Pipeline: saved, Replayed: replayed, Summary: s.Project(ctx, id, saved, time.Now())})
+		if releaseErr != nil && !errors.Is(releaseErr, errSeatStartPending) {
+			writeError(w, r, releaseErr)
+			return
+		}
+		writePipelineResponse(w, r, s, assistantwire.RolePipelineResponse{Pipeline: saved, Replayed: replayed}, time.Now())
 	})
-	s.HandleTodoAndTask(assistantwire.RouteTodoRolePipelineRecover, assistantwire.RouteTaskRolePipelineRecover, func(w http.ResponseWriter, r *http.Request) {
+	handle(assistantwire.RouteTodoRolePipelineRecover, assistantwire.RouteTaskRolePipelineRecover, func(w http.ResponseWriter, r *http.Request) {
 		if !s.FullRole(r) {
-			apierr.Write(w, http.StatusForbidden, errors.New("read-only role cannot change a pipeline"))
+			forbidden(w, r)
 			return
 		}
 		ctx := r.Context()
 		if !s.Enabled(ctx) {
-			apierr.WriteCode(w, http.StatusConflict, "collaboration_roles_off", ErrOff)
+			writeError(w, r, ErrOff)
 			return
 		}
 		var in assistantwire.RolePipelineRecoverRequest
 		if err := decodeRoleBody(w, r, &in); err != nil {
-			apierr.Write(w, http.StatusBadRequest, err)
+			badRequest(w, r)
 			return
 		}
 		if err := s.EnsureTodosLoaded(ctx); err != nil {
-			apierr.Write(w, http.StatusServiceUnavailable, err)
+			writeError(w, r, err)
 			return
 		}
 		now := time.Now()
 		id := r.PathValue("id")
 		saved, replayed, err := Recover(ctx, s, id, in, now)
 		if err != nil {
-			WriteHTTPError(w, err)
+			writeError(w, r, err)
 			return
 		}
-		apierr.WriteJSON(w, assistantwire.RolePipelineResponse{Pipeline: saved, Replayed: replayed,
-			Summary: s.Project(ctx, id, saved, now)})
+		writePipelineResponse(w, r, s, assistantwire.RolePipelineResponse{Pipeline: saved, Replayed: replayed}, now)
 	})
 	s.Handle(assistantwire.RouteTodoRolePipelineRoleCatalog, func(w http.ResponseWriter, r *http.Request) {
 		if !s.FullRole(r) {
-			apierr.Write(w, http.StatusForbidden, errors.New("read-only role cannot read the role catalog"))
+			forbidden(w, r)
 			return
 		}
 		ctx := r.Context()
@@ -381,12 +444,12 @@ func RegisterRoutes(s RouteHost, sanitizeDevice func(string) string) {
 	})
 	s.Handle(assistantwire.RouteTodoRolePipelineRoleConfig, func(w http.ResponseWriter, r *http.Request) {
 		if !s.FullRole(r) {
-			apierr.Write(w, http.StatusForbidden, errors.New("read-only role cannot change the role catalog"))
+			forbidden(w, r)
 			return
 		}
 		var in assistantwire.CollaborationRolesConfigRequest
 		if err := decodeRoleBody(w, r, &in); err != nil {
-			apierr.Write(w, http.StatusBadRequest, err)
+			badRequest(w, r)
 			return
 		}
 		apierr.WriteJSON(w, assistantwire.CollaborationRolesResponse{Roles: s.CollaborationRoles(r.Context())})

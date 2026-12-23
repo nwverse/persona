@@ -350,3 +350,46 @@ func TestStageRecoveryRejectsMismatchedReceipt(t *testing.T) {
 		t.Fatalf("contradictory receipt: %+v, %v", got, err)
 	}
 }
+
+type checkedReleaseHost struct {
+	*deliveryFixture
+	unlinkErr error
+}
+
+func (h *checkedReleaseHost) ReleaseDelivery(ctx context.Context, machine assistantwire.RolePipelineMachineID, session assistantwire.RolePipelineSessionID) error {
+	if h.unlinkErr != nil {
+		return h.unlinkErr
+	}
+	h.Release(ctx, machine, session)
+	return nil
+}
+
+func TestCancelledDeliveryRemainsClaimedUntilLateStartIsReleased(t *testing.T) {
+	ctx, now := t.Context(), time.Now().UTC()
+	p := testPipeline(t, 2)
+	p.State, p.ArchivedAt = assistantwire.RolePipelineCancelled, now
+	p.Delivery = &assistantwire.RoleStageDelivery{Key: "late", Target: assistantwire.RolePipelineStageSession{MachineID: "box"}}
+	h := &checkedReleaseHost{deliveryFixture: &deliveryFixture{testCASStore: newTestCASStore(p)}, unlinkErr: errors.New("unlink failed")}
+	h.call = func(method string, params, out any) error {
+		if method != proto.MethodStartStatus || params.(proto.StartStatusParams).IdempotencyKey != p.Delivery.Key {
+			t.Fatalf("unexpected device operation %s %+v", method, params)
+		}
+		*out.(*proto.StartStatus) = proto.StartStatus{State: proto.StartStatusStarted, SessionID: "late"}
+		return nil
+	}
+	if err := ReconcileDelivery(ctx, h, p, now); !errors.Is(err, h.unlinkErr) {
+		t.Fatalf("release failure=%v", err)
+	}
+	pending, _ := h.load()
+	if pending.Delivery == nil || pending.Delivery.Key != p.Delivery.Key || h.releases != 0 {
+		t.Fatalf("lost claim after unsuccessful cleanup: %+v", pending)
+	}
+	h.unlinkErr = nil
+	if err := ReconcileDelivery(ctx, h, pending, now.Add(time.Minute)); !errors.Is(err, ErrConflict) {
+		t.Fatalf("cancelled handoff=%v", err)
+	}
+	done, _ := h.load()
+	if done.Delivery != nil || h.releases != 1 || h.links != 0 {
+		t.Fatalf("delivery=%+v releases=%d links=%d", done.Delivery, h.releases, h.links)
+	}
+}

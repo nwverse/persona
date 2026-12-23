@@ -607,7 +607,7 @@ func (s *Service) chooseOptionLocked(ctx context.Context, id, asked, label strin
 		return acceptResult{}, err
 	}
 	s.issueCompositeOneShot(ctx, t, a, i, decisionID)
-	s.endAsk(ctx, id, a.AskedAt, "", label)
+	s.endAskWithTextDelivery(ctx, id, a.AskedAt, "", label, "", a.Check == "" && sendErr == nil)
 	completeDismissal()
 	return result, nil
 }
@@ -734,54 +734,34 @@ func (s *Service) answerDecisionTextLocked(ctx context.Context, st todoStore, t 
 		return FeedItem{}, acceptResult{}, err
 	}
 	s.deadlineAnswered(ctx, id, a.AskedAt)
-	var item FeedItem
-	var sendErr error
 	at := decisionNow()
-	ref, proof := relayedDecisionRef(ctx), ownerChatDecisionProof(ctx) // task_decided's words name their source (#33302)
+	ref, proof := relayedDecisionRef(ctx), ownerChatDecisionProof(ctx)
 	row := db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: id,
 		Question: cmp.Or(a.Reason, i18n.T(s.botLang(ctx), "assistant-reports.verdict_decide")), Choice: decisionText(text),
 		Reason: proof.Reason, Source: db.DecisionManual, SourceMachine: ref.MachineID, SourceSession: ref.SessionID,
-		SourceMessage: cmp.Or(proof.SourceMessage, item.ID), CreatedAt: at}
+		SourceMessage: proof.SourceMessage, CreatedAt: at}
 	if a.Check == "" {
 		result, _, err := s.takeRecordedDecisionAnswer(ctx, id, t, a, row, text, "")
 		if err != nil {
 			return FeedItem{}, acceptResult{}, err
 		}
 		completeDismissal()
+		var item FeedItem
 		if answered, _ := s.storedDecisionAnswer(ctx, id, a.AskedAt.Format(timeKeyLayout)); answered != nil && answered.Answer != nil {
 			item.ID = answered.Answer.FeedItemID
 		}
 		return item, result, nil
 	}
 	if _, err := s.insertDecision(ctx, st, row); err != nil {
-		if a.Check == "" && sendErr == nil { // The Agent already has the words.
-			err = wordsSent{err}
-		}
 		return FeedItem{}, acceptResult{}, err
 	}
 	completeDismissal()
 	s.decisionsChanged(ctx, id, at)
-	result := acceptSucceeded()
-	delivery := decisionTextAgent
-	switch {
-	case a.Check != "":
-		delivery = decisionTextRecorded
-		if err := s.checkDecided(ctx, t, a, row.Choice, false); err != nil {
-			return FeedItem{}, acceptResult{}, err
-		}
-	case sendErr != nil:
-		delivery = decisionTextRecorded
-		result, err = s.decisionNotDelivered(ctx, id, a.AskedAt, text, sendErr)
-		if err != nil {
-			return FeedItem{}, acceptResult{}, err
-		}
-	default:
-		if err := s.userDecided(ctx, id, a.AskedAt); err != nil {
-			return FeedItem{}, acceptResult{}, wordsSent{err}
-		}
+	if err := s.checkDecided(ctx, t, a, row.Choice, false); err != nil {
+		return FeedItem{}, acceptResult{}, err
 	}
-	s.endAskWithTextDelivery(ctx, id, a.AskedAt, "", row.Choice, delivery)
-	return item, result, nil
+	s.endAskWithTextDelivery(ctx, id, a.AskedAt, "", row.Choice, decisionTextRecorded)
+	return FeedItem{}, acceptSucceeded(), nil
 }
 
 // endAsk marks task id's decision asked at as answered (response: the fixed answer it got, or chosen: the option
@@ -791,7 +771,7 @@ func (s *Service) endAsk(ctx context.Context, id string, asked time.Time, respon
 }
 
 // endAskWithTextDelivery persists the observed free-text outcome with the answer before redrawing any cards.
-func (s *Service) endAskWithTextDelivery(ctx context.Context, id string, asked time.Time, response, chosen string, delivery decisionTextDelivery) {
+func (s *Service) endAskWithTextDelivery(ctx context.Context, id string, asked time.Time, response, chosen string, delivery decisionTextDelivery, delivered ...bool) {
 	b := &s.accept
 	b.mu.Lock()
 	a := b.asks[id]
@@ -802,13 +782,18 @@ func (s *Service) endAskWithTextDelivery(ctx context.Context, id string, asked t
 	a.AcceptedAt, a.Response, a.Chosen, a.TextDelivery = time.Now().UTC(), response, chosen, delivery
 	// Only option/fixed-answer callers use endAsk; explicit text always supplies its delivery outcome.
 	a.OptionTaken = delivery == "" && response == "" && chosen != ""
-	s.saveAcceptLocked(ctx)
+	if len(delivered) > 0 && delivered[0] {
+		a.Answer = &decisionAnswerReceipt{Choice: chosen, Delivery: decisionAnswerSent, UpdatedAt: a.AcceptedAt}
+	}
+	saved := s.saveAcceptErrLocked(ctx) == nil
 	cp := *a
 	b.mu.Unlock()
 	s.askChanged(ctx)
 	s.todoPushOver(id) // answered: its next push may ring
 	s.updateAskCards(ctx, id, cp)
-	resumeRolePipelineAfterUserAction(ctx, s, id, cp.Check == "" && delivery != decisionTextRecorded)
+	if saved {
+		s.resumeRolePipelineForDecisionReceipt(ctx, id, cp)
+	}
 }
 
 // ownerCannotAnswer: the owner answered task id's decision (asked: its round) with one of ownerResponses instead of an

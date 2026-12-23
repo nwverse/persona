@@ -128,10 +128,11 @@ func (h *recoveryFixture) Load(context.Context, string) (*assistantwire.RolePipe
 func (h *recoveryFixture) Save(_ context.Context, p *assistantwire.RolePipeline, expected int64, now time.Time) (*assistantwire.RolePipeline, error) {
 	return h.save(p, expected, now)
 }
-func (h *recoveryFixture) ReleaseSeats(_ context.Context, _ string, seats []assistantwire.RolePipelineVerifySeat) {
+func (h *recoveryFixture) ReleaseSeats(_ context.Context, _ string, seats []assistantwire.RolePipelineVerifySeat) error {
 	h.mu.Lock()
 	h.released = append(h.released, seats...)
 	h.mu.Unlock()
+	return nil
 }
 func (h *recoveryFixture) Lang(context.Context) string { return h.lang }
 func (h *recoveryFixture) TaskFacts(context.Context, string) TaskFacts {
@@ -145,7 +146,7 @@ func (h *recoveryFixture) sideEffectFor(action assistantwire.RolePipelineRecover
 	}
 	return nil
 }
-func (h *recoveryFixture) RetryStart(context.Context, string) (bool, error) {
+func (h *recoveryFixture) RetryStart(context.Context, string, time.Time) (bool, error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.retryCalls++
@@ -530,13 +531,13 @@ func TestSummaryAttentionSeparatesonomyAndSanitizesDiagnostics(t *testing.T) {
 	}
 }
 
-func TestPublicFindingKeepsHumanMessagesAndDropsDiagnostics(t *testing.T) {
+func TestPublicFindingUsesOnlyLocalizedMessages(t *testing.T) {
 	p := testPipeline(t, 2)
 	if _, err := Decide(p, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptBlocked, Summary: "The computer is offline."}, time.Now()); err != nil {
 		t.Fatal(err)
 	}
-	if got := SummaryOf(p); got.LastFinding != "The computer is offline." {
-		t.Fatalf("safe blocked finding lost: %q", got.LastFinding)
+	if got := SummaryOf(p); got.LastFinding == "" || got.LastFinding != got.HumanReason || strings.Contains(got.LastFinding, "offline") || !strings.Contains(got.TechnicalDetail, "The computer is offline.") {
+		t.Fatalf("free-form blocker escaped the detail field: %+v", got)
 	}
 	p2 := testPipeline(t, 2)
 	if _, err := Decide(p2, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptBlocked, Summary: "exec: /usr/local/bin/claude --dangerously-skip-permissions failed"}, time.Now()); err != nil {
@@ -592,7 +593,7 @@ func TestRecoveryValidationMatrixAndLocalizedErrors(t *testing.T) {
 	// retry_start on a genuinely failed task start is accepted and starts a new execution.
 	start := stoppedStagePipeline(t, now)
 	start.State = assistantwire.RolePipelineReady
-	res, err = ApplyRecovery(start, assistantwire.RolePipelineRecoverRequest{Action: assistantwire.RolePipelineRecoveryActionRetryStart}, TaskFacts{Lang: "en", StartFailed: true}, now)
+	res, err = ApplyRecovery(start, assistantwire.RolePipelineRecoverRequest{Action: assistantwire.RolePipelineRecoveryActionRetryStart}, TaskFacts{Lang: "en", StartFailed: true, StartFailedAt: now}, now)
 	if err != nil || !res.Changed || start.State != assistantwire.RolePipelineRunning || start.PersonalTurn != nil {
 		t.Fatalf("retry_start = %+v %v doc=%+v", res, err, start)
 	}
@@ -751,7 +752,7 @@ func TestRecoverRetryStageKeepsBindingAndActuallyRedispatches(t *testing.T) {
 	// retry_start only retries the start when the task really failed.
 	p2 := stoppedStagePipeline(t, now)
 	p2.State = assistantwire.RolePipelineReady
-	h2 := &recoveryFixture{testCASStore: newTestCASStore(p2), lang: "en", facts: TaskFacts{Lang: "en", StartFailed: true}, retryStarted: true}
+	h2 := &recoveryFixture{testCASStore: newTestCASStore(p2), lang: "en", facts: TaskFacts{Lang: "en", StartFailed: true, StartFailedAt: now}, retryStarted: true}
 	if _, _, err := Recover(ctx, h2, "t1", assistantwire.RolePipelineRecoverRequest{Action: assistantwire.RolePipelineRecoveryActionRetryStart, IdempotencyKey: "start"}, now); err != nil {
 		t.Fatalf("retry_start err = %v", err)
 	}
@@ -807,7 +808,7 @@ func TestResumeStageGuardsRealDecisionsAndWrongSessions(t *testing.T) {
 	working := []proto.Session{{MachineID: "box", SessionID: "s1", State: proto.StateWorking}}
 	// A real open owner decision is never cleared by a working event.
 	h := &resumeFixture{testCASStore: newTestCASStore(blocked())}
-	if ResumeStageRequest(ctx, h, "t1", TaskFacts{DecisionOpen: true, Lang: "en"}, working, ResumeOnWorking, now) {
+	if ResumeStageRequest(ctx, h, "t1", TaskFacts{DecisionOpen: true, Lang: "en"}, working, ResumeOnWorking(), now) {
 		t.Fatal("working event cleared an open decision")
 	}
 	if got, _ := h.load(); got.State != assistantwire.RolePipelineNeedsUser {
@@ -815,18 +816,18 @@ func TestResumeStageGuardsRealDecisionsAndWrongSessions(t *testing.T) {
 	}
 	// Follow-ups held ("not what I asked") likewise stay blocked.
 	h = &resumeFixture{testCASStore: newTestCASStore(blocked())}
-	if ResumeStageRequest(ctx, h, "t1", TaskFacts{OwnerHeld: true}, working, ResumeOnWorking, now) {
+	if ResumeStageRequest(ctx, h, "t1", TaskFacts{OwnerHeld: true}, working, ResumeOnWorking(), now) {
 		t.Fatal("working event cleared held follow-ups")
 	}
 	// An unrelated working session is not the current bound stage session.
 	h = &resumeFixture{testCASStore: newTestCASStore(blocked())}
 	other := []proto.Session{{MachineID: "box", SessionID: "someone-else", State: proto.StateWorking}}
-	if ResumeStageRequest(ctx, h, "t1", TaskFacts{}, other, ResumeOnWorking, now) {
+	if ResumeStageRequest(ctx, h, "t1", TaskFacts{}, other, ResumeOnWorking(), now) {
 		t.Fatal("unrelated working session resumed the stage")
 	}
 	// The bound current-stage session working clears stale blocked without re-sending a duplicate prompt.
 	h = &resumeFixture{testCASStore: newTestCASStore(blocked())}
-	if !ResumeStageRequest(ctx, h, "t1", TaskFacts{}, working, ResumeOnWorking, now) {
+	if !ResumeStageRequest(ctx, h, "t1", TaskFacts{}, working, ResumeOnWorking(), now) {
 		t.Fatal("bound working session did not resume")
 	}
 	got, _ := h.load()
@@ -837,7 +838,7 @@ func TestResumeStageGuardsRealDecisionsAndWrongSessions(t *testing.T) {
 	// Answering a decision clears the stale block and redispatches when the session is not working.
 	h = &resumeFixture{testCASStore: newTestCASStore(blocked())}
 	idle := []proto.Session{{MachineID: "box", SessionID: "s1", State: proto.StateIdle}}
-	if !ResumeStageRequest(ctx, h, "t1", TaskFacts{}, idle, ResumeOnDecision, now) {
+	if !ResumeStageRequest(ctx, h, "t1", TaskFacts{}, idle, ResumeOnDecision(), now) {
 		t.Fatal("answered decision did not resume")
 	}
 	if h.redispatch != 1 {
@@ -845,7 +846,7 @@ func TestResumeStageGuardsRealDecisionsAndWrongSessions(t *testing.T) {
 	}
 	// Terminal or failed-start tasks never auto-resume.
 	h = &resumeFixture{testCASStore: newTestCASStore(blocked())}
-	if ResumeStageRequest(ctx, h, "t1", TaskFacts{Done: true}, working, ResumeOnWorking, now) {
+	if ResumeStageRequest(ctx, h, "t1", TaskFacts{Done: true}, working, ResumeOnWorking(), now) {
 		t.Fatal("closed task auto-resumed")
 	}
 }
@@ -888,13 +889,13 @@ func TestBookCacheMonotonicAndParallelStartKey(t *testing.T) {
 	if got := b.Cached("task"); !got.CreatedAt.Equal(p.CreatedAt) || got.Revision != 1 {
 		t.Fatalf("old document replaced new: %+v", got)
 	}
-	k1 := ParallelStart{TodoID: "t", CreatedAt: now, Stage: 1, Round: 0}
-	k2 := ParallelStart{TodoID: "t", CreatedAt: now, Stage: 1, Round: 1}
-	if !b.TryStart(k1) || b.TryStart(k1) || !b.TryStart(k2) {
+	k1 := parallelStart{TodoID: "t", CreatedAt: now, Stage: 1, Round: 0}
+	k2 := parallelStart{TodoID: "t", CreatedAt: now, Stage: 1, Round: 1}
+	if !b.tryStart(k1) || b.tryStart(k1) || !b.tryStart(k2) {
 		t.Fatal("parallel start deduplication is not scoped by stage/round")
 	}
-	b.EndStart(k1)
-	if !b.TryStart(k1) {
+	b.endStart(k1)
+	if !b.tryStart(k1) {
 		t.Fatal("ended start slot was not released")
 	}
 }
@@ -1000,7 +1001,7 @@ func TestBoundaryFailureSequenceRegression(t *testing.T) {
 	blocked := stoppedStagePipeline(t, now)
 	blocked.State = assistantwire.RolePipelineNeedsUser
 	resume := &resumeFixture{testCASStore: newTestCASStore(blocked)}
-	if ResumeStageRequest(ctx, resume, "t1", TaskFacts{DecisionOpen: true}, idleSession(), ResumeOnDecision, now) {
+	if ResumeStageRequest(ctx, resume, "t1", TaskFacts{DecisionOpen: true}, idleSession(), ResumeOnDecision(), now) {
 		t.Fatal("decision guard let resume through")
 	}
 	if got, _ := resume.load(); got.State != assistantwire.RolePipelineNeedsUser {

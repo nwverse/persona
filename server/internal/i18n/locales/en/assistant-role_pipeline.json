@@ -32,5 +32,7 @@
   "err_turn_active": "A personal Agent turn is already running for this stage.",
   "err_supervisor_notify_failed": "The supervisor could not be notified. Check that supervision is enabled and try again.",
   "err_conflict": "The collaboration pipeline changed or could not complete this action. Refresh and try again.",
-  "err_recovery_failed": "The recovery action could not be completed. Check that the computer is connected and try again."
+  "err_recovery_failed": "The recovery action could not be completed. Check that the computer is connected and try again.",
+  "reason_pending_review_unconfirmed": "The work is waiting for review. The final stage has no confirmed result.",
+  "err_off": "Turn on collaboration roles to use this pipeline."
 }

@@ -16,11 +16,12 @@ import (
 // right now. The manager fills it from the Todo and the pipeline rules fuse it with the stored document and the live
 // bound stage session.
 type taskFacts struct {
-	Done        bool
-	Cancelled   bool
-	StartFailed bool
-	Waiting     bool
-	TakenOver   bool
+	Done          bool
+	Cancelled     bool
+	StartFailed   bool
+	StartFailedAt time.Time
+	Waiting       bool
+	TakenOver     bool
 	// Superseded says a failed start was superseded by a related completed task; Closed says the task closed for
 	// good (done or cancelled, not a failed start still waiting on the owner). Both are terminal task facts and
 	// take precedence over StartFailed so a closed or superseded pipeline never keeps presenting as failed.
@@ -56,31 +57,17 @@ func handoffClaimed(p *assistantwire.RolePipeline) bool {
 
 type TaskFacts = taskFacts
 
-// TaskFactInput is the root package's raw task facts, normalized by TaskFactsFrom.
-type TaskFactInput struct {
-	Done, Cancelled, StartFailed, Waiting, TakenOver, Closed, OwnerHeld bool
-	SupNeedsUser, SupUserCheck, SupRework, SupParked                    bool
-	Hidden, HasAsk                                                      bool
-	AskOutcome, Lang, SupervisorSession, TechnicalDetail                string
-}
-
-// TaskFactsFrom normalizes raw task facts into the projected TaskFacts.
-func TaskFactsFrom(in TaskFactInput) TaskFacts {
-	var ask *assistantwire.TodoDecisionAsk
-	if in.HasAsk {
-		ask = &assistantwire.TodoDecisionAsk{Outcome: in.AskOutcome}
+// WithTaskResult distinguishes a completed task from a failed start and binds
+// retries to the failure's timestamp. A reopened task clears both facts.
+func (f taskFacts) WithTaskResult(doneAt *time.Time, startError string) TaskFacts {
+	f.Done = doneAt != nil && startError == ""
+	f.StartFailed = startError != ""
+	f.TechnicalDetail = startError
+	f.StartFailedAt = time.Time{}
+	if f.StartFailed && doneAt != nil {
+		f.StartFailedAt = *doneAt
 	}
-	return TaskFacts{Done: in.Done, Cancelled: in.Cancelled, StartFailed: in.StartFailed, Waiting: in.Waiting,
-		TakenOver: in.TakenOver, Closed: in.Closed, Superseded: false, Lang: in.Lang, DecisionOpen: OpenDecision(in.Done, in.Hidden, in.SupNeedsUser, in.SupUserCheck, ask),
-		Reworking: in.SupRework, OwnerHeld: in.OwnerHeld, SupervisorSession: in.SupervisorSession, TechnicalDetail: in.TechnicalDetail}
-}
-
-// OutcomeOf returns get(*v) or "" for a nil pointer.
-func OutcomeOf[T any](v *T, get func(T) string) string {
-	if v == nil {
-		return ""
-	}
-	return get(*v)
+	return f
 }
 
 // FactsBlockAuto reports whether task facts exclude automatic receipt nudging or resume.
@@ -279,14 +266,9 @@ func SummaryWithFacts(p *assistantwire.RolePipeline, agents []proto.Session, now
 	if sum == nil {
 		return nil
 	}
-	priorReason := sum.HumanReason
 	facts.SessionActive = HasActiveSession(p, agents, now)
 	sum.EffectiveState = EffectiveState(p, facts, ObserveSessions(p, agents, now))
 	applyAttention(sum, p, facts)
-	if sum.LastFinding == priorReason && priorReason != "" {
-		// The plain-language reason replaced a default-language fallback: keep last_finding localized too.
-		sum.LastFinding = sum.HumanReason
-	}
 	NormalizeSummarySeats(sum)
 	return sum
 }
@@ -331,6 +313,12 @@ func ReconciledSummaryIn(sum *assistantwire.RolePipelineSummary, view assistantw
 	return out
 }
 
+// ProjectedWait is shared by the compact task projection and the mutation guards.
+func ProjectedWait(view assistantwire.TodoSummary, wait *assistantwire.TodoWait) bool {
+	return view.Reason != assistantwire.TodoReasonUsageLimit &&
+		(view.Section == assistantwire.TodoListSectionWaiting || wait != nil && view.Section != assistantwire.TodoListSectionNeedsYou)
+}
+
 // ReconcileProjectedSummary aligns a hydrated pipeline summary with the task's final To-dos view and wait projection
 // so PR gates, prerequisite blockers, or view-level waiting states do not stay masked as needs_user or blocked.
 func ReconcileProjectedSummary(sum *assistantwire.RolePipelineSummary, view assistantwire.TodoSummary, wait *assistantwire.TodoWait) {
@@ -350,10 +338,7 @@ func ReconcileProjectedSummaryIn(sum *assistantwire.RolePipelineSummary, view as
 		assistantwire.RolePipelineEffectiveStateUsageLimit:
 		return
 	}
-	if view.Reason == assistantwire.TodoReasonUsageLimit {
-		return
-	}
-	if view.Section == assistantwire.TodoListSectionWaiting || (wait != nil && view.Section != assistantwire.TodoListSectionNeedsYou) {
+	if ProjectedWait(view, wait) {
 		sum.EffectiveState = assistantwire.RolePipelineEffectiveStateTaskWaiting
 		no := false
 		sum.AttentionState = assistantwire.RolePipelineAttentionStateAutoProcessing

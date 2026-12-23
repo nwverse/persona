@@ -467,6 +467,9 @@ func (s *Service) editTodoChecked(ctx context.Context, id string, e db.TodoEdit,
 		}
 		s.todoRowSet(ctx, doneKeys)
 		if reopening {
+			if !wasOpen && out.DoneAt == nil {
+				s.syncRolePipelineLifecycle(ctx, out, rolepipeline.TaskReviewReopened, now)
+			}
 			s.markRound(ctx, id, time.Time{}) // its new round starts where its links are now
 		}
 		if cur.failedStart() && !out.failedStart() {
@@ -478,7 +481,7 @@ func (s *Service) editTodoChecked(ctx context.Context, id string, e db.TodoEdit,
 		}
 	}
 	if applied && out.DoneAt != nil && cur.DoneAt == nil {
-		s.syncRolePipelineTaskReview(ctx, out, rolepipeline.TaskReviewClosed, "", now)
+		s.syncRolePipelineLifecycle(ctx, out, rolepipeline.TaskReviewClosed, now)
 	}
 	if wasOpen && row.DoneAt != nil {
 		s.afterTodoClosed(ctx, cur, out, *row, false, now)

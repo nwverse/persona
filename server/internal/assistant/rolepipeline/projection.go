@@ -33,19 +33,13 @@ func SummaryOf(p *assistantwire.RolePipeline) *assistantwire.RolePipelineSummary
 	if p == nil {
 		return nil
 	}
-	// A sent-back stage and its finding are an active rework signal, not history: once the rework passes and the
-	// pipeline waits in pending review, the compact rail must show every stage done and no failing review.
+	// Stage markers reflect active rework only. Free-form findings belong in technical detail.
 	reworkActive := p.State == assistantwire.RolePipelineStateRework || p.State == assistantwire.RolePipelineStateNeedsUser
 	sentBack := map[int]bool{}
-	var reworkFinding string
 	if reworkActive {
 		if n := len(p.Reworks); n > 0 {
 			last := p.Reworks[n-1]
 			sentBack[last.FromStage] = true
-			if len(last.Findings) > 0 {
-				// Raw rework findings stay in technical_detail; compact rows receive only a safe human finding.
-				reworkFinding = publicFinding(last.Findings[0])
-			}
 		}
 	}
 	live := p.State == assistantwire.RolePipelineRunning || p.State == assistantwire.RolePipelineStateRework || p.State == assistantwire.RolePipelineReady
@@ -96,13 +90,6 @@ func SummaryOf(p *assistantwire.RolePipeline) *assistantwire.RolePipelineSummary
 			lastArtifact = a.ArtifactRef
 		}
 	}
-	lastFinding := reworkFinding
-	if n := len(p.Attempts); n > 0 && p.State == assistantwire.RolePipelineNeedsUser {
-		if last := p.Attempts[n-1]; last.Kind == assistantwire.RoleReceiptBlocked && last.StageIndex == p.Current && last.Summary != "" {
-			// Raw paths and launch commands stay in technical_detail; compact rows only receive a safe finding.
-			lastFinding = publicFinding(last.Summary)
-		}
-	}
 	var lastSwap *assistantwire.RolePipelineSummarySwap
 	if len(p.HotSwaps) > 0 {
 		h := p.HotSwaps[len(p.HotSwaps)-1]
@@ -110,7 +97,7 @@ func SummaryOf(p *assistantwire.RolePipeline) *assistantwire.RolePipelineSummary
 	}
 	sum := &assistantwire.RolePipelineSummary{State: p.State, EffectiveState: BaseEffectiveState(p), Revision: int(p.Revision), Current: p.Current, Total: len(p.Stages),
 		ReworkRounds: p.ReworkRounds, MaxReworkRounds: p.MaxReworkRounds, Stages: stages,
-		LastHead: lastHead, LastArtifact: lastArtifact, LastFinding: lastFinding, LastSwap: lastSwap,
+		LastHead: lastHead, LastArtifact: lastArtifact, LastSwap: lastSwap,
 		UpdatedAt: p.UpdatedAt}
 	applyAttention(sum, p, TaskFacts{})
 	NormalizeSummarySeats(sum)

@@ -1000,7 +1000,7 @@ func (s *Service) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if s.serveHealthCompat(w, r) {
 		return
 	}
-	s.serveTold(w, r, s.moduleRuntime.ServeHTTP)
+	s.serveTold(w, withRequestLang(r), s.moduleRuntime.ServeHTTP)
 }
 
 // fullRole: the request came from a device that may do everything (RoleHeader; none: a test's own request). The

@@ -13,7 +13,8 @@ import (
 var ErrOff = errors.New("collaboration roles are off")
 
 // WriteHTTPError writes the stable error code for a pipeline request failure.
-func WriteHTTPError(w http.ResponseWriter, err error) {
+func WriteHTTPError(w http.ResponseWriter, err error, lang string) {
+	err = localizeRecoveryError(err, lang)
 	switch {
 	case errors.Is(err, ErrOff):
 		apierr.WriteCode(w, http.StatusConflict, "collaboration_roles_off", err)

@@ -17,8 +17,8 @@ var ErrStaleRevision = errors.New("pipeline revision conflict")
 // ErrNotAllowed says the recovery action does not apply to the pipeline's current state.
 var ErrNotAllowed = errors.New("pipeline action not allowed")
 
-// ErrSupervisorNotify says the supervisor notification could not be queued or delivered.
-var ErrSupervisorNotify = errors.New("the supervisor notification could not be queued")
+// ErrSupervisorNotify says there is no confirmed delivery to the supervisor.
+var ErrSupervisorNotify = errors.New("the supervisor notification was not confirmed")
 
 // errRecoveryStale is the internal marker that the operation's target drifted and must be abandoned, distinct from
 // a transient side-effect conflict that leaves the operation pending for retry.
@@ -33,6 +33,8 @@ const (
 
 type localizedSentinel struct {
 	kind error
+	key  string
+	args i18n.Args
 	text string
 }
 
@@ -52,7 +54,7 @@ func localizedErr(kind error, lang, key string, args ...i18n.Args) error {
 	if len(args) > 0 {
 		a = args[0]
 	}
-	return localizedSentinel{kind: kind, text: i18n.T(i18n.Lang(lang), key, a)}
+	return localizedSentinel{kind: kind, key: key, args: a, text: i18n.T(i18n.Lang(lang), key, a)}
 }
 
 func staleRevisionErr(lang string) error {
@@ -87,16 +89,18 @@ func recoveryConflictErr(lang string) error {
 	return localizedErr(ErrConflict, lang, "assistant-role_pipeline.err_conflict")
 }
 
-// localizeRecoveryError keeps an already localized error and converts a bare sentinel into a localized message.
+// localizeRecoveryError renders the classified error in this caller’s language, including a replay from another request.
 func localizeRecoveryError(err error, lang string) error {
 	if err == nil {
 		return nil
 	}
 	var ls localizedSentinel
 	if errors.As(err, &ls) {
-		return err
+		return localizedErr(ls.kind, lang, ls.key, ls.args)
 	}
 	switch {
+	case errors.Is(err, ErrOff):
+		return localizedErr(ErrOff, lang, "assistant-role_pipeline.err_off")
 	case errors.Is(err, errRecoveryStale):
 		return recoveryStaleErr(lang)
 	case errors.Is(err, ErrSupervisorNotify):
@@ -125,10 +129,10 @@ type KeyedRedispatchHost interface {
 type RecoverHost interface {
 	Load(ctx context.Context, todoID string) (*assistantwire.RolePipeline, error)
 	Save(ctx context.Context, p *assistantwire.RolePipeline, expected int64, now time.Time) (*assistantwire.RolePipeline, error)
-	ReleaseSeats(ctx context.Context, todoID string, seats []assistantwire.RolePipelineVerifySeat)
+	ReleaseSeats(ctx context.Context, todoID string, seats []assistantwire.RolePipelineVerifySeat) error
 	Lang(ctx context.Context) string
 	TaskFacts(ctx context.Context, todoID string) TaskFacts
-	RetryStart(ctx context.Context, todoID string) (bool, error)
+	RetryStart(ctx context.Context, todoID string, failedAt time.Time) (bool, error)
 	Redispatch(ctx context.Context, todoID string, p *assistantwire.RolePipeline, now time.Time) error
 	NudgeReceipt(ctx context.Context, todoID string, p *assistantwire.RolePipeline, now time.Time) error
 	NotifySupervisor(ctx context.Context, todoID string, p *assistantwire.RolePipeline, key, note string, now time.Time) error
@@ -142,6 +146,7 @@ type recoveryResult struct {
 	ParallelReset bool
 	ReleaseSeats  bool
 	EffectKey     string
+	StartFailedAt time.Time
 }
 
 // RecoveryResult is the planned recovery outcome shape (an alias keeps the package's exported-record count at zero).
@@ -210,7 +215,7 @@ func recoveryActionAllowed(p *assistantwire.RolePipeline, action assistantwire.R
 		return nil
 	}
 	if action == assistantwire.RolePipelineRecoveryActionRetryStart {
-		if !facts.StartFailed || p.Current != 0 || p.PersonalTurn != nil || p.Delivery != nil || facts.SessionActive ||
+		if !facts.StartFailed || facts.StartFailedAt.IsZero() || p.Current != 0 || p.PersonalTurn != nil || p.Delivery != nil || facts.SessionActive ||
 			p.State == assistantwire.RolePipelinePendingReview {
 			return actionNotAllowedErr(lang)
 		}
@@ -274,6 +279,9 @@ func ApplyRecovery(p *assistantwire.RolePipeline, in assistantwire.RolePipelineR
 	if !in.Action.Valid() {
 		return RecoveryResult{}, invalidActionErr(lang)
 	}
+	if !p.ArchivedAt.IsZero() && in.Action != assistantwire.RolePipelineRecoveryActionArchive {
+		return RecoveryResult{}, actionNotAllowedErr(lang)
+	}
 	key := textfmt.Clip(textfmt.OneLine(in.IdempotencyKey), 200)
 	if key != "" {
 		for i := len(p.RecoveryOps) - 1; i >= 0; i-- {
@@ -313,6 +321,7 @@ func ApplyRecovery(p *assistantwire.RolePipeline, in assistantwire.RolePipelineR
 		}
 		p.UpdatedAt = now
 	case assistantwire.RolePipelineRecoveryActionRetryStart:
+		result.StartFailedAt = facts.StartFailedAt
 		result.EffectKey = string(proto.NewStartIdempotencyKey(now))
 		p.State = assistantwire.RolePipelineRunning
 		clearBlocked(p)
@@ -331,7 +340,7 @@ func ApplyRecovery(p *assistantwire.RolePipeline, in assistantwire.RolePipelineR
 		lastKey := string(proto.NewStartIdempotencyKey(now))
 		p.ReceiptNudge = &assistantwire.RolePipelineReceiptNudge{
 			StageIndex: p.Current, Round: p.ReworkRounds + 1,
-			MachineID: string(ss.MachineID), SessionID: string(ss.SessionID),
+			MachineID: ss.MachineID, SessionID: ss.SessionID,
 			Count: 1, Max: ReceiptNudgeMax, Attempts: 1,
 			LastKey: lastKey, LastAt: now, NextAt: now.Add(ReceiptNudgeDelay),
 		}
@@ -376,6 +385,7 @@ func ApplyRecovery(p *assistantwire.RolePipeline, in assistantwire.RolePipelineR
 			return RecoveryResult{Replayed: true}, nil
 		}
 		p.ArchivedAt = now
+		p.ReopenPending = false
 		p.PersonalTurn = nil
 		clearBlocked(p)
 		if p.State != assistantwire.RolePipelineCompleted && p.State != assistantwire.RolePipelineCancelled {
@@ -387,16 +397,6 @@ func ApplyRecovery(p *assistantwire.RolePipeline, in assistantwire.RolePipelineR
 		return RecoveryResult{}, invalidActionErr(lang)
 	}
 	return result, nil
-}
-
-// SyncTaskReviewByID applies a task lifecycle review transition for todoID when the task exists.
-func SyncTaskReviewByID(ctx context.Context, host ManagerHost, exists func(string) bool, todoID, verdict string, now time.Time) {
-	if !exists(todoID) {
-		return
-	}
-	if _, err := SyncTaskReviewRequest(ctx, host, todoID, verdict, "", nil, "", now); err != nil {
-		host.Logf("task %s: task_review pipeline sync: %v", todoID, err)
-	}
 }
 
 func findRecoveryOp(p *assistantwire.RolePipeline, key string) int {
@@ -418,6 +418,9 @@ func hasPendingRecovery(p *assistantwire.RolePipeline) bool {
 	if p == nil {
 		return false
 	}
+	if p.ReopenPending || len(p.RetiredSeats) > 0 {
+		return true
+	}
 	for _, op := range p.RecoveryOps {
 		if op.Pending && !op.Stale {
 			return true
@@ -430,7 +433,7 @@ func newRecoveryOp(p *assistantwire.RolePipeline, in assistantwire.RolePipelineR
 	op := assistantwire.RolePipelineRecoveryOp{
 		Key: textfmt.Clip(textfmt.OneLine(in.IdempotencyKey), 200), Action: in.Action, Revision: p.Revision,
 		At: now, Pending: true, DocCreatedAt: p.CreatedAt, Note: textfmt.Clip(textfmt.OneLine(in.Note), 300),
-		EffectKey: res.EffectKey, Supervisor: p.Supervisor,
+		EffectKey: res.EffectKey, Supervisor: p.Supervisor, StartFailedAt: res.StartFailedAt,
 	}
 	if op.Key == "" {
 		op.Key = string(proto.NewStartIdempotencyKey(now))
@@ -443,7 +446,7 @@ func newRecoveryOp(p *assistantwire.RolePipeline, in assistantwire.RolePipelineR
 		op.StageIndex, op.StageID, op.ReworkRounds, op.StageGeneration = p.Current, st.ID, p.ReworkRounds, st.VerifyGeneration
 	}
 	if ss, ok := StageSessionFor(p, p.Current); ok {
-		op.MachineID, op.SessionID = string(ss.MachineID), string(ss.SessionID)
+		op.MachineID, op.SessionID = ss.MachineID, ss.SessionID
 	}
 	if res.ParallelReset || res.ReleaseSeats {
 		op.RetiredSeats = append([]assistantwire.RolePipelineVerifySeat(nil), oldSeats...)
@@ -471,32 +474,58 @@ func recordPendingRecovery(p *assistantwire.RolePipeline, op assistantwire.RoleP
 	}
 }
 
-func releaseStageSeats(ctx context.Context, host RecoverHost, todoID string, p *assistantwire.RolePipeline) {
-	if p == nil || p.Current < 0 || p.Current >= len(p.Stages) {
-		return
+// ReleaseRetiredSeats resolves any interrupted starts before retiring their exact assignments.
+// A partial failure keeps the batch pending. Releasing an already retired assignment is idempotent.
+func ReleaseRetiredSeats(ctx context.Context, h DeliveryHost, seats []assistantwire.RolePipelineVerifySeat, release func(assistantwire.RolePipelineVerifySeat) error) error {
+	var errs []error
+	var pending bool
+	for _, seat := range seats {
+		resolved, err := ResolveRetiredSeat(ctx, h, seat)
+		if errors.Is(err, errSeatStartPending) {
+			pending = true
+			continue
+		}
+		if err != nil {
+			errs = append(errs, err)
+			continue
+		}
+		if resolved.MachineID != "" && resolved.SessionID != "" {
+			if err := release(resolved); err != nil {
+				errs = append(errs, err)
+			}
+		}
 	}
-	host.ReleaseSeats(ctx, todoID, p.Stages[p.Current].VerifySeats)
+	if pending && len(errs) == 0 {
+		return errSeatStartPending
+	}
+	return errors.Join(errs...)
+}
+
+func reconcileRetiredSeats(ctx context.Context, host RecoverHost, todoID string, p *assistantwire.RolePipeline, now time.Time) (*assistantwire.RolePipeline, error) {
+	if err := host.ReleaseSeats(ctx, todoID, p.RetiredSeats); err != nil {
+		return p, err
+	}
+	next := Clone(p)
+	next.RetiredSeats = nil
+	return host.Save(ctx, next, p.Revision, now)
 }
 
 func recoveryTargetMatches(cur *assistantwire.RolePipeline, op assistantwire.RolePipelineRecoveryOp) bool {
 	if cur == nil || !cur.CreatedAt.Equal(op.DocCreatedAt) {
 		return false
 	}
+	if op.Action != assistantwire.RolePipelineRecoveryActionArchive && !cur.ArchivedAt.IsZero() {
+		return false
+	}
 	switch op.Action {
 	case assistantwire.RolePipelineRecoveryActionArchive:
-		if cur.ArchivedAt.IsZero() {
-			return false
-		}
-		return cur.State == assistantwire.RolePipelineCompleted ||
-			cur.State == assistantwire.RolePipelineCancelled && cur.ClosedReason == assistantwire.RolePipelineClosedArchived
+		return !cur.ArchivedAt.IsZero() && isTerminalState(cur)
 	case assistantwire.RolePipelineRecoveryActionSkipReview:
 		return cur.Current == op.StageIndex && cur.ReworkRounds == op.ReworkRounds &&
 			(cur.State == assistantwire.RolePipelineCompleted ||
 				cur.State == assistantwire.RolePipelineCancelled && cur.ClosedReason == assistantwire.RolePipelineClosedTaskAccepted)
 	case assistantwire.RolePipelineRecoveryActionHandoffSupervisor:
 		return cur.HandedOffToSupervisor && cur.Supervisor == op.Supervisor && cur.Current == op.StageIndex
-	case assistantwire.RolePipelineRecoveryActionRetryStart:
-		return cur.Current == op.StageIndex && cur.ReworkRounds == op.ReworkRounds
 	}
 	if cur.Current != op.StageIndex || cur.ReworkRounds != op.ReworkRounds || cur.Current < 0 || cur.Current >= len(cur.Stages) {
 		return false
@@ -506,7 +535,8 @@ func recoveryTargetMatches(cur *assistantwire.RolePipeline, op assistantwire.Rol
 		return false
 	}
 	switch op.Action {
-	case assistantwire.RolePipelineRecoveryActionRetryStage, assistantwire.RolePipelineRecoveryActionUnblock:
+	case assistantwire.RolePipelineRecoveryActionRetryStage, assistantwire.RolePipelineRecoveryActionUnblock,
+		assistantwire.RolePipelineRecoveryActionRetryStart:
 		return cur.State == assistantwire.RolePipelineRunning || cur.State == assistantwire.RolePipelineStateRework
 	case assistantwire.RolePipelineRecoveryActionNudgeReceipt:
 		if cur.State != assistantwire.RolePipelineRunning && cur.State != assistantwire.RolePipelineStateRework {
@@ -516,7 +546,7 @@ func recoveryTargetMatches(cur *assistantwire.RolePipeline, op assistantwire.Rol
 			return false
 		}
 		ss, ok := StageSessionFor(cur, cur.Current)
-		if !ok || string(ss.MachineID) != op.MachineID || string(ss.SessionID) != op.SessionID {
+		if !ok || ss.MachineID != op.MachineID || ss.SessionID != op.SessionID {
 			return false
 		}
 		return true
@@ -529,126 +559,88 @@ func claimReady(op assistantwire.RolePipelineRecoveryOp, now time.Time) bool {
 	return op.ClaimedAt.IsZero() || !now.Before(op.ClaimUntil)
 }
 
-// claimRecoveryOp leases the pending operation to this caller with compare-and-set. Only one caller wins.
-func claimRecoveryOp(ctx context.Context, host RecoverHost, todoID, key string, now time.Time) (*assistantwire.RolePipeline, error) {
+// A request key is scoped to one document. Never attach a stale sweep or a late
+// acknowledgement to a new operation which happens to use the same key.
+func recoveryOpIndex(p *assistantwire.RolePipeline, expected assistantwire.RolePipelineRecoveryOp) int {
+	if p == nil || !p.CreatedAt.Equal(expected.DocCreatedAt) {
+		return -1
+	}
+	idx := findRecoveryOp(p, expected.Key)
+	if idx < 0 {
+		return -1
+	}
+	op := p.RecoveryOps[idx]
+	if !op.DocCreatedAt.Equal(expected.DocCreatedAt) || !op.At.Equal(expected.At) ||
+		op.Revision != expected.Revision || op.Action != expected.Action || op.EffectKey != expected.EffectKey {
+		return -1
+	}
+	return idx
+}
+
+// updateRecoveryOp fences every lease transition, cleanup receipt and settlement
+// with the same operation identity. A lost CAS never creates a new operation.
+func updateRecoveryOp(ctx context.Context, host RecoverHost, todoID string, expected assistantwire.RolePipelineRecoveryOp,
+	now time.Time, update func(*assistantwire.RolePipeline, *assistantwire.RolePipelineRecoveryOp) error) (*assistantwire.RolePipeline, error) {
 	for attempt := 0; attempt < 8; attempt++ {
 		cur, err := host.Load(ctx, todoID)
 		if err != nil {
 			return nil, err
 		}
-		if cur == nil {
-			return nil, ErrNotFound
-		}
-		idx := findRecoveryOp(cur, key)
-		if idx < 0 || !cur.RecoveryOps[idx].Pending || cur.RecoveryOps[idx].Stale {
-			return nil, ErrConflict
-		}
-		if !claimReady(cur.RecoveryOps[idx], now) {
-			return nil, ErrConflict
-		}
-		next := Clone(cur)
-		next.RecoveryOps[idx].ClaimedAt = now
-		next.RecoveryOps[idx].ClaimUntil = now.Add(recoveryClaimLease)
-		saved, err := host.Save(ctx, next, cur.Revision, now)
-		if errors.Is(err, ErrConflict) {
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-		return saved, nil
-	}
-	return nil, ErrConflict
-}
-
-func releaseRecoveryClaim(ctx context.Context, host RecoverHost, todoID, key string, claimedAt time.Time, now time.Time) {
-	for attempt := 0; attempt < 4; attempt++ {
-		cur, err := host.Load(ctx, todoID)
-		if err != nil || cur == nil {
-			return
-		}
-		idx := findRecoveryOp(cur, key)
-		if idx < 0 || !cur.RecoveryOps[idx].Pending || !cur.RecoveryOps[idx].ClaimedAt.Equal(claimedAt) {
-			return
-		}
-		next := Clone(cur)
-		next.RecoveryOps[idx].ClaimedAt, next.RecoveryOps[idx].ClaimUntil = time.Time{}, time.Time{}
-		if _, err := host.Save(ctx, next, cur.Revision, now); !errors.Is(err, ErrConflict) {
-			return
-		}
-	}
-}
-
-func markRecoveryStale(ctx context.Context, host RecoverHost, todoID, key string, claimedAt time.Time, now time.Time) {
-	for attempt := 0; attempt < 4; attempt++ {
-		cur, err := host.Load(ctx, todoID)
-		if err != nil || cur == nil {
-			return
-		}
-		idx := findRecoveryOp(cur, key)
-		if idx < 0 || !cur.RecoveryOps[idx].Pending {
-			return
-		}
-		if !claimedAt.IsZero() && !cur.RecoveryOps[idx].ClaimedAt.Equal(claimedAt) {
-			return
-		}
-		next := Clone(cur)
-		next.RecoveryOps[idx].Pending, next.RecoveryOps[idx].Stale = false, true
-		next.RecoveryOps[idx].ClaimedAt, next.RecoveryOps[idx].ClaimUntil = time.Time{}, time.Time{}
-		if _, err := host.Save(ctx, next, cur.Revision, now); !errors.Is(err, ErrConflict) {
-			return
-		}
-	}
-}
-
-// completeRecoveryOp finalizes the claimed operation after its side effect succeeded.
-func completeRecoveryOp(ctx context.Context, host RecoverHost, todoID, key string, claimedAt time.Time,
-	op assistantwire.RolePipelineRecoveryOp, now time.Time) (*assistantwire.RolePipeline, error) {
-	for attempt := 0; attempt < 8; attempt++ {
-		cur, err := host.Load(ctx, todoID)
-		if err != nil {
-			return nil, err
-		}
-		if cur == nil {
-			return nil, ErrNotFound
-		}
-		idx := findRecoveryOp(cur, key)
+		idx := recoveryOpIndex(cur, expected)
 		if idx < 0 {
-			return cur, nil
-		}
-		curOp := cur.RecoveryOps[idx]
-		if !curOp.Pending {
-			if curOp.Stale {
-				return cur, recoveryStaleErr("")
-			}
-			return cur, nil
-		}
-		if !curOp.ClaimedAt.Equal(claimedAt) {
-			return nil, ErrConflict
+			return nil, errRecoveryStale
 		}
 		next := Clone(cur)
-		next.RecoveryOps[idx].Pending = false
-		next.RecoveryOps[idx].CompletedAt = now
-		next.RecoveryOps[idx].ClaimedAt, next.RecoveryOps[idx].ClaimUntil = time.Time{}, time.Time{}
-		if op.Action == assistantwire.RolePipelineRecoveryActionHandoffSupervisor && next.HandedOffToSupervisor &&
-			next.Supervisor == op.Supervisor && next.HandoffNotifiedAt.IsZero() {
-			next.HandoffNotifiedAt = now
+		op := &next.RecoveryOps[idx]
+		if !op.Pending || op.Stale || !op.ClaimedAt.Equal(expected.ClaimedAt) {
+			return nil, ErrConflict
 		}
-		saved, err := host.Save(ctx, next, cur.Revision, now)
-		if errors.Is(err, ErrConflict) {
-			continue
-		}
-		if err != nil {
+		if err := update(next, op); err != nil {
 			return nil, err
 		}
-		return saved, nil
+		saved, err := host.Save(ctx, next, cur.Revision, now)
+		if !errors.Is(err, ErrConflict) {
+			return saved, err
+		}
 	}
 	return nil, ErrConflict
+}
+
+func claimRecoveryOp(ctx context.Context, host RecoverHost, todoID string, expected assistantwire.RolePipelineRecoveryOp, now time.Time) (*assistantwire.RolePipeline, error) {
+	return updateRecoveryOp(ctx, host, todoID, expected, now, func(_ *assistantwire.RolePipeline, op *assistantwire.RolePipelineRecoveryOp) error {
+		if !claimReady(*op, now) {
+			return ErrConflict
+		}
+		op.ClaimedAt, op.ClaimUntil = now, now.Add(recoveryClaimLease)
+		return nil
+	})
+}
+
+func releaseRecoveryClaim(ctx context.Context, host RecoverHost, todoID string, expected assistantwire.RolePipelineRecoveryOp, now time.Time, stale bool) {
+	_, _ = updateRecoveryOp(ctx, host, todoID, expected, now, func(_ *assistantwire.RolePipeline, op *assistantwire.RolePipelineRecoveryOp) error {
+		op.ClaimedAt, op.ClaimUntil = time.Time{}, time.Time{}
+		if stale && (len(op.RetiredSeats) == 0 || !op.SeatsReleasedAt.IsZero()) {
+			op.Pending, op.Stale = false, true
+		}
+		return nil
+	})
+}
+
+func completeRecoveryOp(ctx context.Context, host RecoverHost, todoID string, expected assistantwire.RolePipelineRecoveryOp, now time.Time) (*assistantwire.RolePipeline, error) {
+	return updateRecoveryOp(ctx, host, todoID, expected, now, func(p *assistantwire.RolePipeline, op *assistantwire.RolePipelineRecoveryOp) error {
+		op.Pending = false
+		op.CompletedAt = now
+		op.ClaimedAt, op.ClaimUntil = time.Time{}, time.Time{}
+		if op.Action == assistantwire.RolePipelineRecoveryActionHandoffSupervisor && recoveryTargetMatches(p, *op) && p.HandoffNotifiedAt.IsZero() {
+			p.HandoffNotifiedAt = now
+		}
+		return nil
+	})
 }
 
 // waitRecoveryOp waits briefly for the current claimant of the same key to finish. It returns done=true when the op
 // is finalized (or stale), ready=true when the claim expired and the caller may retry claiming it.
-func waitRecoveryOp(ctx context.Context, host RecoverHost, todoID, key string, now time.Time, lang string) (*assistantwire.RolePipeline, bool, error) {
+func waitRecoveryOp(ctx context.Context, host RecoverHost, todoID string, expected assistantwire.RolePipelineRecoveryOp, now time.Time, lang string) (*assistantwire.RolePipeline, bool, error) {
 	deadline := time.Now().Add(recoveryWaitMost)
 	for {
 		cur, err := host.Load(ctx, todoID)
@@ -658,11 +650,14 @@ func waitRecoveryOp(ctx context.Context, host RecoverHost, todoID, key string, n
 		if cur == nil {
 			return nil, false, recoveryNotFoundErr(lang)
 		}
-		idx := findRecoveryOp(cur, key)
+		idx := recoveryOpIndex(cur, expected)
 		if idx < 0 {
-			return nil, false, recoveryInProgressErr(lang)
+			return nil, false, recoveryStaleErr(lang)
 		}
 		op := cur.RecoveryOps[idx]
+		if !cur.ArchivedAt.IsZero() && op.Action != assistantwire.RolePipelineRecoveryActionArchive {
+			return nil, false, actionNotAllowedErr(lang)
+		}
 		if !op.Pending {
 			if op.Stale {
 				return cur, false, recoveryStaleErr(lang)
@@ -685,18 +680,25 @@ func waitRecoveryOp(ctx context.Context, host RecoverHost, todoID, key string, n
 
 func recoveryEffectDone(cur *assistantwire.RolePipeline, op assistantwire.RolePipelineRecoveryOp, facts TaskFacts) bool {
 	switch op.Action {
+	case assistantwire.RolePipelineRecoveryActionRetryStage, assistantwire.RolePipelineRecoveryActionUnblock:
+		return cur.Delivery != nil && string(cur.Delivery.Key) == op.EffectKey
 	case assistantwire.RolePipelineRecoveryActionNudgeReceipt:
 		return cur.ReceiptNudge != nil && cur.ReceiptNudge.LastKey == op.EffectKey && !cur.ReceiptNudge.SentAt.IsZero()
 	case assistantwire.RolePipelineRecoveryActionHandoffSupervisor:
 		return cur.HandedOffToSupervisor && cur.Supervisor == op.Supervisor && !cur.HandoffNotifiedAt.IsZero()
 	case assistantwire.RolePipelineRecoveryActionRetryStart:
-		return !facts.StartFailed && !taskFactsClosed(facts)
+		return !factsBlockAuto(facts)
 	}
 	return false
 }
 
 func performRecoverySideEffect(ctx context.Context, host RecoverHost, todoID string, p *assistantwire.RolePipeline,
 	op assistantwire.RolePipelineRecoveryOp, now time.Time, lang string) error {
+	if !op.DeliveredAt.IsZero() && op.DeliveredSession != "" {
+		// The worker may already have reported and advanced the stage. The
+		// original receipt is sufficient to settle its operation.
+		return nil
+	}
 	if !recoveryTargetMatches(p, op) {
 		return errRecoveryStale
 	}
@@ -705,34 +707,52 @@ func performRecoverySideEffect(ctx context.Context, host RecoverHost, todoID str
 	if recoveryEffectDone(p, op, facts) {
 		return nil
 	}
-	if len(op.RetiredSeats) > 0 {
-		host.ReleaseSeats(ctx, todoID, op.RetiredSeats)
-	}
 	switch op.Action {
 	case assistantwire.RolePipelineRecoveryActionArchive:
 		return nil
 	case assistantwire.RolePipelineRecoveryActionRetryStage, assistantwire.RolePipelineRecoveryActionUnblock:
-		if p.State != assistantwire.RolePipelineRunning && p.State != assistantwire.RolePipelineStateRework {
+		bound, _ := StageSessionFor(p, p.Current)
+		if op.DeliveryTarget != nil || bound.MachineID != op.MachineID || bound.SessionID != op.SessionID {
+			// An older manager may have bound a new session without persisting a
+			// receipt. Never turn that ambiguous start into a new send.
 			return errRecoveryStale
 		}
 		if factsBlockAuto(facts) {
+			if op.DecisionResume && !taskFactsClosed(facts) {
+				return ErrConflict
+			}
 			return errRecoveryStale
+		}
+		if op.DecisionResume && facts.SessionActive {
+			return nil
 		}
 		if keyed, ok := host.(KeyedRedispatchHost); ok {
 			return keyed.RedispatchWithKey(ctx, todoID, p, op.EffectKey, now)
 		}
 		return host.Redispatch(ctx, todoID, p, now)
 	case assistantwire.RolePipelineRecoveryActionRetryStart:
-		if taskFactsClosed(facts) || facts.Superseded || facts.Waiting || facts.OwnerHeld || facts.DecisionOpen {
+		if facts.Waiting && !facts.StartFailed && !taskFactsClosed(facts) {
+			// An unavailable task projection is conservatively marked waiting.
+			// It cannot prove that this retry has already reopened the task.
+			return ErrConflict
+		}
+		if taskFactsClosed(facts) || facts.Waiting || facts.OwnerHeld || facts.DecisionOpen ||
+			op.StartFailedAt.IsZero() || !op.StartFailedAt.Equal(facts.StartFailedAt) {
 			return errRecoveryStale
 		}
 		if facts.SessionActive {
 			return actionNotAllowedErr(lang)
 		}
-		if !facts.StartFailed {
-			return nil
+		latest, err := host.Load(ctx, todoID)
+		if err != nil {
+			return err
 		}
-		started, err := host.RetryStart(ctx, todoID)
+		idx := recoveryOpIndex(latest, op)
+		if idx < 0 || !latest.RecoveryOps[idx].Pending || !latest.RecoveryOps[idx].ClaimedAt.Equal(op.ClaimedAt) ||
+			!recoveryTargetMatches(latest, op) || latest.Delivery != nil || latest.PersonalTurn != nil {
+			return errRecoveryStale
+		}
+		started, err := host.RetryStart(ctx, todoID, op.StartFailedAt)
 		if err != nil {
 			return err
 		}
@@ -752,7 +772,7 @@ func performRecoverySideEffect(ctx context.Context, host RecoverHost, todoID str
 		if !p.HandedOffToSupervisor || p.Supervisor == "" || p.Supervisor != op.Supervisor {
 			return errRecoveryStale
 		}
-		return host.NotifySupervisor(ctx, todoID, p, op.EffectKey, op.Note, now)
+		return host.NotifySupervisor(ctx, todoID, p, op.EffectKey, op.Note, op.At)
 	case assistantwire.RolePipelineRecoveryActionSkipReview:
 		return host.SkipReview(ctx, todoID, p, now)
 	default:
@@ -760,63 +780,52 @@ func performRecoverySideEffect(ctx context.Context, host RecoverHost, todoID str
 	}
 }
 
-// finishRecoveryOp validates the claimed operation's target against the current document, runs its side effect once
-// and finalizes the operation. It returns replayed=false only for a fresh operation this call just created.
+// finishRecoveryOp retires the previous seats even if a later retry has already
+// superseded this dispatch. The cleanup receipt survives unrelated dispatch failures.
 func finishRecoveryOp(ctx context.Context, host RecoverHost, todoID, key string, claimed *assistantwire.RolePipeline,
 	now time.Time, lang string, fresh bool) (*assistantwire.RolePipeline, bool, error) {
 	idx := findRecoveryOp(claimed, key)
 	if idx < 0 {
-		return claimed, false, ErrConflict
+		return nil, false, recoveryStaleErr(lang)
 	}
 	op := claimed.RecoveryOps[idx]
-	claimedAt := op.ClaimedAt
-	if !op.Pending {
-		if op.Stale {
-			return claimed, false, recoveryStaleErr(lang)
-		}
-		return claimed, true, nil
-	}
 	cur, err := host.Load(ctx, todoID)
 	if err != nil {
-		releaseRecoveryClaim(ctx, host, todoID, key, claimedAt, now)
+		releaseRecoveryClaim(ctx, host, todoID, op, now, false)
 		return nil, false, err
 	}
-	if cur == nil {
-		releaseRecoveryClaim(ctx, host, todoID, key, claimedAt, now)
-		return nil, false, recoveryNotFoundErr(lang)
+	idx = recoveryOpIndex(cur, op)
+	if idx < 0 || !cur.RecoveryOps[idx].Pending || !cur.RecoveryOps[idx].ClaimedAt.Equal(op.ClaimedAt) {
+		return nil, false, recoveryStaleErr(lang)
 	}
-	facts := host.TaskFacts(ctx, todoID)
-	facts.Lang = lang
-	if !recoveryTargetMatches(cur, op) {
-		markRecoveryStale(ctx, host, todoID, key, claimedAt, now)
-		return cur, false, recoveryStaleErr(lang)
-	}
-	if recoveryEffectDone(cur, op, facts) {
-		latest, cerr := completeRecoveryOp(ctx, host, todoID, key, claimedAt, op, now)
-		if cerr != nil {
-			releaseRecoveryClaim(ctx, host, todoID, key, claimedAt, now)
-			return nil, false, cerr
+	op = cur.RecoveryOps[idx]
+	if len(op.RetiredSeats) > 0 && op.SeatsReleasedAt.IsZero() {
+		err = host.ReleaseSeats(ctx, todoID, op.RetiredSeats)
+		if err == nil {
+			cur, err = updateRecoveryOp(ctx, host, todoID, op, now, func(_ *assistantwire.RolePipeline, current *assistantwire.RolePipelineRecoveryOp) error {
+				current.SeatsReleasedAt = now
+				return nil
+			})
 		}
-		return latest, !fresh, nil
+		if err != nil {
+			releaseRecoveryClaim(ctx, host, todoID, op, now, false)
+			return nil, false, localizeRecoveryError(err, lang)
+		}
+		idx = recoveryOpIndex(cur, op)
+		if idx < 0 {
+			return nil, false, recoveryStaleErr(lang)
+		}
+		op = cur.RecoveryOps[idx]
 	}
 	if err := performRecoverySideEffect(ctx, host, todoID, cur, op, now, lang); err != nil {
-		if errors.Is(err, errRecoveryStale) || errors.Is(err, ErrNotAllowed) {
-			// Target drift or a now-applicable guard means this old operation must never execute against the newer
-			// document.
-			markRecoveryStale(ctx, host, todoID, key, claimedAt, now)
-			if errors.Is(err, errRecoveryStale) {
-				return cur, false, recoveryStaleErr(lang)
-			}
-			return cur, false, localizeRecoveryError(err, lang)
-		}
-		// A transient side-effect failure keeps the operation pending so the same key can resume it.
-		releaseRecoveryClaim(ctx, host, todoID, key, claimedAt, now)
+		stale := errors.Is(err, errRecoveryStale) || errors.Is(err, ErrNotAllowed)
+		releaseRecoveryClaim(ctx, host, todoID, op, now, stale)
 		return nil, false, localizeRecoveryError(err, lang)
 	}
-	latest, err := completeRecoveryOp(ctx, host, todoID, key, claimedAt, op, now)
+	latest, err := completeRecoveryOp(ctx, host, todoID, op, now)
 	if err != nil {
-		releaseRecoveryClaim(ctx, host, todoID, key, claimedAt, now)
-		return nil, false, err
+		releaseRecoveryClaim(ctx, host, todoID, op, now, false)
+		return nil, false, localizeRecoveryError(err, lang)
 	}
 	return latest, !fresh, nil
 }
@@ -837,6 +846,8 @@ func Recover(ctx context.Context, host RecoverHost, todoID string, in assistantw
 		key = string(proto.NewStartIdempotencyKey(now))
 	}
 	fresh := false
+	var original time.Time
+	var observed *assistantwire.RolePipelineRecoveryOp
 	for attempt := 0; attempt < 32; attempt++ {
 		p, err := host.Load(ctx, todoID)
 		if err != nil {
@@ -845,8 +856,18 @@ func Recover(ctx context.Context, host RecoverHost, todoID string, in assistantw
 		if p == nil {
 			return nil, false, recoveryNotFoundErr(lang)
 		}
+		if attempt == 0 {
+			original = p.CreatedAt
+		}
+		if !p.CreatedAt.Equal(original) || observed != nil && recoveryOpIndex(p, *observed) < 0 {
+			return nil, false, recoveryStaleErr(lang)
+		}
+		if !p.ArchivedAt.IsZero() && in.Action != assistantwire.RolePipelineRecoveryActionArchive {
+			return nil, false, actionNotAllowedErr(lang)
+		}
 		if idx := findRecoveryOp(p, key); idx >= 0 {
 			op := p.RecoveryOps[idx]
+			observed = &op
 			if op.Action != in.Action {
 				return nil, false, actionNotAllowedErr(lang)
 			}
@@ -857,16 +878,16 @@ func Recover(ctx context.Context, host RecoverHost, todoID string, in assistantw
 				return p, true, nil
 			}
 			if claimReady(op, now) {
-				claimed, cerr := claimRecoveryOp(ctx, host, todoID, key, now)
+				claimed, cerr := claimRecoveryOp(ctx, host, todoID, op, now)
 				if errors.Is(cerr, ErrConflict) {
 					continue
 				}
 				if cerr != nil {
-					return nil, false, cerr
+					return nil, false, localizeRecoveryError(cerr, lang)
 				}
 				return finishRecoveryOp(ctx, host, todoID, key, claimed, now, lang, fresh)
 			}
-			cur, done, werr := waitRecoveryOp(ctx, host, todoID, key, now, lang)
+			cur, done, werr := waitRecoveryOp(ctx, host, todoID, op, now, lang)
 			if werr != nil {
 				return nil, false, werr
 			}
@@ -895,7 +916,7 @@ func Recover(ctx context.Context, host RecoverHost, todoID string, in assistantw
 		op := newRecoveryOp(next, in, res, oldSeats, now)
 		op.Key = key
 		recordPendingRecovery(next, op)
-		saved, serr := host.Save(ctx, next, next.Revision, now)
+		_, serr := host.Save(ctx, next, next.Revision, now)
 		if errors.Is(serr, ErrConflict) {
 			continue
 		}
@@ -903,24 +924,15 @@ func Recover(ctx context.Context, host RecoverHost, todoID string, in assistantw
 			return nil, false, serr
 		}
 		fresh = true
-		_ = saved
-		continue
+		observed = &op
 	}
 	return nil, false, recoveryInProgressErr(lang)
-}
-
-// SupervisorSignalResult reports whether the supervisor signal was queued (or already told) as a recovery error.
-func SupervisorSignalResult(queued bool) error {
-	if queued {
-		return nil
-	}
-	return ErrSupervisorNotify
 }
 
 // SkipReviewAllowed reports whether a pipeline can have its review skipped: a genuine passed completion or an
 // honestly accepted unpassed closure, never an archived or still-open document.
 func SkipReviewAllowed(p *assistantwire.RolePipeline) bool {
-	return p != nil && (p.State == assistantwire.RolePipelineCompleted ||
+	return p != nil && p.ArchivedAt.IsZero() && (p.State == assistantwire.RolePipelineCompleted ||
 		p.State == assistantwire.RolePipelineCancelled && p.ClosedReason == assistantwire.RolePipelineClosedTaskAccepted)
 }
 
@@ -932,14 +944,24 @@ func ReconcileRecovery(ctx context.Context, host RecoverHost, todoID string, now
 		return err
 	}
 	var errs []error
-	for _, op := range append([]assistantwire.RolePipelineRecoveryOp(nil), p.RecoveryOps...) {
+	if len(p.RetiredSeats) > 0 {
+		if _, err := reconcileRetiredSeats(ctx, host, todoID, p, now); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	for _, op := range p.RecoveryOps {
 		if !op.Pending || op.Stale {
 			continue
 		}
 		if !claimReady(op, now) {
 			continue
 		}
-		if _, _, err := Recover(ctx, host, todoID, assistantwire.RolePipelineRecoverRequest{Action: op.Action, IdempotencyKey: op.Key}, now); err != nil {
+		claimed, err := claimRecoveryOp(ctx, host, todoID, op, now)
+		if err != nil {
+			errs = append(errs, localizeRecoveryError(err, host.Lang(ctx)))
+			continue
+		}
+		if _, _, err := finishRecoveryOp(ctx, host, todoID, op.Key, claimed, now, host.Lang(ctx), false); err != nil {
 			errs = append(errs, err)
 		}
 	}

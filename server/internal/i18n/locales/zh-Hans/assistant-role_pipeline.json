@@ -32,5 +32,7 @@
   "err_turn_active": "该阶段的个人 Agent 回合正在执行中。",
   "err_supervisor_notify_failed": "无法通知主管，请确认监督功能已开启后重试。",
   "err_conflict": "协作流水线已发生变化或无法完成该操作。请刷新后重试。",
-  "err_recovery_failed": "恢复操作未能完成。请确认电脑已连接后重试。"
+  "err_recovery_failed": "恢复操作未能完成。请确认电脑已连接后重试。",
+  "reason_pending_review_unconfirmed": "工作正在等待审核，最后一个阶段尚无确认结果。",
+  "err_off": "请先开启协作角色，再使用此流水线。"
 }

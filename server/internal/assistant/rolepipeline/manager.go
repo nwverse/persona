@@ -17,11 +17,8 @@ import (
 // ManagerHost is the manager side of stage dispatch, review synchronization and hot swapping. The root package
 // implements these narrow operations with its Service; the stage routing logic stays in this component.
 type ManagerHost interface {
-	On(ctx context.Context) bool
-	Load(ctx context.Context, todoID string) (*assistantwire.RolePipeline, error)
+	ResumeHost
 	LoadReadOnly(ctx context.Context, todoID string) (*assistantwire.RolePipeline, error)
-	Save(ctx context.Context, p *assistantwire.RolePipeline, expected int64, now time.Time) (*assistantwire.RolePipeline, error)
-	Logf(format string, args ...any)
 	Title(todoID string) string
 	Notes(todoID string) string
 	Lang(ctx context.Context) string
@@ -42,7 +39,7 @@ type ManagerHost interface {
 	MaxReworkRounds(ctx context.Context) int
 	Connector() Connector
 	BeginPersonal(ctx context.Context, todoID string, p *assistantwire.RolePipeline) (*assistantwire.RolePipeline, error)
-	ParallelDispatch(ctx context.Context, todoID string, stageIndex int)
+	ParallelDispatch(ctx context.Context, todoID string, p *assistantwire.RolePipeline)
 	ResumePlan(ctx context.Context, todoID string, p *assistantwire.RolePipeline)
 	MarkReviewState(ctx context.Context, todoID string, p *assistantwire.RolePipeline, now time.Time) error
 }
@@ -118,16 +115,16 @@ func MarshalReviewWrite(commit *ReviewCommit, next *assistantwire.RolePipeline, 
 
 // CheckPreflightRework validates a supervisor rework against an existing pipeline before any review ledger or feed
 // write. It is strictly read-only: no cache write, seat settlement or timer is started.
-func CheckPreflightRework(ctx context.Context, h ManagerHost, todoID, note string, checks []assistantwire.ReviewCheck, now time.Time) error {
+func CheckPreflightRework(ctx context.Context, h ManagerHost, todoID, note string, checks []assistantwire.ReviewCheck, now time.Time) (bool, error) {
 	if !h.On(ctx) {
-		return nil
+		return false, nil
 	}
 	p, err := h.LoadReadOnly(ctx, todoID)
 	if err != nil {
-		return fmt.Errorf("read the collaboration pipeline: %w", err)
+		return false, fmt.Errorf("read the collaboration pipeline: %w", err)
 	}
 	plan := PlanTaskReview(p, "rework", note, checks, "", now)
-	return plan.RefusalError()
+	return plan.Sync.Rerouted, plan.RefusalError()
 }
 
 // PreflightUserCheckFeedback validates owner feedback on a user_check task against the collaboration pipeline before
@@ -436,6 +433,9 @@ func HotSwap(ctx context.Context, host RouteHost, todoID string, in assistantwir
 		if p == nil {
 			return nil, ErrNotFound
 		}
+		if !p.ArchivedAt.IsZero() {
+			return nil, actionNotAllowedErr(lang)
+		}
 		facts := host.TaskFacts(ctx, todoID)
 		targetIdx := p.Current
 		if in.StageIndex > 0 || in.StageIndex == 0 && len(p.Stages) > 0 && p.Current == 0 {
@@ -456,26 +456,10 @@ func HotSwap(ctx context.Context, host RouteHost, todoID string, in assistantwir
 				if swap.HandoffSent || swap.StageIndex != p.Current {
 					return p, nil
 				}
-				// A recorded swap whose dispatch never completed must actually dispatch again (or report the failure)
-				// rather than reporting success just because the request key exists.
-				if p.State != assistantwire.RolePipelineRunning && p.State != assistantwire.RolePipelineStateRework {
-					return nil, localizedErr(ErrConflict, lang, "assistant-role_pipeline.err_conflict")
-				}
 				if factsBlockAuto(facts) {
 					return nil, actionNotAllowedErr(lang)
 				}
-				if p.Delivery != nil {
-					return nil, localizedErr(ErrConflict, lang, "assistant-role_pipeline.err_conflict")
-				}
-				if !p.HandedOffToSupervisor && p.ArchivedAt.IsZero() {
-					if err := host.Dispatch(ctx, todoID, p); err != nil {
-						return p, err
-					}
-					if cur, lerr := host.Load(ctx, todoID); lerr == nil && cur != nil {
-						return cur, nil
-					}
-				}
-				return p, nil
+				return dispatchHotSwap(ctx, host, todoID, p, i)
 			}
 		}
 		if factsBlockAuto(facts) {
@@ -489,6 +473,16 @@ func HotSwap(ctx context.Context, host RouteHost, todoID string, in assistantwir
 			return nil, err
 		}
 		if !changed {
+			if idx == p.Current && p.Stages[idx].PersonalAgent == nil {
+				for i := len(p.HotSwaps) - 1; i >= 0; i-- {
+					if swap := p.HotSwaps[i]; swap.StageIndex == idx {
+						if !swap.HandoffSent && swap.ToRole == in.Role {
+							return dispatchHotSwap(ctx, host, todoID, p, i)
+						}
+						break
+					}
+				}
+			}
 			return p, nil
 		}
 		stage := &p.Stages[idx]
@@ -516,17 +510,56 @@ func HotSwap(ctx context.Context, host RouteHost, todoID string, in assistantwir
 		if err != nil {
 			return nil, err
 		}
-		if idx == saved.Current && (saved.State == assistantwire.RolePipelineRunning || saved.State == assistantwire.RolePipelineStateRework) {
-			if err := host.Dispatch(ctx, todoID, saved); err != nil {
-				return saved, err
-			}
-			if cur, lerr := host.Load(ctx, todoID); lerr == nil && cur != nil {
-				saved = cur
-			}
+		if idx == saved.Current {
+			return dispatchHotSwap(ctx, host, todoID, saved, len(saved.HotSwaps)-1)
 		}
 		return saved, nil
 	}
 	return nil, ErrConflict
+}
+
+// An ordinary stage can wait for its first worker. A current-role switch
+// succeeds only once this handoff was sent or durably claimed.
+func dispatchHotSwap(ctx context.Context, host RouteHost, todoID string, p *assistantwire.RolePipeline, index int) (*assistantwire.RolePipeline, error) {
+	swap := p.HotSwaps[index]
+	if !delivering(p) || handoffClaimed(p) || p.Stages[p.Current].Role != swap.ToRole {
+		return p, ErrConflict
+	}
+	for _, newer := range p.HotSwaps[index+1:] {
+		if newer.StageIndex == swap.StageIndex {
+			return p, ErrConflict
+		}
+	}
+	if p.Delivery != nil {
+		if p.Delivery.Target.StageIndex == swap.StageIndex && !p.Delivery.Target.At.Before(swap.At) {
+			return p, nil
+		}
+		return p, ErrConflict
+	}
+	if err := host.Dispatch(ctx, todoID, p); err != nil {
+		return p, err
+	}
+	cur, err := host.Load(ctx, todoID)
+	if err != nil {
+		return p, err
+	}
+	if cur == nil || !cur.ArchivedAt.IsZero() || !cur.CreatedAt.Equal(p.CreatedAt) {
+		return p, ErrConflict
+	}
+	for i := len(cur.HotSwaps) - 1; i >= 0; i-- {
+		got := cur.HotSwaps[i]
+		if got.StageIndex != swap.StageIndex {
+			continue
+		}
+		if got.RequestKey != swap.RequestKey || !got.At.Equal(swap.At) || got.ToRole != swap.ToRole {
+			return cur, ErrConflict
+		}
+		if got.HandoffSent || sameStageRound(p, cur) && cur.Delivery != nil && cur.Delivery.Target.StageIndex == swap.StageIndex && !cur.Delivery.Target.At.Before(swap.At) {
+			return cur, nil
+		}
+		break
+	}
+	return cur, localizedErr(ErrConflict, host.Lang(ctx), "assistant-role_pipeline.err_no_runner")
 }
 
 // hotSwapMatches reports whether a recorded hot swap is the exact same request (stage, role, runtime, model and
@@ -588,7 +621,10 @@ func CreateDocumentOnly(ctx context.Context, h ManagerHost, todoID, title string
 	if err != nil {
 		return nil, err
 	}
-	if prev != nil && prev.State != assistantwire.RolePipelineCancelled && (prev.Delivery != nil || len(prev.Attempts) > 0 || prev.PersonalTurn != nil) {
+	if prev != nil && (prev.Delivery != nil || HasPendingRecovery(prev) || PendingParallelStarts(prev)) {
+		return nil, ErrConflict
+	}
+	if prev != nil && prev.State != assistantwire.RolePipelineCancelled && (len(prev.Attempts) > 0 || prev.PersonalTurn != nil) {
 		return nil, fmt.Errorf("%w: it already has receipts; cancel it first", ErrConflict)
 	}
 	p, err := Normalize(todoID, cmpOr(in.Title, title), in, h.MaxReworkRounds(ctx), now, h.CollaborationRoles(ctx))
@@ -648,8 +684,7 @@ func DispatchStage(ctx context.Context, h ManagerHost, todoID string, p *assista
 		return nil
 	}
 	if len(p.Stages[p.Current].ParallelRoles) > 0 {
-		h.ParallelDispatch(ctx, todoID, p.Current)
-		return nil
+		return queueParallel(ctx, h, todoID, p, time.Now())
 	}
 	if PersonalStage(p) {
 		if _, err := h.BeginPersonal(ctx, todoID, p); err != nil {
@@ -700,18 +735,7 @@ func RedispatchStageWithKey(ctx context.Context, h ManagerHost, todoID string, p
 		return ErrConflict
 	}
 	if len(p.Stages[p.Current].ParallelRoles) > 0 {
-		if key != "" {
-			generation := p.Stages[p.Current].VerifyGeneration
-			h.ParallelDispatch(ctx, todoID, p.Current)
-			// ParallelDispatch is asynchronous; verify the round actually claimed its generation.
-			if cur, err := h.Load(ctx, todoID); err != nil || cur == nil || cur.State != assistantwire.RolePipelineRunning && cur.State != assistantwire.RolePipelineStateRework ||
-				cur.Current != p.Current || cur.Stages[cur.Current].VerifyGeneration != generation && cur.Stages[cur.Current].VerifyGeneration != generation+1 {
-				return localizedErr(ErrConflict, h.Lang(ctx), "assistant-role_pipeline.err_no_runner")
-			}
-			return nil
-		}
-		h.ParallelDispatch(ctx, todoID, p.Current)
-		return nil
+		return queueParallel(ctx, h, todoID, p, now)
 	}
 	if PersonalStage(p) {
 		if p.PersonalTurn != nil {
@@ -777,7 +801,8 @@ func ApplyPipelineReceipt(ctx context.Context, h ManagerHost, todoID string, in 
 	return saved, decision, nil
 }
 
-// ProducerStage records the active producer before parallel seats release it, so rework follows this checkout.
+// ProducerStage reads the producer. Its binding is committed with the seat
+// start keys so a late dispatch cannot change a replacement document.
 func ProducerStage(ctx context.Context, h ManagerHost, todoID string, p *assistantwire.RolePipeline) (assistantwire.RolePipelineStageSession, bool) {
 	machine, session, agent, cwd, linked := h.Agent(todoID)
 	if !linked {
@@ -786,20 +811,28 @@ func ProducerStage(ctx context.Context, h ManagerHost, todoID string, p *assista
 	ref := LiveStageSession(p, assistantwire.RolePipelineMachineID(machine), assistantwire.RolePipelineSessionID(session), agent, cwd)
 	ref.StageIndex = PreviousProducingStage(p, p.Current)
 	ref.ReadOnly, ref.Worktree = p.Stages[ref.StageIndex].ReadOnly, p.Stages[ref.StageIndex].Worktree
-	if ref.MachineID != "" && ref.Cwd != "" {
-		BindSessionOperation(ctx, h, todoID, ref, time.Now())
-	}
 	return ref, true
 }
 
 // StartSeatWorker starts one parallel verification seat on the locked upstream commit.
 func StartSeatWorker(ctx context.Context, h ManagerHost, todoID string, p *assistantwire.RolePipeline, stage assistantwire.RolePipelineStage, ref assistantwire.RolePipelineStageSession, head string) (proto.Session, error) {
+	seat := findSeat(p, p.Current, stage.Role)
+	if seat == nil || seat.StartKey == "" || seat.MachineID != ref.MachineID {
+		return proto.Session{}, ErrConflict
+	}
 	prompt := VerifySeatMessage(p, p.Current, string(stage.Kind), stage.Role, head, h.Lang(ctx))
 	resolved, pick, err := h.ResolveLaunch(ctx, todoID, WorkerDraft(p, stage, string(ref.MachineID), ref.Cwd), nil)
 	if err != nil {
 		return proto.Session{}, err
 	}
-	c, err := h.StartWorker(ctx, todoID, resolved, pick, nil, prompt, h.Title(todoID)+" · "+string(stage.Role), "")
+	current, err := h.Load(ctx, todoID)
+	if err != nil || !sameParallelSeat(p, current, stage.Role) || !h.On(ctx) {
+		return proto.Session{}, errSeatStartPending
+	}
+	c, err := h.StartWorker(ctx, todoID, resolved, pick, nil, prompt, h.Title(todoID)+" · "+string(stage.Role), seat.StartKey)
+	if h.Unknown(err) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return proto.Session{}, errSeatStartPending
+	}
 	c.Agent = cmpOr(c.Agent, resolved.Runtime)
 	return c, err
 }

@@ -2,11 +2,43 @@ package rolepipeline
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
+
+func TestReplacementWaitsForCancelledAndArchivedCleanup(t *testing.T) {
+	now := time.Now()
+	for _, reason := range []string{"delivery", "archive delivery", "retired seat", "recovery"} {
+		t.Run(reason, func(t *testing.T) {
+			prev := testPipeline(t, 2)
+			prev.State = assistantwire.RolePipelineCancelled
+			switch reason {
+			case "archive delivery":
+				prev.ArchivedAt = now
+				fallthrough
+			case "delivery":
+				prev.Delivery = &assistantwire.RoleStageDelivery{Key: "start"}
+			case "retired seat":
+				prev.RetiredSeats = []assistantwire.RolePipelineVerifySeat{{MachineID: "box", SessionID: "old"}}
+			case "recovery":
+				prev.RecoveryOps = []assistantwire.RolePipelineRecoveryOp{{Pending: true}}
+			}
+			h := &managerHostAdapter{
+				LoadFn: func(context.Context, string) (*assistantwire.RolePipeline, error) { return Clone(prev), nil },
+				SaveFn: func(context.Context, *assistantwire.RolePipeline, int64, time.Time) (*assistantwire.RolePipeline, error) {
+					t.Fatal("overwrote a pending cleanup")
+					return nil, nil
+				},
+			}
+			if _, err := CreateDocumentOnly(t.Context(), h, string(prev.TodoID), "replacement", assistantwire.RolePipelineStartRequest{Stages: prev.Stages}, now); !errors.Is(err, ErrConflict) {
+				t.Fatalf("replacement returned %v", err)
+			}
+		})
+	}
+}
 
 type dispatchTestHost struct {
 	ManagerHost

@@ -666,10 +666,10 @@ describe("Blind-spot fixes", () => {
 
 
 describe("Blocked pipeline projection", () => {
-  it("renders blocked pipelines as orange attention with last_finding, never Needs you", () => {
+  it("renders blocked pipelines as orange attention with a localized reason", () => {
     Object.assign(getState(), {
       todos: [makeTodo("t-blocked", "Blocked pipeline", makeSummary({
-        state: "needs_user", effective_state: "blocked", current: 1, last_finding: "This workspace isn't in a Git repository",
+        state: "needs_user", effective_state: "blocked", current: 1, last_finding: "main.go:12", human_reason: "This stage needs attention.",
         stages: [
           { id: rolePipelineStageID("investigate"), kind: "investigate", role: collaborationRoleSlug("@codeinsight"), done: true },
           { id: rolePipelineStageID("implement"), kind: "implement", role: collaborationRoleSlug("@dev"), current: true },
@@ -683,7 +683,8 @@ describe("Blocked pipeline projection", () => {
     expect(label).not.toContain("需要你决定");
     expect(host.querySelector("[data-pipeline-dock-capsule]")?.className).toContain("bg-orange-tint");
     renderDock({ mode: "panel", open: true });
-    expect(host.querySelector("[data-pipeline-dock-pulse]")?.textContent).toContain("This workspace isn't in a Git repository");
+    expect(host.querySelector("[data-pipeline-dock-pulse]")?.textContent).toContain("This stage needs attention.");
+    expect(host.textContent).not.toContain("main.go:12");
     expect(host.textContent).not.toContain("需要你决定");
     expect(host.querySelector('[data-dock-stage="1"]')?.textContent).toContain("!");
     expect(host.querySelector("[data-pipeline-dock-panel='single']")?.textContent).toContain("编排受阻");

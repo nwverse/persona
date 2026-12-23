@@ -11,10 +11,12 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/kernel"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -161,6 +163,8 @@ func TestPipelineRecoverNudgeSkipReviewArchiveAndCancel(t *testing.T) {
 	hub := &roleTestHub{}
 	svc, _, st := newReviewService(t, hub)
 	id := createReviewTodo(t, svc, "Recover actions")
+	hub.setSessions([]proto.Session{{MachineID: "server", SessionID: "sess_" + id, State: proto.StateIdle, Status: "idle"}})
+	linkReviewAgent(t, svc, id, "server", "sess_"+id)
 	doc := blockedPipeline(t, id, now)
 	doc.State = assistantwire.RolePipelineNeedsUser
 	doc.ReceiptNudge = &assistantwire.RolePipelineReceiptNudge{StageIndex: 2, Round: 1, Count: 2, Max: 2, Escalated: true, PriorState: assistantwire.RolePipelineRunning}
@@ -267,10 +271,23 @@ func TestPipelineHotSwapResumesBlockedAndCancelRefusesCompleted(t *testing.T) {
 	now := time.Now().UTC()
 	hub := &roleTestHub{}
 	svc, _, st := newReviewService(t, hub)
+	noWorker := createReviewTodo(t, svc, "Hot swap without a worker")
+	unbound := blockedPipeline(t, noWorker, now)
+	unbound.StageSessions = nil
+	st.seedPipeline(t, noWorker, unbound)
+	for range 2 {
+		swap := pipelinePost(t, svc, noWorker, "hot-swap", `{"role":"@dev","expected_revision":1,"idempotency_key":"swap-no-worker"}`)
+		if swap.Code != http.StatusConflict || len(hub.sent()) != 0 || st.pipelineRevision(noWorker) != 2 {
+			t.Fatalf("no-worker hot swap = %d %s, sends=%+v", swap.Code, swap.Body, hub.sent())
+		}
+	}
 	id := createReviewTodo(t, svc, "Hot swap a blocked pipeline")
+	session := "sess_" + id
+	hub.setSessions([]proto.Session{{MachineID: "server", SessionID: session, Agent: "claude", Cwd: "/code", State: proto.StateIdle, Status: "idle"}})
+	linkReviewAgent(t, svc, id, "server", session)
 	doc := blockedPipeline(t, id, now)
 	doc.State = assistantwire.RolePipelineNeedsUser
-	doc.StageSessions = nil
+	doc.StageSessions[0].Cwd, doc.StageSessions[0].Agent = "/code", "claude"
 	doc.ReceiptNudge = &assistantwire.RolePipelineReceiptNudge{StageIndex: 2, Round: 1, Count: 2, Max: 2, Escalated: true, PriorState: assistantwire.RolePipelineRunning}
 	st.seedPipeline(t, id, doc)
 	stale := pipelinePost(t, svc, id, "hot-swap", `{"role":"@dev","expected_revision":99}`)
@@ -281,13 +298,25 @@ func TestPipelineHotSwapResumesBlockedAndCancelRefusesCompleted(t *testing.T) {
 	var swapped assistantwire.RolePipelineResponse
 	if err := json.Unmarshal(swap.Body.Bytes(), &swapped); err != nil || swap.Code != http.StatusOK || swapped.Pipeline == nil ||
 		swapped.Pipeline.State != assistantwire.RolePipelineRunning || swapped.Pipeline.ReceiptNudge != nil ||
-		len(swapped.Pipeline.HotSwaps) != 1 || swapped.Pipeline.HotSwaps[0].FromRole != "@review" || swapped.Pipeline.HotSwaps[0].ToRole != "@dev" {
+		len(swapped.Pipeline.HotSwaps) != 1 || swapped.Pipeline.HotSwaps[0].FromRole != "@review" || swapped.Pipeline.HotSwaps[0].ToRole != "@dev" || !swapped.Pipeline.HotSwaps[0].HandoffSent {
 		t.Fatalf("hot-swap blocked = %d %s", swap.Code, swap.Body.String())
+	}
+	if sent := hub.sent(); len(sent) != 1 || sent[0].SessionID != session || sent[0].ClientMsgID == "" || !strings.Contains(sent[0].Text, "@dev") {
+		t.Fatalf("expected one handoff to the selected role: %+v", sent)
 	}
 	rev := st.pipelineRevision(id)
 	again := pipelinePost(t, svc, id, "hot-swap", `{"role":"@dev","expected_revision":1,"idempotency_key":"swap-1"}`)
-	if again.Code != http.StatusOK || st.pipelineRevision(id) != rev || strings.Count(again.Body.String(), `"request_key"`) != 1 {
+	if again.Code != http.StatusOK || st.pipelineRevision(id) != rev || strings.Count(again.Body.String(), `"request_key"`) != 1 || len(hub.sent()) != 1 {
 		t.Fatalf("hot-swap replay wrote again: %d %s rev=%d", again.Code, again.Body.String(), st.pipelineRevision(id))
+	}
+	archiveSwap := recoverPost(t, svc, id, `{"action":"archive","idempotency_key":"archive-swap"}`)
+	if archiveSwap.Code != http.StatusOK {
+		t.Fatalf("archive after hot-swap = %d %s", archiveSwap.Code, archiveSwap.Body)
+	}
+	archivedRevision := st.pipelineRevision(id)
+	replay := pipelinePost(t, svc, id, "hot-swap", `{"role":"@dev","idempotency_key":"swap-1"}`)
+	if replay.Code != http.StatusConflict || st.pipelineRevision(id) != archivedRevision || len(hub.sent()) != 1 {
+		t.Fatalf("archived hot-swap replay = %d %s", replay.Code, replay.Body)
 	}
 
 	// Swapping a future stage does not clear the current block or reminder.
@@ -521,6 +550,57 @@ func (s *roleStore) supervisionStateForTest(id string) string {
 	return ""
 }
 
+type handoffMessage struct {
+	SessionID string `json:"session_id"`
+	OnceID    string `json:"once_id"`
+	Text      string `json:"text"`
+}
+
+// The supervisor receives assistant.send, independently of the stage worker's session.send.
+type handoffHub struct {
+	*roleTestHub
+	durable       bool
+	notifications []handoffMessage
+	transcript    []proto.Item
+}
+
+func newHandoffHub(durable bool, workers ...proto.Session) *handoffHub {
+	h := &handoffHub{roleTestHub: &roleTestHub{}, durable: durable}
+	h.setSessions(append(workers, proto.Session{MachineID: "server", SessionID: "conv1", Assistant: true, Agent: "claude", Cwd: "/work", State: proto.StateIdle, Status: proto.StatusIdle}))
+	return h
+}
+
+func (h *handoffHub) DeviceCall(ctx context.Context, p assistant.DeviceCall) (json.RawMessage, error) {
+	if p.Method != assistantwire.DeviceAssistantSend && p.Method != assistantwire.DeviceSessionItems {
+		return h.roleTestHub.DeviceCall(ctx, p)
+	}
+	var msg handoffMessage
+	if err := json.Unmarshal(p.Params, &msg); err != nil {
+		return nil, err
+	}
+	if msg.SessionID != "conv1" || p.Device != "server" {
+		return h.roleTestHub.DeviceCall(ctx, p)
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if p.Method == assistantwire.DeviceSessionItems {
+		return json.Marshal(map[string]any{"items": h.transcript})
+	}
+	h.notifications = append(h.notifications, msg)
+	if !h.durable && len(h.transcript) == 0 {
+		// Another handoff can have identical text. Without the relay envelope
+		// it cannot confirm this operation, even inside the same time window.
+		h.transcript = []proto.Item{{Role: "user", Kind: proto.KindText, TS: time.Now(), Text: agentdelivery.RelayWords(msg.Text)}}
+	}
+	return json.Marshal(map[string]any{"session_id": msg.SessionID, "queued": true, "queued_durable": h.durable})
+}
+
+func (h *handoffHub) sentToSupervisor() []handoffMessage {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return append([]handoffMessage(nil), h.notifications...)
+}
+
 func TestPipelineRecoverHandoffNotifiesSupervisorAndSkipReviewSettlesLedger(t *testing.T) {
 	ctx := context.Background()
 	now := time.Now().UTC()
@@ -540,7 +620,7 @@ func TestPipelineRecoverHandoffNotifiesSupervisorAndSkipReviewSettlesLedger(t *t
 	skipDoc := pendingReviewPipeline(t, skipID, now, false)
 	rawHo, _ := json.Marshal(ho)
 	rawSkip, _ := json.Marshal(skipDoc)
-	hub := &roleTestHub{}
+	hub := newHandoffHub(true)
 	st := newRoleStore(todos, nil, map[string][]byte{"t_handoff": rawHo, "t_skip": rawSkip})
 	st.MemStore = mem
 	st.supRows = []db.TodoSupervisionRow{
@@ -564,6 +644,16 @@ func TestPipelineRecoverHandoffNotifiesSupervisorAndSkipReviewSettlesLedger(t *t
 		handOut.Summary.Handler == nil || handOut.Summary.Handler.Kind != assistantwire.RolePipelineHandlerKindSupervisor ||
 		handOut.Summary.Handler.SessionID != "conv1" {
 		t.Fatalf("handoff = %d %s", hand.Code, hand.Body.String())
+	}
+	sent := hub.sentToSupervisor()
+	if len(sent) != 1 || sent[0].OnceID == "" || prompts.RelayMessageID(sent[0].Text) != sent[0].OnceID ||
+		!strings.Contains(sent[0].Text, "please take over") {
+		t.Fatalf("supervisor did not receive a uniquely identified handoff: %+v", sent)
+	}
+	replayed := recoverPost(t, svc, "t_handoff", `{"action":"handoff_supervisor","idempotency_key":"hand-1"}`)
+	if again := hub.sentToSupervisor(); replayed.Code != http.StatusOK || !strings.Contains(replayed.Body.String(), `"replayed":true`) ||
+		len(again) != 1 || again[0].OnceID != sent[0].OnceID {
+		t.Fatalf("handoff replay: %d %s, sends %+v", replayed.Code, replayed.Body, again)
 	}
 	skipDetail := todoDetailJSON(t, svc, "t_skip")
 	skipRP, _ := skipDetail["role_pipeline"].(map[string]any)
@@ -745,7 +835,11 @@ func TestPipelineHandoffNotificationFailureDefersAndRetries(t *testing.T) {
 	st := newRoleStore(todos, nil, map[string][]byte{"t_handoff_off": raw})
 	st.MemStore = mem
 	st.supRows = []db.TodoSupervisionRow{{TodoID: "t_handoff_off", Supervisor: "conv1", State: "", Reviews: json.RawMessage("[]"), UpdatedAt: now}}
-	svc := assistant.New(assistant.Options{Hub: &roleTestHub{}, Store: func() assistant.Store { return st }, Logf: func(string, ...any) {}, Modules: kernel.Builtin(), ID: "assistant"})
+	hub := newHandoffHub(false)
+	newService := func() *assistant.Service {
+		return assistant.New(assistant.Options{Hub: hub, Store: func() assistant.Store { return st }, Logf: t.Logf, Modules: kernel.Builtin(), ID: "assistant"})
+	}
+	svc := newService()
 	put := httptest.NewRequest(http.MethodPut, "/api/v1/assistant", strings.NewReader(`{"collaboration_roles":true,"tasks_kernel":true,"auto_supervision_mode":"off"}`))
 	put.Header.Set(assistantwire.ManagerHeader, "assistant")
 	put.Header.Set(assistantwire.RoleHeader, "full")
@@ -755,7 +849,7 @@ func TestPipelineHandoffNotificationFailureDefersAndRetries(t *testing.T) {
 		t.Fatalf("enable settings: %d %s", putW.Code, putW.Body.String())
 	}
 	failed := recoverPost(t, svc, "t_handoff_off", `{"action":"handoff_supervisor","note":"take over","idempotency_key":"hand-off-1"}`)
-	if failed.Code == http.StatusOK || !strings.Contains(failed.Body.String(), `"code":"pipeline_notify_failed"`) {
+	if failed.Code == http.StatusOK || len(hub.sentToSupervisor()) != 0 || !strings.Contains(failed.Body.String(), `"code":"pipeline_notify_failed"`) {
 		t.Fatalf("suppressed handoff = %d %s", failed.Code, failed.Body.String())
 	}
 	doc := st.pipelineDocumentForTest(t, "t_handoff_off")
@@ -770,7 +864,25 @@ func TestPipelineHandoffNotificationFailureDefersAndRetries(t *testing.T) {
 	if enableW.Code != http.StatusOK {
 		t.Fatalf("enable supervision: %d %s", enableW.Code, enableW.Body.String())
 	}
-	retry := recoverPost(t, svc, "t_handoff_off", `{"action":"handoff_supervisor","note":"take over","idempotency_key":"hand-off-1"}`)
+	// A queue held only in memory cannot confirm the receiver's delivery.
+	const request = `{"action":"handoff_supervisor","note":"take over","idempotency_key":"hand-off-1"}`
+	unconfirmed := recoverPost(t, svc, "t_handoff_off", request)
+	doc = st.pipelineDocumentForTest(t, "t_handoff_off")
+	sent := hub.sentToSupervisor()
+	if unconfirmed.Code == http.StatusOK || !strings.Contains(unconfirmed.Body.String(), `"code":"pipeline_notify_failed"`) ||
+		!doc.HandoffNotifiedAt.IsZero() || len(doc.RecoveryOps) != 1 || !doc.RecoveryOps[0].Pending ||
+		len(sent) != 1 || sent[0].OnceID == "" || prompts.RelayMessageID(sent[0].Text) != sent[0].OnceID {
+		t.Fatalf("unconfirmed handoff: %d %s, ops %+v, sends %+v", unconfirmed.Code, unconfirmed.Body, doc.RecoveryOps, sent)
+	}
+	// The envelope becomes visible after the uncertain send. The replacement manager
+	// must reconcile it before trying another send under the same operation.
+	hub.mu.Lock()
+	hub.transcript = []proto.Item{{Role: "user", Kind: proto.KindText, TS: time.Now(), Text: sent[0].Text}}
+	hub.mu.Unlock()
+	retry := recoverPost(t, newService(), "t_handoff_off", request)
+	if again := hub.sentToSupervisor(); len(again) != 1 || again[0].OnceID != sent[0].OnceID {
+		t.Fatalf("confirmed handoff resent after restart: %+v", again)
+	}
 	var out assistantwire.RolePipelineResponse
 	if err := json.Unmarshal(retry.Body.Bytes(), &out); err != nil || retry.Code != http.StatusOK || out.Pipeline == nil ||
 		out.Pipeline.HandoffNotifiedAt.IsZero() || len(out.Pipeline.RecoveryOps) != 1 || out.Pipeline.RecoveryOps[0].Pending ||
@@ -817,8 +929,7 @@ func TestRolePipelineReworkBoundarySequenceCombined(t *testing.T) {
 		{TodoID: "t_hand", Supervisor: "conv1", State: "", Reviews: json.RawMessage("[]"), UpdatedAt: now},
 		{TodoID: "t_skip", Supervisor: "conv1", State: "pending_review", Reviews: json.RawMessage("[]"), UpdatedAt: now},
 	}
-	hub := &roleTestHub{}
-	hub.setSessions([]proto.Session{{MachineID: "server", SessionID: "sess_bound", Title: "Stage", Cwd: "/code", Agent: "claude", State: proto.StateIdle, Status: "idle"}})
+	hub := newHandoffHub(true, proto.Session{MachineID: "server", SessionID: "sess_bound", Title: "Stage", Cwd: "/code", Agent: "claude", State: proto.StateIdle, Status: "idle"})
 	svc := assistant.New(assistant.Options{Hub: hub, Store: func() assistant.Store { return st }, Logf: t.Logf, Modules: kernel.Builtin(), ID: "assistant"})
 	initReq := httptest.NewRequest(http.MethodPut, "/api/v1/assistant", strings.NewReader(`{"collaboration_roles":true,"tasks_kernel":true,"auto_supervision_mode":"off"}`))
 	initReq.Header.Set(assistantwire.ManagerHeader, "assistant")
@@ -847,7 +958,7 @@ func TestRolePipelineReworkBoundarySequenceCombined(t *testing.T) {
 	if rec := recoverPost(t, svc, "t_hand", `{"action":"handoff_supervisor","note":"take over","idempotency_key":"comb-hand"}`); rec.Code != http.StatusOK {
 		t.Fatalf("handoff retry = %d %s", rec.Code, rec.Body.String())
 	}
-	if doc := st.pipelineDocumentForTest(t, "t_hand"); doc.HandoffNotifiedAt.IsZero() || doc.RecoveryOps[0].Pending {
+	if doc := st.pipelineDocumentForTest(t, "t_hand"); doc.HandoffNotifiedAt.IsZero() || doc.RecoveryOps[0].Pending || len(hub.sentToSupervisor()) != 1 {
 		t.Fatalf("handoff retry not finalized: %+v ops=%+v", doc.HandoffNotifiedAt, doc.RecoveryOps)
 	}
 	// 2. retry_stage on a bound session executes once under stable key; same-key replay neither resends nor rewrites.
@@ -897,5 +1008,60 @@ func TestRolePipelineReworkBoundarySequenceCombined(t *testing.T) {
 		direct.Summary.EffectiveState != assistantwire.RolePipelineEffectiveStateTaskWaiting ||
 		direct.Summary.AttentionState != assistantwire.RolePipelineAttentionStateAutoProcessing || boolTrue(direct.Summary.VisibleInDock) {
 		t.Fatalf("direct pipeline summary = %d %s", getW.Code, getW.Body.String())
+	}
+}
+
+func TestPipelineConsistencyRESTReceiptRequiresCurrentGeneration(t *testing.T) {
+	svc, _, st := newReviewService(t, &roleTestHub{})
+	id := createReviewTodo(t, svc, "Retry a verification round")
+	now := time.Now().UTC()
+	var p assistantwire.RolePipeline
+	if err := json.Unmarshal(toReviewPipeline(t, id, "producer", now), &p); err != nil {
+		t.Fatal(err)
+	}
+	head := p.Attempts[1].Head
+	p.StageHeads = []string{"", head, ""}
+	stage := &p.Stages[2]
+	stage.ReadOnly, stage.VerifyGeneration = true, 1
+	stage.ParallelRoles = []assistantwire.CollaborationRoleSlug{"@review", "@codeinsight"}
+	for _, role := range stage.ParallelRoles {
+		stage.VerifySeats = append(stage.VerifySeats, assistantwire.RolePipelineVerifySeat{
+			Role: role, State: assistantwire.RolePipelineSeatStateRunning, Head: head, StartKey: proto.NewStartIdempotencyKey(now),
+			MachineID: "server", SessionID: assistantwire.RolePipelineSessionID(role), StartedAt: now,
+		})
+	}
+	st.seedPipeline(t, id, &p)
+	oldKey := stage.VerifySeats[0].StartKey
+	stage.VerifyGeneration++
+	for i := range stage.VerifySeats {
+		stage.VerifySeats[i].StartKey = proto.NewStartIdempotencyKey(now)
+	}
+	key := stage.VerifySeats[0].StartKey
+	raw, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.PutTodoRolePipeline(t.Context(), id, raw, 1, now); err != nil {
+		t.Fatal(err)
+	}
+	post := func(revision int64, start proto.StartIdempotencyKey) int {
+		in := assistantwire.RolePipelineReceiptRequest{
+			Receipt:          assistantwire.RolePipelineReceipt{Kind: "done", StageIndex: 2, SeatRole: "@review", Head: head, Verdict: "pass"},
+			ExpectedRevision: revision, SeatStartKey: start,
+		}
+		body, err := json.Marshal(in)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return pipelinePost(t, svc, id, "receipt", string(body)).Code
+	}
+	if post(0, "") != http.StatusConflict || post(1, "") != http.StatusConflict || post(0, oldKey) != http.StatusConflict || post(2, oldKey) != http.StatusConflict {
+		t.Fatal("accepted an unversioned or retired parallel receipt")
+	}
+	if st.pipelineRevision(id) != 2 {
+		t.Fatal("a refused receipt changed the stage")
+	}
+	if code := post(0, key); code != http.StatusOK || st.pipelineDocument(t, id).Stages[2].VerifySeats[0].State != assistantwire.RolePipelineSeatStatePassed {
+		t.Fatalf("current seat was not passed: %d", code)
 	}
 }
