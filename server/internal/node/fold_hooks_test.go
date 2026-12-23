@@ -10,7 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/compat"
-	"github.com/nwverse/persona/server/internal/hooks/hookwire"
+	"github.com/nwverse/persona/server/internal/node/hooks/hookwire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -196,6 +196,27 @@ func TestFoldAlwaysGrantsInnerNameWithoutMetaRules(t *testing.T) {
 		"mcp__persona__"+compat.FoldCallTool, foldEnvelope(t, "todo_list", map[string]any{}), "a4"))
 	if len(fh.interactions()) != 2 {
 		t.Fatal("the second granted inner name must not card again")
+	}
+}
+
+func TestFoldGrantRevokedForGuest(t *testing.T) {
+	n := codexTestNode(t)
+	fh := withFakeHub(t, n)
+	fh.mu.Lock()
+	fh.answer = func(proto.Interaction) proto.Resolution { return proto.Resolution{Allow: new(false)} }
+	fh.mu.Unlock()
+	n.foldGrants.Grant(foldHookAgentSession, "todo_list")
+	n.state.put(foldHookAgentSession, sessionState{GuestKind: "guest", Guest: []string{"todo_list"}})
+	if guest, _, _, _, _ := n.guestSessionInfo(foldHookAgentSession, ""); !guest || n.isAssistantSession(foldHookAgentSession) {
+		t.Fatal("expected a restricted Agent session")
+	}
+	req := foldHookInput(t, foldHookAgentSession, "mcp__persona__"+compat.FoldCallTool,
+		foldEnvelope(t, "todo_list", map[string]any{}), "guest")
+	if got := hookDecisionBody(t, runFoldHook(t, n, req)); got["behavior"] != "deny" {
+		t.Fatalf("guest bypassed the permission decision: %v", got)
+	}
+	if n.foldGrants.Allow(foldHookAgentSession, "todo_list") {
+		t.Fatal("guest retained a previous grant")
 	}
 }
 

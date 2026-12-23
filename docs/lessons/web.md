@@ -789,11 +789,38 @@ changes: merge it, keep its note, and append yours with a new pair.
 - Skip the read when it cannot change anything: while the box holds one line, keep the line's room (font and width, read right after a measurement, when the page is already laid out) and measure the words on a canvas, which lays nothing out. And give derived lists the same identity when their entries are the same: `CommentMarks` rebuilt its marks from the quote list on every key and measured every mark's range again, though none had moved.
 - Measure with the dev server and a trace with JS stacks (`disabled-by-default-devtools.timeline.stack`): count the `Layout` events that carry a stack, per key, by the source line on top.
 
+## A chat's live items go on its end, not through all of it (#39416)
+
+- `mergeItems` went through the whole conversation for each batch: a map of it, two sorts, the folds and the messages
+  that bound them, and a comparison with the list before. One item in a chat of 2,500 took 1 to 2 ms, on every version
+  since at least 2026-12-15, and nobody saw it with one chat open.
+- It runs in a state updater, so React does it while it draws, and again for each waiting update when a draw is
+  interrupted. With three such chats in the split stage the merges took longer than the items took to come. The waiting
+  ones piled up, each draw had more to do than the last, and one frame reached 26 s.
+- A chat the page follows is cut to about its newest 128 items, but kept whole once an older item started a subagent or
+  is queued. The chats that do the most are the ones that only grow.
+- `appendLive` (`web/src/lib/turns.ts`) now puts a batch at the end, or renews its items in place, and gives up for the
+  whole merge when the batch may do anything else. `turns.live-merge.test.ts` holds both to the same result over
+  thousands of made-up conversations, has one case for each condition, and counts how much of the chat is read.
+- Cutting the oldest items off keeps this only through `withoutOldest`: a plain `slice` is a list `mergeItems` does not
+  know, and the next item goes the long way.
+- Measure a page that stays open for minutes: `web/e2e/split-stream-long-tasks.mjs`. In its first half minute the page
+  was fine.
+
 ## A merge that changes nothing returns what it was given (#36534)
 
 - `mergeItems` built a new array on every call, so a batch that only repeated what the chat had still gave React new items. Every line was then recomputed, every effect keyed on the items ran again, and the scroll effect read `scrollHeight` (a forced page layout). In production, after a switch into some chats, the page did this eight to ten times a second for over a minute: React's scheduler ran each round, with no input, request or socket message behind it.
 - A merge keeps an unchanged item's object and returns `have` when nothing changed (`stabilizeById` in `lib/stable-lines.ts`), so the same batch merged again is dropped before any render. Any loop that repeats such a batch then ends by itself.
 - An effect that runs on every items change must stay cheap. `restoreOutbox` read every localStorage key on each update; it now reads them only when the kept copies, the store's list or the sends in flight changed. Another tab's writes reach the page as `storage` events.
+
+## A check that can fail must say so where its feature is offered (#39511)
+
+The sidebar's groups bind each menu and drag to the exact profile object it started on, which is right before a write.
+The same check also decided whether to draw the menu items and whether a drop did anything, and it answered only
+"nothing". So the feature vanished without a word while a change was being saved, on a saved copy of the profile, and
+whenever a push replaced the profile with the same content (the chat count alone did). Keep the two apart: offer the
+feature when the hub has it, give the reason when it cannot be used now, and compare again just before the write. A
+push that touches none of what an edit depends on carries the snapshot over (`withSidebarCount`).
 
 ## A new top-level function moves the first screen by more than its own bytes (#36378)
 
@@ -1549,6 +1576,13 @@ Six parallel lanes (chat rendering, message actions, Agents list / Machines, Ter
   shape (`src/lib/has-selectors.ts`). A hand-written `[data-chat-call]:has(> [data-chat-stage-cover]:not(:empty))`
   anchored on an ancestor of the chat did it in every selector shape tried; it now keys on an attribute set while the
   cover holds anything (`ui/chat-stage-cover.ts`).
+- Never anchor `:has()` on the root, the body or the app shell, and never give it a descendant that is any element
+  (`:has(…) > :first-child`) (#38721). Every change that some `:has()` argument could match checks the changed element's
+  ancestors, and a hit restyles what any `:has()` rule names under them. With `:root:has(…)` and the task bar's
+  `> :first-child`, each node added or removed anywhere restyled the whole page several times over (4,500 elements,
+  about 50 ms). A style sheet the app cannot see, as a browser extension's `:has([style*="…"])` is, made each inline
+  style write do the same, on some page loads only; `document.styleSheets` does not list it. The state goes on the
+  anchor as an attribute (`data-mac-windowed` on `<html>`, `data-main-covered` on the shell).
 - To find one: a trace with `disabled-by-default-devtools.timeline.invalidationTracking` shows "Affected by :has()" and
   `UpdateLayoutTree` events with thousands of elements; delete every `:has()` rule from the page's style sheets
   (CSSOM) to confirm, then put them back by halves while one DOM change repeats. Probe single mutations too: setting a
@@ -2335,6 +2369,22 @@ and the face fell back to the dumpling until the page reloaded. A hook that hand
 it has shown, and a component that falls back on a load error signs the file again (`signURL(url, { fresh: true })`)
 and tries once more first. The mock signs like the hub with `MOCK_URL_SIGN=1` (and `MOCK_URL_SIGN_TTL=<seconds>` for
 short lives in a shot run); without it, the web takes the blob path and never meets this.
+
+## An `<img>` without its own failure path keeps the browser's broken icon (#39379)
+
+A chat picture drawn by a bare `SignedImg` (a message's own images, a work step's thumbnail) had no `onError`: one failed
+load left Chromium's broken-image icon in a 200 px square (an `<img alt="">` sized by CSS draws the icon once its `src`
+failed, and nothing while it has none). Opening it full screen worked, because the viewer asks for the original with a
+new signature. `AttachedPhotos` did fall back, but counted failures for the life of the component, so a passing failure
+of both its sources was final, and a failed `POST /auth/url-sign` left every one of them an empty box with no error
+event at all. Every chat picture from the hub goes through `views/chat/ChatPicture.tsx`: its sources in order, a
+failed one signed afresh once, a failed sign counted as a failed load, a probe for the status, rounds with growing
+delays for passing failures, its own placeholder only for a picture that is gone. Image loads do not pass through
+`lib/api.ts`, so they leave no breadcrumb of their own; the component records them itself. Reproduce such a failure in
+real Chromium (`web/e2e/ui/chat-picture-retry.spec.ts`): jsdom draws no broken icon. A `SignedImg` whose caller has a
+failure path of its own (a file card, a glyph, a tile whose click retries) passes `errorOnSignFailure`, so a failed sign
+fires the `<img>`'s `error` event and that path runs (#39424). It is opt-in: an `onError` that tries the same URL again at
+once would sign in a loop.
 
 ## Scan what the card shows, not the addresses the app made (#31897)
 

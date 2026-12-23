@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/acceptexpiry"
+	"github.com/nwverse/persona/server/internal/assistant/acceptfeedback"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/lazyre"
@@ -103,6 +104,10 @@ type acceptAsk struct {
 	// Answer is the durable delivery receipt for a round recorded after this change. Its presence makes retries of
 	// the same round idempotent; nil on older answered rounds.
 	Answer *decisionAnswerReceipt `json:"answer_receipt,omitempty"`
+	// Feedback is the owner feedback round currently being recovered for a user_check task. It carries the round key,
+	// text and delivery shape so a failed reopen/pipeline/feed write can resume in the same acceptance round without
+	// duplicating the rework round, feed item or Agent delivery.
+	Feedback *acceptFeedbackRound `json:"feedback_round,omitempty"`
 	// Check: the recurring schedule whose progress check raised this decision (schedule_todo.go, #11587). The option
 	// the owner takes is about the supervisor's approach, so it goes to the task's supervisor, not its Agent
 	// (checkDecided).
@@ -161,6 +166,17 @@ func acceptCardDue(a *acceptAsk) bool {
 		a.RecheckAt.IsZero()
 }
 
+// acceptFeedbackRound is the persisted recovery state of one user_check feedback round.
+type acceptFeedbackRound = acceptfeedback.Round
+
+// pendingUserCheckFeedback returns a copy of the feedback round still awaiting completion for ask a.
+func pendingUserCheckFeedback(a *acceptAsk) *acceptFeedbackRound {
+	if a == nil {
+		return nil
+	}
+	return acceptfeedback.Pending(a.AskedAt, a.AcceptedAt, a.Feedback)
+}
+
 type acceptBook struct {
 	mu      sync.Mutex
 	writing sync.Mutex // serializes outside raises and their caller refs
@@ -200,6 +216,7 @@ func (s *Service) loadAcceptLocked(ctx context.Context) bool {
 		}
 	}
 	b.asks, b.outside, b.loaded = asks, outside, true
+	s.todos.workCache.Invalidate() // work counted before the book was read held nothing for a briefing
 	return true
 }
 
@@ -220,6 +237,7 @@ func (s *Service) saveAcceptErrLocked(ctx context.Context) error {
 
 // saveOutsideLocked writes through the gate of task supervision's writes: none once stopped for good (stopTasks).
 func (s *Service) saveOutsideLocked(ctx context.Context, decisionID string, create bool) error {
+	defer s.todos.workCache.Invalidate() // a decision held for a briefing may have changed: work is counted again (#39237)
 	return s.tasks.turns.judging.Write(ctx, func(ctx context.Context) error { return s.writeOutsideLocked(ctx, decisionID, create) })
 }
 
@@ -369,6 +387,11 @@ func decisionOpen(a *acceptAsk, t Todo) bool {
 // old card. A fresh needs_user review replaces that marker. Non-decision verification asks are unaffected.
 // A ReopenedAt the auto-judge's second close leaves is harmless (the new ask is younger); zero AskedAt is a claim.
 func acceptAskStale(a *acceptAsk, t Todo) bool {
+	// A feedback round with a persisted recovery marker is still open for the same-round retry; its reopened task and
+	// rewritten pipeline are recovery steps, not a new round.
+	if pendingUserCheckFeedback(a) != nil {
+		return false
+	}
 	// A saved rework review supersedes verification even if its work-round write failed.
 	if !a.AskedAt.IsZero() && !decideAsk(a) && !a.Conclusion {
 		if r := triageLatestReview(t.Supervision); r != nil && (r.Verdict != reviewAccepted || r.Cannot) && r.At.After(a.AskedAt) {
@@ -410,4 +433,31 @@ func (s *Service) commitOutsideAction(ctx context.Context, rec *outsideDecision,
 		s.setTodoRow(row.ID, *row, func(current *Todo) bool { return current.UpdatedAt.UnixMicro() <= row.UpdatedAt.UnixMicro() })
 	}
 	return nil
+}
+
+// reworkedSinceAccepted is how many times the task was sent back since it was last accepted (by anyone: a
+// conversation, a task leader, the independent reviewer), the review just written counted when it is a rework and
+// passed over when it is the acceptance being recorded. Out of the ledger's reviews, of which it keeps the last 20.
+func (v Supervision) reworkedSinceAccepted() int {
+	n := 0
+	for i := len(v.Reviews) - 1; i >= 0; i-- {
+		switch r := v.Reviews[i]; {
+		case r.Verdict == reviewRework:
+			n++
+		case r.Verdict == reviewAccepted && i < len(v.Reviews)-1:
+			return n
+		}
+	}
+	return n
+}
+
+// taskReviewed records conversation self's review of task todo: verdict as written, kind the round's rework_kind, v the ledger after it.
+func (s *Service) taskReviewed(ctx context.Context, self, todo, verdict, kind string, v Supervision) {
+	s.availability().TaskReviewed(ctx, self, todo, verdict, v.Round, v.reworkedSinceAccepted(), kind)
+}
+
+// leaderTaskReviewed records task leader agent lead's review of its worker task todo, by what the agent's node lists
+// it running on, kind the round's rework_kind.
+func (s *Service) leaderTaskReviewed(ctx context.Context, lead TodoAgent, todo, verdict, kind string, v Supervision) {
+	s.availability().LeaderTaskReviewed(ctx, lead.MachineID, lead.SessionID, todo, verdict, v.Round, v.reworkedSinceAccepted(), kind)
 }
