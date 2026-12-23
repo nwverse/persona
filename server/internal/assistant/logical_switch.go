@@ -211,7 +211,7 @@ func (s *Service) logicalSwitchRoutes() {
 			}
 			epoch = c.Epoch
 			if c.Switch != nil {
-				operation = map[string]any{"operation_id": c.Switch.OperationID, "phase": c.Switch.Phase, "error": c.Switch.Error}
+				operation = convswitch.ActiveOperationView(c.Switch, s.logicalHistory().IdleSwitchTarget(ctx, c, s.convswitch()))
 			}
 		}
 		role, err := s.logicalRoleRequired(ctx, machine, id)
@@ -1720,24 +1720,9 @@ func (h *mainHandoff) setPreviousSession(a logwire.Segment, target string, sourc
 
 func (s *Service) logicalSwitchHandoff(ctx context.Context, st logicalhistory.LogicalSwitchStore, c *db.LogicalConversation, p logicalSwitchRequest, timing *segmentrotate.Timing) (mainHandoff, error) {
 	var h mainHandoff
-	ctx, target, carry := logicalhistory.WithBorrowBudget(ctx), p.MachineID, p.Carry
-	readSource := func(a logwire.Segment, referenceOnly bool) string {
-		var source mainHandoff
-		if err := s.logicalHistory().ReadHandoffSource(ctx, a, target, referenceOnly, &source); err != nil {
-			source = mainHandoff{}
-		}
-		h.setPreviousSession(a, target, source)
-		return source.Summary
-	}
-	if carry == assistantwire.SegmentCarryReference {
-		if a, ok := c.Active(); ok {
-			readSource(a, true)
-		}
-		h.SummarySource = proto.HandoffSummaryNone
-		return h, nil
-	}
+	ctx, target, reference := logicalhistory.WithBorrowBudget(ctx), p.MachineID, p.Carry == assistantwire.SegmentCarryReference
 	raw, err := s.logicalHistory().Call(ctx, st, c, DeviceAssistantHandoff, json.RawMessage(`{"for_switch":true}`))
-	if err != nil {
+	if err != nil && !reference {
 		// When the active source machine is offline and Postgres has no covered page yet,
 		// degrade to a partial handoff carrying any persisted summary instead of blocking failover.
 		if a, ok := c.Active(); ok && (errors.Is(busError(err), apierr.ErrOffline) || errors.Is(busError(err), rpc.ErrClosed) || s.machinePhysicallyOffline(ctx, a.MachineID)) {
@@ -1757,8 +1742,14 @@ func (s *Service) logicalSwitchHandoff(ctx context.Context, st logicalhistory.Lo
 		}
 		return mainHandoff{}, err
 	}
-	if err = json.Unmarshal(raw, &h); err != nil {
-		return h, err
+	if err == nil {
+		err = json.Unmarshal(raw, &h)
+	}
+	if err != nil {
+		if !reference {
+			return h, err
+		}
+		h = mainHandoff{Partial: true}
 	}
 	row, _ := s.session(ctx, c.MachineID, c.SessionID)
 	h.FromLauncher, h.FromModel = logicalHandoffExecution(row, c, nil)
@@ -1774,10 +1765,10 @@ func (s *Service) logicalSwitchHandoff(ctx context.Context, st logicalhistory.Lo
 	if a, ok := c.Active(); ok {
 		if history, ok := s.store().(conversationHistoryStore); ok {
 			source, err := history.ConversationHistory(ctx, a.MachineID, a.SessionID)
-			if err != nil {
+			if err != nil && !reference {
 				return h, err
 			}
-			if source != nil && source.SummaryKnown {
+			if err == nil && source != nil && source.SummaryKnown {
 				if clean := segmentrotate.SanitizeText(source.Summary); clean != "" {
 					h.Summary = clean
 					h.SummarySource = proto.HandoffSummaryPersisted
@@ -1785,8 +1776,13 @@ func (s *Service) logicalSwitchHandoff(ctx context.Context, st logicalhistory.Lo
 			}
 		}
 
-		if summary := readSource(a, h.Summary != ""); h.Summary == "" {
-			h.Summary = segmentrotate.SanitizeText(summary)
+		var source mainHandoff
+		if err := s.logicalHistory().ReadHandoffSource(ctx, a, target, h.Summary != "", &source); err != nil {
+			source = mainHandoff{}
+		}
+		h.setPreviousSession(a, target, source)
+		if h.Summary == "" {
+			h.Summary = segmentrotate.SanitizeText(source.Summary)
 			if h.Summary != "" {
 				h.SummarySource = proto.HandoffSummaryRuntime
 			}
@@ -1795,6 +1791,11 @@ func (s *Service) logicalSwitchHandoff(ctx context.Context, st logicalhistory.Lo
 			addTailTools()
 			return boundLogicalHandoff(h), nil
 		}
+	}
+	if reference { // it may reuse existing context but must never wait for synthesis
+		addTailTools()
+		h.SummarySource = proto.HandoffSummaryNone
+		return boundLogicalHandoff(h), nil
 	}
 	page, err := s.logicalHistory().HandoffPage(ctx, st, c, historyParams{Limit: 500, LazyImages: true})
 	if err != nil {
