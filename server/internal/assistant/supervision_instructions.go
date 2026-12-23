@@ -42,7 +42,8 @@ func (s *Service) supervisionInstructions(ctx context.Context, machine, id strin
 }
 
 func (s *Service) putSupervisionInstructions(ctx context.Context, machine, id string, p map[string]any) error {
-	return s.supervisionPolicyOf().PutInstructions(ctx, machine, id, p)
+	cfg := s.settings(ctx)
+	return s.supervisionPolicyOf().PutInstructions(ctx, machine, id, p, cfg.CodeMode, string(cfg.CodeModeLevel))
 }
 
 func (s *Service) toneSessionBlock(ctx context.Context, machine, id string, p map[string]any, placed bool) (block, owner string, carries bool) {

@@ -20,7 +20,8 @@ func TestMCPToolSettingsCodeModeRotatesCursor(t *testing.T) {
 		t.Fatal("same effective value must not change the cursor")
 	}
 	write := on.WithCodeModeLevel(assistantwire.CodeModeLevelWrite)
-	if !on.Changed(write) || !write.Changed(write.WithCodeModeLevel(assistantwire.CodeModeLevelPrimary)) {
+	primary := write.WithCodeModeLevel(assistantwire.CodeModeLevelPrimary)
+	if !on.Changed(write) || !write.Changed(primary) || !primary.Changed(base) || on.Changed(on.WithCodeModeLevel(assistantwire.CodeModeLevelRead)) {
 		t.Fatal("each enabled capability level must have its own discovery cursor")
 	}
 }

@@ -266,7 +266,7 @@ func initializeInstructions(ctx context.Context, base, client string) string {
 		base += foldUsageInstruction
 	}
 	if snap.CodeMode {
-		base += codeExecUsageInstruction
+		base += " " + prompts.RenderCodeModeGuidance()
 	}
 	base += assistantFoldedGroupHint(snap.Fold)
 	// The isolated Claude Code pilot verified English guidance in initialize.instructions.

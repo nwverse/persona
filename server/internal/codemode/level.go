@@ -8,9 +8,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
-// Level is the closed set of code execution capabilities exposed by the
-// assistant.code_mode setting. An empty value is treated as the upstream
-// default, off, when read from older profiles.
+// Level is the closed capability set shared by tool discovery and execution.
 type Level = assistantwire.CodeModeLevel
 
 const (
@@ -24,19 +22,12 @@ func Valid(l Level) bool       { return l.Valid() }
 func AllowsRead(l Level) bool  { return l.AllowsRead() }
 func AllowsWrite(l Level) bool { return l.AllowsWrite() }
 
-// Resolve combines the additive level field with the legacy bool field. New
-// profiles use level, while old true/false and an absent value remain readable.
+// Resolve combines the additive level field with the legacy bool field.
 func Resolve(level string, legacy *bool) Level {
-	return assistantwire.ResolveCodeMode(Level(level), legacy)
+	return assistantwire.ResolveCodeModeLevel(level, legacy)
 }
 
-func Parse(raw string) Level {
-	l := Level(raw)
-	if !l.Valid() {
-		return LevelOff
-	}
-	return l
-}
+func Parse(raw string) Level { return assistantwire.ParseCodeModeLevel(raw) }
 
 // ParseJSON accepts the V2 string and legacy bool/null setting values.
 func ParseJSON(raw []byte) (Level, error) {
@@ -61,3 +52,7 @@ func ParseJSON(raw []byte) (Level, error) {
 	}
 	return LevelOff, fmt.Errorf("code mode level must be off, read, write or primary")
 }
+
+// Compatibility names used by the primary-surface implementation.
+func ResolveCodeModeLevel(level string, legacy *bool) Level { return Resolve(level, legacy) }
+func ParseCodeModeLevel(raw string) Level                   { return Parse(raw) }
