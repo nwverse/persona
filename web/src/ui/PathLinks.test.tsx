@@ -380,7 +380,7 @@ describe("links in messages", () => {
     expect(askedPaths()).toEqual([]);
   });
 
-  it("asks nothing about a network share, which only a click opens", async () => {
+  it("asks only about the computer's own paths", async () => {
     const links = await answerLinks(String.raw`[share](<\\\\files.example\\team\\a.ts>) [encoded](%5C%5Cfiles.example%5Cteam%5Ca.ts)`); // Markdown takes one of two backslashes
     expect(links).toMatchObject([{ label: "share", glyph: "" }, { label: "encoded", glyph: "" }]);
     expect(askedPaths()).toEqual([]);

@@ -64,8 +64,8 @@ export function pathHref(mid: string, cwd: string | undefined, path: string, lin
  *  MarkdownReviewLink): the file's glyph, once the computer says the file is there. `path` is the link's address.
  *  A path found in the text was asked about before it became a link (`detected`). A written link asks for itself: its
  *  address is percent-encoded and may hold spaces, so what the text's own paths were asked as need not match it (#39882).
- *  It does not ask while the reply is being written, when the address may be half there, nor about a network share, which
- *  only a click opens. */
+ *  It asks only about the computer's own paths, and not while the reply is being written, when the address may be half
+ *  there. */
 export function useFileLabel({ mid, cwd, path, detected, children }: { mid: string; cwd?: string; path: string; detected?: boolean; children: ReactNode }) {
   const written = path.split(/[?#]/, 1)[0].replace(PATH_LINE_END, "");
   const asked = detected ? path : windowsFilePath(written) || decodeURIComponentSafe(written);
