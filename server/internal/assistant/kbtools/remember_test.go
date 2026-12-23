@@ -40,7 +40,7 @@ func TestMemoryRememberWritesPublishesAndDedupes(t *testing.T) {
 		t.Fatalf("remember source events = %d, err=%v", len(events), err)
 	}
 	ref := events[0].SourceRefs[0]
-	if ref.Kind != "memory_remember" || ref.DocID != id || ref.Revision != 1 {
+	if ref.Kind != "memory_remember" || string(ref.DocID) != id || ref.Revision != 1 {
 		t.Fatalf("unexpected remember ref: %+v", ref)
 	}
 

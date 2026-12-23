@@ -29,7 +29,7 @@ func (e *Engine) PublishRemember(docID string) error {
 	}
 	revision := fmt.Sprintf("%020d", item.Revision)
 	ref := kbwire.DurableSourceRef{
-		Kind: kbwire.SourceRemember, DocID: item.ID, Revision: item.Revision,
+		Kind: kbwire.SourceRemember, DocID: kbwire.DocID(item.ID), Revision: item.Revision,
 		SourceID: kbwire.SourceID("remember-" + item.ID), SourceRevision: kbwire.SourceRevision(revision),
 		// Document revisions are monotonic for this id; the epoch stays stable so the provider upserts the same
 		// source identity. A deleted and recreated id is refused by the remember tool's ownership check.
@@ -44,13 +44,13 @@ func (e *Engine) PublishRemember(docID string) error {
 // ReadRememberRef reloads and verifies an explicit remember source. A changed revision is superseded: the next event
 // carries the newer body and revision. Categories come from the document's monotonic sensitive tagging.
 func (s *Store) ReadRememberRef(ref kbwire.DurableSourceRef) (*Item, []byte, kbwire.SourceAvailability, error) {
-	if ref.Kind != kbwire.SourceRemember || ref.DocID == "" || ref.Revision <= 0 || SafeID(ref.DocID) != ref.DocID || ref.Digest == "" {
+	if ref.Kind != kbwire.SourceRemember || ref.DocID == "" || ref.Revision <= 0 || SafeID(string(ref.DocID)) != string(ref.DocID) || ref.Digest == "" {
 		return nil, nil, kbwire.SourceUnverified, nil
 	}
 	if known, err := s.hasSourceRef(ref); !known || err != nil {
 		return nil, nil, kbwire.SourceUnverified, err
 	}
-	item, ok := s.Item(KindDoc, ref.DocID)
+	item, ok := s.Item(KindDoc, string(ref.DocID))
 	if !ok || !IsUserRemember(item) {
 		return item, nil, kbwire.SourceUnavailable, nil
 	}

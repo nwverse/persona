@@ -33,8 +33,8 @@ type DurableSourceRef struct {
 	// Kind distinguishes chat archive segments from explicit owner remembers. Empty means chat, the original shape.
 	Kind string `json:"kind,omitempty"`
 	// DocID and Revision locate a memory_remember document. Chat refs leave them empty.
-	DocID    string `json:"doc_id,omitempty"`
-	Revision int64  `json:"revision,omitempty"`
+	DocID    DocID `json:"doc_id,omitempty"`
+	Revision int64 `json:"revision,omitempty"`
 }
 
 func (r DurableSourceRef) Equal(other DurableSourceRef) bool {

@@ -29,7 +29,7 @@ func TestPublishRememberAndReadRefRoundTrip(t *testing.T) {
 		t.Fatalf("events=%d err=%v", len(events), err)
 	}
 	ref := events[0].SourceRefs[0]
-	if ref.Kind != kbwire.SourceRemember || ref.DocID != "remember-test-pref" || ref.Revision != 1 {
+	if ref.Kind != kbwire.SourceRemember || string(ref.DocID) != "remember-test-pref" || ref.Revision != 1 {
 		t.Fatalf("unexpected ref %+v", ref)
 	}
 	item, body, status, err := st.ReadRememberRef(ref)

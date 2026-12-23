@@ -31,7 +31,7 @@ func TestMemoryRetainDeliversRememberDocument(t *testing.T) {
 	if err != nil || n != 1 {
 		t.Fatalf("consume n=%d err=%v", n, err)
 	}
-	if got.Ref.Kind != kbwire.SourceRemember || got.Ref.DocID != "remember-retain-pref" || got.Ref.Revision != 1 {
+	if got.Ref.Kind != kbwire.SourceRemember || string(got.Ref.DocID) != "remember-retain-pref" || got.Ref.Revision != 1 {
 		t.Fatalf("material ref = %+v", got.Ref)
 	}
 	if got.ArchiveSource != kbwire.SourceRemember || got.Content != "The owner wants Chinese replies." {

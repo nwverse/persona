@@ -119,6 +119,7 @@ func TestInboxClaudeDisablesAutoMemoryAndOrdinaryKeepsIt(t *testing.T) {
 		t.Fatalf("expected synchronous deny directing to kb_update, got %s", string(outBytes))
 	}
 }
+
 // End-to-end Claude spawn verifies both the child process environment and --settings JSON omit shared auto-memory for
 // OriginInbox while preserving them for ordinary conversations.
 func TestInboxClaudeSpawnEnvAndSettings(t *testing.T) {
@@ -645,6 +646,6 @@ func TestInboxBuiltinAgyDeniesSharedMemoryWithoutApprovalCard(t *testing.T) {
 	}
 	ordCtx, _ := ordP["context"].(string)
 	if !strings.Contains(ordCtx, "MEMORY.md") || !strings.Contains(ordCtx, sharedMem) {
-			t.Errorf("ordinary built-in agy context lost shared memory instructions:\n%s", ordCtx)
-		}
+		t.Errorf("ordinary built-in agy context lost shared memory instructions:\n%s", ordCtx)
 	}
+}
