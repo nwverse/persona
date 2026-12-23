@@ -389,6 +389,7 @@ only the prompt and the answer travel.
   it runs on) takes the answer it had, so a plan's check at its start, or `agent_start`'s second one, does not wait for
   the model again (#39847). A task made in between is a new candidate and is asked about. Not kept: a failed call, an
   answer that names no candidate or whose quotes do not hold, and the answer of a fallback standing in for the model.
+  A check set to run on a chain (a fallback provider, or the user's own candidates) is asked every time.
 - **Purposes that call tools**: no API purpose uses the provider's native tool calling. Inbox event grouping
   (`inbox_group.go`) asks for its tools in its JSON answer and the manager runs them, so it works unchanged, each step
   within its 45 seconds; a step that runs out of time falls back to the rule grouping, as any failed model call does.

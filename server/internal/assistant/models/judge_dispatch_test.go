@@ -170,6 +170,44 @@ func TestJudgeDispatchAsksOnceForOneQuestion(t *testing.T) {
 			t.Errorf("%d answers kept, want none", len(s.c.dispatch.kept))
 		}
 	})
+	// On a chain of models the call may be answered by any of them, so it is always asked.
+	for _, chain := range []string{"a fallback provider", "the user's own candidates"} {
+		t.Run(chain, func(t *testing.T) {
+			s := start(t)
+			sealed, err := s.c.SealKey("k")
+			if err != nil {
+				t.Fatal(err)
+			}
+			api := func(name string) StoredLauncher {
+				return StoredLauncher{KeySealed: sealed, ManagedLauncher: proto.ManagedLauncher{Name: name, Kind: "api", BaseURL: s.h.hello.Models.AI.BaseURL, Model: "relay-model"}}
+			}
+			launchers := []StoredLauncher{api("one"), api("two")}
+			binding := assistantwire.ModelBinding{Provider: "launcher.one", Model: "relay-model"}
+			if chain == "a fallback provider" {
+				launchers = append(launchers, StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "both", Kind: proto.KindFallback, Fallbacks: []proto.FallbackTarget{
+					{Provider: "launcher.one", Model: "relay-model"}, {Provider: "launcher.two", Model: "relay-model"}}}})
+				binding = assistantwire.ModelBinding{Provider: "launcher.both", Model: "relay-model"}
+			}
+			putLaunchers(t, s.c, launchers...)
+			record := ModelRecord{Revision: 1, Binding: binding}
+			if chain == "the user's own candidates" {
+				record.Candidates = &CandidateSetting{Mode: CandidatesCustom, Custom: []assistantwire.ModelBinding{{Provider: "launcher.two", Model: "relay-model"}}}
+			}
+			if err := s.h.Store().PutSetting(t.Context(), ModelRecordKey("inbox.triage"), record); err != nil {
+				t.Fatal(err)
+			}
+			if got, own, err := s.c.resolveModelRecord(t.Context(), judgePurpose, nil); err != nil || got.Provider != binding.Provider || (own.Candidates == nil) != (record.Candidates == nil) {
+				t.Fatalf("the check runs on %+v with candidates %v (err %v)", got, own.Candidates, err)
+			}
+			for n := 1; n <= 2; n++ {
+				id, ok, err := s.ask(proposed, shed)
+				want(t, s, n, "", false, id, ok, err)
+			}
+			if len(s.c.dispatch.kept) != 0 {
+				t.Errorf("%d answers kept, want none", len(s.c.dispatch.kept))
+			}
+		})
+	}
 	for name, bad := range map[string]struct {
 		status int
 		reply  string

@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -11,6 +13,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/dispatchmatch"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // dispatchAnswerFor is how long an overlap check's answer is used again for the same question. A plan is checked when it
@@ -54,24 +57,23 @@ func (d *dispatchAnswers) put(question string, a dispatchAnswer) {
 }
 
 // dispatchQuestion identifies an overlap check: the instructions, the proposal, the candidates (a task made meanwhile is
-// one more, so it is always asked about) and the models it is set to run on, fallbacks included; binding is the first of
-// them. "" when no answer may stand in for it: the check is switched off, or its model cannot be told.
+// one more, so it is always asked about), the model it is set to run on (binding) and that model's fallbacks. "" when no
+// answer may stand in for it: the check is switched off, its model cannot be told, or it runs on a chain of models
+// (a fallback provider, the user's own candidates), where a call does not tell which of them answered.
 func (s *Component) dispatchQuestion(ctx context.Context, system, proposed string, candidates []dispatchmatch.SimilarityCandidate) (question string, binding assistantwire.ModelBinding) {
 	if s.PurposeDisabled(ctx, judgePurpose) {
 		return "", binding
 	}
 	binding, record, err := s.resolveModelRecord(ctx, judgePurpose, nil)
-	if err != nil {
+	if err != nil || record.Candidates != nil && record.Candidates.Mode == CandidatesCustom {
 		return "", binding
 	}
-	runsOn := []assistantwire.ModelBinding{binding}
-	if record.Candidates != nil {
-		question = record.Candidates.Mode
-		runsOn = append(runsOn, record.Candidates.Custom...)
+	if name, ok := strings.CutPrefix(binding.Provider, "launcher."); ok && slices.ContainsFunc(s.StoredLaunchers(ctx),
+		func(l StoredLauncher) bool { return l.Name == name && l.Kind == proto.KindFallback }) {
+		return "", binding
 	}
-	runsOn = append(runsOn, s.purposeFallbackBindings(ctx, judgePurpose)...)
-	question += "\x00" + system + "\x00" + dispatchmatch.SimilarityKey(proposed, candidates)
-	for _, b := range runsOn {
+	question = system + "\x00" + dispatchmatch.SimilarityKey(proposed, candidates)
+	for _, b := range append([]assistantwire.ModelBinding{binding}, s.purposeFallbackBindings(ctx, judgePurpose)...) {
 		question += "\x00" + s.ModelBindingFingerprint(ctx, b)
 	}
 	sum := sha256.Sum256([]byte(question))
