@@ -137431,30 +137431,6 @@
         }
       }
     },
-    "No matching commands or skills": {
-      "comment": "Slash list: nothing matches the word typed after /",
-      "extractionState": "manual",
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "No matching commands or skills"
-          }
-        },
-        "ja": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "一致するコマンドやスキルはありません"
-          }
-        },
-        "zh-Hans": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "没有匹配的命令或技能"
-          }
-        }
-      }
-    },
     "No open task matches [Task Blockers]": {
       "extractionState": "manual",
       "localizations": {

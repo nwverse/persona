@@ -564,8 +564,9 @@ Chat page:
   or, on the new conversation page, the assistant's computer and the launcher picked there; each names its manager. The catalog is read once each time a list opens,
   never per keystroke; each `HubLink` keeps the last few in memory (`SkillCatalogCache`), so a later opening lists them at once. Until the first read answers the list shows its
   own rows and the line "Loading skills…"; rows that arrive while a finger is on a row wait for it to lift. An older hub or computer, a runtime without a catalog or a guest
-  conversation offers none and the list says "No skills here" only when it has nothing else; an offline computer says "Couldn't load skills right now"; a word nothing
-  matches says "No matching commands or skills". The lines show only while the list is up, which closes as before for a draft with a space ("/path more words").
+  conversation offers none, and "/" alone with nothing else to list says "No skills here" ("Couldn't load skills right now" for an offline computer). A typed word
+  that matches nothing closes the list as before (unlike the web's "No matching commands or skills"), so a path or a word of the message never leaves a line over
+  the box; a word with another "/" (a path) never shows "Loading skills…" either. The list still closes for a draft with a space ("/path more words").
   While the keyboard still composes (Pinyin's letters) the list follows the confirmed word (`TypedText.confirmedFocused`). Picking a skill takes the "/word" out of the box and
   puts the skill over it as one compact line (its name, ×); the message carries it as `<persona-context kind="skill" title="…" url="" ref="…">`, the web's block, and the hub
   checks it again on send. A launcher picked on the new conversation page takes picked skills off, with a toast. Sent bubbles show it as "Skill · name"; the hub's

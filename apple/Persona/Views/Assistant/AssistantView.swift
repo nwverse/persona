@@ -2184,6 +2184,8 @@ struct StarterComposer: View {
             text = ""
         } else if row.savedID != nil {
             text = row.text
+            // A saved prompt that is itself one "/word" would open the list on it again.
+            if SlashMenuRow.query(text) != nil { slashDismissed = true }
         } else {
             text = ""
         }

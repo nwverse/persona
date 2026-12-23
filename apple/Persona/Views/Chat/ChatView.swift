@@ -9553,8 +9553,10 @@ struct SlashList: Equatable {
     }
 
     /// The chat's own rows (`base`, already matched to the word), then its skills; the quiet line says the skills are on
-    /// their way, or why the list has nothing. Without skills (`skills` nil: the frozen Mac, a chat that has none to
-    /// offer) the list is `base`, as before.
+    /// their way, or why "/" alone lists nothing. A typed word that matches nothing closes the list as it always did, so
+    /// a path or a word of the message never leaves a line over the box; one with another "/" in it (a path) never
+    /// shows the loading line either. Without skills (`skills` nil: the frozen Mac, a chat that has none to offer) the
+    /// list is `base`, as before.
     static func make(base: [SlashMenuRow], query: String, skills: Skills?) -> SlashList {
         guard let skills else { return SlashList(rows: base) }
         let lists = skills.bare || !query.isEmpty
@@ -9563,11 +9565,11 @@ struct SlashList: Equatable {
         let status: String?
         switch skills.phase {
         case .idle, .loading:
-            status = rows.isEmpty || skills.matching.isEmpty ? loadingLine : nil
-        case .failed where rows.isEmpty:
+            status = (rows.isEmpty || skills.matching.isEmpty) && !query.contains("/") ? loadingLine : nil
+        case .failed where rows.isEmpty && query.isEmpty:
             status = failedLine
-        case _ where rows.isEmpty:
-            status = query.isEmpty ? noneLine : noMatchLine
+        case _ where rows.isEmpty && query.isEmpty:
+            status = noneLine
         default:
             status = nil
         }
@@ -9576,7 +9578,6 @@ struct SlashList: Equatable {
 
     static let loadingLine = String(localized: "Loading skills…", comment: "Slash list: the chat's skills are still being read")
     static let noneLine = String(localized: "No skills here", comment: "Slash list: this chat has no skills to offer")
-    static let noMatchLine = String(localized: "No matching commands or skills", comment: "Slash list: nothing matches the word typed after /")
     static let failedLine = String(localized: "Couldn't load skills right now", comment: "Slash list: the chat's skills could not be read (offline, timed out)")
 }
 

@@ -60,6 +60,10 @@ struct SkillPicksTests {
         #expect(quotes[0].quoteSummary == "Write notes from the commits")
     }
 
+    @Test func aForwardLeavesThePickedSkillOut() {
+        #expect(ForwardMessage.body(ContextRef.message([.skill(Self.notes)], body: "Draft them")) == "Draft them")
+    }
+
     // MARK: The list (`SlashList.make`)
 
     private func skills(_ phase: SkillPicks.Phase, _ matching: [CLISkill], bare: Bool = true) -> SlashList.Skills {
@@ -88,14 +92,23 @@ struct SkillPicksTests {
         #expect(SlashList.make(base: [saved], query: "", skills: skills(.loading, Self.all)).status == nil)
     }
 
-    @Test func anEmptyListSaysWhy() {
+    @Test func slashAloneWithNothingToListSaysWhy() {
         let none = SlashList.make(base: [], query: "", skills: skills(.unavailable, []))
         #expect(none.rows.isEmpty && none.status == SlashList.noneLine && !none.isEmpty)
         #expect(SlashList.make(base: [], query: "", skills: skills(.ready, [])).status == SlashList.noneLine)
-        #expect(SlashList.make(base: [], query: "xyz", skills: skills(.ready, [])).status == SlashList.noMatchLine)
         #expect(SlashList.make(base: [], query: "", skills: skills(.failed, [])).status == SlashList.failedLine)
         // A failed read says nothing while the list has rows of its own.
         #expect(SlashList.make(base: [.clear], query: "", skills: skills(.failed, [])).status == nil)
+    }
+
+    @Test func aWordThatMatchesNothingClosesTheListAsBefore() {
+        // A word of the message or a path: no line hangs over the box.
+        for phase in [SkillPicks.Phase.ready, .unavailable, .failed] {
+            #expect(SlashList.make(base: [], query: "xyz", skills: skills(phase, [])).isEmpty)
+        }
+        #expect(SlashList.make(base: [], query: "usr/local", skills: skills(.loading, [])).isEmpty)
+        // Only the first read's wait says so, for a word that could still be a skill's.
+        #expect(SlashList.make(base: [], query: "re", skills: skills(.loading, [])).status == SlashList.loadingLine)
     }
 
     @Test func anAgentsSlashAloneListsItsCommandsAndAWordAddsSkills() {
