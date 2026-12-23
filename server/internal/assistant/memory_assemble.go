@@ -73,7 +73,8 @@ func (s *Service) assembleMemory(ctx context.Context, f assembleFor, p proto.Ass
 		return s.recallAssembly(ctx, f, p, personal, nil, nil)
 	}
 	entries, err := s.memoryEntriesFor(ctx, p, personal)
-	return s.assembleMemorySources(ctx, f, entries, s.memoryExtensionEntries(ctx, personal), personal, mode), err
+	ext := s.queryExtensionBatch(ctx, f.Scene, s.memoryExtensionEntries(ctx, personal), personal)
+	return s.assembleMemorySources(ctx, f, entries, ext, personal, mode), err
 }
 
 func (s *Service) assembleMemorySources(ctx context.Context, f assembleFor, entries []proto.AssistantEntry, ext memoryExtensionBatch, personal bool, mode entrysources.RecallMode, notes ...entrysources.RecallAgentNotes) (a assembled) {

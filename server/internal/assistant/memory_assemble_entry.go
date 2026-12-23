@@ -15,7 +15,7 @@ type memoryEntrySource interface {
 }
 
 func (s *Service) recallExtension(ctx context.Context, req entrysources.RecallRequest) (entrysources.RecallSources, error) {
-	return recallSources(nil, s.memoryExtensionEntries(ctx, req.Personal())), nil
+	return recallSources(nil, s.queryExtensionBatch(ctx, req.Assembly().Scene(), s.memoryExtensionEntries(ctx, req.Personal()), req.Personal())), nil
 }
 func recallSources(ledger []proto.AssistantEntry, b memoryExtensionBatch) entrysources.RecallSources {
 	sources := entrysources.NewRecallSources(ledger, b.Entries, b.Tagged, b.StandingBytes, b.Names)

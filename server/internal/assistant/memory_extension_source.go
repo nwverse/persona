@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/assistant/entrysources"
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/assistant/memrecall"
 	"github.com/nwverse/persona/server/internal/compat"
@@ -144,6 +145,21 @@ func (s *Service) extensionMemoryBatch(ctx context.Context) memoryExtensionBatch
 		return memoryExtensionBatch{}
 	}
 	return s.memoryExtensionEntries(ctx, true)
+}
+
+// queryExtensionBatch unions one bounded query-bearing semantic page with the standing pool; rules live in entrysources.
+func (s *Service) queryExtensionBatch(ctx context.Context, sc memoryapp.Scene, b memoryExtensionBatch, personal bool) memoryExtensionBatch {
+	c, ok := s.memoryExtension.(*memoryExtensionCache)
+	if !personal || !ok || strings.TrimSpace(sc.Request(false).Query) == "" {
+		return b
+	}
+	r, ok := c.r.(entrysources.QueryReader)
+	if !ok {
+		return b
+	}
+	p := entrysources.QueryRead(ctx, r, memoryReadBounds(), sc.Request(false), entrysources.QueryTimeout, entrysources.NewQueryResult(b.Entries, b.Tagged, b.Names, b.StandingBytes, b.Drops, b.sourceGeneration))
+	b.Entries, b.Tagged, b.Names, b.StandingBytes, b.Drops, b.sourceGeneration = p.Entries(), p.Tagged(), p.Names(), p.StandingBytes(), p.Drops(), p.Generation()
+	return b
 }
 
 type memoryExtensionCached interface {
