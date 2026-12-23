@@ -23,7 +23,6 @@ const (
 	findTextCacheEnvBytes      = "KB_FIND_TEXT_CACHE_BYTES"
 	findDirCacheEnvBytes       = "KB_FIND_DIR_CACHE_BYTES"
 	findKnownCacheEnvBytes     = "KB_FIND_KNOWN_CACHE_BYTES"
-	findTextFixedBytes         = int64(160)
 	dirListingFixedBytes       = int64(128)
 	dirEntFixedBytes           = int64(80)
 )
@@ -51,7 +50,6 @@ type findText struct {
 	lower string // raw folded (fold): the same string unless raw has upper case or decomposed text
 	same  bool   // lower == raw, so Find matches the lines as written (see matchFolded)
 	gen   uint64 // the last search that saw the file (prune drops the ones no search saw since)
-	size  int64
 	elem  *list.Element
 }
 
@@ -67,7 +65,7 @@ type findCache struct {
 	gen       uint64
 	texts     map[string]*findText
 	textOrder *list.List // file paths, most recently used first
-	bytes     int64
+	bytes     int
 	// metas: the stats of the JSON files known was built from (sorted by path as files lists them).
 	metas []fileStat
 	known map[string]Entry
@@ -379,7 +377,7 @@ func (c *findCache) removeTextLocked(p string) {
 		c.textOrder.Remove(old.elem)
 		old.elem = nil
 	}
-	c.bytes -= old.size
+	c.bytes -= old.cost()
 	delete(c.texts, p)
 }
 
@@ -387,7 +385,7 @@ func (c *findCache) evictTextsLocked(limit int64) {
 	if c.textOrder == nil {
 		return
 	}
-	for c.textOrder.Len() > 0 && c.bytes > limit {
+	for c.textOrder.Len() > 0 && int64(c.bytes) > limit {
 		oldest := c.textOrder.Back()
 		key := oldest.Value.(string)
 		if _, ok := c.texts[key]; ok {
@@ -430,17 +428,17 @@ func (c *findCache) text(p string, gen uint64) (*findText, fileStat, bool) {
 	if !kept || settling(st) {
 		return t, st, true // changing while read, or just now: used once, not kept
 	}
-	entrySize := int64(t.cost()) + int64(len(p)) + findTextFixedBytes
+	cost := t.cost()
 	limit := c.textLimit()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.removeTextLocked(p)
-	if entrySize <= limit {
+	if int64(cost) <= limit {
 		if c.texts == nil {
 			c.texts = map[string]*findText{}
 			c.textOrder = list.New()
 		}
-		for c.textOrder.Len() > 0 && c.bytes+entrySize > limit {
+		for c.textOrder.Len() > 0 && int64(c.bytes)+int64(cost) > limit {
 			oldest := c.textOrder.Back()
 			key := oldest.Value.(string)
 			if _, ok := c.texts[key]; ok {
@@ -449,10 +447,9 @@ func (c *findCache) text(p string, gen uint64) (*findText, fileStat, bool) {
 				c.textOrder.Remove(oldest)
 			}
 		}
-		t.size = entrySize
 		t.elem = c.textOrder.PushFront(p)
 		c.texts[p] = t
-		c.bytes += entrySize
+		c.bytes += cost
 	}
 	return t, st, true
 }

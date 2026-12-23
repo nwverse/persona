@@ -43,7 +43,7 @@ func TestFindCacheTextByteLevelLRUEvictionAndConcurrency(t *testing.T) {
 	if !ok {
 		t.Fatal("failed to read first file")
 	}
-	singleCost := firstText.size
+	singleCost := int64(firstText.cost())
 	limit := singleCost*2 + singleCost/2
 	e.SetFindCacheLimits(limit, defaultFindDirCacheBytes, defaultFindKnownCacheBytes)
 
@@ -68,7 +68,7 @@ func TestFindCacheTextByteLevelLRUEvictionAndConcurrency(t *testing.T) {
 	_, has0 := e.find.texts[paths[0]]
 	_, has1 := e.find.texts[paths[1]]
 	_, has2 := e.find.texts[paths[2]]
-	curBytes := e.find.bytes
+	curBytes := int64(e.find.bytes)
 	e.find.mu.Unlock()
 	if !has0 || has1 || !has2 {
 		t.Fatalf("unexpected LRU state: has0=%v has1=%v has2=%v", has0, has1, has2)
@@ -93,7 +93,7 @@ func TestFindCacheTextByteLevelLRUEvictionAndConcurrency(t *testing.T) {
 	}
 	wg.Wait()
 	e.find.mu.Lock()
-	finalBytes := e.find.bytes
+	finalBytes := int64(e.find.bytes)
 	e.find.mu.Unlock()
 	if finalBytes > limit {
 		t.Fatalf("concurrent text cache bytes %d exceeded cap %d", finalBytes, limit)
