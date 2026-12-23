@@ -73,13 +73,14 @@ type kbState struct {
 	wake            chan struct{}          // the loop looks again at once (kbWake)
 	cur             atomic.Pointer[Opened] // nil while not open
 
-	open    sync.Mutex // opening and closing
-	store   *kb.Store
-	key     []byte
-	unlock  func()
-	passed  bool // the one-time passes ran (once a process)
-	ended   bool // the service ended (kbEnd): never opened again
-	notOpen time.Time
+	open        sync.Mutex // opening and closing
+	store       *kb.Store
+	key         []byte
+	unlock      func()
+	passed      bool // the one-time open maintenance finished (once a process; the archive lane only)
+	startupStep int  // the next startup pass, so a busy moment defers only the pass it reaches
+	ended       bool // the service ended (kbEnd): never opened again
+	notOpen     time.Time
 
 	// sourceWrites lets deletion finish after already running connector reads and writes.
 	sourceWrites     sync.Mutex
@@ -144,6 +145,30 @@ func (c *Component) Get(ctx context.Context) (*kb.Engine, error) {
 	return c.kbOpen(ctx, *set)
 }
 
+// lockKBOpen waits for the open/close critical section without letting a canceled request pile up behind a slow
+// first open. The caller that already holds the lock continues opening and publishes the engine; a canceled waiter
+// gets the ordinary "not open yet" result and can retry.
+func lockKBOpen(ctx context.Context, mu *sync.Mutex) bool {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	for {
+		if mu.TryLock() {
+			return true
+		}
+		if ctx.Err() != nil {
+			return false
+		}
+		t := time.NewTimer(20 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return false
+		case <-t.C:
+		}
+	}
+}
+
 func sameKBSettings(a, b assistantwire.KBSettings) bool {
 	return a.ReadOnly == b.ReadOnly && a.Off == b.Off && a.TextDays == b.TextDays && a.AttachmentDays == b.AttachmentDays &&
 		a.TrashDays == b.TrashDays && a.SelectDays == b.SelectDays && a.ProjectsExistingOnly == b.ProjectsExistingOnly && a.AliasExpand == b.AliasExpand && slices.Equal(a.ExtraDirs, b.ExtraDirs) &&
@@ -154,7 +179,9 @@ func sameKBSettings(a, b assistantwire.KBSettings) bool {
 // one-time passes, an engine with set's limits (a new one when the hub's settings changed).
 func (c *Component) kbOpen(ctx context.Context, set assistantwire.KBSettings) (*kb.Engine, error) {
 	k := &c.kb
-	k.open.Lock()
+	if !lockKBOpen(ctx, &k.open) {
+		return nil, ErrKBNotOpen
+	}
 	if k.ended {
 		k.open.Unlock()
 		return nil, ErrKBNotOpen
@@ -237,38 +264,15 @@ func (c *Component) kbOpenLocked(ctx context.Context, set assistantwire.KBSettin
 		OwnerLanguage: c.host.OwnerLanguage}
 	// The recording module's: the minutes' push, the live log's and meeting.json's changes, the day recordings' names
 	// and the day's push (none without it).
+	e.SetBackgroundWait(func(ctx context.Context) error { return c.waitForKBBackground(ctx, e) })
 	c.host.RecordingHook(e)
 	// The Lark user sync's messages the Lark gateway already archived are received but not written again
 	// (kb/align_gateway.go); every other source's pass through untouched.
 	e.Align = kb.NewGatewayAligner(e.Store)
 	e.ObserveChanges()
 	e.ExtraDirs = kbReadDirs(set.ExtraDirs)
-	if !k.passed {
-		k.passed = true
-		// Projects from before keywords existed get them at their next rewrite: the active ones are rewritten now (a
-		// few a run), so their Moments (company feed) posts can be found. Once: a marker in the data directory says it
-		// ran, and later starts mark nothing (kb/moments_link.go).
-		if n := e.SeedKeywords(60 * 24 * time.Hour); n > 0 {
-			c.host.Logf("kb: %d project(s) to be rewritten for their keywords", n)
-		}
-		if n := e.IgnoreNoiseProjects(); n > 0 {
-			c.host.Logf("kb: %d project(s) from notifications marked ignored", n)
-		}
-		if n := e.PruneProjectAliases(); n > 0 {
-			c.host.Logf("kb: took %d alias(es) off projects: other projects' names, too generic, or past the bound", n)
-		}
-		if changed, err := e.WriteIndex(); err != nil {
-			c.host.Logf("kb: refresh INDEX.md: %v", err)
-		} else if changed {
-			c.host.Logf("kb: refreshed INDEX.md")
-		}
-		if orphans := e.Store.OrphanChatDirs(); len(orphans) > 0 {
-			c.host.Logf("kb: found %d orphan chat dir(s) without meta.json", len(orphans))
-		}
-		if n := e.DedupeLarkSyncChats(); n > 0 {
-			c.host.Logf("kb: removed %d duplicate larksync message(s) already archived by the gateway", n)
-		}
-	}
+	// The one-time maintenance passes run from the archive lane after this engine is published (kbStartupPasses):
+	// a search arriving during a cold open must not wait for project scans, INDEX.md or duplicate-chat cleanup.
 	k.cur.Store(&Opened{eng: e, set: set})
 	return e, nil
 }
@@ -468,7 +472,15 @@ func (c *Component) loop(ctx context.Context) {
 		case !c.host.Hello(ctx).Assistant.Standby:
 			if e, err := c.Get(ctx); err == nil {
 				c.TakeWaiting(e) // turns that came while it could not open, also when another call opened it
-				lanes.startDue(func() bool { return c.kbPrepare(ctx, e) }, func(l *Lane) { c.RunLane(ctx, e, l) })
+				var policy kbPressurePolicy
+				policyKnown := false
+				lanes.startDueAdmitted(func() bool { return c.kbPrepare(ctx, e) }, func(_ *Lane, running int) bool {
+					if !policyKnown {
+						policy = c.kbPolicy(e)
+						policyKnown = true
+					}
+					return running < policy.heavyLimit
+				}, func(l *Lane) { c.RunLane(ctx, e, l) })
 			}
 		}
 		var soon <-chan time.Time
@@ -544,6 +556,58 @@ func (c *Component) kbPrepare(ctx context.Context, e *kb.Engine) bool {
 	return true
 }
 
+// kbStartupPasses is the one-time maintenance that used to run before a newly opened engine was published. It now
+// runs in the archive lane, after searches can already use the engine, and stops between passes when the manager is
+// stopping. The compression lane owns its own startup passes. The index and ordinary archive steps converge later.
+func (c *Component) kbStartupPasses(ctx context.Context, e *kb.Engine) {
+	if c.kb.passed {
+		return
+	}
+	for step := c.kb.startupStep; step < 6; step++ {
+		if ctx.Err() != nil {
+			return
+		}
+		// Each pass may list or rewrite the whole archive. Do not start the next one while a search is active, a
+		// user is actively reading the KB, or the host is under pressure; the step stays due for a later round.
+		if e.SearchActive() || c.kbPolicy(e).yieldIndex {
+			return
+		}
+		c.kb.startupStep = step + 1
+		switch step {
+		case 0:
+			// Projects from before keywords existed get them at their next rewrite: the active ones are rewritten now (a
+			// few a run), so their Moments (company feed) posts can be found. Once: a marker in the data directory says it
+			// ran, and later starts mark nothing (kb/moments_link.go).
+			if n := e.SeedKeywords(60 * 24 * time.Hour); n > 0 {
+				c.host.Logf("kb: %d project(s) to be rewritten for their keywords", n)
+			}
+		case 1:
+			if n := e.IgnoreNoiseProjects(); n > 0 {
+				c.host.Logf("kb: %d project(s) from notifications marked ignored", n)
+			}
+		case 2:
+			if n := e.PruneProjectAliases(); n > 0 {
+				c.host.Logf("kb: took %d alias(es) off projects: other projects' names, too generic, or past the bound", n)
+			}
+		case 3:
+			if changed, err := e.WriteIndex(); err != nil {
+				c.host.Logf("kb: refresh INDEX.md: %v", err)
+			} else if changed {
+				c.host.Logf("kb: refreshed INDEX.md")
+			}
+		case 4:
+			if orphans := e.Store.OrphanChatDirs(); len(orphans) > 0 {
+				c.host.Logf("kb: found %d orphan chat dir(s) without meta.json", len(orphans))
+			}
+		case 5:
+			if n := e.DedupeLarkSyncChats(); n > 0 {
+				c.host.Logf("kb: removed %d duplicate larksync message(s) already archived by the gateway", n)
+			}
+		}
+	}
+	c.kb.passed = true
+}
+
 // kbArchiveLane is one run of the archive lane (kb_lanes.go): its steps one after another, each under kbRun so a panic
 // in one is logged and the steps after it still run. First the archive is kept in the user's zone (kb/zone.go), before
 // anything is archived in it.
@@ -553,6 +617,7 @@ func (s *Component) kbArchiveLane(ctx context.Context, e *kb.Engine, r *Rounds) 
 		return // read a moment ago (kbPrepare); the next round tries again
 	}
 	s.guarded(ctx, func() { s.kbRezone(e.Store, loc) })
+	s.kbStartupPasses(ctx, e)
 	s.guarded(ctx, func() { s.Connectors(ctx, e) }) // mail, GitHub, the plugins'…, each when it is due
 	// Recordings: those past recording_days go, or keep only their minutes until minutes_days (every run: a setting may
 	// just have shortened), complete ones get their summary (their minutes are the minutes lane's). The retention is
