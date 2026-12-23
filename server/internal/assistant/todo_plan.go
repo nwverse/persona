@@ -441,9 +441,9 @@ func (s *Service) editTodoChecked(ctx context.Context, id string, e db.TodoEdit,
 		row = &r
 	}
 	var hold error
-	wasOpen := false
+	var wasOpen, wasTerminal bool
 	beforeWrite := func(live *Todo) bool {
-		wasOpen = live.DoneAt == nil
+		wasOpen, wasTerminal = live.DoneAt == nil, live.closedForGood()
 		if closeGuard != nil && s.todoDB() == nil {
 			hold = closeGuard(*live)
 		}
@@ -480,7 +480,7 @@ func (s *Service) editTodoChecked(ctx context.Context, id string, e db.TodoEdit,
 			}
 		}
 	}
-	if applied && out.DoneAt != nil && cur.DoneAt == nil {
+	if applied && !wasTerminal && out.closedForGood() {
 		s.syncRolePipelineLifecycle(ctx, out, rolepipeline.TaskReviewClosed, now)
 	}
 	if wasOpen && row.DoneAt != nil {

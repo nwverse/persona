@@ -422,7 +422,12 @@ func TestHandoffNotificationFailureStaysPendingAndRetriesSafely(t *testing.T) {
 	if !op.Pending || !mid.HandoffNotifiedAt.IsZero() {
 		t.Fatalf("failed handoff marked notified: doc=%+v op=%+v", mid.HandedOffToSupervisor, op)
 	}
-	if key1, _ := SupervisorHandoffSignal("t1", op.EffectKey, op.Note); !strings.Contains(key1, op.EffectKey) || strings.Contains(key1, "rev") {
+	other := in
+	other.IdempotencyKey = "hand-2"
+	if _, _, err := Recover(ctx, h, "t1", other, now); !errors.Is(err, ErrConflict) {
+		t.Fatalf("different key replaced the pending handoff: %v", err)
+	}
+	if key1, _ := SupervisorHandoffSignal("t1", op.EffectKey, op.Note, mid, "", "en"); !strings.Contains(key1, op.EffectKey) || strings.Contains(key1, "rev") {
 		t.Fatalf("handoff signal key = %q", key1)
 	}
 	h.mu.Lock()
@@ -434,6 +439,15 @@ func TestHandoffNotificationFailureStaysPendingAndRetriesSafely(t *testing.T) {
 	}
 	if _, _, notify, _, _ := h.counts(); notify != 2 {
 		t.Fatalf("notify calls = %d, want 2", notify)
+	}
+	h.notifyErr = fail
+	if _, _, err = Recover(ctx, h, "t1", other, now.Add(2*time.Second)); !errors.Is(err, fail) {
+		t.Fatalf("new handoff borrowed the old receipt: %v", err)
+	}
+	got, replayed, err := Recover(ctx, h, "t1", in, now.Add(3*time.Second))
+	if err != nil || !replayed || !got.HandoffNotifiedAt.IsZero() || len(got.RecoveryOps) != 2 ||
+		got.RecoveryOps[0].DeliveredAt.IsZero() || !got.RecoveryOps[1].Pending || !got.RecoveryOps[1].DeliveredAt.IsZero() {
+		t.Fatalf("old replay settled the newer handoff: %+v, %v, %v", got, replayed, err)
 	}
 }
 
@@ -604,6 +618,53 @@ func TestReworkBoundaryFailureSequenceChain(t *testing.T) {
 	}
 }
 
+func TestCancelAndHotSwapRejectReplacementAfterCASConflict(t *testing.T) {
+	for _, action := range []string{"cancel", "hot-swap"} {
+		t.Run(action, func(t *testing.T) {
+			now := time.Now().UTC()
+			original, replacement := testPipeline(t, 2), testPipeline(t, 2)
+			replacement.CreatedAt = original.CreatedAt.Add(time.Second)
+			current, writes := original, 0
+			var cancel http.HandlerFunc
+			h := &routeHostAdapter{
+				HandleTodoAndTaskFn: func(todoRoute, _ string, fn http.HandlerFunc) {
+					if todoRoute == assistantwire.RouteTodoRolePipelineCancel {
+						cancel = fn
+					}
+				},
+				HandleFn:             func(string, http.HandlerFunc) {},
+				FullRoleFn:           func(*http.Request) bool { return true },
+				EnabledFn:            func(context.Context) bool { return true },
+				EnsureTodosLoadedFn:  func(context.Context) error { return nil },
+				LoadFn:               func(context.Context, string) (*assistantwire.RolePipeline, error) { return Clone(current), nil },
+				LangFn:               func(context.Context) string { return "en" },
+				TaskFactsFn:          func(context.Context, string) TaskFacts { return TaskFacts{} },
+				CollaborationRolesFn: func(context.Context) []assistantwire.CollaborationRole { return rulesTestRoles() },
+				SaveFn: func(context.Context, *assistantwire.RolePipeline, int64, time.Time) (*assistantwire.RolePipeline, error) {
+					writes++
+					current = replacement
+					return nil, ErrConflict
+				},
+			}
+			if action == "cancel" {
+				RegisterRoutes(h, nil)
+				req := httptest.NewRequest(http.MethodPost, "/api/v1/todos/t1/pipeline/cancel", strings.NewReader(`{"idempotency_key":"cancel"}`))
+				req.SetPathValue("id", "t1")
+				w := httptest.NewRecorder()
+				cancel(w, req)
+				if w.Code != http.StatusConflict {
+					t.Fatalf("cancel returned %d: %s", w.Code, w.Body.String())
+				}
+			} else if _, err := HotSwap(t.Context(), h, "t1", assistantwire.RolePipelineHotSwapRequest{Role: "@dev", IdempotencyKey: "swap"}, now); !errors.Is(err, ErrConflict) {
+				t.Fatalf("hot-swap returned %v", err)
+			}
+			if writes != 1 || current != replacement {
+				t.Fatalf("%s touched the replacement document after conflict: %d writes", action, writes)
+			}
+		})
+	}
+}
+
 func TestCancelReplayReleasesSeatsAndArchiveKeepsDelivery(t *testing.T) {
 	now := time.Now().UTC()
 	p := stoppedStagePipeline(t, now)
@@ -712,5 +773,36 @@ func TestPipelineResponseRejectsMixedRevisionsAndLocalizesEarlierErrors(t *testi
 	WriteHTTPError(w, previous, "ja")
 	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), i18n.T(i18n.Ja, "assistant-role_pipeline.err_no_supervisor")) || strings.Contains(w.Body.String(), previous.Error()) {
 		t.Fatalf("an earlier caller's language crossed the HTTP boundary: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestUnavailableProjectionDefersRecoveryAndStopsNudges(t *testing.T) {
+	now := time.Now().UTC()
+	p := stoppedStagePipeline(t, now)
+	unavailable := TaskFacts{ReadFailed: true}
+	nudge := &selfHealHost{testCASStore: newTestCASStore(p), facts: unavailable, sessions: idleSession(), known: true}
+	if err := SelfHealReceiptMissing(t.Context(), nudge, p, now); err != nil {
+		t.Fatal(err)
+	}
+	if cur, _ := nudge.load(); nudge.sendCount() != 0 || cur.ReceiptNudge != nil {
+		t.Fatalf("unavailable projection produced a nudge: %+v", cur)
+	}
+	pendingAction(t, p, assistantwire.RolePipelineRecoveryActionRetryStage, TaskFacts{}, now)
+	key := p.RecoveryOps[0].EffectKey
+	h := &recoveryFixture{testCASStore: newTestCASStore(p), facts: unavailable, lang: "en"}
+	if err := ReconcileRecovery(t.Context(), h, "t1", now); !errors.Is(err, ErrTaskFactsUnavailable) {
+		t.Fatalf("unavailable projection: %v", err)
+	}
+	mid, _ := h.load()
+	if h.redispatch != 0 || !mid.RecoveryOps[0].Pending || mid.RecoveryOps[0].Stale {
+		t.Fatalf("unavailable projection settled or executed the operation: %+v", mid)
+	}
+	h.facts = TaskFacts{}
+	if err := ReconcileRecovery(t.Context(), h, "t1", now.Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := h.load()
+	if h.redispatch != 1 || len(h.redispatchKeys) != 1 || h.redispatchKeys[0] != key || got.RecoveryOps[0].Pending {
+		t.Fatalf("recovery lost its pending effect: %+v, keys=%v", got, h.redispatchKeys)
 	}
 }

@@ -34,5 +34,6 @@
   "err_conflict": "The collaboration pipeline changed or could not complete this action. Refresh and try again.",
   "err_recovery_failed": "The recovery action could not be completed. Check that the computer is connected and try again.",
   "reason_pending_review_unconfirmed": "The work is waiting for review. The final stage has no confirmed result.",
+  "err_projection_unavailable": "The task status is unavailable. Please try again shortly.",
   "err_off": "Turn on collaboration roles to use this pipeline."
 }

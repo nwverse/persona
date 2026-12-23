@@ -56,11 +56,19 @@ func blockedPipeline(t *testing.T, id string, now time.Time) *assistantwire.Role
 
 func boolTrue(p *bool) bool { return p != nil && *p }
 
+func bindReviewWorker(t *testing.T, svc *assistant.Service, hub *roleTestHub, id string) {
+	t.Helper()
+	session := "sess_" + id
+	linkReviewAgent(t, svc, id, "server", session)
+	hub.setSessions([]proto.Session{{MachineID: "server", SessionID: session, Title: "Stage", Cwd: "/code", Agent: "claude", State: proto.StateIdle, Status: "idle"}})
+}
+
 func TestPipelineRecoverAPIRevisionIdempotencyAndHumanErrorContract(t *testing.T) {
 	now := time.Now().UTC()
 	hub := &roleTestHub{}
 	svc, _, st := newReviewService(t, hub)
 	id := createReviewTodo(t, svc, "Recover a blocked pipeline")
+	bindReviewWorker(t, svc, hub, id)
 	st.seedPipeline(t, id, blockedPipeline(t, id, now))
 
 	stale := recoverPost(t, svc, id, `{"action":"unblock","expected_revision":99}`)
@@ -110,6 +118,9 @@ func TestPipelineRecoverAPIRevisionIdempotencyAndHumanErrorContract(t *testing.T
 		replayed.Pipeline == nil || replayed.Pipeline.State != assistantwire.RolePipelineRunning || len(replayed.Pipeline.RecoveryOps) != 1 {
 		t.Fatalf("idempotent replay = %d %s", replay.Code, replay.Body.String())
 	}
+	if sends := hub.sent(); len(sends) != 1 || sends[0].ClientMsgID != out.Pipeline.RecoveryOps[0].EffectKey {
+		t.Fatalf("unblock deliveries: %+v", sends)
+	}
 	reuse := recoverPost(t, svc, id, `{"action":"archive","idempotency_key":"recover-1"}`)
 	if reuse.Code != http.StatusConflict || !strings.Contains(reuse.Body.String(), `"code":"pipeline_action_not_allowed"`) {
 		t.Fatalf("key reuse = %d %s", reuse.Code, reuse.Body.String())
@@ -126,6 +137,7 @@ func TestPipelineRecoverConcurrentExpectedRevisionAllowsOneWriter(t *testing.T) 
 	hub := &roleTestHub{}
 	svc, _, st := newReviewService(t, hub)
 	id := createReviewTodo(t, svc, "Concurrent pipeline recovery")
+	bindReviewWorker(t, svc, hub, id)
 	st.seedPipeline(t, id, blockedPipeline(t, id, now))
 
 	var wg sync.WaitGroup
@@ -153,8 +165,27 @@ func TestPipelineRecoverConcurrentExpectedRevisionAllowsOneWriter(t *testing.T) 
 		}
 	}
 	final := st.pipelineDocument(t, id)
-	if okCount != 1 || conflictCount != 1 || len(final.RecoveryOps) != 1 || final.RecoveryOps[0].Pending {
+	if okCount != 1 || conflictCount != 1 || len(final.RecoveryOps) != 1 || final.RecoveryOps[0].Pending || len(hub.sent()) != 1 {
 		t.Fatalf("concurrent results = %v %v doc=%+v", codes, bodies, final)
+	}
+}
+
+func TestPipelineRecoverUnconfirmedLaunchIsNotSuccess(t *testing.T) {
+	hub := &roleTestHub{} // no session is returned for a start
+	svc, _, st := newReviewService(t, hub)
+	id := createReviewTodo(t, svc, "Recover a stage without a worker")
+	st.seedPipeline(t, id, blockedPipeline(t, id, time.Now().UTC()))
+	body := `{"action":"unblock","expected_revision":1,"idempotency_key":"start"}`
+	for range 2 {
+		rec := recoverPost(t, svc, id, body)
+		if rec.Code != http.StatusConflict || strings.Contains(rec.Body.String(), `"replayed":true`) {
+			t.Fatalf("unconfirmed launch: %d %s", rec.Code, rec.Body.String())
+		}
+		doc := st.pipelineDocument(t, id)
+		if len(doc.RecoveryOps) != 1 || !doc.RecoveryOps[0].Pending || !doc.RecoveryOps[0].CompletedAt.IsZero() || doc.Delivery == nil ||
+			string(doc.Delivery.Key) != doc.RecoveryOps[0].EffectKey || doc.Delivery.StartFrom == nil || len(hub.sent()) != 0 {
+			t.Fatalf("unconfirmed claim: %+v", doc)
+		}
 	}
 }
 

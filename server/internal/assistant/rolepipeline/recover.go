@@ -99,6 +99,8 @@ func localizeRecoveryError(err error, lang string) error {
 		return localizedErr(ls.kind, lang, ls.key, ls.args)
 	}
 	switch {
+	case errors.Is(err, ErrTaskFactsUnavailable):
+		return localizedErr(ErrTaskFactsUnavailable, lang, "assistant-role_pipeline.err_projection_unavailable")
 	case errors.Is(err, ErrOff):
 		return localizedErr(ErrOff, lang, "assistant-role_pipeline.err_off")
 	case errors.Is(err, errRecoveryStale):
@@ -134,7 +136,7 @@ type RecoverHost interface {
 	TaskFacts(ctx context.Context, todoID string) TaskFacts
 	RetryStart(ctx context.Context, todoID string, failedAt time.Time) (bool, error)
 	Redispatch(ctx context.Context, todoID string, p *assistantwire.RolePipeline, now time.Time) error
-	NudgeReceipt(ctx context.Context, todoID string, p *assistantwire.RolePipeline, now time.Time) error
+	NudgeReceipt(ctx context.Context, todoID string, op assistantwire.RolePipelineRecoveryOp, now time.Time) error
 	NotifySupervisor(ctx context.Context, todoID string, p *assistantwire.RolePipeline, key, note string, now time.Time) error
 	SkipReview(ctx context.Context, todoID string, p *assistantwire.RolePipeline, now time.Time) error
 }
@@ -198,6 +200,9 @@ func recoveryActionAllowed(p *assistantwire.RolePipeline, action assistantwire.R
 	if !action.Valid() {
 		return invalidActionErr(lang)
 	}
+	if facts.ReadFailed {
+		return ErrTaskFactsUnavailable
+	}
 	if action == assistantwire.RolePipelineRecoveryActionArchive {
 		return nil
 	}
@@ -229,6 +234,9 @@ func recoveryActionAllowed(p *assistantwire.RolePipeline, action assistantwire.R
 	}
 	switch action {
 	case assistantwire.RolePipelineRecoveryActionHandoffSupervisor:
+		if op := currentSupervisorHandoff(p); p.HandedOffToSupervisor && op != nil && op.Pending && !op.Stale {
+			return recoveryInProgressErr(lang)
+		}
 		if facts.SupervisorSession == "" {
 			return localizedErr(ErrNotAllowed, lang, "assistant-role_pipeline.err_no_supervisor")
 		}
@@ -246,17 +254,11 @@ func recoveryActionAllowed(p *assistantwire.RolePipeline, action assistantwire.R
 		return actionNotAllowedErr(lang)
 	}
 	if action == assistantwire.RolePipelineRecoveryActionNudgeReceipt {
-		if handoffClaimed(p) || parallelStageOf(p) {
-			return actionNotAllowedErr(lang)
-		}
-		if !currentBoundStage(p) {
+		if !currentBoundStage(p) && !parallelStageOf(p) {
 			return invalidRecoveryStateErr(lang, "assistant-role_pipeline.err_no_bound_session")
 		}
-		if p.State != assistantwire.RolePipelineRunning && p.State != assistantwire.RolePipelineStateRework {
-			n := currentNudge(p)
-			if p.State != assistantwire.RolePipelineNeedsUser || n == nil || !n.Escalated {
-				return actionNotAllowedErr(lang)
-			}
+		if pendingManualNudge(p) || !manualNudgeAllowed(p, facts) {
+			return actionNotAllowedErr(lang)
 		}
 		return nil
 	}
@@ -332,20 +334,9 @@ func ApplyRecovery(p *assistantwire.RolePipeline, in assistantwire.RolePipelineR
 		}
 		p.UpdatedAt = now
 	case assistantwire.RolePipelineRecoveryActionNudgeReceipt:
-		ss, _ := StageSessionFor(p, p.Current)
-		if p.State == assistantwire.RolePipelineNeedsUser {
-			p.State = activeStateOf(p)
-		}
-		clearBlocked(p)
-		lastKey := string(proto.NewStartIdempotencyKey(now))
-		p.ReceiptNudge = &assistantwire.RolePipelineReceiptNudge{
-			StageIndex: p.Current, Round: p.ReworkRounds + 1,
-			MachineID: ss.MachineID, SessionID: ss.SessionID,
-			Count: 1, Max: ReceiptNudgeMax, Attempts: 1,
-			LastKey: lastKey, LastAt: now, NextAt: now.Add(ReceiptNudgeDelay),
-		}
-		result.EffectKey = lastKey
-		p.UpdatedAt = now
+		// The operation owns the key. Keep the original escalation and
+		// reminder budget intact until the worker confirms receipt.
+		result.EffectKey = string(proto.NewStartIdempotencyKey(now))
 	case assistantwire.RolePipelineRecoveryActionUnblock:
 		result.EffectKey = string(proto.NewStartIdempotencyKey(now))
 		if parallelStageOf(p) {
@@ -359,6 +350,9 @@ func ApplyRecovery(p *assistantwire.RolePipeline, in assistantwire.RolePipelineR
 		}
 		p.UpdatedAt = now
 	case assistantwire.RolePipelineRecoveryActionSkipReview:
+		if parallelStageOf(p) {
+			retainSeats(p, p.Stages[p.Current].VerifySeats)
+		}
 		p.ReceiptNudge = nil
 		p.HandedOffToSupervisor, p.HandoffPriorState, p.HandoffNote, p.Supervisor, p.HandoffNotifiedAt = false, "", "", "", time.Time{}
 		if FinalPassed(p) {
@@ -370,6 +364,9 @@ func ApplyRecovery(p *assistantwire.RolePipeline, in assistantwire.RolePipelineR
 		}
 		p.UpdatedAt = now
 	case assistantwire.RolePipelineRecoveryActionHandoffSupervisor:
+		if parallelStageOf(p) {
+			retainSeats(p, p.Stages[p.Current].VerifySeats)
+		}
 		p.HandoffPriorState = activeStateOf(p)
 		p.HandedOffToSupervisor = true
 		p.Supervisor = facts.SupervisorSession
@@ -510,6 +507,16 @@ func reconcileRetiredSeats(ctx context.Context, host RecoverHost, todoID string,
 	return host.Save(ctx, next, p.Revision, now)
 }
 
+func currentSupervisorHandoff(p *assistantwire.RolePipeline) *assistantwire.RolePipelineRecoveryOp {
+	for i := len(p.RecoveryOps) - 1; i >= 0; i-- {
+		op := &p.RecoveryOps[i]
+		if op.Action == assistantwire.RolePipelineRecoveryActionHandoffSupervisor && op.DocCreatedAt.Equal(p.CreatedAt) {
+			return op
+		}
+	}
+	return nil
+}
+
 func recoveryTargetMatches(cur *assistantwire.RolePipeline, op assistantwire.RolePipelineRecoveryOp) bool {
 	if cur == nil || !cur.CreatedAt.Equal(op.DocCreatedAt) {
 		return false
@@ -525,7 +532,11 @@ func recoveryTargetMatches(cur *assistantwire.RolePipeline, op assistantwire.Rol
 			(cur.State == assistantwire.RolePipelineCompleted ||
 				cur.State == assistantwire.RolePipelineCancelled && cur.ClosedReason == assistantwire.RolePipelineClosedTaskAccepted)
 	case assistantwire.RolePipelineRecoveryActionHandoffSupervisor:
-		return cur.HandedOffToSupervisor && cur.Supervisor == op.Supervisor && cur.Current == op.StageIndex
+		current := currentSupervisorHandoff(cur)
+		return current != nil && current.EffectKey == op.EffectKey && current.At.Equal(op.At) &&
+			cur.HandedOffToSupervisor && cur.Supervisor == op.Supervisor && cur.Current == op.StageIndex &&
+			cur.ReworkRounds == op.ReworkRounds && cur.Current >= 0 && cur.Current < len(cur.Stages) &&
+			cur.Stages[cur.Current].ID == op.StageID && cur.Stages[cur.Current].VerifyGeneration == op.StageGeneration
 	}
 	if cur.Current != op.StageIndex || cur.ReworkRounds != op.ReworkRounds || cur.Current < 0 || cur.Current >= len(cur.Stages) {
 		return false
@@ -539,24 +550,16 @@ func recoveryTargetMatches(cur *assistantwire.RolePipeline, op assistantwire.Rol
 		assistantwire.RolePipelineRecoveryActionRetryStart:
 		return cur.State == assistantwire.RolePipelineRunning || cur.State == assistantwire.RolePipelineStateRework
 	case assistantwire.RolePipelineRecoveryActionNudgeReceipt:
-		if cur.State != assistantwire.RolePipelineRunning && cur.State != assistantwire.RolePipelineStateRework {
-			return false
-		}
-		if cur.ReceiptNudge == nil || cur.ReceiptNudge.LastKey != op.EffectKey || cur.ReceiptNudge.Escalated {
-			return false
-		}
 		ss, ok := StageSessionFor(cur, cur.Current)
-		if !ok || ss.MachineID != op.MachineID || ss.SessionID != op.SessionID {
-			return false
-		}
-		return true
+		return ok && ss.MachineID == op.MachineID && ss.SessionID == op.SessionID &&
+			manualNudgeStage(cur) && len(cur.RecoveryOps) > 0 && recoveryOpIndex(cur, op) == len(cur.RecoveryOps)-1
 	}
 	return false
 }
 
 // claimReady reports whether op has no live execution lease and may be claimed now.
 func claimReady(op assistantwire.RolePipelineRecoveryOp, now time.Time) bool {
-	return op.ClaimedAt.IsZero() || !now.Before(op.ClaimUntil)
+	return !now.Before(op.NudgeRetryAt) && (op.ClaimedAt.IsZero() || !now.Before(op.ClaimUntil))
 }
 
 // A request key is scoped to one document. Never attach a stale sweep or a late
@@ -607,18 +610,36 @@ func updateRecoveryOp(ctx context.Context, host RecoverHost, todoID string, expe
 }
 
 func claimRecoveryOp(ctx context.Context, host RecoverHost, todoID string, expected assistantwire.RolePipelineRecoveryOp, now time.Time) (*assistantwire.RolePipeline, error) {
-	return updateRecoveryOp(ctx, host, todoID, expected, now, func(_ *assistantwire.RolePipeline, op *assistantwire.RolePipelineRecoveryOp) error {
+	var refused error
+	saved, err := updateRecoveryOp(ctx, host, todoID, expected, now, func(p *assistantwire.RolePipeline, op *assistantwire.RolePipelineRecoveryOp) error {
 		if !claimReady(*op, now) {
 			return ErrConflict
+		}
+		refused = nil
+		if op.Action == assistantwire.RolePipelineRecoveryActionNudgeReceipt && op.DeliveredAt.IsZero() &&
+			!recoveryEffectDone(p, *op, TaskFacts{}) {
+			if refused = prepareManualNudge(p, op, host.TaskFacts(ctx, todoID), now); refused != nil {
+				return nil // persist the refusal or retry deadline without taking a lease
+			}
 		}
 		op.ClaimedAt, op.ClaimUntil = now, now.Add(recoveryClaimLease)
 		return nil
 	})
+	if err != nil {
+		return nil, err
+	}
+	return saved, refused
 }
 
 func releaseRecoveryClaim(ctx context.Context, host RecoverHost, todoID string, expected assistantwire.RolePipelineRecoveryOp, now time.Time, stale bool) {
 	_, _ = updateRecoveryOp(ctx, host, todoID, expected, now, func(_ *assistantwire.RolePipeline, op *assistantwire.RolePipelineRecoveryOp) error {
 		op.ClaimedAt, op.ClaimUntil = time.Time{}, time.Time{}
+		if op.Action == assistantwire.RolePipelineRecoveryActionNudgeReceipt && op.DeliveredAt.IsZero() {
+			stale = stale || op.NudgeAttempts >= receiptNudgeAttemptsMax
+			if stale {
+				op.NudgeRetryAt = time.Time{}
+			}
+		}
 		if stale && (len(op.RetiredSeats) == 0 || !op.SeatsReleasedAt.IsZero()) {
 			op.Pending, op.Stale = false, true
 		}
@@ -626,12 +647,42 @@ func releaseRecoveryClaim(ctx context.Context, host RecoverHost, todoID string, 
 	})
 }
 
+func awaitingStageReceipt(p *assistantwire.RolePipeline, op assistantwire.RolePipelineRecoveryOp) bool {
+	return (op.Action == assistantwire.RolePipelineRecoveryActionRetryStage || op.Action == assistantwire.RolePipelineRecoveryActionUnblock) &&
+		p.Delivery != nil && string(p.Delivery.Key) == op.EffectKey && op.DeliveredAt.IsZero()
+}
+
+// A launch intent (including a legacy "completed" intent) is not a successful
+// handoff. Only the receipt written with its binding proves execution.
+func stageDeliveryOutcome(p *assistantwire.RolePipeline, op assistantwire.RolePipelineRecoveryOp, lang string) error {
+	if op.Action != assistantwire.RolePipelineRecoveryActionRetryStage && op.Action != assistantwire.RolePipelineRecoveryActionUnblock {
+		return nil
+	}
+	if !op.DeliveredAt.IsZero() && op.DeliveredSession != "" {
+		return nil
+	}
+	if awaitingStageReceipt(p, op) {
+		return recoveryInProgressErr(lang)
+	}
+	if op.DeliveryTarget != nil || op.Pending && (p.Delivery != nil || p.HandedOffToSupervisor) {
+		return recoveryStaleErr(lang)
+	}
+	return nil
+}
+
 func completeRecoveryOp(ctx context.Context, host RecoverHost, todoID string, expected assistantwire.RolePipelineRecoveryOp, now time.Time) (*assistantwire.RolePipeline, error) {
 	return updateRecoveryOp(ctx, host, todoID, expected, now, func(p *assistantwire.RolePipeline, op *assistantwire.RolePipelineRecoveryOp) error {
+		if err := stageDeliveryOutcome(p, *op, host.Lang(ctx)); err != nil {
+			return err
+		}
 		op.Pending = false
 		op.CompletedAt = now
 		op.ClaimedAt, op.ClaimUntil = time.Time{}, time.Time{}
-		if op.Action == assistantwire.RolePipelineRecoveryActionHandoffSupervisor && recoveryTargetMatches(p, *op) && p.HandoffNotifiedAt.IsZero() {
+		if op.Action == assistantwire.RolePipelineRecoveryActionHandoffSupervisor {
+			if !recoveryTargetMatches(p, *op) {
+				return errRecoveryStale
+			}
+			op.DeliveredAt, op.DeliveredSession = now, assistantwire.RolePipelineSessionID(op.Supervisor)
 			p.HandoffNotifiedAt = now
 		}
 		return nil
@@ -662,12 +713,15 @@ func waitRecoveryOp(ctx context.Context, host RecoverHost, todoID string, expect
 			if op.Stale {
 				return cur, false, recoveryStaleErr(lang)
 			}
+			if err := stageDeliveryOutcome(cur, op, lang); err != nil {
+				return cur, false, err
+			}
 			return cur, true, nil
 		}
 		if claimReady(op, now) {
 			return nil, false, nil
 		}
-		if time.Now().After(deadline) {
+		if op.ClaimedAt.IsZero() && now.Before(op.NudgeRetryAt) || time.Now().After(deadline) {
 			return nil, false, recoveryInProgressErr(lang)
 		}
 		select {
@@ -681,11 +735,9 @@ func waitRecoveryOp(ctx context.Context, host RecoverHost, todoID string, expect
 func recoveryEffectDone(cur *assistantwire.RolePipeline, op assistantwire.RolePipelineRecoveryOp, facts TaskFacts) bool {
 	switch op.Action {
 	case assistantwire.RolePipelineRecoveryActionRetryStage, assistantwire.RolePipelineRecoveryActionUnblock:
-		return cur.Delivery != nil && string(cur.Delivery.Key) == op.EffectKey
+		return !op.DeliveredAt.IsZero() && op.DeliveredSession != ""
 	case assistantwire.RolePipelineRecoveryActionNudgeReceipt:
 		return cur.ReceiptNudge != nil && cur.ReceiptNudge.LastKey == op.EffectKey && !cur.ReceiptNudge.SentAt.IsZero()
-	case assistantwire.RolePipelineRecoveryActionHandoffSupervisor:
-		return cur.HandedOffToSupervisor && cur.Supervisor == op.Supervisor && !cur.HandoffNotifiedAt.IsZero()
 	case assistantwire.RolePipelineRecoveryActionRetryStart:
 		return !factsBlockAuto(facts)
 	}
@@ -703,6 +755,9 @@ func performRecoverySideEffect(ctx context.Context, host RecoverHost, todoID str
 		return errRecoveryStale
 	}
 	facts := host.TaskFacts(ctx, todoID)
+	if facts.ReadFailed {
+		return ErrTaskFactsUnavailable
+	}
 	facts.Lang = lang
 	if recoveryEffectDone(p, op, facts) {
 		return nil
@@ -711,6 +766,12 @@ func performRecoverySideEffect(ctx context.Context, host RecoverHost, todoID str
 	case assistantwire.RolePipelineRecoveryActionArchive:
 		return nil
 	case assistantwire.RolePipelineRecoveryActionRetryStage, assistantwire.RolePipelineRecoveryActionUnblock:
+		if p.HandedOffToSupervisor || p.Delivery != nil && string(p.Delivery.Key) != op.EffectKey {
+			return errRecoveryStale
+		}
+		if p.Delivery != nil {
+			return recoveryInProgressErr(lang)
+		}
 		bound, _ := StageSessionFor(p, p.Current)
 		if op.DeliveryTarget != nil || bound.MachineID != op.MachineID || bound.SessionID != op.SessionID {
 			// An older manager may have bound a new session without persisting a
@@ -732,8 +793,7 @@ func performRecoverySideEffect(ctx context.Context, host RecoverHost, todoID str
 		return host.Redispatch(ctx, todoID, p, now)
 	case assistantwire.RolePipelineRecoveryActionRetryStart:
 		if facts.Waiting && !facts.StartFailed && !taskFactsClosed(facts) {
-			// An unavailable task projection is conservatively marked waiting.
-			// It cannot prove that this retry has already reopened the task.
+			// A wait alone cannot prove this retry has already reopened the task.
 			return ErrConflict
 		}
 		if taskFactsClosed(facts) || facts.Waiting || facts.OwnerHeld || facts.DecisionOpen ||
@@ -761,13 +821,13 @@ func performRecoverySideEffect(ctx context.Context, host RecoverHost, todoID str
 		}
 		return nil
 	case assistantwire.RolePipelineRecoveryActionNudgeReceipt:
-		if factsBlockAuto(facts) {
+		if facts.receiptUnknown && !factsBlockAuto(facts) {
+			return ErrTaskFactsUnavailable
+		}
+		if !manualNudgeAllowed(p, facts) {
 			return errRecoveryStale
 		}
-		if p.ReceiptNudge == nil {
-			return ErrConflict
-		}
-		return host.NudgeReceipt(ctx, todoID, p, now)
+		return host.NudgeReceipt(ctx, todoID, op, now)
 	case assistantwire.RolePipelineRecoveryActionHandoffSupervisor:
 		if !p.HandedOffToSupervisor || p.Supervisor == "" || p.Supervisor != op.Supervisor {
 			return errRecoveryStale
@@ -875,7 +935,13 @@ func Recover(ctx context.Context, host RecoverHost, todoID string, in assistantw
 				if op.Stale {
 					return p, false, recoveryStaleErr(lang)
 				}
+				if err := stageDeliveryOutcome(p, op, lang); err != nil {
+					return p, false, err
+				}
 				return p, true, nil
+			}
+			if awaitingStageReceipt(p, op) {
+				return p, false, recoveryInProgressErr(lang)
 			}
 			if claimReady(op, now) {
 				claimed, cerr := claimRecoveryOp(ctx, host, todoID, op, now)
@@ -952,6 +1018,9 @@ func ReconcileRecovery(ctx context.Context, host RecoverHost, todoID string, now
 	for _, op := range p.RecoveryOps {
 		if !op.Pending || op.Stale {
 			continue
+		}
+		if awaitingStageReceipt(p, op) {
+			continue // the delivery poller owns the outstanding attempt
 		}
 		if !claimReady(op, now) {
 			continue

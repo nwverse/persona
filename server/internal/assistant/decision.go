@@ -414,7 +414,7 @@ func (s *Service) settleFindingDrop(ctx context.Context, t Todo, a *acceptAsk, c
 		return acceptResult{}, err
 	}
 	s.deadlineAnswered(ctx, id, a.AskedAt)
-	s.endAskWithTextDelivery(ctx, id, a.AskedAt, "", row.Choice, decisionTextRecorded)
+	s.endAskWithTextDelivery(ctx, id, a.AskedAt, "", row.Choice, decisionTextRecorded, nil)
 	completeDismissal()
 	finding, _ := taskapp.FindingDropNames(a.Reason)
 	if structured {
@@ -547,12 +547,12 @@ func (s *Service) chooseOptionLocked(ctx context.Context, id, asked, label strin
 	l := s.botLang(ctx)
 	s.deadlineAnswered(ctx, id, a.AskedAt) // their own answer: no default at its deadline, even if the send fails
 	msg := decisionformat.RelayChosen(l, cmp.Or(a.Headline, a.Reason), label, a.WhyOwner, a.Options, a.OptionLeadsFull)
+	row := db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: id,
+		Question: cmp.Or(a.Reason, i18n.T(l, "assistant-reports.verdict_decide")), Choice: decisionText(label),
+		Source: db.DecisionManual, SourceMachine: relayedDecisionRef(ctx).MachineID, SourceSession: relayedDecisionRef(ctx).SessionID,
+		Reason: ownerChatDecisionProof(ctx).Reason, SourceMessage: ownerChatDecisionProof(ctx).SourceMessage}
 	if a.Check == "" && !supervisorDecisionSettlement(ctx) {
-		at := decisionNow()
-		row := db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: id,
-			Question: cmp.Or(a.Reason, i18n.T(l, "assistant-reports.verdict_decide")), Choice: decisionText(label),
-			Source: db.DecisionManual, SourceMachine: relayedDecisionRef(ctx).MachineID, SourceSession: relayedDecisionRef(ctx).SessionID,
-			Reason: ownerChatDecisionProof(ctx).Reason, SourceMessage: ownerChatDecisionProof(ctx).SourceMessage, CreatedAt: at}
+		row.CreatedAt = decisionNow()
 		result, decisionID, err := s.takeRecordedDecisionAnswer(ctx, id, t, a, row, msg, label)
 		if err != nil {
 			return acceptResult{}, err
@@ -579,17 +579,13 @@ func (s *Service) chooseOptionLocked(ctx context.Context, id, asked, label strin
 	}
 	decisionID := projection.DecisionAskID(a.AskedAt)
 	if st := s.todoDB(); st != nil {
-		at, dec := decisionNow(), "dec_"+randomHex(8)
-		row := db.TodoDecisionRow{ID: dec, TodoID: id,
-			Question: cmp.Or(a.Reason, i18n.T(l, "assistant-reports.verdict_decide")), Choice: decisionText(label),
-			Source: db.DecisionManual, SourceMachine: relayedDecisionRef(ctx).MachineID, SourceSession: relayedDecisionRef(ctx).SessionID,
-			Reason: ownerChatDecisionProof(ctx).Reason, SourceMessage: ownerChatDecisionProof(ctx).SourceMessage, CreatedAt: at}
+		row.CreatedAt = decisionNow()
 		if ok, err := s.insertDecision(ctx, st, ownerDecisionProvenance(ctx, t, *a, a.Options[i], row)); err != nil {
 			s.logf("task %s: decision: %v", id, err)
 		} else if ok {
-			decisionID = dec
-			s.ownerDecided(id, dec, a.WhyOwner)
-			s.decisionsChanged(ctx, id, at)
+			decisionID = row.ID
+			s.ownerDecided(id, row.ID, a.WhyOwner)
+			s.decisionsChanged(ctx, id, row.CreatedAt)
 		}
 	}
 	result := acceptSucceeded()
@@ -607,7 +603,7 @@ func (s *Service) chooseOptionLocked(ctx context.Context, id, asked, label strin
 		return acceptResult{}, err
 	}
 	s.issueCompositeOneShot(ctx, t, a, i, decisionID)
-	s.endAskWithTextDelivery(ctx, id, a.AskedAt, "", label, "", a.Check == "" && sendErr == nil)
+	s.endAskWithTextDelivery(ctx, id, a.AskedAt, "", label, "", observedDecisionAnswer(a.Check == "" && sendErr == nil, label, msg))
 	completeDismissal()
 	return result, nil
 }
@@ -760,18 +756,19 @@ func (s *Service) answerDecisionTextLocked(ctx context.Context, st todoStore, t 
 	if err := s.checkDecided(ctx, t, a, row.Choice, false); err != nil {
 		return FeedItem{}, acceptResult{}, err
 	}
-	s.endAskWithTextDelivery(ctx, id, a.AskedAt, "", row.Choice, decisionTextRecorded)
+	s.endAskWithTextDelivery(ctx, id, a.AskedAt, "", row.Choice, decisionTextRecorded, nil)
 	return FeedItem{}, acceptSucceeded(), nil
 }
 
-// endAsk marks task id's decision asked at as answered (response: the fixed answer it got, or chosen: the option
-// taken that was not the recommended one), and redraws its cards.
-func (s *Service) endAsk(ctx context.Context, id string, asked time.Time, response, chosen string) {
-	s.endAskWithTextDelivery(ctx, id, asked, response, chosen, "")
+// The card omits the recommended choice. The delivery receipt always retains the actual answer.
+func observedDecisionAnswer(sent bool, option, text string) *decisionAnswerReceipt {
+	if !sent {
+		return nil
+	}
+	return &decisionAnswerReceipt{Choice: cmp.Or(option, text), Answer: option, RelayText: text, Delivery: decisionAnswerSent, PipelineResumePending: true}
 }
 
-// endAskWithTextDelivery persists the observed free-text outcome with the answer before redrawing any cards.
-func (s *Service) endAskWithTextDelivery(ctx context.Context, id string, asked time.Time, response, chosen string, delivery decisionTextDelivery, delivered ...bool) {
+func (s *Service) endAskWithTextDelivery(ctx context.Context, id string, asked time.Time, response, chosen string, delivery decisionTextDelivery, delivered *decisionAnswerReceipt) {
 	b := &s.accept
 	b.mu.Lock()
 	a := b.asks[id]
@@ -780,10 +777,10 @@ func (s *Service) endAskWithTextDelivery(ctx context.Context, id string, asked t
 		return
 	}
 	a.AcceptedAt, a.Response, a.Chosen, a.TextDelivery = time.Now().UTC(), response, chosen, delivery
-	// Only option/fixed-answer callers use endAsk; explicit text always supplies its delivery outcome.
 	a.OptionTaken = delivery == "" && response == "" && chosen != ""
-	if len(delivered) > 0 && delivered[0] {
-		a.Answer = &decisionAnswerReceipt{Choice: chosen, Delivery: decisionAnswerSent, UpdatedAt: a.AcceptedAt}
+	if delivered != nil {
+		delivered.UpdatedAt = a.AcceptedAt
+		a.Answer = delivered
 	}
 	saved := s.saveAcceptErrLocked(ctx) == nil
 	cp := *a
@@ -870,7 +867,7 @@ func (s *Service) ownerCannotAnswer(ctx context.Context, id, asked, response str
 		b.mu.Unlock()
 		s.askChanged(ctx)
 	} else {
-		s.endAskWithTextDelivery(ctx, id, a.AskedAt, response, "", decisionTextRecorded)
+		s.endAskWithTextDelivery(ctx, id, a.AskedAt, response, "", decisionTextRecorded, nil)
 	}
 	ag := lastAgent(t)
 	s.workEvent(ag.MachineID, ag.SessionID, workOwnerCannot, map[string]any{"todo": id, "response": response,

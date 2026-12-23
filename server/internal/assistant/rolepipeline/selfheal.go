@@ -55,7 +55,7 @@ func taskFactsOf(h any, ctx context.Context) TaskFacts {
 }
 
 func factsBlockAuto(f TaskFacts) bool {
-	return f.Done || f.Cancelled || f.TakenOver || f.Superseded || f.Closed || f.StartFailed ||
+	return f.ReadFailed || f.Done || f.Cancelled || f.TakenOver || f.Superseded || f.Closed || f.StartFailed ||
 		f.Waiting || f.DecisionOpen || f.OwnerHeld
 }
 
@@ -126,7 +126,7 @@ func planReceiptNudge(p *assistantwire.RolePipeline, ss assistantwire.RolePipeli
 func escalateNudge(p *assistantwire.RolePipeline, n *assistantwire.RolePipelineReceiptNudge, now time.Time) {
 	if p.State != assistantwire.RolePipelineNeedsUser {
 		n.PriorState = p.State
-		p.State = assistantwire.RolePipelineNeedsUser
+		p.State, p.BlockedAt = assistantwire.RolePipelineNeedsUser, now
 	}
 	n.Escalated, n.EscalatedAt = true, now
 	p.UpdatedAt = now
@@ -185,7 +185,7 @@ func nudgeTargetMatches(cur, expected *assistantwire.RolePipeline) bool {
 }
 
 func nudgeSendable(p *assistantwire.RolePipeline) bool {
-	return p != nil && p.Delivery == nil && p.ArchivedAt.IsZero() && !p.HandedOffToSupervisor &&
+	return p != nil && p.Delivery == nil && p.ArchivedAt.IsZero() && !p.HandedOffToSupervisor && !pendingManualNudge(p) &&
 		(p.State == assistantwire.RolePipelineRunning || p.State == assistantwire.RolePipelineStateRework)
 }
 
@@ -216,22 +216,8 @@ func SendReceiptNudge(ctx context.Context, h DeliveryHost, p *assistantwire.Role
 	if !ok || ss.SessionID == "" || ss.MachineID == "" {
 		return fmt.Errorf("%w: %s", ErrInvalid, "the current stage has no bound session to remind")
 	}
-	text := ReceiptNudgeMessage(cur, cur.ReceiptNudge, lang)
-	sendCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	defer cancel()
-	var reply struct {
-		OK     bool `json:"ok"`
-		Queued bool `json:"queued"`
-		Waits  bool `json:"waits_on_computer"`
-	}
-	err = h.Call(sendCtx, string(ss.MachineID), assistantwire.DeviceSessionSend, map[string]any{
-		"session_id": string(ss.SessionID), "client_msg_id": cur.ReceiptNudge.LastKey, "text": text,
-	}, &reply)
-	if err != nil {
+	if err := sendReceiptReminder(ctx, h, cur, ss, cur.ReceiptNudge, lang); err != nil {
 		return err
-	}
-	if !reply.OK && !reply.Queued && !reply.Waits {
-		return errors.New("the computer did not accept the stage reminder")
 	}
 	updated := false
 	if _, _, err := Update(
@@ -433,43 +419,25 @@ func ScheduleReceiptNudge(ctx context.Context, h DeliveryHost, p *assistantwire.
 	})
 }
 
-// ApplyManualNudge sends an owner-requested receipt reminder immediately, resetting an escalated block first.
-func ApplyManualNudge(ctx context.Context, h DeliveryHost, p *assistantwire.RolePipeline, lang string, now time.Time) (*assistantwire.RolePipeline, error) {
-	if p == nil || p.Current < 0 || p.Current >= len(p.Stages) {
-		return nil, ErrInvalid
+func sendReceiptReminder(ctx context.Context, h DeliveryHost, cur *assistantwire.RolePipeline, ss assistantwire.RolePipelineStageSession, n *assistantwire.RolePipelineReceiptNudge, lang string) error {
+	text := ReceiptNudgeMessage(cur, n, lang)
+	sendCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	var reply struct {
+		OK     bool `json:"ok"`
+		Queued bool `json:"queued"`
+		Waits  bool `json:"waits_on_computer"`
 	}
-	ss, ok := StageSessionFor(p, p.Current)
-	if !ok || ss.SessionID == "" || ss.MachineID == "" {
-		return nil, fmt.Errorf("%w: %s", ErrInvalid, "the current stage has no bound session to remind")
-	}
-	next := Clone(p)
-	if next.State == assistantwire.RolePipelineNeedsUser {
-		target := next.HandoffPriorState
-		if target != assistantwire.RolePipelineRunning && target != assistantwire.RolePipelineStateRework {
-			target = stageActiveState(next)
-		}
-		next.State = target
-	}
-	next.HandedOffToSupervisor, next.HandoffPriorState, next.HandoffNote, next.Supervisor, next.HandoffNotifiedAt = false, "", "", "", time.Time{}
-	next.ReceiptNudge = &assistantwire.RolePipelineReceiptNudge{
-		StageIndex: next.Current, Round: next.ReworkRounds + 1,
-		MachineID: ss.MachineID, SessionID: ss.SessionID,
-		Count: 1, Max: ReceiptNudgeMax, Attempts: 1,
-		LastKey: string(proto.NewStartIdempotencyKey(now)), LastAt: now, NextAt: now.Add(ReceiptNudgeDelay),
-	}
-	next.UpdatedAt = now
-	saved, err := h.Save(ctx, next, p.Revision, now)
+	err := h.Call(sendCtx, string(ss.MachineID), assistantwire.DeviceSessionSend, map[string]any{
+		"session_id": string(ss.SessionID), "client_msg_id": n.LastKey, "text": text,
+	}, &reply)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if err := SendReceiptNudge(ctx, h, saved, lang, now); err != nil {
-		return saved, err
+	if !reply.OK && !reply.Queued && !reply.Waits {
+		return errors.New("the computer did not accept the stage reminder")
 	}
-	if cur, lerr := h.Load(ctx); lerr == nil && cur != nil {
-		saved = cur
-	}
-	ScheduleReceiptNudge(ctx, h, saved)
-	return saved, nil
+	return nil
 }
 
 func stageActiveState(p *assistantwire.RolePipeline) assistantwire.RolePipelineState {
@@ -494,19 +462,57 @@ func ResumePipeline(ctx context.Context, h ResumeHost, todoID string, trigger Re
 // callers never resume on a stale Todo snapshot captured before the compare-and-set.
 func ResumePipelineWithTodo[T any](ctx context.Context, h ResumeHost, todoID string, trigger ResumeTrigger, now time.Time,
 	lookup func(string) (T, bool), factsFn func(T) TaskFacts, sessionsFn func(T) []proto.Session, decidedAt time.Time) bool {
-	return resumeStage(ctx, h, todoID, trigger, now,
-		func() TaskFacts {
-			if t, ok := lookup(todoID); ok {
-				return factsFn(t)
-			}
-			return TaskFacts{Closed: true}
-		},
+	facts := func() TaskFacts {
+		if t, ok := lookup(todoID); ok {
+			return factsFn(t)
+		}
+		return TaskFacts{Closed: true}
+	}
+	resumed := resumeStage(ctx, h, todoID, trigger, now, facts,
 		func(*assistantwire.RolePipeline) []proto.Session {
 			if t, ok := lookup(todoID); ok {
 				return sessionsFn(t)
 			}
 			return nil
 		}, decidedAt)
+	if !trigger.decisionDelivered || decidedAt.IsZero() || !h.On(ctx) {
+		return resumed
+	}
+	p, err := h.Load(ctx, todoID)
+	return err == nil && (decisionResumeSettled(p, decidedAt) || taskFactsClosed(facts()))
+}
+
+func decisionResumeSettled(p *assistantwire.RolePipeline, acceptedAt time.Time) bool {
+	if p == nil || settled(p) || handoffClaimed(p) || p.CreatedAt.After(acceptedAt) {
+		return true
+	}
+	if p.State == assistantwire.RolePipelineNeedsUser {
+		return blockedOccurrence(p).After(acceptedAt)
+	}
+	for _, op := range p.RecoveryOps {
+		if op.Pending && op.DecisionResume && op.DocCreatedAt.Equal(p.CreatedAt) && op.DecisionAcceptedAt.Equal(acceptedAt) {
+			return false
+		}
+	}
+	return true
+}
+
+func blockedOccurrence(p *assistantwire.RolePipeline) time.Time {
+	if !p.BlockedAt.IsZero() {
+		return p.BlockedAt
+	}
+	// Older documents have no occurrence stamp, but may retain the receipt.
+	for i := len(p.Attempts) - 1; i >= 0; i-- {
+		a := p.Attempts[i]
+		if a.StageIndex == p.Current && a.Round == p.ReworkRounds+1 &&
+			(a.Kind == assistantwire.RoleReceiptBlocked || a.Reason == "rework budget exhausted") {
+			return a.At
+		}
+	}
+	if n := currentNudge(p); n != nil && n.Escalated {
+		return n.EscalatedAt
+	}
+	return p.UpdatedAt
 }
 
 // ResumeTrigger distinguishes a working-session observation from an answered owner decision.
@@ -561,9 +567,13 @@ func resumeStage(ctx context.Context, h ResumeHost, todoID string, trigger Resum
 	if p.State != assistantwire.RolePipelineNeedsUser || p.HandedOffToSupervisor || p.Delivery != nil || !p.ArchivedAt.IsZero() {
 		return false
 	}
-	if trigger.decisionDelivered && len(decidedAt) > 0 && !decidedAt[0].IsZero() &&
-		(p.CreatedAt.After(decidedAt[0]) || p.UpdatedAt.After(decidedAt[0])) {
-		return false // a delivered receipt cannot resume a later block or a replacement pipeline
+	var acceptedAt time.Time
+	blockedAt := blockedOccurrence(p)
+	if trigger.decisionDelivered && len(decidedAt) > 0 {
+		acceptedAt = decidedAt[0]
+		if !acceptedAt.IsZero() && (p.CreatedAt.After(acceptedAt) || blockedAt.After(acceptedAt)) {
+			return false
+		}
 	}
 	if p.Current < 0 || p.Current >= len(p.Stages) || len(p.Stages[p.Current].ParallelRoles) > 0 {
 		return false
@@ -595,20 +605,21 @@ func resumeStage(ctx context.Context, h ResumeHost, todoID string, trigger Resum
 			if curBound != hasBound || (hasBound && (curSS.MachineID != pss.MachineID || curSS.SessionID != pss.SessionID)) {
 				return assistantwire.RolePipelineDecision{}, false, nil
 			}
-			if trigger.decisionDelivered && len(decidedAt) > 0 && !decidedAt[0].IsZero() && cur.UpdatedAt.After(decidedAt[0]) {
+			if !blockedOccurrence(cur).Equal(blockedAt) {
 				return assistantwire.RolePipelineDecision{}, false, nil
 			}
 			working := HasActiveSession(cur, sessions(cur), now)
 			if !trigger.decisionDelivered && !working {
 				return assistantwire.RolePipelineDecision{}, false, nil
 			}
+			cur.BlockedAt = blockedAt
 			before = Clone(cur)
 			cur.State = stageActiveState(cur)
 			preserveReceiptBudget(cur, now)
-			dispatch = trigger.decisionDelivered && !working
+			dispatch = trigger.decisionDelivered
 			if dispatch {
 				op := newRecoveryOp(cur, assistantwire.RolePipelineRecoverRequest{Action: assistantwire.RolePipelineRecoveryActionRetryStage}, RecoveryResult{}, nil, now)
-				op.DecisionResume = true
+				op.DecisionResume, op.DecisionAcceptedAt = true, acceptedAt
 				recordPendingRecovery(cur, op)
 			}
 			cur.UpdatedAt = now

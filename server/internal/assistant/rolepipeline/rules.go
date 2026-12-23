@@ -231,7 +231,7 @@ func Decide(p *assistantwire.RolePipeline, in assistantwire.RolePipelineReceipt,
 	if in.Kind == assistantwire.RoleReceiptBlocked {
 		attempt.Accepted, attempt.Reason = false, "blocked"
 		p.Attempts = appendAttempt(p.Attempts, attempt)
-		p.State = assistantwire.RolePipelineNeedsUser
+		p.State, p.BlockedAt = assistantwire.RolePipelineNeedsUser, now
 		p.UpdatedAt = now
 		decision.State, decision.Reason = p.State, "blocked"
 		return decision, nil
@@ -265,7 +265,7 @@ func Decide(p *assistantwire.RolePipeline, in assistantwire.RolePipelineReceipt,
 		if p.ReworkRounds >= p.MaxReworkRounds {
 			attempt.Reason = "rework budget exhausted"
 			p.Attempts = appendAttempt(p.Attempts, attempt)
-			p.State = assistantwire.RolePipelineNeedsUser
+			p.State, p.BlockedAt = assistantwire.RolePipelineNeedsUser, now
 			p.UpdatedAt = now
 			decision.State, decision.Reason = p.State, attempt.Reason
 			return decision, nil

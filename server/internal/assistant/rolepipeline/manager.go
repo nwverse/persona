@@ -84,7 +84,7 @@ func PlanReviewOperation(ctx context.Context, h ManagerHost, todoID, verdict, no
 	if plan.Next == nil {
 		return commit, nil
 	}
-	if plan.Sync.Dispatch && withDispatch && !PersonalStage(plan.Next) {
+	if plan.Sync.Dispatch && withDispatch && !PersonalStage(plan.Next) && !ParallelStageActive(plan.Next, plan.Next.Current) {
 		dp, err := PlanStageDispatch(ctx, h, todoID, plan.Next, plan.Next.Current, now)
 		if err != nil {
 			return nil, fmt.Errorf("prepare the collaboration pipeline stage route: %w; nothing was recorded", err)
@@ -92,6 +92,9 @@ func PlanReviewOperation(ctx context.Context, h ManagerHost, todoID, verdict, no
 		if dp != nil {
 			if err := PrepareDelivery(plan.Next, dp.Target, dp.Previous, now); err != nil {
 				return nil, err
+			}
+			if !dp.Existing {
+				plan.Next.Delivery.StartFrom = &dp.Prev
 			}
 			dp.Delivery = plan.Next.Delivery
 			commit.Dispatch = dp
@@ -197,14 +200,8 @@ func SyncTaskReviewRequest(ctx context.Context, h ManagerHost, todoID, verdict, 
 // handoff or send. A routing failure is returned so callers never report an unrouted rework as success.
 func FinishReviewCommit(ctx context.Context, h ManagerHost, todoID string, commit *ReviewCommit, saved *assistantwire.RolePipeline) error {
 	ctx = context.WithoutCancel(ctx)
-	d := h.Delivery(todoID)
-	if commit.Write != nil && saved != nil {
-		if p := commit.Plan.Previous; p != nil && p.State != assistantwire.RolePipelineCancelled && commit.Plan.Sync.Rerouted && p.Current >= 0 && p.Current < len(p.Stages) {
-			ReleaseSeats(ctx, d, p.Stages[p.Current].VerifySeats)
-		}
-		if saved.State == assistantwire.RolePipelineCancelled && saved.Current >= 0 && saved.Current < len(saved.Stages) {
-			ReleaseSeats(ctx, d, saved.Stages[saved.Current].VerifySeats)
-		}
+	if commit.Write != nil {
+		saved = releaseManagerSeats(ctx, h, todoID, saved, time.Now())
 	}
 	if commit.Dispatch != nil && saved != nil {
 		return RunStageDispatch(ctx, h, todoID, saved, commit.Dispatch)
@@ -231,6 +228,12 @@ func PlanStageDispatch(ctx context.Context, h ManagerHost, todoID string, p *ass
 			return nil, nil
 		}
 	}
+	return planStageFrom(ctx, h, todoID, p, stageIndex, prev, active)
+}
+
+// On restart re-resolve permissions and launch settings from the original
+// checkout, never from a worker that happened to become active afterwards.
+func planStageFrom(ctx context.Context, h ManagerHost, todoID string, p *assistantwire.RolePipeline, stageIndex int, prev assistantwire.RolePipelineStageSession, active bool) (*DispatchPlan, error) {
 	stage := p.Stages[stageIndex]
 	var worker any
 	mode, planCap := "", ""
@@ -244,7 +247,7 @@ func PlanStageDispatch(ctx context.Context, h ManagerHost, todoID string, p *ass
 	d, prev, compatible := HandoffDraft(p, stage, prev, mode, planCap, func(machine, session string) (assistantwire.ResolvedLaunchWire, bool) {
 		return h.ResolvedLaunchFor(machine, session)
 	}, h.ObservedMode)
-	cwd = d.Workdir
+	cwd := d.Workdir
 	resolved, pick, err := h.ResolveLaunch(ctx, todoID, d, worker)
 	if err != nil {
 		return nil, err
@@ -319,6 +322,14 @@ func StartWorkerAsync(ctx context.Context, h ManagerHost, todoID string, p *assi
 	prev, resolved, pick, confirmed := plan.Prev, plan.Resolved, plan.Pick, plan.Confirmed
 	cwd := op.Target.Cwd
 	go func() {
+		if op.StartFrom != nil {
+			if err := setStartAttempt(ctx, h.Delivery(todoID), cur, time.Now().UTC()); err != nil {
+				if !errors.Is(err, ErrConflict) {
+					h.Logf("task %s: claim handoff start: %v", todoID, err)
+				}
+				return
+			}
+		}
 		if plan.Launch.Worktree {
 			var prepErr error
 			cwd, prepErr = PrepareWorkspace(ctx, h.Delivery(todoID), cur, prev, func() (string, error) {
@@ -330,7 +341,7 @@ func StartWorkerAsync(ctx context.Context, h ManagerHost, todoID string, p *assi
 					h.Logf("task %s: stage %d record handoff workspace failure: %v", todoID, stageIndex+1, finishErr)
 					if latest, loadErr := h.Load(ctx, todoID); loadErr != nil {
 						h.Logf("task %s: stage %d reload after workspace failure: %v", todoID, stageIndex+1, loadErr)
-					} else if latest != nil {
+					} else if sameStageLaunch(cur, latest) && ownsDelivery(latest, op) && delivering(latest) {
 						if blockErr := BlockStage(ctx, h, todoID, latest, stageIndex, prepErr); blockErr != nil {
 							h.Logf("task %s: stage %d blocked receipt: %v", todoID, stageIndex+1, blockErr)
 						}
@@ -341,9 +352,14 @@ func StartWorkerAsync(ctx context.Context, h ManagerHost, todoID string, p *assi
 		}
 		resolved.Workdir = cwd
 		if !StillClaimed(ctx, h.Delivery(todoID), op) {
+			if op.StartFrom != nil {
+				if err := setStartAttempt(ctx, h.Delivery(todoID), cur, time.Time{}); err != nil && !errors.Is(err, ErrConflict) {
+					h.Logf("task %s: release unsubmitted start: %v", todoID, err)
+				}
+			}
 			return
 		}
-		c, err := h.StartWorker(ctx, todoID, resolved, pick, confirmed, StageMessageFor(h, ctx, todoID, p, stageIndex), h.Title(todoID), op.Key)
+		c, err := h.StartWorker(ctx, todoID, resolved, pick, confirmed, StageMessageFor(h, ctx, todoID, cur, stageIndex), h.Title(todoID), op.Key)
 		if h.Unknown(err) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) || err == nil && c.SessionID == "" {
 			return
 		}
@@ -353,6 +369,36 @@ func StartWorkerAsync(ctx context.Context, h ManagerHost, todoID string, p *assi
 	}()
 }
 
+// A replay may restore only the launch saved with the claim. Recompute
+// permission checks and runtime availability, but never redirect to a
+// different computer, launch configuration or an existing session.
+func replayStageStart(ctx context.Context, h ManagerHost, p *assistantwire.RolePipeline) error {
+	id, op := string(p.TodoID), p.Delivery
+	if op.StartFrom == nil || op.Target.SessionID != "" || op.Target.StageIndex != p.Current ||
+		op.HotSwapKey != pendingHotSwapKey(p, p.Current) || PersonalStage(p) || len(p.Stages[p.Current].ParallelRoles) > 0 {
+		return ErrConflict
+	}
+	from := *op.StartFrom
+	if machine, session, _, _, active := h.Agent(id); active &&
+		(machine != string(from.MachineID) || session != string(from.SessionID)) {
+		return ErrConflict
+	}
+	plan, err := planStageFrom(ctx, h, id, p, p.Current, from, op.Previous != "")
+	if err != nil {
+		return err
+	}
+	plan.Target.At = op.Target.At
+	if op.Target.Worktree && op.Target.Cwd != from.Cwd {
+		// Preparation already saved the isolated checkout.
+		plan.Target.Cwd, plan.Launch.Worktree = op.Target.Cwd, false
+	}
+	if plan.Existing || plan.Previous != op.Previous || plan.Target != op.Target || string(plan.Resolved.Machine) != string(op.Target.MachineID) {
+		return ErrConflict
+	}
+	StartWorkerAsync(ctx, h, id, p, plan)
+	return nil
+}
+
 // HandoffStage starts a fresh Agent for a stage the live session cannot satisfy.
 func HandoffStage(ctx context.Context, h ManagerHost, todoID string, p *assistantwire.RolePipeline, stageIndex int) error {
 	return HandoffStageWithKey(ctx, h, todoID, p, stageIndex, "")
@@ -360,6 +406,7 @@ func HandoffStage(ctx context.Context, h ManagerHost, todoID string, p *assistan
 
 // HandoffStageWithKey is HandoffStage with a stable delivery key for a recovered dispatch.
 func HandoffStageWithKey(ctx context.Context, h ManagerHost, todoID string, p *assistantwire.RolePipeline, stageIndex int, key string) error {
+	key = textfmt.Clip(textfmt.OneLine(key), 200)
 	latest := p
 	for attempt := 0; attempt < 3; attempt++ {
 		if attempt > 0 {
@@ -368,14 +415,44 @@ func HandoffStageWithKey(ctx context.Context, h ManagerHost, todoID string, p *a
 			if err != nil {
 				return fmt.Errorf("reload the collaboration pipeline for handoff: %w", err)
 			}
-			if !sameStageRound(p, latest) || !delivering(latest) || latest.Current != stageIndex || PersonalStage(latest) || len(latest.Stages[stageIndex].ParallelRoles) > 0 {
+		}
+		if !sameStageRound(p, latest) || !delivering(latest) || latest.Current != stageIndex ||
+			PersonalStage(latest) || len(latest.Stages[stageIndex].ParallelRoles) > 0 ||
+			factsBlockAuto(taskFactsOf(h.Delivery(todoID), ctx)) {
+			return ErrConflict
+		}
+		if key != "" || pendingHotSwapKey(p, stageIndex) != "" {
+			if !sameStageLaunch(p, latest) {
 				return ErrConflict
 			}
-			if latest.Delivery != nil {
-				return nil
+		}
+		if key != "" {
+			if original := deliveryRecovery(p, proto.StartIdempotencyKey(key)); original != nil {
+				idx := recoveryOpIndex(latest, *original)
+				if idx < 0 || latest.RecoveryOps[idx].Stale {
+					return ErrConflict
+				}
+				current := latest.RecoveryOps[idx]
+				if !current.DeliveredAt.IsZero() && current.DeliveredSession != "" {
+					return nil
+				}
+				if !current.Pending || !current.ClaimedAt.Equal(original.ClaimedAt) {
+					return ErrConflict
+				}
 			}
+		}
+		if latest.Delivery != nil {
+			if key != "" && string(latest.Delivery.Key) == key && latest.Delivery.Target.StageIndex == stageIndex {
+				return recoveryInProgressErr(h.Lang(ctx))
+			}
+			return ErrConflict
+		}
+		if attempt > 0 {
 			machine, session, _, _, active := h.Agent(todoID)
 			if active && StageBoundToAgent(latest, assistantwire.RolePipelineMachineID(machine), assistantwire.RolePipelineSessionID(session)) {
+				if key != "" {
+					return ErrConflict
+				}
 				return nil
 			}
 		}
@@ -390,7 +467,7 @@ func HandoffStageWithKey(ctx context.Context, h ManagerHost, todoID string, p *a
 		if plan == nil {
 			return localizedErr(ErrConflict, h.Lang(ctx), "assistant-role_pipeline.err_no_runner")
 		}
-		claimed, err := ClaimDeliveryWithKey(ctx, h.Delivery(todoID), latest, plan.Target, plan.Previous, key, now)
+		claimed, err := claimStageDelivery(ctx, h.Delivery(todoID), latest, plan.Target, plan.Previous, key, now, plan.Prev)
 		if errors.Is(err, ErrConflict) {
 			continue
 		}
@@ -425,6 +502,8 @@ func HotSwap(ctx context.Context, host RouteHost, todoID string, in assistantwir
 	}
 	key := textfmt.Clip(textfmt.OneLine(in.IdempotencyKey), 200)
 	lang := host.Lang(ctx)
+	var original time.Time
+	var originalStage int
 	for attempt := 0; attempt < 4; attempt++ {
 		p, err := host.Load(ctx, todoID)
 		if err != nil {
@@ -437,9 +516,17 @@ func HotSwap(ctx context.Context, host RouteHost, todoID string, in assistantwir
 			return nil, actionNotAllowedErr(lang)
 		}
 		facts := host.TaskFacts(ctx, todoID)
+		if facts.ReadFailed {
+			return nil, ErrTaskFactsUnavailable
+		}
 		targetIdx := p.Current
 		if in.StageIndex > 0 || in.StageIndex == 0 && len(p.Stages) > 0 && p.Current == 0 {
 			targetIdx = in.StageIndex
+		}
+		if attempt == 0 {
+			original, originalStage = p.CreatedAt, targetIdx
+		} else if !p.CreatedAt.Equal(original) || targetIdx != originalStage {
+			return nil, ErrConflict
 		}
 		if key != "" {
 			for i := len(p.HotSwaps) - 1; i >= 0; i-- {
@@ -531,7 +618,7 @@ func dispatchHotSwap(ctx context.Context, host RouteHost, todoID string, p *assi
 		}
 	}
 	if p.Delivery != nil {
-		if p.Delivery.Target.StageIndex == swap.StageIndex && !p.Delivery.Target.At.Before(swap.At) {
+		if ownsHotSwapDelivery(p.Delivery, swap) {
 			return p, nil
 		}
 		return p, ErrConflict
@@ -554,7 +641,7 @@ func dispatchHotSwap(ctx context.Context, host RouteHost, todoID string, p *assi
 		if got.RequestKey != swap.RequestKey || !got.At.Equal(swap.At) || got.ToRole != swap.ToRole {
 			return cur, ErrConflict
 		}
-		if got.HandoffSent || sameStageRound(p, cur) && cur.Delivery != nil && cur.Delivery.Target.StageIndex == swap.StageIndex && !cur.Delivery.Target.At.Before(swap.At) {
+		if got.HandoffSent || sameStageRound(p, cur) && cur.Delivery != nil && ownsHotSwapDelivery(cur.Delivery, got) {
 			return cur, nil
 		}
 		break
@@ -720,17 +807,15 @@ func RedispatchStage(ctx context.Context, h ManagerHost, todoID string, p *assis
 // execution path: a bound session is sent to, an unbound stage hands off to a prior worker, a parallel stage fans
 // out, and a personal stage must actually claim a live turn.
 func RedispatchStageWithKey(ctx context.Context, h ManagerHost, todoID string, p *assistantwire.RolePipeline, key string, now time.Time) error {
-	if p == nil || !h.On(ctx) || handoffClaimed(p) || !p.ArchivedAt.IsZero() ||
-		(p.State != assistantwire.RolePipelineRunning && p.State != assistantwire.RolePipelineStateRework) ||
-		p.Current < 0 || p.Current >= len(p.Stages) {
+	if !delivering(p) || !h.On(ctx) {
 		return ErrConflict
 	}
 	if key != "" {
 		key = string(proto.StartIdempotencyKey(textfmt.Clip(textfmt.OneLine(key), 200)))
 	}
 	if p.Delivery != nil {
-		if key != "" && string(p.Delivery.Key) == key {
-			return nil // the durable claim already owns this exact delivery; its reconciler finishes it
+		if key != "" && string(p.Delivery.Key) == key && p.Delivery.Target.StageIndex == p.Current {
+			return recoveryInProgressErr(h.Lang(ctx))
 		}
 		return ErrConflict
 	}
@@ -797,7 +882,7 @@ func ApplyPipelineReceipt(ctx context.Context, h ManagerHost, todoID string, in 
 	if err != nil {
 		return saved, decision, err
 	}
-	ReleaseResolvedSeats(ctx, h.Delivery(todoID), saved, in.StageIndex, decision)
+	saved = releaseManagerSeats(ctx, h, todoID, saved, now)
 	return saved, decision, nil
 }
 

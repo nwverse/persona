@@ -455,6 +455,7 @@ func SyncTaskReviewWithRequest(p *assistantwire.RolePipeline, verdict, note stri
 		p.HandedOffToSupervisor, p.HandoffPriorState, p.HandoffNote, p.Supervisor, p.HandoffNotifiedAt = false, "", "", "", time.Time{}
 		p.ClosedReason, p.ClosedAt, p.CancelKey = "", time.Time{}, ""
 		p.State = stageActiveState(p)
+		reopenParallel(p, now)
 		p.UpdatedAt = now
 		return TaskReviewSync{Changed: true, Dispatch: true}
 	case TaskReviewCompleted:
@@ -555,14 +556,52 @@ func StageMessage(p *assistantwire.RolePipeline, stageIndex int, locale, title, 
 		}
 	}
 	rendered := prompts.RenderRoleStage(prompt)
-	if n := len(p.HotSwaps); n > 0 {
-		swap := p.HotSwaps[n-1]
-		if !swap.HandoffSent && swap.StageIndex == stageIndex && swap.ToRole == stage.Role {
-			summary, findings := HandoffEvidence(p, stageIndex)
-			return prompts.RenderRoleHotSwap(prompts.RoleHotSwapPrompt{Language: language, Index: stageIndex + 1, Total: len(p.Stages), FromRole: string(swap.FromRole), ToRole: string(swap.ToRole), Summary: summary, Findings: strings.Join(findings, "; "), Reason: swap.Reason, Prompt: rendered})
-		}
+	if swap := pendingHotSwap(p, stageIndex); swap != nil && (p.Delivery == nil || ownsHotSwapDelivery(p.Delivery, *swap)) {
+		summary, findings := HandoffEvidence(p, stageIndex)
+		return prompts.RenderRoleHotSwap(prompts.RoleHotSwapPrompt{Language: language, Index: stageIndex + 1, Total: len(p.Stages), FromRole: string(swap.FromRole), ToRole: string(swap.ToRole), Summary: summary, Findings: strings.Join(findings, "; "), Reason: swap.Reason, Prompt: rendered})
 	}
 	return rendered
+}
+
+// pendingHotSwap finds the latest switch for this stage. Switches recorded for
+// later stages cannot hide a current switch whose delivery has yet to finish.
+func pendingHotSwap(p *assistantwire.RolePipeline, stageIndex int) *assistantwire.RolePipelineHotSwap {
+	if stageIndex < 0 || stageIndex >= len(p.Stages) {
+		return nil
+	}
+	for i := len(p.HotSwaps) - 1; i >= 0; i-- {
+		swap := &p.HotSwaps[i]
+		if swap.StageIndex == stageIndex {
+			if !swap.HandoffSent && swap.ToRole == p.Stages[stageIndex].Role {
+				return swap
+			}
+			return nil
+		}
+	}
+	return nil
+}
+
+func hotSwapKey(swap assistantwire.RolePipelineHotSwap) string {
+	return fmt.Sprintf("%d:%s:%s", swap.StageIndex, swap.At.UTC().Format(time.RFC3339Nano), swap.RequestKey)
+}
+
+func pendingHotSwapKey(p *assistantwire.RolePipeline, stageIndex int) string {
+	if swap := pendingHotSwap(p, stageIndex); swap != nil {
+		return hotSwapKey(*swap)
+	}
+	return ""
+}
+
+func ownsHotSwapDelivery(d *assistantwire.RoleStageDelivery, swap assistantwire.RolePipelineHotSwap) bool {
+	if d.Target.StageIndex != swap.StageIndex {
+		return false
+	}
+	if d.HotSwapKey != "" {
+		return d.HotSwapKey == hotSwapKey(swap)
+	}
+	// An old manager omitted the switch identity. A same-stage switch that
+	// predates the persisted claim is the only switch that claim could carry.
+	return !d.Target.At.Before(swap.At)
 }
 
 const (

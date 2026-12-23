@@ -272,10 +272,15 @@ type RolePipelineTodoID string
 // RoleStageDelivery is the one outstanding handoff for this document.
 // Target.SessionID is set for a message to an existing worker, empty for a new start.
 type RoleStageDelivery struct {
+	HotSwapKey string                    `json:"hot_swap_key,omitempty"`
 	PriorState RolePipelineState         `json:"prior_state"`
 	Key        proto.StartIdempotencyKey `json:"key"`
 	Target     RolePipelineStageSession  `json:"target"`
 	Previous   RolePipelineSessionID     `json:"previous,omitempty"`
+	// StartFrom pins the checkout and authority source from which to rebuild a
+	// worker launch. A legacy claim without this input is observation-only.
+	StartFrom        *RolePipelineStageSession `json:"start_from,omitempty"`
+	StartAttemptedAt time.Time                 `json:"start_attempted_at,omitzero"`
 }
 
 // RolePipelineReceiptNudge tracks the bounded, idempotent automatic reminder for a stage that stopped without a
@@ -301,13 +306,16 @@ type RolePipelineReceiptNudge struct {
 // RolePipelineRecoveryOp records one applied recovery request by its idempotency key, so a retry returns the same
 // outcome without applying the action twice.
 type RolePipelineRecoveryOp struct {
-	Key      string                     `json:"key"`
-	Action   RolePipelineRecoveryAction `json:"action"`
-	Revision int64                      `json:"revision"`
-	At       time.Time                  `json:"at"`
+	DecisionAcceptedAt time.Time                  `json:"decision_accepted_at,omitzero"`
+	Key                string                     `json:"key"`
+	Action             RolePipelineRecoveryAction `json:"action"`
+	Revision           int64                      `json:"revision"`
+	At                 time.Time                  `json:"at"`
 	// Pending marks an operation whose state change is persisted but whose side effect has not completed yet.
-	Pending        bool `json:"pending,omitempty"`
-	DecisionResume bool `json:"decision_resume,omitempty"`
+	Pending        bool      `json:"pending,omitempty"`
+	DecisionResume bool      `json:"decision_resume,omitempty"`
+	NudgeAttempts  int       `json:"nudge_attempts,omitempty"`
+	NudgeRetryAt   time.Time `json:"nudge_retry_at,omitzero"`
 	// Target binding: the document identity and stage the operation was applied to, so a pending operation is never
 	// resumed against a task that has since advanced or a new document.
 	DocCreatedAt    time.Time             `json:"doc_created_at,omitzero"`
@@ -342,6 +350,8 @@ type RolePipelineRecoveryOp struct {
 }
 
 type RolePipeline struct {
+	// BlockedAt identifies the current blocked occurrence independently of later writes.
+	BlockedAt       time.Time             `json:"blocked_at,omitzero"`
 	Delivery        *RoleStageDelivery    `json:"delivery,omitempty"`
 	PersonalTurn    *RolePersonalTurn     `json:"personal_turn,omitempty"`
 	TodoID          RolePipelineTodoID    `json:"todo_id"`

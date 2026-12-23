@@ -129,10 +129,20 @@ func TestPipelineHTTPUsesRequestLanguageAndHidesStorageFailures(t *testing.T) {
 
 type projectionGateStore struct{ *roleStore }
 
+func (s projectionGateStore) ListTodoStates(_ context.Context, ids []string) (map[string]db.TodoStateRow, error) {
+	states := map[string]db.TodoStateRow{}
+	for _, id := range ids {
+		if id == "task_canonical_pr" || id == "task_dep" {
+			states[id] = db.TodoStateRow{State: db.TodoStateRecord{Lifecycle: "open", ExecutionState: "idle"}}
+		}
+	}
+	return states, nil
+}
+
 func (s projectionGateStore) ListTodoRepositories(_ context.Context, ids []string) (map[string][]repository.TaskRepository, error) {
 	bound := make(map[string][]repository.TaskRepository)
 	for _, id := range ids {
-		if id == "task_pr" {
+		if id == "task_pr" || id == "task_canonical_pr" {
 			bound[id] = []repository.TaskRepository{{
 				RepoID: "repository",
 				Links:  []repository.TaskLink{{Kind: "pull_request", Role: repository.LinkRoleDelivery, CanonicalURL: "https://github.com/example/project/pull/1"}},
@@ -146,7 +156,7 @@ func TestPipelineActionsReadProjectedGatesAndBlockedAnswers(t *testing.T) {
 	now := time.Now().UTC()
 	var rows []db.TodoRow
 	pipelines := map[string][]byte{}
-	for _, id := range []string{"task_pr", "task_parent", "task_dep", "task_first", "task_ask"} {
+	for _, id := range []string{"task_pr", "task_canonical_pr", "task_parent", "task_dep", "task_first", "task_ask"} {
 		row := db.TodoRow{ID: id, Title: id, Origin: "conv1", ItemType: "task", CreatedAt: now.Add(-time.Hour), UpdatedAt: now}
 		if id == "task_dep" || id == "task_first" {
 			row.PartOf = "task_parent"
@@ -185,7 +195,7 @@ func TestPipelineActionsReadProjectedGatesAndBlockedAnswers(t *testing.T) {
 	hub := &roleTestHub{}
 	svc := assistant.New(assistant.Options{Hub: hub, Store: func() assistant.Store { return st }, Logf: func(string, ...any) {}, Modules: kernel.Builtin(), ID: "assistant"})
 	for _, alias := range []string{"todos", "tasks"} {
-		for _, id := range []string{"task_pr", "task_dep", "task_ask"} {
+		for _, id := range []string{"task_pr", "task_canonical_pr", "task_dep", "task_ask"} {
 			want := assistantwire.RolePipelineEffectiveStateTaskWaiting
 			if id == "task_ask" {
 				want = assistantwire.RolePipelineEffectiveStateNeedsUser
@@ -237,4 +247,66 @@ func listedPipelineIn(t *testing.T, svc *assistant.Service, alias, id, lang stri
 	}
 	t.Fatalf("missing %s in %s: %s", id, alias, rec.Body.String())
 	return nil
+}
+
+type failedProjectionStore struct {
+	*roleStore
+	source string
+}
+
+func (s failedProjectionStore) Setting(ctx context.Context, key string, v any) (bool, error) {
+	if key == "assistant.acceptance" && s.source == "decisions" {
+		return false, errors.New("private decision read error")
+	}
+	return s.roleStore.Setting(ctx, key, v)
+}
+
+func (s failedProjectionStore) ListTodoStates(context.Context, []string) (map[string]db.TodoStateRow, error) {
+	if s.source == "state" {
+		return nil, errors.New("private state read error")
+	}
+	return nil, nil
+}
+
+func (s failedProjectionStore) ListTodoRepositories(context.Context, []string) (map[string][]repository.TaskRepository, error) {
+	if s.source == "repositories" {
+		return nil, errors.New("private repository read error")
+	}
+	return nil, nil
+}
+
+func TestPipelineProjectionReadFailuresRejectActionsBeforeEffects(t *testing.T) {
+	for _, source := range []string{"state", "repositories", "decisions"} {
+		t.Run(source, func(t *testing.T) {
+			const id = "task_unreadable"
+			now := time.Now().UTC()
+			rows := []db.TodoRow{{ID: id, Title: id, Origin: "conv1", ItemType: "task", CreatedAt: now, UpdatedAt: now}}
+			st := failedProjectionStore{newRoleStore(rows, nil, map[string][]byte{id: needsUserPipeline(t, id, "session", now)}), source}
+			on, off := true, false
+			if err := st.PutSetting(t.Context(), "assistant", assistant.Settings{MachineID: "server", Main: "conv1", CollaborationRoles: &on, PromptDirect: &off}); err != nil {
+				t.Fatal(err)
+			}
+			hub := &roleTestHub{}
+			svc := assistant.New(assistant.Options{Hub: hub, Store: func() assistant.Store { return st }, Logf: func(string, ...any) {}, Modules: kernel.Builtin(), ID: "assistant"})
+			for _, alias := range []string{"todos", "tasks"} {
+				path := alias + "/" + id + "/pipeline"
+				check := func(route, body string) {
+					t.Helper()
+					res := pipelineRequest(svc, path+route, "full", "ja", body)
+					if res.Code != http.StatusServiceUnavailable || !strings.Contains(res.Body.String(), "pipeline_projection_unavailable") ||
+						!strings.Contains(res.Body.String(), i18n.T(i18n.Ja, "assistant-role_pipeline.err_projection_unavailable")) || strings.Contains(res.Body.String(), "private") {
+						t.Fatalf("%s%s %s: %d %s", path, route, body, res.Code, res.Body.String())
+					}
+					if st.pipeRevForTest(id) != 1 || len(hub.sent()) != 0 {
+						t.Fatalf("unavailable facts allowed changes: %s%s %s", path, route, body)
+					}
+				}
+				check("", "")
+				for _, action := range assistantwire.RolePipelineRecoveryKinds {
+					check("/recover", `{"action":"`+string(action)+`","expected_revision":1}`)
+				}
+				check("/hot-swap", `{"role":"@dev","expected_revision":1}`)
+			}
+		})
+	}
 }

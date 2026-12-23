@@ -32,19 +32,20 @@ const (
 // key. RelayText and Answer are kept so a manager restart retries exactly the words the owner approved, not a newly
 // localized rendering of them.
 type decisionAnswerReceipt struct {
-	ExecutionMode    string `json:"execution_mode,omitempty"`
-	SuccessorRuntime string `json:"successor_runtime,omitempty"`
-	Choice           string `json:"choice"`
-	Response         string `json:"response,omitempty"`
-	RelayText        string `json:"relay_text"`
-	Answer           string `json:"answer"`
-	SourceReason     string `json:"source_reason,omitempty"`
-	SourceMessage    string `json:"source_message,omitempty"`
-	SourceMachine    string `json:"source_machine,omitempty"`
-	SourceSession    string `json:"source_session,omitempty"`
-	FeedItemID       string `json:"feed_item_id,omitempty"`
-	Delivery         string `json:"delivery"`
-	LastError        string `json:"last_error,omitempty"`
+	PipelineResumePending bool   `json:"pipeline_resume_pending,omitempty"`
+	ExecutionMode         string `json:"execution_mode,omitempty"`
+	SuccessorRuntime      string `json:"successor_runtime,omitempty"`
+	Choice                string `json:"choice"`
+	Response              string `json:"response,omitempty"`
+	RelayText             string `json:"relay_text"`
+	Answer                string `json:"answer"`
+	SourceReason          string `json:"source_reason,omitempty"`
+	SourceMessage         string `json:"source_message,omitempty"`
+	SourceMachine         string `json:"source_machine,omitempty"`
+	SourceSession         string `json:"source_session,omitempty"`
+	FeedItemID            string `json:"feed_item_id,omitempty"`
+	Delivery              string `json:"delivery"`
+	LastError             string `json:"last_error,omitempty"`
 	// NeedsReconcile means the previous transport outcome may have reached the Agent. Replays must ask echo_status
 	// before sending again; an unknown echo result leaves the answer pending rather than risking duplicate input.
 	NeedsReconcile bool      `json:"needs_reconcile,omitempty"`
@@ -136,6 +137,17 @@ func (s *Service) storedDecisionAnswer(ctx context.Context, id, asked string) (*
 	if !ok || a.Answer == nil || !a.AskedAt.Equal(at) {
 		return nil, nil
 	}
+	// Previously an already delivered answer stored only the card's display choice.
+	// Repair a copy for replay. Never infer a payload for a resend.
+	if r := *a.Answer; r.Delivery == decisionAnswerSent && r.Attestation == nil && r.Answer == "" && r.RelayText == "" && r.Choice == a.Chosen {
+		if a.TextDelivery == decisionTextAgent {
+			r.RelayText = r.Choice
+		} else {
+			r.Choice = cmp.Or(r.Choice, a.Recommend)
+			r.Answer = r.Choice
+		}
+		a.Answer = &r
+	}
 	// Older builds could pair the first choice with a second request's payload.
 	// Refuse the pair before either a resend or an echo check can settle it.
 	if a.Answer.Choice != cmp.Or(a.Answer.Answer, strings.TrimSpace(a.Answer.RelayText)) {
@@ -146,18 +158,13 @@ func (s *Service) storedDecisionAnswer(ctx context.Context, id, asked string) (*
 
 func (s *Service) replayDecisionAnswer(ctx context.Context, id, asked, choice string) (acceptResult, bool, error) {
 	a, err := s.storedDecisionAnswer(ctx, id, asked)
-	if err != nil {
+	if err != nil || a == nil {
 		return acceptResult{}, a != nil, err
-	}
-	if a == nil {
-		return acceptResult{}, false, nil
 	}
 	if err := s.ensureTodosLoaded(ctx); err != nil {
 		return acceptResult{}, true, err
 	}
-	if choice == "" {
-		choice = a.Recommend // the one-click accept omits option and means this round's recommendation
-	}
+	choice = cmp.Or(choice, a.Recommend) // one-click accept omits the option
 	if err := permconfirm.CheckReplayExecutionMode(ctx, a.Answer.ExecutionMode); err != nil {
 		return acceptResult{}, true, err
 	}
@@ -523,6 +530,8 @@ func (s *Service) updateDecisionAnswerDelivery(ctx context.Context, id string, a
 		return nil
 	}
 	prior := *cur
+	receipt.PipelineResumePending = receipt.Delivery == decisionAnswerSent && receipt.Attestation == nil &&
+		(cur.Answer.PipelineResumePending || cur.Answer.Delivery != decisionAnswerSent)
 	settled := cur.Answer.Delivery == decisionAnswerPending // a write may have been answered pending: tell the hub (#25289)
 	cur.Answer = &receipt
 	switch receipt.Delivery {
@@ -568,26 +577,40 @@ func (s *Service) replayPendingDecisionAnswers(ctx context.Context, retell time.
 	}
 	b := &s.accept
 	b.mu.Lock()
-	if !s.loadAcceptLocked(ctx) {
-		b.mu.Unlock()
-		return
-	}
-	var pending [][2]any
-	var settled [][2]any
-	for id, a := range b.asks {
-		if a != nil && a.Answer != nil && a.Answer.Delivery == decisionAnswerPending {
-			pending = append(pending, [2]any{id, a.AskedAt})
-		} else if a != nil && a.Answer != nil && time.Since(a.Answer.UpdatedAt) < retell {
-			settled = append(settled, [2]any{id, *a})
+	eligible := make(map[string]acceptAsk)
+	if s.loadAcceptLocked(ctx) {
+		for id, a := range b.asks {
+			if a != nil && a.Answer != nil && (a.Answer.Delivery == decisionAnswerPending ||
+				a.Answer.PipelineResumePending || time.Since(a.Answer.UpdatedAt) < retell) {
+				eligible[id] = *a
+			}
 		}
 	}
 	b.mu.Unlock()
-	for _, item := range pending {
-		s.scheduleDecisionAnswer(item[0].(string), item[1].(time.Time))
-	}
-	for _, item := range settled {
-		id, ask := item[0].(string), item[1].(acceptAsk)
-		s.tellAnswerDelivery(id, ask.AskedAt, ask.Answer.Delivery)
+	for id, ask := range eligible {
+		if ask.Answer.Delivery == decisionAnswerPending {
+			s.scheduleDecisionAnswer(id, ask.AskedAt)
+			continue
+		}
+		if time.Since(ask.Answer.UpdatedAt) < retell {
+			s.tellAnswerDelivery(id, ask.AskedAt, ask.Answer.Delivery)
+		}
 		s.resumeRolePipelineForDecisionReceipt(ctx, id, ask)
+	}
+}
+
+// Clear the outbox obligation only for the settled receipt of this ask round.
+func (s *Service) settleDecisionPipelineResume(ctx context.Context, id string, askedAt time.Time) {
+	b := &s.accept
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if a := b.asks[id]; a != nil && a.AskedAt.Equal(askedAt) && a.Answer != nil && a.Answer.PipelineResumePending {
+		prior := a.Answer
+		receipt := *prior
+		receipt.PipelineResumePending = false
+		a.Answer = &receipt
+		if err := s.saveAcceptErrLocked(ctx); err != nil {
+			a.Answer = prior
+		}
 	}
 }

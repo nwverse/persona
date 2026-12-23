@@ -48,7 +48,7 @@ type PersonalHost interface {
 	// Advance follows an applied receipt: the review wake-up or the next stage's dispatch.
 	Advance(ctx context.Context, saved *assistantwire.RolePipeline, decision assistantwire.RolePipelineDecision, now time.Time) error
 	Logf(format string, args ...any)
-	ReleaseSeat(ctx context.Context, seat assistantwire.RolePipelineVerifySeat)
+	ReleaseSeat(ctx context.Context, seat assistantwire.RolePipelineVerifySeat) error
 }
 
 // CheckTurn admits a receipt only from the live turn of a personal stage, and never a turn's receipt elsewhere.

@@ -25,7 +25,8 @@ func ownsDelivery(p *assistantwire.RolePipeline, op *assistantwire.RoleStageDeli
 		return false
 	}
 	target := p.Delivery.Target
-	return target.MachineID == op.Target.MachineID && target.SessionID == op.Target.SessionID &&
+	return p.Delivery.HotSwapKey == op.HotSwapKey && p.Delivery.StartAttemptedAt.Equal(op.StartAttemptedAt) &&
+		target.MachineID == op.Target.MachineID && target.SessionID == op.Target.SessionID &&
 		target.StageIndex == op.Target.StageIndex && target.At.Equal(op.Target.At)
 }
 
@@ -40,7 +41,23 @@ func StillClaimed(ctx context.Context, h DeliveryHost, op *assistantwire.RoleSta
 		_, _ = h.Save(ctx, p, p.Revision, time.Now())
 		return false
 	}
-	return delivering(p)
+	return delivering(p) && !deliveryBlocked(p, taskFactsOf(h, ctx))
+}
+
+// The owner verification prompt stays open until its producer handoff and
+// feed item commit. Only the claim saved with that exact feedback round may
+// proceed through its own prompt. All independent gates still apply.
+func deliveryBlocked(p *assistantwire.RolePipeline, facts TaskFacts) bool {
+	if d := p.Delivery; facts.DecisionOpen && facts.VerificationKey != "" && d != nil &&
+		p.State == assistantwire.RolePipelineStateRework && d.PriorState == p.State && len(p.Reworks) > 0 &&
+		d.HotSwapKey == "" && deliveryRecovery(p, d.Key) == nil {
+		last := p.Reworks[len(p.Reworks)-1]
+		if last.RequestKey == facts.VerificationKey && last.Round == p.ReworkRounds && last.ToStage == p.Current &&
+			d.Target.StageIndex == p.Current && last.At.Equal(d.Target.At) {
+			facts.DecisionOpen = false
+		}
+	}
+	return factsBlockAuto(facts)
 }
 
 func settled(p *assistantwire.RolePipeline) bool {
@@ -48,7 +65,39 @@ func settled(p *assistantwire.RolePipeline) bool {
 }
 
 func delivering(p *assistantwire.RolePipeline) bool {
-	return p != nil && p.ArchivedAt.IsZero() && p.Current >= 0 && p.Current < len(p.Stages) && (p.State == assistantwire.RolePipelineRunning || p.State == assistantwire.RolePipelineStateRework)
+	return p != nil && !p.HandedOffToSupervisor && p.ArchivedAt.IsZero() && p.Current >= 0 && p.Current < len(p.Stages) && (p.State == assistantwire.RolePipelineRunning || p.State == assistantwire.RolePipelineStateRework)
+}
+
+func sameStageLaunch(p, cur *assistantwire.RolePipeline) bool {
+	if !sameStageRound(p, cur) || pendingHotSwapKey(p, p.Current) != pendingHotSwapKey(cur, cur.Current) {
+		return false
+	}
+	a, b := p.Stages[p.Current], cur.Stages[cur.Current]
+	return a.Role == b.Role && a.Runtime == b.Runtime && a.Launcher == b.Launcher && a.Model == b.Model &&
+		a.ReadOnly == b.ReadOnly && a.Worktree == b.Worktree && a.VerifyGeneration == b.VerifyGeneration &&
+		a.Kind == b.Kind && a.Prompt == b.Prompt && a.Contract == b.Contract &&
+		!PersonalStage(cur) && len(b.ParallelRoles) == 0
+}
+
+// Fence workspace preparation and worker start. An owner that discovers
+// a closed gate before dispatch can relinquish its unsubmitted attempt.
+// Once the RPC runs, only a node receipt can resolve the attempt.
+func setStartAttempt(ctx context.Context, h DeliveryHost, p *assistantwire.RolePipeline, at time.Time) error {
+	saved, _, err := Update(func() (*assistantwire.RolePipeline, error) { return h.Load(ctx) },
+		func(cur *assistantwire.RolePipeline, rev int64, now time.Time) (*assistantwire.RolePipeline, error) {
+			return h.Save(ctx, cur, rev, now)
+		}, time.Now().UTC(), func(cur *assistantwire.RolePipeline) (assistantwire.RolePipelineDecision, bool, error) {
+			if !sameStageLaunch(p, cur) || !ownsDelivery(cur, p.Delivery) ||
+				!at.IsZero() && (!h.On(ctx) || !delivering(cur) || deliveryBlocked(cur, taskFactsOf(h, ctx))) {
+				return assistantwire.RolePipelineDecision{}, false, ErrConflict
+			}
+			cur.Delivery.StartAttemptedAt = at
+			return assistantwire.RolePipelineDecision{}, true, nil
+		})
+	if err == nil {
+		p.Delivery.StartAttemptedAt = saved.Delivery.StartAttemptedAt
+	}
+	return err
 }
 
 func deliveryRecovery(p *assistantwire.RolePipeline, key proto.StartIdempotencyKey) *assistantwire.RolePipelineRecoveryOp {
@@ -70,7 +119,15 @@ func ClaimDelivery(ctx context.Context, h DeliveryHost, p *assistantwire.RolePip
 // ClaimDeliveryWithKey fences concurrent dispatchers using a caller-chosen stable idempotency key (empty generates
 // one), so a recovered handoff reuses the same node-side deduplication key instead of sending under a new one.
 func ClaimDeliveryWithKey(ctx context.Context, h DeliveryHost, p *assistantwire.RolePipeline, target assistantwire.RolePipelineStageSession, previous assistantwire.RolePipelineSessionID, key string, now time.Time) (*assistantwire.RolePipeline, error) {
-	if !h.On(ctx) || !delivering(p) || p.Current != target.StageIndex || p.Delivery != nil {
+	prev, _ := PriorStageSession(p)
+	if previous != "" && prev.SessionID != previous {
+		prev = LiveStageSession(p, target.MachineID, previous, "", target.Cwd)
+	}
+	return claimStageDelivery(ctx, h, p, target, previous, key, now, prev)
+}
+
+func claimStageDelivery(ctx context.Context, h DeliveryHost, p *assistantwire.RolePipeline, target assistantwire.RolePipelineStageSession, previous assistantwire.RolePipelineSessionID, key string, now time.Time, from assistantwire.RolePipelineStageSession) (*assistantwire.RolePipeline, error) {
+	if !h.On(ctx) || !delivering(p) || p.Current != target.StageIndex || p.Delivery != nil || factsBlockAuto(taskFactsOf(h, ctx)) {
 		return nil, ErrConflict
 	}
 	next := Clone(p)
@@ -85,7 +142,10 @@ func ClaimDeliveryWithKey(ctx context.Context, h DeliveryHost, p *assistantwire.
 		}
 		recovery.DeliveryTarget = &target
 	}
-	next.Delivery = &assistantwire.RoleStageDelivery{Key: deliveryKey, PriorState: p.State, Target: target, Previous: previous}
+	next.Delivery = &assistantwire.RoleStageDelivery{Key: deliveryKey, PriorState: p.State, Target: target, Previous: previous, HotSwapKey: pendingHotSwapKey(next, target.StageIndex)}
+	if target.SessionID == "" && from.MachineID != "" {
+		next.Delivery.StartFrom = &from
+	}
 	return h.Save(ctx, next, p.Revision, now)
 }
 
@@ -96,7 +156,7 @@ func PrepareDelivery(next *assistantwire.RolePipeline, target assistantwire.Role
 		return ErrConflict
 	}
 	target.At = now
-	next.Delivery = &assistantwire.RoleStageDelivery{Key: proto.NewStartIdempotencyKey(now), PriorState: next.State, Target: target, Previous: previous}
+	next.Delivery = &assistantwire.RoleStageDelivery{Key: proto.NewStartIdempotencyKey(now), PriorState: next.State, Target: target, Previous: previous, HotSwapKey: pendingHotSwapKey(next, target.StageIndex)}
 	return nil
 }
 
@@ -144,6 +204,13 @@ func FinishDelivery(ctx context.Context, h DeliveryHost, op *assistantwire.RoleS
 		if err != nil {
 			return err
 		}
+		if recovery := deliveryRecovery(p, op.Key); recovery != nil && recovery.DeliveredAt.IsZero() &&
+			(len(recovery.RetiredSeats) == 0 || !recovery.SeatsReleasedAt.IsZero()) {
+			// An authoritative refusal closes this key unsuccessfully, including
+			// claims an older manager had marked complete before the RPC.
+			recovery.Pending, recovery.Stale = false, true
+			recovery.ClaimedAt, recovery.ClaimUntil, recovery.CompletedAt = time.Time{}, time.Time{}, time.Time{}
+		}
 		_, err = h.Save(ctx, p, p.Revision, now)
 		return err
 	}
@@ -168,11 +235,8 @@ func FinishDelivery(ctx context.Context, h DeliveryHost, op *assistantwire.RoleS
 		recovery.DeliveryTarget = &original
 		recovery.DeliveredAt, recovery.DeliveredSession = now, target.SessionID
 	}
-	if n := len(p.HotSwaps); n > 0 {
-		swap := &p.HotSwaps[n-1]
-		if swap.StageIndex == p.Current && swap.ToRole == p.Stages[p.Current].Role {
-			swap.HandoffSent = true
-		}
+	if swap := pendingHotSwap(p, p.Current); swap != nil && ownsHotSwapDelivery(op, *swap) {
+		swap.HandoffSent = true
 	}
 	if _, err = h.Save(ctx, p, p.Revision, now); err != nil {
 		// Cancellation can be followed by a replacement while Link is in flight.
@@ -194,9 +258,9 @@ type RecoveryHost interface {
 	CheckRecovered(context.Context, assistantwire.RolePipelineStageSession) error
 }
 
-// ReconcileDelivery uses read-only receipts on restart and after a lost reply.
-// A missing receipt alone cannot establish that the write never ran.
-func ReconcileDelivery(ctx context.Context, h RecoveryHost, p *assistantwire.RolePipeline, now time.Time) error {
+// ReconcileDelivery checks the node before adopting or retrying a start. A
+// missing receipt alone cannot establish that a submitted request never ran.
+func ReconcileDelivery(ctx context.Context, h RecoveryHost, p *assistantwire.RolePipeline, now time.Time, managers ...ManagerHost) error {
 	if !h.On(ctx) || p == nil {
 		return nil
 	}
@@ -208,9 +272,10 @@ func ReconcileDelivery(ctx context.Context, h RecoveryHost, p *assistantwire.Rol
 	}
 	op := p.Delivery
 	target := op.Target
-	if delivering(p) && now.Sub(target.At) > 5*time.Minute {
+	unsent := op.StartFrom != nil && op.StartAttemptedAt.IsZero()
+	if delivering(p) && !unsent && now.Sub(target.At) > 5*time.Minute {
 		waiting := Clone(p)
-		waiting.State = assistantwire.RolePipelineNeedsUser
+		waiting.State, waiting.BlockedAt = assistantwire.RolePipelineNeedsUser, now
 		if _, err := h.Save(ctx, waiting, p.Revision, now); err != nil {
 			return err
 		}
@@ -242,7 +307,16 @@ func ReconcileDelivery(ctx context.Context, h RecoveryHost, p *assistantwire.Rol
 			}
 			return FinishDelivery(ctx, h, op, target.SessionID, "", h.CheckRecovered(ctx, target), now)
 		}
-		if status.State != proto.StartStatusUnknown || !status.RetrySafe || now.Sub(target.At) < 5*time.Minute {
+		if status.State != proto.StartStatusUnknown || !unsent && !status.RetrySafe {
+			return nil
+		}
+		if op.StartFrom != nil && len(managers) > 0 && delivering(p) && !deliveryBlocked(p, taskFactsOf(h, ctx)) {
+			issued, err := op.Key.IssuedAt()
+			if err == nil && now.Sub(issued) < proto.StartIdempotencyKeep {
+				return replayStageStart(ctx, managers[0], p)
+			}
+		}
+		if !status.RetrySafe && !settled(p) || now.Sub(target.At) < 5*time.Minute {
 			return nil
 		}
 	}
@@ -267,7 +341,7 @@ func SendStageWithKey(ctx context.Context, h DeliveryHost, p *assistantwire.Role
 // SendClaimedStage sends the stage message for a delivery claim already persisted with the document. A definite
 // refusal finishes the claim as a blocked receipt; an unknown outcome leaves the claim for ReconcileDelivery.
 func SendClaimedStage(ctx context.Context, h DeliveryHost, op *assistantwire.RoleStageDelivery, text string, unknown func(error) bool) error {
-	if op == nil {
+	if op == nil || !StillClaimed(ctx, h, op) {
 		return ErrConflict
 	}
 	target := op.Target

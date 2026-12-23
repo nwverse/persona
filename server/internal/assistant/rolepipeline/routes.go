@@ -54,7 +54,7 @@ func writePipelineResponse(w http.ResponseWriter, r *http.Request, s RouteHost, 
 		out.Summary = s.Project(ctx, r.PathValue("id"), out.Pipeline, now)
 	}
 	if out.Pipeline == nil || out.Summary == nil {
-		WriteHTTPError(w, errors.New("pipeline projection unavailable"), s.Lang(ctx))
+		WriteHTTPError(w, ErrTaskFactsUnavailable, s.Lang(ctx))
 		return
 	}
 	if out.Summary.Revision != int(out.Pipeline.Revision) {
@@ -207,15 +207,7 @@ func RegisterRoutes(s RouteHost, sanitizeDevice func(string) string) {
 		}
 		id := r.PathValue("id")
 		now := time.Now()
-		current, err := s.Load(ctx, id)
-		if err == nil {
-			err = checkReceiptRequest(current, in)
-		}
-		if err != nil {
-			writeError(w, r, err)
-			return
-		}
-		saved, decision, err := s.ApplyReceipt(ctx, id, in.Receipt, current.Revision, now)
+		saved, decision, err := applyReceiptRequest(ctx, s, id, in, now)
 		// Only a matching, already committed receipt may retry the ledger write. Keep revision conflicts intact.
 		if errors.Is(err, ErrInvalid) && matchesFinalReport(saved, in.Receipt) {
 			decision = assistantwire.RolePipelineDecision{Accepted: true, WaitReview: true, State: saved.State, NextStage: saved.Current}
@@ -325,6 +317,7 @@ func RegisterRoutes(s RouteHost, sanitizeDevice func(string) string) {
 		lang := s.Lang(ctx)
 		key := textfmt.Clip(textfmt.OneLine(in.IdempotencyKey), 200)
 		var saved *assistantwire.RolePipeline
+		var original time.Time
 		var replayed bool
 		for attempt := 0; attempt < 6; attempt++ {
 			now := time.Now()
@@ -335,6 +328,12 @@ func RegisterRoutes(s RouteHost, sanitizeDevice func(string) string) {
 			}
 			if p == nil {
 				writeError(w, r, ErrNotFound)
+				return
+			}
+			if attempt == 0 {
+				original = p.CreatedAt
+			} else if !p.CreatedAt.Equal(original) {
+				writeError(w, r, ErrConflict)
 				return
 			}
 			if !p.ArchivedAt.IsZero() {
@@ -358,7 +357,7 @@ func RegisterRoutes(s RouteHost, sanitizeDevice func(string) string) {
 			next.ClosedReason, next.ClosedAt = assistantwire.RolePipelineClosedTaskCancelled, now
 			next.CancelKey, next.ReopenPending = key, false
 			if p.Current >= 0 && p.Current < len(p.Stages) {
-				next.RetiredSeats = append(next.RetiredSeats, p.Stages[p.Current].VerifySeats...)
+				retainSeats(next, p.Stages[p.Current].VerifySeats)
 			}
 			// Keep any in-flight start delivery claim so FinishDelivery/ReconcileDelivery can still reconcile and
 			// release the worker under its original idempotency key.
@@ -368,7 +367,7 @@ func RegisterRoutes(s RouteHost, sanitizeDevice func(string) string) {
 			saved, err = s.Save(ctx, next, p.Revision, now)
 			if errors.Is(err, ErrConflict) {
 				if key != "" {
-					if cur, lerr := s.Load(ctx, id); lerr == nil && cur != nil && cur.ArchivedAt.IsZero() && cur.State == assistantwire.RolePipelineCancelled && cur.CancelKey == key {
+					if cur, lerr := s.Load(ctx, id); lerr == nil && cur != nil && cur.CreatedAt.Equal(original) && cur.ArchivedAt.IsZero() && cur.State == assistantwire.RolePipelineCancelled && cur.CancelKey == key {
 						saved, replayed = cur, true
 						break
 					}

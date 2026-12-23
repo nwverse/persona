@@ -30,10 +30,10 @@ func PollPendingTodo[T any](ctx context.Context, pending map[string]*assistantwi
 		if !ok {
 			continue
 		}
-		// A pending operation owns its retry. Do not race it with a fresh
-		// automatic reminder, but always reconcile an actual delivery claim.
+		// Retired assignments can outlive a round. A new generation's
+		// claimed starts still need a wake after a manager restart.
 		recovering := HasPendingRecovery(p)
-		if p.Delivery != nil || !recovering && !FactsBlockAuto(factsOf(t)) {
+		if p.Delivery != nil || (!recovering || PendingParallelStarts(p)) && !FactsBlockAuto(factsOf(t)) {
 			if err := reconcileDelivery(ctx, id, t, p, now); err != nil {
 				logf("task %s: check handoff: %v", id, err)
 			}

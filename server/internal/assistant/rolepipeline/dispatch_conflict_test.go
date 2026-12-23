@@ -18,10 +18,17 @@ type claimHost struct {
 }
 type claimDelivery struct {
 	DeliveryHost
-	targets []assistantwire.RolePipelineStageSession
+	targets       []assistantwire.RolePipelineStageSession
+	afterConflict TaskFacts
 }
 
 func (d *claimDelivery) On(context.Context) bool { return true }
+func (d *claimDelivery) TaskFactsFor(context.Context) TaskFacts {
+	if len(d.targets) > 0 {
+		return d.afterConflict
+	}
+	return TaskFacts{}
+}
 func (d *claimDelivery) Save(_ context.Context, p *assistantwire.RolePipeline, _ int64, _ time.Time) (*assistantwire.RolePipeline, error) {
 	d.targets = append(d.targets, p.Delivery.Target)
 	if len(d.targets) == 1 {
@@ -30,6 +37,7 @@ func (d *claimDelivery) Save(_ context.Context, p *assistantwire.RolePipeline, _
 	return nil, errors.New("stopped after recording the second claim")
 }
 func (h *claimHost) Delivery(string) DeliveryHost { return h.claims }
+func (h *claimHost) Lang(context.Context) string  { return "en" }
 func (h *claimHost) Load(context.Context, string) (*assistantwire.RolePipeline, error) {
 	return Clone(h.latest), nil
 }
@@ -78,6 +86,96 @@ func TestHandoffConflictReplansOrStops(t *testing.T) {
 	}
 }
 
+func TestKeyedHandoffReloadRequiresOwnReceiptAndOpenTask(t *testing.T) {
+	for _, change := range []string{"supervisor", "foreign-claim", "own-claim", "own-receipt", "already-bound", "swapped", "waiting", "decision", "read-failed", "superseded"} {
+		t.Run(change, func(t *testing.T) {
+			now := time.Now().UTC()
+			p := testPipeline(t, 2)
+			p.Current = 2
+			pendingAction(t, p, assistantwire.RolePipelineRecoveryActionRetryStage, TaskFacts{}, now)
+			key := p.RecoveryOps[0].EffectKey
+			next := Clone(p)
+			next.Revision++
+			h := &claimHost{dispatchTestHost: &dispatchTestHost{active: true, agent: "worker", session: "prior"}, latest: next, claims: &claimDelivery{}}
+			switch change {
+			case "supervisor":
+				next.HandedOffToSupervisor, next.Supervisor = true, "lead"
+			case "foreign-claim", "own-claim":
+				next.Delivery = &assistantwire.RoleStageDelivery{Key: proto.StartIdempotencyKey(key), Target: assistantwire.RolePipelineStageSession{StageIndex: p.Current, MachineID: "box", At: now}}
+				if change == "foreign-claim" {
+					next.Delivery.Key = proto.NewStartIdempotencyKey(now)
+				}
+			case "own-receipt":
+				next.RecoveryOps[0].DeliveredAt, next.RecoveryOps[0].DeliveredSession = now, "started"
+			case "already-bound":
+				BindStageSession(next, assistantwire.RolePipelineStageSession{StageIndex: 2, MachineID: "box", SessionID: "prior", ReadOnly: true}, now)
+			case "swapped":
+				next.Stages[2].Role = "@qa"
+				next.Stages[2].Runtime = "codex"
+			case "waiting":
+				h.claims.afterConflict.Waiting = true
+			case "decision":
+				h.claims.afterConflict.DecisionOpen = true
+			case "read-failed":
+				h.claims.afterConflict.ReadFailed = true
+			case "superseded":
+				h.claims.afterConflict.Superseded = true
+			}
+			err := HandoffStageWithKey(t.Context(), h, "t1", p, p.Current, key)
+			if len(h.claims.targets) != 1 || (err == nil) != (change == "own-receipt") || err != nil && !errors.Is(err, ErrConflict) {
+				t.Fatalf("attempts=%d err=%v", len(h.claims.targets), err)
+			}
+			if change == "own-claim" && err.Error() != recoveryInProgressErr("en").Error() {
+				t.Fatalf("pending claim outcome: %v", err)
+			}
+		})
+	}
+}
+
+func TestRecoveryCannotSettleAfterLosingHandoff(t *testing.T) {
+	for _, takeover := range []bool{false, true} {
+		ctx, now := t.Context(), time.Now().UTC()
+		p := testPipeline(t, 2)
+		p.Current = 2
+		store := newTestCASStore(p)
+		var other proto.StartIdempotencyKey
+		host := &routeHostAdapter{
+			LoadFn: func(context.Context, string) (*assistantwire.RolePipeline, error) { return store.load() },
+			SaveFn: func(_ context.Context, doc *assistantwire.RolePipeline, rev int64, at time.Time) (*assistantwire.RolePipeline, error) {
+				return store.save(doc, rev, at)
+			},
+			LangFn:      func(context.Context) string { return "en" },
+			TaskFactsFn: func(context.Context, string) TaskFacts { return TaskFacts{} },
+			RedispatchKeyedFn: func(ctx context.Context, id string, doc *assistantwire.RolePipeline, key string, at time.Time) error {
+				winner := Clone(doc)
+				if takeover {
+					winner.HandedOffToSupervisor, winner.Supervisor = true, "lead"
+				} else {
+					other = proto.NewStartIdempotencyKey(at)
+					winner.Delivery = &assistantwire.RoleStageDelivery{Key: other, Target: assistantwire.RolePipelineStageSession{StageIndex: 2, MachineID: "box", At: at}}
+				}
+				saved, err := store.save(winner, doc.Revision, at)
+				if err != nil {
+					return err
+				}
+				h := &claimHost{dispatchTestHost: &dispatchTestHost{active: true, agent: "worker", session: "prior"}, latest: saved, claims: &claimDelivery{}}
+				return HandoffStageWithKey(ctx, h, id, doc, doc.Current, key)
+			},
+		}
+		in := assistantwire.RolePipelineRecoverRequest{Action: assistantwire.RolePipelineRecoveryActionRetryStage, IdempotencyKey: "loser"}
+		for i := range 2 {
+			if _, replay, err := Recover(ctx, host, "t1", in, now.Add(time.Duration(i)*time.Minute)); !errors.Is(err, ErrConflict) || replay {
+				t.Fatalf("takeover=%v losing retry replay=%t err=%v", takeover, replay, err)
+			}
+		}
+		got, _ := store.load()
+		if got.HandedOffToSupervisor != takeover || !takeover && (got.Delivery == nil || got.Delivery.Key != other) ||
+			!got.RecoveryOps[0].Stale || !got.RecoveryOps[0].CompletedAt.IsZero() || got.RecoveryOps[0].DeliveryTarget != nil {
+			t.Fatalf("lost winner or settled loser: %+v", got)
+		}
+	}
+}
+
 func TestClaimedStageReportsRejection(t *testing.T) {
 	h := &deliveryFixture{testCASStore: newTestCASStore(testPipeline(t, 2)), call: func(string, any, any) error { return nil }}
 	p, _ := h.load()
@@ -85,6 +183,44 @@ func TestClaimedStageReportsRejection(t *testing.T) {
 	got, _ := h.load()
 	if err == nil || got.State != assistantwire.RolePipelineNeedsUser || got.Delivery != nil {
 		t.Fatalf("rejection returned %v, state=%s delivery=%v", err, got.State, got.Delivery)
+	}
+}
+
+func TestVerificationAllowsOnlyItsCommittedProducerDelivery(t *testing.T) {
+	now := time.Now().UTC()
+	p := testPipeline(t, 2)
+	p.Current, p.State = 2, assistantwire.RolePipelinePendingReview
+	reopenTaskRework(p, 1, "Feedback", nil, "owner-round", now)
+	if err := PrepareDelivery(p, assistantwire.RolePipelineStageSession{StageIndex: 1, MachineID: "box", SessionID: "producer"}, "", now); err != nil {
+		t.Fatal(err)
+	}
+	facts := TaskFacts{DecisionOpen: true, VerificationKey: "owner-round"}
+	if !factsBlockAuto(facts) || deliveryBlocked(p, facts) {
+		t.Fatal("only the committed feedback dispatch should clear its own prompt")
+	}
+	for _, gate := range []string{"read", "wait", "hold", "decision", "other-round", "later-delivery", "hot-swap", "retry"} {
+		q, f := Clone(p), facts
+		switch gate {
+		case "read":
+			f.ReadFailed = true
+		case "wait":
+			f.Waiting = true
+		case "hold":
+			f.OwnerHeld = true
+		case "decision":
+			f.VerificationKey = ""
+		case "other-round":
+			f.VerificationKey = "new-check"
+		case "later-delivery":
+			q.Delivery.Target.At = now.Add(time.Second)
+		case "hot-swap":
+			q.Delivery.HotSwapKey = "swap"
+		case "retry":
+			q.RecoveryOps = []assistantwire.RolePipelineRecoveryOp{{Action: assistantwire.RolePipelineRecoveryActionRetryStage, DocCreatedAt: q.CreatedAt, EffectKey: string(q.Delivery.Key)}}
+		}
+		if !deliveryBlocked(q, f) {
+			t.Errorf("feedback bypassed %s", gate)
+		}
 	}
 }
 

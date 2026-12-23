@@ -57,3 +57,14 @@ type RoleReceiptNudgePrompt struct {
 func RenderRoleReceiptNudge(p RoleReceiptNudgePrompt) string {
 	return render("assistant/role_receipt_nudge", p)
 }
+
+// RoleSupervisorHandoffPrompt identifies the task and current stage independently of the owner's optional note.
+type RoleSupervisorHandoffPrompt struct {
+	Language, TaskID, Title string
+	Index, Number, Total    int
+	StageID, Role, Note     string
+}
+
+func RenderRoleSupervisorHandoff(p RoleSupervisorHandoffPrompt) string {
+	return render("assistant/role_supervisor_handoff", p)
+}

@@ -16,6 +16,8 @@ var ErrOff = errors.New("collaboration roles are off")
 func WriteHTTPError(w http.ResponseWriter, err error, lang string) {
 	err = localizeRecoveryError(err, lang)
 	switch {
+	case errors.Is(err, ErrTaskFactsUnavailable):
+		apierr.WriteCode(w, http.StatusServiceUnavailable, "pipeline_projection_unavailable", err)
 	case errors.Is(err, ErrOff):
 		apierr.WriteCode(w, http.StatusConflict, "collaboration_roles_off", err)
 	case errors.Is(err, ErrNotFound):

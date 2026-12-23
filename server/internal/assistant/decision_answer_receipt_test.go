@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -177,6 +178,47 @@ func TestRecordedDecisionRecoveryAfterRestart(t *testing.T) {
 	assertDecisionRecorded(t, restarted, database, todo.ID, a)
 	if told := answerDeliveriesTold(f); len(told) != 0 { // a hub whose hello does not take it is told nothing
 		t.Fatalf("told an older hub %+v", told)
+	}
+}
+
+func TestRolePipelineDeliveredDecisionResumesAfterHubRetellWindow(t *testing.T) {
+	s, f, todo, database, ask := recordedDecisionFixture(t)
+	enablePipeline(t, s, nil)
+	p := saveTestPipeline(t, s, todo, []assistantwire.RolePipelineStage{{Role: "@dev", Prompt: "Continue the work"}})
+	link := todo.Agents[0]
+	f.setSessions(link.MachineID, proto.Session{MachineID: link.MachineID, SessionID: link.SessionID,
+		Agent: "claude", Cwd: "/code/app", State: proto.StateWorking, Status: proto.StatusWorking})
+	now := time.Now().UTC()
+	rolepipeline.BindStageSession(p, assistantwire.RolePipelineStageSession{StageIndex: 0, MachineID: assistantwire.RolePipelineMachineID(link.MachineID),
+		SessionID: assistantwire.RolePipelineSessionID(link.SessionID)}, now)
+	p.State, p.BlockedAt = assistantwire.RolePipelineNeedsUser, now
+	if _, err := s.saveRolePipeline(t.Context(), p, p.Revision, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.userDecided(t.Context(), todo.ID, ask.AskedAt); err != nil {
+		t.Fatal(err)
+	}
+	// The previous manager wrote the receipt and stopped before resuming.
+	// This receipt is deliberately older than the Hub retell window.
+	ask.AcceptedAt = now.Add(time.Second)
+	ask.Answer = &decisionAnswerReceipt{Choice: ask.Recommend, Answer: ask.Recommend,
+		Delivery: decisionAnswerSent, PipelineResumePending: true, UpdatedAt: now.Add(-48 * time.Hour)}
+	if err := database.PutSetting(t.Context(), acceptanceKey, map[string]*acceptAsk{todo.ID: &ask}); err != nil {
+		t.Fatal(err)
+	}
+	f.mu.Lock()
+	f.hello.TodoAnswerDelivery = true
+	f.mu.Unlock()
+	restarted := newServiceOn(t, f, database)
+	setCollaborationRoles(t, restarted, true)
+	before := len(sentToAgent(f))
+	restarted.replayPendingDecisionAnswers(t.Context(), 0)
+	got := mustRolePipeline(t, restarted, todo.ID)
+	if got.State != assistantwire.RolePipelineRunning || len(sentToAgent(f)) != before || len(answerDeliveriesTold(f)) != 0 {
+		t.Fatalf("restart failed to resume the confirmed answer without resending: %+v", got)
+	}
+	if a := askOf(restarted, todo.ID); a == nil || a.Answer == nil || a.Answer.PipelineResumePending {
+		t.Fatalf("confirmed resume remained pending: %+v", a)
 	}
 }
 

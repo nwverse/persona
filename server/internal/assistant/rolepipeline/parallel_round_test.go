@@ -74,7 +74,11 @@ func (h *roundHost) Producer(context.Context, *assistantwire.RolePipeline) (assi
 func (h *roundHost) StartSeat(context.Context, *assistantwire.RolePipeline, assistantwire.RolePipelineStage, assistantwire.RolePipelineStageSession, string) (proto.Session, error) {
 	return h.start()
 }
-func (h *roundHost) LinkSeat(context.Context, assistantwire.RolePipelineStageSession) error {
+func (h *roundHost) ReleaseSeat(ctx context.Context, seat assistantwire.RolePipelineVerifySeat) error {
+	h.Release(ctx, seat.MachineID, seat.SessionID)
+	return nil
+}
+func (h *roundHost) LinkSeat(context.Context, assistantwire.RolePipelineStageSession, func(*assistantwire.RolePipeline) bool) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.links++
@@ -356,5 +360,92 @@ func TestParallelRestartRetriesFailedLinkWithoutAnotherStart(t *testing.T) {
 	if starts != 1 || retry.links != 1 || PendingParallelStarts(settled) || seat.State != assistantwire.RolePipelineSeatStateRunning ||
 		seat.StartKey != pending.StartKey || seat.SessionID != pending.SessionID || !seat.StartedAt.Equal(pending.StartedAt) || seat.PendingAgent != "" {
 		t.Fatalf("starts=%d links=%d seat=%+v", starts, retry.links, seat)
+	}
+}
+
+func TestParallelEarlyReceiptSurvivesLinkConfirmation(t *testing.T) {
+	for _, entry := range []string{"report", "save conflict", "keyed REST"} {
+		t.Run(entry, func(t *testing.T) {
+			now := time.Now()
+			p := activeParallelSeats(t)
+			seat := &p.Stages[1].VerifySeats[0]
+			seat.State = assistantwire.RolePipelineSeatStatePending
+			store := newTestCASStore(p)
+			if _, err := store.save(p, 0, now); err != nil {
+				t.Fatal(err)
+			}
+			in := seatReceipt(1, "@qa", LastProducedHead(p), "pass")
+			confirm := func() {
+				seat.State = assistantwire.RolePipelineSeatStateRunning
+				if _, err := store.save(p, 1, now); err != nil {
+					t.Fatal(err)
+				}
+			}
+			switch entry {
+			case "report":
+				h := &reportRoundHost{testCASStore: store, onLoad: confirm}
+				out := HandleReport(t.Context(), h, "box", "@qa", "done", in.Head, "", in.Verdict, in.Summary, nil, nil, now)
+				if !out.Handled || out.Refused || !out.Intermediate {
+					t.Fatalf("linked worker's early report was rejected: %+v", out)
+				}
+			case "save conflict":
+				save := func(next *assistantwire.RolePipeline, expected int64, at time.Time) (*assistantwire.RolePipeline, error) {
+					if expected == 1 {
+						confirm()
+					}
+					return store.save(next, expected, at)
+				}
+				if _, _, err := ApplyReceipt(store.load, save, in, 0, now); err != nil {
+					t.Fatal(err)
+				}
+			case "keyed REST":
+				h := NewRouteHost()
+				h.LoadFn = func(context.Context, string) (*assistantwire.RolePipeline, error) { return store.load() }
+				h.ApplyReceiptFn = func(_ context.Context, _ string, in assistantwire.RolePipelineReceipt, revision int64, now time.Time) (*assistantwire.RolePipeline, assistantwire.RolePipelineDecision, error) {
+					if revision == 1 {
+						confirm()
+					}
+					return ApplyReceipt(store.load, store.save, in, revision, now)
+				}
+				req := assistantwire.RolePipelineReceiptRequest{SeatStartKey: seat.StartKey, Receipt: in}
+				if _, _, err := applyReceiptRequest(t.Context(), h, "t1", req, now); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got, _ := store.load()
+			if got.Revision != 3 || len(got.Attempts) != 2 || got.Stages[1].VerifySeats[0].State != assistantwire.RolePipelineSeatStatePassed ||
+				got.Stages[1].VerifySeats[1].State != assistantwire.RolePipelineSeatStateRunning {
+				t.Fatalf("receipt did not settle exactly its own seat: %+v", got)
+			}
+		})
+	}
+}
+
+func TestParallelEarlyReceiptStillFencesReplacements(t *testing.T) {
+	p := activeParallelSeats(t)
+	p.Stages[1].VerifySeats[0].State = assistantwire.RolePipelineSeatStatePending
+	for _, change := range []string{"key", "started", "machine", "session", "generation", "terminal"} {
+		t.Run(change, func(t *testing.T) {
+			next := Clone(p)
+			seat := &next.Stages[1].VerifySeats[0]
+			seat.State = assistantwire.RolePipelineSeatStateRunning
+			switch change {
+			case "key":
+				seat.StartKey = proto.NewStartIdempotencyKey(time.Now())
+			case "started":
+				seat.StartedAt = seat.StartedAt.Add(time.Microsecond)
+			case "machine":
+				seat.MachineID = "other"
+			case "session":
+				seat.SessionID = "@sec"
+			case "generation":
+				next.Stages[1].VerifyGeneration++
+			case "terminal":
+				seat.State = assistantwire.RolePipelineSeatStatePassed
+			}
+			if sameParallelReceiptSeat(p, next, seat.Role) {
+				t.Fatal("early receipt followed a replacement assignment")
+			}
+		})
 	}
 }

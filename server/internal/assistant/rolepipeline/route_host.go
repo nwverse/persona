@@ -39,13 +39,33 @@ type routeHostAdapter struct {
 	RetryStartFn         func(ctx context.Context, todoID string, failedAt time.Time) (bool, error)
 	RedispatchFn         func(ctx context.Context, todoID string, p *assistantwire.RolePipeline, now time.Time) error
 	RedispatchKeyedFn    func(ctx context.Context, todoID string, p *assistantwire.RolePipeline, key string, now time.Time) error
-	NudgeReceiptFn       func(ctx context.Context, todoID string, p *assistantwire.RolePipeline, now time.Time) error
+	NudgeReceiptFn       func(ctx context.Context, todoID string, op assistantwire.RolePipelineRecoveryOp, now time.Time) error
 	NotifySupervisorFn   func(ctx context.Context, todoID string, p *assistantwire.RolePipeline, key, note string, now time.Time) error
 	SkipReviewFn         func(ctx context.Context, todoID string, p *assistantwire.RolePipeline, now time.Time) error
 }
 
 // NewRouteHost returns the adapter used by the manager to bind the route and recovery ports.
 func NewRouteHost() *routeHostAdapter { return &routeHostAdapter{} }
+
+// BindTaskView uses one task reader for action guards and responses. The latter
+// must project the exact pipeline revision returned by the operation.
+func BindTaskView[T any](h *routeHostAdapter,
+	read func(context.Context, string, *assistantwire.RolePipeline, time.Time) (TaskFacts, *assistantwire.RolePipelineSummary),
+	lookup func(string) (T, bool), agents func(context.Context, T) []proto.Session,
+) {
+	h.TaskFactsFn = func(ctx context.Context, id string) TaskFacts {
+		facts, _ := read(ctx, id, nil, time.Now().UTC())
+		return facts
+	}
+	h.AgentsFn = func(ctx context.Context, id string) []proto.Session {
+		t, _ := lookup(id)
+		return agents(ctx, t)
+	}
+	h.ProjectFn = func(ctx context.Context, id string, p *assistantwire.RolePipeline, now time.Time) *assistantwire.RolePipelineSummary {
+		_, sum := read(ctx, id, p, now)
+		return sum
+	}
+}
 
 func (h *routeHostAdapter) HandleTodoAndTask(todoRoute, taskRoute string, fn http.HandlerFunc) {
 	h.HandleTodoAndTaskFn(todoRoute, taskRoute, fn)
@@ -102,9 +122,13 @@ func (h *routeHostAdapter) Project(ctx context.Context, todoID string, p *assist
 func (h *routeHostAdapter) Lang(ctx context.Context) string { return h.LangFn(ctx) }
 func (h *routeHostAdapter) TaskFacts(ctx context.Context, todoID string) TaskFacts {
 	facts := h.TaskFactsFn(ctx, todoID)
-	if h.AgentsFn != nil {
-		if p, err := h.Load(ctx, todoID); err == nil && p != nil {
-			facts.SessionActive = HasActiveSession(p, h.AgentsFn(ctx, todoID), time.Now().UTC())
+	if !facts.ReadFailed && h.AgentsFn != nil {
+		if p, err := h.Load(ctx, todoID); err != nil || p == nil {
+			facts.ReadFailed = true
+		} else {
+			sessions, now := h.AgentsFn(ctx, todoID), time.Now().UTC()
+			facts.SessionActive = HasActiveSession(p, sessions, now)
+			facts.observeReceipt(p, sessions, now)
 		}
 	}
 	return facts
@@ -129,8 +153,8 @@ func (h *routeHostAdapter) RedispatchWithKey(ctx context.Context, todoID string,
 	}
 	return h.RedispatchFn(ctx, todoID, p, now)
 }
-func (h *routeHostAdapter) NudgeReceipt(ctx context.Context, todoID string, p *assistantwire.RolePipeline, now time.Time) error {
-	return h.NudgeReceiptFn(ctx, todoID, p, now)
+func (h *routeHostAdapter) NudgeReceipt(ctx context.Context, todoID string, op assistantwire.RolePipelineRecoveryOp, now time.Time) error {
+	return h.NudgeReceiptFn(ctx, todoID, op, now)
 }
 func (h *routeHostAdapter) NotifySupervisor(ctx context.Context, todoID string, p *assistantwire.RolePipeline, key, note string, now time.Time) error {
 	return h.NotifySupervisorFn(ctx, todoID, p, key, note, now)
@@ -208,8 +232,8 @@ func RetryStartResult(started bool, err error, ignored ...error) (bool, error) {
 }
 
 // NudgeReceiptFor sends the manual reminder and arms the next automatic reminder when the reminder succeeds.
-func NudgeReceiptFor(ctx context.Context, id string, p *assistantwire.RolePipeline, lang string, now time.Time, host DeliveryHost, load func(context.Context, string) (*assistantwire.RolePipeline, error)) error {
-	if err := SendReceiptNudge(ctx, host, p, lang, now); err != nil {
+func NudgeReceiptFor(ctx context.Context, id string, op assistantwire.RolePipelineRecoveryOp, lang string, now time.Time, host DeliveryHost, load func(context.Context, string) (*assistantwire.RolePipeline, error)) error {
+	if err := sendManualReceiptNudge(ctx, host, op, lang, now); err != nil {
 		return err
 	}
 	if cur, err := load(ctx, id); err == nil && cur != nil {
@@ -220,11 +244,15 @@ func NudgeReceiptFor(ctx context.Context, id string, p *assistantwire.RolePipeli
 
 // NotifySupervisorFor validates the recipient and sends the idempotent handoff signal.
 // The sender must confirm receipt before returning success.
-func NotifySupervisorFor(ctx context.Context, id string, p *assistantwire.RolePipeline, key, note string, now time.Time, lang string, supervisor func(string) string, signal func(id, key, detail string, at time.Time) error) error {
-	if sup := supervisor(id); sup == "" || p.Supervisor == "" || sup != p.Supervisor {
+func NotifySupervisorFor(ctx context.Context, id string, p *assistantwire.RolePipeline, key, note string, now time.Time, lang string, recipient func(string) (supervisor, title string), signal func(id, key, detail string, at time.Time) error) error {
+	if p == nil || p.Current < 0 || p.Current >= len(p.Stages) {
+		return actionNotAllowedErr(lang)
+	}
+	sup, title := recipient(id)
+	if sup == "" || sup != p.Supervisor {
 		return localizedErr(ErrNotAllowed, lang, "assistant-role_pipeline.err_no_supervisor")
 	}
-	sigKey, detail := SupervisorHandoffSignal(id, p.CreatedAt.UTC().Format(time.RFC3339Nano)+":"+key, note)
+	sigKey, detail := SupervisorHandoffSignal(id, p.CreatedAt.UTC().Format(time.RFC3339Nano)+":"+key, note, p, title, lang)
 	if err := signal(id, sigKey, detail, now); err != nil {
 		return localizedErr(ErrSupervisorNotify, lang, "assistant-role_pipeline.err_supervisor_notify_failed")
 	}

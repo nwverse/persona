@@ -1,6 +1,7 @@
 package rolepipeline
 
 import (
+	"errors"
 	"slices"
 	"strings"
 	"time"
@@ -12,10 +13,15 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+// ErrTaskFactsUnavailable means a task-side guard could not be evaluated.
+var ErrTaskFactsUnavailable = errors.New("pipeline task projection unavailable")
+
 // TaskFacts is the task-side half of the unified pipeline projection: what the to-do's lifecycle and wait state say
 // right now. The manager fills it from the Todo and the pipeline rules fuse it with the stored document and the live
 // bound stage session.
 type taskFacts struct {
+	// ReadFailed is transient. A pending operation retains its original target until the next successful read.
+	ReadFailed    bool
 	Done          bool
 	Cancelled     bool
 	StartFailed   bool
@@ -32,10 +38,16 @@ type taskFacts struct {
 	// DecisionOpen says a real user decision card/ask is open for the task. It shares the source of the task's
 	// "Needs you" state: an open ask or a supervisor review in needs_user on an open task.
 	DecisionOpen bool
+	// VerificationKey identifies only a verification prompt, never an owner
+	// decision. The matching committed rework may answer its own prompt.
+	VerificationKey string
 	// Reworking says the task's supervision ledger is in its rework state.
 	Reworking bool
 	// SessionActive says a session bound to the pipeline's current stage is actively working now.
 	SessionActive bool
+	// ReceiptMissing is a positive observation of the current bound worker.
+	ReceiptMissing bool
+	receiptUnknown bool
 	// OwnerHeld says the owner answered a decision with "not what I asked"; automatic follow-ups stay stopped until
 	// the supervisor releases the hold.
 	OwnerHeld bool
@@ -267,6 +279,7 @@ func SummaryWithFacts(p *assistantwire.RolePipeline, agents []proto.Session, now
 		return nil
 	}
 	facts.SessionActive = HasActiveSession(p, agents, now)
+	facts.observeReceipt(p, agents, now)
 	sum.EffectiveState = EffectiveState(p, facts, ObserveSessions(p, agents, now))
 	applyAttention(sum, p, facts)
 	NormalizeSummarySeats(sum)

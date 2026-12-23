@@ -81,6 +81,9 @@ func PlanTaskReview(p *assistantwire.RolePipeline, verdict, note string, checks 
 	if !sync.Changed {
 		return plan
 	}
+	if p.Current >= 0 && p.Current < len(p.Stages) && (sync.Rerouted || isTerminalState(next)) {
+		retainSeats(next, p.Stages[p.Current].VerifySeats)
+	}
 	plan.Next, plan.Expected = next, p.Revision
 	return plan
 }
@@ -101,14 +104,14 @@ func SameLifecycleTimes(done, expectedDone, reopened, expectedReopened *time.Tim
 	return equal(done, expectedDone) && equal(reopened, expectedReopened)
 }
 
-// SyncTaskLifecycle persists a task-side transition under the caller's task writer fence. The task's normal
-// start or reopen path owns dispatch. No RPC runs here while the writer fence is held.
+// SyncTaskLifecycle persists a task-side transition under the caller's task writer fence. A reopened
+// parallel stage queues the committed generation for asynchronous dispatch without a synchronous RPC.
 func SyncTaskLifecycle(ctx context.Context, h ManagerHost, id, verdict string, now time.Time) {
 	if !h.On(ctx) {
 		return
 	}
 	var original time.Time
-	_, _, err := Update(
+	saved, _, err := Update(
 		func() (*assistantwire.RolePipeline, error) { return h.LoadReadOnly(ctx, id) },
 		func(p *assistantwire.RolePipeline, expected int64, at time.Time) (*assistantwire.RolePipeline, error) {
 			return h.Save(ctx, p, expected, at)
@@ -121,6 +124,9 @@ func SyncTaskLifecycle(ctx context.Context, h ManagerHost, id, verdict string, n
 			}
 			return assistantwire.RolePipelineDecision{}, syncTaskLifecycleSnapshot(p, verdict, now), nil
 		})
+	if err == nil && verdict == TaskReviewReopened && PendingParallelStarts(saved) {
+		h.ParallelDispatch(context.WithoutCancel(ctx), id, saved)
+	}
 	if err != nil && !errors.Is(err, ErrNotFound) {
 		h.Logf("task %s: synchronize collaboration pipeline lifecycle: %v", id, err)
 	}
@@ -130,7 +136,7 @@ func syncTaskLifecycleSnapshot(p *assistantwire.RolePipeline, verdict string, no
 	if !p.ArchivedAt.IsZero() {
 		return false
 	}
-	if verdict == TaskReviewReopened && (p.Delivery != nil || len(p.RetiredSeats) != 0) {
+	if verdict == TaskReviewReopened && p.Delivery != nil {
 		changed := !p.ReopenPending
 		p.ReopenPending = true
 		return changed
@@ -139,7 +145,7 @@ func syncTaskLifecycleSnapshot(p *assistantwire.RolePipeline, verdict string, no
 	p.ReopenPending = false
 	res := SyncTaskReviewDetailed(p, verdict, "", now)
 	if res.Changed && isTerminalState(p) && p.Current >= 0 && p.Current < len(p.Stages) {
-		p.RetiredSeats = append(p.RetiredSeats, p.Stages[p.Current].VerifySeats...)
+		retainSeats(p, p.Stages[p.Current].VerifySeats)
 	}
 	return res.Changed || wasPending
 }

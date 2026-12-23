@@ -81,7 +81,7 @@ func TestDeliveredDecisionResumesOnlyTheCurrentPipelineBlock(t *testing.T) {
 	reply := pipelineWrite(t, svc, http.MethodPost, "/api/v1/todos/"+id+"/accept", string(raw))
 	after, sent := store.pipelineDocument(t, id), hub.sent()
 	if reply.Code != http.StatusOK || after.State != assistantwire.RolePipelineRunning || len(sent) != 1 ||
-		sent[0].SessionID != session.SessionID || !strings.Contains(sent[0].Text, "Continue") || len(after.RecoveryOps) != 0 {
+		sent[0].SessionID != session.SessionID || !strings.Contains(sent[0].Text, "Continue") || len(after.RecoveryOps) != 1 || after.RecoveryOps[0].Pending {
 		t.Fatalf("decision = %d %s, state=%s, sends=%+v, ops=%+v", reply.Code, reply.Body, after.State, sent, after.RecoveryOps)
 	}
 }
@@ -127,7 +127,7 @@ func TestRestartedPipelineDecisionEchoResumesWithoutAnotherSend(t *testing.T) {
 	body, _ := json.Marshal(map[string]any{"asked_at": asked.Format(time.RFC3339Nano), "option": "Continue"})
 	reply := pipelineWrite(t, restarted, http.MethodPost, "/api/v1/todos/"+id+"/accept", string(body))
 	after := store.pipelineDocumentForTest(t, id)
-	if reply.Code != http.StatusOK || after.State != assistantwire.RolePipelineRunning || len(hub.sent()) != 0 || len(after.RecoveryOps) != 0 {
+	if reply.Code != http.StatusOK || after.State != assistantwire.RolePipelineRunning || len(hub.sent()) != 0 || len(after.RecoveryOps) != 1 || after.RecoveryOps[0].Pending {
 		t.Fatalf("restart echo = %d %s, state=%s, sends=%+v, recovery=%+v", reply.Code, reply.Body, after.State, hub.sent(), after.RecoveryOps)
 	}
 }

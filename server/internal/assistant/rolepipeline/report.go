@@ -78,7 +78,7 @@ func HandleReport(ctx context.Context, h PersonalHost, machine, session, kind, h
 			if err != nil || cur == nil {
 				return cur, err
 			}
-			if in.SeatRole != "" && !sameParallelSeat(p, cur, in.SeatRole) {
+			if in.SeatRole != "" && !sameParallelReceiptSeat(p, cur, in.SeatRole) {
 				return nil, ErrConflict
 			}
 			if cur.State == assistantwire.RolePipelineNeedsUser && cur.ReceiptNudge != nil && cur.ReceiptNudge.Escalated &&
@@ -99,13 +99,7 @@ func HandleReport(ctx context.Context, h PersonalHost, machine, session, kind, h
 	if err != nil {
 		return ReportOutcome{Note: "Collaboration pipeline: receipt not accepted: " + err.Error(), Handled: true, Refused: true}
 	}
-	if ShouldReleaseSeats(saved, in.StageIndex, decision) {
-		for _, seat := range saved.Stages[in.StageIndex].VerifySeats {
-			if seat.MachineID != "" && seat.SessionID != "" {
-				h.ReleaseSeat(ctx, seat)
-			}
-		}
-	}
+	saved = releaseRetired(ctx, h, saved, now)
 	return followUpReport(ctx, h, saved, decision, in.SeatRole, now)
 }
 

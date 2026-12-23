@@ -33,6 +33,25 @@ func TestProjectionPipelineUsesViewClockAndActiveLinks(t *testing.T) {
 	}
 }
 
+func TestPipelineVerificationKeyExcludesRealDecisions(t *testing.T) {
+	row := projection.Facts{ID: "t1", Ask: &projection.Ask{AskedAt: time.Now().UTC()}}
+	verification := PipelineFacts(&row, "", false, rolepipeline.TaskFacts{})
+	if verification.VerificationKey == "" || !verification.DecisionOpen {
+		t.Fatalf("verification: %+v", verification)
+	}
+	for _, tc := range []struct {
+		outcome, delivery string
+		state             assistantwire.ReconcileReviewState
+	}{
+		{"decide", "", ""}, {"cannot", "", ""}, {"done", "blocked", ""}, {"", "", assistantwire.ReconcileReviewNeedsUser},
+	} {
+		row.Ask.Outcome, row.Ask.Delivery = tc.outcome, tc.delivery
+		if f := PipelineFacts(&row, tc.state, false, verification); f.VerificationKey != "" || !f.DecisionOpen {
+			t.Errorf("decision treated as owner verification: %+v", f)
+		}
+	}
+}
+
 func TestPipelineFactsUseProjectedDecisionAndCurrentStart(t *testing.T) {
 	now := time.Now().UTC()
 	row := projection.Facts{DoneAt: &now, StartError: "start failed", Ask: &projection.Ask{Outcome: "decide"}}

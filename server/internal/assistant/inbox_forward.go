@@ -923,10 +923,14 @@ func (s *Service) loadOpenTodoRepositories(ctx context.Context, ids []string) ma
 // openTodoRepositories is the repository links of tasks ids, as many as could be read, and why the others could not.
 func (s *Service) openTodoRepositories(ctx context.Context, ids []string) (map[string][]repository.TaskRepository, error) {
 	if batch, ok := s.store().(todoRepositoryBatchStore); ok && len(ids) > 0 {
-		if loaded, err := batch.ListTodoRepositories(ctx, ids); err == nil {
+		loaded, err := batch.ListTodoRepositories(ctx, ids)
+		if err == nil {
 			return loaded, nil
 		}
-		rejectTodoListCache(ctx) // read them one by one
+		rejectTodoListCache(ctx)
+		if _, canRetry := s.store().(todoRepositoryStore); !canRetry {
+			return nil, err
+		}
 	}
 	out, errs := map[string][]repository.TaskRepository{}, []error(nil)
 	for _, id := range ids {

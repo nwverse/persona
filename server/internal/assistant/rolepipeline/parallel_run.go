@@ -17,7 +17,8 @@ type ParallelHost interface {
 	Logf(string, ...any)
 	Producer(context.Context, *assistantwire.RolePipeline) (assistantwire.RolePipelineStageSession, bool)
 	StartSeat(context.Context, *assistantwire.RolePipeline, assistantwire.RolePipelineStage, assistantwire.RolePipelineStageSession, string) (proto.Session, error)
-	LinkSeat(context.Context, assistantwire.RolePipelineStageSession) error
+	LinkSeat(context.Context, assistantwire.RolePipelineStageSession, func(*assistantwire.RolePipeline) bool) error
+	ReleaseSeat(context.Context, assistantwire.RolePipelineVerifySeat) error
 	ReleaseProducers(context.Context) error
 	NextStage(context.Context, *assistantwire.RolePipeline, assistantwire.RolePipelineDecision, time.Time)
 }
@@ -30,20 +31,55 @@ func updateRound(ctx context.Context, h ParallelHost, now time.Time, mutate func
 		}, now, mutate)
 }
 
-// ReleaseResolvedSeats releases every read-only seat session once a parallel verification round has resolved.
-func ReleaseResolvedSeats(ctx context.Context, h DeliveryHost, p *assistantwire.RolePipeline, stageIndex int, decision assistantwire.RolePipelineDecision) {
-	if !ShouldReleaseSeats(p, stageIndex, decision) {
-		return
+// A task link is checked under the membership writer fence. A previous
+// pipeline read can be stale when another writer has already retired a seat.
+type seatStore struct{ PipelineStoreHost }
+
+func (seatStore) Cached(string) *assistantwire.RolePipeline { return nil }
+
+func SeatLinkCurrent(ctx context.Context, h PipelineStoreHost, id string, current func(*assistantwire.RolePipeline) bool) bool {
+	if h.Store() != nil {
+		h = seatStore{h}
 	}
-	ReleaseSeats(ctx, h, p.Stages[stageIndex].VerifySeats)
+	p, err := LoadReadOnly(ctx, h, id)
+	return err == nil && current != nil && current(p)
 }
 
-func ReleaseSeats(ctx context.Context, h DeliveryHost, seats []assistantwire.RolePipelineVerifySeat) {
-	for _, seat := range seats {
-		if seat.MachineID != "" && seat.SessionID != "" {
-			h.Release(ctx, seat.MachineID, seat.SessionID)
+type seatLedger interface {
+	ReleaseSeat(context.Context, assistantwire.RolePipelineVerifySeat) error
+	Save(context.Context, *assistantwire.RolePipeline, int64, time.Time) (*assistantwire.RolePipeline, error)
+}
+
+// The exit CAS already retained the batch. A failed unlink or a lost cleanup
+// CAS leaves it for the recovery poller, which checks exact membership again.
+func releaseRetired(ctx context.Context, h seatLedger, p *assistantwire.RolePipeline, now time.Time) *assistantwire.RolePipeline {
+	if p == nil || len(p.RetiredSeats) == 0 {
+		return p
+	}
+	ctx = context.WithoutCancel(ctx)
+	cleared := true
+	for _, seat := range p.RetiredSeats {
+		if seat.SessionID == "" || h.ReleaseSeat(ctx, seat) != nil {
+			cleared = false
 		}
 	}
+	if cleared {
+		next := Clone(p)
+		next.RetiredSeats = nil
+		if saved, err := h.Save(ctx, next, p.Revision, now); err == nil {
+			return saved
+		}
+	}
+	return p
+}
+
+func releaseManagerSeats(ctx context.Context, h ManagerHost, id string, p *assistantwire.RolePipeline, now time.Time) *assistantwire.RolePipeline {
+	if p != nil && len(p.RetiredSeats) > 0 {
+		if ledger, ok := h.Delivery(id).(seatLedger); ok {
+			return releaseRetired(ctx, ledger, p, now)
+		}
+	}
+	return p
 }
 
 var errSeatStartPending = errors.New("the verification seat start is not confirmed")
@@ -65,7 +101,7 @@ func PendingParallelStarts(p *assistantwire.RolePipeline) bool {
 // ResolveRetiredSeat checks a start whose reply was lost before its round was
 // retired. A pending or unreadable result keeps the release in the ledger.
 func ResolveRetiredSeat(ctx context.Context, h DeliveryHost, seat assistantwire.RolePipelineVerifySeat) (assistantwire.RolePipelineVerifySeat, error) {
-	if seat.StartKey == "" || seat.SessionID != "" || seat.State != assistantwire.RolePipelineSeatStatePending {
+	if seat.StartKey == "" || seat.MachineID == "" || seat.SessionID != "" || seat.State != assistantwire.RolePipelineSeatStatePending {
 		return seat, nil
 	}
 	var status proto.StartStatus
@@ -142,6 +178,10 @@ func claimParallelStarts(ctx context.Context, h ParallelHost, requested *assista
 				continue
 			}
 			if seat.StartKey != "" {
+				if seat.MachineID == "" {
+					seat.MachineID = ref.MachineID
+					changed = true
+				}
 				if seat.MachineID != ref.MachineID {
 					return assistantwire.RolePipelineDecision{}, false, ErrConflict
 				}
@@ -165,6 +205,9 @@ func DispatchParallel(ctx context.Context, h ParallelHost, requested *assistantw
 		return
 	}
 	stageIndex, todoID := requested.Current, requested.TodoID
+	// A prior round may still be resolving an in-flight launch. Its cleanup
+	// uses exact assignment IDs and cannot hold up this separate dispatch.
+	requested = releaseRetired(ctx, h, requested, time.Now())
 	p, ref, linked, err := claimParallelStarts(ctx, h, requested, time.Now())
 	if err != nil {
 		h.Logf("task %s: prepare verification seats: %v", todoID, err)
@@ -228,7 +271,9 @@ func DispatchParallel(ctx context.Context, h ParallelHost, requested *assistantw
 				if uerr == nil {
 					linkPendingSeat(ctx, h, updated, *findSeat(updated, stageIndex, role), ref.Cwd)
 				} else if errors.Is(uerr, ErrConflict) {
-					h.Release(ctx, ref.MachineID, result.SessionID)
+					obsolete := *findSeat(p, stageIndex, role)
+					obsolete.SessionID = result.SessionID
+					releaseLateSeat(ctx, h, p, obsolete)
 				}
 			}
 			if uerr == nil && updated != nil && dec.State != "" && !dec.Waiting {
@@ -263,30 +308,60 @@ func DispatchParallel(ctx context.Context, h ParallelHost, requested *assistantw
 	}
 }
 
+// A seat can finish linking after another writer has closed its round. Never
+// drop a failed unlink or let it target a newer membership of the same session.
+func releaseLateSeat(ctx context.Context, h ParallelHost, p *assistantwire.RolePipeline, seat assistantwire.RolePipelineVerifySeat) {
+	ctx = context.WithoutCancel(ctx)
+	if err := h.ReleaseSeat(ctx, seat); err == nil {
+		return
+	}
+	_, _, err := updateRound(ctx, h, time.Now(), func(cur *assistantwire.RolePipeline) (assistantwire.RolePipelineDecision, bool, error) {
+		if !cur.CreatedAt.Equal(p.CreatedAt) || cur.TodoID != p.TodoID {
+			return assistantwire.RolePipelineDecision{}, false, ErrConflict
+		}
+		return assistantwire.RolePipelineDecision{}, retainSeats(cur, []assistantwire.RolePipelineVerifySeat{seat}), nil
+	})
+	if err != nil {
+		h.Logf("task %s: retain verification seat %s cleanup: %v", p.TodoID, seat.Role, err)
+	}
+}
+
 func linkPendingSeat(ctx context.Context, h ParallelHost, p *assistantwire.RolePipeline, seat assistantwire.RolePipelineVerifySeat, cwd string) {
+	current := func(live *assistantwire.RolePipeline) bool {
+		return seat.State == assistantwire.RolePipelineSeatStatePending && seat.StartKey != "" && seat.SessionID != "" &&
+			sameSeatAssignment(p, live, seat) && sameParallelSeat(p, live, seat.Role)
+	}
+	releaseIfRetired := func() {
+		// A competing linker may have finished the exact assignment first.
+		if live, err := h.Load(ctx); err == nil && !sameSeatAssignment(p, live, seat) {
+			releaseLateSeat(ctx, h, p, seat)
+		}
+	}
+	if live, err := h.Load(ctx); err != nil || !current(live) {
+		if err == nil && !sameSeatAssignment(p, live, seat) {
+			releaseLateSeat(ctx, h, p, seat)
+		}
+		return
+	}
 	link := assistantwire.RolePipelineStageSession{
 		MachineID: seat.MachineID, SessionID: seat.SessionID, Cwd: cwd,
 		Agent: seat.PendingAgent, ReadOnly: true, At: seat.StartedAt,
 	}
-	if err := h.LinkSeat(ctx, link); err != nil {
+	if err := h.LinkSeat(ctx, link, current); err != nil {
+		releaseIfRetired()
 		h.Logf("task %s: verification seat %s link: %v", p.TodoID, seat.Role, err)
 		return
 	}
-	_, _, err := updateRound(ctx, h, time.Now(), func(current *assistantwire.RolePipeline) (assistantwire.RolePipelineDecision, bool, error) {
-		live := findSeat(current, p.Current, seat.Role)
-		if !sameParallelSeat(p, current, "") || live == nil || live.StartKey != seat.StartKey ||
-			live.SessionID != seat.SessionID || live.MachineID != seat.MachineID || !live.StartedAt.Equal(seat.StartedAt) {
+	_, _, err := updateRound(ctx, h, time.Now(), func(live *assistantwire.RolePipeline) (assistantwire.RolePipelineDecision, bool, error) {
+		if !current(live) {
 			return assistantwire.RolePipelineDecision{}, false, ErrConflict
 		}
-		// An early receipt can have arrived while linking.
-		if live.State != assistantwire.RolePipelineSeatStatePending {
-			return assistantwire.RolePipelineDecision{}, false, nil
-		}
-		live.State, live.PendingAgent = assistantwire.RolePipelineSeatStateRunning, ""
+		bound := findSeat(live, p.Current, seat.Role)
+		bound.State, bound.PendingAgent = assistantwire.RolePipelineSeatStateRunning, ""
 		return assistantwire.RolePipelineDecision{}, true, nil
 	})
 	if errors.Is(err, ErrConflict) || errors.Is(err, ErrNotFound) {
-		h.Release(ctx, seat.MachineID, seat.SessionID)
+		releaseIfRetired()
 	} else if err != nil {
 		h.Logf("task %s: confirm verification seat %s link: %v", p.TodoID, seat.Role, err)
 	}
@@ -317,7 +392,7 @@ func finishParallelRound(ctx context.Context, h ParallelHost, saved *assistantwi
 	if decision.State == "" {
 		return
 	}
-	ReleaseResolvedSeats(ctx, h, saved, stageIndex, decision)
+	saved = releaseRetired(ctx, h, saved, now)
 	h.NextStage(ctx, saved, decision, now)
 }
 

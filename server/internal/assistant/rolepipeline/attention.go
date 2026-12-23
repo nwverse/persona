@@ -5,8 +5,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/answerlang"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
@@ -81,11 +83,12 @@ func attentionOf(p *assistantwire.RolePipeline, facts TaskFacts, effective assis
 // SupervisorHandoffSignal builds the idempotent supervision signal key and agent-facing detail for a handoff. The
 // key depends only on the task and the stable recovery operation key, never on the mutable document revision, so a
 // retried handoff (including after a restart) addresses the same supervision signal.
-func SupervisorHandoffSignal(todoID, key, note string) (string, string) {
-	detail := "Collaboration pipeline handoff: continue this pipeline in place. The owner handed it to you."
-	if note != "" {
-		detail += " Note: " + note
-	}
+func SupervisorHandoffSignal(todoID, key, note string, p *assistantwire.RolePipeline, title, lang string) (string, string) {
+	stage := p.Stages[p.Current]
+	detail := prompts.RenderRoleSupervisorHandoff(prompts.RoleSupervisorHandoffPrompt{
+		Language: answerlang.Of(lang), TaskID: todoID, Title: cmpOr(prompts.CleanPromptTitle(title), prompts.CleanPromptTitle(p.Title)),
+		Index: p.Current, Number: p.Current + 1, Total: len(p.Stages), StageID: string(stage.ID), Role: string(stage.Role), Note: note,
+	})
 	return fmt.Sprintf("%s%s:%s", supervisorHandoffPrefix, todoID, key), detail
 }
 
@@ -317,7 +320,7 @@ func currentNudge(p *assistantwire.RolePipeline) *assistantwire.RolePipelineRece
 // NeedsReceiptWatch reports whether p is an active single stage with a bound session whose normal stop without a
 // receipt must be watched by the periodic self-heal sweep.
 func NeedsReceiptWatch(p *assistantwire.RolePipeline) bool {
-	if p == nil || p.Delivery != nil || p.HandedOffToSupervisor || !p.ArchivedAt.IsZero() {
+	if p == nil || p.Delivery != nil || p.HandedOffToSupervisor || !p.ArchivedAt.IsZero() || pendingManualNudge(p) {
 		return false
 	}
 	if p.State != assistantwire.RolePipelineRunning && p.State != assistantwire.RolePipelineStateRework {

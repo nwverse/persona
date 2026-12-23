@@ -34,5 +34,6 @@
   "err_conflict": "协作流水线已发生变化或无法完成该操作。请刷新后重试。",
   "err_recovery_failed": "恢复操作未能完成。请确认电脑已连接后重试。",
   "reason_pending_review_unconfirmed": "工作正在等待审核，最后一个阶段尚无确认结果。",
+  "err_projection_unavailable": "暂时无法读取任务状态，请稍后再试。",
   "err_off": "请先开启协作角色，再使用此流水线。"
 }

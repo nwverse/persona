@@ -335,7 +335,7 @@ func TestRecoveryDeliverySurvivesLostSettlementAcrossRestart(t *testing.T) {
 	}
 }
 
-func TestRecoverySettlementWhileWorkspaceIsPrepared(t *testing.T) {
+func TestRecoveryCannotSettleWhileWorkspaceIsPrepared(t *testing.T) {
 	ctx, now := t.Context(), time.Now().UTC()
 	p := testPipeline(t, 2)
 	pendingAction(t, p, assistantwire.RolePipelineRecoveryActionRetryStage, TaskFacts{}, now)
@@ -353,14 +353,18 @@ func TestRecoverySettlementWhileWorkspaceIsPrepared(t *testing.T) {
 	}
 	path, err := PrepareWorkspace(ctx, delivery, preparing, assistantwire.RolePipelineStageSession{}, func() (string, error) {
 		_, settleErr := completeRecoveryOp(ctx, host, "t1", op, now.Add(time.Second))
-		return "/work", settleErr
+		if !errors.Is(settleErr, ErrConflict) {
+			t.Fatalf("premature settlement: %v", settleErr)
+		}
+		releaseRecoveryClaim(ctx, host, "t1", op, now.Add(time.Second), false)
+		return "/work", nil
 	})
 	if err != nil || path != "/work" || !StillClaimed(ctx, delivery, preparing.Delivery) {
 		t.Fatalf("workspace path=%q err=%v", path, err)
 	}
 	got, _ := store.load()
-	if got.RecoveryOps[0].CompletedAt.IsZero() || got.Delivery == nil || got.Delivery.Target.Cwd != path {
-		t.Fatalf("workspace lost claim or settlement %+v", got)
+	if !got.RecoveryOps[0].CompletedAt.IsZero() || !got.RecoveryOps[0].Pending || got.Delivery == nil || got.Delivery.Target.Cwd != path {
+		t.Fatalf("workspace lost pending claim %+v", got)
 	}
 }
 
@@ -387,6 +391,161 @@ func TestRecoveryDoesNotRedispatchToANewBinding(t *testing.T) {
 			}
 		} else if !op.Stale || !errors.Is(err, ErrConflict) {
 			t.Fatalf("unconfirmed delivery adopted a new binding: %+v, %v", op, err)
+		}
+	}
+}
+
+// Lose the process immediately after the claim commits. No callback from
+// the original manager is allowed to start a worker after this point.
+type crashAfterStageClaim struct {
+	*deliveryFixture
+	crashed error
+}
+
+func (d *crashAfterStageClaim) Save(ctx context.Context, p *assistantwire.RolePipeline, rev int64, now time.Time) (*assistantwire.RolePipeline, error) {
+	if _, err := d.deliveryFixture.Save(ctx, p, rev, now); err != nil {
+		return nil, err
+	}
+	return nil, d.crashed
+}
+
+func TestRecoveryRestartBetweenClaimAndStartRPC(t *testing.T) {
+	ctx, now := t.Context(), time.Now().UTC()
+	for _, action := range []assistantwire.RolePipelineRecoveryAction{assistantwire.RolePipelineRecoveryActionRetryStage, assistantwire.RolePipelineRecoveryActionUnblock} {
+		t.Run(string(action), func(t *testing.T) {
+			p := stoppedStagePipeline(t, now)
+			p.State, p.Current = assistantwire.RolePipelineNeedsUser, 1
+			p.StageSessions[0].Cwd = "/work"
+			p.Stages[p.Current].Worktree = false
+			pendingAction(t, p, action, TaskFacts{}, now)
+			key := p.RecoveryOps[0].EffectKey
+			var starts, sends atomic.Int32
+			manager := func(h DeliveryHost) *dispatchTestHost {
+				return &dispatchTestHost{
+					resolved: assistantwire.ResolvedLaunchWire{Machine: "box", Runtime: "codex", Workdir: "/work", Capability: "workspace"},
+					ManagerHost: &managerHostAdapter{
+						OnFn:       func(context.Context) bool { return true },
+						LangFn:     func(context.Context) string { return "en" },
+						TitleFn:    func(string) string { return "Test" },
+						NotesFn:    func(string) string { return "" },
+						UnknownFn:  func(error) bool { return false },
+						LogfFn:     t.Logf,
+						DeliveryFn: func(string) DeliveryHost { return h },
+						StartWorkerFn: func(_ context.Context, _ string, launch assistantwire.ResolvedLaunchWire, _, _ any, _, _ string, got proto.StartIdempotencyKey) (proto.Session, error) {
+							starts.Add(1)
+							if string(got) != key || launch.Workdir != "/work" || launch.Machine != "box" {
+								t.Errorf("replayed a different start: key=%s launch=%+v", got, launch)
+							}
+							return proto.Session{MachineID: "box", SessionID: "new", Agent: "codex"}, nil
+						},
+					},
+				}
+			}
+			original := &crashAfterStageClaim{deliveryFixture: &deliveryFixture{testCASStore: newTestCASStore(p)}, crashed: errors.New("lost after save")}
+			if err := RedispatchStageWithKey(ctx, manager(original), "t1", p, key, now); !errors.Is(err, original.crashed) {
+				t.Fatal(err)
+			}
+			snapshot, _ := original.load()
+			if snapshot.Delivery == nil || snapshot.Delivery.StartFrom == nil || !snapshot.Delivery.StartAttemptedAt.IsZero() ||
+				!snapshot.RecoveryOps[0].Pending || !snapshot.RecoveryOps[0].CompletedAt.IsZero() || starts.Load() != 0 {
+				t.Fatalf("unexpected execution before restart: %+v", snapshot)
+			}
+			store := newTestCASStore(snapshot)
+			recovery := &recoveryFixture{testCASStore: store, lang: "en"}
+			in := assistantwire.RolePipelineRecoverRequest{IdempotencyKey: "pending", Action: action}
+			if _, replay, err := Recover(ctx, recovery, "t1", in, now.Add(time.Minute)); !errors.Is(err, ErrConflict) || replay {
+				t.Fatalf("unsubmitted claim replay=%t err=%v", replay, err)
+			}
+			if err := ReconcileRecovery(ctx, recovery, "t1", now.Add(time.Minute)); err != nil {
+				t.Fatal(err)
+			}
+			if waiting, _ := store.load(); !waiting.RecoveryOps[0].Pending {
+				t.Fatal("a delivery claim alone settled recovery")
+			}
+			worker := &recoveryDeliveryStore{deliveryFixture: &deliveryFixture{testCASStore: store}, confirmed: make(chan struct{}, 1)}
+			worker.call = func(method string, params, out any) error {
+				if method != proto.MethodStartStatus {
+					sends.Add(1)
+					return errors.New("unexpected send")
+				}
+				if string(params.(proto.StartStatusParams).IdempotencyKey) != key {
+					t.Fatal("queried the wrong start")
+				}
+				*out.(*proto.StartStatus) = proto.StartStatus{State: proto.StartStatusUnknown}
+				return nil
+			}
+			if err := ReconcileDelivery(ctx, worker, snapshot, now.Add(6*time.Minute), manager(worker)); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case <-worker.confirmed:
+			case <-time.After(3 * time.Second):
+				t.Fatal("replayed start did not commit")
+			}
+			confirmed, _ := store.load()
+			if confirmed.Delivery != nil || confirmed.RecoveryOps[0].DeliveredSession != "new" || confirmed.RecoveryOps[0].DeliveredAt.IsZero() {
+				t.Fatalf("missing worker receipt: %+v", confirmed)
+			}
+			restarted := &recoveryFixture{testCASStore: newTestCASStore(confirmed), lang: "en"}
+			if err := ReconcileRecovery(ctx, restarted, "t1", now.Add(7*time.Minute)); err != nil {
+				t.Fatal(err)
+			}
+			done, replay, err := Recover(ctx, restarted, "t1", in, now.Add(8*time.Minute))
+			if err != nil || !replay || done.RecoveryOps[0].Pending || done.RecoveryOps[0].CompletedAt.IsZero() ||
+				starts.Load() != 1 || sends.Load() != 0 || restarted.redispatch != 0 || recovery.redispatch != 0 {
+				t.Fatalf("replay=%t starts=%d sends=%d err=%v", replay, starts.Load(), sends.Load(), err)
+			}
+		})
+	}
+}
+
+func TestRecoveryUnknownAttemptNeverClaimsSuccess(t *testing.T) {
+	ctx, now := t.Context(), time.Now().UTC()
+	for _, legacy := range []bool{false, true} {
+		p := stoppedStagePipeline(t, now)
+		p.Current = 1
+		pendingAction(t, p, assistantwire.RolePipelineRecoveryActionRetryStage, TaskFacts{}, now)
+		op := &p.RecoveryOps[0]
+		target := assistantwire.RolePipelineStageSession{MachineID: "box", StageIndex: 1, At: now}
+		op.DeliveryTarget = &target
+		p.Delivery = &assistantwire.RoleStageDelivery{Key: proto.StartIdempotencyKey(op.EffectKey), Target: target, PriorState: p.State,
+			StartFrom: &p.StageSessions[0], StartAttemptedAt: now}
+		if legacy {
+			op.Pending, op.CompletedAt = false, now
+			p.Delivery.StartFrom = nil
+		}
+		store := newTestCASStore(p)
+		h := &deliveryFixture{testCASStore: store}
+		recovery := &recoveryFixture{testCASStore: store, lang: "en"}
+		in := assistantwire.RolePipelineRecoverRequest{IdempotencyKey: "pending", Action: op.Action}
+		safe := false
+		h.call = func(method string, params, out any) error {
+			if method != proto.MethodStartStatus {
+				t.Fatal("unexpected side effect")
+			}
+			*out.(*proto.StartStatus) = proto.StartStatus{State: proto.StartStatusUnknown, RetrySafe: safe}
+			return nil
+		}
+		if err := ReconcileDelivery(ctx, h, p, now.Add(6*time.Minute), &dispatchTestHost{}); err != nil {
+			t.Fatal(err)
+		}
+		if _, replay, err := Recover(ctx, recovery, "t1", in, now.Add(7*time.Minute)); !errors.Is(err, ErrConflict) || replay {
+			t.Fatalf("legacy=%v unknown attempt replay=%t err=%v", legacy, replay, err)
+		}
+		waiting, _ := store.load()
+		if waiting.Delivery == nil {
+			t.Fatal("ambiguous start dropped")
+		}
+		safe = true
+		if err := ReconcileDelivery(ctx, h, waiting, now.Add(proto.StartIdempotencyKeep+time.Minute), &dispatchTestHost{}); err != nil {
+			t.Fatal(err)
+		}
+		failed, _ := store.load()
+		if failed.Delivery != nil || failed.State != assistantwire.RolePipelineNeedsUser || !failed.RecoveryOps[0].Stale || !failed.RecoveryOps[0].CompletedAt.IsZero() {
+			t.Fatalf("legacy=%v unexecuted outcome %+v", legacy, failed)
+		}
+		if _, replay, err := Recover(ctx, recovery, "t1", in, now.Add(proto.StartIdempotencyKeep+2*time.Minute)); !errors.Is(err, ErrConflict) || replay {
+			t.Fatalf("legacy=%v confirmed miss replay=%t err=%v", legacy, replay, err)
 		}
 	}
 }

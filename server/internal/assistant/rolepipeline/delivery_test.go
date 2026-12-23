@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -57,7 +58,7 @@ func (h *deliveryFixture) Logf(string, ...any) {}
 func TestStageStartReconcilesWithoutResending(t *testing.T) {
 	ctx, now := t.Context(), time.Now()
 	p := testPipeline(t, 2)
-	p.HotSwaps = []assistantwire.RolePipelineHotSwap{{StageIndex: 0, ToRole: p.Stages[0].Role, At: now}}
+	p.HotSwaps = []assistantwire.RolePipelineHotSwap{{StageIndex: 0, ToRole: p.Stages[0].Role, At: now, RequestKey: "current", Reason: "Finish the current stage"}}
 	h := &deliveryFixture{testCASStore: newTestCASStore(p)}
 	target := assistantwire.RolePipelineStageSession{MachineID: "box", Cwd: "/work"}
 	claimed, err := ClaimDelivery(ctx, h, p, target, "prior", now)
@@ -66,6 +67,15 @@ func TestStageStartReconcilesWithoutResending(t *testing.T) {
 	}
 	if _, err := ClaimDelivery(ctx, h, p, target, "prior", now); !errors.Is(err, ErrConflict) {
 		t.Fatalf("second dispatch: %v", err)
+	}
+	claimed.HotSwaps = append(claimed.HotSwaps, assistantwire.RolePipelineHotSwap{StageIndex: 1, ToRole: p.Stages[1].Role, At: now.Add(time.Second), RequestKey: "future", Reason: "Wait for the next stage"})
+	claimed, err = h.Save(ctx, claimed, claimed.Revision, now.Add(time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if claimed.Delivery.HotSwapKey != hotSwapKey(claimed.HotSwaps[0]) ||
+		!strings.Contains(StageMessage(claimed, 0, "en", "Current work", ""), claimed.HotSwaps[0].Reason) {
+		t.Fatalf("future switch hid the current handoff: %+v", claimed)
 	}
 	if _, err := Decide(claimed, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptDone, ArtifactRef: "doc"}, now); !errors.Is(err, ErrConflict) {
 		t.Fatalf("pending report: %v", err)
@@ -93,7 +103,7 @@ func TestStageStartReconcilesWithoutResending(t *testing.T) {
 		t.Fatal(err)
 	}
 	got, _ := h.load()
-	if !got.HotSwaps[0].HandoffSent || got.Delivery != nil || !StageBoundToAgent(got, "box", "next") || h.releases != 1 {
+	if !got.HotSwaps[0].HandoffSent || got.HotSwaps[1].HandoffSent || got.Delivery != nil || !StageBoundToAgent(got, "box", "next") || h.releases != 1 {
 		t.Fatalf("confirmed: %+v", got)
 	}
 	if err := ReconcileDelivery(ctx, h, restarted, now); !errors.Is(err, ErrConflict) || h.links != 2 || h.releases != 1 {

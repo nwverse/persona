@@ -77,9 +77,13 @@ func (s *Service) projectTodoReads(ctx context.Context, list []listedTodo, now t
 		rejectTodoListCache(ctx)
 		return todoProjection{err: err}
 	}
-	reposByTodo := s.populateTodoRepoGates(ctx, list)
-	populateTodoItemTypes(list, reposByTodo)
 	queueIDs := todoQueuedPlanIDs(list)
+	reposByTodo, err := s.openTodoRepositories(ctx, queueIDs)
+	if err != nil {
+		return todoProjection{err: err}
+	}
+	populateTodoRepoGates(list, reposByTodo)
+	populateTodoItemTypes(list, reposByTodo)
 	targets := s.populateTodoReadiness(ctx, list, states, bounded, queueIDs)
 	if err := s.populateTodoStartWaits(ctx, list, states, now, bounded, queueIDs); err != nil {
 		return todoProjection{err: err}
@@ -219,11 +223,7 @@ func (s *Service) readTodoDisplays(ctx context.Context, list []listedTodo, now t
 	if !ok || len(list) == 0 {
 		return nil, nil
 	}
-	ids := make([]string, len(list))
-	for i := range list {
-		ids[i] = list[i].ID
-	}
-	states, err := records.States(ctx, &s.todos.mu, &s.todos.history, st, ids)
+	states, err := records.States(ctx, &s.todos.mu, &s.todos.history, st, todoQueuedPlanIDs(list))
 	if err != nil {
 		return nil, err
 	}
@@ -574,25 +574,13 @@ func (s *Service) resolveBlockerTodos(ctx context.Context, targets map[wireids.T
 	return targets
 }
 
-// populateTodoRepoGates computes and attaches the weakest-link Target Repo delivery gate summary
-// to each listed to-do that has bound repositories, and returns the loaded repository bindings by to-do ID.
-func (s *Service) populateTodoRepoGates(ctx context.Context, list []listedTodo) map[string][]repository.TaskRepository {
-	ids := make([]string, len(list))
+// populateTodoRepoGates attaches the delivery gate from the same bindings used by the task list.
+func populateTodoRepoGates(list []listedTodo, reposByTodo map[string][]repository.TaskRepository) {
 	for i := range list {
-		ids[i] = list[i].ID
-	}
-	reposByTodo := s.loadOpenTodoRepositories(ctx, ids)
-	if len(reposByTodo) == 0 {
-		return reposByTodo
-	}
-	for i := range list {
-		bound := reposByTodo[list[i].ID]
-		if len(bound) == 0 {
-			continue
+		if bound := reposByTodo[list[i].ID]; len(bound) > 0 {
+			list[i].RepoGate = projectRepoGate(list[i].Todo, bound)
 		}
-		list[i].RepoGate = projectRepoGate(list[i].Todo, bound)
 	}
-	return reposByTodo
 }
 
 func buildRepoGateInputs(t Todo, bound []repository.TaskRepository) []repoGateRepo {

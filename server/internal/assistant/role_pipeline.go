@@ -100,26 +100,18 @@ func (s *Service) projectRolePipelines(ctx context.Context, list []listedTodo, f
 	superseded := s.todoSupersededFor(list, now)
 	for i := range list {
 		id := list[i].ID
-		if _, ok := superseded[id]; !ok {
-			continue
-		}
 		p := loaded[id]
-		if p == nil || p.State == assistantwire.RolePipelineCompleted || p.State == assistantwire.RolePipelineCancelled {
-			continue
-		}
-		s.syncRolePipelineLifecycle(ctx, list[i].Todo, rolepipeline.TaskReviewSuperseded, now)
-		if fresh := s.rolePipelines.Cached(id); fresh != nil {
-			loaded[id] = fresh
-		}
-	}
-	for i := range list {
-		p := loaded[list[i].ID]
 		if p == nil {
 			list[i].RolePipeline = nil
 			continue
 		}
+		_, superseded := superseded[id]
+		if superseded && p.State != assistantwire.RolePipelineCompleted && p.State != assistantwire.RolePipelineCancelled {
+			s.syncRolePipelineLifecycle(ctx, list[i].Todo, rolepipeline.TaskReviewSuperseded, now)
+			p = cmp.Or(s.rolePipelines.Cached(id), p)
+		}
 		tf := s.rolePipelineRowFacts(ctx, list[i], &facts[i])
-		_, tf.Superseded = superseded[list[i].ID]
+		tf.Superseded = superseded
 		list[i].RolePipeline = todolist.PipelineSummary(p, tf, facts[i].Agents, runs.sessions, now)
 	}
 	return ctx.Err()
@@ -245,15 +237,18 @@ func (s *Service) syncRolePipelineTaskReview(ctx context.Context, t Todo, verdic
 func (s *Service) syncRolePipelineTaskReviewRequest(ctx context.Context, t Todo, verdict, note string, checks []assistantwire.ReviewCheck, requestKey string, now time.Time) (rolepipeline.TaskReviewSync, error) {
 	return rolepipeline.SyncTaskReviewRequest(ctx, s.rolePipelineManagerHost(), t.ID, verdict, note, checks, requestKey, now)
 }
-func (s *Service) resumeRolePipeline(ctx context.Context, id string, trigger rolepipeline.ResumeTrigger, decidedAt time.Time) {
+func (s *Service) resumeRolePipeline(ctx context.Context, id string, trigger rolepipeline.ResumeTrigger, decidedAt time.Time) bool {
 	now := time.Now().UTC()
-	rolepipeline.ResumePipelineWithTodo(ctx, s.rolePipelineManagerHost(), id, trigger, now, s.todoNow,
+	return rolepipeline.ResumePipelineWithTodo(ctx, s.rolePipelineManagerHost(), id, trigger, now, s.todoNow,
 		func(t Todo) rolepipeline.TaskFacts { return s.rolePipelineTaskFacts(ctx, t, now) },
 		func(t Todo) []proto.Session { return s.taskAgents(ctx, t) }, decidedAt)
 }
 func (s *Service) resumeRolePipelineForDecisionReceipt(ctx context.Context, id string, a acceptAsk) {
 	if a.Answer != nil && a.Answer.Delivery == decisionAnswerSent && a.Answer.Attestation == nil && !a.AcceptedAt.IsZero() {
-		s.resumeRolePipeline(context.WithoutCancel(ctx), id, rolepipeline.ResumeOnDecision(), a.AcceptedAt)
+		ctx = context.WithoutCancel(ctx)
+		if s.resumeRolePipeline(ctx, id, rolepipeline.ResumeOnDecision(), a.AcceptedAt) && a.Answer.PipelineResumePending {
+			s.settleDecisionPipelineResume(ctx, id, a.AskedAt)
+		}
 	}
 }
 func resumeRolePipelineOnWorking(ctx context.Context, s *Service, id string) {
@@ -496,10 +491,11 @@ func (s *Service) rolePipelineRoutes() {
 // Both actions and detail reads use the list's task neighborhood. The pipeline comes
 // from the caller's snapshot, so projection cannot reread or reconcile a different revision.
 func (s *Service) readRolePipelineTask(ctx context.Context, id string, doc *assistantwire.RolePipeline, now time.Time) (rolepipeline.TaskFacts, *assistantwire.RolePipelineSummary) {
-	cfg, _ := s.settingsLastGood(ctx)
+	cfg, ok := s.settingsLastGood(ctx)
 	ids, _ := s.todoDetailNeighborhood(id, false)
-	unavailable := rolepipeline.TaskFacts{Waiting: true}
-	if ids == nil {
+	unavailable := rolepipeline.TaskFacts{ReadFailed: true}
+	// The list tolerates an unavailable decision ledger by omitting asks. An action cannot.
+	if _, readable, _ := s.askCopyReadable(id); !ok || ids == nil || !readable {
 		return unavailable, nil
 	}
 	legacy := !rolepipeline.TaskRoute(ctx)
@@ -508,7 +504,7 @@ func (s *Service) readRolePipelineTask(ctx context.Context, id string, doc *assi
 		return unavailable, nil
 	}
 	p := s.projectTodoReads(context.WithValue(ctx, taskFactsOnly{}, true), list, now, s.todoSupersededFor(list, now), cfg, true, legacy)
-	if p.err != nil {
+	if p.err != nil || p.taskListErr != nil {
 		return unavailable, nil
 	}
 	for i, row := range list {
@@ -568,18 +564,7 @@ func (s *Service) rolePipelineRouteHost() rolepipeline.RouteHost {
 		return a.MachineID
 	}
 	h.LangFn = func(ctx context.Context) string { return string(s.botLang(ctx)) }
-	h.TaskFactsFn = func(ctx context.Context, id string) rolepipeline.TaskFacts {
-		facts, _ := s.readRolePipelineTask(ctx, id, nil, time.Now().UTC())
-		return facts
-	}
-	h.AgentsFn = func(ctx context.Context, id string) []proto.Session {
-		t, _ := s.todoNow(id)
-		return s.taskAgentsIn(ctx, t, machineSessions{})
-	}
-	h.ProjectFn = func(ctx context.Context, id string, p *assistantwire.RolePipeline, now time.Time) *assistantwire.RolePipelineSummary {
-		_, sum := s.readRolePipelineTask(ctx, id, p, now)
-		return sum
-	}
+	rolepipeline.BindTaskView(h, s.readRolePipelineTask, s.todoNow, s.taskAgents)
 	h.RetryStartFn = func(ctx context.Context, id string, failedAt time.Time) (bool, error) {
 		_, started, err := s.retryTaskStart(ctx, id, retryWith{by: "user", failedAt: failedAt})
 		return rolepipeline.RetryStartResult(started, err, errTaskNotRetryable, errTaskNotInPlan)
@@ -587,11 +572,11 @@ func (s *Service) rolePipelineRouteHost() rolepipeline.RouteHost {
 	h.RedispatchKeyedFn = func(ctx context.Context, id string, p *assistantwire.RolePipeline, key string, now time.Time) error {
 		return rolepipeline.RedispatchStageWithKey(ctx, s.rolePipelineManagerHost(), id, p, key, now)
 	}
-	h.NudgeReceiptFn = func(ctx context.Context, id string, p *assistantwire.RolePipeline, now time.Time) error {
-		return rolepipeline.NudgeReceiptFor(ctx, id, p, string(s.lang(ctx)), now, s.roleLinks(id), s.loadRolePipeline)
+	h.NudgeReceiptFn = func(ctx context.Context, id string, op assistantwire.RolePipelineRecoveryOp, now time.Time) error {
+		return rolepipeline.NudgeReceiptFor(ctx, id, op, string(s.lang(ctx)), now, s.roleLinks(id), s.loadRolePipeline)
 	}
 	h.NotifySupervisorFn = func(ctx context.Context, id string, p *assistantwire.RolePipeline, key, note string, now time.Time) error {
-		return rolepipeline.NotifySupervisorFor(ctx, id, p, key, note, now, string(s.lang(ctx)), func(id string) string { t, _ := s.todoNow(id); return supervisorOf(t) }, func(_, k, detail string, at time.Time) error {
+		return rolepipeline.NotifySupervisorFor(ctx, id, p, key, note, now, string(s.lang(ctx)), func(id string) (string, string) { t, _ := s.todoNow(id); return supervisorOf(t), t.Title }, func(_, k, detail string, at time.Time) error {
 			machine := s.conversationMachine(ctx, p.Supervisor, "")
 			msg := relayMsg{Tool: superviseTool, From: superviseTool, Text: detail, WakeReason: k, At: at, TriedAt: at, Urgent: true, OnceID: relayMsgIDText(p.Supervisor, relayMsg{Tool: superviseTool}, k)}
 			if delivered, _ := s.relayArrived(machine, p.Supervisor, msg); delivered {
@@ -901,23 +886,24 @@ type roleLinkHost struct {
 }
 
 func (h *roleLinkHost) Link(ctx context.Context, ss assistantwire.RolePipelineStageSession) error {
-	return h.link(ctx, ss, "role-stage", time.Time{})
+	return h.link(ctx, ss, "role-stage", time.Time{}, nil)
 }
-func (h *roleLinkHost) LinkSeat(ctx context.Context, ss assistantwire.RolePipelineStageSession) error {
-	return h.link(ctx, ss, "role-seat", ss.At)
+func (h *roleLinkHost) LinkSeat(ctx context.Context, ss assistantwire.RolePipelineStageSession, current func(*assistantwire.RolePipeline) bool) error {
+	return h.link(ctx, ss, "role-seat", ss.At, current)
 }
-func (h *roleLinkHost) link(ctx context.Context, ss assistantwire.RolePipelineStageSession, source string, started time.Time) error {
+func (h *roleLinkHost) link(ctx context.Context, ss assistantwire.RolePipelineStageSession, source string, started time.Time, current func(*assistantwire.RolePipeline) bool) error {
 	a := TodoAgent{MachineID: string(ss.MachineID), SessionID: string(ss.SessionID), Source: source}
 	mode := todoAgentLinkMode{linkedAt: &a.LinkedAt, fixedLinkedAt: started}
 	if source == "role-seat" {
 		mode.still = func() bool {
+			active := rolepipeline.SeatLinkCurrent(ctx, rolePipelineStoreHost{h.s}, h.t.ID, current)
 			t, _ := h.s.todoNow(h.t.ID)
 			for _, cur := range t.Agents {
 				if cur.MachineID == a.MachineID && cur.SessionID == a.SessionID && cur.ReleasedAt == nil && cur.DismissedAt == nil {
-					return cur.Source == source && rolepipeline.SameLinkTime(cur.LinkedAt, started)
+					return active && cur.Source == source && rolepipeline.SameLinkTime(cur.LinkedAt, started)
 				}
 			}
-			return true
+			return active
 		}
 	}
 	err := h.s.linkTodoAgentMembership(ctx, h.t.ID, a.MachineID, a.SessionID, h.t.Title, ss.Cwd, ss.Agent, "", source, "", mode)
@@ -942,10 +928,8 @@ func (h *roleLinkHost) ReleaseDelivery(ctx context.Context, machine assistantwir
 	}
 	return nil
 }
-func (h personalHost) ReleaseSeat(ctx context.Context, seat assistantwire.RolePipelineVerifySeat) {
-	if err := h.s.releaseRoleStageAgent(ctx, h.t.ID, TodoAgent{MachineID: string(seat.MachineID), SessionID: string(seat.SessionID), Source: "role-seat", LinkedAt: seat.StartedAt}); err != nil {
-		h.s.logf("task %s: %v", h.t.ID, err)
-	}
+func (h personalHost) ReleaseSeat(ctx context.Context, seat assistantwire.RolePipelineVerifySeat) error {
+	return h.s.releaseRoleStageAgent(ctx, h.t.ID, TodoAgent{MachineID: string(seat.MachineID), SessionID: string(seat.SessionID), Source: "role-seat", LinkedAt: seat.StartedAt})
 }
 
 func (s *Service) pollRoleDeliveries(ctx context.Context) {
@@ -959,7 +943,7 @@ func (s *Service) pollRoleDeliveries(ctx context.Context) {
 			if rolepipeline.PendingParallelStarts(p) {
 				go s.dispatchParallelVerify(context.WithoutCancel(ctx), id, p)
 			}
-			return rolepipeline.ReconcileDelivery(ctx, &roleLinkHost{personalHost: personalHost{s, t}}, p, now)
+			return rolepipeline.ReconcileDelivery(ctx, &roleLinkHost{personalHost: personalHost{s, t}}, p, now, s.rolePipelineManagerHost())
 		},
 		func(ctx context.Context, id string, now time.Time) error {
 			err := rolepipeline.ReconcileRecovery(ctx, s.rolePipelineRouteHost(), id, now)

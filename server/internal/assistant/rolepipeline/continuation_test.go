@@ -85,6 +85,41 @@ func TestPipelineResumeRechecksWorkingAndPersistsDecisionDispatch(t *testing.T) 
 	}
 }
 
+func TestDeliveredDecisionKeepsBlockIdentityAcrossTemporaryWait(t *testing.T) {
+	now := time.Now().UTC()
+	accepted := now.Add(-time.Minute)
+	p := stoppedStagePipeline(t, accepted.Add(-time.Minute))
+	p.CreatedAt = accepted.Add(-time.Minute)
+	p.State, p.BlockedAt = assistantwire.RolePipelineNeedsUser, accepted.Add(-time.Second)
+	p.UpdatedAt = now
+	h := &factResumeHost{resumeFixture: &resumeFixture{testCASStore: newTestCASStore(p)}}
+	waiting := false
+	h.afterSave = func() { waiting = true }
+	resume := func(at time.Time) bool {
+		return ResumePipelineWithTodo(t.Context(), h, "t1", ResumeOnDecision(), at,
+			func(string) (bool, bool) { return true, true },
+			func(bool) TaskFacts { return TaskFacts{Waiting: waiting} },
+			func(bool) []proto.Session { return idleSession() }, accepted)
+	}
+	if resume(now) {
+		t.Fatal("temporary wait settled the obligation")
+	}
+	rolledBack, _ := h.load()
+	if rolledBack.State != assistantwire.RolePipelineNeedsUser || !rolledBack.BlockedAt.Equal(p.BlockedAt) ||
+		!rolledBack.UpdatedAt.After(accepted) || h.redispatch != 0 {
+		t.Fatalf("temporary wait changed the occurrence: %+v", rolledBack)
+	}
+	h.afterSave, waiting = nil, false
+	if resume(now.Add(time.Second)) {
+		t.Fatal("an unconfirmed dispatch settled the obligation")
+	}
+	got, _ := h.load()
+	if got.State != assistantwire.RolePipelineRunning || h.redispatch != 1 || len(got.RecoveryOps) != 1 ||
+		!got.RecoveryOps[0].Pending || !got.RecoveryOps[0].DecisionAcceptedAt.Equal(accepted) {
+		t.Fatalf("old receipt lost its durable resume after the wait: %+v", got)
+	}
+}
+
 func TestArchivedPipelineRejectsReviewBeforeReplay(t *testing.T) {
 	now := time.Now().UTC()
 	p := stoppedStagePipeline(t, now)

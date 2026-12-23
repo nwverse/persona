@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/acceptfeedback"
 	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -97,8 +98,13 @@ func PipelineFacts(f *projection.Facts, review assistantwire.ReconcileReviewStat
 		f.WaitState != nil && f.WaitState.WaitingOn != assistantwire.WaitUser || review == assistantwire.ReconcileReviewParked
 	task.Reworking = review == assistantwire.ReconcileReviewRework
 	var ask *assistantwire.TodoDecisionAsk
+	task.VerificationKey = ""
 	if f.Ask != nil {
 		ask = &assistantwire.TodoDecisionAsk{Outcome: f.Ask.Outcome}
+		if review != assistantwire.ReconcileReviewNeedsUser && !f.Ask.AskedAt.IsZero() && f.Ask.Delivery == "" &&
+			(f.Ask.Outcome == "" || f.Ask.Outcome == "done") {
+			task.VerificationKey = acceptfeedback.Key(f.ID, f.Ask.AskedAt)
+		}
 	}
 	task.DecisionOpen = rolepipeline.OpenDecision(task.Done, hidden, review == assistantwire.ReconcileReviewNeedsUser, review == assistantwire.ReconcileReviewUserCheck, ask)
 	return task

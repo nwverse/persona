@@ -1913,3 +1913,50 @@ func TestRolePipelineResumeBlockedEndpoint(t *testing.T) {
 	wAgain := pipelinePost(t, s, "/api/v1/todos/"+todo.ID+"/pipeline/resume", `{}`)
 	require(t, wAgain.Code == http.StatusConflict || wAgain.Code == http.StatusBadRequest, "expected refusal on non-needs_user resume, got %d %s", wAgain.Code, wAgain.Body.String())
 }
+
+func TestRolePipelineDonePatchClosesCurrentTaskOccurrence(t *testing.T) {
+	for _, reopen := range []bool{false, true} {
+		name := "failed start"
+		if reopen {
+			name = "reopened after initial read"
+		}
+		t.Run(name, func(t *testing.T) {
+			s := newServiceOn(t, newFakeHub().withMachine(), newPipelineTestStore())
+			enablePipeline(t, s, nil)
+			todo, err := s.createTodo(t.Context(), "Finish the collaboration", "", "conv1", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			saveTestPipeline(t, s, todo, []assistantwire.RolePipelineStage{{Role: "@dev", Prompt: "finish"}})
+			done, open := true, false
+			if reopen {
+				if _, err := s.editTodo(t.Context(), todo.ID, db.TodoEdit{Done: &done}); err != nil {
+					t.Fatal(err)
+				}
+				var reopened bool
+				s.editWriteHook = func(id string) {
+					if id == todo.ID && !reopened {
+						reopened = true
+						if _, err := s.editTodo(t.Context(), id, db.TodoEdit{Done: &open}); err != nil {
+							t.Fatal(err)
+						}
+						if p := mustRolePipeline(t, s, id); p.State == assistantwire.RolePipelineCancelled {
+							t.Fatal("concurrent reopen did not reopen the pipeline")
+						}
+					}
+				}
+			} else if err := s.failTodo(t.Context(), todo.ID, "The worker could not start"); err != nil {
+				t.Fatal(err)
+			}
+
+			out, err := s.editTodo(t.Context(), todo.ID, db.TodoEdit{Done: &done})
+			if err != nil || !out.closedForGood() {
+				t.Fatalf("completion = %+v, %v", out, err)
+			}
+			p := mustRolePipeline(t, s, todo.ID)
+			if p.State != assistantwire.RolePipelineCancelled || !p.ClosedAt.Equal(*out.DoneAt) || p.ClosedReason != assistantwire.RolePipelineClosedTaskClosed {
+				t.Fatalf("pipeline did not close with this completion: %+v", p)
+			}
+		})
+	}
+}

@@ -169,7 +169,7 @@ func (h *recoveryFixture) RedispatchWithKey(_ context.Context, _ string, _ *assi
 	}
 	return h.redispatchErr
 }
-func (h *recoveryFixture) NudgeReceipt(_ context.Context, _ string, p *assistantwire.RolePipeline, now time.Time) error {
+func (h *recoveryFixture) NudgeReceipt(_ context.Context, _ string, op assistantwire.RolePipelineRecoveryOp, now time.Time) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	h.nudge++
@@ -179,14 +179,12 @@ func (h *recoveryFixture) NudgeReceipt(_ context.Context, _ string, p *assistant
 	if err := h.nudgeErr; err != nil {
 		return err
 	}
-	if p.ReceiptNudge != nil {
-		cur, _ := h.load()
-		cur.ReceiptNudge.SentAt = now
-		cur.ReceiptNudge.NextAt = now.Add(ReceiptNudgeDelay)
-		_, err := h.save(cur, cur.Revision, now)
+	cur, _ := h.load()
+	if err := confirmManualNudge(cur, op, now); err != nil {
 		return err
 	}
-	return nil
+	_, err := h.save(cur, cur.Revision, now)
+	return err
 }
 func (h *recoveryFixture) NotifySupervisor(context.Context, string, *assistantwire.RolePipeline, string, string, time.Time) error {
 	h.mu.Lock()
