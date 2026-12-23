@@ -165,7 +165,7 @@ func ConnectorWrite(p Provider, name string) bool {
 // CodeWriteOffer binds a supported write to the current authenticated catalog.
 func CodeWriteOffer(ctx context.Context, machine, session, name string, p Provider,
 	catalog func(context.Context, string, string, bool, bool) ([]proto.Tool, error)) (string, error) {
-	allowed := name == "todo_update" || name == "message_send" || ownercard.BuiltinWrite(name) || ConnectorWrite(p, name)
+	allowed := ownercard.IsTodoUpdateTool(name) || name == "message_send" || ownercard.BuiltinWrite(name) || ConnectorWrite(p, name)
 	if !allowed || AccessFor(name, p) != proto.ToolAccessWrite {
 		return "", fmt.Errorf("%s is not supported for Code Mode writes", name)
 	}

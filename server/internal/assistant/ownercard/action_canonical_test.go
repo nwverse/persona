@@ -28,3 +28,15 @@ func TestOwnerActionCanonicalPayload(t *testing.T) {
 		t.Fatal("duplicate object keys are ambiguous and must be rejected")
 	}
 }
+
+func TestTaskUpdatePlanValidationAndAliases(t *testing.T) {
+	if !IsTodoUpdateTool(TaskUpdateTool) || !IsTodoUpdateTool(LegacyTodoUpdateTool) || IsTodoUpdateTool("todo_create") {
+		t.Fatal("task_update alias set is incorrect")
+	}
+	if id, err := ValidateTaskUpdatePlan(json.RawMessage(`{"id":"task_1","notes":"ready","quiet":false}`)); err != nil || id != "task_1" {
+		t.Fatalf("task_update validation = %q, %v", id, err)
+	}
+	if _, err := ValidateTaskUpdatePlan(json.RawMessage(`{"id":"task_1"}`)); err == nil {
+		t.Fatal("task_update without a changed field must be rejected")
+	}
+}

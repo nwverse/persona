@@ -42,7 +42,7 @@ func ItemDecisionClass(item ActionItem, settingClass func(json.RawMessage) proto
 			return class
 		}
 		return proto.DecisionDirection
-	case "todo_update":
+	case TaskUpdateTool, LegacyTodoUpdateTool:
 		return proto.DecisionDirection
 	case "model_profile_clear":
 		return proto.DecisionIrreversible

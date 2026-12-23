@@ -192,8 +192,9 @@ func (s *Service) ownerActionDrafts(ctx context.Context, machine, session string
 			if err != nil {
 				return draft, err
 			}
-			if tool == "todo_update" {
-				return s.prepareCodeTodo(ctx, machine, input, draft)
+			switch tool {
+			case ownercard.LegacyTodoUpdateTool, ownercard.TaskUpdateTool:
+				return s.prepareCodeTodo(ctx, machine, tool, input, draft)
 			}
 		}
 		if ownerBuiltinWrite(tool) {
@@ -211,8 +212,8 @@ func (s *Service) ownerActionDrafts(ctx context.Context, machine, session string
 	}
 }
 
-func (s *Service) prepareCodeTodo(ctx context.Context, machine string, input json.RawMessage, draft ownerActionDraft) (ownerActionDraft, error) {
-	id, err := ownercard.ValidateTodoPlan(input)
+func (s *Service) prepareCodeTodo(ctx context.Context, machine, tool string, input json.RawMessage, draft ownerActionDraft) (ownerActionDraft, error) {
+	id, err := ownercard.ValidatePlan(tool, input)
 	if err != nil {
 		return draft, err
 	}

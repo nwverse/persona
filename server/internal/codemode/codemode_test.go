@@ -18,6 +18,7 @@ func testCatalog() []ToolSpec {
 		NewToolSpec("lark_messages_list", AccessRead, "List Lark messages").WithGroup("lark"),
 		NewToolSpec("plain_text_read", AccessRead, "Returns plain text"),
 		NewToolSpec("todo_create", AccessWrite, "Create a todo").WithGroup("todo"),
+		NewToolSpec("task_update", AccessWrite, "Update a task").WithGroup("todo"),
 		NewToolSpec("unclassified_tool", "", "Missing access tag"),
 		// Meta/recursive tools intentionally placed in catalog to verify they are still stripped and blocked.
 		NewToolSpec("code_exec", AccessRead, "Recursive self"),
@@ -319,12 +320,12 @@ func TestPlanAddPrepareAndDuplicateGuard(t *testing.T) {
 	}), testCatalog(), WithWriteHook(WriteHookFunc(func(context.Context, WriteRequest) (WriteResult, error) {
 		return WriteExecuted(json.RawMessage(`{}`)), nil
 	})), WithPlanHook(hook))
-	code := `plan.add("todo_create", {title: "Ship"}, "follow-up"); plan.prepare("group the selected changes"); tools.kb_search({});`
+	code := `plan.add("task_update", {id: "task_1", notes: "Ready"}, "follow-up"); plan.prepare("group the selected changes"); tools.kb_search({});`
 	out, err := exec.Execute(context.Background(), NewRequest(code))
 	if err != nil || !out.OK() {
 		t.Fatalf("Execute failed: err=%v out=%s", err, string(out.JSON()))
 	}
-	if prepared.Summary() != "group the selected changes" || len(prepared.Items()) != 1 || prepared.Items()[0].Tool() != "todo_create" {
+	if prepared.Summary() != "group the selected changes" || len(prepared.Items()) != 1 || prepared.Items()[0].Tool() != "task_update" {
 		t.Fatalf("unexpected prepared plan: summary=%q items=%+v", prepared.Summary(), prepared.Items())
 	}
 	if out.Calls() != 1 || !strings.Contains(string(out.JSON()), `"pending":true`) {

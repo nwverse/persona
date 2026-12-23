@@ -38,6 +38,40 @@ func ValidateTodoPlan(args json.RawMessage) (string, error) {
 	return id, nil
 }
 
+// ValidatePlan selects the exact schema for each task-update wire name.
+// The legacy todo_update alias retains its original fields and task_update
+// follows the current task catalog.
+func ValidatePlan(tool string, args json.RawMessage) (string, error) {
+	if tool == TaskUpdateTool {
+		return ValidateTaskUpdatePlan(args)
+	}
+	return ValidateTodoPlan(args)
+}
+
+// ValidateTaskUpdatePlan validates the narrower task_update schema used by the
+// current task catalog. The legacy todo_update path keeps its broader validator.
+func ValidateTaskUpdatePlan(args json.RawMessage) (string, error) {
+	var in struct {
+		ID        string  `json:"id"`
+		Title     *string `json:"title"`
+		Notes     *string `json:"notes"`
+		Quiet     *bool   `json:"quiet"`
+		WaitingOn *string `json:"waiting_on"`
+	}
+	dec := json.NewDecoder(bytes.NewReader(args))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&in); err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(in.ID) == "" || in.Title == nil && in.Notes == nil && in.Quiet == nil && in.WaitingOn == nil {
+		return "", errors.New("a planned task edit requires an ID and title, notes, quiet or waiting_on")
+	}
+	if in.Title != nil && strings.TrimSpace(*in.Title) == "" {
+		return "", errors.New("a planned task title cannot be empty")
+	}
+	return strings.TrimSpace(in.ID), nil
+}
+
 type planClaimKey struct{}
 
 type planClaim struct {
@@ -102,6 +136,15 @@ func ApplyPlanCard(ctx context.Context, ix proto.Interaction, op approval.Operat
 // ClaimTodoUpdate binds a planned edit to the exact approved input and returns
 // the observed revision. Ordinary to-do edits do not carry a plan claim.
 func ClaimTodoUpdate(ctx context.Context, machine, session string, args json.RawMessage) (*int64, error) {
+	return claimTodoUpdate(ctx, machine, session, LegacyTodoUpdateTool, args)
+}
+
+// ClaimTaskUpdate binds a task_update plan item to the exact approved input.
+func ClaimTaskUpdate(ctx context.Context, machine, session string, args json.RawMessage) (*int64, error) {
+	return claimTodoUpdate(ctx, machine, session, TaskUpdateTool, args)
+}
+
+func claimTodoUpdate(ctx context.Context, machine, session, tool string, args json.RawMessage) (*int64, error) {
 	claim, ok := planClaimFrom(ctx)
 	if !ok {
 		return nil, nil
@@ -110,7 +153,7 @@ func ClaimTodoUpdate(ctx context.Context, machine, session string, args json.Raw
 	if err != nil {
 		return nil, err
 	}
-	execution, err := claim.consume(machine, session, "todo_update", canonical)
+	execution, err := claim.consume(machine, session, tool, canonical)
 	if err != nil || execution.Item.Revision == nil {
 		return nil, ErrOwnerActionProof
 	}

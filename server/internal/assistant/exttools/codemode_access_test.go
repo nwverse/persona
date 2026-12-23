@@ -1,6 +1,8 @@
 package exttools
 
 import (
+	"context"
+	"encoding/json"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/codemode"
@@ -145,5 +147,18 @@ func TestCodeModeLevelProjectionKeepsLegacyBool(t *testing.T) {
 	}
 	if got := codemode.Resolve("primary", &legacy); got != codemode.LevelPrimary {
 		t.Fatalf("explicit level = %q, want primary", got)
+	}
+}
+
+func TestCodeWriteOfferAcceptsAdvertisedTaskUpdateAndLegacyAlias(t *testing.T) {
+	for _, name := range []string{"task_update", "todo_update"} {
+		t.Run(name, func(t *testing.T) {
+			digest, err := CodeWriteOffer(t.Context(), "machine", "session", name, nil, func(context.Context, string, string, bool, bool) ([]proto.Tool, error) {
+				return []proto.Tool{{Name: name, InputSchema: json.RawMessage(`{"type":"object","properties":{"id":{"type":"string"}}}`)}}, nil
+			})
+			if err != nil || digest == "" {
+				t.Fatalf("CodeWriteOffer(%q) = %q, %v", name, digest, err)
+			}
+		})
 	}
 }

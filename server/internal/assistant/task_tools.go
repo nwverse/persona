@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
+	"github.com/nwverse/persona/server/internal/assistant/ownercard"
 	"github.com/nwverse/persona/server/internal/assistant/reqbody"
 	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistant/tododir"
@@ -191,6 +192,9 @@ func (s *Service) toolTaskUpdate(ctx context.Context, machine, self string, args
 	}
 	task, err := s.taskToolTodo(ctx, in.ID)
 	if err != nil {
+		return "", err
+	}
+	if _, err := ownercard.ClaimTaskUpdate(ctx, machine, self, args); err != nil {
 		return "", err
 	}
 	if ok, outcome, err := s.confirmOutbound(ctx, machine, self, "task_update", string(args), task.Title, args); err != nil || !ok {

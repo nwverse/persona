@@ -785,6 +785,17 @@ func ActionInteractionID(batchID, itemID string) string {
 	return "ix_owner_batch_" + strings.TrimPrefix(batchID, "oab_")
 }
 
+const (
+	TaskUpdateTool       = "task_update"
+	LegacyTodoUpdateTool = "todo_update"
+)
+
+// IsTodoUpdateTool accepts the legacy alias while keeping task_update as the
+// canonical tool advertised by current task catalogs.
+func IsTodoUpdateTool(tool string) bool {
+	return tool == TaskUpdateTool || tool == LegacyTodoUpdateTool
+}
+
 // BuiltinWrite is the closed set of built-in writes owner_action_prepare
 // can approve. Reads, runtime prompts and capture keep their existing paths.
 func BuiltinWrite(tool string) bool {
