@@ -10,7 +10,6 @@ import type { Session } from "../../lib/types";
 import { toast } from "../../ui/atoms";
 import { t } from "../../i18n";
 import { lazyDialog } from "../LazyOverlay";
-import { reloadPage } from "../../lib/chunk-recovery";
 
 // "Session info" (iOS SessionInfoSheet, SessionInfoDialog.tsx): its own chunk, loaded on the dialog's first open, so
 // its fetch and rows are not the first screen's (#8261). The same component as before for the header that draws it.
@@ -88,10 +87,9 @@ export function useTitleEditor(session: Session, title: string, value: string, o
 // model panels (they import it), else at the first change, which then waits for it.
 const loadModeWrites = () => import("./session-mode-writes");
 /** Their chunk did not load (offline, or a page from before an update): nothing was sent and nothing was drawn ahead,
- *  so the controls still show the session as it is. Say the change did not happen, with a reload unless offline. */
+ *  so the controls still show the session as it is. Say the change did not happen and what to do about it. */
 function notLoaded(): false {
-  const offline = typeof navigator !== "undefined" && navigator.onLine === false;
-  toast(t("chat-sessiondialogs.change_not_loaded"), "error", offline ? undefined : { label: t("app.new_version_reload"), run: reloadPage });
+  toast(t("chat-sessiondialogs.change_not_loaded"), "error");
   return false;
 }
 /** Starts loading the mode writes, once (a failed load is asked again by the next open or change). */

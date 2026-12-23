@@ -53,17 +53,24 @@ it("says a change did not happen when its code does not load, sends nothing and 
   expect(fetch).not.toHaveBeenCalled();
   expect(getSession("m", "s")).toMatchObject({ permission_mode: "default", model: "old-model" });
   expect(getSession("m", "s")?.pending_permission_mode).toBeUndefined();
-  expect(toast).toHaveBeenCalledWith(t("chat-sessiondialogs.change_not_loaded"), "error", expect.objectContaining({ label: t("app.new_version_reload") }));
+  expect(toast).toHaveBeenCalledWith(t("chat-sessiondialogs.change_not_loaded"), "error");
 });
 
-it("offers no reload for a change that did not load while the browser is offline", async () => {
+it("says the same for a model or launcher change that did not load", async () => {
   vi.stubGlobal("fetch", vi.fn());
-  vi.stubGlobal("navigator", { ...navigator, onLine: false });
   load.fail = true;
-  const { applyModes } = await import("./SessionDialogs");
+  const { applyModes, useModeSet } = await import("./SessionDialogs");
   await expect(applyModes(() => session, { model: "new-model" })).resolves.toBe(false);
   expect(getSession("m", "s")?.model).toBe("old-model");
-  expect(toast).toHaveBeenCalledWith(t("chat-sessiondialogs.change_not_loaded"), "error", undefined);
+  let set!: ReturnType<typeof useModeSet>;
+  function Probe() { set = useModeSet(session); return null; }
+  const root = createRoot(document.createElement("div"));
+  act(() => root.render(<Probe />));
+  await expect(set.switchLauncher({ launcher: "other" })).resolves.toBe(false);
+  expect(getSession("m", "s")?.pending_switch).toBeUndefined();
+  expect(toast).toHaveBeenCalledTimes(2);
+  expect(toast).toHaveBeenLastCalledWith(t("chat-sessiondialogs.change_not_loaded"), "error");
+  act(() => root.unmount());
 });
 
 it("still draws a permission change ahead and puts it back when the Persona server refuses it", async () => {
