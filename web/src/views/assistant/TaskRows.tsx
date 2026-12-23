@@ -209,8 +209,9 @@ export function ProgressTaskRow({ card, conversation, activity, countsOpen, supe
   const prNumber = pr ? /\/(\d+)\/?$/.exec(pr)?.[1] : undefined;
   const cardPlan = card.plan_id ? plans[card.plan_id] : undefined;
   const toStart = !todo && !!cardPlan && (cardPlan.state === "open" || hasDeferredPlanTasks(cardPlan));
-  // Starting only while an Agent is being started for it; an accepted concern still waits for its report, not a start.
-  const starting = !todo || (!(todo.kind === "concern" && acceptanceStands(todo)) && startInFlight(todo, plans));
+  // Starting only while an Agent is being started for it; an accepted concern still waits for its report, not a start, and
+  // a task held by something else (`wait`, another task's result) is not at its start yet: it says what it waits on.
+  const starting = !todo || (todo.wait == null && !(todo.kind === "concern" && acceptanceStands(todo)) && startInFlight(todo, plans));
   const liveWork = !finished && state !== "cancelled" ? activity : undefined;
   const liveLine = backgroundWorkLine(liveWork);
   const agentActive = !finished && state !== "cancelled" && task?.active;
@@ -344,8 +345,8 @@ export function ProgressTaskRow({ card, conversation, activity, countsOpen, supe
     />
   );
   const waitInfo = todo && (todo.wait != null || todo.result_report) ? (
-    <div className="px-3 pb-2.5">
-      {todo.result_report && <div className="pl-7"><TaskResultStatus todo={todo} /></div>}
+    <div className="pr-3 pb-2.5 pl-10">
+      {todo.result_report && <TaskResultStatus todo={todo} />}
       {!reporting && (todo.wait != null || todo.supervision?.state === "parked") && <Suspense fallback={null}><TaskWaitInfo todo={todo} /></Suspense>}
     </div>
   ) : null;

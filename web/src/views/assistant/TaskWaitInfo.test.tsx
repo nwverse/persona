@@ -1,11 +1,12 @@
 // @vitest-environment jsdom
 import fixtures from "../../../../spec/fixtures/todo-wait/todo_wait.json";
-import type { TodoWait } from "../../lib/todo-wait-wire";
+import { TODO_WAIT_KINDS, type TodoWait } from "../../lib/todo-wait-wire";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { formatDate, initI18n, t } from "../../i18n";
-import { reset } from "../../lib/store";
+import { getState, reset } from "../../lib/store";
+import { getFeedState, type TaskPlan } from "../../lib/feed";
 import { assistantEntries } from "../../lib/assistant-entries";
 import { todoStatusLabel, TODO_STATUS_INFO, type Todo } from "../../lib/todos";
 import { groupParkedTasks, ParkedTaskRows } from "./ParkedTaskRow";
@@ -204,7 +205,7 @@ describe("task wait information", () => {
     await render(makeTodo(undefined));
     expect(host.querySelector('[data-wait-kind="legacy"]')).not.toBeNull();
     expect(host.querySelector('[data-wait-contact-missing]')).not.toBeNull();
-    expect(text("[data-wait-age]")).toContain("Wait start not recorded");
+    expect(host.querySelector("[data-wait-age]")).toBeNull();
     expect(text("[data-wait-wake]")).toContain("not recorded");
     expect(host.querySelectorAll("[data-wait-source]")).toHaveLength(0);
   });
@@ -457,7 +458,7 @@ describe("TodoWait wire fixtures", () => {
     for (const at of [wait.wake_at, wait.until, wait.contact?.sent_at]) {
       if (at) expect(body).toContain(formatDate(at, { dateStyle: "medium", timeStyle: "short" }));
     }
-    if (wait.since) expect(text("[data-wait-age]")).not.toBe(t("task-wait.age_unknown"));
+    expect(!!host.querySelector("[data-wait-age]")).toBe(!!wait.since);
     if (wait.url) expect([...host.querySelectorAll("a")].map((a) => a.href)).toContain(wait.url);
     if (wait.contact?.url) expect(host.querySelector("[data-wait-contact]")?.getAttribute("href")).toBe(wait.contact.url);
     if (wait.handoff_todo_id) expect(host.querySelector("[data-wait-target]")?.getAttribute("href")).toBe(`/todos?id=${wait.handoff_todo_id}`);
@@ -948,5 +949,98 @@ describe("parked row touch-hit layout and wait summary hierarchy", () => {
       expect(ancestor.className).not.toContain("truncate");
       expect(ancestor.className).not.toContain("overflow-hidden");
     }
+  });
+});
+
+describe("a wait says only what is known", () => {
+  const prerequisite = { kind: "todo_handoff", waiting_on: "Release verification", handoff_todo_id: "todo-check" };
+  const other = (more: Record<string, unknown> = {}) => ({ ...makeTodo(undefined, { supervision: undefined }), id: "todo-check", title: "Release verification", ...more }) as Todo;
+  /** The folded row of a task as the task list sends it: a phase, a wait, no start time and no links of its own. */
+  const draw = async (wait: unknown, more: Record<string, unknown> = {}) =>
+    act(async () => root.render(<TaskWaitInfo todo={makeTodo(undefined, { supervision: undefined, phase: "waiting", wait, ...more })} />));
+  const toggle = async () => act(async () => host.querySelector<HTMLButtonElement>("[data-wait-toggle]")!.click());
+  const line = () => text("[data-task-wait-info]").replace(t("task-wait.details"), "").replace(/\s+/g, " ").trim();
+  const box = () => host.querySelector<HTMLElement>("[data-wait-details]");
+  const rows = () => [...box()!.children].map((row) => row.textContent);
+  const plan = (key: string) => ({ plan: { id: "plan", conversation: "conversation-1", state: "started", created_at: "2026-11-17T11:00:00Z",
+    tasks: [{ title: "Example rollout", prompt: "", machine: "m", cwd: "/demo", todo_id: "wait-1", queue: { key, reason: "Waiting" } }] } }) as unknown as Record<string, TaskPlan>;
+  const know = (todos: Todo[], plans: Record<string, TaskPlan> = {}, mode = "all") => {
+    Object.assign(getState(), { todos, assistant: { auto_supervision_mode: mode, conversations: [] } });
+    Object.assign(getFeedState(), { plans });
+  };
+  afterEach(() => { Object.assign(getFeedState(), { plans: {} }); });
+
+  it("leaves out a start nobody recorded, with no separator left behind, folded and in full", async () => {
+    await draw(prerequisite);
+    expect(host.querySelector("[data-wait-age]")).toBeNull();
+    expect(line()).toBe("Waiting on Release verification");
+    // the name may be cut: the whole of it is a tooltip
+    expect(host.querySelector<HTMLElement>("[data-wait-target]")!.title).toBe("Release verification");
+    await render(makeTodo(undefined, { supervision: undefined, wait: prerequisite }));
+    expect(line()).toBe("Waiting on Release verification");
+  });
+
+  it("opens a prerequisite onto where that task is and what comes next", async () => {
+    know([other({ phase: "working" })], plan("todo_blockers"));
+    await draw(prerequisite);
+    const working = TODO_STATUS_INFO.working.label;
+    expect(line()).toBe(`Waiting on Release verification·${working}`);
+    await toggle();
+    expect(rows()).toEqual([t("task-wait.target_state", { state: working }), t("task-wait.next_auto")]);
+    // the state is said once: in the details, not on the line above them too
+    expect(host.querySelectorAll("[data-wait-target-state]")).toHaveLength(1);
+    expect(host.querySelector<HTMLAnchorElement>("a[data-wait-target]")!.getAttribute("href")).toContain("todo-check");
+
+    know([other({ phase: "working" })]);
+    await draw(prerequisite, { id: "wait-2" });
+    expect(rows()).toEqual([t("task-wait.target_state", { state: working }), t("task-wait.next_told")]);
+    know([], {}, "off");
+    await draw({ ...prerequisite, wake_condition: "Check the sign-in screen", since: new Date(NOW - 3600_000).toISOString() }, { id: "wait-3" });
+    expect(rows()).toEqual(["Check the sign-in screen", t("task-wait.started", { time: formatDate(NOW - 3600_000, { dateStyle: "medium", timeStyle: "short" }) })]);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("names the other task's state in that task's own words, only when the page has it", async () => {
+    const state = () => host.querySelector<HTMLElement>("[data-wait-target-state]");
+    const show = async (todo?: Todo) => { know(todo ? [todo] : []); await draw(prerequisite); };
+    await show();
+    expect(state()).toBeNull();
+    await show(other({ start_error: "The computer is offline" }));
+    expect(state()!.textContent).toBe(TODO_STATUS_INFO.failed.label);
+    expect(state()!.className).toContain("text-red");
+    await show(other({ plan_id: "plan-1" }));
+    expect(state()!.textContent).toBe(t("assistant-tasks.status_starting"));
+    // it waits for something itself
+    await show(other({ plan_id: "plan-1", wait: { kind: "todo_handoff", waiting_on: "Earlier task" } }));
+    expect(state()!.textContent).toBe(t("task-wait.kind_todo_handoff"));
+    // another manager's task of the same id is not the one
+    await show(other({ manager: "release-manager" }));
+    expect(state()).toBeNull();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("says who ends a wait the owner marks done", async () => {
+    know([]);
+    await draw({ kind: "external_event", waiting_on: "The venue is booked" }, { active_blockers: [{ id: "b", kind: "manual_wait", target_ref: "The venue is booked", state: "active" }] });
+    await toggle();
+    expect(rows()).toEqual([t("tasks-core.gate_manual_waits")]);
+  });
+
+  it("says when a wait with a known start began", async () => {
+    know([]);
+    await draw({ kind: "usage_limit", waiting_on: "Example run", since: new Date(NOW - 3600_000).toISOString() });
+    await toggle();
+    expect(rows()).toEqual([t("task-wait.started", { time: formatDate(NOW - 3600_000, { dateStyle: "medium", timeStyle: "short" }) })]);
+  });
+
+  it.each(TODO_WAIT_KINDS)("draws no empty box for %s when nothing at all is known of it", async (kind) => {
+    know([]);
+    await draw({ kind, waiting_on: "Example target" });
+    await toggle();
+    // the short wait of the task list carries no request, so it does not say that none was sent
+    expect([box()!.childNodes.length, box()!.className.split(" ").includes("empty:hidden")]).toEqual([0, true]);
+    // a full row could have carried one: a reply or a review that nobody was asked for says so
+    await draw({ kind, waiting_on: "Example target" }, { phase: undefined });
+    expect(rows()).toEqual(kind === "person_reply" || kind === "merge_review" ? [t("task-wait.contact_unknown")] : []);
   });
 });
