@@ -397,6 +397,16 @@ data class TaskSummary(
      */
     @SerialName("due_at") val dueAt: String? = null,
     /**
+     * When the owner last looked, as TaskWritten.seen_at. Absent while unseen, and from older managers, which cannot
+     * say either way.
+     */
+    @SerialName("seen_at") val seenAt: String? = null,
+    /**
+     * The parent task's id, on a subtask only. Absent on other tasks, from older managers, and for an extension's
+     * token that is not shown the parent. The parent may be on another page, or deleted since.
+     */
+    @SerialName("part_of") val partOf: TaskID? = null,
+    /**
      * The slug of the project the task belongs to; absent when it belongs to no project.
      */
     val project: String? = null,
@@ -424,6 +434,12 @@ data class TaskSummary(
      * through.
      */
     val priority: CoreTaskPriority? = null,
+    /**
+     * Authoritative superseded state for an uncancelled failed-start row, including a cold row with both done_at and
+     * start_error. Present only when start_error is present; absent from older managers, whose clients must retain
+     * the legacy detail fallback.
+     */
+    @SerialName("failed_start_superseded") val failedStartSuperseded: Boolean? = null,
 )
 
 /**
@@ -444,6 +460,43 @@ data class TaskList(
      * Omitted on the last page.
      */
     @SerialName("next_cursor") val nextCursor: TaskPageCursor? = null,
+)
+
+/**
+ * The engine an Agent runs on, by its id (claude, codex, …); an id a client does not know is shown as it came. It
+ * encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class TaskRuntimeName(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
+ * A model by its id, as the launch names it. It encodes as the bare string.
+ */
+@Serializable
+@JvmInline
+value class TaskModelName(val raw: String) {
+    override fun toString(): String = raw
+}
+
+/**
+ * Who the plan names for a task no Agent has worked on: `planned_run` of the task on GET /api/v1/tasks/{id}. The
+ * launch the manager worked out when it made the plan; placement may still move it. Absent once an Agent works on the
+ * task, on a closed task, without a plan, for an extension's token and from older managers.
+ */
+@Serializable
+data class TaskPlannedRun(
+    /**
+     * The computer it will run on.
+     */
+    @SerialName("machine_id") val machineId: MachineID,
+    val runtime: TaskRuntimeName,
+    /**
+     * Absent when the launch names none.
+     */
+    val model: TaskModelName? = null,
 )
 
 /**

@@ -12,7 +12,9 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 )
@@ -163,6 +165,26 @@ type scopeChange struct {
 // errScopeNothing: the change changes nothing (the same criteria and time, no words).
 var errScopeNothing = errors.New("nothing to change")
 
+func (s *Service) continuationEscalationMessage(ctx context.Context, todo Todo, pred todoPredecessorInfo, decisionID string, scopeAt time.Time) string {
+	const generic = "permission_escalation: decision_id must name a current owner card decision granting execution after this to-do's read-only predecessor started"
+	if !pred.executionNeedsApproval() || pred.agent.LinkedAt.IsZero() {
+		return generic
+	}
+	store := s.todoDB()
+	if store == nil {
+		return generic
+	}
+	decisions, err := store.ListTodoDecisions(ctx, todo.ID, false)
+	if err != nil {
+		return generic
+	}
+	decision, ok := permconfirm.FindContinuationDecisionCard(decisions, todo.ID, decisionID, pred.agent.LinkedAt, scopeAt)
+	if !ok || decision.GrantsExecute {
+		return generic
+	}
+	return "permission_escalation: this owner card option is not marked grants_execute: true; call task_review(verdict=\"needs_user\") to send a new confirmation card with a grants_execute: true option, or close the original read-only to-do first and start a new task with distinct_from naming it"
+}
+
 // applyScope appends c to the log of to-do t's brief (reconstructed first when it has none) and applies the criteria
 // and expected time it leaves to the ledger of every open to-do on that brief. The brief as it is then.
 func (s *Service) applyScope(ctx context.Context, t Todo, c scopeChange) (TaskBrief, error) {
@@ -215,7 +237,7 @@ func (s *Service) applyScope(ctx context.Context, t Todo, c scopeChange) (TaskBr
 		if _, valid := s.continuationDecision(ctx, t, pred, c.DecisionID, scopeAt); !ok || !pred.executionNeedsApproval() || !valid {
 			return TaskBrief{}, handoffBlockerError{
 				code: "permission_escalation",
-				msg:  "permission_escalation: decision_id must name a current owner card decision granting execution after this to-do's read-only predecessor started",
+				msg:  s.continuationEscalationMessage(ctx, t, pred, c.DecisionID, scopeAt),
 			}
 		}
 		contract.WorkMode = c.WorkMode
@@ -605,29 +627,29 @@ func (s *Service) recordBriefCompletion(ctx context.Context, t Todo, source stri
 		return // a late report from a superseded leg is not this brief's completion
 	}
 	roundID, start, ok := tb.RoundFor(t.ID, t.ReopenedAt)
-	if !ok || tb.CompletionFor(roundID, t.ID) != nil {
+	if !ok {
 		return
 	}
-	if now.IsZero() {
-		now = time.Now().UTC()
+	var prevAt *time.Time
+	if prev := tb.CompletionFor(roundID, t.ID); prev != nil {
+		prevAt = &prev.At
 	}
-	actual := 1 // sub-minute work and an equal timestamp both remain a real, nonzero sample
-	if elapsed := now.Sub(start); elapsed > 0 {
-		actual = int((elapsed + time.Minute - 1) / time.Minute)
+	now = cmp.Or(now, time.Now().UTC())
+	var skip bool
+	if roundID, start, skip = roundbind.BriefCompletionRoundLazy(roundID, start, prevAt, source, t.Supervision.ResumedAt, func() bool { _, u := unconfirmedStart(ctx, s, t.ID, "", false, false); return u }, now); skip || tb.CompletionFor(roundID, t.ID) != nil {
+		return
 	}
+	actual := max(1, int((now.Sub(start)+time.Minute-1)/time.Minute)) // sub-minute work and an equal timestamp both remain a real, nonzero sample
 	ev := BriefEvent{At: now.UTC(), Kind: briefEventCompletion, Todo: t.ID, Source: source, RoundID: roundID, ActualMinutes: actual}
-	_, changed, err := s.changeBrief(ctx, brief.ID, func(current *taskBrief) bool {
+	if _, changed, err := s.changeBrief(ctx, brief.ID, func(current *taskBrief) bool {
 		if current.CompletionFor(roundID, t.ID) != nil {
 			return false
 		}
 		current.st.Log = append(current.st.Log, ev)
 		return true
-	})
-	if err != nil {
+	}); err != nil {
 		s.logf("task %s: completion duration: %v", t.ID, err)
-		return
-	}
-	if changed {
+	} else if changed {
 		s.clearEstimateDue(t.ID) // a queued deadline must not arrive after the active done report
 		s.todosChanged(ctx)
 		s.learnAcceptedEstimate(ctx, t.ID)

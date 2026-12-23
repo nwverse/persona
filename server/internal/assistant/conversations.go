@@ -14,8 +14,11 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/convtags"
 	"github.com/nwverse/persona/server/internal/assistant/directionwake/daemonalert"
 	"github.com/nwverse/persona/server/internal/assistant/keptwatch"
+	"github.com/nwverse/persona/server/internal/assistant/missingreply"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/reconcile"
+	"github.com/nwverse/persona/server/internal/assistant/reconcile/relayrows"
+	"github.com/nwverse/persona/server/internal/assistant/relayfold"
 	"github.com/nwverse/persona/server/internal/assistant/relaypriority"
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
@@ -23,7 +26,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/spaceprofile"
 	"github.com/nwverse/persona/server/internal/assistant/spaceprofile/spaceprofileadapt"
 	"github.com/nwverse/persona/server/internal/assistant/supervisequeue"
-	"github.com/nwverse/persona/server/internal/assistant/taskconversation"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/writerlease"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -286,12 +289,13 @@ type relayBook struct {
 	cardWakeActions cardLocks // serialized transcript reconciliation, by conversation
 	mu              sync.Mutex
 	loaded          bool
+	rows            relayrows.Book // per-conversation storage of st, when in use
 	st              relayState
 	rev             int64
 	persisted       relayState
 	inflight        sync.WaitGroup
 	inflightCount   atomic.Int64
-	saveRetry       context.Context           // a failed best-effort save, cleared by a save or reload
+	retry           relayrows.Retry           // a failed best-effort save, cleared by a save or reload
 	sent            map[[2]string][]time.Time // (from, to) -> when; in memory: a restart only resets the rate
 	a2aSent         map[[2]string][]time.Time // peer A2A (from, to) -> when; feeds round-trip cutoff without consuming conversation_send's rate cap
 	draining        map[string]bool
@@ -358,33 +362,18 @@ func (s *Service) relayLocked(ctx context.Context) bool {
 	if b.loaded {
 		return true
 	}
-	b.saveRetry = nil // a pending save must not cross a reload after an uncertain commit
+	b.retry.Clear() // a pending save must not cross a reload after an uncertain commit
 	rs := relayState{}
 	var rev int64
 	if st := s.store(); st != nil {
 		var err error
-		if cas, ok := st.(settingRevisionCAS); ok {
-			rev, _, err = cas.SettingWithRevision(ctx, relayKey, &rs)
-		} else {
-			_, err = st.Setting(ctx, relayKey, &rs)
-		}
+		rev, err = b.rows.Load(ctx, st, relayKey, &rs)
 		if err != nil {
 			s.logf("load conversation relay: %v", err)
 			return false
 		}
 	}
-	if rs.Queue == nil {
-		rs.Queue = map[string][]relayMsg{}
-	}
-	if rs.Hops == nil {
-		rs.Hops = map[string]relayHop{}
-	}
-	if rs.Spawned == nil {
-		rs.Spawned = map[string]spawnedConv{}
-	}
-	if rs.LegacyBackground == nil {
-		rs.LegacyBackground = map[string]bool{}
-	}
+	normalizeRelayStateMaps(&rs)
 	// Older missing-PR events shared the generic report slot. Restore them under their source slot so a new
 	pending := make(map[string]superviseSignal, len(rs.SupervisePending))
 	for id, g := range rs.SupervisePending {
@@ -480,70 +469,9 @@ func (s *Service) saveRelayBestEffortLocked() {
 	}
 }
 func (s *Service) scheduleRelayRetryLocked(bound *db.ManagerWriterLease, err error) {
-	b, run := &s.relays, s.runCtx()
-	var lease *db.ManagerWriterLease
-	var fencedAt time.Time
-	if errors.Is(err, db.ErrWriterLeaseLost) {
-		if bound == nil || !sameWriterLease(bound, s.boundWriterLease()) {
-			return // no lease, or rebound while this write was out: nothing to retry under
-		}
-		lease, fencedAt = bound, time.Now()
-	} else if !db.IsTransientWriteError(err) {
-		return
-	}
-	if run.Err() != nil || (lease == nil && b.saveRetry != nil && b.saveRetry.Err() == nil) {
-		return
-	}
-	ctx, cancel := context.WithTimeout(run, db.BackgroundWriteTimeout)
-	b.saveRetry = ctx
-	b.startInflight()
-	go func() {
-		defer b.endInflight()
-		defer cancel()
-		s.retryRelaySave(ctx, lease, fencedAt)
-	}()
-}
-
-// Save the live state under the usual lock so a retry cannot restore an older queue.
-func (s *Service) retryRelaySave(ctx context.Context, lease *db.ManagerWriterLease, fencedAt time.Time) {
 	b := &s.relays
-	timer := time.NewTimer(relayWriteBackoff)
-	defer timer.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-timer.C:
-		}
-		if lease != nil {
-			cur := s.boundWriterLease()
-			if !sameWriterLease(cur, lease) {
-				return
-			}
-			if !cur.ExpiresAt.After(fencedAt) { // not reclaimed yet: wait, without spending the one attempt
-				timer.Reset(relayWriteBackoff)
-				continue
-			}
-		}
-		if b.mu.TryLock() {
-			if !b.loaded || b.saveRetry != ctx || ctx.Err() != nil {
-				b.mu.Unlock()
-				return
-			}
-			bound := s.boundWriterLease()
-			err := s.writeRelayLocked(ctx)
-			b.mu.Unlock()
-			if errors.Is(err, db.ErrWriterLeaseLost) && lease == nil {
-				if bound == nil || !sameWriterLease(bound, s.boundWriterLease()) {
-					return
-				}
-				lease, fencedAt = bound, time.Now()
-			} else if !db.IsTransientWriteError(err) {
-				return
-			}
-		}
-		timer.Reset(relayWriteBackoff)
-	}
+	b.retry.Schedule(s.runCtx(), bound, err, relayWriteBackoff, &b.mu, s.boundWriterLease, func() bool { return b.loaded },
+		b.startInflight, b.endInflight, s.writeRelayLocked)
 }
 func (s *Service) writeRelayLocked(ctx context.Context) error {
 	// An uncertain answer commit may have added a durable relay while this cache was invalidated.
@@ -571,7 +499,7 @@ func (s *Service) writeRelayLocked(ctx context.Context) error {
 	if err != nil {
 		s.logf("save conversation relay: %v", err)
 	} else {
-		s.relays.saveRetry = nil
+		s.relays.retry.Clear()
 	}
 	return err
 }
@@ -594,7 +522,7 @@ func (s *Service) userSpoke(id string, clientMsgID ...string) {
 	delete(b.st.Hops, id)
 	delete(b.st.Handed, id)       // the owner is in it again: what they ask for there starts as they ask (relay_lead_hold.go)
 	b.roundsFrom[id] = time.Now() // the owner is in it again: its round trips count from here (#10400)
-	s.saveRelayBestEffortLocked()
+	s.saveRelayRowsLocked(id)
 }
 
 // relayRoute is who is on each end of a message, as the settings name them (#10099): the main conversation and the
@@ -649,7 +577,11 @@ func (s *Service) relayAdmit(r relayRoute, from, to string, now time.Time) (rela
 	if !s.relayLocked(context.Background()) {
 		return relayAdmission{}, errors.New("the relay state could not be read")
 	}
-	return s.relayAdmitLocked(r, from, to, now, true)
+	a, err := s.relayAdmitLocked(r, from, to, now, false)
+	if err == nil && a.answer {
+		s.saveRelayRowsLocked(from)
+	}
+	return a, err
 }
 func (s *Service) relayAdmitLocked(r relayRoute, from, to string, now time.Time, saveAnswer bool) (relayAdmission, error) {
 	b := &s.relays
@@ -771,7 +703,7 @@ func relayText(msg relayMsg, w quoteWords) string {
 func (s *Service) queueRelay(to string, msg relayMsg) int {
 	n, _ := s.admitRelay(to, msg, msg.Tool == superviseTool || msg.Tool == "conversation_send")
 	if n > 0 {
-		s.handoverSet(msg.Handover, handoverQueued, "", nil)
+		s.handovers.Set(msg.Handover, relayfold.HandoverQueued, "", nil)
 		go s.releaseHeldAsks(to)
 	}
 	return n
@@ -911,6 +843,9 @@ func (s *Service) admitRelay(to string, msg relayMsg, durable bool) (int, error)
 		}
 		rs.Fanout = mergeFanoutDelta(b.persisted.Fanout, s.sendFanout.Snapshot(now), rs.Fanout)
 	}
+	if msg.Tool == "conversation_send" && b.rows.Ready() {
+		return s.admitRelayRowsLocked(to, msg.From, durable, applyAdmit)
+	}
 	bound := s.boundWriterLease()
 	writeCtx, cancel := context.WithTimeout(context.WithoutCancel(s.runCtx()), relayWriteTimeout)
 	defer cancel()
@@ -923,7 +858,7 @@ func (s *Service) admitRelay(to string, msg relayMsg, durable bool) (int, error)
 		}
 		return 0, err
 	}
-	b.saveRetry = nil
+	b.retry.Clear()
 	return len(b.st.Queue[to]), nil
 }
 
@@ -1131,7 +1066,7 @@ func (s *Service) sendRelay(ctx context.Context, machine, to string, msg relayMs
 	steerIssuedAt := time.Now().UTC()
 	if err := s.call(ctx, machine, DeviceAssistantSend, params, &res); err != nil {
 		if supervisequeue.IsSteerTimeout(err) {
-			go s.missingReply().WatchSteerTimeout(s.runCtx(), machine, to, steerIssuedAt)
+			go missingreply.NewWired(s, s, missingreply.WithAfterSettle(s.afterSettle), missingreply.WithAppendFeedOnce(s.appendFeedOnce), missingreply.WithHeldBy(s.heldBy), missingreply.WithHistorySource(s.historySource), missingreply.WithQueuedFor(s.queuedFor), missingreply.WithSendParams(s.sendParams), missingreply.WithClaimReply(s.humanSent.claimReply)).WatchSteerTimeout(s.runCtx(), machine, to, steerIssuedAt)
 		}
 		if !relayInDoubt(err) {
 			rollbackFollowup()
@@ -1222,8 +1157,8 @@ func (s *Service) relayDelivered(ctx context.Context, to string, msg relayMsg) {
 		}
 		return
 	}
-	s.handoverWentIn(to, msg) // the hand-over of the owner's words it is, or answers (relay_handover.go)
-	s.noteHandedOver(to, msg) // and a lead it went into waits for the owner before writable work (relay_lead_hold.go)
+	s.handoverWentInRoot(to, msg) // the hand-over of the owner's words it is, or answers (relayfold/handover.go)
+	s.noteHandedOver(to, msg)     // and a lead it went into waits for the owner before writable work (relay_lead_hold.go)
 	now := time.Now().UTC()
 	b := &s.relays
 	b.mu.Lock()
@@ -1738,7 +1673,10 @@ func (s *Service) toolConversationNew(ctx context.Context, self string, args jso
 	if err != nil {
 		return "", err
 	}
-	note := quoteNote(quote)
+	note := ""
+	if quote != nil {
+		note = relayfold.QuoteNote(quote.MessageID, quote.Part)
+	}
 	lang := s.lang(ctx)
 	if a.Tier != "" {
 		run := models.ModelTier{Launcher: c.Launcher, Model: c.Model, Effort: c.Effort, Speed: speed.Speed()}
@@ -1768,7 +1706,7 @@ func (s *Service) toolConversationNew(ctx context.Context, self string, args jso
 		}
 	}
 	if a.Task {
-		note += " Task: " + taskconversation.ID(c) + "."
+		note += " Task: " + taskapp.ConversationID(c) + "."
 	}
 	return fmt.Sprintf("Started conversation %s; it is working on the message now and is named after its first turn. It shows up in the app's sidebar.%s", c.SessionID, note), nil
 }
@@ -1800,6 +1738,9 @@ func (s *Service) toolConversationSend(ctx context.Context, self string, args js
 	c, err := s.accessibleConversation(ctx, self, a.ID)
 	if err != nil {
 		return "", err
+	}
+	if !s.healthOn() && runSpace(c) == SpaceHealth {
+		return "", errHealthDisabled
 	}
 	side, fromSide := ctx.Value(asideCallerKey{}).(asideCallerRef)
 	toSource := fromSide && side.source == self && side.source == c.SessionID && side.session != self
@@ -1905,9 +1846,12 @@ func (s *Service) toolConversationSend(ctx context.Context, self string, args js
 	var forget, release func()
 	msg.Handover, forget = s.handoverFor(ctx, self, c.SessionID, name, quote)
 	defer forget()
-	msg.Answers, release = s.handoverToAnswer(self, c.SessionID)
+	msg.Answers, release = s.handovers.ToAnswer(self, c.SessionID, s.relayHandoverMarks)
 	defer release()
-	back := quoteNote(quote)
+	back := ""
+	if quote != nil {
+		back = relayfold.QuoteNote(quote.MessageID, quote.Part)
+	}
 	if s.unarchiveOnSend(c.MachineID, c.SessionID) {
 		back = " It was archived; it is back in the list."
 	}
@@ -2119,22 +2063,32 @@ func taskConversationLinks(task Todo) []db.TodoAgentRow {
 	}
 	return links
 }
-func taskConversationRead(task Todo) taskconversation.Task {
-	return taskconversation.Restore(db.TodoRow{ID: task.ID, Title: task.Title, Notes: task.Notes, Origin: task.Origin}, taskConversationLinks(task), task.Supervision != nil, task.DoneAt != nil || task.CancelledAt != nil)
+func taskConversationRead(task Todo) taskapp.ConversationTask {
+	return taskapp.RestoreConversationTask(db.TodoRow{ID: task.ID, Title: task.Title, Notes: task.Notes, Origin: task.Origin}, taskConversationLinks(task), task.Supervision != nil, task.DoneAt != nil || task.CancelledAt != nil)
 }
-func (h taskConversationHost) Find(id string) (taskconversation.Task, bool) {
+func (h taskConversationHost) Find(id string) (taskapp.ConversationTask, bool) {
 	task, exists := h.s.todoNow(id)
 	return taskConversationRead(task), exists
 }
-func (h taskConversationHost) Insert(ctx context.Context, id, request string) (taskconversation.Task, error) {
-	row := h.s.newTaskTodoRow(ctx, id, clip(oneLine(request), 140), request, h.s.settings(ctx).Main, "", "", "", "", "")
+func (h taskConversationHost) Insert(ctx context.Context, id, request string, session proto.Session) (taskapp.ConversationTask, error) {
+	row := h.s.newTaskTodoRow(ctx, id, clip(oneLine(request), 140), request, session.SessionID, "", "", "", "", "")
 	row.ItemType = db.ItemTypeTask
 	task, err := h.s.insertTodo(ctx, row)
 	return taskConversationRead(task), err
 }
 func (h taskConversationHost) Link(ctx context.Context, id string, session proto.Session) error {
 	task, _ := h.s.todoNow(id)
-	return h.s.linkTodoAgentMembership(ctx, id, session.MachineID, session.SessionID, task.Title, session.Cwd, session.Agent, "", "manual", taskconversation.Via, todoAgentLinkMode{started: true})
+	return h.s.linkTodoAgentMembership(ctx, id, session.MachineID, session.SessionID, task.Title, session.Cwd, session.Agent, "", "manual", taskapp.ConversationVia, todoAgentLinkMode{started: true})
+}
+func (h taskConversationHost) Supervisor(ctx context.Context, session proto.Session) string {
+	space, known := h.s.conversationSpace(ctx, session.SessionID)
+	if session.SessionID == "" || !known || h.s.privateSupervisor(ctx, space) || driftTrackPolicyBlocked(h.s.trackPolicy(ctx, space)) {
+		return ""
+	}
+	if rs := runSpace(session); rs != "" && rs != space && (h.s.privateSupervisor(ctx, rs) || driftTrackPolicyBlocked(h.s.trackPolicy(ctx, rs))) {
+		return ""
+	}
+	return h.s.settings(ctx).Main
 }
 func (h taskConversationHost) Supervise(ctx context.Context, id, origin string) error {
 	return h.s.superviseTodo(ctx, id, origin, nil, 0)
@@ -2149,7 +2103,7 @@ func (h taskConversationHost) Send(ctx context.Context, p StartParams, session p
 	if p.Origin == "" || p.Origin == OriginUser {
 		text = prompts.ProtectUserMessage(text)
 	}
-	params := map[string]any{"session_id": session.SessionID, "text": text, "client_msg_id": taskconversation.MessageID(session)}
+	params := map[string]any{"session_id": session.SessionID, "text": text, "client_msg_id": taskapp.ConversationMessageID(session)}
 	if len(p.Images) > 0 {
 		params["images"] = p.Images
 	}
@@ -2165,10 +2119,10 @@ func (h taskConversationHost) Archive(ctx context.Context, session proto.Session
 func (h taskConversationHost) Start(ctx context.Context, p StartParams, start func(context.Context, StartParams) (proto.Session, error)) (proto.Session, error) {
 	return h.s.startUserWith(ctx, p, start)
 }
-func (h taskConversationHost) Tasks() []taskconversation.Task {
+func (h taskConversationHost) Tasks() []taskapp.ConversationTask {
 	h.s.todos.mu.RLock()
 	defer h.s.todos.mu.RUnlock()
-	tasks := make([]taskconversation.Task, 0)
+	tasks := make([]taskapp.ConversationTask, 0)
 	for _, task := range h.s.todos.todos {
 		tasks = append(tasks, taskConversationRead(*task))
 	}
@@ -2178,10 +2132,10 @@ func (h taskConversationHost) Root(ctx context.Context, session string) string {
 	return h.s.logicalSessionRoot(ctx, session)
 }
 func (s *Service) taskConversationOf(ctx context.Context, machine, session string) (Todo, bool, error) {
-	id, found, err := taskconversation.Of(ctx, taskConversationHost{s}, machine, session)
+	id, found, err := taskapp.ConversationOf(ctx, taskConversationHost{s}, machine, session)
 	task, _ := s.todoNow(id)
 	return task, found, err
 }
 func taskConversationBinding(task Todo) (SessionRef, bool) {
-	return taskconversation.Binding(taskConversationLinks(task))
+	return taskapp.ConversationBinding(task.ID, taskConversationLinks(task))
 }

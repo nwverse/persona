@@ -70,7 +70,6 @@ func (s *Service) Run(ctx context.Context) {
 	go dreamBackground.Loop(ctx)           // optional idle proposal generator
 	go s.mainAutoRotateLoop(ctx)           // archiving idle main chats with a summary handoff, off by default
 	go s.autoFreshSegmentLoop(ctx)         // opt-in idle fresh_segment rotation keeping logical IDs, off by default
-	go s.memoryMergeLoop(ctx)              // telling the user what the node merged into the one memory (memory_merge.go)
 	go s.viewsComp().ViewActionLoop(ctx)   // durable card reply outbox
 	go s.viewsComp().PagesLoop(ctx)        // the taps on pages and the pages' upkeep (views/pages_actions.go)
 	go s.acceptLoop(ctx)                   // "Please verify" cards that did not go out, and reminders each morning (acceptance.go)
@@ -85,7 +84,9 @@ func (s *Service) Run(ctx context.Context) {
 	go s.machineHandoffsLoop(ctx)
 	go s.interactiveTurnsLoop(ctx) // accepted app starts and Inbox handoffs
 	go s.keptMessages().Loop(ctx)  // the owner's messages that could not go in (assistant/undelivered)
-	go s.healthTell().Loop(ctx)
+	if s.healthOn() {
+		go s.healthTell().Loop(ctx)
+	}
 	go s.schedule().FailureNoticeLoop(ctx) // retrying scheduled failure/recovery notices (schedule_failure_notices.go)
 	go s.schedule().WakeOnLoop(ctx)        // follow-ups that wait for a reply in a chat (schedule_wake_on.go)
 	go s.commandGate.Run(ctx)

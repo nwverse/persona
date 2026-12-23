@@ -23,6 +23,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/cursor"
 	"github.com/nwverse/persona/server/internal/node/netdiag"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/screen"
@@ -774,6 +775,9 @@ func (n *Node) workAgentCalls(ctx context.Context, method, id string, a host.Age
 		defer unlock()
 		var opts sendOpts
 		_ = json.Unmarshal(params, &opts)
+		if err := opts.checkTerminalCompact(ctx); err != nil {
+			return nil, err, true
+		}
 		if a.Agent == agyAgent && opts.ApplySwitch {
 			_ = n.state.loaded(ctx)
 			if ps := n.pendingSwitch(id); ps != nil && ps.Agent != "" {
@@ -848,6 +852,7 @@ func (n *Node) workAgentCalls(ctx context.Context, method, id string, a host.Age
 		res := map[string]any{"ok": true}
 		if queued {
 			res["queued"] = true
+			runtimeextras.QueuedInput(id, runtimeextras.InputNamed(opts.ClientMsgID, opts.OnceID)).Send(n.peer) // autonomy/taint
 		}
 		return res, nil, true
 	case "session.interrupt":
