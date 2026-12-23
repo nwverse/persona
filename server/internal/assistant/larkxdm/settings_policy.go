@@ -2,7 +2,29 @@ package larkxdm
 
 import (
 	"context"
+
+	"github.com/nwverse/persona/server/internal/meetingsessionwire"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
+
+// UnrestrictedDMGuestLedger is the narrow guest-record surface used before tool discovery.
+type UnrestrictedDMGuestLedger interface {
+	PutGuest(ctx context.Context, session string, rec meetingsessionwire.GuestRecord) error
+}
+
+// RegisterDMGuestPlaceholder records a private-DM guest before the node discovers its tools.
+func RegisterDMGuestPlaceholder(ctx context.Context, ledger UnrestrictedDMGuestLedger, machine, id, key string, tools []string) error {
+	if len(tools) == 0 {
+		tools = []string{ReplyTool}
+	}
+	rec := meetingsessionwire.GuestRecord{
+		MachineID: wireids.MachineID(machine),
+		Tools:     tools,
+		Kind:      meetingsessionwire.GuestKindLarkXDM,
+		LarkxDM:   key,
+	}
+	return ledger.PutGuest(ctx, id, rec)
+}
 
 // BoolPolicy is a nil-safe owner setting reader.
 func BoolPolicy(value *bool) func(context.Context) bool {
