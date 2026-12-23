@@ -336,3 +336,19 @@ test "a to-do event refreshes the pending decisions with the pipeline lab off, a
     expect(state("pipelineReadGeneration") == 11)
     expect(state("cursor") == -1)
 }
+
+test "the task tray and the pending decisions stand together, without a decision held for the briefing" {
+    handle("appear")
+    advance(50)
+    set(
+        assistantMain: "main-1",
+        todos: [
+            ["id": "t-now", "title": "Ordinary decision", "origin": "main-1", "view": ["section": "needs_you", "reason": "owner_decides"]],
+            ["id": "t-held", "title": "Held for the briefing", "origin": "main-1", "view": ["section": "needs_you", "reason": "can_wait"]]
+        ]
+    )
+    expect(element("tray-chips").exists)
+    expect(element("pending-t-now").exists && !element("pending-t-held").exists)
+    tap("tray-needs")
+    expect(element("tray-panel").exists)
+}
