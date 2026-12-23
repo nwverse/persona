@@ -7,7 +7,7 @@ import { agentLabel } from "../../lib/mentions";
 import { machineWithHub } from "../../lib/mesh";
 import { href, onLinkClick } from "../../lib/router";
 import { runtimeIdentity, runtimeOrder, runtimeParentIdentity, runtimePlace, runtimeRemoval, runtimeSessions } from "../../lib/runtime-list";
-import { SESSIONS_CATALOG_FEATURE, SESSIONS_JUST_FINISHED_FEATURE } from "../../lib/session-groups";
+import { SESSIONS_CATALOG_FEATURE, SESSIONS_JUST_FINISHED_FEATURE } from "../../lib/session-groups-held";
 import { readWorkSessionCounts, WorkSessionList, workSessionCountsPath, workSessionQuery, type WorkSessionFilters } from "../../lib/work-session-list";
 import { SESSIONS_LIST_FEATURE } from "../../lib/session-list";
 import { STATE_LABEL } from "../../lib/state-labels";
