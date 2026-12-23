@@ -19,10 +19,12 @@ import (
 // Client serializes writes. The owner reads Events and persists its last applied
 // sequence, then uses that cursor when dialing a replacement control connection.
 type Client struct {
-	conn  net.Conn
-	scan  *bufio.Scanner
-	mu    sync.Mutex
-	ready runnerproto.Event // the host's ready answer: its output and input watermarks
+	conn   net.Conn // guarded by connMu: Reattach replaces it
+	scan   *bufio.Scanner
+	mu     sync.Mutex // one write at a time
+	connMu sync.Mutex
+	closed bool              // guarded by connMu
+	ready  runnerproto.Event // the host's ready answer: its output and input watermarks
 }
 
 func Dial(ctx context.Context, m runnerproto.Metadata, last uint64) (*Client, error) {
@@ -112,8 +114,11 @@ func latestJournalSeq(eventsDir string) (uint64, bool) {
 func (c *Client) Send(r runnerproto.Request) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	_ = c.conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-	return json.NewEncoder(c.conn).Encode(r)
+	c.connMu.Lock()
+	conn := c.conn
+	c.connMu.Unlock()
+	_ = conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
+	return json.NewEncoder(conn).Encode(r)
 }
 func (c *Client) Next() (runnerproto.Event, error) {
 	var e runnerproto.Event
@@ -126,7 +131,31 @@ func (c *Client) Next() (runnerproto.Event, error) {
 	err := json.Unmarshal(c.scan.Bytes(), &e)
 	return e, err
 }
-func (c *Client) Close() error { return c.conn.Close() }
+func (c *Client) Close() error {
+	c.connMu.Lock()
+	defer c.connMu.Unlock()
+	c.closed = true
+	return c.conn.Close()
+}
+
+// Reattach replaces a lost control connection with a new one to the same runner m, which sends its output again from
+// after last. It returns the last numbered input the host wrote to the child, and fails once Close was called. Only
+// the goroutine that reads Next may call it.
+func (c *Client) Reattach(ctx context.Context, m runnerproto.Metadata, last uint64) (uint64, error) {
+	next, err := Dial(ctx, m, last)
+	if err != nil {
+		return 0, err
+	}
+	c.connMu.Lock()
+	defer c.connMu.Unlock()
+	if c.closed {
+		_ = next.Close()
+		return 0, net.ErrClosed
+	}
+	_ = c.conn.Close()
+	c.conn, c.scan = next.conn, next.scan
+	return next.InSeq(), nil
+}
 
 // InSeq is the last numbered input the host had written to the child when this client attached (0 from a host that
 // predates input sequences): a controller numbers its next input above it.
