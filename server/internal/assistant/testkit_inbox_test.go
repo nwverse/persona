@@ -56,8 +56,9 @@ type fakeInbox struct {
 	configRaw json.RawMessage
 	// configQueue, when nonempty, supplies successive fresh reads instead of cfg. configHook runs after each config response
 	// is selected and before it is returned, allowing a test to change state during that RPC.
-	configQueue []assistantwire.InboxConfig
-	configHook  func()
+	configQueue    []assistantwire.InboxConfig
+	configHook     func()
+	translateReads int // the translation pass's own reads, which run beside a test's: they take no hook and no queued answer
 	// model is every inbox purpose's model (nil: none set up), models by purpose over it: manager.json's "ai" and its
 	// triage / judge / kb connections in the hello (models_resolve.go's baselines; translation and drafts are kb's).
 	model   *ai.Client
@@ -255,6 +256,11 @@ func (in *fakeInbox) answer(ctx context.Context, p AppCall) (json.RawMessage, bo
 		out = map[string]any{}
 	case assistantwire.InboxConfigMethod:
 		in.mu.Lock()
+		if strings.Contains(string(p.Params), `"translate":true`) {
+			out, err, in.translateReads = in.cfg, in.configErr, in.translateReads+1
+			in.mu.Unlock()
+			break
+		}
 		configHook := in.configHook
 		if in.configRaw != nil {
 			raw := append(json.RawMessage(nil), in.configRaw...)

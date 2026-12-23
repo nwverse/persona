@@ -1,41 +1,9 @@
 package inboxtranslate
 
 import (
-	"context"
-	"slices"
-	"sync"
-	"time"
-
 	"github.com/nwverse/persona/server/internal/assistant/translatesegment"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
-
-type mailTargetCache struct {
-	mu        sync.Mutex
-	readAt    time.Time
-	languages []string
-}
-
-// BackgroundTargets returns the devices' mail languages for an enabled pass. Empty results, including failed
-// reads, are reused for the same interval as successful reads.
-func (c *Component) BackgroundTargets(ctx context.Context, enabled bool, reuseFor time.Duration,
-	fetch func(context.Context, assistantwire.InboxConfigParams) (assistantwire.InboxConfig, error)) []string {
-	if !enabled {
-		return nil
-	}
-	cache := &c.mailTargets
-	cache.mu.Lock()
-	defer cache.mu.Unlock()
-	if time.Since(cache.readAt) >= reuseFor {
-		cfg, err := fetch(ctx, assistantwire.InboxConfigParams{Cached: true, Translate: true})
-		cache.languages = nil
-		if err == nil {
-			cache.languages = cfg.Translate
-		}
-		cache.readAt = time.Now()
-	}
-	return slices.Clone(cache.languages)
-}
 
 // MailPassCandidate is the background translation pass's pure selection rule for one inbox item and target: it
 // reports whether the pass should translate that mail into target now. The root pass owns the book, its lock and the
