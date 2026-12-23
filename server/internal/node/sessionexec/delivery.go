@@ -214,6 +214,16 @@ func MaybeDelivered(err error) bool {
 	return errors.As(err, &e) && DeliveredOf(e) == DeliveredUnknown
 }
 
+// StartUnanswered says whether a start that failed with err may have made a session all the same: it was sent, and what it
+// was sent to did not answer that it had not (the wait ended, or a connection did).
+func StartUnanswered(err error) bool {
+	var e *rpc.Error
+	if err == nil || errors.Is(err, rpc.ErrNotSent) {
+		return false
+	}
+	return !errors.As(err, &e) || DeliveredOf(e) == DeliveredUnknown
+}
+
 // DeliveredOf is the delivered an RPC error's data says, "" for none.
 func DeliveredOf(e *rpc.Error) string {
 	var d struct {

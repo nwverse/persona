@@ -810,6 +810,7 @@ func New(version string, args ...any) (*Node, error) {
 	n.syncHerdrHostBlocked()
 	n.resetSignals()
 	n.state = newState()
+	n.starts.visitors.Share(dir)
 	n.ports.kick = make(chan struct{}, 1)
 	go sweepTerminalUploads(dir, time.Now()) // pasted files older than a week (upload_sweep.go)
 	if cacheDir, err := localpath.PrivateCacheDir("transcript-index"); err == nil {
@@ -1040,6 +1041,7 @@ func (n *Node) startState(ctx context.Context, adopted []*assistantProc) {
 		ok := n.loadState(ctx)
 		if ok {
 			close(n.stateReady)
+			n.markAllLostVisitorStarts()
 		} else {
 			close(n.stateMissed)
 		}
@@ -1049,6 +1051,7 @@ func (n *Node) startState(ctx context.Context, adopted []*assistantProc) {
 			n.persistAdoptedCodexTasks(adopted)
 			n.ultracodeStateReloaded() // stored observations read in again; what was seen meanwhile of Persona's sessions written
 			close(n.stateReady)
+			n.markAllLostVisitorStarts()
 		}
 	}()
 	go n.retryWorkerReports(ctx)

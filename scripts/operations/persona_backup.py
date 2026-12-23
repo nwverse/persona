@@ -226,6 +226,7 @@ CLASSIFICATION: dict[str, object] = {
     "node_fold_grants": Skip("fold-grants.json", DEVICE),
     "codex_start": Skip("codex-start-*/", DEVICE),
     "desktop_seen": Skip("desktop-seen.json", DEVICE),
+    "visitor_starts": Skip("visitor-starts.json", DEVICE),
     "agy_proxy": Skip("agy-proxy", DEVICE),
     "t3code_waiting": Skip("t3code-waiting.json", DEVICE),
     "kiro_runtime": Skip("kiro-runtime/", DEVICE),

@@ -871,6 +871,9 @@ func (b *runtimeRegistry) goneOf(id string) error {
 
 // ready are the connections that said hello.
 func (b *runtimeRegistry) ready() []*runtimeConn {
+	if b == nil {
+		return nil
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.readyLocked()

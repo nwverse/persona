@@ -206,8 +206,12 @@ func (b *runtimeRegistry) visitorOn(id, said string) (h *runtimeConn, on, live b
 }
 
 // markLostVisitorStarts marks those of runtime h's sessions that a visitor's start whose answer was lost made as the
-// visitors': the book stops holding such a start after a time, and they go on.
+// visitors': the book stops holding such a start after a time, and they go on. Not before the node has read its records,
+// which say what of them is the owner's.
 func (n *Node) markLostVisitorStarts(h *runtimeConn) {
+	if !n.recordsLoaded() {
+		return
+	}
 	h.mu.Lock()
 	list := slices.Clone(h.sessions)
 	h.mu.Unlock()
@@ -217,6 +221,12 @@ func (n *Node) markLostVisitorStarts(h *runtimeConn) {
 				_ = n.markVisitorStart(nil, s)
 			}
 		}
+	}
+}
+
+func (n *Node) markAllLostVisitorStarts() {
+	for _, h := range n.runtimes.ready() {
+		n.markLostVisitorStarts(h)
 	}
 }
 

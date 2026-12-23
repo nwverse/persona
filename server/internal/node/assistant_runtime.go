@@ -569,7 +569,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 			s, err = n.runtimeStartWith(ctx, h, startParams)
 		}
 		if err != nil {
-			lost = maybeDelivered(err)
+			lost = sessionexec.StartUnanswered(err)
 			releaseEnv()
 			if pendingOrigin != nil {
 				if attestedID, ok := n.runtimes.abortOriginStartIfUnattested(pendingOrigin); ok && attestedID != "" {

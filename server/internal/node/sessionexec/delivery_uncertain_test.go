@@ -1,6 +1,7 @@
 package sessionexec
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"testing"
@@ -58,5 +59,25 @@ func TestOncePreservesCodedFailureOnCachedRetry(t *testing.T) {
 	retry := deliveries.Once("coded-1", func() error { t.Fatal("replayed an uncertain send"); return nil })
 	if !errors.As(retry, &coded) || coded.Code != "runtime_write_timeout" || DeliveredOf(coded) != DeliveredUnknown {
 		t.Fatalf("cached retry error = %+v, want coded unknown", retry)
+	}
+}
+
+// A start made nothing only when it was not sent, or what it was sent to says so.
+func TestStartUnanswered(t *testing.T) {
+	for _, c := range []struct {
+		err  error
+		want bool
+	}{
+		{nil, false},
+		{rpc.NotSent(rpc.ErrClosed), false},
+		{&rpc.Error{Code: "bad_model", Message: "no such model"}, false},
+		{&rpc.Error{Code: "timeout", Data: []byte(`{"delivered":"unknown"}`)}, true},
+		{rpc.ErrDropped, true},
+		{context.DeadlineExceeded, true},
+		{context.Canceled, true},
+	} {
+		if got := StartUnanswered(c.err); got != c.want {
+			t.Errorf("%v: %v", c.err, got)
+		}
 	}
 }

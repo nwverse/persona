@@ -217,6 +217,7 @@ RUNTIME_PATH_SPECS = (
     RuntimePathSpec("codex-start-*/", "excluded", False, False, "codex_start", "Node-local launch handoff for a pending Codex start."),
     RuntimePathSpec("ccd-session-presets.json", "excluded", False, False, "claude_desktop_presets", "Optional Node-local Claude Desktop launch presets."),
     RuntimePathSpec("desktop-seen.json", "excluded", False, False, "desktop_seen", "Node-local read state for desktop Agent sessions."),
+    RuntimePathSpec("visitor-starts.json", "excluded", False, False, "visitor_starts", "Private-chat visitors' session starts under way on the Node's runtimes, for at most minutes."),
     RuntimePathSpec("sessions.json", "excluded", False, False, "legacy_node_sessions", "Old Node session ledger migrated by the Node."),
     RuntimePathSpec("sessions.json.migrated", "excluded", False, False, "migrated_node_sessions", "Retained preimage of the old Node session ledger."),
     RuntimePathSpec("task-instructions/", "excluded", False, False, "task_instructions", "Node-local instructions materialized for an Agent task."),

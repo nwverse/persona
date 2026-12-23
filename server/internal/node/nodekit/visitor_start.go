@@ -26,6 +26,9 @@ type visitorStartKey struct{}
 type VisitorStarts struct {
 	mu    sync.Mutex
 	under map[*VisitorStart]struct{}
+	// one is the book this process has for its folder (Share; nil: this), path its file.
+	one  *VisitorStarts
+	path string
 }
 
 // VisitorStart is a start under way in scope: the runtime that makes its session, "" one not known to (an app's, or a
@@ -40,6 +43,7 @@ type VisitorStart struct {
 	pane         string    // the terminal it opened, whose Agent may run on after the start failed
 	lost         time.Time // its answer was lost then: its session may come still, on its runtime
 	cwd          string    // the folder its session works in
+	began        time.Time
 }
 
 // lostStartFor is how long a start whose answer was lost is held under way on its runtime: as long as the hub holds one.
@@ -47,13 +51,17 @@ const lostStartFor = 21 * time.Minute
 
 // Begin holds a start under way until End.
 func (v *VisitorStarts) Begin(scope, given string, before map[string]bool, open bool) *VisitorStart {
-	s := &VisitorStart{all: v, scope: scope, given: given, before: before, open: open}
+	v = v.book()
+	s := &VisitorStart{all: v, scope: scope, given: given, before: before, open: open, began: time.Now()}
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if v.under == nil {
 		v.under = map[*VisitorStart]struct{}{}
 	}
 	v.under[s] = struct{}{}
+	if s.kept() {
+		v.save()
+	}
 	return s
 }
 
@@ -61,7 +69,9 @@ func (v *VisitorStarts) Begin(scope, given string, before map[string]bool, open 
 func (s *VisitorStart) In(cwd string) *VisitorStart {
 	s.all.mu.Lock()
 	defer s.all.mu.Unlock()
-	s.cwd = cwd
+	if s.cwd = cwd; s.kept() {
+		s.all.save()
+	}
 	return s
 }
 
@@ -69,6 +79,7 @@ func (s *VisitorStart) In(cwd string) *VisitorStart {
 // lost made there: one the node did not know before that start, in its folder, while no owner's start there may have made it.
 // It has to be told while the start is held, as afterwards nothing would.
 func (v *VisitorStarts) Made(scope, session, cwd string) bool {
+	v = v.book()
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	made := false
@@ -108,10 +119,14 @@ func (s *VisitorStart) End(failed, lost bool) {
 	default:
 		delete(s.all.under, s)
 	}
+	if s.kept() {
+		s.all.save()
+	}
 }
 
 // Opened notes pane as one ctx's start runs in: a visitor's, else no visitor's any more.
 func (v *VisitorStarts) Opened(ctx context.Context, pane string) {
+	v = v.book()
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	maps.DeleteFunc(v.under, func(s *VisitorStart, _ struct{}) bool { return pane != "" && s.pane == pane })
@@ -123,6 +138,7 @@ func (v *VisitorStarts) Opened(ctx context.Context, pane string) {
 
 // Keep ends the starts held for a terminal no longer live.
 func (v *VisitorStarts) Keep(live func(pane string) bool) {
+	v = v.book()
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	maps.DeleteFunc(v.under, func(s *VisitorStart, _ struct{}) bool { return s.pane != "" && !live(s.pane) })
@@ -130,6 +146,7 @@ func (v *VisitorStarts) Keep(live func(pane string) bool) {
 
 // Answered ends the starts given id, whose session is known and marked now.
 func (v *VisitorStarts) Answered(id string) {
+	v = v.book()
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	maps.DeleteFunc(v.under, func(s *VisitorStart, _ struct{}) bool { return s.given == id })
@@ -137,6 +154,7 @@ func (v *VisitorStarts) Answered(id string) {
 
 // Any says whether any start is held, an owner's on a runtime included.
 func (v *VisitorStarts) Any() bool {
+	v = v.book()
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	return len(v.under) > 0
@@ -152,6 +170,7 @@ func (v *VisitorStarts) Has(id string) bool {
 }
 
 func (v *VisitorStarts) find(which func(*VisitorStart) bool) string {
+	v = v.book()
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	for s := range v.under {
@@ -165,6 +184,7 @@ func (v *VisitorStarts) find(which func(*VisitorStart) bool) string {
 // Gave says whether id is the one the hub gave a start under way on runtime scope, and whether a visitor's: what the
 // runtime names a session it is making by.
 func (v *VisitorStarts) Gave(scope, id string) (visitor, gave bool) {
+	v = v.book()
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	for s := range v.under {
@@ -179,6 +199,7 @@ func (v *VisitorStarts) Gave(scope, id string) (visitor, gave bool) {
 // under way makes, on runtime scope or, asking through none (""), on any: not when the node knew it before every such
 // start. given is the id the hub gave that start when it is the only one there, an owner's counted, and session is named.
 func (v *VisitorStarts) Asks(scope, session string) (given string, may bool) {
+	v = v.book()
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	n := 0

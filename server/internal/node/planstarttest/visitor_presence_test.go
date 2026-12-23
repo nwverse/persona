@@ -316,54 +316,68 @@ func TestVisitorsAppSessionIsThereUntilShownOver(t *testing.T) {
 }
 
 // A visitor's session made by a start whose answer was lost is kept as theirs when its runtime lists it, so that it stays so
-// once the start is held no longer. The owner's in another folder is not taken for it.
+// once the start is held no longer: also by the node that began after the one that asked for the start, which never heard an
+// answer. The owner's in another folder is not taken for it.
 func TestVisitorsLostStartKeepsItsSession(t *testing.T) {
-	home, err := filepath.EvalSymlinks(visitorTestSockDir(t))
-	if err != nil {
-		t.Fatal(err)
-	}
-	h := newVisitorNodeHarness(t, home, nil)
-	conn, err := net.DialTimeout("unix", filepath.Join(h.sockDir, "r.sock"), 5*time.Second)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = conn.Close() })
-	rt := rpc.New("extrt", conn)
-	rt.OnRequest = func(_ context.Context, method string, _ json.RawMessage) (any, error) {
-		if method != "session.start" {
-			return map[string]any{"ok": true}, nil
-		}
-		return nil, &rpc.Error{Code: "timeout", Message: "no answer", Data: json.RawMessage(`{"delivered":"unknown"}`)}
-	}
-	go func() { _ = rt.Serve(t.Context(), conn) }()
-	if err := rt.Call(t.Context(), "runtime.hello", map[string]any{"runtime": "extrt", "agent": "extrt", "version": "1.0.0", "protocol": 1,
-		"caps": map[string]any{"start": true, "send": true}, "launchers": []any{map[string]any{"name": "extrt", "agent": "extrt"}}}, nil); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := h.call("session.start", map[string]any{"cwd": h.cwd, "launcher": "extrt", "prompt": "hi", "session_id": "9e1a2b3c-4d5e-4f6a-8b9c-0d1e2f3a4b5c", "visitor": true}); err == nil {
-		t.Fatal("the start was answered")
-	}
-	row := func(id, cwd string) map[string]any {
-		return map[string]any{"session_id": id, "cwd": cwd, "agent": "extrt", "status": "idle"}
-	}
-	_ = rt.Notify("runtime.sessions", map[string]any{"sessions": []any{row("ext-elsewhere-1", h.home), row("ext-made-1", h.cwd)}})
-	kept := func(id string) bool {
-		h.mu.Lock()
-		defer h.mu.Unlock()
-		var st struct {
-			Visitor bool `json:"visitor"`
-		}
-		_ = json.Unmarshal(h.savedStates[id], &st)
-		return st.Visitor
-	}
-	tick := time.NewTicker(20 * time.Millisecond)
-	defer tick.Stop()
-	for end := time.Now().Add(5 * time.Second); !kept("ext-made-1"); <-tick.C {
-		if time.Now().After(end) {
-			t.Fatal("the session it made is not kept as the visitor's")
-		}
-	}
-	if kept("ext-elsewhere-1") {
-		t.Error("a session in another folder is kept as the visitor's")
+	for _, restarts := range []bool{false, true} {
+		t.Run(map[bool]string{false: "no answer", true: "the node began again meanwhile"}[restarts], func(t *testing.T) {
+			home, err := filepath.EvalSymlinks(visitorTestSockDir(t))
+			if err != nil {
+				t.Fatal(err)
+			}
+			p := &visitorPresence{visitorNodeHarness: newVisitorNodeHarness(t, home, nil)}
+			rt, leave := p.dialRuntime()
+			asked := make(chan struct{})
+			rt.OnRequest = func(ctx context.Context, method string, _ json.RawMessage) (any, error) {
+				if method != "session.start" {
+					return map[string]any{"ok": true}, nil
+				}
+				if close(asked); restarts {
+					<-ctx.Done()
+				}
+				return nil, &rpc.Error{Code: "timeout", Message: "no answer", Data: json.RawMessage(`{"delivered":"unknown"}`)}
+			}
+			answered := make(chan error, 1)
+			go func() {
+				_, err := p.call("session.start", map[string]any{"cwd": p.cwd, "launcher": "extrt", "prompt": "hi", "session_id": "9e1a2b3c-4d5e-4f6a-8b9c-0d1e2f3a4b5c", "visitor": true})
+				answered <- err
+			}()
+			<-asked
+			if restarts {
+				p.cancel()
+				p.peer.Close(nil)
+				leave()
+			}
+			if err := <-answered; err == nil {
+				t.Fatal("the start was answered")
+			}
+			if restarts {
+				p.visitorNodeHarness = newVisitorNodeHarness(t, home, nil)
+				rt, _ = p.dialRuntime()
+			}
+			row := func(id, cwd string) map[string]any {
+				return map[string]any{"session_id": id, "cwd": cwd, "agent": "extrt", "status": "idle"}
+			}
+			_ = rt.Notify("runtime.sessions", map[string]any{"sessions": []any{row("ext-elsewhere-1", p.home), row("ext-made-1", p.cwd)}})
+			kept := func(id string) bool {
+				p.visitorNodeHarness.mu.Lock()
+				defer p.visitorNodeHarness.mu.Unlock()
+				var st struct {
+					Visitor bool `json:"visitor"`
+				}
+				_ = json.Unmarshal(p.savedStates[id], &st)
+				return st.Visitor
+			}
+			tick := time.NewTicker(20 * time.Millisecond)
+			defer tick.Stop()
+			for end := time.Now().Add(5 * time.Second); !kept("ext-made-1"); <-tick.C {
+				if time.Now().After(end) {
+					t.Fatal("the session it made is not kept as the visitor's")
+				}
+			}
+			if kept("ext-elsewhere-1") {
+				t.Error("a session in another folder is kept as the visitor's")
+			}
+		})
 	}
 }

@@ -83,3 +83,51 @@ func TestMadeByALostVisitorStart(t *testing.T) {
 		}
 	}
 }
+
+// A visitor's start under way on a runtime is known to the node made for the next hub connection, and to the next process of
+// the node as one whose answer was lost. An owner's, and one long ago, are not kept.
+func TestVisitorStartsOutliveTheNode(t *testing.T) {
+	dir := t.TempDir()
+	open := func() *VisitorStarts {
+		v := new(VisitorStarts)
+		v.Share(dir)
+		return v
+	}
+	restarted := func() *VisitorStarts {
+		visitorBooks.Lock()
+		delete(visitorBooks.in, dir)
+		visitorBooks.Unlock()
+		return open()
+	}
+	asks := func(when string, v *VisitorStarts, session string, want bool) {
+		t.Helper()
+		if _, may := v.Asks("rt", session); may != want {
+			t.Errorf("%s: %q may be a visitor's %v", when, session, may)
+		}
+	}
+	first := open()
+	s := first.Begin("rt", "given", map[string]bool{"old": true}, true).In("/work")
+	first.Begin("rt2", "mine", nil, false)
+	next := open()
+	asks("the next connection", next, "new", true)
+	asks("the next connection", next, "old", false)
+	if next.Made("rt", "new", "/work") {
+		t.Error("made by a start that goes on")
+	}
+	after := restarted()
+	asks("the next process", after, "new", true)
+	asks("the next process", after, "old", false)
+	if _, gave := after.Gave("rt2", "mine"); gave || !after.Made("rt", "new", "/work") {
+		t.Error("the next process has the owner's start, or not what the visitor's made")
+	}
+	s.End(false, false) // answered in the process before: it is not in this one's book
+	if v := restarted(); v.Any() {
+		t.Error("an answered start is kept")
+	}
+	late := open().Begin("rt", "late", map[string]bool{}, true)
+	late.began = time.Now().Add(-2 * lostStartFor)
+	late.In("/work")
+	if v := restarted(); v.Any() {
+		t.Error("a start of long ago is kept")
+	}
+}
