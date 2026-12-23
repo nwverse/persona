@@ -24,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/managerhost"
 	placementrank "github.com/nwverse/persona/server/internal/assistant/placement"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
 	"github.com/nwverse/persona/server/internal/assistant/task/lifecycleapi"
 	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
@@ -32,6 +33,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
 	"github.com/nwverse/persona/server/internal/assistant/todo/duegroups"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
+	"github.com/nwverse/persona/server/internal/assistant/todo/projecttodo"
 	"github.com/nwverse/persona/server/internal/assistant/todo/topology"
 	"github.com/nwverse/persona/server/internal/assistant/tododir"
 	"github.com/nwverse/persona/server/internal/assistant/todolist"
@@ -428,6 +430,7 @@ func (s *Service) loadTodoInventory(ctx context.Context) (bool, error) {
 		s.reconcileDeploymentPolicy(ctx)
 		s.armRecoveredTodoChanged()
 		s.rearmRolePipelineTimeouts(ctx)
+		go projecttodo.Recover(context.WithoutCancel(ctx), projectTodoHost{s}) // after the load, never under todos.mu
 	}
 	return ok, err
 }
@@ -1354,6 +1357,8 @@ func (s *Service) todoRoutes() {
 	s.todoDecisionsBatchRoute()
 	s.todoAcceptVerificationsRoute()
 	s.todoBlockersRoutes()
+	projecttodo.Routes(projectTodoHost{s}, s.handle)      // the integration's routes (assistant/todo/projecttodo)
+	projecttodo.AdminRoutes(projectTodoHost{s}, s.handle) // the owner's admin commands
 	s.todoMergeTrainRoutes()
 	s.todoTopologyOpsRoutes()
 	s.todoImportRoutes()
@@ -2989,4 +2994,88 @@ func (h todoCancelHost) CancelAndReply(ctx context.Context, w http.ResponseWrite
 	h.s.decorateTodoCategory(ctx, &out)
 	apierr.WriteJSON(w, h.s.todoWriteReply(ctx, id, obs, &out))
 	return nil
+}
+
+// projectTodoHost is projecttodo.Host on s (assistant/todo/projecttodo).
+type projectTodoHost struct{ s *Service }
+
+func (h projectTodoHost) Store() any                       { return h.s.store() }
+func (h projectTodoHost) ManagerID() string                { return h.s.id }
+func (h projectTodoHost) Writer() sync.Locker              { return &h.s.todos.writing }
+func (h projectTodoHost) TodosChanged(ctx context.Context) { h.s.todosChanged(ctx) }
+func (h projectTodoHost) Logf(format string, args ...any)  { h.s.logf(format, args...) }
+func (h projectTodoHost) AddRow(ctx context.Context, r db.TodoRow) {
+	h.s.todos.mu.Lock()
+	h.s.addTodoRowLocked(ctx, r)
+	h.s.todos.mu.Unlock()
+}
+func (h projectTodoHost) Row(id string) (db.TodoRow, bool) {
+	t, ok := h.s.todoNow(id)
+	return todoRowOf(t), ok
+}
+func (h projectTodoHost) Rows(ctx context.Context, ids []string) (map[string]db.TodoRow, error) {
+	sel := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		sel[id] = true
+	}
+	out := make(map[string]db.TodoRow, len(ids))
+	rows, err := h.s.todos.read(ctx, sel, nil) // cold history: notes from the database (todo_history.go)
+	for _, t := range rows {
+		out[t.ID] = todoRowOf(t)
+	}
+	return out, err
+}
+func (h projectTodoHost) Shown(ctx context.Context, ids []string) (map[string]bool, bool, error) {
+	v, err := h.s.todoVerdictsRead(ctx, ids, nil, nil)
+	shown, untold := projecttodo.Verdicts(v, todoShown, todoUntold)
+	return shown, untold, err
+}
+func (h projectTodoHost) CompletionBlocked(ctx context.Context, id string) error {
+	t, ok := h.s.todoNow(id)
+	switch {
+	case !ok:
+		return db.ErrTodoNotFound
+	case t.isConcern() || t.Supervision != nil || len(t.Agents) > 0 || len(t.Spaces) > 0 || t.PlanID != "" || t.StartError != "":
+		return errProjectTodoNotPlain // the mainline's close path has work here the integration does not do
+	case h.s.outsideBackingPending(id):
+		return errOutsideDecisionPending
+	}
+	if err := h.s.investigationCloseErrorWithProbe(ctx, t, nil, false); err != nil {
+		return err
+	}
+	if blocked, why := lifecycleapi.EvaluateAutoClose(h.s.todoCloseBlockers(t, nil, h.s.taskActivityNow())); blocked {
+		return &taskCloseHoldError{todo: id, why: why}
+	}
+	return h.s.taskCloseSnapshotError(t, h.s.taskActivityNow())
+}
+
+var errProjectTodoNotPlain = errors.New("project todo: only a plain to-do is completed by the integration")
+
+// SetRow is editTodoChecked's memory step; after is its after-write effects (todo_plan.go after setTodoRow), run once
+// the writer is released, reporting a follow-up fulfilled only when it is observed done.
+func (h projectTodoHost) SetRow(id string, r db.TodoRow) (func(context.Context) map[string]string, bool) {
+	before, _ := h.s.todoNow(id)
+	out, keys, ok := h.s.setTodoRow(id, r, nil)
+	return func(ctx context.Context) map[string]string {
+		marks := map[string]string{"todo_row_set": "fulfilled", "category_refresh": "fulfilled"}
+		h.s.todoRowSet(ctx, keys)
+		if before.Title != out.Title || before.Project != out.Project {
+			h.s.categoryAfterTodoWrite(ctx, id)
+			marks["category_refresh"] = "manual" // it only logs a failure: never taken as done
+		}
+		if before.DoneAt == nil && r.DoneAt != nil {
+			h.s.syncRolePipelineTaskReview(ctx, out, rolepipeline.TaskReviewClosed, "", time.Now().UTC())
+			h.s.goRecordTaskOutcome(before, *r.DoneAt) // asynchronous: only started, left manual
+			if h.s.hub != nil && h.s.hub.Tell(assistantwire.EventFleetResolved, assistantwire.FleetResolved{ID: assistantwire.FleetResolvedID(assistantwire.TodoAskCardID(id))}) == nil {
+				marks["push_over"] = "fulfilled"
+			}
+			h.s.clearDriftCheck(id)
+			h.s.clearPlaceholderState(ctx, id, true)
+			h.s.askTodoClosed(context.WithoutCancel(ctx), id, r.Title)
+			h.s.onTodoWorkspaceReleased(ctx, before, r.StartError == "" && r.DoneBy != db.DoneByCancelled)
+			h.s.evaluateTodoAfterDependents(ctx, id)
+			h.s.evaluateParentCloseoutForChild(ctx, id)
+		}
+		return marks
+	}, ok
 }

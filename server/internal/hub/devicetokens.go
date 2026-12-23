@@ -106,6 +106,7 @@ type principal struct {
 	// extOpens, extScope: an extension's token opens the request's route (the manager said), else the scope it lacks.
 	extOpens bool
 	extScope string
+	ptc      *httpauth.PTCVerdict // a ptc_ credential: its owning manager's verdict (assistant_link.go)
 
 	// A persisted device credential supplied this identity. Pairing codes and extensions have IDs too.
 	registeredDevice bool
@@ -198,6 +199,9 @@ func (h *Hub) lookupToken(ctx context.Context, tok string) (principal, bool, err
 	if strings.HasPrefix(tok, extTokenPrefix) { // the manager made it and says whose it is (extensions_link.go)
 		p, ok, _, _, _ := h.authorizeExtension(ctx, tok, nil)
 		return p, ok, nil
+	}
+	if httpauth.IsPTCToken(tok) { // project to-do credential: its owning manager decides
+		return h.authorizeProjectTodo(ctx, tok)
 	}
 	if strings.HasPrefix(tok, viewLinkPrefix) { // short-lived read-only view link (view_links.go)
 		p, ok := h.lookupViewLink(tok)
