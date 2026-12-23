@@ -5,8 +5,8 @@ import PersonaWire
 
 /// How wide each column of a Markdown table is drawn. MarkdownUI lays a table out as a Grid, every column as wide as
 /// its widest cell; in a reply that ran a long Chinese column off the screen with nothing saying it scrolls. A table that
-/// fits draws each column between a narrowest and its widest cell on one line, and the Grid shares the width it gets
-/// between them in the same layout, the way a stack shares it: the long columns share what is left and wrap. Where there
+/// fits draws each column between a narrowest and its widest cell on one line, the narrowest shared out so they fill the
+/// width the table was drawn at (`shared`): the long columns share what is left and wrap. Where there
 /// is room, a column's narrowest keeps its figures (`6,120 / 14,800`) and short lines (`about 0.8 h`) whole and leaves a
 /// column of sentences a few words' width, so the sentences wrap and the numbers do not; where there is not, only its
 /// longest word stays whole. Only when even that does not fit does the table scroll, each column then fixed at its
@@ -42,10 +42,30 @@ nonisolated struct TablePlan: Equatable {
         let kept = (0..<n).map { min(max(whole.indices.contains($0) ? whole[$0] : 0, mins[$0]), natural[$0]) }
         let widest = (0..<n).map { natural[$0] }
         guard let available else { return TablePlan(minimum: kept, maximum: widest, scrolls: false) }
-        if kept.reduce(0, +) <= available { return TablePlan(minimum: kept, maximum: widest, scrolls: false) }
-        if mins.reduce(0, +) <= available { return TablePlan(minimum: mins, maximum: widest, scrolls: false) }
+        if kept.reduce(0, +) <= available { return TablePlan(minimum: shared(kept, upTo: widest, in: available), maximum: widest, scrolls: false) }
+        if mins.reduce(0, +) <= available { return TablePlan(minimum: shared(mins, upTo: widest, in: available), maximum: widest, scrolls: false) }
         let fixed = (0..<n).map { max(mins[$0], min(natural[$0], scrollCap)) }
         return TablePlan(minimum: fixed, maximum: fixed, scrolls: true)
+    }
+
+    /// Each column's narrowest for a table that fits: from `floor`, the width left shared out equally (a column stops at
+    /// its widest, what it does not take going to the others), so they add up to `available` unless every column is at its
+    /// widest. The Grid hands its columns equal shares of what it is offered; left to it, a column of a long word (inline
+    /// code) got less than its narrowest while the others took more than theirs, and the table ran past the reply (#39801).
+    static func shared(_ floor: [CGFloat], upTo widest: [CGFloat], in available: CGFloat) -> [CGFloat] {
+        var w = floor
+        var left = available - floor.reduce(0, +)
+        var open = w.indices.filter { w[$0] < widest[$0] }
+        while left > 0.01, !open.isEmpty {
+            let share = left / CGFloat(open.count)
+            for i in open {
+                let add = min(share, widest[i] - w[i])
+                w[i] += add
+                left -= add
+            }
+            open = open.filter { w[$0] < widest[$0] - 0.01 }
+        }
+        return w
     }
 }
 
