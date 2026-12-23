@@ -17,16 +17,31 @@ import (
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
-// rotationHost marks every third turn, each with a reason of its own, and keeps which turns the model was asked about
-// and the events told.
+// rotationHost marks every third turn (u2, u5, …), each with a reason of its own, and keeps which turns the model was
+// asked about and the events told.
 type rotationHost struct {
 	*timelineCacheHost
+	most   int                     // the most turns one read reaches; 0: all it is asked for
+	words  string                  // added to every reason: a model that words the same judgment anew
 	asked  []proto.UserInputItemID // a single judgment names no turn: ""
 	prev   []string                // the last single judgment's prev
 	events chan struct{}
 }
 
 func (h *rotationHost) ConversationEvent(context.Context, string, any) { h.events <- struct{}{} }
+
+func (h *rotationHost) ReadTimelineImportanceItems(ctx context.Context, machine, session, history string, turns int, live bool) (string, []proto.Item, bool) {
+	if h.most > 0 {
+		turns = min(turns, h.most)
+	}
+	return h.timelineCacheHost.ReadTimelineImportanceItems(ctx, machine, session, history, turns, live)
+}
+
+// say adds a turn n with its answer.
+func (h *rotationHost) say(n int) {
+	h.items = append(h.items, proto.Item{ID: fmt.Sprintf("u%d#0", n), Seq: 2*n + 1, Role: "user", Kind: proto.KindText, Text: fmt.Sprintf("question %d", n)},
+		proto.Item{ID: fmt.Sprintf("a%d#0", n), Seq: 2*n + 2, Role: "assistant", Kind: proto.KindText, Text: fmt.Sprintf("answer %d", n)})
+}
 
 func (h *rotationHost) TimelineImportancePurposeModel() *ai.Client {
 	return ai.NewRun(ai.Config{}, func(_ context.Context, r ai.Request) (ai.Reply, error) {
@@ -50,8 +65,8 @@ func (h *rotationHost) TimelineImportancePurposeModel() *ai.Client {
 			if _, err := fmt.Sscanf(string(v.Turn), "u%d#0", &n); err != nil {
 				return ai.Reply{}, err
 			}
-			if n%3 == 0 {
-				res.Marks, res.Reason = []string{proto.MarkDecision}, fmt.Sprintf("chose %d", n)
+			if n%3 == 2 {
+				res.Marks, res.Reason = []string{proto.MarkDecision}, fmt.Sprintf("chose %d%s", n, h.words)
 			}
 			out.Results = append(out.Results, res)
 		}
@@ -89,7 +104,7 @@ func TestTimelineHistoryRotationPG(t *testing.T) {
 		for i := range h.items { // every turn its own words, so a judgment can only be its own turn's
 			h.items[i].Text = fmt.Sprintf("%s %d", h.items[i].Text, i/2)
 		}
-		job := &timelineImportanceJob{machine: "m", session: wireids.SessionID(prefix + t.Name()), backfill: true}
+		job := &timelineImportanceJob{machine: "m", session: wireids.SessionID(prefix + t.Name()), backfill: true, first: "u0#0"}
 		run := func() {
 			h.asked, h.prev = nil, nil
 			New(h).executeTimelineImportanceJob(ctx, *job)
@@ -142,11 +157,10 @@ func TestTimelineHistoryRotationPG(t *testing.T) {
 	t.Run("new_turn_after_it", func(t *testing.T) {
 		h, run, stored, job := start(t)
 		h.history = "agy:branch:::wake:2"
-		h.items = append(h.items, proto.Item{ID: "u12#0", Seq: 2*turns + 1, Role: "user", Kind: proto.KindText, Text: "question 12"},
-			proto.Item{ID: "a12#0", Seq: 2*turns + 2, Role: "assistant", Kind: proto.KindText, Text: "answer 12"})
+		h.say(turns)
 		job.backfill = false
 		run()
-		if want := []string{"U: question 10 | A: answer 10", "U: question 11 | A: answer 11"}; len(h.asked) != 1 || !slices.Equal(h.prev, want) {
+		if want := []string{"U: question 10 | A: answer 10", "U: question 11 | A: [decision] chose 11"}; len(h.asked) != 1 || !slices.Equal(h.prev, want) {
 			t.Errorf("asked %d time(s) with prev %q, want once with %q", len(h.asked), h.prev, want)
 		}
 		job.backfill = true
@@ -168,27 +182,70 @@ func TestTimelineHistoryRotationPG(t *testing.T) {
 		}
 	})
 	// A turn that settles first must not leave the turns around it looking judged: the backfill asks only for turns
-	// without a judgment, as the reader does.
-	t.Run("edited_turn_then_a_new_one", func(t *testing.T) {
-		h, run, stored, job := start(t)
-		h.history = "agy:branch:::wake:2"
-		h.items[2*8+1].Text = "another answer"
-		h.items = append(h.items, proto.Item{ID: "u12#0", Seq: 2*turns + 1, Role: "user", Kind: proto.KindText, Text: "question 12"},
-			proto.Item{ID: "a12#0", Seq: 2*turns + 2, Role: "assistant", Kind: proto.KindText, Text: "answer 12"})
-		job.backfill = false
-		run()
-		if got := slices.Sorted(maps.Keys(stored())); len(h.asked) != 1 || !slices.Equal(got, []proto.UserInputItemID{"u12#0"}) {
-			t.Fatalf("the settled turn asked %d time(s) and left judgments of %v", len(h.asked), got)
+	// without a judgment, as the reader does. It read the summaries of before, so it is asked again when they change.
+	for _, words := range []string{"", ", in other words"} {
+		t.Run("edited_turn_then_a_new_one"+words, func(t *testing.T) {
+			h, run, stored, job := start(t)
+			h.history = "agy:branch:::wake:2"
+			h.items[2*8+1].Text = "another answer"
+			h.say(turns)
+			job.backfill = false
+			run()
+			if got := slices.Sorted(maps.Keys(stored())); len(h.asked) != 1 || !slices.Equal(got, []proto.UserInputItemID{"u12#0"}) {
+				t.Fatalf("the settled turn asked %d time(s) and left judgments of %v", len(h.asked), got)
+			}
+			job.backfill, job.missingIDs, h.words = true, ids(0, turns), words
+			run()
+			want := ids(8, turns)
+			if words != "" {
+				want = ids(8, turns+1)
+			}
+			if !slices.Equal(h.asked, want) {
+				t.Errorf("asked %v, want %v", h.asked, want)
+			}
+			job.missingIDs = nil
+			run()
+			if len(h.asked) != 0 || len(stored()) != turns+1 {
+				t.Errorf("then asked %v with %d turns judged", h.asked, len(stored()))
+			}
+		})
+	}
+	// A read is bounded, so in a busy conversation it begins mid-way and moves on with every new turn.
+	t.Run("a_window_that_moves", func(t *testing.T) {
+		h := &rotationHost{timelineCacheHost: newTimelineCacheHost(0), events: make(chan struct{}, 8), most: 20}
+		h.Host = newComponent(t, newFakeHub().withMachine(), d).host
+		for n := range 30 {
+			h.say(n)
 		}
-		job.backfill, job.missingIDs = true, ids(0, turns)
-		run()
-		if want := ids(8, turns); !slices.Equal(h.asked, want) {
-			t.Errorf("asked %v, want %v", h.asked, want)
-		}
-		job.missingIDs = nil
-		run()
-		if len(h.asked) != 0 || len(stored()) != turns+1 {
-			t.Errorf("then asked %v with %d turns judged", h.asked, len(stored()))
+		job := timelineImportanceJob{machine: "m", session: wireids.SessionID(prefix + "moving"), first: "u0#0"}
+		for wake := range 6 {
+			h.history = fmt.Sprintf("agy:branch:::wake:%d", wake)
+			last := 30 + wake
+			if wake > 0 { // the wake's turn settles before anyone reads the marks
+				h.say(last - 1)
+				job.backfill, job.missingIDs, h.asked = false, nil, nil
+				New(h).executeTimelineImportanceJob(ctx, job)
+				if len(h.asked) != 1 {
+					t.Errorf("wake %d: the new turn asked %d time(s)", wake, len(h.asked))
+				}
+			}
+			rows, err := d.TimelineTurnJudgments(ctx, job.machine, job.session, h.history)
+			if err != nil {
+				t.Fatal(err)
+			}
+			job.backfill, job.missingIDs, h.asked = true, slices.DeleteFunc(ids(0, last), func(id proto.UserInputItemID) bool { _, ok := rows[id]; return ok }), nil
+			New(h).executeTimelineImportanceJob(ctx, job)
+			if want := ids(10, 30); wake == 0 && !slices.Equal(h.asked, want) || wake > 0 && len(h.asked) != 0 {
+				t.Errorf("wake %d: the backfill asked %v", wake, h.asked)
+			}
+			if rows, err = d.TimelineTurnJudgments(ctx, job.machine, job.session, h.history); err != nil {
+				t.Fatal(err)
+			}
+			for _, id := range ids(last-18, last) { // all the read reaches but its first two
+				if _, ok := rows[id]; !ok {
+					t.Errorf("wake %d: %s has no judgment", wake, id)
+				}
+			}
 		}
 	})
 	// Only the latest 40 turns are judged; the older ones the read brings along lend their summaries.
@@ -199,7 +256,7 @@ func TestTimelineHistoryRotationPG(t *testing.T) {
 		for i := range h.items {
 			h.items[i].Text = fmt.Sprintf("%s %d", h.items[i].Text, i/2)
 		}
-		job := timelineImportanceJob{machine: "m", session: wireids.SessionID(prefix + "long"), backfill: true}
+		job := timelineImportanceJob{machine: "m", session: wireids.SessionID(prefix + "long"), backfill: true, first: "u0#0"}
 		for wake := 1; wake <= 3; wake++ {
 			h.asked, h.history = nil, fmt.Sprintf("agy:branch:::wake:%d", wake)
 			New(h).executeTimelineImportanceJob(ctx, job)
@@ -234,14 +291,14 @@ func TestTimelineHistoryRotationPG(t *testing.T) {
 	})
 	t.Run("another_summary", func(t *testing.T) {
 		h, run, stored, _ := start(t)
-		r := stored()["u6#0"] // marked, so its reason is in the prev of the next two
+		r := stored()["u5#0"] // marked, so its reason is in the prev of the next two
 		r.Reason = "another reason"
 		if err := d.UpsertTimelineTurnJudgments(ctx, []db.TimelineTurnJudgment{r}); err != nil {
 			t.Fatal(err)
 		}
 		h.history = "agy:branch:::wake:2"
 		run()
-		if want := ids(7, turns); !slices.Equal(h.asked, want) {
+		if want := ids(6, turns); !slices.Equal(h.asked, want) {
 			t.Errorf("asked %v, want %v", h.asked, want)
 		}
 	})

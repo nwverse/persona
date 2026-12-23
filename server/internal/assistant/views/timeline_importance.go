@@ -88,6 +88,9 @@ type timelineImportanceJob struct {
 	wantHistory string
 	missingIDs  []proto.UserInputItemID
 	backfill    bool
+	// first is the conversation's first visible turn, "" when not known: a backfill whose read begins later than that
+	// sees its own first two turns without all of the two before them.
+	first proto.UserInputItemID
 }
 
 type timelineImportanceSkipped struct {
@@ -247,6 +250,7 @@ func (b *timelineImportanceWorkerBook) unskipItem(machine wireids.MachineID, ses
 func mergeTimelineImportanceJobs(prev, next timelineImportanceJob) timelineImportanceJob {
 	out := next
 	out.backfill = prev.backfill || next.backfill
+	out.first = cmp.Or(next.first, prev.first)
 	if len(prev.missingIDs) > 0 {
 		seen := make(map[proto.UserInputItemID]bool, len(prev.missingIDs)+len(next.missingIDs))
 		merged := make([]proto.UserInputItemID, 0, len(prev.missingIDs)+len(next.missingIDs))
@@ -343,8 +347,9 @@ func (c *Component) TimelineImportanceTurnSettled(ctx context.Context, machine, 
 }
 
 // maybeEnqueueTimelineBackfill schedules async batched judgment for up to the most recent 40 unjudged turns.
-// Returns true if backfill is currently active (already running or just enqueued).
-func (c *Component) maybeEnqueueTimelineBackfill(ctx context.Context, machine, sid, history string, missing []proto.UserInputItemID) bool {
+// first is the conversation's first visible turn. Returns true if backfill is currently active (already running or just
+// enqueued).
+func (c *Component) maybeEnqueueTimelineBackfill(ctx context.Context, machine, sid, history string, first proto.UserInputItemID, missing []proto.UserInputItemID) bool {
 	if len(missing) == 0 || history == "" || !c.host.TimelineHighlightsEnabled(ctx) {
 		return false
 	}
@@ -376,6 +381,7 @@ func (c *Component) maybeEnqueueTimelineBackfill(ctx context.Context, machine, s
 		wantHistory: history,
 		missingIDs:  slices.Clone(missing),
 		backfill:    true,
+		first:       first,
 	})
 }
 
@@ -433,7 +439,7 @@ func (c *Component) executeTimelineImportanceJob(ctx context.Context, job timeli
 		startIdx = max(0, len(turns)-timelineImportanceBackfillMax)
 	}
 	valid := timelineCacheRows(turns, cached, modelFP)
-	c.takeOverTimelineJudgments(ctx, jst, job, history, modelFP, turns, startIdx, len(turns) >= wantTail, cached, valid)
+	lent := c.takeOverTimelineJudgments(ctx, jst, job, history, modelFP, turns, startIdx, cached, valid)
 	matches := func(i int) bool {
 		r, ok := valid[turns[i].item]
 		return ok && timelineContextMatches(turns, i, valid, r.ContentHash)
@@ -487,16 +493,17 @@ func (c *Component) executeTimelineImportanceJob(ctx context.Context, job timeli
 		if len(wanted) > 0 && !wanted[t.item] {
 			continue
 		}
-		if matches(i) {
+		if matches(i) || lent[t.item] {
 			continue
 		}
 		todo = append(todo, i)
 	}
 	wroteAny := false
+	asked := map[int]bool{}
 	var batchErr error
-	for off := 0; off < len(todo); off += TimelineImportanceBatchSize {
-		end := min(off+TimelineImportanceBatchSize, len(todo))
-		batchIdxs := todo[off:end]
+	for len(todo) > 0 {
+		batchIdxs := slices.Clone(todo[:min(TimelineImportanceBatchSize, len(todo))])
+		todo = todo[len(batchIdxs):]
 		rows, err := c.judgeTimelineTurnsBatch(ctx, job.machine, job.session, history, modelFP, turns, batchIdxs, valid)
 		if err != nil {
 			batchErr = err
@@ -514,6 +521,19 @@ func (c *Component) executeTimelineImportanceJob(ctx context.Context, job timeli
 			}
 			wroteAny = true
 		}
+		for _, i := range batchIdxs {
+			asked[i] = true
+		}
+		// A judged turn whose prev held a summary that now reads otherwise is judged again, though nobody misses it: one
+		// that settled right after a token change was judged with the summaries of before.
+		for _, i := range batchIdxs {
+			for k := i + 1; k <= i+2 && k < len(turns); k++ {
+				if _, judged := cached[turns[k].item]; judged && !asked[k] && !matches(k) && !slices.Contains(todo, k) {
+					todo = append(todo, k)
+				}
+			}
+		}
+		slices.Sort(todo)
 	}
 	newlySkipped := false
 	if batchErr == nil && len(job.missingIDs) > 0 {

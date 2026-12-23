@@ -36,57 +36,77 @@ func timelineCacheRows(turns []timelineTurnMaterial, cached map[proto.UserInputI
 //
 // A judgment is taken over for the same item, source window, prompt version and model, and only when the summaries that
 // went into its prev are those of judgments valid now. Turns are taken in order, so from the first one that has to be
-// judged again on, those that read its summary are too: its new words are not known yet. The turns before from only lend
-// their summaries. cut says turns begins in the middle of the conversation: its first two lack part of their window.
+// judged again on, those that read its summary are too: its new words are not known yet. The two turns before from only
+// lend their summaries.
+//
+// A backfill can begin in the middle of a conversation (a read is bounded, and a busy turn is long). Its first two turns
+// then lack part of their window and cannot be compared, and judging them without it would change the summaries the next
+// turns were judged with, at every step the window moves. The judgment such a turn has, by its item alone, lends its
+// summary, which the next turns' keys compare, and the turn is not judged: lent holds these.
 //
 // Nothing is taken over from a store that cannot (a test's) or fails, and the turns are then judged as before.
-func (c *Component) takeOverTimelineJudgments(ctx context.Context, jst timelineTurnJudgmentStore, job timelineImportanceJob, history, modelFP string, turns []timelineTurnMaterial, from int, cut bool, cached, valid map[proto.UserInputItemID]db.TimelineTurnJudgment) {
+func (c *Component) takeOverTimelineJudgments(ctx context.Context, jst timelineTurnJudgmentStore, job timelineImportanceJob, history, modelFP string, turns []timelineTurnMaterial, from int, cached, valid map[proto.UserInputItemID]db.TimelineTurnJudgment) (lent map[proto.UserInputItemID]bool) {
 	store, ok := jst.(timelineJudgmentMover)
 	if !ok || modelFP == "" { // an unknown model's judgments are never valid (timelineCacheRows)
-		return
+		return nil
 	}
+	partial := func(i int) bool { return i < 2 && job.first != "" && turns[0].item != job.first }
+	lent = map[proto.UserInputItemID]bool{}
 	var want []db.TimelineTurnJudgment
-	for i, t := range turns {
-		if _, ok := cached[t.item]; !ok && !(cut && i < 2) {
-			want = append(want, db.TimelineTurnJudgment{MachineID: job.machine, SessionID: job.session, History: history,
-				ItemID: t.item, ContentHash: t.hash, PromptVersion: TimelineImportancePromptVer, ModelFP: modelFP})
+	for i := max(0, from-2); i < len(turns); i++ {
+		t := turns[i]
+		r, ok := cached[t.item]
+		switch {
+		case !ok:
+			w := db.TimelineTurnJudgment{MachineID: job.machine, SessionID: job.session, History: history, ItemID: t.item,
+				PromptVersion: TimelineImportancePromptVer, ModelFP: modelFP}
+			if !partial(i) {
+				w.ContentHash = t.hash
+			}
+			want = append(want, w)
+		case partial(i) && r.PromptVersion == TimelineImportancePromptVer && r.ModelFP == modelFP:
+			valid[t.item], lent[t.item] = r, true
 		}
 	}
 	if len(want) == 0 {
-		return
+		return lent
 	}
 	earlier, err := store.EarlierTimelineTurnJudgments(ctx, want)
 	if err != nil {
 		c.host.Logf("timeline importance: earlier judgments of %s: %v", textfmt.Short(string(job.session)), err)
-		return
+		return lent
 	}
 	var taken []db.TimelineTurnJudgment
 	for i, t := range turns {
 		r, ok := earlier[t.item]
-		if !ok || i >= from && !timelineContextMatches(turns, i, valid, r.ContentHash) {
-			continue
-		}
-		valid[t.item] = r
-		if i >= from {
+		switch {
+		case !ok:
+		case i >= from && timelineContextMatches(turns, i, valid, r.ContentHash):
 			r.Seq = t.seq
+			valid[t.item] = r
 			taken = append(taken, r)
+		case i < from:
+			valid[t.item] = r
+		case partial(i):
+			valid[t.item], lent[t.item] = r, true
 		}
 	}
 	if len(taken) == 0 {
-		return
+		return lent
 	}
 	if err := store.MoveTimelineTurnJudgments(ctx, history, taken); err != nil {
 		c.host.Logf("timeline importance: take over judgments of %s: %v", textfmt.Short(string(job.session)), err)
 		for _, r := range taken {
 			delete(valid, r.ItemID)
 		}
-		return
+		return lent
 	}
 	for _, r := range taken {
 		r.History = history
 		cached[r.ItemID], valid[r.ItemID] = r, r
 	}
 	c.timelineHighlightsChanged(string(job.session)) // their marks show again, also when no turn is left to judge
+	return lent
 }
 
 // Store source:input[:peers]. The input represents exactly the prev sent
