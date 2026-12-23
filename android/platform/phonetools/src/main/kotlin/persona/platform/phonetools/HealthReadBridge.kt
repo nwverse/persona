@@ -82,7 +82,7 @@ class HealthReadBridge internal constructor(
     ) : CursorState
 
     private val lock = Any()
-    private val installations = HashMap<DeviceRelayOriginBinding.InstallationKey, InstallationState>()
+    private val installations = LinkedHashMap<DeviceRelayOriginBinding.InstallationKey, InstallationState>()
     private val inFlight = HashMap<String, Job>()
     private var serveJob: Job? = null
     @Volatile private var closed = false

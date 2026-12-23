@@ -6,6 +6,7 @@ import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.longOrNull
 import persona.core.contracts.api.DeviceRelayOriginBinding
 import java.time.Instant
+import java.time.OffsetDateTime
 
 /**
  * Parses the host-verified origin object forwarded by the hub and checks every claim against the exact frame. The
@@ -99,7 +100,11 @@ internal class DeviceRelayOriginVerifier(
     }
 
     private fun JsonObject.time(name: String): Instant? =
-        text(name)?.let { runCatching { Instant.parse(it) }.getOrNull() }
+        text(name)?.let { raw ->
+            runCatching { Instant.parse(raw) }
+                .recoverCatching { OffsetDateTime.parse(raw).toInstant() }
+                .getOrNull()
+        }
 
     private companion object {
         val FIELDS = setOf(

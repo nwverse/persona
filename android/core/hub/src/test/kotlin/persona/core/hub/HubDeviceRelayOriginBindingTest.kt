@@ -151,6 +151,20 @@ class HubDeviceRelayOriginBindingTest {
         transport.close()
     }
 
+    @Test fun rfc3339NumericOffsetsAreAccepted() = runBlocking {
+        val socket = FakeSocket()
+        val transport = transport(socket)
+        val offset = java.time.ZoneOffset.ofHours(8)
+        val withOffset = origin()
+            .with("issued_at", now.minusSeconds(5).atOffset(offset).toString())
+            .with("expires_at", now.plusSeconds(30).atOffset(offset).toString())
+        assertTrue(transport.accept(frame(origin = withOffset)))
+        val call = withTimeout(1_000) { transport.callsFor("health-read").first() }
+        assertEquals(now.minusSeconds(5), call.origin?.issuedAt)
+        assertEquals(now.plusSeconds(30), call.origin?.expiresAt)
+        transport.close()
+    }
+
     @Test fun missingOriginIsRequiredAndNeverReachesTheHandler() = runBlocking {
         val socket = FakeSocket()
         val transport = transport(socket)
@@ -225,14 +239,14 @@ class HubDeviceRelayOriginBindingTest {
             generation = 43L,
         )
         assertTrue(transport.accept(frame(type = "device_relay_cancel", origin = otherGeneration)))
-        assertEquals("origin_binding_invalid", errorCode(socket))
+        assertTrue("a rejected cancel must not send a call result", socket.sent.isEmpty())
 
         val otherInstallation = origin(
             operation = "device.relay.cancel",
             installationId = "j".repeat(32),
         )
         assertTrue(transport.accept(frame(type = "device_relay_cancel", origin = otherInstallation)))
-        assertEquals("origin_binding_invalid", errorCode(socket))
+        assertTrue("a rejected cancel must not send a call result", socket.sent.isEmpty())
 
         val sameOwner = origin(operation = "device.relay.cancel")
         assertTrue(transport.accept(frame(type = "device_relay_cancel", origin = sameOwner)))
@@ -255,9 +269,16 @@ class HubDeviceRelayOriginBindingTest {
         withTimeout(1_000) { transport.callsFor("health-read").first() }
 
         // The hub's own deadline cancel is unbound. The phone relies on its shorter local deadline
-        // instead of relaxing the protected channel's missing-origin rule.
+        // instead of relaxing the protected channel's missing-origin rule. The rejected cancel is
+        // silent so it cannot complete the still-active call on the hub.
         assertTrue(transport.accept(frame(type = "device_relay_cancel", origin = null)))
-        assertEquals("origin_binding_required", errorCode(socket))
+        assertTrue(socket.sent.isEmpty())
+
+        // The original owner's valid cancel still works, proving the rejected frame did not clear
+        // the active call's ownership or emit a terminal result for it.
+        assertTrue(transport.accept(frame(type = "device_relay_cancel", origin = origin(operation = "device.relay.cancel"))))
+        withTimeout(1_000) { transport.cancelsFor("health-read").first() }
+        assertTrue(socket.sent.isEmpty())
         transport.close()
     }
 

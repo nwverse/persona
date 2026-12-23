@@ -99,9 +99,14 @@ class HubDeviceRelayTransport(
         val callId = (message["call_id"] as? JsonPrimitive)?.takeIf { it.isString }?.content
             ?.trim()?.takeIf { it.isNotEmpty() } ?: return
 
-        val origin = when (val outcome = verifyOrigin(message, channel, CALL_OPERATION, callId, activeCall = null)) {
+        val origin = when (val outcome = verifyOrigin(message, channel, CALL_OPERATION, activeCall = null)) {
             is DeviceRelayOriginVerifier.Outcome.Valid -> outcome.origin
-            is DeviceRelayOriginVerifier.Outcome.Rejected -> return
+            is DeviceRelayOriginVerifier.Outcome.Rejected -> {
+                // A call frame still has a hub pending call, so a structured call result is the
+                // correct way to finish it. Cancel rejections must not emit a result (below).
+                sendError(channel, callId, outcome.code, outcome.message)
+                return
+            }
         }
         val deadlineMs = ((message["deadline_ms"] as? JsonPrimitive)?.longOrNull ?: DEFAULT_DEADLINE_MS)
             .coerceIn(MIN_DEADLINE_MS, MAX_DEADLINE_MS)
@@ -141,12 +146,13 @@ class HubDeviceRelayTransport(
         val callId = (message["call_id"] as? JsonPrimitive)?.takeIf { it.isString }?.content
             ?.trim()?.takeIf { it.isNotEmpty() } ?: return
         val active = synchronized(lock) { callBindings[CallKey(channel, callId)] }
-        val origin = when (val outcome = verifyOrigin(message, channel, CANCEL_OPERATION, callId, activeCall = active)) {
+        val origin = when (val outcome = verifyOrigin(message, channel, CANCEL_OPERATION, activeCall = active)) {
             is DeviceRelayOriginVerifier.Outcome.Valid -> outcome.origin
             is DeviceRelayOriginVerifier.Outcome.Rejected -> return
         }
         if (active != null && origin?.installationKey != active) {
-            sendError(channel, callId, "origin_binding_invalid", "Cancel origin does not own the active relay call")
+            // Never answer a rejected cancel with device_relay_result: the hub may still have a
+            // pending call with this id, and its first result would complete the legitimate call.
             return
         }
         val reason = (message["reason"] as? JsonPrimitive)?.contentOrNull?.trim().orEmpty().ifEmpty { "caller_cancelled" }
@@ -161,27 +167,20 @@ class HubDeviceRelayTransport(
         message: JsonObject,
         channel: String,
         operation: String,
-        callId: String,
         activeCall: DeviceRelayOriginBinding.InstallationKey?,
     ): DeviceRelayOriginVerifier.Outcome {
         val rawElement = message["origin_binding"]
         val raw = when (rawElement) {
             null, JsonNull -> null
             is JsonObject -> rawElement
-            else -> {
-                sendError(channel, callId, "origin_binding_invalid", "origin_binding must be a JSON object")
-                return DeviceRelayOriginVerifier.Outcome.Rejected(
-                    "origin_binding_invalid",
-                    "origin_binding must be a JSON object",
-                )
-            }
+            else -> return DeviceRelayOriginVerifier.Outcome.Rejected(
+                "origin_binding_invalid",
+                "origin_binding must be a JSON object",
+            )
         }
         val required = activeCall != null || originRequired(channel)
         val deviceId = expectedDeviceId ?: synchronized(lock) { registrations[channel]?.deviceId }
         val outcome = originVerifier.verify(raw, required, channel, operation, deviceId)
-        if (outcome is DeviceRelayOriginVerifier.Outcome.Rejected) {
-            sendError(channel, callId, outcome.code, outcome.message)
-        }
         return outcome
     }
 
