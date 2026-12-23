@@ -1,6 +1,7 @@
 package acceptgap
 
 import (
+	"regexp"
 	"strings"
 	"unicode"
 )
@@ -72,6 +73,28 @@ func reviewPartsBind(parts []string, required map[string]struct{}) bool {
 	return false
 }
 
+// positionLineSuffix matches an optional :line[-end] or #Lline[-Lend] reference after a file name.
+var positionLineSuffix = `(?:(?::\d+(?:-\d+)?)|(?:#L?\d+(?:-L?\d+)?))*$`
+
+// positionFileRef matches a file name carrying a recognized source or document extension,
+// optionally followed by line references.
+var positionFileRef = regexp.MustCompile(`^[\w.\-@+]+?\.(?:go|ts|tsx|js|jsx|mjs|cjs|py|md|markdown|json|yaml|yml|sql|sh|bash|zsh|rs|java|kt|kts|swift|c|h|cc|cpp|cxx|hpp|hh|rb|php|cs|css|scss|less|html|htm|vue|svelte|toml|xml|proto|graphql|gql|txt|csv|tsv|lock|mod|sum|gradle|properties|env|ini|cfg|conf)` + positionLineSuffix)
+
+// isPositionMetadata reports whether chunk is a genuine position reference (a path containing a
+// separator, or a file name with a recognized extension and optional line reference). Ordinary
+// sentence-final words ("acceptance.") and dotted semantic identifiers or configuration keys
+// ("tasks.require_owner_acceptance") are NOT metadata and keep participating in strict binding.
+func isPositionMetadata(chunk string) bool {
+	s := strings.Trim(chunk, " \t\r\n.\"'`;:!?")
+	if s == "" {
+		return false
+	}
+	if strings.ContainsAny(s, `/\`) {
+		return true
+	}
+	return positionFileRef.MatchString(s)
+}
+
 func reviewMetadataTokens(text string) map[string]struct{} {
 	out := map[string]struct{}{}
 	for token := range textTokens(text) {
@@ -82,7 +105,7 @@ func reviewMetadataTokens(text string) map[string]struct{} {
 	for _, chunk := range strings.FieldsFunc(text, func(r rune) bool {
 		return unicode.IsSpace(r) || strings.ContainsRune(",;()[]{}\"'`", r)
 	}) {
-		if !strings.ContainsAny(chunk, "./\\") {
+		if !isPositionMetadata(chunk) {
 			continue
 		}
 		for token := range textTokens(chunk) {
@@ -90,6 +113,91 @@ func reviewMetadataTokens(text string) map[string]struct{} {
 		}
 	}
 	return out
+}
+
+// strictGenericTokens are light action verbs that frame the work but do not identify it; they are
+// excluded from strict binding so a criterion "Run production canary validation" binds a Closeout
+// line "Production canary validation pending ..." without the fuzzy half-overlap fallback.
+var strictGenericTokens = map[string]struct{}{
+	"run": {}, "runs": {}, "ran": {}, "verify": {}, "verified": {},
+}
+
+// strictTokens is reviewBindingTokens plus the light action verbs that must not count as identity.
+func strictTokens(text string) map[string]struct{} {
+	tokens := reviewBindingTokens(text)
+	for token := range strictGenericTokens {
+		delete(tokens, token)
+	}
+	return tokens
+}
+
+// strictRootEquivalent reports whether two Latin tokens are the same work word under a conservative
+// common-root rule. Exact tokens match; longer words that share a prefix of at least four letters
+// (test/testing, deploy/deployment, verify/verification) match. Unrelated words such as
+// production/staging or acceptance/cancellation share no such prefix and stay distinct. CJK and
+// short tokens match exactly.
+func strictRootEquivalent(a, b string) bool {
+	if a == b {
+		return true
+	}
+	if len(a) < 4 || len(b) < 4 {
+		return false
+	}
+	n := min(len(a), len(b))
+	prefix := 0
+	for prefix < n && a[prefix] == b[prefix] {
+		prefix++
+	}
+	return prefix >= 4
+}
+
+func strictTokenMatchesAny(token string, have map[string]struct{}) bool {
+	for candidate := range have {
+		if strictRootEquivalent(token, candidate) {
+			return true
+		}
+	}
+	return false
+}
+
+// strictSameWork binds two statements to the same work item without the old half-overlap fallback.
+// Every substantive token of the shorter statement must match a token of the longer one (exact or
+// conservative same-root), and at least two substantive tokens must agree, so a phrase such as
+// "not run" (one substantive token) cannot bridge an unrelated gap. Swapping one distinguishing
+// word (production/staging, acceptance/cancellation) therefore fails closed while a shorter
+// canonical criterion or title contained in a longer gap still binds.
+func strictSameWork(a, b string) bool {
+	if strings.TrimSpace(a) == "" || strings.TrimSpace(b) == "" {
+		return false
+	}
+	ta, tb := strictTokens(a), strictTokens(b)
+	if len(ta) == 0 || len(tb) == 0 {
+		return false
+	}
+	smaller, larger := ta, tb
+	if len(larger) < len(smaller) {
+		smaller, larger = larger, smaller
+	}
+	matched := 0
+	for token := range smaller {
+		if strictTokenMatchesAny(token, larger) {
+			matched++
+		}
+	}
+	if matched < 2 {
+		return false
+	}
+	return matched == len(smaller)
+}
+
+// strictAnyPart reports whether any single part strictly binds target.
+func strictAnyPart(parts []string, target string) bool {
+	for _, part := range parts {
+		if strictSameWork(target, part) {
+			return true
+		}
+	}
+	return false
 }
 
 func isSeverityToken(token string) bool {

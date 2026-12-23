@@ -148,38 +148,75 @@ func (d Disposition) coveredByCovers(gap Gap) bool {
 	if d.coveredByID == "" || len(d.coveredBy) == 0 {
 		return false
 	}
-	return gapMentionedBy(d.coveredBy, gap.text) || gap.criterion != "" && gapMentionedBy(d.coveredBy, gap.criterion)
+	return strictAnyPart(d.coveredBy, gap.text) || gap.criterion != "" && strictAnyPart(d.coveredBy, gap.criterion)
 }
 
 func (d Disposition) closeoutFollowUpCovers(gap Gap) bool {
 	if d.followUpID == "" || strings.TrimSpace(d.scope) == "" || !d.followUpKnown || len(d.followUp) == 0 {
 		return false
 	}
-	if !gapMentionedBy(d.followUp, gap.text) {
-		return false
-	}
 	scopeParts := ScopeParts(d.scope)
-	if gapMentionedBy(scopeParts, gap.text) {
+	// Both sides must bind the exact gap: a scope naming the item and a carrier carrying it.
+	if strictAnyPart(scopeParts, gap.text) && strictAnyPart(d.followUp, gap.text) {
 		return true
 	}
-	if title := strings.TrimSpace(d.followUpTitle); title != "" && correspondsAny(scopeParts, title) {
+	// Title bridge: the scope strictly names the linked task's title while the carrier's own
+	// notes/done_when strictly carry the gap (the legal "scope = follow-up title" pattern).
+	if title := strings.TrimSpace(d.followUpTitle); title != "" &&
+		strictAnyPart(scopeParts, title) && strictAnyPart(d.followUp, gap.text) {
 		return true
 	}
+	// A specific carrier part must bind both the scope statement and the gap.
 	for _, part := range d.followUp {
-		if gapMentionedBy(scopeParts, part) && Correspond(gap.text, part) {
+		if strictAnyPart(scopeParts, part) && strictSameWork(gap.text, part) {
 			return true
 		}
 	}
 	return false
 }
 
-func gapMentionedBy(parts []string, target string) bool {
-	for _, part := range parts {
-		if Mentions(part, target) || Correspond(part, target) {
-			return true
+// strictCheckBridgeCovered reports whether an unmet check may contribute its texts to the
+// Closeout bridge set. A linked follow-up needs BOTH the deferred scope and the carrier task's
+// own content to bind the check; a covered-by carrier is the sole hand-off and must strictly
+// carry the check itself. Scope-only coverage can never bridge a Closeout gap through an
+// unrelated carrier.
+func (d Disposition) strictCheckBridgeCovered(gap Gap) bool {
+	targets := []string{gap.text}
+	if gap.criterion != "" {
+		targets = append(targets, gap.criterion)
+	}
+	if d.coveredByID != "" {
+		if len(d.coveredBy) == 0 {
+			return false
+		}
+		for _, target := range targets {
+			if target != "" && strictAnyPart(d.coveredBy, target) {
+				return true
+			}
+		}
+		return false
+	}
+	if d.followUpID == "" || strings.TrimSpace(d.scope) == "" || !d.followUpKnown || len(d.followUp) == 0 {
+		return false
+	}
+	scopeParts := ScopeParts(d.scope)
+	title := strings.TrimSpace(d.followUpTitle)
+	for _, target := range targets {
+		if target == "" {
+			continue
+		}
+		if !strictAnyPart(scopeParts, target) {
+			return false
+		}
+		if strictAnyPart(d.followUp, target) {
+			continue
+		}
+		// Title bridge: the scope names the carrier title and a carrier part carries the check.
+		if title == "" || !strictAnyPart(scopeParts, title) || !strictAnyPart(d.followUp, target) {
+			return false
 		}
 	}
-	return false
+	return true
 }
 
 // AcceptedGapCheck holds the Closeout gaps read at pre-check so the write boundary can
@@ -215,7 +252,11 @@ func AcceptedGapError(checks []assistantwire.ReviewCheck, closeout []Gap, note, 
 		if !d.Covers(gap) && !Declines(declineText, gap.text, gap.criterion, match) {
 			return RefusalError(gap.source, gap.checkIndex, gap.text, gap.criterion)
 		}
-		coveredCheckTexts = append(coveredCheckTexts, gap.text, gap.criterion, gap.evidence)
+		// Only a check bound by both the deferred scope and the carrier's own content may bridge
+		// a Closeout gap; otherwise an unrelated follow-up could absorb an identical Missing line.
+		if d.strictCheckBridgeCovered(gap) {
+			coveredCheckTexts = append(coveredCheckTexts, gap.text, gap.criterion, gap.evidence)
+		}
 	}
 	for _, gap := range closeout {
 		if d.Covers(gap) || BridgesCoveredGap(gap.text, coveredCheckTexts) || Declines(declineText, gap.text, gap.criterion, match) {

@@ -247,7 +247,8 @@ func TestAcceptanceGapFollowUpConvergence(t *testing.T) {
 				fx.seedParentWithReport("todo_parent", "sess_parent", "完成代码合入和线上灰度验收", []string{c1, c2}, closeoutReport("Missing", "Production canary validation on live release"))
 				fx.seedTodo(db.TodoRow{
 					ID:     "todo_follow",
-					Title:  "跟进剩余验收项",
+					Title:  c2 + "跟进",
+					Notes:  "负责" + c2 + "的收尾与证据归档",
 					PartOf: "todo_parent",
 					Origin: "conv1",
 				}, nil)
@@ -902,5 +903,71 @@ func TestAcceptanceGapLongSharedPrefixCloseoutGapsRemainDistinct(t *testing.T) {
 	})
 	if res.IsError {
 		t.Fatalf("disposing both long same-prefix gaps refused: %s", toolResultText(res))
+	}
+}
+
+// TestAcceptanceCloseoutBridgeRequiresMatchingCarrier runs the full failure chain through the
+// real task_review tool: a structured Closeout Missing gap, an unmet check sharing its wording, a
+// scope that matches but an unrelated carrier follow-up with a swapped word, and finally a
+// genuine carrier that carries the work. Every shortcut must fail closed.
+func TestAcceptanceCloseoutBridgeRequiresMatchingCarrier(t *testing.T) {
+	fx := newDispositionFixture(t)
+	fx.setPolicy("autonomous")
+
+	const c1 = "Ship code fix"
+	const gap = "Run production smoke tests"
+	fx.seedParentWithReport("todo_parent", "sess_parent", "Ship code fix and run production smoke tests",
+		[]string{c1, gap}, closeoutReport("Missing", gap+"."))
+
+	checks := []map[string]any{
+		{"criterion": c1, "met": true, "evidence": "PR merged."},
+		{"criterion": gap, "met": false, "evidence": "Not run yet"},
+	}
+
+	// Both carriers are seeded before any tool call so the service's loaded snapshot sees them.
+	fx.seedTodo(db.TodoRow{ID: "todo_wrong_follow", Title: "Run staging smoke tests", Notes: "Execute the staging suite.", PartOf: "todo_parent"}, nil)
+	fx.seedTodo(db.TodoRow{ID: "todo_real_follow", Title: "Production smoke verification",
+		Notes: "Run production smoke tests against the release cluster.", PartOf: "todo_parent"}, nil)
+
+	attempts := []struct {
+		name string
+		args map[string]any
+		want string
+	}{
+		{
+			name: "bare accepted",
+			args: map[string]any{"todo_id": "todo_parent", "verdict": "accepted", "note": "done", "checks": checks},
+			want: "outstanding acceptance gap",
+		},
+		{
+			name: "matching scope with swapped-word follow-up",
+			args: map[string]any{
+				"todo_id": "todo_parent", "verdict": "accepted", "note": "split",
+				"deferred_scope": gap, "follow_up_todo_id": "todo_wrong_follow", "checks": checks,
+			},
+			want: "outstanding acceptance gap",
+		},
+	}
+	for _, tc := range attempts {
+		t.Run(tc.name, func(t *testing.T) {
+			res := fx.tool("conv1", "task_review", tc.args)
+			if !res.IsError || !strings.Contains(toolResultText(res), tc.want) {
+				t.Fatalf("%s: expected refusal containing %q, got %+v", tc.name, tc.want, res)
+			}
+			if row, err := fx.store.GetTodo(t.Context(), "todo_parent"); err != nil || row == nil || row.DoneAt != nil {
+				t.Fatalf("%s: refusal mutated parent: row=%+v err=%v", tc.name, row, err)
+			}
+		})
+	}
+
+	res := fx.tool("conv1", "task_review", map[string]any{
+		"todo_id": "todo_parent", "verdict": "accepted", "note": "production checks split to real follow-up",
+		"deferred_scope": gap, "follow_up_todo_id": "todo_real_follow", "checks": checks,
+	})
+	if res.IsError {
+		t.Fatalf("genuine production carrier must settle the gap: %s", toolResultText(res))
+	}
+	if row, err := fx.store.GetTodo(t.Context(), "todo_parent"); err != nil || row == nil || row.DoneAt == nil {
+		t.Fatalf("genuine disposition did not close parent: row=%+v err=%v", row, err)
 	}
 }

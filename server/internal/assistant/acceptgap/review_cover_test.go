@@ -60,3 +60,82 @@ func TestReviewCoveredRequiresCarrierCorrespondence(t *testing.T) {
 		t.Fatal("carrier naming a different work item must not cover the review finding")
 	}
 }
+
+func TestReviewCoveredSentencePunctuationDoesNotDeleteDistinctiveWords(t *testing.T) {
+	criteria := []string{"Unit tests pass"}
+	// A sentence-final period must not turn "acceptance." into position metadata and drop the
+	// distinguishing word, which would let a cancellation task cover the acceptance finding.
+	findingPeriod := "Add integration tests for task acceptance."
+	differentWork := "Add integration tests for task cancellation"
+	if ReviewCovered(differentWork, "todo_follow", differentWork, "", criteria, findingPeriod, "") {
+		t.Fatal("sentence-final period must not make acceptance metadata: cancellation task covered the acceptance finding")
+	}
+	if !ReviewCovered("Add integration tests for task acceptance", "todo_follow",
+		"Add integration tests for task acceptance.", "", criteria, findingPeriod, "") {
+		t.Fatal("the same work item with sentence punctuation must still cover")
+	}
+
+	// Comma and parenthesis variants keep the distinctive word too.
+	for _, finding := range []string{
+		"Add integration tests for task acceptance,",
+		"(Add integration tests for task acceptance)",
+		"Add integration tests for task acceptance!",
+		"Add integration tests for task acceptance?",
+	} {
+		if ReviewCovered(differentWork, "todo_follow", differentWork, "", criteria, finding, "") {
+			t.Fatalf("punctuated finding %q was stripped of its distinguishing word", finding)
+		}
+	}
+
+	// Dotted semantic identifiers and configuration keys are substantive tokens, not file metadata.
+	configFinding := "Wire tasks.require_owner_acceptance into the gate"
+	configCarrier := "Wire tasks.require_owner_cancellation into the gate"
+	if ReviewCovered(configCarrier, "todo_follow", configCarrier, "", criteria, configFinding, "") {
+		t.Fatal("dotted config key with a different terminal segment must not cover the finding")
+	}
+	if !ReviewCovered(configFinding, "todo_follow", configFinding, "", criteria, configFinding, "") {
+		t.Fatal("the exact dotted config key must still cover")
+	}
+}
+
+func TestReviewCoveredRealPositionMetadataIsOptional(t *testing.T) {
+	criteria := []string{"Unit tests pass"}
+	// A genuine path with a line reference is metadata and stays optional; the work words bind.
+	finding := "P1 auth token refresh race in internal/assistant/acceptgap/review_cover.go:47-55"
+	carrier := "Follow up auth token refresh race"
+	if !ReviewCovered(carrier, "todo_follow", carrier, "", criteria, finding, "") {
+		t.Fatal("matching work words with real path:line metadata must cover the finding")
+	}
+	// A bare source file with a line anchor is metadata too.
+	anchored := "P2 migration rollback drill in db/todo_supervision.go#L519"
+	if !ReviewCovered("Migration rollback drill", "todo_follow", "Migration rollback drill", "", criteria, anchored, "") {
+		t.Fatal("file#LLine metadata must stay optional while work words bind")
+	}
+}
+
+func TestIsPositionMetadataClassification(t *testing.T) {
+	for _, tc := range []struct {
+		chunk string
+		want  bool
+	}{
+		{"review_cover.go", true},
+		{"review_cover.go:47", true},
+		{"review_cover.go:47-55", true},
+		{"todo_supervision.go#L519", true},
+		{"todo_supervision.go:455#L519", true},
+		{"internal/assistant/x.go", true},
+		{"./docs/README.md", true},
+		{"config.yaml", true},
+		{"query.sql:12", true},
+		{"acceptance.", false},
+		{"acceptance", false},
+		{"tasks.require_owner_acceptance", false},
+		{"v2.1", false},
+		{"e.g.", false},
+		{"cancellation", false},
+	} {
+		if got := isPositionMetadata(tc.chunk); got != tc.want {
+			t.Errorf("isPositionMetadata(%q)=%v want %v", tc.chunk, got, tc.want)
+		}
+	}
+}

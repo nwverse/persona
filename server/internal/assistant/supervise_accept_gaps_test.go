@@ -120,8 +120,8 @@ func TestAcceptanceGapsDeferredScopeAliases(t *testing.T) {
 					title, scope = "Production validation", "Track production validation separately"
 				case "closeout by notes":
 					reply = gapReport("Waiting", "Production sign-off and validation")
-					title, notes = "Follow-up actions", "Production validation on a real release"
-					scope = "Track production validation separately"
+					title, notes = "Follow-up actions", "Production sign-off and validation on a real release"
+					scope = "Track production sign-off and validation separately"
 				}
 				s, _, todo := acceptanceGapTask(t, reply)
 				setSettings(t, s, func(v *Settings) { v.OrchestrationPolicy = policy })
