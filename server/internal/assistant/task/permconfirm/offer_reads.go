@@ -20,13 +20,31 @@ import (
 // Only the ctx ReadOffers answers holds what it read, and only the wording of the decisions gets that ctx. What a list
 // read sets off besides (a stage of a pipeline whose time is up) starts Agents, and reads the store itself.
 
-// OfferOf is what the offer of one decision is about. Session is empty for a decision that offers no execution: then
-// only Plan is read, for the rule it may suggest.
-type OfferOf struct {
-	Todo, Plan string
-	Session    string   // the Agent that would go on with the to-do (Predecessor)
-	Machine    string   // its computer by its current id, as custody records name it
-	Aliases    []string // every id that computer has had, as deletion records name it
+// Offers are the open decisions a list words, as far as they look something up. The zero value has none.
+type Offers struct {
+	plans  []string
+	agents []offerAgent
+}
+
+// offerAgent is the Agent that would go on with a to-do. machine is its computer's current id, as custody records name
+// it; aliases are every id that computer has had, as deletion records name it.
+type offerAgent struct {
+	todo, session, machine string
+	aliases                []string
+}
+
+// AddPlan adds a decision about a to-do from a plan, "" for none: the plan may say where a rule for it would hold.
+func (o *Offers) AddPlan(plan string) {
+	if plan != "" && !slices.Contains(o.plans, plan) {
+		o.plans = append(o.plans, plan)
+	}
+}
+
+// AddAgent adds a decision that offers execution, with the Agent that would go on (Predecessor); no session is none.
+func (o *Offers) AddAgent(todo, session, machine string, aliases []string) {
+	if session != "" {
+		o.agents = append(o.agents, offerAgent{todo, session, machine, aliases})
+	}
 }
 
 // offerStore reads each kind of record for several offers at once.
@@ -70,7 +88,7 @@ func ShareOffers(ctx context.Context) context.Context {
 
 // ReadOffers reads what these decisions look up and answers ctx for wording them. A read that fails is left out: each
 // offer then makes it, and answers its failure, on its own.
-func ReadOffers(ctx context.Context, store any, offers []OfferOf) context.Context {
+func ReadOffers(ctx context.Context, store any, offers Offers) context.Context {
 	r, ok := ctx.Value(sharedOffersKey{}).(*offerReads)
 	if !ok {
 		r = newOfferReads()
@@ -83,29 +101,28 @@ func ReadOffers(ctx context.Context, store any, offers []OfferOf) context.Contex
 	return context.WithValue(r.settings.In(ctx), offerReadsKey{}, r)
 }
 
-func (r *offerReads) readLocked(ctx context.Context, st offerStore, offers []OfferOf) {
+func (r *offerReads) readLocked(ctx context.Context, st offerStore, offers Offers) {
 	sessions, custodies := map[string][]string{}, agentsMissing{}
 	var dispatches, started, plans []string
-	for _, o := range offers {
-		if _, read := r.plans[o.Plan]; !read && o.Plan != "" && !slices.Contains(plans, o.Plan) {
-			plans = append(plans, o.Plan)
+	for _, plan := range offers.plans {
+		if _, read := r.plans[plan]; !read {
+			plans = append(plans, plan)
 		}
-		if o.Session == "" {
-			continue
-		}
-		for _, alias := range o.Aliases {
-			if _, read := r.deletions[agentKey{alias, o.Session}]; !read {
-				sessions[alias] = append(sessions[alias], o.Session)
+	}
+	for _, a := range offers.agents {
+		for _, alias := range a.aliases {
+			if _, read := r.deletions[agentKey{alias, a.session}]; !read {
+				sessions[alias] = append(sessions[alias], a.session)
 			}
 		}
-		if _, read := r.custodies[agentKey{o.Machine, o.Session}]; !read {
-			custodies.add(o.Machine, o.Session)
+		if _, read := r.custodies[agentKey{a.machine, a.session}]; !read {
+			custodies.add(a.machine, a.session)
 		}
-		if _, read := r.dispatches[o.Todo]; !read {
-			dispatches = append(dispatches, o.Todo)
+		if _, read := r.dispatches[a.todo]; !read {
+			dispatches = append(dispatches, a.todo)
 		}
-		if _, read := r.started[o.Todo]; !read {
-			started = append(started, o.Todo)
+		if _, read := r.started[a.todo]; !read {
+			started = append(started, a.todo)
 		}
 	}
 	for machine, ids := range sessions {

@@ -141,19 +141,18 @@ func (s *Service) todoAsks(ctx context.Context) map[string]todoAsk {
 
 // withOfferReads is ctx for wording rounds, with what their decisions look up read at once.
 func (s *Service) withOfferReads(ctx context.Context, rounds []awaitingAccept) context.Context {
-	var offers []permconfirm.OfferOf
+	var offers permconfirm.Offers
 	for i := range rounds {
 		w := &rounds[i]
 		if !decideAsk(&w.ask) {
 			continue
 		}
 		task, _ := s.todoNow(w.todo)
-		offer := permconfirm.OfferOf{Todo: w.todo, Plan: task.PlanID}
+		offers.AddPlan(task.PlanID)
 		if w.ask.Answer == nil && permconfirm.WantsOffer(w.ask.Options) {
 			a, _ := permconfirm.Predecessor(task.Agents, TodoAgent.linked)
-			offer.Session, offer.Machine, offer.Aliases = a.SessionID, s.canonical(a.MachineID), s.physicalAliases(a.MachineID)
+			offers.AddAgent(w.todo, a.SessionID, s.canonical(a.MachineID), s.physicalAliases(a.MachineID))
 		}
-		offers = append(offers, offer)
 	}
 	return permconfirm.ReadOffers(ctx, s.store(), offers)
 }

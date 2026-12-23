@@ -112,35 +112,44 @@ type tombstone struct {
 	ID string `json:"session_id"`
 }
 
-var twoOffers = []permconfirm.OfferOf{
-	{Todo: "todo_a", Plan: "plan_a", Session: "gone", Machine: "new", Aliases: []string{"new", "old"}},
-	{Todo: "todo_b", Plan: "plan_b", Session: "here", Machine: "new", Aliases: []string{"new", "old"}},
-}
+type offerCase struct{ todo, plan, session string }
+
+var (
+	offerCases   = []offerCase{{"todo_a", "plan_a", "gone"}, {"todo_b", "plan_b", "here"}}
+	offerAliases = []string{"new", "old"} // of the one computer, "new" now
+	twoOffers    = func() (offers permconfirm.Offers) {
+		for _, o := range offerCases {
+			offers.AddPlan(o.plan)
+			offers.AddAgent(o.todo, o.session, "new", offerAliases)
+		}
+		return offers
+	}()
+)
 
 // lookUp makes each lookup of twoOffers in ctx; every one of them has an answer of its own, some that there is nothing.
 func lookUp(t *testing.T, ctx context.Context, st *offerRecords) {
 	t.Helper()
-	for i, o := range twoOffers {
+	for i, o := range offerCases {
 		first := i == 0
-		row, found, err := permconfirm.DeletedConversation[tombstone](ctx, st, o.Aliases, o.Session)
+		row, found, err := permconfirm.DeletedConversation[tombstone](ctx, st, offerAliases, o.session)
 		if err != nil || found != first || found && row.ID != "gone" {
-			t.Errorf("%s: deletion %+v %v %v", o.Todo, row, found, err)
+			t.Errorf("%s: deletion %+v %v %v", o.todo, row, found, err)
 		}
-		launch, ok := permconfirm.StoredLaunch(ctx, st, o.Machine, o.Session)
+		launch, ok := permconfirm.StoredLaunch(ctx, st, "new", o.session)
 		if ok != first || ok && (launch.Runtime != "claude" || string(launch.Todo) != "todo_a") {
-			t.Errorf("%s: launch %+v %v", o.Todo, launch, ok)
+			t.Errorf("%s: launch %+v %v", o.todo, launch, ok)
 		}
-		last, err := permconfirm.LatestDispatch(ctx, st, o.Todo)
+		last, err := permconfirm.LatestDispatch(ctx, st, o.todo)
 		if err != nil || (last != nil) != first || last != nil && last.Tier != "dev" {
-			t.Errorf("%s: dispatch %+v %v", o.Todo, last, err)
+			t.Errorf("%s: dispatch %+v %v", o.todo, last, err)
 		}
-		plans, err := permconfirm.StartedPlans(ctx, st, o.Todo)
+		plans, err := permconfirm.StartedPlans(ctx, st, o.todo)
 		if err != nil || (len(plans) == 1) != first {
-			t.Errorf("%s: plans %+v %v", o.Todo, plans, err)
+			t.Errorf("%s: plans %+v %v", o.todo, plans, err)
 		}
-		plan, err := permconfirm.StoredPlan(ctx, st, o.Plan)
+		plan, err := permconfirm.StoredPlan(ctx, st, o.plan)
 		if first && (err != nil || plan.ID != "plan_a") || !first && !errors.Is(err, db.ErrTaskPlanNotFound) {
-			t.Errorf("%s: plan %+v %v", o.Todo, plan, err)
+			t.Errorf("%s: plan %+v %v", o.todo, plan, err)
 		}
 	}
 }
@@ -172,7 +181,12 @@ func TestReadOffersOnceForAll(t *testing.T) {
 		}
 	})
 	st.reads(t, "a decision without an offer", 1, 0, func() {
-		if _, err := permconfirm.StoredPlan(permconfirm.ReadOffers(t.Context(), st, []permconfirm.OfferOf{{Todo: "todo_a", Plan: "plan_a"}, {Todo: "todo_b", Plan: "plan_a"}}), st, "plan_a"); err != nil {
+		var offers permconfirm.Offers
+		offers.AddPlan("plan_a")
+		offers.AddPlan("plan_a")
+		offers.AddPlan("")
+		offers.AddAgent("todo_a", "", "", nil) // no Agent has worked on it
+		if _, err := permconfirm.StoredPlan(permconfirm.ReadOffers(t.Context(), st, offers), st, "plan_a"); err != nil {
 			t.Error(err)
 		}
 	})
