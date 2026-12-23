@@ -122,53 +122,9 @@ func TestTrustKeys(t *testing.T) {
 			"   3. Something else",
 			"  ❯ 4. Another choice",
 		), []string{"up", "up", "up", "enter"}},
-		// Newer Claude Code (2026-12) retitled the prompt "Trust this repository?" and opens with the cursor on
-		// "No, exit" (the first row); a bare Enter would decline the trust and fail the start. The cursor must move
-		// down one row to "Yes, I trust this repository" before Enter.
-		{"repository prompt, cursor on no moves down", screen(
-			"Trust this repository?",
-			"/home/alice/work/my-repo",
-			"Opened from /home/alice/work/parent-checkout",
-			"",
-			"Files here can run code without asking. Learn more: https://code.claude.com/docs/en/permissions",
-			"",
-			"❯ No, exit",
-			"  Yes, I trust this repository",
-			"enter to confirm · esc to cancel",
-		), []string{"down", "enter"}},
-		{"repository prompt, cursor already on yes", screen(
-			"Trust this repository?",
-			"/home/alice/work/my-repo",
-			"",
-			"  No, exit",
-			"❯ Yes, I trust this repository",
-			"enter to confirm · esc to cancel",
-		), []string{"enter"}},
-		{"repository prompt, numbered, cursor on no", screen(
-			"Trust this repository?",
-			"/home/alice/work/my-repo",
-			"",
-			"❯ 1. No, exit",
-			"  2. Yes, I trust this repository",
-		), []string{"down", "enter"}},
-		{"repository prompt, no cursor marker yet", screen(
-			"Trust this repository?",
-			"/home/alice/work/my-repo",
-			"",
-			"  No, exit",
-			"  Yes, I trust this repository",
-		), nil},
-		{"repository prompt, yes option missing", screen(
-			"Trust this repository?",
-			"/home/alice/work/my-repo",
-			"",
-			"❯ No, exit",
-			"  Learn more",
-		), nil},
 		{"no dialog: empty screen", "", nil},
 		{"no dialog: ready prompt", "⏺ Hello\n> \n  ? for shortcuts", nil},
 		{"no dialog: no yes option rendered yet", "Do you trust this folder?", nil},
-		{"no dialog: repository question without choices yet", "Trust this repository?", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := trustKeys(tc.screen); !reflect.DeepEqual(got, tc.want) {
