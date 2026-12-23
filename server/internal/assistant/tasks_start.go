@@ -1524,18 +1524,8 @@ func (s *Service) deferBlockedTaskStart(ctx context.Context, t PlanTask, blocked
 	s.replaceTaskQueue(ctx, t, q, policy)
 }
 
-type todoRunStore interface {
-	ReadTodoRun(context.Context, string) (db.TodoRun, error)
-	QueueTodoRun(context.Context, string, bool, *db.TodoRun) (db.TodoRun, error)
-}
-
 func (s *Service) readTodoRun(ctx context.Context, id string) (*db.TodoRun, error) {
-	st, ok := s.store().(todoRunStore)
-	if !ok {
-		return nil, nil
-	}
-	run, err := st.ReadTodoRun(ctx, id)
-	return &run, err
+	return taskapp.ReadTodoRun(ctx, s.store(), id)
 }
 
 func (s *Service) queuePlanTodo(ctx context.Context, t *PlanTask) error {
@@ -1547,15 +1537,7 @@ func (s *Service) queuePlanTodo(ctx context.Context, t *PlanTask) error {
 }
 
 func (s *Service) queueTodoRun(ctx context.Context, id string, restart bool, expected *db.TodoRun) (*db.TodoRun, error) {
-	st, ok := s.store().(todoRunStore)
-	if !ok {
-		return nil, nil
-	}
-	run, err := st.QueueTodoRun(ctx, id, restart, expected)
-	if err != nil {
-		return nil, err
-	}
-	return &run, nil
+	return taskapp.QueueTodoRun(ctx, s.store(), id, restart, expected)
 }
 
 // runPlanTaskStart is the shared start body; its caller owns the idle reservation through every return path.
