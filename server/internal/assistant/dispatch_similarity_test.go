@@ -125,9 +125,7 @@ func TestSimilarDispatchUsesLauncherBudgetAndLogsFailureReason(t *testing.T) {
 	logs, devs := new(logBuffer), &viaDevs{Devices: &fakeDevices{}, run: true, text: similarityReply}
 	s.logf = logs.logf
 	existing := seedOverlapTodo(t, s, f, "Fix the landscape crash on login", "", "login", "/code/other-worktree", "")
-	task := func(n int) PlanTask {
-		return PlanTask{Title: "Reproduce the landscape login crash on a rotated phone", Prompt: fmt.Sprintf("On phone %d", n)}
-	} // one question each: an answer is kept (#39847)
+	task := func(n int) PlanTask { return PlanTask{Title: "Reproduce the landscape login crash", Prompt: fmt.Sprint("On phone ", n)} }
 	if got, matched := s.similarDispatch(ctx, task(0), nil, []Todo{existing}, true); !matched || got.ID != existing.ID || dispatchSimilarityBudget(true, "") != dispatchSimilarityTimeout || !strings.Contains(directReq, `"effort":"high"`) || strings.Contains(directReq, `"disabled"`) {
 		t.Fatalf("direct API matched=%v id=%q budget=%s req=%q", matched, got.ID, dispatchSimilarityBudget(true, ""), directReq)
 	}
