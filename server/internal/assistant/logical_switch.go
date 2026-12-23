@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
+	"github.com/nwverse/persona/server/internal/assistant/larkagentmodel"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/matter/truth"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -70,6 +71,15 @@ func (s *Service) logicalTarget(ctx context.Context, machine, launcher string) (
 	return s.checkLogicalTarget(ctx, machine, launcher, "")
 }
 
+// logicalEngine is the execution identity the node resolves for launcher and whether it prepares a segment.
+func (s *Service) logicalEngine(ctx context.Context, machine, launcher string) (string, bool, error) {
+	target, err := s.logicalTarget(ctx, machine, launcher)
+	if err != nil {
+		return "", false, err
+	}
+	return target.Engine, target.Registered && target.Prepare, nil
+}
+
 func (s *Service) checkLogicalTarget(ctx context.Context, machine, launcher, resume string) (segmentTarget, error) {
 	var target segmentTarget
 	if err := s.models().LauncherScopeErr(ctx, machine, launcher); err != nil {
@@ -95,6 +105,24 @@ func sessionEngineAgent(row proto.Session) string { return proto.SessionEngineAg
 
 func (s *Service) segmentsEnabled(ctx context.Context) bool {
 	return s.convswitch().SegmentsEnabled(ctx)
+}
+
+// larkAgentModel is the existing Lark /agent conversation's model follower. It holds no state, so each use makes it,
+// also for a Service a test builds as a literal.
+func (s *Service) larkAgentModel() *larkagentmodel.Component {
+	return assembly.NewLarkAgentModel(s, assembly.LarkAgentModelPorts{
+		ConversationSwitchResolver: s.conversationSwitchResolver,
+		Convswitch:                 s.convswitch,
+		HistoryWake:                s.historyWake,
+		LarkAgentConversation:      s.larkAgentConversation,
+		LarkxChannelOrigin:         s.larkAgentChannelOrigin,
+		LogicalChanged:             func() { s.logicalHistory().LogicalChanged() },
+		LogicalEngine:              s.logicalEngine,
+		LogicalSendModel:           s.logicalSendModel,
+		Models:                     s.models,
+		SegmentsEnabled:            s.segmentsEnabled,
+		SessionEngineAgent:         sessionEngineAgent,
+	})
 }
 
 // convswitch gets the conversation switch book on first use, including for a Service a test builds as a literal.
@@ -127,7 +155,7 @@ func (s *Service) convswitch() *convswitch.Component {
 			valid = s.limitFallbackStillStopped(ctx, machine, id, row, fb) &&
 				s.limitFallbackPassedOver(ctx, item.Before.Machine, item.Target.Launcher, item.Before.Model) == ""
 			return valid, fb.FailedTurnAt.IsZero() &&
-				(s.conversationSwitchBusy(machine, id, row) || s.meetingTurnNow(machine, id))
+				(s.conversationSwitchBusy(machine, id, row) || s.meetingHooks().TurnNow(machine, id))
 		},
 		LimitRestoreNodeOffline: s.limitRestoreNodeOffline,
 		LinkDown: func(err error) bool {
@@ -183,7 +211,7 @@ func (s *Service) logicalSwitchRoutes() {
 			}
 			epoch = c.Epoch
 			if c.Switch != nil {
-				operation = map[string]any{"operation_id": c.Switch.OperationID, "phase": c.Switch.Phase, "error": c.Switch.Error}
+				operation = convswitch.ActiveOperationView(c.Switch, s.logicalHistory().IdleSwitchTarget(ctx, c, s.convswitch()))
 			}
 		}
 		role, err := s.logicalRoleRequired(ctx, machine, id)
@@ -937,21 +965,26 @@ func (s *Service) advanceLogicalSwitch(ctx context.Context, st logicalhistory.Lo
 				return err
 			}
 		} else if len(handoff) == 0 {
+			// Resolve once for both forwarding and creation. The original carry still controls explicit rotation.
+			carry := p.Carry
+			if carry == assistantwire.SegmentCarryUnset && settings.BoolOn(s.settings(ctx).SwitchReferenceHandoff) {
+				carry = assistantwire.SegmentCarryReference
+			}
 			summaryTarget := s.convswitch().SummaryTarget(ctx, c.MachineID, c.SessionID, op.OperationID)
-			if source, ok := c.Active(); ok && s.logicalHistory().IsZeroTurnPreparedSegment(ctx, c, source) {
+			if source, ok := c.Active(); ok && carry != assistantwire.SegmentCarryReference && s.logicalHistory().IsZeroTurnPreparedSegment(ctx, c, source) {
 				prev, err := st.ConversationPendingHandoff(ctx, c.MachineID, c.SessionID, source.ID)
 				if err != nil && c.ClearFloorSeq != nil {
 					return err
 				}
 				if len(prev) > 0 {
-					handoff, err = forwardLogicalHandoff(prev, source.MachineID, p.MachineID)
+					handoff, err = segmentrotate.ForwardHandoff(prev, source.MachineID, p.MachineID)
 					if err != nil {
 						return err
 					}
 				}
 			}
 			if len(handoff) == 0 {
-				h, err := s.logicalSwitchHandoff(ctx, st, c, p.MachineID, p.Carry)
+				h, err := s.logicalSwitchHandoff(ctx, st, c, p.MachineID, carry)
 				if err != nil {
 					return err
 				}
@@ -1597,6 +1630,7 @@ func renderLogicalHandoff(language string, h mainHandoff, text string) string {
 	return segmentrotate.RenderSegment(prompts.SegmentHandoff{
 		Language: language, FromLauncher: h.FromLauncher, FromModel: h.FromModel,
 		Previous: prompts.EngineHandoffTranscript{Engine: h.FromEngine, Session: h.NativeSessionID, Path: h.TranscriptPath},
+		Older:    h.Older,
 		Summary:  h.Summary, Recent: turns, OpenTodos: h.OpenTodos, WorkflowProtocols: h.WorkflowProtocols, Partial: h.Partial, Text: text,
 	})
 }
@@ -1671,45 +1705,25 @@ func (s *Service) segmentTodos(ctx context.Context, sid, machine, summary string
 	return segmentrotate.FormatRecoveryPointers(lang, ptrs, receipts)
 }
 
-func forwardLogicalHandoff(prev json.RawMessage, from, to string) (json.RawMessage, error) {
-	return segmentrotate.ForwardHandoff(prev, from, to)
-}
-
 func (h *mainHandoff) setPreviousSession(a logwire.Segment, target string, source mainHandoff) {
-	if a.MachineID == "" || a.MachineID != target {
-		return
-	}
-	h.FromEngine = proto.AssistantEngineKind(a.Engine)
-	h.NativeSessionID = cmp.Or(source.NativeSessionID, a.SessionID)
-	if h.FromEngine == "agy" {
-		h.NativeSessionID = strings.TrimPrefix(h.NativeSessionID, "agy-")
-	}
-	h.TranscriptPath = source.TranscriptPath
+	ref := logicalhistory.HandoffReference(a, target, source.NativeSessionID, source.TranscriptPath)
+	h.FromEngine, h.NativeSessionID, h.TranscriptPath = ref.Engine, ref.Session, ref.Path
 }
 
 func (s *Service) logicalSwitchHandoff(ctx context.Context, st logicalhistory.LogicalSwitchStore, c *db.LogicalConversation, target string, carry assistantwire.SegmentCarry) (mainHandoff, error) {
 	var h mainHandoff
-	readSource := func(a logwire.Segment, referenceOnly bool) string {
-		var source mainHandoff
-		if err := s.logicalHistory().ReadHandoffSource(ctx, a, target, referenceOnly, &source); err != nil {
-			source = mainHandoff{}
-		}
-		h.setPreviousSession(a, target, source)
-		return source.Summary
+	reference := carry == assistantwire.SegmentCarryReference
+	params := json.RawMessage(`{"skip_background":true}`)
+	if reference {
+		params = json.RawMessage(`{"skip_background":true,"reference_only":true}`)
 	}
-	if carry == assistantwire.SegmentCarryReference {
-		if a, ok := c.Active(); ok {
-			readSource(a, true)
-		}
-		h.SummarySource = proto.HandoffSummaryNone
-		return h, nil
-	}
-	raw, err := s.logicalHistory().Call(ctx, st, c, DeviceAssistantHandoff, json.RawMessage(`{}`))
-	if err != nil {
+	raw, err := s.logicalHistory().Call(ctx, st, c, DeviceAssistantHandoff, params)
+	if err != nil && !reference {
 		// When the active source machine is offline and Postgres has no covered page yet,
 		// degrade to a partial handoff carrying any persisted summary instead of blocking failover.
 		if a, ok := c.Active(); ok && (errors.Is(busError(err), apierr.ErrOffline) || errors.Is(busError(err), rpc.ErrClosed) || s.machinePhysicallyOffline(ctx, a.MachineID)) {
 			h.setPreviousSession(a, target, mainHandoff{})
+			h.Older = s.logicalHistory().OlderReferences(ctx, c, a, "")
 			h.Partial = true
 			h.SummarySource = proto.HandoffSummaryNone
 			h.SummaryFallback = "source machine offline"
@@ -1725,8 +1739,14 @@ func (s *Service) logicalSwitchHandoff(ctx context.Context, st logicalhistory.Lo
 		}
 		return mainHandoff{}, err
 	}
-	if err = json.Unmarshal(raw, &h); err != nil {
-		return h, err
+	if err == nil {
+		err = json.Unmarshal(raw, &h)
+	}
+	if err != nil {
+		if !reference {
+			return h, err
+		}
+		h = mainHandoff{Partial: true}
 	}
 	row, _ := s.session(ctx, c.MachineID, c.SessionID)
 	h.FromLauncher, h.FromModel = logicalHandoffExecution(row, c, nil)
@@ -1744,7 +1764,7 @@ func (s *Service) logicalSwitchHandoff(ctx context.Context, st logicalhistory.Lo
 		}
 	}
 	if a, ok := c.Active(); ok {
-		if history, ok := s.store().(conversationHistoryStore); ok {
+		if history, ok := s.store().(conversationHistoryStore); ok && !reference {
 			source, err := history.ConversationHistory(ctx, a.MachineID, a.SessionID)
 			if err != nil {
 				return h, err
@@ -1757,8 +1777,14 @@ func (s *Service) logicalSwitchHandoff(ctx context.Context, st logicalhistory.Lo
 			}
 		}
 
-		if summary := readSource(a, h.Summary != ""); h.Summary == "" {
-			h.Summary = segmentrotate.SanitizeText(summary)
+		var source mainHandoff
+		if err := s.logicalHistory().ReadHandoffSource(ctx, a, target, reference || h.Summary != "", &source); err != nil {
+			source = mainHandoff{}
+		}
+		h.setPreviousSession(a, target, source)
+		h.Older = s.logicalHistory().OlderReferences(ctx, c, a, target)
+		if !reference && h.Summary == "" {
+			h.Summary = segmentrotate.SanitizeText(source.Summary)
 			if h.Summary != "" {
 				h.SummarySource = proto.HandoffSummaryRuntime
 			}
@@ -1768,7 +1794,8 @@ func (s *Service) logicalSwitchHandoff(ctx context.Context, st logicalhistory.Lo
 			return boundLogicalHandoff(h), nil
 		}
 	}
-	if len(h.Recent) == 0 {
+	// Reference carry never reads checkpoints or waits for synthesis.
+	if reference || len(h.Recent) == 0 {
 		addTailTools()
 		h.SummarySource = proto.HandoffSummaryNone
 		return boundLogicalHandoff(h), nil
@@ -1788,7 +1815,7 @@ func (s *Service) logicalSwitchHandoff(ctx context.Context, st logicalhistory.Lo
 		payload["previous_execution"] = map[string]string{"launcher": h.FromLauncher, "model": h.FromModel}
 	}
 	input, _ := json.Marshal(payload)
-	call, err := models.CheckModelCall(assistantwire.ModelCompleteParams{System: prompts.RenderSegmentSummary(answerLanguage(s.hello(ctx).Locale)), Messages: []assistantwire.ModelMessage{{Role: "user", Content: string(input)}}, MaxTokens: 2048})
+	call, err := handoffSummaryCall(s.hello(ctx).Locale, string(input))
 	if err != nil {
 		return h, err
 	}
@@ -1804,6 +1831,15 @@ func (s *Service) logicalSwitchHandoff(ctx context.Context, st logicalhistory.Lo
 		s.logf("assistant: conversation handoff for %s/%s continues without a new summary: %s", c.MachineID, short(c.SessionID), fallback)
 	}
 	return boundLogicalHandoff(h), nil
+}
+
+func handoffSummaryCall(locale, input string) (models.CheckedCall, error) {
+	// Keep the default output budget for providers that cannot turn thinking off.
+	call, err := models.CheckModelCall(assistantwire.ModelCompleteParams{
+		System:   prompts.RenderSegmentSummary(answerLanguage(locale)),
+		Messages: []assistantwire.ModelMessage{{Role: "user", Content: input}},
+	})
+	return call.WithoutThinking(), err
 }
 
 func boundLogicalHandoff(h mainHandoff, keepSourcePartial ...bool) mainHandoff {

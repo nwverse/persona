@@ -121,12 +121,22 @@ func (slot Installation) matchesRun(runtime *hubExtension) bool {
 // The caller checks manager availability. Keep the reason tied to the same
 // snapshot as the switch, without exposing a raw bootstrap error to clients.
 func (manager *Manager) verifiedInstallation(ctx context.Context, provider *extension.Extension, epoch uint64) (Installation, assistantwire.CapabilityReasonCode) {
+	approved := provider != nil && manager.extensions.reg.ContributionProvider(ctx, provider)
+	if !approved && provider != nil {
+		if policy := manager.claimedModuleFor(provider.Record.ID); policy != nil {
+			// A claimed module is not a generic alias. Its exact enabled target is admitted here so the existing
+			// Resolve/Bind/Current generation checks can serve runtime takeover without joining ExtensionAliases.
+			status, err := manager.moduleProviderStatus(ctx, policy)
+			approved = err == nil && status.Matched && status.Enabled && status.Provider != nil &&
+				status.Provider.InstallationGeneration == provider.Record.InstalledAt.UnixMicro()
+		}
+	}
 	switch {
 	case epoch%2 != 0 || provider == nil:
 		return Installation{}, assistantwire.CapabilityReasonCodeReadFailed
 	case provider.Problem != "":
 		return Installation{}, assistantwire.CapabilityReasonCodeModuleLoadFailed
-	case !manager.extensions.reg.ContributionProvider(ctx, provider):
+	case !approved:
 		return Installation{}, assistantwire.CapabilityReasonCodeOwnerUnverified
 	}
 	return Installation{host: manager, provider: provider, epoch: epoch}, ""
@@ -252,6 +262,10 @@ func (slot Installation) Dispatch(out http.ResponseWriter, req *http.Request, pa
 }
 
 func (slot *Installation) dispatch(out http.ResponseWriter, req *http.Request, path string) error {
+	if req.Method != http.MethodGet && req.Method != http.MethodHead &&
+		!slot.host.moduleCallAllowed(req.Context(), slot.provider, false) {
+		return storage.ErrDenied
+	}
 	forward, err := slot.host.installationRequest(req, path)
 	if err != nil {
 		return err
