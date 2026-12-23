@@ -160,12 +160,52 @@ func TestTimelineHistoryRotationPG(t *testing.T) {
 		h.history = "agy:branch:::wake:2"
 		h.items[2*5+1].Text = "another answer"
 		run()
-		// The turn, the two whose prev it is, and the two whose prev holds those two's summaries.
-		if want := ids(5, 10); !slices.Equal(h.asked, want) {
+		if want := ids(5, turns); !slices.Equal(h.asked, want) { // the later ones read summaries that are written anew
 			t.Errorf("asked %v, want %v", h.asked, want)
 		}
 		if got := slices.Sorted(maps.Keys(stored())); len(got) != turns {
 			t.Errorf("judged turns %v", got)
+		}
+	})
+	// A turn that settles first must not leave the turns around it looking judged: the backfill asks only for turns
+	// without a judgment, as the reader does.
+	t.Run("edited_turn_then_a_new_one", func(t *testing.T) {
+		h, run, stored, job := start(t)
+		h.history = "agy:branch:::wake:2"
+		h.items[2*8+1].Text = "another answer"
+		h.items = append(h.items, proto.Item{ID: "u12#0", Seq: 2*turns + 1, Role: "user", Kind: proto.KindText, Text: "question 12"},
+			proto.Item{ID: "a12#0", Seq: 2*turns + 2, Role: "assistant", Kind: proto.KindText, Text: "answer 12"})
+		job.backfill = false
+		run()
+		if got := slices.Sorted(maps.Keys(stored())); len(h.asked) != 1 || !slices.Equal(got, []proto.UserInputItemID{"u12#0"}) {
+			t.Fatalf("the settled turn asked %d time(s) and left judgments of %v", len(h.asked), got)
+		}
+		job.backfill, job.missingIDs = true, ids(0, turns)
+		run()
+		if want := ids(8, turns); !slices.Equal(h.asked, want) {
+			t.Errorf("asked %v, want %v", h.asked, want)
+		}
+		job.missingIDs = nil
+		run()
+		if len(h.asked) != 0 || len(stored()) != turns+1 {
+			t.Errorf("then asked %v with %d turns judged", h.asked, len(stored()))
+		}
+	})
+	// Only the latest 40 turns are judged; the older ones the read brings along lend their summaries.
+	t.Run("long_conversation", func(t *testing.T) {
+		h := &rotationHost{timelineCacheHost: newTimelineCacheHost(60), events: make(chan struct{}, 8)}
+		h.Host = newComponent(t, newFakeHub().withMachine(), d).host
+		h.history = "agy:branch:::wake:1"
+		for i := range h.items {
+			h.items[i].Text = fmt.Sprintf("%s %d", h.items[i].Text, i/2)
+		}
+		job := timelineImportanceJob{machine: "m", session: wireids.SessionID(prefix + "long"), backfill: true}
+		for wake := 1; wake <= 3; wake++ {
+			h.asked, h.history = nil, fmt.Sprintf("agy:branch:::wake:%d", wake)
+			New(h).executeTimelineImportanceJob(ctx, job)
+			if want := ids(20, 60); wake == 1 && !slices.Equal(h.asked, want) || wake > 1 && len(h.asked) != 0 {
+				t.Errorf("wake %d asked %v", wake, h.asked)
+			}
 		}
 	})
 	t.Run("another_model", func(t *testing.T) {
@@ -201,7 +241,7 @@ func TestTimelineHistoryRotationPG(t *testing.T) {
 		}
 		h.history = "agy:branch:::wake:2"
 		run()
-		if want := ids(7, 9); !slices.Equal(h.asked, want) {
+		if want := ids(7, turns); !slices.Equal(h.asked, want) {
 			t.Errorf("asked %v, want %v", h.asked, want)
 		}
 	})

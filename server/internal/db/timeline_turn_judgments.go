@@ -41,20 +41,26 @@ func clipTimelineJudgmentReason(s string) string {
 	return string([]rune(s)[:timelineTurnJudgmentReasonMaxRunes])
 }
 
+const timelineTurnJudgmentCols = `machine_id, session_id, history, item_id, seq, content_hash, prompt_version, model_fp, marks, reason, judged_at`
+
 // TimelineTurnJudgments returns all cached judgments for (machine, session, history), keyed by item id.
 func (d *DB) TimelineTurnJudgments(ctx context.Context, machine wireids.MachineID, session wireids.SessionID, history string) (map[proto.UserInputItemID]TimelineTurnJudgment, error) {
-	out := map[proto.UserInputItemID]TimelineTurnJudgment{}
 	if d.sets&ManagerSet == 0 || machine == "" || session == "" || history == "" {
-		return out, nil
+		return map[proto.UserInputItemID]TimelineTurnJudgment{}, nil
 	}
-	rows, err := d.pool.Query(ctx, `SELECT machine_id, session_id, history, item_id, seq, content_hash, prompt_version, model_fp, marks, reason, judged_at
+	rows, err := d.pool.Query(ctx, `SELECT `+timelineTurnJudgmentCols+`
 		FROM timeline_turn_judgments
 		WHERE machine_id = $1 AND session_id = $2 AND history = $3
 		ORDER BY seq, item_id`, string(machine), string(session), history)
 	if err != nil {
 		return nil, err
 	}
+	return scanTimelineTurnJudgments(rows)
+}
+
+func scanTimelineTurnJudgments(rows pgx.Rows) (map[proto.UserInputItemID]TimelineTurnJudgment, error) {
 	defer rows.Close()
+	out := map[proto.UserInputItemID]TimelineTurnJudgment{}
 	for rows.Next() {
 		var (
 			r        TimelineTurnJudgment
@@ -116,42 +122,49 @@ func (d *DB) UpsertTimelineTurnJudgments(ctx context.Context, rows []TimelineTur
 	})
 }
 
-// AdoptTimelineTurnJudgments gives turns that have no judgment under their conversation's current history token the one
-// the same turn has under an earlier token (#39845), and returns how many it moved. want is one row per turn, all of one
-// conversation and token: its item, its seq and, as ContentHash, only the turn's source hash (a stored hash up to its
-// first colon), with the prompt version and the model the judgment must be of. The newest judgment that agrees on all of
-// them is moved, not copied, so a conversation keeps one row a turn however often its token changes; JudgedAt stays, so
-// the retention counts from when the turn was judged. The summaries it was judged with are the caller's to compare, as
-// for a row that was always under this token.
-func (d *DB) AdoptTimelineTurnJudgments(ctx context.Context, want []TimelineTurnJudgment) (int64, error) {
-	if d.sets&ManagerSet == 0 || len(want) == 0 {
-		return 0, nil
+// EarlierTimelineTurnJudgments returns, by item, the newest judgment each turn of want has under another history token of
+// its conversation than want's (#39845). want is one row per turn, all of one conversation and token: its item and, as
+// ContentHash, only the turn's source hash (a stored hash up to its first colon), with the prompt version and the model
+// the judgment must be of. The summaries it was judged with are the caller's to compare.
+func (d *DB) EarlierTimelineTurnJudgments(ctx context.Context, want []TimelineTurnJudgment) (map[proto.UserInputItemID]TimelineTurnJudgment, error) {
+	if d.sets&ManagerSet == 0 || len(want) == 0 || want[0].History == "" || want[0].ModelFP == "" {
+		return nil, nil
 	}
-	of := want[0]
-	if of.MachineID == "" || of.SessionID == "" || of.History == "" || of.ModelFP == "" {
-		return 0, nil
-	}
-	items, sources, seqs := make([]string, len(want)), make([]string, len(want)), make([]int32, len(want))
+	of, items, sources := want[0], make([]string, len(want)), make([]string, len(want))
 	for i, w := range want {
-		items[i], sources[i], seqs[i] = string(w.ItemID), w.ContentHash, int32(w.Seq)
+		items[i], sources[i] = string(w.ItemID), w.ContentHash
 	}
-	tag, err := d.pool.Exec(ctx, `UPDATE timeline_turn_judgments t SET history = $3, seq = f.seq
-		FROM (
-			SELECT DISTINCT ON (j.item_id) j.item_id, j.history, w.seq
-			FROM timeline_turn_judgments j
-			JOIN unnest($6::text[], $7::text[], $8::int[]) AS w(item_id, source, seq)
-				ON j.item_id = w.item_id AND split_part(j.content_hash, ':', 1) = w.source
-			WHERE j.machine_id = $1 AND j.session_id = $2 AND j.history <> $3 AND j.prompt_version = $4 AND j.model_fp = $5
-				AND NOT EXISTS (SELECT 1 FROM timeline_turn_judgments c
-					WHERE c.machine_id = $1 AND c.session_id = $2 AND c.history = $3 AND c.item_id = w.item_id)
-			ORDER BY j.item_id, j.judged_at DESC
-		) f
-		WHERE t.machine_id = $1 AND t.session_id = $2 AND t.history = f.history AND t.item_id = f.item_id`,
-		string(of.MachineID), string(of.SessionID), of.History, int16(of.PromptVersion), of.ModelFP, items, sources, seqs)
+	rows, err := d.pool.Query(ctx, `SELECT DISTINCT ON (j.item_id) `+timelineTurnJudgmentCols+`
+		FROM timeline_turn_judgments j
+		JOIN unnest($6::text[], $7::text[]) AS w(id, source) ON j.item_id = w.id AND split_part(j.content_hash, ':', 1) = w.source
+		WHERE j.machine_id = $1 AND j.session_id = $2 AND j.history <> $3 AND j.prompt_version = $4 AND j.model_fp = $5
+		ORDER BY j.item_id, j.judged_at DESC`,
+		string(of.MachineID), string(of.SessionID), of.History, int16(of.PromptVersion), of.ModelFP, items, sources)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	return tag.RowsAffected(), nil
+	return scanTimelineTurnJudgments(rows)
+}
+
+// MoveTimelineTurnJudgments puts rows, judgments of one conversation as they were read, under its history token, each
+// with its Seq as rows has it. A judgment is moved, not copied, so a conversation keeps one row a turn however often its
+// token changes; JudgedAt stays, so the retention counts from when the turn was judged. A turn that has a judgment under
+// history already keeps that one.
+func (d *DB) MoveTimelineTurnJudgments(ctx context.Context, history string, rows []TimelineTurnJudgment) error {
+	if d.sets&ManagerSet == 0 || len(rows) == 0 || history == "" {
+		return nil
+	}
+	items, from, seqs := make([]string, len(rows)), make([]string, len(rows)), make([]int32, len(rows))
+	for i, r := range rows {
+		items[i], from[i], seqs[i] = string(r.ItemID), r.History, int32(r.Seq)
+	}
+	_, err := d.pool.Exec(ctx, `UPDATE timeline_turn_judgments t SET history = $3, seq = w.seq
+		FROM unnest($4::text[], $5::text[], $6::int[]) AS w(id, history, seq)
+		WHERE t.machine_id = $1 AND t.session_id = $2 AND t.history = w.history AND t.item_id = w.id
+			AND NOT EXISTS (SELECT 1 FROM timeline_turn_judgments c
+				WHERE c.machine_id = $1 AND c.session_id = $2 AND c.history = $3 AND c.item_id = w.id)`,
+		string(rows[0].MachineID), string(rows[0].SessionID), history, items, from, seqs)
+	return err
 }
 
 // PruneTimelineTurnJudgments removes judgments older than cutoff and returns how many rows were deleted.

@@ -69,13 +69,14 @@ type timelineTurnJudgmentStore interface {
 
 var _ timelineTurnJudgmentStore = (*db.DB)(nil)
 
-// timelineJudgmentAdopter is a store that can take judgments over from an earlier history token
-// (adoptTimelineJudgments); without it a new token has every turn judged again.
-type timelineJudgmentAdopter interface {
-	AdoptTimelineTurnJudgments(ctx context.Context, want []db.TimelineTurnJudgment) (int64, error)
+// timelineJudgmentMover is a store that finds a turn's judgment under an earlier history token and can put it under the
+// current one (takeOverTimelineJudgments); without it a new token has every turn judged again.
+type timelineJudgmentMover interface {
+	EarlierTimelineTurnJudgments(ctx context.Context, want []db.TimelineTurnJudgment) (map[proto.UserInputItemID]db.TimelineTurnJudgment, error)
+	MoveTimelineTurnJudgments(ctx context.Context, history string, rows []db.TimelineTurnJudgment) error
 }
 
-var _ timelineJudgmentAdopter = (*db.DB)(nil)
+var _ timelineJudgmentMover = (*db.DB)(nil)
 
 type timelineImportanceChatModel interface {
 	Chat(context.Context, ai.Request) (ai.Reply, error)
@@ -427,8 +428,12 @@ func (c *Component) executeTimelineImportanceJob(ctx context.Context, job timeli
 		modelFP = c.timelineImportanceChatFP
 	}
 
-	cached = c.adoptTimelineJudgments(ctx, jst, job, history, modelFP, turns, cached)
+	startIdx := len(turns) - 1 // the first turn the job judges
+	if job.backfill {
+		startIdx = max(0, len(turns)-timelineImportanceBackfillMax)
+	}
 	valid := timelineCacheRows(turns, cached, modelFP)
+	c.takeOverTimelineJudgments(ctx, jst, job, history, modelFP, turns, startIdx, len(turns) >= wantTail, cached, valid)
 	matches := func(i int) bool {
 		r, ok := valid[turns[i].item]
 		return ok && timelineContextMatches(turns, i, valid, r.ContentHash)
@@ -476,7 +481,6 @@ func (c *Component) executeTimelineImportanceJob(ctx context.Context, job timeli
 	for _, id := range job.missingIDs {
 		wanted[id] = true
 	}
-	startIdx := max(0, len(turns)-timelineImportanceBackfillMax)
 	var todo []int
 	for i := startIdx; i < len(turns); i++ {
 		t := turns[i]

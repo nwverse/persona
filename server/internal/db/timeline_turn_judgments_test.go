@@ -130,13 +130,13 @@ func TestTimelineTurnJudgmentsRoundTripAndPrune(t *testing.T) {
 	}
 }
 
-// Judgments move to a new history token for the same item, source, prompt and model only, the newest one, and never
-// over a judgment the token already has (#39845).
-func TestAdoptTimelineTurnJudgments(t *testing.T) {
+// A turn's judgment under an earlier history token is found for the same item, source, prompt and model only, the newest
+// one, and moving it neither ages it nor replaces one the new token has (#39845).
+func TestMoveTimelineTurnJudgmentsToANewToken(t *testing.T) {
 	d, ctx := open(t), context.Background()
 	const (
-		machine = wireids.MachineID("m-adopt")
-		session = wireids.SessionID("chat-adopt")
+		machine = wireids.MachineID("m-move")
+		session = wireids.SessionID("chat-move")
 	)
 	at := time.Now().UTC().Truncate(time.Second)
 	row := func(history, item, hash, reason string, age time.Duration) TimelineTurnJudgment {
@@ -147,21 +147,23 @@ func TestAdoptTimelineTurnJudgments(t *testing.T) {
 	otherPrompt.PromptVersion, otherModel.ModelFP, otherSession.SessionID = 1, "fp-old", "another chat"
 	if err := d.UpsertTimelineTurnJudgments(ctx, []TimelineTurnJudgment{
 		row("h1", "same", "a:0", "older", 2*time.Hour), row("h2", "same", "a:0", "newer", time.Hour),
-		row("h1", "edited", "b:0", "no", 0), row("h1", "unhashed", "c", "bare", 0),
-		row("h1", "kept", "k:0", "no", 0), row("h3", "kept", "k2:0", "already here", 0),
-		otherPrompt, otherModel, otherSession,
+		row("h1", "edited", "b:0", "no", 0), row("h1", "kept", "k:0", "from h1", 0), row("h3", "kept", "k:1", "already here", 0),
+		row("h3", "current", "c:0", "h3's own", 0), otherPrompt, otherModel, otherSession,
 	}); err != nil {
 		t.Fatal(err)
 	}
 	var want []TimelineTurnJudgment
-	for item, source := range map[string]string{"same": "a", "edited": "b2", "unhashed": "c", "kept": "k", "prompt": "p", "model": "m", "session": "s"} {
-		w := row("h3", item, source, "", 0)
-		w.Seq = 7
-		want = append(want, w)
+	for item, source := range map[string]string{"same": "a", "edited": "b2", "kept": "k", "current": "c", "prompt": "p", "model": "m", "session": "s"} {
+		want = append(want, row("h3", item, source, "", 0))
 	}
-	n, err := d.AdoptTimelineTurnJudgments(ctx, want)
-	if err != nil || n != 2 {
-		t.Fatalf("moved %d (err %v), want same and unhashed", n, err)
+	found, err := d.EarlierTimelineTurnJudgments(ctx, want)
+	if err != nil || len(found) != 2 || found["same"].Reason != "newer" || found["same"].History != "h2" || found["kept"].Reason != "from h1" {
+		t.Fatalf("found %+v (err %v), want same from h2 and kept from h1", found, err)
+	}
+	same, kept := found["same"], found["kept"]
+	same.Seq = 7
+	if err := d.MoveTimelineTurnJudgments(ctx, "h3", []TimelineTurnJudgment{same, kept}); err != nil {
+		t.Fatal(err)
 	}
 	got, err := d.TimelineTurnJudgments(ctx, machine, session, "h3")
 	if err != nil || len(got) != 3 {
@@ -175,8 +177,5 @@ func TestAdoptTimelineTurnJudgments(t *testing.T) {
 	}
 	if left, err := d.TimelineTurnJudgments(ctx, machine, session, "h2"); err != nil || len(left) != 0 {
 		t.Errorf("h2 still has %+v (err %v)", left, err)
-	}
-	if n, err := d.AdoptTimelineTurnJudgments(ctx, want); err != nil || n != 0 {
-		t.Errorf("a second time moved %d (err %v)", n, err)
 	}
 }
