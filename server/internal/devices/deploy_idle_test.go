@@ -505,14 +505,19 @@ func TestStoppedRowBeingResumedHoldsTheRestart(t *testing.T) {
 			if holders, err := m.stdioRestartHolders(t.Context()); err != nil || !holders.busy() || holders.describe().text != says {
 				t.Errorf("before the answer: %+v %v", holders, err)
 			}
-			close(answer)
-			if err := <-done; err != nil {
-				t.Fatal(err)
+			// Out when the look begins, answered while the node makes its list.
+			n.setOnList(func(context.Context) ([]proto.Session, error) {
+				n.setOnList(nil)
+				close(answer)
+				return []proto.Session{stoppedRow("0123456789abcdef")}, <-done
+			})
+			if holders, err := m.stdioRestartHolders(t.Context()); err != nil || holders.describe().text != says {
+				t.Errorf("answered during the look: %+v %v", holders, err)
 			}
 			if holders, err := m.stdioRestartHolders(t.Context()); err != nil || holders.busy() {
 				t.Errorf("after the answer: %+v %v", holders, err)
 			}
-			// Begun and answered while the node made its list: the list may not show it yet.
+			// Begun and answered while the node makes its list.
 			n.setOnList(func(context.Context) ([]proto.Session, error) {
 				n.setOnList(nil)
 				return []proto.Session{stoppedRow("0123456789abcdef")}, m.call(t.Context(), method, map[string]any{}, nil)
