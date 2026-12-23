@@ -1069,6 +1069,34 @@ describe("AssistantModelPanel default fallback compatibility", () => {
     expect(onNotice).toHaveBeenCalledWith(t("chat-modelpanel.switch_requested", { name: `Studio Mac · agy@work · ${listed ? "gemini" : "alternative"}` }), undefined);
   });
 
+  it("names the account chosen for the other computer, not the one picked before the computer", async () => {
+    const session = makeSession({ agent: "agy", launcher: "agy", model: "gemini" });
+    const accounts = ["agy@home", "agy@work"].map((name) => ({ name, agent: "agy", assistant: true }));
+    mocks.api.mockImplementation(async (path: string) => path.includes("/models") ? { agent: "agy", models: [{ id: "gemini" }] } : { launchers: accounts });
+    const prepare = vi.fn().mockResolvedValue({ operation_id: "move" });
+    const onNotice = vi.fn();
+    await mount({
+      chat: makeChat({ session }), canSwitch: true, typed: true, startServiceTier: false,
+      launchersInfo: { launchers: [{ name: "agy", agent: "agy", assistant: true }, ...accounts], unavailable: [] }, getModelList: controlledListOf,
+      setup: { provider: "agy", model: "gemini", source: "own" },
+      supervisionRequired: false, quotas: {}, getLatestSession: () => session,
+      machines: [{ id: "example-machine", name: "Main Mac", online: true }, { id: "second-machine", name: "Studio Mac", online: true }],
+      onPrepareSwitch: prepare, onSubmitSwitch: vi.fn(), onRefreshAssistant: vi.fn(), onNotice,
+    });
+    await act(async () => { await mocks.panelProps!.onPick({ provider: "agy@home", model: "gemini" }); });
+    await chooseComputer(document.querySelector<HTMLButtonElement>("[data-testid=switch-computer-select]")!, "Studio Mac");
+    await act(async () => {
+      const input = document.querySelector<HTMLSelectElement>("[data-target-account]")!;
+      input.value = "agy@work";
+      input.dispatchEvent(new Event("change", { bubbles: true }));
+    });
+    await flush();
+    await act(async () => dialogButton(t("chat-modelpanel.switch_confirm")).click());
+    await flush();
+    expect(prepare).toHaveBeenCalledWith(session, { launcher: "agy@work", model: "gemini" }, "second-machine");
+    expect(onNotice).toHaveBeenCalledWith(t("chat-modelpanel.switch_requested", { name: "Studio Mac · agy@work · gemini" }), undefined);
+  });
+
   it("shows execution_machine_id as the current computer and lets a switched conversation move back to its logical machine", async () => {
     const twoMachines: Machine[] = [
       { id: "example-machine", name: "Main Mac", online: true },
