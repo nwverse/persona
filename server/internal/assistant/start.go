@@ -828,9 +828,9 @@ func (s *Service) startConversationOn(ctx context.Context, p StartParams, main b
 	// MCP discovery and the first assistant.context can arrive before assistant.send returns its session ID.
 	// Keep the manager's authorization and in-flight start space until origin and space are recorded.
 	origin := convOrigin{MachineID: machine, Origin: firstNonEmpty(p.Origin, OriginUser), Ref: p.OriginRef, Ext: p.OpenedBy, Visitor: p.Visitor, DM: p.DMVisitor}
-	defer s.startingAssistants.Begin(s.canonical(machine), p.NewSessionID, sessionauth.StartCatalog{Space: p.Space, Origin: origin.Origin,
-		Owner:   origin.Origin == OriginUser && origin.Ext == "" && p.GuestTools == nil && !origin.Visitor && origin.DM == "",
-		Outward: outwardOrigin(&origin) || origin.DM != ""})()
+	ownerStart := origin.Origin == OriginUser && origin.Ext == "" && p.GuestTools == nil && !origin.Visitor && origin.DM == ""
+	catalog := sessionauth.NewStartCatalog(p.Space, origin.Origin, ownerStart, outwardOrigin(&origin) || origin.DM != "")
+	defer s.startingAssistants.Begin(s.canonical(machine), p.NewSessionID, catalog)()
 	pendingPageStart := s.beginPageRoutineStart(ctx, machine, p, main)
 	defer func() { s.pageRoutine().Finish(ctx, pendingPageStart, err) }()
 	if p.Origin == OriginAside { // a runtime side picks its id before originSet can hold it (aside_policy.go)

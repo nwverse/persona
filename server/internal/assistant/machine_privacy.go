@@ -17,7 +17,7 @@ func (s *Service) sameMachine(a, b string) bool {
 }
 
 func (s *Service) beginAssistantStartSpace(machine, space, sessionID string) func() {
-	return s.startingAssistants.Begin(s.canonical(machine), sessionID, sessionauth.StartCatalog{Space: space})
+	return s.startingAssistants.Begin(s.canonical(machine), sessionID, sessionauth.NewStartCatalog(space, "", false, false))
 }
 
 func (s *Service) startingSpace(machine, sessionID string) (space string, known, ambiguous bool) {

@@ -144,7 +144,7 @@ func (h viewsHost) OutwardReader(ctx context.Context, machine string, session st
 
 func (h viewsHost) StartingPageScope(ctx context.Context, machine, session string) (outward, routine, starting bool) {
 	start, known, _ := h.s.startingToolCatalog(ctx, machine, session)
-	return known && (start.Outward || h.s.visitor(ctx, machine, session) != ""), start.Origin == OriginTask && known, known
+	return known && (start.Outward() || h.s.visitor(ctx, machine, session) != ""), start.Origin() == OriginTask && known, known
 }
 
 func (h viewsHost) OwnerInterjects(id string, params map[string]any) { h.s.ownerInterjects(id, params) }

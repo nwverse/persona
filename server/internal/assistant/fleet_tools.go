@@ -134,8 +134,8 @@ func (s *Service) ownerConversationTools(ctx context.Context, machine, session s
 		names = append(names, hometerm.ToolName)
 	}
 	start, starting, _ := s.startingToolCatalog(ctx, machine, session)
-	if _, ok := s.ext.(exttools.TaskOfferReader); ok && (!starting || start.Space == "") &&
-		(s.extensionDiscoveryCaller(ctx, machine, session) || starting && start.Owner && s.extensionDiscoveryScope(ctx, machine, session)) {
+	if _, ok := s.ext.(exttools.TaskOfferReader); ok && (!starting || start.Space() == "") &&
+		(s.extensionDiscoveryCaller(ctx, machine, session) || starting && start.Owner() && s.extensionDiscoveryScope(ctx, machine, session)) {
 		names = append(names, exttools.DiscoverTool)
 	}
 	return localizedMCPTools(toolsNamed(names), s.toolLanguage(ctx))
@@ -158,7 +158,7 @@ func (s *Service) extensionDiscoveryCaller(ctx context.Context, machine, session
 func (s *Service) homeTerminalListed(ctx context.Context, machine, session string) bool {
 	_, guest, err := s.guestOf(ctx, machine, session)
 	start, starting, _ := s.startingToolCatalog(ctx, machine, session)
-	return session != "" && err == nil && !guest && ctx.Value(asideCallerKey{}) == nil && (starting && start.Owner || s.userOpened(ctx, session))
+	return session != "" && err == nil && !guest && ctx.Value(asideCallerKey{}) == nil && (starting && start.Owner() || s.userOpened(ctx, session))
 }
 
 // Discovery with a cursor must distinguish a denied/empty list from a failed state read. Otherwise the failed list is cached until an unrelated link changes.

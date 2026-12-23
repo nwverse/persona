@@ -26,7 +26,7 @@ func TestStartsLifecycleAndConcurrency(t *testing.T) {
 	if sp, known, amb := s.Space("mac", "s1"); sp != "" || !known || amb {
 		t.Fatalf("Space(mac, s1) = (%q, %v, %v), want ('', true, false)", sp, known, amb)
 	}
-	end2 := s.Begin("mac", "s2", sessionauth.StartCatalog{Space: identity.SpaceHealth})
+	end2 := s.Begin("mac", "s2", sessionauth.NewStartCatalog(identity.SpaceHealth, "", false, false))
 	if _, known, amb := s.Space("mac", ""); known || !amb {
 		t.Fatalf("concurrent spaces should be ambiguous: known=%v amb=%v", known, amb)
 	}
@@ -66,8 +66,8 @@ func TestStartsLifecycleAndConcurrency(t *testing.T) {
 
 func TestStartsCatalog(t *testing.T) {
 	var starts sessionauth.Starts
-	owner := sessionauth.StartCatalog{Space: "work", Origin: "user", Owner: true}
-	routine := sessionauth.StartCatalog{Space: "work", Origin: "task"}
+	owner := sessionauth.NewStartCatalog("work", "user", true, false)
+	routine := sessionauth.NewStartCatalog("work", "task", false, false)
 	check := func(id string, want sessionauth.StartCatalog, wantKnown, wantPending bool) {
 		t.Helper()
 		if got, known, pending := starts.Catalog("mac", id); got != want || known != wantKnown || pending != wantPending {

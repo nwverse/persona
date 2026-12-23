@@ -35,9 +35,19 @@ type Starts struct {
 
 // StartCatalog holds the manager's facts about a start for tool listing.
 type StartCatalog struct {
-	Space, Origin  string
-	Owner, Outward bool
+	space, origin  string
+	owner, outward bool
 }
+
+// NewStartCatalog records the listing facts known before a conversation starts.
+func NewStartCatalog(space, origin string, owner, outward bool) StartCatalog {
+	return StartCatalog{space: space, origin: origin, owner: owner, outward: outward}
+}
+
+func (c StartCatalog) Space() string  { return c.space }
+func (c StartCatalog) Origin() string { return c.origin }
+func (c StartCatalog) Owner() bool    { return c.owner }
+func (c StartCatalog) Outward() bool  { return c.outward }
 
 type pendingStart struct {
 	session string
@@ -166,20 +176,20 @@ func (b *Starts) Space(machine, sessionID string) (space string, known, ambiguou
 	matched := false
 	for start := range b.starts[machine] {
 		if sessionID != "" && start.session == sessionID {
-			if matched && space != start.catalog.Space {
+			if matched && space != start.catalog.space {
 				return "", false, true
 			}
-			space, matched = start.catalog.Space, true
+			space, matched = start.catalog.space, true
 		}
 	}
 	if matched {
 		return space, true, false
 	}
 	for start := range b.starts[machine] {
-		if known && space != start.catalog.Space {
+		if known && space != start.catalog.space {
 			return "", false, true
 		}
-		space, known = start.catalog.Space, true
+		space, known = start.catalog.space, true
 	}
 	return space, known, false
 }
@@ -207,7 +217,7 @@ func (b *Starts) Catalog(machine, sessionID string) (catalog StartCatalog, known
 	if match == nil {
 		return StartCatalog{}, false, pending
 	}
-	if match.catalog.Origin == "" {
+	if match.catalog.origin == "" {
 		return StartCatalog{}, false, true
 	}
 	return match.catalog, true, true
