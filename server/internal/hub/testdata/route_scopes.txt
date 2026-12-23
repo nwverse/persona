@@ -74,6 +74,7 @@ extensions.call:{id} /api/v1/extensions/{id}/
 -                    DELETE /api/v1/admin/peers/{hub_id}
 -                    DELETE /api/v1/admin/shares/{share_id}
 -                    DELETE /api/v1/admin/usage-sources/{id}
+-                    DELETE /api/v1/admin/webauthn/credentials/{id}
 -                    DELETE /api/v1/agent-shares/{share_id}
 -                    DELETE /api/v1/agents/sessions/{id}/messages/{clientId}
 -                    DELETE /api/v1/artifacts/{id}
@@ -223,6 +224,7 @@ todos.write          DELETE /api/v1/todos/{id}/spaces/{mid}/{space...}
 -                    GET /api/v1/admin/state
 -                    GET /api/v1/admin/tls/status
 -                    GET /api/v1/admin/usage-sources
+-                    GET /api/v1/admin/webauthn/credentials
 -                    GET /api/v1/agent-shares
 -                    GET /api/v1/agent-shares/{share_id}
 -                    GET /api/v1/agent-shares/{share_id}/messages
@@ -713,6 +715,7 @@ agents.read          GET /api/v1/sessions/{mid}/{sid}/swarm
 -                    GET /api/v1/settings/account-language
 -                    GET /api/v1/settings/collab
 -                    GET /api/v1/settings/collab/lark
+-                    GET /api/v1/settings/device-prefs
 -                    GET /api/v1/settings/fleet-autonomy
 -                    GET /api/v1/settings/inbox-twin
 -                    GET /api/v1/settings/spending-cap
@@ -875,6 +878,10 @@ todos.write          PATCH /api/v1/todos/{id}
 -                    POST /api/v1/admin/tls/rotate
 -                    POST /api/v1/admin/usage-sources
 -                    POST /api/v1/admin/usage-sources/test
+-                    POST /api/v1/admin/webauthn/login/begin
+-                    POST /api/v1/admin/webauthn/login/finish
+-                    POST /api/v1/admin/webauthn/register/begin
+-                    POST /api/v1/admin/webauthn/register/finish
 -                    POST /api/v1/agent-shares
 -                    POST /api/v1/agent-shares/{share_id}/link
 -                    POST /api/v1/agents/sessions/{id}/hide
@@ -1322,6 +1329,7 @@ agents.control       POST /api/v1/sessions/{mid}/{sid}/seen
 -                    POST /api/v1/sessions/{mid}/{sid}/unarchive
 -                    POST /api/v1/sessions/{mid}/{sid}/unread-delivery
 agents.control       POST /api/v1/sessions/{mid}/{sid}/unread-promote
+-                    POST /api/v1/settings/device-prefs
 -                    POST /api/v1/settings/spending-cap/reset
 -                    POST /api/v1/skills/import
 -                    POST /api/v1/subscriptions
@@ -1346,6 +1354,7 @@ todos.write          POST /api/v1/tasks/from-source
 -                    POST /api/v1/tasks/{id}/backend-workspace/cleanup
 -                    POST /api/v1/tasks/{id}/backend-workspace/prepare
 -                    POST /api/v1/tasks/{id}/backend-workspace/start
+-                    POST /api/v1/tasks/{id}/cancel
 -                    POST /api/v1/tasks/{id}/condition/evaluate
 -                    POST /api/v1/tasks/{id}/decision-dismiss
 -                    POST /api/v1/tasks/{id}/decision-undo-dismiss
@@ -1393,6 +1402,7 @@ todos.write          POST /api/v1/todos/from-source
 -                    POST /api/v1/todos/{id}/backend-workspace/start
 -                    POST /api/v1/todos/{id}/blockers
 -                    POST /api/v1/todos/{id}/blockers/{blockerId}/satisfy
+-                    POST /api/v1/todos/{id}/cancel
 -                    POST /api/v1/todos/{id}/condition/evaluate
 -                    POST /api/v1/todos/{id}/decision-dismiss
 -                    POST /api/v1/todos/{id}/decision-undo-dismiss

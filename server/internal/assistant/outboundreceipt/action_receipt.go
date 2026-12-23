@@ -382,6 +382,7 @@ type ActionReceipt struct {
 	createdAt           time.Time
 	updatedAt           time.Time
 	breakerAccounted    bool
+	cliObserveClaimed   bool
 }
 
 func (r ActionReceipt) ActionID() string                     { return r.actionToken }
@@ -409,6 +410,7 @@ func (r ActionReceipt) SentPayloadHash() string          { return r.sentPayloadH
 func (r ActionReceipt) PlatformOutcome() PlatformOutcome { return r.platformOutcome }
 func (r ActionReceipt) CreatedAt() time.Time             { return r.createdAt }
 func (r ActionReceipt) UpdatedAt() time.Time             { return r.updatedAt }
+func (r ActionReceipt) BreakerAccounted() bool           { return r.breakerAccounted }
 
 type actionReceiptSnapshot struct {
 	Action              string   `json:"action_id"`
@@ -476,6 +478,14 @@ func (s CoverageSnapshot) PaidModelCalls() int        { return s.paidModelCalls 
 func (s CoverageSnapshot) RenderedComposedCount() int { return s.renderedComposedCount }
 func (s CoverageSnapshot) PaidZeroRenderCount() int   { return s.paidZeroRenderCount }
 func (s CoverageSnapshot) BreakerState() BreakerState { return s.breakerState }
+
+// CoverageRatio returns CoveredCount / TotalEligibleExternal, or 0 when TotalEligibleExternal <= 0.
+func (s CoverageSnapshot) CoverageRatio() float64 {
+	if s.totalEligibleExternal <= 0 {
+		return 0
+	}
+	return float64(s.coveredCount) / float64(s.totalEligibleExternal)
+}
 
 // --- Bounded Ring Ledger + Paid-Gen-Zero-Render Auto Circuit Breaker ---
 
@@ -730,7 +740,7 @@ func (l *ActionLedger) AllowPaidGeneration(actionID string, now time.Time) bool 
 	case BreakerClosed:
 		allowed = true
 	case BreakerOpen:
-		if now.Before(l.openUntil) {
+		if now.Before(l.openUntil) || !l.canAdmitHalfOpenProbeLocked(id) {
 			allowed = false
 		} else {
 			l.breakerState = BreakerHalfOpen
@@ -752,6 +762,8 @@ func (l *ActionLedger) AllowPaidGeneration(actionID string, now time.Time) bool 
 			logf = l.logf
 			warnMsg = "outboundreceipt: half-open probe timed out after %s; breaker re-opened for %s"
 			warnArgs = []any{l.probeTTL, l.cooldown}
+			allowed = false
+		} else if !l.canAdmitHalfOpenProbeLocked(id) {
 			allowed = false
 		} else {
 			l.probeInFlight = true
@@ -786,7 +798,7 @@ func (l *ActionLedger) ReleaseProbe(actionID string, countFailure bool) {
 
 	l.mu.Lock()
 	if !countFailure {
-		if l.breakerState == BreakerHalfOpen && l.probeInFlight && (l.probeAction == "" || l.probeAction == id) {
+		if l.breakerState == BreakerHalfOpen && l.probeInFlight && l.probeAction != "" && l.probeAction == id {
 			l.probeInFlight = false
 			l.probeAction = ""
 			l.probeDeadline = time.Time{}
@@ -818,7 +830,21 @@ func (l *ActionLedger) ReleaseProbe(actionID string, countFailure bool) {
 	}
 }
 
-// RecordModelCall stamps model call metrics, candidate hash, airlock outcome, and pre-send warnings.
+func stampModelCallLocked(rec *ActionReceipt, call ModelCallRecord, now time.Time) {
+	rec.modelCalled = call.modelCalled
+	rec.modelName = call.modelName
+	rec.inputTokens = call.inputTokens
+	rec.outputTokens = call.outputTokens
+	rec.latencyMS = call.latencyMS
+	rec.callOutcome = call.callOutcome
+	rec.candidateHash = call.candidateHash
+	rec.airlockOutcome = call.airlockOutcome
+	rec.preSendWarnings = slices.Clone(call.preSendWarnings)
+	rec.updatedAt = now
+}
+
+// RecordModelCall stamps model call metrics, candidate hash, airlock outcome, and pre-send warnings,
+// and accounts enforced call/airlock failures against the paid-gen-zero-render circuit breaker.
 func (l *ActionLedger) RecordModelCall(actionID string, call ModelCallRecord) {
 	if l == nil || strings.TrimSpace(actionID) == "" {
 		return
@@ -832,16 +858,7 @@ func (l *ActionLedger) RecordModelCall(actionID string, call ModelCallRecord) {
 	l.mu.Lock()
 	rec := l.ensureLocked(id, now)
 	if rec != nil {
-		rec.modelCalled = call.modelCalled
-		rec.modelName = call.modelName
-		rec.inputTokens = call.inputTokens
-		rec.outputTokens = call.outputTokens
-		rec.latencyMS = call.latencyMS
-		rec.callOutcome = call.callOutcome
-		rec.candidateHash = call.candidateHash
-		rec.airlockOutcome = call.airlockOutcome
-		rec.preSendWarnings = slices.Clone(call.preSendWarnings)
-		rec.updatedAt = now
+		stampModelCallLocked(rec, call, now)
 		if rec.modelCalled && !rec.breakerAccounted && (rec.callOutcome != CallOK || rec.airlockOutcome != AirlockPassed) {
 			logf, warnMsg, warnArgs = l.accountBreakerLocked(id, false, now)
 			rec.breakerAccounted = true
@@ -852,6 +869,23 @@ func (l *ActionLedger) RecordModelCall(actionID string, call ModelCallRecord) {
 	if logf != nil && warnMsg != "" {
 		logf(warnMsg, warnArgs...)
 	}
+}
+
+// RecordShadowModelCall stamps shadow model call telemetry onto the receipt without accounting
+// against the shared paid-gen-zero-render breaker or inflating PaidZeroRenderCount. Shadow
+// failures therefore never brick shadow-only deployments or knock out live enforced traffic.
+func (l *ActionLedger) RecordShadowModelCall(actionID string, call ModelCallRecord) {
+	if l == nil || strings.TrimSpace(actionID) == "" {
+		return
+	}
+	id := strings.TrimSpace(actionID)
+	now := l.nowTime()
+
+	l.mu.Lock()
+	if rec := l.ensureLocked(id, now); rec != nil {
+		stampModelCallLocked(rec, call, now)
+	}
+	l.mu.Unlock()
 }
 
 // RecordRenderedCard stamps the actual announced card hash ONLY from the card/suggestion publisher.
@@ -981,6 +1015,60 @@ func (l *ActionLedger) RecordPlatformOutcome(actionID string, outcome PlatformOu
 	rec.updatedAt = now
 }
 
+// ClaimCLIObserve atomically verifies and claims a single-use CLI observe receipt for actionID.
+// It returns true only when actionID exists, is covered by Core's primitive, has not already been
+// claimed by an earlier CLI observe event, matches matchChannel, was not declined/withdrawn/expired,
+// and has an eligible platform outcome (PlatformNone strictly when allowAlreadySent is false;
+// PlatformNone or PlatformSent when allowAlreadySent is true). On success it marks the receipt
+// claimed and transitions PlatformNone to PlatformSent under a single lock.
+func (l *ActionLedger) ClaimCLIObserve(actionID string, allowAlreadySent bool, matchChannel func(string) bool) bool {
+	if l == nil || matchChannel == nil {
+		return false
+	}
+	id := strings.TrimSpace(actionID)
+	if id == "" {
+		return false
+	}
+	now := l.nowTime()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	idx, ok := l.index[id]
+	if !ok {
+		return false
+	}
+	rec := &l.slots[idx]
+	if !rec.coveredByPrimitive || rec.cliObserveClaimed || !matchChannel(rec.channel) {
+		return false
+	}
+	switch rec.userResolution {
+	case ResolutionDeclined, ResolutionWithdrawn, ResolutionExpired:
+		return false
+	}
+	switch rec.platformOutcome {
+	case PlatformNone:
+		rec.platformOutcome = PlatformSent
+	case PlatformSent:
+		if !allowAlreadySent {
+			return false
+		}
+	default:
+		return false
+	}
+	rec.cliObserveClaimed = true
+	rec.updatedAt = now
+	return true
+}
+
+func (l *ActionLedger) canAdmitHalfOpenProbeLocked(id string) bool {
+	if id == "" {
+		return false
+	}
+	if idx, ok := l.index[id]; ok && l.slots[idx].breakerAccounted {
+		return false
+	}
+	return true
+}
+
 func (l *ActionLedger) RecordUncoveredBypass(actionID, channel, origin string, audience RecipientAudience, approvedPayloadHash, sentPayloadHash string) string {
 	id := l.BeginAction(actionID, channel, origin, audience, false, EligibilitySkippedOther)
 	l.RecordPlatformOutcome(id, PlatformUncoveredBypass, approvedPayloadHash, sentPayloadHash)
@@ -1000,6 +1088,16 @@ func (l *ActionLedger) Get(actionID string) (ActionReceipt, bool) {
 	cp := l.slots[idx]
 	cp.preSendWarnings = slices.Clone(cp.preSendWarnings)
 	return cp, true
+}
+
+// BreakerState returns the current paid-gen-zero-render breaker state without mutating probe slots.
+func (l *ActionLedger) BreakerState() BreakerState {
+	if l == nil {
+		return BreakerClosed
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.breakerState
 }
 
 func (l *ActionLedger) CoverageSnapshot() CoverageSnapshot {
@@ -1053,7 +1151,9 @@ func (l *ActionLedger) accountBreakerLocked(actionID string, adopted bool, now t
 		return nil, "", nil
 	case BreakerHalfOpen:
 		// Only the bound half-open probe may transition the breaker out of HalfOpen.
-		if l.probeAction != "" && actionID != l.probeAction {
+		// If no probe is currently bound (e.g., after ReleaseProbe(id, false) on owner
+		// withdrawal), unrelated in-flight completions must not close or re-open it.
+		if !l.probeInFlight || l.probeAction == "" || actionID != l.probeAction {
 			return nil, "", nil
 		}
 		l.probeInFlight = false
