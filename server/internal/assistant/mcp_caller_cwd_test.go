@@ -212,7 +212,7 @@ func TestSpaceToolsDiscoveryKeepsListAndCursorOnSameSnapshot(t *testing.T) {
 func TestHomeTerminalReadListingAndGate(t *testing.T) {
 	ctx := context.Background()
 	s, hub, _ := spaceMDService(t)
-	const sid, text = "00000000-0000-4000-8000-000000000125", "why did make fail?"
+	const sid, asideID, text = "00000000-0000-4000-8000-000000000125", "aside-1", "why did make fail?"
 	hub.mu.Lock()
 	hub.devices[0].Reachable = true // its terminals are read only on a computer reachable now
 	hub.mu.Unlock()
@@ -231,24 +231,23 @@ func TestHomeTerminalReadListingAndGate(t *testing.T) {
 		return toolListed(tools, hometerm.ToolName)
 	}
 	var first map[string]any
+	startingID := sid
 	s.hub = &hubOver{Hub: hub, deviceCall: func(ctx context.Context, p DeviceCall) (json.RawMessage, error) {
 		if p.Method != DeviceAssistantSend || first != nil {
 			return hub.DeviceCall(ctx, p)
 		}
-		first = discover(context.Background(), sid, "")
-		return json.Marshal(map[string]any{"session_id": sid})
+		first = discover(context.Background(), startingID, "")
+		return json.Marshal(map[string]any{"session_id": startingID})
 	}}
 	if _, err := s.Start(ctx, StartParams{Text: text, Human: true}); err != nil || !listed(first) ||
 		discover(unchanged, sid, first["revision"])["unchanged"] != true || !toolListed(s.ToolsFor(ctx, "server", sid), hometerm.ToolName) {
 		t.Fatalf("start: %v; first list %v", err, first)
 	}
-	finish := s.startingAssistants.BeginAside("server", sid)
-	aside := discover(context.WithValue(ctx, toolSetKey{}, "aside"), "aside-1", "")
-	s.originSet(ctx, "server", "aside-1", OriginAside, sid, "")
-	finish()
-	if after := discover(ctx, "aside-1", ""); aside["tools"] == nil || listed(aside) || after["tools"] == nil || listed(after) ||
-		guardDiscoveryCursorForTest(s, ctx, "server", "aside-1", true, "") == guardDiscoveryCursorForTest(s, ctx, "server", sid, true, "") {
-		t.Fatalf("an aside: while starting %v, then %v", aside, after)
+	startingID, first = asideID, nil
+	_, err := s.Start(ctx, StartParams{Text: text, Origin: OriginAside, OriginRef: sid, Untitled: true})
+	if after := discover(ctx, asideID, ""); err != nil || first["tools"] == nil || listed(first) || after["tools"] == nil || listed(after) ||
+		discover(unchanged, asideID, first["revision"])["unchanged"] != true {
+		t.Fatalf("an aside: %v; while starting %v, then %v", err, first, after)
 	}
 
 	reads := 0
@@ -276,5 +275,5 @@ func TestHomeTerminalReadListingAndGate(t *testing.T) {
 	}
 	attestScheduleOwnerTurn(t, s, hub, "server", sid, "and now?")
 	read(sid, true)
-	read("aside-1", false) // on its source's vouched turn: the aside's own is what counts, and #24424 serves no aside
+	read(asideID, false) // on its source's vouched turn: the aside's own is what counts, and #24424 serves no aside
 }

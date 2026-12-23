@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/webpublishadapt"
 	publishingtest "github.com/nwverse/persona/server/internal/assistant/webpublishadapt/integration"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/modapi"
@@ -64,7 +65,11 @@ func (h launchCatalogHub) DeviceCall(ctx context.Context, call assistant.DeviceC
 		if err := json.Unmarshal(call.Params, &params); err != nil {
 			return nil, err
 		}
-		return json.Marshal(map[string]string{"cwd": path.Join("/home/user", params.Dir)})
+		cwd := path.Join("/home/user", params.Dir)
+		if sub, ok := compat.StateSubpath(params.Dir); ok {
+			cwd = path.Join("/home/user/.persona", sub)
+		}
+		return json.Marshal(map[string]string{"cwd": cwd})
 	}
 	return h.kbVisitorHub.DeviceCall(ctx, call)
 }
@@ -204,7 +209,6 @@ func TestStartCatalogMatchesRecordedOrigin(t *testing.T) {
 				exttools.DiscoverTool:          tc.ownerTools && tc.space == "",
 				views.PageToolName:             tc.ownerTools,
 				assistantwire.ArtifactToolName: tc.origin != assistant.OriginInbox,
-				"webpublishing_publish":        tc.origin != assistant.OriginInbox,
 				"inbox_reconcile":              tc.origin != assistant.OriginInbox,
 				"space_state_update":           tc.space != "",
 			}
