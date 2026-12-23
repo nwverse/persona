@@ -20,9 +20,10 @@ import (
 
 // Extension KB read RPCs (kb.list, kb.get, kb.recent, kb.day, kb.search, kb.bodyless_items via extmgr.kbAsk) share
 // one bounded short-TTL, mutation-version-invalidated LRU cache, singleflight coalescing, and cooperative #39089
-// backpressure gate. Foreground user calls (empty EntriesReader) bypass this cache and continue to mark interactive
-// priority; extension reads never falsely trip foreground activity and yield when foreground search or host pressure
-// is active.
+// backpressure gate. In-process Store writes bump MutationVersion for immediate invalidation; any external filesystem
+// edits expire within kbExtReadCacheTTL (5s). Foreground user calls (empty EntriesReader) bypass this cache and
+// continue to mark interactive priority; extension reads never falsely trip foreground activity and yield when
+// foreground search or host pressure is active.
 
 const (
 	kbExtReadCacheTTL        = 5 * time.Second
@@ -298,6 +299,7 @@ func docGrantCacheKey(grant DocGrant) (uint8, bool) {
 
 // doExtRead runs an extension read RPC through the short-TTL mutation-version cache, singleflight coalescing, and
 // #39089 backpressure gate. Foreground calls (empty EntriesReader) run directly without touching this cache.
+// The reader's DocGrant is sampled once per call and passed into run so cache keys and returned visibility always match.
 func doExtRead[T any](
 	c *Component,
 	ctx context.Context,
@@ -306,20 +308,21 @@ func doExtRead[T any](
 	paramsKey string,
 	clone func(*T) *T,
 	cost func(*T) int64,
-	run func(context.Context) (*T, error),
+	run func(context.Context, DocGrant) (*T, error),
 ) (*T, error) {
 	reader := strings.TrimSpace(assistantwire.EntriesReader(ctx))
 	if reader == "" {
-		return run(ctx)
+		return run(ctx, nil)
 	}
-	grantMask, cacheable := docGrantCacheKey(c.kbRPCReaderGrant(ctx))
+	grant := c.kbRPCReaderGrant(ctx)
+	grantMask, cacheable := docGrantCacheKey(grant)
 	if !cacheable {
 		release, err := c.acquireExtReadGate(ctx, e)
 		if err != nil {
 			return nil, kbRPCError(err)
 		}
 		defer release()
-		return run(ctx)
+		return run(ctx, grant)
 	}
 	r := &c.extReads
 	key := kbExtReadKey{
@@ -368,27 +371,37 @@ func doExtRead[T any](
 
 		r.misses.Add(1)
 		res, err := func() (*T, error) {
+			completed := false
+			defer func() {
+				if !completed {
+					flight.err = errors.New("kb extension read failed unexpectedly")
+				}
+				r.mu.Lock()
+				delete(r.inFlight, fk)
+				r.mu.Unlock()
+				close(flight.done)
+			}()
 			release, gateErr := c.acquireExtReadGate(ctx, e)
 			if gateErr != nil {
-				return nil, kbRPCError(gateErr)
+				completed = true
+				flight.err = kbRPCError(gateErr)
+				return nil, flight.err
 			}
 			defer release()
-			return run(ctx)
-		}()
-
-		var shared *T
-		if err == nil && res != nil {
-			shared = clone(res)
-			if e.Store.MutationVersion() == curVer {
-				r.put(key, curVer, r.now().Add(r.cacheTTL()), cost(shared), shared)
+			out, runErr := run(ctx, grant)
+			var shared *T
+			if runErr == nil && out != nil {
+				shared = clone(out)
+				curMask, curCacheable := docGrantCacheKey(c.kbRPCReaderGrant(ctx))
+				if curCacheable && curMask == grantMask && e.Store.MutationVersion() == curVer {
+					r.put(key, curVer, r.now().Add(r.cacheTTL()), cost(shared), shared)
+				}
 			}
-		}
-		flight.value = shared
-		flight.err = err
-		r.mu.Lock()
-		delete(r.inFlight, fk)
-		r.mu.Unlock()
-		close(flight.done)
+			flight.value = shared
+			flight.err = runErr
+			completed = true
+			return out, runErr
+		}()
 
 		if err != nil {
 			return nil, err

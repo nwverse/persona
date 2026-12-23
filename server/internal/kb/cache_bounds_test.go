@@ -2,6 +2,7 @@ package kb
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,7 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/kbwire"
 )
 
-func TestFindCacheTextByteLevelLRUEvictionAndConcurrency(t *testing.T) {
+func TestFindCacheTextScanResistantBoundAndConcurrency(t *testing.T) {
 	st, err := NewStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -45,24 +46,18 @@ func TestFindCacheTextByteLevelLRUEvictionAndConcurrency(t *testing.T) {
 	}
 	singleCost := int64(firstText.cost())
 	limit := singleCost*2 + singleCost/2
-	e.SetFindCacheLimits(limit, defaultFindDirCacheBytes, defaultFindKnownCacheBytes)
+	e.SetFindCacheLimits(limit, defaultFindKnownCacheBytes)
 
-	// Load file 1 -> cache holds [1, 0].
+	// Load file 1 -> cache holds [0, 1] and is now full for another entry of singleCost.
 	if _, _, ok := e.find.text(paths[1], 1); !ok {
 		t.Fatal("failed to read file 1")
 	}
-	// Re-touch file 0 -> LRU order is now [0 (MRU), 1 (LRU)].
-	readsBefore := e.find.reads.Load()
-	if _, _, ok := e.find.text(paths[0], 2); !ok {
-		t.Fatal("failed to re-read file 0")
-	}
-	if e.find.reads.Load() != readsBefore {
-		t.Fatal("expected cache hit on file 0")
-	}
-
-	// Load file 2 -> must evict file 1 (LRU) and keep file 0 (MRU).
-	if _, _, ok := e.find.text(paths[2], 3); !ok {
+	// Scanning file 2 and file 3 must not evict already-cached files 0 and 1 (scan-resistant admit-until-full).
+	if _, _, ok := e.find.text(paths[2], 2); !ok {
 		t.Fatal("failed to read file 2")
+	}
+	if _, _, ok := e.find.text(paths[3], 2); !ok {
+		t.Fatal("failed to read file 3")
 	}
 	e.find.mu.Lock()
 	_, has0 := e.find.texts[paths[0]]
@@ -70,14 +65,33 @@ func TestFindCacheTextByteLevelLRUEvictionAndConcurrency(t *testing.T) {
 	_, has2 := e.find.texts[paths[2]]
 	curBytes := int64(e.find.bytes)
 	e.find.mu.Unlock()
-	if !has0 || has1 || !has2 {
-		t.Fatalf("unexpected LRU state: has0=%v has1=%v has2=%v", has0, has1, has2)
+	if !has0 || !has1 || has2 {
+		t.Fatalf("expected scan-resistant retention of [0,1] without admitting 2: has0=%v has1=%v has2=%v", has0, has1, has2)
 	}
 	if curBytes > limit {
 		t.Fatalf("text cache bytes %d exceeded cap %d", curBytes, limit)
 	}
 
+	// Re-reading file 0 hits cache without disk read.
+	readsBefore := e.find.reads.Load()
+	if _, _, ok := e.find.text(paths[0], 3); !ok {
+		t.Fatal("failed to re-read file 0")
+	}
+	if e.find.reads.Load() != readsBefore {
+		t.Fatal("expected cache hit on file 0")
+	}
+
+	// Lowering the cap trims cached bytes immediately.
+	e.SetFindCacheLimits(singleCost, defaultFindKnownCacheBytes)
+	e.find.mu.Lock()
+	trimmedBytes := int64(e.find.bytes)
+	e.find.mu.Unlock()
+	if trimmedBytes > singleCost {
+		t.Fatalf("trimmed text cache bytes %d exceeded new cap %d", trimmedBytes, singleCost)
+	}
+
 	// Concurrent readers under tight byte limit remain race-free and stay within budget.
+	e.SetFindCacheLimits(limit, defaultFindKnownCacheBytes)
 	var wg sync.WaitGroup
 	for g := range 8 {
 		wg.Add(1)
@@ -100,7 +114,7 @@ func TestFindCacheTextByteLevelLRUEvictionAndConcurrency(t *testing.T) {
 	}
 }
 
-func TestFindCacheDirAndKnownByteBounds(t *testing.T) {
+func TestFindCacheDirsNoThrashingAndKnownSafetyCap(t *testing.T) {
 	st, err := NewStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -120,26 +134,49 @@ func TestFindCacheDirAndKnownByteBounds(t *testing.T) {
 	}
 	e := &Engine{Store: st}
 
-	// Tight dir and known caps must keep live cache bytes bounded while Find still returns complete results.
-	const dirLimit int64 = 2048
-	const knownLimit int64 = 512
-	e.SetFindCacheLimits(defaultFindKnownCacheBytes, dirLimit, knownLimit)
+	// Default caps retain both directory listings and known entries across repeated walks without thrashing.
+	if results := e.Find("shared-token", 50); len(results) != 12 {
+		t.Fatalf("first Find returned %d results, want 12", len(results))
+	}
+	dirReadsAfterFirst := e.find.dirReads.Load()
+	if dirReadsAfterFirst == 0 {
+		t.Fatal("expected initial Find to read directories")
+	}
+	e.find.mu.Lock()
+	retainedKnown := e.find.known != nil
+	e.find.mu.Unlock()
+	if !retainedKnown || e.find.knownOverBudget.Load() != 0 {
+		t.Fatalf("expected default cap to retain known map without over-budget drops: retained=%v overBudget=%d",
+			retainedKnown, e.find.knownOverBudget.Load())
+	}
 
-	results := e.Find("shared-token", 50)
-	if len(results) != 12 {
-		t.Fatalf("Find returned %d results, want 12", len(results))
+	if results := e.Find("shared-token", 50); len(results) != 12 {
+		t.Fatalf("second Find returned %d results, want 12", len(results))
+	}
+	if got := e.find.dirReads.Load(); got != dirReadsAfterFirst {
+		t.Fatalf("second steady-state Find re-read directories: before=%d after=%d", dirReadsAfterFirst, got)
 	}
 	e.find.walkMu.Lock()
-	dirBytes := e.find.dirBytes
+	walked := e.find.walked
 	e.find.walkMu.Unlock()
-	if dirBytes > dirLimit {
-		t.Fatalf("dir cache bytes %d exceeded cap %d", dirBytes, dirLimit)
+	if !walked {
+		t.Fatal("expected steady-state walk to remain cached (walked=true)")
+	}
+
+	// An explicitly tightened known safety cap skips retaining an oversized known map and records the counter.
+	const knownLimit int64 = 512
+	e.SetFindCacheLimits(int64(findCacheBytes), knownLimit)
+	if results := e.Find("shared-token", 50); len(results) != 12 {
+		t.Fatalf("tight-cap Find returned %d results, want 12", len(results))
 	}
 	e.find.mu.Lock()
 	known := e.find.known
 	e.find.mu.Unlock()
 	if known != nil {
 		t.Fatalf("expected oversized known map not to be retained under cap %d", knownLimit)
+	}
+	if e.find.knownOverBudget.Load() == 0 {
+		t.Fatal("expected knownOverBudget counter to increment when known map exceeded cap")
 	}
 }
 
@@ -335,15 +372,115 @@ func BenchmarkChatFactsVsFullChatClone(b *testing.B) {
 	})
 }
 
+func TestEntryIndexCatalogRefreshesWhenOmittedUnderTightCap(t *testing.T) {
+	e := testEngine(t, nil)
+	s := e.Store
+	now := time.Now().UTC().Truncate(time.Second)
+
+	// Create enough chats so the shared catalog snapshot exceeds maxBytes/2 while the project row itself still fits.
+	const url = "https://example.com/org/repo/pull/77"
+	for i := range 25 {
+		cid := fmt.Sprintf("chat-%02d", i)
+		c := &Chat{ID: cid, Source: "chat", SourceID: cid, Kind: "group", Name: cid}
+		if i == 0 {
+			c.Kind = "pr"
+			c.SourceURL = url
+			c.State = "open"
+			c.StateAt = now
+		}
+		if err := s.PutChat(c); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.PutProject(&Project{
+		Slug:       "proj-cat",
+		Name:       "Catalog Project",
+		SourceURLs: []string{url},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Set a cap large enough for the single project row (~1.5 KiB) but smaller than 2*catalog (~6 KiB).
+	s.SetEntryIndexCacheBytes(2400)
+	page1, _, _, err := e.ListPage(context.Background(), KindProject, "", false, nil, time.Time{}, time.Time{}, 0, 10, nil)
+	if err != nil || len(page1) != 1 || len(page1[0].Sources) != 1 || page1[0].Sources[0].DeliveryState != "open" {
+		t.Fatalf("initial ListPage: %+v (%v)", page1, err)
+	}
+	s.metaMu.Lock()
+	catNil := s.projectList.catalog == nil
+	rowRetained := s.projectList.rows["proj-cat"] != nil
+	s.metaMu.Unlock()
+	if !catNil || !rowRetained {
+		t.Fatalf("expected catalog omitted and project row retained: catNil=%v rowRetained=%v", catNil, rowRetained)
+	}
+
+	// Update the unlinked PR chat to merged; ListPage must recompute the catalog-dependent project row.
+	if err := s.PutChat(&Chat{
+		ID:        "chat-00",
+		Source:    "chat",
+		SourceID:  "chat-00",
+		Kind:      "pr",
+		Name:      "chat-00",
+		SourceURL: url,
+		State:     "merged",
+		StateAt:   now.Add(time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	page2, _, _, err := e.ListPage(context.Background(), KindProject, "", false, nil, time.Time{}, time.Time{}, 0, 10, nil)
+	if err != nil || len(page2) != 1 || len(page2[0].Sources) != 1 || page2[0].Sources[0].DeliveryState != "merged" {
+		t.Fatalf("after catalog update ListPage served stale state: %+v (%v)", page2, err)
+	}
+}
+
+func TestStoreMutationVersionBumpsOnDirectWriters(t *testing.T) {
+	st, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+
+	v0 := st.MutationVersion()
+	if err := st.PutMomentPost(&MomentPost{
+		ID:     "post-old",
+		Author: "author",
+		Text:   "synthetic post",
+		At:     now.Add(-48 * time.Hour),
+	}, nil); err != nil {
+		t.Fatal(err)
+	}
+	v1 := st.MutationVersion()
+	if v1 <= v0 {
+		t.Fatalf("PutMomentPost did not bump MutationVersion: before=%d after=%d", v0, v1)
+	}
+
+	if pruned := st.PruneMoments(now); pruned != 1 {
+		t.Fatalf("PruneMoments removed %d, want 1", pruned)
+	}
+	v2 := st.MutationVersion()
+	if v2 <= v1 {
+		t.Fatalf("PruneMoments did not bump MutationVersion: before=%d after=%d", v1, v2)
+	}
+
+	// Rezone into a distinct timezone bumps MutationVersion.
+	if _, err := st.Rezone(time.FixedZone("UTC+2", 2*3600)); err != nil {
+		t.Fatal(err)
+	}
+	v3 := st.MutationVersion()
+	if v3 <= v2 {
+		t.Fatalf("Rezone did not bump MutationVersion: before=%d after=%d", v2, v3)
+	}
+}
+
 func TestDiskUseWithYieldStopsOnCancelAndInvokesYield(t *testing.T) {
 	dir := t.TempDir()
 	st, err := NewStore(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Create enough files to trigger diskUseCheckEvery at least once.
+	// Create enough files to trigger diskUseCheckEvery at least twice.
 	sub := filepath.Join(dir, "docs")
-	for i := range diskUseCheckEvery + 5 {
+	for i := range diskUseCheckEvery*2 + 5 {
 		if err := os.WriteFile(filepath.Join(sub, fmt.Sprintf("f-%04d.txt", i)), []byte("x"), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -353,7 +490,22 @@ func TestDiskUseWithYieldStopsOnCancelAndInvokesYield(t *testing.T) {
 		yieldCalls++
 		return nil
 	})
-	if err != nil || files <= 0 || index != 0 || yieldCalls == 0 {
+	if err != nil || files <= 0 || index != 0 || yieldCalls < 2 {
 		t.Fatalf("DiskUseWithYield: files=%d index=%d yieldCalls=%d err=%v", files, index, yieldCalls, err)
+	}
+
+	// Canceling the context during a yield stops the walk promptly with context.Canceled.
+	ctx, cancel := context.WithCancel(context.Background())
+	var canceledYields int
+	_, _, cancelErr := st.DiskUseWithYield(ctx, func(wctx context.Context) error {
+		canceledYields++
+		cancel()
+		return wctx.Err()
+	})
+	if !errors.Is(cancelErr, context.Canceled) {
+		t.Fatalf("canceled DiskUseWithYield err = %v, want context.Canceled", cancelErr)
+	}
+	if canceledYields != 1 {
+		t.Fatalf("canceled DiskUseWithYield continued past first yield: calls=%d", canceledYields)
 	}
 }

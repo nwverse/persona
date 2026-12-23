@@ -238,7 +238,7 @@ func TestKBExtReadSingleflightCoalescesAndRespectsBackpressure(t *testing.T) {
 			defer wg.Done()
 			res, err := doExtRead(s, ctx, e, "synthetic.read", "k=1",
 				cloneKBListResult, costKBListResult,
-				func(context.Context) (*assistantwire.KBListResult, error) {
+				func(context.Context, DocGrant) (*assistantwire.KBListResult, error) {
 					if execs.Add(1) == 1 {
 						close(started)
 					}
@@ -305,6 +305,167 @@ func TestKBExtReadCacheByteBoundEvictsLRU(t *testing.T) {
 	}
 	if _, ok := r.get(k3, 1, now); !ok {
 		t.Fatal("expected newly inserted entry k3 to remain cached")
+	}
+}
+
+func TestKBExtReadSingleflightPanicUnblocksWaiters(t *testing.T) {
+	f := newFakeHub()
+	f.grants = map[string]DocGrant{"ext-panic": docGrant{}}
+	s := kbServiceOn(t, f, newKBStore(), t.TempDir(), nil)
+	e := kbEng(t, s)
+
+	ctx := assistantwire.WithEntriesReader(context.Background(), "ext-panic")
+	leaderEntered := make(chan struct{})
+	waiterJoined := make(chan struct{}, 1)
+	s.extReads.onJoinFlight = func() {
+		select {
+		case waiterJoined <- struct{}{}:
+		default:
+		}
+	}
+	t.Cleanup(func() { s.extReads.onJoinFlight = nil })
+
+	leaderDone := make(chan any, 1)
+	go func() {
+		defer func() {
+			leaderDone <- recover()
+		}()
+		_, _ = doExtRead(s, ctx, e, "synthetic.panic", "k=p",
+			cloneKBListResult, costKBListResult,
+			func(context.Context, DocGrant) (*assistantwire.KBListResult, error) {
+				close(leaderEntered)
+				<-waiterJoined
+				panic("synthetic read panic")
+			})
+	}()
+
+	<-leaderEntered
+	waiterErr := make(chan error, 1)
+	go func() {
+		_, err := doExtRead(s, ctx, e, "synthetic.panic", "k=p",
+			cloneKBListResult, costKBListResult,
+			func(context.Context, DocGrant) (*assistantwire.KBListResult, error) {
+				return &assistantwire.KBListResult{Total: 1}, nil
+			})
+		waiterErr <- err
+	}()
+
+	select {
+	case rec := <-leaderDone:
+		if rec == nil {
+			t.Fatal("expected leader panic to propagate")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for leader panic")
+	}
+	select {
+	case err := <-waiterErr:
+		if err == nil {
+			t.Fatal("expected sibling waiter to receive an error after leader panic")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("sibling waiter hung after leader panic")
+	}
+
+	// Subsequent call must succeed because the panicked flight was removed from inFlight.
+	res, err := doExtRead(s, ctx, e, "synthetic.panic", "k=p",
+		cloneKBListResult, costKBListResult,
+		func(context.Context, DocGrant) (*assistantwire.KBListResult, error) {
+			return &assistantwire.KBListResult{Total: 42}, nil
+		})
+	if err != nil || res == nil || res.Total != 42 {
+		t.Fatalf("recovery call after panic failed: res=%+v err=%v", res, err)
+	}
+}
+
+func TestKBExtReadGrantChangeDuringRunSkipsStaleCache(t *testing.T) {
+	f := newFakeHub()
+	f.grants = map[string]DocGrant{"ext-grant": docGrant{categories: []string{"health"}}}
+	s := kbServiceOn(t, f, newKBStore(), t.TempDir(), nil)
+	e := kbEng(t, s)
+
+	ctx := assistantwire.WithEntriesReader(context.Background(), "ext-grant")
+	res, err := doExtRead(s, ctx, e, "synthetic.grant", "k=g",
+		cloneKBListResult, costKBListResult,
+		func(_ context.Context, grant DocGrant) (*assistantwire.KBListResult, error) {
+			if grant == nil || grant.Hides(true, "health") {
+				return nil, fmt.Errorf("expected initial health grant inside run")
+			}
+			// Revoke the extension's health grant mid-flight.
+			f.grants["ext-grant"] = docGrant{}
+			return &assistantwire.KBListResult{Total: 2}, nil
+		})
+	if err != nil || res.Total != 2 {
+		t.Fatalf("first call: res=%+v err=%v", res, err)
+	}
+
+	// Restore health grant: because the mid-flight revocation skipped caching, this must miss rather than serve stale.
+	f.grants["ext-grant"] = docGrant{categories: []string{"health"}}
+	missesBefore := s.extReads.misses.Load()
+	res2, err := doExtRead(s, ctx, e, "synthetic.grant", "k=g",
+		cloneKBListResult, costKBListResult,
+		func(context.Context, DocGrant) (*assistantwire.KBListResult, error) {
+			return &assistantwire.KBListResult{Total: 3}, nil
+		})
+	if err != nil || res2.Total != 3 || s.extReads.misses.Load() != missesBefore+1 {
+		t.Fatalf("post-revocation call unexpectedly hit stale cache: res=%+v misses=%d->%d err=%v",
+			res2, missesBefore, s.extReads.misses.Load(), err)
+	}
+}
+
+func TestKBExtReadSearchDoesNotStampForegroundActivity(t *testing.T) {
+	f := newFakeHub()
+	f.grants = map[string]DocGrant{"ext-search": docGrant{}}
+	s := kbServiceOn(t, f, newKBStore(), t.TempDir(), nil)
+	e := kbEng(t, s)
+
+	if err := e.Store.PutItem(&kb.Item{
+		Kind:  kb.KindDoc,
+		ID:    "doc-1",
+		Title: "Quarterly Roadmap Token",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := assistantwire.WithEntriesReader(context.Background(), "ext-search")
+	params := json.RawMessage(`{"query":"Roadmap","limit":10}`)
+
+	out1, ok, err := s.Request(ctx, assistantwire.MethodKBSearch, params)
+	if !ok || err != nil {
+		t.Fatalf("first kb.search: ok=%v err=%v", ok, err)
+	}
+	if len(out1.(assistantwire.KBSearchResult).Hits) == 0 {
+		t.Fatal("expected at least one search hit")
+	}
+	if !e.LastSearchAt().IsZero() {
+		t.Fatalf("extension kb.search stamped foreground LastSearchAt: %v", e.LastSearchAt())
+	}
+	if e.SearchActive() {
+		t.Fatal("extension kb.search left SearchActive=true")
+	}
+	s.kbPressure.mu.Lock()
+	fgAt := s.kbPressure.lastForeground
+	s.kbPressure.mu.Unlock()
+	if !fgAt.IsZero() {
+		t.Fatalf("extension kb.search stamped lastForeground: %v", fgAt)
+	}
+
+	// Second identical extension search hits cache.
+	hitsBefore := s.extReads.hits.Load()
+	out2, ok, err := s.Request(ctx, assistantwire.MethodKBSearch, params)
+	if !ok || err != nil || len(out2.(assistantwire.KBSearchResult).Hits) == 0 {
+		t.Fatalf("second kb.search: ok=%v err=%v out=%+v", ok, err, out2)
+	}
+	if s.extReads.hits.Load() != hitsBefore+1 {
+		t.Fatalf("expected kb.search cache hit: before=%d after=%d", hitsBefore, s.extReads.hits.Load())
+	}
+
+	// Foreground kb.search (empty EntriesReader) still stamps LastSearchAt.
+	if _, ok, err := s.Request(context.Background(), assistantwire.MethodKBSearch, params); !ok || err != nil {
+		t.Fatalf("foreground kb.search: ok=%v err=%v", ok, err)
+	}
+	if e.LastSearchAt().IsZero() {
+		t.Fatal("foreground kb.search did not stamp LastSearchAt")
 	}
 }
 

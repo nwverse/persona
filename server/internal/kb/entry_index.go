@@ -230,6 +230,10 @@ func (e *Engine) indexedEntries(ctx context.Context, kind string) ([]*Entry, err
 	var catalogChanged bool
 	if idx.catalog != nil {
 		catalog, catalogChanged = s.catalogVersion(ctx, idx.catalog)
+	} else {
+		// When the shared catalog snapshot was omitted or cleared under a tight byte cap,
+		// rows that depend on the catalog cannot be proven unchanged and must recompute.
+		catalogChanged = true
 	}
 	lookup := e.projectSourceLookup()
 	// Build replacements separately so a cancelled read never publishes a

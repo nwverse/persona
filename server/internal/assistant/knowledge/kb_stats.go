@@ -2,6 +2,7 @@ package knowledge
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"sync"
 	"time"
@@ -21,6 +22,9 @@ const (
 	kbStatsDiskEvery = 10 * time.Minute
 	// kbStatsDiskRetry is the cooldown before retrying a failed background disk walk.
 	kbStatsDiskRetry = 30 * time.Second
+	// kbStatsDiskMaxYield caps cumulative backpressure deferral per background disk walk so continuous foreground
+	// activity cannot starve disk measurement indefinitely.
+	kbStatsDiskMaxYield = 3 * time.Minute
 )
 
 // kbDiskUse holds the latest completed disk-use snapshot (kb.Store.DiskUseWithYield). mu is held only for O(1)
@@ -35,9 +39,10 @@ type kbDiskUse struct {
 	cancel       context.CancelFunc
 	done         chan struct{}
 
-	// Optional test hooks; nil in production.
+	// Optional test hooks; nil/0 in production.
 	measureFn func(context.Context, *kb.Store, func(context.Context) error) (int64, int64, error)
 	nowFn     func() time.Time
+	maxYield  time.Duration
 }
 
 func (u *kbDiskUse) staleLocked(dir string, now time.Time) bool {
@@ -111,19 +116,23 @@ func (c *Component) maybeRefreshKBDisk(parent context.Context, e *kb.Engine, now
 	u.done = done
 	measureFn := u.measureFn
 	nowFn := u.nowFn
+	maxYield := u.maxYield
+	if maxYield <= 0 {
+		maxYield = kbStatsDiskMaxYield
+	}
 	u.mu.Unlock()
 
-	go c.runKBDiskRefresh(rctx, e, now, done, measureFn, nowFn)
+	go c.runKBDiskRefresh(rctx, e, done, measureFn, nowFn, maxYield)
 	return done
 }
 
 func (c *Component) runKBDiskRefresh(
 	ctx context.Context,
 	e *kb.Engine,
-	triggeredAt time.Time,
 	done chan struct{},
 	measureFn func(context.Context, *kb.Store, func(context.Context) error) (int64, int64, error),
 	nowFn func() time.Time,
+	maxYield time.Duration,
 ) {
 	u := &c.kbDisk
 	defer func() {
@@ -137,8 +146,29 @@ func (c *Component) runKBDiskRefresh(
 		close(done)
 	}()
 
+	yieldBudget := maxYield
 	yield := func(wctx context.Context) error {
-		return c.waitForKBBackground(wctx, e)
+		if err := wctx.Err(); err != nil {
+			return err
+		}
+		if yieldBudget <= 0 {
+			return nil
+		}
+		started := time.Now()
+		yctx, cancel := context.WithTimeout(wctx, yieldBudget)
+		err := c.waitForKBBackground(yctx, e)
+		cancel()
+		if wctx.Err() != nil {
+			return wctx.Err()
+		}
+		if elapsed := time.Since(started); elapsed > 0 {
+			yieldBudget -= elapsed
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			yieldBudget = 0
+			return nil
+		}
+		return err
 	}
 	if err := yield(ctx); err != nil {
 		return
@@ -152,11 +182,9 @@ func (c *Component) runKBDiskRefresh(
 	} else {
 		files, index, err = e.Store.DiskUseWithYield(ctx, yield)
 	}
-	measuredAt := triggeredAt
+	measuredAt := time.Now()
 	if nowFn != nil {
 		measuredAt = nowFn()
-	} else if measuredAt.IsZero() {
-		measuredAt = time.Now()
 	}
 	if err != nil {
 		if ctx.Err() == nil {

@@ -64,12 +64,15 @@ func TestKBStats(t *testing.T) {
 		return rec.Code, out, raw
 	}
 
-	// Cold start returns O(1) without blocking and kicks off the background disk refresh.
+	// Cold start returns O(1) without blocking, omits unmeasured disk from JSON, and kicks off the background refresh.
 	start := time.Now()
 	code, cold, raw := get()
 	want := assistantwire.KBEntryCounts{Projects: 2, Chats: 1, People: 1, Docs: 1, Meetings: 1, Total: 6}
 	if code != http.StatusOK || cold.Entries != want {
 		t.Fatalf("cold %d entries %+v, want %+v", code, cold.Entries, want)
+	}
+	if _, hasDisk := raw["disk"]; hasDisk {
+		t.Fatalf("cold start must omit unmeasured disk field, got %s", raw["disk"])
 	}
 	if cold.Search.Ready || !cold.Search.UpdatedAt.IsZero() || strings.Contains(string(raw["search_index"]), "updated_at") {
 		t.Fatalf("cold index %+v (%s)", cold.Search, raw["search_index"])
@@ -93,21 +96,24 @@ func TestKBStats(t *testing.T) {
 		t.Fatalf("measured again at once: %+v, then %+v", out.Disk, again.Disk)
 	}
 	later := out.Disk.MeasuredAt.Add(kbStatsDiskEvery)
+	completedAt := later.Add(2 * time.Minute)
+	s.kbDisk.nowFn = func() time.Time { return completedAt }
 	st, err := s.kbStats(context.Background(), e, later)
 	if err != nil || st.Disk != out.Disk {
 		t.Fatalf("stale trigger must return previous snapshot in O(1): %+v (%v), want %+v", st.Disk, err, out.Disk)
 	}
 	waitKBDiskRefresh(t, s)
-	st, err = s.kbStats(context.Background(), e, later.Add(time.Second))
-	if err != nil || st.Disk.Bytes < out.Disk.Bytes+4096 || !st.Disk.MeasuredAt.Equal(later.UTC()) {
-		t.Fatalf("after %s: %+v (%v), before %+v", kbStatsDiskEvery, st.Disk, err, out.Disk)
+	st, err = s.kbStats(context.Background(), e, completedAt.Add(time.Second))
+	if err != nil || st.Disk.Bytes < out.Disk.Bytes+4096 || !st.Disk.MeasuredAt.Equal(completedAt.UTC()) {
+		t.Fatalf("after %s: %+v (%v), want measured_at=%v before=%+v", kbStatsDiskEvery, st.Disk, err, completedAt.UTC(), out.Disk)
 	}
 
 	// Once the index is built: ready, its time, and its size apart from the files'.
 	if _, err := e.UpdateSearchIndex(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	afterIndex := later.Add(kbStatsDiskEvery)
+	afterIndex := completedAt.Add(kbStatsDiskEvery)
+	s.kbDisk.nowFn = func() time.Time { return afterIndex }
 	if _, err := s.kbStats(context.Background(), e, afterIndex); err != nil {
 		t.Fatal(err)
 	}
@@ -244,6 +250,33 @@ func TestKBStatsBackgroundRefreshBackpressureAndFailureFallback(t *testing.T) {
 	}
 	if s.kbDisk.waitRefresh() != nil {
 		t.Fatal("retry cooldown did not suppress immediate re-walk after error")
+	}
+}
+
+// Sustained foreground pressure cannot starve the background disk walk indefinitely once maxYield elapses.
+func TestKBStatsBackgroundRefreshYieldBudgetPreventsStarvation(t *testing.T) {
+	s := kbServiceOn(t, newFakeHub(), newKBStore(), t.TempDir(), nil)
+	e := kbEng(t, s)
+
+	s.kbPressure.sample = func() kbResourceSample {
+		return kbResourceSample{fgWaiting: 1}
+	}
+	s.kbDisk.maxYield = 40 * time.Millisecond
+	s.kbDisk.measureFn = func(ctx context.Context, _ *kb.Store, yield func(context.Context) error) (int64, int64, error) {
+		if err := yield(ctx); err != nil {
+			return 0, 0, err
+		}
+		return 2048, 256, nil
+	}
+
+	if _, err := s.kbStats(context.Background(), e, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	waitKBDiskRefresh(t, s)
+
+	st, err := s.kbStats(context.Background(), e, time.Now().UTC())
+	if err != nil || st.Disk.Bytes != 2048 || st.Disk.IndexBytes != 256 || st.Disk.MeasuredAt.IsZero() {
+		t.Fatalf("starvation test snapshot = %+v (%v), want 2048/256", st.Disk, err)
 	}
 }
 

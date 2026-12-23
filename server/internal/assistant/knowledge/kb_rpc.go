@@ -243,8 +243,8 @@ func (c *Component) kbListRPC(ctx context.Context, list assistantwire.KBListPara
 	if err != nil {
 		return nil, kbRPCError(err)
 	}
-	return doExtRead(c, ctx, e, method, kbListParamsKey(list), cloneKBListResult, costKBListResult, func(rctx context.Context) (*assistantwire.KBListResult, error) {
-		hider := &grantHider{e: e, grant: c.kbRPCReaderGrant(rctx)}
+	return doExtRead(c, ctx, e, method, kbListParamsKey(list), cloneKBListResult, costKBListResult, func(rctx context.Context, grant DocGrant) (*assistantwire.KBListResult, error) {
+		hider := &grantHider{e: e, grant: grant}
 		if list.BodylessOnly {
 			page, total, listErr := e.BodylessEntriesPage(rctx, bodylessKinds, strings.TrimSpace(list.ExcludeSource), observedSince,
 				hider.entryHidden, list.Offset, list.Limit)
@@ -295,11 +295,11 @@ func (c *Component) kbBodylessItemsRPC(ctx context.Context, p assistantwire.KBBo
 		return nil, kbRPCError(err)
 	}
 	excludeSource := strings.TrimSpace(p.ExcludeSource)
-	return doExtRead(c, ctx, e, method, kbBodylessItemsParamsKey(kinds, excludeSource, p.ObservedSince, p.Limit), cloneKBBodylessItemsResult, costKBBodylessItemsResult, func(rctx context.Context) (*assistantwire.KBBodylessItemsResult, error) {
+	return doExtRead(c, ctx, e, method, kbBodylessItemsParamsKey(kinds, excludeSource, p.ObservedSince, p.Limit), cloneKBBodylessItemsResult, costKBBodylessItemsResult, func(rctx context.Context, grant DocGrant) (*assistantwire.KBBodylessItemsResult, error) {
 		// Host backfill has no extension reader and must discover sensitive stubs too.
 		var hide func(bool, string) bool
 		if assistantwire.EntriesReader(rctx) != "" {
-			hide = (&grantHider{grant: c.kbRPCReaderGrant(rctx)}).entryHidden
+			hide = (&grantHider{grant: grant}).entryHidden
 		}
 		found, listErr := e.BodylessItemsFiltered(rctx, kinds, excludeSource, p.Limit, observedSince, hide)
 		if listErr != nil {
@@ -363,8 +363,8 @@ func (s *Component) kbRecentRPC(ctx context.Context, recent assistantwire.KBRece
 	if err != nil {
 		return nil, kbRPCError(err)
 	}
-	return doExtRead(s, ctx, e, method, kbRecentParamsKey(recent), cloneKBRecentResult, costKBRecentResult, func(rctx context.Context) (*assistantwire.KBRecentResult, error) {
-		hider := &grantHider{e: e, grant: s.kbRPCReaderGrant(rctx)}
+	return doExtRead(s, ctx, e, method, kbRecentParamsKey(recent), cloneKBRecentResult, costKBRecentResult, func(rctx context.Context, grant DocGrant) (*assistantwire.KBRecentResult, error) {
+		hider := &grantHider{e: e, grant: grant}
 		items := []kb.Entry{}
 		for _, k := range slices.Compact(slices.Sorted(slices.Values(recent.Kinds))) {
 			entries, listErr := e.ListContext(rctx, k, "")
@@ -402,8 +402,7 @@ func (c *Component) kbGetRPC(ctx context.Context, get assistantwire.KBGetParams)
 	if err != nil {
 		return nil, kbRPCError(err)
 	}
-	cached, err := doExtRead(c, ctx, e, method, kbGetParamsKey(get), cloneKBGetCached, costKBGetCached, func(rctx context.Context) (*kbGetCached, error) {
-		grant := c.kbRPCReaderGrant(rctx)
+	cached, err := doExtRead(c, ctx, e, method, kbGetParamsKey(get), cloneKBGetCached, costKBGetCached, func(rctx context.Context, grant DocGrant) (*kbGetCached, error) {
 		if get.IDs != nil {
 			res, docErr := e.Store.GetDocuments(rctx, get, (&grantHider{grant: grant}).entryHidden)
 			if docErr != nil {
@@ -463,8 +462,8 @@ func (c *Component) kbDayRPC(ctx context.Context, day assistantwire.KBDayParams,
 		out, dayErr := c.host.DaySent(ctx, e, day)
 		return &out, kbRPCError(dayErr)
 	}
-	return doExtRead(c, ctx, e, method, kbDayParamsKey(day), cloneKBDayResult, costKBDayResult, func(rctx context.Context) (*assistantwire.KBDayResult, error) {
-		if kbEntityHiddenForGrant(e, c.kbRPCReaderGrant(rctx), kb.KindChat, day.ID.String()) {
+	return doExtRead(c, ctx, e, method, kbDayParamsKey(day), cloneKBDayResult, costKBDayResult, func(rctx context.Context, grant DocGrant) (*assistantwire.KBDayResult, error) {
+		if kbEntityHiddenForGrant(e, grant, kb.KindChat, day.ID.String()) {
 			return nil, kbRPCError(kb.ErrNotFound)
 		}
 		messages, prev, next, dayErr := e.Day(day.ID.String(), day.Day)
@@ -494,13 +493,15 @@ func (c *Component) kbSearchRPC(ctx context.Context, search assistantwire.KBSear
 	if err != nil {
 		return nil, kbRPCError(err)
 	}
-	return doExtRead(c, ctx, e, method, kbSearchParamsKey(search), cloneKBSearchResult, costKBSearchResult, func(rctx context.Context) (*assistantwire.KBSearchResult, error) {
-		grant := c.kbRPCReaderGrant(rctx)
+	return doExtRead(c, ctx, e, method, kbSearchParamsKey(search), cloneKBSearchResult, costKBSearchResult, func(rctx context.Context, grant DocGrant) (*assistantwire.KBSearchResult, error) {
 		skipPath := kb.DocSkipPath(e, func(sensitive bool, category string) bool {
 			return kbDocHiddenForGrant(grant, sensitive, category)
 		})
 		searchCtx, cancel := context.WithTimeout(rctx, kb.ForegroundSearchBudget)
 		defer cancel()
+		if strings.TrimSpace(assistantwire.EntriesReader(rctx)) != "" {
+			searchCtx = kb.WithBackgroundSearch(searchCtx)
+		}
 		hits, searchErr := e.SearchFilteredContext(searchCtx, search.Query, search.Messages == nil || *search.Messages, search.Limit, skipPath)
 		if searchErr != nil {
 			return nil, kbRPCError(searchErr)
