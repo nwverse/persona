@@ -140,6 +140,48 @@ class RuleTests(unittest.TestCase):
         self.assertTrue(ccc.reason(body).startswith("$(touch"))
         self.assertFalse(os.path.exists("/tmp/should-not-exist-core-change-check"))
 
+    def test_strict_mode_blocks_missing_label_or_reason(self):
+        # #39442: strict mode blocks tier-core changes without both label and substantive reason.
+        ok, msg = ccc.evaluate(["docs/a.md"], [], "", strict=True)
+        self.assertTrue(ok, msg)
+        for labels, body in (((), ""), ((), WHY), (("core-change",), "Fixes #1"), (("other",), WHY)):
+            ok, msg = ccc.evaluate([CORE], list(labels), body, strict=True)
+            self.assertFalse(ok, (labels, body, msg))
+            self.assertIn("blocked in strict mode", msg)
+        ok, msg = ccc.evaluate([CORE], ["core-change"], WHY, strict=True)
+        self.assertTrue(ok, msg)
+
+    def test_strict_mode_requires_non_author_non_bot_core_owner_approval(self):
+        owners = frozenset({"alice", "bob"})
+        # Missing reviews, self-approval, bot approval, non-owner approval, and superseded approval all fail closed.
+        bad_cases = (
+            ([], "alice"),
+            ([{"author": {"login": "alice"}, "state": "APPROVED"}], "alice"),
+            ([{"author": {"login": "alice[bot]"}, "state": "APPROVED"}], "carol"),
+            ([{"author": {"login": "dave"}, "state": "APPROVED"}], "carol"),
+            ([{"author": {"login": "alice"}, "state": "APPROVED"},
+              {"author": {"login": "alice"}, "state": "CHANGES_REQUESTED"}], "carol"),
+            ([{"author": {"login": "alice"}, "state": "APPROVED"},
+              {"author": {"login": "alice"}, "state": "DISMISSED"}], "carol"),
+        )
+        for reviews, author in bad_cases:
+            ok, msg = ccc.evaluate([CORE], ["core-change"], WHY, strict=True, require_owner_approval=True,
+                                   core_owners=owners, reviews=reviews, author=author)
+            self.assertFalse(ok, (reviews, author, msg))
+            self.assertIn("Core owner", msg)
+        # Non-author human Core owner approval passes, even when a comment follows.
+        ok, msg = ccc.evaluate(
+            [CORE], ["core-change"], WHY, strict=True, require_owner_approval=True, core_owners=owners,
+            reviews=[{"author": {"login": "bob"}, "state": "APPROVED"},
+                     {"author": {"login": "bob"}, "state": "COMMENTED"}],
+            author="alice",
+        )
+        self.assertTrue(ok, msg)
+
+    def test_load_core_owners_reads_generated_block(self):
+        owners = ccc.load_core_owners()
+        self.assertTrue(owners, "expected at least one Core owner in .github/CODEOWNERS")
+
 
 class CliTests(unittest.TestCase):
     def run_cli(self, state, *args):
@@ -198,6 +240,41 @@ class CliTests(unittest.TestCase):
             names.write_bytes(b"docs/a.md\0")
             r = self.run_cli({"labels": [], "body": "", "files": rows(CORE)}, "--files-from", str(names), "9")
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)  # the API's rows are not read
+
+    def test_cli_strict_and_owner_approval_flags(self):
+        with tempfile.TemporaryDirectory() as d:
+            names = Path(d) / "names"
+            names.write_bytes(b"server/internal/hub/hub.go\0")
+            snap = Path(d) / "snap.json"
+            snap.write_text(json.dumps({"labels": [], "body": "", "author": {"login": "ext"}, "reviews": []}), encoding="utf-8")
+            r = self.run_cli({"labels": [], "body": "", "files": []}, "--strict", "--snapshot", str(snap), "--files-from", str(names), "9")
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertIn("blocked in strict mode", r.stderr)
+
+            owners = sorted(ccc.load_core_owners())
+            snap.write_text(json.dumps({
+                "labels": [{"name": "core-change"}],
+                "body": WHY,
+                "author": {"login": "ext-contributor"},
+                "reviews": [],
+            }), encoding="utf-8")
+            r = self.run_cli({"labels": [], "body": "", "files": []}, "--strict", "--snapshot", str(snap), "--files-from", str(names), "9")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+            r = self.run_cli({"labels": [], "body": "", "files": []}, "--require-core-owner-approval",
+                             "--snapshot", str(snap), "--files-from", str(names), "9")
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertIn("Core owner", r.stderr)
+
+            snap.write_text(json.dumps({
+                "labels": [{"name": "core-change"}],
+                "body": WHY,
+                "author": {"login": "ext-contributor"},
+                "reviews": [{"author": {"login": owners[0]}, "state": "APPROVED"}],
+            }), encoding="utf-8")
+            r = self.run_cli({"labels": [], "body": "", "files": []}, "--require-core-owner-approval",
+                             "--snapshot", str(snap), "--files-from", str(names), "9")
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
 
 if __name__ == "__main__":
