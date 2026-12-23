@@ -259,7 +259,7 @@ export function FileTree({ item, act, busy, reveal, onPicked, local }: { item: U
               <Icon name="check" size={9} stroke={3} />
             </span>
           ) : (
-            <FileGlyph name={n.name} size={13} />
+            <FileGlyph name={n.name} size={13} quiet={e.status === "deleted" || generated} />
           )}
           <span className={cx("min-w-0 flex-1 truncate", (e.status === "deleted" || seen || generated) && "text-ink-3", e.status === "deleted" && "line-through")}>{n.name}</span>
           {!!e.comments && (

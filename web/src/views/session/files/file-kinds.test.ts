@@ -1,24 +1,26 @@
 import { describe, expect, it } from "vitest";
+import { AUDIO_EXTS, VIDEO_EXTS } from "../../../lib/file-panels";
 import { OFFICE_CONVERTED, OFFICE_RENDERED } from "../../../lib/files";
+import { BY_EXT } from "../../../lib/files-syntax";
 import { fileKind } from "./file-kinds";
 
 // Every extension the table names, with its icon and color ("": the color of its place).
 const TABLE: [icon: string, color: string, exts: string][] = [
   ["book", "red", "pdf"],
-  ["file-text", "indigo", "md markdown mdx mkd txt rst log rtf doc docx docm dot dotx odt pages wps wpd"],
-  ["gallery-vertical-end", "orange", "ppt pptx pptm pps ppsx potx odp key"],
+  ["file-text", "indigo", "md markdown mdx mkd txt rst log rtf doc docx docm dotx odt pages wps wpd"],
+  ["gallery-vertical-end", "orange", "ppt pptx pptm pps ppsx potx odp"],
   ["sheet", "green", "csv tsv tab xlsx xlsm xlsb xls ods numbers"],
   ["image", "teal", "png jpg jpeg gif webp heic heif avif svg bmp tif tiff ico"],
-  ["video", "purple", "mp4 mov m4v webm mkv avi"],
-  ["audio-lines", "pink", "mp3 wav flac m4a aac ogg opus"],
-  ["archive", "", "zip gz tgz tar bz2 xz zst 7z rar jar whl dmg pkg iso deb rpm apk ipa"],
+  ["video", "purple", "mp4 mov m4v webm mkv avi ogv wmv mpg mpeg"],
+  ["audio-lines", "pink", "mp3 wav flac m4a aac ogg oga opus caf aiff aif amr"],
+  ["archive", "", "zip gz tgz tar bz2 xz zst 7z rar jar whl dmg pkg msi iso deb rpm apk ipa"],
   ["type", "", "woff woff2 ttf otf"],
   ["globe", "", "html htm"],
-  ["terminal", "", "sh bash zsh"],
-  ["braces", "", "json jsonl yml yaml toml plist xml ini env lock"],
-  ["database", "", "sql sqlite db"],
+  ["terminal", "", "sh bash zsh fish ksh"],
+  ["braces", "", "json jsonl jsonc json5 ndjson geojson webmanifest yml yaml toml plist xml ini cfg conf properties env lock"],
+  ["database", "", "sql sqlite sqlite3 db"],
   ["file", "", "exe bin dll so dylib a o class wasm dat"],
-  ["file-code", "", "py go ts tsx js jsx swift rs kt java c cpp css ipynb diff"],
+  ["file-code", "", "py go ts tsx js jsx swift rs kt java c cpp css ipynb diff vue dockerfile bat ps1"],
 ];
 
 describe("fileKind", () => {
@@ -29,8 +31,13 @@ describe("fileKind", () => {
     }
   });
 
-  it("gives a name without an extension the plain file", () => {
-    for (const name of ["Makefile", "LICENSE", ".env", ".gitignore", ""]) expect(fileKind(name), name).toEqual({ icon: "file" });
+  it("gives a name it does not know the plain file, never code", () => {
+    const names = ["Makefile", "LICENSE", ".env", ".gitignore", "", "book.epub", "invite.ics", "Dr. Smith notes", "Report v1.2", "app.log.1"];
+    for (const name of names) expect(fileKind(name), name).toEqual({ icon: "file" });
+  });
+
+  it("does not take a private key for a Keynote deck", () => {
+    expect(fileKind("server.key")).toEqual({ icon: "file" });
   });
 
   it("tells every colored kind apart by its shape too", () => {
@@ -39,7 +46,11 @@ describe("fileKind", () => {
     expect(new Set(colored.map((kind) => kind.icon)).size).toBe(7);
   });
 
-  it("knows every Office file the viewer opens as a document or slides", () => {
-    for (const ext of [...OFFICE_RENDERED, ...OFFICE_CONVERTED]) expect(["file-text", "gallery-vertical-end"], ext).toContain(fileKind(`a.${ext}`).icon);
+  it("knows every file the viewer opens by its extension", () => {
+    const icon = (ext: string) => fileKind(`a.${ext}`).icon;
+    for (const ext of [...OFFICE_RENDERED, ...OFFICE_CONVERTED].filter((ext) => !["key", "dot"].includes(ext))) expect(["file-text", "gallery-vertical-end"], ext).toContain(icon(ext));
+    for (const ext of VIDEO_EXTS) expect(icon(ext), ext).toBe("video");
+    for (const ext of AUDIO_EXTS) expect(icon(ext), ext).toBe("audio-lines");
+    expect(Object.keys(BY_EXT).filter((ext) => icon(ext) === "file")).toEqual([]);
   });
 });

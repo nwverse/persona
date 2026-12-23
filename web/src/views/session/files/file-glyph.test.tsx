@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
-// The table of file icons loads after the first screen (#39882): until it is in, a file's icon is an empty frame that
-// already takes its place, and then it is drawn without the page being drawn again.
+// The table of file icons is not in the first screen's code (#39882): until it is in, a file has the plain file icon at
+// the same size, and then its own, without the page being drawn again.
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import { afterEach, expect, it, vi } from "vitest";
@@ -10,7 +10,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-it("holds a file icon's place until the table is in, and draws a folder at once", async () => {
+it("draws the plain file icon until the table is in, at the same size, and a folder at once", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.resetModules();
   const kinds = await vi.importActual<typeof import("./file-kinds")>("./file-kinds");
@@ -24,14 +24,20 @@ it("holds a file icon's place until the table is in, and draws a folder at once"
   await (await import("../../../ui/icon-library/Icon")).loadLaterIcons();
   const host = document.createElement("div");
   const root = createRoot(host);
-  const icons = () => [...host.querySelectorAll("svg")].map((svg) => ({ frame: [svg.getAttribute("width"), svg.getAttribute("height"), svg.getAttribute("class")], drawn: svg.childElementCount > 0 }));
-  await act(async () => root.render(<><FileGlyph name="clip.mp4" inline /><FileGlyph name="notes.md" size={14} /><FileGlyph name="src" dir size={14} /></>));
-  const before = icons();
-  expect(before.map((icon) => icon.drawn)).toEqual([false, false, true]);
+  const icons = () => [...host.querySelectorAll("svg")].map((svg) => ({ frame: [svg.getAttribute("width"), svg.getAttribute("height"), svg.getAttribute("class")], drawing: svg.innerHTML }));
+  await act(async () => root.render(<><FileGlyph name="Makefile" /><FileGlyph name="photo.png" inline /><FileGlyph name="notes.md" size={14} /><FileGlyph name="src" dir size={14} /></>));
+  const [plain, photo, notes, folder] = icons();
+  expect(plain!.drawing).not.toBe("");
+  expect([photo!.drawing, notes!.drawing]).toEqual([plain!.drawing, plain!.drawing]);
+  expect(folder!.drawing).not.toBe(plain!.drawing);
   await act(async () => {
     arrive();
     await fileKinds.load();
   });
-  expect(icons()).toEqual(before.map((icon) => ({ ...icon, drawn: true })));
+  const after = icons();
+  expect(after.map((icon) => icon.frame)).toEqual([plain, photo, notes, folder].map((icon) => icon!.frame));
+  expect(after[0]).toEqual(plain);
+  expect(after[3]).toEqual(folder);
+  for (const icon of after.slice(1, 3)) expect(["", plain!.drawing]).not.toContain(icon.drawing);
   act(() => root.unmount());
 });

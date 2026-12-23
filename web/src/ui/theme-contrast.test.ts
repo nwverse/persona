@@ -267,7 +267,7 @@ describe("default palette contrast", () => {
     });
     it(`${scheme}: every colored file icon reads at 3:1 on each background, selected chip and user bubble, in every tone and theme color`, () => {
       const icons = ["a.pdf", "a.md", "a.pptx", "a.csv", "a.png", "a.mp4", "a.mp3"].map((name) => {
-        const [, color, share] = /^color-mix\(in srgb, var\(--hue-([a-z]+)\) (\d+)%, var\(--ink\)\)$/.exec(fileKind(name).color ?? "") ?? [];
+        const [, color, share] = /^var\(--file-icon, color-mix\(in srgb, var\(--hue-([a-z]+)\) (\d+)%, var\(--ink\)\)\)$/.exec(fileKind(name).color ?? "") ?? [];
         expect(color, name).toBeDefined();
         return { name, hue: hueOf(color!), share: Number(share) / 100 };
       });
