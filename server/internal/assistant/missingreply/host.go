@@ -50,25 +50,13 @@ type Host interface {
 // the store, and the in-memory record of the owner's sends is the Host's), so the root makes one on each use.
 type Component struct {
 	host Host
-	// settingsFn is the optional root cached-profile reader. When set it wins over reading the profile document
-	// through the Store, so the recovery uses the same in-memory settings snapshot as the rest of the manager.
-	settingsFn func(context.Context) EmptyNudgeSettings
 }
 
 // New is the recovery on h.
 func New(h Host) *Component { return &Component{host: h} }
 
-// WithEmptyNudgeSettings injects the root's effective-settings reader.
-func (c *Component) WithEmptyNudgeSettings(f func(context.Context) EmptyNudgeSettings) *Component {
-	c.settingsFn = f
-	return c
-}
-
-// emptyNudgeSettings resolves the effective budget.
+// emptyNudgeSettings resolves the effective budget from the persisted assistant profile.
 func (c *Component) emptyNudgeSettings(ctx context.Context) EmptyNudgeSettings {
-	if c.settingsFn != nil {
-		return c.settingsFn(ctx)
-	}
 	return LoadEmptyNudgeSettings(ctx, c.host.Store())
 }
 

@@ -54,8 +54,7 @@ import (
 var errNoAssistantMachine error = &rpc.Error{Code: proto.CodeNoMachine, Message: "assistant machine is not configured",
 	Data: json.RawMessage(`{"delivered":"none"}`)}
 
-// firstReplySendID is the ledger key for the first input the hub's start request vouches for (#7891).
-const firstReplySendID = assistantwire.FirstReplyAnswerAgainID
+const firstReplySendID = assistantwire.FirstReplyAnswerAgainID // ledger key for the first owner input the start request vouches for (#7891)
 
 func (s *Service) missingAssistantMachine(ctx context.Context) error {
 	if d, ok := s.pendingAssistantMachine(ctx); ok {

@@ -57,7 +57,7 @@ func TestMainMissingReplyAfterToolResult(t *testing.T) {
 			f.setItems(items...)
 			// The persisted marker still records the follow-up if the manager restarted and
 			// lost the original send's in-memory provenance.
-			s = withSettings(t, f, New(Options{Hub: f, Logf: testLogf(t)}))
+			s = withSettings(t, f, New(Options{Hub: f, Store: s.store, Logf: testLogf(t)}))
 			for range 2 {
 				s.assistantTurnSettled(t.Context(), "server", "main-chat")
 			}
@@ -277,7 +277,7 @@ func missingReplyFixture(t *testing.T, sid string, sendErr error) (*Service, *fa
 	f := newFakeHub().withMachine()
 	f.settings = &Settings{MachineID: "server", Main: "main-chat", EmptyTurnNudgeMaxAttempts: intPtr(1)}
 	f.hello.Locale = string(i18n.En)
-	s := withSettings(t, f, New(Options{Hub: f, Logf: testLogf(t)}))
+	s := newServiceOn(t, f, newReplyRecoveryMemStore())
 	f.setSessions("server", proto.Session{
 		MachineID: "server", SessionID: sid, Assistant: true, Agent: "claude", Status: proto.StatusDone,
 	})
@@ -430,7 +430,7 @@ func TestMissingReplyOnFirstInventoryAfterRestart(t *testing.T) {
 			})
 			second := withSettings(t, f, New(Options{Hub: f, Devices: devs, Store: func() Store { return st }, Logf: testLogf(t)}))
 			if mode != "offline" {
-				missingreply.NewWired(second, second, missingreply.WithAfterSettle(second.afterSettle), missingreply.WithAppendFeedOnce(second.appendFeedOnce), missingreply.WithHeldBy(second.heldBy), missingreply.WithHistorySource(second.historySource), missingreply.WithQueuedFor(second.queuedFor), missingreply.WithSendParams(second.sendParams), missingreply.WithClaimReply(second.humanSent.claimReply)).WithEmptyNudgeSettings(second.emptyNudgeSettings).RecheckSession(t.Context(), mid, sid)
+				missingreply.NewWired(second, second, missingreply.WithAfterSettle(second.afterSettle), missingreply.WithAppendFeedOnce(second.appendFeedOnce), missingreply.WithHeldBy(second.heldBy), missingreply.WithHistorySource(second.historySource), missingreply.WithQueuedFor(second.queuedFor), missingreply.WithSendParams(second.sendParams), missingreply.WithClaimReply(second.humanSent.claimReply)).RecheckSession(t.Context(), mid, sid)
 				assertMissingReplyNotices(t, second, sid, 0)
 				if got := attempts.Load(); got != 0 {
 					t.Fatalf("obsolete retry calls = %d, want zero", got)
