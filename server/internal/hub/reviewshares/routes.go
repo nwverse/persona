@@ -16,10 +16,11 @@ import (
 type OwnerDeps = ownerDeps
 
 type ownerDeps struct {
-	Store   func() Store
-	Host    Host
-	Digests *Digests
-	Caller  func(*http.Request) (credentialID string, ok bool)
+	Store    func() Store
+	Host     Host
+	Digests  *Digests
+	Caller   func(*http.Request) (credentialID string, ok bool)
+	Disabled func() bool
 }
 
 // RegisterOwnerRoutes mounts the authenticated owner management API on the app API mux. The route patterns and the
@@ -27,6 +28,10 @@ type ownerDeps struct {
 func RegisterOwnerRoutes(api *http.ServeMux, deps OwnerDeps) {
 	wrap := func(fn func(Owner, http.ResponseWriter, *http.Request)) http.HandlerFunc {
 		return func(w http.ResponseWriter, r *http.Request) {
+			if deps.Disabled != nil && deps.Disabled() {
+				apierr.WriteCode(w, http.StatusNotFound, "not_found", errors.New("external review module is disabled"))
+				return
+			}
 			credentialID, ok := deps.Caller(r)
 			if !ok {
 				apierr.WriteCode(w, http.StatusForbidden, "permission_denied", errors.New("full owner credentials required"))

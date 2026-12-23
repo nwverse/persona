@@ -1,0 +1,12 @@
+{
+  "$schema": "../../../../schema/module.schema.json",
+  "id": "external-review",
+  "api": 1,
+  "origin": "builtin",
+  "default": "off",
+  "title": "External reviews",
+  "categories": ["apps"],
+  "tier": "featured",
+  "hot_reload": false,
+  "feature": "module.external-review"
+}

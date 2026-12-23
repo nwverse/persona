@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/publicshare"
 	"github.com/nwverse/persona/server/internal/hub/reviewshares"
+	"github.com/nwverse/persona/server/internal/hub/taskcaps"
 	"github.com/nwverse/persona/server/internal/shareproof"
 )
 
@@ -34,11 +35,24 @@ func (h *Hub) reviewStore() reviewShareStore {
 	return s
 }
 
+func (h *Hub) externalReviewDisabledFor(id string) bool {
+	if id == "" {
+		id = h.defaultOwner(context.Background())
+	}
+	for _, m := range h.busRoster() {
+		if m.ID == id {
+			return !taskcaps.ExternalReviewModuleAllowed(true, m.Features, h.managerModuleFeatures(m))
+		}
+	}
+	return true
+}
+
 func (h *Hub) reviewOwnerDeps() reviewshares.OwnerDeps {
 	return reviewshares.OwnerDeps{
-		Store:   func() reviewshares.Store { return h.reviewStore() },
-		Host:    reviewHost{h},
-		Digests: &h.review.digests,
+		Store:    func() reviewshares.Store { return h.reviewStore() },
+		Host:     reviewHost{h},
+		Digests:  &h.review.digests,
+		Disabled: func() bool { return h.externalReviewDisabledFor("") },
 		Caller: func(r *http.Request) (string, bool) {
 			p := principalOf(r.Context())
 			if p.Role != roleFull || p.PairHash != "" || p.Extension != "" {
@@ -96,10 +110,20 @@ func (host reviewHost) PublicURL(rawToken string) string {
 }
 
 func (h *Hub) handlePublicReviewAPI(w http.ResponseWriter, r *http.Request) {
+	if h.externalReviewDisabledFor("") {
+		publicshare.Headers(w)
+		publicshare.NotFound(w)
+		return
+	}
 	h.review.access.Serve(w, r, h.reviewStore(), reviewHost{h})
 }
 
 func (h *Hub) serveReviewSite(w http.ResponseWriter, r *http.Request) {
+	if h.externalReviewDisabledFor("") {
+		publicshare.Headers(w)
+		http.NotFound(w, r)
+		return
+	}
 	var dir string
 	if h.cfg != nil {
 		dir = h.cfg.dir
@@ -127,13 +151,20 @@ func (host reviewHost) InviteKey() []byte { return host.hub.reviewInviteKey() }
 func (reviewHost) CheckPasscode(encoded, password string) bool {
 	return httpauth.CheckAdminPassword(encoded, password)
 }
-func (host reviewHost) WakeDigest() { host.hub.review.digests.Wake() }
+func (host reviewHost) WakeDigest() {
+	if !host.hub.externalReviewDisabledFor("") {
+		host.hub.review.digests.Wake()
+	}
+}
 
 func (reviewHost) HashPasscode(password string) (string, error) {
 	return httpauth.HashAdminPassword(password)
 }
 
 func (host reviewHost) BeginDigest(ctx context.Context) (func(), bool) {
+	if host.hub.externalReviewDisabledFor("") {
+		return nil, false
+	}
 	if quiesceHeld(ctx) {
 		return func() {}, true
 	}
@@ -156,7 +187,7 @@ func (host reviewHost) Manager(ctx context.Context, machine, session string) str
 			target = owned
 		}
 	}
-	if target == "" || host.hub.busConnOf(target) == nil {
+	if target == "" || host.hub.busConnOf(target) == nil || host.hub.busConnOf(target).peer == nil {
 		return ""
 	}
 	return target

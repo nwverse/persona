@@ -244,7 +244,7 @@ func importWeekly(ctx context.Context, tx pgx.Tx, row extension.Record, seed *st
 		return false, nil
 	}
 	raw, _ := json.Marshal(index)
-	return (enabled || priorManager) && !disabled, seed.Put("index", raw)
+	return enabled && !disabled, seed.Put("index", raw)
 }
 
 func indexReview(index *assistantwire.WeeklyReviewList, week string, raw json.RawMessage, remaining int) (assistantwire.WeeklyReview, string) {

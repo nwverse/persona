@@ -330,7 +330,7 @@ export struct RemoteDocumentPage {
           .onClick(() => { void this.preview(); })
           .id('document.preview')
 
-          if (isShareableReviewDocument(this.document) && !this.model.demo) {
+          if (isShareableReviewDocument(this.document) && this.model.isExternalReviewModuleAllowed()) {
             Button({ type: ButtonType.Capsule }) {
               Row({ space: Tokens.spaceXs }) {
                 SymbolGlyph($r('sys.symbol.share')).fontSize('15vp').fontColor([Colors.onAction]).accessibilityLevel('no')
@@ -353,7 +353,7 @@ export struct RemoteDocumentPage {
             .id('document.share_review')
           }
 
-          if (this.matchedReview()) {
+          if (this.model.isExternalReviewModuleAllowed() && this.matchedReview()) {
             Button({ type: ButtonType.Capsule }) {
               Row({ space: Tokens.spaceXs }) {
                 SymbolGlyph($r('sys.symbol.text_bubble_left_2')).fontSize('15vp').fontColor([Colors.link]).accessibilityLevel('no')

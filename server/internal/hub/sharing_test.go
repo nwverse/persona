@@ -392,6 +392,7 @@ func newTestReviewHub(t *testing.T) (*Hub, reviewtest.Fixture) {
 		store:  &fakeReviewHubStore{Memory: mem},
 		logger: log.New(io.Discard, "", 0),
 	}
+	setDefaultManagerFeatures(h, []string{"modules", "module.external-review"})
 	return h, reviewtest.Fixture{
 		Handler: withProtocol2(h.routes()), Token: h.cfg.Token, Store: mem,
 		Flush: func(window time.Duration) (int, error) {
@@ -414,10 +415,12 @@ func reviewRoutesAs(hub *Hub, caller principal) http.Handler {
 }
 
 func TestReviewOwnerRejectsPairedAndExtensionCredentials(t *testing.T) {
+	h := new(Hub)
+	setDefaultManagerFeatures(h, []string{"modules", "module.external-review"})
 	for _, caller := range []principal{{Role: roleFull, PairHash: "paired"}, {Role: roleFull, Extension: "extension"}} {
 		response := httptest.NewRecorder()
 		request := httptest.NewRequest(http.MethodGet, "/api/v1/review-shares", nil)
-		reviewRoutesAs(new(Hub), caller).ServeHTTP(response, request)
+		reviewRoutesAs(h, caller).ServeHTTP(response, request)
 		if response.Code != http.StatusForbidden || !strings.Contains(response.Body.String(), "permission_denied") {
 			t.Fatalf("expected denial before store access, got %d %s", response.Code, response.Body)
 		}
@@ -499,6 +502,7 @@ func reviewManagers(t *testing.T) (*Hub, reviewtest.Fixture) {
 	hub, fixture := newTestReviewHub(t)
 	hub.cfg.Machines = []MachineConfig{{ID: "m-a"}, {ID: "m-b"}}
 	hub.devices.assign = map[string]string{"m-a": assistantwire.AssistantID, "m-b": "mgr-b"}
+	hub.bus.current["mgr-b"] = &busConn{presence: busPresence{ID: "mgr-b", Features: []string{"modules", "module.external-review"}}}
 	return hub, fixture
 }
 
@@ -518,6 +522,9 @@ func TestReviewSectionLabelsSeenAndPersistentEcho(t *testing.T) {
 	h.devices.assign = map[string]string{"m-1": assistantwire.AssistantID}
 	messages := reviewNotifications(t, h)
 	mgr, _ := connectInboxManager(t, h)
+	h.bus.mu.Lock()
+	h.bus.current[assistantwire.AssistantID].presence.Features = []string{"modules", "module.external-review"}
+	h.bus.mu.Unlock()
 	var gotQuiet assistantwire.HTTPRequest
 	mgr.mu.Lock()
 	mgr.http = func(_ context.Context, r assistantwire.HTTPRequest) (any, error) {
@@ -546,6 +553,13 @@ func TestReviewCenterOwnerReplyResolutionAndAnchorRecovery(t *testing.T) {
 func TestOwnerReviewAssetEndpoint(t *testing.T) {
 	_, fixture := newTestReviewHub(t)
 	reviewtest.CheckOwnerAsset(t, fixture)
+}
+
+func TestExternalReviewPluginOptInGate(t *testing.T) {
+	h, fixture := newTestReviewHub(t)
+	h.cfg.Machines = []MachineConfig{{ID: "m-1"}}
+	h.devices.assign = map[string]string{"m-1": assistantwire.AssistantID}
+	reviewtest.CheckOptInGate(t, fixture, reviewNotifications(t, h), func(f []string) { setDefaultManagerFeatures(h, f) }, h.assistantAppCall)
 }
 
 func TestReviewDigestFitsByteBudgetAndDoesNotBlockNextBatch(t *testing.T) {
