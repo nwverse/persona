@@ -239,14 +239,15 @@ func (c *Client) isClosed() bool {
 // controlConn is a control connection that knows how long its client was behind: away from Next while the host may have
 // been waiting for room to write. A Read that leaves space in its buffer emptied the socket, and when more comes after
 // that the host had not dropped the client by then. One write can span the Read that emptied the socket, but not two:
-// once its first bytes are here the client reads the rest without a pause. So the last two stretches count. The fields
-// belong to Next.
+// once its first bytes are here the client reads the rest without a pause, and a Read without one starts no new stretch.
+// So the last two stretches count. The fields belong to Next.
 type controlConn struct {
 	net.Conn
 	before  time.Duration // away between the last two Reads that emptied the socket, once more came after them
 	since   time.Duration // away from then to the last Read
 	pause   time.Duration // away since the last Read
 	emptied bool          // the last Read emptied the socket
+	partial bool          // the last Read ended within an output: the host was writing it
 }
 
 func (c *controlConn) behind() time.Duration { return c.before + c.since + c.pause }
@@ -255,14 +256,16 @@ func (c *controlConn) Read(b []byte) (int, error) {
 	start := time.Now()
 	n, err := c.Conn.Read(b)
 	if n > 0 {
-		if c.emptied {
+		if c.emptied && c.pause > 0 {
 			c.before, c.since = c.since, 0
 		}
 		c.since, c.pause, c.emptied = c.since+c.pause, 0, n < len(b)
-	} else if time.Since(start) >= time.Second {
-		// The connection ended while this Read waited on an empty socket, and the host drops a client only when the
-		// socket is full. A Read that was slow to return with output says nothing: this process may have been stuck.
-		// One stuck for a second right in the Read that finds the end of a dropped connection is taken for replaced.
+		c.partial = b[n-1] != '\n'
+	} else if !c.partial && time.Since(start) >= time.Second {
+		// The connection ended while this Read waited for a new output, and the host drops a client only while it
+		// writes one. A Read that was slow to return with output says nothing: this process may have been stuck. A
+		// dropped client is still taken for replaced when this process was stuck for a second right in this Read, or
+		// when the host was, past its limit, before the first byte of the output it was to write.
 		c.before, c.since, c.pause = 0, 0, 0
 	}
 	return n, err

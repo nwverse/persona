@@ -293,10 +293,11 @@ with `reattach` and the `controller` name of its first handshake, which the host
 since. A host that does so sets `reattach` in `ready`. To one from before these fields a client attaches again only when
 it may have been dropped: it spent five seconds or more not reading, counted over its last two stretches between moments
 when it had read all there was. If it was replaced instead at such a time, it takes the runner back, once, unless it had
-been waiting for output for a second. A closed client never attaches again. Output events have `type: output`, a shared
-monotonically increasing `seq`, `stream` (`stdout` or `stderr`) and `data` (JSON base64 bytes, excluding the line delimiter).
-The client supplies its last applied sequence when reconnecting. The host replays strictly greater sequences and joins
-live output under the journal lock. Application-level durable acknowledgement and adoption are later phases.
+been waiting for a new output for a second; the wait for the rest of an output does not count. A closed client never
+attaches again. Output events have `type: output`, a shared monotonically increasing `seq`, `stream` (`stdout` or
+`stderr`) and `data` (JSON base64 bytes, excluding the line delimiter). The client supplies its last applied sequence
+when reconnecting. The host replays strictly greater sequences and joins live output under the journal lock.
+Application-level durable acknowledgement and adoption are later phases.
 
 The memory ring retains at most 256 records and 1 MiB of line data. The private `<id>.events` spill directory holds
 JSONL segments of approximately 1 MiB, totaling at most 64 MiB. Oldest complete segments are removed automatically.

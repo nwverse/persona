@@ -406,3 +406,38 @@ func TestStuckReadKeepsThePause(t *testing.T) {
 		t.Fatalf("behind for %v", c.behind())
 	}
 }
+
+// oneByteConn is a connection whose every Read finds one byte, as when the client reads faster than the host writes.
+type oneByteConn struct{ net.Conn }
+
+func (c oneByteConn) Read(b []byte) (int, error) { return c.Conn.Read(b[:1]) }
+
+// A host may drop a client that is back from a pause while it reads a long output, or, when the host was stuck too, once
+// it waits for the rest. The client comes back, but once: when another controller replaced it there, it looks the same.
+func TestConnectionEndsWithinAnOutput(t *testing.T) {
+	for name, wait := range map[string]time.Duration{"reading": 0, "waiting": 1500 * time.Millisecond} {
+		t.Run(name, func(t *testing.T) {
+			m, conns := fakeHost(t)
+			c, host := dialFake(t, m, conns)
+			c.ready.Reattach = false
+			c.back = time.Now().Add(-controlWriteWait)
+			if wait == 0 {
+				c.conn.Conn = oneByteConn{c.conn.Conn}
+			}
+			done := ended(c)
+			const part = `{"type":"output","seq":1`
+			_, _ = host.Write([]byte(part))
+			time.Sleep(wait)
+			host.Close()
+			select {
+			case host = <-conns:
+			case err := <-done:
+				t.Fatalf("the client did not come back: %v", err)
+			}
+			_, _ = host.Write([]byte(`{"type":"ready"}` + "\n" + part))
+			host.Close()
+			waitEnded(t, done, time.Second)
+			noDial(t, conns)
+		})
+	}
+}
