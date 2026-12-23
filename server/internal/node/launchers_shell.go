@@ -3,7 +3,6 @@ package node
 import (
 	"path/filepath"
 	"runtime"
-	"strconv"
 	"strings"
 )
 
@@ -119,16 +118,4 @@ func shellWords(s string) []string {
 	}
 	flush()
 	return words
-}
-
-// passwdShell is the base name of the login shell of uid in an /etc/passwd file; "" when it has no entry.
-func passwdShell(passwd string, uid int) string {
-	id := strconv.Itoa(uid)
-	for _, line := range strings.Split(passwd, "\n") {
-		f := strings.Split(strings.TrimSpace(line), ":")
-		if len(f) == 7 && f[2] == id && f[6] != "" {
-			return filepath.Base(f[6])
-		}
-	}
-	return ""
 }
