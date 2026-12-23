@@ -203,6 +203,29 @@ func TestCutoffIndexSettledTodoChanges(t *testing.T) {
 	}
 }
 
+// An unnamed write after which nothing has settled drops what the last settled to-do added.
+func TestCutoffIndexUnnamedWriteLeavesNothingSettled(t *testing.T) {
+	key := [2]string{"m", "s"}
+	for _, c := range []struct {
+		name   string
+		change func(b *indexedBook)
+	}{
+		{"deleted", func(b *indexedBook) { b.write(func() { delete(b.todos, "old") }) }},
+		{"reopened", func(b *indexedBook) { b.write(func() { b.todos["old"].closed = false }) }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			b := newIndexedBook(map[string]*cutoffBookTask{"old": closedTask(indexNow.Add(-90*24*time.Hour), "s")})
+			if _, ok := b.check(t, indexNow, "settled")[key]; !ok {
+				t.Fatal("the settled to-do adds no cutoff")
+			}
+			c.change(b)
+			if got, ok := b.check(t, indexNow, c.name)[key]; ok {
+				t.Errorf("cutoff %v kept after the only settled to-do went", got)
+			}
+		})
+	}
+}
+
 // A generation of zero is a book nothing loaded: every read is made anew.
 func TestCutoffIndexKeepsNothingAtGenerationZero(t *testing.T) {
 	b := newIndexedBook(map[string]*cutoffBookTask{"t": closedTask(indexNow, "s")})
