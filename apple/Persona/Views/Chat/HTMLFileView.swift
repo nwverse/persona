@@ -59,8 +59,10 @@ struct HTMLFileView: View {
     private var site: HTMLPageServer.Site? {
         let folder = HTMLResources.resolve(dir, ".")
         let name = (path as NSString).lastPathComponent
+        // What the page itself asks for is held to its own folder only (not the conversation's), by the same scope.
+        let scope = open ? HTMLReadScope(page: path, cwd: nil, home: home) : nil
         return HTMLPageSite.address(of: (folder == "/" ? "" : folder) + "/" + name)
-            .map { .init(address: $0, folder: folder, fetch: fetch(open ? [folder] : [])) }
+            .map { .init(address: $0, folder: folder, fetch: fetch(open ? [folder] : []), scope: scope) }
     }
 
     private var note: String {
@@ -238,6 +240,8 @@ struct IsolatedWebView: UIViewRepresentable {
         /// The page's folder on the machine (absolute).
         let folder: String
         let fetch: HTMLResources.Fetch
+        /// With scripts and network both on: what the page may read (`HTMLPageSite.file`'s scope).
+        var scope: HTMLReadScope? = nil
     }
 
     let site: Site
@@ -251,7 +255,7 @@ struct IsolatedWebView: UIViewRepresentable {
     func webView(_ webView: WKWebView, start task: any WKURLSchemeTask) {
         guard let url = task.request.url, task.request.httpMethod == "GET" else { return answer(task, nil) }
         if HTMLPageSite.isPage(url, site.address) { return answer(task, Data(page.utf8), type: "text/html; charset=utf-8") }
-        guard let path = HTMLPageSite.file(for: url, folder: site.folder), count < HTMLPageSite.maxFiles else { return answer(task, nil) }
+        guard let path = HTMLPageSite.file(for: url, folder: site.folder, scope: site.scope), count < HTMLPageSite.maxFiles else { return answer(task, nil) }
         count += 1
         let id = ObjectIdentifier(task), fetch = site.fetch
         open[id] = task

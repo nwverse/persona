@@ -31,6 +31,7 @@ struct HTMLReadScopeTests {
                 let roots: [Root]
                 let path: String
                 let read: Bool
+                let script: Bool
             }
             let name: String
             let input: Input
@@ -59,6 +60,10 @@ struct HTMLReadScopeTests {
             #expect(scope.roots.map(\.subfolders) == c.expected.roots.map(\.subfolders), "\(c.name): subfolders")
             #expect(path == c.expected.path, "\(c.name): path")
             #expect(scope.reads(path) == c.expected.read, "\(c.name): read")
+            // What the page asks for once it runs: its own address, the same check with the page's folder only.
+            let page = HTMLReadScope(page: c.input.page, cwd: nil, home: c.input.home)
+            let url = try #require(HTMLPageSite.address(of: path), "\(c.name): address")
+            #expect((HTMLPageSite.file(for: url, folder: page.roots[0].folder, scope: page) != nil) == c.expected.script, "\(c.name): script")
         }
     }
 
