@@ -61,7 +61,7 @@ func TestCutoffsFollowWritersOfALongClosedTodo(t *testing.T) {
 	for i, write := range []func(){
 		func() { _ = s.linkTodoAgent(ctx, "open", "mac", "a", "", "", "") },
 		func() { _ = s.linkReviewer(ctx, "old", "mac", "r", "", "", "") },
-		func() { s.releaseRoleStageAgent(ctx, "old", "mac", "b") },
+		func() { _ = s.releaseRoleStageAgent(ctx, "old", agents[1]) },
 		func() { s.rollbackResumeTodo(ctx, "old", "mac", "c") },
 		func() { _, _ = s.linkTodoSpace(ctx, "open", "mac", "/sp") },
 		func() { s.applyTodoRow(ctx, "old", db.TodoRow{ID: "old"}, nil) },
