@@ -10,7 +10,9 @@ import { useGroupPreview } from "../../../lib/conversation-groups";
 import { useRecentCount } from "../../../lib/sidebar-recent";
 import { useSidebarDerivedNav } from "../../../lib/labs";
 import { useShownManager } from "../../../lib/manager-choice";
-import { personaChatOrder } from "../../sidebar-persona-order";
+import { storedValue } from "../../../lib/compatibility";
+import { useTaskChatFallback } from "../../../lib/task-chat-origins";
+import { personaChatOrder, SIDEBAR_PRIMARY_TAB_KEY, visibleChatIds } from "../../sidebar-persona-order";
 import { activityOf } from "../../../lib/format";
 import { href, type Route } from "../../../lib/router";
 import { pickMainChat } from "../../../lib/handoff";
@@ -31,8 +33,8 @@ import type { UIColor } from "../../../lib/extension-ui-v6";
 import { ShellLive } from "../../../core/ShellSlots";
 import { usePublicUIPlacements } from "../../../lib/ui-placements-client";
 import { NAV_SEARCH_CHATS, NAV_SIDEBAR_AGENTS_ADD, projectSidebarAgents, projectSidebarConversations, projectSidebarHeader } from "../../sidebar-placements";
-
-export const SIDEBAR_CONTROL = "touch-hit relative z-10 flex shrink-0 items-center justify-center rounded-control text-ink-3 transition-[background-color,color,transform] duration-150 hover:bg-hover hover:text-ink active:scale-[0.94]";
+import { SIDEBAR_CONTROL } from "../../SidebarAtoms";
+export { SIDEBAR_CONTROL };
 
 /** The button that folds the sidebar to the rail and opens it again (⌘⌥B by default; the hint follows a rebinding). */
 export function CollapseButton({ collapsed, chord, size = "md", onToggle }: { collapsed: boolean; chord?: string; size?: "sm" | "md"; onToggle?: (keepFocus: boolean) => void }) {
@@ -111,27 +113,24 @@ export function SidebarRail({ route, onSearch, onNewAgent, hideCollapse = false,
   const manager = useShownManager();
   const live = useStore((s) => assistant && s.sessions[assistant.machine_id]);
   const mutes = useStore((s) => s.mutes);
+  const derived = useSidebarDerivedNav();
+  const chats = useMemo(() => sidebarConversations(assistant?.conversations ?? [], live ?? [], manager), [assistant, live, manager]);
+  const taskChats = useTaskChatFallback(chats, assistant?.main, assistant?.background_supervisor);
   const preview = useGroupPreview(assistant);
   const order = useMemo(() => personaChatOrder({
-    assistant, conversations: sidebarConversations(assistant?.conversations ?? [], live ?? [], manager),
+    assistant, conversations: chats, taskChats, derivedKey: derived ? activeKey : undefined,
     preview, mutes, recentCount: convPlacement.recentLimit, sections: convPlacement,
     treeRunningIds: new Set(conversations.filter((c) => c.running).map((c) => c.id)),
     treeNeedsYouIds: new Set(tree?.directions.filter((d) => d.counts.needs_you).map((d) => d.id)),
-  }), [assistant, live, manager, preview, mutes, convPlacement, conversations, tree]);
+  }), [assistant, chats, taskChats, derived, activeKey, preview, mutes, convPlacement, conversations, tree]);
   const { isFolded } = useTagGroupFolds(order.tagGroups, activeKey);
   const [recentFolded] = useFolded("recent-chats", false, { holds: order.plan.recent.some((c) => activeKey === `j:${c.session_id}`) });
-  const derived = useSidebarDerivedNav();
   const directions = convPlacement.showPinnedSection ? order.directions.filter((d) => !order.orthogonal || !d.conversation) : [];
-  // A saved fold only hides rows when the expanded sidebar draws a Recent heading.
-  const hasSubgroups = directions.length || order.displayedPins.length || order.tagGroups.length ||
-    (!derived && order.plan.waiting.length);
-  const visible = new Set([
-    ...directions.map((d) => d.id),
-    ...order.displayedPins.map((c) => c.session_id),
-    ...order.tagGroups.flatMap((g) => isFolded(g.tag) ? [] : g.items.map((c) => c.session_id)),
-    ...order.plan.waiting.map((c) => c.session_id),
-    ...(convPlacement.showRecentSection && !(hasSubgroups && recentFolded) ? order.plan.recent.map((c) => c.session_id) : []),
-  ]);
+  // Expanding the rail restores the saved primary tab and starts the Chats panel on Mine.
+  const tab = derived && agentsPlacement.showSection ? storedValue(SIDEBAR_PRIMARY_TAB_KEY) : null;
+  const visible = tab === "local" || tab === "dispatched" ? new Set<string>()
+    : visibleChatIds(directions, order.displayedPins, order.tagGroups, isFolded, order.plan.waiting,
+      convPlacement.showRecentSection ? order.plan.recent : [], recentFolded);
   const homes = sidebarHomes(tree, conversations, visible, assistant?.background_supervisor);
   const background = mainDirectionCounts(secretaryDirection(unifiedTree, main?.session_id), mainWaiting, homes);
   const pending = background.needs_you;

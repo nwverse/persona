@@ -12,7 +12,6 @@ import (
 	"sort"
 	"strings"
 	"time"
-	"unicode"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
@@ -22,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/textfmt"
 	"github.com/nwverse/persona/server/internal/updatelayers"
 )
 
@@ -133,6 +133,8 @@ type managerInfo struct {
 	TasksSearchV1 bool `json:"tasks_search_v1,omitempty"`
 	// TasksSummaryV2: this manager's TaskSummary carries the quiet and priority scalars (assistantwire.CapabilityTaskSummaryV2).
 	TasksSummaryV2 bool `json:"tasks_summary_v2,omitempty"`
+	// TasksConversationFilter: this manager scopes Task lists and counts by related_conversation_id.
+	TasksConversationFilter bool `json:"tasks_conversation_filter_v1,omitempty"`
 	// TasksRoundsV1: this manager serves GET /api/v1/tasks/{id}/rounds (assistantwire.CapabilityTaskRounds).
 	TasksRoundsV1 bool `json:"tasks_rounds_v1,omitempty"`
 	// TasksWriteAckV2: this manager's TaskWritten receipt carries the v2 scalars due_at/priority/project/cancelled_at
@@ -228,6 +230,7 @@ func (h *Hub) managerList(ctx context.Context) ([]managerInfo, error) {
 			m.TasksDecisionLaterV1 = p.offersTaskDecisionLater()
 			m.TasksSearchV1 = p.offersTaskSearch()
 			m.TasksSummaryV2 = p.offersTaskSummaryV2()
+			m.TasksConversationFilter = p.offersTaskConversationFilter()
 			m.TasksRoundsV1 = p.offersTaskRounds()
 			m.TasksWriteAckV2 = p.offersTaskWriteAckV2()
 			m.ExtensionInfoAccessScoped = slices.Contains(p.Capabilities, assistantwire.CapabilityExtensionInfoAccessScoped)
@@ -612,34 +615,9 @@ func (h *Hub) newManagerID(ctx context.Context) (string, error) {
 	return "", errors.New("no free manager id")
 }
 
-// bidiFormat: r is a bidirectional formatting character (marks, embeddings, overrides, isolates).
-func bidiFormat(r rune) bool {
-	switch {
-	case r == 0x061C, r == 0x200E, r == 0x200F, r >= 0x202A && r <= 0x202E, r >= 0x2066 && r <= 0x2069:
-		return true
-	}
-	return false
-}
-
-// managerName checks a manager's name: 1–40 characters, no control characters (C0 and C1) and no bidirectional
-// formatting characters (they would let a name show as another in the apps).
+// managerName checks and trims a manager's display name.
 func managerName(s string) (string, error) {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return "", errors.New("name is required")
-	}
-	if len([]rune(s)) > 40 {
-		return "", errors.New("name is longer than 40 characters")
-	}
-	for _, r := range s {
-		if unicode.IsControl(r) {
-			return "", errors.New("name has a control character")
-		}
-		if bidiFormat(r) {
-			return "", errors.New("name has a bidirectional formatting character")
-		}
-	}
-	return s, nil
+	return textfmt.ValidateName(s)
 }
 
 // managerRoutes are the roster's endpoints for the apps (docs/protocol/protocol.md "Managers"). Reading is open to every

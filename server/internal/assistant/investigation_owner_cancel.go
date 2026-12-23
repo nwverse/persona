@@ -4,12 +4,24 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/db"
 )
+
+func ownerCancellationCard(d db.TodoDecisionRow) bool {
+	if d.Source != db.DecisionCard || d.SourceMessage == "" {
+		return false
+	}
+	if d.SourceMachine != "" || d.SourceSession != "" {
+		return d.SourceMachine != "" && d.SourceSession != ""
+	}
+	asked, err := time.Parse(timeKeyLayout, strings.TrimPrefix(d.AskID, askDecisionPrefix))
+	return err == nil && d.SourceMessage == d.AskID && d.AskID == decisionReceiptKey(asked)
+}
 
 // ownerCancellationDecision verifies an existing owner answer. The supervisor
 // supplies the exact decision it interprets as cancelling this follow-up; notes
@@ -28,7 +40,7 @@ func (s *Service) ownerCancellationDecision(ctx context.Context, t Todo, id stri
 			d.CreatedAt.Before(t.CreatedAt.Truncate(time.Microsecond)) || t.ReopenedAt != nil && d.CreatedAt.Before(t.ReopenedAt.Truncate(time.Microsecond)) {
 			continue
 		}
-		if d.Source == db.DecisionCard && d.SourceMessage != "" && d.SourceMachine != "" && d.SourceSession != "" {
+		if ownerCancellationCard(d) {
 			return d, nil
 		}
 		if d.Source == db.DecisionManual && d.SourceMachine != "" && d.SourceSession != "" {
@@ -92,7 +104,7 @@ func (s *Service) ownerAbandonedFollowUp(ctx context.Context, target Todo, f rec
 	}
 	return slices.ContainsFunc(rows, func(current db.TodoDecisionRow) bool {
 		current.CreatedAt = current.CreatedAt.UTC()
-		return current == d && current.SupersededBy == ""
+		return reflect.DeepEqual(current, d) && current.SupersededBy == ""
 	})
 }
 

@@ -12,7 +12,7 @@ import { defaultManager, sameManager } from "../lib/manager-choice";
 import { href, navigate, onLinkClick, type Route } from "../lib/router";
 import { refreshTodos, useStore } from "../lib/store";
 import { latestReview } from "../lib/supervision";
-import { askOptions, hasExecutionOffer, openAsk, type Todo } from "../lib/todos";
+import { askOptions, hasExecutionOffer, hasVisualEvidence, openAsk, type Todo } from "../lib/todos";
 import { findPRAuthReadFailure } from "../lib/delivery-verification";
 import type { Interaction } from "../lib/types";
 import { ContextView } from "../ui/ContextView";
@@ -30,6 +30,7 @@ function requiresDetailReview(todo: Todo): boolean {
     openRisk ||
     // A writable continuation needs its scope and execution permission visible before selection.
     hasExecutionOffer(ask) ||
+    askOptions(ask).some((option) => option.drops_findings?.length) ||
     ask.why_owner === "irreversible" ||
     ask.why_owner === "visible_to_others" ||
     Boolean(ask.questions?.length) ||
@@ -134,7 +135,7 @@ function OverviewDecisionRow({ todo, interactions, recheck = false }: { todo: To
           </span>
         )}
       </a>
-      {ask?.visual_evidence?.screenshots?.length ? <div className="px-3 pb-2.5"><DecisionVisualEvidence key={ask.asked_at} ask={ask} todo={todo} /></div> : null}
+      {ask && hasVisualEvidence(ask) ? <div className="px-3 pb-2.5"><DecisionVisualEvidence key={ask.asked_at} ask={ask} todo={todo} /></div> : null}
       {runQuestion && evidenceCards}
       <div className="flex flex-wrap items-center gap-1.5 px-3 pb-2 pl-10.5">
         {answered ? (

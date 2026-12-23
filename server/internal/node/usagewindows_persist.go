@@ -6,12 +6,12 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/usagequota/orchestrator"
+	"github.com/nwverse/persona/server/internal/node/agentexec/usagequota/orchestrator"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // Persistence and the windows.json restore state machine live in
-// agentexec/usagequota/orchestrator. The root keeps the *Node state, mutexes
+// node/agentexec/usagequota/orchestrator. The root keeps the *Node state, mutexes
 // and the restore-once/persist sequencing; these wrappers preserve the
 // historical method names and white-box call sites.
 
@@ -52,6 +52,7 @@ func (n *Node) restoreUsageWindows(now time.Time) {
 		st.dirty = len(res.Accounts) != res.Count || res.Sanitized
 		if len(res.Accounts) != 0 {
 			st.accounts, st.at, st.scanRestored = res.Accounts, res.At, true
+			st.builtinAgyInferred = res.BuiltinAgyInferred && hasBuiltinAgyNamedOrKeyedEntry(st.accounts)
 		}
 		st.mu.Unlock()
 	})
@@ -84,10 +85,10 @@ func (n *Node) persistUsageWindows() {
 		st.mu.Unlock()
 		return
 	}
-	accounts := st.accounts
+	accounts, inferred := st.accounts, st.builtinAgyInferred
 	st.dirty = false
 	st.mu.Unlock()
-	if err := n.writeUsageWindowsFile(accounts); err != nil {
+	if err := n.usageWindowsStore().WriteWithAgyOrigin(accounts, inferred); err != nil {
 		st.mu.Lock()
 		st.dirty = true
 		st.mu.Unlock()
