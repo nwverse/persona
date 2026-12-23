@@ -18,12 +18,29 @@ import (
 )
 
 // codeModeAllowed gates local code_exec advertisement and execution in personad mcp.
-// The manager already projects code_mode only for owner assistant sessions on the full
-// tool set; this local check is defense-in-depth so guest, narrow tool_set, routine
+// The manager projects an effective session capability; this local check is
+// defense-in-depth so guest, narrow tool_set, routine
 // and readonly-report processes never advertise or execute scripts even against a
 // misconfigured or mock node.
 func codeModeAllowed(projected, routine, readonlyReports bool) bool {
-	return projected && !isGuest() && toolSet() == "" && !routine && !readonlyReports
+	return projected && !isGuest() && toolSet() == "" && mcpScope() != nodeclient.MCPScopeDesktop && !routine && !readonlyReports
+}
+
+func workerCodeModeAllowed(res assistantwire.MCPLocalToolsReply) bool {
+	// Worker admission is an explicit read projection from the manager, never
+	// inherited from an older owner's boolean or a write-capable projection.
+	if res.CodeModeLevel != codemode.LevelRead || res.Session == "" {
+		return false
+	}
+	reads := map[string]bool{}
+	for _, t := range res.Tools {
+		name := compat.MCPToolIdentity(t.Name)
+		if name != "" && t.Access == proto.ToolAccessRead && !foldMetaNames[name] && !codemode.IsMetaTool(name) &&
+			!(os.Getenv("PERSONA_MCP_EXCLUDE_A2A") == "1" && assistantwire.IsA2ATool(name)) {
+			reads[name] = true
+		}
+	}
+	return len(reads) >= codemode.WorkerMinReads
 }
 
 // codeExecSummary is the structured summary telemetry emitted after each local
@@ -66,7 +83,7 @@ func resolveCodeExecSnapshot(ctx context.Context) (toolSnapshot, error) {
 	if err == nil {
 		return snap, nil
 	}
-	if directory := sotaState(ctx); directory != nil {
+	if directory := sotaState(ctx); isAssistant() && directory != nil {
 		if current := directory.current(); current.CodeMode {
 			return current, nil
 		}

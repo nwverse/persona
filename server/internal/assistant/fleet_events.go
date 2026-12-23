@@ -532,15 +532,12 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		}
 		out := s.sessionMCPToolsSince(ctx, machine, session, p.Assistant, p.Guest, p.Revision)
 		visibility, _ := out["tool_visibility"].(assistantwire.ToolVisibilityDecision)
-		out["op_id_dedup"] = true
-		if !p.WithVisibility {
-			delete(out, "tool_visibility")
-		}
-		if p.CatalogOnly {
-			delete(out, "tools")
+		if exttools.PrepareDiscoveryReply(out, p) {
 			return out, true, nil
 		}
-		tools, full, guest := exttools.DiscoveryTools(out, out["tools"], s.ext, exttools.CodeModeEnabled(s.settings(ctx).CodeMode), p.Assistant, p.Guest || s.isGuest(ctx, machine, session), toolSetOf(ctx))
+		cfg := s.settings(ctx)
+		tools, full, guest := exttools.DiscoveryToolsWithLevel(out, out["tools"], s.ext, exttools.CodeModeLevel(string(cfg.CodeModeLevel), cfg.CodeMode),
+			p.Assistant && s.assistantDiscovery(ctx, machine, session), p.Guest || s.isGuest(ctx, machine, session), toolSetOf(ctx), exttools.WorkerCodeModeCheck(ctx, machine, session, s.conversationAgyRestriction, s.conversationOriginOf, s.session))
 		if p.ToolSet == assistantwire.ToolSetDesktop || p.ToolSet == assistantwire.ReadonlyReportsToolSet {
 			return out, true, nil
 		}

@@ -5,6 +5,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/codemode"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -161,11 +162,10 @@ type MCPToolsReply struct {
 	SOTAScene   string            `json:"sota_scene,omitempty"`
 	SOTALoading []SOTALoadingHint `json:"sota_loading,omitempty"`
 	Folding     bool              `json:"folding,omitempty"`
-	// CodeMode is true when the owner has enabled assistant.code_mode and this
-	// discovery is an owner, non-guest, full tool set. The personad mcp server
-	// advertises the local code_exec aggregation tool only for such replies.
-	// Absent (older manager) reads as false.
-	CodeMode bool `json:"code_mode,omitempty"`
+	// CodeMode announces local code execution for this session. Older nodes use
+	// the boolean as a read-only capability. The effective level is session-scoped.
+	CodeMode      bool           `json:"code_mode,omitempty"`
+	CodeModeLevel codemode.Level `json:"code_mode_level,omitempty"`
 	// SOTABudgets carries the manager's saved compact-surface byte budgets; absent keeps the shipped defaults.
 	SOTABudgets    *SOTAToolBudgets        `json:"sota_budgets,omitempty"`
 	Error          MCPDiscoveryFailure     `json:"error,omitempty"`

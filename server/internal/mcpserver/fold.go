@@ -213,14 +213,6 @@ func foldMetaTool(name string) map[string]any {
 
 const foldCallInstructionExample = ` Example: {"name":"task_get","arguments":{"id":"todo_..."}}.`
 
-// codeExecUsageInstruction is appended to initialize.instructions only when the
-// manager projects code_mode:true (the code_exec tool is then advertised). It gives
-// the deterministic selection rule the P0 zero-call review found missing.
-const codeExecUsageInstruction = " For 3 or more same-shape read-only queries, multi-source or multi-keyword " +
-	"checks, cross-project/cross-conversation counts, or large payloads that need filter/dedupe/statistics, use code_exec " +
-	"to run one bounded read-only aggregation script; use ordinary tools directly for 1-2 small point lookups. Write tools " +
-	"are never run inside code_exec and keep their normal approval path."
-
 // codeExecToolDef builds the advertised code_exec tool definition from its prompt file.
 func codeExecToolDef() map[string]any {
 	t := prompts.Tool(codeExecTool)
@@ -265,7 +257,7 @@ func initializeInstructions(ctx context.Context, base, client string) string {
 		base += foldUsageInstruction
 	}
 	if snap.CodeMode {
-		base += codeExecUsageInstruction
+		base += " " + prompts.RenderCodeModeGuidance()
 	}
 	base += assistantFoldedGroupHint(snap.Fold)
 	// The isolated Claude Code pilot verified English guidance in initialize.instructions.

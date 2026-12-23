@@ -32,8 +32,9 @@ type toolSnapshot struct {
 	Promoted []string
 	// Space marks a Space conversation's list for the runtimes that check its tools (persona/space).
 	Space bool
-	// CodeMode is the manager's owner/non-guest/full-tool-set projection for assistant.code_mode.
-	CodeMode bool
+	// CodeMode and CodeModeLevel are the effective session capability after local filtering.
+	CodeMode      bool
+	CodeModeLevel codemode.Level
 	// CodeCatalog holds the session's full tool catalog with authoritative Access tags for
 	// local code_exec orchestration. Excluded from fingerprint like Fold.
 	CodeCatalog []codemode.ToolSpec
