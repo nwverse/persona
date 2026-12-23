@@ -5,7 +5,9 @@ import (
 	"slices"
 	"sync"
 
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // listBase is what a node's sessions.patch applies to (nodeproto.SessionListPatch, #18637): the rows of the last list
@@ -128,4 +130,29 @@ func (b *listBase) apply(params json.RawMessage) (full []byte, list []proto.Sess
 		return fail()
 	}
 	return append(full, "]}"...), list, raws, false
+}
+
+// Older nodes that only send whole lists cannot be asked to replay one.
+func (m *Machine) canResyncSessionList(peer *rpc.Peer) bool {
+	m.mu.Lock()
+	supported := peer == m.peer && slices.Contains(m.info.Capabilities, nodeproto.SessionListPatch)
+	m.mu.Unlock()
+	// Once a request is out, preserve its answer even under continued pressure.
+	m.listBase.mu.Lock()
+	defer m.listBase.mu.Unlock()
+	return supported && !m.listBase.asked
+}
+
+// A burst can leave several markers before the worker reaches the first.
+// They share the same outstanding request as patches without a base.
+func (m *Machine) resyncSessionList() {
+	b := &m.listBase
+	b.mu.Lock()
+	ask := !b.asked
+	b.known, b.asked = false, true
+	b.ids, b.raws, b.sessions = nil, nil, nil
+	b.mu.Unlock()
+	if ask {
+		m.queueNote(nodeproto.EventSessionsResync, json.RawMessage(`{}`))
+	}
 }
