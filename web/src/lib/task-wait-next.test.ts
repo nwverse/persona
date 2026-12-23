@@ -74,7 +74,7 @@ describe("waitNext", () => {
   });
 
   it("asks that of every task it still waits for, not only of the one its row names", () => {
-    const both = row({ waits_for: ["check", "badges"] });
+    const both = row({ waits_for: [{ id: "check" }, { id: "badges" }] });
     const list = (done = false) => ({ prerequisites: [{ todo_id: "check", done: false }, { todo_id: "badges", done }] });
     for (const queue of held.map((q) => q && { ...q, blockers: ["check", "badges"] })) {
       expect(next(both, plan(queue, "started", list()), "all", [other(), other(undefined, "badges")]), JSON.stringify(queue)).toBeDefined();
@@ -112,7 +112,7 @@ describe("waitNext", () => {
     expect(next(row({ ...full, active_blockers: [blocker("todo_done", "check")] }), queued, "all")).toBe("auto");
     expect(next(row({ ...full, active_blockers: [blocker("todo_done", "check"), blocker("external_pr", "acme/site#7")] }), queued, "all")).toBeUndefined();
     // a second task, named by either kind of row
-    for (const more of [{ waits_for: ["check", "badges"] }, { ...full, active_blockers: [blocker("todo_done", "check"), blocker("todo_done", "badges")] }]) {
+    for (const more of [{ waits_for: [{ id: "check" }, { id: "badges" }] }, { ...full, active_blockers: [blocker("todo_done", "check"), blocker("todo_done", "badges")] }]) {
       expect(next(row(more), queued, "all", [other(), other(undefined, "badges")]), JSON.stringify(more)).toBe("auto");
       expect(next(row(more), queued, "all", [other(), other({ phase: "cancelled", cancelled_at: AT }, "badges")]), JSON.stringify(more)).toBeUndefined();
     }
@@ -143,7 +143,7 @@ describe("waitNext", () => {
     const others = [other(), other(undefined, "badges")];
     // every task is under way, and the row waits for the one only
     expect(next(row(), plan({ ...gate, blockers: ["badges"] }), "all", others)).toBeUndefined();
-    expect(next(row({ waits_for: ["check", "badges"] }), plan({ ...gate, blockers: ["check", "badges"] }), "all", others)).toBe("accepted");
+    expect(next(row({ waits_for: [{ id: "check" }, { id: "badges" }] }), plan({ ...gate, blockers: ["check", "badges"] }), "all", others)).toBe("accepted");
     // the other queue goes by the links as they are
     expect(next(row(), plan({ key: "todo_blockers", reason: "Waiting", blockers: ["check", "badges"] }), "all", others)).toBe("auto");
   });

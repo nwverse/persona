@@ -30,7 +30,7 @@ function allComing(todo: Todo, task: PlanTask, find: (id: string) => Todo | unde
   const open = todo.active_blockers ?? [];
   // a pull request or a manual check may never come: another kind of wait, or one the Core list leaves unnamed
   if (!named || open.some((b) => b.kind !== "todo_done") || queue && !queue.blockers?.length) return false;
-  const now: string[] = [named, ...(todo.waits_for ?? []), ...open.map((b) => b.target_ref)]; // what the row waits for as it is
+  const now: string[] = [named, ...(todo.waits_for ?? []).map((p) => p.id), ...open.map((b) => b.target_ref)]; // what the row waits for as it is
   // A start that needs acceptance is held to the links it was approved with, and its queue lists what holds it now: one
   // the row has lost since holds it until the link is back or a new plan is approved.
   if (queue?.key === "request_prerequisites" && queue.blockers?.some((id) => !now.includes(id))) return false;

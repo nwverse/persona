@@ -99,7 +99,7 @@ describe("taskSummaryToTodo", () => {
   it("keeps every task a Core wait names, and lets go of them with the next read of the row", () => {
     const tasks = [{ id: "todo_p" as never, title: "Prepare the data" }, { id: "todo_q" as never, title: "Check the layout" }];
     const listed = taskSummaryToTodo(summary({ phase: "waiting", wait: { kind: "dependency", blocked_by: tasks } }));
-    expect(listed.waits_for).toEqual(["todo_p", "todo_q"]);
+    expect(listed.waits_for?.map((task) => task.id)).toEqual(["todo_p", "todo_q"]);
     // a pull request holds it now, which the wait does not name
     const read = taskDetailToTodoRow({ ...summary({ phase: "waiting" }), wait: { kind: "dependency" } } as never)!;
     expect({ ...listed, ...read }.waits_for).toBeUndefined();
