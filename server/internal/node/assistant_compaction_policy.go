@@ -453,9 +453,9 @@ func (n *Node) assistantCompactionSettings(id, cwd, settings string, c assistant
 	}
 	s["skillOverrides"] = overrides
 	n.assistantUserSetup(s, cwd, c.profile) // a private profile: ~/.claude's instructions out, the user's skill switches in
-	// Inbox AI-twin conversations never use shared auto-memory (CLAUDE_CODE_DISABLE_AUTO_MEMORY=1, no
-	// autoMemoryDirectory) so untrusted external messages cannot pollute memory or trigger approval cards (#21454).
-	if c.origin == originInbox || (!c.originKnown && n.assistantOrigin(id) == originInbox) || (oneMemory(cwd) && (n.memoryManaged(cwd) || n.assistantLark(context.Background()).AutoMemoryOff)) {
+	// Keep shared auto-memory off for Inbox AI twins and visitors, and leave managed memory to its writer.
+	if c.origin == originInbox || (!c.originKnown && n.assistantOrigin(id) == originInbox) || n.isVisitorSession(id) ||
+		(oneMemory(cwd) && (n.memoryManaged(cwd) || n.assistantLark(context.Background()).AutoMemoryOff)) {
 		delete(s, "autoMemoryDirectory")
 		env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
 		s["env"] = env

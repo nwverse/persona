@@ -8,6 +8,9 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/sdk/go/kbdoc"
+	"github.com/nwverse/persona/server/internal/kb/kbdocadapt/markdown"
 )
 
 // oneMemoryNode is a node in a temporary home with the assistant's directory, the Health space's, the default Claude
@@ -165,6 +168,29 @@ func TestAssistantMemoryIsOneDirectoryInEveryProfile(t *testing.T) {
 	}
 	if !strings.Contains(readNote(t, n.shared, dreamNoteName), "Prefers tea.") || !noteMissing(n.private, dreamNoteName) {
 		t.Error("dreaming did not write the one memory")
+	}
+}
+
+func TestManagedMemoryDisablesClaudeAutoMemory(t *testing.T) {
+	n := newOneMemoryNode(t)
+	const note = "Owner note.\n"
+	writeNote(t, n.shared, "note.md", note, time.Time{})
+	store := markdown.NewMarkdownAdapter(n.shared)
+	if _, err := store.Import(t.Context(), kbdoc.MarkdownImport{Online: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	if dir := n.conversationMemoryDir("test-id", n.cwd); dir != "" {
+		t.Errorf("managed memory directory was handed to Claude: %q", dir)
+	}
+	settings := writtenSettings(t, n.Node, n.cwd, "", n.privateProfile)
+	env, _ := settings["env"].(map[string]any)
+	if dir, ok := settings["autoMemoryDirectory"]; ok || env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] != "1" {
+		t.Errorf("managed memory settings: autoMemoryDirectory = %v, CLAUDE_CODE_DISABLE_AUTO_MEMORY = %v",
+			dir, env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"])
+	}
+	if got := readNote(t, n.shared, "note.md"); got != note {
+		t.Errorf("managed memory projection = %q, want %q", got, note)
 	}
 }
 

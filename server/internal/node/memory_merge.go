@@ -163,11 +163,11 @@ func (n *Node) mergedMemoryDir(cwd string) string {
 }
 
 // conversationMemoryDir is the autoMemoryDirectory of conversation id's Claude start in cwd, "" when the start keeps
-// Claude Code's own or disables auto memory: a guest or a meeting's room, an Inbox AI twin (auto memory is off there),
-// and any directory but the assistant's own.
+// Claude Code's own or disables auto memory: guests, visitors, Inbox AI twins, and managed scopes
+// leave the shared directory alone. Only the assistant's own directory can use shared auto memory.
 func (n *Node) conversationMemoryDir(id, cwd string) string {
 	isGuest, _, _, _, _ := n.guestSessionInfo(id, cwd)
-	if !oneMemory(cwd) || isGuest || n.assistantOrigin(id) == originInbox || n.memoryManaged(cwd) {
+	if !oneMemory(cwd) || isGuest || n.assistantOrigin(id) == originInbox || n.isVisitorSession(id) || n.memoryManaged(cwd) {
 		return ""
 	}
 	return n.memoryForUse(cwd)
