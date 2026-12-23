@@ -2,7 +2,6 @@ package assistant
 
 import (
 	"context"
-	"sync"
 	"sync/atomic"
 	"time"
 
@@ -24,10 +23,8 @@ import (
 type liveState struct {
 	component atomic.Pointer[fleetlive.Component] // the Live Activity's content and Persona Link's summary (fleetLive)
 
-	mu         sync.Mutex
-	countsTold bool            // the hub has the counts view the live loop made last (counts_view.go)
-	counts     countsTeller    // the live loop's own
-	trays      traytell.Teller // the conversations' trays (counts_view.go tellTrays, #25810)
+	counts countsTeller    // the live loop's own
+	trays  traytell.Teller // the conversations' trays (counts_view.go tellTrays, #25810)
 }
 
 // fleetLive is the fleet's live content (internal/assistant/fleetlive). A Service gets it at its first use, a Service
@@ -83,10 +80,7 @@ func (h fleetLiveHost) FleetMachines() []fleetlive.Machine {
 func (h fleetLiveHost) FleetOn() bool { return h.s.fleetOn() }
 
 func (h fleetLiveHost) ForgetCountsTold() {
-	l := &h.s.fleet.live
-	l.mu.Lock()
-	l.countsTold = false
-	l.mu.Unlock()
+	h.s.fleet.live.counts.view.ForgetTold()
 }
 
 func (h fleetLiveHost) HideAgentIntroducedUnread(ctx context.Context) bool {
