@@ -7,6 +7,7 @@ import (
 	"net"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/noderunner/runnerproto"
@@ -26,7 +27,9 @@ func dropped(c *Client) bool {
 // waitDropped returns once the host dropped c, which does not read.
 func waitDropped(t *testing.T, c *Client) {
 	t.Helper()
-	for end := time.Now().Add(30 * time.Second); !dropped(c); time.Sleep(100 * time.Millisecond) {
+	tick := time.NewTicker(100 * time.Millisecond)
+	defer tick.Stop()
+	for end := time.Now().Add(30 * time.Second); !dropped(c); <-tick.C {
 		if time.Now().After(end) {
 			t.Fatal("the host did not drop the client")
 		}
@@ -61,7 +64,9 @@ func dialOld(t *testing.T, m runnerproto.Metadata, last uint64) *Client {
 func holds(t *testing.T, c *Client, d time.Duration) {
 	t.Helper()
 	conn := c.conn
-	for end := time.Now().Add(d); time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+	tick := time.NewTicker(5 * time.Millisecond)
+	defer tick.Stop()
+	for end := time.Now().Add(d); time.Now().Before(end); <-tick.C {
 		if err := c.Send(runnerproto.Request{Type: runnerproto.RequestHeartbeat}); err != nil {
 			t.Fatalf("lost the runner: %v", err)
 		}
@@ -152,14 +157,30 @@ func noDial(t *testing.T, conns <-chan net.Conn) {
 	}
 }
 
+// readingConn is a connection that tells when its client starts to read.
+type readingConn struct {
+	net.Conn
+	reading chan<- struct{}
+}
+
+func (c readingConn) Read(b []byte) (int, error) {
+	select {
+	case c.reading <- struct{}{}:
+	default:
+	}
+	return c.Conn.Read(b)
+}
+
 // Close is final for a client blocked in Next, and for one that was away long enough to be dropped.
 func TestClosedClientDoesNotDial(t *testing.T) {
 	for _, away := range []time.Duration{0, 5500 * time.Millisecond} {
 		m, conns := fakeHost(t)
 		c, _ := dialFake(t, m, conns)
-		time.Sleep(away)
+		c.back = c.back.Add(-away)
+		reading := make(chan struct{}, 1)
+		c.conn.Conn = readingConn{c.conn.Conn, reading}
 		done := ended(c)
-		time.Sleep(20 * time.Millisecond)
+		<-reading
 		c.Close()
 		waitEnded(t, done, time.Second)
 		noDial(t, conns)
@@ -203,19 +224,29 @@ func TestHandoverKeepsTheNewController(t *testing.T) {
 	})
 }
 
-// The same with an old controller that the host dropped and that attaches again just then.
+// The same with an old controller that the host dropped and that attaches again just then. A host from before
+// Handshake.Reattach may still take a handshake sent just before Close, so there the attempt is over first.
 func TestHandoverOfADroppedController(t *testing.T) {
 	eachHost(t, func(t *testing.T, dial dialer) {
 		m, _, _ := startHost(t, 0)
 		old := dial(t, m, 0)
 		burst(t, old, 1, 3000)
 		waitDropped(t, old)
-		done := ended(old)
-		time.Sleep(time.Duration(time.Now().UnixNano()%3000) * time.Microsecond)
-		old.Close()
-		if !old.ready.Reattach {
-			time.Sleep(50 * time.Millisecond) // an old host may still take the handshake old sent before Close
+		conn := old.conn
+		attaching := func() bool {
+			old.connMu.Lock()
+			defer old.connMu.Unlock()
+			return old.conn != conn || old.next != nil && old.ready.Reattach
 		}
+		tick := time.NewTicker(50 * time.Microsecond)
+		defer tick.Stop()
+		done := ended(old)
+		for end := time.Now().Add(10 * time.Second); !attaching(); <-tick.C {
+			if time.Now().After(end) {
+				t.Fatal("the dropped controller did not attach again")
+			}
+		}
+		old.Close()
 		c := dial(t, m, 0)
 		holds(t, c, 300*time.Millisecond)
 		waitEnded(t, done, time.Second)
@@ -255,12 +286,13 @@ func TestControllerReplacedWhileWaiting(t *testing.T) {
 			m, _, _ := startHost(t, 0)
 			first := dialOld(t, m, 0)
 			first.back = time.Now().Add(-2 * controlWriteWait)
-			done := ended(first)
 			for range outputs {
-				time.Sleep(100 * time.Millisecond)
 				send(t, first, runnerproto.Request{Type: runnerproto.RequestHeartbeat})
+				next(t, first)
 			}
-			time.Sleep(3 * time.Second)
+			_ = first.conn.SetReadDeadline(time.Time{})
+			done := ended(first)
+			time.Sleep(3 * time.Second) // sleep-ok: one real socket Read has to wait for over a second to clear the pause
 			second := dialOld(t, m, 0)
 			holds(t, second, 300*time.Millisecond)
 			waitEnded(t, done, time.Second)
@@ -304,7 +336,7 @@ func TestSlowControllerComesBack(t *testing.T) {
 		i := 1
 		for ; !dropped(c) && i < 30; i++ {
 			readBurst(t, c, i, i)
-			time.Sleep(time.Second)
+			time.Sleep(time.Second) // sleep-ok: the client is slow with each output, against the host's real write deadline
 		}
 		if !dropped(c) {
 			t.Fatal("the host did not drop the client")
@@ -360,10 +392,11 @@ func TestLargeOutputAcrossTwoPauses(t *testing.T) {
 		send(t, c, runnerproto.Request{Type: runnerproto.RequestInput, Seq: 2, Data: []byte("a\n")})
 		read(2) // nothing else is on its way: the socket is empty
 		send(t, c, runnerproto.Request{Type: runnerproto.RequestInput, Seq: 3, Data: []byte("b\nc\nlarge:600000\nend\n")})
-		time.Sleep(3 * time.Second) // the large output fills the socket behind b and c
+		// The large output fills the socket behind b and c.
+		time.Sleep(3 * time.Second) // sleep-ok: the client's first pause, shorter than the host's real write deadline
 		read(3)                     // takes the start of the large output too, and the host writes on
 		waitDropped(t, c)
-		time.Sleep(time.Second)
+		c.back = c.back.Add(-time.Second) // the client is back some time after that
 		for seq := uint64(4); seq <= 6; seq++ {
 			read(seq)
 		}
@@ -381,30 +414,32 @@ type slowConn struct {
 
 func (c *slowConn) Read(b []byte) (int, error) {
 	n, err := c.Conn.Read(b)
-	time.Sleep(c.delay)
+	time.Sleep(c.delay) // sleep-ok: the stuck process, on the synctest clock
 	return n, err
 }
 
 // A Read that is slow to return with output does not make up for the pause before it: the host may have dropped the
 // client by then.
 func TestStuckReadKeepsThePause(t *testing.T) {
-	here, host := net.Pipe()
-	defer here.Close()
-	c := &controlConn{Conn: &slowConn{here, 1100 * time.Millisecond}, pause: controlWriteWait}
-	go func() {
-		_, _ = host.Write([]byte("output"))
-		host.Close()
-	}()
-	if n, err := c.Read(make([]byte, 6)); n != 6 || err != nil {
-		t.Fatal(n, err)
-	}
-	c.Conn = here
-	if n, err := c.Read(make([]byte, 6)); n != 0 || err == nil {
-		t.Fatal(n, err)
-	}
-	if c.behind() < controlWriteWait {
-		t.Fatalf("behind for %v", c.behind())
-	}
+	synctest.Test(t, func(t *testing.T) {
+		here, host := net.Pipe()
+		defer here.Close()
+		c := &controlConn{Conn: &slowConn{here, 1100 * time.Millisecond}, pause: controlWriteWait}
+		go func() {
+			_, _ = host.Write([]byte("output"))
+			host.Close()
+		}()
+		if n, err := c.Read(make([]byte, 6)); n != 6 || err != nil {
+			t.Fatal(n, err)
+		}
+		c.Conn = here
+		if n, err := c.Read(make([]byte, 6)); n != 0 || err == nil {
+			t.Fatal(n, err)
+		}
+		if c.behind() < controlWriteWait {
+			t.Fatalf("behind for %v", c.behind())
+		}
+	})
 }
 
 // oneByteConn is a connection whose every Read finds one byte, as when the client reads faster than the host writes.
@@ -427,7 +462,7 @@ func TestConnectionEndsWithinAnOutput(t *testing.T) {
 			done := ended(c)
 			const part = `{"type":"output","seq":1`
 			_, _ = host.Write([]byte(part))
-			time.Sleep(wait)
+			time.Sleep(wait) // sleep-ok: one real socket Read has to wait for over a second here too
 			host.Close()
 			select {
 			case host = <-conns:

@@ -42,8 +42,10 @@ func TestClientAttachesAgainOnlyWhenDropped(t *testing.T) {
 			if tc.again {
 				send := runnerproto.Request{Type: runnerproto.RequestHeartbeat}
 				go func() { // answered on the new connection, once there is one
+					tick := time.NewTicker(time.Millisecond)
+					defer tick.Stop()
 					for c.Send(send) != nil {
-						time.Sleep(time.Millisecond)
+						<-tick.C
 					}
 				}()
 				if e, err := c.Next(); err != nil || e.Type != runnerproto.EventHeartbeat || c.conn == conn {
