@@ -3936,7 +3936,7 @@ coverage is reused. Database failures retain the runtime read path.
 
 A page asked for by `turns` costs what its turns hold, not what is stored behind them (#39833): the row limit (2,000, or
 10,000 for a background-folded read) only caps how far back the turns may reach. `logread.WithTurnWindow` tells the
-store how many page prompts the reader keeps, and `logread.ReadWindow` reads batches of 64, 128, then 256 rows from the
+store how many page prompts the reader keeps, and `logread.ReadBatches` reads batches of 64, 128, then 256 rows from the
 newest end until those prompts and one older line are loaded. The older line proves that there is more to page to. A
 store that ignores the hint returns more rows and the same page. A logical conversation takes each segment's page as
 durable history built it (`durablehistory.WithPageTaker`) instead of decoding the JSON the same process has just

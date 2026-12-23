@@ -62,14 +62,14 @@ func lineReader(rows []logwire.Item, newest bool, read *int) func(after, through
 	}
 }
 
-func TestReadWindowReturnsTheRowsOneReadWould(t *testing.T) {
+func TestReadBatchesReturnsTheRowsOneReadWould(t *testing.T) {
 	rows := windowRows(900, 7, 40)
 	for _, newest := range []bool{false, true} {
 		for _, limit := range []int{1, 63, 64, 65, 255, 256, 257, 400, 512, 2000} {
 			for _, bounds := range [][2]int{{0, 900}, {100, 101}, {17, 640}, {900, 900}, {300, 556}} {
 				var once, read int
 				want, _ := lineReader(rows, newest, &once)(bounds[0], bounds[1], limit)
-				got, err := ReadWindow(t.Context(), bounds[0], bounds[1], limit, newest, lineReader(rows, newest, &read))
+				got, err := ReadBatches(t.Context(), bounds[0], bounds[1], limit, newest, lineReader(rows, newest, &read))
 				if err != nil || len(got) != len(want) || len(got) > 0 && !reflect.DeepEqual(got, want) {
 					t.Fatalf("newest=%v limit=%d bounds=%v: %d rows, want %d (%v)", newest, limit, bounds, len(got), len(want), err)
 				}
@@ -106,11 +106,11 @@ func TestTurnWindowKeepsTheReadersCut(t *testing.T) {
 			for through := shape.lines; through > shape.lines-70 && through >= 0; through-- {
 				for _, limit := range []int{100, 2000} {
 					var all, read int
-					full, err := ReadWindow(t.Context(), 0, through, limit, true, lineReader(rows, true, &all))
+					full, err := ReadBatches(t.Context(), 0, through, limit, true, lineReader(rows, true, &all))
 					if err != nil {
 						t.Fatal(err)
 					}
-					bounded, err := ReadWindow(WithTurnWindow(t.Context(), turns), 0, through, limit, true, lineReader(rows, true, &read))
+					bounded, err := ReadBatches(WithTurnWindow(t.Context(), turns), 0, through, limit, true, lineReader(rows, true, &read))
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -133,7 +133,7 @@ func TestTurnWindowKeepsTheReadersCut(t *testing.T) {
 func TestTurnWindowDoesNotReadTheHistoryBehindIt(t *testing.T) {
 	for _, lines := range []int{1000, 10000} {
 		rows, read := windowRows(lines, 7, 40), 0
-		if _, err := ReadWindow(WithTurnWindow(t.Context(), 1), 0, lines, 10000, true, lineReader(rows, true, &read)); err != nil {
+		if _, err := ReadBatches(WithTurnWindow(t.Context(), 1), 0, lines, 10000, true, lineReader(rows, true, &read)); err != nil {
 			t.Fatal(err)
 		}
 		if read > 70 {
@@ -142,17 +142,17 @@ func TestTurnWindowDoesNotReadTheHistoryBehindIt(t *testing.T) {
 	}
 	// A forward read has no last turns: the hint leaves it whole.
 	rows, read := windowRows(1000, 1000, 40), 0
-	got, err := ReadWindow(WithTurnWindow(t.Context(), 1), 0, 1000, 500, false, lineReader(rows, false, &read))
+	got, err := ReadBatches(WithTurnWindow(t.Context(), 1), 0, 1000, 500, false, lineReader(rows, false, &read))
 	if err != nil || len(got) != 500 {
 		t.Fatalf("forward read of 500 rows = %d, %v", len(got), err)
 	}
 }
 
-func TestReadWindowStopsAtAnErrorAndAtACancel(t *testing.T) {
+func TestReadBatchesStopsAtAnErrorAndAtACancel(t *testing.T) {
 	rows, failed := windowRows(900, 7, 0), errors.New("changed between batches")
 	read, batches := 0, 0
 	next := lineReader(rows, true, &read)
-	got, err := ReadWindow(WithTurnWindow(t.Context(), 1), 0, 900, 2000, true, func(after, through, n int) ([]logwire.Item, error) {
+	got, err := ReadBatches(WithTurnWindow(t.Context(), 1), 0, 900, 2000, true, func(after, through, n int) ([]logwire.Item, error) {
 		if batches++; batches == 3 {
 			return nil, failed
 		}
@@ -162,7 +162,7 @@ func TestReadWindowStopsAtAnErrorAndAtACancel(t *testing.T) {
 		t.Fatalf("%d rows after %d batches, %v; want only the error of the third", len(got), batches, err)
 	}
 	ctx, cancel := context.WithCancel(t.Context())
-	if _, err := ReadWindow(ctx, 0, 900, 2000, true, func(after, through, n int) ([]logwire.Item, error) {
+	if _, err := ReadBatches(ctx, 0, 900, 2000, true, func(after, through, n int) ([]logwire.Item, error) {
 		cancel()
 		return next(after, through, n)
 	}); !errors.Is(err, context.Canceled) {

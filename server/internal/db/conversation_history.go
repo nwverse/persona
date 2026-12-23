@@ -438,7 +438,7 @@ func (d *DB) ConversationItems(ctx context.Context, machine, session, history st
 	// buffer per snapshot and advance only across whole source lines.
 	query := conversationItemsQuery(newest)
 	var checkpoint string
-	return logread.ReadWindow(ctx, after, through, limit, newest, func(after, through, n int) ([]logwire.Item, error) {
+	return logread.ReadBatches(ctx, after, through, limit, newest, func(after, through, n int) ([]logwire.Item, error) {
 		return d.readConversationPage(ctx, machine, session, history, &checkpoint, query, machine, session, history, after, through, n)
 	})
 }

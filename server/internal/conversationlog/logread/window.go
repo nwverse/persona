@@ -18,17 +18,17 @@ const (
 
 type turnWindowKey struct{}
 
-// WithTurnWindow tells a newest-first ReadWindow below ctx that its reader keeps only the last turns page prompts and
+// WithTurnWindow tells a newest-first ReadBatches below ctx that its reader keeps only the last turns page prompts and
 // what follows them, so the read may end once those are loaded instead of filling its row limit. It is a hint: a store
 // that ignores it returns more older rows, and the reader cuts both answers at the same line.
 func WithTurnWindow(ctx context.Context, turns int) context.Context {
 	return context.WithValue(ctx, turnWindowKey{}, turns)
 }
 
-// ReadWindow reads up to limit rows of (after, through] with read, in batches of whole source lines from the newest or
+// ReadBatches reads up to limit rows of (after, through] with read, in batches of whole source lines from the newest or
 // the oldest end, and returns them in source order. read returns at least n rows in source order, widened to whole
 // lines, or fewer when the range has no more. How the rows are split into batches never changes which rows come back.
-func ReadWindow(ctx context.Context, after, through, limit int, newest bool, read func(after, through, n int) ([]logwire.Item, error)) ([]logwire.Item, error) {
+func ReadBatches(ctx context.Context, after, through, limit int, newest bool, read func(after, through, n int) ([]logwire.Item, error)) ([]logwire.Item, error) {
 	turns, _ := ctx.Value(turnWindowKey{}).(int)
 	size, loaded := maxBatchRows, func([]logwire.Item) bool { return false }
 	if newest && turns > 0 {
