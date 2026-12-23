@@ -21,7 +21,7 @@ func TestIsExcludedKBPathCoversOnlyTheRootHeavyDiskLock(t *testing.T) {
 		"recordings/r1/attachments/audio/a.wav": true,
 	} {
 		if got := isExcludedKBPath(rel); got != want {
-			t.Errorf("isExcludedKBPath(%q) = %v, want %v", rel, got, want)
+			errorf(t, "isExcludedKBPath(%q) = %v, want %v", rel, got, want)
 		}
 	}
 }
