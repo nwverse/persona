@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -153,4 +154,16 @@ func PendingWatchDelay(attempt int) time.Duration {
 	default:
 		return 15 * time.Second
 	}
+}
+
+// uploadStamp is the time an upload adds to a file's name (reserveName).
+var uploadStamp = lazyre.New(`-\d{8}-\d{6}(?:-\d+)?$`)
+
+// HealthReportTitle is the name the user knows a report by: the file's, without the upload's time.
+func HealthReportTitle(name string) string {
+	stem := strings.TrimSuffix(name, filepath.Ext(name))
+	if t := uploadStamp.ReplaceAllString(stem, ""); t != "" {
+		return t
+	}
+	return stem
 }
