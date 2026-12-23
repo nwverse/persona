@@ -423,7 +423,7 @@ func (l assistantLink) deviceCallFrom(ctx context.Context, from string, p assist
 	}
 	m := h.localMachine(p.Device)
 	if m == nil || h.machineUntrusted(m.cfg.ID) || h.isRevokedID(m.cfg.ID) {
-		return nil, noDevice(p.Device)
+		return nil, rpc.NotSent(noDevice(p.Device))
 	}
 	// The node is reached only while the machine is still from's (busNode.Call checks it again as it sends): a move
 	// after the check does not make this call reach the new manager's node.
@@ -476,7 +476,7 @@ func (l assistantLink) deviceCallFrom(ctx context.Context, from string, p assist
 				Workspace json.RawMessage `json:"backend_workspace"`
 			}
 			if err := json.Unmarshal(identity, &in); err != nil {
-				return nil, err
+				return nil, rpc.NotSent(err)
 			}
 			identity = in.Workspace
 		}
@@ -489,7 +489,7 @@ func (l assistantLink) deviceCallFrom(ctx context.Context, from string, p assist
 			} `json:"plan"`
 		}
 		if json.Unmarshal(identity, &named) != nil || named.Plan.Source.Manager != from || named.Plan.Source.MachineID != p.Device {
-			return nil, &rpc.Error{Code: "invalid_params", Message: "workspace routing identity mismatch"}
+			return nil, rpc.NotSent(&rpc.Error{Code: "invalid_params", Message: "workspace routing identity mismatch"})
 		}
 	}
 	if p.Method == "session.items" && isBackfillItemsParams(p.Params) {
@@ -650,7 +650,7 @@ func init() {
 	deviceCall := func(h *Hub, ctx context.Context, c *busConn, p assistantwire.DeviceCall) (json.RawMessage, error) {
 		// A manager acts only on its own machines (ownership.go deviceCallAllowed); the list of them is its own too.
 		if err := h.deviceCallAllowed(c.managerID(), p); err != nil {
-			return nil, err
+			return nil, busCodedError(rpc.NotSent(err))
 		}
 		out, err := assistantLink{h}.deviceCallFrom(ctx, c.managerID(), p)
 		return out, busCodedError(err)
@@ -733,6 +733,10 @@ func notifyAnswer(out *pushOutcome) assistantwire.NotifyResult {
 // not have, one that is offline, a node link that dropped, a stale snapshot, a paused model. A node's own coded
 // refusal (*rpc.Error) goes as it is; anything else as its message.
 func busCodedError(err error) error {
+	return buswire.EncodeDispatchError(err, assistantBusError(err))
+}
+
+func assistantBusError(err error) error {
 	var re *rpc.Error
 	switch {
 	case err == nil || errors.As(err, &re):

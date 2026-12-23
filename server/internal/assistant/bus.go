@@ -880,6 +880,9 @@ func (b *BusHub) DeviceCall(ctx context.Context, p DeviceCall) (json.RawMessage,
 	if errors.Is(err, bus.ErrOffline) {
 		return nil, beforeNodeWrite(devicewire.SessionPolicyMethod(p.Method), err)
 	}
+	if buswire.NotDispatched(err) {
+		return out, beforeNodeWrite(devicewire.SessionPolicyMethod(p.Method), busError(err))
+	}
 	return out, busError(err)
 }
 

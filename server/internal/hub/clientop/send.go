@@ -8,6 +8,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -217,4 +218,31 @@ func HeldBody(err error) (int, []byte) {
 		_ = json.Unmarshal(re.Data, &held)
 	}
 	return LaterBody(held.Undelivered)
+}
+
+// SendOutcome reads a node call's error: what may have reached the terminal.
+func SendOutcome(err error) string {
+	if err == nil {
+		return db.SendStateDelivered
+	}
+	if errors.Is(err, rpc.ErrDropped) {
+		return db.SendStateUnknown
+	}
+	var re *rpc.Error
+	notSent := errors.Is(err, apierr.ErrOffline) || errors.Is(err, rpc.ErrNotSent) || errors.Is(err, rpc.ErrNotWritten)
+	if errors.As(err, &re) { // the node answered: it marks failures after typing began
+		var d struct {
+			Delivered string `json:"delivered"`
+		}
+		_ = json.Unmarshal(re.Data, &d)
+		if d.Delivered == db.SendStateUnknown || re.Code == devicewire.CodeDeadline && !notSent && d.Delivered != "none" {
+			return db.SendStateUnknown
+		}
+		return ""
+	}
+	if notSent {
+		return ""
+	}
+	// No answer (the connection closed, the deadline passed): the node had the request and may have typed it.
+	return db.SendStateUnknown
 }

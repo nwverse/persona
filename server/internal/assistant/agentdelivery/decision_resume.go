@@ -43,6 +43,9 @@ func PinDecisionSession(row proto.Session, id string) proto.Session {
 }
 
 func (r decisionAnswerReceipt) recipientEntity() string {
+	if r.BindingPending {
+		return ""
+	}
 	return cmp.Or(string(r.Resume.Entity), r.ProbeSession)
 }
 
@@ -118,6 +121,9 @@ func StartDecisionSession(ctx context.Context, machine string, params map[string
 	p, ok := ctx.Value(probeKey{}).(decisionProbe)
 	if !ok || !p.receipt.Resume.Required {
 		return call(ctx, machine, method, params, &reply)
+	}
+	if p.receipt.BindingPending {
+		return ErrDecisionResumePending
 	}
 	if session, _ := params["resume_session_id"].(string); session != p.receipt.ProbeSession || machine != p.receipt.ProbeMachine || params["prompt"] != nil {
 		return errors.New("the decision resume target or request changed")

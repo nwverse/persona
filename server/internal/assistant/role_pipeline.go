@@ -242,7 +242,7 @@ func (s *Service) resumeRolePipeline(ctx context.Context, id string, trigger rol
 		func(t Todo) []proto.Session { return s.taskAgents(ctx, t) }, decidedAt)
 }
 func (s *Service) resumeRolePipelineForDecisionReceipt(ctx context.Context, id string, a acceptAsk) {
-	if a.Answer != nil && a.Answer.Delivery == decisionAnswerSent && a.Answer.Attestation == nil && !a.AcceptedAt.IsZero() {
+	if a.Answer.MayResume(ctx) && !a.AcceptedAt.IsZero() {
 		ctx = context.WithoutCancel(ctx)
 		r := *a.Answer
 		if r.RequiresRecipientCheck() {

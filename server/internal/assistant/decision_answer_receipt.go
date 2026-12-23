@@ -376,11 +376,14 @@ func (s *Service) deliverRecordedDecision(ctx context.Context, id string, askedA
 // Restarts and explicit retries use the same receipt and echo policy.
 func (s *Service) reconcileDecisionAnswer(ctx context.Context, id string, a *acceptAsk) (acceptResult, error) {
 	r := *a.Answer
-	if r.Delivery != agentdelivery.Verifying && !r.NeedsReconcile && r.ProbeID == "" {
-		return s.deliverDecisionAnswerOnce(ctx, id, a.AskedAt)
-	}
 	if !r.MatchesAsk(a.AskedAt) || r.Delivery == agentdelivery.Verifying && !r.ValidFor(id, decisionReceiptKey(a.AskedAt)) {
 		return acceptResult{}, errAskStale
+	}
+	if local, ok := r.LocalConfirmation(ctx); ok {
+		return s.confirmDecision(local, id, a, r)
+	}
+	if r.Delivery != agentdelivery.Verifying && !r.NeedsReconcile && r.ProbeID == "" {
+		return s.deliverDecisionAnswerOnce(ctx, id, a.AskedAt)
 	}
 	if cause := r.HandbackCause(s.botLang(ctx)); cause != nil {
 		if r.Observed != nil {

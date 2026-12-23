@@ -1984,9 +1984,7 @@ func (e *completedNodeWriteError) Unwrap() error             { return e.error }
 func (*completedNodeWriteError) SessionWriteCompleted() bool { return true }
 
 func tracksNodeWrite(method string) bool {
-	return method == DeviceSessionSend || method == DeviceSessionSendOnce || devicewire.IsSessionStart(method) ||
-		method == assistantwire.DeviceAssistantAnswerAgain || method == assistantwire.DeviceAssistantResumeTurn ||
-		method == devicewire.MethodCloseTaskTerminal || a2aDeliveryMethod(method)
+	return assistantwire.TracksSessionWrite(method) || a2aDeliveryMethod(method)
 }
 
 func beforeNodeWrite(method string, err error) error {

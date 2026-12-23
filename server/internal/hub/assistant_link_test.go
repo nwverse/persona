@@ -338,14 +338,24 @@ func TestAssistantLinkDeviceCall(t *testing.T) {
 	}
 }
 
+func TestPipelineRemindersThroughPausedHub(t *testing.T) {
+	deliverytest.CheckPausedHubReminders(t, func(t *testing.T, handle func(context.Context, string, json.RawMessage) (any, error)) (
+		func(context.Context, assistantwire.DeviceCall) (json.RawMessage, error), func(context.Context) error, func()) {
+		h := newTestHub(t)
+		h.store, h.bus.idents = newSentStore(), &memIdents{}
+		pipeNodeRPC(t, h, "m1", handle)
+		client := dialAssistant(t, h, serveTestBusHub(t, h).URL, false, func(o *assistant.BusOptions) { o.Devices = nil })
+		return client.bh.DeviceCall, h.pauseForSwitch, h.quiesce.resume
+	})
+}
+
 func TestDecisionWakeDowngradeThroughHub(t *testing.T) {
 	deliverytest.CheckWakeDowngradeThroughHub(t, "m1", func(t *testing.T, handle func(context.Context, string, json.RawMessage) (any, error)) (
 		func(context.Context, assistantwire.DeviceCall) (json.RawMessage, error), func(bool)) {
-		h, m := newTestHub(t), newPipedMachine(t, handle)
+		h := newTestHub(t)
 		h.bus.idents = &memIdents{}
-		peer := m.peer
-		m.hub = h
-		registerMachine(h, m)
+		peer := pipeNodeRPC(t, h, "m1", handle)
+		m := h.byID["m1"]
 		client := dialAssistant(t, h, serveTestBusHub(t, h).URL, false, func(o *assistant.BusOptions) { o.Devices = nil })
 		return client.bh.DeviceCall, func(online bool) {
 			m.mu.Lock()

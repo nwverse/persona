@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
-	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
 	"github.com/nwverse/persona/server/internal/assistant/codexgoal"
 	"github.com/nwverse/persona/server/internal/assistant/linkroles"
@@ -25,7 +24,6 @@ import (
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/softfail"
-	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // ---- following a task's agents ----
@@ -1637,6 +1635,7 @@ func (s *Service) sendToTaskAgent(ctx context.Context, conversation, todoID stri
 	}
 	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), wait)
 	defer cancel()
+	target := c
 	if guard != nil {
 		cur, ok := s.todoNow(todoID)
 		if !ok {
@@ -1645,15 +1644,22 @@ func (s *Service) sendToTaskAgent(ctx context.Context, conversation, todoID stri
 		if !guard(cur) {
 			return FeedItem{}, db.ErrTodoCompleted
 		}
+		if agentdelivery.HasDecisionProbe(ctx) && strings.HasPrefix(c.SessionID, "agy-") {
+			link, found := ownerAnswerLink(cur, c)
+			if !found || !link.active() {
+				return FeedItem{}, agentdelivery.ErrDecisionResumePending
+			}
+			target = agentdelivery.PinDecisionSession(c, link.SessionID)
+		}
 	}
-	params := map[string]any{"session_id": c.SessionID, "text": text, "message_source": prompts.SentSource(conversation, text)}
+	params := map[string]any{"session_id": target.SessionID, "text": text, "message_source": prompts.SentSource(conversation, text)}
 	if agentdelivery.DecisionResumeCompaction(ctx) {
 		params["compact_if_full"] = true
 	}
 	var clientMsgID string
 	if askedAt, ok := taskDecisionSend(ctx); ok {
-		clientMsgID = decisionSendClientMsgID(todoID, askedAt, c.SessionID, text)
-		if err := agentdelivery.PrepareDecisionRecipient(ctx, c, clientMsgID); err != nil {
+		clientMsgID = decisionSendClientMsgID(todoID, askedAt, target.SessionID, text)
+		if err := agentdelivery.PrepareDecisionRecipient(ctx, target, clientMsgID, s.decisionRecipientSessions); err != nil {
 			return FeedItem{}, err
 		}
 		params["client_msg_id"] = clientMsgID
@@ -1678,18 +1684,11 @@ func (s *Service) sendToTaskAgent(ctx context.Context, conversation, todoID stri
 		return FeedItem{}, err
 	}
 	err = agentdelivery.SendTaskMessage(sctx, c.MachineID, DeviceSessionSend, params, s.call, afterNodeWrite)
-	reconciled := false
-	if err != nil && clientMsgID != "" && writeDelivered(err) == "unknown" && agentdelivery.CheckDecisionRecipient(sctx, s.decisionRecipientSessions) == nil {
-		probeCtx, probeCancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-		var receipt proto.SessionEchoStatus
-		probe := s.call(probeCtx, c.MachineID, proto.MethodSessionEchoStatus,
-			proto.SessionEchoParams{SessionID: wireids.SessionID(agentdelivery.DecisionRecipientAddress(ctx, c.SessionID)), ClientMsgID: wireids.ClientMsgID(clientMsgID)}, &receipt)
-		probeCancel()
-		if probe == nil && receipt.State == proto.EchoSeen {
-			s.logf("task %s: decision send to %s/%s was unconfirmed (%v) but found in transcript", todoID, c.MachineID, short(c.SessionID), err)
-			err = nil
-			reconciled = true
-		}
+	reconciled := err != nil && writeDelivered(err) == "unknown" &&
+		agentdelivery.TaskDecisionEcho(sctx, c.MachineID, c.SessionID, clientMsgID, s.decisionRecipientSessions, s.call)
+	if reconciled {
+		s.logf("task %s: decision send to %s/%s was unconfirmed (%v) but found in transcript", todoID, c.MachineID, short(c.SessionID), err)
+		err = nil
 	}
 	postCtx := sctx
 	if reconciled || (err == nil && sctx.Err() != nil) {
@@ -1702,18 +1701,7 @@ func (s *Service) sendToTaskAgent(ctx context.Context, conversation, todoID stri
 		return FeedItem{}, screencard.Refusal(ctx, s, c, err) // a dialog_open refusal names the agent and the dialog (#7343)
 	}
 	s.tasks.softFail.Load().Reset(s.canonical(c.MachineID), c.SessionID)
-	// The run it went to (#10465), so a client can say which run the message reached.
-	body := map[string]string{"text": text, "machine_id": c.MachineID, "session_id": c.SessionID}
-	if agentdelivery.DecisionUsesResume(ctx) {
-		body["delivery"] = "resumed_same_session"
-	}
-	if relay != "" {
-		body["relay"] = relay
-		if short := clip(oneLine(answer), cardanswer.LineMax); short != "" {
-			body["answer"] = short
-		}
-	}
-	it, err := s.appendFeed(postCtx, conversation, feedRouted, todoID, body)
+	it, err := s.appendFeed(postCtx, conversation, feedRouted, todoID, agentdelivery.RoutedAnswerBody(ctx, c, text, relay, answer))
 	if err != nil { // its agent has the text
 		return FeedItem{}, wordsSent{err}
 	}

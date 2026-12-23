@@ -13,11 +13,13 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/nwverse/persona/server/internal/assistant/callerror"
+	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/textfmt"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
@@ -32,6 +34,7 @@ type decisionAnswerReceipt struct {
 	ProbeSession          string                     `json:"probe_session,omitempty"`
 	ProbeID               string                     `json:"probe_id,omitempty"`
 	ProbePhase            proto.SessionDeliveryState `json:"probe_phase,omitempty"`
+	BindingPending        bool                       `json:"binding_pending,omitempty"`
 	Resume                decisionResume             `json:"resume,omitzero"`
 	GuardedRetry          bool                       `json:"guarded_retry,omitempty"`
 	DecisionAskedAt       time.Time                  `json:"decision_asked_at,omitzero"`
@@ -99,10 +102,20 @@ func (r *decisionAnswerReceipt) WithHandbackProbe(ctx context.Context, persist f
 	return context.WithValue(ctx, probeKey{}, decisionProbe{receipt: r, persist: persist, retry: r.ProbeID != "", handbackReason: handbackReason})
 }
 
-func PrepareDecisionRecipient(ctx context.Context, row proto.Session, msgID string) error {
+func PrepareDecisionRecipient(ctx context.Context, row proto.Session, msgID string,
+	list func(context.Context, string) []proto.Session) error {
 	entity := DecisionEntity(row)
-	if p, ok := ctx.Value(probeKey{}).(decisionProbe); ok && p.receipt.Resume.Required {
-		entity = p.receipt.recipientEntity() // the already-verified wake is routed under its original address
+	if p, ok := ctx.Value(probeKey{}).(decisionProbe); ok {
+		if p.receipt.BindingPending && entity != "" {
+			if list == nil {
+				return ErrDecisionResumePending
+			}
+			if _, found := OriginalDecisionSession(list(ctx, row.MachineID), row.MachineID, row.SessionID, entity); !found {
+				return ErrDecisionResumePending
+			}
+		} else if p.receipt.Resume.Required && !p.receipt.BindingPending {
+			entity = p.receipt.recipientEntity() // the already-verified wake is routed under its original address
+		}
 	}
 	return prepareDecisionProbe(ctx, row.MachineID, row.SessionID, msgID, wireids.SessionID(entity), false)
 }
@@ -115,22 +128,28 @@ func prepareDecisionProbe(ctx context.Context, machine, session, msgID string, e
 	if machine == "" || session == "" || msgID == "" {
 		return errors.New("decision relay is missing its target or message ID")
 	}
-	if entity == "" {
-		return ErrDecisionResumePending
-	}
 	r := p.receipt
 	if p.retry {
 		if r.HandbackPending() || r.phase() == proto.SessionDeliveryDelivered || r.phase() == proto.SessionDeliveryQueued ||
 			machine != r.ProbeMachine || session != r.ProbeSession || msgID != r.ProbeID ||
-			resume && !r.Resume.Required || string(entity) != r.recipientEntity() {
+			resume && !r.Resume.Required || !r.BindingPending && string(entity) != r.recipientEntity() {
 			return errors.New("decision relay target changed")
 		}
-		return nil
+		if !r.BindingPending {
+			return nil
+		}
+		if entity == "" {
+			return ErrDecisionResumePending
+		}
+		bound := *r
+		bound.Resume.Entity, bound.BindingPending = entity, false
+		return p.commit(bound)
 	}
 	intent := *r
 	intent.ProbeMachine, intent.ProbeSession, intent.ProbeID = machine, session, msgID
 	intent.Resume.Required, intent.Resume.Entity = resume, entity
 	intent.ProbePhase, intent.NeedsReconcile = proto.SessionDeliveryPrepared, true
+	intent.BindingPending = entity == ""
 	var prior *decisionAnswerReceipt
 	if r.Delivery != Verifying { // a card already committed the answer and its pending receipt together
 		prior = r
@@ -139,6 +158,9 @@ func prepareDecisionProbe(ctx context.Context, machine, session, msgID string, e
 		return err
 	}
 	*r = intent
+	if intent.BindingPending {
+		return ErrDecisionResumePending
+	}
 	return nil
 }
 
@@ -299,7 +321,7 @@ func (r *decisionAnswerReceipt) SameAttempt(prev *DecisionAnswerReceipt) bool {
 	if !r.DecisionAskedAt.Equal(prev.DecisionAskedAt) || r.GuardedRetry != prev.GuardedRetry || r.HandbackReason != prev.HandbackReason || r.Resume != prev.Resume ||
 		r.Choice != prev.Choice || r.Delivery != prev.Delivery || r.DecisionBlock != prev.DecisionBlock ||
 		r.PipelineResumePending != prev.PipelineResumePending || r.ProbeID != prev.ProbeID || r.ProbePhase != prev.ProbePhase ||
-		r.ProbeMachine != prev.ProbeMachine || r.ProbeSession != prev.ProbeSession || !r.UpdatedAt.Equal(prev.UpdatedAt) {
+		r.ProbeMachine != prev.ProbeMachine || r.ProbeSession != prev.ProbeSession || r.BindingPending != prev.BindingPending || !r.UpdatedAt.Equal(prev.UpdatedAt) {
 		return false
 	}
 	if prev.Observed != nil || r.Observed != nil {
@@ -322,7 +344,8 @@ func (r *decisionAnswerReceipt) CanFinish(next *decisionAnswerReceipt) bool {
 		return next == nil || next.Delivery == "none"
 	}
 	return r.Delivery == Verifying && next != nil && r.Observed != nil && next.Observed != nil && r.Observed.ID == next.Observed.ID &&
-		r.ProbePhase == next.ProbePhase && r.ProbeMachine == next.ProbeMachine && r.ProbeSession == next.ProbeSession && r.ProbeID == next.ProbeID
+		r.ProbePhase == next.ProbePhase && r.ProbeMachine == next.ProbeMachine && r.ProbeSession == next.ProbeSession && r.ProbeID == next.ProbeID &&
+		r.BindingPending == next.BindingPending && r.Resume.Entity == next.Resume.Entity
 }
 
 // AnsweredAt preserves the original owner action even when its ledger entry
@@ -338,7 +361,7 @@ func (r *decisionAnswerReceipt) AnsweredAt(now time.Time) time.Time {
 // for the owner. A refusal or handback never authorizes stage continuation.
 func RecordedDelivery[T ~string](prior, next *DecisionAnswerReceipt, at time.Time, agent, recorded T) T {
 	next.UpdatedAt = at
-	next.PipelineResumePending = next.Delivery == "sent" && next.Attestation == nil &&
+	next.PipelineResumePending = next.needsContinuation() &&
 		(prior.PipelineResumePending || prior.Delivery != "sent")
 	switch next.Delivery {
 	case "sent":
@@ -369,7 +392,7 @@ func (r *decisionAnswerReceipt) Settled(at time.Time) *decisionAnswerReceipt {
 		return nil
 	}
 	receipt := *r
-	receipt.UpdatedAt, receipt.PipelineResumePending = at, receipt.Delivery == "sent" && receipt.Attestation == nil
+	receipt.UpdatedAt, receipt.PipelineResumePending = at, receipt.needsContinuation()
 	if receipt.Delivery == "sent" && receipt.ConfirmedAt.IsZero() {
 		receipt.ConfirmedAt = at
 	}
@@ -508,7 +531,13 @@ func (r *decisionAnswerReceipt) Confirm(persist func(previous, next *DecisionAns
 
 // OriginalTarget restricts a prepared retry to the worker still linked to the task.
 func (r decisionAnswerReceipt) OriginalTarget(agents []proto.Session) (proto.Session, bool) {
-	return OriginalDecisionSession(agents, r.ProbeMachine, r.ProbeSession, r.recipientEntity())
+	entity := r.recipientEntity()
+	if r.BindingPending && r.phase() == proto.SessionDeliveryPrepared {
+		if row, found := proto.UniqueSessionNamed(agents, r.ProbeMachine, r.ProbeSession); found {
+			entity = DecisionEntity(row)
+		}
+	}
+	return OriginalDecisionSession(agents, r.ProbeMachine, r.ProbeSession, entity)
 }
 
 func (r decisionAnswerReceipt) RequiresRecipientCheck() bool {
@@ -546,19 +575,45 @@ func OriginalDecisionSession(agents []proto.Session, machine, address, entity st
 }
 
 func CheckDecisionRecipient(ctx context.Context, list func(context.Context, string) []proto.Session) error {
-	if p, ok := ctx.Value(probeKey{}).(decisionProbe); ok && p.receipt.recipientEntity() != p.receipt.ProbeSession {
-		if _, found := p.receipt.OriginalTarget(list(ctx, p.receipt.ProbeMachine)); !found {
+	if p, ok := ctx.Value(probeKey{}).(decisionProbe); ok {
+		r := p.receipt
+		if r.BindingPending {
 			return ErrDecisionResumePending
+		}
+		if r.recipientEntity() != r.ProbeSession || strings.HasPrefix(r.ProbeSession, "agy-") {
+			if _, found := r.OriginalTarget(list(ctx, r.ProbeMachine)); !found {
+				return ErrDecisionResumePending
+			}
 		}
 	}
 	return nil
 }
 
-func DecisionRecipientAddress(ctx context.Context, fallback string) string {
-	if p, ok := ctx.Value(probeKey{}).(decisionProbe); ok {
-		return p.receipt.recipientEntity()
+// TaskDecisionEcho confirms the original message only while its address is still bound.
+func TaskDecisionEcho(ctx context.Context, machine, session, key string, list func(context.Context, string) []proto.Session,
+	call func(context.Context, string, string, any, any) error) bool {
+	if key == "" || CheckDecisionRecipient(ctx, list) != nil {
+		return false
 	}
-	return fallback
+	if p, ok := ctx.Value(probeKey{}).(decisionProbe); ok {
+		session = p.receipt.recipientEntity()
+	}
+	return decisionEcho(ctx, machine, session, key, call) == proto.EchoSeen
+}
+
+// RoutedAnswerBody records the task address and how the answer reached it.
+func RoutedAnswerBody(ctx context.Context, row proto.Session, text, relay, answer string) map[string]string {
+	body := map[string]string{"text": text, "machine_id": row.MachineID, "session_id": row.SessionID}
+	if DecisionUsesResume(ctx) {
+		body["delivery"] = "resumed_same_session"
+	}
+	if relay != "" {
+		body["relay"] = relay
+		if short := textfmt.Clip(textfmt.OneLine(answer), cardanswer.LineMax); short != "" {
+			body["answer"] = short
+		}
+	}
+	return body
 }
 
 // SendTaskMessage runs the same durable protocol for every ordinary decision
@@ -578,6 +633,9 @@ func SendTaskMessageWithReceipt(ctx context.Context, machine, method string, par
 			return call(ctx, machine, method, params, nil)
 		}
 		return call(ctx, machine, method, params, reply)
+	}
+	if p.receipt.BindingPending {
+		return ErrDecisionResumePending
 	}
 	if r := p.receipt; r.Resume.Required || r.Resume.Entity != "" {
 		if r.Resume.Required && !r.Resume.Ready || machine != r.ProbeMachine || params["session_id"] != r.ProbeSession || params["client_msg_id"] != r.ProbeID {

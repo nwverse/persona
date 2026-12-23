@@ -1220,6 +1220,7 @@ func TestTracksNodeWriteClassification(t *testing.T) {
 	}{
 		{"session send", DeviceSessionSend, true},
 		{"session send once", DeviceSessionSendOnce, true},
+		{"session send if unseen", proto.MethodSessionSendUnseen, true},
 		{"session start", DeviceSessionStart, true},
 		{"keyed wake", devicewire.MethodResumeSessionOnce, true},
 		{"work session start", devicewire.MethodStartWorkSession, true},

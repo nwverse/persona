@@ -119,13 +119,13 @@ func TestObservedAnswerRequiresProofForEachSendPhase(t *testing.T) {
 				persisted = *next
 				return nil
 			})
-			if err := agentdelivery.PrepareDecisionRecipient(ctx, proto.Session{MachineID: "server", SessionID: "other"}, "answer-key"); err == nil {
+			if err := agentdelivery.PrepareDecisionRecipient(ctx, proto.Session{MachineID: "server", SessionID: "other"}, "answer-key", nil); err == nil {
 				t.Fatal("retargeted the answer")
 			}
-			if err := agentdelivery.PrepareDecisionRecipient(ctx, proto.Session{MachineID: "server", SessionID: "worker"}, "other-key"); err == nil {
+			if err := agentdelivery.PrepareDecisionRecipient(ctx, proto.Session{MachineID: "server", SessionID: "worker"}, "other-key", nil); err == nil {
 				t.Fatal("replaced the original send key")
 			}
-			if err := agentdelivery.PrepareDecisionRecipient(ctx, proto.Session{MachineID: "server", SessionID: "worker"}, "answer-key"); err != nil {
+			if err := agentdelivery.PrepareDecisionRecipient(ctx, proto.Session{MachineID: "server", SessionID: "worker"}, "answer-key", nil); err != nil {
 				t.Fatal(err)
 			}
 			pending := errors.New("pending")
@@ -168,7 +168,7 @@ func TestObservedAnswerRetryNeverDowngradesAfterRefusal(t *testing.T) {
 			t.Fatalf("restart %d: %+v", i, r)
 		}
 		ctx := r.WithProbe(t.Context(), func(_, next *agentdelivery.DecisionAnswerReceipt) error { stored = *next; return nil })
-		if err := agentdelivery.PrepareDecisionRecipient(ctx, proto.Session{MachineID: "server", SessionID: "worker"}, "answer"); err != nil {
+		if err := agentdelivery.PrepareDecisionRecipient(ctx, proto.Session{MachineID: "server", SessionID: "worker"}, "answer", nil); err != nil {
 			t.Fatal(err)
 		}
 		err := agentdelivery.SendTaskMessage(ctx, "server", assistantwire.DeviceSessionSend, nil, call, func(_ string, e error) error { return e })

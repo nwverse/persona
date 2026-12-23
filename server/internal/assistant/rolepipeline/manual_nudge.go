@@ -106,12 +106,38 @@ func manualNudgeClaim(p *assistantwire.RolePipeline, expected assistantwire.Role
 	return op
 }
 
-func manualReminder(op assistantwire.RolePipelineRecoveryOp, now time.Time) *assistantwire.RolePipelineReceiptNudge {
-	return &assistantwire.RolePipelineReceiptNudge{
+// A manual takeover is still the same reminder only while the dispatch
+// belongs to this stage round and its original worker.
+func interruptedAutomaticNudge(p *assistantwire.RolePipeline) *assistantwire.RolePipelineReceiptNudge {
+	n := currentNudge(p)
+	if n == nil || !n.Dispatching || n.LastKey == "" || !n.SentAt.IsZero() || n.Escalated {
+		return nil
+	}
+	ss, ok := StageSessionFor(p, p.Current)
+	if !ok || n.MachineID != "" && n.MachineID != ss.MachineID || n.SessionID != "" && n.SessionID != ss.SessionID {
+		return nil
+	}
+	return n
+}
+
+func manualReminder(p *assistantwire.RolePipeline, op assistantwire.RolePipelineRecoveryOp, now time.Time) *assistantwire.RolePipelineReceiptNudge {
+	n := &assistantwire.RolePipelineReceiptNudge{
 		StageIndex: op.StageIndex, Round: op.ReworkRounds + 1, MachineID: op.MachineID, SessionID: op.SessionID,
 		Count: 1, Max: ReceiptNudgeMax, Attempts: op.NudgeAttempts, LastKey: op.EffectKey,
 		LastAt: now, NextAt: now.Add(ReceiptNudgeDelay),
 	}
+	if prior := interruptedAutomaticNudge(p); prior != nil && prior.LastKey == op.EffectKey {
+		// Compute the same ordinal as the automatic sender, including a
+		// retry of an already counted key. The original stays unmodified
+		// until confirmation, even if a queued write survives a restart.
+		attempt := *prior
+		spendReminderAttempt(&attempt, now)
+		n.Count, n.Attempts = attempt.Count, max(attempt.Attempts, op.NudgeAttempts)
+		if prior.Max > 0 {
+			n.Max = prior.Max
+		}
+	}
+	return n
 }
 
 func confirmManualNudge(p *assistantwire.RolePipeline, expected assistantwire.RolePipelineRecoveryOp, now time.Time) error {
@@ -125,7 +151,7 @@ func confirmManualNudge(p *assistantwire.RolePipeline, expected assistantwire.Ro
 	if manualNudgeStage(p) && !p.BlockedAt.After(op.At) {
 		p.State = manualNudgeState(p)
 	}
-	p.ReceiptNudge = manualReminder(*op, now)
+	p.ReceiptNudge = manualReminder(p, *op, now)
 	p.ReceiptNudge.Delivery = proto.SessionDeliveryDelivered
 	p.ReceiptNudge.SentAt, p.UpdatedAt = now, now
 	return nil
@@ -150,7 +176,7 @@ func sendManualReceiptNudge(ctx context.Context, h DeliveryHost, op assistantwir
 	if claim == nil {
 		return errRecoveryStale
 	}
-	if op.NudgeDispatching && dispatchConfirmed(ctx, h, manualReminder(op, now)) {
+	if op.NudgeDispatching && dispatchConfirmed(ctx, h, manualReminder(p, op, now)) {
 		return recordManualNudge(context.WithoutCancel(ctx), h, op, now, proto.SessionDeliveryDelivered)
 	}
 	retryUnseen := op.NudgeRetryUnseen
@@ -160,7 +186,7 @@ func sendManualReceiptNudge(ctx context.Context, h DeliveryHost, op assistantwir
 			// Legacy submissions could include an accepted queue entry.
 			state = proto.SessionDeliveryQueued
 		}
-		status, err := probeReceiptReminder(ctx, h, manualReminder(op, now), state)
+		status, err := probeReceiptReminder(ctx, h, manualReminder(p, op, now), state)
 		if err != nil {
 			return err
 		}
@@ -212,7 +238,7 @@ func sendManualReceiptNudge(ctx context.Context, h DeliveryHost, op assistantwir
 		return deferAttempt(err)
 	}
 	ss, _ := StageSessionFor(cur, cur.Current)
-	status, sendErr := sendReceiptReminder(ctx, h, cur, ss, manualReminder(op, now), lang, retryUnseen)
+	status, sendErr := sendReceiptReminder(ctx, h, cur, ss, manualReminder(cur, op, now), lang, retryUnseen)
 	if status == proto.SessionDeliveryNotSent {
 		return deferAttempt(reminderOutcome(status, sendErr, lang))
 	}

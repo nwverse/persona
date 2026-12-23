@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"sync/atomic"
 	"testing"
 
@@ -81,4 +82,68 @@ func InstallWakeNode(t *testing.T, machine string, live proto.Session, compact b
 		return proto.SessionEchoStatus{State: proto.EchoUnknown}, nil
 	})
 	return counts
+}
+
+func StoppedWakeSession(row proto.Session, mode string, alias bool) proto.Session {
+	switch mode {
+	case "compacted":
+		row.ContextWindow, row.ContextTokens = 200000, 190000
+	case "with-goal":
+		row.Agent = "codex"
+		row.Goal = &proto.GoalInfo{Objective: "Complete the rollout", Status: proto.GoalActive}
+	}
+	if alias {
+		row.SetAliases([]string{row.SessionID})
+		row.SessionID = "188d8b74-0e65-4660-8392-be7c5d414db4"
+	}
+	return row
+}
+
+type StoppedWakeFixture struct {
+	Answer  func() (int, string)
+	State   func() assistantwire.RolePipelineState
+	Receipt func() *agentdelivery.DecisionAnswerReceipt
+	Restart func()
+	List    func(...proto.Session)
+	Cut     func() bool
+}
+
+func CheckStoppedWakeRestart(t *testing.T, mode, fault string, alias bool, live proto.Session, wire *WakeCounts, h StoppedWakeFixture) {
+	t.Helper()
+	wakes, wakeCalls, sends, echoes := &wire.Wakes, &wire.Calls, &wire.Sends, &wire.Echoes
+	wantCut := fault == "before-rpc" || fault == "wake" || fault == "queue"
+	wantUnsent := fault == "before-rpc" || fault == "lost-reply" || fault == "wake"
+	if code, body := h.Answer(); code != http.StatusAccepted || (wakes.Load() == 0) != (fault == "before-rpc") || wakes.Load() > 1 || h.Cut() != wantCut || (sends.Load() == 0) != wantUnsent {
+		t.Fatalf("%s first attempt: HTTP %d %s, wakes=%d sends=%d cut=%v", mode, code, body, wakes.Load(), sends.Load(), h.Cut())
+	}
+	h.Restart()
+	if alias {
+		other := live
+		other.SessionID = "a2b3ecc0-39e7-4b55-99f4-63505a7b4cd5"
+		for _, rows := range [][]proto.Session{{live, other}, {other}} {
+			h.List(rows...)
+			if code, body := h.Answer(); code != http.StatusAccepted || sends.Load() != 0 || wakeCalls.Load() != 1 || h.State() != assistantwire.RolePipelineNeedsUser {
+				t.Fatalf("ambiguous or rebound alias caused an effect: HTTP %d %s, wakes=%d sends=%d", code, body, wakeCalls.Load(), sends.Load())
+			}
+		}
+		h.List(live)
+	}
+	for range 2 {
+		if code, body := h.Answer(); code != http.StatusAccepted || wakes.Load() != 1 || sends.Load() != 1 || h.State() != assistantwire.RolePipelineNeedsUser {
+			t.Fatalf("pending replay: HTTP %d %s, wakes=%d sends=%d", code, body, wakes.Load(), sends.Load())
+		}
+	}
+	wire.Seen.Store(true)
+	for range 2 {
+		if code, body := h.Answer(); code != http.StatusOK {
+			t.Fatalf("confirmed replay: HTTP %d %s", code, body)
+		}
+	}
+	wantCalls := int32(1)
+	if fault == "lost-reply" {
+		wantCalls = 2
+	}
+	if r := h.Receipt(); r == nil || r.Delivery != "sent" || r.PipelineResumePending || wakes.Load() != 1 || wakeCalls.Load() != wantCalls || sends.Load() != 1 || echoes.Load() < 2 || h.State() != assistantwire.RolePipelineRunning {
+		t.Fatalf("confirmation did not settle one delivery: %+v, wakes=%d sends=%d echoes=%d", r, wakes.Load(), sends.Load(), echoes.Load())
+	}
 }

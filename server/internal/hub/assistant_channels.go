@@ -46,17 +46,17 @@ func (h *Hub) channelsDeviceCall(ctx context.Context, m *Machine, p assistantwir
 	case assistantwire.DeviceSessionSendOnce, assistantwire.DeviceAssistantAnswerAgain:
 		var a map[string]any
 		if err := json.Unmarshal(p.Params, &a); err != nil {
-			return nil, true, err
+			return nil, true, rpc.NotSent(err)
 		}
 		if id, _ := a["client_msg_id"].(string); id == "" {
-			return nil, true, errors.New("session.send_once needs client_msg_id")
+			return nil, true, rpc.NotSent(errors.New("session.send_once needs client_msg_id"))
 		}
 		manager, _ := callerOf(ctx)
 		method := "session.send"
 		if p.Method == assistantwire.DeviceAssistantAnswerAgain {
 			method = p.Method
 			if after, _ := a["answer_again_after"].(string); after == "" {
-				return nil, true, errors.New("assistant.answer_again needs the transcript tail")
+				return nil, true, rpc.NotSent(errors.New("assistant.answer_again needs the transcript tail"))
 			}
 		}
 		out, err := h.sendOnce(ctx, m, method, a, manager)
@@ -78,7 +78,7 @@ func (h *Hub) sendOnce(ctx context.Context, m *Machine, method string, p map[str
 	delete(p, assistantwire.ClarificationInteractionParam)
 	if h.store != nil {
 		if !h.quiesce.begin() {
-			return nil, i18n.Err("hub-selfupdate.err_quiesced")
+			return nil, rpc.NotSent(i18n.Err("hub-selfupdate.err_quiesced"))
 		}
 		defer h.quiesce.end()
 		state, err := clientop.SendReceipt(ctx, h.store, id, m.cfg.ID, sid, true)
@@ -86,7 +86,7 @@ func (h *Hub) sendOnce(ctx context.Context, m *Machine, method string, p map[str
 		case errors.Is(err, clientop.ErrSendTarget):
 			return nil, &rpc.Error{Code: "client_msg_id_reused", Message: err.Error(), Data: json.RawMessage(`{"delivered":"none"}`)}
 		case err != nil:
-			return nil, err
+			return nil, rpc.NotSent(err)
 		case state == sendDelivered: // sent before, nothing now
 			return json.RawMessage(`{"sent_before":true}`), nil
 		case state == sendSending || state == sendUnknown:
@@ -110,7 +110,7 @@ func (h *Hub) sendOnce(ctx context.Context, m *Machine, method string, p map[str
 					h.logf("channels: settle unverified clarification: %v", serr)
 				}
 			}
-			return nil, err
+			return nil, rpc.NotSent(err)
 		}
 		ctx = withVerifiedClarification(ctx, proof.Text)
 	}

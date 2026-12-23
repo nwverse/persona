@@ -345,7 +345,7 @@ func ApplyRecovery(p *assistantwire.RolePipeline, in assistantwire.RolePipelineR
 		// reminder budget intact until the worker confirms receipt. A manual
 		// takeover of an interrupted automatic write must adopt its key.
 		result.EffectKey = string(proto.NewStartIdempotencyKey(now))
-		if n := currentNudge(p); n != nil && n.Dispatching {
+		if n := interruptedAutomaticNudge(p); n != nil {
 			result.EffectKey = n.LastKey
 		}
 	case assistantwire.RolePipelineRecoveryActionUnblock:
@@ -459,8 +459,8 @@ func newRecoveryOp(p *assistantwire.RolePipeline, in assistantwire.RolePipelineR
 	}
 	if in.Action == assistantwire.RolePipelineRecoveryActionNudgeReceipt {
 		op.NudgeDelivery = proto.SessionDeliveryPrepared
-		if n := currentNudge(p); n != nil && n.Dispatching && n.LastKey == op.EffectKey {
-			op.NudgeDispatching, op.NudgeRetryUnseen = true, n.RetryUnseen
+		if n := interruptedAutomaticNudge(p); n != nil && n.LastKey == op.EffectKey {
+			op.NudgeDispatching, op.NudgeRetryUnseen, op.NudgeAttempts = true, n.RetryUnseen, n.Attempts
 		}
 	}
 	if op.Key == "" {

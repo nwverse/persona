@@ -49,15 +49,16 @@ func (h *reminderNode) Call(_ context.Context, machine, method string, params, o
 		if in.SessionID != "s1" || in.ClientMsgID == "" {
 			return errors.New("missing reminder echo target")
 		}
-		if len(h.keys) == 0 {
+		if len(h.keys) == 0 || string(in.ClientMsgID) != h.keys[len(h.keys)-1] {
+			if h.echo == proto.EchoSeen {
+				return errors.New("cannot confirm an unwritten reminder")
+			}
 			p, _ := h.load()
 			if n := currentNudge(p); n == nil || !n.Dispatching || n.LastKey != string(in.ClientMsgID) {
 				if len(p.RecoveryOps) == 0 || !p.RecoveryOps[0].NudgeDispatching || p.RecoveryOps[0].EffectKey != string(in.ClientMsgID) {
 					return errors.New("probe before a dispatch claim")
 				}
 			}
-		} else if string(in.ClientMsgID) != h.keys[0] {
-			return errors.New("wrong reminder echo key")
 		}
 		*out.(*proto.SessionEchoStatus) = proto.SessionEchoStatus{State: h.echo}
 		return nil

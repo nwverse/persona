@@ -410,3 +410,122 @@ func TestReceiptNudgeDispatchProbesWhileHeld(t *testing.T) {
 		})
 	}
 }
+
+// An interrupted second reminder may or may not have reached the worker.
+// A manual takeover must settle that key exactly once in either case.
+func TestManualNudgeAdoptsSecondAutomaticReminderBudget(t *testing.T) {
+	for _, path := range []string{"echo", "queued", "guarded retry", "before transport", "new worker block"} {
+		t.Run(path, func(t *testing.T) {
+			now := time.Now().UTC().Add(time.Hour)
+			_, h, route := manualFencedReminder(t, now)
+			h.testCASStore = newTestCASStore(stoppedStagePipeline(t, now))
+			advance := func(at time.Time) *assistantwire.RolePipeline {
+				t.Helper()
+				p, _ := h.load()
+				if err := SelfHealReceiptMissing(t.Context(), h, p, at); err != nil {
+					t.Fatal(err)
+				}
+				p, _ = h.load()
+				return p
+			}
+			first := advance(now).ReceiptNudge
+			if first.Count != 1 || h.writes != 1 || first.SentAt.IsZero() {
+				t.Fatalf("first reminder: %+v writes=%d", first, h.writes)
+			}
+			now = first.NextAt
+			wantAttempts, wantChecks := 1, 1
+			if path == "guarded retry" {
+				h.writeErr = context.DeadlineExceeded
+				now = advance(now).ReceiptNudge.NextAt
+				h.writeErr, h.echo = nil, proto.EchoKnownUnseen
+				if n := advance(now).ReceiptNudge; !n.RetryUnseen || n.Count != 2 || n.Attempts != 1 {
+					t.Fatalf("missing absence proof for the second key: %+v", n)
+				}
+				wantAttempts, wantChecks = 2, 2
+			}
+			unwritten := path == "before transport"
+			h.afterClaim = func(*assistantwire.RolePipeline) {
+				h.failWrites, h.facts.Waiting = true, unwritten
+			}
+			lost := advance(now).ReceiptNudge
+			if unwritten && (h.writes != 1 || h.admissions != 1 || len(h.keys) != 1 || lost.Count != 1 || lost.Attempts != 0) {
+				t.Fatalf("late gate charged a send: %+v keys=%v writes=%d", lost, h.keys, h.writes)
+			}
+			if h.failedWrites == 0 || !lost.Dispatching || !lost.SentAt.IsZero() || lost.LastKey == first.LastKey ||
+				!unwritten && (h.writes != 2 || lost.LastKey != h.keys[len(h.keys)-1]) {
+				t.Fatalf("second send: %+v keys=%v writes=%d", lost, h.keys, h.writes)
+			}
+			h.restartManager(t)
+			h.echo = proto.EchoSeen
+			wantAdmissions := h.admissions
+			queued := path == "queued" || path == "new worker block"
+			if unwritten {
+				h.echo = proto.EchoKnownUnseen
+				wantAdmissions++
+			} else if queued {
+				h.echo = proto.EchoUnknown
+				wantAdmissions++
+				wantChecks++
+			}
+			now = now.Add(time.Second)
+			_, _, err := Recover(t.Context(), route, "t1", manualNudgeRequest(), now)
+			blockedAt := now.Add(time.Second)
+			if queued {
+				waiting := h.restartManager(t)
+				pending := waiting.RecoveryOps[0]
+				if !errors.Is(err, ErrConflict) || pending.NudgeDelivery != proto.SessionDeliveryQueued || pending.EffectKey != lost.LastKey {
+					t.Fatalf("lost queued adoption: %+v err=%v", pending, err)
+				}
+				if path == "new worker block" {
+					in := assistantwire.RolePipelineReceipt{StageIndex: waiting.Current, Kind: assistantwire.RoleReceiptBlocked}
+					if _, err := Decide(waiting, in, blockedAt); err != nil {
+						t.Fatal(err)
+					}
+					if _, err := h.save(waiting, waiting.Revision, blockedAt); err != nil {
+						t.Fatal(err)
+					}
+				}
+				now, h.echo = pending.NudgeRetryAt, proto.EchoSeen
+				err = ReconcileRecovery(t.Context(), route, "t1", now)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			settled := h.restartManager(t)
+			n, op := settled.ReceiptNudge, settled.RecoveryOps[0]
+			if n.Count != 2 || n.Count != n.Max || n.Attempts != wantAttempts || n.LastKey != lost.LastKey ||
+				n.Dispatching || !n.SentAt.Equal(now) || !n.NextAt.Equal(now.Add(ReceiptNudgeDelay)) ||
+				op.Pending || op.EffectKey != lost.LastKey || op.NudgeAttempts != wantAttempts || h.checks != wantChecks {
+				t.Fatalf("adopted budget: %+v operation=%+v probes=%d", n, op, h.checks)
+			}
+			replay, replayed, err := Recover(t.Context(), route, "t1", manualNudgeRequest(), now.Add(time.Second))
+			if err != nil || !replayed || replay.Revision != settled.Revision || replay.ReceiptNudge.Count != 2 || h.checks != wantChecks {
+				t.Fatalf("confirmation replay changed the budget: replayed=%v err=%v probes=%d", replayed, err, h.checks)
+			}
+			if early := advance(n.NextAt.Add(-time.Nanosecond)); early.Revision != settled.Revision || early.ReceiptNudge.Escalated {
+				t.Fatalf("quiet period ended early: %+v", early.ReceiptNudge)
+			}
+			deadline := n.NextAt
+			if path == "echo" {
+				h.facts.Waiting = true
+				if held := advance(deadline); held.Revision != settled.Revision || held.ReceiptNudge.Escalated {
+					t.Fatalf("escalated during an external wait: %+v", held.ReceiptNudge)
+				}
+				h.facts.Waiting = false
+				deadline = deadline.Add(time.Minute)
+			}
+			done := advance(deadline)
+			if done.State != assistantwire.RolePipelineNeedsUser || done.ReceiptNudge.Count != 2 || h.writes != 2 ||
+				h.admissions != wantAdmissions || len(h.keys) != wantAttempts+1 || h.keys[len(h.keys)-1] != lost.LastKey {
+				t.Fatalf("unexpected third send: %+v keys=%v writes=%d admissions=%d", done.ReceiptNudge, h.keys, h.writes, h.admissions)
+			}
+			if path == "new worker block" {
+				if done.ReceiptNudge.Escalated || done.Revision != settled.Revision || !done.BlockedAt.Equal(blockedAt) {
+					t.Fatalf("confirmation or timer replaced the worker block: %+v", done)
+				}
+			} else if !done.ReceiptNudge.Escalated || !done.BlockedAt.Equal(deadline) {
+				t.Fatalf("missing escalation after the quiet period: %+v", done.ReceiptNudge)
+			}
+		})
+	}
+}

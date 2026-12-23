@@ -30,12 +30,7 @@ func newSentStore() *sentStore { return &sentStore{memStore: newMemStore()} }
 // the connection, which the test may close like a dropped ssh link.
 func pipeNode(t *testing.T, h *Hub, id string, send func(ctx context.Context) error) *rpc.Peer {
 	t.Helper()
-	return pipeNodeRPC(t, h, id, func(ctx context.Context, method string, _ json.RawMessage) (any, error) {
-		if method != "session.send" {
-			return map[string]any{}, nil
-		}
-		return map[string]any{"ok": true}, send(ctx)
-	})
+	return pipeNodeRPC(t, h, id, clientoptest.ReplyToSend(send))
 }
 
 func pipeNodeRPC(t *testing.T, h *Hub, id string, reply func(context.Context, string, json.RawMessage) (any, error)) *rpc.Peer {
@@ -48,14 +43,7 @@ func pipeNodeRPC(t *testing.T, h *Hub, id string, reply func(context.Context, st
 		h.machines = append(h.machines, m)
 	}
 	h.fleet.mu.Unlock()
-	hubIn, nodeOut := io.Pipe()
-	nodeIn, hubOut := io.Pipe()
-	hubPeer, nodePeer := rpc.New("h", hubOut), rpc.New("n", nodeOut)
-	nodePeer.OnRequest = reply
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	go func() { _ = hubPeer.Serve(ctx, hubIn) }()
-	go func() { _ = nodePeer.Serve(ctx, nodeIn) }()
+	hubPeer := pipedNodePeer(t, reply)
 	m.mu.Lock()
 	m.peer, m.online = hubPeer, true
 	m.mu.Unlock()
