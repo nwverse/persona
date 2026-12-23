@@ -6361,7 +6361,8 @@ export const Header = memo(function Header({
   const groups = useHeaderConversationGroups(
     assistantInfo,
     assistant && !main && !builtIn && !archived && !readOnlySession ? session : undefined,
-    groupPlacement && groupPlacement.visibility !== "hidden" ? menu.anchor : null,
+    !!groupPlacement && groupPlacement.visibility !== "hidden",
+    menu.anchor,
     menu.close,
   );
   const allowed = session ? sessionMenuActions(session) : [];
@@ -6739,13 +6740,15 @@ export const Header = memo(function Header({
       onSelect: assistantNewMainItem.onSelect,
     });
   }
-  if (groups.available) {
+  if (groups.available || groups.held) {
     offeredHeaderActions.push({
       id: CONVERSATION_GROUP,
       buttonRef: groups.buttonRef,
       children: groups.children ?? [],
       active: groups.pinned,
-      disabled: !!menu.anchor && !groups.children,
+      disabled: !!groups.held || (!!menu.anchor && !groups.children),
+      title: groups.held?.why,
+      detail: groups.held?.why,
       onSelect: () => menu.openAt(groups.pinned ? null : groups.buttonRef.current),
     });
   }

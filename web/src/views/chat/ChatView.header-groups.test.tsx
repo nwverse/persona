@@ -128,6 +128,20 @@ it("opens the first group editor from the stable pinned trigger", async () => {
   expect(trigger?.isConnected).toBe(true);
 });
 
+it("keeps the entry, greyed with the reason, while the groups cannot be changed (#39557)", async () => {
+  await render();
+  let clear!: () => void;
+  act(() => { clear = previewGroupWrite(getState().assistant!, undefined, [{ id: "chat", tags: ["Second"] }]); });
+  await press(button(t("chat-chatview.more_actions")));
+  const label = t("chat-chatview.tag_group");
+  const entry = () => [...document.querySelectorAll<HTMLButtonElement>('[role^="menuitem"]')].find((x) => x.textContent!.startsWith(label));
+  await vi.waitFor(async () => { await act(async () => {}); expect(entry()?.textContent).toBe(label + t("conversation-groups.hold_saving")); });
+  expect(entry()!.disabled).toBe(true);
+  act(clear);
+  await vi.waitFor(async () => { await act(async () => {}); expect(entry()?.disabled).toBe(false); });
+  expect(entry()!.textContent).toBe(label);
+});
+
 it("rejects mismatched or ineligible chats and leaves old hubs display-only", async () => {
   layout.visibility = "pinned";
   const changes: Partial<Session>[] = [{ archived: true }, { deleted: true }, { space: "other" }, { is_subagent: true },

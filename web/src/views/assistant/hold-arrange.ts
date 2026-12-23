@@ -128,7 +128,8 @@ export function armHold(list: HTMLElement, row: HTMLElement, down: PointerEvent,
   function up(e: PointerEvent) {
     if (e.pointerId !== down.pointerId) return;
     const landedAgents = lifted && !cancelled && overAgents && overAgents.isConnected ? overAgents : null;
-    const landed = lifted && !cancelled && over && list.contains(over.el) ? over : null;
+    const aimed = lifted && !cancelled ? over : null;
+    const landed = aimed && list.contains(aimed.el) ? aimed : null;
     if (lifted) swallowClick();
     end();
     // A sidebar update can move the source out of its group or make it temporary while the pointer is held.
@@ -140,8 +141,13 @@ export function armHold(list: HTMLElement, row: HTMLElement, down: PointerEvent,
       }
       return;
     }
-    if (!landed || !row.isConnected || !list.contains(row) || rowId(row) !== moved) return;
-    if ((groupAround(row) ?? "") !== from) return;
+    // the group under the pointer or the row itself went elsewhere on the way: nothing to do, and a drop that was
+    // about to join a group says so
+    const kept = row.isConnected && list.contains(row) && rowId(row) === moved && (groupAround(row) ?? "") === from;
+    if (!landed || !kept) {
+      if (aimed?.group !== undefined) void import("../../lib/conversation-groups-save").then((m) => m.sayGroupHold("changed"));
+      return;
+    }
     // Crossing groups is one conditional operation, never a second unconditional chat-order write.
     if (landed.group !== undefined) return onGroup?.(landed.group);
     if (landed.to && landed.to !== moved && row.dataset.arrangeRow) void moveConversation(rows(), moved, landed.to);
