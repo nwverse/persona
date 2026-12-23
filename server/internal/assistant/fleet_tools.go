@@ -701,9 +701,7 @@ func (s *Service) assistantLark(ctx context.Context, machine string) (proto.Assi
 	}
 	st := s.settings(ctx)
 	hello := s.hello(ctx)
-	cfg = cfg.WithApprovalSettings(s.commandGate.Policy(), outboundvoice.WireGateMode(outboundVoiceGateMode(s, ctx)), st.ApprovalInlinePreview, st.ApprovalInlinePreviewMaxChars).
-		WithAutoMemoryOff(hello.Assistant.AutoMemoryOff || s.knowledge.MemoryRetainConfigured()).
-		WithPrimaryMemoryWriter(s.knowledge.MemoryRetainConfigured())
+	cfg = cfg.WithApprovalSettings(s.commandGate.Policy(), outboundvoice.WireGateMode(outboundVoiceGateMode(s, ctx)), st.ApprovalInlinePreview, st.ApprovalInlinePreviewMaxChars).WithAutoMemoryOff(hello.Assistant.AutoMemoryOff || s.knowledge.MemoryRetainConfigured()).WithPrimaryMemoryWriter(s.knowledge.MemoryRetainConfigured())
 	var extraDirs func(context.Context) []string
 	if s.knowledge != nil {
 		extraDirs = s.knowledge.ExtraDirs

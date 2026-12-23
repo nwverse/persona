@@ -52,3 +52,17 @@ func TestStandingMemorySurvivesCompactionAndRevocation(t *testing.T) {
 		t.Fatal("legacy runtime lost its first-turn index")
 	}
 }
+
+func TestPrimaryWriterRuntimeInstructions(t *testing.T) {
+	turn := map[string]any{}
+	ApplyRuntimeMemory(turn, "/memory", true, true)
+	text, _ := turn["memory_instructions"].(string)
+	if !strings.Contains(text, "memory_remember") || strings.Contains(text, "Create a file") {
+		t.Fatalf("primary writer instructions = %q", text)
+	}
+	revoked := map[string]any{}
+	ApplyRuntimeMemory(revoked, "", true, true)
+	if revoked["memory_dir"] != "" || !strings.Contains(revoked["memory_instructions"].(string), "memory_remember") {
+		t.Fatalf("primary writer revocation = %v", revoked)
+	}
+}
