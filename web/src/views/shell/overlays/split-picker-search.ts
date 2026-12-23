@@ -54,16 +54,16 @@ export interface PickerSearch {
 
 const own = (s: Session, evidence?: EvidenceSnippet): PickerHit => ({ key: agentKey(s), s, target: { mid: s.machine_id, sid: s.session_id }, ...(evidence ? { evidence } : {}) });
 
-/** Appends rows not shown yet, after the ones that are. */
-function appender(out: PickerHit[]) {
-  const shown = new Map(out.map((hit, i) => [runtimeSearchKey(hit.s), i]));
+/** Appends found rows not shown yet, after the ones that are. */
+function appender(found: PickerHit[]) {
+  const shown = new Map(found.map((hit, i) => [runtimeSearchKey(hit.s), i]));
   return {
     at: (s: Pick<Session, "machine_id" | "session_id">) => shown.get(runtimeSearchKey(s as Session)),
     add(hit: PickerHit) {
       const key = runtimeSearchKey(hit.s);
       if (shown.has(key)) return;
-      shown.set(key, out.length);
-      out.push(hit);
+      shown.set(key, found.length);
+      found.push(hit);
     },
   };
 }
@@ -109,8 +109,8 @@ export function useSplitPickerSearch({ query, agents, chats, machines, preferTab
       .sort((a, b) => b.score - a.score || runtimeOrder(a.s, b.s))
       .slice(0, PICKER_GROUP_LIMIT)
       .map((hit) => own(hit.s, hit.evidence));
-    const out = rank(agents);
-    const rows = appender(out);
+    const found = rank(agents);
+    const rows = appender(found);
     if (runtime.fallback) for (const hit of rank(full.sessions)) rows.add(hit);
     const loaded = new Map(agents.map((s) => [runtimeSearchKey(s), s]));
     for (const hit of runtime.hits) {
@@ -118,19 +118,19 @@ export function useSplitPickerSearch({ query, agents, chats, machines, preferTab
       const at = rows.at(hit.session);
       if (at !== undefined) {
         // shown already: it stays where it is, its pane opening the side the hub found the words in
-        if (side) out[at] = { ...out[at], target: { mid: out[at].s.machine_id, sid: side }, evidence: hit.evidence ?? out[at].evidence };
+        if (side) found[at] = { ...found[at], target: { mid: found[at].s.machine_id, sid: side }, evidence: hit.evidence ?? found[at].evidence };
         continue;
       }
       const s = mergeRuntimeSession(hit.session, loaded.get(runtimeSearchKey(hit.session)));
       rows.add({ key: agentKey(s), s, target: { mid: s.machine_id, sid: side ?? s.session_id }, ...(hit.evidence ? { evidence: hit.evidence } : {}) });
     }
-    return out;
+    return found;
   }, [text, agents, machines, pins, interactions, preferTab, runtime.fallback, runtime.hits, full.sessions]);
 
   const chatHits = useMemo((): PickerHit[] => {
     if (!text) return chats.slice(0, PICKER_GROUP_LIMIT).map((s) => own(s));
     const q = text.toLowerCase();
-    const out = chats
+    const found = chats
       .flatMap((s) => {
         const score = personaChatMatch(s, q, s.session_id === assistant?.main);
         return score ? [{ s, score }] : [];
@@ -138,7 +138,7 @@ export function useSplitPickerSearch({ query, agents, chats, machines, preferTab
       .sort((a, b) => b.score - a.score || byTime(b.s.updated_at, a.s.updated_at))
       .slice(0, PICKER_GROUP_LIMIT)
       .map((hit) => own(hit.s));
-    const rows = appender(out);
+    const rows = appender(found);
     // what the manager found by what was said: one not in the sidebar (archived) is the result's own row, as in ⌘K
     const known = new Map([...(assistant?.conversations ?? []), ...chats].map((c) => [c.session_id, c]));
     for (const r of said.answer?.results ?? []) {
@@ -146,7 +146,7 @@ export function useSplitPickerSearch({ query, agents, chats, machines, preferTab
       rows.add(own(known.get(r.session_id)
         ?? ({ machine_id: r.machine_id, session_id: r.session_id, title: r.title, cwd: "", status: "idle", assistant: true, archived: r.archived, updated_at: r.updated_at } as Session)));
     }
-    return out;
+    return found;
   }, [text, chats, assistant, said.answer]);
 
   // The ranked search's own error, unless the complete list stands in for it (a hub without the search says so).

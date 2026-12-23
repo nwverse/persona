@@ -25,6 +25,7 @@ import { toggleSidebarColumn } from "../../../lib/layout";
 import { useShownManager } from "../../../lib/manager-choice";
 import { machineWithHub } from "../../../lib/mesh";
 import { noteArchived } from "../../../lib/agent-archives";
+import { agentKey } from "../../../lib/pins";
 import { navigate } from "../../../lib/router";
 import { composing } from "../../../lib/send-history";
 import { useAgentSessions } from "../../../lib/sessions";
@@ -209,14 +210,16 @@ function SessionPickerPopover({ sessions, machines, current, preferTab, onPick, 
     { key: "split-stage.coding_agents", items: found.agents },
   ].filter((group) => group.items.length > 0), [found.agents, found.chats]);
   const options = useMemo(() => groups.flatMap((group) => group.items), [groups]);
+  // each row's hit by its row: what its pane opens, the hub's evidence
+  const hitOf = useMemo(() => new Map(options.map((hit) => [hit.s, hit])), [options]);
   const isCurrent = (hit: PickerHit) => current?.mid === hit.target.mid && current?.sid === hit.target.sid;
   const active = options.find((hit) => hit.key === activeKey) ?? (!filter.trim() ? options.find(isCurrent) : undefined) ?? options[0];
   // The highlight stays on the row it is on while the hub's finds are added below it: Enter picks what is seen.
   useEffect(() => {
     if (activeKey === undefined && active) setActiveKey(active.key);
   }, [activeKey, active]);
-  const optionId = (hit: PickerHit) => `${listId}-${encodeURIComponent(hit.key)}`;
-  const activeId = active && optionId(active);
+  const optionId = (s: Session) => `${listId}-${encodeURIComponent(agentKey(s))}`;
+  const activeId = active && optionId(active.s);
   useLayoutEffect(() => {
     if (activeId) document.getElementById(activeId)?.scrollIntoView?.({ block: "nearest" });
   }, [activeId]);
@@ -225,7 +228,8 @@ function SessionPickerPopover({ sessions, machines, current, preferTab, onPick, 
     setFilter(value);
     setActiveKey(undefined);
   };
-  const pick = ({ s, target }: PickerHit) => {
+  const pick = (s: Session) => {
+    const target = hitOf.get(s)?.target ?? { mid: s.machine_id, sid: s.session_id };
     // an archived Agent opens as one, with its Restore (as from ⌘K)
     if (s.archived && !s.assistant) noteArchived(s, true);
     if (!s.assistant) recordSmartSessionFocus(target.mid, target.sid);
@@ -238,7 +242,7 @@ function SessionPickerPopover({ sessions, machines, current, preferTab, onPick, 
     if (!active || composing(e.nativeEvent)) return;
     if (e.key === "Enter") {
       e.preventDefault();
-      pick(active);
+      pick(active.s);
     } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       e.preventDefault();
       const step = e.key === "ArrowDown" ? 1 : -1;
@@ -298,14 +302,14 @@ function SessionPickerPopover({ sessions, machines, current, preferTab, onPick, 
               const assigned = isCurrent(hit);
               return (
                 <button
-                  key={hit.key}
-                  id={optionId(hit)}
+                  key={agentKey(s)}
+                  id={optionId(s)}
                   type="button"
                   role="option"
                   aria-selected={hit === active}
                   aria-current={assigned || undefined}
-                  onFocus={() => setActiveKey(hit.key)}
-                  onClick={() => pick(hit)}
+                  onFocus={() => setActiveKey(agentKey(s))}
+                  onClick={() => pick(s)}
                   className={cx(
                     "flex w-full items-center gap-2 rounded-control px-2 py-1.5 text-left transition-colors pointer-coarse:min-h-11",
                     hit === active ? "bg-hover-2" : "hover:bg-hover",
