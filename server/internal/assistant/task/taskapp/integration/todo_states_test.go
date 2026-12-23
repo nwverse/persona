@@ -106,6 +106,7 @@ func TestKeptStatesFollowTheDatabase(t *testing.T) {
 		{"several at once", `UPDATE todos SET updated_at = now() WHERE id IN ('todo_1', 'todo_2', 'todo_3')`, 3},
 		{"deleted", `DELETE FROM todos WHERE id = 'todo_7'`, 0},
 		{"made again under its id", `INSERT INTO todos (id, title, notes, item_type, created_at, updated_at) VALUES ('todo_7', 'Another', '', 'task', now(), now())`, 1},
+		{"deleted and made again between two reads", `DELETE FROM todos WHERE id = 'todo_7'; INSERT INTO todos (id, title, notes, item_type, created_at, updated_at, start_error) VALUES ('todo_7', 'A third', '', 'task', now(), now(), 'c')`, 1},
 	} {
 		exec(w.sql)
 		check(w.what, w.sent)

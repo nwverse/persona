@@ -363,9 +363,9 @@ changed ones (`ListTodoStateChanges`): the database compares the versions and se
 statement, so both are of one moment. Nothing has to tell the manager of a change: Postgres writes a new version of a row
 at every update, by whatever program, and a write that is rolled back leaves the old one. When the database's processes
 started is part of a version as well, since a database that was restored to an earlier moment, or lost its last commits
-in a crash, uses the same transaction numbers again. The state of a to-do that waits for the owner's decision is read
-each time, as it depends on the open decisions too. The states may take 8 MiB, in addition to the limits above; what
-does not fit is read each time.
+in a crash, uses the same transaction numbers again; under a database role that may not see those processes nothing is
+kept. The state of a to-do that waits for the owner's decision is read each time, as it depends on the open decisions
+too. The states may take 8 MiB, in addition to the limits above; what does not fit is read each time.
 
 **Which to-dos are tasks.** A to-do is listed when it has task work: Agents, a plan, done-when criteria, pieces or a
 `part_of` request, prerequisites (`after`), a structured wait (`waiting_kind`), a task origin, repositories, an
