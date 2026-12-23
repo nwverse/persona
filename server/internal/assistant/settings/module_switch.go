@@ -25,6 +25,7 @@ type ModuleSwitch db.ModuleSwitch
 const (
 	cacheMonitorAlias = "cache-monitor"
 	weeklyReviewAlias = "weekly-review"
+	externalReviewID  = "external-review"
 )
 
 func BuiltinModuleAliases() []string {
@@ -48,7 +49,7 @@ func BuiltinBootstraps(weekly extension.BuiltinBootstrap) map[string]extension.B
 
 // ModuleOptIns combines the opt-ins known by every build with those declared by its modules.
 func ModuleOptIns(extra []string) []string {
-	out := append([]string{cacheMonitorAlias, weeklyReviewAlias}, modapi.OptInModules()...)
+	out := append([]string{cacheMonitorAlias, externalReviewID, weeklyReviewAlias}, modapi.OptInModules()...)
 	for _, id := range extra {
 		if id != "" && !slices.Contains(out, id) {
 			out = append(out, id)

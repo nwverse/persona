@@ -54,6 +54,12 @@ func (port *Port) SetExternalReviews(enabled func(context.Context) bool) {
 	}
 }
 
+// WithExternalReviews sets the external-review gate and returns port for call-site chaining.
+func (port *Port) WithExternalReviews(enabled func(context.Context) bool) *Port {
+	port.SetExternalReviews(enabled)
+	return port
+}
+
 func (port *Port) reviewEnabled(ctx context.Context) bool {
 	return port != nil && port.externalReviews != nil && port.externalReviews(ctx)
 }

@@ -19,8 +19,8 @@ import (
 )
 
 func TestExternalAndWeeklyReviewPluginsDefaultOffSingleDualAndPersistence(t *testing.T) {
-	if !slices.Contains(modapi.OptInModules(), "external-review") {
-		t.Fatalf("OptInModules = %v, want external-review", modapi.OptInModules())
+	if !slices.Contains(settings.ModuleOptIns(nil), "external-review") {
+		t.Fatalf("ModuleOptIns = %v, want external-review", settings.ModuleOptIns(nil))
 	}
 	if !slices.Contains(settings.ModuleOptIns(nil), "weekly-review") {
 		t.Fatalf("ModuleOptIns = %v, want weekly-review", settings.ModuleOptIns(nil))

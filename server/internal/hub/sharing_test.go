@@ -17,7 +17,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/hub/publicshare"
 	"github.com/nwverse/persona/server/internal/hub/reviewshares"
 	"github.com/nwverse/persona/server/internal/hub/reviewshares/reviewsections"
@@ -419,8 +418,7 @@ func TestReviewOwnerRejectsPairedAndExtensionCredentials(t *testing.T) {
 	setDefaultManagerFeatures(h, []string{"modules", "module.external-review"})
 	for _, caller := range []principal{{Role: roleFull, PairHash: "paired"}, {Role: roleFull, Extension: "extension"}} {
 		response := httptest.NewRecorder()
-		request := httptest.NewRequest(http.MethodGet, "/api/v1/review-shares", nil)
-		reviewRoutesAs(h, caller).ServeHTTP(response, request)
+		reviewRoutesAs(h, caller).ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/api/v1/review-shares", nil))
 		if response.Code != http.StatusForbidden || !strings.Contains(response.Body.String(), "permission_denied") {
 			t.Fatalf("expected denial before store access, got %d %s", response.Code, response.Body)
 		}
@@ -557,24 +555,11 @@ func TestOwnerReviewAssetEndpoint(t *testing.T) {
 
 func TestExternalReviewPluginOptInGate(t *testing.T) {
 	h, fixture := newTestReviewHub(t)
-	h.cfg.Machines = []MachineConfig{{ID: "m-1"}}
-	h.devices.assign = map[string]string{"m-1": assistantwire.AssistantID}
+	h.cfg.Machines, h.devices.assign = []MachineConfig{{ID: "m-1"}}, map[string]string{"m-1": assistantwire.AssistantID}
 	reviewtest.CheckOptInGate(t, fixture, reviewNotifications(t, h), func(f []string) { setDefaultManagerFeatures(h, f) }, h.assistantAppCall)
 }
 
 func TestReviewDigestFitsByteBudgetAndDoesNotBlockNextBatch(t *testing.T) {
 	_, fixture := newTestReviewHub(t)
-	reviewtest.CheckByteBudget(t, fixture, db.ReviewSnapshot{
-		Title:    strings.Repeat("架构评审文档", 30),
-		Markdown: "# " + strings.Repeat("重要章节标题内容", 20),
-	}, db.ReviewComment{
-		SectionKey:   "sec-1",
-		SectionLabel: strings.Repeat("核心架构章节", 8),
-		AuthorName:   "评审者",
-		AuthorRole:   "reviewer",
-		Visibility:   "public",
-		QuoteText:    strings.Repeat("关键条款<&>", 10),
-		Body:         strings.Repeat("中文多字节意见<>\"", 40),
-		IPHash:       strings.Repeat("a", 64),
-	})
+	reviewtest.CheckDefaultByteBudget(t, fixture)
 }

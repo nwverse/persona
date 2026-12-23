@@ -6,11 +6,30 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
 )
+
+// CheckDefaultByteBudget exercises CheckByteBudget with the standard multibyte review fixture.
+func CheckDefaultByteBudget(t *testing.T, fixture Fixture) {
+	CheckByteBudget(t, fixture, db.ReviewSnapshot{
+		Title:    strings.Repeat("架构评审文档", 30),
+		Markdown: "# " + strings.Repeat("重要章节标题内容", 20),
+	}, db.ReviewComment{
+		SectionKey:   "sec-1",
+		SectionLabel: strings.Repeat("核心架构章节", 8),
+		AuthorName:   "评审者",
+		AuthorRole:   "reviewer",
+		Visibility:   "public",
+		QuoteText:    strings.Repeat("关键条款<&>", 10),
+		Body:         strings.Repeat("中文多字节意见<>\"", 40),
+		IPHash:       strings.Repeat("a", 64),
+	})
+}
 
 // CheckOptInGate verifies that disabling external-review closes owner routes, public review pages/API,
 // AppReviews bus RPCs, and background digest delivery without deleting stored snapshots or comments,

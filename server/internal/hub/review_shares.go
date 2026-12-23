@@ -2,9 +2,6 @@ package hub
 
 import (
 	"context"
-	"crypto/hkdf"
-	"crypto/rand"
-	"crypto/sha256"
 	"encoding/json"
 	"net/http"
 	"net/url"
@@ -18,7 +15,6 @@ import (
 	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/hub/publicshare"
 	"github.com/nwverse/persona/server/internal/hub/reviewshares"
-	"github.com/nwverse/persona/server/internal/hub/taskcaps"
 	"github.com/nwverse/persona/server/internal/shareproof"
 )
 
@@ -33,18 +29,6 @@ var _ reviewShareStore = (*db.DB)(nil)
 func (h *Hub) reviewStore() reviewShareStore {
 	s, _ := h.store.(reviewShareStore)
 	return s
-}
-
-func (h *Hub) externalReviewDisabledFor(id string) bool {
-	if id == "" {
-		id = h.defaultOwner(context.Background())
-	}
-	for _, m := range h.busRoster() {
-		if m.ID == id {
-			return !taskcaps.ExternalReviewModuleAllowed(true, m.Features, h.managerModuleFeatures(m))
-		}
-	}
-	return true
 }
 
 func (h *Hub) reviewOwnerDeps() reviewshares.OwnerDeps {
@@ -74,26 +58,15 @@ type reviewRuntimeState struct {
 // reviewInviteKey derives a persistent 32-byte HMAC key for per-reviewer signed invite links.
 func (h *Hub) reviewInviteKey() []byte {
 	h.review.inviteKeyOnce.Do(func() {
-		if h.cfg != nil && h.cfg.dir != "" {
-			if k, err := h.secretBox().Derive("persona review invite v1", 32); err == nil && len(k) == 32 {
-				h.review.inviteKey = k
-				return
+		var derive func(string, int) ([]byte, error)
+		var token string
+		if h.cfg != nil {
+			token = h.cfg.Token
+			if h.cfg.dir != "" {
+				derive = h.secretBox().Derive
 			}
 		}
-		var seed []byte
-		if h.cfg != nil && h.cfg.Token != "" {
-			seed = []byte(h.cfg.Token)
-		} else {
-			seed = make([]byte, 32)
-			_, _ = rand.Read(seed)
-		}
-		if k, err := hkdf.Key(sha256.New, seed, nil, "persona review invite v1", 32); err == nil && len(k) == 32 {
-			h.review.inviteKey = k
-			return
-		}
-		k := make([]byte, 32)
-		_, _ = rand.Read(k)
-		h.review.inviteKey = k
+		h.review.inviteKey = reviewshares.DeriveInviteKey(derive, token)
 	})
 	return h.review.inviteKey
 }
@@ -110,25 +83,15 @@ func (host reviewHost) PublicURL(rawToken string) string {
 }
 
 func (h *Hub) handlePublicReviewAPI(w http.ResponseWriter, r *http.Request) {
-	if h.externalReviewDisabledFor("") {
-		publicshare.Headers(w)
-		publicshare.NotFound(w)
-		return
-	}
-	h.review.access.Serve(w, r, h.reviewStore(), reviewHost{h})
+	reviewshares.ServePublicAPI(h.externalReviewDisabledFor(""), &h.review.access, w, r, h.reviewStore(), reviewHost{h})
 }
 
 func (h *Hub) serveReviewSite(w http.ResponseWriter, r *http.Request) {
-	if h.externalReviewDisabledFor("") {
-		publicshare.Headers(w)
-		http.NotFound(w, r)
-		return
-	}
 	var dir string
 	if h.cfg != nil {
 		dir = h.cfg.dir
 	}
-	publicshare.ServeSite(w, r, dir, webDist, func() bool {
+	reviewshares.ServePublicSite(h.externalReviewDisabledFor(""), w, r, dir, webDist, func() bool {
 		origin, dedicated := h.sharing().SharingDispatchTarget()
 		return dedicated && origin != "" && publicshare.MatchesOriginHost(r, origin)
 	})
