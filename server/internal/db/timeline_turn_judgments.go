@@ -116,6 +116,44 @@ func (d *DB) UpsertTimelineTurnJudgments(ctx context.Context, rows []TimelineTur
 	})
 }
 
+// AdoptTimelineTurnJudgments gives turns that have no judgment under their conversation's current history token the one
+// the same turn has under an earlier token (#39845), and returns how many it moved. want is one row per turn, all of one
+// conversation and token: its item, its seq and, as ContentHash, only the turn's source hash (a stored hash up to its
+// first colon), with the prompt version and the model the judgment must be of. The newest judgment that agrees on all of
+// them is moved, not copied, so a conversation keeps one row a turn however often its token changes; JudgedAt stays, so
+// the retention counts from when the turn was judged. The summaries it was judged with are the caller's to compare, as
+// for a row that was always under this token.
+func (d *DB) AdoptTimelineTurnJudgments(ctx context.Context, want []TimelineTurnJudgment) (int64, error) {
+	if d.sets&ManagerSet == 0 || len(want) == 0 {
+		return 0, nil
+	}
+	of := want[0]
+	if of.MachineID == "" || of.SessionID == "" || of.History == "" || of.ModelFP == "" {
+		return 0, nil
+	}
+	items, sources, seqs := make([]string, len(want)), make([]string, len(want)), make([]int32, len(want))
+	for i, w := range want {
+		items[i], sources[i], seqs[i] = string(w.ItemID), w.ContentHash, int32(w.Seq)
+	}
+	tag, err := d.pool.Exec(ctx, `UPDATE timeline_turn_judgments t SET history = $3, seq = f.seq
+		FROM (
+			SELECT DISTINCT ON (j.item_id) j.item_id, j.history, w.seq
+			FROM timeline_turn_judgments j
+			JOIN unnest($6::text[], $7::text[], $8::int[]) AS w(item_id, source, seq)
+				ON j.item_id = w.item_id AND split_part(j.content_hash, ':', 1) = w.source
+			WHERE j.machine_id = $1 AND j.session_id = $2 AND j.history <> $3 AND j.prompt_version = $4 AND j.model_fp = $5
+				AND NOT EXISTS (SELECT 1 FROM timeline_turn_judgments c
+					WHERE c.machine_id = $1 AND c.session_id = $2 AND c.history = $3 AND c.item_id = w.item_id)
+			ORDER BY j.item_id, j.judged_at DESC
+		) f
+		WHERE t.machine_id = $1 AND t.session_id = $2 AND t.history = f.history AND t.item_id = f.item_id`,
+		string(of.MachineID), string(of.SessionID), of.History, int16(of.PromptVersion), of.ModelFP, items, sources, seqs)
+	if err != nil {
+		return 0, err
+	}
+	return tag.RowsAffected(), nil
+}
+
 // PruneTimelineTurnJudgments removes judgments older than cutoff and returns how many rows were deleted.
 func (d *DB) PruneTimelineTurnJudgments(ctx context.Context, cutoff time.Time) (int64, error) {
 	if d.sets&ManagerSet == 0 || cutoff.IsZero() {

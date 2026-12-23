@@ -69,6 +69,14 @@ type timelineTurnJudgmentStore interface {
 
 var _ timelineTurnJudgmentStore = (*db.DB)(nil)
 
+// timelineJudgmentAdopter is a store that can take judgments over from an earlier history token
+// (adoptTimelineJudgments); without it a new token has every turn judged again.
+type timelineJudgmentAdopter interface {
+	AdoptTimelineTurnJudgments(ctx context.Context, want []db.TimelineTurnJudgment) (int64, error)
+}
+
+var _ timelineJudgmentAdopter = (*db.DB)(nil)
+
 type timelineImportanceChatModel interface {
 	Chat(context.Context, ai.Request) (ai.Reply, error)
 }
@@ -419,6 +427,7 @@ func (c *Component) executeTimelineImportanceJob(ctx context.Context, job timeli
 		modelFP = c.timelineImportanceChatFP
 	}
 
+	cached = c.adoptTimelineJudgments(ctx, jst, job, history, modelFP, turns, cached)
 	valid := timelineCacheRows(turns, cached, modelFP)
 	matches := func(i int) bool {
 		r, ok := valid[turns[i].item]

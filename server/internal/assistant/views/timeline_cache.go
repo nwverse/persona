@@ -1,6 +1,7 @@
 package views
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 // Only summaries from the same model, prompt and source window can enter prev.
@@ -25,6 +27,41 @@ func timelineCacheRows(turns []timelineTurnMaterial, cached map[proto.UserInputI
 		}
 	}
 	return valid
+}
+
+// adoptTimelineJudgments takes over the judgments the turns have under an earlier token of the conversation, for those
+// that have none under history: the token can change with no turn changed (an Antigravity wake notice, a segment's source
+// observed again), and every turn would be judged again (#39845). A judgment is taken over only for the same item,
+// source window, prompt version and model, and stays subject to timelineContextMatches, which compares the summaries
+// that went into prev. It returns the rows now stored under history: cached itself when nothing was taken over or the
+// store failed, and the turns are then judged as before.
+func (c *Component) adoptTimelineJudgments(ctx context.Context, jst timelineTurnJudgmentStore, job timelineImportanceJob, history, modelFP string, turns []timelineTurnMaterial, cached map[proto.UserInputItemID]db.TimelineTurnJudgment) map[proto.UserInputItemID]db.TimelineTurnJudgment {
+	store, ok := jst.(timelineJudgmentAdopter)
+	if !ok || modelFP == "" { // an unknown model's judgments are never valid (timelineCacheRows)
+		return cached
+	}
+	var want []db.TimelineTurnJudgment
+	for _, t := range turns {
+		if _, ok := cached[t.item]; !ok {
+			want = append(want, db.TimelineTurnJudgment{MachineID: job.machine, SessionID: job.session, History: history,
+				ItemID: t.item, Seq: t.seq, ContentHash: t.hash, PromptVersion: TimelineImportancePromptVer, ModelFP: modelFP})
+		}
+	}
+	if len(want) == 0 {
+		return cached
+	}
+	n, err := store.AdoptTimelineTurnJudgments(ctx, want)
+	if err == nil && n > 0 {
+		var rows map[proto.UserInputItemID]db.TimelineTurnJudgment
+		if rows, err = jst.TimelineTurnJudgments(ctx, job.machine, job.session, history); err == nil {
+			c.timelineHighlightsChanged(string(job.session)) // their marks show again, also when no turn is left to judge
+			return rows
+		}
+	}
+	if err != nil {
+		c.host.Logf("timeline importance: take over judgments of %s: %v", textfmt.Short(string(job.session)), err)
+	}
+	return cached
 }
 
 // Store source:input[:peers]. The input represents exactly the prev sent
