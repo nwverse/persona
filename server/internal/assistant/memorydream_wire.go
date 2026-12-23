@@ -2,7 +2,9 @@ package assistant
 
 import (
 	"context"
+	"errors"
 	"strings"
+	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/infotag"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
@@ -36,6 +38,28 @@ func (s *Service) memoryDreams() *memorydream.Component {
 
 // memoryDreamingOn says whether memory dreaming is on in settings v: a saved choice wins over the manager's default,
 // which is false unless configured.
+// reflectSkill resolves the current importable skill proposal through the same retained history as the memory UI.
+func (s *Service) reflectSkill(ctx context.Context, project, proposal string) (assistantwire.MemoryReflectProposal, error) {
+	e, err := s.knowledge.Get(ctx)
+	if err != nil || e == nil || e.Store == nil {
+		return assistantwire.MemoryReflectProposal{}, memorydream.ErrUnavailable
+	}
+	p, ok, err := e.Store.ProjectStrict(project)
+	if err != nil || !ok || p.Slug != project || p.Status == "merged" || p.Status == "ignored" {
+		return assistantwire.MemoryReflectProposal{}, memorydream.ErrProposalMissing
+	}
+	history, err := e.ProjectMemoryHistory(project)
+	if err != nil {
+		return assistantwire.MemoryReflectProposal{}, err
+	}
+	for _, candidate := range memorydream.ProjectProposals(project, history, time.Now()) {
+		if string(candidate.ID) == proposal && candidate.Kind == assistantwire.MemoryReflectProposalKindSkill && candidate.Status == assistantwire.MemoryReflectProposalStatusPending && candidate.Sop != nil && memorydream.ValidProcedure(candidate.Sop.Procedure) {
+			return candidate, nil
+		}
+	}
+	return assistantwire.MemoryReflectProposal{}, errors.New("skill proposal is no longer current")
+}
+
 func (s *Service) memoryDreamingOn(ctx context.Context, v Settings) bool {
 	if v.MemoryDreaming != nil {
 		return *v.MemoryDreaming
