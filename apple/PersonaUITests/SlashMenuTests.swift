@@ -97,7 +97,11 @@ final class SlashMenuTests: XCTestCase {
         XCTAssertTrue(left == nil || left == "" || left == field.placeholderValue, "the /word stayed in the box: \(left ?? "")")
         XCTAssertFalse(app.descendants(matching: .any)["slash-menu"].firstMatch.exists, "the list stayed open after a pick")
         shot(app, "skill-picked")
-        quotes.buttons.firstMatch.tap() // its ×: the next run starts clean
+        // Its ×: a picked skill stays with the draft across launches, and a taller box would move the next test's list.
+        let remove = quotes.buttons.firstMatch
+        XCTAssertTrue(remove.waitForExistence(timeout: 2), "no × on the picked skill:\n\(app.debugDescription)")
+        remove.tap()
+        XCTAssertTrue(quotes.waitForNonExistence(timeout: 5), "the × did not take the skill off:\n\(app.debugDescription)")
     }
 
     @MainActor func testACommandPickedStaysInTheBoxWithTheListClosed() {
