@@ -220,6 +220,8 @@ func (c *Component) SetModelPick(ctx context.Context, sid string, p *ModelPick) 
 
 // The two persistence paths share one version per public conversation. Stores
 // without durable versions cannot supply evidence for an automatic return.
+// The version is kept under the id the conversation's root is registered under, where a switch looks for it; the pick
+// itself keeps the id it was made with.
 type pickVersionStore interface {
 	ConversationPickVersion(context.Context, string, string) (db.PickVersion, error)
 	PutOriginalConversationPick(context.Context, string, string, json.RawMessage, *db.PickVersion) error
@@ -227,7 +229,7 @@ type pickVersionStore interface {
 
 func (c *Component) PickVersion(ctx context.Context, machine, sid string) (db.PickVersion, error) {
 	if st, ok := c.host.Store().(pickVersionStore); ok {
-		return st.ConversationPickVersion(ctx, machine, sid)
+		return st.ConversationPickVersion(ctx, c.host.RootMachine(sid, machine), sid)
 	}
 	return db.PickVersion{}, nil
 }
@@ -245,13 +247,13 @@ func SwitchPick(ctx context.Context) *db.PickVersion {
 	return v
 }
 
-func savePicks(ctx context.Context, st platform.Store, sid, machine string, next map[string]ModelPick) error {
+func (c *Component) savePicks(ctx context.Context, st platform.Store, sid, machine string, next map[string]ModelPick) error {
 	if writer, ok := st.(pickVersionStore); ok {
 		book, err := json.Marshal(next)
 		if err != nil {
 			return err
 		}
-		return writer.PutOriginalConversationPick(ctx, machine, sid, book, SwitchPick(ctx))
+		return writer.PutOriginalConversationPick(ctx, c.host.RootMachine(sid, machine), sid, book, SwitchPick(ctx))
 	}
 	return st.PutSetting(ctx, ModelPicksKey, next)
 }
@@ -302,7 +304,7 @@ func (c *Component) UpdateModelPick(ctx context.Context, sid string, change func
 		next[sid] = *p
 		c.evictModelPicks(ctx, next, sid)
 	}
-	if err := savePicks(ctx, st, sid, machine, next); err != nil {
+	if err := c.savePicks(ctx, st, sid, machine, next); err != nil {
 		b.Write.Unlock()
 		return err
 	}

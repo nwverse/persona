@@ -90,6 +90,8 @@ func (h modelsHost) ConversationMachine(ctx context.Context, sid string, machine
 	return h.s.conversationMachine(ctx, sid, machine)
 }
 
+func (h modelsHost) RootMachine(sid, machine string) string { return h.s.rootMachine(machine, sid) }
+
 func (h modelsHost) SameConversationMachine(sid, a, b string) bool {
 	return h.s.sameConversationMachine(sid, a, b)
 }
