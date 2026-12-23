@@ -277,8 +277,8 @@ type Settings struct {
 	ConversationGroups []assistantwire.ConversationGroup `json:"conversation_groups"`
 	// WorkGuide enables the on-demand work guide and tools. Nil defaults to on.
 	WorkGuide *bool `json:"work_guide,omitempty"`
-	// PromptRuntimeSlim selects runtime-specific Assistant instructions. An unset preference is off; autonomous turns it
-	// on whatever is saved, without rewriting it (promptRuntimeSlimOn).
+	// PromptRuntimeSlim selects runtime-specific Assistant instructions: default on when unset, explicit false opts out
+	// under guided, and autonomous keeps it on without rewriting it (promptRuntimeSlimOn).
 	PromptRuntimeSlim *bool `json:"prompt_runtime_slim,omitempty"`
 	// PromptDirect: stored false keeps the standard prompt profile under autonomous; unset or true there is the direct
 	// profile, and guided ignores it (directPromptOn).
@@ -519,8 +519,9 @@ type Settings struct {
 	LoadAllTools *bool                         `json:"load_all_tools,omitempty"`
 	ToolSurface  assistantwire.ToolSurfaceMode `json:"sota_tool_surface,omitempty"`
 	// ToolFolding is the MCP tool-folding switch (#23568); an unset value defaults on (toolfold.ToolFoldingEnabled), explicit false is the rollback.
-	ToolFolding *bool `json:"tool_folding,omitempty"`
-	CodeMode    *bool `json:"code_mode,omitempty"` // assistant.code_mode owner read-only whole-tool aggregation; nil off
+	ToolFolding   *bool                       `json:"tool_folding,omitempty"`
+	CodeMode      *bool                       `json:"code_mode,omitempty"` // legacy assistant.code_mode projection; nil off
+	CodeModeLevel assistantwire.CodeModeLevel `json:"code_mode_level,omitempty"`
 	// ToolFoldingSensitive selects the high-sensitivity treatment: "exclude" (default scene baseline) or "fold" (fold-only).
 	ToolFoldingSensitive string `json:"tool_folding_sensitive,omitempty"`
 	// NextSuggestions: chats that have no suggestion of their own (Persona's conversations, Codex and the other
@@ -542,8 +543,8 @@ type Settings struct {
 	AutoSupervisionMode string `json:"auto_supervision_mode,omitempty"`
 	// SupervisionTriage is opt-in: eligible routine signals use the Sorting model before waking a supervisor.
 	SupervisionTriage *bool `json:"supervision_triage,omitempty"`
-	// PromptContextDedup enables grouped supervision entries and omits the About Me notes from compaction recovery.
-	// autonomous turns it on whatever is saved, without rewriting it (promptContextDedupOn).
+	// PromptContextDedup groups supervision entries and omits About Me notes from compaction recovery: default on when
+	// unset, explicit false opts out under guided, and autonomous keeps it on without rewriting it (promptContextDedupOn).
 	PromptContextDedup *bool `json:"prompt_context_dedup,omitempty"`
 	// ScheduleConclusionRelay relays scheduled runs' conclusions into the main conversation (#30415); on under autonomous.
 	ScheduleConclusionRelay *bool `json:"schedule_conclusion_relay,omitempty"`
@@ -713,7 +714,7 @@ func (s *Service) updateProfile(ctx context.Context, fn func(*Settings, settings
 		v = s.effective(ctx, v)
 		return settings.NewMCPToolSettings(v.ToolFolding, v.LoadAllTools, v.WorkGuide, v.Dashboards, v.OwnerReplyApproval,
 			v.WaitUntil != nil && *v.WaitUntil, settings.BoolOn(v.ExternalDeployVerifiers), v.MachineID, v.Main, v.mainRouteMachine(),
-			v.BackgroundSupervisor, cmp.Or(v.BackgroundSupervisorMachineID, v.MachineID), v.Leaders).WithBudgets(settings.EffectiveToolBudgets(v.ToolBudgets)).WithCodeMode(v.CodeMode != nil && *v.CodeMode)
+			v.BackgroundSupervisor, cmp.Or(v.BackgroundSupervisorMachineID, v.MachineID), v.Leaders).WithBudgets(settings.EffectiveToolBudgets(v.ToolBudgets)).WithCodeModeLevel(assistantwire.ResolveCodeModeLevel(string(v.CodeModeLevel), v.CodeMode))
 	}
 	before, floor := settings.MCPToolSettings{}, ""
 	var previous Settings
@@ -842,15 +843,14 @@ func (v Settings) on(f featurechannel.Feature) bool {
 	return featurechanneladapt.FromSettings(v.Channel(), v.UILabs, v.Record, featurechannel.ModuleHealth()).On(f)
 }
 
-// promptContextDedupOn groups supervision entries and leaves About me out of compaction recovery: when saved on, or
-// under autonomous (autonomy.PromptSlimSetting).
+// promptContextDedupOn groups supervision entries and leaves About me out of compaction recovery (default on).
 func (v Settings) promptContextDedupOn() bool {
-	return autonomy.PromptSlimSetting(v.OrchestrationPolicy, v.PromptContextDedup)
+	return autonomy.PromptSlimDefaultOnSetting(v.OrchestrationPolicy, v.PromptContextDedup)
 }
 
-// promptRuntimeSlimOn selects runtime-specific Assistant instructions: when saved on, or under autonomous.
+// promptRuntimeSlimOn selects runtime-specific Assistant instructions (default on).
 func (v Settings) promptRuntimeSlimOn() bool {
-	return autonomy.PromptSlimSetting(v.OrchestrationPolicy, v.PromptRuntimeSlim)
+	return autonomy.PromptSlimDefaultOnSetting(v.OrchestrationPolicy, v.PromptRuntimeSlim)
 }
 
 // directPromptOn is whether the main conversation has the direct prompt profile (docs/assistant/assistant.md "Prompt
