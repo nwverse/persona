@@ -262,10 +262,11 @@ func (c *controlConn) Read(b []byte) (int, error) {
 		c.since, c.pause, c.emptied = c.since+c.pause, 0, n < len(b)
 		c.partial = b[n-1] != '\n'
 	} else if !c.partial && time.Since(start) >= time.Second {
-		// The connection ended while this Read waited for a new output, and the host drops a client only while it
-		// writes one. A Read that was slow to return with output says nothing: this process may have been stuck. A
-		// dropped client is still taken for replaced when this process was stuck for a second right in this Read, or
-		// when the host was, past its limit, before the first byte of the output it was to write.
+		// The connection ended while this Read waited for a new output, but the host drops a client while it writes one,
+		// or after 90 seconds without a request. A Read that was slow to return with output says nothing: this process
+		// may have been stuck. A dropped client is still taken for replaced when this process was stuck for a second or
+		// more right in this Read, or when the host was, past its limit, before the first byte of the output it was to
+		// write.
 		c.before, c.since, c.pause = 0, 0, 0
 	}
 	return n, err
