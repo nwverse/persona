@@ -2236,7 +2236,7 @@ func (n *Node) assistantSend(ctx context.Context, id, cwd, launcher, text string
 			continue
 		}
 		retryResume := resume && !wantResume && !forceFreshRewind && ctx.Err() == nil &&
-			p.agent == "claude" && p.refusedSessionID()
+			p.agent == "claude" && p.refusedSessionID() && n.claudeResumeFallback(id, execution.ConfigDir, false)
 		if !retryResume && ((!p.missingCommand() && !retryControl) || attempt > retryLimit) {
 			timing.Mark("start_failed", false)
 			if rewindBackupPath != "" {

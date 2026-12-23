@@ -7,6 +7,7 @@ import (
 	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/testkit"
 	"github.com/nwverse/persona/server/internal/testkit/fakeexe"
 	"github.com/nwverse/persona/server/internal/transcript"
 	"io"
@@ -298,14 +299,7 @@ func emptyStartUserInputs(t *testing.T, stdin string) []emptyStartInput {
 	return inputs
 }
 
-// Answer the profile's sign-in check before a fake records a conversation start.
-const fakeCLIAuthStatus = `case " $* " in
-  *" auth status "*)
-    printf '%s\n' "$*" >> "$CLI_FAKE_DIR/cli-auth-argv"
-    echo '{"loggedIn":true}'
-    exit 0 ;;
-esac
-`
+const fakeCLIAuthStatus = testkit.ClaudeCLIAuthStatus
 
 // fakeCLI is the machine's claude -p in cliTest: it appends its args to $CLI_FAKE_DIR/cli-argv and keeps its
 // CLAUDE_CONFIG_DIR in cli-profile, can refuse startup from refuse-session-id or refuse-resume, keeps every stdin line
@@ -313,18 +307,7 @@ esac
 // control-mode-error.json, control-model-error.json or control-effort-error.json, held while control-hold exists,
 // after the lines in control-extra.jsonl, exiting at control-exit), and plays a fixed turn for each user message (no
 // result while $CLI_FAKE_DIR/hold exists).
-const fakeCLI = fakeCLIAuthStatus + `printf '%s\n' "$*" >> "$CLI_FAKE_DIR/cli-argv"
-printf '%s\n' "$CLAUDE_CONFIG_DIR" > "$CLI_FAKE_DIR/cli-profile"
-for flag in session-id resume; do
-  case " $* " in
-    *" --$flag "*)
-      if [ -f "$CLI_FAKE_DIR/refuse-$flag" ]; then
-        cat "$CLI_FAKE_DIR/refuse-$flag" >&2
-        exit 1
-      fi ;;
-  esac
-done
-echo '{"type":"system","subtype":"init"}'
+const fakeCLI = testkit.ClaudeCLIStart + `echo '{"type":"system","subtype":"init"}'
 while IFS= read -r line; do
   printf '%s\n' "$line" >> "$CLI_FAKE_DIR/stdin.jsonl"
   case "$line" in

@@ -33,7 +33,7 @@ func TestAssistantResumesTranscriptInItsUndiscoveredProfile(t *testing.T) {
 	if st, _ := n.state.get(id); st.ConfigDir != profile {
 		t.Fatalf("saved profile = %q, want %q", st.ConfigDir, profile)
 	}
-	n.setBlockedClaudeDirs([]string{profile})
+	blockDirProbeFor(t, n, profile)
 	writeProfileTranscript(t, profile, cwd, id)
 	if path := n.transcriptPath(id); path != "" {
 		t.Fatalf("discovery unexpectedly found %q", path)
@@ -59,6 +59,7 @@ func TestAssistantSessionIDRefusal(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		idParam   string
+		profile   string
 		resumeErr string
 		wantErr   string
 		starts    int
@@ -66,12 +67,34 @@ func TestAssistantSessionIDRefusal(t *testing.T) {
 		{name: "existing conversation", idParam: "session_id", starts: 2},
 		{name: "new conversation with chosen id", idParam: "new_session_id", wantErr: collision, starts: 1},
 		{name: "resume also refused", idParam: "session_id", resumeErr: resumeError, wantErr: resumeError, starts: 2},
+		{name: "blocked profile", idParam: "session_id", profile: "blocked", wantErr: collision, starts: 1},
+		{name: "another Persona's profile", idParam: "session_id", profile: "foreign", wantErr: collision, starts: 1},
+		{name: "out-of-scope transcript", idParam: "session_id", profile: "scoped", wantErr: collision, starts: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := cliTestBash(t)
 			cwd := t.TempDir()
+			profile, recordedCwd := "default", cwd
+			switch tc.profile {
+			case "blocked":
+				profile = filepath.Join(f.n.dir, "profiles", "claude")
+				f.n.cdirs = newClaudeDirs()
+				f.n.cdirs.scan = func() map[int]procEnv { return nil }
+				f.n.setBlockedClaudeDirs([]string{profile})
+			case "foreign":
+				profile = filepath.Join(t.TempDir(), ".persona", "profiles", "claude")
+			case "scoped":
+				profile, recordedCwd = filepath.Join(f.dir, "profile"), t.TempDir()
+				f.n.sessionScope = &nodeSessionScope{dir: cwd, claude: profile}
+			}
 			if tc.idParam == "session_id" {
-				f.n.state.put(id, sessionState{Launcher: "claude", Cwd: cwd, ConfigDir: "default"})
+				f.n.state.put(id, sessionState{Launcher: "claude", Cwd: cwd, ConfigDir: profile})
+			}
+			if tc.profile != "" {
+				writeProfileTranscript(t, profile, recordedCwd, id)
+				if path := f.n.transcriptPath(id); path != "" {
+					t.Fatalf("discovery unexpectedly found %q", path)
+				}
 			}
 			writeFile(t, filepath.Join(f.dir, "refuse-session-id"), "  "+collision+"  \r\n")
 			if tc.resumeErr != "" {
