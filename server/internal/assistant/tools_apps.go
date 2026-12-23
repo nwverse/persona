@@ -53,10 +53,6 @@ func (h kbToolsHost) Knowledge(ctx context.Context) (*kb.Engine, error) {
 	return h.s.knowledge.Get(ctx)
 }
 
-func (h kbToolsHost) SearchRecall(ctx context.Context, e *kb.Engine, query, kind string, messages bool, limit int) []assistantwire.KBSemanticMatch {
-	return h.s.searchMemoryRecall(ctx, e, query, kind, messages, limit)
-}
-
 func (h kbToolsHost) OutwardReader(ctx context.Context) bool { return isOutwardReader(ctx) }
 
 // CheckWrite runs kb.WriteCheckOf on the words a knowledge-base write args carry.

@@ -501,17 +501,10 @@ func (s *Component) routes() {
 			})
 		}
 		messages := r.URL.Query().Get("messages") != "0"
-		semantic := func(limit int) []assistantwire.KBSemanticMatch {
-			if isExt || !s.full(r) || r.URL.Query().Get("meeting_no") != "" {
-				return nil
-			}
-			return s.SearchRecall(r.Context(), e, q, kind, messages, limit)
-		}
 		if r.URL.Query().Get("results") == "1" {
 			type kbSearchResultsResponse struct {
-				Results          []kb.Result                     `json:"results"`
-				MeetingNoMatched bool                            `json:"meeting_no_matched,omitempty"`
-				SemanticResults  []assistantwire.KBSemanticMatch `json:"semantic_results,omitempty"`
+				Results          []kb.Result `json:"results"`
+				MeetingNoMatched bool        `json:"meeting_no_matched,omitempty"`
 			}
 			filterMeetingNo := func(res []kb.Result) ([]kb.Result, bool) {
 				if kind != kb.KindRecording {
@@ -542,7 +535,7 @@ func (s *Component) routes() {
 				if res == nil {
 					res = []kb.Result{}
 				}
-				apierr.WriteJSON(w, kbSearchResultsResponse{Results: res, MeetingNoMatched: matched, SemanticResults: semantic(80)})
+				apierr.WriteJSON(w, kbSearchResultsResponse{Results: res, MeetingNoMatched: matched})
 				return
 			}
 			var res []kb.Result
@@ -567,7 +560,7 @@ func (s *Component) routes() {
 			if res == nil {
 				res = []kb.Result{}
 			}
-			apierr.WriteJSON(w, kbSearchResultsResponse{Results: res, MeetingNoMatched: matched, SemanticResults: semantic(80)})
+			apierr.WriteJSON(w, kbSearchResultsResponse{Results: res, MeetingNoMatched: matched})
 			return
 		}
 		var hits []kb.Hit
@@ -583,11 +576,7 @@ func (s *Component) routes() {
 		if hits == nil {
 			hits = []kb.Hit{}
 		}
-		out := map[string]any{"hits": hits}
-		if matches := semantic(60); len(matches) > 0 {
-			out["semantic_results"] = matches
-		}
-		apierr.WriteJSON(w, out)
+		apierr.WriteJSON(w, map[string]any{"hits": hits})
 	})
 }
 

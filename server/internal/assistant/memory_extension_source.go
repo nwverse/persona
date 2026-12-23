@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/sdk/go/wire"
-	"github.com/nwverse/persona/server/internal/assistant/entrysources"
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/assistant/memrecall"
 	"github.com/nwverse/persona/server/internal/compat"
@@ -167,28 +166,6 @@ func (s *Service) extensionMemoryBatch(ctx context.Context) memoryExtensionBatch
 	return s.memoryExtensionEntries(ctx, true)
 }
 
-// queryExtensionBatch adds one bounded semantic page to the cached standing
-// pool. A provider failure or timeout leaves the pool untouched.
-func (s *Service) queryExtensionBatch(ctx context.Context, scene memoryapp.Scene, pool memoryExtensionBatch, personal bool) memoryExtensionBatch {
-	c, ok := s.memoryExtension.(*memoryExtensionCache)
-	if !personal || !ok || strings.TrimSpace(scene.Request(false).Query) == "" {
-		return pool
-	}
-	reader, ok := c.r.(entrysources.QueryReader)
-	if !ok {
-		return pool
-	}
-	result := entrysources.QueryRead(ctx, reader, memoryReadBounds(), scene.Request(false), entrysources.QueryTimeout,
-		entrysources.NewQueryResult(pool.Entries, pool.Tagged, pool.Names, pool.StandingBytes, pool.Drops, pool.sourceGeneration))
-	pool.Entries = result.Entries()
-	pool.Tagged = result.Tagged()
-	pool.Names = result.Names()
-	pool.StandingBytes = result.StandingBytes()
-	pool.Drops = result.Drops()
-	pool.sourceGeneration = result.Generation()
-	return pool
-}
-
 // memoryExtensionCached is a source that can hand over what it has without waiting (memoryExtensionCache).
 type memoryExtensionCached interface {
 	CachedMemoryExtensionEntries(ctx context.Context) memoryExtensionBatch
@@ -203,9 +180,9 @@ func (s *Service) cachedExtensionMemoryBatch(ctx context.Context) memoryExtensio
 }
 
 // Scene reads are bounded separately from the asynchronous full pool refresh.
-func (s *Service) sceneBatch(ctx context.Context, scene memoryapp.Scene, auto bool, pool memoryExtensionBatch) memoryExtensionBatch {
+func (s *Service) sceneBatch(ctx context.Context, scene memoryapp.Scene, auto bool, pool memoryExtensionBatch, personal ...bool) memoryExtensionBatch {
 	c, ok := s.memoryExtension.(*memoryExtensionCache)
-	if !ok {
+	if !ok || len(personal) > 0 && !personal[0] {
 		return pool
 	}
 	reader, ok := c.r.(interface {

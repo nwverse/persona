@@ -15,6 +15,7 @@ type syncReader interface {
 func NewWithSync(h Host, backend any) *Component {
 	c := New(h)
 	c.syncSource, _ = backend.(syncReader)
+	c.memorySource = backend
 	return c
 }
 

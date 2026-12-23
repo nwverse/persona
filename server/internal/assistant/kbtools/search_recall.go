@@ -1,0 +1,121 @@
+package kbtools
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/nwverse/persona/sdk/go/wire"
+	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
+	"github.com/nwverse/persona/server/internal/assistant/memrecall"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/extmgr"
+	"github.com/nwverse/persona/server/internal/kb"
+	"github.com/nwverse/persona/server/internal/kb/kbrel"
+	"github.com/nwverse/persona/server/internal/proto"
+)
+
+const semanticSearchTimeout = 350 * time.Millisecond
+const semanticSearchMaxBytes = 3072
+
+type memoryPersonalKey struct{}
+
+func WithMemoryPersonal(ctx context.Context, allowed bool) context.Context {
+	return context.WithValue(ctx, memoryPersonalKey{}, allowed)
+}
+
+func memoryPersonal(ctx context.Context) bool {
+	allowed, ok := ctx.Value(memoryPersonalKey{}).(bool)
+	return !ok || allowed
+}
+
+type memorySearchReader interface {
+	PrimaryMemoryConfigured() bool
+	PrimaryMemorySceneReads(context.Context, extmgr.MemoryReadBounds, wire.MemoryEntriesParams) []extmgr.MemorySourceRead
+}
+
+func (c *Component) searchRecall(ctx context.Context, e *kb.Engine, query, kind string, messages bool, limit int) []assistantwire.KBSemanticMatch {
+	if c.host.OutwardReader(ctx) || !memoryPersonal(ctx) {
+		return nil
+	}
+	caller := kbrel.CallerFromContext(ctx)
+	if caller != nil && (!caller.Known || caller.Guest) {
+		return nil
+	}
+	reader, ok := c.memorySource.(memorySearchReader)
+	if !ok || !reader.PrimaryMemoryConfigured() || limit <= 0 {
+		return nil
+	}
+	query = strings.TrimSpace(query)
+	if query == "" {
+		return nil
+	}
+	space, known := "", true
+	if caller != nil {
+		space, known = caller.Space, caller.Known
+	}
+	readCtx, cancel := context.WithTimeout(ctx, semanticSearchTimeout)
+	defer cancel()
+	reads := reader.PrimaryMemorySceneReads(readCtx, extmgr.DefaultMemoryReadBounds(), wire.MemoryEntriesParams{Query: query, Space: space})
+	if readCtx.Err() != nil {
+		return nil
+	}
+	sources := make([]memoryapp.SourceRead, 0, len(reads))
+	for _, read := range reads {
+		sources = append(sources, memoryapp.ReadSource(read.Extension, read.Contribution, read.Dataset, read.Name, read.Pages, read.Drops, read.SceneMatched, read.Err != nil))
+	}
+	merged := memoryapp.MergeSources(sources)
+	if len(merged.Entries()) == 0 {
+		return nil
+	}
+	visible := make([]proto.AssistantEntry, 0, len(merged.Entries()))
+	for _, entry := range merged.Entries() {
+		visible = append(visible, entry.Assistant(""))
+	}
+	candidates := memoryapp.RecallCandidates(merged.Entries(), visible)
+	selected := memrecall.Automatic(query).InSpace(space, known, candidates).Select(
+		memrecall.RecallSNREnabled(os.Getenv), candidates, "", "", nil, "", semanticSearchMaxBytes, normalizeSearchText)
+	byID := make(map[string]memoryapp.Entry, len(merged.Entries()))
+	for _, entry := range merged.Entries() {
+		byID[memoryapp.ExtensionEntryIDPrefix+entry.ID()] = entry
+	}
+	remaining := semanticSearchMaxBytes
+	seen := make(map[string]bool)
+	var out []assistantwire.KBSemanticMatch
+	for _, picked := range selected {
+		entry, ok := byID[picked.ID()]
+		if !ok || !kb.SearchPathMatches(entry.SourceRef(), kind, messages) || !searchSourceNotSensitive(e, entry.SourceRef()) {
+			continue
+		}
+		match := assistantwire.KBSemanticMatch{Engine: picked.Extension(), ID: proto.AssistantEntryID(picked.ID()), Text: picked.Text()}
+		key := normalizeSearchText(match.Text)
+		if seen[key] {
+			continue
+		}
+		encoded, err := json.Marshal(match)
+		if err != nil || len(encoded)+1 > remaining {
+			continue
+		}
+		remaining -= len(encoded) + 1
+		seen[key] = true
+		out = append(out, match)
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out
+}
+
+func normalizeSearchText(text string) string {
+	return strings.ToLower(strings.Join(strings.Fields(text), " "))
+}
+
+func searchSourceNotSensitive(e *kb.Engine, ref string) bool {
+	if e == nil {
+		return false
+	}
+	sensitive, category, _ := e.EntitySensitivityFromRel(ref)
+	return !kb.DocSensitive(sensitive, category)
+}

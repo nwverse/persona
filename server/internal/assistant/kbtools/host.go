@@ -45,8 +45,9 @@ type Host interface {
 
 // Component is the kb tools on a Host. It holds no state.
 type Component struct {
-	host       Host
-	syncSource syncReader
+	host         Host
+	syncSource   syncReader
+	memorySource any
 }
 
 // New is the kb tools on h.

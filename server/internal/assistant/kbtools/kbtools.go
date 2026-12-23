@@ -118,10 +118,8 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 			partial = true
 		}
 		var semantic []assistantwire.KBSemanticMatch
-		if h, ok := c.host.(interface {
-			SearchRecall(context.Context, *kb.Engine, string, string, bool, int) []assistantwire.KBSemanticMatch
-		}); ok && skipPath == nil {
-			semantic = h.SearchRecall(ctx, e, a.Query, a.Kind, messages, limit)
+		if skipPath == nil {
+			semantic = c.searchRecall(ctx, e, a.Query, a.Kind, messages, limit)
 		}
 		if out == "" && len(semantic) == 0 {
 			l := c.host.Lang(ctx)
