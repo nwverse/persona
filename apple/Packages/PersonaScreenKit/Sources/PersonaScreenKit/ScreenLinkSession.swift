@@ -414,7 +414,7 @@ public actor ScreenLinkSession {
     }
 
     private func handle(_ m: ScreenLinkMessage, from id: Int) {
-        guard !ended else { return }
+        guard !ended, links[id] != nil else { return } // a lost link's last read may hold more messages
         if let l = links[id], l.route != nil, muted.contains(l.kind) { return } // a test's black-holed route
         links[id]?.unanswered = nil
         links[id]?.unansweredPings = 0
@@ -462,7 +462,8 @@ public actor ScreenLinkSession {
         case let .resumed(entries):
             // A new video relay's first message names its channel.
             if let k = pendingVideo.removeValue(forKey: id) {
-                guard let e = entries.first, chans[e.channel] == nil else {
+                // The node gives an ended channel's number out again; one still open is not replaced.
+                guard let e = entries.first, chans[e.channel]?.ended != false else {
                     lose(id)
                     k.resume(throwing: ScreenLinkError.closed)
                     return
