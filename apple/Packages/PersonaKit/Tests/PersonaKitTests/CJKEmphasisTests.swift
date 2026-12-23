@@ -52,17 +52,92 @@ struct CJKEmphasisTests {
         #expect(CJKEmphasis.apply("**第一步（可选）：**安装依赖") == "**第一步（可选）**：安装依赖")
         #expect(CJKEmphasis.apply("**注意（重要）。**后") == "**注意（重要）**。后")
         #expect(CJKEmphasis.apply("**a（b「c」）：**后") == "**a（b「c」）**：后")
-        for text in ["**注意（重要）**后", "这是**（重要）说明**的", "这是**“重要”说明**的"] {
+    }
+
+    /// Where nothing can be moved across a `**` and the web still reads it (#39811): a hair space on its CJK side lets
+    /// CommonMark open or close it, the brackets and marks staying inside the bold, as on the web.
+    @Test func aBoldNothingCanMoveAcrossGetsAGap() throws {
+        let g = String(CJKEmphasis.gap)
+        #expect(CJKEmphasis.apply("**注意（重要）**后") == "**注意（重要）**" + g + "后")
+        #expect(CJKEmphasis.apply("这是**（重要）说明**的") == "这是" + g + "**（重要）说明**的")
+        #expect(CJKEmphasis.apply("这是**“重要”说明**的") == "这是" + g + "**“重要”说明**的")
+        #expect(CJKEmphasis.apply("而**通道 #3 (代号 A1)**在") == "而**通道 #3 (代号 A1)**" + g + "在")
+        #expect(try runs(CJKEmphasis.apply("而**通道 #3 (代号 A1)**在"), .stronglyEmphasized) == ["通道 #3 (代号 A1)"])
+        #expect(try runs(CJKEmphasis.apply("而**第三个通道（编号 B2）**的"), .stronglyEmphasized) == ["第三个通道（编号 B2）"])
+        #expect(try runs(CJKEmphasis.apply("很**%的**比例"), .stronglyEmphasized) == ["%的"])
+        // Both sides in one bold, and a second pass changes nothing.
+        let both = CJKEmphasis.apply("是**（甲）乙（丙）**的")
+        #expect(try runs(both, .stronglyEmphasized) == ["（甲）乙（丙）"])
+        #expect(CJKEmphasis.apply(both) == both)
+    }
+
+    /// The web's reading of the same sentences (remark-parse, remark-gfm, remark-math and remark-cjk-friendly, as
+    /// `web/src/ui/markdown-compile.ts` reads a reply): what it bolds, the phone bolds; what it does not, the phone does
+    /// not. Where the phone moves punctuation out instead, its bold is the web's words without that punctuation.
+    private static let webStrong: [(String, [String])] = [
+        ("而**异常子通道 #3 (代号 SIG0804_1MS)**在 SSE 帧上同时暴露了异常", ["异常子通道 #3 (代号 SIG0804_1MS)"]),
+        ("而**第三个通道（编号 PH-27）**的问题集中在三处", ["第三个通道（编号 PH-27）"]),
+        ("这是**“引号里的话”**之后的内容", ["“引号里的话”"]),
+        ("日本語の**「重要な点」**です", ["「重要な点」"]),
+        ("版本号是**v1.2.3.**之后的那一版", ["v1.2.3."]),
+        ("成功率**达到 100%**左右", ["达到 100%"]),
+        ("**(全部)**完成了", ["(全部)"]),
+        ("**注意：**后面的文字", ["注意："]),
+        ("a**「强调」**b", ["「强调」"]),
+        ("价格是 2*3*4 元", []),
+        ("* 列表里的一项", []),
+        ("代码 `**不是加粗**` 里的", []),
+        ("单独的 **星号 没有配对", []),
+        ("The **(old)**value stays", []),
+        ("公式 $x**2 + y**2$ 里的", []),
+        ("前后 ** 有空格 ** 的不算", []),
+        ("3 * 4 * 5 = 60", []),
+        ("*（附注）*后面的话", []),
+        ("很**重要（一定）**的", ["重要（一定）"]),
+        ("这是**（重要）说明**的", ["（重要）说明"]),
+        ("这是**“重要”说明**的", ["“重要”说明"]),
+        ("在**(注意)事项**里", ["(注意)事项"]),
+        ("很**%的**比例", ["%的"]),
+        ("The **(old)** value **stays**", ["(old)", "stays"]),
+        ("中文**（注意）!**[链接](https://example.com)", ["（注意）!"]),
+        ("**注意\\!**后", ["注意!"]),
+    ]
+
+    @Test func readsBoldAsTheWebDoesOnTheSameSentences() throws {
+        for (text, web) in Self.webStrong {
+            // In the chat's order: CJK emphasis, then formulas made formulas (`MathMarkdown`), then the parser.
+            let phone = try runs(MathMarkdown.rewrite(CJKEmphasis.apply(text)), .stronglyEmphasized)
+            #expect(phone.count == web.count, "\(text): phone \(phone), web \(web)")
+            for (p, w) in zip(phone, web) {
+                #expect(w.contains(p.trimmingCharacters(in: .whitespaces)), "\(text): phone \(p), web \(w)")
+            }
+        }
+    }
+
+    /// Asterisks that are not bold stay as they are: a multiplication, a list's marker, code, an unpaired run, English,
+    /// a formula, and runs with spaces around them.
+    @Test func asterisksThatAreNotBoldStay() {
+        for text in ["价格是 2*3*4 元", "* 列表里的一项", "代码 `**不是加粗**` 里的", "单独的 **星号 没有配对",
+                     "The **(old)**value stays", "公式 $x**2 + y**2$ 里的", "前后 ** 有空格 ** 的不算", "3 * 4 * 5 = 60"] {
             #expect(CJKEmphasis.apply(text) == text, "\(text)")
         }
     }
 
-    /// An image's `!` stays before its `[`, and an escaped character stays where it is.
+    /// What is drawn from the parsed words (an HTML copy) loses the gaps; a reply with hair spaces of its own keeps them.
+    @Test func gapsLeaveWhatIsDrawnFromTheWords() {
+        let g = String(CJKEmphasis.gap)
+        #expect(CJKEmphasis.withoutGaps("<strong>通道（B2）</strong>" + g + "的", source: "**通道（B2）**的") == "<strong>通道（B2）</strong>的")
+        #expect(CJKEmphasis.withoutGaps("a" + g + "b", source: "a" + g + "b") == "a" + g + "b")
+    }
+
+    /// An image's `!` stays before its `[`, and an escaped character stays where it is: nothing moves across them, so
+    /// where the web reads the bold the gap opens or closes it (#39811), as `aBoldNothingCanMoveAcrossGetsAGap`.
     @Test func imagesAndEscapesStay() {
+        let g = String(CJKEmphasis.gap)
         #expect(CJKEmphasis.apply("**![图](https://example.com/a.png)：**后") == "**![图](https://example.com/a.png)**：后")
-        for text in ["中文**![图](https://example.com/a.png)：**后", "中文**（注意）!**[链接](https://example.com)", "**注意\\!**后"] {
-            #expect(CJKEmphasis.apply(text) == text, "\(text)")
-        }
+        #expect(CJKEmphasis.apply("中文**![图](https://example.com/a.png)：**后") == "中文" + g + "**![图](https://example.com/a.png)**：后")
+        #expect(CJKEmphasis.apply("中文**（注意）!**[链接](https://example.com)") == "中文" + g + "**（注意）!**[链接](https://example.com)")
+        #expect(CJKEmphasis.apply("**注意\\!**后") == "**注意\\!**" + g + "后")
     }
 
     /// What CommonMark already reads, and what is not about CJK, stays exactly as it is.

@@ -13,6 +13,13 @@ import Foundation
 /// an image's `!`). Code spans, fences (in lists and quotes too), indented code, formulas, autolinks, bare URLs and link
 /// destinations are left alone, and so are `_` runs (inside a word they never open anyway). What is copied stays the
 /// source; this is only what is parsed.
+///
+/// A `**` that nothing can be moved across, where the web (remark-cjk-friendly) still reads it, gets a hair space (`gap`)
+/// on its CJK side, which CommonMark reads as the space that lets it open or close, the punctuation staying inside the
+/// bold: a closer right after punctuation that cannot move out (a bracket or quote whose partner is inside, or a mark
+/// such as `)` or `%`) and right before a Chinese or Japanese letter (`而**通道 #3 (代号 A1)**在`, `**通道（编号 B2）**的`),
+/// and an opener right after such a letter and right before such punctuation (`这是**（重要）说明**的`). The gap is only
+/// parsed: copies, selections, exports and read-aloud take the words as written (`withoutGaps`).
 public nonisolated enum CJKEmphasis {
     public static func apply(_ text: String) -> String {
         // Nothing to mend without an asterisk and something beyond ASCII and Latin. A CRLF text is left as it is: "\r\n"
@@ -190,8 +197,9 @@ public nonisolated enum CJKEmphasis {
             return nil
         }
 
-        /// Pairs in order, each run with the next of the same length; what moves out of each that needs it.
-        var moves: [(open: Run, close: Run, lead: Int, trail: Int)] = []
+        /// Pairs in order, each run with the next of the same length; what moves out of each that needs it, and whether a
+        /// `gap` goes before its opener or after its closer.
+        var moves: [(open: Run, close: Run, lead: Int, trail: Int, gapBefore: Bool, gapAfter: Bool)] = []
         var k = 0
         pairs: while k + 1 < runs.count {
             let o = runs[k], e = runs[k + 1]
@@ -220,19 +228,29 @@ public nonisolated enum CJKEmphasis {
             }
             // Words must be left between them, not starting or ending with a space.
             guard lo + lead < hi - trail, !c[lo + lead].isWhitespace, !c[hi - trail - 1].isWhitespace else { k += 1; continue }
-            var moveLead = 0, moveTrail = 0
+            var moveLead = 0, moveTrail = 0, gapBefore = false, gapAfter = false
             if !opens {
-                guard lead > 0, c[lo..<(lo + lead)].contains(where: isCJKPunctuation) || isCJKLetter(before(o)) else { k += 1; continue pairs }
-                moveLead = lead
+                if lead > 0, c[lo..<(lo + lead)].contains(where: isCJKPunctuation) || isCJKLetter(before(o)) {
+                    moveLead = lead
+                } else if o.count == 2, lead == 0, isCJKLetter(before(o)), isPunctuation(after(o)) {
+                    gapBefore = true // nothing can move out: the bold opens where it is, a hair space before it
+                } else {
+                    k += 1; continue pairs
+                }
             }
             if !closes {
-                guard trail > 0, c[(hi - trail)..<hi].contains(where: isCJKPunctuation) || isCJKLetter(after(e)) else { k += 1; continue pairs }
-                moveTrail = trail
+                if trail > 0, c[(hi - trail)..<hi].contains(where: isCJKPunctuation) || isCJKLetter(after(e)) {
+                    moveTrail = trail
+                } else if e.count == 2, trail == 0, isPunctuation(before(e)), isCJKLetter(after(e)) {
+                    gapAfter = true // nothing can move out: the bold closes where it is, a hair space after it
+                } else {
+                    k += 1; continue pairs
+                }
             }
             // Brackets or quotes around the words move out together: 「**强调**」, not **「强调**」.
             if moveLead == 0, moveTrail > 0, paired((hi - trail)..<hi, lo..<(lo + lead)) != nil { moveLead = lead }
             if moveTrail == 0, moveLead > 0, paired(lo..<(lo + lead), (hi - trail)..<hi) != nil { moveTrail = trail }
-            moves.append((o, e, moveLead, moveTrail))
+            moves.append((o, e, moveLead, moveTrail, gapBefore, gapAfter))
             k += 2
         }
         guard !moves.isEmpty else { return nil }
@@ -243,15 +261,28 @@ public nonisolated enum CJKEmphasis {
         for m in moves {
             let lo = m.open.end, hi = m.close.at
             out += c[at..<m.open.at]
+            if m.gapBefore { out.append(gap) }
             out += c[lo..<(lo + m.lead)]
             out += c[m.open.at..<lo]
             out += c[(lo + m.lead)..<(hi - m.trail)]
             out += c[hi..<m.close.end]
+            if m.gapAfter { out.append(gap) }
             out += c[(hi - m.trail)..<hi]
             at = m.close.end
         }
         out += c[at...]
         return String(out)
+    }
+
+    /// What goes beside a `**` nothing could move across: U+200A HAIR SPACE, Unicode whitespace to CommonMark (so the `**`
+    /// opens or closes) and the narrowest space a font draws.
+    public static let gap: Character = "\u{200A}"
+
+    /// `text` drawn from `source` (an HTML copy, an export, a selection's words) without the gaps `apply` put in: a source
+    /// that has hair spaces of its own keeps them all.
+    public static func withoutGaps(_ text: String, source: String) -> String {
+        guard text.contains(gap), !source.contains(gap) else { return text }
+        return text.replacingOccurrences(of: String(gap), with: "")
     }
 
     // MARK: Characters

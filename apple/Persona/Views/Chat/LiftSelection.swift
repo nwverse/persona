@@ -1265,6 +1265,17 @@ enum ReplyText {
         }
     }
 
+    /// The hair spaces `CJKEmphasis` put beside bold it opens or closes (#39811) copy as nothing, as the room beside
+    /// inline code does: what is copied is what was written. Only for a reply with no hair space of its own.
+    static func unmarkEmphasisGaps(_ s: NSMutableAttributedString) {
+        let gap = String(CJKEmphasis.gap), text = s.mutableString
+        var r = text.range(of: gap)
+        while r.location != NSNotFound {
+            s.addAttribute(.replySource, value: "", range: r)
+            r = text.range(of: gap, range: NSRange(location: NSMaxRange(r), length: text.length - NSMaxRange(r)))
+        }
+    }
+
     /// The text of a part of the words, a picture in it as what it copies as.
     static func copyText(_ part: NSAttributedString) -> String {
         var out = ""
@@ -1338,6 +1349,8 @@ enum ReplyText {
         /// The part being read, the next one's index, and how many tables each part had so far.
         private var part = 0
         private var nextPart = 1
+        /// The reply has hair spaces of its own: they copy as written, and `CJKEmphasis` gaps cannot be told from them.
+        private var writtenGaps = false
         private var tablesRead: [Int: Int] = [:]
         var lines: [Line] = []
         var blocks: [Block] = []
@@ -1357,6 +1370,7 @@ enum ReplyText {
         private var markerGap: CGFloat { ReplyMetrics.markerGap } // the words where the chat's lists put them (#6552)
 
         func read(_ markdown: String) {
+            writtenGaps = writtenGaps || markdown.contains(CJKEmphasis.gap)
             // Bold next to CJK punctuation is read as the chat reads it (`CJKEmphasis`, line for line); a table still
             // copies as it was written.
             let written = markdown.components(separatedBy: "\n")
@@ -1684,6 +1698,7 @@ enum ReplyText {
             // Blank lines at the start or the end of the reply take no part.
             while out.length > 0, out.string.hasSuffix("\n") { out.deleteCharacters(in: NSRange(location: out.length - 1, length: 1)) }
             ReplyText.unmarkGaps(out)
+            if !writtenGaps { ReplyText.unmarkEmphasisGaps(out) }
             return out
         }
 

@@ -61,7 +61,8 @@ enum RichClipboard {
             if tag.hasPrefix("<input") { return tag.contains("checked") ? "☑ " : "☐ " }
             return ""
         }
-        return html.replacing(#/<a href="([^"]*)"[^>]*>([\s\S]*?)</a>/#) { match in
+        // The hair spaces that let a bold beside CJK text open or close (`CJKEmphasis`) are parsed, never pasted.
+        return CJKEmphasis.withoutGaps(html, source: markdown).replacing(#/<a href="([^"]*)"[^>]*>([\s\S]*?)</a>/#) { match in
             let (_, href, label) = match.output
             let target = href.replacingOccurrences(of: "&amp;", with: "&")
             guard let safe = safeLink(target) else { return String(label) }
