@@ -177,6 +177,15 @@ struct AssistantSidebarTotalTests {
         let old = try #require(socket.deliver)
         link.live.disconnect()
         #expect(model.sidebarUnarchivedChatCount == nil)
+        let reads = hub.sent("GET", path).count
+        hub.on("GET", path) { _ in throw URLError(.notConnectedToInternet) }
+        link.live.connect(.demo)
+        socket.deliver?(hello)
+        let retryDeadline = ContinuousClock.now + .seconds(5)
+        while hub.sent("GET", path).count == reads, ContinuousClock.now < retryDeadline { await Task.yield() }
+        #expect(hub.sent("GET", path).count > reads)
+        #expect(model.sidebarUnarchivedChatCount == nil, "a failed reconnect read must not restore the old total")
+        link.live.disconnect()
         // The reconnect read does not require the full conversation list.
         hub.on("GET", path, json: #"{"manager":"assistant","sidebar":{"unarchived_chat_count":0}}"#)
         link.live.connect(.demo)
