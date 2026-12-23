@@ -381,9 +381,11 @@ describe("links in messages", () => {
   });
 
   it("asks only about the computer's own paths", async () => {
-    const links = await answerLinks(String.raw`[share](<\\\\files.example\\team\\a.ts>) [encoded](%5C%5Cfiles.example%5Cteam%5Ca.ts)`); // Markdown takes one of two backslashes
-    expect(links).toMatchObject([{ label: "share", glyph: "" }, { label: "encoded", glyph: "" }]);
-    expect(askedPaths()).toEqual([]);
+    const own = ["/tmp/gallery/复习课.mp4", String.raw`C:\Work Tree\复习.md`];
+    const elsewhere = [String.raw`\\files.example\team\a.ts`, "//files.example/team/a.ts", String.raw`/\files.example/team/a.ts`, String.raw`\/files.example/team/a.ts`, String.raw`\??\UNC\files.example\a.ts`];
+    const links = await answerLinks([...own, ...elsewhere].map((path) => `[x](${encodeURIComponent(path)})`).join("\n\n"));
+    expect(links.map((link) => link.glyph !== "")).toEqual([true, true, false, false, false, false, false]);
+    expect(askedPaths().sort()).toEqual(own.sort());
   });
 
   it("asks once about a written link's file when the text names it the same way", async () => {
