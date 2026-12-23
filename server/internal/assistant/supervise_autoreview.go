@@ -561,7 +561,7 @@ func (s *Service) linkReviewer(ctx context.Context, todoID, mid, sid, cwd, agent
 			s.recordAgentIntroduced(mid, sid)
 		}
 	}
-	s.todos.unlockMutated()
+	s.todos.unlockMutated(todoID)
 	s.todosChanged(ctx)
 	return nil
 }

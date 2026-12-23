@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/cardreport"
 	"github.com/nwverse/persona/server/internal/assistant/convwork/convworkapply"
 	"github.com/nwverse/persona/server/internal/assistant/fleetinventory"
+	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
 	"github.com/nwverse/persona/server/internal/assistant/lifecycle"
 	"github.com/nwverse/persona/server/internal/assistant/managedworkspace"
 	"github.com/nwverse/persona/server/internal/assistant/managerhost"
@@ -309,6 +310,7 @@ type todoBook struct {
 	gen                 atomic.Uint64
 	workCache           convworkapply.Cache
 	indexCache          fleetinventory.TodoIndexCache
+	cutoffs             fleetstate.CutoffIndex[Todo] // supersededCutoffs, between changes
 	todos               map[string]*Todo
 	childrenByTodo      todoMembership
 	closedByRelation    todoMembership
@@ -366,7 +368,9 @@ type todoBook struct {
 	coveredByWakesLoaded bool
 }
 
-func (b *todoBook) unlockMutated() { b.gen.Add(1); b.mu.Unlock() }
+// touched and unlockMutated name the to-dos whose agents or lifecycle changed, or none when any may have (b.mu held).
+func (b *todoBook) touched(ids ...string)       { b.cutoffs.Touch(ids...); b.gen.Add(1) }
+func (b *todoBook) unlockMutated(ids ...string) { b.touched(ids...); b.mu.Unlock() }
 func (b *todoBook) bumpGen() {
 	if b.gen.Load() != 0 {
 		b.gen.Add(1)
@@ -435,7 +439,7 @@ func (s *Service) loadTodosLocked(ctx context.Context) error {
 			b.spacesByKey = make(map[string]string)
 		}
 		b.loaded = true
-		b.gen.Add(1)
+		b.touched()
 		s.todoMarksBaseline(b.todos)
 		return nil
 	}
@@ -574,7 +578,7 @@ func (s *Service) loadTodosLocked(ctx context.Context) error {
 	b.activeBySession = active
 	b.spacesByKey = spaces
 	b.loaded = true
-	b.gen.Add(1)
+	b.touched()
 	s.todoMarksBaseline(b.todos)
 	return nil
 }
@@ -2121,7 +2125,7 @@ func (s *Service) todoRoutes() {
 			delete(s.todos.activeBySession, key)
 		}
 		_, stillAttached := s.todos.activeBySession[key]
-		s.todos.unlockMutated()
+		s.todos.unlockMutated(todoID)
 		var retired *db.SessionWork
 		var hiddenCard string
 		if detached && !stillAttached {
@@ -2197,25 +2201,7 @@ func (s *Service) linkTodoSpace(ctx context.Context, todoID, mid, space string) 
 			s.keepLinksLocked(oldTodoID, mid, spKey, keep)
 		}
 		if oldT, ok := s.todos.todos[oldTodoID]; ok {
-			var keptSpaces []TodoSpace
-			for _, sp := range oldT.Spaces {
-				if !(sp.MachineID == mid && sp.Space == space) {
-					keptSpaces = append(keptSpaces, sp)
-				}
-			}
-			oldT.Spaces = keptSpaces
-			var keptAgents []TodoAgent
-			for _, a := range oldT.Agents {
-				if a.Source == "space" && a.Via == spKey {
-					if s.todos.activeBySession[[2]string{a.MachineID, a.SessionID}] == oldTodoID {
-						delete(s.todos.activeBySession, [2]string{a.MachineID, a.SessionID})
-					}
-					continue
-				}
-				keptAgents = append(keptAgents, a)
-			}
-			oldT.Agents = keptAgents
-			oldT.UpdatedAt = now
+			s.todos.dropSpaceLocked(oldT, mid, space, now)
 		}
 	}
 
@@ -2235,7 +2221,7 @@ func (s *Service) linkTodoSpace(ctx context.Context, todoID, mid, space string) 
 		s.todos.spacesByKey[spKey] = todoID
 		target.UpdatedAt = now
 	}
-	s.todos.mu.Unlock()
+	s.todos.unlockMutated(todoID)
 	s.todos.writing.Unlock()
 
 	// Link all online agents currently in this space
@@ -2412,29 +2398,10 @@ func (s *Service) unlinkTodoSpace(ctx context.Context, todoID, mid, space string
 	s.todos.mu.Lock()
 	s.keepLinksLocked(todoID, mid, spKey, keep)
 	if cur, ok := s.todos.todos[todoID]; ok {
-		var keptSpaces []TodoSpace
-		for _, sp := range cur.Spaces {
-			if !(sp.MachineID == mid && sp.Space == space) {
-				keptSpaces = append(keptSpaces, sp)
-			}
-		}
-		cur.Spaces = keptSpaces
+		s.todos.dropSpaceLocked(cur, mid, space, now)
 		delete(s.todos.spacesByKey, spKey)
-
-		var keptAgents []TodoAgent
-		for _, a := range cur.Agents {
-			if a.Source == "space" && a.Via == spKey {
-				if actTid, ok := s.todos.activeBySession[[2]string{a.MachineID, a.SessionID}]; ok && actTid == todoID {
-					delete(s.todos.activeBySession, [2]string{a.MachineID, a.SessionID})
-				}
-				continue
-			}
-			keptAgents = append(keptAgents, a)
-		}
-		cur.Agents = keptAgents
-		cur.UpdatedAt = now
 	}
-	s.todos.unlockMutated()
+	s.todos.unlockMutated(todoID)
 	s.todos.writing.Unlock()
 
 	s.linksChanged(ctx)
@@ -2477,7 +2444,7 @@ func (s *Service) TodoSpaceRenamed(ctx context.Context, r TodoSpaceRenamed) {
 		if holder != "" {
 			s.todos.mu.Lock()
 			s.keepLinksLocked(holder, r.MachineID, oldKey, keep)
-			s.todos.mu.Unlock()
+			s.todos.unlockMutated(holder)
 		}
 		s.voidTodoSpaceInMemory(r.MachineID, r.Old)
 	} else {
@@ -2519,36 +2486,38 @@ func (s *Service) renameTodoSpaceInMemory(machineID, oldSpace, newSpace string) 
 	}
 }
 
+// dropSpaceLocked takes a space off t with the agent links it brought, whose sessions then work for t no more (b.mu held).
+func (b *todoBook) dropSpaceLocked(t *Todo, machineID, space string, now time.Time) {
+	var keptSpaces []TodoSpace
+	for _, sp := range t.Spaces {
+		if !(sp.MachineID == machineID && sp.Space == space) {
+			keptSpaces = append(keptSpaces, sp)
+		}
+	}
+	var keptAgents []TodoAgent
+	for _, a := range t.Agents {
+		if a.Source != "space" || a.Via != spaceKey(machineID, space) {
+			keptAgents = append(keptAgents, a)
+		} else if key := [2]string{a.MachineID, a.SessionID}; b.activeBySession[key] == t.ID {
+			delete(b.activeBySession, key)
+		}
+	}
+	t.Spaces, t.Agents, t.UpdatedAt = keptSpaces, keptAgents, now
+	b.touched(t.ID)
+}
+
 // voidTodoSpaceInMemory cleans up a space link and its space-derived agents from memory when voided due to unique conflict (#873).
 func (s *Service) voidTodoSpaceInMemory(machineID, oldSpace string) {
 	oldKey := spaceKey(machineID, oldSpace)
 	now := time.Now().UTC()
 
 	s.todos.mu.Lock()
-	defer s.todos.unlockMutated()
+	defer s.todos.mu.Unlock()
 
 	if tid, ok := s.todos.spacesByKey[oldKey]; ok {
 		delete(s.todos.spacesByKey, oldKey)
 		if t, ok := s.todos.todos[tid]; ok {
-			var keptSpaces []TodoSpace
-			for _, sp := range t.Spaces {
-				if !(sp.MachineID == machineID && sp.Space == oldSpace) {
-					keptSpaces = append(keptSpaces, sp)
-				}
-			}
-			t.Spaces = keptSpaces
-			var keptAgents []TodoAgent
-			for _, a := range t.Agents {
-				if a.Source == "space" && a.Via == oldKey {
-					if actTid, ok := s.todos.activeBySession[[2]string{a.MachineID, a.SessionID}]; ok && actTid == tid {
-						delete(s.todos.activeBySession, [2]string{a.MachineID, a.SessionID})
-					}
-					continue
-				}
-				keptAgents = append(keptAgents, a)
-			}
-			t.Agents = keptAgents
-			t.UpdatedAt = now
+			s.todos.dropSpaceLocked(t, machineID, oldSpace, now)
 		}
 	}
 }
@@ -2759,6 +2728,7 @@ func (s *Service) writeTodoAgentMembership(ctx context.Context, todoID, mid, sid
 				if other.Agents[i].MachineID == mid && other.Agents[i].SessionID == sid && other.Agents[i].ReleasedAt == nil {
 					other.Agents[i].ReleasedAt = &linkedAt
 					other.UpdatedAt = now
+					s.todos.cutoffs.Touch(oid)
 				}
 			}
 		}
@@ -2811,7 +2781,7 @@ func (s *Service) writeTodoAgentMembership(ctx context.Context, todoID, mid, sid
 			s.todos.activeBySession[[2]string{mid, sid}] = todoID
 		}
 	}
-	s.todos.unlockMutated()
+	s.todos.unlockMutated(todoID)
 
 	return nil
 }
