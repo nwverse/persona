@@ -1,3 +1,5 @@
+//go:build !assistant_shard || assistant_conversation
+
 package suggestnext_test
 
 import (
@@ -7,6 +9,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/suggestnext"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+func risky(texts ...string) bool { return cardpolicy.Risky(texts...) }
 
 // The session lists mark a risky suggestion with the work agents' risky words (agents_work_turns.go) too.
 func TestSuggestionRisky(t *testing.T) {
@@ -38,7 +42,7 @@ func TestSuggestionRisky(t *testing.T) {
 		{"The token is a8f3k29dk3l2m4n5b6v7c8x9z0q1", true},
 	} {
 		sess := proto.Session{Suggestion: c.text}
-		suggestnext.Decorate(&sess, nil, func(t string) bool { return cardpolicy.Risky(t) })
+		suggestnext.Decorate(&sess, nil, func(t string) bool { return risky(t) })
 		if sess.SuggestionRisky != c.risky {
 			t.Errorf("%q: risky=%v, want %v", c.text, sess.SuggestionRisky, c.risky)
 		}

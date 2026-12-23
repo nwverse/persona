@@ -3,8 +3,6 @@ package assistant
 import (
 	"cmp"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"maps"
@@ -108,18 +106,19 @@ func (s *Service) logicalSwitchRoutes() {
 		}
 		ctx := r.Context()
 		machine, id := r.URL.Query().Get("machine_id"), r.PathValue("id")
-		if machine == "" || !s.models().KeepsPickOn(ctx, id, machine) {
-			apierr.Call(w, logicalRefusal(ctx, "unavailable"))
-			return
-		}
 		st, ok := s.store().(logicalhistory.LogicalSwitchStore)
-		if !ok {
+		if machine == "" || !ok {
 			apierr.Call(w, logicalRefusal(ctx, "unavailable"))
 			return
 		}
 		c, err := s.physicalLogicalConversation(ctx, st, machine, id)
 		if err != nil {
 			apierr.Call(w, err)
+			return
+		}
+		machine = s.logicalHistory().RootMachine(c, machine, id)
+		if !s.models().KeepsPickOn(ctx, id, machine) {
+			apierr.Call(w, logicalRefusal(ctx, "unavailable"))
 			return
 		}
 		epoch := int64(1)
@@ -1551,8 +1550,7 @@ func renderLogicalHandoff(language string, h mainHandoff, text string) string {
 }
 
 func logicalHandoffExecution(row proto.Session, c *db.LogicalConversation, items []proto.Item) (string, string) {
-	prev := models.ExecutionNow(c.MachineID, row, c)
-	return strings.TrimSpace(prev.Launcher), cmp.Or(strings.TrimSpace(prev.Model), strings.TrimSpace(row.Model), segmentrotate.LastAssistantModel(items))
+	return logicalhistory.HandoffExecution(row, c, items)
 }
 
 // appendTrailingToolTurns appends bounded text-only completed tool outputs from the tail of items
@@ -1786,9 +1784,7 @@ var logicalSummaryTimeout = 60 * time.Second
 
 // Node receipts are scoped by logical identity as well as the public operation ID.
 func logicalNodeOperation(c *db.LogicalConversation, operation string) string {
-	data, _ := json.Marshal([3]string{c.MachineID, c.SessionID, operation})
-	digest := sha256.Sum256(data)
-	return "segment-" + hex.EncodeToString(digest[:])
+	return logicalhistory.LogicalNodeOperation(c, operation)
 }
 
 // specSwitchRequest is p with its spec and alias (projectSpec) on its target computer: a switch that names a runtime
