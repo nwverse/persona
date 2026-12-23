@@ -159,3 +159,30 @@ func TestFormatReadToolsCleanHistoricalMailMIME(t *testing.T) {
 		t.Fatalf("mail text on a chat survivor was not cleaned:\n%s", got)
 	}
 }
+
+func TestCleanMailContextCleansKnownMailSegmentsOnly(t *testing.T) {
+	mailContext := "mail header\n--=_mail Content-Type: text/mail Content-Transfer-Encoding: base64 Qm9keQ=="
+	chatContext := "chat quote\n--=_chat Content-Type: text/chat Content-Transfer-Encoding: base64 Qm9keQ=="
+	segments := []MailContextSegment{{Text: mailContext, FromMail: true}, {Text: chatContext}}
+	for _, tc := range []struct {
+		name             string
+		text             string
+		survivorFromMail bool
+		wantMail         bool
+	}{
+		{"member-first-chat-survivor", mailContext + "\n\n" + chatContext, false, false},
+		{"member-first-mail-survivor", chatContext + "\n\n" + mailContext, true, false},
+		{"survivor-first-mail-survivor", mailContext + "\n\n" + chatContext, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := CleanMailContext(tc.text, segments, tc.survivorFromMail)
+			if strings.Contains(got, "text/mail") != tc.wantMail || !strings.Contains(got, "text/chat") || !strings.Contains(got, "chat quote") {
+				t.Fatalf("context cleaning = %q", got)
+			}
+		})
+	}
+	got := CleanMailContext(mailContext+"\n\n"+chatContext, []MailContextSegment{{Text: chatContext}}, true)
+	if strings.Contains(got, "text/mail") || !strings.Contains(got, "text/chat") || !strings.Contains(got, "chat quote") {
+		t.Fatalf("survivor context cleaning = %q", got)
+	}
+}

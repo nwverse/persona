@@ -270,6 +270,70 @@ func CleanMailText(text string) string {
 	return text
 }
 
+// MailContextSegment identifies a stored context segment and its source.
+type MailContextSegment struct {
+	Text     string
+	FromMail bool
+}
+
+// CleanMailContext cleans only source-known mail segments in a merged context.
+// Ambiguous or missing segment boundaries leave the survivor gaps unchanged.
+func CleanMailContext(text string, segments []MailContextSegment, survivorFromMail bool) string {
+	type locatedSegment struct {
+		start, end int
+		text       string
+		fromMail   bool
+	}
+	located := make([]locatedSegment, 0, len(segments))
+	allResolved := true
+	for _, segment := range segments {
+		if segment.Text == "" {
+			continue
+		}
+		if strings.Count(text, segment.Text) != 1 {
+			allResolved = false
+			continue
+		}
+		start := strings.Index(text, segment.Text)
+		end := start + len(segment.Text)
+		overlaps := false
+		for _, existing := range located {
+			if start < existing.end && end > existing.start {
+				overlaps = true
+				break
+			}
+		}
+		if overlaps {
+			allResolved = false
+			continue
+		}
+		located = append(located, locatedSegment{start: start, end: end, text: segment.Text, fromMail: segment.FromMail})
+	}
+	sort.SliceStable(located, func(i, j int) bool { return located[i].start < located[j].start })
+	cleanSurvivor := allResolved && survivorFromMail
+	var out strings.Builder
+	remaining := 0
+	for _, segment := range located {
+		gap := text[remaining:segment.start]
+		if cleanSurvivor {
+			gap = CleanMailText(gap)
+		}
+		out.WriteString(gap)
+		segmentText := segment.text
+		if segment.fromMail {
+			segmentText = CleanMailText(segmentText)
+		}
+		out.WriteString(segmentText)
+		remaining = segment.end
+	}
+	gap := text[remaining:]
+	if cleanSurvivor {
+		gap = CleanMailText(gap)
+	}
+	out.WriteString(gap)
+	return out.String()
+}
+
 // mailReadText hides MIME framing only when the selected field's source is
 // known to be mail. Merged contexts set their body projection separately.
 func mailReadText(it ReadItem, text string, body bool) string {
