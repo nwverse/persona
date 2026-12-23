@@ -245,20 +245,16 @@ nonisolated enum AssistantModelChoice {
     /// identity needs staging even when both sides happen to run the same engine kind.
     static func switchNeeded(session: Session, target: Launcher) -> Bool {
         if session.launcher == target.name { return false }
-        if AgyAccountChoice.matches(target.name), let source = sessionActualLauncher(session),
-           AgyAccountChoice.matches(source) { return source != target.name }
+        if AgyAccountChoice.isManaged(session.launcher) || AgyAccountChoice.isManaged(target.name) { return true }
         if agentID(sessionEngine(session)) != agentID(launcherEngine(target)) { return true }
         let extensionPrefix = "persona_ext_"
         if session.launcher?.hasPrefix(extensionPrefix) == true || target.name.hasPrefix(extensionPrefix) { return true }
         let runtimeTarget = isRuntimeLauncher(target)
         if session.sourceKind == "runtime" {
-            if !runtimeTarget || session.sourceInstanceID != target.source { return true }
-            if session.sourceInstanceID == "agy",
-               let launcher = session.launcher?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !launcher.isEmpty {
-                return launcher != target.name
-            }
-            return false
+            // Local Antigravity commands share one companion. The hub checks that it can take the conversation before it
+            // keeps the pick, and asks for a switch when it can't.
+            if session.sourceInstanceID == "agy", !runtimeTarget { return false }
+            return !runtimeTarget || session.sourceInstanceID != target.source
         }
         return runtimeTarget
     }
@@ -372,6 +368,8 @@ nonisolated enum AssistantModelChoice {
         }
         if session.launcher?.hasPrefix("persona_ext_") == true { return true }
         if session.sourceKind == "runtime", (pick.runtime?.emptyAsNil != nil || pick.channel?.emptyAsNil != nil) {
+            if session.sourceInstanceID == "agy", agentID(engine) == "agy", !AgyAccountChoice.isManaged(session.launcher),
+               pick.channel?.hasPrefix("shell:agy@") != true { return false }
             if let channel = pick.channel?.emptyAsNil, channel != session.sourceInstanceID {
                 return true
             }
