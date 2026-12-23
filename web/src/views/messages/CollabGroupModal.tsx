@@ -28,7 +28,7 @@ const SEAT_LABEL: Record<CollabSeatId, () => string> = {
   verifier: () => t("messages.collab_seat_verifier"),
 };
 
-/** A Persona chat's or an Agent's seat candidate. */
+/** An Agent the hub's search found, as a seat candidate (the same as seatCandidates makes for one the page holds). */
 export function seatCandidate(s: Session, kind: "persona" | "coding"): SeatCandidate {
   return { key: `${kind}:${s.machine_id}/${s.session_id}`, kind, label: sessionTitle({ ...s, cwd: "" }), machine: s.machine_id, session: s.session_id };
 }
@@ -42,10 +42,10 @@ export function seatCandidates(
   const out: SeatCandidate[] = [];
   const seen = new Set<string>();
   const add = (s: Session, kind: "persona" | "coding") => {
-    const c = seatCandidate(s, kind);
-    if (!s.session_id || seen.has(c.key)) return;
-    seen.add(c.key);
-    out.push(c);
+    const key = `${kind}:${s.machine_id}/${s.session_id}`;
+    if (!s.session_id || seen.has(key)) return;
+    seen.add(key);
+    out.push({ key, kind, label: sessionTitle({ ...s, cwd: "" }), machine: s.machine_id, session: s.session_id });
   };
   for (const s of conversations) if (!s.deleted && !s.archived) add(s, "persona");
   const persona = new Set(conversations.map((s) => `${s.machine_id}/${s.session_id}`));
