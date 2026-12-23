@@ -48,7 +48,7 @@ type gateHost struct {
 func newGateHost(t *testing.T) *gateHost {
 	t.Helper()
 	h := &gateHost{fakeHost: newFakeHost(t), wakes: map[string]directionwake.State{}}
-	h.store = &countingStore{MemStore: h.MemStore()}
+	h.store = &countingStore{MemStore: h.fakeHost.MemStore()}
 	h.SetStore(h.store)
 	return h
 }
@@ -84,7 +84,7 @@ func TestRunWithNothingDueTouchesNoBook(t *testing.T) {
 	if got := h.store.bookReads(); got != 0 {
 		t.Fatalf("book read %d times with nothing due", got)
 	}
-	if puts := h.MemStore().Puts(); puts != 0 {
+	if puts := h.store.MemStore.Puts(); puts != 0 {
 		t.Fatalf("book written %d times with nothing due", puts)
 	}
 	if h.closedAsks+h.wakeAsks+h.seatAs != 0 || len(h.raises) != 0 {
@@ -103,12 +103,12 @@ func TestRunToldStretchStopsAtTheBook(t *testing.T) {
 	if len(h.raises) != 1 || h.closedAsks != 1 || h.wakeAsks != 1 {
 		t.Fatalf("first sweep: raises %v closed %d wake %d", h.raises, h.closedAsks, h.wakeAsks)
 	}
-	puts := h.MemStore().Puts()
+	puts := h.store.MemStore.Puts()
 	for i := range 4 {
 		Run(ctx, now.Add(time.Duration(i+1)*time.Minute), baseCfg(ptrInt(3)), h)
 	}
-	if h.closedAsks != 1 || h.wakeAsks != 1 || len(h.raises) != 1 || h.MemStore().Puts() != puts {
-		t.Fatalf("told sweeps: closed %d wake %d raises %d puts %d->%d", h.closedAsks, h.wakeAsks, len(h.raises), puts, h.MemStore().Puts())
+	if h.closedAsks != 1 || h.wakeAsks != 1 || len(h.raises) != 1 || h.store.MemStore.Puts() != puts {
+		t.Fatalf("told sweeps: closed %d wake %d raises %d puts %d->%d", h.closedAsks, h.wakeAsks, len(h.raises), puts, h.store.MemStore.Puts())
 	}
 	if got := h.store.bookReads(); got != 5 {
 		t.Fatalf("book reads %d, want one per sweep with a due direction (5)", got)
@@ -125,7 +125,7 @@ func TestRunToldStretchStopsAtTheBook(t *testing.T) {
 func TestRunUnreadableBookFailsClosedOnlyWhenDue(t *testing.T) {
 	now := time.Date(2026, 12, 18, 4, 0, 0, 0, time.UTC)
 	h := newGateHost(t)
-	h.MemStore().FailSettings(errors.New("db down"))
+	h.store.MemStore.FailSettings(errors.New("db down"))
 	h.lastTurn = now.Add(-time.Hour)
 	Run(context.Background(), now, baseCfg(ptrInt(3)), h)
 	if logs := h.Logs(); len(logs) != 0 {
@@ -272,7 +272,7 @@ func onlyPruneLag(got, want book, now time.Time) bool {
 func readBook(t *testing.T, h *gateHost) book {
 	t.Helper()
 	var b book
-	if _, err := h.MemStore().Setting(context.Background(), BookKey, &b); err != nil {
+	if _, err := h.store.MemStore.Setting(context.Background(), BookKey, &b); err != nil {
 		t.Fatal(err)
 	}
 	return b

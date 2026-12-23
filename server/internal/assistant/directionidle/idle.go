@@ -141,12 +141,12 @@ func Run(ctx context.Context, now time.Time, cfg Config, h Host) {
 			continue
 		}
 		if b == nil {
-			loaded, err := loadBook(ctx, h)
+			stored, err := loadBook(ctx, h)
 			if err != nil {
 				h.Logf("direction idle: load book: %v", err)
 				return
 			}
-			b, dirty = loaded, prune(loaded, now)
+			b, dirty = stored, prune(stored, now)
 		}
 		key := directionwake.IdleKey(lead, last)
 		if _, told := b[key]; told {
