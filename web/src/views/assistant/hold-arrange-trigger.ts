@@ -1,6 +1,7 @@
 // Press and hold a conversation row to move it (the owner, 2026-12-02; Arrange chats' mode and its menu entry went with
-// it). This first-screen part only notices a press on a list's rows (`data-arrange-row` or `data-group-row` on each, the handler on the
-// list); the hold, the drag, the drop and their look load with ./hold-arrange, fetched when a pointer comes over the list.
+// it). This first-screen part only notices a press on a list's rows (`data-arrange-row` or `data-group-row` on each, the
+// handler on the list); the hold, the drag, the drop and their look load with ./hold-arrange, fetched when a pointer
+// comes over the list.
 // A mouse or a pen only: a finger's long press keeps opening the row's menu, whose Move up / Move down do the same.
 import type { Session } from "../../lib/types";
 

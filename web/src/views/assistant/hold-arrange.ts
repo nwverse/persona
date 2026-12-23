@@ -8,8 +8,8 @@
 // That needs no hold, as a browser's tab does not: a press that moves lifts the row at once, for the groups alone, so a
 // hand that slips never changes the order. It takes the place of the browser's own drag of the row's link; a press with
 // a modifier key keeps that. Without groups, a press that moves before the hold is an ordinary click or drag.
-// `data-group-row` marks a row that has no place of its own to change (Recent sorted by time, 等你回复, the open chat
-// past Recent's count): it goes into groups only. // i18n-ignore
+// `data-group-row` marks a row with no place of its own to change (Recent sorted by time, a chat waiting for you, the
+// open chat past Recent's count): it goes into groups only.
 import "./hold-arrange.css";
 import { errorText } from "../../lib/api";
 import { conversationOrderAfterMove } from "../../lib/conversation-order-edit";
@@ -68,7 +68,7 @@ export function armHold(list: HTMLElement, row: HTMLElement, down: PointerEvent,
     if (!at || at === row || !list.contains(at)) return null;
     const to = held && row.dataset.arrangeRow ? at.dataset.arrangeRow : undefined;
     const box = at.dataset.arrangeGroupHead ?? groupAround(at);
-    if (box === undefined && !at.dataset.arrangeRow) return null; // 等你回复's rows are in no box: not a way out of a group // i18n-ignore
+    if (box === undefined && !at.dataset.arrangeRow) return null; // a chat waiting for you is in no box: not a way out of a group
     const group = box ?? "";
     if (group === from) return to ? { el: at, mark: side(to), to } : null;
     if (!onGroup) return null;
