@@ -18,6 +18,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/fleetstate"
 	"github.com/nwverse/persona/server/internal/assistant/fleetview"
 	"github.com/nwverse/persona/server/internal/assistant/idleclose"
+	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/logicalrow"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -36,6 +37,27 @@ import (
 )
 
 // ---- the session lists ----
+
+// conversationAttentionScan bounds the pages of the main conversation's tail read by the silent-round scan; the
+// owner-result history check reads the same bound.
+const conversationAttentionScan = convattention.ScanPages
+
+// conversationAttention gets the main conversation's unread cache on first use, including for a zero-value Service
+// built by a test.
+func (s *Service) conversationAttention() *convattention.Component {
+	if c := s.convAttention.Load(); c != nil {
+		return c
+	}
+	s.convAttention.CompareAndSwap(nil, assembly.NewConvAttention(s, s, assembly.ConvAttentionPorts{
+		NodeLayer:       s.nodeLayer,
+		PublishSessions: s.publishSessions,
+		SettingsMainRoute: func(ctx context.Context) (session, machine string) {
+			cfg := s.settings(ctx)
+			return cfg.Main, cfg.mainRouteMachine()
+		},
+	}))
+	return s.convAttention.Load()
+}
 
 // setSessions takes a node's session list: the turns it shows starting and ending (the finished push, the assistant's own business), then the list the apps get.
 func (s *Service) setSessions(machine string, list []proto.Session) {
@@ -907,6 +929,34 @@ func (s *Service) listedRowLedger(ctx context.Context, machine string, row proto
 	row = list[0]
 	row.SetHiddenByDirectory(s.hiddenByDirectory(machine, row))
 	return row, true, err
+}
+
+// verifySecretSession reads the deletion ledger itself, since decorateInventory keeps a non-assistant row while that
+// ledger is unreadable, and refuses a deleted or archived row: an unreadable index or ledger is an error, never a pass.
+// A live hit with no row is not a pass either: sessions.exists also answers for an alias, which would hide the
+// conversation's tombstone, archive record and guest record, so the live probe decides only absence.
+func (s *Service) verifySecretSession(ctx context.Context, machine, sid string, assumePresent bool) (proto.Session, bool, bool, error) {
+	mark := s.archiveMark()
+	row, ok, err := s.readNodeSession(machine, sid)
+	if err != nil {
+		return proto.Session{}, false, false, err
+	}
+	if !ok && !assumePresent {
+		return proto.Session{}, false, s.probeUnlistedSession(ctx, machine, sid, false).absent, nil
+	}
+	if !ok {
+		row = proto.Session{MachineID: machine, SessionID: sid}
+	}
+	for _, id := range slices.Compact([]string{sid, row.SessionID}) {
+		if _, deleted, err := s.deletedConversation(ctx, machine, id); err != nil || deleted {
+			return proto.Session{}, false, deleted, err
+		}
+	}
+	row, ok, err = s.listedRowLedger(ctx, machine, row, mark)
+	if err != nil || !ok || row.Archived || row.IsDeleted() {
+		return proto.Session{}, false, err == nil, err
+	}
+	return row, true, false, nil
 }
 
 // listedSessions are the sessions machine's node lists, each as the apps get it (listedSession, for the whole list, folded as the last complete list was): sessions without the rows only the archive keeps, for a reader of what runs on a machine. Those rows are offline, and every record of the machine is one (they only grow). Without the fleet in this process it is sessions, archive rows and all.

@@ -16,12 +16,15 @@ import type { IconName } from "../../ui/icons";
 export type WorkbenchDomainId = "navigation" | "chat" | "workspace" | "agents";
 export type WorkbenchScene =
   | "chat"
+  | "timeline"
   | "files"
   | "terminal"
   | "inbox"
   | "overview"
   | "tasks"
   | "agents"
+  | "new_agent"
+  | "workspace_board"
   | "messages"
   | "schedules"
   | "devices"
@@ -962,6 +965,13 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
         descKey: "settings-ui-layout.item_header_pin_desc",
         icon: "pin",
         defaultVisibility: "more",
+      },
+      {
+        id: "core/conversation.group",
+        titleKey: "settings-ui-layout.item_header_group",
+        descKey: "settings-ui-layout.item_header_group_desc",
+        icon: "tag",
+        defaultVisibility: "hidden",
       },
       {
         id: "core/conversation.mute",
@@ -2251,7 +2261,7 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
   {
     id: "core/agents.worktree-actions",
     domain: "agents",
-    scene: "agents",
+    scene: "workspace_board",
     containerKind: "ordered_with_more",
     owner: "ui_placements",
     titleKey: "settings-ui-layout.slot_agents_worktree",
@@ -2298,7 +2308,7 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
   {
     id: "core/agents.workspace-board-toolbar",
     domain: "agents",
-    scene: "agents",
+    scene: "workspace_board",
     containerKind: "ordered_with_more",
     owner: "ui_placements",
     titleKey: "settings-ui-layout.slot_agents_board",
@@ -2319,7 +2329,7 @@ export const WORKBENCH_REGIONS: readonly WorkbenchRegionDef[] = [
   {
     id: "core/agents.launch-bar",
     domain: "agents",
-    scene: "agents",
+    scene: "new_agent",
     containerKind: "ordered_with_more",
     owner: "ui_placements",
     titleKey: "settings-ui-layout.slot_agents_launch_bar",
