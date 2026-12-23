@@ -189,6 +189,11 @@ export interface UpgradeSpec {
    * snapshot.
    */
   health_check?: boolean;
+  /**
+   * Declares a persistent writer whose package replacement needs a fresh drain receipt bound to the running instance
+   * and manifest revision. Storage, connector, channel and node declarations imply the same requirement.
+   */
+  writer_drain?: boolean;
 }
 
 export interface Dependency {
@@ -410,13 +415,15 @@ export interface SecretsPermission {
 }
 
 /**
- * Default-deny installation-scoped business data, separate from credentials. Only declared logical keys or literal
- * prefixes ending in *; no filesystem, SQL, hub or network access. CAS and transactions use existing RPC limits and
- * host quotas. Queue and blob methods additionally require their flags.
+ * Default-deny installation-scoped business data, separate from credentials. Declare exact structured record
+ * collections and, separately, logical KV keys or literal prefixes ending in *. No filesystem, SQL, hub or network
+ * access. CAS and transactions use existing RPC limits and host quotas. Queue and blob methods additionally require
+ * their flags; records never imply KV access.
  */
 export interface StoragePermission {
   keys?: string[];
   patterns?: string[];
+  records?: string[];
   queues?: boolean;
   blobs?: boolean;
 }
@@ -1865,6 +1872,18 @@ export interface ChannelItem {
   connector?: string;
   bind?: string;
   description?: string;
+  /**
+   * This channel posts the turn's final answer back into the source conversation as the owner themselves, so the
+   * prompt addresses the chat directly and avoids duplicate sends.
+   */
+  owner_reply?: boolean;
+  /** Optional model-configuration purpose for newly opened non-main conversations on this channel. */
+  default_purpose?: string;
+  /**
+   * Connector send tool names belonging to this channel's chat app that the assistant must not call again for the
+   * same conversation when owner_reply is true.
+   */
+  send_tools?: string[];
   capabilities: ChannelCapabilities;
 }
 
@@ -1898,7 +1917,9 @@ export interface EventsItem {
 
 /**
  * An action of the extension the system runs (docs "System placements"): Shortcuts and Siri on iPhone, Mac and Apple
- * Watch. The hub asks the extension shortcut.run with the values.
+ * Watch. The hub asks the extension shortcut.run with the values. `quick` opts this action into the scoped
+ * quick-action contract: calls must carry the typed `quick` request and an owner approval bound to this declaration;
+ * the legacy string `values` form is then refused.
  */
 export interface ShortcutItem {
   id: string;
@@ -1907,7 +1928,36 @@ export interface ShortcutItem {
   params?: ShortcutParam[];
   /** A whole page of the same extension (nav_page or extension_page) the app opens to show more of the result. */
   ui?: string;
+  quick?: QuickActionSpec;
 }
+
+/**
+ * The narrow declaration of one quick action. `audience=answer` allows approved answer devices and full devices;
+ * `full` allows full devices only. `sources` lists the entry surfaces that may run it. `min`/`max` bound an integer
+ * input and `max_text_bytes` bounds UTF-8 text; the extension still applies its own business validation.
+ * `requires_occurrence` demands a live, single-choice notification occurrence for notification-source calls.
+ */
+export interface QuickActionSpec {
+  input_kind: QuickInputKind;
+  audience: QuickAudience;
+  sources: QuickSource[];
+  /** integer input only; inclusive. */
+  min?: number;
+  /** integer input only; inclusive. */
+  max?: number;
+  /** text input only; maximum UTF-8 bytes. */
+  max_text_bytes?: number;
+  requires_occurrence?: boolean;
+}
+
+export type QuickInputKind = "none" | "option" | "integer" | "text" | (string & {});
+export const QUICK_INPUT_KINDS = ["none", "option", "integer", "text"] as const;
+
+export type QuickAudience = "full" | "answer" | (string & {});
+export const QUICK_AUDIENCES = ["full", "answer"] as const;
+
+export type QuickSource = "watch" | "shortcut" | "notification" | (string & {});
+export const QUICK_SOURCES = ["watch", "shortcut", "notification"] as const;
 
 /**
  * A value the shortcut asks for; it reaches the extension as a string (a toggle's "true" / "false").
@@ -2278,8 +2328,8 @@ export interface SettingsCheckResult {
 export type HubRole = "center" | "member" | (string & {});
 export const HUB_ROLES = ["center", "member"] as const;
 
-export type HubCapability = "inbox_group" | "inbox_group_state" | "tool_images" | "tool_views" | "release_entities" | "memory_applicability" | "memory_applicability_reincluded" | "assistant_session_places" | "style_cards" | "appointments" | "model_candidate_effort" | "appointment_calls" | "model_cache_system" | "extension_drain" | (string & {});
-export const HUB_CAPABILITIES = ["inbox_group", "inbox_group_state", "tool_images", "tool_views", "release_entities", "memory_applicability", "memory_applicability_reincluded", "assistant_session_places", "style_cards", "appointments", "model_candidate_effort", "appointment_calls", "model_cache_system", "extension_drain"] as const;
+export type HubCapability = "inbox_group" | "inbox_group_state" | "tool_images" | "tool_views" | "release_entities" | "memory_applicability" | "memory_applicability_reincluded" | "assistant_session_places" | "style_cards" | "appointments" | "model_candidate_effort" | "appointment_calls" | "model_cache_system" | "extension_drain" | "quick_actions" | "storage_records" | (string & {});
+export const HUB_CAPABILITIES = ["inbox_group", "inbox_group_state", "tool_images", "tool_views", "release_entities", "memory_applicability", "memory_applicability_reincluded", "assistant_session_places", "style_cards", "appointments", "model_candidate_effort", "appointment_calls", "model_cache_system", "extension_drain", "quick_actions", "storage_records"] as const;
 
 /**
  * What the hub sends first. The extension is under extension; hubs before the rename (#1844) send it as plugin, newer
@@ -2320,6 +2370,16 @@ export interface HubInfo {
   extension_points: Record<string, number>;
   role?: HubRole;
   timezone?: string;
+  /**
+   * Trusted anonymous pseudonym for this hub's owner, stable across extension installations; present for
+   * record-capable initialization.
+   */
+  owner_ref?: string;
+  /**
+   * Trusted anonymous pseudonym for the extension's stable storage identity; survives explicit data restore and is
+   * never selected by the plugin.
+   */
+  installation_ref?: string;
   /** The user's language (zh-Hans, en, ja; see docs/protocol/i18n.md); empty means zh-Hans. */
   locale?: string;
   capabilities?: string[];
@@ -2646,6 +2706,7 @@ export interface ShortcutPlace {
   description?: string;
   params?: ShortcutParam[];
   ui?: string;
+  quick?: QuickActionSpec;
 }
 
 export interface ShortcutPlaces {
@@ -2654,10 +2715,12 @@ export interface ShortcutPlaces {
 
 /**
  * An app's POST …/extensions/{id}/-/shortcut/{sid}: the params' values (strings) and the context (tz, locale,
- * platform, ui_version).
+ * platform, ui_version). A shortcut declared `quick` must send `quick` instead of `values`; the manager replaces any
+ * caller-supplied identity or source inside it with the authenticated truth.
  */
 export interface ShortcutRequest {
   values?: Record<string, string>;
+  quick?: QuickRequest;
   context?: UIContext;
 }
 
@@ -2667,6 +2730,7 @@ export interface ShortcutRequest {
 export interface ShortcutRunParams {
   contribution: string;
   values: Record<string, string>;
+  quick?: QuickRequest;
   ui_version: number;
   tz?: string;
   locale?: string;
@@ -2675,11 +2739,126 @@ export interface ShortcutRunParams {
 
 /**
  * What shortcut.run answers (and the app gets): a sentence Siri says or shows, and a view held to the large widget's
- * subset (the result card).
+ * subset (the result card). A quick action answers only `quick` (a bounded snapshot, ticket or receipt), never a page
+ * or navigation.
  */
 export interface ShortcutResult {
   text?: string;
   view?: View;
+  quick?: QuickResult;
+}
+
+/**
+ * A client-generated idempotency key for one intended operation; reused unchanged across retries and lost responses.
+ */
+export type QuickOperationID = string & { readonly __brand: "QuickOperationID" };
+/** A QuickOperationID from its raw string. */
+export function quickOperationID(raw: string): QuickOperationID {
+  return raw as QuickOperationID;
+}
+
+/**
+ * One typed call to a quick action. `snapshot` reads bounded current metrics/options, `prepare` validates the
+ * intended input and issues a short-lived ticket, `execute` commits it (with the ticket or a notification
+ * occurrence), and `receipt` looks up the original outcome by operation id. Each mode allows only its documented
+ * fields. `caller` is populated by the manager from authenticated context and is ignored from clients.
+ */
+export interface QuickRequest {
+  mode: QuickMode;
+  operation_id?: QuickOperationID;
+  ticket?: string;
+  occurrence_ref?: string;
+  input?: QuickInput;
+  caller?: QuickCaller;
+}
+
+export type QuickMode = "snapshot" | "prepare" | "execute" | "receipt" | (string & {});
+export const QUICK_MODES = ["snapshot", "prepare", "execute", "receipt"] as const;
+
+/**
+ * Exactly one value, matching the declaration's input_kind: option_id for `option`, integer for `integer`, text for
+ * `text`; none sends no input.
+ */
+export interface QuickInput {
+  option_id?: string;
+  integer?: number;
+  text?: string;
+}
+
+/**
+ * Authenticated execution truth filled by the manager and never accepted from a client: the device identity, its role
+ * and the derived entry source. Extensions may use it for ownership and audit, never for choosing a conversation,
+ * space or manager.
+ */
+export interface QuickCaller {
+  device_id: string;
+  role: QuickAudience;
+  source: QuickSource;
+  /** Opaque current extension installation generation resolved by the manager; a reinstall changes it. */
+  installation: string;
+  /** The authenticated hub/owner partition resolved by the manager. */
+  owner: string;
+}
+
+/**
+ * A bounded, machine-readable read: numeric metrics and selectable options only. The extension owns their meaning,
+ * units, goals and default amounts; no records, notes, pages or navigation.
+ */
+export interface QuickSnapshot {
+  observed_at: string;
+  valid_until: string;
+  day_end?: string;
+  timezone?: string;
+  metrics: QuickMetric[];
+  options: QuickOption[];
+}
+
+export interface QuickMetric {
+  id: string;
+  value: number;
+  scale: number;
+  goal?: number;
+  unit: string;
+}
+
+export interface QuickOption {
+  id: string;
+  label: string;
+}
+
+/**
+ * A short-lived manager-issued execution permit bound to this device, action, operation id and prepared input. It is
+ * not the business idempotency key.
+ */
+export interface QuickTicket {
+  token: string;
+  expires_at: string;
+}
+
+/**
+ * The durable outcome of one operation. `received` means persistently accepted (for example a tell), `committed`
+ * means the business change and receipt committed, `delivered` and `executed` require their own evidence. A retry
+ * with the same operation and input returns the original receipt with duplicate=true; different input conflicts.
+ */
+export interface QuickReceipt {
+  operation_id: QuickOperationID;
+  receipt_id: string;
+  status: QuickReceiptStatus;
+  duplicate: boolean;
+  confirmed_at: string;
+  message?: string;
+}
+
+export type QuickReceiptStatus = "received" | "committed" | "delivered" | "executed" | (string & {});
+export const QUICK_RECEIPT_STATUSES = ["received", "committed", "delivered", "executed"] as const;
+
+/**
+ * Exactly the field for the requested mode: snapshot for snapshot, ticket for prepare, receipt for execute/receipt.
+ */
+export interface QuickResult {
+  snapshot?: QuickSnapshot;
+  ticket?: QuickTicket;
+  receipt?: QuickReceipt;
 }
 
 /**
@@ -2709,8 +2888,10 @@ export interface NotifyResult {
 }
 
 /**
- * A button on an extension's notification (POST /api/v1/notify actions, at most 3). A tap runs ui.action on the
- * notification's ui with this id; input asks for a line of text first (values.text).
+ * A button on an extension's notification (POST /api/v1/notify actions, at most 3). A traditional button runs
+ * ui.action on the notification's ui with this id and input asks for a line of text first (values.text). A button
+ * with `quick` instead runs only the declared scoped shortcut: it never falls through to ui.action and cannot use the
+ * legacy free-text `input` prompt.
  */
 export interface NotifyAction {
   id: string;
@@ -2719,6 +2900,18 @@ export interface NotifyAction {
   /** Open the app to run it; otherwise it runs in the background and its toast is shown as a notification. */
   foreground?: boolean;
   input?: NotifyActionInput;
+  quick?: NotifyQuickAction;
+}
+
+/**
+ * A restricted notification button target. `shortcut` must be a declared quick action whose sources include
+ * notification; `occurrence_ref` is the unguessable, plugin-issued notification instance that the action consumes
+ * once. The hub validates the reference shape and installation at send time; the Manager rechecks declaration and
+ * approval on the call, and the plugin validates occurrence state, expiry, revision and the allowed action/input.
+ */
+export interface NotifyQuickAction {
+  shortcut: string;
+  occurrence_ref?: string;
 }
 
 export interface NotifyActionInput {
@@ -3343,10 +3536,11 @@ export const BUTTON_ROLES = ["normal", "destructive"] as const;
 /**
  * A slot in the apps an extension draws at (docs "UI slots"). extension_page is plugin_page's new name (UI version
  * 3): the hub takes both and answers the new API with extension_page, the old one with plugin_page. side_panel is a
- * page the Web opens in the right-hand panel beside any page; clients that do not know it ignore it.
+ * page the Web opens in the right-hand panel beside any page; meetings_section is a section on the Meetings page;
+ * clients that do not know either ignore it.
  */
-export type Placement = "plugin_page" | "launcher_section" | "nav_page" | "overview_card" | "machine_section" | "inbox_item" | "extension_page" | "widget" | "capsule_card" | "side_panel" | (string & {});
-export const PLACEMENTS = ["plugin_page", "launcher_section", "nav_page", "overview_card", "machine_section", "inbox_item", "extension_page", "widget", "capsule_card", "side_panel"] as const;
+export type Placement = "plugin_page" | "launcher_section" | "nav_page" | "overview_card" | "machine_section" | "inbox_item" | "extension_page" | "widget" | "capsule_card" | "side_panel" | "meetings_section" | (string & {});
+export const PLACEMENTS = ["plugin_page", "launcher_section", "nav_page", "overview_card", "machine_section", "inbox_item", "extension_page", "widget", "capsule_card", "side_panel", "meetings_section"] as const;
 
 /**
  * How much room a view has: compact (a card), full (a page, a section), or for a widget the family it is drawn for
@@ -6774,6 +6968,28 @@ export interface SyncHealth {
 }
 
 /**
+ * Domain-neutral read/write classification projected by Persona's manager on the tool list from extmgr.ToolAccess
+ * plus the built-in read-only table (empty/omitted means unknown, treated fail-closed as write).
+ */
+export type ConnectorToolAccess = "read" | "write";
+export const CONNECTOR_TOOL_ACCESSES: readonly ConnectorToolAccess[] = ["read", "write"];
+
+/** A ConnectorToolAccess this app does not know, kept as it came. */
+export interface UnknownConnectorToolAccess {
+  unknown: string;
+}
+
+/** A raw ConnectorToolAccess: one this app knows, or UnknownConnectorToolAccess with the raw value. */
+export function parseConnectorToolAccess(raw: string): ConnectorToolAccess | UnknownConnectorToolAccess {
+  const known = CONNECTOR_TOOL_ACCESSES.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownConnectorToolAccess = { unknown: raw };
+  return unknown;
+}
+
+/**
  * A read tool (tools.list) or a write (actions.list): its name starts with <connector id>_.
  */
 export interface ConnectorTool {
@@ -6803,6 +7019,8 @@ export interface ConnectorTool {
    * whatever a connector sent.
    */
   work_guide_tool?: boolean;
+  /** A connector does not need to send it; the manager sets it on every list. */
+  access?: ConnectorToolAccess;
 }
 
 /**
@@ -8212,6 +8430,8 @@ export interface ConnectorKBItem {
   title: string;
   url?: string;
   at?: string;
+  /** When an event or meeting ended, when known. */
+  end_at?: string;
   /** Where it came from (a chat id, calendar…). */
   where?: string;
   projects?: string[];
@@ -8801,6 +9021,21 @@ export interface ChannelMessage {
    */
   tier?: string;
   /**
+   * Optional model-configuration purpose for a newly opened non-main conversation. Overrides the channel's
+   * default_purpose when set.
+   */
+  purpose?: string;
+  /**
+   * Optional per-message execution override (launcher, runtime, model, reasoning effort, execution channel) for this
+   * turn or newly opened non-main conversation.
+   */
+  model_override?: ChannelModelOverride;
+  /**
+   * Optional per-message destination override (for example routing one /agent main or /agent new message without
+   * changing the channel's saved default target).
+   */
+  target_override?: ChannelTargetOverride;
+  /**
    * Preferred online computer for a newly opened non-main conversation. If unavailable, the hub tries
    * candidate_machines before the normal default computer.
    */
@@ -8812,6 +9047,28 @@ export interface ChannelMessage {
   candidate_machines?: string[];
   /** What it had that the channel cannot bring, for people (a voice message, a sticker). */
   unsupported?: string[];
+}
+
+/**
+ * Optional per-message execution override (launcher, runtime, model, reasoning effort, execution channel) for a
+ * channel message.
+ */
+export interface ChannelModelOverride {
+  launcher?: string;
+  runtime?: string;
+  model?: string;
+  effort?: string;
+  channel?: string;
+}
+
+/**
+ * Optional per-message destination override for a channel message.
+ */
+export interface ChannelTargetOverride {
+  kind: string;
+  machine_id?: ChannelMachineID;
+  session_id?: string;
+  title?: string;
 }
 
 /**
@@ -9097,6 +9354,20 @@ export interface KBEntry {
    * absent on other kinds, before a match and from an older hub.
    */
   meeting_id?: string;
+  /** When an event or recording started, when known. */
+  start_at?: string;
+  /** When an event or recording ended, when known. */
+  end_at?: string;
+  /** A recording's length in seconds, when known. */
+  duration?: number;
+  /** A validated http(s) link for an event list entry; unsafe schemes are omitted. */
+  url?: string;
+  /** An event's location or calendar origin, when known. */
+  where?: string;
+  /** The calendar event or imported meeting a recording matched. */
+  meeting_ref?: KBEntryRef;
+  /** A recording's minutes lifecycle; absent when not applicable. */
+  minutes_state?: KBMinutesState;
   /**
    * A recording whose stored state is in flight (an upload not complete, minutes or a day recap pending, a hub
    * transcription not final) while nothing can settle it: module_off when the recording module is off. Derived when
@@ -9107,6 +9378,45 @@ export interface KBEntry {
   project_mode?: string;
   freshness?: KBProjectFreshness;
   sources?: KBProjectSource[];
+}
+
+/**
+ * A referenced knowledge-base entity's kind.
+ */
+export type KBEntryRefKind = "events" | "meetings" | "recordings";
+export const KBENTRY_REF_KINDS: readonly KBEntryRefKind[] = ["events", "meetings", "recordings"];
+
+/** A KBEntryRefKind this app does not know, kept as it came. */
+export interface UnknownKBEntryRefKind {
+  unknown: string;
+}
+
+/** A raw KBEntryRefKind: one this app knows, or UnknownKBEntryRefKind with the raw value. */
+export function parseKBEntryRefKind(raw: string): KBEntryRefKind | UnknownKBEntryRefKind {
+  const known = KBENTRY_REF_KINDS.find((value) => value === raw);
+  if (known !== undefined) {
+    return known;
+  }
+  const unknown: UnknownKBEntryRefKind = { unknown: raw };
+  return unknown;
+}
+
+/**
+ * A referenced knowledge-base entity's identifier.
+ */
+export type KBEntryRefID = string & { readonly __brand: "KBEntryRefID" };
+/** A KBEntryRefID from its raw string. */
+export function kBEntryRefID(raw: string): KBEntryRefID {
+  return raw as KBEntryRefID;
+}
+
+/**
+ * A reference from one list entry to another knowledge-base entity.
+ */
+export interface KBEntryRef {
+  kind: KBEntryRefKind;
+  id: KBEntryRefID;
+  name?: string;
 }
 
 /**
@@ -12200,12 +12510,70 @@ export function deviceRelayCredentialID(raw: string): DeviceRelayCredentialID {
 }
 
 /**
+ * Hub-authenticated manager identity derived from the live bus session.
+ */
+export type DeviceRelayManagerID = string & { readonly __brand: "DeviceRelayManagerID" };
+/** A DeviceRelayManagerID from its raw string. */
+export function deviceRelayManagerID(raw: string): DeviceRelayManagerID {
+  return raw as DeviceRelayManagerID;
+}
+
+/**
+ * Anonymous per-installation pseudonym derived by the manager from its stable storage identity and install
+ * generation.
+ */
+export type DeviceRelayInstallationID = string & { readonly __brand: "DeviceRelayInstallationID" };
+/** A DeviceRelayInstallationID from its raw string. */
+export function deviceRelayInstallationID(raw: string): DeviceRelayInstallationID {
+  return raw as DeviceRelayInstallationID;
+}
+
+/**
  * Identifier of one targeted device relay call.
  */
 export type DeviceRelayCallID = string & { readonly __brand: "DeviceRelayCallID" };
 /** A DeviceRelayCallID from its raw string. */
 export function deviceRelayCallID(raw: string): DeviceRelayCallID {
   return raw as DeviceRelayCallID;
+}
+
+/**
+ * Request one host-verified installation origin binding for a call or cancel. Presence requires the target device to
+ * support the named binding version; the extension cannot supply or override any identity claim.
+ */
+export interface DeviceRelayOriginRequest {
+  version: number;
+}
+
+/**
+ * Origin-binding versions and policy advertised by a device channel. required=true means every call on this channel
+ * must carry a verified binding. Device registration uses the same object; it is reported through
+ * device.relay.devices.
+ */
+export interface DeviceRelayOriginSupport {
+  version: number;
+  required?: boolean;
+}
+
+/**
+ * Host-issued, non-self-reported origin of one targeted relay operation. The manager derives installation_id and
+ * installation_generation from the authenticated running installation and signs the claims for the hub; the hub
+ * verifies the manager, extension, expiry, channel, device, operation and exact grant before forwarding a fresh
+ * binding to the device. It never contains the extension's public name or business payload.
+ */
+export interface DeviceRelayOriginBinding {
+  version: number;
+  manager_id: DeviceRelayManagerID;
+  installation_id: DeviceRelayInstallationID;
+  /** Installation epoch in microseconds: unchanged by upgrades, new after uninstall and reinstall. */
+  installation_generation: number;
+  channel: string;
+  device_id: DeviceRelayDeviceID;
+  operation: string;
+  /** The exact named grant device.relay:<channel> checked by the manager. */
+  scope: string;
+  issued_at: string;
+  expires_at: string;
 }
 
 /**
@@ -12247,6 +12615,7 @@ export interface DeviceRelayDevice {
   primary: boolean;
   channel: string;
   protocol_version: number;
+  origin_binding?: DeviceRelayOriginSupport;
   meta?: DeviceRelayMeta;
   connected_since?: string;
   last_seen?: string;
@@ -12265,6 +12634,7 @@ export interface DeviceRelayCallParams {
   channel: string;
   call_id?: DeviceRelayCallID;
   timeout_ms?: number;
+  origin_binding?: DeviceRelayOriginRequest;
   payload?: DeviceRelayPayload;
 }
 
@@ -12292,6 +12662,7 @@ export interface DeviceRelayCancelParams {
   device_id: DeviceRelayDeviceID;
   channel: string;
   call_id: DeviceRelayCallID;
+  origin_binding?: DeviceRelayOriginRequest;
   reason?: string;
 }
 
@@ -12488,6 +12859,91 @@ export interface StorageBlobReadResult {
   offset: number;
   bytes: number;
   eof: boolean;
+}
+
+export interface Record {
+  key: string;
+  revision: string;
+  seq: string;
+  sort_key_b64: string;
+  data_b64: string;
+}
+
+export interface RecordLookup {
+  key: string;
+  found: boolean;
+  record?: Record;
+}
+
+export interface RecordsGetParams {
+  collection: string;
+  keys: string[];
+}
+
+export interface RecordsGetResult {
+  high_seq: string;
+  results: RecordLookup[];
+  consumed: number;
+}
+
+export interface RecordsScanParams {
+  collection: string;
+  order: string;
+  lower_b64?: string;
+  upper_b64?: string;
+  after_seq?: string;
+  cursor?: string;
+  limit: number;
+}
+
+export interface RecordsScanResult {
+  high_seq: string;
+  records: Record[];
+  next_cursor?: string;
+  has_more: boolean;
+}
+
+export interface RecordGuard {
+  collection: string;
+  expected_high_seq: string;
+}
+
+/**
+ * check validates only expected_revision; put requires sort_key_b64 and data_b64; remove requires an existing
+ * matching revision. Unconditional writes are not supported.
+ */
+export interface RecordOperation {
+  op: string;
+  collection: string;
+  key: string;
+  expected_revision: string;
+  sort_key_b64?: string;
+  data_b64?: string;
+}
+
+export interface RecordsCommitParams {
+  request_id: string;
+  fingerprint: string;
+  part_index: number;
+  part_count: number;
+  op_count: number;
+  total_bytes: number;
+  guards: RecordGuard[];
+  ops: RecordOperation[];
+}
+
+export interface RecordCommitHead {
+  collection: string;
+  first_seq?: string;
+  high_seq: string;
+  changed: number;
+}
+
+export interface RecordsCommitResult {
+  request_id: string;
+  state: string;
+  next_part: number;
+  heads?: RecordCommitHead[];
 }
 
 /**
@@ -16360,6 +16816,9 @@ export const CALLS: Record<string, Call> = {
   "storage.blob.finish": { from: "program", params: "StorageBlobMutateParams", result: "StorageBlobFinishResult" },
   "storage.blob.delete": { from: "program", params: "StorageBlobMutateParams", result: "StorageDeleteResult" },
   "storage.blob.read": { from: "program", params: "StorageBlobReadParams", result: "StorageBlobReadResult" },
+  "storage.records.get": { from: "program", params: "RecordsGetParams", result: "RecordsGetResult" },
+  "storage.records.scan": { from: "program", params: "RecordsScanParams", result: "RecordsScanResult" },
+  "storage.records.commit": { from: "program", params: "RecordsCommitParams", result: "RecordsCommitResult" },
   "transcription.start": { from: "program", params: "TranscriptionStartParams", result: "TranscriptionStartResult" },
   "transcription.audio": { from: "program", params: "TranscriptionAudioParams", result: "Empty" },
   "transcription.finish": { from: "program", params: "TranscriptionJobParams", result: "TranscriptionFinishResult" },

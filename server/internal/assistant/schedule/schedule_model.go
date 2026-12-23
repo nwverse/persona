@@ -21,13 +21,18 @@ func hasTaskModel(launcher, model, effort *string) bool {
 	return launcher != nil || model != nil || effort != nil
 }
 
-// HasOwnModel reports whether a task starts its own conversation with a dedicated model choice.
+// HasOwnModel reports whether a task starts its own conversation with a dedicated model choice:
+// its own tier or model record, or an explicit override on its scheduled-task default (schedule.default / health.workout).
 func (c *Component) HasOwnModel(ctx context.Context, t Task) (bool, error) {
 	if t.Tier != "" {
 		return true, nil
 	}
 	record, err := c.host.Models().ModelRecord(ctx, "task."+t.ID)
-	return record.Binding != (assistantwire.ModelBinding{}), err
+	if err != nil || record.Binding != (assistantwire.ModelBinding{}) {
+		return record.Binding != (assistantwire.ModelBinding{}), err
+	}
+	def, err := c.host.Models().ModelRecord(ctx, models.TaskDefaultPurpose(t.ID))
+	return def.Binding != (assistantwire.ModelBinding{}), err
 }
 
 // FollowupKeepsModel covers task conversations created before pick seeding. The task identifies
@@ -114,6 +119,9 @@ func (c *Component) taskModel(ctx context.Context, taskID string, launcher, mode
 	}
 	effective := models.MergeModel(base, b)
 	if b != (assistantwire.ModelBinding{}) {
+		if err := m.ValidateLauncherModel(models.WithLauncherPurpose(ctx, "assistant"), p.MachineID, effective); err != nil {
+			return assistantwire.ModelBinding{}, err
+		}
 		if err := m.ValidateModel(ctx, p, effective, providers); err != nil {
 			return assistantwire.ModelBinding{}, err
 		}
@@ -168,6 +176,25 @@ func (c *Component) SetTaskModel(ctx context.Context, taskID string, launcher, m
 func (c *Component) validateTaskModel(ctx context.Context, taskID string, launcher, model, effort *string) error {
 	_, err := c.taskModel(ctx, taskID, launcher, model, effort, false)
 	return err
+}
+
+// validateDraftTaskModel checks a new task's explicit model against its launcher before the task is first saved.
+// The existing SetTaskModel call remains the full validation and persistence point.
+func (c *Component) validateDraftTaskModel(ctx context.Context, machine string, launcher, model *string) error {
+	if model == nil || *model == "" {
+		return nil
+	}
+	b := assistantwire.ModelBinding{Model: *model}
+	if launcher != nil && *launcher != "" {
+		b.Provider = models.LauncherProvider(*launcher)
+	} else {
+		base, err := c.TaskModelBaseline(ctx, "", machine)
+		if err != nil {
+			return err
+		}
+		b.Provider = base.Provider
+	}
+	return c.host.Models().ValidateLauncherModel(models.WithLauncherPurpose(ctx, "assistant"), machine, b)
 }
 
 // forgetTaskModel makes a deleted task's override inert, so a later task that happened to get the same id does not

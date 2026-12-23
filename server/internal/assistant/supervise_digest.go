@@ -608,7 +608,7 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 		return false
 	}
 	defer s.tasks.turns.judging.Add("", -1) // drain waits through rollback/ack of the reservation begun before Stop
-	entries, kept, rollback, err := s.reserveSupervision(ctx, entries, kept, now)
+	entries, kept, rollback, err := s.reserveSupervision(ctx, entries, kept, now, to)
 	if err != nil {
 		s.tasks.turns.judging.LogErr(err, s.logf, "supervise: deduplication unavailable; retrying: %v")
 		s.releaseFailedStartBatches(ctx, kept)
@@ -902,6 +902,14 @@ func (s *Service) queueDigest(to string, msg relayMsg, kept []superviseSignal, a
 		// pending so the next dispatch revalidates them; deliverDigest releases the unaccepted dedup reservation.
 		// Once tryDirectRelay has attempted the send, retain the exact rendered payload, OnceID, and attempt state in
 		// the durable queue so reconciliation settles or retries under the same delivery identity (#12567).
+		if msg.LookAfter.After(at) {
+			kept = slices.Clone(kept)
+			for i := range kept {
+				if kept[i].NotBefore.Before(msg.LookAfter) {
+					kept[i].NotBefore = msg.LookAfter
+				}
+			}
+		}
 		s.restoreDeferred(kept, at, prev, "")
 		return false
 	}
