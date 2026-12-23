@@ -101,6 +101,78 @@ func TestReadOnlyExecutionAndCatalog(t *testing.T) {
 	}
 }
 
+func TestAsyncReadWrappersResolveAndCatch(t *testing.T) {
+	var calls atomic.Int64
+	caller := CallerFunc(func(_ context.Context, name string, args json.RawMessage) (json.RawMessage, error) {
+		calls.Add(1)
+		if strings.Contains(string(args), `"fail":true`) {
+			return nil, NewCodedError("backend_failed", "lookup failed")
+		}
+		return json.RawMessage(`{"tool":"` + name + `"}`), nil
+	})
+	exec := NewExecutor(caller, testCatalog())
+	out, err := exec.Execute(context.Background(), NewRequest(`
+		const values = await Promise.all([
+			tools.async.kb_search({id: 1}),
+			tools.async.plain_text_read({id: 2}),
+		]);
+		const caught = await tools.async.kb_search({fail: true}).catch(e => ({code: e.code, message: e.message}));
+		return {values, caught, frozen: Object.isFrozen(tools) && Object.isFrozen(tools.async)};
+	`))
+	if err != nil || !out.OK() {
+		t.Fatalf("Execute failed: err=%v out=%s", err, out.JSON())
+	}
+	var env struct {
+		Result struct {
+			Values []map[string]string `json:"values"`
+			Caught struct {
+				Code    string `json:"code"`
+				Message string `json:"message"`
+			} `json:"caught"`
+			Frozen bool `json:"frozen"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal(out.JSON(), &env); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if len(env.Result.Values) != 2 || env.Result.Values[0]["tool"] != "kb_search" || env.Result.Values[1]["tool"] != "plain_text_read" {
+		t.Fatalf("unexpected Promise.all values: %+v", env.Result.Values)
+	}
+	if env.Result.Caught.Code != "backend_failed" || env.Result.Caught.Message != "lookup failed" {
+		t.Fatalf("unexpected caught error: %+v", env.Result.Caught)
+	}
+	if !env.Result.Frozen {
+		t.Fatal("tools and tools.async must both be frozen")
+	}
+	if calls.Load() != 3 {
+		t.Fatalf("expected three async calls, got %d", calls.Load())
+	}
+}
+
+func TestStandardPromiseRejectionIncludesControlledErrorMessage(t *testing.T) {
+	exec := NewExecutor(nil, testCatalog())
+	for _, tc := range []struct {
+		name      string
+		errorType string
+		message   string
+	}{
+		{name: "type_error", errorType: "TypeError", message: "bad query"},
+		{name: "reference_error", errorType: "ReferenceError", message: "missing value"},
+		{name: "syntax_error", errorType: "SyntaxError", message: "unexpected token"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := exec.Execute(context.Background(), NewRequest(fmt.Sprintf(`return Promise.reject(new %s(%q));`, tc.errorType, tc.message)))
+			if err != nil || out.OK() {
+				t.Fatalf("Execute = err=%v out=%s", err, out.JSON())
+			}
+			want := tc.errorType + ": " + tc.message
+			if !strings.Contains(out.Error(), want) || strings.Contains(out.Error(), "promise rejected") {
+				t.Fatalf("rejection = %q, want controlled %q", out.Error(), want)
+			}
+		})
+	}
+}
+
 func TestWriteInterceptionAndUnknownTools(t *testing.T) {
 	var called atomic.Int64
 	caller := CallerFunc(func(_ context.Context, _ string, _ json.RawMessage) (json.RawMessage, error) {

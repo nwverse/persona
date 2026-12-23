@@ -1,6 +1,6 @@
 Run a bounded JavaScript program that calls the session's Persona tools and keeps large results inside the sandbox for filtering, joining, deduplication and aggregation. Use it for deterministic multi-source queries, batch reads and controlled writes after filtering. The script returns only the small aggregated answer.
 
-The sandbox exposes `args` (the JSON `args` object), `tools.<name>(arguments)` for one read-only tool call, and `tools.parallel(tasks)` / `tools.batch(tasks)` where each task is `{name, args}` (up to 6 concurrent, at most 32 calls). `tools.list()` returns the callable read-only tool names. The runtime enforces a 25s default timeout (max 60s), 32 tool calls, an 8 KiB result cap and a 64 KiB code cap; intermediate results stay in the VM and are not written to the conversation.
+The sandbox exposes `args` (the JSON `args` object), `tools.<name>(arguments)` for one synchronous read-only tool call, and `tools.async.<name>(arguments)` for a Promise wrapper when you need `.catch()` or `Promise.all`. For concurrent reads, prefer `tools.parallel([{tool, args}, ...])` because it runs the calls concurrently in Go and isolates each item failure. `tools.batch(tasks)` is also available, with each task shaped as `{name, args}` (up to 6 concurrent, at most 32 calls). `tools.list()` returns the callable read-only tool names. The runtime enforces a 25s default timeout (max 60s), 32 tool calls, an 8 KiB result cap and a 64 KiB code cap; intermediate results stay in the VM and are not written to the conversation.
 
 Selection rule: prefer `code_exec` for 3 or more same-shape read-only queries, cross-source checks, multi-keyword searches, cross-project or cross-conversation counts, and large payloads that need filter/dedupe/statistics before reading. Use an ordinary tool directly for 1-2 small point lookups. Only tools tagged `access: "read"` are callable with `tools.call` or direct functions.
 
@@ -13,8 +13,8 @@ Writes are unavailable in `read`. Use normal tools for unsupported writes. Keep 
 Example:
 ```js
 const todos = await tools.parallel([
-  { name: "todo_list", args: { status: "open" } },
-  { name: "inbox_list", args: {} },
+  { tool: "todo_list", args: { status: "open" } },
+  { tool: "inbox_list", args: {} },
 ]);
 const items = [...(todos[0]?.data?.todos ?? []), ...(todos[1]?.data?.messages ?? [])];
 const byProject = {};
@@ -31,7 +31,7 @@ return { total: items.length, byProject };
   "properties": {
     "code": {
       "type": "string",
-      "description": "Bounded JavaScript source (up to 64 KiB). Use await tools.<name>(args) or await tools.parallel([{name,args}]) for reads. In write or primary, use requestWrite for one serialized write or plan.add/plan.prepare for one exact batch. Return a JSON-serializable value as the result."
+      "description": "Bounded JavaScript source (up to 64 KiB). Prefer tools.parallel([{tool,args}]) for concurrent reads. Use tools.<name>(args) synchronously, or tools.async.<name>(args) when Promise .catch() or Promise.all is needed. In write or primary, use requestWrite for one serialized write or plan.add/plan.prepare for one exact batch. Return a JSON-serializable value as the result."
     },
     "args": {
       "type": "object",

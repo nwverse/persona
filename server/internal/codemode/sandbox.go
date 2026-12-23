@@ -59,6 +59,7 @@ var (
 		"list":         {},
 		"batch":        {},
 		"parallel":     {},
+		"async":        {},
 		"requestWrite": {},
 		"plan":         {},
 		"__proto__":    {},
@@ -995,14 +996,54 @@ func exportUint8Array(x *goja.Object, b *exportBudget) (any, error) {
 	return encoded, nil
 }
 
+var standardJSErrorNames = map[string]struct{}{
+	"AggregateError": {},
+	"Error":          {},
+	"EvalError":      {},
+	"RangeError":     {},
+	"ReferenceError": {},
+	"SyntaxError":    {},
+	"TypeError":      {},
+	"URIError":       {},
+}
+
+func safeJSErrorMessage(obj *goja.Object) (message string) {
+	message = "promise rejected"
+	defer func() {
+		if recover() != nil {
+			message = "promise rejected"
+		}
+	}()
+	if obj == nil || obj.ClassName() != "Error" {
+		return message
+	}
+	name, ok := obj.Get("name").(goja.String)
+	if !ok {
+		return message
+	}
+	nameText := name.String()
+	if _, ok := standardJSErrorNames[nameText]; !ok {
+		return message
+	}
+	errorMessage, ok := obj.Get("message").(goja.String)
+	if !ok || errorMessage.Length() == 0 {
+		return nameText
+	}
+	text := sanitizePublicText(errorMessage.String(), "", 200)
+	if text == "" {
+		return nameText
+	}
+	return truncateUTF8(nameText+": "+text, 240)
+}
+
 // safeRejectionMessage returns a bounded rejection message using an explicit
-// primitive whitelist without ever calling String() on Symbol, BigInt, or JS objects.
+// primitive whitelist without ever calling String() on Symbol, BigInt, or arbitrary JS objects.
 func safeRejectionMessage(v goja.Value) string {
 	if v == nil || goja.IsUndefined(v) || goja.IsNull(v) {
 		return "unknown error"
 	}
-	if _, isObj := v.(*goja.Object); isObj {
-		return "promise rejected"
+	if obj, isObj := v.(*goja.Object); isObj {
+		return safeJSErrorMessage(obj)
 	}
 	if _, isSym := v.(*goja.Symbol); isSym {
 		return "promise rejected (symbol)"
@@ -1272,6 +1313,7 @@ func runInVM(execCtx context.Context, run *sandboxRun, argsJSON string, code str
 	}
 
 	toolsObj := vm.NewObject()
+	asyncToolsObj := vm.NewObject()
 	_ = toolsObj.Set("call", callFn)
 	_ = toolsObj.Set("list", listFn)
 	_ = toolsObj.Set("requestWrite", requestWriteFn)
@@ -1290,7 +1332,27 @@ func runInVM(execCtx context.Context, run *sandboxRun, argsJSON string, code str
 		_ = toolsObj.Set(toolName, func(call goja.FunctionCall) goja.Value {
 			return invokeDirect(toolName, call.Arguments)
 		})
+		_ = asyncToolsObj.Set(toolName, func(call goja.FunctionCall) (ret goja.Value) {
+			promise, resolve, reject := vm.NewPromise()
+			defer func() {
+				if recovered := recover(); recovered != nil {
+					switch value := recovered.(type) {
+					case *goja.Exception:
+						_ = reject(value.Value())
+					case goja.Value:
+						_ = reject(value)
+					default:
+						panic(recovered)
+					}
+					ret = vm.ToValue(promise)
+				}
+			}()
+			result := invokeDirect(toolName, call.Arguments)
+			_ = resolve(result)
+			return vm.ToValue(promise)
+		})
 	}
+	_ = toolsObj.Set("async", asyncToolsObj)
 
 	_ = vm.GlobalObject().DefineDataProperty("tools", toolsObj, goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_TRUE)
 	_ = vm.Set("call", callFn)
@@ -1298,7 +1360,7 @@ func runInVM(execCtx context.Context, run *sandboxRun, argsJSON string, code str
 	_ = vm.Set("parallel", batchFn)
 	_ = vm.Set("requestWrite", requestWriteFn)
 	_ = vm.Set("plan", planObj)
-	if _, err := vm.RunString(`Object.freeze(tools);`); err != nil {
+	if _, err := vm.RunString(`Object.freeze(tools.async); Object.freeze(tools);`); err != nil {
 		return nil, errors.New(formatRunError(err, execCtx))
 	}
 
