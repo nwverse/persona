@@ -76,7 +76,7 @@ func (n *Node) runtimeTools(ctx context.Context, reg *runtimeRegistry, h *runtim
 		SessionID  string `json:"session_id"`
 	}
 	_ = json.Unmarshal(params, &p)
-	if p.SessionID != "" && !reg.owns(h, p.SessionID) || h.isDaemon() && p.SessionID == "" {
+	if p.SessionID != "" && !reg.owns(h, p.SessionID) || h.isDaemon() && p.SessionID == "" || !n.runtimeMayAsk(ctx, h, p.SessionID) {
 		return map[string]any{"tools": []proto.Tool{}}, nil
 	}
 	isDesktop := h.isAgyDesktopRuntime()
@@ -181,6 +181,9 @@ func (n *Node) callRuntimeTool(ctx context.Context, reg *runtimeRegistry, h *run
 	}
 	if h.isDaemon() && !assistantwire.IsA2ATool(p.Name) && p.Name != assistantwire.ExpandEventTool {
 		return nil, errUnsupportedForDaemons("non-A2A tools")
+	}
+	if !n.runtimeMayAsk(ctx, h, p.SessionID) {
+		return toolVisibilityDenied(), nil
 	}
 	// As the assistant only for one of the assistant's conversations that this runtime runs.
 	mcpGen, owned := reg.ownsGen(h, p.SessionID)
@@ -305,6 +308,7 @@ func (n *Node) publishRuntimeList(h *runtimeConn, params json.RawMessage, list [
 			}
 		}
 	}
+	n.noteVisitorRuns()
 	n.observeAgySessions(h, list)
 	n.agyResumeObserve(h, list)
 	n.noteAgyProfileTurns(h, list)

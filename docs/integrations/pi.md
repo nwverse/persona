@@ -235,6 +235,17 @@ binding the full DM's reply target does the manager send the first message.
 This also covers tool discovery on a different live Pi connection.
 A failed prepare releases no input. Descendants cannot reply as the DM.
 
+A tool request that comes from inside a visitor's session is that session's,
+whatever session it names. The node tells it by its processes
+(`requestOf` in `server/internal/node/assistant_guest.go`,
+`nodekit/visitor_origin.go`). A terminal's Pi runs one session. pi-web runs
+many in one process, so a command there cannot be told apart; nor can one whose
+parent has ended. Such a request gets no tools if it began while a visitor's
+session may have started it, until two minutes after that session was last at
+work, and no known session of the owner's runs it. This also holds while Pi is
+disconnected and after the node restarts. The owner's own sessions in pi-web ask
+through Pi's connection, which names them, and keep their tools.
+
 Persona restricts its own tools and omits owner memory. Pi retains its local
 file and shell permissions. Use a computer and working directory appropriate
 for the access you intend to grant.

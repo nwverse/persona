@@ -859,6 +859,7 @@ func (n *Node) runtimeHandle(ctx context.Context, h *runtimeConn, method string,
 					}
 				}
 				visitorSession := n.isVisitorSession(p.SessionID)
+				n.noteVisitorSent(p.SessionID)
 				visitorIsolated := visitorSession && n.runtimeSupportsGuest(h)
 				if visitorSession && h.agent() == agyAgent && !visitorIsolated {
 					return nodekit.ErrVisitorMismatch

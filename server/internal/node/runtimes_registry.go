@@ -1015,6 +1015,21 @@ func (b *runtimeRegistry) sessionForPID(h *runtimeConn, pid int) string {
 	return sid
 }
 
+// pidsOf are the processes of the connected runtimes that run agent.
+func (b *runtimeRegistry) pidsOf(agent string) (pids []int) {
+	if b == nil {
+		return nil
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, h := range b.conns {
+		if !h.superseded && h.agent() == agent {
+			pids = append(pids, runtimeConnPID(h))
+		}
+	}
+	return pids
+}
+
 // localIn is the connected local (non-daemon) runtime whose process (or verified sibling host PID
 // or per-session worker PID) is a strict ancestor of pids[0], along with its index in pids,
 // or (nil, -1) when none is.
