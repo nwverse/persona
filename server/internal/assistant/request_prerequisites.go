@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -58,7 +59,7 @@ func (s *Service) hasRequestGate(rootID string) bool {
 // requestBlockers checks the review policy of an explicit legacy request.
 func (s *Service) requestBlockers(ctx context.Context, task PlanTask) []string {
 	if st := s.todoBlockerDB(); st != nil {
-		rows, err := st.ListTodoBlockersByTodo(ctx, task.TodoID)
+		rows, err := taskapp.PieceBlockers(ctx, st, task.TodoID)
 		if err != nil {
 			rejectTodoListCache(ctx)
 			return []string{task.RequestGate}

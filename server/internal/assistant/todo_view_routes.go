@@ -14,7 +14,9 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/overviewdigest"
 	"github.com/nwverse/persona/server/internal/assistant/overviewoutline"
 	"github.com/nwverse/persona/server/internal/assistant/reconcile"
+	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistant/todolist"
 	"github.com/nwverse/persona/server/internal/assistant/traytell"
@@ -84,6 +86,7 @@ func (s *Service) collectTodoReadRows(ctx context.Context, briefs, resultReports
 }
 
 func (s *Service) hydrateTodoReadRows(ctx context.Context, list []listedTodo, briefs, resultReports, lifecycle bool, ids map[string]bool, loc *time.Location) ([]listedTodo, error) {
+	ctx = permconfirm.OfferRound(ctx)
 	asks := s.todoAsksInZone(ctx, loc, ids) // once the todos are let go: it reads them itself
 	observeTodoListInput(ctx, asks, func(ctx context.Context) map[string]todoAsk {
 		return s.todoAsksInZone(ctx, loc, ids)
@@ -216,19 +219,21 @@ func (s *Service) taskPlanMap(ctx context.Context, ids []string) (map[string]*Ta
 // row pass used to get per id from loadPlan, whose errPlanNotFound read as nil and any other error failed the list.
 // Storeless, the plans still live in memory and each id is read there.
 func (s *Service) planMapForPieces(ctx context.Context, list []listedTodo) (map[string]*TaskPlan, error) {
-	ids := make([]string, 0)
-	known := make(map[string]bool)
+	ids, pieces := make([]string, 0), make([]string, 0)
+	known := map[string]bool{"": true} // a piece with no plan
 	for i := range list {
 		piece := &list[i]
-		if piece.PlanID == "" || piece.PartOf == "" || known[piece.PlanID] {
+		if piece.PartOf == "" || !s.hasRequestGate(piece.PartOf) {
 			continue
 		}
-		root, ok := s.todoNow(piece.PartOf)
-		if !ok || !root.RequireAcceptedAfter {
-			continue
+		pieces = append(pieces, piece.ID)
+		if !known[piece.PlanID] {
+			known[piece.PlanID] = true
+			ids = append(ids, piece.PlanID)
 		}
-		known[piece.PlanID] = true
-		ids = append(ids, piece.PlanID)
+	}
+	if st := s.todoBlockerDB(); st != nil {
+		taskapp.ReadPieceBlockers(ctx, st, pieces) // for requestBlockers, in the row pass
 	}
 	return s.taskPlanMap(ctx, ids)
 }

@@ -2144,7 +2144,7 @@ func (s *Service) planAssignmentCandidates(ctx context.Context, todoID string) (
 	if !ok {
 		return s.planExecutionHistory(ctx)
 	}
-	rows, err := store.StartedTaskPlansForTodo(ctx, todoID)
+	rows, err := permconfirm.StartedPlans(ctx, store, todoID)
 	if err != nil {
 		return nil, err
 	}

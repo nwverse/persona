@@ -19,6 +19,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/reconcile"
 	"github.com/nwverse/persona/server/internal/assistant/searchindex"
 	"github.com/nwverse/persona/server/internal/assistant/settings"
+	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -142,21 +143,7 @@ func (s *Service) refreshDurableConversationDeletion(ctx context.Context, machin
 
 func (s *Service) deletedConversation(ctx context.Context, machine, id string) (deletedConversation, bool, error) {
 	if st, ok := s.store().(durableConversationDeletions); ok {
-		for _, alias := range s.physicalAliases(machine) {
-			raw, found, err := st.ConversationDeletion(ctx, alias, id)
-			if err != nil {
-				return deletedConversation{}, false, err
-			}
-			if !found {
-				continue
-			}
-			var row deletedConversation
-			if err := json.Unmarshal(raw, &row); err != nil {
-				return row, false, err
-			}
-			return row, true, nil
-		}
-		return deletedConversation{}, false, nil
+		return permconfirm.DeletedConversation[deletedConversation](ctx, st, s.physicalAliases(machine), id)
 	}
 	b := &s.deletedConversations
 	b.mu.Lock()

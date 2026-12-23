@@ -311,7 +311,7 @@ func (c *Component) discoveredSeenSnapshot(ctx context.Context) map[string][]pro
 	}
 	if st := c.host.Store(); st != nil {
 		var persisted map[string][]proto.Launcher
-		if found, err := st.Setting(ctx, LaunchersZshrcKey, &persisted); err == nil && found {
+		if found, err := previewSetting(ctx, st, LaunchersZshrcKey, &persisted); err == nil && found {
 			for mid, list := range persisted {
 				out[mid] = slices.Clone(list)
 			}

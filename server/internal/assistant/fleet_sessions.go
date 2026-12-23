@@ -878,7 +878,12 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 
 // decoratedSession decorates one row alone: a live row via listedSession, or an archived row from its growing record (archivedRow), rather than rebuilding the machine's whole list for each finished turn.
 func (s *Service) decoratedSession(machine, sid string) (proto.Session, bool) {
-	if row, ok, err := s.deletedConversation(context.Background(), machine, sid); err == nil && ok {
+	return s.decoratedSessionIn(context.Background(), machine, sid)
+}
+
+// decoratedSessionIn is decoratedSession, its deletion record read in ctx, which may hold a round of reads (roundread).
+func (s *Service) decoratedSessionIn(ctx context.Context, machine, sid string) (proto.Session, bool) {
+	if row, ok, err := s.deletedConversation(ctx, machine, sid); err == nil && ok {
 		return s.deletedRow(context.Background(), row), true
 	}
 	if row, ok := s.listedSession(machine, sid); ok {

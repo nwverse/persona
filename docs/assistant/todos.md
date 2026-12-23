@@ -356,6 +356,14 @@ A task that is written moves into the book, whole, and leaves the cache, so the 
 transaction reads is not kept, since it may not be committed. Each restart moves the seven days forward and so adds to
 the older tasks.
 
+**What a list looks up for its open decisions (#39863).** An option that grants execution shows the permission a start
+would get now, so a list works it out again at each read, for each decision that waits. That takes the launch settings,
+the deletion and custody records of the task's Agent, the task's latest dispatch and its started plans. A request reads
+them once for all of its decisions, one statement for each kind, and uses them both to check the answer it kept and to
+build a new one (`permconfirm.OfferRound`, `ReadOffers`); the saved prerequisites of a request's pieces are read
+together too. Nothing is kept for the next request. How many statements a task list runs does not depend on how many
+tasks, decisions or pieces it has.
+
 **Which to-dos are tasks.** A to-do is listed when it has task work: Agents, a plan, done-when criteria, pieces or a
 `part_of` request, prerequisites (`after`), a structured wait (`waiting_kind`), a task origin, repositories, an
 external run or an explicit `item_type` of `task`. The rest are the personal checklist's items. While the Personal

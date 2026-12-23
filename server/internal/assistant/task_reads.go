@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistant/task/routes"
 	"github.com/nwverse/persona/server/internal/assistant/todolist"
@@ -121,7 +122,7 @@ func (s *Service) readTaskList(w http.ResponseWriter, r *http.Request) {
 		if _, scoped := ctx.Value(extensionReaderKey{}).(extensionGrant); !scoped {
 			ctx = todolist.WithRunDeadline(ctx)
 		}
-		snapshot, err = s.todoListResponses.tasks.Read(ctx, s.todoListSource(ctx), page.CacheKey(), build)
+		snapshot, err = s.todoListResponses.tasks.Read(permconfirm.OfferRound(ctx), s.todoListSource(ctx), page.CacheKey(), build)
 	}
 	if err != nil {
 		apierr.Write(w, http.StatusServiceUnavailable, errTodosUnavailable)

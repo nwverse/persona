@@ -252,7 +252,7 @@ func (s *Component) SyncExternalDirectory(ctx context.Context, d assistantwire.D
 
 func (c *Component) refreshExternalDirectory(ctx context.Context, d assistantwire.Device, refresh bool) {
 	go func() {
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), LauncherSyncTimeout+5*time.Second)
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(withoutSettingsMemo(ctx)), LauncherSyncTimeout+5*time.Second)
 		defer cancel()
 		_ = c.SyncExternalDirectory(ctx, d, refresh)
 	}()

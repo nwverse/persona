@@ -208,7 +208,7 @@ func BuildExecutionOffer(preview assistantwire.TaskPermissionPreview, sessionID 
 
 // RefreshAskOptionOffers re-evaluates pending decision option permission offers against live settings.
 func RefreshAskOptionOffers(options []assistantwire.TodoDecisionOption, fetchOffer func() *assistantwire.TodoExecutionPermission) []assistantwire.TodoDecisionOption {
-	if !slices.ContainsFunc(options, func(o assistantwire.TodoDecisionOption) bool { return o.ExecutionPermission != nil }) {
+	if !WantsOffer(options) {
 		return options
 	}
 	offer := fetchOffer()

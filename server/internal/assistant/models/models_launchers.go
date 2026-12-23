@@ -261,6 +261,8 @@ type settingsMemo struct {
 	mu      sync.Mutex
 	vals    map[string]memoVal
 	managed *managedLaunchersSnapshot
+	// preview: WithPreviewReads made it; primed: its first read brought previewKeys.
+	preview, primed bool
 }
 
 type memoVal struct {
@@ -287,6 +289,9 @@ func MemoSetting(ctx context.Context, st platform.Store, key string, out any) (b
 	m.mu.Lock()
 	v, hit := m.vals[key]
 	m.mu.Unlock()
+	if !hit {
+		v, hit = m.prime(ctx, st, key)
+	}
 	if !hit {
 		var raw json.RawMessage
 		found, err := st.Setting(ctx, key, &raw)

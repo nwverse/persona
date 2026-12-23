@@ -102,7 +102,7 @@ func (c *Component) startGatewayModelRefresh(ctx context.Context, l StoredLaunch
 	r := &gatewayModelRefresh{created: l.Created, updated: l.Updated, done: make(chan struct{}), state: gatewaySyncing}
 	b.byName[l.Name] = r
 	b.inFlight++
-	go c.refreshGatewayModels(context.WithoutCancel(c.host.WithoutRequestDeviceMemo(ctx)), l, r)
+	go c.refreshGatewayModels(context.WithoutCancel(withoutSettingsMemo(c.host.WithoutRequestDeviceMemo(ctx))), l, r)
 	return gatewaySyncing, r
 }
 

@@ -88,6 +88,29 @@ func (d *DB) Custody(ctx context.Context, machine, session string) (*CustodyRow,
 		WHERE child_machine = $1 AND child_session = $2`, machine, session))
 }
 
+// Custodies are the custody records of the agent sessions sessions[i] on machines[i] in one read, as Custody reads each;
+// a session with none is left out.
+func (d *DB) Custodies(ctx context.Context, machines, sessions []string) ([]CustodyRow, error) {
+	if len(sessions) == 0 {
+		return nil, nil
+	}
+	rows, err := d.pool.Query(ctx, `SELECT `+custodyColumns+` FROM assistant_custody
+		WHERE (child_machine, child_session) IN (SELECT * FROM unnest($1::text[], $2::text[]))`, machines, sessions)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []CustodyRow
+	for rows.Next() {
+		r, err := scanCustody(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *r)
+	}
+	return out, rows.Err()
+}
+
 // CustodyChildren is every custody record whose parent is the session parentSession (on parentMachine, or any machine
 // when parentMachine is empty, as a conversation is named), newest first.
 func (d *DB) CustodyChildren(ctx context.Context, parentMachine, parentSession string) ([]CustodyRow, error) {

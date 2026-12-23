@@ -35,22 +35,12 @@ type todoPredecessorInfo struct {
 // session snapshot when available, falling back to the to-do's current plan assignment for persisted
 // permission/readonly metadata when the live session's permission mode is empty or unavailable (#12980).
 func (s *Service) todoPredecessor(ctx context.Context, todo Todo) (todoPredecessorInfo, bool) {
-	var picked TodoAgent
-	found := false
-	for _, a := range todo.Agents {
-		if a.active() {
-			if !found || !picked.active() || a.LinkedAt.After(picked.LinkedAt) {
-				picked, found = a, true
-			}
-		} else if !found || (!picked.active() && a.LinkedAt.After(picked.LinkedAt)) {
-			picked, found = a, true
-		}
-	}
+	picked, found := permconfirm.Predecessor(todo.Agents, TodoAgent.linked)
 	if !found {
 		return todoPredecessorInfo{}, false
 	}
 	info := todoPredecessorInfo{agent: picked}
-	if c, ok := s.decoratedSession(picked.MachineID, picked.SessionID); ok {
+	if c, ok := s.decoratedSessionIn(context.WithoutCancel(ctx), picked.MachineID, picked.SessionID); ok {
 		info.session, info.hasSess = c, true
 	} else if c, ok := s.session(ctx, picked.MachineID, picked.SessionID); ok {
 		info.session, info.hasSess = c, true

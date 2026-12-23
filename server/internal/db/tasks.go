@@ -149,6 +149,32 @@ func (d *DB) StartedTaskPlansForTodo(ctx context.Context, todoID string) ([]Task
 	return scanTaskPlans(rows)
 }
 
+// StartedTaskPlansForTodos are the StartedTaskPlansForTodo of todoIDs in one read, by to-do; one with none is left out.
+func (d *DB) StartedTaskPlansForTodos(ctx context.Context, todoIDs []string) (map[string][]TaskPlanRow, error) {
+	out := map[string][]TaskPlanRow{}
+	if len(todoIDs) == 0 {
+		return out, nil
+	}
+	rows, err := d.pool.Query(ctx, `SELECT t.id, p.id, p.conversation, p.tasks, p.state, p.created_at, p.updated_at
+		FROM (SELECT DISTINCT unnest($1::text[]) AS id) t JOIN task_plans p
+		ON p.state = 'started' AND p.tasks @> jsonb_build_array(jsonb_build_object('todo_id', t.id))`, todoIDs)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var todo string
+		var p TaskPlanRow
+		var tasks []byte
+		if err := rows.Scan(&todo, &p.ID, &p.Conversation, &tasks, &p.State, &p.CreatedAt, &p.UpdatedAt); err != nil {
+			return nil, err
+		}
+		p.Tasks = tasks
+		out[todo] = append(out[todo], p)
+	}
+	return out, rows.Err()
+}
+
 // TaskPlansQueued lists recently updated started or dismissed plans, plus every plan with a serialized queue, oldest
 // update first. Queueing or retrying refreshes updated_at, but the durable record must also survive a longer hub outage.
 // Rule suggestions keep TaskPlansMadeSince's creation-time semantics instead.

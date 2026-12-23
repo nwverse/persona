@@ -139,6 +139,23 @@ func (s *Service) todoAsks(ctx context.Context) map[string]todoAsk {
 	return s.todoAsksInZone(ctx, s.location(ctx), nil)
 }
 
+// withOfferReads is ctx in a round where the execution offers of rounds' decisions share what they look up.
+func (s *Service) withOfferReads(ctx context.Context, rounds []awaitingAccept) context.Context {
+	ctx = permconfirm.OfferRound(ctx)
+	var offers []permconfirm.OfferOf
+	for _, w := range rounds {
+		if w.ask.Answer != nil || !permconfirm.WantsOffer(w.ask.Options) {
+			continue
+		}
+		task, _ := s.todoNow(w.todo)
+		if a, found := permconfirm.Predecessor(task.Agents, TodoAgent.linked); found {
+			offers = append(offers, permconfirm.OfferOf{Todo: task.ID, Session: a.SessionID, Machine: s.canonical(a.MachineID), Aliases: s.physicalAliases(a.MachineID)})
+		}
+	}
+	permconfirm.ReadOffers(ctx, s.store(), offers)
+	return ctx
+}
+
 func (s *Service) todoAsksInZone(ctx context.Context, loc *time.Location, ids map[string]bool) map[string]todoAsk {
 	out := map[string]todoAsk{}
 	rounds := s.acceptanceRoundsOf(ctx, false, ids, true)
@@ -146,6 +163,7 @@ func (s *Service) todoAsksInZone(ctx context.Context, loc *time.Location, ids ma
 		s.addExpiredQuestionAsks(ctx, ids, out)
 		return out
 	}
+	ctx = s.withOfferReads(ctx, rounds)
 	l, web := s.botLang(ctx), s.webBase(ctx)
 	for _, w := range rounds {
 		a := todoAsk{TodoDecisionAsk: assistantwire.TodoDecisionAsk{

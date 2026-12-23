@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/permconfirm"
 	"github.com/nwverse/persona/server/internal/assistant/toolscope"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -117,14 +118,8 @@ func (s *Service) resolvedLaunchFor(ctx context.Context, machine, session string
 	}
 	machine = s.canonical(machine)
 	if st, ok := s.store().(custodyStore); ok && st != nil {
-		if row, err := st.Custody(ctx, machine, session); err == nil && row != nil && len(row.ResolvedLaunch) > 0 {
-			var out assistantwire.ResolvedLaunchWire
-			if json.Unmarshal(row.ResolvedLaunch, &out) == nil && out.Runtime != "" {
-				if out.Todo == "" && row.TodoID != "" {
-					out.Todo = row.TodoID
-				}
-				return out, true
-			}
+		if out, ok := permconfirm.StoredLaunch(ctx, st, machine, session); ok {
+			return out, true
 		}
 	}
 	s.fleet.subagentsMu.RLock()

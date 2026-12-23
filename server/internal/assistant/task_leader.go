@@ -50,7 +50,8 @@ const (
 // watches use their cursor and heartbeat instead.
 var leaderListWait = 8 * time.Second
 
-func (a TodoAgent) active() bool { return a.ReleasedAt == nil && a.DismissedAt == nil }
+func (a TodoAgent) active() bool              { return a.ReleasedAt == nil && a.DismissedAt == nil }
+func (a TodoAgent) linked() (bool, time.Time) { return a.active(), a.LinkedAt }
 
 // linkSource is the todo_agents source and via the agent of plan task t is linked with.
 func (t PlanTask) linkSource() (source, via string) {

@@ -398,7 +398,7 @@ func (c *Component) ReadModelProfiles(ctx context.Context) (ModelProfiles, bool,
 	if st == nil {
 		return ps, false, i18n.Err("assistant-models.err_no_database")
 	}
-	ok, err := st.Setting(ctx, ModelProfilesKey, &ps)
+	ok, err := previewSetting(ctx, st, ModelProfilesKey, &ps)
 	// The profile the main chat's new conversations start in is never a model profile's (#4633): one stored holding
 	// it anyway is read without it, so it neither shows a change it cannot make nor fails checkModelProfile at a
 	// switch or an edit, and the next write stores it clean.
@@ -465,7 +465,7 @@ func (c *Component) ReadModelProfileState(ctx context.Context) (ModelProfileStat
 	if st == nil {
 		return state, i18n.Err("assistant-models.err_no_database")
 	}
-	_, err := st.Setting(ctx, ModelProfileStateKey, &state)
+	_, err := previewSetting(ctx, st, ModelProfileStateKey, &state)
 	return state, err
 }
 
