@@ -16,7 +16,9 @@ import (
 )
 
 // provider is one registered foreground source; its address identifies the registration.
-type provider struct{ read func() pressurewire.Foreground }
+type provider struct {
+	read func() pressurewire.Foreground
+}
 
 var foreground atomic.Pointer[provider]
 
@@ -84,7 +86,9 @@ type Sampler struct {
 // procfs and the Go runtime.
 func NewSampler() *Sampler { return newSampler(localSources()) }
 
-func newSampler(src sources) *Sampler { return &Sampler{src: src, ctrl: newController(defaultPolicy())} }
+func newSampler(src sources) *Sampler {
+	return &Sampler{src: src, ctrl: newController(defaultPolicy())}
+}
 
 // Sample reads every source once at now and returns the debounced snapshot.
 func (s *Sampler) Sample(now time.Time) pressurewire.Snapshot {
