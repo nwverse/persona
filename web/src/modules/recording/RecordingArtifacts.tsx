@@ -2,19 +2,19 @@
 // images, files, and links), reusing the meeting photos pattern: Core read endpoints
 // `GET /api/v1/recordings/{id}/artifacts` and `GET …/artifacts/{n}` (for downloaded chat images), live refresh on
 // `meeting_live` `artifacts` revisions, safe external links, collapsible text excerpts, and `ImageViewer` lightbox.
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type CSSProperties } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { t } from "../../i18n";
 import { api, enc } from "../../lib/api";
 import { safeWebURL } from "../../lib/format";
 import { type KBDetail, type MinutesReference, type RecordingArtifact } from "../../lib/kb";
 import { messageManager } from "../../lib/manager-choice";
 import { onHubEvent, useStore } from "../../lib/store";
-import { Collapse, cx } from "../../ui/atoms";
+import { cx } from "../../ui/atoms";
 import { Icon, type IconName } from "../../ui/icons";
 import { ImageViewer } from "../../views/chat/ImageViewer";
 import { Card, SectionTitle, TonePill } from "../../views/knowledge/KBParts";
 import { MEETING_PHOTOS_FEATURE } from "./meeting-thread";
-import { useRecordingImages } from "./RecordingPhotos";
+import { RecordingBlobThumb, RecordingTextExcerpt, useRecordingImages } from "./RecordingPhotos";
 import { countsAsMeeting, recordingArtifacts, recordingClock, type RecordingView } from "./recording-view";
 
 type Auth = { token: string; tokenOwner: string; headers: Record<string, string> };
@@ -122,23 +122,6 @@ function artifactDisplayTitle(a: Pick<RecordingArtifact, "n" | "title" | "url">)
   return a.title?.trim() || a.url?.trim() || t("recording.artifact_label", { n: a.n });
 }
 
-function ArtifactThumb({ artifact, images, className, style }: { artifact: RecordingArtifact; images: ArtifactImages; className?: string; style?: CSSProperties }) {
-  const { want } = images;
-  useEffect(() => {
-    if (artifact.has_image) want(artifact.n);
-  }, [want, artifact.n, artifact.has_image]);
-  const url = images.url(artifact.n);
-  return (
-    <span data-artifact-thumb={url ? "ready" : url === false ? "failed" : "loading"} style={style} className={cx("relative block shrink-0 overflow-hidden bg-field shadow-hairline", className)}>
-      {url ? (
-        <img src={url} alt="" decoding="async" className="size-full object-cover" />
-      ) : url === false ? (
-        <span className="flex size-full items-center justify-center text-ink-3"><Icon name="image" size={16} /></span>
-      ) : null}
-    </span>
-  );
-}
-
 /** **Shared material**: documents, images, files, and links shared during the meeting, oldest first. */
 export function RecordingArtifacts({ rec, artifacts, highlighted }: { rec: RecordingView; artifacts: MeetingArtifacts; highlighted: string }) {
   const heading = useId();
@@ -209,7 +192,7 @@ function ArtifactRow({ artifact: a, rec, images, highlighted, onOpenImage }: {
           aria-label={t("recording.artifact_open_image", { n: a.n })}
           className="shrink-0 rounded-control enabled:cursor-zoom-in"
         >
-          <ArtifactThumb artifact={a} images={images} className="size-16 rounded-control" />
+          <RecordingBlobThumb n={a.n} images={images} enabled={a.has_image} attr="artifact" className="size-16 rounded-control" />
         </button>
       ) : (
         <span aria-hidden className="flex size-10 shrink-0 items-center justify-center rounded-control bg-field text-ink-2 shadow-hairline">
@@ -248,32 +231,9 @@ function ArtifactRow({ artifact: a, rec, images, highlighted, onOpenImage }: {
             {t("recording.artifact_unreadable", { reason: a.unreadable_reason })}
           </p>
         )}
-        {a.content && <ArtifactExcerpt text={a.content} />}
+        {a.content && <RecordingTextExcerpt label={t("recording.artifact_content")} text={a.content} />}
       </div>
     </li>
-  );
-}
-
-function ArtifactExcerpt({ text }: { text: string }) {
-  const [open, setOpen] = useState(false);
-  const body = useId();
-  return (
-    <div className="mt-1">
-      <button
-        type="button"
-        aria-expanded={open}
-        aria-controls={body}
-        onClick={() => setOpen((x) => !x)}
-        className="touch-hit flex min-w-0 items-center gap-1.5 rounded-control py-0.5 text-left text-label text-ink-3 hover:text-ink"
-      >
-        <Icon name="read" size={12} className="shrink-0" />
-        <span className="min-w-0 truncate">{t("recording.artifact_content")}</span>
-        <Icon name="chevron" size={12} stroke={2.2} className={cx("shrink-0 transition-transform duration-200", open && "rotate-180")} />
-      </button>
-      <Collapse open={open} lazy>
-        <pre id={body} className="mt-1 max-h-60 overflow-auto rounded-control bg-field px-3 py-2 font-sans text-label leading-relaxed break-words whitespace-pre-wrap text-ink-2 select-text">{text}</pre>
-      </Collapse>
-    </div>
   );
 }
 
@@ -290,42 +250,30 @@ export function ArtifactCite({ n, artifacts, references, onJump }: {
   const kind = found?.kind || ref?.kind || "doc";
   const hasAnchor = !!found;
   const safeUrl = !hasAnchor ? safeWebURL(ref?.url) : "";
+  const pill = "inline-flex max-w-[14rem] shrink-0 items-center gap-1 truncate rounded-control bg-field px-1.5 py-0.5 text-submeta";
+  const content = (
+    <>
+      <Icon name={artifactIcon(kind)} size={11} className="shrink-0" />
+      <span className="truncate">{label}</span>
+    </>
+  );
   if (hasAnchor) {
     return (
-      <button
-        type="button"
-        data-minutes-artifact={n}
-        aria-controls={artifactAnchor(n)}
-        aria-label={t("recording.minutes_artifact_jump", { title: label })}
-        onClick={() => onJump(artifactAnchor(n))}
-        className="inline-flex max-w-[14rem] shrink-0 items-center gap-1 truncate rounded-control bg-field px-1.5 py-0.5 text-submeta text-accent-ink hover:bg-hover"
-      >
-        <Icon name={artifactIcon(kind)} size={11} className="shrink-0" />
-        <span className="truncate">{label}</span>
+      <button type="button" data-minutes-artifact={n} aria-controls={artifactAnchor(n)} aria-label={t("recording.minutes_artifact_jump", { title: label })}
+        onClick={() => onJump(artifactAnchor(n))} className={cx(pill, "text-accent-ink hover:bg-hover")}>
+        {content}
       </button>
     );
   }
   if (safeUrl) {
     return (
-      <a
-        href={safeUrl}
-        target="_blank"
-        rel="noopener noreferrer"
-        data-minutes-artifact={n}
-        className="inline-flex max-w-[14rem] shrink-0 items-center gap-1 truncate rounded-control bg-field px-1.5 py-0.5 text-submeta text-accent-ink hover:underline"
-      >
-        <Icon name={artifactIcon(kind)} size={11} className="shrink-0" />
-        <span className="truncate">{label}</span>
+      <a href={safeUrl} target="_blank" rel="noopener noreferrer" data-minutes-artifact={n} className={cx(pill, "text-accent-ink hover:underline")}>
+        {content}
         <Icon name="arrowUpRight" size={10} className="shrink-0" />
       </a>
     );
   }
-  return (
-    <span data-minutes-artifact={n} className="inline-flex max-w-[14rem] shrink-0 items-center gap-1 truncate rounded-control bg-field px-1.5 py-0.5 text-submeta text-ink-3">
-      <Icon name={artifactIcon(kind)} size={11} className="shrink-0" />
-      <span className="truncate">{label}</span>
-    </span>
-  );
+  return <span data-minutes-artifact={n} className={cx(pill, "text-ink-3")}>{content}</span>;
 }
 
 /** **Referenced material** list shown at the end of meeting minutes (both summary card and legacy layout). */

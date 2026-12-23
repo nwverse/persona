@@ -908,3 +908,106 @@ func TestBrowserGrantCancelledExchangeClearsPending(t *testing.T) {
 		t.Fatalf("retry callback after cancelled exchange = %v", err)
 	}
 }
+
+// Review fix 1: permanent Feishu config rejections (210035/210037/210040/210043, non-JSON 404) go to manual mode
+// with redirect_uri on both calendar grant and sync settings page, and log the real code; 210033 stays transient.
+func TestBrowserGrantPermanentRejectionsGoToManualAndLogCode(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		respond   func(rw http.ResponseWriter)
+		transient bool
+		wantCode  string
+	}{
+		{"210035-base", func(rw http.ResponseWriter) {
+			rw.WriteHeader(403)
+			_ = json.NewEncoder(rw).Encode(map[string]any{"code": 210035, "msg": "Base app"})
+		}, false, "210035"},
+		{"210037-noperm", func(rw http.ResponseWriter) {
+			rw.WriteHeader(403)
+			_ = json.NewEncoder(rw).Encode(map[string]any{"code": 210037, "msg": "no perm"})
+		}, false, "210037"},
+		{"210040-review", func(rw http.ResponseWriter) {
+			rw.WriteHeader(403)
+			_ = json.NewEncoder(rw).Encode(map[string]any{"code": 210040, "msg": "under review"})
+		}, false, "210040"},
+		{"210043-nondev", func(rw http.ResponseWriter) {
+			rw.WriteHeader(403)
+			_ = json.NewEncoder(rw).Encode(map[string]any{"code": 210043, "msg": "not dev"})
+		}, false, "210043"},
+		{"404-html", func(rw http.ResponseWriter) { http.Error(rw, "404 page not found", http.StatusNotFound) }, false, "404"},
+		{"210033-transient", func(rw http.ResponseWriter) {
+			rw.WriteHeader(500)
+			_ = json.NewEncoder(rw).Encode(map[string]any{"code": 210033, "msg": "internal"})
+		}, true, "210033"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+				switch {
+				case strings.HasSuffix(r.URL.Path, "/tenant_access_token/internal"):
+					_ = json.NewEncoder(rw).Encode(map[string]any{"code": 0, "tenant_access_token": "t-tok", "expire": 7200})
+				case r.URL.Path == "/open-apis/application/v6/scopes":
+					_ = json.NewEncoder(rw).Encode(map[string]any{"code": 0, "data": map[string]any{"scopes": []any{}}})
+				case strings.HasSuffix(r.URL.Path, "/config"):
+					tc.respond(rw)
+				default:
+					http.NotFound(rw, r)
+				}
+			}))
+			defer srv.Close()
+
+			// 1. Token-source calendar grant.
+			w := newServiceWorld(t)
+			w.host.primaryApp = larksyncwire.App{AppID: "cli_primary", Domain: "feishu", Tokens: &primaryTokens{}}
+			w.svc.userAuth = larkauth.NewUserAuth(srv.URL, srv.URL, srv.Client())
+			link, err := w.svc.AskOwnerInBrowser(t.Context(), "ou_owner", testRedirect, calendarAskSets)
+			if link != "" {
+				t.Fatalf("link = %q, want empty", link)
+			}
+			if tc.transient {
+				var tr interface{ Transient() bool }
+				if !errors.As(err, &tr) || !tr.Transient() {
+					t.Fatalf("transient case err = %v, want Transient()", err)
+				}
+			} else {
+				var manual *larksyncwire.ManualRedirectError
+				if !errors.As(err, &manual) || manual.RedirectURI != testRedirect || manual.ConsoleURL == "" {
+					t.Fatalf("permanent case err = %v, want ManualRedirectError with redirect and console", err)
+				}
+			}
+			logs := strings.Join(w.host.logged(), "\n")
+			if !strings.Contains(logs, tc.wantCode) {
+				t.Fatalf("logs missing real code %s:\n%s", tc.wantCode, logs)
+			}
+
+			// 2. App Secret sync settings page: permanent rejections must still return 200 mode=manual with redirect_uri.
+			if !tc.transient {
+				w2 := newServiceWorld(t)
+				w2.svc.userAuth = larkauth.NewUserAuth(srv.URL, srv.URL, srv.Client())
+				code, out := w2.do(t, "POST", "/api/v1/bots/feishu/sync/bots/primary/authorize", `{"redirect_uri":"`+testRedirect+`"}`)
+				if code != http.StatusOK || out["mode"] != modeManual || out["redirect_uri"] != testRedirect {
+					t.Fatalf("sync settings authorize = %d %v, want 200 mode=manual with redirect_uri", code, out)
+				}
+			}
+		})
+	}
+}
+
+type failPutHost struct {
+	Host
+}
+
+func (h *failPutHost) PutSetting(context.Context, string, any) error {
+	return errors.New("db temporarily unavailable")
+}
+
+// Optional item 1: when saving the local setting fails during AskOwnerInBrowser, return a transient retryable error
+// so the calendar-grant route keeps Allow clickable instead of hiding it as "not offered".
+func TestBrowserGrantSettingsSaveFailureIsTransient(t *testing.T) {
+	w := newTokenSourceWorld(t)
+	w.svc.host = &failPutHost{Host: w.host}
+	link, err := w.svc.AskOwnerInBrowser(t.Context(), "ou_owner", testRedirect, calendarAskSets)
+	var tr interface{ Transient() bool }
+	if link != "" || !errors.As(err, &tr) || !tr.Transient() {
+		t.Fatalf("settings save failure: link=%q err=%v, want empty link and Transient()", link, err)
+	}
+}

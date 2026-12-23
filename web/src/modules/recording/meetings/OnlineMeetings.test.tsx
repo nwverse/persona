@@ -402,6 +402,56 @@ describe("the calendar grant", () => {
     await flush();
     expect(q<HTMLAnchorElement>('a[data-testid="meetings-grant-open"]')?.href).toBe("https://accounts.example.com/verify?code=2");
   });
+
+  it("shows manual steps for a plain-http redirect_uri while requiring https for console and authorize links", async () => {
+    answer("GET /meetings/upcoming", { providers: [{ provider: "feishu", calendar: "needs_grant" }], events: [], until: at(14 * DAY) });
+    answer("POST /meetings/calendar-grant", new ApiError(503, "Add callback URL first", {
+      code: "calendar_grant_unavailable",
+      error: "Add callback URL first",
+      manual: true,
+      redirect_uri: "http://192.168.1.20:18660/lark-oauth",
+      console_url: "http://insecure.example.com/safe",
+      authorize_url: "https://accounts.feishu.cn/open-apis/authen/v1/authorize?state=s-http",
+    }));
+    await open();
+    await click('[data-testid="meetings-grant-allow"]');
+    await flush();
+    expect(q('[data-testid="meetings-grant-manual-redirect"]')?.textContent).toBe("http://192.168.1.20:18660/lark-oauth");
+    expect(q('[data-testid="meetings-grant-manual-console"]')).toBeNull();
+    expect(q<HTMLAnchorElement>('a[data-testid="meetings-grant-manual-continue"]')?.href).toBe("https://accounts.feishu.cn/open-apis/authen/v1/authorize?state=s-http");
+  });
+
+  it("clears an expired manual link after 10 minutes and lets the owner refresh early", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    answer("GET /meetings/upcoming", { providers: [{ provider: "feishu", calendar: "needs_grant" }], events: [], until: at(14 * DAY) });
+    answer("POST /meetings/calendar-grant", new ApiError(503, "Add callback URL first", {
+      code: "calendar_grant_unavailable", error: "Add callback URL first", manual: true,
+      redirect_uri: "https://hub.example.com/lark-oauth",
+      console_url: "https://open.feishu.cn/app/cli_test/safe",
+      authorize_url: "https://accounts.feishu.cn/open-apis/authen/v1/authorize?state=first",
+    }));
+    await open();
+    await click('[data-testid="meetings-grant-allow"]');
+    await flush();
+    expect(q<HTMLAnchorElement>('a[data-testid="meetings-grant-manual-continue"]')?.href).toContain("state=first");
+
+    // Clicking "Get a new link" requests a fresh authorize URL immediately.
+    answer("POST /meetings/calendar-grant", new ApiError(503, "Add callback URL first", {
+      code: "calendar_grant_unavailable", error: "Add callback URL first", manual: true,
+      redirect_uri: "https://hub.example.com/lark-oauth",
+      console_url: "https://open.feishu.cn/app/cli_test/safe",
+      authorize_url: "https://accounts.feishu.cn/open-apis/authen/v1/authorize?state=second",
+    }));
+    await click('[data-testid="meetings-grant-manual-refresh"]');
+    await flush();
+    expect(q<HTMLAnchorElement>('a[data-testid="meetings-grant-manual-continue"]')?.href).toContain("state=second");
+
+    // Past 10 minutes, the manual card clears and Allow returns (including after leaving and coming back).
+    await act(async () => vi.advanceTimersByTime(10 * 60_000 + 1_000));
+    await flush();
+    expect(q('[data-testid="meetings-grant-manual"]')).toBeNull();
+    expect(q('[data-testid="meetings-grant-allow"]')).not.toBeNull();
+  });
 });
 
 describe("a pasted meeting", () => {

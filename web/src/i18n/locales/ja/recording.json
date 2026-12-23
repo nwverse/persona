@@ -486,6 +486,7 @@
   "meetings_grant_manual_console": "アプリ設定を開く",
   "meetings_grant_manual_continue": "追加済み・{provider} を開く",
   "meetings_grant_manual_copy": "コールバック URL をコピー",
+  "meetings_grant_manual_refresh": "新しいリンクを取得",
   "meetings_calendar_unavailable": "Persona は {provider} のカレンダーを読めません。代わりに下に会議のリンクを貼り付けてください。",
   "meetings_paste_label": "リンクで参加・予約",
   "meetings_paste_placeholder": "会議のリンクまたは番号",

@@ -107,6 +107,7 @@ func (i ConfigureIssue) Valid() bool {
 type Configuration struct {
 	Configured, Published, Skipped bool
 	Issue                          ConfigureIssue
+	Code                           int
 }
 
 type RedirectReport struct {

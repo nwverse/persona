@@ -240,9 +240,13 @@ export async function readUpcoming(quiet = false): Promise<void> {
   try {
     const got = await readPages(pages);
     if (mine === readGen) {
+      const now = Date.now();
       const manualGrants = { ...state.manualGrants };
       for (const p of got.providers) {
         if (p.calendar === "ready" || p.grant_pending) delete manualGrants[p.provider];
+      }
+      for (const [k, m] of Object.entries(manualGrants)) {
+        if (m.expiresAt <= now) delete manualGrants[k];
       }
       set({ upcoming: { state: "ready", ...got, pages, more: false }, manualGrants });
     }
@@ -304,6 +308,14 @@ export function askCalendarGrant(provider: string): Promise<string | "manual" | 
       throw e;
     }
   });
+}
+
+/** Drops a stored manual-grant state for `provider` (for example once its authorization link has expired). */
+export function clearManualGrant(provider: string) {
+  if (!(provider in state.manualGrants)) return;
+  const manualGrants = { ...state.manualGrants };
+  delete manualGrants[provider];
+  set({ manualGrants });
 }
 
 function patchProvider(provider: string, patch: Partial<MeetingProviderStatus>) {

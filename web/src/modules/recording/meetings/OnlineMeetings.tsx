@@ -34,7 +34,7 @@ import { Icon } from "../../../ui/icons";
 import { Segmented } from "../../../views/assistant/parts";
 import { ONLINE_MEETINGS, projectOnlineMeetings } from "../../../views/meetings/online-meetings-placements";
 import {
-  askCalendarGrant, book, bookKey, byDay, cancelBooking, cancelJoin, dayTitle, grantKey, hm, assistantHeld, joinNow, leaveJoin, MAX_PAGES,
+  askCalendarGrant, book, bookKey, byDay, cancelBooking, cancelJoin, clearManualGrant, dayTitle, grantKey, hm, assistantHeld, joinNow, leaveJoin, MAX_PAGES,
   MEETINGS_JOIN_FEATURE, meetingsState, PAGE_DAYS, PASSCODE_MAX, pollJoin, providerName, readBookings, readMore, readUpcoming,
   refusalWords, retryJoin, skipBooking, subscribeMeetings, TYPED_KEY, typedStart, WAITING_POLL_MS, whenLabel, type CancelResult,
   type JoinView, type ManualGrant, type MeetingsState,
@@ -193,14 +193,26 @@ function ProviderNotes({ providers }: { providers: MeetingProviderStatus[] }) {
 }
 
 /** Manual callback URL instructions shown when the hub cannot register the OAuth return URL automatically. */
-export function ManualGrantCard({ manual, providerName: name, onContinue, placement, showActions = true, testId = "meetings-grant-manual" }: {
+export function ManualGrantCard({ manual, providerName: name, onContinue, onExpire, onRefresh, busy, placement, showActions = true, testId = "meetings-grant-manual" }: {
   manual: ManualGrant;
   providerName: string;
   onContinue: () => void;
+  onExpire: () => void;
+  onRefresh?: () => void;
+  busy?: boolean;
   placement?: string;
   showActions?: boolean;
   testId?: string;
 }) {
+  useEffect(() => {
+    const left = manual.expiresAt - Date.now();
+    if (left <= 0) {
+      onExpire();
+      return;
+    }
+    const timer = setTimeout(onExpire, left);
+    return () => clearTimeout(timer);
+  }, [manual.expiresAt, onExpire]);
   return (
     <div data-testid={testId} className="flex flex-col gap-2.5 rounded-control bg-field px-3 py-2.5">
       <div className="flex items-start gap-2.5">
@@ -233,6 +245,11 @@ export function ManualGrantCard({ manual, providerName: name, onContinue, placem
               {t("recording.meetings_grant_manual_continue", { provider: name })}
             </Button>
           )}
+          {onRefresh && (
+            <Button tone="quiet" size="sm" icon="retry" busy={busy} testId="meetings-grant-manual-refresh" data-ui-placement={placement} className={TOUCH} onClick={onRefresh}>
+              {t("recording.meetings_grant_manual_refresh")}
+            </Button>
+          )}
         </div>
       )}
     </div>
@@ -254,8 +271,19 @@ function GrantRow({ p, onTap, tapped }: { p: MeetingProviderStatus; onTap: () =>
       toast(refusalWords(e) || t("recording.meetings_grant_failed"), "error");
     }
   };
-  if (manual && !pending) {
-    return <ManualGrantCard manual={manual} providerName={name} onContinue={onTap} placement={ONLINE_MEETINGS} showActions={placed.shown} />;
+  if (manual && manual.expiresAt > Date.now() && !pending) {
+    return (
+      <ManualGrantCard
+        manual={manual}
+        providerName={name}
+        onContinue={onTap}
+        onExpire={() => clearManualGrant(p.provider)}
+        onRefresh={() => void allow()}
+        busy={asking}
+        placement={ONLINE_MEETINGS}
+        showActions={placed.shown}
+      />
+    );
   }
   return (
     <div data-testid="meetings-grant" data-provider={p.provider} data-pending={pending || undefined} className="flex flex-wrap items-center gap-3 rounded-control bg-field px-3 py-2.5">

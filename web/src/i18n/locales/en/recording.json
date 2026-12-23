@@ -495,6 +495,7 @@
   "meetings_grant_manual_console": "Open app settings",
   "meetings_grant_manual_continue": "I’ve added it, open {provider}",
   "meetings_grant_manual_copy": "Copy callback URL",
+  "meetings_grant_manual_refresh": "Get a new link",
   "meetings_calendar_unavailable": "Persona can’t read your {provider} calendar. Paste a meeting link below instead.",
   "meetings_paste_label": "Join or book by link",
   "meetings_paste_placeholder": "Meeting link or number",

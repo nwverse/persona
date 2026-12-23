@@ -362,6 +362,9 @@ func (s *Service) AskOwnerInBrowser(ctx context.Context, ownerOpenID, redirect s
 	defer s.ownerBegin.Unlock()
 	out, err := s.authorizeWith(ctx, larksyncwire.PrimaryBot, redirect, "", ownerOpenID, sets)
 	if err != nil {
+		if errors.Is(err, errUnread) || errors.Is(err, errSettingsSave) {
+			return "", &larksyncwire.Error{Kind: larksyncwire.ErrKindTransient, Op: "settings", Msg: err.Error()}
+		}
 		return "", err
 	}
 	if out.Mode == modeManual {

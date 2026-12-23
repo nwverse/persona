@@ -117,6 +117,7 @@ function useGrant(loaded: Loaded, read: (quiet: boolean) => Promise<void>, readi
     pending, link, manual, asking, opened: opened > 0,
     allow: () => void allow(),
     tapped: () => setOpened((n) => n + 1),
+    clearManual: () => setManual(null),
   };
 }
 
@@ -157,7 +158,15 @@ function CalendarSection({ picked }: { picked: string | null }) {
           <Button tone="quiet" size="sm" icon="retry" testId="lark-calendar-retry" onClick={() => void read(false)}>{t("recording.meet_lark_retry")}</Button>
         </div>
       ) : loaded.up.calendar === "needs_grant" && grant.manual && !grant.pending ? (
-        <ManualGrantCard manual={grant.manual} providerName={t("recording.meetings_provider_feishu")} onContinue={grant.tapped} testId="lark-grant-manual" />
+        <ManualGrantCard
+          manual={grant.manual}
+          providerName={t("recording.meetings_provider_feishu")}
+          onContinue={grant.tapped}
+          onExpire={grant.clearManual}
+          onRefresh={grant.allow}
+          busy={grant.asking}
+          testId="lark-grant-manual"
+        />
       ) : loaded.up.calendar === "needs_grant" ? (
         <div data-testid="lark-grant" data-pending={grant.pending || undefined} className="flex items-center gap-3 rounded-control bg-field px-3 py-2.5">
           <span className="flex size-8 shrink-0 items-center justify-center rounded-full bg-surface text-ink-2 shadow-hairline">

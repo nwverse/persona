@@ -486,6 +486,7 @@
   "meetings_grant_manual_console": "打开应用后台",
   "meetings_grant_manual_continue": "已添加，打开{provider}授权",
   "meetings_grant_manual_copy": "复制回调地址",
+  "meetings_grant_manual_refresh": "重新获取链接",
   "meetings_calendar_unavailable": "Persona 读不到你的{provider}日历，请在下方粘贴会议链接。",
   "meetings_paste_label": "用链接加入或预约",
   "meetings_paste_placeholder": "会议链接或会议号",

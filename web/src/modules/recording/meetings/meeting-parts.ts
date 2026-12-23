@@ -102,22 +102,26 @@ export function calendarGrantRedirect(provider?: string): string | undefined {
   return oauthRedirectURI();
 }
 
+/** How long a manual calendar-grant authorization URL stays valid on the hub (matching larksync authFor). */
+export const MANUAL_GRANT_TTL_MS = 10 * 60_000;
+
 /** When the hub cannot register the OAuth return URL automatically (for example, the app lacks
  *  application:application:patch), the owner adds `redirectURI` in `consoleURL` before opening `authorizeURL`. */
 export interface ManualGrant {
   readonly redirectURI: string;
   readonly consoleURL?: string;
   readonly authorizeURL?: string;
+  readonly expiresAt: number;
 }
 
 /** Parses a manual-redirect refusal body from POST …/calendar-grant, or null when the refusal is not one. */
 export function parseManualGrant(e: unknown): ManualGrant | null {
   if (!(e instanceof ApiError) || e.body?.manual !== true || typeof e.body?.redirect_uri !== "string") return null;
-  const redirectURI = safeWebURL(e.body.redirect_uri, true);
+  const redirectURI = safeWebURL(e.body.redirect_uri, false);
   if (!redirectURI) return null;
   const consoleURL = typeof e.body.console_url === "string" ? safeWebURL(e.body.console_url, true) : undefined;
   const authorizeURL = typeof e.body.authorize_url === "string" ? safeWebURL(e.body.authorize_url, true) : undefined;
-  return { redirectURI, ...(consoleURL ? { consoleURL } : {}), ...(authorizeURL ? { authorizeURL } : {}) };
+  return { redirectURI, ...(consoleURL ? { consoleURL } : {}), ...(authorizeURL ? { authorizeURL } : {}), expiresAt: Date.now() + MANUAL_GRANT_TTL_MS };
 }
 
 /** Polls a waiting join every `intervalMs` while visible (and immediately on visibility return or stale readAt). */
