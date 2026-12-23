@@ -30,12 +30,25 @@ type DurableSourceRef struct {
 	Day            string         `json:"day,omitempty"`
 	Digest         string         `json:"digest"`
 	ObservedAt     time.Time      `json:"observed_at"`
+	// Kind distinguishes chat archive segments from explicit owner remembers. Empty means chat, the original shape.
+	Kind string `json:"kind,omitempty"`
+	// DocID and Revision locate a memory_remember document. Chat refs leave them empty.
+	DocID    string `json:"doc_id,omitempty"`
+	Revision int64  `json:"revision,omitempty"`
 }
 
 func (r DurableSourceRef) Equal(other DurableSourceRef) bool {
 	return r.SourceID == other.SourceID && r.SourceRevision == other.SourceRevision && r.SourceEpoch == other.SourceEpoch &&
-		r.ChatID == other.ChatID && r.Day == other.Day && r.Digest == other.Digest && r.ObservedAt.Equal(other.ObservedAt)
+		r.ChatID == other.ChatID && r.Day == other.Day && r.Digest == other.Digest && r.ObservedAt.Equal(other.ObservedAt) &&
+		r.Kind == other.Kind && r.DocID == other.DocID && r.Revision == other.Revision
 }
+
+const (
+	// DurableSourceChat is the original immutable chat archive segment kind.
+	DurableSourceChat = "chat"
+	// SourceRemember is an explicit owner memory document. Its revision increases with each user-visible edit.
+	SourceRemember = "memory_remember"
+)
 
 type SourceEventKind string
 

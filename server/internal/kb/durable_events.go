@@ -53,6 +53,11 @@ func chatSourceBytes(c *Chat) []byte {
 }
 
 func sourceEventID(ref kbwire.DurableSourceRef) kbwire.SourceEventID {
+	if ref.Kind == kbwire.SourceRemember {
+		raw, _ := json.Marshal([]string{ref.Kind, ref.DocID, string(ref.SourceEpoch), string(ref.SourceRevision)})
+		return kbwire.SourceEventID(sourceDigest(raw))
+	}
+	// Keep the original chat identity byte-for-byte: existing receipts and source epochs survive an upgrade.
 	raw, _ := json.Marshal([]string{string(ref.SourceID), string(ref.SourceEpoch), string(ref.SourceRevision)})
 	return kbwire.SourceEventID(sourceDigest(raw))
 }

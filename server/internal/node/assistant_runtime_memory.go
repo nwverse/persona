@@ -51,10 +51,25 @@ func (n *Node) sessionAllowsMemoryTools(session string) (string, bool) {
 		return "", false
 	}
 	cwd := n.recordedRuntimeSessionCwd(session)
-	if cwd == "" || !identity.IsAssistantDir(filepath.Clean(cwd)) || (oneMemory(cwd) && n.assistantLark(context.Background()).AutoMemoryOff) {
+	if cwd == "" || !identity.IsAssistantDir(filepath.Clean(cwd)) || n.localMemoryOff(context.Background(), cwd) {
 		return "", false
 	}
 	return cwd, true
+}
+
+// localMemoryOff applies both the owner's assistant.auto_memory switch and the primary writer policy. The hub also
+// folds the primary state into AutoMemoryOff for older nodes; current nodes read either field so a direct policy
+// snapshot cannot accidentally re-enable dual writes.
+func (n *Node) localMemoryOff(ctx context.Context, cwd string) bool {
+	if !oneMemory(cwd) {
+		return false
+	}
+	cfg := n.assistantLark(ctx)
+	return cfg.AutoMemoryOff || cfg.PrimaryMemoryWriter
+}
+
+func (n *Node) primaryMemoryWriter(ctx context.Context) bool {
+	return n.assistantLark(ctx).PrimaryMemoryWriter
 }
 
 func (n *Node) memoryTools() []proto.Tool {

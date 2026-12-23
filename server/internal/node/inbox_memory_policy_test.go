@@ -649,3 +649,120 @@ func TestInboxBuiltinAgyDeniesSharedMemoryWithoutApprovalCard(t *testing.T) {
 		t.Errorf("ordinary built-in agy context lost shared memory instructions:\n%s", ordCtx)
 	}
 }
+
+// A configured primary memory writer must disable Claude Code's native auto-memory exactly like the explicit
+// assistant.auto_memory=false policy: no autoMemoryDirectory and CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 in the generated
+// settings. Without either signal the historical shared directory stays.
+func TestPrimaryMemoryWriterDisablesClaudeAutoMemory(t *testing.T) {
+	n := newOneMemoryNode(t)
+	writeNote(t, n.shared, "owner-pref.md", "Owner prefers concise summaries.\n", time.Time{})
+	n.state.put("primary-claude", sessionState{Launcher: "claude", Cwd: n.cwd, Origin: "user", OriginKnown: true})
+	n.state.put("default-claude", sessionState{Launcher: "claude", Cwd: n.cwd, Origin: "user", OriginKnown: true})
+	n.setPolicy(proto.AssistantLark{PrimaryMemoryWriter: true}, time.Now())
+
+	path, err := n.assistantCompactionSettings("primary-claude", n.cwd, "", assistantCompaction{profile: n.privateProfile})
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings, err := readLauncherSettings(path, n.cwd, n.home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, has := settings["autoMemoryDirectory"]; has {
+		t.Fatalf("primary writer settings kept autoMemoryDirectory: %v", settings["autoMemoryDirectory"])
+	}
+	env, _ := settings["env"].(map[string]any)
+	if env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] != "1" {
+		t.Fatalf("primary writer settings env = %v, want disable=1", env)
+	}
+	if got := n.conversationMemoryDir("primary-claude", n.cwd); got != "" {
+		t.Fatalf("conversationMemoryDir with primary writer = %q, want empty", got)
+	}
+	if !n.localMemoryOff(context.Background(), n.cwd) {
+		t.Fatal("localMemoryOff = false with PrimaryMemoryWriter")
+	}
+
+	n.setPolicy(proto.AssistantLark{}, time.Now())
+	defPath, err := n.assistantCompactionSettings("default-claude", n.cwd, "", assistantCompaction{profile: n.privateProfile})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defSettings, err := readLauncherSettings(defPath, n.cwd, n.home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := defSettings["autoMemoryDirectory"].(string); got != n.shared {
+		t.Fatalf("default autoMemoryDirectory = %q, want %q", got, n.shared)
+	}
+	defEnv, _ := defSettings["env"].(map[string]any)
+	if defEnv["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] == "1" {
+		t.Fatalf("default settings unexpectedly disabled auto memory: %v", defEnv)
+	}
+	if n.localMemoryOff(context.Background(), n.cwd) {
+		t.Fatal("localMemoryOff = true with the default policy")
+	}
+}
+
+func TestAutoMemoryOffStillDisablesClaudeAutoMemory(t *testing.T) {
+	n := newOneMemoryNode(t)
+	n.state.put("off-claude", sessionState{Launcher: "claude", Cwd: n.cwd, Origin: "user", OriginKnown: true})
+	n.setPolicy(proto.AssistantLark{AutoMemoryOff: true}, time.Now())
+	if !n.localMemoryOff(context.Background(), n.cwd) {
+		t.Fatal("localMemoryOff = false with AutoMemoryOff")
+	}
+	path, err := n.assistantCompactionSettings("off-claude", n.cwd, "", assistantCompaction{profile: n.privateProfile})
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings, err := readLauncherSettings(path, n.cwd, n.home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, has := settings["autoMemoryDirectory"]; has {
+		t.Fatalf("AutoMemoryOff kept autoMemoryDirectory: %v", settings["autoMemoryDirectory"])
+	}
+}
+
+func TestPrimaryWriterCodexAndRuntimeGuidance(t *testing.T) {
+	n := newOneMemoryNode(t)
+	n.setPolicy(proto.AssistantLark{PrimaryMemoryWriter: true}, time.Now())
+	prompt := codexMemoryPrompt(n.shared, true)
+	if !strings.Contains(prompt, "memory_remember") || strings.Contains(prompt, "Create a file") {
+		t.Fatalf("codex primary prompt missing unified write guidance:\n%s", prompt)
+	}
+	if !strings.Contains(prompt, "Do not create, edit or delete local") {
+		t.Fatalf("codex primary prompt does not forbid local writes:\n%s", prompt)
+	}
+	inst := n.runtimeInstructionsWithTools(n.cwd, n.shared, false)
+	if !strings.Contains(inst, "memory_remember") || strings.Contains(inst, "record it:") {
+		t.Fatalf("runtime primary instructions missing unified guidance:\n%s", inst)
+	}
+
+	n.setPolicy(proto.AssistantLark{}, time.Now())
+	def := codexMemoryPrompt(n.shared, false)
+	if !strings.Contains(def, "Create a file") || strings.Contains(def, "memory_remember") {
+		t.Fatalf("default codex prompt changed unexpectedly:\n%s", def)
+	}
+}
+
+func TestPrimaryWriterStripsBaseAutoMemoryDirectory(t *testing.T) {
+	n := newOneMemoryNode(t)
+	n.state.put("base-claude", sessionState{Launcher: "claude", Cwd: n.cwd, Origin: "user", OriginKnown: true})
+	n.setPolicy(proto.AssistantLark{PrimaryMemoryWriter: true}, time.Now())
+	base := filepath.Join(t.TempDir(), "base.json")
+	raw, _ := json.Marshal(map[string]any{"autoMemoryDirectory": "/some/other/memory"})
+	if err := os.WriteFile(base, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	path, err := n.assistantCompactionSettings("base-claude", n.cwd, base, assistantCompaction{profile: n.privateProfile})
+	if err != nil {
+		t.Fatal(err)
+	}
+	settings, err := readLauncherSettings(path, n.cwd, n.home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, has := settings["autoMemoryDirectory"]; has {
+		t.Fatalf("base autoMemoryDirectory survived primary-writer strip: %v", settings)
+	}
+}

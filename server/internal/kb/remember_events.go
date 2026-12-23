@@ -1,0 +1,62 @@
+package kb
+
+import (
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/kbwire"
+)
+
+// PublishRemember records the current document revision for the primary memory writer. The document itself is the
+// durable source; the receipt carries only its identity and content digest. Calling it again for an unchanged
+// revision is idempotent. The caller commits PutUserDoc first.
+func (e *Engine) PublishRemember(docID string) error {
+	item, ok := e.Store.Item(KindDoc, docID)
+	if !ok || !IsUserRemember(item) {
+		return ErrNotFound
+	}
+	if item.Revision <= 0 {
+		return errors.New("memory_remember document has no revision")
+	}
+	body := []byte(item.Content)
+	if len(body) == 0 || len(body) > kbwire.RetainContentMost {
+		return errors.New("memory_remember document body is empty or too large")
+	}
+	at := item.ModifiedAt.UTC()
+	if at.IsZero() {
+		at = time.Now().UTC()
+	}
+	revision := fmt.Sprintf("%020d", item.Revision)
+	ref := kbwire.DurableSourceRef{
+		Kind: kbwire.SourceRemember, DocID: item.ID, Revision: item.Revision,
+		SourceID: kbwire.SourceID("remember-" + item.ID), SourceRevision: kbwire.SourceRevision(revision),
+		// Document revisions are monotonic for this id; the epoch stays stable so the provider upserts the same
+		// source identity. A deleted and recreated id is refused by the remember tool's ownership check.
+		SourceEpoch: "remember", Digest: sourceDigest(body), ObservedAt: at,
+	}
+	return e.Store.publishSourceEvent(kbwire.DurableEvent{
+		EventID: sourceEventID(ref), Kind: kbwire.SourceUpdated, ObservedAt: at,
+		SourceRefs: []kbwire.DurableSourceRef{ref},
+	})
+}
+
+// ReadRememberRef reloads and verifies an explicit remember source. A changed revision is superseded: the next event
+// carries the newer body and revision. Categories come from the document's monotonic sensitive tagging.
+func (s *Store) ReadRememberRef(ref kbwire.DurableSourceRef) (*Item, []byte, kbwire.SourceAvailability, error) {
+	if ref.Kind != kbwire.SourceRemember || ref.DocID == "" || ref.Revision <= 0 || SafeID(ref.DocID) != ref.DocID || ref.Digest == "" {
+		return nil, nil, kbwire.SourceUnverified, nil
+	}
+	if known, err := s.hasSourceRef(ref); !known || err != nil {
+		return nil, nil, kbwire.SourceUnverified, err
+	}
+	item, ok := s.Item(KindDoc, ref.DocID)
+	if !ok || !IsUserRemember(item) {
+		return item, nil, kbwire.SourceUnavailable, nil
+	}
+	body := []byte(item.Content)
+	if item.Revision != ref.Revision || sourceDigest(body) != ref.Digest {
+		return item, body, kbwire.SourceSuperseded, nil
+	}
+	return item, body, kbwire.SourceAvailable, nil
+}

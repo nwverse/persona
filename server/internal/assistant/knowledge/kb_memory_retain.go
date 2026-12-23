@@ -33,6 +33,12 @@ func (c *Component) BindExtensions(host any) {
 	c.memoryRetainer, _ = host.(MemoryRetainer)
 }
 
+// MemoryRetainConfigured reports whether the owner enabled the authorized primary writer. Prompt and node policy use
+// the same grant as the retain lane, so merely installing a memory source does not disable local memory.
+func (c *Component) MemoryRetainConfigured() bool {
+	return c != nil && c.memoryRetainer != nil && c.memoryRetainer.MemoryRetainConfigured()
+}
+
 type retainCheckpointStore interface {
 	KBRetainCheckpoint(context.Context, kbwire.EventStreamID, kbwire.EventConsumer) (kbwire.RetainCheckpoint, error)
 	SaveKBRetainProgress(context.Context, kbwire.EventStreamID, kbwire.EventConsumer, kbwire.RetainCheckpoint, kbwire.RetainProgress) error
@@ -149,6 +155,9 @@ func retainRetryDelay(attempt int) time.Duration {
 }
 
 func (c *Component) retainMaterial(ctx context.Context, e *kb.Engine, consumer kbwire.EventConsumer, ref kbwire.DurableSourceRef, pending *kbwire.RetainPending) (*kbwire.RetainMaterial, error) {
+	if ref.Kind == kbwire.SourceRemember {
+		return c.retainRememberMaterial(ctx, e, consumer, ref, pending)
+	}
 	chat, raw, status, err := e.Store.ReadSourceRef(ref)
 	if err != nil {
 		return nil, err
@@ -203,6 +212,64 @@ func (c *Component) retainMaterial(ctx context.Context, e *kb.Engine, consumer k
 		return nil, nil
 	}
 	return &kbwire.RetainMaterial{Ref: ref, ArchiveSource: chat.Source, Connector: chat.Connector, Categories: cats, Content: string(raw)}, nil
+}
+
+func (c *Component) retainRememberMaterial(ctx context.Context, e *kb.Engine, consumer kbwire.EventConsumer, ref kbwire.DurableSourceRef, pending *kbwire.RetainPending) (*kbwire.RetainMaterial, error) {
+	item, raw, status, err := e.Store.ReadRememberRef(ref)
+	if err != nil {
+		return nil, err
+	}
+	switch status {
+	case kbwire.SourceUnavailable:
+		return nil, nil // Deleted, reowned or superseded by a newer document revision.
+	case kbwire.SourceSuperseded:
+		if pending == nil {
+			return nil, nil
+		}
+	case kbwire.SourceAvailable:
+	default:
+		return nil, kbwire.ErrSourceEventGap
+	}
+	var stored []string
+	if item != nil {
+		stored = item.SensitiveCategories
+	}
+	cats := make([]string, 0, len(stored))
+	for _, category := range stored {
+		category = strings.ToLower(strings.TrimSpace(category))
+		if !kbwire.IsSensitiveCategory(category) {
+			return nil, nil
+		}
+		cats = append(cats, category)
+	}
+	slices.Sort(cats)
+	cats = slices.Compact(cats)
+	allowed, err := c.memoryRetainer.MemoryRetainAllowed(ctx, consumer, cats)
+	if err != nil || !allowed {
+		return nil, err
+	}
+	if pending != nil {
+		if !pending.Ref.Equal(ref) || pending.ArchiveSource != kbwire.SourceRemember {
+			return nil, errRetainChanged
+		}
+		if !slices.Equal(pending.Categories, cats) {
+			return nil, nil
+		}
+		content, ok, err := recoverRetainContent(pending, raw)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return nil, nil
+		}
+		material := pending.RetainMaterial
+		material.Content = content
+		return &material, nil
+	}
+	if len(raw) > kbwire.RetainContentMost || !utf8.Valid(raw) || strings.TrimSpace(string(raw)) == "" {
+		return nil, nil
+	}
+	return &kbwire.RetainMaterial{Ref: ref, ArchiveSource: kbwire.SourceRemember, Categories: cats, Content: string(raw)}, nil
 }
 
 func pendingRetainMaterial(material kbwire.RetainMaterial) *kbwire.RetainPending {

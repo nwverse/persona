@@ -93,8 +93,9 @@ func realPathIn(p string, pass *codexListPass) string {
 // codexMemoryPrompt tells Codex about the assistant's memory: the same directory and format as Claude Code's
 // auto-memory for the assistant's directory (memory.go), so both agents read and write one memory and the app's
 // "Memory" page shows it whichever runs. The index (MEMORY.md) goes in as it is now; the files are read when needed.
-func codexMemoryPrompt(dir string) string {
-	m := prompts.CodexMemory{Dir: dir}
+func codexMemoryPrompt(dir string, primary ...bool) string {
+	writer := len(primary) > 0 && primary[0]
+	m := prompts.CodexMemory{Dir: dir, PrimaryMemoryWriter: writer}
 	index, _ := os.ReadFile(filepath.Join(dir, "MEMORY.md"))
 	if len(index) > 24*1024 {
 		m.Index, m.Truncated = strings.TrimLeftFunc(string(index[:24*1024]), unicode.IsSpace), true

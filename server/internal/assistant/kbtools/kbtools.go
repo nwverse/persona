@@ -207,6 +207,8 @@ func (c *Component) Tool(ctx context.Context, name string, args json.RawMessage)
 		)
 	case "kb_relations":
 		return c.relationTool(ctx, e, args)
+	case "memory_remember":
+		return c.remember(ctx, e, args)
 	case "kb_update":
 		if e.Store.ReadOnly() {
 			return "", kb.ErrReadOnly

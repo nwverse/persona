@@ -31,8 +31,18 @@ func (d *DB) AppendKBDurableEvents(ctx context.Context, stream kbwire.EventStrea
 				return errors.New("invalid source event revision")
 			}
 			for _, r := range event.SourceRefs {
-				if r.SourceID != ref.SourceID || r.SourceRevision != ref.SourceRevision || r.SourceEpoch != ref.SourceEpoch || r.Digest == "" || r.ChatID == "" {
+				if r.SourceID != ref.SourceID || r.SourceRevision != ref.SourceRevision || r.SourceEpoch != ref.SourceEpoch || r.Digest == "" {
 					return errors.New("inconsistent source event references")
+				}
+				switch r.Kind {
+				case kbwire.SourceRemember:
+					if r.DocID == "" || r.Revision <= 0 {
+						return errors.New("invalid remember source reference")
+					}
+				default:
+					if r.ChatID == "" {
+						return errors.New("invalid chat source reference")
+					}
 				}
 			}
 			refs, err := json.Marshal(event.SourceRefs)
