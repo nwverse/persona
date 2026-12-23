@@ -68,6 +68,8 @@ func (h *Manager) Run(ctx context.Context) error {
 	}
 	defer close(h.stopped)
 	h.ctx = ctx
+	h.starting.Store(true)
+	defer h.starting.Store(false)
 	h.refreshLocalDRQuarantine(ctx)
 	h.roleMemberApplied.Store(h.isMember())
 	h.startMail()
@@ -131,6 +133,7 @@ func (h *Manager) publishReady() {
 	h.syncGitHubConnector()
 	h.syncMailConnector()
 	close(h.started)
+	h.starting.Store(false)
 	h.tracksChanged()
 }
 
@@ -846,7 +849,7 @@ func (h *Manager) AppCall(ctx context.Context, p assistantwire.AppCall) (result 
 	default:
 		return nil, false, nil
 	}
-	if !h.startedNow() {
+	if !h.startedNow() && !h.waitChannelListStartup(ctx, p) {
 		return nil, true, errAssistantOffline
 	}
 	handled, failure = true, errAssistantOffline
