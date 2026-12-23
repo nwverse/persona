@@ -124,6 +124,7 @@ internal class SpatialConnectionCoordinator(
     private val worktreesCoordinator: SpatialWorktreesCoordinator? = null,
     private val swarmBoardCoordinator: SpatialSwarmBoardCoordinator,
     private val machineMetricsCoordinator: SpatialMachineMetricsCoordinator,
+    private val machineManagementCoordinator: SpatialMachineManagementCoordinator? = null,
     private val serverSettingsCoordinator: SpatialServerSettingsCoordinator,
     private val messageSendCoordinator: SpatialMessageSendCoordinator,
     private val sessionStreamCoordinator: SpatialSessionStreamCoordinator,
@@ -1130,6 +1131,7 @@ internal class SpatialConnectionCoordinator(
                             personalTodoSectionsLoadedManagers = setOf(""),
                         ),
                         machineTelemetry = SpatialMachineTelemetryState(hubGeneration = demoGen),
+                        machineManagement = SpatialMachineManagementState(hubGeneration = demoGen),
                         knowledge = SpatialKnowledgeWriteModel.demoEntries(KnowledgeKind.Projects).let { demoProjects ->
                             SpatialKnowledgeState(
                                 selectedKind = KnowledgeKind.Projects,
@@ -1210,6 +1212,7 @@ internal class SpatialConnectionCoordinator(
                     workspaceMode = WorkspaceMode.Unpaired,
                     swarmBoard = SpatialSwarmBoardState(hubGeneration = runtime.lifecycleGen),
                     machineTelemetry = SpatialMachineTelemetryState(hubGeneration = runtime.lifecycleGen),
+                    machineManagement = SpatialMachineManagementState(hubGeneration = runtime.lifecycleGen),
                     serverSettings = SpatialServerSettingsState(hubGeneration = runtime.lifecycleGen),
                     assistantThreads = SpatialAssistantThreadsState(hubGeneration = runtime.lifecycleGen),
                     assistantMemory = SpatialAssistantMemoryState(hubGeneration = runtime.lifecycleGen),
@@ -1469,6 +1472,7 @@ internal class SpatialConnectionCoordinator(
                     workspaceMode = WorkspaceMode.Unpaired,
                     swarmBoard = SpatialSwarmBoardState(hubGeneration = runtime.lifecycleGen),
                     machineTelemetry = SpatialMachineTelemetryState(hubGeneration = runtime.lifecycleGen),
+                    machineManagement = SpatialMachineManagementState(hubGeneration = runtime.lifecycleGen),
                     serverSettings = SpatialServerSettingsState(hubGeneration = runtime.lifecycleGen),
                     assistantThreads = SpatialAssistantThreadsState(hubGeneration = runtime.lifecycleGen),
                     assistantMemory = SpatialAssistantMemoryState(hubGeneration = runtime.lifecycleGen),
@@ -1659,6 +1663,7 @@ internal class SpatialConnectionCoordinator(
                 remoteScreenFocusEpoch = runtime.remoteScreenFocusEpoch,
                 swarmBoard = SpatialSwarmBoardState(hubGeneration = hubGen),
                 machineTelemetry = SpatialMachineTelemetryState(hubGeneration = hubGen),
+                machineManagement = SpatialMachineManagementState(hubGeneration = hubGen),
                 serverSettings = SpatialServerSettingsState(hubGeneration = hubGen),
             )
         }
@@ -1851,6 +1856,9 @@ internal class SpatialConnectionCoordinator(
                 (updated.subwindowMode != current.subwindowMode || previousKey != nextReviewerKey)
             departedReviewerKey = previousKey?.takeIf { reviewerChanged && it != nextReviewerKey }
             updated
+        }
+        if (machines != null) {
+            machineManagementCoordinator?.onMachinesUpdatedLocked(runtime.lifecycleGen, machines)
         }
         val departed = departedReviewerKey?.let { sessionStreamCoordinator.buildCleanupDeltaLocked(listOf(it)) }
         val promotedTerminals = if (sessions != null) {
@@ -2220,6 +2228,7 @@ internal class SpatialConnectionCoordinator(
         worktreesCoordinator?.clearLocked()
         swarmBoardCoordinator.clearLocked()
         machineMetricsCoordinator.clearLocked()
+        machineManagementCoordinator?.clearLocked()
         serverSettingsCoordinator.clearLocked()
         state.update {
             it.copy(
@@ -2256,6 +2265,7 @@ internal class SpatialConnectionCoordinator(
                 worktrees = SpatialWorktreesState(),
                 swarmBoard = SpatialSwarmBoardState(hubGeneration = runtime.lifecycleGen),
                 machineTelemetry = SpatialMachineTelemetryState(hubGeneration = runtime.lifecycleGen),
+                machineManagement = SpatialMachineManagementState(hubGeneration = runtime.lifecycleGen),
                 activeDeskPreset = null,
                 customDeskPresets = emptyList(),
                 activeCustomDeskPresetId = null,

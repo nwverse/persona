@@ -624,6 +624,28 @@ class SpatialAppController(
         activeHubUrlLocked = { runtime.activeHubUrl },
     )
 
+    private val machineManagementCoordinator: SpatialMachineManagementCoordinator = SpatialMachineManagementCoordinator(
+        hubStorageLock = runtime.hubStorageLock,
+        state = _state,
+        defaultScope = scope,
+        currentGenLocked = { runtime.lifecycleGen },
+        activeScopeLocked = { runtime.hubCoroutineScope },
+        activeLiveConnectionLocked = { runtime.activeLiveConnection },
+        activeDemoHubLocked = { runtime.activeDemoHub },
+        currentMachinesEventSeqLocked = { runtime.machinesEventSeq },
+        onReconcileMachinesLocked = runtime::reconcileMachinesForRemoteScreenLocked,
+        onMachinesChanged = { hubGen ->
+            if (runtime.isCurrentHubGen(hubGen)) {
+                val testOverride = snapshotRefreshOverrideForTest
+                if (testOverride != null) {
+                    testOverride(hubGen, null)
+                } else {
+                    connectionCoordinator.requestLiveSnapshotRefresh(hubGen, null)
+                }
+            }
+        },
+    )
+
     private val starredMessagesCoordinator = SpatialStarredMessagesCoordinator(
         hubStorageLock = runtime.hubStorageLock,
         state = _state,
@@ -1040,6 +1062,7 @@ class SpatialAppController(
                 assistantGovernanceCoordinator.refreshForExtensionOperation(expectedHubGen = hubGen)
             }
         },
+        onMachinesUpdatedLocked = machineManagementCoordinator::onMachinesUpdatedLocked,
         onReconcileSessionsLocked = { incoming, complete, machineId ->
             agentModesCoordinator.reconcileSessionsLocked(incoming, complete, machineId)
             agentLifecycleCoordinator.reconcileSessionsLocked(incoming, complete, machineId)
@@ -1176,6 +1199,7 @@ class SpatialAppController(
         worktreesCoordinator = worktreesCoordinator,
         swarmBoardCoordinator = swarmBoardCoordinator,
         machineMetricsCoordinator = machineMetricsCoordinator,
+        machineManagementCoordinator = machineManagementCoordinator,
         serverSettingsCoordinator = serverSettingsCoordinator,
         messageSendCoordinator = messageSendCoordinator,
         sessionStreamCoordinator = sessionStreamCoordinator,
@@ -3508,6 +3532,67 @@ class SpatialAppController(
 
     fun reconcileDeleteWorktree(target: SpatialWorktreeTarget, expectedHubGen: Long? = null) =
         worktreesCoordinator.reconcileDeleteWorktree(target, expectedHubGen)
+
+    // ---- Native Machine Management (Wave 45) ----
+
+    internal var machineManagementWireOverrideForTest: SpatialMachineManagementWire?
+        get() = machineManagementCoordinator.wireOverride
+        set(value) { machineManagementCoordinator.wireOverride = value }
+
+    internal suspend fun awaitMachineManagementJobsForTest() =
+        machineManagementCoordinator.awaitActiveJobsForTest()
+
+    fun loadMachineRuntime(machineId: String, forceRefresh: Boolean = false, expectedHubGen: Long? = null) =
+        machineManagementCoordinator.loadMachineRuntime(machineId, forceRefresh, expectedHubGen)
+
+    fun startMachineHerdr(machineId: String, expectedHubGen: Long? = null) =
+        machineManagementCoordinator.startHerdr(machineId, expectedHubGen)
+
+    fun loadMachineLauncherQuota(
+        machineId: String,
+        launcherName: String,
+        forceRefresh: Boolean = false,
+        expectedHubGen: Long? = null,
+    ) = machineManagementCoordinator.loadLauncherQuota(machineId, launcherName, forceRefresh, expectedHubGen)
+
+    fun toggleGatewayQuotas(expectedHubGen: Long? = null) =
+        machineManagementCoordinator.toggleGatewayQuotas(expectedHubGen)
+
+    fun refreshGatewayQuotas(forceRefresh: Boolean = true, expectedHubGen: Long? = null) =
+        machineManagementCoordinator.refreshGatewayQuotas(forceRefresh, expectedHubGen)
+
+    fun reconnectMachine(machineId: String, expectedHubGen: Long? = null) =
+        machineManagementCoordinator.reconnectMachine(machineId, expectedHubGen)
+
+    fun deployMachine(machineId: String, expectedHubGen: Long? = null) =
+        machineManagementCoordinator.deployMachine(machineId, expectedHubGen)
+
+    fun openRenameMachine(machineId: String, expectedHubGen: Long? = null) =
+        machineManagementCoordinator.openRename(machineId, expectedHubGen)
+
+    fun updateRenameMachineDraft(machineId: String, draftName: String, expectedHubGen: Long? = null) =
+        machineManagementCoordinator.updateRenameDraft(machineId, draftName, expectedHubGen)
+
+    fun closeRenameMachine(expectedHubGen: Long? = null) =
+        machineManagementCoordinator.closeRename(expectedHubGen)
+
+    fun submitRenameMachine(machineId: String, overrideName: String? = null, expectedHubGen: Long? = null) =
+        machineManagementCoordinator.submitRename(machineId, overrideName, expectedHubGen)
+
+    fun openRemoveMachineConfirm(machineId: String, expectedHubGen: Long? = null) =
+        machineManagementCoordinator.openRemoveConfirm(machineId, expectedHubGen)
+
+    fun closeRemoveMachineConfirm(expectedHubGen: Long? = null) =
+        machineManagementCoordinator.closeRemoveConfirm(expectedHubGen)
+
+    fun confirmRemoveMachine(machineId: String, confirmToken: Long, expectedHubGen: Long? = null) =
+        machineManagementCoordinator.confirmRemove(machineId, confirmToken, expectedHubGen)
+
+    fun dismissMachineManagementFeedback(machineId: String, expectedHubGen: Long? = null) =
+        machineManagementCoordinator.dismissMachineFeedback(machineId, expectedHubGen)
+
+    fun dismissGlobalMachineManagementFeedback(expectedHubGen: Long? = null) =
+        machineManagementCoordinator.dismissGlobalFeedback(expectedHubGen)
 
     internal var terminalPanesOverrideForTest: persona.core.contracts.api.TerminalPanes?
         get() = terminalPanesCoordinator.terminalPanesOverride

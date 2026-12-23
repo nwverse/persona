@@ -65,6 +65,7 @@ internal class SpatialServerEventDispatcher(
     private val onHubUpdateEvent: (update: persona.core.contracts.api.HubUpdateStatus, redacted: Boolean, hubGen: Long) -> Unit,
     private val onManagersEvent: (hubGen: Long) -> Unit = {},
     private val onExtensionOperationEvent: (event: persona.core.contracts.ExtensionOperationEvent, hubGen: Long) -> Unit = { _, _ -> },
+    private val onMachinesUpdatedLocked: (hubGen: Long, machines: List<persona.core.contracts.Machine>) -> Unit = { _, _ -> },
     private val onReconcileSessionsLocked: (incoming: List<Session>, complete: Boolean, machineId: String?) -> List<SessionKey>,
     private val onReconcileModelsAfterSessionsMergedLocked: (incoming: List<Session>, removedKeys: List<SessionKey>) -> Unit = { _, _ -> },
     private val onVisibilityChanged: () -> Unit,
@@ -167,6 +168,7 @@ internal class SpatialServerEventDispatcher(
                 state.update { current ->
                     runtime.reconcileMachinesForRemoteScreenLocked(current, event.machines)
                 }
+                onMachinesUpdatedLocked(hubGen, event.machines)
             }
             is SessionsEvent -> {
                 var assistantManagerChanged = false

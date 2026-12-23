@@ -210,6 +210,58 @@ private fun CockpitContent(
             onReconcileDelete = { target -> controller.reconcileDeleteWorktree(target, expectedHubGen = hubGen) },
         )
     }
+    val machineManagementCallbacks = remember(controller, hubGen) {
+        MachineManagementCallbacks(
+            onLoadRuntime = { machineId, force ->
+                controller.loadMachineRuntime(machineId, forceRefresh = force, expectedHubGen = hubGen)
+            },
+            onStartHerdr = { machineId ->
+                controller.startMachineHerdr(machineId, expectedHubGen = hubGen)
+            },
+            onLoadLauncherQuota = { machineId, name, force ->
+                controller.loadMachineLauncherQuota(machineId, name, forceRefresh = force, expectedHubGen = hubGen)
+            },
+            onToggleGatewayQuotas = {
+                controller.toggleGatewayQuotas(expectedHubGen = hubGen)
+            },
+            onRefreshGatewayQuotas = {
+                controller.refreshGatewayQuotas(forceRefresh = true, expectedHubGen = hubGen)
+            },
+            onReconnect = { machineId ->
+                controller.reconnectMachine(machineId, expectedHubGen = hubGen)
+            },
+            onDeploy = { machineId ->
+                controller.deployMachine(machineId, expectedHubGen = hubGen)
+            },
+            onOpenRename = { machineId ->
+                controller.openRenameMachine(machineId, expectedHubGen = hubGen)
+            },
+            onUpdateRenameDraft = { machineId, draftName ->
+                controller.updateRenameMachineDraft(machineId, draftName, expectedHubGen = hubGen)
+            },
+            onCloseRename = {
+                controller.closeRenameMachine(expectedHubGen = hubGen)
+            },
+            onSubmitRename = { machineId, overrideName ->
+                controller.submitRenameMachine(machineId, overrideName = overrideName, expectedHubGen = hubGen)
+            },
+            onOpenRemoveConfirm = { machineId ->
+                controller.openRemoveMachineConfirm(machineId, expectedHubGen = hubGen)
+            },
+            onCloseRemoveConfirm = {
+                controller.closeRemoveMachineConfirm(expectedHubGen = hubGen)
+            },
+            onConfirmRemove = { machineId, token ->
+                controller.confirmRemoveMachine(machineId, confirmToken = token, expectedHubGen = hubGen)
+            },
+            onDismissMachineFeedback = { machineId ->
+                controller.dismissMachineManagementFeedback(machineId, expectedHubGen = hubGen)
+            },
+            onDismissGlobalFeedback = {
+                controller.dismissGlobalMachineManagementFeedback(expectedHubGen = hubGen)
+            },
+        )
+    }
     val knowledgeCallbacks = remember(controller, hubGen) {
         KnowledgeWorkbenchCallbacks(
             onSelectKind = { kind -> controller.selectKnowledgeKind(kind, expectedHubGen = hubGen) },
@@ -1218,6 +1270,7 @@ private fun CockpitContent(
                                         },
                                         terminalPaneCallbacks = terminalPaneCallbacks,
                                         worktreeCallbacks = worktreeCallbacks,
+                                        machineManagementCallbacks = machineManagementCallbacks,
                                         knowledgeCallbacks = knowledgeCallbacks,
                                         extensionsCallbacks = extensionsCallbacks,
                                         extensionMarketsCallbacks = extensionMarketsCallbacks,

@@ -49,6 +49,7 @@ internal fun SpatialMachinesWorkbench(
     onStartQuickAgentOnMachine: (machineId: String) -> Unit,
     terminalPaneCallbacks: TerminalPaneCallbacks = TerminalPaneCallbacks(),
     worktreeCallbacks: WorktreeManagerCallbacks = WorktreeManagerCallbacks(),
+    machineManagementCallbacks: MachineManagementCallbacks = MachineManagementCallbacks(),
     onLoadMachineHistory: (machineId: String, range: MetricRange, expectedHubGen: Long) -> Unit = { _, _, _ -> },
     onAttachHistoryTrend: (machineId: String) -> Long = { 0L },
     onDetachHistoryTrend: (machineId: String, consumerId: Long) -> Unit = { _, _ -> },
@@ -76,6 +77,7 @@ internal fun SpatialMachinesWorkbench(
     }
     var expandedTerminalsMachineId by rememberSaveable { mutableStateOf<String?>(null) }
     var expandedWorktreesMachineId by rememberSaveable { mutableStateOf<String?>(null) }
+    var expandedManagementMachineId by rememberSaveable { mutableStateOf<String?>(null) }
 
     Column(
         modifier = modifier,
@@ -89,7 +91,17 @@ internal fun SpatialMachinesWorkbench(
             onOpenWebView = onOpenWebView,
         )
 
+        SpatialGlobalMachineFeedbackBanner(
+            feedback = state.machineManagement.globalFeedback,
+            onDismiss = machineManagementCallbacks.onDismissGlobalFeedback,
+        )
+
         if (cards.isEmpty()) {
+            SpatialGatewayQuotasSection(
+                quotas = state.machineManagement.gatewayQuotas,
+                onToggleExpanded = machineManagementCallbacks.onToggleGatewayQuotas,
+                onRefresh = machineManagementCallbacks.onRefreshGatewayQuotas,
+            )
             WorkbenchEmptyCard(message = stringResource(R.string.spacepro_machines_empty))
             return
         }
@@ -99,6 +111,13 @@ internal fun SpatialMachinesWorkbench(
             contentPadding = PaddingValues(bottom = 140.dp),
             verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapCozy),
         ) {
+            item(key = "spacepro_gateway_quotas") {
+                SpatialGatewayQuotasSection(
+                    quotas = state.machineManagement.gatewayQuotas,
+                    onToggleExpanded = machineManagementCallbacks.onToggleGatewayQuotas,
+                    onRefresh = machineManagementCallbacks.onRefreshGatewayQuotas,
+                )
+            }
             items(cards, key = { it.machine.id }) { card ->
                 val machine = card.machine
                 Column(
@@ -194,6 +213,7 @@ internal fun SpatialMachinesWorkbench(
 
                     val terminalsExpanded = expandedTerminalsMachineId == machine.id
                     val worktreesExpanded = expandedWorktreesMachineId == machine.id
+                    val managementExpanded = expandedManagementMachineId == machine.id
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -262,6 +282,16 @@ internal fun SpatialMachinesWorkbench(
                         },
                         state = state,
                         callbacks = worktreeCallbacks,
+                    )
+
+                    SpatialMachineManagementSection(
+                        machine = machine,
+                        expanded = managementExpanded,
+                        onToggleExpanded = {
+                            expandedManagementMachineId = if (managementExpanded) null else machine.id
+                        },
+                        state = state,
+                        callbacks = machineManagementCallbacks,
                     )
                 }
             }
