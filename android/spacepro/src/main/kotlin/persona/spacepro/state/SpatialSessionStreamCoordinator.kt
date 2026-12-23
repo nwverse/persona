@@ -2174,8 +2174,15 @@ internal class SpatialSessionStreamCoordinator(
         hubScope = hubScope,
     )
 
-    fun applyServerEventForTest(event: ServerEvent, expectedHubGen: Long? = null) =
-        eventDispatcher.applyServerEventForTest(event = event, expectedHubGen = expectedHubGen)
+    fun applyServerEventForTest(
+        event: ServerEvent,
+        expectedHubGen: Long? = null,
+        liveConnectionOverride: OkHttpHubConnection? = null,
+    ) = eventDispatcher.applyServerEventForTest(
+        event = event,
+        expectedHubGen = expectedHubGen,
+        liveConnectionOverride = liveConnectionOverride,
+    )
 
     /**
      * Reconciles echoed `clientMsgId`s from authoritative transcript items (backlog or live items) so a

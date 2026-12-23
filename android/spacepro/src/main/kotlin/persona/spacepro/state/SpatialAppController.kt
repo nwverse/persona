@@ -4077,8 +4077,18 @@ class SpatialAppController(
     internal fun applyInteractionResolvedForTest(interactionId: String) =
         sessionStreamCoordinator.updatePendingInteraction(interactionId = interactionId)
 
-    internal fun applyServerEventForTest(event: ServerEvent, expectedHubGen: Long? = null) =
-        sessionStreamCoordinator.applyServerEventForTest(event, expectedHubGen)
+    internal fun applyServerEventForTest(
+        event: ServerEvent,
+        expectedHubGen: Long? = null,
+        liveConnectionOverride: persona.core.hub.OkHttpHubConnection? = null,
+    ) = sessionStreamCoordinator.applyServerEventForTest(
+        event = event,
+        expectedHubGen = expectedHubGen,
+        liveConnectionOverride = liveConnectionOverride,
+    )
+
+    internal fun eventDispatcherForTest(): SpatialServerEventDispatcher =
+        sessionStreamCoordinator.eventDispatcher
 
     internal fun startDashboardMetricsOrderSeqForTest(): Long = synchronized(runtime.hubStorageLock) {
         machineMetricsCoordinator.nextTelemetryOrderSeqLocked()

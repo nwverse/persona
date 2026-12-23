@@ -94,10 +94,10 @@ internal fun SpatialGlobalMachineFeedbackBanner(
 @Composable
 internal fun SpatialGatewayQuotasSection(
     quotas: SpatialGatewayQuotasState,
-    enabled: Boolean = true,
     onToggleExpanded: () -> Unit,
     onRefresh: () -> Unit,
     modifier: Modifier = Modifier,
+    enabled: Boolean = true,
 ) {
     val palette = LocalSpatialPalette.current
     val expandedLabel = stringResource(

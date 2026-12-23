@@ -383,11 +383,33 @@ class SpaceProWave45MachineManagementTest {
         assertFalse(redactedAws.contains("AKIA1234567890ABCDEF"))
         assertFalse(redactedAws.contains("feedface1234"))
 
-        val leakedJson = """{"access_token": "tok with spaces 999", "client_secret": "s e c r e t", "msg": "denied"}"""
+        val leakedJson = """Request denied: {"access_token": "tok with spaces 999", "client_secret": "s e c r e t"}"""
         val redactedJson = SpatialMachineManagementModel.redactErrorText(leakedJson)!!
         assertFalse(redactedJson.contains("tok with spaces 999"))
         assertFalse(redactedJson.contains("s e c r e t"))
-        assertTrue(redactedJson.contains("denied"))
+        assertTrue(redactedJson.contains("Request denied"))
+
+        // Round 5 counterexamples: embedded escaped quote, kv scheme payload, literal U+2028, standalone Bearer, escaped single-quote key.
+        val leakedEscapedInnerQuote = """{"password":"first\"REMAINDER"}"""
+        val redactedEscapedInnerQuote = SpatialMachineManagementModel.redactErrorText(leakedEscapedInnerQuote)!!
+        assertFalse(redactedEscapedInnerQuote.contains("first"))
+        assertFalse(redactedEscapedInnerQuote.contains("REMAINDER"))
+
+        val leakedKvScheme = "token=Bearer SCHEME_REMAINDER"
+        val redactedKvScheme = SpatialMachineManagementModel.redactErrorText(leakedKvScheme)!!
+        assertFalse(redactedKvScheme.contains("Bearer"))
+        assertFalse(redactedKvScheme.contains("SCHEME_REMAINDER"))
+
+        val leakedLiteralLineSep = "Cookie: sid=SEP_REMAINDER\u2028trailing-after-sep"
+        val redactedLiteralLineSep = SpatialMachineManagementModel.redactErrorText(leakedLiteralLineSep)!!
+        assertFalse(redactedLiteralLineSep.contains("SEP_REMAINDER"))
+        assertFalse(redactedLiteralLineSep.contains("trailing-after-sep"))
+
+        val standaloneBearer = "Auth failed: Bearer STANDALONE_BEARER_SENTINEL"
+        assertFalse(SpatialMachineManagementModel.redactErrorText(standaloneBearer)!!.contains("STANDALONE_BEARER_SENTINEL"))
+
+        val escapedSingleQuoteKey = """{\'token\': \'ESC_SINGLE_SENTINEL\'}"""
+        assertFalse(SpatialMachineManagementModel.redactErrorText(escapedSingleQuoteKey)!!.contains("ESC_SINGLE_SENTINEL"))
 
         val leakedCookie = "Cookie: sid=alpha123; auth_token=beta456; csrf=gamma789"
         val redactedCookie = SpatialMachineManagementModel.redactErrorText(leakedCookie)!!
@@ -935,22 +957,93 @@ class SpaceProWave45MachineManagementTest {
         assertEquals("Pre-Revoke Name", controller.state.value.machines.first { it.id == "m1" }.name)
         assertTrue("Rejected snapshot must not mutate sessions", controller.state.value.sessions.none { it.sessionId == "s-revoked" })
 
-        // Queued MachinesEvent arriving after ConnectionState.Revoked MUST be ignored completely (P2-3)!
-        controller.mutateStateForTest {
-            it.copy(
-                workspaceMode = WorkspaceMode.Live("hub-1", "http://127.0.0.1:18499", ConnectionState.Revoked),
-                machines = listOf(m1.copy(name = "Pre-Revoke Name"), m2),
-                selectedMachineFilterId = "m2",
-                remoteScreenTargets = mapOf("m2" to RemoteScreenTarget(machineId = "m2", machineName = "Second Box", os = null)),
+        // Queued MachinesEvent through the REAL production live-connection branch (P2-1):
+        // 1) Revoked OkHttpHubConnection while UI workspaceMode is STILL Online -> REJECTED!
+        // 2) Replaced OkHttpHubConnection -> REJECTED!
+        // 3) Demo mode (null liveConnection, Demo workspaceMode) -> ACCEPTED!
+        val liveConn1 = persona.core.hub.OkHttpHubConnection(
+            config = persona.core.hub.HubConnectionConfig(
+                hubId = "hub-1",
+                fingerprint = null,
+                token = "tok",
+                endpoints = emptyList(),
+                version = "test",
+            ),
+            initialNetwork = persona.core.hub.HubNetwork(id = "test"),
+            connectOnCreation = false,
+        )
+        val liveConn2 = persona.core.hub.OkHttpHubConnection(
+            config = persona.core.hub.HubConnectionConfig(
+                hubId = "hub-1",
+                fingerprint = null,
+                token = "tok2",
+                endpoints = emptyList(),
+                version = "test",
+            ),
+            initialNetwork = persona.core.hub.HubNetwork(id = "test"),
+            connectOnCreation = false,
+        )
+        try {
+            controller.mutateStateForTest {
+                it.copy(
+                    workspaceMode = WorkspaceMode.Live("hub-1", "http://127.0.0.1:18499", ConnectionState.Online),
+                    machines = listOf(m1.copy(name = "Pre-Revoke Name"), m2),
+                    selectedMachineFilterId = "m2",
+                    remoteScreenTargets = mapOf("m2" to RemoteScreenTarget(machineId = "m2", machineName = "Second Box", os = null)),
+                )
+            }
+            synchronized(controller.runtimeForTest().hubStorageLock) {
+                controller.runtimeForTest().activeLiveConnection = liveConn1
+            }
+            controller.eventDispatcherForTest().liveConnectionStateOverrideForTest = { conn ->
+                if (conn === liveConn1) ConnectionState.Revoked else ConnectionState.Online
+            }
+            val eventSeqBefore = controller.currentMachinesEventSeqForTest()
+            val rosterSeqBefore = controller.currentMachinesRosterAuthoritySeqForTest()
+            controller.applyServerEventForTest(
+                event = MachinesEvent(listOf(m1.copy(name = "Post-Revoke Live Event"))),
+                liveConnectionOverride = liveConn1,
             )
+            assertEquals(eventSeqBefore, controller.currentMachinesEventSeqForTest())
+            assertEquals(rosterSeqBefore, controller.currentMachinesRosterAuthoritySeqForTest())
+            assertEquals(2, controller.state.value.machines.size)
+            assertEquals("Pre-Revoke Name", controller.state.value.machines.first { it.id == "m1" }.name)
+            assertEquals("m2", controller.state.value.selectedMachineFilterId)
+            assertTrue("m2" in controller.state.value.remoteScreenTargets)
+
+            // Replaced connection (activeLiveConnection = liveConn2, queued event carries liveConn1) -> REJECTED!
+            controller.eventDispatcherForTest().liveConnectionStateOverrideForTest = { ConnectionState.Online }
+            synchronized(controller.runtimeForTest().hubStorageLock) {
+                controller.runtimeForTest().activeLiveConnection = liveConn2
+            }
+            controller.applyServerEventForTest(
+                event = MachinesEvent(listOf(m1.copy(name = "Replaced Conn Event"))),
+                liveConnectionOverride = liveConn1,
+            )
+            assertEquals(eventSeqBefore, controller.currentMachinesEventSeqForTest())
+            assertEquals(rosterSeqBefore, controller.currentMachinesRosterAuthoritySeqForTest())
+            assertEquals("Pre-Revoke Name", controller.state.value.machines.first { it.id == "m1" }.name)
+
+            // Demo mode event -> ACCEPTED!
+            synchronized(controller.runtimeForTest().hubStorageLock) {
+                controller.runtimeForTest().activeLiveConnection = null
+            }
+            controller.eventDispatcherForTest().liveConnectionStateOverrideForTest = null
+            controller.mutateStateForTest { it.copy(workspaceMode = WorkspaceMode.Demo) }
+            controller.applyServerEventForTest(MachinesEvent(listOf(m1.copy(name = "Demo Updated"))))
+            assertTrue(controller.currentMachinesEventSeqForTest() > eventSeqBefore)
+            assertTrue(controller.currentMachinesRosterAuthoritySeqForTest() > rosterSeqBefore)
+            assertEquals(listOf("m1"), controller.state.value.machines.map { it.id })
+            assertEquals("Demo Updated", controller.state.value.machines.first().name)
+            assertNull(controller.state.value.selectedMachineFilterId)
+        } finally {
+            controller.eventDispatcherForTest().liveConnectionStateOverrideForTest = null
+            synchronized(controller.runtimeForTest().hubStorageLock) {
+                controller.runtimeForTest().activeLiveConnection = null
+            }
+            liveConn1.close()
+            liveConn2.close()
         }
-        val seqBeforeRevokedEvent = controller.currentMachinesRosterAuthoritySeqForTest()
-        controller.applyServerEventForTest(MachinesEvent(listOf(m1.copy(name = "Post-Revoke Event Name"))))
-        assertEquals(seqBeforeRevokedEvent, controller.currentMachinesRosterAuthoritySeqForTest())
-        assertEquals(2, controller.state.value.machines.size)
-        assertEquals("Pre-Revoke Name", controller.state.value.machines.first { it.id == "m1" }.name)
-        assertEquals("m2", controller.state.value.selectedMachineFilterId)
-        assertTrue("m2" in controller.state.value.remoteScreenTargets)
     }
 
     @Test
@@ -1034,19 +1127,87 @@ class SpaceProWave45MachineManagementTest {
         assertEquals(2, h.state.value.machines.size)
         assertTrue(h.state.value.machineManagement.forMachine("m1").restartRequired)
 
-        // Remove returning restartRequired=false evicts machine, clears selection & remote screen, advances roster seq.
-        val seqBeforeEvict = h.rosterAuthoritySeq
+        // Live remove returning restartRequired=false DEFERS destructive local eviction until authoritative roster confirmation
+        // (protecting federated member_restart removals where the computer remains listed until the member hub restarts!).
         h.wire.removeHandler = { MachineRemoveResult(restartRequired = false) }
         h.coordinator.openRemoveConfirm("m2", expectedHubGen = 5L)
         val m2Token = h.state.value.machineManagement.removePrompt!!.confirmToken
         h.coordinator.confirmRemove("m2", expectedConfirmToken = m2Token, expectedHubGen = 5L)
         h.coordinator.awaitActiveJobsForTest()
+        assertNull(h.state.value.machineManagement.removePrompt)
+        assertFalse(h.state.value.machineManagement.forMachine("m2").removing)
+        assertEquals(SpatialMachineNoticeKind.Removed, h.state.value.machineManagement.globalFeedback?.noticeKind)
+        assertTrue("onMachinesChanged must trigger follow-up roster refresh", h.machinesChangedGens.contains(5L))
+        // Before authoritative roster confirms disappearance (or when member_restart keeps m2 listed), m2 + targets stay intact!
+        assertEquals(listOf("m1", "m2"), h.state.value.machines.map { it.id })
+        assertEquals("m2", h.state.value.selectedMachineFilterId)
+        assertEquals("m2", h.state.value.activeRemoteScreenMachineId)
+        assertTrue("m2" in h.state.value.remoteScreenTargets)
+
+        // Authoritative follow-up roster STILL containing m2 (member_restart case) retains m2 & remote screen targets!
+        h.applyAuthoritativeRosterLocked(listOf(m1.copy(name = "Hub Primary"), m2))
+        assertEquals(listOf("m1", "m2"), h.state.value.machines.map { it.id })
+        assertEquals("m2", h.state.value.selectedMachineFilterId)
+        assertTrue("m2" in h.state.value.remoteScreenTargets)
+
+        // Authoritative roster confirming m2 disappeared cleanly evicts m2, filter, remote screen target & management row!
+        h.applyAuthoritativeRosterLocked(listOf(m1.copy(name = "Hub Primary")))
         assertEquals(listOf("m1"), h.state.value.machines.map { it.id })
         assertNull(h.state.value.selectedMachineFilterId)
         assertNull(h.state.value.activeRemoteScreenMachineId)
         assertFalse("m2" in h.state.value.remoteScreenTargets)
-        assertTrue(h.rosterAuthoritySeq > seqBeforeEvict)
-        assertEquals(SpatialMachineNoticeKind.Removed, h.state.value.machineManagement.globalFeedback?.noticeKind)
+        assertFalse("m2" in h.state.value.machineManagement.byMachine)
+    }
+
+    @Test
+    fun boundedBookkeeping_removalSameIdReappearanceLateRejectionAndChurnStayZeroAfterTurnover() = runBlocking {
+        val m1 = testMachine("m-churn", name = "Churn Box")
+        val h = Harness(
+            SpatialUiState(
+                workspaceMode = WorkspaceMode.Live("hub-1", "http://127.0.0.1:18499", ConnectionState.Online),
+                machines = listOf(m1),
+                machineManagement = SpatialMachineManagementState(hubGeneration = 11L),
+            ),
+        )
+
+        // 1) Start a slow GET /herdr on "m-churn", remove "m-churn", reappear "m-churn" -> late completion from old instance MUST be rejected!
+        val entered = CompletableDeferred<Unit>()
+        val releaseOld = CompletableDeferred<Unit>()
+        h.wire.herdrHandler = {
+            entered.complete(Unit)
+            releaseOld.await()
+            HerdrState(autostart = true, running = false, known = true)
+        }
+        h.coordinator.loadHerdr("m-churn", forceRefresh = true, expectedHubGen = 11L)
+        entered.await()
+        h.applyAuthoritativeRosterLocked(emptyList())
+        assertEquals(0, h.coordinator.trackedBookkeepingSizeForTest())
+
+        // Same-ID reappearance before the old coroutine finishes -> old completion cannot populate new machine!
+        h.applyAuthoritativeRosterLocked(listOf(m1))
+        releaseOld.complete(Unit)
+        h.coordinator.awaitActiveJobsForTest()
+        assertNull(h.state.value.machineManagement.forMachine("m-churn").herdr)
+        assertEquals(0, h.coordinator.trackedBookkeepingSizeForTest())
+
+        // 2) Turnover across 25 distinct machines with herdr + launchers + quota calls -> bookkeeping returns cleanly to 0!
+        h.wire.herdrHandler = { HerdrState(autostart = true, running = true, known = true) }
+        h.wire.launchersHandler = { listOf(AgentLauncher(name = "claude")) }
+        h.wire.launcherQuotaHandler = { mid, _, _ -> LauncherQuotaAnswer(machine = mid, quota = LauncherQuota(gateway = "gw")) }
+        for (i in 0 until 25) {
+            val mid = "ephemeral-$i"
+            h.applyAuthoritativeRosterLocked(listOf(testMachine(mid, name = "Box $i")))
+            h.coordinator.loadMachineRuntime(mid, forceRefresh = true, expectedHubGen = 11L)
+            h.coordinator.awaitActiveJobsForTest()
+            h.coordinator.loadLauncherQuota(mid, "claude", forceRefresh = false, expectedHubGen = 11L)
+            h.coordinator.awaitActiveJobsForTest()
+        }
+        h.applyAuthoritativeRosterLocked(emptyList())
+        assertEquals(0, h.coordinator.trackedBookkeepingSizeForTest())
+        assertTrue(h.state.value.machineManagement.byMachine.isEmpty())
+
+        synchronized(h.lock) { h.coordinator.clearLocked() }
+        assertEquals(0, h.coordinator.trackedBookkeepingSizeForTest())
     }
 
     @Test

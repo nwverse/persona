@@ -129,7 +129,14 @@ internal class SpatialServerEventDispatcher(
         }
     }
 
-    fun applyServerEventForTest(event: ServerEvent, expectedHubGen: Long? = null) {
+    @Volatile
+    internal var liveConnectionStateOverrideForTest: ((OkHttpHubConnection) -> persona.core.contracts.api.ConnectionState)? = null
+
+    fun applyServerEventForTest(
+        event: ServerEvent,
+        expectedHubGen: Long? = null,
+        liveConnectionOverride: OkHttpHubConnection? = null,
+    ) {
         val hubGen: Long
         val hubScope: HubScope
         val transport: ChatTransport?
@@ -140,7 +147,7 @@ internal class SpatialServerEventDispatcher(
             hubScope = runtime.activeHubScope ?: HubScope("test-hub", "gen-$hubGen")
             transport = runtime.activeChatTransport
             activeScope = runtime.hubCoroutineScope ?: defaultScope
-            liveConn = runtime.activeLiveConnection
+            liveConn = liveConnectionOverride ?: runtime.activeLiveConnection
         }
         applyServerEvent(
             event = event,
@@ -167,8 +174,9 @@ internal class SpatialServerEventDispatcher(
                 val isRevokedLive = (state.value.workspaceMode as? WorkspaceMode.Live)?.connectionState ==
                     persona.core.contracts.api.ConnectionState.Revoked
                 if (liveConnection != null) {
+                    val liveConnState = liveConnectionStateOverrideForTest?.invoke(liveConnection) ?: liveConnection.state.value
                     if (runtime.activeLiveConnection !== liveConnection ||
-                        liveConnection.state.value == persona.core.contracts.api.ConnectionState.Revoked ||
+                        liveConnState == persona.core.contracts.api.ConnectionState.Revoked ||
                         isRevokedLive
                     ) {
                         return

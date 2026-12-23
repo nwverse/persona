@@ -178,20 +178,18 @@ object SpatialMachineManagementModel {
     private val urlUserinfoPattern = Regex(
         """(?i)\b([a-z][a-z0-9+.\-]*://)[^/\s@]+@""",
     )
-    // Fail-closed for credential-bearing headers (including embedded braces, quotes, and multi-parameter schemes).
+    // Fail-closed from any credential-bearing header, sensitive key-value/JSON field, or auth scheme to end of string (DOT_MATCHES_ALL).
     private val cookieHeaderPattern = Regex(
-        """(?i)(?:\\?["'])?(?:set-)?cookie(?:\\?["'])?\s*[:=].*$""",
+        """(?is)(?:\\?["'])?(?:set-)?cookie(?:\\?["'])?\s*[:=].*$""",
     )
     private val authHeaderPattern = Regex(
-        """(?i)(?:\\?["'])?(?:proxy-)?authorization(?:\\?["'])?\s*[:=].*$""",
+        """(?is)(?:\\?["'])?(?:proxy-)?authorization(?:\\?["'])?\s*[:=].*$""",
     )
-    // Fail-closed for structured ({...}, [...]), truncated/unterminated quotes, and complete scalar/quoted secret fields.
     private val kvSecretPattern = Regex(
-        """(?i)(?:["'](?:access[_-]?token|refresh[_-]?token|id[_-]?token|api[_-]?key|x-api-key|client[_-]?secret|session[_-]?token|session[_-]?id|tokens?|secrets?|passwords?|passwd|auth[_-]?token)["']|\b(?:access[_-]?token|refresh[_-]?token|id[_-]?token|api[_-]?key|x-api-key|client[_-]?secret|session[_-]?token|session[_-]?id|tokens?|secrets?|passwords?|passwd|auth[_-]?token)\b)\s*[:=]\s*(?:"(?:[^"\\]|\\.)*(?:"|$)|'(?:[^'\\]|\\.)*(?:'|$)|[\{\[].*$|[^\s,;\}\]]+)""",
+        """(?is)(?:\\?["'](?:access[_-]?token|refresh[_-]?token|id[_-]?token|api[_-]?key|x-api-key|client[_-]?secret|session[_-]?token|session[_-]?id|tokens?|secrets?|passwords?|passwd|auth[_-]?token)\\?["']|\b(?:access[_-]?token|refresh[_-]?token|id[_-]?token|api[_-]?key|x-api-key|client[_-]?secret|session[_-]?token|session[_-]?id|tokens?|secrets?|passwords?|passwd|auth[_-]?token)\b)\s*[:=].*$""",
     )
-    // Fail-closed for standalone credential scheme payloads (Bearer, Basic, Digest, Negotiate, AWS4-HMAC-SHA256).
     private val schemeSecretPattern = Regex(
-        """(?i)\b(?:bearer|basic|digest|negotiate|aws4-hmac-sha256)\s+.*$""",
+        """(?is)\b(?:bearer|basic|digest|negotiate|aws4-hmac-sha256)\s+.*$""",
     )
     private val prefixedKeyPattern = Regex(
         """(?i)\b(?:sk-[a-z0-9_\-]{6,}|github_pat_[a-z0-9_]{12,}|gh[pousr]_[a-z0-9]{10,}|pk_[a-z0-9_\-]{8,}|xox[baprs]-[a-z0-9\-]{8,}|akia[0-9a-z]{16})""",
@@ -200,6 +198,7 @@ object SpatialMachineManagementModel {
         """\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b""",
     )
     private val unicodeEscapePattern = Regex("""\\u([0-9a-fA-F]{4})""")
+    private val lineSplitPattern = Regex("""\r\n|[\r\n\u0085\u2028\u2029]""")
 
     fun isManagementAvailable(workspaceMode: WorkspaceMode): Boolean = when (workspaceMode) {
         WorkspaceMode.Demo -> true
@@ -359,14 +358,16 @@ object SpatialMachineManagementModel {
             val ch = code.toChar()
             if (code < 0x20 || ch.isISOControl() || isDisallowedLineBreak(ch)) " " else ch.toString()
         }
-        return unescapedUnicode
-            .replace("\\/", "/")
-            .replace("\\\"", "\"")
-            .replace("\\'", "'")
+        val slashNormalized = unescapedUnicode.replace("\\/", "/")
+        val sb = StringBuilder(slashNormalized.length)
+        for (ch in slashNormalized) {
+            if (ch.isISOControl() || isDisallowedLineBreak(ch)) sb.append(' ') else sb.append(ch)
+        }
+        return sb.toString()
     }
 
     fun redactErrorText(raw: String?): String? {
-        val firstLine = raw?.lineSequence()?.firstOrNull { it.isNotBlank() }?.trim() ?: return null
+        val firstLine = raw?.split(lineSplitPattern)?.firstOrNull { it.isNotBlank() }?.trim() ?: return null
         if (firstLine.isEmpty()) return null
         val normalized = normalizeDiagnosticEscapes(firstLine)
         val cleaned = normalized
