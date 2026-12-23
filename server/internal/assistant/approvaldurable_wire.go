@@ -16,9 +16,9 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
 	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/cardpolicy"
-	"github.com/nwverse/persona/server/internal/assistant/commandgate"
 	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
+	"github.com/nwverse/persona/server/internal/assistant/ownercard"
 	"github.com/nwverse/persona/server/internal/assistant/platform"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/screencard"
@@ -157,6 +157,7 @@ func (s *Service) executeDurableMessageSend(ctx context.Context, d approvalops.D
 }
 
 func (s *Service) discardDurableMessageSend(ctx context.Context, d approvalops.Durable, status string) {
+	s.outboundComposers().RecordCardDiscarded(approvaldurable.DurableMessageSendEventID(d), status)
 	approvaldurable.DiscardDurableMessageSend(messageSendPortFor(s), ctx, d, status)
 }
 
@@ -532,7 +533,9 @@ func (p clarifyPort) UserSpoke(ctx context.Context, machine, session string) {
 	p.s.UserSpoke(ctx, SessionRef{MachineID: machine, SessionID: session})
 }
 
-func (p clarifyPort) JustMeSent(machine, session string) { p.s.justMeSent(machine, session) }
+func (p clarifyPort) JustMeSent(machine, session string) {
+	p.s.meetingHooks().JustMeSent(machine, session)
+}
 
 func (p clarifyPort) PausePreparedLocked(card approvaldurable.ClarifyCard) bool {
 	return clarifyFlow.PauseLocked(p, card, clarificationPauseBudget)
@@ -975,6 +978,9 @@ func (s *Service) waitPreparedCard(ctx context.Context, ix proto.Interaction, op
 	if reservedCard(ix) || ix.Kind != proto.IxPermission || op.Apply == nil {
 		return approvalops.Outcome{}, errClarifyUnavailable
 	}
+	if out, planned, err := ownercard.ApplyPlanCard(ctx, ix, op); planned {
+		return out, err
+	}
 	if proto.InternalMaintenanceApproval(ix) {
 		approvaldurable.NotifyOnRegistered(ctx)
 		return approvaldurable.WaitOneShotPreparedCard(ctx, ix, op, s.ask)
@@ -1041,7 +1047,7 @@ func (s *Service) publishDetachedPreparedCard(ctx context.Context, ix proto.Inte
 	defer releaseAdmission()
 	ix = screencard.CleanTitle(s.ownCard(ctx, ix))
 	ix.CanClarify, ix.NoHandBack = true, true
-	ix.Private = ix.Private || s.justMeNow(ix.MachineID, ix.SessionID)
+	ix.Private = ix.Private || s.meetingHooks().JustMeNow(ix.MachineID, ix.SessionID)
 	ix.CreatedAt = fixedCreatedAt
 	deadline := time.Now().Add(approvalWaitingWindow).UTC()
 	ix.ExpiresAt = deadline
@@ -1251,8 +1257,6 @@ func (s *Service) prepareClarifySend(ctx context.Context, ix proto.Interaction, 
 type approvalEndHandledKey struct{}
 
 // Detached continuation consume and restored-card adapters.
-// wrapEditedExecutionError appends the owner's approved edited_text notice to a downstream execution error.
-var wrapEditedExecutionError = commandgate.WrapEditedExecutionError
 
 // consumeDetachedGrant adapts the book's ordered matching and single-consume
 // persistence to the root's approval journal and inline-result retirement.
@@ -1392,11 +1396,6 @@ var (
 	// errApprovalConversationGone is the root name for the durable flow's sentinel;
 	// the relay delivery and white-box tests name it here.
 	errApprovalConversationGone = approvaldurable.ErrConversationGone
-	// errApprovalExecutionUncertain distinguishes a durable interrupted/unknown
-	// apply from an operation that is known not to have started. A restored owner
-	// claim must never turn the former into a confident cancellation or run it again.
-	// It is the durable approvals' own error (internal/assistant/approvaldurable), which their claim wraps.
-	errApprovalExecutionUncertain = approvaldurable.ErrExecutionUncertain
 )
 
 // The journal book, its lock/flags and the delivery/recovery state machine live

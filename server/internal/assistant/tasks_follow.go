@@ -158,6 +158,9 @@ func (s *Service) taskWorking(ctx context.Context, mid, sid string, row startRow
 		s.logf("task %s: its agent %s/%s's start came after the turn it began was taken up: no new stretch", t.ID, mid, short(sid))
 		return
 	}
+	if ok && deferUnconfirmedListStart(ctx, s, t, mid, sid, row, t.Supervision != nil && (taskapp.ShouldMarkSupervisionResumed(t.Supervision.State, len(t.Supervision.Reviews), t.Supervision.Waits != nil) || t.Phase == assistantwire.TaskPhaseDone)) {
+		return
+	}
 	if !ok {
 		closed, found := s.closedTaskOf(ctx, mid, sid)
 		if !found {
@@ -217,6 +220,7 @@ func (s *Service) taskWorks(ctx context.Context, t Todo, nativeLoop, keepReporte
 		s.tasks.receipted[t.ID] = now
 	}
 	s.tasks.mu.Unlock()
+	unconfirmedStart(ctx, s, t.ID, "", true, false)
 	s.discardTurnJudgment(ctx, t.ID, time.Time{}, true)
 	if err := s.recordTodoCloseDecline(ctx, t.ID, time.Time{}); err != nil {
 		s.logf("task %s: clearing close decline: %v", t.ID, err)
@@ -447,7 +451,7 @@ func (s *Service) canFastSettleDoneReport(ctx context.Context, machine, sid stri
 		return false
 	}
 	canon := s.canonical(machine)
-	if s.meetingTurnNow(canon, sid) {
+	if s.meetingHooks().TurnNow(canon, sid) {
 		return false
 	}
 	t, ok := s.taskOf(ctx, canon, sid)
@@ -518,11 +522,11 @@ func (s *Service) canFastSettleDoneReport(ctx context.Context, machine, sid stri
 	}
 	gone := supersededAgents(t, rawAgents)
 	agents := s.proveStoppedAgents(ctx, t, currentTaskAgents(rawAgents, gone))
-	if !taskAgentsSettledCurrent(t, agents, gone) {
+	if !s.taskAgentsSettledCurrent(t, agents, gone) {
 		return false
 	}
 	for _, a := range agents {
-		if a.Starting || len(a.Queued) > 0 || a.QueuedRelayed > 0 ||
+		if a.Starting || len(a.Queued) > 0 || a.QueuedRelayed > 0 || s.queuedFor(a.SessionID) > 0 ||
 			logicalrow.HasPendingInput(&a) ||
 			limitTakenUp(a, now) || transientRateLimited(a) {
 			return false
@@ -655,7 +659,7 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 		return settleLater
 	}
 	defer left()
-	if s.meetingTurnNow(machine, sid) {
+	if s.meetingHooks().TurnNow(machine, sid) {
 		return settleRefused // a meeting's batch: never the task's progress, report or completion (meeting_turns.go)
 	}
 	if s.endHeld(ctx, machine, sid) {
@@ -709,12 +713,12 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 			}
 		}
 	}
-	if !reached || !taskAgentsSettledCurrent(t, agents, gone) {
+	if !reached || !s.taskAgentsSettledCurrent(t, agents, gone) {
 		if unreachable != nil {
 			*unreachable = !reached
 		}
 		// An event belongs to one Agent's turn, not the aggregate task's completion.
-		if taskAgentSettled(inboxRecipient) && !limitTakenUp(inboxRecipient, time.Now()) {
+		if s.queuedFor(inboxRecipient.SessionID) == 0 && taskAgentSettled(inboxRecipient) && !limitTakenUp(inboxRecipient, time.Now()) {
 			items, read := s.lastTurnItems(ctx, machine, sid)
 			if _, closed := turnEndOf(items); read && closed &&
 				s.taskInboxTurnEnded(ctx, t, inboxRecipient, items, turnread.Silent(items)) {
@@ -728,7 +732,7 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 	}
 	var last, cut proto.Session
 	for _, c := range agents {
-		if !taskAgentSettledIn(t, agents, c) { // as taskAgentsSettled read it: a done report's left-over shells do not hold it
+		if !s.taskAgentSettledIn(t, agents, c) { // as taskAgentsSettled read it: a done report's left-over shells do not hold it
 			return settleLater
 		}
 		if !c.Assistant && transientRateLimited(c) {
@@ -800,6 +804,15 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 			s.logf("task %s: its agent %s/%s ended a turn with no start heard: taken up", t.ID, last.MachineID, short(last.SessionID))
 			missedStart = true
 		}
+	} else if uKey, hasUnconf := unconfirmedStart(ctx, s, t.ID, "", false, false); hasUnconf {
+		_, settling := s.turnStartHeard(t.ID)
+		res, got, ok := roundbind.SettleUnconfirmedEnd(uKey, settling, last.Status == proto.StatusDone || strings.TrimSpace(last.LastText) != "", func() (string, bool, bool, bool, bool, bool, bool, []proto.Item) {
+			return readUnconfirmedTurn(ctx, s, t.ID, last)
+		}, func() { unconfirmedStart(ctx, s, t.ID, "", true, false) })
+		if items, read = got, ok; res != roundbind.UnconfirmedMissedStart {
+			return turnSettle(res)
+		}
+		missedStart = true
 	}
 	s.tasks.mu.Lock()
 	since, worked := s.tasks.working[t.ID]
@@ -831,6 +844,7 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 			s.releaseReceipt(ctx, t.ID, machine, sid, reserved)
 			return settleRefused
 		}
+		t, _ = s.todoNow(t.ID)
 		s.tasks.mu.Lock()
 		if since, worked = s.tasks.working[t.ID]; reserved.Before(started) && s.tasks.receipted[t.ID].Equal(started) {
 			reserved = started
@@ -854,11 +868,9 @@ func (s *Service) settleTurnReporting(ctx context.Context, machine, sid, unheard
 		return settleLater
 	}
 	if unheard == "" {
-		// The turn as its transcript has it: read before any receipt, since its end names the turn (task_turns.go).
-		items, read = s.lastTurnItems(cctx, last.MachineID, last.SessionID)
 		if !read {
-			// A failed read cannot identify this turn's prompt or end. A later row or sweep may name it.
-			items = nil
+			// The turn as its transcript has it: read before any receipt, since its end names the turn (task_turns.go).
+			items, read = s.lastTurnItems(cctx, last.MachineID, last.SessionID)
 		}
 		if !s.taskWorkCurrent(t.ID, since) || !s.taskRuntimeSettled(cctx, t) {
 			s.releaseReceipt(ctx, t.ID, machine, sid, reserved)

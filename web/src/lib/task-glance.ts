@@ -10,7 +10,8 @@ import { modelDisplayName } from "./model-display";
 import { reviewState, type Supervision } from "./supervision";
 import { checklist } from "./supervision-more";
 import { waitSummary } from "./state-label-more";
-import type { CoreTaskNeedsKind } from "./task-core-wire";
+import { stateName } from "./state-labels";
+import type { CoreTaskNeedsKind, TaskPlannedRun } from "./task-core-wire";
 import { taskWait } from "./task-wait-info";
 import { isCancelled, todoDueBy, todoDueDay, type Todo, type TodoAgent, type TodoStatus } from "./todos";
 import type { Machine, Session } from "./types";
@@ -138,7 +139,9 @@ const WORDED: Readonly<Record<CoreTaskNeedsKind, boolean>> = {
   question: true, plan: true, tool: true, secret: true, form: true, decision: true, signin: true, steps_proposed: true, duplicate: true, verify: false, retry: false,
 };
 
-const needsWords = (ask: GlanceAsk) => t(`task-glance.needs_${(ask && WORDED[ask] ? ask : "other") as Exclude<CoreTaskNeedsKind, "verify" | "retry"> | "other"}`);
+const needsWords = (ask: GlanceAsk) => ask && WORDED[ask]
+  ? t(`task-glance.needs_${ask as Exclude<CoreTaskNeedsKind, "verify" | "retry">}`)
+  : stateName("needs_you"); // the state's own name (lib/state-labels.ts), never a word of this card's
 
 /** The sentence and its small line. */
 export function glanceStatus(state: GlanceState, progress: GlanceProgress, now: number): GlanceStatus {
@@ -213,8 +216,9 @@ const CLOSED: ReadonlySet<GlanceState["kind"]> = new Set(["done", "cancelled", "
 const folderOf = (cwd?: string) => baseName(cwd) || undefined;
 
 /** Who works on it: the Agent in the lead (else the last one that did), and how many others work beside it. Before
- *  anyone does, who the plan names. Absent when nobody is named. */
-export function glanceWho(agents: readonly TodoAgent[], lead: Session | undefined, planned: PlanTask | undefined, state: GlanceState, ctx: GlanceContext): GlanceWho | undefined {
+ *  anyone does, who the plan names: `run` as the manager says it, else a plan the app has loaded. Absent when nobody is
+ *  named. */
+export function glanceWho(agents: readonly TodoAgent[], lead: Session | undefined, planned: PlanTask | undefined, state: GlanceState, ctx: GlanceContext, run?: TaskPlannedRun): GlanceWho | undefined {
   const machineOf = (id?: string) => {
     const m = id ? ctx.machines.find((row) => row.id === id) : undefined;
     return { machine: m?.name ?? (id || undefined), offline: m?.online === false || undefined };
@@ -231,10 +235,10 @@ export function glanceWho(agents: readonly TodoAgent[], lead: Session | undefine
     };
   }
   // a closed task has nobody to come, even when its plan named someone
-  const runtime = planned && !CLOSED.has(state.kind) && (planned.resolved?.runtime || planned.resolved?.agent || planned.launcher);
+  const runtime = !CLOSED.has(state.kind) && (run?.runtime || planned?.resolved?.runtime || planned?.resolved?.agent || planned?.launcher);
   if (!runtime) return undefined;
   return {
-    runtime: agentName(runtime), model: modelDisplayName(planned.model) || undefined, ...machineOf(planned.machine), folder: folderOf(planned.cwd),
+    runtime: agentName(runtime), model: modelDisplayName(run ? run.model : planned?.model) || undefined, ...machineOf(run?.machine_id ?? planned?.machine), folder: folderOf(planned?.cwd),
     more: 0, planned: state.kind === "start_failed" ? "was" : "will",
   };
 }
@@ -316,14 +320,14 @@ export function todoGlanceState(todo: Todo, facts: TodoGlanceFacts): GlanceState
   if (view?.reason === "deferred" || view?.section === "someday") return { kind: "someday" };
   if (status === "unread" || view?.phase === "ready") return { kind: "finished" };
   if (status === "follow_up" && begun) return { kind: "stopped" };
-  return { kind: "not_started", handed: begun || !!facts.planned || !!todo.plan_id };
+  return { kind: "not_started", handed: begun || !!facts.planned || !!todo.planned_run || !!todo.plan_id };
 }
 
 /** The card of a side panel's row; `state` when the row says it another way (features/tasks/glance.ts rowGlance). */
 export function todoGlance(todo: Todo, facts: TodoGlanceFacts, state: GlanceState = todoGlanceState(todo, facts)): TaskGlance {
   const list = checklist(todo.supervision).filter((c) => c.mark !== "unchecked");
   return taskGlance(state, {
-    progress: glanceProgress(todo.supervision, facts.lead), who: glanceWho(todo.agents ?? [], facts.lead, facts.planned, state, facts),
+    progress: glanceProgress(todo.supervision, facts.lead), who: glanceWho(todo.agents ?? [], facts.lead, facts.planned, state, facts, todo.planned_run),
     met: list.filter((c) => c.mark === "met").length, total: list.length, dueBy: todoDueBy(todo), dayOnly: !todo.due_at && todoDueDay(todo) !== undefined,
   }, facts.now);
 }

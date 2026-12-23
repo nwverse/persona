@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -419,7 +420,8 @@ func taskInboxArchive(it *InboxItem, task string) string {
 }
 
 func (s *Service) inboxReconcileTools(ctx context.Context, machine, session string) []proto.Tool {
-	if machine == "" || session == "" || s.isPageRoutineConversation(ctx, machine, session) || s.isGuest(ctx, machine, session) || s.isInboxModelCall(ctx, machine, session, "") {
+	start, identified, pending := s.startingToolCatalog(ctx, machine, session)
+	if machine == "" || session == "" || pending && (!identified || start.Origin() == OriginInbox) || s.isPageRoutineConversation(ctx, machine, session) || s.isGuest(ctx, machine, session) || s.isInboxModelCall(ctx, machine, session, "") {
 		return nil
 	}
 	return localizedMCPTools(toolsNamed([]string{inboxreconcile.ToolName}), s.toolLanguage(ctx))
@@ -443,10 +445,16 @@ func (s *Service) inboxReadTools(ctx context.Context, machine, session string, a
 }
 
 func inboxReadItemLocked(b *inboxBook, it *InboxItem) inboxreconcile.ReadItem {
+	body := it.Body
+	if body == "" {
+		body = inboxReadContextLocked(b, it)
+	}
 	r := inboxreconcile.NewReadItem(it.ID, it.Source, b.sourceName(it.Source), it.Kind, it.Title, it.Sender, it.Where, it.Folder, it.Tier, it.Status, it.Now, inboxreconcile.ItemVersion(it.ID, it.Last)).
 		WithFlags(it.open(), it.Urgent, it.Mentioned, it.Read, it.Count).
 		WithLifecycle(it.DoneBy, it.DoneAt, it.StartedAt, it.UpdatedAt).
-		WithText(it.Summary, it.Recap, it.Preview, firstNonEmpty(it.Body, it.Context), it.Reason)
+		WithText(it.Summary, it.Recap, it.Preview, body, it.Reason).
+		WithMailText(it.sourcePreviewFromMail()).
+		WithMailBody(false)
 	if it.Handling != nil {
 		r = r.WithHandling(it.Handling.State, it.Handling.Error)
 	}
@@ -461,6 +469,69 @@ func inboxReadItemLocked(b *inboxBook, it *InboxItem) inboxreconcile.ReadItem {
 		parentKind, parentID = it.Parent.Kind, it.Parent.ID
 	}
 	return r.WithLinks(followNext, parentKind, parentID)
+}
+
+func inboxReadContextLocked(b *inboxBook, it *InboxItem) string {
+	if it.Context == "" || len(it.MergedFrom) == 0 {
+		if it.sourcePreviewFromMail() {
+			return inboxreconcile.CleanMailText(it.Context)
+		}
+		return it.Context
+	}
+	type contextSegment struct {
+		start, end int
+		text       string
+		fromMail   bool
+	}
+	segments := make([]contextSegment, 0, len(it.MergedFrom))
+	allMembersResolved := true
+	for _, ref := range it.MergedFrom {
+		member := b.items[ref.ID]
+		if member == nil || member.Context == "" {
+			continue
+		}
+		if strings.Count(it.Context, member.Context) != 1 {
+			allMembersResolved = false
+			continue
+		}
+		start := strings.Index(it.Context, member.Context)
+		end := start + len(member.Context)
+		overlaps := false
+		for _, segment := range segments {
+			if start < segment.end && end > segment.start {
+				overlaps = true
+				break
+			}
+		}
+		if overlaps {
+			allMembersResolved = false
+			continue
+		}
+		segments = append(segments, contextSegment{start: start, end: end, text: member.Context, fromMail: member.sourcePreviewFromMail()})
+	}
+	sort.SliceStable(segments, func(i, j int) bool { return segments[i].start < segments[j].start })
+	var out strings.Builder
+	remaining := 0
+	cleanSurvivor := allMembersResolved && it.sourcePreviewFromMail()
+	for _, segment := range segments {
+		gap := it.Context[remaining:segment.start]
+		if cleanSurvivor {
+			gap = inboxreconcile.CleanMailText(gap)
+		}
+		out.WriteString(gap)
+		text := segment.text
+		if segment.fromMail {
+			text = inboxreconcile.CleanMailText(text)
+		}
+		out.WriteString(text)
+		remaining = segment.end
+	}
+	if cleanSurvivor {
+		out.WriteString(inboxreconcile.CleanMailText(it.Context[remaining:]))
+	} else {
+		out.WriteString(it.Context[remaining:])
+	}
+	return out.String()
 }
 
 func (s *Service) inboxVisibleReadItemsLocked(vis *assistantwire.InboxVisibilityConfig, skipMerged bool) []inboxreconcile.ReadItem {

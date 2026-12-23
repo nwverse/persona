@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/curate"
+	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/hubapi"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/kbsrc"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/memguard"
 	"github.com/nwverse/persona-extensions/extensions/enkeep-memory/internal/rulebook"
@@ -29,6 +30,43 @@ func TestConformance(t *testing.T) {
 	a := newApp()
 	a.rb = rulebook.NewService(nil, nil, time.UTC)
 	exttest.Check(t, manifest, exttest.Serve(t, program(a)))
+}
+
+func TestInitUsesOneHubCredentialPair(t *testing.T) {
+	t.Setenv("PERSONA_HUB_URL", "https://legacy.example.com")
+	t.Setenv("PERSONA_HUB_TOKEN", "legacy")
+	for _, tc := range []struct {
+		name                string
+		hub                 wire.HubInfo
+		wantBase, wantToken string
+	}{
+		{"scoped", wire.HubInfo{URL: "https://hub.example.com", Token: "scoped", Scopes: []string{"notify"}}, "https://hub.example.com", "scoped"},
+		{"missing token", wire.HubInfo{URL: "https://hub.example.com"}, "", ""},
+		{"missing URL", wire.HubInfo{Token: "scoped"}, "", ""},
+		{"scopes only", wire.HubInfo{Scopes: []string{"notify"}}, "", ""},
+		{"legacy", wire.HubInfo{}, "https://legacy.example.com", "legacy"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := newApp()
+			a.readOnly = true
+			t.Cleanup(a.Close)
+			in := &ext.Init{InitializeParams: wire.InitializeParams{
+				Extension: &wire.ExtensionInfo{ID: "enkeep-memory", DataDir: t.TempDir()},
+				Hub:       tc.hub,
+			}}
+			if _, err := a.init(t.Context(), in, nil); err != nil {
+				t.Fatal(err)
+			}
+			client, ok := a.hubAPI.(*hubapi.HTTP)
+			if tc.wantBase == "" {
+				if ok {
+					t.Fatal("incomplete grant used environment credentials")
+				}
+			} else if !ok || client.Base != tc.wantBase || client.Token != tc.wantToken {
+				t.Fatal("wrong hub credentials")
+			}
+		})
+	}
 }
 
 func TestConformanceWithRulebooksHub(t *testing.T) {
@@ -228,8 +266,8 @@ func TestManifestDefaults(t *testing.T) {
 	if err := json.Unmarshal(manifest, &m); err != nil {
 		t.Fatal(err)
 	}
-	if m.Version != "0.7.62" {
-		t.Errorf("manifest version = %q, want 0.7.62", m.Version)
+	if m.Version != "0.7.63" {
+		t.Errorf("manifest version = %q, want 0.7.63", m.Version)
 	}
 	for _, wantScope := range []string{"assistant.entries.read", "assistant.entries.write"} {
 		if !slices.Contains(m.Permissions.Hub, wantScope) {
@@ -410,8 +448,8 @@ func TestManifestMemorySourceMethods(t *testing.T) {
 	if parsed.ID != "enkeep-memory" {
 		t.Fatalf("manifest id = %q, want enkeep-memory", parsed.ID)
 	}
-	if parsed.Version != "0.7.62" {
-		t.Fatalf("manifest version = %q, want 0.7.62", parsed.Version)
+	if parsed.Version != "0.7.63" {
+		t.Fatalf("manifest version = %q, want 0.7.63", parsed.Version)
 	}
 	if len(parsed.Contributes.MemorySources) != 1 {
 		t.Fatalf("memory_sources count = %d, want 1", len(parsed.Contributes.MemorySources))

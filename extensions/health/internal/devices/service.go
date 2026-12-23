@@ -18,6 +18,14 @@ type Store interface {
 	WorkoutStore
 }
 
+// DeviceSelectionStore persists the owner's explicit phone binding. An empty
+// device ID means no selection; LoadSelectedDevice returns that value and a nil
+// error when no binding has been saved.
+type DeviceSelectionStore interface {
+	LoadSelectedDevice(ctx context.Context) (string, error)
+	SaveSelectedDevice(ctx context.Context, deviceID string) error
+}
+
 // Options are the trusted integration seams. Store is required for inbox and
 // receipt persistence; Transport is required for phone reads and write-back;
 // Delivery and Tasks connect to the host's normal conversation and task
@@ -26,6 +34,7 @@ type Options struct {
 	Store        Store
 	TellStore    TellStore
 	WorkoutStore WorkoutStore
+	Selection    DeviceSelectionStore
 	Transport    DeviceTransport
 	Delivery     TellDelivery
 	Tasks        WorkoutTaskPort
@@ -38,12 +47,16 @@ type Options struct {
 	InstallationID string
 	SpaceID        string
 
-	// DeviceID is the durable explicit phone binding. When empty, a page
-	// selection is kept in this process until restart; reads without one fail
-	// with AvailabilityNoDevice instead of choosing another phone.
+	// DeviceID is an explicit process override and initial in-memory seed. It
+	// takes precedence over a persisted selection and is not rewritten by a
+	// lazy load. When empty, Selection (or Store when it implements
+	// DeviceSelectionStore) is loaded on first use or by LoadSelection. Reads
+	// without one fail with AvailabilityNoDevice instead of choosing another
+	// phone.
 	DeviceID string
 
-	// UserTimezone is used only when a workout report has no record zone.
+	// UserTimezone is used when a report has no record zone and is included in
+	// tell delivery commands for daily conversation continuity.
 	UserTimezone string
 }
 
@@ -58,6 +71,10 @@ type Devices struct {
 
 	mu             sync.RWMutex
 	selectedDevice string
+
+	selectionMu     sync.Mutex
+	selection       DeviceSelectionStore
+	selectionLoaded bool
 }
 
 var (
@@ -88,16 +105,23 @@ func New(options Options) (*Devices, error) {
 	if err != nil {
 		return nil, err
 	}
-	tells := NewHealthTell(tellStore, options.Delivery, clock)
+	selection := options.Selection
+	if selection == nil && options.Store != nil {
+		selection, _ = options.Store.(DeviceSelectionStore)
+	}
+	deviceID := strings.TrimSpace(options.DeviceID)
+	tells := NewHealthTell(tellStore, options.Delivery, clock, workouts.userZone)
 	tells.bind(spaceID, options.InstallationID)
 	return &Devices{
-		transport:      options.Transport,
-		tells:          tells,
-		workouts:       workouts,
-		clock:          clock,
-		locale:         normalizeLocale(options.Locale),
-		spaceID:        spaceID,
-		selectedDevice: strings.TrimSpace(options.DeviceID),
+		transport:       options.Transport,
+		tells:           tells,
+		workouts:        workouts,
+		clock:           clock,
+		locale:          normalizeLocale(options.Locale),
+		spaceID:         spaceID,
+		selectedDevice:  deviceID,
+		selection:       selection,
+		selectionLoaded: deviceID != "" || selection == nil,
 	}, nil
 }
 
@@ -118,13 +142,42 @@ func (d *Devices) Feature() healthapi.Feature {
 // TellInbox exposes receive/deliver/execute orchestration.
 func (d *Devices) TellInbox() *HealthTell { return d.tells }
 
+// BindQuickInstallation pins the authenticated quick-action generation independently of the stable record ref.
+func (d *Devices) BindQuickInstallation(installation string) error {
+	return d.tells.BindQuickInstallation(installation)
+}
+
+// QuickCaller maps the Manager-authenticated quick-action source to the trusted tell caller. The installation is
+// the manager-resolved generation, bound separately from the stable record pseudonym; the space is this service's
+// fixed Health space, never a request field.
+func (d *Devices) QuickCaller(installation, source string) (VerifiedCaller, error) {
+	var callerSource CallerSource
+	switch source {
+	case "watch":
+		callerSource = SourceWatch
+	case "notification":
+		callerSource = SourceQuickAction
+	default:
+		callerSource = SourceShortcut
+	}
+	caller, err := BindCaller(installation, d.spaceID, "", callerSource)
+	if err != nil {
+		return VerifiedCaller{}, err
+	}
+	if err := d.BindQuickInstallation(caller.installationID); err != nil {
+		return VerifiedCaller{}, err
+	}
+	caller.quick = true
+	return caller, nil
+}
+
 // WorkoutReceipts exposes workout submission and reconciliation.
 func (d *Devices) WorkoutReceipts() *Workouts { return d.workouts }
 
 func (d *Devices) now() time.Time { return d.clock.Now().UTC() }
 
 func (d *Devices) checkCaller(caller VerifiedCaller) error {
-	return caller.check(d.spaceID, d.tells.installationID)
+	return d.tells.checkCaller(caller)
 }
 
 // SelectedDevice returns the explicit routing binding, never an implicit
@@ -133,6 +186,46 @@ func (d *Devices) SelectedDevice() string {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 	return d.selectedDevice
+}
+
+// LoadSelection explicitly restores the persisted binding for host
+// initialization. Overview and device reads also call it lazily. A load or
+// validation error leaves the selection unset rather than choosing a phone.
+func (d *Devices) LoadSelection(ctx context.Context) error {
+	d.selectionMu.Lock()
+	defer d.selectionMu.Unlock()
+
+	d.mu.RLock()
+	loaded := d.selectionLoaded
+	d.mu.RUnlock()
+	if loaded {
+		return nil
+	}
+	deviceID, err := d.selection.LoadSelectedDevice(ctx)
+	if err != nil {
+		return err
+	}
+	deviceID = strings.TrimSpace(deviceID)
+	if deviceID != "" && !validRoutingValue(deviceID, 128) {
+		return ErrInvalidQuery
+	}
+	d.mu.Lock()
+	if !d.selectionLoaded {
+		d.selectedDevice = deviceID
+		d.selectionLoaded = true
+	}
+	d.mu.Unlock()
+	return nil
+}
+
+func (d *Devices) ensureSelection(ctx context.Context) error {
+	d.mu.RLock()
+	loaded := d.selectionLoaded
+	d.mu.RUnlock()
+	if loaded {
+		return nil
+	}
+	return d.LoadSelection(ctx)
 }
 
 // SelectDevice explicitly changes the phone binding after the owner's page
@@ -152,8 +245,21 @@ func (d *Devices) SelectDevice(ctx context.Context, access healthapi.Access, dev
 	}
 	for _, device := range devices {
 		if device.ID == deviceID {
+			if err := d.ensureSelection(ctx); err != nil {
+				return Device{}, err
+			}
+			d.selectionMu.Lock()
+			defer d.selectionMu.Unlock()
+			// Persist first: if the save fails, the previous in-memory binding
+			// remains in effect and the action does not report success.
+			if d.selection != nil {
+				if err := d.selection.SaveSelectedDevice(ctx, deviceID); err != nil {
+					return Device{}, err
+				}
+			}
 			d.mu.Lock()
 			d.selectedDevice = deviceID
+			d.selectionLoaded = true
 			d.mu.Unlock()
 			return device, nil
 		}
@@ -176,6 +282,9 @@ type DeviceOverview struct {
 // Overview lists paired phones and classifies the selected one. With no
 // selection it reports AvailabilityNoDevice and does not choose the first.
 func (d *Devices) Overview(ctx context.Context) (DeviceOverview, error) {
+	if err := d.ensureSelection(ctx); err != nil {
+		return DeviceOverview{}, err
+	}
 	overview := DeviceOverview{SelectedID: d.SelectedDevice(), SnapshotAt: d.now()}
 	if d.transport == nil {
 		overview.Availability = AvailabilityUnknown
@@ -214,6 +323,9 @@ func (d *Devices) prepareRead(ctx context.Context, q Query) (Query, Device, erro
 	if d.transport == nil {
 		return Query{}, Device{}, &UnavailableError{Availability: AvailabilityUnknown}
 	}
+	if err := d.ensureSelection(ctx); err != nil {
+		return Query{}, Device{}, err
+	}
 	devices, err := d.transport.ListDevices(ctx)
 	if err != nil {
 		return Query{}, Device{}, err
@@ -235,6 +347,20 @@ func (d *Devices) prepareRead(ctx context.Context, q Query) (Query, Device, erro
 		if state := device.Availability(); !state.Ready() {
 			return Query{}, Device{}, &UnavailableError{DeviceID: target, Availability: state}
 		}
+		if len(normalized.Types) > 0 && len(device.Types) > 0 {
+			for _, requested := range normalized.Types {
+				supported := false
+				for _, capability := range device.Types {
+					if capability.Type == requested && capability.Read {
+						supported = true
+						break
+					}
+				}
+				if !supported {
+					return Query{}, Device{}, &UnavailableError{DeviceID: target, Availability: AvailabilityPermissionRequired}
+				}
+			}
+		}
 		normalized.DeviceID = target
 		return normalized, device, nil
 	}
@@ -252,7 +378,12 @@ func finishPage[T any](page Page[T], q Query, now time.Time) Page[T] {
 	page.Version = ProtocolVersion
 	page.DeviceID = q.DeviceID
 	page.Availability = AvailabilityReady
-	page.Start, page.End = q.Start, q.End
+	if page.Start.IsZero() {
+		page.Start = q.Start
+	}
+	if page.End.IsZero() {
+		page.End = q.End
+	}
 	if page.SnapshotAt.IsZero() {
 		page.SnapshotAt = now
 	}

@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
 	"github.com/nwverse/persona/server/internal/node/mcpcatalog"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 )
@@ -35,6 +36,7 @@ const codexStartTimeout = 90 * time.Second
 type codexConn struct {
 	n            *Node
 	p            *assistantProc
+	visitorID    string // prebound tool identity until this process exits
 	key          string // what the persona MCP server reports as its session until the thread exists (resolveAssistantKey)
 	memDir       string // the assistant's memory, shared with Claude (codexMemoryPrompt)
 	resumeSource codexSource
@@ -48,6 +50,8 @@ type codexConn struct {
 
 	mu                  sync.Mutex
 	policy              nodekit.CodexPolicy
+	permissions         codex.ThreadPermissions
+	configuredEffort    string
 	pending             map[int64]chan codexReply
 	asks                map[string]context.CancelFunc // server request id → the phone question waiting for it
 	turnID              string                        // the turn running, "" when idle
@@ -168,8 +172,13 @@ func (n *Node) resolveAssistantKey(id string) string {
 	}
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if p := n.processes.Provisional(id); p != nil && p.id != "" {
-		return p.id
+	if p := n.processes.Provisional(id); p != nil {
+		if p.cx != nil && p.cx.visitorID != "" {
+			return p.cx.visitorID
+		}
+		if p.id != "" {
+			return p.id
+		}
 	}
 	return id
 }

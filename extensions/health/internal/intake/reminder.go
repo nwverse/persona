@@ -2,7 +2,12 @@ package intake
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"errors"
+	"fmt"
 	"math"
 	"strconv"
 	"time"
@@ -267,6 +272,7 @@ func cloneReminderState(state ReminderState) ReminderState {
 		pending := *state.Pending
 		out.Pending = &pending
 	}
+	cloneReminderMaps(&out)
 	return out
 }
 
@@ -337,15 +343,49 @@ func (in *Intake) dueLocked(ctx context.Context, now time.Time) error {
 			"today", today.String(), "goal", settings.Water.Goal, "cups", cups)
 	}
 	occurrence := "water-" + strconv.FormatInt(now.UTC().UnixMilli(), 10)
-	claim := reminder
+	ref, err := newReminderOccurrenceRef()
+	if err != nil {
+		return err
+	}
+	claim := cloneReminderState(reminder)
+	if claim.Installation == "" {
+		claim.Installation = in.installation
+	}
 	claim.Last = now
 	claim.Snooze = time.Time{}
 	claim.Reason = ReasonNone
 	claim.Pending = &PendingReminder{
-		OccurrenceID: occurrence,
-		Title:        tr(lang, "reminder.title"),
-		Body:         body,
+		OccurrenceID:  occurrence,
+		OccurrenceRef: ref,
+		Title:         tr(lang, "reminder.title"),
+		Body:          body,
 	}
+	if claim.Occurrences == nil {
+		claim.Occurrences = map[string]ReminderOccurrence{}
+	}
+	for oldRef, old := range claim.Occurrences {
+		if old.State == OccurrencePending {
+			old.State = OccurrenceSuperseded
+			claim.Occurrences[oldRef] = old
+		}
+	}
+	expires := now.Add(2 * time.Hour)
+	if end, ok := waterClock(settings.Water.End); ok {
+		if dayEnd := waterAt(now, end); dayEnd.After(now) && dayEnd.Before(expires) {
+			expires = dayEnd
+		}
+	}
+	if next := scheduleWater(settings.Water, claim, entries, now, in.location).Next; next.After(now) && next.Before(expires) {
+		expires = next
+	}
+	claim.Occurrences[ref] = ReminderOccurrence{
+		Ref: ref, LegacyID: occurrence, Installation: claim.Installation, IssuedAt: now.UTC(), ExpiresAt: expires.UTC(),
+		SettingsHash: waterSettingsRevision(settings.Water), ItemsRevision: items.Revision,
+		ReminderLast: claim.Last, ReminderSnooze: claim.Snooze,
+		AllowedActions: []ReminderAction{ReminderDrink, ReminderLog, ReminderSnooze},
+		PresetAmount:   AmountFromTenths(int64(settings.Water.Cup) * 10), State: OccurrencePending,
+	}
+	pruneReminderOccurrences(claim.Occurrences, now)
 	ok, err := in.store.CompareAndSetReminder(ctx, reminder, claim)
 	if err != nil || !ok {
 		return err
@@ -353,12 +393,44 @@ func (in *Intake) dueLocked(ctx context.Context, now time.Time) error {
 	return in.deliverPending(ctx, *claim.Pending)
 }
 
+func newReminderOccurrenceRef() (string, error) {
+	raw := make([]byte, 32)
+	if _, err := rand.Read(raw); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(raw), nil
+}
+
+func waterSettingsRevision(c WaterSettings) string {
+	raw := fmt.Sprintf("%d|%d|%t|%s|%s|%d|%t|%t", c.Goal, c.Cup, c.Remind, c.Start, c.End, c.Interval, c.Weekends, c.StopWhenDone)
+	sum := sha256.Sum256([]byte(raw))
+	return hex.EncodeToString(sum[:16])
+}
+
+// pruneReminderOccurrences keeps the persisted map bounded without dropping an in-flight choice.
+func pruneReminderOccurrences(occurrences map[string]ReminderOccurrence, now time.Time) {
+	const keep = 32
+	if len(occurrences) <= keep {
+		return
+	}
+	for ref, occ := range occurrences {
+		if len(occurrences) <= keep {
+			return
+		}
+		if occ.State == OccurrenceConsumed || occ.State == OccurrenceSuperseded || occ.State == OccurrenceRevoked ||
+			!occ.ExpiresAt.After(now) {
+			delete(occurrences, ref)
+		}
+	}
+}
+
 func (in *Intake) deliverPending(ctx context.Context, pending PendingReminder) error {
 	deliveryCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	result, notifyErr := in.notifier.SendWaterReminder(deliveryCtx, ReminderNotification{
-		OccurrenceID: pending.OccurrenceID,
-		Title:        pending.Title,
-		Body:         pending.Body,
+		OccurrenceID:  pending.OccurrenceID,
+		OccurrenceRef: pending.OccurrenceRef,
+		Title:         pending.Title,
+		Body:          pending.Body,
 	})
 	cancel()
 
@@ -388,6 +460,15 @@ func (in *Intake) updatePending(ctx context.Context, occurrence string, mutate f
 	})
 }
 
+// ReminderActionLabels returns the existing localized titles for the three
+// authenticated notification shortcuts. The root notification adapter uses the
+// same copy as the reminder settings page so notification buttons do not grow a
+// second translation surface.
+func ReminderActionLabels(locale string) (drink, amount, snooze string) {
+	lang := normalizeLocale(locale)
+	return tr(lang, "action.drink"), tr(lang, "action.log"), tr(lang, "action.snooze")
+}
+
 func deliveryReason(result DeliveryResult) ReminderReason {
 	switch {
 	case result.Queued:
@@ -414,13 +495,20 @@ func deliveryReason(result DeliveryResult) ReminderReason {
 // occurrence or until a mutation signals a recomputation; there is no 30-second
 // ticker and no second scheduler. Calling Run again in the same process is a
 // no-op. Integration starts it once for the extension's resident lifetime.
-func (in *Intake) Run(ctx context.Context) {
+func (in *Intake) Run(ctx context.Context) { in.RunUntil(ctx, nil) }
+
+// RunUntil is Run with a generation stop signal. Stop asks the loop to finish
+// an operation already in progress and then return; unlike canceling ctx it
+// does not abort the durable reminder write. The sync.Once guard remains: a
+// returned instance cannot be run again, so reassembly must use
+// FreshRunInstance.
+func (in *Intake) RunUntil(ctx context.Context, stop <-chan struct{}) {
 	first := false
 	in.runOnce.Do(func() { first = true })
 	if !first {
 		return
 	}
-	for ctx.Err() == nil {
+	for ctx.Err() == nil && !stopRequested(stop) {
 		now := in.clock.Now()
 		next, err := in.NextDue(ctx, now)
 		if err != nil {
@@ -429,6 +517,8 @@ func (in *Intake) Run(ctx context.Context) {
 		if next.IsZero() {
 			select {
 			case <-ctx.Done():
+				return
+			case <-stop:
 				return
 			case <-in.wake:
 				continue
@@ -448,6 +538,14 @@ func (in *Intake) Run(ctx context.Context) {
 				}
 			}
 			return
+		case <-stop:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			return
 		case <-in.wake:
 			if !timer.Stop() {
 				select {
@@ -456,7 +554,22 @@ func (in *Intake) Run(ctx context.Context) {
 				}
 			}
 		case <-timer.C:
+			if stopRequested(stop) || ctx.Err() != nil {
+				return
+			}
 			_ = in.Due(ctx, in.clock.Now())
 		}
+	}
+}
+
+func stopRequested(stop <-chan struct{}) bool {
+	if stop == nil {
+		return false
+	}
+	select {
+	case <-stop:
+		return true
+	default:
+		return false
 	}
 }

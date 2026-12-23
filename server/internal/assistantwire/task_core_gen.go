@@ -394,6 +394,27 @@ type TaskList struct {
 	NextCursor TaskPageCursor `json:"next_cursor,omitempty"`
 }
 
+// TaskRuntimeName: the engine an Agent runs on, by its id (claude, codex, …); an id a client does not know is shown
+// as it came.
+// It is free text, not a closed set of values.
+type TaskRuntimeName string
+
+// TaskModelName: A model by its id, as the launch names it.
+// It is free text, not a closed set of values.
+type TaskModelName string
+
+// TaskPlannedRun: who the plan names for a task no Agent has worked on: `planned_run` of the task on GET
+// /api/v1/tasks/{id}. The launch the manager worked out when it made the plan; placement may still move it. Absent
+// once an Agent works on the task, on a closed task, without a plan, for an extension's token and from older
+// managers.
+type TaskPlannedRun struct {
+	// The computer it will run on.
+	MachineID wireids.MachineID `json:"machine_id"`
+	Runtime   TaskRuntimeName   `json:"runtime"`
+	// Absent when the launch names none.
+	Model TaskModelName `json:"model,omitempty"`
+}
+
 // TaskWritten: the committed scalar row returned by a Core Task write (POST/PATCH/seen/Inbox commit/external-run),
 // the `task` member of TaskWriteReply. It is the narrow Core receipt: the rich legacy `/todos` write delta carries
 // additional personal fields and count deltas. The lifecycle clocks use omitzero, so an absent clock is the
@@ -427,6 +448,9 @@ type TaskWritten struct {
 	Priority CoreTaskPriority `json:"priority,omitempty"`
 	// Whether the task is muted from supervision and digest nudges; always present.
 	Quiet bool `json:"quiet"`
+	// Monotonic server-owned state revision advanced on every committed edit or lifecycle transition (#39867). Omitted
+	// when zero or from older managers; pass as expected_version on PATCH or cancel for optimistic concurrency control.
+	StateRevision int64 `json:"state_revision,omitempty"`
 	// The bound external run, when one exists.
 	ExternalRun *TaskExternalRun `json:"external_run,omitempty"`
 }
@@ -660,6 +684,7 @@ var taskCoreDefs = map[string]func() any{
 	"TaskSummary":              func() any { return new(TaskSummary) },
 	"TaskListCounts":           func() any { return new(TaskListCounts) },
 	"TaskList":                 func() any { return new(TaskList) },
+	"TaskPlannedRun":           func() any { return new(TaskPlannedRun) },
 	"TaskWritten":              func() any { return new(TaskWritten) },
 	"RolePipelineSummarySwap":  func() any { return new(RolePipelineSummarySwap) },
 	"RolePipelineSummarySeat":  func() any { return new(RolePipelineSummarySeat) },

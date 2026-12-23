@@ -285,6 +285,14 @@ so no two write the same files at once:
 - **index**: the search index ("Search index" below; `.search/`, which only this lane writes). A run reads the files changed since the
   last one and calls no model; its first run on an existing archive reads every file, which is why it does not share a lane.
 
+The archive, topics, organize, titles, minutes and recap lanes share a global heavy-work limit (two runs ordinarily, one while the
+foreground database pool is waiting or full, IO pressure/load is high, or a KB read is recent). A deferred lane stays due and starts at a
+later round, so no scheduled work is dropped; ordinary concurrency returns after a stable quiet window. The index lane uses the same
+signals: its periodic full stat scan is spaced further apart while restricted, a first build waits for a quiet moment, and a running update
+pauses between file batches and index merges while a search is active. Searches take at most two concurrent scan slots, honor their
+caller's cancellation between files, and honor that cancellation while waiting for the index-state lock; an interactive query returns the matches found inside
+its read budget with a partial marker instead of continuing after the caller's deadline. One-time open maintenance also runs from the
+archive lane after the engine is published, so a cold open does not hold the first search behind project and index-file housekeeping.
 Before starting lanes a round only checks, quickly, that the knowledge base is writable and the user's zone readable;
 moving the archive into the user's zone ("Time zones") is the archive lane's first step, so the loop never waits behind a
 lane's writes. The steps' backoffs (a failed source put off, `retryWait`) live with the manager's knowledge base, not the
@@ -1055,6 +1063,10 @@ The same work often has different names in different groups. Previously the mode
 
 - **At the source**: "known projects" during compression includes each project's one-line description (`kb/known_projects`); prompts require recognizing the same work by that description, using its original name,
   and adding this group's name to aliases.
+- **Which aliases these prompts list** (#39846): the names of merged projects stay aliases beyond the bound of 12, so a project merged many times would make every known-projects list and duplicate check longer.
+  Both list all of a project's aliases up to 12; past that, every alias the prompt's text mentions (compared without case, spaces or punctuation; in a duplicate check, the other project's side is the text)
+  and then the ones added last, up to 12 (`promptAliases`). Nothing stored changes, and a name the model writes is looked up among all of them, so an old name still finds its project.
+  The prompts about one project (`kb/project`, `kb/moments_link`) list all of its aliases.
 - **The shown form is not a name** (#5824): known projects are listed as 「名字（别名、…）：一句话」 and models sometimes copied the whole line as the name, so lookups
   found nothing and a new project 「X（a、b）」 appeared; dedupe then merged the real X into it, and the copy's name was shown and copied again (2026-11-06: about 15 such projects in a day).
   The compression prompt now says the name is only the name; `FindProject` retries without the one line and trailing bracket groups (not when what is left is too generic, like 「无」);

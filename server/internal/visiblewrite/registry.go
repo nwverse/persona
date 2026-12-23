@@ -124,7 +124,8 @@ func buildBuiltinPolicies() map[string]ToolPolicy {
 		"machine_redeploy", "task_dispatch", "task_plan", "task_plan_withdraw",
 		"task_retry", "task_review", "task_scope", "task_spawn", "task_start_keys",
 		// assistant
-		"conversations_switch", "external_sources_write", "launcher_import", "model_probe",
+		// The Code Mode orchestrator submits operations; each target retains its own audience and approval policy.
+		"code_exec", "conversations_switch", "external_sources_write", "launcher_import", "model_probe",
 		"model_profile_capture", "model_profile_clear", "model_profile_deactivate",
 		"model_profile_rollback", "model_profile_switch", "owner_action_prepare",
 		"persona_settings", "secret_run", "supervision_finish", "watch_source",

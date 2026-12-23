@@ -4,6 +4,7 @@ package node
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -19,6 +21,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -39,10 +42,97 @@ func (w *injectLogWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+// cliPromptTest records the last fake CLI's argv with NUL separators to preserve argument boundaries and bytes.
+func cliPromptTest(t *testing.T) *cliFixture {
+	t.Helper()
+	return cliTestHome(t, func(t *testing.T, script string) {
+		const record = `printf '%s\000' "$@" > "$CLI_FAKE_DIR/cli-args"` + "\n"
+		fakeClaudeHomeBash(t, strings.Replace(script, fakeCLIAuthStatus, fakeCLIAuthStatus+record, 1))
+	})
+}
+
+func (f *cliFixture) checkClaudeSystemPrompt(t *testing.T, goos, want string) {
+	t.Helper()
+	raw := f.file("cli-args")
+	if raw == "" {
+		t.Fatal("fake Claude did not record its arguments")
+	}
+	args := strings.Split(strings.TrimSuffix(raw, "\x00"), "\x00")
+	flag, inFile := "--append-system-prompt", goos == "windows" && len(want) > nodekit.WindowsInlinePromptMax
+	if inFile {
+		flag = "--append-system-prompt-file"
+	}
+	var value string
+	for i, arg := range args {
+		if name, _, _ := strings.Cut(arg, "="); name != "--append-system-prompt" && name != "--append-system-prompt-file" {
+			continue
+		}
+		if want == "" || value != "" || arg != flag || i+1 >= len(args) || args[i+1] == "" {
+			t.Fatalf("unexpected prompt argument %q", arg)
+		}
+		value = args[i+1]
+	}
+	if inFile {
+		b, err := os.ReadFile(value)
+		if err != nil {
+			t.Fatalf("read Claude prompt file: %v", err)
+		}
+		value = string(b)
+	}
+	if value != want {
+		t.Fatal("Claude did not receive the exact system layer")
+	}
+}
+
+func TestAssistantClaudeSystemPromptArgv(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires a POSIX shell to compare both prompt forms")
+	}
+	policy := strings.Repeat("Keep \"quotes\", % and &.\r\nNext line.\n", 300)[:10_000]
+	for _, tc := range []struct{ name, goos, system string }{
+		{"file", "windows", policy},
+		{"short stays inline", "windows", policy[:nodekit.WindowsInlinePromptMax]},
+		{"inline", "linux", policy},
+		{"empty", "windows", ""},
+		{"write failure", "windows", policy},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := cliPromptTest(t)
+			dir := filepath.Join(f.n.dir, "task-instructions")
+			if tc.name == "write failure" {
+				if err := os.WriteFile(dir, nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			execution := cliExec()
+			execution.SupervisionInstructions = tc.system
+			p, err := f.n.spawnClaudeWithOS(tc.goos, newUUID(), t.TempDir(), "claude", false, false, spawnRound{}, execution)
+			if tc.name == "write failure" {
+				var pathErr *os.PathError
+				if p != nil || !errors.As(err, &pathErr) || pathErr.Path != dir || f.file("cli-argv") != "" {
+					t.Fatalf("expected instruction write error before CLI start, got %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := p.awaitStart(assistantStartWait); err != nil {
+				t.Fatal(err)
+			}
+			cliWait(t, "Claude argv", func() bool { return f.file("cli-argv") != "" })
+			f.checkClaudeSystemPrompt(t, tc.goos, tc.system)
+			if argv := f.file("cli-argv"); tc.name == "file" && len(argv) >= 4096 {
+				t.Fatalf("Claude command has %d bytes, want fewer than 4096", len(argv))
+			}
+		})
+	}
+}
+
 // Exercise the RPC decoder, real process startup, state persistence and idle resume,
 // rather than testing only a flag builder or fingerprint in isolation.
 func TestAssistantSupervisionStartupResumeIsolation(t *testing.T) {
-	f := cliTest(t)
+	f := cliPromptTest(t)
 	ctx, cwd := context.Background(), t.TempDir()
 	policy := prompts.RenderSupervisionInstructions()
 	sendMethod := "assistant.send"
@@ -72,20 +162,15 @@ func TestAssistantSupervisionStartupResumeIsolation(t *testing.T) {
 	}
 	checkStartup := func(id, want string, resume bool) {
 		t.Helper()
-		args := f.file("cli-argv")
-		if want != "" && !strings.Contains(args, "--append-system-prompt "+want) {
-			t.Fatal("CLI did not receive exact policy bytes")
-		}
-		if want == "" && strings.Contains(args, "--append-system-prompt") {
-			t.Fatal("ordinary CLI received supervisor policy")
-		}
-		if resume && !strings.Contains(args, "--resume "+id) {
+		f.checkClaudeSystemPrompt(t, runtime.GOOS, want)
+		if resume && !strings.Contains(f.file("cli-argv"), "--resume "+id) {
 			t.Fatal("role switch did not resume the CLI conversation")
 		}
 	}
 	clearStartup := func() {
 		t.Helper()
 		_ = os.Remove(filepath.Join(f.dir, "cli-argv"))
+		_ = os.Remove(filepath.Join(f.dir, "cli-args"))
 	}
 	id := send("", "First task facts", policy)
 	first := f.proc(id)
@@ -1227,6 +1312,87 @@ func TestAssistantSupervisionNativeCodexRoleChangeWithBackgroundTerminals(t *tes
 		}
 		if cleans := countMethod(t, record, "thread/backgroundTerminals/clean"); cleans != 0 {
 			t.Fatalf("role change cleaned background terminals before refusing; got %d", cleans)
+		}
+	})
+
+	// A background terminal holds the settings a send carries (#38984), but not a role change, nor a queued edit (#39558):
+	// the send applies the edit first, then restarts on it, cleaning the terminal once as with none queued. An edit that
+	// something else holds, or that needs a new process itself, keeps the refusal and leaves the process and the queue as they
+	// were: the restart would lose it. One that fails to apply ends the send before the restart; one refused before is not replayed.
+	t.Run("role_change_restart_and_the_settings_edit_queue", func(t *testing.T) {
+		routine := map[string]any{"permission_mode": proto.ModePlan, "task_execution": true, "model_source": map[string]any{"role": "routine", "routine": "job"}}
+		for _, c := range []struct {
+			name, queued, left, want string // the mode queued before the send, and the one left queued and the one in force after it
+			failed, control          bool
+			code                     string // of the refusal, "" when the role change restarts Codex
+			start, send              map[string]any
+		}{
+			{name: "nothing_queued_restarts_on_the_sends_mode", want: proto.ModePlan, send: map[string]any{"permission_mode": proto.ModePlan}},
+			{name: "a_queued_edit_is_applied_and_the_restart_runs_on_it", queued: proto.ModePlan, want: proto.ModePlan},
+			{name: "a_queued_edit_keeps_the_refusal", queued: proto.ModeDefault, left: proto.ModeDefault, want: proto.ModePlan, code: "busy", start: routine, send: routine},
+			{name: "a_queued_edit_keeps_the_refusal_under_a_control_request", queued: proto.ModePlan, left: proto.ModePlan, want: proto.ModeBypass, code: "busy", control: true},
+			{name: "a_queued_edit_that_fails_ends_the_send", queued: proto.ModeDefault, left: proto.ModeDefault, want: proto.ModeBypass, code: string(proto.CodeModesUnsupported)},
+			{name: "a_refused_edit_is_not_replayed", queued: proto.ModePlan, left: proto.ModePlan, want: proto.ModeBypass, failed: true},
+		} {
+			t.Run(c.name, func(t *testing.T) {
+				node, _, cwd, policy, record, _ := setup(t, `[{"command":"find /tmp/stalled"}]`)
+				params := map[string]any{"launcher": "codex", "cwd": cwd, "text": "initial ordinary turn"}
+				maps.Copy(params, c.start)
+				raw, err := nodeCall(t, node, "assistant.send", params)
+				var res struct {
+					ID string `json:"session_id"`
+				}
+				if err != nil || json.Unmarshal(raw, &res) != nil || res.ID == "" {
+					t.Fatalf("send result: %s (%v)", raw, err)
+				}
+				id := res.ID
+				t.Cleanup(func() { node.stopAssistant(id) })
+				cliWait(t, "idle turn with lingering background terminal", func() bool {
+					proc := procOf(node, id)
+					if proc == nil {
+						return false
+					}
+					proc.mu.Lock()
+					defer proc.mu.Unlock()
+					return !proc.busy && len(proc.tasks) == 1
+				})
+				first := procOf(node, id)
+				writeOfflineAssistantHeader(t, node.home, id, cwd, nil)
+				first.mu.Lock()
+				first.lastOut.Store(int64(time.Hour)) // the send applies the edit, not the look once it is quiet
+				if c.control {
+					first.controls = map[string]chan assistantControlResponse{"c": nil}
+				}
+				first.mu.Unlock()
+				node.assistantExec().RememberModes(id, c.queued, "", c.failed) // as a blocked (or refused) edit leaves it
+				modeNow := func() string {
+					node.mu.Lock()
+					defer node.mu.Unlock()
+					return node.modes[id].Mode
+				}
+				params = map[string]any{"session_id": id, "launcher": "codex", "cwd": cwd, "text": "promoted", "supervision_instructions": policy}
+				maps.Copy(params, c.send)
+				_, err = nodeCall(t, node, "assistant.send", params)
+				qMode, _, qFailed := node.assistantExec().PendingModes(id)
+				restarted, refused := procOf(node, id) != first, c.code != ""
+				var rpcErr *rpc.Error
+				code := ""
+				if errors.As(err, &rpcErr) {
+					code = string(rpcErr.Code)
+				}
+				cleans := countMethod(t, record, "thread/backgroundTerminals/clean")
+				first.mu.Lock()
+				listed := len(first.tasks)
+				first.mu.Unlock()
+				if code != c.code || (err != nil) != refused || restarted == refused || refused && (first.stopped.Load() || !first.alive() || listed != 1) || modeNow() != c.want ||
+					qMode != c.left || qFailed != (c.failed || refused && c.code != "busy") || cleans != map[bool]int{false: 1}[refused] {
+					t.Fatalf("err=%v (%s) restarted=%v mode %q queue=(%q, failed %v) cleans=%d listed=%d, want code %q mode %q queue %q",
+						err, code, restarted, modeNow(), qMode, qFailed, cleans, listed, c.code, c.want, c.left)
+				}
+				if sent, _ := os.ReadFile(record); !refused && strings.Contains(string(sent[bytes.LastIndex(sent, []byte(`"thread/resume"`)):]), `"sandbox":"read-only"`) != (c.want == proto.ModePlan) {
+					t.Fatalf("the new process does not run on mode %q", c.want)
+				}
+			})
 		}
 	})
 }

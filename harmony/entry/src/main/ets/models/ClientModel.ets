@@ -126,11 +126,14 @@ import { scopeKey, sessionCapabilities, TranscriptReducer, projectTranscriptRows
 import type { WorkInspectionStep, TranscriptProjectionMemory, TranscriptDisplayRow, SessionCapabilityInput, EffectiveSessionCapabilities, TranscriptItem, TranscriptSnapshot, JsonObject } from '../core/Domain';
 import { isHealthModuleAllowed, isRecordingModuleAllowed } from '../core/XiaoYiActions';
 import {
+  EXTERNAL_REVIEW_MODULE_FEATURE,
   LARK_MODULE_FEATURE,
   MAIL_MODULE_FEATURE,
+  WEEKLY_REVIEW_MODULE_FEATURE,
   hasRegisteredPushRoute,
   isHubModuleAllowed,
   isHubPageHidden,
+  isOptInHubModuleAllowed,
   parseHiddenHubPages
 } from '../core/HubModules';
 import { buildNextSuggestionsPayload, parseAssistantNextSuggestions, resolveAuthoritativeNextSuggestions } from '../core/NextSuggestions';
@@ -234,10 +237,12 @@ class LocalHealthSnapshotStorage implements HealthSnapshotBacking {
     this.current = current;
     this.epoch = store.revision('health:watch:types:' + scope);
   }
+  private ownsKey(key: string): boolean {
+    return key === 'health:watch:types:' + this.scope || key === 'health:snapshot:' + this.scope + ':summary' ||
+      key.startsWith('health:watch:snapshot:' + this.scope + ':');
+  }
   private accepts(key: string): boolean {
-    return this.current() && this.store.accepts(key, this.epoch) &&
-      (key === 'health:watch:types:' + this.scope || key === 'health:snapshot:' + this.scope + ':summary' ||
-        key.startsWith('health:watch:snapshot:' + this.scope + ':'));
+    return this.current() && this.store.accepts(key, this.epoch) && this.ownsKey(key);
   }
   async get(key: string): Promise<string> {
     if (!this.accepts(key)) return '';
@@ -250,6 +255,11 @@ class LocalHealthSnapshotStorage implements HealthSnapshotBacking {
   }
   async remove(key: string): Promise<void> {
     if (this.accepts(key)) await this.store.remove(key, this.epoch);
+  }
+  async removeForCleanup(key: string): Promise<void> {
+    // Account switching has already made current() false, but this key still names the exact
+    // retired scope and epoch. Remove only that old row; never touch the replacement scope.
+    if (this.ownsKey(key)) await this.store.remove(key, this.epoch);
   }
 }
 
@@ -664,6 +674,12 @@ export class ClientModel {
   isHealthModuleAllowed(): boolean {
     return this.connected && isHealthModuleAllowed(this.features);
   }
+  isExternalReviewModuleAllowed(): boolean {
+    return !this.demo && isOptInHubModuleAllowed(EXTERNAL_REVIEW_MODULE_FEATURE, this.features, this.connected);
+  }
+  isWeeklyReviewModuleAllowed(): boolean {
+    return this.demo || isOptInHubModuleAllowed(WEEKLY_REVIEW_MODULE_FEATURE, this.features, this.connected);
+  }
   canPreviewDemoRecordings(): boolean { return this.demo; }
   mailModuleAllowed(): boolean {
     return this.demo || isHubModuleAllowed(MAIL_MODULE_FEATURE, this.features, this.rememberedHubModules);
@@ -760,6 +776,7 @@ export class ClientModel {
   private continuingNewChatTarget: string = '';
   private directoryParent: ClientModel | undefined;
   @Trace todos: ResourceRow[] = [];
+  @Trace taskChangeRevision: number = 0;
   @Trace knowledge: ResourceRow[] = [];
   @Trace knowledgeKind: string = 'projects';
   @Trace inbox: ResourceRow[] = [];
