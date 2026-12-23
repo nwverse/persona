@@ -243,9 +243,9 @@ func ephemeralRuntimeFile(name string) bool {
 
 // isExcludedKBPath reports whether kbRelPath (slash-separated, relative to a knowledge-base root)
 // is an excluded transient artifact: ephemeral meeting audio, the KB-root rotating outbound
-// composer telemetry log (outbound_compose.jsonl*), the local doc write ledger
-// (outbound_doc_writes.jsonl*), or the KB-root heavy-disk lock (.heavy-disk.lock, kb/heavydisk),
-// a process lock shared with host tools.
+// composer telemetry log (outbound_compose.jsonl*), or the local doc write ledger
+// (outbound_doc_writes.jsonl*).
+// It also covers the KB-root heavy-disk lock (.heavy-disk.lock, kb/heavydisk), a process lock shared with host tools.
 func isExcludedKBPath(kbRelPath string) bool {
 	if recordingwire.IsMeetingAudioPath(kbRelPath) {
 		return true
