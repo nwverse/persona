@@ -58,7 +58,8 @@ type sessionState struct {
 	// CodexGoalPause records that Persona, not the user, paused this goal and may resume it.
 	CodexGoalPause *codexGoalPauseOwnership `json:"codex_goal_pause,omitempty"`
 
-	SegmentRetired bool `json:"segment_retired,omitempty"`
+	VisitorRun     *nodekit.VisitorRun `json:"visitor_run,omitempty"` // when and where a visitor's session may have started processes; nil: it cannot
+	SegmentRetired bool                `json:"segment_retired,omitempty"`
 	// RetiredAtEpoch and MinSegmentEpoch are the segment's optional monotonic fence (#18578): the logical epoch its
 	// last retirement named, and the lowest epoch a restore or send may still name once an activation sealed it.
 	// A manager from before sends no segment_epoch and is never refused by them; neither ever goes down.
@@ -77,21 +78,20 @@ type sessionState struct {
 	ReclaimedHerdr         bool       `json:"reclaimed_herdr,omitempty"` // routing hint only, never a live binding
 	// PersonaTab reports that Pane was opened by Persona itself (not adopted via Run Agent Here), so a herdr restart
 	// that drops pane metadata tokens can safely restore persona_tab while the Agent is live there.
-	PersonaTab        bool                `json:"persona_tab,omitempty"`
-	Launcher          string              `json:"launcher"`
-	Model             string              `json:"model,omitempty"`
-	ModelFingerprint  string              `json:"model_fingerprint,omitempty"`
-	ModelEffort       string              `json:"model_effort,omitempty"`
-	CodexStartTier    string              `json:"codex_start_tier,omitempty"`
-	ModelFromRecovery bool                `json:"model_from_recovery,omitempty"` // Model came from automatic recovery, not an explicit pick (#15622)
-	TaskExecution     bool                `json:"task_execution,omitempty"`      // the last Assistant input used strict scheduled execution
-	RuntimeAssistant  bool                `json:"runtime_assistant,omitempty"`   // the node started or addressed it as an assistant conversation
-	Origin            string              `json:"origin,omitempty"`              // manager-recorded conversation source, for model-call authorization
-	OriginKnown       bool                `json:"origin_known,omitempty"`        // manager explicitly decided origin; false on pre-upgrade records
-	Visitor           bool                `json:"visitor,omitempty"`             // manager-vouched visitor-tree session; sticky across reloads/restarts
-	VisitorRun        *nodekit.VisitorRun `json:"visitor_run,omitempty"`         // when and where it may have started processes; nil: it cannot run commands
-	ConfigDir         string              `json:"config_dir,omitempty"`
-	Cwd               string              `json:"cwd"`
+	PersonaTab        bool   `json:"persona_tab,omitempty"`
+	Launcher          string `json:"launcher"`
+	Model             string `json:"model,omitempty"`
+	ModelFingerprint  string `json:"model_fingerprint,omitempty"`
+	ModelEffort       string `json:"model_effort,omitempty"`
+	CodexStartTier    string `json:"codex_start_tier,omitempty"`
+	ModelFromRecovery bool   `json:"model_from_recovery,omitempty"` // Model came from automatic recovery, not an explicit pick (#15622)
+	TaskExecution     bool   `json:"task_execution,omitempty"`      // the last Assistant input used strict scheduled execution
+	RuntimeAssistant  bool   `json:"runtime_assistant,omitempty"`   // the node started or addressed it as an assistant conversation
+	Origin            string `json:"origin,omitempty"`              // manager-recorded conversation source, for model-call authorization
+	OriginKnown       bool   `json:"origin_known,omitempty"`        // manager explicitly decided origin; false on pre-upgrade records
+	Visitor           bool   `json:"visitor,omitempty"`             // manager-vouched visitor-tree session; sticky across reloads/restarts
+	ConfigDir         string `json:"config_dir,omitempty"`
+	Cwd               string `json:"cwd"`
 	// MCPPolicy is the third-party MCP exposure this Agent started with. Nil on a row written before the policy keeps
 	// the legacy inheritance behavior on resume; a non-nil policy is retained across restarts and launcher switches.
 	MCPPolicy      *agentMCPPolicy `json:"mcp_policy,omitempty"`

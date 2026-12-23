@@ -19,7 +19,6 @@ import (
 	"github.com/nwverse/persona/server/internal/localpath"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
-	"github.com/nwverse/persona/server/internal/procinfo"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -767,10 +766,7 @@ func (n *Node) requestOf(c net.Conn) (session string, unsure []string) {
 	if pid, err := peerPID(c); err == nil {
 		line = lineage(pid, parentPID)
 	}
-	own := line
-	if i := slices.IndexFunc(line, func(pid int) bool { return slices.Contains(nodeLineage(), pid) }); i >= 0 {
-		own = line[:i]
-	}
+	own := nodekit.Below(line, nodeLineage())
 	roots, owners := n.localAssistantRoots(), false
 	for _, pid := range own {
 		ids := []string{roots[pid]}
@@ -800,21 +796,15 @@ func (n *Node) requestOf(c net.Conn) (session string, unsure []string) {
 	return session, unsure
 }
 
-// processesOf are line's processes as nodekit.WhoseProcess takes them.
-func (n *Node) processesOf(line []int) (out []nodekit.Process) {
-	node, pis := nodeLineage(), n.runtimes.pidsOf(piAgent)
-	for _, pid := range line {
-		at, _ := procinfo.StartTime(pid)
-		out = append(out, nodekit.Process{PID: pid, Start: at, Adopts: slices.Contains(node, pid) || nodekit.AdoptsOrphans(pid), Shared: slices.Contains(pis, pid)})
-	}
-	return out
+// processesOf are line's processes; a Pi's may run several sessions.
+func (n *Node) processesOf(line []int) []nodekit.Process {
+	return nodekit.ProcessesOf(line, nodeLineage(), n.runtimes.pidsOf(piAgent))
 }
 
 func (n *Node) visitorSpans(runs map[string]nodekit.VisitorRun) (out []nodekit.VisitorSpan) {
 	for id, r := range runs {
 		row, _, listed := n.runtimes.rowOf(id)
-		working := listed && (row.Status == proto.StatusWorking || row.Status == proto.StatusBlocked)
-		out = append(out, r.Span(id, listed, working, n.bootAt, time.Now(), func(pid int, start string) bool { return start != "" && procStartMark(pid) == start }))
+		out = append(out, r.Span(id, row, listed, n.bootAt, time.Now()))
 	}
 	return out
 }
@@ -843,39 +833,14 @@ func (n *Node) bindRequest(ctx context.Context, c net.Conn, req *sockRequest) bo
 	return len(unsure) == 0
 }
 
-// runtimeMayAsk says whether runtime h may ask for tools as session ("" or one it does not run: for none it names): not
-// when a visitor's session started its process, or may have and it is a Pi whose parent has ended; nor for no session
-// while it runs one of theirs, which may be the one.
+// runtimeMayAsk says whether runtime h may ask for tools as session ("" or one it does not run: for none it names).
 func (n *Node) runtimeMayAsk(ctx context.Context, h *runtimeConn, session string) bool {
 	if n.awaitStateLoaded(ctx) != nil {
 		return false
 	}
 	runs, some := n.state.visitors()
-	if !some {
-		return true
-	}
-	line, spans := lineage(runtimeConnPID(h), parentPID), n.visitorSpans(runs)
-	procs := n.processesOf(line)
-	if len(line) > 1 {
-		if id, unsure, shared := nodekit.WhoseProcess(procs[1:], spans); id != "" || shared && len(unsure) > 0 {
-			return false
-		}
-	}
-	if h.ownPi() && (len(line) == 1 || procs[1].Adopts) {
-		procs[0].Shared = false
-		others := slices.DeleteFunc(slices.Clone(spans), func(s nodekit.VisitorSpan) bool { return s.PID == line[0] })
-		if _, unsure, _ := nodekit.WhoseProcess(procs[:1], others); len(unsure) > 0 {
-			return false
-		}
-	}
-	return h.agent() != piAgent || n.runtimes.owns(h, session) ||
-		!slices.ContainsFunc(spans, func(s nodekit.VisitorSpan) bool { return s.PID == line[0] || s.PID == 0 && s.Until.IsZero() })
-}
-
-// ownPi says whether h is the connection of a Pi of its own (a terminal's, or one a program runs), not of pi-web, whose
-// one process runs many sessions, or its companion.
-func (h *runtimeConn) ownPi() bool {
-	return h.agent() == piAgent && h.id() != "pi-web" && h.id() != "pi-files"
+	return !some || nodekit.RuntimeMayAsk(n.processesOf(lineage(runtimeConnPID(h), parentPID)), n.visitorSpans(runs), nodekit.OwnPi(h.agent(), h.id()),
+		h.agent() == piAgent && !n.runtimes.owns(h, session))
 }
 
 // noteVisitorRuns keeps when each visitor's session on Pi is active, and where, as its runtimes list it now.
@@ -883,41 +848,25 @@ func (n *Node) noteVisitorRuns() {
 	runs, _ := n.state.visitors()
 	for id, r := range runs {
 		row, h, listed := n.runtimes.rowOf(id)
-		if !listed {
-			if r.PID == 0 || !slices.Contains(n.runtimes.pidsOf(piAgent), r.PID) {
-				continue // its runtime may come back
-			}
-			row.Status = proto.StatusOffline // it does not run it any more
-		}
-		was := r
-		if r.PID, r.Start, r.Alone = 0, "", false; row.Status != proto.StatusOffline {
-			r.PID = runtimeConnPID(h)
-			r.Start, r.Alone = procStartMark(r.PID), h.ownPi() && h.listLen() == 1
-		}
-		if row.UpdatedAt.After(r.Seen) {
-			r.Seen = row.UpdatedAt
-		}
-		if row.Status == proto.StatusWorking || row.Status == proto.StatusBlocked {
-			r.Seen = time.Now()
-		}
-		if r.PID != was.PID || r.Start != was.Start || r.Alone != was.Alone || r.Seen.Sub(was.Seen) > 30*time.Second {
-			n.state.update(id, func(st *sessionState) bool { st.VisitorRun = &r; return true })
+		if !listed && !r.LiveIn(n.runtimes.pidsOf(piAgent)) {
+			continue // its runtime may come back
+		} // else its runtime does not run it any more
+		if next := r.Listed(row, runtimeConnPID(h), listed && nodekit.OwnPi(h.agent(), h.id()) && h.listLen() == 1, time.Now()); next != nil {
+			n.state.update(id, func(st *sessionState) bool { st.VisitorRun = next; return true })
 		}
 	}
 }
 
-// noteVisitorSent: a message goes to session id, whose turn starts processes before its runtime says that it works.
+// noteVisitorSent: a message goes to session id.
 func (n *Node) noteVisitorSent(id string) {
 	if n.state == nil || id == "" {
 		return
 	}
 	n.state.update(id, func(st *sessionState) bool {
-		if !st.Visitor || st.VisitorRun == nil {
-			return false
+		if st.VisitorRun != nil {
+			st.VisitorRun = st.VisitorRun.Sent(time.Now())
 		}
-		r := *st.VisitorRun
-		r.Seen, st.VisitorRun = time.Now(), &r
-		return true
+		return st.VisitorRun != nil
 	})
 }
 
@@ -927,6 +876,7 @@ func (s *stateFile) visitors() (runs map[string]nodekit.VisitorRun, some bool) {
 	if s == nil {
 		return nil, false
 	}
+	runs = map[string]nodekit.VisitorRun{}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for id, st := range s.Sessions {
@@ -935,10 +885,7 @@ func (s *stateFile) visitors() (runs map[string]nodekit.VisitorRun, some bool) {
 		}
 		some = true
 		if st.VisitorRun != nil || st.Launcher == piAgent || st.Launcher == "pi-web" {
-			if runs == nil {
-				runs = map[string]nodekit.VisitorRun{}
-			}
-			runs[id] = *cmp.Or(st.VisitorRun, &nodekit.VisitorRun{From: st.StartedAt, Seen: st.StartedAt})
+			runs[id] = *cmp.Or(st.VisitorRun, nodekit.NewVisitorRun(st.StartedAt))
 		}
 	}
 	return runs, some
