@@ -1,5 +1,12 @@
 # Lessons: assistant (headless Claude / Codex)
 
+- A cache keyed by a published snapshot's identity keeps every snapshot it still holds alive (#39834). The
+  archive publishes a new `*map` on every write, so a cache of eight entries held eight record maps and eight
+  projections of every machine's rows. Keep only the current snapshot and key entries by what callers share:
+  machines taking turns on one snapshot had kept replacing each other's single cached tail.
+  Measure retained heap across several generations with a fresh identity each time; one reused `&variable`
+  hides the leak.
+
 - Test the Codex policy before the approval callback as well as the callback itself (#38497).
   With a read-only sandbox and approvals disabled, Codex can reject an unannotated tool before the
   node sees it. Exercise a real app-server with a local fixture and check both a permitted report and
