@@ -130,6 +130,9 @@ export function coreWaitToTodoWait(wait: CoreTaskWait): TodoWait {
   };
 }
 
+const coreWaitOnRow = (wait: CoreTaskWait): Pick<Todo, "wait" | "waits_for"> =>
+  ({ wait: coreWaitToTodoWait(wait), waits_for: wait.blocked_by?.map((p) => p.id) });
+
 /**
  * Adapt one narrow Core Task summary to the wide legacy `Todo` row the store/UI cache consumes. TaskSummary overlaps
  * Todo's scalar fields by wire construction (id/manager/title/clocks/due/project/priority/direction/…), so the
@@ -154,7 +157,7 @@ export function taskSummaryToTodo(summary: TaskSummary): Todo {
     updated_at: summary.updated_at,
     ...phaseLifecycle(summary),
     ...(priority !== undefined ? { priority } : {}),
-    ...(summary.wait ? { wait: coreWaitToTodoWait(summary.wait) } : {}),
+    ...(summary.wait ? coreWaitOnRow(summary.wait) : {}),
     ...(direction ? { origin: direction } : {}),
     ...(summary.phase === "working" && summary.working?.reason === "reviewing" ? { supervision: { supervisor: direction, state: "pending_review" } } : {}),
   };
@@ -254,7 +257,7 @@ export function taskDetailToTodoRow(detail: TaskDetailRow | undefined | null): T
     updated_at: detail.updated_at,
     ...phaseLifecycle(detail as unknown as TaskSummary),
     ...(priority !== undefined ? { priority } : {}),
-    ...(detail.wait ? { wait: coreWaitToTodoWait(detail.wait) } : {}),
+    ...(detail.wait ? coreWaitOnRow(detail.wait) : {}),
   };
 }
 

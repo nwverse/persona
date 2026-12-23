@@ -10,8 +10,8 @@
 // names one of the things a task waits for and may leave others out (a Core row's `blocked_by` has no pull request and
 // no manual check), so the words speak of everything it waits for.
 // Anything else says nothing: a guess here would be a promise. So does a task whose plan this page has not loaded, as the
-// list names no plan and that one may be about to start it. The first two also need every task it still waits for to be
-// here and under way (`allComing`): one that nobody finishes holds it for good, whatever the others do.
+// list names no plan and that one may be about to start it. The first two also need everything the page knows it still
+// waits for to be a task somebody may still finish (`allComing`): one that is stuck holds it, whatever the others do.
 import type { PlanTask, TaskPlan } from "./feed";
 import { planTaskOf } from "./start-retry";
 import { fromCoreSummary } from "./task-wait";
@@ -19,19 +19,29 @@ import { failedToStart, isCancelled, isSupersededFailedStart, type Todo } from "
 
 export type WaitNext = "auto" | "accepted" | "told" | "handoff";
 
-/** Whether everything the page knows this task still waits for can still be done. The manager names it on the plan's task,
- *  as the queue's blockers and as its prerequisites with which of them are done; a To-dos row lists its links too. One that
- *  was cancelled or did not start, replaced by another or not, holds the task until somebody acts
- *  (todo_blockers_reconcile.go). Nor is anything known of one the page does not have, or of a pull request. */
+/** Whether everything the page knows this task still waits for can still be done. The manager names it in several places,
+ *  none of them whole: the row's wait, its links and open blockers, the queue's blockers (for `todo_blockers`, as they
+ *  were when it was queued), and the plan task's prerequisites with which of them are done. One that was cancelled or did
+ *  not start, replaced by another or not, holds the task until somebody acts (todo_blockers_reconcile.go), also when it
+ *  was done before. */
 function allComing(todo: Todo, task: PlanTask, find: (id: string) => Todo | undefined): boolean {
-  if (task.queue && !task.queue.blockers?.length) return false; // it is still being looked up
-  const listed = task.prerequisites ?? [];
-  const named = todo.wait?.handoff_todo_id;
-  const ids = [...(task.queue?.blockers ?? []), ...listed.map((p) => p.todo_id), ...(todo.after ?? []), ...(named ? [named] : [])];
-  return ids.every((id) => {
-    if (listed.some((p) => p.todo_id === id && p.done)) return true;
+  const { queue, prerequisites: listed = [] } = task;
+  const named = todo.wait?.kind === "todo_handoff" ? todo.wait.handoff_todo_id : undefined;
+  const open = todo.active_blockers ?? [];
+  // a pull request or a manual check may never come: another kind of wait, or one the Core list leaves unnamed
+  if (!named || open.some((b) => b.kind !== "todo_done") || queue && !queue.blockers?.length) return false;
+  const now: string[] = [named, ...(todo.waits_for ?? []), ...open.map((b) => b.target_ref)]; // what the row waits for as it is
+  // A start that needs acceptance is held to the links it was approved with, and its queue lists what holds it now: one
+  // the row has lost since holds it until the link is back or a new plan is approved.
+  if (queue?.key === "request_prerequisites" && queue.blockers?.some((id) => !now.includes(id))) return false;
+  return [...now, ...(todo.after ?? []), ...(queue?.blockers ?? []), ...listed.map((p) => p.todo_id)].every((id) => {
+    const done = listed.some((p) => p.todo_id === id && p.done);
     const other = find(id);
-    return !!other && !isCancelled(other) && !failedToStart(other) && !isSupersededFailedStart(other);
+    if (other && (isCancelled(other) || failedToStart(other) || isSupersededFailedStart(other))) return false;
+    if (other && !other.done_at) return true;
+    // Closed or not here. While its row still waits for it, it is not over: a piece closed without the acceptance its
+    // request asks for. Else it is when the manager says so, or when it is closed here and no acceptance is asked for.
+    return !now.includes(id) && (done || !!other && queue?.key !== "request_prerequisites");
   });
 }
 

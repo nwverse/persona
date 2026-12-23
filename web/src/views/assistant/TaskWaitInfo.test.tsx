@@ -1058,8 +1058,8 @@ describe("a wait says only what is known", () => {
       await act(async () => root.unmount());
       root = createRoot(host);
     }
-    const said = async (todos: Todo[]) => {
-      know(todos, plan("todo_blockers", ["a", "b"]));
+    const said = async (todos: Todo[], queued = ["a", "b"]) => {
+      know(todos, plan("todo_blockers", queued));
       await act(async () => root.render(<TaskWaitInfo todo={listed(both)} />));
       if (!box()) await toggle();
       const words = text("[data-wait-next]");
@@ -1071,6 +1071,9 @@ describe("a wait says only what is known", () => {
     expect(await said([venue])).toBe("");
     // another manager's task of that id is not the one
     expect(await said([venue, { ...badges, manager: "release-manager" }])).toBe("");
+    // the second was linked after the task was queued: the plan here does not list it, the task's own row does
+    expect(await said([venue, badges], ["a"])).toBe(t("task-wait.next_auto"));
+    expect(await said([venue, { ...badges, phase: "cancelled", cancelled_at: "2026-11-17T11:30:00Z" }], ["a"])).toBe("");
   });
 
   it("does not call a pull request or a manual check another task: the list says only that something holds it", async () => {

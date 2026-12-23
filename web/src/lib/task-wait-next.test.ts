@@ -18,8 +18,8 @@ const next = (todo: Todo, plans: Record<string, TaskPlan>, supervision: string |
 describe("waitNext", () => {
   it("says a planned task starts by itself only while its plan's queue holds it for what it waits for", () => {
     expect(next(row(), plan({ key: "todo_blockers", reason: "Waiting" }), "all")).toBe("auto");
-    // with supervision messages off too, and when the row itself does not name the task
-    expect(next(row({ wait: { kind: "todo_handoff" } }), plan({ key: "todo_blockers", reason: "Waiting" }), "off")).toBe("auto");
+    // with supervision messages off too
+    expect(next(row(), plan({ key: "todo_blockers", reason: "Waiting" }), "off")).toBe("auto");
     // the Core list does not say that the task is parked: a date or a reply is no wait its plan's queue ends
     for (const kind of ["date", "person_reply", "external_event", "parked"]) {
       expect(next(row({ wait: { kind, reason: "Later" } }), plan({ key: "todo_blockers", reason: "Waiting" }), "all"), kind).toBeUndefined();
@@ -74,18 +74,24 @@ describe("waitNext", () => {
   });
 
   it("asks that of every task it still waits for, not only of the one its row names", () => {
+    const both = row({ waits_for: ["check", "badges"] });
     const list = (done = false) => ({ prerequisites: [{ todo_id: "check", done: false }, { todo_id: "badges", done }] });
     for (const queue of held.map((q) => q && { ...q, blockers: ["check", "badges"] })) {
-      expect(next(row(), plan(queue, "started", list()), "all", [other(), other(undefined, "badges")]), JSON.stringify(queue)).toBeDefined();
+      expect(next(both, plan(queue, "started", list()), "all", [other(), other(undefined, "badges")]), JSON.stringify(queue)).toBeDefined();
       for (const more of stuck) {
-        expect(next(row(), plan(queue, "started", list()), "all", [other(), other(more, "badges")]), JSON.stringify([queue, more])).toBeUndefined();
+        expect(next(both, plan(queue, "started", list()), "all", [other(), other(more, "badges")]), JSON.stringify([queue, more])).toBeUndefined();
       }
       // one the page does not have: nobody here knows how it stands
-      expect(next(row(), plan(queue, "started", list()), "all"), JSON.stringify(queue)).toBeUndefined();
+      expect(next(both, plan(queue, "started", list()), "all"), JSON.stringify(queue)).toBeUndefined();
     }
     // … unless the manager says that one is done
     expect(next(row(), plan(undefined, "started", list(true)), "all")).toBe("told");
     expect(next(row({ phase: undefined, after: ["check", "badges"] }), plan(undefined, "started", list(true)), "all")).toBe("told");
+    // … and not when that one was done, and was then cancelled: the page's own row is the newer word
+    for (const more of stuck) {
+      expect(next(row(), plan(undefined, "started", list(true)), "all", [other(), other(more, "badges")]), JSON.stringify(more)).toBeUndefined();
+      expect(next(row(), plan({ key: "todo_blockers", reason: "Waiting" }, "started", list(true)), "all", [other(), other(more, "badges")]), JSON.stringify(more)).toBeUndefined();
+    }
     // a To-dos row's own links count, listed by the plan or not
     expect(next(row({ phase: undefined, after: ["check", "badges"] }), plan(), "all", [other(), other({ start_error: "Offline" }, "badges")])).toBeUndefined();
   });
@@ -94,6 +100,52 @@ describe("waitNext", () => {
     for (const blockers of [["https://github.com/acme/site/pull/7"], ["check", "https://github.com/acme/site/pull/7"], [], undefined]) {
       expect(next(row(), plan({ key: "todo_blockers", reason: "Waiting", blockers }), "all"), JSON.stringify(blockers)).toBeUndefined();
     }
+  });
+
+  it("reads what was added after the task was queued from its row, as the queue keeps its first list", () => {
+    const queued = plan({ key: "todo_blockers", reason: "Waiting" });
+    // the Core list leaves a pull request or a manual check unnamed; a To-dos row has it as its wait or among its blockers
+    expect(next(row({ wait: { kind: "todo_handoff" } }), queued, "all")).toBeUndefined();
+    const full = { phase: undefined, view: { section: "waiting", phase: "waiting", reason: "parked" } };
+    expect(next(row({ ...full, wait: { kind: "pr_merge", waiting_on: "PR #7" } }), queued, "all")).toBeUndefined();
+    const blocker = (kind: string, target_ref: string) => ({ id: target_ref, kind, target_ref, state: "active" });
+    expect(next(row({ ...full, active_blockers: [blocker("todo_done", "check")] }), queued, "all")).toBe("auto");
+    expect(next(row({ ...full, active_blockers: [blocker("todo_done", "check"), blocker("external_pr", "acme/site#7")] }), queued, "all")).toBeUndefined();
+    // a second task, named by either kind of row
+    for (const more of [{ waits_for: ["check", "badges"] }, { ...full, active_blockers: [blocker("todo_done", "check"), blocker("todo_done", "badges")] }]) {
+      expect(next(row(more), queued, "all", [other(), other(undefined, "badges")]), JSON.stringify(more)).toBe("auto");
+      expect(next(row(more), queued, "all", [other(), other({ phase: "cancelled", cancelled_at: AT }, "badges")]), JSON.stringify(more)).toBeUndefined();
+    }
+  });
+
+  it("does not count on a task that was closed while the manager goes on waiting for it", () => {
+    const gate = { key: "request_prerequisites", reason: "Waiting" };
+    const start = { key: "todo_blockers", reason: "Waiting" };
+    const closed = { phase: "done", done_at: AT };
+    // the row still waits for it: its request asks for an acceptance too, or the plan here is older than the row
+    for (const done of [false, true]) {
+      for (const queue of [gate, start, undefined]) {
+        const plans = plan(queue, "started", { prerequisites: [{ todo_id: "check", done }] });
+        expect(next(row(), plans, "all", [other(closed)]), JSON.stringify([done, queue])).toBeUndefined();
+        expect(next(row(), plans, "all", []), JSON.stringify([done, queue])).toBeUndefined();
+      }
+    }
+    // one its row no longer waits for: done is enough, unless the request asks for the acceptance
+    const both = ["check", "badges"];
+    const others = [other(), other(closed, "badges")];
+    expect(next(row(), plan({ ...start, blockers: both }), "all", others)).toBe("auto");
+    expect(next(row(), plan({ ...gate, blockers: both }), "all", others)).toBeUndefined();
+    expect(next(row(), plan(gate, "started", { prerequisites: [{ todo_id: "badges", done: true }] }), "all", others)).toBe("accepted");
+  });
+
+  it("promises nothing behind an approved start whose link was taken away: it is held to what was approved", () => {
+    const gate = { key: "request_prerequisites", reason: "Waiting" };
+    const others = [other(), other(undefined, "badges")];
+    // every task is under way, and the row waits for the one only
+    expect(next(row(), plan({ ...gate, blockers: ["badges"] }), "all", others)).toBeUndefined();
+    expect(next(row({ waits_for: ["check", "badges"] }), plan({ ...gate, blockers: ["check", "badges"] }), "all", others)).toBe("accepted");
+    // the other queue goes by the links as they are
+    expect(next(row(), plan({ key: "todo_blockers", reason: "Waiting", blockers: ["check", "badges"] }), "all", others)).toBe("auto");
   });
 
   it("says a result asked of another task comes back to Persona's review", () => {
