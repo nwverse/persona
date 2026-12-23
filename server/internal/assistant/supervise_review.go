@@ -566,7 +566,8 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	var stillStopped func() bool
 	reviewFallback := codereview.BudgetLimits(s.reviewConfig(ctx)).MaxDuration
 	if verdict == reviewAccepted && t.Supervision != nil && t.Supervision.AutoReview != nil {
-		if err := codereview.RunningAcceptRefusal(t.Supervision.AutoReview.viewInput(t.ID, time.Now().UTC()), reviewFallback); err != nil {
+		disposition := codereview.NewAcceptDisposition(a.Outcome, a.Reason, a.FollowUpTodoID, a.DeferredScope, a.CoveredByTodoID, a.OwnerDeliveryDecisionID, a.UserCheck)
+		if err := codereview.AcceptQualityRefusal(t.Supervision.AutoReview.viewInput(t.ID, time.Now().UTC()), t.Supervision.AutoReview.Round, t.Supervision.Round, disposition, reviewFallback); err != nil {
 			return "", err
 		}
 	}
@@ -581,7 +582,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	var delivery *reviewDelivery
 	gapDisposition := s.acceptanceGapDisposition(doneWhen, a.DeferredScope, a.FollowUpTodoID)
 	if coverReg.targetID != "" {
-		gapDisposition = gapDisposition.withCoveredBy(coverReg.target)
+		gapDisposition = gapDisposition.WithCoveredBy(coverReg.targetID)
 	}
 	var readonly bool
 	if verdict == reviewAccepted {
@@ -764,9 +765,9 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		reversible = a.Reversible == nil || *a.Reversible
 	}
 	// In autonomous orchestration mode, routine reversible decisions without an irreversible, outward-visible,
-	// or explicit only-owner-knows reason hold for the briefing instead of sending a blocking real-time push.
+	// or explicit only-owner-knows or acceptance reason hold for the briefing instead of sending a blocking push.
 	autoHoldReversible := modelLed && mayRaiseDecision && !parkDelayConsent && reversible &&
-		!neverDefault(decision.WhyOwner) && decision.WhyOwner != whyOnlyOwnerKnow
+		!neverDefault(decision.WhyOwner) && decision.WhyOwner != whyOnlyOwnerKnow && decision.WhyOwner != whyAcceptance
 	held, notHeld := false, ""
 	if (a.CanWait || autoHoldReversible) && mayRaiseDecision {
 		held, notHeld = s.decisionWaits(ctx, decision.WhyOwner, decisionDeadline, reversible, time.Now())
@@ -892,8 +893,11 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 						followUpErr = err
 						return false
 					}
-					gapDisposition.followUp = followUp
-					gapDisposition.followUpKnown = true
+					var criteria []string
+					if followUp.Supervision != nil {
+						criteria = followUp.Supervision.DoneWhen
+					}
+					gapDisposition = gapDisposition.WithFollowUp(followUp.Title, followUp.Notes, criteria...)
 				}
 				if coverReg.targetID != "" {
 					// Re-validate inside the write boundary: the target may have closed meanwhile.
@@ -990,7 +994,8 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 				return false
 			}
 			if verdict == reviewAccepted && v.AutoReview != nil {
-				if autoReviewErr = codereview.RunningAcceptRefusal(v.AutoReview.viewInput(t.ID, time.Now().UTC()), reviewFallback); autoReviewErr != nil {
+				disposition := codereview.NewAcceptDisposition(a.Outcome, a.Reason, a.FollowUpTodoID, a.DeferredScope, a.CoveredByTodoID, a.OwnerDeliveryDecisionID, a.UserCheck)
+				if autoReviewErr = codereview.AcceptQualityRefusal(v.AutoReview.viewInput(t.ID, time.Now().UTC()), v.AutoReview.Round, v.Round, disposition, reviewFallback); autoReviewErr != nil {
 					return false
 				}
 			}
@@ -1008,7 +1013,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 				return false
 			}
 			if verdict == reviewAccepted && a.Outcome != outcomeCannot {
-				gapDisposition.doneWhen = v.DoneWhen
+				gapDisposition = gapDisposition.WithDoneWhen(v.DoneWhen)
 				if modelLed {
 					criteriaErr = taskapp.ModelLedReviewCriteriaError(v.DoneWhen, note, a.Checks)
 				} else if !a.UserCheck {
@@ -1689,7 +1694,8 @@ func (s *Service) acceptMatterStep(ctx context.Context, cur Todo, disposition ac
 		}
 		return todoHasActiveAgent(t) || t.PlanID != "" || t.Supervision != nil && t.Supervision.Supervisor != "" && (state == "working" || state == reviewPending || state == reviewRework)
 	}
-	carried := covered || disposition.followUpKnown && open(disposition.followUp) || root.StartError == "" && todoHasActiveAgent(root)
+	followUp, _ := s.todoNow(disposition.FollowUpID())
+	carried := covered || disposition.FollowUpKnown() && open(followUp) || root.StartError == "" && todoHasActiveAgent(root)
 	for id := range ancestors {
 		carried = carried || slices.ContainsFunc(s.realPartOfChildren(Todo{ID: id}), active)
 	}

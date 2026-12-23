@@ -261,7 +261,7 @@ func TestAcceptanceGapFollowUpConvergence(t *testing.T) {
 				}
 			})
 
-			t.Run(policy+"/unrelated_closeout_is_advisory", func(t *testing.T) {
+			t.Run(policy+"/unrelated_closeout_refused_without_disposition", func(t *testing.T) {
 				fx := newDispositionFixture(t)
 				fx.setPolicy(policy)
 				const c1 = "代码合入主干"
@@ -285,8 +285,41 @@ func TestAcceptanceGapFollowUpConvergence(t *testing.T) {
 						{"criterion": c2, "met": false, "evidence": "Production canary validation is pending live release"},
 					},
 				})
+				if !res.IsError || !strings.Contains(toolResultText(res), "outstanding acceptance gap") {
+					t.Fatalf("unrelated closeout gap without disposition must be refused, got result=%+v", res)
+				}
+				row, err := fx.store.GetTodo(t.Context(), "todo_parent")
+				if err != nil || row == nil || row.DoneAt != nil {
+					t.Fatalf("refused acceptance mutated parent task: row=%+v err=%v", row, err)
+				}
+			})
+
+			t.Run(policy+"/unrelated_closeout_explicit_no_follow_up_accepted", func(t *testing.T) {
+				fx := newDispositionFixture(t)
+				fx.setPolicy(policy)
+				const c1 = "代码合入主干"
+				const c2 = "完成线上灰度验收"
+				fx.seedParentWithReport("todo_parent", "sess_parent", "完成代码合入和线上灰度验收", []string{c1, c2}, closeoutReport("Waiting", "Database migration rollback drill"))
+				fx.seedTodo(db.TodoRow{
+					ID:     "todo_follow",
+					Title:  "跟进剩余验收项",
+					PartOf: "todo_parent",
+					Origin: "conv1",
+				}, nil)
+
+				res := fx.tool("conv1", "task_review", map[string]any{
+					"todo_id":           "todo_parent",
+					"verdict":           "accepted",
+					"note":              "主干代码已合入，线上灰度验收拆分至跟进任务。\nNo follow-up: Database migration rollback drill. Reason: This scenario is outside the release scope.",
+					"deferred_scope":    c2,
+					"follow_up_todo_id": "todo_follow",
+					"checks": []map[string]any{
+						{"criterion": c1, "met": true, "evidence": "PR merged."},
+						{"criterion": c2, "met": false, "evidence": "Production canary validation is pending live release"},
+					},
+				})
 				if res.IsError {
-					t.Fatalf("unrelated closeout wording must be advisory once the unmet check is disposed, got error: %s", toolResultText(res))
+					t.Fatalf("explicit No follow-up rationale must settle the unrelated closeout gap, got error: %s", toolResultText(res))
 				}
 				row, err := fx.store.GetTodo(t.Context(), "todo_parent")
 				if err != nil || row == nil || row.DoneAt == nil {

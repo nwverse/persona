@@ -858,7 +858,8 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 	reviewFallback := codereview.BudgetLimits(s.reviewConfig(ctx)).MaxDuration
 	if a.Verdict == reviewAccepted {
 		if t.Supervision != nil && t.Supervision.AutoReview != nil {
-			if err := codereview.RunningAcceptRefusal(t.Supervision.AutoReview.viewInput(t.ID, time.Now().UTC()), reviewFallback); err != nil {
+			disposition := codereview.NewAcceptDisposition("", a.Reason, "", "", "", "", false)
+			if err := codereview.AcceptQualityRefusal(t.Supervision.AutoReview.viewInput(t.ID, time.Now().UTC()), t.Supervision.AutoReview.Round, t.Supervision.Round, disposition, reviewFallback); err != nil {
 				return "", err
 			}
 		}
@@ -959,7 +960,8 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 	// a turn start after the pre-check must invalidate the accept (#33827 P1).
 	v, changed, err := s.updateSupervisionGuardedWithClose(ctx, t.ID, guard, func(v *Supervision) bool {
 		if verdict == reviewAccepted && v.AutoReview != nil {
-			if autoReviewErr = codereview.RunningAcceptRefusal(v.AutoReview.viewInput(t.ID, time.Now().UTC()), reviewFallback); autoReviewErr != nil {
+			disposition := codereview.NewAcceptDisposition("", a.Reason, "", "", "", "", false)
+			if autoReviewErr = codereview.AcceptQualityRefusal(v.AutoReview.viewInput(t.ID, time.Now().UTC()), v.AutoReview.Round, v.Round, disposition, reviewFallback); autoReviewErr != nil {
 				return false
 			}
 		}

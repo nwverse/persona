@@ -136,7 +136,7 @@ func TestP0D1TrustedStartupScreensAllowSupervisorHandling(t *testing.T) {
 	})
 }
 
-func TestP0D1AcceptanceGapAllowsMetChecksAndRawCloseoutText(t *testing.T) {
+func TestP0D1AcceptanceGapAllowsMetChecksAndRefusesCloseoutText(t *testing.T) {
 	t.Run("met check with pending wording is not hard-refused", func(t *testing.T) {
 		s, _, todo := acceptanceGapTask(t, "The analysis is ready.")
 		setSettings(t, s, func(v *Settings) { v.OrchestrationPolicy = orchestrationAutonomous })
@@ -152,18 +152,17 @@ func TestP0D1AcceptanceGapAllowsMetChecksAndRawCloseoutText(t *testing.T) {
 		}
 	})
 
-	t.Run("raw agent closeout Missing and Waiting lines do not hard-refuse all-met acceptance", func(t *testing.T) {
+	t.Run("raw agent closeout Missing and Waiting lines hard-refuse bare acceptance", func(t *testing.T) {
 		for _, field := range []string{"Missing", "Waiting"} {
 			t.Run(field, func(t *testing.T) {
 				s, _, todo := acceptanceGapTask(t, gapReport(field, "Production validation"))
 				setSettings(t, s, func(v *Settings) { v.OrchestrationPolicy = orchestrationAutonomous })
-				if _, err := s.runTool(t.Context(), "server", "conv1", "task_review", reviewRaw(t, todo.ID, map[string]any{
+				_, err := s.runTool(t.Context(), "server", "conv1", "task_review", reviewRaw(t, todo.ID, map[string]any{
 					"verdict": reviewAccepted, "note": "All work is finished", "checks": metChecks(),
-				})); err != nil {
-					t.Fatalf("raw closeout %s line hard-refused all-met acceptance: %v", field, err)
-				}
-				if cur := todoNow(s, todo.ID); cur.DoneAt == nil {
-					t.Fatalf("task did not close after all-met acceptance")
+				}))
+				failSupervisionIf(t, err == nil || !strings.Contains(err.Error(), "outstanding acceptance gap"), "raw closeout %s line did not hard-refuse bare acceptance: %v", field, err)
+				if cur := todoNow(s, todo.ID); cur.DoneAt != nil {
+					t.Fatalf("refused acceptance closed task after raw closeout %s", field)
 				}
 			})
 		}

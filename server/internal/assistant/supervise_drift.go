@@ -17,6 +17,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/ai"
 	"github.com/nwverse/persona/server/internal/assistant/outboundtext"
+	"github.com/nwverse/persona/server/internal/assistant/supervisepure"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -781,6 +782,10 @@ func shouldTriggerDriftCheck(t Todo, brief *TaskBrief, g superviseSignal, now ti
 	case sigStalled:
 		if v.Round >= 1 || g.Minutes >= driftCheckStalledMinMinutes {
 			return true, "stalled"
+		}
+	case sigIdle:
+		if supervisepure.RepeatedIncompleteStop(v.Round) {
+			return true, "repeated_incomplete_stop"
 		}
 	}
 
