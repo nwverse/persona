@@ -4870,8 +4870,8 @@ the tag "planning". A chat is in one group at a time, which the hub keeps on eve
   the sidebar, `text-label` semibold in `--ink`) that folds the group, followed by its count and, folded, the same state
   tally as the other groups. A 2 px bar of its color runs down the left of its chats, whole at all times: a row's fill
   (open, hover), its focus ring and the drop line start 3 px or more right of the bar, while marks and titles stay in line
-  with the rows outside a group (`tagGroupRowsStyle`, `sidebar-row-start`). An empty group stays, saying
-  "Drag chats here". The colors are eight of the existing `--hue-*` (gray, blue, green, amber, orange, pink, purple,
+  with the rows outside a group (`tagGroupRowsStyle`, `sidebar-row-start`). The open
+  chat's header carries the same label, without the arrow. An empty group stays, saying "Drag chats here". The colors are eight of the existing `--hue-*` (gray, blue, green, amber, orange, pink, purple,
   teal); red is left for errors, and white text on a solid color would be under 4.5:1 for seven of them.
 - **On a group**: ✎ at the end of its row on hover (always on a touch screen) edits its name and color in place; a right
   click (a long press) opens Edit group…, Move up, Move down and Ungroup. Ungroup removes only the group: its chats keep
