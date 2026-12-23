@@ -247,6 +247,7 @@ func (c *Component) kbIndexLane(ctx context.Context, e *kb.Engine, r *kbIndexRun
 	if !ok && ctx.Err() == nil {
 		return false
 	}
+	defer session.End() // a panic in the update, recovered by RunLane, must not leak this process's share
 	// A stopped manager still goes through the update, which returns at its first check without touching the disk:
 	// the run is neither done nor failed, as before the lock.
 	stats, err := e.UpdateSearchIndex(heavydisk.WithSession(ctx, session))

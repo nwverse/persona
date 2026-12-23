@@ -452,3 +452,101 @@ func TestHeavyDiskLockFollowsTheOverride(t *testing.T) {
 		t.Fatal("the step did not run on the free overridden lock file")
 	}
 }
+
+func TestHeavyDiskStepRunsUnlockedWhenTheLockFileCannotBeOpened(t *testing.T) {
+	c, e, log, _ := heavyDiskFixture(t)
+	good := t.TempDir() + "/host.lock"
+	path := t.TempDir() + "/missing-dir/host.lock" // its directory does not exist: no open can succeed
+	c.heavyDisk.getenv = func(string) string { return path }
+	ran := 0
+	for i := 0; i < 2; i++ {
+		if !c.heavyDiskStep(context.Background(), e, kbHeavyScan, false, func(ctx context.Context) {
+			ran++
+			if heavydisk.SessionFrom(ctx).Held() {
+				t.Error("a step without a lock file reports a held session")
+			}
+		}) {
+			t.Fatal("an unopenable lock file stopped the step")
+		}
+	}
+	if ran != 2 {
+		t.Fatalf("the step ran %d time(s), want 2", ran)
+	}
+	if n := log.count("kb: heavy-disk: step=archive_scan action=run_unlocked reason=lock_unavailable retry=every_round"); n != 1 {
+		t.Fatalf("run_unlocked log lines = %d, want exactly one", n)
+	}
+	if n := log.count("missing-dir"); n != 0 {
+		t.Fatal("the log names the lock file's path")
+	}
+	c.heavyDisk.getenv = func(string) string { return good }
+	if !c.heavyDiskStep(context.Background(), e, kbHeavyScan, false, func(context.Context) {}) {
+		t.Fatal("the step did not run once the lock file could be opened")
+	}
+	if n := log.count("kb: heavy-disk: step=archive_scan action=resume after=lock_unavailable"); n != 1 {
+		t.Fatalf("resume log lines = %d, want 1", n)
+	}
+}
+
+func TestIndexLaneThatLosesTheLockMidRunIsADeferral(t *testing.T) {
+	c, e, log, tool := heavyDiskFixture(t)
+	calls := 0
+	var spun chan struct{}
+	e.SetBackgroundWait(func(ctx context.Context) error {
+		calls++
+		if calls != 1 {
+			return c.waitForKBBackground(ctx, e)
+		}
+		// A foreground read arrives at the update's first yield point; while the run waits it gives the lock
+		// back, the host tool takes it, and the run's own wait then ends.
+		c.kbPressure.noteInteraction(time.Now())
+		stop := newStopCtx(ctx)
+		spun = make(chan struct{})
+		go func() {
+			defer close(spun)
+			for tool.try() != nil {
+				runtime.Gosched()
+			}
+			stop.stop(context.DeadlineExceeded)
+		}()
+		return c.waitForKBBackground(stop, e)
+	})
+	r := &kbIndexRuns{failed: 2, wait: kbIndexRetry, last: time.Now().Add(-kbIndexEveryBusy - time.Minute)}
+	last := r.last
+	e.Store.SearchIndexPurge()
+	if !c.kbIndexLane(context.Background(), e, r) {
+		t.Fatal("the index lane did not start with the lock free")
+	}
+	if calls == 0 || spun == nil {
+		t.Fatal("the update never reached its yield point")
+	}
+	<-spun
+	if r.failed != 2 || r.wait != kbIndexRetry || !r.last.Equal(last) {
+		t.Fatalf("losing the lock mid-run changed the failure bookkeeping: %+v", r)
+	}
+	if n := log.count("kb: heavy-disk: step=search_index action=yield reason=lock_held"); n != 1 {
+		t.Fatalf("index yield log lines = %d, want 1", n)
+	}
+	if n := log.count("kb: search index:"); n != 0 {
+		t.Fatal("a lock deferral was logged as an index failure")
+	}
+	tool.unlock()
+	tool.lock() // the run released its share: nothing in the process still holds the file
+	tool.unlock()
+}
+
+func TestIndexLaneReleasesTheLockWhenTheUpdatePanics(t *testing.T) {
+	c, e, _, tool := heavyDiskFixture(t)
+	e.SetBackgroundWait(func(context.Context) error { panic("synthetic update panic") })
+	r := &kbIndexRuns{last: time.Now().Add(-kbIndexEveryBusy - time.Minute)}
+	e.Store.SearchIndexPurge()
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("the synthetic panic did not reach the caller")
+			}
+		}()
+		c.kbIndexLane(context.Background(), e, r) // RunLane's guard recovers this in production
+	}()
+	tool.lock() // the deferred End gave the share back
+	tool.unlock()
+}

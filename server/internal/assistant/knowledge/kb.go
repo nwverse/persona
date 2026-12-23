@@ -639,6 +639,7 @@ func (s *Component) kbArchiveLane(ctx context.Context, e *kb.Engine, r *Rounds) 
 	s.guarded(ctx, func() { s.Connectors(ctx, e) }) // mail, GitHub, the plugins'…, each when it is due
 	// The steps that look at every chat or project: at most every kbScanEvery, sooner while one stopped at its cap.
 	if now, session, ok := s.dueHeavyDisk(ctx, e, kbHeavyScan, r.scan.due); ok {
+		defer session.End() // a panic past the guards still gives the share back; End below releases it on time
 		more := false
 		s.guarded(ctx, func() {
 			for i, c := range e.DueForCompression(time.Now()) {

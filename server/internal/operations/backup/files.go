@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/nwverse/persona/server/internal/kb/heavydisk"
 	"github.com/nwverse/persona/server/internal/managerconf"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 	"github.com/nwverse/persona/server/internal/secretkey"
@@ -242,15 +243,17 @@ func ephemeralRuntimeFile(name string) bool {
 
 // isExcludedKBPath reports whether kbRelPath (slash-separated, relative to a knowledge-base root)
 // is an excluded transient artifact: ephemeral meeting audio, the KB-root rotating outbound
-// composer telemetry log (outbound_compose.jsonl*), or the local doc write ledger
-// (outbound_doc_writes.jsonl*).
+// composer telemetry log (outbound_compose.jsonl*), the local doc write ledger
+// (outbound_doc_writes.jsonl*), or the KB-root heavy-disk lock (.heavy-disk.lock, kb/heavydisk),
+// a process lock shared with host tools.
 func isExcludedKBPath(kbRelPath string) bool {
 	if recordingwire.IsMeetingAudioPath(kbRelPath) {
 		return true
 	}
 	clean := path.Clean(strings.TrimPrefix(kbRelPath, "/"))
 	return !strings.Contains(clean, "/") &&
-		(strings.HasPrefix(clean, "outbound_compose.jsonl") || strings.HasPrefix(clean, "outbound_doc_writes.jsonl"))
+		(strings.HasPrefix(clean, "outbound_compose.jsonl") || strings.HasPrefix(clean, "outbound_doc_writes.jsonl") ||
+			clean == heavydisk.FileName)
 }
 
 // copyTree copies the regular files under source. Sockets are skipped
