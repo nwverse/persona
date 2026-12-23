@@ -1,4 +1,9 @@
 import { api, credentialOwner, errorText } from "../../lib/api";
+import {
+  noteScopedConversationTasks,
+  reconcileScopedConversationTasks,
+  resetScopedConversationMemberships as resetScopedConversationMembershipsStore,
+} from "../../lib/task-conversation-memberships";
 import { noteItemManager, sameManager, stampedHeaders } from "../../lib/manager-choice";
 import { currentRoster } from "../../lib/managers";
 import { getState, setClosedHistoryLoading, updateTodoCache, type State } from "../../lib/store";
@@ -15,6 +20,38 @@ import type { TaskSummary } from "./types";
 import type { TodoClosedCursor, TodoPageMetadata } from "../../lib/todo-board-wire";
 
 export const TODO_RELATED_CONVERSATION_FEATURE = "todo_related_conversation";
+
+export {
+  forgetScopedTaskMembership,
+  invalidateScopedTaskMembership,
+  noteScopedConversationTasks,
+  reconcileScopedConversationTasks,
+  scopedTaskIdsForConversation,
+  subscribeScopedConversationMemberships,
+} from "../../lib/task-conversation-memberships";
+
+/**
+ * A first-page Core read becomes a complete reread once its cursor reaches the end. Pages are sequential for one
+ * popover; matching the expected cursor keeps a late response from an aborted conversation switch from joining the
+ * newer run. Legacy pages stay additive because an N-1 server may not have applied the conversation filter.
+ */
+type AuthoritativeRead = { owner: string; nextCursor: string; ids: Set<string> };
+// The latest run stays after its terminal page so a late response from an older walk still fails the identity check.
+const authoritativeReads = new Map<string, AuthoritativeRead>();
+let authoritativeOwner = credentialOwner();
+
+function syncAuthoritativeOwner(): void {
+  const current = credentialOwner();
+  if (current === authoritativeOwner) return;
+  authoritativeOwner = current;
+  authoritativeReads.clear();
+}
+
+/** Test isolation: forget proved memberships and any incomplete reread. */
+export function resetScopedConversationMemberships(): void {
+  authoritativeReads.clear();
+  resetScopedConversationMembershipsStore();
+}
 
 type TodoPageAnswer = TodoPageMetadata & { todos: Todo[] };
 /** The strict Core closed page envelope (`GET /tasks?filter=closed`). */
@@ -44,6 +81,17 @@ export function conversationTasksEnabled(manager: string | undefined): boolean {
 /** A scoped Core read refused by a manager that ignores `related_conversation_id` (the hub's 409 pre-dispatch gate). */
 function isConversationFilterUnavailable(error: unknown): boolean {
   return isTaskConversationUnavailableError(error);
+}
+
+/** The row itself names the queried conversation; used for legacy reads whose filter an N-1 server may ignore. */
+function namesConversation(todo: Todo, conversationId: string): boolean {
+  return todo.origin === conversationId || todo.conversation_id === conversationId ||
+    todo.supervision?.supervisor === conversationId;
+}
+
+/** IDs a legacy scoped answer proves without trusting that the server applied `related_conversation_id`. */
+function explicitlyRelatedIds(fetched: readonly Todo[], conversationId: string): string[] {
+  return fetched.filter((todo) => namesConversation(todo, conversationId)).map((todo) => todo.id);
 }
 
 export function closedHistoryError({ closedCursors, closedErrors, closedLoading }: ClosedHistoryState, manager: string): string | null {
@@ -183,6 +231,7 @@ export async function loadConversationHistoryPage({
   signal?: AbortSignal;
 }): Promise<{ nextCursor: string; hasMore: boolean; rows: Todo[]; transport: "tasks" | "legacy" }> {
   const owner = credentialOwner();
+  syncAuthoritativeOwner();
   const headers = manager ? stampedHeaders(manager) : undefined;
   const readLegacy = async () => {
     const query = new URLSearchParams({
@@ -202,24 +251,37 @@ export async function loadConversationHistoryPage({
   const useTasks = transport
     ? transport === "tasks"
     : cursorTransport(cursor ?? "", conversationTasksEnabled(manager)) === "tasks";
+  const startsAuthoritativeRead = useTasks && !cursor && Boolean(conversationId);
+  const previousRun = useTasks && cursor ? authoritativeReads.get(conversationId) : undefined;
+  const readRun: AuthoritativeRead | undefined = startsAuthoritativeRead
+    ? { owner, nextCursor: "", ids: new Set() }
+    : previousRun?.owner === owner && previousRun.nextCursor === cursor ? previousRun : undefined;
+  if (startsAuthoritativeRead && readRun) authoritativeReads.set(conversationId, readRun);
+  const runIsCurrent = () => readRun !== undefined && authoritativeReads.get(conversationId) === readRun;
   if (useTasks) {
     const query = new URLSearchParams({
       related_conversation_id: conversationId,
       filter: "closed",
       limit: "50",
+      // The default projection drops independent follows and expired ask rows before the conversation filter, and
+      // the server binds the page cursor to this projection. Every page must ask for the same owner rows.
+      include: "owner_rows",
     });
     if (cursor) query.set("cursor", cursor);
     try {
       const answer = await api<TaskClosedPageAnswer>(`/tasks?${query}`, { ...(headers ? { headers } : {}), signal });
-      fetched = (answer.tasks ?? []).map(taskSummaryToTodo);
+      fetched = (answer.tasks ?? []).map((summary) => taskSummaryToTodo(summary));
       nextCursor = answer.next_cursor || "";
     } catch (error) {
+      if (startsAuthoritativeRead && runIsCurrent()) authoritativeReads.delete(conversationId);
+      else if (signal?.aborted && runIsCurrent()) authoritativeReads.delete(conversationId);
       const staleCapability = !cursor && (isPreHandlerRouteAbsent(error) || isConversationFilterUnavailable(error));
       if (!staleCapability) throw error;
       const answer = await readLegacy();
       fetched = answer.todos ?? [];
       nextCursor = answer.has_more ? answer.next_cursor || "" : "";
       if (credentialOwner() !== owner) return { nextCursor: "", hasMore: false, rows: [], transport: "legacy" };
+      if (!signal?.aborted) noteScopedConversationTasks(conversationId, explicitlyRelatedIds(fetched, conversationId));
       noteFetchedRows(fetched);
       mergeFetchedRows(fetched);
       return { nextCursor, hasMore: Boolean(nextCursor), rows: fetched, transport: "legacy" };
@@ -231,6 +293,30 @@ export async function loadConversationHistoryPage({
   }
 
   if (credentialOwner() !== owner) return { nextCursor: "", hasMore: false, rows: [], transport: useTasks ? "tasks" : "legacy" };
+  // A negotiated Core filter is authoritative for every returned row; a legacy answer only proves the relations
+  // its own fields name because an N-1 server may not have applied the filter.
+  if (!signal?.aborted) {
+    const ids = useTasks ? fetched.map((todo) => todo.id) : explicitlyRelatedIds(fetched, conversationId);
+    const currentRun = useTasks && runIsCurrent() ? readRun : undefined;
+    if (currentRun) {
+      for (const id of ids) currentRun.ids.add(id);
+      if (nextCursor) {
+        // Show this page at once, but keep the previous proved IDs until the whole first-page walk finishes.
+        currentRun.nextCursor = nextCursor;
+        noteScopedConversationTasks(conversationId, ids);
+      } else {
+        reconcileScopedConversationTasks(conversationId, currentRun.ids);
+        currentRun.nextCursor = "";
+      }
+    } else if (useTasks && authoritativeReads.has(conversationId)) {
+      // A newer first page owns this conversation; a late cursor page from the old walk must not join its set.
+    } else {
+      // A cursor without a tracked first page (or a legacy read) can only add proofs, never replace the set.
+      noteScopedConversationTasks(conversationId, ids);
+    }
+  } else if (runIsCurrent()) {
+    authoritativeReads.delete(conversationId);
+  }
   noteFetchedRows(fetched);
   mergeFetchedRows(fetched);
   return { nextCursor, hasMore: Boolean(nextCursor), rows: fetched, transport: useTasks ? "tasks" : "legacy" };
@@ -243,7 +329,11 @@ function noteFetchedRows(fetched: readonly Todo[]) {
   }
 }
 
-/** Add a history page's rows to the store once; an id already held (or repeated on the page) is not appended. */
+/**
+ * Add a history page's rows to the store once; an id already held (or repeated on the page) is not appended. Existing
+ * rows are never rewritten: the conversation membership proved by the scoped read lives in the separate overlay, so
+ * a global refresh or a second conversation's history cannot replace it or mutate the wire row.
+ */
 function mergeFetchedRows(fetched: readonly Todo[]) {
   if (fetched.length === 0) return;
   updateTodoCache(({ todos, olderClosedTodos }) => {
@@ -254,10 +344,10 @@ function mergeFetchedRows(fetched: readonly Todo[]) {
     }
     if (added.size === 0) return {};
     const nextRows = [...added.values()];
-    const nextOlder = nextRows.filter(isClosedForHistory);
+    const nextClosed = nextRows.filter(isClosedForHistory);
     return {
       todos: [...todos, ...nextRows],
-      ...(nextOlder.length > 0 ? { olderClosedTodos: [...olderClosedTodos, ...nextOlder] } : {}),
+      ...(nextClosed.length > 0 ? { olderClosedTodos: [...olderClosedTodos, ...nextClosed] } : {}),
     };
   });
 }
