@@ -1,6 +1,6 @@
 // Three chats side by side, each with a long history and a reply being written, and somebody typing: no long task may
 // grow with the time (#39416). The real app against a synthetic hub; nothing reaches a hub.
-// node web/e2e/split-stream-long-tasks.mjs <web origin> <artifact-directory> [--secs <s>] [--items <n>] [--panes <1-3>] [--slow <cpu x>] [--away <s>] [--chromium <executable>]
+// node web/e2e/split-stream-long-tasks.mjs <web origin> <artifact-directory> [--secs <s>] [--items <n>] [--panes <1-3>] [--slow <cpu x>] [--away <s>] [--plain] [--chromium <executable>]
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { chromium } from "playwright-core";
@@ -10,7 +10,7 @@ const flag = (name, fallback) => { const i = args.indexOf(name); return i < 0 ? 
 const origin = args[0]?.replace(/\/$/, "");
 const output = args[1];
 if (!origin || !output || output.startsWith("--")) {
-  console.error("usage: node web/e2e/split-stream-long-tasks.mjs <web origin> <artifact-directory> [--secs <s>] [--items <n>] [--panes <1-3>] [--slow <cpu x>] [--away <s>] [--chromium <executable>]");
+  console.error("usage: node web/e2e/split-stream-long-tasks.mjs <web origin> <artifact-directory> [--secs <s>] [--items <n>] [--panes <1-3>] [--slow <cpu x>] [--away <s>] [--plain] [--chromium <executable>]");
   process.exit(2);
 }
 mkdirSync(output, { recursive: true });
@@ -18,7 +18,8 @@ const SECS = Number(flag("--secs", 600));
 const ITEMS = Number(flag("--items", 2500));
 const PANES = Number(flag("--panes", 3));
 const SLOW = Number(flag("--slow", 1));
-const AWAY = Number(flag("--away", 0)); // at half time the page is frozen, as a tab left in the background is, for this long
+const AWAY = Number(flag("--away", 0)); // at half time the page stands still for this long, as when the computer sleeps, while the hub goes on
+const PLAIN = args.includes("--plain"); // no subagent in the history: the page keeps about its newest 128 items, not all of them
 const LIMIT_MS = 1000;
 const AT = Date.parse("2026-11-01T10:00:00Z");
 const ts = (seq) => new Date(AT + seq * 1000).toISOString();
@@ -34,7 +35,7 @@ function history(sid) {
       seq += 24;
       items.push({ id: `${sid}-f${from}#0`, seq: from, ts: ts(from), role: "assistant", kind: "fold", fold: { through_seq: seq - 1, items: 24, tools: 12 } });
     } else for (let k = 0; k < 6; k++, seq += 2) items.push(...call(sid, seq, `git log --oneline example/${t}-${k}`, "ok\n".repeat(20)));
-    if (t % 10 === 0) { // work handed to another Agent: the page keeps everything since the first of these
+    if (!PLAIN && t % 10 === 0) { // work handed to another Agent: the page keeps everything since the first of these
       items.push(...call(sid, seq, "", "Agent started", { tool_name: "Task", tool_input: { description: `Example part ${t}`, prompt: "Check the example." } }));
       seq += 2;
     }
@@ -135,7 +136,7 @@ let seen = null, answered = true;
 const read = async () => {
   const now = await Promise.race([page.evaluate((zero) => ({ tasks: window.__tasks.map(([at, ms]) => [at - zero, ms]).filter(([at]) => at >= 0), keys: window.__keys.map(([at, ms]) => [at - zero, ms]).filter(([at]) => at >= 0), heap: performance.memory?.usedJSHeapSize, nodes: document.getElementsByTagName("*").length }), zero).catch(() => null), new Promise((done) => setTimeout(() => done(null), 50_000))]);
   answered = !!now;
-  if (now) seen = now;
+  if (now) seen = { ...now, tasks: now.tasks.filter(([, ms]) => !AWAY || ms < AWAY * 1000) }; // the pause itself is not the page's
 };
 const reading = (async () => {
   for (let k = 1; !stop; k++) {
@@ -162,9 +163,11 @@ const typing = (async () => {
 if (AWAY) {
   await new Promise((done) => setTimeout(done, SECS * 500));
   back = { away: true };
-  await cdp.send("Page.setWebLifecycleState", { state: "frozen" });
+  await cdp.send("Debugger.enable");
+  await cdp.send("Debugger.pause");
   await new Promise((done) => setTimeout(done, AWAY * 1000));
-  await cdp.send("Page.setWebLifecycleState", { state: "active" });
+  await cdp.send("Debugger.resume");
+  await cdp.send("Debugger.disable");
   back = { at: Date.now() - started };
 }
 await new Promise((done) => setTimeout(done, Math.max(0, started + SECS * 1000 - Date.now())));
@@ -178,8 +181,8 @@ for (const [at, ms] of seen?.tasks ?? []) { const m = (minutes[Math.floor(at / 6
 const pick = (values, f) => { const v = [...values].sort((a, b) => a - b); return v.length ? v[Math.min(v.length - 1, Math.floor(f * v.length))] : 0; };
 const keys = (seen?.keys ?? []).map(([, ms]) => ms);
 const all = (seen?.tasks ?? []).map(([, ms]) => ms);
-const afterBack = back?.at ? seen.tasks.filter(([at]) => at >= back.at - 200 && at < back.at + 10_000).map(([, ms]) => ms) : undefined;
-const result = { origin, panes: PANES, items: ITEMS, secs: SECS, slow: SLOW, beats: n, longest: Math.max(0, ...all), perMinute: Array.from(minutes, (m) => m ?? { count: 0, longest: 0, total: 0 }), keyDelay: { p50: pick(keys, 0.5), p95: pick(keys, 0.95), max: Math.max(0, ...keys), count: keys.length }, afterBack: afterBack && { longest: Math.max(0, ...afterBack), total: afterBack.reduce((a, b) => a + b, 0) }, heapMB: Math.round((seen?.heap ?? 0) / 1e6), errors };
+const afterBack = back?.at && seen ? seen.tasks.filter(([at]) => at >= back.at - 200 && at < back.at + 10_000).map(([, ms]) => ms) : undefined;
+const result = { origin, panes: PANES, items: ITEMS, secs: SECS, slow: SLOW, plain: PLAIN, beats: n, longest: Math.max(0, ...all), perMinute: Array.from(minutes, (m) => m ?? { count: 0, longest: 0, total: 0 }), keyDelay: { p50: pick(keys, 0.5), p95: pick(keys, 0.95), max: Math.max(0, ...keys), count: keys.length }, afterBack: afterBack && { longest: Math.max(0, ...afterBack), total: afterBack.reduce((a, b) => a + b, 0) }, heapMB: Math.round((seen?.heap ?? 0) / 1e6), errors };
 result.answered = answered;
 result.status = answered && !errors.length && result.longest <= LIMIT_MS ? "pass" : "fail";
 writeFileSync(join(output, "results.json"), JSON.stringify(result, null, 2) + "\n");
