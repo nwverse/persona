@@ -157,6 +157,7 @@ class SpaceProWave45MachineManagementTest {
         var rosterAuthoritySeq: Long = 0L
         var liveConnState: ConnectionState? = null
         var liveServerFeatures: Set<String>? = null
+        var liveSocketGen: Long? = 1L
         val machinesChangedGens = CopyOnWriteArrayList<Long>()
         val wire = FakeWire()
 
@@ -170,6 +171,7 @@ class SpaceProWave45MachineManagementTest {
             activeDemoHubLocked = { null },
             liveConnectionStateLocked = { liveConnState },
             liveServerFeaturesLocked = { liveServerFeatures },
+            liveSocketGenerationLocked = { liveSocketGen },
             currentMachinesRosterAuthoritySeqLocked = { rosterAuthoritySeq },
             advanceMachinesRosterAuthoritySeqLocked = { rosterAuthoritySeq += 1L },
             onReconcileMachinesLocked = { cur, nextMachines ->
@@ -189,7 +191,21 @@ class SpaceProWave45MachineManagementTest {
             wireOverride = wire
         }
 
-        fun applyAuthoritativeRosterLocked(machines: List<Machine>) {
+        init {
+            val mode = initialState.workspaceMode as? WorkspaceMode.Live
+            if (mode != null && mode.connectionState == ConnectionState.Online && liveSocketGen != null) {
+                synchronized(lock) {
+                    coordinator.onSocketReconnectedLocked(gen, null, liveSocketGen)
+                    coordinator.markSocketReadyLocked(gen, null, liveSocketGen)
+                    coordinator.onMachinesUpdatedLocked(gen, initialState.machines, sourceSocketGen = liveSocketGen)
+                }
+            }
+        }
+
+        fun applyAuthoritativeRosterLocked(
+            machines: List<Machine>,
+            sourceSocketGen: Long? = liveSocketGen,
+        ) {
             synchronized(lock) {
                 rosterAuthoritySeq += 1L
                 val byId = machines.associateBy { it.id }
@@ -201,7 +217,7 @@ class SpaceProWave45MachineManagementTest {
                     }.toMap(),
                     activeRemoteScreenMachineId = state.value.activeRemoteScreenMachineId?.takeIf { byId[it]?.online == true },
                 )
-                coordinator.onMachinesUpdatedLocked(gen, machines)
+                coordinator.onMachinesUpdatedLocked(gen, machines, sourceSocketGen = sourceSocketGen)
             }
         }
     }
@@ -1017,11 +1033,22 @@ class SpaceProWave45MachineManagementTest {
         assertEquals("Snapshot Authoritative Name", controller.state.value.machines.first { it.id == "m1" }.name)
 
         // 3) Live MachinesEvent removing selected m2 clears selectedMachineFilterId + prompt cleanly!
+        val mgmtCoord = controller.machineManagementCoordinatorForTest()
+        mgmtCoord.liveSocketGenerationOverrideForTest = { 1L }
+        synchronized(controller.runtimeForTest().hubStorageLock) {
+            mgmtCoord.onSocketReconnectedLocked(hubGen, null, 1L)
+            mgmtCoord.markSocketReadyLocked(hubGen, null, 1L)
+        }
+        controller.reconcileLiveSnapshotForTest(
+            machines = listOf(m1.copy(name = "Snapshot Authoritative Name"), m2),
+            sourceSocketGen = 1L,
+        )
         controller.openRemoveMachineConfirm("m2", expectedHubGen = hubGen)
         assertNotNull(controller.state.value.machineManagement.removePrompt)
         controller.applyServerEventForTest(MachinesEvent(listOf(m1.copy(name = "Snapshot Authoritative Name"))))
         assertNull(controller.state.value.selectedMachineFilterId)
         assertNull(controller.state.value.machineManagement.removePrompt)
+        mgmtCoord.liveSocketGenerationOverrideForTest = null
 
         // 4) Post-mutation / pre-refresh revocation fence: if ConnectionState.Revoked arrives before snapshot refresh, ZERO refresh triggers!
         val refreshCount = AtomicInteger(0)
@@ -2252,10 +2279,10 @@ class SpaceProWave45MachineManagementTest {
                 }
             }
 
-            // Active telemetry 6h history fetch -> revoke mid-flight -> late non-cancellable completion MUST NOT publish points AND loading clears!
+            // Active telemetry 6h history fetch AND real suspended parity refresh -> revoke mid-flight ->
+            // await the ACTUAL coordinator jobs to completion and prove neither late result commits AND loading clears!
             val histEntered = CompletableDeferred<Unit>()
             val releaseHist = CompletableDeferred<Unit>()
-            val histReturned = CompletableDeferred<Unit>()
             controller.machineMetricsApiOverrideForTest = object : persona.core.contracts.api.MachineMetricsApi {
                 override suspend fun dashboard(): persona.core.contracts.MetricsDashboard =
                     persona.core.contracts.MetricsDashboard(machines = emptyList())
@@ -2266,7 +2293,6 @@ class SpaceProWave45MachineManagementTest {
                     histEntered.complete(Unit)
                     withContext(NonCancellable) {
                         timed { releaseHist.await() }
-                        histReturned.complete(Unit)
                     }
                     return persona.core.contracts.MetricsHistory(
                         metrics = persona.core.contracts.MachineMetrics(
@@ -2276,14 +2302,54 @@ class SpaceProWave45MachineManagementTest {
                     )
                 }
             }
+            val parityEntered = CompletableDeferred<Unit>()
+            val releaseParity = CompletableDeferred<Unit>()
+            val parityCoord = controller.parityCoordinatorForTest()
+            parityCoord.liveManagersProbeOverrideForTest = {
+                persona.spacepro.state.SpatialParityCoordinator.LiveManagersProbeOutcome(
+                    confirmed = true,
+                    defaultManagerOnline = true,
+                    defaultManagerId = "manager-b",
+                    liveManagerIds = setOf("manager-b"),
+                    onlineSinceById = mapOf("manager-b" to "2026-12-23T00:00:00Z"),
+                )
+            }
+            parityCoord.extensionsListingOverrideForTest = {
+                parityEntered.complete(Unit)
+                withContext(NonCancellable) {
+                    timed { releaseParity.await() }
+                }
+                persona.core.contracts.api.ExtensionListing(
+                    extensions = listOf(
+                        persona.core.contracts.api.HubExtension(
+                            id = "revoked-late-ext",
+                            name = "Revoked Late Extension",
+                            manager = "manager-b",
+                            enabled = true,
+                        ),
+                    ),
+                )
+            }
             synchronized(controller.runtimeForTest().hubStorageLock) {
                 controller.runtimeForTest().activeLiveConnection = liveConn
             }
+            controller.mutateStateForTest {
+                it.copy(hubParity = it.hubParity.copy(loading = false, extensions = emptyList()))
+            }
             val liveGen = controller.state.value.machineManagement.hubGeneration
+            controller.refreshHubParity(automatic = false, expectedHubGen = liveGen)
+            timed { parityEntered.await() }
+            val parityJob = controller.activeParitySyncJobForTest()
+            assertNotNull("Expected active parity sync job while suspended", parityJob)
+            assertTrue(controller.state.value.hubParity.loading)
+
             controller.loadMachineMetricsHistory("m1", persona.core.contracts.MetricRange.SixHours, expectedHubGen = liveGen)
             timed { histEntered.await() }
+            val histJob = controller.activeMachineHistoryJobForTest("m1")
+            assertNotNull("Expected active telemetry history job while suspended", histJob)
             assertTrue(controller.state.value.machineTelemetry.historyByMachine["m1"]?.loading == true)
-            // Revoke connection while parity loading=true and 6h history is actively suspended!
+
+            // Revoke connection while both real parity sync and 6h history are actively suspended!
             synchronized(controller.runtimeForTest().hubStorageLock) {
                 controller.connectionCoordinatorForTest().invalidateOnLiveRevocationLocked()
             }
@@ -2292,8 +2358,20 @@ class SpaceProWave45MachineManagementTest {
             }
             assertFalse("Revocation must clear hubParity.loading", controller.state.value.hubParity.loading)
             assertFalse("Revocation must clear telemetry history loading", controller.state.value.machineTelemetry.historyByMachine["m1"]?.loading == true)
+
+            releaseParity.complete(Unit)
             releaseHist.complete(Unit)
-            timed { histReturned.await() }
+            timed { parityJob!!.join() }
+            timed { histJob!!.join() }
+            assertFalse("Revoked parity job must keep loading=false", controller.state.value.hubParity.loading)
+            assertTrue(
+                "Revoked parity completion must never commit late extensions",
+                controller.state.value.hubParity.extensions.none { it.id == "revoked-late-ext" },
+            )
+            assertFalse(
+                "Revoked telemetry history job must keep loading=false",
+                controller.state.value.machineTelemetry.historyByMachine["m1"]?.loading == true,
+            )
             assertTrue(
                 "Revoked telemetry completion must never commit points",
                 controller.state.value.machineTelemetry.historyByMachine["m1"]?.points.orEmpty().isEmpty(),
@@ -2301,10 +2379,280 @@ class SpaceProWave45MachineManagementTest {
         } finally {
             collectJob.cancel()
             controller.machineMetricsApiOverrideForTest = null
+            controller.parityCoordinatorForTest().liveManagersProbeOverrideForTest = null
+            controller.parityCoordinatorForTest().extensionsListingOverrideForTest = null
             synchronized(controller.runtimeForTest().hubStorageLock) {
                 controller.runtimeForTest().activeLiveConnection = null
             }
             liveConn.close()
         }
+    }
+
+    @Test
+    fun round12Hardening_socketRemovalAuthorityFallbackQuotaAbaTelemetryOwnerRapidReloadDeployTimeoutReconnectAndCancelToken() = runBlocking {
+        // 1) Round 12 P1-1: Destructive removal is bound to authenticated Online socket generation and fresh post-reconnect roster!
+        val m1A = testMachine("m1", name = "Node Alpha", online = true, manager = "manager-a")
+        val h1 = Harness(
+            SpatialUiState(
+                workspaceMode = WorkspaceMode.Live("hub-1", "http://127.0.0.1:18499", ConnectionState.Online),
+                hubFeatures = setOf("machine_remove"),
+                machines = listOf(m1A),
+                machineManagement = SpatialMachineManagementState(hubGeneration = 50L),
+            ),
+        )
+        assertTrue(h1.state.value.machineManagement.liveRemovalAuthorized)
+        h1.coordinator.openRemoveConfirm("m1", expectedHubGen = 50L, expectedManagerOwner = "manager-a")
+        val promptA = h1.state.value.machineManagement.removePrompt
+        assertNotNull(promptA)
+        assertEquals(1L, promptA!!.socketGeneration)
+
+        // Lose connectivity (Connecting + dropped socket hello): prompt must be cleared immediately and confirm rejected!
+        h1.liveConnState = ConnectionState.Connecting
+        h1.liveSocketGen = null
+        synchronized(h1.lock) {
+            val trans = h1.coordinator.prepareConnectionStateTransitionLocked(50L, null, ConnectionState.Connecting)
+            h1.state.value = h1.state.value.copy(
+                workspaceMode = WorkspaceMode.Live("hub-1", "http://127.0.0.1:18499", ConnectionState.Connecting),
+                machineManagement = h1.coordinator.applyConnectionStateTransition(h1.state.value.machineManagement, trans),
+            )
+            h1.coordinator.onSocketHelloChangedLocked(50L, null, null)
+        }
+        assertNull("Disconnect must invalidate open remove confirmation", h1.state.value.machineManagement.removePrompt)
+        assertFalse(h1.state.value.machineManagement.liveRemovalAuthorized)
+        h1.coordinator.openRemoveConfirm("m1", expectedHubGen = 50L, expectedManagerOwner = "manager-a")
+        assertNull("Disconnected live hub must not open remove confirm", h1.state.value.machineManagement.removePrompt)
+        h1.coordinator.confirmRemove("m1", promptA.confirmToken, expectedHubGen = 50L)
+        timed { h1.coordinator.awaitActiveJobsForTest() }
+        assertTrue("Disconnected confirm must never dispatch DELETE", h1.wire.removeCalls.isEmpty())
+
+        // Reconnect with replacement socket generation 2 and Online BEFORE fresh roster arrives -> removal STILL blocked!
+        h1.liveSocketGen = 2L
+        h1.liveConnState = ConnectionState.Online
+        synchronized(h1.lock) {
+            h1.coordinator.onSocketReconnectedLocked(50L, null, 2L)
+            h1.coordinator.markSocketReadyLocked(50L, null, 2L)
+            val trans = h1.coordinator.prepareConnectionStateTransitionLocked(50L, null, ConnectionState.Online)
+            h1.state.value = h1.state.value.copy(
+                workspaceMode = WorkspaceMode.Live("hub-1", "http://127.0.0.1:18499", ConnectionState.Online),
+                machineManagement = h1.coordinator.applyConnectionStateTransition(h1.state.value.machineManagement, trans),
+            )
+        }
+        assertFalse("Before fresh post-reconnect roster, removal must remain unauthorized", h1.state.value.machineManagement.liveRemovalAuthorized)
+        h1.coordinator.openRemoveConfirm("m1", expectedHubGen = 50L, expectedManagerOwner = "manager-a")
+        assertNull("Cannot open remove confirm before post-reconnect roster arrives", h1.state.value.machineManagement.removePrompt)
+
+        // Fresh roster arrives on socket gen 2 showing replacement m1/B -> removal unlocks ONLY for m1/B on gen 2!
+        val m1B = testMachine("m1", name = "Node Alpha", online = true, manager = "manager-b")
+        h1.applyAuthoritativeRosterLocked(listOf(m1B), sourceSocketGen = 2L)
+        assertTrue(h1.state.value.machineManagement.liveRemovalAuthorized)
+        h1.coordinator.openRemoveConfirm("m1", expectedHubGen = 50L, expectedManagerOwner = "manager-a")
+        assertNull("Stale manager-a owner cannot open confirm for m1/B", h1.state.value.machineManagement.removePrompt)
+        h1.coordinator.openRemoveConfirm("m1", expectedHubGen = 50L, expectedManagerOwner = "manager-b")
+        val promptB = h1.state.value.machineManagement.removePrompt
+        assertNotNull(promptB)
+        assertEquals(2L, promptB!!.socketGeneration)
+        // Even if socket drops right before queued confirmRemove executes, pre-dispatch check blocks DELETE!
+        val pausedDisp = StandardTestDispatcher()
+        val h1Race = Harness(
+            SpatialUiState(
+                workspaceMode = WorkspaceMode.Live("hub-1", "http://127.0.0.1:18499", ConnectionState.Online),
+                hubFeatures = setOf("machine_remove"),
+                machines = listOf(m1A),
+                machineManagement = SpatialMachineManagementState(hubGeneration = 51L),
+            ),
+            ioDispatcher = pausedDisp,
+        )
+        h1Race.coordinator.openRemoveConfirm("m1", expectedHubGen = 51L, expectedManagerOwner = "manager-a")
+        val raceToken = h1Race.state.value.machineManagement.removePrompt!!.confirmToken
+        h1Race.coordinator.confirmRemove("m1", raceToken, expectedHubGen = 51L)
+        // Simulate route/socket drop BEFORE queued coroutine runs
+        h1Race.liveConnState = ConnectionState.WaitingForNetwork
+        h1Race.liveSocketGen = null
+        pausedDisp.scheduler.advanceUntilIdle()
+        assertTrue("Queued remove must not dispatch once socket/Online drops", h1Race.wire.removeCalls.isEmpty())
+        assertEquals(0, h1Race.coordinator.trackedBookkeepingSizeForTest())
+
+        // 2) Round 12 P2-1: In-flight fallback launcher quota rejects ABA removed-and-reappeared responder m2/A!
+        val mReq = testMachine("m1", name = "Primary", online = true, manager = "manager-a")
+        val mFallback = testMachine("m2", name = "Fallback", online = true, manager = "manager-a")
+        val h2 = Harness(
+            SpatialUiState(
+                workspaceMode = WorkspaceMode.Live("hub-1", "http://127.0.0.1:18499", ConnectionState.Online),
+                machines = listOf(mReq, mFallback),
+                machineManagement = SpatialMachineManagementState(hubGeneration = 52L),
+            ),
+        )
+        h2.wire.launchersHandler = { listOf(AgentLauncher(name = "claude")) }
+        val quotaEntered = CompletableDeferred<Unit>()
+        val releaseQuota = CompletableDeferred<Unit>()
+        h2.wire.launcherQuotaHandler = { _, _, _ ->
+            quotaEntered.complete(Unit)
+            timed { releaseQuota.await() }
+            LauncherQuotaAnswer(machine = "m2", quota = LauncherQuota(gateway = "gw-old-m2"))
+        }
+        h2.coordinator.loadLaunchers("m1", forceRefresh = true, expectedHubGen = 52L, expectedManagerOwner = "manager-a")
+        timed { h2.coordinator.awaitActiveJobsForTest() }
+        h2.coordinator.loadLauncherQuota("m1", "claude", forceRefresh = true, expectedHubGen = 52L, expectedManagerOwner = "manager-a")
+        timed { quotaEntered.await() }
+        // Remove m2, then reintroduce m2 under manager-a (ABA) while quota request is still in flight!
+        h2.applyAuthoritativeRosterLocked(listOf(mReq))
+        h2.applyAuthoritativeRosterLocked(listOf(mReq, mFallback))
+        releaseQuota.complete(Unit)
+        timed { h2.coordinator.awaitActiveJobsForTest() }
+        assertNull(
+            "ABA removed-and-reappeared fallback responder m2 must NOT commit stale quota",
+            h2.state.value.machineManagement.forMachine("m1").quotaByLauncher["claude"]?.answer,
+        )
+        assertFalse(h2.state.value.machineManagement.forMachine("m1").quotaByLauncher["claude"]?.loading == true)
+        assertEquals(0, h2.coordinator.trackedBookkeepingSizeForTest())
+
+        // 3) Round 12 P2-2: Telemetry history & cached dashboard metrics/loads cannot cross machine ownership changes!
+        val ctrlTel = SpatialAppController()
+        val telEntered = CompletableDeferred<Unit>()
+        val releaseTel = CompletableDeferred<Unit>()
+        ctrlTel.machineMetricsApiOverrideForTest = object : persona.core.contracts.api.MachineMetricsApi {
+            override suspend fun dashboard(): persona.core.contracts.MetricsDashboard =
+                persona.core.contracts.MetricsDashboard(machines = emptyList())
+            override suspend fun history(
+                machineId: String,
+                range: persona.core.contracts.MetricRange,
+            ): persona.core.contracts.MetricsHistory {
+                telEntered.complete(Unit)
+                withContext(NonCancellable) {
+                    timed { releaseTel.await() }
+                }
+                return persona.core.contracts.MetricsHistory(
+                    metrics = persona.core.contracts.MachineMetrics(
+                        machineId = machineId,
+                        latest = persona.core.contracts.MetricSample(t = 1_700_000_060L, cpu = 88.0),
+                        points = listOf(persona.core.contracts.MetricPoint(t = 1_700_000_060L, cpu = 88.0, mem = 70.0)),
+                    ),
+                )
+            }
+        }
+        val telEmissions = CopyOnWriteArrayList<SpatialUiState>()
+        val telCollectJob = kotlinx.coroutines.CoroutineScope(Dispatchers.Unconfined).launch {
+            ctrlTel.state.collect { telEmissions += it }
+        }
+        try {
+            ctrlTel.mutateStateForTest {
+                it.copy(
+                    workspaceMode = WorkspaceMode.Live("hub-1", "http://127.0.0.1:18499", ConnectionState.Online),
+                    machines = listOf(m1A),
+                    hubParity = it.hubParity.copy(
+                        machineLoads = mapOf("m1" to persona.core.contracts.MetricSample(t = 1_700_000_000L, cpu = 65.0)),
+                        machineMetrics = mapOf(
+                            "m1" to persona.core.contracts.MachineMetrics(
+                                machineId = "m1",
+                                latest = persona.core.contracts.MetricSample(t = 1_700_000_000L, cpu = 65.0),
+                            ),
+                        ),
+                    ),
+                )
+            }
+            val telGen = ctrlTel.state.value.machineTelemetry.hubGeneration
+            ctrlTel.loadMachineMetricsHistory("m1", persona.core.contracts.MetricRange.SixHours, expectedHubGen = telGen)
+            timed { telEntered.await() }
+            val telJob = ctrlTel.activeMachineHistoryJobForTest("m1")!!
+            telEmissions.clear()
+            // Reassign m1 to manager-b -> cached loads/metrics/history MUST clear atomically AND suspended 6h request must reject!
+            ctrlTel.applyServerEventForTest(MachinesEvent(listOf(m1B)))
+            for (snap in telEmissions) {
+                if (snap.machines.firstOrNull { it.id == "m1" }?.manager == "manager-b") {
+                    assertNull("Atomic transition must not expose manager-a load on manager-b", snap.hubParity.machineLoads["m1"])
+                    assertNull("Atomic transition must not expose manager-a metrics on manager-b", snap.hubParity.machineMetrics["m1"])
+                    assertNull("Atomic transition must not expose manager-a history on manager-b", snap.machineTelemetry.historyByMachine["m1"])
+                }
+            }
+            releaseTel.complete(Unit)
+            timed { telJob.join() }
+            assertNull("Suspended manager-a history must not commit onto manager-b", ctrlTel.state.value.machineTelemetry.historyByMachine["m1"])
+            assertNull("Suspended manager-a history must not populate manager-b loads", ctrlTel.state.value.hubParity.machineLoads["m1"])
+            assertNull("Suspended manager-a history must not populate manager-b metrics", ctrlTel.state.value.hubParity.machineMetrics["m1"])
+        } finally {
+            telCollectJob.cancel()
+            ctrlTel.machineMetricsApiOverrideForTest = null
+        }
+
+        // 4) Round 12 P2-3: Rapid offline->online transition bumps monotonic runtimeReloadGen even if Compose conflates online=true!
+        val h3 = Harness(
+            SpatialUiState(
+                workspaceMode = WorkspaceMode.Live("hub-1", "http://127.0.0.1:18499", ConnectionState.Online),
+                machines = listOf(m1A),
+                machineManagement = SpatialMachineManagementState(hubGeneration = 53L),
+            ),
+        )
+        h3.wire.launchersHandler = { listOf(AgentLauncher(name = "claude")) }
+        h3.coordinator.loadMachineRuntime("m1", forceRefresh = true, expectedHubGen = 53L, expectedManagerOwner = "manager-a")
+        timed { h3.coordinator.awaitActiveJobsForTest() }
+        val genBeforeFlip = h3.state.value.machineManagement.forMachine("m1").runtimeReloadGen
+        assertTrue(h3.state.value.machineManagement.forMachine("m1").launchersLoaded)
+        h3.applyAuthoritativeRosterLocked(listOf(m1A.copy(online = false)))
+        h3.applyAuthoritativeRosterLocked(listOf(m1A.copy(online = true)))
+        val afterFlip = h3.state.value.machineManagement.forMachine("m1")
+        assertFalse(afterFlip.launchersLoaded)
+        assertEquals(genBeforeFlip + 1L, afterFlip.runtimeReloadGen)
+
+        // 5) Round 12 P2-4: Ambiguous deploy timeout reconciles cleanly when hub starts and completes deployment!
+        val h4 = Harness(
+            SpatialUiState(
+                workspaceMode = WorkspaceMode.Live("hub-1", "http://127.0.0.1:18499", ConnectionState.Online),
+                machines = listOf(m1A),
+                machineManagement = SpatialMachineManagementState(hubGeneration = 54L),
+            ),
+        )
+        h4.wire.deployHandler = { throw HubFailure(HubError.Timeout, detail = "read timed out") }
+        h4.coordinator.deployMachine("m1", expectedHubGen = 54L, expectedManagerOwner = "manager-a")
+        timed { h4.coordinator.awaitActiveJobsForTest() }
+        assertEquals(SpatialMachineErrorKind.Offline, h4.state.value.machineManagement.forMachine("m1").feedback?.errorKind)
+        assertTrue(h4.state.value.machineManagement.forMachine("m1").deployAmbiguousFailure)
+        // Hub subsequently starts and finishes deployment -> contradictory Offline error upgrades to DeployStarted -> DeployCompleted!
+        h4.applyAuthoritativeRosterLocked(listOf(m1A.copy(deploying = true, deployPhase = "transferring")))
+        assertEquals(SpatialMachineNoticeKind.DeployStarted, h4.state.value.machineManagement.forMachine("m1").feedback?.noticeKind)
+        assertFalse(h4.state.value.machineManagement.forMachine("m1").deployAmbiguousFailure)
+        h4.applyAuthoritativeRosterLocked(listOf(m1A.copy(deploying = false, deployPhase = null, deployError = null)))
+        assertEquals(SpatialMachineNoticeKind.DeployCompleted, h4.state.value.machineManagement.forMachine("m1").feedback?.noticeKind)
+
+        // 6) Round 12 P2-5: Reconnecting an ALREADY-online computer must NOT claim Reconnected from pre-request online=true!
+        val h5 = Harness(
+            SpatialUiState(
+                workspaceMode = WorkspaceMode.Live("hub-1", "http://127.0.0.1:18499", ConnectionState.Online),
+                machines = listOf(m1A),
+                machineManagement = SpatialMachineManagementState(hubGeneration = 55L),
+            ),
+        )
+        h5.coordinator.reconnectMachine("m1", expectedHubGen = 55L, expectedManagerOwner = "manager-a")
+        timed { h5.coordinator.awaitActiveJobsForTest() }
+        assertEquals(
+            "Online computer reconnect ack before roster drop must report Reconnecting, not Reconnected",
+            SpatialMachineNoticeKind.Reconnecting,
+            h5.state.value.machineManagement.forMachine("m1").feedback?.noticeKind,
+        )
+        // Post-dispatch offline -> online cycle confirms recovery -> upgrades to Reconnected!
+        h5.applyAuthoritativeRosterLocked(listOf(m1A.copy(online = false)))
+        assertEquals(SpatialMachineNoticeKind.Reconnecting, h5.state.value.machineManagement.forMachine("m1").feedback?.noticeKind)
+        h5.applyAuthoritativeRosterLocked(listOf(m1A.copy(online = true)))
+        assertEquals(SpatialMachineNoticeKind.Reconnected, h5.state.value.machineManagement.forMachine("m1").feedback?.noticeKind)
+
+        // 7) Round 12 P2-6: Stale removal-cancel callback carrying prompt A's token cannot dismiss replacement prompt B!
+        val m2A = testMachine("m2", name = "Node Beta", online = true, manager = "manager-a")
+        val h6 = Harness(
+            SpatialUiState(
+                workspaceMode = WorkspaceMode.Live("hub-1", "http://127.0.0.1:18499", ConnectionState.Online),
+                hubFeatures = setOf("machine_remove"),
+                machines = listOf(m1A, m2A),
+                machineManagement = SpatialMachineManagementState(hubGeneration = 56L),
+            ),
+        )
+        h6.coordinator.openRemoveConfirm("m1", expectedHubGen = 56L, expectedManagerOwner = "manager-a")
+        val tokenA = h6.state.value.machineManagement.removePrompt!!.confirmToken
+        h6.coordinator.openRemoveConfirm("m2", expectedHubGen = 56L, expectedManagerOwner = "manager-a")
+        val tokenB = h6.state.value.machineManagement.removePrompt!!.confirmToken
+        assertNotEquals(tokenA, tokenB)
+        h6.coordinator.closeRemoveConfirm(expectedConfirmToken = tokenA, expectedHubGen = 56L)
+        assertEquals("Stale cancel token A must not dismiss prompt B", "m2", h6.state.value.machineManagement.removePrompt?.machineId)
+        h6.coordinator.closeRemoveConfirm(expectedConfirmToken = tokenB, expectedHubGen = 56L)
+        assertNull("Matching cancel token B must dismiss prompt B", h6.state.value.machineManagement.removePrompt)
+        assertEquals(0, h6.coordinator.trackedBookkeepingSizeForTest())
     }
 }

@@ -61,12 +61,13 @@ data class SpatialMachineRenameDraft(
     val errorDetail: String? = null,
 )
 
-/** Active 2-step remove confirmation bound to a single machine, its normalized manager owner, and monotonic token. */
+/** Active 2-step remove confirmation bound to a single machine, its normalized manager owner, socket generation, and monotonic token. */
 data class SpatialMachineRemovePrompt(
     val machineId: String,
     val displayName: String,
     val managerOwner: String? = null,
     val confirmToken: Long,
+    val socketGeneration: Long? = null,
     val removing: Boolean = false,
     val errorKind: SpatialMachineErrorKind? = null,
     val errorDetail: String? = null,
@@ -97,10 +98,13 @@ data class SpatialMachineDetailManagementState(
     val launchersError: String? = null,
     val launchersFailed: Boolean = false,
     val quotaByLauncher: Map<String, SpatialLauncherQuotaState> = emptyMap(),
+    val runtimeReloadGen: Long = 0L,
     val reconnecting: Boolean = false,
+    val reconnectObservedOffline: Boolean = false,
     val deploying: Boolean = false,
     val deployObservedActive: Boolean = false,
     val deployObservedCompleted: Boolean = false,
+    val deployAmbiguousFailure: Boolean = false,
     val removing: Boolean = false,
     val restartRequired: Boolean = false,
     val observedManagerOwner: String? = null,
@@ -133,6 +137,7 @@ data class SpatialMachineDemoStrings(
 /** Root Wave 45 Native Machine Management slice stored in [SpatialUiState]. */
 data class SpatialMachineManagementState(
     val hubGeneration: Long = 0L,
+    val liveRemovalAuthorized: Boolean = false,
     val byMachine: Map<String, SpatialMachineDetailManagementState> = emptyMap(),
     val renameDraft: SpatialMachineRenameDraft? = null,
     val removePrompt: SpatialMachineRemovePrompt? = null,
@@ -225,6 +230,12 @@ object SpatialMachineManagementModel {
         WorkspaceMode.Demo -> true
         WorkspaceMode.Unpaired -> false
         is WorkspaceMode.Live -> workspaceMode.connectionState != ConnectionState.Revoked
+    }
+
+    fun isLiveDestructiveOnline(workspaceMode: WorkspaceMode): Boolean = when (workspaceMode) {
+        WorkspaceMode.Demo -> true
+        WorkspaceMode.Unpaired -> false
+        is WorkspaceMode.Live -> workspaceMode.connectionState == ConnectionState.Online
     }
 
     fun canRename(isDemo: Boolean, hubFeatures: Set<String>): Boolean =

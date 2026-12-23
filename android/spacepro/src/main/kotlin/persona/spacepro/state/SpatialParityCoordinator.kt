@@ -65,6 +65,10 @@ internal class SpatialParityCoordinator(
     private val onSelectAssistantSession: (SessionKey, Long?, SessionKey?) -> Unit,
     private val onInvalidateMetricsHistoryLocked: () -> Unit = {},
     private val onNextTelemetryOrderSeqLocked: () -> Long = { 0L },
+    private val onBeginDashboardTelemetryLocked: (dashboardOrderSeq: Long) -> Unit = {},
+    private val onFinishDashboardTelemetryLocked: (dashboardOrderSeq: Long) -> Unit = {},
+    private val onIsDashboardMachineOwnerContinuousLocked: (machineId: String, dashboardOrderSeq: Long) -> Boolean = { _, _ -> true },
+    private val onRecordTelemetryOwnersLocked: (machineIds: Set<String>) -> Unit = {},
     private val onCanApplyGlobalMetricsUnsupportedLocked: (dashboardOrderSeq: Long) -> Boolean = { true },
     private val onDeferGlobalMetricsUnsupportedLocked: (dashboardOrderSeq: Long) -> Unit = {},
     private val onCanApplyDashboardHourForMachineLocked: (machineId: String, dashboardOrderSeq: Long) -> Boolean = { _, _ -> true },
@@ -102,6 +106,8 @@ internal class SpatialParityCoordinator(
     private val defaultManagerDiscovery: SpatialDefaultManagerDiscovery? = null,
 ) {
     private var paritySyncJob: Job? = null
+
+    internal fun activeParitySyncJobForTest(): Job? = synchronized(hubStorageLock) { paritySyncJob }
     // R35-P2-3: Remember coalesced recovery requests arriving while a parity refresh is in flight so invalidations
     // (e.g. ManagersEvent / ExtensionOperationEvent) automatically schedule a fresh replacement listing!
     private var parityRefreshQueuedAfterInFlight: Boolean = false
@@ -464,6 +470,7 @@ internal class SpatialParityCoordinator(
             baseUrl = connection.route.value?.endpoint?.url ?: activeHubUrlLocked()
             hubMetricsCache = metricsCacheForHubLocked(hubGen)
             dashboardOrderSeq = onNextTelemetryOrderSeqLocked()
+            onBeginDashboardTelemetryLocked(dashboardOrderSeq)
             state.update { it.copy(hubParity = it.hubParity.copy(loading = true)) }
         }
 
@@ -780,6 +787,7 @@ internal class SpatialParityCoordinator(
             } finally {
                 var runQueuedFollowUp = false
                 synchronized(hubStorageLock) {
+                    onFinishDashboardTelemetryLocked(dashboardOrderSeq)
                     if (paritySyncInFlightSeq == seq) {
                         paritySyncInFlightSeq = null
                     }
@@ -849,32 +857,39 @@ internal class SpatialParityCoordinator(
         metricsUnsupported: Boolean = false,
     ) {
         metricsCacheForHubLocked(hubGen)
+        val filteredFullMetrics = fullMetrics?.filterKeys { id ->
+            onIsDashboardMachineOwnerContinuousLocked(id, dashboardOrderSeq)
+        }
+        val droppedMetricsForOwnership = fullMetrics != null && filteredFullMetrics != null &&
+            filteredFullMetrics.size != fullMetrics.size
         val hadConcreteParityBefore = state.value.hubParity.extensions.any { !it.manager.isNullOrBlank() }
         val applyGlobalUnsupported = metricsUnsupported && onCanApplyGlobalMetricsUnsupportedLocked(dashboardOrderSeq)
-        val decodedIds = if (!metricsUnsupported && fullMetrics != null) {
-            freshlyDecodedIds ?: classifyAndRecordDashboardFetchLocked(hubGen, fullMetrics)
+        val decodedIds = if (!metricsUnsupported && filteredFullMetrics != null) {
+            (freshlyDecodedIds ?: classifyAndRecordDashboardFetchLocked(hubGen, filteredFullMetrics))
+                .filterTo(HashSet()) { it in filteredFullMetrics }
         } else {
             emptySet()
         }
-        // If any returned machine instance came from HttpMachineMetricsApi.Cache (manager 503 fallback),
-        // the dashboard payload is partial and MUST NOT authorize removing omitted machines.
-        val membershipAuthoritative = !metricsUnsupported && fullMetrics != null &&
-            (fullMetrics.isEmpty() || decodedIds.size == fullMetrics.size)
-        val authoritativeHourIds = if (!metricsUnsupported && fullMetrics != null) {
+        // If any returned machine instance came from HttpMachineMetricsApi.Cache (manager 503 fallback)
+        // or was filtered out due to mid-flight ownership change, treat membership as non-authoritative.
+        val membershipAuthoritative = !metricsUnsupported && filteredFullMetrics != null &&
+            !droppedMetricsForOwnership &&
+            (filteredFullMetrics.isEmpty() || decodedIds.size == filteredFullMetrics.size)
+        val authoritativeHourIds = if (!metricsUnsupported && filteredFullMetrics != null) {
             decodedIds.filterTo(HashSet()) { id ->
                 onCanApplyDashboardHourForMachineLocked(id, dashboardOrderSeq)
             }
         } else {
             emptySet()
         }
-        val authoritativeSampleIds = if (!metricsUnsupported && fullMetrics != null) {
+        val authoritativeSampleIds = if (!metricsUnsupported && filteredFullMetrics != null) {
             decodedIds.filterTo(HashSet()) { id ->
                 onCanApplyDashboardSampleForMachineLocked(id, dashboardOrderSeq)
             }
         } else {
             emptySet()
         }
-        val authoritativeUsageIds = if (!metricsUnsupported && fullMetrics != null) {
+        val authoritativeUsageIds = if (!metricsUnsupported && filteredFullMetrics != null) {
             decodedIds.filterTo(HashSet()) { id ->
                 onCanApplyDashboardUsageForMachineLocked(id, dashboardOrderSeq)
             }
@@ -886,14 +901,15 @@ internal class SpatialParityCoordinator(
             onInvalidateMetricsHistoryLocked()
         } else if (metricsUnsupported) {
             onDeferGlobalMetricsUnsupportedLocked(dashboardOrderSeq)
-        } else if (fullMetrics != null) {
+        } else if (filteredFullMetrics != null) {
+            onRecordTelemetryOwnersLocked(filteredFullMetrics.keys)
             val prevMetrics = state.value.hubParity.machineMetrics
             val deferredEmptyHourClearIds = authoritativeHourIds.filterTo(HashSet()) { id ->
-                fullMetrics[id]?.points.isNullOrEmpty() &&
+                filteredFullMetrics[id]?.points.isNullOrEmpty() &&
                     onHasNewerInFlightHourHistoryForMachineLocked(id, dashboardOrderSeq)
             }
             val nonEmptyHourUpdatedIds = decodedIds.filterTo(HashSet()) { id ->
-                val incomingPts = fullMetrics[id]?.points.orEmpty()
+                val incomingPts = filteredFullMetrics[id]?.points.orEmpty()
                 incomingPts.isNotEmpty() && (
                     id in authoritativeHourIds ||
                         SpatialMachineTelemetryModel.hasStrictlyFresherPoints(
@@ -907,7 +923,7 @@ internal class SpatialParityCoordinator(
                     addAll(prevMetrics.keys)
                     addAll(state.value.hubParity.machineLoads.keys)
                     addAll(state.value.machineTelemetry.historyByMachine.keys)
-                }.filterTo(HashSet()) { it !in fullMetrics }
+                }.filterTo(HashSet()) { it !in filteredFullMetrics }
             } else {
                 emptySet()
             }
@@ -927,8 +943,8 @@ internal class SpatialParityCoordinator(
             val prev = current.hubParity
             val mergedMetrics = when {
                 applyGlobalUnsupported -> emptyMap()
-                !metricsUnsupported && fullMetrics != null -> buildMap(fullMetrics.size) {
-                    fullMetrics.forEach { (id, incoming) ->
+                !metricsUnsupported && filteredFullMetrics != null -> buildMap(filteredFullMetrics.size) {
+                    filteredFullMetrics.forEach { (id, incoming) ->
                         val existing = prev.machineMetrics[id]
                         val allowHour = id in authoritativeHourIds
                         val allowSample = id in authoritativeSampleIds
@@ -1022,7 +1038,7 @@ internal class SpatialParityCoordinator(
                     prev.machineMetrics.forEach { (id, existing) ->
                         val protectedByNewer = !membershipAuthoritative ||
                             !onCanOmitMachineInDashboardLocked(id, dashboardOrderSeq)
-                        if (id !in fullMetrics && protectedByNewer) {
+                        if (id !in filteredFullMetrics && protectedByNewer) {
                             put(id, existing)
                         }
                     }
@@ -1031,8 +1047,8 @@ internal class SpatialParityCoordinator(
             }
             val mergedLoads = when {
                 applyGlobalUnsupported -> emptyMap()
-                !metricsUnsupported && fullMetrics != null -> buildMap(fullMetrics.size) {
-                    fullMetrics.forEach { (id, incoming) ->
+                !metricsUnsupported && filteredFullMetrics != null -> buildMap(filteredFullMetrics.size) {
+                    filteredFullMetrics.forEach { (id, incoming) ->
                         val existingLoad = prev.machineLoads[id]
                         val freshLoad = incoming.latest
                         val timestampFresherLoad = id in decodedIds &&
@@ -1050,7 +1066,7 @@ internal class SpatialParityCoordinator(
                     prev.machineLoads.forEach { (id, existingLoad) ->
                         val protectedByNewer = !membershipAuthoritative ||
                             !onCanOmitMachineInDashboardLocked(id, dashboardOrderSeq)
-                        if (id !in fullMetrics && protectedByNewer) {
+                        if (id !in filteredFullMetrics && protectedByNewer) {
                             put(id, existingLoad)
                         }
                     }
@@ -1062,15 +1078,15 @@ internal class SpatialParityCoordinator(
                     metricsUnsupported = true,
                     historyByMachine = emptyMap(),
                 )
-                !metricsUnsupported && fullMetrics != null -> {
+                !metricsUnsupported && filteredFullMetrics != null -> {
                     val reconciledHistory = buildMap {
                         current.machineTelemetry.historyByMachine.forEach { (id, hist) ->
                             val protectedByNewer = !membershipAuthoritative ||
                                 !onCanOmitMachineInDashboardLocked(id, dashboardOrderSeq)
-                            val keepPresent = id in fullMetrics || protectedByNewer
+                            val keepPresent = id in filteredFullMetrics || protectedByNewer
                             if (!keepPresent) return@forEach
                             val canClearHour = id in authoritativeHourIds && !onHasNewerInFlightHourHistoryForMachineLocked(id, dashboardOrderSeq)
-                            val incomingHour = fullMetrics[id]?.points.orEmpty()
+                            val incomingHour = filteredFullMetrics[id]?.points.orEmpty()
                             val timestampFresherHistHour = id in decodedIds &&
                                 hist.selectedRange == persona.core.contracts.MetricRange.Hour &&
                                 !hist.unsupported &&

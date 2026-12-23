@@ -68,7 +68,7 @@ data class MachineManagementCallbacks(
     val onCloseRename: (draftToken: Long) -> Unit = {},
     val onSubmitRename: (machineId: String, overrideName: String?, draftToken: Long) -> Unit = { _, _, _ -> },
     val onOpenRemoveConfirm: (machineId: String, expectedManagerOwner: String?) -> Unit = { _, _ -> },
-    val onCloseRemoveConfirm: () -> Unit = {},
+    val onCloseRemoveConfirm: (confirmToken: Long) -> Unit = {},
     val onConfirmRemove: (machineId: String, confirmToken: Long) -> Unit = { _, _ -> },
     val onDismissMachineFeedback: (machineId: String) -> Unit = {},
     val onDismissGlobalFeedback: () -> Unit = {},
@@ -226,6 +226,8 @@ internal fun SpatialMachineManagementSection(
     val managementAvailable = SpatialMachineManagementModel.isManagementAvailable(state.workspaceMode)
     val canRename = managementAvailable && SpatialMachineManagementModel.canRename(isDemo, state.hubFeatures)
     val canRemove = managementAvailable && SpatialMachineManagementModel.canRemove(isDemo, state.hubFeatures)
+    val liveRemovalOnlineAndFresh = isDemo ||
+        (SpatialMachineManagementModel.isLiveDestructiveOnline(state.workspaceMode) && mm.liveRemovalAuthorized)
     val activeRenameDraft = mm.renameDraft?.takeIf { it.machineId == mid && it.managerOwner == renderedOwner }
     val activeRemovePrompt = mm.removePrompt?.takeIf {
         it.machineId == mid && it.managerOwner == renderedOwner && it.displayName == machine.displayName
@@ -236,6 +238,7 @@ internal fun SpatialMachineManagementSection(
         mid,
         renderedOwner,
         machine.online,
+        detail.runtimeReloadGen,
         state.workspaceMode,
         state.machineManagement.hubGeneration,
     ) {
@@ -425,12 +428,13 @@ internal fun SpatialMachineManagementSection(
                 Button(
                     onClick = {
                         if (activeRemovePrompt != null) {
-                            callbacks.onCloseRemoveConfirm()
+                            callbacks.onCloseRemoveConfirm(activeRemovePrompt.confirmToken)
                         } else {
                             callbacks.onOpenRemoveConfirm(mid, renderedOwner)
                         }
                     },
-                    enabled = !detail.removing &&
+                    enabled = liveRemovalOnlineAndFresh &&
+                        !detail.removing &&
                         mm.removePrompt?.removing != true &&
                         mm.renameDraft?.let { it.machineId == mid && it.saving } != true,
                     size = ButtonDefaults.Regular,
@@ -483,12 +487,13 @@ internal fun SpatialMachineManagementSection(
             )
         }
 
-        // Inline 2-Step Remove Confirmation (gated by machine_remove)
-        if (activeRemovePrompt != null && canRemove) {
+        // Inline 2-Step Remove Confirmation (gated by machine_remove and fresh live online socket authority)
+        if (activeRemovePrompt != null && canRemove && liveRemovalOnlineAndFresh) {
+            val confirmToken = activeRemovePrompt.confirmToken
             SpatialMachineRemoveConfirmPanel(
                 prompt = activeRemovePrompt,
-                onConfirm = { callbacks.onConfirmRemove(mid, activeRemovePrompt.confirmToken) },
-                onCancel = callbacks.onCloseRemoveConfirm,
+                onConfirm = { callbacks.onConfirmRemove(mid, confirmToken) },
+                onCancel = { callbacks.onCloseRemoveConfirm(confirmToken) },
             )
         }
 
@@ -535,41 +540,46 @@ private fun SpatialMachineRenamePanel(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
-            Box(
+            BasicTextField(
+                value = draft.draftName,
+                onValueChange = onChange,
+                enabled = !draft.saving,
+                singleLine = true,
+                textStyle = spatialMetaStyle().copy(color = PicoTheme.colorScheme.labelPrimary),
+                cursorBrush = SolidColor(palette.accent),
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = { onSave() }),
                 modifier = Modifier
                     .weight(1f)
-                    .defaultMinSize(minHeight = 40.dp)
-                    .clip(RoundedCornerShape(SpatialTokens.ControlRadius))
-                    .background(palette.controlFill)
-                    .border(
-                        1.dp,
-                        if (overLimit || draft.errorKind != null) palette.dangerAccent else palette.subtleBorder,
-                        RoundedCornerShape(SpatialTokens.ControlRadius),
-                    )
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
-                contentAlignment = Alignment.CenterStart,
-            ) {
-                if (draft.draftName.isEmpty()) {
-                    Text(
-                        text = stringResource(R.string.spacepro_machine_mgmt_rename_placeholder),
-                        style = spatialMetaStyle(),
-                        color = PicoTheme.colorScheme.labelTertiary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                BasicTextField(
-                    value = draft.draftName,
-                    onValueChange = onChange,
-                    enabled = !draft.saving,
-                    singleLine = true,
-                    textStyle = spatialMetaStyle().copy(color = PicoTheme.colorScheme.labelPrimary),
-                    cursorBrush = SolidColor(palette.accent),
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                    keyboardActions = KeyboardActions(onDone = { onSave() }),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
+                    .defaultMinSize(minHeight = SpatialTokens.CompactHitMin),
+                decorationBox = { innerTextField ->
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .defaultMinSize(minHeight = SpatialTokens.CompactHitMin)
+                            .clip(RoundedCornerShape(SpatialTokens.ControlRadius))
+                            .background(palette.controlFill)
+                            .border(
+                                1.dp,
+                                if (overLimit || draft.errorKind != null) palette.dangerAccent else palette.subtleBorder,
+                                RoundedCornerShape(SpatialTokens.ControlRadius),
+                            )
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        contentAlignment = Alignment.CenterStart,
+                    ) {
+                        if (draft.draftName.isEmpty()) {
+                            Text(
+                                text = stringResource(R.string.spacepro_machine_mgmt_rename_placeholder),
+                                style = spatialMetaStyle(),
+                                color = PicoTheme.colorScheme.labelTertiary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        innerTextField()
+                    }
+                },
+            )
             Text(
                 text = stringResource(
                     R.string.spacepro_machine_mgmt_rename_count_fmt,

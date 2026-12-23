@@ -1565,6 +1565,9 @@ internal class SpatialConnectionCoordinator(
                         // on actual socket reconnect so missed operation events cannot let stale consent delete a
                         // replaced installation, while keeping ordinary ManagersEvent roster notifications distinct!
                         extensionMarketsCoordinator?.onSocketReconnectedLocked(hubGen)
+                        // Wave 45 P1-1: Invalidate live destructive computer removal consent on socket reconnect
+                        // until fresh roster authority is observed on the replacement socket generation.
+                        machineManagementCoordinator?.onSocketReconnectedLocked(hubGen, conn, readySockGen)
                         // R53-P2-14: Reset bounded deferred clear-guard retry budget across WebSocket reconnect!
                         resetDeferredClearGuardRetryOnReconnectLocked(hubGen)
                     }
@@ -1579,6 +1582,7 @@ internal class SpatialConnectionCoordinator(
                     if (runtime.isCurrentLiveConnection(hubGen, conn) && conn.currentHello.value?.generation == readySockGen) {
                         extensionsCoordinator?.markSocketReadyLocked(hubGen, conn, readySockGen)
                         extensionMarketsCoordinator?.markSocketReadyLocked(hubGen, conn, readySockGen)
+                        machineManagementCoordinator?.markSocketReadyLocked(hubGen, conn, readySockGen)
                     }
                 }
                 refreshLiveSnapshot(
@@ -1694,6 +1698,11 @@ internal class SpatialConnectionCoordinator(
                     if (connState != ConnectionState.Online) {
                         parityCoordinator.invalidateExtensionsAuthorityLocked()
                     }
+                    val machineMgmtConnTransition = if (!revoked) {
+                        machineManagementCoordinator?.prepareConnectionStateTransitionLocked(hubGen, connection, connState)
+                    } else {
+                        null
+                    }
                     val refreshedWeb = runtime.resolveHubWebAccessLocked()
                     state.update { current ->
                         val mode = current.workspaceMode as? WorkspaceMode.Live ?: return@update current
@@ -1727,7 +1736,14 @@ internal class SpatialConnectionCoordinator(
                                 current.hubParity
                             },
                             serverSettings = if (revoked) SpatialServerSettingsState(hubGeneration = hubGen) else current.serverSettings,
-                            machineManagement = if (revoked) SpatialMachineManagementState(hubGeneration = hubGen) else current.machineManagement,
+                            machineManagement = if (revoked) {
+                                SpatialMachineManagementState(hubGeneration = hubGen)
+                            } else {
+                                machineManagementCoordinator?.applyConnectionStateTransition(
+                                    current.machineManagement,
+                                    machineMgmtConnTransition,
+                                ) ?: current.machineManagement
+                            },
                         )
                     }
                 }
@@ -1765,6 +1781,7 @@ internal class SpatialConnectionCoordinator(
                     if (runtime.isCurrentLiveConnection(hubGen, connection)) {
                         extensionsCoordinator?.onSocketHelloChangedLocked(hubGen, connection, hello?.generation)
                         extensionMarketsCoordinator?.onSocketHelloChangedLocked(hubGen, connection, hello?.generation)
+                        machineManagementCoordinator?.onSocketHelloChangedLocked(hubGen, connection, hello?.generation)
                     }
                 }
                 // Reset terminal grants ONLY when the underlying socket actually drops (`hello == null`),
@@ -1855,6 +1872,7 @@ internal class SpatialConnectionCoordinator(
         interactions: List<Interaction>?,
         mainAssistantId: String? = null,
         expectedSnapshotSeq: Long? = null,
+        sourceSocketGen: Long? = null,
     ): SnapshotReconcileResult {
         val isRevokedLive = (state.value.workspaceMode as? WorkspaceMode.Live)?.connectionState == ConnectionState.Revoked ||
             runtime.activeLiveConnection?.state?.value == ConnectionState.Revoked
@@ -1892,7 +1910,21 @@ internal class SpatialConnectionCoordinator(
             ?: mergedSessions?.firstOrNull { it.assistant }
         val managementReconcileDelta = if (machines != null) {
             runtime.machinesRosterAuthoritySeq += 1L
-            machineManagementCoordinator?.prepareMachinesReconcileLocked(runtime.lifecycleGen, state.value, machines)
+            machineManagementCoordinator?.prepareMachinesReconcileLocked(
+                expectedHubGen = runtime.lifecycleGen,
+                curState = state.value,
+                machines = machines,
+                sourceSocketGen = sourceSocketGen,
+            )
+        } else {
+            null
+        }
+        val telemetryReconcileDelta = if (machines != null) {
+            machineMetricsCoordinator.prepareMachinesReconcileLocked(
+                expectedHubGen = runtime.lifecycleGen,
+                current = state.value,
+                machines = machines,
+            )
         } else {
             null
         }
@@ -1901,10 +1933,15 @@ internal class SpatialConnectionCoordinator(
             newlySelectedAssistant = selected.takeIf { current.selectedAssistantSessionKey == null }
             val withMachines = if (machines != null) {
                 val remoteReconciled = runtime.reconcileMachinesForRemoteScreenLocked(current, machines)
-                if (managementReconcileDelta != null && machineManagementCoordinator != null) {
+                val mgmtReconciled = if (managementReconcileDelta != null && machineManagementCoordinator != null) {
                     machineManagementCoordinator.applyMachinesReconcileDelta(remoteReconciled, managementReconcileDelta)
                 } else {
                     remoteReconciled
+                }
+                if (telemetryReconcileDelta != null) {
+                    machineMetricsCoordinator.applyMachinesReconcileDelta(mgmtReconciled, telemetryReconcileDelta)
+                } else {
+                    mgmtReconciled
                 }
             } else {
                 current
@@ -1972,6 +2009,7 @@ internal class SpatialConnectionCoordinator(
             startRosterAuthoritySeq = runtime.machinesRosterAuthoritySeq
             startInteractionsSeq = runtime.interactionsEventSeq
         }
+        val startMachinesSocketGen = connection.currentHello.value?.generation
         // Parallel snapshot hydration cuts reconnect latency up to 4x vs sequential fetches.
         // R30-P2-8: Capture full-session fetch order & baselines INSIDE the sessions child immediately before dispatch!
         val (machines, sessionsFetch, interactions, assistantInfo) = coroutineScope {
@@ -2091,6 +2129,7 @@ internal class SpatialConnectionCoordinator(
                 interactions = authoritativeInteractions,
                 mainAssistantId = mainAssistantId,
                 expectedSnapshotSeq = fetchSnapshotSeq,
+                sourceSocketGen = startMachinesSocketGen,
             )
             if (!result.applied) return false
             // R31-P2-13 / R37-P2-15: Record per-session full-snapshot coverage ONLY for sessions actually converged in

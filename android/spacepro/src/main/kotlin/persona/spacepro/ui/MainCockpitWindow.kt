@@ -289,8 +289,8 @@ private fun CockpitContent(
                     expectedManagerOwner = owner,
                 )
             },
-            onCloseRemoveConfirm = {
-                controller.closeRemoveMachineConfirm(expectedHubGen = hubGen)
+            onCloseRemoveConfirm = { token ->
+                controller.closeRemoveMachineConfirm(expectedConfirmToken = token, expectedHubGen = hubGen)
             },
             onConfirmRemove = { machineId, token ->
                 controller.confirmRemoveMachine(machineId, confirmToken = token, expectedHubGen = hubGen)

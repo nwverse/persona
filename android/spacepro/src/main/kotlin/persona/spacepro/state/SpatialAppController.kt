@@ -158,6 +158,18 @@ class SpatialAppController(
         },
         onInvalidateMetricsHistoryLocked = { machineMetricsCoordinator.clearLocked() },
         onNextTelemetryOrderSeqLocked = { machineMetricsCoordinator.nextTelemetryOrderSeqLocked() },
+        onBeginDashboardTelemetryLocked = { dashboardOrderSeq ->
+            machineMetricsCoordinator.onBeginDashboardTelemetryLocked(dashboardOrderSeq)
+        },
+        onFinishDashboardTelemetryLocked = { dashboardOrderSeq ->
+            machineMetricsCoordinator.onFinishDashboardTelemetryLocked(dashboardOrderSeq)
+        },
+        onIsDashboardMachineOwnerContinuousLocked = { machineId, dashboardOrderSeq ->
+            machineMetricsCoordinator.isDashboardMachineOwnerContinuousLocked(machineId, dashboardOrderSeq)
+        },
+        onRecordTelemetryOwnersLocked = { machineIds ->
+            machineMetricsCoordinator.recordTelemetryOwnersLocked(machineIds)
+        },
         onCanApplyGlobalMetricsUnsupportedLocked = { dashboardOrderSeq ->
             machineMetricsCoordinator.canApplyGlobalMetricsUnsupportedLocked(dashboardOrderSeq)
         },
@@ -1004,6 +1016,10 @@ class SpatialAppController(
         onApplyTerminalEvent = { event, expectedHubGen -> terminalCoordinator.applyTerminalEvent(event, expectedHubGen) },
         onApplyTerminalControlEvent = { event, expectedHubGen -> terminalCoordinator.applyTerminalControlEvent(event, expectedHubGen) },
         onEventStreamHello = { hello, expectedHubGen -> terminalCoordinator.onEventStreamHello(hello, expectedHubGen) },
+        onEventStreamHelloDeliveredLocked = { hello, hubGen, liveConn ->
+            val helloGen = liveConn?.currentHello?.value?.takeIf { it.hello === hello }?.generation
+            machineManagementCoordinator.onEventStreamHelloDeliveredLocked(hubGen, liveConn, helloGen)
+        },
         onEventStreamPong = { pongId, expectedHubGen -> terminalCoordinator.onEventStreamPong(pongId, expectedHubGen) },
         onRecordTerminalUnsubscribeBarrier = { key, expectedHubGen -> terminalCoordinator.recordUnsubscribeBarrier(key, expectedHubGen) },
         onClearTerminalControlLocked = { key -> terminalCoordinator.clearTerminalControlLocked(key) },
@@ -1084,9 +1100,11 @@ class SpatialAppController(
             }
         },
         onPrepareMachinesManagementReconcileLocked = { hubGen, current, machines ->
-            val delta = machineManagementCoordinator.prepareMachinesReconcileLocked(hubGen, current, machines)
+            val mgmtDelta = machineManagementCoordinator.prepareMachinesReconcileLocked(hubGen, current, machines)
+            val telemetryDelta = machineMetricsCoordinator.prepareMachinesReconcileLocked(hubGen, current, machines)
             val apply: (SpatialUiState) -> SpatialUiState = { st ->
-                machineManagementCoordinator.applyMachinesReconcileDelta(st, delta)
+                val withMgmt = machineManagementCoordinator.applyMachinesReconcileDelta(st, mgmtDelta)
+                machineMetricsCoordinator.applyMachinesReconcileDelta(withMgmt, telemetryDelta)
             }
             apply
         },
@@ -3685,8 +3703,10 @@ class SpatialAppController(
         expectedManagerOwner: String? = SpatialMachineManagementModel.UNSPECIFIED_MANAGER_OWNER,
     ) = machineManagementCoordinator.openRemoveConfirm(machineId, expectedHubGen, expectedManagerOwner)
 
-    fun closeRemoveMachineConfirm(expectedHubGen: Long? = null) =
-        machineManagementCoordinator.closeRemoveConfirm(expectedHubGen)
+    fun closeRemoveMachineConfirm(
+        expectedConfirmToken: Long? = null,
+        expectedHubGen: Long? = null,
+    ) = machineManagementCoordinator.closeRemoveConfirm(expectedConfirmToken, expectedHubGen)
 
     fun confirmRemoveMachine(machineId: String, confirmToken: Long, expectedHubGen: Long? = null) =
         machineManagementCoordinator.confirmRemove(machineId, confirmToken, expectedHubGen)
@@ -4169,6 +4189,17 @@ class SpatialAppController(
         liveConnectionOverride = liveConnectionOverride,
     )
 
+    internal fun activeMachineHistoryJobForTest(machineId: String): kotlinx.coroutines.Job? =
+        machineMetricsCoordinator.activeHistoryJobForTest(machineId)
+
+    internal fun activeParitySyncJobForTest(): kotlinx.coroutines.Job? =
+        parityCoordinator.activeParitySyncJobForTest()
+
+    internal fun parityCoordinatorForTest(): SpatialParityCoordinator = parityCoordinator
+
+    internal fun machineManagementCoordinatorForTest(): SpatialMachineManagementCoordinator =
+        machineManagementCoordinator
+
     internal fun eventDispatcherForTest(): SpatialServerEventDispatcher =
         sessionStreamCoordinator.eventDispatcher
 
@@ -4216,6 +4247,7 @@ class SpatialAppController(
         startMachinesEventSeq: Long? = null,
         startRosterAuthoritySeq: Long? = null,
         expectedSnapshotSeq: Long? = null,
+        sourceSocketGen: Long? = null,
     ) {
         val (hubGen, confirmedRemovals, promotedTerminals) = synchronized(runtime.hubStorageLock) {
             val authoritativeMachines = connectionCoordinator.acceptSnapshotMachinesLocked(
@@ -4229,6 +4261,7 @@ class SpatialAppController(
                 interactions = interactions,
                 mainAssistantId = mainAssistantId,
                 expectedSnapshotSeq = expectedSnapshotSeq,
+                sourceSocketGen = sourceSocketGen,
             )
             if (!res.applied) return
             Triple(runtime.lifecycleGen, res.confirmedRemovalKeys, res.promotedTerminalKeys)

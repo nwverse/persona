@@ -46,6 +46,7 @@ internal class SpatialServerEventDispatcher(
     private val onApplyTerminalEvent: (TerminalEvent, Long?) -> Unit,
     private val onApplyTerminalControlEvent: (TerminalControlEvent, Long?) -> Unit,
     private val onEventStreamHello: (Hello, Long?) -> Unit,
+    private val onEventStreamHelloDeliveredLocked: (Hello, Long, OkHttpHubConnection?) -> Unit = { _, _, _ -> },
     private val onEventStreamPong: (String?, Long?) -> Unit,
     private val onEnsureTerminalPreview: (SessionKey, Long?, Boolean) -> Unit,
     private val onRefreshLiveSnapshot: suspend (
@@ -357,7 +358,14 @@ internal class SpatialServerEventDispatcher(
                 runtime.recordInteractionReansweredLocked()
                 state.update { current -> SpatialServerEventProjection.applyInteractionReanswered(current, event) }
             }
-            is Hello -> onEventStreamHello(event, hubGen)
+            is Hello -> {
+                synchronized(runtime.hubStorageLock) {
+                    if (runtime.lifecycleGen == hubGen) {
+                        onEventStreamHelloDeliveredLocked(event, hubGen, liveConnection)
+                    }
+                }
+                onEventStreamHello(event, hubGen)
+            }
             is Pong -> onEventStreamPong(event.id, hubGen)
             is TerminalEvent -> onApplyTerminalEvent(event, hubGen)
             is TerminalControlEvent -> onApplyTerminalControlEvent(event, hubGen)
