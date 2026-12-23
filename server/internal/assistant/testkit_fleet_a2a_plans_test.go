@@ -517,6 +517,28 @@ func (m *planMemStore) TaskPlans(_ context.Context, conversation string) ([]db.T
 	return out, nil
 }
 
+func memPlansByID(plans map[string]db.TaskPlanRow, ids []string) (out []db.TaskPlanRow) {
+	seen := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		if p, ok := plans[id]; ok && !seen[id] {
+			seen[id], p.Tasks = true, slices.Clone(p.Tasks)
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+func memPlanSliceByID(plans []db.TaskPlanRow, ids []string) (out []db.TaskPlanRow) {
+	seen := make(map[string]bool, len(ids))
+	for _, p := range plans {
+		if !seen[p.ID] && slices.Contains(ids, p.ID) {
+			seen[p.ID], p.Tasks = true, slices.Clone(p.Tasks)
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 func (m *planMemStore) TaskPlansByID(ctx context.Context, ids []string) ([]db.TaskPlanRow, error) {
 	if m.onTaskPlansByID != nil {
 		if err := m.onTaskPlansByID(ctx, ids); err != nil {
@@ -525,20 +547,21 @@ func (m *planMemStore) TaskPlansByID(ctx context.Context, ids []string) ([]db.Ta
 	}
 	m.pmu.Lock()
 	defer m.pmu.Unlock()
-	var out []db.TaskPlanRow
-	for _, id := range ids {
-		if p, ok := m.plans[id]; ok {
-			out = append(out, p)
-		}
-	}
-	return out, nil
+	return memPlansByID(m.plans, ids), nil
 }
 
-func (m *planMemStore) StartedTaskPlansForTodo(_ context.Context, todoID string) (out []db.TaskPlanRow, err error) {
+func (m *planMemStore) StartedTaskPlansForTodo(ctx context.Context, todoID string) ([]db.TaskPlanRow, error) {
+	return m.StartedTaskPlansForTodos(ctx, []string{todoID})
+}
+
+func (m *planMemStore) StartedTaskPlansForTodos(_ context.Context, todoIDs []string) (out []db.TaskPlanRow, err error) {
+	if len(todoIDs) == 0 {
+		return nil, nil
+	}
 	m.pmu.Lock()
 	defer m.pmu.Unlock()
 	for _, row := range m.plans {
-		if plan := planFromRow(row); plan.State == planStarted && slices.ContainsFunc(plan.Tasks, func(task PlanTask) bool { return task.TodoID == todoID }) {
+		if plan := planFromRow(row); plan.State == planStarted && slices.ContainsFunc(plan.Tasks, func(task PlanTask) bool { return slices.Contains(todoIDs, task.TodoID) }) {
 			out = append(out, row)
 		}
 	}
