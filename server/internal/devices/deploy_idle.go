@@ -137,8 +137,9 @@ func (m *Machine) listForUpdate(ctx context.Context, handoff bool) (updateList, 
 //
 // It may be let past here, and only here, because of what a restart of this node cuts. A terminal host is an app or a
 // daemon of its own, whichever one the pane was in (the row no longer says), and the Agent's process is the host's, not
-// the node's: the update cuts nothing even if the row is wrong and the Agent still runs. Every other sign of work on the row still holds the update, and so does an interrupted row
-// without these marks: a runtime's, a conversation the node runs itself, or one the node could not judge.
+// the node's: the update cuts nothing even if the row is wrong and the Agent still runs. Every other sign of work on the
+// row still holds the update, and so does an interrupted row without these marks: a runtime's, a conversation the node
+// runs itself, or one the node could not judge.
 func stoppedInTerminal(s proto.Session) bool {
 	if s.Status != proto.StatusInterrupted || s.State != "" || s.PaneID != "" || s.SourceKind != "" ||
 		s.Assistant || s.Host != "" && !terminalHosted(s.Host) {
