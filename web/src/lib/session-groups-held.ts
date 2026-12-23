@@ -1,6 +1,6 @@
-// What the sidebar's first screen reads of the session groupings (session-groups.ts): the hub features it checks, the
-// Just finished key and the zero-count group for a held row. Moved unchanged; the groupings themselves load with the
-// lists that draw them (PagedSessionList, GroupedSessions, the Agents page).
+// The session-grouping names read before the groupings load: the hub's session-list features, the Just finished key
+// and the zero-count group for a held row. Moved unchanged from session-groups.ts, which re-exports them; the groupings
+// themselves load with the lists that draw them.
 import { t } from "../i18n";
 import { baseName } from "./format";
 import { listPair } from "./session-list";

@@ -14,7 +14,6 @@ export {
   SESSIONS_JUST_FINISHED_FEATURE, SESSIONS_QUICK_FILTERS_FEATURE, SESSIONS_TODO_FEATURE,
 } from "./session-groups-held";
 
-
 export type GroupDimension = "machine" | "project" | "group" | "state" | "todo";
 
 /** The states a list by state has sections for, in the quick filters' order: the ones that need someone first. */
@@ -79,7 +78,6 @@ export interface SessionGroup {
   /** What lists its sessions, on top of the search and the state. */
   filters: ListFilters;
 }
-
 
 /** Projects and spaces have a fixed name order; sessions without a place stay last. Counts and activity only
  *  change their badges and rows, never their position (#11801). */
@@ -189,7 +187,6 @@ function stateGroups(counts: ListCounts | null, justFinished: boolean): SessionG
     : group(s, STATE_LABEL[s as AgentState] ?? s, by[s]));
 }
 
-
 /** A list by to-do (#6662): a section per open to-do with sessions, in the To-dos page's order; one the page does not
  *  know (another assistant's, not loaded yet) after them; the sessions on none last, as "Not on a to-do" (`rest`).
  *  Needs-you counts update each heading without moving it (#11801). */
@@ -221,4 +218,3 @@ export function holdsPlace(group: SessionGroup, dimension: GroupDimension, where
 export function groupMachines(groups: readonly SessionGroup[]): number {
   return new Set(groups.flatMap((g) => g.places.map((p) => p.machine)).filter(Boolean)).size;
 }
-
