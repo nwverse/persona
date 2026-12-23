@@ -246,3 +246,32 @@ test "main pending entry follows secretary scope and excludes legacy held decisi
     expect(!element("pending-t-other-chat").exists)
     expect(!element("pending-t-legacy-held").exists)
 }
+
+test "an ordinary decision and the open chat's card show together while a decision held for the briefing stays out" {
+    handle("appear")
+    advance(50)
+    set(
+        assistantMain: "main-1",
+        cards: [["id": "q-now", "kind": "question", "machine_id": "hub", "session_id": "main-1", "created_at": "2026-12-06T09:00:00Z",
+            "questions": [["question": "Which one?", "options": [["label": "A"], ["label": "B"]]]]]],
+        todos: [
+            ["id": "t-now", "title": "Ordinary decision", "origin": "main-1", "view": ["section": "needs_you", "reason": "owner_decides"]],
+            ["id": "t-held", "title": "Held for the briefing", "origin": "main-1", "supervision": ["state": "needs_user"], "ask": ["outcome": "decide", "for_briefing": true]]
+        ]
+    )
+    expect(element("card-q-now").exists)
+    expect(element("pending-t-now").exists)
+    expect(!element("pending-t-held").exists)
+    expect(count(state("todos")) == 2)
+}
+
+test "a to-do event refreshes the pending decisions with the pipeline lab off, and leaves the card's cursor alone" {
+    handle("appear")
+    advance(50)
+    expect(state("collaborationRoles") == false)
+    set(pipelineReadGeneration: 10)
+    handle("hubEvent", args: ["todo_changed", ["id": "t-1"]])
+    advance(50)
+    expect(state("pipelineReadGeneration") == 11)
+    expect(state("cursor") == -1)
+}
