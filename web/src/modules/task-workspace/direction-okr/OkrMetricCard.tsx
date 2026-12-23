@@ -522,7 +522,7 @@ export function OkrMetricCard({
           role="radiogroup"
           label={t("task-workspace.okr_window_label")}
           className="inline-flex shrink-0 items-center gap-0.5 rounded-control p-0.5"
-          thumbClassName="rounded-[6px]"
+          thumbClassName="rounded-chip"
         >
           {OKR_TIME_WINDOWS.map((win, i) => {
             const available = isOkrTimedWindowAvailable(seriesState, win);
@@ -551,7 +551,7 @@ export function OkrMetricCard({
                   if (next !== activeWindow) onSelectWindow(next);
                 })}
                 className={cx(
-                  "relative z-[1] whitespace-nowrap rounded-[6px] px-2 py-0.5 text-submeta font-medium transition-colors motion-reduce:transition-none disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent",
+                  "relative z-[1] whitespace-nowrap rounded-chip px-2 py-0.5 text-submeta font-medium transition-colors motion-reduce:transition-none disabled:cursor-not-allowed disabled:opacity-50 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent",
                   selected ? "text-ink" : "text-ink-3 enabled:hover:text-ink",
                 )}
               >
