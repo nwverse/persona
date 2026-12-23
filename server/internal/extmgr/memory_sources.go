@@ -435,16 +435,21 @@ const memoryFailuresBeforeBackoff = 2
 // refreshes read every active source. A contribution whose program does not run, or whose read fails, says why and
 // is logged; before startup there is one read, failed with errMemoryNotStarted.
 func (h *Manager) MemorySourceReads(ctx context.Context, b MemoryReadBounds) []MemorySourceRead {
-	return h.memoryReads(ctx, b, nil)
+	return h.memoryReads(ctx, b, nil, false)
 }
 
 // MemorySceneReads asks for candidates. Only unfiltered reads can populate the shared cache.
 // The assembler checks visibility for both paths and matches the unfiltered fallback locally.
 func (h *Manager) MemorySceneReads(ctx context.Context, b MemoryReadBounds, scene wire.MemoryEntriesParams) []MemorySourceRead {
-	return h.memoryReads(ctx, b, &scene)
+	return h.memoryReads(ctx, b, &scene, false)
 }
 
-func (h *Manager) memoryReads(ctx context.Context, b MemoryReadBounds, scene *wire.MemoryEntriesParams) []MemorySourceRead {
+// PrimaryMemorySceneReads sends a query only to the selected primary engine.
+func (h *Manager) PrimaryMemorySceneReads(ctx context.Context, b MemoryReadBounds, scene wire.MemoryEntriesParams) []MemorySourceRead {
+	return h.memoryReads(ctx, b, &scene, true)
+}
+
+func (h *Manager) memoryReads(ctx context.Context, b MemoryReadBounds, scene *wire.MemoryEntriesParams, primaryOnly bool) []MemorySourceRead {
 	if !h.startedNow() {
 		return []MemorySourceRead{{Err: errMemoryNotStarted}}
 	}
@@ -468,7 +473,7 @@ func (h *Manager) memoryReads(ctx context.Context, b MemoryReadBounds, scene *wi
 	}
 	h.MemorySourcesGeneration()
 	purgeRevision := memorypurge.Revision()
-	cfg, targets := ps.memoryEngineTargets()
+	cfg, targets := ps.memoryEngineTargets(primaryOnly)
 	if cfg != nil && scene == nil {
 		// An explicitly scoped grant cannot populate the shared standing pool.
 		return nil

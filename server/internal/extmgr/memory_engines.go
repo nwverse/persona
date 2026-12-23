@@ -143,8 +143,21 @@ func (h *Manager) MemorySceneConfigured() bool {
 	return h.extensions.memory.engineConfig() != nil
 }
 
-func (ps *extensions) memoryEngineTargets() (*memoryEngineConfig, []memoryEngineTarget) {
+// PrimaryMemoryConfigured reports whether the owner selected a primary memory
+// engine. Query recall must not fall back to an unscoped legacy pool.
+func (h *Manager) PrimaryMemoryConfigured() bool {
+	if !h.startedNow() || h.extensions == nil {
+		return false
+	}
+	cfg := h.extensions.memory.engineConfig()
+	return cfg != nil && cfg.Primary != nil
+}
+
+func (ps *extensions) memoryEngineTargets(primaryOnly bool) (*memoryEngineConfig, []memoryEngineTarget) {
 	cfg := ps.memory.engineConfig()
+	if primaryOnly && (cfg == nil || cfg.Primary == nil) {
+		return cfg, nil
+	}
 	sources := ps.reg.MemorySources()
 	var targets []memoryEngineTarget
 	if cfg == nil {
@@ -155,7 +168,11 @@ func (ps *extensions) memoryEngineTargets() (*memoryEngineConfig, []memoryEngine
 		}
 		return nil, targets
 	}
-	for _, binding := range cfg.bindings() {
+	bindings := cfg.bindings()
+	if primaryOnly {
+		bindings = bindings[:1]
+	}
+	for _, binding := range bindings {
 		for _, src := range sources {
 			if src.On && src.Extension == binding.Extension && src.Contribution == binding.Contribution {
 				targets = append(targets, memoryEngineTarget{source: src, binding: &binding})

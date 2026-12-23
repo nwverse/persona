@@ -39,7 +39,12 @@ func (e Entry) ID() string {
 	}
 	return e.record.ID
 }
-func (e Entry) IsStanding() bool { return e.record.Standing }
+
+// SourceRef is the provider's canonical archive reference used by filtered
+// knowledge searches. It is read-only attribution, never an authorization
+// grant by itself.
+func (e Entry) SourceRef() string { return e.record.SourceRef }
+func (e Entry) IsStanding() bool  { return e.record.Standing }
 
 // AtSource attaches the authenticated source and the page-level trust decision.
 func (e Entry) AtSource(source string, tagged, sceneMatched bool) Entry {

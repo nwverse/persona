@@ -43,6 +43,7 @@ func (s *Service) handOffMemory(ctx context.Context, t PlanTask, machine string)
 	if t.OwnerStarted && t.Parent == "" && len(t.MemoryTopic) > 0 {
 		f.Topic, f.TopicKnown = t.MemoryTopic, true
 	}
+	ext = s.queryExtensionBatch(ctx, f.Scene, ext, personal)
 	all, info := s.memorySources(ctx, entries, ext, f)
 	if len(all) == 0 {
 		return assembled{}

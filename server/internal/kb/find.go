@@ -163,6 +163,17 @@ func kbSearchAllowed(rel string) bool {
 	return false
 }
 
+// SearchPathMatches accepts only canonical archive references for a filtered
+// semantic result. Provider-local opaque paths cannot widen a kind or message
+// filter.
+func SearchPathMatches(ref, kind string, messages bool) bool {
+	if ref == "" || strings.Contains(ref, `\`) || filepath.IsAbs(ref) || filepath.ToSlash(filepath.Clean(ref)) != ref || !kbSearchAllowed(ref) {
+		return false
+	}
+	return (kind == "" || strings.HasPrefix(ref, kind+"/")) &&
+		(messages || !strings.HasPrefix(ref, "chats/") || !strings.Contains(ref, "/messages/"))
+}
+
 // entryOf maps a path relative to the data dir to the entry it belongs to: chats/<id>/…, docs/<id>.json.
 func entryOf(rel string) (kind, id string, ok bool) {
 	parts := strings.Split(filepath.ToSlash(rel), "/")

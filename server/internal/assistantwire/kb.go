@@ -8,6 +8,7 @@ import (
 	"github.com/nwverse/persona/server/internal/connectorwire"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/kbwire"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
@@ -169,6 +170,16 @@ const (
 	KBAgentSearch = "kb_agent_search"
 	KBAgentRead   = "kb_agent_read"
 )
+
+// KBSemanticMatch is a result returned by the selected primary memory engine.
+// ID and Text are used by owner searches. Path is reserved for the agent-notes
+// search surface, where the caller reads the published note separately.
+type KBSemanticMatch struct {
+	Engine string                 `json:"engine"`
+	ID     proto.AssistantEntryID `json:"id,omitempty"`
+	Text   string                 `json:"text,omitempty"`
+	Path   string                 `json:"path,omitempty"`
+}
 
 // KBRemoteFolder identifies a user-configured, read-in-place knowledge source.
 type KBRemoteFolder struct {
