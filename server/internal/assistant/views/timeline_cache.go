@@ -39,18 +39,19 @@ func timelineCacheRows(turns []timelineTurnMaterial, cached map[proto.UserInputI
 // judged again on, those that read its summary are too: its new words are not known yet. The two turns before from only
 // lend their summaries.
 //
-// A backfill can begin in the middle of a conversation (a read is bounded, and a busy turn is long). Its first two turns
-// then lack part of their window and cannot be compared, and judging them without it would change the summaries the next
-// turns were judged with, at every step the window moves. The judgment such a turn has, by its item alone, lends its
-// summary, which the next turns' keys compare, and the turn is not judged: lent holds these.
+// A backfill can begin in the middle of a conversation (cut: a read is bounded, and a busy turn is long). Its first two
+// turns then lack part of their window, and judging them without it would change the summaries the next turns were judged
+// with, at every step the window moves. Their judgments are taken over by item when the third turn's shows, by its own
+// source, that the words of both are what they were; what cannot be compared is only what no read reaches. Such turns are
+// not judged: lent holds them.
 //
 // Nothing is taken over from a store that cannot (a test's) or fails, and the turns are then judged as before.
-func (c *Component) takeOverTimelineJudgments(ctx context.Context, jst timelineTurnJudgmentStore, job timelineImportanceJob, history, modelFP string, turns []timelineTurnMaterial, from int, cached, valid map[proto.UserInputItemID]db.TimelineTurnJudgment) (lent map[proto.UserInputItemID]bool) {
+func (c *Component) takeOverTimelineJudgments(ctx context.Context, jst timelineTurnJudgmentStore, job timelineImportanceJob, history, modelFP string, turns []timelineTurnMaterial, from int, cut bool, cached, valid map[proto.UserInputItemID]db.TimelineTurnJudgment) (lent map[proto.UserInputItemID]bool) {
 	store, ok := jst.(timelineJudgmentMover)
 	if !ok || modelFP == "" { // an unknown model's judgments are never valid (timelineCacheRows)
 		return nil
 	}
-	partial := func(i int) bool { return i < 2 && job.first != "" && turns[0].item != job.first }
+	partial := func(i int) bool { return cut && i < 2 }
 	lent = map[proto.UserInputItemID]bool{}
 	var want []db.TimelineTurnJudgment
 	for i := max(0, from-2); i < len(turns); i++ {
@@ -76,6 +77,14 @@ func (c *Component) takeOverTimelineJudgments(ctx context.Context, jst timelineT
 		c.host.Logf("timeline importance: earlier judgments of %s: %v", textfmt.Short(string(job.session)), err)
 		return lent
 	}
+	sameStart := false // the words of the first two turns are those the third was judged after
+	if len(turns) > 2 {
+		third, ok := cached[turns[2].item]
+		if !ok {
+			third = earlier[turns[2].item]
+		}
+		sameStart = strings.HasPrefix(third.ContentHash, turns[2].hash+":")
+	}
 	var taken []db.TimelineTurnJudgment
 	for i, t := range turns {
 		r, ok := earlier[t.item]
@@ -87,8 +96,10 @@ func (c *Component) takeOverTimelineJudgments(ctx context.Context, jst timelineT
 			taken = append(taken, r)
 		case i < from:
 			valid[t.item] = r
-		case partial(i):
+		case partial(i) && sameStart:
+			r.Seq = t.seq
 			valid[t.item], lent[t.item] = r, true
+			taken = append(taken, r)
 		}
 	}
 	if len(taken) == 0 {
@@ -97,7 +108,9 @@ func (c *Component) takeOverTimelineJudgments(ctx context.Context, jst timelineT
 	if err := store.MoveTimelineTurnJudgments(ctx, history, taken); err != nil {
 		c.host.Logf("timeline importance: take over judgments of %s: %v", textfmt.Short(string(job.session)), err)
 		for _, r := range taken {
-			delete(valid, r.ItemID)
+			if !lent[r.ItemID] {
+				delete(valid, r.ItemID)
+			}
 		}
 		return lent
 	}

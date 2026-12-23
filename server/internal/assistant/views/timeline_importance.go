@@ -439,7 +439,8 @@ func (c *Component) executeTimelineImportanceJob(ctx context.Context, job timeli
 		startIdx = max(0, len(turns)-timelineImportanceBackfillMax)
 	}
 	valid := timelineCacheRows(turns, cached, modelFP)
-	lent := c.takeOverTimelineJudgments(ctx, jst, job, history, modelFP, turns, startIdx, cached, valid)
+	cut := job.first != "" && !slices.ContainsFunc(items, func(it proto.Item) bool { return it.ID == string(job.first) })
+	lent := c.takeOverTimelineJudgments(ctx, jst, job, history, modelFP, turns, startIdx, cut, cached, valid)
 	matches := func(i int) bool {
 		r, ok := valid[turns[i].item]
 		return ok && timelineContextMatches(turns, i, valid, r.ContentHash)
@@ -528,7 +529,7 @@ func (c *Component) executeTimelineImportanceJob(ctx context.Context, job timeli
 		// that settled right after a token change was judged with the summaries of before.
 		for _, i := range batchIdxs {
 			for k := i + 1; k <= i+2 && k < len(turns); k++ {
-				if _, judged := cached[turns[k].item]; judged && !asked[k] && !matches(k) && !slices.Contains(todo, k) {
+				if _, judged := cached[turns[k].item]; judged && !asked[k] && !lent[turns[k].item] && !matches(k) && !slices.Contains(todo, k) {
 					todo = append(todo, k)
 				}
 			}

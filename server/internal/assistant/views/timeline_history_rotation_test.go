@@ -241,10 +241,37 @@ func TestTimelineHistoryRotationPG(t *testing.T) {
 			if rows, err = d.TimelineTurnJudgments(ctx, job.machine, job.session, h.history); err != nil {
 				t.Fatal(err)
 			}
-			for _, id := range ids(last-18, last) { // all the read reaches but its first two
+			for _, id := range ids(last-20, last) { // all the read reaches, its first two included
 				if _, ok := rows[id]; !ok {
 					t.Errorf("wake %d: %s has no judgment", wake, id)
 				}
+			}
+		}
+		// Words changed where the read begins: the turns there are judged again, not carried on.
+		h.history, h.items[2*15+1].Text = "agy:branch:::wake:6", "another answer"
+		job.backfill, job.missingIDs, h.asked = true, ids(0, 35), nil
+		New(h).executeTimelineImportanceJob(ctx, job)
+		if want := ids(15, 35); !slices.Equal(h.asked, want) {
+			t.Errorf("after an edit where the read begins it asked %v, want %v", h.asked, want)
+		}
+	})
+	// A conversation whose first message has no words begins with it all the same: its first turn is judged like any.
+	t.Run("a_first_message_without_words", func(t *testing.T) {
+		h := &rotationHost{timelineCacheHost: newTimelineCacheHost(0), events: make(chan struct{}, 8)}
+		h.Host = newComponent(t, newFakeHub().withMachine(), d).host
+		h.items = []proto.Item{{ID: "u-1#0", Seq: -1, Role: "user", Kind: proto.KindImage, Image: &proto.Image{Mime: "image/png"}}, {ID: "a-1#0", Seq: 0, Role: "assistant", Kind: proto.KindThinking}}
+		for n := range 4 {
+			h.say(n)
+		}
+		job := timelineImportanceJob{machine: "m", session: wireids.SessionID(prefix + "image"), backfill: true, first: "u-1#0"}
+		for wake, want := range [][]proto.UserInputItemID{ids(0, 4), nil, ids(0, 4)} {
+			h.asked, h.history = nil, fmt.Sprintf("agy:branch:::wake:%d", wake)
+			if wake == 2 {
+				h.items[3].Text = "another answer"
+			}
+			New(h).executeTimelineImportanceJob(ctx, job)
+			if !slices.Equal(h.asked, want) {
+				t.Errorf("wake %d asked %v, want %v", wake, h.asked, want)
 			}
 		}
 	})
