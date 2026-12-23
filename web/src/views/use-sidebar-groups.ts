@@ -48,7 +48,6 @@ export function useSidebarGroups(profile: AssistantInfo | null, groups: readonly
     return action ? { action, chat } : { hold: groupHold(profile) ?? "changed", groups, chat };
   };
   const prepareDrop = (id: string) => {
-    if (!groupsSupported(profile)) return;
     const scope = groupScope();
     const held = { chat: chats.find(c => c.session_id === id), action: captureGroupWrite(profile, groups) };
     return (tag: string) => {

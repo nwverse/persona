@@ -1,15 +1,7 @@
 // Only the lazily loaded group heading, editor and save flow need these operations.
 import { activityOf, backgroundWaiting } from "./format";
 import type { FoldedCounts } from "./folded-counts";
-import type { GroupHold } from "./conversation-groups-scope";
-import { t } from "../i18n";
 import type { ConversationGroup, Session } from "./types";
-
-/** Why the groups cannot be changed now, in the menu's greyed items and on a drop. */
-export const groupHoldText = (hold: GroupHold): string => ({
-  saving: t("conversation-groups.hold_saving"), loading: t("conversation-groups.hold_loading"),
-  changed: t("conversation-groups.hold_changed"), task: t("conversation-groups.hold_task"),
-})[hold];
 
 /** The group a chat with these tags is in: the first group in list order whose tag it carries; "" for none. */
 export function groupOf(tags: readonly string[] | undefined, groups: readonly Pick<ConversationGroup, "tag">[]): string {
