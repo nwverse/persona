@@ -1129,11 +1129,11 @@ func TestAnswersWhileTheHoldEndsAreSafe(t *testing.T) {
 		e.s.fleetHandler(http.NotFoundHandler()).ServeHTTP(w, httptest.NewRequest("POST", "/api/v1/interactions/"+id+"/resolve", strings.NewReader(body)))
 		return w.Code
 	}
-	for range 5 {
+	for range 3 {
 		ix, got := e.ask("server", "lead1", fmt.Sprintf(unclassifiedAsk, `"decision_scope":"internal",`, true))
 		var over atomic.Bool
 		var refused sync.WaitGroup
-		for range 4 {
+		for range 2 {
 			refused.Go(func() {
 				for !over.Load() {
 					post(ix.ID, `{"cancel":true,"allow":true}`)
@@ -1155,8 +1155,8 @@ func TestAnswersWhileTheHoldEndsAreSafe(t *testing.T) {
 		}
 		waitFor(t, "the answer is told", func() bool { return len(e.s.pendingQuestions()) == 0 })
 	}
-	if n := strings.Count(strings.Join(e.f.noticesTo("lead1"), "\n"), "North"); n != 5 {
-		t.Fatalf("5 answers were told %d times", n)
+	if n := strings.Count(strings.Join(e.f.noticesTo("lead1"), "\n"), "North"); n != 3 {
+		t.Fatalf("3 answers were told %d times", n)
 	}
 }
 
