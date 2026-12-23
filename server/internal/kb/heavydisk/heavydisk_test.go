@@ -145,3 +145,12 @@ func holders(l *Lock) int {
 	defer l.mu.Unlock()
 	return l.holders
 }
+
+// The name is part of the contract with host tools and is repeated where the Manager's packages may not be linked
+// (operations/backup, which the hub links; the runtime-path registry and the scheduled backup's classification).
+func TestFileNameIsTheRegisteredRuntimePath(t *testing.T) {
+	if FileName != ".heavy-disk.lock" {
+		t.Fatalf("FileName = %q: change operations/backup's kbHeavyDiskLock, server/internal/update/webdev.py, "+
+			"scripts/operations/persona_backup.py and docs/operations/runtime-layout.md with it", FileName)
+	}
+}

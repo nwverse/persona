@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/nwverse/persona/server/internal/kb/heavydisk"
 	"github.com/nwverse/persona/server/internal/managerconf"
 	"github.com/nwverse/persona/server/internal/recordingwire"
 	"github.com/nwverse/persona/server/internal/secretkey"
@@ -253,8 +252,12 @@ func isExcludedKBPath(kbRelPath string) bool {
 	clean := path.Clean(strings.TrimPrefix(kbRelPath, "/"))
 	return !strings.Contains(clean, "/") &&
 		(strings.HasPrefix(clean, "outbound_compose.jsonl") || strings.HasPrefix(clean, "outbound_doc_writes.jsonl") ||
-			clean == heavydisk.FileName)
+			clean == kbHeavyDiskLock)
 }
+
+// kbHeavyDiskLock is kb/heavydisk.FileName. The hub links this package and must not link the Manager's packages, so
+// the name is repeated here; kb/heavydisk's tests pin both spellings to the runtime-path registry.
+const kbHeavyDiskLock = ".heavy-disk.lock"
 
 // copyTree copies the regular files under source. Sockets are skipped
 // everywhere (live endpoints, not data); skipRuntime also skips lock, pid, log

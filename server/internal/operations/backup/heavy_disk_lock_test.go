@@ -4,19 +4,18 @@ import (
 	"context"
 	"path/filepath"
 	"testing"
-
-	"github.com/nwverse/persona/server/internal/kb/heavydisk"
 )
 
-// The knowledge base's heavy-disk lock (kb/heavydisk) is a process lock shared with host tools: only the file at
-// the knowledge-base root is excluded, a user's note with the same name deeper in the archive is kept.
+// The knowledge base's heavy-disk lock (kb/heavydisk, repeated here as kbHeavyDiskLock) is a process lock shared
+// with host tools: only the file at the knowledge-base root is excluded, a user's note with the same name deeper in
+// the archive is kept.
 func TestIsExcludedKBPathCoversOnlyTheRootHeavyDiskLock(t *testing.T) {
 	for rel, want := range map[string]bool{
-		heavydisk.FileName:                      true,
-		"/" + heavydisk.FileName:                true,
-		"notes/" + heavydisk.FileName:           false,
-		heavydisk.FileName + ".bak":             false,
-		"projects/demo/" + heavydisk.FileName:   false,
+		kbHeavyDiskLock:                         true,
+		"/" + kbHeavyDiskLock:                   true,
+		"notes/" + kbHeavyDiskLock:              false,
+		kbHeavyDiskLock + ".bak":                false,
+		"projects/demo/" + kbHeavyDiskLock:      false,
 		"outbound_compose.jsonl":                true,
 		"recordings/r1/attachments/audio/a.wav": true,
 	} {
@@ -29,8 +28,8 @@ func TestIsExcludedKBPathCoversOnlyTheRootHeavyDiskLock(t *testing.T) {
 func TestCreateLeavesTheHeavyDiskLockOutOfTheBundle(t *testing.T) {
 	fixture := newBackupFixture(t, "persona_manager")
 	kb := filepath.Join(fixture.home, "data")
-	writeFixtureFile(t, filepath.Join(kb, heavydisk.FileName), nil)
-	nested := filepath.Join("notes", heavydisk.FileName)
+	writeFixtureFile(t, filepath.Join(kb, kbHeavyDiskLock), nil)
+	nested := filepath.Join("notes", kbHeavyDiskLock)
 	writeFixtureFile(t, filepath.Join(kb, nested), []byte("user note kept\n"))
 	writeFixtureFile(t, filepath.Join(kb, "projects", "demo", "summary.md"), []byte("# Demo\n"))
 
@@ -42,11 +41,11 @@ func TestCreateLeavesTheHeavyDiskLockOutOfTheBundle(t *testing.T) {
 		fatal(t, err)
 	}
 	for _, name := range listArchiveMembers(t, fixture.output) {
-		if name == "kb/"+heavydisk.FileName {
+		if name == "kb/"+kbHeavyDiskLock {
 			errorf(t, "bundle archive contains the heavy-disk lock %s", name)
 		}
 	}
-	if hasMember(manifest, "kb/"+heavydisk.FileName) {
+	if hasMember(manifest, "kb/"+kbHeavyDiskLock) {
 		errorf(t, "manifest lists the heavy-disk lock")
 	}
 	for _, member := range []string{"kb/" + filepath.ToSlash(nested), "kb/projects/demo/summary.md"} {
