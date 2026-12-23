@@ -8,7 +8,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,6 +16,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
+	"github.com/nwverse/persona/server/internal/assistant/logicalhistory/logicalhistorytest"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/ownconfig"
 	"github.com/nwverse/persona/server/internal/assistant/segmentrotate"
@@ -278,27 +278,7 @@ func TestConversationSwitchFreshSegmentRefusesPendingInteraction(t *testing.T) {
 func TestHandoffSummaryDisablesThinking(t *testing.T) {
 	f := newFakeHub()
 	s := newTestService(t, f)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		var body struct {
-			Effort    string `json:"reasoning_effort"`
-			MaxTokens int    `json:"max_tokens"`
-		}
-		if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
-			t.Error(err)
-		}
-		if body.Effort != "none" || body.MaxTokens <= 2048 {
-			t.Errorf("handoff request = %+v, want thinking off and headroom for providers that ignore it", body)
-			fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n")
-			return
-		}
-		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"content\":\"Continue the draft\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
-	}))
-	t.Cleanup(srv.Close)
-	f.setHello(func(h *Hello) {
-		cfg := h.Models.AI
-		cfg.API, cfg.BaseURL, cfg.Model, cfg.ReasoningEffort = "chat", srv.URL, "thinking-model", "high"
-		h.Models.KBAI = &cfg
-	})
+	f.setHello(logicalhistorytest.SummaryModel(t, true))
 	call, err := handoffSummaryCall("en", "Continue the draft")
 	mustDo(t, err)
 	result, err := s.models().RunModelCall(t.Context(), "kb", "conversation handoff", "conversation handoff", call)
@@ -312,29 +292,14 @@ func TestConversationSwitchSummarySourceAndFallbackReceipt(t *testing.T) {
 	t.Run("live runtime summary bypasses stale empty persisted summary", func(t *testing.T) {
 		const checkpointSummary = "Live agy CHECKPOINT summary"
 		r := newFreshAgyRig(t, checkpointSummary)
-		ctx := t.Context()
-		// Seed Postgres conversation_histories with SummaryKnown=true and empty summary (as recorded before agy checkpoint extraction).
-		mustDo(t, r.d.PutConversationPage(ctx, db.ConversationPage{MachineID: "server", SessionID: "agy-chat", History: "h1", Revision: 100, FromSeq: 0, ThroughSeq: 2, Tail: true, Items: []proto.Item{
-			{ID: "u1", Seq: 1, Role: "user", Kind: proto.KindText, Text: "earlier question"}, {ID: "a1", Seq: 2, Role: "assistant", Kind: proto.KindText, Text: "earlier answer"},
-		},
-		}))
-		mustDo(t, r.d.PutConversationSummary(ctx, "server", "agy-chat", "h1", 100, ""))
+		logicalhistorytest.SeedHandoff(t, r.d, "")
 		started := freshSegmentSwitchToolCall(t, r.s, `{"conversation_ids":["agy-chat"],"launcher":"gem-agy","model":"test-model","fresh_segment":true}`)
 		conversationSwitchTestDrive(t, r.s, started.BatchID, map[string]string{"agy-chat": convswitch.Switched})
 		status := freshSegmentSwitchToolCall(t, r.s, `{"batch_id":"`+started.BatchID+`"}`)
 		if status.Items[0].SummarySource != proto.HandoffSummaryRuntime || status.Items[0].SummaryFallback != "" {
 			t.Fatalf("expected runtime summary without fallback, got %+v", status.Items[0])
 		}
-		logical, err := r.d.LogicalConversation(ctx, "server", "agy-chat")
-		if err != nil || logical == nil {
-			t.Fatalf("logical conversation: %+v %v", logical, err)
-		}
-		active, ok := logical.Active()
-		if !ok {
-			t.Fatalf("no active segment: %+v", logical)
-		}
-		rawHandoff, err := r.d.ConversationPendingHandoff(ctx, "server", "agy-chat", active.ID)
-		mustDo(t, err)
+		rawHandoff := logicalhistorytest.PendingHandoff(t, r.d)
 		var saved mainHandoff
 		if err := json.Unmarshal(rawHandoff, &saved); err != nil || saved.Summary != checkpointSummary || saved.SummarySource != proto.HandoffSummaryRuntime {
 			t.Fatalf("saved handoff did not keep live checkpoint summary: %+v (err=%v)", saved, err)
@@ -418,5 +383,29 @@ func TestAutoFreshInputWinsAtActivation(t *testing.T) {
 	pending, err := r.d.ConversationInputPending(ctx, "server", sid)
 	if err != nil || !pending || c.Epoch != 1 || c.Switch != nil || state.Batches[0].Items[0].Outcome != convswitch.Refused {
 		t.Fatalf("expected input on original segment, pending=%v epoch=%d batch=%+v err=%v", pending, c.Epoch, state.Batches, err)
+	}
+}
+
+func TestReferenceCarry(t *testing.T) {
+	for _, source := range []proto.HandoffSummarySource{proto.HandoffSummaryPersisted, proto.HandoffSummaryRuntime, proto.HandoffSummaryNone} {
+		t.Run(string(source), func(t *testing.T) {
+			r := newFreshAgyRig(t, "")
+			setSettings(t, r.s, func(v *Settings) { v.SwitchReferenceHandoff = new(true) })
+			r.f.setHello(logicalhistorytest.SummaryModel(t, false))
+			r.f.answerNode(DeviceAssistantHandoff, logicalhistorytest.ReferenceSource(t, r.d, source))
+			todo, err := r.s.createTodo(t.Context(), "Review the draft", "", "agy-chat", "")
+			mustDo(t, err)
+			started := freshSegmentSwitchToolCall(t, r.s, `{"conversation_ids":["agy-chat"],"launcher":"gem-agy","model":"test-model","fresh_segment":true}`)
+			conversationSwitchTestDrive(t, r.s, started.BatchID, map[string]string{"agy-chat": convswitch.Switched})
+			var h mainHandoff
+			mustDo(t, json.Unmarshal(logicalhistorytest.PendingHandoff(t, r.d), &h))
+			if h.Summary != "" || h.SummarySource != proto.HandoffSummaryNone || h.SummaryFallback != "" ||
+				!strings.Contains(h.OpenTodos, todo.ID) || h.WorkflowProtocols == "" ||
+				h.NativeSessionID != "previous" || h.TranscriptPath != "/previous.jsonl" ||
+				h.FromLauncher != "gem-agy" || h.FromModel != "test-model" ||
+				len(h.Recent) != 2 || h.Recent[0].Text != "question" || h.Recent[1].Text != "answer" {
+				t.Fatalf("unexpected reference handoff: %+v", h)
+			}
+		})
 	}
 }

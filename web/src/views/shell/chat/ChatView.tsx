@@ -14,7 +14,7 @@ import { decisionLaterKey } from "../../../lib/assistant-entries";
 import { usePromptCacheExpired } from "../../../lib/prompt-cache";
 import { lazy, memo, Suspense, useCallback, useContext, useEffect, useEffectEvent, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { api, ApiError, errorText, sessionPath } from "../../../lib/api";
+import { api, ApiError, errorText, isEdgeAuthError, sessionPath } from "../../../lib/api";
 import type { TextAnchor } from "../../../lib/comments";
 import { attentionReason, copyableSessionId, externalLink, failureReason, isStoppedAgent, resumeCommand, sessionCan, sessionCanRename, sessionDisplayTab, sessionHasRenameTitle, sessionMenuActions, sourceSubtitle, sessionTitle, sessionTitleDetail, shortPath, activityOf, stateOf, tabLabel, uuid, viewOf } from "../../../lib/format";
 import { useHerdrTabName } from "../../../lib/agents-display";
@@ -56,15 +56,16 @@ import { spawnedChild, workLineStyle } from "../../../lib/work-groups";
 import { echoed, taggedSeen, type Sent } from "../../../lib/echo";
 import { AGENT_MESSAGE_HOLD_FEATURE, assertDelivered, isKept, keptBubble, showKept, shownUndelivered, type KeptReply } from "../../../lib/undelivered";
 import { lazyPage } from "../../../lib/lazy-page";
-import { acceptOutgoing, discardOutbox, FAILED_RETENTION_MS, forgetOutgoing, inSendOrder, keepFailed, keepOutgoing, noteWritten, outboxKey, outboxSent, outboxWhileLoading, placeFailed, pruneOutboxBefore, registerOutboxRecheck, relayNotice, restoreOutbox, retryCompactionWaiters, retryOutbox, SENT_GRACE_MS, settleOutbox, type DeliveryReply } from "../../../lib/outbox";
+import { acceptOutgoing, canRecoverEdgeAuthToDraft, degradePendingToUnconfirmed, discardOutbox, FAILED_RETENTION_MS, forgetOutgoing, inSendOrder, isFastSettleCommand, keepFailed, keepOutgoing, noteWritten, outboxKey, outboxSent, outboxWhileLoading, placeFailed, pruneOutboxBefore, registerOutboxRecheck, relayNotice, restoreOutbox, retryCompactionWaiters, retryOutbox, SENT_GRACE_MS, settleOutbox, type DeliveryReply } from "../../../lib/outbox";
 import { effectiveRequestedModel } from "../../../lib/model-change";
 import { apiOp } from "../../../lib/ops";
-import { beginMessageSend, markMessageQueued, messageWentIn, observeMessageItems, resumeMessageHandoff, settleMessageEcho, settleMessageWithdrawn, useMessageFeedback } from "../../../lib/message-send";
+import { beginMessageSend, markMessageQueued, messageWentIn, observeMessageItems, resumeMessageHandoff, settleMessageEcho, settleMessageWithdrawn, useMessageFeedback, useMessageFeedbackDelivered } from "../../../lib/message-send";
 import { claimRestore, noteOwnSend, withdrawnOwnSend } from "../../../lib/own-sends";
 import { conversationKey, pickedLauncher, pickedModel, usePickedLauncher, usePickedModel } from "../../../lib/assistant-chat";
 import { splitSkillDraft } from "../../../lib/skill-mentions";
 import { openAsk, unlinkAgentFromTodo, waitsForOwner } from "../../../lib/todos";
-import { sendDraft, type CommentImagePicker } from "../../../lib/drafts";
+import { recoverUnsentDraft, sendDraft, type CommentImagePicker } from "../../../lib/drafts";
+import { isComposerDraftRecovery, markEdgeAuthRejected } from "../../../lib/composer-outgoing";
 import { backgroundSource, projectChatLines, emptyResponseKey, exchangeSteps, freshWords, isUserInput, openRecap, parseUserText, savedReply, segments, unconfirmedEmptyResponses, withoutEmptyResponses, withoutTrailingEmptyResponse, withSessionTurnError, type ChatLine, type UserMessage } from "../../../lib/turns";
 import { collectBlockedReviewIds } from "../../../lib/internal-card-review";
 import { foldsBackgroundRounds, relayNeedsAttention } from "../../../lib/background-fold";
@@ -200,6 +201,7 @@ import type { IndexedJump } from "../../chat/ChatNavRail";
 import { useChatScrollbar } from "../../chat/useChatScrollbar";
 import { ChatLineView, closedRecap, closeRecap, dismissedError, dismissError, ErrorBanner, errorKey, OpenRecapLine } from "../../chat/Lines";
 import { ItemsLoadErrorHint, ItemsLoadErrorNotice } from "../../chat/ItemsLoadErrorNotice";
+import { DeliveryStatusRow } from "../../chat/DeliveryStatusRow";
 import { useTranscript } from "../../chat/useTranscript";
 import { DIRECTION_CLEAR_FEATURE, useDirectionClear } from "../../chat/useDirectionClear";
 import { useTranscriptWindow } from "../../chat/useTranscriptWindow";
@@ -261,7 +263,7 @@ import { externalOpening, openerOf } from "../../../lib/conversation-origin-read
 import { usePersona } from "../../assistant/Persona";
 import { agentLabel } from "../../../lib/mentions";
 import { ChatStageContext, ChatTail, useChatBar, useComposerAction } from "../../../core/ChatSlots";
-import { standaloneOn, type ChatPageProps } from "../../../core/module-host";
+import { moduleOn, standaloneOn, useModuleStates, type ChatPageProps } from "../../../core/module-host";
 import { SCREEN_PAGE, showsScreen } from "../../../lib/screen-offer";
 import { ChatOnlyNote, FailureCard, ReadinessCard, useReadinessGate, type ReadinessGate } from "../../assistant/Readiness";
 import { codedFailure, knownAction, refreshReadiness, type CodedFailure } from "../../../lib/readiness";
@@ -1044,6 +1046,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   );
   const feedbackExclude = inQueue.size ? inQueue : undefined;
   const sendFeedback = useMessageFeedback(mid, sid, undefined, feedbackExclude);
+  const sendFeedbackDelivered = useMessageFeedbackDelivered(mid, sid, undefined, feedbackExclude);
   const queueMemory = useRef<QueueSnapshot>(undefined);
   const hasQueue = Boolean(session?.queued?.length || optimisticQueue.length);
   useLayoutEffect(() => {
@@ -1399,6 +1402,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // to); they are dropped on Cancel or once they went (every host keys a ChatView by its chat: a new chat starts afresh)
   const [picker, setPicker] = useState<MessagePick>();
   const endPick = useCallback(() => setPicker(undefined), []);
+  useModuleStates();
+  const externalReviewOn = moduleOn("external-review");
   const [reviewShare, setReviewShare] = useState<{ open: boolean; draft?: ReviewDraftInput }>({ open: false });
   // one function for the chat's life, so the memoized Header does not draw again on every push
   const manageReviews = useCallback(() => setReviewShare({ open: true }), []);
@@ -1546,8 +1551,10 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [deliveryEchoes, live.firstRead, refusedNoRow]);
 
-  // Expire sends even when the transcript is quiet. Queue reconciliation runs in a layout
-  // effect before this timer, so a queue projection can claim a send at the deadline.
+  // Reconcile accepted sends past SENT_GRACE_MS even when the transcript is quiet. Queue reconciliation runs in a
+  // layout effect before this timer, so a queue projection can claim a send at the deadline. Slash commands fast-settle,
+  // while ordinary user messages degrade into an unconfirmed outbox bubble (Check / Copy / Resend / Delete) instead of
+  // vanishing silently until the transcript echoes them, the user removes them, or FAILED_RETENTION_MS expires.
   useEffect(() => {
     const deadlines = [
       ...expiringPending.map((e) => (e.acceptedAt ?? e.at) + SENT_GRACE_MS),
@@ -1557,12 +1564,28 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     if (!deadlines.length) return;
     const timer = setTimeout(() => {
       settleOutbox(mid, sid, []);
-      const expired = new Set(expiringPending.filter((p) => Date.now() - (p.acceptedAt ?? p.at) >= SENT_GRACE_MS).map((p) => p.id));
-      for (const id of expired) forgetOutgoing(outboxKey(mid, sid), id);
-      if (expired.size) setPending((ps) => ps.filter((p) => !expired.has(p.id)));
+      const now = Date.now();
+      const timedOut = expiringPending.filter((p) => now - (p.acceptedAt ?? p.at) >= SENT_GRACE_MS);
+      if (!timedOut.length) return;
+      const key = outboxKey(mid, sid);
+      const launcher = assistant ? pickedLauncher(conversationKey(mid, sid)) : undefined;
+      const model = assistant ? pickedModel(conversationKey(mid, sid)) : undefined;
+      const drop = new Set<string>();
+      for (const p of timedOut) {
+        drop.add(p.id);
+        const images = p.images ?? [];
+        if (isFastSettleCommand({ text: p.raw, images })) {
+          forgetOutgoing(key, p.id);
+        } else {
+          degradePendingToUnconfirmed(mid, sid, {
+            id: p.id, text: p.raw, images, at: p.at, acceptedAt: p.acceptedAt, launcher, model,
+          });
+        }
+      }
+      setPending((ps) => ps.filter((p) => !drop.has(p.id)));
     }, Math.max(0, Math.min(...deadlines) - Date.now()));
     return () => clearTimeout(timer);
-  }, [mid, sid, expiringPending, outbox]);
+  }, [mid, sid, assistant, expiringPending, outbox]);
 
   // A message of this tab's that Claude Code took back before answering it (#24231): the chat no longer draws it
   // (lib/turns.ts), its send settled above by its client_msg_id, and its words, pictures and attachments go back into
@@ -2704,7 +2727,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         noteOwnSend(`${mid}/${sid}`, id, out);
         setPinSendEpoch((n) => n + 1);
       }
-      const flight = beginMessageSend(mid, sid, id, out.text);
+      const flight = beginMessageSend(mid, sid, id, out.text, { hasImages: out.images.length > 0 });
       const controlOrEdit = Boolean(out.edit || meta?.afterRewind) ||
         (out.images.length === 0 && /^\/(compact|exit|quit)$/.test(out.text.trim()));
       const initialPlan = followUpSendPlan(row, {
@@ -2842,6 +2865,32 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
           return true;
         }
         setPending((ps) => ps.filter((x) => x.id !== id));
+        // An upstream sign-in interception is not a hub outage: recover plain-text sends cleanly to the draft (letting
+        // Composer.submit own interactive draft recovery without double-writing), while keeping messages that carry
+        // memory-only or structured payload (contexts, uploaded files, images, edit/image metadata) as retryable
+        // outbox entries so nothing is lost across sign-in reload.
+        if (isEdgeAuthError(e)) {
+          const canRecoverDraft = canRecoverEdgeAuthToDraft({
+            text: out.text,
+            images: out.images,
+            editGroupId: meta?.editGroupId,
+            reuseImagesFromItemId: meta?.reuseImagesFromItemId,
+            afterRewind: meta?.afterRewind,
+          });
+          if (!canRecoverDraft) {
+            failed(e, out, p, meta);
+            toast(errorText(e), "error");
+            return true;
+          }
+          forgetOutgoing(key, id);
+          if (attempt === 0 && isComposerDraftRecovery(out)) {
+            markEdgeAuthRejected(out);
+          } else {
+            recoverUnsentDraft(draftKey, parseUserText(out.text).text);
+          }
+          toast(errorText(e), "error");
+          return false;
+        }
         // an edit's send the node did not take (#4605): nothing went, so the words go back into the box with the node's
         // reason (a draft in Claude's box…), not into a failed bubble whose Retry would send them without the rewind's care.
         // So does a message that was to carry out a switch to another launcher first (#5035, `switch_*`: the launcher
@@ -2876,7 +2925,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     }, e);
     if (e instanceof ApiError && e.code === "input_draft") {
       setDraftRefusal({ id: p.id, draft: String(e.body.draft ?? ""), clearable: typeof e.body.clearable === "string" ? e.body.clearable : undefined });
-    } else if (assistant && !(e instanceof ApiError && (e.code === "dialog_open" || e.body.delivered === "unknown"))) {
+    } else if (assistant && !(e instanceof ApiError && (e.code === "dialog_open" || e.body.delivered === "unknown" || isEdgeAuthError(e)))) {
       // the card is for a refusal with something to set up first (a code or an action, with its button); a failure with
       // nothing more to it (the hub away, a server error) is the bubble's alone, said once with its one Retry
       const failure = codedFailure(e);
@@ -3486,8 +3535,11 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const prePromoteHandoff = shownPending.some((p) => p.queueAccepted && !p.handoff);
   const handoffPending = prePromoteHandoff || shownPending.some((p) => p.handoff);
   const acceptedPending = !postingPending && shownPending.length > 0 && (state !== "working" || handoffPending) && !liveSeg;
+  const hasUnconfirmedOutbox = visibleOutbox.some((e) => e.state === "failed" && e.inDoubt);
   const feedbackOwnedByLive = Boolean(liveSeg);
-  const sendFeedbackShown = sendFeedback === "unknown" ? sendFeedback : feedbackOwnedByLive ? "" : sendFeedback;
+  const sendFeedbackShown = sendFeedback === "unknown"
+    ? (feedbackOwnedByLive || hasUnconfirmedOutbox ? "" : sendFeedback)
+    : feedbackOwnedByLive ? "" : sendFeedback;
   const hasFeedback = Boolean(
     (!feedbackOwnedByLive && (waitingPending || prePromoteHandoff)) ||
     (sendFeedback !== undefined ? Boolean(sendFeedbackShown) : (!feedbackOwnedByLive && (postingPending || acceptedPending || outbox.some((e) => e.state === "sending") || (starting && outgoing > 0)))),
@@ -3624,12 +3676,34 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const [autoFreshSection, setAutoFreshSection] = useState<AutoFreshSection>();
   const section = autoFreshSection?.scope === sectionScope ? autoFreshSection : undefined;
   const oldestSectionSeq = live.firstRead && !live.replacing ? (tr.hasMore ? firstLiveSeq : 0) : Infinity;
-  const [expandedSession, setExpandedSession] = useState<string>();
+  const [sessionFoldChoice, setSessionFoldChoice] = useState<{ key: string; mode: "expanded" | "collapsed" }>();
+  const uncoveredBoundaryRef = useRef<{ key: string; uncovered: boolean } | null>(null);
   const pendingCollapseScrollRef = useRef(false);
-  const foldKey = section?.manual && section.manual.afterSeq > 0 && oldestSectionSeq <= section.manual.afterSeq + 1
-    ? JSON.stringify([sectionScope, section.manual.ordinal]) : undefined;
-  const collapsed = Boolean(foldKey && foldKey !== expandedSession);
+  const activeBoundaryKey = section?.manual && section.manual.afterSeq > 0
+    ? JSON.stringify([sectionScope, section.manual.ordinal])
+    : undefined;
+  const settledOldestSeq = live.firstRead && !live.replacing && Number.isFinite(oldestSectionSeq)
+    ? oldestSectionSeq
+    : undefined;
+  const boundaryCovered = Boolean(
+    activeBoundaryKey && settledOldestSeq !== undefined && settledOldestSeq <= section!.manual!.afterSeq + 1,
+  );
+  const foldKey = boundaryCovered ? activeBoundaryKey : undefined;
+  // Distinguish initial landing (boundary already within the first loaded page -> collapse by default) from a long
+  // active segment whose boundary only enters the loaded range after the reader scrolls up to load earlier history
+  // (keep expanded automatically so newly paged history does not snap shut mid-scroll).
+  if (!activeBoundaryKey) {
+    uncoveredBoundaryRef.current = null;
+  } else if (settledOldestSeq !== undefined && uncoveredBoundaryRef.current?.key !== activeBoundaryKey) {
+    uncoveredBoundaryRef.current = { key: activeBoundaryKey, uncovered: !boundaryCovered };
+  }
+  const autoExpandedOnScroll = Boolean(
+    foldKey && uncoveredBoundaryRef.current?.key === foldKey && uncoveredBoundaryRef.current.uncovered,
+  );
+  const foldChoice = foldKey && sessionFoldChoice?.key === foldKey ? sessionFoldChoice.mode : undefined;
+  const collapsed = Boolean(foldKey && (foldChoice ? foldChoice === "collapsed" : !autoExpandedOnScroll));
   const earlierExpanded = Boolean(foldKey && !collapsed);
+  const earlierSegmentCount = section?.manual ? section.boundaries.indexOf(section.manual) + 1 : 0;
   const manualBoundaryRowKey = section?.manualBoundaryKey;
   const collapse = useCallback(() => {
     stopGlide();
@@ -3638,8 +3712,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     semanticAnchor.current = null;
     clearKeptPlace();
     pendingCollapseScrollRef.current = true;
-    setExpandedSession(undefined); // the pill goes with the section: its sync (a layout effect) hides it before paint
-  }, [stopGlide, clearKeptPlace]);
+    // the pill goes with the section: its sync (a layout effect) hides it before paint
+    setSessionFoldChoice(foldKey ? { key: foldKey, mode: "collapsed" } : undefined);
+  }, [stopGlide, clearKeptPlace, foldKey]);
   const assistantLines = useMemo(() => {
     if (!assistant || holdUnanchoredFeed) return NO_DISPLAY_LINES;
     const rows = displayLines(lines, quiet.timelineFeed, feedFrom);
@@ -4458,6 +4533,16 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     Boolean(assistant) && groupedAssistantLines.length === 0 &&
     quiet.activity.length > 0 && !tr.streaming && shownPending.length === 0 && visibleOutbox.length === 0;
 
+  // Right after opening a fresh segment, folding earlier history leaves only the divider line before turn 1.
+  // Show a calm inline status notice explaining the segment mode and reassuring the user that earlier messages stay above.
+  const hasActiveSegmentContent = groupedAssistantLines.some((row) => row.kind !== "auto_section" && row.kind !== "day");
+  const showFreshSessionEmptyNotice = Boolean(
+    assistant && section?.manual && !section.pending && collapsed && !hasActiveSegmentContent &&
+    !tr.loading && !live.replacing && !tr.error && !starting && !embedded && !viewingHistory &&
+    !reCtl?.tailRow && !tr.streaming && shownPending.length === 0 && visibleOutbox.length === 0 &&
+    keptUndelivered.length === 0 && !outgoing && !pendingReply,
+  );
+
   const readEarlierAfterPaint = useEffectEvent(() => {
     const deferred = firstPagePaint.current === "deferred";
     firstPagePaint.current = undefined;
@@ -5271,7 +5356,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         onInterrupt={interrupt}
         last={faceLast}
         onSearch={openSearch}
-        onManageReviews={manageReviews}
+        onManageReviews={externalReviewOn ? manageReviews : undefined}
         onImportantTurns={timelineHighlightsOn && !embedded ? openImportant : undefined}
         onActivity={isMain ? openActivity : undefined}
         topCenter={topCenter}
@@ -5420,9 +5505,10 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
             {sectionScope && <Suspense fallback={null}>
               <AutoFreshSegmentNotice mid={mid} sid={sid} manager={skillManager} scope={sectionScope} history={live.history}
                 tailSeq={tr.items.at(-1)?.seq ?? 0} onSection={setAutoFreshSection}
+                earlierCount={earlierSegmentCount}
                 expanded={foldKey ? !collapsed : undefined}
                 onToggleExpanded={() => {
-                  if (collapsed) setExpandedSession(foldKey);
+                  if (collapsed && foldKey) setSessionFoldChoice({ key: foldKey, mode: "expanded" });
                   else collapse();
                 }}
                 onCollapse={collapse}
@@ -5487,7 +5573,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
                 )}
               />
             )}
-            {!tr.loading && !tr.error && !starting && !embedded && !viewingHistory && !reCtl?.tailRow && !displayItems.some((it) => !it.withdrawn) && !tr.streaming && shownPending.length === 0 && outbox.length === 0 && (!assistant || feed.length === 0) && (
+            {!showFreshSessionEmptyNotice && !tr.loading && !tr.error && !starting && !embedded && !viewingHistory && !reCtl?.tailRow && !displayItems.some((it) => !it.withdrawn) && !tr.streaming && shownPending.length === 0 && outbox.length === 0 && (!assistant || feed.length === 0) && (
               <LazyChatEmptyState
                 assistant={assistant}
                 personaName={persona.name}
@@ -5640,6 +5726,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
             </ChatContext.Provider>
             </LatestMessageTime.Provider>
             </LiveClockContext.Provider>
+            {showFreshSessionEmptyNotice && section?.renderEmptyNotice(section, Boolean(isDirectionLeader))}
             {/* what is on its way, and failed messages with nothing sent after them, in the order they were written */}
             {!detached && !viewingHistory && [...shownPending.map((p) => ({ at: p.at, el: (
               <div key={p.id} className="flex flex-col gap-3">
@@ -5661,7 +5748,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
             {!detached && !viewingHistory && !loadingChat && !pendingReply && (hasFeedback || processing) && (
               <div className="flex items-center gap-2.5" data-message-feedback={sendFeedbackShown || (feedbackProcessing ? "processing" : "sending")}>
                 {sendFeedbackShown === "unknown" ? (
-                  <span role="status" className="text-ink-3">{t("lib-outbox.delivery_unknown")}</span>
+                  <DeliveryStatusRow delivered={sendFeedbackDelivered} retrying={itemsRetrying} onRetry={retryItems} />
                 ) : (
                   <TurnStatusCapsule
                     mode={turnMode}
@@ -6064,7 +6151,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         <p className="text-[13px] leading-relaxed text-ink-2">{t("chat-chatview.draft_detail")}{draftRefusal?.clearable === undefined && t("chat-chatview.draft_multiline")}</p>
         {draftRefusal?.draft && <pre className="mt-2.5 max-h-40 overflow-auto rounded-[8px] bg-inset px-2.5 py-2 font-mono text-[12px] whitespace-pre-wrap text-ink shadow-hairline">{draftRefusal.draft}</pre>}
       </Dialog>
-      {reviewShare.open && (
+      {externalReviewOn && reviewShare.open && (
         <ReviewShareDialog
           key={`${mid}/${sid}/${reviewShare.draft?.itemId ?? "list"}`}
           draft={reviewShare.draft}
