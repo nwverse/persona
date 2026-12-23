@@ -94,7 +94,9 @@ nonisolated enum AssistantModelChoice {
     ) -> Bool {
         if let actual = sessionActualLauncher(session), actual == defaultLauncher { return false }
         if let target = response?.launchers.first(where: { $0.name == defaultLauncher }) {
-            return switchNeeded(session: session, target: target)
+            // A conversation stays on its own Antigravity command until another is picked: the hub does not move it with the
+            // default, even to a command that could take it in place.
+            return session.sourceInstanceID == "agy" || switchNeeded(session: session, target: target)
         }
         if let unavailable = response?.unavailable?.first(where: { $0.name == defaultLauncher }) {
             let targetAgent = providerAgent(unavailable.agent, provider: unavailable.name) ?? unavailable.name
@@ -252,8 +254,8 @@ nonisolated enum AssistantModelChoice {
         let runtimeTarget = isRuntimeLauncher(target)
         if session.sourceKind == "runtime" {
             // Local Antigravity commands share one companion. The hub checks that it can take the conversation before it
-            // keeps the pick, and asks for a switch when it can't.
-            if session.sourceInstanceID == "agy", !runtimeTarget { return false }
+            // keeps the pick, and asks for a switch when it can't. It checks only a session it knows to be Antigravity.
+            if session.sourceInstanceID == "agy", !runtimeTarget, agentID(session.agent) == "agy" { return false }
             return !runtimeTarget || session.sourceInstanceID != target.source
         }
         return runtimeTarget
