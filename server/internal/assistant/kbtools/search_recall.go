@@ -118,8 +118,15 @@ func searchSourceMatches(ref, kind string, messages bool) bool {
 }
 
 func hindsightSourceMatches(ref, kind string, messages bool) bool {
-	if strings.HasPrefix(ref, "doc-") {
+	switch {
+	case isHexDigest(ref):
+		return kind == "" && messages
+	case strings.HasPrefix(ref, "doc-"):
 		return kind == "" && messages && isHexDigest(ref[len("doc-"):])
+	case strings.HasPrefix(ref, "legacy-md:"):
+		return kind == "" && messages && safeOpaqueSegment(ref[len("legacy-md:"):])
+	case strings.HasPrefix(ref, "remember-"):
+		return (kind == "" || kind == kb.KindDoc) && safeOpaqueSegment(ref[len("remember-"):])
 	}
 	parts := strings.SplitN(ref, ":", 3)
 	if len(parts) != 3 || parts[0] != "kb-backfill" || !assistantwire.KBEntityKind(parts[1]).Valid() {
@@ -128,8 +135,12 @@ func hindsightSourceMatches(ref, kind string, messages bool) bool {
 	if (kind != "" && parts[1] != kind) || (!messages && parts[1] == "chats") {
 		return false
 	}
-	tail := strings.TrimSpace(parts[2])
-	return tail != "" && !strings.ContainsAny(tail, `/\\`) && !strings.Contains(tail, "..")
+	return safeOpaqueSegment(parts[2])
+}
+
+func safeOpaqueSegment(value string) bool {
+	trimmed := strings.TrimSpace(value)
+	return trimmed != "" && trimmed == value && !strings.ContainsAny(trimmed, `/\`) && !strings.Contains(trimmed, "..")
 }
 
 func isHexDigest(value string) bool {
@@ -151,6 +162,12 @@ func normalizeSearchText(text string) string {
 func searchSourceNotSensitive(e *kb.Engine, ref string) bool {
 	if e == nil {
 		return false
+	}
+	if docID, ok := strings.CutPrefix(ref, "remember-"); ok && safeOpaqueSegment(docID) {
+		sensitive, category, _ := e.EntitySensitivity(kb.KindDoc, docID)
+		if kb.DocSensitive(sensitive, category) {
+			return false
+		}
 	}
 	sensitive, category, _ := e.EntitySensitivityFromRel(ref)
 	return !kb.DocSensitive(sensitive, category)
