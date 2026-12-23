@@ -1,4 +1,6 @@
 // One conversation: an agent in herdr on one of your computers, or a Persona assistant conversation.
+import { tagGroupCapsuleStyle } from "../../../lib/extension-ui-colors";
+import { useHeaderConversationGroups } from "../../chat/use-header-conversation-groups";
 import { useAssistantIdentity } from "../../../lib/assistant-identity";
 import { useRpgRoleIcons, type RpgRole } from "../../../ui/RpgRoleIcon";
 import { useAssistantTitle, useManagerOffline } from "../../manager-hooks";
@@ -101,6 +103,9 @@ const PutInTerminal = lazy(() => import("../../chat/PutInTerminal").then((m) => 
 // The first page refused while the chat's computer is updated (#35788): off the first screen, words and all. The
 // load-error notice and hint show it in their place, so they keep their conditions and Retry.
 const ItemsUpdatingNotice = lazy(() => import("../../chat/ItemsUpdatingNotice"));
+// The policy module stays lazy (its projection is not first-screen code); once loaded, later mounts and session
+// switches compute their initial read policy during render instead of after an effect changed the fold key.
+let timelineReadPolicyCache: typeof import("../../../lib/timeline-policy").timelineReadPolicy | undefined;
 import { scrollBehavior } from "../../../ui/stream/motion";
 import { segmentChanges, shiftAbove, type SizeChange } from "../../chat/offscreen";
 import { workHeadCover } from "../../chat/work-head";
@@ -139,6 +144,7 @@ import {
   CONVERSATION_FILES,
   CONVERSATION_FIND,
   CONVERSATION_GIT,
+  CONVERSATION_GROUP,
   CONVERSATION_KNOWLEDGE,
   CONVERSATION_LOCATE_IN_SIDEBAR,
   CONVERSATION_MOVE_DIRECTION,
@@ -298,6 +304,7 @@ const renderSimplifiedFeedLine = (item: FeedItem) => <FeedLineView item={item} s
 const ChatSearch = lazyDialog(() => import("../../chat/ChatSearch").then((m) => m.ChatSearch));
 const DecisionSourceDialog = lazyDialog(() => import("../../chat/DecisionSourceDialog").then((m) => m.DecisionSourceDialog));
 const LinkTodoDialog = lazyDialog(() => import("../../LinkTodoDialog").then((m) => m.LinkTodoDialog));
+const ConversationGroupDialog = lazyOverlay(() => import("../../ConversationGroupEditor").then((m) => m.default));
 const MoveToDirectionDialog = lazyDialog(() => import("../../MoveToDirectionDialog").then((m) => m.MoveToDirectionDialog));
 const DirectionHandoffDialog = lazyDialog(() => import("../../assistant/DirectionHandoffDialog").then((m) => m.DirectionHandoffDialog));
 const SharingDialog = lazyOverlay(() => import("../../../sharing/SharingDialog").then((m) => m.default));
@@ -847,31 +854,41 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const foldPolicyOn = Boolean(assistantInfo ? foldsBackgroundRounds(sid, assistantInfo, backgroundPlacementFolded) : isMain && backgroundPlacementFolded !== false);
   const foldSurface = Boolean((isMain || (assistant && assistantInfo?.leaders?.includes(sid))) && !fullLog && !detachBackground);
   const timelineCapability = hubFeatures.includes("assistant_timeline_v1");
-  const [timelinePolicy, setTimelinePolicy] = useState<TimelineReadPolicy>();
+  // Only an adopted timeline replaces the legacy background-fold preference. The server keeps sending the
+  // recommended effective_timeline before adoption; using it here would re-fold rounds a user explicitly unfolded.
+  const timelineEffective = timelineCapability && publicPlacements?.layout.timeline?.adopted === true
+    ? publicPlacements.effective_timeline : undefined;
+  const [, setTimelinePolicyLoaded] = useState(false);
   useEffect(() => {
-    let current = true;
-    const effective = timelineCapability ? publicPlacements?.effective_timeline : undefined;
-    if (!effective) {
-      setTimelinePolicy(undefined);
-      return () => { current = false; };
+    if (!timelineEffective) return;
+    // Publish readiness even when the chunk landed between render and this effect; an unchanged state bails out.
+    if (timelineReadPolicyCache) {
+      setTimelinePolicyLoaded(true);
+      return;
     }
+    let current = true;
     void import("../../../lib/timeline-policy").then(({ timelineReadPolicy }) => {
-      if (current) setTimelinePolicy(timelineReadPolicy(
-        effective, phoneViewport ? "compact" : "regular",
-        publicPlacements?.layout.owner, publicPlacements?.effective !== undefined,
-      ));
+      timelineReadPolicyCache = timelineReadPolicy;
+      if (current) setTimelinePolicyLoaded(true);
     });
     return () => { current = false; };
-  }, [timelineCapability, publicPlacements, phoneViewport]);
-  const timelineFold = Boolean(timelinePolicy && foldSurface);
-  const requestFoldBackground = timelineFold || Boolean(foldPolicyOn && foldSurface);
+  }, [timelineEffective]);
+  const timelinePolicy: TimelineReadPolicy | undefined = timelineEffective && timelineReadPolicyCache
+    ? timelineReadPolicyCache(timelineEffective, phoneViewport ? "compact" : "regular", publicPlacements?.layout.owner, publicPlacements?.effective !== undefined)
+    : undefined;
+  const adoptedPolicy = foldSurface ? timelinePolicy : undefined;
+  // Adoption ends the legacy fold_background path, including the first load while the lazy chunk is pending; an
+  // all-outside policy stays un-folded too.
+  const requestFoldBackground = timelineEffective
+    ? Boolean(adoptedPolicy?.foldClasses)
+    : foldPolicyOn && foldSurface;
   const live = useTranscript(mid, sid, {
     starting: Boolean(launching), updatedAt: session?.updated_at, rev: session?.rev, clearFloorSeq: session?.clear_floor_seq,
     cache: cache ?? (mainCache ? { ...mainCache, main: true } : undefined), assistant,
     foldBackground: requestFoldBackground,
     timeline: timelineCapability && assistant ? {
       meta: true,
-      ...(timelineFold && timelinePolicy ? { foldClasses: timelinePolicy.foldClasses, cacheKey: timelinePolicy.key } : {}),
+      ...(adoptedPolicy ? { foldClasses: adoptedPolicy.foldClasses, cacheKey: adoptedPolicy.key } : {}),
     } : undefined,
     skipCacheSave: fullLog,
     idle: idle || state === "needs_you", pendingInput: () => previewInput.current,
@@ -6340,6 +6357,13 @@ export const Header = memo(function Header({
   const [sharingOpen, setSharingOpen] = useState(false);
   const assistantInfo = useStore((s) => s.assistant);
   const readOnlySession = useStore((s) => s.readOnlySession);
+  const groupPlacement = projected?.entries.find(entry => entry.id === CONVERSATION_GROUP);
+  const groups = useHeaderConversationGroups(
+    assistantInfo,
+    assistant && !main && !builtIn && !archived && !readOnlySession ? session : undefined,
+    groupPlacement && groupPlacement.visibility !== "hidden" ? menu.anchor : null,
+    menu.close,
+  );
   const allowed = session ? sessionMenuActions(session) : [];
   // Live link loads with the click (lib/attach-live.ts), off the first screen
   const attach = () => session && import("../../../lib/attach-live").then((m) => m.attachLive(session));
@@ -6715,6 +6739,16 @@ export const Header = memo(function Header({
       onSelect: assistantNewMainItem.onSelect,
     });
   }
+  if (groups.available) {
+    offeredHeaderActions.push({
+      id: CONVERSATION_GROUP,
+      buttonRef: groups.buttonRef,
+      children: groups.children ?? [],
+      active: groups.pinned,
+      disabled: !!menu.anchor && !groups.children,
+      onSelect: () => menu.openAt(groups.pinned ? null : groups.buttonRef.current),
+    });
+  }
   if (session && !assistant) {
     offeredHeaderActions.push({
       id: CONVERSATION_PIN,
@@ -6824,6 +6858,7 @@ export const Header = memo(function Header({
       disabled: action.disabled,
       danger: action.danger,
       detail: action.detail,
+      children: action.children,
       onSelect: action.onSelect,
     }];
   });
@@ -6949,7 +6984,7 @@ export const Header = memo(function Header({
               : undefined,
           )
         : menuItems;
-  const items = menuLayout && taskAgentMenu
+  let items = menuLayout && taskAgentMenu
     ? menuLayout.listAgentMenu(menuItems, panelItems)
     : panelItems.length && sessionItems.length
       ? [...panelItems, { ...sessionItems[0], divider: true }, ...sessionItems.slice(1)]
@@ -6976,6 +7011,7 @@ export const Header = memo(function Header({
     });
   }
   const showMore = items.length > 0 || Boolean(foldLogToggle);
+  if (groups.pinned) items = groups.children ?? [];
   const showTakeoverButton = Boolean(
     fixed.controls.has("takeover-button") && !assistant && !hideTakeoverButtons && session &&
       (session.agent === "codex" || session.source_kind === "codex_history" || session.source_kind === "codex_app_server"),
@@ -7043,6 +7079,12 @@ export const Header = memo(function Header({
           >
             {chrome?.title || (naming ? t("chat-chatview.auto_renaming") : title)}
           </h1>
+        )}
+        {!editing && groups.group && (
+          <span data-chat-title-group title={groups.group.tag} style={tagGroupCapsuleStyle(groups.group.color)}
+            className="ml-1 max-w-36 shrink-0 truncate rounded-full px-2 py-0.5 text-meta font-medium text-ink @max-sm:max-w-20">
+            <span className="sr-only">{t("chat-chatview.tag_group")} </span>{groups.group.tag}
+          </span>
         )}
         {!editing && fixed.controls.has("panel-beside") && chrome?.beside}
         {!editing && switchedMachine && session && (
@@ -7161,7 +7203,7 @@ export const Header = memo(function Header({
       )}
       {showMore && (
         <span className="relative flex shrink-0" title={othersNeed ? t("chat-chatview.more_actions_needs_you") : undefined}>
-          <IconButton icon="more" label={t("chat-chatview.more_actions")} aria-haspopup="menu" onClick={menu.open} active={Boolean(menu.anchor)} className="text-ink-3" />
+          <IconButton icon="more" label={t("chat-chatview.more_actions")} aria-haspopup="menu" onClick={menu.open} active={Boolean(menu.anchor) && !groups.pinned} className="text-ink-3" />
           {othersNeed && <span aria-hidden className="pointer-events-none absolute top-0.5 right-0.5 size-2 rounded-full bg-status-needs shadow-[0_0_0_2px_var(--page)]" />}
         </span>
       )}
@@ -7181,6 +7223,7 @@ export const Header = memo(function Header({
           items={spaceRows}
         />
       )}
+      {groups.editor && <ConversationGroupDialog source={groups.editor} conversations={groups.conversations} onClose={groups.closeEditor} />}
       {session && <SessionInfoDialog open={dialog === "info"} onClose={() => setDialog(null)} session={session} machineName={machineName} />}
       {session && <RenameDialog open={dialog === "rename"} onClose={() => setDialog(null)} session={session} />}
       {session && <RenameSpaceDialog open={dialog === "space"} onClose={() => setDialog(null)} session={session} />}
