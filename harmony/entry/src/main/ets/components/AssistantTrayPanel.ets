@@ -104,23 +104,6 @@ export function todoVerifyRow(todo: Record<string, Object>): Record<string, Obje
   );
 }
 
-export function todoReturnCriteria(todo: Record<string, Object>): Record<string, string>[] {
-  const sup = Wire.object(todo, 'supervision');
-  const criteria = Wire.rows(sup, 'criteria');
-  const out: Record<string, string>[] = [];
-  for (let i = 0; i < criteria.length; i++) {
-    const c = Wire.text(criteria[i], 'criterion').trim();
-    const rev = Wire.text(criteria[i], 'revision').trim();
-    if (c && rev) {
-      const rec: Record<string, string> = {};
-      rec['criterion'] = c;
-      rec['revision'] = rev;
-      out.push(rec);
-    }
-  }
-  return out;
-}
-
 export function todoAcceptanceRecheckWaiting(feed: AssistantFeedModel, entry: TaskTrayRow, todo: Record<string, Object>): boolean {
   if (parseAcceptanceRecheck(todo)) return true;
   const key = feed.decisionRoundKey(entry.id, Wire.text(Wire.object(todo, 'ask'), 'asked_at'));
@@ -875,23 +858,15 @@ function taskMark(entry: TaskTrayRow, environment: NativeEnvironment, color: Res
 export function trayRowContent(entry: TaskTrayRow, environment: NativeEnvironment, state: () => string,
   detail: () => string, note: () => string, time: () => NeedsYouTimePart,
   expandable: () => boolean, expanded: () => boolean) {
-  Row({space:8}) {
+  Row({ space: Tokens.spaceM }) {
     taskMark(entry, environment, trayColor(entry.bucket))
     Column({space:2}) {
-      Row({space:8}) {
-        Text(entry.title || state())
-          .fontSize(Tokens.typeSize('cardTitle', environment.isCompactSlab))
-          .minFontScale(Tokens.typeMinScale('cardTitle'))
-          .maxFontScale(Tokens.typeMaxScale('cardTitle'))
-          .fontColor(Colors.ink)
-          .maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).layoutWeight(1)
-        Text(detail())
-          .fontSize(Tokens.typeSize('caption', environment.isCompactSlab))
-          .minFontScale(Tokens.typeMinScale('caption'))
-          .maxFontScale(Tokens.typeMaxScale('caption'))
-          .fontFeature(Tokens.tabularNumerals)
-          .fontColor(trayColor(entry.bucket)).maxLines(1)
-      }.width('100%')
+      Text(entry.title || state())
+        .fontSize(Tokens.typeSize('cardTitle', environment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('cardTitle'))
+        .maxFontScale(Tokens.typeMaxScale('cardTitle'))
+        .fontColor(Colors.ink)
+        .maxLines(1).textOverflow({overflow:TextOverflow.Ellipsis}).width('100%')
       if (note()) Text(note())
         .fontSize(Tokens.typeSize('caption', environment.isCompactSlab))
         .minFontScale(Tokens.typeMinScale('caption'))
@@ -910,16 +885,28 @@ export function trayRowContent(entry: TaskTrayRow, environment: NativeEnvironmen
           .id('chat.tasks.time.' + entry.kind + '.' + entry.id)
       }
     }.alignItems(HorizontalAlign.Start).layoutWeight(1)
-    if (expandable()) {
-      DisclosureChevron({
-        open: expanded(),
-        tint: Colors.tertiary,
-        chevronSize: '12vp'
-      })
-    } else {
-      SymbolGlyph(Symbols.expand).fontSize('11vp').fontColor([Colors.tertiary]).accessibilityLevel('no')
-    }
-  }.width('100%').padding({left:12,right:12,top:7,bottom:7}).constraintSize({minHeight:note() ? 54 : 40})
+    Row({ space: Tokens.spaceXs }) {
+      if (detail()) {
+        Text(detail())
+          .fontSize(Tokens.typeSize('caption', environment.isCompactSlab))
+          .minFontScale(Tokens.typeMinScale('caption'))
+          .maxFontScale(Tokens.typeMaxScale('caption'))
+          .fontFeature(Tokens.tabularNumerals)
+          .fontColor(trayColor(entry.bucket)).maxLines(1)
+          .flexShrink(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+      }
+      if (expandable()) {
+        DisclosureChevron({
+          open: expanded(),
+          tint: Colors.secondary,
+          chevronSize: '12vp'
+        }).flexShrink(0)
+      } else {
+        SymbolGlyph(Symbols.expand).fontSize('12vp').fontColor([Colors.secondary])
+          .width(Tokens.spaceL).flexShrink(0).accessibilityLevel('no')
+      }
+    }.alignItems(VerticalAlign.Center).constraintSize({ maxWidth: '38%' }).flexShrink(0)
+  }.width('100%').padding({ left: 12, right: 16, top: 7, bottom: 7 }).constraintSize({ minHeight: note() ? 54 : Tokens.touch }).alignItems(VerticalAlign.Center)
 }
 
 @ComponentV2
@@ -964,7 +951,6 @@ export struct AssistantTrayPanel {
   @BuilderParam blockedButtons: (entry: TaskTrayRow, todo: Record<string, Object>) => void;
   @BuilderParam decisionButtons: (entry: TaskTrayRow, todo: Record<string, Object>, confirmationKey: string) => void;
   @BuilderParam replyButtons: (entry: TaskTrayRow, todo: Record<string, Object>) => void;
-  @BuilderParam criterionButtons: (entry: TaskTrayRow, todo: Record<string, Object>) => void;
   @BuilderParam returnButtons: (entry: TaskTrayRow, todo: Record<string, Object>) => void;
   @BuilderParam verifyButtons: (entry: TaskTrayRow, todo: Record<string, Object>) => void;
   @BuilderParam expandedTaskButtons: (entry: TaskTrayRow) => void;
@@ -1398,16 +1384,6 @@ export struct AssistantTrayPanel {
           .width('100%')
       } else if (this.feed.isVerifyReturnOpen(this.feed.verifyReturnKey(entry.id, Wire.text(Wire.object(todo, 'ask'), 'asked_at')))) {
         Column({ space: Tokens.spaceXs }) {
-          if (todoReturnCriteria(todo).length > 1) {
-            Flex({
-              wrap: FlexWrap.Wrap,
-              alignItems: ItemAlign.Center,
-              alignContent: FlexAlign.Center,
-              space: { main: LengthMetrics.vp(Tokens.spaceXs), cross: LengthMetrics.vp(Tokens.spaceXs) }
-            }) {
-              this.criterionButtons(entry, todo)
-            }.width('100%')
-          }
           TextArea({
             text: this.feed.verifyReturnDraft(this.feed.verifyReturnKey(entry.id, Wire.text(Wire.object(todo, 'ask'), 'asked_at'))),
             placeholder: tr('card_action_verify_return_placeholder')
@@ -1624,107 +1600,146 @@ export struct AssistantTrayPanel {
     })
   }
 
+  @Local private headerHeight: number = Tokens.controlBar;
+  @Local private measuredRows: number = 0;
+
+  // For a pinned plan the host has already capped the whole dock and set
+  // aside the composer, action bar and measured plan footer.
+  @Computed get pinnedBodyHeight(): number {
+    const panelEdges = Tokens.spaceS + Tokens.spaceL + 2 * Tokens.hairline;
+    const dockGaps = 3 * Tokens.gap + 3 * Tokens.fine;
+    return Math.max(0, Math.floor(this.panelHeight - panelEdges - dockGaps));
+  }
+
+  @Computed get combinePinnedScroll(): boolean {
+    return !!this.pinnedTrayPlan && (this.pinnedBodyHeight - this.headerHeight) < Tokens.touch;
+  }
+
+  @Computed get rowsHeight(): number {
+    if (!this.pinnedTrayPlan) return this.panelHeight;
+    if (this.combinePinnedScroll) return this.pinnedBodyHeight;
+    const remaining = Math.max(0, this.pinnedBodyHeight - this.headerHeight);
+    return Math.min(remaining, Math.ceil(this.measuredRows) || Tokens.touch);
+  }
+
+  @Builder trayHeader() {
+    Flex({
+      wrap: FlexWrap.Wrap,
+      alignItems: ItemAlign.Center,
+      alignContent: FlexAlign.Center,
+      space: { main: LengthMetrics.vp(6), cross: LengthMetrics.vp(4) }
+    }) {
+      Text(
+        this.trayBucket === 'summary'
+          ? summaryTrayHeaderText(
+              summaryTrayTitle(this.summaryProgressView(), tr('summary_entry_title')),
+              summaryEntryCount(this.summaryProgressView())
+            )
+          : this.showTitleCount
+            ? tr('card_action_section_count')
+                .replace('{title}', this.bucketLabel)
+                .replace('{count}', String(this.bucketCount))
+            : this.bucketLabel
+      )
+        .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+        .minFontScale(Tokens.typeMinScale('caption'))
+        .maxFontScale(Tokens.typeMaxScale('caption'))
+        .fontFeature(Tokens.tabularNumerals)
+        .fontWeight(FontWeight.Medium)
+        .fontColor(Colors.secondary)
+        .flexGrow(1)
+        .flexShrink(1)
+        .id('action-tray.title')
+      this.headerButtons()
+    }.width('100%').padding({ left: Tokens.spaceM }).constraintSize({ minHeight: Tokens.controlBar })
+      .onAreaChange((_old: Area, area: Area): void => { this.headerHeight = Math.ceil(Number(area.height)); })
+  }
+
   @Builder trayList() {
     Column() {
-      Flex({
-        wrap: FlexWrap.Wrap,
-        alignItems: ItemAlign.Center,
-        alignContent: FlexAlign.Center,
-        space: { main: LengthMetrics.vp(6), cross: LengthMetrics.vp(4) }
-      }) {
-        Text(
-          this.trayBucket === 'summary'
-            ? summaryTrayHeaderText(
-                summaryTrayTitle(this.summaryProgressView(), tr('summary_entry_title')),
-                summaryEntryCount(this.summaryProgressView())
-              )
-            : this.showTitleCount
-              ? tr('card_action_section_count')
-                  .replace('{title}', this.bucketLabel)
-                  .replace('{count}', String(this.bucketCount))
-              : this.bucketLabel
-        )
-          .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
-          .minFontScale(Tokens.typeMinScale('caption'))
-          .maxFontScale(Tokens.typeMaxScale('caption'))
-          .fontFeature(Tokens.tabularNumerals)
-          .fontWeight(FontWeight.Medium)
-          .fontColor(Colors.secondary)
-          .flexGrow(1)
-          .flexShrink(1)
-          .id('action-tray.title')
-        this.headerButtons()
-      }.width('100%').padding({left:12}).constraintSize({minHeight:44})
+      if (!this.combinePinnedScroll) {
+        this.trayHeader()
+      }
       Scroll(this.trayScroller) {
         Column() {
-          if (this.trayBucket === 'summary') {
-            if (this.summaryProgressView()) {
-              Column({ space: Tokens.spaceS }) {
-                if (this.summaryProgressView()!.status) {
-                  Text(this.summaryProgressView()!.status)
-                    .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
-                    .minFontScale(Tokens.typeMinScale('caption'))
-                    .maxFontScale(Tokens.typeMaxScale('caption'))
-                    .fontColor(Colors.secondary)
-                    .width('100%')
-                    .padding({ left: 12, right: 12, top: 2 })
-                    .id('action-tray.summary-status')
-                }
-                ForEach([this.summaryProgressView()!], (summaryView: PinnedProgressView) => {
-                  this.summaryStrip(summaryView, this.trayOwner)
-                }, (summaryView: PinnedProgressView): string => this.summarySnapshotKey(summaryView, this.trayOwner))
-                AssistantViewCard({
-                  model: this.model,
-                  feed: this.feed,
-                  item: summaryEnvelopeItem(this.summaryProgressView()!),
-                  cardKey: this.summaryProgressView()!.id,
-                  active: this.active && this.trayOpen && this.trayBucket === 'summary',
-                  showTitle: false,
-                  stripLeadingStatus: true,
-                  onLink: (address: string): void => this.onLink(address),
-                  onOpenResource: (address: string): void => this.openCardResource(address)
-                })
-              }
-              .width('100%')
-              .padding({ left: 8, right: 8, bottom: 8 })
-              .alignItems(HorizontalAlign.Start)
-              .id('action-tray.summary-card')
-            } else {
-              Text(tr('summary_empty'))
-                .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
-                .minFontScale(Tokens.typeMinScale('caption'))
-                .maxFontScale(Tokens.typeMaxScale('caption'))
-                .fontColor(Colors.secondary)
-                .padding(16)
-                .id('action-tray.empty')
-            }
-          } else {
-            ForEach(this.visibleRows,(row:TaskTrayRow) => {
-              if (row.groupHeading) Text(this.trayGroupTitle(row.groupHeading))
-                .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
-                .minFontScale(Tokens.typeMinScale('caption'))
-                .maxFontScale(Tokens.typeMaxScale('caption'))
-                .fontWeight(FontWeight.Medium).fontColor(Colors.secondary).textAlign(TextAlign.Start)
-                .padding({left:12,top:6,bottom:2}).width('100%').constraintSize({minHeight:24}).id('chat.tasks.group.'+row.groupHeading)
-              this.taskRow(row)
-            }, (row: TaskTrayRow): string => this.trayOwner + ':' + row.bucket + ':' + row.key() + ':' + row.title + ':' +
-              row.status + ':' + row.note + ':' + row.groupHeading + ':' + String(row.agentCount) + ':' +
-              String(row.waitingForOwner) + ':' + this.decisionRoundSuffix(row))
-            if (!this.visibleRows.length) Text(this.trayEmptyText(this.trayBucket))
-              .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
-              .minFontScale(Tokens.typeMinScale('caption'))
-              .maxFontScale(Tokens.typeMaxScale('caption'))
-              .fontColor(Colors.secondary).padding(16)
-            if (this.feed.todoError) Text(tr(this.feed.todoError))
-              .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
-              .minFontScale(Tokens.typeMinScale('caption'))
-              .maxFontScale(Tokens.typeMaxScale('caption'))
-              .fontColor(Colors.danger)
+          if (this.combinePinnedScroll) {
+            this.trayHeader()
           }
-        }.width('100%').onAreaChange((_old:Area,area:Area) => {this.onContentHeight(Number(area.height));})
-      }.width('100%').height(this.panelHeight).align(Alignment.TopStart).scrollBar(BarState.Auto).id('action-tray.rows')
+          Column() {
+            if (this.trayBucket === 'summary') {
+              if (this.summaryProgressView()) {
+                Column({ space: Tokens.spaceS }) {
+                  if (this.summaryProgressView()!.status) {
+                    Text(this.summaryProgressView()!.status)
+                      .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+                      .minFontScale(Tokens.typeMinScale('caption'))
+                      .maxFontScale(Tokens.typeMaxScale('caption'))
+                      .fontColor(Colors.secondary)
+                      .width('100%')
+                      .padding({ left: 12, right: 12, top: 2 })
+                      .id('action-tray.summary-status')
+                  }
+                  ForEach([this.summaryProgressView()!], (summaryView: PinnedProgressView) => {
+                    this.summaryStrip(summaryView, this.trayOwner)
+                  }, (summaryView: PinnedProgressView): string => this.summarySnapshotKey(summaryView, this.trayOwner))
+                  AssistantViewCard({
+                    model: this.model,
+                    feed: this.feed,
+                    item: summaryEnvelopeItem(this.summaryProgressView()!),
+                    cardKey: this.summaryProgressView()!.id,
+                    active: this.active && this.trayOpen && this.trayBucket === 'summary',
+                    showTitle: false,
+                    stripLeadingStatus: true,
+                    onLink: (address: string): void => this.onLink(address),
+                    onOpenResource: (address: string): void => this.openCardResource(address)
+                  })
+                }
+                .width('100%')
+                .padding({ left: 8, right: 8, bottom: 8 })
+                .alignItems(HorizontalAlign.Start)
+                .id('action-tray.summary-card')
+              } else {
+                Text(tr('summary_empty'))
+                  .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('caption'))
+                  .maxFontScale(Tokens.typeMaxScale('caption'))
+                  .fontColor(Colors.secondary)
+                  .padding(16)
+                  .id('action-tray.empty')
+              }
+            } else {
+              ForEach(this.visibleRows,(row:TaskTrayRow) => {
+                if (row.groupHeading) Text(this.trayGroupTitle(row.groupHeading))
+                  .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+                  .minFontScale(Tokens.typeMinScale('caption'))
+                  .maxFontScale(Tokens.typeMaxScale('caption'))
+                  .fontWeight(FontWeight.Medium).fontColor(Colors.secondary).textAlign(TextAlign.Start)
+                  .padding({left:12,top:6,bottom:2}).width('100%').constraintSize({minHeight:24}).id('chat.tasks.group.'+row.groupHeading)
+                this.taskRow(row)
+              }, (row: TaskTrayRow): string => this.trayOwner + ':' + row.bucket + ':' + row.key() + ':' + row.title + ':' +
+                row.status + ':' + row.note + ':' + row.groupHeading + ':' + String(row.agentCount) + ':' +
+                String(row.waitingForOwner) + ':' + this.decisionRoundSuffix(row))
+              if (!this.visibleRows.length) Text(this.trayEmptyText(this.trayBucket))
+                .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontColor(Colors.secondary).padding(16)
+              if (this.feed.todoError) Text(tr(this.feed.todoError))
+                .fontSize(Tokens.typeSize('caption', this.environment.isCompactSlab))
+                .minFontScale(Tokens.typeMinScale('caption'))
+                .maxFontScale(Tokens.typeMaxScale('caption'))
+                .fontColor(Colors.danger)
+            }
+          }.width('100%').padding({ bottom: Tokens.spaceM })
+            .onAreaChange((_old: Area, area: Area): void => {
+              this.measuredRows = Number(area.height);
+              this.onContentHeight(this.measuredRows);
+            })
+        }.width('100%')
+      }.width('100%').height(this.rowsHeight)
+        .align(Alignment.TopStart).scrollBar(BarState.Auto).fadingEdge(true).id('action-tray.rows')
       if (this.pinnedTrayPlan) this.pinnedPlanActions(this.pinnedTrayPlan!,this.trayOwner)
-    }.width('100%').alignItems(HorizontalAlign.Start).padding({bottom:4}).margin({bottom:16})
+    }.width('100%').alignItems(HorizontalAlign.Start).padding({ bottom: Tokens.spaceS }).margin({ bottom: Tokens.spaceL })
       .backgroundColor(Colors.styleID === 'glass' ? Colors.glassSurface : Colors.surface)
       .backgroundBlurStyle(Colors.styleID === 'glass' ? BlurStyle.COMPONENT_THICK : BlurStyle.NONE)
       .border({width:PhoneStyle.surfaceEdgeWidth(0.5),color:PhoneStyle.floatingBorder(this.environment.dark),radius:Tokens.radiusSheetCard})

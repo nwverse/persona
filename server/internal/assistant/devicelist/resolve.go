@@ -51,6 +51,20 @@ func IsInventoryTransient(err error) bool {
 	return botcard.IsInboundTransient(err)
 }
 
+// Find returns the device with the given ID from list, preserving any fetch error instead of
+// collapsing a failed inventory query into a missing device.
+func Find(list []assistantwire.Device, id string, fetchErr error) (assistantwire.Device, bool, error) {
+	if fetchErr != nil {
+		return assistantwire.Device{}, false, fetchErr
+	}
+	for _, d := range list {
+		if d.ID == id {
+			return d, true, nil
+		}
+	}
+	return assistantwire.Device{}, false, nil
+}
+
 // Lookup resolves machine id preferring an online/reachable in-process device before falling back
 // to the hub inventory. When the local summary exists but reports offline/unreachable, Lookup checks
 // the hub inventory in case the machine is connected elsewhere and falls back to the local summary
@@ -266,4 +280,23 @@ func ParseExtensionTrackKinds(
 		visit(item.ID, item.Title, item.Extension, item.Config)
 	}
 	return true
+}
+
+// ExtensionTrackKindInstallations indexes the manager-supplied installation generation of extension track kinds by
+// contributing extension and kind id. The manifest never supplies these fields; a missing entry leaves a new track
+// unbound and therefore denied to space tools and extension-origin session actions.
+func ExtensionTrackKindInstallations(raw []byte) map[string]string {
+	var items []struct {
+		ID           string `json:"id"`
+		Extension    string `json:"extension"`
+		Installation string `json:"installation"`
+	}
+	if err := json.Unmarshal(raw, &items); err != nil {
+		return nil
+	}
+	out := make(map[string]string, len(items))
+	for _, item := range items {
+		out[item.Extension+"/"+item.ID] = item.Installation
+	}
+	return out
 }
