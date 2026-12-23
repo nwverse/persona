@@ -90,7 +90,7 @@ func (x *CutoffIndex[T]) rebuild(gen uint64, now time.Time, book map[string]*T, 
 		x.list(book)
 	}
 	tasks, changed := x.walk(now, book, owned)
-	changed = changed || relisted // listing emptied settled, so its cutoffs are stale even when nothing settles again
+	changed = changed || relisted                   // listing emptied settled, so its cutoffs are stale even when nothing settles again
 	if len(x.working)+len(x.settled) != len(book) { // a to-do came or went without a Touch
 		x.list(book)
 		tasks, _ = x.walk(now, book, owned)
