@@ -336,6 +336,15 @@ Core reads report saved execution gates even when `todos_v2` is disabled.
 | `GET /api/v1/tasks/{id}/rounds` | The task's conversation grouped into rounds, paged exactly like `GET /api/v1/todos/{id}/timeline`: `?before=<round id>&limit=<n>` (20 by default, at most 100) returns `{rounds,more}` oldest-first; an unknown cursor is `409 round_not_found` and an unknown task is `404 task_not_found`. Managers that serve it name `tasks_rounds_v1` (#34745). This is the round history the Web reads; `/timeline` stays the lifecycle event stream. |
 | `GET /api/v1/tasks/{id}/images/{image}` | Private image bytes for full and answer devices. |
 
+**Older closed tasks (#36104, #39522).** The manager's book holds every to-do, but of a task that closed more than seven
+days before the manager started it holds only a header: its notes, reviews and brief stay in the database. A list reads
+them there for all such tasks at once. What was read is kept, decoded, for the next list: up to 32 MiB of notes and
+reviews and 8 MiB of briefs, counted by their size in the database (decoded they take about nine tenths of it). When not
+all of it fits, what was used last stays and each list reads the rest again; one task too many never empties the cache.
+A task that is written moves into the book, whole, and leaves the cache, so the next read has the change. What a
+transaction reads is not kept, since it may not be committed. Each restart moves the seven days forward and so adds to
+the older tasks.
+
 **Which to-dos are tasks.** A to-do is listed when it has task work: Agents, a plan, done-when criteria, pieces or a
 `part_of` request, prerequisites (`after`), a structured wait (`waiting_kind`), a task origin, repositories, an
 external run or an explicit `item_type` of `task`. The rest are the personal checklist's items. While the Personal
