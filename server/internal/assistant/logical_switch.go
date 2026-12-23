@@ -3,8 +3,6 @@ package assistant
 import (
 	"cmp"
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"maps"
@@ -15,6 +13,8 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/convswitch"
+	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
+	"github.com/nwverse/persona/server/internal/assistant/larkagentmodel"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/matter/truth"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -71,6 +71,15 @@ func (s *Service) logicalTarget(ctx context.Context, machine, launcher string) (
 	return s.checkLogicalTarget(ctx, machine, launcher, "")
 }
 
+// logicalEngine is the execution identity the node resolves for launcher and whether it prepares a segment.
+func (s *Service) logicalEngine(ctx context.Context, machine, launcher string) (string, bool, error) {
+	target, err := s.logicalTarget(ctx, machine, launcher)
+	if err != nil {
+		return "", false, err
+	}
+	return target.Engine, target.Registered && target.Prepare, nil
+}
+
 func (s *Service) checkLogicalTarget(ctx context.Context, machine, launcher, resume string) (segmentTarget, error) {
 	var target segmentTarget
 	if err := s.models().LauncherScopeErr(ctx, machine, launcher); err != nil {
@@ -96,6 +105,76 @@ func sessionEngineAgent(row proto.Session) string { return proto.SessionEngineAg
 
 func (s *Service) segmentsEnabled(ctx context.Context) bool {
 	return s.convswitch().SegmentsEnabled(ctx)
+}
+
+// larkAgentModel is the existing Lark /agent conversation's model follower. It holds no state, so each use makes it,
+// also for a Service a test builds as a literal.
+func (s *Service) larkAgentModel() *larkagentmodel.Component {
+	return assembly.NewLarkAgentModel(s, assembly.LarkAgentModelPorts{
+		ConversationSwitchResolver: s.conversationSwitchResolver,
+		Convswitch:                 s.convswitch,
+		HistoryWake:                s.historyWake,
+		LarkAgentConversation:      s.larkAgentConversation,
+		LarkxChannelOrigin:         s.larkAgentChannelOrigin,
+		LogicalChanged:             func() { s.logicalHistory().LogicalChanged() },
+		LogicalEngine:              s.logicalEngine,
+		LogicalSendModel:           s.logicalSendModel,
+		Models:                     s.models,
+		SegmentsEnabled:            s.segmentsEnabled,
+		SessionEngineAgent:         sessionEngineAgent,
+	})
+}
+
+// convswitch gets the conversation switch book on first use, including for a Service a test builds as a literal.
+func (s *Service) convswitch() *convswitch.Component {
+	if c := s.convswitchComponent.Load(); c != nil {
+		return c
+	}
+	s.convswitchComponent.CompareAndSwap(nil, assembly.NewConvSwitch(s, s, assembly.ConvSwitchPorts{
+		AccessibleConversationOnMachine: func(ctx context.Context, machine, self, id string) (proto.Session, error) {
+			return s.accessibleConversationOnMachine(ctx, machine, self, id)
+		},
+		AutoFresh: func() convswitch.RotationPolicy {
+			return s.autoFresh()
+		},
+		ConversationSwitch: func() convswitch.ConversationSwitch {
+			st, ok := s.store().(logicalhistory.LogicalSwitchStore)
+			if !ok {
+				return nil
+			}
+			return logicalSwitches{s, st}
+		},
+		ConfirmOutbound:           s.confirmOutbound,
+		ConversationSwitchBlocked: s.conversationSwitchBlocked,
+		DirectionMachine:          s.directionMachineNow,
+		HistoryWake:               s.historyWake,
+		KnownSpace:                s.knownSpace,
+		LimitFallbackStatus: func(ctx context.Context, item convswitch.ConversationSwitchItem, row proto.Session,
+			fb convswitch.ConversationSwitchFallback) (valid, held bool) {
+			machine, id := item.Machine, item.ConversationID
+			valid = s.limitFallbackStillStopped(ctx, machine, id, row, fb) &&
+				s.limitFallbackPassedOver(ctx, item.Before.Machine, item.Target.Launcher, item.Before.Model) == ""
+			return valid, fb.FailedTurnAt.IsZero() &&
+				(s.conversationSwitchBusy(machine, id, row) || s.meetingTurnNow(machine, id))
+		},
+		LimitRestoreNodeOffline: s.limitRestoreNodeOffline,
+		LinkDown: func(err error) bool {
+			linkErr := busError(err)
+			return errors.Is(linkErr, apierr.ErrOffline) || errors.Is(linkErr, rpc.ErrClosed)
+		},
+		LogicalChanged: func() { s.logicalHistory().LogicalChanged() },
+		MachineID: func(ctx context.Context) string {
+			return s.settings(ctx).MachineID
+		},
+		Models:  func() convswitch.SwitchModels { return s.models() },
+		Refusal: logicalRefusal,
+	}, s.settleLimitFallbacks, s.settleMachineFallbacks, s.autoFresh().Settle))
+	return s.convswitchComponent.Load()
+}
+
+func (s *Service) conversationSwitchBlocked(machine, id string, row proto.Session, fresh bool) (blocked, needsYou bool) {
+	v := s.conversationExecutionView(machine, id, row, fresh)
+	return v.SwitchBlocked(), v.NeedsYou()
 }
 
 func (s *Service) logicalSwitchRoutes() {
@@ -168,7 +247,6 @@ func (s *Service) logicalSwitchRoutes() {
 		}
 		apierr.WriteJSON(w, view)
 	})
-	s.convswitch().LogicalRoutes(s.beginLogicalSwitch)
 }
 
 func (s *Service) logicalRoleRequired(ctx context.Context, machine, id string) (bool, error) {
@@ -1552,8 +1630,7 @@ func renderLogicalHandoff(language string, h mainHandoff, text string) string {
 }
 
 func logicalHandoffExecution(row proto.Session, c *db.LogicalConversation, items []proto.Item) (string, string) {
-	prev := models.ExecutionNow(c.MachineID, row, c)
-	return strings.TrimSpace(prev.Launcher), cmp.Or(strings.TrimSpace(prev.Model), strings.TrimSpace(row.Model), segmentrotate.LastAssistantModel(items))
+	return logicalhistory.HandoffExecution(row, c, items)
 }
 
 // appendTrailingToolTurns appends bounded text-only completed tool outputs from the tail of items
@@ -1787,9 +1864,7 @@ var logicalSummaryTimeout = 60 * time.Second
 
 // Node receipts are scoped by logical identity as well as the public operation ID.
 func logicalNodeOperation(c *db.LogicalConversation, operation string) string {
-	data, _ := json.Marshal([3]string{c.MachineID, c.SessionID, operation})
-	digest := sha256.Sum256(data)
-	return "segment-" + hex.EncodeToString(digest[:])
+	return logicalhistory.LogicalNodeOperation(c, operation)
 }
 
 // specSwitchRequest is p with its spec and alias (projectSpec) on its target computer: a switch that names a runtime
