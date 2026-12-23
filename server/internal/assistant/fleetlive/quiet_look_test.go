@@ -69,6 +69,12 @@ func newBufHost(t *testing.T, n int) *bufHost {
 	}}
 }
 
+// advance moves the bubble's clock on by d through a timer the bubble tracks, then waits for the loop to settle.
+func advance(d time.Duration) {
+	<-time.After(d)
+	synctest.Wait()
+}
+
 // runLoop runs Loop under the bubble's clock until stop is called, which waits for it to return.
 func runLoop(c *Component) (stop func()) {
 	ctx, cancel := context.WithCancel(context.Background())
@@ -91,8 +97,7 @@ func TestQuietLooksCopyOverTheKeptArrays(t *testing.T) {
 		h := newBufHost(t, 4)
 		stop := runLoop(New(h))
 		for range 5 {
-			time.Sleep(15 * time.Second)
-			synctest.Wait()
+			advance(15 * time.Second)
 		}
 		stop()
 		reads := h.readsSoFar()
@@ -117,13 +122,10 @@ func TestSignalRoundsAndLooksShareTheKeptArrays(t *testing.T) {
 		c := New(h)
 		stop := runLoop(c)
 		c.LiveChanged(false)
-		time.Sleep(200 * time.Millisecond)
-		synctest.Wait()
-		time.Sleep(15 * time.Second)
-		synctest.Wait()
+		advance(200 * time.Millisecond)
+		advance(15 * time.Second)
 		c.LiveChanged(false)
-		time.Sleep(200 * time.Millisecond)
-		synctest.Wait()
+		advance(200 * time.Millisecond)
 		stop()
 		reads := h.readsSoFar()
 		if len(reads) != 3 {
@@ -143,15 +145,11 @@ func TestKeptArrayFollowsTheFleetSize(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h := newBufHost(t, 24)
 		stop := runLoop(New(h))
-		time.Sleep(15 * time.Second) // look 1: 24 rows into a new array
-		synctest.Wait()
+		advance(15 * time.Second) // look 1: 24 rows into a new array
 		h.shrinkTo(2)
-		time.Sleep(15 * time.Second) // look 2: 2 rows over the 24-row array, which is then given back
-		synctest.Wait()
-		time.Sleep(15 * time.Second) // look 3: a new, small array
-		synctest.Wait()
-		time.Sleep(15 * time.Second) // look 4: over look 3's array
-		synctest.Wait()
+		advance(15 * time.Second) // look 2: 2 rows over the 24-row array, which is then given back
+		advance(15 * time.Second) // look 3: a new, small array
+		advance(15 * time.Second) // look 4: over look 3's array
 		stop()
 		reads := h.readsSoFar()
 		if len(reads) != 4 {
