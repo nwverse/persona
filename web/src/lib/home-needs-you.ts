@@ -3,6 +3,7 @@ import { sameManager } from "./manager-choice";
 import { decisionDismissed, reviewState } from "./supervision";
 import { byTime } from "./times";
 import { activeDecisionLater, heldDelivery, isCancelled, openAsk, type Todo } from "./todos";
+import { hubNeedsYouSection } from "./todo-triage";
 import type { Interaction } from "./types";
 
 /** Resolve evidence through the hub's projected ask ID, within the to-do's manager. */
@@ -18,18 +19,25 @@ export function linkedDecisionEvidence(todo: Todo, interactions: readonly Intera
 
 /** Open cross-direction to-do decisions waiting on the owner (`needs_user` / decide / cannot), longest waiting first. */
 export function homeNeedsYouDecisions(todos: readonly Todo[], interactions: readonly Interaction[] = []): Todo[] {
-  return todos
+  const decisions = todos
     .filter((t) => {
-      if (t.done_at || isCancelled(t) || decisionDismissed(t) || activeDecisionLater(t)) return false;
+      if (t.done_at || isCancelled(t) || decisionDismissed(t)) return false;
       const a = openAsk(t);
-      const ok = reviewState(t) === "needs_user" || a?.outcome === "decide" || a?.outcome === "cannot" || heldDelivery(t)?.unblock === "user";
+      const ok = reviewState(t) === "needs_user" || a?.outcome === "decide" || a?.outcome === "cannot";
       const v = t.view;
       if (!v) return ok;
       if (v.section !== "needs_you") return false;
       if (v.reason === "agent_asks") return linkedDecisionEvidence(t, interactions).length > 0;
       return ok || v.reason === "owner_decides";
     })
-    .sort((a, b) => byTime(decisionSinceAt(a), decisionSinceAt(b)) || a.id.localeCompare(b.id));
+    .filter((t) => !activeDecisionLater(t));
+  // Explicit delivery acceptance is its own owner gate, not the dismissed review round that preceded it.
+  const seen = new Set(decisions.map((t) => t.id));
+  const deliveries = todos.filter((t) =>
+    !seen.has(t.id) && !t.done_at && !isCancelled(t) && !decisionDismissed(t) && !activeDecisionLater(t) &&
+    heldDelivery(t)?.unblock === "user" &&
+    (hubNeedsYouSection(t) === true || (!t.view && t.phase === undefined)));
+  return [...decisions, ...deliveries].sort((a, b) => byTime(decisionSinceAt(a), decisionSinceAt(b)) || a.id.localeCompare(b.id));
 }
 
 /**
