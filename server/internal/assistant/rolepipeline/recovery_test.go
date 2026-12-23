@@ -41,7 +41,11 @@ func (h *selfHealHost) Call(_ context.Context, _ string, method string, params, 
 	if h.failSend {
 		return errors.New("offline")
 	}
-	if method != assistantwire.DeviceSessionSend {
+	if method == proto.MethodSessionEchoStatus {
+		out.(*proto.SessionEchoStatus).State = proto.EchoKnownUnseen
+		return nil
+	}
+	if method != assistantwire.DeviceSessionSend && method != proto.MethodSessionSendUnseen {
 		return errors.New("unexpected method " + method)
 	}
 	h.sent = append(h.sent, params.(map[string]any))

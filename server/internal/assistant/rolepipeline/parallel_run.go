@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -83,6 +84,18 @@ func releaseManagerSeats(ctx context.Context, h ManagerHost, id string, p *assis
 }
 
 var errSeatStartPending = errors.New("the verification seat start is not confirmed")
+var errSeatStartHeld = errors.New("the verification seat is waiting for its task")
+
+func parallelStartGuard(ctx context.Context, h DeliveryHost) error {
+	facts := taskFactsOf(h, ctx)
+	if facts.ReadFailed {
+		return ErrTaskFactsUnavailable
+	}
+	if !h.On(ctx) || factsBlockAuto(facts) {
+		return ErrConflict
+	}
+	return nil
+}
 
 // PendingParallelStarts includes the window between committing the seat keys
 // and starting the first goroutine. The manager polls this after a restart.
@@ -145,6 +158,9 @@ func queueParallel(ctx context.Context, h ManagerHost, id string, p *assistantwi
 }
 
 func claimParallelStarts(ctx context.Context, h ParallelHost, requested *assistantwire.RolePipeline, now time.Time) (*assistantwire.RolePipeline, assistantwire.RolePipelineStageSession, bool, error) {
+	if err := parallelStartGuard(ctx, h); err != nil {
+		return nil, assistantwire.RolePipelineStageSession{}, false, err
+	}
 	ref, linked := h.Producer(ctx, requested)
 	if prior, ok := PriorStageSession(requested); ok && (!linked || PendingParallelStarts(requested)) {
 		linked = linked && ref.MachineID == prior.MachineID && ref.SessionID == prior.SessionID && ref.Cwd == prior.Cwd
@@ -161,8 +177,11 @@ func claimParallelStarts(ctx context.Context, h ParallelHost, requested *assista
 	}
 	index := requested.Current
 	saved, _, err := updateRound(ctx, h, now, func(p *assistantwire.RolePipeline) (assistantwire.RolePipelineDecision, bool, error) {
-		if !sameParallelSeat(requested, p, "") || p.Delivery != nil || !h.On(ctx) {
+		if !sameParallelSeat(requested, p, "") || p.Delivery != nil {
 			return assistantwire.RolePipelineDecision{}, false, ErrConflict
+		}
+		if err := parallelStartGuard(ctx, h); err != nil {
+			return assistantwire.RolePipelineDecision{}, false, err
 		}
 		stage := &p.Stages[index]
 		if len(stage.VerifySeats) == 0 {
@@ -178,12 +197,13 @@ func claimParallelStarts(ctx context.Context, h ParallelHost, requested *assista
 				continue
 			}
 			if seat.StartKey != "" {
-				if seat.MachineID == "" {
-					seat.MachineID = ref.MachineID
-					changed = true
-				}
-				if seat.MachineID != ref.MachineID {
+				if seat.MachineID != "" && seat.MachineID != ref.MachineID {
 					return assistantwire.RolePipelineDecision{}, false, ErrConflict
+				}
+				if seat.MachineID == "" || seat.StartedAt.IsZero() {
+					seat.MachineID = ref.MachineID
+					seat.StartedAt = now.UTC().Truncate(time.Microsecond)
+					changed = true
 				}
 				continue
 			}
@@ -226,6 +246,7 @@ func DispatchParallel(ctx context.Context, h ParallelHost, requested *assistantw
 		return
 	}
 	var wg sync.WaitGroup
+	var held atomic.Bool
 	var mu sync.Mutex
 	var finalP *assistantwire.RolePipeline
 	var finalDec assistantwire.RolePipelineDecision
@@ -241,7 +262,17 @@ func DispatchParallel(ctx context.Context, h ParallelHost, requested *assistantw
 				linkPendingSeat(ctx, h, current, *existing, ref.Cwd)
 				return
 			}
-			session, err := h.StartSeat(ctx, p, seat, ref, head)
+			var session proto.Session
+			if parallelStartGuard(ctx, h) != nil {
+				err = errSeatStartHeld
+			} else {
+				session, err = h.StartSeat(ctx, p, seat, ref, head)
+			}
+			if errors.Is(err, errSeatStartHeld) {
+				held.Store(true)
+				pauseSeatStart(ctx, h, current, role)
+				return
+			}
 			if errors.Is(err, errSeatStartPending) || err == nil && session.SessionID == "" {
 				return
 			}
@@ -294,7 +325,7 @@ func DispatchParallel(ctx context.Context, h ParallelHost, requested *assistantw
 	}
 	// Clear superseded bindings too, without touching seats or replacements
 	// that joined while the round was starting.
-	if linked && sameStageRound(p, reference) && stage.VerifyGeneration == reference.Stages[stageIndex].VerifyGeneration {
+	if linked && !held.Load() && sameStageRound(p, reference) && stage.VerifyGeneration == reference.Stages[stageIndex].VerifyGeneration {
 		if err := h.ReleaseProducers(ctx); err != nil {
 			h.Logf("task %s: release producers: %v", todoID, err)
 		}
@@ -305,6 +336,22 @@ func DispatchParallel(ctx context.Context, h ParallelHost, requested *assistantw
 	}
 	if sameParallelSeat(p, reference, "") {
 		ScheduleSeatTimeout(ctx, h, stageIndex, reference)
+	}
+}
+
+// The wait appeared after reservation but before any RPC. Keep the same
+// key for polling and pause only this assignment's launch deadline.
+func pauseSeatStart(ctx context.Context, h ParallelHost, original *assistantwire.RolePipeline, role assistantwire.CollaborationRoleSlug) {
+	seat := *findSeat(original, original.Current, role)
+	_, _, err := updateRound(ctx, h, time.Now(), func(p *assistantwire.RolePipeline) (assistantwire.RolePipelineDecision, bool, error) {
+		if !sameSeatAssignment(original, p, seat) || !sameParallelSeat(original, p, role) {
+			return assistantwire.RolePipelineDecision{}, false, nil
+		}
+		findSeat(p, p.Current, role).StartedAt = time.Time{}
+		return assistantwire.RolePipelineDecision{}, true, nil
+	})
+	if err != nil {
+		h.Logf("task %s: pause verification seat %s: %v", original.TodoID, role, err)
 	}
 }
 

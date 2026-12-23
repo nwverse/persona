@@ -401,11 +401,11 @@ func TestParallelEarlyReceiptSurvivesLinkConfirmation(t *testing.T) {
 			case "keyed REST":
 				h := NewRouteHost()
 				h.LoadFn = func(context.Context, string) (*assistantwire.RolePipeline, error) { return store.load() }
-				h.ApplyReceiptFn = func(_ context.Context, _ string, in assistantwire.RolePipelineReceipt, revision int64, now time.Time) (*assistantwire.RolePipeline, assistantwire.RolePipelineDecision, error) {
-					if revision == 1 {
+				h.ApplyReceiptFn = func(_ context.Context, _ string, in assistantwire.RolePipelineReceipt, original *assistantwire.RolePipeline, now time.Time) (*assistantwire.RolePipeline, assistantwire.RolePipelineDecision, error) {
+					if original.Revision == 1 {
 						confirm()
 					}
-					return ApplyReceipt(store.load, store.save, in, revision, now)
+					return ApplyReceipt(store.load, store.save, in, original.Revision, now)
 				}
 				req := assistantwire.RolePipelineReceiptRequest{SeatStartKey: seat.StartKey, Receipt: in}
 				if _, _, err := applyReceiptRequest(t.Context(), h, "t1", req, now); err != nil {

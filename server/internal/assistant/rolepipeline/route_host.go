@@ -26,7 +26,7 @@ type routeHostAdapter struct {
 	MarkReviewFn         func(ctx context.Context, todoID string, p *assistantwire.RolePipeline, now time.Time) error
 	SaveFn               func(ctx context.Context, p *assistantwire.RolePipeline, expected int64, now time.Time) (*assistantwire.RolePipeline, error)
 	ReleaseSeatsFn       func(ctx context.Context, todoID string, seats []assistantwire.RolePipelineVerifySeat) error
-	ApplyReceiptFn       func(ctx context.Context, todoID string, in assistantwire.RolePipelineReceipt, expected int64, now time.Time) (*assistantwire.RolePipeline, assistantwire.RolePipelineDecision, error)
+	ApplyReceiptFn       func(ctx context.Context, todoID string, in assistantwire.RolePipelineReceipt, expected *assistantwire.RolePipeline, now time.Time) (*assistantwire.RolePipeline, assistantwire.RolePipelineDecision, error)
 	HotSwapFn            func(ctx context.Context, todoID string, in assistantwire.RolePipelineHotSwapRequest, now time.Time) (*assistantwire.RolePipeline, error)
 	ResumeFn             func(ctx context.Context, todoID string, now time.Time) (*assistantwire.RolePipeline, error)
 	CollaborationRolesFn func(ctx context.Context) []assistantwire.CollaborationRole
@@ -35,7 +35,7 @@ type routeHostAdapter struct {
 	ProjectFn            func(ctx context.Context, todoID string, p *assistantwire.RolePipeline, now time.Time) *assistantwire.RolePipelineSummary
 	LangFn               func(ctx context.Context) string
 	TaskFactsFn          func(ctx context.Context, todoID string) TaskFacts
-	AgentsFn             func(ctx context.Context, todoID string) []proto.Session
+	SessionsFn           func(context.Context, string, *assistantwire.RolePipeline) ([]proto.Session, bool)
 	RetryStartFn         func(ctx context.Context, todoID string, failedAt time.Time) (bool, error)
 	RedispatchFn         func(ctx context.Context, todoID string, p *assistantwire.RolePipeline, now time.Time) error
 	RedispatchKeyedFn    func(ctx context.Context, todoID string, p *assistantwire.RolePipeline, key string, now time.Time) error
@@ -49,17 +49,16 @@ func NewRouteHost() *routeHostAdapter { return &routeHostAdapter{} }
 
 // BindTaskView uses one task reader for action guards and responses. The latter
 // must project the exact pipeline revision returned by the operation.
-func BindTaskView[T any](h *routeHostAdapter,
+func BindTaskView[T SessionSource](h *routeHostAdapter,
 	read func(context.Context, string, *assistantwire.RolePipeline, time.Time) (TaskFacts, *assistantwire.RolePipelineSummary),
-	lookup func(string) (T, bool), agents func(context.Context, T) []proto.Session,
+	host func(string) T,
 ) {
 	h.TaskFactsFn = func(ctx context.Context, id string) TaskFacts {
 		facts, _ := read(ctx, id, nil, time.Now().UTC())
 		return facts
 	}
-	h.AgentsFn = func(ctx context.Context, id string) []proto.Session {
-		t, _ := lookup(id)
-		return agents(ctx, t)
+	h.SessionsFn = func(ctx context.Context, id string, p *assistantwire.RolePipeline) ([]proto.Session, bool) {
+		return host(id).StageSessions(ctx, p)
 	}
 	h.ProjectFn = func(ctx context.Context, id string, p *assistantwire.RolePipeline, now time.Time) *assistantwire.RolePipelineSummary {
 		_, sum := read(ctx, id, p, now)
@@ -100,7 +99,7 @@ func (h *routeHostAdapter) Save(ctx context.Context, p *assistantwire.RolePipeli
 func (h *routeHostAdapter) ReleaseSeats(ctx context.Context, todoID string, seats []assistantwire.RolePipelineVerifySeat) error {
 	return h.ReleaseSeatsFn(ctx, todoID, seats)
 }
-func (h *routeHostAdapter) ApplyReceipt(ctx context.Context, todoID string, in assistantwire.RolePipelineReceipt, expected int64, now time.Time) (*assistantwire.RolePipeline, assistantwire.RolePipelineDecision, error) {
+func (h *routeHostAdapter) ApplyReceipt(ctx context.Context, todoID string, in assistantwire.RolePipelineReceipt, expected *assistantwire.RolePipeline, now time.Time) (*assistantwire.RolePipeline, assistantwire.RolePipelineDecision, error) {
 	return h.ApplyReceiptFn(ctx, todoID, in, expected, now)
 }
 func (h *routeHostAdapter) HotSwap(ctx context.Context, todoID string, in assistantwire.RolePipelineHotSwapRequest, now time.Time) (*assistantwire.RolePipeline, error) {
@@ -122,13 +121,18 @@ func (h *routeHostAdapter) Project(ctx context.Context, todoID string, p *assist
 func (h *routeHostAdapter) Lang(ctx context.Context) string { return h.LangFn(ctx) }
 func (h *routeHostAdapter) TaskFacts(ctx context.Context, todoID string) TaskFacts {
 	facts := h.TaskFactsFn(ctx, todoID)
-	if !facts.ReadFailed && h.AgentsFn != nil {
+	if !facts.ReadFailed && h.SessionsFn != nil {
 		if p, err := h.Load(ctx, todoID); err != nil || p == nil {
 			facts.ReadFailed = true
 		} else {
-			sessions, now := h.AgentsFn(ctx, todoID), time.Now().UTC()
+			sessions, known := h.SessionsFn(ctx, todoID, p)
+			facts.SessionUnknown = !known
+			now := time.Now().UTC()
 			facts.SessionActive = HasActiveSession(p, sessions, now)
 			facts.observeReceipt(p, sessions, now)
+			if facts.SessionUnknown {
+				facts.ReceiptMissing, facts.receiptUnknown = false, true
+			}
 		}
 	}
 	return facts

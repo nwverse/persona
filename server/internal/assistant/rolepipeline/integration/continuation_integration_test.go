@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -88,6 +89,53 @@ func TestDeliveredDecisionResumesOnlyTheCurrentPipelineBlock(t *testing.T) {
 
 type decisionEchoHub struct {
 	*roleTestHub
+}
+
+type continuationSessionsHub struct {
+	*roleTestHub
+	unavailable atomic.Bool
+}
+
+func (h *continuationSessionsHub) DeviceCall(ctx context.Context, call assistant.DeviceCall) (json.RawMessage, error) {
+	if call.Method == assistantwire.DeviceSessionsList && h.unavailable.Load() {
+		return nil, errors.New("session list unavailable")
+	}
+	return h.roleTestHub.DeviceCall(ctx, call)
+}
+
+func TestPipelineDecisionResumeWaitsForUnavailableBoundSession(t *testing.T) {
+	now := time.Now().UTC()
+	hub := &continuationSessionsHub{roleTestHub: &roleTestHub{}}
+	svc, _, store := newReviewService(t, hub)
+	id := createReviewTodo(t, svc, "Resume only if the worker is idle")
+	const session = "bound-worker"
+	hub.setSessions([]proto.Session{{MachineID: "server", SessionID: session, State: proto.StateWorking, Status: proto.StatusWorking}})
+	linkReviewAgent(t, svc, id, "server", session)
+	var p assistantwire.RolePipeline
+	if err := json.Unmarshal(needsUserPipeline(t, id, session, now), &p); err != nil {
+		t.Fatal(err)
+	}
+	p.State = assistantwire.RolePipelineRunning
+	p.RecoveryOps = []assistantwire.RolePipelineRecoveryOp{{
+		Key: "decision-resume", EffectKey: "continuation", Action: assistantwire.RolePipelineRecoveryActionRetryStage,
+		At: now, DocCreatedAt: p.CreatedAt, StageIndex: p.Current, StageID: p.Stages[p.Current].ID,
+		MachineID: "server", SessionID: session, Pending: true, DecisionResume: true,
+	}}
+	store.seedPipeline(t, id, &p)
+	request := `{"action":"retry_stage","idempotency_key":"decision-resume"}`
+	hub.unavailable.Store(true)
+	out := recoverPost(t, svc, id, request)
+	defer hub.unavailable.Store(false)
+	cur := store.pipelineDocument(t, id)
+	if out.Code != http.StatusServiceUnavailable || !cur.RecoveryOps[0].Pending || len(hub.sent()) != 0 {
+		t.Fatalf("read failure should preserve the pending resume: %d %s, pending %t, sends %v", out.Code, out.Body, cur.RecoveryOps[0].Pending, hub.sent())
+	}
+	hub.unavailable.Store(false)
+	out = recoverPost(t, svc, id, request)
+	cur = store.pipelineDocument(t, id)
+	if out.Code != http.StatusOK || cur.RecoveryOps[0].Pending || len(hub.sent()) != 0 {
+		t.Fatalf("the working original session should settle with zero resends: %d %s, pending %t, sends %v", out.Code, out.Body, cur.RecoveryOps[0].Pending, hub.sent())
+	}
 }
 
 func (h decisionEchoHub) DeviceCall(ctx context.Context, call assistant.DeviceCall) (json.RawMessage, error) {

@@ -257,7 +257,7 @@ func (s *reviewStore) DeleteTodoRolePipeline(_ context.Context, id string) error
 	return nil
 }
 
-func newReviewService(t *testing.T, hub *roleTestHub) (*assistant.Service, *platformtest.MemStore, *reviewStore) {
+func newReviewService(t *testing.T, hub assistant.Hub) (*assistant.Service, *platformtest.MemStore, *reviewStore) {
 	t.Helper()
 	ctx := context.Background()
 	mem := &platformtest.MemStore{}

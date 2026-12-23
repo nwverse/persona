@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
 	"github.com/nwverse/persona/server/internal/assistant/codexgoal"
@@ -1644,18 +1645,21 @@ func (s *Service) sendToTaskAgent(ctx context.Context, conversation, todoID stri
 			return FeedItem{}, db.ErrTodoCompleted
 		}
 	}
+	params := map[string]any{"session_id": c.SessionID, "text": text, "message_source": prompts.SentSource(conversation, text)}
+	var clientMsgID string
+	if askedAt, ok := taskDecisionSend(ctx); ok {
+		clientMsgID = decisionSendClientMsgID(todoID, askedAt, c.SessionID, text)
+		if err := agentdelivery.PrepareDecisionProbe(ctx, c.MachineID, c.SessionID, clientMsgID); err != nil {
+			return FeedItem{}, err
+		}
+		params["client_msg_id"] = clientMsgID
+	}
 	// The owner's words to the task reopen it (#6726, #7539): this task only, should its agent have gone to another one
 	// since its agents were read (routeToTaskAs).
 	note, err := s.noteAgentSend(sctx, conversation, c.MachineID, c.SessionID, todoID, text)
 	if err != nil { // not sent: it would not reopen the task after a manager restart
 		s.logf("task %s: card message: %v", todoID, err)
 		return FeedItem{}, i18n.Err("assistant-tasks.route_not_kept")
-	}
-	params := map[string]any{"session_id": c.SessionID, "text": text, "message_source": prompts.SentSource(conversation, text)}
-	var clientMsgID string
-	if askedAt, ok := taskDecisionSend(ctx); ok {
-		clientMsgID = decisionSendClientMsgID(todoID, askedAt, c.SessionID, text)
-		params["client_msg_id"] = clientMsgID
 	}
 	_, ownerAns := ownerAnswerContext(ctx)
 	if (ownerAns || devicewire.IsOwnerAnswer(ctx)) && s.autonomyEngine().DetectExternalDataTurn(text, nil, false) == "" {
@@ -1665,7 +1669,7 @@ func (s *Service) sendToTaskAgent(ctx context.Context, conversation, todoID stri
 		todo, _ := s.todoNow(todoID)
 		s.autonomyEngine().PutContentTaint(params, s.autonomyEngine().PropagateTaskTaint(ctx, "", conversation, todo.InboxItem, "", text, time.Now()))
 	}
-	err = s.call(sctx, c.MachineID, DeviceSessionSend, params, nil)
+	err = agentdelivery.SendTaskMessage(sctx, c.MachineID, DeviceSessionSend, params, s.call, afterNodeWrite)
 	reconciled := false
 	if err != nil && clientMsgID != "" && writeDelivered(err) == "unknown" {
 		probeCtx, probeCancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)

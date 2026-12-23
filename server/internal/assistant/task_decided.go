@@ -198,36 +198,27 @@ func (s *Service) decisionToldLocked(ctx context.Context, id, label, machine, se
 	if label != "" && !slices.ContainsFunc(a.Options, func(o DecisionOption) bool { return o.Label == label }) {
 		return false, errDecisionOption
 	}
-	if a.Check == "" {
-		if err := s.requireUnrecordedDecision(ctx, id, a.AskedAt); err != nil {
-			return false, err
-		}
-	}
 	t, _ := s.todoNow(id)
 	completeDismissal, err := s.prepareDismissalForAnswer(ctx, t)
 	if err != nil {
 		return false, err
 	}
 	s.deadlineAnswered(ctx, id, a.AskedAt)
-	if err := s.recordToldDecision(ctx, id, a, cmp.Or(label, said), machine, session, said); err != nil {
-		return false, err
-	}
-	if a.Check != "" { // a recurring check's decision goes to the supervisor, as from its card (#11747)
-		err = s.checkDecided(ctx, t, a, cmp.Or(label, said), true)
-	} else {
-		err = s.userDecided(ctx, id, a.AskedAt)
+	row := s.toldDecisionRow(ctx, id, a, cmp.Or(label, said), machine, session, said)
+	if a.Check == "" {
+		_, err = s.observeDecision(ctx, t, a, row, label, decisionText(said), false)
+	} else if err = s.recordToldDecision(ctx, id, a, row.Choice, machine, session, said); err == nil {
+		if err = s.checkDecided(ctx, t, a, row.Choice, true); err == nil {
+			delivery := decisionTextDelivery("")
+			if label == "" {
+				delivery = decisionTextAgent
+			}
+			err = s.endAskWithTextDelivery(ctx, id, a.AskedAt, "", row.Choice, delivery, nil)
+		}
 	}
 	if err != nil {
 		return false, err
 	}
-	chosen, delivery := label, decisionTextDelivery("")
-	switch {
-	case label == "":
-		chosen, delivery = decisionText(said), decisionTextAgent
-	case label == a.Recommend && a.Check == "":
-		chosen = "" // as "OK" takes it; a check's keeps the option, so its card does not say the Agent was not told
-	}
-	s.endAskWithTextDelivery(ctx, id, a.AskedAt, "", chosen, delivery, observedDecisionAnswer(a.Check == "", label, decisionText(said)))
 	completeDismissal()
 	return true, nil
 }
@@ -245,18 +236,21 @@ func (s *Service) answerDecisionWords(ctx context.Context, id, said string) (acc
 	return acceptResult{}, errAcceptStore
 }
 
+func (s *Service) toldDecisionRow(ctx context.Context, id string, a *acceptAsk, label, machine, session, said string) db.TodoDecisionRow {
+	return db.TodoDecisionRow{ID: "dec_" + randomHex(8), TodoID: id, CreatedAt: decisionNow(),
+		Question: cmp.Or(a.Reason, i18n.T(s.botLang(ctx), "assistant-reports.verdict_decide")), Choice: decisionText(label),
+		Reason: decisionText(said), Source: db.DecisionManual, SourceMachine: machine, SourceSession: session, SourceMessage: ownerChatDecisionProof(ctx).SourceMessage}
+}
+
 // recordToldDecision records the owner's exact choice without sending it to the Agent.
 func (s *Service) recordToldDecision(ctx context.Context, id string, a *acceptAsk, label, machine, session, said string) error {
 	if st := s.todoDB(); st != nil {
-		at, dec := decisionNow(), "dec_"+randomHex(8)
-		if ok, err := s.insertDecision(ctx, st, db.TodoDecisionRow{ID: dec, TodoID: id,
-			Question: cmp.Or(a.Reason, i18n.T(s.botLang(ctx), "assistant-reports.verdict_decide")), Choice: decisionText(label),
-			Reason: decisionText(said), Source: db.DecisionManual, SourceMachine: machine, SourceSession: session, SourceMessage: ownerChatDecisionProof(ctx).SourceMessage,
-			CreatedAt: at}); err != nil {
+		row := s.toldDecisionRow(ctx, id, a, label, machine, session, said)
+		if ok, err := s.insertDecision(ctx, st, row); err != nil {
 			return err
 		} else if ok {
-			s.ownerDecided(id, dec, a.WhyOwner)
-			s.decisionsChanged(ctx, id, at)
+			s.ownerDecided(id, row.ID, a.WhyOwner)
+			s.decisionsChanged(ctx, id, row.CreatedAt)
 		}
 	}
 	return nil

@@ -169,6 +169,9 @@ func TestRecordedDecisionRecoveryAfterRestart(t *testing.T) {
 		t.Fatalf("accept: %d %s", rec.Code, rec.Body)
 	}
 	failSends(f, nil)
+	f.answerNode(proto.MethodSessionEchoStatus, func(string, json.RawMessage) (any, error) {
+		return proto.SessionEchoStatus{State: proto.EchoKnownUnseen}, nil
+	})
 	restarted := newServiceOn(t, f, database)
 	restarted.replayPendingDecisionAnswers(context.Background(), 2*decisionSweepEvery)
 	waitFor(t, "restarted decision delivery", func() bool {

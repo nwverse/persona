@@ -3,6 +3,7 @@ package rolepipeline
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -284,7 +285,10 @@ func ApplyRecovery(p *assistantwire.RolePipeline, in assistantwire.RolePipelineR
 	if !p.ArchivedAt.IsZero() && in.Action != assistantwire.RolePipelineRecoveryActionArchive {
 		return RecoveryResult{}, actionNotAllowedErr(lang)
 	}
-	key := textfmt.Clip(textfmt.OneLine(in.IdempotencyKey), 200)
+	key := in.IdempotencyKey
+	if strings.IndexByte(key, 0) >= 0 {
+		return RecoveryResult{}, ErrInvalid
+	}
 	if key != "" {
 		for i := len(p.RecoveryOps) - 1; i >= 0; i-- {
 			op := p.RecoveryOps[i]
@@ -428,7 +432,7 @@ func hasPendingRecovery(p *assistantwire.RolePipeline) bool {
 
 func newRecoveryOp(p *assistantwire.RolePipeline, in assistantwire.RolePipelineRecoverRequest, res RecoveryResult, oldSeats []assistantwire.RolePipelineVerifySeat, now time.Time) assistantwire.RolePipelineRecoveryOp {
 	op := assistantwire.RolePipelineRecoveryOp{
-		Key: textfmt.Clip(textfmt.OneLine(in.IdempotencyKey), 200), Action: in.Action, Revision: p.Revision,
+		Key: in.IdempotencyKey, Action: in.Action, Revision: p.Revision,
 		At: now, Pending: true, DocCreatedAt: p.CreatedAt, Note: textfmt.Clip(textfmt.OneLine(in.Note), 300),
 		EffectKey: res.EffectKey, Supervisor: p.Supervisor, StartFailedAt: res.StartFailedAt,
 	}
@@ -436,7 +440,7 @@ func newRecoveryOp(p *assistantwire.RolePipeline, in assistantwire.RolePipelineR
 		op.Key = string(proto.NewStartIdempotencyKey(now))
 	}
 	if op.EffectKey == "" {
-		op.EffectKey = op.Key
+		op.EffectKey = string(proto.NewStartIdempotencyKey(now))
 	}
 	if p.Current >= 0 && p.Current < len(p.Stages) {
 		st := p.Stages[p.Current]
@@ -515,6 +519,24 @@ func currentSupervisorHandoff(p *assistantwire.RolePipeline) *assistantwire.Role
 		}
 	}
 	return nil
+}
+
+type recoveryDispatchTarget struct {
+	stage, round, generation     int
+	stageID, supervisor, handoff string
+	handedOff                    bool
+}
+
+func observedRecoveryDispatch(p *assistantwire.RolePipeline) recoveryDispatchTarget {
+	target := recoveryDispatchTarget{stage: p.Current, round: p.ReworkRounds, handedOff: p.HandedOffToSupervisor, supervisor: string(p.Supervisor)}
+	if p.Current >= 0 && p.Current < len(p.Stages) {
+		stage := p.Stages[p.Current]
+		target.stageID, target.generation = string(stage.ID), stage.VerifyGeneration
+	}
+	if op := currentSupervisorHandoff(p); op != nil {
+		target.handoff = op.EffectKey
+	}
+	return target
 }
 
 func recoveryTargetMatches(cur *assistantwire.RolePipeline, op assistantwire.RolePipelineRecoveryOp) bool {
@@ -784,8 +806,13 @@ func performRecoverySideEffect(ctx context.Context, host RecoverHost, todoID str
 			}
 			return errRecoveryStale
 		}
-		if op.DecisionResume && facts.SessionActive {
-			return nil
+		if op.DecisionResume {
+			if facts.SessionUnknown {
+				return ErrTaskFactsUnavailable
+			}
+			if facts.SessionActive {
+				return nil
+			}
 		}
 		if keyed, ok := host.(KeyedRedispatchHost); ok {
 			return keyed.RedispatchWithKey(ctx, todoID, p, op.EffectKey, now)
@@ -821,6 +848,9 @@ func performRecoverySideEffect(ctx context.Context, host RecoverHost, todoID str
 		}
 		return nil
 	case assistantwire.RolePipelineRecoveryActionNudgeReceipt:
+		if op.NudgeSubmitted {
+			return host.NudgeReceipt(ctx, todoID, op, now)
+		}
 		if facts.receiptUnknown && !factsBlockAuto(facts) {
 			return ErrTaskFactsUnavailable
 		}
@@ -897,7 +927,10 @@ func finishRecoveryOp(ctx context.Context, host RecoverHost, todoID, key string,
 // later stage or send under a new key.
 func Recover(ctx context.Context, host RecoverHost, todoID string, in assistantwire.RolePipelineRecoverRequest, now time.Time) (*assistantwire.RolePipeline, bool, error) {
 	lang := host.Lang(ctx)
-	userKey := textfmt.Clip(textfmt.OneLine(in.IdempotencyKey), 200)
+	userKey := in.IdempotencyKey
+	if strings.IndexByte(userKey, 0) >= 0 {
+		return nil, false, localizeRecoveryError(ErrInvalid, lang)
+	}
 	if !in.Action.Valid() {
 		return nil, false, invalidActionErr(lang)
 	}
@@ -908,6 +941,7 @@ func Recover(ctx context.Context, host RecoverHost, todoID string, in assistantw
 	fresh := false
 	var original time.Time
 	var observed *assistantwire.RolePipelineRecoveryOp
+	var dispatchTarget recoveryDispatchTarget
 	for attempt := 0; attempt < 32; attempt++ {
 		p, err := host.Load(ctx, todoID)
 		if err != nil {
@@ -918,6 +952,7 @@ func Recover(ctx context.Context, host RecoverHost, todoID string, in assistantw
 		}
 		if attempt == 0 {
 			original = p.CreatedAt
+			dispatchTarget = observedRecoveryDispatch(p)
 		}
 		if !p.CreatedAt.Equal(original) || observed != nil && recoveryOpIndex(p, *observed) < 0 {
 			return nil, false, recoveryStaleErr(lang)
@@ -964,6 +999,10 @@ func Recover(ctx context.Context, host RecoverHost, todoID string, in assistantw
 		}
 		if in.ExpectedRevision != 0 && p.Revision != in.ExpectedRevision {
 			return nil, false, staleRevisionErr(lang)
+		}
+		if (in.Action == assistantwire.RolePipelineRecoveryActionRetryStage || in.Action == assistantwire.RolePipelineRecoveryActionUnblock) &&
+			observedRecoveryDispatch(p) != dispatchTarget {
+			return nil, false, recoveryStaleErr(lang)
 		}
 		facts := host.TaskFacts(ctx, todoID)
 		facts.Lang = lang

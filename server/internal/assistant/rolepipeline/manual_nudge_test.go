@@ -2,6 +2,7 @@ package rolepipeline
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"reflect"
 	"slices"
@@ -25,7 +26,9 @@ func manualNudgeFixture(t *testing.T, now time.Time) (*assistantwire.RolePipelin
 	h.LoadFn = func(context.Context, string) (*assistantwire.RolePipeline, error) { return dev.load() }
 	h.SaveFn, h.LangFn = dev.Save, dev.Lang
 	h.TaskFactsFn = func(context.Context, string) TaskFacts { return TaskFacts{} }
-	h.AgentsFn = func(context.Context, string) []proto.Session { return idleSession() }
+	h.SessionsFn = func(context.Context, string, *assistantwire.RolePipeline) ([]proto.Session, bool) {
+		return idleSession(), true
+	}
 	h.NudgeReceiptFn = func(ctx context.Context, id string, op assistantwire.RolePipelineRecoveryOp, at time.Time) error {
 		return NudgeReceiptFor(ctx, id, op, "en", at, dev, h.LoadFn)
 	}
@@ -34,6 +37,78 @@ func manualNudgeFixture(t *testing.T, now time.Time) (*assistantwire.RolePipelin
 
 func manualNudgeRequest() assistantwire.RolePipelineRecoverRequest {
 	return assistantwire.RolePipelineRecoverRequest{Action: assistantwire.RolePipelineRecoveryActionNudgeReceipt, IdempotencyKey: "remind"}
+}
+
+type manualReminderDevice struct {
+	*selfHealHost
+	reply         string
+	key           string
+	sends, checks int
+	seen          bool
+}
+
+func (h *manualReminderDevice) Call(_ context.Context, machine, method string, params, out any) error {
+	if machine != "box" {
+		return errors.New("unexpected reminder machine")
+	}
+	switch method {
+	case assistantwire.DeviceSessionSend:
+		h.sends++
+		h.key = params.(map[string]any)["client_msg_id"].(string)
+		return json.Unmarshal([]byte(h.reply), out)
+	case proto.MethodSessionEchoStatus:
+		h.checks++
+		in := params.(proto.SessionEchoParams)
+		if in.SessionID != "s1" || string(in.ClientMsgID) != h.key {
+			return errors.New("unexpected reminder echo target")
+		}
+		state := proto.EchoUnknown
+		if h.seen {
+			state = proto.EchoSeen
+		}
+		*out.(*proto.SessionEchoStatus) = proto.SessionEchoStatus{State: state}
+		return nil
+	default:
+		return errors.New("unexpected reminder method")
+	}
+}
+
+func TestManualNudgeDeferredNodeReplyKeepsBudgetUntilEcho(t *testing.T) {
+	for _, flag := range []string{"queued", "waits_on_computer", "compact_after_turn"} {
+		t.Run(flag, func(t *testing.T) {
+			now := time.Now().UTC()
+			p, dev, h := manualNudgeFixture(t, now)
+			node := &manualReminderDevice{selfHealHost: dev, reply: `{"ok":true,"` + flag + `":true}`}
+			h.NudgeReceiptFn = func(ctx context.Context, id string, op assistantwire.RolePipelineRecoveryOp, at time.Time) error {
+				return NudgeReceiptFor(ctx, id, op, "en", at, node, h.LoadFn)
+			}
+			if _, _, err := Recover(t.Context(), h, "t1", manualNudgeRequest(), now); !errors.Is(err, ErrConflict) {
+				t.Fatalf("deferred response = %v", err)
+			}
+			cur, _ := dev.load()
+			op := cur.RecoveryOps[0]
+			if !op.NudgeSubmitted || !op.Pending || node.sends != 1 || cur.State != p.State || !reflect.DeepEqual(cur.ReceiptNudge, p.ReceiptNudge) {
+				t.Fatalf("deferred send changed the prior escalation: %+v", cur)
+			}
+			if err := ReconcileRecovery(t.Context(), h, "t1", op.NudgeRetryAt.Add(-time.Second)); err != nil || node.checks != 0 {
+				t.Fatalf("echo check bypassed backoff: %v", err)
+			}
+			dev.sessions[0].State = proto.StateWorking
+			if err := ReconcileRecovery(t.Context(), h, "t1", op.NudgeRetryAt); !errors.Is(err, ErrConflict) {
+				t.Fatalf("an unknown echo should remain pending: %v", err)
+			}
+			cur, _ = dev.load()
+			node.seen = true
+			if err := ReconcileRecovery(t.Context(), h, "t1", cur.RecoveryOps[0].NudgeRetryAt); err != nil {
+				t.Fatal(err)
+			}
+			cur, _ = dev.load()
+			if node.sends != 1 || node.checks != 2 || cur.RecoveryOps[0].Pending || cur.ReceiptNudge.Escalated ||
+				cur.ReceiptNudge.LastKey != node.key || cur.ReceiptNudge.SentAt.IsZero() {
+				t.Fatalf("confirmed echo did not settle exactly one send: sends=%d checks=%d document=%+v", node.sends, node.checks, cur)
+			}
+		})
+	}
 }
 
 func TestManualNudgeSuggestionAndAdmissionRequireMissingReceipt(t *testing.T) {
@@ -54,7 +129,7 @@ func TestManualNudgeSuggestionAndAdmissionRequireMissingReceipt(t *testing.T) {
 			p, dev, h := manualNudgeFixture(t, now)
 			tc.session.MachineID, tc.session.SessionID = "box", "s1"
 			busy := []proto.Session{tc.session}
-			h.AgentsFn = func(context.Context, string) []proto.Session { return busy }
+			h.SessionsFn = func(context.Context, string, *assistantwire.RolePipeline) ([]proto.Session, bool) { return busy, true }
 			if slices.Contains(SummaryWithFacts(p, busy, now, TaskFacts{}).SuggestedActions, manualNudgeRequest().Action) {
 				t.Fatal("offered a reminder for a session with no missing receipt")
 			}
@@ -68,7 +143,9 @@ func TestManualNudgeSuggestionAndAdmissionRequireMissingReceipt(t *testing.T) {
 			if !slices.Contains(SummaryWithFacts(p, idleSession(), now, TaskFacts{}).SuggestedActions, manualNudgeRequest().Action) {
 				t.Fatal("an idle worker behind a reminder escalation must be eligible")
 			}
-			h.AgentsFn = func(context.Context, string) []proto.Session { return idleSession() }
+			h.SessionsFn = func(context.Context, string, *assistantwire.RolePipeline) ([]proto.Session, bool) {
+				return idleSession(), true
+			}
 			dev.sessions = busy
 			if _, _, err := Recover(t.Context(), h, "t1", manualNudgeRequest(), now); !errors.Is(err, ErrConflict) {
 				t.Fatalf("expected late refusal: %v", err)
@@ -86,13 +163,13 @@ func TestManualNudgeChecksAgainAtClaim(t *testing.T) {
 	now := time.Now().UTC()
 	p, dev, h := manualNudgeFixture(t, now)
 	reads := 0
-	h.AgentsFn = func(context.Context, string) []proto.Session {
+	h.SessionsFn = func(context.Context, string, *assistantwire.RolePipeline) ([]proto.Session, bool) {
 		reads++
 		sessions := idleSession()
 		if reads > 1 {
 			sessions[0].State = proto.StateNeedsYou
 		}
-		return sessions
+		return sessions, true
 	}
 	if _, _, err := Recover(t.Context(), h, "t1", manualNudgeRequest(), now); !errors.Is(err, ErrConflict) {
 		t.Fatalf("claim not refused: %v", err)
@@ -182,9 +259,9 @@ func TestManualNudgeReplaysDurableReceiptAfterSettlementFailure(t *testing.T) {
 		t.Fatalf("failed settlement lost receipt: %+v", cur)
 	}
 	h.SaveFn = save
-	h.AgentsFn = func(context.Context, string) []proto.Session {
+	h.SessionsFn = func(context.Context, string, *assistantwire.RolePipeline) ([]proto.Session, bool) {
 		t.Fatal("settlement looked for a new send target")
-		return nil
+		return nil, false
 	}
 	if err := ReconcileRecovery(t.Context(), h, "t1", now.Add(time.Second)); err != nil {
 		t.Fatal(err)

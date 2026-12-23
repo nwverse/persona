@@ -593,7 +593,7 @@ func pendingHotSwapKey(p *assistantwire.RolePipeline, stageIndex int) string {
 }
 
 func ownsHotSwapDelivery(d *assistantwire.RoleStageDelivery, swap assistantwire.RolePipelineHotSwap) bool {
-	if d.Target.StageIndex != swap.StageIndex {
+	if d == nil || d.Target.StageIndex != swap.StageIndex {
 		return false
 	}
 	if d.HotSwapKey != "" {

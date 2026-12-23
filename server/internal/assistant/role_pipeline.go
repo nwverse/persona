@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -206,9 +207,6 @@ func (s *Service) createRolePipeline(ctx context.Context, todo Todo, in assistan
 // createRolePipelineDocument writes the durable pipeline without sending its first prompt.
 func (s *Service) createRolePipelineDocument(ctx context.Context, todo Todo, in assistantwire.RolePipelineStartRequest, now time.Time) (*assistantwire.RolePipeline, error) {
 	return rolepipeline.CreateDocumentOnly(ctx, s.rolePipelineManagerHost(), todo.ID, todo.Title, in, now)
-}
-func (s *Service) applyRolePipelineReceipt(ctx context.Context, todoID string, in assistantwire.RolePipelineReceipt, expected int64, now time.Time) (*assistantwire.RolePipeline, assistantwire.RolePipelineDecision, error) {
-	return rolepipeline.ApplyPipelineReceipt(ctx, s.rolePipelineManagerHost(), todoID, in, expected, now)
 }
 
 // rolePipelineBlocksReview is true while a running pipeline has not passed its final contract.
@@ -549,7 +547,7 @@ func (s *Service) rolePipelineRouteHost() rolepipeline.RouteHost {
 			return s.releaseRoleStageAgent(ctx, id, TodoAgent{MachineID: string(seat.MachineID), SessionID: string(seat.SessionID), Source: "role-seat", LinkedAt: seat.StartedAt})
 		})
 	}
-	h.ApplyReceiptFn = s.applyRolePipelineReceipt
+	h.ApplyReceiptFn = rolepipeline.GuardedReceiptWriter(s.rolePipelineManagerHost)
 	h.HotSwapFn = s.hotSwapRole
 	h.ResumeFn = func(ctx context.Context, todoID string, now time.Time) (*assistantwire.RolePipeline, error) {
 		return rolepipeline.Resume(ctx, s.rolePipelineManagerHost(), todoID, now)
@@ -564,7 +562,7 @@ func (s *Service) rolePipelineRouteHost() rolepipeline.RouteHost {
 		return a.MachineID
 	}
 	h.LangFn = func(ctx context.Context) string { return string(s.botLang(ctx)) }
-	rolepipeline.BindTaskView(h, s.readRolePipelineTask, s.todoNow, s.taskAgents)
+	rolepipeline.BindTaskView(h, s.readRolePipelineTask, s.roleLinks)
 	h.RetryStartFn = func(ctx context.Context, id string, failedAt time.Time) (bool, error) {
 		_, started, err := s.retryTaskStart(ctx, id, retryWith{by: "user", failedAt: failedAt})
 		return rolepipeline.RetryStartResult(started, err, errTaskNotRetryable, errTaskNotInPlan)
@@ -833,12 +831,21 @@ func (h personalHost) TaskFactsFor(ctx context.Context) rolepipeline.TaskFacts {
 	return h.s.rolePipelineTaskFacts(ctx, t, time.Now().UTC())
 }
 
-func (h personalHost) StageSessions(ctx context.Context, _ *assistantwire.RolePipeline) ([]proto.Session, bool) {
-	t, ok := h.s.todoNow(h.t.ID)
-	if !ok {
+func (h personalHost) StageSessions(ctx context.Context, p *assistantwire.RolePipeline) ([]proto.Session, bool) {
+	t, found := h.s.todoNow(h.t.ID)
+	if !found {
 		return nil, false
 	}
-	return h.s.taskAgentsIn(ctx, t, machineSessions{}), true
+	if ss, ok := rolepipeline.StageSessionFor(p, p.Current); ok && ss.SessionID != "" {
+		if !slices.ContainsFunc(t.Agents, func(a TodoAgent) bool {
+			return a.MachineID == string(ss.MachineID) && a.SessionID == string(ss.SessionID) && a.ReleasedAt == nil && a.DismissedAt == nil
+		}) {
+			return nil, true
+		}
+		list, _, complete, err := h.s.sessionsMutedWithCompleteness(ctx, string(ss.MachineID))
+		return list, complete && err == nil
+	}
+	return h.s.taskAgents(ctx, t), true
 }
 
 func (s *Service) beginPersonalStage(ctx context.Context, t Todo, p *assistantwire.RolePipeline, device string) (*assistantwire.RolePipeline, error) {

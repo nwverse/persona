@@ -45,6 +45,8 @@ type taskFacts struct {
 	Reworking bool
 	// SessionActive says a session bound to the pipeline's current stage is actively working now.
 	SessionActive bool
+	// SessionUnknown records an unavailable read of the bound stage session.
+	SessionUnknown bool
 	// ReceiptMissing is a positive observation of the current bound worker.
 	ReceiptMissing bool
 	receiptUnknown bool

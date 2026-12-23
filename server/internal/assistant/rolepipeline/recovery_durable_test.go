@@ -536,6 +536,18 @@ func TestRecoveryUnknownAttemptNeverClaimsSuccess(t *testing.T) {
 		if waiting.Delivery == nil {
 			t.Fatal("ambiguous start dropped")
 		}
+		if !legacy {
+			// Expiry on the manager's clock does not prove absence on the
+			// computer. No transport rotation or replay is allowed yet.
+			if err := ReconcileDelivery(ctx, h, waiting, now.Add(proto.StartIdempotencyKeep+time.Minute), &dispatchTestHost{}); err != nil {
+				t.Fatal(err)
+			}
+			unknown, _ := store.load()
+			if unknown.Delivery == nil || unknown.Delivery.StartKey != "" || !unknown.RecoveryOps[0].Pending || !unknown.RecoveryOps[0].CompletedAt.IsZero() {
+				t.Fatalf("unknown start lost its pending attempt: %+v", unknown)
+			}
+			continue
+		}
 		safe = true
 		if err := ReconcileDelivery(ctx, h, waiting, now.Add(proto.StartIdempotencyKeep+time.Minute), &dispatchTestHost{}); err != nil {
 			t.Fatal(err)

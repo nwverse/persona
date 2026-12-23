@@ -115,7 +115,6 @@ func reopenParallel(p *assistantwire.RolePipeline, now time.Time) {
 	EnterParallelStage(p, p.Current)
 	for i := range stage.VerifySeats {
 		stage.VerifySeats[i].StartKey = proto.NewStartIdempotencyKey(now)
-		stage.VerifySeats[i].StartedAt = now.UTC().Truncate(time.Microsecond)
 	}
 }
 
@@ -167,13 +166,16 @@ func checkReceiptRequest(p *assistantwire.RolePipeline, in assistantwire.RolePip
 		return ErrConflict
 	}
 	index := in.Receipt.StageIndex
-	if in.SeatStartKey != "" {
-		seat := findSeat(p, index, in.Receipt.SeatRole)
-		if seat == nil || seat.StartKey != in.SeatStartKey || !ParallelStageActive(p, index) {
+	if in.Receipt.SeatRole != "" || in.SeatStartKey != "" || parallelStageOf(p) {
+		if !ParallelStageActive(p, index) || in.ExpectedRevision == 0 && in.SeatStartKey == "" {
 			return ErrConflict
 		}
-	} else if in.ExpectedRevision == 0 && (in.Receipt.SeatRole != "" || index >= 0 && index < len(p.Stages) && len(p.Stages[index].ParallelRoles) != 0) {
-		return ErrConflict
+	}
+	if in.SeatStartKey != "" {
+		seat := findSeat(p, index, in.Receipt.SeatRole)
+		if seat == nil || seat.StartKey != in.SeatStartKey {
+			return ErrConflict
+		}
 	}
 	return nil
 }
@@ -203,7 +205,7 @@ func applyReceiptRequest(ctx context.Context, h RouteHost, id string, in assista
 		} else if !sameParallelReceiptSeat(initial, p, in.Receipt.SeatRole) {
 			return nil, empty, ErrConflict
 		}
-		saved, decision, err := h.ApplyReceipt(ctx, id, in.Receipt, p.Revision, now)
+		saved, decision, err := h.ApplyReceipt(ctx, id, in.Receipt, p, now)
 		if !errors.Is(err, ErrConflict) || in.SeatStartKey == "" || in.ExpectedRevision != 0 {
 			return saved, decision, err
 		}
@@ -268,38 +270,27 @@ func SeatFailed(p *assistantwire.RolePipeline, index int, role assistantwire.Col
 // SettleSeats reduces the current parallel stage once every seat has a terminal state. It reports false while the
 // group still waits or when the current stage is not a parallel verification stage.
 func SettleSeats(p *assistantwire.RolePipeline, now time.Time) (assistantwire.RolePipelineDecision, bool) {
-	if p == nil || (p.State != assistantwire.RolePipelineRunning && p.State != assistantwire.RolePipelineStateRework) ||
-		p.Current < 0 || p.Current >= len(p.Stages) {
+	if p == nil || !ParallelStageActive(p, p.Current) {
 		return assistantwire.RolePipelineDecision{}, false
 	}
 	st := &p.Stages[p.Current]
-	if len(st.ParallelRoles) == 0 {
-		return assistantwire.RolePipelineDecision{}, false
-	}
 	return settleParallel(p, st, now)
 }
 
 // ExpireSeats marks every pending or running seat started at least timeout ago as failed, then reduces the stage
 // when no seat remains outstanding. It reports whether the document changed.
 func ExpireSeats(p *assistantwire.RolePipeline, now time.Time, timeout time.Duration) (assistantwire.RolePipelineDecision, bool) {
-	if p == nil || (p.State != assistantwire.RolePipelineRunning && p.State != assistantwire.RolePipelineStateRework) ||
-		p.Current < 0 || p.Current >= len(p.Stages) {
+	if p == nil || !ParallelStageActive(p, p.Current) {
 		return assistantwire.RolePipelineDecision{}, false
 	}
 	st := &p.Stages[p.Current]
-	if len(st.ParallelRoles) == 0 {
-		return assistantwire.RolePipelineDecision{}, false
-	}
 	changed := false
 	for i := range st.VerifySeats {
 		seat := &st.VerifySeats[i]
 		if seat.State != assistantwire.RolePipelineSeatStatePending && seat.State != assistantwire.RolePipelineSeatStateRunning {
 			continue
 		}
-		started := seat.StartedAt
-		if started.IsZero() {
-			started = p.UpdatedAt
-		}
+		started := seatTimeoutStart(*seat, p.UpdatedAt)
 		if started.IsZero() || now.Sub(started) < timeout {
 			continue
 		}
@@ -394,6 +385,11 @@ func MergeVerifyRework(seats []assistantwire.RolePipelineVerifySeat) ([]string, 
 // a failure without changes degrades to needs_user.
 func decideParallel(p *assistantwire.RolePipeline, st *assistantwire.RolePipelineStage, in assistantwire.RolePipelineReceipt, now time.Time) (assistantwire.RolePipelineDecision, error) {
 	decision := assistantwire.RolePipelineDecision{NextStage: p.Current, State: p.State}
+	// Revision and start-key callers share this last guard on the document
+	// whose revision will protect the write, including after a CAS retry.
+	if !ParallelStageActive(p, in.StageIndex) {
+		return decision, ErrConflict
+	}
 	in.Head = strings.ToLower(strings.TrimSpace(in.Head))
 	in.ArtifactRef = strings.TrimSpace(in.ArtifactRef)
 	in.Summary = strings.TrimSpace(in.Summary)
@@ -729,8 +725,20 @@ func Update(load func() (*assistantwire.RolePipeline, error),
 
 const casAttempts = 16
 
-// NextSeatDeadline returns the earliest timeout deadline among the active stage's outstanding seats. A pending
-// seat without StartedAt (persisted before its start was recorded) counts from the document's last update.
+// The key survives a task wait. A reserved seat does not spend its execution
+// timeout before it can launch. Legacy seats without keys use the last update.
+func seatTimeoutStart(seat assistantwire.RolePipelineVerifySeat, updated time.Time) time.Time {
+	if seat.State == assistantwire.RolePipelineSeatStatePending && seat.StartKey != "" && seat.SessionID == "" &&
+		(seat.MachineID == "" || seat.StartedAt.IsZero()) {
+		return time.Time{}
+	}
+	if !seat.StartedAt.IsZero() {
+		return seat.StartedAt
+	}
+	return updated
+}
+
+// NextSeatDeadline returns the earliest active deadline for an outstanding seat.
 func NextSeatDeadline(p *assistantwire.RolePipeline, stageIndex int, timeout time.Duration) (time.Time, bool) {
 	if !ParallelStageActive(p, stageIndex) {
 		return time.Time{}, false
@@ -740,10 +748,7 @@ func NextSeatDeadline(p *assistantwire.RolePipeline, stageIndex int, timeout tim
 		if seat.State != assistantwire.RolePipelineSeatStatePending && seat.State != assistantwire.RolePipelineSeatStateRunning {
 			continue
 		}
-		started := seat.StartedAt
-		if started.IsZero() {
-			started = p.UpdatedAt
-		}
+		started := seatTimeoutStart(seat, p.UpdatedAt)
 		if started.IsZero() {
 			continue
 		}

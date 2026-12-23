@@ -26,6 +26,10 @@ import (
 	"time"
 )
 
+func (s *Service) applyRolePipelineReceipt(ctx context.Context, todoID string, in assistantwire.RolePipelineReceipt, expected int64, now time.Time) (*assistantwire.RolePipeline, assistantwire.RolePipelineDecision, error) {
+	return rolepipeline.ApplyPipelineReceipt(ctx, s.rolePipelineManagerHost(), todoID, in, expected, now)
+}
+
 // testModelRoles are the live worker roles pipeline tests start from. They live in /model-roles, the one source
 // (docs/assistant/collaboration-roles.md), and carry real launchers rather than bare runtimes.
 func testModelRoles() map[string]assistantwire.ModelTier {

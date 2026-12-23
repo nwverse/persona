@@ -216,7 +216,7 @@ func SendReceiptNudge(ctx context.Context, h DeliveryHost, p *assistantwire.Role
 	if !ok || ss.SessionID == "" || ss.MachineID == "" {
 		return fmt.Errorf("%w: %s", ErrInvalid, "the current stage has no bound session to remind")
 	}
-	if err := sendReceiptReminder(ctx, h, cur, ss, cur.ReceiptNudge, lang); err != nil {
+	if _, err := sendReceiptReminder(ctx, h, cur, ss, cur.ReceiptNudge, lang, assistantwire.DeviceSessionSend); err != nil {
 		return err
 	}
 	updated := false
@@ -419,25 +419,29 @@ func ScheduleReceiptNudge(ctx context.Context, h DeliveryHost, p *assistantwire.
 	})
 }
 
-func sendReceiptReminder(ctx context.Context, h DeliveryHost, cur *assistantwire.RolePipeline, ss assistantwire.RolePipelineStageSession, n *assistantwire.RolePipelineReceiptNudge, lang string) error {
+func sendReceiptReminder(ctx context.Context, h DeliveryHost, cur *assistantwire.RolePipeline, ss assistantwire.RolePipelineStageSession, n *assistantwire.RolePipelineReceiptNudge, lang, method string) (bool, error) {
 	text := ReceiptNudgeMessage(cur, n, lang)
 	sendCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
 	var reply struct {
-		OK     bool `json:"ok"`
-		Queued bool `json:"queued"`
-		Waits  bool `json:"waits_on_computer"`
+		OK      bool `json:"ok"`
+		Queued  bool `json:"queued"`
+		Waits   bool `json:"waits_on_computer"`
+		Compact bool `json:"compact_after_turn"`
 	}
-	err := h.Call(sendCtx, string(ss.MachineID), assistantwire.DeviceSessionSend, map[string]any{
+	err := h.Call(sendCtx, string(ss.MachineID), method, map[string]any{
 		"session_id": string(ss.SessionID), "client_msg_id": n.LastKey, "text": text,
 	}, &reply)
 	if err != nil {
-		return err
+		return false, err
 	}
-	if !reply.OK && !reply.Queued && !reply.Waits {
-		return errors.New("the computer did not accept the stage reminder")
+	if reply.Queued || reply.Waits || reply.Compact {
+		return false, nil
 	}
-	return nil
+	if !reply.OK {
+		return false, errors.New("the computer did not accept the stage reminder")
+	}
+	return true, nil
 }
 
 func stageActiveState(p *assistantwire.RolePipeline) assistantwire.RolePipelineState {

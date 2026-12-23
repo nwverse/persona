@@ -83,3 +83,59 @@ func TestPipelineSupervisorHandoffIdentifiesTaskAndStageWithoutNote(t *testing.T
 		}
 	}
 }
+
+func TestPipelineSupervisorHandoffPreservesExactRequestKeys(t *testing.T) {
+	const id = "task_handoff"
+	now := time.Now().UTC()
+	doc, err := json.Marshal(blockedPipeline(t, id, now))
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := newRoleStore([]db.TodoRow{{ID: id, Title: "Plan the trip", Origin: "conv1", CreatedAt: now.Add(-time.Hour), UpdatedAt: now}}, nil, map[string][]byte{id: doc})
+	st.supRows = []db.TodoSupervisionRow{{TodoID: id, Supervisor: "conv1", Reviews: json.RawMessage("[]"), UpdatedAt: now}}
+	on, off := true, false
+	if err := st.PutSetting(t.Context(), "assistant", assistant.Settings{
+		MachineID: "server", Main: "conv1", CollaborationRoles: &on, PromptDirect: &off, AutoSupervisionMode: "all",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	hub := newHandoffHub(true)
+	svc := assistant.New(assistant.Options{Hub: hub, Store: func() assistant.Store { return st }, Logf: func(string, ...any) {}, Modules: kernel.Builtin(), ID: "assistant"})
+	prefix := strings.Repeat("h", 220)
+	cases := []struct{ key, note string }{
+		{"take over", "Check departure times"},
+		{"take  over", "Confirm the hotel"},
+		{prefix + "a", "Compare train fares"},
+		{prefix + "b", "Verify museum hours"},
+	}
+	seen := make(map[string]bool)
+	for i, tc := range cases {
+		raw, err := json.Marshal(assistantwire.RolePipelineRecoverRequest{
+			Action: assistantwire.RolePipelineRecoveryActionHandoffSupervisor, IdempotencyKey: tc.key, Note: tc.note,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, replay := range []bool{false, true} {
+			rec := recoverPost(t, svc, id, string(raw))
+			var out assistantwire.RolePipelineResponse
+			if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || rec.Code != http.StatusOK || out.Replayed != replay || out.Pipeline == nil || len(out.Pipeline.RecoveryOps) != i+1 {
+				t.Fatalf("request %d replay=%v: %d %s", i, replay, rec.Code, rec.Body)
+			}
+			op := out.Pipeline.RecoveryOps[i]
+			if op.Key != tc.key || op.Note != tc.note || op.Pending || op.DeliveredSession != "conv1" || op.DeliveredAt.IsZero() {
+				t.Fatalf("wrong persisted receipt: %+v", op)
+			}
+			sent := hub.sentToSupervisor()
+			if len(sent) != i+1 {
+				t.Fatalf("request %d replay=%v: got %d deliveries", i, replay, len(sent))
+			}
+			msg := sent[i]
+			if msg.SessionID != "conv1" || msg.OnceID == "" || prompts.RelayMessageID(msg.Text) != msg.OnceID ||
+				!strings.Contains(agentdelivery.RelayWords(msg.Text), tc.note) || seen[msg.OnceID] != replay {
+				t.Fatalf("request %d replay=%v: wrong supervisor delivery %+v", i, replay, msg)
+			}
+			seen[msg.OnceID] = true
+		}
+	}
+}

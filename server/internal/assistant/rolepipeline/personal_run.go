@@ -217,10 +217,7 @@ func HotSwapPersonal(p *assistantwire.RolePipeline, idx int, from assistantwire.
 		stage.PersonalAgent.SessionKey = key
 	}
 	p.PersonalTurn = &assistantwire.RolePersonalTurn{}
-	p.HotSwaps = append(p.HotSwaps, assistantwire.RolePipelineHotSwap{StageIndex: idx, FromRole: from, ToRole: in.Role, At: now,
+	recordHotSwap(p, assistantwire.RolePipelineHotSwap{StageIndex: idx, FromRole: from, ToRole: in.Role, At: now,
 		Reason: textfmt.Clip(strings.TrimSpace(in.Reason), 300), RequestKey: key})
-	if len(p.HotSwaps) > 20 {
-		p.HotSwaps = p.HotSwaps[len(p.HotSwaps)-20:]
-	}
 	return nil
 }

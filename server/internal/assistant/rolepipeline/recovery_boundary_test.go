@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -389,15 +390,15 @@ func TestRouteHostTaskFactsUsesBoundSessionAndStrictWorkingState(t *testing.T) {
 		TaskFactsFn: func(context.Context, string) TaskFacts {
 			return TaskFacts{Lang: "en"}
 		},
-		AgentsFn: func(context.Context, string) []proto.Session {
-			return []proto.Session{{MachineID: "box", SessionID: "s1", State: proto.StateWorking}}
+		SessionsFn: func(context.Context, string, *assistantwire.RolePipeline) ([]proto.Session, bool) {
+			return []proto.Session{{MachineID: "box", SessionID: "s1", State: proto.StateWorking}}, true
 		},
 	}
 	if f := h.TaskFacts(context.Background(), "t1"); !f.SessionActive {
 		t.Fatal("bound working session not reflected in recovery task facts")
 	}
-	h.AgentsFn = func(context.Context, string) []proto.Session {
-		return []proto.Session{{MachineID: "box", SessionID: "s1", State: proto.StateNeedsYou}}
+	h.SessionsFn = func(context.Context, string, *assistantwire.RolePipeline) ([]proto.Session, bool) {
+		return []proto.Session{{MachineID: "box", SessionID: "s1", State: proto.StateNeedsYou}}, true
 	}
 	if f := h.TaskFacts(context.Background(), "t1"); f.SessionActive {
 		t.Fatal("session waiting for the user counted as active working")
@@ -505,6 +506,89 @@ func TestAttentionOpenDecisionBeatsSupervisorHandoff(t *testing.T) {
 	for _, action := range decision.SuggestedActions {
 		if err := recoveryActionAllowed(p, action, facts, "en"); err != nil {
 			t.Fatalf("suggested action %s refused: %v", action, err)
+		}
+	}
+}
+
+func TestHotSwapRetrySurvivesFutureStageHistoryTrimming(t *testing.T) {
+	ctx, now := t.Context(), time.Now().UTC()
+	p := stoppedStagePipeline(t, now.Add(-time.Minute))
+	p.StageSessions[0].Agent, p.StageSessions[0].ReadOnly = "claude", true
+	store := newTestCASStore(p)
+	if _, err := store.save(p, 0, now); err != nil {
+		t.Fatal(err)
+	}
+	var messages []string
+	delivery := &deliveryFixture{testCASStore: store, call: func(method string, params, out any) error {
+		if method != assistantwire.DeviceSessionSend {
+			t.Fatalf("unexpected dispatch method %s", method)
+		}
+		body := params.(map[string]any)
+		if body["session_id"] != "s1" || body["client_msg_id"] == "" {
+			t.Fatalf("missing delivery identity: %+v", body)
+		}
+		messages = append(messages, body["text"].(string))
+		return json.Unmarshal([]byte(`{"ok":true}`), out)
+	}}
+	manager := &dispatchTestHost{
+		active: true, agent: "claude", session: "s1",
+		resolved: assistantwire.ResolvedLaunchWire{Machine: "box", Runtime: "claude", Capability: "readonly", Workdir: "/non-git"},
+		ManagerHost: &managerHostAdapter{
+			OnFn:       func(context.Context) bool { return true },
+			LangFn:     func(context.Context) string { return "en" },
+			TitleFn:    func(string) string { return "Investigation" },
+			NotesFn:    func(string) string { return "" },
+			DeliveryFn: func(string) DeliveryHost { return delivery },
+			UnknownFn:  func(error) bool { return false },
+		},
+	}
+	unavailable := errors.New("worker unavailable")
+	attempts := 0
+	host := &routeHostAdapter{
+		LoadFn:               func(context.Context, string) (*assistantwire.RolePipeline, error) { return store.load() },
+		SaveFn:               delivery.Save,
+		LangFn:               func(context.Context) string { return "en" },
+		TaskFactsFn:          func(context.Context, string) TaskFacts { return TaskFacts{} },
+		CollaborationRolesFn: func(context.Context) []assistantwire.CollaborationRole { return rulesTestRoles() },
+		DispatchFn: func(ctx context.Context, id string, doc *assistantwire.RolePipeline) error {
+			attempts++
+			if attempts == 1 {
+				return unavailable
+			}
+			return DispatchStage(ctx, manager, id, doc)
+		},
+	}
+	current := assistantwire.RolePipelineHotSwapRequest{StageIndex: 0, Role: "@review", Reason: "Check the original evidence", IdempotencyKey: "current", ExpectedRevision: 1}
+	if _, err := HotSwap(ctx, host, "t1", current, now); !errors.Is(err, unavailable) {
+		t.Fatalf("first handoff: %v", err)
+	}
+	stored, _ := store.load()
+	if len(stored.HotSwaps) != 1 || stored.HotSwaps[0].HandoffSent || stored.Delivery != nil {
+		t.Fatalf("lost failed dispatch: %+v", stored)
+	}
+	original := stored.HotSwaps[0]
+	for i := range 24 {
+		role := assistantwire.CollaborationRoleSlug("@codeinsight")
+		if i%2 != 0 {
+			role = "@review"
+		}
+		future := assistantwire.RolePipelineHotSwapRequest{StageIndex: 2, Role: role, Reason: "Future assignment", IdempotencyKey: "future-" + strconv.Itoa(i)}
+		if _, err := HotSwap(ctx, host, "t1", future, now.Add(time.Duration(i+1)*time.Microsecond)); err != nil {
+			t.Fatalf("future swap %d: %v", i, err)
+		}
+	}
+	before, _ := store.load()
+	if len(before.HotSwaps) != 21 || before.HotSwaps[0] != original || attempts != 1 || len(messages) != 0 {
+		t.Fatalf("outstanding current handoff was displaced: %+v", before.HotSwaps)
+	}
+	original.HandoffSent = true
+	for range 2 {
+		got, err := HotSwap(ctx, host, "t1", current, now.Add(time.Second))
+		if err != nil || got.Delivery != nil || len(got.HotSwaps) != 21 || got.HotSwaps[0] != original || got.HotSwaps[20].HandoffSent {
+			t.Fatalf("replayed handoff: %+v, %v", got, err)
+		}
+		if attempts != 2 || len(messages) != 1 || !strings.Contains(messages[0], current.Reason) || strings.Contains(messages[0], "Future assignment") {
+			t.Fatalf("attempts=%d handoff messages=%q", attempts, messages)
 		}
 	}
 }

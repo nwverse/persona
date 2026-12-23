@@ -279,8 +279,15 @@ type RoleStageDelivery struct {
 	Previous   RolePipelineSessionID     `json:"previous,omitempty"`
 	// StartFrom pins the checkout and authority source from which to rebuild a
 	// worker launch. A legacy claim without this input is observation-only.
-	StartFrom        *RolePipelineStageSession `json:"start_from,omitempty"`
+	StartFrom           *RolePipelineStageSession `json:"start_from,omitempty"`
+	WorkspaceLeaseUntil time.Time                 `json:"workspace_lease_until,omitzero"`
+	WorkspaceReadyAt    time.Time                 `json:"workspace_ready_at,omitzero"`
+	// Key is the stable operation identity. StartKey overrides the node
+	// request key only after that node proves the old request did not run.
+	StartKey         proto.StartIdempotencyKey `json:"start_key,omitempty"`
 	StartAttemptedAt time.Time                 `json:"start_attempted_at,omitzero"`
+	// DecisionSendPending means a decision continuation has not submitted its send.
+	DecisionSendPending bool `json:"decision_send_pending,omitempty"`
 }
 
 // RolePipelineReceiptNudge tracks the bounded, idempotent automatic reminder for a stage that stopped without a
@@ -316,6 +323,7 @@ type RolePipelineRecoveryOp struct {
 	DecisionResume bool      `json:"decision_resume,omitempty"`
 	NudgeAttempts  int       `json:"nudge_attempts,omitempty"`
 	NudgeRetryAt   time.Time `json:"nudge_retry_at,omitzero"`
+	NudgeSubmitted bool      `json:"nudge_submitted,omitempty"`
 	// Target binding: the document identity and stage the operation was applied to, so a pending operation is never
 	// resumed against a task that has since advanced or a new document.
 	DocCreatedAt    time.Time             `json:"doc_created_at,omitzero"`

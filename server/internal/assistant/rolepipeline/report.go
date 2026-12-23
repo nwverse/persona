@@ -104,7 +104,7 @@ func HandleReport(ctx context.Context, h PersonalHost, machine, session, kind, h
 }
 
 func matchesFinalReport(p *assistantwire.RolePipeline, in assistantwire.RolePipelineReceipt) bool {
-	if p == nil || p.State != assistantwire.RolePipelinePendingReview || !FinalPassed(p) || len(p.Attempts) == 0 ||
+	if p == nil || p.HandedOffToSupervisor || !p.ArchivedAt.IsZero() || p.State != assistantwire.RolePipelinePendingReview || !FinalPassed(p) || len(p.Attempts) == 0 ||
 		in.StageIndex != p.Current || in.Kind != assistantwire.RoleReceiptDone || p.Stages[p.Current].PersonalAgent != nil {
 		return false
 	}

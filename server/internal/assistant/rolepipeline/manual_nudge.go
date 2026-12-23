@@ -6,6 +6,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // A pending manual reminder owns its message key. Automatic timers must
@@ -60,14 +61,14 @@ func manualNudgeAllowed(p *assistantwire.RolePipeline, facts TaskFacts) bool {
 }
 
 // Charge each attempt before the RPC so a restart cannot bypass backoff.
-// A changed target or an observed non-idle worker ends the operation. Only
-// transient failures keep the key for the next bounded retry.
+// Before submission a non-idle worker refuses the reminder. After submission,
+// the same key can still be checked while the worker is processing it.
 func prepareManualNudge(p *assistantwire.RolePipeline, op *assistantwire.RolePipelineRecoveryOp, facts TaskFacts, now time.Time) error {
 	op.ClaimedAt, op.ClaimUntil = time.Time{}, time.Time{}
 	if recoveryTargetMatches(p, *op) && op.NudgeAttempts < receiptNudgeAttemptsMax {
 		op.NudgeAttempts++
 		op.NudgeRetryAt = now.Add(ReceiptNudgeDelay * time.Duration(op.NudgeAttempts))
-		if manualNudgeAllowed(p, facts) {
+		if op.NudgeSubmitted || manualNudgeAllowed(p, facts) {
 			return nil
 		}
 		if (facts.ReadFailed || facts.receiptUnknown && !factsBlockAuto(facts)) && op.NudgeAttempts < receiptNudgeAttemptsMax {
@@ -116,8 +117,29 @@ func sendManualReceiptNudge(ctx context.Context, h DeliveryHost, op assistantwir
 	if err != nil {
 		return err
 	}
-	if !h.On(ctx) || manualNudgeClaim(p, op, now) == nil {
+	claim := manualNudgeClaim(p, op, now)
+	if !h.On(ctx) || claim == nil {
 		return errRecoveryStale
+	}
+	method := assistantwire.DeviceSessionSend
+	if op.NudgeSubmitted {
+		read, cancel := context.WithTimeout(ctx, 8*time.Second)
+		var echo proto.SessionEchoStatus
+		err := h.Call(read, string(op.MachineID), proto.MethodSessionEchoStatus, proto.SessionEchoParams{
+			SessionID: wireids.SessionID(op.SessionID), ClientMsgID: wireids.ClientMsgID(op.EffectKey),
+		}, &echo)
+		cancel()
+		if err != nil {
+			return err
+		}
+		switch echo.State {
+		case proto.EchoSeen:
+			return settleManualNudge(ctx, h, op, now)
+		case proto.EchoKnownUnseen:
+			method = proto.MethodSessionSendUnseen
+		default:
+			return recoveryInProgressErr(lang)
+		}
 	}
 	source, ok := h.(SessionSource)
 	if !ok {
@@ -138,14 +160,30 @@ func sendManualReceiptNudge(ctx context.Context, h DeliveryHost, op assistantwir
 	if err != nil {
 		return err
 	}
-	if !h.On(ctx) || manualNudgeClaim(p, op, now) == nil {
+	claim = manualNudgeClaim(p, op, now)
+	if !h.On(ctx) || claim == nil {
 		return errRecoveryStale
 	}
 	ss, _ := StageSessionFor(p, p.Current)
-	if err := sendReceiptReminder(ctx, h, p, ss, manualReminder(op, now), lang); err != nil {
+	if !op.NudgeSubmitted {
+		claim.NudgeSubmitted = true
+		p, err = h.Save(ctx, p, p.Revision, now)
+		if err != nil {
+			return err
+		}
+	}
+	delivered, err := sendReceiptReminder(ctx, h, p, ss, manualReminder(op, now), lang, method)
+	if err != nil {
 		return err
 	}
-	_, _, err = Update(
+	if !delivered {
+		return recoveryInProgressErr(lang)
+	}
+	return settleManualNudge(ctx, h, op, now)
+}
+
+func settleManualNudge(ctx context.Context, h DeliveryHost, op assistantwire.RolePipelineRecoveryOp, now time.Time) error {
+	_, _, err := Update(
 		func() (*assistantwire.RolePipeline, error) { return h.Load(ctx) },
 		func(next *assistantwire.RolePipeline, expected int64, at time.Time) (*assistantwire.RolePipeline, error) {
 			return h.Save(ctx, next, expected, at)
