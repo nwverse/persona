@@ -8,9 +8,13 @@ import (
 
 // todoStateVersion names the rows a TodoStateRow is read from: the transaction that wrote each of the three and where it
 // stands (xmin, ctid). Postgres never changes a row in place: every UPDATE, by whatever program, writes a new version of
-// it, also one that sets what was there, and a rolled-back one leaves the old version as it was. The server's start is in
-// it because a database restored to an earlier moment hands out the same transaction numbers again, after a restart.
-const todoStateVersion = `concat((SELECT extract(epoch FROM pg_postmaster_start_time())),
+// it, also one that sets what was there, and a rolled-back one leaves the old version as it was. A transaction number
+// is used again only after the server went back in time. A server restored to an earlier moment has been started anew. One
+// that recovered from a crash may have lost its last commits (with synchronous_commit off); its first process then goes
+// on, but it starts the others anew, the checkpointer among them. So both starts are in the version. A role that may not
+// see the server's own processes gets the first alone.
+const todoStateVersion = `concat((SELECT extract(epoch FROM pg_postmaster_start_time())), ',',
+	(SELECT extract(epoch FROM min(backend_start)) FROM pg_stat_activity WHERE backend_type = 'checkpointer'),
 	';', t.xmin, t.ctid, ';', s.xmin, s.ctid, ';', r.xmin, r.ctid)`
 
 // What a task's review ledger weighs is the time of reading a TodoStateRow: to take its last review Postgres unpacks all

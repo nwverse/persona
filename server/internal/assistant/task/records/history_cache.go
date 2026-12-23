@@ -10,14 +10,15 @@ import (
 
 // What is kept of closed tasks' details and of their briefs, by the size of the documents in the database; decoded they
 // take about as much memory. The to-do list reads all of them at each build, so what does not fit is read again for each
-// (docs/assistant/todos.md, "Older closed tasks").
+// (docs/assistant/todos.md, "Older closed tasks"). To-dos' saved states have as much room again as the briefs (States).
 const (
 	todoHistoryBytes  = 32 << 20
 	briefHistoryBytes = 8 << 20
 )
 
-// historyCache keeps the closed records' details that were read, decoded and never written to: a record that is written
-// moves into the live book, which wins over what is kept here. When they do not all fit, those read last stay; a read
+// historyCache keeps records as they were read, for as long as they hold: a closed record's details until it is written,
+// when it moves into the live book, which wins over what is kept here, and a to-do's state until the database says that
+// it changed. When they do not all fit, those read last stay; a read
 // of more than fits keeps as much of it as there is room for and leaves what it used itself alone, so the same large
 // read finds the same part here the next time.
 type historyCache[T any] struct {
@@ -123,7 +124,7 @@ func (h *historyCache[T]) cached(id string) *T {
 	return k.value
 }
 
-// drop lets go of a record that moved into the live book.
+// drop lets go of a record that no longer holds.
 func (h *historyCache[T]) drop(id string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()

@@ -3,6 +3,7 @@ package records
 import (
 	"context"
 	"sync"
+	"time"
 	"unsafe"
 
 	"github.com/nwverse/persona/server/internal/db"
@@ -24,6 +25,17 @@ var _ todoStateChanges = (*db.DB)(nil)
 type todoState struct {
 	version string
 	row     db.TodoStateRow
+}
+
+// size is about how much memory the kept state takes: its fields, the times they point to and its texts.
+func (s *todoState) size() int {
+	r, l := &s.row.State, &s.row.Legacy
+	n := int(unsafe.Sizeof(*s) + unsafe.Sizeof(keptRecord[todoState]{}) + 5*unsafe.Sizeof(time.Time{}))
+	for _, text := range []string{s.version, s.row.SupervisionState, r.Lifecycle, r.CloseReason, r.ExecutionState, r.AskID,
+		r.WaitActor, r.WaitSource, r.WaitReference, r.Wake, l.DoneBy, l.DoneReason, l.StartError} {
+		n += len(text)
+	}
+	return n + len(s.row.SupervisionReview) + len(s.row.SupervisionWait) + len(s.row.LegacyAsk)
 }
 
 // States are the states of ids, as st.ListTodoStates answers them: a to-do that is not there is left out. Every call asks
@@ -60,7 +72,7 @@ func States[T any](ctx context.Context, mu *sync.RWMutex, history **TodoHistory[
 		h.states.drop(id)
 		if version != "" {
 			keep[id] = &todoState{version, row}
-			sizes[id] = int(unsafe.Sizeof(row)) + len(version) + len(row.SupervisionReview) + len(row.SupervisionWait) + len(row.LegacyAsk)
+			sizes[id] = keep[id].size()
 		}
 	}
 	for id := range kept {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
 	"strings"
@@ -120,4 +121,67 @@ func TestStatesWithoutVersions(t *testing.T) {
 			t.Errorf("%d reads, want 2", table.plain)
 		}
 	}
+}
+
+// Lists read at the same time while tasks change, and there is not room for all of them: each list is what the table held
+// when it was asked, whatever another one keeps meanwhile.
+func TestStatesOfListsAtTheSameTime(t *testing.T) {
+	ids := make([]string, 40)
+	table := &stateTable{versions: map[string]string{}}
+	for i := range ids {
+		ids[i] = fmt.Sprint("todo_", i)
+		table.versions[ids[i]] = "0"
+	}
+	room := 10 * (&todoState{version: "0", row: table.row(ids[0])}).size() // for a quarter of them
+	h, mu := &TodoHistory[int]{states: historyCache[todoState]{limit: room}}, &sync.RWMutex{}
+	reader := &busyTable{table: table}
+	var wg sync.WaitGroup
+	for g := range 8 {
+		wg.Go(func() {
+			for n := range 60 {
+				reader.write(ids[(g*7+n)%len(ids)], fmt.Sprint(g, "-", n))
+				var asked map[string]string
+				got, err := States(context.WithValue(t.Context(), askedKey{}, &asked), mu, &h, reader, ids)
+				if err != nil || len(got) != len(ids) {
+					t.Errorf("%d states, %v", len(got), err)
+					return
+				}
+				for id, row := range got {
+					if row.SupervisionState != asked[id] {
+						t.Errorf("%s is %q, the table held %q", id, row.SupervisionState, asked[id])
+						return
+					}
+				}
+			}
+		})
+	}
+	wg.Wait()
+	if h.states.bytes > room {
+		t.Errorf("%d bytes are kept, more than the %d there is room for", h.states.bytes, room)
+	}
+}
+
+type askedKey struct{}
+
+// busyTable is a table that is written while it is read; it tells each read what it held then.
+type busyTable struct {
+	mu    sync.Mutex
+	table *stateTable
+}
+
+func (b *busyTable) write(id, version string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.table.versions[id] = version
+}
+
+func (b *busyTable) ListTodoStates(context.Context, []string) (map[string]db.TodoStateRow, error) {
+	return nil, errors.New("every state was read")
+}
+
+func (b *busyTable) ListTodoStateChanges(ctx context.Context, ids []string, known map[string]string) (map[string]db.TodoStateRow, map[string]string, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	*ctx.Value(askedKey{}).(*map[string]string) = maps.Clone(b.table.versions)
+	return b.table.ListTodoStateChanges(ctx, ids, known)
 }

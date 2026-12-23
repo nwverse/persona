@@ -132,6 +132,15 @@ func TestKeptStatesFollowTheDatabase(t *testing.T) {
 	exec(`UPDATE settings SET value = '{"todo_2":{"asked_at":"2026-12-22T09:00:00Z"}}' WHERE key = 'assistant.acceptance'`)
 	check("the decision asked again", 1)
 
+	// A version names the run of the server it is of, by when its first process and its checkpointer started.
+	var run string
+	must(other.QueryRow(ctx, `SELECT concat(extract(epoch FROM pg_postmaster_start_time()), ',', (SELECT extract(epoch FROM backend_start) FROM pg_stat_activity WHERE backend_type = 'checkpointer'), ';')`).Scan(&run))
+	_, versions, err := d.ListTodoStateChanges(ctx, ids, nil)
+	must(err)
+	if v := versions["todo_1"]; !strings.HasPrefix(v, run) || strings.HasSuffix(run, ",;") || versions["todo_2"] != "" {
+		t.Errorf("versions %q and %q in run %q", v, versions["todo_2"], run)
+	}
+
 	// Rewriting the table moves its rows; what is kept of a moved one is read again, not wrong.
 	exec(`VACUUM FULL todos`)
 	check("after moving the rows", anyNumber)
