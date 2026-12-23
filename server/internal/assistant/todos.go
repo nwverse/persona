@@ -723,9 +723,6 @@ func (s *Service) removeTodoCheckedOpts(ctx context.Context, id string, check fu
 			return err
 		}
 	}
-	// The pipeline goes with its to-do; best effort, so a missing pipeline row never blocks the deletion.
-	s.deleteRolePipeline(ctx, id)
-
 	var goneSnap *Todo
 	s.todos.mu.Lock()
 	if cur, ok := s.todos.todos[id]; ok {
@@ -751,6 +748,8 @@ func (s *Service) removeTodoCheckedOpts(ctx context.Context, id string, check fu
 		delete(s.todos.todos, id)
 	}
 	s.todos.mu.Unlock()
+	// Remove the row before dropping its pipeline so an in-flight projection cannot refill the cache.
+	s.deleteRolePipeline(ctx, id)
 	s.todos.writing.Unlock()
 
 	if goneSnap != nil {
@@ -1456,7 +1455,7 @@ func (s *Service) todoRoutes() {
 						// client has to parse; it does not silently create a second, smaller set of board totals.
 						board = s.todoBoardOf(ctx, list, p, directions, todoBoardOptions{foldChildren: prefs.FoldChildren, listCounts: &counts})
 						board.Due = duegroups.Board(p.facts, func(i int) bool { section, _ := classifyBoardSection(list[i]); return isBoardOpenSection(section) }, s.todoViewNow(), zoneOf(cfg.Timezone))
-						if revision.rows == s.trevision.writes.Load() {
+						if p.taskListErr == nil && revision.rows == s.trevision.writes.Load() {
 							countRevision = s.todoCountRevision(revision.rows, cfg, board.Counts)
 						}
 					}
@@ -1502,7 +1501,7 @@ func (s *Service) todoRoutes() {
 				writeTodoPage(w, list, p, sharedBlockers, limit, after, fields)
 				return
 			}
-			if !isExtension && !filtered && categoriesRead {
+			if !isExtension && !filtered && categoriesRead && p.taskListErr == nil {
 				s.tagTodoRevision(w, revision, p, prefs, directions)
 				if w.Header().Get(assistantwire.TodoRevisionHeader) == "" {
 					rejectTodoListCache(ctx)
@@ -2595,6 +2594,7 @@ type todoAgentLinkMode struct {
 	planID      string
 	beforeWrite func() error
 	storeLink   func(time.Time) ([]string, error)
+	linkedAt    *time.Time // Returns the committed link time for cleanup after an asynchronous start.
 }
 
 var errTodoLinksChanged = errors.New("the to-do's Agents changed since this was decided")
@@ -2810,6 +2810,9 @@ func (s *Service) writeTodoAgentMembership(ctx context.Context, todoID, mid, sid
 		}
 		if target.DoneAt == nil { // as loadTodosLocked has it: only an open todo's agents work for it
 			s.todos.activeBySession[[2]string{mid, sid}] = todoID
+		}
+		if mode.linkedAt != nil {
+			*mode.linkedAt = linkedAt
 		}
 	}
 	s.todos.unlockMutated()

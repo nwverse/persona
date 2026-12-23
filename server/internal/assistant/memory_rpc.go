@@ -3,10 +3,15 @@ package assistant
 import (
 	"context"
 	"errors"
+	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
 	"github.com/nwverse/persona/server/internal/assistant/knowledge"
+	"github.com/nwverse/persona/server/internal/assistant/memorydream"
 	"github.com/nwverse/persona/server/internal/assistant/memoryread"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
@@ -63,3 +68,89 @@ func memoryCallError(err error) error {
 
 // errMemoryMachineOffline means the assistant's computer has not reported its home yet.
 var errMemoryMachineOffline = errors.New("assistant machine is offline")
+
+// memoryDreams gets memory dreaming on first use, including for a Service a test builds as a literal, so its loop,
+// routes and recovery share in-flight operation tracking.
+func (s *Service) memoryDreams() *memorydream.Component {
+	if c := s.backgroundComponents.memoryDream.Load(); c != nil {
+		return c
+	}
+	c := assembly.NewMemoryDream(s, s, assembly.MemoryDreamPorts{
+		Binding: func(ctx context.Context) memorydream.Binding {
+			v, ok := s.savedSettings(ctx)
+			cfg := s.effective(ctx, v)
+			return memorydream.NewBinding(cfg.MachineID, cfg.Main, ok && s.memoryDreamingOn(ctx, cfg), func(ctx context.Context) string {
+				return s.confirmedMainMachine(ctx, cfg)
+			}).WithLeaderSources(s.supervisors(ctx), s.directionMachineNow).
+				WithManagerID(s.id).
+				WithExecution(s.sameMachine, s.schedule().SessionBusy, s.spaceCwd)
+		},
+		ConversationAvailable:   s.conversationAvailable,
+		ConversationIDAvailable: s.conversationIDAvailable,
+		ConversationRowSpace: func(ctx context.Context, row proto.Session) (string, bool) {
+			return s.logicalHistory().ConversationRowSpace(ctx, row)
+		},
+		HasBotInboxItem:  s.ownerStyleHasBotInboxItem,
+		HistorySession:   s.historySession,
+		HoldDeletes:      s.conversationGuard.HoldRead,
+		InboxConfigFresh: s.inboxConfigFresh,
+		IsAssistantRow:   s.isAssistantRow,
+		JustMeNow:        s.justMeNow,
+		KBWriteAllowed:   s.memoryDreamStyleKBWriteAllowed,
+		Knowledge:        func() *knowledge.Component { return s.knowledge },
+		LogicalIndex: func() (map[[2]string]*db.LogicalConversation, error) {
+			_, rows, err := s.logicalHistory().ReadLogicalIndex(false)
+			return rows, err
+		},
+		Models:               s.models,
+		OriginBlocked:        s.checkDreamStyleOriginBlocked,
+		OwnerStyle:           s.ownerstyle,
+		PhysicalLogicalIndex: s.physicalLogicalIndex,
+		QueryInboxConfig:     s.queryInboxConfig,
+		ReadNotedSpaces:      s.readNotedSpaces,
+		ShadowedAssistant: func(ctx context.Context, machine, id string) bool {
+			return s.isShadowedAssistant(s.settings(ctx), machine, id)
+		},
+	})
+	if s.backgroundComponents.memoryDream.CompareAndSwap(nil, c) {
+		return c
+	}
+	return s.backgroundComponents.memoryDream.Load()
+}
+
+// reflectSkill resolves the current importable skill proposal through the same retained history as the memory UI.
+func (s *Service) reflectSkill(ctx context.Context, project, proposal string) (assistantwire.MemoryReflectProposal, error) {
+	e, err := s.knowledge.Get(ctx)
+	if err != nil || e == nil || e.Store == nil {
+		return assistantwire.MemoryReflectProposal{}, memorydream.ErrUnavailable
+	}
+	p, ok, err := e.Store.ProjectStrict(project)
+	if err != nil || !ok || p.Slug != project || p.Status == "merged" || p.Status == "ignored" {
+		return assistantwire.MemoryReflectProposal{}, memorydream.ErrProposalMissing
+	}
+	history, err := e.ProjectMemoryHistory(project)
+	if err != nil {
+		return assistantwire.MemoryReflectProposal{}, err
+	}
+	for _, candidate := range memorydream.ProjectProposals(project, history, time.Now()) {
+		if string(candidate.ID) == proposal && candidate.Kind == assistantwire.MemoryReflectProposalKindSkill && candidate.Status == assistantwire.MemoryReflectProposalStatusPending && candidate.Sop != nil && memorydream.ValidProcedure(candidate.Sop.Procedure) {
+			return candidate, nil
+		}
+	}
+	return assistantwire.MemoryReflectProposal{}, errors.New("skill proposal is no longer current")
+}
+
+// memoryDreamingOn says whether memory dreaming is on in settings v: a saved choice wins over the manager's default,
+// which is false unless configured.
+func (s *Service) memoryDreamingOn(ctx context.Context, v Settings) bool {
+	if v.MemoryDreaming != nil {
+		return *v.MemoryDreaming
+	}
+	return s.hello(ctx).Assistant.MemoryDreaming
+}
+
+// reflectAutomaticOn requires a readable current owner choice. Manual reads and edits use their own gates.
+func (s *Service) reflectAutomaticOn(ctx context.Context) bool {
+	v, ok := s.savedSettings(ctx)
+	return ok && s.memoryDreamingOn(ctx, v) && !s.hello(ctx).Assistant.Standby
+}

@@ -781,7 +781,6 @@ func New(o Options) *Service {
 	var healthTell *healthtell.Component
 	if s.healthOn() {
 		healthTell = s.healthTell()
-		s.workouts().Routes()
 	}
 	s.schedule().ScheduleRoutes()
 	s.schedule().ScheduleGrantRoutes()
@@ -795,6 +794,10 @@ func New(o Options) *Service {
 		func(ctx context.Context) (string, string) { cfg := s.settings(ctx); return cfg.MachineID, cfg.Main },
 		s.spaceCwd)
 	assembly.RegisterReporting(reg, s.availability(), s.northStar(), healthTell, s.skillImport())
+	if s.healthOn() {
+		assembly.RegisterWorkouts(reg, s.workouts())
+	}
+	assembly.RegisterMemoryDreaming(reg, s.memoryDreams())
 	// saved's legacy untyped ports, until #15222 types them; a new module takes typed ports through its NewModule.
 	reg.Register(saved.NewModule(func() any { return s.store() }, s.event))
 	reg.Register(s.externalSources().SourceRoutes())
@@ -1458,12 +1461,8 @@ func (s *Service) devices(ctx context.Context) []Device {
 
 // device is the machine by id; false when the hub has none.
 func (s *Service) device(ctx context.Context, id string) (Device, bool) {
-	for _, d := range s.devices(ctx) {
-		if d.ID == id {
-			return d, true
-		}
-	}
-	return Device{}, false
+	d, ok, _ := s.deviceWithErr(ctx, id)
+	return d, ok
 }
 
 // startParams are what a new conversation starts with.
@@ -1754,13 +1753,13 @@ func (s *Service) UserSpoke(ctx context.Context, r SessionRef) {
 }
 
 func (s *Service) userSpokeText(ctx context.Context, r SessionRef, text string) {
-	s.userSpokeMessage(ctx, r, text, "", true)
+	s.UserSpokeMessage(ctx, r, text, "", true)
 }
 
-// userSpokeMessage is session.user_spoke as the hub tells it: the owner's text when a person's own app sent it, and
+// UserSpokeMessage is session.user_spoke as the hub tells it: the owner's text when a person's own app sent it, and
 // the send's client_msg_id ("" from an older hub or a client that names none), which its session.assistant_sent
-// carries too.
-func (s *Service) userSpokeMessage(ctx context.Context, r SessionRef, text, clientMsgID string, countEngagement bool) {
+// carries too. Exported for the integration tests (autonomy/integration), which have no bus to tell it over.
+func (s *Service) UserSpokeMessage(ctx context.Context, r SessionRef, text, clientMsgID string, countEngagement bool) {
 	s.noteOrdinaryTurnStarted(ctx, r.SessionID)
 	s.rememberTaskCloseExcerpt(r, text)
 	s.rememberSessionActivity(ctx, r.MachineID, r.SessionID)
