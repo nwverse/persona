@@ -5,9 +5,10 @@ import Testing
 import UIKit
 @testable import Persona
 
-/// Column bounds of a reply's table (`TablePlan`): a table that fits keeps each column between its narrowest and its
-/// one-line width, the narrowest shared out so they fill the width (`TablePlan.shared`, #39801); one whose narrowest
-/// pieces do not fit scrolls, each column fixed at its one-line width, capped.
+/// Column widths of a reply's table (`TablePlan`): a table that fits draws each column at a width between its narrowest
+/// and its one-line width, shared out so they fill the width (`TablePlan.shared`, #39801; given a range, the Grid drew a
+/// short column near its widest and the table ran past the reply); one whose narrowest pieces do not fit scrolls, each
+/// column fixed at its one-line width, capped.
 struct TablePlanTests {
     /// Every column on one line fits: each is its widest.
     @Test func fitsAsIs() {
@@ -19,14 +20,14 @@ struct TablePlanTests {
     @Test func longColumnWraps() {
         let p = TablePlan.fit(natural: [16, 120, 900], minimum: [16, 30, 30], available: 300)
         // The second column takes its whole line, the long one what is left.
-        #expect(p == TablePlan(minimum: [16, 120, 164], maximum: [16, 120, 900], scrolls: false))
+        #expect(p == TablePlan(minimum: [16, 120, 164], maximum: [16, 120, 164], scrolls: false))
     }
 
     /// The narrowest add up to the width, so the Grid cannot give one column less than its narrowest (#39801): a column
     /// of one long code word keeps it whole while the sentences share what is left.
     @Test func theNarrowestFillTheWidth() {
         let p = TablePlan.fit(natural: [110, 600, 900], minimum: [15, 160, 75], available: 280)
-        #expect(!p.scrolls)
+        #expect(!p.scrolls && p.maximum == p.minimum)
         #expect(abs(p.minimum.reduce(0, +) - 280) < 0.01)
         #expect(zip(p.minimum, [15, 160, 75]).allSatisfy { $0 >= $1 })
         #expect(TablePlan.shared([10, 10], upTo: [12, 100], in: 50) == [12, 38])
@@ -49,13 +50,13 @@ struct TablePlanTests {
     @Test func figuresStayWholeWhereThereIsRoom() {
         let p = TablePlan.fit(natural: [170, 32, 105, 109], minimum: [50, 32, 50, 55], whole: [50, 32, 105, 75], available: 300)
         // The figures (105) whole; the two columns of sentences share the 38 pt left.
-        #expect(p == TablePlan(minimum: [69, 32, 105, 94], maximum: [170, 32, 105, 109], scrolls: false))
+        #expect(p == TablePlan(minimum: [69, 32, 105, 94], maximum: [69, 32, 105, 94], scrolls: false))
     }
 
     /// Without that room the figures wrap at their spaces before the table scrolls.
     @Test func figuresWrapBeforeTheTableScrolls() {
         let p = TablePlan.fit(natural: [170, 32, 105, 109], minimum: [50, 32, 50, 55], whole: [50, 32, 105, 75], available: 240)
-        #expect(!p.scrolls && p.maximum == [170, 32, 105, 109])
+        #expect(!p.scrolls && p.maximum == p.minimum)
         #expect(abs(p.minimum.reduce(0, +) - 240) < 0.01)
         #expect(p.minimum[2] < 105, "the figures wrap")
         #expect(TablePlan.fit(natural: [170, 32, 105, 109], minimum: [50, 32, 50, 55], whole: [50, 32, 105, 75], available: 180).scrolls)
