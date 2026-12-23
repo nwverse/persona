@@ -65,7 +65,7 @@ func manualNudgeAwaitingReceipt(op *assistantwire.RolePipelineRecoveryOp) bool {
 
 func manualNudgeExhausted(op *assistantwire.RolePipelineRecoveryOp) bool {
 	return op.NudgeDelivery == proto.SessionDeliveryRejected ||
-		!manualNudgeAwaitingReceipt(op) && (op.NudgeChecks >= receiptNudgeAttemptsMax || op.NudgeAttempts >= receiptNudgeAttemptsMax)
+		!op.NudgeDispatching && !manualNudgeAwaitingReceipt(op) && (op.NudgeChecks >= receiptNudgeAttemptsMax || op.NudgeAttempts >= receiptNudgeAttemptsMax)
 }
 
 // Charge observations against their own backoff. Once the reminder may be
@@ -73,7 +73,7 @@ func manualNudgeExhausted(op *assistantwire.RolePipelineRecoveryOp) bool {
 func prepareManualNudge(p *assistantwire.RolePipeline, op *assistantwire.RolePipelineRecoveryOp, facts TaskFacts, now time.Time) error {
 	op.ClaimedAt, op.ClaimUntil = time.Time{}, time.Time{}
 	if recoveryTargetMatches(p, *op) && !manualNudgeExhausted(op) {
-		if manualNudgeAwaitingReceipt(op) {
+		if op.NudgeDispatching || manualNudgeAwaitingReceipt(op) {
 			op.NudgeRetryAt = now.Add(ReceiptNudgeDelay * time.Duration(max(1, op.NudgeAttempts)))
 			return nil
 		}
@@ -97,7 +97,9 @@ func manualNudgeClaim(p *assistantwire.RolePipeline, expected assistantwire.Role
 	}
 	op := &p.RecoveryOps[idx]
 	if !op.Pending || op.Stale || !op.DeliveredAt.IsZero() || op.ClaimedAt.IsZero() ||
-		!op.ClaimedAt.Equal(expected.ClaimedAt) || !now.Before(op.ClaimUntil) || op.NudgeAttempts != expected.NudgeAttempts {
+		!op.ClaimedAt.Equal(expected.ClaimedAt) || !now.Before(op.ClaimUntil) || op.NudgeAttempts != expected.NudgeAttempts ||
+		op.NudgeDispatching != expected.NudgeDispatching || op.NudgeDelivery != expected.NudgeDelivery ||
+		op.NudgeRetryUnseen != expected.NudgeRetryUnseen {
 		return nil
 	}
 	return op
@@ -116,7 +118,8 @@ func confirmManualNudge(p *assistantwire.RolePipeline, expected assistantwire.Ro
 	if op == nil {
 		return errRecoveryStale
 	}
-	op.NudgeDelivery = proto.SessionDeliveryDelivered
+	chargeManualAttempt(op)
+	op.NudgeSubmitted, op.NudgeDelivery = true, proto.SessionDeliveryDelivered
 	op.DeliveredAt, op.DeliveredSession, op.NudgeRetryAt = now, op.SessionID, time.Time{}
 	p.State = manualNudgeState(p)
 	p.ReceiptNudge = manualReminder(*op, now)
@@ -125,13 +128,23 @@ func confirmManualNudge(p *assistantwire.RolePipeline, expected assistantwire.Ro
 	return nil
 }
 
+func chargeManualAttempt(op *assistantwire.RolePipelineRecoveryOp) {
+	if op.NudgeDispatching {
+		op.NudgeAttempts++
+		op.NudgeDispatching = false
+	}
+}
+
 func sendManualReceiptNudge(ctx context.Context, h DeliveryHost, op assistantwire.RolePipelineRecoveryOp, lang string, now time.Time) error {
 	p, err := h.Load(ctx)
 	if err != nil {
 		return err
 	}
 	claim := manualNudgeClaim(p, op, now)
-	if !h.On(ctx) || claim == nil {
+	if !h.On(ctx) || ctx.Err() != nil {
+		return ErrConflict
+	}
+	if claim == nil {
 		return errRecoveryStale
 	}
 	retryUnseen := op.NudgeRetryUnseen
@@ -147,7 +160,7 @@ func sendManualReceiptNudge(ctx context.Context, h DeliveryHost, op assistantwir
 		}
 		switch status {
 		case proto.SessionDeliveryDelivered:
-			return recordManualNudge(ctx, h, op, now, status, true)
+			return recordManualNudge(ctx, h, op, now, status)
 		case proto.SessionDeliveryNotSent:
 			if op.NudgeAttempts >= receiptNudgeAttemptsMax {
 				return errRecoveryStale
@@ -161,49 +174,72 @@ func sendManualReceiptNudge(ctx context.Context, h DeliveryHost, op assistantwir
 	if !ok {
 		return ErrTaskFactsUnavailable
 	}
-	claim.NudgeSubmitted, claim.NudgeRetryUnseen = true, retryUnseen
-	claim.NudgeDelivery = proto.SessionDeliverySubmitted
-	claim.NudgeAttempts++
+	// Keep the original budget and the session-scoped key until an RPC
+	// actually occurs. An interrupted dispatch can only use this key.
+	replaying := claim.NudgeDispatching
+	claim.NudgeSubmitted, claim.NudgeRetryUnseen = false, retryUnseen
+	claim.NudgeDelivery, claim.NudgeDispatching = proto.SessionDeliveryPrepared, true
 	op = *claim
 	p, err = h.Save(ctx, p, p.Revision, now)
 	if err != nil {
 		return err
 	}
-	check := func() (*assistantwire.RolePipeline, error) {
-		sessions, known := source.StageSessions(ctx, p)
-		cur, err := h.Load(ctx)
-		if err != nil {
-			return nil, err
+	deferAttempt := func(cause error) error {
+		if replaying {
+			// The first call may have reached a working or queued worker.
+			// Keep its identity until a receipt or a guarded replay resolves it.
+			return ErrConflict
 		}
-		if !h.On(ctx) || manualNudgeClaim(cur, op, now) == nil {
-			return nil, errRecoveryStale
+		next := Clone(p)
+		held := manualNudgeClaim(next, op, now)
+		if held == nil {
+			return ErrConflict
 		}
-		facts := taskFactsOf(h, ctx)
-		facts.observeReceipt(cur, sessions, now)
-		if facts.ReadFailed || !known || facts.receiptUnknown {
-			return nil, ErrTaskFactsUnavailable
-		}
-		if !manualNudgeAllowed(cur, facts) {
-			return nil, errRecoveryStale
-		}
-		return cur, nil
-	}
-	cur, err := check()
-	if err != nil {
-		if saveErr := recordManualNudge(context.WithoutCancel(ctx), h, op, now, proto.SessionDeliveryNotSent, false); saveErr != nil {
+		held.NudgeDispatching, held.NudgeDelivery = false, proto.SessionDeliveryNotSent
+		if saveErr := cancelReminderClaim(ctx, h, next, now); saveErr != nil {
 			return saveErr
 		}
-		return err
+		return cause
+	}
+	cur, err := checkManualNudge(ctx, h, source, p, op, now)
+	if err != nil {
+		return deferAttempt(err)
 	}
 	ss, _ := StageSessionFor(cur, cur.Current)
 	status, sendErr := sendReceiptReminder(ctx, h, cur, ss, manualReminder(op, now), lang, retryUnseen)
-	if err := recordManualNudge(context.WithoutCancel(ctx), h, op, now, status, true); err != nil {
+	if status == proto.SessionDeliveryNotSent {
+		return deferAttempt(reminderOutcome(status, sendErr, lang))
+	}
+	if err := recordManualNudge(context.WithoutCancel(ctx), h, op, now, status); err != nil {
 		return err
 	}
 	return reminderOutcome(status, sendErr, lang)
 }
 
-func recordManualNudge(ctx context.Context, h DeliveryHost, op assistantwire.RolePipelineRecoveryOp, now time.Time, status proto.SessionDeliveryState, attempted bool) error {
+func checkManualNudge(ctx context.Context, h DeliveryHost, source SessionSource, claim *assistantwire.RolePipeline, op assistantwire.RolePipelineRecoveryOp, now time.Time) (*assistantwire.RolePipeline, error) {
+	sessions, known := source.StageSessions(ctx, claim)
+	facts := taskFactsOf(h, ctx)
+	facts.observeReceipt(claim, sessions, now)
+	cur, err := h.Load(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !h.On(ctx) || ctx.Err() != nil || cur == nil || cur.Revision != claim.Revision {
+		return nil, ErrConflict
+	}
+	if manualNudgeClaim(cur, op, now) == nil {
+		return nil, errRecoveryStale
+	}
+	if facts.ReadFailed || !known || facts.receiptUnknown {
+		return nil, ErrTaskFactsUnavailable
+	}
+	if !manualNudgeAllowed(cur, facts) {
+		return nil, errRecoveryStale
+	}
+	return cur, nil
+}
+
+func recordManualNudge(ctx context.Context, h DeliveryHost, op assistantwire.RolePipelineRecoveryOp, now time.Time, status proto.SessionDeliveryState) error {
 	_, _, err := Update(
 		func() (*assistantwire.RolePipeline, error) { return h.Load(ctx) },
 		func(next *assistantwire.RolePipeline, expected int64, at time.Time) (*assistantwire.RolePipeline, error) {
@@ -217,12 +253,9 @@ func recordManualNudge(ctx context.Context, h DeliveryHost, op assistantwire.Rol
 			if claim == nil {
 				return assistantwire.RolePipelineDecision{}, false, errRecoveryStale
 			}
+			chargeManualAttempt(claim)
 			claim.NudgeDelivery = status
 			claim.NudgeSubmitted = status != proto.SessionDeliveryNotSent && status != proto.SessionDeliveryRejected
-			if !attempted {
-				claim.NudgeAttempts--
-				return assistantwire.RolePipelineDecision{}, true, nil
-			}
 			if manualNudgeExhausted(claim) {
 				claim.NudgeRetryAt = time.Time{}
 			} else {

@@ -46,7 +46,7 @@ func (h *selfHealHost) Call(_ context.Context, _ string, method string, params, 
 		out.(*proto.SessionEchoStatus).State = proto.EchoKnownUnseen
 		return nil
 	}
-	if method != assistantwire.DeviceSessionSend && method != proto.MethodSessionSendUnseen {
+	if method != assistantwire.DeviceSessionSend && method != assistantwire.DeviceSessionSendOnce && method != proto.MethodSessionSendUnseen {
 		return errors.New("unexpected method " + method)
 	}
 	h.sent = append(h.sent, params.(map[string]any))
@@ -258,15 +258,18 @@ func TestReceiptNudgeRespectsBackoffAttemptCapAndQuietPeriod(t *testing.T) {
 	ctx := context.Background()
 	t0 := time.Now().UTC()
 	p := stoppedStagePipeline(t, t0)
-	h := &selfHealHost{testCASStore: newTestCASStore(p), sessions: idleSession(), known: true}
-	h.setFailSend(true)
+	h := &reminderNode{
+		selfHealHost: &selfHealHost{testCASStore: newTestCASStore(p), sessions: idleSession(), known: true},
+		writeErr:     context.DeadlineExceeded,
+		echo:         proto.EchoKnownUnseen,
+	}
 	if err := SelfHealReceiptMissing(ctx, h, p, t0); err != nil {
 		t.Fatal(err)
 	}
 	got, _ := h.load()
 	if got.ReceiptNudge == nil || got.ReceiptNudge.Count != 1 || got.ReceiptNudge.Attempts != 1 || !got.ReceiptNudge.SentAt.IsZero() ||
-		got.ReceiptNudge.NextAt.IsZero() || h.sendCount() != 0 {
-		t.Fatalf("failed first send = %+v attempts=%d", got.ReceiptNudge, h.sendCount())
+		got.ReceiptNudge.NextAt.IsZero() || got.ReceiptNudge.Delivery != proto.SessionDeliveryUnknown || h.writes != 0 || len(h.keys) != 1 {
+		t.Fatalf("failed first send = %+v attempts=%d", got.ReceiptNudge, len(h.keys))
 	}
 	// An unconfirmed send must wait for NextAt instead of spinning.
 	if err := SelfHealReceiptMissing(ctx, h, got, t0.Add(time.Second)); err != nil {
@@ -276,9 +279,22 @@ func TestReceiptNudgeRespectsBackoffAttemptCapAndQuietPeriod(t *testing.T) {
 	if got.ReceiptNudge.Attempts != 1 || got.ReceiptNudge.Count != 1 {
 		t.Fatalf("immediate retry bypassed NextAt: %+v", got.ReceiptNudge)
 	}
-	// Each retry backs off and is capped; exhausting attempts escalates to needs_user.
+	// Every timeout requires authoritative absence before the next guarded retry.
+	proveAbsent := func(cur *assistantwire.RolePipeline, at time.Time) *assistantwire.RolePipeline {
+		t.Helper()
+		if err := SelfHealReceiptMissing(ctx, h, cur, at); err != nil {
+			t.Fatal(err)
+		}
+		next, _ := h.load()
+		if !next.ReceiptNudge.RetryUnseen || next.ReceiptNudge.Delivery != proto.SessionDeliveryNotSent ||
+			len(h.keys) != cur.ReceiptNudge.Attempts || h.checks != cur.ReceiptNudge.Attempts {
+			t.Fatalf("missing absence proof: %+v attempts=%v probes=%d", next.ReceiptNudge, h.keys, h.checks)
+		}
+		return next
+	}
 	now := got.ReceiptNudge.NextAt.Add(time.Second)
 	for i := 2; i <= receiptNudgeAttemptsMax; i++ {
+		got = proveAbsent(got, now)
 		if err := SelfHealReceiptMissing(ctx, h, got, now); err != nil {
 			t.Fatal(err)
 		}
@@ -298,6 +314,7 @@ func TestReceiptNudgeRespectsBackoffAttemptCapAndQuietPeriod(t *testing.T) {
 		}
 		now = next.Add(time.Second)
 	}
+	got = proveAbsent(got, now)
 	if err := SelfHealReceiptMissing(ctx, h, got, now); err != nil {
 		t.Fatal(err)
 	}
@@ -969,13 +986,13 @@ func TestBoundaryFailureSequenceRegression(t *testing.T) {
 		t.Fatal(err)
 	}
 	failed, _ := heal.load()
-	if failed.ReceiptNudge == nil || failed.ReceiptNudge.Attempts != 1 || !failed.ReceiptNudge.SentAt.IsZero() {
+	if failed.ReceiptNudge == nil || failed.ReceiptNudge.Attempts != 0 || failed.ReceiptNudge.Count != 0 || failed.ReceiptNudge.DeferredChecks != 1 || !failed.ReceiptNudge.SentAt.IsZero() {
 		t.Fatalf("failed reminder = %+v", failed.ReceiptNudge)
 	}
 	if err := SelfHealReceiptMissing(ctx, heal, failed, now.Add(time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	if early, _ := heal.load(); early.ReceiptNudge.Attempts != 1 || !early.ReceiptNudge.SentAt.IsZero() || heal.sendCount() != 0 {
+	if early, _ := heal.load(); early.ReceiptNudge.Attempts != 0 || !early.ReceiptNudge.SentAt.IsZero() || heal.sendCount() != 0 {
 		t.Fatalf("early retry ignored backoff: %+v sends=%d", early.ReceiptNudge, heal.sendCount())
 	}
 	heal.setFailSend(false)
@@ -983,7 +1000,7 @@ func TestBoundaryFailureSequenceRegression(t *testing.T) {
 		t.Fatal(err)
 	}
 	sent, _ := heal.load()
-	if sent.ReceiptNudge.Attempts != 2 || sent.ReceiptNudge.SentAt.IsZero() || heal.sendCount() != 1 || sent.ReceiptNudge.LastKey != failed.ReceiptNudge.LastKey {
+	if sent.ReceiptNudge.Attempts != 1 || sent.ReceiptNudge.Count != 1 || sent.ReceiptNudge.SentAt.IsZero() || heal.sendCount() != 1 || sent.ReceiptNudge.LastKey != failed.ReceiptNudge.LastKey {
 		t.Fatalf("retry after backoff = %+v sends=%d", sent.ReceiptNudge, heal.sendCount())
 	}
 	if err := SelfHealReceiptMissing(ctx, heal, sent, sent.ReceiptNudge.NextAt.Add(time.Second)); err != nil {

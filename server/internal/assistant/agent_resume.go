@@ -349,8 +349,7 @@ func (s *Service) resumeAndSend(ctx context.Context, self string, am Device, c p
 		return "", task.sendFailed(sctx, s, err)
 	}
 	startParams["model_source"] = models.ResumeModelSource(s.conversationModelSource(sctx, am.ID, c.SessionID), resumeTodoID)
-	err = agentdelivery.StartDecisionSession(sctx, am.ID, startParams, compact, s.call,
-		func(got proto.Session) bool { return agentdelivery.MatchResumeReply(c, got) }, answerResumeUncertain, afterNodeWrite)
+	err = agentdelivery.StartDecisionSession(sctx, am.ID, startParams, compact, s.call, answerResumeUncertain, afterNodeWrite)
 	if err != nil {
 		if full && !durable && sendUnknown(err) {
 			// This start carried no prompt. Keep supervision of the possibly resumed agent, but no turn is

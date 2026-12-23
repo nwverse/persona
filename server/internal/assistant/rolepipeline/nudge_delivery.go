@@ -2,28 +2,44 @@ package rolepipeline
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/callerror"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
+
+type reminderReceipt struct {
+	proto.SessionSendReceipt
+	SentBefore bool `json:"sent_before"`
+}
 
 // Both reminder paths use the same device receipt. An acknowledged queue
 // retains ownership of the key even when the transcript is still empty.
 func sendReceiptReminder(ctx context.Context, h DeliveryHost, p *assistantwire.RolePipeline, ss assistantwire.RolePipelineStageSession, n *assistantwire.RolePipelineReceiptNudge, lang string, retryUnseen bool) (proto.SessionDeliveryState, error) {
-	method := assistantwire.DeviceSessionSend
+	// The hub claims the exact machine, session and key before forwarding
+	// session.send. A manager which lost its local outcome can safely call
+	// the same guard again. An authoritative unseen retry is guarded on-node.
+	method := assistantwire.DeviceSessionSendOnce
 	if retryUnseen {
 		method = proto.MethodSessionSendUnseen
 	}
 	send, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	var reply proto.SessionSendReceipt
+	var reply reminderReceipt
 	err := h.Call(send, string(ss.MachineID), method, map[string]any{
 		"session_id": string(ss.SessionID), "client_msg_id": n.LastKey, "text": ReceiptNudgeMessage(p, n, lang),
 	}, &reply)
-	return callerror.SessionDelivery(reply, err), err
+	var refusal *rpc.Error
+	if reply.SentBefore || errors.As(err, &refusal) && refusal.Code == assistantwire.CodeChannelSendInDoubt {
+		// The hub may own an in-flight or queued write. An unseen echo
+		// cannot authorize bypassing the hub guard in either case.
+		return proto.SessionDeliveryQueued, err
+	}
+	return callerror.SessionDelivery(reply.SessionSendReceipt, err), err
 }
 
 func probeReceiptReminder(ctx context.Context, h DeliveryHost, n *assistantwire.RolePipelineReceiptNudge, state proto.SessionDeliveryState) (proto.SessionDeliveryState, error) {
@@ -60,45 +76,50 @@ func pendingAutomaticNudge(p *assistantwire.RolePipeline) bool {
 }
 
 func nudgeScheduled(n *assistantwire.RolePipelineReceiptNudge) bool {
-	return n != nil && !n.Escalated && (n.Count > 0 || n.Delivery == proto.SessionDeliveryPrepared && n.LastKey != "")
+	return n != nil && !n.Escalated && (n.Count > 0 || n.LastKey != "" &&
+		(n.Delivery == proto.SessionDeliveryPrepared || n.Delivery == proto.SessionDeliveryNotSent))
 }
 
-// The prepared key already has a retry deadline. Keep it uncharged until
-// every live check passes, including when the role is disabled or saving
-// the observation backoff fails. Only the winner of this exact revision
-// can submit. A conflict requires a new observation.
-func submitAutomaticNudge(ctx context.Context, h DeliveryHost, source SessionSource, prepared *assistantwire.RolePipeline, now time.Time) (*assistantwire.RolePipeline, error) {
-	sessions, known := source.StageSessions(ctx, prepared)
+// The final CAS grants one writer permission to check the live target. It
+// does not spend an attempt. Even if a crash or a failed cancellation
+// leaves this exact claim in the store, the same key is safe to reconcile.
+func claimAutomaticNudge(ctx context.Context, h DeliveryHost, prepared *assistantwire.RolePipeline, now time.Time) (*assistantwire.RolePipeline, error) {
 	cur, err := h.Load(ctx)
 	if err != nil {
 		return nil, err
 	}
-	if !nudgeSendable(cur) || cur.Revision != prepared.Revision || !nudgeTargetMatches(cur, prepared) {
+	if !nudgeSendable(cur) || cur.Revision != prepared.Revision || !nudgeTargetMatches(cur, prepared) ||
+		factsBlockAuto(taskFactsOf(h, ctx)) || !h.On(ctx) || ctx.Err() != nil {
 		return nil, ErrConflict
 	}
-	blocked := !known || ObserveSessions(cur, sessions, now) != assistantwire.RolePipelineEffectiveStateReceiptMissing || factsBlockAuto(taskFactsOf(h, ctx))
-	if !h.On(ctx) || ctx.Err() != nil {
-		return nil, ErrConflict
+	cur.ReceiptNudge.Dispatching = true
+	return h.Save(ctx, cur, prepared.Revision, now)
+}
+
+// Compensation never needs an enabled reader. In particular, disabling
+// roles hides the pipeline from Load, but Save can still safely compare the
+// exact revision. A concurrent writer wins and its document is left intact.
+func cancelReminderClaim(ctx context.Context, h DeliveryHost, claim *assistantwire.RolePipeline, now time.Time) error {
+	_, err := h.Save(context.WithoutCancel(ctx), claim, claim.Revision, now)
+	return err
+}
+
+func checkAutomaticNudge(ctx context.Context, h DeliveryHost, source SessionSource, claim *assistantwire.RolePipeline, now time.Time) bool {
+	sessions, known := source.StageSessions(ctx, claim)
+	if !known || ObserveSessions(claim, sessions, now) != assistantwire.RolePipelineEffectiveStateReceiptMissing || factsBlockAuto(taskFactsOf(h, ctx)) {
+		return false
 	}
-	n := cur.ReceiptNudge
-	if blocked {
-		n.DeferredChecks = min(n.DeferredChecks+1, receiptNudgeCheckBackoffMax)
-		n.NextAt = now.Add(ReceiptNudgeDelay * time.Duration(n.DeferredChecks))
-		if _, err := h.Save(ctx, cur, prepared.Revision, now); err != nil {
-			return nil, err
-		}
-		return nil, ErrConflict
-	}
-	ss, _ := StageSessionFor(cur, cur.Current)
-	n.MachineID, n.SessionID = ss.MachineID, ss.SessionID
-	n.Delivery = proto.SessionDeliverySubmitted
+	cur, err := h.Load(ctx)
+	return err == nil && nudgeSendable(cur) && cur.Revision == claim.Revision && nudgeTargetMatches(cur, claim) && h.On(ctx) && ctx.Err() == nil
+}
+
+func spendReminderAttempt(n *assistantwire.RolePipelineReceiptNudge, now time.Time) {
 	if n.Attempts == 0 {
 		n.Count++
 	}
 	n.Attempts++
-	n.DeferredChecks, n.LastAt = 0, now
+	n.Dispatching, n.DeferredChecks, n.LastAt = false, 0, now
 	n.NextAt = now.Add(ReceiptNudgeDelay * time.Duration(n.Attempts))
-	return h.Save(ctx, cur, prepared.Revision, now)
 }
 
 // Keep the attempt, session and delivery state in the CAS. An old timer
@@ -112,6 +133,9 @@ func recordAutomaticNudge(ctx context.Context, h DeliveryHost, expected *assista
 		if n.MachineID == "" || n.SessionID == "" {
 			ss, _ := StageSessionFor(cur, cur.Current)
 			n.MachineID, n.SessionID = ss.MachineID, ss.SessionID
+		}
+		if n.Dispatching {
+			spendReminderAttempt(n, now)
 		}
 		n.Delivery = status
 		if probe {

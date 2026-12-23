@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 // The owner-visible transport states of an answer already recorded for one ask round (decisionAnswerReceipt.Delivery).
@@ -68,12 +70,10 @@ func (s *Service) handBlockedAnswer(ctx context.Context, id, asked string) (acce
 		return acceptResult{}, cmp.Or(err, errAskStale)
 	}
 	receipt := *a.Answer
-	receipt.Delivery = decisionAnswerNone
-	if err := s.updateDecisionAnswerDelivery(ctx, id, a.AskedAt, receipt); err != nil {
+	if err := receipt.RequestHandback(receipt.LastError, s.decisionWriter(ctx, id, at)); err != nil {
 		return acceptResult{}, err
 	}
-	s.handUndeliveredDecision(ctx, id, a.AskedAt, receipt.Choice, receipt.LastError)
-	return acceptResult{taken: true, undelivered: errors.New(receipt.LastError)}, nil
+	return s.recordedDeliveryFailure(ctx, id, at, receipt, errors.New(receipt.LastError))
 }
 
 func decisionReceiptKey(askedAt time.Time) string {
@@ -304,7 +304,7 @@ func (s *Service) confirmDecision(ctx context.Context, id string, a *acceptAsk, 
 
 func (s *Service) recordedDeliveryFailure(ctx context.Context, id string, askedAt time.Time, receipt decisionAnswerReceipt, sendErr error) (acceptResult, error) {
 	s.logf("task %s: conclusion to agent after recorded answer: %v", id, sendErr)
-	if decisionWaitsForSupervisor(sendErr) && (!receipt.Rejected() || noAgentCanTake(sendErr)) {
+	if receipt.HandbackPending() {
 		result, err := s.decisionNotDelivered(ctx, id, askedAt, receipt.Choice, sendErr)
 		if err != nil {
 			return acceptResult{}, err
@@ -399,6 +399,11 @@ func (s *Service) reconcileDecisionAnswer(ctx context.Context, id string, a *acc
 			if err := r.ConfirmLegacy(ctx, agent.MachineID, agent.SessionID, key, s.call, s.decisionWriter(ctx, id, a.AskedAt)); err != nil {
 				return acceptResult{}, err
 			}
+		}
+	}
+	if r.Resume.Required {
+		if _, found := s.decisionResumeWorker(ctx, r); !found {
+			return decisionAnswerResult(a), nil
 		}
 	}
 	confirmed, retry := r.Observation(ctx, s.call)
@@ -547,11 +552,31 @@ func (s *Service) observeDecision(ctx context.Context, t Todo, a *acceptAsk, row
 	return s.finishObservedDecision(ctx, id, a, r, nil)
 }
 
+func (s *Service) decisionResumeWorker(ctx context.Context, r decisionAnswerReceipt) (proto.Session, bool) {
+	return r.OriginalTarget(s.decisionResumeSessions(ctx, r.ProbeMachine))
+}
+
+func (s *Service) decisionResumeSessions(ctx context.Context, machine string) []proto.Session {
+	agents, _, complete, err := s.sessionsMutedWithCompleteness(ctx, machine)
+	if err != nil || !complete || s.devs != nil && !s.machineFresh(machine) {
+		return nil
+	}
+	return s.deletionRows(ctx, machine, agents, false)
+}
+
 // submitDecision uses one target and phase protocol for card answers, supervisor
 // tools, and conversation replies. Retries never rerun recipient selection.
 func (s *Service) submitDecision(ctx context.Context, t Todo, a *acceptAsk, r decisionAnswerReceipt) (acceptResult, error) {
 	ctx = context.WithValue(ctx, successorRuntimeKey{}, r.SuccessorRuntime)
-	send := r.WithProbe(withTaskDecisionSend(ctx, a.AskedAt), s.decisionWriter(ctx, t.ID, a.AskedAt))
+	writer := s.decisionWriter(ctx, t.ID, a.AskedAt)
+	handback := func(cause error, rejected bool) string {
+		if writeDelivered(cause) == "none" && (decisionWaitsForSupervisor(cause) && (!rejected || noAgentCanTake(cause)) ||
+			strings.HasPrefix(r.SourceMessage, "feishu-")) {
+			return decisionNotDeliveredReason(cause, s.botLang(ctx))
+		}
+		return ""
+	}
+	send := r.WithHandbackProbe(withTaskDecisionSend(ctx, a.AskedAt), writer, handback)
 	guard := func(cur Todo) bool { return cur.DoneAt == nil && !acceptAskStale(a, cur) }
 	relay := ""
 	if r.Answer != "" {
@@ -562,11 +587,10 @@ func (s *Service) submitDecision(ctx context.Context, t Todo, a *acceptAsk, r de
 	if r.ProbeID == "" {
 		item, err = s.routeToTaskAs(send, t.Origin, t.ID, r.RelayText, relay, r.Answer, guard)
 	} else if r.Resume.Required {
-		agents, _, complete, listErr := s.sessionsMutedWithCompleteness(ctx, r.ProbeMachine)
-		worker, found := r.OriginalTarget(s.deletionRows(ctx, r.ProbeMachine, agents, false))
-		link, linked := ownerAnswerLink(t, worker)
-		if listErr != nil || !complete || s.devs != nil && !s.machineFresh(r.ProbeMachine) || !found || !linked ||
-			link.SessionID != r.ProbeSession || !s.bindDecision(ctx, t.ID, a, &r, true) {
+		worker, found := s.decisionResumeWorker(ctx, r)
+		pinned := agentdelivery.PinDecisionSession(worker, r.ProbeSession)
+		link, linked := ownerAnswerLink(t, pinned)
+		if !found || !linked || link.SessionID != r.ProbeSession || !s.bindDecision(ctx, t.ID, a, &r, true) {
 			return decisionAnswerResult(a), nil
 		}
 		ownerCtx := withOwnerDecisionAnswer(send)
@@ -574,7 +598,7 @@ func (s *Service) submitDecision(ctx context.Context, t Todo, a *acceptAsk, r de
 			if err := agentdelivery.ObserveDecisionResume(ownerCtx); err != nil {
 				return acceptResult{}, err
 			}
-			item, err = s.sendToTaskAgent(ownerCtx, t.Origin, t.ID, worker, r.RelayText, relay, r.Answer, guard)
+			item, err = s.sendToTaskAgent(ownerCtx, t.Origin, t.ID, pinned, r.RelayText, relay, r.Answer, guard)
 		} else if r.Resume.CanWake() {
 			owner, _ := ownerAnswerContext(ownerCtx)
 			owner.relay, owner.answer = relay, r.Answer
@@ -593,8 +617,11 @@ func (s *Service) submitDecision(ctx context.Context, t Todo, a *acceptAsk, r de
 		}
 		item, err = s.sendToTaskAgent(send, t.Origin, t.ID, worker, r.RelayText, relay, r.Answer, guard)
 	}
-	if _, unconfirmed := errors.AsType[*completedNodeWriteError](err); unconfirmed {
+	if _, unconfirmed := errors.AsType[*completedNodeWriteError](err); unconfirmed || errors.Is(err, agentdelivery.ErrDecisionResumePending) {
 		return decisionAnswerResult(&acceptAsk{Answer: &r}), nil
+	}
+	if errors.Is(err, errAcceptStore) || errors.Is(err, errAskStale) {
+		return acceptResult{}, err
 	}
 	if err == nil || writeDelivered(err) == "yes" {
 		r.FeedItemID = item.ID
@@ -603,14 +630,22 @@ func (s *Service) submitDecision(ctx context.Context, t Todo, a *acceptAsk, r de
 	if r.NotSent() && a.Answer != nil && a.Answer.ProbeID != "" {
 		return decisionAnswerResult(&acceptAsk{Answer: &r}), nil
 	}
-	err = cmp.Or(r.HandbackCause(s.botLang(ctx)), err)
+	if r.HandbackPending() {
+		if r.LastError == "" {
+			err = r.HandbackCause(s.botLang(ctx))
+		}
+	} else if reason := handback(err, r.Rejected()); reason != "" {
+		if saveErr := r.RequestHandback(reason, writer); saveErr != nil {
+			return acceptResult{}, saveErr
+		}
+	}
 	if r.Observed == nil {
 		return s.recordedDeliveryFailure(ctx, t.ID, a.AskedAt, r, err)
 	}
-	if decisionWaitsForSupervisor(err) && (!r.Rejected() || noAgentCanTake(err)) {
-		return s.finishObservedDecision(ctx, t.ID, a, r, err)
+	if !r.HandbackPending() {
+		return acceptResult{}, err
 	}
-	return acceptResult{}, err
+	return s.finishObservedDecision(ctx, t.ID, a, r, err)
 }
 
 func (s *Service) finishObservedDecision(ctx context.Context, id string, a *acceptAsk, r decisionAnswerReceipt, sendErr error) (acceptResult, error) {

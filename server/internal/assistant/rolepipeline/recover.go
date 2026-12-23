@@ -342,8 +342,12 @@ func ApplyRecovery(p *assistantwire.RolePipeline, in assistantwire.RolePipelineR
 		p.UpdatedAt = now
 	case assistantwire.RolePipelineRecoveryActionNudgeReceipt:
 		// The operation owns the key. Keep the original escalation and
-		// reminder budget intact until the worker confirms receipt.
+		// reminder budget intact until the worker confirms receipt. A manual
+		// takeover of an interrupted automatic write must adopt its key.
 		result.EffectKey = string(proto.NewStartIdempotencyKey(now))
+		if n := currentNudge(p); n != nil && n.Dispatching {
+			result.EffectKey = n.LastKey
+		}
 	case assistantwire.RolePipelineRecoveryActionUnblock:
 		result.EffectKey = string(proto.NewStartIdempotencyKey(now))
 		if parallelStageOf(p) {
@@ -455,6 +459,9 @@ func newRecoveryOp(p *assistantwire.RolePipeline, in assistantwire.RolePipelineR
 	}
 	if in.Action == assistantwire.RolePipelineRecoveryActionNudgeReceipt {
 		op.NudgeDelivery = proto.SessionDeliveryPrepared
+		if n := currentNudge(p); n != nil && n.Dispatching && n.LastKey == op.EffectKey {
+			op.NudgeDispatching, op.NudgeRetryUnseen = true, n.RetryUnseen
+		}
 	}
 	if op.Key == "" {
 		op.Key = string(proto.NewStartIdempotencyKey(now))
@@ -811,7 +818,7 @@ func performRecoverySideEffect(ctx context.Context, host RecoverHost, todoID str
 	}
 	// A submitted reminder can be confirmed even while the task is held.
 	// A guarded retry must still pass the device's live observation.
-	if op.Action == assistantwire.RolePipelineRecoveryActionNudgeReceipt && manualNudgeAwaitingReceipt(&op) && !recoveryEffectDone(p, op, TaskFacts{}) {
+	if op.Action == assistantwire.RolePipelineRecoveryActionNudgeReceipt && (op.NudgeDispatching || manualNudgeAwaitingReceipt(&op)) && !recoveryEffectDone(p, op, TaskFacts{}) {
 		return host.NudgeReceipt(ctx, todoID, op, now)
 	}
 	facts := host.TaskFacts(ctx, todoID)

@@ -156,13 +156,15 @@ func TestRecordedDecisionUnknownKeepsReceiptAndRetryIsIdempotent(t *testing.T) {
 }
 
 func TestRecordedStoppedDecisionRestartHandsBackOnce(t *testing.T) {
-	deliverytest.CheckHandbackRestart(t, todoTestDB, waitFor, func(t *testing.T, database *db.DB, st Store, resume bool) deliverytest.Handback {
+	deliverytest.CheckHandbackRestart(t, todoTestDB, waitFor, func(t *testing.T, database *db.DB, st Store, stop proto.StopCause) deliverytest.Handback {
 		s, f, todo := newDecisionAnswerServiceOn(t, st)
 		askRyokanDecision(t, s, f, todo.ID)
 		a, link := askOf(s, todo.ID), todo.Agents[0]
 		s.stopSuperviseTimers()
-		if resume {
-			f.setSessions(link.MachineID, stoppedBoxAgent(link.SessionID))
+		if stop != "" {
+			worker := stoppedBoxAgent(link.SessionID)
+			worker.Capabilities.StopCause = stop
+			f.setSessions(link.MachineID, worker)
 		} else {
 			agentAtWork(f, todo)
 		}
@@ -176,6 +178,7 @@ func TestRecordedStoppedDecisionRestartHandsBackOnce(t *testing.T) {
 				return slices.ContainsFunc(pendingFor(s, todo.ID), func(g superviseSignal) bool { return g.Handoff })
 			},
 			Restart: func() {
+				agentAtWork(f, todo) // the original worker is now available but must not receive the answer
 				s = newServiceOn(t, f, database)
 				s.stopSuperviseTimers()
 				setSettings(t, s, func(v *Settings) { v.Main = "conv1" })
@@ -518,7 +521,7 @@ func testStoppedDecisionWake(t *testing.T, mode, fault string, alias bool) {
 	var wakeKey atomic.Pointer[string]
 	f.answerNodeLoopback(devicewire.MethodResumeSessionOnce, func(machine string, raw json.RawMessage) (any, error) {
 		var in map[string]any
-		if json.Unmarshal(raw, &in) != nil || machine != link.MachineID || in["resume_session_id"] != link.SessionID || in["resume_key"] == nil || in["prompt"] != nil || in["client_msg_id"] != nil || in["idempotency_key"] != nil {
+		if json.Unmarshal(raw, &in) != nil || machine != link.MachineID || in["resume_session_id"] != live.SessionID || in["resume_key"] == nil || in["prompt"] != nil || in["client_msg_id"] != nil || in["idempotency_key"] != nil {
 			t.Errorf("wake must only resume the original session: %s %s", machine, raw)
 		}
 		key, _ := in["resume_key"].(string)
@@ -544,7 +547,7 @@ func testStoppedDecisionWake(t *testing.T, mode, fault string, alias bool) {
 			proto.SessionEchoParams
 			Compact bool `json:"compact_if_full"`
 		}
-		if json.Unmarshal(raw, &in) != nil || machine != link.MachineID || string(in.SessionID) != link.SessionID || in.ClientMsgID == "" || wakes.Load() != 1 || in.Compact != (mode != "plain") {
+		if json.Unmarshal(raw, &in) != nil || machine != link.MachineID || string(in.SessionID) != live.SessionID || in.ClientMsgID == "" || wakes.Load() != 1 || in.Compact != (mode != "plain") {
 			t.Errorf("answer must follow the original wake under its own key: %s %s", machine, raw)
 		}
 		key := string(in.ClientMsgID)
@@ -559,7 +562,7 @@ func testStoppedDecisionWake(t *testing.T, mode, fault string, alias bool) {
 	})
 	f.answerNode(proto.MethodSessionEchoStatus, func(machine string, raw json.RawMessage) (any, error) {
 		var in proto.SessionEchoParams
-		if key := original.Load(); json.Unmarshal(raw, &in) != nil || key == nil || string(in.ClientMsgID) != *key || machine != link.MachineID || string(in.SessionID) != link.SessionID {
+		if key := original.Load(); json.Unmarshal(raw, &in) != nil || key == nil || string(in.ClientMsgID) != *key || machine != link.MachineID || string(in.SessionID) != live.SessionID {
 			t.Errorf("echo must use the exact original answer key: %s %s", machine, raw)
 		}
 		echoes.Add(1)
@@ -578,9 +581,11 @@ func testStoppedDecisionWake(t *testing.T, mode, fault string, alias bool) {
 	if alias {
 		other := live
 		other.SessionID = "a2b3ecc0-39e7-4b55-99f4-63505a7b4cd5"
-		f.setSessions(link.MachineID, live, other)
-		if out := answerAsk(restarted, todo.ID, map[string]string{}); out.Code != http.StatusAccepted || sends.Load() != 0 || wakeCalls.Load() != 1 {
-			t.Fatalf("ambiguous alias caused an effect: HTTP %d %s, wakes=%d sends=%d", out.Code, out.Body, wakeCalls.Load(), sends.Load())
+		for _, rows := range [][]proto.Session{{live, other}, {other}} {
+			f.setSessions(link.MachineID, rows...)
+			if out := answerAsk(restarted, todo.ID, map[string]string{}); out.Code != http.StatusAccepted || sends.Load() != 0 || wakeCalls.Load() != 1 || mustRolePipeline(t, restarted, todo.ID).State != assistantwire.RolePipelineNeedsUser {
+				t.Fatalf("ambiguous or rebound alias caused an effect: HTTP %d %s, wakes=%d sends=%d", out.Code, out.Body, wakeCalls.Load(), sends.Load())
+			}
 		}
 		f.setSessions(link.MachineID, live)
 	}

@@ -15,6 +15,7 @@ import (
 func TestDecisionResumeAliasMustNameOneSessionOnOriginalMachine(t *testing.T) {
 	r := agentdelivery.DecisionAnswerReceipt{ProbeMachine: "box", ProbeSession: "placeholder"}
 	r.Resume.Required = true
+	r.Resume.Entity = "uuid"
 	row := func(machine, session string) proto.Session {
 		s := proto.Session{MachineID: machine, SessionID: session}
 		s.SetAliases([]string{"placeholder"})
@@ -27,12 +28,14 @@ func TestDecisionResumeAliasMustNameOneSessionOnOriginalMachine(t *testing.T) {
 	}{
 		{"one", []proto.Session{row("box", "uuid")}, true},
 		{"ambiguous", []proto.Session{row("box", "uuid"), row("box", "another")}, false},
+		{"rebound", []proto.Session{row("box", "another")}, false},
+		{"address removed", []proto.Session{{MachineID: "box", SessionID: "uuid"}}, false},
 		{"other computer", []proto.Session{row("other", "uuid")}, false},
 		{"same computer only", []proto.Session{row("box", "uuid"), row("other", "another")}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, ok := r.OriginalTarget(tc.rows)
-			if ok != tc.want || ok && (got.SessionID != r.ProbeSession || !proto.SessionNamesID(got, "uuid")) {
+			if ok != tc.want || ok && (got.SessionID != "uuid" || !proto.SessionNamesID(got, r.ProbeSession)) {
 				t.Fatalf("resolved %+v, %v", got, ok)
 			}
 		})

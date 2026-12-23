@@ -27,22 +27,32 @@ func (s *Service) resumeForOwnerAnswer(ctx context.Context, t Todo, c proto.Sess
 	}
 	// The listed row may use a companion id while the task link keeps the pane/placeholder id. The node resolves
 	// that alias on session.start; keeping the stored id also makes supervision lookup and rollback exact.
+	entity := c.SessionID
 	c = agentdelivery.PinDecisionSession(c, link.SessionID)
+	preflight := func(cause error) (FeedItem, bool, error) {
+		if at, ok := taskDecisionSend(ctx); ok && answerResumeCanTakeOver(cause) {
+			key := decisionSendClientMsgID(t.ID, at, c.SessionID, text)
+			if saveErr := agentdelivery.RefuseDecisionResume(ctx, c.MachineID, c.SessionID, entity, key); saveErr != nil {
+				return FeedItem{}, false, saveErr
+			}
+		}
+		return FeedItem{}, false, cause
+	}
 	answer.guard = func() error { return s.checkAnswerResumeGuard(t.ID, guard) }
 	if err := answer.guard(); err != nil {
 		return FeedItem{}, false, err
 	}
 	am, ok := s.device(ctx, c.MachineID)
 	if !ok || !am.Reachable {
-		return FeedItem{}, false, agentUnavailable("assistant-tasks.route_offline")
+		return preflight(agentUnavailable("assistant-tasks.route_offline"))
 	}
 	if current, ok := s.openTodoOfAgent(am.ID, c.SessionID); ok && current.ID != t.ID {
-		return FeedItem{}, false, answerResumePreflightError{fmt.Errorf("%s is already active on another open task %s", agentLabel(c), current.ID)}
+		return preflight(agentdelivery.MarkResumePreflight(fmt.Errorf("%s is already active on another open task %s", agentLabel(c), current.ID)))
 	}
 	if current, ok := s.todoNow(t.ID); ok {
 		if active := s.otherRunningOwnerAnswerAgent(ctx, current, c); active != nil {
-			return FeedItem{}, false, answerResumePreflightError{fmt.Errorf("%w: %s/%s", errOwnerAnswerActiveAgent,
-				active.MachineID, active.SessionID)}
+			return FeedItem{}, false, agentdelivery.MarkResumePreflight(fmt.Errorf("%w: %s/%s", errOwnerAnswerActiveAgent,
+				active.MachineID, active.SessionID))
 		}
 	}
 	// A stopped row usually retains its task link. A released link must be reactivated before resumeAllowed's
@@ -51,7 +61,7 @@ func (s *Service) resumeForOwnerAnswer(ctx context.Context, t Todo, c proto.Sess
 	// "latest released Agent" restriction does not apply here.
 	if _, open := s.openTodoOfAgent(am.ID, c.SessionID); !open {
 		if err := s.relinkAgentForOwnerAnswer(ctx, t, c, link); err != nil {
-			return FeedItem{}, false, err
+			return preflight(err)
 		}
 		defer func() {
 			if err != nil && !answer.startSucceeded && !answerResumeUncertain(err) {
@@ -59,17 +69,25 @@ func (s *Service) resumeForOwnerAnswer(ctx context.Context, t Todo, c proto.Sess
 			}
 		}()
 	}
-	why := s.answerResumeWhy(ctx)
+	why := i18n.T(s.lang(ctx), "assistant-tasks.answer_resume_why")
 	if err := s.resumeAllowed(ctx, t.Origin, am, c, why, nil, resumeReview{}); err != nil {
-		return FeedItem{}, false, answerResumePreflightError{error: err}
+		return preflight(agentdelivery.MarkResumePreflight(err))
 	}
 	params := map[string]any{"session_id": c.SessionID, "text": text}
 	if askedAt, ok := taskDecisionSend(ctx); ok {
 		key := decisionSendClientMsgID(t.ID, askedAt, c.SessionID, text)
-		if err := agentdelivery.PrepareDecisionResume(ctx, c.MachineID, c.SessionID, key); err != nil {
+		if err := agentdelivery.PrepareDecisionResume(ctx, c.MachineID, c.SessionID, entity, key); err != nil {
 			return FeedItem{}, false, err
 		}
 		params["client_msg_id"] = key
+	}
+	if entity != c.SessionID && agentdelivery.HasDecisionProbe(ctx) {
+		answer.guard = func() error {
+			if _, found := agentdelivery.OriginalDecisionSession(s.decisionResumeSessions(ctx, c.MachineID), c.MachineID, c.SessionID, entity); !found {
+				return agentdelivery.ErrDecisionResumePending
+			}
+			return s.checkAnswerResumeGuard(t.ID, guard)
+		}
 	}
 	if err := answer.guard(); err != nil {
 		return FeedItem{}, false, err
@@ -77,7 +95,7 @@ func (s *Service) resumeForOwnerAnswer(ctx context.Context, t Todo, c proto.Sess
 	_, err = s.resumeAndSend(ctx, t.Origin, am, c, params, why, text, "", nil)
 	if err != nil {
 		if answer.startSucceeded {
-			err = answerResumeAfterStartError{error: err}
+			err = agentdelivery.MarkResumeAfterStart(err)
 		}
 		return FeedItem{}, false, err
 	}
@@ -128,7 +146,6 @@ func (s *Service) ownerAnswerResumeCandidate(ctx context.Context, t Todo) (proto
 		if !ok || c.IsSubagent {
 			continue
 		}
-		c = agentdelivery.PinDecisionSession(c, a.SessionID)
 		c.MachineID = a.MachineID
 		c.Cwd = cmp.Or(c.Cwd, a.Cwd)
 		c.Agent = cmp.Or(c.Agent, a.Agent)
@@ -181,68 +198,21 @@ func (s *Service) relinkAgentForOwnerAnswer(ctx context.Context, t Todo, c proto
 		return db.ErrTodoCompleted
 	}
 	if active := s.otherRunningOwnerAnswerAgent(ctx, t, c); active != nil {
-		return answerResumePreflightError{fmt.Errorf("%w: %s/%s", errOwnerAnswerActiveAgent,
-			active.MachineID, active.SessionID)}
+		return agentdelivery.MarkResumePreflight(fmt.Errorf("%w: %s/%s", errOwnerAnswerActiveAgent,
+			active.MachineID, active.SessionID))
 	}
-	agentName := c.Agent
-	if agentName == "" {
-		agentName = link.Agent
-	}
-	if err := s.linkTodoAgentWithSource(ctx, t.ID, c.MachineID, c.SessionID, link.Title, link.Cwd, agentName,
-		"", "answer_resume", "resume"); err != nil {
-		return err
-	}
-	return nil
-}
-
-func (s *Service) answerResumeWhy(ctx context.Context) string {
-	return i18n.T(s.lang(ctx), "assistant-tasks.answer_resume_why")
+	return s.linkTodoAgentWithSource(ctx, t.ID, c.MachineID, c.SessionID, link.Title, link.Cwd,
+		cmp.Or(c.Agent, link.Agent), "", "answer_resume", "resume")
 }
 
 // noteAnswerTakeover records why the owner's answer could not stay with the original session. The supervisor handoff
 // itself remains the existing decisionNotDelivered path; this line only explains the recovery choice in task history.
 func (s *Service) noteAnswerTakeover(ctx context.Context, conversation, todoID string, c proto.Session, cause error) {
-	lang := s.lang(ctx)
-	reason := clip(oneLine(i18n.Localize(cause, lang)), 240)
-	if reason == "" {
-		reason = "the original session could not be resumed"
-	}
-	_, _ = s.appendFeed(context.WithoutCancel(ctx), conversation, feedRouted, todoID, map[string]string{
-		"text":       i18n.T(lang, "assistant-tasks.answer_takeover_note", i18n.Args{"reason": reason}),
-		"from":       routedFromAssistant,
-		"delivery":   "supervisor_takeover",
-		"machine_id": c.MachineID, "session_id": c.SessionID,
-	})
+	_, _ = s.appendFeed(context.WithoutCancel(ctx), conversation, feedRouted, todoID, agentdelivery.AnswerTakeoverNote(s.lang(ctx), c, cause))
 }
 
-// answerResumePreflightError marks a failure before session.start was attempted. Its timeout therefore cannot be an
-// uncertain start and may use the original supervisor/successor fallback.
-type answerResumePreflightError struct{ error }
-
-func (e answerResumePreflightError) Unwrap() error { return e.error }
-
-// answerResumeAfterStartError marks a failure after session.start succeeded (the optional compaction send). The
-// Agent may be running even when this later error is definite, so no successor or link rollback is allowed.
-type answerResumeAfterStartError struct{ error }
-
-func (e answerResumeAfterStartError) Unwrap() error { return e.error }
-
-func answerResumePostStartError(err error) bool {
-	var afterStart answerResumeAfterStartError
-	return errors.As(err, &afterStart)
-}
-
-// answerResumeCanTakeOver excludes state/store failures and uncertain writes from the supervisor fallback. A coded
-// node refusal is a definite "nothing started" for session.start and is exactly when a replacement may be considered.
 func answerResumeUncertain(err error) bool {
-	if err == nil {
-		return false
-	}
-	var preflight answerResumePreflightError
-	if errors.As(err, &preflight) {
-		return false // session.start was never attempted, even when the preflight lookup timed out
-	}
-	return sendUnknown(err) || startResultUnknown(err)
+	return err != nil && !agentdelivery.ResumeFailedBeforeStart(err) && (sendUnknown(err) || startResultUnknown(err))
 }
 
 func answerResumeCanTakeOver(err error) bool {
@@ -253,12 +223,11 @@ func answerResumeCanTakeOver(err error) bool {
 	if errors.As(err, &notKept) {
 		return false
 	}
-	var afterStart answerResumeAfterStartError
-	if errors.As(err, &afterStart) {
+	if agentdelivery.ResumeFailedAfterStart(err) {
 		return false
 	}
 	if errors.Is(err, db.ErrTodoCompleted) || errors.Is(err, db.ErrTodoNotFound) || errors.Is(err, errAcceptStore) ||
-		errors.Is(err, errOwnerAnswerActiveAgent) {
+		errors.Is(err, errOwnerAnswerActiveAgent) || errors.Is(err, errAskStale) || errors.Is(err, agentdelivery.ErrDecisionResumePending) {
 		return false
 	}
 	return true

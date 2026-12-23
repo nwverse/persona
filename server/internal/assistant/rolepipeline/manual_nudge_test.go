@@ -52,7 +52,7 @@ func (h *manualReminderDevice) Call(_ context.Context, machine, method string, p
 		return errors.New("unexpected reminder machine")
 	}
 	switch method {
-	case assistantwire.DeviceSessionSend:
+	case assistantwire.DeviceSessionSendOnce:
 		h.sends++
 		h.key = params.(map[string]any)["client_msg_id"].(string)
 		return json.Unmarshal([]byte(h.reply), out)

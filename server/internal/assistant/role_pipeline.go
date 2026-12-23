@@ -245,6 +245,11 @@ func (s *Service) resumeRolePipelineForDecisionReceipt(ctx context.Context, id s
 	if a.Answer != nil && a.Answer.Delivery == decisionAnswerSent && a.Answer.Attestation == nil && !a.AcceptedAt.IsZero() {
 		ctx = context.WithoutCancel(ctx)
 		r := *a.Answer
+		if r.Resume.Required {
+			if _, found := s.decisionResumeWorker(ctx, r); !found {
+				return
+			}
+		}
 		if s.bindDecision(ctx, id, &a, &r, false) && s.resumeRolePipeline(ctx, id, rolepipeline.ResumeForDecision(r.DecisionBlock), a.AcceptedAt) {
 			r.ResumeSettled(s.decisionWriter(ctx, id, a.AskedAt))
 		}

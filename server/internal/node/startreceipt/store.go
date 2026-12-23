@@ -42,8 +42,20 @@ type Store struct {
 
 type startRequestReceipt struct {
 	ResumeTarget string          `json:"resume_target,omitempty"`
+	ResumePhase  string          `json:"resume_phase,omitempty"`
 	Result       json.RawMessage `json:"result,omitempty"`
 	Error        *rpc.Error      `json:"error,omitempty"`
+}
+
+type reservation struct {
+	path    string
+	target  string
+	release func()
+}
+
+func (r *reservation) finish(result any, startErr *error) error {
+	defer r.release()
+	return finishRequest(r.path, r.target, result, startErr)
 }
 
 // UnknownOutcome is the refusal of a start whose outcome the node cannot confirm.
@@ -66,10 +78,14 @@ func (s *Store) Begin(ctx context.Context, dataDir string, key proto.StartIdempo
 }
 
 func (s *Store) begin(ctx context.Context, dataDir string, key proto.StartIdempotencyKey) (*startRequestReceipt, func(any, *error) error, error) {
-	return s.beginFor(ctx, dataDir, key, "")
+	receipt, reserved, err := s.beginFor(ctx, dataDir, key, "")
+	if reserved == nil {
+		return receipt, nil, err
+	}
+	return nil, reserved.finish, nil
 }
 
-func (s *Store) beginFor(ctx context.Context, dataDir string, key proto.StartIdempotencyKey, target string) (*startRequestReceipt, func(any, *error) error, error) {
+func (s *Store) beginFor(ctx context.Context, dataDir string, key proto.StartIdempotencyKey, target string) (*startRequestReceipt, *reservation, error) {
 	if dataDir == "" {
 		return nil, nil, errors.New("the node has no data directory for Agent start receipts")
 	}
@@ -120,7 +136,8 @@ func (s *Store) beginFor(ctx context.Context, dataDir string, key proto.StartIde
 			}
 			err = os.ErrNotExist
 		}
-		if !errors.Is(err, os.ErrNotExist) {
+		prepared := err == nil && target != "" && receipt.ResumePhase == resumePrepared
+		if !prepared && !errors.Is(err, os.ErrNotExist) {
 			b.mu.Unlock()
 			return receipt, nil, err
 		}
@@ -128,9 +145,11 @@ func (s *Store) beginFor(ctx context.Context, dataDir string, key proto.StartIde
 			b.mu.Unlock()
 			return nil, nil, expiredStartKey()
 		}
-		if err := s.reserveStartRequest(dataDir, dir, path, now); err != nil {
-			b.mu.Unlock()
-			return nil, nil, err
+		if !prepared {
+			if err := s.reserveStartRequest(dataDir, dir, path, target, now); err != nil {
+				b.mu.Unlock()
+				return nil, nil, err
+			}
 		}
 		if time.Since(issued) >= proto.StartIdempotencyKeep {
 			b.mu.Unlock()
@@ -142,15 +161,12 @@ func (s *Store) beginFor(ctx context.Context, dataDir string, key proto.StartIde
 		done := make(chan struct{})
 		b.running[name] = done
 		b.mu.Unlock()
-		return nil, func(result any, startErr *error) error {
-			defer func() {
-				b.mu.Lock()
-				delete(b.running, name)
-				close(done)
-				b.mu.Unlock()
-			}()
-			return finishRequest(path, target, result, startErr)
-		}, nil
+		return nil, &reservation{path: path, target: target, release: func() {
+			b.mu.Lock()
+			delete(b.running, name)
+			close(done)
+			b.mu.Unlock()
+		}}, nil
 	}
 }
 
@@ -264,15 +280,21 @@ func readStartReceipt(path string) (*startRequestReceipt, error) {
 	defer f.Close()
 	raw, err := io.ReadAll(io.LimitReader(f, maxStartReceiptBytes+1))
 	var r startRequestReceipt
-	if err != nil || len(raw) > maxStartReceiptBytes || json.Unmarshal(raw, &r) != nil ||
-		(r.Error == nil && len(r.Result) == 0) {
-		// An empty reservation can be from a process that crashed after launch.
+	if err != nil || len(raw) > maxStartReceiptBytes || json.Unmarshal(raw, &r) != nil {
+		return nil, UnknownOutcome()
+	}
+	if r.ResumePhase == resumePrepared && r.ResumeTarget != "" && strings.HasPrefix(filepath.Base(path), resumePrefix) &&
+		r.Error == nil && len(r.Result) == 0 {
+		return &r, nil
+	}
+	if r.ResumePhase != "" || (r.Error == nil && len(r.Result) == 0) {
+		// A dispatch in progress, or a legacy empty reservation, may have launched.
 		return nil, UnknownOutcome()
 	}
 	return &r, nil
 }
 
-func (s *Store) reserveStartRequest(dataDir, dir, path string, now time.Time) error {
+func (s *Store) reserveStartRequest(dataDir, dir, path, target string, now time.Time) error {
 	if err := os.Mkdir(dir, 0o700); err != nil && !errors.Is(err, os.ErrExist) {
 		return err
 	}
@@ -289,6 +311,16 @@ func (s *Store) reserveStartRequest(dataDir, dir, path string, now time.Time) er
 	}
 	if kept >= maxStartRequests {
 		return &rpc.Error{Code: "start_idempotency_full", Message: "The computer has too many recent Agent start requests."}
+	}
+	if target != "" {
+		// Publish a complete reservation without overwriting a competing node's
+		// receipt or exposing an empty file to a node recovering from a crash.
+		prepared := startRequestReceipt{ResumeTarget: target, ResumePhase: resumePrepared}
+		err := writeReceipt(path, prepared, os.Link)
+		if errors.Is(err, os.ErrExist) {
+			return UnknownOutcome()
+		}
+		return err
 	}
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if errors.Is(err, os.ErrExist) {
@@ -309,6 +341,9 @@ func (s *Store) pruneStartRequests(dir string, entries []os.DirEntry, now time.T
 	kept := 0
 	for _, entry := range entries {
 		name := entry.Name()
+		if name == resumeDispatchLock {
+			continue
+		}
 		if stamp, ok := startPrunedThrough(name); ok {
 			boundary = max(boundary, stamp)
 			markers = append(markers, name)
@@ -427,6 +462,17 @@ func finishRequest(path, target string, result any, startErr *error) error {
 			r.Error.Data, _ = json.Marshal(data)
 		}
 	}
+	if err := writeReceipt(path, r, os.Rename); err != nil {
+		return err
+	}
+	if r.Error != nil {
+		// The first caller and a replay see the same definitive node reply.
+		*startErr = r.Error
+	}
+	return nil
+}
+
+func writeReceipt(path string, r startRequestReceipt, publish func(string, string) error) error {
 	body, err := json.Marshal(r)
 	if err != nil {
 		return err
@@ -444,15 +490,8 @@ func finishRequest(path, target string, result any, startErr *error) error {
 	if err := errors.Join(writeErr, f.Sync(), f.Close()); err != nil {
 		return err
 	}
-	if err := os.Rename(f.Name(), path); err != nil {
+	if err := publish(f.Name(), path); err != nil {
 		return err
 	}
-	if err := syncDir(dir); err != nil {
-		return err
-	}
-	if r.Error != nil {
-		// The first caller and a replay see the same definitive node reply.
-		*startErr = r.Error
-	}
-	return nil
+	return syncDir(dir)
 }

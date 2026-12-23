@@ -144,7 +144,7 @@ func nudgeTargetMatches(cur, expected *assistantwire.RolePipeline) bool {
 	}
 	if cur.ReceiptNudge.Count != expected.ReceiptNudge.Count || cur.ReceiptNudge.Attempts != expected.ReceiptNudge.Attempts ||
 		cur.ReceiptNudge.Delivery != expected.ReceiptNudge.Delivery || cur.ReceiptNudge.RetryUnseen != expected.ReceiptNudge.RetryUnseen ||
-		cur.ReceiptNudge.DeferredChecks != expected.ReceiptNudge.DeferredChecks ||
+		cur.ReceiptNudge.Dispatching != expected.ReceiptNudge.Dispatching || cur.ReceiptNudge.DeferredChecks != expected.ReceiptNudge.DeferredChecks ||
 		!cur.ReceiptNudge.NextAt.Equal(expected.ReceiptNudge.NextAt) || !cur.ReceiptNudge.LastAt.Equal(expected.ReceiptNudge.LastAt) {
 		return false
 	}
@@ -175,12 +175,35 @@ func SendReceiptNudge(ctx context.Context, h DeliveryHost, p *assistantwire.Role
 	if !ok {
 		return ErrConflict
 	}
-	claim, err := submitAutomaticNudge(ctx, h, source, p, now)
+	claim, err := claimAutomaticNudge(ctx, h, p, now)
 	if err != nil {
 		return err
 	}
+	deferAttempt := func(cause error, notSent bool) error {
+		next := Clone(claim)
+		n := next.ReceiptNudge
+		// A local failure on re-entry proves nothing about the earlier call.
+		n.Dispatching = p.ReceiptNudge.Dispatching
+		if notSent && !n.Dispatching {
+			n.Delivery = proto.SessionDeliveryNotSent
+		}
+		n.DeferredChecks = min(n.DeferredChecks+1, receiptNudgeCheckBackoffMax)
+		n.NextAt = now.Add(ReceiptNudgeDelay * time.Duration(n.DeferredChecks))
+		if err := cancelReminderClaim(ctx, h, next, now); err != nil {
+			return err
+		}
+		return cause
+	}
+	if !checkAutomaticNudge(ctx, h, source, claim, now) {
+		return deferAttempt(ErrConflict, false)
+	}
 	ss, _ := StageSessionFor(claim, claim.Current)
-	status, sendErr := sendReceiptReminder(ctx, h, claim, ss, claim.ReceiptNudge, lang, claim.ReceiptNudge.RetryUnseen)
+	attempt := *claim.ReceiptNudge
+	spendReminderAttempt(&attempt, now)
+	status, sendErr := sendReceiptReminder(ctx, h, claim, ss, &attempt, lang, attempt.RetryUnseen)
+	if status == proto.SessionDeliveryNotSent {
+		return deferAttempt(reminderOutcome(status, sendErr, lang), true)
+	}
 	if _, err := recordAutomaticNudge(context.WithoutCancel(ctx), h, claim, now, status, false); err != nil {
 		return err
 	}

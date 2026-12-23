@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 	"time"
 
@@ -76,22 +77,30 @@ func (r decisionAnswerReceipt) phase() proto.SessionDeliveryState {
 type probeKey struct{}
 
 type decisionProbe struct {
-	receipt *decisionAnswerReceipt
-	persist func(previous, next *DecisionAnswerReceipt) error
-	retry   bool
+	receipt        *decisionAnswerReceipt
+	persist        func(previous, next *DecisionAnswerReceipt) error
+	retry          bool
+	handbackReason func(error, bool) string
 }
 
 // WithProbe installs the persistence step for the final target selected by the
 // task router. A restored intent is never rebound to a different worker or key.
 func (r *decisionAnswerReceipt) WithProbe(ctx context.Context, persist func(previous, next *DecisionAnswerReceipt) error) context.Context {
-	return context.WithValue(ctx, probeKey{}, decisionProbe{receipt: r, persist: persist, retry: r.ProbeID != ""})
+	return r.WithHandbackProbe(ctx, persist, nil)
+}
+
+// WithHandbackProbe applies the route's disposition to a definitive refusal
+// before its first durable write, including channels without a retry button.
+func (r *decisionAnswerReceipt) WithHandbackProbe(ctx context.Context, persist func(*DecisionAnswerReceipt, *DecisionAnswerReceipt) error,
+	handbackReason func(error, bool) string) context.Context {
+	return context.WithValue(ctx, probeKey{}, decisionProbe{receipt: r, persist: persist, retry: r.ProbeID != "", handbackReason: handbackReason})
 }
 
 func PrepareDecisionProbe(ctx context.Context, machine, session, msgID string) error {
-	return prepareDecisionProbe(ctx, machine, session, msgID, false)
+	return prepareDecisionProbe(ctx, machine, session, msgID, "")
 }
 
-func prepareDecisionProbe(ctx context.Context, machine, session, msgID string, resume bool) error {
+func prepareDecisionProbe(ctx context.Context, machine, session, msgID string, entity wireids.SessionID) error {
 	p, ok := ctx.Value(probeKey{}).(decisionProbe)
 	if !ok {
 		return nil
@@ -102,14 +111,15 @@ func prepareDecisionProbe(ctx context.Context, machine, session, msgID string, r
 	r := p.receipt
 	if p.retry {
 		if r.HandbackPending() || r.phase() == proto.SessionDeliveryDelivered || r.phase() == proto.SessionDeliveryQueued ||
-			machine != r.ProbeMachine || session != r.ProbeSession || msgID != r.ProbeID {
+			machine != r.ProbeMachine || session != r.ProbeSession || msgID != r.ProbeID ||
+			entity != "" && (!r.Resume.Required || string(entity) != r.resumeEntity()) {
 			return errors.New("decision relay target changed")
 		}
 		return nil
 	}
 	intent := *r
 	intent.ProbeMachine, intent.ProbeSession, intent.ProbeID = machine, session, msgID
-	intent.Resume.Required = resume
+	intent.Resume.Required, intent.Resume.Entity = entity != "", entity
 	intent.ProbePhase, intent.NeedsReconcile = proto.SessionDeliveryPrepared, true
 	var prior *decisionAnswerReceipt
 	if r.Delivery != Verifying { // a card already committed the answer and its pending receipt together
@@ -132,7 +142,13 @@ func (p decisionProbe) advance(phase proto.SessionDeliveryState, cause error) er
 	// Commit the handback obligation with the first definitive rejection.
 	// A crash here must never offer this answer to another worker.
 	if rejected, ok := errors.AsType[*rpc.Error](cause); phase == proto.SessionDeliveryRejected && ok && rejected.Code == proto.CodeAgentStopped {
-		next.HandbackReason = rejected.Code
+		return p.handback(next, rejected.Code)
+	}
+	if cause != nil && p.handbackReason != nil && (phase == proto.SessionDeliveryRejected ||
+		!p.retry && (phase == proto.SessionDeliveryNotSent || phase == proto.SessionDeliveryUnknown)) {
+		if reason := p.handbackReason(cause, phase == proto.SessionDeliveryRejected); reason != "" {
+			return p.receipt.RequestHandback(reason, p.persist)
+		}
 	}
 	if next.Delivery == "blocked" && phase == proto.SessionDeliverySubmitted {
 		next.Delivery, next.LastError = "pending", ""
@@ -144,7 +160,11 @@ func (p decisionProbe) advance(phase proto.SessionDeliveryState, cause error) er
 }
 
 func (p decisionProbe) commit(next decisionAnswerReceipt) error {
-	if err := p.persist(p.receipt, &next); err != nil {
+	prior := p.receipt
+	if prior.Delivery == Verifying && prior.ProbeID == "" && !prior.HandbackPending() {
+		prior = nil // a supervisor relay has no record until the router picks or rules out its recipient
+	}
+	if err := p.persist(prior, &next); err != nil {
 		return err
 	}
 	*p.receipt = next
@@ -227,7 +247,7 @@ func (r decisionAnswerReceipt) Rejected() bool {
 // HandbackPending reports that a stopped recipient still needs a supervisor. The
 // delivery transitions to none after the exact ask reaches the outbox.
 func (r *decisionAnswerReceipt) HandbackPending() bool {
-	return r.Unsettled() && r.Rejected() && (r.HandbackReason == proto.CodeAgentStopped || r.HandbackReason == "resume_not_allowed")
+	return r.Unsettled() && r.Rejected() && (r.HandbackReason == proto.CodeAgentStopped || r.HandbackReason == "resume_not_allowed" || r.HandbackReason == supervisorHandoff)
 }
 
 // AfterWriteFailure keeps stopped evidence and the original wake key when
@@ -245,6 +265,9 @@ func (r decisionAnswerReceipt) HandbackCause(lang i18n.Lang) error {
 	}
 	// The router handles both as a stopped recipient, while the handback
 	// retains the specific reason the original recipient cannot be reached.
+	if r.HandbackReason == supervisorHandoff {
+		return errors.New(r.LastError)
+	}
 	key := "rpc-errors.agent_stopped"
 	if r.HandbackReason == "resume_not_allowed" {
 		key = "rpc-errors.resume_not_allowed"
@@ -432,7 +455,7 @@ func (r decisionAnswerReceipt) Observation(ctx context.Context, call func(contex
 		phase = proto.SessionDeliveryUnknown
 	}
 	if phase.AwaitingReceipt() {
-		phase = callerror.ReconcileSessionDelivery(phase, decisionEcho(ctx, r.ProbeMachine, r.ProbeSession, r.ProbeID, call))
+		phase = callerror.ReconcileSessionDelivery(phase, decisionEcho(ctx, r.ProbeMachine, r.resumeEntity(), r.ProbeID, call))
 	}
 	return phase == proto.SessionDeliveryDelivered, phase == proto.SessionDeliveryPrepared ||
 		phase == proto.SessionDeliveryNotSent || phase == proto.SessionDeliveryRejected
@@ -474,9 +497,13 @@ func (r *decisionAnswerReceipt) Confirm(persist func(previous, next *DecisionAns
 
 // OriginalTarget restricts a prepared retry to the worker still linked to the task.
 func (r decisionAnswerReceipt) OriginalTarget(agents []proto.Session) (proto.Session, bool) {
-	target, found := proto.UniqueSessionNamed(agents, r.ProbeMachine, r.ProbeSession)
-	return PinDecisionSession(target, r.ProbeSession), found && !target.IsSubagent && !target.IsDeleted() &&
-		(target.SessionID == r.ProbeSession || r.Resume.Required)
+	return OriginalDecisionSession(agents, r.ProbeMachine, r.ProbeSession, r.resumeEntity())
+}
+
+// OriginalDecisionSession verifies the bound address still names the exact recipient.
+func OriginalDecisionSession(agents []proto.Session, machine, address, entity string) (proto.Session, bool) {
+	target, found := proto.UniqueSessionNamed(agents, machine, address)
+	return target, found && !target.IsSubagent && !target.IsDeleted() && target.SessionID == entity
 }
 
 // SendTaskMessage runs the same durable protocol for every ordinary decision
@@ -497,8 +524,12 @@ func SendTaskMessageWithReceipt(ctx context.Context, machine, method string, par
 		}
 		return call(ctx, machine, method, params, reply)
 	}
-	if p.receipt.Resume.Required && !p.receipt.Resume.Ready {
-		return afterWrite(method, errors.New("the original session resume awaits confirmation"))
+	if r := p.receipt; r.Resume.Required {
+		if !r.Resume.Ready || machine != r.ProbeMachine || params["session_id"] != r.ProbeSession || params["client_msg_id"] != r.ProbeID {
+			return afterWrite(method, errors.New("the original decision session is not ready for this answer"))
+		}
+		params = maps.Clone(params)
+		params["session_id"] = r.resumeEntity()
 	}
 	wireMethod := method
 	if p.receipt.GuardedRetry || p.receipt.phase().AwaitingReceipt() {
@@ -535,13 +566,11 @@ func SendTaskMessageWithReceipt(ctx context.Context, machine, method string, par
 // obligation in the same write. Never clear Submitted before that write:
 // a crash could otherwise issue another wake before admitting the handback.
 func (p decisionProbe) refuseResume(method string, err error, afterWrite func(string, error) error) error {
-	next := *p.receipt
-	next.ProbePhase = proto.SessionDeliveryRejected
-	next.HandbackReason = "resume_not_allowed"
+	reason := "resume_not_allowed"
 	if refusal, ok := errors.AsType[*rpc.Error](err); ok && refusal.Code == proto.CodeAgentStopped {
-		next.HandbackReason = proto.CodeAgentStopped
+		reason = proto.CodeAgentStopped
 	}
-	if saveErr := p.commit(next); saveErr != nil {
+	if saveErr := p.handback(*p.receipt, reason); saveErr != nil {
 		return afterWrite(method, errors.Join(err, saveErr))
 	}
 	return err

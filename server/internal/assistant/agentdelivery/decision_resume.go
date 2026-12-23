@@ -1,6 +1,7 @@
 package agentdelivery
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"maps"
@@ -13,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 // A wake only makes the original recipient available. The answer uses the
@@ -23,14 +25,15 @@ type decisionResume struct {
 	Ready     bool                       `json:"ready,omitempty"`
 	Compact   bool                       `json:"compact,omitempty"`
 	Key       proto.ResumeIdempotencyKey `json:"key,omitempty"`
+	Entity    wireids.SessionID          `json:"entity,omitempty"`
 }
 
 func (r decisionResume) CanWake() bool {
 	return !r.Ready && (!r.Submitted || r.Key != "")
 }
 
-// PinDecisionSession keeps the address used for the existing message key
-// while retaining the listed UUID as evidence for matching its resume reply.
+// PinDecisionSession retains the task link for routing metadata and for
+// deriving the original message key.
 func PinDecisionSession(row proto.Session, id string) proto.Session {
 	if row.SessionID != id && row.SessionID != "" {
 		row.SetAliases(slices.Concat(row.Aliases(), []string{row.SessionID}))
@@ -39,9 +42,8 @@ func PinDecisionSession(row proto.Session, id string) proto.Session {
 	return row
 }
 
-func MatchResumeReply(want, got proto.Session) bool {
-	return got.SessionID != "" && (got.MachineID == "" || got.MachineID == want.MachineID) &&
-		(proto.SessionNamesID(got, want.SessionID) || proto.SessionNamesID(want, got.SessionID))
+func (r decisionAnswerReceipt) resumeEntity() string {
+	return cmp.Or(string(r.Resume.Entity), r.ProbeSession)
 }
 
 func CanReceiveOwnerAnswer(row proto.Session) bool {
@@ -60,8 +62,11 @@ func OwnerAnswerSendableAgents(live []proto.Session, last proto.Session) ([]prot
 	return sendable, last
 }
 
-func PrepareDecisionResume(ctx context.Context, machine, session, msgID string) error {
-	return prepareDecisionProbe(ctx, machine, session, msgID, true)
+func PrepareDecisionResume(ctx context.Context, machine, session, entity, msgID string) error {
+	if entity == "" {
+		return errors.New("the decision resume has no original session")
+	}
+	return prepareDecisionProbe(ctx, machine, session, msgID, wireids.SessionID(entity))
 }
 
 func HasDecisionProbe(ctx context.Context) bool {
@@ -106,7 +111,7 @@ func ObserveDecisionResume(ctx context.Context) error {
 // retry an explicit non-execution, or reconcile an unresolved start by a live
 // observation of the exact linked session. A start never submits the answer.
 func StartDecisionSession(ctx context.Context, machine string, params map[string]any, compact bool,
-	call func(context.Context, string, string, any, any) error, matches func(proto.Session) bool,
+	call func(context.Context, string, string, any, any) error,
 	uncertain func(error) bool, afterWrite func(string, error) error,
 ) error {
 	method := assistantwire.DeviceSessionStart
@@ -127,12 +132,16 @@ func StartDecisionSession(ctx context.Context, machine string, params map[string
 	first := !resume.Submitted
 	if first {
 		resume.Submitted, resume.Compact = true, resume.Compact || compact
-		resume.Key = proto.ResumeIdempotencyKey(proto.NewStartIdempotencyKey(time.Now()))
+		if resume.Key == "" {
+			resume.Key = proto.ResumeIdempotencyKey(proto.NewStartIdempotencyKey(time.Now()))
+		}
 	}
 	// A previous save may have committed without returning a receipt.
 	if err := p.saveResume(resume); err != nil {
 		return afterWrite(method, err)
 	}
+	params = maps.Clone(params)
+	params["resume_session_id"] = p.receipt.resumeEntity()
 	keyed := maps.Clone(params)
 	keyed["resume_key"] = resume.Key
 	err := call(ctx, machine, devicewire.MethodResumeSessionOnce, keyed, &reply)
@@ -150,7 +159,9 @@ func StartDecisionSession(ctx context.Context, machine string, params map[string
 		_, busy := runtimebusy.Refusal(err)
 		refusal, coded := errors.AsType[*rpc.Error](err)
 		if busy || coded && proto.ResumeRetrySafe(refusal.Code, refusal.Data) || errors.Is(err, rpc.ErrNotSent) || errors.Is(err, rpc.ErrNotWritten) {
-			if resume.Key == "" {
+			if first {
+				// This attempt could not run. An earlier uncertain attempt
+				// would still prevent an unkeyed fallback.
 				resume.Submitted = false
 				err = errors.Join(err, p.saveResume(resume))
 			}
@@ -162,7 +173,7 @@ func StartDecisionSession(ctx context.Context, machine string, params map[string
 		}
 		return afterWrite(method, err)
 	}
-	if !matches(reply.Session) {
+	if reply.Session.SessionID != p.receipt.resumeEntity() || reply.Session.MachineID != "" && reply.Session.MachineID != machine {
 		return afterWrite(method, errors.New("the resumed session was not confirmed"))
 	}
 	return afterWrite(method, ObserveDecisionResume(ctx))

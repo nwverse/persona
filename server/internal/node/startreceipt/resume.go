@@ -3,14 +3,47 @@ package startreceipt
 import (
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
+	"time"
 
+	"github.com/nwverse/persona/server/internal/link"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
+const (
+	resumePrepared     = "prepared"
+	resumeDispatching  = "dispatching"
+	resumeDispatchLock = ".resume-dispatch.lock"
+)
+
+// Two overlapping node processes can both find a prepared resume. Recheck
+// and consume that proof under a short disk lock, releasing it before the
+// dispatcher runs. A crash after this point leaves the outcome unknown.
+func (r *reservation) submitResume(ctx context.Context, key proto.StartIdempotencyKey) error {
+	unlock, err := link.LockFile(filepath.Join(filepath.Dir(r.path), resumeDispatchLock), true)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	stored, err := readStartReceipt(r.path)
+	if err != nil || stored.ResumePhase != resumePrepared || stored.ResumeTarget != r.target {
+		return UnknownOutcome()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if issued, err := key.IssuedAt(); err != nil || time.Since(issued) >= proto.StartIdempotencyKeep {
+		return expiredStartKey()
+	}
+	stored.ResumePhase = resumeDispatching
+	return writeReceipt(r.path, *stored, os.Rename)
+}
+
 // Resume reserves a receipt for the existing session before running the
 // ordinary resume dispatcher. The key cannot start a new session or inject
-// input, and an unresolved reservation never runs the dispatcher again.
+// input. Only a prepared receipt proves that dispatch has not begun.
 func (s *Store) Resume(ctx context.Context, dir string, raw json.RawMessage,
 	launch func(json.RawMessage) (any, error),
 ) (out any, err error) {
@@ -39,7 +72,8 @@ func (s *Store) Resume(ctx context.Context, dir string, raw json.RawMessage,
 		p.ClientMsgID != "" || len(p.Images)+len(p.Keys)+len(p.PreKeys) != 0 {
 		return nil, &rpc.Error{Code: "invalid_params", Message: "A keyed resume requires an existing session without input."}
 	}
-	r, finish, err := s.beginFor(ctx, dir, proto.StartIdempotencyKey(p.Key), p.Session)
+	key := proto.StartIdempotencyKey(p.Key)
+	r, reserved, err := s.beginFor(ctx, dir, key, p.Session)
 	if err != nil {
 		return nil, err
 	}
@@ -49,8 +83,12 @@ func (s *Store) Resume(ctx context.Context, dir string, raw json.RawMessage,
 		}
 		return r.Result, nil
 	}
+	if err := reserved.submitResume(ctx, key); err != nil {
+		reserved.release()
+		return nil, err
+	}
 	defer func() {
-		if finish(out, &err) != nil {
+		if reserved.finish(out, &err) != nil {
 			out, err = nil, UnknownOutcome()
 		}
 	}()

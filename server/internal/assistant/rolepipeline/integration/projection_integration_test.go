@@ -123,7 +123,7 @@ func (h *roleTestHub) DeviceCall(_ context.Context, p assistant.DeviceCall) (jso
 		return json.Marshal(map[string]any{"sessions": sessions})
 	case assistantwire.DeviceSessionItems:
 		return json.Marshal(map[string]any{"items": []proto.Item{}})
-	case assistantwire.DeviceSessionSend:
+	case assistantwire.DeviceSessionSend, assistantwire.DeviceSessionSendOnce:
 		var params struct {
 			SessionID   string `json:"session_id"`
 			Text        string `json:"text"`

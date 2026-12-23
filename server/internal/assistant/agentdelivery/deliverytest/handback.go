@@ -89,19 +89,23 @@ type Handback struct {
 }
 
 func CheckHandbackRestart(t *testing.T, open func(testing.TB) *db.DB, wait func(testing.TB, string, func() bool),
-	setup func(*testing.T, *db.DB, platform.Store, bool) Handback) {
+	setup func(*testing.T, *db.DB, platform.Store, proto.StopCause) Handback) {
 	t.Helper()
-	for _, fault := range []string{"send_commit_loss", "resume_commit_loss", "resume_outbox_failure"} {
+	for _, fault := range []string{"send_commit_loss", "send_outbox_failure", "resume_commit_loss", "resume_outbox_failure", "preflight_commit_loss", "preflight_outbox_failure"} {
 		t.Run(fault, func(t *testing.T) {
 			t.Setenv("PERSONA_RELAY_ROW_WRITES", "0")
-			st := &interruptedRejection{database: open(t), failOutbox: fault == "resume_outbox_failure"}
-			resume := fault != "send_commit_loss"
-			h := setup(t, st.database, platformtest.OverrideDB(st.database, st), resume)
+			st := &interruptedRejection{database: open(t), failOutbox: strings.HasSuffix(fault, "_outbox_failure")}
 			var attempts, wakes atomic.Int32
+			var stop proto.StopCause
 			wantReason, wantSends, wantWakes := proto.CodeAgentStopped, int32(1), int32(0)
-			if resume {
-				wantReason, wantSends, wantWakes = "resume_not_allowed", 0, 1
+			switch {
+			case strings.HasPrefix(fault, "resume_"):
+				stop, wantReason, wantSends, wantWakes = proto.StopIdle, "resume_not_allowed", 0, 1
+			case strings.HasPrefix(fault, "preflight_"):
+				// A user stop forbids an automatic wake even though the node is online.
+				stop, wantReason, wantSends = proto.StopUser, "resume_not_allowed", 0
 			}
+			h := setup(t, st.database, platformtest.OverrideDB(st.database, st), stop)
 			for _, method := range []string{devicewire.MethodResumeSessionOnce, assistantwire.DeviceSessionStart} {
 				h.OnNode(method, func(machine string, raw json.RawMessage) (any, error) {
 					wakes.Add(1)
@@ -119,7 +123,7 @@ func CheckHandbackRestart(t *testing.T, open func(testing.TB) *db.DB, wait func(
 				})
 			}
 			wantHTTP := http.StatusAccepted
-			if st.failOutbox {
+			if st.failOutbox || stop == proto.StopUser {
 				wantHTTP = http.StatusServiceUnavailable
 			}
 			if out := h.Accept(); out.Code != wantHTTP || !st.stopped.Load() {
@@ -138,8 +142,9 @@ func CheckHandbackRestart(t *testing.T, open func(testing.TB) *db.DB, wait func(
 			}
 			h.Restart()
 			intent := h.Receipt()
-			if intent == nil || !intent.Sweepable() || !intent.Rejected() || intent.HandbackReason != wantReason || intent.Resume.Submitted != resume ||
-				!intent.DecisionAskedAt.Equal(h.AskedAt) || intent.ProbeID == "" || intent.PipelineResumePending {
+			if intent == nil || !intent.Sweepable() || !intent.Rejected() || intent.HandbackReason != wantReason || intent.Resume.Submitted != (wantWakes > 0) ||
+				!intent.DecisionAskedAt.Equal(h.AskedAt) || intent.ProbeID == "" || intent.PipelineResumePending ||
+				intent.ProbeMachine != h.Machine || intent.ProbeSession != h.Session || stop != "" && string(intent.Resume.Entity) != h.Session {
 				t.Fatalf("missing original handback: %+v", intent)
 			}
 			h.Replay()

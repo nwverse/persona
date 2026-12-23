@@ -298,24 +298,25 @@ func TestKeyedResumeRPCReplaysAfterNodeRestart(t *testing.T) {
 	}
 	n.state.stopped(startThread, proto.StopTaskCompleted)
 	launches := orcaStartFiles(t, host, procs)
+	creates := func() int { return host.Count("terminal.create") }
 	key := proto.NewStartIdempotencyKey(time.Now())
 	params := map[string]any{"resume_session_id": startThread, "resume_automatic": true}
 	params["idempotency_key"] = key
-	if _, err := request(t, n, "session.start", params); err == nil || len(launches()) != 0 {
-		t.Fatalf("ordinary start key resumed a session: %v", err)
+	if _, err := request(t, n, "session.start", params); err == nil || len(launches()) != 0 || creates() != 0 {
+		t.Fatalf("ordinary start key resumed a session: %v, terminal.create=%d", err, creates())
 	}
 	delete(params, "idempotency_key")
 	params["resume_key"] = key
 	params["session_id"] = "a-different-session"
-	if _, err := request(t, n, devicewire.MethodResumeSessionOnce, params); err == nil || len(launches()) != 0 {
-		t.Fatalf("mixed session identity resumed a session: %v", err)
+	if _, err := request(t, n, devicewire.MethodResumeSessionOnce, params); err == nil || len(launches()) != 0 || creates() != 0 {
+		t.Fatalf("mixed session identity resumed a session: %v, terminal.create=%d", err, creates())
 	}
 	delete(params, "session_id")
 	for _, node := range []*Node{n, {dir: n.dir, home: n.home}} {
 		out, err := request(t, node, devicewire.MethodResumeSessionOnce, params)
 		got, _ := out["session"].(map[string]any)
-		if err != nil || got["session_id"] != startThread || len(launches()) != 1 {
-			t.Fatalf("keyed resume: session=%v, error=%v, launches=%v", got, err, launches())
+		if err != nil || got["session_id"] != startThread || len(launches()) != 1 || creates() != 1 {
+			t.Fatalf("keyed resume: session=%v, error=%v, launches=%v, terminal.create=%d", got, err, launches(), creates())
 		}
 	}
 	if got := launches(); len(got) != 1 || got[0].Prompt != "" || got[0].Dir != cwd || strings.Join(got[0].Argv, " ") != "codex resume "+startThread {

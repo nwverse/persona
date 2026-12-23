@@ -28,7 +28,7 @@ type reminderNode struct {
 
 func (h *reminderNode) Save(ctx context.Context, p *assistantwire.RolePipeline, expected int64, now time.Time) (*assistantwire.RolePipeline, error) {
 	saved, err := h.selfHealHost.Save(ctx, p, expected, now)
-	if err == nil && h.afterSubmit != nil && len(saved.RecoveryOps) > 0 && saved.RecoveryOps[0].NudgeDelivery == proto.SessionDeliverySubmitted {
+	if err == nil && h.afterSubmit != nil && len(saved.RecoveryOps) > 0 && saved.RecoveryOps[0].NudgeDispatching {
 		h.afterSubmit()
 		h.afterSubmit = nil
 	}
@@ -51,7 +51,7 @@ func (h *reminderNode) Call(_ context.Context, machine, method string, params, o
 		}
 		*out.(*proto.SessionEchoStatus) = proto.SessionEchoStatus{State: h.echo}
 		return nil
-	case assistantwire.DeviceSessionSend, proto.MethodSessionSendUnseen:
+	case assistantwire.DeviceSessionSendOnce, proto.MethodSessionSendUnseen:
 		data := params.(map[string]any)
 		key := data["client_msg_id"].(string)
 		h.methods = append(h.methods, method)
@@ -60,9 +60,9 @@ func (h *reminderNode) Call(_ context.Context, machine, method string, params, o
 			return errors.New("wrong reminder target")
 		}
 		p, _ := h.load()
-		if n := currentNudge(p); n == nil || n.LastKey != key || n.Delivery != proto.SessionDeliverySubmitted {
-			if len(p.RecoveryOps) == 0 || p.RecoveryOps[0].EffectKey != key || p.RecoveryOps[0].NudgeDelivery != proto.SessionDeliverySubmitted {
-				return errors.New("reminder sent before saving submission")
+		if n := currentNudge(p); n == nil || n.LastKey != key || !n.Dispatching || n.Delivery != proto.SessionDeliveryPrepared {
+			if len(p.RecoveryOps) == 0 || p.RecoveryOps[0].EffectKey != key || !p.RecoveryOps[0].NudgeDispatching || p.RecoveryOps[0].NudgeDelivery != proto.SessionDeliveryPrepared {
+				return errors.New("reminder sent before winning its dispatch claim")
 			}
 		}
 		if h.writeErr != nil {
@@ -71,7 +71,7 @@ func (h *reminderNode) Call(_ context.Context, machine, method string, params, o
 		if h.reply.Delivered != "none" {
 			h.writes++
 		}
-		*out.(*proto.SessionSendReceipt) = h.reply
+		out.(*reminderReceipt).SessionSendReceipt = h.reply
 		return nil
 	}
 	return errors.New("unexpected reminder RPC")
@@ -127,7 +127,7 @@ func TestManualNudgeExplicitNotSentRetriesOriginalKeyWithoutEcho(t *testing.T) {
 			cur, _ := node.load()
 			op := cur.RecoveryOps[0]
 			if op.NudgeSubmitted || op.NudgeDelivery != proto.SessionDeliveryNotSent || !op.Pending || op.Stale ||
-				!op.NudgeRetryAt.Equal(now.Add(ReceiptNudgeDelay)) || op.NudgeAttempts != 1 || !reflect.DeepEqual(cur.ReceiptNudge, p.ReceiptNudge) {
+				!op.NudgeRetryAt.Equal(now.Add(ReceiptNudgeDelay)) || op.NudgeAttempts != 0 || op.NudgeChecks != 1 || op.NudgeDispatching || !reflect.DeepEqual(cur.ReceiptNudge, p.ReceiptNudge) {
 				t.Fatalf("unsent reminder did not preserve escalation and backoff: %+v", cur)
 			}
 			node.writeErr = nil
@@ -139,8 +139,8 @@ func TestManualNudgeExplicitNotSentRetriesOriginalKeyWithoutEcho(t *testing.T) {
 			}
 			cur, replayed, err := Recover(t.Context(), h, "t1", manualNudgeRequest(), op.NudgeRetryAt.Add(time.Second))
 			if err != nil || !replayed || HasPendingRecovery(cur) || node.writes != 1 || node.checks != 0 ||
-				!slices.Equal(node.keys, []string{op.EffectKey, op.EffectKey}) || !slices.Equal(node.methods, []string{assistantwire.DeviceSessionSend, assistantwire.DeviceSessionSend}) ||
-				cur.ReceiptNudge.SentAt.IsZero() || cur.RecoveryOps[0].NudgeDelivery != proto.SessionDeliveryDelivered {
+				!slices.Equal(node.keys, []string{op.EffectKey, op.EffectKey}) || !slices.Equal(node.methods, []string{assistantwire.DeviceSessionSendOnce, assistantwire.DeviceSessionSendOnce}) ||
+				cur.ReceiptNudge.SentAt.IsZero() || cur.ReceiptNudge.Attempts != 1 || cur.RecoveryOps[0].NudgeAttempts != 1 || cur.RecoveryOps[0].NudgeDelivery != proto.SessionDeliveryDelivered {
 				t.Fatalf("replay after explicit failure: writes=%d probes=%d keys=%v methods=%v err=%v", node.writes, node.checks, node.keys, node.methods, err)
 			}
 		})
@@ -184,7 +184,7 @@ func TestManualNudgeRefusalAndExhaustionReleaseOwnership(t *testing.T) {
 				node.restart(t)
 				cur, _ := node.load()
 				op := cur.RecoveryOps[0]
-				if !op.Pending || op.NudgeSubmitted || op.NudgeAttempts != i || op.NudgeRetryAt.Sub(now) != ReceiptNudgeDelay*time.Duration(i) {
+				if !op.Pending || op.NudgeSubmitted || op.NudgeDispatching || op.NudgeAttempts != 0 || op.NudgeChecks != i || op.NudgeRetryAt.Sub(now) != ReceiptNudgeDelay*time.Duration(i) {
 					t.Fatalf("lost retry budget: %+v", op)
 				}
 				now = op.NudgeRetryAt
@@ -194,6 +194,9 @@ func TestManualNudgeRefusalAndExhaustionReleaseOwnership(t *testing.T) {
 			}
 			cur, _ := node.load()
 			op := cur.RecoveryOps[0]
+			if kind == "not sent" && (op.NudgeAttempts != 0 || op.NudgeChecks != receiptNudgeAttemptsMax || op.NudgeDispatching) {
+				t.Fatalf("unwritten attempts charged a send: %+v", op)
+			}
 			if HasPendingRecovery(cur) || pendingManualNudge(cur) || !op.Stale || op.NudgeSubmitted || !op.NudgeRetryAt.IsZero() || node.checks != 0 || node.writes != 0 || len(node.keys) != want ||
 				!reflect.DeepEqual(cur.ReceiptNudge, p.ReceiptNudge) || cur.State != p.State {
 				t.Fatalf("failed operation retained ownership or consumed a reminder: %+v", op)
@@ -314,15 +317,17 @@ func TestReceiptNudgeUnknownRequiresGuardedRetryAfterRestart(t *testing.T) {
 	node.facts.Waiting = false
 	node.writeErr = rpc.ErrNotSent
 	p = node.poll(t, p.ReceiptNudge.NextAt)
-	if p.ReceiptNudge.Delivery != proto.SessionDeliveryNotSent || !p.ReceiptNudge.RetryUnseen || p.ReceiptNudge.Attempts != 2 {
+	if p.ReceiptNudge.Delivery != proto.SessionDeliveryNotSent || !p.ReceiptNudge.RetryUnseen || p.ReceiptNudge.Attempts != 1 ||
+		p.ReceiptNudge.Count != 1 || p.ReceiptNudge.DeferredChecks != 1 || p.ReceiptNudge.Dispatching {
 		t.Fatalf("retry lost its guard: %+v", p.ReceiptNudge)
 	}
 	node.restart(t)
 	node.writeErr = nil
 	p = node.poll(t, p.ReceiptNudge.NextAt)
 	if p.ReceiptNudge.Delivery != proto.SessionDeliveryDelivered || p.ReceiptNudge.SentAt.IsZero() || node.writes != 1 ||
+		p.ReceiptNudge.Count != 1 || p.ReceiptNudge.Attempts != 2 ||
 		!slices.Equal(node.keys, []string{first.LastKey, first.LastKey, first.LastKey}) ||
-		!slices.Equal(node.methods, []string{assistantwire.DeviceSessionSend, proto.MethodSessionSendUnseen, proto.MethodSessionSendUnseen}) {
+		!slices.Equal(node.methods, []string{assistantwire.DeviceSessionSendOnce, proto.MethodSessionSendUnseen, proto.MethodSessionSendUnseen}) {
 		t.Fatalf("unconfirmed retry: %+v calls=%v keys=%v", p.ReceiptNudge, node.methods, node.keys)
 	}
 }
@@ -411,7 +416,7 @@ func TestReceiptNudgeLateGatesPreserveBudgetUntilPhysicalSend(t *testing.T) {
 			}
 			live, _ := h.load()
 			n := live.ReceiptNudge
-			wantCount, method := spent+1, assistantwire.DeviceSessionSend
+			wantCount, method := spent+1, assistantwire.DeviceSessionSendOnce
 			if initial == "guarded retry" {
 				wantCount, method = spent, proto.MethodSessionSendUnseen
 			}
