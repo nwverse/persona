@@ -209,7 +209,7 @@ func previewConnect(deps Deps) func(http.ResponseWriter, *http.Request, Machine)
 		var opened struct {
 			Browser string `json:"browser"`
 		}
-		err = m.Call(octx, "preview.open", map[string]any{
+		err = m.Call(octx, proto.MethodPreviewOpen, map[string]any{
 			"id": id, "port": port, "path": q.Get("path"), "w": int(num("w")), "h": int(num("h")), "dpr": num("dpr"), "mobile": q.Get("mobile") == "1",
 		}, &opened)
 		cancel()
