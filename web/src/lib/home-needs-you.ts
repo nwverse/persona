@@ -31,11 +31,12 @@ export function homeNeedsYouDecisions(todos: readonly Todo[], interactions: read
       return ok || v.reason === "owner_decides";
     })
     .sort((a, b) => byTime(decisionSinceAt(a), decisionSinceAt(b)) || a.id.localeCompare(b.id));
-  const visible = decisions.filter((t) => !activeDecisionLater(t));
+  const visible = decisions.filter((t) =>
+    !activeDecisionLater(t) && (t.view || t.phase === undefined || hubNeedsYouSection(t) === true));
   // Explicit delivery acceptance is its own owner gate, not the dismissed review round that preceded it.
   const seen = new Set(visible.map((t) => t.id));
   const deliveries = todos.filter((t) =>
-    !seen.has(t.id) && !t.done_at && !isCancelled(t) && !decisionDismissed(t) && !activeDecisionLater(t) &&
+    !seen.has(t.id) && !t.done_at && !isCancelled(t) &&
     heldDelivery(t)?.unblock === "user" &&
     (hubNeedsYouSection(t) === true || (!t.view && t.phase === undefined)));
   return [...visible, ...deliveries].sort((a, b) => byTime(decisionSinceAt(a), decisionSinceAt(b)) || a.id.localeCompare(b.id));
