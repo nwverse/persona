@@ -87,16 +87,27 @@ func handleCodeExecCall(ctx context.Context, rawArgs json.RawMessage, conversati
 	if !snap.CodeMode {
 		return toolResult(proto.TextResult("code_exec is disabled for this session", true)), nil
 	}
+	level := snap.CodeModeLevel
+	if !level.Valid() {
+		level = codemode.LevelRead
+	}
 	req, err := codemode.ParseRequest(rawArgs)
 	if err != nil {
 		return nil, &rpcError{Code: -32602, Message: "code_exec: invalid arguments: " + err.Error()}
 	}
-	caller := codemode.CallerFunc(func(callCtx context.Context, name string, args json.RawMessage) (json.RawMessage, error) {
+	callTool := func(callCtx context.Context, name string, args json.RawMessage) (proto.ToolResult, error) {
 		res, _, callErr := invokeTool(callCtx, toolInvokeParams{
 			Name:           compat.MCPToolIdentity(name),
 			Arguments:      args,
 			ConversationID: conversationID,
 		})
+		if callErr != nil {
+			return proto.ToolResult{}, callErr
+		}
+		return res, nil
+	}
+	caller := codemode.CallerFunc(func(callCtx context.Context, name string, args json.RawMessage) (json.RawMessage, error) {
+		res, callErr := callTool(callCtx, name, args)
 		if callErr != nil {
 			if errors.Is(callErr, context.DeadlineExceeded) || errors.Is(callErr, context.Canceled) {
 				return nil, callErr
@@ -119,7 +130,16 @@ func handleCodeExecCall(ctx context.Context, rawArgs json.RawMessage, conversati
 		}
 		return extractToolResultPayload(res), nil
 	})
-	exec := codemode.NewExecutor(caller, snap.CodeCatalog)
+	opts := make([]codemode.Option, 0, 2)
+	if codemode.AllowsWrite(level) {
+		hook := codeModeWriteHook{call: func(ctx context.Context, name string, args json.RawMessage) (proto.ToolResult, error) {
+			res, _, err := invokeTool(ctx, toolInvokeParams{Name: compat.MCPToolIdentity(name), Arguments: args,
+				ConversationID: conversationID, CodeWriteHash: codeExecScriptHash(rawArgs)})
+			return res, err
+		}}
+		opts = append(opts, codemode.WithWriteHook(hook), codemode.WithPlanHook(hook))
+	}
+	exec := codemode.NewExecutor(caller, snap.CodeCatalog, opts...)
 	outcome, err := exec.Execute(ctx, req)
 	if err != nil {
 		recordCodeExecTelemetry(codeExecSummary{

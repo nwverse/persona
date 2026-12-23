@@ -7,6 +7,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/mcpwaitreport"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/approvaldurable"
@@ -540,7 +541,7 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 			delete(out, "tools")
 			return out, true, nil
 		}
-		tools, full, guest := exttools.DiscoveryTools(out, out["tools"], s.ext, exttools.CodeModeEnabled(s.settings(ctx).CodeMode), p.Assistant, p.Guest || s.isGuest(ctx, machine, session), toolSetOf(ctx))
+		tools, full, guest := exttools.DiscoveryToolsWithLevel(out, out["tools"], s.ext, s.CodeModeLevel(ctx), p.Assistant, p.Guest || s.isGuest(ctx, machine, session), toolSetOf(ctx))
 		if p.ToolSet == assistantwire.ToolSetDesktop || p.ToolSet == assistantwire.ReadonlyReportsToolSet {
 			return out, true, nil
 		}
@@ -596,6 +597,9 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 			ctx = devicewire.WithSourcePermission(ctx, sp)
 		}
 		p = p.WithName(compat.MCPToolIdentity(p.Name()))
+		if p.CodeWriteHash() != "" && !s.codeWriteAllowed(ctx, machine, p) {
+			return proto.ErrorResult("write_not_allowed", "This tool is unavailable for Code Mode writes in this conversation.", 0), true, nil
+		}
 		// Check the attested role before consulting receipts. A former main
 		// conversation cannot replay its board after the owner switches chats.
 		if assistantwire.IsResourceLaneTool(p.Name()) {
@@ -641,9 +645,9 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 		}
 		ctx = p.WithSchema(ctx, machine, scene, s.sessionMCPToolsChecked, s.toolLanguage, s.logf)
 		session := s.guestEffectiveSession(ctx, machine, p.SessionID()) // a guest's calls run in its runtime conversation
-		executed := false
+		var executed atomic.Bool
 		run := s.fleet.telemetry.ObserveMCP(scene, p, func(ctx context.Context) proto.ToolResult {
-			executed = true
+			executed.Store(true)
 			if id, handoff, err := s.handoffOf(ctx, machine, p.SessionID()); err == nil && handoff {
 				return s.larkModule().HandoffToolCall(ctx, id, p.Name(), p.Args())
 			}
@@ -684,10 +688,12 @@ func (s *Service) nodeRequest(ctx context.Context, machine, method string, param
 			}
 			return res
 		})
-		res, err := s.fleet.mcpOps.Do(ctx, mcpdedup.StoreOf(s.store()), machine, p, run)
-		if !executed && err == nil && !res.IsError && p.Name() == assistantwire.ResourceLaneTool {
+		res, err := s.fleet.mcpOps.Do(ctx, mcpdedup.StoreOf(s.store()), machine, p, func(ctx context.Context) mcpdedup.Outcome {
+			return s.fleet.mcpOps.RunCodeWrite(ctx, s.runCtx(), machine, p, run)
+		})
+		if !executed.Load() && err == nil && !res.IsError && p.Name() == assistantwire.ResourceLaneTool {
 			res = s.sharedResources().RecheckLane(ctx, s.canonical(machine), p.SessionID(), res)
-		} else if !executed && err == nil && (p.ExternalData() || exttools.TaintsTurn(s.ext, p.Name())) { // a replay hands this turn an external_data tool's first result (its receipt says so, or the tool still does): taint it as that call did (mcpCallWithOrigin), an aside's in its parent
+		} else if !executed.Load() && err == nil && (p.ExternalData() || exttools.TaintsTurn(s.ext, p.Name())) { // a replay hands this turn an external_data tool's first result (its receipt says so, or the tool still does): taint it as that call did (mcpCallWithOrigin), an aside's in its parent
 			if parent, aside, err := s.asideAuthority(ctx, machine, session, p.Origin()); err == nil && aside && (p.Assistant() || p.Origin() == OriginAside) {
 				session = parent
 			}

@@ -553,6 +553,8 @@ type TodoEdit struct {
 	Done         *bool
 	// ExpectedRun binds a done transition to the reopen/run identity observed before an asynchronous boundary.
 	ExpectedRun *TodoRun
+	// ExpectedUpdatedAt binds an approved edit to the row displayed for review.
+	ExpectedUpdatedAt *time.Time
 	// DoneReason optionally records the owner's evidence summary when Done is true; existing edits leave it empty.
 	DoneReason *string
 	Quiet      *bool
@@ -770,6 +772,9 @@ func EditTodoTx(ctx context.Context, tx pgx.Tx, id string, e TodoEdit, updatedAt
 	}
 	if err := checkAppointment(ctx, cur); err != nil {
 		return nil, err
+	}
+	if e.ExpectedUpdatedAt != nil && !cur.UpdatedAt.Equal(*e.ExpectedUpdatedAt) {
+		return nil, errors.New("the to-do changed after it was reviewed")
 	}
 	if cur.Kind == KindConcern && cur.DoneAt == nil && e.Done != nil && *e.Done {
 		return nil, ErrConcernUnreported // only ReportConcern closes it

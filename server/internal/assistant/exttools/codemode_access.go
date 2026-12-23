@@ -1,6 +1,12 @@
 package exttools
 
 import (
+	"context"
+	"encoding/json"
+	"fmt"
+
+	"github.com/nwverse/persona/server/internal/assistant/ownercard"
+	"github.com/nwverse/persona/server/internal/codemode"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -10,6 +16,10 @@ const CodeModeKey = "assistant.code_mode"
 
 // CodeModeWireKey is the discovery reply field carrying the code_mode projection.
 const CodeModeWireKey = "code_mode"
+
+// CodeModeLevelWireKey carries the V2 capability level while CodeModeWireKey
+// remains the boolean projection understood by older nodes and clients.
+const CodeModeLevelWireKey = "code_mode_level"
 
 // CodeModeEnabled resolves the saved switch: nil (unset) is off, so the feature is
 // upstream-default-off; an explicit true is on.
@@ -95,6 +105,34 @@ func AccessFor(name string, p accessRegistry) proto.ToolAccess {
 	return proto.ToolAccessWrite
 }
 
+func ConnectorWrite(p Provider, name string) bool {
+	if p == nil || !p.ConnectorTool(name) {
+		return false
+	}
+	known, readOnly := p.ToolAccess(name)
+	return known && !readOnly
+}
+
+// CodeWriteOffer binds a supported write to the current authenticated catalog.
+func CodeWriteOffer(ctx context.Context, machine, session, name string, p Provider,
+	catalog func(context.Context, string, string, bool, bool) ([]proto.Tool, error)) (string, error) {
+	allowed := name == "todo_update" || name == "message_send" || ownercard.BuiltinWrite(name) || ConnectorWrite(p, name)
+	if !allowed || AccessFor(name, p) != proto.ToolAccessWrite {
+		return "", fmt.Errorf("%s is not supported for Code Mode writes", name)
+	}
+	tools, err := catalog(ctx, machine, session, true, false)
+	if err != nil {
+		return "", err
+	}
+	for _, tool := range tools {
+		if tool.Name == name {
+			raw, err := json.Marshal(tool.InputSchema)
+			return ownercard.ActionDigest(raw), err
+		}
+	}
+	return "", fmt.Errorf("%s is not in the current conversation's tool directory", name)
+}
+
 // ProjectTools fills Access on a copied tool slice from the authoritative registry
 // plus the built-in read table.
 func ProjectTools(tools []proto.Tool, p accessRegistry) []proto.Tool {
@@ -111,11 +149,27 @@ func ProjectTools(tools []proto.Tool, p accessRegistry) []proto.Tool {
 // projected slice back into out and sets the reply-level code_mode flag. It returns
 // the asserted slice, the assertion ok and the effective guest flag.
 func DiscoveryTools(out map[string]any, raw any, p accessRegistry, enabled, assistant, guest bool, toolSet string) ([]proto.Tool, bool, bool) {
+	level := codemode.LevelOff
+	if enabled {
+		level = codemode.LevelRead
+	}
+	return DiscoveryToolsWithLevel(out, raw, p, level, assistant, guest, toolSet)
+}
+
+// DiscoveryToolsWithLevel is the V2 discovery seam. It keeps the old boolean
+// projection and adds the effective level for upgraded peers.
+func DiscoveryToolsWithLevel(out map[string]any, raw any, p accessRegistry, level codemode.Level, assistant, guest bool, toolSet string) ([]proto.Tool, bool, bool) {
 	tools, ok := raw.([]proto.Tool)
 	if ok {
 		tools = ProjectTools(tools, p)
 		out["tools"] = tools
 	}
-	out[CodeModeWireKey] = CodeModeAllowed(enabled, assistant, guest, toolSet)
+	allowed := CodeModeAllowed(level.AllowsRead(), assistant, guest, toolSet)
+	out[CodeModeWireKey] = allowed
+	if allowed {
+		out[CodeModeLevelWireKey] = level
+	} else {
+		out[CodeModeLevelWireKey] = codemode.LevelOff
+	}
 	return tools, ok, guest
 }

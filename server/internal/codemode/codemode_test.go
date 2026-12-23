@@ -243,22 +243,7 @@ func TestSingleWriteHookLifecycleAndCap(t *testing.T) {
 		})
 		exec := NewExecutor(caller, testCatalog(), WithWriteHook(hook))
 
-		code := `
-			const r1 = tools.requestWrite("todo_create", {title: "Ship P1"}, "create follow-up");
-			let secondCode = "";
-			try {
-				requestWrite("todo_create", {title: "Second"}, "should fail");
-			} catch (e) {
-				secondCode = e.code;
-			}
-			let readTargetCode = "";
-			try {
-				requestWrite("kb_search", {query: "x"});
-			} catch (e) {
-				readTargetCode = e.code;
-			}
-			return { r1, secondCode, readTargetCode };
-		`
+		code := `return tools.requestWrite("todo_create", {title: "Ship P1"}, "create follow-up");`
 		out, err := exec.Execute(context.Background(), NewRequest(code))
 		if err != nil || !out.OK() {
 			t.Fatalf("Execute failed: err=%v out=%s", err, string(out.JSON()))
@@ -273,28 +258,15 @@ func TestSingleWriteHookLifecycleAndCap(t *testing.T) {
 			t.Fatalf("expected WriteCalls=1 Calls=1, got %d/%d", out.WriteCalls(), out.Calls())
 		}
 
-		var env struct {
-			Result struct {
-				R1 struct {
-					OK      bool           `json:"ok"`
-					Pending bool           `json:"pending"`
-					Data    map[string]any `json:"data"`
-				} `json:"r1"`
-				SecondCode     string `json:"secondCode"`
-				ReadTargetCode string `json:"readTargetCode"`
-			} `json:"result"`
+		if !strings.Contains(string(out.JSON()), `"data":{"id":"todo_42"}`) {
+			t.Fatalf("unexpected write result: %s", out.JSON())
 		}
-		if err := json.Unmarshal(out.JSON(), &env); err != nil {
-			t.Fatalf("unmarshal: %v", err)
-		}
-		if !env.Result.R1.OK || env.Result.R1.Pending || env.Result.R1.Data["id"] != "todo_42" {
-			t.Fatalf("unexpected write result: %+v", env.Result.R1)
-		}
-		if env.Result.SecondCode != "write_limit_exceeded" {
-			t.Fatalf("expected write_limit_exceeded, got %q", env.Result.SecondCode)
-		}
-		if env.Result.ReadTargetCode != "invalid_write_target" {
-			t.Fatalf("expected invalid_write_target, got %q", env.Result.ReadTargetCode)
+		out, err = exec.Execute(t.Context(), NewRequest(`
+			requestWrite("todo_create", {});
+			try { requestWrite("todo_create", {title:"second"}); } catch (_) {}
+			return tools.kb_search({});`))
+		if err != nil || out.OK() || out.Calls() != 1 || hookCalls.Load() != 2 || !strings.Contains(string(out.JSON()), "write_limit_exceeded") {
+			t.Fatalf("write cap did not stop script: %s err=%v writes=%d", out.JSON(), err, hookCalls.Load())
 		}
 	})
 
@@ -303,8 +275,8 @@ func TestSingleWriteHookLifecycleAndCap(t *testing.T) {
 			return WritePending("waiting_approval", "approval card sent", json.RawMessage(`{"card_id":"ix_1"}`)), nil
 		})
 		exec := NewExecutor(caller, testCatalog(), WithWriteHook(hook))
-		out, err := exec.Execute(context.Background(), NewRequest(`return requestWrite("todo_create", {title:"x"});`))
-		if err != nil || !out.OK() {
+		out, err := exec.Execute(context.Background(), NewRequest(`try { requestWrite("todo_create", {title:"x"}); } finally { tools.kb_search({}); }`))
+		if err != nil || !out.OK() || out.Calls() != 1 {
 			t.Fatalf("Execute failed: err=%v out=%s", err, string(out.JSON()))
 		}
 		var env struct {
@@ -329,23 +301,43 @@ func TestSingleWriteHookLifecycleAndCap(t *testing.T) {
 			return WriteDenied("declined", "user declined the action"), nil
 		})
 		exec := NewExecutor(caller, testCatalog(), WithWriteHook(hook))
-		out, err := exec.Execute(context.Background(), NewRequest(`try { requestWrite("todo_create", {}); return {}; } catch (e) { return {code: e.code, msg: e.message}; }`))
-		if err != nil || !out.OK() {
-			t.Fatalf("Execute failed: err=%v out=%s", err, string(out.JSON()))
-		}
-		var env struct {
-			Result struct {
-				Code string `json:"code"`
-				Msg  string `json:"msg"`
-			} `json:"result"`
-		}
-		if err := json.Unmarshal(out.JSON(), &env); err != nil {
-			t.Fatalf("unmarshal: %v", err)
-		}
-		if env.Result.Code != "declined" || env.Result.Msg != "user declined the action" {
-			t.Fatalf("unexpected denied result: %+v", env.Result)
+		out, err := exec.Execute(context.Background(), NewRequest(`try { requestWrite("todo_create", {}); } catch (_) { tools.kb_search({}); }`))
+		if err != nil || out.OK() || out.Calls() != 1 || !strings.Contains(string(out.JSON()), `"code":"declined"`) {
+			t.Fatalf("decline did not stop script: %s err=%v", out.JSON(), err)
 		}
 	})
+}
+
+func TestPlanAddPrepareAndDuplicateGuard(t *testing.T) {
+	var prepared PlanRequest
+	hook := PlanHookFunc(func(_ context.Context, req PlanRequest) (PlanResult, error) {
+		prepared = req
+		return PlanPending("waiting_approval", "one card", json.RawMessage(`{"batch":"b1"}`)), nil
+	})
+	exec := NewExecutor(CallerFunc(func(context.Context, string, json.RawMessage) (json.RawMessage, error) {
+		return json.RawMessage(`{}`), nil
+	}), testCatalog(), WithWriteHook(WriteHookFunc(func(context.Context, WriteRequest) (WriteResult, error) {
+		return WriteExecuted(json.RawMessage(`{}`)), nil
+	})), WithPlanHook(hook))
+	code := `plan.add("todo_create", {title: "Ship"}, "follow-up"); plan.prepare("group the selected changes"); tools.kb_search({});`
+	out, err := exec.Execute(context.Background(), NewRequest(code))
+	if err != nil || !out.OK() {
+		t.Fatalf("Execute failed: err=%v out=%s", err, string(out.JSON()))
+	}
+	if prepared.Summary() != "group the selected changes" || len(prepared.Items()) != 1 || prepared.Items()[0].Tool() != "todo_create" {
+		t.Fatalf("unexpected prepared plan: summary=%q items=%+v", prepared.Summary(), prepared.Items())
+	}
+	if out.Calls() != 1 || !strings.Contains(string(out.JSON()), `"pending":true`) {
+		t.Fatalf("pending plan result missing: %s", out.JSON())
+	}
+	prepared = PlanRequest{}
+	out, err = exec.Execute(t.Context(), NewRequest(`
+		plan.add("todo_create", {title:"Ship"});
+		try { plan.add("todo_create", {title:"Ship"}); } catch (_) {}
+		plan.prepare();`))
+	if err != nil || out.OK() || len(prepared.Items()) != 0 || !strings.Contains(string(out.JSON()), "duplicate_plan_item") {
+		t.Fatalf("duplicate guard did not stop plan: %s err=%v", out.JSON(), err)
+	}
 }
 
 func TestPerResultInputBudget(t *testing.T) {
