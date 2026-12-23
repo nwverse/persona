@@ -97,6 +97,10 @@ func (h scheduleHost) DefaultPermissionMode(ctx context.Context) string {
 	return h.s.defaultPermissionMode(ctx)
 }
 
+func (h scheduleHost) DeviceWithErr(ctx context.Context, id string) (assistantwire.Device, bool, error) {
+	return h.s.deviceWithErr(ctx, id)
+}
+
 func (h scheduleHost) DirectionClearInProgress(ctx context.Context, machine string, id string) bool {
 	return h.s.logicalHistory().DirectionClearInProgress(ctx, machine, id)
 }
@@ -340,6 +344,10 @@ func (h scheduleHost) StartTaskConversation(ctx context.Context, t schedule.Task
 // PageRoutineRunRecorded finalizes a pending startup grant after the initial durable run record exists.
 func (h scheduleHost) PageRoutineRunRecorded(ctx context.Context, routine, runID, machine, session string) {
 	h.s.pageRoutineRunRecorded(ctx, routine, runID, machine, session)
+}
+
+func (s *Service) pageRoutineRunRecorded(ctx context.Context, routine, runID, machine, session string) {
+	s.pageRoutine().RunRecorded(ctx, routine, runID, machine, session)
 }
 
 func (h scheduleHost) StoreInstalled() bool { return h.s.storeInstalled() }

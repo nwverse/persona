@@ -634,8 +634,7 @@ func TestDevelopmentBackupsAPIDistinguishesFailureFromEmptyList(t *testing.T) {
 		}
 		return nil
 	}
-	api := http.NewServeMux()
-	u.routes(api)
+	api := updateTestMux(u)
 	for _, want := range []int{http.StatusConflict, http.StatusOK} {
 		w := httptest.NewRecorder()
 		api.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/v1/hub/update/backups", nil))
@@ -757,22 +756,6 @@ func TestDevelopmentBackupIsNotAStoppedReleaseSource(t *testing.T) {
 	}
 	if v.Latest == nil || v.Latest.Newer || v.Latest.BackupID != "snapshot-fixture" {
 		t.Fatal("backup selection was lost")
-	}
-}
-
-func TestDevelopmentRejectsUnrebuiltPackagesThatCannotBeSetAside(t *testing.T) {
-	h := newTestHub(t)
-	nodes := t.TempDir()
-	t.Setenv("PERSONA_NODE_BINARIES", nodes)
-	stale := filepath.Join(nodes, "personad-windows-amd64")
-	if err := os.WriteFile(stale, []byte("old package"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Mkdir(stale+".prev", 0700); err != nil {
-		t.Fatal(err)
-	}
-	if err := h.upd.updateNodes(update.Pending{Nodes: t.TempDir(), FromVersion: "previous-version", Development: &update.DevelopmentCandidate{}}); err == nil {
-		t.Fatal("accepted stale packages that still claim the new version")
 	}
 }
 

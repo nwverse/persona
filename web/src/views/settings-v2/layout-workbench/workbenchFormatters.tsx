@@ -101,10 +101,11 @@ export function formatHistoryExactTime(createdAt: number, nowMs: number): { shor
 export function formatHistorySummary(entry: LayoutHistoryEntry): string {
   const parts: string[] = [];
   if (entry.summary.publicRegions > 0) {
-    parts.push(
-      t("settings-ui-layout.history_summary_regions", { count: entry.summary.publicRegions }),
-      t("settings-ui-layout.history_summary_overrides", { count: entry.summary.publicOverrides }),
-    );
+    parts.push(t("settings-ui-layout.history_summary_regions", { count: entry.summary.publicRegions }));
+  }
+  const overrideCount = entry.summary.publicOverrides + (entry.summary.timelineOverrides ?? 0);
+  if (overrideCount > 0) {
+    parts.push(t("settings-ui-layout.history_summary_overrides", { count: overrideCount }));
   }
   if (entry.summary.hasPrivateOverrides) {
     parts.push(t("settings-ui-layout.history_summary_private"));
@@ -143,14 +144,22 @@ export function formatClients(clients: readonly WorkbenchPlatform[]): string {
   return clients.map((c) => t(`settings-ui-layout.platform_${c}`)).join(" · ");
 }
 
-export function formatLimitTextFor(region: WorkbenchRegionDef, opt: number): string {
-  return opt === 0
-    ? t(
-        region.id === "core/navigation.sidebar-conversations"
-          ? "settings-ui-layout.limit_all_items"
-          : "settings-ui-layout.limit_unlimited",
-      )
-    : t("settings-ui-layout.limit_unit", { count: opt });
+export function formatLimitTextFor(region: WorkbenchRegionDef, opt: number | undefined): string {
+  if (opt === undefined) return t("settings-ui-layout.limit_unlimited");
+  if (opt === 0) {
+    if (region.containerKind === "ordered_with_more") {
+      return `${t("settings-ui-layout.limit_all_items")} → ${t("settings-ui-layout.nav_group_more")} (0)`;
+    }
+    return t(
+      region.id === "core/navigation.sidebar-conversations"
+        ? "settings-ui-layout.limit_all_items"
+        : region.id === "core/navigation.mobile-tab-bar" || region.containerKind !== "ordered_pinned"
+          ? "settings-ui-layout.limit_unlimited"
+          : "settings-ui-layout.limit_unit",
+      { count: opt },
+    );
+  }
+  return t("settings-ui-layout.limit_unit", { count: opt });
 }
 
 export function formatManagementLinkTitle(link: WorkbenchManagementLink, assistantName: string): string {

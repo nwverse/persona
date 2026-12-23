@@ -1,9 +1,11 @@
 // One conversation: an agent in herdr on one of your computers, or a Persona assistant conversation.
+import { tagGroupCapsuleStyle } from "../../../lib/extension-ui-colors";
+import { useHeaderConversationGroups } from "../../chat/use-header-conversation-groups";
 import { useAssistantIdentity } from "../../../lib/assistant-identity";
 import { useRpgRoleIcons, type RpgRole } from "../../../ui/RpgRoleIcon";
 import { useAssistantTitle, useManagerOffline } from "../../manager-hooks";
 import { SessionDetailNotice } from "../../../ui/SessionDetailNotice";
-import { defaultManager, sameManager, LinkManager, MANAGER_HEADER, useShownManager } from "../../../lib/manager-choice";
+import { defaultManager, sameManager, LinkManager, MANAGER_HEADER, shownManager, useShownManager } from "../../../lib/manager-choice";
 import { ReviewSourceContext } from "../../../ui/review-source-context";
 import { supervisorHeld, userCards } from "../../../lib/supervisor-held";
 import { taskInConversation } from "../../../lib/task-cards";
@@ -18,22 +20,21 @@ import { attentionReason, copyableSessionId, externalLink, failureReason, isStop
 import { useHerdrTabName } from "../../../lib/agents-display";
 import { canAutoRename, startAutoRename, useAgentNaming } from "../../../lib/agent-naming";
 import { conversationPage } from "../../../lib/conversation-page";
-import { formerMainMenuItems, useFormerMainChats } from "../../../lib/former-main";
+import type { FormerMainMenuState } from "../../chat/FormerMainMenuLoader";
 import { navigate, subscribeRoute, syncRouteAfterReplace, type SessionView } from "../../../lib/router";
 import { canShowTerminal, composerSlot, otherView, terminalWaits, useSessionView, viewOnlyRow } from "../../../lib/session-view";
 import { invalidateOverviewPanel } from "../../../lib/use-shortcuts";
 import { runShortcut } from "../../../lib/shortcuts";
-import { resumeInTerminal, terminalResume } from "../../../lib/agent-resume";
+import { terminalResume } from "../../../lib/agent-resume";
 import { openLink } from "../../../lib/links";
 import { closePanel, directoryPanelKey, getPanel, openPanel, preloadSidePanel, togglePanel, usePanel, useSidePanelHeader, type Panel } from "../../../lib/panel";
 import { usePhoneNavMode } from "../../../lib/phone-nav";
 import { backgroundPanelOf, isWorkflowsCommand, latestWorkflowRun, openBackgroundPanel, provideBackgroundChat, WORKFLOWS_COMMAND } from "../../../lib/background-panel";
 import { executionMachineId, isSwitchedMachine, machineWithHub } from "../../../lib/mesh";
 import { sidebarRail, sidebarShown, useLayout } from "../../../lib/layout";
-import { hasModes, isMuted, listedModesOf, toggleMute } from "../../../lib/session-actions";
+import { hasModes, isMuted, listedModesOf, nativeCodexModes, toggleMute } from "../../../lib/session-actions";
 import { detectAutoClassifierFailure } from "../../../lib/auto-classifier-failure";
 import { canMarkAgentSeen } from "../../../lib/seen-outbox";
-import { interruptAgent } from "../../../lib/interrupt-agent";
 import { isPinned } from "../../../lib/pins";
 import { acknowledgeLaunch } from "../../../lib/new-agent-open";
 import { useRuntimeSession } from "../../../lib/runtime-session";
@@ -43,6 +44,7 @@ import { canInterruptAgentRow, getSession, getState, hubHas, listenSession, mark
 import type { ChatRecoveryScope, EchoInput } from "../../chat/transcript-catch-up";
 import { useStoreRows } from "../../../lib/store-rows";
 import { usePublicUIPlacements, usePublicUIPlacementsReadOnly } from "../../../lib/ui-placements-client";
+import type { TimelineReadPolicy } from "../../../lib/timeline-policy";
 import { useCodexThread, waitsForFirstMessage } from "../../../lib/codex-waiting";
 import { useManualRead } from "../../../lib/manual-read";
 import { foldRows } from "../../../lib/folded-rows";
@@ -94,8 +96,6 @@ import { workspaceLab } from "../../../lib/labs";
 import { locateInSidebar, sidebarLocateTarget, type SidebarLocateTarget } from "../../../lib/sidebar-api";
 import { HOME_FEATURE } from "../../../lib/shell-entry";
 const ArchivedNotice = lazy(() => import("../../../ui/ArchivedNotice"));
-// The direction question outline (#38708): pinned above a direction's (or the main) conversation; closed, a slim bar reopens it.
-const PinnedOutline = lazyPage(() => import("../../../pages/direction-outline/PinnedOutline").then((m) => m.PinnedOutline));
 const TakeoverAction = lazy(() => import("../../chat/TakeoverAction"));
 const ClosedTaskNotice = lazy(() => import("../../chat/ClosedTaskNotice"));
 // Put in terminal on a reply's shell code blocks (ui/code-terminal.ts): its own chunk, loaded once one is drawn
@@ -103,6 +103,9 @@ const PutInTerminal = lazy(() => import("../../chat/PutInTerminal").then((m) => 
 // The first page refused while the chat's computer is updated (#35788): off the first screen, words and all. The
 // load-error notice and hint show it in their place, so they keep their conditions and Retry.
 const ItemsUpdatingNotice = lazy(() => import("../../chat/ItemsUpdatingNotice"));
+// The policy module stays lazy (its projection is not first-screen code); once loaded, later mounts and session
+// switches compute their initial read policy during render instead of after an effect changed the fold key.
+let timelineReadPolicyCache: typeof import("../../../lib/timeline-policy").timelineReadPolicy | undefined;
 import { scrollBehavior } from "../../../ui/stream/motion";
 import { segmentChanges, shiftAbove, type SizeChange } from "../../chat/offscreen";
 import { workHeadCover } from "../../chat/work-head";
@@ -141,6 +144,7 @@ import {
   CONVERSATION_FILES,
   CONVERSATION_FIND,
   CONVERSATION_GIT,
+  CONVERSATION_GROUP,
   CONVERSATION_KNOWLEDGE,
   CONVERSATION_LOCATE_IN_SIDEBAR,
   CONVERSATION_MOVE_DIRECTION,
@@ -164,7 +168,7 @@ import {
 } from "../../chat/conversation-header-placements";
 import { isPanelMenuItem } from "../../chat/fixed-chat-placements";
 import { projectConversationChrome } from "../../chat/conversation-chrome-placements";
-import { ComposerLayout, ComposerStatus } from "./composer-layout/host";
+import { ComposerBottomActionSlot, ComposerLayout, ComposerStatus } from "./composer-layout/host";
 import { resolveComposerLayout } from "../../chat/composer-layout/resolve";
 import { HEADER_SLOT, HEADER_SLOT_END, HEADER_SLOT_START } from "../../chat/header";
 import { AgentModelPill, AssistantModelPill, useAssistantTurnFix } from "../../chat/ModelPill";
@@ -206,12 +210,13 @@ import { dayRowKey, withDayDividers } from "../../chat/day-dividers";
 import type { AutoFreshSection } from "../../chat/AutoFreshSegmentNotice";
 import type { ChatRowWithModes, ModeChanges } from "../../chat/mode-changes";
 import { DeleteSessionDialog, preloadSessionDialogs, RenameDialog, RenameSpaceDialog, SessionInfoDialog, SideChatDialog, useTitleEditor } from "../../chat/SessionDialogs";
+import { SessionChangeStatus } from "../../chat/SessionChangeStatus";
 import { PermissionPicker, usePlanMode } from "../../chat/PermissionPicker";
 import { stoppedClaudeModes } from "../../../lib/model-switch";
 import { permissionsCommand } from "../../../lib/permissions-command";
 import { agentMenuLayout, isSpatialUi, openAgentSpatial } from "../../AgentMenus";
 import { ChatSidebarButton } from "../../ShellSwitch";
-import { appArchiveDeps, archiveAgent, archiveOffers, offerSessionDelete, useArchived } from "../../../lib/agent-archives";
+import { appArchiveDeps, archiveAgent, archiveOffers, archivedNow, offerSessionDelete, useArchived } from "../../../lib/agent-archives";
 import { isUltracodeQueued, lostShown, ultracodeQueueDone } from "../../../lib/ultracode-reads";
 import { ChatActionsContext, liveValue, registerChatActions, type ChatActions } from "../../chat/chat-actions";
 import { preloadQueuePanel, QueueStrip } from "./QueueStrip";
@@ -248,6 +253,7 @@ import { ViewLayer } from "../../session/ViewLayer";
 import { conversationTitle } from "../../assistant/conversations";
 import { useDirectionName } from "../../../lib/direction-names";
 import { canFileSessionToDirection } from "../../../lib/direction-sessions-gate";
+import { canPinConversation, isConversationPinned } from "../../../lib/assistant-conversation-pins";
 import { canHandoffDirection } from "../../../lib/direction-handoff-gate";
 import { CHAT_PLACE_BOTTOM_GAP, chatPlaceIn, dropChatPlace, firstLineInView, handoffFrom, openTask, type HandoffFrom } from "../../../lib/handoff";
 import { mainChatReturnPosition } from "../../../lib/main-chat-return";
@@ -299,6 +305,7 @@ const renderSimplifiedFeedLine = (item: FeedItem) => <FeedLineView item={item} s
 const ChatSearch = lazyDialog(() => import("../../chat/ChatSearch").then((m) => m.ChatSearch));
 const DecisionSourceDialog = lazyDialog(() => import("../../chat/DecisionSourceDialog").then((m) => m.DecisionSourceDialog));
 const LinkTodoDialog = lazyDialog(() => import("../../LinkTodoDialog").then((m) => m.LinkTodoDialog));
+const ConversationGroupDialog = lazyOverlay(() => import("../../ConversationGroupEditor").then((m) => m.default));
 const MoveToDirectionDialog = lazyDialog(() => import("../../MoveToDirectionDialog").then((m) => m.MoveToDirectionDialog));
 const DirectionHandoffDialog = lazyDialog(() => import("../../assistant/DirectionHandoffDialog").then((m) => m.DirectionHandoffDialog));
 const SharingDialog = lazyOverlay(() => import("../../../sharing/SharingDialog").then((m) => m.default));
@@ -341,6 +348,7 @@ const AgyQuotaNotice = lazy(() => import("../../chat/AgyQuotaNotice").then((m) =
 // a conversation that holds one (#10357). Until they are in it shows as the owner's bubble alone, so it never blinks out.
 const SessionReviewMenuItem = lazyPage(() => import("../../chat/SessionReviewMenuItem").then((m) => m.SessionReviewMenuItem));
 const TimelineHighlightsMenuItem = lazyPage(() => import("../../chat/TimelineHighlightsMenuItem").then((m) => m.default));
+const FormerMainMenuLoader = lazyPage(() => import("../../chat/FormerMainMenuLoader").then((m) => m.FormerMainMenuLoader));
 const UndeliveredBubble = lazyPage(() => import("../../chat/UndeliveredBubbles").then((m) => m.UndeliveredBubble));
 const DeliveryBanner = lazyPage(() => import("../../chat/UndeliveredBubbles").then((m) => m.DeliveryBanner));
 const AutoClassifierBanner = lazyPage(() => import("../../chat/AutoClassifierBanner").then((m) => m.AutoClassifierBanner));
@@ -750,6 +758,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   // the main conversation is titled with the current assistant's name once there are several
   const mainTitle = useAssistantTitle();
   const offlineLine = offline ?? ownerOffline;
+  const connOffline = useStore((s) => s.conn === "offline");
   const listed = useStore((s) => (s.sessions[mid] ?? []).find((x) => x.session_id === sid)?.subagents);
   // the same array while nothing a card shows changed (#5602): the context, and every exchange reading it, stay put
   const lastSubagents = useRef<Subagent[] | undefined>(undefined);
@@ -798,7 +807,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const teamOpen = Boolean(leads && panelDrawn && teamPanelOf(panel, mid, sid));
   // its side sessions (#7944, lib/side-fold.ts): in its Side sessions panel, never rows or cards of their own; the panel
   // opens by hand or for a link to one of them (lib/side-panel.ts), never by itself
-  const sideFold = useStore((s) => s.features.includes(SESSIONS_SIDE_FOLD_FEATURE));
+  const hubFeatures = useStore((s) => s.features);
+  const sideFold = hubFeatures.includes(SESSIONS_SIDE_FOLD_FEATURE);
   // a Persona conversation's side chats (lib/side-chat.ts) the same way, on its own page; its button only while it has some
   const asides = useStore((s) => Boolean(assistant) && hubHas(s.features, ASSISTANT_ASIDE_FEATURE));
   const sidesHere = (leads || (asides && !embedded && !inPanel)) && sideFold;
@@ -843,15 +853,45 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const detachBackground = isMain && sid === assistantInfo?.main && assistantInfo.main_background_to_notifications === true;
   const backgroundPlacementFolded = useBackgroundActivityFolded();
   const foldPolicyOn = Boolean(assistantInfo ? foldsBackgroundRounds(sid, assistantInfo, backgroundPlacementFolded) : isMain && backgroundPlacementFolded !== false);
-  const requestFoldBackground = Boolean(
-    foldPolicyOn
-      && (isMain || Boolean(assistant && assistantInfo?.leaders?.includes(sid)))
-      && !fullLog && !detachBackground,
-  );
+  const foldSurface = Boolean((isMain || (assistant && assistantInfo?.leaders?.includes(sid))) && !fullLog && !detachBackground);
+  const timelineCapability = hubFeatures.includes("assistant_timeline_v1");
+  // Only an adopted timeline replaces the legacy background-fold preference. The server keeps sending the
+  // recommended effective_timeline before adoption; using it here would re-fold rounds a user explicitly unfolded.
+  const timelineEffective = timelineCapability && publicPlacements?.layout.timeline?.adopted === true
+    ? publicPlacements.effective_timeline : undefined;
+  const [, setTimelinePolicyLoaded] = useState(false);
+  useEffect(() => {
+    if (!timelineEffective) return;
+    // Publish readiness even when the chunk landed between render and this effect; an unchanged state bails out.
+    if (timelineReadPolicyCache) {
+      setTimelinePolicyLoaded(true);
+      return;
+    }
+    let current = true;
+    void import("../../../lib/timeline-policy").then(({ timelineReadPolicy }) => {
+      timelineReadPolicyCache = timelineReadPolicy;
+      if (current) setTimelinePolicyLoaded(true);
+    });
+    return () => { current = false; };
+  }, [timelineEffective]);
+  const timelinePolicy: TimelineReadPolicy | undefined = timelineEffective && timelineReadPolicyCache
+    ? timelineReadPolicyCache(timelineEffective, phoneViewport ? "compact" : "regular", publicPlacements?.layout.owner, publicPlacements?.effective !== undefined)
+    : undefined;
+  const adoptedPolicy = (foldSurface || (assistant && !fullLog && !detachBackground)) ? timelinePolicy : undefined;
+  // Adoption ends the legacy fold_background path, including the first load while the lazy chunk is pending; an
+  // all-outside policy stays un-folded too.
+  const requestFoldBackground = timelineEffective
+    ? Boolean(adoptedPolicy?.foldClasses)
+    : foldPolicyOn && foldSurface;
   const live = useTranscript(mid, sid, {
     starting: Boolean(launching), updatedAt: session?.updated_at, rev: session?.rev, clearFloorSeq: session?.clear_floor_seq,
     cache: cache ?? (mainCache ? { ...mainCache, main: true } : undefined), assistant,
-    foldBackground: requestFoldBackground, skipCacheSave: fullLog,
+    foldBackground: requestFoldBackground,
+    timeline: timelineCapability && assistant ? {
+      meta: true,
+      ...(adoptedPolicy ? { foldClasses: adoptedPolicy.foldClasses, cacheKey: adoptedPolicy.key } : {}),
+    } : undefined,
+    skipCacheSave: fullLog,
     idle: idle || state === "needs_you", pendingInput: () => previewInput.current,
     onNewestItemsRequested: isMain ? onMainNewestItemsRequested : onNewestItemsRequested, onFirstItemsRead, isFollowing,
   });
@@ -863,7 +903,6 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
       recoveryScope.recovery?.dispose();
     };
   }, [recoveryScope]);
-  const hubFeatures = useStore((s) => s.features);
   const sessionClearScope = `${mid}/${sid}`;
   const clearTargetOnline = useStore((s) => s.machines.find((m) => m.id === displayMachineId)?.online);
   const clearTargetSupport = useStore((s) => s.machines.find((m) => m.id === displayMachineId)?.session_clear);
@@ -897,8 +936,6 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   }, [mid, sid, sessionClearScope, clearPanelKind, live]);
   const isDirectionLeader = Boolean(assistant && !isMain && assistantInfo?.leaders?.includes(sid));
   const isPersistentAssistant = isMain || isDirectionLeader;
-  // A direction's conversation and the main one carry the direction question outline (#38708).
-  const outlineConversation = isPersistentAssistant && !embedded && !inPanel ? sid : undefined;
   const freshSession = Boolean(assistant && !embedded && !chrome && !readOnlySession && !isMain &&
     hubHas(hubFeatures, "assistant_new_segment") && canStartFreshSession(assistantInfo, session));
   const clears = clearsMain ? "main" : freshSession ? "fresh" : undefined;
@@ -1256,6 +1293,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const workspaceCheckpointFork = assistantInfo?.workspace_checkpoint_rewind === true;
   const composerLayout = useMemo(() => resolveComposerLayout(publicPlacements, phoneViewport ? "compact" : "regular", isAssistantChat ? "assistant" : "agent"),
     [publicPlacements, phoneViewport, isAssistantChat]);
+  const bottomActionSlot = useState<HTMLElement | null>(null);
   // the replies' shell code blocks offer Put in terminal on a hub that opens My terminals, never to a read-only link;
   // the button checks the rest (docs/web/web.md "Put in terminal")
   const homeTerminals = useStore((s) => s.features.includes(HOME_FEATURE)) && !readOnlySession;
@@ -3026,31 +3064,49 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const [stopping, setStopping] = useState(false);
   const stopInFlight = useRef(false); // the press that comes before `stopping` has drawn
   const stopTimer = useRef(0); // an earlier stop's wait must not end a later stop's block
-  const stopDone = useCallback(() => {
+  const stopSeq = useRef(0); // generation guard so an earlier stop or its timer never settles a later stop or chat
+  const stopDone = useCallback((seq?: number) => {
+    if (seq !== undefined && seq !== stopSeq.current) return;
+    stopSeq.current += 1;
     clearTimeout(stopTimer.current);
+    stopTimer.current = 0;
     stopInFlight.current = false;
     setStopping(false);
   }, []);
+  useEffect(() => {
+    stopDone();
+    return () => {
+      stopSeq.current += 1;
+      clearTimeout(stopTimer.current);
+      stopTimer.current = 0;
+      stopInFlight.current = false;
+    };
+  }, [mid, sid, stopDone]);
   const interrupt = useCallback(async () => {
     const current = getSession(mid, sid);
     if (stopInFlight.current || !current || !canInterruptAgentRow(current, true)) return;
+    const seq = ++stopSeq.current;
+    clearTimeout(stopTimer.current);
+    stopTimer.current = 0;
     stopInFlight.current = true;
     setStopping(true);
     const waited = awaitingNow.current;
     const cancelledQueuedIds = pendingRef.current.filter((p) => p.queueAccepted).map((p) => p.id);
     for (const qid of cancelledQueuedIds) queuedRemoving(qid, true);
     try {
+      const { interruptAgent } = await import("../../../lib/interrupt-agent");
       const ack = await interruptAgent(mid, sid);
       if (cancelledQueuedIds.length) queuedRemoved(cancelledQueuedIds);
       toast(t("chat-chatview.interrupted"));
       if (waited) setStoppedInput({ chat: `${mid}/${sid}`, id: waited });
+      if (seq !== stopSeq.current) return;
       // The hub confirmed the turn ended: unlock now, even before its status push draws the idle row.
-      if (ack?.settled === true) stopDone();
-      else stopTimer.current = window.setTimeout(stopDone, STOP_SETTLE_MS);
+      if (ack?.settled === true) stopDone(seq);
+      else stopTimer.current = window.setTimeout(() => stopDone(seq), STOP_SETTLE_MS);
     } catch (e) {
       for (const qid of cancelledQueuedIds) queuedRemoving(qid, false);
       toast(t("chat-chatview.interrupt_failed", { error: errorText(e) }), "error");
-      stopDone();
+      stopDone(seq);
     }
   }, [mid, sid, queuedRemoving, queuedRemoved, stopDone]);
   // The chat slots modules fill (core/ChatSlots.tsx, core/module-host.ts ChatSlotComponents): what the page hands them.
@@ -3088,7 +3144,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     Boolean(!streaming && outgoing === 0 && !awaiting && session && (session.background_working || session.background_waiting || viewOf(session).reason?.kind === "background"));
   const foreground = !backgroundEnded && !backgroundRound;
   const foregroundWorking = !withdrawnTail && ((state === "working" && foreground) || awaiting);
-  const canInterrupt = sessionCan(session, "interrupt");
+  const canInterrupt = Boolean(!connOffline && sessionCan(session, "interrupt"));
   const canStopForeground = foreground && canInterrupt;
   const canStopBackgroundRound = working && backgroundRound && !backgroundEnded && !offlineLine && canInterrupt;
   const canStopWithEscape = canStopBackgroundRound || (foregroundWorking && canStopForeground);
@@ -3179,7 +3235,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const pushGrading = useStore((s) => s.pushGrading);
   const { foldBackground } = useMessageDisplayMode({ assistantInfo, sid, isMain }, fullLog);
   // The low-frequency ··· escape hatch is only meaningful where the default fold actually applies.
-  const foldLogToggle = foldPolicyOn ? { fullLog, onToggle: toggleFullLog } : undefined;
+  const foldLogToggle = useMemo(() => (foldPolicyOn ? { fullLog, onToggle: toggleFullLog } : undefined), [foldPolicyOn, fullLog, toggleFullLog]);
   const assistantPlans = useFeed((s) => (assistant ? s.plans : undefined));
   // Live to-do settlement status lets the background fold keep running/failed/attention dispatches visible (#36137).
   const assistantTodos = useStore((s) => s.todos);
@@ -3231,10 +3287,10 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     const stabilized = stabilizeLines(lastLines.current, lines);
     return {
       allLines: stabilized,
-      inlineBackgroundFold: folded || (!detachBackground && stabilized.some((line) => line.kind === "background_fold")),
+      inlineBackgroundFold: folded || (!detachBackground && !fullLog && (Boolean(adoptedPolicy?.foldClasses) || stabilized.some((line) => line.kind === "background_fold"))),
     };
   }, [displayItems, viewingHistory, lastLive, outgoing, liveStreamingOwner, foldBackground, isMain, fullLog, collaborationRoles,
-    detachBackground, pushGrading, latestReplyNeedsAttention, stale, waitingOnUser, stateUnknown,
+    detachBackground, pushGrading, adoptedPolicy, latestReplyNeedsAttention, stale, waitingOnUser, stateUnknown,
     compactingTail, activePending, askedModel, replyModelAgent, activeModelFallback]);
   lastLines.current = allLines;
   // The timeline split and the assistant display use the same history boundary: one feed walk per items change.
@@ -4713,7 +4769,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         isChatActive={() => queueView.active}
         offline={offlineLine ? true : undefined}
         waitTasks={queuedWaitTasks.length > 0 ? queuedWaitTasks : undefined}
-        onStopWait={canStopForeground ? interrupt : undefined}
+        onStopWait={canStopForeground && !offlineLine ? interrupt : undefined}
         stoppingWait={stopping}
         onOpenBackgroundTask={embedded ? undefined : openBackgroundTask}
       />
@@ -4769,7 +4825,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const autoClassifierFailure = useMemo(() => detectAutoClassifierFailure(session, live.items), [session, live.items]);
   const [dismissedClassifierId, setDismissedClassifierId] = useState<string | null>(null);
   const showAutoClassifierBanner = Boolean(session && autoClassifierFailure && dismissedClassifierId !== autoClassifierFailure.id);
-  const listedOn = Boolean(session) && !isAssistantChat && Boolean(listedModesOf(session)) && activityOf(session!) !== "offline";
+  const listedOn = Boolean(session) && !isAssistantChat && (Boolean(listedModesOf(session)) || nativeCodexModes(session!)) && activityOf(session!) !== "offline";
   const leading = useMemo(() => (session && (modesOn || listedOn) ? <PermissionPicker session={session} assistant={isAssistantChat} /> : null), [session, modesOn, listedOn, isAssistantChat]);
   const planMode = usePlanMode(modesOn ? session : undefined, isAssistantChat);
   // the model pill: an Agent's (#5032), a Persona conversation's (#5033, its pick kept for the conversation)
@@ -5079,6 +5135,10 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
   const compactBlocked = isAssistant ? Boolean(gate.blocked) : agentCompactBlocked;
   const childReadOnly = !footerTakeover && !assistant && !offlineLine && !refusedNoRow && session && !canCompose && childChat;
   const showComposerControls = !readOnlySession && !readOnlyContinue && !childReadOnly;
+  // Move the same controls out of the hidden editor, not the draft or the queue. Respect More, hidden and bottom-bar placements.
+  const foldedSettings = session?.agent === "claude" || session?.agent === "codex";
+  const foldPermission = foldedSettings && composerLayout.inComposer.some(({ id }) => id === "core/composer.permission-mode");
+  const foldModel = foldedSettings && composerLayout.inComposer.some(({ id }) => id === "core/composer.model");
   const statusProps = !stoppedLine && !readOnlyTakeover && session ? {
     session, assistant: isAssistant, items: earlier.liveItems, onJumpToItem: jumpToTopicItem, compactBlocked,
     onCompact: isAssistant || agentCompactBlocked ? undefined : compactSession, showSource: !readOnlyContinue,
@@ -5167,11 +5227,12 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     [stageEl, view, stageCompact, compactDock, syncStageScroll],
   );
 
-  // The main execution report is main-only. Directions get their state from the live conversation row.
+  // Runtime status portals into Header's title row via a stable ref callback so Header's memo stays intact on transcript updates.
+  const [runtimeSlot, setRuntimeSlot] = useState<HTMLSpanElement | null>(null);
   const persistentStatus = isPersistentAssistant && !embedded && !notFound && (
     <PersistentAssistantStatus sid={sid} manager={session?.manager ?? assistantManager}
       direction={isDirectionLeader ? session : undefined} section={section?.kind === "auto" ? section.ordinal : undefined}
-      showRuntime={chromePlacements.showRunningStatusBar} />
+      showRuntime={chromePlacements.showRunningStatusBar} runtimePortal={runtimeSlot} />
   );
 
   const queueAcceptance = !chromePlacements.showQueueStrip && session?.queued?.length ? (
@@ -5222,6 +5283,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         onContinueTakeover={footerTakeover && (!claudeTakeover || session?.can_fork) ? triggerContinueTakeover : undefined}
         takeoverBusy={takeoverPending}
         foldLogToggle={foldLogToggle}
+        runtimeSlot={isPersistentAssistant && !notFound ? setRuntimeSlot : undefined}
         swarmMid={!notFound ? mid : undefined}
         swarmSid={!notFound ? sid : undefined}
         swarmManager={session?.manager ?? assistantManager}
@@ -5240,7 +5302,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
             <CheckpointForkBar key={`${mid}/${sid}`} mid={mid} sid={sid} />
           </Suspense>
         )}
-        {isMain && !embedded && <MainRuntimeSlot sid={sid} />}
+        {isMain && !embedded && <MainRuntimeSlot sid={sid} inline portal={runtimeSlot} />}
         {persistentStatus}
         {isAssistant && !embedded && <AssistantUpdateSlot mid={mid} manager={session?.manager ?? assistantManager} />}
         {embedded && !ownedByOuterSwarmHeader && !notFound && (
@@ -5342,7 +5404,6 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
           extraActions={!inPanel && !embedded ? renderPinExtraActions : undefined}
         />
       )}
-      {outlineConversation && <Suspense fallback={null}><PinnedOutline conversation={outlineConversation} main={isMain} mainConversation={mainConversation} manager={session?.manager || assistantManager || activeManager} /></Suspense>}
       <div ref={setStageEl} data-chat-stage className="shrink-0 empty:hidden" />
       <div className="relative min-h-0 flex-1">
         <ChatActionsContext.Provider value={actions}>
@@ -5802,6 +5863,10 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         {!picker && reCtl?.readOnlyComposer}
         {/* kept while a call or history view is on (its draft, attachments and quotes stay), the bar in its place */}
         <div ref={composerBox} className="shrink-0" hidden={takeover || Boolean(picker) || composerLockedByHistory}>
+        {session && (session.pending_permission_mode || session.bypass_pending || session.pending_effort || session.pending_model ||
+          (session.model_pick && composerLayout.visibility["core/composer.model"] !== "hidden") ||
+          (leading && nativeCodexModes(session) && !listedModesOf(session) && composerLayout.visibility["core/composer.permission-mode"] !== "hidden")) &&
+          <SessionChangeStatus session={session} />}
         {(commandQueueHeld || docked.some((request) => request.tool_name === "command_input")) && !stoppedLine && canCompose && (
           <Suspense fallback={null}>
             <CommandWaitingNotice interactions={docked} mid={mid} sid={sid} queueHeld={commandQueueHeld} dock={dockAbove}
@@ -5827,6 +5892,7 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
           </Suspense>
         )}
         <ComposerLayout.Provider value={composerLayout}>
+        <ComposerBottomActionSlot.Provider value={bottomActionSlot}>
         <ComposerStatus.Provider value={(entry) => statusProps && <Suspense fallback={null}><AgentStatusLine {...statusProps} entry={entry} /></Suspense>}>
         {readOnlySession ? (
           <div role="status" data-readonly-session-composer className="flex flex-wrap items-center gap-x-2 gap-y-1.5 rounded-card bg-inset px-3 py-2 text-xs text-ink-2">
@@ -5852,7 +5918,9 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
           hideTopWhenCollapsed={!hasQueue}
           collapsedAction={!isAssistantMode && foregroundWorking && canStopForeground
             ? <StopButton stopping={stopping} onStop={interrupt} /> : undefined}
-          modelSummary={session && composerLayout.visibility["core/composer.model"] !== "hidden" ? <CollapsedComposerModel session={session} isAssistantChat={isAssistantChat} /> : undefined}
+          foldedPermission={foldPermission ? leading : undefined}
+          foldedModel={foldModel ? trailing : undefined}
+          modelSummary={!foldedSettings && session && composerLayout.visibility["core/composer.model"] !== "hidden" ? <CollapsedComposerModel session={session} isAssistantChat={isAssistantChat} /> : undefined}
         >
           {({ autoFocus, top, collapsed }) => (
             <Composer
@@ -5885,8 +5953,8 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
               carryDraft={Boolean(assistant)}
               onFocusChange={setTyping}
               blocked={composerBlocked}
-              leading={leading}
-              trailing={trailing}
+              leading={collapsed && foldPermission ? null : leading}
+              trailing={collapsed && foldModel ? null : trailing}
               planMode={planMode}
               action={composerAction.action}
               top={top}
@@ -5897,9 +5965,10 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
         </ComposerStatus.Provider>
         {statusProps && (
           <Suspense fallback={null}>
-            <AgentStatusLine key={draftKey} {...statusProps} leading={showComposerControls && leading} trailing={showComposerControls && trailing} />
+            <AgentStatusLine key={draftKey} {...statusProps} leading={showComposerControls && leading} trailing={showComposerControls && trailing} hasAction={Boolean(showComposerControls && composerAction.action)} />
           </Suspense>
         )}
+        </ComposerBottomActionSlot.Provider>
         </ComposerLayout.Provider>
         </div>
       </div>
@@ -6139,6 +6208,7 @@ export const Header = memo(function Header({
   onContinueTakeover,
   takeoverBusy = false,
   foldLogToggle,
+  runtimeSlot,
   swarmMid,
   swarmSid,
   swarmManager,
@@ -6202,6 +6272,8 @@ export const Header = memo(function Header({
   takeoverBusy?: boolean;
   /** Session-temporary full-log toggle for the ··· menu (only shown where default background folding applies). */
   foldLogToggle?: { fullLog: boolean; onToggle: () => void };
+  /** Stable ref callback hosting the inline runtime status portal inside the title row (keeps Header memo intact). */
+  runtimeSlot?: React.RefCallback<HTMLSpanElement>;
   /** Stable primitive inputs for the lazy Live Swarm Board header trigger (keeps Header memo stable). */
   swarmMid?: string;
   swarmSid?: string;
@@ -6286,6 +6358,13 @@ export const Header = memo(function Header({
   const [sharingOpen, setSharingOpen] = useState(false);
   const assistantInfo = useStore((s) => s.assistant);
   const readOnlySession = useStore((s) => s.readOnlySession);
+  const groupPlacement = projected?.entries.find(entry => entry.id === CONVERSATION_GROUP);
+  const groups = useHeaderConversationGroups(
+    assistantInfo,
+    assistant && !main && !builtIn && !archived && !readOnlySession ? session : undefined,
+    groupPlacement && groupPlacement.visibility !== "hidden" ? menu.anchor : null,
+    menu.close,
+  );
   const allowed = session ? sessionMenuActions(session) : [];
   // Live link loads with the click (lib/attach-live.ts), off the first screen
   const attach = () => session && import("../../../lib/attach-live").then((m) => m.attachLive(session));
@@ -6297,7 +6376,7 @@ export const Header = memo(function Header({
   const resumeOffer = useStore((s) => onTerminal ? terminalResume(session, s.machines.find((m) => m.id === session?.machine_id)) : "hidden");
   const flipPin = (target: Session) => import("../../../lib/agent-actions").then((m) => m.flipPin(target), (e) => toast(errorText(e), "error"));
   const resumeHere = () => {
-    if (session && onTerminal) void resumeInTerminal(session.machine_id, session.session_id, onTerminal);
+    if (session && onTerminal) void import("../../../lib/agent-resume").then(({ resumeInTerminal }) => resumeInTerminal(session.machine_id, session.session_id, onTerminal));
   };
   // a task's or an Agent's side panel leaves the space's other agents out of ⋯
   const others = chrome || !fixed.menu.has("space-agents") ? [] : siblings.filter((s) => s.session_id !== session?.session_id);
@@ -6661,15 +6740,62 @@ export const Header = memo(function Header({
       onSelect: assistantNewMainItem.onSelect,
     });
   }
-  if (session && !assistant) {
+  if (groups.available) {
+    offeredHeaderActions.push({
+      id: CONVERSATION_GROUP,
+      buttonRef: groups.buttonRef,
+      children: groups.children ?? [],
+      active: groups.pinned,
+      disabled: !!menu.anchor && !groups.children,
+      onSelect: () => menu.openAt(groups.pinned ? null : groups.buttonRef.current),
+    });
+  }
+  const isAssistantLeader = session && assistantInfo?.leaders?.includes(session.session_id);
+  const canPinAssistant = session && assistant && !archived && canPinConversation(session, {
+    assistant: assistantInfo, main, leader: isAssistantLeader, builtIn, readOnly: readOnlySession,
+  });
+  // A menu callback can outlive its header, including while the write module loads.
+  const pinTarget = useRef<Session | undefined>(undefined);
+  useLayoutEffect(() => {
+    pinTarget.current = canPinAssistant ? session : undefined;
+    return () => { pinTarget.current = undefined; };
+  }, [canPinAssistant, session]);
+  if (session && (!assistant || canPinAssistant)) {
+    const wasPinned = assistant ? isConversationPinned(assistantInfo, session.session_id) : pinned;
+    const manager = assistantInfo?.manager || shownManager();
+    const current = () => {
+      const { machine_id: mid, session_id: sid } = session;
+      const target = pinTarget.current;
+      if (target?.machine_id !== mid || target.session_id !== sid || target.manager !== session.manager) return false;
+      const state = getState();
+      const live = getSession(mid, sid);
+      return live && manager === shownManager() && state.assistant?.manager === assistantInfo?.manager
+        && (!live.manager || live.manager === manager) && !archivedNow(mid, sid)
+        && canPinConversation(live, { assistant: state.assistant, main, builtIn, readOnly: state.readOnlySession });
+    };
     offeredHeaderActions.push({
       id: CONVERSATION_PIN,
       menuKey: "pin",
-      label: pinned ? t("chat-chatview.unpin") : t("chat-chatview.pin"),
+      label: wasPinned ? t("chat-chatview.unpin") : t("chat-chatview.pin"),
       icon: "pin",
-      pressed: pinned,
-      onSelect: () => { void flipPin(session); },
+      pressed: wasPinned,
+      onSelect: async () => {
+        if (!assistant) return flipPin(session);
+        if (!current()) return;
+        try {
+          const { setConversationPinned } = await import("../../../lib/assistant-conversation-pin-actions");
+          if (!current()) return;
+          await setConversationPinned(session, !wasPinned);
+          const title = sessionTitle(session);
+          toast(wasPinned ? t("conversation-menu.unpinned", { title }) : t("conversation-menu.pinned", { title }), "ok");
+        } catch (e) {
+          toast(t("conversation-menu.pin_failed", { error: errorText(e) }), "error");
+        }
+        void refreshAssistant().catch(() => {});
+      },
     });
+  }
+  if (session && !assistant) {
     offeredHeaderActions.push({
       id: CONVERSATION_MUTE,
       menuKey: "mute",
@@ -6770,6 +6896,7 @@ export const Header = memo(function Header({
       disabled: action.disabled,
       danger: action.danger,
       detail: action.detail,
+      children: action.children,
       onSelect: action.onSelect,
     }];
   });
@@ -6879,15 +7006,10 @@ export const Header = memo(function Header({
     assistant && main && (s.assistant?.main_context_menu ?? channelChoice(s.assistant, "main_context_menu"))
     && (!session?.manager || !s.assistant?.manager || s.assistant.manager === session.manager),
   ));
-  const { items: priorMainSessions, loading: priorMainsLoading } = useFormerMainChats(
-    Boolean(menu.anchor && mainContextMenuOn),
-    session?.manager,
-    session?.session_id,
-  );
-  const priorMainItems = useMemo(
-    () => formerMainMenuItems(priorMainSessions, session?.manager),
-    [priorMainSessions, session?.manager],
-  );
+  const formerScope = `${session?.manager ?? ""}\0${session?.session_id ?? ""}`;
+  const [formerMainMenu, setFormerMainMenu] = useState<FormerMainMenuState>({ scope: "", items: [], loading: false });
+  const priorMainItems = formerMainMenu.scope === formerScope ? formerMainMenu.items : [];
+  const priorMainsLoading = formerMainMenu.scope === formerScope && formerMainMenu.loading;
   const sessionItems = !menuLayout
     ? menuItems
     : isAgentMenu
@@ -6900,7 +7022,7 @@ export const Header = memo(function Header({
               : undefined,
           )
         : menuItems;
-  const items = menuLayout && taskAgentMenu
+  let items = menuLayout && taskAgentMenu
     ? menuLayout.listAgentMenu(menuItems, panelItems)
     : panelItems.length && sessionItems.length
       ? [...panelItems, { ...sessionItems[0], divider: true }, ...sessionItems.slice(1)]
@@ -6927,6 +7049,7 @@ export const Header = memo(function Header({
     });
   }
   const showMore = items.length > 0 || Boolean(foldLogToggle);
+  if (groups.pinned) items = groups.children ?? [];
   const showTakeoverButton = Boolean(
     fixed.controls.has("takeover-button") && !assistant && !hideTakeoverButtons && session &&
       (session.agent === "codex" || session.source_kind === "codex_history" || session.source_kind === "codex_app_server"),
@@ -6955,6 +7078,11 @@ export const Header = memo(function Header({
       {menu.anchor && onImportantTurns && fixed.menu.has("important-turns") && (
         <Suspense fallback={null}>
           <TimelineHighlightsMenuItem onItem={setImportantItems} onOpen={onImportantTurns} />
+        </Suspense>
+      )}
+      {menu.anchor && mainContextMenuOn && (
+        <Suspense fallback={null}>
+          <FormerMainMenuLoader manager={session?.manager} currentMainId={session?.session_id} scope={formerScope} onChange={setFormerMainMenu} />
         </Suspense>
       )}
       <header ref={headerRef} data-chat-header className={cx(
@@ -6990,6 +7118,12 @@ export const Header = memo(function Header({
             {chrome?.title || (naming ? t("chat-chatview.auto_renaming") : title)}
           </h1>
         )}
+        {!editing && groups.group && (
+          <span data-chat-title-group title={groups.group.tag} style={tagGroupCapsuleStyle(groups.group.color)}
+            className="ml-1 max-w-36 shrink-0 truncate rounded-chip px-2 py-0.5 text-meta font-medium text-ink @max-sm:max-w-20">
+            <span className="sr-only">{t("chat-chatview.tag_group")} </span>{groups.group.tag}
+          </span>
+        )}
         {!editing && fixed.controls.has("panel-beside") && chrome?.beside}
         {!editing && switchedMachine && session && (
           <span
@@ -6997,7 +7131,7 @@ export const Header = memo(function Header({
             title={t(switchedMachineOffline ? "chat-chatview.running_on_computer_offline" : "chat-chatview.running_on_computer", { computer: machineName })}
             aria-label={t(switchedMachineOffline ? "chat-chatview.running_on_computer_offline" : "chat-chatview.running_on_computer", { computer: machineName })}
             className={cx(
-              "ml-1.5 inline-flex max-w-44 shrink-0 items-center gap-1 rounded-full bg-field px-2 py-0.5 text-label font-medium text-ink-2",
+              "ml-1.5 inline-flex min-w-0 max-w-44 shrink items-center gap-1 rounded-full bg-field px-2 py-0.5 text-label font-medium text-ink-2 @max-[460px]:max-w-20",
               switchedMachineOffline && "opacity-75",
             )}
           >
@@ -7005,6 +7139,7 @@ export const Header = memo(function Header({
             <span className="truncate">{machineName}</span>
           </span>
         )}
+        {!editing && runtimeSlot && <span ref={runtimeSlot} className="contents" />}
         {!editing && session && !assistant && <BackgroundStallHint session={session} className="ml-1.5 max-w-56 shrink rounded-full px-1.5 py-0.5 text-label @max-[800px]:hidden" />}
       </div>
       </EyebrowStack>
@@ -7106,7 +7241,7 @@ export const Header = memo(function Header({
       )}
       {showMore && (
         <span className="relative flex shrink-0" title={othersNeed ? t("chat-chatview.more_actions_needs_you") : undefined}>
-          <IconButton icon="more" label={t("chat-chatview.more_actions")} aria-haspopup="menu" onClick={menu.open} active={Boolean(menu.anchor)} className="text-ink-3" />
+          <IconButton icon="more" label={t("chat-chatview.more_actions")} aria-haspopup="menu" onClick={menu.open} active={Boolean(menu.anchor) && !groups.pinned} className="text-ink-3" />
           {othersNeed && <span aria-hidden className="pointer-events-none absolute top-0.5 right-0.5 size-2 rounded-full bg-status-needs shadow-[0_0_0_2px_var(--page)]" />}
         </span>
       )}
@@ -7126,6 +7261,7 @@ export const Header = memo(function Header({
           items={spaceRows}
         />
       )}
+      {groups.editor && <ConversationGroupDialog source={groups.editor} conversations={groups.conversations} onClose={groups.closeEditor} />}
       {session && <SessionInfoDialog open={dialog === "info"} onClose={() => setDialog(null)} session={session} machineName={machineName} />}
       {session && <RenameDialog open={dialog === "rename"} onClose={() => setDialog(null)} session={session} />}
       {session && <RenameSpaceDialog open={dialog === "space"} onClose={() => setDialog(null)} session={session} />}

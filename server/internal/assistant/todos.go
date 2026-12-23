@@ -24,6 +24,7 @@ import (
 	placementrank "github.com/nwverse/persona/server/internal/assistant/placement"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
+	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistant/task/records"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
@@ -723,9 +724,6 @@ func (s *Service) removeTodoCheckedOpts(ctx context.Context, id string, check fu
 			return err
 		}
 	}
-	// The pipeline goes with its to-do; best effort, so a missing pipeline row never blocks the deletion.
-	s.deleteRolePipeline(ctx, id)
-
 	var goneSnap *Todo
 	s.todos.mu.Lock()
 	if cur, ok := s.todos.todos[id]; ok {
@@ -751,6 +749,8 @@ func (s *Service) removeTodoCheckedOpts(ctx context.Context, id string, check fu
 		delete(s.todos.todos, id)
 	}
 	s.todos.mu.Unlock()
+	// Remove the row before dropping its pipeline so an in-flight projection cannot refill the cache.
+	s.deleteRolePipeline(ctx, id)
 	s.todos.writing.Unlock()
 
 	if goneSnap != nil {
@@ -871,7 +871,7 @@ func (s *Service) insertPiece(ctx context.Context, row db.TodoRow, bindings ...*
 			return Todo{}, err
 		}
 		s.todos.mu.Lock()
-		out := s.addTodoRowLocked(row)
+		out := s.addTodoRowLocked(ctx, row)
 		s.todos.mu.Unlock()
 		return out, nil
 	}
@@ -907,7 +907,7 @@ func (s *Service) putNewTodo(ctx context.Context, row db.TodoRow, bindings ...*r
 		}
 	}
 	s.todos.mu.Lock()
-	out := s.addTodoRowLocked(row)
+	out := s.addTodoRowLocked(ctx, row)
 	s.todos.mu.Unlock()
 	return out, nil
 }
@@ -938,8 +938,9 @@ func todoFromRow(tr db.TodoRow) *Todo {
 }
 
 // addTodoRowLocked puts a newly committed row into the book with todos.mu held.
-func (s *Service) addTodoRowLocked(row db.TodoRow) Todo {
+func (s *Service) addTodoRowLocked(ctx context.Context, row db.TodoRow) Todo {
 	id := row.ID
+	taskview.Judge(ctx, id, true) // the reply to its creator says which it is
 	t := todoFromRow(row)
 	s.todos.history.Promote(id)
 	s.todos.todos[id] = t
@@ -1456,7 +1457,7 @@ func (s *Service) todoRoutes() {
 						// client has to parse; it does not silently create a second, smaller set of board totals.
 						board = s.todoBoardOf(ctx, list, p, directions, todoBoardOptions{foldChildren: prefs.FoldChildren, listCounts: &counts})
 						board.Due = duegroups.Board(p.facts, func(i int) bool { section, _ := classifyBoardSection(list[i]); return isBoardOpenSection(section) }, s.todoViewNow(), zoneOf(cfg.Timezone))
-						if revision.rows == s.trevision.writes.Load() {
+						if p.taskListErr == nil && revision.rows == s.trevision.writes.Load() {
 							countRevision = s.todoCountRevision(revision.rows, cfg, board.Counts)
 						}
 					}
@@ -1502,7 +1503,7 @@ func (s *Service) todoRoutes() {
 				writeTodoPage(w, list, p, sharedBlockers, limit, after, fields)
 				return
 			}
-			if !isExtension && !filtered && categoriesRead {
+			if !isExtension && !filtered && categoriesRead && p.taskListErr == nil {
 				s.tagTodoRevision(w, revision, p, prefs, directions)
 				if w.Header().Get(assistantwire.TodoRevisionHeader) == "" {
 					rejectTodoListCache(ctx)
@@ -2594,6 +2595,7 @@ type todoAgentLinkMode struct {
 	planID      string
 	beforeWrite func() error
 	storeLink   func(time.Time) ([]string, error)
+	linkedAt    *time.Time // Returns the committed link time for cleanup after an asynchronous start.
 }
 
 var errTodoLinksChanged = errors.New("the to-do's Agents changed since this was decided")
@@ -2796,7 +2798,7 @@ func (s *Service) writeTodoAgentMembership(ctx context.Context, todoID, mid, sid
 			target.Agents = append(target.Agents, TodoAgent{MachineID: mid, SessionID: sid, LinkedAt: linkedAt, Title: title, Cwd: cwd,
 				Agent: agent, StartError: startError, Source: source, Via: via})
 		}
-		s.tasks.turns.rounds.Linked(todoID, proto.Session{MachineID: mid, SessionID: sid}, now, was, len(runs) > 0 || mode.started)
+		s.tasks.turns.rounds.Linked(todoID, proto.Session{MachineID: mid, SessionID: sid}, linkedAt, was, len(runs) > 0 || mode.started) // the link's time: Mark takes no later write as its own (#38902)
 		if source == "assistant_start" || source == sourceSpawned || source == sourceReview || source == "dispatched" {
 			s.recordAgentIntroduced(mid, sid)
 		}
@@ -2809,6 +2811,9 @@ func (s *Service) writeTodoAgentMembership(ctx context.Context, todoID, mid, sid
 		}
 		if target.DoneAt == nil { // as loadTodosLocked has it: only an open todo's agents work for it
 			s.todos.activeBySession[[2]string{mid, sid}] = todoID
+		}
+		if mode.linkedAt != nil {
+			*mode.linkedAt = linkedAt
 		}
 	}
 	s.todos.unlockMutated()
