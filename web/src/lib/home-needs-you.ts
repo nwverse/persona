@@ -2,7 +2,7 @@ import { isObject } from "./extension-ui-read";
 import { sameManager } from "./manager-choice";
 import { decisionDismissed, reviewState } from "./supervision";
 import { byTime } from "./times";
-import { isCancelled, openAsk, type Todo } from "./todos";
+import { activeDecisionLater, heldDelivery, isCancelled, openAsk, type Todo } from "./todos";
 import type { Interaction } from "./types";
 
 /** Resolve evidence through the hub's projected ask ID, within the to-do's manager. */
@@ -20,9 +20,9 @@ export function linkedDecisionEvidence(todo: Todo, interactions: readonly Intera
 export function homeNeedsYouDecisions(todos: readonly Todo[], interactions: readonly Interaction[] = []): Todo[] {
   return todos
     .filter((t) => {
-      if (t.done_at || isCancelled(t) || decisionDismissed(t)) return false;
+      if (t.done_at || isCancelled(t) || decisionDismissed(t) || activeDecisionLater(t)) return false;
       const a = openAsk(t);
-      const ok = reviewState(t) === "needs_user" || a?.outcome === "decide" || a?.outcome === "cannot";
+      const ok = reviewState(t) === "needs_user" || a?.outcome === "decide" || a?.outcome === "cannot" || heldDelivery(t)?.unblock === "user";
       const v = t.view;
       if (!v) return ok;
       if (v.section !== "needs_you") return false;
