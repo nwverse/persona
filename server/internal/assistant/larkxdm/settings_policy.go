@@ -7,6 +7,16 @@ import (
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
+// GuestLedger is the narrow guest-record surface used before tool discovery.
+type GuestLedger interface {
+	PutGuest(ctx context.Context, session string, rec meetingsessionwire.GuestRecord) error
+}
+
+// RegisterGuest records a private-DM guest before the node discovers its tools.
+func RegisterGuest(ctx context.Context, ledger GuestLedger, machine, id, key string, tools []string) error {
+	return ledger.PutGuest(ctx, id, GuestRecord(machine, id, key, tools))
+}
+
 // BoolPolicy is a nil-safe owner setting reader.
 func BoolPolicy(value *bool) func(context.Context) bool {
 	return func(context.Context) bool { return value != nil && *value }
