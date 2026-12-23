@@ -12,14 +12,20 @@ func scanOpenRollouts(processes []codexProcess) (map[int][]string, bool) {
 	return codexrewrite.ScanOpenRollouts(pids, func() (map[int][]string, bool) { return scanOpenRolloutsOS(processes) })
 }
 
-func (n *Node) writerSnapshotStatus(pass *codexListPass) (replaced, incomplete bool) {
+type writerSnapshotDecision struct{ retry, incomplete bool }
+
+func (n *Node) writerSnapshotDecision(pass *codexListPass) writerSnapshotDecision {
 	if n.codices == nil {
-		return false, false
+		return writerSnapshotDecision{}
 	}
 	n.codices.mu.Lock()
 	defer n.codices.mu.Unlock()
 	if pass == nil || pass.writers == nil {
-		return false, n.codices.writers.Incomplete(n.codices.writerScan, nil)
+		return writerSnapshotDecision{incomplete: n.codices.writers.Incomplete(n.codices.writerScan, nil)}
 	}
-	return pass.writers.ReplacedBy(n.codices.writers), n.codices.writers.Incomplete(n.codices.writerScan, pass.writers)
+	current := n.codices.writers
+	return writerSnapshotDecision{
+		retry:      pass.writers.ReplacedBy(current),
+		incomplete: current.Incomplete(n.codices.writerScan, pass.writers),
+	}
 }

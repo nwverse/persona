@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
@@ -41,14 +42,16 @@ func TestSessionsExistsRegisteredWithoutRebuildingInventory(t *testing.T) {
 	if _, err := n.handle(t.Context(), devicewire.MethodSessionsExists, json.RawMessage(`{"session_id":"listed-alias"}`)); err == nil {
 		t.Fatal("stale sessions.exists incorrectly used an old alias as a public presence proof")
 	}
-	if !n.sessionProbeContains("listed-alias") {
+	n.mu.Lock()
+	list := n.sessionProbeList
+	n.mu.Unlock()
+	if !sessionexec.InventoryContains(list, "listed-alias") {
 		t.Fatal("stop-check evidence lost the stale positive alias")
 	}
 	if !slices.Contains((&Node{}).capabilities(), nodeproto.SessionExists) {
 		t.Fatal("node does not announce session_exists_v1")
 	}
 }
-
 func TestSessionsExistsUnavailableOrCancelledFailsClosed(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -73,13 +76,11 @@ func TestSessionsExistsUnavailableOrCancelledFailsClosed(t *testing.T) {
 		})
 	}
 }
-
 func freshSessionProbeNode() *Node {
 	n := &Node{}
 	n.rememberSessionProbeList([]proto.Session{{SessionID: "other"}}, false)
 	return n
 }
-
 func staleSessionProbeNode(rows ...proto.Session) *Node {
 	n := &Node{}
 	n.rememberSessionProbeList(rows, false)
@@ -88,7 +89,6 @@ func staleSessionProbeNode(rows ...proto.Session) *Node {
 	n.mu.Unlock()
 	return n
 }
-
 func cancelledContext() context.Context {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()

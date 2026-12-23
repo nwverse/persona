@@ -68,17 +68,18 @@ func (n *Node) sessionList(ctx context.Context, refreshAgents bool) []proto.Sess
 func (n *Node) sessionListWithCompleteness(ctx context.Context, refreshAgents bool) ([]proto.Session, bool) {
 	pass := newCodexListPass()
 	list := n.sessionListIn(ctx, refreshAgents, pass)
-	if replaced, _ := n.writerSnapshotStatus(pass); replaced {
+	decision := n.writerSnapshotDecision(pass)
+	if decision.retry {
 		pass = n.newPollListPass()
 		list = n.sessionListIn(ctx, false, pass)
+		decision = n.writerSnapshotDecision(pass)
 	}
-	_, writersIncomplete := n.writerSnapshotStatus(pass)
-	return list, n.sessionListIncompleteWithWriters(pass, true, writersIncomplete) || ctx.Err() != nil
+	return list, n.sessionListIncompleteWithWriters(pass, true, decision.incomplete) || ctx.Err() != nil
 }
 
 func (n *Node) sessionListIncomplete(pass *codexListPass, recordLog bool) bool {
-	_, writersIncomplete := n.writerSnapshotStatus(pass)
-	return n.sessionListIncompleteWithWriters(pass, recordLog, writersIncomplete)
+	decision := n.writerSnapshotDecision(pass)
+	return n.sessionListIncompleteWithWriters(pass, recordLog, decision.incomplete)
 }
 
 func (n *Node) sessionListIncompleteWithWriters(pass *codexListPass, recordLog, writersIncomplete bool) bool {
@@ -1235,15 +1236,15 @@ func (n *Node) pollAgents(ctx context.Context) {
 		pass := n.newPollListPass()
 		list := n.sessionListIn(ctx, false, pass)
 		listed = time.Now()
-		writerReplaced, _ := n.writerSnapshotStatus(pass)
-		if n.outsideListGen.Load() != gen || writerReplaced {
+		decision := n.writerSnapshotDecision(pass)
+		if n.outsideListGen.Load() != gen || decision.retry {
 			gen = n.outsideListGen.Load()
 			pass = n.newPollListPass()
 			list = n.sessionListIn(ctx, false, pass)
 			listed = time.Now()
+			decision = n.writerSnapshotDecision(pass)
 		}
-		_, writersIncomplete := n.writerSnapshotStatus(pass)
-		if revs := n.publishGen(list, gen, n.sessionListIncompleteWithWriters(pass, true, writersIncomplete)); len(revs) > 0 {
+		if revs := n.publishGen(list, gen, n.sessionListIncompleteWithWriters(pass, true, decision.incomplete)); len(revs) > 0 {
 			n.kickPorts() // a tool call ran: it may have started (or stopped) a server (ports.go)
 		}
 		n.feedOwnerLines(list, pass) // the lines the Agents' transcripts gained, for the manager alone (ownerlines.go)
