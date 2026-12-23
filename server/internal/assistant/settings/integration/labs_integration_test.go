@@ -71,6 +71,44 @@ func TestLabsProfileOptionalValuesAndConflict(t *testing.T) {
 	}
 }
 
+func TestSwitchReferenceHandoffSettings(t *testing.T) {
+	s, hub, _ := newLabsService(t, false)
+	const field = "switch_reference_handoff"
+	const key = "assistant." + field
+	check := func(method, body, want string) {
+		t.Helper()
+		w := labsProfileRequest(t, s, method, assistantwire.AssistantID, "full", body)
+		var view map[string]json.RawMessage
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &view) != nil || string(view[field]) != want {
+			t.Fatalf("%s %s: expected %s, got %d %s", method, body, want, w.Code, w.Body)
+		}
+	}
+	check(http.MethodGet, "", "false")
+	const on = `{"switch_reference_handoff":true,"expected_switch_reference_handoff":false}`
+	if w := labsProfileRequest(t, s, http.MethodPut, "", "full", on); w.Code != http.StatusBadRequest {
+		t.Fatalf("missing manager: %d", w.Code)
+	}
+	if w := labsProfileRequest(t, s, http.MethodPut, assistantwire.AssistantID, "full", `{"switch_reference_handoff":null}`); w.Code != http.StatusBadRequest {
+		t.Fatalf("null setting: %d", w.Code)
+	}
+	check(http.MethodPut, on, "true")
+	if !slices.Contains(hub.settingsEvents(), string(assistantwire.SettingsChangedEventType)) {
+		t.Fatal("missing settings notification")
+	}
+	w := labsProfileRequest(t, s, http.MethodPut, assistantwire.AssistantID, "full", `{"switch_reference_handoff":false,"expected_switch_reference_handoff":false}`)
+	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "configuration_conflict") {
+		t.Fatalf("stale write: %d %s", w.Code, w.Body)
+	}
+	check(http.MethodGet, "", "true")
+	if got := callLabSetting(t.Context(), s, "get", key, "null"); got.IsError || labResultText(got) != "true" {
+		t.Fatalf("persona_settings get: %s", labResultText(got))
+	}
+	check(http.MethodPut, `{"switch_reference_handoff":false,"expected_switch_reference_handoff":true}`, "false")
+	check(http.MethodGet, "", "false")
+	requireLabApproval(t, s, hub, key, "true", true)
+	check(http.MethodGet, "", "true")
+}
+
 func TestLabsToolCatalogAndReversibleRestore(t *testing.T) {
 	s, hub, st := newLabsService(t, false)
 	seedGuidedOwner(t, st, "conv1")
@@ -81,7 +119,8 @@ func TestLabsToolCatalogAndReversibleRestore(t *testing.T) {
 	list := callSettingsTool(ctx, s, "conv1", map[string]string{"action": "list", "category": "labs"})
 	catalog := labResultText(list)
 	all := append(settings.UILabIDs(), "timeline_highlights", "agents_highlights", "visual_answers_density",
-		"intelligent_ui_v1", "visual_answers_lane2b", "workspace_checkpoint_rewind")
+		"intelligent_ui_v1", "visual_answers_lane2b", "workspace_checkpoint_rewind",
+		"collaboration_roles", "worktree_build_cache", "readable_work_rows", "covered_by_task", "health_strength_atlas")
 	if list.IsError || strings.Count(catalog, "- labs.") != len(all) ||
 		strings.Contains(catalog, "terminal_renderer") || strings.Contains(catalog, settings.AutoApproveReversibleSettingsKey) {
 		t.Fatalf("Labs catalog: %s", catalog)
@@ -95,7 +134,7 @@ func TestLabsToolCatalogAndReversibleRestore(t *testing.T) {
 		switch id {
 		case "visual_answers_density":
 			value, before, effective = `"compact"`, `""`, `"auto"`
-		case "visual_answers_lane2b", "workspace_checkpoint_rewind", "health_main_chat":
+		case "visual_answers_lane2b", "workspace_checkpoint_rewind", "health_main_chat", "collaboration_roles", "worktree_build_cache":
 			tier, reversible = 2, false
 		case "sidebar_derived_click_popover":
 			// Unset keeps the historical click-to-popover behavior, so the effective default is on.
