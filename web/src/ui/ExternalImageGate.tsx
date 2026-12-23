@@ -32,24 +32,12 @@ const INLINE: CSSProperties = { display: "inline", height: "1.2em", width: "auto
 // One through the hub that does not come is tried again (ChatPicture.tsx) and then is the gate's retry button, never
 // the browser's broken icon (#39424); its click loads it inline again.
 export function ExternalImageGate({ node: _node, src = "", alt = "", ...rest }: ComponentProps<"img"> & { node?: unknown }) {
-  const through = useStore((s) => hubHas(s.features, REMOTE_IMAGES_FEATURE)) && isWebImage(src);
-  const { ask } = useContext(ReplyPicturesContext);
   const [gate, setGate] = useState<GateState>("idle");
-  if (through && !ask && gate !== "failed") {
-    return (
-      <ChatPicture
-        key={gate}
-        kind="web"
-        sources={[{ url: remoteImageURL(src, INLINE_SIZE), stage: "preview" }]}
-        alt={alt}
-        decoding="async"
-        loading="lazy"
-        style={INLINE}
-        fallback={null}
-        onGiveUp={() => setGate("failed")}
-      />
-    );
-  }
+  // through the hub, unless that just failed: then the gate's retry button below, whose click goes through it again
+  const through = useStore((s) => hubHas(s.features, REMOTE_IMAGES_FEATURE)) && isWebImage(src) && gate !== "failed";
+  const { ask } = useContext(ReplyPicturesContext);
+  const inline = <ChatPicture key={gate} kind="web" sources={[{ url: remoteImageURL(src, INLINE_SIZE), stage: "preview" }]} alt={alt} decoding="async" loading="lazy" style={INLINE} fallback={null} onGiveUp={() => setGate("failed")} />;
+  if (through && !ask) return inline;
   if (gate !== "loading") {
     const host = hostOf(src);
     return (
