@@ -30,8 +30,8 @@ func TestWriterScanPendingPartialAndRecovery(t *testing.T) {
 	if !ok || after.Incomplete(3, &after) || len(fresh.Holders) != 0 || len(fresh.Procs) != 0 || len(fresh.Stdio) != 0 || len(fresh.Desktop) != 0 {
 		t.Fatal("recovery retained a stale hold")
 	}
-	if !after.Incomplete(3, &before) || !after.Incomplete(3, &during) {
-		t.Fatal("accepted a list from a superseded discovery")
+	if after.Incomplete(3, &before) || !after.Incomplete(3, &during) {
+		t.Fatal("complete replacement or failed evidence was classified incorrectly")
 	}
 }
 
@@ -112,7 +112,7 @@ func TestWriterScanDiscoveryTransitions(t *testing.T) {
 	}
 	latest++
 	state, ok = NewWriterScan(latest).Finish(latest, true, nil, nil, nil, nil)
-	if !ok || state.Incomplete(latest, nil) || !state.Incomplete(latest, &disabled) {
+	if !ok || state.Incomplete(latest, nil) || state.Incomplete(latest, &disabled) || !disabled.ReplacedBy(state) {
 		t.Fatal("fresh evidence did not replace the disabled snapshot")
 	}
 }
@@ -132,8 +132,8 @@ func TestWriterScanRoutineRescanKeepsCompleteSnapshot(t *testing.T) {
 	}
 	// A list that began before scan 2 finished is not valid afterwards.
 	next, ok := NewWriterScan(2).Finish(2, true, nil, nil, nil, nil)
-	if !ok || next.Incomplete(2, nil) || !next.Incomplete(2, &complete) {
-		t.Fatal("snapshot replaced during a list was accepted")
+	if !ok || next.Incomplete(2, nil) || next.Incomplete(2, &complete) {
+		t.Fatal("snapshot replacement was classified incomplete")
 	}
 	// A scan superseded by a newer one cannot publish, so the newest snapshot stays.
 	if _, ok := NewWriterScan(3).Finish(4, true, nil, nil, nil, nil); ok || next.Incomplete(4, nil) {

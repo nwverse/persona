@@ -19,7 +19,7 @@ type WriterSnapshot struct {
 // routine rescan in flight does not retire the last complete snapshot; its
 // result is applied only by Finish, which drops a superseded scan.
 func (s WriterSnapshot) Incomplete(latest uint64, listed *WriterSnapshot) bool {
-	return s.incomplete || s.scan == 0 && latest != 0 || listed != nil && *listed != s
+	return s.incomplete || s.scan == 0 && latest != 0 || listed != nil && listed.incomplete
 }
 
 // ReplacedBy reports a complete snapshot transition. A list built from the

@@ -34,18 +34,15 @@ func TestSessionsExistsMatchesFreshRuntimeAndHostAliases(t *testing.T) {
 		t.Fatalf("sessionsExists(gone) = %+v, %v; want confirmed absent", got, err)
 	}
 }
-
 func TestSessionsExistsRegisteredWithoutRebuildingInventory(t *testing.T) {
 	row := proto.Session{SessionID: "listed"}
 	row.SetAliases([]string{"listed-alias"})
 	n := staleSessionProbeNode(row)
-	raw, err := n.handle(t.Context(), devicewire.MethodSessionsExists, json.RawMessage(`{"session_id":"listed-alias"}`))
-	if err != nil {
-		t.Fatal(err)
+	if _, err := n.handle(t.Context(), devicewire.MethodSessionsExists, json.RawMessage(`{"session_id":"listed-alias"}`)); err == nil {
+		t.Fatal("stale sessions.exists incorrectly used an old alias as a public presence proof")
 	}
-	got, ok := raw.(devicewire.SessionsExistsReply)
-	if !ok || !got.Exists {
-		t.Fatalf("registered sessions.exists response = %#v", raw)
+	if !n.sessionProbeContains("listed-alias") {
+		t.Fatal("stop-check evidence lost the stale positive alias")
 	}
 	if !slices.Contains((&Node{}).capabilities(), nodeproto.SessionExists) {
 		t.Fatal("node does not announce session_exists_v1")

@@ -65,18 +65,23 @@ func (n *Node) hostNoticesIn(id string, s *proto.Session, a host.Agent, pass *co
 func (n *Node) sessionList(ctx context.Context, refreshAgents bool) []proto.Session {
 	return n.sessionListIn(ctx, refreshAgents, newCodexListPass())
 }
-
 func (n *Node) sessionListWithCompleteness(ctx context.Context, refreshAgents bool) ([]proto.Session, bool) {
 	pass := newCodexListPass()
 	list := n.sessionListIn(ctx, refreshAgents, pass)
-	if n.writerSnapshotReplaced(pass) {
+	if replaced, _ := n.writerSnapshotStatus(pass); replaced {
 		pass = n.newPollListPass()
 		list = n.sessionListIn(ctx, false, pass)
 	}
-	return list, n.sessionListIncomplete(pass, true) || ctx.Err() != nil
+	_, writersIncomplete := n.writerSnapshotStatus(pass)
+	return list, n.sessionListIncompleteWithWriters(pass, true, writersIncomplete) || ctx.Err() != nil
 }
 
 func (n *Node) sessionListIncomplete(pass *codexListPass, recordLog bool) bool {
+	_, writersIncomplete := n.writerSnapshotStatus(pass)
+	return n.sessionListIncompleteWithWriters(pass, recordLog, writersIncomplete)
+}
+
+func (n *Node) sessionListIncompleteWithWriters(pass *codexListPass, recordLog, writersIncomplete bool) bool {
 	unavailableHomes := 0
 	var snap runtimeListSnapshot
 	if pass != nil {
@@ -87,7 +92,6 @@ func (n *Node) sessionListIncomplete(pass *codexListPass, recordLog bool) bool {
 	if unlistedRuntime && unlistedName == "" {
 		unlistedName = "unknown"
 	}
-	writersIncomplete := n.writersIncomplete(pass)
 	incomplete := unavailableHomes > 0 || unlistedRuntime || writersIncomplete
 	if recordLog {
 		if prev := n.listIncomplete.Swap(incomplete); prev != incomplete {
@@ -1231,13 +1235,15 @@ func (n *Node) pollAgents(ctx context.Context) {
 		pass := n.newPollListPass()
 		list := n.sessionListIn(ctx, false, pass)
 		listed = time.Now()
-		if n.outsideListGen.Load() != gen || n.writerSnapshotReplaced(pass) {
+		writerReplaced, _ := n.writerSnapshotStatus(pass)
+		if n.outsideListGen.Load() != gen || writerReplaced {
 			gen = n.outsideListGen.Load()
 			pass = n.newPollListPass()
 			list = n.sessionListIn(ctx, false, pass)
 			listed = time.Now()
 		}
-		if revs := n.publishGen(list, gen, n.sessionListIncomplete(pass, true)); len(revs) > 0 {
+		_, writersIncomplete := n.writerSnapshotStatus(pass)
+		if revs := n.publishGen(list, gen, n.sessionListIncompleteWithWriters(pass, true, writersIncomplete)); len(revs) > 0 {
 			n.kickPorts() // a tool call ran: it may have started (or stopped) a server (ports.go)
 		}
 		n.feedOwnerLines(list, pass) // the lines the Agents' transcripts gained, for the manager alone (ownerlines.go)
