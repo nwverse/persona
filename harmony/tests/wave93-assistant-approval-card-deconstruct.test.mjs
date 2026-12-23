@@ -32,7 +32,7 @@ test('Wave 93: the dock and feed delegate layout, not native actions', () => {
     assert.match(host, new RegExp(`${slot}: \\([^]*?\\): void =>\\s*this\\.${method}\\(`));
     assert.match(member(host, method), /\bButton\(|\.onClick\(/);
   }
-  for (const [action, count] of Object.entries({ Button: 59, onClick: 65, MenuItem: 6, bindMenu: 3, bindSheet: 7, accessibilityText: 43 })) {
+  for (const [action, count] of Object.entries({ Button: 58, onClick: 64, MenuItem: 6, bindMenu: 3, bindSheet: 7, accessibilityText: 42 })) {
     const pattern = new RegExp(`\\b${action}\\s*\\(`, 'g');
     assert.equal(host.match(pattern)?.length, count, action);
     assert.doesNotMatch(cards, pattern);
@@ -40,7 +40,9 @@ test('Wave 93: the dock and feed delegate layout, not native actions', () => {
 });
 
 test('Wave 93: every ID expression retains its suffix, multiplicity and owner', () => {
-  const ids = source => [...source.matchAll(/\.id\(((?:[^()\n]|\([^()]*\))*)\)/g)].map(m => m[1].replaceAll(' ', '')).sort();
+  // Include nested getter calls such as Wire.text(item(), 'id') in the inventory.
+  const ids = source => [...source.matchAll(/\.id\(((?:[^()\n]|\((?:[^()\n]|\([^()\n]*\))*\))*)\)/g)]
+    .map(m => m[1].replaceAll(' ', '')).sort();
   const expected = expressions => expressions.trim().split('\n').map(line => line.replaceAll(' ', '')).sort();
   assert.deepEqual(ids(cards), expected(`
     'chat.tasks.summary.new'
@@ -48,7 +50,7 @@ test('Wave 93: every ID expression retains its suffix, multiplicity and owner', 
     'chat.tasks.question.' + request.id
     'assistant-feed.draft.' + this.messageId(item)`));
   assert.deepEqual(ids(host), expected(`
-    'assistant.detail.plan.' + Wire.text(item, 'id')
+    'assistant.detail.plan.' + Wire.text(item(), 'id')
     'assistant.plan.edit'
     'assistant.plan.start'
     'assistant.plan.overlap.open'
@@ -70,7 +72,6 @@ test('Wave 93: every ID expression retains its suffix, multiplicity and owner', 
     'tray.decision.reply_cancel.' + entry.id
     'tray.decision.reply_check.' + entry.id
     'tray.decision.reply_send.' + entry.id
-    'tray.verify.criterion.' + entry.id + '.' + opt['criterion']
     'tray.verify.return_cancel.' + entry.id
     'tray.verify.return_submit.' + entry.id
     'tray.verify.details.' + entry.id
@@ -261,7 +262,9 @@ test('Wave 93: new wire snapshots refresh nested answers, checks and messages wi
   assert.equal(view.messageActionRevision, initial);
   render('message', { text: 'second' });
   assert.equal(view.messageActionRevision, initial + 1);
-  assert.equal(member(activity, 'message').match(/ForEach\(\[this\.messageActionRevision\]/g)?.length, 2);
+  const slots = [...member(activity, 'message').matchAll(
+    /ForEach\(\[this\.messageActionRevision\], [^\n]+\{\s*this\.(\w+)\(this\.item\)/g)];
+  assert.deepEqual(slots.map(match => match[1]), ['asideButton', 'messageTask', 'messageActions']);
   render('write_back', {}); render('other', {});
   assert.deepEqual(rendered, ['answered', 'review', 'routed', 'report', 'message', 'message', 'unsupported']);
   assert.match(member(activity, 'message'), /messageDraft\(this\.item\)[^]*?messageSenderState\(this\.item\)/);

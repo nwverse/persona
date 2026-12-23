@@ -7,12 +7,18 @@
 // reads of the to-do and direction state stays in the root beside that state (the conversation_topics_todo_*.go
 // files), and so do the root's integration tests of the topics.
 //
+// Automatic organization is the only scheduling this component derives from conversation events. Its setting gates
+// every automatic pass and retry: while off, no automatic job starts and no automatic organization write is
+// committed. Board reads, list summaries and filters, owner edits and an explicit refresh stay available, and
+// restarting the component leaves the stored board's read projections unchanged.
+//
 //persona:layer application
 package topics
 
 import (
 	"context"
 	"encoding/json"
+	"sync"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/conversationtopics/topicprogress"
@@ -21,6 +27,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/memorybridge"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -31,8 +38,9 @@ type Host interface {
 	platform.Base
 	platform.Routes
 
-	// AssistantID is the assistant's own id, which a topic's source link names (Service.id).
-	AssistantID() string
+	// ConversationLink is the assistant's link to a conversation, which a topic's source link extends
+	// (logicalhistory.Component.ConversationLink).
+	ConversationLink(session, machine string) string
 	// AutoOn says whether the topics are organized after settled turns (Service.conversationTopicsAutoOn).
 	AutoOn(ctx context.Context) bool
 	// ContextOn says whether the open topics go into <persona-context> and compaction recovery
@@ -42,9 +50,6 @@ type Host interface {
 	ConversationEvent(ctx context.Context, conversation string, ev any)
 	// HistoryEligible says whether durable history keeps machine's conversation sid (Service.historyEligible).
 	HistoryEligible(ctx context.Context, machine string, sid string) bool
-	// HistoryNotReady says whether err of a history read means the history is not ready yet, so the organization
-	// retries instead of failing (the root's isConversationTopicHistoryNotReady).
-	HistoryNotReady(ctx context.Context, err error) bool
 	// HistorySession is machine's session sid as it lists it; false when it lists none (Service.historySession).
 	HistorySession(ctx context.Context, machine string, sid string) (proto.Session, bool)
 	// IsBackgroundSession says whether id is a background conversation (Service.isBackgroundSession).
@@ -125,7 +130,14 @@ type LogicalStore interface {
 // Component is the topics on a Host, with the state the Service held before the move: the change events waiting to
 // be told, the organization's workers, and the model a test may supply.
 type Component struct {
-	host Host
+	host        Host
+	bridge      *memorybridge.Service
+	spaceDomain func(context.Context, string) string
+	outward     func(context.Context, string, string) bool
+	feedbackSem chan struct{}
+	// feedbackWG joins the bounded asynchronous topic-close writes in tests;
+	// production never waits on it from a request path.
+	feedbackWG sync.WaitGroup
 
 	// conversationTopicEvents are the boards' change events, coalesced per conversation (conversation_topics_routes.go).
 	conversationTopicEvents conversationTopicNotifications
@@ -136,4 +148,18 @@ type Component struct {
 }
 
 // New is the topics on h, with no job running and no change waiting to be told, as the Service's fields were.
-func New(h Host) *Component { return &Component{host: h} }
+func New(h Host, opts ...BridgeOption) *Component {
+	cfg := bridgeConfig{}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	return &Component{
+		host:        h,
+		bridge:      newMemoryBridge(h, cfg),
+		spaceDomain: cfg.spaceDomain,
+		outward:     cfg.outwardReader,
+		feedbackSem: make(chan struct{}, feedbackConcurrentMost),
+	}
+}

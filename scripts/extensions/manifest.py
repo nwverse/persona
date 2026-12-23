@@ -38,12 +38,13 @@ JUNK_PREFIXES = ("._",)
 # "module.<id>". A hub drops them from an extension's api.features; a manifest declaring one is refused here.
 RESERVED_FEATURE, RESERVED_FEATURE_PREFIX = "modules", "module."
 # First-party extension ids (nwverse/persona#16265; imessage reserved by nwverse/persona#16271 before its
-# package is merged): the hub's own built-ins whose official package keeps their id, which the hub trusts beyond
-# the catalog signature (a built-in's same-id handoff; office's host-granted skills).
+# package is merged; github and mail reserved by nwverse/persona#38964 before their sensitive hand-offs): the hub's
+# own built-ins whose official package keeps their id, which the hub trusts beyond the catalog signature (a built-in's
+# same-id handoff; office's host-granted skills).
 # Anything merged to main is signed with the official key, so code owners review them: CODEOWNERS must own each one's
 # extensions/<id>/, and scripts/ and .github/ that hold this list and that file. No extension may take one over
 # through "replaces". Adding an id here is a change to scripts/, which its code owners review.
-RESERVED_IDS = ("imessage", "office", "voice", "volc")
+RESERVED_IDS = ("imessage", "office", "voice", "volc", "github", "mail")
 CODEOWNED = (".github/", "scripts/extensions/") + tuple("extensions/%s/" % i for i in RESERVED_IDS)
 CODEOWNERS = os.path.join(ROOT, ".github", "CODEOWNERS")
 CODEOWNERS_NAME = ".github/CODEOWNERS"
@@ -55,8 +56,14 @@ def ids():
 
 
 def path(id):
-    p = os.path.join(ROOT, "extensions", id, NEW)
-    if not os.path.exists(p):
+    if not catalog.valid_extension_id(id):
+        sys.exit("invalid extension id: %r" % id)
+    root = os.path.join(ROOT, "extensions")
+    src = os.path.join(root, id)
+    p = os.path.join(src, NEW)
+    if any(os.path.islink(part) for part in (root, src, p)):
+        sys.exit("extension source and manifest must not be symlinks: %s" % id)
+    if not os.path.isfile(p):
         sys.exit("extensions/%s has no %s" % (id, NEW))
     return p
 
@@ -436,7 +443,10 @@ if __name__ == "__main__":
     if cmd == "path":
         print(path(sys.argv[2]))
     elif cmd == "version":
-        print(load(sys.argv[2])["version"])
+        source = load(sys.argv[2])
+        if source.get("id") != sys.argv[2] or not catalog.valid_version(source.get("version")):
+            sys.exit("extension id mismatch or invalid version: %s" % sys.argv[2])
+        print(source["version"])
     elif cmd == "packaged":
         sys.stdout.write(dumps(packaged(sys.argv[2])))
     elif cmd == "ids":

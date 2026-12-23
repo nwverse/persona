@@ -32,7 +32,7 @@ import { Button, cx, Dialog, Menu, toast, useMenu, type MenuItem } from "../../u
 import { Icon } from "../../ui/icons";
 import { ModelPanel, type ModelPanelProps } from "../../ui/model-panel/ModelPanel";
 import { ASSISTANT_SEGMENTS_FEATURE, assistantEngineId, assistantSpecSwitchNeeded, conversationSwitchState, prepareConversationSwitch, submitConversationSwitch, type ConversationSwitchRequest, type ConversationSwitchState } from "../../lib/conversation-switch";
-import { setServiceTier } from "./SessionDialogs";
+import { sessionWrite, setServiceTier } from "./SessionDialogs";
 import {
   channelLabel,
   executionProviderId,
@@ -60,19 +60,31 @@ export type AssistantModelNotice = (text: string, tone?: AssistantModelNoticeTon
 /** PUT …/model {launcher, model?, effort?, machine_id}: kept for the conversation. Drawn at once; put back, with the hub's
  *  words (out of the computer's scope, gone, another engine than the chat runs, can't run assistant chats…), if it says
  *  no. */
-async function keepPick(s: Session, pick: ModelPick, notify: AssistantModelNotice, canSwitch: boolean): Promise<boolean | "handoff"> {
+async function keepPick(s: Session, pick: ModelPick, notify: AssistantModelNotice, canSwitch: boolean,
+  onSavingPick?: (saving: boolean) => void, change?: "effort" | "model"): Promise<boolean | "handoff"> {
   const before = s.model_pick;
-  // a pinned pick stays pinned when another model is picked (the hub keeps the pin; docs/assistant/model-config.md
-  // "Pinning a conversation's model")
-  upsertSession({ ...s, model_pick: before?.pinned ? { ...pick, pinned: true } : pick });
+  const drawn = before?.pinned ? { ...pick, pinned: true } : pick;
+  onSavingPick?.(true);
   try {
-    await api(conversationModelPath(s), { method: "PUT", json: conversationModelBody(s, pick) });
+    // A pinned pick stays pinned when another model is picked (docs/assistant/model-config.md).
+    upsertSession({ ...s, model_pick: drawn });
+    const result = await api<{ model_pick?: ModelPick }>(conversationModelPath(s), {
+      method: "PUT", json: { ...conversationModelBody(s, pick), ...(change ? { change } : {}) },
+    });
+    const current = getSession(s.machine_id, s.session_id);
+    const saved = result?.model_pick;
+    if (current?.model_pick === drawn && saved && (saved.launcher || (saved.runtime && saved.channel))) {
+      upsertSession({ ...current, model_pick: saved });
+    }
     return true;
   } catch (e) {
-    upsertSession({ ...(getSession(s.machine_id, s.session_id) ?? s), model_pick: before });
+    const current = getSession(s.machine_id, s.session_id);
+    if (current?.model_pick === drawn) upsertSession({ ...current, model_pick: before });
     if (canSwitch && e instanceof ApiError && e.body.reason === "explicit_switch_required" && e.body.delivered === "none") return "handoff";
     notify(t("chat-sessiondialogs.change_failed", { error: errorText(e) }), "error");
     return false;
+  } finally {
+    onSavingPick?.(false);
   }
 }
 
@@ -157,6 +169,7 @@ export function PickStrip({ chat, setup, named, onBack, onFollowDefault }: PickS
 }
 
 export interface AssistantModelPanelProps {
+  effortOnly?: boolean;
   intent?: ModelPanelProps["intent"];
   chat: AssistantChat;
   mid: string;
@@ -187,6 +200,8 @@ export interface AssistantModelPanelProps {
   onKeepPin?: (session: Session, pinned: boolean) => boolean | Promise<boolean>;
   /** Controlled persisted-pick writer replacing `PUT .../model` + `upsertSession`. */
   onKeepPick?: (session: Session, pick: ModelPick) => boolean | Promise<boolean>;
+  /** The host may need to stay mounted while the optimistic pick hides its trigger. */
+  onSavingPick?: (saving: boolean) => void;
   /** Controlled pick reset replacing `dropConversationPick` and page-local pick reset. */
   onDropPick?: (session?: Session) => boolean | void | Promise<boolean | void>;
   /** Controlled page-local/draft pick writer replacing `pickLauncher` / `pickModel` / `pickEffort`. */
@@ -412,6 +427,7 @@ function ComputerMenuButton({
 }
 
 function AssistantModelPanelView({
+  effortOnly,
   intent,
   chat,
   mid,
@@ -429,6 +445,7 @@ function AssistantModelPanelView({
   quotas: controlledQuotas,
   getLatestSession,
   onKeepPick,
+  onSavingPick,
   onKeepPin,
   canPin,
   onDropPick,
@@ -586,8 +603,12 @@ function AssistantModelPanelView({
     if (!chat.session) pickEffort(key, pick.effort);
   };
   const setDraftServiceTier = onPickServiceTier ?? pickServiceTier;
-  const apply = async (pick: ModelPick, providerId?: string): Promise<boolean> => {
+  const apply = async (pick: ModelPick, providerId?: string, change?: "effort" | "model"): Promise<boolean> => {
     const s = latest();
+    if (s?.capabilities?.send === false) {
+      notify(t("chat-modelpanel.effort_read_only"), "error");
+      return false;
+    }
     const provider =
       (providerId ? providers.find((p) => p.id === providerId) : undefined) ??
       (pick.launcher ? providers.find((p) => p.id === pick.launcher) : undefined) ??
@@ -621,7 +642,7 @@ function AssistantModelPanelView({
     }
     if (s && chat.kept) {
       if (!canSwitch || !assistantSpecSwitchNeeded(s, pick, target, targetEngine)) {
-        const result = onKeepPick ? await onKeepPick(s, pick) : await keepPick(s, pick, notify, canSwitch);
+        const result = onKeepPick ? await onKeepPick(s, pick) : await sessionWrite(s, current => keepPick(current, pick, notify, canSwitch, onSavingPick, change));
         if (result !== "handoff") return result;
       }
       const switchTarget: ModelPick = !pick.launcher && target ? { ...pick, launcher: target.name } : pick;
@@ -665,7 +686,12 @@ function AssistantModelPanelView({
     const pinMainDefault = chat.isMain && chat.kept && setup.source === "default";
     const pick = pickForConfig(config, chat.session && !pinMainDefault ? state.current : null);
     if (pick) {
-      if (!(await apply(pick, config.provider))) return false;
+      // A plain row pick keeps a concurrent effort edit. Explicit combinations and incompatible
+      // model changes still replace the setup as a unit, including clearing an unsupported level.
+      const current = state.current;
+      const modelOnly = current && current.provider === config.provider && current.model !== config.model &&
+        current.effort === pick.effort && !pinMainDefault && (runs === "claude" || runs === "codex");
+      if (!(await apply(pick, config.provider, modelOnly ? "model" : undefined))) return false;
     } else if (!chat.session || config.provider !== state.current?.provider || config.model !== state.current.model) {
       return false;
     }
@@ -711,7 +737,7 @@ function AssistantModelPanelView({
         ? { ...now, model: resolvedVariant, effort: undefined }
         : { ...now, effort: patch.effort };
     const pick = pickForConfig(nextConfig, null);
-    return pick ? apply(pick, now.provider) : false;
+    return pick ? apply(pick, now.provider, effortOnly && pick.effort ? "effort" : undefined) : false;
   };
   const back = () => {
     const s = latest();
@@ -1027,6 +1053,10 @@ function AssistantModelPanelView({
       : undefined;
 
   const panelProps: ModelPanelProps = {
+    effortFocus: effortOnly ? {
+      restricted: chat.session?.capabilities?.send === false ? t("chat-modelpanel.effort_read_only") : undefined,
+      note: t("chat-modelpanel.effort_next_turn"),
+    } : undefined,
     intent,
     anchor,
     held: Boolean(switchPick) || restoring,
