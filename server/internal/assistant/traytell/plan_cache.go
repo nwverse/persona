@@ -4,6 +4,7 @@ package traytell
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"sort"
 	"sync"
@@ -22,8 +23,9 @@ const (
 )
 
 var (
-	generation atomic.Uint64
-	now        = time.Now
+	generation       atomic.Uint64
+	now              = time.Now
+	errFlightAborted = errors.New("plan cache flight aborted")
 )
 
 // Invalidate advances the plan generation after a successful plan write or store replacement.
@@ -51,8 +53,6 @@ type keyFlight struct {
 	finished bool
 	values   any
 	err      error
-	panicked bool
-	panicVal any
 }
 
 type historyFlight struct {
@@ -64,8 +64,6 @@ type historyFlight struct {
 	finished bool
 	values   any
 	err      error
-	panicked bool
-	panicVal any
 }
 
 type ownerEntry struct {
@@ -201,162 +199,176 @@ func loadKeyed[V any](ctx context.Context, owner any, ids []string,
 	unique := uniqueIDs(ids)
 	role := flightRole(ctx)
 	for attempt := 0; attempt < 3; attempt++ {
-		out := make(map[string]V, len(unique))
-		rev := generation.Load()
-		var toLoad []string
-		var ownFlight *keyFlight
-		var flightCtx context.Context
-		var waitFlights []*keyFlight
-		waitByID := map[string]*keyFlight{}
-
-		cache.Lock()
-		entry := ownerLocked(owner, rev)
-		values, flights := getMaps(entry)
-		seenFlight := map[*keyFlight]bool{}
-		for _, id := range unique {
-			if cached, ok := values[id]; ok {
-				if value, ok := cached.(V); ok {
-					out[id] = value
-					continue
-				}
-			}
-			if fl := flights[flightKey{role: role, id: id}]; fl != nil {
-				waitByID[id] = fl
-				if !seenFlight[fl] {
-					seenFlight[fl] = true
-					fl.active++
-					waitFlights = append(waitFlights, fl)
-				}
-				continue
-			}
-			toLoad = append(toLoad, id)
+		out, retry, err := loadKeyedAttempt(ctx, owner, unique, role, getMaps, setMaps, loader)
+		if err != nil {
+			return nil, err
 		}
-		if len(toLoad) > 0 {
-			if err := ctx.Err(); err != nil {
-				var cancels []context.CancelFunc
-				for _, fl := range waitFlights {
-					if c := leaveKeyFlightLocked(owner, rev, role, fl, getMaps); c != nil {
-						cancels = append(cancels, c)
-					}
-				}
-				cache.Unlock()
-				for _, c := range cancels {
-					c()
-				}
-				return nil, err
-			}
-			if flights == nil {
-				flights = map[flightKey]*keyFlight{}
-				setMaps(entry, values, flights)
-			}
-			var flightCancel context.CancelFunc
-			flightCtx, flightCancel = context.WithCancel(context.WithoutCancel(ctx))
-			ownFlight = &keyFlight{done: make(chan struct{}), cancel: flightCancel, ids: toLoad, active: 1}
-			for _, id := range toLoad {
-				flights[flightKey{role: role, id: id}] = ownFlight
-			}
-		}
-		cache.Unlock()
-
-		if len(toLoad) == 0 && len(waitFlights) == 0 {
+		if !retry {
 			return out, nil
 		}
-
-		if ownFlight != nil {
-			go runKeyFlight(flightCtx, owner, rev, role, toLoad, ownFlight, getMaps, setMaps, loader)
-			select {
-			case <-ownFlight.done:
-			case <-ctx.Done():
-				leaveKeyFlights(owner, rev, role, getMaps, ownFlight, waitFlights)
-				return nil, ctx.Err()
-			}
-			if ownFlight.panicked {
-				leaveKeyFlights(owner, rev, role, getMaps, nil, waitFlights)
-				panic(ownFlight.panicVal)
-			}
-			if ownFlight.err != nil {
-				leaveKeyFlights(owner, rev, role, getMaps, nil, waitFlights)
-				return nil, ownFlight.err
-			}
-		}
-
-		for i, fl := range waitFlights {
-			select {
-			case <-fl.done:
-			case <-ctx.Done():
-				leaveKeyFlights(owner, rev, role, getMaps, nil, waitFlights[i:])
-				return nil, ctx.Err()
-			}
-		}
-
-		var failedIDs []string
-		mismatch := false
-		if ownFlight != nil {
-			if loaded, ok := ownFlight.values.(map[string]V); ok {
-				for _, id := range toLoad {
-					out[id] = loaded[id]
-				}
-			} else {
-				mismatch = true
-			}
-		}
-		for _, id := range unique {
-			fl := waitByID[id]
-			if fl == nil {
-				continue
-			}
-			if fl.panicked || fl.err != nil {
-				failedIDs = append(failedIDs, id)
-				continue
-			}
-			vals, ok := fl.values.(map[string]V)
-			if !ok {
-				mismatch = true
-				continue
-			}
-			out[id] = vals[id]
-		}
-
-		// A waiter whose leader failed reads once itself rather than inheriting the leader's error.
-		if len(failedIDs) > 0 {
-			if err := ctx.Err(); err != nil {
-				return nil, err
-			}
-			retried, err := loader(ctx, failedIDs)
-			if err != nil {
-				return nil, err
-			}
-			cache.Lock()
-			if entry := cache.owners[owner]; entry != nil && entry.rev == rev && generation.Load() == rev {
-				values, flights := getMaps(entry)
-				setMaps(entry, storeKeyedValues(values, failedIDs, retried), flights)
-			}
-			cache.Unlock()
-			for _, id := range failedIDs {
-				out[id] = retried[id]
-			}
-		}
-
-		if mismatch || generation.Load() != rev {
-			continue // never mix cached hits from one generation with a load from another
-		}
-		return out, nil
 	}
 	return loader(ctx, unique) // repeated writes: a complete uncached read is still never a mixed answer
 }
 
-func runKeyFlight[V any](ctx context.Context, owner any, rev uint64, role db.PoolRole, toLoad []string, ownFlight *keyFlight,
+func loadKeyedAttempt[V any](ctx context.Context, owner any, unique []string, role db.PoolRole,
 	getMaps func(*ownerEntry) (map[string]any, map[flightKey]*keyFlight),
 	setMaps func(*ownerEntry, map[string]any, map[flightKey]*keyFlight),
 	loader func(context.Context, []string) (map[string]V, error),
-) {
-	var (
-		loaded    map[string]V
-		loadErr   error
-		completed bool
-	)
+) (map[string]V, bool, error) {
+	out := make(map[string]V, len(unique))
+	rev := generation.Load()
+	var toLoad []string
+	var ownFlight *keyFlight
+	var flightCtx context.Context
+	var waitFlights []*keyFlight
+	waitByID := map[string]*keyFlight{}
+
+	cache.Lock()
+	entry := ownerLocked(owner, rev)
+	values, flights := getMaps(entry)
+	seenFlight := map[*keyFlight]bool{}
+	for _, id := range unique {
+		if cached, ok := values[id]; ok {
+			if value, ok := cached.(V); ok {
+				out[id] = value
+				continue
+			}
+		}
+		if fl := flights[flightKey{role: role, id: id}]; fl != nil {
+			waitByID[id] = fl
+			if !seenFlight[fl] {
+				seenFlight[fl] = true
+				fl.active++
+				waitFlights = append(waitFlights, fl)
+			}
+			continue
+		}
+		toLoad = append(toLoad, id)
+	}
+	if len(toLoad) > 0 {
+		if err := ctx.Err(); err != nil {
+			var cancels []context.CancelFunc
+			for _, fl := range waitFlights {
+				if c := leaveKeyFlightLocked(owner, rev, role, fl, getMaps); c != nil {
+					cancels = append(cancels, c)
+				}
+			}
+			cache.Unlock()
+			for _, c := range cancels {
+				c()
+			}
+			return nil, false, err
+		}
+		if flights == nil {
+			flights = map[flightKey]*keyFlight{}
+			setMaps(entry, values, flights)
+		}
+		var flightCancel context.CancelFunc
+		flightCtx, flightCancel = context.WithCancel(context.WithoutCancel(ctx))
+		ownFlight = &keyFlight{done: make(chan struct{}), cancel: flightCancel, ids: toLoad, active: 1}
+		for _, id := range toLoad {
+			flights[flightKey{role: role, id: id}] = ownFlight
+		}
+	}
+	cache.Unlock()
+
+	if len(toLoad) == 0 && len(waitFlights) == 0 {
+		return out, false, nil
+	}
+
+	joined := waitFlights
 	defer func() {
-		r := recover()
+		if len(joined) > 0 {
+			leaveKeyFlights(owner, rev, role, getMaps, nil, joined)
+		}
+	}()
+
+	var loaded map[string]V
+	if ownFlight != nil {
+		var loadErr error
+		loaded, loadErr = runKeyFlight(ctx, flightCtx, owner, rev, role, toLoad, ownFlight, getMaps, setMaps, loader)
+		if loadErr != nil {
+			return nil, false, loadErr
+		}
+	}
+
+	for i, fl := range waitFlights {
+		select {
+		case <-fl.done:
+			joined = waitFlights[i+1:]
+		case <-ctx.Done():
+			joined = waitFlights[i:]
+			return nil, false, ctx.Err()
+		}
+	}
+	joined = nil
+
+	for _, id := range toLoad {
+		out[id] = loaded[id]
+	}
+
+	var failedIDs []string
+	mismatch := false
+	for _, id := range unique {
+		fl := waitByID[id]
+		if fl == nil {
+			continue
+		}
+		if fl.err != nil {
+			failedIDs = append(failedIDs, id)
+			continue
+		}
+		vals, ok := fl.values.(map[string]V)
+		if !ok {
+			mismatch = true
+			continue
+		}
+		out[id] = vals[id]
+	}
+
+	// A waiter whose leader failed reads once itself rather than inheriting the leader's error.
+	if len(failedIDs) > 0 {
+		if err := ctx.Err(); err != nil {
+			return nil, false, err
+		}
+		retried, err := loader(ctx, failedIDs)
+		if err != nil {
+			return nil, false, err
+		}
+		cache.Lock()
+		if entry := cache.owners[owner]; entry != nil && entry.rev == rev && generation.Load() == rev {
+			values, flights := getMaps(entry)
+			setMaps(entry, storeKeyedValues(values, failedIDs, retried), flights)
+		}
+		cache.Unlock()
+		for _, id := range failedIDs {
+			out[id] = retried[id]
+		}
+	}
+
+	if mismatch || generation.Load() != rev {
+		return nil, true, nil // never mix cached hits from one generation with a load from another
+	}
+	return out, false, nil
+}
+
+func runKeyFlight[V any](callerCtx, flightCtx context.Context, owner any, rev uint64, role db.PoolRole, toLoad []string, ownFlight *keyFlight,
+	getMaps func(*ownerEntry) (map[string]any, map[flightKey]*keyFlight),
+	setMaps func(*ownerEntry, map[string]any, map[flightKey]*keyFlight),
+	loader func(context.Context, []string) (map[string]V, error),
+) (loaded map[string]V, loadErr error) {
+	stopWatch := make(chan struct{})
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		select {
+		case <-callerCtx.Done():
+			leaveKeyFlights(owner, rev, role, getMaps, ownFlight, nil)
+		case <-stopWatch:
+		}
+	}()
+	completed := false
+	defer func() {
 		cache.Lock()
 		if entry := cache.owners[owner]; entry != nil && entry.rev == rev {
 			values, flights := getMaps(entry)
@@ -366,22 +378,28 @@ func runKeyFlight[V any](ctx context.Context, owner any, rev uint64, role db.Poo
 					delete(flights, k)
 				}
 			}
-			if r == nil && completed && loadErr == nil && generation.Load() == rev {
+			if completed && loadErr == nil && generation.Load() == rev {
 				setMaps(entry, storeKeyedValues(values, toLoad, loaded), flights)
 			}
 		}
 		ownFlight.finished = true
-		if r != nil {
-			ownFlight.panicked, ownFlight.panicVal = true, r
+		if !completed {
+			ownFlight.err = errFlightAborted
 		} else {
 			ownFlight.values, ownFlight.err = loaded, loadErr
 		}
 		cache.Unlock()
+		close(stopWatch)
+		<-watchDone
 		ownFlight.cancel()
 		close(ownFlight.done)
 	}()
-	loaded, loadErr = loader(ctx, toLoad)
+	loaded, loadErr = loader(flightCtx, toLoad)
 	completed = true
+	if loadErr != nil && callerCtx.Err() != nil {
+		return nil, callerCtx.Err()
+	}
+	return loaded, loadErr
 }
 
 // Map answers every requested id, including nil for an absent plan. The loader reads only ids not
@@ -449,7 +467,7 @@ func History[T any](ctx context.Context, owner any, since time.Time, limit int,
 				leaveHistoryFlight(owner, rev, role, fl)
 				return nil, ctx.Err()
 			}
-			if fl.panicked || fl.err != nil {
+			if fl.err != nil {
 				// Waiter whose leader failed reads once itself rather than inheriting the leader's error.
 				raw, err := loader(ctx, since)
 				if err != nil {
@@ -483,22 +501,11 @@ func History[T any](ctx context.Context, owner any, since time.Time, limit int,
 		entry.historyFlights[role] = fl
 		cache.Unlock()
 
-		go runHistoryFlight(flightCtx, owner, rev, role, since, limit, fl, loader, created, id)
-		select {
-		case <-fl.done:
-		case <-ctx.Done():
-			leaveHistoryFlight(owner, rev, role, fl)
-			return nil, ctx.Err()
+		loaded, err := runHistoryFlight(ctx, flightCtx, owner, rev, role, since, limit, fl, loader, created, id)
+		if err != nil {
+			return nil, err
 		}
-		if fl.panicked {
-			panic(fl.panicVal)
-		}
-		if fl.err != nil {
-			return nil, fl.err
-		}
-		if values, ok := fl.values.([]*T); ok {
-			return slices.Clone(values), nil
-		}
+		return slices.Clone(loaded), nil
 	}
 	loaded, err := loader(ctx, since)
 	if err != nil {
@@ -507,45 +514,56 @@ func History[T any](ctx context.Context, owner any, since time.Time, limit int,
 	return normalizeHistory(loaded, since, limit, created, id), nil
 }
 
-func runHistoryFlight[T any](ctx context.Context, owner any, rev uint64, role db.PoolRole, since time.Time, limit int, fl *historyFlight,
+func runHistoryFlight[T any](callerCtx, flightCtx context.Context, owner any, rev uint64, role db.PoolRole, since time.Time, limit int, fl *historyFlight,
 	loader func(context.Context, time.Time) ([]*T, error), created func(*T) time.Time, id func(*T) string,
-) {
-	var (
-		loaded    []*T
-		loadErr   error
-		completed bool
-	)
+) (loaded []*T, loadErr error) {
+	stopWatch := make(chan struct{})
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		select {
+		case <-callerCtx.Done():
+			leaveHistoryFlight(owner, rev, role, fl)
+		case <-stopWatch:
+		}
+	}()
+	completed := false
 	defer func() {
-		r := recover()
 		cache.Lock()
 		if entry := cache.owners[owner]; entry != nil && entry.rev == rev {
 			if entry.historyFlights[role] == fl {
 				delete(entry.historyFlights, role)
 			}
-			if r == nil && completed && loadErr == nil && generation.Load() == rev {
+			if completed && loadErr == nil && generation.Load() == rev {
 				if !entry.history.valid || entry.history.limit != limit || entry.history.since.After(since) {
 					entry.history = historyEntry{valid: true, limit: limit, since: since, values: loaded}
 				}
 			}
 		}
 		fl.finished = true
-		if r != nil {
-			fl.panicked, fl.panicVal = true, r
+		if !completed {
+			fl.err = errFlightAborted
 		} else {
 			fl.values, fl.err = loaded, loadErr
 		}
 		cache.Unlock()
+		close(stopWatch)
+		<-watchDone
 		fl.cancel()
 		close(fl.done)
 	}()
-	raw, err := loader(ctx, since)
+	raw, err := loader(flightCtx, since)
 	if err != nil {
 		loadErr = err
 		completed = true
-		return
+		if callerCtx.Err() != nil {
+			return nil, callerCtx.Err()
+		}
+		return nil, err
 	}
 	loaded = normalizeHistory(raw, since, limit, created, id)
 	completed = true
+	return loaded, nil
 }
 
 func normalizeHistory[T any](loaded []*T, since time.Time, limit int, created func(*T) time.Time, id func(*T) string) []*T {
