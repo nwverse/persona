@@ -340,6 +340,7 @@ func (s *Component) Answer(ctx context.Context, machine, method string, raw json
 	if ctx.Value(histguard.SourceKey{}) != nil || histguard.LiveRead(ctx) || ctx.Value(histguard.InlineViewSourceKey{}) != nil {
 		return nil, false, nil
 	}
+	take, ctx := pageTaker(ctx)
 	if method != assistantwire.DeviceSessionItems && method != assistantwire.DeviceAssistantHandoff && method != "session.item" && method != "session.image" && method != proto.MethodSessionInputPreviews {
 		return nil, false, nil
 	}
@@ -473,13 +474,15 @@ func (s *Component) Answer(ctx context.Context, machine, method string, raw json
 			pageHistory = &copied
 		}
 		if pageHistory.TailSeq != nil {
-			if out, coveragePartial, payloadIncomplete, ok := s.historyPage(ctx, st, pageHistory, p, fresh || offline, offline && !frozenCovered); ok {
+			if page, coveragePartial, payloadIncomplete, ok := s.historyPage(ctx, st, pageHistory, p, fresh || offline, offline && !frozenCovered); ok {
 				if offline && !frozenCovered {
-					out = partialHistoryPage(out)
+					page = partialHistoryPage(page)
 					coveragePartial = true
 				}
-				histguard.RecordPageMeta(ctx, coveragePartial, payloadIncomplete)
-				return out, true, nil
+				if out, err := answerPage(take, page); err == nil {
+					histguard.RecordPageMeta(ctx, coveragePartial, payloadIncomplete)
+					return out, true, nil
+				}
 			}
 		}
 		if !fresh && !offline && !frozenCovered && listed && method == assistantwire.DeviceSessionItems &&
@@ -503,9 +506,11 @@ func (s *Component) Answer(ctx context.Context, machine, method string, raw json
 						s.noteDeltaSynced(searchKey{machine, p.SessionID}, res.change, res.revision)
 					}
 					s.startDeltaUpgrade(ctx, st, machine, p.SessionID, h, res)
-					if out, coveragePartial, payloadIncomplete, ok := s.historyPage(ctx, st, h, p, true, false); ok {
-						histguard.RecordPageMeta(ctx, coveragePartial, payloadIncomplete)
-						return out, true, nil
+					if page, coveragePartial, payloadIncomplete, ok := s.historyPage(ctx, st, h, p, true, false); ok {
+						if out, err := answerPage(take, page); err == nil {
+							histguard.RecordPageMeta(ctx, coveragePartial, payloadIncomplete)
+							return out, true, nil
+						}
 					}
 				}
 				// Not enough stored turns coverage: read the full source page below.
@@ -543,10 +548,11 @@ func (s *Component) Answer(ctx context.Context, machine, method string, raw json
 			return nil, true, ctx.Err()
 		}
 		if h != nil && (fresh || offline) {
-			if out, _, payloadIncomplete, ok := s.historyPage(ctx, st, h, p, true, true); ok {
-				out = partialHistoryPage(out)
-				histguard.RecordPageMeta(ctx, true, payloadIncomplete)
-				return out, true, nil
+			if page, _, payloadIncomplete, ok := s.historyPage(ctx, st, h, p, true, true); ok {
+				if out, err := answerPage(take, partialHistoryPage(page)); err == nil {
+					histguard.RecordPageMeta(ctx, true, payloadIncomplete)
+					return out, true, nil
+				}
 			}
 		}
 		if h != nil && !fresh && !offline {
@@ -561,8 +567,7 @@ func (s *Component) Answer(ctx context.Context, machine, method string, raw json
 	case <-time.After(historyStoreWait):
 	case <-ctx.Done():
 	}
-	source = FinalizePage(source, p)
-	out, err := json.Marshal(source)
+	out, err := answerPage(take, FinalizePage(source, p))
 	return out, true, err
 }
 
@@ -742,18 +747,10 @@ func (c *Component) MarkChanged(machine, sid string) {
 	c.history.mu.Unlock()
 }
 
-func partialHistoryPage(raw json.RawMessage) json.RawMessage {
-	var page Page
-	if json.Unmarshal(raw, &page) != nil {
-		return raw
-	}
+func partialHistoryPage(page Page) Page {
 	page.Partial = true
 	page.Fallback = true
-	out, err := json.Marshal(page)
-	if err != nil {
-		return raw
-	}
-	return out
+	return page
 }
 
 // MachineOffline says whether machine is neither online nor reachable; false for a machine the hub does not list.
@@ -783,11 +780,11 @@ func historyItem(row logwire.Item, h *db.ConversationHistory) proto.Item {
 	return it
 }
 
-func (c *Component) historyPage(ctx context.Context, st PageStore, h *db.ConversationHistory, p Params, fresh, allowPartial bool) (out json.RawMessage, coveragePartial, payloadIncomplete, ok bool) {
+func (c *Component) historyPage(ctx context.Context, st PageStore, h *db.ConversationHistory, p Params, fresh, allowPartial bool) (page Page, coveragePartial, payloadIncomplete, ok bool) {
 	unknownTail := h.TailSeq == nil
 	if unknownTail {
 		if !fresh || len(h.Coverage) == 0 {
-			return nil, false, false, false
+			return Page{}, false, false, false
 		}
 		copy := *h
 		end := h.Coverage[len(h.Coverage)-1].Through
@@ -797,11 +794,11 @@ func (c *Component) historyPage(ctx context.Context, st PageStore, h *db.Convers
 	// Any source change may be a rewind, even when the file grew. Verify the
 	// generation before using old ranges; offline fallback is explicitly partial.
 	if !fresh {
-		return nil, false, false, false
+		return Page{}, false, false, false
 	}
 	from, through, newest, validWindow := histguard.PageWindow(*h.TailSeq, p.After, p.From, p.Through, p.Before)
 	if !validWindow {
-		return nil, false, false, false
+		return Page{}, false, false, false
 	}
 	var span *logwire.Range
 	for _, r := range h.Coverage {
@@ -814,7 +811,7 @@ func (c *Component) historyPage(ctx context.Context, st PageStore, h *db.Convers
 		}
 	}
 	if span == nil {
-		return nil, false, false, false
+		return Page{}, false, false, false
 	}
 	requestedFrom, requestedThrough := from, through
 	from, through = max(from, span.From), min(through, span.Through)
@@ -829,11 +826,16 @@ func (c *Component) historyPage(ctx context.Context, st PageStore, h *db.Convers
 		}
 	}
 	read, cancel := c.DurableRead(ctx)
+	if p.Turns > 0 && newest {
+		// The limit only caps how far back the turns may reach; the rows before them are never answered, so the
+		// store need not read and decode them.
+		read = logread.WithTurnWindow(read, min(p.Turns, 10))
+	}
 	rows, err := st.ConversationItems(read, h.MachineID, h.SessionID, h.History, from, through, limit, newest)
 	cancel()
 	if err != nil {
 		c.historyDurableReadFailed(ctx, read, h, "page", err)
-		return nil, false, false, false
+		return Page{}, false, false, false
 	}
 	windowRows := rows
 	if p.Turns > 0 && newest {
@@ -868,7 +870,7 @@ func (c *Component) historyPage(ctx context.Context, st PageStore, h *db.Convers
 			}
 		}
 		if !allowPartial && seen < min(p.Turns, 10) && len(rows) < limit && from > requestedFrom {
-			return nil, false, false, false
+			return Page{}, false, false, false
 		}
 		windowRows = rows[start:]
 		if start > 0 {
@@ -879,7 +881,7 @@ func (c *Component) historyPage(ctx context.Context, st PageStore, h *db.Convers
 	// it from the source while online; retain partial data when the source fails.
 	if !allowPartial && len(rows) < limit && (p.Turns <= 0 || !newest) {
 		if (newest && from > requestedFrom) || (!newest && through < requestedThrough) {
-			return nil, false, false, false
+			return Page{}, false, false, false
 		}
 	}
 	items := make([]proto.Item, 0, len(windowRows))
@@ -887,7 +889,7 @@ func (c *Component) historyPage(ctx context.Context, st PageStore, h *db.Convers
 		incomplete := !row.Complete || isIncompleteExternalToolRow(row.Item)
 		payloadIncomplete = payloadIncomplete || incomplete
 		if histguard.NeedsLiveImageHydration(h.SessionID, p.LazyImages, row.Complete, row.SourceBytes, logwire.MaxItemBytes, row.Item) {
-			return nil, false, false, false
+			return Page{}, false, false, false
 		}
 		items = append(items, historyItem(row, h))
 	}
@@ -914,9 +916,7 @@ func (c *Component) historyPage(ctx context.Context, st PageStore, h *db.Convers
 		answer.More = pageTo < min(*p.Through, *h.TailSeq)
 		answer.MoreAfter = false
 	}
-	answer = FinalizePage(answer, p)
-	out, err = json.Marshal(answer)
-	return out, coveragePartial, payloadIncomplete, err == nil
+	return FinalizePage(answer, p), coveragePartial, payloadIncomplete, true
 }
 
 type tailFencedSummaryStore interface {
