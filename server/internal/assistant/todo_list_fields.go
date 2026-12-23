@@ -24,9 +24,9 @@ type todoListRow struct {
 	*listedTodo
 	Notes        struct{}             `json:"notes,omitzero"` // full notes are only needed on detail reads
 	NotesPreview string               `json:"notes_preview,omitempty"`
-	Brief        *todolist.RowBrief   `json:"brief,omitempty"`
+	Brief        *todoListBrief       `json:"brief,omitempty"`
 	Supervision  *todoListSupervision `json:"supervision,omitempty"`
-	Lineage      []todolist.RowWorker `json:"lineage,omitempty"`
+	Lineage      []todoListWorker     `json:"lineage,omitempty"`
 }
 
 type projectedTodosList struct {
@@ -49,6 +49,16 @@ func (row *listedTodo) notesRow() todoNotesRow {
 	return todoNotesRow{ID: row.ID, Notes: row.Notes}
 }
 
+// Keep brief presence for task classification and request time and words for grouping and quoting requests.
+type todoListBrief struct {
+	Request *todoListRequest `json:"request,omitempty"`
+}
+
+type todoListRequest struct {
+	At   time.Time `json:"at"`
+	Text string    `json:"text"`
+}
+
 type todoListSupervision struct {
 	Supervisor        string                   `json:"supervisor"` // task ownership and the supervising conversation link
 	State             string                   `json:"state"`      // row status and review affordances
@@ -57,10 +67,45 @@ type todoListSupervision struct {
 	AutoReviewRunning bool                     `json:"auto_review_running,omitempty"`
 	AcceptanceRecheck *acceptanceRecheckStatus `json:"acceptance_recheck,omitempty"`
 	DoneWhen          []string                 `json:"done_when,omitempty"`
-	Criteria          []todolist.RowCriterion  `json:"criteria,omitempty"`
-	Progress          *todolist.RowProgress    `json:"progress,omitempty"`
-	Reviews           []todolist.RowReview     `json:"reviews"`
+	Criteria          []todoListCriterion      `json:"criteria,omitempty"`
+	Progress          *todoListProgress        `json:"progress,omitempty"`
+	Reviews           []todoListReview         `json:"reviews"`
 	Parked            *todoListParked          `json:"parked,omitempty"`
+}
+
+// Checklist text is a lookup key. Keep it whole so distinct criteria still match their own states (#22450).
+type todoListCriterion struct {
+	Criterion string             `json:"criterion"`
+	State     string             `json:"state"`
+	Artifacts []todoListArtifact `json:"artifacts,omitempty"`
+}
+
+type todoListArtifact struct {
+	Stale bool `json:"stale"`
+}
+
+// Keep the progress status, step counter, activity time and one display line. Text also serves consumers that
+// read only progress.text, so it carries the paraphrase when one is available.
+type todoListProgress struct {
+	Kind  string    `json:"kind"`
+	Step  int       `json:"step,omitempty"`
+	Steps int       `json:"steps,omitempty"`
+	At    time.Time `json:"at"`
+	Text  string    `json:"text"`
+}
+
+// Keep the review time and verdict for row status and decision identity, summaries, and checklist results.
+type todoListReview struct {
+	At      time.Time       `json:"at"`
+	Verdict string          `json:"verdict"`
+	Reason  string          `json:"reason,omitempty"`
+	Note    string          `json:"note,omitempty"`
+	Checks  []todoListCheck `json:"checks,omitempty"`
+}
+
+type todoListCheck struct {
+	Criterion string `json:"criterion"`
+	Met       bool   `json:"met"`
 }
 
 // Keep the parked markers for labels, deadlines, handoff links and the fallback when there is no top-level wait.
@@ -85,6 +130,14 @@ type todoListParkEvidence struct {
 	InteractionID string       `json:"interaction_id,omitempty"`
 }
 
+// Inbox links use the current worker's address and label. Current without a session still supersedes older workers.
+type todoListWorker struct {
+	Current bool   `json:"current"`
+	Machine string `json:"machine,omitempty"`
+	Session string `json:"session_id,omitempty"`
+	Agent   string `json:"agent,omitempty"`
+}
+
 func (row *listedTodo) listRow() todoListRow {
 	out := todoListRow{listedTodo: row, Supervision: listSupervision(row.Supervision)}
 	// The first nonempty line is enough for the list's note summary.
@@ -95,14 +148,14 @@ func (row *listedTodo) listRow() todoListRow {
 		}
 	}
 	if row.Brief != nil {
-		out.Brief = &todolist.RowBrief{}
+		out.Brief = &todoListBrief{}
 		if req := row.Brief.Request; req != nil {
-			out.Brief.Request = &todolist.RowRequest{At: req.At, Text: textfmt.Cut(req.Text, todoListPreviewRunes)}
+			out.Brief.Request = &todoListRequest{At: req.At, Text: textfmt.Cut(req.Text, todoListPreviewRunes)}
 		}
 	}
 	for _, step := range row.Lineage {
 		if step.Current {
-			out.Lineage = []todolist.RowWorker{{Current: true, Machine: step.Machine, Session: step.Session, Agent: step.Agent}}
+			out.Lineage = []todoListWorker{{Current: true, Machine: step.Machine, Session: step.Session, Agent: step.Agent}}
 			break
 		}
 	}
@@ -116,18 +169,18 @@ func listSupervision(v *Supervision) *todoListSupervision {
 	out := &todoListSupervision{Supervisor: v.Supervisor, State: v.State, Round: v.Round, UpdatedAt: v.UpdatedAt,
 		AutoReviewRunning: v.AutoReview != nil && v.AutoReview.State == autoRunning,
 		AcceptanceRecheck: v.AcceptanceRecheck,
-		DoneWhen:          v.DoneWhen, Criteria: make([]todolist.RowCriterion, len(v.Criteria))}
+		DoneWhen:          v.DoneWhen, Criteria: make([]todoListCriterion, len(v.Criteria))}
 	for i, c := range v.Criteria {
-		out.Criteria[i] = todolist.RowCriterion{Criterion: c.Criterion, State: c.State}
+		out.Criteria[i] = todoListCriterion{Criterion: c.Criterion, State: c.State}
 		if slices.ContainsFunc(c.Artifacts, func(a assistantwire.CriterionArtifact) bool { return a.Stale }) {
-			out.Criteria[i].Artifacts = []todolist.RowArtifact{{Stale: true}}
+			out.Criteria[i].Artifacts = []todoListArtifact{{Stale: true}}
 		}
 	}
 	if p := v.Progress; p != nil {
-		out.Progress = &todolist.RowProgress{Kind: p.Kind, Step: p.Step, Steps: p.Steps, At: p.At,
+		out.Progress = &todoListProgress{Kind: p.Kind, Step: p.Step, Steps: p.Steps, At: p.At,
 			Text: textfmt.Cut(textfmt.FirstNonEmpty(p.Line, p.Text), todoListPreviewRunes)}
 	}
-	out.Reviews = make([]todolist.RowReview, 0, min(len(v.Reviews), 2))
+	out.Reviews = make([]todoListReview, 0, min(len(v.Reviews), 2))
 	if last := len(v.Reviews) - 1; last >= 0 {
 		// Notifications look back for the latest owner decision. Keep the final review last, in ledger order.
 		ownerReview := -1
@@ -143,11 +196,9 @@ func listSupervision(v *Supervision) *todoListSupervision {
 		out.Reviews = append(out.Reviews, listReview(&v.Reviews[last]))
 		if len(v.DoneWhen) == 0 && len(v.Reviews) > len(out.Reviews) {
 			final := &out.Reviews[len(out.Reviews)-1]
-			all := make([][]todolist.RowCheck, len(v.Reviews))
-			for i := range v.Reviews {
-				all[i] = rowChecks(v.Reviews[i].Checks)
-			}
-			final.Checks = append(final.Checks, todolist.CarryChecks(all, ownerReview)...)
+			final.Checks = append(final.Checks, todolist.CarryChecks(len(v.Reviews), ownerReview,
+				func(i int) []todoListCheck { return listReview(&v.Reviews[i]).Checks },
+				func(c todoListCheck) string { return c.Criterion })...)
 		}
 	}
 	if p := v.Parked; p != nil {
@@ -161,15 +212,11 @@ func listSupervision(v *Supervision) *todoListSupervision {
 	return out
 }
 
-func listReview(r *TaskReview) todolist.RowReview {
-	return todolist.RowReview{At: r.At, Verdict: r.Verdict, Reason: textfmt.Cut(r.Reason, todoListPreviewRunes),
-		Note: textfmt.Cut(r.Note, todoListPreviewRunes), Checks: rowChecks(r.Checks)}
-}
-
-func rowChecks(checks []ReviewCheck) []todolist.RowCheck {
-	out := make([]todolist.RowCheck, len(checks))
-	for i, c := range checks {
-		out[i] = todolist.RowCheck{Criterion: c.Criterion, Met: c.Met}
+func listReview(r *TaskReview) todoListReview {
+	out := todoListReview{At: r.At, Verdict: r.Verdict, Reason: textfmt.Cut(r.Reason, todoListPreviewRunes),
+		Note: textfmt.Cut(r.Note, todoListPreviewRunes), Checks: make([]todoListCheck, len(r.Checks))}
+	for i, c := range r.Checks {
+		out.Checks[i] = todoListCheck{Criterion: c.Criterion, Met: c.Met}
 	}
 	return out
 }

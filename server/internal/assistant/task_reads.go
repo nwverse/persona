@@ -109,9 +109,7 @@ func (s *Service) readTaskList(w http.ResponseWriter, r *http.Request) {
 			}
 			snapshot.Add(shown(*row.taskSummary), row.Title, row.Notes, taskview.Count)
 			if cards && row.taskSummary.WaitsOnOwner() {
-				if err := snapshot.AddCard(s.waitingCard(ctx, row)); err != nil {
-					return routes.ListSnapshot{}, err
-				}
+				snapshot.AddCard(s.waitingCard(ctx, row))
 			}
 		}
 		return snapshot, nil

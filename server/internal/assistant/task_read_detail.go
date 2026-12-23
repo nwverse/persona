@@ -12,7 +12,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
 	"github.com/nwverse/persona/server/internal/assistant/task/gates"
 	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
-	"github.com/nwverse/persona/server/internal/assistant/todolist"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -69,14 +68,13 @@ type waitingCardRow struct {
 	taskDetailRow
 	Notes        struct{}             `json:"notes,omitzero"`
 	NotesPreview string               `json:"notes_preview,omitempty"`
-	Brief        *todolist.RowBrief   `json:"brief,omitempty"`
+	Brief        *todoListBrief       `json:"brief,omitempty"`
 	Supervision  *todoListSupervision `json:"supervision,omitempty"`
 }
 
 // waitingCard is row's whole detail row and the short one its card carries in the list (assistantwire.WaitingCard).
 func (s *Service) waitingCard(ctx context.Context, row listedTodo) (taskDetailRow, waitingCardRow) {
-	row.Todo = s.withBrief(row.Todo)
-	row.ResultReport = s.taskResultReport(ctx, row.Todo)
+	row.Todo, row.ResultReport = s.withBrief(row.Todo), s.taskResultReport(ctx, row.Todo)
 	detail, short := taskDetailOf(row, false), row.listRow()
 	return detail, waitingCardRow{taskDetailRow: detail, NotesPreview: short.NotesPreview, Brief: short.Brief, Supervision: short.Supervision}
 }

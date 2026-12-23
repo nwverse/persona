@@ -72,21 +72,16 @@ func (s *ListSnapshot) Add(summary assistantwire.TaskSummary, title, notes strin
 }
 
 // AddCard gives the last task added its card: detail is its whole detail row, whose digest is the card's version, and
-// card the shorter one the card carries.
-func (s *ListSnapshot) AddCard(detail, card any) error {
-	row := &s.rows[len(s.rows)-1]
+// card the shorter one the card carries. A row that cannot be written gets none: its reader asks for its detail.
+func (s *ListSnapshot) AddCard(detail, card any) {
 	whole, err := json.Marshal(detail)
-	if err != nil {
-		return err
+	short, errShort := json.Marshal(card)
+	if err != nil || errShort != nil {
+		return
 	}
-	short, err := json.Marshal(card)
-	if err != nil {
-		return err
-	}
-	sum := sha256.Sum256(whole)
+	row, sum := &s.rows[len(s.rows)-1], sha256.Sum256(whole)
 	row.card = &assistantwire.WaitingCard{ID: row.summary.ID, Manager: row.summary.Manager,
 		Version: assistantwire.WaitingCardVersion(hex.EncodeToString(sum[:8])), Task: short}
-	return nil
 }
 
 // ServeListPage filters, paginates, and writes one HTTP page from a projected snapshot.
