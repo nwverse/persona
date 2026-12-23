@@ -313,8 +313,8 @@ var movedClusters = []struct {
 	// name is a prefix, so kb.go and the service files are listed by their own names, not only by the kb_ prefix.
 	{"assistant", "assistant/knowledge", []string{"kb_", "kb.go", "kbhistory_service", "kbrecovery_service"}, nil},
 	// The models component (#23574): the models and launcher clusters, the model execution and the launch catalog.
-	// The files of those clusters that stay in the root (the model tools, the sources' model, models_wire.go) match
-	// none of these prefixes.
+	// The files of those clusters that stay in the root (the model tools, the sources' model, and the construction in
+	// agents_start.go) match none of these prefixes.
 	{"assistant", "assistant/models", []string{"candidate_", "execution_", "keyrotate", "launch_catalog", "launcher_balance",
 		"launcher_fit", "launcher_health", "launcher_kind", "launcher_mainchat", "launcher_model_", "launcher_modes",
 		"launcher_purpose", "launcher_repair", "launcher_replacement", "launcher_secrets", "launcher_speed",
@@ -325,7 +325,7 @@ var movedClusters = []struct {
 		"models_room", "models_routes", "models_run", "models_tier_", "models_via", "capacity.go", "compatibility.go",
 		"profile_trial", "purpose_circuit", "schedule_view_memo", "switch_level", "tier_pick"}, nil},
 	// The views component (#23800): the cards, the pages and the timeline's highlights and importance judge. The pages'
-	// routines went to assistant/pageroutine (the row below); views_wire.go stays in the root and matches none of these
+	// routines went to assistant/pageroutine (the row below); the views construction in bus.go matches none of these
 	// prefixes.
 	{"assistant", "assistant/views", []string{"pages_actions", "pages_alert", "pages_events", "pages_from_view",
 		"pages_history", "pages_overview", "pages_patch", "pages_tool", "pages_ui", "pages_watch_ui", "timeline_highlights",
@@ -354,8 +354,9 @@ var movedClusters = []struct {
 	// construction port stay in inbox_hub.go; neither matches a prefix here. kernel/assembly supplies the Host.
 	{"assistant", "assistant/inboxtranslate", []string{"inbox_translate"}, nil},
 	// Durable conversation history (#7891): the reads answered from the database, the stores, the sweep, the archived
-	// generation's repair and the routes. durablehistory_wire.go is the root's side (the Host, the forwarders the rest
-	// of the package reads it by, the page meta and the loop that also runs the logical sweeps) and matches no prefix.
+	// generation's repair and the routes. kernel/assembly supplies the Host and the background loop. The root's
+	// construction, short-name aliases, forwarders and page meta live in logicalhistory_compat.go, and its session and
+	// eligibility reads in logical_aliases.go; neither matches a prefix.
 	{"assistant", "assistant/durablehistory", []string{"conversation_history"}, nil},
 	// Urgent calls (#7891): the settings and their routes, the urgent_call tool and its gates, the ring, the phones'
 	// reports and the loop that rings again and reminds. urgent_call_rules.go (the owner's "what counts as urgent"
@@ -581,8 +582,8 @@ var movedClusters = []struct {
 	{"assistant", "assistant/pageroutine", []string{"pages_routine"}, nil},
 	// The view errors a conversation's next message tells (#7891): the block built from the view errors its replies drew,
 	// peeked for the next message and acked once it is delivered, and the scrub the inline views run on a problem
-	// before they record it. They joined the views component as views/view_errors.go; views_wire.go keeps the two
-	// forwarders context.go calls and matches no prefix. The names are the set's own, which the component keeps
+	// before they record it. They joined the views component as views/view_errors.go; context.go keeps the two
+	// forwarders and matches no prefix. The names are the set's own, which the component keeps
 	// unexported under the same names, so the root may not declare them again.
 	{"assistant", "assistant/views", []string{"context_view_errors"}, []string{"viewErrorStore", "viewErrorReplies",
 		"viewErrorLines", "viewErrorRunes", "quotedValue", "plainName", "longToken", "scrubViewError", "viewErrorLine"}},
@@ -731,9 +732,9 @@ var movedClusters = []struct {
 	{"assistant", "assistant/larkagentmodel", []string{"models_lark_agent_existing"}, nil},
 	// The Orca chat default (#7891, #17650): a person's New Agent start that keeps New Agent's default sent to the
 	// computer's Orca chat launcher, and default_opens on New Agent's launchers route, in the models component beside
-	// the launchers it reads. models_wire.go (the OrcaChats interface service.go names, the devices' switch as the
-	// Host's OrcaChatStarts and the forwarder agents_start.go calls) matches no prefix; the root's integration tests
-	// keep their file's name.
+	// the launchers it reads. service.go keeps the OrcaChats interface, kernel/assembly/models.go carries the
+	// devices' switch as the Host's OrcaChatStarts, and agents_start.go calls RouteOrcaChat directly. None matches a
+	// prefix; the root's integration tests keep their file's name.
 	{"assistant", "assistant/models", []string{"orca_chat_default"}, nil},
 	// The start routes (#7891): GET /api/v1/assistant/worker-presets (the Agent presets a computer can start, which
 	// agent_presets.go reads through MachinePresets) and a launcher's start options, in the models component
@@ -744,8 +745,8 @@ var movedClusters = []struct {
 	// component beside MachinePresets and the launch catalog they read. agent_presets.go moved whole (dispatchRetry,
 	// the a2a store's read, went to a2a.go first); the root's agent_presets_test.go and agent_presets_rows_test.go keep
 	// their names (the check does not read tests). The row lists the top-level names that left without a forwarder or
-	// an alias: models_wire.go keeps writePresets as a forwarder and a2aComputer as an alias, and presetsOn,
-	// a2aComputers and a2aLaunchWhere were Service methods, which the check does not read.
+	// an alias: a2a_tools.go keeps the a2aComputer alias, dispatch.go calls PresetsOn and models.WritePresets directly,
+	// and presetsOn, a2aComputers and a2aLaunchWhere were Service methods, which the check does not read.
 	{"assistant", "assistant/models", []string{"agent_presets"}, []string{"presetsWait", "computerPresets"}},
 	// The shared web font choices (#7891, #14476): GET and PUT /api/v1/settings/web-fonts with the two settings they
 	// keep and the check of a choice, a leaf with no Host that New binds on s.handle and the store. The row lists the
@@ -1412,12 +1413,13 @@ var movedClusters = []struct {
 	// rate/coalesce limits and owner-turn hop verification (a2a_wake.go) and the in-session routing book
 	// (a2a_inturn.go). Those four root files are deleted, so their exact prefixes are locked against return.
 	// The root keeps a thin compatibility bridge: type aliases (a2aTask = a2ahop.Task, a2aWakeBook = a2ahop.WakeBook,
-	// inTurnNote = a2ahop.Note, ...), shared error/sentinel variables, status/window constants, the a2ahop.Deps
-	// adapter over *Service and the historical *Service delegators in a2ahop_wire.go / a2ahop_delegators.go, plus the
-	// not-yet-moved HTTP/tools/resolve/read entry points (A2A-2). The names below left under their old root names and
-	// must not be redeclared; names that remain as aliases or lowercase forwarders are intentionally omitted. The old
-	// mutable a2aWakeSenderMax package variable became a2ahop.WakeSenderMax (overridable via WakeBook.SenderMax for
-	// tests), so its old root name is locked too.
+	// inTurnNote = a2ahop.Note, ...), shared error/sentinel variables, status/window constants and the historical
+	// *Service delegators in a2ahop_delegators.go. kernel/assembly/a2ahop.go owns the a2ahop.Deps adapter over typed
+	// function ports; the root supplies those ports beside the aliases, including the relay-book bodies that must
+	// stay under the root's single relay lock. The not-yet-moved HTTP/tools/resolve/read entry points remain too
+	// (A2A-2). The names below are left under their old root names and must not be redeclared; names that remain as
+	// aliases or lowercase forwarders are intentionally omitted. The old mutable a2aWakeSenderMax package variable
+	// became a2ahop.WakeSenderMax (overridable via WakeBook.SenderMax for tests), so its old root name is locked too.
 	{"assistant", "assistant/a2ahop", []string{
 		"a2a_delivery.go", "a2a.go", "a2a_wake.go", "a2a_inturn.go",
 	}, []string{

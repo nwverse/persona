@@ -21,6 +21,7 @@ const (
 	okrRollupCollection      = "okr_rollups"
 	okrInitialTenure         = "current"
 	okrRecentEntries         = 8
+	okrRollupBreakpointLimit = 64
 	okrHistoryDefaultLimit   = 20
 	okrHistoryMaxLimit       = 100
 	okrObservationBodyLimit  = 512 << 10
@@ -185,6 +186,8 @@ type okrActivePointer struct {
 type okrObservationReceipt struct {
 	Fingerprint string                         `json:"fingerprint"`
 	Result      okrwire.ObservationWriteResult `json:"result"`
+	// Artifact is set for batch artifact receipts. Result remains the zero value in that case.
+	Artifact *okrwire.ArtifactIngestResult `json:"artifact,omitempty"`
 }
 
 func okrEncode(value any) ([]byte, error) {
