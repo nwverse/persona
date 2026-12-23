@@ -1120,8 +1120,8 @@ func TestAnswerDuringReleaseGoesToTheCall(t *testing.T) {
 	}
 }
 
-// Answers arrive from the moment the card is up, also while its hold ends and changes it. Refused ones change nothing, and
-// the one that counts reaches the conversation once (run with -race).
+// Answers arrive from the moment the card is up, also while its hold ends and changes it, from the apps or straight to the
+// manager. Refused ones change nothing, and the one that counts reaches the conversation once (run with -race).
 func TestAnswersWhileTheHoldEndsAreSafe(t *testing.T) {
 	e := newRouteEnv(t, todoTestDB(t), false)
 	post := func(id, body string) int {
@@ -1139,6 +1139,13 @@ func TestAnswersWhileTheHoldEndsAreSafe(t *testing.T) {
 					post(ix.ID, `{"cancel":true,"allow":true}`)
 				}
 			})
+			refused.Go(func() {
+				for !over.Load() {
+					if _, err := e.s.Action(t.Context(), Action{Op: "answer", InteractionID: ix.ID, Answer: json.RawMessage(`{"edited_text":"North"}`)}); !errors.Is(err, errInvalidEditedAnswer) {
+						t.Errorf("an edit of a question: %v", err)
+					}
+				}
+			})
 		}
 		e.s.askTick(time.Now().Add(askHoldFor + time.Second))
 		over.Store(true)
@@ -1151,35 +1158,6 @@ func TestAnswersWhileTheHoldEndsAreSafe(t *testing.T) {
 	if n := strings.Count(strings.Join(e.f.noticesTo("lead1"), "\n"), "North"); n != 5 {
 		t.Fatalf("5 answers were told %d times", n)
 	}
-}
-
-// Answers that come straight to the manager read the question while a release changes it (run with -race). Refused ones
-// change nothing, and the one that counts reaches the conversation.
-func TestActionDuringReleaseIsSafe(t *testing.T) {
-	e := newRouteEnv(t, todoTestDB(t), false)
-	ix, got := e.ask("server", "lead1", fmt.Sprintf(unclassifiedAsk, `"decision_scope":"internal",`, true))
-	act := func(body string) error {
-		_, err := e.s.Action(t.Context(), Action{Op: "answer", InteractionID: ix.ID, Answer: json.RawMessage(body)})
-		return err
-	}
-	var over atomic.Bool
-	var refused sync.WaitGroup
-	for range 8 {
-		refused.Go(func() {
-			for !over.Load() {
-				if err := act(`{"edited_text":"North"}`); !errors.Is(err, errInvalidEditedAnswer) {
-					t.Errorf("an edit of a question: %v", err)
-				}
-			}
-		})
-	}
-	e.s.askTick(time.Now().Add(askHoldFor + time.Second))
-	over.Store(true)
-	refused.Wait()
-	if text, err := e.returned(got), act(`{"answers":{"Which region?":"North"}}`); err != nil || !strings.Contains(text, "no longer holds this turn") {
-		t.Fatalf("answer: %v, the call got %q", err, text)
-	}
-	e.noticeWith("lead1", "North")
 }
 
 // The call has taken the answer off its channel and not yet dropped the question: a release in between must see that it
