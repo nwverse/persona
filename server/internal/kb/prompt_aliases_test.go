@@ -148,12 +148,12 @@ func TestRecordingSummaryListsTheAliasesItMentions(t *testing.T) {
 	m := &aliasModel{reply: `{"title":"t","summary":"s","one_line":"o","importance":"P2","relevance":30,"tags":[]}`}
 	e, old := muchMerged(t, m)
 	now := time.Now().UTC().Truncate(time.Second)
-	putRecording(t, e, recID, recUpload(1, now.Add(-time.Hour), true, "the elder shed roof leaks", "and the birch path is muddy"), now)
+	putRecording(t, e, recID, recUpload(1, now.Add(-time.Hour), true, "the cedar shed roof leaks", "and the birch path is muddy"), now)
 	if n := e.SummarizeRecordings(t.Context(), 3); n != 1 || len(m.users) != 1 {
 		t.Fatalf("summarized %d in %d calls", n, len(m.users))
 	}
-	if listed := aliasesListed(m.users[0], old); len(listed) != maxProjectAliases || listed[0] != "Birch Path" || listed[1] != "Elder Shed" {
-		t.Errorf("listed %v, want Birch Path, Elder Shed and the latest %d", listed, maxProjectAliases-2)
+	if listed := aliasesListed(m.users[0], old); len(listed) != maxProjectAliases || listed[0] != "Birch Path" || listed[1] != "Cedar Shed" {
+		t.Errorf("listed %v, want Birch Path, Cedar Shed and the latest %d", listed, maxProjectAliases-2)
 	}
 }
 
