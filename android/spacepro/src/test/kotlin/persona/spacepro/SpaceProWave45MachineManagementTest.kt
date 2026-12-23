@@ -1833,4 +1833,214 @@ class SpaceProWave45MachineManagementTest {
         assertEquals(SpatialMachineNoticeKind.DeployCompleted, h.state.value.machineManagement.forMachine("mD").feedback?.noticeKind)
         assertEquals(0, h.coordinator.trackedBookkeepingSizeForTest())
     }
+
+    @Test
+    fun round10Hardening_staleUiOwnerAdmissionOfflineOnlineHerdrGatewayReassignRemovalOwnerAndInFlightDeployCycle() = runBlocking {
+        // 1) Round 10 P1-1: Stale UI callbacks carrying rendered owner "manager-a" MUST be rejected at admission
+        // after authoritative roster reassigns m1 to "manager-b" (even when no pre-stamped detail row exists)!
+        val m1B = testMachine("m1", name = "Shared Box", online = true, manager = "manager-b")
+        val h1 = Harness(
+            SpatialUiState(
+                workspaceMode = WorkspaceMode.Live("hub-1", "http://127.0.0.1:18499", ConnectionState.Online),
+                machines = listOf(m1B),
+                hubFeatures = setOf("machine_rename", "machine_remove"),
+                machineManagement = SpatialMachineManagementState(hubGeneration = 30L),
+            ),
+        )
+        h1.coordinator.deployMachine("m1", expectedHubGen = 30L, expectedManagerOwner = "manager-a")
+        h1.coordinator.reconnectMachine("m1", expectedHubGen = 30L, expectedManagerOwner = "manager-a")
+        h1.coordinator.startHerdr("m1", expectedHubGen = 30L, expectedManagerOwner = "manager-a")
+        h1.coordinator.loadMachineRuntime("m1", forceRefresh = true, expectedHubGen = 30L, expectedManagerOwner = "manager-a")
+        h1.coordinator.openRename("m1", expectedHubGen = 30L, expectedManagerOwner = "manager-a")
+        h1.coordinator.openRemoveConfirm("m1", expectedHubGen = 30L, expectedManagerOwner = "manager-a")
+        timed { h1.coordinator.awaitActiveJobsForTest() }
+        assertTrue(h1.wire.deployCalls.isEmpty())
+        assertTrue(h1.wire.reconnectCalls.isEmpty())
+        assertTrue(h1.wire.startHerdrCalls.isEmpty())
+        assertTrue(h1.wire.herdrCalls.isEmpty())
+        assertTrue(h1.wire.launchersCalls.isEmpty())
+        assertNull(h1.state.value.machineManagement.renameDraft)
+        assertNull(h1.state.value.machineManagement.removePrompt)
+        // Matching rendered owner "manager-b" IS admitted cleanly!
+        h1.coordinator.deployMachine("m1", expectedHubGen = 30L, expectedManagerOwner = "manager-b")
+        timed { h1.coordinator.awaitActiveJobsForTest() }
+        assertEquals(listOf("m1"), h1.wire.deployCalls.toList())
+
+        // 2) Round 10 P2-1: Non-cancellable GET /herdr returning running=true after offline -> online bounce
+        // without starting a replacement request MUST STILL be rejected because offline removed its request ID!
+        val h2 = Harness(
+            SpatialUiState(
+                workspaceMode = WorkspaceMode.Live("hub-1", "http://127.0.0.1:18499", ConnectionState.Online),
+                machines = listOf(m1B),
+                machineManagement = SpatialMachineManagementState(hubGeneration = 31L),
+            ),
+        )
+        val getEntered = CompletableDeferred<Unit>()
+        val releaseGet = CompletableDeferred<Unit>()
+        h2.wire.herdrHandler = {
+            getEntered.complete(Unit)
+            withContext(NonCancellable) { timed { releaseGet.await() } }
+            HerdrState(autostart = true, running = true, known = true)
+        }
+        h2.coordinator.loadHerdr("m1", forceRefresh = true, expectedHubGen = 31L, expectedManagerOwner = "manager-b")
+        timed { getEntered.await() }
+        val oldHerdrJob = h2.coordinator.activeTrackedJobsSnapshotForTest().single()
+        // Transition offline AND back online BEFORE releasing the stale GET!
+        h2.applyAuthoritativeRosterLocked(listOf(m1B.copy(online = false)))
+        assertEquals(0, h2.coordinator.trackedBookkeepingSizeForTest())
+        h2.applyAuthoritativeRosterLocked(listOf(m1B.copy(online = true)))
+        releaseGet.complete(Unit)
+        timed { oldHerdrJob.join() }
+        assertNull(
+            "Offline transition must unconditionally clear activeHerdrReqByMachine so offline->online bounce still rejects stale GET",
+            h2.state.value.machineManagement.forMachine("m1").herdr,
+        )
+
+        // 3) Round 10 P2-2: Same-ID gateway quota manager reassignment invalidates BOTH cached AND in-flight
+        // gateway quotas even when byMachine is completely empty (card never expanded)!
+        val m1A = testMachine("m1", name = "Shared Box", online = true, manager = "manager-a")
+        val h3 = Harness(
+            SpatialUiState(
+                workspaceMode = WorkspaceMode.Live("hub-1", "http://127.0.0.1:18499", ConnectionState.Online),
+                machines = listOf(m1A),
+                machineManagement = SpatialMachineManagementState(hubGeneration = 32L),
+            ),
+        )
+        assertTrue(h3.state.value.machineManagement.byMachine.isEmpty())
+        h3.wire.gatewayQuotasHandler = {
+            listOf(
+                LauncherQuotaAnswer(machine = "m1", quota = LauncherQuota(gateway = "gw-manager-a")),
+                LauncherQuotaAnswer(machine = null, quota = LauncherQuota(gateway = "hub-shared")),
+            )
+        }
+        h3.coordinator.toggleGatewayQuotas(expectedHubGen = 32L)
+        timed { h3.coordinator.awaitActiveJobsForTest() }
+        assertEquals(listOf("m1", null), h3.state.value.machineManagement.gatewayQuotas.gateways.map { it.machine })
+
+        val gwEntered = CompletableDeferred<Unit>()
+        val releaseGw = CompletableDeferred<Unit>()
+        h3.wire.gatewayQuotasHandler = {
+            gwEntered.complete(Unit)
+            withContext(NonCancellable) { timed { releaseGw.await() } }
+            listOf(LauncherQuotaAnswer(machine = "m1", quota = LauncherQuota(gateway = "stale-a")))
+        }
+        h3.coordinator.refreshGatewayQuotas(forceRefresh = true, expectedHubGen = 32L)
+        timed { gwEntered.await() }
+        val staleGwJob = h3.coordinator.activeTrackedJobsSnapshotForTest().single()
+        // Reassign m1 from manager-a -> manager-b with byMachine STILL empty!
+        assertTrue(h3.state.value.machineManagement.byMachine.isEmpty())
+        h3.applyAuthoritativeRosterLocked(listOf(m1A.copy(manager = "manager-b")))
+        assertEquals(listOf<String?>(null), h3.state.value.machineManagement.gatewayQuotas.gateways.map { it.machine })
+        assertFalse(h3.state.value.machineManagement.gatewayQuotas.loaded)
+        releaseGw.complete(Unit)
+        timed { staleGwJob.join() }
+        assertEquals(listOf<String?>(null), h3.state.value.machineManagement.gatewayQuotas.gateways.map { it.machine })
+        assertEquals(0, h3.coordinator.trackedBookkeepingSizeForTest())
+
+        // 4) Round 10 P2-3: Removal without prior runtime row stamps owner so restartRequired=true drops on reassignment,
+        // and pending RemovalRequested bound to owner A clears cleanly when m1 is reassigned to B!
+        val h4 = Harness(
+            SpatialUiState(
+                workspaceMode = WorkspaceMode.Live("hub-1", "http://127.0.0.1:18499", ConnectionState.Online),
+                machines = listOf(m1A),
+                hubFeatures = setOf("machine_remove"),
+                machineManagement = SpatialMachineManagementState(hubGeneration = 33L),
+            ),
+        )
+        assertTrue(h4.state.value.machineManagement.byMachine.isEmpty())
+        h4.wire.removeHandler = { MachineRemoveResult(restartRequired = true) }
+        h4.coordinator.openRemoveConfirm("m1", expectedHubGen = 33L, expectedManagerOwner = "manager-a")
+        h4.coordinator.confirmRemove("m1", h4.state.value.machineManagement.removePrompt!!.confirmToken, expectedHubGen = 33L)
+        timed { h4.coordinator.awaitActiveJobsForTest() }
+        assertTrue(h4.state.value.machineManagement.forMachine("m1").restartRequired)
+        h4.applyAuthoritativeRosterLocked(listOf(m1A.copy(manager = "manager-b")))
+        assertFalse(
+            "restartRequired created without prior detail row must NOT leak across manager reassignment",
+            h4.state.value.machineManagement.forMachine("m1").restartRequired,
+        )
+
+        // Pending removal (restartRequired=false) on manager-b must NOT linger onto manager-c after reassignment!
+        h4.wire.removeHandler = { MachineRemoveResult(restartRequired = false) }
+        h4.coordinator.openRemoveConfirm("m1", expectedHubGen = 33L, expectedManagerOwner = "manager-b")
+        h4.coordinator.confirmRemove("m1", h4.state.value.machineManagement.removePrompt!!.confirmToken, expectedHubGen = 33L)
+        timed { h4.coordinator.awaitActiveJobsForTest() }
+        assertEquals(SpatialMachineNoticeKind.RemovalRequested, h4.state.value.machineManagement.globalFeedback?.noticeKind)
+        h4.applyAuthoritativeRosterLocked(listOf(m1A.copy(manager = "manager-c")))
+        assertNull(
+            "Pending removal bound to manager-b must clear when m1 is reassigned to manager-c",
+            h4.state.value.machineManagement.globalFeedback,
+        )
+        assertEquals(0, h4.coordinator.trackedBookkeepingSizeForTest())
+
+        // 5) Round 10 P2-4: Both deploying=true AND deploying=false (no error) arriving BEFORE deploy HTTP POST returns
+        // MUST publish DeployCompleted (never regressing to DeployStarted)!
+        val mDep = testMachine("mDep", name = "Fast Deploy", online = true, deploying = false, manager = "manager-a")
+        val h5 = Harness(
+            SpatialUiState(
+                workspaceMode = WorkspaceMode.Live("hub-1", "http://127.0.0.1:18499", ConnectionState.Online),
+                machines = listOf(mDep),
+                machineManagement = SpatialMachineManagementState(hubGeneration = 34L),
+            ),
+        )
+        val deployEntered = CompletableDeferred<Unit>()
+        val releaseDeploy = CompletableDeferred<Unit>()
+        h5.wire.deployHandler = {
+            deployEntered.complete(Unit)
+            timed { releaseDeploy.await() }
+        }
+        h5.coordinator.deployMachine("mDep", expectedHubGen = 34L, expectedManagerOwner = "manager-a")
+        timed { deployEntered.await() }
+        h5.applyAuthoritativeRosterLocked(listOf(mDep.copy(deploying = true, deployPhase = "transferring")))
+        h5.applyAuthoritativeRosterLocked(listOf(mDep.copy(deploying = false, deployPhase = null, deployError = null)))
+        releaseDeploy.complete(Unit)
+        timed { h5.coordinator.awaitActiveJobsForTest() }
+        assertEquals(
+            SpatialMachineNoticeKind.DeployCompleted,
+            h5.state.value.machineManagement.forMachine("mDep").feedback?.noticeKind,
+        )
+        assertEquals(0, h5.coordinator.trackedBookkeepingSizeForTest())
+
+        // 6) Round 10 P2-5: Direct generation & revocation fences inside refreshHubParity / SpatialParityCoordinator!
+        val controller = SpatialAppController()
+        val liveConn = persona.core.hub.OkHttpHubConnection(
+            config = persona.core.hub.HubConnectionConfig(
+                hubId = "hub-1",
+                fingerprint = null,
+                token = "tok",
+                endpoints = emptyList(),
+                version = "test",
+            ),
+            initialNetwork = persona.core.hub.HubNetwork(id = "test"),
+            connectOnCreation = false,
+        )
+        val pausedScope = TestScope(StandardTestDispatcher())
+        try {
+            controller.mutateStateForTest {
+                it.copy(
+                    workspaceMode = WorkspaceMode.Live("hub-1", "http://127.0.0.1:18499", ConnectionState.Online),
+                    hubParity = it.hubParity.copy(loading = false),
+                )
+            }
+            val currentGen = controller.state.value.machineManagement.hubGeneration
+            synchronized(controller.runtimeForTest().hubStorageLock) {
+                controller.runtimeForTest().activeLiveConnection = liveConn
+                controller.runtimeForTest().hubCoroutineScope = pausedScope
+            }
+            // Stale generation passed directly to refreshHubParity MUST NOT start parity loading on new hub!
+            controller.refreshHubParity(automatic = false, expectedHubGen = currentGen + 42L)
+            assertFalse("Stale expectedHubGen must block refreshHubParity", controller.state.value.hubParity.loading)
+            // Revocation directly before refreshHubParity MUST ALSO block parity loading!
+            controller.mutateStateForTest {
+                it.copy(workspaceMode = WorkspaceMode.Live("hub-1", "http://127.0.0.1:18499", ConnectionState.Revoked))
+            }
+            controller.refreshHubParity(automatic = false, expectedHubGen = currentGen)
+            assertFalse("Revoked live connection must block refreshHubParity", controller.state.value.hubParity.loading)
+        } finally {
+            synchronized(controller.runtimeForTest().hubStorageLock) {
+                controller.runtimeForTest().activeLiveConnection = null
+                controller.runtimeForTest().hubCoroutineScope = null
+            }
+            liveConn.close()
+        }
+    }
 }

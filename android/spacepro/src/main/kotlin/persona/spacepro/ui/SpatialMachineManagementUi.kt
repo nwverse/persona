@@ -56,18 +56,18 @@ import persona.spacepro.state.WorkspaceMode
 /** Callbacks for Wave 45 Native Machine Management inside the relaxed SpacePro Machines workbench. */
 @Immutable
 data class MachineManagementCallbacks(
-    val onLoadRuntime: (machineId: String, forceRefresh: Boolean) -> Unit = { _, _ -> },
-    val onStartHerdr: (machineId: String) -> Unit = {},
-    val onLoadLauncherQuota: (machineId: String, launcherName: String, forceRefresh: Boolean) -> Unit = { _, _, _ -> },
+    val onLoadRuntime: (machineId: String, forceRefresh: Boolean, expectedManagerOwner: String?) -> Unit = { _, _, _ -> },
+    val onStartHerdr: (machineId: String, expectedManagerOwner: String?) -> Unit = { _, _ -> },
+    val onLoadLauncherQuota: (machineId: String, launcherName: String, forceRefresh: Boolean, expectedManagerOwner: String?) -> Unit = { _, _, _, _ -> },
     val onToggleGatewayQuotas: () -> Unit = {},
     val onRefreshGatewayQuotas: () -> Unit = {},
-    val onReconnect: (machineId: String) -> Unit = {},
-    val onDeploy: (machineId: String) -> Unit = {},
-    val onOpenRename: (machineId: String) -> Unit = {},
+    val onReconnect: (machineId: String, expectedManagerOwner: String?) -> Unit = { _, _ -> },
+    val onDeploy: (machineId: String, expectedManagerOwner: String?) -> Unit = { _, _ -> },
+    val onOpenRename: (machineId: String, expectedManagerOwner: String?) -> Unit = { _, _ -> },
     val onUpdateRenameDraft: (machineId: String, draftName: String) -> Unit = { _, _ -> },
     val onCloseRename: () -> Unit = {},
     val onSubmitRename: (machineId: String, overrideName: String?) -> Unit = { _, _ -> },
-    val onOpenRemoveConfirm: (machineId: String) -> Unit = {},
+    val onOpenRemoveConfirm: (machineId: String, expectedManagerOwner: String?) -> Unit = { _, _ -> },
     val onCloseRemoveConfirm: () -> Unit = {},
     val onConfirmRemove: (machineId: String, confirmToken: Long) -> Unit = { _, _ -> },
     val onDismissMachineFeedback: (machineId: String) -> Unit = {},
@@ -118,7 +118,7 @@ internal fun SpatialGatewayQuotasSection(
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapCozy),
+            horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
         ) {
             Button(
                 onClick = onToggleExpanded,
@@ -222,10 +222,18 @@ internal fun SpatialMachineManagementSection(
     val canRemove = managementAvailable && SpatialMachineManagementModel.canRemove(isDemo, state.hubFeatures)
     val activeRenameDraft = mm.renameDraft?.takeIf { it.machineId == mid }
     val activeRemovePrompt = mm.removePrompt?.takeIf { it.machineId == mid }
+    val renderedOwner = SpatialMachineManagementModel.normalizeManagerOwner(machine.manager)
 
-    LaunchedEffect(expanded, mid, state.workspaceMode, state.machineManagement.hubGeneration) {
+    LaunchedEffect(
+        expanded,
+        mid,
+        renderedOwner,
+        machine.online,
+        state.workspaceMode,
+        state.machineManagement.hubGeneration,
+    ) {
         if (expanded && managementAvailable) {
-            callbacks.onLoadRuntime(mid, false)
+            callbacks.onLoadRuntime(mid, false, renderedOwner)
         }
     }
 
@@ -301,7 +309,7 @@ internal fun SpatialMachineManagementSection(
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapCozy),
+            horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
         ) {
             Button(
                 onClick = onToggleExpanded,
@@ -325,7 +333,7 @@ internal fun SpatialMachineManagementSection(
             if (expanded) {
                 SpatialGitPillButton(
                     label = stringResource(R.string.spacepro_workbench_refresh),
-                    onClick = { callbacks.onLoadRuntime(mid, true) },
+                    onClick = { callbacks.onLoadRuntime(mid, true, renderedOwner) },
                     enabled = managementAvailable && !detail.herdrLoading && !detail.launchersLoading,
                 )
             }
@@ -341,11 +349,13 @@ internal fun SpatialMachineManagementSection(
         val canDeployNow = managementAvailable && SpatialMachineManagementModel.canTriggerDeploy(machine, detail.deploying) && !detail.removing
         FlowRow(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapCozy),
-            verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapCozy),
+            horizontalArrangement = Arrangement.spacedBy(
+                if (canRemove) SpatialTokens.DestructiveGap else SpatialTokens.GapMin,
+            ),
+            verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
         ) {
             Button(
-                onClick = { callbacks.onReconnect(mid) },
+                onClick = { callbacks.onReconnect(mid, renderedOwner) },
                 enabled = managementAvailable && !detail.reconnecting && !detail.removing,
                 size = ButtonDefaults.Regular,
                 modifier = Modifier.spatialCompactHitTarget(),
@@ -361,7 +371,7 @@ internal fun SpatialMachineManagementSection(
                 )
             }
             Button(
-                onClick = { callbacks.onDeploy(mid) },
+                onClick = { callbacks.onDeploy(mid, renderedOwner) },
                 enabled = canDeployNow,
                 size = ButtonDefaults.Regular,
                 modifier = Modifier.spatialCompactHitTarget(),
@@ -379,7 +389,7 @@ internal fun SpatialMachineManagementSection(
             if (canRename) {
                 Button(
                     onClick = {
-                        if (activeRenameDraft != null) callbacks.onCloseRename() else callbacks.onOpenRename(mid)
+                        if (activeRenameDraft != null) callbacks.onCloseRename() else callbacks.onOpenRename(mid, renderedOwner)
                     },
                     enabled = !detail.removing && mm.renameDraft?.saving != true,
                     size = ButtonDefaults.Regular,
@@ -401,7 +411,11 @@ internal fun SpatialMachineManagementSection(
             if (canRemove) {
                 Button(
                     onClick = {
-                        if (activeRemovePrompt != null) callbacks.onCloseRemoveConfirm() else callbacks.onOpenRemoveConfirm(mid)
+                        if (activeRemovePrompt != null) {
+                            callbacks.onCloseRemoveConfirm()
+                        } else {
+                            callbacks.onOpenRemoveConfirm(mid, renderedOwner)
+                        }
                     },
                     enabled = !detail.removing &&
                         mm.removePrompt?.removing != true &&
@@ -468,7 +482,7 @@ internal fun SpatialMachineManagementSection(
         SpatialMachineHerdrCard(
             machine = machine,
             detail = detail,
-            onStartHerdr = { callbacks.onStartHerdr(mid) },
+            onStartHerdr = { callbacks.onStartHerdr(mid, renderedOwner) },
         )
 
         // Launchers & Per-Launcher Quotas
@@ -476,7 +490,7 @@ internal fun SpatialMachineManagementSection(
             machineId = mid,
             detail = detail,
             onCheckQuota = { launcherName, refresh ->
-                callbacks.onLoadLauncherQuota(mid, launcherName, refresh)
+                callbacks.onLoadLauncherQuota(mid, launcherName, refresh, renderedOwner)
             },
         )
     }
@@ -563,7 +577,7 @@ private fun SpatialMachineRenamePanel(
 
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapCozy),
+            horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Button(
@@ -621,22 +635,18 @@ private fun SpatialMachineRemoveConfirmPanel(
             style = spatialMetaStyle().copy(fontWeight = FontWeight.SemiBold),
             color = palette.dangerAccent,
         )
-        val disambiguator = if (!prompt.managerOwner.isNullOrBlank()) {
-            stringResource(
-                R.string.spacepro_machine_mgmt_remove_confirm_id_manager_fmt,
-                prompt.machineId,
-                prompt.managerOwner,
-            )
-        } else {
-            stringResource(R.string.spacepro_machine_mgmt_remove_confirm_id_fmt, prompt.machineId)
-        }
         Text(
-            text = disambiguator,
+            text = stringResource(R.string.spacepro_machine_mgmt_remove_confirm_id_fmt, prompt.machineId),
             style = spatialMetaStyle(),
             color = palette.secondaryInk,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
         )
+        if (!prompt.managerOwner.isNullOrBlank()) {
+            Text(
+                text = stringResource(R.string.spacepro_machine_mgmt_remove_confirm_manager_fmt, prompt.managerOwner),
+                style = spatialMetaStyle(),
+                color = palette.secondaryInk,
+            )
+        }
         Text(
             text = stringResource(R.string.spacepro_machine_mgmt_remove_confirm_body),
             style = spatialMetaStyle(),
@@ -650,7 +660,7 @@ private fun SpatialMachineRemoveConfirmPanel(
             )
         }
         Row(
-            horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapCozy),
+            horizontalArrangement = Arrangement.spacedBy(SpatialTokens.DestructiveGap),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Button(

@@ -18,6 +18,7 @@ import persona.core.contracts.MetricPoint
 import persona.core.contracts.MetricRange
 import persona.core.contracts.MetricSample
 import persona.core.contracts.UsageTokens
+import persona.core.contracts.api.ConnectionState
 import persona.core.contracts.api.MachineMetricsApi
 import persona.core.contracts.api.MetricsUnavailable
 import persona.core.demo.DemoHub
@@ -685,6 +686,8 @@ internal class SpatialMachineMetricsCoordinator(
             if (expectedHubGen != null && hubGen != expectedHubGen) return
             val current = state.value
             if (current.workspaceMode == WorkspaceMode.Unpaired ||
+                (current.workspaceMode as? WorkspaceMode.Live)?.connectionState == ConnectionState.Revoked ||
+                activeLiveConnectionLocked()?.state?.value == ConnectionState.Revoked ||
                 current.machineTelemetry.metricsUnsupported ||
                 current.settingsOpen ||
                 current.activeWebDestination != HubWebDestination.Machines ||

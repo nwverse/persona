@@ -1765,9 +1765,12 @@ class SpatialAppController(
         expectedHubGen: Long? = null,
     ) = sessionGitWriteCoordinator.mergePullRequest(sessionKey, number, method, auto, autoOff, expectedHubGen)
 
-    fun refreshHubParity(automatic: Boolean = false) {
-        parityCoordinator.refreshHubParity(coalesceIfActive = automatic)
-        machineMetricsCoordinator.refreshNonHourHistories(coalesceIfActive = automatic)
+    fun refreshHubParity(
+        automatic: Boolean = false,
+        expectedHubGen: Long? = null,
+    ) {
+        parityCoordinator.refreshHubParity(coalesceIfActive = automatic, expectedHubGen = expectedHubGen)
+        machineMetricsCoordinator.refreshNonHourHistories(expectedHubGen = expectedHubGen, coalesceIfActive = automatic)
     }
 
     /**
@@ -1776,26 +1779,26 @@ class SpatialAppController(
      * refresh so any pending machine removal or roster drift recovers cleanly.
      */
     fun refreshMachinesWorkbench(expectedHubGen: Long? = null) {
-        val (allowed, liveRefreshGen) = synchronized(runtime.hubStorageLock) {
+        val (capturedGen, liveRefreshGen) = synchronized(runtime.hubStorageLock) {
             val curGen = runtime.lifecycleGen
             if (expectedHubGen != null && curGen != expectedHubGen) {
-                false to null
+                null to null
             } else {
                 when (val mode = _state.value.workspaceMode) {
-                    WorkspaceMode.Demo -> true to null
-                    WorkspaceMode.Unpaired -> false to null
+                    WorkspaceMode.Demo -> curGen to null
+                    WorkspaceMode.Unpaired -> null to null
                     is WorkspaceMode.Live -> {
                         val revoked = mode.connectionState == ConnectionState.Revoked ||
                             runtime.activeLiveConnection?.state?.value == ConnectionState.Revoked
-                        if (revoked) false to null else true to curGen
+                        if (revoked) null to null else curGen to curGen
                     }
                 }
             }
         }
-        if (!allowed) return
-        refreshHubParity(automatic = false)
+        if (capturedGen == null) return
+        refreshHubParity(automatic = false, expectedHubGen = capturedGen)
         if (_state.value.machineManagement.gatewayQuotas.expanded) {
-            machineManagementCoordinator.refreshGatewayQuotas(forceRefresh = true, expectedHubGen = expectedHubGen)
+            machineManagementCoordinator.refreshGatewayQuotas(forceRefresh = true, expectedHubGen = capturedGen)
         }
         if (liveRefreshGen != null) {
             val testOverride = snapshotRefreshOverrideForTest
@@ -3600,18 +3603,32 @@ class SpatialAppController(
     internal suspend fun awaitMachineManagementJobsForTest() =
         machineManagementCoordinator.awaitActiveJobsForTest()
 
-    fun loadMachineRuntime(machineId: String, forceRefresh: Boolean = false, expectedHubGen: Long? = null) =
-        machineManagementCoordinator.loadMachineRuntime(machineId, forceRefresh, expectedHubGen)
+    fun loadMachineRuntime(
+        machineId: String,
+        forceRefresh: Boolean = false,
+        expectedHubGen: Long? = null,
+        expectedManagerOwner: String? = SpatialMachineManagementModel.UNSPECIFIED_MANAGER_OWNER,
+    ) = machineManagementCoordinator.loadMachineRuntime(machineId, forceRefresh, expectedHubGen, expectedManagerOwner)
 
-    fun startMachineHerdr(machineId: String, expectedHubGen: Long? = null) =
-        machineManagementCoordinator.startHerdr(machineId, expectedHubGen)
+    fun startMachineHerdr(
+        machineId: String,
+        expectedHubGen: Long? = null,
+        expectedManagerOwner: String? = SpatialMachineManagementModel.UNSPECIFIED_MANAGER_OWNER,
+    ) = machineManagementCoordinator.startHerdr(machineId, expectedHubGen, expectedManagerOwner)
 
     fun loadMachineLauncherQuota(
         machineId: String,
         launcherName: String,
         forceRefresh: Boolean = false,
         expectedHubGen: Long? = null,
-    ) = machineManagementCoordinator.loadLauncherQuota(machineId, launcherName, forceRefresh, expectedHubGen)
+        expectedManagerOwner: String? = SpatialMachineManagementModel.UNSPECIFIED_MANAGER_OWNER,
+    ) = machineManagementCoordinator.loadLauncherQuota(
+        machineId = machineId,
+        launcherName = launcherName,
+        forceRefresh = forceRefresh,
+        expectedHubGen = expectedHubGen,
+        expectedManagerOwner = expectedManagerOwner,
+    )
 
     fun toggleGatewayQuotas(expectedHubGen: Long? = null) =
         machineManagementCoordinator.toggleGatewayQuotas(expectedHubGen)
@@ -3619,14 +3636,23 @@ class SpatialAppController(
     fun refreshGatewayQuotas(forceRefresh: Boolean = true, expectedHubGen: Long? = null) =
         machineManagementCoordinator.refreshGatewayQuotas(forceRefresh, expectedHubGen)
 
-    fun reconnectMachine(machineId: String, expectedHubGen: Long? = null) =
-        machineManagementCoordinator.reconnectMachine(machineId, expectedHubGen)
+    fun reconnectMachine(
+        machineId: String,
+        expectedHubGen: Long? = null,
+        expectedManagerOwner: String? = SpatialMachineManagementModel.UNSPECIFIED_MANAGER_OWNER,
+    ) = machineManagementCoordinator.reconnectMachine(machineId, expectedHubGen, expectedManagerOwner)
 
-    fun deployMachine(machineId: String, expectedHubGen: Long? = null) =
-        machineManagementCoordinator.deployMachine(machineId, expectedHubGen)
+    fun deployMachine(
+        machineId: String,
+        expectedHubGen: Long? = null,
+        expectedManagerOwner: String? = SpatialMachineManagementModel.UNSPECIFIED_MANAGER_OWNER,
+    ) = machineManagementCoordinator.deployMachine(machineId, expectedHubGen, expectedManagerOwner)
 
-    fun openRenameMachine(machineId: String, expectedHubGen: Long? = null) =
-        machineManagementCoordinator.openRename(machineId, expectedHubGen)
+    fun openRenameMachine(
+        machineId: String,
+        expectedHubGen: Long? = null,
+        expectedManagerOwner: String? = SpatialMachineManagementModel.UNSPECIFIED_MANAGER_OWNER,
+    ) = machineManagementCoordinator.openRename(machineId, expectedHubGen, expectedManagerOwner)
 
     fun updateRenameMachineDraft(machineId: String, draftName: String, expectedHubGen: Long? = null) =
         machineManagementCoordinator.updateRenameDraft(machineId, draftName, expectedHubGen)
@@ -3637,8 +3663,11 @@ class SpatialAppController(
     fun submitRenameMachine(machineId: String, overrideName: String? = null, expectedHubGen: Long? = null) =
         machineManagementCoordinator.submitRename(machineId, overrideName, expectedHubGen)
 
-    fun openRemoveMachineConfirm(machineId: String, expectedHubGen: Long? = null) =
-        machineManagementCoordinator.openRemoveConfirm(machineId, expectedHubGen)
+    fun openRemoveMachineConfirm(
+        machineId: String,
+        expectedHubGen: Long? = null,
+        expectedManagerOwner: String? = SpatialMachineManagementModel.UNSPECIFIED_MANAGER_OWNER,
+    ) = machineManagementCoordinator.openRemoveConfirm(machineId, expectedHubGen, expectedManagerOwner)
 
     fun closeRemoveMachineConfirm(expectedHubGen: Long? = null) =
         machineManagementCoordinator.closeRemoveConfirm(expectedHubGen)

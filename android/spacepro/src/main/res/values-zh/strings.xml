@@ -2224,7 +2224,7 @@
     <string name="spacepro_machine_mgmt_remove">移除</string>
     <string name="spacepro_machine_mgmt_remove_confirm_title_fmt">移除“%1$s”？</string>
     <string name="spacepro_machine_mgmt_remove_confirm_id_fmt">电脑 ID：%1$s</string>
-    <string name="spacepro_machine_mgmt_remove_confirm_id_manager_fmt">电脑 ID：%1$s · 管理器：%2$s</string>
+    <string name="spacepro_machine_mgmt_remove_confirm_manager_fmt">管理器：%1$s</string>
     <string name="spacepro_machine_mgmt_remove_confirm_body">此操作将立即吊销该电脑的 Persona Link 凭据及未使用的配对码。</string>
     <string name="spacepro_machine_mgmt_remove_confirm_action">确认移除</string>
     <string name="spacepro_machine_mgmt_removing">正在移除…</string>

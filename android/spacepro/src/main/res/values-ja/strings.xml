@@ -2224,7 +2224,7 @@
     <string name="spacepro_machine_mgmt_remove">削除</string>
     <string name="spacepro_machine_mgmt_remove_confirm_title_fmt">「%1$s」を削除しますか？</string>
     <string name="spacepro_machine_mgmt_remove_confirm_id_fmt">コンピューター ID: %1$s</string>
-    <string name="spacepro_machine_mgmt_remove_confirm_id_manager_fmt">コンピューター ID: %1$s · マネージャー: %2$s</string>
+    <string name="spacepro_machine_mgmt_remove_confirm_manager_fmt">マネージャー: %1$s</string>
     <string name="spacepro_machine_mgmt_remove_confirm_body">この操作により、このコンピューターの Persona Link 認証情報と未使用のペアリングコードが直ちに失効します。</string>
     <string name="spacepro_machine_mgmt_remove_confirm_action">削除を確定</string>
     <string name="spacepro_machine_mgmt_removing">削除中…</string>

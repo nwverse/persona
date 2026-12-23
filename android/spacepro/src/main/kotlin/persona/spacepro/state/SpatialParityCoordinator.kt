@@ -26,6 +26,7 @@ import persona.core.contracts.Session
 import persona.core.contracts.SessionKey
 import persona.core.contracts.Todo
 import persona.core.contracts.api.ChatTransport
+import persona.core.contracts.api.ConnectionState
 import persona.core.contracts.api.InboxAssistantTransport
 import persona.core.contracts.api.InboxFolded
 import persona.core.contracts.api.MailReplyTarget
@@ -359,15 +360,24 @@ internal class SpatialParityCoordinator(
         inboxThreadSeq.clear()
     }
 
+    private fun isRevokedLiveLocked(connection: OkHttpHubConnection): Boolean =
+        connection.state.value == ConnectionState.Revoked ||
+            (state.value.workspaceMode as? WorkspaceMode.Live)?.connectionState == ConnectionState.Revoked
+
     /** Refreshes Hub parity snapshot (Inbox, To-dos, Machine loads, Usage, Extensions) for native workbenches. */
-    fun refreshHubParity(coalesceIfActive: Boolean = false) {
+    fun refreshHubParity(
+        coalesceIfActive: Boolean = false,
+        expectedHubGen: Long? = null,
+    ) {
         val hubGen: Long
         val connection: OkHttpHubConnection?
         val demo: DemoHub?
         val childScope: CoroutineScope
         synchronized(hubStorageLock) {
             hubGen = currentGenLocked()
+            if (expectedHubGen != null && hubGen != expectedHubGen) return
             connection = activeLiveConnectionLocked()
+            if (connection != null && isRevokedLiveLocked(connection)) return
             demo = activeDemoHubLocked()
             childScope = activeScopeLocked() ?: defaultScope
         }
@@ -420,7 +430,10 @@ internal class SpatialParityCoordinator(
         val dashboardOrderSeq: Long
         val extensionsFetchSeq: Long
         synchronized(hubStorageLock) {
-            if (currentGenLocked() != hubGen || activeLiveConnectionLocked() !== connection) return
+            if (currentGenLocked() != hubGen ||
+                activeLiveConnectionLocked() !== connection ||
+                isRevokedLiveLocked(connection)
+            ) return
             if (coalesceIfActive && (paritySyncInFlightSeq != null || paritySyncJob?.isActive == true)) {
                 parityRefreshQueuedAfterInFlight = true
                 return
@@ -444,6 +457,13 @@ internal class SpatialParityCoordinator(
 
         val job = childScope.launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
             try {
+                val stillAuthorized = synchronized(hubStorageLock) {
+                    currentGenLocked() == hubGen &&
+                        activeLiveConnectionLocked() === connection &&
+                        paritySyncSeq == seq &&
+                        !isRevokedLiveLocked(connection)
+                }
+                if (!stillAuthorized) return@launch
                 coroutineScope {
                 val inboxDeferred = async {
                     if (inbox == null) null
@@ -660,7 +680,8 @@ internal class SpatialParityCoordinator(
                 synchronized(hubStorageLock) {
                     if (currentGenLocked() != hubGen ||
                         activeLiveConnectionLocked() !== connection ||
-                        paritySyncSeq != seq
+                        paritySyncSeq != seq ||
+                        isRevokedLiveLocked(connection)
                     ) return@coroutineScope
                     val extGenMatches = canPublishExtensionsListingLocked(extensionsAuthorityStartGen)
                     val extRowsUnmutated = extensionsOutcome != null &&

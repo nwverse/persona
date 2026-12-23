@@ -212,14 +212,29 @@ private fun CockpitContent(
     }
     val machineManagementCallbacks = remember(controller, hubGen) {
         MachineManagementCallbacks(
-            onLoadRuntime = { machineId, force ->
-                controller.loadMachineRuntime(machineId, forceRefresh = force, expectedHubGen = hubGen)
+            onLoadRuntime = { machineId, force, owner ->
+                controller.loadMachineRuntime(
+                    machineId = machineId,
+                    forceRefresh = force,
+                    expectedHubGen = hubGen,
+                    expectedManagerOwner = owner,
+                )
             },
-            onStartHerdr = { machineId ->
-                controller.startMachineHerdr(machineId, expectedHubGen = hubGen)
+            onStartHerdr = { machineId, owner ->
+                controller.startMachineHerdr(
+                    machineId = machineId,
+                    expectedHubGen = hubGen,
+                    expectedManagerOwner = owner,
+                )
             },
-            onLoadLauncherQuota = { machineId, name, force ->
-                controller.loadMachineLauncherQuota(machineId, name, forceRefresh = force, expectedHubGen = hubGen)
+            onLoadLauncherQuota = { machineId, name, force, owner ->
+                controller.loadMachineLauncherQuota(
+                    machineId = machineId,
+                    launcherName = name,
+                    forceRefresh = force,
+                    expectedHubGen = hubGen,
+                    expectedManagerOwner = owner,
+                )
             },
             onToggleGatewayQuotas = {
                 controller.toggleGatewayQuotas(expectedHubGen = hubGen)
@@ -227,14 +242,26 @@ private fun CockpitContent(
             onRefreshGatewayQuotas = {
                 controller.refreshGatewayQuotas(forceRefresh = true, expectedHubGen = hubGen)
             },
-            onReconnect = { machineId ->
-                controller.reconnectMachine(machineId, expectedHubGen = hubGen)
+            onReconnect = { machineId, owner ->
+                controller.reconnectMachine(
+                    machineId = machineId,
+                    expectedHubGen = hubGen,
+                    expectedManagerOwner = owner,
+                )
             },
-            onDeploy = { machineId ->
-                controller.deployMachine(machineId, expectedHubGen = hubGen)
+            onDeploy = { machineId, owner ->
+                controller.deployMachine(
+                    machineId = machineId,
+                    expectedHubGen = hubGen,
+                    expectedManagerOwner = owner,
+                )
             },
-            onOpenRename = { machineId ->
-                controller.openRenameMachine(machineId, expectedHubGen = hubGen)
+            onOpenRename = { machineId, owner ->
+                controller.openRenameMachine(
+                    machineId = machineId,
+                    expectedHubGen = hubGen,
+                    expectedManagerOwner = owner,
+                )
             },
             onUpdateRenameDraft = { machineId, draftName ->
                 controller.updateRenameMachineDraft(machineId, draftName, expectedHubGen = hubGen)
@@ -245,8 +272,12 @@ private fun CockpitContent(
             onSubmitRename = { machineId, overrideName ->
                 controller.submitRenameMachine(machineId, overrideName = overrideName, expectedHubGen = hubGen)
             },
-            onOpenRemoveConfirm = { machineId ->
-                controller.openRemoveMachineConfirm(machineId, expectedHubGen = hubGen)
+            onOpenRemoveConfirm = { machineId, owner ->
+                controller.openRemoveMachineConfirm(
+                    machineId = machineId,
+                    expectedHubGen = hubGen,
+                    expectedManagerOwner = owner,
+                )
             },
             onCloseRemoveConfirm = {
                 controller.closeRemoveMachineConfirm(expectedHubGen = hubGen)

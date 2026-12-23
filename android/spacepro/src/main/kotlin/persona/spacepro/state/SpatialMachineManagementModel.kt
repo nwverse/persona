@@ -96,6 +96,7 @@ data class SpatialMachineDetailManagementState(
     val reconnecting: Boolean = false,
     val deploying: Boolean = false,
     val deployObservedActive: Boolean = false,
+    val deployObservedCompleted: Boolean = false,
     val removing: Boolean = false,
     val restartRequired: Boolean = false,
     val observedManagerOwner: String? = null,
@@ -181,6 +182,7 @@ object SpatialMachineManagementModel {
     const val MAX_ERROR_DETAIL_CHARS = 180
     const val GATEWAY_QUOTAS_LIST_KEY = "infra:gateway_quotas"
     const val MACHINES_EMPTY_LIST_KEY = "infra:machines_empty"
+    const val UNSPECIFIED_MANAGER_OWNER = "\u0000unspecified-manager-owner\u0000"
 
     fun machineCardListKey(machineId: String): String = "machine:$machineId"
 
