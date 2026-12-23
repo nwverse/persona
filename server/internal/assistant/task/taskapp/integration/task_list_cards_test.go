@@ -1,6 +1,7 @@
 package integration_test
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -17,7 +18,18 @@ import (
 	w "github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
+	"github.com/nwverse/persona/server/internal/proto"
 )
+
+// cardsNode lists the chat the tasks came from, so an extension can be told that they are of no hidden space.
+type cardsNode struct{ inboxHub }
+
+func (cardsNode) DeviceCall(_ context.Context, call w.DeviceCall) (json.RawMessage, error) {
+	if call.Method != w.DeviceSessionsList {
+		return json.RawMessage(`{}`), nil
+	}
+	return json.Marshal(map[string]any{"sessions": []proto.Session{{SessionID: "dir_example", Title: "Chat", Assistant: true, State: proto.StateIdle}}})
+}
 
 // cardsHub is a manager with waiting tasks waiting on the owner's decision and working others at work.
 func cardsHub(t testing.TB, waiting, working int) func(method, target, body, role string) *httptest.ResponseRecorder {
@@ -65,6 +77,9 @@ func cardsHub(t testing.TB, waiting, working int) func(method, target, body, rol
 			t.Fatal(err)
 		}
 	}
+	if err := store.PutSetting(ctx, "assistant", map[string]any{"tasks_kernel": true, "machine_id": "server"}); err != nil {
+		t.Fatal(err)
+	}
 	// the last waiting task's review also left a question with options, as most decisions do
 	if err := store.PutSetting(ctx, "assistant.acceptance", map[string]any{fmt.Sprintf("todo_%03d", waiting-1): map[string]any{
 		"asked_at": at, "no_card": true, "conclusion": true, "outcome": "decide", "headline": "Which example?", "reason": "Pick one.",
@@ -73,7 +88,7 @@ func cardsHub(t testing.TB, waiting, working int) func(method, target, body, rol
 		t.Fatal(err)
 	}
 	quiet := func(string, ...any) {} // not t.Logf: what a write starts can end after the test
-	svc := assistant.New(assistant.Options{Hub: &inboxHub{}, Store: func() assistant.Store { return store }, Logf: quiet})
+	svc := assistant.New(assistant.Options{ID: "assistant", Hub: cardsNode{}, Store: func() assistant.Store { return store }, Logf: quiet})
 	return func(method, target, body, role string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(method, target, strings.NewReader(body))
 		req.Header.Set(w.RoleHeader, role)
