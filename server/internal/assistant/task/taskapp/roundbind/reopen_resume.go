@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
@@ -816,19 +817,44 @@ func CheckStaleAccept(hasResumed, suppressedWork, allowReconcile bool, activeWor
 	return refusal()
 }
 
-// CheckStaleAcceptWithFallback runs CheckStaleAccept first, then falls back to reviewFallback
-// (read-only offline history acceptance) when the round is still unjudged and no unconfirmed_start
-// holds the task without resumed_at. When allowReconcile is true and reviewFallback permits accept,
-// reconcileReadOnly runs first so any readable unjudged closed turn on read-only history is judged
-// before falling back to reviewFallback.
+// CheckStaleAcceptWithFallback runs the active-work and unconfirmed-start guards first, checks
+// whether session evidence already proves no new work ran in the resumed round (avoiding redundant
+// reconciliation or re-judging of pre-resumed turns), then falls back to stopped-round
+// reconciliation and read-only offline history acceptance (reviewFallback). When allowReconcile is
+// true and reviewFallback permits accept, reconcileReadOnly runs first so any readable unjudged
+// closed turn on read-only history is judged before falling back to reviewFallback.
 func CheckStaleAcceptWithFallback(
 	hasResumed, suppressedWork, allowReconcile bool,
 	activeWorking, confirmIdle, stillSuppressedOnly func() bool,
 	workingErr, refusal func() error,
+	noNewWork func() func() bool,
 	reconcile, reconcileReadOnly func(),
 	reviewFallback func() (func() bool, bool),
 ) (func() bool, error) {
-	err := CheckStaleAccept(hasResumed, suppressedWork, allowReconcile, activeWorking, confirmIdle, workingErr, refusal, reconcile)
+	if !hasResumed && !suppressedWork {
+		return nil, nil
+	}
+	if activeWorking() {
+		return nil, workingErr()
+	}
+	if suppressedWork && !confirmIdle() {
+		return nil, workingErr()
+	}
+	if !hasResumed {
+		return nil, nil
+	}
+	if err := refusal(); err == nil {
+		return nil, nil
+	}
+	if noNewWork != nil {
+		if stillStopped := noNewWork(); stillStopped != nil {
+			return stillStopped, nil
+		}
+	}
+	if allowReconcile && reconcile != nil {
+		reconcile()
+	}
+	err := refusal()
 	if err == nil {
 		return nil, nil
 	}
@@ -849,6 +875,240 @@ func CheckStaleAcceptWithFallback(
 		}
 	}
 	return stillStopped, nil
+}
+
+// PriorRoundBoundary returns the latest non-zero timestamp strictly before resumedAt among
+// roundClosedAt and the task's recorded reviews.
+func PriorRoundBoundary(resumedAt, roundClosedAt time.Time, reviewCount int, reviewAt func(int) time.Time) time.Time {
+	var bound time.Time
+	consider := func(at time.Time) {
+		if !at.IsZero() && at.Before(resumedAt) && at.After(bound) {
+			bound = at
+		}
+	}
+	consider(roundClosedAt)
+	for i := range reviewCount {
+		consider(reviewAt(i))
+	}
+	return bound
+}
+
+// UnjudgedResumedLedger reports whether the turn ledger holds an unjudged or pending turn that
+// belongs to the resumed round (at or after resumedAt) or occurred after the prior round boundary.
+func UnjudgedResumedLedger(resumedAt, priorBoundary time.Time, known, turnDone, judged bool, turnWork, turnAt time.Time, judgeFailures int, hasDeferred bool) bool {
+	if !known || !turnDone {
+		return false
+	}
+	if !turnWork.Before(resumedAt) || !turnAt.Before(resumedAt) {
+		return !judged || judgeFailures > 0 || hasDeferred
+	}
+	if !judged && (priorBoundary.IsZero() || turnAt.After(priorBoundary)) {
+		return true
+	}
+	return hasDeferred && (priorBoundary.IsZero() || turnAt.After(priorBoundary))
+}
+
+func hasNonCompactionItemAtOrAfter(items []proto.Item, bound time.Time) bool {
+	if bound.IsZero() {
+		return false
+	}
+	for _, it := range items {
+		if meta, _ := transcript.IsCompactionMetaItem(it); meta {
+			continue
+		}
+		if !it.TS.IsZero() && !it.TS.Before(bound) {
+			return true
+		}
+	}
+	return false
+}
+
+// ResumedTurnHasNoNewWork reports whether a stopped session's readable transcript positively proves
+// no new work ran in the resumed round starting at resumedAt. It decides from round and transcript
+// evidence alone (never runtime name or elapsed time) and fails closed on open, awaiting-answer,
+// interrupted, empty, or newer turns.
+func ResumedTurnHasNoNewWork(
+	resumedAt time.Time,
+	reopenedAt *time.Time,
+	priorBoundary, roundClosedAt time.Time,
+	checkCovers bool,
+	checkAt time.Time,
+	writesNativeEnd, hasNativeEnd, closed bool,
+	endKey string,
+	endAt time.Time,
+	awaitingAnswer, interrupted bool,
+	items []proto.Item,
+	ledgerMatchesSession, ledgerBefore, ledgerDone, ledgerInterrupted bool,
+	ledgerKey string,
+	ledgerAt time.Time,
+	ledgerJudgedClean bool,
+	ledgerJudgedAt time.Time,
+	ledgerSameUnnamed bool,
+	roundStart RoundStart,
+	baseReadAt time.Time,
+) bool {
+	if resumedAt.IsZero() || len(items) == 0 || !closed || endKey == "" || awaitingAnswer || interrupted {
+		return false
+	}
+	ledgerMatchedClean := ledgerMatchesSession && !ledgerBefore && ledgerDone && ledgerJudgedClean &&
+		(ledgerKey != "" && ledgerKey == endKey || ledgerSameUnnamed) &&
+		(reopenedAt == nil || !ledgerJudgedAt.Before(*reopenedAt))
+	if writesNativeEnd && !hasNativeEnd && !ledgerMatchedClean {
+		return false
+	}
+	if hasNativeEnd && transcript.HasOpenTurn(items) {
+		return false
+	}
+	if ledgerMatchesSession && !ledgerBefore && ledgerInterrupted && !ledgerAt.Before(resumedAt.Add(-time.Second)) {
+		return false
+	}
+	if checkCovers && !checkAt.IsZero() && (endAt.IsZero() || !endAt.After(checkAt)) && !hasNonCompactionItemAtOrAfter(items, checkAt.Add(time.Nanosecond)) {
+		return true
+	}
+	if !endAt.IsZero() && !endAt.Before(resumedAt) {
+		return false
+	}
+	if hasNonCompactionItemAtOrAfter(items, resumedAt) {
+		return false
+	}
+	if ledgerMatchesSession && !ledgerBefore && ledgerKey != "" && ledgerKey != endKey {
+		return false
+	}
+	if roundStart.Counts() {
+		return false
+	}
+	if ledgerMatchedClean {
+		return true
+	}
+	if endAt.IsZero() || (reopenedAt != nil && !endAt.After(*reopenedAt)) {
+		return false
+	}
+	if roundStart.Earlier() && (!roundClosedAt.IsZero() && !roundClosedAt.Before(baseReadAt) || !priorBoundary.IsZero() && !endAt.After(priorBoundary)) {
+		return true
+	}
+	return !priorBoundary.IsZero() && !endAt.After(priorBoundary)
+}
+
+// RecoveredPeersBlockClear reports whether any listed peer agent other than target prevents
+// multi-agent accept recovery from clearing resumed_at on target's matched prior turn or covering
+// check (peer unreadable, not closed, open, awaiting an answer, interrupted, or has a closed turn
+// at or after resumedAt not covered by checkAt).
+func RecoveredPeersBlockClear(
+	agents []proto.Session,
+	target proto.Session,
+	resumedAt time.Time,
+	checkCovers bool,
+	checkAt time.Time,
+	readPeer func(proto.Session) (items []proto.Item, read bool, endAt time.Time, closed, awaitingAnswer, interrupted bool),
+) bool {
+	for _, peer := range agents {
+		if peer.MachineID == target.MachineID && peer.SessionID == target.SessionID {
+			continue
+		}
+		pItems, pRead, pAt, pClosed, pAwaiting, pInterrupted := readPeer(peer)
+		if !pRead || !pClosed || pAwaiting || transcript.HasOpenTurn(pItems) || pInterrupted {
+			return true
+		}
+		if !pAt.IsZero() && !pAt.Before(resumedAt) && !(checkCovers && !pAt.After(checkAt)) {
+			return true
+		}
+	}
+	return false
+}
+
+// ReviewNoNewWork evaluates all round, ledger, inventory, and transcript evidence to prove that
+// every active link of a resumed supervised task has stopped with no new work since resumedAt, and
+// wraps the write-boundary recheck predicate. Returns (nil, true) when any guard or proof fails.
+func ReviewNoNewWork(
+	ctx context.Context,
+	resumedAt time.Time,
+	reopenedAt *time.Time,
+	roundClosedAt time.Time,
+	reviewCount int,
+	reviewAt func(int) time.Time,
+	followedUpAt *time.Time,
+	progKind string,
+	progAt, lastRev time.Time,
+	extraSends []time.Time,
+	checkCovers bool,
+	checkAt time.Time,
+	startInFlight, settling, turnStartHeard, hasSettleTimer, unconfirmedStart, autoReviewRunning bool,
+	known, ledgerBefore, ledgerDone, ledgerInterrupted, ledgerJudged, ledgerJudgedClean bool,
+	ledgerMachine, ledgerSession, ledgerKey string,
+	ledgerWork, ledgerAt, ledgerJudgedAt time.Time,
+	ledgerFailures int,
+	ledgerHasDeferred bool,
+	activeCount int,
+	link func(int) (machine, sid string, linkedAt time.Time),
+	list func(context.Context, string) ([]proto.Session, map[string]bool, bool, error),
+	lookup func(string, string) (proto.Session, bool, error),
+	fresh func(string) bool,
+	epoch func(string) (uint64, time.Time),
+	queued func(string) int,
+	blocked, recheckBlocked func(proto.Session) bool,
+	settledIn func([]proto.Session, proto.Session) bool,
+	readTurn func(proto.Session) (items []proto.Item, read bool, endKey string, endAt time.Time, closed, awaitingAnswer, interrupted, sameUnnamed bool),
+	roundLink RoundLink,
+	baseReadAt func(proto.Session) time.Time,
+	recheckTask func() bool,
+) (func() bool, bool) {
+	if activeCount == 0 || resumedAt.IsZero() {
+		return nil, true
+	}
+	priorBound := PriorRoundBoundary(resumedAt, roundClosedAt, reviewCount, reviewAt)
+	check := taskapp.ReviewResumedNoNewWork(ctx, activeCount, resumedAt,
+		startInFlight, settling, turnStartHeard, hasSettleTimer, unconfirmedStart, autoReviewRunning,
+		InterruptedSinceResumed(known, ledgerInterrupted, ledgerAt, resumedAt, progKind, progAt),
+		LastSendAfterReview(followedUpAt, lastRev, extraSends...).After(resumedAt),
+		UnjudgedResumedLedger(resumedAt, priorBound, known, ledgerDone, ledgerJudged, ledgerWork, ledgerAt, ledgerFailures, ledgerHasDeferred),
+		link, list, lookup, fresh, epoch, queued, blocked, recheckBlocked, settledIn,
+		func(c proto.Session) bool {
+			items, read, endKey, endAt, closed, awaiting, interrupted, sameUnnamed := readTurn(c)
+			if !read {
+				return false
+			}
+			nativeKey, _ := transcript.LastTurnEnd(items)
+			_, rs := roundLink(c, endKey)
+			return ResumedTurnHasNoNewWork(resumedAt, reopenedAt, priorBound, roundClosedAt, checkCovers, checkAt,
+				taskapp.WritesNativeTurnEnd(c), nativeKey != "", closed, endKey, endAt, awaiting, interrupted, items,
+				known && ledgerMachine == c.MachineID && proto.SessionNamesID(c, ledgerSession),
+				ledgerBefore, ledgerDone, ledgerInterrupted, ledgerKey, ledgerAt, ledgerJudgedClean, ledgerJudgedAt, sameUnnamed, rs, baseReadAt(c))
+		})
+	if check == nil {
+		return nil, true
+	}
+	current := func() bool { return recheckTask() && check() }
+	if !current() {
+		return nil, true
+	}
+	return current, false
+}
+
+// MissingPendingTurnAgent synthesizes a read-only session address for a pending unjudged turnDone
+// ledger entry whose active agent is absent from agents and was linked at or before ledgerAt.
+func MissingPendingTurnAgent(
+	known, turnDone bool,
+	key, machine, session string,
+	judged, deferredDone, skipNonEmpty bool,
+	ledgerAt, seen time.Time,
+	rev int64,
+	agents []proto.Session,
+	activeCount int,
+	activeAt func(int) (m, sid string, active bool, linkedAt time.Time),
+) (proto.Session, bool) {
+	if !known || !turnDone || key == "" || judged && deferredDone || skipNonEmpty {
+		return proto.Session{}, false
+	}
+	if slices.ContainsFunc(agents, func(c proto.Session) bool { return c.MachineID == machine && proto.SessionNamesID(c, session) }) {
+		return proto.Session{}, false
+	}
+	for i := range activeCount {
+		m, sid, active, linkedAt := activeAt(i)
+		if m == machine && sid == session && active && !linkedAt.After(ledgerAt) {
+			return proto.Session{MachineID: machine, SessionID: session, Rev: rev, UpdatedAt: seen, Status: proto.StatusDone}, true
+		}
+	}
+	return proto.Session{}, false
 }
 
 // PickUnlistedResumed runs InspectUnlistedResumed with checkCovers=false and invokes the chosen
@@ -1187,12 +1447,12 @@ func UnlistedRow(machine, sid, agent string) proto.Session {
 }
 
 // UnlistedIndices returns the indices in [0, activeCount) whose (machine, sid) pair is not present
-// in listed.
+// in listed (matching canonical session IDs and aliases via proto.SessionNamesID).
 func UnlistedIndices(activeCount int, activeAt func(int) (string, string), listed []proto.Session) []int {
 	out := make([]int, 0, activeCount)
 	for i := range activeCount {
 		m, sid := activeAt(i)
-		if !slices.ContainsFunc(listed, func(c proto.Session) bool { return c.MachineID == m && c.SessionID == sid }) {
+		if !slices.ContainsFunc(listed, func(c proto.Session) bool { return c.MachineID == m && proto.SessionNamesID(c, sid) }) {
 			out = append(out, i)
 		}
 	}

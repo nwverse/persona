@@ -58,20 +58,10 @@ func (s *Service) stoppedHistory(ctx context.Context, t Todo, listed []proto.Ses
 		a := t.Agents[i]
 		return a.MachineID, a.SessionID, a.active()
 	}, func(ctx context.Context, m, id string) *proto.Session {
-		row, _ := taskapp.ProbeSessionStop(ctx, m, id, s.call, s.machineFresh, s.machineProofEpoch)
-		if row == nil || !s.loadWork(ctx) || s.queuedFor(id) > 0 {
-			return nil
-		}
-		if e, ok := s.workEntry([2]string{m, id}); ok {
-			if e.InteractionID != "" || e.WakeAt != nil {
-				return nil
-			}
-			row.Work = &e.Work
-		}
-		if !taskapp.ProvenStoppedRow(*row) {
-			return nil
-		}
-		return row
+		return taskapp.ProbeStoppedHistoryRow(ctx, m, id, s.call, s.machineFresh, s.machineProofEpoch, s.loadWork, s.queuedFor, func(m, id string) (proto.WorkState, bool, bool, bool) {
+			e, ok := s.workEntry([2]string{m, id})
+			return e.Work, e.InteractionID != "", e.WakeAt != nil, ok
+		})
 	})
 }
 
@@ -86,22 +76,10 @@ func taskAgentsSettled(t Todo, agents []proto.Session) bool {
 // live inventory. A caller may add independently proven archived rows afterwards;
 // those rows must not make an older live worker look superseded.
 func taskAgentsSettledCurrent(t Todo, agents []proto.Session, gone map[[2]string]bool) bool {
-	expected := 0
-	for _, a := range t.Agents {
-		if a.ReleasedAt == nil && a.DismissedAt == nil && !gone[[2]string{a.MachineID, a.SessionID}] {
-			expected++
-		}
-	}
-	agents = currentTaskAgents(agents, gone)
-	if expected == 0 || len(agents) != expected {
-		return false
-	}
-	for _, c := range agents {
-		if !taskAgentSettledIn(t, agents, c) {
-			return false
-		}
-	}
-	return true
+	return taskapp.TaskAgentsSettledCurrent(len(t.Agents), func(i int) (string, string, bool) {
+		a := t.Agents[i]
+		return a.MachineID, a.SessionID, a.active()
+	}, agents, gone, func(cur []proto.Session, c proto.Session) bool { return taskAgentSettledIn(t, cur, c) })
 }
 
 // taskAgentSettledIn is taskAgentSettled for c, one of task t's current agents (agents, without the superseded ones):
@@ -142,21 +120,10 @@ func stoppedOnPerson(c proto.Session) bool {
 // take the triage's state only with the next publish (publishSoon), and the triage settles such a turn at once
 // (triageTurn, #14899). Every other row stays as listed.
 func (s *Service) withPersonWait(agents []proto.Session) []proto.Session {
-	for i, c := range agents {
-		if !backgroundRunning(c) || stoppedOnPerson(c) {
-			continue
-		}
-		if e, ok := s.workEntry([2]string{c.MachineID, c.SessionID}); ok && sameTurn(c, e.TurnAt) {
-			w := e.Work
-			if w.TurnAt.IsZero() {
-				w.TurnAt = e.TurnAt
-			}
-			if c.Work = &w; stoppedOnPerson(c) {
-				agents[i] = c
-			}
-		}
-	}
-	return agents
+	return taskapp.WithPersonWait(agents, stoppedOnPerson, sameTurn, func(m, id string) (proto.WorkState, time.Time, bool) {
+		e, ok := s.workEntry([2]string{m, id})
+		return e.Work, e.TurnAt, ok
+	})
 }
 
 func taskReportedDone(t Todo, c proto.Session) (time.Time, bool) {
@@ -203,17 +170,13 @@ func (s *Service) taskWorkCurrent(id string, work time.Time) bool {
 // Model calls and transcript reads can outlive a turn. Check both the observed
 // turn and fresh runtime state before applying their result, including review state.
 func (s *Service) taskCompletionCurrent(ctx context.Context, t Todo, work time.Time) bool {
-	current, ok := s.todoNow(t.ID)
-	if !ok || current.DoneAt != nil || current.Title != t.Title || current.Notes != t.Notes || autoDoneSkip(current, work, true) != "" || !s.taskWorkCurrent(t.ID, work) {
+	cur, ok := s.todoNow(t.ID)
+	if !ok || cur.DoneAt != nil || cur.Title != t.Title || cur.Notes != t.Notes || autoDoneSkip(cur, work, true) != "" || !s.taskWorkCurrent(t.ID, work) ||
+		(cur.Supervision == nil) != (t.Supervision == nil) ||
+		cur.Supervision != nil && (!slices.Equal(cur.Supervision.DoneWhen, t.Supervision.DoneWhen) || cur.Supervision.Round != t.Supervision.Round) {
 		return false
 	}
-	if (current.Supervision == nil) != (t.Supervision == nil) {
-		return false
-	}
-	if current.Supervision != nil && (!slices.Equal(current.Supervision.DoneWhen, t.Supervision.DoneWhen) || current.Supervision.Round != t.Supervision.Round) {
-		return false
-	}
-	return s.taskRuntimeSettled(ctx, current) && s.taskWorkCurrent(t.ID, work)
+	return s.taskRuntimeSettled(ctx, cur) && s.taskWorkCurrent(t.ID, work)
 }
 
 func (s *Service) taskRuntimeSettled(ctx context.Context, t Todo) bool {
@@ -240,21 +203,9 @@ func activeUnsupersededAgents(t Todo, gone map[[2]string]bool) []TodoAgent {
 func taskSettleHolders(t Todo, agents []proto.Session, proven map[[2]string]bool, unreachable map[string]bool) string {
 	gone := supersededAgents(t, agents)
 	active, cur := activeUnsupersededAgents(t, gone), currentTaskAgents(agents, gone)
-	return taskapp.FormatSettleHolders(len(active), func(i int) (string, string, string, bool, bool, bool, proto.Session) {
-		a := active[i]
-		if unreachable[a.MachineID] {
-			return a.MachineID, a.SessionID, a.Title, false, true, false, proto.Session{}
-		}
-		c, ok := taskapp.FindListedMachineSession(cur, a.MachineID, a.SessionID)
-		if !ok {
-			return a.MachineID, a.SessionID, a.Title, false, false, false, proto.Session{}
-		}
-		check := c
-		if proven[[2]string{c.MachineID, c.SessionID}] && (check.Status == proto.StatusUnknown || taskapp.ProvenStoppedRow(check)) {
-			check.Status = proto.StatusIdle
-		}
-		return a.MachineID, a.SessionID, a.Title, true, false, taskAgentSettledIn(t, cur, check), c
-	})
+	return taskapp.FormatTaskSettleHolders(len(active), func(i int) (string, string, string) {
+		return active[i].MachineID, active[i].SessionID, active[i].Title
+	}, cur, proven, unreachable, func(rows []proto.Session, c proto.Session) bool { return taskAgentSettledIn(t, rows, c) })
 }
 
 // Review may answer a stranded round only while the same links and work
@@ -284,16 +235,31 @@ func (s *Service) resumedReview(ctx context.Context, t Todo) (stillStopped func(
 			return limitTakenUp(c, time.Now()) || transientRateLimited(c) || s.endHeld(ctx, c.MachineID, c.SessionID)
 		})
 	if check == nil {
-		return nil, true
+		return resumedNoNewWork(ctx, s, t)
 	}
-	current := func() bool {
-		cur, ok := s.todoNow(t.ID)
-		return ok && cur.Supervision != nil && cur.Supervision.ResumedAt != nil && cur.Supervision.ResumedAt.Equal(at) &&
-			slices.Equal(active, activeUnsupersededAgents(cur, nil)) && s.archiveMark() == mark &&
-			!s.taskStartInFlight(t.ID) && !s.tasks.turns.settling(t.ID) &&
-			s.taskWorkCurrent(t.ID, at.Add(time.Microsecond-time.Nanosecond)) && check()
-	}
+	current := func() bool { return resumedReviewStillCurrent(s, t.ID, at, active, mark, false) && check() }
 	return current, !current()
+}
+
+func resumedReviewStillCurrent(s *Service, id string, at time.Time, active []TodoAgent, mark uint64, strict bool) bool {
+	cur, ok := s.todoNow(id)
+	if !ok || cur.Supervision == nil || cur.Supervision.ResumedAt == nil || !cur.Supervision.ResumedAt.Equal(at) ||
+		!slices.Equal(active, activeUnsupersededAgents(cur, nil)) || s.archiveMark() != mark ||
+		s.taskStartInFlight(id) || s.tasks.turns.settling(id) ||
+		!s.taskWorkCurrent(id, at.Add(time.Microsecond-time.Nanosecond)) {
+		return false
+	}
+	if !strict {
+		return true
+	}
+	_, _, curLastRev := supervisionTimes(cur.Supervision)
+	curExtra, curTimer := resumedSendAndTimerState(s, cur)
+	curHeard, _ := s.turnStartHeard(id)
+	curUnconf := false
+	roundbind.RunLocked(&s.tasks.turns.mu, func() { _, curUnconf = s.tasks.turns.doc.UnconfirmedStart[id] })
+	return cur.DoneAt == nil && !cur.Cancelled() && !curHeard && !curTimer && !curUnconf &&
+		(cur.Supervision.AutoReview == nil || cur.Supervision.AutoReview.State != autoRunning) &&
+		!roundbind.LastSendAfterReview(cur.Supervision.FollowedUpAt, curLastRev, curExtra...).After(at)
 }
 
 func (s *Service) resumedAcceptError(ctx context.Context, t Todo) error {

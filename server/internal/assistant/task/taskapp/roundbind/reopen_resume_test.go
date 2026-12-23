@@ -3,6 +3,7 @@ package roundbind
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -829,5 +830,106 @@ func TestProofCacheLifecycle(t *testing.T) {
 	pc.InvalidateMachine("box")
 	if pc.Gen("box") != gen+1 || pc.HasRows() || pc.ResumedSeen("todo_1", conn, row, conn, gen) {
 		t.Fatal("InvalidateMachine must bump generation and drop proofs")
+	}
+}
+
+func TestUnlistedIndicesMatchesSessionAliases(t *testing.T) {
+	row := proto.Session{MachineID: "box", SessionID: "canonical-1"}
+	row.SetAliases([]string{"pane-1"})
+	active := [][2]string{{"box", "pane-1"}, {"box", "missing-2"}}
+	got := UnlistedIndices(len(active), func(i int) (string, string) { return active[i][0], active[i][1] }, []proto.Session{row})
+	if len(got) != 1 || got[0] != 1 {
+		t.Fatalf("UnlistedIndices = %v, want [1]", got)
+	}
+}
+
+func TestResumedTurnHasNoNewWork(t *testing.T) {
+	tDone := time.Date(2026, 12, 20, 11, 31, 24, 0, time.UTC)
+	tJudged := tDone.Add(5 * time.Second)
+	tReview := tDone.Add(2*time.Minute + 17*time.Second)
+	tResumed := tDone.Add(11*time.Minute + 57*time.Second)
+
+	closedItems := []proto.Item{
+		{ID: "u1", Role: "user", Kind: proto.KindText, Text: "Do work", TS: tDone.Add(-2 * time.Minute)},
+		{ID: "a1", Role: "assistant", Kind: proto.KindText, Text: "Done.", TS: tDone.Add(-time.Second)},
+		{ID: "turn-1#turn_duration", Role: "system", Kind: "turn_duration", TS: tDone,
+			TurnDuration: &proto.TurnDuration{DurationMS: 1000, Source: "agy_turn_end"}},
+	}
+	withCompact := append(slices.Clone(closedItems), proto.Item{
+		ID: "c1", Role: "system", Kind: proto.KindNotice, Text: transcript.CompactedNotice, TS: tResumed,
+	})
+	openItems := append(slices.Clone(closedItems), proto.Item{
+		ID: "u2", Role: "user", Kind: proto.KindText, Text: "One more thing", TS: tResumed.Add(time.Second),
+	})
+
+	// PriorRoundBoundary ignores reviews at/after resumedAt.
+	if got := PriorRoundBoundary(tResumed, tJudged, 2, func(i int) time.Time {
+		return []time.Time{tReview, tResumed.Add(time.Minute)}[i]
+	}); !got.Equal(tReview) {
+		t.Fatalf("PriorRoundBoundary = %v, want %v", got, tReview)
+	}
+
+	// UnjudgedResumedLedger flags unjudged resumed/post-boundary turns, not pre-review old turns.
+	if !UnjudgedResumedLedger(tResumed, tReview, true, true, false, tResumed, tResumed.Add(time.Second), 0, false) {
+		t.Fatal("unjudged resumed turn must be flagged")
+	}
+	if !UnjudgedResumedLedger(tResumed, tReview, true, true, false, tDone, tReview.Add(time.Second), 1, false) {
+		t.Fatal("unjudged post-review turn must be flagged")
+	}
+	if UnjudgedResumedLedger(tResumed, tReview, true, true, false, tDone.Add(-time.Minute), tDone, 1, false) {
+		t.Fatal("pre-review failed-judge turn already answered by prior review must not be flagged as unjudged resumed round")
+	}
+
+	// 1. Clean ledger match (including trailing compaction notice at resumedAt).
+	if !ResumedTurnHasNoNewWork(tResumed, nil, tReview, tJudged, false, time.Time{},
+		true, true, true, "turn-1#turn_duration", tDone, false, false, withCompact,
+		true, false, true, false, "turn-1#turn_duration", tDone, true, tJudged, false, RoundStart{}, time.Time{}) {
+		t.Fatal("clean ledger match with trailing compaction notice must prove no new work")
+	}
+
+	// 2. Empty ledger + zero check + prior review boundary before resumedAt.
+	if !ResumedTurnHasNoNewWork(tResumed, nil, tReview, time.Time{}, false, time.Time{},
+		true, true, true, "turn-1#turn_duration", tDone, false, false, closedItems,
+		false, false, false, false, "", time.Time{}, false, time.Time{}, false, RoundStart{}, time.Time{}) {
+		t.Fatal("pre-review closed turn with no conflicting ledger must prove no new work")
+	}
+
+	// 3. Refuses when no prior boundary, no ledger match, and no round base exist.
+	if ResumedTurnHasNoNewWork(tResumed, nil, time.Time{}, time.Time{}, false, time.Time{},
+		true, true, true, "turn-1#turn_duration", tDone, false, false, closedItems,
+		false, false, false, false, "", time.Time{}, false, time.Time{}, false, RoundStart{}, time.Time{}) {
+		t.Fatal("unreviewed, unjudged task without prior boundary must refuse")
+	}
+
+	// 4. Refuses on new turn at/after resumedAt, open turn, awaiting answer, interrupted turn, or ledger/round-base mismatch.
+	if ResumedTurnHasNoNewWork(tResumed, nil, tReview, tJudged, false, time.Time{},
+		true, true, true, "turn-2#turn_duration", tResumed.Add(time.Second), false, false, closedItems,
+		true, false, true, false, "turn-1#turn_duration", tDone, true, tJudged, false, RoundStart{}, time.Time{}) {
+		t.Fatal("new closed turn after resumedAt must refuse")
+	}
+	if ResumedTurnHasNoNewWork(tResumed, nil, tReview, tJudged, false, time.Time{},
+		true, true, true, "turn-2#turn_duration", tResumed.Add(-500*time.Millisecond), false, false, closedItems,
+		true, false, true, false, "turn-1#turn_duration", tDone, true, tJudged, false, RoundStart{}, time.Time{}) {
+		t.Fatal("different turn key with slow clock must refuse")
+	}
+	if ResumedTurnHasNoNewWork(tResumed, nil, tReview, tJudged, false, time.Time{},
+		true, true, true, "turn-1#turn_duration", tDone, false, false, openItems,
+		true, false, true, false, "turn-1#turn_duration", tDone, true, tJudged, false, RoundStart{}, time.Time{}) {
+		t.Fatal("open turn after closed turn must refuse")
+	}
+	if ResumedTurnHasNoNewWork(tResumed, nil, tReview, tJudged, false, time.Time{},
+		true, true, true, "turn-1#turn_duration", tDone, false, true, closedItems,
+		true, false, true, false, "turn-1#turn_duration", tDone, true, tJudged, false, RoundStart{}, time.Time{}) {
+		t.Fatal("interrupted turn must refuse")
+	}
+	if ResumedTurnHasNoNewWork(tResumed, nil, tReview, tJudged, false, time.Time{},
+		true, false, true, "reply:a1", tDone, false, false, closedItems[:2],
+		false, false, false, false, "", time.Time{}, false, time.Time{}, false, RoundStart{}, time.Time{}) {
+		t.Fatal("native-end runtime without turn_duration and without ledger match must refuse")
+	}
+	if ResumedTurnHasNoNewWork(tResumed, nil, tReview, tJudged, false, time.Time{},
+		true, true, true, "turn-2#turn_duration", tDone, false, false, closedItems,
+		false, false, false, false, "", time.Time{}, false, time.Time{}, false, RoundStart{end: "turn-2#turn_duration", base: "turn-1#turn_duration", known: true}, tReview) {
+		t.Fatal("roundStart.Counts() must refuse")
 	}
 }
