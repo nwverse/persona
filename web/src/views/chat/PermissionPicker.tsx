@@ -11,7 +11,7 @@ import { ComposerLayout } from "../shell/chat/composer-layout/host";
 import { bypassNote, leavePlanTo, modeConfirmation, modeMenuItems, permissionModeLook } from "../../lib/header-mode";
 import { stoppedClaudeModes } from "../../lib/model-switch";
 import { onPermissionPicker } from "../../lib/permissions-command";
-import { BYPASS_MODE, bypassWarning, listedModeNow, sessionModeOption, listedModesOf, nativeCodexModes, modeTitle, permissionMode } from "../../lib/session-actions";
+import { BYPASS_MODE, bypassWarning, listedModeNow, sessionModeOption, listedModesOf, nativeCodexModes, modeTitle, olderCodexNode, permissionMode } from "../../lib/session-actions";
 import type { Session } from "../../lib/types";
 import { cx, Menu, useMenu } from "../../ui/atoms";
 import { askConfirm } from "../../ui/confirm";
@@ -91,7 +91,7 @@ export const PermissionPicker = memo(function PermissionPicker({ session, assist
   const button = useRef<HTMLButtonElement>(null);
   const openAt = useRef(menu.openAt);
   openAt.current = menu.openAt;
-  const unavailable = native && !listed ? t("chat-sessiondialogs.permission_unavailable") : undefined;
+  const unavailable = native && !listed ? t(olderCodexNode(session) ? "chat-sessiondialogs.permission_after_turn" : "chat-sessiondialogs.permission_unavailable") : undefined;
   // Losing the advertised modes while the picker is open also revokes its keyboard entry.
   useEffect(() => {
     if (unavailable && menu.anchor) menu.close();
@@ -104,7 +104,7 @@ export const PermissionPicker = memo(function PermissionPicker({ session, assist
   // A mode not known yet (Claude Code's before its first prompt, which can still be changed) is named by no value: just
   // "Permission mode", as on iOS (#5756, #5596), never a mode the agent may not have.
   const own = listed && mode ? sessionModeOption(mode, session) : undefined;
-  const label = own ? own.title : mode ? modeTitle(mode) : t(native ? "chat-sessiondialogs.permission_unknown" : "chat-sessiondialogs.permission_mode");
+  const label = own ? own.title : mode ? modeTitle(mode) : t(native && !olderCodexNode(session) ? "chat-sessiondialogs.permission_unknown" : "chat-sessiondialogs.permission_mode");
   // a restart into Full access waits for the turn to end: the chip says so on hover, the mode shown is the one it runs in
   const status = permissionStatus(session, label);
   const tip = session.bypass_pending ? bypassNote(session, assistant) : own && mode !== BYPASS_MODE ? own.detail : modeTip(mode);
