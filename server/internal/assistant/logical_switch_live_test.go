@@ -264,8 +264,7 @@ func TestLogicalSwitchHandoffPreviousSession(t *testing.T) {
 			if !strings.Contains(text, "Earlier work") || !strings.Contains(text, "fake recent turn") || !strings.HasSuffix(strings.TrimSpace(text), "Continue") {
 				t.Fatal(text)
 			}
-			if strings.Contains(text, "Previous session ("+tc.engine+"): "+id) != (tc.target == "local") ||
-				strings.Contains(text, path) != (tc.target == "local" && tc.path != "") || strings.Contains(text, "Transcript:") != strings.Contains(text, path) {
+			if !strings.Contains(text, tc.engine+" · "+id) || strings.Contains(text, path) != (tc.target == "local" && tc.path != "") {
 				t.Fatal(text)
 			}
 		})
@@ -343,8 +342,10 @@ func TestLogicalPreparationCarriesCurrentDirectionNotes(t *testing.T) {
 					t.Fatalf("input did not reach the prepared target: %s (%v)", raw, err)
 				}
 				text := p["text"].(string)
-				wantSummary, wantReference := carry == assistantwire.SegmentCarrySummary && len(policies) == 0, carry != assistantwire.SegmentCarryNone && len(policies) == 0
-				if strings.Contains(text, "saved summary") != wantSummary || strings.Contains(text, "previous-thread") != wantReference || (!wantReference && text != "first" && text != "second") {
+				wantReference := carry != assistantwire.SegmentCarryNone && len(policies) == 0
+				if strings.Contains(text, "saved summary") != (wantReference && carry == assistantwire.SegmentCarrySummary) ||
+					strings.Contains(text, "previous-thread") != wantReference || strings.Contains(text, todo.ID) != wantReference ||
+					strings.Contains(text, "persona-work") != wantReference || (!wantReference && text != "first" && text != "second") {
 					t.Fatalf("unexpected handoff: %s", text)
 				}
 				policies = append(policies, p["supervision_instructions"].(string))
