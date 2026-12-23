@@ -345,7 +345,8 @@ test('isWssIpLiteralUrl, computeReconnectDelayMs, parseCliArgs, isHubRecordingAl
   });
   assert.equal(isHubRecordingAllowed(['modules', 'module.recording']), true);
   assert.equal(isHubRecordingAllowed(['modules', 'module.voice']), false);
-  assert.equal(isHubRecordingAllowed(['file_upload']), true);
+  assert.equal(isHubRecordingAllowed(['file_upload']), false);
+  assert.equal(isHubRecordingAllowed([]), false);
 
   assert.throws(() => loadBridgeConfig({}), /Missing required configuration/);
   const defaultCfg = loadBridgeConfig({
@@ -493,7 +494,7 @@ test('handleOpenClawRpc handles bare JSON-RPC status, todos, water, agent task, 
     }, hubClient, (f) => waterOut.push(f));
     assert.equal(waterOut[0].result.status.message.parts[0].text, 'Logged 350 ml. Today: 850 / 2000 ml.');
     for (const req of hub.requests.filter((r) => r.url !== '/api/v1/health')) {
-      assert.equal(req.protocol, '2');
+      assert.equal(req.protocol, '3');
       assert.equal(req.minHub, '1');
     }
     const waterPost = hub.requests.find((r) => r.url.includes('/health/intake') && r.method === 'POST');

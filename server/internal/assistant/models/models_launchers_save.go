@@ -109,6 +109,16 @@ func (in *LauncherInput) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
+// hasManagedPayload reports whether the decoded PUT body carries any managed-provider field beyond
+// Name and DefaultPermissionMode, so legacy Cursor PUT requests carrying only removed fields
+// (such as assistant_enabled) can be ignored cleanly without treating them as managed-provider edits.
+func (in LauncherInput) hasManagedPayload() bool {
+	in.Name = ""
+	in.DefaultPermissionMode = nil
+	in.modelsNamed = nil
+	return !reflect.ValueOf(in).IsZero()
+}
+
 // checkEffort: a thinking level Claude Code takes (CLAUDE_CODE_EFFORT_LEVEL), or none. whose is the error's key
 // (err_effort_<whose>: default, model, model_default), model the model it names.
 func checkEffort(whose, model, e string) error {
@@ -614,8 +624,11 @@ func (c *Component) SaveLauncher(ctx context.Context, in LauncherInput, old *Sto
 	if err != nil {
 		return StoredLauncher{}, err
 	}
-	if old != nil && (in.Models != nil && !reflect.DeepEqual(old.Models, l.Models) || gatewayDiscoveryConnection(*old) != gatewayDiscoveryConnection(l) || !slices.Equal(keys, newKeys)) {
-		// An explicit catalog edit or a connection change starts from the snapshot the user just saved.
+	if old != nil && (in.Models != nil && !reflect.DeepEqual(old.Models, l.Models) ||
+		savedSlotChangedUnlisted(*old, l) ||
+		gatewayDiscoveryConnection(*old) != gatewayDiscoveryConnection(l) || !slices.Equal(keys, newKeys)) {
+		// An explicit catalog edit, a newly configured slot model absent from the stale catalog,
+		// or a connection change starts from the snapshot the user just saved.
 		l.GatewayCatalog = nil
 	}
 	l.APIKey, l.Headers, l.HasHeaders, l.Env, l.HasEnv = "", "", false, "", false // only ever stored sealed
@@ -652,6 +665,34 @@ func (c *Component) SaveLauncher(ctx context.Context, in LauncherInput, old *Sto
 		c.ProfileEvent(ctx, migrated.active)
 	}
 	return l, nil
+}
+
+// savedSlotChangedUnlisted reports whether a save moved any configured model slot to a new model ID that
+// old's cached gateway catalog does not list, so a stale snapshot never blocks a newly deployed gateway model.
+func savedSlotChangedUnlisted(old, next StoredLauncher) bool {
+	if old.GatewayCatalog == nil || len(old.GatewayCatalog.Models) == 0 {
+		return false
+	}
+	pairs := [][2]string{
+		{old.Model, next.Model},
+		{old.SmallModel, next.SmallModel},
+		{old.SubagentModel, next.SubagentModel},
+		{old.CustomModel, next.CustomModel},
+		{old.OpusModel, next.OpusModel},
+		{old.SonnetModel, next.SonnetModel},
+		{old.HaikuModel, next.HaikuModel},
+		{old.FableModel, next.FableModel},
+	}
+	for _, p := range pairs {
+		after := strings.TrimSpace(p[1])
+		if after == "" || after == strings.TrimSpace(p[0]) {
+			continue
+		}
+		if _, unlisted := UnlistedGatewayModel(old, after); unlisted {
+			return true
+		}
+	}
+	return false
 }
 
 // storeManagedLaunchers commits the complete raw snapshot under models.mu and publishes it when its

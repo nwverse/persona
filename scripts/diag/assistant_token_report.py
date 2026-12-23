@@ -94,9 +94,13 @@ def first_record(path):
     return {}
 
 
+def codex_home():
+    return os.path.expanduser(os.environ.get("CODEX_HOME") or "~/.codex")
+
+
 def default_codex_files():
     """Select the assistant's rollouts by their recorded working directory, never all Codex sessions."""
-    home = os.path.expanduser(os.environ.get("CODEX_HOME", "~/.codex"))
+    home = codex_home()
     assistant = os.path.realpath(os.path.expanduser("~/.persona/assistant"))
     for directory in ("sessions", "archived_sessions"):
         for path in jsonl_files(os.path.join(home, directory), "rollout-*.jsonl"):
@@ -497,6 +501,9 @@ def main(argv=None):
     ap.add_argument("--request-breakdown", action="store_true",
                     help="include local source byte inventories and explicit request exports; unknowns are not zero")
     args = ap.parse_args(argv)
+    for position, path in enumerate(args.paths, start=1):
+        if not (os.path.isfile(path) or os.path.isdir(path)):
+            ap.error(f"input {position} must be an existing transcript file or directory")
     try:
         r = Report(args.since, request_breakdown=args.request_breakdown)
     except ValueError as error:
