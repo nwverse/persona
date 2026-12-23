@@ -17,7 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
-const semanticSearchTimeout = 350 * time.Millisecond
+const semanticSearchTimeout = 1500 * time.Millisecond
 const semanticSearchMaxBytes = 3072
 
 type memoryPersonalKey struct{}
@@ -86,7 +86,7 @@ func (c *Component) searchRecall(ctx context.Context, e *kb.Engine, query, kind 
 	var out []assistantwire.KBSemanticMatch
 	for _, picked := range selected {
 		entry, ok := byID[picked.ID()]
-		if !ok || !kb.SearchPathMatches(entry.SourceRef(), kind, messages) || !searchSourceNotSensitive(e, entry.SourceRef()) {
+		if !ok || !searchSourceMatches(entry.SourceRef(), kind, messages) || !searchSourceNotSensitive(e, entry.SourceRef()) {
 			continue
 		}
 		match := assistantwire.KBSemanticMatch{Engine: picked.Extension(), ID: proto.AssistantEntryID(picked.ID()), Text: picked.Text()}
@@ -106,6 +106,42 @@ func (c *Component) searchRecall(ctx context.Context, e *kb.Engine, query, kind 
 		}
 	}
 	return out
+}
+
+func searchSourceMatches(ref, kind string, messages bool) bool {
+	if kb.SearchPathMatches(ref, kind, messages) {
+		return true
+	}
+	// Hindsight cites durable documents instead of the KB archive path. Keep opaque refs bounded and
+	// conservative because they cannot prove a requested kind or message scope on their own.
+	return hindsightSourceMatches(ref, kind, messages)
+}
+
+func hindsightSourceMatches(ref, kind string, messages bool) bool {
+	if strings.HasPrefix(ref, "doc-") {
+		return kind == "" && messages && isHexDigest(ref[len("doc-"):])
+	}
+	parts := strings.SplitN(ref, ":", 3)
+	if len(parts) != 3 || parts[0] != "kb-backfill" || !assistantwire.KBEntityKind(parts[1]).Valid() {
+		return false
+	}
+	if (kind != "" && parts[1] != kind) || (!messages && parts[1] == "chats") {
+		return false
+	}
+	tail := strings.TrimSpace(parts[2])
+	return tail != "" && !strings.ContainsAny(tail, `/\\`) && !strings.Contains(tail, "..")
+}
+
+func isHexDigest(value string) bool {
+	if len(value) != 64 {
+		return false
+	}
+	for _, r := range value {
+		if !(r >= '0' && r <= '9' || r >= 'a' && r <= 'f' || r >= 'A' && r <= 'F') {
+			return false
+		}
+	}
+	return true
 }
 
 func normalizeSearchText(text string) string {
