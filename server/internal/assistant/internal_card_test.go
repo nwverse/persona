@@ -1186,6 +1186,13 @@ func TestAnswerTakenByTheCallIsNotReleased(t *testing.T) {
 	e.returned(got)
 }
 
+// relistChannels has s read the channel list again, not from its few seconds' cache.
+func relistChannels(s *Service) {
+	s.chans.mu.Lock()
+	s.chans.list = nil
+	s.chans.mu.Unlock()
+}
+
 // A mention channel sits in other people's chats. A message there that does not say it is the owner's neither answers a
 // card nor runs a command, as it starts no turn; the owner's own does.
 func TestMentionChannelMessageWithoutOwnerAnswersNoCard(t *testing.T) {
