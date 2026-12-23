@@ -1576,16 +1576,7 @@ func (c *Component) editPick(ctx context.Context, sid, machine, change string, i
 	}
 	if !ok {
 		if row, known := c.host.Session(ctx, machine, sid); known && row.Launcher != "" {
-			prev.Launcher, prev.Model, prev.Effort = row.Launcher, row.Model, row.Effort
-			if row.RequestedModel != nil {
-				prev.Model = *row.RequestedModel
-			}
-			if !proto.ValidModelID(prev.Model) {
-				prev.Model = ""
-			}
-			if row.PendingEffort != nil && !row.EffortChangeFailed {
-				prev.Effort = *row.PendingEffort
-			}
+			prev = sessionPick(row)
 		} else if c.host.Settings(ctx).main == sid {
 			l, spec := c.chatDefault(ctx, c.ExecDecl(WithLauncherPurpose(ctx, "assistant")), machine, nil)
 			prev.Launcher, prev.Model, prev.Effort, prev.Runtime, prev.Channel = l, spec.Model, spec.Effort, spec.Runtime, spec.Channel
@@ -1609,4 +1600,67 @@ func claudePickEffortSupported(model, effort string) bool {
 	}
 	row, ok := CatalogModel(model)
 	return !ok || row.InheritedFrom != "" || !row.NoEffort && (len(row.Efforts) == 0 || slices.Contains(row.Efforts, effort))
+}
+
+// InheritSendModel merges a conversation's current execution into a message
+// with no explicit launcher. A true second result leaves the turn entirely to
+// its runtime or handoff, without applying a launcher default.
+func (c *Component) InheritSendModel(ctx context.Context, machine string, def *Default, row proto.Session, p map[string]any, followsSetting, handedOff bool) (launcher string, inherited bool, err error) {
+	if row.SourceKind == proto.SourceRuntime {
+		// Keep runtime inheritance unless Main chat has a binding of its own or
+		// its inherited binding configures this launcher with a model or effort.
+		if p["is_main"] != true || handedOff {
+			return "", true, nil
+		}
+		record, err := c.ModelRecord(ctx, PurposeMain)
+		if err != nil {
+			return "", false, err
+		}
+		if record.Binding == (assistantwire.ModelBinding{}) {
+			resolved, err := c.ResolveModel(ctx, PurposeMain)
+			if err != nil {
+				return "", false, err
+			}
+			if row.Launcher == "" || resolved.Provider != LauncherProvider(row.Launcher) || (resolved.Model == "" && resolved.Effort == "") {
+				return "", true, nil
+			}
+		}
+	}
+	if followsSetting && !c.DefaultLeavesProfile(ctx, machine, def, row.Launcher) {
+		return "", false, nil
+	}
+	if row.Launcher != "" {
+		p["launcher"] = row.Launcher
+	} else if handedOff {
+		return "", true, nil
+	}
+	current := sessionPick(row)
+	if _, asked := p["model"]; !asked && current.Model != "" {
+		p["model"] = current.Model
+	}
+	if e, _ := p["effort"].(string); strings.TrimSpace(e) == "" {
+		if row.PendingEffort != nil && !row.EffortChangeFailed {
+			p["effort"] = current.Effort
+		} else if effort := strings.TrimSpace(current.Effort); effort != "" {
+			p["effort"] = effort
+		}
+	}
+	return row.Launcher, false, nil
+}
+
+// sessionPick is the common baseline for the first field edit and a follow-up
+// without a stored pick. A queued effort supersedes the old active effort.
+func sessionPick(row proto.Session) ModelPick {
+	model := row.Model
+	if row.RequestedModel != nil {
+		model = *row.RequestedModel
+	}
+	if !proto.ValidModelID(model) {
+		model = ""
+	}
+	effort := row.Effort
+	if row.PendingEffort != nil && !row.EffortChangeFailed {
+		effort = *row.PendingEffort
+	}
+	return ModelPick{Launcher: row.Launcher, Model: model, Effort: effort}
 }

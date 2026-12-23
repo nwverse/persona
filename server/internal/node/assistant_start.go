@@ -21,6 +21,7 @@ import (
 	"github.com/nwverse/persona/server/internal/compat"
 	"github.com/nwverse/persona/server/internal/extension/sandbox"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
@@ -907,4 +908,29 @@ func (n *Node) watchClaudeExit(p *assistantProc, cmd *exec.Cmd, cacheProxy assis
 	o.recordAssistantExitError(id, p, waitErr)
 	o.emitDelta(id, "")
 	o.notifySessions()
+}
+
+const assistantEffortEnv = "CLAUDE_CODE_EFFORT_LEVEL"
+
+// The shell default is removed from our child. Do not change managed, project,
+// profile or launcher settings; refuse a choice that cannot take effect there.
+func (n *Node) fixedAssistantEffort(cwd, configPath, settings string, c assistantCompaction) string {
+	var probe Probe
+	if c.probe != nil {
+		probe = *c.probe
+	}
+	layers, _ := claudeEnvLayers(probe, settings, configPath, cwd, n.home)
+	for _, layer := range layers {
+		if v, ok := layer[assistantEffortEnv]; ok {
+			return v
+		}
+	}
+	return ""
+}
+
+func checkFixedAssistantEffort(fixed, want string) error {
+	if fixed != "" && want != "" && fixed != want {
+		return i18n.Err("assistant-models.err_effort_unsupported")
+	}
+	return nil
 }

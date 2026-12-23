@@ -6,6 +6,7 @@ import (
 	"io"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/agentexec/codex"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -80,17 +81,11 @@ func (c *codexConn) notification(method string, params json.RawMessage) {
 	c.startup.Observe(method, params)
 	n, p := c.p.ownerOr(c.n), c.p
 	var ev struct {
-		ThreadID string `json:"threadId"`
-		Settings struct {
-			codexPolicyReply
-			Effort        string          `json:"effort"`
-			SandboxPolicy json.RawMessage `json:"sandboxPolicy"`
-			Model         string          `json:"model"`
-			ServiceTier   json.RawMessage `json:"serviceTier"`
-		} `json:"threadSettings"`
-		TurnID string `json:"turnId"`
-		Delta  string `json:"delta"`
-		Turn   struct {
+		ThreadID string              `json:"threadId"`
+		Settings codex.SettingsEvent `json:"threadSettings"`
+		TurnID   string              `json:"turnId"`
+		Delta    string              `json:"delta"`
+		Turn     struct {
 			ID     string          `json:"id"`
 			Status string          `json:"status"`
 			Error  json.RawMessage `json:"error"`
@@ -148,24 +143,22 @@ func (c *codexConn) notification(method string, params json.RawMessage) {
 		c.mu.Lock()
 		if ev.ThreadID != "" && ev.ThreadID == c.threadID {
 			c.policy = nodekit.CodexPolicy{}
-			c.permissionControl = false
-			c.permissions.observe(codexPolicyReply{}, nil)
+			c.permissions.Invalidate()
 		}
 		c.mu.Unlock()
 		n.notifyCodex()
 	case "thread/settings/updated":
 		c.mu.Lock()
 		// An out-of-band policy change invalidates the thread acknowledgement.
-		hasAny := ev.Settings.ApprovalPolicy != nil || ev.Settings.SandboxPolicy != nil || ev.Settings.Sandbox != nil || ev.Settings.Permissions != nil || ev.Settings.Profile != nil || ev.Settings.Reviewer != ""
-		if hasAny {
+		if ev.Settings.HasPolicy() {
 			c.policy = nodekit.CodexPolicy{}
 			if ev.ThreadID != "" && ev.ThreadID == c.threadID {
-				c.permissions.settings(ev.Settings.codexPolicyReply, ev.Settings.SandboxPolicy)
-				c.configuredEffort = ev.Settings.Effort
+				c.permissions.ApplySettings(ev.Settings)
+				c.configuredEffort = ev.Settings.Effort()
 			}
 		}
-		c.speedModel = firstNonEmpty(ev.Settings.Model, c.speedModel)
-		if tier := codexServiceTier(ev.Settings.ServiceTier); tier != "" {
+		c.speedModel = ev.Settings.ModelOr(c.speedModel)
+		if tier := codexServiceTier(ev.Settings.ServiceTier()); tier != "" {
 			c.serviceTier = tier
 			c.serviceTierRevision++
 		}

@@ -523,7 +523,7 @@ func (n *Node) dropGoneRestart(id string) bool {
 
 // modeRestartRow marks a row whose agent waits for a restart in Allow All, and starts it once the row is idle.
 func (n *Node) modeRestartRow(s *proto.Session) {
-	n.terminalPermissionRow(s)
+	n.terminalEdits().ProjectPermission(s)
 	mode := n.switches().restartMode(s.SessionID)
 	if mode == "" {
 		return
@@ -580,8 +580,8 @@ func (n *Node) runModeRestart(ctx context.Context, id, mode string) error {
 		}
 	}
 	defer n.switches().modesInput.Take(id)()
-	n.applyTerminalEffort(ctx, id)
-	if c := n.switches().effortChange(id); c.target != "" && !c.failed {
+	n.terminalEdits().ApplyTerminalEffort(ctx, id)
+	if c := n.switches().EffortChange(id); c.Target() != "" && !c.Failed() {
 		return errRestartLater
 	}
 	if err := n.restartInputReady(ctx, id, pane); err != nil {
@@ -724,7 +724,7 @@ func (p modePort) SettleRestart(id, mode string, err error, now time.Time) bool 
 }
 
 func (p modePort) SetRestartFor(id, mode string, now time.Time, proc claude.LiveProc) {
-	p.n.dropTerminalPermission(id, mode)
+	p.n.terminalEdits().DropPermission(id, mode)
 	p.n.switches().setRestartFor(id, mode, now, liveClaudeProc{
 		pid:     proc.PID(),
 		start:   proc.Start(),
@@ -794,7 +794,7 @@ func (n *Node) restartInputReady(ctx context.Context, id, pane string) error {
 	if n.terminalAwaitingInput(id) || n.agentsListRefusal(id) != nil || n.isDriving(id) {
 		return errRestartLater
 	}
-	a, err := n.refreshQueuedModelAgent(ctx, id, pane)
+	a, err := n.terminalEdits().RefreshAgent(ctx, id, pane)
 	if err != nil || !modelAtRest(a.AgentStatus) {
 		return errRestartLater
 	}

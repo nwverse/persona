@@ -29,8 +29,8 @@ func (c *codexConn) speedRow(s *proto.Session) {
 		c.p.mu.Unlock()
 	}
 	c.mu.Lock()
-	mode, uncertain := c.permissions.current.mode(), c.permissions.uncertain
-	control := c.permissionControl && mode != "" && !c.closed
+	permissions := c.permissions
+	control := permissions.Supported() && permissions.Mode() != "" && !c.closed
 	s.ServiceTier = c.serviceTier
 	meta, known := c.models[firstNonEmpty(procModel, c.speedModel, s.Model)]
 	c.mu.Unlock()
@@ -41,12 +41,7 @@ func (c *codexConn) speedRow(s *proto.Session) {
 			if s.Capabilities == nil {
 				s.Capabilities = &proto.SessionCapabilities{Read: true, Send: true, Interrupt: true, Approve: true}
 			}
-			s.PermissionMode = mode
-			s.Capabilities.PermissionModes = proto.PermissionModeSetOf(proto.ModeDefault, proto.ModeBypass)
-			if uncertain {
-				s.PermissionMode = ""
-				s.Capabilities.PermissionModes = proto.PermissionModeSetOf(proto.ModeDefault)
-			}
+			permissions.Project(s, true)
 		}
 	}
 	s.ServiceTiers = codexSpeedChoices(meta.tiers)

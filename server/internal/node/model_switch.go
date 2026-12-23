@@ -3,7 +3,6 @@ package node
 import (
 	"cmp"
 	"context"
-	"errors"
 	"fmt"
 	"os"
 	"strings"
@@ -223,107 +222,26 @@ func (n *Node) setModel(ctx context.Context, id, model string, queued *queuedMod
 	} else {
 		record = ""
 	}
-	var before string
-	if queued != nil {
-		if before, err = n.queuedModelInputReady(ctx, id, pane, queued); err != nil {
-			return err
-		}
-	}
-	if queued != nil && queued.ConfirmationOffset != nil {
-		// The CLI asked the user about invalidating the prompt cache. Only
-		// fresh evidence from this command can advance the merged effort.
-		offset := *queued.ConfirmationOffset
-		recorded := false
-		if offset >= 0 {
-			recorded, _ = modelRecorded(record, offset, model)
-		}
-		if !recorded && modelswitch.ClassifyModelScreen(before, model, cmd, "", true, false) != modelswitch.PollConfirmed {
-			return modelOutcome("", model)
-		}
-		n.noteModel(id, model, from)
-		return nil
-	}
-	if err := n.prompt(ctx, pane, cmd); err != nil {
-		if r := deliveryRefusal(err); r != nil {
-			return r
-		}
-		return uncertain(err)
-	}
-	n.execution().Input().Typed(pane, cmd)
-	var last string
-	recorded, confirmed := false, false
-	for range 15 {
-		if ctx.Err() != nil {
-			break
-		}
-		if !sleepCtx(ctx, modelLook) {
-			break
-		}
-		if recorded, _ = modelRecorded(record, recordFrom, model); recorded {
-			break // Claude Code's own word, whatever the screen shows by now
-		}
-		s, err := n.readPane(ctx, pane, "visible", 60)
-		if err != nil {
-			if ctx.Err() != nil {
-				break
-			}
-			continue
-		}
-		if queued != nil && strings.Contains(s, "Switch model?") && strings.Contains(s, "Yes, switch to") && strings.Contains(s, "No, go back") {
-			if record == "" {
-				recordFrom = -1
-			}
-			queued.ConfirmationOffset = &recordFrom
-			return dialogRefusal(s)
-		}
-		switch modelswitch.ClassifyModelScreen(s, model, cmd, before, queued != nil, false) {
-		case modelswitch.PollPicker:
-			if n.terminalAwaitingInput(id) || terminalInputHeld(s) {
-				return dialogRefusal(s)
-			}
-			_ = n.sendKeys(ctx, pane, "esc")
-			return fmt.Errorf("Claude Code 打开了模型选择器而没有直接切换，已取消")
-		case modelswitch.PollConfirmed:
-			last, confirmed = s, true
-		case modelswitch.PollContinue:
-			last = s
-			if queued != nil {
-				continue
-			}
-		}
-		if confirmed {
-			break
-		}
-	}
-	if !recorded && !confirmed && ctx.Err() != nil {
-		if recorded, _ = modelRecorded(record, recordFrom, model); !recorded {
-			if record != "" {
-				// Typed, and Claude Code may yet run it: its record, when it comes, is taken up (takeAwaitedModel).
-				n.awaitModel(id, awaitedModel{Model: model, From: from, Path: record, Offset: recordFrom, Checked: recordFrom, At: time.Now()})
-			}
-			return ctx.Err()
-		}
-	}
-	if !recorded && !confirmed {
-		// A previous /model acknowledgement in scrollback is not evidence
-		// for a queued command that never appeared on the screen.
-		if queued != nil && (last == before || !strings.Contains(strings.Join(strings.Fields(last), " "), cmd)) {
-			last = ""
-		}
-		if err := modelOutcome(last, model); err != nil {
-			if errors.As(err, &modelUnconfirmed{}) && record != "" {
-				// Typed, and Claude Code may yet run it: its record, when it comes, is taken up (takeAwaitedModel).
-				n.awaitModel(id, awaitedModel{Model: model, From: from, Path: record, Offset: recordFrom, Checked: recordFrom, At: time.Now()})
-			}
-			return err
-		}
-	}
-	n.noteModel(id, model, from)
-	if queued == nil {
-		n.notifySessions()
-	}
-	return nil
+	return modelswitch.RunModelCommand(ctx, modelCommandPort{claudeSpeedDeps{n}}, id, pane, model, cmd, record, from, recordFrom, queued)
 }
+
+type modelCommandPort struct{ claudeSpeedDeps }
+
+func (p modelCommandPort) InputReady(ctx context.Context, id, pane string, q *queuedModel) (string, error) {
+	return p.n.terminalEdits().InputReady(ctx, id, pane, q)
+}
+
+func (p modelCommandPort) NoteModel(id, model, from string)      { p.n.noteModel(id, model, from) }
+func (p modelCommandPort) AwaitModel(id string, a awaitedModel)  { p.n.awaitModel(id, a) }
+func (p modelCommandPort) WaitForModel(ctx context.Context) bool { return sleepCtx(ctx, modelLook) }
+func (p modelCommandPort) DialogRefusal(text string) error       { return dialogRefusal(text) }
+func (p modelCommandPort) InputHeld(id, text string) bool {
+	return p.n.terminalAwaitingInput(id) || terminalInputHeld(text)
+}
+func (p modelCommandPort) Escape(ctx context.Context, pane string) error {
+	return p.n.sendKeys(ctx, pane, "esc")
+}
+func (p modelCommandPort) NotifySessions() { p.n.notifySessions() }
 
 // setModelAndModes applies a request of session.modes: the model first (the efforts a model takes depend on it),
 // then the mode and effort.
