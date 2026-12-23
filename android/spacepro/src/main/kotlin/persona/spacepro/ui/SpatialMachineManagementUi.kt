@@ -64,9 +64,9 @@ data class MachineManagementCallbacks(
     val onReconnect: (machineId: String, expectedManagerOwner: String?) -> Unit = { _, _ -> },
     val onDeploy: (machineId: String, expectedManagerOwner: String?) -> Unit = { _, _ -> },
     val onOpenRename: (machineId: String, expectedManagerOwner: String?) -> Unit = { _, _ -> },
-    val onUpdateRenameDraft: (machineId: String, draftName: String) -> Unit = { _, _ -> },
-    val onCloseRename: () -> Unit = {},
-    val onSubmitRename: (machineId: String, overrideName: String?) -> Unit = { _, _ -> },
+    val onUpdateRenameDraft: (machineId: String, draftName: String, draftToken: Long) -> Unit = { _, _, _ -> },
+    val onCloseRename: (draftToken: Long) -> Unit = {},
+    val onSubmitRename: (machineId: String, overrideName: String?, draftToken: Long) -> Unit = { _, _, _ -> },
     val onOpenRemoveConfirm: (machineId: String, expectedManagerOwner: String?) -> Unit = { _, _ -> },
     val onCloseRemoveConfirm: () -> Unit = {},
     val onConfirmRemove: (machineId: String, confirmToken: Long) -> Unit = { _, _ -> },
@@ -215,14 +215,21 @@ internal fun SpatialMachineManagementSection(
     val palette = LocalSpatialPalette.current
     val mid = machine.id
     val mm = state.machineManagement
-    val detail = mm.forMachine(mid)
+    val renderedOwner = SpatialMachineManagementModel.normalizeManagerOwner(machine.manager)
+    val rawDetail = mm.forMachine(mid)
+    val detail = if (rawDetail.ownerTracked && rawDetail.observedManagerOwner != renderedOwner) {
+        SpatialMachineDetailManagementState()
+    } else {
+        rawDetail
+    }
     val isDemo = state.workspaceMode == WorkspaceMode.Demo
     val managementAvailable = SpatialMachineManagementModel.isManagementAvailable(state.workspaceMode)
     val canRename = managementAvailable && SpatialMachineManagementModel.canRename(isDemo, state.hubFeatures)
     val canRemove = managementAvailable && SpatialMachineManagementModel.canRemove(isDemo, state.hubFeatures)
-    val activeRenameDraft = mm.renameDraft?.takeIf { it.machineId == mid }
-    val activeRemovePrompt = mm.removePrompt?.takeIf { it.machineId == mid }
-    val renderedOwner = SpatialMachineManagementModel.normalizeManagerOwner(machine.manager)
+    val activeRenameDraft = mm.renameDraft?.takeIf { it.machineId == mid && it.managerOwner == renderedOwner }
+    val activeRemovePrompt = mm.removePrompt?.takeIf {
+        it.machineId == mid && it.managerOwner == renderedOwner && it.displayName == machine.displayName
+    }
 
     LaunchedEffect(
         expanded,
@@ -248,7 +255,7 @@ internal fun SpatialMachineManagementSection(
 
     Column(
         modifier = modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapCozy),
+        verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
     ) {
         // Always surface active deploy status, deploy failure, or pending restart notice even while collapsed.
         if (machine.deploying || detail.deploying) {
@@ -352,7 +359,9 @@ internal fun SpatialMachineManagementSection(
             horizontalArrangement = Arrangement.spacedBy(
                 if (canRemove) SpatialTokens.DestructiveGap else SpatialTokens.GapMin,
             ),
-            verticalArrangement = Arrangement.spacedBy(SpatialTokens.GapMin),
+            verticalArrangement = Arrangement.spacedBy(
+                if (canRemove) SpatialTokens.DestructiveGap else SpatialTokens.GapMin,
+            ),
         ) {
             Button(
                 onClick = { callbacks.onReconnect(mid, renderedOwner) },
@@ -389,7 +398,11 @@ internal fun SpatialMachineManagementSection(
             if (canRename) {
                 Button(
                     onClick = {
-                        if (activeRenameDraft != null) callbacks.onCloseRename() else callbacks.onOpenRename(mid, renderedOwner)
+                        if (activeRenameDraft != null) {
+                            callbacks.onCloseRename(activeRenameDraft.draftToken)
+                        } else {
+                            callbacks.onOpenRename(mid, renderedOwner)
+                        }
                     },
                     enabled = !detail.removing && mm.renameDraft?.saving != true,
                     size = ButtonDefaults.Regular,
@@ -460,12 +473,13 @@ internal fun SpatialMachineManagementSection(
 
         // Inline Rename Form (gated by machine_rename)
         if (activeRenameDraft != null && canRename) {
+            val draftToken = activeRenameDraft.draftToken
             SpatialMachineRenamePanel(
                 draft = activeRenameDraft,
-                onChange = { callbacks.onUpdateRenameDraft(mid, it) },
-                onSave = { callbacks.onSubmitRename(mid, null) },
-                onResetToId = { callbacks.onSubmitRename(mid, "") },
-                onCancel = callbacks.onCloseRename,
+                onChange = { callbacks.onUpdateRenameDraft(mid, it, draftToken) },
+                onSave = { callbacks.onSubmitRename(mid, null, draftToken) },
+                onResetToId = { callbacks.onSubmitRename(mid, "", draftToken) },
+                onCancel = { callbacks.onCloseRename(draftToken) },
             )
         }
 
@@ -899,7 +913,7 @@ private fun SpatialMachineLauncherRow(
         ) {
             Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Text(
-                    text = launcher.title,
+                    text = SpatialMachineManagementModel.formatLauncherTitle(launcher),
                     style = spatialMetaStyle().copy(fontWeight = FontWeight.SemiBold),
                     color = PicoTheme.colorScheme.labelPrimary,
                     maxLines = 1,
@@ -914,7 +928,7 @@ private fun SpatialMachineLauncherRow(
                     null -> null
                 }
                 val meta = listOfNotNull(
-                    launcher.model?.takeIf(String::isNotBlank),
+                    SpatialMachineManagementModel.formatLauncherModel(launcher),
                     sourceLabel,
                 ).joinToString(" · ")
                 if (meta.isNotEmpty()) {

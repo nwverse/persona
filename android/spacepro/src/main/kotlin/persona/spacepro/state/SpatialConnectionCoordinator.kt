@@ -1827,6 +1827,8 @@ internal class SpatialConnectionCoordinator(
         snapshotSeq += 1L
         snapshotRefreshJob?.cancel()
         snapshotRefreshJob = null
+        parityCoordinator.invalidateOnLiveRevocationLocked()
+        machineMetricsCoordinator.invalidateOnLiveRevocationLocked()
         serverSettingsCoordinator.clearLocked()
         machineManagementCoordinator?.clearLocked()
     }
@@ -1888,11 +1890,22 @@ internal class SpatialConnectionCoordinator(
         val effectiveMainId = mainAssistantId?.takeIf(String::isNotBlank) ?: state.value.mainAssistantSessionId
         val initialAssistant = mergedSessions?.firstOrNull { it.assistant && it.sessionId == effectiveMainId }
             ?: mergedSessions?.firstOrNull { it.assistant }
+        val managementReconcileDelta = if (machines != null) {
+            runtime.machinesRosterAuthoritySeq += 1L
+            machineManagementCoordinator?.prepareMachinesReconcileLocked(runtime.lifecycleGen, state.value, machines)
+        } else {
+            null
+        }
         state.update { current ->
             val selected = current.selectedAssistantSessionKey ?: initialAssistant?.key
             newlySelectedAssistant = selected.takeIf { current.selectedAssistantSessionKey == null }
             val withMachines = if (machines != null) {
-                runtime.reconcileMachinesForRemoteScreenLocked(current, machines)
+                val remoteReconciled = runtime.reconcileMachinesForRemoteScreenLocked(current, machines)
+                if (managementReconcileDelta != null && machineManagementCoordinator != null) {
+                    machineManagementCoordinator.applyMachinesReconcileDelta(remoteReconciled, managementReconcileDelta)
+                } else {
+                    remoteReconciled
+                }
             } else {
                 current
             }
@@ -1908,10 +1921,6 @@ internal class SpatialConnectionCoordinator(
                 (updated.subwindowMode != current.subwindowMode || previousKey != nextReviewerKey)
             departedReviewerKey = previousKey?.takeIf { reviewerChanged && it != nextReviewerKey }
             updated
-        }
-        if (machines != null) {
-            runtime.machinesRosterAuthoritySeq += 1L
-            machineManagementCoordinator?.onMachinesUpdatedLocked(runtime.lifecycleGen, machines)
         }
         val departed = departedReviewerKey?.let { sessionStreamCoordinator.buildCleanupDeltaLocked(listOf(it)) }
         val promotedTerminals = if (sessions != null) {

@@ -263,14 +263,24 @@ private fun CockpitContent(
                     expectedManagerOwner = owner,
                 )
             },
-            onUpdateRenameDraft = { machineId, draftName ->
-                controller.updateRenameMachineDraft(machineId, draftName, expectedHubGen = hubGen)
+            onUpdateRenameDraft = { machineId, draftName, draftToken ->
+                controller.updateRenameMachineDraft(
+                    machineId = machineId,
+                    draftName = draftName,
+                    expectedDraftToken = draftToken,
+                    expectedHubGen = hubGen,
+                )
             },
-            onCloseRename = {
-                controller.closeRenameMachine(expectedHubGen = hubGen)
+            onCloseRename = { draftToken ->
+                controller.closeRenameMachine(expectedDraftToken = draftToken, expectedHubGen = hubGen)
             },
-            onSubmitRename = { machineId, overrideName ->
-                controller.submitRenameMachine(machineId, overrideName = overrideName, expectedHubGen = hubGen)
+            onSubmitRename = { machineId, overrideName, draftToken ->
+                controller.submitRenameMachine(
+                    machineId = machineId,
+                    overrideName = overrideName,
+                    expectedDraftToken = draftToken,
+                    expectedHubGen = hubGen,
+                )
             },
             onOpenRemoveConfirm = { machineId, owner ->
                 controller.openRemoveMachineConfirm(

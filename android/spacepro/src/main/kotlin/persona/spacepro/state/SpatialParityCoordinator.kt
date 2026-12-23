@@ -364,6 +364,18 @@ internal class SpatialParityCoordinator(
         connection.state.value == ConnectionState.Revoked ||
             (state.value.workspaceMode as? WorkspaceMode.Live)?.connectionState == ConnectionState.Revoked
 
+    /** Cancels in-flight parity work, fences pending completions, and clears busy UI state on live revocation. */
+    fun invalidateOnLiveRevocationLocked() {
+        paritySyncSeq += 1L
+        paritySyncInFlightSeq = null
+        parityRefreshQueuedAfterInFlight = false
+        paritySyncJob?.cancel()
+        paritySyncJob = null
+        if (state.value.hubParity.loading) {
+            state.update { it.copy(hubParity = it.hubParity.copy(loading = false)) }
+        }
+    }
+
     /** Refreshes Hub parity snapshot (Inbox, To-dos, Machine loads, Usage, Extensions) for native workbenches. */
     fun refreshHubParity(
         coalesceIfActive: Boolean = false,
@@ -505,7 +517,10 @@ internal class SpatialParityCoordinator(
                         // so a disconnect/reconnect OR a confirmed extension detail mutation fences older listings!
                         var startExtRowMutGen = 0L
                         val (startExtAuthGen, liveObsSeq, parityDiscoverySeq) = synchronized(hubStorageLock) {
-                            if (currentGenLocked() != hubGen || activeLiveConnectionLocked() !== connection) {
+                            if (currentGenLocked() != hubGen ||
+                                activeLiveConnectionLocked() !== connection ||
+                                isRevokedLiveLocked(connection)
+                            ) {
                                 Triple(-1L, 0L, 0L)
                             } else {
                                 startExtRowMutGen = extensionsRowMutationGen
@@ -520,13 +535,17 @@ internal class SpatialParityCoordinator(
                         // R32-P1-2 / R34-P1-1: Bracket kept GET /api/v1/extensions with pre AND post GET /api/v1/managers
                         // probes and require the exact same live connection `since` identity across the entire fetch!
                         val probeOverride = liveManagersProbeOverrideForTest
+                        if (!isCurrentLiveConnection(hubGen, connection)) return@async null
                         val preProbe = probeOverride?.invoke() ?: fetchLiveManagersProbeSync(connection, baseUrl, token)
                         // R53-P2-3: Allocate `listingObsSeq` immediately BEFORE `extMgmt.listing()` (AFTER `/managers`
                         // pre-probe completes!) so a listing started after a delayed pack-probe 404 + reinstall carries
                         // a strictly newer observation sequence than that 404 probe, while preserving pre-probe
                         // `liveObsSeq` ordering for Governance's negative-probe fencing!
                         val listingObsSeq = synchronized(hubStorageLock) {
-                            if (currentGenLocked() != hubGen || activeLiveConnectionLocked() !== connection) {
+                            if (currentGenLocked() != hubGen ||
+                                activeLiveConnectionLocked() !== connection ||
+                                isRevokedLiveLocked(connection)
+                            ) {
                                 -1L
                             } else {
                                 onNextLiveObservationSeqLocked(hubGen)
@@ -538,7 +557,12 @@ internal class SpatialParityCoordinator(
                         }
                             .onFailure { if (it is CancellationException) throw it }
                             .getOrNull()
-                        val postProbe = if (listing != null && preProbe.confirmed) {
+                        val postProbeAuthorized = synchronized(hubStorageLock) {
+                            currentGenLocked() == hubGen &&
+                                activeLiveConnectionLocked() === connection &&
+                                !isRevokedLiveLocked(connection)
+                        }
+                        val postProbe = if (listing != null && preProbe.confirmed && postProbeAuthorized && isCurrentLiveConnection(hubGen, connection)) {
                             probeOverride?.invoke() ?: fetchLiveManagersProbeSync(connection, baseUrl, token)
                         } else {
                             null
@@ -761,12 +785,17 @@ internal class SpatialParityCoordinator(
                     }
                     if (paritySyncSeq == seq) {
                         paritySyncJob = null
-                        if (parityRefreshQueuedAfterInFlight &&
-                            currentGenLocked() == hubGen &&
-                            activeLiveConnectionLocked() === connection
-                        ) {
+                        val liveAllowed = currentGenLocked() == hubGen &&
+                            activeLiveConnectionLocked() === connection &&
+                            !isRevokedLiveLocked(connection)
+                        if (parityRefreshQueuedAfterInFlight && liveAllowed) {
                             parityRefreshQueuedAfterInFlight = false
                             runQueuedFollowUp = true
+                        } else {
+                            parityRefreshQueuedAfterInFlight = false
+                            if (state.value.hubParity.loading) {
+                                state.update { it.copy(hubParity = it.hubParity.copy(loading = false)) }
+                            }
                         }
                     }
                 }

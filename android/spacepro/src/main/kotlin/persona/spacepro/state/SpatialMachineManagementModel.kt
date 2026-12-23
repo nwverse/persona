@@ -50,11 +50,12 @@ data class SpatialMachineFeedback(
     val isError: Boolean = errorKind != null,
 )
 
-/** Active inline rename draft bound to a single machine and its normalized manager owner. */
+/** Active inline rename draft bound to a single machine, normalized manager owner, and monotonic token. */
 data class SpatialMachineRenameDraft(
     val machineId: String,
     val draftName: String,
     val managerOwner: String? = null,
+    val draftToken: Long = 0L,
     val saving: Boolean = false,
     val errorKind: SpatialMachineErrorKind? = null,
     val errorDetail: String? = null,
@@ -71,10 +72,13 @@ data class SpatialMachineRemovePrompt(
     val errorDetail: String? = null,
 )
 
-/** Per-launcher on-demand quota inspection state. */
+/** Per-launcher on-demand quota inspection state, bound to the actual responding computer identity when attributed. */
 data class SpatialLauncherQuotaState(
     val loading: Boolean = false,
     val answer: LauncherQuotaAnswer? = null,
+    val responderMachineId: String? = null,
+    val responderManagerOwner: String? = null,
+    val responderTracked: Boolean = false,
     val error: String? = null,
     val failed: Boolean = false,
 )
@@ -101,6 +105,7 @@ data class SpatialMachineDetailManagementState(
     val restartRequired: Boolean = false,
     val observedManagerOwner: String? = null,
     val ownerTracked: Boolean = false,
+    val observedOnline: Boolean? = null,
     val feedback: SpatialMachineFeedback? = null,
 )
 
@@ -414,6 +419,15 @@ object SpatialMachineManagementModel {
 
     /** Display-safe redaction for externally supplied quota metadata labels and identifiers. */
     fun redactQuotaLabel(raw: String?): String? = redactErrorText(raw)
+
+    /** Display-safe redaction for an externally supplied [AgentLauncher]'s rendered title. */
+    fun formatLauncherTitle(launcher: AgentLauncher): String =
+        redactQuotaLabel(launcher.title)?.takeIf(String::isNotBlank)
+            ?: redactQuotaLabel(launcher.name).orEmpty()
+
+    /** Display-safe redaction for an externally supplied [AgentLauncher]'s model string. */
+    fun formatLauncherModel(launcher: AgentLauncher): String? =
+        redactQuotaLabel(launcher.model)?.takeIf(String::isNotBlank)
 
     /** Builds a credential-redacted quota card header from externally supplied gateway, key, and machine names. */
     fun formatQuotaHeader(answer: LauncherQuotaAnswer, fallbackMachineId: String? = null): String? {

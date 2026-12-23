@@ -65,7 +65,11 @@ internal class SpatialServerEventDispatcher(
     private val onHubUpdateEvent: (update: persona.core.contracts.api.HubUpdateStatus, redacted: Boolean, hubGen: Long) -> Unit,
     private val onManagersEvent: (hubGen: Long) -> Unit = {},
     private val onExtensionOperationEvent: (event: persona.core.contracts.ExtensionOperationEvent, hubGen: Long) -> Unit = { _, _ -> },
-    private val onMachinesUpdatedLocked: (hubGen: Long, machines: List<persona.core.contracts.Machine>) -> Unit = { _, _ -> },
+    private val onPrepareMachinesManagementReconcileLocked: (
+        hubGen: Long,
+        current: SpatialUiState,
+        machines: List<persona.core.contracts.Machine>,
+    ) -> ((SpatialUiState) -> SpatialUiState) = { _, _, _ -> { st -> st } },
     private val onReconcileSessionsLocked: (incoming: List<Session>, complete: Boolean, machineId: String?) -> List<SessionKey>,
     private val onReconcileModelsAfterSessionsMergedLocked: (incoming: List<Session>, removedKeys: List<SessionKey>) -> Unit = { _, _ -> },
     private val onVisibilityChanged: () -> Unit,
@@ -186,10 +190,11 @@ internal class SpatialServerEventDispatcher(
                 }
                 runtime.machinesEventSeq += 1L
                 runtime.machinesRosterAuthoritySeq += 1L
+                val applyManagementReconcile = onPrepareMachinesManagementReconcileLocked(hubGen, state.value, event.machines)
                 state.update { current ->
-                    runtime.reconcileMachinesForRemoteScreenLocked(current, event.machines)
+                    val withMachines = runtime.reconcileMachinesForRemoteScreenLocked(current, event.machines)
+                    applyManagementReconcile(withMachines)
                 }
-                onMachinesUpdatedLocked(hubGen, event.machines)
             }
             is SessionsEvent -> {
                 var assistantManagerChanged = false

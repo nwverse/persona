@@ -723,6 +723,40 @@ internal class SpatialMachineMetricsCoordinator(
     }
 
     /** Loads metric history for [machineId] and [range], superseding any prior load for that machine unless coalesced. */
+    /** Cancels in-flight telemetry history jobs, fences pending completions, and clears loading spinners on revocation. */
+    fun invalidateOnLiveRevocationLocked() {
+        nextHistorySeq += 1L
+        historyJobsByMachine.values.forEach { it.cancel() }
+        historyJobsByMachine.clear()
+        historySeqByMachine.clear()
+        historyInFlightSeqByMachine.clear()
+        historyOrderSeqByMachine.clear()
+        historyRangeByMachine.clear()
+        val curHist = state.value.machineTelemetry.historyByMachine
+        if (curHist.values.any { it.loading }) {
+            state.update { current ->
+                current.copy(
+                    machineTelemetry = current.machineTelemetry.copy(
+                        historyByMachine = current.machineTelemetry.historyByMachine.mapValues { (_, hist) ->
+                            if (hist.loading) hist.copy(loading = false) else hist
+                        },
+                    ),
+                )
+            }
+        }
+    }
+
+    private fun isLiveRevokedLocked(expectedConn: OkHttpHubConnection?): Boolean {
+        val uiRevoked = (state.value.workspaceMode as? WorkspaceMode.Live)?.connectionState == ConnectionState.Revoked
+        if (uiRevoked) return true
+        val activeConn = activeLiveConnectionLocked()
+        if (activeConn?.state?.value == ConnectionState.Revoked) return true
+        if (expectedConn != null && (activeConn !== expectedConn || expectedConn.state.value == ConnectionState.Revoked)) {
+            return true
+        }
+        return false
+    }
+
     fun loadMachineHistory(
         machineId: String,
         range: MetricRange,
@@ -735,6 +769,7 @@ internal class SpatialMachineMetricsCoordinator(
         val seq: Long
         val orderSeq: Long
         val api: MachineMetricsApi?
+        val capturedLiveConn: OkHttpHubConnection?
         val activeScope: CoroutineScope
         val demoPrimary: Boolean
         val isDemo: Boolean
@@ -743,8 +778,13 @@ internal class SpatialMachineMetricsCoordinator(
             val ui = state.value
             if (ui.workspaceMode == WorkspaceMode.Unpaired) return
             if (ui.machineTelemetry.metricsUnsupported) return
+            capturedLiveConn = activeLiveConnectionLocked()
             val machine = ui.machines.firstOrNull { it.id == cleanId } ?: return
             hubGen = expectedHubGen ?: currentGenLocked()
+            isDemo = (activeDemoHubLocked() != null || ui.workspaceMode == WorkspaceMode.Demo) &&
+                capturedLiveConn == null &&
+                metricsApiOverride == null
+            if (!isDemo && isLiveRevokedLocked(capturedLiveConn)) return
             if (coalesceIfActive) {
                 val stillVisible = !ui.settingsOpen &&
                     ui.activeWebDestination == HubWebDestination.Machines &&
@@ -776,9 +816,6 @@ internal class SpatialMachineMetricsCoordinator(
                 false
             }
 
-            isDemo = (activeDemoHubLocked() != null || ui.workspaceMode == WorkspaceMode.Demo) &&
-                activeLiveConnectionLocked() == null &&
-                metricsApiOverride == null
             if (isDemo) {
                 demoPrimary = ui.machines.filter { it.online }.firstOrNull()?.id == machine.id
                 val points = SpatialMachineTelemetryModel.demoHistoryPoints(primary = demoPrimary, range = range)
@@ -865,13 +902,21 @@ internal class SpatialMachineMetricsCoordinator(
         val liveApi = api ?: return
         val job = activeScope.launch(start = CoroutineStart.LAZY) {
             try {
+                val stillAuthorizedBeforeDispatch = synchronized(hubStorageLock) {
+                    isCurrentHubGen(hubGen) &&
+                        historySeqByMachine[cleanId] == seq &&
+                        !state.value.machineTelemetry.metricsUnsupported &&
+                        !isLiveRevokedLocked(capturedLiveConn)
+                }
+                if (!stillAuthorizedBeforeDispatch) return@launch
                 val outcome = runCatching { liveApi.history(cleanId, range) }
                 val err = outcome.exceptionOrNull()
                 if (err is CancellationException) throw err
                 synchronized(hubStorageLock) {
                     if (!isCurrentHubGen(hubGen) ||
                         historySeqByMachine[cleanId] != seq ||
-                        state.value.machineTelemetry.metricsUnsupported
+                        state.value.machineTelemetry.metricsUnsupported ||
+                        isLiveRevokedLocked(capturedLiveConn)
                     ) return@launch
                     historyJobsByMachine.remove(cleanId)
                     historyInFlightSeqByMachine.remove(cleanId)
@@ -1152,11 +1197,24 @@ internal class SpatialMachineMetricsCoordinator(
             }
             } finally {
                 synchronized(hubStorageLock) {
+                    val wasActiveSeq = historySeqByMachine[cleanId] == seq
                     if (historyInFlightSeqByMachine[cleanId] == seq) {
                         historyInFlightSeqByMachine.remove(cleanId)
                     }
-                    if (historySeqByMachine[cleanId] == seq) {
+                    if (wasActiveSeq) {
                         historyJobsByMachine.remove(cleanId)
+                        if (state.value.machineTelemetry.historyByMachine[cleanId]?.loading == true) {
+                            state.update { current ->
+                                val curRow = current.machineTelemetry.historyByMachine[cleanId] ?: return@update current
+                                if (!curRow.loading) return@update current
+                                current.copy(
+                                    machineTelemetry = current.machineTelemetry.copy(
+                                        historyByMachine = current.machineTelemetry.historyByMachine +
+                                            (cleanId to curRow.copy(loading = false)),
+                                    ),
+                                )
+                            }
+                        }
                     }
                 }
             }

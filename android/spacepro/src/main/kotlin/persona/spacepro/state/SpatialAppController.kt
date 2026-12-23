@@ -1083,7 +1083,13 @@ class SpatialAppController(
                 assistantGovernanceCoordinator.refreshForExtensionOperation(expectedHubGen = hubGen)
             }
         },
-        onMachinesUpdatedLocked = machineManagementCoordinator::onMachinesUpdatedLocked,
+        onPrepareMachinesManagementReconcileLocked = { hubGen, current, machines ->
+            val delta = machineManagementCoordinator.prepareMachinesReconcileLocked(hubGen, current, machines)
+            val apply: (SpatialUiState) -> SpatialUiState = { st ->
+                machineManagementCoordinator.applyMachinesReconcileDelta(st, delta)
+            }
+            apply
+        },
         onReconcileSessionsLocked = { incoming, complete, machineId ->
             agentModesCoordinator.reconcileSessionsLocked(incoming, complete, machineId)
             agentLifecycleCoordinator.reconcileSessionsLocked(incoming, complete, machineId)
@@ -3654,14 +3660,24 @@ class SpatialAppController(
         expectedManagerOwner: String? = SpatialMachineManagementModel.UNSPECIFIED_MANAGER_OWNER,
     ) = machineManagementCoordinator.openRename(machineId, expectedHubGen, expectedManagerOwner)
 
-    fun updateRenameMachineDraft(machineId: String, draftName: String, expectedHubGen: Long? = null) =
-        machineManagementCoordinator.updateRenameDraft(machineId, draftName, expectedHubGen)
+    fun updateRenameMachineDraft(
+        machineId: String,
+        draftName: String,
+        expectedDraftToken: Long? = null,
+        expectedHubGen: Long? = null,
+    ) = machineManagementCoordinator.updateRenameDraft(machineId, draftName, expectedDraftToken, expectedHubGen)
 
-    fun closeRenameMachine(expectedHubGen: Long? = null) =
-        machineManagementCoordinator.closeRename(expectedHubGen)
+    fun closeRenameMachine(
+        expectedDraftToken: Long? = null,
+        expectedHubGen: Long? = null,
+    ) = machineManagementCoordinator.closeRename(expectedDraftToken, expectedHubGen)
 
-    fun submitRenameMachine(machineId: String, overrideName: String? = null, expectedHubGen: Long? = null) =
-        machineManagementCoordinator.submitRename(machineId, overrideName, expectedHubGen)
+    fun submitRenameMachine(
+        machineId: String,
+        overrideName: String? = null,
+        expectedDraftToken: Long? = null,
+        expectedHubGen: Long? = null,
+    ) = machineManagementCoordinator.submitRename(machineId, overrideName, expectedDraftToken, expectedHubGen)
 
     fun openRemoveMachineConfirm(
         machineId: String,

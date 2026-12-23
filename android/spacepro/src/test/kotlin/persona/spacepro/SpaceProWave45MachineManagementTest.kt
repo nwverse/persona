@@ -7,6 +7,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
@@ -483,6 +484,18 @@ class SpaceProWave45MachineManagementTest {
         assertFalse(
             SpatialMachineManagementModel.redactQuotaLabel("Cookie: sid=WINDOW_LABEL_SENTINEL")!!.contains("WINDOW_LABEL_SENTINEL"),
         )
+
+        // Round 11 P2-6: Launcher display title & model strings are sanitized without mutating launcher.name.
+        val hostileLauncher = AgentLauncher(
+            name = "claude",
+            displayName = "Bearer DISPLAY_SENTINEL",
+            model = "api_token=MODEL_SENTINEL",
+        )
+        val sanitizedTitle = SpatialMachineManagementModel.formatLauncherTitle(hostileLauncher)
+        val sanitizedModel = SpatialMachineManagementModel.formatLauncherModel(hostileLauncher)!!
+        assertFalse("Launcher title must redact bearer token: $sanitizedTitle", sanitizedTitle.contains("DISPLAY_SENTINEL"))
+        assertFalse("Launcher model must redact api_token: $sanitizedModel", sanitizedModel.contains("MODEL_SENTINEL"))
+        assertEquals("claude", hostileLauncher.name)
 
         val leakedCookie = "Cookie: sid=alpha123; auth_token=beta456; csrf=gamma789"
         val redactedCookie = SpatialMachineManagementModel.redactErrorText(leakedCookie)!!
@@ -2039,6 +2052,257 @@ class SpaceProWave45MachineManagementTest {
             synchronized(controller.runtimeForTest().hubStorageLock) {
                 controller.runtimeForTest().activeLiveConnection = null
                 controller.runtimeForTest().hubCoroutineScope = null
+            }
+            liveConn.close()
+        }
+    }
+
+    @Test
+    fun round11Hardening_renameDraftTokensPreHydrationGatewayReassignOnlineReloadFallbackQuotaResponderPreDispatchDeployAndMidFlightRevocation() = runBlocking {
+        // 1) Round 11 P1-1: Retained edit, save, reset-to-ID, and cancel callbacks from A's rename draft token
+        // MUST be rejected after reassignment to B and opening B's fresh rename draft!
+        val m1A = testMachine("m1", name = "Box A", online = true, manager = "manager-a")
+        val h1 = Harness(
+            SpatialUiState(
+                workspaceMode = WorkspaceMode.Live("hub-1", "http://127.0.0.1:18499", ConnectionState.Online),
+                machines = listOf(m1A),
+                hubFeatures = setOf("machine_rename"),
+                machineManagement = SpatialMachineManagementState(hubGeneration = 40L),
+            ),
+        )
+        h1.coordinator.openRename("m1", expectedHubGen = 40L, expectedManagerOwner = "manager-a")
+        val staleDraftTokenA = h1.state.value.machineManagement.renameDraft!!.draftToken
+        assertTrue(staleDraftTokenA > 0L)
+        // Reassign m1 to manager-b and open B's rename draft (fresh monotonic token > staleDraftTokenA).
+        h1.applyAuthoritativeRosterLocked(listOf(m1A.copy(name = "Box B", manager = "manager-b")))
+        assertNull(h1.state.value.machineManagement.renameDraft)
+        h1.coordinator.openRename("m1", expectedHubGen = 40L, expectedManagerOwner = "manager-b")
+        val freshDraftTokenB = h1.state.value.machineManagement.renameDraft!!.draftToken
+        assertTrue(freshDraftTokenB > staleDraftTokenA)
+        // Invoke ALL retained callbacks from A with staleDraftTokenA -> ZERO mutation, ZERO dispatch!
+        h1.coordinator.updateRenameDraft("m1", "Hijacked", expectedDraftToken = staleDraftTokenA, expectedHubGen = 40L)
+        assertEquals("Box B", h1.state.value.machineManagement.renameDraft?.draftName)
+        h1.coordinator.submitRename("m1", overrideName = "", expectedDraftToken = staleDraftTokenA, expectedHubGen = 40L)
+        h1.coordinator.submitRename("m1", overrideName = "Hijacked", expectedDraftToken = staleDraftTokenA, expectedHubGen = 40L)
+        h1.coordinator.closeRename(expectedDraftToken = staleDraftTokenA, expectedHubGen = 40L)
+        timed { h1.coordinator.awaitActiveJobsForTest() }
+        assertTrue("Stale rename draft token must never dispatch wire.rename", h1.wire.renameCalls.isEmpty())
+        assertEquals(freshDraftTokenB, h1.state.value.machineManagement.renameDraft?.draftToken)
+        // Fresh draft token B succeeds cleanly!
+        h1.coordinator.submitRename("m1", overrideName = "Box B Renamed", expectedDraftToken = freshDraftTokenB, expectedHubGen = 40L)
+        timed { h1.coordinator.awaitActiveJobsForTest() }
+        assertEquals(listOf("m1" to "Box B Renamed"), h1.wire.renameCalls.toList())
+
+        // 2) Round 11 P2-1: Gateway quota request started BEFORE hydration (empty roster) -> hydrate m1/A -> reassign m1/B ->
+        // delayed gateway response containing m1's quota MUST NOT be cached as B's data, while hub-wide answer is preserved!
+        val h2 = Harness(
+            SpatialUiState(
+                workspaceMode = WorkspaceMode.Live("hub-1", "http://127.0.0.1:18499", ConnectionState.Online),
+                machines = emptyList(),
+                machineManagement = SpatialMachineManagementState(hubGeneration = 41L),
+            ),
+        )
+        val gwEntered = CompletableDeferred<Unit>()
+        val releaseGw = CompletableDeferred<Unit>()
+        h2.wire.gatewayQuotasHandler = {
+            gwEntered.complete(Unit)
+            timed { releaseGw.await() }
+            listOf(
+                LauncherQuotaAnswer(machine = "m1", quota = LauncherQuota(gateway = "gw-from-A")),
+                LauncherQuotaAnswer(machine = null, quota = LauncherQuota(gateway = "hub-wide")),
+            )
+        }
+        h2.coordinator.toggleGatewayQuotas(expectedHubGen = 41L)
+        timed { gwEntered.await() }
+        h2.applyAuthoritativeRosterLocked(listOf(m1A))
+        h2.applyAuthoritativeRosterLocked(listOf(m1A.copy(manager = "manager-b")))
+        releaseGw.complete(Unit)
+        timed { h2.coordinator.awaitActiveJobsForTest() }
+        assertEquals(
+            "Unverified pre-hydration m1 quota must NOT attach to reassigned m1/B; hub-wide answer preserved",
+            listOf<String?>(null),
+            h2.state.value.machineManagement.gatewayQuotas.gateways.map { it.machine },
+        )
+        assertFalse(h2.state.value.machineManagement.gatewayQuotas.loaded)
+
+        // 3) Round 11 P2-2: Offline computer with cached Herdr(known=false) + empty launchers invalidates caches on
+        // offline->online transition so forceRefresh=false automatic reload fetches live online Herdr & launchers!
+        val mOff = testMachine("mOff", name = "Sleepy Mac", online = false, manager = "manager-a")
+        val h3 = Harness(
+            SpatialUiState(
+                workspaceMode = WorkspaceMode.Live("hub-1", "http://127.0.0.1:18499", ConnectionState.Online),
+                machines = listOf(mOff),
+                machineManagement = SpatialMachineManagementState(hubGeneration = 42L),
+            ),
+        )
+        h3.wire.herdrHandler = { HerdrState(autostart = true, running = false, known = false) }
+        h3.wire.launchersHandler = { emptyList() }
+        h3.coordinator.loadMachineRuntime("mOff", forceRefresh = false, expectedHubGen = 42L, expectedManagerOwner = "manager-a")
+        timed { h3.coordinator.awaitActiveJobsForTest() }
+        assertEquals(false, h3.state.value.machineManagement.forMachine("mOff").herdr?.known)
+        assertTrue(h3.state.value.machineManagement.forMachine("mOff").launchersLoaded)
+        // Transition online -> caches invalidated -> automatic forceRefresh=false reload hits wire!
+        h3.wire.herdrHandler = { HerdrState(autostart = true, running = true, known = true) }
+        h3.wire.launchersHandler = { listOf(AgentLauncher(name = "claude", displayName = "Claude")) }
+        h3.applyAuthoritativeRosterLocked(listOf(mOff.copy(online = true)))
+        assertNull(h3.state.value.machineManagement.forMachine("mOff").herdr)
+        assertFalse(h3.state.value.machineManagement.forMachine("mOff").launchersLoaded)
+        h3.coordinator.loadMachineRuntime("mOff", forceRefresh = false, expectedHubGen = 42L, expectedManagerOwner = "manager-a")
+        timed { h3.coordinator.awaitActiveJobsForTest() }
+        assertEquals(true, h3.state.value.machineManagement.forMachine("mOff").herdr?.running)
+        assertEquals(listOf("claude"), h3.state.value.machineManagement.forMachine("mOff").launchers.map { it.name })
+
+        // 4) Round 11 P2-5: Deployment cycle (deploying=true -> false) observed BEFORE a queued deploy POST dispatches
+        // MUST NOT falsely complete the newly dispatched deploy!
+        val paused = StandardTestDispatcher()
+        val mQ = testMachine("mQ", name = "Queued Deploy Box", online = true, deploying = false, manager = "manager-a")
+        val h4 = Harness(
+            SpatialUiState(
+                workspaceMode = WorkspaceMode.Live("hub-1", "http://127.0.0.1:18499", ConnectionState.Online),
+                machines = listOf(mQ),
+                machineManagement = SpatialMachineManagementState(hubGeneration = 43L),
+            ),
+            ioDispatcher = paused,
+        )
+        h4.wire.deployHandler = {}
+        h4.coordinator.deployMachine("mQ", expectedHubGen = 43L, expectedManagerOwner = "manager-a")
+        // Prior separate deploy runs full cycle BEFORE our queued POST dispatches!
+        h4.applyAuthoritativeRosterLocked(listOf(mQ.copy(deploying = true, deployPhase = "transferring")))
+        h4.applyAuthoritativeRosterLocked(listOf(mQ.copy(deploying = false, deployPhase = null, deployError = null)))
+        paused.scheduler.advanceUntilIdle()
+        assertEquals(listOf("mQ"), h4.wire.deployCalls.toList())
+        assertEquals(
+            "Pre-dispatch unrelated deploy cycle must NOT falsely emit DeployCompleted for newly dispatched deploy",
+            SpatialMachineNoticeKind.DeployStarted,
+            h4.state.value.machineManagement.forMachine("mQ").feedback?.noticeKind,
+        )
+        assertEquals(0, h4.coordinator.trackedBookkeepingSizeForTest())
+
+        // 5) Round 11 P2-8: Per-launcher quota served by fallback responding computer m2 is invalidated when m2 is removed or reassigned!
+        val mReq = testMachine("m1", name = "Primary", online = true, manager = "manager-a")
+        val mFallback = testMachine("m2", name = "Fallback", online = true, manager = "manager-a")
+        val h5 = Harness(
+            SpatialUiState(
+                workspaceMode = WorkspaceMode.Live("hub-1", "http://127.0.0.1:18499", ConnectionState.Online),
+                machines = listOf(mReq, mFallback),
+                machineManagement = SpatialMachineManagementState(hubGeneration = 44L),
+            ),
+        )
+        h5.wire.launchersHandler = { listOf(AgentLauncher(name = "claude")) }
+        h5.wire.launcherQuotaHandler = { _, _, _ ->
+            LauncherQuotaAnswer(machine = "m2", quota = LauncherQuota(gateway = "gw-fallback-m2"))
+        }
+        h5.coordinator.loadLaunchers("m1", forceRefresh = true, expectedHubGen = 44L, expectedManagerOwner = "manager-a")
+        timed { h5.coordinator.awaitActiveJobsForTest() }
+        h5.coordinator.loadLauncherQuota("m1", "claude", forceRefresh = true, expectedHubGen = 44L, expectedManagerOwner = "manager-a")
+        timed { h5.coordinator.awaitActiveJobsForTest() }
+        assertEquals("m2", h5.state.value.machineManagement.forMachine("m1").quotaByLauncher["claude"]?.responderMachineId)
+        // Reassign fallback m2 to manager-b while keeping m1 unchanged -> m1's fallback quota must be pruned!
+        h5.applyAuthoritativeRosterLocked(listOf(mReq, mFallback.copy(manager = "manager-b")))
+        assertTrue(
+            "Fallback quota attributed to m2 must be pruned when m2 is reassigned",
+            h5.state.value.machineManagement.forMachine("m1").quotaByLauncher.isEmpty(),
+        )
+
+        // 6) Round 11 P2-3 & P2-4 & P2-7: Atomic MachinesEvent reconciliation + mid-flight revocation of parity & telemetry history!
+        val controller = SpatialAppController()
+        val emissions = CopyOnWriteArrayList<SpatialUiState>()
+        val collectJob = kotlinx.coroutines.CoroutineScope(Dispatchers.Unconfined).launch {
+            controller.state.collect { emissions += it }
+        }
+        val liveConn = persona.core.hub.OkHttpHubConnection(
+            config = persona.core.hub.HubConnectionConfig(
+                hubId = "hub-1",
+                fingerprint = null,
+                token = "tok",
+                endpoints = emptyList(),
+                version = "test",
+            ),
+            initialNetwork = persona.core.hub.HubNetwork(id = "test"),
+            connectOnCreation = false,
+        )
+        try {
+            controller.mutateStateForTest {
+                it.copy(
+                    workspaceMode = WorkspaceMode.Live("hub-1", "http://127.0.0.1:18499", ConnectionState.Online),
+                    machines = listOf(m1A),
+                    hubParity = it.hubParity.copy(loading = true),
+                    machineManagement = it.machineManagement.copy(
+                        byMachine = mapOf(
+                            "m1" to persona.spacepro.state.SpatialMachineDetailManagementState(
+                                restartRequired = true,
+                                observedManagerOwner = "manager-a",
+                                ownerTracked = true,
+                            ),
+                        ),
+                    ),
+                )
+            }
+            emissions.clear()
+            // Atomic MachinesEvent reassigning m1 to manager-b MUST NEVER emit an intermediate state with m1/B + A's restartRequired!
+            controller.applyServerEventForTest(MachinesEvent(listOf(m1A.copy(manager = "manager-b"))))
+            assertTrue(emissions.isNotEmpty())
+            for (snap in emissions) {
+                val m = snap.machines.firstOrNull { it.id == "m1" }
+                if (m?.manager == "manager-b") {
+                    assertFalse(
+                        "Intermediate StateFlow emission must never pair m1/B with A's restartRequired",
+                        snap.machineManagement.forMachine("m1").restartRequired,
+                    )
+                }
+            }
+
+            // Active telemetry 6h history fetch -> revoke mid-flight -> late non-cancellable completion MUST NOT publish points AND loading clears!
+            val histEntered = CompletableDeferred<Unit>()
+            val releaseHist = CompletableDeferred<Unit>()
+            val histReturned = CompletableDeferred<Unit>()
+            controller.machineMetricsApiOverrideForTest = object : persona.core.contracts.api.MachineMetricsApi {
+                override suspend fun dashboard(): persona.core.contracts.MetricsDashboard =
+                    persona.core.contracts.MetricsDashboard(machines = emptyList())
+                override suspend fun history(
+                    machineId: String,
+                    range: persona.core.contracts.MetricRange,
+                ): persona.core.contracts.MetricsHistory {
+                    histEntered.complete(Unit)
+                    withContext(NonCancellable) {
+                        timed { releaseHist.await() }
+                        histReturned.complete(Unit)
+                    }
+                    return persona.core.contracts.MetricsHistory(
+                        metrics = persona.core.contracts.MachineMetrics(
+                            machineId = machineId,
+                            points = listOf(persona.core.contracts.MetricPoint(t = 1_700_000_000L, cpu = 42.0, mem = 55.0)),
+                        ),
+                    )
+                }
+            }
+            synchronized(controller.runtimeForTest().hubStorageLock) {
+                controller.runtimeForTest().activeLiveConnection = liveConn
+            }
+            val liveGen = controller.state.value.machineManagement.hubGeneration
+            controller.loadMachineMetricsHistory("m1", persona.core.contracts.MetricRange.SixHours, expectedHubGen = liveGen)
+            timed { histEntered.await() }
+            assertTrue(controller.state.value.machineTelemetry.historyByMachine["m1"]?.loading == true)
+            // Revoke connection while parity loading=true and 6h history is actively suspended!
+            synchronized(controller.runtimeForTest().hubStorageLock) {
+                controller.connectionCoordinatorForTest().invalidateOnLiveRevocationLocked()
+            }
+            controller.mutateStateForTest {
+                it.copy(workspaceMode = WorkspaceMode.Live("hub-1", "http://127.0.0.1:18499", ConnectionState.Revoked))
+            }
+            assertFalse("Revocation must clear hubParity.loading", controller.state.value.hubParity.loading)
+            assertFalse("Revocation must clear telemetry history loading", controller.state.value.machineTelemetry.historyByMachine["m1"]?.loading == true)
+            releaseHist.complete(Unit)
+            timed { histReturned.await() }
+            assertTrue(
+                "Revoked telemetry completion must never commit points",
+                controller.state.value.machineTelemetry.historyByMachine["m1"]?.points.orEmpty().isEmpty(),
+            )
+        } finally {
+            collectJob.cancel()
+            controller.machineMetricsApiOverrideForTest = null
+            synchronized(controller.runtimeForTest().hubStorageLock) {
+                controller.runtimeForTest().activeLiveConnection = null
             }
             liveConn.close()
         }
