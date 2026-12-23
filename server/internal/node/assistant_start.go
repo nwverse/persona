@@ -493,8 +493,7 @@ func (n *Node) spawnClaudeWithOS(goos, id, cwd, launcher string, resume, spare b
 		"--include-partial-messages"}
 	// One system-layer text: the supervision policy, then the tone card (a second flag would not add to the first).
 	if system := n.localSystemLayer(cwd, execution); system != "" && !isolated {
-		if goos == "windows" {
-			// npm's claude.cmd is subject to cmd.exe's 8191-character limit and quoting rules.
+		if goos == "windows" && len(system) > nodekit.WindowsInlinePromptMax {
 			path, err := n.taskInstructionFile(system)
 			if err != nil {
 				return nil, fmt.Errorf("write Claude system prompt file: %w", err)

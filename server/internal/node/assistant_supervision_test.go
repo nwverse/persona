@@ -20,6 +20,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -56,8 +57,8 @@ func (f *cliFixture) checkClaudeSystemPrompt(t *testing.T, goos, want string) {
 		t.Fatal("fake Claude did not record its arguments")
 	}
 	args := strings.Split(strings.TrimSuffix(raw, "\x00"), "\x00")
-	flag := "--append-system-prompt"
-	if goos == "windows" {
+	flag, inFile := "--append-system-prompt", goos == "windows" && len(want) > nodekit.WindowsInlinePromptMax
+	if inFile {
 		flag = "--append-system-prompt-file"
 	}
 	var value string
@@ -70,7 +71,7 @@ func (f *cliFixture) checkClaudeSystemPrompt(t *testing.T, goos, want string) {
 		}
 		value = args[i+1]
 	}
-	if want != "" && goos == "windows" {
+	if inFile {
 		b, err := os.ReadFile(value)
 		if err != nil {
 			t.Fatalf("read Claude prompt file: %v", err)
@@ -89,6 +90,7 @@ func TestAssistantClaudeSystemPromptArgv(t *testing.T) {
 	policy := strings.Repeat("Keep \"quotes\", % and &.\r\nNext line.\n", 300)[:10_000]
 	for _, tc := range []struct{ name, goos, system string }{
 		{"file", "windows", policy},
+		{"short stays inline", "windows", policy[:nodekit.WindowsInlinePromptMax]},
 		{"inline", "linux", policy},
 		{"empty", "windows", ""},
 		{"write failure", "windows", policy},

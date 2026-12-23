@@ -27,6 +27,7 @@ import (
 	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	"github.com/nwverse/persona/server/internal/node/launchhook"
 	"github.com/nwverse/persona/server/internal/node/netdiag"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/osproc"
@@ -524,18 +525,7 @@ type launcherEnvResponse struct {
 }
 
 func (resp *launcherEnvResponse) claudeArgs(args []string, nodeDir string, warn func(string)) ([]string, error) {
-	launcherArgs := resp.Args
-	for _, arg := range args {
-		if arg == "--" {
-			break
-		}
-		if arg == "--append-system-prompt-file" || strings.HasPrefix(arg, "--append-system-prompt-file=") {
-			// Caller flags come last, so its inline prompt used to override the launcher's.
-			// Older Claude versions reject the inline and file flags together.
-			launcherArgs = withoutClaudeInlinePrompt(launcherArgs)
-			break
-		}
-	}
+	launcherArgs := nodekit.LauncherArgsBesidePromptFile(runtime.GOOS, nodeDir, resp.Args, args)
 	// Translate gateway tiers before assembling the command, then use the arguments Claude will actually see.
 	args = gatewayModelArgsFor(args, resp.Env, resp.DisableOneMillionSuffix, warn)
 	launcherArgs = gatewayModelArgsFor(launcherArgs, resp.Env, resp.DisableOneMillionSuffix, warn)
@@ -549,25 +539,6 @@ func (resp *launcherEnvResponse) claudeArgs(args []string, nodeDir string, warn 
 	resp.Env, resp.Clear = sessionOutput(env, resp.Clear, resp.MaxOutput, model)
 	effort := launchEffort(resp.Effort, resp.NoEffort, model)
 	return claudePowerShellArgs(context.Background(), nodeDir, claudeEffortArgs(argv, len(argv)-len(args), effort))
-}
-
-func withoutClaudeInlinePrompt(args []string) []string {
-	out := make([]string, 0, len(args))
-	for i := 0; i < len(args); i++ {
-		arg := args[i]
-		switch {
-		case arg == "--":
-			return append(out, args[i:]...)
-		case arg == "--append-system-prompt":
-			if i+1 < len(args) && args[i+1] != "--" {
-				i++
-			}
-		case strings.HasPrefix(arg, "--append-system-prompt="):
-		default:
-			out = append(out, arg)
-		}
-	}
-	return out
 }
 
 // Launch is `personad launch [--ticket <ticket>] <name> [claude args…]`: the managed launcher's settings from the

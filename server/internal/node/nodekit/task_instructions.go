@@ -11,7 +11,7 @@ import (
 // WriteTaskInstructionFile keeps instructions outside shell command lines and user messages.
 // The file is shared by content and retained for later starts and terminal restores.
 func WriteTaskInstructionFile(dataDir, text string) (string, error) {
-	dir := filepath.Join(dataDir, "task-instructions")
+	dir := taskInstructionDir(dataDir)
 	if err := prepareTaskInstructionDir(dir); err != nil {
 		return "", err
 	}
@@ -44,6 +44,8 @@ func WriteTaskInstructionFile(dataDir, text string) (string, error) {
 	}
 	return path, nil
 }
+
+func taskInstructionDir(dataDir string) string { return filepath.Join(dataDir, "task-instructions") }
 
 func matchesPrivateTaskInstruction(path, text string) bool {
 	st, err := os.Lstat(path)

@@ -284,27 +284,12 @@ func TestManagedClaudeLaunchKeepsPromptFile(t *testing.T) {
 			t.Skip(err)
 		}
 	}
-	for _, tc := range []struct {
-		name string
-		args []string
-	}{
-		{"split flag", []string{"--append-system-prompt", "launcher prompt"}},
-		{"joined flag", []string{"--append-system-prompt=launcher prompt"}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			for _, caller := range [][]string{{"--append-system-prompt-file", path}, {"--append-system-prompt", "caller prompt"}} {
-				resp := launcherEnvResponse{Args: append(slices.Clone(tc.args), "--verbose"), Effort: "high"}
-				got, err := resp.claudeArgs(append([]string{"-p"}, caller...), t.TempDir(), func(msg string) { t.Log(msg) })
-				want := []string{"claude"}
-				if caller[0] == "--append-system-prompt" {
-					want = append(want, tc.args...)
-				}
-				want = append(append(want, "--verbose", "--effort", "high", "-p"), caller...)
-				if err != nil || len(got) < len(want) || !slices.Equal(got[:len(want)], want) {
-					t.Fatalf("managed launch = %q, %v, want prefix %q", got, err, want)
-				}
-			}
-		})
+	resp := launcherEnvResponse{Args: []string{"--append-system-prompt", "launcher prompt"}, Effort: "high"}
+	caller := []string{"-p", "--append-system-prompt-file", path}
+	got, err := resp.claudeArgs(caller, t.TempDir(), func(msg string) { t.Log(msg) })
+	want := append([]string{"claude", "--append-system-prompt", "launcher prompt", "--effort", "high"}, caller...)
+	if err != nil || len(got) < len(want) || !slices.Equal(got[:len(want)], want) {
+		t.Fatalf("managed launch = %q, %v, want prefix %q", got, err, want)
 	}
 }
 
