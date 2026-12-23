@@ -67,10 +67,26 @@ private final class PushedHub {
     var list: [TodoItem] { [TodoItem(id: "v\(version)", title: "Version \(version)")] }
     var tag: String { "r\(version)" }
 
+    /// The next read is held open until `release()` (a read in flight from before a push).
+    var holdNext = false
+    private var held: CheckedContinuation<Void, Never>?
+
+    func release() {
+        held?.resume()
+        held = nil
+    }
+
+    /// The list as it was when the read began.
     func read(_: APIClient, _: String?) async throws -> TodosPage {
         listReads += 1
-        await Task.yield() // a read takes a moment
-        return TodosPage(list: list, etag: "e\(version)", revision: tagged ? tag : nil)
+        let v = version
+        if holdNext {
+            holdNext = false
+            await withCheckedContinuation { held = $0 }
+        } else {
+            await Task.yield() // a read takes a moment
+        }
+        return TodosPage(list: [TodoItem(id: "v\(v)", title: "Version \(v)")], etag: "e\(v)", revision: tagged ? "r\(v)" : nil)
     }
 
     func revision(_: APIClient, _ known: String) async throws -> TodoRevisionAnswer {
@@ -87,7 +103,7 @@ private final class PushedHub {
 struct AssistantRefetchTests {
     private func store(_ hub: PushedHub, clock: PushClock? = nil, revision: Bool = false,
                        shown: @escaping @MainActor () -> Bool = { true }) -> TodoStore {
-        var pushes = TodoStore.Pushes(cooldown: .seconds(10), hiddenWait: .seconds(30), revisionListed: { revision },
+        var pushes = TodoStore.Pushes(cooldown: .seconds(10), ownerFloor: .seconds(2), hiddenWait: .seconds(30), revisionListed: { revision },
                                       shown: shown, revision: { try await hub.revision($0, $1) })
         if let clock {
             let start = ContinuousClock.now
@@ -254,46 +270,64 @@ struct AssistantRefetchTests {
         #expect(hub.listReads == afterFirst, "an id confirmed missing is not read for again")
     }
 
-    /// After the owner's own read (a write's confirmation, a pull, a page coming up), the next two pushed reads skip the
-    /// cooldown, even while a busy hub's pushes are cooling down: the hub's echo of the owner's write, then an Agent
-    /// starting on it, both show as soon as the hub says so. A third push, still within 10 s, waits as any other: the
-    /// owner's actions do not switch the cooldown off for a busy hub.
-    @Test func afterTheOwnersReadTwoPushesReadAtOnceAndTheRestWait() async throws {
+    /// Within 10 s of the owner's own read (a write's confirmation, a pull, a page coming up), pushed reads are kept only
+    /// 2 s apart instead of the cooldown: the hub's echo of the owner's write reads at once, an Agent starting on it a
+    /// second later within 2 s, and a busy hub's pushes meanwhile at most once per 2 s. After the window, the cooldown.
+    @Test func afterTheOwnersReadPushesAreOnlyTwoSecondsApart() async throws {
         let hub = PushedHub(), clock = PushClock()
         let store = store(hub, clock: clock)
         defer { store.forget() }
         let api = FakeHub().client
+        var readAt: [Duration] = []
+        var seen = 0
+        func note() {
+            if hub.listReads > seen { readAt.append(clock.now); seen = hub.listReads }
+        }
         // a busy hub: a pushed read at 0, so a push before 10 would wait
         hub.version = 1
         store.pushed(api: api)
         try await cooling(clock, store)
+        note()
         clock.tick(.seconds(2))
-        // the owner acts at 2: its confirmation reads at once, and the hub echoes the write at once
-        let naps = clock.naps.count
+        // the owner acts at 2 (its own read), and the hub echoes the write at once: read at once, 2 s after the last
         hub.version = 2
         await store.refresh(api: api)
+        note()
         hub.version = 3
         store.pushed(api: api)
         try await cooling(clock, store)
-        #expect(hub.listReads == 3, "the echo of the owner's write is read at once")
-        // the Agent starts on it at 4: read at once too, not at 12
-        clock.tick(.seconds(2))
-        hub.version = 4
+        note()
+        // the Agent starts on it at 3: read at 4, 2 s after the echo's read; a push at 5 is read at 6
+        for (at, version) in [(3, 4), (5, 5)] {
+            while clock.now < .seconds(at) {
+                clock.tick(.seconds(1))
+                try await cooling(clock, store)
+                note()
+            }
+            hub.version = version
+            store.pushed(api: api)
+            try await cooling(clock, store)
+            note()
+        }
+        while store.pushing {
+            clock.tick(.seconds(1))
+            try await cooling(clock, store)
+            note()
+        }
+        #expect(readAt == [0, 2, 2, 4, 6].map { Duration.seconds($0) }, "\(readAt)")
+        #expect(store.todos.map(\.id) == ["v5"])
+        // at 13 the window (to 12) is over: a push waits for the cooldown since the pushed read at 6, to 16
+        while clock.now < .seconds(13) {
+            clock.tick(.seconds(1))
+            try await cooling(clock, store)
+        }
+        hub.version = 6
         store.pushed(api: api)
         try await cooling(clock, store)
-        #expect(hub.listReads == 4, "the Agent starting on it is read at once")
-        #expect(clock.naps.count == naps, "nothing waited")
-        #expect(store.todos.map(\.id) == ["v4"])
-        // a third push at 5, still within the window: it waits for the cooldown since the pushed read at 4, to 14
-        clock.tick(.seconds(1))
-        hub.version = 5
-        store.pushed(api: api)
-        try await cooling(clock, store)
-        #expect(clock.sleeping == 1 && hub.listReads == 4, "the third push waits")
-        #expect(clock.naps.last == .seconds(9))
-        clock.tick(.seconds(9))
+        #expect(clock.sleeping == 1 && clock.naps.last == .seconds(3), "after the window a push waits for the cooldown")
+        clock.tick(.seconds(3))
         await store.pushesSettled()
-        #expect(hub.listReads == 5 && store.todos.map(\.id) == ["v5"])
+        #expect(store.todos.map(\.id) == ["v6"])
     }
 
     /// The owner reading while a push waits out the cooldown: their read starts after the push and covers it, so the
@@ -316,6 +350,34 @@ struct AssistantRefetchTests {
         #expect(hub.listReads == 2, "the first push's read and the owner's; the waiting push read nothing more")
         #expect(clock.sleeping == 0)
         #expect(store.todos.map(\.id) == ["v2"])
+    }
+
+    /// The owner pulling while a push waits out the cooldown and an older read is still in flight: the pull reads anew
+    /// after that read, so the pushed change lands; joining the older read would have dropped it.
+    @Test func thePullThatCoversAWaitingPushReadsAfterAnOlderReadInFlight() async throws {
+        let hub = PushedHub(), clock = PushClock()
+        let store = store(hub, clock: clock)
+        defer { store.forget() }
+        let api = FakeHub().client
+        hub.version = 1
+        store.pushed(api: api)
+        try await cooling(clock, store)
+        clock.tick(.seconds(1))
+        // an automatic read (a reconnect) begins and is held, then the hub pushes a change
+        hub.holdNext = true
+        let older = store.reloadAutomatically(api: api)
+        try await waitForRefreshTest { store.loading }
+        hub.version = 2
+        store.pushed(api: api)
+        try await waitForRefreshTest { clock.sleeping == 1 }
+        // the owner pulls: it must not stand on the read that began before the push
+        let pull = Task { await store.refresh(api: api) }
+        for _ in 0..<20 { await Task.yield() }
+        hub.release()
+        await older.value
+        await pull.value
+        try await waitForRefreshTest { !store.pushing && !store.loading }
+        #expect(store.todos.map(\.id) == ["v2"], "the pushed change landed")
     }
 
     /// The app's own reads (a reconnect, the due list's day boundary) are not the owner's: the next push still waits.
