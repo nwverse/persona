@@ -7,8 +7,8 @@ English. =wide: a table with too many columns to fit, which scrolls sideways to 
 on the MacBook ("批次进度") whose answer is long enough to be drawn in parts, its 20-row table ending the first part.
 =late: that chat answered with the table late in a long answer, on screen at its end. =ask: that chat with the question
 only, for a preset to answer. =code: Persona's conversation ends with a three-column table whose middle column is mostly
-inline code and whose last is long Chinese, as a phone report showed it cut at the right (#39801), then the same table in
-a quote and in a list. /mock/say?preset=reply_table (reply_table_en, reply_table_long, reply_table_late,
+inline code and whose last is long Chinese, as a phone report showed it cut at the right (#39801); the preset
+reply_table_code has the same table in a quote and in a list too. /mock/say?preset=reply_table (reply_table_en, reply_table_long, reply_table_late,
 reply_table_wide) streams a reply into the open conversation, as a reply arrives. Made-up content.
 """
 import os
@@ -16,7 +16,7 @@ import os
 MODE = os.environ.get("MOCK_REPLY_TABLE", "")
 HELP = ("MOCK_REPLY_TABLE=1|en|wide|long|late|ask|code  Persona's conversation ends with a long reply with a four-column table in its "
         "middle whose cells wrap on a phone (wide: one that scrolls; long, late: an Agents chat whose answer is drawn in parts; "
-        "code: a three-column table with inline code, alone, in a quote and in a list); /mock/say?preset=reply_table streams it (#21184)")
+        "code: a three-column table with inline code, as reported, #39801); /mock/say?preset=reply_table streams it (#21184)")
 
 QUESTION_ZH = "剩下的几批要跑多久？"
 REPLY_ZH = """按现在的速度，剩下 9 批预计**明天下午 1–3 点**全部跑完，也就是再过 13–15 小时。前提是校对环节顺利；如果校对排队，会拖到明天晚上。
@@ -148,6 +148,9 @@ CODE_ROWS = """| 问题 | 看到的现象 | 可能的原因 |
 REPLY_CODE = ("三个问题如下：\n\n" + CODE_ROWS + "\n\n引用里的同一张表：\n\n" + "\n".join("> " + l for l in CODE_ROWS.split("\n"))
               + "\n\n- 列表里的同一张表：\n\n" + "\n".join("  " + l for l in CODE_ROWS.split("\n")) + "\n\n要我先改重试间隔吗？")
 
+# The table alone in the reply, as the report showed it.
+REPLY_CODE_PLAIN = "三个问题如下：\n\n" + CODE_ROWS + "\n\n要我先改重试间隔吗？"
+
 PRESETS = {"reply_table": REPLY_ZH, "reply_table_code": REPLY_CODE, "reply_table_long": REPLY_LONG, "reply_table_late": REPLY_LATE, "reply_table_en": REPLY_EN, "reply_table_wide": REPLY_WIDE}
 
 
@@ -168,5 +171,5 @@ def register(d):
                                      "reply-table", 23, 5, "要我现在改吗？"))
         return
     question, reply = {"en": (QUESTION_EN, REPLY_EN), "wide": (QUESTION_WIDE, REPLY_WIDE),
-                       "code": (QUESTION_CODE, REPLY_CODE)}.get(MODE, (QUESTION_ZH, REPLY_ZH))
+                       "code": (QUESTION_CODE, REPLY_CODE_PLAIN)}.get(MODE, (QUESTION_ZH, REPLY_ZH))
     hub.ITEMS[hub.ASK1] = hub.ITEMS[hub.ASK1] + [hub.it("user", "text", 2, text=question), hub.it("assistant", "text", 1, text=reply)]

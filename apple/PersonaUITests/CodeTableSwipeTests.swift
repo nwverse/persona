@@ -40,7 +40,12 @@ final class CodeTableSwipeTests: XCTestCase {
         try? image.pngRepresentation.write(to: URL(fileURLWithPath: dir).appendingPathComponent("code-table-\(name)-\(look).png"))
     }
 
-    /// A header cell of the table lowest on screen (the reply ends with the table in a list).
+    /// A cell of the last column, in the first row: where the table's right edge is drawn.
+    @MainActor private var lastCell: XCUIElement {
+        app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "后台刷新")).firstMatch
+    }
+
+    /// A header cell of the table lowest on screen.
     @MainActor private func lowest(_ label: String) -> XCUIElement {
         let all = app.staticTexts.matching(NSPredicate(format: "label == %@", label)).allElementsBoundByIndex
         return all.filter { $0.exists && $0.frame.height > 0 }.max { $0.frame.minY < $1.frame.minY } ?? app.staticTexts[label]
@@ -69,16 +74,23 @@ final class CodeTableSwipeTests: XCTestCase {
         sleep(1)
         let window = app.windows.firstMatch.frame
         shot("before")
-        guard header.frame.maxX > window.maxX - 12 else { return } // it fits whole: nothing to scroll
-        let left = lowest("问题").frame.minX // where the table starts, before it moves
-        // Cut at the right: it scrolls, and its fade says there is more.
         let more = app.otherElements["table-more"]
-        XCTAssertTrue(more.exists, "the table runs past the right edge with no fade (it does not scroll):\n\(app.debugDescription)")
-        for _ in 0..<8 where lastHeader.frame.maxX > window.maxX - 12 {
+        let reply = end.frame // the reply's words end where its box's text does
+        guard more.exists else {
+            // It does not scroll: then it fits whole, its last column ending inside the reply.
+            XCTAssertLessThanOrEqual(lastCell.frame.maxX, window.maxX - 12,
+                                     "the table runs past the right edge and does not scroll (no fade):\n\(app.debugDescription)")
+            XCTAssertLessThanOrEqual(lastHeader.frame.maxX, max(reply.maxX, window.maxX - 12), "its header runs past the reply")
+            return
+        }
+        let left = lowest("问题").frame.minX // where the table starts, before it moves
+        // It scrolls, its fade saying there is more: drag on to its right end, where the fade goes.
+        for _ in 0..<10 where more.exists {
             drag(from: window.width * 0.75, by: -260)
             XCTAssertFalse(quotes.exists, "a drag on the table, with more of it to the right, quoted the reply")
         }
-        XCTAssertLessThanOrEqual(lastHeader.frame.maxX, window.maxX - 12, "the drags never brought its last column on screen")
+        XCTAssertFalse(more.exists, "the drags never got the table to its right end")
+        XCTAssertLessThanOrEqual(lastCell.frame.maxX, window.maxX - 12, "at its end its last column is still cut")
         shot("scrolled")
         // Back from just inside the table's left edge: the table scrolls back; the drawer stays shut.
         let scrolledTo = lastHeader.frame.minX

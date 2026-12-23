@@ -123,7 +123,8 @@ struct TableWidthTests {
         let code = UIFont.monospacedSystemFont(ofSize: ReplyMetrics.points(ReplyMetrics.inlineCode, of: size), weight: .regular)
         let drawn = ceil((word as NSString).size(withAttributes: [.font: code]).width)
         #expect(m.natural[0] >= drawn, "measured \(m.natural[0]) pt, drawn \(drawn) pt")
-        #expect(m.minimum[0] >= drawn, "its narrowest \(m.minimum[0]) pt is narrower than the word drawn, \(drawn) pt")
+        // A column's narrowest piece is capped (a longer word wraps): up to the cap, it is the word as drawn.
+        #expect(m.minimum[0] >= min(drawn, 160) /* `MarkdownTableText.measure` caps a piece at 160 pt */, "its narrowest \(m.minimum[0]) pt is narrower than the word drawn, \(drawn) pt")
 
         // In the header row the code is semibold too.
         let header = MarkdownTableText.measure("| `\(word)` |\n| --- |\n| x |", fontSize: fontSize)
