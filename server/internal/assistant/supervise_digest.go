@@ -608,7 +608,7 @@ func (s *Service) deliverDigest(ctx context.Context, here Settings, to string, l
 		return false
 	}
 	defer s.tasks.turns.judging.Add("", -1) // drain waits through rollback/ack of the reservation begun before Stop
-	entries, kept, rollback, err := s.reserveSupervision(ctx, entries, kept, now)
+	entries, kept, rollback, err := s.reserveSupervision(ctx, entries, kept, now, to)
 	if err != nil {
 		s.tasks.turns.judging.LogErr(err, s.logf, "supervise: deduplication unavailable; retrying: %v")
 		s.releaseFailedStartBatches(ctx, kept)
@@ -902,6 +902,14 @@ func (s *Service) queueDigest(to string, msg relayMsg, kept []superviseSignal, a
 		// pending so the next dispatch revalidates them; deliverDigest releases the unaccepted dedup reservation.
 		// Once tryDirectRelay has attempted the send, retain the exact rendered payload, OnceID, and attempt state in
 		// the durable queue so reconciliation settles or retries under the same delivery identity (#12567).
+		if msg.LookAfter.After(at) {
+			kept = slices.Clone(kept)
+			for i := range kept {
+				if kept[i].NotBefore.Before(msg.LookAfter) {
+					kept[i].NotBefore = msg.LookAfter
+				}
+			}
+		}
 		s.restoreDeferred(kept, at, prev, "")
 		return false
 	}
@@ -1441,8 +1449,17 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 			return prompts.SuperviseEntry{}, false, false // decided meanwhile
 		}
 	case sigEscalated:
-		if st != reviewNeedsUser && len(g.Cards) == 0 { // a leader's escalated cards are told as they were
-			return prompts.SuperviseEntry{}, false, false // decided meanwhile
+		// Older managers queued owner-facing cards as informational escalations.
+		if len(g.Cards) != 0 || st != reviewNeedsUser || ownerDecisionReturned(v) {
+			return prompts.SuperviseEntry{}, false, false
+		}
+		a, readable, found := s.askCopyReadable(t.ID)
+		decision := supervisequeue.Decision{
+			AskedAt: a.AskedAt, Held: a.ForBriefing, Posted: a.MessageID != "",
+			Pending: found && decisionOpen(&a, t) && a.AgentReply == nil && a.RecheckAt.IsZero(),
+		}
+		if !readable || !decision.NeedsMain(g.DecisionAskedAt, g.At, g.Held) {
+			return prompts.SuperviseEntry{}, false, !readable
 		}
 	case sigOverdue:
 		if b, ok := s.briefOfTodo(t.ID); !ok || b.Overdue == nil || st == reviewNeedsUser || st == reviewParked {
@@ -1701,7 +1718,6 @@ func (s *Service) digestEntryRecheck(ctx context.Context, g superviseSignal, web
 	s.briefEntry(ctx, t.ID, &e) // what was asked, in the owner's words (task_brief_digest.go)
 	if g.Kind == sigEscalated {
 		e.Recommend = g.Ask // the leader's recommendation (escalate)
-		e.Asks = g.Cards
 		e.Held, e.HeldTimeout = g.Held, g.HeldTimeout
 		e.Background = !s.supervisionRoleOf(ctx, v.Supervisor).IsLeader() && !s.sideSupervisor(ctx, v.Supervisor) // only the background supervisor escalates a task neither a leader nor a side conversation supervises
 	}

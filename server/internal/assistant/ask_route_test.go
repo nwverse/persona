@@ -90,8 +90,40 @@ func TestLeaderAnswersAnAsk(t *testing.T) {
 	}
 }
 
+func TestQueuedMainAskFreshness(t *testing.T) {
+	for _, state := range []string{"pending", "answered", "closed", "owner-facing"} {
+		t.Run(state, func(t *testing.T) {
+			e := newRouteEnv(t, nil, false)
+			e.s.stopSuperviseTimers()
+			ix := askQuestion("queued-card", "worker-1")
+			answer := e.raise(ix)
+			waitFor(t, "card held by Main", func() bool { return len(e.s.heldAsks(e.todo.ID, "conv1")) == 1 })
+			g := superviseSignal{Todo: e.todo.ID, Kind: sigAsk, Key: ix.ID + "@0", To: "conv1", Cards: e.s.heldAsks(e.todo.ID, "conv1")}
+			if state == "owner-facing" {
+				g.Kind, g.Key = sigEscalated, "ask@"+ix.ID
+			}
+			msg := digestRelayMsg([]superviseSignal{g}, time.Now())
+			failSupervisionIf(t, e.s.queueRelay("conv1", msg) != 1, "ask did not enter the queue")
+			switch state {
+			case "answered":
+				mustDo(t, e.s.resolve(ix.ID, proto.Resolution{Answers: map[string]string{ix.Questions[0].Question: "main"}}))
+				answerOf(t, answer)
+			case "closed":
+				closeTodo(t, e.s, e.todo.ID)
+			}
+			drainQueuedDigest(t, e.s, e.f)
+			got := e.f.noticesTo("conv1")
+			if state == "pending" && (len(got) != 1 || !strings.Contains(got[0], "interaction_id="+ix.ID)) {
+				t.Fatalf("pending ask delivery: %q", got)
+			}
+			failSupervisionIf(t, state != "pending" && len(got) != 0, "%s card woke Main: %q", state, got)
+			failSupervisionIf(t, e.s.queuedFor("conv1") != 0, "completed relay still queued")
+		})
+	}
+}
+
 // The leader cannot allow a tool that acts in the user's name; it escalates: the user gets one push with its reason and
-// recommendation, the main conversation an escalated entry, and the user's approval goes to the agent and is kept as
+// recommendation, Main stays quiet, and the user's approval goes to the agent and is kept as
 // the task's decision.
 func TestLeaderEscalatesAnApproval(t *testing.T) {
 	database := todoTestDB(t)
@@ -120,12 +152,8 @@ func TestLeaderEscalatesAnApproval(t *testing.T) {
 	if shown.Delegating || shown.Delegate == nil || shown.Delegate.Reason != "要以你的名义在 PR 上评论" || shown.Delegate.Recommend != "允许" {
 		t.Fatalf("the user's card: %+v %+v", shown, shown.Delegate)
 	}
-	m := e.noticeWith("conv1", "负责它的 leader 对话判断要用户决定")
-	for _, want := range []string{"它的 Agent 在等的卡片已经发给用户", "以你的名义在 PR 上评论", "leader 推荐：允许", "interaction_id=ix1", "signal=escalated"} {
-		if !strings.Contains(m, want) {
-			t.Errorf("the main conversation's message lacks %q:\n%s", want, m)
-		}
-	}
+	e.settle()
+	failSupervisionIf(t, len(e.f.noticesTo("conv1")) != 0, "owner-facing card woke Main")
 	if _, err := runJSON(t, e.s, "lead1", "ask_escalate", map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "recommend": "proceed", "todo_id": e.todo.ID, "reason": "again"}); err == nil {
 		t.Fatal("escalated again what the user was told of")
 	}
@@ -299,6 +327,8 @@ func TestSupervisorEscalatesAStatementWorkCard(t *testing.T) {
 	if e.lastShown("work_1").Delegating {
 		t.Fatal("the escalated card is still shown as its supervisor's")
 	}
+	e.settle()
+	failSupervisionIf(t, len(e.f.noticesTo("conv1")) != 0, "owner-facing card woke Main")
 }
 
 // A card nobody handles goes up a rung at a time, from the leader to the main conversation, then back to its leader,
@@ -1338,7 +1368,7 @@ func TestAskRoutesNonScreenCardsToLiveSideConversation(t *testing.T) {
 			t.Fatalf("main conversation received side1 question notice: %q", e.f.noticesTo("conv1"))
 		}
 
-		// side1 can escalate a routed card to the owner, notifying main via sigEscalated.
+		// side1 can escalate a routed card to the owner, without waking Main.
 		escPerm := remoteAskPermission("ix_side_esc", "remote-worker-1")
 		escDone := e.raise(escPerm)
 		e.noticeWith("side1", "interaction_id="+escPerm.ID)
@@ -1348,7 +1378,8 @@ func TestAskRoutesNonScreenCardsToLiveSideConversation(t *testing.T) {
 			t.Fatalf("side1 could not escalate card: %v", err)
 		}
 		waitFor(t, "escalated card pushed to owner", func() bool { return e.pushesOf(escPerm.ID) == 1 })
-		e.noticeWith("conv1", "signal=escalated")
+		e.settle()
+		failSupervisionIf(t, len(e.f.noticesTo("conv1")) != 0, "owner-facing card woke Main")
 		allow := true
 		mustDo(t, e.s.resolve(escPerm.ID, proto.Resolution{Allow: &allow}))
 		answerOf(t, escDone)
@@ -1359,6 +1390,7 @@ func TestAskRoutesNonScreenCardsToLiveSideConversation(t *testing.T) {
 			t.Fatalf("askLadder(plan) without leaders = %v %v, want [side1]", ladder, ok)
 		}
 		delPerm := remoteAskPermission("ix_side_delete_nolead", "remote-worker-1")
+		delPerm.ToolInput = nil // Use the deletion summary, not the fixture's unrelated git push command.
 		delPerm.Summary = "delete production data"
 		if _, _, _, ok := e.s.askLadder(ctx, delPerm); ok {
 			t.Fatal("askLadder routed six-class delete permission when assistant.leaders is empty")
