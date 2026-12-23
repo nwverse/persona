@@ -221,27 +221,74 @@ describe("Split stage picker searches every session", () => {
     expect(signal.aborted).toBe(true);
   });
 
-  it("says the search failed, keeps the loaded matches, never says there are none, and retries", async () => {
+  it("says the search failed and asks again by itself, waiting longer each time, the loaded matches staying to pick", async () => {
     const local = session("local", "Setup the readme");
     Object.assign(state, { sessions: { studio: [local] }, sessionSummaries: [local] });
     let fail = true;
     serve({ search: () => { if (fail) throw new Error("offline"); return searchPage([{ s: older, score: 100 }]); }, chats: () => ({ results: [] }) });
+    const asked = () => api.mock.calls.filter(([path]) => String(path).includes("search=")).length;
     openPicker();
     search("setup");
     await settle();
+    expect(asked()).toBe(1);
     expect(options().map((o) => o.textContent)).toEqual([expect.stringContaining(local.title)]);
-    expect(picker()!.querySelector('[role="alert"]')?.textContent).toBe(t("split-stage.search_failed"));
+    expect(picker()!.querySelector("[data-split-picker-search-failed]")?.textContent).toBe(t("split-stage.search_retrying"));
+    expect(picker()!.querySelector("button[data-testid], [role='alert']")).toBeNull();
+    // the time to the next request, in steps of 100 ms
+    const nextAsk = async () => {
+      const before = asked();
+      let waited = 0;
+      while (asked() === before && waited < 60_000) { await settle(100); waited += 100; }
+      expect(asked()).toBe(before + 1);
+      return waited;
+    };
+    // 5, 10 and 20 seconds, then every 30
+    for (const wait of [5_000, 10_000, 20_000, 30_000, 30_000]) {
+      expect(Math.abs(await nextAsk() - wait)).toBeLessThanOrEqual(200);
+      expect(picker()!.querySelector("[data-split-picker-search-failed]")?.textContent).toBe(t("split-stage.search_retrying"));
+      expect(picker()!.querySelector("[data-split-picker-searching]")).toBeNull();
+    }
+    // nothing is asked while the tab is in the background
+    const visibility = Object.getOwnPropertyDescriptor(Document.prototype, "visibilityState")!;
+    Object.defineProperty(document, "visibilityState", { configurable: true, get: () => "hidden" });
+    act(() => { document.dispatchEvent(new Event("visibilitychange")); });
+    const hidden = asked();
+    await settle(120_000);
+    expect(asked()).toBe(hidden);
+    Object.defineProperty(document, "visibilityState", visibility);
+    Reflect.deleteProperty(document, "visibilityState");
+    act(() => { document.dispatchEvent(new Event("visibilitychange")); });
+    expect(Math.abs(await nextAsk() - 30_000)).toBeLessThanOrEqual(200);
+    expect(asked()).toBe(hidden + 1);
+    // another query asks at once, and its waits start again at 5 seconds; nothing found, nothing says there is none
     search("setup lane");
     await settle();
+    expect(asked()).toBe(hidden + 2);
     expect(options()).toHaveLength(0);
-    expect(picker()!.querySelector('[role="alert"]')?.textContent).toBe(t("split-stage.search_failed"));
+    expect(picker()!.querySelector("[data-split-picker-search-failed]")?.textContent).toBe(t("split-stage.search_retrying"));
     expect(picker()!.textContent).not.toContain(t("split-stage.no_matching_sessions"));
     fail = false;
-    const retry = [...picker()!.querySelectorAll("button")].find((b) => b.textContent === t("runtime-search.retry"))!;
-    act(() => retry.click());
-    await settle();
-    expect(picker()!.querySelector('[role="alert"]')).toBeNull();
+    expect(Math.abs(await nextAsk() - 5_000)).toBeLessThanOrEqual(400);
+    expect(asked()).toBe(hidden + 3);
+    expect(picker()!.querySelector("[data-split-picker-search-failed]")).toBeNull();
     expect(options().map((o) => o.textContent)).toEqual([expect.stringContaining(older.title)]);
+  });
+
+  it("stops asking again once the picker is closed, and keeps the loaded match to pick while the hub fails", async () => {
+    const local = session("local", "Setup the readme");
+    Object.assign(state, { sessions: { studio: [local] }, sessionSummaries: [local] });
+    serve({ search: () => { throw new Error("offline"); }, chats: () => ({ results: [] }) });
+    const asked = () => api.mock.calls.filter(([path]) => String(path).includes("search=")).length;
+    openPicker();
+    search("setup");
+    await settle();
+    await settle(5_100);
+    expect(asked()).toBe(2);
+    press("Enter");
+    expect(picker()).toBeNull();
+    expect(firstPane().target).toMatchObject({ sid: local.session_id });
+    await settle(120_000);
+    expect(asked()).toBe(2);
   });
 
   it("searches the complete list on a hub without the ranked search, not the loaded page alone", async () => {

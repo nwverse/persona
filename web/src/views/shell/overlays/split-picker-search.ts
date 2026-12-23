@@ -5,7 +5,10 @@
 // the next one or by closing the picker. A hub without `sessions_search` is searched through the complete list
 // (lib/sessions.ts useFullAgentSessions), never the loaded page alone. Unlike ⌘K, nothing shown moves or goes when the
 // hub answers: its finds are added below what is shown, so the highlighted row and Enter stay on what the person sees.
-import { useMemo, useSyncExternalStore } from "react";
+// A search that fails is asked again by itself, after 5, 10 and 20 seconds and then every 30 (the main session's choice
+// of 2026-12-23: no Retry button in the picker), never while the tab is in the background or once the picker is closed;
+// another query asks at once. The loaded matches stay to pick meanwhile.
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { t } from "../../../i18n";
 import type { EvidenceSnippet } from "../../../lib/agent-chatlist-filter";
 import { agentSearchHit } from "../../../lib/agent-search";
@@ -19,7 +22,7 @@ import { agentKey } from "../../../lib/pins";
 import { runtimeOrder } from "../../../lib/runtime-list";
 import { RUNTIME_SEARCH_FEATURE } from "../../../lib/runtime-search";
 import { SESSIONS_LIST_FEATURE } from "../../../lib/session-list";
-import { retryFullAgentSessions, useFullAgentSessions } from "../../../lib/sessions";
+import { useFullAgentSessions } from "../../../lib/sessions";
 import { searchHitSide } from "../../../lib/side-fold";
 import type { SplitSessionTarget } from "../../../lib/split-stage";
 import { useStore } from "../../../lib/store";
@@ -46,11 +49,19 @@ export interface PickerSearch {
   chats: PickerHit[];
   /** Typed, and the hub has not answered yet. */
   searching: boolean;
-  /** Why everything could not be searched ("" when it was); what is shown is then only what was loaded. */
+  /** Why everything could not be searched ("" when it was), from the first failure until a search succeeds: what is
+   *  shown meanwhile is only what was loaded. */
   failed: string;
-  /** Asks again what failed; undefined when asking again cannot help. */
-  retry?: () => void;
 }
+
+/** The waits before asking a failed search again, the last one repeating. */
+export const PICKER_RETRY_MS = [5_000, 10_000, 20_000, 30_000] as const;
+
+const onVisibility = (listener: () => void) => {
+  document.addEventListener("visibilitychange", listener);
+  return () => document.removeEventListener("visibilitychange", listener);
+};
+const pageShown = () => document.visibilityState !== "hidden";
 
 const own = (s: Session, evidence?: EvidenceSnippet): PickerHit => ({ key: agentKey(s), s, target: { mid: s.machine_id, sid: s.session_id }, ...(evidence ? { evidence } : {}) });
 
@@ -93,8 +104,10 @@ export function useSplitPickerSearch({ query, agents, chats, machines, preferTab
     loadError: "",
     owner,
   });
-  // a hub without the ranked search (or one that turned out not to have it): the complete list, read while typed
-  const full = useFullAgentSessions(runtime.fallback);
+  const shown = useSyncExternalStore(onVisibility, pageShown, () => true);
+  // a hub without the ranked search (or one that turned out not to have it): the complete list, read while typed and
+  // shown (its own reads try again every few seconds after a failure, lib/sessions.ts; a hidden tab lets it go)
+  const full = useFullAgentSessions(runtime.fallback && shown);
   const said = useAssistantSearch(text, features.includes(ASSISTANT_SEARCH_FEATURE) && Boolean(assistant));
 
   const agentHits = useMemo((): PickerHit[] => {
@@ -153,16 +166,31 @@ export function useSplitPickerSearch({ query, agents, chats, machines, preferTab
   const runtimeError = runtime.fallback ? "" : runtime.error;
   const fullError = runtime.fallback ? full.error : "";
   const failed = Boolean(text) && Boolean(runtimeError || fullError || said.failed);
-  const asksAgain = !runtimeError || runtime.retryable;
+  const searching = Boolean(text) && !failed && (runtime.loading || said.searching || (runtime.fallback && !full.loaded));
+  // Failures in a row for this query: each waits longer before asking again; another query starts again at none.
+  const [tries, setTries] = useState({ text, count: 0 });
+  const count = tries.text === text ? tries.count : 0;
+  const again = useRef<() => void>(() => {});
+  again.current = () => {
+    if (runtimeError && runtime.retryable) runtime.retry();
+    if (said.failed) said.retry();
+  };
+  // the complete list asks again by itself; a query too long to search is not asked again
+  const waiting = failed && Boolean(runtimeError && runtime.retryable || said.failed);
+  useEffect(() => {
+    if (!waiting || !shown) return;
+    const id = setTimeout(() => {
+      setTries({ text, count: count + 1 });
+      again.current();
+    }, PICKER_RETRY_MS[Math.min(count, PICKER_RETRY_MS.length - 1)]);
+    return () => clearTimeout(id);
+  }, [waiting, shown, text, count]);
+  const stuck = runtimeError && !runtime.retryable ? runtimeError : "";
   return {
     agents: agentHits,
     chats: chatHits,
-    searching: Boolean(text) && !failed && (runtime.loading || said.searching || (runtime.fallback && !full.loaded)),
-    failed: !failed ? "" : asksAgain ? t("split-stage.search_failed") : runtimeError,
-    retry: failed && asksAgain ? () => {
-      if (runtimeError) runtime.retry();
-      if (fullError) retryFullAgentSessions();
-      if (said.failed) said.retry();
-    } : undefined,
+    searching: searching && count === 0,
+    // from the first failure until an answer: asking again shows no "searching" in between
+    failed: stuck || (failed || (searching && count > 0) ? t("split-stage.search_retrying") : ""),
   };
 }

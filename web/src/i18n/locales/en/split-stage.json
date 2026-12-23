@@ -19,7 +19,7 @@
   "coding_agents": "Coding Agents",
   "no_matching_sessions": "No matching sessions",
   "searching_all": "Searching all sessions…",
-  "search_failed": "Couldn't search all sessions. Showing only the ones already loaded.",
+  "search_retrying": "Couldn't search all sessions. Trying again…",
   "empty_pane_title": "Drag a session here or pick one below",
   "split_horizontal": "Split side by side",
   "split_vertical": "Split top and bottom",

@@ -343,10 +343,7 @@ function SessionPickerPopover({ sessions, machines, current, preferTab, onPick, 
         ))}
       </div>
       {found.failed ? (
-        <div data-split-picker-search-failed className="flex flex-wrap items-center gap-2 border-t border-line px-2.5 py-2">
-          <p role="alert" className="min-w-0 flex-1 text-xs text-ink-2">{found.failed}</p>
-          {found.retry && <Button size="sm" onClick={found.retry}>{t("runtime-search.retry")}</Button>}
-        </div>
+        <div role="status" data-split-picker-search-failed className={cx("px-2.5 text-xs text-ink-2", options.length ? "border-t border-line py-2" : "py-4 text-center")}>{found.failed}</div>
       ) : found.searching ? (
         <div role="status" data-split-picker-searching className={cx("px-2.5 text-xs text-ink-3", options.length ? "border-t border-line py-2" : "py-4 text-center")}>{t("split-stage.searching_all")}</div>
       ) : options.length === 0 && (
