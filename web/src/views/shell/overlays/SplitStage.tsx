@@ -258,7 +258,7 @@ function SessionPickerPopover({ sessions, machines, current, preferTab, onPick, 
       aria-label={t("split-stage.pick_session")}
       data-split-session-picker
       onKeyDown={handleDialogKeyDown}
-      className="absolute left-2 top-full z-30 mt-1 flex max-h-80 w-72 max-w-full flex-col overflow-hidden rounded-card border border-line bg-surface shadow-card"
+      className="absolute inset-x-2 top-full z-30 mt-1 flex max-h-80 max-w-72 flex-col overflow-hidden rounded-card border border-line bg-surface shadow-card"
     >
       <div className="flex items-center gap-1.5 border-b border-line px-2.5 py-1.5">
         <label className={cx("flex h-8 min-w-0 flex-1 items-center gap-1.5 rounded-chip bg-field px-2.5 pointer-coarse:h-11", SEARCH_FOCUS)}>
