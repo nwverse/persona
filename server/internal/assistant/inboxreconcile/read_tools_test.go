@@ -163,26 +163,32 @@ func TestFormatReadToolsCleanHistoricalMailMIME(t *testing.T) {
 func TestCleanMailContextCleansKnownMailSegmentsOnly(t *testing.T) {
 	mailContext := "mail header\n--=_mail Content-Type: text/mail Content-Transfer-Encoding: base64 Qm9keQ=="
 	chatContext := "chat quote\n--=_chat Content-Type: text/chat Content-Transfer-Encoding: base64 Qm9keQ=="
-	segments := []MailContextSegment{{Text: mailContext, FromMail: true}, {Text: chatContext}}
+	separator := "\n\n"
+	chatMemberThenMail := chatContext + separator + mailContext
+	mailThenChatMember := mailContext + separator + chatContext
 	for _, tc := range []struct {
-		name             string
-		text             string
-		survivorFromMail bool
-		wantMail         bool
+		name     string
+		text     string
+		segments []MailContextSegment
+		want     string
 	}{
-		{"member-first-chat-survivor", mailContext + "\n\n" + chatContext, false, false},
-		{"member-first-mail-survivor", chatContext + "\n\n" + mailContext, true, false},
-		{"survivor-first-mail-survivor", mailContext + "\n\n" + chatContext, true, false},
+		{"chat member then mail survivor", chatMemberThenMail, []MailContextSegment{{Text: chatContext}}, "chat quote\n--=_chat Content-Type: text/chat Content-Transfer-Encoding: base64 Qm9keQ==" + separator + "mail header"},
+		{"mail survivor then chat member", mailThenChatMember, []MailContextSegment{{Text: chatContext}}, "mail header" + separator + "chat quote\n--=_chat Content-Type: text/chat Content-Transfer-Encoding: base64 Qm9keQ=="},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := CleanMailContext(tc.text, segments, tc.survivorFromMail)
-			if strings.Contains(got, "text/mail") != tc.wantMail || !strings.Contains(got, "text/chat") || !strings.Contains(got, "chat quote") {
-				t.Fatalf("context cleaning = %q", got)
+			if got := CleanMailContext(tc.text, tc.segments, true); got != tc.want {
+				t.Fatalf("context cleaning = %q, want %q", got, tc.want)
 			}
 		})
 	}
-	got := CleanMailContext(mailContext+"\n\n"+chatContext, []MailContextSegment{{Text: chatContext}}, true)
-	if strings.Contains(got, "text/mail") || !strings.Contains(got, "text/chat") || !strings.Contains(got, "chat quote") {
-		t.Fatalf("survivor context cleaning = %q", got)
+	mailContext2 := "second mail\n--=_mail2 Content-Type: text/mail Content-Transfer-Encoding: base64 Qm9keQ=="
+	multi := mailContext + separator + chatContext + separator + mailContext2
+	wantMulti := "mail header" + separator + chatContext + separator + "second mail"
+	if got := CleanMailContext(multi, []MailContextSegment{{Text: chatContext}}, true); got != wantMulti {
+		t.Fatalf("multi-gap context cleaning = %q, want %q", got, wantMulti)
+	}
+	rawMail := "--=_raw Content-Type: text/mail Content-Transfer-Encoding: base64 Qm9keQ=="
+	if got := CleanMailContext(chatContext+separator+rawMail, []MailContextSegment{{Text: chatContext}}, true); got != chatContext+separator {
+		t.Fatalf("empty mail cleanup changed trailing separator = %q, want %q", got, chatContext+separator)
 	}
 }

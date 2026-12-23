@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/nwverse/persona/server/internal/assistant/inboxview"
@@ -270,6 +271,17 @@ func CleanMailText(text string) string {
 	return text
 }
 
+func cleanMailTextPreserveSpace(text string) string {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return text
+	}
+	clean := CleanMailText(trimmed)
+	leading := len(text) - len(strings.TrimLeftFunc(text, unicode.IsSpace))
+	trailing := len(strings.TrimRightFunc(text, unicode.IsSpace))
+	return text[:leading] + clean + text[trailing:]
+}
+
 // MailContextSegment identifies a stored context segment and its source.
 type MailContextSegment struct {
 	Text     string
@@ -316,19 +328,19 @@ func CleanMailContext(text string, segments []MailContextSegment, survivorFromMa
 	for _, segment := range located {
 		gap := text[remaining:segment.start]
 		if cleanSurvivor {
-			gap = CleanMailText(gap)
+			gap = cleanMailTextPreserveSpace(gap)
 		}
 		out.WriteString(gap)
 		segmentText := segment.text
 		if segment.fromMail {
-			segmentText = CleanMailText(segmentText)
+			segmentText = cleanMailTextPreserveSpace(segmentText)
 		}
 		out.WriteString(segmentText)
 		remaining = segment.end
 	}
 	gap := text[remaining:]
 	if cleanSurvivor {
-		gap = CleanMailText(gap)
+		gap = cleanMailTextPreserveSpace(gap)
 	}
 	out.WriteString(gap)
 	return out.String()
