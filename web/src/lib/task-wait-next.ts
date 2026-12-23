@@ -14,7 +14,7 @@
 import type { TaskPlan } from "./feed";
 import { planTaskOf } from "./start-retry";
 import { fromCoreSummary } from "./task-wait";
-import { failedToStart, isCancelled, type Todo } from "./todos";
+import { failedToStart, isCancelled, isSupersededFailedStart, type Todo } from "./todos";
 
 export type WaitNext = "auto" | "accepted" | "told" | "handoff";
 
@@ -32,8 +32,9 @@ export function waitNext(todo: Todo, plans: Record<string, TaskPlan>, supervisio
   // A Core row does not say that it is parked, and a park outlasts the plan's queue: its wait on other work is the only
   // one the queue ends by itself.
   if (fromCoreSummary(todo) && wait.kind !== "todo_handoff") return undefined;
-  // one that was cancelled or did not start holds the task until somebody acts (todo_blockers_reconcile.go)
-  if (target && (isCancelled(target) || failedToStart(target))) return undefined;
+  // one that was cancelled or did not start, replaced by another or not, holds the task until somebody acts
+  // (todo_blockers_reconcile.go)
+  if (target && (isCancelled(target) || failedToStart(target) || isSupersededFailedStart(target))) return undefined;
   const task = planTaskOf(todo, plans);
   // an open plan starts nothing before the owner presses Start
   if (!task || Object.values(plans).find((plan) => plan.tasks.includes(task))?.state !== "started") return undefined;

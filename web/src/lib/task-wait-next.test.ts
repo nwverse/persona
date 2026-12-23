@@ -60,7 +60,7 @@ describe("waitNext", () => {
   it("promises nothing behind a task that was cancelled or did not start: that one holds it until somebody acts", () => {
     const other = (more: Record<string, unknown>) => ({ id: "check", title: "Release verification", created_at: AT, updated_at: AT, ...more }) as unknown as Todo;
     for (const queue of [{ key: "todo_blockers", reason: "Waiting" }, { key: "request_prerequisites", reason: "Waiting" }, undefined]) {
-      for (const more of [{ phase: "cancelled", cancelled_at: AT }, { phase: "idle", idle: { reason: "start_failed" } }, { start_error: "Offline" }]) {
+      for (const more of [{ phase: "cancelled", cancelled_at: AT }, { phase: "idle", idle: { reason: "start_failed" } }, { start_error: "Offline" }, { phase: "done", done_at: AT, failed_start_superseded: true }]) {
         expect(waitNext(row(), plan(queue), "all", other(more)), JSON.stringify([queue, more])).toBeUndefined();
       }
       expect(waitNext(row(), plan(queue), "all", other({ phase: "working" })), JSON.stringify(queue)).toBeDefined();
