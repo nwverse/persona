@@ -32,7 +32,7 @@ func TestAccountLanguageSelfSettingHelpers(t *testing.T) {
 	}
 	_, apply, err := set(t.Context(), json.RawMessage(`"en"`))
 	if err != nil || apply != nil {
-		t.Fatalf("unchanged locale = %v, %v", apply, err)
+		t.Fatalf("unchanged locale = applyNil:%v, %v", apply == nil, err)
 	}
 	summary, apply, err := set(t.Context(), json.RawMessage(`"zh-Hans"`))
 	if err != nil || apply == nil || !strings.Contains(summary, "zh-Hans") {
@@ -58,7 +58,7 @@ func TestManualReadSelfSettingHelpers(t *testing.T) {
 	}
 	_, apply, err := set(t.Context(), json.RawMessage(`true`))
 	if err != nil || apply == nil {
-		t.Fatalf("set true = %v, %v", apply, err)
+		t.Fatalf("set true = applyNil:%v, %v", apply == nil, err)
 	}
 	if _, err := apply(t.Context()); err != nil || !manual {
 		t.Fatalf("apply = %v manual=%v", err, manual)
