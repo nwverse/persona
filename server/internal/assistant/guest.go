@@ -72,11 +72,7 @@ func newGuestSessionID() string {
 }
 
 func guestRecord(machine string, tools []string, kind meetingsessionwire.GuestKind) meetingsessionwire.GuestRecord {
-	return meetingsessionwire.GuestRecord{
-		MachineID: wireids.MachineID(machine),
-		Tools:     slices.Clone(tools),
-		Kind:      kind,
-	}
+	return meetingsessionwire.GuestRecord{MachineID: wireids.MachineID(machine), Tools: slices.Clone(tools), Kind: kind}
 }
 
 // guestSet notes that a conversation the hub is about to start is a guest with tools.
@@ -113,6 +109,16 @@ func (s *Service) guestSetHandoff(ctx context.Context, machine, id, handoff stri
 func (s *Service) guestSetGroup(ctx context.Context, machine, id, group string, tools []string) error {
 	rec := guestRecord(machine, tools, meetingsessionwire.GuestKindBotGroup)
 	rec.Group = group
+	return s.meetingSession().PutGuest(ctx, id, rec)
+}
+
+// guestSetLarkxDM registers a private-DM visitor before the node discovers its tools (reply + granted reads).
+func guestSetLarkxDM(s *Service, ctx context.Context, machine, id, key string, tools []string) error {
+	if len(tools) == 0 {
+		tools = []string{larkxdm.ReplyTool}
+	}
+	rec := guestRecord(machine, tools, meetingsessionwire.GuestKindLarkXDM)
+	rec.LarkxDM = key
 	return s.meetingSession().PutGuest(ctx, id, rec)
 }
 
@@ -276,7 +282,7 @@ func (h larkxDMHost) StartGuest(ctx context.Context, machine, id, key, prompt st
 			visitor, dmVisitor := larkxdm.FullStartVisitor(larkxdm.BoolOn(s.settings(ctx).LarkxGuestFullSessionUnrestricted), id)
 			return run(StartParams{Text: prompt, MachineID: machine, NewSessionID: id, Origin: OriginChannel, OriginRef: "larkx", Visitor: visitor, Purpose: purpose, DMVisitor: dmVisitor})
 		},
-		func(t []string) error { return larkxdm.RegisterDMGuestPlaceholder(ctx, s.meetingSession(), machine, id, key, t) },
+		func(t []string) error { return guestSetLarkxDM(s, ctx, machine, id, key, t) },
 		func(t []string) (string, error) {
 			return run(StartParams{Text: prompt, MachineID: machine, GuestTools: t, GuestLarkxDM: key, NewSessionID: id, Origin: OriginChannel, OriginRef: "larkx", Purpose: purpose})
 		},
