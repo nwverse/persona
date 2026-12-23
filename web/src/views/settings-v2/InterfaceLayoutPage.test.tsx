@@ -397,9 +397,19 @@ describe("InterfaceLayout composition-root reconciliation & pure model", () => {
     );
     const validCategories = new Set(Object.values(SETTINGS_CATEGORY_GROUPS).flat());
 
-    expect(WORKBENCH_REGIONS.length).toBe(42);
+    expect(WORKBENCH_REGIONS.length).toBe(52);
     for (const id of [
       "core/agents.launch-bar",
+      "core/composer.trailing-actions",
+      "core/composer.attachments-menu",
+      "core/conversation.checkpoint-fork",
+      "core/conversation.background-drawer",
+      "core/model.agy-accounts",
+      "core/shell.side-workspace",
+      "core/schedules.attention",
+      "core/usage.task-outcomes",
+      "core/media.online-meetings",
+      "core/media.health-starter",
       "core/navigation.sidebar-hover-card",
       "core/navigation.sidebar-agents",
       "core/navigation.sidebar-footer",
@@ -1179,12 +1189,11 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     });
     await flush();
 
-    // Non-fullscreen Feed shows all public regions + 1 assistant-private Saved Prompts region;
-    // filter to "agents" narrows to 6 regions, and "workspace" narrows to 15 regions
-    // (Overview Cards, Overview Header, File Browser, Workspace Tabs, File Toolbar, File Preview,
-    // Terminal Actions, Inbox Filter Bar, Inbox Detail Toolbar, Tasks Board Toolbar, Task Detail Toolbar,
-    // Schedules, Devices, Spaces, Web Preview)
-    expect(host.querySelectorAll("[data-feed-slot]")).toHaveLength(WORKBENCH_REGIONS.length + 1);
+    // Non-fullscreen Feed shows all enabled public regions + 1 assistant-private Saved Prompts region;
+    // the 3 module-only regions (trailing-actions/voice, online-meetings/recording, health-starter/health)
+    // stay hidden when their modules are not registered/enabled.
+    // Filter to "agents" narrows to 6 regions, and "workspace" narrows to 18 enabled regions.
+    expect(host.querySelectorAll("[data-feed-slot]")).toHaveLength(WORKBENCH_REGIONS.length - 3 + 1);
     await act(async () => {
       host.querySelector<HTMLButtonElement>('[data-feed-filter="agents"]')!.click();
     });
@@ -1194,7 +1203,7 @@ describe("InterfaceLayoutPage runtime behavior", () => {
       host.querySelector<HTMLButtonElement>('[data-feed-filter="workspace"]')!.click();
     });
     await flush();
-    expect(host.querySelectorAll("[data-feed-slot]")).toHaveLength(15);
+    expect(host.querySelectorAll("[data-feed-slot]")).toHaveLength(18);
 
     // Expand "More" (collapsed by default to match real Sidebar 1:1), then click nav:kb -> opens Notion 36px FloatBar portaled to document.body
     const moreToggle1 = host.querySelector<HTMLButtonElement>('[data-preview-more-toggle="true"]');
@@ -1869,6 +1878,49 @@ describe("InterfaceLayoutPage runtime behavior", () => {
   const headerRegion = "core/conversation.header";
   const sidebarRegion = "core/navigation.sidebar-conversations";
   const tabsRegion = "core/navigation.mobile-tab-bar";
+  const footerRegion = "core/message.footer";
+  const composerStatusRegion = "core/composer.status-bar";
+  it.each([
+    [footerRegion, undefined, "Unlimited", 19, undefined],
+    [footerRegion, 19, "19", 18, "unlimited"],
+    [footerRegion, 0, "All → More (0)", undefined, 1],
+    [composerStatusRegion, undefined, "Unlimited", 3, undefined],
+    [composerStatusRegion, 3, "3", 2, "unlimited"],
+    [composerStatusRegion, 0, "0", undefined, 1],
+  ] as const)(
+    "steps newly configured %s from limit %s including clear-to-unlimited", async (region, limit, label, lower, higher) => {
+      const snapshot = makeSnapshot({ withSecondEntry: true });
+      const bucket: UIPlacementBucket = {
+        region_id: uIPlacementRegionID(region), scope: uIPlacementScope("web:regular"), limit,
+        entries: [
+          { id: uIPlacementID(region === footerRegion ? "core/message.copy" : "core/composer.status-source"), visibility: "pinned", binding: { hosts: ["web"] } },
+        ],
+      };
+      snapshot.layout.baseline.push(bucket);
+      snapshot.recommendation.baseline.push(bucket);
+      const { patches } = await seedLivePlacements(snapshot);
+      await act(async () => root.render(<InterfaceLayoutPage />));
+      await flush();
+      const card = host.querySelector<HTMLElement>(`[data-feed-slot="${region}"]`)
+        ?? host.querySelector<HTMLElement>('[data-feed-slot="core/composer.actions"]')!;
+      const value = card.querySelector<HTMLElement>(`[data-limit-region="${region}"]`);
+      expect(value?.textContent).toBe(label);
+      const stepperRoot = value!.closest<HTMLElement>(".uil-stepper")!;
+      for (const [step, expected] of [["inc", higher], ["dec", lower]] as const) {
+        const button = stepperRoot.querySelector<HTMLButtonElement>(`[data-limit-step="${step}"]`);
+        expect(button?.disabled).toBe(expected === undefined);
+        if (expected === undefined) continue;
+        await act(async () => button!.click());
+        await flush();
+        expect(patches.at(-1)?.operations).toEqual([
+          expected === "unlimited"
+            ? { op: "clear_override", target: { region_id: region, scope: "web:regular" }, leaf: "limit" }
+            : { op: "set_limit", target: { region_id: region, scope: "web:regular" }, limit: expected },
+        ]);
+      }
+    },
+  );
+
   it.each([
     [sidebarRegion, 3, "3", undefined, 5],
     [sidebarRegion, 10, "10", 8, 12],
@@ -2370,8 +2422,9 @@ describe("InterfaceLayoutPage runtime behavior", () => {
     const hiddenToggle = host.querySelector<HTMLButtonElement>('[data-testid="uil-show-hidden-toggle"]')!;
     // The leader timeline retirement (#35466) leaves 13 default-hidden controls; the
     // task outcomes settings row and core/message.background-activity (default hidden =
-    // folded, #36137) each add one, and core/message.add-to-outline (#38708) one more, so the merged total is 16.
-    expect(hiddenToggle.querySelector('[data-testid="uil-hud-hidden-count"]')?.textContent).toBe("16");
+    // folded, #36137) each add one, core/message.add-to-outline (#38708) adds one,
+    // and core/files.touched-only adds one, so the merged total is 17.
+    expect(hiddenToggle.querySelector('[data-testid="uil-hud-hidden-count"]')?.textContent).toBe("17");
     expect(host.querySelector('[data-vis-btn="core/conversation.new-segment:more"]')?.getAttribute("aria-pressed")).toBe("true");
     // Auto Rename, the row direction badge, the direction view switcher, inbox hand-off images, and Keep in Unread are all opt-in.
     expect(host.querySelector('[data-vis-btn="core/agents.row-promote-unread:hidden"]')?.getAttribute("aria-pressed")).toBe("true");

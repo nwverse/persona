@@ -217,7 +217,7 @@ func (s *Service) todoAsksInZone(ctx context.Context, loc *time.Location, ids ma
 					for i := range a.VisualEvidence.Screenshots {
 						shot := &a.VisualEvidence.Screenshots[i]
 						if shot.FileIndex > 0 {
-							shot.ImageURL = "/api/v1/todos/" + url.PathEscape(w.todo) + "/images/decision-" +
+							shot.ImageURL = "/api/v1/tasks/" + url.PathEscape(w.todo) + "/images/decision-" +
 								w.ask.AskedAt.UTC().Format(time.RFC3339Nano) + "-" + strconv.Itoa(shot.FileIndex-1)
 						}
 					}
@@ -386,12 +386,14 @@ func (s *Service) pushDecisionAbout(ctx context.Context, id string, overdueRound
 		n.Title, n.Body = s.redactedNotice(ctx, l, space)
 		n.Todo.Options, n.Todo.Lockscreen = nil, assistantwire.OwnerAskLockscreenOpenOnly
 	}
-	res, err := s.hub.NotifyRequest(ctx, NotifyRequest{Notification: n})
+	cardSource := decisionCardSource(a.WhyOwner)
+	notifyCtx := withCardLedger(ctx, cardSource, n.SessionID)
+	res, err := s.hub.NotifyRequest(notifyCtx, NotifyRequest{Notification: n})
 	if err != nil {
 		s.logf("task %s: decision push: %v", id, err)
 		return false, err
 	}
-	s.noteCardResult(ctx, decisionCardSource(a.WhyOwner), n, res)
+	s.noteCardResult(notifyCtx, cardSource, n, res)
 	return true, nil
 }
 
