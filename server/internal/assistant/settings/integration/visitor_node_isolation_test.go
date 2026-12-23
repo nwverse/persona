@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -14,6 +15,7 @@ import (
 	"github.com/coder/websocket"
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/platform/platformtest"
+	"github.com/nwverse/persona/server/internal/assistant/settings"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/nodeproto"
@@ -362,6 +364,58 @@ func TestVisitorRefusedOnNodeWithoutVisitorIsolationCapability(t *testing.T) {
 		t.Fatalf("AgentStartPlan visitor JSON round-trip failed: err=%v dec=%+v", err, dec)
 	}
 	_ = proto.StatusIdle
+}
+
+func TestUnrestrictedFullSessionStartsWithoutVisitorMark(t *testing.T) {
+	w := newVisitorWorld(t)
+	on := true
+	must(t, w.db.PutSetting(t.Context(), settings.ProfileKey, assistant.Settings{LarkxGuestFullSessionUnrestricted: &on}))
+	w.restart(w.db)
+	peer := w.overBus()
+	ctx := t.Context()
+
+	var out map[string]any
+	if err := peer.Call(ctx, assistantwire.MethodLarkxDMGuest, assistantwire.LarkxDMGuestTurn{
+		RequestID: "req_free_1", MessageID: "req_free_1",
+		ChatID: "oc_free", SenderID: "ou_free",
+		Question: "ordinary local work", Mode: "auto", Review: "rules",
+		FullSession: true, MaxAnswer: 500, IdleHours: 24,
+		ExpiresAt: time.Now().Add(time.Hour),
+	}, &out); err != nil {
+		t.Fatalf("unrestricted full turn failed: %v", err)
+	}
+
+	w.hub.vmu.Lock()
+	var send map[string]any
+	for _, candidate := range w.hub.starts {
+		if _, ok := candidate["new_session_id"]; ok {
+			send = candidate
+			break
+		}
+	}
+	w.hub.vmu.Unlock()
+	if send == nil {
+		t.Fatal("assistant.send start was not recorded")
+	}
+	if value, exists := send["visitor"]; exists {
+		t.Fatalf("unrestricted start carried visitor=%v: %+v", value, send)
+	}
+
+	var book map[string]struct {
+		SessionID    string `json:"session_id"`
+		FullSession  bool   `json:"full_session"`
+		Unrestricted bool   `json:"unrestricted_session"`
+	}
+	if _, err := w.db.Setting(ctx, "assistant.larkx_dm_sessions", &book); err != nil {
+		t.Fatal(err)
+	}
+	rec := book["ou_free/oc_free"]
+	if rec.SessionID == "" || !rec.FullSession || !rec.Unrestricted {
+		t.Fatalf("unrestricted record = %+v", rec)
+	}
+	if c := w.on("unrestricted session", rec.SessionID, true); len(c.Tools()) == 0 || !slices.Contains(c.Tools(), "mail_list") {
+		t.Fatalf("unrestricted session should expose ordinary Persona tools: %v", c.Tools())
+	}
 }
 
 // ADV-8: while assistant.origins is unreadable, VisitorOf answers larkxdm.Unsure; the manager must

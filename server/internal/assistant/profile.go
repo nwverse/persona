@@ -382,10 +382,11 @@ type Settings struct {
 	// (#12295, task_lessons.go). nil is off (the default): no model call, no lesson written, no prompt changed.
 	TaskLessons *bool `json:"task_lessons,omitempty"`
 	// WaitUntil lets an execution Agent yield on a durable external condition instead of polling. nil is off.
-	WaitUntil                      *bool `json:"wait_until,omitempty"`
-	AcceptGoalLandingCheck         *bool `json:"accept_goal_landing_check,omitempty"`
-	AcceptUnlandedFollowupRequired *bool `json:"accept_unlanded_followup_required,omitempty"`
-	HandoffRequiresStructure       *bool `json:"handoff_requires_structure,omitempty"`
+	WaitUntil                         *bool `json:"wait_until,omitempty"`
+	AcceptGoalLandingCheck            *bool `json:"accept_goal_landing_check,omitempty"`
+	AcceptUnlandedFollowupRequired    *bool `json:"accept_unlanded_followup_required,omitempty"`
+	HandoffRequiresStructure          *bool `json:"handoff_requires_structure,omitempty"`
+	LarkxGuestFullSessionUnrestricted *bool `json:"larkx_guest_full_session_unrestricted,omitempty"`
 	// SpaceLocalReview is spacereview.SettingKey: an isolated space's tool-free draft review. nil is off.
 	SpaceLocalReview *bool `json:"space_local_review_enabled,omitempty"`
 	// MemoryDreaming consolidates durable preferences and explicit corrections from the idle main chat into

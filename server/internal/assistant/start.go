@@ -848,7 +848,7 @@ func (s *Service) startConversationOn(ctx context.Context, p StartParams, main b
 		} else if p.GuestGroup != "" {
 			err = s.guestSetGroup(ctx, machine, guestID, p.GuestGroup, p.GuestTools)
 		} else if p.GuestLarkxDM != "" {
-			err = guestSetLarkxDM(s, ctx, machine, guestID, p.GuestLarkxDM, p.GuestTools)
+			err = s.meetingSession().PutGuest(ctx, guestID, larkxdm.GuestRecord(machine, guestID, p.GuestLarkxDM, p.GuestTools))
 		} else {
 			err = s.guestSet(ctx, machine, guestID, p.GuestTools)
 		}

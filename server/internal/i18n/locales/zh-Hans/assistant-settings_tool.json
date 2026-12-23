@@ -674,5 +674,7 @@
   "change_pinned_skill_summary_item_bytes": "「置顶技能摘要单项预算」：{before} → {after} 字节。",
   "saved_pinned_skill_summary_item_bytes": "已保存技能摘要单项预算。",
   "title_require_owner_acceptance": "任务完成后一律由我验收",
-  "change_require_owner_acceptance": "「任务完成后一律由我验收」：{before} → {after}"
+  "change_require_owner_acceptance": "「任务完成后一律由我验收」：{before} → {after}",
+  "change_larkx_guest_full_session_unrestricted": "「将完整飞书私聊会话按普通本机权限运行」：{before} → {after}",
+  "title_larkx_guest_full_session_unrestricted": "将完整飞书私聊会话按普通本机权限运行"
 }

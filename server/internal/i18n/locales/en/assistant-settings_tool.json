@@ -674,5 +674,7 @@
   "change_pinned_skill_summary_item_bytes": "“Pinned skill summary per-skill budget”: {before} → {after} bytes.",
   "saved_pinned_skill_summary_item_bytes": "The per-skill summary budget was saved.",
   "title_require_owner_acceptance": "Always ask me to accept finished tasks",
-  "change_require_owner_acceptance": "“Always ask me to accept finished tasks”: {before} → {after}"
+  "change_require_owner_acceptance": "“Always ask me to accept finished tasks”: {before} → {after}",
+  "change_larkx_guest_full_session_unrestricted": "“Run full private-DM sessions with ordinary local permissions”: {before} → {after}",
+  "title_larkx_guest_full_session_unrestricted": "Run full Lark DM sessions with ordinary local permissions"
 }

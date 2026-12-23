@@ -730,6 +730,9 @@ const startedFrom = "from:"
 // or why they cannot be read. A confirmed entry already recorded in the visitor-starts book still holds even when the
 // full-session table cannot be read right now.
 func (s *Service) VisitorKept(ctx context.Context, session string) (string, error) {
+	if s.UnrestrictedSession(ctx, session) {
+		return "", nil
+	}
 	full, fullErr := s.FullSession(ctx, session)
 	if fullErr == nil && full {
 		return session, nil

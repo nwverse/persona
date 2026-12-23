@@ -674,5 +674,7 @@
   "change_pinned_skill_summary_item_bytes": "「固定スキル要約の 1 件あたり予算」: {before} → {after} バイト。",
   "saved_pinned_skill_summary_item_bytes": "1 件あたりの要約予算を保存しました。",
   "title_require_owner_acceptance": "完了したタスクは必ず自分で承認する",
-  "change_require_owner_acceptance": "「完了したタスクは必ず自分で承認する」：{before} → {after}"
+  "change_require_owner_acceptance": "「完了したタスクは必ず自分で承認する」：{before} → {after}",
+  "change_larkx_guest_full_session_unrestricted": "「完全な Lark 個人チャットセッションを通常のローカル権限で実行する」：{before} → {after}",
+  "title_larkx_guest_full_session_unrestricted": "完全な Lark DM セッションを通常のローカル権限で実行"
 }

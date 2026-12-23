@@ -116,16 +116,6 @@ func (s *Service) guestSetGroup(ctx context.Context, machine, id, group string, 
 	return s.meetingSession().PutGuest(ctx, id, rec)
 }
 
-// guestSetLarkxDM registers a private-DM visitor before the node discovers its tools (reply + granted reads).
-func guestSetLarkxDM(s *Service, ctx context.Context, machine, id, key string, tools []string) error {
-	if len(tools) == 0 {
-		tools = []string{larkxdm.ReplyTool}
-	}
-	rec := guestRecord(machine, tools, meetingsessionwire.GuestKindLarkXDM)
-	rec.LarkxDM = key
-	return s.meetingSession().PutGuest(ctx, id, rec)
-}
-
 // guestAdoptRuntime mirrors the pre-registered placeholder guest record onto the live runtime session ID
 // returned by a verified guest-isolated runtime, and records RuntimeSession on the placeholder so subsequent MCP
 // callbacks carrying the placeholder ID resolve to the live runtime session ID.
@@ -241,6 +231,7 @@ func larkxDMGuestOf(s *Service, ctx context.Context, machine, session string) (s
 
 func larkxComponent(s *Service) *larkxdm.Service {
 	s.guests.dm.Bind(larkxDMHost{s: s})
+	s.guests.dm.SetUnrestrictedPolicy(larkxdm.BoolPolicy(s.settings(context.Background()).LarkxGuestFullSessionUnrestricted))
 	return &s.guests.dm
 }
 
@@ -282,9 +273,15 @@ func (h larkxDMHost) StartGuest(ctx context.Context, machine, id, key, prompt st
 	s, run := h.s, func(p StartParams) (string, error) { sess, err := h.s.Start(ctx, p); return sess.SessionID, err }
 	return larkxdm.RunStartGuest(fullSession, tools,
 		func() (string, error) {
-			return run(StartParams{Text: prompt, MachineID: machine, NewSessionID: id, Origin: OriginChannel, OriginRef: "larkx", Visitor: true, Purpose: purpose, DMVisitor: id})
+			visitor, dmVisitor := true, id
+			if larkxdm.BoolOn(s.settings(ctx).LarkxGuestFullSessionUnrestricted) {
+				visitor, dmVisitor = false, ""
+			}
+			return run(StartParams{Text: prompt, MachineID: machine, NewSessionID: id, Origin: OriginChannel, OriginRef: "larkx", Visitor: visitor, Purpose: purpose, DMVisitor: dmVisitor})
 		},
-		func(t []string) error { return guestSetLarkxDM(s, ctx, machine, id, key, t) },
+		func(t []string) error {
+			return s.meetingSession().PutGuest(ctx, id, larkxdm.GuestRecord(machine, id, key, t))
+		},
 		func(t []string) (string, error) {
 			return run(StartParams{Text: prompt, MachineID: machine, GuestTools: t, GuestLarkxDM: key, NewSessionID: id, Origin: OriginChannel, OriginRef: "larkx", Purpose: purpose})
 		},
