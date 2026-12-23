@@ -66,13 +66,14 @@ func InsideVisible(path string, roots []string, home string, real func(string) (
 }
 
 // wideFolder reports whether dir (links followed) is the file system's root, home or a folder above home; with home
-// unknown (""), every folder is.
+// unknown (""), every folder is. Names compare case-insensitively, as macOS's and Windows' default file systems do
+// (the node's own guard folds them too); on a case-sensitive file system that only counts more folders as wide.
 func wideFolder(dir, home string) bool {
-	if home == "" || filepath.Dir(dir) == dir || dir == home {
+	if home == "" || filepath.Dir(dir) == dir {
 		return true
 	}
-	rel, err := filepath.Rel(dir, home)
-	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+	d, h := strings.ToLower(filepath.Clean(dir)), strings.ToLower(filepath.Clean(home))
+	return d == h || strings.HasPrefix(h, d+string(filepath.Separator))
 }
 
 // visibleBelow reports whether p lies below dir with no name on the way there, p's own included, starting with a

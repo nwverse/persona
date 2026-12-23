@@ -113,3 +113,24 @@ func TestInsideVisibleReachesOnlyTheFilesDirectlyInAWideFolder(t *testing.T) {
 		}
 	}
 }
+
+// Whether a folder is wide compares names case-insensitively: a home folder written in other letters (the same
+// folder on macOS) is still the home folder.
+func TestWideFolderIgnoresLetterCase(t *testing.T) {
+	p := filepath.FromSlash
+	for _, tc := range []struct {
+		dir, home string
+		want      bool
+	}{
+		{p("/Users/alice"), p("/Users/alice"), true},
+		{p("/users/ALICE"), p("/Users/alice"), true},
+		{p("/USERS"), p("/Users/alice"), true},
+		{p("/Users/alice/proj"), p("/users/Alice"), false},
+		{p("/Users/al"), p("/Users/alice"), false},
+		{p("/srv/site"), "", true},
+	} {
+		if got := wideFolder(tc.dir, tc.home); got != tc.want {
+			t.Errorf("wideFolder(%s, %s) = %v, want %v", tc.dir, tc.home, got, tc.want)
+		}
+	}
+}
