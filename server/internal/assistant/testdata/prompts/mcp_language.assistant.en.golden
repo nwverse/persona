@@ -12,7 +12,7 @@
       "required": []
     },
     "defer_loading": true,
-    "access": "read"
+    "access": "write"
   },
   {
     "name": "ask_user",
@@ -416,7 +416,7 @@
   },
   {
     "name": "schedule_routine",
-    "description": "Create/edit routine (`id`: list_followups). `time` (HH:MM 24h)+`weekdays` (1=Mon-7=Sun; omit=daily) or `cron` (5-field or @hourly/@daily/@weekly/@monthly/@yearly) in the user's zone (≥5m; 0/7=Sun; Vixie OR; no seconds/@every/TZ=; check next runs). Inherits Main launcher/model/effort (`launcher` empty=Main; `model` id, empty=default); `tier` (role) replaces them. `fresh_each_run`: separate run chat + note. `todo_id`: supervised to-do (\"\"=clear; tracks progress/stalls). `page_id` (pg_): immutable dashboard; options enforced. `report`: daily north-star lines. `until`: RFC3339 or 30m/2h/1d; null clears. `run_if`: owner-approved pre-run shell check (0 runs/1 skips; null removes). Recurring writes need a card unless `user_requested` or `autonomous`; pause/delete need none. Clear a resolved current radar alert: only `id`, `ack_alert` (row's alert_id), optional audit `ack_note`; responsible supervisor only; later occurrences alert again.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
+    "description": "Create/edit routine (`id`: list_followups). `time` (HH:MM 24h)+`weekdays` (1=Mon-7=Sun; omit=daily) or `cron` (5-field or @hourly/@daily/@weekly/@monthly/@yearly) in user TZ (≥5m; 0/7=Sun; Vixie OR; no seconds/@every/TZ=; check next runs). Main launcher/model/effort by default (empty resets); `tier` replaces all. `fresh_each_run`: separate run chat + note. `todo_id`: supervised to-do (\"\"=clear). `page_id` (pg_): fixed dashboard. `report`: daily north-star lines. `until`: RFC3339 or 30m/2h/1d; null clears. `run_if`: owner-approved pre-run shell check (0 runs/1 skips; null removes). Recurring writes need approval unless `user_requested`, `autonomous`, pause or delete. Clear resolved radar alert: only `id`, `ack_alert` (row's alert_id), optional `ack_note`; responsible supervisor only; may recur.\n\nWrite newly generated user-facing arguments, such as titles, reasons, criteria and messages, in English unless the user requests another language or the field requires source wording. Preserve quoted source text, identifiers, tool and parameter names, enum values and command prefixes exactly. Language does not change approval requirements or permission boundaries.",
     "input_schema": {
       "type": "object",
       "properties": {
@@ -425,6 +425,10 @@
         },
         "page_id": {
           "type": "string"
+        },
+        "execution_machine_id": {
+          "type": "string",
+          "description": "Computer ID; empty=inherit"
         },
         "fresh_each_run": {
           "type": "boolean"
@@ -1087,7 +1091,7 @@
     },
     "defer_loading": true,
     "work_guide_tool": true,
-    "access": "read"
+    "access": "write"
   },
   {
     "name": "agent_switch",
@@ -2750,7 +2754,7 @@
       "additionalProperties": false
     },
     "defer_loading": true,
-    "access": "read"
+    "access": "write"
   },
   {
     "name": "secret_run",
@@ -3026,7 +3030,7 @@
       ]
     },
     "defer_loading": true,
-    "access": "read"
+    "access": "write"
   },
   {
     "name": "launcher_import",
@@ -3194,7 +3198,7 @@
       }
     },
     "defer_loading": true,
-    "access": "read"
+    "access": "write"
   },
   {
     "name": "view_update",
@@ -5096,7 +5100,7 @@
       "additionalProperties": false
     },
     "defer_loading": true,
-    "access": "read"
+    "access": "write"
   },
   {
     "name": "todo_repositories_get",
@@ -5849,7 +5853,7 @@
     },
     "defer_loading": true,
     "work_guide_tool": true,
-    "access": "read"
+    "access": "write"
   },
   {
     "name": "leader_progress",
@@ -5881,7 +5885,7 @@
     },
     "defer_loading": true,
     "work_guide_tool": true,
-    "access": "read"
+    "access": "write"
   },
   {
     "name": "decision_record",
@@ -5918,7 +5922,7 @@
       "additionalProperties": false
     },
     "defer_loading": true,
-    "access": "read"
+    "access": "write"
   },
   {
     "name": "decisions_query",
@@ -5979,7 +5983,7 @@
       "additionalProperties": false
     },
     "defer_loading": true,
-    "access": "read"
+    "access": "write"
   },
   {
     "name": "rulebook_read",
@@ -6673,7 +6677,7 @@
       }
     },
     "defer_loading": true,
-    "access": "read"
+    "access": "write"
   },
   {
     "name": "direction_get",
@@ -6923,7 +6927,7 @@
     },
     "defer_loading": true,
     "work_guide_tool": true,
-    "access": "read"
+    "access": "write"
   },
   {
     "name": "task_links",
@@ -6987,7 +6991,7 @@
     },
     "defer_loading": true,
     "work_guide_tool": true,
-    "access": "read"
+    "access": "write"
   },
   {
     "name": "task_decisions",
@@ -7027,7 +7031,7 @@
     },
     "defer_loading": true,
     "work_guide_tool": true,
-    "access": "read"
+    "access": "write"
   },
   {
     "name": "task_external_run",
