@@ -31,8 +31,9 @@ import (
 // and recorded in assistant.notifications with its held reason.
 
 // Decision is the gate's verdict on one notify_user or phone_notify call: its class, the card source the notice
-// carries, its level after the track's push_cap, why it is held (empty when it may ring), the owner quote to use up
-// once it went out, and whether the phone shows it hushed. Decay carries optional ignore-history advice or the audit
+// carries, its level after the track's push_cap, why it is held (empty when it may ring), the owner quote it rings on,
+// and whether the phone shows it hushed. Quote holds that owner quote until the notice went out or did not; it is nil
+// unless the decision was made by a Reserving gate. Decay carries optional ignore-history advice or the audit
 // of an applied downgrade; its JSON exclusion keeps the established decision representation byte-for-byte stable.
 type Decision struct {
 	GateClass         assistantwire.PushGateClass
@@ -44,6 +45,7 @@ type Decision struct {
 	UnverifiedP0      bool
 	Hush              bool
 	Decay             *assistantwire.AttentionDecayPolicyResult `json:"-"`
+	Quote             *Reservation                              `json:"-"`
 }
 
 // IsInternalScheduleCaller reports whether session is an internal non-owner conversation (Inbox AI twin or
@@ -212,7 +214,7 @@ func (c *Component) verifyTypedQuote(ctx context.Context, machine, session, quot
 			continue
 		}
 		tok := ownerQuoteToken(machine, session, it, norm, zeroOcc[i])
-		if c.host.QuoteConsumed(ctx, tok, now) {
+		if !c.takeQuote(ctx, tok, now) {
 			used = true
 			continue
 		}
@@ -278,6 +280,7 @@ func (c *Component) classify(ctx context.Context, machine, session, rawLevel, ow
 				CardSource:      c.ownerAskedCard,
 				CappedLevel:     capped,
 				ConsumeQuoteKey: token,
+				Quote:           c.reserving,
 			}
 		}
 		quoteRejectReason = reject

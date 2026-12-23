@@ -14,6 +14,7 @@ import (
 	"time"
 
 	preparedapproval "github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
@@ -452,54 +453,114 @@ func TestInternalRequestWithoutReviewerEndsUnanswered(t *testing.T) {
 	}
 }
 
-// An internal question nobody reviewed goes back to the app without ringing the phone, whichever way its review ended;
-// the owner still answers it there, and the waiting call always returns.
+// An internal question nobody reviewed goes back to the app without ringing the phone and lets go of its turn at once,
+// whichever way its review ended: how it ends comes to the conversation as a message. One that cannot be kept closes.
 func TestInternalQuestionNobodyReviewedStaysInTheApp(t *testing.T) {
-	const ask = `{"decision_scope":"internal","questions":[{"question":"Which shard?","options":[{"label":"Affected"},{"label":"All"}]}]}`
-	for _, name := range []string{"hold ends", "reviewer takes no message", "no reviewer", "nobody answers"} {
+	const ask = `{"decision_scope":"internal","wait":%t,"questions":[{"question":"Which shard?","options":[{"label":"Affected"},{"label":"All"}]}]}`
+	for _, name := range []string{"hold ends", "reviewer takes no message", "reviewer is gone", "no reviewer", "nobody answers", "no room to keep it"} {
 		t.Run(name, func(t *testing.T) {
 			e := newRouteEnv(t, todoTestDB(t), false)
+			ctx, kept, asker := context.Background(), 0, "lead1"
 			switch name {
 			case "reviewer takes no message":
 				refuseSendsTo(e.f, "conv1", &rpc.Error{Code: proto.CodeAgyChannelRequired, Message: "sign in again"})
-			case "no reviewer", "nobody answers":
+			case "reviewer is gone":
+				asker = "conv1" // the main conversation's own question, with an independent reviewer
+				e.f.mu.Lock()
+				e.f.known["bg1"] = true
+				e.f.mu.Unlock()
+				convs := []proto.Session{{SessionID: "conv1", MachineID: "server", Cwd: assistantHome, Assistant: true, Status: proto.StatusIdle}, {SessionID: "bg1", MachineID: "server", Cwd: assistantHome, Assistant: true, Status: proto.StatusIdle}}
+				e.sessions("server", convs...)
+				e.f.setSessions("server", convs...)
+				setSettings(t, e.s, func(v *Settings) { v.BackgroundSupervisor, v.BackgroundSupervisorMachineID = "bg1", "server" })
+			case "no reviewer", "nobody answers", "no room to keep it":
 				setSettings(t, e.s, func(v *Settings) { v.Main, v.BackgroundSupervisor = "", "" })
 			}
-			if old := askUserWait; name == "nobody answers" {
-				askUserWait = 700 * time.Millisecond
+			if old := askUserWait; name == "nobody answers" { // the others keep the real wait: hours
+				askUserWait = 3 * time.Second
 				t.Cleanup(func() { askUserWait = old })
+			}
+			for ; name == "no room to keep it" && kept < askLaterMax; kept++ {
+				if _, err := e.s.toolAskUser(ctx, "server", "another-agent", json.RawMessage(fmt.Sprintf(ask, false))); err != nil {
+					t.Fatal(err)
+				}
 			}
 			got := make(chan string, 1)
 			go func() {
-				text, err := e.s.toolAskUser(context.Background(), "server", "standalone-agent", json.RawMessage(ask))
+				text, err := e.s.toolAskUser(ctx, "server", asker, json.RawMessage(fmt.Sprintf(ask, true)))
 				got <- fmt.Sprint(text, err)
 			}()
-			waitFor(t, "the question is out", func() bool { return len(e.s.pendingQuestions()) == 1 })
-			id := e.s.pendingQuestions()[0].ID
 			if name == "hold ends" {
-				e.noticeWith("conv1", "interaction_id="+id)
+				waitFor(t, "its reviewer has it", func() bool { return hasRelayFrom(e.s, "conv1", cardAskUser, "") })
 				e.s.askTick(time.Now().Add(askHoldFor + time.Second))
 			}
-			waitFor(t, "the owner can answer it in the app", func() bool {
-				shown, ok := e.shown(id)
-				_, routed := e.s.routedTo(id, "conv1", true)
-				return ok && !shown.Delegating && !routed
-			})
-			want := "expired without a supervisor answer"
+			if name == "reviewer is gone" {
+				waitFor(t, "its reviewer has it", func() bool { return hasRelayFrom(e.s, "bg1", cardAskUser, "") })
+				setSettings(t, e.s, func(v *Settings) { v.BackgroundSupervisor = "" })
+				ix, _ := e.s.pendingIx(e.s.pendingQuestions()[0].ID)
+				e.s.fleet.mu.Lock()
+				head := relayMsg{Card: ix.ID, Tool: cardAskUser, From: cardAskUser, At: e.s.fleet.interactions[ix.ID].route.held, CardCreatedAt: ix.CreatedAt}
+				e.s.fleet.mu.Unlock()
+				if out := e.s.fallbackGoneCardReviewerCurrentOutcome(ctx, "server", "bg1", head); !out.terminal {
+					t.Fatalf("the gone reviewer's question: %+v, want it settled", out)
+				}
+			}
+			var text string
+			select {
+			case text = <-got:
+			case <-time.After(10 * time.Second):
+				t.Fatalf("the call still holds the turn, for up to %v", askUserWait)
+			}
+			if name == "no room to keep it" {
+				if !strings.Contains(text, "ended without a supervisor answer") || len(e.s.pendingQuestions()) != kept || len(e.f.pushed()) != 0 {
+					t.Fatalf("got %q with %d questions out, want it closed and the %d others kept", text, len(e.s.pendingQuestions()), kept)
+				}
+				return
+			}
+			id, told := e.s.pendingQuestions()[0].ID, "ended without an answer"
+			if shown, ok := e.shown(id); !strings.Contains(text, "no longer holds this turn") || !ok || shown.Delegating {
+				t.Fatalf("got %q, card %+v, want it answerable in the app and the turn let go", text, shown)
+			}
 			if name != "nobody answers" {
-				want = "The user answered:\n- Which shard? → Affected"
+				told = "Affected"
 				w := httptest.NewRecorder()
 				e.s.fleetHandler(http.NotFoundHandler()).ServeHTTP(w, httptest.NewRequest("POST", "/api/v1/interactions/"+id+"/resolve", strings.NewReader(`{"answers":{"Which shard?":"Affected"}}`)))
 				if w.Code != http.StatusOK {
 					t.Fatalf("the owner's answer in the app: %d %s", w.Code, w.Body)
 				}
 			}
-			if text := <-got; !strings.Contains(text, want) {
-				t.Fatalf("the asking conversation got %q, want %q", text, want)
-			}
+			e.noticeWith(asker, told)
 			e.settle()
 			if tally := todayLedgerTally(t, e.s); e.pushesOf(id) != 0 || tally.ByKind[cardCatNone] != 0 {
 				t.Fatalf("rang the phone %d times, ledger %+v", e.pushesOf(id), tally)
+			}
+		})
+	}
+}
+
+// "Agents' cards come straight to me" never covers ask_user (ask_owner.go): a dispatched conversation's internal question
+// goes to its reviewer without ringing, and its owner question still reaches the owner under its own source.
+func TestDispatchedAskUserKeepsItsRouteWithAgentCardsToOwner(t *testing.T) {
+	for rights, source := range map[string]string{`"decision_scope":"internal"`: "", `"why_owner":"only_owner_knows"`: cardDecisionOwnerKnows, `"owner_action":"spending"`: cardPlanMoney} {
+		t.Run(rights, func(t *testing.T) {
+			e := newRouteEnv(t, todoTestDB(t), false)
+			setSettings(t, e.s, func(v *Settings) { v.AgentCardSupervision = agentCardSupervisionOff })
+			if err := e.s.custodyStore().PutCustody(t.Context(), db.CustodyRow{ChildMachine: "server", ChildSession: "standalone-agent",
+				ParentKind: db.CustodyParentConversation, ParentMachine: "server", ParentSession: "conv1", Origin: "todo", TodoID: "todo_custody"}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := e.s.toolAskUser(context.Background(), "server", "standalone-agent", json.RawMessage(`{`+rights+`,"wait":false,"questions":[{"question":"Which shard?","options":[{"label":"A"},{"label":"B"}]}]}`)); err != nil {
+				t.Fatal(err)
+			}
+			id := e.s.pendingQuestions()[0].ID
+			if source == "" {
+				e.noticeWith("conv1", "interaction_id="+id)
+			} else {
+				waitFor(t, "the owner's question is counted", func() bool { return cardsToday(t, e.s)[source].N == 1 })
+			}
+			e.settle()
+			if want := len(source) > 0; (e.pushesOf(id) == 1) != want || todayLedgerTally(t, e.s).ByKind[cardCatNone] != 0 {
+				t.Fatalf("rang %d times, ledger %+v, want it to ring: %v", e.pushesOf(id), cardsToday(t, e.s), want)
 			}
 		})
 	}

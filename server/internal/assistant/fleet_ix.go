@@ -233,6 +233,7 @@ func (s *Service) holdUnroutedInternalAgentCard(ix proto.Interaction, reason str
 	shown := p.ix
 	s.fleet.mu.Unlock()
 	s.show(shown)
+	s.releaseUnreviewed(ix.ID)
 	s.workEvent(ix.MachineID, ix.SessionID, "ask_internal_unavailable", map[string]any{
 		"id": ix.ID, "source": src, "reason": reason,
 	})

@@ -871,6 +871,7 @@ func (s *Service) askTick(now time.Time) {
 	}
 	for _, ix := range standalone {
 		s.show(ix) // Restore the app controls without sending an alert to another surface.
+		s.releaseUnreviewed(ix.ID)
 	}
 }
 

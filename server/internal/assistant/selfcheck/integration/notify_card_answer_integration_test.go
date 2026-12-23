@@ -3,9 +3,11 @@ package integration_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -226,5 +228,42 @@ func TestCardAnswerNotTheOwnersNeverRings(t *testing.T) {
 	}
 	if got := realLedgerRows(t, e.store)["notify_owner_asked"]; got != (assistantwire.CardLedgerCount{}) {
 		t.Fatalf("ledger = %+v, want nothing rung as asked by the owner", got)
+	}
+}
+
+// Parallel calls of one turn that quote the same answer ring once. Each has a title of its own: the hub drops identical
+// notices sent together by itself.
+func TestParallelNoticesOnOneCardAnswerRingOnce(t *testing.T) {
+	const session, calls = "conv-side", 8
+	e := newCardAnswerEnv(t, "conv-main", session)
+	id := e.ask(session, map[string]any{"why_owner": "only_owner_knows"})
+	e.resolve(cardOwnerDeviceToken, id, `{"answers":{"`+cardQuestion+`":"`+cardPicked+`"}}`)
+	title := func(i int) string { return fmt.Sprintf("Installed %d", i) }
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for i := range calls {
+		wg.Go(func() {
+			raw, err := json.Marshal(map[string]any{"title": title(i), "body": "It is done", "owner_quote": cardPicked})
+			<-start
+			if res := e.svc.Tool(context.Background(), assistant.ToolCall{Name: "notify_user", Arguments: raw, MachineID: "m1", SessionID: session}); err != nil || res.IsError {
+				t.Errorf("notify_user: %v %+v", err, res)
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+	if got := realLedgerRows(t, e.store); got["notify_owner_asked"].N != 1 || got["notify_user"].N != 0 {
+		t.Fatalf("ledger = %+v, want one owner-asked notice", got)
+	}
+	rang := func() (n int) {
+		for i := range calls {
+			n += e.app.count(title(i))
+		}
+		return n
+	}
+	waitForConditionTimeout(t, "the notice on the app", 10*time.Second, func() bool { return rang() >= 1 })
+	assertRealAppNotificationStays(t, "nothing else arrives", e.app, "Installed", 0, 300*time.Millisecond) // the window for a second one
+	if n := rang(); n != 1 {
+		t.Fatalf("the app rang %d times, want once", n)
 	}
 }

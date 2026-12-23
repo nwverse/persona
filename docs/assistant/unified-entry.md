@@ -1300,7 +1300,8 @@ in the owner's own app: question cards never collect passwords or private keys. 
 tool input, including `wait: false`, so restart does not change who may answer. Internal expiry authorizes nothing,
 takes no recommended default and creates no owner decision. An internal question nobody reviewed (its hold ended, its
 reviewer takes no messages, or there is none) is answerable in the owner's app and rings nothing
-(`cardpolicy.InternalQuestion`); one its reviewer passes up with `ask_escalate` rings, and the card ledger counts it as
+(`cardpolicy.InternalQuestion`). A call waiting on it lets go of its turn at once (`releaseUnreviewed`), and how it ends
+comes to the conversation as a message; one its reviewer passes up with `ask_escalate` rings, and the card ledger counts it as
 that escalation. Internal held-card reminders emit only the work event and
 supervisor signal; they never construct an owner notification. Ordinary owned-Agent sensitive delegation uses the same
 reviewer gate; isolated-track boundaries still require the owner and external connector writes keep their own gates.

@@ -41,7 +41,7 @@ func (c *Component) verifyCardAnswerQuote(ctx context.Context, machine, session,
 			continue
 		}
 		tok := cardAnswerToken(rec.Interaction)
-		if c.host.QuoteConsumed(ctx, tok, now) {
+		if !c.takeQuote(ctx, tok, now) {
 			used = true
 			continue
 		}
