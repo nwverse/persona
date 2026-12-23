@@ -43,12 +43,12 @@ func NewQueryResult(entries []memoryapp.Entry, tagged bool, names []string, stan
 	return QueryResult{entries: entries, tagged: tagged, names: names, standingBytes: standingBytes, drops: drops, generation: generation}
 }
 
-func (r QueryResult) Entries() []memoryapp.Entry      { return r.entries }
-func (r QueryResult) Tagged() bool                    { return r.tagged }
-func (r QueryResult) Names() []string                { return r.names }
-func (r QueryResult) StandingBytes() int             { return r.standingBytes }
-func (r QueryResult) Drops() map[string]int          { return r.drops }
-func (r QueryResult) Generation() *uint64            { return r.generation }
+func (r QueryResult) Entries() []memoryapp.Entry { return r.entries }
+func (r QueryResult) Tagged() bool               { return r.tagged }
+func (r QueryResult) Names() []string            { return r.names }
+func (r QueryResult) StandingBytes() int         { return r.standingBytes }
+func (r QueryResult) Drops() map[string]int      { return r.drops }
+func (r QueryResult) Generation() *uint64        { return r.generation }
 
 // QueryRead runs one bounded query-bearing semantic read and unions its hits
 // with the standing pool. An empty query is a no-op: the unfiltered pool already
