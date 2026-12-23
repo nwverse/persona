@@ -43,6 +43,7 @@ func init() {
 		"POST "+TaskWorkspacePath+"/okr/directions/{id}/cycles",
 		"PUT "+TaskWorkspacePath+"/okr/directions/{id}/controls",
 		"POST "+TaskWorkspacePath+"/okr/directions/{id}/observations",
+		"POST "+TaskWorkspacePath+"/okr/directions/{id}/artifacts",
 		"GET "+TaskWorkspacePath+"/okr/directions/{id}/history",
 		"GET "+TaskWorkspacePath+"/okr/directions/{id}/guidance",
 		"POST "+TaskWorkspacePath+"/okr/directions/{id}/guidance",
