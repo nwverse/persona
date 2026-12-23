@@ -396,8 +396,6 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		return s.toolAskEscalate(ctx, self, args) // ask_route.go
 	case "secret_run":
 		return s.toolSecretRun(ctx, machine, self, args) // secret_run.go
-	case "skill_import":
-		return s.toolSkillImport(ctx, machine, self, args)
 	case "inbox_draft":
 		return s.toolInboxDraft(ctx, self, args)
 	case "inbox_suggest":
@@ -1024,7 +1022,7 @@ func (s *Service) runTool(ctx context.Context, machine, self, name string, args 
 		}
 		if handoff != nil {
 			wire, _ := json.Marshal(taskHandoffReceipt{
-				TodoID: handoff.origin, ID: handoff.ID, Head: handoff.Head, ArtifactRef: handoff.ArtifactRef, Check: handoff.Target.Check,
+				TodoID: assistantwire.TaskID(handoff.origin), ID: assistantwire.TaskHandoffReceiptID(handoff.ID), Head: handoff.Head, ArtifactRef: handoff.ArtifactRef, Check: handoff.Target.Check,
 			})
 			text = prompts.RenderTodoHandoff(prompts.TodoHandoff{
 				Text: text, ReceiptJSON: string(wire), Until: handoff.until.Format(time.RFC3339),

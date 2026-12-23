@@ -1,5 +1,11 @@
 # Lessons: assistant (headless Claude / Codex)
 
+- Check quota against the model the relay will actually run (#38746). A refusal before the node write
+  must preserve the reset time in both the relay queue and the pending signals that need revalidation.
+  Match family limits against the launcher's cached aliases in both the last turn and shared health.
+  A managed model ID can omit its tier name (#39409).
+  Test a busy process too. It can otherwise accept the message using its previous model.
+
 - Test the Codex policy before the approval callback as well as the callback itself (#38497).
   With a read-only sandbox and approvals disabled, Codex can reject an unannotated tool before the
   node sees it. Exercise a real app-server with a local fixture and check both a permitted report and
@@ -1774,6 +1780,12 @@ The fix's docs then said every turn of a screenshot alone counts, and review fou
 message with a picture is still refused: the node gives that line no client message id, and Start records only its
 words, so nothing vouches for a picture on it. Before writing what a provenance gate accepts, trace each kind of
 message to the record that vouches for it (here `humanSends.has` refuses an empty id) and test the ones it refuses.
+
+The node also probes the tool catalog while the manager waits for `assistant.send` to return. Reading only the
+persisted origin omitted `extension_discover` for the owner, while reading only the machine's start count advertised
+`home_terminal_read` to routine runs. The outward-reader check also withheld `page` and `web_publish` until the owner
+origin was saved. Compare full catalogs on both sides of the origin write with these features enabled. The listing uses
+the matched start's origin and space while calls still use their own authorization checks.
 
 ## A record naming a machine is not a copy on that machine (#25091)
 
