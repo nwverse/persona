@@ -97,10 +97,10 @@ var movedClusters = []struct {
 	// --- Agent execution families extracted from the node root in Waves 4-7 (#33387) ---
 	// The codex adapter family (Wave 4 #34516, #34245): the whole codexask/catalog/discovery/hierarchy/hooks/history/
 	// live-tools/models/projects/question/remote-asks/terminal-modes/waiting/approval and global-hooks/traex files moved
-	// into agentexec/codex (with deeper codex/* cores). Every moved basename survives in root only as a *_shim.go
+	// into node/agentexec/codex (with deeper codex/* cores). Every moved basename survives in root only as a *_shim.go
 	// delegation shell, so the prefixes use the exact moved ".go" names: the dot breaks HasPrefix against the "_shim.go"
 	// files, while a returned codexask.go would still match. codex_backoff/capability/effort/request_ids/speed stay.
-	{"node", "agentexec/codex", []string{"codex_apphistory.go", "codex_approval_screen.go", "codexask.go",
+	{"node", "node/agentexec/codex", []string{"codex_apphistory.go", "codex_approval_screen.go", "codexask.go",
 		"codex_catalog.go", "codex_discovery.go", "codex_hierarchy.go", "codex_history_lineage.go",
 		"codex_instance_claims.go", "codex_question_delivery.go", "codex_question_facts.go", "codex_remote_asks.go",
 		"codex_terminal_modes.go", "codex_waiting.go", "codexhook_runner.go", "codexhook_runner_windows.go",
@@ -279,8 +279,8 @@ var movedClusters = []struct {
 	{"node", "node/mcpcatalog", nil, nil},
 	// Codex Desktop queue/Windows pipe (#32992), in-place rewrite (#32987) and recycled spare (#32756) extracted while the
 	// many retained codex_desktop*.go / codex root files and assistant.go stay as wiring. W8-2c (#33387) deleted the
-	// node/codexdesktop compatibility shell: callers now import the implementation directly at agentexec/codex/codexdesktop.
-	{"node", "agentexec/codex/codexdesktop", nil, nil},
+	// node/codexdesktop compatibility shell: callers now import the implementation directly at node/agentexec/codex/codexdesktop.
+	{"node", "node/agentexec/codex/codexdesktop", nil, nil},
 	{"node", "node/codexrewrite", nil, nil},
 	{"node", "node/codexspare", nil, nil},
 	// Echo matching (#34102), git hunk staging (#33223), exact batch-approval gate (#33796), optional launch hook
@@ -364,10 +364,9 @@ var movedClusters = []struct {
 	// match none of these names.
 	{"assistant", "assistant/urgentcall", []string{"urgent_call.go", "urgent_call_loop", "urgent_call_tool"}, nil},
 	// The agent naming component (#7891): the background pass, a requested name, the agent_autoname tool and its
-	// receipt, a desktop start's name and the ledger. agent_naming_settings.go (the settings' bounds) and
-	// agentnaming_wire.go are the root's side of that boundary and match none of these prefixes. Neither does a new
-	// root agent_naming_<x>.go: no prefix keeps it out while agent_naming_settings.go shares the stem, so only a name
-	// the component exports, declared again in the root, fails here.
+	// receipt, a desktop start's name and the ledger. The naming settings stay in profile.go and profile_write.go;
+	// kernel/assembly supplies the Host and registers the route. Neither does a new root agent_naming_<x>.go: no prefix
+	// keeps it out, so only a name the component exports, declared again in the root, fails here.
 	{"assistant", "assistant/agentnaming", []string{"agent_naming.go", "agent_naming_receipt", "agent_naming_request",
 		"agent_naming_tool", "desktop_start_naming"}, nil},
 	// The owner style component (#7891): the owner's own words as style samples for a reply draft and the outbound
@@ -406,8 +405,8 @@ var movedClusters = []struct {
 	// assistant/owndb (its row below), and the root's integration tests keep their files' names.
 	{"assistant", "assistant/searchindex", []string{"search_deleted", "search_index", "search_routes"}, nil},
 	// The main conversation's readiness (#7891): its steps, the probe and its target, the evidence of a reply, the
-	// record and its routes. readiness_wire.go (the Host, the main conversation as its machine lists it, and the
-	// forwarders profile.go and spawned.go call) is the root's side and matches none of these prefixes; the root's
+	// record and its routes. kernel/assembly supplies the Host and registers the routes; readinessMain stays in
+	// fleet_machines.go as the main conversation as its machine lists it, and matches none of these prefixes; the root's
 	// integration tests keep their files' names.
 	{"assistant", "assistant/readiness", []string{"readiness.go", "readiness_probe_target", "readiness_success"}, nil},
 	// The external sources (#7891): the bindings, their policies, routes and tools, the write's durable approval, and
@@ -436,9 +435,9 @@ var movedClusters = []struct {
 	// names.
 	{"assistant", "assistant/feed", []string{"feed_scope", "feed_pagination"}, nil},
 	// The fleet's live content (#7891): the Live Activity's content and the island's numbers, Persona Link's "Needs
-	// you" summary and the counts view's fill of the same agents. fleetlive_wire.go (the Host, the book of the counts
-	// view and the trays, and the forwarders task_close_work.go and fleet_sessions.go call) and fleet_snapshot.go (the
-	// session lists' report) stay in the root and match neither prefix; the root's integration tests keep their names.
+	// you" summary and the counts view's fill of the same agents. kernel/assembly supplies the Host; liveState and the
+	// counts/trays tellers stay in counts_view.go, and fleet_snapshot.go (the session lists' report) stays in the root
+	// and matches neither prefix; the root's integration tests keep their names.
 	{"assistant", "assistant/fleetlive", []string{"fleet_live", "fleet_attention"}, nil},
 	// The knowledge component's second move (#7891): the knowledge history import's layer, its tools and the module's
 	// host, and the remote knowledge folders' tools. knowledge_wire.go (the Host, with the day marks and the import's
@@ -543,9 +542,9 @@ var movedClusters = []struct {
 		"expandDreamStylePeopleSiblingsStrict", "verifyDreamStyleProposalRecord", "listMemoryDreamProposals",
 		"approveMemoryDreamProposal", "rejectMemoryDreamProposal", "dreamStyleCheckpointKey", "dreamStyleMaxEntities"}},
 	// The memory merge report (#7891, #9440): the loop that asks the assistant's computer for its memory-merge runs,
-	// writes memory-merge.md and pushes once. memorymerge_wire.go (the Host, the push with its card source and the
-	// forwarder service_run.go calls) matches no prefix. The names are the set's own top-level ones (the check skips
-	// methods), which the component keeps unexported under the same names, so the root may not declare them again.
+	// writes memory-merge.md and pushes once. kernel/assembly supplies the Host and registers the loop through the
+	// kernel; no root wire file or Service.Run line names it. The names are the set's own top-level ones (the check
+	// skips methods), which the component keeps unexported under the same names, so the root may not declare them again.
 	{"assistant", "assistant/memorymerge", []string{"memory_merge"}, []string{
 		"memoryMergeKey", "memoryMergeReportName", "memoryMergeEvery", "memoryMergeProgress", "memoryMergeConflict",
 		"memoryMergeRun", "memoryMergeReport", "memoryMergeFence"}},
@@ -599,9 +598,9 @@ var movedClusters = []struct {
 	// development build and stages its manager program, a leaf package with no Host; main.go calls devupdate.Follow.
 	{"assistant", "assistant/devupdate", []string{"development_update"}, nil},
 	// The entity graph (#7891): the peer resources and links with the parent links' cycle check, the routes under
-	// /api/v1/entities/ and the links a session start asks for. entitylinks_wire.go (the accessor whose routes
-	// service.go binds, the Host, with the session lists' rule for hiding a session, and the forwarders bus.go calls)
-	// matches no prefix; the root's integration tests keep their file's name.
+	// /api/v1/entities/ and the links a session start asks for. kernel/assembly supplies the Host, registers the
+	// routes and the entities.session_links bus method, and keeps the session lists' hiding rule behind a narrow root
+	// function; the root's integration tests keep their file's name.
 	{"assistant", "assistant/entitylinks", []string{"entity_links"}, nil},
 	// The Task Workspace board's projection (#7891; step 2 of the move plan on #19908): the status groups with goal
 	// folding, the direction groups, the sidebar tree and counts, the project groups and a to-do's effective direction.
@@ -642,9 +641,8 @@ var movedClusters = []struct {
 	// info_use.go (the uses of what was tagged) and the root's integration tests keep their files' names.
 	{"assistant", "assistant/infotag", []string{"info_tag"}, nil},
 	// The next-message suggestion (#7891): each session's suggestion after a turn, from the agent's final work report
-	// or the small model, and how the session lists show it. suggestnext_wire.go (the accessor, the Host and the
-	// forwarders fleet_sessions.go and service.go call) matches no prefix; the root's integration tests keep their
-	// file's name.
+	// or the small model, and how the session lists show it. kernel/assembly supplies the Host; the root calls the
+	// component directly from fleet_sessions.go and service.go, and its integration tests keep their file's name.
 	{"assistant", "assistant/suggestnext", []string{"suggest_next"}, nil},
 	// The supervision's routine digest policy (#7891, #24025; the first part of step 5 of the move plan on #19908): the
 	// settings that make the policy, the small model's fail-open urgency verdict, a to-do's P0 priority and when the
@@ -668,8 +666,8 @@ var movedClusters = []struct {
 		"todoCategoryQueueLimit", "todoCategoryStoreWait", "todoCategoryTimeout", "errTodoCategoriesStale",
 		"errTodoCategoriesUnavailable", "errTodoCategoryRuleGone", "errTodoCategoryUnknown"}},
 	// manager.json's reader (#7891): the sections of the manager's manager.json that the hub's hello used to carry,
-	// read, checked and laid over the hello, with the project review's section. managerjson_wire.go (the root's names
-	// that main.go, service.go, bus.go and the root's tests read it by) matches no prefix; the root's tests that go
+	// read, checked and laid over the hello, with the project review's section. main.go, service.go, bus.go, the other
+	// callers and the root's tests call ownconfig.Read and ReadCommandGatePolicy directly; the root's tests that go
 	// through BusHub or the Service keep ownconfig_test.go.
 	{"assistant", "assistant/ownconfig", []string{"ownconfig"}, nil},
 	// The transcription for extensions (#7891, #8485): an extension's own audio on the chosen contribution's replay,
@@ -783,10 +781,10 @@ var movedClusters = []struct {
 			"agentsHideAgentIntroducedUnreadKey", "agentsDisplay", "readAgentsListView", "hideAgentIntroSharedTTL",
 			"hubDeletedEqual"}},
 	// The question rail's read marks (#7891, #13021): GET and POST /api/v1/sessions/{mid}/{sid}/question-reads, a
-	// component on platform.Base. The root keeps the file's name, question_reads.go, for its side (the question cancel's
-	// error, the accessor, the Host adapter and the routes' forwarder), so the row has no prefix. It lists the set's own
-	// top-level names that left, which the package keeps unexported; the rest were Service methods, which the check
-	// does not read.
+	// component on platform.Base. kernel/assembly supplies the Host and registers the routes; the question cancel's
+	// root callers use cardanswer.ErrInvalidQuestionCancel directly. The row has no prefix because the root's test file
+	// keeps its name. It lists the set's own top-level names that left, which the package keeps unexported; the rest
+	// were Service methods, which the check does not read.
 	{"assistant", "assistant/questionreads", nil, []string{"questionReadsPerPost", "questionReadMaxLen",
 		"questionReadStore", "errNoQuestionReads", "validQuestionReads"}},
 	// The missing reply recovery (#7891): an Assistant conversation whose turn settled with no written answer is asked
@@ -1220,17 +1218,17 @@ var movedClusters = []struct {
 	// stay in the root for the HTTP handlers, *Hub state/Store/locks, routing and origin-target orchestration, and
 	// call the package through its exported CanonicalOrigin/IsPublicOrigin/ShareHeaders/InjectPageMeta/... entry
 	// points. The shared public-IP classifier moved with the origin rule as PublicIP; private_network.go calls it.
-	// The wire prefix stays as the root publicSharePrefix alias of publicshare.AgentSharePrefix, so it is not in
-	// the locked name list. The row lists the top-level names that left under their old names.
+	// The wire prefix is publicshare.AgentSharePrefix at every root use site; the old root alias is gone, so it is
+	// not in the locked name list. The row lists the top-level names that left under their old names.
 	//
 	// SHARE-1 (#34788, Stage 2 stateful single-writer takeover) then moved the stateful sharing/site/admin/caller
 	// cores of sharing_http.go, sharing_site.go, sharing_admin_assistant.go, sharing_caller.go and
 	// sharing_authority.go into this same package as the publicshare.Sharing service behind a leaf-only Host port.
-	// The root keeps thin same-name forwarders (sharing_shell.go), the shared ingress/slots runtime
-	// (sharing_runtime.go, also used by review_shares.go), the root store interfaces/fakes and the literal route
-	// registrations the route guards read; those root-held names (sharingSiteView alias, managerOwnerStore,
-	// shareRoutingStore, hashToken, publicSharePrefix, ...) are therefore intentionally not listed here. The names
-	// below are the free DTOs/state/helpers that no longer exist at the root and must not flow back.
+	// The root keeps the lazy service constructor and root store interfaces (sharing_host.go), the shared
+	// ingress/slots runtime (sharing_runtime.go, also used by review_shares.go) and the root store fakes; the
+	// frozen route patterns are registered by the subpackage's own registrars, which mountedRouteSourceDirs
+	// scans. Those root-held names (shareRoutingStore, hashToken, ...) are therefore intentionally not listed
+	// here. The names below are the free DTOs/state/helpers that no longer exist at the root and must not flow back.
 	{"hub", "hub/publicshare", nil, []string{
 		"canonicalShareOrigin", "isPublicShareOrigin", "originFromPublicURL", "shareOriginRank",
 		"normalizeSharingSite", "matchesShareOriginHost", "isSharePath", "exactPublicShare",
