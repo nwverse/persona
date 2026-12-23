@@ -216,7 +216,15 @@ func TestATitleIsFoundHoweverItIsWritten(t *testing.T) {
 		{cafeInTwo, "e\u0301 and " + cafe + " and e\u0301", "e\u0301 and Related to-do and e\u0301"},
 		{pass, "Renew \u3000the pass… — e\u0301", "Related to-do… — e\u0301"},
 		{pass, strings.Repeat("e\u0301 ", 60) + "Renew  the pass", strings.Repeat("e\u0301 ", 60) + "Related to-do"},
+		{pass, "Renew the\npassports and  Renew  the passport and Renew\tthe passport", "Renew the\npassports and  Related to-do and Related to-do"},
+		{"Renew the cafe\u0301 card", "After Renew the cafe…", "After Related to-do…"}, // cut between the letter and its mark
+		{"Renew the cafe\u0301", "After Renew the cafe…", "After Related to-do…"},
+		{"\u110b\u1167\u1100\u116f\u11ab \u1100\u1162\u11bc\u1109\u1175\u11ab \u1109\u1165\u1105\u1172 \u110c\u116e\u11ab\u1107\u1175", // 여권 갱신 서류 준비, its syllables in parts
+			"여권 갱신  서류 준비 전에", "Related to-do 전에"},
+		{"여권 갱신 서류 준비", "여권 갱신 서류 \u110c\u116e…", "Related to-do…"}, // cut inside the syllable 준
+		{"Fix a" + strings.Repeat("\u0300", 31) + " now", "Fix a" + strings.Repeat("\u0300", 31) + "  now", "Related to-do"},
 		{pass, "Renew the\npassports", "Renew the\npassports"},
+		{"Call Max", "Cafe\u0301: Call Max\u0301 today", "Cafe\u0301: Call Max\u0301 today"},
 		{cafe, "Cafe\u0301  Zoe visit", "Cafe\u0301  Zoe visit"},
 	} {
 		n := NamesWithout(map[string]string{otherID: tc.title}, nil, nil, nil, "Related to-do")
@@ -232,6 +240,20 @@ func TestATitleIsFoundHoweverItIsWritten(t *testing.T) {
 		if got := Said([]string{tc.note}, maps.All(map[string]string{otherID: tc.title})); !slices.Equal(got[0], want) {
 			t.Errorf("%q in %q: said %v, want %v", tc.title, tc.note, got[0], want)
 		}
+	}
+}
+
+// Of two titles in one text the longer goes first, and what is left is read again.
+func TestTitlesInOneTextAreFoundHoweverTheyAreWritten(t *testing.T) {
+	const third = "todo_00000000000000dd"
+	n := NamesWithout(map[string]string{otherID: "Plan  a trip", third: "Plan a trip to the sea"}, nil, nil, nil, "Related  to-do")
+	raw, _ := json.Marshal(map[string]any{"part_of": otherID, "after": third, "note": "Plan a  trip\nto the sea,  then Plan\ta trip,  then rest"})
+	var got struct{ Note string }
+	if out, err := n.Answer(raw); err != nil || json.Unmarshal(out, &got) != nil || got.Note != "Related  to-do,  then Related  to-do,  then rest" {
+		t.Errorf("got %q (%v)", got.Note, err)
+	}
+	if got := Said([]string{"\xff\xff\xff\xff\xff Renew  th…", "\xffRenew the pass…"}, maps.All(map[string]string{otherID: "Renew the passport"})); !reflect.DeepEqual(got, [][]string{{otherID}, {otherID}}) {
+		t.Errorf("in texts that are no UTF-8: said %v", got)
 	}
 }
 
