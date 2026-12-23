@@ -6670,6 +6670,32 @@
     "access": "write"
   },
   {
+    "name": "memory_remember",
+    "description": "Remember memory\n",
+    "input_schema": {
+      "type": "object",
+      "required": [
+        "text"
+      ],
+      "properties": {
+        "text": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        },
+        "operation_id": {
+          "type": "string"
+        }
+      }
+    },
+    "defer_loading": true,
+    "access": "write"
+  },
+  {
     "name": "direction_get",
     "description": "Read direction settings, sessions, open tasks, deliveries and routines. Main supplies id. Directions can only read themselves.",
     "input_schema": {

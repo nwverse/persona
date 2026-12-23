@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"regexp"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -16,6 +15,7 @@ import (
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/kb/kbrel"
 	"github.com/nwverse/persona/server/internal/kbwire"
+	"github.com/nwverse/persona/server/internal/lazyre"
 )
 
 const (
@@ -23,7 +23,7 @@ const (
 	rememberIDPrefix = "remember-"
 )
 
-var rememberOperationIDRe = regexp.MustCompile(`^[A-Za-z0-9._-]{8,128}$`)
+var rememberOperationIDRe = lazyre.New(`^[A-Za-z0-9._-]{8,128}$`)
 
 type rememberArgs struct {
 	Text        string `json:"text"`
