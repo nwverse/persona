@@ -1082,7 +1082,7 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 	if err := codereview.RejectWorkerReviewSkip(args); err != nil {
 		return "", err
 	}
-	a, err := decodeWorkerReport(args)
+	a, err := supervisequeue.DecodeWorkerReport(args)
 	if err != nil {
 		return "", supervisequeue.FormatReportArgsError(err)
 	}
@@ -1143,11 +1143,8 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 	if session == "" {
 		return "Nobody receives this: the call came from outside an agent session.", errNoSupervisor
 	}
-	if a.Findings != nil && (a.Handoff != nil || a.Kind != upReportDone && a.Kind != upReportBlocked) {
-		if len(*a.Findings) != 0 {
-			return "", errors.New("investigation findings are for the task’s done or blocked report")
-		}
-		a.Findings = nil
+	if err := supervisequeue.AdmitReportFindings(&a); err != nil {
+		return "", err
 	}
 	if a.Watch != nil && a.Kind != upReportBlocked {
 		return "", errors.New("watch is allowed only on a blocked report")
@@ -1191,7 +1188,7 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 		}
 	}()
 	if a.ReportID != "" {
-		receiptKey, previous, finish, err := supervisequeue.BeginReport(ctx, s.store(), t.ID, machine, session, a.ReportID, a.ReportTask, a.ReportedAt.Time, taskRepositoryAgentLinkedAt(t, machine, session))
+		receiptKey, previous, finish, err := supervisequeue.BeginReport(ctx, s.store(), t.ID, machine, session, string(a.ReportID), a.ReportTask, a.ReportedAt, taskRepositoryAgentLinkedAt(t, machine, session))
 		if finish == nil {
 			return previous, err
 		}
