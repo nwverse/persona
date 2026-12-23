@@ -227,6 +227,40 @@ internal class SpatialMachineManagementCoordinator(
         cachedLiveWire = null
     }
 
+    fun onHubFeaturesUpdatedLocked(expectedHubGen: Long, features: Set<String>) {
+        if (currentGenLocked() != expectedHubGen) return
+        if (isDemoLocked()) return
+        val clearRename = !SpatialMachineManagementModel.canRename(isDemo = false, hubFeatures = features) &&
+            (state.value.machineManagement.renameDraft != null || renameJob != null)
+        val clearRemove = !SpatialMachineManagementModel.canRemove(isDemo = false, hubFeatures = features) &&
+            (state.value.machineManagement.removePrompt != null || removeJob != null)
+        if (clearRename) {
+            renameJob?.cancel(); renameJob = null; renameSeq++
+        }
+        if (clearRemove) {
+            removeJob?.cancel(); removeJob = null; removeSeq++; removeConfirmSeq++
+        }
+        if (clearRename || clearRemove) {
+            state.update { current ->
+                val mm = current.machineManagement
+                val nextBy = if (clearRemove) {
+                    mm.byMachine.mapValues { (_, row) ->
+                        if (row.removing) row.copy(removing = false) else row
+                    }
+                } else {
+                    mm.byMachine
+                }
+                current.copy(
+                    machineManagement = mm.copy(
+                        renameDraft = if (clearRename) null else mm.renameDraft,
+                        removePrompt = if (clearRemove) null else mm.removePrompt,
+                        byMachine = nextBy,
+                    ),
+                )
+            }
+        }
+    }
+
     /**
      * Reconciles per-machine management drafts, prompts, in-flight jobs, and `selectedMachineFilterId`
      * whenever an authoritative roster arrives (`MachinesEvent` or accepted HTTP snapshot) under
@@ -645,7 +679,7 @@ internal class SpatialMachineManagementCoordinator(
             if (expectedHubGen != null && hubGen != expectedHubGen) return
             if (state.value.deduplicatedMachines.none { it.id == cleanId }) return
             val detail = state.value.machineManagement.forMachine(cleanId)
-            if (detail.launchersLoaded && detail.launchers.none { it.name == cleanName }) return
+            if (!detail.launchersLoaded || detail.launchers.none { it.name == cleanName }) return
             val existing = detail.quotaByLauncher[cleanName]
             if (!forceRefresh && existing?.loading == true) return
             if (isDemoLocked()) {
@@ -683,7 +717,7 @@ internal class SpatialMachineManagementCoordinator(
                             quotaSeqByKey[key] == seq &&
                             state.value.deduplicatedMachines.any { it.id == cleanId } &&
                             state.value.machineManagement.forMachine(cleanId).let { d ->
-                                !d.launchersLoaded || d.launchers.any { it.name == cleanName }
+                                d.launchersLoaded && d.launchers.any { it.name == cleanName }
                             }
                     }
                     if (!stillValid) return@createLazyTrackedJob
@@ -698,22 +732,31 @@ internal class SpatialMachineManagementCoordinator(
                             return@createLazyTrackedJob
                         }
                         val currentDetail = state.value.machineManagement.forMachine(cleanId)
-                        if (currentDetail.launchersLoaded && currentDetail.launchers.none { it.name == cleanName }) {
+                        if (!currentDetail.launchersLoaded || currentDetail.launchers.none { it.name == cleanName }) {
                             return@createLazyTrackedJob
                         }
                         res.onSuccess { answer ->
                             val answerErr = SpatialMachineManagementModel.redactErrorText(answer.error)
+                            val isErrorOnly = answer.quota == null && !answer.unsupported
                             updateMachineLocked(cleanId) { cur ->
-                                cur.copy(
-                                    quotaByLauncher = cur.quotaByLauncher + (
-                                        cleanName to SpatialLauncherQuotaState(
-                                            loading = false,
-                                            answer = answer,
-                                            error = answerErr,
-                                            failed = answer.quota == null && !answer.unsupported && !answerErr.isNullOrBlank(),
-                                        )
-                                        ),
-                                )
+                                val prev = cur.quotaByLauncher[cleanName]
+                                val keepCachedOnError = isErrorOnly && prev?.answer?.quota != null
+                                val nextQuotaState = if (keepCachedOnError) {
+                                    SpatialLauncherQuotaState(
+                                        loading = false,
+                                        answer = prev.answer,
+                                        error = answerErr,
+                                        failed = true,
+                                    )
+                                } else {
+                                    SpatialLauncherQuotaState(
+                                        loading = false,
+                                        answer = answer,
+                                        error = if (answer.unsupported) null else answerErr,
+                                        failed = isErrorOnly,
+                                    )
+                                }
+                                cur.copy(quotaByLauncher = cur.quotaByLauncher + (cleanName to nextQuotaState))
                             }
                         }.onFailure { failure ->
                             val (_, detailErr) = SpatialMachineManagementModel.classifyFailure(failure, treat404AsNotFound = false)
@@ -970,7 +1013,7 @@ internal class SpatialMachineManagementCoordinator(
                             }
                         }
                     }
-                    if (succeeded) {
+                    if (succeeded && synchronized(hubStorageLock) { isLiveAuthorityValidLocked(hubGen, conn) }) {
                         onMachinesChanged(hubGen)
                     }
                 } finally {
@@ -1061,7 +1104,7 @@ internal class SpatialMachineManagementCoordinator(
                             }
                         }
                     }
-                    if (succeeded) {
+                    if (succeeded && synchronized(hubStorageLock) { isLiveAuthorityValidLocked(hubGen, conn) }) {
                         onMachinesChanged(hubGen)
                     }
                 } finally {
@@ -1234,6 +1277,7 @@ internal class SpatialMachineManagementCoordinator(
                     val stillValid = synchronized(hubStorageLock) {
                         val draft = state.value.machineManagement.renameDraft
                         isLiveAuthorityValidLocked(hubGen, conn) &&
+                            SpatialMachineManagementModel.canRename(isDemo = false, hubFeatures = state.value.hubFeatures) &&
                             renameSeq == seq &&
                             draft != null &&
                             draft.machineId == cleanId &&
@@ -1296,7 +1340,7 @@ internal class SpatialMachineManagementCoordinator(
                             }
                         }
                     }
-                    if (succeeded) {
+                    if (succeeded && synchronized(hubStorageLock) { isLiveAuthorityValidLocked(hubGen, conn) }) {
                         onMachinesChanged(hubGen)
                     }
                 } finally {
@@ -1421,6 +1465,7 @@ internal class SpatialMachineManagementCoordinator(
                     val stillValid = synchronized(hubStorageLock) {
                         val activePrompt = state.value.machineManagement.removePrompt
                         isLiveAuthorityValidLocked(hubGen, conn) &&
+                            SpatialMachineManagementModel.canRemove(isDemo = false, hubFeatures = state.value.hubFeatures) &&
                             removeSeq == seq &&
                             activePrompt != null &&
                             activePrompt.machineId == cleanId &&
@@ -1466,7 +1511,7 @@ internal class SpatialMachineManagementCoordinator(
                             }
                         }
                     }
-                    if (succeeded) {
+                    if (succeeded && synchronized(hubStorageLock) { isLiveAuthorityValidLocked(hubGen, conn) }) {
                         onMachinesChanged(hubGen)
                     }
                 } finally {

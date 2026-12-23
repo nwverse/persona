@@ -636,7 +636,12 @@ class SpatialAppController(
         advanceMachinesRosterAuthoritySeqLocked = { runtime.machinesRosterAuthoritySeq += 1L },
         onReconcileMachinesLocked = runtime::reconcileMachinesForRemoteScreenLocked,
         onMachinesChanged = { hubGen ->
-            if (runtime.isCurrentHubGen(hubGen)) {
+            val canRefresh = synchronized(runtime.hubStorageLock) {
+                runtime.lifecycleGen == hubGen &&
+                    (_state.value.workspaceMode as? WorkspaceMode.Live)?.connectionState != ConnectionState.Revoked &&
+                    runtime.activeLiveConnection?.state?.value != ConnectionState.Revoked
+            }
+            if (canRefresh) {
                 val testOverride = snapshotRefreshOverrideForTest
                 if (testOverride != null) {
                     testOverride(hubGen, null)

@@ -135,6 +135,15 @@ enum class SpatialLauncherHealthCategory {
     Unknown,
 }
 
+/** Normalized launcher discovery source category for localized display. */
+enum class SpatialLauncherSourceKind {
+    Managed,
+    Path,
+    ShellProfile,
+    Config,
+    Other,
+}
+
 /** Known wire deploy stages from [Machine.deployPhase]. */
 enum class SpatialDeployPhase {
     WaitingIdle,
@@ -160,23 +169,27 @@ object SpatialMachineManagementModel {
     const val MAX_MACHINE_NAME_LENGTH = 40
     const val MAX_ERROR_DETAIL_CHARS = 180
     const val GATEWAY_QUOTAS_LIST_KEY = "infra:gateway_quotas"
+    const val MACHINES_EMPTY_LIST_KEY = "infra:machines_empty"
 
     fun machineCardListKey(machineId: String): String = "machine:$machineId"
 
-    private val authHeaderPattern = Regex(
-        """(?i)(?:proxy-)?authorization\s*[:=]\s*(?:(?:bearer|basic|token|digest|negotiate|aws4-hmac-sha256)\s+)?[^\s,;]+""",
-    )
-    private val schemeSecretPattern = Regex(
-        """(?i)\b(?:bearer|basic)\s+[a-z0-9._\-+/=:]{4,}""",
-    )
-    private val kvSecretPattern = Regex(
-        """(?i)\b(?:access[_-]?token|refresh[_-]?token|id[_-]?token|api[_-]?key|x-api-key|token|secret|password|passwd|cookie|set-cookie)\s*[:=]\s*["']?[^\s"',;]+["']?""",
-    )
-    private val prefixedKeyPattern = Regex(
-        """(?i)\b(?:sk-[a-z0-9_\-]{6,}|gh[pousr]_[a-z0-9]{10,}|pk_[a-z0-9_\-]{8,}|xox[baprs]-[a-z0-9\-]{8,})""",
-    )
     private val urlUserinfoPattern = Regex(
         """(?i)\b([a-z][a-z0-9+.\-]*://)[^/\s@]+@""",
+    )
+    private val cookieHeaderPattern = Regex(
+        """(?i)(?:["'](?:set-)?cookie["']|\b(?:set-)?cookie\b)\s*[:=]\s*(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\r\n\}]+)""",
+    )
+    private val authHeaderPattern = Regex(
+        """(?i)(?:["'](?:proxy-)?authorization["']|\b(?:proxy-)?authorization\b)\s*[:=]\s*(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\r\n\}]+)""",
+    )
+    private val kvSecretPattern = Regex(
+        """(?i)(?:["'](?:access[_-]?token|refresh[_-]?token|id[_-]?token|api[_-]?key|x-api-key|client[_-]?secret|session[_-]?token|session[_-]?id|token|secret|password|passwd|auth[_-]?token)["']|\b(?:access[_-]?token|refresh[_-]?token|id[_-]?token|api[_-]?key|x-api-key|client[_-]?secret|session[_-]?token|session[_-]?id|token|secret|password|passwd|auth[_-]?token)\b)\s*[:=]\s*(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s,;\}\]]+)""",
+    )
+    private val schemeSecretPattern = Regex(
+        """(?i)\b(?:bearer|basic|digest|negotiate|aws4-hmac-sha256)\s+(?:[^\s,;\}\]]+(?:\s*,\s*[a-z0-9_.\-]+\s*=\s*(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s,;\}\]]+))*)""",
+    )
+    private val prefixedKeyPattern = Regex(
+        """(?i)\b(?:sk-[a-z0-9_\-]{6,}|gh[pousr]_[a-z0-9]{10,}|pk_[a-z0-9_\-]{8,}|xox[baprs]-[a-z0-9\-]{8,}|akia[0-9a-z]{16})""",
     )
     private val privateIpPattern = Regex(
         """\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b""",
@@ -225,10 +238,22 @@ object SpatialMachineManagementModel {
     fun launcherHealthCategory(health: LauncherHealth?): SpatialLauncherHealthCategory {
         val st = health?.state?.trim()?.lowercase(Locale.ROOT).orEmpty()
         return when (st) {
-            "ok", "ready", "healthy" -> SpatialLauncherHealthCategory.Ok
+            "ok", "ready", "healthy", "working" -> SpatialLauncherHealthCategory.Ok
             "degraded", "repairing", "cooldown", "partial" -> SpatialLauncherHealthCategory.Warning
-            "blocked", "error", "failed", "unhealthy", "exhausted" -> SpatialLauncherHealthCategory.Error
+            "blocked", "error", "failed", "failing", "unhealthy", "exhausted" -> SpatialLauncherHealthCategory.Error
             else -> SpatialLauncherHealthCategory.Unknown
+        }
+    }
+
+    fun launcherSourceKind(rawSource: String?): SpatialLauncherSourceKind? {
+        val st = rawSource?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        if (st.isEmpty()) return null
+        return when (st) {
+            "managed", "builtin", "bundled" -> SpatialLauncherSourceKind.Managed
+            "path", "system", "env" -> SpatialLauncherSourceKind.Path
+            "zshrc", "bashrc", "profile", "shell", "fish", "zprofile", "bash_profile" -> SpatialLauncherSourceKind.ShellProfile
+            "config", "configured", "manual", "custom" -> SpatialLauncherSourceKind.Config
+            else -> SpatialLauncherSourceKind.Other
         }
     }
 
@@ -320,9 +345,10 @@ object SpatialMachineManagementModel {
         if (firstLine.isEmpty()) return null
         val cleaned = firstLine
             .replace(urlUserinfoPattern, "$1[redacted]@")
+            .replace(cookieHeaderPattern, "[redacted]")
             .replace(authHeaderPattern, "[redacted]")
-            .replace(schemeSecretPattern, "[redacted]")
             .replace(kvSecretPattern, "[redacted]")
+            .replace(schemeSecretPattern, "[redacted]")
             .replace(prefixedKeyPattern, "[redacted]")
             .replace(privateIpPattern, "[private-host]")
             .replace(Regex("""\s+"""), " ")

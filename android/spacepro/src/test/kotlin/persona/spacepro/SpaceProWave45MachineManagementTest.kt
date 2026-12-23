@@ -31,6 +31,7 @@ import persona.spacepro.state.RemoteScreenTarget
 import persona.spacepro.state.SpatialAppController
 import persona.spacepro.state.SpatialDeployPhase
 import persona.spacepro.state.SpatialLauncherHealthCategory
+import persona.spacepro.state.SpatialLauncherSourceKind
 import persona.spacepro.state.SpatialMachineDemoStrings
 import persona.spacepro.state.SpatialMachineErrorKind
 import persona.spacepro.state.SpatialMachineManagementCoordinator
@@ -214,7 +215,11 @@ class SpaceProWave45MachineManagementTest {
         assertEquals(SpatialMachineRenameValidation.Valid(fortyEmoji), SpatialMachineManagementModel.validateRenameInput(fortyEmoji))
         assertEquals(SpatialMachineRenameValidation.Invalid, SpatialMachineManagementModel.validateRenameInput(fortyEmoji + "x"))
 
-        // LazyColumn key namespacing prevents collision even if a machine uses the gateway header ID.
+        // LazyColumn key namespacing prevents collision even if a machine uses infrastructure IDs.
+        assertNotEquals(
+            SpatialMachineManagementModel.GATEWAY_QUOTAS_LIST_KEY,
+            SpatialMachineManagementModel.MACHINES_EMPTY_LIST_KEY,
+        )
         assertNotEquals(
             SpatialMachineManagementModel.GATEWAY_QUOTAS_LIST_KEY,
             SpatialMachineManagementModel.machineCardListKey("spacepro_gateway_quotas"),
@@ -222,6 +227,10 @@ class SpaceProWave45MachineManagementTest {
         assertNotEquals(
             SpatialMachineManagementModel.GATEWAY_QUOTAS_LIST_KEY,
             SpatialMachineManagementModel.machineCardListKey(SpatialMachineManagementModel.GATEWAY_QUOTAS_LIST_KEY),
+        )
+        assertNotEquals(
+            SpatialMachineManagementModel.MACHINES_EMPTY_LIST_KEY,
+            SpatialMachineManagementModel.machineCardListKey(SpatialMachineManagementModel.MACHINES_EMPTY_LIST_KEY),
         )
 
         // Deploy capability & phases.
@@ -235,11 +244,19 @@ class SpaceProWave45MachineManagementTest {
         assertEquals(SpatialDeployPhase.Confirming, SpatialMachineManagementModel.deployPhaseOf("confirming"))
         assertEquals(SpatialDeployPhase.Unknown, SpatialMachineManagementModel.deployPhaseOf("other"))
 
-        // Launcher health categorization.
+        // Launcher health categorization (including SpacePro canonical working/failing vocabulary) & sources.
         assertEquals(SpatialLauncherHealthCategory.Ok, SpatialMachineManagementModel.launcherHealthCategory(LauncherHealth(state = "ok")))
+        assertEquals(SpatialLauncherHealthCategory.Ok, SpatialMachineManagementModel.launcherHealthCategory(LauncherHealth(state = "working")))
         assertEquals(SpatialLauncherHealthCategory.Warning, SpatialMachineManagementModel.launcherHealthCategory(LauncherHealth(state = "degraded")))
         assertEquals(SpatialLauncherHealthCategory.Error, SpatialMachineManagementModel.launcherHealthCategory(LauncherHealth(state = "blocked")))
+        assertEquals(SpatialLauncherHealthCategory.Error, SpatialMachineManagementModel.launcherHealthCategory(LauncherHealth(state = "failing")))
         assertEquals(SpatialLauncherHealthCategory.Unknown, SpatialMachineManagementModel.launcherHealthCategory(null))
+        assertEquals(SpatialLauncherSourceKind.Managed, SpatialMachineManagementModel.launcherSourceKind("managed"))
+        assertEquals(SpatialLauncherSourceKind.Path, SpatialMachineManagementModel.launcherSourceKind("path"))
+        assertEquals(SpatialLauncherSourceKind.ShellProfile, SpatialMachineManagementModel.launcherSourceKind("zshrc"))
+        assertEquals(SpatialLauncherSourceKind.Config, SpatialMachineManagementModel.launcherSourceKind("manual"))
+        assertEquals(SpatialLauncherSourceKind.Other, SpatialMachineManagementModel.launcherSourceKind("custom-plugin"))
+        assertNull(SpatialMachineManagementModel.launcherSourceKind("  "))
 
         // Quota ratio & localized requests suffix formatting.
         assertEquals(0.42f, SpatialMachineManagementModel.quotaRatio(QuotaWindow(usedRatio = 0.42))!!, 0.001f)
@@ -289,19 +306,43 @@ class SpaceProWave45MachineManagementTest {
             SpatialMachineManagementModel.classifyFailure(HubFailure(HubError.Server, status = 404), treat404AsNotFound = false).first,
         )
 
-        // Complete Authorization/Proxy-Authorization, mixed-case schemes, embedded URL credentials, keys, and synthetic private host redaction.
+        // Complete Authorization/Proxy-Authorization, multi-parameter schemes, structured JSON quoted secrets, cookies, URL credentials, and synthetic private host redaction.
         val syntheticPrivateHost = listOf("10", "0", "0", "1").joinToString(".")
-        val leakedAuth = "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig; Proxy-Authorization: bAsIc dXNlcjpwYXNz; https://alice:s3cr3t@$syntheticPrivateHost/api?x=1 sk-secret12345678\nstack trace"
-        val redacted = SpatialMachineManagementModel.redactErrorText(leakedAuth)!!
-        assertFalse(redacted.contains("eyJhbGciOiJIUzI1NiJ9"))
-        assertFalse(redacted.contains("payload.sig"))
-        assertFalse(redacted.contains("dXNlcjpwYXNz"))
-        assertFalse(redacted.contains("alice:s3cr3t"))
-        assertFalse(redacted.contains(syntheticPrivateHost))
-        assertFalse(redacted.contains("sk-secret12345678"))
-        assertFalse(redacted.contains("\n"))
-        assertTrue(redacted.contains("[private-host]"))
-        assertTrue(redacted.contains("[redacted]"))
+        val leakedAuth = "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig"
+        val redactedAuth = SpatialMachineManagementModel.redactErrorText(leakedAuth)!!
+        assertFalse(redactedAuth.contains("eyJhbGciOiJIUzI1NiJ9"))
+        assertFalse(redactedAuth.contains("payload.sig"))
+
+        val leakedDigest = """Proxy-Authorization: Digest username="u", realm="corp", nonce="n123", response="deadbeef9999""""
+        val redactedDigest = SpatialMachineManagementModel.redactErrorText(leakedDigest)!!
+        assertFalse(redactedDigest.contains("n123"))
+        assertFalse(redactedDigest.contains("deadbeef9999"))
+
+        val leakedAws = "Authorization: AWS4-HMAC-SHA256 Credential=AKIA1234567890ABCDEF/us-east-1, Signature=feedface1234"
+        val redactedAws = SpatialMachineManagementModel.redactErrorText(leakedAws)!!
+        assertFalse(redactedAws.contains("AKIA1234567890ABCDEF"))
+        assertFalse(redactedAws.contains("feedface1234"))
+
+        val leakedJson = """{"access_token": "tok with spaces 999", "client_secret": "s e c r e t", "msg": "denied"}"""
+        val redactedJson = SpatialMachineManagementModel.redactErrorText(leakedJson)!!
+        assertFalse(redactedJson.contains("tok with spaces 999"))
+        assertFalse(redactedJson.contains("s e c r e t"))
+        assertTrue(redactedJson.contains("denied"))
+
+        val leakedCookie = "Cookie: sid=alpha123; auth_token=beta456; csrf=gamma789"
+        val redactedCookie = SpatialMachineManagementModel.redactErrorText(leakedCookie)!!
+        assertFalse(redactedCookie.contains("alpha123"))
+        assertFalse(redactedCookie.contains("beta456"))
+        assertFalse(redactedCookie.contains("gamma789"))
+
+        val leakedUrl = "Failed at https://alice:s3cr3t@$syntheticPrivateHost/api sk-secret12345678\nstack trace"
+        val redactedUrl = SpatialMachineManagementModel.redactErrorText(leakedUrl)!!
+        assertFalse(redactedUrl.contains("alice:s3cr3t"))
+        assertFalse(redactedUrl.contains(syntheticPrivateHost))
+        assertFalse(redactedUrl.contains("sk-secret12345678"))
+        assertFalse(redactedUrl.contains("\n"))
+        assertTrue(redactedUrl.contains("[private-host]"))
+        assertTrue(redactedUrl.contains("[redacted]"))
     }
 
     @Test
@@ -418,6 +459,23 @@ class SpaceProWave45MachineManagementTest {
         assertNotNull(qState.answer?.quota)
         assertTrue(qState.failed)
         assertNull(qState.error)
+
+        // HTTP 200 error-only LauncherQuotaAnswer (quota=null, unsupported=false, error=...) MUST also preserve cached quota!
+        h.wire.launcherQuotaHandler = { mid, _, _ ->
+            LauncherQuotaAnswer(
+                machine = mid,
+                quota = null,
+                unsupported = false,
+                error = "upstream rate limit (Authorization: Bearer leak999)",
+            )
+        }
+        h.coordinator.loadLauncherQuota("m1", "claude", forceRefresh = true, expectedHubGen = 4L)
+        h.coordinator.awaitActiveJobsForTest()
+        val qAfterHttp200Err = h.state.value.machineManagement.forMachine("m1").quotaByLauncher["claude"]!!
+        assertEquals("anthropic", qAfterHttp200Err.answer?.quota?.gateway)
+        assertTrue(qAfterHttp200Err.failed)
+        assertTrue(qAfterHttp200Err.error?.contains("upstream rate limit") == true)
+        assertFalse(qAfterHttp200Err.error?.contains("leak999") == true)
     }
 
     @Test
@@ -445,8 +503,18 @@ class SpaceProWave45MachineManagementTest {
         assertTrue("Invalidated DELETE must never reach the wire", h.wire.removeCalls.isEmpty())
         assertTrue(h.state.value.machineManagement.byMachine.isEmpty())
 
-        // 2) Re-add m1, schedule launcher quota -> remove m1 BEFORE dispatch -> zero wire call, zero resurrected state!
+        // 2) Quota before launchersLoaded is rejected (positive launcher membership required!).
         h.applyAuthoritativeRosterLocked(listOf(m1))
+        h.coordinator.loadLauncherQuota("m1", "claude", forceRefresh = false, expectedHubGen = 6L)
+        paused.scheduler.advanceUntilIdle()
+        h.coordinator.awaitActiveJobsForTest()
+        assertTrue("Quota before launchersLoaded must not hit wire", h.wire.launcherQuotaCalls.isEmpty())
+        assertTrue(h.state.value.machineManagement.byMachine.isEmpty())
+
+        // 3) Load launchers, schedule quota -> remove m1 BEFORE dispatch -> zero wire call, zero resurrected state!
+        h.wire.launchersHandler = { listOf(AgentLauncher(name = "claude")) }
+        h.coordinator.loadLaunchers("m1", forceRefresh = true, expectedHubGen = 6L)
+        paused.scheduler.advanceUntilIdle()
         h.coordinator.loadLauncherQuota("m1", "claude", forceRefresh = false, expectedHubGen = 6L)
         h.applyAuthoritativeRosterLocked(emptyList())
         paused.scheduler.advanceUntilIdle()
@@ -454,7 +522,7 @@ class SpaceProWave45MachineManagementTest {
         assertTrue("Orphaned quota must not hit wire", h.wire.launcherQuotaCalls.isEmpty())
         assertTrue("Orphaned machine row must not be resurrected", h.state.value.machineManagement.byMachine.isEmpty())
 
-        // 3) Re-add m1 with two launchers, schedule quota for "codex", then refresh launchers dropping "codex" -> stays absent!
+        // 4) Re-add m1 with two launchers, schedule quota for "codex", then refresh launchers dropping "codex" -> stays absent!
         h.applyAuthoritativeRosterLocked(listOf(m1))
         h.wire.launchersHandler = {
             listOf(AgentLauncher(name = "claude"), AgentLauncher(name = "codex"))
@@ -467,6 +535,40 @@ class SpaceProWave45MachineManagementTest {
         paused.scheduler.advanceUntilIdle()
         h.coordinator.awaitActiveJobsForTest()
         assertFalse("codex" in h.state.value.machineManagement.forMachine("m1").quotaByLauncher)
+
+        // 5) Capability withdrawal before dispatch prevents BOTH rename AND DELETE from reaching the wire!
+        h.coordinator.openRename("m1", expectedHubGen = 6L)
+        h.coordinator.submitRename("m1", overrideName = "Should Not Dispatch", expectedHubGen = 6L)
+        // Withdraw machine_rename capability directly (without even calling onHubFeaturesUpdatedLocked) -> pre-dispatch check blocks wire!
+        synchronized(h.lock) {
+            h.state.value = h.state.value.copy(hubFeatures = setOf("machine_remove"))
+        }
+        paused.scheduler.advanceUntilIdle()
+        h.coordinator.awaitActiveJobsForTest()
+        assertTrue("Withdrawn machine_rename must not dispatch PUT /name", h.wire.renameCalls.isEmpty())
+
+        h.coordinator.openRemoveConfirm("m1", expectedHubGen = 6L)
+        val rmTok = h.state.value.machineManagement.removePrompt!!.confirmToken
+        h.coordinator.confirmRemove("m1", expectedConfirmToken = rmTok, expectedHubGen = 6L)
+        // Withdraw machine_remove capability directly -> pre-dispatch check blocks DELETE!
+        synchronized(h.lock) {
+            h.state.value = h.state.value.copy(hubFeatures = emptySet())
+        }
+        paused.scheduler.advanceUntilIdle()
+        h.coordinator.awaitActiveJobsForTest()
+        assertTrue("Withdrawn machine_remove must not dispatch DELETE", h.wire.removeCalls.isEmpty())
+
+        // Also verify eager onHubFeaturesUpdatedLocked clears open prompt/draft immediately.
+        synchronized(h.lock) {
+            h.state.value = h.state.value.copy(hubFeatures = setOf("machine_remove"))
+        }
+        h.coordinator.openRemoveConfirm("m1", expectedHubGen = 6L)
+        assertNotNull(h.state.value.machineManagement.removePrompt)
+        synchronized(h.lock) {
+            h.state.value = h.state.value.copy(hubFeatures = emptySet())
+            h.coordinator.onHubFeaturesUpdatedLocked(6L, emptySet())
+        }
+        assertNull(h.state.value.machineManagement.removePrompt)
     }
 
     @Test
@@ -588,6 +690,45 @@ class SpaceProWave45MachineManagementTest {
         controller.applyServerEventForTest(MachinesEvent(listOf(m1.copy(name = "Snapshot Authoritative Name"))))
         assertNull(controller.state.value.selectedMachineFilterId)
         assertNull(controller.state.value.machineManagement.removePrompt)
+
+        // 4) Post-mutation / pre-refresh revocation fence: if ConnectionState.Revoked arrives before snapshot refresh, ZERO refresh triggers!
+        val refreshCount = AtomicInteger(0)
+        controller.snapshotRefreshOverrideForTest = { _, _ -> refreshCount.incrementAndGet() }
+        controller.mutateStateForTest {
+            it.copy(workspaceMode = WorkspaceMode.Live("hub-1", "http://127.0.0.1:18499", ConnectionState.Revoked))
+        }
+        wire.reconnectHandler = {}
+        controller.reconnectMachine("m1", expectedHubGen = hubGen)
+        controller.awaitMachineManagementJobsForTest()
+        assertEquals(0, refreshCount.get())
+
+        // Simulate revocation racing inside wire.rename right before returning (post-success / pre-refresh window).
+        controller.mutateStateForTest {
+            it.copy(workspaceMode = WorkspaceMode.Live("hub-1", "http://127.0.0.1:18499", ConnectionState.Online))
+        }
+        wire.renameHandler = { _, name ->
+            controller.mutateStateForTest {
+                it.copy(workspaceMode = WorkspaceMode.Live("hub-1", "http://127.0.0.1:18499", ConnectionState.Revoked))
+            }
+            name
+        }
+        controller.openRenameMachine("m1", expectedHubGen = hubGen)
+        controller.submitRenameMachine("m1", overrideName = "Revoked Race", expectedHubGen = hubGen)
+        controller.awaitMachineManagementJobsForTest()
+        assertEquals(0, refreshCount.get())
+
+        // Direct requestLiveSnapshotRefresh while Revoked must refuse to schedule/dispatch any snapshot fetch!
+        val snapshotOverrideCalls = AtomicInteger(0)
+        var callbackResult: Boolean? = null
+        controller.connectionCoordinatorForTest().liveSnapshotRefreshOverrideForTest = {
+            snapshotOverrideCalls.incrementAndGet()
+            true
+        }
+        controller.connectionCoordinatorForTest().requestLiveSnapshotRefresh(expectedHubGen = hubGen) { ok ->
+            callbackResult = ok
+        }
+        assertEquals(0, snapshotOverrideCalls.get())
+        assertEquals(false, callbackResult)
     }
 
     @Test

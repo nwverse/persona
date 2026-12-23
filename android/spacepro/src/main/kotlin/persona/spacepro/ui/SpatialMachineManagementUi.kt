@@ -44,6 +44,7 @@ import persona.spacepro.R
 import persona.spacepro.state.SpatialDeployPhase
 import persona.spacepro.state.SpatialGatewayQuotasState
 import persona.spacepro.state.SpatialLauncherHealthCategory
+import persona.spacepro.state.SpatialLauncherSourceKind
 import persona.spacepro.state.SpatialMachineDetailManagementState
 import persona.spacepro.state.SpatialMachineErrorKind
 import persona.spacepro.state.SpatialMachineFeedback
@@ -866,9 +867,17 @@ private fun SpatialMachineLauncherRow(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+                val sourceLabel = when (SpatialMachineManagementModel.launcherSourceKind(launcher.source)) {
+                    SpatialLauncherSourceKind.Managed -> stringResource(R.string.spacepro_machine_mgmt_source_managed)
+                    SpatialLauncherSourceKind.Path -> stringResource(R.string.spacepro_machine_mgmt_source_path)
+                    SpatialLauncherSourceKind.ShellProfile -> stringResource(R.string.spacepro_machine_mgmt_source_shell)
+                    SpatialLauncherSourceKind.Config -> stringResource(R.string.spacepro_machine_mgmt_source_config)
+                    SpatialLauncherSourceKind.Other -> stringResource(R.string.spacepro_machine_mgmt_source_other)
+                    null -> null
+                }
                 val meta = listOfNotNull(
                     launcher.model?.takeIf(String::isNotBlank),
-                    launcher.source?.takeIf(String::isNotBlank),
+                    sourceLabel,
                 ).joinToString(" · ")
                 if (meta.isNotEmpty()) {
                     Text(
@@ -880,12 +889,16 @@ private fun SpatialMachineLauncherRow(
                     )
                 }
             }
-            val healthRaw = launcher.health?.state?.takeIf(String::isNotBlank)
+            val hasHealthState = !launcher.health?.state.isNullOrBlank()
             val healthLabel = when (healthCat) {
                 SpatialLauncherHealthCategory.Ok -> stringResource(R.string.spacepro_machine_mgmt_health_ok)
                 SpatialLauncherHealthCategory.Warning -> stringResource(R.string.spacepro_machine_mgmt_health_warning)
                 SpatialLauncherHealthCategory.Error -> stringResource(R.string.spacepro_machine_mgmt_health_error)
-                SpatialLauncherHealthCategory.Unknown -> healthRaw
+                SpatialLauncherHealthCategory.Unknown -> if (hasHealthState) {
+                    stringResource(R.string.spacepro_machine_mgmt_health_unknown)
+                } else {
+                    null
+                }
             }
             if (!healthLabel.isNullOrBlank()) {
                 WorkbenchTag(label = healthLabel, accent = healthAccent)
@@ -1018,7 +1031,7 @@ private fun SpatialQuotaAnswerCard(
                         "partial" -> stringResource(R.string.spacepro_machine_mgmt_pool_partial) to palette.workingText
                         "exhausted" -> stringResource(R.string.spacepro_machine_mgmt_pool_exhausted) to palette.dangerAccent
                         "error", "restricted", "unavailable" -> stringResource(R.string.spacepro_machine_mgmt_pool_unavailable) to palette.dangerAccent
-                        else -> st to palette.secondaryInk
+                        else -> stringResource(R.string.spacepro_machine_mgmt_pool_unknown) to palette.secondaryInk
                     }
                     WorkbenchTag(label = poolLabel, accent = poolAccent)
                 }

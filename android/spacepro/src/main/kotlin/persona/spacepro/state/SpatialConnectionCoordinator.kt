@@ -412,6 +412,9 @@ internal class SpatialConnectionCoordinator(
         val launched = synchronized(runtime.hubStorageLock) {
             if (expectedHubGen != null && runtime.lifecycleGen != expectedHubGen) return@synchronized false
             val hubGen = runtime.lifecycleGen
+            val isRevokedLive = (state.value.workspaceMode as? WorkspaceMode.Live)?.connectionState == ConnectionState.Revoked ||
+                runtime.activeLiveConnection?.state?.value == ConnectionState.Revoked
+            if (isRevokedLive) return@synchronized false
             val childScope = runtime.hubCoroutineScope ?: defaultScope
             val overrideRefresh = liveSnapshotRefreshOverrideForTest
             val connection = runtime.activeLiveConnection
@@ -1683,6 +1686,8 @@ internal class SpatialConnectionCoordinator(
                     if (runtime.lifecycleGen != hubGen || runtime.activeLiveConnection !== connection) return@collect
                     val revoked = connState == ConnectionState.Revoked
                     if (revoked) {
+                        snapshotRefreshJob?.cancel()
+                        snapshotRefreshJob = null
                         serverSettingsCoordinator.clearLocked()
                         machineManagementCoordinator?.clearLocked()
                     }
@@ -1737,6 +1742,7 @@ internal class SpatialConnectionCoordinator(
                 synchronized(runtime.hubStorageLock) {
                     if (runtime.lifecycleGen != hubGen || runtime.activeLiveConnection !== connection) return@collect
                     state.update { it.copy(hubFeatures = features) }
+                    machineManagementCoordinator?.onHubFeaturesUpdatedLocked(hubGen, features)
                 }
                 starredMessagesCoordinator.onHubFeaturesChanged()
                 agentLifecycleCoordinator.onHubFeaturesChanged(features, hubGen)
@@ -1904,7 +1910,9 @@ internal class SpatialConnectionCoordinator(
         val startRosterAuthoritySeq: Long
         val startInteractionsSeq: Long
         synchronized(runtime.hubStorageLock) {
-            if (runtime.lifecycleGen != hubGen || runtime.activeLiveConnection !== connection) return false
+            val isRevokedLive = connection.state.value == ConnectionState.Revoked ||
+                (state.value.workspaceMode as? WorkspaceMode.Live)?.connectionState == ConnectionState.Revoked
+            if (runtime.lifecycleGen != hubGen || runtime.activeLiveConnection !== connection || isRevokedLive) return false
             snapshotSeq += 1L
             fetchSnapshotSeq = snapshotSeq
             startMachinesSeq = runtime.machinesEventSeq

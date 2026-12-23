@@ -99,16 +99,6 @@ internal fun SpatialMachinesWorkbench(
             onDismiss = machineManagementCallbacks.onDismissGlobalFeedback,
         )
 
-        if (cards.isEmpty()) {
-            SpatialGatewayQuotasSection(
-                quotas = state.machineManagement.gatewayQuotas,
-                onToggleExpanded = machineManagementCallbacks.onToggleGatewayQuotas,
-                onRefresh = machineManagementCallbacks.onRefreshGatewayQuotas,
-            )
-            WorkbenchEmptyCard(message = stringResource(R.string.spacepro_machines_empty))
-            return
-        }
-
         LazyColumn(
             modifier = Modifier.weight(1f).fillMaxWidth(),
             contentPadding = PaddingValues(bottom = 140.dp),
@@ -121,7 +111,12 @@ internal fun SpatialMachinesWorkbench(
                     onRefresh = machineManagementCallbacks.onRefreshGatewayQuotas,
                 )
             }
-            items(cards, key = { SpatialMachineManagementModel.machineCardListKey(it.machine.id) }) { card ->
+            if (cards.isEmpty()) {
+                item(key = SpatialMachineManagementModel.MACHINES_EMPTY_LIST_KEY) {
+                    WorkbenchEmptyCard(message = stringResource(R.string.spacepro_machines_empty))
+                }
+            } else {
+                items(cards, key = { SpatialMachineManagementModel.machineCardListKey(it.machine.id) }) { card ->
                 val machine = card.machine
                 Column(
                     modifier = Modifier
@@ -297,6 +292,7 @@ internal fun SpatialMachinesWorkbench(
                         callbacks = machineManagementCallbacks,
                     )
                 }
+            }
             }
         }
     }
