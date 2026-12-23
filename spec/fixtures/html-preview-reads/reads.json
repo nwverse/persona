@@ -62,7 +62,8 @@
           }
         ],
         "path": "/home/user/project/site/style.css",
-        "read": true
+        "read": true,
+        "script": true
       }
     },
     {
@@ -88,7 +89,8 @@
           }
         ],
         "path": "/home/user/project/site/img/rain.png",
-        "read": true
+        "read": true,
+        "script": true
       }
     },
     {
@@ -114,7 +116,8 @@
           }
         ],
         "path": "/home/user/project/css/x.css",
-        "read": true
+        "read": true,
+        "script": false
       }
     },
     {
@@ -136,7 +139,8 @@
           }
         ],
         "path": "/home/user/project/css/x.css",
-        "read": false
+        "read": false,
+        "script": false
       }
     },
     {
@@ -158,7 +162,8 @@
           }
         ],
         "path": "/home/user/project/css/x.css",
-        "read": false
+        "read": false,
+        "script": false
       }
     },
     {
@@ -180,7 +185,8 @@
           }
         ],
         "path": "/home/user/project/css/x.css",
-        "read": false
+        "read": false,
+        "script": false
       }
     },
     {
@@ -202,7 +208,8 @@
           }
         ],
         "path": "/home/user/project/css/x.css",
-        "read": false
+        "read": false,
+        "script": false
       }
     },
     {
@@ -224,7 +231,8 @@
           }
         ],
         "path": "/home/user/project/css/x.css",
-        "read": false
+        "read": false,
+        "script": false
       }
     },
     {
@@ -250,7 +258,8 @@
           }
         ],
         "path": "/home/user/project/css/x.css",
-        "read": true
+        "read": true,
+        "script": false
       }
     },
     {
@@ -272,7 +281,8 @@
           }
         ],
         "path": "/home/user/project/css/x.css",
-        "read": false
+        "read": false,
+        "script": false
       }
     },
     {
@@ -294,7 +304,8 @@
           }
         ],
         "path": "/home/user/project/css/x.css",
-        "read": false
+        "read": false,
+        "script": false
       }
     },
     {
@@ -320,7 +331,8 @@
           }
         ],
         "path": "/home/user/project/css/x.css",
-        "read": true
+        "read": true,
+        "script": false
       }
     },
     {
@@ -342,7 +354,8 @@
           }
         ],
         "path": "/home/user/project/css/x.css",
-        "read": false
+        "read": false,
+        "script": false
       }
     },
     {
@@ -364,7 +377,8 @@
           }
         ],
         "path": "/home/user/project/css/x.css",
-        "read": false
+        "read": false,
+        "script": false
       }
     },
     {
@@ -390,7 +404,8 @@
           }
         ],
         "path": "/home/user/notes/a.css",
-        "read": false
+        "read": false,
+        "script": false
       }
     },
     {
@@ -416,7 +431,8 @@
           }
         ],
         "path": "/etc/a.css",
-        "read": false
+        "read": false,
+        "script": false
       }
     },
     {
@@ -442,7 +458,8 @@
           }
         ],
         "path": "/home/user/project/site/.cache/a.css",
-        "read": false
+        "read": false,
+        "script": false
       }
     },
     {
@@ -468,7 +485,8 @@
           }
         ],
         "path": "/home/user/project/.git/a.css",
-        "read": false
+        "read": false,
+        "script": false
       }
     },
     {
@@ -494,7 +512,8 @@
           }
         ],
         "path": "/home/user/project/site/.theme.css",
-        "read": false
+        "read": false,
+        "script": false
       }
     },
     {
@@ -520,7 +539,8 @@
           }
         ],
         "path": "/home/user/project/site/notes.docx",
-        "read": false
+        "read": false,
+        "script": false
       }
     },
     {
@@ -546,7 +566,8 @@
           }
         ],
         "path": "/home/user/project/site/data.JSON",
-        "read": true
+        "read": true,
+        "script": true
       }
     },
     {
@@ -572,7 +593,8 @@
           }
         ],
         "path": "/home/user/project/site/a b.png",
-        "read": true
+        "read": true,
+        "script": true
       }
     },
     {
@@ -598,7 +620,8 @@
           }
         ],
         "path": "/home/user/secret.css",
-        "read": false
+        "read": false,
+        "script": false
       }
     },
     {
@@ -624,7 +647,8 @@
           }
         ],
         "path": "/home/user/secret.css",
-        "read": false
+        "read": false,
+        "script": false
       }
     },
     {
@@ -650,7 +674,8 @@
           }
         ],
         "path": "/home/user/project/site/x.css",
-        "read": true
+        "read": true,
+        "script": true
       }
     },
     {
@@ -677,7 +702,8 @@
           }
         ],
         "path": "/home/user/project/fonts/a.woff2",
-        "read": true
+        "read": true,
+        "script": false
       }
     },
     {
@@ -704,7 +730,8 @@
           }
         ],
         "path": "/home/user/a.png",
-        "read": false
+        "read": false,
+        "script": false
       }
     },
     {
@@ -730,7 +757,8 @@
           }
         ],
         "path": "/home/user/project/site/img",
-        "read": false
+        "read": false,
+        "script": false
       }
     },
     {
@@ -756,7 +784,8 @@
           }
         ],
         "path": "/tmp/x.css",
-        "read": false
+        "read": false,
+        "script": false
       }
     },
     {
@@ -778,7 +807,8 @@
           }
         ],
         "path": "/home/user/a.css",
-        "read": true
+        "read": true,
+        "script": true
       }
     },
     {
@@ -800,7 +830,8 @@
           }
         ],
         "path": "/home/user/css/a.css",
-        "read": false
+        "read": false,
+        "script": false
       }
     },
     {
@@ -826,7 +857,8 @@
           }
         ],
         "path": "/home/user/project/css/a.css",
-        "read": true
+        "read": true,
+        "script": false
       }
     },
     {
@@ -848,7 +880,8 @@
           }
         ],
         "path": "/a.css",
-        "read": true
+        "read": true,
+        "script": true
       }
     },
     {
@@ -870,7 +903,8 @@
           }
         ],
         "path": "/css/a.css",
-        "read": false
+        "read": false,
+        "script": false
       }
     },
     {
@@ -892,7 +926,8 @@
           }
         ],
         "path": "/home/user/a.css",
-        "read": false
+        "read": false,
+        "script": false
       }
     },
     {
@@ -914,7 +949,35 @@
           }
         ],
         "path": "/home/user/css/a.css",
-        "read": true
+        "read": true,
+        "script": true
+      }
+    },
+    {
+      "name": "page_folder_is_home_documents",
+      "description": "A page in the home folder reads nothing in Documents, read in or asked for by the page.",
+      "source": "docs/apple/ios.md \"File viewer\"; HTMLReadScope (iOS) and html-read-scope.ts (web)",
+      "derived": true,
+      "input": {
+        "page": "/home/user/index.html",
+        "cwd": "/home/user/project",
+        "home": "/home/user",
+        "ref": "Documents/data.png"
+      },
+      "expected": {
+        "roots": [
+          {
+            "folder": "/home/user",
+            "subfolders": false
+          },
+          {
+            "folder": "/home/user/project",
+            "subfolders": true
+          }
+        ],
+        "path": "/home/user/Documents/data.png",
+        "read": false,
+        "script": false
       }
     }
   ]
