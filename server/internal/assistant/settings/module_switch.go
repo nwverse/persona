@@ -14,6 +14,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/healthhost"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/modapi"
 )
@@ -256,6 +257,7 @@ type ModuleChanges struct {
 	mu      sync.Mutex
 	publish func(context.Context, ModuleSwitch) error
 	aliases ModuleAliases
+	health  healthhost.Projector
 }
 
 // NewModuleChanges accepts an idempotent publisher. Cold managers pass nil and read the choices at startup.
@@ -449,6 +451,7 @@ func (c *ModuleChanges) save(ctx context.Context, edit func(ModuleSwitch) (Modul
 	if err != nil {
 		return ModuleSwitch{}, err
 	}
+	defer c.InvalidateHealthProjection() // the next gate reads the new switch after publication
 	// The transaction has released the row lock. Even an unchanged row can need publication after a failed attempt.
 	if c.publish != nil {
 		return saved, c.publish(ctx, saved)

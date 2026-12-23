@@ -274,10 +274,10 @@ func (h larkxDMHost) StartGuest(ctx context.Context, machine, id, key, prompt st
 		func(t []string) (string, error) {
 			return run(StartParams{Text: prompt, MachineID: machine, GuestTools: t, GuestLarkxDM: key, NewSessionID: id, Origin: OriginChannel, OriginRef: "larkx", Purpose: purpose})
 		},
-		func() { _ = s.guestDrop(context.WithoutCancel(ctx), id) }, id)
+		func() { _ = s.guestDrop(context.WithoutCancel(ctx), id) }, machine, key, id, larkxdm.GuestLookup(ctx, s.meetingSession()))
 }
 func (h larkxDMHost) KnowsSession(ctx context.Context, key, requestSession, session string) bool {
-	return larkxdm.KnowsSession(ctx, h.s.meetingSession(), key, requestSession, session)
+	return larkxdm.KnowsGuestSession(key, requestSession, session, larkxdm.GuestLookup(ctx, h.s.meetingSession()))
 }
 func (h larkxDMHost) Audit(ctx context.Context, a, reason string, turn assistantwire.LarkxDMGuestTurn, session string) {
 	_ = h.s.appCall(ctx, AppPlugins, assistantwire.PluginsLarkxDMAudit, larkxdm.AuditPayload(a, reason, turn, session), nil)

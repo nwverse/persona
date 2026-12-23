@@ -262,6 +262,7 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
         "core/conversation.clear",
         "core/conversation.new-main",
         "core/conversation.pin",
+        "core/conversation.group",
         "core/conversation.mute",
         "core/conversation.git",
         "core/conversation.review-changes",
@@ -751,6 +752,10 @@ export const WEB_UI_PLACEMENT_REGISTRY = {
         "web/src/views/assistant/TaskPanel.tsx",
         "web/src/core/TasksSlots.tsx",
       ],
+    },
+    {
+      ...items("core/tasks.direction-okr", "module/task-workspace/direction-okr"),
+      migratedHosts: ["web/src/modules/task-workspace/direction-okr/DirectionOkrSlot.tsx"],
     },
     surface("core/tasks.board-content"),
   ],

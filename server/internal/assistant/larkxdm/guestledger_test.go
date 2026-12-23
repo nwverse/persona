@@ -62,26 +62,24 @@ func TestGuestKeyDelegatesToLedgerKind(t *testing.T) {
 	}
 }
 
-func TestKnowsSessionSameIDAlways(t *testing.T) {
-	if !KnowsSession(context.Background(), &fakeGuestLedger{}, "k", "sid", "sid") {
-		t.Fatal("same session must match without a ledger read")
-	}
-}
-
-func TestKnowsSessionAdoptedRuntime(t *testing.T) {
+func TestGuestEntryFromLedgerProjectsRecord(t *testing.T) {
 	l := &fakeGuestLedger{recOK: true, rec: meetingsessionwire.GuestRecord{
-		Kind: meetingsessionwire.GuestKindLarkXDM, LarkxDM: "u/oc", RuntimeSession: "rt-1"}}
-	if !KnowsSession(context.Background(), l, "u/oc", "sid", "rt-1") {
-		t.Fatal("adopted runtime session must match")
+		MachineID: "mac", Kind: meetingsessionwire.GuestKindLarkXDM, LarkxDM: "u/oc",
+		RuntimeSession: "rt-1", Tools: []string{ReplyTool}}}
+	e, ok := GuestEntryFromLedger(context.Background(), l, "sid")
+	if !ok || e.Kind != GuestKind || e.LarkxDM != "u/oc" || e.RuntimeSession != "rt-1" || e.MachineID != "mac" {
+		t.Fatalf("unexpected entry ok=%v entry=%+v", ok, e)
+	}
+	if len(e.Tools) != 1 || e.Tools[0] != ReplyTool {
+		t.Fatalf("tools=%v", e.Tools)
 	}
 }
 
-func TestKnowsSessionMissingAndErrorFailClosed(t *testing.T) {
-	if KnowsSession(context.Background(), &fakeGuestLedger{}, "k", "sid", "other") {
-		t.Fatal("missing record must not match")
+func TestGuestEntryFromLedgerMissingAndErrorFailClosed(t *testing.T) {
+	if _, ok := GuestEntryFromLedger(context.Background(), &fakeGuestLedger{}, "sid"); ok {
+		t.Fatal("missing record must report ok=false")
 	}
-	errLedger := &errGuestLedger{}
-	if KnowsSession(context.Background(), errLedger, "k", "sid", "other") {
+	if _, ok := GuestEntryFromLedger(context.Background(), &errGuestLedger{}, "sid"); ok {
 		t.Fatal("ledger error must fail closed")
 	}
 }

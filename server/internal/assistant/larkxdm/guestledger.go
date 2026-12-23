@@ -43,20 +43,23 @@ func GuestKey(ctx context.Context, ledger GuestLedger, machine, session string) 
 	return ledger.GuestTargetOf(ctx, machine, session, meetingsessionwire.GuestKindLarkXDM)
 }
 
+// GuestEntryFromLedger projects one meeting-session guest record into the component's narrow entry. A missing or
+// unreadable record yields ok=false, so callers fail closed.
+func GuestEntryFromLedger(ctx context.Context, ledger GuestLedger, id string) (GuestSessionEntry, bool) {
+	rec, ok, err := ledger.GuestRecord(ctx, id)
+	if err != nil || !ok {
+		return GuestSessionEntry{}, false
+	}
+	return GuestSessionEntry{MachineID: string(rec.MachineID), Kind: string(rec.Kind), LarkxDM: rec.LarkxDM,
+		RuntimeSession: rec.RuntimeSession, Tools: rec.Tools}, true
+}
+
+// GuestLookup adapts one ledger to the component's GuestSessionLookup; the root keeps no larkx-specific projection.
+func GuestLookup(ctx context.Context, ledger GuestLedger) GuestSessionLookup {
+	return func(id string) (GuestSessionEntry, bool) { return GuestEntryFromLedger(ctx, ledger, id) }
+}
+
 // KeyFor is the Service-bound lookup root call sites reach through s.guests.dm without a new import.
 func (s *Service) KeyFor(ctx context.Context, ledger GuestLedger, machine, session string) (string, bool, error) {
 	return GuestKey(ctx, ledger, machine, session)
-}
-
-// KnowsSession reports whether session is the DM session the request belongs to, including a placeholder that an
-// isolated runtime adopted. The ledger read is the only root-side state this needs.
-func KnowsSession(ctx context.Context, ledger GuestLedger, key, requestSession, session string) bool {
-	if session == requestSession {
-		return true
-	}
-	rec, ok, err := ledger.GuestRecord(ctx, requestSession)
-	if err != nil || !ok {
-		return false
-	}
-	return SessionMatches(key, requestSession, session, string(rec.Kind), rec.LarkxDM, rec.RuntimeSession)
 }

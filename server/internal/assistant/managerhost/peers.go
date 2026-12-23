@@ -12,9 +12,11 @@ import (
 	"sync/atomic"
 
 	"github.com/nwverse/persona/server/internal/approval"
+	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
 	"github.com/nwverse/persona/server/internal/collabwire"
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/extmgr"
+	"github.com/nwverse/persona/server/internal/healthhost"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/recordinghost"
 )
@@ -82,6 +84,16 @@ func (peers *Peers) NewExtensions(opts extmgr.Options, bus LocalBus, assistant A
 	opts.AssistantSocket, opts.RecordingCapture = assistant.ServeSocket, assistant.RecordingCapture
 	if bridge, ok := assistant.(interface{ RecordingBridge() any }); ok {
 		opts.RecordingBridge = bridge.RecordingBridge
+	}
+	if runtime, ok := assistant.(interface {
+		RecordingRuntime() *meetingbook.RecordingRuntime
+	}); ok {
+		opts.RecordingRuntime = runtime.RecordingRuntime()
+	}
+	if opts.ClaimedModule == nil {
+		if store, ok := opts.Store.(healthhost.OwnershipStore); ok {
+			opts.ClaimedModule = healthhost.ClaimedModule(store)
+		}
 	}
 	host := extmgr.New(opts)
 	peers.host.Store(&generation{host, host.Run})
