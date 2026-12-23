@@ -2,20 +2,7 @@ package larkxdm
 
 import (
 	"context"
-
-	"github.com/nwverse/persona/server/internal/meetingsessionwire"
-	"github.com/nwverse/persona/server/internal/wireids"
 )
-
-// GuestLedger is the narrow guest-record surface used before tool discovery.
-type GuestLedger interface {
-	PutGuest(ctx context.Context, session string, rec meetingsessionwire.GuestRecord) error
-}
-
-// RegisterGuest records a private-DM guest before the node discovers its tools.
-func RegisterGuest(ctx context.Context, ledger GuestLedger, machine, id, key string, tools []string) error {
-	return ledger.PutGuest(ctx, id, GuestRecord(machine, id, key, tools))
-}
 
 // BoolPolicy is a nil-safe owner setting reader.
 func BoolPolicy(value *bool) func(context.Context) bool {
@@ -38,16 +25,3 @@ const SettingChangeKey = "assistant-settings_tool.change_larkx_guest_full_sessio
 
 // PolicyFrom returns a context-independent policy for a settings snapshot.
 func PolicyFrom(value *bool) func(context.Context) bool { return BoolPolicy(value) }
-
-// GuestTools returns the private-DM tools registered before tool discovery.
-func GuestTools(tools []string) []string {
-	if len(tools) == 0 {
-		return []string{ReplyTool}
-	}
-	return tools
-}
-
-// GuestRecord builds the private-DM guest record registered before tool discovery.
-func GuestRecord(machine, session, key string, tools []string) meetingsessionwire.GuestRecord {
-	return meetingsessionwire.GuestRecord{MachineID: wireids.MachineID(machine), Tools: GuestTools(tools), Kind: meetingsessionwire.GuestKindLarkXDM, LarkxDM: key}
-}
