@@ -68,6 +68,8 @@ export interface LinkDeps {
   now(): number;
   /** A time from now() in Unix milliseconds. */
   epoch(t: number): number;
+  /** The wall clock (Date.now()): it goes on while the computer sleeps. */
+  wall(): number;
   /** Whether the server may take spans: false once it said it takes none. */
   takes(): boolean;
   /** When the page was hidden or frozen and the computer asleep (lib/rum/page-life.ts). */
@@ -77,12 +79,11 @@ export interface LinkDeps {
   clearTimer(t: unknown): void;
   /** An event worth a breadcrumb for error reports. */
   crumb?(name: string, status: string): void;
-  /** The app's socket: called with true at each hello, false (with the close event's code) when it went down. */
-  onAppSocket?(fn: (live: boolean, code?: number) => void): () => void;
+  /** The app's socket: called with true at each hello, false (with the close event's code) when it went down, and when the
+   *  hub was last heard on it (Unix milliseconds; 0: never). */
+  onAppSocket?(fn: (live: boolean, code: number | undefined, heardAt: number) => void): () => void;
   /** Whether the app's socket is live now. */
   socketLive?(): boolean;
-  /** How long ago the hub last said anything on it, by the wall clock. */
-  quietMs?(): number | undefined;
   /** Called whenever the app's state changes (lib/store.ts subscribe). */
   subscribe?(fn: () => void): () => void;
   /** The socket's reconnect state: when it tries next, whether the server said it is restarting. */
@@ -255,9 +256,9 @@ export function startLink(deps: LinkDeps): Link {
 
   /** The silence a drop at `at` ended: how long the hub had said nothing, and how long of it the page was hidden or
    *  frozen and the computer asleep. By then the page is often back, so the drop itself no longer says so. */
-  function quietBefore(at: number): Attrs {
-    const quiet = deps.quietMs?.();
-    if (quiet === undefined || !Number.isFinite(quiet) || quiet < 0) return {};
+  function quietBefore(at: number, heardAt: number): Attrs {
+    const quiet = deps.wall() - heardAt;
+    if (!heardAt || !(quiet >= 0)) return {};
     const ms = (value: number) => Math.round(Math.min(value, DAY_MS));
     // the page's clock stands still while the computer sleeps: the silence began that much later on it
     const slept = deps.life?.away(at - quiet, at).slept_ms ?? 0;
@@ -269,7 +270,7 @@ export function startLink(deps: LinkDeps): Link {
   let drop: Drop | null = null;
   if (deps.onAppSocket) {
     stops.push(
-      deps.onAppSocket((up, code) => {
+      deps.onAppSocket((up, code, heardAt) => {
         if (stopped) return;
         const at = deps.now();
         if (up) {
@@ -278,7 +279,7 @@ export function startLink(deps: LinkDeps): Link {
         } else if (live) {
           live = false;
           const s = open(at);
-          drop = { ...s, attempts: 0, lastTry: deps.link?.().nextTry, restart: Boolean(deps.link?.().restarting), code, offlineAtStart: s.offlineSince !== null, hiddenAtStart: s.hiddenSince !== null, before: quietBefore(at) };
+          drop = { ...s, attempts: 0, lastTry: deps.link?.().nextTry, restart: Boolean(deps.link?.().restarting), code, offlineAtStart: s.offlineSince !== null, hiddenAtStart: s.hiddenSince !== null, before: quietBefore(at, heardAt) };
         }
       }),
     );

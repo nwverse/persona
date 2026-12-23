@@ -139,7 +139,7 @@ export interface RumDeps {
   /** What an error report reads of the operation running (its tags); null stops it. */
   errorContext?(fn: (() => Record<string, string> | null) | null): void;
   /** The app's socket and reconnect state, the browser's navigator and window, for lib/rum/link.ts. */
-  link?: Pick<LinkDeps, "onAppSocket" | "socketLive" | "quietMs" | "subscribe" | "link" | "nav" | "win">;
+  link?: Pick<LinkDeps, "onAppSocket" | "socketLive" | "subscribe" | "link" | "nav" | "win">;
   /** When the page was hidden or frozen and the computer asleep (lib/rum/page-life.ts); tests pass null for none. */
   life?: PageLife | null;
   /** Whether the Sentry SDK runs (lib/sentry/sentry-start.ts): it then traces the page loads, navigations and requests
@@ -231,6 +231,7 @@ export function startRum(deps: RumDeps): () => void {
     doc,
     now,
     epoch,
+    wall: () => Date.now(),
     takes: () => !ratioKnown || ratio > 0,
     life: deps.life === undefined ? pageLife() : deps.life,
     emit,

@@ -22,12 +22,13 @@ function harness(opts: { takes?: boolean; live?: boolean } = {}) {
   const doc = Object.assign(new EventTarget(), { visibilityState: "visible" });
   const connection = new Conn();
   const nav = { onLine: true, connection };
-  let socket: ((live: boolean, code?: number) => void) | null = null;
-  let heard: number | undefined; // when the hub last said something, by the wall clock
+  let socket: ((live: boolean, code: number | undefined, heardAt: number) => void) | null = null;
+  let heard = 0; // when the hub last said something, by the wall clock
   const stateListeners = new Set<() => void>();
   let state = { nextTry: 0, restarting: false };
   const deps: LinkDeps = {
     now: () => t,
+    wall: () => 1_800_000_000_000 + t + slept,
     epoch: (x) => 1_800_000_000_000 + x,
     takes: () => opts.takes ?? true,
     life: startPageLife({ now: () => t, wall: () => 1_800_000_000_000 + t + slept, every: () => () => {}, doc, win }),
@@ -46,7 +47,6 @@ function harness(opts: { takes?: boolean; live?: boolean } = {}) {
       return () => (socket = null);
     },
     socketLive: () => opts.live ?? true,
-    quietMs: () => (heard === undefined ? undefined : t + slept - heard),
     subscribe: (fn) => {
       stateListeners.add(fn);
       return () => stateListeners.delete(fn);
@@ -75,11 +75,11 @@ function harness(opts: { takes?: boolean; live?: boolean } = {}) {
     nav,
     connection,
     advance,
-    hear: () => { heard = t + slept; },
+    hear: () => { heard = 1_800_000_000_000 + t + slept; },
     fire: (target: EventTarget, type: string) => target.dispatchEvent(new Event(type)),
     win,
     doc,
-    socket: (live: boolean, code?: number) => socket?.(live, code),
+    socket: (live: boolean, code?: number) => socket?.(live, code, heard),
     sleep: (ms: number) => (slept += ms),
     setState: (next: Partial<typeof state>) => {
       state = { ...state, ...next };
