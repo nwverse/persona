@@ -119,6 +119,46 @@ func (p *assistantProc) startFailure() error {
 	return fmt.Errorf("%s 没有启动起来（%s 后退出），消息没有送达：%s", p.launcher, time.Since(p.born).Round(100*time.Millisecond), tail)
 }
 
+// refusedSessionID recognizes Claude's startup refusal for this ID. The runner can report exit while the node is
+// still processing its last stdout line, so wait for the reader before deciding the CLI never started.
+func (p *assistantProc) refusedSessionID() bool {
+	if p.alive() || p.hasStarted() {
+		return false
+	}
+	p.mu.Lock()
+	refused := slices.Contains(p.stderrTail, "Error: Session ID "+p.id+" is already in use.")
+	p.mu.Unlock()
+	if !refused {
+		return false
+	}
+	select {
+	case <-p.stdoutDone:
+		return !p.hasStarted()
+	case <-time.After(500 * time.Millisecond):
+		return false
+	}
+}
+
+// assistantHasResumeTranscript also checks the selected Claude profile when discovery misses it.
+func (n *Node) assistantHasResumeTranscript(id, configDir string, checkClaudeProfile bool) bool {
+	if n.transcriptPath(id) != "" {
+		return true
+	}
+	if !checkClaudeProfile || configDir == "" || !validID(id) {
+		return false
+	}
+	projects := filepath.Join(n.assistantConfigPath(configDir), "projects")
+	entries, _ := os.ReadDir(projects)
+	for _, entry := range entries {
+		path := filepath.Join(projects, entry.Name(), id+".jsonl")
+		if fileExists(path) && n.scopedTranscriptAllows(path) {
+			n.logf("assistant %s: resuming Claude using a transcript found directly in its profile", short(id))
+			return true
+		}
+	}
+	return false
+}
+
 // missingCommand: the process exited because its shell found no such command (exit status 127, "command not found"),
 // as while Claude Code is being reinstalled.
 func (p *assistantProc) missingCommand() bool {
@@ -766,7 +806,7 @@ func (n *Node) spawnClaudeWith(id, cwd, launcher string, resume, spare bool, rou
 	// launcher environment/policy can override a flag. syncAssistantModes must
 	// receive its ACK before the user's first input, just as for live changes.
 	p := &assistantProc{runner: runner, cacheProxy: cacheProxy, id: id, agent: "claude", launcher: launcher, cwd: cwd, cmd: cmd, stdin: stdin, exited: make(chan struct{}), exitDone: make(chan struct{}), ready: make(chan struct{}),
-		stderrDone: make(chan struct{}), born: time.Now(), lastActive: time.Now(), mode: startMode, canBypass: startMode == proto.ModeBypass, model: processExecution, fingerprint: n.executionFingerprint(launcher, processExecution), procKey: procKey,
+		stderrDone: make(chan struct{}), stdoutDone: make(chan struct{}), born: time.Now(), lastActive: time.Now(), mode: startMode, canBypass: startMode == proto.ModeBypass, model: processExecution, fingerprint: n.executionFingerprint(launcher, processExecution), procKey: procKey,
 		catalogDigest: catalog, instructions: instructions, noAskSkills: noAskSkills, noAsk: noAsk, personaMCPOnly: !legacyMCP, categories: categories, guest: guest, visitor: visitor, direct: compaction.direct, origin: procOrigin, compactIdleAt: compaction.idle(), declaredWindow: compaction.declared(),
 		writeLaunchPolicy: writePolicy,
 		mcpRevision:       mounts.Revision,
