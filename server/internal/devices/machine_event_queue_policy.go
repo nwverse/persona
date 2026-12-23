@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
+	"maps"
 
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -42,20 +43,19 @@ func replaceableSessionList(before, after []byte) bool {
 	if !ok || len(meta) != 2 || len(rows) != len(old) {
 		return false
 	}
-	type progress struct {
-		Title      string         `json:"title"`
-		Rev        int64          `json:"rev"`
-		LastText   string         `json:"last_text"`
-		UpdatedAt  string         `json:"updated_at"`
-		ActivityAt string         `json:"activity_at"`
-		Other      jsontext.Value `json:",inline"`
-	}
 	for i, row := range rows {
 		if bytes.Equal(old[i], row) {
 			continue
 		}
-		var a, b progress
-		if jsonv2.Unmarshal(old[i], &a) != nil || jsonv2.Unmarshal(row, &b) != nil || !bytes.Equal(a.Other, b.Other) {
+		var a, b map[string]jsontext.Value
+		if jsonv2.Unmarshal(old[i], &a) != nil || jsonv2.Unmarshal(row, &b) != nil || a == nil || b == nil {
+			return false
+		}
+		for _, key := range [...]string{"title", "rev", "last_text", "updated_at", "activity_at"} {
+			delete(a, key)
+			delete(b, key)
+		}
+		if !maps.EqualFunc(a, b, func(x, y jsontext.Value) bool { return bytes.Equal(x, y) }) {
 			return false
 		}
 	}
