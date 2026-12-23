@@ -72,7 +72,8 @@ func cardsHub(t testing.TB, waiting, working int) func(method, target, body, rol
 	}}); err != nil {
 		t.Fatal(err)
 	}
-	svc := assistant.New(assistant.Options{Hub: &inboxHub{}, Store: func() assistant.Store { return store }, Logf: t.Logf})
+	quiet := func(string, ...any) {} // not t.Logf: what a write starts can end after the test
+	svc := assistant.New(assistant.Options{Hub: &inboxHub{}, Store: func() assistant.Store { return store }, Logf: quiet})
 	return func(method, target, body, role string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(method, target, strings.NewReader(body))
 		req.Header.Set(w.RoleHeader, role)
