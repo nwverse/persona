@@ -189,6 +189,15 @@ func TestTaskInstructionsClaudeFileRestoreAndHook(t *testing.T) {
 	if info, _ := os.Stat(file); !permIs(info, 0o600) {
 		t.Fatal(info.Mode())
 	}
+	if err := os.Remove(file); err != nil {
+		t.Fatal(err)
+	}
+	if restored, err := n.taskInstructionFile(rules); err != nil || restored != file {
+		t.Fatalf("recreate instructions: %q, %v", restored, err)
+	}
+	if raw, err := os.ReadFile(file); err != nil || string(raw) != rules {
+		t.Fatalf("recreated instructions changed: %v", err)
+	}
 	n.state.put(startID, sessionState{TaskInstructions: rules, TaskInstructionFile: file, TaskInstructionChannel: "claude"})
 	argv, ok := n.claudeResumeArgv(claudeLaunch{Launcher: "claude", TaskInstructionFile: file}, startID)
 	if !ok || !strings.Contains(strings.Join(argv, " "), "--append-system-prompt-file") || strings.Contains(strings.Join(argv, " "), rules) {

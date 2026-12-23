@@ -12,6 +12,8 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -37,6 +39,70 @@ func (w *injectLogWriter) Write(p []byte) (int, error) {
 		w.once.Do(w.onRestart)
 	}
 	return len(p), nil
+}
+
+func TestAssistantClaudeSystemPromptArgv(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires a POSIX shell to compare both prompt forms")
+	}
+	policy := strings.Repeat("Keep \"quotes\", % and &.\r\nNext line.\n", 300)[:10_000]
+	for _, tc := range []struct{ name, goos, system string }{
+		{"file", "windows", policy},
+		{"inline", "linux", policy},
+		{"empty", "windows", ""},
+		{"write failure", "windows", policy},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := cliTestBash(t)
+			dir := filepath.Join(f.n.dir, "task-instructions")
+			if tc.name == "write failure" {
+				if err := os.WriteFile(dir, nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			execution := cliExec()
+			execution.SupervisionInstructions = tc.system
+			p, err := f.n.spawnClaudeWithOS(tc.goos, newUUID(), t.TempDir(), "claude", false, false, spawnRound{}, execution)
+			if tc.name == "write failure" {
+				var pathErr *os.PathError
+				if p != nil || !errors.As(err, &pathErr) || pathErr.Path != dir || f.file("cli-argv") != "" {
+					t.Fatalf("expected instruction write error before CLI start, got %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := p.awaitStart(assistantStartWait); err != nil {
+				t.Fatal(err)
+			}
+			cliWait(t, "Claude argv", func() bool { return f.file("cli-argv") != "" })
+			args := p.cmd.Args
+			inline := slices.Index(args, "--append-system-prompt")
+			file := slices.Index(args, "--append-system-prompt-file")
+			switch tc.name {
+			case "file":
+				if inline >= 0 || file < 0 || file+1 >= len(args) || strings.Contains(strings.Join(args, " "), tc.system) {
+					t.Fatal("Windows start must pass the prompt only by file")
+				}
+				path := args[file+1]
+				if raw, err := os.ReadFile(path); err != nil || string(raw) != tc.system {
+					t.Fatalf("prompt file did not preserve the system layer: %v", err)
+				}
+				if argv := f.file("cli-argv"); !strings.Contains(argv, "--append-system-prompt-file "+path+" ") || len(argv) >= 4096 {
+					t.Fatalf("unexpected Claude command (%d bytes)", len(argv))
+				}
+			case "inline":
+				if file >= 0 || inline < 0 || inline+1 >= len(args) || args[inline+1] != tc.system {
+					t.Fatal("Linux start changed the inline prompt")
+				}
+			case "empty":
+				if file >= 0 || inline >= 0 {
+					t.Fatal("empty system layer added a prompt flag")
+				}
+			}
+		})
+	}
 }
 
 // Exercise the RPC decoder, real process startup, state persistence and idle resume,

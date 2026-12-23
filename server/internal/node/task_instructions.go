@@ -13,8 +13,8 @@ import (
 	"github.com/pelletier/go-toml/v2"
 )
 
-// taskInstructionFile keeps stable framework rules outside shell command lines and user messages.
-// It is node state, retained with the session for a later terminal restore.
+// taskInstructionFile keeps instructions outside shell command lines and user messages.
+// The file is shared by content and retained for later starts and terminal restores.
 func (n *Node) taskInstructionFile(text string) (string, error) {
 	dir := filepath.Join(n.dir, "task-instructions")
 	if err := os.MkdirAll(dir, 0700); err != nil {
@@ -41,6 +41,10 @@ func (n *Node) taskInstructionFile(text string) (string, error) {
 		return "", closeErr
 	}
 	if err = os.Rename(f.Name(), path); err != nil {
+		// A concurrent start can have published the same file and already opened it on Windows.
+		if kept, readErr := os.ReadFile(path); readErr == nil && string(kept) == text {
+			return path, nil
+		}
 		return "", err
 	}
 	return path, nil

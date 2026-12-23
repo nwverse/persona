@@ -343,6 +343,7 @@ func TestWrapperScriptBranches(t *testing.T) {
 		{"a sentence after a switch", "#!/bin/sh\nexec claude --dangerously-skip-permissions \"fix the tests\" \"$@\"", false, false, ""},
 		{"a word after a switch", "#!/bin/sh\nexec claude --verbose review \"$@\"", false, false, ""},
 		{"text for a text flag", "#!/bin/sh\nexec claude --append-system-prompt \"Answer in Chinese\" --effort max \"$@\"", true, false, ""},
+		{"prompt file path with spaces", "#!/bin/sh\nexec claude --append-system-prompt-file '/path with spaces/prompt.txt' \"$@\"", true, false, ""},
 		{"here-string", "#!/bin/sh\nread -r x <<< \"$1\"\nexec claude \"$@\"", true, false, ""},
 		{"comment with <<", "#!/bin/sh\n# cat <<EOF is not here\nexec claude \"$@\"", true, false, ""},
 	} {
