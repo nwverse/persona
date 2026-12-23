@@ -170,6 +170,12 @@ func (d *DB) HealthAuthoritySnapshot(ctx context.Context) (HealthAuthority, erro
 	return a, nil
 }
 
+// ModuleOwnershipSnapshot exposes the same ownership row through the generic module-provider vocabulary used by the
+// extension manager. It does not add a second source of truth.
+func (d *DB) ModuleOwnershipSnapshot(ctx context.Context) (HealthAuthority, error) {
+	return d.HealthAuthoritySnapshot(ctx)
+}
+
 // HealthAuthorityState is the narrow state/epoch read used by the healthhost seam.
 func (d *DB) HealthAuthorityState(ctx context.Context) (string, int64, error) {
 	var state string
