@@ -2248,6 +2248,8 @@
     <string name="spacepro_machine_mgmt_rename_count_fmt">%1$d/%2$d</string>
     <string name="spacepro_machine_mgmt_remove">Remove</string>
     <string name="spacepro_machine_mgmt_remove_confirm_title_fmt">Remove %1$s?</string>
+    <string name="spacepro_machine_mgmt_remove_confirm_id_fmt">Computer ID: %1$s</string>
+    <string name="spacepro_machine_mgmt_remove_confirm_id_manager_fmt">Computer ID: %1$s · Manager: %2$s</string>
     <string name="spacepro_machine_mgmt_remove_confirm_body">This immediately revokes Persona Link credentials and unused pairing codes for this computer.</string>
     <string name="spacepro_machine_mgmt_remove_confirm_action">Confirm remove</string>
     <string name="spacepro_machine_mgmt_removing">Removing…</string>

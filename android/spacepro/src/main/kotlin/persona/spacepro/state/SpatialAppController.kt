@@ -1776,19 +1776,23 @@ class SpatialAppController(
      * refresh so any pending machine removal or roster drift recovers cleanly.
      */
     fun refreshMachinesWorkbench(expectedHubGen: Long? = null) {
-        val (genAllowed, liveRefreshGen) = synchronized(runtime.hubStorageLock) {
+        val (allowed, liveRefreshGen) = synchronized(runtime.hubStorageLock) {
             val curGen = runtime.lifecycleGen
             if (expectedHubGen != null && curGen != expectedHubGen) {
                 false to null
             } else {
-                val live = _state.value.workspaceMode as? WorkspaceMode.Live
-                val canRefreshLive = live != null &&
-                    live.connectionState != ConnectionState.Revoked &&
-                    runtime.activeLiveConnection?.state?.value != ConnectionState.Revoked
-                true to (if (canRefreshLive) curGen else null)
+                when (val mode = _state.value.workspaceMode) {
+                    WorkspaceMode.Demo -> true to null
+                    WorkspaceMode.Unpaired -> false to null
+                    is WorkspaceMode.Live -> {
+                        val revoked = mode.connectionState == ConnectionState.Revoked ||
+                            runtime.activeLiveConnection?.state?.value == ConnectionState.Revoked
+                        if (revoked) false to null else true to curGen
+                    }
+                }
             }
         }
-        if (!genAllowed) return
+        if (!allowed) return
         refreshHubParity(automatic = false)
         if (_state.value.machineManagement.gatewayQuotas.expanded) {
             machineManagementCoordinator.refreshGatewayQuotas(forceRefresh = true, expectedHubGen = expectedHubGen)
@@ -4169,13 +4173,11 @@ class SpatialAppController(
         expectedSnapshotSeq: Long? = null,
     ) {
         val (hubGen, confirmedRemovals, promotedTerminals) = synchronized(runtime.hubStorageLock) {
-            val eventsMatch = startMachinesEventSeq == null || runtime.machinesEventSeq == startMachinesEventSeq
-            val rosterMatch = startRosterAuthoritySeq == null || runtime.machinesRosterAuthoritySeq == startRosterAuthoritySeq
-            val authoritativeMachines = if (eventsMatch && rosterMatch) {
-                machines
-            } else {
-                null
-            }
+            val authoritativeMachines = connectionCoordinator.acceptSnapshotMachinesLocked(
+                machines = machines,
+                startMachinesEventSeq = startMachinesEventSeq,
+                startRosterAuthoritySeq = startRosterAuthoritySeq,
+            )
             val res = connectionCoordinator.reconcileLiveSnapshotLocked(
                 machines = authoritativeMachines,
                 sessions = sessions,

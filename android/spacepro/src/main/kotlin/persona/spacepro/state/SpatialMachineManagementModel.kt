@@ -50,10 +50,11 @@ data class SpatialMachineFeedback(
     val isError: Boolean = errorKind != null,
 )
 
-/** Active inline rename draft bound to a single machine. */
+/** Active inline rename draft bound to a single machine and its normalized manager owner. */
 data class SpatialMachineRenameDraft(
     val machineId: String,
     val draftName: String,
+    val managerOwner: String? = null,
     val saving: Boolean = false,
     val errorKind: SpatialMachineErrorKind? = null,
     val errorDetail: String? = null,
@@ -94,8 +95,11 @@ data class SpatialMachineDetailManagementState(
     val quotaByLauncher: Map<String, SpatialLauncherQuotaState> = emptyMap(),
     val reconnecting: Boolean = false,
     val deploying: Boolean = false,
+    val deployObservedActive: Boolean = false,
     val removing: Boolean = false,
     val restartRequired: Boolean = false,
+    val observedManagerOwner: String? = null,
+    val ownerTracked: Boolean = false,
     val feedback: SpatialMachineFeedback? = null,
 )
 
@@ -404,6 +408,20 @@ object SpatialMachineManagementModel {
         } else {
             cleaned
         }
+    }
+
+    /** Display-safe redaction for externally supplied quota metadata labels and identifiers. */
+    fun redactQuotaLabel(raw: String?): String? = redactErrorText(raw)
+
+    /** Builds a credential-redacted quota card header from externally supplied gateway, key, and machine names. */
+    fun formatQuotaHeader(answer: LauncherQuotaAnswer, fallbackMachineId: String? = null): String? {
+        val quota = answer.quota ?: return null
+        val rawGateway = quota.gatewayName?.takeIf(String::isNotBlank) ?: quota.gateway.takeIf(String::isNotBlank)
+        return listOfNotNull(
+            redactQuotaLabel(rawGateway),
+            redactQuotaLabel(quota.keyName),
+            redactQuotaLabel(answer.machine ?: fallbackMachineId),
+        ).joinToString(" · ").takeIf(String::isNotEmpty)
     }
 
     // ---- Stateful Demo Mode Fixtures ----

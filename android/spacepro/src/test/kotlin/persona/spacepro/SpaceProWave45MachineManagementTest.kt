@@ -461,6 +461,29 @@ class SpaceProWave45MachineManagementTest {
         val benignDesign = """{"design":"clean"}"""
         assertEquals(benignDesign, SpatialMachineManagementModel.redactErrorText(benignDesign))
 
+        // Round 9 P2-6: Externally supplied quota metadata (gateway, keyName, machine, pool name, usage/window labels) are redacted.
+        val hostileQuotaAnswer = LauncherQuotaAnswer(
+            machine = "m1?sig=MACHINE_SIG_SENTINEL",
+            quota = LauncherQuota(
+                gateway = "gw",
+                gatewayName = "Bearer GW_NAME_SENTINEL",
+                keyName = "persona://link?sig=KEY_SIG_SENTINEL",
+            ),
+        )
+        val redactedHeader = SpatialMachineManagementModel.formatQuotaHeader(hostileQuotaAnswer)!!
+        assertFalse("keyName sig must be redacted: $redactedHeader", redactedHeader.contains("KEY_SIG_SENTINEL"))
+        assertFalse("gatewayName bearer must be redacted: $redactedHeader", redactedHeader.contains("GW_NAME_SENTINEL"))
+        assertFalse("machine sig must be redacted: $redactedHeader", redactedHeader.contains("MACHINE_SIG_SENTINEL"))
+        assertFalse(
+            SpatialMachineManagementModel.redactQuotaLabel("api_token=POOL_NAME_SENTINEL")!!.contains("POOL_NAME_SENTINEL"),
+        )
+        assertFalse(
+            SpatialMachineManagementModel.redactQuotaLabel("persona://pair?token=USAGE_LABEL_SENTINEL")!!.contains("USAGE_LABEL_SENTINEL"),
+        )
+        assertFalse(
+            SpatialMachineManagementModel.redactQuotaLabel("Cookie: sid=WINDOW_LABEL_SENTINEL")!!.contains("WINDOW_LABEL_SENTINEL"),
+        )
+
         val leakedCookie = "Cookie: sid=alpha123; auth_token=beta456; csrf=gamma789"
         val redactedCookie = SpatialMachineManagementModel.redactErrorText(leakedCookie)!!
         assertFalse(redactedCookie.contains("alpha123"))
@@ -1599,28 +1622,215 @@ class SpaceProWave45MachineManagementTest {
         assertNull(h.state.value.machineManagement.forMachine("m2").feedback)
         assertEquals(0, h.coordinator.trackedBookkeepingSizeForTest())
 
-        // 4) Round 8 P2-3: Manual Machines toolbar refresh triggers generation- and revocation-fenced roster refresh!
+        // Round 8 P2-3 + Round 9 P1-2: Manual Machines toolbar refresh triggers generation-fenced roster refresh
+        // when online, and suppresses ALL branches (snapshot, gateway quotas, parity) when revoked — even with a
+        // retained live OkHttpHubConnection & coroutine scope!
         val controller = SpatialAppController()
         val refreshGens = CopyOnWriteArrayList<Long>()
+        val wire = FakeWire()
+        controller.machineManagementWireOverrideForTest = wire
         controller.snapshotRefreshOverrideForTest = { gen, _ -> refreshGens += gen }
-        controller.mutateStateForTest {
-            it.copy(
+        val liveConn = persona.core.hub.OkHttpHubConnection(
+            config = persona.core.hub.HubConnectionConfig(
+                hubId = "hub-1",
+                fingerprint = null,
+                token = "tok",
+                endpoints = emptyList(),
+                version = "test",
+            ),
+            initialNetwork = persona.core.hub.HubNetwork(id = "test"),
+            connectOnCreation = false,
+        )
+        val testHubScope = TestScope(StandardTestDispatcher())
+        try {
+            controller.mutateStateForTest {
+                it.copy(
+                    workspaceMode = WorkspaceMode.Live("hub-1", "http://127.0.0.1:18499", ConnectionState.Online),
+                    machines = listOf(m1),
+                    machineManagement = it.machineManagement.copy(
+                        gatewayQuotas = it.machineManagement.gatewayQuotas.copy(expanded = true),
+                    ),
+                )
+            }
+            val liveGen = controller.state.value.machineManagement.hubGeneration
+            // Stale generation is ignored across all branches.
+            controller.refreshMachinesWorkbench(expectedHubGen = liveGen + 99L)
+            assertTrue(refreshGens.isEmpty())
+            assertEquals(0, wire.gatewayQuotasCallCount.get())
+            // Current live generation triggers snapshot refresh!
+            controller.refreshMachinesWorkbench(expectedHubGen = liveGen)
+            controller.awaitMachineManagementJobsForTest()
+            assertEquals(listOf(liveGen), refreshGens.toList())
+            // Revoked mode WITH retained live connection + hub scope triggers ZERO snapshot, gateway quota, or parity work!
+            synchronized(controller.runtimeForTest().hubStorageLock) {
+                controller.runtimeForTest().activeLiveConnection = liveConn
+                controller.runtimeForTest().hubCoroutineScope = testHubScope
+            }
+            controller.mutateStateForTest {
+                it.copy(
+                    workspaceMode = WorkspaceMode.Live("hub-1", "http://127.0.0.1:18499", ConnectionState.Revoked),
+                    hubParity = it.hubParity.copy(loading = false),
+                )
+            }
+            val gwCallsBeforeRevoked = wire.gatewayQuotasCallCount.get()
+            controller.refreshMachinesWorkbench(expectedHubGen = liveGen)
+            assertEquals(1, refreshGens.size)
+            assertEquals(gwCallsBeforeRevoked, wire.gatewayQuotasCallCount.get())
+            assertFalse("Revoked Machines refresh must not start parity loading", controller.state.value.hubParity.loading)
+        } finally {
+            synchronized(controller.runtimeForTest().hubStorageLock) {
+                controller.runtimeForTest().activeLiveConnection = null
+                controller.runtimeForTest().hubCoroutineScope = null
+            }
+            liveConn.close()
+        }
+    }
+
+    @Test
+    fun round9Hardening_ownershipReassignmentOfflineHerdrPreHydrationQuotasConcurrentRemovalsAndLiveDeployCompletion() = runBlocking {
+        // 1) Round 9 P1-1: Manager ownership reassignment cancels queued deploy/reconnect/startHerdr/rename/runtime
+        // mutations on a paused dispatcher AND drops cached launchers, quotas, and restartRequired!
+        val paused = StandardTestDispatcher()
+        val m1A = testMachine("m1", name = "Shared Box", online = true, manager = "manager-a")
+        val hPaused = Harness(
+            SpatialUiState(
                 workspaceMode = WorkspaceMode.Live("hub-1", "http://127.0.0.1:18499", ConnectionState.Online),
-                machines = listOf(m1),
-            )
+                machines = listOf(m1A),
+                hubFeatures = setOf("machine_rename", "machine_remove"),
+                machineManagement = SpatialMachineManagementState(
+                    hubGeneration = 20L,
+                    byMachine = mapOf(
+                        "m1" to persona.spacepro.state.SpatialMachineDetailManagementState(
+                            herdr = HerdrState(autostart = true, running = true, known = true),
+                            launchers = listOf(AgentLauncher(name = "claude")),
+                            launchersLoaded = true,
+                            quotaByLauncher = mapOf(
+                                "claude" to persona.spacepro.state.SpatialLauncherQuotaState(
+                                    answer = LauncherQuotaAnswer(machine = "m1", quota = LauncherQuota(gateway = "gw-a")),
+                                ),
+                            ),
+                            restartRequired = true,
+                            observedManagerOwner = "manager-a",
+                            ownerTracked = true,
+                        ),
+                    ),
+                ),
+            ),
+            ioDispatcher = paused,
+        )
+        hPaused.coordinator.deployMachine("m1", expectedHubGen = 20L)
+        hPaused.coordinator.reconnectMachine("m1", expectedHubGen = 20L)
+        hPaused.coordinator.startHerdr("m1", expectedHubGen = 20L)
+        hPaused.coordinator.openRename("m1", expectedHubGen = 20L)
+        hPaused.coordinator.submitRename("m1", overrideName = "Reassigned Rename", expectedHubGen = 20L)
+        // Reassign m1 to manager-b BEFORE queued jobs dispatch!
+        hPaused.applyAuthoritativeRosterLocked(listOf(m1A.copy(manager = "manager-b")))
+        paused.scheduler.advanceUntilIdle()
+        assertTrue(hPaused.wire.deployCalls.isEmpty())
+        assertTrue(hPaused.wire.reconnectCalls.isEmpty())
+        assertTrue(hPaused.wire.startHerdrCalls.isEmpty())
+        assertTrue(hPaused.wire.renameCalls.isEmpty())
+        assertFalse("Cached state including quotas and restartRequired must drop on reassignment", "m1" in hPaused.state.value.machineManagement.byMachine)
+        assertNull(hPaused.state.value.machineManagement.renameDraft)
+        assertEquals(0, hPaused.coordinator.trackedBookkeepingSizeForTest())
+
+        // 2) Round 9 P2-1: Delayed non-cancellable GET /herdr returning running=true after machine goes offline
+        // must NEVER populate running=true, and previously cached running=true is invalidated on offline transition!
+        val h = Harness(
+            SpatialUiState(
+                workspaceMode = WorkspaceMode.Live("hub-1", "http://127.0.0.1:18499", ConnectionState.Online),
+                machines = listOf(m1A),
+                hubFeatures = setOf("machine_remove"),
+                machineManagement = SpatialMachineManagementState(hubGeneration = 21L),
+            ),
+        )
+        h.wire.herdrHandler = { HerdrState(autostart = true, running = true, known = true) }
+        h.coordinator.loadHerdr("m1", forceRefresh = true, expectedHubGen = 21L)
+        timed { h.coordinator.awaitActiveJobsForTest() }
+        assertEquals(true, h.state.value.machineManagement.forMachine("m1").herdr?.running)
+
+        val getEntered = CompletableDeferred<Unit>()
+        val releaseGet = CompletableDeferred<Unit>()
+        h.wire.herdrHandler = {
+            getEntered.complete(Unit)
+            withContext(NonCancellable) { timed { releaseGet.await() } }
+            HerdrState(autostart = true, running = true, known = true)
         }
-        val liveGen = controller.state.value.machineManagement.hubGeneration
-        // Stale generation is ignored.
-        controller.refreshMachinesWorkbench(expectedHubGen = liveGen + 99L)
-        assertTrue(refreshGens.isEmpty())
-        // Current live generation triggers snapshot refresh!
-        controller.refreshMachinesWorkbench(expectedHubGen = liveGen)
-        assertEquals(listOf(liveGen), refreshGens.toList())
-        // Revoked mode triggers zero live snapshot refresh!
-        controller.mutateStateForTest {
-            it.copy(workspaceMode = WorkspaceMode.Live("hub-1", "http://127.0.0.1:18499", ConnectionState.Revoked))
+        h.coordinator.loadHerdr("m1", forceRefresh = true, expectedHubGen = 21L)
+        timed { getEntered.await() }
+        val getJob = h.coordinator.activeTrackedJobsSnapshotForTest().single()
+        h.applyAuthoritativeRosterLocked(listOf(m1A.copy(online = false)))
+        assertNull("Cached running=true Herdr must be invalidated when computer goes offline", h.state.value.machineManagement.forMachine("m1").herdr)
+        releaseGet.complete(Unit)
+        timed { getJob.join() }
+        assertNull("Delayed GET /herdr(running=true) must not restore Running on offline computer", h.state.value.machineManagement.forMachine("m1").herdr)
+
+        // 3) Round 9 P2-2: Gateway quotas expanded BEFORE roster hydration must NOT stay permanently cached empty!
+        val hPre = Harness(
+            SpatialUiState(
+                workspaceMode = WorkspaceMode.Live("hub-1", "http://127.0.0.1:18499", ConnectionState.Online),
+                machines = emptyList(),
+                machineManagement = SpatialMachineManagementState(hubGeneration = 22L),
+            ),
+        )
+        hPre.wire.gatewayQuotasHandler = {
+            listOf(LauncherQuotaAnswer(machine = "m1", quota = LauncherQuota(gateway = "anthropic")))
         }
-        controller.refreshMachinesWorkbench(expectedHubGen = liveGen)
-        assertEquals(1, refreshGens.size)
+        hPre.coordinator.toggleGatewayQuotas(expectedHubGen = 22L)
+        timed { hPre.coordinator.awaitActiveJobsForTest() }
+        assertTrue(hPre.state.value.machineManagement.gatewayQuotas.gateways.isEmpty())
+        assertFalse("Pre-hydration filtered result must not lock loaded=true", hPre.state.value.machineManagement.gatewayQuotas.loaded)
+        // Authoritative roster introduces m1 -> collapse & reopen automatically reloads and shows m1!
+        hPre.applyAuthoritativeRosterLocked(listOf(m1A))
+        hPre.coordinator.toggleGatewayQuotas(expectedHubGen = 22L) // collapse
+        hPre.coordinator.toggleGatewayQuotas(expectedHubGen = 22L) // reopen
+        timed { hPre.coordinator.awaitActiveJobsForTest() }
+        assertEquals(listOf("m1"), hPre.state.value.machineManagement.gatewayQuotas.gateways.map { it.machine })
+        assertTrue(hPre.state.value.machineManagement.gatewayQuotas.loaded)
+
+        // 4) Round 9 P2-3: Event-first removal of B while A is still pending (member_restart) preserves RemovalRequested!
+        val mA = testMachine("mA", name = "Node A")
+        val mB = testMachine("mB", name = "Node B")
+        h.applyAuthoritativeRosterLocked(listOf(mA, mB))
+        h.wire.removeHandler = { MachineRemoveResult(restartRequired = false) }
+        h.coordinator.openRemoveConfirm("mA", expectedHubGen = 21L)
+        h.coordinator.confirmRemove("mA", h.state.value.machineManagement.removePrompt!!.confirmToken, expectedHubGen = 21L)
+        timed { h.coordinator.awaitActiveJobsForTest() }
+        assertEquals(SpatialMachineNoticeKind.RemovalRequested, h.state.value.machineManagement.globalFeedback?.noticeKind)
+
+        val bDispatched = CompletableDeferred<Unit>()
+        val releaseB = CompletableDeferred<Unit>()
+        h.wire.removeHandler = {
+            bDispatched.complete(Unit)
+            withContext(NonCancellable) { timed { releaseB.await() } }
+            MachineRemoveResult(restartRequired = false)
+        }
+        h.coordinator.openRemoveConfirm("mB", expectedHubGen = 21L)
+        h.coordinator.confirmRemove("mB", h.state.value.machineManagement.removePrompt!!.confirmToken, expectedHubGen = 21L)
+        timed { bDispatched.await() }
+        val bJob = h.coordinator.activeTrackedJobsSnapshotForTest().single()
+        // Event removes mB while mA is STILL listed -> notice MUST stay RemovalRequested (not falsely Removed)!
+        h.applyAuthoritativeRosterLocked(listOf(mA))
+        assertEquals(SpatialMachineNoticeKind.RemovalRequested, h.state.value.machineManagement.globalFeedback?.noticeKind)
+        releaseB.complete(Unit)
+        timed { bJob.join() }
+        assertEquals(SpatialMachineNoticeKind.RemovalRequested, h.state.value.machineManagement.globalFeedback?.noticeKind)
+        // Once mA also disappears -> notice upgrades cleanly to Removed and bookkeeping hits 0!
+        h.applyAuthoritativeRosterLocked(emptyList())
+        assertEquals(SpatialMachineNoticeKind.Removed, h.state.value.machineManagement.globalFeedback?.noticeKind)
+        assertEquals(0, h.coordinator.trackedBookkeepingSizeForTest())
+
+        // 5) Round 9 P2-4: Live deploy observing deploying=true -> deploying=false (no error) reconciles DeployStarted -> DeployCompleted!
+        val mDeploy = testMachine("mD", name = "Deploy Box", online = true, deploying = false)
+        h.applyAuthoritativeRosterLocked(listOf(mDeploy))
+        h.wire.deployHandler = {}
+        h.coordinator.deployMachine("mD", expectedHubGen = 21L)
+        timed { h.coordinator.awaitActiveJobsForTest() }
+        assertEquals(SpatialMachineNoticeKind.DeployStarted, h.state.value.machineManagement.forMachine("mD").feedback?.noticeKind)
+        h.applyAuthoritativeRosterLocked(listOf(mDeploy.copy(deploying = true, deployPhase = "transferring")))
+        assertEquals(SpatialMachineNoticeKind.DeployStarted, h.state.value.machineManagement.forMachine("mD").feedback?.noticeKind)
+        h.applyAuthoritativeRosterLocked(listOf(mDeploy.copy(deploying = false, deployPhase = null, deployError = null)))
+        assertEquals(SpatialMachineNoticeKind.DeployCompleted, h.state.value.machineManagement.forMachine("mD").feedback?.noticeKind)
+        assertEquals(0, h.coordinator.trackedBookkeepingSizeForTest())
     }
 }

@@ -1831,6 +1831,21 @@ internal class SpatialConnectionCoordinator(
         machineManagementCoordinator?.clearLocked()
     }
 
+    /**
+     * Canonical production acceptance gate for an HTTP snapshot's machines list under [runtime.hubStorageLock]:
+     * rejects older snapshot machines whenever a newer live `MachinesEvent`, accepted snapshot, or local mutation
+     * has already advanced `machinesEventSeq` or `machinesRosterAuthoritySeq`.
+     */
+    internal fun acceptSnapshotMachinesLocked(
+        machines: List<Machine>?,
+        startMachinesEventSeq: Long?,
+        startRosterAuthoritySeq: Long?,
+    ): List<Machine>? {
+        val eventsMatch = startMachinesEventSeq == null || runtime.machinesEventSeq == startMachinesEventSeq
+        val rosterMatch = startRosterAuthoritySeq == null || runtime.machinesRosterAuthoritySeq == startRosterAuthoritySeq
+        return if (eventsMatch && rosterMatch) machines else null
+    }
+
     /** Caller MUST hold `runtime.hubStorageLock`. */
     fun reconcileLiveSnapshotLocked(
         machines: List<Machine>?,
@@ -2055,14 +2070,11 @@ internal class SpatialConnectionCoordinator(
             }
             sessionsReconciled = authoritativeSessions != null
             // Skip older HTTP machines list if a newer live MachinesEvent, snapshot, or local mutation already committed while the fetch was in flight.
-            val authoritativeMachines = if (
-                runtime.machinesEventSeq == startMachinesSeq &&
-                runtime.machinesRosterAuthoritySeq == startRosterAuthoritySeq
-            ) {
-                machines
-            } else {
-                null
-            }
+            val authoritativeMachines = acceptSnapshotMachinesLocked(
+                machines = machines,
+                startMachinesEventSeq = startMachinesSeq,
+                startRosterAuthoritySeq = startRosterAuthoritySeq,
+            )
             val previousSessionKeys = state.value.sessions.mapTo(HashSet(state.value.sessions.size)) { it.key }
             val result = reconcileLiveSnapshotLocked(
                 machines = authoritativeMachines,

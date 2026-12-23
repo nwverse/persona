@@ -621,6 +621,22 @@ private fun SpatialMachineRemoveConfirmPanel(
             style = spatialMetaStyle().copy(fontWeight = FontWeight.SemiBold),
             color = palette.dangerAccent,
         )
+        val disambiguator = if (!prompt.managerOwner.isNullOrBlank()) {
+            stringResource(
+                R.string.spacepro_machine_mgmt_remove_confirm_id_manager_fmt,
+                prompt.machineId,
+                prompt.managerOwner,
+            )
+        } else {
+            stringResource(R.string.spacepro_machine_mgmt_remove_confirm_id_fmt, prompt.machineId)
+        }
+        Text(
+            text = disambiguator,
+            style = spatialMetaStyle(),
+            color = palette.secondaryInk,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
         Text(
             text = stringResource(R.string.spacepro_machine_mgmt_remove_confirm_body),
             style = spatialMetaStyle(),
@@ -1002,12 +1018,8 @@ private fun SpatialQuotaAnswerCard(
             )
             return
         }
-        val header = listOfNotNull(
-            quota.gatewayName?.takeIf(String::isNotBlank) ?: quota.gateway.takeIf(String::isNotBlank),
-            quota.keyName?.takeIf(String::isNotBlank),
-            (answer.machine ?: fallbackMachineId)?.takeIf(String::isNotBlank),
-        ).joinToString(" · ")
-        if (header.isNotEmpty()) {
+        val header = SpatialMachineManagementModel.formatQuotaHeader(answer, fallbackMachineId)
+        if (!header.isNullOrEmpty()) {
             Text(
                 text = header,
                 style = spatialMetaStyle().copy(fontWeight = FontWeight.SemiBold),
@@ -1020,7 +1032,8 @@ private fun SpatialQuotaAnswerCard(
             SpatialQuotaWindowBar(window = window)
         }
         quota.pools.forEach { pool ->
-            val redactedDetail = SpatialMachineManagementModel.redactErrorText(pool.detail)
+            val redactedName = SpatialMachineManagementModel.redactQuotaLabel(pool.name)
+            val redactedDetail = SpatialMachineManagementModel.redactQuotaLabel(pool.detail)
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -1028,7 +1041,7 @@ private fun SpatialQuotaAnswerCard(
             ) {
                 Text(
                     text = listOfNotNull(
-                        pool.name.takeIf(String::isNotBlank),
+                        redactedName?.takeIf(String::isNotBlank),
                         redactedDetail?.takeIf(String::isNotBlank),
                     ).joinToString(" — "),
                     style = spatialMetaStyle(),
@@ -1055,10 +1068,13 @@ private fun SpatialQuotaAnswerCard(
             }
         }
         quota.usage.forEach { u ->
+            val redactedUsageLabel = SpatialMachineManagementModel.redactQuotaLabel(u.label)
+                ?.takeIf(String::isNotBlank)
+                ?: stringResource(R.string.spacepro_machine_mgmt_quota_usage_default_label)
             Text(
                 text = stringResource(
                     R.string.spacepro_machine_mgmt_quota_usage_fmt,
-                    u.label.ifBlank { stringResource(R.string.spacepro_machine_mgmt_quota_usage_default_label) },
+                    redactedUsageLabel,
                     u.requests,
                     SpatialMachineManagementModel.formatCompactCount(u.tokens),
                 ),
@@ -1094,7 +1110,7 @@ private fun SpatialQuotaWindowBar(window: QuotaWindow) {
             horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Text(
-                text = window.label,
+                text = SpatialMachineManagementModel.redactQuotaLabel(window.label).orEmpty(),
                 style = spatialMetaStyle(),
                 color = PicoTheme.colorScheme.labelSecondary,
                 modifier = Modifier.weight(1f),
