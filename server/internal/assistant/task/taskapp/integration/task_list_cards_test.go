@@ -146,14 +146,35 @@ func TestTaskListCardsAreForWaitingTasksAlone(t *testing.T) {
 	if _, plain := readCards(t, do, cardsList); strings.Contains(plain.Body.String(), `"cards"`) {
 		t.Error("a reader that does not ask is given cards")
 	}
-	if w := do(http.MethodGet, cardsList+"&cards=waiting", "", "extension"); strings.Contains(w.Body.String(), `"cards"`) {
-		t.Errorf("an extension is given cards: %s", w.Body)
-	}
 	// a page carries its own tasks' cards only
 	first, _ := readCards(t, do, "/api/v1/tasks?filter=needs_you&limit=1&cards=waiting")
 	second, _ := readCards(t, do, "/api/v1/tasks?filter=needs_you&limit=1&cards=waiting&cursor="+url.QueryEscape(first.NextCursor.String()))
 	if len(first.Cards) != 1 || len(second.Cards) != 1 || first.Cards[0].ID != first.Tasks[0].ID || second.Cards[0].ID != second.Tasks[0].ID || first.Cards[0].ID == second.Cards[0].ID {
 		t.Errorf("pages: %+v and %+v", first, second)
+	}
+}
+
+// The owner's answer is kept for the next read; nobody else who asks the same is given it, or any card.
+func TestOwnersCardsAreKeptForTheOwnerAlone(t *testing.T) {
+	do := cardsHub(t, 2, 3)
+	const asked = cardsList + "&cards=waiting"
+	for range 2 {
+		if list, _ := readCards(t, do, asked); len(list.Cards) != 2 {
+			t.Fatalf("the owner has %d cards", len(list.Cards))
+		}
+	}
+	for _, role := range []string{"extension", "readonly", "answer", "scoped"} {
+		res := do(http.MethodGet, asked, "", role)
+		var list w.TaskList
+		if err := json.Unmarshal(res.Body.Bytes(), &list); err != nil || res.Code != http.StatusOK || len(list.Tasks) != 5 {
+			t.Errorf("%s does not read the list: %d %s (%v)", role, res.Code, res.Body, err)
+		}
+		if body := res.Body.String(); strings.Contains(body, `"cards"`) || strings.Contains(body, "What to change next") {
+			t.Errorf("%s is given the owner's cards: %s", role, body)
+		}
+	}
+	if list, _ := readCards(t, do, asked); len(list.Cards) != 2 {
+		t.Errorf("the owner has %d cards after the others read", len(list.Cards))
 	}
 }
 
