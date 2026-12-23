@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 // Overview and Inbox badges say what they count in their tooltip and to a screen reader in every shipped language.
 import { act, useMemo } from "react";
+import { writeSidebarDerivedNav } from "../lib/labs";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 vi.hoisted(() => {
@@ -77,6 +78,7 @@ beforeEach(async () => {
   managerChoice = await import("../lib/manager-choice");
   sidebar = await import("./shell/navigation/Sidebar");
   localStorage.clear();
+  writeSidebarDerivedNav(false);
   inboxPaths = [];
   inboxItems = [inboxItem];
   vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => {
@@ -275,7 +277,8 @@ describe("Overview action list and navigation badge", () => {
       expect(host.querySelector("h1")?.textContent).toContain(i18n.t("overview-morning.needs", { count }));
       expect(link("/overview").getAttribute("aria-label")).toContain(i18n.t("sidebar.home_badge_title", { count }));
     } else {
-      expect(host.querySelector("[data-overview-needs-you]")).toBeNull();
+      // The section itself stays while core/overview.follow-all is shown (#39010); no request is left in it.
+      expect(host.querySelector("[data-overview-needs-you] [data-overview-request]")).toBeNull();
       expect(link("/overview").getAttribute("aria-label")).toBe(i18n.t("sidebar.nav_home"));
     }
   };

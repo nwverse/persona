@@ -14,7 +14,9 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/conversationhistory"
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
+	"github.com/nwverse/persona/server/internal/assistant/sessionauth"
 	"github.com/nwverse/persona/server/internal/assistant/webpublishadapt"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/identity"
@@ -81,6 +83,7 @@ type originBook struct {
 	pending    map[string][]proto.Session // latest list needing a backfill, by machine
 	extAgents  webpublishadapt.ExternalAgentOriginStore
 	publishing *webpublishadapt.Port
+	holds      conversationhistory.OriginHolds[convOrigin] // the starts that noted an id before asking its computer (originRelease)
 }
 
 // originsLocked reads the book once; b.mu is held. A failed read leaves it unloaded (nothing is saved over it).
@@ -143,6 +146,7 @@ func (s *Service) noteOrigin(ctx context.Context, id string, n convOrigin) error
 	}
 	n.By, n.At = originByStart, time.Now().UTC()
 	b.m[id] = &n
+	b.holds.Noted(id, o == nil, n)
 	err := s.saveOriginsLocked(ctx)
 	b.loaded = err == nil // read again after a failed save: what is saved is what holds
 	b.mu.Unlock()
@@ -195,6 +199,16 @@ func (s *Service) originMadeMain(ctx context.Context, id string) error {
 func (s *Service) originNoted(ctx context.Context, machine, id string) bool {
 	o, _ := s.originOf(ctx, id)
 	return id != "" && o != nil && (o.MachineID == "" || o.MachineID == machine)
+}
+
+// startingToolCatalog is listing evidence only. A recorded origin wins over in-flight facts.
+func (s *Service) startingToolCatalog(ctx context.Context, machine, id string) (sessionauth.StartCatalog, bool, bool) {
+	if start, identified, pending := s.startingAssistants.Catalog(s.canonical(machine), id); pending {
+		if o, known := s.originOf(ctx, id); known && o == nil {
+			return start, identified, true
+		}
+	}
+	return sessionauth.StartCatalog{}, false, false
 }
 
 // originOf is the book's entry for conversation id (nil for none, an entry never changed in place); known is false
@@ -287,6 +301,45 @@ func (s *Service) conversationOriginOf(ctx context.Context, machine, id string) 
 	return "", "", "", "", false, nil
 }
 
+// isLarkAgentChannelRef reports whether plugin channel ref uses the Lark /agent model purpose, either by declaring
+// default_purpose="lark.agent" on its channel view or via the legacy "larkx" id.
+func (s *Service) isLarkAgentChannelRef(ctx context.Context, ref string) bool {
+	if ref == "" {
+		return false
+	}
+	if ref == "larkx" {
+		return true
+	}
+	v, ok := s.pluginChannel(ctx, ref)
+	return ok && v.EffectiveDefaultPurpose() == models.PurposeLarkAgent
+}
+
+// larkAgentChannelOrigin distinguishes a unified Lark /agent channel's ordinary origin from the older explicit
+// lark_agent origin, whose existing follow-the-purpose behavior must stay active even with an empty override.
+func (s *Service) larkAgentChannelOrigin(ctx context.Context, machine, sid string) bool {
+	origin, ref, _, _, ok, err := s.conversationOriginOf(ctx, machine, sid)
+	return err == nil && ok && origin == OriginChannel && s.isLarkAgentChannelRef(ctx, ref)
+}
+
+// larkAgentConversation reports whether sid is an existing Lark /agent conversation. It reads the origin book under
+// its lock and accepts both the older explicit origin and a unified channel whose ref names the Lark /agent purpose.
+func (s *Service) larkAgentConversation(ctx context.Context, machine, sid string) bool {
+	b := &s.origins
+	b.mu.Lock()
+	if !s.originsLocked(ctx) {
+		b.mu.Unlock()
+		return false
+	}
+	o := b.m[sid]
+	if o == nil || o.MachineID != "" && o.MachineID != machine {
+		b.mu.Unlock()
+		return false
+	}
+	origin, ref := o.Origin, o.Ref
+	b.mu.Unlock()
+	return origin == OriginLarkAgent || (origin == OriginChannel && s.isLarkAgentChannelRef(ctx, ref))
+}
+
 func (s *Service) recordExternalAgentOrigin(ctx context.Context, p assistantwire.AgentExternalOriginParams) (assistantwire.AgentExternalOriginResult, error) {
 	res, err := s.origins.extAgents.RecordWithResult(ctx, s.store(), s.logf, s.canonical(strings.TrimSpace(string(p.MachineID))), p)
 	if err == nil {
@@ -309,31 +362,11 @@ type originEvidence struct {
 
 // gatherOriginEvidence reads the inbox's agents and the tasks' conversations (their own, and those in the history).
 func (s *Service) gatherOriginEvidence(ctx context.Context) originEvidence {
-	ev := originEvidence{inbox: map[string]*InboxItem{}, tasks: map[string]string{}}
-	b := &s.inbox
-	if b.loaded.Load() {
+	ev := originEvidence{inbox: map[string]*InboxItem{}, tasks: s.schedule().OwnConversations(ctx)}
+	if b := &s.inbox; b.loaded.Load() {
 		b.mu.Lock()
 		ev.inbox = b.originAgentCopiesLocked()
 		b.mu.Unlock()
-	}
-	if sc, err := s.schedule().LockedSchedule(ctx); err == nil {
-		into := map[string]bool{} // conversations tasks send into: the user's, not the task's
-		for _, t := range sc.Tasks {
-			if t.SessionID != "" {
-				into[t.SessionID] = true
-			}
-		}
-		for _, t := range sc.Tasks {
-			if t.RunSessionID != "" {
-				ev.tasks[t.RunSessionID] = t.ID
-			}
-		}
-		for _, r := range sc.Runs {
-			if r.SessionID != "" && !into[r.SessionID] && ev.tasks[r.SessionID] == "" {
-				ev.tasks[r.SessionID] = r.RefID
-			}
-		}
-		sc.Mu.Unlock()
 	}
 	return ev
 }
@@ -686,6 +719,24 @@ func (s *Service) originsOf(ctx context.Context, origin string) []originRecord {
 	}
 	slices.SortFunc(out, func(a, b originRecord) int { return strings.Compare(a.session, b.session) })
 	return out
+}
+
+// originRelease ends a start's hold on id, whose origin it noted before its computer was asked (startConversationOn):
+// the note goes with the last hold unless a conversation may run under id (conversationhistory.OriginHolds).
+func (s *Service) originRelease(ctx context.Context, id string) {
+	b := &s.origins
+	b.mu.Lock()
+	if read := s.originsLocked(ctx); !b.holds.End(b.m, id, read) {
+		b.mu.Unlock()
+		return
+	}
+	err := s.saveOriginsLocked(ctx)
+	b.loaded = err == nil // as noteOrigin: what is saved is what holds
+	b.mu.Unlock()
+	if err != nil {
+		s.logf("conversation origins operation=forget outcome=unavailable reason=store_write session_id=%s", id)
+	}
+	s.publishSoon()
 }
 
 // originDrop forgets conversation id's origin (a meeting's room deleted with its transcript).

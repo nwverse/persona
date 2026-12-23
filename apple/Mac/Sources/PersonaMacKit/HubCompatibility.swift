@@ -5,7 +5,7 @@ import Foundation
 /// host names, credentials or account details.
 public struct HubClientIdentity: Equatable, Sendable {
     public static let defaultPlatform = "macos-app"
-    public static let defaultClientProtocol = 2
+    public static let defaultClientProtocol = 3
     /// Keep at 1 so this Mac app stays compatible with N-1 Hubs during rolling upgrades.
     public static let defaultMinHubProtocol = 1
 
@@ -182,6 +182,8 @@ public struct HubHelloContract: Equatable, Sendable {
     public let minAppBuild: Int?
     public let fp: String?
     public let fpNext: String?
+    /// Feature flags the Hub advertises in its hello; empty for older Hubs.
+    public let features: [String]
 
     public init(
         serverVersion: String? = nil,
@@ -190,7 +192,8 @@ public struct HubHelloContract: Equatable, Sendable {
         minClientProtocol: Int? = nil,
         minAppBuild: Int? = nil,
         fp: String? = nil,
-        fpNext: String? = nil
+        fpNext: String? = nil,
+        features: [String] = []
     ) {
         self.serverVersion = serverVersion
         self.build = build
@@ -199,6 +202,7 @@ public struct HubHelloContract: Equatable, Sendable {
         self.minAppBuild = minAppBuild
         self.fp = fp
         self.fpNext = fpNext
+        self.features = features
     }
 
     public static func decode(from data: Data) -> HubHelloContract? {
@@ -216,7 +220,8 @@ public struct HubHelloContract: Equatable, Sendable {
             minClientProtocol: Self.intValue(object["min_client_protocol"]),
             minAppBuild: Self.intValue(object["min_app_build"]),
             fp: nonEmpty("fp"),
-            fpNext: nonEmpty("fp_next")
+            fpNext: nonEmpty("fp_next"),
+            features: (object["features"] as? [String]) ?? []
         )
     }
 
