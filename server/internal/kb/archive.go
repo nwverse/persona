@@ -437,7 +437,7 @@ func (e *Engine) saveArchived(c *Chat, cursor string, n int, listed time.Time) e
 	if cur.LastAt.IsZero() {
 		cur.LastAt = listed
 	}
-	if err := e.Store.PutChat(cur); err != nil {
+	if err := e.Store.putArchivedChat(cur); err != nil {
 		return err
 	}
 	*c = *cur

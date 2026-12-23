@@ -478,7 +478,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 	var memDir string
 	if !noOwnerData {
 		n.assistantRuntimeSkillsForSend(cwd)
-		if origin != originInbox && !(oneMemory(cwd) && n.assistantLark(ctx).AutoMemoryOff) {
+		if origin != originInbox && !n.localMemoryOff(ctx, cwd) {
 			memDir = n.memoryForUse(cwd)
 		}
 	}
@@ -500,7 +500,7 @@ func (n *Node) assistantSendRuntime(ctx context.Context, h *runtimeConn, id, cwd
 		writeboundary.ApplyRuntimeProfile(turn, writeProfile, h.supportsWriteProfiles())
 	}
 	standing := !noOwnerData && origin != originInbox && h.standingMemory()
-	firstMemory := runtimeextras.ApplyRuntimeMemory(turn, memDir, standing)
+	firstMemory := runtimeextras.ApplyRuntimeMemory(turn, memDir, standing, n.primaryMemoryWriter(ctx))
 	if environment != nil {
 		turn["env"] = environment
 	}
@@ -1240,7 +1240,7 @@ func (n *Node) runtimeStartWith(ctx context.Context, h *runtimeConn, params map[
 }
 
 func (n *Node) runtimeInstructionsWithTools(cwd, memDir string, memoryTools bool) string {
-	r := prompts.RuntimeInstructions{Dir: memDir, MemoryTools: memoryTools}
+	r := prompts.RuntimeInstructions{Dir: memDir, MemoryTools: memoryTools, PrimaryMemoryWriter: n.primaryMemoryWriter(context.Background())}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	for _, g := range n.assistantLark(ctx).Gates {

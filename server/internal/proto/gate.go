@@ -108,6 +108,16 @@ type AssistantLark struct {
 	// AutoMemoryOff: manager.json's assistant.auto_memory is false, so the node starts the conversations in the
 	// assistant's own directory without the shared memory (#31570). Omitted (false) keeps it.
 	AutoMemoryOff bool `json:"auto_memory_off,omitempty"`
+	// PrimaryMemoryWriter: the hub has an enabled primary memory engine that accepts explicit remembers. Runtime
+	// instructions direct the assistant to memory_remember instead of local memory notes. This is separate from
+	// AutoMemoryOff: local recall stays available until the node also applies the primary writer's disable policy.
+	PrimaryMemoryWriter bool `json:"primary_memory_writer,omitempty"`
+}
+
+// WithPrimaryMemoryWriter is cfg with the hub's primary memory writer state.
+func (cfg AssistantLark) WithPrimaryMemoryWriter(on bool) AssistantLark {
+	cfg.PrimaryMemoryWriter = on
+	return cfg
 }
 
 // AssistantMCPServer is one extension's MCP server for the Claude assistant: a command line on its machine, its tools

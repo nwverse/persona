@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
 	"github.com/nwverse/persona/server/internal/kb/kblexicon"
 )
 
@@ -784,7 +785,13 @@ func (e *Engine) searchTieredCoveredWithScrub(ctx context.Context, coverage *sea
 // there are neither hits nor notices.
 func (e *Engine) SearchTieredText(query string, messages bool, limit int, skipPath func(rel string) bool,
 	skip ...func(line string) bool,
-) string {
+) (text string) {
+	revision := memorypurge.Revision()
+	defer func() {
+		if revision != memorypurge.Revision() {
+			text = ""
+		}
+	}()
 	release, _ := e.beginSearch(context.Background())
 	defer release()
 	return FormatSearchReport(e.searchTiered(query, messages, limit, skipPath, skip...))
@@ -803,7 +810,13 @@ func (e *Engine) SearchTieredResults(query, kind string, messages bool, limit in
 // results gathered before the context ends.
 func (e *Engine) SearchTieredResultsContext(ctx context.Context, query, kind string, messages bool, limit int, skipPath func(rel string) bool,
 	skip ...func(line string) bool,
-) []Result {
+) (results []Result) {
+	revision := memorypurge.Revision()
+	defer func() {
+		if revision != memorypurge.Revision() {
+			results = nil
+		}
+	}()
 	release, err := e.beginSearch(ctx)
 	if err != nil {
 		return nil
@@ -874,7 +887,13 @@ func (e *Engine) SearchTieredResultsContext(ctx context.Context, query, kind str
 // SearchKindText preserves the plain path and line format for strict hits.
 func (e *Engine) SearchKindText(query, kind string, messages bool, limit int, skipPath func(rel string) bool,
 	skip ...func(line string) bool,
-) string {
+) (text string) {
+	revision := memorypurge.Revision()
+	defer func() {
+		if revision != memorypurge.Revision() {
+			text = ""
+		}
+	}()
 	release, _ := e.beginSearch(context.Background())
 	defer release()
 	return formatScopedSearch(e.searchTieredScoped(query, kind, messages, limit, skipPath, skip...), kind)

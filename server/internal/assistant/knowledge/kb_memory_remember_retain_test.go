@@ -1,0 +1,73 @@
+package knowledge
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/kb"
+	"github.com/nwverse/persona/server/internal/kbwire"
+)
+
+func TestMemoryRetainDeliversRememberDocument(t *testing.T) {
+	c, e, store, _ := newSourceEventHarness(t)
+	now := time.Now().UTC()
+	res, err := e.PutUserDoc(kbwire.DocWrite{
+		ID: "remember-retain-pref", Title: "Language", Summary: "Chinese",
+		Body: "The owner wants Chinese replies.", Tags: kb.RememberTags,
+	}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.PublishRemember(string(res.ID)); err != nil {
+		t.Fatal(err)
+	}
+	var got kbwire.RetainMaterial
+	p := &retainTestProvider{configured: true, consumer: "writer", allow: func(cats []string) bool { return true },
+		write: func(_ kbwire.DurableEvent, m kbwire.RetainMaterial) error { got = m; return nil }}
+	c.BindExtensions(p)
+	stream := sourceEventHead(t, e, 1)
+	n, err := consumeRetainTest(t, c, e, store, p.consumer, now.Add(time.Second))
+	if err != nil || n != 1 {
+		t.Fatalf("consume n=%d err=%v", n, err)
+	}
+	if got.Ref.Kind != kbwire.SourceRemember || string(got.Ref.DocID) != "remember-retain-pref" || got.Ref.Revision != 1 {
+		t.Fatalf("material ref = %+v", got.Ref)
+	}
+	if got.ArchiveSource != kbwire.SourceRemember || got.Content != "The owner wants Chinese replies." {
+		t.Fatalf("material source=%q content=%q", got.ArchiveSource, got.Content)
+	}
+	state, err := store.KBRetainCheckpoint(context.Background(), stream, p.consumer)
+	if err != nil || state.Position != 1 {
+		t.Fatalf("checkpoint=%+v err=%v", state, err)
+	}
+}
+
+func TestMemoryRetainRememberSensitiveGrant(t *testing.T) {
+	c, e, store, _ := newSourceEventHarness(t)
+	now := time.Now().UTC()
+	res, err := e.PutUserDoc(kbwire.DocWrite{
+		ID: "remember-health", Title: "Health", Body: "Private health note.",
+		Category: "health", Sensitive: true, Tags: kb.RememberTags,
+	}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.ApplyUser(kb.KindDoc, string(res.ID), kb.UserUpdate{SensitiveCategories: []string{"health"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.PublishRemember(string(res.ID)); err != nil {
+		t.Fatal(err)
+	}
+	called := false
+	p := &retainTestProvider{configured: true, consumer: "writer",
+		allow: func(cats []string) bool { return false },
+		write: func(kbwire.DurableEvent, kbwire.RetainMaterial) error { called = true; return nil }}
+	c.BindExtensions(p)
+	if _, err := consumeRetainTest(t, c, e, store, p.consumer, now); err == nil {
+		t.Fatal("sensitive grant denial did not stop delivery")
+	}
+	if called {
+		t.Fatal("provider received an unauthorized sensitive remember")
+	}
+}

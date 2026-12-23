@@ -1,0 +1,163 @@
+package kbtools
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"regexp"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/nwverse/persona/server/internal/assistant/requestrole"
+	"github.com/nwverse/persona/server/internal/kb"
+	"github.com/nwverse/persona/server/internal/kb/kbrel"
+	"github.com/nwverse/persona/server/internal/kbwire"
+)
+
+const (
+	rememberTextMax  = 8000
+	rememberIDPrefix = "remember-"
+)
+
+var rememberOperationIDRe = regexp.MustCompile(`^[A-Za-z0-9._-]{8,128}$`)
+
+type rememberArgs struct {
+	Text        string `json:"text"`
+	ID          string `json:"id"`
+	Title       string `json:"title"`
+	OperationID string `json:"operation_id"`
+}
+
+func (c *Component) remember(ctx context.Context, e *kb.Engine, raw json.RawMessage) (string, error) {
+	if e.Store.ReadOnly() {
+		return "", kb.ErrReadOnly
+	}
+	var a rememberArgs
+	dec := json.NewDecoder(strings.NewReader(string(raw)))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&a); err != nil {
+		return "", fmt.Errorf("invalid memory_remember arguments: %w", err)
+	}
+	if dec.More() {
+		return "", errors.New("invalid memory_remember arguments: unexpected trailing data")
+	}
+	if c.host.OutwardReader(ctx) || requestrole.Outward(ctx) || requestrole.NotOwner(ctx) {
+		return "", errors.New("memory_remember is only for the owner's own conversations")
+	}
+	if caller := kbrel.CallerFromContext(ctx); caller != nil && (!caller.Known || caller.Guest || caller.NoKBWrite || caller.Space != "") {
+		return "", errors.New("memory_remember is only available in the owner's main space; this conversation's space keeps its own memory boundary")
+	}
+	a.Text = strings.TrimSpace(a.Text)
+	if a.Text == "" || len(a.Text) > rememberTextMax || !utf8.ValidString(a.Text) {
+		return "", fmt.Errorf("memory_remember text must be valid UTF-8 of 1-%d bytes", rememberTextMax)
+	}
+	a.Title = strings.TrimSpace(a.Title)
+	if utf8.RuneCountInString(a.Title) > kbwire.DocWriteMaxTitleRunes {
+		return "", fmt.Errorf("memory_remember title must be at most %d characters", kbwire.DocWriteMaxTitleRunes)
+	}
+	a.OperationID = strings.TrimSpace(a.OperationID)
+	if a.OperationID != "" && !rememberOperationIDRe.MatchString(a.OperationID) {
+		return "", errors.New("memory_remember operation_id must be 8-128 characters of A-Z a-z 0-9 . _ -")
+	}
+	if err := c.host.CheckWrite(ctx, raw); err != nil {
+		return "", err
+	}
+	if a.ID != "" && a.OperationID != "" {
+		return "", errors.New("memory_remember accepts either id (revise) or operation_id (retry), not both")
+	}
+
+	id := strings.TrimSpace(a.ID)
+	var expected *int64
+	if id != "" {
+		if !kbwire.ValidDocID(id) || !strings.HasPrefix(id, rememberIDPrefix) {
+			return "", errors.New("memory_remember id must be a document previously returned by memory_remember")
+		}
+		item, ok := e.Store.Item(kb.KindDoc, id)
+		if !ok || !kb.IsUserRemember(item) {
+			return "", kb.ErrNotFound
+		}
+		rev := item.Revision
+		expected = &rev
+		if a.Title == "" {
+			a.Title = item.Title
+		}
+	} else {
+		// A caller-supplied operation id identifies one request. Without one, exact wording is the replay key for the
+		// same accidental duplicate; a genuinely new wording gets a new document.
+		key := "text\x00" + a.Text
+		if a.OperationID != "" {
+			key = "operation\x00" + a.OperationID
+		}
+		sum := sha256.Sum256([]byte(key))
+		id = rememberIDPrefix + hex.EncodeToString(sum[:12])
+		if item, ok := e.Store.Item(kb.KindDoc, id); ok {
+			if !kb.IsUserRemember(item) {
+				return "", errors.New("memory_remember id conflicts with an existing document")
+			}
+			if a.OperationID != "" && item.Content != a.Text {
+				return "", errors.New("memory_remember operation_id was already used with different text")
+			}
+			rev := item.Revision
+			expected = &rev
+			if a.Title == "" {
+				a.Title = item.Title
+			}
+		}
+	}
+	if a.Title == "" {
+		a.Title = rememberTitle(a.Text)
+	}
+	cats := []string(nil)
+	if inspect := WriteInspectOf(ctx); inspect != nil {
+		detected, err := inspect(a.Text + "\n" + a.Title)
+		if err != nil {
+			return "", err
+		}
+		cats = detected
+	}
+	res, err := e.PutUserDoc(kb.DocWrite{
+		ID: kbwire.DocID(id), Title: a.Title, Summary: rememberTitle(a.Text), Body: a.Text,
+		Category: rememberCategory(cats), Sensitive: len(cats) > 0, Tags: kb.RememberTags, ExpectedRevision: expected,
+	}, time.Now())
+	if err != nil {
+		return "", err
+	}
+	if len(cats) > 0 {
+		if _, err := e.ApplyUser(kb.KindDoc, id, kb.UserUpdate{SensitiveCategories: cats}); err != nil {
+			return "", err
+		}
+	}
+	if err := e.PublishRemember(id); err != nil {
+		return "", fmt.Errorf("memory_remember saved docs/%s but its durable delivery event failed: %w", id, err)
+	}
+	out := fmt.Sprintf("Remembered docs/%s at revision %d.", res.ID, res.Revision)
+	if res.Unchanged {
+		out = fmt.Sprintf("Already remembered docs/%s at revision %d.", res.ID, res.Revision)
+	}
+	return out + " A configured primary memory engine receives this revision through the durable retain queue.", nil
+}
+
+func rememberCategory(cats []string) string {
+	if len(cats) == 1 {
+		return cats[0]
+	}
+	return ""
+}
+
+func rememberTitle(text string) string {
+	line, _, _ := strings.Cut(text, "\n")
+	line = strings.TrimSpace(strings.TrimPrefix(line, "-"))
+	line = strings.Join(strings.Fields(line), " ")
+	r := []rune(line)
+	if len(r) > 80 {
+		line = string(r[:77]) + "..."
+	}
+	if line == "" {
+		line = "Owner memory"
+	}
+	return line
+}

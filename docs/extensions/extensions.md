@@ -1827,6 +1827,71 @@ The contribution (extension point `memory_sources`, version 1, namespace `memory
 | --- | --- | --- |
 | `memory.entries` | `{contribution, limit, after?}` → `{entries, tagged, has_more, after?, standing_bytes?}` | One page, most important first: standing entries, then by `rank`, then newest. `limit` is 1 to 500 (the manager asks 200) and only caps the page: end it early, with `has_more` and `after`, so the answer stays within 1 MB (200 entries of 4096 CJK characters would not). `after` is the previous page's opaque cursor; `has_more` true needs an `after`, and true with an empty one is read as the end of the entries. Read-only: answering changes nothing in the program's state. |
 
+**Host configuration for scoped recall.** With no `extension_memory_engines` section in `manager.json`, the
+manager discovers the enabled v1 sources. An explicit section selects the sources for scoped recall in primary and
+supplemental order. The owner can read the installation time and approved permission digest in the
+`memory_installation` object of the extension's existing detail response.
+
+```json
+{
+  "extension_memory_engines": {
+    "max_bytes": 4096,
+    "supplemental": [{
+      "extension": "example-memory",
+      "contribution": "memory",
+      "dataset": "notes",
+      "installed_at": "2026-01-01T00:00:00Z",
+      "permissions_digest": "<approved permissions digest>",
+      "spaces": [""],
+      "allow_legacy_pool": true,
+      "max_bytes": 2048,
+      "timeout_ms": 150
+    }]
+  }
+}
+```
+
+An empty space string grants the unpartitioned space. A configured source contributes only to scoped recall, with
+tagged records from the requested space. `share_query` permits sending query text and project coordinates, and
+`allow_remote` permits a remote provider. Both default to false. `allow_legacy_pool` permits an unfiltered v1 read
+of that installation, which the host filters by space. A `primary` uses the same binding format and can alone request
+`write: true` for the existing optional `ledger_feedback` method. The manager verifies its declared method and each
+event's space before dispatch. A missing writer leaves feedback unavailable. The budgets count complete entry text in
+bytes per source and across the assembly.
+
+The manager can experimentally negotiate a dataset-scoped read on the existing RPC when the initialized program
+advertises the matching contribution and read version. The SDK and public schema continue to define v1. Each provider
+has its own timeout and backoff. Disabling or removing an installation withdraws its results, and reinstalling or
+changing the approved permissions requires a matching grant. Restart the manager after editing its configuration.
+An explicit empty selection stops scoped reads without restoring implicit discovery.
+
+**Experimental primary archive retain.** The manager may also deliver committed chat archive events to the primary
+memory contribution. This requires `primary.write: true`, its pinned installation and permissions, an explicit
+`owner_id` (an opaque namespace agreed with the engine), the main space in `spaces` (`""`), and
+`"assistant_only"` in `write_visibility`. The contribution must declare `retain` in its `memory_sources.methods`.
+This is a private host experiment using the existing optional method declaration. Legacy readers and supplemental
+providers receive no retain calls. Existing ledger feedback grants remain valid without the additional retain fields.
+
+The independent archive consumer reads verified source receipts. It uses the main space's `global` scope and
+`assistant_only` visibility for raw archive material, including chats linked to projects. It checks the current
+extension trust and all sensitive category grants before delivering a segment. The candidate `memory.retain` request
+uses `contract_version: 2`, `contribution`, `owner_id`, `space_id: "main"`, `dataset_id`, `operation_id`, a versioned
+`source` reference (`source_id`, `segment`, `source_revision`), `scope`, `visibility`, `categories`, `content` and the
+source timestamp. The segment identity includes the archive stream and source epoch. The durable event position is
+the increasing revision and every retry uses the same operation ID. Categories are explicit even when empty.
+
+The event log keeps references. The checkpoint for an enabled writer stages the reference, size and ordered line
+digests of one bounded segment (up to 1 MiB) before dispatch. Chat text remains in the original archive. The consumer
+can reconstruct the exact attempted segment after an append or late arrival while its lines are still retained.
+A matching complete operation
+receipt settles that segment. Pending, invalid or timed-out replies preserve the checkpoint and use a bounded
+exponential retry delay. Replay checks the current archive identity, retained material, category grants and purge
+epoch. Deleting a source removes its staged retry metadata as well, including for a stopped writer. A dataset with an
+outstanding deletion receipt cannot receive retain calls. Source collection and compression continue independently.
+Disabling the writer stops the consumer and keeps its checkpoint. Restart the manager after editing the configuration.
+The initial event coverage is the live chat archive and its committed source updates. Existing durable receipts can
+be replayed under the current grant.
+
 Each entry (`MemoryEntry`):
 
 | Field | Meaning |

@@ -117,8 +117,8 @@ func (c *codexConn) start(ctx context.Context, id, cwd string, resume bool, star
 		return err
 	}
 	memoryPrompt := ""
-	if c.p.origin != originInbox && n.assistantOrigin(id) != originInbox && !(oneMemory(cwd) && n.assistantLark(ctx).AutoMemoryOff) {
-		memoryPrompt = codexMemoryPrompt(c.memDir)
+	if c.p.origin != originInbox && n.assistantOrigin(id) != originInbox {
+		memoryPrompt = codexMemoryPrompt(c.memDir, n.primaryMemoryWriter(ctx))
 	}
 	system := c.p.model.systemLayer()
 	if c.p.agent == "codex" && c.p.origin != originInbox {

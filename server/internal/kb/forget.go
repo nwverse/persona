@@ -1,6 +1,9 @@
 package kb
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -28,6 +31,16 @@ func (e *Engine) ForgetSource(source string, archiveSources ...string) (Forgotte
 // ForgetSourceWithIndex removes derived index rows while the canonical files
 // still identify them, so a failed index write can be retried.
 func (e *Engine) ForgetSourceWithIndex(source string, archiveSources []string, unindex func(string, []string) error) (Forgotten, error) {
+	return e.forgetSourceWithIndex(source, archiveSources, unindex, false)
+}
+
+// PurgeSourceWithIndex invalidates mixed-source derived material before
+// removing its associations. The next cognition pass uses live sources.
+func (e *Engine) PurgeSourceWithIndex(source string, archiveSources []string, unindex func(string, []string) error) (Forgotten, error) {
+	return e.forgetSourceWithIndex(source, archiveSources, unindex, true)
+}
+
+func (e *Engine) forgetSourceWithIndex(source string, archiveSources []string, unindex func(string, []string) error, purge bool) (Forgotten, error) {
 	if e.Store.ReadOnly() {
 		return Forgotten{}, ErrReadOnly
 	}
@@ -37,6 +50,7 @@ func (e *Engine) ForgetSourceWithIndex(source string, archiveSources []string, u
 			return Forgotten{}, fmt.Errorf("invalid archive source %q", name)
 		}
 	}
+	e.Store.purgeEpoch.Add(1)
 	defer e.Store.SearchIndexPurge() // what is forgotten leaves the search index at its next update
 	e.Store.applyMu.Lock()
 	defer e.Store.applyMu.Unlock()
@@ -48,12 +62,7 @@ func (e *Engine) ForgetSourceWithIndex(source string, archiveSources []string, u
 		return Forgotten{}, err
 	}
 	out := Forgotten{Items: map[string][]string{}}
-	owned := func(owner, name, id string) bool {
-		if owner != "" {
-			return owner == source
-		}
-		return slices.Contains(sources, name) && strings.HasPrefix(id, name+"-")
-	}
+	owned := func(owner, name, id string) bool { return sourceOwns(source, sources, owner, name, id) }
 	names := map[string]bool{}
 	chats := e.Store.Chats()
 	for _, c := range chats {
@@ -65,15 +74,16 @@ func (e *Engine) ForgetSourceWithIndex(source string, archiveSources []string, u
 	// Old timeline lines carry a display name rather than a chat ID. A shared
 	// name cannot safely identify the connector that wrote the line.
 	for _, c := range chats {
-		if !slices.Contains(out.Chats, c.ID) {
+		if !purge && !slices.Contains(out.Chats, c.ID) {
 			delete(names, c.Name)
 			delete(names, LogSourcePart(c.Name))
 		}
 	}
-	for _, p := range e.Store.People() {
+	people := e.Store.People()
+	for _, p := range people {
 		if owned(p.Connector, p.Source, p.ID) {
 			out.People = append(out.People, p.ID)
-		} else {
+		} else if !purge {
 			_, _, err := e.Store.updatePerson(p.ID, true, nil, func(p *Person) bool {
 				kept := slices.DeleteFunc(slices.Clone(p.Chats), func(id string) bool { return slices.Contains(out.Chats, id) })
 				removed := len(p.Excluded["chats"])
@@ -104,15 +114,21 @@ func (e *Engine) ForgetSourceWithIndex(source string, archiveSources []string, u
 		}
 	}
 	itemKeys := map[string]bool{}
+	liveRefs := map[string]bool{}
 	for _, kind := range []string{KindDoc, KindMeeting, KindEvent} {
 		for _, it := range e.Store.Items(kind) {
 			if it.Source == source || (it.Source == "" && slices.Contains(out.Chats, it.Where)) {
 				out.Items[kind] = append(out.Items[kind], it.ID)
 				itemKeys[kind+"/"+SafeID(it.ID)] = true
-			} else if slices.Contains(out.Chats, it.Where) {
-				it.Where = ""
-				if err := e.Store.PutItem(it); err != nil {
-					return out, err
+			} else {
+				if purge {
+					liveRefs[kind+"/"+SafeID(it.ID)] = true
+				}
+				if slices.Contains(out.Chats, it.Where) {
+					it.Where = ""
+					if err := e.Store.PutItem(it); err != nil {
+						return out, err
+					}
 				}
 			}
 		}
@@ -120,6 +136,34 @@ func (e *Engine) ForgetSourceWithIndex(source string, archiveSources []string, u
 	for _, post := range e.Store.MomentPosts() {
 		if post.Source == source {
 			out.Posts = append(out.Posts, post.ID)
+		}
+	}
+	if purge {
+		deletedRefs := maps.Clone(itemKeys)
+		linkedPeople := map[string]bool{}
+		for _, c := range chats {
+			if slices.Contains(out.Chats, c.ID) {
+				deletedRefs[KindChat+"/"+c.ID] = true
+				for _, id := range append(slices.Clone(c.People), c.Excluded["people"]...) {
+					linkedPeople[id] = true
+				}
+			} else {
+				liveRefs[KindChat+"/"+c.ID] = true
+			}
+		}
+		for _, id := range out.People {
+			deletedRefs[KindPerson+"/"+id] = true
+		}
+		for _, id := range out.Posts {
+			deletedRefs["moments/"+SafeID(id)] = true
+		}
+		for _, p := range people {
+			if slices.Contains(out.People, p.ID) {
+				continue
+			}
+			if err := e.purgePersonSources(p.ID, source, out.Chats, linkedPeople[p.ID], deletedRefs, liveRefs, unindex); err != nil {
+				return out, err
+			}
 		}
 	}
 	goneMoment := func(m ProjectMoment) bool { return slices.Contains(out.Posts, m.ID) }
@@ -161,7 +205,7 @@ func (e *Engine) ForgetSourceWithIndex(source string, archiveSources []string, u
 		if reflect.DeepEqual(before, entityMap(p)) {
 			continue
 		}
-		if slices.ContainsFunc(e.Store.timeline(p.Slug), func(line string) bool { return forgottenLogLine(line, names) }) {
+		if purge || slices.ContainsFunc(e.Store.timeline(p.Slug), func(line string) bool { return forgottenLogLine(line, names) }) {
 			cut = append(cut, p.Slug)
 		}
 		changedProjects = append(changedProjects, p)
@@ -170,7 +214,7 @@ func (e *Engine) ForgetSourceWithIndex(source string, archiveSources []string, u
 		return out, err
 	}
 	// Knowledge points from the forgotten chats, or from timeline lines that were theirs, go too (topics.go).
-	topics, err := e.forgetTopicSources(out.Chats, cut, unindex)
+	topics, err := e.forgetTopicSourcesWithPurge(out.Chats, cut, unindex, purge)
 	if len(topics) > 0 {
 		out.Items[KindTopic] = topics
 	}
@@ -183,10 +227,27 @@ func (e *Engine) ForgetSourceWithIndex(source string, archiveSources []string, u
 		if err := e.Store.dropLogLines(p.Slug, names); err != nil {
 			return out, err
 		}
+		if purge {
+			if err := e.invalidateProjectDerivatives(p, unindex); err != nil {
+				return out, err
+			}
+		}
 		// Forgetting is the owner's request: the summary that may still hold what was forgotten is rewritten at the
 		// next round, not at the end of the rewrite cooldown (pacing.go).
 		p.askRewrite()
-		if err := e.Store.putEntity(KindProject, p.Slug, p, &p.Tagging, true); err != nil {
+		var overlay func(map[string]json.RawMessage, map[string]json.RawMessage)
+		if purge {
+			overlay = func(incoming, _ map[string]json.RawMessage) {
+				// Ordinary writers preserve these digest-owned fields.
+				// The purge invalidates their supporting evidence.
+				if !taggingFieldLocked(&p.Tagging, "one_line") {
+					delete(incoming, "one_line")
+					delete(incoming, "one_line_needs_summary_review")
+				}
+				delete(incoming, "field_coverage")
+			}
+		}
+		if err := e.Store.putEntityOverlay(KindProject, p.Slug, p, &p.Tagging, true, overlay); err != nil {
 			return out, err
 		}
 		out.Projects = append(out.Projects, p.Slug)
@@ -307,6 +368,86 @@ func (e *Engine) ForgetSourceWithIndex(source string, archiveSources []string, u
 		syncIndex = true
 	}
 	return out, nil
+}
+
+func sourceOwns(source string, sources []string, owner, name, id string) bool {
+	if owner != "" {
+		return owner == source
+	}
+	return slices.Contains(sources, name) && strings.HasPrefix(id, name+"-")
+}
+
+// VerifyForgottenSource reads the canonical metadata again, propagating
+// failed reads instead of treating them as an empty archive.
+func (e *Engine) VerifyForgottenSource(ctx context.Context, source string, aliases []string) error {
+	sources := append([]string{source}, aliases...)
+	remaining := errors.New("purge source still present in archive")
+	chats, err := e.Store.ChatsContext(ctx)
+	if err != nil {
+		return err
+	}
+	for _, c := range chats {
+		if sourceOwns(source, sources, c.Connector, c.Source, c.ID) {
+			return remaining
+		}
+	}
+	people, err := e.Store.PeopleContext(ctx)
+	if err != nil {
+		return err
+	}
+	for _, p := range people {
+		if sourceOwns(source, sources, p.Connector, p.Source, p.ID) {
+			return remaining
+		}
+	}
+	for _, kind := range []string{KindDoc, KindMeeting, KindEvent} {
+		items, err := e.Store.ItemsContext(ctx, kind)
+		if err != nil {
+			return err
+		}
+		for _, it := range items {
+			if it.Source == source {
+				return remaining
+			}
+		}
+	}
+	for _, p := range e.Store.MomentPosts() {
+		if p.Source == source {
+			return remaining
+		}
+	}
+	return nil
+}
+
+func (e *Engine) invalidateProjectDerivatives(p *Project, unindex func(string, []string) error) error {
+	// A mixed summary has no claim-level lineage. Remove its generated
+	// text immediately and rebuild it from the remaining evidence.
+	if p.SummaryOrigin != OriginHuman && !taggingFieldLocked(&p.Tagging, "summary") {
+		if err := removeForgottenFile(e.Store.path(KindProject, p.Slug, "summary.md")); err != nil {
+			return err
+		}
+		p.SummaryOrigin = ""
+	}
+	if !taggingFieldLocked(&p.Tagging, "one_line") {
+		p.OneLine = ""
+	}
+	if !taggingFieldLocked(&p.Tagging, "goal") {
+		p.Goal = ""
+	}
+	if !taggingFieldLocked(&p.Tagging, "my_role") {
+		p.MyRole = ""
+	}
+	if !taggingFieldLocked(&p.Tagging, "keywords") {
+		p.Keywords = nil
+	}
+	if !taggingFieldLocked(&p.Tagging, "tags") {
+		p.Tags = nil
+	}
+	p.FieldCoverage = nil
+	if unindex != nil {
+		return unindex(KindProject, []string{p.Slug})
+	}
+	return nil
 }
 
 func removeForgottenFile(path string) error {

@@ -55,10 +55,12 @@ type Chat struct {
 	Projects  []string `json:"projects,omitempty"`
 	Tagging
 	// Archive state: the newest position read, when the newest archived message was written, how many lines so far.
-	Cursor   string    `json:"cursor,omitempty"`
-	LastAt   time.Time `json:"last_at,omitempty"`
-	Messages int       `json:"messages"`
-	Mine     bool      `json:"mine,omitempty"` // the owner wrote in it (a mail exchange, not just mail received)
+	Cursor         string                `json:"cursor,omitempty"`
+	SourceRevision kbwire.SourceRevision `json:"source_revision,omitempty"`
+	SourceEpoch    kbwire.SourceEpoch    `json:"source_epoch,omitempty"`
+	LastAt         time.Time             `json:"last_at,omitempty"`
+	Messages       int                   `json:"messages"`
+	Mine           bool                  `json:"mine,omitempty"` // the owner wrote in it (a mail exchange, not just mail received)
 	// HistoryMode: how its older history was imported (WriteHistory): HistoryFull, every message; HistoryAnchor, only
 	// windows around the owner's messages, the gaps marked by an omission line. "": none imported.
 	HistoryMode string `json:"history_mode,omitempty"`
@@ -297,6 +299,7 @@ type Store struct {
 	mu          sync.Mutex
 	metaMu      sync.Mutex // acquire before mu when both are needed (projectInput reads Log under metaMu)
 	applyMu     sync.Mutex
+	purgeEpoch  atomic.Uint64 // invalidates derived jobs that read before Forget
 
 	recMu      sync.Mutex   // a recording's read-compare-write (the upload, a hand edit, delete, retention)
 	recFilesMu sync.RWMutex // acquire before metaMu for recording snapshots and recovery
@@ -361,7 +364,9 @@ type Store struct {
 	personMu  sync.Mutex
 	observeMu sync.RWMutex
 	changed   func(Change)
-	zone      *time.Location // the user's zone, the archive's days and times are written in (zone.go); nil: time.Local
+	// sourceEvents protects the archive's committed event receipts.
+	sourceEvents sourceEventJournal
+	zone         *time.Location // the user's zone, the archive's days and times are written in (zone.go); nil: time.Local
 	// settled: the zone every file was last moved into without an error (Rezone skips the walk while it holds).
 	settled string
 	// ingestWrite is a per-store failure-injection seam; nil uses fsync and atomic replacement.
@@ -568,34 +573,14 @@ func writeIfMissing(p string, content func() string) error {
 }
 
 func (s *Store) Chat(id string) (*Chat, bool) {
-	var c Chat
-	ok, err := s.readMeta(s.path(KindChat, id, "meta.json"), &c)
-	if !ok || err != nil {
-		return nil, false
-	}
-	c.Persisted = true
-	if c.CommunicationStyle != "" {
-		c.CommunicationStyle = SanitizeCommunicationStyle(c.CommunicationStyle)
-	}
-	return &c, true
+	c, ok, _ := s.readChat(id, false)
+	return c, ok
 }
 
 // ChatStrict reads chat id distinguishing missing files (nil, false, nil) from symlink,
 // non-regular file, I/O, or JSON decode errors so security/privacy callers can fail closed.
 func (s *Store) ChatStrict(id string) (*Chat, bool, error) {
-	if s == nil || SafeID(id) == "" {
-		return nil, false, fmt.Errorf("invalid chat id %q", id)
-	}
-	var c Chat
-	ok, err := s.readMetaStrict(s.path(KindChat, id, "meta.json"), &c)
-	if err != nil || !ok {
-		return nil, false, err
-	}
-	c.Persisted = true
-	if c.CommunicationStyle != "" {
-		c.CommunicationStyle = SanitizeCommunicationStyle(c.CommunicationStyle)
-	}
-	return &c, true, nil
+	return s.readChat(id, true)
 }
 
 func (s *Store) PutChat(c *Chat) error { return s.putEntity(KindChat, c.ID, c, &c.Tagging, false) }

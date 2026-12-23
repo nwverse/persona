@@ -15,7 +15,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/exttools"
 	"github.com/nwverse/persona/server/internal/assistant/exttranscribe"
 	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
-	"github.com/nwverse/persona/server/internal/assistant/knowledge"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/outboundvoice"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
@@ -217,8 +216,7 @@ func (s *Service) transcriptionRequest(ctx context.Context, method string, param
 func (s *Service) SetExtensions(e ExtensionTools) {
 	s.ext = e
 	s.extEvents.jobs.Bind(e)
-	history, _ := e.(knowledge.HistoryProvider)
-	s.knowledge.BindHistory(history)
+	s.knowledge.BindExtensions(e)
 	aliases, _ := e.(settings.ModuleAliases)
 	s.moduleChanges.BindAliases(aliases)
 	s.integrationReads, _ = e.(integrationReads)

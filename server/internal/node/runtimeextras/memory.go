@@ -12,15 +12,16 @@ import (
 // ApplyRuntimeMemory sets the per-turn directory and returns the directory whose index
 // still belongs in the first snapshot. Only local runtimes with standing memory consume
 // an explicit empty directory as revocation.
-func ApplyRuntimeMemory(turn map[string]any, dir string, standing bool) string {
-	if dir != "" || standing {
+func ApplyRuntimeMemory(turn map[string]any, dir string, standing bool, primary ...bool) string {
+	writer := len(primary) > 0 && primary[0]
+	if dir != "" || standing || writer {
 		turn["memory_dir"] = dir
 	}
 	if !standing {
 		return dir
 	}
-	if dir != "" {
-		turn["memory_instructions"] = prompts.RenderRuntimeInstructions(prompts.RuntimeInstructions{Dir: dir, Standing: true})
+	if dir != "" || writer {
+		turn["memory_instructions"] = prompts.RenderRuntimeInstructions(prompts.RuntimeInstructions{Dir: dir, Standing: true, PrimaryMemoryWriter: writer})
 	}
 	return ""
 }

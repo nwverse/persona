@@ -22,6 +22,7 @@ import (
 
 	sdkmail "github.com/nwverse/persona/sdk/go/mailwire"
 	"github.com/nwverse/persona/server/internal/assistant/meetingbook"
+	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/builtinext"
 	"github.com/nwverse/persona/server/internal/buswire"
@@ -728,6 +729,9 @@ func (h *Manager) attachExtensions(ctx context.Context) {
 	ps.mu.Lock()
 	ps.reg = reg
 	ps.mu.Unlock()
+	if h.cfg != nil && h.cfg.ExtensionMemoryEngines != nil {
+		ps.memory.replaceEngines(h.cfg.ExtensionMemoryEngines)
+	}
 	// Adopt the host and proxy before either program can ask for a credential.
 	h.migrateGitHubConfig(ctx)
 	reg.OnChange = ps.changed
@@ -785,6 +789,7 @@ func (ps *extensions) changed(c extension.Change) {
 	if ps.h != nil {
 		ps.h.scheduleRegistryChanged(ps.runtimeContext(nil), c)
 	}
+	ps.memorySourcesConfigChanged(c)
 	if ps.h != nil {
 		ps.h.guestDM.CancelWorkspace(c.ID)
 		if c.Old != nil && c.Old.Record.ID != c.ID {
@@ -806,7 +811,16 @@ func (ps *extensions) changed(c extension.Change) {
 		}
 		ps.h.webBundleInstallationChanged(ctx, c.ID, prune)
 	}
-	ps.memorySourcesConfigChanged(c)                                     // the memory sources are read again at the next assembly (memory_sources.go)
+	if ps.h != nil {
+		if st := memorypurge.StoreOf(ps.h.store); st != nil {
+			// Retain the old installation identity even when this change
+			// removes its contribution or leaves its data uninstalled.
+			targets := append(memoryPurgeTargets(c.Old), memoryPurgeTargets(ps.reg.Snapshot(c.ID))...)
+			if err := memorypurge.Register(ps.runtimeContext(nil), st, targets); err != nil {
+				ps.logf("memory purge: installation inventory unavailable")
+			}
+		}
+	}
 	go ps.refreshLeaseReadiness(ps.runtimeContext(context.Background())) // read the readiness again off the lease round's path
 	if ps.h != nil && ps.h.opts.TranscriptionChanged != nil {
 		defer ps.h.opts.TranscriptionChanged()

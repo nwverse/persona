@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/ai"
+	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/connector"
 	"github.com/nwverse/persona/server/internal/kb"
@@ -39,8 +40,8 @@ const (
 	kbChangedFloor = time.Minute
 	kbDebounce     = 5 * time.Second
 	kbItemsPoll    = 30 * time.Minute
-	// kbScanEvery is the least time between two runs of the steps that look at every chat or project: the archive
-	// lane's compression, project rewrites and finished projects, and the topics lane (kbScans). Every message a
+	// kbScanEvery is the least time between two runs of the steps that look at every chat or project:
+	// compression, project rewrites and finished projects, and the topics lane (kbScans). Every message a
 	// connector delivers kicks a round, five seconds on, and one such run reads and decodes every chat's and project's
 	// meta.json (#21952: tens of thousands of files on a large archive, half the manager's CPU when it ran at every
 	// kick); what they look for changes over minutes. A run that stopped at its cap with work left does not wait.
@@ -65,12 +66,13 @@ var (
 
 // kbState is the knowledge base's part of the Service.
 type kbState struct {
-	owner       kbOwnerState // encrypted owner identities and their source provenance (kb_owner.go)
-	events      kbEventQueue // bounded, asynchronous notifications (kb_events.go)
-	dir, keyDir string       // "" dir: none (unit tests that do not need one)
-	kick        chan struct{}
-	wake        chan struct{}          // the loop looks again at once (kbWake)
-	cur         atomic.Pointer[Opened] // nil while not open
+	chatCompression chatCompressionSlot
+	owner           kbOwnerState // encrypted owner identities and their source provenance (kb_owner.go)
+	events          kbEventQueue // bounded, asynchronous notifications (kb_events.go)
+	dir, keyDir     string       // "" dir: none (unit tests that do not need one)
+	kick            chan struct{}
+	wake            chan struct{}          // the loop looks again at once (kbWake)
+	cur             atomic.Pointer[Opened] // nil while not open
 
 	open        sync.Mutex // opening and closing
 	store       *kb.Store
@@ -83,8 +85,10 @@ type kbState struct {
 
 	// sourceWrites lets deletion finish after already running connector reads and writes.
 	sourceWrites     sync.Mutex
-	postWrites       sync.Mutex // separate: a connector read may synchronously submit posts
-	itemWrites       sync.Mutex // serializes the unified item ingestion core (pull CollectItems and push PutItems) and Forget's item deletion; lock order is sourceWrites → postWrites → itemWrites
+	purgeWork        sync.RWMutex // drain legacy derivation lanes before local deletion
+	purgeRequests    sync.Mutex   // one local settlement of an intent at a time
+	postWrites       sync.Mutex   // separate: a connector read may synchronously submit posts
+	itemWrites       sync.Mutex   // serializes the unified item ingestion core (pull CollectItems and push PutItems) and Forget's item deletion; lock order is sourceWrites → postWrites → itemWrites
 	archiveCleanupMu sync.Mutex
 	archiveCleanup   map[string]archiveReservation
 	mu               sync.Mutex
@@ -133,6 +137,28 @@ func (c *Component) On(ctx context.Context) bool {
 // it cannot open yet.
 func (c *Component) Get(ctx context.Context) (*kb.Engine, error) {
 	set := c.Settings(ctx)
+	if set == nil {
+		return nil, ErrKBNotOpen
+	}
+	if set.Off {
+		return nil, ErrKBOff
+	}
+	if st := memorypurge.StoreOf(c.host.Store()); st != nil {
+		ledger, err := memorypurge.Load(ctx, st)
+		if err != nil || memorypurge.ArchiveBlocked(ledger) {
+			return nil, ErrKBNotOpen
+		}
+	}
+	return c.getWithSettings(ctx, set)
+}
+
+// getForPurge retains the owner's KB settings while allowing local cleanup
+// to open the archive behind its read fence.
+func (c *Component) getForPurge(ctx context.Context) (*kb.Engine, error) {
+	return c.getWithSettings(ctx, c.Settings(ctx))
+}
+
+func (c *Component) getWithSettings(ctx context.Context, set *assistantwire.KBSettings) (*kb.Engine, error) {
 	switch {
 	case set == nil:
 		return nil, ErrKBNotOpen
@@ -293,6 +319,7 @@ func (c *Component) Close() {
 // it as the module's stop hook (module.go); outside this package only tests call it, a test hook as Request is
 // (kb_bus.go).
 func (c *Component) End() {
+	c.kb.chatCompression.stop()
 	c.host.RecordingWait(5 * time.Second) // the recording module's sockets, runs and answers first (they write into it)
 	k := &c.kb
 	k.open.Lock()
@@ -509,10 +536,9 @@ func (c *Component) loop(ctx context.Context) {
 
 // Rounds is when the archive lane last did what it does less often than every run (only that lane touches it).
 type Rounds struct {
-	items, prune, links time.Time
-	lark                time.Time // the Lark minutes and documents import (kb_lark.go)
-	tagMore             bool      // item tagging stopped at its cap with untagged items left
-	scan                kbScans   // compression, project rewrites and finished projects (kbScanEvery)
+	items, prune time.Time
+	lark         time.Time // the Lark minutes and documents import (kb_lark.go)
+	tagMore      bool      // item tagging stopped at its cap with untagged items left
 }
 
 // kbScans is when a lane's steps that look at every chat or project last ran, and whether they stopped at a cap with
@@ -558,13 +584,14 @@ func (c *Component) kbPrepare(ctx context.Context, e *kb.Engine) bool {
 
 // kbStartupPasses is the one-time maintenance that used to run before a newly opened engine was published. It now
 // runs in the archive lane, after searches can already use the engine, and stops between passes when the manager is
-// stopping. Each pass is independent of search correctness: the index and the ordinary archive steps converge later.
+// stopping. The compression lane owns its own startup passes. The index and ordinary archive steps converge later.
 func (c *Component) kbStartupPasses(ctx context.Context, e *kb.Engine) {
 	if c.kb.passed {
 		return
 	}
-	for step := c.kb.startupStep; step < 8; step++ {
-		if ctx.Err() != nil {
+	// Compression maintenance belongs to the selected writer in the compression lane.
+	for step := c.kb.startupStep; step < 6; step++ {
+		if ctx.Err() != nil || memorypurge.CheckWork(ctx) != nil {
 			return
 		}
 		// Each pass may list or rewrite the whole archive. Do not start the next one while a search is active, a
@@ -590,26 +617,18 @@ func (c *Component) kbStartupPasses(ctx context.Context, e *kb.Engine) {
 				c.host.Logf("kb: took %d alias(es) off projects: other projects' names, too generic, or past the bound", n)
 			}
 		case 3:
-			if n := e.RetagMail(); n > 0 {
-				c.host.Logf("kb: %d mail chat(s) queued to be tagged again under the current rules", n)
-			}
-		case 4:
 			if changed, err := e.WriteIndex(); err != nil {
 				c.host.Logf("kb: refresh INDEX.md: %v", err)
 			} else if changed {
 				c.host.Logf("kb: refreshed INDEX.md")
 			}
-		case 5:
+		case 4:
 			if orphans := e.Store.OrphanChatDirs(); len(orphans) > 0 {
 				c.host.Logf("kb: found %d orphan chat dir(s) without meta.json", len(orphans))
 			}
-		case 6:
+		case 5:
 			if n := e.DedupeLarkSyncChats(); n > 0 {
 				c.host.Logf("kb: removed %d duplicate larksync message(s) already archived by the gateway", n)
-			}
-		case 7:
-			if n := e.ClearStaleCompressBackoff(); n > 0 {
-				c.host.Logf("kb: cleared stale compression backoff on %d chat(s) for re-run", n)
 			}
 		}
 	}
@@ -627,40 +646,6 @@ func (s *Component) kbArchiveLane(ctx context.Context, e *kb.Engine, r *Rounds) 
 	s.guarded(ctx, func() { s.kbRezone(e.Store, loc) })
 	s.kbStartupPasses(ctx, e)
 	s.guarded(ctx, func() { s.Connectors(ctx, e) }) // mail, GitHub, the plugins'…, each when it is due
-	// The steps that look at every chat or project: at most every kbScanEvery, sooner while one stopped at its cap.
-	if now := time.Now(); r.scan.due(now) {
-		more := false
-		s.guarded(ctx, func() {
-			for i, c := range e.DueForCompression(time.Now()) {
-				if i >= kbCompressMax {
-					more = e.Model != nil // without a model Compress does nothing, and the same chats stay due
-					break
-				}
-				if ctx.Err() != nil {
-					break
-				}
-				if err := e.Compress(ctx, c); err != nil {
-					if ai.IsPaused(err) || ai.IsNotConfigured(err) { // the chats stay due: compressed once the connection or a model is back (the lane says it has none)
-						break
-					}
-					s.host.Logf("kb: compress %s: %v", c.ID, err)
-				}
-			}
-		})
-		s.guarded(ctx, func() {
-			if e.RefreshProjects(ctx, kbRefreshProjectsMax) >= kbRefreshProjectsMax {
-				more = true
-			}
-		})
-		// Projects whose chats have all ended at their source (pull requests merged or closed) and stayed quiet are
-		// finished, without a model (#9427, kb/chat_state.go); one with an unfinished to-do filed under it stays.
-		s.guarded(ctx, func() {
-			if done := e.FinishProjects(time.Now(), s.ProjectBusy(ctx, e)); len(done) > 0 {
-				s.host.Logf("kb: finished %d project(s) whose chats have all ended: %s", len(done), strings.Join(done, ", "))
-			}
-		})
-		r.scan.ran(now, more)
-	}
 	// Recordings: those past recording_days go, or keep only their minutes until minutes_days (every run: a setting may
 	// just have shortened), complete ones get their summary (their minutes are the minutes lane's). The retention is
 	// the knowledge base's own and runs without the recording module too (kb.RetentionWithoutRecordingModule); the
@@ -673,18 +658,6 @@ func (s *Component) kbArchiveLane(ctx context.Context, e *kb.Engine, r *Rounds) 
 		s.host.HubSweep(e)               // the audio sockets and jobs of transcripts cut (meeting_transcribe.go)
 		e.RecordingProvider().SummarizeRecordings(ctx, 3)
 	})
-	// Same work under two names, and the Moments (company feed) posts about each project: a few model calls every half hour.
-	if time.Since(r.links) >= kbItemsPoll {
-		r.links = time.Now()
-		s.guarded(ctx, func() {
-			if n := e.DedupeProjects(ctx, 4); n > 0 {
-				s.host.Logf("kb: merged %d duplicate project(s)", n)
-			}
-			if n := e.LinkMoments(ctx, 3); n > 0 {
-				s.host.Logf("kb: linked %d 公司圈 post(s) to projects", n)
-			}
-		})
-	}
 	switch {
 	case s.kbItemsDue(r.items):
 		r.items = time.Now()
