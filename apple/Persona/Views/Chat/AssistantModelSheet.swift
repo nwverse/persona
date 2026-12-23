@@ -1113,6 +1113,38 @@ final class AssistantModelPanelModel {
 
     enum SwitchSave: Equatable { case pending, applied }
 
+    /// A switch the server took: it answers at once and moves the conversation behind the answer.
+    struct AcceptedSwitch: Equatable {
+        let operationID: String
+        let source: SessionKey
+        let destination: String
+    }
+    enum SwitchEnd: Equatable { case switched, undone }
+    /// The latest switch that was saved as `.pending`.
+    @ObservationIgnored private(set) var acceptedSwitch: AcceptedSwitch?
+
+    /// How `accepted` ends; nil when this phone can't tell. The server undoes a switch that is not ready five minutes
+    /// after it began, and the last poll comes after that. A read that fails says nothing about the switch.
+    func followSwitch(_ accepted: AcceptedSwitch,
+                      pause: (Duration) async throws -> Void = { try await Task.sleep(for: $0) }) async -> SwitchEnd? {
+        for poll in 0..<82 {
+            do { try await pause(.seconds(poll < 20 ? 1 : 5)) } catch { return nil }
+            guard isCurrent else { return nil }
+            do {
+                switch try await deps.switchStatus(accepted.source, accepted.operationID).phase {
+                case "active", "accepted": return .switched
+                case "rejected": return .undone
+                default: continue
+                }
+            } catch let error as APIError where [400, 401, 403, 404].contains(error.status) {
+                return nil
+            } catch {
+                continue
+            }
+        }
+        return nil
+    }
+
     /// Claim the tap synchronously. The system dismisses the dialog independently of this operation.
     func confirmSwitch(session: Session?) -> Task<SwitchSave?, Never>? {
         guard isCurrent, let pick = switchPick, busyLauncher == nil else { return nil }
@@ -1269,7 +1301,10 @@ final class AssistantModelPanelModel {
                                     request: APIClient.ConversationSwitchRequest) async -> SwitchSave? {
         guard isCurrent else { return nil }
         switch (matches(receipt, request: request) ? receipt.phase : "") {
-        case "preparing", "prepared", "active": return await finishSavedSwitch(.pending)
+        case "preparing", "prepared", "active":
+            acceptedSwitch = AcceptedSwitch(operationID: request.operationID, source: sourceKey(for: request),
+                                            destination: switchDestination)
+            return await finishSavedSwitch(.pending)
         case "accepted": return await checkAcceptedSwitch(request)
         case "rejected":
             await finishSwitchWithIssue(String(localized: "The connection switch was rejected."))
@@ -1648,11 +1683,27 @@ struct AssistantModelSheet: View {
             guard let saved = await operation.value, panel.isCurrent else { return }
             switch saved {
             case .pending:
-                model.toast = Toast(String(localized: "Connection switch saved for your next message."))
+                if let accepted = panel.acceptedSwitch { announce(accepted) }
             case .applied:
                 model.toast = Toast(String(localized: "Connection switched."), style: .success)
             }
             dismiss()
+        }
+    }
+
+    /// Says that the conversation is moving, then how that ended. The first toast stays until the second takes its place;
+    /// the sheet is gone by then.
+    private func announce(_ accepted: AssistantModelPanelModel.AcceptedSwitch) {
+        model.toast = Toast(String(localized: "Switching to \(accepted.destination). You can send messages now."),
+                            duration: .seconds(10))
+        Task { [model, panel] in
+            switch await panel.followSwitch(accepted) {
+            case .switched:
+                model.toast = Toast(String(localized: "Switched to \(accepted.destination)"), style: .success)
+            case .undone:
+                model.toast = Toast(String(localized: "The switch didn't work. This chat still uses its earlier connection. You can try again."), style: .error)
+            case nil: break
+            }
         }
     }
 

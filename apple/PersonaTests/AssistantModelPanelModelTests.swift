@@ -251,6 +251,39 @@ struct AssistantModelPanelModelTests {
         #expect(!panel.switching && panel.switchPick == nil && panel.switchError == nil)
     }
 
+    /// What follows a switch the server took: the toast says "switching" until this answers.
+    @Test(arguments: [(["preparing", "away", "prepared", "active"], AssistantModelPanelModel.SwitchEnd?.some(.switched), 4),
+                      (["preparing", "rejected"], .some(.undone), 2), (["gone"], nil, 1), (["preparing"], nil, 82)])
+    func anAcceptedSwitchIsFollowedToItsEnd(phases: [String], end: AssistantModelPanelModel.SwitchEnd?, polls: Int) async throws {
+        let recorder = Recorder()
+        recorder.canSwitch = true
+        var statusReads = 0
+        var deps = deps(recorder)
+        deps.switchStatus = { key, operationID in
+            #expect(key.machineID == "box")
+            let phase = phases[min(statusReads, phases.count - 1)]
+            statusReads += 1
+            if phase == "away" { throw APIError(status: 502, message: "away") }
+            if phase == "gone" { throw APIError(status: 404, message: "gone") }
+            return .init(operationID: operationID, phase: phase)
+        }
+        let panel = AssistantModelPanelModel(key: key, machine: machine, deps: deps)
+        let session = try session()
+        await panel.load()
+        _ = await panel.choose(launcher: "team-api", model: "gpt-standard", session: session)
+        let destination = panel.switchDestination
+        #expect(await panel.confirmSwitch(session: session)?.value == .pending)
+        let accepted = try #require(panel.acceptedSwitch)
+        #expect(accepted.operationID == recorder.switchRequests.first?.operationID)
+        #expect(!destination.isEmpty && accepted.destination == destination)
+
+        var waited = Duration.zero
+        #expect(await panel.followSwitch(accepted) { waited += $0 } == end)
+        #expect(statusReads == polls)
+        // The server undoes a switch that is not ready after five minutes; the last poll comes after that.
+        if polls == 82 { #expect(waited > .seconds(300)) }
+    }
+
     @Test func claudeToAgyConfirmSwitchesAndRefreshesTheFinalPill() async throws {
         let recorder = Recorder()
         recorder.canSwitch = true

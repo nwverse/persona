@@ -36,6 +36,7 @@ const mocks = vi.hoisted(() => ({
   conversationSwitchState: vi.fn(),
   prepareConversationSwitch: vi.fn(),
   submitConversationSwitch: vi.fn(),
+  followConversationSwitch: vi.fn(),
   setServiceTier: vi.fn(),
 }));
 
@@ -93,6 +94,7 @@ vi.mock("../../lib/assistant-pick", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../lib/assistant-pick")>()),
   dropConversationPick: (...args: unknown[]) => mocks.dropConversationPick(...args),
 }));
+vi.mock("../../lib/conversation-switch-progress", () => ({ followConversationSwitch: mocks.followConversationSwitch }));
 vi.mock("../../lib/conversation-switch", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../lib/conversation-switch")>()),
   conversationSwitchState: (...args: unknown[]) => mocks.conversationSwitchState(...args),
@@ -517,7 +519,8 @@ describe("AssistantModelPanel with controlled props", () => {
     await flush();
     expect(onPrepareSwitch).toHaveBeenCalledTimes(1);
     expect(onSubmitSwitch).toHaveBeenCalledTimes(3);
-    expect(onNotice).toHaveBeenCalledWith(t("chat-modelpanel.switch_requested"), undefined);
+    expect(onNotice).toHaveBeenCalledWith(t("chat-modelpanel.switch_requested", { name: "Codex · GPT Fast" }), undefined);
+    expect(mocks.followConversationSwitch).not.toHaveBeenCalled();
     expect(onRefreshAssistant).toHaveBeenCalledTimes(1);
     expect(onClose).toHaveBeenCalledTimes(1);
 
@@ -752,7 +755,8 @@ describe("AssistantModelPanel default fallback compatibility", () => {
 
     expect(mocks.prepareConversationSwitch).toHaveBeenCalledWith(session, { launcher: "codex", model: "gpt-fast", effort: "high" });
     expect(mocks.submitConversationSwitch).toHaveBeenCalledWith(session, request);
-    expect(mocks.toast).toHaveBeenCalledWith(t("chat-modelpanel.switch_requested"), undefined);
+    expect(mocks.toast).toHaveBeenCalledWith(t("chat-modelpanel.switch_requested", { name: "Codex · GPT Fast" }), undefined);
+    expect(mocks.followConversationSwitch).toHaveBeenCalledWith(session, "default-op-1", "Codex · GPT Fast", expect.any(Function));
     expect(mocks.refreshAssistant).toHaveBeenCalledTimes(1);
     expect(onClose).toHaveBeenCalledTimes(1);
   });

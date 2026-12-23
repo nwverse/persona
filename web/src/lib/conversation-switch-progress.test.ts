@@ -1,0 +1,51 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const api = vi.hoisted(() => vi.fn());
+vi.mock("./api", async (original) => ({ ...(await original<typeof import("./api")>()), api }));
+
+import { t } from "../i18n";
+import { ApiError } from "./api";
+import { followConversationSwitch } from "./conversation-switch-progress";
+
+const session = { machine_id: "box", session_id: "chat" };
+
+/** Runs the follow to its end against `answers`, the last of which repeats. */
+async function follow(...answers: (string | Error)[]) {
+  api.mockReset();
+  for (const [i, a] of answers.entries()) {
+    const answer = () => (a instanceof Error ? Promise.reject(a) : Promise.resolve({ phase: a }));
+    if (i === answers.length - 1) api.mockImplementation(answer); else api.mockImplementationOnce(answer);
+  }
+  const notify = vi.fn();
+  const done = followConversationSwitch(session, "op 1", "Codex · GPT Fast", notify);
+  await vi.advanceTimersByTimeAsync(400_000);
+  await done;
+  return notify.mock.calls;
+}
+
+describe("followConversationSwitch", () => {
+  beforeEach(() => { vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  it("says once that the new connection is in use, a failed read notwithstanding", async () => {
+    expect(await follow("preparing", new ApiError(502, "away", {}), "prepared", "active")).toEqual([
+      [t("chat-modelpanel.switch_done", { name: "Codex · GPT Fast" }), "ok"],
+    ]);
+    expect(api).toHaveBeenCalledTimes(4);
+    expect(api.mock.calls[0]?.[0]).toBe("/assistant/conversations/chat/switch/op%201?machine_id=box");
+  });
+
+  it("says that a switch was undone, without the hub's own reason", async () => {
+    expect(await follow("preparing", "rejected")).toEqual([[t("chat-modelpanel.switch_failed"), "error"]]);
+  });
+
+  it("says nothing when it cannot follow the switch", async () => {
+    expect(await follow(new ApiError(404, "not found", {}))).toEqual([]);
+    expect(api).toHaveBeenCalledTimes(1);
+  });
+
+  it("stops after the hub would have undone the switch", async () => {
+    expect(await follow("preparing")).toEqual([]);
+    expect(api.mock.calls.length).toBeLessThan(100);
+  });
+});
