@@ -43,3 +43,17 @@ type RoleVerifySeatPrompt struct {
 func RenderRoleVerifySeat(p RoleVerifySeatPrompt) string {
 	return render("assistant/role_verify_seat", p)
 }
+
+// RoleReceiptNudgePrompt is the bounded reminder sent to a stage agent that stopped without reporting its receipt.
+type RoleReceiptNudgePrompt struct {
+	Language         string
+	Index, Total     int
+	Role, Kind       string
+	Attempt, Max     int
+	Commit, Artifact bool
+	Verdict, Summary bool
+}
+
+func RenderRoleReceiptNudge(p RoleReceiptNudgePrompt) string {
+	return render("assistant/role_receipt_nudge", p)
+}

@@ -354,7 +354,7 @@ func LastProducedHead(p *assistantwire.RolePipeline) string {
 // PrepareHotSwap validates a hot-swap request against the pipeline and roles and applies the stage's role change.
 // It returns the stage index and previous role; changed is false for a no-op swap. The launch fields are resolved
 // by the caller because they come from the live model catalog.
-func PrepareHotSwap(p *assistantwire.RolePipeline, in assistantwire.RolePipelineHotSwapRequest, roles []assistantwire.CollaborationRole) (idx int, from assistantwire.CollaborationRoleSlug, changed bool, err error) {
+func PrepareHotSwap(p *assistantwire.RolePipeline, in assistantwire.RolePipelineHotSwapRequest, roles []assistantwire.CollaborationRole, now time.Time) (idx int, from assistantwire.CollaborationRoleSlug, changed bool, err error) {
 	in.Role = assistantwire.CollaborationRoleSlug(strings.ToLower(strings.TrimSpace(string(in.Role))))
 	if !ValidRoleSlug(string(in.Role)) {
 		return 0, "", false, fmt.Errorf("%w: role must be @name", ErrInvalid)
@@ -362,10 +362,10 @@ func PrepareHotSwap(p *assistantwire.RolePipeline, in assistantwire.RolePipeline
 	if p == nil {
 		return 0, "", false, ErrNotFound
 	}
-	if p.Delivery != nil {
+	if p.Delivery != nil || !p.ArchivedAt.IsZero() {
 		return 0, "", false, ErrConflict
 	}
-	if p.State != assistantwire.RolePipelineRunning && p.State != assistantwire.RolePipelineStateRework && p.State != assistantwire.RolePipelineReady {
+	if p.State != assistantwire.RolePipelineRunning && p.State != assistantwire.RolePipelineStateRework && p.State != assistantwire.RolePipelineReady && p.State != assistantwire.RolePipelineNeedsUser {
 		return 0, "", false, fmt.Errorf("%w: the pipeline is %s", ErrInvalid, p.State)
 	}
 	idx = p.Current
@@ -396,6 +396,18 @@ func PrepareHotSwap(p *assistantwire.RolePipeline, in assistantwire.RolePipeline
 	stage.Role = in.Role
 	if role.ReadOnly {
 		stage.ReadOnly, stage.Worktree = true, false
+	}
+	if idx == p.Current {
+		// Swapping the current stage of a blocked pipeline resumes it under the new role: clear the stale needs_user
+		// block, reminder escalation and supervisor handoff so the manager redispatches the stage. A swap of a future
+		// stage leaves the current block, reminder and handoff untouched.
+		if p.State == assistantwire.RolePipelineNeedsUser {
+			p.State = stageActiveState(p)
+		}
+		p.ReceiptNudge = nil
+		p.HandedOffToSupervisor, p.HandoffPriorState, p.HandoffNote = false, "", ""
+		p.Supervisor, p.HandoffNotifiedAt = "", time.Time{}
+		p.UpdatedAt = now
 	}
 	return idx, from, true, nil
 }

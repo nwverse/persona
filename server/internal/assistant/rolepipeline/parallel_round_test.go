@@ -80,7 +80,9 @@ func (h *roundHost) LinkSeat(context.Context, assistantwire.RolePipelineStageSes
 }
 func (h *roundHost) ReleaseProducers(context.Context) error { return nil }
 func (h *roundHost) NextStage(context.Context, *assistantwire.RolePipeline, assistantwire.RolePipelineDecision, time.Time) {
+	h.mu.Lock()
 	h.next++
+	h.mu.Unlock()
 }
 
 func TestRoundStaggeredTimeout(t *testing.T) {
@@ -97,14 +99,20 @@ func TestRoundStaggeredTimeout(t *testing.T) {
 		}
 		<-time.After(SeatTimeout - time.Minute)
 		synctest.Wait()
-		if h.next != 0 || h.releases != 0 {
-			t.Errorf("advanced on an empty timeout: next=%d releases=%d", h.next, h.releases)
+		h.mu.Lock()
+		next, releases := h.next, h.releases
+		h.mu.Unlock()
+		if next != 0 || releases != 0 {
+			t.Errorf("advanced on an empty timeout: next=%d releases=%d", next, releases)
 		}
 		<-time.After(10 * time.Second)
 		synctest.Wait()
 		latest, _ := h.load()
-		if latest.State != assistantwire.RolePipelineNeedsUser || h.next != 1 {
-			t.Fatalf("last seat did not expire: %s, transitions=%d", latest.State, h.next)
+		h.mu.Lock()
+		next = h.next
+		h.mu.Unlock()
+		if latest.State != assistantwire.RolePipelineNeedsUser || next != 1 {
+			t.Fatalf("last seat did not expire: %s, transitions=%d", latest.State, next)
 		}
 	})
 }

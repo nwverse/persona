@@ -230,7 +230,7 @@ export default function RolePipelineRail({ todoId, manager, title, mid, sid, wor
       setBusy(false);
     }
   };
-  const attentionFinding = attention ? (matchedSummary?.last_finding || lastRework?.findings[0] || currentAttempt?.summary || "") : "";
+  const attentionFinding = attention ? (matchedSummary?.last_finding || matchedSummary?.human_reason || "") : "";
   const attentionHead = matchedSummary?.last_head || lastRework?.head || currentAttempt?.head || "";
   const needsInput = workflow && !stopped && (state === "needs_user" || turn?.waiting ||
     (state === "pending_review" && workflow.userCheck));

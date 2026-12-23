@@ -808,6 +808,7 @@ func (s *Service) endAskWithTextDelivery(ctx context.Context, id string, asked t
 	s.askChanged(ctx)
 	s.todoPushOver(id) // answered: its next push may ring
 	s.updateAskCards(ctx, id, cp)
+	resumeRolePipelineAfterUserAction(ctx, s, id, cp.Check == "" && delivery != decisionTextRecorded)
 }
 
 // ownerCannotAnswer: the owner answered task id's decision (asked: its round) with one of ownerResponses instead of an
@@ -884,7 +885,7 @@ func (s *Service) ownerCannotAnswer(ctx context.Context, id, asked, response str
 		b.mu.Unlock()
 		s.askChanged(ctx)
 	} else {
-		s.endAsk(ctx, id, a.AskedAt, response, "")
+		s.endAskWithTextDelivery(ctx, id, a.AskedAt, response, "", decisionTextRecorded)
 	}
 	ag := lastAgent(t)
 	s.workEvent(ag.MachineID, ag.SessionID, workOwnerCannot, map[string]any{"todo": id, "response": response,

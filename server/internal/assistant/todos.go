@@ -24,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/managerhost"
 	placementrank "github.com/nwverse/persona/server/internal/assistant/placement"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
+	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
 	"github.com/nwverse/persona/server/internal/assistant/startfailure"
 	"github.com/nwverse/persona/server/internal/assistant/task/lifecycleapi"
 	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
@@ -2702,6 +2703,7 @@ func (s *Service) failTodoWithPlan(ctx context.Context, planID, id, reason strin
 	}
 	s.linksChanged(ctx)
 	s.todosChanged(ctx)
+	rolepipeline.SyncTaskReviewByID(ctx, s.rolePipelineManagerHost(), func(id string) bool { _, ok := s.todoNow(id); return ok }, id, rolepipeline.TaskReviewStartFailed, time.Now().UTC())
 	s.onTodoWorkspaceReleased(ctx, before, false)
 	if becameFailed {
 		s.evaluateTodoAfterDependents(ctx, id)
@@ -2812,6 +2814,7 @@ func (s *Service) autoDoneTodoWithGuard(ctx context.Context, id, reason string, 
 		return false, nil
 	}
 	s.todoRowSet(ctx, doneKeys)
+	rolepipeline.SyncTaskReviewByID(ctx, s.rolePipelineManagerHost(), func(id string) bool { _, ok := s.todoNow(id); return ok }, id, rolepipeline.TaskReviewCompleted, now)
 	if row.DoneAt != nil {
 		s.goRecordTaskOutcome(before, *row.DoneAt) // what the task came to (todo_outcome.go, #2820)
 		s.onTodoWorkspaceReleased(ctx, before, true)
@@ -2891,6 +2894,7 @@ func (s *Service) reopenFailedTodo(ctx context.Context, id string, failureAt ...
 	s.todos.writing.Unlock()
 	if applied {
 		s.todoRowSet(ctx, doneKeys)
+		rolepipeline.SyncTaskReviewByID(ctx, s.rolePipelineManagerHost(), func(id string) bool { _, ok := s.todoNow(id); return ok }, id, rolepipeline.TaskReviewReopened, now)
 	}
 	s.resetTodoReadyWake(ctx, id)
 	s.resetParentCloseoutWake(ctx, id)

@@ -137,12 +137,13 @@ func (s *Service) projectTodoReads(ctx context.Context, list []listedTodo, now t
 	manager := s.taskManagerID()
 	visitTask := func(i int, view assistantwire.TodoSummary, wait *assistantwire.TodoWait, _ string, blocker assistantwire.TodoBlockerID) {
 		task := taskview.Summary(manager, &facts[i], view, wait, blocker != "")
-		task.RolePipeline = rolepipeline.ReconciledSummary(p.tasks[i].summary.RolePipeline, view, wait)
+		task.RolePipeline = rolepipeline.ReconciledSummaryIn(p.tasks[i].summary.RolePipeline, view, wait, string(s.lang(ctx)))
+		taskview.ApplyPipelineAttention(&task, task.RolePipeline)
 		task.Wait = taskview.NameBlockedBy(task.Wait, list[i].ActiveBlockers, nil)
 		p.tasks[i].summary, p.tasks[i].view, p.tasks[i].wait, p.tasks[i].nextChangeAt = task, view, wait, view.NextChangeAt
 	}
 	projection.VisitReadRows(facts, now, legacy, func(i int, view assistantwire.TodoSummary, wait *assistantwire.TodoWait, section string, blocker assistantwire.TodoBlockerID) {
-		list[i].RolePipeline = rolepipeline.ReconciledSummary(list[i].RolePipeline, view, wait)
+		list[i].RolePipeline = rolepipeline.ReconciledSummaryIn(list[i].RolePipeline, view, wait, string(s.lang(ctx)))
 		p.views[i], p.waits[i], p.sections[i] = view, wait, section
 		if inputs != nil {
 			inputs.Deadline(view.NextChangeAt)

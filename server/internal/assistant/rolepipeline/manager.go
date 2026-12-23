@@ -358,6 +358,11 @@ func StartWorkerAsync(ctx context.Context, h ManagerHost, todoID string, p *assi
 
 // HandoffStage starts a fresh Agent for a stage the live session cannot satisfy.
 func HandoffStage(ctx context.Context, h ManagerHost, todoID string, p *assistantwire.RolePipeline, stageIndex int) error {
+	return HandoffStageWithKey(ctx, h, todoID, p, stageIndex, "")
+}
+
+// HandoffStageWithKey is HandoffStage with a stable delivery key for a recovered dispatch.
+func HandoffStageWithKey(ctx context.Context, h ManagerHost, todoID string, p *assistantwire.RolePipeline, stageIndex int, key string) error {
 	latest := p
 	for attempt := 0; attempt < 3; attempt++ {
 		if attempt > 0 {
@@ -386,9 +391,9 @@ func HandoffStage(ctx context.Context, h ManagerHost, todoID string, p *assistan
 			return err
 		}
 		if plan == nil {
-			return nil
+			return localizedErr(ErrConflict, h.Lang(ctx), "assistant-role_pipeline.err_no_runner")
 		}
-		claimed, err := ClaimDelivery(ctx, h.Delivery(todoID), latest, plan.Target, plan.Previous, now)
+		claimed, err := ClaimDeliveryWithKey(ctx, h.Delivery(todoID), latest, plan.Target, plan.Previous, key, now)
 		if errors.Is(err, ErrConflict) {
 			continue
 		}
@@ -414,48 +419,121 @@ func StageMessageFor(h ManagerHost, ctx context.Context, todoID string, p *assis
 	return StageMessage(p, stageIndex, h.Lang(ctx), h.Title(todoID), h.Notes(todoID))
 }
 
-// HotSwap changes the current stage's role in place, keeping its workspace and permission ceiling.
+// HotSwap changes the current stage's role in place, keeping its workspace and permission ceiling. It is
+// compare-and-set on the expected revision and idempotent by request key.
 func HotSwap(ctx context.Context, host RouteHost, todoID string, in assistantwire.RolePipelineHotSwapRequest, now time.Time) (*assistantwire.RolePipeline, error) {
 	in.Role = assistantwire.CollaborationRoleSlug(strings.ToLower(strings.TrimSpace(string(in.Role))))
 	if !ValidRoleSlug(string(in.Role)) {
 		return nil, fmt.Errorf("%w: role must be @name", ErrInvalid)
 	}
-	p, err := host.Load(ctx, todoID)
-	if err != nil {
-		return nil, err
-	}
-	if p == nil {
-		return nil, ErrNotFound
-	}
-	idx, from, changed, err := PrepareHotSwap(p, in, host.CollaborationRoles(ctx))
-	if err != nil {
-		return nil, err
-	}
-	if !changed {
-		return p, nil
-	}
-	stage := &p.Stages[idx]
-	if stage.PersonalAgent != nil {
-		if err := HotSwapPersonal(p, idx, from, in, now); err != nil {
+	key := textfmt.Clip(textfmt.OneLine(in.IdempotencyKey), 200)
+	lang := host.Lang(ctx)
+	for attempt := 0; attempt < 4; attempt++ {
+		p, err := host.Load(ctx, todoID)
+		if err != nil {
 			return nil, err
 		}
-		return host.Save(ctx, p, p.Revision, now)
-	}
-	machine := host.CurrentMachine(todoID)
-	role, _ := Find(host.CollaborationRoles(ctx), string(in.Role))
-	stage.Launcher, stage.Runtime, stage.Model = cmpOr(in.Launcher, role.Launcher), cmpOr(in.Runtime, role.Runtime), cmpOr(in.Model, role.Model)
-	swap := assistantwire.RolePipelineHotSwap{StageIndex: idx, FromRole: from, ToRole: in.Role, Runtime: in.Runtime, Launcher: in.Launcher, Model: in.Model, Reason: textfmt.Clip(strings.TrimSpace(in.Reason), 300), At: now}
-	p.HotSwaps = append(p.HotSwaps, swap)
-	if len(p.HotSwaps) > 20 {
-		p.HotSwaps = p.HotSwaps[len(p.HotSwaps)-20:]
-	}
-	saved, err := host.Save(ctx, p, p.Revision, now)
-	if err == nil && idx == p.Current && machine != "" {
-		if err := host.Dispatch(ctx, todoID, saved); err != nil {
+		if p == nil {
+			return nil, ErrNotFound
+		}
+		facts := host.TaskFacts(ctx, todoID)
+		targetIdx := p.Current
+		if in.StageIndex > 0 || in.StageIndex == 0 && len(p.Stages) > 0 && p.Current == 0 {
+			targetIdx = in.StageIndex
+		}
+		if key != "" {
+			for i := len(p.HotSwaps) - 1; i >= 0; i-- {
+				swap := p.HotSwaps[i]
+				if swap.RequestKey != key {
+					continue
+				}
+				if !hotSwapMatches(swap, targetIdx, in) {
+					return nil, actionNotAllowedErr(lang)
+				}
+				if swap.StageIndex >= 0 && swap.StageIndex < len(p.Stages) && p.Stages[swap.StageIndex].PersonalAgent != nil {
+					return p, nil
+				}
+				if swap.HandoffSent || swap.StageIndex != p.Current {
+					return p, nil
+				}
+				// A recorded swap whose dispatch never completed must actually dispatch again (or report the failure)
+				// rather than reporting success just because the request key exists.
+				if p.State != assistantwire.RolePipelineRunning && p.State != assistantwire.RolePipelineStateRework {
+					return nil, localizedErr(ErrConflict, lang, "assistant-role_pipeline.err_conflict")
+				}
+				if factsBlockAuto(facts) {
+					return nil, actionNotAllowedErr(lang)
+				}
+				if p.Delivery != nil {
+					return nil, localizedErr(ErrConflict, lang, "assistant-role_pipeline.err_conflict")
+				}
+				if !p.HandedOffToSupervisor && p.ArchivedAt.IsZero() {
+					if err := host.Dispatch(ctx, todoID, p); err != nil {
+						return p, err
+					}
+					if cur, lerr := host.Load(ctx, todoID); lerr == nil && cur != nil {
+						return cur, nil
+					}
+				}
+				return p, nil
+			}
+		}
+		if factsBlockAuto(facts) {
+			return nil, actionNotAllowedErr(lang)
+		}
+		if in.ExpectedRevision != 0 && p.Revision != in.ExpectedRevision {
+			return nil, staleRevisionErr(lang)
+		}
+		idx, from, changed, err := PrepareHotSwap(p, in, host.CollaborationRoles(ctx), now)
+		if err != nil {
+			return nil, err
+		}
+		if !changed {
+			return p, nil
+		}
+		stage := &p.Stages[idx]
+		if stage.PersonalAgent != nil {
+			if err := HotSwapPersonal(p, idx, from, in, now, key); err != nil {
+				return nil, err
+			}
+			saved, err := host.Save(ctx, p, p.Revision, now)
+			if errors.Is(err, ErrConflict) {
+				continue
+			}
 			return saved, err
 		}
+		role, _ := Find(host.CollaborationRoles(ctx), string(in.Role))
+		stage.Launcher, stage.Runtime, stage.Model = cmpOr(in.Launcher, role.Launcher), cmpOr(in.Runtime, role.Runtime), cmpOr(in.Model, role.Model)
+		swap := assistantwire.RolePipelineHotSwap{StageIndex: idx, FromRole: from, ToRole: in.Role, Runtime: in.Runtime, Launcher: in.Launcher, Model: in.Model, Reason: textfmt.Clip(strings.TrimSpace(in.Reason), 300), RequestKey: key, At: now}
+		p.HotSwaps = append(p.HotSwaps, swap)
+		if len(p.HotSwaps) > 20 {
+			p.HotSwaps = p.HotSwaps[len(p.HotSwaps)-20:]
+		}
+		saved, err := host.Save(ctx, p, p.Revision, now)
+		if errors.Is(err, ErrConflict) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if idx == saved.Current && (saved.State == assistantwire.RolePipelineRunning || saved.State == assistantwire.RolePipelineStateRework) {
+			if err := host.Dispatch(ctx, todoID, saved); err != nil {
+				return saved, err
+			}
+			if cur, lerr := host.Load(ctx, todoID); lerr == nil && cur != nil {
+				saved = cur
+			}
+		}
+		return saved, nil
 	}
-	return saved, err
+	return nil, ErrConflict
+}
+
+// hotSwapMatches reports whether a recorded hot swap is the exact same request (stage, role, runtime, model and
+// launcher); a key reused for a different request must not be treated as an idempotent replay.
+func hotSwapMatches(swap assistantwire.RolePipelineHotSwap, targetIdx int, in assistantwire.RolePipelineHotSwapRequest) bool {
+	return swap.StageIndex == targetIdx && strings.EqualFold(string(swap.ToRole), string(in.Role)) &&
+		swap.Runtime == in.Runtime && swap.Model == in.Model && swap.Launcher == in.Launcher
 }
 
 // Resume reopens a blocked/needs_user pipeline (granting an extra rework round if exhausted, or retrying the current
@@ -564,7 +642,8 @@ func BindSessionOperation(ctx context.Context, h ManagerHost, todoID string, ses
 // DispatchStage sends the current stage's prompt to the to-do's working agent. No agent yet is not an error: the
 // document is durable and the app shows the stage waiting. The agent reports back through report_to_supervisor.
 func DispatchStage(ctx context.Context, h ManagerHost, todoID string, p *assistantwire.RolePipeline) error {
-	if p == nil || p.Delivery != nil || !h.On(ctx) || (p.State != assistantwire.RolePipelineRunning && p.State != assistantwire.RolePipelineStateRework) ||
+	if p == nil || p.Delivery != nil || p.HandedOffToSupervisor || !p.ArchivedAt.IsZero() || !h.On(ctx) ||
+		(p.State != assistantwire.RolePipelineRunning && p.State != assistantwire.RolePipelineStateRework) ||
 		p.Current < 0 || p.Current >= len(p.Stages) {
 		return nil
 	}
@@ -593,6 +672,88 @@ func DispatchStage(ctx context.Context, h ManagerHost, todoID string, p *assista
 		return nil
 	}
 	return HandoffStage(context.WithoutCancel(ctx), h, todoID, p, p.Current)
+}
+
+// RedispatchStage forces a fresh execution of the current stage for a recovery action, even when the stage is
+// already bound to the live Agent session.
+func RedispatchStage(ctx context.Context, h ManagerHost, todoID string, p *assistantwire.RolePipeline, now time.Time) error {
+	return RedispatchStageWithKey(ctx, h, todoID, p, "", now)
+}
+
+// RedispatchStageWithKey is RedispatchStage with a stable idempotency key for the delivery it claims, so a recovered
+// dispatch reuses the original key instead of issuing a second send/start. It never reports success without a real
+// execution path: a bound session is sent to, an unbound stage hands off to a prior worker, a parallel stage fans
+// out, and a personal stage must actually claim a live turn.
+func RedispatchStageWithKey(ctx context.Context, h ManagerHost, todoID string, p *assistantwire.RolePipeline, key string, now time.Time) error {
+	if p == nil || !h.On(ctx) || handoffClaimed(p) || !p.ArchivedAt.IsZero() ||
+		(p.State != assistantwire.RolePipelineRunning && p.State != assistantwire.RolePipelineStateRework) ||
+		p.Current < 0 || p.Current >= len(p.Stages) {
+		return ErrConflict
+	}
+	if key != "" {
+		key = string(proto.StartIdempotencyKey(textfmt.Clip(textfmt.OneLine(key), 200)))
+	}
+	if p.Delivery != nil {
+		if key != "" && string(p.Delivery.Key) == key {
+			return nil // the durable claim already owns this exact delivery; its reconciler finishes it
+		}
+		return ErrConflict
+	}
+	if len(p.Stages[p.Current].ParallelRoles) > 0 {
+		if key != "" {
+			generation := p.Stages[p.Current].VerifyGeneration
+			h.ParallelDispatch(ctx, todoID, p.Current)
+			// ParallelDispatch is asynchronous; verify the round actually claimed its generation.
+			if cur, err := h.Load(ctx, todoID); err != nil || cur == nil || cur.State != assistantwire.RolePipelineRunning && cur.State != assistantwire.RolePipelineStateRework ||
+				cur.Current != p.Current || cur.Stages[cur.Current].VerifyGeneration != generation && cur.Stages[cur.Current].VerifyGeneration != generation+1 {
+				return localizedErr(ErrConflict, h.Lang(ctx), "assistant-role_pipeline.err_no_runner")
+			}
+			return nil
+		}
+		h.ParallelDispatch(ctx, todoID, p.Current)
+		return nil
+	}
+	if PersonalStage(p) {
+		if p.PersonalTurn != nil {
+			return localizedErr(ErrConflict, h.Lang(ctx), "assistant-role_pipeline.err_turn_active")
+		}
+		if p.Stages[p.Current].PersonalAgent == nil || !p.Stages[p.Current].PersonalAgent.Background {
+			return localizedErr(ErrConflict, h.Lang(ctx), "assistant-role_pipeline.err_no_runner")
+		}
+		saved, err := h.BeginPersonal(ctx, todoID, p)
+		if err != nil {
+			return err
+		}
+		if saved == nil || saved.PersonalTurn == nil || saved.PersonalTurn.ID == "" {
+			return localizedErr(ErrConflict, h.Lang(ctx), "assistant-role_pipeline.err_no_runner")
+		}
+		return nil
+	}
+	machine, session, agent, cwd, ok := h.Agent(todoID)
+	if ok && StageBoundToAgent(p, assistantwire.RolePipelineMachineID(machine), assistantwire.RolePipelineSessionID(session)) {
+		ss, found := StageSessionFor(p, p.Current)
+		if !found {
+			ss = assistantwire.RolePipelineStageSession{}
+		}
+		target := ss
+		target.StageIndex = p.Current
+		target.MachineID, target.SessionID = assistantwire.RolePipelineMachineID(machine), assistantwire.RolePipelineSessionID(session)
+		target.Agent, target.Cwd = cmpOr(agent, target.Agent), cmpOr(cwd, target.Cwd)
+		target.ReadOnly = p.Stages[p.Current].ReadOnly
+		if err := SendStageWithKey(ctx, h.Delivery(todoID), p, target, StageMessageFor(h, ctx, todoID, p, p.Current), h.Unknown, key); err != nil {
+			return fmt.Errorf("send the collaboration pipeline stage message: %w", err)
+		}
+		return nil
+	}
+	if !ok {
+		if _, has := PriorStageSession(p); has {
+			return HandoffStageWithKey(context.WithoutCancel(ctx), h, todoID, p, p.Current, key)
+		}
+		// No live agent and no prior stage session: ResumePlan is a no-op for an ordinary task, so never claim
+		// the recovery succeeded without an execution.
+		return localizedErr(ErrConflict, h.Lang(ctx), "assistant-role_pipeline.err_no_runner")
+	}
+	return HandoffStageWithKey(context.WithoutCancel(ctx), h, todoID, p, p.Current, key)
 }
 
 // ApplyPipelineReceipt applies one stage receipt with compare-and-set retries and releases superseded seats.

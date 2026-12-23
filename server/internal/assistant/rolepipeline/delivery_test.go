@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,6 +17,7 @@ import (
 
 type deliveryFixture struct {
 	*testCASStore
+	mu              sync.Mutex
 	onLink          func()
 	call            func(string, any, any) error
 	links, releases int
@@ -36,14 +38,19 @@ func (h *deliveryFixture) CheckRecovered(context.Context, assistantwire.RolePipe
 	return h.recoveryErr
 }
 func (h *deliveryFixture) Link(context.Context, assistantwire.RolePipelineStageSession) error {
+	h.mu.Lock()
 	h.links++
-	if h.onLink != nil {
-		h.onLink()
+	onLink := h.onLink
+	h.mu.Unlock()
+	if onLink != nil {
+		onLink()
 	}
 	return h.linkErr
 }
 func (h *deliveryFixture) Release(context.Context, assistantwire.RolePipelineMachineID, assistantwire.RolePipelineSessionID) {
+	h.mu.Lock()
 	h.releases++
+	h.mu.Unlock()
 }
 func (h *deliveryFixture) Logf(string, ...any) {}
 

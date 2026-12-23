@@ -201,7 +201,11 @@ func PollTurn(ctx context.Context, h PersonalHost, now time.Time) {
 
 // HotSwapPersonal retires the live turn of a personal stage whose role changed, keeping the chosen executor and
 // its conversation: the owner sends again instead of the linked terminal receiving the stage.
-func HotSwapPersonal(p *assistantwire.RolePipeline, idx int, from assistantwire.CollaborationRoleSlug, in assistantwire.RolePipelineHotSwapRequest, now time.Time) error {
+func HotSwapPersonal(p *assistantwire.RolePipeline, idx int, from assistantwire.CollaborationRoleSlug, in assistantwire.RolePipelineHotSwapRequest, now time.Time, keys ...string) error {
+	key := ""
+	if len(keys) > 0 {
+		key = keys[0]
+	}
 	stage := &p.Stages[idx]
 	if idx != p.Current || p.PersonalTurn == nil || in.Launcher != "" || in.Runtime != "" || in.Model != "" {
 		return fmt.Errorf("%w: cannot override the personal Agent runtime", ErrInvalid)
@@ -214,7 +218,7 @@ func HotSwapPersonal(p *assistantwire.RolePipeline, idx int, from assistantwire.
 	}
 	p.PersonalTurn = &assistantwire.RolePersonalTurn{}
 	p.HotSwaps = append(p.HotSwaps, assistantwire.RolePipelineHotSwap{StageIndex: idx, FromRole: from, ToRole: in.Role, At: now,
-		Reason: textfmt.Clip(strings.TrimSpace(in.Reason), 300)})
+		Reason: textfmt.Clip(strings.TrimSpace(in.Reason), 300), RequestKey: key})
 	if len(p.HotSwaps) > 20 {
 		p.HotSwaps = p.HotSwaps[len(p.HotSwaps)-20:]
 	}

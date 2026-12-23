@@ -7,6 +7,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/textfmt"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
@@ -43,12 +44,22 @@ func delivering(p *assistantwire.RolePipeline) bool {
 
 // ClaimDelivery fences concurrent dispatchers before the node sees any work.
 func ClaimDelivery(ctx context.Context, h DeliveryHost, p *assistantwire.RolePipeline, target assistantwire.RolePipelineStageSession, previous assistantwire.RolePipelineSessionID, now time.Time) (*assistantwire.RolePipeline, error) {
+	return ClaimDeliveryWithKey(ctx, h, p, target, previous, "", now)
+}
+
+// ClaimDeliveryWithKey fences concurrent dispatchers using a caller-chosen stable idempotency key (empty generates
+// one), so a recovered handoff reuses the same node-side deduplication key instead of sending under a new one.
+func ClaimDeliveryWithKey(ctx context.Context, h DeliveryHost, p *assistantwire.RolePipeline, target assistantwire.RolePipelineStageSession, previous assistantwire.RolePipelineSessionID, key string, now time.Time) (*assistantwire.RolePipeline, error) {
 	if !h.On(ctx) || !delivering(p) || p.Current != target.StageIndex || p.Delivery != nil {
 		return nil, ErrConflict
 	}
 	next := Clone(p)
 	target.At = now
-	next.Delivery = &assistantwire.RoleStageDelivery{Key: proto.NewStartIdempotencyKey(now), PriorState: p.State, Target: target, Previous: previous}
+	deliveryKey := proto.StartIdempotencyKey(textfmt.Clip(textfmt.OneLine(key), 200))
+	if deliveryKey == "" {
+		deliveryKey = proto.NewStartIdempotencyKey(now)
+	}
+	next.Delivery = &assistantwire.RoleStageDelivery{Key: deliveryKey, PriorState: p.State, Target: target, Previous: previous}
 	return h.Save(ctx, next, p.Revision, now)
 }
 
@@ -140,7 +151,13 @@ type RecoveryHost interface {
 // ReconcileDelivery uses read-only receipts on restart and after a lost reply.
 // A missing receipt alone cannot establish that the write never ran.
 func ReconcileDelivery(ctx context.Context, h RecoveryHost, p *assistantwire.RolePipeline, now time.Time) error {
-	if !h.On(ctx) || p == nil || p.Delivery == nil {
+	if !h.On(ctx) || p == nil {
+		return nil
+	}
+	if p.Delivery == nil {
+		if NeedsReceiptWatch(p) {
+			return SelfHealReceiptMissing(ctx, h, p, now)
+		}
 		return nil
 	}
 	op := p.Delivery
@@ -188,7 +205,13 @@ func ReconcileDelivery(ctx context.Context, h RecoveryHost, p *assistantwire.Rol
 
 // SendStage uses the same operation key for sending and later echo lookup.
 func SendStage(ctx context.Context, h DeliveryHost, p *assistantwire.RolePipeline, target assistantwire.RolePipelineStageSession, text string, unknown func(error) bool) error {
-	claimed, err := ClaimDelivery(ctx, h, p, target, "", time.Now())
+	return SendStageWithKey(ctx, h, p, target, text, unknown, "")
+}
+
+// SendStageWithKey sends the stage message under the caller's stable key (empty generates one), so a retried
+// recovery reuses the same client message id the node deduplicates.
+func SendStageWithKey(ctx context.Context, h DeliveryHost, p *assistantwire.RolePipeline, target assistantwire.RolePipelineStageSession, text string, unknown func(error) bool, key string) error {
+	claimed, err := ClaimDeliveryWithKey(ctx, h, p, target, "", key, time.Now())
 	if err != nil {
 		return err
 	}
@@ -227,7 +250,7 @@ func SendClaimedStage(ctx context.Context, h DeliveryHost, op *assistantwire.Rol
 func Outstanding(byTodo map[string]*assistantwire.RolePipeline) map[string]*assistantwire.RolePipeline {
 	var out map[string]*assistantwire.RolePipeline
 	for id, p := range byTodo {
-		if p != nil && p.Delivery != nil {
+		if p != nil && (p.Delivery != nil || NeedsReceiptWatch(p) || hasPendingRecovery(p)) {
 			if out == nil {
 				out = map[string]*assistantwire.RolePipeline{}
 			}

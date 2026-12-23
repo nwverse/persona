@@ -80,6 +80,7 @@ func EnterParallelStage(p *assistantwire.RolePipeline, index int) bool {
 		seats[i].Head = head
 	}
 	st.VerifySeats = seats
+	st.VerifyGeneration++
 	return true
 }
 
@@ -508,6 +509,9 @@ func sameStageRound(p, current *assistantwire.RolePipeline) bool {
 
 func sameParallelSeat(p, current *assistantwire.RolePipeline, role assistantwire.CollaborationRoleSlug) bool {
 	if !sameStageRound(p, current) || !ParallelStageActive(current, p.Current) || LastProducedHead(p) != LastProducedHead(current) {
+		return false
+	}
+	if p.Stages[p.Current].VerifyGeneration != current.Stages[current.Current].VerifyGeneration {
 		return false
 	}
 	if role == "" {

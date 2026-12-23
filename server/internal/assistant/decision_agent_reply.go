@@ -213,18 +213,22 @@ func (s *Service) decisionReplyTurnEnded(ctx context.Context, t Todo, last proto
 }
 
 func (s *Service) handBackAgentDecision(ctx context.Context, id string, a acceptAsk) {
-	if _, _, err := s.updateSupervision(ctx, id, func(v *Supervision) bool {
+	_, changed, err := s.updateSupervision(ctx, id, func(v *Supervision) bool {
 		r := triageLatestReview(v)
 		if v.State != reviewNeedsUser || r == nil || r.At.After(a.AskedAt) || r.Verdict != reviewNeedsUser {
 			return false
 		}
 		v.State = reviewPending
 		return true
-	}); err != nil {
+	})
+	if err != nil {
 		s.logf("task %s: hand handled decision back to supervisor: %v", id, err)
 	}
 	s.askChanged(ctx)
 	s.signalAgentDecisionReply(id, a)
+	if err == nil && changed {
+		resumeRolePipelineAfterUserAction(ctx, s, id, true)
+	}
 }
 
 // keepPriorDecisionReply records a resolved round without posting an owner ask, under the caller's action lock.

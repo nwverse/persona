@@ -58,8 +58,10 @@ func DispatchParallel(ctx context.Context, h ParallelHost, requested *assistantw
 		failParallelSeats(ctx, h, requested, "there is no upstream commit to verify")
 		return
 	}
+	generation := requested.Stages[stageIndex].VerifyGeneration
 	p, _, err := updateRound(ctx, h, now, func(p *assistantwire.RolePipeline) (assistantwire.RolePipelineDecision, bool, error) {
-		if !sameStageRound(requested, p) || !ParallelStageActive(p, stageIndex) || LastProducedHead(p) != head {
+		if !sameStageRound(requested, p) || !ParallelStageActive(p, stageIndex) || LastProducedHead(p) != head ||
+			p.Stages[stageIndex].VerifyGeneration != generation {
 			return assistantwire.RolePipelineDecision{}, false, ErrConflict
 		}
 		if len(p.Stages[stageIndex].VerifySeats) == 0 {
@@ -180,15 +182,17 @@ func ScheduleSeatTimeout(ctx context.Context, h ParallelHost, stageIndex int, p 
 	if !h.On(ctx) {
 		return
 	}
+	ScheduleReceiptNudge(ctx, h, p)
 	deadline, ok := NextSeatDeadline(p, stageIndex, SeatTimeout)
 	if !ok {
 		return
 	}
+	generation := p.Stages[stageIndex].VerifyGeneration
 	if time.Until(deadline) <= 0 {
-		expireVerifySeats(ctx, h, stageIndex, 0)
+		expireVerifySeats(ctx, h, stageIndex, generation, 0)
 		return
 	}
-	time.AfterFunc(time.Until(deadline), func() { expireVerifySeats(context.Background(), h, stageIndex, 0) })
+	time.AfterFunc(time.Until(deadline), func() { expireVerifySeats(context.Background(), h, stageIndex, generation, 0) })
 }
 
 func finishParallelRound(ctx context.Context, h ParallelHost, saved *assistantwire.RolePipeline, stageIndex int, decision assistantwire.RolePipelineDecision, now time.Time) {
@@ -204,13 +208,13 @@ func finishParallelRound(ctx context.Context, h ParallelHost, saved *assistantwi
 }
 
 // expireVerifySeats degrades timed-out seats to failed so a stuck seat never blocks the pipeline forever.
-func expireVerifySeats(ctx context.Context, h ParallelHost, stageIndex, attempt int) {
+func expireVerifySeats(ctx context.Context, h ParallelHost, stageIndex, generation, attempt int) {
 	if !h.On(ctx) {
 		return
 	}
 	now := time.Now()
 	saved, decision, err := updateRound(ctx, h, now, func(p *assistantwire.RolePipeline) (assistantwire.RolePipelineDecision, bool, error) {
-		if !ParallelStageActive(p, stageIndex) {
+		if !ParallelStageActive(p, stageIndex) || p.Stages[stageIndex].VerifyGeneration != generation {
 			return assistantwire.RolePipelineDecision{}, false, nil
 		}
 		dec, changed := ExpireSeats(p, now, SeatTimeout)
@@ -220,7 +224,7 @@ func expireVerifySeats(ctx context.Context, h ParallelHost, stageIndex, attempt 
 		if !errors.Is(err, ErrNotFound) {
 			h.Logf("parallel verification stage %d: check seat deadlines: %v", stageIndex, err)
 			if attempt < 2 {
-				time.AfterFunc(time.Minute, func() { expireVerifySeats(context.Background(), h, stageIndex, attempt+1) })
+				time.AfterFunc(time.Minute, func() { expireVerifySeats(context.Background(), h, stageIndex, generation, attempt+1) })
 			}
 		}
 		return
@@ -233,7 +237,8 @@ func failParallelSeats(ctx context.Context, h ParallelHost, requested *assistant
 	stageIndex := requested.Current
 	now := time.Now()
 	saved, decision, err := updateRound(ctx, h, now, func(p *assistantwire.RolePipeline) (assistantwire.RolePipelineDecision, bool, error) {
-		if !sameStageRound(requested, p) || !ParallelStageActive(p, stageIndex) || LastProducedHead(requested) != LastProducedHead(p) {
+		if !sameStageRound(requested, p) || !ParallelStageActive(p, stageIndex) || LastProducedHead(requested) != LastProducedHead(p) ||
+			p.Stages[stageIndex].VerifyGeneration != requested.Stages[stageIndex].VerifyGeneration {
 			return assistantwire.RolePipelineDecision{}, false, ErrConflict
 		}
 		changed := false

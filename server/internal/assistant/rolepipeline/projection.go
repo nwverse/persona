@@ -43,7 +43,8 @@ func SummaryOf(p *assistantwire.RolePipeline) *assistantwire.RolePipelineSummary
 			last := p.Reworks[n-1]
 			sentBack[last.FromStage] = true
 			if len(last.Findings) > 0 {
-				reworkFinding = last.Findings[0]
+				// Raw rework findings stay in technical_detail; compact rows receive only a safe human finding.
+				reworkFinding = publicFinding(last.Findings[0])
 			}
 		}
 	}
@@ -98,7 +99,8 @@ func SummaryOf(p *assistantwire.RolePipeline) *assistantwire.RolePipelineSummary
 	lastFinding := reworkFinding
 	if n := len(p.Attempts); n > 0 && p.State == assistantwire.RolePipelineNeedsUser {
 		if last := p.Attempts[n-1]; last.Kind == assistantwire.RoleReceiptBlocked && last.StageIndex == p.Current && last.Summary != "" {
-			lastFinding = textfmt.ClipRunes(textfmt.OneLine(last.Summary), 200)
+			// Raw paths and launch commands stay in technical_detail; compact rows only receive a safe finding.
+			lastFinding = publicFinding(last.Summary)
 		}
 	}
 	var lastSwap *assistantwire.RolePipelineSummarySwap
@@ -110,6 +112,7 @@ func SummaryOf(p *assistantwire.RolePipeline) *assistantwire.RolePipelineSummary
 		ReworkRounds: p.ReworkRounds, MaxReworkRounds: p.MaxReworkRounds, Stages: stages,
 		LastHead: lastHead, LastArtifact: lastArtifact, LastFinding: lastFinding, LastSwap: lastSwap,
 		UpdatedAt: p.UpdatedAt}
+	applyAttention(sum, p, TaskFacts{})
 	NormalizeSummarySeats(sum)
 	return sum
 }
@@ -358,7 +361,7 @@ func BlocksReview(p *assistantwire.RolePipeline) (bool, string) {
 	if p.Current >= 0 && p.Current < len(p.Stages) {
 		stage = fmt.Sprintf("stage %d (%s)", p.Current+1, p.Stages[p.Current].Role)
 	}
-	return true, "Collaboration pipeline: " + stage + " has not passed its contract yet; it is not ready for task_review."
+	return true, "Collaboration pipeline: " + stage + " still needs to report its result before the work is ready for review."
 }
 
 // BindStageSession records the Agent a stage was started on. A second bind for the same stage/session is a no-op.
@@ -372,6 +375,9 @@ func BindStageSession(p *assistantwire.RolePipeline, session assistantwire.RoleP
 	}
 	session.Model, session.At = cmpOr(session.Model, p.Stages[session.StageIndex].Model), now
 	p.StageSessions = append(p.StageSessions, session)
+	if session.StageIndex == p.Current {
+		p.ReceiptNudge = nil
+	}
 	return true
 }
 
@@ -402,7 +408,7 @@ func SyncTaskReviewWithChecks(p *assistantwire.RolePipeline, verdict, note strin
 // SyncTaskReviewWithRequest is SyncTaskReviewWithChecks with an idempotency key for the caller's operation. When the
 // latest recorded rework already carries the same key, the request is treated as applied without adding a round.
 func SyncTaskReviewWithRequest(p *assistantwire.RolePipeline, verdict, note string, checks []assistantwire.ReviewCheck, requestKey string, now time.Time) TaskReviewSync {
-	if p == nil || p.State == assistantwire.RolePipelineCancelled {
+	if p == nil || !p.ArchivedAt.IsZero() || (p.State == assistantwire.RolePipelineCancelled && verdict != TaskReviewReopened) {
 		return TaskReviewSync{}
 	}
 	if verdict == "rework" && requestKey != "" {
@@ -414,6 +420,8 @@ func SyncTaskReviewWithRequest(p *assistantwire.RolePipeline, verdict, note stri
 	}
 	switch verdict {
 	case "accepted":
+		p.HandedOffToSupervisor, p.HandoffPriorState, p.HandoffNote, p.Supervisor, p.HandoffNotifiedAt = false, "", "", "", time.Time{}
+		p.ReceiptNudge = nil
 		if p.State == assistantwire.RolePipelinePendingReview && FinalPassed(p) {
 			p.PersonalTurn = nil
 			p.State = assistantwire.RolePipelineCompleted
@@ -431,10 +439,47 @@ func SyncTaskReviewWithRequest(p *assistantwire.RolePipeline, verdict, note stri
 		return TaskReviewSync{}
 	case "cancelled":
 		p.PersonalTurn = nil
+		p.ReceiptNudge = nil
+		p.HandedOffToSupervisor, p.HandoffPriorState, p.HandoffNote, p.Supervisor, p.HandoffNotifiedAt = false, "", "", "", time.Time{}
 		p.State = assistantwire.RolePipelineCancelled
 		p.ClosedReason, p.ClosedAt = assistantwire.RolePipelineClosedTaskCancelled, now
 		p.UpdatedAt = now
 		return TaskReviewSync{Changed: true}
+	case TaskReviewStartFailed:
+		if p.State == assistantwire.RolePipelineCompleted || p.State == assistantwire.RolePipelineCancelled {
+			return TaskReviewSync{}
+		}
+		changed := p.Delivery != nil || p.PersonalTurn != nil || p.ReceiptNudge != nil || p.HandedOffToSupervisor || !p.HandoffNotifiedAt.IsZero()
+		p.Delivery, p.PersonalTurn, p.ReceiptNudge = nil, nil, nil
+		p.HandedOffToSupervisor, p.HandoffPriorState, p.HandoffNote, p.Supervisor, p.HandoffNotifiedAt = false, "", "", "", time.Time{}
+		if p.State == assistantwire.RolePipelineNeedsUser || p.State == assistantwire.RolePipelineReady {
+			p.State = stageActiveState(p)
+			changed = true
+		}
+		if changed {
+			p.UpdatedAt = now
+		}
+		return TaskReviewSync{Changed: changed}
+	case TaskReviewReopened:
+		if p.Delivery != nil || !p.ArchivedAt.IsZero() {
+			return TaskReviewSync{}
+		}
+		p.ReceiptNudge = nil
+		p.HandedOffToSupervisor, p.HandoffPriorState, p.HandoffNote, p.Supervisor, p.HandoffNotifiedAt = false, "", "", "", time.Time{}
+		p.ClosedReason, p.ClosedAt, p.CancelKey = "", time.Time{}, ""
+		p.State = stageActiveState(p)
+		p.UpdatedAt = now
+		return TaskReviewSync{Changed: true, Dispatch: true}
+	case TaskReviewCompleted:
+		if CloseForTask(p, assistantwire.RolePipelineClosedTaskCompleted, now) {
+			return TaskReviewSync{Changed: true}
+		}
+		return TaskReviewSync{}
+	case TaskReviewSuperseded:
+		if CloseForTask(p, assistantwire.RolePipelineClosedTaskSuperseded, now) {
+			return TaskReviewSync{Changed: true}
+		}
+		return TaskReviewSync{}
 	case TaskReviewParked:
 		// Parking is a temporary task-side external wait; preserve the pipeline document, stages and receipts.
 		return TaskReviewSync{}

@@ -8,6 +8,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/livesnapshot"
 	"github.com/nwverse/persona/server/internal/assistant/usagelimit"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -20,6 +21,13 @@ type taskFacts struct {
 	StartFailed bool
 	Waiting     bool
 	TakenOver   bool
+	// Superseded says a failed start was superseded by a related completed task; Closed says the task closed for
+	// good (done or cancelled, not a failed start still waiting on the owner). Both are terminal task facts and
+	// take precedence over StartFailed so a closed or superseded pipeline never keeps presenting as failed.
+	Superseded bool
+	Closed     bool
+	// Lang is the caller's locale for the plain-language reason in the projected summary.
+	Lang string
 	// DecisionOpen says a real user decision card/ask is open for the task. It shares the source of the task's
 	// "Needs you" state: an open ask or a supervisor review in needs_user on an open task.
 	DecisionOpen bool
@@ -27,9 +35,56 @@ type taskFacts struct {
 	Reworking bool
 	// SessionActive says a session bound to the pipeline's current stage is actively working now.
 	SessionActive bool
+	// OwnerHeld says the owner answered a decision with "not what I asked"; automatic follow-ups stay stopped until
+	// the supervisor releases the hold.
+	OwnerHeld bool
+	// SupervisorSession is the task's real supervisor conversation, so a projected supervisor handler names it.
+	SupervisorSession string
+	// TechnicalDetail is raw task-side diagnostic text kept only for the folded technical-details view.
+	TechnicalDetail string
+}
+
+// handedOffActive reports whether a supervisor handoff has actually been notified and is in force.
+func handedOffActive(p *assistantwire.RolePipeline) bool {
+	return p != nil && p.HandedOffToSupervisor && p.Supervisor != "" && !p.HandoffNotifiedAt.IsZero()
+}
+
+// handoffClaimed reports whether a supervisor handoff was recorded, notified or still pending notification.
+func handoffClaimed(p *assistantwire.RolePipeline) bool {
+	return p != nil && p.HandedOffToSupervisor && p.Supervisor != ""
 }
 
 type TaskFacts = taskFacts
+
+// TaskFactInput is the root package's raw task facts, normalized by TaskFactsFrom.
+type TaskFactInput struct {
+	Done, Cancelled, StartFailed, Waiting, TakenOver, Closed, OwnerHeld bool
+	SupNeedsUser, SupUserCheck, SupRework, SupParked                    bool
+	Hidden, HasAsk                                                      bool
+	AskOutcome, Lang, SupervisorSession, TechnicalDetail                string
+}
+
+// TaskFactsFrom normalizes raw task facts into the projected TaskFacts.
+func TaskFactsFrom(in TaskFactInput) TaskFacts {
+	var ask *assistantwire.TodoDecisionAsk
+	if in.HasAsk {
+		ask = &assistantwire.TodoDecisionAsk{Outcome: in.AskOutcome}
+	}
+	return TaskFacts{Done: in.Done, Cancelled: in.Cancelled, StartFailed: in.StartFailed, Waiting: in.Waiting,
+		TakenOver: in.TakenOver, Closed: in.Closed, Superseded: false, Lang: in.Lang, DecisionOpen: OpenDecision(in.Done, in.Hidden, in.SupNeedsUser, in.SupUserCheck, ask),
+		Reworking: in.SupRework, OwnerHeld: in.OwnerHeld, SupervisorSession: in.SupervisorSession, TechnicalDetail: in.TechnicalDetail}
+}
+
+// OutcomeOf returns get(*v) or "" for a nil pointer.
+func OutcomeOf[T any](v *T, get func(T) string) string {
+	if v == nil {
+		return ""
+	}
+	return get(*v)
+}
+
+// FactsBlockAuto reports whether task facts exclude automatic receipt nudging or resume.
+func FactsBlockAuto(f TaskFacts) bool { return factsBlockAuto(f) }
 
 // ObservesLive reports whether a live session can refine the pipeline's effective state: only an active stage that
 // is not waiting on a handoff claim has a bound worker whose turn can stop without a receipt.
@@ -101,18 +156,24 @@ func matchedStageSessions(p *assistantwire.RolePipeline, sessions []proto.Sessio
 }
 
 // HasActiveSession reports whether any session bound to the current stage is actively working now, even when the
-// stored document is in needs_user and ObserveSessions therefore does not classify it.
+// stored document is in needs_user and ObserveSessions therefore does not classify it. Only a session genuinely
+// executing a turn counts: a session waiting for the user (needs_you) or for an interaction is not working and must
+// never clear a blocked decision state.
 func HasActiveSession(p *assistantwire.RolePipeline, sessions []proto.Session, now time.Time) bool {
 	for _, c := range matchedStageSessions(p, sessions) {
-		if sessionActive(c) && !usagelimit.Waiting(c, now) && c.TurnError == "" {
+		if sessionWorking(c) && !usagelimit.Waiting(c, now) && c.TurnError == "" {
 			return true
 		}
 	}
 	return false
 }
 
+func sessionWorking(c proto.Session) bool {
+	return c.State == proto.StateWorking && c.PendingInteractions == 0 && !livesnapshot.AgentWaits(c)
+}
+
 func sessionActive(c proto.Session) bool {
-	return c.State == proto.StateWorking || c.State == proto.StateNeedsYou || c.PendingInteractions > 0 || livesnapshot.AgentWaits(c)
+	return sessionWorking(c) || c.State == proto.StateNeedsYou || c.PendingInteractions > 0 || livesnapshot.AgentWaits(c)
 }
 
 // EffectiveState fuses the stored pipeline state with task facts and an observed bound-session state. A completed
@@ -133,21 +194,39 @@ func EffectiveState(p *assistantwire.RolePipeline, facts TaskFacts, observed ass
 		return assistantwire.RolePipelineEffectiveStateClosed
 	}
 	if p.State == assistantwire.RolePipelineCancelled {
-		if p.ClosedReason != "" {
+		if p.ClosedReason != "" || facts.Done || facts.Cancelled || facts.TakenOver || facts.Superseded || facts.Closed {
 			return assistantwire.RolePipelineEffectiveStateClosed
 		}
 		return assistantwire.RolePipelineEffectiveStateCancelled
 	}
 	switch {
+	case facts.Done || facts.Cancelled || facts.TakenOver || facts.Superseded || facts.Closed:
+		return assistantwire.RolePipelineEffectiveStateClosed
 	case facts.StartFailed:
 		return assistantwire.RolePipelineEffectiveStateFailed
-	case facts.Done || facts.Cancelled || facts.TakenOver:
-		return assistantwire.RolePipelineEffectiveStateClosed
 	case facts.Waiting:
 		return assistantwire.RolePipelineEffectiveStateTaskWaiting
+	case facts.DecisionOpen:
+		// A real open owner decision takes precedence over any stored state, supervisor handoff or live session
+		// observation: the owner must act before the pipeline can continue.
+		return assistantwire.RolePipelineEffectiveStateNeedsUser
+	case p.HandedOffToSupervisor:
+		if !handedOffActive(p) {
+			return assistantwire.RolePipelineEffectiveStateBlocked
+		}
+		if p.State == assistantwire.RolePipelinePendingReview {
+			return assistantwire.RolePipelineEffectiveStatePendingReview
+		}
+		if stageActiveState(p) == assistantwire.RolePipelineStateRework {
+			return assistantwire.RolePipelineEffectiveStateRework
+		}
+		return assistantwire.RolePipelineEffectiveStateRunning
 	case p.State == assistantwire.RolePipelineNeedsUser:
 		if facts.DecisionOpen {
 			return assistantwire.RolePipelineEffectiveStateNeedsUser
+		}
+		if facts.OwnerHeld {
+			return assistantwire.RolePipelineEffectiveStateBlocked
 		}
 		if facts.SessionActive {
 			if facts.Reworking {
@@ -200,8 +279,14 @@ func SummaryWithFacts(p *assistantwire.RolePipeline, agents []proto.Session, now
 	if sum == nil {
 		return nil
 	}
+	priorReason := sum.HumanReason
 	facts.SessionActive = HasActiveSession(p, agents, now)
 	sum.EffectiveState = EffectiveState(p, facts, ObserveSessions(p, agents, now))
+	applyAttention(sum, p, facts)
+	if sum.LastFinding == priorReason && priorReason != "" {
+		// The plain-language reason replaced a default-language fallback: keep last_finding localized too.
+		sum.LastFinding = sum.HumanReason
+	}
 	NormalizeSummarySeats(sum)
 	return sum
 }
@@ -217,6 +302,11 @@ func CloneSummary(sum *assistantwire.RolePipelineSummary) *assistantwire.RolePip
 		swap := *sum.LastSwap
 		out.LastSwap = &swap
 	}
+	if sum.Handler != nil {
+		handler := *sum.Handler
+		out.Handler = &handler
+	}
+	out.SuggestedActions = slices.Clone(sum.SuggestedActions)
 	if len(sum.Stages) > 0 {
 		out.Stages = make([]assistantwire.RolePipelineSummaryStage, len(sum.Stages))
 		for i, st := range sum.Stages {
@@ -231,14 +321,24 @@ func CloneSummary(sum *assistantwire.RolePipelineSummary) *assistantwire.RolePip
 
 // ReconciledSummary returns a copy of sum reconciled against view and wait without mutating sum.
 func ReconciledSummary(sum *assistantwire.RolePipelineSummary, view assistantwire.TodoSummary, wait *assistantwire.TodoWait) *assistantwire.RolePipelineSummary {
+	return ReconciledSummaryIn(sum, view, wait, "")
+}
+
+// ReconciledSummaryIn is ReconciledSummary with the caller's locale for the reconciled plain-language reason.
+func ReconciledSummaryIn(sum *assistantwire.RolePipelineSummary, view assistantwire.TodoSummary, wait *assistantwire.TodoWait, lang string) *assistantwire.RolePipelineSummary {
 	out := CloneSummary(sum)
-	ReconcileProjectedSummary(out, view, wait)
+	ReconcileProjectedSummaryIn(out, view, wait, lang)
 	return out
 }
 
 // ReconcileProjectedSummary aligns a hydrated pipeline summary with the task's final To-dos view and wait projection
 // so PR gates, prerequisite blockers, or view-level waiting states do not stay masked as needs_user or blocked.
 func ReconcileProjectedSummary(sum *assistantwire.RolePipelineSummary, view assistantwire.TodoSummary, wait *assistantwire.TodoWait) {
+	ReconcileProjectedSummaryIn(sum, view, wait, "")
+}
+
+// ReconcileProjectedSummaryIn is ReconcileProjectedSummary with the caller's locale.
+func ReconcileProjectedSummaryIn(sum *assistantwire.RolePipelineSummary, view assistantwire.TodoSummary, wait *assistantwire.TodoWait, lang string) {
 	if sum == nil {
 		return
 	}
@@ -255,6 +355,14 @@ func ReconcileProjectedSummary(sum *assistantwire.RolePipelineSummary, view assi
 	}
 	if view.Section == assistantwire.TodoListSectionWaiting || (wait != nil && view.Section != assistantwire.TodoListSectionNeedsYou) {
 		sum.EffectiveState = assistantwire.RolePipelineEffectiveStateTaskWaiting
+		no := false
+		sum.AttentionState = assistantwire.RolePipelineAttentionStateAutoProcessing
+		sum.OwnerActionRequired = &no
+		sum.VisibleInDock = &no
+		sum.Handler = &assistantwire.RolePipelineHandler{Kind: assistantwire.RolePipelineHandlerKindExternalWait}
+		sum.SuggestedActions = nil
+		sum.HumanReason = i18n.T(i18n.Lang(lang), "assistant-role_pipeline.reason_task_waiting")
+		sum.LastFinding = sum.HumanReason
 		NormalizeSummarySeats(sum)
 	}
 }
@@ -266,6 +374,8 @@ func CloseForTask(p *assistantwire.RolePipeline, reason string, now time.Time) b
 		return false
 	}
 	p.PersonalTurn = nil
+	p.ReceiptNudge = nil
+	p.HandedOffToSupervisor, p.HandoffPriorState, p.HandoffNote, p.Supervisor, p.HandoffNotifiedAt = false, "", "", "", time.Time{}
 	p.State = assistantwire.RolePipelineCancelled
 	p.ClosedReason = reason
 	p.ClosedAt = now
@@ -297,6 +407,18 @@ const (
 	// TaskReviewClosed is an owner/API closure of the task; TaskReviewTakenOver is a new agent taking it over.
 	TaskReviewClosed    = "closed"
 	TaskReviewTakenOver = "taken_over"
+	// TaskReviewStartFailed records a task whose agent did not start; the pipeline keeps its evidence but drops any
+	// pending handoff or reminder so a retry starts from a clean active state.
+	TaskReviewAccepted    = "accepted"
+	TaskReviewCancelled   = "cancelled"
+	TaskReviewStartFailed = "start_failed"
+	// TaskReviewReopened reopens a failed, completed or closed task: the pipeline returns to its current stage and is
+	// dispatched again.
+	TaskReviewReopened = "reopened"
+	// TaskReviewCompleted closes an active pipeline when the task completed by itself (auto-done).
+	TaskReviewCompleted = "task_completed"
+	// TaskReviewSuperseded closes a failed-start pipeline when a related task finished the same work.
+	TaskReviewSuperseded = "task_superseded"
 )
 
 // attemptPassed reports whether a is a genuine accepted done receipt for stage index in round. A verdict stage must
@@ -525,4 +647,13 @@ func lastAcceptedArtifact(p *assistantwire.RolePipeline) string {
 		}
 	}
 	return ""
+}
+
+// TaskReviewVerdict returns the task_review convergence verdict for a task close: accepted when accepted, cancelled
+// otherwise.
+func TaskReviewVerdict(accepted bool) string {
+	if accepted {
+		return TaskReviewAccepted
+	}
+	return TaskReviewCancelled
 }

@@ -2035,6 +2035,7 @@ func (s *Service) afterReviewClose(ctx context.Context, before Todo, row db.Todo
 		s.evaluateTodoAfterDependents(ctx, id)
 		s.evaluateParentCloseoutForChild(ctx, id)
 	}
+	rolepipeline.SyncTaskReviewByID(ctx, s.rolePipelineManagerHost(), func(id string) bool { _, ok := s.todoNow(id); return ok && row.DoneAt != nil }, id, rolepipeline.TaskReviewVerdict(accepted), row.UpdatedAt)
 }
 
 // pickTaskAgent is the agent of a task that most needs what is sent to it: one waiting for the user, then working,

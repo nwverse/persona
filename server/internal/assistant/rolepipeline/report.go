@@ -51,8 +51,15 @@ func HandleReport(ctx context.Context, h PersonalHost, machine, session, kind, h
 		}
 		return ReportOutcome{}
 	}
-	if p.State != assistantwire.RolePipelineRunning && p.State != assistantwire.RolePipelineStateRework {
+	receiptEscalated := p.State == assistantwire.RolePipelineNeedsUser && p.ReceiptNudge != nil && p.ReceiptNudge.Escalated &&
+		p.ReceiptNudge.StageIndex == p.Current && p.ReceiptNudge.Round == p.ReworkRounds+1
+	if p.State != assistantwire.RolePipelineRunning && p.State != assistantwire.RolePipelineStateRework && !receiptEscalated {
 		return ReportOutcome{}
+	}
+	if receiptEscalated {
+		if facts := taskFactsOf(h, ctx); facts.DecisionOpen || facts.OwnerHeld {
+			return ReportOutcome{}
+		}
 	}
 	if PersonalStage(p) {
 		return ReportOutcome{Handled: true, Refused: true, Note: "This stage is assigned to a personal Agent."}
@@ -73,6 +80,16 @@ func HandleReport(ctx context.Context, h PersonalHost, machine, session, kind, h
 			}
 			if in.SeatRole != "" && !sameParallelSeat(p, cur, in.SeatRole) {
 				return nil, ErrConflict
+			}
+			if cur.State == assistantwire.RolePipelineNeedsUser && cur.ReceiptNudge != nil && cur.ReceiptNudge.Escalated &&
+				cur.ReceiptNudge.StageIndex == cur.Current && cur.ReceiptNudge.Round == cur.ReworkRounds+1 {
+				// A late receipt for a stage that escalated only because its receipt was missing is still accepted.
+				prior := cur.ReceiptNudge.PriorState
+				if prior != assistantwire.RolePipelineRunning && prior != assistantwire.RolePipelineStateRework {
+					prior = stageActiveState(cur)
+				}
+				cur.State = prior
+				cur.ReceiptNudge = nil
 			}
 			return cur, CheckTurn(cur, "")
 		},

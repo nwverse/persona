@@ -253,7 +253,7 @@ func TestPipelineConsistencyLateWorkerCleanup(t *testing.T) {
 	for _, relink := range []bool{false, true} {
 		s := newServiceOn(t, pipelineTestHub(), newPipelineTestStore())
 		todo := roleTestTodo(t, s, "Handoff", "box", "previous", "claude", "/work")
-		host := rolePipelineManagerHost{s}.Delivery(todo.ID)
+		host := s.rolePipelineManagerHost().Delivery(todo.ID)
 		ss := assistantwire.RolePipelineStageSession{MachineID: "box", SessionID: "new", Cwd: "/work", Agent: "claude"}
 		require(t, host.Link(t.Context(), ss) == nil, "link failed")
 		if relink {
