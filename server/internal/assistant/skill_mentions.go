@@ -3,7 +3,10 @@ package assistant
 import (
 	"cmp"
 	"context"
+	"sync"
 
+	"github.com/nwverse/persona/server/internal/assistant/kernel/assembly"
+	"github.com/nwverse/persona/server/internal/assistant/skillimport"
 	"github.com/nwverse/persona/server/internal/assistant/tooltelemetry"
 	"github.com/nwverse/persona/server/internal/assistantskills"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -11,6 +14,21 @@ import (
 )
 
 func (s *Service) skillOwner() string { return cmp.Or(s.id, assistantwire.AssistantID) }
+
+// skillImport makes the stateless import component on each use; its ports read current settings and devices.
+func (s *Service) skillImport() *skillimport.Component {
+	return assembly.NewSkillImport(s, assembly.SkillImportPorts{
+		Ask:                     s.ask,
+		AssistantMachine:        func(ctx context.Context) string { return s.settings(ctx).MachineID },
+		MissingAssistantMachine: s.missingAssistantMachine,
+		AssistantPaths: func(d assistantwire.Device) (string, string) {
+			return s.assistantCwd(d), s.assistantRel()
+		},
+		AssistantID:    func() string { return s.id },
+		ReflectSkill:   s.reflectSkill,
+		SettingsChange: func() sync.Locker { return &s.prefs.change },
+	})
+}
 
 func (s *Service) capabilityInventory() tooltelemetry.Inventory {
 	return tooltelemetry.NewInventory(s.device, s.session, s.assistantCwd, s.isGuest, s.call,

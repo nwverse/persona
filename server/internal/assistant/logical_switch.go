@@ -199,9 +199,6 @@ func (s *Service) conversationExecutionView(machine, id string, row proto.Sessio
 func (s *Service) conversationSwitchBusy(machine, id string, row proto.Session) bool {
 	return s.conversationExecutionView(machine, id, row, false).BusyForSwitch()
 }
-func (s *Service) conversationSwitchBlocked(machine, id string, row proto.Session) bool {
-	return s.conversationExecutionView(machine, id, row, false).SwitchBlocked()
-}
 
 // logicalSwitches is the session side of the book. Mutations use the same epoch
 // and lease fences as direct switches, including a replay after a lost settings write.
@@ -440,7 +437,12 @@ func (s *Service) beginLogicalSwitchWithBinding(ctx context.Context, machine, id
 			return nil, err
 		}
 	}
-	if err = st.BeginConversationSwitch(ctx, machine, id, db.ConversationSwitch{OperationID: p.OperationID, ExpectedEpoch: p.ExpectedEpoch, SourceSegment: a.ID, Request: request, ExpectedPickRevision: p.ExpectedPickRevision}); err != nil {
+	op := db.ConversationSwitch{OperationID: p.OperationID, ExpectedEpoch: p.ExpectedEpoch, SourceSegment: a.ID, Request: request, ExpectedPickRevision: p.ExpectedPickRevision}
+	if c.Switch != nil && p.ExpectedEpoch == c.Epoch && binding == nil && !p.AllowOfflineSource && !p.AutoFreshSegment &&
+		s.logicalHistory().IdleSwitchTarget(ctx, c, s.convswitch()) {
+		op.ReplaceIdleOperation = c.Switch.OperationID
+	}
+	if err = st.BeginConversationSwitch(ctx, machine, id, op); err != nil {
 		if errors.Is(err, db.ErrConversationSwitchBusy) {
 			return nil, logicalRefusal(ctx, "busy")
 		}

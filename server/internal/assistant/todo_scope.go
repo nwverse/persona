@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
+	taskview "github.com/nwverse/persona/server/internal/assistant/task/projection"
 	"github.com/nwverse/persona/server/internal/assistant/todo/timeline/timelinewire"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -27,7 +28,7 @@ import (
 // events wait, its routes answer 503 to be tried again and the list leaves it out marked partial, so an extension that
 // mirrors the to-dos does not take it for one deleted (#12216); a store that cannot tell answers 503. A to-do is
 // hidden with any of its steps, whose asks and line its row's view carries, and with any to-do on its brief, whose log
-// and lineage its row carries, so every row an extension is shown is a device's, byte for byte; the list's counts are
+// and lineage its row carries, so every row an extension is shown is a device's but for what forExtension leaves out; the list's counts are
 // a device's. Nor can an extension take a run in the space, or one off a to-do it is not shown, onto one of its own
 // (todoTakeRefused), and what told a to-do's history stays: a link keeps a directory in the space
 // (writeTodoAgentLink), and a space's unlink, move or void releases such a link rather than delete it, in the same
@@ -387,6 +388,7 @@ func (s *Service) extensionRows(ctx context.Context, list []listedTodo, p todoPr
 		ids[i] = list[i].ID
 	}
 	verdicts, storeErr := s.todoVerdictsReadFor(ctx, ids, nil, read, func(p TrackPolicy) bool { return p.HideFromExtensions })
+	names := s.namesShown(ctx, func(id string) bool { v, decided := verdicts[id]; return decided && v == todoShown })
 	out := make([]listedTodo, 0, len(list))
 	for _, t := range list {
 		switch v, decided := verdicts[t.ID]; {
@@ -394,20 +396,95 @@ func (s *Service) extensionRows(ctx context.Context, list []listedTodo, p todoPr
 		case v == todoUntold:
 			partial = true
 		default:
-			t.DecisionLater = nil
-			t.EffectiveDirectionID, t.EffectiveDirectionName = "", "" // extensions never receive the owner's direction topology
-			if t.Ask != nil {
-				ask := *t.Ask            // copy: Ask is a pointer into the shared read snapshot
-				ask.AskConversation = "" // web-only home hint; extensions keep the ask itself, not the owner's session id
-				t.Ask = &ask
-			}
-			out = append(out, t)
+			out = append(out, t.forExtension(names))
 		}
 	}
 	if partial && storeErr != nil {
 		return nil, false, storeErr
 	}
 	return out, partial, nil
+}
+
+// forExtension is row t as an extension's token is shown it: without the owner's deferral and direction topology, and
+// naming the other to-dos n lets it name.
+func (t listedTodo) forExtension(n taskview.Names) listedTodo {
+	t.Todo, t.DecisionLater = t.Todo.naming(n), nil
+	t.EffectiveDirectionID, t.EffectiveDirectionName = "", ""
+	t.View, t.Wait, t.PrimaryWait = n.Row(t.View, t.Wait, t.PrimaryWait)
+	t.Prerequisites, t.ActiveBlockers = n.Prerequisites(t.Prerequisites), n.Blockers(t.ActiveBlockers)
+	t.PrerequisiteBlockers = n.List(t.PrerequisiteBlockers)
+	if t.Ask != nil {
+		ask := *t.Ask            // copy: Ask is a pointer into the shared read snapshot
+		ask.AskConversation = "" // web-only home hint; extensions keep the ask itself, not the owner's session id
+		t.Ask = &ask
+	}
+	return t
+}
+
+// naming is t naming the other to-dos n lets it name.
+func (t Todo) naming(n taskview.Names) Todo {
+	n.Keep(&t.PartOf, &t.SplitFrom, &t.CoveredBy)
+	n.Merged(&t.MergedInto, &t.DoneReason, &t.CancelledReason)
+	t.After, t.WaitState, t.Brief = n.List(t.After), n.RuntimeWait(t.WaitState), t.Brief.naming(n)
+	if t.Supervision == nil {
+		return t
+	}
+	v := *t.Supervision
+	v.Reviews, v.Investigation = slices.Clone(v.Reviews), v.Investigation.clone()
+	if v.Parked != nil && v.Parked.Handoff != nil {
+		p, to := *v.Parked, *v.Parked.Handoff
+		n.Titled(&to.TodoID, &to.Title)
+		p.Handoff, v.Parked = &to, &p
+	}
+	for i := range v.Reviews {
+		n.Keep(&v.Reviews[i].FollowUpTodoID)
+		if h := v.Reviews[i].Handoff; h != nil {
+			cp := *h
+			n.Titled(&cp.Target.TodoID, &cp.Target.Title)
+			v.Reviews[i].Handoff = &cp
+		}
+	}
+	if v.Investigation != nil {
+		for i := range v.Investigation.Items {
+			d := &v.Investigation.Items[i].Disposition
+			n.Keep(&d.FollowUp, &d.NeedsUser)
+			d.FollowUps = n.List(d.FollowUps)
+			maps.DeleteFunc(v.Investigation.Items[i].OwnerAbandonments, func(id string, _ db.TodoDecisionRow) bool { return n.Hides(id) })
+		}
+	}
+	t.Supervision = &v
+	return t
+}
+
+// naming is b without the tasks it was told apart from that n does not let it name.
+func (b *TaskBrief) naming(n taskview.Names) *TaskBrief {
+	if b == nil || !slices.ContainsFunc(b.DistinctFrom, func(d TaskDistinctFrom) bool { return n.Hides(d.TodoID) }) {
+		return b
+	}
+	cp := *b
+	cp.DistinctFrom = slices.DeleteFunc(slices.Clone(b.DistinctFrom), func(d TaskDistinctFrom) bool { return n.Hides(d.TodoID) })
+	return &cp
+}
+
+// namesShown is what a row may say of other to-dos to a reader who is shown those shown says.
+func (s *Service) namesShown(ctx context.Context, shown func(id string) bool) taskview.Names {
+	return taskview.NamesShown(shown, i18n.T(s.lang(ctx), "assistant-tasks.linked_task"))
+}
+
+// extensionNames is namesShown of an extension's token for the to-dos visit names, judged in one read.
+func (s *Service) extensionNames(ctx context.Context, visit func(taskview.Names)) taskview.Names {
+	var ids []string
+	visit(s.namesShown(ctx, func(id string) bool { ids = append(ids, id); return true }))
+	hidden := s.todosHidden(ctx, ids, nil)
+	return s.namesShown(ctx, func(id string) bool { return !hidden[id] })
+}
+
+// writtenTodo is to-do t as the reply of a write by r's caller carries it.
+func (s *Service) writtenTodo(r *http.Request, t Todo) Todo {
+	if r.Header.Get(RoleHeader) != roleExtension {
+		return t
+	}
+	return t.naming(s.extensionNames(r.Context(), func(n taskview.Names) { t.naming(n) }))
 }
 
 // writeTodoScopeRefusal writes an extension's refusal for a non-shown to-do verdict and reports whether it wrote one.
