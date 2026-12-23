@@ -22,6 +22,7 @@ import { catalogSnapshot, subscribeCatalogs, t } from "../../i18n";
 
 export const PERMISSION_CHIP_BASE = "touch-hit flex h-[30px] min-w-0 max-w-full shrink items-center gap-1 rounded-full border border-transparent px-2.5 text-[13px] leading-none whitespace-nowrap transition-colors duration-150 hover:border-line-strong hover:bg-hover aria-expanded:border-line-strong aria-expanded:bg-hover focus-visible:rounded-full! @max-[300px]/composer:px-2";
 import { applyModes, preloadModeWrites, useModeSet } from "./SessionDialogs";
+import { whenIdle } from "../../ui/stream/idle";
 
 const PLAN = "plan";
 
@@ -100,6 +101,8 @@ export const PermissionPicker = memo(function PermissionPicker({ session, assist
   useEffect(() => {
     if (menu.anchor) preloadModeWrites();
   }, [menu.anchor]);
+  // and once the page is idle, so a first change (the Plan toggle has no menu to open) rarely waits for the code
+  useEffect(() => whenIdle(preloadModeWrites, 5000), []);
   const key = `${session.machine_id}/${session.session_id}`;
   useEffect(() => unavailable ? undefined : onPermissionPicker(key, () => {
     setAll(true);
@@ -195,7 +198,7 @@ export function usePlanMode(session: Session | undefined, assistant?: boolean): 
     if (!s) return;
     const to = s.permission_mode === PLAN ? leavePlanTo(s, beforePlan.get(`${s.machine_id}/${s.session_id}`), assistant) : PLAN;
     // into Plan mode from a Full access the agent can't come back to asks first, as the picker's row does
-    const apply = () => void applyModes(() => latest.current ?? s, { permission_mode: to });
+    const apply = () => void applyModes(() => latest.current ?? s, { permission_mode: to }, { permission_mode: s.permission_mode });
     if (modeConfirmation(s, to, assistant) !== "leave") return apply();
     const verb = t("chat-sessiondialogs.leave_bypass_confirm", { mode: modeTitle(to) });
     void askConfirm({ title: verb, message: t("chat-sessiondialogs.leave_bypass_detail"), confirmLabel: verb }).then((ok) => {
