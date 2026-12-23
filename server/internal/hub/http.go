@@ -159,6 +159,7 @@ func (h *Hub) registerAPIRoutes(api *http.ServeMux) {
 	push.RegisterWebPushRoutes(api, h.webPushDeps())
 	register(h.live.routes, h.metricsRoutesRelayed, h.lockTestRoutes)
 	register(h.assistantRoutes, h.readSettingsRoutes, h.pinRoutes, h.notifyRoutes, h.pushGradingRoutes, h.accountLanguageRoutes, h.fleetAutonomyRoutes)
+	httpauth.RegisterDevicePrefRoutes(api, devicePrefsHubHost{h})
 	personas.RegisterRoutes(api, h.personaDeps())
 	register(h.lookRoutes)
 	lookupload.RegisterRoutes(api, h.lookUploadDeps())
@@ -2697,6 +2698,7 @@ func (h *Hub) onClientMessage(ctx context.Context, c *client, data []byte) {
 			m.watcherJoined(msg.SessionID)
 			h.fleetClientsChanged()
 		}
+		h.sendLiveText(c, m.cfg.ID, msg.SessionID)
 		m.replayLiveTools(c, msg.SessionID)
 		// Watch setup can wait for the node and must leave the socket reader free.
 		go func() {
@@ -2849,9 +2851,6 @@ func (h *Hub) sendBacklog(ctx context.Context, c *client, m *Machine, sid string
 			}
 		}
 		if !more {
-			if !res.Stale() {
-				h.sendLiveText(c, m.cfg.ID, sid)
-			}
 			return
 		}
 		after = nextAfter

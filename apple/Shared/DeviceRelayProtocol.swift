@@ -98,7 +98,7 @@ nonisolated enum DeviceRelayJSON: Sendable, Equatable {
             var fields: [String: DeviceRelayJSON] = [:]
             while true {
                 skipWhitespace()
-                guard bytes[index] == 0x22 else { throw ParseError.malformed }
+                guard !isAtEnd, bytes[index] == 0x22 else { throw ParseError.malformed }
                 let key = try parseString()
                 guard fields[key] == nil else { throw ParseError.duplicateField }
                 skipWhitespace()
@@ -198,26 +198,46 @@ nonisolated enum DeviceRelayJSON: Sendable, Equatable {
 }
 
 nonisolated enum DeviceRelayTime {
-    // Made once (docs/apple/performance.md P4); ISO8601DateFormatter is safe to use from any thread, as JSONValue's are.
-    nonisolated(unsafe) private static let fractional: ISO8601DateFormatter = {
-        let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-        return f
+    nonisolated(unsafe) private static let wholeSecondFormatter: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter
     }()
 
-    nonisolated(unsafe) private static let plain: ISO8601DateFormatter = {
-        let f = ISO8601DateFormatter()
-        f.formatOptions = [.withInternetDateTime]
-        return f
+    nonisolated(unsafe) private static let fractionalFormatter: ISO8601DateFormatter = {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return formatter
     }()
+
+    nonisolated(unsafe) private static let rfc3339Pattern = try! NSRegularExpression(
+        pattern: #"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?(?:Z|[+-][0-9]{2}:[0-9]{2})$"#
+    )
 
     static func parse(_ text: String) -> Date? {
-        if let date = fractional.date(from: text) { return date }
-        return plain.date(from: text)
+        let fullRange = NSRange(text.startIndex..., in: text)
+        guard let match = rfc3339Pattern.firstMatch(in: text, range: fullRange),
+              NSEqualRanges(match.range, fullRange) else { return nil }
+        guard let dot = text.firstIndex(of: ".") else { return wholeSecondFormatter.date(from: text) }
+
+        // Go's RFC3339Nano writes up to nine fraction digits, while the formatter's fractional-seconds mode is not
+        // guaranteed to accept more than three on every supported OS. Parse the whole second and add the fraction.
+        let digitsStart = text.index(after: dot)
+        guard digitsStart < text.endIndex,
+              let zone = text[digitsStart...].firstIndex(where: { $0 == "Z" || $0 == "+" || $0 == "-" }) else {
+            return nil
+        }
+        let digits = text[digitsStart..<zone]
+        guard (1...9).contains(digits.count), digits.allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
+        let whole = String(text[..<dot]) + String(text[zone...])
+        guard let date = wholeSecondFormatter.date(from: whole) else { return nil }
+        let padded = String(digits).padding(toLength: 9, withPad: "0", startingAt: 0)
+        let nanoseconds = Int(padded) ?? 0
+        return date.addingTimeInterval(Double(nanoseconds) / 1_000_000_000)
     }
 
     static func string(_ date: Date) -> String {
-        fractional.string(from: date)
+        fractionalFormatter.string(from: date)
     }
 }
 
