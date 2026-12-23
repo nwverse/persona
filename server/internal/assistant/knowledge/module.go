@@ -156,6 +156,11 @@ func (c *Component) route(pattern string, fn http.HandlerFunc) {
 	c.kern("knowledge.Component.route").Route(seam.NewRoute(pattern, fn))
 }
 
+func (c *Component) trackForeground() func() {
+	c.kb.foregroundActive.Add(1)
+	return func() { c.kb.foregroundActive.Add(-1) }
+}
+
 // full says whether r came from a device that may do everything (assistantwire.RoleHeader).
 func (c *Component) full(r *http.Request) bool { return c.kern("knowledge.Component.full").Full(r) }
 

@@ -96,10 +96,11 @@ type kbState struct {
 	postsDirty       atomic.Bool                 // posts came in since the post archive's index was written (kb_posts.go)
 	retries          kb.Retries                  // the steps' backoffs, kept across the engines built one after another
 
-	history    kbHistoryShared   // the history import's loop (kbhistory_service.go; the import is the knowledge-history module's)
-	selection  kbSelectionState  // what is brought in and kept (kb_selection.go)
-	organizing kbOrganizingState // the organizing switch and its limits (kb_organizing_settings.go)
-	pacing     kbPacingState     // the rewrite pacing (kb_pacing.go)
+	history          kbHistoryShared   // the history import's loop (kbhistory_service.go; the import is the knowledge-history module's)
+	foregroundActive atomic.Int64      // active foreground KB HTTP/RPC requests for cooperative background yielding
+	selection        kbSelectionState  // what is brought in and kept (kb_selection.go)
+	organizing       kbOrganizingState // the organizing switch and its limits (kb_organizing_settings.go)
+	pacing           kbPacingState     // the rewrite pacing (kb_pacing.go)
 }
 
 // Opened is the open knowledge base and the hub's settings it was opened with.
@@ -302,6 +303,7 @@ func (c *Component) End() {
 
 // closeLocked closes the open knowledge base; c.kb.open is held.
 func (c *Component) closeLocked() {
+	c.kbDisk.stop()
 	k := &c.kb
 	k.cur.Store(nil)
 	if k.store != nil {
@@ -470,6 +472,7 @@ func (c *Component) loop(ctx context.Context) {
 		case !c.host.Hello(ctx).Assistant.Standby:
 			if e, err := c.Get(ctx); err == nil {
 				c.TakeWaiting(e) // turns that came while it could not open, also when another call opened it
+				c.maybeRefreshKBDisk(ctx, e, time.Now())
 				var policy kbPressurePolicy
 				policyKnown := false
 				lanes.startDueAdmitted(func() bool { return c.kbPrepare(ctx, e) }, func(_ *Lane, running int) bool {
