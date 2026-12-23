@@ -50,10 +50,11 @@ afterEach(() => {
 describe("a task that waits before it starts", () => {
   it.each([
     ["another task", { kind: "todo_handoff", waiting_on: "Release verification", handoff_todo_id: "todo_check" }, "task-wait.kind_todo_handoff"],
+    ["something unnamed, as the Core list sends a pull request or a manual check", { kind: "todo_handoff" }, "task-wait.kind_todo_handoff"],
     ["a date", { kind: "date", waiting_on: "2026-12-24" }, "task-wait.kind_date"],
     ["something outside", { kind: "external_event", waiting_on: "The deploy" }, "task-wait.kind_external_event"],
   ] as const)("says it waits on %s, not Starting, with a still mark", async (_what, wait, label) => {
-    const row = await renderRow({ wait });
+    const row = await renderRow({ phase: "waiting", wait });
     expect(status().textContent).toBe(t(label));
     expect(row.querySelector("[data-shape='arc']")).toBeNull();
     expect(host.querySelector("[data-wait-target]")).not.toBeNull();

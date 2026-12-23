@@ -20,28 +20,35 @@ describe("waitNext", () => {
     expect(waitNext(row(), plan({ key: "todo_blockers", reason: "Waiting", claimed: true }), "all")).toBeUndefined();
   });
 
-  it("says Persona is told when a task it is linked to is done, unless the owner turned that off or nobody knows", () => {
-    expect(waitNext(row(), {}, "all")).toBe("told");
+  it("says Persona is told when its plan is here and does not queue it, unless the owner turned that off or nobody knows", () => {
+    expect(waitNext(row(), plan(), "all")).toBe("told");
     expect(waitNext(row(), plan(), "outcomes")).toBe("told");
-    expect(waitNext(row(), {}, "off")).toBeUndefined();
-    expect(waitNext(row(), {}, undefined)).toBeUndefined();
+    expect(waitNext(row(), plan(), "off")).toBeUndefined();
+    expect(waitNext(row(), plan(), undefined)).toBeUndefined();
     // a To-dos row lists its own links
-    expect(waitNext(row({ phase: undefined, prerequisite_blockers: ["check"] }), {}, "all")).toBe("told");
-    expect(waitNext(row({ phase: undefined, prerequisite_blockers: ["other"] }), {}, "all")).toBeUndefined();
-    expect(waitNext(row({ phase: undefined }), {}, "all")).toBeUndefined();
+    expect(waitNext(row({ phase: undefined, prerequisite_blockers: ["check"] }), plan(), "all")).toBe("told");
+    expect(waitNext(row({ phase: undefined, prerequisite_blockers: ["other"] }), plan(), "all")).toBeUndefined();
+    expect(waitNext(row({ phase: undefined }), plan(), "all")).toBeUndefined();
     // … and may carry the phase its Agent reported, which is not the Core one
-    expect(waitNext(row({ view: { section: "waiting", phase: "waiting", reason: "parked" } }), {}, "all")).toBeUndefined();
-    // its own Agent is on it, a plan or a request this page has not loaded may hold it, a wait on nothing named
-    expect(waitNext(row({ agents: [{ machine_id: "m", session_id: "s", linked_at: AT }] }), {}, "all")).toBeUndefined();
-    expect(waitNext(row({ plan_id: "elsewhere" }), {}, "all")).toBeUndefined();
-    expect(waitNext(row({ part_of: "request" }), {}, "all")).toBeUndefined();
-    expect(waitNext(row({ wait: { kind: "todo_handoff" } }), {}, "all")).toBeUndefined();
+    expect(waitNext(row({ view: { section: "waiting", phase: "waiting", reason: "parked" } }), plan(), "all")).toBeUndefined();
+    // its own Agent is on it, or it waits on nothing named
+    expect(waitNext(row({ agents: [{ machine_id: "m", session_id: "s", linked_at: AT }] }), plan(), "all")).toBeUndefined();
+    expect(waitNext(row({ wait: { kind: "todo_handoff" } }), plan(), "all")).toBeUndefined();
+  });
+
+  it("says nothing while the page does not have its plan: that one may start it by itself", () => {
+    // the task list sends no plan_id, so such a row looks like one that has no plan
+    for (const more of [{}, { plan_id: "elsewhere" }, { part_of: "request" }, { phase: undefined, prerequisite_blockers: ["check"] }]) {
+      expect(waitNext(row(more), {}, "all"), JSON.stringify(more)).toBeUndefined();
+    }
   });
 
   it("says a result asked of another task comes back to Persona's review", () => {
     const parked = { supervisor: "main", state: "parked", parked: { reason: "", waiting_on: "todo_handoff", handoff: { todo_id: "check", title: "Release verification", check: "Sign-in works" } } };
     expect(waitNext(row({ supervision: parked }), {}, "all")).toBe("handoff");
     expect(waitNext(row({ supervision: parked, wait: undefined }), {}, "all")).toBe("handoff");
+    // the answer still arrives with supervision messages off, but nobody is asked to look at it
+    expect(waitNext(row({ supervision: parked }), {}, "off")).toBeUndefined();
     expect(waitNext(row({ supervision: { ...parked, parked: { reason: "Later", waiting_on: "date" } } }), {}, "all")).toBeUndefined();
   });
 

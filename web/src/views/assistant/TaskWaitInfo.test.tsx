@@ -12,6 +12,8 @@ import { todoStatusLabel, TODO_STATUS_INFO, type Todo } from "../../lib/todos";
 import { groupParkedTasks, ParkedTaskRows } from "./ParkedTaskRow";
 import { TaskWaitInfo } from "./TaskWaitInfo";
 import { loadPages } from "../../lib/lazy-page";
+import type { TaskSummary } from "../../lib/task-core-wire";
+import { taskSummaryToTodo } from "../../lib/todo-domain-wire";
 
 vi.hoisted(() => {
   globalThis.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} } as unknown as typeof ResizeObserver;
@@ -962,8 +964,8 @@ describe("a wait says only what is known", () => {
   const line = () => text("[data-task-wait-info]").replace(t("task-wait.details"), "").replace(/\s+/g, " ").trim();
   const box = () => host.querySelector<HTMLElement>("[data-wait-details]");
   const rows = () => [...box()!.children].map((row) => row.textContent);
-  const plan = (key: string) => ({ plan: { id: "plan", conversation: "conversation-1", state: "started", created_at: "2026-11-17T11:00:00Z",
-    tasks: [{ title: "Example rollout", prompt: "", machine: "m", cwd: "/demo", todo_id: "wait-1", queue: { key, reason: "Waiting" } }] } }) as unknown as Record<string, TaskPlan>;
+  const plan = (key?: string) => ({ plan: { id: "plan", conversation: "conversation-1", state: "started", created_at: "2026-11-17T11:00:00Z",
+    tasks: [{ title: "Example rollout", prompt: "", machine: "m", cwd: "/demo", todo_id: "wait-1", queue: key ? { key, reason: "Waiting" } : undefined }] } }) as unknown as Record<string, TaskPlan>;
   const know = (todos: Todo[], plans: Record<string, TaskPlan> = {}, mode = "all") => {
     Object.assign(getState(), { todos, assistant: { auto_supervision_mode: mode, conversations: [] } });
     Object.assign(getFeedState(), { plans });
@@ -991,9 +993,17 @@ describe("a wait says only what is known", () => {
     expect(host.querySelectorAll("[data-wait-target-state]")).toHaveLength(1);
     expect(host.querySelector<HTMLAnchorElement>("a[data-wait-target]")!.getAttribute("href")).toContain("todo-check");
 
+    // its plan is here and does not queue it
+    await act(async () => root.unmount());
+    root = createRoot(host);
+    know([other({ phase: "working" })], plan());
+    await draw(prerequisite);
+    await toggle();
+    expect(rows()).toEqual([t("task-wait.target_state", { state: working }), t("task-wait.next_told")]);
+    // a plan the page does not have may start it by itself: only what is known is said
     know([other({ phase: "working" })]);
     await draw(prerequisite, { id: "wait-2" });
-    expect(rows()).toEqual([t("task-wait.target_state", { state: working }), t("task-wait.next_told")]);
+    expect(rows()).toEqual([t("task-wait.target_state", { state: working })]);
     know([], {}, "off");
     await draw({ ...prerequisite, wake_condition: "Check the sign-in screen", since: new Date(NOW - 3600_000).toISOString() }, { id: "wait-3" });
     expect(rows()).toEqual(["Check the sign-in screen", t("task-wait.started", { time: formatDate(NOW - 3600_000, { dateStyle: "medium", timeStyle: "short" }) })]);
@@ -1008,8 +1018,12 @@ describe("a wait says only what is known", () => {
     await show(other({ start_error: "The computer is offline" }));
     expect(state()!.textContent).toBe(TODO_STATUS_INFO.failed.label);
     expect(state()!.className).toContain("text-red");
+    expect(state()!.title).toBe(TODO_STATUS_INFO.failed.label); // it is the first to be cut in a narrow pane
     await show(other({ plan_id: "plan-1" }));
     expect(state()!.textContent).toBe(t("assistant-tasks.status_starting"));
+    // put off to Someday, it keeps its plan and is not being started (#39633)
+    await show(other({ plan_id: "plan-1", view: { phase: "someday", section: "someday", reason: "deferred", rank: 0 } }));
+    expect(state()!.textContent).toBe(TODO_STATUS_INFO.not_started.label);
     // it waits for something itself
     await show(other({ plan_id: "plan-1", wait: { kind: "todo_handoff", waiting_on: "Earlier task" } }));
     expect(state()!.textContent).toBe(t("task-wait.kind_todo_handoff"));
@@ -1019,11 +1033,32 @@ describe("a wait says only what is known", () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it("says who ends a wait the owner marks done", async () => {
-    know([]);
-    await draw({ kind: "external_event", waiting_on: "The venue is booked" }, { active_blockers: [{ id: "b", kind: "manual_wait", target_ref: "The venue is booked", state: "active" }] });
+  /** A task as the Core list sends it, waiting on `blocked_by` and, unnamed, on whatever else holds it. */
+  const listed = (blocked_by?: { id: string; title: string }[]) => taskSummaryToTodo({ id: "wait-1", manager: "", title: "Example rollout",
+    phase: "waiting", updated_at: "2026-11-17T11:00:00Z", wait: { kind: "dependency", blocked_by } } as unknown as TaskSummary);
+
+  it("promises nothing for one of several things it waits for: the list names one of them", async () => {
+    know([], plan("todo_blockers"));
+    const [first, second] = [{ id: "a", title: "Book the venue" }, { id: "b", title: "Print the badges" }];
+    await act(async () => root.render(<TaskWaitInfo todo={listed([first, second])} />));
     await toggle();
-    expect(rows()).toEqual([t("tasks-core.gate_manual_waits")]);
+    expect(line()).toContain("Book the venue");
+    expect(text("[data-wait-next]")).toMatch(/everything it waits for/);
+    await act(async () => root.unmount());
+    root = createRoot(host);
+    know([], plan());
+    await act(async () => root.render(<TaskWaitInfo todo={listed([first, second])} />));
+    await toggle();
+    expect(text("[data-wait-next]")).toBe(t("task-wait.next_told"));
+    expect(text("[data-wait-next]")).toMatch(/everything it waits for/);
+  });
+
+  it("does not call a pull request or a manual check another task: the list says only that something holds it", async () => {
+    know([]);
+    await act(async () => root.render(<TaskWaitInfo todo={listed()} />));
+    expect(text("[data-wait-target]")).toBe(t("task-wait.kind_todo_handoff"));
+    expect(text("[data-wait-target]")).not.toMatch(/another task/);
+    expect(host.querySelector("a[data-wait-target]")).toBeNull();
   });
 
   it("says when a wait with a known start began", async () => {

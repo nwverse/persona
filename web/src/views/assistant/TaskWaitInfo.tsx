@@ -5,7 +5,7 @@ import { tRich } from "../../i18n/rich";
 import { waitSummary } from "../../lib/state-label-more";
 import { parseTodoWaitPRBlocker } from "../../lib/todo-wait-wire";
 import { taskWait } from "../../lib/task-wait-info";
-import { startInFlight, useFeed } from "../../lib/feed";
+import { useFeed } from "../../lib/feed";
 import { sameManager } from "../../lib/manager-choice";
 import { useStore } from "../../lib/store";
 import { waitSource } from "../../lib/task-wait";
@@ -15,8 +15,8 @@ import { href, onLinkClick } from "../../lib/router";
 import type { PRFacts, Todo } from "../../lib/todos";
 import { Button, copyText, cx, Dialog, useNow } from "../../ui/atoms";
 import { Icon } from "../../ui/icons";
-import { taskStateLook } from "./TaskRows";
-import { useTaskLookup, useTaskNow } from "./Tasks";
+import { taskNowLook } from "./TaskRows";
+import { useTaskNow } from "./Tasks";
 
 const TaskWatchInfo = lazyPage(() => import("./TaskWatchInfo").then((m) => m.TaskWatchInfo));
 const ReconnectStartWait = lazyPage(() => import("./ReconnectStartWait").then((m) => m.default));
@@ -48,22 +48,19 @@ function sourceLabel(source: string, todo: Todo): string {
   return url.host + url.pathname;
 }
 
-/** Where the task it waits for is now, in the words of that task's own row; nothing while the page does not have it, as
+/** Where the task it waits for is now, in the words the task lists use for it; nothing while the page does not have it, as
  *  no request is made for it. After a dot on the folded line (`before`), where it gives way to the task's name and, in a
  *  narrow pane, to how long it has waited (`aged`); a sentence of its own in the details. */
 function TargetState({ id, manager, before, aged }: { id: string; manager?: string; before?: ReactNode; aged?: boolean }) {
   const target = useStore((s) => s.todos.find((todo) => todo.id === id && sameManager(todo.manager, manager)));
   const plans = useFeed((s) => s.plans);
-  const lookup = useTaskLookup();
-  const status = useTaskNow(target)?.status;
-  if (!target || !status) return null;
-  const look = taskStateLook(target, status, lookup);
-  const starting = status === "not_started" && target.wait == null && startInFlight(target, plans);
-  const state = starting ? t("assistant-tasks.status_starting") : look.label;
+  const now = useTaskNow(target);
+  if (!target || !now) return null;
+  const { label: state, tone } = taskNowLook(target, now, plans);
   return before
     ? <span className={cx("min-w-12 shrink-[100] items-center gap-x-1.5", aged ? "hidden @md:inline-flex" : "inline-flex")}>
       {before}
-      <span data-wait-target-state className={cx("min-w-0 truncate", look.tone)}>{state}</span>
+      <span data-wait-target-state title={state} className={cx("min-w-0 truncate", tone)}>{state}</span>
     </span>
     : <p data-wait-target-state>{t("task-wait.target_state", { state })}</p>;
 }
@@ -125,7 +122,6 @@ function RecordedWaitInfo({ todo, merges: legacyMerges, expanded }: { todo: Todo
     typeof key === "string" ? [t(`assistant-tasks.pr_blocker_${key === "checks_failing" ? "checks_failed" : key}`)] : []);
   const handoff = info.handoff;
   const next = waitNext(todo, plans, supervision);
-  const byHand = !!todo.wait?.waiting_on && todo.active_blockers?.some((b) => b.kind === "manual_wait" && b.state === "active" && b.target_ref.trim() === todo.wait?.waiting_on);
   // the same manager's: another one may have a task of this id
   const route = handoff && { name: "todos", id: handoff.todo_id, manager: todo.manager } as const;
   const summaryText = todo.wait != null
@@ -179,7 +175,6 @@ function RecordedWaitInfo({ todo, merges: legacyMerges, expanded }: { todo: Todo
         !expanded && "mt-1.5 rounded-md border-l-2 border-line bg-field/45 px-2.5 py-2",
         !expanded && contactURL && "pointer-coarse:mt-6")}>
         {handoff && <TargetState id={handoff.todo_id} manager={todo.manager} />}
-        {byHand && <p data-wait-by-hand>{t("tasks-core.gate_manual_waits")}</p>}
         {next && <p data-wait-next>{t(NEXT[next])}</p>}
         {contactURL ? <a data-wait-contact href={contactURL} target="_blank" rel="noreferrer noopener" className="touch-hit block break-words text-accent-ink hover:underline">
           {contactLabel}
