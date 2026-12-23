@@ -148,28 +148,35 @@ func (n *Node) worktreePrepare(ctx context.Context, kind, workspace, cwd string)
 
 func (n *Node) worktreePrepareBranch(ctx context.Context, in worktreePrepareParams) (proto.WorktreePrepare, error) {
 	prep, err := n.worktreePrepare(ctx, in.Kind, in.WorkspaceID, in.Cwd)
+	prep.WorkspaceReceipts = err == nil
 	if err != nil || in.Branch == "" {
 		return prep, err
 	}
 	return n.localWorkspace().PrepareBranch(ctx, prep, in.Branch, in.AllowUntracked)
 }
 func (n *Node) worktreeCreate(ctx context.Context, kind, workspace, cwd, branch, path, parentWorkspace string, openWorkspace *bool) (proto.WorktreeCreateResult, error) {
+	return n.worktreeCreateFixed(ctx, worktreeCreateParams{Kind: kind, WorkspaceID: workspace, Cwd: cwd, Branch: branch, Path: path, ParentWorkspaceID: parentWorkspace, OpenWorkspace: openWorkspace})
+}
+
+func (n *Node) worktreeCreateFixed(ctx context.Context, in worktreeCreateParams) (proto.WorktreeCreateResult, error) {
 	var res proto.WorktreeCreateResult
-	branch = strings.TrimSpace(branch)
-	if rt, runtime, err := n.worktreeRuntime(ctx, kind); runtime { // an engine runtime makes them (runtimeworkspaces.go)
+	in.Branch = strings.TrimSpace(in.Branch)
+	if rt, runtime, err := n.worktreeRuntime(ctx, in.Kind); runtime {
 		if err != nil {
 			return res, err
 		}
-		if openWorkspace != nil && !*openWorkspace {
+		if in.OpenWorkspace != nil && !*in.OpenWorkspace {
 			return res, errors.New("open_workspace=false is supported only on classic herdr or Orca")
 		}
-		return n.runtimeWorktreeCreate(ctx, rt, workspace, cwd, branch, path, parentWorkspace)
+		return n.localWorkspace().CreateWorktreeOnce(ctx, in, false, func() (proto.WorktreeCreateResult, error) {
+			return n.runtimeWorktreeCreate(ctx, rt, in.WorkspaceID, in.Cwd, in.Branch, in.Path, in.ParentWorkspaceID)
+		})
 	}
-	h, workspace, repo, err := n.repoOfWorkspace(ctx, kind, workspace, cwd)
+	h, workspace, repo, err := n.repoOfWorkspace(ctx, in.Kind, in.WorkspaceID, in.Cwd)
 	if err != nil {
 		return res, err
 	}
-	return n.localWorkspace().WorktreeCreate(ctx, h, workspace, repo, branch, path, parentWorkspace, openWorkspace)
+	return n.localWorkspace().CreateFixedWorktree(ctx, h, workspace, repo, in)
 }
 func (n *Node) worktreeCreateAutomatic(ctx context.Context, kind, workspace, cwd, parent string) (proto.WorktreeCreateResult, error) {
 	var res proto.WorktreeCreateResult

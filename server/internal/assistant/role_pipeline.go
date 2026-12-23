@@ -244,8 +244,9 @@ func (s *Service) resumeRolePipeline(ctx context.Context, id string, trigger rol
 func (s *Service) resumeRolePipelineForDecisionReceipt(ctx context.Context, id string, a acceptAsk) {
 	if a.Answer != nil && a.Answer.Delivery == decisionAnswerSent && a.Answer.Attestation == nil && !a.AcceptedAt.IsZero() {
 		ctx = context.WithoutCancel(ctx)
-		if s.resumeRolePipeline(ctx, id, rolepipeline.ResumeForDecision(a.Answer.DecisionBlock), a.AcceptedAt) && a.Answer.PipelineResumePending {
-			s.settleDecisionPipelineResume(ctx, id, a.AskedAt)
+		r := *a.Answer
+		if s.bindDecision(ctx, id, &a, &r, false) && s.resumeRolePipeline(ctx, id, rolepipeline.ResumeForDecision(r.DecisionBlock), a.AcceptedAt) {
+			r.ResumeSettled(s.decisionWriter(ctx, id, a.AskedAt))
 		}
 	}
 }
@@ -687,8 +688,8 @@ func (s *Service) rolePipelineManagerHost() rolepipeline.ManagerHost {
 	h.ApplyReceiptFn = func(ctx context.Context, id string, in assistantwire.RolePipelineReceipt, expected int64, now time.Time) (*assistantwire.RolePipeline, assistantwire.RolePipelineDecision, error) {
 		return rolepipeline.ApplyPipelineReceipt(ctx, h, id, in, expected, now)
 	}
-	h.NewWorktreeFn = func(ctx context.Context, id string, stageIndex int, machine, cwd, workspaceKey string) (string, error) {
-		wt, err := s.newWorktreeOn(ctx, machine, cwd, fmt.Sprintf("role-%s-%d", short(id), stageIndex+1), "", false, workspaceKey)
+	h.NewWorktreeFn = func(ctx context.Context, id string, stageIndex int, machine, cwd string, permit rolepipeline.WorkspacePermit) (string, error) {
+		wt, err := rolepipeline.NewAgentWorktree(ctx, s.call, machine, cwd, fmt.Sprintf("role-%s-%d", short(id), stageIndex+1), "", false, permit)
 		return wt.Path, err
 	}
 	h.StartWorkerFn = func(ctx context.Context, id string, resolved assistantwire.ResolvedLaunchWire, pick, worker any, prompt, title string, key proto.StartIdempotencyKey) (proto.Session, error) {
@@ -964,5 +965,11 @@ func (s *Service) rolePipelineTaskFacts(ctx context.Context, t Todo, now time.Ti
 func (s *Service) rolePipelineRowFacts(ctx context.Context, row listedTodo, facts *projection.Facts) rolepipeline.TaskFacts {
 	t := row.Todo
 	state := assistantwire.ReconcileReviewState(t.Supervision.state(t))
-	return todolist.PipelineFacts(facts, state, row.decisionHidden(), rolepipeline.TaskFacts{Cancelled: t.Cancelled(), TakenOver: externalRunActive(t.ExternalRun), Closed: t.closedForGood(), OwnerHeld: ownerHeld(t.Supervision), Lang: string(s.botLang(ctx)), SupervisorSession: supervisorOf(t)})
+	task := todolist.PipelineFacts(facts, state, row.decisionHidden(), rolepipeline.TaskFacts{Cancelled: t.Cancelled(), TakenOver: externalRunActive(t.ExternalRun), Closed: t.closedForGood(), OwnerHeld: ownerHeld(t.Supervision), Lang: string(s.botLang(ctx)), SupervisorSession: supervisorOf(t)})
+	// A recorded card leaves the open asks before the worker confirms it.
+	// An unrelated working event must not bypass that outstanding delivery.
+	if a, _, ok := s.askCopyReadable(t.ID); ok && !task.DecisionOpen && a.Answer.Unsettled() && !acceptAskStale(&a, t) {
+		task.Waiting = true
+	}
+	return task
 }

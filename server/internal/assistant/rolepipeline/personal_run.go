@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/clubagentread"
@@ -218,6 +217,6 @@ func HotSwapPersonal(p *assistantwire.RolePipeline, idx int, from assistantwire.
 	}
 	p.PersonalTurn = &assistantwire.RolePersonalTurn{}
 	recordHotSwap(p, assistantwire.RolePipelineHotSwap{StageIndex: idx, FromRole: from, ToRole: in.Role, At: now,
-		Reason: textfmt.Clip(strings.TrimSpace(in.Reason), 300), RequestKey: key})
+		Reason: hotSwapReason(in.Reason), RequestKey: key, RequestFingerprint: hotSwapFingerprint(in)})
 	return nil
 }

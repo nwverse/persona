@@ -102,6 +102,9 @@ func (s *Service) storedDecisionAnswer(ctx context.Context, id, asked string) (*
 	if !ok || a.Answer == nil || !a.AskedAt.Equal(at) {
 		return nil, nil
 	}
+	if !a.Answer.MatchesAsk(at) {
+		return &a, errAskStale
+	}
 	var valid bool
 	if a.Answer, valid = a.Answer.Replay(a.Chosen, a.Recommend, a.TextDelivery == decisionTextAgent); !valid {
 		return &a, errAnswerRecorded(&a)
@@ -223,7 +226,7 @@ func (s *Service) takeRecordedDecisionAnswer(ctx context.Context, id string, t T
 	}
 	receipt := &decisionAnswerReceipt{Choice: row.Choice, RelayText: relayText, Answer: answer, ExecutionMode: row.ExecutionMode,
 		SourceReason: row.Reason, SourceMessage: row.SourceMessage, SourceMachine: row.SourceMachine, SourceSession: row.SourceSession,
-		Delivery: decisionAnswerPending, UpdatedAt: at, Attestation: s.attestationForAnswer(ctx, cur, a, answer, row.ID)}
+		Delivery: decisionAnswerPending, UpdatedAt: at, DecisionAskedAt: a.AskedAt, Attestation: s.attestationForAnswer(ctx, cur, a, answer, row.ID)}
 	receipt.SuccessorRuntime, _ = ctx.Value(successorRuntimeKey{}).(string)
 	receipt.DecisionBlock = rolepipeline.BindDecision(ctx, rolePipelineStoreHost{s}, id)
 	// Reserve before the receipt becomes visible to a sweep or a retry.
@@ -282,32 +285,26 @@ func (s *Service) deliverDecisionAnswerOnce(ctx context.Context, id string, aske
 	if receipt.Attestation != nil { // acceptance attestation feeds the gate, not the worker (#33743)
 		return s.finishAcceptanceAttestation(ctx, id, askedAt, a, receipt)
 	}
-	sendCtx := withTaskDecisionSend(ctx, a.AskedAt)
-	// Only the original recorded answer selects a successor, even on a later retry.
-	sendCtx = context.WithValue(sendCtx, successorRuntimeKey{}, receipt.SuccessorRuntime)
-	var item FeedItem
-	var sendErr error
-	if receipt.Answer == "" {
-		item, sendErr = s.routeToTaskChecked(sendCtx, t.Origin, id, receipt.RelayText, func(cur Todo) bool {
-			return cur.DoneAt == nil && !acceptAskStale(a, cur)
-		})
-	} else {
-		item, sendErr = s.relayToTask(sendCtx, t.Origin, id, receipt.RelayText, receipt.Answer, func(cur Todo) bool {
-			return cur.DoneAt == nil && !acceptAskStale(a, cur)
-		})
+	return s.submitDecision(ctx, t, a, receipt)
+}
+
+func (s *Service) confirmDecision(ctx context.Context, id string, a *acceptAsk, r decisionAnswerReceipt) (acceptResult, error) {
+	if err := r.Confirm(s.decisionWriter(ctx, id, a.AskedAt)); err != nil {
+		return acceptResult{}, err
 	}
-	if sendErr == nil || writeDelivered(sendErr) == "yes" {
-		if sendErr != nil {
-			s.logf("task %s: conclusion to agent after recorded answer: %v", id, sendErr)
-		}
-		receipt.Delivery, receipt.NeedsReconcile, receipt.LastError, receipt.FeedItemID = decisionAnswerSent, false, "", item.ID
-		if err := s.updateDecisionAnswerDelivery(ctx, id, askedAt, receipt); err != nil {
-			return acceptResult{}, err
-		}
-		return acceptSucceeded(), nil
+	if r.Observed != nil {
+		return s.finishObservedDecision(ctx, id, a, r, nil)
 	}
+	r.Delivery, r.NeedsReconcile, r.LastError = decisionAnswerSent, false, ""
+	if err := s.updateDecisionAnswerDelivery(ctx, id, a.AskedAt, r); err != nil {
+		return acceptResult{}, err
+	}
+	return acceptSucceeded(), nil
+}
+
+func (s *Service) recordedDeliveryFailure(ctx context.Context, id string, askedAt time.Time, receipt decisionAnswerReceipt, sendErr error) (acceptResult, error) {
 	s.logf("task %s: conclusion to agent after recorded answer: %v", id, sendErr)
-	if decisionWaitsForSupervisor(sendErr) {
+	if decisionWaitsForSupervisor(sendErr) && (!receipt.Rejected() || noAgentCanTake(sendErr)) {
 		result, err := s.decisionNotDelivered(ctx, id, askedAt, receipt.Choice, sendErr)
 		if err != nil {
 			return acceptResult{}, err
@@ -321,7 +318,7 @@ func (s *Service) deliverDecisionAnswerOnce(ctx context.Context, id string, aske
 	}
 	// A coded terminal refusal stays actionable. It does not auto-retry behind the owner's back: after the terminal is
 	// free, repeating this same round resumes the already-recorded answer with the same client message id.
-	if nodeRefusal(sendErr) && writeDelivered(sendErr) == "none" {
+	if receipt.Rejected() || nodeRefusal(sendErr) && writeDelivered(sendErr) == "none" {
 		receipt.Delivery = decisionAnswerBlocked
 		receipt.LastError = decisionNotDeliveredReason(sendErr, s.botLang(ctx))
 		if err := s.updateDecisionAnswerDelivery(ctx, id, askedAt, receipt); err != nil {
@@ -330,7 +327,7 @@ func (s *Service) deliverDecisionAnswerOnce(ctx context.Context, id string, aske
 		return acceptResult{taken: true, delivery: "blocked", undelivered: sendErr}, nil
 	}
 	receipt.LastError = clip(oneLine(i18n.Localize(sendErr, s.botLang(ctx))), 300)
-	receipt.NeedsReconcile = writeDelivered(sendErr) != "none"
+	receipt.NeedsReconcile = receipt.ProbeID != "" || writeDelivered(sendErr) != "none"
 	if err := s.updateDecisionAnswerDelivery(ctx, id, askedAt, receipt); err != nil {
 		return acceptResult{}, err
 	}
@@ -373,7 +370,7 @@ func decisionAnswerSendKey(id string, askedAt time.Time) string {
 // particular, free-text answers use the direct owner route; they must not become hub-relayed capsules on retry.
 func (s *Service) deliverRecordedDecision(ctx context.Context, id string, askedAt time.Time) error {
 	a, err := s.storedDecisionAnswer(ctx, id, askedAt.Format(timeKeyLayout))
-	if err != nil || a == nil || !a.Answer.Unsettled() {
+	if err != nil || a == nil || !a.Answer.Sweepable() {
 		return err
 	}
 	_, err = s.reconcileDecisionAnswer(ctx, id, a)
@@ -383,41 +380,32 @@ func (s *Service) deliverRecordedDecision(ctx context.Context, id string, askedA
 // Restarts and explicit retries use the same receipt and echo policy.
 func (s *Service) reconcileDecisionAnswer(ctx context.Context, id string, a *acceptAsk) (acceptResult, error) {
 	r := *a.Answer
-	if r.Delivery == agentdelivery.Verifying {
-		confirmed, retry := r.Observation(ctx, s.call)
-		if confirmed {
-			if err := r.Confirm(func(prev, next *decisionAnswerReceipt) error {
-				return s.writeObservedIntent(ctx, id, a.AskedAt, prev, next)
-			}); err != nil {
+	if r.Delivery != agentdelivery.Verifying && !r.NeedsReconcile && r.ProbeID == "" {
+		return s.deliverDecisionAnswerOnce(ctx, id, a.AskedAt)
+	}
+	if r.Delivery == agentdelivery.Verifying && !r.ValidFor(id, decisionReceiptKey(a.AskedAt)) {
+		return acceptResult{}, errAskStale
+	}
+	t, ok := s.todoNow(id)
+	if ok && r.NeedsReconcile && r.ProbeID == "" {
+		for _, agent := range t.Agents {
+			if agent.LinkedAt.After(a.AcceptedAt) || agent.ReleasedAt != nil && agent.ReleasedAt.Before(a.AcceptedAt) {
+				continue
+			}
+			key := decisionSendClientMsgID(id, a.AskedAt, agent.SessionID, r.RelayText)
+			if err := r.ConfirmLegacy(ctx, agent.MachineID, agent.SessionID, key, s.call, s.decisionWriter(ctx, id, a.AskedAt)); err != nil {
 				return acceptResult{}, err
 			}
-			return s.finishObservedDecision(ctx, id, a, r, nil)
-		}
-		if t, ok := s.todoNow(id); retry && ok && r.ValidFor(id, decisionReceiptKey(a.AskedAt)) {
-			return s.submitObservedRelay(ctx, t, a, r)
-		}
-		return decisionAnswerResult(a), nil
-	}
-	if r.NeedsReconcile {
-		t, ok := s.todoNow(id)
-		if !ok {
-			return decisionAnswerResult(a), nil
-		}
-		seen, unknown := agentdelivery.CheckCurrentDecisionEcho(ctx, s.taskAgents(ctx, t), pickTaskAgent, func(session string) string {
-			return decisionSendClientMsgID(id, a.AskedAt, session, r.RelayText)
-		}, s.call)
-		if unknown {
-			return decisionAnswerResult(a), nil
-		}
-		if seen {
-			r.Delivery, r.NeedsReconcile, r.LastError = decisionAnswerSent, false, ""
-			if err := s.updateDecisionAnswerDelivery(ctx, id, a.AskedAt, r); err != nil {
-				return acceptResult{}, err
-			}
-			return acceptSucceeded(), nil
 		}
 	}
-	return s.deliverDecisionAnswerOnce(ctx, id, a.AskedAt)
+	confirmed, retry := r.Observation(ctx, s.call)
+	if confirmed {
+		return s.confirmDecision(ctx, id, a, r)
+	}
+	if retry && ok {
+		return s.submitDecision(ctx, t, a, r)
+	}
+	return decisionAnswerResult(a), nil
 }
 
 func (s *Service) updateDecisionAnswerDelivery(ctx context.Context, id string, askedAt time.Time, receipt decisionAnswerReceipt) error {
@@ -492,7 +480,7 @@ func (s *Service) replayPendingDecisionAnswers(ctx context.Context, retell time.
 	}
 	b.mu.Unlock()
 	for id, ask := range eligible {
-		if ask.Answer.Unsettled() {
+		if ask.Answer.Sweepable() {
 			s.scheduleDecisionAnswer(id, ask.AskedAt)
 			continue
 		}
@@ -503,28 +491,23 @@ func (s *Service) replayPendingDecisionAnswers(ctx context.Context, retell time.
 	}
 }
 
-// Clear the outbox obligation only for the settled receipt of this ask round.
-func (s *Service) settleDecisionPipelineResume(ctx context.Context, id string, askedAt time.Time) {
-	b := &s.accept
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if a := b.asks[id]; a != nil && a.AskedAt.Equal(askedAt) && a.Answer != nil && a.Answer.PipelineResumePending {
-		prior := a.Answer
-		receipt := *prior
-		receipt.PipelineResumePending = false
-		a.Answer = &receipt
-		if err := s.saveAcceptErrLocked(ctx); err != nil {
-			a.Answer = prior
-		}
+func (s *Service) decisionWriter(ctx context.Context, id string, at time.Time) func(*decisionAnswerReceipt, *decisionAnswerReceipt) error {
+	return func(previous, next *decisionAnswerReceipt) error {
+		return s.writeDecisionIntent(context.WithoutCancel(ctx), id, at, previous, next)
 	}
 }
 
-func (s *Service) writeObservedIntent(ctx context.Context, id string, at time.Time, previous, next *decisionAnswerReceipt) error {
+func (s *Service) bindDecision(ctx context.Context, id string, a *acceptAsk, r *decisionAnswerReceipt, retry bool) bool {
+	block, ok := rolepipeline.ResolveDecisionBlock(ctx, rolePipelineStoreHost{s}, id, r.DecisionBlock, a.AskedAt, r.AnsweredAt(a.AcceptedAt), retry)
+	return ok && r.MatchesAsk(a.AskedAt) && r.Bind(block, s.decisionWriter(ctx, id, a.AskedAt))
+}
+
+func (s *Service) writeDecisionIntent(ctx context.Context, id string, at time.Time, previous, next *decisionAnswerReceipt) error {
 	b := &s.accept
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	cur := b.asks[id]
-	if cur == nil || !cur.AskedAt.Equal(at) || !cur.AcceptedAt.IsZero() || !cur.Answer.CanFinish(previous) {
+	if cur == nil || !cur.AskedAt.Equal(at) || previous == nil && !cur.AcceptedAt.IsZero() || !cur.Answer.SameAttempt(previous) {
 		return errAskStale
 	}
 	prior := cur.Answer
@@ -558,52 +541,58 @@ func (s *Service) observeDecision(ctx context.Context, t Todo, a *acceptAsk, row
 	}
 	row.AskID = decisionReceiptKey(a.AskedAt)
 	r := decisionAnswerReceipt{Choice: row.Choice, Answer: option, RelayText: text, Observed: &row, ExecutionMode: row.ExecutionMode,
-		Delivery: agentdelivery.Verifying, NeedsReconcile: relay, UpdatedAt: row.CreatedAt}
+		Delivery: agentdelivery.Verifying, NeedsReconcile: relay, UpdatedAt: row.CreatedAt, DecisionAskedAt: a.AskedAt}
 	if relay {
 		settlement, _ := ctx.Value(supervisorDecisionSettlementKey{}).(supervisorSettle)
 		r.DecisionBlock = settlement.block
-		return s.submitObservedRelay(ctx, t, a, r)
+		return s.submitDecision(ctx, t, a, r)
 	}
 	r.DecisionBlock = rolepipeline.BindDecision(ctx, rolePipelineStoreHost{s}, id)
-	if err := s.writeObservedIntent(ctx, id, a.AskedAt, nil, &r); err != nil {
+	if err := s.writeDecisionIntent(ctx, id, a.AskedAt, nil, &r); err != nil {
 		return acceptResult{}, err
 	}
 	return s.finishObservedDecision(ctx, id, a, r, nil)
 }
 
-func (s *Service) submitObservedRelay(ctx context.Context, t Todo, a *acceptAsk, r decisionAnswerReceipt) (acceptResult, error) {
-	persist := func(previous, next *decisionAnswerReceipt) error {
-		return s.writeObservedIntent(context.WithoutCancel(ctx), t.ID, a.AskedAt, previous, next)
-	}
-	send := r.WithProbe(withTaskDecisionSend(ctx, a.AskedAt), persist)
+// submitDecision uses one target and phase protocol for card answers, supervisor
+// tools, and conversation replies. Retries never rerun recipient selection.
+func (s *Service) submitDecision(ctx context.Context, t Todo, a *acceptAsk, r decisionAnswerReceipt) (acceptResult, error) {
+	ctx = context.WithValue(ctx, successorRuntimeKey{}, r.SuccessorRuntime)
+	send := r.WithProbe(withTaskDecisionSend(ctx, a.AskedAt), s.decisionWriter(ctx, t.ID, a.AskedAt))
 	guard := func(cur Todo) bool { return cur.DoneAt == nil && !acceptAskStale(a, cur) }
+	relay := ""
+	if r.Answer != "" {
+		relay = routedRelay
+	}
 	var item FeedItem
 	var err error
 	if r.ProbeID == "" {
-		item, err = s.relayToTask(send, t.Origin, t.ID, r.RelayText, r.Answer, guard)
+		item, err = s.routeToTaskAs(send, t.Origin, t.ID, r.RelayText, relay, r.Answer, guard)
 	} else {
 		live, _ := filterTaskRouteAgents(s.taskAgents(ctx, t), true)
 		worker, ok := r.OriginalTarget(live)
-		if !ok || !rolepipeline.CanRetryDecision(ctx, rolePipelineStoreHost{s}, t.ID, r.DecisionBlock) {
+		if !ok || !s.bindDecision(ctx, t.ID, a, &r, true) {
 			return decisionAnswerResult(a), nil
 		}
-		item, err = s.sendToTaskAgent(send, t.Origin, t.ID, worker, r.RelayText, routedRelay, r.Answer, guard)
+		item, err = s.sendToTaskAgent(send, t.Origin, t.ID, worker, r.RelayText, relay, r.Answer, guard)
 	}
 	if _, unconfirmed := errors.AsType[*completedNodeWriteError](err); unconfirmed {
 		return decisionAnswerResult(&acceptAsk{Answer: &r}), nil
 	}
-	if err != nil && writeDelivered(err) != "yes" {
-		if !decisionWaitsForSupervisor(err) {
-			if writeDelivered(err) == "none" && r.ProbeID != "" && a.Answer == nil && !errors.Is(err, errAcceptStore) {
-				err = errors.Join(err, persist(&r, nil))
-			}
-			return acceptResult{}, err
-		}
-	} else {
-		err = nil
+	if err == nil || writeDelivered(err) == "yes" {
+		r.FeedItemID = item.ID
+		return s.confirmDecision(ctx, t.ID, a, r)
 	}
-	r.FeedItemID = item.ID
-	return s.finishObservedDecision(ctx, t.ID, a, r, err)
+	if r.NotSent() && a.Answer != nil && a.Answer.ProbeID != "" {
+		return decisionAnswerResult(&acceptAsk{Answer: &r}), nil
+	}
+	if r.Observed == nil {
+		return s.recordedDeliveryFailure(ctx, t.ID, a.AskedAt, r, err)
+	}
+	if decisionWaitsForSupervisor(err) && (!r.Rejected() || noAgentCanTake(err)) {
+		return s.finishObservedDecision(ctx, t.ID, a, r, err)
+	}
+	return acceptResult{}, err
 }
 
 func (s *Service) finishObservedDecision(ctx context.Context, id string, a *acceptAsk, r decisionAnswerReceipt, sendErr error) (acceptResult, error) {

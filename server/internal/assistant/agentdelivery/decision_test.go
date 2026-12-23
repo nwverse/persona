@@ -9,11 +9,12 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 func TestObservedAnswerRequiresProofForEachSendPhase(t *testing.T) {
 	for _, tc := range []struct {
-		phase     string
+		phase     proto.SessionDeliveryState
 		echo      proto.SessionEchoState
 		confirmed bool
 		send      string
@@ -23,13 +24,18 @@ func TestObservedAnswerRequiresProofForEachSendPhase(t *testing.T) {
 		{"submitted", proto.EchoUnknown, false, ""},
 		{"submitted", proto.EchoKnownUnseen, false, proto.MethodSessionSendUnseen},
 		{"submitted", proto.EchoSeen, true, ""},
+		{proto.SessionDeliveryUnknown, proto.EchoKnownUnseen, false, proto.MethodSessionSendUnseen},
+		{proto.SessionDeliveryRejected, proto.EchoUnknown, false, assistantwire.DeviceSessionSend},
+		{proto.SessionDeliveryNotSent, proto.EchoUnknown, false, assistantwire.DeviceSessionSend},
+		{proto.SessionDeliveryQueued, proto.EchoKnownUnseen, false, ""},
+		{proto.SessionDeliveryDelivered, proto.EchoUnknown, true, ""},
 		{"accepted", proto.EchoKnownUnseen, false, ""},
 		{"accepted", proto.EchoUnknown, false, ""},
 		{"accepted", proto.EchoSeen, true, ""},
 		{"confirmed", proto.EchoUnknown, true, ""},
 		{"", proto.EchoKnownUnseen, false, ""},
 	} {
-		t.Run(tc.phase+"/"+string(tc.echo), func(t *testing.T) {
+		t.Run(string(tc.phase)+"/"+string(tc.echo), func(t *testing.T) {
 			r := agentdelivery.DecisionAnswerReceipt{ProbePhase: tc.phase, ProbeMachine: "server", ProbeSession: "worker", ProbeID: "answer-key", NeedsReconcile: true}
 			persisted := r
 			sends := 0
@@ -76,12 +82,53 @@ func TestObservedAnswerRequiresProofForEachSendPhase(t *testing.T) {
 			}
 			pending := errors.New("pending")
 			err := agentdelivery.SendTaskMessage(ctx, "server", assistantwire.DeviceSessionSend, nil, call, func(string, error) error { return pending })
-			if !errors.Is(err, pending) || sends != 1 || persisted.ProbePhase != "accepted" {
+			if !errors.Is(err, pending) || sends != 1 || persisted.ProbePhase != proto.SessionDeliveryQueued {
 				t.Fatalf("queued: %v sends=%d receipt=%+v", err, sends, persisted)
 			}
 			if seen, again := persisted.Observation(t.Context(), call); seen || again {
 				t.Fatal("queued send promoted or repeated")
 			}
 		})
+	}
+}
+
+// A pre-write failure on the guarded RPC establishes nothing about the
+// original submission. Its next retry must go through the node guard again.
+func TestObservedAnswerRetryNeverDowngradesAfterRefusal(t *testing.T) {
+	r := agentdelivery.DecisionAnswerReceipt{ProbePhase: proto.SessionDeliverySubmitted, ProbeMachine: "server", ProbeSession: "worker", ProbeID: "answer", NeedsReconcile: true}
+	stored := r
+	writes, probes := 0, 0
+	call := func(_ context.Context, _ string, method string, _ any, out any) error {
+		if method == proto.MethodSessionEchoStatus {
+			probes++
+			out.(*proto.SessionEchoStatus).State = proto.EchoKnownUnseen
+			return nil
+		}
+		if method != proto.MethodSessionSendUnseen {
+			t.Fatalf("unsafe retry method %s", method)
+		}
+		writes++
+		if writes == 1 {
+			return rpc.NotSent(errors.New("link unavailable"))
+		}
+		out.(*proto.SessionSendReceipt).OK = true
+		return nil
+	}
+	for i := range 2 {
+		r = stored
+		if seen, retry := r.Observation(t.Context(), call); seen || !retry {
+			t.Fatalf("restart %d: %+v", i, r)
+		}
+		ctx := r.WithProbe(t.Context(), func(_, next *agentdelivery.DecisionAnswerReceipt) error { stored = *next; return nil })
+		if err := agentdelivery.PrepareDecisionProbe(ctx, "server", "worker", "answer"); err != nil {
+			t.Fatal(err)
+		}
+		err := agentdelivery.SendTaskMessage(ctx, "server", assistantwire.DeviceSessionSend, nil, call, func(_ string, e error) error { return e })
+		if (err != nil) != (i == 0) {
+			t.Fatalf("write %d error %v", i, err)
+		}
+	}
+	if writes != 2 || probes != 2 || stored.ProbePhase != proto.SessionDeliveryDelivered {
+		t.Fatalf("calls=%d probes=%d receipt=%+v", writes, probes, stored)
 	}
 }

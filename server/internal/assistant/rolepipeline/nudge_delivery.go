@@ -1,0 +1,120 @@
+package rolepipeline
+
+import (
+	"context"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant/callerror"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/wireids"
+)
+
+// Both reminder paths use the same device receipt. An acknowledged queue
+// retains ownership of the key even when the transcript is still empty.
+func sendReceiptReminder(ctx context.Context, h DeliveryHost, p *assistantwire.RolePipeline, ss assistantwire.RolePipelineStageSession, n *assistantwire.RolePipelineReceiptNudge, lang string, retryUnseen bool) (proto.SessionDeliveryState, error) {
+	method := assistantwire.DeviceSessionSend
+	if retryUnseen {
+		method = proto.MethodSessionSendUnseen
+	}
+	send, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	var reply proto.SessionSendReceipt
+	err := h.Call(send, string(ss.MachineID), method, map[string]any{
+		"session_id": string(ss.SessionID), "client_msg_id": n.LastKey, "text": ReceiptNudgeMessage(p, n, lang),
+	}, &reply)
+	return callerror.SessionDelivery(reply, err), err
+}
+
+func probeReceiptReminder(ctx context.Context, h DeliveryHost, n *assistantwire.RolePipelineReceiptNudge, state proto.SessionDeliveryState) (proto.SessionDeliveryState, error) {
+	read, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	var echo proto.SessionEchoStatus
+	err := h.Call(read, string(n.MachineID), proto.MethodSessionEchoStatus, proto.SessionEchoParams{
+		SessionID: wireids.SessionID(n.SessionID), ClientMsgID: wireids.ClientMsgID(n.LastKey),
+	}, &echo)
+	if err != nil {
+		return state, err
+	}
+	return callerror.ReconcileSessionDelivery(state, echo.State), nil
+}
+
+func reminderOutcome(state proto.SessionDeliveryState, sendErr error, lang string) error {
+	switch state {
+	case proto.SessionDeliveryDelivered:
+		return nil
+	case proto.SessionDeliveryRejected:
+		return actionNotAllowedErr(lang)
+	case proto.SessionDeliveryNotSent:
+		if sendErr != nil {
+			return sendErr
+		}
+	}
+	return recoveryInProgressErr(lang)
+}
+
+func pendingAutomaticNudge(p *assistantwire.RolePipeline) bool {
+	n := currentNudge(p)
+	return n != nil && !n.Escalated && n.SentAt.IsZero() && n.LastKey != "" &&
+		(n.Delivery.AwaitingReceipt() || n.Delivery == "")
+}
+
+// Keep the attempt, session and delivery state in the CAS. An old timer
+// cannot mark a later retry delivered or send after another caller won.
+func updateAutomaticNudge(ctx context.Context, h DeliveryHost, expected *assistantwire.RolePipeline, now time.Time, status proto.SessionDeliveryState, probe bool) (*assistantwire.RolePipeline, error) {
+	saved, _, err := updateRound(ctx, h, now, func(cur *assistantwire.RolePipeline) (assistantwire.RolePipelineDecision, bool, error) {
+		if !nudgeSendable(cur) || !nudgeTargetMatches(cur, expected) {
+			return assistantwire.RolePipelineDecision{}, false, ErrConflict
+		}
+		n := cur.ReceiptNudge
+		if n.MachineID == "" || n.SessionID == "" {
+			ss, _ := StageSessionFor(cur, cur.Current)
+			n.MachineID, n.SessionID = ss.MachineID, ss.SessionID
+		}
+		n.Delivery = status
+		if probe {
+			n.NextAt = now.Add(ReceiptNudgeDelay)
+			if status == proto.SessionDeliveryNotSent {
+				// The node must verify absence again immediately before writing.
+				n.RetryUnseen, n.NextAt = true, now
+			}
+		}
+		switch status {
+		case proto.SessionDeliveryDelivered:
+			n.SentAt, n.NextAt = now, now.Add(ReceiptNudgeDelay)
+		case proto.SessionDeliveryRejected:
+			escalateNudge(cur, n, now)
+		}
+		cur.UpdatedAt = now
+		return assistantwire.RolePipelineDecision{}, true, nil
+	})
+	return saved, err
+}
+
+// Reconciliation needs no idle session observation. A worker may already
+// be busy with the queued input when the manager restarts.
+func reconcileAutomaticNudge(ctx context.Context, h DeliveryHost, p *assistantwire.RolePipeline, now time.Time) error {
+	if now.Before(p.ReceiptNudge.NextAt) {
+		return nil
+	}
+	cur, err := h.Load(ctx)
+	if err != nil || !nudgeSendable(cur) || !nudgeTargetMatches(cur, p) {
+		return err
+	}
+	n := *cur.ReceiptNudge
+	if n.Delivery == "" {
+		// A legacy write could have been interrupted before saving its reply.
+		n.Delivery = proto.SessionDeliverySubmitted
+		ss, _ := StageSessionFor(cur, cur.Current)
+		n.MachineID, n.SessionID = ss.MachineID, ss.SessionID
+	}
+	state, probeErr := probeReceiptReminder(ctx, h, &n, n.Delivery)
+	saved, err := updateAutomaticNudge(ctx, h, cur, now, state, true)
+	if err != nil {
+		return err
+	}
+	if state != proto.SessionDeliveryNotSent {
+		ScheduleReceiptNudge(ctx, h, saved)
+	}
+	return probeErr
+}

@@ -453,6 +453,9 @@ func newRecoveryOp(p *assistantwire.RolePipeline, in assistantwire.RolePipelineR
 		At: now, Pending: true, DocCreatedAt: p.CreatedAt, Note: textfmt.Clip(textfmt.OneLine(in.Note), 300),
 		EffectKey: res.EffectKey, Supervisor: p.Supervisor, StartFailedAt: res.StartFailedAt,
 	}
+	if in.Action == assistantwire.RolePipelineRecoveryActionNudgeReceipt {
+		op.NudgeDelivery = proto.SessionDeliveryPrepared
+	}
 	if op.Key == "" {
 		op.Key = string(proto.NewStartIdempotencyKey(now))
 	}
@@ -681,7 +684,7 @@ func releaseRecoveryClaim(ctx context.Context, host RecoverHost, todoID string, 
 	_, _ = updateRecoveryOp(ctx, host, todoID, expected, now, func(_ *assistantwire.RolePipeline, op *assistantwire.RolePipelineRecoveryOp) error {
 		op.ClaimedAt, op.ClaimUntil = time.Time{}, time.Time{}
 		if op.Action == assistantwire.RolePipelineRecoveryActionNudgeReceipt && op.DeliveredAt.IsZero() {
-			stale = stale || !op.NudgeSubmitted && op.NudgeChecks >= receiptNudgeAttemptsMax
+			stale = stale || manualNudgeExhausted(op)
 			if stale {
 				op.NudgeRetryAt = time.Time{}
 			}
@@ -806,6 +809,11 @@ func performRecoverySideEffect(ctx context.Context, host RecoverHost, todoID str
 	if !recoveryTargetMatches(p, op) {
 		return errRecoveryStale
 	}
+	// A submitted reminder can be confirmed even while the task is held.
+	// A guarded retry must still pass the device's live observation.
+	if op.Action == assistantwire.RolePipelineRecoveryActionNudgeReceipt && manualNudgeAwaitingReceipt(&op) && !recoveryEffectDone(p, op, TaskFacts{}) {
+		return host.NudgeReceipt(ctx, todoID, op, now)
+	}
 	facts := host.TaskFacts(ctx, todoID)
 	if facts.ReadFailed {
 		return ErrTaskFactsUnavailable
@@ -878,9 +886,6 @@ func performRecoverySideEffect(ctx context.Context, host RecoverHost, todoID str
 		}
 		return nil
 	case assistantwire.RolePipelineRecoveryActionNudgeReceipt:
-		if op.NudgeSubmitted {
-			return host.NudgeReceipt(ctx, todoID, op, now)
-		}
 		if facts.receiptUnknown && !factsBlockAuto(facts) {
 			return ErrTaskFactsUnavailable
 		}

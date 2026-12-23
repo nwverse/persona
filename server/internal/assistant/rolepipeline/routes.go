@@ -343,6 +343,10 @@ func RegisterRoutes(s RouteHost, sanitizeDevice func(string) string) {
 				saved, replayed = p, true
 				break
 			}
+			if key != "" && p.CancelReceipts[key] {
+				writePipelineResponse(w, r, s, assistantwire.RolePipelineResponse{Pipeline: p, Replayed: true}, now)
+				return
+			}
 			if in.ExpectedRevision != 0 && p.Revision != in.ExpectedRevision {
 				writeError(w, r, staleRevisionErr(lang))
 				return

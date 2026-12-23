@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/callerror"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -20,26 +21,28 @@ import (
 type decisionAnswerReceipt struct {
 	// Observed is the original owner answer. A supervisor relay must be
 	// reconciled against the recipient and key selected before the first send.
-	Observed              *db.TodoDecisionRow `json:"observed_decision,omitempty"`
-	ProbeMachine          string              `json:"probe_machine,omitempty"`
-	ProbeSession          string              `json:"probe_session,omitempty"`
-	ProbeID               string              `json:"probe_id,omitempty"`
-	ProbePhase            string              `json:"probe_phase,omitempty"`
-	DecisionBlock         string              `json:"decision_block,omitempty"`
-	PipelineResumePending bool                `json:"pipeline_resume_pending,omitempty"`
-	ExecutionMode         string              `json:"execution_mode,omitempty"`
-	SuccessorRuntime      string              `json:"successor_runtime,omitempty"`
-	Choice                string              `json:"choice"`
-	Response              string              `json:"response,omitempty"`
-	RelayText             string              `json:"relay_text"`
-	Answer                string              `json:"answer"`
-	SourceReason          string              `json:"source_reason,omitempty"`
-	SourceMessage         string              `json:"source_message,omitempty"`
-	SourceMachine         string              `json:"source_machine,omitempty"`
-	SourceSession         string              `json:"source_session,omitempty"`
-	FeedItemID            string              `json:"feed_item_id,omitempty"`
-	Delivery              string              `json:"delivery"`
-	LastError             string              `json:"last_error,omitempty"`
+	Observed              *db.TodoDecisionRow        `json:"observed_decision,omitempty"`
+	ProbeMachine          string                     `json:"probe_machine,omitempty"`
+	ProbeSession          string                     `json:"probe_session,omitempty"`
+	ProbeID               string                     `json:"probe_id,omitempty"`
+	ProbePhase            proto.SessionDeliveryState `json:"probe_phase,omitempty"`
+	GuardedRetry          bool                       `json:"guarded_retry,omitempty"`
+	DecisionAskedAt       time.Time                  `json:"decision_asked_at,omitzero"`
+	DecisionBlock         string                     `json:"decision_block,omitempty"`
+	PipelineResumePending bool                       `json:"pipeline_resume_pending,omitempty"`
+	ExecutionMode         string                     `json:"execution_mode,omitempty"`
+	SuccessorRuntime      string                     `json:"successor_runtime,omitempty"`
+	Choice                string                     `json:"choice"`
+	Response              string                     `json:"response,omitempty"`
+	RelayText             string                     `json:"relay_text"`
+	Answer                string                     `json:"answer"`
+	SourceReason          string                     `json:"source_reason,omitempty"`
+	SourceMessage         string                     `json:"source_message,omitempty"`
+	SourceMachine         string                     `json:"source_machine,omitempty"`
+	SourceSession         string                     `json:"source_session,omitempty"`
+	FeedItemID            string                     `json:"feed_item_id,omitempty"`
+	Delivery              string                     `json:"delivery"`
+	LastError             string                     `json:"last_error,omitempty"`
 	// NeedsReconcile means the previous transport outcome may have reached the Agent. Replays must ask echo_status
 	// before sending again; an unknown echo result leaves the answer pending rather than risking duplicate input.
 	NeedsReconcile bool      `json:"needs_reconcile,omitempty"`
@@ -52,16 +55,19 @@ type decisionAnswerReceipt struct {
 // DecisionAnswerReceipt is persisted alongside its ask round.
 type DecisionAnswerReceipt = decisionAnswerReceipt
 
-// Verifying holds either an answer the worker already has or a supervisor
-// relay. Prepared has not called the node. Submitted requires node evidence
-// for a retry, and accepted (including queued input) may only be confirmed.
-const (
-	Verifying = "verifying"
-	prepared  = "prepared"
-	submitted = "submitted"
-	accepted  = "accepted"
-	proven    = "confirmed"
-)
+// Verifying marks an observed reply that still needs the decision ledger.
+const Verifying = "verifying"
+
+// Historical phases were written before the shared node receipt vocabulary.
+func (r decisionAnswerReceipt) phase() proto.SessionDeliveryState {
+	switch r.ProbePhase {
+	case "accepted", "":
+		return proto.SessionDeliveryQueued // old uncertain writes may only be confirmed
+	case "confirmed":
+		return proto.SessionDeliveryDelivered
+	}
+	return r.ProbePhase
+}
 
 type probeKey struct{}
 
@@ -87,14 +93,20 @@ func PrepareDecisionProbe(ctx context.Context, machine, session, msgID string) e
 	}
 	r := p.receipt
 	if p.retry {
-		if r.ProbePhase != prepared && r.ProbePhase != submitted || machine != r.ProbeMachine || session != r.ProbeSession || msgID != r.ProbeID {
+		if r.phase() == proto.SessionDeliveryDelivered || r.phase() == proto.SessionDeliveryQueued ||
+			machine != r.ProbeMachine || session != r.ProbeSession || msgID != r.ProbeID {
 			return errors.New("decision relay target changed")
 		}
 		return nil
 	}
 	intent := *r
-	intent.ProbeMachine, intent.ProbeSession, intent.ProbeID, intent.ProbePhase = machine, session, msgID, prepared
-	if err := p.persist(nil, &intent); err != nil {
+	intent.ProbeMachine, intent.ProbeSession, intent.ProbeID = machine, session, msgID
+	intent.ProbePhase, intent.NeedsReconcile = proto.SessionDeliveryPrepared, true
+	var prior *decisionAnswerReceipt
+	if r.Delivery != Verifying { // a card already committed the answer and its pending receipt together
+		prior = r
+	}
+	if err := p.persist(prior, &intent); err != nil {
 		return err
 	}
 	*r = intent
@@ -102,10 +114,16 @@ func PrepareDecisionProbe(ctx context.Context, machine, session, msgID string) e
 }
 
 // advance persists a copy and only changes the local send after the CAS.
-func (p decisionProbe) advance(phase string) error {
+func (p decisionProbe) advance(phase proto.SessionDeliveryState) error {
 	next := *p.receipt
+	if phase == proto.SessionDeliverySubmitted && p.receipt.phase().AwaitingReceipt() {
+		next.GuardedRetry = true
+	}
 	next.ProbePhase = phase
-	if phase == proven {
+	if next.Delivery == "blocked" && phase == proto.SessionDeliverySubmitted {
+		next.Delivery, next.LastError = "pending", ""
+	}
+	if phase == proto.SessionDeliveryDelivered {
 		next.ConfirmedAt = time.Now().UTC()
 	}
 	if err := p.persist(p.receipt, &next); err != nil {
@@ -115,12 +133,12 @@ func (p decisionProbe) advance(phase string) error {
 	return nil
 }
 
-// DecisionEcho never treats unavailable transcript evidence as a negative confirmation.
-func DecisionEcho(ctx context.Context, machine, session, msgID string,
+// decisionEcho never treats unavailable transcript evidence as a negative confirmation.
+func decisionEcho(ctx context.Context, machine, session, msgID string,
 	call func(context.Context, string, string, any, any) error,
-) (seen, unknown bool) {
+) proto.SessionEchoState {
 	if machine == "" || session == "" || msgID == "" {
-		return false, true
+		return proto.EchoUnknown
 	}
 	probe, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer cancel()
@@ -128,9 +146,9 @@ func DecisionEcho(ctx context.Context, machine, session, msgID string,
 	err := call(probe, machine, proto.MethodSessionEchoStatus,
 		proto.SessionEchoParams{SessionID: wireids.SessionID(session), ClientMsgID: wireids.ClientMsgID(msgID)}, &receipt)
 	if err != nil {
-		return false, true
+		return proto.EchoUnknown
 	}
-	return receipt.State == proto.EchoSeen, receipt.State != proto.EchoSeen && receipt.State != proto.EchoKnownUnseen
+	return receipt.State
 }
 
 // CommitAnswer keeps the ask and the ledger atomic when backed by Postgres.
@@ -180,6 +198,42 @@ func (r *decisionAnswerReceipt) Unsettled() bool {
 	return r != nil && (r.Delivery == "pending" || r.Delivery == Verifying)
 }
 
+func (r decisionAnswerReceipt) NotSent() bool {
+	return r.phase() == proto.SessionDeliveryNotSent
+}
+
+func (r decisionAnswerReceipt) Rejected() bool {
+	return r.phase() == proto.SessionDeliveryRejected
+}
+
+// Sweepable excludes a terminal refusal until the owner explicitly repeats
+// the answer. It remains an unsettled attempt with the original key.
+func (r *decisionAnswerReceipt) Sweepable() bool {
+	return r.Unsettled() && r.phase() != proto.SessionDeliveryRejected
+}
+
+// SameAttempt guards every intermediate write, including binding a previously
+// unreadable pipeline on a later scan of this exact ask.
+func (r *decisionAnswerReceipt) SameAttempt(prev *DecisionAnswerReceipt) bool {
+	if r == nil || prev == nil {
+		return r == prev
+	}
+	if !r.DecisionAskedAt.Equal(prev.DecisionAskedAt) || r.GuardedRetry != prev.GuardedRetry ||
+		r.Choice != prev.Choice || r.Delivery != prev.Delivery || r.DecisionBlock != prev.DecisionBlock ||
+		r.PipelineResumePending != prev.PipelineResumePending || r.ProbeID != prev.ProbeID || r.ProbePhase != prev.ProbePhase ||
+		r.ProbeMachine != prev.ProbeMachine || r.ProbeSession != prev.ProbeSession || !r.UpdatedAt.Equal(prev.UpdatedAt) {
+		return false
+	}
+	if prev.Observed != nil || r.Observed != nil {
+		return r.CanFinish(prev)
+	}
+	return r.Answer == prev.Answer && r.RelayText == prev.RelayText
+}
+
+func (r decisionAnswerReceipt) MatchesAsk(asked time.Time) bool {
+	return r.DecisionAskedAt.IsZero() || r.DecisionAskedAt.Equal(asked)
+}
+
 func (r decisionAnswerReceipt) ValidFor(id, ask string) bool {
 	return r.Observed != nil && r.Observed.AskID == ask && r.Observed.TodoID == id && r.Observed.Choice == r.Choice
 }
@@ -212,7 +266,6 @@ func (r *decisionAnswerReceipt) Settled(at time.Time) *decisionAnswerReceipt {
 		receipt.ConfirmedAt = at
 	}
 	receipt.Observed, receipt.NeedsReconcile = nil, false
-	receipt.ProbeMachine, receipt.ProbeSession, receipt.ProbeID, receipt.ProbePhase = "", "", "", ""
 	return &receipt
 }
 
@@ -249,18 +302,6 @@ func RequireUnrecorded(ctx context.Context, st interface {
 	return nil
 }
 
-// CheckCurrentDecisionEcho uses one resolved Agent list for both guard and selection.
-// A disappeared worker is an unknown echo and cannot authorize a second delivery.
-func CheckCurrentDecisionEcho(ctx context.Context, agents []proto.Session, pick func([]proto.Session) proto.Session,
-	identity func(string) string, call func(context.Context, string, string, any, any) error,
-) (seen, unknown bool) {
-	if len(agents) == 0 {
-		return false, true
-	}
-	lead := pick(agents)
-	return DecisionEcho(ctx, lead.MachineID, lead.SessionID, identity(lead.SessionID), call)
-}
-
 // Outcome maps an internal observation to the owner-visible delivery outcome.
 func (r decisionAnswerReceipt) Outcome() (string, error) {
 	switch r.Delivery {
@@ -275,6 +316,27 @@ func (r decisionAnswerReceipt) Outcome() (string, error) {
 	return "", nil
 }
 
+// ConfirmLegacy can only recover an older uncertain answer by a positive
+// transcript match for its original deterministic message key. A negative
+// result never entitles us to select another recipient or submit a send.
+func (r *decisionAnswerReceipt) ConfirmLegacy(ctx context.Context, machine, session, msgID string,
+	call func(context.Context, string, string, any, any) error, persist func(previous, next *DecisionAnswerReceipt) error,
+) error {
+	if r.Observed != nil || !r.NeedsReconcile || r.Delivery != "pending" || r.RelayText == "" ||
+		r.ProbeID != "" || r.ProbeMachine != "" || r.ProbeSession != "" || r.ProbePhase != "" ||
+		decisionEcho(ctx, machine, session, msgID, call) != proto.EchoSeen {
+		return nil
+	}
+	next := *r
+	next.ProbeMachine, next.ProbeSession, next.ProbeID = machine, session, msgID
+	next.ProbePhase, next.ConfirmedAt = proto.SessionDeliveryDelivered, time.Now().UTC()
+	if err := persist(r, &next); err != nil {
+		return err
+	}
+	*r = next
+	return nil
+}
+
 // Observation distinguishes an accepted relay from an interrupted preparation.
 // A prepared receipt is itself proof of no submission. The node legitimately
 // has no record of a send interrupted before the submission transition.
@@ -285,23 +347,51 @@ func (r decisionAnswerReceipt) Observation(ctx context.Context, call func(contex
 	if r.ProbeMachine == "" || r.ProbeSession == "" || r.ProbeID == "" {
 		return false, false
 	}
-	if r.ProbePhase == proven {
-		return true, false
+	phase := r.phase()
+	if r.GuardedRetry && (r.NotSent() || r.Rejected()) {
+		// The last guarded RPC did not write. It does not establish absence
+		// of the original submission, so obtain fresh proof before retrying.
+		phase = proto.SessionDeliveryUnknown
 	}
-	if r.ProbePhase == prepared {
-		return false, true
+	if phase.AwaitingReceipt() {
+		phase = callerror.ReconcileSessionDelivery(phase, decisionEcho(ctx, r.ProbeMachine, r.ProbeSession, r.ProbeID, call))
 	}
-	seen, unknown := DecisionEcho(ctx, r.ProbeMachine, r.ProbeSession, r.ProbeID, call)
-	return seen, !seen && !unknown && r.ProbePhase == submitted
+	return phase == proto.SessionDeliveryDelivered, phase == proto.SessionDeliveryPrepared ||
+		phase == proto.SessionDeliveryNotSent || phase == proto.SessionDeliveryRejected
+}
+
+// Bind replaces an unreadable snapshot only after the caller has validated
+// the current ask, document, stage, round and occurrence.
+func (r *decisionAnswerReceipt) Bind(block string, persist func(previous, next *DecisionAnswerReceipt) error) bool {
+	if block == r.DecisionBlock {
+		return true
+	}
+	next := *r
+	next.DecisionBlock = block
+	if persist(r, &next) != nil {
+		return false
+	}
+	*r = next
+	return true
+}
+
+// ResumeSettled consumes only the continuation obligation from the same
+// delivery. A failed write leaves the marker available for the next sweep.
+func (r decisionAnswerReceipt) ResumeSettled(persist func(previous, next *DecisionAnswerReceipt) error) {
+	if r.PipelineResumePending {
+		next := r
+		next.PipelineResumePending = false
+		_ = persist(&r, &next)
+	}
 }
 
 // Confirm persists an exact echo before the ledger write. A later failure
 // must not require the same transcript entry to remain available.
 func (r *decisionAnswerReceipt) Confirm(persist func(previous, next *DecisionAnswerReceipt) error) error {
-	if !r.NeedsReconcile || r.ProbePhase == proven {
+	if !r.NeedsReconcile || r.phase() == proto.SessionDeliveryDelivered {
 		return nil
 	}
-	return (decisionProbe{receipt: r, persist: persist}).advance(proven)
+	return (decisionProbe{receipt: r, persist: persist}).advance(proto.SessionDeliveryDelivered)
 }
 
 // OriginalTarget restricts a prepared retry to the worker still linked to the task.
@@ -314,8 +404,8 @@ func (r decisionAnswerReceipt) OriginalTarget(agents []proto.Session) (proto.Ses
 	return proto.Session{}, false
 }
 
-// SendTaskMessage checks the node's delivery flags only for a prepared supervisor
-// relay. A queued or held submission stays tied to its original transcript probe.
+// SendTaskMessage runs the same durable protocol for every ordinary decision
+// reply. A queued submission stays tied to the original transcript probe.
 func SendTaskMessage(ctx context.Context, machine, method string, params map[string]any,
 	call func(context.Context, string, string, any, any) error, afterWrite func(string, error) error,
 ) error {
@@ -324,34 +414,30 @@ func SendTaskMessage(ctx context.Context, machine, method string, params map[str
 		return call(ctx, machine, method, params, nil)
 	}
 	wireMethod := method
-	if p.receipt.ProbePhase == submitted {
+	if p.receipt.GuardedRetry || p.receipt.phase().AwaitingReceipt() {
 		// Have the node verify the same proof again at the write boundary.
 		wireMethod = proto.MethodSessionSendUnseen
 	}
-	if err := p.advance(submitted); err != nil {
+	if err := p.advance(proto.SessionDeliverySubmitted); err != nil {
 		return err
 	}
-	var reply struct {
-		OK        bool   `json:"ok"`
-		Queued    bool   `json:"queued"`
-		Held      bool   `json:"held"`
-		Waits     bool   `json:"waits_on_computer"`
-		Compact   bool   `json:"compact_after_turn"`
-		Duplicate bool   `json:"duplicate"`
-		Delivered string `json:"delivered"`
+	var reply proto.SessionSendReceipt
+	err := call(ctx, machine, wireMethod, params, &reply)
+	phase := callerror.SessionDelivery(reply, err)
+	if saveErr := p.advance(phase); saveErr != nil {
+		return afterWrite(method, errors.Join(err, saveErr))
 	}
-	if err := call(ctx, machine, wireMethod, params, &reply); err != nil {
+	if phase == proto.SessionDeliveryDelivered {
+		return nil
+	}
+	if phase == proto.SessionDeliveryQueued || phase == proto.SessionDeliveryUnknown && p.receipt.GuardedRetry {
+		return afterWrite(method, errors.Join(err, errors.New("waiting for the original decision delivery")))
+	}
+	if err != nil {
 		return err
 	}
-	phase := proven
-	if !reply.OK || reply.Queued || reply.Held || reply.Waits || reply.Compact || reply.Duplicate || reply.Delivered != "" && reply.Delivered != "yes" {
-		phase = accepted
+	if phase == proto.SessionDeliveryRejected || phase == proto.SessionDeliveryNotSent {
+		return errors.New("the computer refused the decision answer")
 	}
-	if err := p.advance(phase); err != nil {
-		return afterWrite(method, err)
-	}
-	if phase == accepted {
-		return afterWrite(method, errors.New("decision relay awaits delivery confirmation"))
-	}
-	return nil
+	return afterWrite(method, errors.New("decision answer awaits delivery confirmation"))
 }

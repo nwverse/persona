@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/nwverse/persona/server/internal/link"
 	"github.com/nwverse/persona/server/internal/node/taskworkspace/local/managedworkspace"
@@ -49,13 +50,21 @@ type checkoutReceipt struct {
 	Request, Source, Common, Destination, InitialHead string
 	Reserved, Checkout, GitDir                        string
 	Result                                            proto.WorktreeCreateResult
+	FilesReady, NeedsTerminal, OpeningTerminal        bool
 }
 
 // CreateWorktreeOnce serializes explicit Agent checkouts across processes. Only
 // a matching node journal can authorize reuse of a nonempty destination.
 func (n *Service) CreateWorktreeOnce(ctx context.Context, in WorktreeCreateParams, reserve bool, create func() (proto.WorktreeCreateResult, error)) (proto.WorktreeCreateResult, error) {
-	if in.WorkspaceKey == "" {
-		return create()
+	return n.createWorktreeOnce(ctx, in, reserve, create, nil)
+}
+
+type checkoutStep func() (proto.WorktreeCreateResult, error)
+
+func (n *Service) createWorktreeOnce(ctx context.Context, in WorktreeCreateParams, reserve bool, create, open checkoutStep) (proto.WorktreeCreateResult, error) {
+	path := proto.ExpandHome(strings.TrimSpace(in.Path), n.home)
+	if in.WorkspaceKey == "" && (!filepath.IsAbs(path) || n.dir == "") {
+		return create() // ordinary validation, no fixed destination or receipt store
 	}
 	var empty proto.WorktreeCreateResult
 	if err := in.ValidateWorkspaceKey(); err != nil {
@@ -69,8 +78,12 @@ func (n *Service) CreateWorktreeOnce(ctx context.Context, in WorktreeCreateParam
 		return empty, err
 	}
 	key := filepath.Join(root, "checkout-"+taskworkspace.Hash(in.WorkspaceKey))
-	dest := realPath(in.Path)
-	for _, name := range []string{key, filepath.Join(root, "root-"+taskworkspace.Hash(dest))} {
+	dest := realPath(filepath.Clean(path))
+	locks := []string{key, filepath.Join(root, "root-"+taskworkspace.Hash(dest))}
+	if in.WorkspaceKey == "" {
+		locks = locks[1:]
+	}
+	for _, name := range locks {
 		if err := managedworkspace.NoLinks(name + ".lock"); err != nil {
 			return empty, err
 		}
@@ -79,6 +92,30 @@ func (n *Service) CreateWorktreeOnce(ctx context.Context, in WorktreeCreateParam
 			return empty, err
 		}
 		defer release()
+	}
+	// Requests A and B can share an empty destination (and even its inode).
+	// Ownership must therefore be checked under the destination lock as
+	// well as the request lock, before accepting either kind of receipt.
+	ownerFile := filepath.Join(root, "checkout-owner-"+taskworkspace.Hash(dest)+".json")
+	if err := managedworkspace.NoLinks(ownerFile); err != nil {
+		return empty, err
+	}
+	if in.WorkspaceKey == "" {
+		// An old hub or a manual checkout can fill a directory reserved by
+		// a crashed operation. Revoke that intent before the unkeyed host
+		// writes, without displacing a checkout which already occupies it.
+		if _, err := os.Stat(ownerFile); err == nil {
+			entries, err := os.ReadDir(dest)
+			if !errors.Is(err, os.ErrNotExist) && (err != nil || len(entries) != 0) {
+				return empty, pathTakenError(ctx, in.Path)
+			}
+			if err := WriteReceipt(ownerFile, ""); err != nil {
+				return empty, err
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return empty, err
+		}
+		return create()
 	}
 	file := key + ".json"
 	if err := managedworkspace.NoLinks(file); err != nil {
@@ -107,13 +144,18 @@ func (n *Service) CreateWorktreeOnce(ctx context.Context, in WorktreeCreateParam
 		if json.Unmarshal(raw, &receipt) != nil || receipt.Request != taskworkspace.Hash(in) || receipt.Source != source.root || receipt.Common != origin || receipt.Destination != dest {
 			return empty, pathTakenError(ctx, in.Path)
 		}
+		owner, err := os.ReadFile(ownerFile)
+		var creator string
+		if err != nil || json.Unmarshal(owner, &creator) != nil || creator != receipt.Request {
+			return empty, pathTakenError(ctx, in.Path)
+		}
 		if receipt.Reserved != "" {
 			if id, err := FileID(in.Path); err != nil || id != receipt.Reserved {
 				return empty, pathTakenError(ctx, in.Path)
 			}
 		}
 		if receipt.Result.Path != "" || managedworkspace.CheckRegistration(ctx, dest, common, false) == "" {
-			return receipt.confirm(ctx, file, in, common)
+			return receipt.confirm(ctx, file, in, common, open)
 		}
 		if _, err := n.CheckoutPath(ctx, source.root, in.Path); err != nil {
 			return empty, err
@@ -149,6 +191,10 @@ func (n *Service) CreateWorktreeOnce(ctx context.Context, in WorktreeCreateParam
 				return empty, err
 			}
 		}
+		receipt.NeedsTerminal = open != nil
+		if err := WriteReceipt(ownerFile, receipt.Request); err != nil {
+			return empty, err
+		}
 		if err := WriteReceipt(file, receipt); err != nil {
 			return empty, err
 		}
@@ -163,13 +209,13 @@ func (n *Service) CreateWorktreeOnce(ctx context.Context, in WorktreeCreateParam
 		return empty, pathTakenError(ctx, in.Path)
 	}
 	receipt.Result = result
-	return receipt.confirm(ctx, file, in, common)
+	return receipt.confirm(ctx, file, in, common, open)
 }
 
 // An interruption inside the host may leave only the intent. In that case
 // require the exact linked registration, checkout branch and frozen commit.
 // A completed receipt additionally pins both directories by filesystem ID.
-func (r *checkoutReceipt) confirm(ctx context.Context, file string, in WorktreeCreateParams, common string) (proto.WorktreeCreateResult, error) {
+func (r *checkoutReceipt) confirm(ctx context.Context, file string, in WorktreeCreateParams, common string, open checkoutStep) (proto.WorktreeCreateResult, error) {
 	var empty proto.WorktreeCreateResult
 	dest := r.Destination
 	checkout, err := FileID(in.Path)
@@ -188,22 +234,71 @@ func (r *checkoutReceipt) confirm(ctx context.Context, file string, in WorktreeC
 	if err != nil {
 		return empty, err
 	}
-	if r.Checkout != "" {
-		if checkout != r.Checkout || admin != r.GitDir || r.Result.Branch != in.Branch || realPath(r.Result.Path) != dest {
-			return empty, pathTakenError(ctx, in.Path)
-		}
-		return r.Result, nil
+	if r.Checkout != "" && (checkout != r.Checkout || admin != r.GitDir || r.Result.Branch != in.Branch || realPath(r.Result.Path) != dest) {
+		return empty, pathTakenError(ctx, in.Path)
 	}
-	if r.Result.Path == "" {
+	if !r.FilesReady {
+		// Git links the checkout before CoW populates its files. Neither that
+		// registration nor a populated index proves checkout completion.
 		head, err := managedworkspace.ReadGit(ctx, dest, "rev-parse", "HEAD")
 		if err != nil || head != r.InitialHead {
 			return empty, pathTakenError(ctx, in.Path)
 		}
-		r.Result = proto.WorktreeCreateResult{Path: in.Path, Branch: in.Branch}
+		if !checkoutPopulated(ctx, dest, dir) {
+			return empty, workspacePending(errors.New("worktree files are not ready"))
+		}
+		if r.Result.Path == "" {
+			r.Result = proto.WorktreeCreateResult{Path: in.Path, Branch: in.Branch}
+		}
+		r.Checkout, r.GitDir, r.FilesReady = checkout, admin, true
+		if err := WriteReceipt(file, r); err != nil {
+			return empty, workspacePending(err)
+		}
 	}
-	r.Checkout, r.GitDir = checkout, admin
+	if !r.NeedsTerminal {
+		return r.Result, nil
+	}
+	if open == nil || r.OpeningTerminal {
+		return empty, workspacePending(errors.New("worktree terminal awaits confirmation"))
+	}
+	// A definite failure can retry the terminal alone. A lost reply must
+	// not start a second terminal on the next node process.
+	r.OpeningTerminal = true
 	if err := WriteReceipt(file, r); err != nil {
-		return empty, &rpc.Error{Code: "worktree_receipt_pending", Message: err.Error(), Data: json.RawMessage(`{"delivered":"unknown"}`)}
+		return empty, workspacePending(err)
 	}
-	return r.Result, nil
+	result, err := open()
+	if err != nil {
+		if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) && !errors.Is(err, rpc.ErrClosed) {
+			r.OpeningTerminal = false
+			if saveErr := WriteReceipt(file, r); saveErr != nil {
+				return empty, workspacePending(saveErr)
+			}
+		}
+		return empty, workspacePending(err)
+	}
+	if result.WorkspaceID == "" || result.Branch != in.Branch || realPath(result.Path) != dest {
+		return empty, workspacePending(errors.New("worktree terminal identity mismatch"))
+	}
+	r.Result, r.NeedsTerminal, r.OpeningTerminal = result, false, false
+	if err := WriteReceipt(file, r); err != nil {
+		return empty, workspacePending(err)
+	}
+	return result, nil
+}
+
+func checkoutPopulated(ctx context.Context, path, admin string) bool {
+	index, err := os.Lstat(filepath.Join(admin, "index"))
+	if err != nil || !index.Mode().IsRegular() || index.Size() == 0 {
+		return false
+	}
+	if _, err := managedworkspace.ReadGit(ctx, path, "diff", "--cached", "--quiet", "--no-ext-diff", "HEAD", "--"); err != nil {
+		return false
+	}
+	_, err = managedworkspace.ReadGit(ctx, path, "diff", "--quiet", "--no-ext-diff", "--")
+	return err == nil
+}
+
+func workspacePending(err error) error {
+	return &rpc.Error{Code: "worktree_receipt_pending", Message: err.Error(), Data: json.RawMessage(`{"delivered":"unknown"}`)}
 }

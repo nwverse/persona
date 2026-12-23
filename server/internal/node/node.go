@@ -3807,15 +3807,7 @@ func (n *Node) handleMethod(ctx context.Context, method string, params json.RawM
 			return n.worktreeCreateAutomatic(withAgentWorktree(worktreeComposerContext(ctx, params), in.ForAgent), in.Kind, in.WorkspaceID, in.Cwd, in.ParentWorkspaceID)
 		}
 		ctx = withAgentWorktree(worktreeComposerContext(ctx, params), in.ForAgent)
-		reserve := false
-		if in.WorkspaceKey != "" {
-			h := n.hosts.Get(cmp.Or(spaceHostKind(in.Kind), n.defaultKind()))
-			w, native := h.(host.Worktreer)
-			reserve = h != nil && (!native || !w.CanWorktree() || in.OpenWorkspace != nil && !*in.OpenWorkspace)
-		}
-		return n.localWorkspace().CreateWorktreeOnce(ctx, in, reserve, func() (proto.WorktreeCreateResult, error) {
-			return n.worktreeCreate(ctx, in.Kind, in.WorkspaceID, in.Cwd, in.Branch, in.Path, in.ParentWorkspaceID, in.OpenWorkspace)
-		})
+		return n.worktreeCreateFixed(ctx, in)
 	case methodWorktreeSource, methodWorktreePreset, methodWorktreeDelete:
 		var in worktreeSourceParams
 		if err := json.Unmarshal(params, &in); err != nil {

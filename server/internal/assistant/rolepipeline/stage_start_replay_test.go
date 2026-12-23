@@ -85,7 +85,11 @@ func TestStageStartCrashReplaysOneNodeExecution(t *testing.T) {
 						UnknownFn:  func(error) bool { return false },
 						LogfFn:     t.Logf,
 						DeliveryFn: func(string) DeliveryHost { return h },
-						NewWorktreeFn: func(ctx context.Context, _ string, _ int, _, cwd, workspaceKey string) (string, error) {
+						NewWorktreeFn: func(ctx context.Context, _ string, _ int, _, cwd string, permit WorkspacePermit) (string, error) {
+							workspaceKey, permitErr := permit(true)
+							if permitErr != nil {
+								return "", permitErr
+							}
 							if !physical {
 								worktrees.Add(1)
 								return checkout, nil

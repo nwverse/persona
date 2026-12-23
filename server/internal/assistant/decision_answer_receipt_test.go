@@ -122,6 +122,9 @@ func TestRecordedDecisionUnknownKeepsReceiptAndRetryIsIdempotent(t *testing.T) {
 		t.Fatalf("delivery receipt: %+v", got)
 	}
 
+	if facts := s.rolePipelineTaskFacts(t.Context(), todo, time.Now()); !facts.Waiting {
+		t.Fatalf("unconfirmed answer allowed working-event resume: %+v", facts)
+	}
 	// A repeated click returns the same durable receipt and never inserts a second decision or starts another send.
 	before := len(sentToAgent(f))
 	again := answerAsk(s, todo.ID, map[string]string{})
@@ -249,12 +252,32 @@ func TestRecordedFreeTextRecoveryStaysADirectOwnerMessage(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("record text: %d %s", rec.Code, rec.Body)
 	}
-	if got := askOf(s, todo.ID).Answer; got == nil || got.Answer != "" || got.Delivery != decisionAnswerPending {
-		t.Fatalf("free-text receipt: %+v", got)
+	intent := askOf(s, todo.ID).Answer
+	if intent == nil || intent.Answer != "" || intent.Delivery != decisionAnswerPending || intent.ProbeID == "" {
+		t.Fatalf("free-text receipt: %+v", intent)
 	}
 	failSends(f, nil)
+	// A network break alone cannot authorize a retry. Require both the echo
+	// and the guarded send to use the exact original recipient and key.
+	var methods []string
+	for _, method := range []string{proto.MethodSessionEchoStatus, proto.MethodSessionSendUnseen} {
+		f.answerNode(method, func(machine string, raw json.RawMessage) (any, error) {
+			var p proto.SessionEchoParams
+			if json.Unmarshal(raw, &p) != nil || machine != intent.ProbeMachine || string(p.SessionID) != intent.ProbeSession || string(p.ClientMsgID) != intent.ProbeID {
+				return nil, errors.New("different decision recipient or key")
+			}
+			methods = append(methods, method)
+			if method == proto.MethodSessionEchoStatus {
+				return proto.SessionEchoStatus{State: proto.EchoKnownUnseen}, nil
+			}
+			return proto.SessionSendReceipt{OK: true}, nil
+		})
+	}
 	if err := s.deliverRecordedDecision(context.Background(), todo.ID, a.AskedAt); err != nil {
 		t.Fatal(err)
+	}
+	if !slices.Equal(methods, []string{proto.MethodSessionEchoStatus, proto.MethodSessionSendUnseen}) {
+		t.Fatalf("unexpected free-text recovery: %v", methods)
 	}
 	assertDecisionRecorded(t, s, database, todo.ID, a)
 	feedBody, rawBody := latestRoutedForTodo(t, s, todo.Origin, todo.ID)

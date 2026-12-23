@@ -566,6 +566,11 @@ func TestHotSwapRetrySurvivesFutureStageHistoryTrimming(t *testing.T) {
 	if len(stored.HotSwaps) != 1 || stored.HotSwaps[0].HandoffSent || stored.Delivery != nil {
 		t.Fatalf("lost failed dispatch: %+v", stored)
 	}
+	otherKey := current
+	otherKey.IdempotencyKey, otherKey.ExpectedRevision = "another-current-key", 0
+	if _, err := HotSwap(ctx, host, "t1", otherKey, now); !errors.Is(err, ErrConflict) || attempts != 1 || len(messages) != 0 {
+		t.Fatalf("another key took over the outstanding dispatch: %v, attempts=%d, messages=%q", err, attempts, messages)
+	}
 	original := stored.HotSwaps[0]
 	for i := range 24 {
 		role := assistantwire.CollaborationRoleSlug("@codeinsight")
@@ -590,6 +595,26 @@ func TestHotSwapRetrySurvivesFutureStageHistoryTrimming(t *testing.T) {
 		if attempts != 2 || len(messages) != 1 || !strings.Contains(messages[0], current.Reason) || strings.Contains(messages[0], "Future assignment") {
 			t.Fatalf("attempts=%d handoff messages=%q", attempts, messages)
 		}
+	}
+	next := assistantwire.RolePipelineHotSwapRequest{Role: "@codeinsight", Reason: "Resume the investigation", IdempotencyKey: "replacement"}
+	got, err := HotSwap(ctx, host, "t1", next, now.Add(2*time.Second))
+	if err != nil || got.Stages[0].Role != next.Role || len(messages) != 2 || !strings.Contains(messages[1], next.Reason) {
+		t.Fatalf("replacement dispatch did not settle: %+v, %v, messages=%q", got, err, messages)
+	}
+	for _, entry := range got.HotSwaps {
+		if entry.RequestKey == current.IdempotencyKey {
+			t.Fatal("the delivered switch was not compacted")
+		}
+	}
+	rev := got.Revision
+	restarted := *host
+	got, err = HotSwap(ctx, &restarted, "t1", current, now.Add(3*time.Second))
+	if err != nil || got.Revision != rev || got.Stages[0].Role != next.Role || attempts != 3 || len(messages) != 2 {
+		t.Fatalf("old key changed assignment or delivered again: %+v, %v, messages=%q", got, err, messages)
+	}
+	current.Reason = "Different request with the original key"
+	if _, err := HotSwap(ctx, &restarted, "t1", current, now.Add(4*time.Second)); !errors.Is(err, ErrNotAllowed) || len(messages) != 2 {
+		t.Fatalf("compacted key accepted a different request: %v, messages=%q", err, messages)
 	}
 }
 
@@ -820,6 +845,27 @@ func TestCancelReplayReleasesSeatsAndArchiveKeepsDelivery(t *testing.T) {
 	if second.Code != http.StatusOK || !strings.Contains(second.Body.String(), `"replayed":true`) ||
 		len(secondReleased) != 2 || len(secondReleased[1]) != 2 {
 		t.Fatalf("cancel replay = %d %s releases=%+v", second.Code, second.Body.String(), secondReleased)
+	}
+	reopened, err := store.load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	reopened.Delivery = nil // the old in-flight delivery has been reconciled
+	if changed, _ := SyncTaskReview(reopened, TaskReviewReopened, "", now); !changed {
+		t.Fatal("task did not reopen")
+	}
+	reopened, err = store.save(reopened, reopened.Revision, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	historical := post(`{"idempotency_key":"cancel-1"}`)
+	mu.Lock()
+	finalReleases := len(released)
+	mu.Unlock()
+	if historical.Code != http.StatusOK || json.Unmarshal(historical.Body.Bytes(), &out) != nil || !out.Replayed ||
+		out.Pipeline.Revision != reopened.Revision || out.Pipeline.State != assistantwire.RolePipelineRunning || finalReleases != 2 {
+		t.Fatalf("replay of retired cancel changed the reopened document or released another seat: %d %s release count=%d",
+			historical.Code, historical.Body, finalReleases)
 	}
 	// Archive keeps an in-flight delivery claim for reconciliation.
 	arch := testPipeline(t, 2)

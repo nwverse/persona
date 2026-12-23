@@ -2,6 +2,7 @@ package rolepipeline
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -30,7 +31,7 @@ type ManagerHost interface {
 	ObservedMode(machine, session string) string
 	CheckWorkerMode(machine, session, mode, planCap string) error
 	ApplyReceipt(ctx context.Context, todoID string, in assistantwire.RolePipelineReceipt, expected int64, now time.Time) (*assistantwire.RolePipeline, assistantwire.RolePipelineDecision, error)
-	NewWorktree(ctx context.Context, todoID string, stageIndex int, machine, cwd, workspaceKey string) (string, error)
+	NewWorktree(ctx context.Context, todoID string, stageIndex int, machine, cwd string, permit WorkspacePermit) (string, error)
 	StartWorker(ctx context.Context, todoID string, resolved assistantwire.ResolvedLaunchWire, pick, worker any, prompt, title string, key proto.StartIdempotencyKey) (proto.Session, error)
 	Delivery(todoID string) DeliveryHost
 	Dispatch(ctx context.Context, todoID string, p *assistantwire.RolePipeline) error
@@ -327,6 +328,9 @@ func startWorkerAt(ctx context.Context, h ManagerHost, todoID string, p *assista
 	cwd := op.Target.Cwd
 	go func() {
 		if plan.Launch.Worktree && op.WorkspaceReadyAt.IsZero() {
+			if op.WorkspaceProtocol == assistantwire.WorkspaceLegacy {
+				return // the previous unkeyed request may already own the path
+			}
 			if op.StartFrom != nil {
 				if err := claimStartStep(ctx, h.Delivery(todoID), cur, true, now); err != nil {
 					if !errors.Is(err, ErrConflict) {
@@ -337,11 +341,11 @@ func startWorkerAt(ctx context.Context, h ManagerHost, todoID string, p *assista
 			}
 			var prepErr error
 			cwd, prepErr = PrepareWorkspace(ctx, h.Delivery(todoID), cur, prev, func() (string, error) {
-				return h.NewWorktree(ctx, todoID, stageIndex, string(prev.MachineID), cwd, op.WorkspaceKey)
+				return h.NewWorktree(ctx, todoID, stageIndex, string(prev.MachineID), cwd, checkoutPermit(ctx, h.Delivery(todoID), cur))
 			})
 			if prepErr != nil {
 				h.Logf("task %s: stage %d prepare handoff workspace: %v", todoID, stageIndex+1, prepErr)
-				if op.WorkspaceKey != "" && (cwd != "" || h.Unknown(prepErr) || errors.Is(prepErr, context.DeadlineExceeded) || errors.Is(prepErr, context.Canceled)) {
+				if op.WorkspaceKey != "" && (cwd != "" || errors.Is(prepErr, errWorkspaceUnconfirmed) || h.Unknown(prepErr) || errors.Is(prepErr, context.DeadlineExceeded) || errors.Is(prepErr, context.Canceled)) {
 					return // reconcile the same workspace after this lease expires
 				}
 				if finishErr := FinishDelivery(ctx, h.Delivery(todoID), op, "", "", prepErr, time.Now()); finishErr != nil && !errors.Is(finishErr, ErrConflict) {
@@ -518,6 +522,7 @@ func HotSwap(ctx context.Context, host RouteHost, todoID string, in assistantwir
 	}
 	var original time.Time
 	var originalStage int
+	fingerprint := hotSwapFingerprint(in)
 	for attempt := 0; attempt < 4; attempt++ {
 		p, err := host.Load(ctx, todoID)
 		if err != nil {
@@ -543,6 +548,15 @@ func HotSwap(ctx context.Context, host RouteHost, todoID string, in assistantwir
 			return nil, ErrConflict
 		}
 		if key != "" {
+			if receipt, ok := p.HotSwapReceipts[key]; ok {
+				legacy := in
+				legacy.StageIndex = targetIdx
+				legacy.Reason = hotSwapReason(in.Reason)
+				if receipt != fingerprint && receipt != "resolved:"+hotSwapFingerprint(legacy) {
+					return nil, actionNotAllowedErr(lang)
+				}
+				return p, nil
+			}
 			for i := len(p.HotSwaps) - 1; i >= 0; i-- {
 				swap := p.HotSwaps[i]
 				if swap.RequestKey != key {
@@ -578,13 +592,25 @@ func HotSwap(ctx context.Context, host RouteHost, todoID string, in assistantwir
 				for i := len(p.HotSwaps) - 1; i >= 0; i-- {
 					if swap := p.HotSwaps[i]; swap.StageIndex == idx {
 						if !swap.HandoffSent && swap.ToRole == in.Role {
+							// Only the owning key can finish an outstanding handoff.
+							if key != "" {
+								return nil, ErrConflict
+							}
 							return dispatchHotSwap(ctx, host, todoID, p, i)
 						}
 						break
 					}
 				}
 			}
-			return p, nil
+			if key == "" {
+				return p, nil
+			}
+			saveHotSwapReceipt(p, key, fingerprint)
+			saved, err := host.Save(ctx, p, p.Revision, now)
+			if errors.Is(err, ErrConflict) {
+				continue
+			}
+			return saved, err
 		}
 		stage := &p.Stages[idx]
 		if stage.PersonalAgent != nil {
@@ -599,7 +625,7 @@ func HotSwap(ctx context.Context, host RouteHost, todoID string, in assistantwir
 		}
 		role, _ := Find(host.CollaborationRoles(ctx), string(in.Role))
 		stage.Launcher, stage.Runtime, stage.Model = cmpOr(in.Launcher, role.Launcher), cmpOr(in.Runtime, role.Runtime), cmpOr(in.Model, role.Model)
-		swap := assistantwire.RolePipelineHotSwap{StageIndex: idx, FromRole: from, ToRole: in.Role, Runtime: in.Runtime, Launcher: in.Launcher, Model: in.Model, Reason: textfmt.Clip(strings.TrimSpace(in.Reason), 300), RequestKey: key, At: now}
+		swap := assistantwire.RolePipelineHotSwap{StageIndex: idx, FromRole: from, ToRole: in.Role, Runtime: in.Runtime, Launcher: in.Launcher, Model: in.Model, Reason: hotSwapReason(in.Reason), RequestKey: key, RequestFingerprint: fingerprint, At: now}
 		recordHotSwap(p, swap)
 		saved, err := host.Save(ctx, p, p.Revision, now)
 		if errors.Is(err, ErrConflict) {
@@ -632,9 +658,27 @@ func recordHotSwap(p *assistantwire.RolePipeline, swap assistantwire.RolePipelin
 	for i, item := range p.HotSwaps {
 		if i >= len(p.HotSwaps)-history || !item.HandoffSent && latest[item.StageIndex] == i || ownsHotSwapDelivery(p.Delivery, item) {
 			kept = append(kept, item)
+			continue
 		}
+		fingerprint := item.RequestFingerprint
+		if fingerprint == "" {
+			fingerprint = "resolved:" + hotSwapFingerprint(assistantwire.RolePipelineHotSwapRequest{
+				StageIndex: item.StageIndex, Role: item.ToRole, Runtime: item.Runtime, Launcher: item.Launcher, Model: item.Model, Reason: item.Reason,
+			})
+		}
+		saveHotSwapReceipt(p, item.RequestKey, fingerprint)
 	}
 	p.HotSwaps = kept
+}
+
+func saveHotSwapReceipt(p *assistantwire.RolePipeline, key, fingerprint string) {
+	if key == "" {
+		return
+	}
+	if p.HotSwapReceipts == nil {
+		p.HotSwapReceipts = make(map[string]string)
+	}
+	p.HotSwapReceipts[key] = fingerprint
 }
 
 // An ordinary stage can wait for its first worker. A current-role switch
@@ -681,11 +725,24 @@ func dispatchHotSwap(ctx context.Context, host RouteHost, todoID string, p *assi
 	return cur, localizedErr(ErrConflict, host.Lang(ctx), "assistant-role_pipeline.err_no_runner")
 }
 
-// hotSwapMatches reports whether a recorded hot swap is the exact same request (stage, role, runtime, model and
-// launcher); a key reused for a different request must not be treated as an idempotent replay.
+func hotSwapReason(reason string) string { return textfmt.Clip(strings.TrimSpace(reason), 300) }
+
+func hotSwapFingerprint(in assistantwire.RolePipelineHotSwapRequest) string {
+	in.IdempotencyKey, in.ExpectedRevision = "", 0
+	in.Role = assistantwire.CollaborationRoleSlug(strings.ToLower(strings.TrimSpace(string(in.Role))))
+	in.Reason = strings.TrimSpace(in.Reason)
+	raw, _ := json.Marshal(in) // the request is composed only of strings and integers
+	return fmt.Sprintf("%x", sha256.Sum256(raw))
+}
+
+// New receipts retain the original stage expression, even when that expression
+// meant the current stage. Older records retained only the resolved index.
 func hotSwapMatches(swap assistantwire.RolePipelineHotSwap, targetIdx int, in assistantwire.RolePipelineHotSwapRequest) bool {
+	if swap.RequestFingerprint != "" {
+		return swap.RequestFingerprint == hotSwapFingerprint(in)
+	}
 	return swap.StageIndex == targetIdx && strings.EqualFold(string(swap.ToRole), string(in.Role)) &&
-		swap.Runtime == in.Runtime && swap.Model == in.Model && swap.Launcher == in.Launcher
+		swap.Runtime == in.Runtime && swap.Model == in.Model && swap.Launcher == in.Launcher && swap.Reason == hotSwapReason(in.Reason)
 }
 
 // Resume reopens a blocked/needs_user pipeline (granting an extra rework round if exhausted, or retrying the current

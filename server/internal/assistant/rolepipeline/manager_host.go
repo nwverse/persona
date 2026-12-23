@@ -29,7 +29,7 @@ type managerHostAdapter struct {
 	ObservedModeFn       func(machine, session string) string
 	CheckWorkerModeFn    func(machine, session, mode, planCap string) error
 	ApplyReceiptFn       func(ctx context.Context, todoID string, in assistantwire.RolePipelineReceipt, expected int64, now time.Time) (*assistantwire.RolePipeline, assistantwire.RolePipelineDecision, error)
-	NewWorktreeFn        func(ctx context.Context, todoID string, stageIndex int, machine, cwd, workspaceKey string) (string, error)
+	NewWorktreeFn        func(ctx context.Context, todoID string, stageIndex int, machine, cwd string, permit WorkspacePermit) (string, error)
 	StartWorkerFn        func(ctx context.Context, todoID string, resolved assistantwire.ResolvedLaunchWire, pick, worker any, prompt, title string, key proto.StartIdempotencyKey) (proto.Session, error)
 	DeliveryFn           func(todoID string) DeliveryHost
 	DispatchFn           func(ctx context.Context, todoID string, p *assistantwire.RolePipeline) error
@@ -82,8 +82,8 @@ func (h *managerHostAdapter) CheckWorkerMode(machine, session, mode, planCap str
 func (h *managerHostAdapter) ApplyReceipt(ctx context.Context, id string, in assistantwire.RolePipelineReceipt, expected int64, now time.Time) (*assistantwire.RolePipeline, assistantwire.RolePipelineDecision, error) {
 	return h.ApplyReceiptFn(ctx, id, in, expected, now)
 }
-func (h *managerHostAdapter) NewWorktree(ctx context.Context, id string, stageIndex int, machine, cwd, workspaceKey string) (string, error) {
-	return h.NewWorktreeFn(ctx, id, stageIndex, machine, cwd, workspaceKey)
+func (h *managerHostAdapter) NewWorktree(ctx context.Context, id string, stageIndex int, machine, cwd string, permit WorkspacePermit) (string, error) {
+	return h.NewWorktreeFn(ctx, id, stageIndex, machine, cwd, permit)
 }
 func (h *managerHostAdapter) StartWorker(ctx context.Context, id string, resolved assistantwire.ResolvedLaunchWire, pick, worker any, prompt, title string, key proto.StartIdempotencyKey) (proto.Session, error) {
 	return h.StartWorkerFn(ctx, id, resolved, pick, worker, prompt, title, key)

@@ -264,13 +264,23 @@ type RolePipelineHotSwap struct {
 	Launcher   string                `json:"launcher,omitempty"`
 	Reason     string                `json:"reason,omitempty"`
 	// RequestKey is the server-internal idempotency key of the hot-swap request that recorded this switch.
-	RequestKey  string    `json:"request_key,omitempty"`
-	HandoffSent bool      `json:"handoff_sent"`
-	At          time.Time `json:"at"`
+	RequestKey         string    `json:"request_key,omitempty"`
+	RequestFingerprint string    `json:"request_fingerprint,omitempty"`
+	HandoffSent        bool      `json:"handoff_sent"`
+	At                 time.Time `json:"at"`
 }
 
 // RolePipeline is one to-do's pipeline document (the durable row's body).
 type RolePipelineTodoID string
+
+// RoleWorkspaceProtocol records the node capability chosen before checkout creation.
+type RoleWorkspaceProtocol string
+
+const (
+	WorkspacePreparing RoleWorkspaceProtocol = "preparing"
+	WorkspaceLegacy    RoleWorkspaceProtocol = "legacy"
+	WorkspaceReceipts  RoleWorkspaceProtocol = "receipts"
+)
 
 // RoleStageDelivery is the one outstanding handoff for this document.
 // Target.SessionID is set for a message to an existing worker, empty for a new start.
@@ -283,6 +293,7 @@ type RoleStageDelivery struct {
 	// StartFrom pins the checkout and authority source from which to rebuild a
 	// worker launch. A legacy claim without this input is observation-only.
 	StartFrom           *RolePipelineStageSession `json:"start_from,omitempty"`
+	WorkspaceProtocol   RoleWorkspaceProtocol     `json:"workspace_protocol,omitempty"`
 	WorkspaceKey        string                    `json:"workspace_key,omitempty"`
 	WorkspaceLeaseUntil time.Time                 `json:"workspace_lease_until,omitzero"`
 	WorkspaceReadyAt    time.Time                 `json:"workspace_ready_at,omitzero"`
@@ -303,6 +314,10 @@ type RolePipelineReceiptNudge struct {
 	SessionID  RolePipelineSessionID `json:"session_id,omitempty"`
 	Count      int                   `json:"count"`
 	Max        int                   `json:"max"`
+	// A queued reminder owns LastKey until the device confirms delivery.
+	// RetryUnseen keeps the node-side echo guard across interrupted retries.
+	Delivery    proto.SessionDeliveryState `json:"delivery,omitempty"`
+	RetryUnseen bool                       `json:"retry_unseen,omitempty"`
 	// Attempts counts the send attempts spent on the current reminder, including retries of an unconfirmed one.
 	Attempts    int               `json:"attempts,omitempty"`
 	LastKey     string            `json:"last_key,omitempty"`
@@ -323,12 +338,14 @@ type RolePipelineRecoveryOp struct {
 	Revision           int64                      `json:"revision"`
 	At                 time.Time                  `json:"at"`
 	// Pending marks an operation whose state change is persisted but whose side effect has not completed yet.
-	Pending        bool      `json:"pending,omitempty"`
-	DecisionResume bool      `json:"decision_resume,omitempty"`
-	NudgeAttempts  int       `json:"nudge_attempts,omitempty"`
-	NudgeChecks    int       `json:"nudge_checks,omitempty"`
-	NudgeRetryAt   time.Time `json:"nudge_retry_at,omitzero"`
-	NudgeSubmitted bool      `json:"nudge_submitted,omitempty"`
+	Pending          bool                       `json:"pending,omitempty"`
+	DecisionResume   bool                       `json:"decision_resume,omitempty"`
+	NudgeAttempts    int                        `json:"nudge_attempts,omitempty"`
+	NudgeChecks      int                        `json:"nudge_checks,omitempty"`
+	NudgeRetryAt     time.Time                  `json:"nudge_retry_at,omitzero"`
+	NudgeSubmitted   bool                       `json:"nudge_submitted,omitempty"`
+	NudgeDelivery    proto.SessionDeliveryState `json:"nudge_delivery,omitempty"`
+	NudgeRetryUnseen bool                       `json:"nudge_retry_unseen,omitempty"`
 	// Target binding: the document identity and stage the operation was applied to, so a pending operation is never
 	// resumed against a task that has since advanced or a new document.
 	DocCreatedAt    time.Time             `json:"doc_created_at,omitzero"`
@@ -385,6 +402,9 @@ type RolePipeline struct {
 	Attempts        []RolePipelineAttempt `json:"attempts,omitempty"`
 	Reworks         []RolePipelineRework  `json:"reworks,omitempty"`
 	HotSwaps        []RolePipelineHotSwap `json:"hot_swaps,omitempty"`
+	// HotSwapReceipts preserves settled or superseded request fingerprints
+	// after their detailed history leaves the document.
+	HotSwapReceipts map[string]string `json:"hot_swap_receipts,omitempty"`
 	// StageHeads keeps the last accepted commit head by stage index, so a review can be held to the exact commit.
 	StageHeads []string `json:"stage_heads,omitempty"`
 	// StageSessions: the Agent each stage started on, for no-duplicate Stage 0 dispatch and compatible handoff.
@@ -409,6 +429,8 @@ type RolePipeline struct {
 	ArchivedAt time.Time `json:"archived_at,omitzero"`
 	// CancelKey records the idempotency key of the cancel request that closed this pipeline.
 	CancelKey string `json:"cancel_key,omitempty"`
+	// CancelReceipts keeps older cancellations from closing a reopened document.
+	CancelReceipts map[string]bool `json:"cancel_receipts,omitempty"`
 	// ReopenPending keeps the task's reopen until the previous operation releases its assignments.
 	ReopenPending bool `json:"reopen_pending,omitempty"`
 	// RetiredSeats keeps cancelled assignments until their exact links have been released.

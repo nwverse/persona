@@ -71,7 +71,7 @@ func planReceiptNudge(p *assistantwire.RolePipeline, ss assistantwire.RolePipeli
 	n := p.ReceiptNudge
 	matchesTarget := n != nil && n.StageIndex == p.Current && n.Round == round &&
 		(n.MachineID == "" || n.MachineID == machine) && (n.SessionID == "" || n.SessionID == session)
-	if matchesTarget && n.Escalated {
+	if matchesTarget && (n.Escalated || pendingAutomaticNudge(p)) {
 		return receiptNudgeNone, false
 	}
 	if matchesTarget && n.Count > 0 && n.SentAt.IsZero() {
@@ -86,6 +86,7 @@ func planReceiptNudge(p *assistantwire.RolePipeline, ss assistantwire.RolePipeli
 			n.Max = ReceiptNudgeMax
 		}
 		n.Attempts++
+		n.Delivery = proto.SessionDeliveryPrepared
 		n.LastAt = now
 		n.NextAt = now.Add(ReceiptNudgeDelay * time.Duration(n.Attempts))
 		p.UpdatedAt = now
@@ -107,6 +108,7 @@ func planReceiptNudge(p *assistantwire.RolePipeline, ss assistantwire.RolePipeli
 		}
 		n.Count++
 		n.Attempts = 1
+		n.Delivery, n.RetryUnseen = proto.SessionDeliveryPrepared, false
 		n.LastKey = string(proto.NewStartIdempotencyKey(now))
 		n.LastAt = now
 		n.SentAt = time.Time{}
@@ -116,7 +118,7 @@ func planReceiptNudge(p *assistantwire.RolePipeline, ss assistantwire.RolePipeli
 	}
 	p.ReceiptNudge = &assistantwire.RolePipelineReceiptNudge{
 		StageIndex: p.Current, Round: round, MachineID: machine, SessionID: session,
-		Count: 1, Max: ReceiptNudgeMax, Attempts: 1,
+		Count: 1, Max: ReceiptNudgeMax, Attempts: 1, Delivery: proto.SessionDeliveryPrepared,
 		LastKey: string(proto.NewStartIdempotencyKey(now)), LastAt: now, NextAt: now.Add(ReceiptNudgeDelay),
 	}
 	p.UpdatedAt = now
@@ -156,7 +158,7 @@ func ReceiptNudgeMessage(p *assistantwire.RolePipeline, n *assistantwire.RolePip
 }
 
 func nudgeTargetMatches(cur, expected *assistantwire.RolePipeline) bool {
-	if cur == nil || expected == nil || cur.ReceiptNudge == nil || expected.ReceiptNudge == nil {
+	if currentNudge(cur) == nil || currentNudge(expected) == nil || cur.TodoID != expected.TodoID {
 		return false
 	}
 	if !cur.CreatedAt.Equal(expected.CreatedAt) || cur.Current != expected.Current || cur.ReworkRounds != expected.ReworkRounds {
@@ -168,7 +170,9 @@ func nudgeTargetMatches(cur, expected *assistantwire.RolePipeline) bool {
 	if !cur.ReceiptNudge.SentAt.IsZero() || !expected.ReceiptNudge.SentAt.IsZero() {
 		return false
 	}
-	if cur.ReceiptNudge.Count != expected.ReceiptNudge.Count || cur.ReceiptNudge.Attempts != expected.ReceiptNudge.Attempts {
+	if cur.ReceiptNudge.Count != expected.ReceiptNudge.Count || cur.ReceiptNudge.Attempts != expected.ReceiptNudge.Attempts ||
+		cur.ReceiptNudge.Delivery != expected.ReceiptNudge.Delivery || cur.ReceiptNudge.RetryUnseen != expected.ReceiptNudge.RetryUnseen ||
+		!cur.ReceiptNudge.NextAt.Equal(expected.ReceiptNudge.NextAt) {
 		return false
 	}
 	curSS, curOK := StageSessionFor(cur, cur.Current)
@@ -191,56 +195,35 @@ func nudgeSendable(p *assistantwire.RolePipeline) bool {
 
 // SendReceiptNudge delivers the persisted reminder key to the stage's bound session and records the confirmed send.
 func SendReceiptNudge(ctx context.Context, h DeliveryHost, p *assistantwire.RolePipeline, lang string, now time.Time) error {
-	if p == nil || p.ReceiptNudge == nil || p.ReceiptNudge.LastKey == "" {
-		return ErrConflict
-	}
-	// Re-read immediately before sending: a stale timer or caller must not wake a cancelled, handed-off or old-stage
-	// session or send a reminder for a superseded key, a key that was already sent, or while a real owner decision,
-	// hold or external wait is in force.
-	cur, err := h.Load(ctx)
-	if err != nil {
-		return err
-	}
-	if !h.On(ctx) || !nudgeSendable(cur) || !nudgeTargetMatches(cur, p) {
+	if !h.On(ctx) || currentNudge(p) == nil || p.ReceiptNudge.LastKey == "" || p.ReceiptNudge.Delivery != proto.SessionDeliveryPrepared {
 		return ErrConflict
 	}
 	source, ok := h.(SessionSource)
 	if !ok {
 		return ErrConflict
 	}
-	sessions, known := source.StageSessions(ctx, cur)
-	if !known || ObserveSessions(cur, sessions, now) != assistantwire.RolePipelineEffectiveStateReceiptMissing || factsBlockAuto(taskFactsOf(h, ctx)) {
-		return ErrConflict
-	}
-	ss, ok := StageSessionFor(cur, cur.Current)
-	if !ok || ss.SessionID == "" || ss.MachineID == "" {
-		return fmt.Errorf("%w: %s", ErrInvalid, "the current stage has no bound session to remind")
-	}
-	if _, err := sendReceiptReminder(ctx, h, cur, ss, cur.ReceiptNudge, lang, assistantwire.DeviceSessionSend); err != nil {
+	// Only the winner may write to the device. A crash after this CAS
+	// leaves an exact key for the poller to probe before any retry.
+	claim, err := updateAutomaticNudge(ctx, h, p, now, proto.SessionDeliverySubmitted, false)
+	if err != nil {
 		return err
 	}
-	updated := false
-	if _, _, err := Update(
-		func() (*assistantwire.RolePipeline, error) { return h.Load(ctx) },
-		func(cur *assistantwire.RolePipeline, expected int64, at time.Time) (*assistantwire.RolePipeline, error) {
-			return h.Save(ctx, cur, expected, at)
-		}, now, func(latest *assistantwire.RolePipeline) (assistantwire.RolePipelineDecision, bool, error) {
-			if !nudgeSendable(latest) || !nudgeTargetMatches(latest, cur) || factsBlockAuto(taskFactsOf(h, ctx)) {
-				updated = false
-				return assistantwire.RolePipelineDecision{}, false, nil
-			}
-			latest.ReceiptNudge.SentAt = now
-			latest.ReceiptNudge.NextAt = now.Add(ReceiptNudgeDelay)
-			latest.UpdatedAt = now
-			updated = true
-			return assistantwire.RolePipelineDecision{}, true, nil
-		}); err != nil {
-		return err
-	}
-	if !updated {
+	sessions, known := source.StageSessions(ctx, claim)
+	cur, err := h.Load(ctx)
+	if err != nil || !h.On(ctx) || !nudgeSendable(cur) || !nudgeTargetMatches(cur, claim) ||
+		!known || ObserveSessions(cur, sessions, now) != assistantwire.RolePipelineEffectiveStateReceiptMissing || factsBlockAuto(taskFactsOf(h, ctx)) {
+		// No RPC was made. A later observation can retry this exact key.
+		if _, err := updateAutomaticNudge(context.WithoutCancel(ctx), h, claim, now, proto.SessionDeliveryNotSent, false); err != nil {
+			return err
+		}
 		return ErrConflict
 	}
-	return nil
+	ss, _ := StageSessionFor(cur, cur.Current)
+	status, sendErr := sendReceiptReminder(ctx, h, cur, ss, cur.ReceiptNudge, lang, cur.ReceiptNudge.RetryUnseen)
+	if _, err := updateAutomaticNudge(context.WithoutCancel(ctx), h, claim, now, status, false); err != nil {
+		return err
+	}
+	return reminderOutcome(status, sendErr, lang)
 }
 
 // SelfHealReceiptMissing observes the bound stage session and advances the bounded reminder/escalation loop for a
@@ -249,6 +232,9 @@ func SendReceiptNudge(ctx context.Context, h DeliveryHost, p *assistantwire.Role
 func SelfHealReceiptMissing(ctx context.Context, h DeliveryHost, p *assistantwire.RolePipeline, now time.Time) error {
 	if p == nil || !h.On(ctx) || !NeedsReceiptWatch(p) {
 		return nil
+	}
+	if pendingAutomaticNudge(p) {
+		return reconcileAutomaticNudge(ctx, h, p, now)
 	}
 	if facts := taskFactsOf(h, ctx); factsBlockAuto(facts) {
 		return nil
@@ -304,7 +290,7 @@ func SelfHealReceiptMissing(ctx context.Context, h DeliveryHost, p *assistantwir
 		if l, ok := h.(LanguageSource); ok {
 			lang = l.Lang(ctx)
 		}
-		if sendErr := SendReceiptNudge(ctx, h, saved, lang, now); sendErr != nil {
+		if sendErr := SendReceiptNudge(ctx, h, saved, lang, now); sendErr != nil && !errors.Is(sendErr, ErrConflict) {
 			if log, ok := h.(interface{ Logf(string, ...any) }); ok {
 				log.Logf("task %s: stage %d receipt reminder: %v", saved.TodoID, saved.Current+1, sendErr)
 			}
@@ -419,31 +405,6 @@ func ScheduleReceiptNudge(ctx context.Context, h DeliveryHost, p *assistantwire.
 	})
 }
 
-func sendReceiptReminder(ctx context.Context, h DeliveryHost, cur *assistantwire.RolePipeline, ss assistantwire.RolePipelineStageSession, n *assistantwire.RolePipelineReceiptNudge, lang, method string) (bool, error) {
-	text := ReceiptNudgeMessage(cur, n, lang)
-	sendCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	defer cancel()
-	var reply struct {
-		OK      bool `json:"ok"`
-		Queued  bool `json:"queued"`
-		Waits   bool `json:"waits_on_computer"`
-		Compact bool `json:"compact_after_turn"`
-	}
-	err := h.Call(sendCtx, string(ss.MachineID), method, map[string]any{
-		"session_id": string(ss.SessionID), "client_msg_id": n.LastKey, "text": text,
-	}, &reply)
-	if err != nil {
-		return false, err
-	}
-	if reply.Queued || reply.Waits || reply.Compact {
-		return false, nil
-	}
-	if !reply.OK {
-		return false, errors.New("the computer did not accept the stage reminder")
-	}
-	return true, nil
-}
-
 func stageActiveState(p *assistantwire.RolePipeline) assistantwire.RolePipelineState {
 	if p != nil && len(p.Reworks) > 0 && p.Reworks[len(p.Reworks)-1].ToStage == p.Current && p.ReworkRounds > 0 {
 		return assistantwire.RolePipelineStateRework
@@ -487,6 +448,9 @@ func ResumePipelineWithTodo[T any](ctx context.Context, h ResumeHost, todoID str
 }
 
 func (trigger ResumeTrigger) decisionResumeSettled(p *assistantwire.RolePipeline, acceptedAt time.Time) bool {
+	if trigger.block == pendingDecisionBlock {
+		return false
+	}
 	if p == nil || settled(p) || handoffClaimed(p) || p.CreatedAt.After(acceptedAt) {
 		return true
 	}
@@ -525,30 +489,52 @@ type ResumeTrigger struct {
 	block             string
 }
 
-// BindDecision captures the block at receipt of the owner's words. A missing
-// or unreadable pipeline cannot authorize a future block, even on the same task.
-func BindDecision(ctx context.Context, h PipelineStoreHost, id string) string {
+// A failed read carries an obligation to bind, not evidence that the
+// decision had no pipeline. Keep the historical value for rolling upgrades.
+const pendingDecisionBlock = "unavailable"
+
+func readDecisionBlock(ctx context.Context, h PipelineStoreHost, id string) (string, *assistantwire.RolePipeline) {
 	if h.On(ctx) && h.Store() != nil {
-		h = seatStore{h} // read the current row even if this manager has an older cache entry
+		h = seatStore{h} // bypass a potentially stale manager snapshot
 	}
 	p, err := LoadReadOnly(ctx, h, id)
-	if err != nil {
-		return "unavailable"
+	switch {
+	case err != nil:
+		return pendingDecisionBlock, nil
+	case p == nil:
+		return "none", nil
+	case p.State != assistantwire.RolePipelineNeedsUser || settled(p) || p.Current < 0 || p.Current >= len(p.Stages):
+		return fmt.Sprintf("inactive/%s/%d/%d", p.CreatedAt.UTC().Format(time.RFC3339Nano), p.ReworkRounds, p.Current), p
 	}
-	if p == nil {
-		return "none"
-	}
-	if p.State != assistantwire.RolePipelineNeedsUser || settled(p) ||
-		p.Current < 0 || p.Current >= len(p.Stages) {
-		return fmt.Sprintf("inactive/%s/%d/%d", p.CreatedAt.UTC().Format(time.RFC3339Nano), p.ReworkRounds, p.Current)
-	}
-	return decisionBlock(p)
+	return decisionBlock(p), p
 }
 
-// CanRetryDecision requires a known, unchanged pipeline observation. An
-// unavailable read cannot stand in for a task with no pipeline.
-func CanRetryDecision(ctx context.Context, h PipelineStoreHost, id, original string) bool {
-	return original != "" && original != "unavailable" && original == BindDecision(ctx, h, id)
+// BindDecision captures the block at receipt of the owner's words.
+func BindDecision(ctx context.Context, h PipelineStoreHost, id string) string {
+	key, _ := readDecisionBlock(ctx, h, id)
+	return key
+}
+
+// ResolveDecisionBlock can recover a missing binding only from a document
+// and block that already existed when this exact ask was issued. A later
+// block, missing evidence or another failed read cannot consume the answer.
+func ResolveDecisionBlock(ctx context.Context, h PipelineStoreHost, id, original string, asked, answered time.Time, retry bool) (string, bool) {
+	if original != pendingDecisionBlock && !retry {
+		return original, true
+	}
+	current, p := readDecisionBlock(ctx, h, id)
+	if current == pendingDecisionBlock {
+		return original, false
+	}
+	if original != pendingDecisionBlock {
+		return original, current == original
+	}
+	if asked.IsZero() || answered.Before(asked) || p == nil || p.CreatedAt.IsZero() || p.CreatedAt.After(asked) ||
+		p.State != assistantwire.RolePipelineNeedsUser || settled(p) || p.Current < 0 || p.Current >= len(p.Stages) ||
+		blockedOccurrence(p).IsZero() || blockedOccurrence(p).After(asked) {
+		return original, false
+	}
+	return current, true
 }
 
 func decisionBlock(p *assistantwire.RolePipeline) string {

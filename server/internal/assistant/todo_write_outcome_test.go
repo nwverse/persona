@@ -477,10 +477,35 @@ func TestAcceptRecommendationSettlesBeforeDeliveryAndRetriesTheReceipt(t *testin
 	if got := listedAsk(t, s, todo.ID); got != nil {
 		t.Fatalf("answered ask still listed: %+v", got)
 	}
+	intent := askOf(s, todo.ID).Answer
+	if intent == nil || intent.ProbeID == "" {
+		t.Fatalf("in-doubt recommendation lost its original target: %+v", intent)
+	}
 	failSends(f, nil)
+	before := len(sentToAgent(f))
+	if pending := answerAsk(s, todo.ID, map[string]string{}); pending.Code != http.StatusAccepted || len(sentToAgent(f)) != before {
+		t.Fatalf("retry without receipt evidence: %d %s", pending.Code, pending.Body)
+	}
+	var methods []string
+	for _, method := range []string{proto.MethodSessionEchoStatus, proto.MethodSessionSendUnseen} {
+		f.answerNode(method, func(machine string, raw json.RawMessage) (any, error) {
+			var p proto.SessionEchoParams
+			if json.Unmarshal(raw, &p) != nil || machine != intent.ProbeMachine || string(p.SessionID) != intent.ProbeSession || string(p.ClientMsgID) != intent.ProbeID {
+				return nil, errors.New("different recommendation recipient or key")
+			}
+			methods = append(methods, method)
+			if method == proto.MethodSessionEchoStatus {
+				return proto.SessionEchoStatus{State: proto.EchoKnownUnseen}, nil
+			}
+			return proto.SessionSendReceipt{OK: true}, nil
+		})
+	}
 	retry := answerAsk(s, todo.ID, map[string]string{})
 	if retry.Code != http.StatusOK {
 		t.Fatalf("retry after cleared failure failed: %d %s", retry.Code, retry.Body)
+	}
+	if !slices.Equal(methods, []string{proto.MethodSessionEchoStatus, proto.MethodSessionSendUnseen}) {
+		t.Fatalf("unexpected recommendation retry: %v", methods)
 	}
 	if a := askOf(s, todo.ID); a == nil || a.Answer.Delivery != decisionAnswerSent {
 		t.Fatalf("delivery not confirmed: %+v", a)
@@ -499,7 +524,7 @@ func TestDecisionRelaySendsStableClientMsgIDAndReconcilesEchoSeen(t *testing.T) 
 
 				var sentIDs []string
 				failNext := true
-				f.answerNode(DeviceSessionSend, func(_ string, raw json.RawMessage) (any, error) {
+				sendReply := func(_ string, raw json.RawMessage) (any, error) {
 					var p struct {
 						ClientMsgID string `json:"client_msg_id"`
 					}
@@ -510,6 +535,11 @@ func TestDecisionRelaySendsStableClientMsgIDAndReconcilesEchoSeen(t *testing.T) 
 						return nil, context.DeadlineExceeded
 					}
 					return map[string]any{"ok": true}, nil
+				}
+				f.answerNode(DeviceSessionSend, sendReply)
+				f.answerNode(proto.MethodSessionSendUnseen, sendReply)
+				f.answerNode(proto.MethodSessionEchoStatus, func(string, json.RawMessage) (any, error) {
+					return proto.SessionEchoStatus{State: proto.EchoKnownUnseen}, nil
 				})
 
 				round := viewRound(t, s, todo.ID, askDecisionPrefix)
@@ -657,7 +687,7 @@ func TestDecisionRelaySendsStableClientMsgIDAndReconcilesEchoSeen(t *testing.T) 
 		s.waitWorkEvents()
 	})
 
-	t.Run("switched_session_gets_distinct_client_msg_id", func(t *testing.T) {
+	t.Run("switched_session_cannot_receive_an_uncertain_answer", func(t *testing.T) {
 		s, f, todo, _, _ := conclusionService(t, false)
 		askRyokanDecision(t, s, f, todo.ID)
 		if err := s.linkTodoAgent(context.Background(), todo.ID, "box", "s2", "Backup", "/code/app", "claude"); err != nil {
@@ -693,22 +723,13 @@ func TestDecisionRelaySendsStableClientMsgIDAndReconcilesEchoSeen(t *testing.T) 
 			Status: proto.StatusIdle, State: proto.StateIdle, UpdatedAt: time.Now(),
 			Capabilities: &proto.SessionCapabilities{Send: true, Read: true},
 		})
-		if rec := answerAsk(s, todo.ID, map[string]string{"asked_at": round}); rec.Code != http.StatusOK {
-			t.Fatalf("retry attempt to s2: %d %s", rec.Code, rec.Body)
+		if rec := answerAsk(s, todo.ID, map[string]string{"asked_at": round}); rec.Code != http.StatusAccepted {
+			t.Fatalf("replacement session settled the uncertain send: %d %s", rec.Code, rec.Body)
 		}
-		if len(attempts) != 2 {
-			t.Fatalf("attempts = %+v, want 2", attempts)
-		}
-		if attempts[0].sessionID != "s1" || attempts[1].sessionID != "s2" {
-			t.Fatalf("target sessions = %+v, want s1 then s2", attempts)
-		}
-		if attempts[0].clientMsgID == attempts[1].clientMsgID ||
-			!strings.Contains(attempts[0].clientMsgID, ":s1:") ||
-			!strings.Contains(attempts[1].clientMsgID, ":s2:") {
-			t.Fatalf("client_msg_ids across session switch = %+v, want distinct session-scoped IDs", attempts)
-		}
-		if got := listedAsk(t, s, todo.ID); got != nil {
-			t.Fatalf("ask still open after s2 delivery: %+v", got)
+		receipt := askOf(s, todo.ID).Answer
+		if len(attempts) != 1 || attempts[0].sessionID != "s1" || receipt.ProbeSession != "s1" ||
+			receipt.ProbeID != attempts[0].clientMsgID || !strings.Contains(receipt.ProbeID, ":s1:") {
+			t.Fatalf("lost the original recipient or send key: %+v receipt=%+v", attempts, receipt)
 		}
 		s.waitWorkEvents()
 	})

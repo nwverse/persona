@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 type observedStore struct {
@@ -78,9 +79,21 @@ type observedHub struct {
 	flag        string
 	interrupted atomic.Pointer[assistant.DeviceCall]
 	retried     atomic.Pointer[assistant.DeviceCall]
+	refuse      atomic.Bool
+	notSent     atomic.Bool
+	attempts    atomic.Int32
 }
 
 func (h *observedHub) DeviceCall(ctx context.Context, call assistant.DeviceCall) (json.RawMessage, error) {
+	if call.Method == assistantwire.DeviceSessionSend || call.Method == proto.MethodSessionSendUnseen {
+		h.attempts.Add(1)
+		if h.refuse.CompareAndSwap(true, false) {
+			return nil, &rpc.Error{Code: "dialog_open", Message: "a dialog is open", Data: json.RawMessage(`{"delivered":"none"}`)}
+		}
+		if h.notSent.CompareAndSwap(true, false) {
+			return nil, rpc.NotSent(errors.New("not written"))
+		}
+	}
 	if h.flag == "unseen" {
 		switch call.Method {
 		case assistantwire.DeviceSessionSend:
@@ -292,7 +305,7 @@ func TestRecommendedSupervisorRelayWaitsForConfirmedDelivery(t *testing.T) {
 	hub.flag = "queued"
 	relayDecision(t, fresh(), "Wait", "owner-recommend")
 	at, intent := readObservation(t, store)
-	if !at.IsZero() || intent.ProbePhase != "accepted" || intent.Choice != "Wait" || len(hub.sent()) != 1 || store.pipelineDocumentForTest(t, observedID).State != assistantwire.RolePipelineNeedsUser {
+	if !at.IsZero() || intent.ProbePhase != proto.SessionDeliveryQueued || intent.Choice != "Wait" || len(hub.sent()) != 1 || store.pipelineDocumentForTest(t, observedID).State != assistantwire.RolePipelineNeedsUser {
 		t.Fatalf("queued recommendation settled early: %s %+v", at, intent)
 	}
 	assertPendingToldAgent(t, fresh(), "Wait")
@@ -307,7 +320,7 @@ func TestRecommendedSupervisorRelayWaitsForConfirmedDelivery(t *testing.T) {
 		t.Fatalf("failed final write: %d %s sends=%+v", reply.Code, reply.Body, hub.sent())
 	}
 	_, confirmed := readObservation(t, store)
-	if confirmed.ProbePhase != "confirmed" || !confirmed.ConfirmedAt.After(intent.Observed.CreatedAt) {
+	if confirmed.ProbePhase != proto.SessionDeliveryDelivered || !confirmed.ConfirmedAt.After(intent.Observed.CreatedAt) {
 		t.Fatalf("lost the delivery time across a failed write: %+v", confirmed)
 	}
 	for range 2 {
@@ -364,7 +377,7 @@ func TestSubmittedSupervisorRelayRequiresGuardedOriginalSend(t *testing.T) {
 	hub.flag = "unseen"
 	relayDecision(t, fresh(), "Continue", "owner-choice")
 	_, intent := readObservation(t, store)
-	if intent.ProbePhase != "submitted" || len(hub.sent()) != 0 || hub.interrupted.Load() == nil {
+	if intent.ProbePhase != proto.SessionDeliveryUnknown || len(hub.sent()) != 0 || hub.interrupted.Load() == nil {
 		t.Fatalf("lost the in-flight submission: %+v, sends=%+v", intent, hub.sent())
 	}
 	for range 2 {
@@ -405,5 +418,175 @@ func TestPreparedSupervisorDecisionRejectsUnknownPipeline(t *testing.T) {
 	retryObservation(t, fresh(), asked, "Continue", http.StatusOK)
 	if len(hub.sent()) != 1 {
 		t.Fatalf("failed to retry once after recovery: %v", hub.sent())
+	}
+}
+
+func TestDecisionRecoversUnavailableInitialBlock(t *testing.T) {
+	for _, phase := range []string{"prepared", "delivered", "newer_block"} {
+		t.Run(phase, func(t *testing.T) {
+			store, hub, fresh, asked := newObservedDecision(t)
+			store.failPipelineRead.Store(true)
+			store.failSubmission.Store(phase == "prepared")
+			relayDecision(t, fresh(), "Continue", "owner-initial-read-error")
+			accepted, receipt := readObservation(t, store)
+			if receipt.DecisionBlock != "unavailable" {
+				t.Fatalf("mistook unavailable for absent: %+v", receipt)
+			}
+			if phase == "prepared" {
+				if !accepted.IsZero() || len(hub.sent()) != 0 || receipt.ProbePhase != proto.SessionDeliveryPrepared {
+					t.Fatalf("prepared receipt %s %+v sends=%v", accepted, receipt, hub.sent())
+				}
+				retryObservation(t, fresh(), asked, "Continue", http.StatusAccepted)
+			} else {
+				if accepted.IsZero() || len(hub.sent()) != 1 || receipt.Delivery != "sent" || !receipt.PipelineResumePending {
+					t.Fatalf("lost resume while binding unavailable: %s %+v sends=%v", accepted, receipt, hub.sent())
+				}
+				retryObservation(t, fresh(), asked, "Continue", http.StatusOK)
+				if _, kept := readObservation(t, store); !kept.PipelineResumePending {
+					t.Fatalf("retry cleared the unresolved binding: %+v", kept)
+				}
+			}
+			if phase == "newer_block" {
+				doc := store.pipelineDocumentForTest(t, observedID)
+				doc.BlockedAt = asked.Add(time.Second)
+				raw, err := json.Marshal(doc)
+				if err != nil {
+					t.Fatal(err)
+				}
+				store.mu.Lock()
+				store.pipeRows[observedID] = raw
+				store.pipeRevs[observedID]++
+				store.mu.Unlock()
+			}
+			store.failPipelineRead.Store(false)
+			for range 2 {
+				retryObservation(t, fresh(), asked, "Continue", http.StatusOK)
+			}
+			_, settled := readObservation(t, store)
+			doc := store.pipelineDocumentForTest(t, observedID)
+			if hub.attempts.Load() != 1 || len(hub.sent()) != 1 || settled.Delivery != "sent" {
+				t.Fatalf("wrong delivery count: %+v sends=%v calls=%d", settled, hub.sent(), hub.attempts.Load())
+			}
+			if phase == "newer_block" {
+				if doc.State != assistantwire.RolePipelineNeedsUser || !settled.PipelineResumePending {
+					t.Fatalf("bound to a later block: %+v %+v", doc, settled)
+				}
+			} else if doc.State != assistantwire.RolePipelineRunning || settled.PipelineResumePending || settled.DecisionBlock == "unavailable" {
+				t.Fatalf("original block did not recover: %+v %+v", doc, settled)
+			}
+		})
+	}
+}
+
+func TestDecisionRecoversUnavailableInitialBlockOnlyForOriginalAsk(t *testing.T) {
+	store, hub, fresh, asked := newObservedDecision(t)
+	store.failPipelineRead.Store(true)
+	relayDecision(t, fresh(), "Continue", "owner-initial-read-error")
+	store.failPipelineRead.Store(false)
+	settings := func(on bool) {
+		if err := store.PutSetting(t.Context(), "assistant", assistant.Settings{MachineID: "server", Main: "conv1", CollaborationRoles: &on}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	settings(false)
+	retryObservation(t, fresh(), asked, "Continue", http.StatusOK)
+	_, kept := readObservation(t, store)
+	if !kept.PipelineResumePending || kept.DecisionBlock != "unavailable" || !kept.DecisionAskedAt.Equal(asked) {
+		t.Fatalf("disabled pipeline lost pending binding: %+v", kept)
+	}
+	settings(true)
+	// Carry the old receipt under a different round. The original pipeline
+	// still predates this new ask, so its timestamp alone cannot authorize it.
+	var asks map[string]map[string]any
+	if ok, err := store.Setting(t.Context(), "assistant.acceptance", &asks); !ok || err != nil {
+		t.Fatalf("acceptance: %t %v", ok, err)
+	}
+	later := asked.Add(time.Second)
+	asks[observedID]["asked_at"] = later
+	if err := store.PutSetting(t.Context(), "assistant.acceptance", asks); err != nil {
+		t.Fatal(err)
+	}
+	retryObservation(t, fresh(), later, "Continue", http.StatusConflict)
+	_, kept = readObservation(t, store)
+	if !kept.PipelineResumePending || kept.DecisionBlock != "unavailable" || !kept.DecisionAskedAt.Equal(asked) ||
+		hub.attempts.Load() != 1 || store.pipelineDocumentForTest(t, observedID).State != assistantwire.RolePipelineNeedsUser {
+		t.Fatalf("old answer was consumed by the new round: %+v calls=%d", kept, hub.attempts.Load())
+	}
+}
+
+func TestPreparedDecisionDefiniteRefusalCanBeRetried(t *testing.T) {
+	for _, reason := range []string{"rejected", "not_sent"} {
+		t.Run(reason, func(t *testing.T) {
+			store, hub, fresh, asked := newObservedDecision(t)
+			store.failSubmission.Store(true)
+			relayDecision(t, fresh(), "Continue", "owner-prepared")
+			_, intent := readObservation(t, store)
+			hub.refuse.Store(reason == "rejected")
+			hub.notSent.Store(reason == "not_sent")
+			wantCode, wantPhase := http.StatusLocked, proto.SessionDeliveryRejected
+			if reason == "not_sent" {
+				wantCode, wantPhase = http.StatusAccepted, proto.SessionDeliveryNotSent
+			}
+			retryObservation(t, fresh(), asked, "Continue", wantCode)
+			at, refused := readObservation(t, store)
+			if !at.IsZero() || refused.ProbePhase != wantPhase || refused.ProbeID != intent.ProbeID || len(hub.sent()) != 0 || hub.attempts.Load() != 1 || hub.probes.Load() != 0 {
+				t.Fatalf("lost negative evidence: %+v calls=%d probes=%d", refused, hub.attempts.Load(), hub.probes.Load())
+			}
+			if reason == "rejected" && refused.Sweepable() {
+				t.Fatal("the terminal refusal allowed a background retry")
+			}
+			for range 2 {
+				retryObservation(t, fresh(), asked, "Continue", http.StatusOK)
+			}
+			sent := hub.sent()
+			if len(sent) != 1 || sent[0].ClientMsgID != intent.ProbeID || sent[0].SessionID != intent.ProbeSession || hub.attempts.Load() != 2 || hub.probes.Load() != 0 {
+				t.Fatalf("retry: %+v calls=%d probes=%d", sent, hub.attempts.Load(), hub.probes.Load())
+			}
+		})
+	}
+}
+
+func TestCardAndSupervisorToolQueueRequireConfirmedDecision(t *testing.T) {
+	for _, source := range []string{"card", "tool"} {
+		for _, choice := range []string{"Continue", "Wait"} {
+			t.Run(source+"/"+choice, func(t *testing.T) {
+				store, hub, fresh, asked := newObservedDecision(t)
+				hub.flag = "queued"
+				if source == "card" {
+					retryObservation(t, fresh(), asked, choice, http.StatusAccepted)
+				} else {
+					raw, _ := json.Marshal(map[string]any{"todo_id": observedID, "option": choice, "said": choice})
+					result := fresh().Tool(t.Context(), assistant.ToolCall{Name: "task_decided", MachineID: "server", SessionID: "conv1", Arguments: raw})
+					if text := toolResultText(result); result.IsError || !strings.Contains(text, "pending") {
+						t.Fatalf("tool did not disclose pending delivery: %s", text)
+					}
+				}
+				accepted, queued := readObservation(t, store)
+				sent := hub.sent()
+				if accepted.IsZero() || queued.Delivery != "pending" || queued.ProbePhase != proto.SessionDeliveryQueued ||
+					len(sent) != 1 || queued.ProbeID == "" || queued.ProbeID != sent[0].ClientMsgID || queued.ProbeSession != sent[0].SessionID ||
+					queued.ProbeMachine != sent[0].Device || queued.PipelineResumePending || store.pipelineDocumentForTest(t, observedID).State != assistantwire.RolePipelineNeedsUser {
+					t.Fatalf("queued input misclassified: %s %+v sends=%v", accepted, queued, sent)
+				}
+				retryObservation(t, fresh(), asked, choice, http.StatusAccepted)
+				store.failWrite.Store(true)
+				body, _ := json.Marshal(map[string]any{"asked_at": asked.Format(time.RFC3339Nano), "option": choice})
+				reply := pipelineRequest(fresh(), "tasks/"+observedID+"/accept", "full", "en", string(body))
+				_, durable := readObservation(t, store)
+				if reply.Code < 400 || store.failWrite.Load() || durable.ProbePhase != proto.SessionDeliveryDelivered ||
+					durable.ConfirmedAt.IsZero() || store.pipelineDocumentForTest(t, observedID).State != assistantwire.RolePipelineNeedsUser {
+					t.Fatalf("lost proof or resumed before final receipt: HTTP %d %s %+v", reply.Code, reply.Body, durable)
+				}
+				for range 2 {
+					retryObservation(t, fresh(), asked, choice, http.StatusOK)
+				}
+				at, settled := readObservation(t, store)
+				rows, _ := store.ListTodoDecisions(t.Context(), observedID, true)
+				if !at.Equal(accepted) || settled.Delivery != "sent" || !settled.ConfirmedAt.Equal(durable.ConfirmedAt) || settled.PipelineResumePending ||
+					len(rows) != 1 || len(hub.sent()) != 1 || hub.attempts.Load() != 1 || hub.probes.Load() != 2 || store.pipelineDocumentForTest(t, observedID).State != assistantwire.RolePipelineRunning {
+					t.Fatalf("receipt %+v rows=%v calls=%d sends=%v probes=%d", settled, rows, hub.attempts.Load(), hub.sent(), hub.probes.Load())
+				}
+			})
+		}
 	}
 }

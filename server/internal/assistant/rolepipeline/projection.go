@@ -453,6 +453,12 @@ func SyncTaskReviewWithRequest(p *assistantwire.RolePipeline, verdict, note stri
 		}
 		p.ReceiptNudge = nil
 		p.HandedOffToSupervisor, p.HandoffPriorState, p.HandoffNote, p.Supervisor, p.HandoffNotifiedAt = false, "", "", "", time.Time{}
+		if p.CancelKey != "" {
+			if p.CancelReceipts == nil {
+				p.CancelReceipts = make(map[string]bool)
+			}
+			p.CancelReceipts[p.CancelKey] = true
+		}
 		p.ClosedReason, p.ClosedAt, p.CancelKey = "", time.Time{}, ""
 		p.State = stageActiveState(p)
 		reopenParallel(p, now)

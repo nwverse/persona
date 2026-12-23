@@ -28,6 +28,7 @@ func ownsDelivery(p *assistantwire.RolePipeline, op *assistantwire.RoleStageDeli
 	target := p.Delivery.Target
 	return p.Delivery.HotSwapKey == op.HotSwapKey && p.Delivery.StartKey == op.StartKey &&
 		p.Delivery.DecisionSendPending == op.DecisionSendPending && p.Delivery.WorkspaceKey == op.WorkspaceKey &&
+		p.Delivery.WorkspaceProtocol == op.WorkspaceProtocol &&
 		p.Delivery.WorkspaceLeaseUntil.Equal(op.WorkspaceLeaseUntil) && p.Delivery.WorkspaceReadyAt.Equal(op.WorkspaceReadyAt) &&
 		p.Delivery.StartAttemptedAt.Equal(op.StartAttemptedAt) &&
 		target.MachineID == op.Target.MachineID && target.SessionID == op.Target.SessionID &&
@@ -123,6 +124,7 @@ func claimStartStep(ctx context.Context, h DeliveryHost, p *assistantwire.RolePi
 			// Keep this identity across lease takeovers and worker transport rotations.
 			if cur.Delivery.WorkspaceKey == "" {
 				cur.Delivery.WorkspaceKey = rand.Text()
+				cur.Delivery.WorkspaceProtocol = assistantwire.WorkspacePreparing
 			}
 			cur.Delivery.WorkspaceLeaseUntil = now.Add(recoveryClaimLease)
 		} else {
@@ -314,7 +316,10 @@ func ReconcileDelivery(ctx context.Context, h RecoveryHost, p *assistantwire.Rol
 	}
 	target := op.Target
 	unsent := op.StartFrom != nil && op.StartAttemptedAt.IsZero()
-	if unsent && op.WorkspaceLeaseUntil.After(now) && !settled(p) {
+	// An unkeyed checkout can outlive both the preparation lease and the
+	// worker transport. Neither expiry authorizes another creation.
+	legacyPending := op.WorkspaceProtocol == assistantwire.WorkspaceLegacy && op.WorkspaceReadyAt.IsZero()
+	if unsent && (op.WorkspaceLeaseUntil.After(now) || legacyPending) && !settled(p) {
 		return nil
 	}
 	since := target.At

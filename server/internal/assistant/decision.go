@@ -485,6 +485,9 @@ func (s *Service) checkDecisionID(ctx context.Context, id string, ask acceptAsk)
 // result means the round is over. errDecisionOption: no such option; another delivery error leaves the round retryable.
 // A recurring check's decision (Check) goes to the supervisor, not the Agent, whichever option it is (checkDecided).
 func (s *Service) chooseOption(ctx context.Context, id, asked, label string) (acceptResult, error) {
+	if err := s.ensureTodosLoaded(ctx); err != nil {
+		return acceptResult{}, err
+	}
 	s.reviewDismissals.actions.acquire(id)
 	defer s.reviewDismissals.actions.release(id)
 	return s.chooseOptionLocked(ctx, id, asked, label)

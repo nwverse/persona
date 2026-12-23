@@ -12,6 +12,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 type selfHealHost struct {
@@ -39,7 +40,7 @@ func (h *selfHealHost) Call(_ context.Context, _ string, method string, params, 
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.failSend {
-		return errors.New("offline")
+		return rpc.ErrNotSent
 	}
 	if method == proto.MethodSessionEchoStatus {
 		out.(*proto.SessionEchoStatus).State = proto.EchoKnownUnseen
