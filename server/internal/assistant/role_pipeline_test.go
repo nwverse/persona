@@ -1752,12 +1752,17 @@ func (s *rolePlanMemStore) CreateTaskPlan(_ context.Context, p db.TaskPlanRow) e
 func (s *rolePlanMemStore) TaskPlan(_ context.Context, id string) (*db.TaskPlanRow, error) {
 	s.pmu.Lock()
 	defer s.pmu.Unlock()
-	row, ok := s.plans[id]
-	if !ok {
-		return nil, nil
+	if row, ok := s.plans[id]; ok {
+		return &row, nil
 	}
-	cp := row
-	return &cp, nil
+	return nil, nil
+}
+
+func (s *rolePlanMemStore) StartedTaskPlansForTodo(ctx context.Context, todoID string) ([]db.TaskPlanRow, error) {
+	rows, err := s.TaskPlans(ctx, "")
+	return slices.DeleteFunc(rows, func(row db.TaskPlanRow) bool {
+		return row.State != planStarted || !strings.Contains(string(row.Tasks), `"todo_id":"`+todoID+`"`)
+	}), err
 }
 
 func (s *rolePlanMemStore) TaskPlans(_ context.Context, conv string) ([]db.TaskPlanRow, error) {
@@ -1785,12 +1790,10 @@ func (s *rolePlanMemStore) PutCustody(_ context.Context, row db.CustodyRow) erro
 func (s *rolePlanMemStore) Custody(_ context.Context, machine, session string) (*db.CustodyRow, error) {
 	s.pmu.Lock()
 	defer s.pmu.Unlock()
-	row, ok := s.custody[[2]string{machine, session}]
-	if !ok {
-		return nil, nil
+	if row, ok := s.custody[[2]string{machine, session}]; ok {
+		return &row, nil
 	}
-	cp := row
-	return &cp, nil
+	return nil, nil
 }
 
 func TestRolePipelinePreservesAutonomousPlanBypassAcrossReadonlyRework(t *testing.T) {
@@ -1798,10 +1801,12 @@ func TestRolePipelinePreservesAutonomousPlanBypassAcrossReadonlyRework(t *testin
 	for _, tc := range []struct {
 		name          string
 		setTaskTodoID bool
-		clearLive     bool
+		named         string // the permission of a newer started plan that names the to-do, "" for none
+		want          string
 	}{
-		{name: "matched_todo_id_and_exited_writer", setTaskTodoID: true, clearLive: true},
-		{name: "legacy_empty_task_todo_id", setTaskTodoID: false, clearLive: true},
+		{name: "matched_todo_id_and_exited_writer", setTaskTodoID: true, want: proto.ModeBypass},
+		{name: "legacy_empty_task_todo_id", setTaskTodoID: false, want: proto.ModeBypass},
+		{name: "newer_plan_names_it", named: "acceptEdits", want: "acceptEdits"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newFakeHub().withMachine()
@@ -1812,12 +1817,7 @@ func TestRolePipelinePreservesAutonomousPlanBypassAcrossReadonlyRework(t *testin
 				}
 				return nil
 			}
-			st := &rolePlanMemStore{
-				pipelineTestStore: newPipelineTestStore(),
-				plans:             map[string]db.TaskPlanRow{},
-				custody:           map[[2]string]db.CustodyRow{},
-			}
-			s := newServiceOn(t, f, st)
+			s := newServiceOn(t, f, &rolePlanMemStore{pipelineTestStore: newPipelineTestStore(), plans: map[string]db.TaskPlanRow{}})
 			setSettings(t, s, func(v *Settings) { v.Main = "conv1" })
 			enablePipeline(t, s, map[string]assistantwire.ModelTier{
 				"dev":    {Launcher: "claude", DisplayName: "Dev"},
@@ -1834,6 +1834,8 @@ func TestRolePipelinePreservesAutonomousPlanBypassAcrossReadonlyRework(t *testin
 				ID: todo.PlanID, Conversation: "conv1", State: planStarted,
 				Tasks: []PlanTask{{TodoID: taskTodoID, Title: todo.Title, Permission: proto.ModeBypass}},
 			}) == nil, "save plan")
+			require(t, tc.named == "" || s.savePlan(ctx, &TaskPlan{ID: "plan_named", Conversation: "conv1", State: planStarted,
+				Tasks: []PlanTask{{TodoID: todo.ID, Title: todo.Title, Permission: tc.named}}}) == nil, "save the newer plan")
 			_, err = s.createRolePipelineDocument(ctx, todo, assistantwire.RolePipelineStartRequest{Stages: []assistantwire.RolePipelineStage{
 				{Role: "@dev", Prompt: "implement"},
 				{Role: "@review", Prompt: "review", ReadOnly: true},
@@ -1850,13 +1852,9 @@ func TestRolePipelinePreservesAutonomousPlanBypassAcrossReadonlyRework(t *testin
 			s.recordCustodyResolvedLaunch(ctx, "box", "s0-"+tc.name, rl, launchCustodyMeta{ParentKind: db.CustodyParentConversation, ParentSession: "conv1", Origin: "task_plan", TodoID: todo.ID})
 			s.bindTestRoleStage(ctx, todo.ID, 1, "box", "s1-"+tc.name, "claude", "", "/wt/"+tc.name, true, true, time.Now())
 
-			if tc.clearLive {
-				f.mu.Lock()
-				f.sessions["box"] = slices.DeleteFunc(f.sessions["box"], func(sess proto.Session) bool {
-					return sess.SessionID == "s0-"+tc.name
-				})
-				f.mu.Unlock()
-			}
+			f.mu.Lock()
+			f.sessions["box"] = slices.DeleteFunc(f.sessions["box"], func(sess proto.Session) bool { return sess.SessionID == "s0-"+tc.name })
+			f.mu.Unlock()
 			head := strings.Repeat("a", 40)
 			_, _, err = s.applyRolePipelineReceipt(ctx, todo.ID, assistantwire.RolePipelineReceipt{StageIndex: 0, Kind: assistantwire.RoleReceiptDone, Head: head}, 0, time.Now())
 			require(t, err == nil, "stage 0 done: %v", err)
@@ -1870,10 +1868,8 @@ func TestRolePipelinePreservesAutonomousPlanBypassAcrossReadonlyRework(t *testin
 			waitFor(t, "rework worker "+tc.name, func() bool {
 				return len(startsOf(f)) == 1
 			})
-			starts := startsOf(f)
-			got := starts[0]
-			if got["permission_mode"] != proto.ModeBypass {
-				t.Fatalf("rework downgraded permission_mode=%v want=%q (full=%+v)", got["permission_mode"], proto.ModeBypass, got)
+			if got := startsOf(f)[0]; got["permission_mode"] != tc.want {
+				t.Fatalf("rework permission_mode=%v want=%q (full=%+v)", got["permission_mode"], tc.want, got)
 			}
 		})
 	}

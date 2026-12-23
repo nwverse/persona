@@ -689,21 +689,21 @@ func (s *Service) autonomousPlanStagePermission(ctx context.Context, t Todo) (st
 		}
 	}
 	host := rolePipelineManagerHost{s}
-	var p *TaskPlan
-	var task PlanTask
-	var hasTask bool
+	task, hasTask := PlanTask{}, false
 	if t.PlanID != "" {
-		loaded, err := s.loadPlan(ctx, t.PlanID)
-		if err != nil || loaded == nil || loaded.State != planStarted ||
-			!rolepipeline.SamePlanOwner(loaded.Conversation, t.Origin, supervisorOf(t)) {
+		p, err := s.loadPlan(ctx, t.PlanID)
+		named, at, findErr := s.findPlanAssignment(ctx, t, nil) // a started plan that names t outranks a guess in t's own
+		if err != nil || findErr != nil || p == nil || p.State != planStarted ||
+			!rolepipeline.SamePlanOwner(p.Conversation, t.Origin, supervisorOf(t)) {
 			return "", ""
 		}
-		p = loaded
-		idx := rolepipeline.MatchPlanTaskIndex(t.ID, len(p.Tasks), func(i int) (string, string, bool) {
-			return p.Tasks[i].TodoID, p.Tasks[i].ReservedTodoID, p.Tasks[i].Skipped
-		})
-		if idx >= 0 {
-			task, hasTask = p.Tasks[idx], true
+		if named == nil {
+			named, at = p, rolepipeline.MatchPlanTaskIndex(t.ID, len(p.Tasks), func(i int) (string, string, bool) {
+				return p.Tasks[i].TodoID, p.Tasks[i].ReservedTodoID, p.Tasks[i].Skipped
+			})
+		}
+		if hasTask = at >= 0; hasTask {
+			task = named.Tasks[at]
 		}
 	}
 	explicitBypass := hasTask && rolepipeline.CanGrantAutonomousBypass(task.Permission, task.Readonly, task.PermissionDeferred, task.Capability)

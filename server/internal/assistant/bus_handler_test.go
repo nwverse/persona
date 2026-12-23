@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -82,12 +83,14 @@ func TestRelayedRequestsShareTheHandler(t *testing.T) {
 	if body := get(first); !strings.Contains(body, `"title":"first"`) {
 		t.Fatalf("first service: %s", body)
 	}
-	kept := b.httpH
+	kept := http.NewServeMux() // stands in for the handler: a func value cannot be compared
+	kept.Handle("/", b.httpH)
+	b.httpH = kept
 	get(first)
-	if b.httpH != kept {
+	if b.httpH != http.Handler(kept) {
 		t.Fatal("the handler was built again for the same service")
 	}
-	if body := get(second); !strings.Contains(body, `"title":"second"`) || b.httpH == kept {
+	if body := get(second); !strings.Contains(body, `"title":"second"`) || b.httpH == http.Handler(kept) {
 		t.Fatalf("the new service is not the one answering: %s", body)
 	}
 }

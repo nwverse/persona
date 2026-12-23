@@ -2176,22 +2176,19 @@ func (s *Service) currentPlanAssignmentIn(ctx context.Context, todo Todo, histor
 // A standalone task can have no assignment. Ambiguous bindings are always
 // errors, even when the caller can start a standalone worker.
 func (s *Service) findPlanAssignment(ctx context.Context, todo Todo, history func(context.Context) ([]*TaskPlan, error)) (*TaskPlan, int, error) {
+	var unnamed *TaskPlan // the to-do's own plan when its only task names no to-do: used only if no started plan names it
 	if todo.PlanID != "" {
 		p, loadErr := s.loadPlan(ctx, todo.PlanID)
 		if loadErr != nil && !errors.Is(loadErr, errPlanNotFound) {
 			return nil, 0, loadErr
 		}
-		if loadErr == nil {
-			i := slices.IndexFunc(p.Tasks, func(t PlanTask) bool { return t.TodoID == todo.ID })
-			if i < 0 && len(p.Tasks) == 1 {
-				t0 := p.Tasks[0]
-				if t0.TodoID == "" && t0.ReservedTodoID == "" && !t0.Skipped && !t0.PermissionDeferred && t0.PermissionConfirmation == nil && t0.ExecutionDecisionID == "" {
-					i = 0
-				}
-			}
-			sameOwner := p.Conversation == todo.Origin && (todo.Supervision == nil || todo.Supervision.Supervisor == "" || todo.Supervision.Supervisor == p.Conversation)
-			if i >= 0 && sameOwner {
+		if loadErr == nil && rolepipeline.SamePlanOwner(p.Conversation, todo.Origin, supervisorOf(todo)) {
+			if i := slices.IndexFunc(p.Tasks, func(t PlanTask) bool { return t.TodoID == todo.ID }); i >= 0 {
 				return p, i, nil
+			}
+			if only := p.Tasks; len(only) == 1 && only[0].TodoID == "" && only[0].ReservedTodoID == "" && !only[0].Skipped &&
+				!only[0].PermissionDeferred && only[0].PermissionConfirmation == nil && only[0].ExecutionDecisionID == "" {
+				unnamed = p
 			}
 		}
 	}
@@ -2223,6 +2220,9 @@ func (s *Service) findPlanAssignment(ctx context.Context, todo Todo, history fun
 	}
 	if shared && (len(plans) >= planHistoryLimit || todolist.Cold(todo.CreatedAt)) {
 		return s.findPlanAssignment(ctx, todo, nil) // the bounded history can omit a binding or its duplicate
+	}
+	if found == nil && unnamed != nil {
+		return unnamed, 0, nil
 	}
 	return found, foundAt, nil
 }
