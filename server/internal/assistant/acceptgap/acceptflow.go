@@ -47,14 +47,31 @@ func CriterionGap(check assistantwire.ReviewCheck, index int, doneWhen []string)
 	}, true
 }
 
-// CloseoutGaps returns structured gaps for a parsed Closeout's Missing and Waiting lines.
+// CloseoutGaps returns structured gaps for one parsed Closeout's Missing and Waiting lines.
 func CloseoutGaps(missing, waiting string) []Gap {
-	var gaps []Gap
+	var missingLines, waitingLines []string
 	if missing != "" {
-		gaps = append(gaps, Gap{text: missing, source: "Closeout Missing"})
+		missingLines = append(missingLines, missing)
 	}
 	if waiting != "" {
-		gaps = append(gaps, Gap{text: waiting, source: "Closeout Waiting"})
+		waitingLines = append(waitingLines, waiting)
+	}
+	return CloseoutGapLines(missingLines, waitingLines)
+}
+
+// CloseoutGapLines returns one structured gap per non-empty Missing and Waiting line, in order.
+// Repeated lines are distinct gaps: disposing of one never disposes of another.
+func CloseoutGapLines(missing, waiting []string) []Gap {
+	gaps := make([]Gap, 0, len(missing)+len(waiting))
+	for _, line := range missing {
+		if line != "" {
+			gaps = append(gaps, Gap{text: line, source: "Closeout Missing"})
+		}
+	}
+	for _, line := range waiting {
+		if line != "" {
+			gaps = append(gaps, Gap{text: line, source: "Closeout Waiting"})
+		}
 	}
 	return gaps
 }

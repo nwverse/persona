@@ -142,8 +142,9 @@ const (
 
 type autoReviewStore struct {
 	*backlogStore
-	agents []db.TodoAgentRow
-	plans  map[string]db.TaskPlanRow
+	agents    []db.TodoAgentRow
+	plans     map[string]db.TaskPlanRow
+	decisions []db.TodoDecisionRow
 }
 
 func (s *autoReviewStore) ListAllTodoAgents(context.Context) ([]db.TodoAgentRow, error) {

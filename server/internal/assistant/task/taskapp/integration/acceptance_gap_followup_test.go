@@ -2,12 +2,15 @@ package integration_test
 
 import (
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -586,4 +589,122 @@ func TestAcceptanceGapFollowUpConvergence(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestAcceptanceGapsReadAllDuplicateCloseoutLines(t *testing.T) {
+	for _, field := range []string{"Missing", "Waiting"} {
+		t.Run(field, func(t *testing.T) {
+			fx := newDispositionFixture(t)
+			fx.setPolicy("autonomous")
+			const c1 = "Ship code fix"
+			report := "The analysis is ready.\n\n### Persona 工作报告\n\n- Status: done\n- Merged: n/a\n- Deployed: n/a\n- " +
+				field + ": Production validation\n- " + field + ": Platform approval\n\n---" // i18n-ignore: real report headings
+			fx.seedParentWithReport("todo_parent", "sess_parent", "Ship code fix", []string{c1}, report)
+			checks := []map[string]any{{"criterion": c1, "met": true, "evidence": "Tests pass"}}
+
+			res := fx.tool("conv1", "task_review", map[string]any{
+				"todo_id": "todo_parent", "verdict": "accepted", "checks": checks,
+				"note": "No follow-up: Production validation. Reason: Retired.",
+			})
+			if !res.IsError || !strings.Contains(toolResultText(res), "Platform approval") {
+				t.Fatalf("second %s line was not enforced: %+v", field, res)
+			}
+			if row, err := fx.store.GetTodo(t.Context(), "todo_parent"); err != nil || row.DoneAt != nil {
+				t.Fatalf("refused duplicate closeout gap closed task: row=%+v err=%v", row, err)
+			}
+
+			res = fx.tool("conv1", "task_review", map[string]any{
+				"todo_id": "todo_parent", "verdict": "accepted", "checks": checks,
+				"note": "No follow-up: Production validation. Reason: Retired.\nNo follow-up: Platform approval. Reason: Not required.",
+			})
+			if res.IsError {
+				t.Fatalf("disposing both %s lines was refused: %s", field, toolResultText(res))
+			}
+			if row, err := fx.store.GetTodo(t.Context(), "todo_parent"); err != nil || row.DoneAt == nil {
+				t.Fatalf("disposed duplicate closeout gap did not close task: row=%+v err=%v", row, err)
+			}
+		})
+	}
+}
+
+func TestAcceptanceGapClippedCloseoutRefetchFailureIsRetryable(t *testing.T) {
+	fx := newDispositionFixture(t)
+	fx.setPolicy("autonomous")
+	const c1 = "Ship code fix"
+	const fullID = "clipped-final"
+	full := closeoutReport("Missing", "Production validation")
+	preview := "The analysis is ready.\n\n### Persona 工作报告\n\n- Status: done\n- Miss"
+	fx.seedParentWithReport("todo_parent", "sess_parent", "Ship code fix", []string{c1}, preview)
+	now := time.Now().UTC().Truncate(time.Second)
+	fx.hub.setConvItems("sess_parent",
+		proto.Item{Role: "user", Kind: proto.KindText, Text: "Ship code fix", TS: now.Add(-time.Minute)},
+		proto.Item{ID: fullID, Role: "assistant", Kind: proto.KindText, Text: preview, FullSize: len(full), TS: now},
+	)
+	checks := []map[string]any{{"criterion": c1, "met": true, "evidence": "Tests pass"}}
+
+	fx.hub.itemsMu.Lock()
+	fx.hub.itemErr = errors.New("session.item timeout")
+	fx.hub.itemsMu.Unlock()
+	res := fx.tool("conv1", "task_review", map[string]any{"todo_id": "todo_parent", "verdict": "accepted", "checks": checks, "note": "Done"})
+	if !res.IsError || !strings.Contains(toolResultText(res), "could not be read in full") {
+		t.Fatalf("clipped closeout refetch failure was not refused retryably: %+v", res)
+	}
+	if row, err := fx.store.GetTodo(t.Context(), "todo_parent"); err != nil || row.DoneAt != nil {
+		t.Fatalf("unverifiable clipped report closed task: row=%+v err=%v", row, err)
+	}
+
+	fx.hub.itemsMu.Lock()
+	fx.hub.itemErr = nil
+	fx.hub.fullItems = map[string]proto.Item{fullID: {ID: fullID, Role: "assistant", Kind: proto.KindText, Text: full}}
+	fx.hub.itemsMu.Unlock()
+	res = fx.tool("conv1", "task_review", map[string]any{"todo_id": "todo_parent", "verdict": "accepted", "checks": checks, "note": "Done"})
+	if !res.IsError || !strings.Contains(toolResultText(res), "outstanding acceptance gap") || !strings.Contains(toolResultText(res), "Production validation") {
+		t.Fatalf("retry after refetch failure did not enforce the full clipped report: %+v", res)
+	}
+}
+
+func TestLeaderReviewChecksWorkerStructuredCloseout(t *testing.T) {
+	fx := newDispositionFixture(t)
+	fx.s = assistant.New(assistant.Options{
+		Hub:     fx.hub,
+		Devices: &legacyFindingsDevices{Devices: devices.New(devices.Options{}), hub: fx.hub},
+		Store:   func() assistant.Store { return fx.store },
+		Logf:    func(string, ...any) {},
+	})
+	now := time.Now().UTC().Truncate(time.Second)
+	fx.hub.setSessions("box",
+		proto.Session{SessionID: "lead_sess", MachineID: "box", Status: proto.StatusIdle, Cwd: "/code/app"},
+		proto.Session{SessionID: "worker_sess", MachineID: "box", Status: proto.StatusDone, Cwd: "/code/app"},
+	)
+	fx.seedTodo(db.TodoRow{ID: "todo_leader", Title: "Coordinate rollout", Origin: "conv1", CreatedAt: now.Add(-2 * time.Hour), UpdatedAt: now.Add(-2 * time.Hour)},
+		&db.TodoSupervisionRow{TodoID: "todo_leader", Supervisor: "conv1", SupervisorSource: "manual", Reviews: json.RawMessage(`[]`), UpdatedAt: now.Add(-2 * time.Hour)})
+	fx.seedTodo(db.TodoRow{ID: "todo_worker", Title: "Ship code fix", Notes: "Ship code fix", Origin: "box/lead_sess", CreatedAt: now.Add(-time.Hour), UpdatedAt: now.Add(-time.Hour)},
+		&db.TodoSupervisionRow{TodoID: "todo_worker", Supervisor: "box/lead_sess", SupervisorSource: "manual", State: "pending_review", DoneWhen: []string{"Ship code fix"}, Reviews: json.RawMessage(`[]`), UpdatedAt: now.Add(-30 * time.Minute)})
+	fx.store.mu.Lock()
+	fx.store.agents = append(fx.store.agents,
+		db.TodoAgentRow{TodoID: "todo_leader", MachineID: "box", SessionID: "lead_sess", Source: "leader", LinkedAt: now.Add(-2 * time.Hour)},
+		db.TodoAgentRow{TodoID: "todo_worker", MachineID: "box", SessionID: "worker_sess", Source: "worker", Via: "todo_leader", LinkedAt: now.Add(-30 * time.Minute)},
+	)
+	fx.store.mu.Unlock()
+	fx.hub.setConvItems("worker_sess",
+		proto.Item{Role: "user", Kind: proto.KindText, Text: "Ship code fix", TS: now.Add(-time.Minute)},
+		proto.Item{Role: "assistant", Kind: proto.KindText, Text: closeoutReport("Missing", "Production validation"), TS: now},
+	)
+	checks := json.RawMessage(`[{"criterion":"Ship code fix","met":true,"evidence":"Tests pass"}]`)
+	res := callAgentTool(t, fx.s, "box", "lead_sess", "task_review", json.RawMessage(
+		`{"todo_id":"todo_worker","verdict":"accepted","note":"Done","checks":`+string(checks)+`}`))
+	if !res.IsError || !strings.Contains(toolResultText(res), "outstanding acceptance gap") {
+		t.Fatalf("leader bare accepted bypassed worker Closeout gap: %+v", res)
+	}
+	if row, err := fx.store.GetTodo(t.Context(), "todo_worker"); err != nil || row.DoneAt != nil {
+		t.Fatalf("refused leader acceptance closed worker: row=%+v err=%v", row, err)
+	}
+	res = callAgentTool(t, fx.s, "box", "lead_sess", "task_review", json.RawMessage(
+		`{"todo_id":"todo_worker","verdict":"accepted","note":"No follow-up: Production validation. Reason: Retired.","checks":`+string(checks)+`}`))
+	if res.IsError {
+		t.Fatalf("leader acceptance with explicit closeout disposition refused: %s", toolResultText(res))
+	}
+	if row, err := fx.store.GetTodo(t.Context(), "todo_worker"); err != nil || row.DoneAt == nil {
+		t.Fatalf("disposed leader acceptance did not close worker: row=%+v err=%v", row, err)
+	}
 }

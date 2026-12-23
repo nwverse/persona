@@ -1,10 +1,7 @@
 package codereview
 
 import (
-	"errors"
-
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // Reasons why an automatic review run failed or was cancelled, and what the supervisor hears when rework did not reach
@@ -32,11 +29,10 @@ func IsAutoReviewPermissionBlockError(err string) bool {
 }
 
 // ResolveStartOutcome maps a reviewer resolution/validation error to its terminal AutoReviewOutcome.
+// A configured reviewer that could not be started (including readonly_unsupported) is a failed
+// attempt; AutoReviewOutcomeUnavailable is reserved for the not-enabled / not-configured degradation.
 func ResolveStartOutcome(err error) assistantwire.AutoReviewOutcome {
-	var re *rpc.Error
-	if errors.As(err, &re) && re.Code == "readonly_unsupported" {
-		return assistantwire.AutoReviewOutcomeUnavailable
-	}
+	_ = err
 	return assistantwire.AutoReviewOutcomeFailed
 }
 

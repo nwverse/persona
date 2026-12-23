@@ -38,38 +38,47 @@ func (s *Service) acceptedGapError(ctx context.Context, t Todo, checks []assista
 			s.logf("task %s: advisory acceptance evidence wording on met check %d: %s", t.ID, i+1, clip(oneLine(check.Evidence), 120))
 		}
 	}
-	return acceptgap.AcceptedGapError(checks, s.acceptanceCloseoutGaps(ctx, t), note, reason, disposition, acceptlanding.DeclinesGap)
+	gaps, err := s.acceptanceCloseoutGaps(ctx, t)
+	if err != nil {
+		return err
+	}
+	return acceptgap.AcceptedGapError(checks, gaps, note, reason, disposition, acceptlanding.DeclinesGap)
 }
 
 // acceptanceCloseoutGaps reads active worker agents' attributed latest-turn Closeout Missing
-// and Waiting lines. A clipped final report is re-fetched in full so a line past the preview
-// limit is still seen.
-func (s *Service) acceptanceCloseoutGaps(ctx context.Context, t Todo) []acceptgap.Gap {
+// and Waiting lines. A clipped final report is re-fetched in full; when that read fails the
+// acceptance is refused retryably instead of treating an unread report as gap-free.
+func (s *Service) acceptanceCloseoutGaps(ctx context.Context, t Todo) ([]acceptgap.Gap, error) {
 	var gaps []acceptgap.Gap
 	for _, agent := range t.Agents {
 		if agent.ReleasedAt != nil || agent.DismissedAt != nil {
 			continue
 		}
 		readCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		items, _, _, attributed := s.attributedTaskTurn(readCtx, t, agent)
-		answer := ""
-		if attributed {
-			_, preview := turnread.Exchange(items)
-			answer = s.taskAnswer(readCtx, agent.MachineID, agent.SessionID, items, preview)
-		}
+		items, _, clipped, attributed := s.attributedTaskTurn(readCtx, t, agent)
 		cancel()
 		if !attributed {
 			continue
 		}
-		report := deliveryCloseout(acceptlanding.ReportLabels.Replace(answer))
+		_, answer := turnread.Exchange(items)
+		if clipped {
+			whole, ok := s.taskFiles().AnswerWhole(ctx, agent.MachineID, agent.SessionID, items, answer)
+			if !ok {
+				return nil, acceptgap.UnverifiableCloseoutError(t.ID)
+			}
+			answer = whole
+		}
+		report := closeout.DeliveryBlock(acceptlanding.ReportLabels.Replace(answer))
 		if report == "" {
 			continue
 		}
-		if c, _, ok := closeout.Parse(report); ok {
-			gaps = append(gaps, acceptgap.CloseoutGaps(c.Missing, c.Waiting)...)
+		missing, waiting, ok := closeout.Gaps(report)
+		if !ok {
+			continue
 		}
+		gaps = append(gaps, acceptgap.CloseoutGapLines(missing, waiting)...)
 	}
-	return gaps
+	return gaps, nil
 }
 
 // Deferred or explicitly declined checks remain unmet in the persisted review. Only

@@ -261,6 +261,13 @@ func oldNodeUpload(err error) bool {
 // Answer is a turn's last assistant text whole: the page's text, or the item again when the node cut it
 // (FullSize set) and session.item can give the whole one. A second read that fails keeps what the page had.
 func (c *Component) Answer(ctx context.Context, machine, sid string, items []proto.Item, text string) string {
+	answer, _ := c.AnswerWhole(ctx, machine, sid, items, text)
+	return answer
+}
+
+// AnswerWhole is Answer plus whether the returned text is whole: false when the page clipped the
+// item (FullSize set) and session.item failed, was unavailable, or still returned a clipped or empty item.
+func (c *Component) AnswerWhole(ctx context.Context, machine, sid string, items []proto.Item, text string) (string, bool) {
 	var id string
 	for i := len(items) - 1; i >= 0; i-- {
 		it := items[i]
@@ -271,17 +278,20 @@ func (c *Component) Answer(ctx context.Context, machine, sid string, items []pro
 			break
 		}
 	}
-	if id == "" || sid == "" {
-		return text
+	if id == "" {
+		return text, true
+	}
+	if sid == "" {
+		return text, false
 	}
 	cctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	var full proto.Item
 	if err := c.host.Call(cctx, machine, "session.item", map[string]any{"session_id": sid, "item_id": id}, &full); err != nil ||
-		full.FullSize > 0 || strings.TrimSpace(full.Text) == "" {
-		return text
+		full.FullSize > 0 || strings.TrimSpace(full.Text) == "" || full.ID != "" && full.ID != id {
+		return text, false
 	}
-	return turnread.ReplyText(full.Text, false)
+	return turnread.ReplyText(full.Text, false), true
 }
 
 // LastTurnAnswer is the latest turn's answer whole (lastTurn with the paged tail read again).

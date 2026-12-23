@@ -48,7 +48,7 @@ func prNumberIn(text string) string {
 		}
 		return "" // an explicit artifact outranks incidental PR numbers in the prose
 	}
-	if deliveryCloseout(text) != "" {
+	if closeout.DeliveryBlock(text) != "" {
 		return "" // a closeout without a delivery PR does not delegate that choice to the prose
 	}
 	one := func(re *lazyre.Regexp) string {
@@ -78,7 +78,7 @@ func prNumberIn(text string) string {
 }
 
 func closeoutPRRef(text string) string {
-	_, artifacts, _ := closeout.Parse(deliveryCloseout(text))
+	_, artifacts, _ := closeout.Parse(closeout.DeliveryBlock(text))
 	ref := ""
 	for _, a := range artifacts {
 		if a.Kind == "pr" {
@@ -103,7 +103,7 @@ func githubPROwnershipCandidate(raw string) bool {
 // also names a different change. A bare #number can refer to a dependency even without the word PR.
 func replyNamesOtherPR(text, pr string, aliases ...string) bool {
 	links := prLink.FindAllString(text, -1)
-	if deliveryCloseout(text) != "" {
+	if closeout.DeliveryBlock(text) != "" {
 		links = append(links, taskRepositoryReportLinks(text)...)
 	}
 	for _, link := range links {
@@ -127,7 +127,7 @@ func replyNamesOtherPR(text, pr string, aliases ...string) bool {
 // Its saved PR is already eligible. Any new PR must pass the same ownership check as a report.
 func (s *Service) ownedReplyPR(ctx context.Context, t Todo, machine, session, text string, at time.Time) string {
 	urls := prLink.FindAllString(text, -1)
-	if deliveryCloseout(text) != "" {
+	if closeout.DeliveryBlock(text) != "" {
 		urls = taskRepositoryReportLinks(text)
 	}
 	if len(urls) == 0 && prNumberIn(text) == "" {
@@ -152,62 +152,6 @@ func (s *Service) ownedReplyPR(ctx context.Context, t Todo, machine, session, te
 		return owned[len(owned)-1].URL
 	}
 	return t.PRURL
-}
-
-// deliveryCloseout accepts the reply's own final record, not a quoted example or an earlier reference.
-// The general closeout parser intentionally also serves transcripts and does not impose these ownership rules.
-func deliveryCloseout(text string) string {
-	if report, ok := textfmt.FinalWorkReport(text); ok {
-		return text[report.Start:report.End]
-	}
-	if !strings.Contains(text, "<closeout") {
-		return ""
-	}
-	text = strings.TrimRight(text, " \t\r\n") // keep first-line indentation: an indented example is not the reply
-	if footer := strings.LastIndex(text, "\n<oai-mem-citation>"); footer >= 0 && strings.HasSuffix(text, "</oai-mem-citation>") {
-		text = strings.TrimRight(text[:footer], " \t\r\n") // runtime citation metadata may follow the agent's final record
-	}
-	var lines []string
-	fence := ""
-	inCloseout := false
-	for _, line := range strings.Split(text, "\n") {
-		trimmed := strings.TrimSpace(line)
-		if fence != "" {
-			if strings.HasPrefix(trimmed, fence) && strings.Trim(trimmed, fence[:1]) == "" {
-				fence = ""
-			}
-			continue
-		}
-		if strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
-			fence = trimmed[:len(trimmed)-len(strings.TrimLeft(trimmed, trimmed[:1]))]
-			continue
-		}
-		if strings.HasPrefix(trimmed, ">") || !inCloseout && (strings.HasPrefix(line, "    ") || strings.HasPrefix(line, "\t")) {
-			continue
-		}
-		if strings.HasPrefix(trimmed, "<closeout") {
-			inCloseout = true
-		}
-		lines = append(lines, trimmed)
-		if strings.HasSuffix(trimmed, "</closeout>") {
-			inCloseout = false
-		}
-	}
-	reply := strings.TrimSpace(strings.Join(lines, "\n"))
-	start := strings.LastIndex(reply, "\n<closeout")
-	if start >= 0 {
-		start++
-	} else if strings.HasPrefix(reply, "<closeout") {
-		start = 0
-	}
-	if start < 0 || !strings.HasSuffix(reply, "</closeout>") {
-		return ""
-	}
-	block := reply[start:]
-	if _, _, ok := closeout.Parse(block); !ok {
-		return ""
-	}
-	return block
 }
 
 // closeoutExplicitlyNA distinguishes an explicit n/a from absent, repeated, or unrecognized facts.
@@ -361,7 +305,7 @@ func (s *Service) reportedTaskPR(ctx context.Context, t Todo, current string) (p
 			continue
 		}
 		_, text := turnread.Exchange(items)
-		block := deliveryCloseout(text)
+		block := closeout.DeliveryBlock(text)
 		c, artifacts, ok := closeout.Parse(block)
 		if !ok {
 			noPR = false

@@ -1,7 +1,9 @@
 package integration_test
 
 import (
+	"context"
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -11,6 +13,59 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
 )
+
+type reviewDispositionRecord struct {
+	Kind            string `json:"kind"`
+	Reason          string `json:"reason"`
+	OwnerDecisionID string `json:"owner_decision_id"`
+	ReviewID        string `json:"review_id"`
+}
+
+func (s *autoReviewStore) ListTodoDecisions(_ context.Context, todoID string, all bool) ([]db.TodoDecisionRow, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []db.TodoDecisionRow
+	for _, d := range s.decisions {
+		if d.TodoID == todoID && (all || d.SupersededBy == "") {
+			out = append(out, d)
+		}
+	}
+	return out, nil
+}
+
+func (s *autoReviewStore) ReviewTodo(_ context.Context, id, reason string, accepted bool, now time.Time, review *db.TodoSupervisionRow, _ *db.FeedRow, _ db.TodoReviewGuard, guard func() error) (*db.TodoRow, bool, error) {
+	if guard != nil {
+		if err := guard(); err != nil {
+			return nil, false, err
+		}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if review != nil {
+		review.AutoReview, review.Reviews = slices.Clone(review.AutoReview), slices.Clone(review.Reviews)
+		found := false
+		for i := range s.supervision {
+			if s.supervision[i].TodoID == id {
+				s.supervision[i], found = *review, true
+				break
+			}
+		}
+		if !found {
+			s.supervision = append(s.supervision, *review)
+		}
+	}
+	var row db.TodoRow
+	for i := range s.todos {
+		if s.todos[i].ID == id {
+			if accepted {
+				done := now
+				s.todos[i].DoneAt, s.todos[i].DoneBy, s.todos[i].DoneReason = &done, db.DoneByReview, reason
+			}
+			row = s.todos[i]
+		}
+	}
+	return &row, true, nil
+}
 
 func autoReviewAcceptWorker(now time.Time) proto.Session {
 	return proto.Session{
@@ -90,6 +145,9 @@ func TestAutoReviewAcceptGateRefusesSilentAcceptance(t *testing.T) {
 			if !ok || ar["state"] != tc.state {
 				t.Fatalf("refused acceptance mutated auto-review: %+v", ar)
 			}
+			if _, has := ar["error"]; tc.state == "failed" && !has {
+				t.Fatalf("refused acceptance mutated auto-review error: %+v", ar)
+			}
 		})
 	}
 }
@@ -108,13 +166,16 @@ func TestAutoReviewAcceptGateAllowsExplicitDispositions(t *testing.T) {
 			t.Fatalf("user_check disposition refused: %s", text)
 		}
 	})
-	t.Run("failed review with explicit reason rationale", func(t *testing.T) {
-		svc, _, _ := newAutoReviewEnv(t, autoReviewAcceptWorker(now), nil, failed)
-		if text, isErr := acceptAutoReview(t, svc, map[string]any{
-			"todo_id": arTodoID, "verdict": "accepted", "reason": "reviewer timed out; manually verified the diff", "note": "ok", "checks": autoReviewAcceptChecks(),
-		}); isErr {
-			t.Fatalf("explicit rationale disposition refused: %s", text)
+	t.Run("failed review with structured auto_review_waiver", func(t *testing.T) {
+		svc, st, _ := newAutoReviewEnv(t, autoReviewAcceptWorker(now), nil, failed)
+		text, isErr := acceptAutoReview(t, svc, map[string]any{
+			"todo_id": arTodoID, "verdict": "accepted", "note": "ok", "checks": autoReviewAcceptChecks(),
+			"auto_review_waiver": map[string]any{"reason": "reviewer timed out; manually verified the diff"},
+		})
+		if isErr {
+			t.Fatalf("structured auto_review_waiver refused: %s", text)
 		}
+		wantDisposition(t, st, "auto_review_waiver", "rv_failed", "reviewer timed out; manually verified the diff")
 	})
 	t.Run("blocking review with linked follow-up and deferred scope", func(t *testing.T) {
 		svc, st, _ := newAutoReviewEnv(t, autoReviewAcceptWorker(now), nil, blocking)
@@ -124,19 +185,24 @@ func TestAutoReviewAcceptGateAllowsExplicitDispositions(t *testing.T) {
 			CreatedAt: now, UpdatedAt: now,
 		})
 		st.mu.Unlock()
-		if text, isErr := acceptAutoReview(t, svc, map[string]any{
+		text, isErr := acceptAutoReview(t, svc, map[string]any{
 			"todo_id": arTodoID, "verdict": "accepted", "note": "split remaining validation",
 			"deferred_scope": "Validate production release", "follow_up_todo_id": "todo_ar_follow", "checks": autoReviewAcceptChecks(),
-		}); isErr {
+		})
+		if isErr {
 			t.Fatalf("linked follow-up disposition refused: %s", text)
 		}
+		wantDisposition(t, st, "linked_follow_up", "rv_blocking", "")
 	})
 	t.Run("clean review normal path", func(t *testing.T) {
-		svc, _, _ := newAutoReviewEnv(t, autoReviewAcceptWorker(now), nil, clean)
+		svc, st, _ := newAutoReviewEnv(t, autoReviewAcceptWorker(now), nil, clean)
 		if text, isErr := acceptAutoReview(t, svc, map[string]any{
 			"todo_id": arTodoID, "verdict": "accepted", "note": "verified clean review", "checks": autoReviewAcceptChecks(),
 		}); isErr {
 			t.Fatalf("clean review normal path refused: %s", text)
+		}
+		if raw := latestReviewRaw(t, st); strings.Contains(raw, "auto_review_disposition") {
+			t.Fatalf("clean review should not record an override disposition: %s", raw)
 		}
 	})
 	t.Run("cannot outcome normal path", func(t *testing.T) {
@@ -145,6 +211,177 @@ func TestAutoReviewAcceptGateAllowsExplicitDispositions(t *testing.T) {
 			"todo_id": arTodoID, "verdict": "accepted", "outcome": "cannot", "reason": "not possible", "note": "cannot complete",
 		}); isErr {
 			t.Fatalf("cannot outcome normal path refused: %s", text)
+		}
+	})
+}
+
+func latestReviewRaw(t *testing.T, st *autoReviewStore) string {
+	t.Helper()
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	for _, row := range st.supervision {
+		if row.TodoID != arTodoID {
+			continue
+		}
+		var reviews []json.RawMessage
+		if err := json.Unmarshal(row.Reviews, &reviews); err != nil || len(reviews) == 0 {
+			return ""
+		}
+		return string(reviews[len(reviews)-1])
+	}
+	return ""
+}
+
+func wantDisposition(t *testing.T, st *autoReviewStore, kind, reviewID, reason string) {
+	t.Helper()
+	var review struct {
+		AutoReviewDisposition *reviewDispositionRecord `json:"auto_review_disposition"`
+	}
+	if raw := latestReviewRaw(t, st); raw != "" {
+		if err := json.Unmarshal([]byte(raw), &review); err != nil {
+			t.Fatalf("decode latest review: %v (%s)", err, raw)
+		}
+	}
+	d := review.AutoReviewDisposition
+	if d == nil || d.Kind != kind || d.ReviewID != reviewID || d.Reason != reason {
+		t.Fatalf("auto_review_disposition = %+v, want kind=%s review_id=%s reason=%q (review=%s)", d, kind, reviewID, reason, latestReviewRaw(t, st))
+	}
+}
+
+func TestAutoReviewAcceptGateRejectsUnverifiedOwnerDecisionAndOrdinaryReason(t *testing.T) {
+	now := time.Now().UTC()
+	blockingGroup := func(t *testing.T) (json.RawMessage, *assistant.Service, *autoReviewStore) {
+		t.Helper()
+		raw := autoReviewSeed(t, "rv_blocking", "blocking", now.Add(-5*time.Minute), time.Time{}, now.Add(-4*time.Minute), assistantwire.AutoReviewOutcomeBlocking, "", 0)
+		svc, st, _ := newAutoReviewEnv(t, autoReviewAcceptWorker(now), nil, raw)
+		return raw, svc, st
+	}
+	t.Run("ordinary conclusion reason is not a disposition", func(t *testing.T) {
+		_, svc, _ := blockingGroup(t)
+		text, failed := acceptAutoReview(t, svc, map[string]any{
+			"todo_id": arTodoID, "verdict": "accepted", "reason": "Result delivered", "note": "Result delivered", "checks": autoReviewAcceptChecks(),
+		})
+		if !failed || !strings.Contains(text, "independent auto-review is blocking") {
+			t.Fatalf("ordinary reason bypassed blocking review: isErr=%v text=%s", failed, text)
+		}
+	})
+	t.Run("forged owner_delivery_decision_id is not a disposition", func(t *testing.T) {
+		_, svc, _ := blockingGroup(t)
+		text, failed := acceptAutoReview(t, svc, map[string]any{
+			"todo_id": arTodoID, "verdict": "accepted", "owner_delivery_decision_id": "dec_forged", "note": "ok", "checks": autoReviewAcceptChecks(),
+		})
+		if !failed || !strings.Contains(text, "independent auto-review is blocking") {
+			t.Fatalf("forged owner decision bypassed blocking review: isErr=%v text=%s", failed, text)
+		}
+	})
+	t.Run("low-trust agent decision is not a disposition", func(t *testing.T) {
+		_, svc, st := blockingGroup(t)
+		st.mu.Lock()
+		st.decisions = append(st.decisions, db.TodoDecisionRow{
+			ID: "dec_agent", TodoID: arTodoID, Choice: "accept delivery", Source: db.DecisionAgent, CreatedAt: now,
+		})
+		st.mu.Unlock()
+		text, failed := acceptAutoReview(t, svc, map[string]any{
+			"todo_id": arTodoID, "verdict": "accepted", "owner_delivery_decision_id": "dec_agent", "note": "ok", "checks": autoReviewAcceptChecks(),
+		})
+		if !failed || !strings.Contains(text, "independent auto-review is blocking") {
+			t.Fatalf("agent decision bypassed blocking review: isErr=%v text=%s", failed, text)
+		}
+	})
+	t.Run("verified owner decision is accepted and persisted", func(t *testing.T) {
+		_, svc, st := blockingGroup(t)
+		st.mu.Lock()
+		st.decisions = append(st.decisions, db.TodoDecisionRow{
+			ID: "dec_owner", TodoID: arTodoID, Question: "Accept and close?",
+			Choice: "confirm delivery and close", Source: db.DecisionCard, SourceMachine: "box", SourceSession: arMainConv,
+			AskID: "todo:decision@round", CreatedAt: now.Add(-time.Minute),
+		})
+		st.mu.Unlock()
+		text, failed := acceptAutoReview(t, svc, map[string]any{
+			"todo_id": arTodoID, "verdict": "accepted", "owner_delivery_decision_id": "dec_owner", "note": "ok", "checks": autoReviewAcceptChecks(),
+		})
+		if failed {
+			t.Fatalf("verified owner decision refused: %s", text)
+		}
+		var review struct {
+			AutoReviewDisposition *reviewDispositionRecord `json:"auto_review_disposition"`
+		}
+		if raw := latestReviewRaw(t, st); raw == "" || json.Unmarshal([]byte(raw), &review) != nil ||
+			review.AutoReviewDisposition == nil || review.AutoReviewDisposition.Kind != "owner_decision" ||
+			review.AutoReviewDisposition.OwnerDecisionID != "dec_owner" {
+			t.Fatalf("owner decision disposition not persisted: %s", latestReviewRaw(t, st))
+		}
+	})
+}
+
+func TestAutoReviewAcceptGateReworkUnsentStaysBlockingUntilNewWorkConfirmed(t *testing.T) {
+	now := time.Now().UTC()
+	reworkSeed := func(reworkStarted time.Time) json.RawMessage {
+		t.Helper()
+		doc := map[string]any{
+			"id": "rv_rework_unsent", "state": "blocking", "work": now.Add(-10 * time.Minute).Format(time.RFC3339Nano),
+			"round": 0, "rework_round": 1, "machine_id": "box", "cwd": arWorktree, "launcher": "codex", "model": "gpt-5",
+			"started_at": now.Add(-9 * time.Minute), "ended_at": now.Add(-5 * time.Minute),
+			"outcome": assistantwire.AutoReviewOutcomeBlocking,
+		}
+		if !reworkStarted.IsZero() {
+			doc["rework_started_at"] = reworkStarted
+		}
+		raw, err := json.Marshal(doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
+	}
+	t.Run("round bump without delivered rework still refuses bare acceptance", func(t *testing.T) {
+		svc, st, _ := newAutoReviewEnv(t, autoReviewAcceptWorker(now), nil, reworkSeed(time.Time{}))
+		st.mu.Lock()
+		for i := range st.supervision {
+			if st.supervision[i].TodoID == arTodoID {
+				st.supervision[i].State = "rework"
+				st.supervision[i].Round = 1
+			}
+		}
+		st.mu.Unlock()
+		text, failed := acceptAutoReview(t, svc, map[string]any{
+			"todo_id": arTodoID, "verdict": "accepted", "note": "ok", "checks": autoReviewAcceptChecks(),
+		})
+		if !failed || !strings.Contains(text, "independent auto-review is blocking") {
+			t.Fatalf("unconfirmed rework round bypassed blocking review: isErr=%v text=%s", failed, text)
+		}
+	})
+	t.Run("worker turn start records the confirmed rework round", func(t *testing.T) {
+		svc, st, hub := newAutoReviewEnv(t, autoReviewAcceptWorker(now), nil, reworkSeed(time.Time{}))
+		st.mu.Lock()
+		for i := range st.supervision {
+			if st.supervision[i].TodoID == arTodoID {
+				st.supervision[i].State = "rework"
+				st.supervision[i].Round = 1
+			}
+		}
+		st.mu.Unlock()
+		svc.TurnStarted(t.Context(), assistant.SessionRef{MachineID: "box", SessionID: arWorkerSess})
+		waitAutoReview(t, hub, "rework_started_at stamped by worker turn start", func() bool {
+			ar, ok := st.persistedAutoReview(arTodoID)
+			_, has := ar["rework_started_at"]
+			return ok && has
+		})
+	})
+	t.Run("confirmed new work round makes the old blocking review stale", func(t *testing.T) {
+		svc, st, _ := newAutoReviewEnv(t, autoReviewAcceptWorker(now), nil, reworkSeed(now.Add(-3*time.Minute)))
+		st.mu.Lock()
+		for i := range st.supervision {
+			if st.supervision[i].TodoID == arTodoID {
+				st.supervision[i].State = "rework"
+				st.supervision[i].Round = 1
+			}
+		}
+		st.mu.Unlock()
+		text, failed := acceptAutoReview(t, svc, map[string]any{
+			"todo_id": arTodoID, "verdict": "accepted", "note": "ok", "checks": autoReviewAcceptChecks(),
+		})
+		if failed && strings.Contains(text, "independent auto-review is blocking") {
+			t.Fatalf("confirmed new work round did not supersede old blocking review: %s", text)
 		}
 	})
 }

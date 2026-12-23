@@ -766,6 +766,9 @@ func shouldTriggerDriftCheck(t Todo, brief *TaskBrief, g superviseSignal, now ti
 		return false, ""
 	}
 
+	if g.Kind == sigIdle && supervisepure.RepeatedIncompleteStop(v.Round) {
+		return true, "repeated_incomplete_stop"
+	}
 	if v.Round >= driftCheckMinRounds || stalled >= driftCheckMinRounds {
 		return true, "multi_round_rework"
 	}
@@ -782,10 +785,6 @@ func shouldTriggerDriftCheck(t Todo, brief *TaskBrief, g superviseSignal, now ti
 	case sigStalled:
 		if v.Round >= 1 || g.Minutes >= driftCheckStalledMinMinutes {
 			return true, "stalled"
-		}
-	case sigIdle:
-		if supervisepure.RepeatedIncompleteStop(v.Round) {
-			return true, "repeated_incomplete_stop"
 		}
 	}
 

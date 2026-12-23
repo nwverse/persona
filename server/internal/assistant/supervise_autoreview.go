@@ -84,6 +84,7 @@ type AutoReview struct {
 	Count            int                             `json:"count"`
 	Blocking         int                             `json:"blocking"`
 	ReworkRound      int                             `json:"rework_round,omitempty"`
+	ReworkStartedAt  time.Time                       `json:"rework_started_at,omitzero"`
 	Turns            int                             `json:"turns,omitempty"`
 	ToolCalls        int                             `json:"tool_calls,omitempty"`
 	DedupJoined      bool                            `json:"dedup_joined,omitempty"`
@@ -100,7 +101,7 @@ func (a *AutoReview) viewInput(todoID string, now time.Time) assistantwire.AutoR
 		TodoID: wireids.TodoID(todoID), RunState: assistantwire.AutoReviewRunState(a.State),
 		Outcome: a.Outcome, Launcher: a.Launcher, Model: a.Model,
 		WorkerLauncher: a.WorkerLauncher, WorkerModel: a.WorkerModel, SameModelWarning: a.SameModelWarning,
-		StartedAt: a.StartedAt, DeadlineAt: a.DeadlineAt, Now: now,
+		ReviewID: assistantwire.AutoReviewID(a.ID), StartedAt: a.StartedAt, DeadlineAt: a.DeadlineAt, Now: now, ReworkStartedAt: a.ReworkStartedAt,
 		Count: a.Count, Blocking: a.Blocking, ReworkRound: a.ReworkRound,
 		Turns: a.Turns, ToolCalls: a.ToolCalls, FailureText: a.Error, DedupJoined: a.DedupJoined,
 	}
@@ -870,10 +871,27 @@ func (s *Service) runsOfReviewer(ctx context.Context, machine, sid string) []run
 	return out
 }
 
-// autoReviewWorking: one of supervised task t's agents started a turn: a review running on its last work is moot.
+// autoReviewWorking: one of supervised task t's agents started a turn: a review running on its last work is moot,
+// and a blocking/failed review sent back as rework is superseded only now that the new work round is confirmed.
 func (s *Service) autoReviewWorking(ctx context.Context, t Todo) {
-	if v := t.Supervision; v != nil && v.AutoReview != nil && v.AutoReview.State == autoRunning {
-		s.endAutoReview(ctx, t.ID, v.AutoReview.ID, reviewEnd{cancelled: codereview.WhyAgentWorks})
+	if v := t.Supervision; v != nil && v.AutoReview != nil {
+		a := v.AutoReview
+		switch {
+		case a.State == autoRunning:
+			s.endAutoReview(ctx, t.ID, a.ID, reviewEnd{cancelled: codereview.WhyAgentWorks})
+		case a.ReworkStartedAt.IsZero() && v.Round > a.Round && (a.State == autoBlocking || a.State == autoFailed):
+			id := a.ID
+			_, _, err := s.updateSupervisionGuarded(ctx, t.ID, func(cur Todo) bool { return cur.DoneAt == nil }, func(v *Supervision) bool {
+				if a := v.AutoReview; a != nil && a.ID == id && a.ReworkStartedAt.IsZero() && v.Round > a.Round && (a.State == autoBlocking || a.State == autoFailed) {
+					a.ReworkStartedAt = time.Now().UTC()
+					return true
+				}
+				return false
+			})
+			if err != nil {
+				s.logf("task %s: mark review rework started: %v", t.ID, err)
+			}
+		}
 	}
 }
 
