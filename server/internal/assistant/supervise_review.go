@@ -516,7 +516,8 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			return "", err
 		}
 	}
-	checkSource := scheduledCheckOf(ctx)
+	scheduledCheck := scheduledCheckOf(ctx)
+	checkSource := scheduledCheck
 	// A covered-by park is a wait on another task's terminal state, not the supervisor's own date postponement:
 	// #31238 keeps it out of the internal-delay consent card entirely.
 	coverPark := parkRequested && coverReg.targetID != ""
@@ -1065,6 +1066,9 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			}
 			r := TaskReview{Link: validWebURL(a.Link), Links: append([]visualLink(nil), a.Links...), At: time.Now().UTC(), Verdict: verdict, Checks: checks, Note: note, UserCheck: a.UserCheck,
 				DeferredScope: a.DeferredScope, FollowUpTodoID: a.FollowUpTodoID, FollowUpMode: a.FollowUpMode, WithdrewNeedsUser: withdraw}
+			if scheduledCheck != "" {
+				r.By = scheduleCheckReviewBy
+			}
 			r.Cannot, r.VerifiedDelivery, r.DeliveryVerification = a.Outcome == outcomeCannot, delivery, reviewEvidence
 			if verdict == reviewAccepted && t.DoneAt == nil {
 				r.UnconfirmedOwnerInstructions = v.unconfirmedOwnerInstructions(t.Agents)

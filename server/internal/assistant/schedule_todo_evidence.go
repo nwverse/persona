@@ -259,6 +259,9 @@ func (s *Service) scheduleAskAfter(t Todo) time.Duration {
 	return supervisepure.SpinAfter(expect)
 }
 
+// scheduleCheckReviewBy marks TaskReview entries written automatically by a scheduled to-do progress check.
+const scheduleCheckReviewBy = "schedule_check"
+
 // The check a decision came from. escalateScheduledTodo raises its decision through task_review, whose conclusion
 // keeps the schedule's ID on the ask (acceptAsk.Check), so the owner's answer goes to the supervisor (checkDecided).
 type scheduledCheckKey struct{}

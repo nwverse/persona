@@ -1645,7 +1645,7 @@ func resumedNoNewWork(ctx context.Context, s *Service, t Todo) (func() bool, boo
 			if r.Evidence != nil {
 				recBy = r.Evidence.RecordedBy
 			}
-			return r.At, roundbind.IsSupervisorReviewBoundary(r.By, r.Verdict, r.WaitingOn, r.OutwardPreviousState, r.Note, recBy, r.Automatic != nil, r.AgentWait != nil, r.Handoff != nil), r.Verdict == reviewRework
+			return r.At, roundbind.IsSupervisorReviewBoundary(r.By, r.Verdict, r.WhyOwner, r.WaitingOn, r.OutwardPreviousState, r.Note, recBy, r.Automatic != nil, r.AgentWait != nil, r.Handoff != nil), r.Verdict == reviewRework
 		}, t.Supervision.FollowedUpAt, progKind, progAt, lastRev, extra,
 		checkCovers && s.taskWorkCurrent(t.ID, checkAt), checkAt, s.taskStartInFlight(t.ID), settling, heard, hasTimer, unconf,
 		t.Supervision.AutoReview != nil && t.Supervision.AutoReview.State == autoRunning,
@@ -1660,7 +1660,7 @@ func resumedNoNewWork(ctx context.Context, s *Service, t Todo) (func() bool, boo
 			return limitTakenUp(c, time.Now()) || transientRateLimited(c) || s.endHeld(ctx, c.MachineID, c.SessionID)
 		},
 		func(c proto.Session) bool { return limitTakenUp(c, time.Now()) || transientRateLimited(c) },
-		func(all []proto.Session, c proto.Session) bool { return taskAgentSettledIn(t, all, c) },
+		func(all []proto.Session, c proto.Session) bool { return s.taskAgentSettledIn(t, all, c) },
 		func(c proto.Session) ([]proto.Item, bool, string, time.Time, bool, bool, bool, bool) {
 			items, ok, key, endAt, closed, awaiting, interrupted := readResumedTurn(ctx, s, c)
 			return items, ok, key, endAt, closed, awaiting, interrupted, ok && e.sameUnnamed(c, items, turnClose{Key: key, At: endAt})

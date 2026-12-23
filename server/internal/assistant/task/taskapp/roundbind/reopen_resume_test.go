@@ -830,24 +830,29 @@ func TestResumedTurnHasNoNewWork(t *testing.T) {
 	}
 
 	// IsSupervisorReviewBoundary accepts supervisor/owner reviews and rejects system/agent-written ones.
-	if !IsSupervisorReviewBoundary("", "parked", "external_event", "", "", "main0001", false, false, false) {
+	if !IsSupervisorReviewBoundary("", "parked", "", "external_event", "", "", "main0001", false, false, false) {
 		t.Fatal("supervisor park review must count as boundary")
 	}
+	if !IsSupervisorReviewBoundary("", "needs_user", "priority", "", "", "Supervisor escalation note\nSee details above", "", false, false, false) {
+		t.Fatal("real supervisor needs_user priority review must count as boundary")
+	}
 	for _, tc := range []struct {
-		name                                             string
-		by, verdict, waitingOn, outwardPrev, note, recBy string
-		automatic, agentWait, handoff                    bool
+		name                                                       string
+		by, verdict, whyOwner, waitingOn, outwardPrev, note, recBy string
+		automatic, agentWait, handoff                              bool
 	}{
-		{"closeout_park", "closeout", "parked", "external_event", "", "", "", true, false, false},
-		{"todo_wait_park", "todo_wait", "parked", "external_event", "", "", "", false, false, false},
-		{"system_timed_out", "system", "timed_out", "", "", "", "", false, false, false},
-		{"auto_review_rework", "reviewer", "rework", "", "", "", "", false, false, false},
-		{"agent_watch", "", "parked", "external_event", "", "", "agent:wrk-1", false, false, false},
-		{"agent_wait_until", "", "parked", "external_event", "", "", "", false, true, false},
-		{"todo_handoff", "", "parked", "todo_handoff", "", "", "", false, false, true},
-		{"outbound_commitment", "", "needs_user", "", "pending_review", "outward-promise:r1", "", false, false, false},
+		{"closeout_park", "closeout", "parked", "", "external_event", "", "", "", true, false, false},
+		{"todo_wait_park", "todo_wait", "parked", "", "external_event", "", "", "", false, false, false},
+		{"system_timed_out", "system", "timed_out", "", "", "", "", "", false, false, false},
+		{"auto_review_rework", "reviewer", "rework", "", "", "", "", "", false, false, false},
+		{"schedule_check_by", "schedule_check", "needs_user", "priority", "", "", "Check: nothing new\nrun_1", "", false, false, false},
+		{"schedule_check_legacy", "", "needs_user", "priority", "", "", "Check: nothing new for 2 runs\nrun_abc123", "", false, false, false},
+		{"agent_watch", "", "parked", "", "external_event", "", "", "agent:wrk-1", false, false, false},
+		{"agent_wait_until", "", "parked", "", "external_event", "", "", "", false, true, false},
+		{"todo_handoff", "", "parked", "", "todo_handoff", "", "", "", false, false, true},
+		{"outbound_commitment", "", "needs_user", "", "", "pending_review", "outward-promise:r1", "", false, false, false},
 	} {
-		if IsSupervisorReviewBoundary(tc.by, tc.verdict, tc.waitingOn, tc.outwardPrev, tc.note, tc.recBy, tc.automatic, tc.agentWait, tc.handoff) {
+		if IsSupervisorReviewBoundary(tc.by, tc.verdict, tc.whyOwner, tc.waitingOn, tc.outwardPrev, tc.note, tc.recBy, tc.automatic, tc.agentWait, tc.handoff) {
 			t.Fatalf("%s must not count as supervisor review boundary", tc.name)
 		}
 	}
@@ -866,12 +871,12 @@ func TestResumedTurnHasNoNewWork(t *testing.T) {
 		t.Fatal("ledger-matched turn recorded before supervisor review must prove no new work")
 	}
 
-	// 3. Empty ledger with recorded round-start baseline (RoundStart.Earlier).
-	if !ResumedTurnHasNoNewWork(tResumed, nil, tReview, false, time.Time{},
+	// 3. Empty ledger with equal round-start baseline (RoundStart.Earlier) must NOT alone permit accept.
+	if ResumedTurnHasNoNewWork(tResumed, nil, tReview, false, time.Time{},
 		true, true, true, "turn-1#turn_duration", tDone, false, false, closedItems,
 		false, false, false, false, false, "", time.Time{}, false, time.Time{}, false,
 		RoundStart{end: "turn-1#turn_duration", base: "turn-1#turn_duration", known: true}) {
-		t.Fatal("recorded round-start baseline match must prove no new work")
+		t.Fatal("equal round-start baseline without a ledger match must not authorize accept")
 	}
 
 	// 4. Empty ledger + no round base must refuse even when node timestamps look earlier than review.

@@ -862,13 +862,39 @@ func LinkedSessionID(c proto.Session, count int, at func(int) (machine, sid stri
 	return c.SessionID
 }
 
+// isLegacyScheduledCheckReview identifies pre-upgrade needs_user reviews written by a scheduled
+// progress check before schedule_check was recorded in By: Verdict=="needs_user",
+// WhyOwner=="priority", and a multi-line Note whose final line is a bare schedule run ID ("run_<id>").
+func isLegacyScheduledCheckReview(verdict, whyOwner, note string) bool {
+	if verdict != "needs_user" || whyOwner != "priority" {
+		return false
+	}
+	i := strings.LastIndexByte(note, '\n')
+	if i <= 0 {
+		return false
+	}
+	tail := note[i+1:]
+	if !strings.HasPrefix(tail, "run_") || len(tail) <= len("run_") {
+		return false
+	}
+	for j := len("run_"); j < len(tail); j++ {
+		c := tail[j]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
 // IsSupervisorReviewBoundary reports whether a stored Supervision.Reviews entry reflects an
 // explicit supervisor or owner review rather than an automatic system park, timeout, code-review
-// rework, handoff wait, outbound commitment escalation, or agent self-registered wait.
-func IsSupervisorReviewBoundary(by, verdict, waitingOn, outwardPrev, note, recordedBy string, automatic, agentWait, handoff bool) bool {
+// rework, scheduled progress-check escalation, handoff wait, outbound commitment escalation, or
+// agent self-registered wait.
+func IsSupervisorReviewBoundary(by, verdict, whyOwner, waitingOn, outwardPrev, note, recordedBy string, automatic, agentWait, handoff bool) bool {
 	if by != "" || verdict == "timed_out" || automatic || agentWait || handoff ||
 		waitingOn == "todo_handoff" || outwardPrev != "" ||
-		strings.HasPrefix(note, "outward-promise:") || strings.HasPrefix(recordedBy, "agent:") {
+		strings.HasPrefix(note, "outward-promise:") || strings.HasPrefix(recordedBy, "agent:") ||
+		isLegacyScheduledCheckReview(verdict, whyOwner, note) {
 		return false
 	}
 	return true
@@ -921,10 +947,11 @@ func hasNonCompactionItemAtOrAfter(items []proto.Item, bound time.Time) bool {
 }
 
 // ResumedTurnHasNoNewWork reports whether a stopped session's readable transcript positively proves
-// no new work ran in the resumed round starting at resumedAt. It decides from covering checks,
-// exact ledger turn-key matches (judged cleanly or taken up by the hub before a supervisor review
-// boundary), and recorded round-start baselines — never from node-clock vs hub-clock inference,
-// runtime names, or elapsed time.
+// no new work ran in the resumed round starting at resumedAt. It decides from covering checks and
+// exact ledger turn-key matches (judged cleanly or taken up by the hub before an explicit
+// supervisor review boundary) — never from node-clock vs hub-clock inference, runtime names,
+// elapsed time, or an equal round-start baseline alone (the hub re-reads round starts on automatic
+// reviews too). A different round start (roundStart.Counts) still refuses.
 func ResumedTurnHasNoNewWork(
 	resumedAt time.Time,
 	reopenedAt *time.Time,
@@ -978,18 +1005,14 @@ func ResumedTurnHasNoNewWork(
 	if roundStart.Counts() {
 		return false
 	}
-	if ledgerMatchedClean || ledgerMatchedBeforeReview {
-		return true
-	}
-	return roundStart.Earlier()
+	return ledgerMatchedClean || ledgerMatchedBeforeReview
 }
 
 // RecoveredPeersBlockClear reports whether any listed peer agent other than target prevents
 // multi-agent accept recovery from clearing resumed_at on target's matched prior turn or covering
-// check. Peers that never ran (empty readable transcript), whose end matches the recorded round
-// start (roundStart.Earlier), or whose closed/interrupted turn predates resumedAt without a
-// conflicting round start do not block; unreadable, open, awaiting-answer, newly counted
-// (roundStart.Counts), or post-resumed turns block.
+// check. Peers that never ran (empty readable transcript) or whose closed/interrupted turn
+// predates resumedAt without a conflicting round start do not block; unreadable, open,
+// awaiting-answer, newly counted (roundStart.Counts), or post-resumed turns block.
 func RecoveredPeersBlockClear(
 	agents []proto.Session,
 	target proto.Session,
@@ -1010,8 +1033,6 @@ func RecoveredPeersBlockClear(
 		if roundLink != nil {
 			if _, rs := roundLink(peer, pKey); rs.Counts() {
 				return true
-			} else if rs.Earlier() {
-				continue
 			}
 		}
 		if len(pItems) == 0 {
@@ -1146,10 +1167,6 @@ func ReviewNoNewWork(
 				!(checkCovers && !hasNonCompactionItemAtOrAfter(items, checkAt.Add(time.Nanosecond)))
 			if postResumedItem {
 				return false
-			}
-			if rs.Earlier() {
-				pendingPeers = append(pendingPeers, deferredPeer{row: c, provenInactive: true})
-				return true
 			}
 			if !closed || endAt.IsZero() || !endAt.Before(resumedAt) {
 				return false

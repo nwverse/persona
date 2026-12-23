@@ -3,8 +3,10 @@ package integration_test
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -370,10 +372,6 @@ func TestResumedNoNewWorkAcceptsAfterUpgrade(t *testing.T) {
 			opts: stuckResumedSeedOpts{ledgerMode: "matched", aliased: true},
 		},
 		{
-			name: "no_ledger_with_round_base_judge_unavailable",
-			opts: stuckResumedSeedOpts{ledgerMode: "none", seedRoundBase: true, aliased: true, judgeFails: true},
-		},
-		{
 			name: "unnamed_ledger_zero_work_since",
 			opts: stuckResumedSeedOpts{ledgerMode: "unnamed", judgeFails: true},
 		},
@@ -481,6 +479,10 @@ func TestResumedNoNewWorkStillRefusesUnsafeCases(t *testing.T) {
 		{
 			name: "multi_agent_second_new_round_unjudged",
 			opts: stuckResumedSeedOpts{ledgerMode: "matched", secondAgent: true, secondNewRound: true, judgeFails: true},
+		},
+		{
+			name: "no_ledger_with_round_base_judge_unavailable",
+			opts: stuckResumedSeedOpts{ledgerMode: "none", seedRoundBase: true, aliased: true, judgeFails: true},
 		},
 		{
 			name: "delivered_send_after_resumed_at",
@@ -1106,6 +1108,443 @@ func TestResumedNoNewWorkAllowsInactiveOrPriorInterruptedPeer(t *testing.T) {
 			}
 			if tc.wantAccept && hub2.judgeCalls.Load() != beforeJudge {
 				t.Fatalf("%s: expected 0 judge calls, got %d", tc.name, hub2.judgeCalls.Load()-beforeJudge)
+			}
+		})
+	}
+}
+
+// Verifies that an equal round-start baseline (RoundStart.Earlier) read after unjudged work (for
+// example after an automatic closeout park, system timeout, overdue outbound commitment, or a late
+// baseline read) does not authorize acceptance on its own without a ledger match: both single-agent
+// and multi-agent tasks stay refused when completion judgment fails, and fall back to normal
+// judgment when the judge service is available.
+func TestResumedNoNewWorkRejectsRoundStartReadAfterUnjudgedWork(t *testing.T) {
+	base := time.Now().UTC().Add(-48 * time.Hour).Truncate(time.Second)
+	tRework := base.Add(5 * time.Minute)
+	tWorkEnd := base.Add(30 * time.Minute)
+	tAutoReview := base.Add(31 * time.Minute)
+	tResumed := base.Add(60 * time.Minute)
+	const peerSID = "wrk-rs-peer-01"
+
+	closeoutRev := map[string]any{
+		"at": tAutoReview, "verdict": "parked", "by": "closeout",
+		"reason": "waiting", "waiting_on": "external_event", "parks": 1,
+		"evidence":  map[string]any{"kind": "external_event", "target": "release", "wake": "released", "next_actor": "external"},
+		"automatic": map[string]any{"dependency": "dep", "turn": "turn-2", "count": 1, "first_at": tAutoReview},
+	}
+	timedOutRev := map[string]any{"at": tAutoReview, "verdict": "timed_out", "by": "system"}
+	outboundRev := map[string]any{
+		"at": tAutoReview, "verdict": "needs_user", "round": 1,
+		"outward_previous_state": "rework", "note": "outward-promise:reply-1",
+	}
+
+	for _, tc := range []struct {
+		name       string
+		withPeer   bool
+		autoReview map[string]any
+		startAt    time.Time
+		judgeOK    bool
+		wantAccept bool
+	}{
+		{name: "single_closeout_no_ledger", autoReview: closeoutRev, startAt: tAutoReview.Add(time.Second)},
+		{name: "single_timed_out_no_ledger", autoReview: timedOutRev, startAt: tAutoReview.Add(time.Second)},
+		{name: "single_outbound_no_ledger", autoReview: outboundRev, startAt: tAutoReview.Add(time.Second)},
+		{name: "single_late_start_read_no_ledger", startAt: tWorkEnd.Add(time.Minute)},
+		{name: "single_late_start_read_judge_succeeds", startAt: tWorkEnd.Add(time.Minute), judgeOK: true, wantAccept: true},
+		{name: "peer_timed_out", withPeer: true, autoReview: timedOutRev, startAt: tAutoReview.Add(time.Second)},
+		{name: "peer_outbound", withPeer: true, autoReview: outboundRev, startAt: tAutoReview.Add(time.Second)},
+		{name: "peer_late_start_read", withPeer: true, startAt: tWorkEnd.Add(time.Minute)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			database, todoID, sid := setupBackdatedResumedTask(t, base.Add(-11*time.Minute))
+			linked := base.Add(-10 * time.Minute)
+			if _, err := database.LinkTodoAgent(ctx, todoID, "box", sid, "Primary", "/code/app", "claude", "", linked); err != nil {
+				t.Fatal(err)
+			}
+			if tc.withPeer {
+				if _, err := database.LinkTodoAgent(ctx, todoID, "box", peerSID, "Helper", "/code/app", "claude", "", linked); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			reviews := []map[string]any{{"at": tRework, "verdict": "rework", "round": 1, "note": "fix migration"}}
+			if tc.withPeer {
+				reviews = []map[string]any{{
+					"at": tRework, "verdict": "parked", "reason": "waiting", "waiting_on": "external_event", "parks": 1,
+					"evidence": map[string]any{"kind": "external_event", "target": "deploy", "wake": "deployed", "next_actor": "external", "recorded_by": "main0001"},
+				}}
+			}
+			if tc.autoReview != nil {
+				reviews = append(reviews, tc.autoReview)
+			}
+			reviewsRaw, _ := json.Marshal(reviews)
+			rows, err := database.ListTodoSupervision(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, r := range rows {
+				if r.TodoID != todoID {
+					continue
+				}
+				r.State = "rework"
+				r.ResumedAt = &tResumed
+				r.Reviews = reviewsRaw
+				r.FollowedUpAt = nil
+				r.UpdatedAt = tResumed
+				if err := database.PutTodoSupervision(ctx, r); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			roundLinks := []map[string]any{{"machine": "box", "session": sid, "end": "turn-2", "at": tc.startAt}}
+			turns := map[string]any{}
+			if tc.withPeer {
+				roundLinks = []map[string]any{
+					{"machine": "box", "session": sid, "end": "turn-1", "at": tc.startAt},
+					{"machine": "box", "session": peerSID, "end": "peer-2", "at": tc.startAt},
+				}
+				turns[todoID] = map[string]any{
+					"machine": "box", "session": sid, "key": "turn-1", "rev": 20,
+					"seen": base, "state": "done", "work": base.Add(-time.Minute), "at": base,
+					"judged": map[string]any{
+						"check": map[string]any{"verdict": "done", "reason": "done"},
+						"at":    base.Add(time.Second),
+					},
+				}
+			}
+			if err := database.PutSetting(ctx, "assistant.task_rounds", map[string]any{todoID: map[string]any{"links": roundLinks}}); err != nil {
+				t.Fatal(err)
+			}
+			if err := database.PutSetting(ctx, "assistant.task_turns", map[string]any{"since": base.Add(-time.Hour), "turns": turns}); err != nil {
+				t.Fatal(err)
+			}
+
+			judgeReply := ""
+			if tc.judgeOK {
+				judgeReply = `{"verdict":"done","reason":"done"}`
+			}
+			hub2 := &reopenDeadlockHub{settleIntegrationHub: newSettleIntegrationHub(t, judgeReply)}
+			if !tc.judgeOK {
+				hub2.setJudge("", true)
+			}
+			hub2.setSessions("server", proto.Session{
+				SessionID: "main0001", MachineID: "server", Assistant: true,
+				Status: proto.StatusIdle, State: proto.StateIdle, Cwd: "/home/u/.persona/assistant",
+			})
+			var boxRows []proto.Session
+			if tc.withPeer {
+				hub2.setItems(sid, closedClaudeItems(base, "turn-1", "Round one.")...)
+				hub2.setItems(peerSID, closedClaudeItems(tWorkEnd, "peer-2", "Helper work: two tests still fail.")...)
+				boxRows = []proto.Session{
+					{SessionID: sid, MachineID: "box", Agent: "claude", Title: "Primary", Status: proto.StatusDone, State: proto.StateUnread,
+						Cwd: "/code/app", Capabilities: &proto.SessionCapabilities{Read: true, Send: true}, UpdatedAt: base, Rev: 20},
+					{SessionID: peerSID, MachineID: "box", Agent: "claude", Title: "Helper", Status: proto.StatusDone, State: proto.StateUnread,
+						Cwd: "/code/app", Capabilities: &proto.SessionCapabilities{Read: true, Send: true}, UpdatedAt: tWorkEnd, Rev: 30},
+				}
+			} else {
+				hub2.setItems(sid, closedClaudeItems(tWorkEnd, "turn-2", "Rewrote migration; two tests still fail.")...)
+				boxRows = []proto.Session{
+					{SessionID: sid, MachineID: "box", Agent: "claude", Title: "Primary", Status: proto.StatusDone, State: proto.StateUnread,
+						Cwd: "/code/app", Capabilities: &proto.SessionCapabilities{Read: true, Send: true}, UpdatedAt: tWorkEnd, Rev: 20},
+				}
+			}
+			hub2.setSessions("box", boxRows...)
+			devs2 := &reopenDeadlockDevices{
+				settleIntegrationDevices: &settleIntegrationDevices{Devices: devices.New(devices.Options{}), hub: hub2.settleIntegrationHub},
+				hub2:                     hub2,
+			}
+			s2 := assistant.New(assistant.Options{Hub: hub2, Devices: devs2, Store: func() assistant.Store { return database }, Logf: safeTestLogf(t)})
+			t.Cleanup(s2.Close)
+
+			view, err := runToolOn(t, s2, "server", "main0001", "task_get", map[string]any{"id": todoID})
+			if err != nil {
+				t.Fatalf("task_get: %v", err)
+			}
+			if !strings.Contains(view, "new_round_pending") {
+				t.Fatalf("%s: task_get must keep new_round_pending when only equal round start exists: %s", tc.name, view)
+			}
+			res, rerr := runToolOn(t, s2, "server", "main0001", "task_review", map[string]any{
+				"todo_id": todoID, "verdict": "accepted", "note": "verified", "checks": acceptChecks(),
+			})
+			accepted := rerr == nil && readReopenTodo(t, s2, todoID).DoneAt != nil
+			if accepted != tc.wantAccept {
+				t.Fatalf("%s: accepted=%v want=%v res=%q err=%v", tc.name, accepted, tc.wantAccept, res, rerr)
+			}
+			if tc.wantAccept && hub2.judgeCalls.Load() == 0 {
+				t.Fatalf("%s: expected fallback completion judgment, got 0 judge calls", tc.name)
+			}
+		})
+	}
+}
+
+// Verifies through the real scheduled-check escalation writer (POST /api/v1/assistant/tasks/{id}/run
+// -> FinishScheduledTodo -> raiseScheduledTodo -> toolTaskReview(withScheduledCheck)) that an
+// automatic no-progress needs_user review is marked with By=="schedule_check" and never acts as a
+// prior judgment boundary over an unjudged work turn — neither with By set nor on pre-upgrade rows
+// whose By is empty — while an explicit supervisor needs_user review still acts as a boundary.
+func TestResumedNoNewWorkRejectsRealScheduledCheckReview(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		stripBy           bool
+		supervisorWritten bool
+		wantAccept        bool
+	}{
+		{name: "real_scheduled_check_marked_by", wantAccept: false},
+		{name: "real_scheduled_check_legacy_empty_by", stripBy: true, wantAccept: false},
+		{name: "explicit_supervisor_needs_user_control", supervisorWritten: true, wantAccept: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			now := time.Now().UTC().Truncate(time.Second)
+			tRework := now.Add(-30 * time.Minute)
+			tWorkStart := now.Add(-29 * time.Minute)
+			tWorkEnd := now.Add(-10 * time.Minute)
+			const schedID = "sched-todo-check-01"
+			const checkSID = "sched-check-chat-01"
+
+			database, todoID, sid := setupBackdatedResumedTask(t, now.Add(-3*time.Hour))
+			if _, err := database.LinkTodoAgent(ctx, todoID, "box", sid, "Worker", "/code/app", "claude", "", now.Add(-2*time.Hour)); err != nil {
+				t.Fatal(err)
+			}
+			reviewsRaw, _ := json.Marshal([]map[string]any{
+				{"at": tRework, "verdict": "rework", "round": 1, "note": "fix backfill"},
+			})
+			rows, err := database.ListTodoSupervision(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, r := range rows {
+				if r.TodoID != todoID {
+					continue
+				}
+				r.State = "rework"
+				r.Round = 1
+				r.ResumedAt = nil
+				r.Reviews = reviewsRaw
+				r.FollowedUpAt = nil
+				r.UpdatedAt = tRework
+				if err := database.PutTodoSupervision(ctx, r); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := database.PutSetting(ctx, "assistant.task_rounds", map[string]any{}); err != nil {
+				t.Fatal(err)
+			}
+			if err := database.PutSetting(ctx, "assistant.task_turns", map[string]any{
+				"since": now.Add(-3 * time.Hour),
+				"turns": map[string]any{
+					todoID: map[string]any{
+						"machine": "box", "session": sid, "key": "turn-2", "rev": 20,
+						"seen": tWorkEnd, "state": "done", "work": tWorkStart, "at": tWorkEnd, "judge_failures": 3,
+					},
+				},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := database.PutSetting(ctx, "assistant.tasks", []map[string]any{{
+				"id": schedID, "title": "Backfill progress check", "prompt": "Check backfill progress",
+				"repeat": "interval", "every_minutes": 30, "at": now.Add(time.Hour),
+				"enabled": true, "machine_id": "server", "session_id": checkSID,
+				"todo_id": todoID, "created_by": "assistant", "notify_target": "main0001",
+			}}); err != nil {
+				t.Fatal(err)
+			}
+
+			hub := &reopenDeadlockHub{settleIntegrationHub: newSettleIntegrationHub(t, "")}
+			hub.setJudge("", true)
+			var checkRev atomic.Int64
+			checkRev.Store(1)
+			setServerSessions := func(rev int64, status, state string) {
+				hub.setSessions("server",
+					proto.Session{SessionID: "main0001", MachineID: "server", Assistant: true,
+						Status: proto.StatusIdle, State: proto.StateIdle, Cwd: "/home/u/.persona/assistant"},
+					proto.Session{SessionID: checkSID, MachineID: "server", Assistant: true, Title: "Backfill progress check",
+						Status: status, State: state, Cwd: "/home/u/.persona/assistant", Rev: rev, UpdatedAt: time.Now().UTC()},
+				)
+			}
+			setServerSessions(1, proto.StatusIdle, proto.StateIdle)
+			hub.setItems(sid, closedClaudeItems(tWorkEnd, "turn-2", "Two checks still fail.")...)
+			hub.setSessions("box", proto.Session{
+				SessionID: sid, MachineID: "box", Agent: "claude", Title: "Worker",
+				Status: proto.StatusDone, State: proto.StateUnread, Cwd: "/code/app",
+				Capabilities: &proto.SessionCapabilities{Read: true, Send: true}, UpdatedAt: tWorkEnd, Rev: 20,
+			})
+			hub.afterDeviceCall = func(p assistant.DeviceCall) {
+				if p.Method != assistantwire.DeviceAssistantSend && p.Method != assistantwire.DeviceSessionSend && p.Method != assistantwire.DeviceSessionSendOnce {
+					return
+				}
+				var args struct {
+					SessionID   string `json:"session_id"`
+					ClientMsgID string `json:"client_msg_id"`
+					Text        string `json:"text"`
+					Message     string `json:"message"`
+				}
+				if json.Unmarshal(p.Params, &args) != nil || args.SessionID != checkSID {
+					return
+				}
+				text := args.Text
+				if text == "" {
+					text = args.Message
+				}
+				n := checkRev.Add(1)
+				at := time.Now().UTC()
+				hub.setItems(checkSID,
+					proto.Item{ID: fmt.Sprintf("u-chk-%d", n), ClientMsgID: args.ClientMsgID, Role: "user", Kind: proto.KindText, Text: text, TS: at},
+					proto.Item{ID: fmt.Sprintf("a-chk-%d", n), Role: "assistant", Kind: proto.KindText, Text: "Checked: no new progress.", TS: at.Add(time.Millisecond)},
+					proto.Item{ID: fmt.Sprintf("chk-end-%d", n), Role: "system", Kind: "turn_duration", TS: at.Add(2 * time.Millisecond),
+						TurnDuration: &proto.TurnDuration{DurationMS: 50}},
+				)
+				setServerSessions(n, proto.StatusDone, proto.StateIdle)
+			}
+
+			newSvc := func() *assistant.Service {
+				devs := &reopenDeadlockDevices{
+					settleIntegrationDevices: &settleIntegrationDevices{Devices: devices.New(devices.Options{}), hub: hub.settleIntegrationHub},
+					hub2:                     hub,
+				}
+				svc := assistant.New(assistant.Options{Hub: hub, Devices: devs, Store: func() assistant.Store { return database }, Logf: safeTestLogf(t)})
+				t.Cleanup(svc.Close)
+				return svc
+			}
+			s := newSvc()
+
+			if tc.supervisorWritten {
+				if _, err := runToolOn(t, s, "server", "main0001", "task_review", map[string]any{
+					"todo_id": todoID, "verdict": "needs_user", "why_owner": "priority",
+					"note":            "Supervisor reviewed worker output and asks owner to decide.",
+					"reason":          "Should we keep retrying or switch strategy?",
+					"prior_decision":  "None recorded",
+					"new_context":     "Two checks still fail.",
+					"recommend":       "Switch strategy",
+					"cost_of_waiting": "Backfill stays delayed",
+					"options": []map[string]any{
+						{"label": "Switch strategy", "leads_to": "Try alternate query"},
+						{"label": "Keep waiting", "leads_to": "Wait another hour"},
+					},
+					"reversible": false,
+				}); err != nil {
+					t.Fatalf("supervisor needs_user review: %v", err)
+				}
+			} else {
+				// Run 1 via the real HTTP route establishes the baseline snapshot.
+				if code, body := resumeHTTPJSON(t, s, http.MethodPost, "/api/v1/assistant/tasks/"+schedID+"/run", nil); code != http.StatusOK {
+					t.Fatalf("baseline schedule run: %d %s", code, body)
+				}
+				waitUntil(t, "baseline todo_progress recorded", func() bool {
+					var tasks []map[string]any
+					ok, err := database.Setting(ctx, "assistant.tasks", &tasks)
+					if err != nil || !ok || len(tasks) == 0 {
+						return false
+					}
+					tp, _ := tasks[0]["todo_progress"].(map[string]any)
+					as, _ := tp["assessment"].(map[string]any)
+					return as["state"] == "baseline"
+				})
+				s.Close()
+
+				// Advance the persisted baseline to 1 prior no_progress run 2 hours ago (past the 30m floor)
+				// while keeping the real snapshot unchanged, then restart and trigger the real 2nd run.
+				var tasks []map[string]any
+				if _, err := database.Setting(ctx, "assistant.tasks", &tasks); err != nil {
+					t.Fatal(err)
+				}
+				tp := tasks[0]["todo_progress"].(map[string]any)
+				tp["no_progress"] = 1
+				tp["since"] = now.Add(-2 * time.Hour)
+				tp["at"] = now.Add(-90 * time.Minute)
+				if snap, ok := tp["snapshot"].(map[string]any); ok {
+					snap["at"] = now.Add(-2 * time.Hour)
+				}
+				if err := database.PutSetting(ctx, "assistant.tasks", tasks); err != nil {
+					t.Fatal(err)
+				}
+				s = newSvc()
+				if code, body := resumeHTTPJSON(t, s, http.MethodPost, "/api/v1/assistant/tasks/"+schedID+"/run", nil); code != http.StatusOK {
+					t.Fatalf("second schedule run: %d %s", code, body)
+				}
+				waitUntil(t, "real scheduled check writes needs_user review", func() bool {
+					supRows, err := database.ListTodoSupervision(ctx)
+					if err != nil {
+						return false
+					}
+					for _, r := range supRows {
+						if r.TodoID != todoID {
+							continue
+						}
+						var revs []map[string]any
+						if json.Unmarshal(r.Reviews, &revs) == nil && len(revs) >= 2 && revs[len(revs)-1]["verdict"] == "needs_user" {
+							return true
+						}
+					}
+					return false
+				})
+				// Verify the real writer tagged By=="schedule_check" (and strip it for the legacy subtest).
+				supRows, err := database.ListTodoSupervision(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, r := range supRows {
+					if r.TodoID != todoID {
+						continue
+					}
+					var revs []map[string]any
+					if err := json.Unmarshal(r.Reviews, &revs); err != nil {
+						t.Fatal(err)
+					}
+					last := revs[len(revs)-1]
+					if got, _ := last["by"].(string); got != "schedule_check" {
+						t.Fatalf("real scheduled check review by = %q, want schedule_check (review=%v)", got, last)
+					}
+					if tc.stripBy {
+						delete(last, "by")
+						revs[len(revs)-1] = last
+						r.Reviews, _ = json.Marshal(revs)
+						if err := database.PutTodoSupervision(ctx, r); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+			}
+
+			// Move resumed_at strictly after the written review (stale start with unchanged transcript) and restart.
+			s.Close()
+			supRows, err := database.ListTodoSupervision(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, r := range supRows {
+				if r.TodoID != todoID {
+					continue
+				}
+				var revs []struct {
+					At time.Time `json:"at"`
+				}
+				if err := json.Unmarshal(r.Reviews, &revs); err != nil || len(revs) == 0 {
+					t.Fatalf("read written reviews: %v (%s)", err, r.Reviews)
+				}
+				tResumed := revs[len(revs)-1].At.Add(time.Minute)
+				r.State = "rework"
+				r.ResumedAt = &tResumed
+				r.FollowedUpAt = nil
+				r.UpdatedAt = tResumed
+				if err := database.PutTodoSupervision(ctx, r); err != nil {
+					t.Fatal(err)
+				}
+			}
+			s = newSvc()
+
+			view, err := runToolOn(t, s, "server", "main0001", "task_get", map[string]any{"id": todoID})
+			if err != nil {
+				t.Fatalf("task_get: %v", err)
+			}
+			blocked := strings.Contains(view, "new_round_pending")
+			res, rerr := runToolOn(t, s, "server", "main0001", "task_review", map[string]any{
+				"todo_id": todoID, "verdict": "accepted", "note": "verified", "checks": acceptChecks(),
+			})
+			accepted := rerr == nil && readReopenTodo(t, s, todoID).DoneAt != nil
+			if accepted != tc.wantAccept || blocked == accepted {
+				t.Fatalf("%s: blocked=%v accepted=%v wantAccept=%v res=%q err=%v", tc.name, blocked, accepted, tc.wantAccept, res, rerr)
 			}
 		})
 	}
