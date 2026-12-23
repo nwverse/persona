@@ -32,7 +32,10 @@ func (h *Hub) pushGradingSelfSetting() selfSetting {
 
 func (h *Hub) accountLanguageSelfSetting() selfSetting {
 	t, a, v := httpauth.AccountLanguageMeta(h.userLang())
-	rd := func(ctx context.Context) (i18n.Lang, error) { st, err := h.accountLanguage(ctx); return st.Locale, err }
+	rd := func(ctx context.Context) (i18n.Lang, bool, error) {
+		st, err := h.accountLanguage(ctx)
+		return st.Locale, st.Configured, err
+	}
 	wr := func(ctx context.Context, l i18n.Lang) (bool, error) {
 		_, c, err := h.setAccountLanguage(ctx, l)
 		return c, err
