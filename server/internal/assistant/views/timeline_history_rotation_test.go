@@ -30,7 +30,8 @@ type rotationHost struct {
 	prev   []string                           // the last single judgment's prev
 	prevs  map[proto.UserInputItemID][]string // each batched turn's latest prev
 	events chan struct{}
-	store  platform.Store // nil: the component's own
+	omit   proto.UserInputItemID // a turn the model leaves out of its answer
+	store  platform.Store        // nil: the component's own
 }
 
 func (h *rotationHost) Store() platform.Store {
@@ -40,17 +41,24 @@ func (h *rotationHost) Store() platform.Store {
 	return h.Host.Store()
 }
 
-// failingMove is the database while it moves no judgment to another token (fail).
+// failingMove is the database while it does not move judgments to another token, or does not find them (fail).
 type failingMove struct {
 	*db.DB
-	fail bool
+	fail string // "move", "find", "" for neither
 }
 
 func (s *failingMove) MoveTimelineTurnJudgments(ctx context.Context, history string, rows []db.TimelineTurnJudgment) error {
-	if s.fail {
+	if s.fail == "move" {
 		return errors.New("the database is read-only")
 	}
 	return s.DB.MoveTimelineTurnJudgments(ctx, history, rows)
+}
+
+func (s *failingMove) EarlierTimelineTurnJudgments(ctx context.Context, want []db.TimelineTurnJudgment) (map[proto.UserInputItemID]db.TimelineTurnJudgment, error) {
+	if s.fail == "find" {
+		return nil, errors.New("the database is busy")
+	}
+	return s.DB.EarlierTimelineTurnJudgments(ctx, want)
 }
 
 func (h *rotationHost) ConversationEvent(context.Context, string, any) { h.events <- struct{}{} }
@@ -89,6 +97,9 @@ func (h *rotationHost) TimelineImportancePurposeModel() *ai.Client {
 				h.prevs = map[proto.UserInputItemID][]string{}
 			}
 			h.prevs[v.Turn] = v.Prev
+			if v.Turn == h.omit {
+				continue
+			}
 			res := TimelineBatchItemOutput{Turn: v.Turn, Marks: []string{}}
 			var n int
 			if _, err := fmt.Sscanf(string(v.Turn), "u%d#0", &n); err != nil {
@@ -345,37 +356,84 @@ func TestTimelineHistoryRotationPG(t *testing.T) {
 			}
 		})
 	}
-	// Judgments the database would not move are not given up: the next backfill moves them, and no model is asked.
-	t.Run("a_move_that_fails", func(t *testing.T) {
-		store := &failingMove{DB: d}
-		h := &rotationHost{timelineCacheHost: newTimelineCacheHost(0), events: make(chan struct{}, 8), most: 20, store: store}
-		h.Host = newComponent(t, newFakeHub().withMachine(), d).host
-		for n := range 30 {
-			h.say(n)
-		}
-		h.history = "agy:branch:::wake:1"
-		job := timelineImportanceJob{machine: "m", session: wireids.SessionID(prefix + "fails"), backfill: true, first: "u0#0"}
-		c := New(h)
-		c.executeTimelineImportanceJob(ctx, job)
-		h.say(30)
-		h.history, h.asked, store.fail = "agy:branch:::wake:2", nil, true
-		job.missingIDs = ids(0, 31)
-		c.executeTimelineImportanceJob(ctx, job)
-		if want := ids(13, 31); !slices.Equal(h.asked, want) {
-			t.Errorf("without the move it asked %v, want %v", h.asked, want)
-		}
-		for _, id := range ids(11, 13) {
-			if c.timelineImportanceWorkers.isSkipped(job.machine, job.session, h.history, id) {
-				t.Errorf("%s is given up", id)
-			}
-		}
-		h.asked, store.fail, job.missingIDs = nil, false, ids(11, 13)
-		c.executeTimelineImportanceJob(ctx, job)
-		rows, err := d.TimelineTurnJudgments(ctx, job.machine, job.session, h.history)
-		if err != nil || len(h.asked) != 0 || rows["u11#0"].Reason != "chose 11" || rows["u12#0"].ItemID == "" {
-			t.Errorf("the next backfill asked %v and has %+v, %+v (err %v)", h.asked, rows["u11#0"], rows["u12#0"], err)
+	// A judgment of the first turn of a read counts only for the words it was made of, whatever its neighbours were judged
+	// on since; and a third turn that has none does not have the others judged again.
+	t.Run("what_the_read_begins_with", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			omit proto.UserInputItemID // a turn the model leaves out at first
+			edit bool                  // u11 gets other words, and only the turns after it are judged on them
+			want []proto.UserInputItemID
+		}{
+			{"nothing_changed", "", false, ids(30, 31)},
+			{"a_third_turn_without_a_judgment", "u13#0", false, append(ids(13, 14), ids(30, 31)...)},
+			{"a_first_turn_judged_on_other_words", "", true, ids(11, 31)},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				h := &rotationHost{timelineCacheHost: newTimelineCacheHost(0), events: make(chan struct{}, 8), most: 20, omit: tc.omit}
+				h.Host = newComponent(t, newFakeHub().withMachine(), d).host
+				for n := range 30 {
+					h.say(n)
+				}
+				h.history = "agy:branch:::wake:1"
+				job := timelineImportanceJob{machine: "m", session: wireids.SessionID(prefix + tc.name), backfill: true, first: "u0#0"}
+				New(h).executeTimelineImportanceJob(ctx, job)
+				if tc.edit {
+					h.items[2*11+1].Text = "another answer"
+					job.missingIDs = ids(12, 13)
+					New(h).executeTimelineImportanceJob(ctx, job)
+				}
+				h.say(30) // the read now begins at u11
+				h.history, h.asked, h.omit, job.missingIDs = "agy:branch:::wake:2", nil, "", ids(0, 31)
+				New(h).executeTimelineImportanceJob(ctx, job)
+				if !slices.Equal(h.asked, tc.want) {
+					t.Errorf("asked %v, want %v", h.asked, tc.want)
+				}
+			})
 		}
 	})
+	// Judgments the database would not find or move are not given up, nor is a turn the model leaves out meanwhile: the
+	// next backfill takes them over, and no model is asked.
+	for what, asked := range map[string][]proto.UserInputItemID{"move": ids(13, 31), "find": ids(11, 31)} {
+		t.Run("a_database_that_does_not_"+what, func(t *testing.T) {
+			store := &failingMove{DB: d}
+			h := &rotationHost{timelineCacheHost: newTimelineCacheHost(0), events: make(chan struct{}, 8), most: 20, store: store}
+			h.Host = newComponent(t, newFakeHub().withMachine(), d).host
+			for n := range 30 {
+				h.say(n)
+			}
+			h.history = "agy:branch:::wake:1"
+			job := timelineImportanceJob{machine: "m", session: wireids.SessionID(prefix + what), backfill: true, first: "u0#0"}
+			c := New(h)
+			c.executeTimelineImportanceJob(ctx, job)
+			h.say(30)
+			h.history, h.asked, h.omit, store.fail = "agy:branch:::wake:2", nil, "u20#0", what
+			job.missingIDs = ids(0, 31)
+			c.executeTimelineImportanceJob(ctx, job)
+			if !slices.Equal(h.asked, asked) {
+				t.Errorf("it asked %v, want %v", h.asked, asked)
+			}
+			for _, id := range []proto.UserInputItemID{"u11#0", "u12#0", "u20#0"} {
+				if c.timelineImportanceWorkers.isSkipped(job.machine, job.session, h.history, id) {
+					t.Errorf("%s is given up", id)
+				}
+			}
+			h.asked, h.omit, store.fail, job.missingIDs = nil, "", "", []proto.UserInputItemID{"u11#0", "u12#0", "u20#0"}
+			c.executeTimelineImportanceJob(ctx, job)
+			rows, err := d.TimelineTurnJudgments(ctx, job.machine, job.session, h.history)
+			if err != nil || len(h.asked) != 0 {
+				t.Errorf("the next backfill asked %v (err %v)", h.asked, err)
+			}
+			for _, id := range job.missingIDs {
+				if rows[id].ItemID == "" {
+					t.Errorf("%s still has no judgment", id)
+				}
+			}
+			if rows["u11#0"].Reason != "chose 11" || rows["u20#0"].Reason != "chose 20" {
+				t.Errorf("the marks read %q and %q", rows["u11#0"].Reason, rows["u20#0"].Reason)
+			}
+		})
+	}
 	// A conversation whose first message has no words begins with it all the same: its first turn is judged like any.
 	t.Run("a_first_message_without_words", func(t *testing.T) {
 		h := &rotationHost{timelineCacheHost: newTimelineCacheHost(0), events: make(chan struct{}, 8)}
