@@ -188,7 +188,13 @@ func (s core) postInteractionCard(ctx context.Context, ix proto.Interaction) err
 	kept, detached := false, false
 	dc.mu.Lock()
 	s.book(ctx, func(b chatBook) {
-		post.card = botCard{MessageID: mid, Ix: ix, At: b.Now(), Thread: reply, ChatID: to.ChatID}
+		thread := reply
+		if to.ChatID != "" && reply != "" {
+			if tid := s.topicThreadForAnchorLocked(to.ChatID, reply); tid != "" {
+				thread = tid
+			}
+		}
+		post.card = botCard{MessageID: mid, Ix: ix, At: b.Now(), Thread: thread, ChatID: to.ChatID}
 		if post.detached { // feishuDetach took it while Feishu had not answered: it closes this message, a reconnect reopens it
 			detached = true
 			return
@@ -514,10 +520,30 @@ func (s core) feishuCardBack(ix proto.Interaction, grace time.Duration) {
 }
 
 func (s core) botCardDone(ctx context.Context, messageID string, ix proto.Interaction, how string) {
+	s.botCardDoneIn(ctx, feishuTarget{}, messageID, ix, how)
+}
+
+func (s core) botCardDoneIn(ctx context.Context, to feishuTarget, messageID string, ix proto.Interaction, how string) {
 	if err := s.botUpdateCard(ctx, messageID, s.answeredCard(ctx, ix, how)); err != nil {
 		s.logf("bots: close card %s: %v", ix.ID, err)
-		s.botNote(ctx, messageID, botcard.ClosedOutcomeNote(s.botLang(ctx), how))
+		s.botNoteTo(ctx, to, messageID, botcard.ClosedOutcomeNote(s.botLang(ctx), how))
 	}
+}
+
+// topicThreadForAnchorLocked finds the Feishu thread_id remembered for reply anchor messageID in chatID; b.mu is held.
+func (s core) topicThreadForAnchorLocked(chatID, messageID string) string {
+	if chatID == "" || messageID == "" {
+		return ""
+	}
+	prefix := chatID + "/"
+	for k, a := range s.fbot().st.Topics {
+		if a != nil && a.MessageID == messageID {
+			if tid, ok := strings.CutPrefix(k, prefix); ok && tid != "" {
+				return tid
+			}
+		}
+	}
+	return ""
 }
 
 // closeEndedBotCards closes the bot's cards whose interaction is over. Not being in pending is not enough: right

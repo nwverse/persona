@@ -19,7 +19,7 @@ const threadHintEvery = 10 * time.Minute
 const threadHintsKeep = 200
 
 // threadMessage routes the owner's message by its topic and the group's to-do policy.
-func (s core) threadMessage(ctx context.Context, ev botcard.MessageEvent, st FeishuStatus, content botcard.Content) {
+func (s core) threadMessage(ctx context.Context, ev botcard.MessageEvent, st FeishuStatus, content botcard.Content, action string, answerOnly bool) {
 	msg := ev.Message
 	// The hub checks the sender before handoff. A topic may reach an Agent, so check again here.
 	if ev.Sender.SenderType != "user" || st.Owner == "" || ev.Sender.SenderID.OpenID != st.Owner {
@@ -30,8 +30,45 @@ func (s core) threadMessage(ctx context.Context, ev botcard.MessageEvent, st Fei
 		s.logf("bots: a message outside a topic of a group chat was left alone")
 		return // nowhere to answer in, and not a topic of a to-do
 	}
+	if answerOnly {
+		// Admitted solely to settle a waiting single-question card in a require_owner_mention group:
+		// never mutate topic state, open a to-do, start a turn, or post an unsolicited reply on a miss.
+		if !content.Forward && len(content.Media) == 0 && (msg.MessageType == "text" || msg.MessageType == "post") {
+			text := strings.TrimSpace(content.Text)
+			if text != "" && !strings.HasPrefix(text, "/") && !strings.HasPrefix(text, "／") { // i18n-ignore: command slash
+				s.botAnswerQuestionIn(ctx, topicAnswerScope{
+					chatID:     msg.ChatID,
+					threadID:   msg.ThreadID,
+					root:       msg.RootID,
+					parent:     msg.ParentID,
+					messageID:  msg.MessageID,
+					text:       text,
+					action:     action,
+					answerOnly: true,
+				})
+			}
+		}
+		return
+	}
 	// Where the bot's own lines into this topic reply to (a todo's posts, the lark module's thread_posts.go): any message of it will do.
 	s.rememberTopicMessage(ctx, msg.ChatID, msg.ThreadID, msg.MessageID)
+	if !content.Forward && len(content.Media) == 0 && (msg.MessageType == "text" || msg.MessageType == "post") {
+		answerText := strings.TrimSpace(content.StripLeadingMentions(msg.Mentions, nil))
+		if answerText != "" && !strings.HasPrefix(answerText, "/") && !strings.HasPrefix(answerText, "／") && // i18n-ignore: command slash
+			!s.h.NoReplyCommand(openingCommandWords(ev, content)) {
+			if s.botAnswerQuestionIn(ctx, topicAnswerScope{
+				chatID:    msg.ChatID,
+				threadID:  msg.ThreadID,
+				root:      msg.RootID,
+				parent:    msg.ParentID,
+				messageID: msg.MessageID,
+				text:      answerText,
+				action:    action,
+			}) {
+				return
+			}
+		}
+	}
 	l := s.botLang(ctx)
 	topic := &feishuTopic{Chat: msg.ChatID, Thread: msg.ThreadID}
 	to := topic.target()

@@ -85,7 +85,7 @@ func (s core) FeishuMessage(ctx context.Context, p FeishuMessage) error {
 			s.feishuRead(ev, st) // the owner's "@bot /read …" from a group (read.go)
 			return
 		}
-		s.feishuMessage(ev, st, p.Action)
+		s.feishuMessageOpt(ev, st, p.Action, p.From == assistantwire.FeishuFromTopicAnswer)
 	})
 	return nil
 }
@@ -114,6 +114,10 @@ func (s core) handleInTurn(turn *feishuTurn, handle func()) {
 }
 
 func (s core) feishuMessage(ev botcard.MessageEvent, st FeishuStatus, action string) {
+	s.feishuMessageOpt(ev, st, action, false)
+}
+
+func (s core) feishuMessageOpt(ev botcard.MessageEvent, st FeishuStatus, action string, answerOnly bool) {
 	ctx, cancel := s.inboundCtx(ev.Message.MessageID)
 	defer cancel()
 	msg := ev.Message
@@ -130,8 +134,11 @@ func (s core) feishuMessage(ev botcard.MessageEvent, st FeishuStatus, action str
 	}
 	if msg.ChatType != "p2p" {
 		// Group messages route by topic, independently of private chat commands, cards and the current target.
-		s.threadMessage(ctx, ev, st, content)
+		s.threadMessage(ctx, ev, st, content, action, answerOnly)
 		return
+	}
+	if answerOnly {
+		return // FeishuFromTopicAnswer is strictly for group topic replies
 	}
 	if content.Forward && !s.forwardAlone(msg.MessageID) {
 		return
