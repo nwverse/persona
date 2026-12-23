@@ -184,6 +184,25 @@ func BenchmarkTaskListRefresh(b *testing.B) {
 	}
 }
 
+// BenchmarkPhoneTaskList is a phone's read, which asks for no cards, after a change of one task, with 1,000 tasks of
+// which some wait on the owner: what building the cards for the lists it is read in turn with costs it.
+func BenchmarkPhoneTaskList(b *testing.B) {
+	for _, waiting := range []int{1, 10, 30, 60} {
+		b.Run(fmt.Sprintf("waiting=%d", waiting), func(b *testing.B) {
+			r := newListReader(b, waiting, 1000-waiting)
+			r.read(b, phoneTasksRead)
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := range b.N {
+				b.StopTimer()
+				r.retitle(b, fmt.Sprintf("Title %d", i))
+				b.StartTimer()
+				r.read(b, phoneTasksRead)
+			}
+		})
+	}
+}
+
 // BenchmarkKeptTaskLists says what the lists the manager keeps weigh: MB-first after one list, and MB-each for each of
 // two more that hold every task as well.
 func BenchmarkKeptTaskLists(b *testing.B) {
