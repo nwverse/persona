@@ -84,7 +84,8 @@ async function acp() {
     for (const file of await readdir(join(home, '.kiro', 'agents'))) {
       if (!file.endsWith('.json')) continue
       const name = file.slice(0, -5)
-      if (name === agentName && process.env.KIRO_TEST_IGNORE_AGENT) continue
+      if (name === agentName && process.env.KIRO_TEST_IGNORE_AGENT &&
+          (process.env.KIRO_TEST_IGNORE_AGENT === '1' || name.startsWith(process.env.KIRO_TEST_IGNORE_AGENT))) continue
       try { agentConfigs.set(name, JSON.parse(await readFile(join(home, '.kiro', 'agents', file), 'utf8'))) } catch {}
     }
   } catch {}
@@ -97,6 +98,13 @@ async function acp() {
   const startAgent = agentName && agentConfigs.has(agentName) ? agentName : defaultAgent
   let modeId = startAgent
   const modes = () => ({ currentModeId: modeId, availableModes: knownModes.map((id) => ({ id, name: id })) })
+  // Tool tags the way Kiro's `tools` field names them; a missing field or '*' allows everything.
+  const toolAllowed = (call) => {
+    const tools = agentConfigs.get(modeId)?.tools
+    if (!Array.isArray(tools) || tools.includes('*')) return true
+    const tag = !call.kind ? '@' : { edit: 'write', write: 'write', patch: 'write', execute: 'shell', read: 'read', search: 'grep' }[call.kind] ?? call.kind
+    return tag === '@' ? tools.some((t) => t.startsWith('@')) : tools.includes(tag)
+  }
   const policyText = () => {
     const prompt = typeof agentConfigs.get(modeId)?.prompt === 'string' ? agentConfigs.get(modeId).prompt : ''
     const at = prompt.indexOf('# Persona supervision policy\n\n')
@@ -118,6 +126,10 @@ async function acp() {
     const kind = rest[0]
     const argument = rest.slice(1).join(' ')
     if (kind === 'edit') return { toolCallId: 'tool-1', title: 'Edit file', kind: 'edit', rawInput: { file_path: argument } }
+    // Real Kiro's file write: `path` (not `file_path`) and a `command`.
+    if (kind === 'kiro-write') return { toolCallId: 'tool-1', title: 'Creating file', kind: 'edit', rawInput: { command: 'create', path: argument, content: 'x' } }
+    // An MCP tool call: no kind, a `Running: @server/tool` title and only the purpose as input.
+    if (kind === 'mcp') return { toolCallId: 'tool-1', title: `Running: @${argument || 'srv/tool'}`, rawInput: { __tool_use_purpose: 'probe' } }
     if (kind === 'write') return { toolCallId: 'tool-1', title: 'Write file', kind: 'write', rawInput: { file_path: argument, content: 'x' } }
     if (kind === 'execute') return { toolCallId: 'tool-1', title: 'Run command', kind: 'execute', rawInput: { command: argument } }
     if (kind === 'read') return { toolCallId: 'tool-1', title: 'Read file', kind: 'read', rawInput: { path: argument } }
@@ -224,7 +236,8 @@ async function acp() {
           break
         }
         modeId = params.modeId
-        session.agent = modeId
+        session.session_state ??= {}
+        session.session_state.agent_name = modeId
         await record({ type: 'set_mode', modeId })
         await writeFile(join(root, session.info.sessionId + '.json'), JSON.stringify(session))
         reply(id, {})
@@ -244,7 +257,9 @@ async function acp() {
         }
         // Kiro does not carry the model across worker processes.
         session.model = processModel || 'auto'
-        modeId = !session.agent ? startAgent : agentConfigs.has(session.agent) || knownModes.includes(session.agent) ? session.agent : 'kiro_default'
+        // A saved agent that no longer exists loads on kiro_default; the saved name is kept.
+        const savedAgent = session.session_state?.agent_name
+        modeId = !savedAgent ? startAgent : knownModes.includes(savedAgent) ? savedAgent : 'kiro_default'
         await record({ type: 'load', cwd: params.cwd, mcpServers: params.mcpServers, args: process.argv.slice(2), mode: modeId })
         for (const event of session.updates) update(params.sessionId, event)
         reply(id, { models: models(session.model), modes: modes() })
@@ -285,8 +300,15 @@ async function acp() {
           update(params.sessionId, agent('first ', 'one'))
           update(params.sessionId, agent('second', 'two'))
         } else if (text === 'permission' || text.startsWith('permission ')) {
+          // The agent's `tools` decide what the model can call at all (KIRO_TEST_IGNORE_TOOLS skips that, so a
+          // test can reach the companion's own refusal).
+          const wanted = permissionTool(text)
+          if (!toolAllowed(wanted) && !process.env.KIRO_TEST_IGNORE_TOOLS) {
+            await finish([agent('no tool')])
+            break
+          }
           active.permission = 'permission-' + ++permissionId
-          active.tool = permissionTool(text)
+          active.tool = wanted
           // Real Kiro streams the tool_call first, then asks with a toolCall that has no `kind`.
           const { kind: _kind, untracked, ...askedTool } = active.tool
           if (!untracked) update(params.sessionId, { sessionUpdate: 'tool_call', ...active.tool })
@@ -296,6 +318,10 @@ async function acp() {
               { kind: 'reject_once', optionId: 'deny' }, { kind: 'reject_always', optionId: 'never' },
             ],
           } })
+        } else if (text === 'which agent') {
+          await finish([agent('agent: ' + modeId)])
+        } else if (text.startsWith('which env ')) {
+          await finish([agent('env: ' + (process.env[text.slice('which env '.length)] ?? 'unset'))])
         } else if (text === 'which policy') {
           await finish([agent('policy: ' + policyText())])
         } else if (text === 'which engine') {
@@ -363,7 +389,8 @@ async function acp() {
   async function save(events, credit, context) {
     session.info.updatedAt = new Date().toISOString()
     // The first saved turn records the agent the session runs on.
-    session.agent ??= modeId
+    session.session_state ??= {}
+    session.session_state.agent_name ??= modeId
     // Kiro saves the whole prompt as one user message, context block included.
     const userText = active.texts.length ? active.texts.join('\n') : ''
     session.updates.push(...active.images.map(userImage), ...(userText ? [user(userText)] : []), ...events)
