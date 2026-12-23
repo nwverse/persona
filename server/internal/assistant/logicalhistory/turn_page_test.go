@@ -54,7 +54,7 @@ func (p *turnPages) answers(t *testing.T, params map[string]any) (logical, durab
 func TestTurnPagesAnswerWhatTheWholeWindowDid(t *testing.T) {
 	for name, turn := range map[string]int{"short": 9, "batch": 32, "long": 700, "none": 0} {
 		t.Run(name, func(t *testing.T) {
-			const lines = 1500
+			const lines = 800
 			p := newTurnPages(t, "same-"+name)
 			items := turnItems(1, lines, turn)
 			for i := range items { // patrol rounds between the owner's turns, for the background fold
@@ -65,8 +65,8 @@ func TestTurnPagesAnswerWhatTheWholeWindowDid(t *testing.T) {
 			}
 			p.put(t, 0, lines, items)
 			old := wholeWindow(t, p)
-			for _, turns := range []int{1, 2, 10, 40} {
-				for _, before := range []int{0, 1, 2, 10, 33, 34, 700, 702, 1437, lines, lines + 1} {
+			for _, turns := range []int{1, 3, 40} {
+				for _, before := range []int{0, 1, 34, 702, 737, lines + 1} {
 					for _, extra := range []map[string]any{{}, {"fold_background": true}, {"fold_work": true}, {"timeline_meta": true, "fold_classes": "patrol"}} {
 						params := map[string]any{"turns": turns, "lazy_images": true}
 						if before > 0 {

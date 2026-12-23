@@ -64,16 +64,18 @@ func TestATakenPageIsTheEncodedOne(t *testing.T) {
 		t.Fatalf("an offline machine's page must say so: %+v", page)
 	}
 	host.SetDevices(assistantwire.Device{ID: "pc", Online: true, Reachable: true})
+	end := 40
+	source := Page{Items: deltaItems(40)[34:], History: "h2", ToSeq: &end}
 	node.setAnswer(func(ctx context.Context, _ Params) (any, error) {
 		if take, _ := pageTaker(ctx); take != nil {
 			t.Error("a source read carries its reader's page taker")
 		}
-		end := 40
-		return Page{Items: deltaItems(40), History: "h2", ToSeq: &end}, nil
+		return source, nil
 	})
 	host.setSession(proto.Session{SessionID: "s1", Rev: 8})
-	if page := read("source"); page.History != "h2" {
-		t.Fatalf("source page: %+v", page)
+	page, takes, raw, handled, err := takePage(t.Context(), t, c, params)
+	if err != nil || !handled || takes != 1 || string(raw) != "null" || !reflect.DeepEqual(page, source) {
+		t.Fatalf("source page: takes=%d raw=%s handled=%v err=%v page=%+v", takes, raw, handled, err, page)
 	}
 }
 

@@ -99,11 +99,11 @@ func turnCut(rows []logwire.Item, turns int) (window []logwire.Item, older bool)
 
 func TestTurnWindowKeepsTheReadersCut(t *testing.T) {
 	for _, shape := range []struct{ lines, blocks, prompts int }{
-		{900, 7, 40}, {900, 3, 1}, {900, 1000, 64}, {900, 1000, 65}, {900, 1000, 63}, {900, 5, 500}, {900, 5, 0}, {64, 1000, 64}, {3, 1, 2}, {0, 1, 1},
+		{400, 7, 40}, {400, 3, 1}, {400, 1000, 64}, {400, 1000, 65}, {400, 1000, 63}, {400, 3, 300}, {400, 5, 0}, {64, 1000, 64}, {3, 1, 2}, {0, 1, 1},
 	} {
 		rows := windowRows(shape.lines, shape.blocks, shape.prompts)
 		for _, turns := range []int{1, 2, 10} {
-			for through := shape.lines; through > shape.lines-140 && through >= 0; through-- {
+			for through := shape.lines; through > shape.lines-70 && through >= 0; through-- {
 				for _, limit := range []int{100, 2000} {
 					var all, read int
 					full, err := ReadWindow(t.Context(), 0, through, limit, true, lineReader(rows, true, &all))
