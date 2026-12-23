@@ -2183,7 +2183,9 @@ internal class SpatialHubRuntime(
     }
 
     fun isCurrentLiveConnection(hubGen: Long, connection: OkHttpHubConnection): Boolean = synchronized(hubStorageLock) {
-        lifecycleGen == hubGen && activeLiveConnection === connection
+        lifecycleGen == hubGen &&
+            activeLiveConnection === connection &&
+            connection.state.value != persona.core.contracts.api.ConnectionState.Revoked
     }
 
     fun currentWorkspaceHubIdLocked(): String? =

@@ -2209,6 +2209,7 @@
     <string name="spacepro_machine_mgmt_redeploy">重新部署</string>
     <string name="spacepro_machine_mgmt_deploying">正在部署…</string>
     <string name="spacepro_machine_mgmt_deploy_phase_waiting_idle">等待空闲</string>
+    <string name="spacepro_machine_mgmt_deploy_phase_draining">正在排空会话</string>
     <string name="spacepro_machine_mgmt_deploy_phase_transferring">正在传输</string>
     <string name="spacepro_machine_mgmt_deploy_phase_restarting">正在重启节点</string>
     <string name="spacepro_machine_mgmt_deploy_phase_confirming">正在确认上线</string>

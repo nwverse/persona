@@ -2209,6 +2209,7 @@
     <string name="spacepro_machine_mgmt_redeploy">再デプロイ</string>
     <string name="spacepro_machine_mgmt_deploying">デプロイ中…</string>
     <string name="spacepro_machine_mgmt_deploy_phase_waiting_idle">待機中</string>
+    <string name="spacepro_machine_mgmt_deploy_phase_draining">セッション終了待機中</string>
     <string name="spacepro_machine_mgmt_deploy_phase_transferring">転送中</string>
     <string name="spacepro_machine_mgmt_deploy_phase_restarting">ノードを再起動中</string>
     <string name="spacepro_machine_mgmt_deploy_phase_confirming">接続確認中</string>

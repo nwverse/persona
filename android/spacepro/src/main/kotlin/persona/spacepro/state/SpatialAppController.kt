@@ -4123,6 +4123,7 @@ class SpatialAppController(
         mainAssistantId: String? = null,
         startMachinesEventSeq: Long? = null,
         startRosterAuthoritySeq: Long? = null,
+        expectedSnapshotSeq: Long? = null,
     ) {
         val (hubGen, confirmedRemovals, promotedTerminals) = synchronized(runtime.hubStorageLock) {
             val eventsMatch = startMachinesEventSeq == null || runtime.machinesEventSeq == startMachinesEventSeq
@@ -4137,6 +4138,7 @@ class SpatialAppController(
                 sessions = sessions,
                 interactions = interactions,
                 mainAssistantId = mainAssistantId,
+                expectedSnapshotSeq = expectedSnapshotSeq,
             )
             Triple(runtime.lifecycleGen, res.confirmedRemovalKeys, res.promotedTerminalKeys)
         }

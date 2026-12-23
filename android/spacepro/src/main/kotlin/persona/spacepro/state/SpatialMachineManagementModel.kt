@@ -2,6 +2,7 @@ package persona.spacepro.state
 
 import persona.core.contracts.Machine
 import persona.core.contracts.api.AgentLauncher
+import persona.core.contracts.api.ConnectionState
 import persona.core.contracts.api.HerdrState
 import persona.core.contracts.api.LauncherHealth
 import persona.core.contracts.api.LauncherQuota
@@ -147,6 +148,7 @@ enum class SpatialLauncherSourceKind {
 /** Known wire deploy stages from [Machine.deployPhase]. */
 enum class SpatialDeployPhase {
     WaitingIdle,
+    Draining,
     Transferring,
     Restarting,
     Confirming,
@@ -176,24 +178,36 @@ object SpatialMachineManagementModel {
     private val urlUserinfoPattern = Regex(
         """(?i)\b([a-z][a-z0-9+.\-]*://)[^/\s@]+@""",
     )
+    // Fail-closed for credential-bearing headers (including embedded braces, quotes, and multi-parameter schemes).
     private val cookieHeaderPattern = Regex(
-        """(?i)(?:["'](?:set-)?cookie["']|\b(?:set-)?cookie\b)\s*[:=]\s*(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\r\n\}]+)""",
+        """(?i)(?:\\?["'])?(?:set-)?cookie(?:\\?["'])?\s*[:=].*$""",
     )
     private val authHeaderPattern = Regex(
-        """(?i)(?:["'](?:proxy-)?authorization["']|\b(?:proxy-)?authorization\b)\s*[:=]\s*(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\r\n\}]+)""",
+        """(?i)(?:\\?["'])?(?:proxy-)?authorization(?:\\?["'])?\s*[:=].*$""",
+    )
+    // Fail-closed for structured ({...}, [...]) or escaped JSON secret fields; consume complete quoted or scalar values otherwise.
+    private val structuredOrEscapedSecretPattern = Regex(
+        """(?i)(?:\\["'](?:access[_-]?token|refresh[_-]?token|id[_-]?token|api[_-]?key|x-api-key|client[_-]?secret|session[_-]?token|session[_-]?id|tokens?|secrets?|passwords?|passwd|auth[_-]?token)\\["']\s*[:=].*$|(?:["']?(?:access[_-]?token|refresh[_-]?token|id[_-]?token|api[_-]?key|x-api-key|client[_-]?secret|session[_-]?token|session[_-]?id|tokens?|secrets?|passwords?|passwd|auth[_-]?token)["']?\s*[:=]\s*[\{\[].*$))""",
     )
     private val kvSecretPattern = Regex(
-        """(?i)(?:["'](?:access[_-]?token|refresh[_-]?token|id[_-]?token|api[_-]?key|x-api-key|client[_-]?secret|session[_-]?token|session[_-]?id|token|secret|password|passwd|auth[_-]?token)["']|\b(?:access[_-]?token|refresh[_-]?token|id[_-]?token|api[_-]?key|x-api-key|client[_-]?secret|session[_-]?token|session[_-]?id|token|secret|password|passwd|auth[_-]?token)\b)\s*[:=]\s*(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s,;\}\]]+)""",
+        """(?i)(?:["'](?:access[_-]?token|refresh[_-]?token|id[_-]?token|api[_-]?key|x-api-key|client[_-]?secret|session[_-]?token|session[_-]?id|tokens?|secrets?|passwords?|passwd|auth[_-]?token)["']|\b(?:access[_-]?token|refresh[_-]?token|id[_-]?token|api[_-]?key|x-api-key|client[_-]?secret|session[_-]?token|session[_-]?id|tokens?|secrets?|passwords?|passwd|auth[_-]?token)\b)\s*[:=]\s*(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s,;\}\]]+)""",
     )
+    // Fail-closed for standalone credential scheme payloads (Bearer, Basic, Digest, Negotiate, AWS4-HMAC-SHA256).
     private val schemeSecretPattern = Regex(
-        """(?i)\b(?:bearer|basic|digest|negotiate|aws4-hmac-sha256)\s+(?:[^\s,;\}\]]+(?:\s*,\s*[a-z0-9_.\-]+\s*=\s*(?:"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^\s,;\}\]]+))*)""",
+        """(?i)\b(?:bearer|basic|digest|negotiate|aws4-hmac-sha256)\s+.*$""",
     )
     private val prefixedKeyPattern = Regex(
-        """(?i)\b(?:sk-[a-z0-9_\-]{6,}|gh[pousr]_[a-z0-9]{10,}|pk_[a-z0-9_\-]{8,}|xox[baprs]-[a-z0-9\-]{8,}|akia[0-9a-z]{16})""",
+        """(?i)\b(?:sk-[a-z0-9_\-]{6,}|github_pat_[a-z0-9_]{12,}|gh[pousr]_[a-z0-9]{10,}|pk_[a-z0-9_\-]{8,}|xox[baprs]-[a-z0-9\-]{8,}|akia[0-9a-z]{16})""",
     )
     private val privateIpPattern = Regex(
         """\b(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b""",
     )
+
+    fun isManagementAvailable(workspaceMode: WorkspaceMode): Boolean = when (workspaceMode) {
+        WorkspaceMode.Demo -> true
+        WorkspaceMode.Unpaired -> false
+        is WorkspaceMode.Live -> workspaceMode.connectionState != ConnectionState.Revoked
+    }
 
     fun canRename(isDemo: Boolean, hubFeatures: Set<String>): Boolean =
         isDemo || FEATURE_MACHINE_RENAME in hubFeatures
@@ -229,6 +243,7 @@ object SpatialMachineManagementModel {
 
     fun deployPhaseOf(raw: String?): SpatialDeployPhase = when (raw?.trim()?.lowercase(Locale.ROOT)) {
         "waiting_idle" -> SpatialDeployPhase.WaitingIdle
+        "draining" -> SpatialDeployPhase.Draining
         "transferring" -> SpatialDeployPhase.Transferring
         "restarting" -> SpatialDeployPhase.Restarting
         "confirming" -> SpatialDeployPhase.Confirming
@@ -347,6 +362,7 @@ object SpatialMachineManagementModel {
             .replace(urlUserinfoPattern, "$1[redacted]@")
             .replace(cookieHeaderPattern, "[redacted]")
             .replace(authHeaderPattern, "[redacted]")
+            .replace(structuredOrEscapedSecretPattern, "[redacted]")
             .replace(kvSecretPattern, "[redacted]")
             .replace(schemeSecretPattern, "[redacted]")
             .replace(prefixedKeyPattern, "[redacted]")

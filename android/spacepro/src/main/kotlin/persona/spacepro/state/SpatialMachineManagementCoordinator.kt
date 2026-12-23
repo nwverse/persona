@@ -70,6 +70,8 @@ internal class SpatialMachineManagementCoordinator(
     private val activeScopeLocked: () -> CoroutineScope?,
     private val activeLiveConnectionLocked: () -> OkHttpHubConnection?,
     private val activeDemoHubLocked: () -> DemoHub?,
+    private val liveConnectionStateLocked: () -> ConnectionState? = { activeLiveConnectionLocked()?.state?.value },
+    private val liveServerFeaturesLocked: () -> Set<String>? = { activeLiveConnectionLocked()?.serverFeatures?.value },
     private val currentMachinesRosterAuthoritySeqLocked: () -> Long = { 0L },
     private val advanceMachinesRosterAuthoritySeqLocked: () -> Unit = {},
     private val onReconcileMachinesLocked: (SpatialUiState, List<Machine>) -> SpatialUiState = { current, machines ->
@@ -147,8 +149,12 @@ internal class SpatialMachineManagementCoordinator(
         if (isDemoLocked()) return false
         val mode = state.value.workspaceMode
         return mode == WorkspaceMode.Unpaired ||
-            (mode as? WorkspaceMode.Live)?.connectionState == ConnectionState.Revoked
+            (mode as? WorkspaceMode.Live)?.connectionState == ConnectionState.Revoked ||
+            liveConnectionStateLocked() == ConnectionState.Revoked
     }
+
+    private fun currentHubFeaturesLocked(): Set<String> =
+        if (isDemoLocked()) state.value.hubFeatures else (liveServerFeaturesLocked() ?: state.value.hubFeatures)
 
     private fun isLiveAuthorityValidLocked(
         hubGen: Long,
@@ -1134,7 +1140,7 @@ internal class SpatialMachineManagementCoordinator(
             val hubGen = currentGenLocked()
             if (expectedHubGen != null && hubGen != expectedHubGen) return
             if (isRevokedOrUnpairedLiveLocked()) return
-            if (!SpatialMachineManagementModel.canRename(isDemoLocked(), state.value.hubFeatures)) return
+            if (!SpatialMachineManagementModel.canRename(isDemoLocked(), currentHubFeaturesLocked())) return
             val machine = state.value.deduplicatedMachines.firstOrNull { it.id == cleanId } ?: return
             if (state.value.machineManagement.renameDraft?.saving == true) return
             if (state.value.machineManagement.forMachine(cleanId).removing) return
@@ -1209,7 +1215,7 @@ internal class SpatialMachineManagementCoordinator(
             if (expectedHubGen != null && hubGen != expectedHubGen) return
             val isDemo = isDemoLocked()
             if (!isDemo && isRevokedOrUnpairedLiveLocked()) return
-            if (!SpatialMachineManagementModel.canRename(isDemo, state.value.hubFeatures)) return
+            if (!SpatialMachineManagementModel.canRename(isDemo, currentHubFeaturesLocked())) return
             val curDraft = state.value.machineManagement.renameDraft
             if (curDraft == null || curDraft.machineId != cleanId || curDraft.saving) return
             if (state.value.machineManagement.forMachine(cleanId).removing) return
@@ -1277,7 +1283,7 @@ internal class SpatialMachineManagementCoordinator(
                     val stillValid = synchronized(hubStorageLock) {
                         val draft = state.value.machineManagement.renameDraft
                         isLiveAuthorityValidLocked(hubGen, conn) &&
-                            SpatialMachineManagementModel.canRename(isDemo = false, hubFeatures = state.value.hubFeatures) &&
+                            SpatialMachineManagementModel.canRename(isDemo = false, hubFeatures = currentHubFeaturesLocked()) &&
                             renameSeq == seq &&
                             draft != null &&
                             draft.machineId == cleanId &&
@@ -1377,7 +1383,7 @@ internal class SpatialMachineManagementCoordinator(
             val hubGen = currentGenLocked()
             if (expectedHubGen != null && hubGen != expectedHubGen) return
             if (isRevokedOrUnpairedLiveLocked()) return
-            if (!SpatialMachineManagementModel.canRemove(isDemoLocked(), state.value.hubFeatures)) return
+            if (!SpatialMachineManagementModel.canRemove(isDemoLocked(), currentHubFeaturesLocked())) return
             val machine = state.value.deduplicatedMachines.firstOrNull { it.id == cleanId } ?: return
             if (state.value.machineManagement.removePrompt?.removing == true) return
             if (state.value.machineManagement.forMachine(cleanId).removing) return
@@ -1428,7 +1434,7 @@ internal class SpatialMachineManagementCoordinator(
             if (expectedHubGen != null && hubGen != expectedHubGen) return
             val isDemo = isDemoLocked()
             if (!isDemo && isRevokedOrUnpairedLiveLocked()) return
-            if (!SpatialMachineManagementModel.canRemove(isDemo, state.value.hubFeatures)) return
+            if (!SpatialMachineManagementModel.canRemove(isDemo, currentHubFeaturesLocked())) return
             val prompt = state.value.machineManagement.removePrompt
             if (prompt == null || prompt.machineId != cleanId || prompt.confirmToken != expectedConfirmToken || prompt.removing) {
                 return
@@ -1465,7 +1471,7 @@ internal class SpatialMachineManagementCoordinator(
                     val stillValid = synchronized(hubStorageLock) {
                         val activePrompt = state.value.machineManagement.removePrompt
                         isLiveAuthorityValidLocked(hubGen, conn) &&
-                            SpatialMachineManagementModel.canRemove(isDemo = false, hubFeatures = state.value.hubFeatures) &&
+                            SpatialMachineManagementModel.canRemove(isDemo = false, hubFeatures = currentHubFeaturesLocked()) &&
                             removeSeq == seq &&
                             activePrompt != null &&
                             activePrompt.machineId == cleanId &&

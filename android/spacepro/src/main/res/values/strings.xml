@@ -2234,6 +2234,7 @@
     <string name="spacepro_machine_mgmt_redeploy">Redeploy</string>
     <string name="spacepro_machine_mgmt_deploying">Deploying…</string>
     <string name="spacepro_machine_mgmt_deploy_phase_waiting_idle">Waiting for idle</string>
+    <string name="spacepro_machine_mgmt_deploy_phase_draining">Draining sessions</string>
     <string name="spacepro_machine_mgmt_deploy_phase_transferring">Transferring build</string>
     <string name="spacepro_machine_mgmt_deploy_phase_restarting">Restarting node</string>
     <string name="spacepro_machine_mgmt_deploy_phase_confirming">Confirming online</string>

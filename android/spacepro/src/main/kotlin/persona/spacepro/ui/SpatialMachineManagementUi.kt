@@ -37,7 +37,6 @@ import com.pico.spatial.ui.design.PicoTheme
 import com.pico.spatial.ui.design.Text
 import persona.core.contracts.Machine
 import persona.core.contracts.api.AgentLauncher
-import persona.core.contracts.api.ConnectionState
 import persona.core.contracts.api.LauncherQuotaAnswer
 import persona.core.contracts.api.QuotaWindow
 import persona.spacepro.R
@@ -95,6 +94,7 @@ internal fun SpatialGlobalMachineFeedbackBanner(
 @Composable
 internal fun SpatialGatewayQuotasSection(
     quotas: SpatialGatewayQuotasState,
+    enabled: Boolean = true,
     onToggleExpanded: () -> Unit,
     onRefresh: () -> Unit,
     modifier: Modifier = Modifier,
@@ -123,6 +123,7 @@ internal fun SpatialGatewayQuotasSection(
         ) {
             Button(
                 onClick = onToggleExpanded,
+                enabled = enabled,
                 size = ButtonDefaults.Regular,
                 modifier = Modifier
                     .spatialCompactHitTarget()
@@ -138,12 +139,12 @@ internal fun SpatialGatewayQuotasSection(
                 SpatialGitPillButton(
                     label = stringResource(R.string.spacepro_workbench_refresh),
                     onClick = onRefresh,
-                    enabled = !quotas.loading,
+                    enabled = enabled && !quotas.loading,
                 )
             }
         }
 
-        if (!quotas.expanded) return
+        if (!quotas.expanded || !enabled) return
 
         when {
             quotas.unsupported -> {
@@ -212,17 +213,14 @@ internal fun SpatialMachineManagementSection(
     val mm = state.machineManagement
     val detail = mm.forMachine(mid)
     val isDemo = state.workspaceMode == WorkspaceMode.Demo
-    val isRevokedLive = !isDemo && (
-        state.workspaceMode == WorkspaceMode.Unpaired ||
-            (state.workspaceMode as? WorkspaceMode.Live)?.connectionState == ConnectionState.Revoked
-        )
-    val canRename = SpatialMachineManagementModel.canRename(isDemo, state.hubFeatures)
-    val canRemove = SpatialMachineManagementModel.canRemove(isDemo, state.hubFeatures)
+    val managementAvailable = SpatialMachineManagementModel.isManagementAvailable(state.workspaceMode)
+    val canRename = managementAvailable && SpatialMachineManagementModel.canRename(isDemo, state.hubFeatures)
+    val canRemove = managementAvailable && SpatialMachineManagementModel.canRemove(isDemo, state.hubFeatures)
     val activeRenameDraft = mm.renameDraft?.takeIf { it.machineId == mid }
     val activeRemovePrompt = mm.removePrompt?.takeIf { it.machineId == mid }
 
     LaunchedEffect(expanded, mid, state.workspaceMode, state.machineManagement.hubGeneration) {
-        if (expanded && !isRevokedLive) {
+        if (expanded && managementAvailable) {
             callbacks.onLoadRuntime(mid, false)
         }
     }
@@ -303,6 +301,7 @@ internal fun SpatialMachineManagementSection(
         ) {
             Button(
                 onClick = onToggleExpanded,
+                enabled = managementAvailable,
                 size = ButtonDefaults.Regular,
                 modifier = Modifier
                     .spatialCompactHitTarget()
@@ -318,19 +317,19 @@ internal fun SpatialMachineManagementSection(
                 SpatialGitPillButton(
                     label = stringResource(R.string.spacepro_workbench_refresh),
                     onClick = { callbacks.onLoadRuntime(mid, true) },
-                    enabled = !detail.herdrLoading && !detail.launchersLoading,
+                    enabled = managementAvailable && !detail.herdrLoading && !detail.launchersLoading,
                 )
             }
         }
 
-        if (!expanded) return
+        if (!expanded || !managementAvailable) return
 
         // Lifecycle action row: Reconnect, Redeploy, feature-gated Rename, feature-gated Remove.
         val secondaryColors = ButtonDefaults.buttonColors(
             containerColor = palette.controlFill,
             contentColor = palette.primaryInk,
         )
-        val canDeployNow = SpatialMachineManagementModel.canTriggerDeploy(machine, detail.deploying) && !detail.removing
+        val canDeployNow = managementAvailable && SpatialMachineManagementModel.canTriggerDeploy(machine, detail.deploying) && !detail.removing
         FlowRow(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(SpatialTokens.GapCozy),
@@ -338,7 +337,7 @@ internal fun SpatialMachineManagementSection(
         ) {
             Button(
                 onClick = { callbacks.onReconnect(mid) },
-                enabled = !detail.reconnecting && !detail.removing,
+                enabled = managementAvailable && !detail.reconnecting && !detail.removing,
                 size = ButtonDefaults.Regular,
                 modifier = Modifier.spatialCompactHitTarget(),
                 colors = secondaryColors,
@@ -931,11 +930,10 @@ private fun SpatialMachineLauncherRow(
             val hasQuotaError = quotaState.failed || !quotaState.error.isNullOrBlank()
             val quotaErrText = quotaState.error?.takeIf(String::isNotBlank)
                 ?: stringResource(R.string.spacepro_machine_mgmt_err_failed)
-            val answerAlreadyDisplaysSameError = quotaState.answer != null &&
+            val answerRendersErrorItself = quotaState.answer != null &&
                 quotaState.answer.quota == null &&
-                !quotaState.answer.unsupported &&
-                SpatialMachineManagementModel.redactErrorText(quotaState.answer.error) == quotaState.error
-            if (hasQuotaError && quotaState.answer != null && !answerAlreadyDisplaysSameError) {
+                !quotaState.answer.unsupported
+            if (hasQuotaError && quotaState.answer != null && !answerRendersErrorItself) {
                 Text(
                     text = stringResource(R.string.spacepro_machine_mgmt_cached_refresh_failed_fmt, quotaErrText),
                     style = spatialMetaStyle(),
@@ -983,9 +981,12 @@ private fun SpatialQuotaAnswerCard(
         val quota = answer.quota
         if (quota == null) {
             val redactedErr = SpatialMachineManagementModel.redactErrorText(answer.error)
-            if (!redactedErr.isNullOrBlank()) {
-                Text(text = redactedErr, style = spatialMetaStyle(), color = palette.dangerAccent)
-            }
+            Text(
+                text = redactedErr?.takeIf(String::isNotBlank)
+                    ?: stringResource(R.string.spacepro_machine_mgmt_err_failed),
+                style = spatialMetaStyle(),
+                color = palette.dangerAccent,
+            )
             return
         }
         val header = listOfNotNull(
@@ -1160,6 +1161,7 @@ private fun SpatialMachineFeedbackBanner(
 @Composable
 private fun deployPhaseText(phase: String?): String? = when (SpatialMachineManagementModel.deployPhaseOf(phase)) {
     SpatialDeployPhase.WaitingIdle -> stringResource(R.string.spacepro_machine_mgmt_deploy_phase_waiting_idle)
+    SpatialDeployPhase.Draining -> stringResource(R.string.spacepro_machine_mgmt_deploy_phase_draining)
     SpatialDeployPhase.Transferring -> stringResource(R.string.spacepro_machine_mgmt_deploy_phase_transferring)
     SpatialDeployPhase.Restarting -> stringResource(R.string.spacepro_machine_mgmt_deploy_phase_restarting)
     SpatialDeployPhase.Confirming -> stringResource(R.string.spacepro_machine_mgmt_deploy_phase_confirming)

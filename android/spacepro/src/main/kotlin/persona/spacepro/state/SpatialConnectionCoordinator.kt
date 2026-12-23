@@ -1686,10 +1686,7 @@ internal class SpatialConnectionCoordinator(
                     if (runtime.lifecycleGen != hubGen || runtime.activeLiveConnection !== connection) return@collect
                     val revoked = connState == ConnectionState.Revoked
                     if (revoked) {
-                        snapshotRefreshJob?.cancel()
-                        snapshotRefreshJob = null
-                        serverSettingsCoordinator.clearLocked()
-                        machineManagementCoordinator?.clearLocked()
+                        invalidateOnLiveRevocationLocked()
                     }
                     // R31-P1-1: Advance listing-specific authority generation on connection loss so any in-flight
                     // pre-disconnect listing cannot restore extensionsAuthoritative=true when it later finishes!
@@ -1818,13 +1815,43 @@ internal class SpatialConnectionCoordinator(
         )
     }
 
+    internal fun currentSnapshotSeqForTest(): Long = synchronized(runtime.hubStorageLock) { snapshotSeq }
+
+    /**
+     * Invalidates in-flight snapshot authority, cancels pending snapshot refreshes, and clears
+     * server-settings & machine-management caches/jobs when a live connection transitions to
+     * `ConnectionState.Revoked`. Caller MUST hold [runtime.hubStorageLock].
+     */
+    internal fun invalidateOnLiveRevocationLocked() {
+        snapshotSeq += 1L
+        snapshotRefreshJob?.cancel()
+        snapshotRefreshJob = null
+        serverSettingsCoordinator.clearLocked()
+        machineManagementCoordinator?.clearLocked()
+    }
+
     /** Caller MUST hold `runtime.hubStorageLock`. */
     fun reconcileLiveSnapshotLocked(
         machines: List<Machine>?,
         sessions: List<Session>?,
         interactions: List<Interaction>?,
         mainAssistantId: String? = null,
+        expectedSnapshotSeq: Long? = null,
     ): SnapshotReconcileResult {
+        val isRevokedLive = (state.value.workspaceMode as? WorkspaceMode.Live)?.connectionState == ConnectionState.Revoked ||
+            runtime.activeLiveConnection?.state?.value == ConnectionState.Revoked
+        if (isRevokedLive || (expectedSnapshotSeq != null && snapshotSeq != expectedSnapshotSeq)) {
+            return SnapshotReconcileResult(
+                newlySelectedAssistant = null,
+                departedSubscriptions = null,
+                reviewerChanged = false,
+                nextReviewerKey = null,
+                sessionsToSubscribe = emptyList(),
+                terminalsToResubscribe = emptyList(),
+                confirmedRemovalKeys = emptyList(),
+                promotedTerminalKeys = emptyList(),
+            )
+        }
         var newlySelectedAssistant: SessionKey? = null
         var departedReviewerKey: SessionKey? = null
         var nextReviewerKey: SessionKey? = null
@@ -1966,8 +1993,10 @@ internal class SpatialConnectionCoordinator(
         var sessionsReconciled = false
         var scheduleBeforeImageRecheck = false
         val reconciled = synchronized(runtime.hubStorageLock) {
-            if (runtime.lifecycleGen != hubGen || runtime.activeLiveConnection !== connection) return false
-            // Drop stale overlapping snapshot fetch when a newer snapshot was already started.
+            val isRevokedLive = connection.state.value == ConnectionState.Revoked ||
+                (state.value.workspaceMode as? WorkspaceMode.Live)?.connectionState == ConnectionState.Revoked
+            if (runtime.lifecycleGen != hubGen || runtime.activeLiveConnection !== connection || isRevokedLive) return false
+            // Drop stale overlapping or revoked snapshot fetch when authority has advanced.
             if (snapshotSeq != fetchSnapshotSeq) return false
             if (dictationSettings != null) {
                 state.update { it.copy(dictationSettings = dictationSettings) }
@@ -2038,6 +2067,7 @@ internal class SpatialConnectionCoordinator(
                 sessions = authoritativeSessions,
                 interactions = authoritativeInteractions,
                 mainAssistantId = mainAssistantId,
+                expectedSnapshotSeq = fetchSnapshotSeq,
             )
             // R31-P2-13 / R37-P2-15: Record per-session full-snapshot coverage ONLY for sessions actually converged in
             // authoritativeSessions OR confirmed removed (excluding stale before-image rows protected locally)!

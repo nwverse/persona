@@ -144,6 +144,8 @@ class SpaceProWave45MachineManagementTest {
         val scope = TestScope(ioDispatcher as? kotlinx.coroutines.test.TestDispatcher ?: StandardTestDispatcher())
         var gen: Long = initialState.machineManagement.hubGeneration.coerceAtLeast(1L)
         var rosterAuthoritySeq: Long = 0L
+        var liveConnState: ConnectionState? = null
+        var liveServerFeatures: Set<String>? = null
         val machinesChangedGens = CopyOnWriteArrayList<Long>()
         val wire = FakeWire()
 
@@ -155,6 +157,8 @@ class SpaceProWave45MachineManagementTest {
             activeScopeLocked = { scope },
             activeLiveConnectionLocked = { null },
             activeDemoHubLocked = { null },
+            liveConnectionStateLocked = { liveConnState },
+            liveServerFeaturesLocked = { liveServerFeatures },
             currentMachinesRosterAuthoritySeqLocked = { rosterAuthoritySeq },
             advanceMachinesRosterAuthoritySeqLocked = { rosterAuthoritySeq += 1L },
             onReconcileMachinesLocked = { cur, nextMachines ->
@@ -193,7 +197,11 @@ class SpaceProWave45MachineManagementTest {
 
     @Test
     fun modelHelpers_validateFeatureGatesRenameLimitsFormattingAndRedaction() {
-        // Feature gates: Demo enables both; Live requires explicit hello feature flags.
+        // Feature gates & revocation availability.
+        assertTrue(SpatialMachineManagementModel.isManagementAvailable(WorkspaceMode.Demo))
+        assertTrue(SpatialMachineManagementModel.isManagementAvailable(WorkspaceMode.Live("hub-1", "http://127.0.0.1:18499", ConnectionState.Online)))
+        assertFalse(SpatialMachineManagementModel.isManagementAvailable(WorkspaceMode.Live("hub-1", "http://127.0.0.1:18499", ConnectionState.Revoked)))
+        assertFalse(SpatialMachineManagementModel.isManagementAvailable(WorkspaceMode.Unpaired))
         assertTrue(SpatialMachineManagementModel.canRename(isDemo = true, hubFeatures = emptySet()))
         assertTrue(SpatialMachineManagementModel.canRemove(isDemo = true, hubFeatures = emptySet()))
         assertFalse(SpatialMachineManagementModel.canRename(isDemo = false, hubFeatures = emptySet()))
@@ -239,6 +247,7 @@ class SpaceProWave45MachineManagementTest {
         assertFalse(SpatialMachineManagementModel.canTriggerDeploy(testMachine("m1", deploying = true), localDeploying = false))
         assertFalse(SpatialMachineManagementModel.canTriggerDeploy(testMachine("m1"), localDeploying = true))
         assertEquals(SpatialDeployPhase.WaitingIdle, SpatialMachineManagementModel.deployPhaseOf("waiting_idle"))
+        assertEquals(SpatialDeployPhase.Draining, SpatialMachineManagementModel.deployPhaseOf("draining"))
         assertEquals(SpatialDeployPhase.Transferring, SpatialMachineManagementModel.deployPhaseOf("TRANSFERRING"))
         assertEquals(SpatialDeployPhase.Restarting, SpatialMachineManagementModel.deployPhaseOf("restarting"))
         assertEquals(SpatialDeployPhase.Confirming, SpatialMachineManagementModel.deployPhaseOf("confirming"))
@@ -313,10 +322,33 @@ class SpaceProWave45MachineManagementTest {
         assertFalse(redactedAuth.contains("eyJhbGciOiJIUzI1NiJ9"))
         assertFalse(redactedAuth.contains("payload.sig"))
 
-        val leakedDigest = """Proxy-Authorization: Digest username="u", realm="corp", nonce="n123", response="deadbeef9999""""
+        val leakedDigest = """Proxy-Authorization: Digest username="u", realm="corp}x", nonce="n123", response="deadbeef9999""""
         val redactedDigest = SpatialMachineManagementModel.redactErrorText(leakedDigest)!!
         assertFalse(redactedDigest.contains("n123"))
         assertFalse(redactedDigest.contains("deadbeef9999"))
+
+        val leakedBasic = "Upstream failed: Basic dXNlcjpwYXNz trailing=secret99"
+        val redactedBasic = SpatialMachineManagementModel.redactErrorText(leakedBasic)!!
+        assertFalse(redactedBasic.contains("dXNlcjpwYXNz"))
+        assertFalse(redactedBasic.contains("secret99"))
+
+        val leakedEscapedJson = """{"raw":"{\"access_token\":\"esc secret 123\",\"ok\":true}"}"""
+        val redactedEscapedJson = SpatialMachineManagementModel.redactErrorText(leakedEscapedJson)!!
+        assertFalse(redactedEscapedJson.contains("esc secret 123"))
+
+        val leakedArraySecret = """{"tokens": ["arr-secret-1", "arr-secret-2"], "next": "tail"}"""
+        val redactedArraySecret = SpatialMachineManagementModel.redactErrorText(leakedArraySecret)!!
+        assertFalse(redactedArraySecret.contains("arr-secret-1"))
+        assertFalse(redactedArraySecret.contains("arr-secret-2"))
+
+        val leakedSetCookie = "Set-Cookie: sid=setcookie123; Path=/; HttpOnly"
+        val redactedSetCookie = SpatialMachineManagementModel.redactErrorText(leakedSetCookie)!!
+        assertFalse(redactedSetCookie.contains("setcookie123"))
+
+        val leakedGhPat = "Denied token github_pat_11ABCDEF1234567890_secret for repo"
+        val redactedGhPat = SpatialMachineManagementModel.redactErrorText(leakedGhPat)!!
+        assertFalse(redactedGhPat.contains("github_pat_11ABCDEF"))
+        assertFalse(redactedGhPat.contains("secret"))
 
         val leakedAws = "Authorization: AWS4-HMAC-SHA256 Credential=AKIA1234567890ABCDEF/us-east-1, Signature=feedface1234"
         val redactedAws = SpatialMachineManagementModel.redactErrorText(leakedAws)!!
@@ -476,6 +508,22 @@ class SpaceProWave45MachineManagementTest {
         assertTrue(qAfterHttp200Err.failed)
         assertTrue(qAfterHttp200Err.error?.contains("upstream rate limit") == true)
         assertFalse(qAfterHttp200Err.error?.contains("leak999") == true)
+
+        // Uncached HTTP 200 error-only response with blank error MUST record failed=true with null error (rendered with localized fallback, never blank!).
+        h.wire.launchersHandler = { listOf(AgentLauncher(name = "claude"), AgentLauncher(name = "codex")) }
+        h.coordinator.loadLaunchers("m1", forceRefresh = true, expectedHubGen = 4L)
+        h.coordinator.awaitActiveJobsForTest()
+        h.wire.launcherQuotaHandler = { mid, _, _ ->
+            LauncherQuotaAnswer(machine = mid, quota = null, unsupported = false, error = "   ")
+        }
+        h.coordinator.loadLauncherQuota("m1", "codex", forceRefresh = false, expectedHubGen = 4L)
+        h.coordinator.awaitActiveJobsForTest()
+        val uncachedBlankErr = h.state.value.machineManagement.forMachine("m1").quotaByLauncher["codex"]!!
+        assertTrue(uncachedBlankErr.failed)
+        assertNull(uncachedBlankErr.error)
+        assertNotNull(uncachedBlankErr.answer)
+        assertNull(uncachedBlankErr.answer?.quota)
+        assertFalse(uncachedBlankErr.answer!!.unsupported)
     }
 
     @Test
@@ -568,7 +616,37 @@ class SpaceProWave45MachineManagementTest {
             h.state.value = h.state.value.copy(hubFeatures = emptySet())
             h.coordinator.onHubFeaturesUpdatedLocked(6L, emptySet())
         }
-        assertNull(h.state.value.machineManagement.removePrompt)
+        // 6) Live connection authority changes BEFORE async UI collectors copy into state.value (P1-2):
+        //    state.value.hubFeatures STILL contains machine_rename & machine_remove and workspaceMode is STILL Online,
+        //    but liveServerFeatures / liveConnState on the connection already withdrew capability / revoked!
+        synchronized(h.lock) {
+            h.state.value = h.state.value.copy(
+                workspaceMode = WorkspaceMode.Live("hub-1", "http://127.0.0.1:18499", ConnectionState.Online),
+                hubFeatures = setOf("machine_rename", "machine_remove"),
+            )
+            h.liveConnState = ConnectionState.Online
+            h.liveServerFeatures = setOf("machine_rename", "machine_remove")
+        }
+        h.coordinator.openRename("m1", expectedHubGen = 6L)
+        h.coordinator.submitRename("m1", overrideName = "Live Conn Feature Withdrawn", expectedHubGen = 6L)
+        synchronized(h.lock) {
+            // Live connection drops machine_rename BEFORE UI collector updates state.value.hubFeatures!
+            h.liveServerFeatures = setOf("machine_remove")
+        }
+        paused.scheduler.advanceUntilIdle()
+        h.coordinator.awaitActiveJobsForTest()
+        assertTrue("Stale UI hubFeatures must not bypass live connection feature withdrawal", h.wire.renameCalls.isEmpty())
+
+        h.coordinator.openRemoveConfirm("m1", expectedHubGen = 6L)
+        val liveTok = h.state.value.machineManagement.removePrompt!!.confirmToken
+        h.coordinator.confirmRemove("m1", expectedConfirmToken = liveTok, expectedHubGen = 6L)
+        synchronized(h.lock) {
+            // Live connection transitions to Revoked BEFORE UI collector updates state.value.workspaceMode!
+            h.liveConnState = ConnectionState.Revoked
+        }
+        paused.scheduler.advanceUntilIdle()
+        h.coordinator.awaitActiveJobsForTest()
+        assertTrue("Stale UI Online mode must not bypass live connection Revoked state", h.wire.removeCalls.isEmpty())
     }
 
     @Test
@@ -729,6 +807,26 @@ class SpaceProWave45MachineManagementTest {
         }
         assertEquals(0, snapshotOverrideCalls.get())
         assertEquals(false, callbackResult)
+
+        // Completed-fetch / pending-commit revocation window: revocation advances snapshotSeq and blocks late reconciliation!
+        controller.mutateStateForTest {
+            it.copy(
+                workspaceMode = WorkspaceMode.Live("hub-1", "http://127.0.0.1:18499", ConnectionState.Online),
+                machines = listOf(m1.copy(name = "Pre-Revoke Name")),
+            )
+        }
+        val preRevokeSnapshotSeq = controller.connectionCoordinatorForTest().currentSnapshotSeqForTest()
+        // Simulate revocation firing AFTER fetch completed and BEFORE commit lock is acquired.
+        synchronized(controller.runtimeForTest().hubStorageLock) {
+            controller.connectionCoordinatorForTest().invalidateOnLiveRevocationLocked()
+        }
+        val postRevokeSnapshotSeq = controller.connectionCoordinatorForTest().currentSnapshotSeqForTest()
+        assertTrue("Revocation must advance snapshotSeq", postRevokeSnapshotSeq > preRevokeSnapshotSeq)
+        controller.reconcileLiveSnapshotForTest(
+            machines = listOf(m1.copy(name = "Stale Completed Fetch Name")),
+            expectedSnapshotSeq = preRevokeSnapshotSeq,
+        )
+        assertEquals("Pre-Revoke Name", controller.state.value.machines.first { it.id == "m1" }.name)
     }
 
     @Test

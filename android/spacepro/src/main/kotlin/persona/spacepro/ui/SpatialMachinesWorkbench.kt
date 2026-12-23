@@ -107,6 +107,7 @@ internal fun SpatialMachinesWorkbench(
             item(key = SpatialMachineManagementModel.GATEWAY_QUOTAS_LIST_KEY) {
                 SpatialGatewayQuotasSection(
                     quotas = state.machineManagement.gatewayQuotas,
+                    enabled = SpatialMachineManagementModel.isManagementAvailable(state.workspaceMode),
                     onToggleExpanded = machineManagementCallbacks.onToggleGatewayQuotas,
                     onRefresh = machineManagementCallbacks.onRefreshGatewayQuotas,
                 )
