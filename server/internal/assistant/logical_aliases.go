@@ -14,6 +14,18 @@ func (s *Service) physicalSameMachine(a, b string) bool {
 	return conversationhistory.SamePhysicalMachine(s.logicalHistory().PhysicalDevices(), a, b)
 }
 
+func (s *Service) rootMachine(c *db.LogicalConversation, machine, session string) string {
+	return conversationhistory.RootMachine(s.logicalHistory().PhysicalDevices(), c, machine, session)
+}
+
+// linkMachine is the id a link names machine by: the computer's current one. Opening either id reaches the conversation.
+func (s *Service) linkMachine(machine string) string {
+	if d := s.logicalHistory().PhysicalDevices(); d != nil {
+		return d.Canonical(machine)
+	}
+	return machine
+}
+
 func (s *Service) physicalAliases(machine string) []string {
 	return conversationhistory.PhysicalAliases(s.logicalHistory().PhysicalDevices(), machine)
 }

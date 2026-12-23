@@ -87,6 +87,8 @@ func (h topicsHost) Persistent(ctx context.Context, machine string, id string) b
 
 func (h topicsHost) PhysicalAliases(machine string) []string { return h.s.physicalAliases(machine) }
 
+func (h topicsHost) LinkMachine(machine string) string { return h.s.linkMachine(machine) }
+
 func (h topicsHost) PhysicalHistoryCall(ctx context.Context, machine string, method string, p any, out any) error {
 	return h.s.physicalHistoryCall(ctx, machine, method, p, out)
 }

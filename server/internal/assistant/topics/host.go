@@ -75,6 +75,8 @@ type Host interface {
 	Persistent(ctx context.Context, machine string, id string) bool
 	// PhysicalAliases lists all ids for the physical machine (Service.physicalAliases).
 	PhysicalAliases(machine string) []string
+	// LinkMachine is the id a link names machine by (Service.linkMachine).
+	LinkMachine(machine string) string
 	// PhysicalHistoryCall is a history call to machine (Service.physicalHistoryCall).
 	PhysicalHistoryCall(ctx context.Context, machine string, method string, p any, out any) error
 	// PhysicalSameMachine says whether two machine ids name one physical machine (Service.physicalSameMachine).

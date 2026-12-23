@@ -70,6 +70,7 @@ type briefTaskPort struct {
 	topicprogress.BriefingPort
 }
 
+func (p briefTaskPort) LinkMachine(machine string) string           { return p.s.linkMachine(machine) }
 func (p briefTaskPort) BotLang(ctx context.Context) string          { return string(p.s.botLang(ctx)) }
 func (p briefTaskPort) WebBase(ctx context.Context) string          { return p.s.webBase(ctx) }
 func (p briefTaskPort) Location(ctx context.Context) *time.Location { return p.s.location(ctx) }
