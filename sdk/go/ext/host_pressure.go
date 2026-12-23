@@ -1,7 +1,6 @@
 package ext
 
 import (
-	"context"
 	"errors"
 
 	"github.com/nwverse/persona/sdk/go/wire"
@@ -9,7 +8,10 @@ import (
 
 // Host pressure (docs/extensions/extensions.md, "Host pressure: host.pressure"): how busy the foreground of the
 // machine running the hub's manager is, graded and debounced, for background work that wants to step aside. Every
-// extension may ask; it needs no scope.
+// extension may ask; it needs no scope. Call it with Hub.Call and MethodHostPressure, then ReadPressure.
+
+// MethodHostPressure is the host RPC that answers a Pressure; it takes {}.
+const MethodHostPressure = "host.pressure"
 
 // PressureTier is a host pressure grade.
 type PressureTier string
@@ -20,10 +22,10 @@ const (
 	PressureL2 PressureTier = "L2" // high: yield, and ask again after RetryAfterMS
 )
 
-// PressureReasonUnsupported is the reason HostPressure gives when the hub does not answer host.pressure.
+// PressureReasonUnsupported is the reason ReadPressure gives when the hub does not answer host.pressure.
 const PressureReasonUnsupported = "unsupported"
 
-// PressureReasonUnknownTier is the reason HostPressure adds when a newer hub sends a tier this SDK does not know;
+// PressureReasonUnknownTier is the reason ReadPressure adds when a newer hub sends a tier this SDK does not know;
 // the tier is then read as L0, like a hub that cannot say: a caller never holds back on a grade it cannot read.
 const PressureReasonUnknownTier = "unknown_tier"
 
@@ -54,12 +56,17 @@ type Pressure struct {
 	ManagerMemRatio          float64 `json:"manager_mem_ratio"`
 }
 
-// HostPressure asks the hub how busy its machine's foreground is. A hub from before host.pressure answers
-// unknown_method; that is L0 with reason "unsupported" and no error, so a caller never holds back on an older hub.
-// Any other failure (the call timed out, ctx ended) returns L0 and the error: L0 is still safe to act on.
-func (h *Hub) HostPressure(ctx context.Context) (Pressure, error) {
-	var p Pressure
-	err := h.Call(ctx, "host.pressure", struct{}{}, &p)
+// ReadPressure turns the outcome of a raw host.pressure call into a grade to act on, failing open:
+//
+//	var p ext.Pressure
+//	err := hub.Call(ctx, ext.MethodHostPressure, struct{}{}, &p)
+//	p, err = ext.ReadPressure(p, err)
+//
+// A hub from before host.pressure answers unknown_method (or method_not_found); that is L0 with reason
+// "unsupported" and no error, so a caller never holds back on an older hub. Any other failure (the call timed out,
+// ctx ended) is L0 and the error: L0 is still safe to act on. An empty tier, and a tier from a newer hub this SDK
+// does not know, read as L0 (the latter with reason "unknown_tier"). Reasons are never nil.
+func ReadPressure(p Pressure, err error) (Pressure, error) {
 	var e *Error
 	switch {
 	case errors.As(err, &e) && (e.Code == wire.ErrorCodeUnknownMethod || e.Code == "method_not_found"):

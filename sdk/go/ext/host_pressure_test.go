@@ -8,13 +8,20 @@ import (
 	"github.com/nwverse/persona/sdk/go/wire"
 )
 
+// hostPressure is the documented raw call and ReadPressure.
+func hostPressure(h *Hub) (Pressure, error) {
+	var p Pressure
+	err := h.Call(context.Background(), MethodHostPressure, struct{}{}, &p)
+	return ReadPressure(p, err)
+}
+
 // A hub without host.pressure is L0 with no error, whichever way it says it does not know the method.
 func TestHostPressureOlderHubIsL0(t *testing.T) {
 	for _, code := range []string{wire.ErrorCodeUnknownMethod, "method_not_found"} {
 		h := scriptedHub(t, func(method string, _ json.RawMessage) (any, *Error) {
 			return nil, &Error{Code: code, Message: "unknown method " + method}
 		})
-		p, err := h.HostPressure(context.Background())
+		p, err := hostPressure(h)
 		if err != nil || p.Tier != PressureL0 || len(p.Reasons) != 1 || p.Reasons[0] != PressureReasonUnsupported {
 			t.Fatalf("%s: %+v, %v", code, p, err)
 		}
@@ -26,7 +33,7 @@ func TestHostPressureOtherErrorsReturnL0AndTheError(t *testing.T) {
 	h := scriptedHub(t, func(string, json.RawMessage) (any, *Error) {
 		return nil, &Error{Code: "timeout", Message: "slow"}
 	})
-	p, err := h.HostPressure(context.Background())
+	p, err := hostPressure(h)
 	if err == nil || p.Tier != PressureL0 || p.Reasons == nil {
 		t.Fatalf("%+v, %v", p, err)
 	}
@@ -41,7 +48,7 @@ func TestHostPressureDecodesTheAnswer(t *testing.T) {
 			"db_fg_waiting":2,"db_fg_utilization":0.75,"io_full_avg10":20.5,"manager_mem_ratio":0.5,"foreground_known":true,
 			"future_field":true}`), nil
 	})
-	p, err := h.HostPressure(context.Background())
+	p, err := hostPressure(h)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -56,7 +63,7 @@ func TestHostPressureDecodesTheAnswer(t *testing.T) {
 func TestHostPressureNormalizesTiers(t *testing.T) {
 	for raw, want := range map[string]PressureTier{`{}`: PressureL0, `{"tier":"L1"}`: PressureL1, `{"tier":"L9"}`: PressureL0} {
 		h := scriptedHub(t, func(string, json.RawMessage) (any, *Error) { return json.RawMessage(raw), nil })
-		p, err := h.HostPressure(context.Background())
+		p, err := hostPressure(h)
 		if err != nil || p.Tier != want || p.Reasons == nil {
 			t.Fatalf("%s: %+v, %v", raw, p, err)
 		}
