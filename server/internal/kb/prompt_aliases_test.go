@@ -49,7 +49,9 @@ func muchMerged(t *testing.T, m Model) (e *Engine, old []string) {
 	return e, old
 }
 
+// aliasesListed are the names the prompt user lists as aliases: what comes before the text the call is about.
 func aliasesListed(user string, names []string) (out []string) {
+	user, _, _ = strings.Cut(user, "已有标签")
 	for _, n := range names {
 		if strings.Contains(user, n) {
 			out = append(out, n)
@@ -99,7 +101,7 @@ func TestCompressListsTheAliasesTheChatUses(t *testing.T) {
 	t.Run("mentioned", func(t *testing.T) { // written another way than the alias, as people do
 		e, old, user := compress(t, "the BIRCH-hedge is dry, and amber gate squeaks", digest("Birch Hedge"))
 		listed := aliasesListed(user, old)
-		if len(listed) != maxProjectAliases || !strings.Contains(user, "Birch Hedge") || !strings.Contains(user, "Amber Gate") {
+		if len(listed) != maxProjectAliases || listed[0] != "Amber Gate" || listed[1] != "Birch Hedge" {
 			t.Errorf("listed %d: %v, want %d with the two mentioned", len(listed), listed, maxProjectAliases)
 		}
 		if latest := aliasesListed(user, old[len(old)-(maxProjectAliases-2):]); len(latest) != maxProjectAliases-2 {
@@ -109,18 +111,50 @@ func TestCompressListsTheAliasesTheChatUses(t *testing.T) {
 	})
 	t.Run("not listed", func(t *testing.T) { // the model writes an old name the prompt left out
 		e, old, user := compress(t, "the hedge of birches is dry", digest("Birch Hedge"))
-		if listed := aliasesListed(user, old); len(listed) != maxProjectAliases || strings.Contains(user, "Birch Hedge") {
+		if listed := aliasesListed(user, old); strings.Join(listed, ",") != strings.Join(old[len(old)-maxProjectAliases:], ",") {
 			t.Errorf("listed %v, want the latest %d", listed, maxProjectAliases)
 		}
 		oneProject(t, e)
 	})
 	t.Run("many mentioned", func(t *testing.T) { // the bound never leaves out a name the chat uses
 		all := "Amber Gate, Amber Hedge, Amber Path, Amber Shed, Amber Trellis, Birch Gate, Birch Hedge, Birch Path, Birch Shed, Birch Trellis, Cedar Gate, Cedar Hedge, Cedar Path, Cedar Shed"
-		_, old, user := compress(t, all, digest("Garden plan"))
+		_, old, user := compress(t, strings.ToLower(all), digest("Garden plan"))
 		if listed := aliasesListed(user, old); strings.Join(listed, ", ") != all {
 			t.Errorf("listed %v, want exactly the 14 mentioned", listed)
 		}
 	})
+}
+
+// Tagging items looks for the names in their titles and places.
+func TestTagItemsListsTheAliasesTheTitlesUse(t *testing.T) {
+	m := &aliasModel{reply: `{"items":[]}`}
+	e, old := muchMerged(t, m)
+	if err := e.Store.PutItem(&Item{Kind: KindEvent, ID: "e1", Title: "walk along the cedar-path", Where: "amber gate", At: time.Now()}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.TagItems(t.Context(), 1); err != nil {
+		t.Fatal(err)
+	}
+	if len(m.users) != 1 {
+		t.Fatalf("%d calls", len(m.users))
+	}
+	if listed := aliasesListed(m.users[0], old); len(listed) != maxProjectAliases || listed[0] != "Amber Gate" || listed[1] != "Cedar Path" {
+		t.Errorf("listed %v, want Amber Gate, Cedar Path and the latest %d", listed, maxProjectAliases-2)
+	}
+}
+
+// A recording's summary looks for the names in its title and transcript.
+func TestRecordingSummaryListsTheAliasesItMentions(t *testing.T) {
+	m := &aliasModel{reply: `{"title":"t","summary":"s","one_line":"o","importance":"P2","relevance":30,"tags":[]}`}
+	e, old := muchMerged(t, m)
+	now := time.Now().UTC().Truncate(time.Second)
+	putRecording(t, e, recID, recUpload(1, now.Add(-time.Hour), true, "the elder shed roof leaks", "and the birch path is muddy"), now)
+	if n := e.SummarizeRecordings(t.Context(), 3); n != 1 || len(m.users) != 1 {
+		t.Fatalf("summarized %d in %d calls", n, len(m.users))
+	}
+	if listed := aliasesListed(m.users[0], old); len(listed) != maxProjectAliases || listed[0] != "Birch Path" || listed[1] != "Elder Shed" {
+		t.Errorf("listed %v, want Birch Path, Elder Shed and the latest %d", listed, maxProjectAliases-2)
+	}
 }
 
 // A duplicate check lists the old names the other project mentions, however old, and leaves the rest out.
