@@ -254,10 +254,11 @@ struct AssistantRefetchTests {
         #expect(hub.listReads == afterFirst, "an id confirmed missing is not read for again")
     }
 
-    /// For a cooldown after the owner's own read (a write's confirmation, a pull, a page coming up), pushes read at once,
-    /// even while a busy hub's pushes are cooling down: the hub's echo of the owner's write, then an Agent starting on it,
-    /// both show as soon as the hub says so. After the window, pushes wait as any other.
-    @Test func forACooldownAfterTheOwnersReadPushesReadAtOnce() async throws {
+    /// After the owner's own read (a write's confirmation, a pull, a page coming up), the next two pushed reads skip the
+    /// cooldown, even while a busy hub's pushes are cooling down: the hub's echo of the owner's write, then an Agent
+    /// starting on it, both show as soon as the hub says so. A third push, still within 10 s, waits as any other: the
+    /// owner's actions do not switch the cooldown off for a busy hub.
+    @Test func afterTheOwnersReadTwoPushesReadAtOnceAndTheRestWait() async throws {
         let hub = PushedHub(), clock = PushClock()
         let store = store(hub, clock: clock)
         defer { store.forget() }
@@ -283,20 +284,21 @@ struct AssistantRefetchTests {
         #expect(hub.listReads == 4, "the Agent starting on it is read at once")
         #expect(clock.naps.count == naps, "nothing waited")
         #expect(store.todos.map(\.id) == ["v4"])
-        // at 13 the window (to 12) is over: the push waits for the cooldown since the pushed read at 4, to 14
-        clock.tick(.seconds(9))
+        // a third push at 5, still within the window: it waits for the cooldown since the pushed read at 4, to 14
+        clock.tick(.seconds(1))
         hub.version = 5
         store.pushed(api: api)
         try await cooling(clock, store)
-        #expect(clock.sleeping == 1 && hub.listReads == 4, "after the window a push waits")
-        #expect(clock.naps.last == .seconds(1))
-        clock.tick(.seconds(1))
+        #expect(clock.sleeping == 1 && hub.listReads == 4, "the third push waits")
+        #expect(clock.naps.last == .seconds(9))
+        clock.tick(.seconds(9))
         await store.pushesSettled()
         #expect(hub.listReads == 5 && store.todos.map(\.id) == ["v5"])
     }
 
-    /// The owner acting while a push already waits out the cooldown: that push is read now as well.
-    @Test func theOwnersReadEndsAPushsWaitForTheCooldown() async throws {
+    /// The owner reading while a push waits out the cooldown: their read starts after the push and covers it, so the
+    /// push reads nothing more and stops waiting.
+    @Test func theOwnersReadCoversAPushWaitingForTheCooldown() async throws {
         let hub = PushedHub(), clock = PushClock()
         let store = store(hub, clock: clock)
         defer { store.forget() }
@@ -309,11 +311,33 @@ struct AssistantRefetchTests {
         store.pushed(api: api)
         try await cooling(clock, store)
         #expect(clock.sleeping == 1, "the push waits for the cooldown")
-        clock.tick(.seconds(1))
-        await store.refresh(api: api) // the owner, at 2
-        try await waitForRefreshTest { !store.pushing && !store.loading } // fails here if the push still waited for 10
-        #expect(clock.now == .seconds(2), "the waiting push was read at 2, not at 10")
+        await store.refresh(api: api) // the owner
+        try await waitForRefreshTest { !store.pushing && !store.loading } // fails here if the push still waited
+        #expect(hub.listReads == 2, "the first push's read and the owner's; the waiting push read nothing more")
         #expect(clock.sleeping == 0)
+        #expect(store.todos.map(\.id) == ["v2"])
+    }
+
+    /// The app's own reads (a reconnect, the due list's day boundary) are not the owner's: the next push still waits.
+    @Test func theAppsOwnReadsDoNotLetAPushSkipTheCooldown() async throws {
+        let hub = PushedHub(), clock = PushClock()
+        let store = store(hub, clock: clock)
+        defer { store.forget() }
+        let api = FakeHub().client
+        hub.version = 1
+        store.pushed(api: api)
+        try await cooling(clock, store)
+        clock.tick(.seconds(2))
+        await store.reloadAutomatically(api: api).value
+        await store.refreshAutomatically(api: api)
+        clock.tick(.seconds(1))
+        hub.version = 2
+        store.pushed(api: api)
+        try await cooling(clock, store)
+        #expect(clock.sleeping == 1, "the push waits for the cooldown since the pushed read at 0")
+        #expect(clock.naps.last == .seconds(7))
+        clock.tick(.seconds(7))
+        await store.pushesSettled()
         #expect(store.todos.map(\.id) == ["v2"])
     }
 

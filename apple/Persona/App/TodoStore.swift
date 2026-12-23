@@ -88,9 +88,12 @@ final class TodoStore {
     /// until `pushes.cooldown` after it. The owner's own reads (a write's confirmation, a pull, a page coming up) do not
     /// move it.
     @ObservationIgnored private var listReadEnded: ContinuousClock.Instant?
-    /// When the owner last read the list themselves (`ownerRead`): for `pushes.cooldown` after it, pushes read without
-    /// waiting for the cooldown (the hub's echo of their own write, then the Agent starting on it).
+    /// When the owner last read the list themselves (`ownerRead`), and how many pushed reads may still skip the cooldown
+    /// within `pushes.cooldown` of it: the hub's echo of their own write, then the Agent starting on it.
     @ObservationIgnored private var ownerReadAt: ContinuousClock.Instant?
+    @ObservationIgnored private var ownerReads = 0
+    /// Pushed reads that may skip the cooldown after one of the owner's own reads.
+    static let ownerPushedReads = 2
     /// The pushed read's wait for the cooldown to pass: cancelled by a push that cannot wait (`pushed(now:)`).
     @ObservationIgnored private var cooldownWait: Task<Void, Never>?
     /// A push that cannot wait came while the pushed reads' loop was waiting: the next read goes at once.
@@ -230,8 +233,8 @@ final class TodoStore {
     struct Pushes {
         /// How long after the last pushed read ends the next may begin. A push after that reads at once; the pushes
         /// before it are one read, made when it is over. A busy Agent's reports, each changing the list, read it at most
-        /// once a `cooldown`. The owner's own reads neither start it nor wait for it, and for a `cooldown` after one,
-        /// pushes read at once.
+        /// once a `cooldown`. The owner's own reads neither start it nor wait for it, and within a `cooldown` after one the
+        /// next `ownerPushedReads` pushed reads skip it.
         var cooldown: Duration = .zero
         /// While no page that shows to-dos is in front (`shown`), a push waits for one to come back, at most this long,
         /// so the counts and widgets still catch up. Zero: no wait.
@@ -472,6 +475,7 @@ final class TodoStore {
         listReadEnded = nil
         pushUrgent = false
         ownerReadAt = nil
+        ownerReads = 0
         pushDirty = false
         pushAPI = nil
         revision = nil
@@ -543,19 +547,31 @@ final class TodoStore {
         return reads.invalidate { [self] in await fetch(api: api) }
     }
 
-    /// A read the owner caused (a write's confirmation, a pull, a page coming up, a reconnect): for a cooldown after it,
-    /// what the hub pushes reads at once, one read at a time: its echo of the owner's own write, then an Agent starting
-    /// on it. The owner's actions cap these extra reads; the steady pushes of a busy hub still wait out the cooldown.
+    /// A read the owner caused (a write's confirmation, a pull, a page coming up): within a cooldown after it, the next
+    /// `ownerPushedReads` pushed reads skip the cooldown: the hub's echo of the owner's own write, then an Agent starting
+    /// on it. Later pushes, a busy hub's steady ones, wait out the cooldown as before. A push already waiting for the
+    /// cooldown is covered by this read, which starts after it: it reads nothing more.
     private func ownerRead() {
         ownerReadAt = pushes.now()
-        cooldownWait?.cancel() // a push already waiting is read now too
+        ownerReads = Self.ownerPushedReads
+        if cooldownWait != nil {
+            pushDirty = false
+            cooldownWait?.cancel()
+        }
     }
 
-    /// Whether a push now is within the owner's window (`ownerRead`).
+    /// Whether a pushed read now may skip the cooldown (`ownerRead`).
     private var ownerWindow: Bool {
-        guard let at = ownerReadAt else { return false }
+        guard ownerReads > 0, let at = ownerReadAt else { return false }
         return pushes.now() - at < pushes.cooldown
     }
+
+    /// The list read again by the app itself, not the owner (a reconnect, a views' clock): no skipped cooldown after it.
+    @discardableResult
+    func reloadAutomatically(api: APIClient? = nil) -> Task<Void, Never> { automaticReload(api: api) }
+
+    /// `refresh` for the app itself, not the owner (the due list's day boundary): no skipped cooldown after it.
+    func refreshAutomatically(api: APIClient? = nil) async { await refreshRead(api: api, afterCurrent: false) }
 
     /// An automatic read that is not the owner's (the views' clock, a change of To-dos V1): no owner window.
     @discardableResult
@@ -565,8 +581,8 @@ final class TodoStore {
 
     /// The hub pushed `todos`, or the assistant's feed brought a task, receipt, review or report (`TasksStore`): the
     /// list may have changed. Answered by `pushes`: a push more than `cooldown` after the last pushed read (of the list,
-    /// or of its revision) ended reads at once, as does one within `cooldown` of the owner's own read; one sooner waits
-    /// for the cooldown to pass, and every push meanwhile is that one read (so the last state always lands). While the hub lists `todo_revision` the cheap revision is asked first and
+    /// or of its revision) ended reads at once, as do the next `ownerPushedReads` within `cooldown` of the owner's own read;
+    /// one sooner waits for the cooldown to pass, and every push meanwhile is that one read (so the last state lands). While the hub lists `todo_revision` the cheap revision is asked first and
     /// an unchanged one reads nothing; while no page that shows to-dos is in front, a push then waits for one
     /// (`hiddenWait`), and a page coming back ends either wait. `now`: a push that cannot wait (a plan waiting for the
     /// owner's Start) reads without the cooldown or the hidden wait.
@@ -596,6 +612,7 @@ final class TodoStore {
                         await held.value
                         if cooldownWait == held { cooldownWait = nil }
                         guard generation == requested, !Task.isCancelled else { return }
+                        guard pushDirty else { break } // the owner's read covered it (`ownerRead`)
                     }
                 }
                 if !pushUrgent, !pushes.shown(), pushes.hiddenWait > .zero {
@@ -605,6 +622,7 @@ final class TodoStore {
                     if hiddenWait == held { hiddenWait = nil }
                     guard generation == requested, !Task.isCancelled else { return }
                 }
+                if !pushUrgent, ownerWindow { ownerReads -= 1 }
                 pushDirty = false
                 pushUrgent = false
                 await pushedRead(api: pushAPI, generation: requested)
@@ -662,7 +680,7 @@ final class TodoStore {
         await refreshRead(api: api, afterCurrent: afterCurrent)
     }
 
-    /// `refresh` without the owner's credit: the reads `ensureTodo` makes for a push that named a missing to-do.
+    /// `refresh` without opening the owner's window: the reads `ensureTodo` makes for a push that named a missing to-do.
     private func refreshRead(api: APIClient?, afterCurrent: Bool) async {
         let staleRead = afterCurrent || activeReadRevision.map { $0 != mutationRevision } ?? false
         await reads.refresh(afterCurrent: staleRead) { [self] in await fetch(api: api) }
