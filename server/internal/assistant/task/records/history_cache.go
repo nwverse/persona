@@ -40,20 +40,7 @@ type keepRecord[T any] func(id string, value *T, bytes int)
 // fetch answers the records of ids, those not kept through load. keep is false for a read whose answer may never be
 // committed: it uses what is here and adds nothing.
 func (h *historyCache[T]) fetch(ctx context.Context, ids []string, keep bool, load func(context.Context, []string, keepRecord[T]) error) (map[string]*T, error) {
-	out := make(map[string]*T, len(ids))
-	h.mu.Lock()
-	h.reads++
-	read := h.reads
-	var missing []string
-	for _, id := range ids {
-		if k := h.kept[id]; k != nil {
-			k.read = read
-			out[id] = k.value
-		} else {
-			missing = append(missing, id)
-		}
-	}
-	h.mu.Unlock()
+	out, missing, read := h.take(ids)
 	if len(missing) == 0 {
 		return out, nil
 	}
@@ -68,6 +55,23 @@ func (h *historyCache[T]) fetch(ctx context.Context, ids []string, keep bool, lo
 		h.admit(out, sizes, read)
 	}
 	return out, nil
+}
+
+// take answers the records of ids that are kept, the ids of the others, and the number of this read for admit.
+func (h *historyCache[T]) take(ids []string) (out map[string]*T, missing []string, read uint64) {
+	out = make(map[string]*T, len(ids))
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.reads++
+	for _, id := range ids {
+		if k := h.kept[id]; k != nil {
+			k.read = h.reads
+			out[id] = k.value
+		} else {
+			missing = append(missing, id)
+		}
+	}
+	return out, missing, h.reads
 }
 
 // admit keeps the loaded records of out that fit, in place of ones no read has used since read began.
