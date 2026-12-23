@@ -14,7 +14,7 @@ import Testing
 @Suite(.serialized)
 struct TableWidthTests {
     /// Inline code, Chinese, mixed words and strong text in its cells: the shape of the reported table, in made-up words.
-    static let rows = """
+    nonisolated static let rows = """
     | 问题 | 看到的现象 | 可能的原因 |
     | --- | --- | --- |
     | ① 上传队列积压 | `upload_queue.pending` 与相册里的新照片数对不上：开着省电模式时多出 +120 ~ +340 张 | 后台刷新被系统推迟，队列按旧的快照计数，等前台再打开时才一次性补上。 |
