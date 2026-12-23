@@ -100,6 +100,16 @@ function scopeMoved(): false {
   toast(t("chat-sessiondialogs.change_scope_moved"), "error");
   return false;
 }
+/** The scope a change made under `clicked` is written to now: the same one, or the same account whose Assistant list had
+ *  not answered at the click (on a cold start the manager joins the scope once it does: not a move). Undefined: the
+ *  account or the Assistant changed. */
+function scopeNow(session: Session, clicked: string): string | undefined {
+  const now = writeScope(session);
+  if (now === clicked) return now;
+  const was = JSON.parse(clicked) as { owner?: string; manager?: string | null };
+  const is = JSON.parse(now) as { owner?: string; manager?: string | null };
+  return was.owner === is.owner && !was.manager ? now : undefined;
+}
 /** A change chosen relative to the mode shown (the Plan toggle) whose session left that mode while the writes loaded. */
 function modeMoved(): false {
   toast(t("chat-sessiondialogs.change_mode_moved"), "error");
@@ -145,9 +155,10 @@ export function applyModes(latest: () => Session, patch: ModePatch, from?: { per
   if (pick) picks.set(key, pick);
   return withModeWrites(async (m) => {
     if (pick && picks.get(key) !== pick) return false;
-    if (scope !== writeScope(session)) return scopeMoved();
+    const at = scopeNow(session, scope);
+    if (!at) return scopeMoved();
     if (from && (getSession(session.machine_id, session.session_id) ?? session).permission_mode !== from.permission_mode) return modeMoved();
-    return m.applyModes(() => session, patch, scope);
+    return m.applyModes(() => session, patch, at);
   }).finally(() => {
     if (pick && picks.get(key) === pick) picks.delete(key);
   });
@@ -161,7 +172,7 @@ export function useModeSet(session: Session) {
   const switchLauncher = (step: { launcher: string; from?: string; model?: string; effort?: string }, agent?: string): Promise<boolean> => {
     const at = latest.current;
     const scope = writeScope(at);
-    return withModeWrites(async (m) => scope === writeScope(at) ? m.switchLauncher(latest, step, agent, at) : scopeMoved());
+    return withModeWrites(async (m) => scopeNow(at, scope) ? m.switchLauncher(latest, step, agent, at) : scopeMoved());
   };
   return { set, latest, switchLauncher };
 }

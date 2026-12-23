@@ -232,3 +232,35 @@ it("drops a Plan toggle whose conversation left the mode it was toggled from whi
   expect(getSession("m", "s")?.permission_mode).toBe("acceptEdits");
   expect(toast).toHaveBeenCalledWith(t("chat-sessiondialogs.change_mode_moved"), "error");
 });
+
+it("sends a change made before the Assistant list answered once it answers while the code loads (the same account)", async () => {
+  const fetch = vi.fn(async () => Response.json({ applied: "now", permission_mode: "acceptEdits" }));
+  vi.stubGlobal("fetch", fetch);
+  const release = gate();
+  const { applyModes } = await import("./SessionDialogs");
+  const done = applyModes(() => session, { permission_mode: "acceptEdits" });
+  (await import("../../lib/manager-choice")).settleRosterDefault();
+  release();
+  await expect(done).resolves.toBe(true);
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(getSession("m", "s")?.permission_mode).toBe("acceptEdits");
+  expect(toast).not.toHaveBeenCalled();
+});
+
+it("builds a launcher switch on the row as it is now when the hook moved on while the code loaded", async () => {
+  vi.stubGlobal("fetch", vi.fn(async () => Response.json({})));
+  store.upsertSession(other);
+  const release = gate();
+  const { useModeSet } = await import("./SessionDialogs");
+  let set!: ReturnType<typeof useModeSet>;
+  function Probe({ s }: { s: Session }) { set = useModeSet(s); return null; }
+  const root = createRoot(document.createElement("div"));
+  act(() => root.render(<Probe s={session} />));
+  const done = set.switchLauncher({ launcher: "synthetic-other-launcher" });
+  act(() => root.render(<Probe s={other} />));
+  store.upsertSession({ ...session, title: "Renamed meanwhile" });
+  release();
+  await expect(done).resolves.toBe(true);
+  expect(getSession("m", "s")).toMatchObject({ title: "Renamed meanwhile", pending_switch: expect.objectContaining({ launcher: "synthetic-other-launcher" }) });
+  act(() => root.unmount());
+});

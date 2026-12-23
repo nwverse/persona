@@ -138,7 +138,8 @@ async function queueModel(latest: () => Session, step: QueueStep): Promise<boole
 export async function switchLauncher(latest: { current: Session }, step: { launcher: string; from?: string; model?: string; effort?: string }, agent?: string, at?: Session): Promise<boolean> {
   const same = (s: Session) => Boolean(at) && s.machine_id === at!.machine_id && s.session_id === at!.session_id;
   const shown = !at || same(latest.current);
-  const base = shown ? latest.current : at!;
+  // a hook that moved on: the switch builds on the conversation's row as it is now, not on the click-time copy
+  const base = shown ? latest.current : getSession(at!.machine_id, at!.session_id) ?? at!;
   const before = base.pending_switch;
   const pending = { launcher: step.launcher, model: step.model, effort: step.effort, ...(agent ? { agent } : {}), at: new Date().toISOString() };
   const next: Session = { ...base, pending_switch: step.launcher === sessionLauncher(base) ? undefined : pending };
