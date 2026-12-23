@@ -4,12 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"slices"
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistant/callerror"
+	"github.com/nwverse/persona/server/internal/assistant/convswitch"
+	"github.com/nwverse/persona/server/internal/assistant/larkagentmodel"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/assistant/swarmboard"
@@ -30,6 +30,10 @@ type logicalRefusalError struct {
 	code string
 	rpc  *rpc.Error
 }
+
+// larkAgentInheritedModelKey marks a send's params whose model the Lark /agent purpose's binding set (start.go and
+// logical_calls.go read it).
+const larkAgentInheritedModelKey = larkagentmodel.InheritedModelKey
 
 func (e *logicalRefusalError) Error() string { return e.rpc.Error() }
 func (e *logicalRefusalError) Unwrap() error { return e.rpc }
@@ -58,7 +62,7 @@ func logicalRefusal(ctx context.Context, code string) error {
 
 // logicalSwitchingReason is the reason a send refused while its conversation moves to another launcher carries
 // (logicalSwitchingRefusal), so a client can say so instead of a generic "busy".
-const logicalSwitchingReason = "switching"
+const logicalSwitchingReason = convswitch.SwitchingReason
 
 // logicalSwitchInFlight loads the logical conversation once and returns it while its switch has not activated yet.
 // It returns nil when the store holds no logical conversation, the row is missing or deleted, it has no switch, or
@@ -84,79 +88,18 @@ func (s *Service) logicalSwitchUnderWay(ctx context.Context, machine, id string)
 // it instead of sleeping.
 var logicalSwitchRefusalNow = time.Now
 
-// logicalSwitchRefusalTarget is the optional target block of a switching refusal: only the fields the requested
-// switch named. Every field omits itself when empty, and the block is absent entirely when none of them is set.
-type logicalSwitchRefusalTarget struct {
-	Launcher string `json:"launcher,omitempty"`
-	Model    string `json:"model,omitempty"`
-	Runtime  string `json:"runtime,omitempty"`
-	Channel  string `json:"channel,omitempty"`
-}
-
-// logicalSwitchRefusalTargetFrom parses either a regular switch request or a direction-clear envelope for its
-// requested target. An unreadable request never fails the refusal: its target is simply omitted.
-func logicalSwitchRefusalTargetFrom(raw json.RawMessage) *logicalSwitchRefusalTarget {
-	if len(raw) == 0 {
-		return nil
-	}
-	var p logicalSwitchRequest
-	if err := json.Unmarshal(raw, &p); err != nil {
-		return nil
-	}
-	var clear logicalhistory.DirectionClearOperation
-	if err := json.Unmarshal(raw, &clear); err != nil {
-		return nil
-	}
-	if clear.Clear != nil {
-		p = clear.Clear.Target
-	}
-	if p.Launcher == "" && p.Model == "" && p.Runtime == "" && p.Channel == "" {
-		return nil
-	}
-	return &logicalSwitchRefusalTarget{Launcher: p.Launcher, Model: p.Model, Runtime: p.Runtime, Channel: p.Channel}
-}
-
-// logicalSwitchingRefusal refuses a send that could not even be queued because its conversation's switch held it at
-// that moment. It stays a busy refusal (409, code busy: the hub keeps the owner's message and sends it once the
-// conversation takes messages again), says plainly why, and marks itself retryable: nothing went in, and the same
-// message can go again. A switch that never finishes is rolled back within logicalSwitchPrepareLimit. When the
-// in-flight switch is known, its operation id, phase, preparation deadline and requested target are added as
-// optional read-only fields so a client can render progress and poll the operation; with no switch (c == nil) the
-// body is the original minimum, byte for byte.
+// logicalSwitchingRefusal delegates the exact busy-refusal body to convswitch. The root supplies its production
+// clock, preparation bound, and direction-clear envelope decoder without making convswitch import logicalhistory.
 func logicalSwitchingRefusal(ctx context.Context, c *db.LogicalConversation) error {
-	data := map[string]any{
-		"delivered": "none",
-		"reason":    logicalSwitchingReason,
-		"retryable": true,
-	}
-	if c != nil && c.Switch != nil {
-		sw := c.Switch
-		if sw.OperationID != "" {
-			data["operation_id"] = sw.OperationID
-		}
-		if sw.Phase != "" {
-			data["phase"] = sw.Phase
-		}
-		if !sw.CreatedAt.IsZero() && (sw.Phase == "preparing" || sw.Phase == "prepared" || sw.Phase == "in_doubt") {
-			expiresAt := sw.CreatedAt.Add(logicalSwitchPrepareLimit)
-			data["expires_at"] = expiresAt.UTC().Format(time.RFC3339Nano)
-			retryAfter := expiresAt.Sub(logicalSwitchRefusalNow()).Milliseconds()
-			if retryAfter < 0 {
-				retryAfter = 0
+	opts := convswitch.NewSwitchingRefusalOptions(logicalSwitchRefusalNow(), logicalSwitchPrepareLimit,
+		func(raw json.RawMessage) (*convswitch.LogicalSwitchRequest, error) {
+			var clear logicalhistory.DirectionClearOperation
+			if err := json.Unmarshal(raw, &clear); err != nil || clear.Clear == nil {
+				return nil, err
 			}
-			data["retry_after_ms"] = retryAfter
-		}
-		if target := logicalSwitchRefusalTargetFrom(sw.Request); target != nil {
-			data["target"] = target
-		}
-	}
-	raw, err := json.Marshal(data)
-	if err != nil {
-		// String and number values cannot fail to marshal; keep the historical minimum body as a safe fallback.
-		raw = json.RawMessage(`{"delivered":"none","reason":"` + logicalSwitchingReason + `","retryable":true}`)
-	}
-	return &rpc.Error{Code: assistantwire.CodeConversationBusy, Message: i18n.T(i18n.From(ctx), "assistant-conversation_segments.switching"),
-		Data: raw}
+			return &clear.Clear.Target, nil
+		})
+	return convswitch.SwitchingRefusal(ctx, c, opts)
 }
 
 // logicalTransportKey is the logicalhistory transport marker, aliased so the root dispatch and the component's
@@ -236,7 +179,7 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 	}
 	if method == DeviceSessionGet || method == DeviceSessionFollow || method == DeviceSessionUnfollow {
 		// Session lookup and fleet follow/unfollow are manager-side fleet methods
-		// (logicalDevices.Session and logicalDevices.Follow translate the public root
+		// (logicalhistory.LogicalDevices.Session and logicalhistory.LogicalDevices.Follow translate the public root
 		// to its active segment and call session.watch/session.unwatch on the node):
 		// nodes implement neither session.get nor session.follow/session.unfollow.
 		return nil, false, nil
@@ -263,6 +206,7 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 	if c.Deleted {
 		return nil, true, db.ErrConversationDeleted
 	}
+	machine = s.logicalHistory().RootMachine(c, machine, id)
 	if c.MachineID != machine || c.SessionID != id {
 		return nil, true, logicalRefusal(ctx, "private_segment")
 	}
@@ -375,19 +319,9 @@ func (s *Service) logicalCall(ctx context.Context, machine, method string, raw j
 		if logicalhistory.ClearIntent(current.Switch) != nil && method == "session.interrupt" {
 			return logicalSwitchingRefusal(ctx, current)
 		}
-		if current.Switch != nil && (method == "session.modes" || method == "session.switch" || method == "session.resume" || method == DeviceAssistantWarm) {
-			return logicalRefusal(ctx, "busy")
-		}
-		if method == assistantwire.DeviceSessionRewind {
-			if current.Switch != nil && current.Switch.Phase != "active" {
-				return &rpc.Error{Code: "rewind_busy", Message: "Wait for the conversation switch to finish before rewinding."}
-			}
-			if queue, queued := s.store().(logicalhistory.LogicalSwitchStore); queued {
-				if pending, err := queue.ConversationInputPending(ctx, machine, id); err != nil {
-					return err
-				} else if pending {
-					return &rpc.Error{Code: "rewind_busy", Message: "Wait for queued messages before rewinding."}
-				}
+		if current.Switch != nil || method == assistantwire.DeviceSessionRewind {
+			if err := s.logicalHistory().CheckSwitchControl(ctx, current, method, s.convswitch(), s.conversationSwitchBusy); err != nil {
+				return err
 			}
 		}
 		var activeCarry *notesCarry
@@ -721,24 +655,7 @@ func (s *Service) logicalCaller(ctx context.Context, machine, session string) (s
 	return c.MachineID, c.SessionID, c, nil
 }
 
-func logicalNotTaken(err error) bool {
-	if err == nil || relayInDoubt(err) {
-		return false
-	}
-	switch nodeDelivered(callerror.WithStartupDelivery(err)) {
-	case "none":
-		return true
-	case "unknown", "yes":
-		return false
-	}
-	if errors.Is(err, apierr.ErrOffline) || errors.Is(err, rpc.ErrNotSent) || errors.Is(err, rpc.ErrNotWritten) {
-		return true
-	}
-	// Older peers also signal some pre-dispatch refusals by code alone.
-	code, _ := relayErrCode(err)
-	return code == proto.CodeNotFound || code == CodeMachineOffline || code == devicewire.CodeNodeReconnecting ||
-		slices.Contains(relaySetupCodes, code)
-}
+func logicalNotTaken(err error) bool { return logicalhistory.LogicalNotTaken(err) }
 
 // A switched conversation has an explicit execution choice. Global new-chat
 // defaults cannot silently select its retired engine on the next internal send.

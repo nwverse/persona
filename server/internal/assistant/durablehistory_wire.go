@@ -51,6 +51,11 @@ type (
 func (s *Service) historyDB(ctx context.Context) conversationHistoryStore {
 	return s.durableHistory().DB(ctx)
 }
+
+// searchKey is one conversation by computer and id. Durable history's dirty mark and the root's test fakes key their
+// books by it; the search component has its own unexported key.
+type searchKey struct{ machine, session string }
+
 func (s *Service) historyDirty(k searchKey) bool {
 	return s.durableHistory().Dirty(k.machine, k.session)
 }
@@ -68,10 +73,7 @@ const (
 	historyProbeInterval   = durablehistory.ProbeInterval
 )
 
-var (
-	errHistoryGenerationUnavailable = durablehistory.ErrGenerationUnavailable
-	isConversationDeletedErr        = durablehistory.IsConversationDeleted
-)
+var isConversationDeletedErr = durablehistory.IsConversationDeleted
 
 func (s *Service) historyCall(ctx context.Context, machine, method string, raw json.RawMessage) (json.RawMessage, bool, error) {
 	if !searchindex.IsBackgroundCall(ctx) {
@@ -141,7 +143,7 @@ func (s *Service) historySession(ctx context.Context, machine, sid string) (prot
 			}
 			return c, true
 		}
-		// Never fall back to logicalDevices.Session on physical segment reads:
+		// Never fall back to logicalhistory.LogicalDevices.Session on physical segment reads:
 		// the logical row carries the active tail segment's revision, not the retired root's.
 		if _, wrapped := s.devs.(*logicalhistory.LogicalDevices); wrapped && ctx.Value(logicalSourceKey{}) != nil {
 			return proto.Session{}, false

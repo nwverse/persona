@@ -8,8 +8,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/sessionexec/assistant"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/sessionexec/assistant"
 )
 
 // Interactive Claude Code for assistant conversations (#10058, docs/assistant/assistant.md "Interactive Claude Code").
@@ -54,9 +54,6 @@ type tuiSpec struct {
 	// nil means the dual-evidence confirmation default (on), false rolls back.
 	SubmitConfirm *bool `json:"submit_confirm,omitempty"`
 }
-
-// printOnlyFlags aliases the node-free TUI argument rule (W10-1d3).
-var printOnlyFlags = assistant.PrintOnlyFlags
 
 // withStartModes are a start's flags with the permission mode and effort it starts in, for a process that takes no
 // control request to set them: an interactive one, and the print-mode one its bridge may run instead.

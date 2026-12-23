@@ -67,7 +67,8 @@ vi.mock("./extensions/ExtensionPlaces", () => ({
   OverviewArranging: () => null,
 }));
 
-import { initI18n } from "../i18n";
+import { initI18n, t } from "../i18n";
+import { DIRECTION_OUTLINE_LAB_KEY } from "../lib/labs";
 import { Home } from "./Home";
 import { OVERVIEW_FOLLOW_ALL, OVERVIEW_HEADER_REGION, projectOverviewHeader } from "./overview-header-placements";
 
@@ -131,14 +132,18 @@ describe("Home core/overview.header runtime placement wiring", () => {
     await initI18n("en");
     state.placements = undefined;
     state.narrow = false;
+    // Follow-all lives on "Needs your action now" while the direction outline (#38708) replaces the follow-up list; the
+    // tests below run with its Labs switch on unless they say otherwise.
+    localStorage.setItem(DIRECTION_OUTLINE_LAB_KEY, "1");
     state.todos = Array.from({ length: 6 }, (_, i) => ({
       id: `todo_${i}`,
       title: `Follow up task ${i}`,
       origin: "main",
-      created_at: "2026-12-01T08:00:00Z",
-      updated_at: "2026-12-01T08:00:00Z",
-      due_at: "2026-12-01T18:00:00Z",
-      view: { phase: "todo", section: "todo", reason: "rest", rank: i },
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+      supervision: { supervisor: "main", state: "needs_user", reviews: [{ at: new Date().toISOString(), verdict: "needs_user", reason: "Pick one" }] },
+      ask: { outcome: "decide", asked_at: new Date().toISOString(), verdict: "Pick one" },
+      view: { phase: "needs_you", section: "needs_you", reason: "owner_decides", rank: i },
     }));
     vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(Response.json({ tasks: [] }))));
     host = document.createElement("div");
@@ -153,12 +158,56 @@ describe("Home core/overview.header runtime placement wiring", () => {
     state.placements = undefined;
     state.narrow = false;
     state.todos = [];
+    localStorage.removeItem(DIRECTION_OUTLINE_LAB_KEY);
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
     await initI18n("zh-Hans");
   });
 
+  const requested = () => (fetch as unknown as { mock: { calls: [RequestInfo | URL][] } }).mock.calls
+    .map(([input]) => typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);
+  const ruleTitles = () => [...host.querySelectorAll("section h2, section h3")].map((h) => h.textContent ?? "");
+
+  it("with the outline Labs switch off, draws Overview as before: Needs you, follow-ups and the digest, no outline", async () => {
+    localStorage.removeItem(DIRECTION_OUTLINE_LAB_KEY);
+    await (await import("../lib/lazy-page")).loadPages();
+    await act(async () => {
+      root.render(<Home onToggleSidebar={() => {}} />);
+    });
+    expect(host.querySelector("[data-overview-outline]")).toBeNull();
+    expect(host.querySelector("[data-overview-digest]")).not.toBeNull();
+    expect(ruleTitles().some((title) => title.includes(t("overview-morning.follow")))).toBe(true);
+    const needsYou = host.querySelector("[data-overview-needs-you]");
+    expect(needsYou?.textContent).toContain(t("lib-state-labels.needs_you"));
+    expect(needsYou?.textContent).not.toContain(t("overview-morning.act_now"));
+    expect(requested().some((url) => url.includes("overview-outline"))).toBe(false);
+  });
+
+  it("with the switch off and no decision waiting, Follow all stays on the follow-up list and Needs you is not drawn", async () => {
+    localStorage.removeItem(DIRECTION_OUTLINE_LAB_KEY);
+    await (await import("../lib/lazy-page")).loadPages();
+    state.todos = [];
+    await act(async () => {
+      root.render(<Home onToggleSidebar={() => {}} />);
+    });
+    expect(host.querySelector("[data-overview-needs-you]")).toBeNull();
+    expect(host.querySelectorAll(`[data-ui-placement="${OVERVIEW_FOLLOW_ALL}"]`)).toHaveLength(1);
+  });
+
+  it("with the outline Labs switch on, the outline replaces the follow-up list and the digest", async () => {
+    await (await import("../lib/lazy-page")).loadPages();
+    await act(async () => {
+      root.render(<Home onToggleSidebar={() => {}} />);
+    });
+    expect(host.querySelector("[data-overview-outline]")).not.toBeNull();
+    expect(host.querySelector("[data-overview-digest]")).toBeNull();
+    expect(ruleTitles().some((title) => title.includes(t("overview-morning.follow")))).toBe(false);
+    expect(host.querySelector("[data-overview-needs-you]")?.textContent).toContain(t("overview-morning.act_now"));
+  });
+
   it("hides core/overview.follow-all when overridden while preserving host-protected Arrange", async () => {
+    // "Needs your action now", which carries follow-all, is a lazy page.
+    await (await import("../lib/lazy-page")).loadPages();
     await act(async () => {
       root.render(<Home onToggleSidebar={() => {}} />);
     });
@@ -177,5 +226,29 @@ describe("Home core/overview.header runtime placement wiring", () => {
     });
     expect(host.querySelector(`[data-ui-placement="${OVERVIEW_FOLLOW_ALL}"]`)).toBeNull();
     expect(host.querySelector('[data-testid="overview-arrange-btn"]')).not.toBeNull();
+  });
+
+  it("keeps Follow all on Overview with no decision waiting, unless core/overview.follow-all is hidden", async () => {
+    await (await import("../lib/lazy-page")).loadPages();
+    state.todos = [];
+    await act(async () => {
+      root.render(<Home onToggleSidebar={() => {}} />);
+    });
+    const link = host.querySelector<HTMLAnchorElement>(`[data-ui-placement="${OVERVIEW_FOLLOW_ALL}"]`);
+    expect(link).not.toBeNull();
+    expect(link?.getAttribute("href")).toMatch(/todos/);
+    expect(host.querySelector("[data-overview-decision]")).toBeNull();
+
+    state.placements = makeSnapshot([
+      {
+        scope: uIPlacementScope("web:regular"),
+        region_id: uIPlacementRegionID(OVERVIEW_HEADER_REGION),
+        entries: [{ id: uIPlacementID(OVERVIEW_FOLLOW_ALL), visibility: "hidden" }],
+      },
+    ]);
+    await act(async () => {
+      root.render(<Home onToggleSidebar={() => {}} />);
+    });
+    expect(host.querySelector(`[data-ui-placement="${OVERVIEW_FOLLOW_ALL}"]`)).toBeNull();
   });
 });

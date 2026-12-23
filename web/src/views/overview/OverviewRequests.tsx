@@ -120,9 +120,11 @@ function RequestLine({ title, detail, action, to, card }: {
   );
 }
 
-export default function OverviewRequests({ overview, showFollowAll, children }: {
+export default function OverviewRequests({ overview, showFollowAll, outline = false, children }: {
   overview: NonNullable<ReturnType<typeof useOverviewActions>>;
   showFollowAll: boolean;
+  /** The direction outline lab is on: the outline replaced the follow-up list, so this section carries Follow all. */
+  outline?: boolean;
   children: React.ReactNode;
 }) {
   const { cards, dialogs, todos, current, count, loading, error, retry } = overview;
@@ -137,10 +139,12 @@ export default function OverviewRequests({ overview, showFollowAll, children }: 
   return (
     <section data-overview-needs-you>
       <Rule
-        title={t("lib-state-labels.needs_you")}
+        title={outline ? t("overview-morning.act_now") : t("lib-state-labels.needs_you")}
         count={count || undefined}
         tone="text-status-needs-ink"
-        link={current.length && showFollowAll ? { to: { name: "todos" }, label: t("overview-morning.follow_all"), placementId: OVERVIEW_FOLLOW_ALL } : undefined}
+        // With the outline on, Follow all is the Overview's way to every to-do, kept whether or not a decision waits now;
+        // off, the follow-up list below carries it and this section shows it only beside waiting decisions.
+        link={showFollowAll && (outline || current.length > 0) ? { to: { name: "todos" }, label: t("overview-morning.follow_all"), placementId: OVERVIEW_FOLLOW_ALL } : undefined}
       />
       <div className="flex flex-col gap-1.5">
         {cards.map((ix) => {

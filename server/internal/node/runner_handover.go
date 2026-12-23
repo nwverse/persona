@@ -18,11 +18,11 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/node/resident"
+	"github.com/nwverse/persona/server/internal/node/sessionexec"
 	"github.com/nwverse/persona/server/internal/noderunner"
 	"github.com/nwverse/persona/server/internal/noderunner/runnerproto"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/sessionexec"
 	"github.com/nwverse/persona/server/internal/sessionhost"
 	"github.com/nwverse/persona/server/internal/sessionhost/handover"
 )
@@ -103,10 +103,12 @@ type runnerRecord struct {
 	Tasks           []string                      `json:"tasks,omitempty"`
 	TasksObserved   bool                          `json:"tasks_observed,omitempty"`
 	PersonaMCPOnly  bool                          `json:"persona_mcp_only,omitempty"`
+	CodexRoutine    string                        `json:"codex_routine,omitempty"`
 	WritePolicy     proto.AssistantWriteBoundary  `json:"write_policy,omitzero"`
 	Categories      string                        `json:"categories,omitempty"`
 	CategoriesSet   bool                          `json:"categories_known,omitempty"`
 	Guest           bool                          `json:"guest,omitempty"`
+	Visitor         bool                          `json:"visitor,omitempty"`
 	Origin          string                        `json:"origin,omitempty"`
 	Endpoint        string                        `json:"endpoint,omitempty"`
 	ClaudeVersion   string                        `json:"claude_version,omitempty"`
