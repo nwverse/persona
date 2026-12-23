@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"maps"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -199,6 +200,38 @@ func TestSaidFindsTheTodosALineTellsOf(t *testing.T) {
 	got := Said([]string{"• Renew the pass… — which form", "Planning is done", "先等体检结果", "", "feed_1_" + shownID + "\nThe name it had"}, maps.All(todos))
 	if want := [][]string{{otherID}, nil, {goneID}, nil, {shownID}}; !reflect.DeepEqual(got, want) {
 		t.Errorf("said %v, want %v", got, want)
+	}
+}
+
+// A title is one however it is written: with other white space, or with its letters encoded another way. What is beside it stays as it is.
+func TestATitleIsFoundHoweverItIsWritten(t *testing.T) {
+	const pass, visit, cafe, cafeInTwo = "Renew the passport", "季度 体检", "Café Zoë visit", "Cafe\u0301 Zoe\u0308 visit"
+	for _, tc := range []struct{ title, note, want string }{
+		{"Renew  the passport", "After  Renew  the passport,\nthen  rest", "After  Related to-do,\nthen  rest"},
+		{"Renew\nthe\tpassport", "After " + pass + " is done", "After Related to-do is done"},
+		{pass, "After Renew\u00a0the\npassport is done", "After Related to-do is done"},
+		{"季度\u3000体检", "等季度\u3000体检回传", "等Related to-do回传"},
+		{visit, "等季度\u3000 体检回传", "等Related to-do回传"},
+		{cafe, "After " + cafeInTwo + " is done", "After Related to-do is done"},
+		{cafeInTwo, "e\u0301 and " + cafe + " and e\u0301", "e\u0301 and Related to-do and e\u0301"},
+		{pass, "Renew \u3000the pass… — e\u0301", "Related to-do… — e\u0301"},
+		{pass, strings.Repeat("e\u0301 ", 60) + "Renew  the pass", strings.Repeat("e\u0301 ", 60) + "Related to-do"},
+		{pass, "Renew the\npassports", "Renew the\npassports"},
+		{cafe, "Cafe\u0301  Zoe visit", "Cafe\u0301  Zoe visit"},
+	} {
+		n := NamesWithout(map[string]string{otherID: tc.title}, nil, nil, nil, "Related to-do")
+		raw, _ := json.Marshal(map[string]string{"part_of": otherID, "note": tc.note})
+		var got struct{ Note string }
+		if out, err := n.Answer(raw); err != nil || json.Unmarshal(out, &got) != nil || got.Note != tc.want {
+			t.Errorf("%q in %q:\n got %q (%v)\nwant %q", tc.title, tc.note, got.Note, err, tc.want)
+		}
+		want := []string{otherID}
+		if tc.note == tc.want {
+			want = nil
+		}
+		if got := Said([]string{tc.note}, maps.All(map[string]string{otherID: tc.title})); !slices.Equal(got[0], want) {
+			t.Errorf("%q in %q: said %v, want %v", tc.title, tc.note, got[0], want)
+		}
 	}
 }
 
