@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/cardanswer"
 	"github.com/nwverse/persona/server/internal/assistant/dispatchguard"
 	"github.com/nwverse/persona/server/internal/assistant/models"
@@ -309,9 +310,6 @@ func (s *Service) resumeAndSend(ctx context.Context, self string, am Device, c p
 	if err != nil {
 		return "", task.sendFailed(sctx, s, err)
 	}
-	var res struct {
-		Session proto.Session `json:"session"`
-	}
 	full := contextFull(c) // resumeAllowed let only a compactable one through
 	goalBeforeText := c.Agent == "codex" && c.Goal != nil
 	if c.Agent == "codex" {
@@ -326,7 +324,8 @@ func (s *Service) resumeAndSend(ctx context.Context, self string, am Device, c p
 		}
 	}
 	startParams := taskapp.ResumeParams(c.SessionID, text)
-	if full || goalBeforeText {
+	durable := agentdelivery.DecisionUsesResume(ctx)
+	if full || goalBeforeText || durable {
 		// Resumed without a first message, then the text sent with compact_if_full: the node compacts it with its own
 		// /compact first and sends once that is done (#11137). A managed Codex wake uses the second send too,
 		// because a cached row can lack goal metadata while the node still owns a paused guard goal.
@@ -349,9 +348,10 @@ func (s *Service) resumeAndSend(ctx context.Context, self string, am Device, c p
 		return "", task.sendFailed(sctx, s, err)
 	}
 	startParams["model_source"] = models.ResumeModelSource(s.conversationModelSource(sctx, am.ID, c.SessionID), resumeTodoID)
-	err = s.call(sctx, am.ID, DeviceSessionStart, startParams, &res)
+	err = agentdelivery.StartDecisionSession(sctx, am.ID, startParams, full || goalBeforeText, s.call,
+		func(got proto.Session) bool { return sessionNamesID(got, c.SessionID) }, answerResumeUncertain, afterNodeWrite)
 	if err != nil {
-		if full && sendUnknown(err) {
+		if full && !durable && sendUnknown(err) {
 			// This start carried no prompt. Keep supervision of the possibly resumed agent, but no turn is
 			// attributed to text that the second call never sent.
 			sendNote.sent(sctx, rpc.NotSent(err))
@@ -371,14 +371,19 @@ func (s *Service) resumeAndSend(ctx context.Context, self string, am Device, c p
 	}
 	s.autonomyEngine().RecordSessionTaintFromParams(s.canonical(am.ID), c.SessionID, startParams, time.Now())
 	compacted := ""
-	if full || goalBeforeText {
+	if full || goalBeforeText || durable {
 		send := maps.Clone(params)
 		send["session_id"] = c.SessionID
-		send["compact_if_full"] = true
-		var sent struct {
-			Compacted bool `json:"compacted"`
+		if full || goalBeforeText {
+			send["compact_if_full"] = true
 		}
-		err = s.call(sctx, am.ID, DeviceSessionSend, send, &sent)
+		var sent proto.SessionSendReceipt
+		if owner, ok := ownerAnswerContext(ctx); ok && owner.guard != nil {
+			err = owner.guard()
+		}
+		if err == nil {
+			err = agentdelivery.SendTaskMessageWithReceipt(sctx, am.ID, DeviceSessionSend, send, &sent, s.call, afterNodeWrite)
+		}
 		sendNote.sent(sctx, err)
 		if err != nil {
 			if sendUnknown(err) {

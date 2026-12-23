@@ -318,6 +318,8 @@ type RolePipelineReceiptNudge struct {
 	// RetryUnseen keeps the node-side echo guard across interrupted retries.
 	Delivery    proto.SessionDeliveryState `json:"delivery,omitempty"`
 	RetryUnseen bool                       `json:"retry_unseen,omitempty"`
+	// DeferredChecks backs off late task or session gates independently of RPC attempts.
+	DeferredChecks int `json:"deferred_checks,omitempty"`
 	// Attempts counts the send attempts spent on the current reminder, including retries of an unconfirmed one.
 	Attempts    int               `json:"attempts,omitempty"`
 	LastKey     string            `json:"last_key,omitempty"`

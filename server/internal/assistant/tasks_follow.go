@@ -1509,7 +1509,7 @@ func (s *Service) routeToTaskAs(ctx context.Context, conversation, todoID, text,
 			// its supervisor; verification feedback may start a successor below.
 			s.noteAnswerTakeover(ctx, conversation, todoID, last, resumeErr)
 		}
-		if relay != "" {
+		if relay != "" || agentdelivery.HasDecisionProbe(ctx) {
 			// A decision answer never starts a successor on its own. Without a handoff already starting, it is
 			// recorded for the supervisor instead.
 			s.endTaskStart(todoID, st, proto.Session{})
@@ -1606,6 +1606,7 @@ type ownerDecisionAnswer struct {
 	relay, answer  string
 	item           FeedItem
 	feedErr        error
+	guard          func() error
 	startSucceeded bool
 }
 
@@ -1646,6 +1647,9 @@ func (s *Service) sendToTaskAgent(ctx context.Context, conversation, todoID stri
 		}
 	}
 	params := map[string]any{"session_id": c.SessionID, "text": text, "message_source": prompts.SentSource(conversation, text)}
+	if agentdelivery.DecisionResumeCompaction(ctx) {
+		params["compact_if_full"] = true
+	}
 	var clientMsgID string
 	if askedAt, ok := taskDecisionSend(ctx); ok {
 		clientMsgID = decisionSendClientMsgID(todoID, askedAt, c.SessionID, text)
@@ -1696,6 +1700,9 @@ func (s *Service) sendToTaskAgent(ctx context.Context, conversation, todoID stri
 	s.tasks.softFail.Load().Reset(s.canonical(c.MachineID), c.SessionID)
 	// The run it went to (#10465), so a client can say which run the message reached.
 	body := map[string]string{"text": text, "machine_id": c.MachineID, "session_id": c.SessionID}
+	if agentdelivery.DecisionUsesResume(ctx) {
+		body["delivery"] = "resumed_same_session"
+	}
 	if relay != "" {
 		body["relay"] = relay
 		if short := clip(oneLine(answer), cardanswer.LineMax); short != "" {

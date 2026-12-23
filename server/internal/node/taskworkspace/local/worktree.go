@@ -178,8 +178,19 @@ func (n *Service) CreateFixedWorktree(ctx context.Context, h host.Host, workspac
 	create := func() (proto.WorktreeCreateResult, error) {
 		return n.WorktreeCreate(ctx, h, workspace, repo, in.Branch, in.Path, in.ParentWorkspaceID, in.OpenWorkspace)
 	}
+	// Orca can add the Git checkout before it registers a folder project.
+	// A local Git receipt cannot prove that independent registration.
+	if h.Kind() == host.Orca && in.WorkspaceKey != "" {
+		return proto.WorktreeCreateResult{}, workspacePending(errors.New("Orca registration needs confirmation"))
+	}
 	if in.WorkspaceKey == "" {
-		return n.CreateWorktreeOnce(ctx, in, false, create)
+		result, err := n.CreateWorktreeOnce(ctx, in, false, create)
+		if err != nil && h.Kind() == host.Orca && in.ForAgent {
+			if _, statErr := os.Lstat(filepath.Join(in.Path, ".git")); statErr == nil {
+				return proto.WorktreeCreateResult{}, workspacePending(err)
+			}
+		}
+		return result, err
 	}
 	checkoutOnly := in.OpenWorkspace != nil && !*in.OpenWorkspace
 	w, native := h.(host.Worktreer)

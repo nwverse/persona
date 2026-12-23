@@ -412,7 +412,7 @@ func (h *CoreHost) createTerminal(ctx context.Context, space, cwd, spaceName, ta
 	inSpace := space != "" && !strings.HasPrefix(space, dirSpace)
 	raw, _, err := h.c.DocRaw(ctx, herdrAppDoc)
 	if err != nil {
-		return nil, hcErr(err)
+		return nil, host.Mark(hcErr(err), host.ErrNotDelivered) // terminal.run has not been sent
 	}
 	l, err := parseAppLayout(raw)
 	if err != nil {
@@ -517,6 +517,9 @@ func (h *CoreHost) openShell(ctx context.Context, cwd string, labels map[string]
 		}
 	}
 	t, err := h.c.Run(ctx, opts)
+	if errors.Is(err, herdrcore.ErrNoSocket) {
+		return nil, host.Mark(hcErr(err), host.ErrNotDelivered)
+	}
 	if err != nil {
 		return nil, hcErr(err)
 	}

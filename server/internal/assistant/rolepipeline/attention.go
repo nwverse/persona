@@ -343,10 +343,7 @@ func nextReceiptNudgeAt(p *assistantwire.RolePipeline, now time.Time) (time.Time
 		return time.Time{}, false
 	}
 	n := currentNudge(p)
-	if n == nil || n.Escalated {
-		return time.Time{}, false
-	}
-	if n.Count == 0 {
+	if !nudgeScheduled(n) {
 		return time.Time{}, false
 	}
 	if n.NextAt.IsZero() {

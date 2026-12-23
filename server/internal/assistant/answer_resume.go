@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
 	"github.com/nwverse/persona/server/internal/assistant/rolepipeline"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -19,7 +20,7 @@ var errOwnerAnswerActiveAgent = errors.New("another Agent is already active on t
 // The second result says the answer was written to the task feed after a successful resume. A returned error may be
 // uncertain; the router then stops rather than risking a second start or a successor.
 func (s *Service) resumeForOwnerAnswer(ctx context.Context, t Todo, c proto.Session, text string,
-	guard func(Todo) bool, answer *ownerDecisionAnswer) (FeedItem, bool, error) {
+	guard func(Todo) bool, answer *ownerDecisionAnswer) (item FeedItem, delivered bool, err error) {
 	link, ok := ownerAnswerLink(t, c)
 	if !ok {
 		return FeedItem{}, false, agentUnavailable("assistant-tasks.route_no_agent")
@@ -27,14 +28,9 @@ func (s *Service) resumeForOwnerAnswer(ctx context.Context, t Todo, c proto.Sess
 	// The listed row may use a companion id while the task link keeps the pane/placeholder id. The node resolves
 	// that alias on session.start; keeping the stored id also makes supervision lookup and rollback exact.
 	c.SessionID = link.SessionID
-	if guard != nil {
-		cur, ok := s.todoNow(t.ID)
-		if !ok {
-			return FeedItem{}, false, db.ErrTodoNotFound
-		}
-		if !guard(cur) {
-			return FeedItem{}, false, db.ErrTodoCompleted
-		}
+	answer.guard = func() error { return s.checkAnswerResumeGuard(t.ID, guard) }
+	if err := answer.guard(); err != nil {
+		return FeedItem{}, false, err
 	}
 	am, ok := s.device(ctx, c.MachineID)
 	if !ok || !am.Reachable {
@@ -53,50 +49,34 @@ func (s *Service) resumeForOwnerAnswer(ctx context.Context, t Todo, c proto.Sess
 	// open-task supervision check and restored if this start definitely did not happen. The router has already
 	// established that this answer is for t and that no linked Agent can receive it, so the explicit agent_send
 	// "latest released Agent" restriction does not apply here.
-	relinked := false
 	if _, open := s.openTodoOfAgent(am.ID, c.SessionID); !open {
 		if err := s.relinkAgentForOwnerAnswer(ctx, t, c, link); err != nil {
 			return FeedItem{}, false, err
 		}
-		relinked = true
+		defer func() {
+			if err != nil && !answer.startSucceeded && !answerResumeUncertain(err) {
+				s.rollbackResumeTodo(context.WithoutCancel(ctx), t.ID, am.ID, c.SessionID)
+			}
+		}()
 	}
 	why := s.answerResumeWhy(ctx)
 	if err := s.resumeAllowed(ctx, t.Origin, am, c, why, nil, resumeReview{}); err != nil {
-		if relinked {
-			s.rollbackResumeTodo(context.WithoutCancel(ctx), t.ID, am.ID, c.SessionID)
-		}
 		return FeedItem{}, false, answerResumePreflightError{error: err}
-	}
-	if guard != nil {
-		cur, ok := s.todoNow(t.ID)
-		if !ok {
-			if relinked {
-				s.rollbackResumeTodo(context.WithoutCancel(ctx), t.ID, am.ID, c.SessionID)
-			}
-			return FeedItem{}, false, db.ErrTodoNotFound
-		}
-		if !guard(cur) {
-			if relinked {
-				s.rollbackResumeTodo(context.WithoutCancel(ctx), t.ID, am.ID, c.SessionID)
-			}
-			return FeedItem{}, false, db.ErrTodoCompleted
-		}
 	}
 	params := map[string]any{"session_id": c.SessionID, "text": text}
 	if askedAt, ok := taskDecisionSend(ctx); ok {
-		params["client_msg_id"] = decisionSendClientMsgID(t.ID, askedAt, c.SessionID, text)
-	}
-	_, err := s.resumeAndSend(ctx, t.Origin, am, c, params, why, text, "", nil)
-	if err != nil {
-		// A full-context resume starts the session without a prompt and sends the answer afterwards. Any error from
-		// that second call is post-start even when the node gives a definite refusal. For an ordinary resume the
-		// prompt was part of session.start; uncertain writes keep the link, while a definite start refusal may roll
-		// back and use the original fallback.
-		postStart := answer != nil && answer.startSucceeded
-		if relinked && !postStart && !answerResumeUncertain(err) {
-			s.rollbackResumeTodo(context.WithoutCancel(ctx), t.ID, am.ID, c.SessionID)
+		key := decisionSendClientMsgID(t.ID, askedAt, c.SessionID, text)
+		if err := agentdelivery.PrepareDecisionResume(ctx, c.MachineID, c.SessionID, key); err != nil {
+			return FeedItem{}, false, err
 		}
-		if postStart {
+		params["client_msg_id"] = key
+	}
+	if err := answer.guard(); err != nil {
+		return FeedItem{}, false, err
+	}
+	_, err = s.resumeAndSend(ctx, t.Origin, am, c, params, why, text, "", nil)
+	if err != nil {
+		if answer.startSucceeded {
 			err = answerResumeAfterStartError{error: err}
 		}
 		return FeedItem{}, false, err
@@ -105,6 +85,19 @@ func (s *Service) resumeForOwnerAnswer(ctx context.Context, t Todo, c proto.Sess
 		return FeedItem{}, true, wordsSent{answer.feedErr}
 	}
 	return answer.item, true, nil
+}
+
+func (s *Service) checkAnswerResumeGuard(id string, guard func(Todo) bool) error {
+	if guard != nil {
+		cur, ok := s.todoNow(id)
+		if !ok {
+			return db.ErrTodoNotFound
+		}
+		if !guard(cur) {
+			return db.ErrTodoCompleted
+		}
+	}
+	return nil
 }
 
 // ownerAnswerSendableAgents keeps only rows that can actually take a direct send for an explicit owner answer.

@@ -19,6 +19,8 @@ const (
 	ReceiptNudgeDelay = 2 * time.Minute
 	// receiptNudgeAttemptsMax bounds send attempts for one reminder, including retries of an unconfirmed send.
 	receiptNudgeAttemptsMax = 3
+	// Only the delay is capped for a reminder held before the device call.
+	receiptNudgeCheckBackoffMax = 3
 )
 
 // SessionSource lists the live sessions of the task bound to a pipeline, for observing whether its stage stopped.
@@ -59,68 +61,38 @@ func factsBlockAuto(f TaskFacts) bool {
 		f.Waiting || f.DecisionOpen || f.OwnerHeld
 }
 
-// planReceiptNudge advances the bounded, idempotent reminder state for a single stage that stopped without its
-// receipt. It mutates p only when it returns an action. An unconfirmed send keeps its key and respects NextAt and
-// the attempt cap; after the last confirmed reminder the escalation waits for that reminder's quiet period to pass.
+// Reserve a stable key without spending the send budget. A restart can
+// resume a prepared reminder even if its first observation was deferred.
 func planReceiptNudge(p *assistantwire.RolePipeline, ss assistantwire.RolePipelineStageSession, now time.Time) (receiptNudgeAction, bool) {
 	if p == nil || p.Current < 0 || p.Current >= len(p.Stages) {
 		return receiptNudgeNone, false
 	}
-	round := p.ReworkRounds + 1
-	machine, session := ss.MachineID, ss.SessionID
-	n := p.ReceiptNudge
-	matchesTarget := n != nil && n.StageIndex == p.Current && n.Round == round &&
-		(n.MachineID == "" || n.MachineID == machine) && (n.SessionID == "" || n.SessionID == session)
-	if matchesTarget && (n.Escalated || pendingAutomaticNudge(p)) {
+	n := currentNudge(p)
+	if n == nil || n.MachineID != "" && n.MachineID != ss.MachineID || n.SessionID != "" && n.SessionID != ss.SessionID {
+		n = &assistantwire.RolePipelineReceiptNudge{
+			StageIndex: p.Current, Round: p.ReworkRounds + 1, MachineID: ss.MachineID, SessionID: ss.SessionID,
+			Max: ReceiptNudgeMax,
+		}
+		p.ReceiptNudge = n
+	}
+	if n.Escalated || pendingAutomaticNudge(p) || now.Before(n.NextAt) {
 		return receiptNudgeNone, false
 	}
-	if matchesTarget && n.Count > 0 && n.SentAt.IsZero() {
-		if !n.NextAt.IsZero() && now.Before(n.NextAt) {
-			return receiptNudgeNone, false
-		}
-		if n.Attempts >= receiptNudgeAttemptsMax {
-			escalateNudge(p, n, now)
-			return receiptNudgeEscalate, true
-		}
-		if n.Max <= 0 {
-			n.Max = ReceiptNudgeMax
-		}
-		n.Attempts++
-		n.Delivery = proto.SessionDeliveryPrepared
-		n.LastAt = now
-		n.NextAt = now.Add(ReceiptNudgeDelay * time.Duration(n.Attempts))
-		p.UpdatedAt = now
-		return receiptNudgeSend, true
+	if n.Max <= 0 {
+		n.Max = ReceiptNudgeMax
 	}
-	if matchesTarget {
-		if n.Max <= 0 {
-			n.Max = ReceiptNudgeMax
-		}
-		if n.Count >= n.Max {
-			if !n.NextAt.IsZero() && now.Before(n.NextAt) {
-				return receiptNudgeNone, false
-			}
-			escalateNudge(p, n, now)
-			return receiptNudgeEscalate, true
-		}
-		if n.Count > 0 && !n.NextAt.IsZero() && now.Before(n.NextAt) {
-			return receiptNudgeNone, false
-		}
-		n.Count++
-		n.Attempts = 1
-		n.Delivery, n.RetryUnseen = proto.SessionDeliveryPrepared, false
+	reserved := n.LastKey != "" && n.SentAt.IsZero()
+	if reserved && n.Attempts >= receiptNudgeAttemptsMax || !reserved && n.Count >= n.Max {
+		escalateNudge(p, n, now)
+		return receiptNudgeEscalate, true
+	}
+	if !reserved {
 		n.LastKey = string(proto.NewStartIdempotencyKey(now))
-		n.LastAt = now
-		n.SentAt = time.Time{}
-		n.NextAt = now.Add(ReceiptNudgeDelay)
-		p.UpdatedAt = now
-		return receiptNudgeSend, true
+		n.Attempts, n.DeferredChecks, n.RetryUnseen = 0, 0, false
+		n.LastAt, n.SentAt = time.Time{}, time.Time{}
 	}
-	p.ReceiptNudge = &assistantwire.RolePipelineReceiptNudge{
-		StageIndex: p.Current, Round: round, MachineID: machine, SessionID: session,
-		Count: 1, Max: ReceiptNudgeMax, Attempts: 1, Delivery: proto.SessionDeliveryPrepared,
-		LastKey: string(proto.NewStartIdempotencyKey(now)), LastAt: now, NextAt: now.Add(ReceiptNudgeDelay),
-	}
+	n.Delivery = proto.SessionDeliveryPrepared
+	n.NextAt = now.Add(ReceiptNudgeDelay)
 	p.UpdatedAt = now
 	return receiptNudgeSend, true
 }
@@ -172,7 +144,8 @@ func nudgeTargetMatches(cur, expected *assistantwire.RolePipeline) bool {
 	}
 	if cur.ReceiptNudge.Count != expected.ReceiptNudge.Count || cur.ReceiptNudge.Attempts != expected.ReceiptNudge.Attempts ||
 		cur.ReceiptNudge.Delivery != expected.ReceiptNudge.Delivery || cur.ReceiptNudge.RetryUnseen != expected.ReceiptNudge.RetryUnseen ||
-		!cur.ReceiptNudge.NextAt.Equal(expected.ReceiptNudge.NextAt) {
+		cur.ReceiptNudge.DeferredChecks != expected.ReceiptNudge.DeferredChecks ||
+		!cur.ReceiptNudge.NextAt.Equal(expected.ReceiptNudge.NextAt) || !cur.ReceiptNudge.LastAt.Equal(expected.ReceiptNudge.LastAt) {
 		return false
 	}
 	curSS, curOK := StageSessionFor(cur, cur.Current)
@@ -210,10 +183,10 @@ func SendReceiptNudge(ctx context.Context, h DeliveryHost, p *assistantwire.Role
 	}
 	sessions, known := source.StageSessions(ctx, claim)
 	cur, err := h.Load(ctx)
-	if err != nil || !h.On(ctx) || !nudgeSendable(cur) || !nudgeTargetMatches(cur, claim) ||
+	if err != nil || ctx.Err() != nil || !h.On(ctx) || !nudgeSendable(cur) || !nudgeTargetMatches(cur, claim) ||
 		!known || ObserveSessions(cur, sessions, now) != assistantwire.RolePipelineEffectiveStateReceiptMissing || factsBlockAuto(taskFactsOf(h, ctx)) {
-		// No RPC was made. A later observation can retry this exact key.
-		if _, err := updateAutomaticNudge(context.WithoutCancel(ctx), h, claim, now, proto.SessionDeliveryNotSent, false); err != nil {
+		// No RPC was made. Only the original claim can return the budget.
+		if err := deferAutomaticNudge(context.WithoutCancel(ctx), h, claim, *p.ReceiptNudge, now); err != nil {
 			return err
 		}
 		return ErrConflict
@@ -231,6 +204,9 @@ func SendReceiptNudge(ctx context.Context, h DeliveryHost, p *assistantwire.Role
 // periodic sweep and from timers.
 func SelfHealReceiptMissing(ctx context.Context, h DeliveryHost, p *assistantwire.RolePipeline, now time.Time) error {
 	if p == nil || !h.On(ctx) || !NeedsReceiptWatch(p) {
+		return nil
+	}
+	if n := currentNudge(p); n != nil && now.Before(n.NextAt) {
 		return nil
 	}
 	if pendingAutomaticNudge(p) {
@@ -362,7 +338,7 @@ func receiptTimerMatches(cur *assistantwire.RolePipeline, t receiptTimerTarget) 
 		return false
 	}
 	n := currentNudge(cur)
-	return n != nil && !n.Escalated && n.LastKey == t.lastKey && n.Count > 0
+	return nudgeScheduled(n) && n.LastKey == t.lastKey
 }
 
 // ScheduleReceiptNudge arms a timer for the next missing-receipt reminder deadline of p. The timer carries the exact
@@ -493,11 +469,20 @@ type ResumeTrigger struct {
 // decision had no pipeline. Keep the historical value for rolling upgrades.
 const pendingDecisionBlock = "unavailable"
 
-func readDecisionBlock(ctx context.Context, h PipelineStoreHost, id string) (string, *assistantwire.RolePipeline) {
-	if h.On(ctx) && h.Store() != nil {
-		h = seatStore{h} // bypass a potentially stale manager snapshot
+func readDecisionBlock(ctx context.Context, h PipelineStoreHost, id string, requireStore bool) (string, *assistantwire.RolePipeline) {
+	var p *assistantwire.RolePipeline
+	var err error
+	if h.On(ctx) {
+		if st := h.Store(); st != nil {
+			p, err = loadStoredPipeline(ctx, st, id)
+		} else if !requireStore {
+			p = h.Cached(id)
+		} else {
+			return pendingDecisionBlock, nil
+		}
+	} else if requireStore {
+		return pendingDecisionBlock, nil
 	}
-	p, err := LoadReadOnly(ctx, h, id)
 	switch {
 	case err != nil:
 		return pendingDecisionBlock, nil
@@ -511,7 +496,7 @@ func readDecisionBlock(ctx context.Context, h PipelineStoreHost, id string) (str
 
 // BindDecision captures the block at receipt of the owner's words.
 func BindDecision(ctx context.Context, h PipelineStoreHost, id string) string {
-	key, _ := readDecisionBlock(ctx, h, id)
+	key, _ := readDecisionBlock(ctx, h, id, false)
 	return key
 }
 
@@ -522,14 +507,22 @@ func ResolveDecisionBlock(ctx context.Context, h PipelineStoreHost, id, original
 	if original != pendingDecisionBlock && !retry {
 		return original, true
 	}
-	current, p := readDecisionBlock(ctx, h, id)
+	current, p := readDecisionBlock(ctx, h, id, original == pendingDecisionBlock)
 	if current == pendingDecisionBlock {
 		return original, false
 	}
 	if original != pendingDecisionBlock {
 		return original, current == original
 	}
-	if asked.IsZero() || answered.Before(asked) || p == nil || p.CreatedAt.IsZero() || p.CreatedAt.After(asked) ||
+	if asked.IsZero() || answered.Before(asked) {
+		return original, false
+	}
+	if p == nil {
+		// Only a fresh not-found result reaches here. Bind this ordinary
+		// task to no document, never to a pipeline created after the ask.
+		return current, true
+	}
+	if p.CreatedAt.IsZero() || p.CreatedAt.After(asked) ||
 		p.State != assistantwire.RolePipelineNeedsUser || settled(p) || p.Current < 0 || p.Current >= len(p.Stages) ||
 		blockedOccurrence(p).IsZero() || blockedOccurrence(p).After(asked) {
 		return original, false

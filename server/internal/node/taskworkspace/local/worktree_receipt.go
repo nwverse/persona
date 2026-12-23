@@ -8,6 +8,10 @@ import (
 	"path/filepath"
 	"strings"
 
+	"golang.org/x/text/cases"
+	"golang.org/x/text/unicode/norm"
+
+	"github.com/nwverse/persona/server/internal/host"
 	"github.com/nwverse/persona/server/internal/link"
 	"github.com/nwverse/persona/server/internal/node/taskworkspace/local/managedworkspace"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -61,6 +65,19 @@ func (n *Service) CreateWorktreeOnce(ctx context.Context, in WorktreeCreateParam
 
 type checkoutStep func() (proto.WorktreeCreateResult, error)
 
+// Before creation, serialize even aliases which differ by more than case.
+// This key can over-serialize distinct paths but never grants ownership.
+func checkoutAlias(path string) string {
+	return norm.NFD.String(cases.Fold().String(norm.NFD.String(path)))
+}
+
+// Recover the physical directory spelling, including parent aliases. APFS
+// allows aliases beyond EqualFold (e.g. composed and decomposed accents).
+// Only a filesystem identity match can change an existing component.
+func checkoutDestination(path string) string {
+	return managedworkspace.CheckoutSpelling(realPath(filepath.Clean(path)))
+}
+
 func (n *Service) createWorktreeOnce(ctx context.Context, in WorktreeCreateParams, reserve bool, create, open checkoutStep) (proto.WorktreeCreateResult, error) {
 	path := proto.ExpandHome(strings.TrimSpace(in.Path), n.home)
 	if in.WorkspaceKey == "" && (!filepath.IsAbs(path) || n.dir == "") {
@@ -78,12 +95,20 @@ func (n *Service) createWorktreeOnce(ctx context.Context, in WorktreeCreateParam
 		return empty, err
 	}
 	key := filepath.Join(root, "checkout-"+taskworkspace.Hash(in.WorkspaceKey))
-	dest := realPath(filepath.Clean(path))
-	locks := []string{key, filepath.Join(root, "root-"+taskworkspace.Hash(dest))}
+	dest := checkoutDestination(path)
+	// Before the leaf exists its on-disk spelling is unknowable. Serialize
+	// aliases during creation, then resolve the winner's actual directory.
+	// Two distinct case-sensitive paths share no owner record.
+	aliases := filepath.Join(root, "checkout-alias-"+taskworkspace.Hash(checkoutAlias(dest)))
+	locks := []string{key, aliases, filepath.Join(root, "root-"+taskworkspace.Hash(dest))}
 	if in.WorkspaceKey == "" {
 		locks = locks[1:]
 	}
-	for _, name := range locks {
+	for i, name := range locks {
+		if i == len(locks)-1 {
+			dest = checkoutDestination(path)
+			name = filepath.Join(root, "root-"+taskworkspace.Hash(dest))
+		}
 		if err := managedworkspace.NoLinks(name + ".lock"); err != nil {
 			return empty, err
 		}
@@ -154,7 +179,7 @@ func (n *Service) createWorktreeOnce(ctx context.Context, in WorktreeCreateParam
 				return empty, pathTakenError(ctx, in.Path)
 			}
 		}
-		if receipt.Result.Path != "" || managedworkspace.CheckRegistration(ctx, dest, common, false) == "" {
+		if receipt.Result.Path != "" || managedworkspace.CheckFixedRegistration(ctx, dest, common) == "" {
 			return receipt.confirm(ctx, file, in, common, open)
 		}
 		if _, err := n.CheckoutPath(ctx, source.root, in.Path); err != nil {
@@ -205,7 +230,7 @@ func (n *Service) createWorktreeOnce(ctx context.Context, in WorktreeCreateParam
 	if err != nil {
 		return empty, err
 	}
-	if result.Path == "" || realPath(result.Path) != dest || result.Branch != in.Branch {
+	if result.Path == "" || checkoutDestination(result.Path) != dest || result.Branch != in.Branch {
 		return empty, pathTakenError(ctx, in.Path)
 	}
 	receipt.Result = result
@@ -219,7 +244,7 @@ func (r *checkoutReceipt) confirm(ctx context.Context, file string, in WorktreeC
 	var empty proto.WorktreeCreateResult
 	dest := r.Destination
 	checkout, err := FileID(in.Path)
-	if err != nil || r.Reserved != "" && r.Reserved != checkout || managedworkspace.CheckRegistration(ctx, dest, common, false) != "" {
+	if err != nil || r.Reserved != "" && r.Reserved != checkout || managedworkspace.CheckFixedRegistration(ctx, dest, common) != "" {
 		return empty, pathTakenError(ctx, in.Path)
 	}
 	branch, err := managedworkspace.ReadGit(ctx, dest, "symbolic-ref", "HEAD")
@@ -234,7 +259,7 @@ func (r *checkoutReceipt) confirm(ctx context.Context, file string, in WorktreeC
 	if err != nil {
 		return empty, err
 	}
-	if r.Checkout != "" && (checkout != r.Checkout || admin != r.GitDir || r.Result.Branch != in.Branch || realPath(r.Result.Path) != dest) {
+	if r.Checkout != "" && (checkout != r.Checkout || admin != r.GitDir || r.Result.Branch != in.Branch || checkoutDestination(r.Result.Path) != dest) {
 		return empty, pathTakenError(ctx, in.Path)
 	}
 	if !r.FilesReady {
@@ -269,7 +294,9 @@ func (r *checkoutReceipt) confirm(ctx context.Context, file string, in WorktreeC
 	}
 	result, err := open()
 	if err != nil {
-		if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) && !errors.Is(err, rpc.ErrClosed) {
+		// Transport and decoding errors after terminal.run have unknown
+		// delivery, even when they look like ordinary I/O failures.
+		if errors.Is(err, host.ErrNotDelivered) || errors.Is(err, rpc.ErrNotSent) {
 			r.OpeningTerminal = false
 			if saveErr := WriteReceipt(file, r); saveErr != nil {
 				return empty, workspacePending(saveErr)
@@ -277,7 +304,7 @@ func (r *checkoutReceipt) confirm(ctx context.Context, file string, in WorktreeC
 		}
 		return empty, workspacePending(err)
 	}
-	if result.WorkspaceID == "" || result.Branch != in.Branch || realPath(result.Path) != dest {
+	if result.WorkspaceID == "" || result.Branch != in.Branch || checkoutDestination(result.Path) != dest {
 		return empty, workspacePending(errors.New("worktree terminal identity mismatch"))
 	}
 	r.Result, r.NeedsTerminal, r.OpeningTerminal = result, false, false

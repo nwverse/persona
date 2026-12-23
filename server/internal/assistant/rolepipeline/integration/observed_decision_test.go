@@ -421,6 +421,54 @@ func TestPreparedSupervisorDecisionRejectsUnknownPipeline(t *testing.T) {
 	}
 }
 
+func TestPreparedDecisionRecoversConfirmedAbsentPipeline(t *testing.T) {
+	for _, scenario := range []string{"ordinary_task", "new_pipeline"} {
+		t.Run(scenario, func(t *testing.T) {
+			store, hub, fresh, asked := newObservedDecision(t)
+			if err := store.DeleteTodoRolePipeline(t.Context(), observedID); err != nil {
+				t.Fatal(err)
+			}
+			store.failPipelineRead.Store(true)
+			store.failSubmission.Store(true)
+			relayDecision(t, fresh(), "Continue", "owner-ordinary-task")
+			_, intent := readObservation(t, store)
+			if intent.ProbePhase != proto.SessionDeliveryPrepared || !intent.DecisionAskedAt.Equal(asked) ||
+				intent.DecisionBlock != "unavailable" || intent.ProbeID == "" || hub.attempts.Load() != 0 {
+				t.Fatalf("expected unbound preparation: %+v sends=%v", intent, hub.sent())
+			}
+			retryObservation(t, fresh(), asked, "Continue", http.StatusAccepted)
+			if hub.attempts.Load() != 0 {
+				t.Fatal("unavailable read authorized a send")
+			}
+			store.failPipelineRead.Store(false)
+			if scenario == "new_pipeline" {
+				now := time.Now().UTC()
+				raw := needsUserPipeline(t, observedID, "current-worker", now)
+				if _, err := store.PutTodoRolePipeline(t.Context(), observedID, raw, 0, now); err != nil {
+					t.Fatal(err)
+				}
+				retryObservation(t, fresh(), asked, "Continue", http.StatusAccepted)
+				_, kept := readObservation(t, store)
+				if hub.attempts.Load() != 0 || kept.ProbePhase != proto.SessionDeliveryPrepared ||
+					store.pipelineDocumentForTest(t, observedID).State != assistantwire.RolePipelineNeedsUser {
+					t.Fatalf("new pipeline consumed the old ask: %+v sends=%v", kept, hub.sent())
+				}
+				return
+			}
+			for range 2 {
+				retryObservation(t, fresh(), asked, "Continue", http.StatusOK)
+			}
+			_, settled := readObservation(t, store)
+			sent := hub.sent()
+			if settled.DecisionBlock != "none" || settled.Delivery != "sent" || settled.PipelineResumePending ||
+				len(sent) != 1 || hub.attempts.Load() != 1 || sent[0].ClientMsgID != intent.ProbeID ||
+				sent[0].Device != intent.ProbeMachine || sent[0].SessionID != intent.ProbeSession {
+				t.Fatalf("ordinary answer did not recover once: %+v sends=%v attempts=%d", settled, sent, hub.attempts.Load())
+			}
+		})
+	}
+}
+
 func TestDecisionRecoversUnavailableInitialBlock(t *testing.T) {
 	for _, phase := range []string{"prepared", "delivered", "newer_block"} {
 		t.Run(phase, func(t *testing.T) {

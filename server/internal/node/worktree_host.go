@@ -143,12 +143,11 @@ func (n *Node) worktreePrepare(ctx context.Context, kind, workspace, cwd string)
 		return proto.WorktreePrepare{}, err
 	}
 	return proto.WorktreePrepare{Root: repo.Root(), RepoName: repo.Name(), Branch: repo.Branch(), Path: n.localWorkspace().CheckoutsDir(h, repo.Name()),
-		ChooseParent: h.Kind() == host.Orca, AutomaticName: true}, nil
+		ChooseParent: h.Kind() == host.Orca, AutomaticName: true, WorkspaceReceipts: h.Kind() != host.Orca}, nil
 }
 
 func (n *Node) worktreePrepareBranch(ctx context.Context, in worktreePrepareParams) (proto.WorktreePrepare, error) {
 	prep, err := n.worktreePrepare(ctx, in.Kind, in.WorkspaceID, in.Cwd)
-	prep.WorkspaceReceipts = err == nil
 	if err != nil || in.Branch == "" {
 		return prep, err
 	}

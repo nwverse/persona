@@ -16,6 +16,8 @@ import (
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/larkhost"
+	"github.com/nwverse/persona/server/internal/prompts"
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
 var passWords = acceptlanding.PassPattern
@@ -498,15 +500,28 @@ func (s *Service) decisionNotDelivered(ctx context.Context, id string, askedAt t
 	if err := s.userDecided(ctx, id, askedAt); err != nil {
 		return acceptResult{}, err
 	}
-	s.handUndeliveredDecision(ctx, id, askedAt, choice, decisionNotDeliveredReason(cause, s.botLang(ctx)))
+	if !s.handUndeliveredDecision(ctx, id, askedAt, choice, decisionNotDeliveredReason(cause, s.botLang(ctx))) && refusedWith(cause, proto.CodeAgentStopped) {
+		return acceptResult{}, errAcceptStore
+	}
 	return acceptResult{taken: true, undelivered: cause}, nil
 }
 
 // handUndeliveredDecision tells task id's supervisor to pass on the owner's decision choice on round askedAt, which
 // did not reach the Agent (reason: why).
-func (s *Service) handUndeliveredDecision(ctx context.Context, id string, askedAt time.Time, choice, reason string) {
-	s.signal(superviseSignal{Todo: id, Kind: sigIdle, Key: "undelivered|" + askedAt.UTC().Format(time.RFC3339Nano), Handoff: true,
-		Detail: i18n.T(s.botLang(ctx), "assistant-reports.decision_not_delivered", i18n.Args{"decision": clip(oneLine(choice), 200), "error": reason})})
+func (s *Service) handUndeliveredDecision(ctx context.Context, id string, askedAt time.Time, choice, reason string) bool {
+	g := superviseSignal{Todo: id, Kind: sigIdle, Key: "undelivered|" + askedAt.UTC().Format(time.RFC3339Nano), Handoff: true,
+		Detail: i18n.T(s.botLang(ctx), "assistant-reports.decision_not_delivered", i18n.Args{"decision": clip(oneLine(choice), 200), "error": reason})}
+	// A prior digest may have acknowledged the outbox before the answer
+	// was saved. The in-memory sent map also includes in-flight digests.
+	st := s.store()
+	if st != nil {
+		var history map[string]superviseFingerprint
+		key, hash := digestFingerprint(prompts.SuperviseEntry{}, g)
+		if ok, err := st.Setting(ctx, superviseDedupKey, &history); err == nil && ok && history[key].Key == "" && history[key].Hash == hash {
+			return true
+		}
+	}
+	return s.signalReplacing(nil, g) || st != nil && s.supervisePendingDurably([]superviseSignal{g})
 }
 
 // acceptTry marks task id verified; result.taken is false when already handled, never asked, or asked before the latest

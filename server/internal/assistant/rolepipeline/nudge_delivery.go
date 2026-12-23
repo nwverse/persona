@@ -59,6 +59,26 @@ func pendingAutomaticNudge(p *assistantwire.RolePipeline) bool {
 		(n.Delivery.AwaitingReceipt() || n.Delivery == "")
 }
 
+func nudgeScheduled(n *assistantwire.RolePipelineReceiptNudge) bool {
+	return n != nil && !n.Escalated && (n.Count > 0 || n.Delivery == proto.SessionDeliveryPrepared && n.LastKey != "")
+}
+
+// A late gate means that the RPC never happened. Restore the exact
+// reservation and back off observations without counting another send.
+func deferAutomaticNudge(ctx context.Context, h DeliveryHost, claim *assistantwire.RolePipeline, prepared assistantwire.RolePipelineReceiptNudge, now time.Time) error {
+	_, _, err := updateRound(ctx, h, now, func(cur *assistantwire.RolePipeline) (assistantwire.RolePipelineDecision, bool, error) {
+		if !nudgeSendable(cur) || !nudgeTargetMatches(cur, claim) {
+			return assistantwire.RolePipelineDecision{}, false, ErrConflict
+		}
+		n := prepared
+		n.DeferredChecks = min(n.DeferredChecks+1, receiptNudgeCheckBackoffMax)
+		n.NextAt = now.Add(ReceiptNudgeDelay * time.Duration(n.DeferredChecks))
+		cur.ReceiptNudge, cur.UpdatedAt = &n, now
+		return assistantwire.RolePipelineDecision{}, true, nil
+	})
+	return err
+}
+
 // Keep the attempt, session and delivery state in the CAS. An old timer
 // cannot mark a later retry delivered or send after another caller won.
 func updateAutomaticNudge(ctx context.Context, h DeliveryHost, expected *assistantwire.RolePipeline, now time.Time, status proto.SessionDeliveryState, probe bool) (*assistantwire.RolePipeline, error) {
@@ -80,6 +100,15 @@ func updateAutomaticNudge(ctx context.Context, h DeliveryHost, expected *assista
 			}
 		}
 		switch status {
+		case proto.SessionDeliverySubmitted:
+			if !probe {
+				if n.Attempts == 0 {
+					n.Count++
+				}
+				n.Attempts++
+				n.DeferredChecks, n.LastAt = 0, now
+				n.NextAt = now.Add(ReceiptNudgeDelay * time.Duration(n.Attempts))
+			}
 		case proto.SessionDeliveryDelivered:
 			n.SentAt, n.NextAt = now, now.Add(ReceiptNudgeDelay)
 		case proto.SessionDeliveryRejected:
@@ -94,9 +123,6 @@ func updateAutomaticNudge(ctx context.Context, h DeliveryHost, expected *assista
 // Reconciliation needs no idle session observation. A worker may already
 // be busy with the queued input when the manager restarts.
 func reconcileAutomaticNudge(ctx context.Context, h DeliveryHost, p *assistantwire.RolePipeline, now time.Time) error {
-	if now.Before(p.ReceiptNudge.NextAt) {
-		return nil
-	}
 	cur, err := h.Load(ctx)
 	if err != nil || !nudgeSendable(cur) || !nudgeTargetMatches(cur, p) {
 		return err

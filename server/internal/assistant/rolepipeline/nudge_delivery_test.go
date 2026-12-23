@@ -326,3 +326,99 @@ func TestReceiptNudgeUnknownRequiresGuardedRetryAfterRestart(t *testing.T) {
 		t.Fatalf("unconfirmed retry: %+v calls=%v keys=%v", p.ReceiptNudge, node.methods, node.keys)
 	}
 }
+
+// The initial observation always sees an idle worker. The second read runs
+// after the submission CAS and can discover a different live condition.
+type lateReminderGate struct {
+	*reminderNode
+	mode  string
+	reads int
+}
+
+func (h *lateReminderGate) StageSessions(context.Context, *assistantwire.RolePipeline) ([]proto.Session, bool) {
+	h.reads++
+	ss := idleSession()
+	if h.reads%2 == 0 {
+		switch h.mode {
+		case "working":
+			ss[0].State = proto.StateWorking
+		case "interaction":
+			ss[0].PendingInteractions = 1
+		case "waiting":
+			h.facts.Waiting = true
+		case "unavailable":
+			return nil, false
+		}
+	}
+	return ss, true
+}
+
+func TestReceiptNudgeLateGatesPreserveBudgetUntilPhysicalSend(t *testing.T) {
+	for _, initial := range []string{"first reminder", "second reminder", "guarded retry"} {
+		t.Run(initial, func(t *testing.T) {
+			now := time.Now().UTC().Add(time.Hour)
+			p := stoppedStagePipeline(t, now)
+			spent, attempts := 0, 0
+			if initial != "first reminder" {
+				spent = 1
+				p.ReceiptNudge = &assistantwire.RolePipelineReceiptNudge{StageIndex: 0, Round: 1, MachineID: "box", SessionID: "s1", Count: spent, Max: ReceiptNudgeMax,
+					LastKey: "prior", SentAt: now.Add(-2 * ReceiptNudgeDelay), LastAt: now.Add(-2 * ReceiptNudgeDelay), NextAt: now.Add(-ReceiptNudgeDelay), Delivery: proto.SessionDeliveryDelivered, Attempts: 1}
+				if initial == "guarded retry" {
+					attempts = receiptNudgeAttemptsMax - 1
+					n := p.ReceiptNudge
+					n.Attempts, n.SentAt, n.Delivery, n.RetryUnseen = attempts, time.Time{}, proto.SessionDeliveryNotSent, true
+				}
+			}
+			h := &lateReminderGate{reminderNode: &reminderNode{
+				selfHealHost: &selfHealHost{testCASStore: newTestCASStore(p)},
+				reply:        proto.SessionSendReceipt{OK: true},
+			}}
+			var firstKey string
+			for i, mode := range []string{"working", "unavailable", "interaction", "waiting", "working", "unavailable"} {
+				h.mode, h.facts = mode, TaskFacts{}
+				before, _ := h.load()
+				if err := SelfHealReceiptMissing(t.Context(), h, before, now); err != nil {
+					t.Fatal(err)
+				}
+				h.restart(t)
+				current, _ := h.load()
+				n := current.ReceiptNudge
+				if n == nil || n.Count != spent || n.Attempts != attempts || n.Delivery != proto.SessionDeliveryPrepared || !n.SentAt.IsZero() || n.Escalated ||
+					n.LastKey == "" || len(h.keys) != 0 || h.writes != 0 || h.checks != 0 || current.State != assistantwire.RolePipelineRunning {
+					t.Fatalf("check %d (%s) consumed the RPC budget: reads=%d calls=%v nudge=%+v", i, mode, h.reads, h.keys, n)
+				}
+				if firstKey == "" {
+					firstKey = n.LastKey
+				}
+				next, ok := nextReceiptNudgeAt(current, now)
+				if !ok || n.LastKey != firstKey || n.DeferredChecks != min(i+1, receiptNudgeCheckBackoffMax) || next.Sub(now) != ReceiptNudgeDelay*time.Duration(n.DeferredChecks) {
+					t.Fatalf("check %d lost the reservation or observation backoff: %+v", i, n)
+				}
+				h.facts = TaskFacts{}
+				if err := SelfHealReceiptMissing(t.Context(), h, current, next.Add(-time.Nanosecond)); err != nil {
+					t.Fatal(err)
+				}
+				early, _ := h.load()
+				if early.Revision != current.Revision || len(h.keys) != 0 || h.reads != 2*(i+1) {
+					t.Fatal("early observation bypassed backoff")
+				}
+				now = next
+			}
+			h.mode = ""
+			ready, _ := h.load()
+			if err := SelfHealReceiptMissing(t.Context(), h, ready, now); err != nil {
+				t.Fatal(err)
+			}
+			live, _ := h.load()
+			n := live.ReceiptNudge
+			wantCount, method := spent+1, assistantwire.DeviceSessionSend
+			if initial == "guarded retry" {
+				wantCount, method = spent, proto.MethodSessionSendUnseen
+			}
+			if n.Count != wantCount || n.Attempts != attempts+1 || n.DeferredChecks != 0 || n.Delivery != proto.SessionDeliveryDelivered || !n.SentAt.Equal(now) ||
+				n.Escalated || n.LastKey != firstKey || h.writes != 1 || !slices.Equal(h.keys, []string{firstKey}) || !slices.Equal(h.methods, []string{method}) {
+				t.Fatalf("after gates cleared: sends=%v methods=%v reminder=%+v", h.keys, h.methods, n)
+			}
+		})
+	}
+}

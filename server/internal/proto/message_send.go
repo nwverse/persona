@@ -142,6 +142,7 @@ type SessionSendReceipt struct {
 	Held      bool   `json:"held"`
 	Waits     bool   `json:"waits_on_computer"`
 	Compact   bool   `json:"compact_after_turn"`
+	Compacted bool   `json:"compacted"`
 	Duplicate bool   `json:"duplicate"`
 	Delivered string `json:"delivered"`
 }

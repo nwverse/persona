@@ -11,7 +11,9 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/callerror"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
@@ -26,9 +28,11 @@ type decisionAnswerReceipt struct {
 	ProbeSession          string                     `json:"probe_session,omitempty"`
 	ProbeID               string                     `json:"probe_id,omitempty"`
 	ProbePhase            proto.SessionDeliveryState `json:"probe_phase,omitempty"`
+	Resume                decisionResume             `json:"resume,omitzero"`
 	GuardedRetry          bool                       `json:"guarded_retry,omitempty"`
 	DecisionAskedAt       time.Time                  `json:"decision_asked_at,omitzero"`
 	DecisionBlock         string                     `json:"decision_block,omitempty"`
+	HandbackReason        string                     `json:"handback_reason,omitempty"`
 	PipelineResumePending bool                       `json:"pipeline_resume_pending,omitempty"`
 	ExecutionMode         string                     `json:"execution_mode,omitempty"`
 	SuccessorRuntime      string                     `json:"successor_runtime,omitempty"`
@@ -84,6 +88,10 @@ func (r *decisionAnswerReceipt) WithProbe(ctx context.Context, persist func(prev
 }
 
 func PrepareDecisionProbe(ctx context.Context, machine, session, msgID string) error {
+	return prepareDecisionProbe(ctx, machine, session, msgID, false)
+}
+
+func prepareDecisionProbe(ctx context.Context, machine, session, msgID string, resume bool) error {
 	p, ok := ctx.Value(probeKey{}).(decisionProbe)
 	if !ok {
 		return nil
@@ -93,7 +101,7 @@ func PrepareDecisionProbe(ctx context.Context, machine, session, msgID string) e
 	}
 	r := p.receipt
 	if p.retry {
-		if r.phase() == proto.SessionDeliveryDelivered || r.phase() == proto.SessionDeliveryQueued ||
+		if r.handbackPending() || r.phase() == proto.SessionDeliveryDelivered || r.phase() == proto.SessionDeliveryQueued ||
 			machine != r.ProbeMachine || session != r.ProbeSession || msgID != r.ProbeID {
 			return errors.New("decision relay target changed")
 		}
@@ -101,6 +109,7 @@ func PrepareDecisionProbe(ctx context.Context, machine, session, msgID string) e
 	}
 	intent := *r
 	intent.ProbeMachine, intent.ProbeSession, intent.ProbeID = machine, session, msgID
+	intent.Resume.Required = resume
 	intent.ProbePhase, intent.NeedsReconcile = proto.SessionDeliveryPrepared, true
 	var prior *decisionAnswerReceipt
 	if r.Delivery != Verifying { // a card already committed the answer and its pending receipt together
@@ -114,12 +123,17 @@ func PrepareDecisionProbe(ctx context.Context, machine, session, msgID string) e
 }
 
 // advance persists a copy and only changes the local send after the CAS.
-func (p decisionProbe) advance(phase proto.SessionDeliveryState) error {
+func (p decisionProbe) advance(phase proto.SessionDeliveryState, cause error) error {
 	next := *p.receipt
 	if phase == proto.SessionDeliverySubmitted && p.receipt.phase().AwaitingReceipt() {
 		next.GuardedRetry = true
 	}
 	next.ProbePhase = phase
+	// Commit the handback obligation with the first definitive rejection.
+	// A crash here must never offer this answer to another worker.
+	if rejected, ok := errors.AsType[*rpc.Error](cause); phase == proto.SessionDeliveryRejected && ok && rejected.Code == proto.CodeAgentStopped {
+		next.HandbackReason = rejected.Code
+	}
 	if next.Delivery == "blocked" && phase == proto.SessionDeliverySubmitted {
 		next.Delivery, next.LastError = "pending", ""
 	}
@@ -206,10 +220,32 @@ func (r decisionAnswerReceipt) Rejected() bool {
 	return r.phase() == proto.SessionDeliveryRejected
 }
 
-// Sweepable excludes a terminal refusal until the owner explicitly repeats
-// the answer. It remains an unsettled attempt with the original key.
+// A stopped recipient leaves only a supervisor handback to perform. The
+// delivery transitions to none after the exact ask reaches the outbox.
+func (r decisionAnswerReceipt) handbackPending() bool {
+	return r.Unsettled() && r.Rejected() && r.HandbackReason == proto.CodeAgentStopped
+}
+
+// AfterWriteFailure preserves authoritative stopped evidence even when the
+// store committed but its acknowledgment was lost. Rolling back to submitted
+// could overwrite the handback on the next save of the entire ask book.
+func (r *decisionAnswerReceipt) AfterWriteFailure(prior *DecisionAnswerReceipt) *DecisionAnswerReceipt {
+	if r.handbackPending() {
+		return r
+	}
+	return prior
+}
+
+func (r decisionAnswerReceipt) HandbackCause(lang i18n.Lang) error {
+	if !r.handbackPending() {
+		return nil
+	}
+	return &rpc.Error{Code: r.HandbackReason, Message: i18n.T(lang, "rpc-errors.agent_stopped")}
+}
+
+// Sweepable excludes owner-actionable refusals such as an open dialog.
 func (r *decisionAnswerReceipt) Sweepable() bool {
-	return r.Unsettled() && r.phase() != proto.SessionDeliveryRejected
+	return r.Unsettled() && (!r.Rejected() || r.handbackPending())
 }
 
 // SameAttempt guards every intermediate write, including binding a previously
@@ -218,7 +254,7 @@ func (r *decisionAnswerReceipt) SameAttempt(prev *DecisionAnswerReceipt) bool {
 	if r == nil || prev == nil {
 		return r == prev
 	}
-	if !r.DecisionAskedAt.Equal(prev.DecisionAskedAt) || r.GuardedRetry != prev.GuardedRetry ||
+	if !r.DecisionAskedAt.Equal(prev.DecisionAskedAt) || r.GuardedRetry != prev.GuardedRetry || r.HandbackReason != prev.HandbackReason || r.Resume != prev.Resume ||
 		r.Choice != prev.Choice || r.Delivery != prev.Delivery || r.DecisionBlock != prev.DecisionBlock ||
 		r.PipelineResumePending != prev.PipelineResumePending || r.ProbeID != prev.ProbeID || r.ProbePhase != prev.ProbePhase ||
 		r.ProbeMachine != prev.ProbeMachine || r.ProbeSession != prev.ProbeSession || !r.UpdatedAt.Equal(prev.UpdatedAt) {
@@ -254,6 +290,36 @@ func (r *decisionAnswerReceipt) AnsweredAt(now time.Time) time.Time {
 		return r.Observed.CreatedAt
 	}
 	return now
+}
+
+// RecordedDelivery updates a committed card and selects the matching message
+// for the owner. A refusal or handback never authorizes stage continuation.
+func RecordedDelivery[T ~string](prior, next *DecisionAnswerReceipt, at time.Time, agent, recorded T) T {
+	next.UpdatedAt = at
+	next.PipelineResumePending = next.Delivery == "sent" && next.Attestation == nil &&
+		(prior.PipelineResumePending || prior.Delivery != "sent")
+	switch next.Delivery {
+	case "sent":
+		return agent
+	case "none", "blocked":
+		return recorded
+	}
+	return ""
+}
+
+// ObservedChoice keeps a supervisor handback visible as recorded even when
+// the owner chose the recommended option. Only a direct answer that reached
+// the worker can be displayed as delivered free text.
+func ObservedChoice[T ~string](r DecisionAnswerReceipt, recommended string, agent, recorded T) (string, T) {
+	switch {
+	case r.Delivery == "none":
+		return r.Choice, recorded
+	case r.Answer == "":
+		return r.Choice, agent
+	case r.Answer == recommended:
+		return "", ""
+	}
+	return r.Answer, ""
 }
 
 func (r *decisionAnswerReceipt) Settled(at time.Time) *decisionAnswerReceipt {
@@ -341,6 +407,9 @@ func (r *decisionAnswerReceipt) ConfirmLegacy(ctx context.Context, machine, sess
 // A prepared receipt is itself proof of no submission. The node legitimately
 // has no record of a send interrupted before the submission transition.
 func (r decisionAnswerReceipt) Observation(ctx context.Context, call func(context.Context, string, string, any, any) error) (confirmed, retry bool) {
+	if r.handbackPending() {
+		return false, false
+	}
 	if !r.NeedsReconcile {
 		return r.ProbeMachine == "" && r.ProbeSession == "" && r.ProbeID == "" && r.ProbePhase == "", false
 	}
@@ -391,7 +460,7 @@ func (r *decisionAnswerReceipt) Confirm(persist func(previous, next *DecisionAns
 	if !r.NeedsReconcile || r.phase() == proto.SessionDeliveryDelivered {
 		return nil
 	}
-	return (decisionProbe{receipt: r, persist: persist}).advance(proto.SessionDeliveryDelivered)
+	return (decisionProbe{receipt: r, persist: persist}).advance(proto.SessionDeliveryDelivered, nil)
 }
 
 // OriginalTarget restricts a prepared retry to the worker still linked to the task.
@@ -409,22 +478,36 @@ func (r decisionAnswerReceipt) OriginalTarget(agents []proto.Session) (proto.Ses
 func SendTaskMessage(ctx context.Context, machine, method string, params map[string]any,
 	call func(context.Context, string, string, any, any) error, afterWrite func(string, error) error,
 ) error {
+	return SendTaskMessageWithReceipt(ctx, machine, method, params, nil, call, afterWrite)
+}
+
+func SendTaskMessageWithReceipt(ctx context.Context, machine, method string, params map[string]any, reply *proto.SessionSendReceipt,
+	call func(context.Context, string, string, any, any) error, afterWrite func(string, error) error,
+) error {
 	p, ok := ctx.Value(probeKey{}).(decisionProbe)
 	if !ok {
-		return call(ctx, machine, method, params, nil)
+		if reply == nil {
+			return call(ctx, machine, method, params, nil)
+		}
+		return call(ctx, machine, method, params, reply)
+	}
+	if p.receipt.Resume.Required && !p.receipt.Resume.Ready {
+		return afterWrite(method, errors.New("the original session resume awaits confirmation"))
 	}
 	wireMethod := method
 	if p.receipt.GuardedRetry || p.receipt.phase().AwaitingReceipt() {
 		// Have the node verify the same proof again at the write boundary.
 		wireMethod = proto.MethodSessionSendUnseen
 	}
-	if err := p.advance(proto.SessionDeliverySubmitted); err != nil {
+	if err := p.advance(proto.SessionDeliverySubmitted, nil); err != nil {
 		return err
 	}
-	var reply proto.SessionSendReceipt
-	err := call(ctx, machine, wireMethod, params, &reply)
-	phase := callerror.SessionDelivery(reply, err)
-	if saveErr := p.advance(phase); saveErr != nil {
+	if reply == nil {
+		reply = new(proto.SessionSendReceipt)
+	}
+	err := call(ctx, machine, wireMethod, params, reply)
+	phase := callerror.SessionDelivery(*reply, err)
+	if saveErr := p.advance(phase, err); saveErr != nil {
 		return afterWrite(method, errors.Join(err, saveErr))
 	}
 	if phase == proto.SessionDeliveryDelivered {

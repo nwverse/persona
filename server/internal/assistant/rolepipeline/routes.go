@@ -2,10 +2,13 @@ package rolepipeline
 
 import (
 	"context"
+	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/apierr"
@@ -13,10 +16,13 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/requestrole"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/i18n"
-	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 const rolePipelineBodyMost = 64 << 10
+
+// A cancel key is stored verbatim, including in the reopen ledger. Reject
+// invalid Unicode rather than replacing it with another caller's key.
+const cancelKeyBytes = 4096
 
 // RouteHost is the manager side of the collaboration pipeline routes. The root package implements these narrow
 // operations with its Service; the route bodies stay in this component.
@@ -299,8 +305,8 @@ func RegisterRoutes(s RouteHost, sanitizeDevice func(string) string) {
 			return
 		}
 		var in struct {
-			ExpectedRevision int64  `json:"expected_revision"`
-			IdempotencyKey   string `json:"idempotency_key"`
+			ExpectedRevision int64           `json:"expected_revision"`
+			IdempotencyKey   json.RawMessage `json:"idempotency_key"`
 		}
 		if r.ContentLength != 0 {
 			if err := decodeRoleBody(w, r, &in); err != nil && !errors.Is(err, io.EOF) {
@@ -308,41 +314,32 @@ func RegisterRoutes(s RouteHost, sanitizeDevice func(string) string) {
 				return
 			}
 		}
+		var key string
+		if raw := in.IdempotencyKey; len(raw) > 0 && (raw[0] != '"' || jsonv2.Unmarshal(raw, &key) != nil ||
+			len(key) > cancelKeyBytes || strings.IndexByte(key, 0) >= 0) {
+			badRequest(w, r)
+			return
+		}
 		if err := s.EnsureTodosLoaded(ctx); err != nil {
 			writeError(w, r, err)
 			return
 		}
-		id := r.PathValue("id")
-		lang := s.Lang(ctx)
-		key := textfmt.Clip(textfmt.OneLine(in.IdempotencyKey), 200)
-		var saved *assistantwire.RolePipeline
-		var original time.Time
-		var replayed bool
-		for attempt := 0; attempt < 6; attempt++ {
-			now := time.Now()
-			p, err := s.Load(ctx, id)
-			if err != nil {
-				writeError(w, r, err)
-				return
-			}
-			if p == nil {
-				writeError(w, r, ErrNotFound)
-				return
-			}
-			if attempt == 0 {
-				original = p.CreatedAt
-			} else if !p.CreatedAt.Equal(original) {
-				writeError(w, r, ErrConflict)
-				return
-			}
-			if !p.ArchivedAt.IsZero() {
-				writeError(w, r, actionNotAllowedErr(lang))
-				return
-			}
-			if key != "" && p.State == assistantwire.RolePipelineCancelled && p.CancelKey == key {
-				saved, replayed = p, true
-				break
-			}
+		id, lang, now := r.PathValue("id"), s.Lang(ctx), time.Now()
+		p, err := s.Load(ctx, id)
+		if err != nil {
+			writeError(w, r, err)
+			return
+		}
+		if p == nil {
+			writeError(w, r, ErrNotFound)
+			return
+		}
+		if !p.ArchivedAt.IsZero() {
+			writeError(w, r, actionNotAllowedErr(lang))
+			return
+		}
+		saved, replayed := p, key != "" && p.State == assistantwire.RolePipelineCancelled && p.CancelKey == key
+		if !replayed {
 			if key != "" && p.CancelReceipts[key] {
 				writePipelineResponse(w, r, s, assistantwire.RolePipelineResponse{Pipeline: p, Replayed: true}, now)
 				return
@@ -368,28 +365,28 @@ func RegisterRoutes(s RouteHost, sanitizeDevice func(string) string) {
 			next.HandedOffToSupervisor, next.HandoffPriorState, next.HandoffNote, next.Supervisor, next.HandoffNotifiedAt = false, "", "", "", time.Time{}
 			next.UpdatedAt = now
 			saved, err = s.Save(ctx, next, p.Revision, now)
-			if errors.Is(err, ErrConflict) {
-				if key != "" {
-					if cur, lerr := s.Load(ctx, id); lerr == nil && cur != nil && cur.CreatedAt.Equal(original) && cur.ArchivedAt.IsZero() && cur.State == assistantwire.RolePipelineCancelled && cur.CancelKey == key {
-						saved, replayed = cur, true
-						break
+			// A task may close and reopen at the same stage and generation.
+			// Never rebase a destructive write onto a later revision. Only a
+			// verified replay can turn a conflict into a successful response.
+			if errors.Is(err, ErrConflict) && key != "" {
+				cur, readErr := s.Load(ctx, id)
+				if readErr == nil && cur != nil && cur.TodoID == p.TodoID && cur.CreatedAt.Equal(p.CreatedAt) && cur.ArchivedAt.IsZero() {
+					if cur.CancelReceipts[key] {
+						writePipelineResponse(w, r, s, assistantwire.RolePipelineResponse{Pipeline: cur, Replayed: true}, now)
+						return
+					}
+					if cur.State == assistantwire.RolePipelineCancelled && cur.CancelKey == key && sameParallelRound(p, cur) {
+						saved, replayed, err = cur, true, nil
 					}
 				}
-				if in.ExpectedRevision != 0 {
-					writeError(w, r, staleRevisionErr(lang))
-					return
-				}
-				continue
+			}
+			if errors.Is(err, ErrConflict) && in.ExpectedRevision != 0 {
+				err = staleRevisionErr(lang)
 			}
 			if err != nil {
 				writeError(w, r, err)
 				return
 			}
-			break
-		}
-		if saved == nil {
-			writeError(w, r, ErrConflict)
-			return
 		}
 		var releaseErr error
 		if len(saved.RetiredSeats) > 0 {

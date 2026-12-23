@@ -113,7 +113,7 @@ func (*retryWorkspaceHost) Kind() string { return host.Herdr }
 func (h *retryWorkspaceHost) CreateSpace(context.Context, string, string) (*host.Created, error) {
 	h.calls++
 	if h.calls == 1 {
-		return nil, errors.New("terminal unavailable")
+		return nil, host.Mark(errors.New("terminal unavailable"), host.ErrNotDelivered)
 	}
 	return &host.Created{SpaceID: "opened", SlotID: "tab"}, nil
 }
@@ -199,5 +199,75 @@ func TestAgentWorktreeReceiptRejectsUnkeyedReplacement(t *testing.T) {
 		if result.Path != "" || !errors.As(err, &refusal) || refusal.Code != proto.CodeWorktreePathTaken {
 			t.Fatalf("reserve=%v: adopted the manual checkout: %+v, %v", reserve, result, err)
 		}
+	}
+}
+
+func TestAgentWorktreeReceiptRejectsCaseAliasReplacement(t *testing.T) {
+	testCheckoutAliasReplacement(t, "Checkout", "checkout")
+}
+
+func TestAgentWorktreeReceiptRejectsUnicodeAliasReplacement(t *testing.T) {
+	t.Run("normalization", func(t *testing.T) { testCheckoutAliasReplacement(t, "caf\u00e9", "cafe\u0301") })
+	t.Run("full-fold", func(t *testing.T) { testCheckoutAliasReplacement(t, "name\u00df", "namess") })
+	t.Run("final-sigma", func(t *testing.T) { testCheckoutAliasReplacement(t, "name\u03c2", "name\u03c3") })
+}
+
+func testCheckoutAliasReplacement(t *testing.T, spelling, alternate string) {
+	for _, mode := range []string{"keyed", "unkeyed"} {
+		t.Run(mode, func(t *testing.T) {
+			home, source := workspaceTemp(t), workspaceRemote(t, "main")
+			in := WorktreeCreateParams{Cwd: source, Branch: "stage", Path: filepath.Join(home, spelling), ForAgent: true, WorkspaceKey: "first"}
+			call := func(req WorktreeCreateParams, create checkoutStep) (proto.WorktreeCreateResult, error) {
+				n := New(&State{}, home, home, nil, false, testHost{})
+				return n.CreateWorktreeOnce(t.Context(), req, true, create)
+			}
+			stop := errors.New("interrupted after reservation")
+			_, err := call(in, func() (proto.WorktreeCreateResult, error) { return proto.WorktreeCreateResult{}, stop })
+			if !errors.Is(err, stop) {
+				t.Fatal(err)
+			}
+			other := in
+			other.Path, other.WorkspaceKey = filepath.Join(home, alternate), "second"
+			if mode == "unkeyed" {
+				other.WorkspaceKey = ""
+			}
+			if checkoutAlias(in.Path) != checkoutAlias(other.Path) {
+				t.Fatal("before creation, both spellings must take the same lock")
+			}
+			original, err := os.Stat(in.Path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			alias, err := os.Stat(other.Path)
+			if errors.Is(err, os.ErrNotExist) {
+				t.Skip("temporary volume treats these as different directories")
+			}
+			if err != nil || !os.SameFile(original, alias) {
+				t.Fatalf("alias did not resolve to the reserved inode: %v", err)
+			}
+			creates := 0
+			result, err := call(other, func() (proto.WorktreeCreateResult, error) {
+				creates++
+				workspaceGit(t, source, "worktree", "add", "-b", other.Branch, "--", other.Path)
+				return proto.WorktreeCreateResult{Path: other.Path, Branch: other.Branch, WorkspaceID: "second"}, nil
+			})
+			if err != nil || result.WorkspaceID != "second" {
+				t.Fatalf("alias creation: %+v, %v", result, err)
+			}
+			repeat := func() (proto.WorktreeCreateResult, error) {
+				t.Fatal("repeated physical creation")
+				return proto.WorktreeCreateResult{}, nil
+			}
+			got, err := call(in, repeat)
+			var conflict *rpc.Error
+			if got.Path != "" || !errors.As(err, &conflict) || conflict.Code != proto.CodeWorktreePathTaken || creates != 1 {
+				t.Fatalf("first key adopted alias checkout: %+v, err=%v, creates=%d", got, err, creates)
+			}
+			if mode == "keyed" {
+				if replay, err := call(other, repeat); err != nil || replay != result {
+					t.Fatalf("creator lost receipt: %+v, %v", replay, err)
+				}
+			}
+		})
 	}
 }

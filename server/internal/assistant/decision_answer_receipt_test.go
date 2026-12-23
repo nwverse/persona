@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -163,6 +164,81 @@ func TestRecordedDecisionUnknownKeepsReceiptAndRetryIsIdempotent(t *testing.T) {
 		t.Fatalf("sent replay: %d %s", third.Code, third.Body)
 	}
 	assertDecisionRecorded(t, s, database, todo.ID, a)
+}
+
+type interruptedRejection struct {
+	database *db.DB
+	stopped  atomic.Bool
+}
+
+// Lose the acknowledgment of the first rejection write. The original
+// manager must stop here, before it can hand the answer to its supervisor.
+func (st *interruptedRejection) PutAcceptanceSettings(ctx context.Context, asks, outside any) error {
+	if err := st.database.PutAcceptanceSettings(ctx, asks, outside); err != nil {
+		return err
+	}
+	for _, a := range asks.(map[string]*acceptAsk) {
+		if a != nil && a.Answer != nil && a.Answer.Rejected() && st.stopped.CompareAndSwap(false, true) {
+			return errors.New("interrupted after rejection commit")
+		}
+	}
+	return nil
+}
+
+func TestRecordedStoppedDecisionRestartHandsBackOnce(t *testing.T) {
+	st := &interruptedRejection{database: todoTestDB(t)}
+	s, f, todo := newDecisionAnswerServiceOn(t, overrideDB(st.database, st))
+	askRyokanDecision(t, s, f, todo.ID)
+	a := askOf(s, todo.ID)
+	agentAtWork(f, todo)
+	s.stopSuperviseTimers()
+	var attempts atomic.Int32
+	refuse := func(string, json.RawMessage) (any, error) {
+		attempts.Add(1)
+		return nil, &rpc.Error{Code: proto.CodeAgentStopped, Message: "the worker stopped"}
+	}
+	f.answerNode(DeviceSessionSend, refuse)
+	f.answerNode(proto.MethodSessionSendUnseen, refuse)
+	if out := answerAsk(s, todo.ID, map[string]string{}); out.Code != http.StatusAccepted || !st.stopped.Load() {
+		t.Fatalf("interruption: HTTP %d %s", out.Code, out.Body)
+	}
+	if slices.ContainsFunc(pendingFor(s, todo.ID), func(g superviseSignal) bool { return g.Handoff }) {
+		t.Fatal("the first manager handed back the answer after the interrupted commit")
+	}
+	restarted := newServiceOn(t, f, st.database)
+	restarted.stopSuperviseTimers()
+	setSettings(t, restarted, func(v *Settings) { v.Main = "conv1" })
+	if _, err := restarted.acceptAskLocked(todo.ID); err != nil {
+		t.Fatal(err)
+	}
+	intent := askOf(restarted, todo.ID).Answer
+	if intent == nil || !intent.Sweepable() || intent.HandbackReason != proto.CodeAgentStopped ||
+		!intent.DecisionAskedAt.Equal(a.AskedAt) || intent.ProbeID == "" || intent.PipelineResumePending {
+		t.Fatalf("missing original handback: %+v", intent)
+	}
+	restarted.replayPendingDecisionAnswers(t.Context(), 0)
+	waitFor(t, "stopped recipient handed back", func() bool {
+		return askOf(restarted, todo.ID).Answer.Delivery == decisionAnswerNone
+	})
+	for range 2 {
+		restarted.replayPendingDecisionAnswers(t.Context(), 0)
+		wakeRound(restarted)
+	}
+	again := newServiceOn(t, f, st.database)
+	again.stopSuperviseTimers()
+	setSettings(t, again, func(v *Settings) { v.Main = "conv1" })
+	again.replayPendingDecisionAnswers(t.Context(), 0)
+	wakeRound(again)
+	receipt := askOf(again, todo.ID).Answer
+	handoffs := 0
+	for _, send := range assistantSendsTo(f, "conv1") {
+		if text, _ := send["text"].(string); strings.Contains(text, "signal="+sigIdle) && strings.Contains(text, a.Recommend) {
+			handoffs++
+		}
+	}
+	if receipt.Delivery != decisionAnswerNone || receipt.PipelineResumePending || receipt.Sweepable() || handoffs != 1 || attempts.Load() != 1 {
+		t.Fatalf("handbacks=%d agent calls=%d receipt=%+v supervisor=%v", handoffs, attempts.Load(), receipt, assistantSendsTo(f, "conv1"))
+	}
 }
 
 func TestRecordedDecisionRecoveryAfterRestart(t *testing.T) {
@@ -415,5 +491,121 @@ func TestRecordedDecisionEchoWithoutALiveAgentKeepsTheReceiptPending(t *testing.
 	}
 	if got := len(sentToAgent(f)); got != sent {
 		t.Fatalf("an unanswerable echo sent the answer anyway: %d -> %d sends", sent, got)
+	}
+}
+
+type interruptedDecisionResume struct {
+	database *db.DB
+	fail     string
+	cut      atomic.Bool
+}
+
+func (st *interruptedDecisionResume) PutAcceptanceSettings(ctx context.Context, asks, outside any) error {
+	for _, a := range asks.(map[string]*acceptAsk) {
+		if a != nil && a.Answer != nil && a.Answer.Resume.Ready &&
+			(st.fail == "wake" || st.fail == "queue" && a.Answer.ProbePhase == proto.SessionDeliveryQueued) && st.cut.CompareAndSwap(false, true) {
+			return errors.New("interrupted before saving the resume or queue receipt")
+		}
+	}
+	return st.database.PutAcceptanceSettings(ctx, asks, outside)
+}
+
+func TestRecordedStoppedDecisionConfirmsDeliveryAfterRestart(t *testing.T) {
+	for _, fault := range []string{"none", "queue", "wake"} {
+		t.Run(fault, func(t *testing.T) {
+			ctx, database := t.Context(), todoTestDB(t)
+			store := &interruptedDecisionResume{database: database, fail: fault}
+			s, f, todo := newDecisionAnswerServiceOn(t, overrideDB(database, store))
+			askRyokanDecision(t, s, f, todo.ID)
+			enablePipeline(t, s, nil)
+			p := saveTestPipeline(t, s, todo, []assistantwire.RolePipelineStage{{Role: "@dev", Prompt: "Continue the work"}})
+			link := todo.Agents[0]
+			now := time.Now().UTC()
+			rolepipeline.BindStageSession(p, assistantwire.RolePipelineStageSession{StageIndex: 0, MachineID: assistantwire.RolePipelineMachineID(link.MachineID), SessionID: assistantwire.RolePipelineSessionID(link.SessionID)}, now)
+			p.State, p.BlockedAt = assistantwire.RolePipelineNeedsUser, now
+			if _, err := s.saveRolePipeline(ctx, p, p.Revision, now); err != nil {
+				t.Fatal(err)
+			}
+			f.setSessions(link.MachineID, stoppedBoxAgent(link.SessionID))
+			var wakes, sends, echoes atomic.Int32
+			var seen atomic.Bool
+			var original atomic.Pointer[string]
+			f.answerNodeLoopback(DeviceSessionStart, func(machine string, raw json.RawMessage) (any, error) {
+				var in map[string]any
+				if json.Unmarshal(raw, &in) != nil || machine != link.MachineID || in["resume_session_id"] != link.SessionID || in["prompt"] != nil || in["client_msg_id"] != nil {
+					t.Errorf("wake must only resume the original session: %s %s", machine, raw)
+				}
+				wakes.Add(1)
+				c := boxAgent(link.SessionID)
+				c.Status, c.State = proto.StatusWorking, proto.StateWorking
+				f.setSessions(link.MachineID, c)
+				return map[string]any{"session": c}, nil
+			})
+			f.answerNode(DeviceSessionSend, func(machine string, raw json.RawMessage) (any, error) {
+				var in proto.SessionEchoParams
+				if json.Unmarshal(raw, &in) != nil || machine != link.MachineID || string(in.SessionID) != link.SessionID || in.ClientMsgID == "" || wakes.Load() != 1 {
+					t.Errorf("answer must follow the original wake under its own key: %s %s", machine, raw)
+				}
+				key := string(in.ClientMsgID)
+				original.CompareAndSwap(nil, &key)
+				sends.Add(1)
+				return proto.SessionSendReceipt{OK: true, Queued: true}, nil
+			})
+			f.answerNode(proto.MethodSessionSendUnseen, func(string, json.RawMessage) (any, error) {
+				t.Error("a device-owned answer was resent")
+				sends.Add(1)
+				return nil, errors.New("unexpected guarded send")
+			})
+			f.answerNode(proto.MethodSessionEchoStatus, func(machine string, raw json.RawMessage) (any, error) {
+				var in proto.SessionEchoParams
+				if key := original.Load(); json.Unmarshal(raw, &in) != nil || key == nil || string(in.ClientMsgID) != *key || machine != link.MachineID || string(in.SessionID) != link.SessionID {
+					t.Errorf("echo must use the exact original answer key: %s %s", machine, raw)
+				}
+				echoes.Add(1)
+				if seen.Load() {
+					return proto.SessionEchoStatus{State: proto.EchoSeen}, nil
+				}
+				return proto.SessionEchoStatus{State: proto.EchoUnknown}, nil
+			})
+			if out := answerAsk(s, todo.ID, map[string]string{}); out.Code != http.StatusAccepted || wakes.Load() != 1 || store.cut.Load() != (fault != "none") || (sends.Load() == 0) != (fault == "wake") {
+				t.Fatalf("first attempt: HTTP %d %s, wakes=%d sends=%d cut=%v", out.Code, out.Body, wakes.Load(), sends.Load(), store.cut.Load())
+			}
+			restarted := newServiceOn(t, f, database)
+			setCollaborationRoles(t, restarted, true)
+			for range 2 {
+				out := answerAsk(restarted, todo.ID, map[string]string{})
+				if out.Code != http.StatusAccepted || wakes.Load() != 1 || sends.Load() != 1 || mustRolePipeline(t, restarted, todo.ID).State != assistantwire.RolePipelineNeedsUser {
+					t.Fatalf("pending replay: HTTP %d %s, wakes=%d sends=%d", out.Code, out.Body, wakes.Load(), sends.Load())
+				}
+			}
+			seen.Store(true)
+			for range 2 {
+				if out := answerAsk(restarted, todo.ID, map[string]string{}); out.Code != http.StatusOK {
+					t.Fatalf("confirmed replay: HTTP %d %s", out.Code, out.Body)
+				}
+			}
+			if r := askOf(restarted, todo.ID).Answer; r == nil || r.Delivery != decisionAnswerSent || r.PipelineResumePending || wakes.Load() != 1 || sends.Load() != 1 || echoes.Load() < 2 || mustRolePipeline(t, restarted, todo.ID).State != assistantwire.RolePipelineRunning {
+				t.Fatalf("confirmation did not settle one delivery: %+v, wakes=%d sends=%d echoes=%d", r, wakes.Load(), sends.Load(), echoes.Load())
+			}
+		})
+	}
+}
+
+func TestRecordedFreeTextDecisionResumeRefusalDoesNotStartSuccessor(t *testing.T) {
+	s, f, todo, _, a := recordedDecisionFixture(t)
+	sid := todo.Agents[0].SessionID
+	f.setSessions("box", stoppedBoxAgent(sid))
+	f.answerNode(DeviceSessionStart, func(_ string, raw json.RawMessage) (any, error) {
+		var in map[string]any
+		if json.Unmarshal(raw, &in) != nil || in["resume_session_id"] != sid || in["prompt"] != nil {
+			t.Errorf("another session was started: %s", raw)
+		}
+		return nil, &rpc.Error{Code: "resume_not_allowed", Message: "the original session cannot be opened"}
+	})
+	before, sends := len(startCalls(f)), len(sentToAgent(f))
+	out := answerTodoAsk(s, todo.ID, decisionReceiptKey(a.AskedAt), `{"text":"Use the smaller rollout"}`)
+	got := askOf(s, todo.ID).Answer
+	if out.Code != http.StatusOK || got == nil || got.Delivery != decisionAnswerNone || len(startCalls(f)) != before+1 || len(sentToAgent(f)) != sends || len(todoNow(s, todo.ID).Agents) != 1 {
+		t.Fatalf("refused text did not hand back without starting a successor: HTTP %d %s, receipt=%+v, starts=%v", out.Code, out.Body, got, startCalls(f)[before:])
 	}
 }

@@ -81,23 +81,11 @@ func Load(ctx context.Context, h PipelineStoreHost, todoID string) (*assistantwi
 	if p := h.Cached(todoID); p != nil {
 		return p, nil
 	}
-	st := h.Store()
-	if st == nil {
-		return nil, nil
-	}
-	row, err := st.TodoRolePipeline(ctx, todoID)
-	if errors.Is(err, db.ErrTodoRolePipelineNotFound) {
-		return nil, nil
-	}
-	if err != nil {
+	p, err := loadStoredPipeline(ctx, h.Store(), todoID)
+	if err != nil || p == nil {
 		return nil, err
 	}
-	var p assistantwire.RolePipeline
-	if err := json.Unmarshal(row.Pipeline, &p); err != nil {
-		return nil, err
-	}
-	p.Revision = row.Revision
-	return cacheLoaded(ctx, h, todoID, &p), nil
+	return cacheLoaded(ctx, h, todoID, p), nil
 }
 
 // A concurrent writer may have published a newer row, and scheduling can settle overdue seats synchronously.
@@ -120,7 +108,12 @@ func LoadReadOnly(ctx context.Context, h PipelineStoreHost, todoID string) (*ass
 	if p := h.Cached(todoID); p != nil {
 		return p, nil
 	}
-	st := h.Store()
+	return loadStoredPipeline(ctx, h.Store(), todoID)
+}
+
+// loadStoredPipeline bypasses the manager cache. Callers that require a
+// confirmed absence must supply a live store and check the returned error.
+func loadStoredPipeline(ctx context.Context, st PipelineStore, todoID string) (*assistantwire.RolePipeline, error) {
 	if st == nil {
 		return nil, nil
 	}
@@ -130,6 +123,9 @@ func LoadReadOnly(ctx context.Context, h PipelineStoreHost, todoID string) (*ass
 	}
 	if err != nil {
 		return nil, err
+	}
+	if row == nil {
+		return nil, errors.New("pipeline read returned neither a row nor a not-found result")
 	}
 	var p assistantwire.RolePipeline
 	if err := json.Unmarshal(row.Pipeline, &p); err != nil {

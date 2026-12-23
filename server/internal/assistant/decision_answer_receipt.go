@@ -309,12 +309,9 @@ func (s *Service) recordedDeliveryFailure(ctx context.Context, id string, askedA
 		if err != nil {
 			return acceptResult{}, err
 		}
-		receipt.Delivery = decisionAnswerNone
+		receipt.Delivery, receipt.NeedsReconcile = decisionAnswerNone, false
 		receipt.LastError = decisionNotDeliveredReason(result.undelivered, s.botLang(ctx))
-		if err := s.updateDecisionAnswerDelivery(ctx, id, askedAt, receipt); err != nil {
-			return acceptResult{}, err
-		}
-		return result, nil
+		return result, s.updateDecisionAnswerDelivery(ctx, id, askedAt, receipt)
 	}
 	// A coded terminal refusal stays actionable. It does not auto-retry behind the owner's back: after the terminal is
 	// free, repeating this same round resumes the already-recorded answer with the same client message id.
@@ -383,8 +380,14 @@ func (s *Service) reconcileDecisionAnswer(ctx context.Context, id string, a *acc
 	if r.Delivery != agentdelivery.Verifying && !r.NeedsReconcile && r.ProbeID == "" {
 		return s.deliverDecisionAnswerOnce(ctx, id, a.AskedAt)
 	}
-	if r.Delivery == agentdelivery.Verifying && !r.ValidFor(id, decisionReceiptKey(a.AskedAt)) {
+	if !r.MatchesAsk(a.AskedAt) || r.Delivery == agentdelivery.Verifying && !r.ValidFor(id, decisionReceiptKey(a.AskedAt)) {
 		return acceptResult{}, errAskStale
+	}
+	if cause := r.HandbackCause(s.botLang(ctx)); cause != nil {
+		if r.Observed != nil {
+			return s.finishObservedDecision(ctx, id, a, r, cause)
+		}
+		return s.recordedDeliveryFailure(ctx, id, a.AskedAt, r, cause)
 	}
 	t, ok := s.todoNow(id)
 	if ok && r.NeedsReconcile && r.ProbeID == "" {
@@ -409,7 +412,6 @@ func (s *Service) reconcileDecisionAnswer(ctx context.Context, id string, a *acc
 }
 
 func (s *Service) updateDecisionAnswerDelivery(ctx context.Context, id string, askedAt time.Time, receipt decisionAnswerReceipt) error {
-	receipt.UpdatedAt = time.Now().UTC()
 	b := &s.accept
 	b.mu.Lock()
 	if !s.loadAcceptLocked(ctx) {
@@ -422,18 +424,9 @@ func (s *Service) updateDecisionAnswerDelivery(ctx context.Context, id string, a
 		return nil
 	}
 	prior := *cur
-	receipt.PipelineResumePending = receipt.Delivery == decisionAnswerSent && receipt.Attestation == nil &&
-		(cur.Answer.PipelineResumePending || cur.Answer.Delivery != decisionAnswerSent)
 	settled := cur.Answer.Delivery == decisionAnswerPending // a write may have been answered pending: tell the hub (#25289)
+	cur.TextDelivery = agentdelivery.RecordedDelivery(cur.Answer, &receipt, time.Now().UTC(), decisionTextAgent, decisionTextRecorded)
 	cur.Answer = &receipt
-	switch receipt.Delivery {
-	case decisionAnswerSent:
-		cur.TextDelivery = decisionTextAgent
-	case decisionAnswerNone, decisionAnswerBlocked:
-		cur.TextDelivery = decisionTextRecorded
-	default:
-		cur.TextDelivery = ""
-	}
 	if err := s.saveAcceptErrLocked(ctx); err != nil {
 		*cur = prior
 		b.mu.Unlock()
@@ -513,7 +506,7 @@ func (s *Service) writeDecisionIntent(ctx context.Context, id string, at time.Ti
 	prior := cur.Answer
 	cur.Answer = next
 	if err := s.saveAcceptErrLocked(ctx); err != nil {
-		cur.Answer = prior
+		cur.Answer = next.AfterWriteFailure(prior)
 		return fmt.Errorf("%w: %w", errAcceptStore, err)
 	}
 	return nil
@@ -568,6 +561,30 @@ func (s *Service) submitDecision(ctx context.Context, t Todo, a *acceptAsk, r de
 	var err error
 	if r.ProbeID == "" {
 		item, err = s.routeToTaskAs(send, t.Origin, t.ID, r.RelayText, relay, r.Answer, guard)
+	} else if r.Resume.Required {
+		agents, reached := s.taskAgentsReached(ctx, t)
+		ownerCtx := withOwnerDecisionAnswer(send)
+		live, last := liveTaskAgents(agents)
+		live, _ = ownerAnswerSendableAgents(ownerCtx, live, last, relay, guard)
+		worker, available := r.OriginalTarget(live)
+		if !reached || !s.bindDecision(ctx, t.ID, a, &r, true) {
+			return decisionAnswerResult(a), nil
+		}
+		if available {
+			if err := agentdelivery.ObserveDecisionResume(ownerCtx); err != nil {
+				return acceptResult{}, err
+			}
+			item, err = s.sendToTaskAgent(ownerCtx, t.Origin, t.ID, worker, r.RelayText, relay, r.Answer, guard)
+		} else if original, ok := r.OriginalTarget(agents); ok && !r.Resume.Submitted {
+			owner, _ := ownerAnswerContext(ownerCtx)
+			owner.relay, owner.answer = relay, r.Answer
+			item, _, err = s.resumeForOwnerAnswer(ownerCtx, t, original, r.RelayText, guard, owner)
+			if answerResumeCanTakeOver(err) {
+				err = agentUnavailable("assistant-tasks.route_agents_stopped")
+			}
+		} else {
+			return decisionAnswerResult(a), nil
+		}
 	} else {
 		live, _ := filterTaskRouteAgents(s.taskAgents(ctx, t), true)
 		worker, ok := r.OriginalTarget(live)
@@ -620,12 +637,7 @@ func (s *Service) finishObservedDecision(ctx context.Context, id string, a *acce
 	} else if err := s.userDecided(ctx, id, a.AskedAt); err != nil {
 		return acceptResult{}, err
 	}
-	chosen, delivery := r.Answer, decisionTextDelivery("")
-	if chosen == "" {
-		chosen, delivery = r.Choice, decisionTextAgent
-	} else if chosen == a.Recommend {
-		chosen = ""
-	}
+	chosen, delivery := agentdelivery.ObservedChoice(r, a.Recommend, decisionTextAgent, decisionTextRecorded)
 	if err := s.endAskWithTextDelivery(ctx, id, a.AskedAt, "", chosen, delivery, &r); err != nil {
 		return acceptResult{}, err
 	}
