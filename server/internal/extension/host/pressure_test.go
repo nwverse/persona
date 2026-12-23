@@ -1,0 +1,51 @@
+package host
+
+import (
+	"context"
+	"encoding/json"
+	"testing"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/extension"
+	"github.com/nwverse/persona/server/internal/extension/hostpressure"
+	"github.com/nwverse/persona/server/internal/rpc"
+)
+
+// host.pressure is the host's own answer: an extension with no scope at all gets it, and the spec's Handle (where
+// extmgr checks scopes) never sees the call.
+func TestHostPressureNeedsNoScope(t *testing.T) {
+	s := spec(t, "rpc")
+	s.Startup = true
+	reached := make(chan string, 4)
+	s.Handle = func(_ context.Context, method string, _ json.RawMessage) (any, error) {
+		reached <- method
+		return nil, &rpc.Error{Code: extension.CodePermissionDenied, Message: "no scope"}
+	}
+	p := running(t, s)
+
+	var got hostpressure.Snapshot
+	if err := p.Call(context.Background(), "demo.pressure", nil, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Tier != hostpressure.TierL0 || len(got.Reasons) != 1 || got.Reasons[0] != hostpressure.ReasonSamplerUnavailable {
+		t.Fatalf("without a sampler: %+v", got)
+	}
+
+	sampler := hostpressure.NewSampler(hostpressure.Sources{
+		Foreground: func() (hostpressure.Foreground, bool) { return hostpressure.Foreground{DBWaiting: 1}, true },
+	})
+	want := sampler.Sample(time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC))
+	defer hostpressure.Install(sampler)()
+	got = hostpressure.Snapshot{}
+	if err := p.Call(context.Background(), "demo.pressure", nil, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Tier != hostpressure.TierL2 || got.SampledAtUnixMS != want.SampledAtUnixMS || got.Reasons[0] != hostpressure.ReasonDBForegroundWait {
+		t.Fatalf("installed sampler: got %+v, want %+v", got, want)
+	}
+	select {
+	case m := <-reached:
+		t.Fatalf("host.pressure reached the spec's Handle (%s)", m)
+	default:
+	}
+}

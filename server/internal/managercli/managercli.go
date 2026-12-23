@@ -17,6 +17,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/bus"
 	"github.com/nwverse/persona/server/internal/clitext"
+	"github.com/nwverse/persona/server/internal/extension/hostpressure"
 	"github.com/nwverse/persona/server/internal/extmgr"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
@@ -67,6 +68,12 @@ func Assistant(ctx context.Context, build update.Build, args []string, stdin io.
 	// A soft memory limit from the container's, and snapshots of where the memory went past a threshold
 	// (docs/operations/profiling.md "Memory guard"): a runaway manager no longer takes its extensions down first.
 	memguard.Start(ctx, "assistant", filepath.Join(identity.HomeDir(), "logs", "diagnostics"), log.Printf)
+	// One graded reading of how busy this machine's foreground is, for background work that steps aside: the
+	// extensions' host.pressure and the runtime directory's snapshot file (docs/extensions/extensions.md, "Host
+	// pressure: host.pressure").
+	pressure := hostpressure.Start(ctx, hostpressure.Options{RuntimeDir: identity.HomeDir(),
+		Override: identity.Getenv(hostpressure.EnvSnapshot), Logf: log.Printf})
+	defer pressure.Stop()
 	// OTLP export when the environment or hub.json's "telemetry" names a Collector (internal/telemetry); the computers'
 	// names are added once the extensions' manager knows them (extmgr.Manager.Run).
 	defer telemetry.Start("persona-manager", build.Version, telemetry.HubBlock(identity.HomeDir()), nil, log.Printf).Stop()
@@ -98,6 +105,7 @@ func Assistant(ctx context.Context, build update.Build, args []string, stdin io.
 	}
 	err := runAssistantMain(ctx, build, stdin)
 	if errors.Is(err, bus.ErrSuperseded) {
+		pressure.Stop() // a standby must not replace the snapshot the newer connection's sampler writes
 		log.Printf("assistant: superseded by a newer bus connection; standing by until stopped")
 		select {
 		case <-ctx.Done():
