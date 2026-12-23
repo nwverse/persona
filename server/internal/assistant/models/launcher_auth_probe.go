@@ -25,6 +25,7 @@ const (
 var (
 	nativeAuthWait       = 1500 * time.Millisecond
 	nativeAuthRPCTimeout = 5 * time.Second
+	nativeAuthWaitHook   func()
 )
 
 type nativeAuthKey struct {
@@ -149,6 +150,9 @@ func (c *Component) probeNativeLauncherAuth(ctx context.Context, d assistantwire
 	}
 	b.mu.Unlock()
 
+	if nativeAuthWaitHook != nil {
+		nativeAuthWaitHook()
+	}
 	timer := time.NewTimer(nativeAuthWait)
 	defer timer.Stop()
 	select {

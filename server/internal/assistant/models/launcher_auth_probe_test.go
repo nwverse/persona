@@ -10,7 +10,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -244,42 +243,57 @@ func TestNativeClaudeAuthSingleFlightConcurrencyAndTimeoutFailOpen(t *testing.T)
 	}
 
 	// 1. Concurrent callers for the same profile share one single-flight probe.
-	synctest.Test(t, func(t *testing.T) {
-		s, f := launcherHealthHubL2(t)
-		var probes atomic.Int32
-		release := make(chan struct{})
-		f.answerNode(assistantwire.DeviceClaudeAuthStatus, func(string, json.RawMessage) (any, error) {
-			probes.Add(1)
-			<-release
-			return proto.ClaudeAuthStatus{State: proto.ClaudeNotLoggedIn}, nil
-		})
-
-		const workers = 8
-		var wg sync.WaitGroup
-		leftCounts := make([]int, workers)
-		for i := range workers {
-			wg.Add(1)
-			go func(idx int) {
-				defer wg.Done()
-				_, left := s.WithHealthForPurpose(ctx, dev, "assistant", list, "", false)
-				leftCounts[idx] = len(left)
-			}(i)
+	s, f := launcherHealthHubL2(t)
+	const workers = 8
+	var probes atomic.Int32
+	started := make(chan struct{}, 1)
+	waiting := make(chan struct{}, workers)
+	release := make(chan struct{})
+	origHook := nativeAuthWaitHook
+	nativeAuthWaitHook = func() { waiting <- struct{}{} }
+	t.Cleanup(func() { nativeAuthWaitHook = origHook })
+	f.answerNode(assistantwire.DeviceClaudeAuthStatus, func(string, json.RawMessage) (any, error) {
+		probes.Add(1)
+		select {
+		case started <- struct{}{}:
+		default:
 		}
-		synctest.Wait()
-		if probes.Load() != 1 {
-			t.Fatalf("single-flight probes while blocked = %d, want 1", probes.Load())
-		}
-		close(release)
-		wg.Wait()
-		if probes.Load() != 1 {
-			t.Fatalf("single-flight probes = %d, want 1", probes.Load())
-		}
-		for i, n := range leftCounts {
-			if n != 1 {
-				t.Fatalf("worker %d left count = %d, want 1", i, n)
-			}
-		}
+		// serviceHost.deviceCall holds f.mu while invoking nodeAnswer; release it while waiting so concurrent
+		// callers can reach Canonical/ResolveModel without deadlocking on the test host mutex.
+		f.mu.Unlock()
+		<-release
+		f.mu.Lock()
+		return proto.ClaudeAuthStatus{State: proto.ClaudeNotLoggedIn}, nil
 	})
+
+	var wg sync.WaitGroup
+	leftCounts := make([]int, workers)
+	for i := range workers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			_, left := s.WithHealthForPurpose(ctx, dev, "assistant", list, "", false)
+			leftCounts[idx] = len(left)
+		}(i)
+	}
+	<-started
+	for range workers {
+		<-waiting
+	}
+	if probes.Load() != 1 {
+		t.Fatalf("single-flight probes while all workers waiting = %d, want 1", probes.Load())
+	}
+	close(release)
+	wg.Wait()
+	if probes.Load() != 1 {
+		t.Fatalf("single-flight probes = %d, want 1", probes.Load())
+	}
+	for i, n := range leftCounts {
+		if n != 1 {
+			t.Fatalf("worker %d left count = %d, want 1", i, n)
+		}
+	}
+	nativeAuthWaitHook = origHook
 
 	// 2. A slow probe exceeding nativeAuthWait fails open without blocking the picker.
 	origWait := nativeAuthWait
@@ -290,7 +304,9 @@ func TestNativeClaudeAuthSingleFlightConcurrencyAndTimeoutFailOpen(t *testing.T)
 	slowRelease := make(chan struct{})
 	t.Cleanup(func() { close(slowRelease) })
 	fSlow.answerNode(assistantwire.DeviceClaudeAuthStatus, func(string, json.RawMessage) (any, error) {
+		fSlow.mu.Unlock()
 		<-slowRelease
+		fSlow.mu.Lock()
 		return proto.ClaudeAuthStatus{State: proto.ClaudeNotLoggedIn}, nil
 	})
 	shown, left := sSlow.WithHealthForPurpose(ctx, dev, "assistant", list, "", false)
