@@ -13,7 +13,7 @@ export function launchedTaskID(text: string): string | undefined {
 
 // What each result launched, kept with the item: a chat asks again for all of its results on every item that comes in.
 const launches = new WeakMap<Item, string | null>();
-function launchedBy(it: Item): string | undefined {
+export function launchedBy(it: Item): string | undefined {
   let task = launches.get(it);
   if (task === undefined) launches.set(it, task = launchedTaskID(it.text ?? "") ?? null);
   return task ?? undefined;

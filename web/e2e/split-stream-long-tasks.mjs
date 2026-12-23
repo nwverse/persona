@@ -130,6 +130,22 @@ if (process.env.PROFILE) { await cdp.send("Profiler.enable"); await cdp.send("Pr
 const zero = await page.evaluate(() => performance.now());
 const started = Date.now();
 let stop = false, n = 0, back = null;
+// Read as it goes: a page that has stopped answering still leaves the minutes before it.
+let seen = null, answered = true;
+const read = async () => {
+  const now = await Promise.race([page.evaluate((zero) => ({ tasks: window.__tasks.map(([at, ms]) => [at - zero, ms]).filter(([at]) => at >= 0), keys: window.__keys.map(([at, ms]) => [at - zero, ms]).filter(([at]) => at >= 0), heap: performance.memory?.usedJSHeapSize, nodes: document.getElementsByTagName("*").length }), zero).catch(() => null), new Promise((done) => setTimeout(() => done(null), 50_000))]);
+  answered = !!now;
+  if (now) seen = now;
+};
+const reading = (async () => {
+  for (let k = 1; !stop; k++) {
+    while (!stop && Date.now() < started + k * 30_000) await new Promise((done) => setTimeout(done, 200));
+    if (stop || back?.away) continue;
+    await read();
+    const from = (k - 1) * 30_000, half = (seen?.tasks ?? []).filter(([at]) => at >= from && at < from + 30_000).map(([, ms]) => ms);
+    console.log(`${k * 30} s: ${answered ? `${half.length} long tasks, longest ${Math.max(0, ...half)} ms, ${half.reduce((x, y) => x + y, 0)} ms in all; ${Math.round((seen.heap ?? 0) / 1e6)} MB; ${seen.nodes} elements` : "the page does not answer"}`);
+  }
+})();
 const streaming = (async () => {
   for (; !stop; n++) {
     for (const c of chats) beat(c, n);
@@ -153,10 +169,10 @@ if (AWAY) {
 }
 await new Promise((done) => setTimeout(done, Math.max(0, started + SECS * 1000 - Date.now())));
 stop = true;
-await Promise.all([streaming, typing]);
+await Promise.all([streaming, typing, reading]);
 if (process.env.PROFILE) writeFileSync(process.env.PROFILE, JSON.stringify((await cdp.send("Profiler.stop")).profile));
 await Promise.race([page.screenshot({ path: join(output, "after.png"), timeout: 20_000 }).catch(() => {}), new Promise((done) => setTimeout(done, 21_000))]);
-const seen = await Promise.race([page.evaluate((zero) => ({ tasks: window.__tasks.map(([at, ms]) => [at - zero, ms]).filter(([at]) => at >= 0), keys: window.__keys.map(([at, ms]) => [at - zero, ms]).filter(([at]) => at >= 0), heap: performance.memory?.usedJSHeapSize }), zero), new Promise((done) => setTimeout(() => done(null), 60_000))]);
+await read();
 const minutes = [];
 for (const [at, ms] of seen?.tasks ?? []) { const m = (minutes[Math.floor(at / 60_000)] ??= { count: 0, longest: 0, total: 0 }); m.count++; m.total += ms; m.longest = Math.max(m.longest, ms); }
 const pick = (values, f) => { const v = [...values].sort((a, b) => a - b); return v.length ? v[Math.min(v.length - 1, Math.floor(f * v.length))] : 0; };
@@ -164,8 +180,9 @@ const keys = (seen?.keys ?? []).map(([, ms]) => ms);
 const all = (seen?.tasks ?? []).map(([, ms]) => ms);
 const afterBack = back?.at ? seen.tasks.filter(([at]) => at >= back.at - 200 && at < back.at + 10_000).map(([, ms]) => ms) : undefined;
 const result = { origin, panes: PANES, items: ITEMS, secs: SECS, slow: SLOW, beats: n, longest: Math.max(0, ...all), perMinute: Array.from(minutes, (m) => m ?? { count: 0, longest: 0, total: 0 }), keyDelay: { p50: pick(keys, 0.5), p95: pick(keys, 0.95), max: Math.max(0, ...keys), count: keys.length }, afterBack: afterBack && { longest: Math.max(0, ...afterBack), total: afterBack.reduce((a, b) => a + b, 0) }, heapMB: Math.round((seen?.heap ?? 0) / 1e6), errors };
-result.status = seen && !errors.length && result.longest <= LIMIT_MS ? "pass" : "fail";
+result.answered = answered;
+result.status = answered && !errors.length && result.longest <= LIMIT_MS ? "pass" : "fail";
 writeFileSync(join(output, "results.json"), JSON.stringify(result, null, 2) + "\n");
-console.log(`${result.status.toUpperCase()} split-stream-long-tasks: longest ${result.longest} ms; per minute ${result.perMinute.map((m) => `${m.count}×/${m.longest}/${Math.round(m.total / 1000)}s`).join(" ")}; key ${result.keyDelay.p50}/${result.keyDelay.p95}/${result.keyDelay.max} ms; heap ${result.heapMB} MB${result.afterBack ? `; after ${AWAY} s away ${result.afterBack.longest} ms, ${result.afterBack.total} ms in 10 s` : ""}${errors.length ? `; ${errors.length} errors: ${errors[0]}` : ""}`);
+console.log(`${result.status.toUpperCase()} split-stream-long-tasks: ${answered ? "" : "the page stopped answering; until then "}longest ${result.longest} ms; per minute ${result.perMinute.map((m) => `${m.count}×/${m.longest}/${Math.round(m.total / 1000)}s`).join(" ")}; key ${result.keyDelay.p50}/${result.keyDelay.p95}/${result.keyDelay.max} ms; heap ${result.heapMB} MB${result.afterBack ? `; after ${AWAY} s away ${result.afterBack.longest} ms, ${result.afterBack.total} ms in 10 s` : ""}${errors.length ? `; ${errors.length} errors: ${errors[0]}` : ""}`);
 await browser.close();
 process.exitCode = result.status === "pass" ? 0 : 1;
