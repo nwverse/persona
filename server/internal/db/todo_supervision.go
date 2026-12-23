@@ -21,6 +21,9 @@ var ErrTodoRepositoryRevision = errors.New("todo repository links changed during
 // ErrTodoDeliveryChanged means the stage or completion contract changed after verification.
 var ErrTodoDeliveryChanged = errors.New("todo delivery changed during verification; retry the review")
 
+// ErrTodoCoveredByInvalid means a review's covered_by target is missing, closed, cancelled or failed.
+var ErrTodoCoveredByInvalid = errors.New("covered_by target is not an open task")
+
 const TodoStagesKey = "assistant.todo_stages"
 
 type TodoReviewStage struct {
@@ -452,6 +455,17 @@ func reviewDoneTodo(ctx context.Context, tx pgx.Tx, id, reason string, accepted 
 	if err := checkProjectionWriter(ctx, tx); err != nil {
 		return nil, false, err
 	}
+	coveredBy := strings.TrimSpace(expected.CoveredBy)
+	var coveredTarget *TodoRow
+	if coveredBy != "" {
+		if coveredBy == id {
+			return nil, false, fmt.Errorf("%w: task %q cannot cover itself", ErrTodoCoveredByInvalid, coveredBy)
+		}
+		var err error
+		if coveredTarget, err = lockReviewTodos(ctx, tx, id, coveredBy); err != nil {
+			return nil, false, err
+		}
+	}
 	cur, edit, err := lockTodoStateEdit(ctx, tx, id, machine)
 	if err != nil {
 		return nil, false, err
@@ -465,13 +479,13 @@ func reviewDoneTodo(ctx context.Context, tx pgx.Tx, id, reason string, accepted 
 	if expected.RepoRevision != nil && edit.record.RepoRevision != *expected.RepoRevision {
 		return nil, false, ErrTodoRepositoryRevision
 	}
-	if err := expected.checkDelivery(ctx, tx, id); err != nil {
-		return nil, false, err
-	}
 	if expected.CheckTx != nil {
 		if err := expected.CheckTx(ctx, reviewTxReads{tx}); err != nil {
 			return nil, false, err
 		}
+	}
+	if err := expected.checkDelivery(ctx, tx, id); err != nil {
+		return nil, false, err
 	}
 	if edit.completed() || cur.Kind == KindConcern {
 		if ledger != nil {
@@ -481,6 +495,11 @@ func reviewDoneTodo(ctx context.Context, tx pgx.Tx, id, reason string, accepted 
 			err = putTodoRolePipelineTx(ctx, tx, id, expected.Pipeline)
 		}
 		return nil, false, err
+	}
+	if coveredBy != "" {
+		if err := reviewCoveredByTargetError(coveredTarget, coveredBy); err != nil {
+			return nil, false, err
+		}
 	}
 	if expected.OwnerPassAt != nil {
 		// Acceptance belongs to the round that asked for it. Closing and reopening
@@ -519,16 +538,51 @@ func reviewDoneTodo(ctx context.Context, tx pgx.Tx, id, reason string, accepted 
 	if err := writeTodoCompletion(ctx, tx, cur, edit, by, reason, at, ledger); err != nil {
 		return nil, false, err
 	}
-	if target := strings.TrimSpace(expected.CoveredBy); target != "" {
-		if _, err := tx.Exec(ctx, `UPDATE todos SET covered_by = $2 WHERE id = $1`, id, target); err != nil {
+	if coveredBy != "" {
+		if _, err := tx.Exec(ctx, `UPDATE todos SET covered_by = $2 WHERE id = $1`, id, coveredBy); err != nil {
 			return nil, false, err
 		}
-		cur.CoveredBy = target
+		cur.CoveredBy = coveredBy
 	}
 	if err := putTodoRolePipelineTx(ctx, tx, id, expected.Pipeline); err != nil {
 		return nil, false, err
 	}
 	return cur, true, nil
+}
+
+// lockReviewTodos locks the reviewed source and its covered_by target in ID order, so two
+// concurrent reviews cannot deadlock on each other's rows. The target is locked before any
+// closure or edge write, so a target closed by another transaction rolls the whole commit back.
+func lockReviewTodos(ctx context.Context, tx pgx.Tx, sourceID, targetID string) (*TodoRow, error) {
+	ids := []string{sourceID, targetID}
+	slices.Sort(ids)
+	var target *TodoRow
+	for _, id := range ids {
+		if _, err := lockTodoAppointmentTx(ctx, tx, id); err != nil {
+			return nil, err
+		}
+		row, err := getTodo(ctx, tx, id, true)
+		if err != nil {
+			if id == targetID && errors.Is(err, ErrTodoNotFound) {
+				return nil, fmt.Errorf("%w: task %q does not exist", ErrTodoCoveredByInvalid, targetID)
+			}
+			return nil, err
+		}
+		if id == targetID {
+			target = row
+		}
+	}
+	return target, nil
+}
+
+func reviewCoveredByTargetError(target *TodoRow, targetID string) error {
+	if target == nil {
+		return fmt.Errorf("%w: task %q does not exist", ErrTodoCoveredByInvalid, targetID)
+	}
+	if target.DoneAt != nil || target.DoneBy == DoneByCancelled || target.StartError != "" {
+		return fmt.Errorf("%w: task %q is already closed", ErrTodoCoveredByInvalid, targetID)
+	}
+	return nil
 }
 
 // LinkTodoReviewer records the independent reviewer of a supervised task's change (#2173) on its todo: source

@@ -2,6 +2,7 @@ package acceptgap
 
 import (
 	"slices"
+	"strings"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
@@ -31,6 +32,8 @@ func (g Gap) CheckIndex() int { return g.checkIndex }
 
 // Source names the structured field that produced the gap for refusal diagnostics.
 func (g Gap) Source() string { return g.source }
+
+func (g Gap) closeout() bool { return g.source == "Closeout Missing" || g.source == "Closeout Waiting" }
 
 // CriterionGap returns the gap for an explicitly unmet review check. Met: true check evidence
 // wording is advisory only and never creates a gap here.
@@ -84,7 +87,8 @@ type Disposition struct {
 	followUpTitle string
 	followUp      []string
 	followUpKnown bool
-	coveredBy     bool
+	coveredByID   string
+	coveredBy     []string
 	doneWhen      []string
 }
 
@@ -101,9 +105,12 @@ func (d Disposition) WithFollowUp(title, notes string, criteria ...string) Dispo
 	return d
 }
 
-// WithCoveredBy records an open task that carries the remaining work as an explicit disposition.
-func (d Disposition) WithCoveredBy(id string) Disposition {
-	d.coveredBy = id != ""
+// WithCoveredBy records an open task that carries the remaining work as an explicit disposition,
+// together with the carrier's own title, notes and done_when criteria so each gap is checked
+// against the work that task actually carries.
+func (d Disposition) WithCoveredBy(id, title, notes string, criteria ...string) Disposition {
+	d.coveredByID = strings.TrimSpace(id)
+	d.coveredBy = FollowUpParts(title, notes, criteria...)
 	return d
 }
 
@@ -120,16 +127,79 @@ func (d Disposition) FollowUpID() string { return d.followUpID }
 func (d Disposition) FollowUpKnown() bool { return d.followUpKnown }
 
 // Covers reports whether the disposition names gap through deferred scope, linked follow-up text
-// or a registered covered-by task.
+// or a registered covered-by task. A covered-by carrier or linked follow-up only covers a
+// structured Closeout gap when the carrier's own scope carries that item; a scope match alone
+// never lets an unrelated task absorb the gap.
 func (d Disposition) Covers(gap Gap) bool {
-	if d.coveredBy {
+	if d.coveredByID != "" && d.coveredByCovers(gap) {
 		return true
+	}
+	if gap.closeout() {
+		return d.closeoutFollowUpCovers(gap)
 	}
 	parts := d.followUp
 	if !d.followUpKnown {
 		parts = nil
 	}
 	return CoversWithTitle(d.scope, d.followUpID, d.followUpTitle, parts, gap.text, gap.criterion)
+}
+
+func (d Disposition) coveredByCovers(gap Gap) bool {
+	if d.coveredByID == "" || len(d.coveredBy) == 0 {
+		return false
+	}
+	return gapMentionedBy(d.coveredBy, gap.text) || gap.criterion != "" && gapMentionedBy(d.coveredBy, gap.criterion)
+}
+
+func (d Disposition) closeoutFollowUpCovers(gap Gap) bool {
+	if d.followUpID == "" || strings.TrimSpace(d.scope) == "" || !d.followUpKnown || len(d.followUp) == 0 {
+		return false
+	}
+	if !gapMentionedBy(d.followUp, gap.text) {
+		return false
+	}
+	scopeParts := ScopeParts(d.scope)
+	if gapMentionedBy(scopeParts, gap.text) {
+		return true
+	}
+	if title := strings.TrimSpace(d.followUpTitle); title != "" && correspondsAny(scopeParts, title) {
+		return true
+	}
+	for _, part := range d.followUp {
+		if gapMentionedBy(scopeParts, part) && Correspond(gap.text, part) {
+			return true
+		}
+	}
+	return false
+}
+
+func gapMentionedBy(parts []string, target string) bool {
+	for _, part := range parts {
+		if Mentions(part, target) || Correspond(part, target) {
+			return true
+		}
+	}
+	return false
+}
+
+// AcceptedGapCheck holds the Closeout gaps read at pre-check so the write boundary can
+// re-validate them against refreshed follow-up text.
+type AcceptedGapCheck struct {
+	gaps    []Gap
+	checked bool
+}
+
+// NewAcceptedGapCheck binds the read Closeout gaps for write-boundary revalidation.
+func NewAcceptedGapCheck(gaps []Gap) AcceptedGapCheck {
+	return AcceptedGapCheck{gaps: gaps, checked: true}
+}
+
+// Recheck re-validates the captured Closeout gaps against refreshed disposition text.
+func (g AcceptedGapCheck) Recheck(checks []assistantwire.ReviewCheck, note, reason string, d Disposition, match func(text, gap string) bool) error {
+	if !g.checked {
+		return nil
+	}
+	return AcceptedGapError(checks, g.gaps, note, reason, d, match)
 }
 
 // AcceptedGapError refuses a bare accepted while an explicit unmet criterion or a structured

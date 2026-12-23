@@ -74,10 +74,26 @@ func TestCloseoutGapGatingDispositions(t *testing.T) {
 		}
 	})
 
-	t.Run("covered-by task settles closeout gap", func(t *testing.T) {
-		d := NewDisposition(doneWhen, "", "").WithCoveredBy("todo_carrier")
+	t.Run("covered-by task settles closeout gap only when carrier covers it", func(t *testing.T) {
+		d := NewDisposition(doneWhen, "", "").WithCoveredBy("todo_carrier", "Complete production validation", "Production validation on a real release cluster")
 		if err := AcceptedGapError(checks, CloseoutGaps("Production validation", ""), "Carried by open task", "", d, match); err != nil {
 			t.Fatalf("covered-by disposition did not settle closeout gap: %v", err)
+		}
+		unrelated := NewDisposition(doneWhen, "", "").WithCoveredBy("todo_docs", "Update README documentation", "Documentation polish")
+		if err := AcceptedGapError(checks, CloseoutGaps("Production validation", ""), "Carried by open task", "", unrelated, match); err == nil {
+			t.Fatal("unrelated covered-by carrier must not settle closeout gap")
+		}
+		unknown := NewDisposition(doneWhen, "", "").WithCoveredBy("todo_carrier", "", "")
+		if err := AcceptedGapError(checks, CloseoutGaps("Production validation", ""), "Carried by open task", "", unknown, match); err == nil {
+			t.Fatal("covered-by without carrier text must fail closed")
+		}
+	})
+
+	t.Run("scope-only linked follow-up cannot hide closeout gap behind unrelated carrier", func(t *testing.T) {
+		d := NewDisposition(doneWhen, "Complete production validation", "todo_follow").
+			WithFollowUp("Update README documentation", "Documentation polish")
+		if err := AcceptedGapError(checks, CloseoutGaps("Production validation", ""), "Split to follow-up", "", d, match); err == nil {
+			t.Fatal("unrelated follow-up carrier must not settle closeout gap")
 		}
 	})
 

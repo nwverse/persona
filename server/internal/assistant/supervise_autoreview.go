@@ -59,39 +59,36 @@ const reviewerBy = "reviewer"
 
 // AutoReview is one independent review run, as the ledger keeps it and the apps get it.
 type AutoReview struct {
-	ID                  string                          `json:"id"` // rv_<hex>: the reviewer's todo_agents via
-	State               string                          `json:"state"`
-	Work                string                          `json:"work"`
-	Round               int                             `json:"round"`
-	Judged              string                          `json:"judged,omitempty"`
-	MachineID           string                          `json:"machine_id"`
-	Cwd                 string                          `json:"cwd"`
-	RepoRoot            string                          `json:"repo_root,omitempty"`
-	OtherRepos          []string                        `json:"other_repos,omitempty"`
-	SessionID           string                          `json:"session_id,omitempty"`
-	Worktree            string                          `json:"worktree,omitempty"`
-	Launcher            string                          `json:"launcher,omitempty"`
-	Model               string                          `json:"model,omitempty"`
-	Effort              string                          `json:"effort,omitempty"`
-	WorkerLauncher      string                          `json:"worker_launcher,omitempty"`
-	WorkerModel         string                          `json:"worker_model,omitempty"`
-	SameModelWarning    bool                            `json:"same_model_warning,omitempty"`
-	StartedAt           time.Time                       `json:"started_at"`
-	DeadlineAt          time.Time                       `json:"deadline_at,omitzero"`
-	EndedAt             *time.Time                      `json:"ended_at,omitempty"`
-	Outcome             assistantwire.AutoReviewOutcome `json:"outcome,omitempty"`
-	Findings            string                          `json:"findings,omitempty"`
-	Count               int                             `json:"count"`
-	Blocking            int                             `json:"blocking"`
-	ReworkRound         int                             `json:"rework_round,omitempty"`
-	ReworkStartedAt     time.Time                       `json:"rework_started_at,omitzero"`
-	ReworkDispatchedAt  time.Time                       `json:"rework_dispatched_at,omitzero"`
-	ReworkTargetSession string                          `json:"rework_target_session,omitempty"`
-	ReworkTargetMachine string                          `json:"rework_target_machine,omitempty"`
-	Turns               int                             `json:"turns,omitempty"`
-	ToolCalls           int                             `json:"tool_calls,omitempty"`
-	DedupJoined         bool                            `json:"dedup_joined,omitempty"`
-	Error               string                          `json:"error,omitempty"`
+	ID               string                          `json:"id"` // rv_<hex>: the reviewer's todo_agents via
+	State            string                          `json:"state"`
+	Work             string                          `json:"work"`
+	Round            int                             `json:"round"`
+	Judged           string                          `json:"judged,omitempty"`
+	MachineID        string                          `json:"machine_id"`
+	Cwd              string                          `json:"cwd"`
+	RepoRoot         string                          `json:"repo_root,omitempty"`
+	OtherRepos       []string                        `json:"other_repos,omitempty"`
+	SessionID        string                          `json:"session_id,omitempty"`
+	Worktree         string                          `json:"worktree,omitempty"`
+	Launcher         string                          `json:"launcher,omitempty"`
+	Model            string                          `json:"model,omitempty"`
+	Effort           string                          `json:"effort,omitempty"`
+	WorkerLauncher   string                          `json:"worker_launcher,omitempty"`
+	WorkerModel      string                          `json:"worker_model,omitempty"`
+	SameModelWarning bool                            `json:"same_model_warning,omitempty"`
+	StartedAt        time.Time                       `json:"started_at"`
+	DeadlineAt       time.Time                       `json:"deadline_at,omitzero"`
+	EndedAt          *time.Time                      `json:"ended_at,omitempty"`
+	Outcome          assistantwire.AutoReviewOutcome `json:"outcome,omitempty"`
+	Findings         string                          `json:"findings,omitempty"`
+	Count            int                             `json:"count"`
+	Blocking         int                             `json:"blocking"`
+	ReworkRound      int                             `json:"rework_round,omitempty"`
+	assistantwire.ReworkState
+	Turns       int    `json:"turns,omitempty"`
+	ToolCalls   int    `json:"tool_calls,omitempty"`
+	DedupJoined bool   `json:"dedup_joined,omitempty"`
+	Error       string `json:"error,omitempty"`
 
 	workerSessionID string
 }
@@ -379,7 +376,7 @@ func (s *Service) runAutoReview(ctx context.Context, todoID string, run AutoRevi
 	err = s.call(qctx, run.MachineID, "worktree.snapshot", map[string]any{"cwd": repoRoot, "name_hint": t.Title}, &snap)
 	cancel()
 	if err != nil || snap.Path == "" {
-		why := codereview.WhyNoCopy + errText(err)
+		why := codereview.WhyNoCopy + codereview.ErrText(err)
 		failStart("", why, assistantwire.AutoReviewOutcomeFailed)
 		s.endAutoReview(ctx, todoID, run.ID, reviewEnd{failed: why})
 		return
@@ -523,13 +520,6 @@ func (s *Service) readyAutoReviewState(ctx context.Context, todoID string, run A
 	}
 	t, ok = s.runningAutoReview(todoID, run.ID)
 	return t, worker, list, ok && t.DoneAt == nil
-}
-
-func errText(err error) string {
-	if err == nil {
-		return "the node made none"
-	}
-	return err.Error()
 }
 
 // updateAutoReview changes run id of todo id while it runs; false when it no longer does (ended, replaced, no ledger).
@@ -751,7 +741,12 @@ func (s *Service) sendAutoReviewRework(ctx context.Context, t Todo, worker proto
 	sctx, cancel := s.tasks.turns.judging.Detach(ctx, 90*time.Second)
 	defer cancel()
 	var skip string
-	_, err := s.sendTaskInputTo(sctx, t, worker, text, false, nil, func(ctx context.Context) error {
+	confirm := func(cctx context.Context, c proto.Session) {
+		s.updateReviewRework(cctx, t.ID, func(v *Supervision, a *AutoReview) bool {
+			return currentRework(v) && codereview.ConfirmReworkDispatch(&a.ReworkState, time.Now().UTC(), c.SessionID, c.MachineID)
+		})
+	}
+	_, err := s.sendTaskInputTo(codereview.WithReworkDelivered(sctx, confirm), t, worker, text, false, nil, true, func(ctx context.Context) error {
 		current, ok := s.todoNow(t.ID)
 		if !ok || !currentRework(current.Supervision) || !s.taskWorkCurrent(t.ID, work) {
 			return db.ErrTodoSupervisionChanged
@@ -764,6 +759,20 @@ func (s *Service) sendAutoReviewRework(ctx context.Context, t Todo, worker proto
 		}
 		if skip != "" {
 			return errors.New(skip)
+		}
+		marked := false
+		_, _, perr := s.updateSupervisionGuarded(ctx, t.ID, func(cur Todo) bool { return cur.DoneAt == nil }, func(v *Supervision) bool {
+			if !currentRework(v) || !codereview.BeginReworkDispatch(&v.AutoReview.ReworkState, time.Now().UTC(), worker.SessionID, worker.MachineID) {
+				return false
+			}
+			marked = true
+			return true
+		})
+		if perr != nil {
+			return perr
+		}
+		if !marked {
+			return db.ErrTodoSupervisionChanged
 		}
 		return nil
 	})
@@ -781,6 +790,7 @@ func (s *Service) sendAutoReviewRework(ctx context.Context, t Todo, worker proto
 			v.State, v.Waits, v.ResumedAt = reviewPending, nil, nil
 			v.Round, v.StalledReworkRounds, v.Reviews = before.Round, before.StalledReworkRounds, before.Reviews
 			v.AutoReview.Error = reason
+			codereview.CancelReworkDispatch(&v.AutoReview.ReworkState)
 			if before.AutoReview != nil {
 				v.AutoReview.ReworkRound = before.AutoReview.ReworkRound
 			}
@@ -802,16 +812,6 @@ func (s *Service) sendAutoReviewRework(ctx context.Context, t Todo, worker proto
 	}
 	if err != nil {
 		return
-	}
-	dispatchedAt := time.Now().UTC()
-	if _, _, derr := s.updateSupervisionGuarded(ctx, t.ID, func(cur Todo) bool { return cur.DoneAt == nil }, func(v *Supervision) bool {
-		if !currentRework(v) || !v.AutoReview.ReworkDispatchedAt.IsZero() {
-			return false
-		}
-		v.AutoReview.ReworkDispatchedAt, v.AutoReview.ReworkTargetSession, v.AutoReview.ReworkTargetMachine = dispatchedAt, worker.SessionID, worker.MachineID
-		return true
-	}); derr != nil {
-		s.logf("task %s: record review rework dispatch: %v", t.ID, derr)
 	}
 }
 
@@ -898,21 +898,6 @@ func (s *Service) runsOfReviewer(ctx context.Context, machine, sid string) []run
 	return out
 }
 
-type turnStartSource struct{ machine, session string }
-type turnStartSourceKey struct{}
-
-func withTurnStartSource(ctx context.Context, machine, session string) context.Context {
-	if machine == "" || session == "" {
-		return ctx
-	}
-	return context.WithValue(ctx, turnStartSourceKey{}, turnStartSource{machine: machine, session: session})
-}
-
-func turnStartSourceFrom(ctx context.Context) turnStartSource {
-	src, _ := ctx.Value(turnStartSourceKey{}).(turnStartSource)
-	return src
-}
-
 // autoReviewWorking: one of supervised task t's agents started a turn: a review running on its last work is moot,
 // and a blocking/failed review sent back as rework is superseded only now that the new work round is confirmed by the
 // task's own non-review worker session.
@@ -922,55 +907,81 @@ func (s *Service) autoReviewWorking(ctx context.Context, t Todo) {
 		switch {
 		case a.State == autoRunning:
 			s.endAutoReview(ctx, t.ID, a.ID, reviewEnd{cancelled: codereview.WhyAgentWorks})
-		case a.ReworkStartedAt.IsZero() && v.Round > a.Round && (a.State == autoBlocking || a.State == autoFailed) && s.reworkWorkerStarted(ctx, t, a, turnStartSourceFrom(ctx)):
-			id := a.ID
-			_, _, err := s.updateSupervisionGuarded(ctx, t.ID, func(cur Todo) bool { return cur.DoneAt == nil }, func(v *Supervision) bool {
-				if a := v.AutoReview; a != nil && a.ID == id && a.ReworkStartedAt.IsZero() && v.Round > a.Round && (a.State == autoBlocking || a.State == autoFailed) {
-					a.ReworkStartedAt = time.Now().UTC()
-					return true
-				}
-				return false
-			})
-			if err != nil {
-				s.logf("task %s: mark review rework started: %v", t.ID, err)
+		case a.ReworkStartedAt.IsZero() && v.Round > a.Round && (a.State == autoBlocking || a.State == autoFailed):
+			machine, session := codereview.TurnStartSourceFrom(ctx)
+			dispatched := !a.ReworkDispatchedAt.IsZero() && s.reworkWorkerStarted(ctx, t, a, machine, session, false)
+			pending := a.ReworkDispatchedAt.IsZero() && codereview.ReworkDispatchPending(a.ReworkDispatch) && s.reworkWorkerStarted(ctx, t, a, machine, session, true)
+			if !dispatched && !pending {
+				return
 			}
+			id := a.ID
+			s.updateReviewRework(ctx, t.ID, func(v *Supervision, a *AutoReview) bool {
+				return a.ID == id && a.ReworkStartedAt.IsZero() && v.Round > a.Round && (a.State == autoBlocking || a.State == autoFailed) && codereview.ObserveReworkTurn(&a.ReworkState, time.Now().UTC(), dispatched || pending)
+			})
 		}
 	}
 }
 
 // reworkWorkerStarted reports whether src is the task's active non-review worker session that carries the
-// review's rework, not the reviewer, an unrelated linked session or a read-only session.
-func (s *Service) reworkWorkerStarted(ctx context.Context, t Todo, a *AutoReview, src turnStartSource) bool {
-	if src.machine == "" || src.session == "" || a == nil || a.ReworkDispatchedAt.IsZero() ||
-		a.ReworkTargetSession != "" && src.session != a.ReworkTargetSession || a.ReworkTargetMachine != "" && !s.sameMachine(a.ReworkTargetMachine, src.machine) ||
-		time.Now().UTC().Before(a.ReworkDispatchedAt) {
+// review's rework, not the reviewer, an unrelated linked session or a read-only session. pending selects the
+// in-flight delivery target before its receipt is written; otherwise the confirmed dispatch target is used.
+func (s *Service) reworkWorkerStarted(ctx context.Context, t Todo, a *AutoReview, machine, session string, pending bool) bool {
+	if machine == "" || session == "" || a == nil {
 		return false
 	}
-	if a.SessionID != "" && src.session == a.SessionID && s.sameMachine(a.MachineID, src.machine) {
-		return false
+	return codereview.MatchReworkTarget(a.ReworkState, session, func(m string) bool { return s.sameMachine(m, machine) }, pending, time.Now().UTC(), func() bool {
+		if a.SessionID != "" && session == a.SessionID && s.sameMachine(a.MachineID, machine) {
+			return false
+		}
+		if a.workerSessionID != "" && (session != a.workerSessionID || !s.sameMachine(a.MachineID, machine)) {
+			return false
+		}
+		matched, candidates := false, 0
+		for _, ag := range t.Agents {
+			if ag.ReleasedAt != nil || ag.DismissedAt != nil || ag.Source == sourceReview || ag.StartError != "" || ag.SessionID == "" {
+				continue
+			}
+			if a.workerSessionID == "" && a.Cwd != "" && ag.Cwd != "" &&
+				s.taskDirKey(ctx, ag.MachineID)(ag.Cwd) != s.taskDirKey(ctx, a.MachineID)(a.Cwd) {
+				continue
+			}
+			candidates++
+			if ag.SessionID != session || !s.sameMachine(ag.MachineID, machine) {
+				continue
+			}
+			if c, ok := s.session(ctx, ag.MachineID, ag.SessionID); ok && c.ReadOnlyReason != "" {
+				continue
+			}
+			matched = true
+		}
+		return matched && (a.workerSessionID != "" || candidates == 1)
+	})
+}
+
+// updateReviewRework runs change on the task's current auto-review under the write boundary.
+func (s *Service) updateReviewRework(ctx context.Context, todoID string, change func(*Supervision, *AutoReview) bool) {
+	if _, _, err := s.updateSupervisionGuarded(ctx, todoID, func(cur Todo) bool { return cur.DoneAt == nil }, func(v *Supervision) bool {
+		return v.AutoReview != nil && change(v, v.AutoReview)
+	}); err != nil {
+		s.logf("task %s: review rework dispatch: %v", todoID, err)
 	}
-	if a.workerSessionID != "" && (src.session != a.workerSessionID || !s.sameMachine(a.MachineID, src.machine)) {
-		return false
+}
+
+// sendReviewRework delivers a manual rework to the task's worker through the same pending/receipt/turn
+// join as the automatic reviewer's rework, so a worker turn that starts early still confirms the round.
+func (s *Service) sendReviewRework(ctx context.Context, t Todo, text string) (string, error) {
+	s.updateReviewRework(ctx, t.ID, func(v *Supervision, a *AutoReview) bool {
+		return v.State == reviewRework && v.Round > a.Round && (a.State == autoBlocking || a.State == autoFailed) && codereview.RestartReworkDispatch(&a.ReworkState, time.Now().UTC())
+	})
+	sent, err := s.sendToTask(codereview.WithReworkDelivered(ctx, func(cctx context.Context, c proto.Session) {
+		s.updateReviewRework(cctx, t.ID, func(v *Supervision, a *AutoReview) bool {
+			return v.State == reviewRework && v.Round > a.Round && codereview.ConfirmReworkDispatch(&a.ReworkState, time.Now().UTC(), c.SessionID, c.MachineID)
+		})
+	}), t, text)
+	if err != nil {
+		s.updateReviewRework(ctx, t.ID, func(_ *Supervision, a *AutoReview) bool { return codereview.CancelReworkDispatch(&a.ReworkState) })
 	}
-	matched, candidates := false, 0
-	for _, ag := range t.Agents {
-		if ag.ReleasedAt != nil || ag.DismissedAt != nil || ag.Source == sourceReview || ag.StartError != "" || ag.SessionID == "" {
-			continue
-		}
-		if a.workerSessionID == "" && a.Cwd != "" && ag.Cwd != "" &&
-			s.taskDirKey(ctx, ag.MachineID)(ag.Cwd) != s.taskDirKey(ctx, a.MachineID)(a.Cwd) {
-			continue
-		}
-		candidates++
-		if ag.SessionID != src.session || !s.sameMachine(ag.MachineID, src.machine) {
-			continue
-		}
-		if c, ok := s.session(ctx, ag.MachineID, ag.SessionID); ok && c.ReadOnlyReason != "" {
-			continue
-		}
-		matched = true
-	}
-	return matched && (a.workerSessionID != "" || candidates == 1)
+	return sent, err
 }
 
 // ---- the tick ----

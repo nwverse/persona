@@ -238,6 +238,89 @@ func TestAutoReviewAcceptGateCombinedFailureSequence(t *testing.T) {
 	wantDisposition(t, st, "owner_decision", "rv_combined", "")
 }
 
+func TestAutoReviewAcceptGateRejectsSameWordsDifferentWorkItem(t *testing.T) {
+	now := time.Now().UTC()
+	raw := autoReviewSeedFindings(t, "rv_same_words", "blocking", now.Add(-5*time.Minute), time.Time{}, now.Add(-4*time.Minute),
+		assistantwire.AutoReviewOutcomeBlocking, "", "Add integration tests for task acceptance", 0)
+	svc, st, _ := newAutoReviewEnv(t, autoReviewAcceptWorker(now), nil, raw)
+	st.mu.Lock()
+	st.todos = append(st.todos, db.TodoRow{
+		ID: "todo_ar_follow", Title: "Add integration tests for task cancellation",
+		PartOf: arTodoID, Origin: arMainConv, CreatedAt: now, UpdatedAt: now,
+	})
+	st.mu.Unlock()
+	text, failed := acceptAutoReview(t, svc, map[string]any{
+		"todo_id": arTodoID, "verdict": "accepted", "note": "split to follow-up",
+		"deferred_scope":    "Add integration tests for task cancellation",
+		"follow_up_todo_id": "todo_ar_follow", "checks": autoReviewAcceptChecks(),
+	})
+	if !failed || !strings.Contains(text, "do not cover the independent auto-review findings") {
+		t.Fatalf("same-word different-work follow-up bypassed blocking review: isErr=%v text=%s", failed, text)
+	}
+	if autoReviewTodoDone(st) {
+		t.Fatal("same-word different-work follow-up closed the task")
+	}
+}
+
+func TestAutoReviewAcceptGateCombinedBoundaryFailureSequence(t *testing.T) {
+	now := time.Now().UTC()
+	raw := autoReviewSeedFindings(t, "rv_boundary", "blocking", now.Add(-5*time.Minute), time.Time{}, now.Add(-4*time.Minute),
+		assistantwire.AutoReviewOutcomeBlocking, "", "Add integration tests for task acceptance", 0)
+	svc, st, _ := newAutoReviewEnv(t, autoReviewAcceptWorker(now), nil, raw)
+	st.seedSetting("assistant", map[string]any{
+		"machine_id": "server", "main": arMainConv, "main_machine_id": "server",
+		"auto_supervision_mode": "all", "covered_by_task": true,
+	})
+	st.mu.Lock()
+	st.todos = append(st.todos,
+		db.TodoRow{ID: "todo_boundary_follow", Title: "Add integration tests for task cancellation", PartOf: arTodoID, Origin: arMainConv, CreatedAt: now, UpdatedAt: now},
+		db.TodoRow{ID: "todo_boundary_docs", Title: "Update README documentation", Notes: "Documentation polish", PartOf: arTodoID, Origin: arMainConv, CreatedAt: now, UpdatedAt: now},
+		db.TodoRow{ID: "todo_boundary_cover", Title: "Update README documentation", Notes: "Documentation polish", PartOf: arTodoID, Origin: arMainConv, CreatedAt: now, UpdatedAt: now},
+	)
+	st.agents = append(st.agents, db.TodoAgentRow{
+		TodoID: "todo_boundary_cover", MachineID: "box", SessionID: "boundary-cover-sess",
+		Title: "Docs carrier", Cwd: arWorktree, Agent: "claude", LinkedAt: now.Add(-time.Minute),
+	})
+	st.mu.Unlock()
+	attempts := []struct {
+		name string
+		args map[string]any
+		want string
+	}{
+		{"bare accepted", map[string]any{"todo_id": arTodoID, "verdict": "accepted", "note": "ok", "checks": autoReviewAcceptChecks()}, "independent auto-review is blocking"},
+		{"same words different work follow-up", map[string]any{
+			"todo_id": arTodoID, "verdict": "accepted", "note": "split",
+			"deferred_scope": "Add integration tests for task cancellation", "follow_up_todo_id": "todo_boundary_follow", "checks": autoReviewAcceptChecks(),
+		}, "do not cover the independent auto-review findings"},
+		{"unrelated docs follow-up", map[string]any{
+			"todo_id": arTodoID, "verdict": "accepted", "note": "split",
+			"deferred_scope": "Add integration tests for task acceptance", "follow_up_todo_id": "todo_boundary_docs", "checks": autoReviewAcceptChecks(),
+		}, "do not cover the independent auto-review findings"},
+		{"unrelated covered-by carrier", map[string]any{
+			"todo_id": arTodoID, "verdict": "accepted", "note": "carried",
+			"covered_by_todo_id": "todo_boundary_cover", "checks": autoReviewAcceptChecks(),
+		}, "does not cover the independent auto-review findings"},
+	}
+	for _, attempt := range attempts {
+		text, failed := acceptAutoReview(t, svc, attempt.args)
+		if !failed || !strings.Contains(text, attempt.want) {
+			t.Fatalf("%s: expected refusal containing %q, isErr=%v text=%s", attempt.name, attempt.want, failed, text)
+		}
+		if autoReviewTodoDone(st) {
+			t.Fatalf("%s closed the task", attempt.name)
+		}
+		if ar, ok := st.persistedAutoReview(arTodoID); !ok || ar["state"] != "blocking" {
+			t.Fatalf("%s mutated auto-review: %+v", attempt.name, ar)
+		}
+	}
+	if text, failed := acceptAutoReview(t, svc, map[string]any{
+		"todo_id": arTodoID, "verdict": "accepted", "user_check": true, "note": "owner verifies", "checks": autoReviewAcceptChecks(),
+	}); failed {
+		t.Fatalf("explicit user_check disposition was refused: %s", text)
+	}
+	wantDisposition(t, st, "user_check", "rv_boundary", "")
+}
+
 func autoReviewTodoDone(st *autoReviewStore) bool {
 	st.mu.Lock()
 	defer st.mu.Unlock()

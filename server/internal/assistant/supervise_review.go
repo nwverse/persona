@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/acceptlanding"
 	"github.com/nwverse/persona/server/internal/assistant/agentpick"
 	"github.com/nwverse/persona/server/internal/assistant/askround"
 	"github.com/nwverse/persona/server/internal/assistant/autonomy"
@@ -599,7 +600,11 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		}
 		if coverReg.targetID != "" {
 			target, _ := s.todoNow(coverReg.targetID)
-			d = d.WithCoveredBy(target.Title, target.Notes)
+			var criteria []string
+			if target.Supervision != nil {
+				criteria = target.Supervision.DoneWhen
+			}
+			d = d.WithCoveredBy(target.Title, target.Notes, criteria...)
 		}
 		return d
 	}
@@ -621,7 +626,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	gapDisposition := s.acceptanceGapDisposition(doneWhen, a.DeferredScope, a.FollowUpTodoID)
 	var acceptedGaps acceptedGapCheck
 	if coverReg.targetID != "" {
-		gapDisposition = gapDisposition.WithCoveredBy(coverReg.targetID)
+		gapDisposition = coveredByGapDisposition(gapDisposition, coverReg.target)
 	}
 	var readonly bool
 	if verdict == reviewAccepted {
@@ -943,11 +948,13 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 					gapDisposition = gapDisposition.WithFollowUp(followUp.Title, followUp.Notes, criteria...)
 				}
 				if coverReg.targetID != "" {
-					// Re-validate inside the write boundary: the target may have closed meanwhile.
-					if _, err := s.validateCoveredByTarget(cur.ID, coverReg.targetID); err != nil {
+					// Re-validate inside the write boundary: the target may have closed or changed scope meanwhile.
+					target, err := s.validateCoveredByTarget(cur.ID, coverReg.targetID)
+					if err != nil {
 						coverTargetErr = err
 						return false
 					}
+					gapDisposition = coveredByGapDisposition(gapDisposition, target)
 				}
 				if verdict != reviewParked && verdict != reviewAccepted && verdict != reviewCancelled {
 					return true
@@ -1061,7 +1068,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 			}
 			if verdict == reviewAccepted && a.Outcome != outcomeCannot {
 				gapDisposition = gapDisposition.WithDoneWhen(v.DoneWhen)
-				if gapErr := acceptedGaps.Recheck(a.Checks, note, a.Reason, gapDisposition); gapErr != nil {
+				if gapErr := acceptedGaps.Recheck(a.Checks, note, a.Reason, gapDisposition, acceptlanding.DeclinesGap); gapErr != nil {
 					criteriaErr = gapErr
 					return false
 				}
@@ -1606,7 +1613,7 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		stalled := v.stalledReworkRounds()
 		return reworkescalation.Reply(v.Round, reworkCap, maxTotalReworkRounds, reworkescalation.SentNote(action), a.ReworkKind, stalled, modelLed), nil
 	}
-	sent, err := s.sendToTask(retryCtx, t, text)
+	sent, err := s.sendReviewRework(retryCtx, t, text)
 	if err != nil {
 		return "", fmt.Errorf("recorded rework round %d, but sending it to the agent failed: %v (send it with agent_send)", v.Round, err)
 	}
@@ -1908,11 +1915,11 @@ func (s *Service) reviewDoneTodoLocked(ctx context.Context, id string, close *ta
 		}
 		row = db.TodoRow{ID: t.ID, Title: t.Title, Notes: t.Notes, CreatedAt: t.CreatedAt, Origin: t.Origin, PlanID: t.PlanID,
 			ReopenedAt: t.ReopenedAt}
+		reviewClose(&row, close.reason, close.accepted, now)
+		t.keepPlan(&row)
 		if close.expected.CoveredBy != "" {
 			row.CoveredBy = close.expected.CoveredBy
 		}
-		reviewClose(&row, close.reason, close.accepted, now)
-		t.keepPlan(&row)
 	}
 	var before Todo
 	var activityErr error
@@ -2059,12 +2066,16 @@ func (s *Service) sendTaskInput(ctx context.Context, t Todo, text string, wait b
 		if _, ok := s.device(ctx, c.MachineID); !ok {
 			return "", errors.New("its machine is offline")
 		}
-		return s.resumeStoppedTaskAgent(ctx, t, c, text, "")
+		sent, err := s.resumeStoppedTaskAgent(ctx, t, c, text, "")
+		if err == nil {
+			codereview.NotifyReworkDelivered(ctx, c)
+		}
+		return sent, err
 	}
-	return s.sendTaskInputTo(ctx, t, c, text, wait, event, beforeSend)
+	return s.sendTaskInputTo(ctx, t, c, text, wait, event, rework, beforeSend)
 }
 
-func (s *Service) sendTaskInputTo(ctx context.Context, t Todo, c proto.Session, text string, wait bool, event *taskInboxEvent, beforeSend func(context.Context) error) (string, error) {
+func (s *Service) sendTaskInputTo(ctx context.Context, t Todo, c proto.Session, text string, wait bool, event *taskInboxEvent, rework bool, beforeSend func(context.Context) error) (string, error) {
 	if _, ok := s.device(ctx, c.MachineID); !ok {
 		return "", errors.New("its machine is offline")
 	}
@@ -2097,12 +2108,13 @@ func (s *Service) sendTaskInputTo(ctx context.Context, t Todo, c proto.Session, 
 		if err := s.call(ctx, c.MachineID, DeviceSessionSend, map[string]any{"session_id": c.SessionID, "text": text, "message_source": prompts.TaskInputSource(cmp.Or(t.Origin, supervisorOf(t)), text)}, nil); err != nil { // Persona's words, not the owner typing there (#28883)
 			return err
 		}
+		codereview.NotifyReworkDelivered(ctx, c)
 		dc.RetrySent(ctx, s.store(), t.ID, c.MachineID, c.SessionID)
 		_, err := s.appendFeed(ctx, cmp.Or(t.Origin, supervisorOf(t)), feedRouted, t.ID, map[string]string{"text": text, "from": routedFromAssistant,
 			"machine_id": c.MachineID, "session_id": c.SessionID}) // the run it told (#10465)
-		if err != nil && event != nil {
-			// The node already accepted this event; a feed failure cannot revoke delivery.
-			s.logf("task %s: external-event delivery feed: %v", t.ID, err)
+		if err != nil && (event != nil || rework) {
+			// The node already accepted this event/rework; a feed failure cannot revoke delivery.
+			s.logf("task %s: delivery feed: %v", t.ID, err)
 			return nil
 		}
 		return err

@@ -46,4 +46,17 @@ func TestReviewCoveredRequiresCarrierCorrespondence(t *testing.T) {
 	if !ReviewCovered("Fix auth token refresh race", "todo_follow", "Post-merge follow-up", "", []string{"Complete auth token refresh race fix"}, findings, "") {
 		t.Fatal("matching scope and carrier done_when did not cover the review findings")
 	}
+	// Same shared words but a different work item: both scope and carrier must bind to the finding itself.
+	sameWords := "Add integration tests for task acceptance"
+	differentWork := "Add integration tests for task cancellation"
+	if ReviewCovered(differentWork, "todo_follow", differentWork, "", criteria, sameWords, "") {
+		t.Fatal("same shared words with a different work item must not cover the review finding")
+	}
+	if !ReviewCovered(sameWords, "todo_follow", sameWords, "", criteria, sameWords, "") {
+		t.Fatal("exact work item must still cover the review finding")
+	}
+	// A carrier that drops the distinguishing finding word fails even when the scope matches.
+	if ReviewCovered(sameWords, "todo_follow", differentWork, "", criteria, sameWords, "") {
+		t.Fatal("carrier naming a different work item must not cover the review finding")
+	}
 }

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/acceptlanding"
 	"github.com/nwverse/persona/server/internal/assistant/codereview"
 	"github.com/nwverse/persona/server/internal/assistant/deliveryverify"
 	"github.com/nwverse/persona/server/internal/assistant/reqbody"
@@ -1009,7 +1010,7 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 				criteriaErr = taskapp.CompleteReviewCriteriaError(v.DoneWhen, a.Checks)
 			}
 			if criteriaErr == nil {
-				criteriaErr = acceptedGaps.Recheck(a.Checks, a.Note, a.Reason, s.acceptanceGapDisposition(v.DoneWhen, "", ""))
+				criteriaErr = acceptedGaps.Recheck(a.Checks, a.Note, a.Reason, s.acceptanceGapDisposition(v.DoneWhen, "", ""), acceptlanding.DeclinesGap)
 			}
 			if criteriaErr != nil {
 				return false
@@ -1141,7 +1142,7 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 		stalled := v.stalledReworkRounds()
 		return reworkescalation.LeaderReply(v.Round, reworkCap, maxTotalReworkRounds, reworkescalation.SentNote(action), a.ReworkKind, stalled, modelLed), nil
 	}
-	sent, err := s.sendToTask(retryCtx, t, text)
+	sent, err := s.sendReviewRework(retryCtx, t, text)
 	if err != nil {
 		return "", fmt.Errorf("recorded rework round %d, but sending it to the worker failed: %v", v.Round, err)
 	}

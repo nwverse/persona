@@ -16,6 +16,14 @@ var acceptanceEvidenceHasGap = acceptlanding.EvidenceHasGap
 
 type acceptanceGapDisposition = acceptgap.Disposition
 
+func coveredByGapDisposition(d acceptanceGapDisposition, t Todo) acceptanceGapDisposition {
+	var criteria []string
+	if t.Supervision != nil {
+		criteria = t.Supervision.DoneWhen
+	}
+	return d.WithCoveredBy(t.ID, t.Title, t.Notes, criteria...)
+}
+
 func (s *Service) acceptanceGapDisposition(doneWhen []string, scope, followUpID string) acceptanceGapDisposition {
 	d := acceptgap.NewDisposition(doneWhen, scope, followUpID)
 	if followUpID != "" {
@@ -29,19 +37,7 @@ func (s *Service) acceptanceGapDisposition(doneWhen []string, scope, followUpID 
 	return d
 }
 
-// acceptedGapCheck holds the Closeout gaps read at pre-check so the write boundary can
-// re-validate them against refreshed follow-up text.
-type acceptedGapCheck struct {
-	gaps    []acceptgap.Gap
-	checked bool
-}
-
-func (g acceptedGapCheck) Recheck(checks []assistantwire.ReviewCheck, note, reason string, disposition acceptanceGapDisposition) error {
-	if !g.checked {
-		return nil
-	}
-	return acceptgap.AcceptedGapError(checks, g.gaps, note, reason, disposition, acceptlanding.DeclinesGap)
-}
+type acceptedGapCheck = acceptgap.AcceptedGapCheck
 
 // acceptedGapError guards explicit unmet criteria (!check.Met) and structured Closeout
 // Missing/Waiting lines so they carry a recorded disposition; Met: true evidence wording is
@@ -56,7 +52,7 @@ func (s *Service) acceptedGapError(ctx context.Context, t Todo, checks []assista
 	if err != nil {
 		return acceptedGapCheck{}, err
 	}
-	return acceptedGapCheck{gaps: gaps, checked: true}, acceptgap.AcceptedGapError(checks, gaps, note, reason, disposition, acceptlanding.DeclinesGap)
+	return acceptgap.NewAcceptedGapCheck(gaps), acceptgap.AcceptedGapError(checks, gaps, note, reason, disposition, acceptlanding.DeclinesGap)
 }
 
 // acceptanceCloseoutGaps reads active worker agents' attributed latest-turn Closeout Missing

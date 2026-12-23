@@ -26,6 +26,7 @@ type AcceptDisposition struct {
 	coveredByID           string
 	coveredByTitle        string
 	coveredByNotes        string
+	coveredByCriteria     []string
 	verifiedOwnerDecision string
 	waiverReason          string
 	userCheck             bool
@@ -64,8 +65,8 @@ func (d AcceptDisposition) WithFollowUp(title, notes string, criteria ...string)
 
 // WithCoveredBy attaches the covered-by task's latest text so a blocking/failed review disposition is
 // checked against the review's findings at the write boundary.
-func (d AcceptDisposition) WithCoveredBy(title, notes string) AcceptDisposition {
-	d.coveredByTitle, d.coveredByNotes = title, notes
+func (d AcceptDisposition) WithCoveredBy(title, notes string, criteria ...string) AcceptDisposition {
+	d.coveredByTitle, d.coveredByNotes, d.coveredByCriteria = title, notes, append([]string(nil), criteria...)
 	return d
 }
 
@@ -213,7 +214,7 @@ func reviewDispositionCoverage(in assistantwire.AutoReviewViewInput, d AcceptDis
 		}
 		return nil
 	}
-	if d.coveredByID != "" && !acceptgap.ReviewCovered("", d.coveredByID, d.coveredByTitle, d.coveredByNotes, nil, in.Findings, in.FailureText) {
+	if d.coveredByID != "" && !acceptgap.ReviewCovered("", d.coveredByID, d.coveredByTitle, d.coveredByNotes, d.coveredByCriteria, in.Findings, in.FailureText) {
 		return fmt.Errorf("cannot accept task %s: covered_by_todo_id %s does not cover the independent auto-review findings: name the task carrying the review findings, or use user_check, a verified owner decision, or an explicit auto_review_waiver", in.TodoID, d.coveredByID)
 	}
 	return nil
