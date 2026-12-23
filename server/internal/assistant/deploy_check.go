@@ -95,6 +95,7 @@ type deployProbe struct {
 	// githubDown: GitHub failed to answer until then (a hub that cannot reach it waits on no timeouts meanwhile).
 	githubDown    time.Time
 	githubFailure error
+	githubSoft    map[string]githubSoftFailure
 
 	// listPaths are where the deployed-commits file is looked for (nil: deployedFiles; tests set their own), files
 	// the ones read (deployed_commits.go).
@@ -119,8 +120,17 @@ type deployCached struct {
 	hasList bool
 }
 
+type githubSoftFailure struct {
+	until      time.Time
+	err        error
+	suppressed int
+}
+
 // deployCacheFor is how long a result other than deployIn is reused (deployIn holds for good for that hub commit).
 const deployCacheFor = 2 * time.Minute
+
+// githubSoftPause limits retries for local auth and repository permission failures without treating GitHub as down.
+const githubSoftPause = 10 * time.Second
 
 // runningHubCommit is the commit of the hub the assistant talks to ("" with a nil error: it does not say).
 func (s *Service) runningHubCommit(ctx context.Context) (string, error) {
@@ -191,9 +201,15 @@ func (s *Service) checkPRDeployment(ctx context.Context, pr string, checkMerge b
 		if paused {
 			cacheable = false
 			r.Err = errors.New("GitHub merge verification is paused; retry after the pause")
+		} else if err, ok := s.githubSoftCooldown(ctx, repo); ok {
+			cacheable = false
+			r.Err = err
 		} else if merged, sha, err := s.forge().PRMerge(ctx, repo, number); err != nil {
 			r.Err = err
-			cacheable = !errors.Is(err, errGitHubUnconfigured)
+			cacheable = githubSoftFailureKey(repo, err) == ""
+			if !cacheable {
+				s.noteGitHubSoftFailure(repo, err)
+			}
 		} else if merged {
 			r.Merge = sha
 		} else {
@@ -201,7 +217,7 @@ func (s *Service) checkPRDeployment(ctx context.Context, pr string, checkMerge b
 		}
 	} else {
 		r = s.compareGitHub(ctx, repo, number, hub)
-		cacheable = !errors.Is(r.Err, errGitHubUnconfigured)
+		cacheable = githubSoftFailureKey(repo, r.Err) == ""
 		if hasList && (r.State == deployUnknown || r.State == deployUnverified) {
 			r.State, r.Err = l.ResolveUncertainDeploy(ctx, s.forge(), repo, r.State, r.Merge, r.Err)
 		}
@@ -230,16 +246,14 @@ func (s *Service) compareGitHub(ctx context.Context, repo string, number int, hu
 	if down {
 		return deployResult{State: deployUnknown, Hub: hub, Err: fmt.Errorf("GitHub verification paused until %s; original failure: %v", resume.UTC().Format(time.RFC3339), reason)}
 	}
+	if err, ok := s.githubSoftCooldown(ctx, repo); ok {
+		return deployResult{State: deployUnknown, Hub: hub, Err: err}
+	}
 	r := s.compareGitHubNow(ctx, repo, number, hub)
 	if r.State == deployUnknown && !errors.Is(r.Err, errForgeNotFound) && !errors.Is(r.Err, errForgeUnprocessable) {
-		if errors.Is(r.Err, errGitHubUnconfigured) {
-			// Missing local GitHub authentication is not evidence that GitHub is down; allow immediate recovery once connected.
-			s.logf("deploy verification unavailable: %v; no global pause for unconfigured authentication", r.Err)
-			return r
-		}
-		if githubdiag.IsPermission(r.Err) {
-			// Authorization failures are not evidence that GitHub is down for other PRs.
-			s.logf("deploy verification unavailable: %v; no global pause for permission errors", r.Err)
+		if githubSoftFailureKey(repo, r.Err) != "" {
+			// Local authentication and authorization failures are not evidence that GitHub is down for other PRs.
+			s.noteGitHubSoftFailure(repo, r.Err)
 			return r
 		}
 		p.mu.Lock()
@@ -250,6 +264,85 @@ func (s *Service) compareGitHub(ctx context.Context, repo string, number int, hu
 		s.logf("deploy verification unavailable: %v; paused until %s", r.Err, resume.UTC().Format(time.RFC3339))
 	}
 	return r
+}
+
+func githubSoftFailureKey(repo string, err error) string {
+	switch {
+	case errors.Is(err, errGitHubUnconfigured):
+		return "auth"
+	case githubdiag.IsPermission(err):
+		return "permission:" + repo
+	default:
+		return ""
+	}
+}
+
+func (s *Service) githubAuthAvailable(ctx context.Context) bool {
+	if s.deploy.forge != nil {
+		if _, ok := s.deploy.forge.(githubForge); !ok {
+			return false
+		}
+	}
+	return s.githubAuthReady(ctx)
+}
+
+func (s *Service) githubSoftCooldown(ctx context.Context, repo string) (error, bool) {
+	for _, key := range []string{"auth", "permission:" + repo} {
+		s.deploy.mu.Lock()
+		failure, ok := s.deploy.githubSoft[key]
+		active := ok && time.Now().Before(failure.until)
+		s.deploy.mu.Unlock()
+		if !active {
+			continue
+		}
+		if key == "auth" && s.githubAuthAvailable(ctx) {
+			s.deploy.mu.Lock()
+			delete(s.deploy.githubSoft, key)
+			s.deploy.mu.Unlock()
+			continue
+		}
+		s.deploy.mu.Lock()
+		failure, ok = s.deploy.githubSoft[key]
+		if !ok || !time.Now().Before(failure.until) {
+			s.deploy.mu.Unlock()
+			continue
+		}
+		failure.suppressed++
+		s.deploy.githubSoft[key] = failure
+		s.deploy.mu.Unlock()
+		return fmt.Errorf("GitHub verification cooldown until %s; original failure: %w", failure.until.UTC().Format(time.RFC3339), failure.err), true
+	}
+	return nil, false
+}
+
+func (s *Service) noteGitHubSoftFailure(repo string, err error) {
+	key := githubSoftFailureKey(repo, err)
+	if key == "" {
+		return
+	}
+	now := time.Now()
+	s.deploy.mu.Lock()
+	if s.deploy.githubSoft == nil {
+		s.deploy.githubSoft = map[string]githubSoftFailure{}
+	}
+	previous := s.deploy.githubSoft[key]
+	if now.Before(previous.until) {
+		previous.suppressed++
+		s.deploy.githubSoft[key] = previous
+		s.deploy.mu.Unlock()
+		return
+	}
+	s.deploy.githubSoft[key] = githubSoftFailure{until: now.Add(githubSoftPause), err: err, suppressed: previous.suppressed}
+	s.deploy.mu.Unlock()
+	reason := "no global pause for permission errors"
+	if errors.Is(err, errGitHubUnconfigured) {
+		reason = "no global pause for unconfigured authentication"
+	}
+	suppressed := ""
+	if previous.suppressed > 0 {
+		suppressed = fmt.Sprintf("; suppressed %d repeats", previous.suppressed)
+	}
+	s.logf("deploy verification unavailable: %v; %s; retry after %s%s", err, reason, now.Add(githubSoftPause).UTC().Format(time.RFC3339), suppressed)
 }
 
 func (s *Service) compareGitHubNow(ctx context.Context, repo string, number int, hub string) deployResult {
