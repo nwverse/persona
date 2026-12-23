@@ -1,11 +1,13 @@
 package traytell
 
 import (
+	"maps"
 	"slices"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/todo/projection"
 	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
@@ -25,6 +27,7 @@ func SelectLiveIDs(
 ) (map[string]bool, int) {
 	type meta struct {
 		closedForGood bool
+		withinWindow  bool
 		partOf        string
 		after         []string
 	}
@@ -47,11 +50,12 @@ func SelectLiveIDs(
 		if id == "" {
 			return
 		}
-		byID[id] = meta{closedForGood: closedForGood, partOf: partOf, after: after}
+		withinWindow := !closedForGood || now.IsZero() || doneAt == nil || doneAt.IsZero() || !doneAt.Before(cutoff)
+		byID[id] = meta{closedForGood: closedForGood, withinWindow: withinWindow, partOf: partOf, after: after}
 		if partOf != "" && partOf != id {
 			children[partOf] = append(children[partOf], id)
 		}
-		if !closedForGood || now.IsZero() || doneAt == nil || doneAt.IsZero() || !doneAt.Before(cutoff) || (origin == "" && hasAgents) {
+		if withinWindow || (origin == "" && hasAgents) {
 			enqueue(id)
 		}
 	})
@@ -71,7 +75,8 @@ func SelectLiveIDs(
 				enqueue(dep)
 			}
 		}
-		if !m.closedForGood {
+		// Include children of open parents AND parents closed within LiveWindow so ChildSummary/Steps stay identical to GET /api/v1/todos.
+		if !m.closedForGood || m.withinWindow {
 			for _, child := range children[id] {
 				enqueue(child)
 			}
@@ -106,18 +111,15 @@ func FromProjection(
 	for _, i := range indices {
 		var view *assistantwire.TodoSummary
 		if i < len(views) {
-			v := views[i]
-			view = &v
+			view = cloneTodoSummary(&views[i])
 		}
 		var wait *assistantwire.TodoWait
 		if i < len(waits) && waits[i] != nil {
-			w := *waits[i]
-			wait = &w
+			wait = cloneTodoWait(waits[i])
 		}
 		var primary *assistantwire.TodoPrimaryWait
 		if i < len(primaryWaits) && primaryWaits[i] != nil {
-			pw := *primaryWaits[i]
-			primary = &pw
+			primary = cloneTodoPrimaryWait(primaryWaits[i])
 		}
 		td := trayTodoFromFact(&facts[i], view, wait, primary)
 		if extra != nil {
@@ -126,6 +128,108 @@ func FromProjection(
 		out = append(out, td)
 	}
 	return out
+}
+
+func cloneTodoSummary(src *assistantwire.TodoSummary) *assistantwire.TodoSummary {
+	if src == nil {
+		return nil
+	}
+	v := *src
+	v.Since = v.Since.Round(0)
+	v.NextChangeAt = v.NextChangeAt.Round(0)
+	v.Inactive = v.Inactive.Round(0)
+	if src.Line != nil {
+		line := *src.Line
+		if len(src.Line.Args) > 0 {
+			line.Args = maps.Clone(src.Line.Args)
+		} else {
+			line.Args = nil
+		}
+		v.Line = &line
+	}
+	if src.Steps != nil {
+		steps := *src.Steps
+		v.Steps = &steps
+	}
+	if len(src.Asks) > 0 {
+		v.Asks = make([]assistantwire.OwnerAsk, len(src.Asks))
+		for i, a := range src.Asks {
+			a.DefaultAt = a.DefaultAt.Round(0)
+			if a.Run != nil {
+				run := *a.Run
+				a.Run = &run
+			}
+			if len(a.Options) > 0 {
+				a.Options = make([]assistantwire.OwnerAskOption, len(a.Options))
+				for j, o := range src.Asks[i].Options {
+					if o.ExecutionPermission != nil {
+						ep := *o.ExecutionPermission
+						if len(ep.AllowedModes) > 0 {
+							ep.AllowedModes = slices.Clone(ep.AllowedModes)
+						} else {
+							ep.AllowedModes = nil
+						}
+						o.ExecutionPermission = &ep
+					}
+					a.Options[j] = o
+				}
+			} else {
+				a.Options = nil
+			}
+			v.Asks[i] = a
+		}
+	} else {
+		v.Asks = nil
+	}
+	return &v
+}
+
+func cloneTodoWait(src *assistantwire.TodoWait) *assistantwire.TodoWait {
+	if src == nil {
+		return nil
+	}
+	w := *src
+	w.WakeAt = w.WakeAt.Round(0)
+	w.Until = w.Until.Round(0)
+	w.Since = w.Since.Round(0)
+	if len(src.PrBlockers) > 0 {
+		w.PrBlockers = slices.Clone(src.PrBlockers)
+	} else {
+		w.PrBlockers = nil
+	}
+	if src.Contact != nil {
+		c := *src.Contact
+		c.SentAt = c.SentAt.Round(0)
+		w.Contact = &c
+	}
+	if src.Watch != nil {
+		wt := *src.Watch
+		wt.ParkAt = wt.ParkAt.Round(0)
+		if src.Watch.Observation != nil {
+			obs := *src.Watch.Observation
+			obs.CheckedAt = obs.CheckedAt.Round(0)
+			if obs.Result != nil {
+				r := *obs.Result
+				obs.Result = &r
+			}
+			if obs.Failure != nil {
+				fl := *obs.Failure
+				obs.Failure = &fl
+			}
+			wt.Observation = &obs
+		}
+		w.Watch = &wt
+	}
+	return &w
+}
+
+func cloneTodoPrimaryWait(src *assistantwire.TodoPrimaryWait) *assistantwire.TodoPrimaryWait {
+	if src == nil {
+		return nil
+	}
+	pw := *src
+	pw.TodoWait = *cloneTodoWait(&src.TodoWait)
+	return &pw
 }
 
 func selectProjectionIndices(facts []projection.Facts, now time.Time) []int {
@@ -177,7 +281,7 @@ func selectProjectionIndices(facts []projection.Facts, now time.Time) []int {
 				enqueue(dIdx)
 			}
 		}
-		if f.DoneAt == nil || f.StartError != "" {
+		if f.DoneAt == nil || f.StartError != "" || !f.DoneAt.Before(cutoff) {
 			for _, cIdx := range children[f.ID] {
 				enqueue(cIdx)
 			}
@@ -212,7 +316,6 @@ func trayTodoFromFact(
 		Origin:       f.Origin,
 		PlanID:       assistantwire.TrayPlanID(f.PlanID),
 		PartOf:       wireids.TodoID(f.PartOf),
-		After:        slices.Clone(f.After),
 		CreatedAt:    f.CreatedAt.Round(0),
 		UpdatedAt:    f.UpdatedAt.Round(0),
 		DoneAt:       derefTime(f.DoneAt),
@@ -231,10 +334,13 @@ func trayTodoFromFact(
 		PrimaryWait:  primary,
 		View:         view,
 	}
-	if view == nil || view.Phase != assistantwire.TodoPhaseDone {
+	if len(f.After) > 0 {
+		td.After = slices.Clone(f.After)
+	}
+	if (view == nil || view.Phase != assistantwire.TodoPhaseDone) && len(f.ActiveBlockers) > 0 {
 		td.ActiveBlockers = slices.Clone(f.ActiveBlockers)
 	}
-	if f.Agents != nil {
+	if len(f.Agents) > 0 {
 		td.Agents = make([]assistantwire.TrayAgent, len(f.Agents))
 		for i, a := range f.Agents {
 			td.Agents[i] = assistantwire.TrayAgent{
@@ -245,6 +351,8 @@ func trayTodoFromFact(
 				StartError:  assistantwire.TrayStartError(a.StartError),
 			}
 		}
+	} else if f.Agents != nil {
+		td.Agents = []assistantwire.TrayAgent{}
 	}
 	if sv := f.Supervision; sv != nil {
 		sup := &assistantwire.TraySupervision{
@@ -262,7 +370,7 @@ func trayTodoFromFact(
 			}
 			sup.Parked = parked
 		}
-		if len(sv.Reviews) > 0 {
+		if sv.Reviews != nil {
 			sup.Reviews = make([]assistantwire.TrayReview, len(sv.Reviews))
 			for i, r := range sv.Reviews {
 				sup.Reviews[i] = assistantwire.TrayReview{At: r.At.Round(0), Verdict: r.Verdict}
@@ -318,6 +426,19 @@ func trayTodoFromFact(
 	return td
 }
 
+// CloneQuestions deep-copies ask questions and their option slices so cached tray rows never alias caller slices.
+func CloneQuestions(src []proto.Question) []proto.Question {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make([]proto.Question, len(src))
+	for i, q := range src {
+		q.Options = slices.Clone(q.Options)
+		out[i] = q
+	}
+	return out
+}
+
 // ApplyWireDetails attaches wire-typed listed-row fields that projection.Facts does not carry directly.
 func ApplyWireDetails(
 	dst *assistantwire.TrayTodo,
@@ -329,6 +450,7 @@ func ApplyWireDetails(
 ) {
 	dst.ItemType = assistantwire.TrayItemType(itemType)
 	dst.Audience = audience
+	// listedTodo tags PrerequisiteBlockers with omitzero: Go's omitzero omits only nil slices, keeping non-nil empty []string{}.
 	dst.PrerequisiteBlockers = slices.Clone(prereqBlockers)
 	if decisionLater != nil {
 		dst.DecisionLater = &assistantwire.TodoDecisionLater{
@@ -344,17 +466,4 @@ func ApplyWireDetails(
 	if childSummary != nil {
 		dst.ChildSummary = &assistantwire.TrayChildSummary{Working: childSummary.Working}
 	}
-}
-
-// MergeNextChanges records each non-zero NextChangeAt from views into dst, allocating dst if needed.
-func MergeNextChanges(dst map[string]time.Time, facts []projection.Facts, views []assistantwire.TodoSummary) map[string]time.Time {
-	if dst == nil {
-		dst = make(map[string]time.Time, len(facts))
-	}
-	for i := range facts {
-		if i < len(views) && !views[i].NextChangeAt.IsZero() {
-			dst[facts[i].ID] = views[i].NextChangeAt
-		}
-	}
-	return dst
 }

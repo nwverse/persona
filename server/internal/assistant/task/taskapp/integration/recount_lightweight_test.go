@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,11 +16,13 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistant/repositorystore"
+	"github.com/nwverse/persona/server/internal/assistant/tray"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/db/dbtest"
 	"github.com/nwverse/persona/server/internal/devices"
 	"github.com/nwverse/persona/server/internal/modapi"
+	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 type recountHub struct {
@@ -280,5 +283,174 @@ func TestLightweightRecountMatchesFullListAcrossTransitions(t *testing.T) {
 	fullAfterCreate := readFullCounts()
 	if fullAfterCreate.NeedsYou != 0 {
 		t.Fatalf("full list after create NeedsYou=%d, want 0", fullAfterCreate.NeedsYou)
+	}
+}
+
+func (h *recountHub) waitTray(t *testing.T, conv wireids.ConversationID, timeout time.Duration) assistantwire.ConversationTray {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		h.mu.Lock()
+		for i := len(h.trays) - 1; i >= 0; i-- {
+			if h.trays[i].Conversation == conv {
+				tr := h.trays[i].Tray
+				h.mu.Unlock()
+				return tr
+			}
+		}
+		h.mu.Unlock()
+		time.Sleep(25 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for tray broadcast for conversation %s", conv)
+	return assistantwire.ConversationTray{}
+}
+
+// TestTrayAndRecountEquivalenceWithFullList verifies on real Postgres-backed assistant.Service
+// that the live conversation tray produced by the zero-JSON FromProjection + applyTrayExtra path
+// matches sorting the legacy GET /api/v1/todos JSON output decoded into []assistantwire.TrayTodo,
+// including parent/child rollups for both open and recently closed parents, linked agents,
+// supervision reviews, and cold historical done items.
+func TestTrayAndRecountEquivalenceWithFullList(t *testing.T) {
+	dsn := os.Getenv(dbtest.Env)
+	if dsn == "" {
+		t.Skip(dbtest.Env + " not set")
+	}
+	ctx := t.Context()
+	database, err := db.Open(ctx, dsn, db.ManagerSet)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(database.Close)
+	if err := database.TruncateForTest(ctx); err != nil {
+		t.Fatal(err)
+	}
+	store := &recountGuardStore{Store: repositorystore.New(database)}
+	if err := store.PutSetting(ctx, "assistant", map[string]any{"main": "main-chat"}); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	coldDone := now.Add(-10 * 24 * time.Hour)
+	recentDone := now.Add(-2 * time.Hour)
+
+	for i := range 8 {
+		if err := database.CreateTodo(ctx, db.TodoRow{
+			ID:        fmt.Sprintf("todo_cold_hist_%02d", i),
+			Title:     fmt.Sprintf("Cold history %d", i),
+			Origin:    "main-chat",
+			CreatedAt: coldDone.Add(-time.Hour),
+			UpdatedAt: coldDone,
+			DoneAt:    &coldDone,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Open parent with active child and old done child, plus a recently closed parent with an old done child.
+	for _, row := range []db.TodoRow{
+		{ID: "todo_parent_open", Title: "Open parent goal", Origin: "main-chat", CreatedAt: now.Add(-4 * time.Hour), UpdatedAt: now},
+		{ID: "todo_child_active", Title: "Active child step", Origin: "main-chat", PartOf: "todo_parent_open", CreatedAt: now.Add(-3 * time.Hour), UpdatedAt: now},
+		{ID: "todo_child_old_done", Title: "Old done child of open parent", Origin: "main-chat", PartOf: "todo_parent_open", CreatedAt: coldDone.Add(-time.Hour), UpdatedAt: coldDone, DoneAt: &coldDone},
+		{ID: "todo_parent_recent", Title: "Recently closed parent", Origin: "main-chat", CreatedAt: coldDone.Add(-2 * time.Hour), UpdatedAt: recentDone, DoneAt: &recentDone, DoneBy: "review"},
+		{ID: "todo_child_of_recent", Title: "Old done child of recently closed parent", Origin: "main-chat", PartOf: "todo_parent_recent", CreatedAt: coldDone.Add(-time.Hour), UpdatedAt: coldDone, DoneAt: &coldDone},
+		{ID: "todo_needs_owner", Title: "Complex supervised ask", Origin: "main-chat", After: []string{"todo_parent_recent"}, Audience: "developer", CreatedAt: now.Add(-time.Hour), UpdatedAt: now},
+	} {
+		if err := database.CreateTodo(ctx, row); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := database.LinkTodoAgent(ctx, "todo_child_active", "box-1", "sess-1", "Worker", "/tmp", "claude", "", now.Add(-time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	reviewsJSON := json.RawMessage(fmt.Sprintf(`[{"at":%q,"verdict":"changes","by":"main-chat"}]`, now.Add(-20*time.Minute).Format(time.RFC3339)))
+	if err := database.PutTodoSupervision(ctx, db.TodoSupervisionRow{
+		TodoID:     "todo_needs_owner",
+		Supervisor: "main-chat",
+		State:      "needs_user",
+		Reviews:    reviewsJSON,
+		UpdatedAt:  now,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	hub := newRecountHub()
+	devs := devices.New(devices.Options{})
+	svc := assistant.New(assistant.Options{
+		ID:      "assistant",
+		Hub:     hub,
+		Devices: devs,
+		Store:   func() assistant.Store { return store },
+		Modules: []modapi.Module{},
+		Logf:    t.Logf,
+	})
+
+	runCtx, cancel := context.WithCancel(ctx)
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		svc.Run(runCtx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-runDone
+	})
+
+	// Wait for the lightweight background recount to publish counts and the conversation tray.
+	hub.waitTodosNeedsYou(t, 1, 10*time.Second)
+	gotTray := hub.waitTray(t, "main-chat", 10*time.Second)
+	if store.detailsCalls.Load() != 0 || store.lifecycleCalls.Load() != 0 {
+		t.Fatalf("lightweight recount hit cold stores: details=%d lifecycle=%d", store.detailsCalls.Load(), store.lifecycleCalls.Load())
+	}
+
+	// Read the full legacy HTTP JSON response from GET /api/v1/todos and decode it directly into []TrayTodo.
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/todos", nil)
+	req.Header.Set(assistant.RoleHeader, "full")
+	rec := httptest.NewRecorder()
+	svc.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/todos = %d %s", rec.Code, rec.Body)
+	}
+	var resp struct {
+		Items  json.RawMessage          `json:"items"`
+		Counts assistantwire.TodoCounts `json:"counts"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	var legacyTodos []assistantwire.TrayTodo
+	if err := json.Unmarshal(resp.Items, &legacyTodos); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify the legacy JSON decode via tray.Sort produces the exact same tray sections and entries
+	// as the live zero-JSON traytell path.
+	wantEntries := tray.Sort(assistantwire.TrayInput{
+		Conversation: "main-chat",
+		Main:         "main-chat",
+		Todos:        legacyTodos,
+		Now:          time.Now(),
+	}, time.UTC)
+
+	if !reflect.DeepEqual(gotTray.Entries, wantEntries) {
+		gotJSON, _ := json.Marshal(gotTray.Entries)
+		wantJSON, _ := json.Marshal(wantEntries)
+		t.Fatalf("live zero-JSON tray diverged from legacy GET /api/v1/todos JSON -> tray.Sort:\ngot:  %s\nwant: %s", gotJSON, wantJSON)
+	}
+
+	// Verify recently closed parent kept its child rollup and cold historical items counted into Sections.Done.
+	var foundRecentParent bool
+	for _, td := range legacyTodos {
+		if td.ID == "todo_parent_recent" {
+			foundRecentParent = true
+			if td.View == nil || td.View.Steps == nil || td.View.Steps.Total != 1 || td.View.Steps.Done != 1 {
+				t.Fatalf("recently closed parent steps = %+v, want 1/1", td.View)
+			}
+		}
+	}
+	if !foundRecentParent {
+		t.Fatal("todo_parent_recent missing from GET /api/v1/todos")
+	}
+	if resp.Counts.Sections.Done < 10 {
+		t.Fatalf("Sections.Done = %d, want >= 10 (8 cold + 2 old children + recent parent)", resp.Counts.Sections.Done)
 	}
 }

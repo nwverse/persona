@@ -250,6 +250,386 @@ func TestTrayTodosEqualCoversAllFieldsAndZeroAllocs(t *testing.T) {
 	}
 }
 
+// TestFromProjectionMatchesLegacyJSONRoundTrip verifies field-by-field parity between the legacy
+// listedTodo JSON marshal -> assistantwire.TrayTodo JSON unmarshal path and the zero-JSON
+// FromProjection + ApplyWireDetails path across every TrayTodo field and nil-vs-empty edge case.
+func TestFromProjectionMatchesLegacyJSONRoundTrip(t *testing.T) {
+	t.Run("rich_complex_row_all_fields", func(t *testing.T) {
+		at := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+		doneRecent := at.Add(-30 * time.Minute)
+		cancelledAt := at.Add(-25 * time.Minute)
+		releasedAt := at.Add(-15 * time.Minute)
+		dismissedAt := at.Add(-10 * time.Minute)
+		reopenedAt := at.Add(-45 * time.Minute)
+		seenAt := at.Add(-20 * time.Minute)
+		restoredAt := at.Add(-40 * time.Minute)
+		somedayUntil := at.Add(24 * time.Hour)
+		dueAt := at.Add(48 * time.Hour)
+
+		// Mirrors listedTodo JSON wire shape with all TrayTodo-relevant fields populated.
+		type legacyListedRow struct {
+			ID                   string                            `json:"id"`
+			Title                string                            `json:"title"`
+			Kind                 string                            `json:"kind,omitempty"`
+			ItemType             string                            `json:"item_type,omitempty"`
+			Audience             string                            `json:"audience,omitempty"`
+			Origin               string                            `json:"origin,omitempty"`
+			PlanID               string                            `json:"plan_id,omitempty"`
+			PartOf               string                            `json:"part_of,omitempty"`
+			After                []string                          `json:"after,omitempty"`
+			PrerequisiteBlockers []string                          `json:"prerequisite_blockers,omitzero"`
+			CreatedAt            time.Time                         `json:"created_at"`
+			UpdatedAt            time.Time                         `json:"updated_at"`
+			DoneAt               *time.Time                        `json:"done_at"`
+			DoneBy               string                            `json:"done_by,omitempty"`
+			CancelledAt          *time.Time                        `json:"cancelled_at,omitempty"`
+			ReopenedAt           *time.Time                        `json:"reopened_at,omitempty"`
+			SeenAt               *time.Time                        `json:"seen_at,omitempty"`
+			RestoredAt           *time.Time                        `json:"restored_at,omitempty"`
+			SomedayUntil         *time.Time                        `json:"someday_until,omitempty"`
+			DueAt                *time.Time                        `json:"due_at,omitempty"`
+			DueDate              string                            `json:"due_date,omitempty"`
+			StartError           string                            `json:"start_error,omitempty"`
+			Quiet                bool                              `json:"quiet"`
+			Agents               []assistantwire.TrayAgent         `json:"agents"`
+			Supervision          *assistantwire.TraySupervision    `json:"supervision,omitempty"`
+			Ask                  *assistantwire.TrayAsk            `json:"ask,omitempty"`
+			DecisionReview       *assistantwire.TrayDecisionReview `json:"decision_review,omitempty"`
+			DecisionLater        *assistantwire.TodoDecisionLater  `json:"decision_later,omitempty"`
+			Delivery             *assistantwire.TrayDelivery       `json:"delivery,omitempty"`
+			ResultReport         *assistantwire.TrayResultReport   `json:"result_report,omitempty"`
+			Wait                 *assistantwire.TodoWait           `json:"wait,omitempty"`
+			PrimaryWait          *assistantwire.TodoPrimaryWait    `json:"primary_wait,omitempty"`
+			Check                *assistantwire.TrayCheck          `json:"check,omitempty"`
+			RepoGate             *assistantwire.RepoGate           `json:"repo_gate,omitempty"`
+			PRURL                string                            `json:"pr_url,omitempty"`
+			PRStatus             *assistantwire.TrayPR             `json:"pr_status,omitempty"`
+			OtherPRs             []assistantwire.TrayPR            `json:"other_prs,omitempty"`
+			ActiveBlockers       []assistantwire.TodoActiveBlocker `json:"active_blockers,omitempty"`
+			Brief                *assistantwire.TrayBrief          `json:"brief,omitempty"`
+			Responsible          *assistantwire.TrayResponsible    `json:"responsible,omitempty"`
+			ChildSummary         *assistantwire.TodoChildSummary   `json:"child_summary,omitempty"`
+			View                 *assistantwire.TodoSummary        `json:"view,omitempty"`
+			Notes                string                            `json:"notes"`
+		}
+
+		blk := assistantwire.TodoActiveBlocker{ID: "blk_1", Kind: assistantwire.TodoActiveBlockerKindManualWait, TargetRef: "ci", State: assistantwire.TodoBlockerStateActive}
+		wait := &assistantwire.TodoWait{
+			Kind:       assistantwire.TodoWaitKindPersonReply,
+			WaitingOn:  "reviewer",
+			Reason:     "review pending",
+			Until:      at.Add(2 * time.Hour),
+			Since:      at.Add(-time.Hour),
+			Contact:    &assistantwire.TodoWaitContact{Channel: "chat", Sender: "bot", SentAt: at.Add(-time.Hour), Request: "check"},
+			PrBlockers: []assistantwire.TodoWaitPRBlocker{assistantwire.TodoWaitPRBlockerReviewRequired},
+			Watch: &assistantwire.TodoWaitWatch{
+				ParkAt:    at.Add(-10 * time.Minute),
+				Machine:   "box",
+				Command:   "gh pr checks",
+				IntervalS: 60,
+				TimeoutS:  30,
+				Trigger:   assistantwire.TodoWaitWatchTriggerExitCode,
+				Risk:      assistantwire.TodoWaitWatchRiskLow,
+			},
+		}
+		primaryWait := &assistantwire.TodoPrimaryWait{
+			TodoWait:   *wait,
+			TargetKind: assistantwire.TodoWaitTargetKindPullRequest,
+			RepoID:     "repo_1",
+			PrNumber:   77,
+			BlockerID:  "blk_1",
+		}
+		view := assistantwire.TodoSummary{
+			Phase:        assistantwire.TodoPhaseWorking,
+			Section:      assistantwire.TodoListSectionNeedsYou,
+			Reason:       assistantwire.TodoReasonOwnerDecides,
+			Line:         &assistantwire.TodoLine{Key: "working", Args: map[string]string{"k": "v"}},
+			Since:        at.Add(-15 * time.Minute),
+			NextChangeAt: at.Add(time.Hour),
+			Rank:         1,
+			Seen:         true,
+			Asks: []assistantwire.OwnerAsk{{
+				ID:   "ask_1",
+				Kind: "decide",
+				Home: "todo",
+				Text: "Ship now?",
+				Run:  &assistantwire.TodoRunRef{MachineID: "m1", SessionID: "s1"},
+				Options: []assistantwire.OwnerAskOption{{
+					Label: "Ship",
+					ExecutionPermission: &assistantwire.TodoExecutionPermission{
+						Mode:         "auto",
+						Source:       "policy",
+						AllowedModes: []string{"auto"},
+					},
+				}},
+			}},
+			Steps: &assistantwire.TodoStepCount{Done: 1, Total: 3},
+		}
+		decLater := &assistantwire.TodoDecisionLater{RoundAt: at.Add(-5 * time.Minute), LaterUntil: at.Add(3 * time.Hour), Receipt: "rcpt_1"}
+		repoGate := &assistantwire.RepoGate{State: assistantwire.TodoRepoGateStateAwaitingReview, TargetCount: 2, ReadyCount: 1, BlockingRepo: "repo_1", Reason: "waiting"}
+		childSum := &assistantwire.TodoChildSummary{Total: 3, Open: 2, Working: 2, Done: 1}
+		questions := []proto.Question{{Question: "Ship now?", Header: "Release", Options: []proto.QuestionOption{{Label: "Yes"}}}}
+
+		legacy := legacyListedRow{
+			ID:                   "todo_rich",
+			Title:                "Rich task",
+			Kind:                 "task",
+			ItemType:             "task",
+			Audience:             "developer",
+			Origin:               "main",
+			PlanID:               "plan_1",
+			PartOf:               "todo_parent",
+			After:                []string{"todo_dep"},
+			PrerequisiteBlockers: []string{},
+			CreatedAt:            at.Add(-2 * time.Hour),
+			UpdatedAt:            at,
+			DoneAt:               &doneRecent,
+			DoneBy:               "review",
+			CancelledAt:          &cancelledAt,
+			ReopenedAt:           &reopenedAt,
+			SeenAt:               &seenAt,
+			RestoredAt:           &restoredAt,
+			SomedayUntil:         &somedayUntil,
+			DueAt:                &dueAt,
+			DueDate:              "2026-12-24",
+			StartError:           "retryable",
+			Quiet:                true,
+			Agents: []assistantwire.TrayAgent{{
+				MachineID:   "m1",
+				SessionID:   "s1",
+				ReleasedAt:  releasedAt,
+				DismissedAt: dismissedAt,
+				StartError:  "agent_err",
+			}},
+			Supervision: &assistantwire.TraySupervision{
+				Supervisor: "main",
+				State:      "parked",
+				UpdatedAt:  at.Add(-5 * time.Minute),
+				Parked:     &assistantwire.TrayParked{Evidence: &assistantwire.TrayParkEvidence{Kind: "external_event", InteractionID: "ix_1"}},
+				Reviews:    []assistantwire.TrayReview{{At: at.Add(-12 * time.Minute), Verdict: "changes"}},
+				Progress:   &assistantwire.TrayProgress{At: at.Add(-3 * time.Minute)},
+			},
+			Ask: &assistantwire.TrayAsk{
+				Verdict:     "needs_user",
+				AskedAt:     at.Add(-8 * time.Minute),
+				Outcome:     "decide",
+				ForBriefing: true,
+				Questions:   questions,
+			},
+			DecisionReview: &assistantwire.TrayDecisionReview{DismissalID: "d_1", ReviewAt: at.Add(-6 * time.Minute)},
+			DecisionLater:  decLater,
+			Delivery:       &assistantwire.TrayDelivery{State: "pr", Unblock: "user", At: at.Add(-4 * time.Minute)},
+			ResultReport:   &assistantwire.TrayResultReport{State: "pending"},
+			Wait:           wait,
+			PrimaryWait:    primaryWait,
+			Check:          &assistantwire.TrayCheck{Verdict: "done"},
+			RepoGate:       repoGate,
+			PRURL:          "https://example.com/org/repo/pull/77",
+			PRStatus:       &assistantwire.TrayPR{URL: "https://example.com/org/repo/pull/77", State: "open", Draft: true, CheckedAt: at.Add(-2 * time.Minute)},
+			OtherPRs:       []assistantwire.TrayPR{{URL: "https://example.com/org/repo/pull/76", State: "merged", Draft: false, CheckedAt: at.Add(-30 * time.Minute)}},
+			ActiveBlockers: []assistantwire.TodoActiveBlocker{blk},
+			Brief:          &assistantwire.TrayBrief{Goal: "Deliver fix"},
+			Responsible:    &assistantwire.TrayResponsible{Kind: "agent", Name: "Worker"},
+			ChildSummary:   childSum,
+			View:           &view,
+			Notes:          "ignored by tray",
+		}
+		raw, err := json.Marshal([]legacyListedRow{legacy})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var want []assistantwire.TrayTodo
+		if err := json.Unmarshal(raw, &want); err != nil {
+			t.Fatal(err)
+		}
+
+		facts := []projection.Facts{{
+			ID:           legacy.ID,
+			Title:        legacy.Title,
+			Kind:         legacy.Kind,
+			Origin:       legacy.Origin,
+			PlanID:       legacy.PlanID,
+			PartOf:       legacy.PartOf,
+			After:        legacy.After,
+			CreatedAt:    legacy.CreatedAt,
+			UpdatedAt:    legacy.UpdatedAt,
+			DoneAt:       legacy.DoneAt,
+			DoneBy:       legacy.DoneBy,
+			CancelledAt:  legacy.CancelledAt,
+			ReopenedAt:   legacy.ReopenedAt,
+			SeenAt:       legacy.SeenAt,
+			RestoredAt:   legacy.RestoredAt,
+			SomedayUntil: legacy.SomedayUntil,
+			DueAt:        legacy.DueAt,
+			DueDate:      legacy.DueDate,
+			StartError:   legacy.StartError,
+			Quiet:        legacy.Quiet,
+			PRURL:        legacy.PRURL,
+			Agents: []projection.Agent{{
+				MachineID:   "m1",
+				SessionID:   "s1",
+				ReleasedAt:  &releasedAt,
+				DismissedAt: &dismissedAt,
+				StartError:  "agent_err",
+			}},
+			Supervision: &projection.Supervision{
+				Supervisor: "main",
+				State:      "parked",
+				UpdatedAt:  at.Add(-5 * time.Minute),
+				Parked:     &projection.Parked{Evidence: &projection.ParkEvidence{Kind: "external_event", InteractionID: "ix_1"}},
+				Reviews:    []projection.Review{{At: at.Add(-12 * time.Minute), Verdict: "changes"}},
+				Progress:   &projection.Progress{At: at.Add(-3 * time.Minute)},
+			},
+			Ask: &projection.Ask{
+				Verdict:     "needs_user",
+				AskedAt:     at.Add(-8 * time.Minute),
+				Outcome:     "decide",
+				ForBriefing: true,
+			},
+			DecisionReview:     &projection.DecisionReview{DismissalID: "d_1", ReviewAt: at.Add(-6 * time.Minute)},
+			DecisionLaterUntil: decLater.LaterUntil,
+			Delivery:           &projection.Delivery{State: "pr", At: at.Add(-4 * time.Minute)},
+			PRStatus:           &projection.PRStatus{URL: "https://example.com/org/repo/pull/77", State: "open", Draft: true, CheckedAt: at.Add(-2 * time.Minute)},
+			OtherPRs:           []projection.PRStatus{{URL: "https://example.com/org/repo/pull/76", State: "merged", Draft: false, CheckedAt: at.Add(-30 * time.Minute)}},
+			ActiveBlockers:     []assistantwire.TodoActiveBlocker{blk},
+		}}
+
+		got := FromProjection(facts, []assistantwire.TodoSummary{view}, []*assistantwire.TodoWait{wait}, []*assistantwire.TodoPrimaryWait{primaryWait}, at, func(_ int, dst *assistantwire.TrayTodo) {
+			ApplyWireDetails(dst, legacy.ItemType, legacy.Audience, legacy.PrerequisiteBlockers, legacy.DecisionLater, legacy.RepoGate, legacy.ChildSummary)
+			dst.Ask.Questions = CloneQuestions(questions)
+			dst.Delivery.Unblock = legacy.Delivery.Unblock
+			dst.ResultReport = &assistantwire.TrayResultReport{State: legacy.ResultReport.State}
+			dst.Check = &assistantwire.TrayCheck{Verdict: legacy.Check.Verdict}
+			dst.Brief = &assistantwire.TrayBrief{Goal: legacy.Brief.Goal}
+			dst.Responsible = &assistantwire.TrayResponsible{Kind: legacy.Responsible.Kind, Name: legacy.Responsible.Name}
+		})
+
+		if !trayTodosEqual(got, want) {
+			gotJSON, _ := json.Marshal(got)
+			wantJSON, _ := json.Marshal(want)
+			t.Fatalf("FromProjection diverged from legacy JSON round-trip:\ngot:  %s\nwant: %s", gotJSON, wantJSON)
+		}
+		// Assert every single TrayTodo struct field is populated and strictly equal to legacy JSON decode.
+		ft := reflect.TypeFor[assistantwire.TrayTodo]()
+		gv, wv := reflect.ValueOf(got[0]), reflect.ValueOf(want[0])
+		for i := range ft.NumField() {
+			name := ft.Field(i).Name
+			if gv.Field(i).IsZero() {
+				t.Errorf("TrayTodo.%s was zero in rich equivalence test; populate it to guard against drift", name)
+			}
+			if !reflect.DeepEqual(gv.Field(i).Interface(), wv.Field(i).Interface()) {
+				a, _ := json.Marshal(gv.Field(i).Interface())
+				b, _ := json.Marshal(wv.Field(i).Interface())
+				t.Errorf("TrayTodo.%s mismatch: FromProjection=%s legacyJSON=%s", name, a, b)
+			}
+		}
+	})
+
+	t.Run("nil_vs_empty_and_done_phase_edge_cases", func(t *testing.T) {
+		at := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+		doneRecent := at.Add(-10 * time.Minute)
+		blk := assistantwire.TodoActiveBlocker{ID: "blk_done", Kind: assistantwire.TodoActiveBlockerKindManualWait, TargetRef: "ci", State: assistantwire.TodoBlockerStateActive}
+
+		type edgeSupervision struct {
+			Supervisor string                     `json:"supervisor,omitempty"`
+			Reviews    []assistantwire.TrayReview `json:"reviews"`
+		}
+		type edgeRow struct {
+			ID                   string                            `json:"id"`
+			After                []string                          `json:"after,omitempty"`
+			PrerequisiteBlockers []string                          `json:"prerequisite_blockers,omitzero"`
+			DoneAt               *time.Time                        `json:"done_at"`
+			Agents               []assistantwire.TrayAgent         `json:"agents"`
+			Supervision          *edgeSupervision                  `json:"supervision,omitempty"`
+			OtherPRs             []assistantwire.TrayPR            `json:"other_prs,omitempty"`
+			ActiveBlockers       []assistantwire.TodoActiveBlocker `json:"active_blockers,omitempty"`
+			Wait                 *assistantwire.TodoWait           `json:"wait,omitempty"`
+			View                 *assistantwire.TodoSummary        `json:"view,omitempty"`
+		}
+
+		// Legacy JSON round-trip with empty slices/maps on omitempty vs non-omitempty fields.
+		// Note: projectTodoReads clears ActiveBlockers on list when Phase == TodoPhaseDone.
+		legacyView := &assistantwire.TodoSummary{
+			Phase: assistantwire.TodoPhaseDone,
+			Line:  &assistantwire.TodoLine{Key: "done", Args: map[string]string{}},
+			Asks:  []assistantwire.OwnerAsk{},
+		}
+		legacyWait := &assistantwire.TodoWait{
+			Kind:       assistantwire.TodoWaitKindParked,
+			PrBlockers: []assistantwire.TodoWaitPRBlocker{},
+		}
+		legacy := []edgeRow{
+			{
+				ID:                   "empty_non_nil",
+				After:                []string{},
+				PrerequisiteBlockers: []string{},
+				DoneAt:               &doneRecent,
+				Agents:               []assistantwire.TrayAgent{},
+				Supervision:          &edgeSupervision{Supervisor: "main", Reviews: []assistantwire.TrayReview{}},
+				OtherPRs:             []assistantwire.TrayPR{},
+				ActiveBlockers:       nil, // cleared by projectTodoReads for TodoPhaseDone
+				Wait:                 legacyWait,
+				View:                 legacyView,
+			},
+			{
+				ID:                   "nil_slices",
+				PrerequisiteBlockers: nil,
+				Agents:               nil,
+				Supervision:          &edgeSupervision{Supervisor: "main", Reviews: nil},
+				View:                 &assistantwire.TodoSummary{Phase: assistantwire.TodoPhaseWorking},
+			},
+		}
+		raw, err := json.Marshal(legacy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var want []assistantwire.TrayTodo
+		if err := json.Unmarshal(raw, &want); err != nil {
+			t.Fatal(err)
+		}
+
+		facts := []projection.Facts{
+			{
+				ID:             "empty_non_nil",
+				After:          []string{},
+				DoneAt:         &doneRecent,
+				Agents:         []projection.Agent{},
+				Supervision:    &projection.Supervision{Supervisor: "main", Reviews: []projection.Review{}},
+				OtherPRs:       []projection.PRStatus{},
+				ActiveBlockers: []assistantwire.TodoActiveBlocker{blk}, // still present in facts; must be cleared by TodoPhaseDone
+			},
+			{
+				ID:          "nil_slices",
+				Agents:      nil,
+				Supervision: &projection.Supervision{Supervisor: "main", Reviews: nil},
+			},
+		}
+		got := FromProjection(
+			facts,
+			[]assistantwire.TodoSummary{*legacyView, {Phase: assistantwire.TodoPhaseWorking}},
+			[]*assistantwire.TodoWait{legacyWait, nil},
+			[]*assistantwire.TodoPrimaryWait{nil, nil},
+			at,
+			func(i int, dst *assistantwire.TrayTodo) {
+				ApplyWireDetails(dst, "", "", legacy[i].PrerequisiteBlockers, nil, nil, nil)
+			},
+		)
+
+		if len(got) != len(want) {
+			t.Fatalf("len(got)=%d want=%d", len(got), len(want))
+		}
+		ft := reflect.TypeFor[assistantwire.TrayTodo]()
+		for idx := range want {
+			gv, wv := reflect.ValueOf(got[idx]), reflect.ValueOf(want[idx])
+			for i := range ft.NumField() {
+				if !reflect.DeepEqual(gv.Field(i).Interface(), wv.Field(i).Interface()) {
+					t.Errorf("row[%d] TrayTodo.%s mismatch: FromProjection=%#v legacyJSON=%#v", idx, ft.Field(i).Name, gv.Field(i).Interface(), wv.Field(i).Interface())
+				}
+			}
+		}
+	})
+}
+
 func TestSelectLiveIDsClosureAndColdDoneCount(t *testing.T) {
 	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
 	oldDone := now.Add(-72 * time.Hour)
@@ -269,6 +649,7 @@ func TestSelectLiveIDsClosureAndColdDoneCount(t *testing.T) {
 		{id: "old_prereq", closed: true, doneAt: &oldDone, origin: "main"},
 		{id: "old_child_of_open", closed: true, doneAt: &oldDone, origin: "main", partOf: "open"},
 		{id: "recent_closed", closed: true, doneAt: &recentDone, origin: "main"},
+		{id: "old_child_of_recent_closed", closed: true, doneAt: &oldDone, origin: "main", partOf: "recent_closed"},
 		{id: "manual_old_with_agent", closed: true, doneAt: &oldDone, origin: "", agents: true},
 		{id: "failed_start_closed", closed: false, doneAt: &oldDone, origin: "main"},
 		{id: "cold_1", closed: true, doneAt: &oldDone, origin: "main"},
@@ -282,7 +663,7 @@ func TestSelectLiveIDsClosureAndColdDoneCount(t *testing.T) {
 	if coldDone != 2 {
 		t.Fatalf("coldDone = %d, want 2", coldDone)
 	}
-	for _, wantLive := range []string{"open", "old_parent", "old_prereq", "old_child_of_open", "recent_closed", "manual_old_with_agent", "failed_start_closed"} {
+	for _, wantLive := range []string{"open", "old_parent", "old_prereq", "old_child_of_open", "recent_closed", "old_child_of_recent_closed", "manual_old_with_agent", "failed_start_closed"} {
 		if !live[wantLive] {
 			t.Fatalf("expected %s in live set", wantLive)
 		}
@@ -294,7 +675,7 @@ func TestSelectLiveIDsClosureAndColdDoneCount(t *testing.T) {
 	}
 }
 
-func TestFromProjectionPrunesInertColdRowsAndPreservesLiveClosure(t *testing.T) {
+func TestFromProjectionPrunesInertColdRowsAndDeepClonesNestedPointers(t *testing.T) {
 	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
 	oldDone := now.Add(-100 * time.Hour)
 	recentDone := now.Add(-2 * time.Hour)
@@ -302,24 +683,92 @@ func TestFromProjectionPrunesInertColdRowsAndPreservesLiveClosure(t *testing.T) 
 	facts := []projection.Facts{
 		{ID: "open_1", Title: "Open", Origin: "main", CreatedAt: oldDone, UpdatedAt: now, ActiveBlockers: []assistantwire.TodoActiveBlocker{blk1}},
 		{ID: "recent_1", Title: "Recent", Origin: "main", CreatedAt: oldDone, UpdatedAt: recentDone, DoneAt: &recentDone, ActiveBlockers: []assistantwire.TodoActiveBlocker{blk1}},
+		{ID: "child_of_recent", Title: "Old child of recent parent", Origin: "main", PartOf: "recent_1", CreatedAt: oldDone, UpdatedAt: oldDone, DoneAt: &oldDone},
 		{ID: "cold_1", Title: "Cold", Origin: "main", CreatedAt: oldDone, UpdatedAt: oldDone, DoneAt: &oldDone},
 	}
 	views := []assistantwire.TodoSummary{
-		{Phase: assistantwire.TodoPhaseWorking},
+		{
+			Phase: assistantwire.TodoPhaseWorking,
+			Line:  &assistantwire.TodoLine{Key: "working", Args: map[string]string{"k": "orig"}},
+			Steps: &assistantwire.TodoStepCount{Done: 1, Total: 2},
+			Asks: []assistantwire.OwnerAsk{{
+				ID:   "ask_1",
+				Kind: "decide",
+				Home: "todo",
+				Run:  &assistantwire.TodoRunRef{MachineID: "m1", SessionID: "s1"},
+				Options: []assistantwire.OwnerAskOption{{
+					Label:               "Yes",
+					ExecutionPermission: &assistantwire.TodoExecutionPermission{Mode: "auto", AllowedModes: []string{"auto"}},
+				}},
+			}},
+		},
+		{Phase: assistantwire.TodoPhaseDone},
 		{Phase: assistantwire.TodoPhaseDone},
 		{Phase: assistantwire.TodoPhaseDone},
 	}
-	got := FromProjection(facts, views, nil, nil, now, func(i int, dst *assistantwire.TrayTodo) {
+	waits := []*assistantwire.TodoWait{
+		{
+			Kind:       assistantwire.TodoWaitKindPersonReply,
+			PrBlockers: []assistantwire.TodoWaitPRBlocker{assistantwire.TodoWaitPRBlockerReviewRequired},
+			Contact:    &assistantwire.TodoWaitContact{Channel: "chat", Sender: "alice"},
+			Watch: &assistantwire.TodoWaitWatch{
+				Machine: "box",
+				Observation: &assistantwire.TodoWaitWatchObservation{
+					Result:  &assistantwire.TodoWaitWatchResult{Summary: "ok"},
+					Failure: &assistantwire.TodoWaitWatchFailure{Message: "none"},
+				},
+			},
+		},
+		nil,
+		nil,
+		nil,
+	}
+	primaryWaits := []*assistantwire.TodoPrimaryWait{
+		{
+			TodoWait: *waits[0],
+			RepoID:   "repo_1",
+		},
+		nil,
+		nil,
+		nil,
+	}
+	got := FromProjection(facts, views, waits, primaryWaits, now, func(i int, dst *assistantwire.TrayTodo) {
 		ApplyWireDetails(dst, "task", "developer", []string{}, nil, nil, &assistantwire.TodoChildSummary{Working: i})
 	})
-	if len(got) != 2 {
-		t.Fatalf("len(got) = %d, want 2 (cold_1 pruned)", len(got))
+	if len(got) != 3 {
+		t.Fatalf("len(got) = %d, want 3 (open_1 + recent_1 + child_of_recent; cold_1 pruned)", len(got))
 	}
 	if got[0].ID != "open_1" || !slices.Equal(got[0].ActiveBlockers, []assistantwire.TodoActiveBlocker{blk1}) || got[0].PrerequisiteBlockers == nil {
 		t.Fatalf("open_1 converted unexpectedly: %+v", got[0])
 	}
 	if got[1].ID != "recent_1" || len(got[1].ActiveBlockers) != 0 {
 		t.Fatalf("recent_1 should clear ActiveBlockers when TodoPhaseDone: %+v", got[1])
+	}
+	if got[2].ID != "child_of_recent" {
+		t.Fatalf("child_of_recent should be kept for recently closed parent, got %+v", got[2])
+	}
+
+	// Mutating source projection pointers/maps/slices must not affect the cached TrayTodo snapshot.
+	views[0].Line.Args["k"] = "mutated"
+	views[0].Steps.Done = 99
+	views[0].Asks[0].Run.MachineID = "mutated"
+	views[0].Asks[0].Options[0].ExecutionPermission.AllowedModes[0] = "mutated"
+	waits[0].PrBlockers[0] = assistantwire.TodoWaitPRBlockerConflicts
+	waits[0].Contact.Sender = "mutated"
+	waits[0].Watch.Observation.Result.Summary = "mutated"
+	waits[0].Watch.Observation.Failure.Message = "mutated"
+	primaryWaits[0].Contact.Sender = "mutated"
+
+	if got[0].View.Line.Args["k"] != "orig" ||
+		got[0].View.Steps.Done != 1 ||
+		got[0].View.Asks[0].Run.MachineID != "m1" ||
+		got[0].View.Asks[0].Options[0].ExecutionPermission.AllowedModes[0] != "auto" ||
+		got[0].Wait.PrBlockers[0] != assistantwire.TodoWaitPRBlockerReviewRequired ||
+		got[0].Wait.Contact.Sender != "alice" ||
+		got[0].Wait.Watch.Observation.Result.Summary != "ok" ||
+		got[0].Wait.Watch.Observation.Failure.Message != "none" ||
+		got[0].PrimaryWait.Contact.Sender != "alice" {
+		t.Fatalf("FromProjection aliased source pointers/maps/slices: view=%+v wait=%+v primary=%+v", got[0].View, got[0].Wait, got[0].PrimaryWait)
 	}
 }
 

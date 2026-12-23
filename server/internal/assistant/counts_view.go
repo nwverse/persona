@@ -185,7 +185,7 @@ func (s *Service) todosCountedWith(gen, writes uint64, counts assistantwire.Todo
 func applyTrayExtra(row *listedTodo, dst *assistantwire.TrayTodo) {
 	traytell.ApplyWireDetails(dst, row.ItemType, row.Audience, row.PrerequisiteBlockers, row.DecisionLater, row.RepoGate, row.ChildSummary)
 	if row.Ask != nil && dst.Ask != nil {
-		dst.Ask.Questions = slices.Clone(row.Ask.Questions)
+		dst.Ask.Questions = traytell.CloneQuestions(row.Ask.Questions)
 	}
 	if row.Delivery != nil && dst.Delivery != nil {
 		dst.Delivery.Unblock = row.Delivery.Unblock
@@ -263,19 +263,18 @@ func (s *Service) countTodosLight(ctx context.Context) error {
 	if slices.ContainsFunc(list, func(row listedTodo) bool { return row.StartError != "" }) {
 		superseded = s.todoSupersededFor(list, now)
 	}
+	s.populateTodoEffectiveDirections(list, s.todoDirectionLabels(ctx, cfg))
 	p := s.projectTodoReads(ctx, list, now, superseded, cfg, true, true)
 	if p.err != nil {
 		return p.err
 	}
 	applyTodoProjection(list, p)
-	s.tview.mu.Lock()
-	if gen == s.tview.gen && s.tview.told == nil && writes == s.trevision.writes.Load() {
-		s.tview.next = traytell.MergeNextChanges(s.tview.next, p.facts, p.views)
-		s.todoViewArmLocked()
+	if s.todoViewsSeen(gen, writes, p, liveIDs) {
+		s.todoViewDiffers()
 	}
-	s.tview.mu.Unlock()
 	if p.taskListErr == nil && writes == s.trevision.writes.Load() && gen == s.todoViewGen() {
 		counts := p.counts()
+		// Every excluded cold row is closed-for-good beyond LiveWindow with no live parent/dep/agent link, so it belongs strictly to Sections.Done.
 		counts.Sections.Done += coldDone
 		s.todosCountedWith(gen, writes, counts, p, list, now)
 	}
