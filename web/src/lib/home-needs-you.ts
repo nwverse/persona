@@ -30,14 +30,15 @@ export function homeNeedsYouDecisions(todos: readonly Todo[], interactions: read
       if (v.reason === "agent_asks") return linkedDecisionEvidence(t, interactions).length > 0;
       return ok || v.reason === "owner_decides";
     })
-    .filter((t) => !activeDecisionLater(t));
+    .sort((a, b) => byTime(decisionSinceAt(a), decisionSinceAt(b)) || a.id.localeCompare(b.id));
+  const visible = decisions.filter((t) => !activeDecisionLater(t));
   // Explicit delivery acceptance is its own owner gate, not the dismissed review round that preceded it.
-  const seen = new Set(decisions.map((t) => t.id));
+  const seen = new Set(visible.map((t) => t.id));
   const deliveries = todos.filter((t) =>
     !seen.has(t.id) && !t.done_at && !isCancelled(t) && !decisionDismissed(t) && !activeDecisionLater(t) &&
     heldDelivery(t)?.unblock === "user" &&
     (hubNeedsYouSection(t) === true || (!t.view && t.phase === undefined)));
-  return [...decisions, ...deliveries].sort((a, b) => byTime(decisionSinceAt(a), decisionSinceAt(b)) || a.id.localeCompare(b.id));
+  return [...visible, ...deliveries].sort((a, b) => byTime(decisionSinceAt(a), decisionSinceAt(b)) || a.id.localeCompare(b.id));
 }
 
 /**
