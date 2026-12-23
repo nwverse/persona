@@ -44,7 +44,7 @@ export function AttachedPhotos({ paths, mid, sid, cwd: controlledCWD, resolveThu
           draw: (
             <ChatPicture
               kind="attached"
-              mid={mid}
+              mid={resolveThumbURL && resolveDownloadURL ? undefined : mid}
               sources={[{ url: thumbURL(path), stage: "thumb" }, { url: downloadURL(path), stage: "original" }]}
               imgRef={single ? imageProps.ref : undefined}
               onLoad={single ? imageProps.onLoad : undefined}

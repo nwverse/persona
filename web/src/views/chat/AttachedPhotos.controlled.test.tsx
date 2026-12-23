@@ -10,7 +10,7 @@ const mocks = vi.hoisted(() => ({
   fileThumbURL: vi.fn(),
   fileDownloadURL: vi.fn(),
 }));
-vi.mock("../../lib/store", () => ({ getSession: mocks.getSession, useStore: <T,>(select: (s: { conn: string; machines: never[] }) => T) => select({ conn: "online", machines: [] }) }));
+vi.mock("../../lib/store", () => ({ getSession: mocks.getSession, subscribe: () => () => {}, getState: () => ({ conn: "online", machines: [] }) }));
 vi.mock("../../lib/api", () => ({ fileThumbURL: mocks.fileThumbURL, fileDownloadURL: mocks.fileDownloadURL, onCredentialChange: vi.fn() }));
 vi.mock("../../ui/icons", () => ({ Icon: ({ name }: { name: string }) => <span data-icon={name} /> }));
 vi.mock("./ImageViewer", () => ({

@@ -1,6 +1,6 @@
 // A chat picture that keeps trying until it shows or is known to be gone (#39379). Every picture the chat draws from the
-// hub (a message's own images and its `<attached_images>` photos, a work step's thumbnail, a turn's viewed images) goes
-// through here, so none is left as the browser's broken-image icon:
+// hub (a message's own images and its `<attached_images>` photos, a work step's thumbnail, a turn's viewed images, a
+// queued message's photos) goes through here, so none is left as the browser's broken-image icon:
 // - its sources in order (the thumbnail or preview, then the original): a failed one is signed once more before the
 //   next is tried (a signature that ran out while a lazy picture waited off screen), and a sign that failed counts as a
 //   failed load (no `src` would otherwise wait for ever);
@@ -11,17 +11,18 @@
 // - then the caller's own placeholder; its tile still opens the viewer, which loads the original by itself.
 // The first failed round and the last leave a breadcrumb, and a given-up picture one warning a page load per kind,
 // stage and status (`PictureLoadError`, docs/web/web.md "Error reports"), never a path, a name or a query.
-import { useEffect, useRef, useState, type ComponentPropsWithoutRef, type ReactNode, type Ref } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore, type ComponentPropsWithoutRef, type ReactNode, type Ref } from "react";
 import { ApiError } from "../../lib/api";
 import { reportError, requestCrumb } from "../../lib/error-hook";
-import { useStore } from "../../lib/store";
+import { getState, subscribe, type State } from "../../lib/store";
 import { Icon } from "../../ui/icons";
 import { fetchWithAuth, hasSigParam, isHubApiURL, peekSignedURL, signURL, toHubApiPath } from "../../lib/url-sign-reads";
 
-/** Which picture of the chat: a message's own (message), its attached photo (attached), a work step's (step), a turn's (turn). */
-export type PictureKind = "message" | "attached" | "step" | "turn";
-/** Which request: the hub's thumbnail, the computer's preview, the file itself. */
-export type PictureStage = "thumb" | "preview" | "original";
+/** Which picture of the chat: a message's own (message), its attached photo (attached), a work step's (step), a turn's
+ *  (turn), a queued message's (queue). */
+export type PictureKind = "message" | "attached" | "step" | "turn" | "queue";
+/** Which request: the page's own copy (local), the hub's thumbnail, the computer's preview, the file itself. */
+export type PictureStage = "local" | "thumb" | "preview" | "original";
 export type PictureSource = { url: string; stage: PictureStage };
 
 /** The waits between rounds after the first; their count is how many more rounds a picture gets. */
@@ -46,10 +47,12 @@ interface Try {
   status?: number;
   /** What failed in that round, `<stage>.<load|sign>` each. */
   trail: string[];
+  /** The last failed round that was judged (wait for the next, or stop); -1 before any. */
+  judged: number;
   revivals: number;
 }
 
-const start = (key: string, revivals = 0, attempt = 0): Try => ({ key, round: 0, step: 0, fresh: false, attempt, phase: "load", trail: [], revivals });
+const start = (key: string, revivals = 0, attempt = 0): Try => ({ key, round: 0, step: 0, fresh: false, attempt, phase: "load", trail: [], judged: -1, revivals });
 
 class PictureLoadError extends Error {
   override name = "PictureLoadError";
@@ -93,15 +96,20 @@ export function previewThenOriginal(shown: string | undefined, original: string)
   return shown === original ? [{ url: original, stage: "original" }] : [{ url: shown, stage: "preview" }, { url: original, stage: "original" }];
 }
 
-/** Whether the hub is connected and, for a computer's picture, that computer is online. */
+const reachableIn = (s: State, mid: string) => s.conn === "online" && s.machines.find((m) => m.id === mid)?.online !== false;
+const noSubscribe = () => () => {};
+
+/** Whether the hub is connected and the picture's computer online. Without a computer (a panel that supplies its own
+ *  resources) the store is not read at all. */
 function useReachable(mid: string | undefined) {
-  return useStore((s) => s.conn === "online" && (!mid || s.machines.find((m) => m.id === mid)?.online !== false));
+  return useSyncExternalStore(mid ? subscribe : noSubscribe, () => (mid ? reachableIn(getState(), mid) : true), () => true);
 }
 
 export interface ChatPictureProps extends Omit<ComponentPropsWithoutRef<"img">, "src"> {
   sources: PictureSource[];
   kind: PictureKind;
-  /** The computer the picture comes from: its coming back online starts a given-up picture again. */
+  /** The computer the picture comes from, from the chat's own store: the hub or it coming back online starts a given-up
+   *  picture again. None for a panel that supplies its own resources. */
   mid?: string;
   /** Drawn once the picture gave up; the picture mark, centred, by default. */
   fallback?: ReactNode;
@@ -130,32 +138,31 @@ export function ChatPicture({ sources, kind, mid, fallback, imgRef, onError, ...
       return { ...p, phase: "wait", trail, status: p.round === 0 ? signed : p.status };
     });
 
-  // a round failed: read why once, then wait for the next round or stop
+  // a round failed: judge it once (the first after a probe for its status), then wait for the next round or stop
   const own = sources.every((x) => !isHubApiURL(x.url));
-  const probing = s.phase === "wait" && s.round === 0 && s.status === undefined && !own;
+  const judging = s.phase === "wait" && s.judged !== s.round;
+  const probing = judging && s.round === 0 && s.status === undefined && !own;
   useEffect(() => {
-    if (s.phase !== "wait") return;
+    if (!judging) return;
     const last = sources[sources.length - 1]?.url;
-    const decide = (status: number | undefined) =>
-      update((p) => {
-        if (p.phase !== "wait") return p;
-        const next = { ...p, status: p.round === 0 ? status : p.status };
-        const gone = own || (next.status !== undefined && GONE.has(next.status)) || p.round >= RETRY_DELAYS_MS.length;
-        record(kind, next, last, gone);
-        return gone ? { ...next, phase: "gone" } : next;
-      });
+    const judge = (status: number | undefined) => {
+      const next = { ...s, status: s.round === 0 ? status : s.status };
+      const gone = own || (next.status !== undefined && GONE.has(next.status)) || s.round >= RETRY_DELAYS_MS.length;
+      if (s.round === 0 || gone) record(kind, next, last, gone);
+      update((p) => (p.phase === "wait" && p.round === s.round && p.judged !== p.round ? { ...p, status: next.status, judged: p.round, phase: gone ? "gone" : "wait" } : p));
+    };
     if (!probing) {
-      if (s.round === 0 || s.round >= RETRY_DELAYS_MS.length || own) decide(s.status);
+      judge(s.status);
       return;
     }
     const ac = new AbortController();
-    void probe(last!, ac.signal).then((status) => !ac.signal.aborted && decide(status));
+    void probe(last!, ac.signal).then((status) => !ac.signal.aborted && judge(status));
     return () => ac.abort();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [s.phase, s.round, probing, key]);
+  }, [judging, probing, s.round, key]);
 
   // the next round: after its delay, at once when the browser is back online, never while the page is hidden
-  const waiting = s.phase === "wait" && !probing && s.round < RETRY_DELAYS_MS.length && !own && !(s.status !== undefined && GONE.has(s.status));
+  const waiting = s.phase === "wait" && s.judged === s.round;
   useEffect(() => {
     if (!waiting) return;
     let due = false;

@@ -209,7 +209,7 @@ describe.each(Object.entries(renderers))("%s", (_name, r) => {
     expect((error as Error).message).toBe(`${r.kind} picture: ${r.kind === "attached" ? "thumb" : "preview"}.load original.load 503`);
     expect((error as Error).message).not.toMatch(/photos|one|main|chat/);
     expect([mechanism, level]).toEqual(["picture", "warning"]);
-    expect(hooks.requestCrumb).toHaveBeenCalled();
+    expect(hooks.requestCrumb).toHaveBeenCalledTimes(2); // its first failed round and its last
     for (const [, path] of hooks.requestCrumb.mock.calls) expect(path).toMatch(/^\/api\/v1\//);
 
     inventory([{ ...machine, online: false }]);
