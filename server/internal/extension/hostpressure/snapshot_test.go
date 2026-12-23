@@ -263,12 +263,23 @@ func TestStartWritesFreshSnapshotsAndStopsCleanly(t *testing.T) {
 	if c := Current(t0); c.SampledAtUnixMS != int64(last) {
 		t.Fatalf("Current is not the running sampler's: %+v", c)
 	}
-	stale := filepath.Join(dir, pressurewire.SnapshotName+".tmp-interrupted")
+	stale := filepath.Join(dir, tempPrefix(path)+"interrupted")
 	if err := os.WriteFile(stale, []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Another process's temporary file (a newer Manager mid-write during a cutover) is not this one's to remove.
+	other := filepath.Join(dir, pressurewire.SnapshotName+".tmp-0-writing")
+	if err := os.WriteFile(other, []byte("{"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	h.stop()
 	h.run.Stop() // idempotent
+	if _, err := os.Lstat(other); err != nil {
+		t.Fatalf("another process's temporary file was removed: %v", err)
+	}
+	if err := os.Remove(other); err != nil {
+		t.Fatal(err)
+	}
 	noTemporaries(t, dir)
 	if c := Current(t0); len(c.Reasons) != 1 || c.Reasons[0] != pressurewire.ReasonSamplerUnavailable {
 		t.Fatalf("still installed after Stop: %+v", c)

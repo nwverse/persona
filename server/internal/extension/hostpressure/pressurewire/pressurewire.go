@@ -35,7 +35,7 @@ const (
 	ReasonIOPSI              = "io_psi"              // Linux IO pressure stall
 	ReasonCPUPSI             = "cpu_psi"             // Linux CPU pressure stall
 	ReasonLoad               = "load"                // load average per CPU
-	ReasonMemorySoftLimit    = "memory_soft_limit"   // the live heap is close to the soft memory limit
+	ReasonMemorySoftLimit    = "mem_soft_limit"      // the live heap is close to the soft memory limit
 	ReasonSamplerUnavailable = "sampler_unavailable" // no sampler runs in the process that answered (always L0)
 )
 

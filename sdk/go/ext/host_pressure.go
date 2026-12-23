@@ -64,8 +64,9 @@ type Pressure struct {
 //
 // A hub from before host.pressure answers unknown_method (or method_not_found); that is L0 with reason
 // "unsupported" and no error, so a caller never holds back on an older hub. Any other failure (the call timed out,
-// ctx ended) is L0 and the error: L0 is still safe to act on. An empty tier, and a tier from a newer hub this SDK
-// does not know, read as L0 (the latter with reason "unknown_tier"). Reasons are never nil.
+// ctx ended, an answer that does not decode) is L0 and the error: L0 is still safe to act on. An empty tier, and a
+// tier from a newer hub this SDK does not know, read as L0 with no RetryAfterMS (the latter with reason
+// "unknown_tier"). Reasons are never nil.
 func ReadPressure(p Pressure, err error) (Pressure, error) {
 	var e *Error
 	switch {
@@ -80,9 +81,9 @@ func ReadPressure(p Pressure, err error) (Pressure, error) {
 	switch p.Tier {
 	case PressureL0, PressureL1, PressureL2:
 	case "":
-		p.Tier = PressureL0
+		p.Tier, p.RetryAfterMS = PressureL0, 0
 	default:
-		p.Tier, p.Reasons = PressureL0, append(p.Reasons, PressureReasonUnknownTier)
+		p.Tier, p.RetryAfterMS, p.Reasons = PressureL0, 0, append(p.Reasons, PressureReasonUnknownTier)
 	}
 	return p, nil
 }

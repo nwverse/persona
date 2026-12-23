@@ -3,6 +3,7 @@ package host
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -48,5 +49,25 @@ func TestHostPressureNeedsNoScope(t *testing.T) {
 	case m := <-reached:
 		t.Fatalf("host.pressure reached the spec's Handle (%s)", m)
 	default:
+	}
+}
+
+// A spec with no Handle still answers host.pressure; any other call it is asked gets the peer's own "no handler".
+func TestHostPressureWithoutHandle(t *testing.T) {
+	s := spec(t, "rpc")
+	s.Startup = true
+	s.Handle = nil
+	p := running(t, s)
+
+	var got pressurewire.Snapshot
+	if err := p.Call(context.Background(), "demo.pressure", nil, &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Tier != pressurewire.TierL0 || len(got.Reasons) != 1 || got.Reasons[0] != pressurewire.ReasonSamplerUnavailable {
+		t.Fatalf("without a sampler: %+v", got)
+	}
+	var out string
+	if err := p.Call(context.Background(), "demo.ask", nil, &out); err == nil || !strings.Contains(err.Error(), "no handler for demo.secret") {
+		t.Fatalf("a call with no Handle: %q, %v", out, err)
 	}
 }

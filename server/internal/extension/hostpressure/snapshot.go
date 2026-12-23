@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -69,7 +70,7 @@ func writeSnapshot(path string, snap pressurewire.Snapshot) error {
 	if len(body) > MaxSnapshotBytes {
 		return fmt.Errorf("pressure snapshot is %d bytes, over %d", len(body), MaxSnapshotBytes)
 	}
-	f, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-*")
+	f, err := os.CreateTemp(filepath.Dir(path), tempPrefix(path)+"*")
 	if err != nil {
 		return err
 	}
@@ -97,9 +98,16 @@ func writeSnapshot(path string, snap pressurewire.Snapshot) error {
 	return nil
 }
 
-// removeTemporaries removes what an interrupted write left next to path: regular files with its temporary prefix.
+// tempPrefix is the name this process's temporary files for path start with. It carries the process id, so while
+// an old and a new Manager overlap during a cutover neither removes the other's temporary file mid-write.
+func tempPrefix(path string) string {
+	return filepath.Base(path) + ".tmp-" + strconv.Itoa(os.Getpid()) + "-"
+}
+
+// removeTemporaries removes what an interrupted write of this process left next to path: regular files with its
+// temporary prefix (another process's are left alone).
 func removeTemporaries(path string) {
-	matches, _ := filepath.Glob(filepath.Join(filepath.Dir(path), globEscape(filepath.Base(path))+".tmp-*"))
+	matches, _ := filepath.Glob(filepath.Join(filepath.Dir(path), globEscape(tempPrefix(path))+"*"))
 	for _, m := range matches {
 		if fi, err := os.Lstat(m); err == nil && fi.Mode().IsRegular() {
 			_ = os.Remove(m)

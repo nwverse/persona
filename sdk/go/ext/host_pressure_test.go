@@ -61,14 +61,30 @@ func TestHostPressureDecodesTheAnswer(t *testing.T) {
 
 // An empty tier, and a tier from a newer hub this SDK does not know, read as L0 (fail open).
 func TestHostPressureNormalizesTiers(t *testing.T) {
-	for raw, want := range map[string]PressureTier{`{}`: PressureL0, `{"tier":"L1"}`: PressureL1, `{"tier":"L9"}`: PressureL0} {
+	for raw, want := range map[string]PressureTier{`{"retry_after_ms":5000}`: PressureL0, `{"tier":"L1","retry_after_ms":2000}`: PressureL1,
+		`{"tier":"L9","retry_after_ms":5000}`: PressureL0} {
 		h := scriptedHub(t, func(string, json.RawMessage) (any, *Error) { return json.RawMessage(raw), nil })
 		p, err := hostPressure(h)
 		if err != nil || p.Tier != want || p.Reasons == nil {
 			t.Fatalf("%s: %+v, %v", raw, p, err)
 		}
-		if raw == `{"tier":"L9"}` && p.Reasons[len(p.Reasons)-1] != PressureReasonUnknownTier {
+		if (want == PressureL0) != (p.RetryAfterMS == 0) {
+			t.Fatalf("%s: retry_after_ms %d", raw, p.RetryAfterMS)
+		}
+		if raw == `{"tier":"L9","retry_after_ms":5000}` && p.Reasons[len(p.Reasons)-1] != PressureReasonUnknownTier {
 			t.Fatalf("%s: reasons %v", raw, p.Reasons)
+		}
+	}
+}
+
+// An answer that does not decode (a tier that is no string, a malformed document) is L0 with nothing to wait for,
+// and the decoding error.
+func TestHostPressureUndecodableAnswerIsL0(t *testing.T) {
+	for _, raw := range []string{`{"tier":2,"retry_after_ms":5000}`, `{"tier":"L2","retry_after_ms":"soon"}`, `[1,2]`} {
+		h := scriptedHub(t, func(string, json.RawMessage) (any, *Error) { return json.RawMessage(raw), nil })
+		p, err := hostPressure(h)
+		if err == nil || p.Tier != PressureL0 || p.RetryAfterMS != 0 || p.Reasons == nil {
+			t.Fatalf("%s: %+v, %v", raw, p, err)
 		}
 	}
 }

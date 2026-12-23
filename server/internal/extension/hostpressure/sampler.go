@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"runtime/debug"
 	"runtime/metrics"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -105,7 +106,15 @@ func (s *Sampler) Sample(now time.Time) pressurewire.Snapshot {
 		s.prevKnown = false
 	}
 	s.last, s.sampled = s.ctrl.observe(now, r.snap), true
-	return s.last
+	return s.lastCopy()
+}
+
+// lastCopy is the latest snapshot with reasons of its own, so a caller that changes them changes no other answer.
+// s.mu is held.
+func (s *Sampler) lastCopy() pressurewire.Snapshot {
+	out := s.last
+	out.Reasons = slices.Clone(s.last.Reasons)
+	return out
 }
 
 // Current is the latest snapshot, or Unavailable at now before the first sample.
@@ -115,7 +124,7 @@ func (s *Sampler) Current(now time.Time) pressurewire.Snapshot {
 	if !s.sampled {
 		return Unavailable(now)
 	}
-	return s.last
+	return s.lastCopy()
 }
 
 // reading is one sample's readings (snap's tier and time are not set yet) and the pool's cumulative counters.

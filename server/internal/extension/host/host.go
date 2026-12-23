@@ -1164,20 +1164,21 @@ func (p *Proc) runOnce(ctx context.Context, onReset func()) (wasUp bool, _ error
 		} else {
 			peer.Limits = p.spec.RPCBounds
 		}
-		if p.spec.Handle != nil {
-			peer.OnRequest = func(ctx context.Context, method string, params json.RawMessage) (any, error) {
-				if method == pressurewire.Method { // the host's own and open to every extension, like host.busy: a read-only load signal
-					return hostpressure.Current(time.Now()), nil
-				}
-				call, cancel := context.WithCancel(context.WithValue(ctx, invocationRunKey{}, InvocationRun(runCtx)))
-				stop := context.AfterFunc(runCtx, cancel)
-				defer stop()
-				defer cancel()
-				if err := runCtx.Err(); err != nil {
-					return nil, err
-				}
-				return p.spec.Handle(call, method, params)
+		peer.OnRequest = func(ctx context.Context, method string, params json.RawMessage) (any, error) {
+			if method == pressurewire.Method { // the host's own and open to every extension, like host.busy: a read-only load signal
+				return hostpressure.Current(time.Now()), nil
 			}
+			if p.spec.Handle == nil { // what the peer answers without OnRequest
+				return nil, fmt.Errorf("no handler for %s", method)
+			}
+			call, cancel := context.WithCancel(context.WithValue(ctx, invocationRunKey{}, InvocationRun(runCtx)))
+			stop := context.AfterFunc(runCtx, cancel)
+			defer stop()
+			defer cancel()
+			if err := runCtx.Err(); err != nil {
+				return nil, err
+			}
+			return p.spec.Handle(call, method, params)
 		}
 		peer.OnEvent = func(event string, params json.RawMessage) {
 			if event == extension.EventBusy { // the host's own: the hub's side never sees it
