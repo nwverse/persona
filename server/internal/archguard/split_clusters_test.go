@@ -888,8 +888,10 @@ var movedClusters = []struct {
 		"skillImportOutput", "skillImportTarget", "validSkillImport", "cleanSkillImportError", "writeSkillImportError",
 		"skillImportArguments", "skillImportToolError"}},
 	// The machine handoff (#7891): POST /api/v1/assistant/machine-handoffs and the loop that moves the owner's agents to
-	// another computer, a component whose accessor, Host adapter and forwarders are in machinehandoff_wire.go, beside
-	// the to-do book's read (machineHandoffOwnsAgent) and the main conversation's reservation (handoffMain), which stay.
+	// another computer, a component whose typed ports and Host adapter are in kernel/assembly/machinehandoff.go and
+	// whose root accessor and forwarders are in service.go, beside the to-do book's read
+	// (machineHandoffOwnsAgent in agent_control.go) and the main conversation's reservation (handoffMain in start.go),
+	// which stay.
 	// The prefix is the moved file's full name, so the root's machine_*.go files stay out of it. The row lists the set's
 	// own top-level names that left, which the package keeps unexported (it exports Store, which the root declares as
 	// its alias of platform.Store, and machineHandoffStore is the root's alias of it); the rest were Service methods,
@@ -1413,12 +1415,13 @@ var movedClusters = []struct {
 	// rate/coalesce limits and owner-turn hop verification (a2a_wake.go) and the in-session routing book
 	// (a2a_inturn.go). Those four root files are deleted, so their exact prefixes are locked against return.
 	// The root keeps a thin compatibility bridge: type aliases (a2aTask = a2ahop.Task, a2aWakeBook = a2ahop.WakeBook,
-	// inTurnNote = a2ahop.Note, ...), shared error/sentinel variables, status/window constants, the a2ahop.Deps
-	// adapter over *Service and the historical *Service delegators in a2ahop_wire.go / a2ahop_delegators.go, plus the
-	// not-yet-moved HTTP/tools/resolve/read entry points (A2A-2). The names below left under their old root names and
-	// must not be redeclared; names that remain as aliases or lowercase forwarders are intentionally omitted. The old
-	// mutable a2aWakeSenderMax package variable became a2ahop.WakeSenderMax (overridable via WakeBook.SenderMax for
-	// tests), so its old root name is locked too.
+	// inTurnNote = a2ahop.Note, ...), shared error/sentinel variables, status/window constants and the historical
+	// *Service delegators in a2ahop_delegators.go. kernel/assembly/a2ahop.go owns the a2ahop.Deps adapter over typed
+	// function ports; the root supplies those ports beside the aliases, including the relay-book bodies that must
+	// stay under the root's single relay lock. The not-yet-moved HTTP/tools/resolve/read entry points remain too
+	// (A2A-2). The names below are left under their old root names and must not be redeclared; names that remain as
+	// aliases or lowercase forwarders are intentionally omitted. The old mutable a2aWakeSenderMax package variable
+	// became a2ahop.WakeSenderMax (overridable via WakeBook.SenderMax for tests), so its old root name is locked too.
 	{"assistant", "assistant/a2ahop", []string{
 		"a2a_delivery.go", "a2a.go", "a2a_wake.go", "a2a_inturn.go",
 	}, []string{
