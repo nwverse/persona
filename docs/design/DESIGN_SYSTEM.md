@@ -4866,19 +4866,21 @@ the tag "planning". A chat is in one group at a time, which the hub keeps on eve
 "Conversation tags"): moving it replaces its group tag and keeps its other tags. The list, its order and its colors are the hub's
 `conversation_groups`, separate from All chats' filter entries (#12018), which stand in until it is set.
 
-- **A group** is a capsule (`rounded-full`, the group's `--hue-*` at 18 % over the sidebar, `text-label` semibold in
-  `--ink`) that folds the group, followed by its count and, folded, the same state tally as the other groups. Its chats
-  sit a level in with a 2 px bar of its color on their left; the rows are Recent's rows. An empty group stays, saying
+- **A group** is a label (`rounded-chip`, a step tighter than the rows' own corner; the group's `--hue-*` at 18 % over
+  the sidebar, `text-label` semibold in `--ink`) that folds the group, followed by its count and, folded, the same state
+  tally as the other groups. A 2 px bar of its color runs down the left of its chats, whole at all times: a row's fill
+  (open, hover), its focus ring and the drop line start 3 px or more right of the bar, while marks and titles stay in line
+  with the rows outside a group (`tagGroupRowsStyle`, `sidebar-row-start`). An empty group stays, saying
   "Drag chats here". The colors are eight of the existing `--hue-*` (gray, blue, green, amber, orange, pink, purple,
   teal); red is left for errors, and white text on a solid color would be under 4.5:1 for seven of them.
 - **On a group**: ✎ at the end of its row on hover (always on a touch screen) edits its name and color in place; a right
   click (a long press) opens Edit group…, Move up, Move down and Ungroup. Ungroup removes only the group: its chats keep
-  the tag and go back to Recent, and the toast's Undo puts it back. A capsule is dragged to reorder the groups, with the
+  the tag and go back to Recent, and the toast's Undo puts it back. A label is dragged to reorder the groups, with the
   directions' 2 px accent drop line.
 - **On a chat** (Recent's or a group's; not the main chat, a direction lead or the built-in supervisor): its menu starts
   with **New group…**, **Move to group ›** (each group with its color dot, the current one checked, New group… last) and
   **Remove from group** while it is in one. A held chat (300 ms, as in "Arranging conversations in place") lands in a
-  group when dropped on its capsule (a 2 px accent ring) or among its rows, and leaves its group when dropped on Recent.
+  group when dropped on its label (a 2 px accent ring) or among its rows, and leaves its group when dropped on Recent.
 - **New group / Edit group** is a small card beside what opened it, a bottom sheet on a phone: a name field (the search
   field's look), the eight colors as a radio group, and for a new group the in-use tags that are not groups yet as one-click
   names; a name ungrouped chats already carry says they join too (one already in a group stays there). Enter creates; a color applies at once; a rename reaches
