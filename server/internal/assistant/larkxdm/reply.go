@@ -49,6 +49,9 @@ func (s *Service) fullSessionMatches(ctx context.Context, rec *record, session s
 	if rec.SessionID != "" && rec.SessionID == session {
 		return true
 	}
+	if rec.ToolSession != "" && rec.ToolSession == session {
+		return true
+	}
 	if rec.PreboundSessionID != "" && rec.PreboundSessionID == session {
 		return true
 	}

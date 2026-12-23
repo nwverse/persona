@@ -76,13 +76,13 @@ func TestBuiltinAgyDMVisitorStartAndAnswerBinding(t *testing.T) {
 		t.Fatalf("VisitorOf(child-agent-1) = %q, want prebound-1", got)
 	}
 
-	// Refusals: external agy, codex, built-in agy on session.start, and built-in agy under Unsure stay blocked.
+	// Refusals: external agy, built-in agy on session.start, and built-in agy under Unsure stay blocked.
+	// Built-in codex is admitted by the upstream codex binding path (#39823) and is covered by
+	// TestVisitorCodexStarts; this PR must not re-block it.
 	for name, tc := range map[string]struct {
 		root, method, launcher string
 	}{
 		"external agy assistant.send": {"prebound-1", assistantwire.DeviceAssistantSend, "ext-agy"},
-		"codex assistant.send":        {"prebound-1", assistantwire.DeviceAssistantSend, "codex"},
-		"codex session.start":         {"prebound-1", "session.start", "codex"},
 		"builtin agy session.start":   {"prebound-1", "session.start", "agy"},
 		"builtin agy unsure":          {Unsure, assistantwire.DeviceAssistantSend, "agy"},
 	} {
