@@ -367,7 +367,7 @@ func TestTimelineHistoryRotationPG(t *testing.T) {
 		}{
 			{"nothing_changed", "", false, ids(30, 31)},
 			{"a_third_turn_without_a_judgment", "u13#0", false, append(ids(13, 14), ids(30, 31)...)},
-			{"a_first_turn_judged_on_other_words", "", true, ids(11, 31)},
+			{"a_first_turn_judged_on_other_words", "", true, append(ids(11, 12), ids(13, 31)...)}, // u12 was judged on u11's new words
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				h := &rotationHost{timelineCacheHost: newTimelineCacheHost(0), events: make(chan struct{}, 8), most: 20, omit: tc.omit}
