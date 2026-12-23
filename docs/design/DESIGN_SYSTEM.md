@@ -208,7 +208,7 @@ Needs you is blue on every client (`docs/design/DECISIONS.md`, 11-11). Android r
 | --- | --- | --- |
 | `Fill` | `well` quaternary system fill, `chip` tertiary, `pressed` secondary, `scrim` black 0.45 dark / 0.2 light | `apple/Shared/Design/Theme.swift:229-240` |
 | `Diff` | add `#1D7A4C`/`#4CC38A`, del `#C62B33`/`#FF6369`, changed `#8A6A00`/`#E3B341` | `apple/Shared/Design/Theme.swift:170-176` |
-| `Hue` (categories only) | blue, orange, green, purple, indigo, pink, gray; with red, amber, yellow, teal, also an extension's 11 named colors (UI version 6, `ExtensionUIStyle.color`), on marks only, never text. The one exception is a `scene`'s shapes (UI version 11, #12544): they are content, like a picture's pixels, so the extension colors them (`#RRGGBB`); its pins and every control around the model keep these colors and the app's ink | `apple/Shared/Design/Theme.swift` |
+| `Hue` (categories only) | blue, orange, green, purple, indigo, pink, gray; with red, amber, yellow, teal, also an extension's 11 named colors (UI version 6, `ExtensionUIStyle.color`), on marks only, never text. The one exception is a `scene`'s shapes (UI version 11, #12544): they are content, like a picture's pixels, so the extension colors them (`#RRGGBB`); its pins and every control around the model keep these colors and the app's ink. On the web they also color a file's icon by its kind (#39885; `../web/web.md`, "File paths in messages") | `apple/Shared/Design/Theme.swift` |
 | `ModeTone` (permission modes, #3719) | asks first: secondary ink; plans: teal `#0E7C86`/`#4FD1C5`; acts within limits (Auto-Edit, Auto): `Hue.purple`; allows everything: `danger`. None is an agent state's color | `apple/Shared/Design/Theme.swift` (`Theme.ModeTone`) |
 | `Shell` (same in every style) | composer `#FFFFFF`/`#1F1F21`, stroke `#E3E3E3`/`#3A3A3C`, ink `#0D0D0D`/`#F2F2F2`, segment `#E6E6E6`/`#3A3A3C`, drawer `#F9F9F9`/`#171717` | `apple/Shared/Design/Theme.swift:840-873` |
 | `ChatBox` | user `#E3EDFD`/`#1C2F47`, persona `#F0F0F3`/`#2A2A2E` | `apple/Shared/Design/ChatLayoutTokens.swift:18-23` |
@@ -583,6 +583,11 @@ on-demand model panel, not the everyday Assistant home (#6887).
   is visible: 40% of the visible height) and scroll inside past it; under the cap nothing is clipped. In the sent
   bubble the pictures, files and context chips sit above it in that order, and its forwards, quote and comments open
   it, so both read pictures → files → chips → forwards → quote → comments → words.
+- Web Assistant keeps draft preview hidden until the user pins it under Draft tools in Interface Layout.
+  In new and ongoing conversations outside dedicated spaces, the eye then appears when the draft or a pasted text chip has words.
+  A scrollable Markdown preview takes the field's place and receives focus. The editor stays mounted. The pencil or Escape
+  restores the selection. The preview leaves external images unloaded and keeps the toolbar and status row in view.
+  Send uses the original text and attachments.
 - Web attachments (#15408): photos and remote files share one wrapping strip above the field with an 8 px gap.
   The 52 px tiles use the control radius (8 px) and an inset `line` border: the strip sits on the composer card's 6 px
   padding, so the tiles' corners are concentric with the card's 14 px ones; the picture inside its 1 px frame takes 7 px.
