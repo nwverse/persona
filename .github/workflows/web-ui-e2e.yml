@@ -15,6 +15,11 @@ on:
       - scripts/ci/web-ui-e2e.sh
       - scripts/mock/**
       - web/e2e/ui/core-tasks-needs-you.spec.ts
+      # The spec finds controls by English labels and relies on the Playwright harness/global setup, so label catalog
+      # and harness changes must start this smoke too (the three locale catalogs change together per web/AGENTS.md).
+      - web/src/i18n/locales/**
+      - web/playwright.config.ts
+      - web/e2e/ui/fonts-check.ts
       # The four surfaces share the store/domain projection in web/src/lib; keep the trigger broad there so a new
       # adapter or classifier cannot silently bypass the gate.
       - web/src/lib/**

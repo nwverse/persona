@@ -30982,13 +30982,19 @@ class H(BaseHTTPRequestHandler):
     do_PATCH = do_POST
 
     def web_file(self, p):
-        """MOCK_WEB=<web/dist>: the built web client's files, and its index.html for /screen/<machine> (#1184)."""
+        """MOCK_WEB=<web/dist>: serve a built file under the web root when it exists (assets and root files such as
+        /sw.js or /manifest.webmanifest), and index.html for SPA routes and /screen/<machine> (#1184)."""
         root = os.path.realpath(MOCK_WEB)
-        f = os.path.realpath(os.path.join(root, p.lstrip("/"))) if p.startswith("/assets/") else os.path.join(root, "index.html")
-        if not f.startswith(root + os.sep) or not os.path.isfile(f): return self.send_json({"error": "not found"}, 404)
+        candidate = os.path.realpath(os.path.join(root, p.lstrip("/")))
+        if candidate.startswith(root + os.sep) and os.path.isfile(candidate):
+            f = candidate
+        else:
+            f = os.path.join(root, "index.html")
+            if not os.path.isfile(f): return self.send_json({"error": "not found"}, 404)
         body = open(f, "rb").read()
-        kind = {".js": "text/javascript", ".css": "text/css", ".html": "text/html; charset=utf-8", ".woff2": "font/woff2",
-                ".svg": "image/svg+xml"}.get(os.path.splitext(f)[1], "application/octet-stream")
+        kind = {".js": "text/javascript", ".mjs": "text/javascript", ".css": "text/css", ".html": "text/html; charset=utf-8",
+                ".json": "application/json", ".webmanifest": "application/manifest+json", ".png": "image/png",
+                ".ico": "image/x-icon", ".woff2": "font/woff2", ".svg": "image/svg+xml"}.get(os.path.splitext(f)[1], "application/octet-stream")
         self.send_response(200); self.send_header("Content-Type", kind); self.send_header("Content-Length", str(len(body)))
         self.end_headers(); self.wfile.write(body)
 

@@ -96,6 +96,8 @@ class CoreTasksNeedsYouSmokeTests(unittest.TestCase):
         ledger_row = next((t for t in todos_body["todos"] if t["id"] == SMOKE), None)
         self.assertIsNotNone(ledger_row, "the ledger twin keeps the tree count consistent")
         self.assertEqual(ledger_row["view"]["section"], "needs_you")
+        # The reason must be a wire-valid TodoReason; "decision" is rejected by hubNeedsYouSection.
+        self.assertEqual(ledger_row["view"]["reason"], "owner_decides")
 
     def test_without_the_switch_the_smoke_task_is_absent(self):
         # A second hub with the switch off must keep the established fixture surface unchanged.

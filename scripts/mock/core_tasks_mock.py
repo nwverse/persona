@@ -370,7 +370,9 @@ def _install_smoke_todo(d):
                         "item_type": "task", "agents": [], "spaces": [], "origin": SMOKE_LEADER,
                         "supervision": {"supervisor": SMOKE_LEADER, "state": "needs_user", "done_when": [],
                                         "round": 1, "reviews": [], "updated_at": _at(0.2)},
-                        "view": {"phase": "needs_you", "section": "needs_you", "reason": "decision", "rank": 0,
+                        # reason must be a known TodoReason (web/src/lib/todo-view-wire.ts): "decision" is not, and an
+                        # unknown reason makes the hubNeedsYouSection projection reject the whole view.
+                        "view": {"phase": "needs_you", "section": "needs_you", "reason": "owner_decides", "rank": 0,
                                  "asks": [{"id": "ask_core_smoke", "kind": "decision", "text": SMOKE_QUESTION,
                                            "recommend": "Friday",
                                            "options": [{"label": "Friday"}, {"label": "Monday"}], "risk": "safe"}]}})
