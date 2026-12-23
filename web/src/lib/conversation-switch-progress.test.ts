@@ -7,7 +7,7 @@ import { t } from "../i18n";
 import { ApiError } from "./api";
 import { followConversationSwitch } from "./conversation-switch-progress";
 
-const session = { machine_id: "box", session_id: "chat" };
+const session = { machine_id: "box", session_id: "chat", title: "" };
 
 /** Runs the follow to its end against `answers`, the last of which repeats. */
 async function follow(...answers: (string | Error)[]) {
