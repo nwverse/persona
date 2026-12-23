@@ -3370,5 +3370,49 @@ class SpaceProWave45MachineManagementTest {
         val outOpt = parCoord.fetchDashboardWithPartialTracking(httpGen, "http://127.0.0.1:18499", "tok", fakeClient, { true })
         assertFalse("Malformed optional sample field must preserve WireSerializer tolerance", outOpt.partialFailure)
         assertTrue("m2" in outOpt.machines)
+
+        // 4) Round 17 P2: Three-owner sequence — Deploy error + preserved Reconnected + Remove(restartRequired=true):
+        //    dismissing Deploy error must surface Reconnected alongside persistent restartRequired=true (never masked)!
+        val hThreeOwner = Harness(
+            SpatialUiState(
+                workspaceMode = WorkspaceMode.Live("hub-1", "http://127.0.0.1:18499", ConnectionState.Online),
+                hubFeatures = setOf("machine_remove"),
+                machines = listOf(m1A),
+                machineManagement = SpatialMachineManagementState(hubGeneration = 84L),
+            ),
+        )
+        hThreeOwner.wire.deployHandler = { throw HubFailure(HubError.Timeout, detail = "read timed out") }
+        hThreeOwner.wire.removeHandler = { MachineRemoveResult(restartRequired = true) }
+        hThreeOwner.coordinator.deployMachine("m1", expectedHubGen = 84L, expectedManagerOwner = "manager-a")
+        timed { hThreeOwner.coordinator.awaitActiveJobsForTest() }
+        hThreeOwner.coordinator.reconnectMachine("m1", expectedHubGen = 84L, expectedManagerOwner = "manager-a")
+        timed { hThreeOwner.coordinator.awaitActiveJobsForTest() }
+        hThreeOwner.applyAuthoritativeRosterLocked(listOf(m1A.copy(online = false)))
+        hThreeOwner.applyAuthoritativeRosterLocked(listOf(m1A.copy(online = true)))
+        val depErrToken = hThreeOwner.state.value.machineManagement.forMachine("m1").feedback!!.token
+        assertEquals(SpatialMachineErrorKind.Offline, hThreeOwner.state.value.machineManagement.forMachine("m1").feedback?.errorKind)
+        // Removal succeeds with restartRequired = true!
+        hThreeOwner.coordinator.openRemoveConfirm("m1", expectedHubGen = 84L, expectedManagerOwner = "manager-a")
+        hThreeOwner.coordinator.confirmRemove("m1", hThreeOwner.state.value.machineManagement.removePrompt!!.confirmToken, expectedHubGen = 84L)
+        timed { hThreeOwner.coordinator.awaitActiveJobsForTest() }
+        assertTrue(hThreeOwner.state.value.machineManagement.forMachine("m1").restartRequired)
+        assertNull(
+            "restartRequired must not duplicate RemovedRestartRequired into dismissible Remove feedback slot",
+            hThreeOwner.state.value.machineManagement.forMachine("m1").feedbackByOwner[persona.spacepro.state.SpatialMachineFeedbackOwner.Remove],
+        )
+        // Dismiss Deploy error -> preserved Reconnected notice MUST surface immediately alongside persistent restartRequired!
+        hThreeOwner.coordinator.dismissMachineFeedback("m1", expectedFeedbackToken = depErrToken, expectedHubGen = 84L)
+        assertTrue(hThreeOwner.state.value.machineManagement.forMachine("m1").restartRequired)
+        assertEquals(
+            "Preserved Reconnected notice must remain accessible after dismissing Deploy error under restartRequired",
+            SpatialMachineNoticeKind.Reconnected,
+            hThreeOwner.state.value.machineManagement.forMachine("m1").feedback?.noticeKind,
+        )
+        // Dismiss Reconnected -> dismissible feedback clears cleanly while persistent restartRequired remains true!
+        val recTok = hThreeOwner.state.value.machineManagement.forMachine("m1").feedback!!.token
+        hThreeOwner.coordinator.dismissMachineFeedback("m1", expectedFeedbackToken = recTok, expectedHubGen = 84L)
+        assertNull(hThreeOwner.state.value.machineManagement.forMachine("m1").feedback)
+        assertTrue(hThreeOwner.state.value.machineManagement.forMachine("m1").restartRequired)
+        assertEquals(0, hThreeOwner.coordinator.trackedBookkeepingSizeForTest())
     }
 }

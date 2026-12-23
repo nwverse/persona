@@ -308,9 +308,7 @@ internal fun SpatialMachineManagementSection(
             }
         }
 
-        detail.feedback?.takeUnless {
-            detail.restartRequired && it.noticeKind == SpatialMachineNoticeKind.RemovedRestartRequired
-        }?.let { fb ->
+        detail.feedback?.let { fb ->
             val fbToken = fb.token
             SpatialMachineFeedbackBanner(
                 feedback = fb,

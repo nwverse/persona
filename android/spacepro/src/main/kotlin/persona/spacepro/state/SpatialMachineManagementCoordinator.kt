@@ -3031,10 +3031,9 @@ internal class SpatialMachineManagementCoordinator(
                 }
                 return
             }
-            val restartFb = newFeedbackLocked(
-                noticeKind = SpatialMachineNoticeKind.RemovedRestartRequired,
-                owner = SpatialMachineFeedbackOwner.Remove,
-            )
+            // Keep the persistent restart warning exclusively in `restartRequired = true` (rendered as its own
+            // dedicated non-dismissible card banner) rather than duplicating it into the dismissible feedback slot,
+            // so it can never mask older preserved independent notices (such as `Reconnected`).
             state.update { current ->
                 val mm = current.machineManagement
                 val prev = detailRowForLocked(current, machineId)
@@ -3042,7 +3041,7 @@ internal class SpatialMachineManagementCoordinator(
                     machineManagement = mm.copy(
                         removePrompt = null,
                         byMachine = mm.byMachine + (
-                            machineId to prev.withOwnerFeedback(SpatialMachineFeedbackOwner.Remove, restartFb).copy(
+                            machineId to prev.withOwnerFeedback(SpatialMachineFeedbackOwner.Remove, null).copy(
                                 removing = false,
                                 restartRequired = true,
                             )
