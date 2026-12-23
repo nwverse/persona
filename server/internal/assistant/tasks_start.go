@@ -620,7 +620,11 @@ func (s *Service) startPlanWithReleaseOptions(ctx context.Context, id string, ed
 			}
 			todo = s.applyPlanTaskDue(ctx, todo, t, time.Now()) // every supervised task has a deadline (plan_due.go)
 		}
-		if err := s.queuePlanTodo(ctx, t); err != nil {
+		queue := s.queuePlanTodo
+		if todo.SomedayUntil != nil {
+			queue = s.takePlanTodo
+		}
+		if err := queue(ctx, t); err != nil {
 			t.Error = err.Error()
 			s.releaseTakenTodo(firstNonEmpty(t.ReuseTodo, t.TodoID))
 			continue
@@ -1533,6 +1537,19 @@ func (s *Service) queuePlanTodo(ctx context.Context, t *PlanTask) error {
 	if err == nil {
 		t.run = run
 	}
+	return err
+}
+
+// takePlanTodo is queuePlanTodo for a to-do put off to Someday that t's plan, just started, has taken over: it leaves
+// Someday with the same write (db.TakeTodoRun).
+func (s *Service) takePlanTodo(ctx context.Context, t *PlanTask) error {
+	_, err := s.markTodo(ctx, t.TodoID, func(st todoStore) (*db.TodoRow, error) {
+		row, run, err := taskapp.TakeTodoRun(ctx, st, t.TodoID, t.run == nil, t.run)
+		if err == nil {
+			t.run = run
+		}
+		return row, err
+	}, func(r *db.TodoRow) error { r.SomedayUntil = nil; return nil })
 	return err
 }
 
