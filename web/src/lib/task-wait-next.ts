@@ -14,12 +14,13 @@
 import type { TaskPlan } from "./feed";
 import { planTaskOf } from "./start-retry";
 import { fromCoreSummary } from "./task-wait";
-import type { Todo } from "./todos";
+import { failedToStart, isCancelled, type Todo } from "./todos";
 
 export type WaitNext = "auto" | "accepted" | "told" | "handoff";
 
-/** @param supervision the owner's `auto_supervision_mode`; undefined when the page does not know it */
-export function waitNext(todo: Todo, plans: Record<string, TaskPlan>, supervision: string | undefined): WaitNext | undefined {
+/** @param supervision the owner's `auto_supervision_mode`; undefined when the page does not know it
+ *  @param target the task it waits for, when the page has it */
+export function waitNext(todo: Todo, plans: Record<string, TaskPlan>, supervision: string | undefined, target?: Todo): WaitNext | undefined {
   const { wait } = todo;
   // a wait rolled up from a subtask (`step`) is over for that subtask, not for this task
   if (todo.done_at || todo.start_error || wait?.step) return undefined;
@@ -28,6 +29,11 @@ export function waitNext(todo: Todo, plans: Record<string, TaskPlan>, supervisio
     return messages && todo.supervision.parked?.handoff && (wait == null || wait.kind === "todo_handoff") ? "handoff" : undefined;
   }
   if (wait == null) return undefined;
+  // A Core row does not say that it is parked, and a park outlasts the plan's queue: its wait on other work is the only
+  // one the queue ends by itself.
+  if (fromCoreSummary(todo) && wait.kind !== "todo_handoff") return undefined;
+  // one that was cancelled or did not start holds the task until somebody acts (todo_blockers_reconcile.go)
+  if (target && (isCancelled(target) || failedToStart(target))) return undefined;
   const task = planTaskOf(todo, plans);
   // an open plan starts nothing before the owner presses Start
   if (!task || Object.values(plans).find((plan) => plan.tasks.includes(task))?.state !== "started") return undefined;
@@ -35,10 +41,9 @@ export function waitNext(todo: Todo, plans: Record<string, TaskPlan>, supervisio
     if (task.queue.claimed) return undefined;
     return task.queue.key === "todo_blockers" ? "auto" : task.queue.key === "request_prerequisites" ? "accepted" : undefined;
   }
-  const target = wait.kind === "todo_handoff" ? wait.handoff_todo_id : undefined;
+  const id = wait.kind === "todo_handoff" ? wait.handoff_todo_id : undefined;
   // a To-dos row lists its links itself; a Core row names only tasks it is linked to (`blocked_by`)
-  const links = todo.prerequisite_blockers ?? todo.after;
-  const linked = !!target && (links ? links.includes(target) : fromCoreSummary(todo));
+  const linked = !!id && (todo.after ? todo.after.includes(id) : fromCoreSummary(todo));
   // a piece of a request (`part_of`) may have to wait until each is accepted, which its row does not say
   if (!linked || !messages || todo.kind === "concern" || todo.part_of) return undefined;
   if (todo.agents?.some((agent) => !agent.released_at)) return undefined;

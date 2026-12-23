@@ -13,7 +13,13 @@ const plan = (queue?: { key?: string; reason: string; claimed?: boolean }, state
 describe("waitNext", () => {
   it("says a planned task starts by itself only while its plan's queue holds it for what it waits for", () => {
     expect(waitNext(row(), plan({ key: "todo_blockers", reason: "Waiting" }), "all")).toBe("auto");
-    expect(waitNext(row({ wait: { kind: "pr_merge", waiting_on: "PR #7" } }), plan({ key: "todo_blockers", reason: "Waiting" }), "off")).toBe("auto");
+    expect(waitNext(row({ phase: undefined, view: { section: "waiting", phase: "waiting", reason: "parked" }, wait: { kind: "pr_merge", waiting_on: "PR #7" } }), plan({ key: "todo_blockers", reason: "Waiting" }), "off")).toBe("auto");
+    // the Core list folds a pull request or a manual check that holds the start into a wait on other work, unnamed
+    expect(waitNext(row({ wait: { kind: "todo_handoff" } }), plan({ key: "todo_blockers", reason: "Waiting" }), "off")).toBe("auto");
+    // … and does not say that the task is parked: a date or a reply is no wait its plan's queue ends
+    for (const kind of ["date", "person_reply", "external_event", "parked"]) {
+      expect(waitNext(row({ wait: { kind, reason: "Later" } }), plan({ key: "todo_blockers", reason: "Waiting" }), "all"), kind).toBeUndefined();
+    }
     expect(waitNext(row(), plan({ key: "request_prerequisites", reason: "Waiting" }), "all")).toBe("accepted");
     // another reason to queue, or a start already on its way
     expect(waitNext(row(), plan({ key: "assistant-tasks.admission_load", reason: "Busy" }), "all")).toBeUndefined();
@@ -26,8 +32,8 @@ describe("waitNext", () => {
     expect(waitNext(row(), plan(), "off")).toBeUndefined();
     expect(waitNext(row(), plan(), undefined)).toBeUndefined();
     // a To-dos row lists its own links
-    expect(waitNext(row({ phase: undefined, prerequisite_blockers: ["check"] }), plan(), "all")).toBe("told");
-    expect(waitNext(row({ phase: undefined, prerequisite_blockers: ["other"] }), plan(), "all")).toBeUndefined();
+    expect(waitNext(row({ phase: undefined, after: ["check"] }), plan(), "all")).toBe("told");
+    expect(waitNext(row({ phase: undefined, after: ["other"] }), plan(), "all")).toBeUndefined();
     expect(waitNext(row({ phase: undefined }), plan(), "all")).toBeUndefined();
     // … and may carry the phase its Agent reported, which is not the Core one
     expect(waitNext(row({ view: { section: "waiting", phase: "waiting", reason: "parked" } }), plan(), "all")).toBeUndefined();
@@ -46,8 +52,18 @@ describe("waitNext", () => {
 
   it("says nothing while the page does not have its plan: that one may start it by itself", () => {
     // the task list sends no plan_id, so such a row looks like one that has no plan
-    for (const more of [{}, { plan_id: "elsewhere" }, { part_of: "request" }, { phase: undefined, prerequisite_blockers: ["check"] }]) {
+    for (const more of [{}, { plan_id: "elsewhere" }, { part_of: "request" }, { phase: undefined, after: ["check"] }]) {
       expect(waitNext(row(more), {}, "all"), JSON.stringify(more)).toBeUndefined();
+    }
+  });
+
+  it("promises nothing behind a task that was cancelled or did not start: that one holds it until somebody acts", () => {
+    const other = (more: Record<string, unknown>) => ({ id: "check", title: "Release verification", created_at: AT, updated_at: AT, ...more }) as unknown as Todo;
+    for (const queue of [{ key: "todo_blockers", reason: "Waiting" }, { key: "request_prerequisites", reason: "Waiting" }, undefined]) {
+      for (const more of [{ phase: "cancelled", cancelled_at: AT }, { phase: "idle", idle: { reason: "start_failed" } }, { start_error: "Offline" }]) {
+        expect(waitNext(row(), plan(queue), "all", other(more)), JSON.stringify([queue, more])).toBeUndefined();
+      }
+      expect(waitNext(row(), plan(queue), "all", other({ phase: "working" })), JSON.stringify(queue)).toBeDefined();
     }
   });
 

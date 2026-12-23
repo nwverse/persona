@@ -48,11 +48,15 @@ function sourceLabel(source: string, todo: Todo): string {
   return url.host + url.pathname;
 }
 
+/** The task it waits for, when the page has it. */
+const useWaitTarget = (id: string | undefined, manager: string | undefined) =>
+  useStore((s) => id ? s.todos.find((todo) => todo.id === id && sameManager(todo.manager, manager)) : undefined);
+
 /** Where the task it waits for is now, in the words the task lists use for it; nothing while the page does not have it, as
  *  no request is made for it. After a dot on the folded line (`before`), where it gives way to the task's name and, in a
  *  narrow pane, to how long it has waited (`aged`); a sentence of its own in the details. */
 function TargetState({ id, manager, before, aged }: { id: string; manager?: string; before?: ReactNode; aged?: boolean }) {
-  const target = useStore((s) => s.todos.find((todo) => todo.id === id && sameManager(todo.manager, manager)));
+  const target = useWaitTarget(id, manager);
   const plans = useFeed((s) => s.plans);
   const now = useTaskNow(target);
   if (!target || !now) return null;
@@ -83,6 +87,7 @@ function RecordedWaitInfo({ todo, merges: legacyMerges, expanded }: { todo: Todo
   const supervision = useStore((s) => sameManager(s.assistant?.manager, todo.manager) ? s.assistant?.auto_supervision_mode : undefined);
   const merges = todo.wait == null ? legacyMerges : [];
   const info = taskWait(todo, now, merges);
+  const other = useWaitTarget(info?.handoff?.todo_id, todo.manager);
   const [open, setOpen] = useState(false);
   const [draft, setDraft] = useState<string>();
   const draftId = useId();
@@ -121,7 +126,7 @@ function RecordedWaitInfo({ todo, merges: legacyMerges, expanded }: { todo: Todo
   const blockers = todo.wait?.pr_blockers?.map(parseTodoWaitPRBlocker).flatMap((key) =>
     typeof key === "string" ? [t(`assistant-tasks.pr_blocker_${key === "checks_failing" ? "checks_failed" : key}`)] : []);
   const handoff = info.handoff;
-  const next = waitNext(todo, plans, supervision);
+  const next = waitNext(todo, plans, supervision, other);
   // the same manager's: another one may have a task of this id
   const route = handoff && { name: "todos", id: handoff.todo_id, manager: todo.manager } as const;
   const summaryText = todo.wait != null

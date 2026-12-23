@@ -1000,6 +1000,11 @@ describe("a wait says only what is known", () => {
     await draw(prerequisite);
     await toggle();
     expect(rows()).toEqual([t("task-wait.target_state", { state: working }), t("task-wait.next_told")]);
+    // cancelled, it holds this one until somebody acts: nothing is promised
+    know([other({ phase: "cancelled", cancelled_at: "2026-11-17T11:30:00Z" })], plan("todo_blockers"));
+    await draw(prerequisite);
+    expect(rows()).toHaveLength(1);
+    expect(text("[data-wait-next]")).toBe("");
     // a plan the page does not have may start it by itself: only what is known is said
     know([other({ phase: "working" })]);
     await draw(prerequisite, { id: "wait-2" });
@@ -1019,6 +1024,9 @@ describe("a wait says only what is known", () => {
     expect(state()!.textContent).toBe(TODO_STATUS_INFO.failed.label);
     expect(state()!.className).toContain("text-red");
     expect(state()!.title).toBe(TODO_STATUS_INFO.failed.label); // it is the first to be cut in a narrow pane
+    // the same from the task list, which sends the reason and not the error
+    await show(other({ phase: "idle", idle: { reason: "start_failed" } }));
+    expect(state()!.textContent).toBe(TODO_STATUS_INFO.failed.label);
     await show(other({ plan_id: "plan-1" }));
     expect(state()!.textContent).toBe(t("assistant-tasks.status_starting"));
     // put off to Someday, it keeps its plan and is not being started (#39633)
