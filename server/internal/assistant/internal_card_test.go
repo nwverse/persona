@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -14,6 +16,7 @@ import (
 	preparedapproval "github.com/nwverse/persona/server/internal/approval"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 )
 
 // The source contract is the same for a waiting tool and a durable asynchronous
@@ -447,12 +450,83 @@ func TestInternalRequestWithoutReviewerEndsUnanswered(t *testing.T) {
 	if e.pushesOf(ix.ID) != 0 || len(workEventsOf(e.s, "ask_internal_unavailable")) != 1 {
 		t.Fatal("unavailable reviewer pushed to owner or lost its terminal audit")
 	}
-	text, err := e.s.toolAskUser(ctx, "server", "standalone-agent", json.RawMessage(`{"decision_scope":"internal","questions":[{"question":"Which verification?","options":[{"label":"Read"},{"label":"Wait"}]}]}`))
-	if err != nil || !strings.Contains(text, "internal question") || !strings.Contains(text, "Nothing was authorized") || strings.Contains(text, "The user") {
-		t.Fatalf("internal unavailable receipt blamed the owner: %q, %v", text, err)
+}
+
+// An internal question nobody reviewed goes back to the app without ringing the phone, whichever way its review ended;
+// the owner still answers it there, and the waiting call always returns.
+func TestInternalQuestionNobodyReviewedStaysInTheApp(t *testing.T) {
+	const ask = `{"decision_scope":"internal","questions":[{"question":"Which shard?","options":[{"label":"Affected"},{"label":"All"}]}]}`
+	for _, name := range []string{"hold ends", "reviewer takes no message", "no reviewer", "nobody answers"} {
+		t.Run(name, func(t *testing.T) {
+			e := newRouteEnv(t, todoTestDB(t), false)
+			switch name {
+			case "reviewer takes no message":
+				refuseSendsTo(e.f, "conv1", &rpc.Error{Code: proto.CodeAgyChannelRequired, Message: "sign in again"})
+			case "no reviewer", "nobody answers":
+				setSettings(t, e.s, func(v *Settings) { v.Main, v.BackgroundSupervisor = "", "" })
+			}
+			if old := askUserWait; name == "nobody answers" {
+				askUserWait = 700 * time.Millisecond
+				t.Cleanup(func() { askUserWait = old })
+			}
+			got := make(chan string, 1)
+			go func() {
+				text, err := e.s.toolAskUser(context.Background(), "server", "standalone-agent", json.RawMessage(ask))
+				got <- fmt.Sprint(text, err)
+			}()
+			waitFor(t, "the question is out", func() bool { return len(e.s.pendingQuestions()) == 1 })
+			id := e.s.pendingQuestions()[0].ID
+			if name == "hold ends" {
+				e.noticeWith("conv1", "interaction_id="+id)
+				e.s.askTick(time.Now().Add(askHoldFor + time.Second))
+			}
+			waitFor(t, "the owner can answer it in the app", func() bool {
+				shown, ok := e.shown(id)
+				_, routed := e.s.routedTo(id, "conv1", true)
+				return ok && !shown.Delegating && !routed
+			})
+			want := "expired without a supervisor answer"
+			if name != "nobody answers" {
+				want = "The user answered:\n- Which shard? → Affected"
+				w := httptest.NewRecorder()
+				e.s.fleetHandler(http.NotFoundHandler()).ServeHTTP(w, httptest.NewRequest("POST", "/api/v1/interactions/"+id+"/resolve", strings.NewReader(`{"answers":{"Which shard?":"Affected"}}`)))
+				if w.Code != http.StatusOK {
+					t.Fatalf("the owner's answer in the app: %d %s", w.Code, w.Body)
+				}
+			}
+			if text := <-got; !strings.Contains(text, want) {
+				t.Fatalf("the asking conversation got %q, want %q", text, want)
+			}
+			e.settle()
+			if tally := todayLedgerTally(t, e.s); e.pushesOf(id) != 0 || tally.ByKind[cardCatNone] != 0 {
+				t.Fatalf("rang the phone %d times, ledger %+v", e.pushesOf(id), tally)
+			}
+		})
 	}
-	if len(e.s.pendingQuestions()) != 0 || len(e.f.pushed()) != 0 {
-		t.Fatal("unavailable internal question remained pending or pushed to the owner")
+}
+
+// A reviewer that passes an internal question up still rings the owner, counted as the decision it named.
+func TestEscalatedInternalQuestionCountsAsItsDecision(t *testing.T) {
+	for _, wait := range []bool{true, false} {
+		for why, source := range map[string]string{"only_owner_knows": cardAskEscalatedOwnerKnows, "": cardAskEscalated} {
+			t.Run(fmt.Sprintf("wait=%t/%s", wait, source), func(t *testing.T) {
+				e := newRouteEnv(t, todoTestDB(t), true)
+				go e.s.toolAskUser(t.Context(), "server", "standalone-agent", json.RawMessage(fmt.Sprintf(`{"decision_scope":"internal","wait":%t,"questions":[{"question":"Install it?","options":[{"label":"Yes"},{"label":"No"}]}]}`, wait)))
+				waitFor(t, "the question is out", func() bool { return len(e.s.pendingQuestions()) == 1 })
+				id := e.s.pendingQuestions()[0].ID
+				e.noticeWith("conv1", "interaction_id="+id)
+				if _, err := runJSON(t, e.s, "conv1", "ask_escalate", map[string]any{"interaction_id": id, "reason": "Theirs to choose", "recommend": "Yes", "why_owner": why, "prior_decision": "none", "new_context": "new case"}); err != nil {
+					t.Fatal(err)
+				}
+				waitFor(t, "the push is counted", func() bool { return len(cardsToday(t, e.s)) != 0 })
+				if got := cardsToday(t, e.s); e.pushesOf(id) != 1 || got[source].N != 1 || got[cardAskUser].N != 0 {
+					t.Fatalf("wait=%t why_owner=%q: %d pushes, ledger %+v, want one as %s", wait, why, e.pushesOf(id), got, source)
+				}
+				if err := e.s.resolve(id, proto.Resolution{Dismiss: true}); err != nil {
+					t.Fatal(err)
+				}
+			})
+		}
 	}
 }
 
