@@ -8,6 +8,7 @@
 // rows alone, "Launcher default" and Full access, a switch both ways.
 import { memo, useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { ComposerLayout } from "../shell/chat/composer-layout/host";
+import { activityOf } from "../../lib/format";
 import { bypassNote, leavePlanTo, modeConfirmation, modeMenuItems, permissionModeLook } from "../../lib/header-mode";
 import { stoppedClaudeModes } from "../../lib/model-switch";
 import { onPermissionPicker } from "../../lib/permissions-command";
@@ -91,7 +92,7 @@ export const PermissionPicker = memo(function PermissionPicker({ session, assist
   const button = useRef<HTMLButtonElement>(null);
   const openAt = useRef(menu.openAt);
   openAt.current = menu.openAt;
-  const unavailable = native && !listed ? t(olderCodexNode(session) ? "chat-sessiondialogs.permission_after_turn" : "chat-sessiondialogs.permission_unavailable") : undefined;
+  const unavailable = native && !listed ? t("chat-sessiondialogs.permission_unavailable") : undefined;
   // Losing the advertised modes while the picker is open also revokes its keyboard entry.
   useEffect(() => {
     if (unavailable && menu.anchor) menu.close();
@@ -104,9 +105,12 @@ export const PermissionPicker = memo(function PermissionPicker({ session, assist
   // A mode not known yet (Claude Code's before its first prompt, which can still be changed) is named by no value: just
   // "Permission mode", as on iOS (#5756, #5596), never a mode the agent may not have.
   const own = listed && mode ? sessionModeOption(mode, session) : undefined;
-  const label = own ? own.title : mode ? modeTitle(mode) : t(native && !olderCodexNode(session) ? "chat-sessiondialogs.permission_unknown" : "chat-sessiondialogs.permission_mode");
+  const label = own ? own.title : mode ? modeTitle(mode) : t(native ? "chat-sessiondialogs.permission_unknown" : "chat-sessiondialogs.permission_mode");
   // a restart into Full access waits for the turn to end: the chip says so on hover, the mode shown is the one it runs in
   const status = permissionStatus(session, label);
+  // such a node reports no pending mode: during a turn the menu says when a pick counts
+  const inTurn = ["working", "needs_you"].includes(activityOf(session));
+  const nextTurn = olderCodexNode(session) && inTurn ? t("chat-sessiondialogs.permission_next_turn") : undefined;
   const tip = session.bypass_pending ? bypassNote(session, assistant) : own && mode !== BYPASS_MODE ? own.detail : modeTip(mode);
   const variant = useContext(ComposerLayout)?.variants["core/composer.permission-mode"];
   const quiet = !needsAction && !bypass && variant === "compact";
@@ -153,7 +157,7 @@ export const PermissionPicker = memo(function PermissionPicker({ session, assist
         {!quiet && <span className={cx("min-w-0 truncate", !bypass && !needsAction && "@max-[300px]/composer:hidden")}>{label}</span>}
         {!quiet && !unavailable && <Icon name="chevron" size={14} stroke={2} className="shrink-0 @max-[300px]/composer:hidden" />}
       </button>
-      {menu.anchor && <Menu anchor={menu.anchor} onClose={menu.close} side="top" width={300} header={status || undefined} headerAsWritten items={pickerItems(session, (m) => void set({ permission_mode: m }), assistant, all)} />}
+      {menu.anchor && <Menu anchor={menu.anchor} onClose={menu.close} side="top" width={300} header={status || nextTurn} headerAsWritten items={pickerItems(session, (m) => void set({ permission_mode: m }), assistant, all)} />}
     </>
   );
 });

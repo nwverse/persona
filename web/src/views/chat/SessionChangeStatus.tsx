@@ -3,7 +3,7 @@ import { assistantModelHost, assistantPillView, assistantSetup, canonicalLaunche
 import { executionMachineId } from "../../lib/mesh";
 import { assistantLaunchers, modelLabel, modelList, pillView, useModelLists } from "../../lib/session-models";
 import { sessionLauncher } from "../../lib/model-switch";
-import { BYPASS_MODE, effortTitle, listedModesOf, modeTitle, nativeCodexModes, olderCodexNode, sessionModeOption } from "../../lib/session-actions";
+import { BYPASS_MODE, effortTitle, listedModesOf, modeTitle, nativeCodexModes, sessionModeOption } from "../../lib/session-actions";
 import type { Session } from "../../lib/types";
 import { cx } from "../../ui/atoms";
 import { permissionStatus } from "./PermissionPicker";
@@ -40,7 +40,7 @@ export function SessionChangeStatus({ session: s }: { session: Session }) {
       current: [current, effortTitle(s.effort)].filter(Boolean).join(" · "),
       next: [model && name(model.model), effortTitle(model?.effort || effort)].filter(Boolean).join(" · "),
     }) : conversationChange(s);
-  const unavailable = nativeCodexModes(s) && !listed && !olderCodexNode(s) && t("chat-sessiondialogs.permission_unavailable");
+  const unavailable = nativeCodexModes(s) && !listed && t("chat-sessiondialogs.permission_unavailable");
   if (!permission && !notice && !unavailable) return null;
   return <div role="status" data-session-change className={cx("px-2 py-1 text-xs break-words whitespace-pre-line", failed || s.permission_mode === BYPASS_MODE ? "text-red" : "text-ink-2")}>
     {[permission, unavailable, notice].filter(Boolean).join("\n")}

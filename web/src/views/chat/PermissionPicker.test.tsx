@@ -604,7 +604,7 @@ describe("a Persona conversation on Codex whose computer reports no permission c
   }
   const show = (s: Session) => act(() => root.render(<Page s={s} />));
 
-  it("still changes them between turns, Plan mode included, and says nothing against it", async () => {
+  it("still changes them, Plan mode included, and says nothing against it", async () => {
     show(older());
     expect(chip().disabled).toBe(false);
     expect(chip().textContent).toBe(label("default"));
@@ -624,17 +624,21 @@ describe("a Persona conversation on Codex whose computer reports no permission c
     expect(panel().textContent).toContain(t("chat-sessiondialogs.bypass_confirm"));
   });
 
-  it.each(["working", "needs_you"] as const)("cannot change them in the middle of a turn (%s), and says when it can", (state) => {
-    show(older());
+  it.each(["working", "needs_you"] as const)("changes them during a turn too (%s), and says it counts from the next one", async (state) => {
+    show(older({ status: "working", state }));
+    expect(chip().disabled).toBe(false);
+    expect(plan?.on).toBe(false);
     open();
     expect(rows()).toHaveLength(4);
-    show(older({ status: "working", state }));
-    expect(rows()).toHaveLength(0);
-    expect(chip().disabled).toBe(true);
-    expect(chip().title).toBe(t("chat-sessiondialogs.permission_after_turn"));
-    expect(host.querySelector("[data-session-change]")).toBeNull();
-    expect(plan).toBeUndefined();
-    expect(requestPermissionPicker("server/s1")).toBe(false);
+    expect(panel().textContent).toContain(t("chat-sessiondialogs.permission_next_turn"));
+    await act(async () => rows()[1].click());
+    expect(api).toHaveBeenCalledWith(expect.stringContaining("/modes"), expect.objectContaining({ json: { permission_mode: "acceptEdits" } }));
+  });
+
+  it("says nothing about the next turn between turns", () => {
+    show(older());
+    open();
+    expect(panel().textContent).not.toContain(t("chat-sessiondialogs.permission_next_turn"));
   });
 
   it("leaves a Codex Agent, and choices a newer node withdrew, without a change", () => {
