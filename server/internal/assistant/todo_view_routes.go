@@ -347,6 +347,7 @@ func (s *Service) viewedTodoRuns(ctx context.Context, id string, extension, lega
 	}
 	applyTodoProjection(list, p)
 	t := list[i]
+	t.Todo = s.withBrief(t.Todo)
 	t.View.Rank = 0 // A detail response is a one-item list for ordering purposes.
 	if hierarchy != nil {
 		if extension {
@@ -357,6 +358,7 @@ func (s *Service) viewedTodoRuns(ctx context.Context, id string, extension, lega
 			}
 			hierarchy = visible
 			*t.taskSummary = taskview.ShownTo(true, visible, func(row listedTodo) string { return row.ID })(*t.taskSummary)
+			t = t.forExtension(s.extensionNames(ctx, func(n taskview.Names) { t.forExtension(n) }))
 		} else {
 			populateTodoParentTitles(hierarchy)
 		}
@@ -365,15 +367,6 @@ func (s *Service) viewedTodoRuns(ctx context.Context, id string, extension, lega
 			row := hierarchy[j]
 			t.ParentTitle = row.ParentTitle
 			t.EffectiveDirectionID, t.EffectiveDirectionName = row.EffectiveDirectionID, row.EffectiveDirectionName
-		}
-	}
-	t.Todo = s.withBrief(t.Todo)
-	if extension {
-		t.DecisionLater = nil
-		if t.Ask != nil { // web-only home hint: never hand the owner's session id to an extension token
-			ask := *t.Ask
-			ask.AskConversation = ""
-			t.Ask = &ask
 		}
 	}
 	return t, p.facts[i].Sessions, true, nil
