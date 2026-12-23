@@ -22,6 +22,49 @@ var ErrTodoWorkspaceReclaiming = fmt.Errorf("%w: workspace cleanup is in progres
 // ErrTodoRunChanged identifies a dispatch that belongs to an obsolete execution attempt.
 var ErrTodoRunChanged = fmt.Errorf("%w: execution run changed", ErrTodoStateConflict)
 
+// ErrInvalidExpectedVersion reports a negative expected_version guard supplied by a caller.
+var ErrInvalidExpectedVersion = errors.New("expected_version must be non-negative")
+
+// ErrTodoVersionConflict reports an expected_version mismatch on a guarded to-do write.
+var ErrTodoVersionConflict = fmt.Errorf("%w: version mismatch", ErrTodoStateConflict)
+
+// TodoVersionConflictError carries the expected and current state_revision for 409 responses.
+type TodoVersionConflictError struct {
+	expected int64
+	current  int64
+}
+
+// NewTodoVersionConflict constructs a TodoVersionConflictError for store-less and adapter callers.
+func NewTodoVersionConflict(expected, current int64) error {
+	return &TodoVersionConflictError{expected: expected, current: current}
+}
+
+func (e *TodoVersionConflictError) Error() string {
+	return fmt.Sprintf("todo version conflict: expected %d, current %d", e.expected, e.current)
+}
+
+func (e *TodoVersionConflictError) Unwrap() error { return ErrTodoVersionConflict }
+
+// ExpectedVersion returns the caller's expected_version.
+func (e *TodoVersionConflictError) ExpectedVersion() int64 { return e.expected }
+
+// CurrentVersion returns the persisted state_revision at conflict time.
+func (e *TodoVersionConflictError) CurrentVersion() int64 { return e.current }
+
+// CheckExpectedVersion enforces an optional expected_version CAS guard against current.
+func CheckExpectedVersion(expected *int64, current int64) error {
+	if expected == nil {
+		return nil
+	}
+	if *expected < 0 {
+		return ErrInvalidExpectedVersion
+	}
+	if current != *expected {
+		return NewTodoVersionConflict(*expected, current)
+	}
+	return nil
+}
+
 // TodoStateRecord holds the persisted FSM columns and the current repository association revision.
 type TodoStateRecord struct {
 	Lifecycle, CloseReason, ExecutionState string
@@ -107,7 +150,8 @@ func (d *DB) ListTodoStates(ctx context.Context, ids []string) (map[string]TodoS
 	return states, rows.Err()
 }
 
-var todoStateSelect = `SELECT t.id, t.xmin::text, t.state_revision, COALESCE(s.xmin::text, ''), s.updated_at,
+// todoStateColumns are a TodoStateRow's columns as scanTodoState takes them, over todoStateTables, last_review and basis.
+var todoStateColumns = `t.id, t.xmin::text, t.state_revision, COALESCE(s.xmin::text, ''), s.updated_at,
 		COALESCE(r.revision, 0), COALESCE(t.state_legacy_basis->0 = basis.value->0, false),
 		COALESCE(t.state_legacy_basis->1 = basis.value->1, false),
 		COALESCE(t.lifecycle, ''), COALESCE(t.close_reason, ''), COALESCE(t.execution_state, ''),
@@ -117,10 +161,14 @@ var todoStateSelect = `SELECT t.id, t.xmin::text, t.state_revision, COALESCE(s.x
 		t.done_at, t.someday_until, t.seen_at, t.reopened_at, t.done_by, t.done_reason, t.start_error,
 		t.auto_seen_undone, t.updated_at, COALESCE(s.state, ''), last_review.value, s.waits,
 		CASE WHEN s.state = 'needs_user' AND t.state_legacy_basis->1 IS DISTINCT FROM basis.value->1
-			THEN (SELECT ` + settingmap.Entry("t.id") + ` FROM settings WHERE key = 'assistant.acceptance') END
-	FROM todos t
+			THEN (SELECT ` + settingmap.Entry("t.id") + ` FROM settings WHERE key = 'assistant.acceptance') END`
+
+const todoStateTables = `todos t
 	LEFT JOIN todo_supervision s ON s.todo_id = t.id
-	LEFT JOIN todo_repository_sets r ON r.todo_id = t.id
+	LEFT JOIN todo_repository_sets r ON r.todo_id = t.id`
+
+var todoStateSelect = `SELECT ` + todoStateColumns + `
+	FROM ` + todoStateTables + `
 	` + todoStateLastReview + `
 	CROSS JOIN LATERAL (SELECT ` + todoStateBasis + ` AS value) basis`
 
@@ -340,6 +388,7 @@ func (e *todoStateEdit) write(ctx context.Context, tx pgx.Tx, change TodoStateRe
 	if err := WriteTodoStateTx(ctx, tx, e.row, next, projection); err != nil {
 		return err
 	}
+	e.row.revision++
 	e.record = next
 	return nil
 }

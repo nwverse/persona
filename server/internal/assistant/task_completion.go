@@ -55,17 +55,21 @@ func (s *Service) stoppedHistory(ctx context.Context, t Todo, listed []proto.Ses
 // not evidence that its work ended; raw runtime status also outranks a stale UI state.
 // A link another agent took over from (supersededAgents) is no longer the task's agent and is not waited for.
 func taskAgentsSettled(t Todo, agents []proto.Session) bool {
-	return taskAgentsSettledCurrent(t, agents, supersededAgents(t, agents))
+	return ((*Service)(nil)).taskAgentsSettledCurrent(t, agents, supersededAgents(t, agents))
 }
 
 // taskAgentsSettledCurrent uses the supersession decision made from the actual
 // live inventory. A caller may add independently proven archived rows afterwards;
 // those rows must not make an older live worker look superseded.
-func taskAgentsSettledCurrent(t Todo, agents []proto.Session, gone map[[2]string]bool) bool {
+func (s *Service) taskAgentsSettledCurrent(t Todo, agents []proto.Session, gone map[[2]string]bool) bool {
 	return taskapp.TaskAgentsSettledCurrent(len(t.Agents), func(i int) (string, string, bool) {
 		a := t.Agents[i]
 		return a.MachineID, a.SessionID, a.active()
-	}, agents, gone, func(cur []proto.Session, c proto.Session) bool { return taskAgentSettledIn(t, cur, c) })
+	}, agents, gone, func(cur []proto.Session, c proto.Session) bool { return s.taskAgentSettledIn(t, cur, c) })
+}
+
+func (s *Service) taskAgentSettledIn(t Todo, agents []proto.Session, c proto.Session) bool {
+	return (s == nil || s.queuedFor(c.SessionID) == 0) && taskAgentSettledIn(t, agents, c)
 }
 
 // taskAgentSettledIn is taskAgentSettled for c, one of task t's current agents (agents, without the superseded ones):
@@ -173,7 +177,7 @@ func (s *Service) taskRuntimeSettled(ctx context.Context, t Todo) bool {
 		cur = s.stoppedHistory(ctx, t, cur, gone)
 		cur = s.restoreUnlistedPendingAgents(ctx, t, cur, gone)
 	}
-	return reached && taskAgentsSettledCurrent(t, s.proveStoppedAgents(ctx, t, cur), gone)
+	return reached && s.taskAgentsSettledCurrent(t, s.proveStoppedAgents(ctx, t, cur), gone)
 }
 
 func activeUnsupersededAgents(t Todo, gone map[[2]string]bool) []TodoAgent {
@@ -266,7 +270,7 @@ func (s *Service) resumedAcceptError(ctx context.Context, t Todo) error {
 		a := active[i]
 		return a.MachineID, a.SessionID, a.Title, !s.machineFresh(a.MachineID) || lists[a.MachineID].err != nil
 	}, func(c proto.Session) (bool, bool, bool) {
-		return taskAgentSettledIn(t, cur, c), limitTakenUp(c, now), transientRateLimited(c)
+		return s.taskAgentSettledIn(t, cur, c), limitTakenUp(c, now), transientRateLimited(c)
 	})
 }
 

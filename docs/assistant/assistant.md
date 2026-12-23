@@ -265,11 +265,11 @@ setting (`familiar`, `large_group`, `public_professional`) and conversation or c
 
 ### Prompt-slimming switches under Autonomous (RFC #29028)
 
-Three prompt-slimming switches keep their own stored settings in the catalog, `persona_settings` and `GET`/`PUT /api/v1/assistant`: `assistant.prompt_runtime_slim` (#24135), `assistant.prompt_context_dedup` (#24136) and `assistant.prompt_worker_slim` (#24151). Their effective value is `stored || orchestration_policy == autonomous` (`autonomy.PromptSlimSetting`), read by the main conversation's instructions (`start.go`), the supervision wakeup and compaction recovery (`promptContextDedupOn`), a task worker's first instruction (`promptWorkerSlimOn`) and the `GET /api/v1/assistant` view. A tier change never rewrites what is stored, so under `guided` each switch is exactly what is stored, and with all three unset or stored `false` every output is byte for byte what it was before (`TestPromptSlimTierByteParityAndOr`). Switching the tier changes the prepared instructions, so the node's instruction digest moves at once (`TestPromptSlimPersonaSettingsAndStoredValues`).
+Three prompt-slimming switches keep their own stored settings in the catalog, `persona_settings` and `GET`/`PUT /api/v1/assistant`: `assistant.prompt_runtime_slim` (#24135), `assistant.prompt_context_dedup` (#24136) and `assistant.prompt_worker_slim` (#24151). `assistant.prompt_runtime_slim` and `assistant.prompt_context_dedup` default to on across all orchestration tiers (`autonomy.PromptSlimDefaultOnSetting`: `saved == nil || *saved || orchestration_policy == autonomous`), honoring an explicit stored `false` under `guided` for lossless rollback. `assistant.prompt_worker_slim` stays off by default (`autonomy.PromptSlimSetting`: `(saved != nil && *saved) || orchestration_policy == autonomous`). They are read by the main conversation's instructions (`start.go`), the supervision wakeup and compaction recovery (`promptContextDedupOn`), a task worker's first instruction (`promptWorkerSlimOn`) and the `GET /api/v1/assistant` view. A tier change never rewrites what is stored, so under `guided` each switch uses its default when unset or its stored value when set, and storing `false` for all three restores the pre-slimming output byte for byte (`TestPromptSlimTierByteParityAndOr`). Switching the tier changes the prepared instructions, so the node's instruction digest moves at once (`TestPromptSlimPersonaSettingsAndStoredValues`).
 
-This replaces #26381's rule for these switches ("an unset switch is on under `autonomous`, a saved value always wins", which also left `prompt_context_dedup` out): under `autonomous` all three are on, even one stored `false`, and going back to `guided` restores the stored values. Other autonomous defaults (`assistant.pr_events_route_to_agent`, `assistant.max_rework_rounds` and the rest of `autonomy/defaults.go`) keep the saved-value-wins rule.
+This replaces #26381's rule for these switches ("an unset switch is on under `autonomous`, a saved value always wins", which also left `prompt_context_dedup` out): under `autonomous` all three are on, even one stored `false`, and going back to `guided` restores the stored values (or each switch's default when unset). Other autonomous defaults (`assistant.pr_events_route_to_agent`, `assistant.max_rework_rounds` and the rest of `autonomy/defaults.go`) keep the saved-value-wins rule.
 
-`persona_settings` `get` on one of them answers with the effective value first, then where it comes from and what is stored, for example `true (effective: true, source: orchestration_policy=autonomous, stored: false)`; the sources are `default`, `setting`, `orchestration_policy=autonomous` and `setting+orchestration_policy=autonomous`. `set` compares and writes the stored value, so under `autonomous` a change from stored `true` to `false` (or from unset to `true`) is stored, and its card and reply say that the switch stays on until the tier is `guided` again (`TestPromptSlimPersonaSettingsAndStoredValues`). The model still cannot raise the tier to `autonomous`.
+`persona_settings` `get` on one of them answers with the effective value first, then where it comes from and what is stored (`autonomy.PromptSlimDefaultOnStatus` for the two default-on switches, `autonomy.PromptSlimStatus` for `prompt_worker_slim`), for example `true (effective: true, source: default, stored: unset)` when unset under `guided` or `true (effective: true, source: orchestration_policy=autonomous, stored: false)`; the sources are `default`, `setting`, `orchestration_policy=autonomous` and `setting+orchestration_policy=autonomous`. `set` compares and writes the stored value (reading unset as the switch's default), so under `autonomous` a change to `false` (or from stored `false` to `true`) is stored, and its card and reply say that the switch stays on until the tier is `guided` again (`TestPromptSlimPersonaSettingsAndStoredValues`). The model still cannot raise the tier to `autonomous`.
 
 ### Prompt profiles
 
@@ -2606,7 +2606,7 @@ operation then read as accepted and the bubble waited for the transcript and wen
   waiting quiet messages stays fail-closed. Nothing is guessed from
   the words: only the explicit argument decides. A `quote` (the owner's request) always wakes, so the two together are
   refused. While kept, a user-facing message shows above the composer (`queuedRelays`) and disappears once consumed.
-  Internal-only relays (the card ledger and non-owner card routing notes) stay in the delivery state but are not listed.
+  Internal-only relays (the card ledger, non-owner card routing notes, and supervision messages) stay in the delivery state but are not listed.
 - **External quiet bookkeeping notes** (#22439, `server/internal/assistant/quiet_messages.go`). External sessions,
   local scripts (`personad quiet-send` over `node.sock` `conversation.quiet_send`, `docs/integrations/script-cli.md`),
   full devices, and extensions or scoped tokens explicitly granted `conversations.quiet_write` can leave short
@@ -3327,7 +3327,7 @@ Assistant MCP tools (`assistant/conversations.go`, descriptions `prompts/mcp/ass
   - **A failed turn is a failure** (#4669): the node makes a Claude turn whose result is `is_error`, or whose whole answer is an auth / upstream error line (`assistantwire.ErrorOnlyText`, sharing `AuthErrorWords` with the triage's `userErrorWords` in `assistant/models/turn_error.go`), the session's `turn_error`: the apps show it failed, the push is ⚠️ and goes out however quick the turn was, and the hub logs `assistant <id>: turn failed (launcher …, kind …, code …)` without the error's words.
   - **Queue while running**: if target is running, already queued, or the owner is talking in it, persist in hub settings `assistant.relay` (survives restart), displayed above the input like typed queues
     (session `queued`). After its turn ends (no longer working), hub sends one at a time, by rank ("Messages from the system wait for the owner"). Don't write into running processes: Codex merges through `turn/steer`, not queueing.
-    They come after the user's own queued messages, and `queued_relayed` counts them: the apps only show and copy them.
+    They come after the user's own queued messages, and `queued_relayed` counts them: the apps only show and copy them. Internal-only relays and supervision messages stay in the delivery queue and drain normally once idle, but are omitted from `queued` and `queued_relayed`.
   - **A queued send in doubt (#10690) and direct supervision confirmation (#12567).** The manager saves the attempt time before sending. If the answer is lost or
     the manager stops, it checks the most recent three turns for the relay before sending again. It makes up to
     three checks, each with a 15-second timeout, and waits 10 seconds between checks. A match removes the relay
@@ -3933,6 +3933,14 @@ cached window or handoff tries the source first; a source failure retains availa
 Handoffs require both covered history and a verified summary checkpoint before bypassing an available source. Strict source
 exports and user-input position projections still use the runtime. A stale source revision is checked before old
 coverage is reused. Database failures retain the runtime read path.
+
+A page asked for by `turns` costs what its turns hold, not what is stored behind them (#39833): the row limit (2,000, or
+10,000 for a background-folded read) only caps how far back the turns may reach. `logread.WithTurnWindow` tells the
+store how many page prompts the reader keeps, and `logread.ReadBatches` reads batches of 64, 128, then 256 rows from the
+newest end until those prompts and one older line are loaded. The older line proves that there is more to page to. A
+store that ignores the hint returns more rows and the same page. A logical conversation takes each segment's page as
+durable history built it (`durablehistory.WithPageTaker`) instead of decoding the JSON the same process has just
+encoded; the items are shared, so a reader copies one before changing it.
 
 A conversation being written is always a revision behind in the database, so its reads go to the source. Such a read
 waits at most 300 ms (`historyStoreWait`) for its page to be stored; a slower store (which may read cut items whole

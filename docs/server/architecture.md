@@ -1522,9 +1522,12 @@ freezes and the rolling-upgrade gates — is recorded in
   (`server/scripts/assistant_extract/views.map` has the replay command). Its state (the pages' events, taps and
   refreshes, the card notifications and memo, the card actions waiting for their conversation, the inline views'
   books, the importance judge's workers) is the component's; the root reaches it through `s.viewsComp()`
-  (`views_wire.go`, with its `Host`; `Service.views` is the managed rulebooks' copies). The pages' routines, which are
-  the schedule's, are `assistant/pageroutine` (below). The root answers what the views ask of its settings, fleet, task
-  plans and conversation history in `views_wire.go`, so the views name none of the root's types. Two neighbours in the
+  (`bus.go` constructs it from `kernel/assembly/views.go`, whose Host adapter is the only one; `Service.views` is the
+  managed rulebooks' copies). The pages' routines, which are the schedule's, are `assistant/pageroutine` (below). The
+  root answers what the views ask of its settings, fleet, task plans and conversation history through typed function
+  ports in `kernel/assembly/views.go`, so the views name none of the root's types; the surviving root helpers live
+  beside their settings, fleet, plan and history work in `settings_tool.go`, `fleet_snapshot.go`, `plan_owner_step.go`
+  and `logical_calls.go`. Two neighbours in the
   `cards_views` test shard are not views and stay in the root too: the approval cards' routing (`card_*.go`, who answers
   an agent's permission card through custody, ask ladders, delegation and the to-dos' supervisors) and the information
   categories (`info_*.go`, the exit and privacy policy that 29 other root source files ask; the views ask it only for a
@@ -1537,7 +1540,17 @@ freezes and the rolling-upgrade gates — is recorded in
   under the `eval` tag, the feed snapshot's memo) are the component's own, on a `platformtest.FakeBase`. The view
   errors a conversation's next message tells (`server/internal/assistant/views/view_errors.go`) joined the component
   later (`server/scripts/assistant_extract/viewerrors.map`): the root's `Context` reads and acks them through two
-  forwarders in `views_wire.go`, and the test of their scrubbing is the component's too.
+  forwarders in `context.go`, and the test of their scrubbing is the component's too.
+- **The A2A hop engine** is `assistant/a2ahop` (#34788): the stateful task and send records, delivery and retry,
+  wake book, in-turn routing and hop provenance moved out of the root, while the HTTP, tool and launch-resolution
+  adapters stay there. The root constructs the engine in `service.go` through `kernel/assembly/a2ahop.go`, whose
+  `a2ahop.Deps` adapter embeds the platform base and session lookup and delegates every other question to typed
+  function ports. The launch-budget, stop-loss and content-taint capabilities remain optional assertions on that
+  adapter, with compile-time checks and focused delegation tests in `kernel/assembly`. The relay book and its lock
+  stay in the root beside the conversation code; their queue and hop operations are among the ports, so no lock or
+  mutable relay state crosses into `kernel/assembly`. Historical type aliases, error identities, status constants,
+  message projections and one-line engine forwarders remain in `a2ahop_delegators.go` for the staying adapters,
+  white-box tests and the frozen task/to-do call sites.
 - **The schedule component** is `assistant/schedule` (#23799): the scheduler, its tasks, routines, follow-ups and runs,
   the delayed waits that outlive a restart, a task's execution, delivery, grant and consent, quiet runs, streaks and
   failure notices, the `run_if` checks, the wake-ons and the linked to-do's assessment, 27 files moved with the same
