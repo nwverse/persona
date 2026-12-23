@@ -124,10 +124,12 @@ export interface ChatPictureProps extends Omit<ComponentPropsWithoutRef<"img">, 
   mid?: string;
   /** Drawn once the picture gave up; the picture mark, centred, by default. */
   fallback?: ReactNode;
+  /** Told once the picture gave up (a caller that draws its own failed state). */
+  onGiveUp?: () => void;
   imgRef?: Ref<HTMLImageElement>;
 }
 
-export function ChatPicture({ sources, kind, mid, fallback, imgRef, onError, ...img }: ChatPictureProps) {
+export function ChatPicture({ sources, kind, mid, fallback, onGiveUp, imgRef, onError, ...img }: ChatPictureProps) {
   const key = sources.map((s) => `${s.stage}:${s.url}`).join("\n");
   const [held, setHeld] = useState<Try>(() => start(key));
   const s = held.key === key ? held : start(key);
@@ -212,7 +214,13 @@ export function ChatPicture({ sources, kind, mid, fallback, imgRef, onError, ...
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [reachable]);
 
-  if (s.phase === "gone") return <>{fallback ?? <PicturePlaceholder />}</>;
+  const gaveUp = useRef(onGiveUp);
+  gaveUp.current = onGiveUp;
+  useEffect(() => {
+    if (s.phase === "gone") gaveUp.current?.();
+  }, [s.phase]);
+
+  if (s.phase === "gone") return <>{fallback === undefined ? <PicturePlaceholder /> : fallback}</>;
   // between rounds (and with nothing to load yet): the box without a request, nothing drawn in it
   if (!source || s.phase === "wait") return <img ref={imgRef} {...img} alt="" />;
   return (
