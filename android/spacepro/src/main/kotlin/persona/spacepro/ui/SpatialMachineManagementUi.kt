@@ -22,7 +22,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.semantics
@@ -103,7 +102,7 @@ internal fun SpatialGatewayQuotasSection(
     val expandedLabel = stringResource(
         if (quotas.expanded) R.string.spacepro_state_expanded else R.string.spacepro_state_collapsed,
     )
-    val toggleLabel = if (quotas.loaded && quotas.gateways.isNotEmpty()) {
+    val toggleLabel = if (quotas.loaded && !quotas.unsupported && quotas.gateways.isNotEmpty()) {
         stringResource(R.string.spacepro_machine_mgmt_gateway_quotas_count_fmt, quotas.gateways.size)
     } else {
         stringResource(R.string.spacepro_machine_mgmt_gateway_quotas_title)
@@ -133,9 +132,14 @@ internal fun SpatialGatewayQuotasSection(
                     contentColor = if (quotas.expanded) palette.onAccent else palette.primaryInk,
                 ),
             ) {
-                Text(text = toggleLabel, style = spatialMetaStyle(), maxLines = 1)
+                Text(
+                    text = toggleLabel,
+                    style = spatialMetaStyle(),
+                    color = if (quotas.expanded) palette.onAccent else palette.primaryInk,
+                    maxLines = 1,
+                )
             }
-            if (quotas.expanded && !quotas.unsupported) {
+            if (quotas.expanded) {
                 SpatialGitPillButton(
                     label = stringResource(R.string.spacepro_workbench_refresh),
                     onClick = onRefresh,
@@ -311,7 +315,12 @@ internal fun SpatialMachineManagementSection(
                     contentColor = if (expanded) palette.onAccent else palette.primaryInk,
                 ),
             ) {
-                Text(text = toggleLabel, style = spatialMetaStyle(), maxLines = 1)
+                Text(
+                    text = toggleLabel,
+                    style = spatialMetaStyle(),
+                    color = if (expanded) palette.onAccent else palette.primaryInk,
+                    maxLines = 1,
+                )
             }
             if (expanded) {
                 SpatialGitPillButton(
@@ -562,7 +571,10 @@ private fun SpatialMachineRenamePanel(
                 enabled = !draft.saving && !overLimit,
                 size = ButtonDefaults.Regular,
                 modifier = Modifier.spatialCompactHitTarget(),
-                colors = ButtonDefaults.buttonColors(containerColor = palette.accent, contentColor = Color.White),
+                colors = ButtonDefaults.buttonColors(
+                    containerColor = palette.accentFill,
+                    contentColor = palette.onAccent,
+                ),
             ) {
                 Text(
                     text = stringResource(
@@ -570,6 +582,7 @@ private fun SpatialMachineRenamePanel(
                         else R.string.spacepro_machine_mgmt_rename_save,
                     ),
                     style = spatialMetaStyle(),
+                    color = palette.onAccent,
                     maxLines = 1,
                 )
             }

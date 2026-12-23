@@ -6,10 +6,12 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -49,6 +51,8 @@ import java.util.concurrent.atomic.AtomicInteger
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class SpaceProWave45MachineManagementTest {
+
+    private suspend fun <T> timed(block: suspend () -> T): T = withTimeout(5_000L) { block() }
 
     private fun testMachine(
         id: String,
@@ -436,6 +440,23 @@ class SpaceProWave45MachineManagementTest {
         val benignTokenPhrase = "Token expired: please re-authenticate"
         assertEquals(benignTokenPhrase, SpatialMachineManagementModel.redactErrorText(benignTokenPhrase))
 
+        // Round 7 P1-1: Persona Link & pairing URLs (including sig= signatures) plus bare sig/signature kv fields.
+        for (linkLeak in listOf(
+            "Deployment failed: persona://link?sig=SIGNATURE_SENTINEL",
+            "Deployment failed: persona://link?host=box&%73ig=SIGNATURE_SENTINEL",
+            "Pairing failed: persona://pair?token=PAIR_SENTINEL&host=hub.example.test",
+            "Upstream error: https://hub.example.test/api/v1/machines?sig=SIGNATURE_SENTINEL",
+            """{"sig":"SIGNATURE_SENTINEL"}""",
+            "link_sig=SIGNATURE_SENTINEL",
+            """{"x_signature":"SIGNATURE_SENTINEL"}""",
+        )) {
+            val redacted = SpatialMachineManagementModel.redactErrorText(linkLeak)!!
+            assertFalse("Expected $linkLeak to redact secret, got: $redacted", redacted.contains("SIGNATURE_SENTINEL"))
+            assertFalse("Expected $linkLeak to redact pair secret, got: $redacted", redacted.contains("PAIR_SENTINEL"))
+        }
+        val benignDesign = """{"design":"clean"}"""
+        assertEquals(benignDesign, SpatialMachineManagementModel.redactErrorText(benignDesign))
+
         val leakedCookie = "Cookie: sid=alpha123; auth_token=beta456; csrf=gamma789"
         val redactedCookie = SpatialMachineManagementModel.redactErrorText(leakedCookie)!!
         assertFalse(redactedCookie.contains("alpha123"))
@@ -470,7 +491,7 @@ class SpaceProWave45MachineManagementTest {
         val startReturned = CompletableDeferred<Unit>()
         h.wire.herdrHandler = {
             getEntered.complete(Unit)
-            allowGetFinish.await()
+            timed { allowGetFinish.await() }
             HerdrState(autostart = true, running = false, known = true)
         }
         h.wire.startHerdrHandler = {
@@ -480,8 +501,8 @@ class SpaceProWave45MachineManagementTest {
         }
         h.wire.launchersHandler = {
             listOf(
-                AgentLauncher(name = "claude", displayName = "Claude"),
-                AgentLauncher(name = "codex", displayName = "Codex"),
+                AgentLauncher(name = "claude", displayName = "Claude", model = "claude-sonnet-4-6", baseUrl = "https://gw-a.example.test"),
+                AgentLauncher(name = "codex", displayName = "Codex", model = "gpt-5.4"),
             )
         }
         h.wire.launcherQuotaHandler = { mid, name, _ ->
@@ -489,17 +510,13 @@ class SpaceProWave45MachineManagementTest {
         }
 
         h.coordinator.loadMachineRuntime("m1", forceRefresh = true, expectedHubGen = 1L)
-        getEntered.await()
+        timed { getEntered.await() }
         h.coordinator.startHerdr("m1", expectedHubGen = 1L)
-        startReturned.await()
-        // Wait until startHerdr has committed running=true in state BEFORE releasing the lagging GET!
-        val deadline = System.currentTimeMillis() + 5_000L
-        while (h.state.value.machineManagement.forMachine("m1").herdr?.running != true && System.currentTimeMillis() < deadline) {
-            kotlinx.coroutines.delay(5)
-        }
-        assertEquals(true, h.state.value.machineManagement.forMachine("m1").herdr?.running)
+        timed { startReturned.await() }
+        // Deterministically wait on StateFlow until startHerdr commits running=true BEFORE releasing the lagging GET!
+        timed { h.state.first { it.machineManagement.forMachine("m1").herdr?.running == true } }
         allowGetFinish.complete(Unit)
-        h.coordinator.awaitActiveJobsForTest()
+        timed { h.coordinator.awaitActiveJobsForTest() }
 
         // Lagging GET /herdr MUST NOT overwrite freshly started running=true state.
         val detailAfterStart = h.state.value.machineManagement.forMachine("m1")
@@ -507,16 +524,61 @@ class SpaceProWave45MachineManagementTest {
         assertEquals(SpatialMachineNoticeKind.HerdrStarted, detailAfterStart.feedback?.noticeKind)
         assertEquals(2, detailAfterStart.launchers.size)
 
+        // Round 7 P2-4: Subsequent authoritative GET /herdr returning running=false MUST clear stale HerdrStarted notice!
+        h.wire.herdrHandler = { HerdrState(autostart = true, running = false, known = true) }
+        h.coordinator.loadHerdr("m1", forceRefresh = true, expectedHubGen = 1L)
+        timed { h.coordinator.awaitActiveJobsForTest() }
+        assertEquals(false, h.state.value.machineManagement.forMachine("m1").herdr?.running)
+        assertNull(h.state.value.machineManagement.forMachine("m1").feedback)
+
+        // Round 7 P2-4: startHerdr returning running=false MUST NOT publish HerdrStarted!
+        h.wire.startHerdrHandler = { HerdrState(autostart = true, running = false, known = true) }
+        h.coordinator.startHerdr("m1", expectedHubGen = 1L)
+        timed { h.coordinator.awaitActiveJobsForTest() }
+        assertEquals(false, h.state.value.machineManagement.forMachine("m1").herdr?.running)
+        assertNull(h.state.value.machineManagement.forMachine("m1").feedback)
+
         // Inspect quota for both launchers, then refresh launchers where "codex" disappeared -> codex quota must prune!
         h.coordinator.loadLauncherQuota("m1", "claude", forceRefresh = false, expectedHubGen = 1L)
         h.coordinator.loadLauncherQuota("m1", "codex", forceRefresh = false, expectedHubGen = 1L)
-        h.coordinator.awaitActiveJobsForTest()
+        timed { h.coordinator.awaitActiveJobsForTest() }
         assertEquals(setOf("claude", "codex"), h.state.value.machineManagement.forMachine("m1").quotaByLauncher.keys)
 
-        h.wire.launchersHandler = { listOf(AgentLauncher(name = "claude", displayName = "Claude")) }
+        h.wire.launchersHandler = {
+            listOf(AgentLauncher(name = "claude", displayName = "Claude", model = "claude-sonnet-4-6", baseUrl = "https://gw-a.example.test"))
+        }
         h.coordinator.loadLaunchers("m1", forceRefresh = true, expectedHubGen = 1L)
-        h.coordinator.awaitActiveJobsForTest()
+        timed { h.coordinator.awaitActiveJobsForTest() }
         assertEquals(setOf("claude"), h.state.value.machineManagement.forMachine("m1").quotaByLauncher.keys)
+
+        // Round 7 P2-2: Same-name launcher reconfiguration invalidates BOTH cached quota AND in-flight quota (even if non-cancellable)!
+        val quotaEntered = CompletableDeferred<Unit>()
+        val releaseStaleQuota = CompletableDeferred<Unit>()
+        h.wire.launcherQuotaHandler = { mid, _, _ ->
+            quotaEntered.complete(Unit)
+            withContext(NonCancellable) { timed { releaseStaleQuota.await() } }
+            LauncherQuotaAnswer(machine = mid, quota = LauncherQuota(gateway = "gw-old-a"))
+        }
+        h.coordinator.loadLauncherQuota("m1", "claude", forceRefresh = true, expectedHubGen = 1L)
+        timed { quotaEntered.await() }
+        val staleQuotaJob = h.coordinator.activeTrackedJobsSnapshotForTest().single()
+        h.wire.launchersHandler = {
+            listOf(AgentLauncher(name = "claude", displayName = "Claude", model = "claude-opus-4-6", baseUrl = "https://gw-b.example.test"))
+        }
+        h.coordinator.loadLaunchers("m1", forceRefresh = true, expectedHubGen = 1L)
+        timed {
+            h.state.first {
+                it.machineManagement.forMachine("m1").launchers.firstOrNull { l -> l.name == "claude" }?.baseUrl == "https://gw-b.example.test"
+            }
+        }
+        assertTrue(h.state.value.machineManagement.forMachine("m1").quotaByLauncher.isEmpty())
+        releaseStaleQuota.complete(Unit)
+        timed { staleQuotaJob.join() }
+        timed { h.coordinator.awaitActiveJobsForTest() }
+        assertTrue(
+            "Late quota from previous launcher configuration must never attach to reconfigured same-name launcher",
+            h.state.value.machineManagement.forMachine("m1").quotaByLauncher.isEmpty(),
+        )
 
         // Starting herdr on an offline computer fails fast locally without hitting wire.
         val startCallsBefore = h.wire.startHerdrCalls.size
@@ -755,18 +817,18 @@ class SpaceProWave45MachineManagementTest {
         val allowRenameFinish = CompletableDeferred<Unit>()
         h2.wire.renameHandler = { _, name ->
             renameEntered.complete(Unit)
-            allowRenameFinish.await()
+            timed { allowRenameFinish.await() }
             name
         }
         h2.coordinator.openRename("m1", expectedHubGen = 10L)
         h2.coordinator.submitRename("m1", overrideName = "Should Not Commit", expectedHubGen = 10L)
-        renameEntered.await()
+        timed { renameEntered.await() }
         synchronized(h2.lock) {
             // Withdraw machine_rename on live connection while state.value.hubFeatures STILL contains it!
             h2.liveServerFeatures = setOf("machine_remove")
         }
         allowRenameFinish.complete(Unit)
-        h2.coordinator.awaitActiveJobsForTest()
+        timed { h2.coordinator.awaitActiveJobsForTest() }
         assertEquals("Target Box", h2.state.value.machines.first().name)
         assertNull(h2.state.value.machineManagement.renameDraft)
         assertTrue(h2.machinesChangedGens.isEmpty())
@@ -775,19 +837,19 @@ class SpaceProWave45MachineManagementTest {
         val allowRemoveFinish = CompletableDeferred<Unit>()
         h2.wire.removeHandler = {
             removeEntered.complete(Unit)
-            allowRemoveFinish.await()
+            timed { allowRemoveFinish.await() }
             MachineRemoveResult(restartRequired = false)
         }
         h2.coordinator.openRemoveConfirm("m1", expectedHubGen = 10L)
         val suspendRmTok = h2.state.value.machineManagement.removePrompt!!.confirmToken
         h2.coordinator.confirmRemove("m1", expectedConfirmToken = suspendRmTok, expectedHubGen = 10L)
-        removeEntered.await()
+        timed { removeEntered.await() }
         synchronized(h2.lock) {
             // Withdraw machine_remove on live connection while state.value.hubFeatures STILL contains it!
             h2.liveServerFeatures = emptySet()
         }
         allowRemoveFinish.complete(Unit)
-        h2.coordinator.awaitActiveJobsForTest()
+        timed { h2.coordinator.awaitActiveJobsForTest() }
         assertEquals(1, h2.state.value.machines.size)
         assertNull(h2.state.value.machineManagement.removePrompt)
         assertFalse(h2.state.value.machineManagement.forMachine("m1").removing)
@@ -807,7 +869,7 @@ class SpaceProWave45MachineManagementTest {
         )
         val inFlightGate = CompletableDeferred<Unit>()
         h.wire.gatewayQuotasHandler = {
-            inFlightGate.await()
+            timed { inFlightGate.await() }
             listOf(LauncherQuotaAnswer(machine = "m1", quota = LauncherQuota(gateway = "gw")))
         }
 
@@ -897,7 +959,7 @@ class SpaceProWave45MachineManagementTest {
         // 2) Authoritative HTTP snapshot arriving while PUT /name is in flight fences optimistic rename overwrite!
         val renameGate = CompletableDeferred<Unit>()
         wire.renameHandler = { _, name ->
-            renameGate.await()
+            timed { renameGate.await() }
             name
         }
         controller.openRenameMachine("m1", expectedHubGen = hubGen)
@@ -1097,13 +1159,28 @@ class SpaceProWave45MachineManagementTest {
         h.coordinator.awaitActiveJobsForTest()
         assertEquals(1, h.wire.gatewayQuotasCallCount.get())
 
-        // Explicit refresh hits wire and classifies 404 as unsupported without error text.
+        // Explicit refresh hits wire and classifies 404 as unsupported, clearing obsolete cached gateways/loaded flag!
         h.wire.gatewayQuotasHandler = { throw HubFailure(HubError.Server, status = 404) }
         h.coordinator.refreshGatewayQuotas(forceRefresh = true, expectedHubGen = 3L)
-        h.coordinator.awaitActiveJobsForTest()
+        timed { h.coordinator.awaitActiveJobsForTest() }
         assertTrue(h.state.value.machineManagement.gatewayQuotas.unsupported)
+        assertFalse(h.state.value.machineManagement.gatewayQuotas.loaded)
+        assertTrue(h.state.value.machineManagement.gatewayQuotas.gateways.isEmpty())
         assertNull(h.state.value.machineManagement.gatewayQuotas.error)
         assertFalse(h.state.value.machineManagement.gatewayQuotas.failed)
+
+        // Round 7 P2-3: Explicit retry recovers cleanly once server support is restored!
+        h.wire.gatewayQuotasHandler = {
+            listOf(
+                LauncherQuotaAnswer(machine = "m1", quota = LauncherQuota(gateway = "anthropic")),
+                LauncherQuotaAnswer(machine = "m1", quota = LauncherQuota(gateway = "openai")),
+            )
+        }
+        h.coordinator.refreshGatewayQuotas(forceRefresh = true, expectedHubGen = 3L)
+        timed { h.coordinator.awaitActiveJobsForTest() }
+        assertFalse(h.state.value.machineManagement.gatewayQuotas.unsupported)
+        assertTrue(h.state.value.machineManagement.gatewayQuotas.loaded)
+        assertEquals(2, h.state.value.machineManagement.gatewayQuotas.gateways.size)
     }
 
     @Test
@@ -1152,18 +1229,30 @@ class SpaceProWave45MachineManagementTest {
         assertEquals(2, h.state.value.machines.size)
         assertTrue(h.state.value.machineManagement.forMachine("m1").restartRequired)
 
+        // Round 7 P2-1: Target displayName change on authoritative roster MUST invalidate outstanding remove confirm token!
+        h.coordinator.openRemoveConfirm("m2", expectedHubGen = 5L)
+        val outdatedNameToken = h.state.value.machineManagement.removePrompt!!.confirmToken
+        h.applyAuthoritativeRosterLocked(listOf(m1.copy(name = "Hub Primary"), m2.copy(name = "Production Mac")))
+        assertNull(h.state.value.machineManagement.removePrompt)
+        val removeCallsBeforeStaleToken = h.wire.removeCalls.size
+        h.coordinator.confirmRemove("m2", expectedConfirmToken = outdatedNameToken, expectedHubGen = 5L)
+        assertEquals(removeCallsBeforeStaleToken, h.wire.removeCalls.size)
+
         // Live remove returning restartRequired=false DEFERS destructive local eviction until authoritative roster confirmation
         // (protecting federated member_restart removals where the computer remains listed until the member hub restarts!)
         // and reports RemovalRequested (NOT Removed) until authoritative disappearance is confirmed.
         h.wire.removeHandler = { MachineRemoveResult(restartRequired = false) }
         h.coordinator.openRemoveConfirm("m2", expectedHubGen = 5L)
+        assertEquals("Production Mac", h.state.value.machineManagement.removePrompt?.displayName)
         val m2Token = h.state.value.machineManagement.removePrompt!!.confirmToken
+        val changedBeforeRemove = h.machinesChangedGens.size
         h.coordinator.confirmRemove("m2", expectedConfirmToken = m2Token, expectedHubGen = 5L)
-        h.coordinator.awaitActiveJobsForTest()
+        timed { h.coordinator.awaitActiveJobsForTest() }
         assertNull(h.state.value.machineManagement.removePrompt)
         assertFalse(h.state.value.machineManagement.forMachine("m2").removing)
         assertEquals(SpatialMachineNoticeKind.RemovalRequested, h.state.value.machineManagement.globalFeedback?.noticeKind)
-        assertTrue("onMachinesChanged must trigger follow-up roster refresh", h.machinesChangedGens.contains(5L))
+        assertEquals("DELETE must trigger exactly one follow-up roster refresh", changedBeforeRemove + 1, h.machinesChangedGens.size)
+        assertEquals(5L, h.machinesChangedGens.last())
         // Before authoritative roster confirms disappearance (or when member_restart keeps m2 listed), m2 + targets stay intact!
         assertEquals(listOf("m1", "m2"), h.state.value.machines.map { it.id })
         assertEquals("m2", h.state.value.selectedMachineFilterId)
@@ -1172,7 +1261,7 @@ class SpaceProWave45MachineManagementTest {
 
         // Authoritative follow-up roster STILL containing m2 (member_restart case) retains m2, remote screen targets,
         // and keeps RemovalRequested (never falsely upgrading to Removed)!
-        h.applyAuthoritativeRosterLocked(listOf(m1.copy(name = "Hub Primary"), m2))
+        h.applyAuthoritativeRosterLocked(listOf(m1.copy(name = "Hub Primary"), m2.copy(name = "Production Mac")))
         assertEquals(listOf("m1", "m2"), h.state.value.machines.map { it.id })
         assertEquals("m2", h.state.value.selectedMachineFilterId)
         assertTrue("m2" in h.state.value.remoteScreenTargets)
@@ -1213,16 +1302,16 @@ class SpaceProWave45MachineManagementTest {
         h.wire.herdrHandler = {
             if (herdrCallNum.incrementAndGet() == 1) {
                 oldEntered.complete(Unit)
-                withContext(NonCancellable) { releaseOld.await() }
+                withContext(NonCancellable) { timed { releaseOld.await() } }
                 HerdrState(autostart = false, running = false, known = true)
             } else {
                 newEntered.complete(Unit)
-                releaseNew.await()
+                timed { releaseNew.await() }
                 HerdrState(autostart = true, running = true, known = true)
             }
         }
         h.coordinator.loadHerdr("m-churn", forceRefresh = true, expectedHubGen = 11L)
-        oldEntered.await()
+        timed { oldEntered.await() }
         val oldJob = h.coordinator.activeTrackedJobsSnapshotForTest().single()
         h.applyAuthoritativeRosterLocked(emptyList())
         assertEquals(0, h.coordinator.trackedBookkeepingSizeForTest())
@@ -1230,21 +1319,21 @@ class SpaceProWave45MachineManagementTest {
         // Same-ID reappearance + live replacement request while the old call is still finishing!
         h.applyAuthoritativeRosterLocked(listOf(m1))
         h.coordinator.loadHerdr("m-churn", forceRefresh = true, expectedHubGen = 11L)
-        newEntered.await()
+        timed { newEntered.await() }
         assertTrue(h.state.value.machineManagement.forMachine("m-churn").herdrLoading)
         assertEquals(2, h.coordinator.trackedBookkeepingSizeForTest())
 
         // Release old call FIRST and join oldJob deterministically -> stale running=false MUST NOT overwrite
         // state, AND old finally MUST NOT clear the replacement's herdrLoading flag or active bookkeeping!
         releaseOld.complete(Unit)
-        oldJob.join()
+        timed { oldJob.join() }
         assertNull(h.state.value.machineManagement.forMachine("m-churn").herdr)
         assertTrue(h.state.value.machineManagement.forMachine("m-churn").herdrLoading)
         assertEquals(2, h.coordinator.trackedBookkeepingSizeForTest())
 
         // Now release replacement request -> commits running=true and returns bookkeeping cleanly to 0!
         releaseNew.complete(Unit)
-        h.coordinator.awaitActiveJobsForTest()
+        timed { h.coordinator.awaitActiveJobsForTest() }
         assertEquals(true, h.state.value.machineManagement.forMachine("m-churn").herdr?.running)
         assertFalse(h.state.value.machineManagement.forMachine("m-churn").herdrLoading)
         assertEquals(0, h.coordinator.trackedBookkeepingSizeForTest())

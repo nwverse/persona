@@ -1768,6 +1768,9 @@ class SpatialAppController(
     fun refreshHubParity(automatic: Boolean = false) {
         parityCoordinator.refreshHubParity(coalesceIfActive = automatic)
         machineMetricsCoordinator.refreshNonHourHistories(coalesceIfActive = automatic)
+        if (!automatic && _state.value.machineManagement.gatewayQuotas.expanded) {
+            machineManagementCoordinator.refreshGatewayQuotas(forceRefresh = true)
+        }
     }
     fun setInboxItemDone(itemId: String, done: Boolean) = parityCoordinator.setInboxItemDone(itemId, done)
     fun loadInboxThread(itemId: String, feedId: String? = null) = parityCoordinator.loadInboxThread(itemId, feedId)

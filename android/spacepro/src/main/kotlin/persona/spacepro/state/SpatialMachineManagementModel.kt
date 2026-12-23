@@ -10,6 +10,7 @@ import persona.core.contracts.api.LauncherQuotaAnswer
 import persona.core.contracts.api.QuotaPool
 import persona.core.contracts.api.QuotaUsage
 import persona.core.contracts.api.QuotaWindow
+import persona.core.domain.ShareRedact
 import persona.core.hub.HubError
 import persona.core.hub.HubFailure
 import java.util.Locale
@@ -176,11 +177,12 @@ object SpatialMachineManagementModel {
 
     fun machineCardListKey(machineId: String): String = "machine:$machineId"
 
+    private val redactOptions = ShareRedact.Options(preservePairingLinks = false)
     private val urlUserinfoPattern = Regex(
         """(?i)\b([a-z][a-z0-9+.\-]*://)[^/\s@]+@""",
     )
     // Fail-closed from any credential-bearing header, sensitive key-value/JSON field (including
-    // compound snake/kebab/dot/camel identifiers), or auth scheme to end of string (DOT_MATCHES_ALL).
+    // compound snake/kebab/dot/camel identifiers and computer-link signatures), or auth scheme to end of string (DOT_MATCHES_ALL).
     private val cookieHeaderPattern = Regex(
         """(?is)(?:\\?["']|(?<![a-z0-9_.\-]))[a-z0-9_.\-]*cookies?[a-z0-9_.\-]*(?:\\?["'])?\s*[:=].*$""",
     )
@@ -189,6 +191,9 @@ object SpatialMachineManagementModel {
     )
     private val kvSecretPattern = Regex(
         """(?is)(?:\\?["']|(?<![a-z0-9_.\-]))[a-z0-9_.\-]*(?:tokens?|secrets?|passwords?|passwd|pwd|passphrases?|credentials?|apikeys?|api[_.\-]?keys?|access[_.\-]?keys?|private[_.\-]?keys?|signing[_.\-]?keys?|master[_.\-]?keys?|client[_.\-]?keys?|secret[_.\-]?keys?|encryption[_.\-]?keys?|session[_.\-]?ids?|auth[_.\-]?keys?|auth[_.\-]?headers?|jwts?)[a-z0-9_.\-]*(?:\\?["'])?\s*[:=].*$""",
+    )
+    private val sigKvPattern = Regex(
+        """(?is)(?:\\?["']|(?<![a-z0-9_.\-]))(?:[a-z0-9_.\-]*[_.\-])?(?:sig|signatures?)(?:[_.\-][a-z0-9_.\-]*)?(?:\\?["'])?\s*[:=].*$""",
     )
     private val schemeSecretPattern = Regex(
         """(?is)\b(?:bearer|basic|digest|negotiate|aws4-hmac-sha256)\s+.*$""",
@@ -372,11 +377,16 @@ object SpatialMachineManagementModel {
         val firstLine = raw?.split(lineSplitPattern)?.firstOrNull { it.isNotBlank() }?.trim() ?: return null
         if (firstLine.isEmpty()) return null
         val normalized = normalizeDiagnosticEscapes(firstLine)
-        val cleaned = normalized
+        val shareRedacted = ShareRedact.redactPlainText(
+            ShareRedact.stripHubCredentialsInText(normalized, redactOptions),
+            redactOptions,
+        )
+        val cleaned = shareRedacted
             .replace(urlUserinfoPattern, "$1[redacted]@")
             .replace(cookieHeaderPattern, "[redacted]")
             .replace(authHeaderPattern, "[redacted]")
             .replace(kvSecretPattern, "[redacted]")
+            .replace(sigKvPattern, "[redacted]")
             .replace(schemeSecretPattern, "[redacted]")
             .replace(prefixedKeyPattern, "[redacted]")
             .replace(privateIpPattern, "[private-host]")

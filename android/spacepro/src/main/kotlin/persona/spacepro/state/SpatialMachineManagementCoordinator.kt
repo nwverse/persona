@@ -329,7 +329,11 @@ internal class SpatialMachineManagementCoordinator(
         if (clearRename) {
             renameJob?.cancel(); renameJob = null; activeRenameReqId = null
         }
-        val clearRemove = mm.removePrompt != null && mm.removePrompt.machineId !in liveIds
+        val removePromptTarget = mm.removePrompt
+        val clearRemove = removePromptTarget != null && (
+            removePromptTarget.machineId !in liveIds ||
+                liveById[removePromptTarget.machineId]?.displayName != removePromptTarget.displayName
+            )
         if (clearRemove) {
             removeJob?.cancel(); removeJob = null; activeRemoveReqId = null; removeConfirmSeq++
         }
@@ -341,19 +345,36 @@ internal class SpatialMachineManagementCoordinator(
         val upgradeRemovalNotice = confirmedRemovedIds.isNotEmpty() &&
             pendingRemovalNoticeMachineIds.isEmpty() &&
             mm.globalFeedback?.noticeKind == SpatialMachineNoticeKind.RemovalRequested
-        val updatedRemoveDisplayName = if (!clearRemove && mm.removePrompt != null) {
-            liveById[mm.removePrompt.machineId]?.displayName?.takeIf { it != mm.removePrompt.displayName }
-        } else {
-            null
+        val staleNoticeIds = mm.byMachine.entries.mapNotNullTo(HashSet()) { (mid, row) ->
+            val live = liveById[mid] ?: return@mapNotNullTo null
+            val kind = row.feedback?.noticeKind ?: return@mapNotNullTo null
+            val contradicted = (kind == SpatialMachineNoticeKind.Reconnecting && live.online) ||
+                (kind == SpatialMachineNoticeKind.DeployStarted && !live.deploying && !live.deployError.isNullOrBlank()) ||
+                (kind == SpatialMachineNoticeKind.HerdrStarted && !live.online)
+            if (contradicted) mid else null
         }
-        if (staleStateIds.isNotEmpty() || clearRename || clearRemove || clearFilter || upgradeRemovalNotice || updatedRemoveDisplayName != null) {
+        val resetRemovingId = removePromptTarget?.machineId?.takeIf {
+            clearRemove && it in liveIds && mm.byMachine[it]?.removing == true
+        }
+        if (staleStateIds.isNotEmpty() ||
+            clearRename ||
+            clearRemove ||
+            clearFilter ||
+            upgradeRemovalNotice ||
+            staleNoticeIds.isNotEmpty() ||
+            resetRemovingId != null
+        ) {
             state.update { current ->
                 val curMm = current.machineManagement
-                val nextPrompt = when {
-                    clearRemove -> null
-                    updatedRemoveDisplayName != null && curMm.removePrompt != null ->
-                        curMm.removePrompt.copy(displayName = updatedRemoveDisplayName)
-                    else -> curMm.removePrompt
+                var nextBy = if (staleStateIds.isEmpty()) curMm.byMachine else curMm.byMachine - staleStateIds.toSet()
+                if (resetRemovingId != null && resetRemovingId in nextBy) {
+                    nextBy = nextBy + (resetRemovingId to nextBy.getValue(resetRemovingId).copy(removing = false))
+                }
+                if (staleNoticeIds.isNotEmpty()) {
+                    for (mid in staleNoticeIds) {
+                        val row = nextBy[mid] ?: continue
+                        nextBy = nextBy + (mid to row.copy(feedback = null))
+                    }
                 }
                 val nextGlobalFeedback = if (
                     upgradeRemovalNotice &&
@@ -366,9 +387,9 @@ internal class SpatialMachineManagementCoordinator(
                 current.copy(
                     selectedMachineFilterId = if (clearFilter) null else current.selectedMachineFilterId,
                     machineManagement = curMm.copy(
-                        byMachine = if (staleStateIds.isEmpty()) curMm.byMachine else curMm.byMachine - staleStateIds.toSet(),
+                        byMachine = nextBy,
                         renameDraft = if (clearRename) null else curMm.renameDraft,
-                        removePrompt = nextPrompt,
+                        removePrompt = if (clearRemove) null else curMm.removePrompt,
                         globalFeedback = nextGlobalFeedback,
                     ),
                 )
@@ -433,6 +454,11 @@ internal class SpatialMachineManagementCoordinator(
                         herdrUnsupported = false,
                         herdrError = null,
                         herdrFailed = false,
+                        feedback = if (!demoState.running && it.feedback?.noticeKind == SpatialMachineNoticeKind.HerdrStarted) {
+                            null
+                        } else {
+                            it.feedback
+                        },
                     )
                 }
                 return
@@ -472,6 +498,11 @@ internal class SpatialMachineManagementCoordinator(
                                     herdrUnsupported = false,
                                     herdrError = null,
                                     herdrFailed = false,
+                                    feedback = if (!herdrState.running && it.feedback?.noticeKind == SpatialMachineNoticeKind.HerdrStarted) {
+                                        null
+                                    } else {
+                                        it.feedback
+                                    },
                                 )
                             }
                         }.onFailure { failure ->
@@ -584,7 +615,11 @@ internal class SpatialMachineManagementCoordinator(
                                     herdrUnsupported = false,
                                     herdrError = null,
                                     herdrFailed = false,
-                                    feedback = SpatialMachineFeedback(noticeKind = SpatialMachineNoticeKind.HerdrStarted),
+                                    feedback = if (started.running) {
+                                        SpatialMachineFeedback(noticeKind = SpatialMachineNoticeKind.HerdrStarted)
+                                    } else {
+                                        it.feedback?.takeUnless { fb -> fb.noticeKind == SpatialMachineNoticeKind.HerdrStarted }
+                                    },
                                 )
                             }
                         }.onFailure { failure ->
@@ -616,6 +651,9 @@ internal class SpatialMachineManagementCoordinator(
         jobToStart.start()
     }
 
+    private fun launcherConfigKey(launcher: AgentLauncher): AgentLauncher =
+        launcher.copy(health = null)
+
     fun loadLaunchers(
         machineId: String,
         forceRefresh: Boolean = false,
@@ -631,6 +669,11 @@ internal class SpatialMachineManagementCoordinator(
             if (!forceRefresh && (cur.launchersLoading || cur.launchersLoaded)) return
             if (isDemoLocked()) {
                 val demoList = SpatialMachineManagementModel.demoLaunchers(machine, demoStringsProvider())
+                val prevByName = cur.launchers.associateBy { it.name }
+                val unchangedNames = demoList.mapNotNullTo(HashSet(demoList.size)) { next ->
+                    val prev = prevByName[next.name]
+                    if (prev != null && launcherConfigKey(prev) == launcherConfigKey(next)) next.name else null
+                }
                 updateMachineLocked(cleanId) {
                     it.copy(
                         launchers = demoList,
@@ -638,6 +681,7 @@ internal class SpatialMachineManagementCoordinator(
                         launchersLoading = false,
                         launchersError = null,
                         launchersFailed = false,
+                        quotaByLauncher = it.quotaByLauncher.filterKeys { name -> name in unchangedNames },
                     )
                 }
                 return
@@ -670,10 +714,14 @@ internal class SpatialMachineManagementCoordinator(
                             return@createLazyTrackedJob
                         }
                         res.onSuccess { list ->
-                            val validNames = list.mapTo(HashSet(list.size)) { it.name }
+                            val prevByName = state.value.machineManagement.forMachine(cleanId).launchers.associateBy { it.name }
+                            val unchangedNames = list.mapNotNullTo(HashSet(list.size)) { next ->
+                                val prev = prevByName[next.name]
+                                if (prev != null && launcherConfigKey(prev) == launcherConfigKey(next)) next.name else null
+                            }
                             val staleQuotaKeys = LinkedHashSet<Pair<String, String>>().apply {
-                                quotaJobByKey.keys.filterTo(this) { it.first == cleanId && it.second !in validNames }
-                                activeQuotaReqByKey.keys.filterTo(this) { it.first == cleanId && it.second !in validNames }
+                                quotaJobByKey.keys.filterTo(this) { it.first == cleanId && it.second !in unchangedNames }
+                                activeQuotaReqByKey.keys.filterTo(this) { it.first == cleanId && it.second !in unchangedNames }
                             }
                             for (key in staleQuotaKeys) {
                                 quotaJobByKey.remove(key)?.cancel()
@@ -686,7 +734,7 @@ internal class SpatialMachineManagementCoordinator(
                                     launchersLoading = false,
                                     launchersError = null,
                                     launchersFailed = false,
-                                    quotaByLauncher = it.quotaByLauncher.filterKeys { name -> name in validNames },
+                                    quotaByLauncher = it.quotaByLauncher.filterKeys { name -> name in unchangedNames },
                                 )
                             }
                         }.onFailure { failure ->
@@ -733,7 +781,9 @@ internal class SpatialMachineManagementCoordinator(
             if (expectedHubGen != null && hubGen != expectedHubGen) return
             if (state.value.deduplicatedMachines.none { it.id == cleanId }) return
             val detail = state.value.machineManagement.forMachine(cleanId)
-            if (!detail.launchersLoaded || detail.launchers.none { it.name == cleanName }) return
+            val targetLauncher = detail.launchers.firstOrNull { it.name == cleanName }
+            if (!detail.launchersLoaded || targetLauncher == null) return
+            val expectedLauncherConfig = launcherConfigKey(targetLauncher)
             val existing = detail.quotaByLauncher[cleanName]
             if (!forceRefresh && existing?.loading == true) return
             if (isDemoLocked()) {
@@ -771,7 +821,8 @@ internal class SpatialMachineManagementCoordinator(
                             activeQuotaReqByKey[key] == reqId &&
                             state.value.deduplicatedMachines.any { it.id == cleanId } &&
                             state.value.machineManagement.forMachine(cleanId).let { d ->
-                                d.launchersLoaded && d.launchers.any { it.name == cleanName }
+                                d.launchersLoaded &&
+                                    d.launchers.firstOrNull { it.name == cleanName }?.let(::launcherConfigKey) == expectedLauncherConfig
                             }
                     }
                     if (!stillValid) return@createLazyTrackedJob
@@ -786,7 +837,9 @@ internal class SpatialMachineManagementCoordinator(
                             return@createLazyTrackedJob
                         }
                         val currentDetail = state.value.machineManagement.forMachine(cleanId)
-                        if (!currentDetail.launchersLoaded || currentDetail.launchers.none { it.name == cleanName }) {
+                        if (!currentDetail.launchersLoaded ||
+                            currentDetail.launchers.firstOrNull { it.name == cleanName }?.let(::launcherConfigKey) != expectedLauncherConfig
+                        ) {
                             return@createLazyTrackedJob
                         }
                         res.onSuccess { answer ->
@@ -963,7 +1016,9 @@ internal class SpatialMachineManagementCoordinator(
                                     machineManagement = it.machineManagement.copy(
                                         gatewayQuotas = it.machineManagement.gatewayQuotas.copy(
                                             loading = false,
+                                            loaded = if (unsupported) false else it.machineManagement.gatewayQuotas.loaded,
                                             unsupported = unsupported,
+                                            gateways = if (unsupported) emptyList() else it.machineManagement.gatewayQuotas.gateways,
                                             error = if (unsupported) null else detail,
                                             failed = !unsupported,
                                         ),
@@ -1508,6 +1563,13 @@ internal class SpatialMachineManagementCoordinator(
             }
             if (state.value.machineManagement.renameDraft?.let { it.machineId == cleanId && it.saving } == true) return
             val machine = state.value.deduplicatedMachines.firstOrNull { it.id == cleanId } ?: return
+            if (machine.displayName != prompt.displayName) {
+                removeConfirmSeq++
+                state.update { current ->
+                    current.copy(machineManagement = current.machineManagement.copy(removePrompt = null))
+                }
+                return
+            }
             if (isDemo) {
                 val restartRequired = machine.id in demoRestartRequiredMachines ||
                     machine.id.equals("studio", ignoreCase = true) ||
@@ -1544,7 +1606,7 @@ internal class SpatialMachineManagementCoordinator(
                             activePrompt.machineId == cleanId &&
                             activePrompt.confirmToken == expectedConfirmToken &&
                             activePrompt.removing &&
-                            state.value.deduplicatedMachines.any { it.id == cleanId }
+                            state.value.deduplicatedMachines.firstOrNull { it.id == cleanId }?.displayName == activePrompt.displayName
                     }
                     if (!stillValid) return@createLazyTrackedJob
                     val res = runCatching { wire.remove(cleanId) }
