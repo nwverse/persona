@@ -1,7 +1,4 @@
-// Package deviceprefshttp serves owner-only full-credential HTTP routes for live device-local preferences.
-//
-//persona:layer application
-package deviceprefshttp
+package httpauth
 
 import (
 	"context"
@@ -17,20 +14,20 @@ import (
 	"github.com/nwverse/persona/server/internal/devicewire"
 )
 
-// Host binds the HTTP handlers to the hub's live device-preference relay.
-type Host interface {
+// DevicePrefsHost binds the HTTP handlers to the hub's live device-preference relay.
+type DevicePrefsHost interface {
 	IsFull(*http.Request) bool
 	Targets() assistantwire.DevicePrefTargets
 	Relay(context.Context, json.RawMessage) (assistantwire.DevicePrefReply, error)
 	Logf(string, ...any)
 }
 
-type listResponse struct {
+type devicePrefsListResponse struct {
 	Settings []devicewire.DevicePrefOption    `json:"settings"`
 	Targets  []assistantwire.DevicePrefTarget `json:"targets"`
 }
 
-type commandRequest struct {
+type devicePrefsCommandRequest struct {
 	Action string                        `json:"action"`
 	Target devicewire.DevicePrefTargetID `json:"target"`
 	Key    devicewire.DevicePrefKey      `json:"key"`
@@ -38,9 +35,10 @@ type commandRequest struct {
 	Before devicewire.DevicePrefValue    `json:"before,omitempty"`
 }
 
-// RegisterRoutes mounts GET and POST /api/v1/settings/device-prefs. Both routes require a full owner credential
-// (the hub's full auth middleware + explicit IsFull check) and never accept scoped, read-only, answer, or extension tokens.
-func RegisterRoutes(mux *http.ServeMux, host Host) {
+// RegisterDevicePrefRoutes mounts GET and POST /api/v1/settings/device-prefs. Both routes require a full owner
+// credential (the hub's full auth middleware + explicit IsFull check) and never accept scoped, read-only, answer, or
+// extension tokens.
+func RegisterDevicePrefRoutes(mux *http.ServeMux, host DevicePrefsHost) {
 	mux.HandleFunc("GET /api/v1/settings/device-prefs", func(w http.ResponseWriter, r *http.Request) {
 		if host == nil || !host.IsFull(r) {
 			apierr.Write(w, http.StatusForbidden, errors.New("full owner access is required"))
@@ -51,7 +49,7 @@ func RegisterRoutes(mux *http.ServeMux, host Host) {
 		if targets.Targets == nil {
 			targets.Targets = []assistantwire.DevicePrefTarget{}
 		}
-		apierr.WriteJSON(w, listResponse{
+		apierr.WriteJSON(w, devicePrefsListResponse{
 			Settings: devicewire.FilterDevicePrefOptions(query),
 			Targets:  targets.Targets,
 		})
@@ -62,7 +60,7 @@ func RegisterRoutes(mux *http.ServeMux, host Host) {
 			apierr.Write(w, http.StatusForbidden, errors.New("full owner access is required"))
 			return
 		}
-		var req commandRequest
+		var req devicePrefsCommandRequest
 		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4<<10))
 		dec.DisallowUnknownFields()
 		if err := dec.Decode(&req); err != nil {
@@ -93,7 +91,7 @@ func RegisterRoutes(mux *http.ServeMux, host Host) {
 				apierr.Write(w, http.StatusBadRequest, errors.New("get does not take value or before"))
 				return
 			}
-			reply, err := relayCall(r.Context(), host, assistantwire.DevicePrefCall{
+			reply, err := relayDevicePrefCall(r.Context(), host, assistantwire.DevicePrefCall{
 				Target: req.Target,
 				Query:  devicewire.DevicePrefQuery{Key: req.Key},
 			})
@@ -125,8 +123,7 @@ func RegisterRoutes(mux *http.ServeMux, host Host) {
 				}
 			} else {
 				if desired == "" {
-					// Read current default from the live target when reset omits explicit value.
-					cur, err := relayCall(r.Context(), host, assistantwire.DevicePrefCall{
+					cur, err := relayDevicePrefCall(r.Context(), host, assistantwire.DevicePrefCall{
 						Target: req.Target,
 						Query:  devicewire.DevicePrefQuery{Key: req.Key},
 					})
@@ -144,7 +141,7 @@ func RegisterRoutes(mux *http.ServeMux, host Host) {
 					return
 				}
 			}
-			reply, err := relayCall(r.Context(), host, assistantwire.DevicePrefCall{
+			reply, err := relayDevicePrefCall(r.Context(), host, assistantwire.DevicePrefCall{
 				Target: req.Target,
 				Query: devicewire.DevicePrefQuery{
 					Key:    req.Key,
@@ -163,7 +160,7 @@ func RegisterRoutes(mux *http.ServeMux, host Host) {
 	})
 }
 
-func relayCall(ctx context.Context, host Host, call assistantwire.DevicePrefCall) (assistantwire.DevicePrefReply, error) {
+func relayDevicePrefCall(ctx context.Context, host DevicePrefsHost, call assistantwire.DevicePrefCall) (assistantwire.DevicePrefReply, error) {
 	if host == nil {
 		return assistantwire.DevicePrefReply{DevicePrefResult: devicewire.DevicePrefResult{Status: devicewire.DevicePrefStatusOffline}}, nil
 	}

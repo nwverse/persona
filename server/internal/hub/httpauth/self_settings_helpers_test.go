@@ -1,4 +1,4 @@
-package selfsettingshelpers_test
+package httpauth_test
 
 import (
 	"context"
@@ -6,7 +6,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/nwverse/persona/server/internal/hub/selfsettingshelpers"
+	"github.com/nwverse/persona/server/internal/hub/httpauth"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
 
@@ -21,8 +21,8 @@ func TestAccountLanguageSelfSettingHelpers(t *testing.T) {
 		current = next
 		return true, nil
 	}
-	get := selfsettingshelpers.AccountLanguageGet(read)
-	set := selfsettingshelpers.AccountLanguageSet(func() i18n.Lang { return i18n.En }, read, write, func() { updated++ })
+	get := httpauth.AccountLanguageGet(read)
+	set := httpauth.AccountLanguageSet(func() i18n.Lang { return i18n.En }, read, write, func() { updated++ })
 
 	if got, err := get(t.Context()); err != nil || got != "en" {
 		t.Fatalf("get = %q, %v", got, err)
@@ -47,8 +47,8 @@ func TestManualReadSelfSettingHelpers(t *testing.T) {
 	manual := false
 	read := func(context.Context) (bool, error) { return manual, nil }
 	write := func(_ context.Context, next bool) error { manual = next; return nil }
-	get := selfsettingshelpers.ManualReadGet(read)
-	set := selfsettingshelpers.ManualReadSet(func() i18n.Lang { return i18n.En }, read, write)
+	get := httpauth.ManualReadGet(read)
+	set := httpauth.ManualReadSet(func() i18n.Lang { return i18n.En }, read, write)
 
 	if got, err := get(t.Context()); err != nil || got != "false" {
 		t.Fatalf("get = %q, %v", got, err)

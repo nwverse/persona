@@ -1,7 +1,4 @@
-// Package selfsettingshelpers builds Hub-owned self-setting descriptors outside the root hub package.
-//
-//persona:layer library
-package selfsettingshelpers
+package httpauth
 
 import (
 	"context"

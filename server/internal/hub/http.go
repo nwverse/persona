@@ -33,7 +33,6 @@ import (
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/hub/artifactrules"
 	"github.com/nwverse/persona/server/internal/hub/clientop"
-	"github.com/nwverse/persona/server/internal/hub/deviceprefshttp"
 	"github.com/nwverse/persona/server/internal/hub/extterminal"
 	"github.com/nwverse/persona/server/internal/hub/extterminal/extsocket"
 	"github.com/nwverse/persona/server/internal/hub/files/servemime"
@@ -160,7 +159,7 @@ func (h *Hub) registerAPIRoutes(api *http.ServeMux) {
 	push.RegisterWebPushRoutes(api, h.webPushDeps())
 	register(h.live.routes, h.metricsRoutesRelayed, h.lockTestRoutes)
 	register(h.assistantRoutes, h.readSettingsRoutes, h.pinRoutes, h.notifyRoutes, h.pushGradingRoutes, h.accountLanguageRoutes, h.fleetAutonomyRoutes)
-	deviceprefshttp.RegisterRoutes(api, devicePrefsHubHost{h})
+	httpauth.RegisterDevicePrefRoutes(api, devicePrefsHubHost{h})
 	personas.RegisterRoutes(api, h.personaDeps())
 	register(h.lookRoutes)
 	lookupload.RegisterRoutes(api, h.lookUploadDeps())
