@@ -752,9 +752,9 @@ describe("AssistantModelPanel default fallback compatibility", () => {
     mocks.prepareConversationSwitch.mockResolvedValueOnce(request);
     mocks.submitConversationSwitch.mockResolvedValueOnce(undefined);
 
-    const onSwitchUndone = vi.fn();
+    const onSwitchRequested = vi.fn();
     mocks.followConversationSwitch.mockResolvedValueOnce(true);
-    await mount({ chat: makeChat({ session }), onSwitchUndone });
+    await mount({ chat: makeChat({ session }), onSwitchRequested });
     await flush();
 
     await act(async () => {
@@ -769,7 +769,7 @@ describe("AssistantModelPanel default fallback compatibility", () => {
     expect(mocks.submitConversationSwitch).toHaveBeenCalledWith(session, request);
     expect(mocks.toast).toHaveBeenCalledWith(t("chat-modelpanel.switch_requested", { name: "Codex · GPT Fast" }), undefined);
     expect(mocks.followConversationSwitch).toHaveBeenCalledWith(session, "default-op-1", "Codex · GPT Fast", expect.any(Function));
-    expect(onSwitchUndone).toHaveBeenCalledTimes(1);
+    expect(onSwitchRequested.mock.calls).toEqual([[]]); // undone: nothing is asked for any more
     expect(mocks.refreshAssistant).toHaveBeenCalledTimes(1);
     expect(onClose).toHaveBeenCalledTimes(1);
   });

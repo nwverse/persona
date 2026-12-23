@@ -221,9 +221,8 @@ export interface AssistantModelPanelProps {
   onPrepareSwitch?: (session: Session, pick: ModelPick, targetMachineId?: string) => Promise<ConversationSwitchRequest>;
   onSubmitSwitch?: (session: Session, request: ConversationSwitchRequest) => Promise<void>;
   pendingSwitch?: PillSetup;
-  onSwitchRequested?: (target: PillSetup) => void;
-  /** A switch asked for here was undone: the chat stays on its earlier connection. */
-  onSwitchUndone?: () => void;
+  /** What the chat was asked to switch to, or undefined once that switch was undone: it stays on its earlier connection. */
+  onSwitchRequested?: (target?: PillSetup) => void;
   onRefreshAssistant?: () => void | Promise<unknown>;
   /** Controlled known computers list skips `useStore(s => s.machines)`. */
   machines?: readonly Machine[];
@@ -462,7 +461,6 @@ function AssistantModelPanelView({
   onSubmitSwitch,
   pendingSwitch,
   onSwitchRequested,
-  onSwitchUndone,
   onRefreshAssistant,
   onNotice,
   onConfigure,
@@ -830,7 +828,7 @@ function AssistantModelPanelView({
       if (needsAccount) onSwitchRequested?.({ engine: "agy", provider: confirmedPick.launcher ?? "", model: confirmedPick.model ?? "" });
       else if (destination) onSwitchRequested?.(destination);
       notify(t("chat-modelpanel.switch_requested", { name: switchShortName }));
-      if (!onSubmitSwitch) void followConversationSwitch(session, request.operation_id, switchShortName, notify).then((undone) => { if (undone) onSwitchUndone?.(); });
+      if (!onSubmitSwitch) void followConversationSwitch(session, request.operation_id, switchShortName, notify).then((undone) => { if (undone) onSwitchRequested?.(); });
       try {
         void Promise.resolve((onRefreshAssistant ?? refreshAssistant)()).catch(() => {});
       } catch {
