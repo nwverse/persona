@@ -6,9 +6,11 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/proto"
 )
 
-// Relays meant only for the assistant (Internal or superviseTool) are kept and delivered, but omitted above the composer.
+// Relays meant only for the assistant (Internal or superviseTool) stay in delivery state but are omitted above the composer.
 func TestInternalRelaysStayOutOfTheComposerQueue(t *testing.T) {
 	s, _ := newQuietService(t)
 	at := time.Now().UTC()
@@ -29,18 +31,14 @@ func TestInternalRelaysStayOutOfTheComposerQueue(t *testing.T) {
 		{From: "conv2", FromTitle: "Lead", Tool: "conversation_send", Text: "visible queue note", At: at},
 	}
 	b.mu.Unlock()
-
 	queue, ok := s.queuedRelays()
-	if !ok {
-		t.Fatal("queue state could not be read")
-	}
 	lines := queue["conv1"]
 	all := strings.Join(lines, "\n")
-	if len(lines) != 2 || strings.Contains(all, "internal") || strings.Contains(all, "Card ledger") || strings.Contains(all, "督办") || strings.Contains(all, "supervision") {
-		t.Fatalf("unexpected visible queue lines = %v", lines)
+	if !ok || len(lines) != 2 || strings.Contains(all, "internal") || strings.Contains(all, "Card ledger") || strings.Contains(all, "督办") || strings.Contains(all, "supervision") || !strings.Contains(all, "visible later note") || !strings.Contains(all, "visible queue note") {
+		t.Fatalf("unexpected visible queue lines (ok=%v) = %v", ok, lines)
 	}
-	if !strings.Contains(all, "visible later note") || !strings.Contains(all, "visible queue note") {
-		t.Fatalf("user-facing relays missing from the queue: %v", lines)
+	if s.taskAgentsSettledCurrent(Todo{Agents: []TodoAgent{{MachineID: "server", SessionID: "conv1"}}}, []proto.Session{{MachineID: "server", SessionID: "conv1", Assistant: true, Status: proto.StatusDone}}, nil) {
+		t.Fatal("queued supervision relay failed to veto task settlement")
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
