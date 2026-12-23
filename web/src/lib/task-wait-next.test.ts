@@ -7,7 +7,7 @@ import type { Todo } from "./todos";
 const AT = "2026-12-22T08:00:00Z";
 const wait = { kind: "todo_handoff", waiting_on: "Release verification", handoff_todo_id: "check" };
 const row = (more: Record<string, unknown> = {}) => ({ id: "notes", title: "Release notes", created_at: AT, updated_at: AT, phase: "waiting", wait, ...more }) as unknown as Todo;
-const plan = (queue?: { key?: string; reason: string; claimed?: boolean }) => ({ p: { id: "p", conversation: "main", state: "started", created_at: AT,
+const plan = (queue?: { key?: string; reason: string; claimed?: boolean }, state = "started") => ({ p: { id: "p", conversation: "main", state, created_at: AT,
   tasks: [{ title: "Release notes", prompt: "", machine: "m", cwd: "/demo", todo_id: "notes", queue }] } }) as unknown as Record<string, TaskPlan>;
 
 describe("waitNext", () => {
@@ -34,6 +34,14 @@ describe("waitNext", () => {
     // its own Agent is on it, or it waits on nothing named
     expect(waitNext(row({ agents: [{ machine_id: "m", session_id: "s", linked_at: AT }] }), plan(), "all")).toBeUndefined();
     expect(waitNext(row({ wait: { kind: "todo_handoff" } }), plan(), "all")).toBeUndefined();
+  });
+
+  it("says nothing while its plan waits for the owner's Start, or while its request may ask for an acceptance first", () => {
+    expect(waitNext(row(), plan(undefined, "open"), "all")).toBeUndefined();
+    expect(waitNext(row({ part_of: "request" }), plan(), "all")).toBeUndefined();
+    // a queue says which of the two it waits for
+    expect(waitNext(row({ part_of: "request" }), plan({ key: "request_prerequisites", reason: "Waiting" }), "all")).toBe("accepted");
+    expect(waitNext(row({ part_of: "request" }), plan({ key: "todo_blockers", reason: "Waiting" }), "all")).toBe("auto");
   });
 
   it("says nothing while the page does not have its plan: that one may start it by itself", () => {

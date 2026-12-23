@@ -2,8 +2,8 @@
 // and where the manager does each:
 //  - a started plan holds the task in its start queue until everything it waits for is done, then starts its Agent
 //    (task_queue.go sweepAdmissionQueue, `todo_blockers`), or until each is accepted (`request_prerequisites`);
-//  - a planned task linked to others (`after`) whose plan does not queue it is told to its supervisor once all of them
-//    are done (todo_after_ready.go);
+//  - a task linked to others (`after`) whose plan started and does not queue it is told to its supervisor once all of
+//    them are done (todo_after_ready.go);
 //  - a task that handed its result over for a check goes back to its supervisor's review with the answer
 //    (docs/assistant/todos.md "Confirmed handoffs between active to-dos").
 // The last two reach the supervisor as supervision messages, so nothing is said when the owner turned those off. A row
@@ -29,7 +29,8 @@ export function waitNext(todo: Todo, plans: Record<string, TaskPlan>, supervisio
   }
   if (wait == null) return undefined;
   const task = planTaskOf(todo, plans);
-  if (!task) return undefined;
+  // an open plan starts nothing before the owner presses Start
+  if (!task || Object.values(plans).find((plan) => plan.tasks.includes(task))?.state !== "started") return undefined;
   if (task.queue) {
     if (task.queue.claimed) return undefined;
     return task.queue.key === "todo_blockers" ? "auto" : task.queue.key === "request_prerequisites" ? "accepted" : undefined;
@@ -38,7 +39,8 @@ export function waitNext(todo: Todo, plans: Record<string, TaskPlan>, supervisio
   // a To-dos row lists its links itself; a Core row names only tasks it is linked to (`blocked_by`)
   const links = todo.prerequisite_blockers ?? todo.after;
   const linked = !!target && (links ? links.includes(target) : fromCoreSummary(todo));
-  if (!linked || !messages || todo.kind === "concern") return undefined;
+  // a piece of a request (`part_of`) may have to wait until each is accepted, which its row does not say
+  if (!linked || !messages || todo.kind === "concern" || todo.part_of) return undefined;
   if (todo.agents?.some((agent) => !agent.released_at)) return undefined;
   return "told";
 }
