@@ -91,7 +91,7 @@ func NonClosedCanonicalLifecycles(rows map[string]db.TodoStateRow) map[string]st
 func factClosedForGood(f *projection.Facts) bool {
 	legacy := f.DoneAt != nil && f.StartError == ""
 	if f.Canonical != nil {
-		return CanonicalClosed(f.Canonical.Lifecycle, legacy)
+		return CanonicalClosed(string(f.Canonical.Lifecycle), legacy)
 	}
 	return legacy
 }

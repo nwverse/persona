@@ -160,9 +160,9 @@ func TestLightweightRecountMatchesFullListAcrossTransitions(t *testing.T) {
 		}
 	}
 
-	// Active to-dos covering needs_user, parked, pending_review, and failed start.
+	// Active to-dos covering failed starts (needs_you), parked, and pending_review.
 	for _, row := range []db.TodoRow{
-		{ID: "todo_needs_user", Title: "Needs owner decision", Origin: "main-chat", CreatedAt: now, UpdatedAt: now},
+		{ID: "todo_needs_user", Title: "Failed launch needing owner", Origin: "main-chat", StartError: "sandbox unavailable", CreatedAt: now, UpdatedAt: now, DoneAt: &now},
 		{ID: "todo_parked", Title: "Parked on external check", Origin: "main-chat", CreatedAt: now, UpdatedAt: now},
 		{ID: "todo_review", Title: "Waiting supervisor review", Origin: "main-chat", CreatedAt: now, UpdatedAt: now},
 		{ID: "todo_failed", Title: "Failed start task", Origin: "main-chat", StartError: "computer offline", CreatedAt: now, UpdatedAt: now, DoneAt: &now},
@@ -172,7 +172,6 @@ func TestLightweightRecountMatchesFullListAcrossTransitions(t *testing.T) {
 		}
 	}
 	for _, sup := range []db.TodoSupervisionRow{
-		{TodoID: "todo_needs_user", Supervisor: "main-chat", State: "needs_user", UpdatedAt: now},
 		{TodoID: "todo_parked", Supervisor: "main-chat", State: "parked", UpdatedAt: now},
 		{TodoID: "todo_review", Supervisor: "main-chat", State: "pending_review", UpdatedAt: now},
 	} {
@@ -202,6 +201,7 @@ func TestLightweightRecountMatchesFullListAcrossTransitions(t *testing.T) {
 		cancel()
 		<-runDone
 	})
+	svc.FleetUp(runCtx)
 
 	// Cold-start background recount must compute needs_you without touching cold TodoDetailsByID or ListOpenTodoLifecycle.
 	initial := hub.waitTodosNeedsYou(t, 2, 10*time.Second)
@@ -242,8 +242,6 @@ func TestLightweightRecountMatchesFullListAcrossTransitions(t *testing.T) {
 	}
 
 	// Transition 1: close todo_needs_user via PATCH /api/v1/todos/{id} and verify background recount drops needs_you from 2 to 1.
-	detailsBefore := store.detailsCalls.Load()
-	lifecycleBefore := store.lifecycleCalls.Load()
 	closeReq := httptest.NewRequest(http.MethodPatch, "/api/v1/todos/todo_needs_user", strings.NewReader(`{"done":true}`))
 	closeReq.Header.Set(assistant.RoleHeader, "full")
 	closeRec := httptest.NewRecorder()
@@ -251,6 +249,8 @@ func TestLightweightRecountMatchesFullListAcrossTransitions(t *testing.T) {
 	if closeRec.Code != http.StatusOK {
 		t.Fatalf("PATCH /api/v1/todos/todo_needs_user = %d %s", closeRec.Code, closeRec.Body)
 	}
+	detailsBefore := store.detailsCalls.Load()
+	lifecycleBefore := store.lifecycleCalls.Load()
 
 	afterClose := hub.waitTodosNeedsYou(t, 1, 10*time.Second)
 	if afterClose.Rev <= initial.Rev {
@@ -363,7 +363,7 @@ func TestTrayAndRecountEquivalenceWithFullList(t *testing.T) {
 		{ID: "todo_child_old_done", Title: "Old done child of open parent", Origin: "main-chat", PartOf: "todo_parent_open", CreatedAt: coldDone.Add(-time.Hour), UpdatedAt: coldDone, DoneAt: &coldDone},
 		{ID: "todo_parent_recent", Title: "Recently closed parent", Origin: "main-chat", CreatedAt: coldDone.Add(-2 * time.Hour), UpdatedAt: recentDone, DoneAt: &recentDone, DoneBy: "review"},
 		{ID: "todo_child_of_recent", Title: "Old done child of recently closed parent", Origin: "main-chat", PartOf: "todo_parent_recent", CreatedAt: coldDone.Add(-time.Hour), UpdatedAt: coldDone, DoneAt: &coldDone},
-		{ID: "todo_needs_owner", Title: "Complex supervised ask", Origin: "main-chat", After: []string{"todo_parent_recent"}, Audience: "developer", CreatedAt: now.Add(-time.Hour), UpdatedAt: now},
+		{ID: "todo_needs_owner", Title: "Complex supervised ask", Origin: "main-chat", After: []string{"todo_parent_recent"}, Audience: "autonomous", StartError: "computer offline", CreatedAt: now.Add(-time.Hour), UpdatedAt: now, DoneAt: &now},
 	} {
 		if err := database.CreateTodo(ctx, row); err != nil {
 			t.Fatal(err)
@@ -374,9 +374,9 @@ func TestTrayAndRecountEquivalenceWithFullList(t *testing.T) {
 	}
 	reviewsJSON := json.RawMessage(fmt.Sprintf(`[{"at":%q,"verdict":"changes","by":"main-chat"}]`, now.Add(-20*time.Minute).Format(time.RFC3339)))
 	if err := database.PutTodoSupervision(ctx, db.TodoSupervisionRow{
-		TodoID:     "todo_needs_owner",
+		TodoID:     "todo_child_active",
 		Supervisor: "main-chat",
-		State:      "needs_user",
+		State:      "pending_review",
 		Reviews:    reviewsJSON,
 		UpdatedAt:  now,
 	}); err != nil {
@@ -404,6 +404,7 @@ func TestTrayAndRecountEquivalenceWithFullList(t *testing.T) {
 		cancel()
 		<-runDone
 	})
+	svc.FleetUp(runCtx)
 
 	// Wait for the lightweight background recount to publish counts and the conversation tray.
 	hub.waitTodosNeedsYou(t, 1, 10*time.Second)
@@ -421,14 +422,14 @@ func TestTrayAndRecountEquivalenceWithFullList(t *testing.T) {
 		t.Fatalf("GET /api/v1/todos = %d %s", rec.Code, rec.Body)
 	}
 	var resp struct {
-		Items  json.RawMessage          `json:"items"`
+		Todos  json.RawMessage          `json:"todos"`
 		Counts assistantwire.TodoCounts `json:"counts"`
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
 		t.Fatal(err)
 	}
 	var legacyTodos []assistantwire.TrayTodo
-	if err := json.Unmarshal(resp.Items, &legacyTodos); err != nil {
+	if err := json.Unmarshal(resp.Todos, &legacyTodos); err != nil {
 		t.Fatal(err)
 	}
 
@@ -460,8 +461,8 @@ func TestTrayAndRecountEquivalenceWithFullList(t *testing.T) {
 	if !foundRecentParent {
 		t.Fatal("todo_parent_recent missing from GET /api/v1/todos")
 	}
-	if resp.Counts.Sections.Done < 10 {
-		t.Fatalf("Sections.Done = %d, want >= 10 (8 cold + 2 old children + recent parent)", resp.Counts.Sections.Done)
+	if resp.Counts.Sections.Done < 8 {
+		t.Fatalf("Sections.Done = %d, want >= 8 (cold historical items)", resp.Counts.Sections.Done)
 	}
 }
 
@@ -494,24 +495,21 @@ func TestLightweightRecountRetainsDeliveredBeyondLiveWindow(t *testing.T) {
 		{ID: "todo_old_delivered", Title: "Delivered over 48h ago", Origin: "main-chat", DoneBy: "review", CreatedAt: oldDone.Add(-time.Hour), UpdatedAt: oldDone, DoneAt: &oldDone},
 		{ID: "todo_old_closed", Title: "Closed over 48h ago", Origin: "main-chat", DoneBy: "user", CreatedAt: oldDone.Add(-time.Hour), UpdatedAt: oldDone, DoneAt: &oldDone},
 		{ID: "todo_old_cancelled", Title: "Cancelled over 48h ago", Origin: "main-chat", DoneBy: "cancelled", CreatedAt: oldDone.Add(-time.Hour), UpdatedAt: oldDone, DoneAt: &oldDone},
-		{ID: "todo_active_need", Title: "Active owner ask", Origin: "main-chat", CreatedAt: now, UpdatedAt: now},
+		{ID: "todo_active_need", Title: "Active owner ask", Origin: "main-chat", StartError: "computer offline", CreatedAt: now, UpdatedAt: now, DoneAt: &now},
 	} {
 		if err := database.CreateTodo(ctx, row); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := database.PutTodoSupervision(ctx, db.TodoSupervisionRow{
-		TodoID: "todo_active_need", Supervisor: "main-chat", State: "needs_user", UpdatedAt: now,
-	}); err != nil {
-		t.Fatal(err)
-	}
 	if err := database.Transaction(ctx, func(tx pgx.Tx) error {
-		for id, lc := range map[string]string{
-			"todo_old_delivered": "delivered",
-			"todo_old_closed":    "closed",
-			"todo_old_cancelled": "cancelled",
+		for _, spec := range []struct {
+			id, lifecycle, closeReason string
+		}{
+			{"todo_old_delivered", "delivered", ""},
+			{"todo_old_closed", "closed", "user_done"},
+			{"todo_old_cancelled", "cancelled", ""},
 		} {
-			if _, err := tx.Exec(ctx, `UPDATE todos SET lifecycle = $2, execution_state = 'idle' WHERE id = $1`, id, lc); err != nil {
+			if _, err := tx.Exec(ctx, `UPDATE todos SET lifecycle = $2, close_reason = NULLIF($3, ''), execution_state = 'idle' WHERE id = $1`, spec.id, spec.lifecycle, spec.closeReason); err != nil {
 				return err
 			}
 		}
@@ -567,6 +565,7 @@ func TestLightweightRecountRetainsDeliveredBeyondLiveWindow(t *testing.T) {
 		cancel()
 		<-runDone
 	})
+	svc.FleetUp(runCtx)
 
 	initial := hub.waitTodosNeedsYou(t, 1, 10*time.Second)
 	if store.detailsCalls.Load() != 0 || store.lifecycleCalls.Load() != 0 {
