@@ -21,7 +21,28 @@ type queueVisibilityHub struct {
 	*backlogHub
 	snapMu      sync.Mutex
 	snaps       []assistant.Snapshot
+	cancels     []string
 	doneDelayMS int64
+}
+
+func (h *queueVisibilityHub) DeviceCall(ctx context.Context, call assistant.DeviceCall) (json.RawMessage, error) {
+	if call.Method == "assistant.cancel_supervision" {
+		var in struct {
+			SessionID string `json:"session_id"`
+		}
+		_ = json.Unmarshal(call.Params, &in)
+		h.snapMu.Lock()
+		h.cancels = append(h.cancels, call.Device+"/"+in.SessionID)
+		h.snapMu.Unlock()
+		return json.Marshal(map[string]any{"cancelled": 1})
+	}
+	return h.backlogHub.DeviceCall(ctx, call)
+}
+
+func (h *queueVisibilityHub) cancelCalls() []string {
+	h.snapMu.Lock()
+	defer h.snapMu.Unlock()
+	return slices.Clone(h.cancels)
 }
 
 func (h *queueVisibilityHub) Hello(ctx context.Context) (assistant.Hello, error) {
@@ -244,6 +265,64 @@ func TestSupervisionQueueOmittedFromSnapshotAndDeliveredWhenIdle(t *testing.T) {
 		}
 		if doc.CardWakes[wakeID].Done {
 			t.Fatalf("card wake %s was retired/retried while supervision was queued", wakeID)
+		}
+	})
+
+	t.Run("auto supervision off cancels node-held supervision even when hub label is hidden", func(t *testing.T) {
+		recent := time.Now().UTC()
+		st := newBacklogStore(false)
+		st.seedSetting("assistant.settings", assistant.Settings{MachineID: "server", Main: "main-conv"})
+		// In-doubt/queued-receipt supervision head in assistant.relay while the node has not yet reported
+		// Session.Queued (empty Session.Queued on the wire because queuedRelays() hides superviseTool).
+		st.seedSetting(relaySettingKey, map[string]any{
+			"queue": map[string][]map[string]any{
+				"side-conv": {{
+					"from": "supervise", "from_title": "督办", "tool": "supervise",
+					"text": "in-flight supervision digest", "at": recent,
+					"tried_at": recent, "doubted_at": recent, "delivery_queued": true,
+				}},
+			},
+		})
+		baseHub := &backlogHub{
+			sessions: []proto.Session{
+				{SessionID: "main-conv", MachineID: "server", Assistant: true, Status: proto.StatusIdle},
+				{SessionID: "side-conv", MachineID: "server", Assistant: true, Status: proto.StatusWorking},
+				{SessionID: "other-conv", MachineID: "server", Assistant: true, Status: proto.StatusWorking},
+			},
+		}
+		hub := &queueVisibilityHub{backlogHub: baseHub}
+		svc := assistant.New(assistant.Options{
+			Hub:     hub,
+			Store:   func() assistant.Store { return st },
+			Modules: []modapi.Module{},
+			Logf:    t.Logf,
+		})
+
+		svc.Publish(ctx)
+		if sv, ok := hub.lastSessionView("side-conv"); ok && len(sv.Queued) != 0 {
+			t.Fatalf("supervision relay leaked into SessionView.Queued: %v", sv.Queued)
+		}
+
+		// Turn automatic supervision off: withdrawSupervision preserves the doubted head as withdrawn,
+		// and cancelNodeSupervisionOn must still ask the node to cancel side-conv despite empty Session.Queued.
+		req := httptest.NewRequest(http.MethodPut, "/api/v1/assistant", strings.NewReader(`{"auto_supervision_mode":"off"}`))
+		rec := httptest.NewRecorder()
+		svc.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("PUT settings status = %d body=%s, want 200", rec.Code, rec.Body.String())
+		}
+		tick := time.NewTicker(15 * time.Millisecond)
+		defer tick.Stop()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if len(hub.cancelCalls()) > 0 {
+				break
+			}
+			<-tick.C
+		}
+		got := hub.cancelCalls()
+		if !slices.Equal(got, []string{"server/side-conv"}) {
+			t.Fatalf("cancel_supervision calls = %v, want [server/side-conv]", got)
 		}
 	})
 }
