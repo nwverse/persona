@@ -263,6 +263,13 @@ func (m *Recording) Stopped() bool { return !m.StoppedAt.IsZero() }
 // Trimmed reports whether the transcript was removed by retention.
 func (m *Recording) Trimmed() bool { return !m.TrimmedAt.IsZero() }
 
+// RoomUpload is the upload's room attendance request. Attendance is normalized
+// by the writer; Bad reports a non-string value.
+type RoomUpload struct {
+	Attendance string
+	Bad        bool
+}
+
 // PutRecordingRequest is one create/update/sync upload of a recording's whole
 // document. It carries the neutral materialalgo upload plus the few document
 // fields the legacy writer owned outside the algorithm.
@@ -278,6 +285,27 @@ type PutRecordingRequest struct {
 	Duration float64
 	// Complete reports whether the recorder finished.
 	Complete bool
+	// Attendance is the upload's top-level main-chat role. It is normalized by
+	// the writer; an empty value and "off" both mean no attendance.
+	Attendance string
+	// AttendanceBad reports a non-string attendance value, which legacy upload
+	// decoding treats as an unknown role rather than invalid JSON.
+	AttendanceBad bool
+	// AttendingSession is the session that attends; nil is the main chat.
+	AttendingSession *SessionRef
+	// AttendingSessionBad reports a malformed attending_session value, which
+	// turns attendance off and reports bad_session without failing the upload.
+	AttendingSessionBad bool
+	// PrivateSet reports the upload sent a boolean private mark; Private is
+	// its value. The mark is taken only while the recording has none, and a
+	// non-boolean value leaves PrivateSet false.
+	PrivateSet bool
+	Private    bool
+	// Room is the upload's room attendance request (nil without one).
+	Room *RoomUpload
+	// Transcription is the transcription mode the upload names (lenient; only
+	// "hub" and "device" are recognized, anything else names none).
+	Transcription string
 	// IdempotencyKey replays the same commit after a lost response.
 	IdempotencyKey string
 }
@@ -288,11 +316,20 @@ type PutRecordingRequest struct {
 // (title, minutes, day recap) and never trigger work inside this package.
 type WriteOutcome struct {
 	DomainID kbdoc.DomainID
+	// Revision is the kbdoc/CAS record revision after the operation.
 	Revision int64
-	Created  bool
-	Changed  bool
-	Replayed bool
-	Status   RecordingStatus
+	// MetaRevision is the authoritative client-visible meta.revision after the
+	// operation, including a stale or no-op result. It is not a CAS revision.
+	MetaRevision int64
+	Created      bool
+	Changed      bool
+	Replayed     bool
+	Status       RecordingStatus
+
+	// Attendance is the role in effect after the operation ("off" when none),
+	// and AttendanceProblem describes an invalid upload attendance field.
+	Attendance        string
+	AttendanceProblem string
 
 	// Day protocol read-outs (mirror RecordingPut.Base/Next).
 	Base int64
@@ -303,6 +340,16 @@ type WriteOutcome struct {
 
 	// Complete reports the record's completion flag after the write.
 	Complete bool
+
+	// Transcription is the mode in effect after the upload ("device" or "hub"),
+	// and TranscriptionProblem why the requested mode was not taken.
+	Transcription        string
+	TranscriptionProblem string
+
+	// Room reports the upload's meeting is a room meeting; RoomProblem why a
+	// requested room role was not taken.
+	Room        bool
+	RoomProblem string
 
 	// Advisory orchestration signals for C3b/C4a.
 	TitleDue    bool
