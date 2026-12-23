@@ -139,7 +139,9 @@ func (c *Cache) totalsCached(now time.Time, gen uint64, withSource func(func(uin
 }
 
 // DecorateAt fills sessions using cached origin totals for gen when still within the recent window,
-// or streams todos once to populate the cache.
+// or streams todos once to populate the cache. todos must be taken after the latest Invalidate: the epoch is read once
+// the caller already holds the source, so a source taken before an Invalidate can be kept. The manager uses
+// DecorateCached, which reads the epoch before its source is taken (#39237).
 func (c *Cache) DecorateAt(sessions []proto.Session, now time.Time, gen uint64, todos TodoSource, dedup map[string]proto.SessionChildren) {
 	decorateWithTotals(sessions, now, c.totals(now, gen, todos), dedup)
 }
@@ -151,7 +153,8 @@ func (c *Cache) DecorateCached(sessions []proto.Session, now time.Time, gen uint
 	decorateWithTotals(sessions, now, c.totalsCached(now, gen, withSource), dedup)
 }
 
-// TodoWorkAt summarizes each origin conversation's todos using the cache when gen is valid at now.
+// TodoWorkAt summarizes each origin conversation's todos using the cache when gen is valid at now. As with DecorateAt,
+// todos must be taken after the latest Invalidate; the manager uses TodoWorkCached (#39237).
 func (c *Cache) TodoWorkAt(now time.Time, gen uint64, todos TodoSource) map[string]proto.WorkState {
 	return workMap(c.totals(now, gen, todos))
 }
