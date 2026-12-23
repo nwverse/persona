@@ -305,7 +305,7 @@ const SHARED_INDEX: SearchGroup[] = [
   { tab: "persona", group: t("settings-assistantsettings.cwd"), anchor: "runs-on-cwd" },
   { tab: "persona", group: t("settings-assistantsettings.main_place"), anchor: "runs-on" },
   { tab: "persona", group: t("settings-assistantsettings.main_runtime"), anchor: "runs-on" },
-  { tab: "persona", group: t("settings-assistantsettings.timezone"), anchor: "runs-on" },
+  { tab: "persona", group: t("settings-assistantsettings.timezone"), hint: words(t("settings-assistantsettings.timezone_follow"), t("settings-assistantsettings.timezone_hint")), anchor: "runs-on" },
   // the assistant's profile › Session triage
   { tab: "persona", group: t("settings-triagesettings.title"), anchor: "triage" },
   { tab: "persona", group: t("settings-triagesettings.decide"), anchor: "triage-decide" },
@@ -323,6 +323,7 @@ const SHARED_INDEX: SearchGroup[] = [
   // a provider's key is "API Key" in every language, and people call it a key or a secret too
   { tab: "models", group: t("settings.add_provider"), hint: words("API Key", t("settings.search_key_words"), t("settings-providerimport.import")), anchor: "settings-providers" },
   { tab: "models", group: t("settings-nav.tab_model_config"), anchor: "settings-model-config" },
+  { tab: "models", group: path(t("settings-nav.tab_model_config"), t("settings-modelconfiguration.voice_model")), hint: words(t("settings-modelconfiguration.voice_extension"), "voice"), anchor: "settings-voice-model" },
   { tab: "models", group: path(t("settings-nav.tab_model_config"), t("settings-modelconfiguration.effort")), hint: words(t("settings-modelconfiguration.model_provider"), t("settings-modelconfiguration.model"), t("settings-modelconfiguration.search_effort_words")), anchor: "settings-model-config" },
   { tab: "models", group: t("execution.runtimes_title"), anchor: "settings-runtimes" },
   { tab: "models", group: t("execution.channels_title"), hint: words(t("execution.channel_base_url"), t("execution.rollback")), anchor: "settings-execution-channels" },
