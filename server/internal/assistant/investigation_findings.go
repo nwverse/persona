@@ -12,11 +12,13 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp/roundbind"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/proto"
 	"maps"
 	"slices"
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/aisearch"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
 )
 
@@ -24,6 +26,9 @@ const (
 	maxInvestigationFindings   = 30
 	findingOwnerDecisionPrefix = taskapp.FindingOwnerDecisionPrefix
 )
+
+// searchTitleOf is a conversation's title as chat search shows it.
+func searchTitleOf(c proto.Session, main string) string { return aisearch.SessionTitle(c, main) }
 
 type investigationFinding struct {
 	ID      string `json:"id"`
@@ -62,6 +67,7 @@ type investigationFindings struct {
 	Stale      bool                    `json:"stale,omitempty"`
 	Required   bool                    `json:"required,omitempty"`
 	ReportedAt time.Time               `json:"reported_at,omitzero"`
+	RestartAt  time.Time               `json:"user_check_restart_at,omitzero"`
 	Worker     SessionRef              `json:"worker,omitzero"`
 	Items      []recordedFinding       `json:"items"`
 	Rejections *closeoutgate.Rejection `json:"closeout_rejections,omitempty"`
@@ -96,7 +102,53 @@ func cleanInvestigationFindings(in []json.RawMessage) ([]investigationFinding, e
 	}
 	return out, nil
 }
-func findingDropID(question string) (string, bool) { return taskapp.FindingDropNames(question) }
+func hasFindingDropOption(options []DecisionOption) bool {
+	return slices.ContainsFunc(options, func(o DecisionOption) bool { return len(o.DropsFindings) > 0 })
+}
+
+func findingDropNotice(l i18n.Lang, i int, o DecisionOption) string {
+	return i18n.T(l, "assistant-reports.finding_drop_option", i18n.Args{
+		"n": i + 1, "label": o.Label, "ids": strings.Join(o.DropsFindings, ", "),
+	})
+}
+
+// Treat every answer on a drop card (including Keep) as owner-only.
+func findingDropCard(question string, options []DecisionOption) bool {
+	if hasFindingDropOption(options) {
+		return true
+	}
+	_, legacy := taskapp.FindingDropIDs(question)
+	return legacy
+}
+
+func findingDropScope(options []DecisionOption) []string {
+	var scope []string
+	for _, o := range options {
+		scope = append(scope, o.DropsFindings...)
+	}
+	return scope
+}
+
+// Recheck at settlement too. A new report can reuse an ID while a card is open.
+func validateFindingDropOptions(t Todo, options []DecisionOption, asked time.Time) error {
+	v := t.Supervision
+	if v == nil || v.Investigation == nil || !v.Investigation.current(t, v) {
+		return errors.New("drops_findings requires a current investigation report")
+	}
+	scope := findingDropScope(options)
+	if !taskapp.ValidFindingDropIDs(scope) {
+		return errors.New("drops_findings requires at most 30 distinct valid finding IDs across the options")
+	}
+	for _, id := range scope {
+		if !slices.ContainsFunc(v.Investigation.Items, func(f recordedFinding) bool {
+			return f.ID == id && (asked.IsZero() || !f.ReportedAt.Truncate(time.Microsecond).After(asked))
+		}) {
+			return fmt.Errorf("drops_findings: %q is missing or changed in the current investigation report", id)
+		}
+	}
+	return nil
+}
+
 func (d findingDisposition) followUpIDs() []string {
 	if len(d.FollowUps) > 0 {
 		return d.FollowUps
@@ -107,7 +159,10 @@ func (d findingDisposition) followUpIDs() []string {
 	return nil
 }
 func (r *investigationFindings) currentGeneration(t Todo, v *Supervision) bool {
-	if r.Version == 0 || r.Round != v.Round || t.ReopenedAt != nil && r.ReportedAt.Before(*t.ReopenedAt) {
+	if r.Version == 0 || r.Round != v.Round {
+		return false
+	}
+	if at := t.ReopenedAt; at != nil && r.ReportedAt.Before(*at) && !at.Equal(r.RestartAt) && !at.Equal(r.RestartAt.Truncate(time.Microsecond)) {
 		return false
 	}
 	for _, a := range t.Agents {
@@ -179,6 +234,7 @@ func (s *Service) recordInvestigationFindings(ctx context.Context, t Todo, worke
 			return false
 		}
 		version++
+		r.RestartAt = time.Time{}
 		r.Version, r.Round, r.ReportedAt, r.Worker, r.Stale = version, v.Round, now.UTC(), worker, false
 		// A later empty array cannot erase or confirm an earlier finding.
 		if len(r.Items) == 0 {

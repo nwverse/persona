@@ -204,9 +204,12 @@ def inbox_filters(page, tag, shots):
 
 
 def todos(page, tag, shots):
-    # a to-do's page asks for its repositories and decisions: none is open, so none is asked for (#11442)
+    # a to-do's page asks for its repositories and decisions: none is open, so none is asked for (#11442).
+    # The strict domain cut may carry these under /api/v1/tasks/{id} or the personal item route; the legacy
+    # fallback stays on /todos/{id}.
     detail_reads = []
-    on_request = lambda r: detail_reads.append(r.url) if "/api/v1/todos/" in r.url and ("/repositories" in r.url or "/decisions" in r.url) else None
+    detail_re = re.compile(r"/api/v1/(?:tasks|todos|modules/personal-todos/items)/[^/]+/(?:repositories|decisions)")
+    on_request = lambda r: detail_reads.append(r.url) if detail_re.search(r.url) else None
     page.on("request", on_request)
     goto(page, "/todos")
     circle = page.get_by_role("button", name="完成待办", exact=True).first
@@ -220,15 +223,36 @@ def todos(page, tag, shots):
     page.remove_listener("request", on_request)
     check(not detail_reads, f"{tag}: no unopened to-do's page loads, also while searching", detail_reads)
     calls = []
-    page.route("**/api/v1/todos/*", lambda r: (calls.append((r.request.method, r.request.post_data)), r.fulfill(status=500, body="{}")) if r.request.method == "PATCH" else r.continue_())
+    failed_urls = []
+
+    def fail_completion(route):
+        # Complete uses PATCH on whichever domain the backbone cut selected: Core /tasks, the Personal To-dos item
+        # route, or legacy /todos on N-1. Reject only the mutation so the row stays open and the tap does not open it.
+        if route.request.method == "PATCH":
+            calls.append((route.request.method, route.request.post_data))
+            failed_urls.append(route.request.url)
+            route.fulfill(status=500, body="{}")
+        else:
+            route.continue_()
+    completion_patterns = (
+        "**/api/v1/tasks/*",
+        "**/api/v1/todos/*",
+        "**/api/v1/modules/personal-todos/items/*",
+    )
+    for pattern in completion_patterns:
+        page.route(pattern, fail_completion)
     b = circle.bounding_box()
     path = page.evaluate("location.pathname + location.search")
     # 10px left of the 16px circle: the row's padding, but the circle's 44pt target
     page.touchscreen.tap(b["x"] - 10, b["y"] + b["height"] / 2)
     page.wait_for_timeout(500)
     check(len(calls) == 1 and json.loads(calls[0][1]).get("done") is True, f"{tag}: a tap 10px beside the todo's circle completes it", calls)
+    item_write = re.compile(r"/api/v1/(?:tasks|todos|modules/personal-todos/items)/[^/?]+(?:\?.*)?$")
+    check(len(failed_urls) == 1 and item_write.search(failed_urls[0]) is not None,
+          f"{tag}: completion writes the active domain's item route", failed_urls)
     check(page.evaluate("location.pathname + location.search") == path, f"{tag}: and does not open the row", path)
-    page.unroute("**/api/v1/todos/*")
+    for pattern in completion_patterns:
+        page.unroute(pattern)
     # the row opens from the keyboard
     row = page.locator('[role=button][tabindex="0"]').filter(has=page.get_by_role("button", name="完成待办", exact=True)).first
     row.focus()

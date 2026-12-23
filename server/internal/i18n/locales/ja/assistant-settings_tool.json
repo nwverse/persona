@@ -66,6 +66,9 @@
   "title_direction_prompt": "方向メモ：{name}",
   "title_direction_auto_review_policy": "方向の自動レビュー方針：{name}",
   "title_main_tasks_quiet": "メインチャットのタスクはメインチャットだけで通知",
+  "title_daemon_alert_targets": "ローカルデーモン警告の送信先会話",
+  "daemon_alert_targets_saved": "ローカルデーモン警告の送信先会話を保存しました: {value}",
+  "daemon_alert_targets_unchanged": "ローカルデーモン警告の送信先会話は変更されていません",
   "title_approval_mirror_main": "承認をメインチャットに表示",
   "title_start_requested_tasks": "会話で頼んだタスクはすぐ開始",
   "title_kb_topics": "知識ポイントをトピック別に整理",
@@ -77,6 +80,7 @@
   "change_direction_prompt": "方向「{name}」のメモを変更：{before} → {after}",
   "change_direction_auto_review_policy": "方向「{name}」の自動レビュー方針を変更：{before} → {after}",
   "change_main_tasks_quiet": "「メインチャットのタスクはメインチャットだけで通知」：{before} → {after}",
+  "change_daemon_alert_targets": "「ローカルデーモン警告の送信先会話」：{before} → {after}",
   "change_approval_mirror_main": "「承認をメインチャットに表示」：{before} → {after}",
   "change_start_requested_tasks": "「会話で頼んだタスクはすぐ開始」：{before} → {after}",
   "change_kb_topics": "「知識ポイントをトピック別に整理」：{before} → {after}",
@@ -139,7 +143,9 @@
   "title_load_all_tools": "Persona のツールを最初からすべて読み込む",
   "change_load_all_tools": "「Persona のツールを最初からすべて読み込む」：{before} → {after}",
   "title_tool_folding": "まれに使う MCP ツールを検索の後ろに折りたたむ",
+  "title_code_mode": "読み取り専用ツールのコード集計実行",
   "change_tool_folding": "「まれに使う MCP ツールを検索の後ろに折りたたむ」：{before} → {after}",
+  "change_code_mode": "「読み取り専用ツールのコード集計実行」：{before} → {after}",
   "title_tool_folding_sensitive": "高感度ツールの露出ポリシー",
   "change_tool_folding_sensitive": "「高感度ツールの露出ポリシー」：{before} → {after}",
   "tool_folding_sensitive_exclude": "通常会話・Space 会話・コーディング Agent 会話では S2 高感度ツールを既定で除外。メイン・リーダー会話では折りたたみのみで検索可能",
@@ -668,5 +674,7 @@
   "bad_pinned_skill_summary_item_bytes": "256～8192 バイトの整数を入力してください。",
   "unchanged_pinned_skill_summary_item_bytes": "1 件あたりの要約予算は変更されていません。",
   "change_pinned_skill_summary_item_bytes": "「固定スキル要約の 1 件あたり予算」: {before} → {after} バイト。",
-  "saved_pinned_skill_summary_item_bytes": "1 件あたりの要約予算を保存しました。"
+  "saved_pinned_skill_summary_item_bytes": "1 件あたりの要約予算を保存しました。",
+  "title_require_owner_acceptance": "完了したタスクは必ず自分で承認する",
+  "change_require_owner_acceptance": "「完了したタスクは必ず自分で承認する」：{before} → {after}"
 }

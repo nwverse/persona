@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 import PersonaIntegrations
 import Testing
 
@@ -142,6 +145,13 @@ struct IntegrationsClientTests {
             try await client.catalog(for: IntegrationManagerID("assistant"))
         }
         await hub.assertConsumed()
+    }
+
+    @Test func legacyIntegrationRowExposesIDAndHostingExtension() {
+        let id = IntegrationResourceID("example-connector")
+        let row = LegacyIntegrationRow(id: id, fields: ["extension_id": .string("example-extension")])
+        #expect(row.id == id)
+        #expect(row.extensionID == "example-extension")
     }
 
     @Test func legacyOnlyReadsTheSelectedAssistantAndPreservesPartialFailure() async throws {

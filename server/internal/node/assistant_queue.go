@@ -6,6 +6,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/runtimeextras"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
@@ -42,6 +43,7 @@ type assistantInput struct {
 	beforeWrite func() error
 	// urgent: inserted through the opt-in urgent A2A channel so subsequent normal inputs stay behind it.
 	urgent bool
+	turn   runtimeextras.TurnInput // the message it carries, for the report of the turn that runs it (turnStarted)
 }
 
 // assistantInputKeep is how long a message whose lifecycle never comes (a Claude Code without command_lifecycle,
@@ -85,6 +87,9 @@ func (p *assistantProc) commandLifecycle(id, state string) bool {
 	p.lifecycle = true
 	was := false
 	if i := slices.IndexFunc(p.written, func(w assistantInput) bool { return w.id == id }); i >= 0 {
+		if p.written[i].supervision && state == "cancelled" {
+			p.supervisionDecisions.Reset()
+		}
 		if state == "queued" {
 			changed := !p.written[i].queued
 			p.written[i].queued = true
@@ -101,6 +106,19 @@ func (p *assistantProc) commandLifecycle(id, state string) bool {
 		return true
 	}
 	return was
+}
+
+// turnStarted is the report of the turn Claude Code starts message id in (nodeproto.EventSessionTurn), made before
+// commandLifecycle makes the process busy, so no list shows that turn before the manager has the report. Which turn
+// it is the reader's order says (p.turns), not when the message was written.
+func (p *assistantProc) turnStarted(id string) runtimeextras.TurnReport {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var in assistantInput
+	if i := slices.IndexFunc(p.written, func(w assistantInput) bool { return w.id == id }); i >= 0 {
+		in = p.written[i]
+	}
+	return p.turns.Started(p.id, in.turn)
 }
 
 // queuedLocked is what waits, in order (p.mu held).

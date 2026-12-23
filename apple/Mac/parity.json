@@ -7,6 +7,11 @@
       "status": "native",
       "screen": "agent-list"
     },
+    "agent-new": {
+      "status": "hybrid",
+      "screen": "agent-new",
+      "note": "The Mac draws its own card at /agents/new: first message, computer and folder. The web's staged page of the same path (Labs), pictures, project documents, the model and the advanced options stay on the web."
+    },
     "agents": {
       "status": "web",
       "note": "Agent profiles."
@@ -216,7 +221,7 @@
     "agent-new": {
       "status": "native",
       "screen": "agent-new",
-      "note": "The web's New agent dialog (no web path; the Mac's /agents/new, from the sidebar's Agents +): first message, computer and folder, started with POST /api/v1/sessions. Pictures, project documents, the model and the advanced options stay on the web."
+      "note": "The web's New agent dialog, at the Mac's /agents/new: first message, computer and folder, started with POST /api/v1/sessions. Pictures, project documents, the model and the advanced options stay on the web."
     },
     "island": {
       "status": "native",

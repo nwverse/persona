@@ -62,8 +62,9 @@ const (
 	// EventSessionItems / EventSessionDelta until DeviceSessionUnfollow, or until the assistant disconnects.
 	DeviceSessionFollow   = "session.follow"
 	DeviceSessionUnfollow = "session.unfollow"
-	// DeviceSessionSendOnce: the node's session.send params (with client_msg_id) → {}: sent under the apps' once-only
-	// guard — a message id already delivered is not sent again, one whose send was cut off is refused.
+	// DeviceSessionSendOnce: the node's session.send params (with client_msg_id) → its node's answer, or
+	// {"sent_before":true}: sent under the apps' once-only guard — a message id already delivered is not sent again,
+	// one whose send was cut off is refused.
 	DeviceSessionSendOnce = "session.send_once"
 	// DeviceChannelStart is a node-scoped once-only guard for a plugin channel's
 	// first turn. An empty request opens a replay window before the manager pins it.
@@ -91,6 +92,8 @@ const (
 	AppFeishu = "feishu"
 	// FeishuStatusGet: {} → FeishuStatus.
 	FeishuStatusGet = "feishu.status"
+	// FeishuGroupKBScopeGet: {chat_id} → FeishuGroupKBScope: the chat's current read-only KB allowlist (fail-closed when off or empty).
+	FeishuGroupKBScopeGet = "feishu.group_kb_scope"
 	// FeishuPost: {reply_to?, card, fallback?, uuid?, no_detour?} → {message_id}: a card (JSON 2.0) as a reply, else
 	// into the owner's chat; one Feishu refuses goes again as rich text (fallback, Markdown). uuid is the caller's key
 	// for a send that may be made again (a retried morning brief): the same key lands once, and a reply under it is

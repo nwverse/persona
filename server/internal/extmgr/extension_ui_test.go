@@ -128,6 +128,48 @@ func serveUIExtensionForTest() {
 				map[string]any{"type": "sparkle", "text": "from a newer hub"}}}}}, nil
 		case p.Contribution == "card":
 			return map[string]any{"sections": []any{map[string]any{"items": []any{map[string]any{"type": "metric", "label": "今天", "value": "1.2M"}}}}}, nil
+		case p.Contribution == "ongoing":
+			if method == "action" && p.Action == "invalidate-ongoing" {
+				_ = hub.Notify("ui.invalidate", map[string]any{"contribution": "ongoing"})
+				return map[string]any{"toast": "refreshed"}, nil
+			}
+			switch c.State {
+			case "empty":
+				return map[string]any{"sections": []any{}}, nil
+			case "unsupported":
+				return nil, &rpc.Error{Code: extension.CodeUnsupported, Message: "no ongoing meetings"}
+			case "bad-link":
+				return map[string]any{"sections": []any{map[string]any{"items": []any{
+					map[string]any{"type": "link", "title": "Evil", "url": "javascript:alert(1)"},
+				}}}}, nil
+			default:
+				return map[string]any{
+					"title":         "Ongoing",
+					"refresh_after": 30,
+					"sections": []any{map[string]any{"items": []any{
+						map[string]any{
+							"type":     "row",
+							"key":      "meet-1",
+							"icon":     "video",
+							"title":    "Weekly Architecture Sync",
+							"subtitle": "123 456 789 · 10:00",
+							"badge":    map[string]any{"text": "Meeting", "tone": "positive"},
+							"actions": []any{
+								map[string]any{"title": "Copy ID", "action": map[string]any{"id": "copy-id", "copy": map[string]any{"text": "123456789"}}},
+							},
+						},
+						map[string]any{"type": "link", "key": "meet-1-link", "title": "Join", "url": "https://meet.example.com/j/123456789"},
+						map[string]any{
+							"type":     "row",
+							"key":      "call-1",
+							"icon":     "chat",
+							"title":    "Quick Call",
+							"subtitle": "10:15",
+							"badge":    map[string]any{"text": "Call", "tone": "caution"},
+						},
+					}}},
+				}, nil
+			}
 		case p.Contribution == "bigcard":
 			var items []any
 			for range extension.CompactItems + 1 {
@@ -161,6 +203,12 @@ func serveUIExtensionForTest() {
 		return map[string]any{"title": cmp.Or(os.Getenv("EXAMPLE_UI_ID"), "示例"), "state": "page=1", "no_cache": true, "sections": []any{map[string]any{"title": "概况", "items": items}}}, nil
 	}
 	_ = pserve.Serve(context.Background(), os.Stdin, os.Stdout, pserve.Program{ID: cmp.Or(os.Getenv("EXAMPLE_UI_ID"), "example-ui"), Version: cmp.Or(os.Getenv("EXAMPLE_UI_VERSION"), "1.0.0"),
+		Drain: func(_ context.Context, req extension.DrainParams) (extension.DrainResult, error) {
+			if req.Action == extension.DrainActionResume {
+				return extension.DrainResult{Resumed: true}, nil
+			}
+			return extension.DrainResult{Drained: true, SafeToCutover: true}, nil
+		},
 		Init: func(_ context.Context, _ extension.InitializeParams, h *pserve.Hub) (map[string]any, error) {
 			hub = h
 			return nil, nil
