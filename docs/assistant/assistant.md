@@ -229,7 +229,7 @@ The manager derives `supervision_instructions` from settings and the task ledger
 - An ordinary side chat receives it while an open task's ledger names it as supervisor (#4669). A former direction with such tasks retains it for that actual responsibility; after its last task closes or moves, it loses the fragment. A missing inventory is not proof that an authoritative ledger assignment disappeared. Known non-assistant, health and guest conversations receive none. If ownership cannot be read, dispatch fails rather than silently removing the side chat's required rules.
 - A new main and its warm spare receive the main role before an id exists. The first background start is explicitly marked by `startBackground`; requesting model purpose `assistant.supervise` alone is not authorization. An ordinary new conversation receives none.
 
-Node applies the bytes with Claude CLI `--append-system-prompt` or Codex `developerInstructions` on both `thread/start` and `thread/resume` (after its existing memory instructions). The policy belongs to the execution fingerprint, so identical policy with new task facts reuses a process, a different role resumes in a fresh process, and a warm spare cannot cross role boundaries. A role-changing send while a turn or background work is active is refused as busy, without killing work or delivering input on the old system policy; manager-generated messages remain queued for an idle retry. Other model-only changes keep their existing busy-turn behavior. Tool authorization remains manager-enforced throughout. Per-session state retains the policy for node-local resume; explicit empty manager metadata clears it even without a model fingerprint. Compacting a stopped conversation refreshes it from the manager when available.
+Node applies the bytes with Claude CLI `--append-system-prompt` (`--append-system-prompt-file` for a long text on Windows) or Codex `developerInstructions` on both `thread/start` and `thread/resume` (after its existing memory instructions). The policy belongs to the execution fingerprint, so identical policy with new task facts reuses a process, a different role resumes in a fresh process, and a warm spare cannot cross role boundaries. A role-changing send while a turn or background work is active is refused as busy, without killing work or delivering input on the old system policy; manager-generated messages remain queued for an idle retry. Other model-only changes keep their existing busy-turn behavior. Tool authorization remains manager-enforced throughout. Per-session state retains the policy for node-local resume; explicit empty manager metadata clears it even without a model fingerprint. Compacting a stopped conversation refreshes it from the manager when available.
 
 Custom assistant runtimes expose user-message context only unless they explicitly opt into a dedicated policy channel via `caps.supervision_policy: true` (reflected on non-sub-Agent session rows as `capabilities.supervision_policy: true`, #11173). Absent or unknown capability is treated conservatively as unsupported:
 
@@ -3984,7 +3984,15 @@ through provider pauses. When knowledge processing has no usable model (`model_u
 the switch goes ahead without a new summary: the recent turns and any earlier summary carry over, marked partial.
 Bounded or incomplete history is marked partial.
 
-The source stays recoverable until the target accepts its first turn. A definite refusal restores the source at a
+An idle target can take a permission or effort change before its first message (#39295). The manager applies the
+change to that segment under the execution lease. The source stays recoverable until the target accepts its first
+turn or the owner explicitly switches again. In the latter case the manager confirms the unused target and starts
+the next switch in one transaction, retaining the handoff for the next preparation. The new request names only
+the current epoch as usual. The manager supplies the previous operation ID internally and checks it under the
+conversation lock. Queued or unresolved input, pending approvals and active execution still block a new switch.
+Batch operations keep their own settlement rules below.
+
+A definite first-turn refusal restores the source at a
 new epoch, invalidates the abandoned target's history projection and releases the unsent queue there; an ambiguous
 start/send requires a positive receipt and is never blindly
 repeated. Retired callers lose manager tool authority immediately. Physical approval/timer work must settle before
