@@ -343,7 +343,6 @@ func TestWrapperScriptBranches(t *testing.T) {
 		{"a sentence after a switch", "#!/bin/sh\nexec claude --dangerously-skip-permissions \"fix the tests\" \"$@\"", false, false, ""},
 		{"a word after a switch", "#!/bin/sh\nexec claude --verbose review \"$@\"", false, false, ""},
 		{"text for a text flag", "#!/bin/sh\nexec claude --append-system-prompt \"Answer in Chinese\" --effort max \"$@\"", true, false, ""},
-		{"prompt file path with spaces", "#!/bin/sh\nexec claude --append-system-prompt-file '/path with spaces/prompt.txt' \"$@\"", true, false, ""},
 		{"here-string", "#!/bin/sh\nread -r x <<< \"$1\"\nexec claude \"$@\"", true, false, ""},
 		{"comment with <<", "#!/bin/sh\n# cat <<EOF is not here\nexec claude \"$@\"", true, false, ""},
 	} {
@@ -351,6 +350,9 @@ func TestWrapperScriptBranches(t *testing.T) {
 		if ok != c.ok || ok && (w.branch != c.branch || w.model() != c.model) {
 			t.Errorf("%s: ok %v branch %v model %q", c.name, ok, w.branch, w.model())
 		}
+	}
+	if !fixedClaudeArgs([]string{"--append-system-prompt-file", "/path with spaces/prompt.txt", "$@"}) {
+		t.Error("prompt file path with spaces was rejected")
 	}
 	// env in the command's place only; env - drops what the script exported.
 	w, ok := wrapperScript("#!/bin/sh\nexport ANTHROPIC_AUTH_TOKEN=" + scriptKey + "\nANTHROPIC_BASE_URL=https://gw.example.com/env exec /usr/bin/env claude --settings \"$HOME/.claude/env\" \"$@\"")

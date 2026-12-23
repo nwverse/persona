@@ -13,7 +13,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -41,6 +40,48 @@ func (w *injectLogWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+// cliPromptTest records the last fake CLI's argv with NUL separators to preserve argument boundaries and bytes.
+func cliPromptTest(t *testing.T) *cliFixture {
+	t.Helper()
+	return cliTestHome(t, func(t *testing.T, script string) {
+		const record = `printf '%s\000' "$@" > "$CLI_FAKE_DIR/cli-args"` + "\n"
+		fakeClaudeHomeBash(t, strings.Replace(script, fakeCLIAuthStatus, fakeCLIAuthStatus+record, 1))
+	})
+}
+
+func (f *cliFixture) checkClaudeSystemPrompt(t *testing.T, goos, want string) {
+	t.Helper()
+	raw := f.file("cli-args")
+	if raw == "" {
+		t.Fatal("fake Claude did not record its arguments")
+	}
+	args := strings.Split(strings.TrimSuffix(raw, "\x00"), "\x00")
+	flag := "--append-system-prompt"
+	if goos == "windows" {
+		flag = "--append-system-prompt-file"
+	}
+	var value string
+	for i, arg := range args {
+		if name, _, _ := strings.Cut(arg, "="); name != "--append-system-prompt" && name != "--append-system-prompt-file" {
+			continue
+		}
+		if want == "" || value != "" || arg != flag || i+1 >= len(args) || args[i+1] == "" {
+			t.Fatalf("unexpected prompt argument %q", arg)
+		}
+		value = args[i+1]
+	}
+	if want != "" && goos == "windows" {
+		b, err := os.ReadFile(value)
+		if err != nil {
+			t.Fatalf("read Claude prompt file: %v", err)
+		}
+		value = string(b)
+	}
+	if value != want {
+		t.Fatal("Claude did not receive the exact system layer")
+	}
+}
+
 func TestAssistantClaudeSystemPromptArgv(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("requires a POSIX shell to compare both prompt forms")
@@ -53,7 +94,7 @@ func TestAssistantClaudeSystemPromptArgv(t *testing.T) {
 		{"write failure", "windows", policy},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := cliTestBash(t)
+			f := cliPromptTest(t)
 			dir := filepath.Join(f.n.dir, "task-instructions")
 			if tc.name == "write failure" {
 				if err := os.WriteFile(dir, nil, 0o600); err != nil {
@@ -77,29 +118,9 @@ func TestAssistantClaudeSystemPromptArgv(t *testing.T) {
 				t.Fatal(err)
 			}
 			cliWait(t, "Claude argv", func() bool { return f.file("cli-argv") != "" })
-			args := p.cmd.Args
-			inline := slices.Index(args, "--append-system-prompt")
-			file := slices.Index(args, "--append-system-prompt-file")
-			switch tc.name {
-			case "file":
-				if inline >= 0 || file < 0 || file+1 >= len(args) || strings.Contains(strings.Join(args, " "), tc.system) {
-					t.Fatal("Windows start must pass the prompt only by file")
-				}
-				path := args[file+1]
-				if raw, err := os.ReadFile(path); err != nil || string(raw) != tc.system {
-					t.Fatalf("prompt file did not preserve the system layer: %v", err)
-				}
-				if argv := f.file("cli-argv"); !strings.Contains(argv, "--append-system-prompt-file "+path+" ") || len(argv) >= 4096 {
-					t.Fatalf("unexpected Claude command (%d bytes)", len(argv))
-				}
-			case "inline":
-				if file >= 0 || inline < 0 || inline+1 >= len(args) || args[inline+1] != tc.system {
-					t.Fatal("Linux start changed the inline prompt")
-				}
-			case "empty":
-				if file >= 0 || inline >= 0 {
-					t.Fatal("empty system layer added a prompt flag")
-				}
+			f.checkClaudeSystemPrompt(t, tc.goos, tc.system)
+			if argv := f.file("cli-argv"); tc.name == "file" && len(argv) >= 4096 {
+				t.Fatalf("Claude command has %d bytes, want fewer than 4096", len(argv))
 			}
 		})
 	}
@@ -108,7 +129,7 @@ func TestAssistantClaudeSystemPromptArgv(t *testing.T) {
 // Exercise the RPC decoder, real process startup, state persistence and idle resume,
 // rather than testing only a flag builder or fingerprint in isolation.
 func TestAssistantSupervisionStartupResumeIsolation(t *testing.T) {
-	f := cliTest(t)
+	f := cliPromptTest(t)
 	ctx, cwd := context.Background(), t.TempDir()
 	policy := prompts.RenderSupervisionInstructions()
 	sendMethod := "assistant.send"
@@ -138,20 +159,15 @@ func TestAssistantSupervisionStartupResumeIsolation(t *testing.T) {
 	}
 	checkStartup := func(id, want string, resume bool) {
 		t.Helper()
-		args := f.file("cli-argv")
-		if want != "" && !strings.Contains(args, "--append-system-prompt "+want) {
-			t.Fatal("CLI did not receive exact policy bytes")
-		}
-		if want == "" && strings.Contains(args, "--append-system-prompt") {
-			t.Fatal("ordinary CLI received supervisor policy")
-		}
-		if resume && !strings.Contains(args, "--resume "+id) {
+		f.checkClaudeSystemPrompt(t, runtime.GOOS, want)
+		if resume && !strings.Contains(f.file("cli-argv"), "--resume "+id) {
 			t.Fatal("role switch did not resume the CLI conversation")
 		}
 	}
 	clearStartup := func() {
 		t.Helper()
 		_ = os.Remove(filepath.Join(f.dir, "cli-argv"))
+		_ = os.Remove(filepath.Join(f.dir, "cli-args"))
 	}
 	id := send("", "First task facts", policy)
 	first := f.proc(id)

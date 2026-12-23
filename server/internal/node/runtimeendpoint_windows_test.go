@@ -14,6 +14,8 @@ import (
 	"testing"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/nwverse/persona/server/internal/node/nodekit"
 )
 
 func TestRuntimeEndpointNameValidation(t *testing.T) {
@@ -64,7 +66,7 @@ func testRuntimeEndpointPublishAndCleanup(t *testing.T, dir string) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := verifyDACLSIDs(sd.String(), map[string]bool{user.User.Sid.String(): true}, true); err != nil {
+		if err := nodekit.VerifyDACLSIDs(sd.String(), map[string]bool{user.User.Sid.String(): true}, true); err != nil {
 			t.Fatal(err)
 		}
 	}
