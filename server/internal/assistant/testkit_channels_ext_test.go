@@ -362,6 +362,13 @@ func feishuHub(owner string, pairedAt time.Time) (*fakeHub, *[]map[string]any) {
 }
 
 // waitUntil waits up to 5 seconds for ok.
+// relistChannels has s read the channel list again, not from its few seconds' cache.
+func relistChannels(s *Service) {
+	s.chans.mu.Lock()
+	s.chans.list = nil
+	s.chans.mu.Unlock()
+}
+
 func waitUntil(t *testing.T, ok func() bool) {
 	t.Helper()
 	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) { // sleep-ok: poll interval of a deadline loop; moved unchanged from channels_test.go (#22704)

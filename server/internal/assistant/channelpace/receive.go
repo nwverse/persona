@@ -58,6 +58,10 @@ func (h ReceiveHooks) CommandReplyHook() func(text string) { return h.commandRep
 // CommandCheckpointHook returns the /stop checkpoint callback, nil outside a delivery.
 func (h ReceiveHooks) CommandCheckpointHook() func() error { return h.commandCheckpoint }
 
+// errPluginAway: the channel's plugin is not in the list now (it reloads, or was turned off or removed). It is retried as
+// a list that cannot be read is.
+var errPluginAway = errors.New("the channel's plugin is not listed")
+
 // Receive runs one owner message through the command, pending-ask and ordinary-turn stages in the exact order the
 // root receiver used to. It returns the run the ordinary path started (nil when the message was consumed) and handled
 // reports whether a command or answer consumed it. AdmissionChanged maps to the root sentinel by the caller.
@@ -68,19 +72,24 @@ func Receive(ctx context.Context, b ReceiveBook, binding Binding, m channel.Mess
 	id := binding.Channel()
 	var pluginErr error
 	plugin := sync.OnceValue(func() channel.View {
-		v, _, e := b.PluginView(ctx, id)
-		pluginErr = e
+		v, found, e := b.PluginView(ctx, id)
+		if pluginErr = e; e == nil && !found {
+			pluginErr = errPluginAway
+		}
 		return v
 	})
-	// A mention channel sits in other people's chats, and only a message it says is the owner's may run a command, answer
-	// a card or start a turn (BuildChannelTurn). ReceiveMessage refused one that says it is not; this one does not say.
-	if m.Owner == nil {
-		if plugin().Kind == channel.KindMention {
-			return nil, false, errors.New(i18n.T(b.BotLang(ctx), "assistant-channels_plugin.mention_owner_required"))
-		}
+	// Only the owner's message may run a command, answer a card or start a turn. A mention channel sits in other people's
+	// chats, so there the message has to say it is the owner's. Until its plugin is listed again the kind is unknown: the
+	// message waits, so a private chat loses nothing.
+	refused := notOwners(m)
+	if m.Owner == nil && !refused {
+		refused = plugin().Kind == channel.KindMention
 		if pluginErr != nil {
 			return nil, false, NewRetry(pluginErr)
 		}
+	}
+	if refused {
+		return nil, false, errors.New(i18n.T(b.BotLang(ctx), "assistant-channels_plugin.mention_owner_required"))
 	}
 	text := strings.TrimSpace(m.Text)
 	if strings.HasPrefix(text, "/") && len(m.Images) == 0 && len(m.Files) == 0 {

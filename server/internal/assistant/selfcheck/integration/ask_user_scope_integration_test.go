@@ -3,6 +3,7 @@ package integration_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -12,10 +13,11 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/convtags/grouptest"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/transcript"
 )
 
 // scopeEnv is a real Hub and Manager whose conversations' turn was started by input.
-func scopeEnv(t *testing.T, input proto.Item, seed func(*db.DB)) *cardAnswerEnv {
+func scopeEnv(t *testing.T, input proto.Item, seed func(*testing.T, *db.DB)) *cardAnswerEnv {
 	t.Helper()
 	node := grouptest.Inventory("m1", "conv-main", "conv-side")
 	input.ID, input.Role, input.Kind, input.Text = "input", "user", proto.KindText, "Plan the launch"
@@ -25,15 +27,56 @@ func scopeEnv(t *testing.T, input proto.Item, seed func(*db.DB)) *cardAnswerEnv 
 
 func turnBy(kind string) proto.Item { return proto.Item{Source: &proto.MessageSource{Kind: kind}} }
 
+// sentBy is an automatic message that also carries an id, as an app's message does.
+func sentBy(kind, id string) proto.Item {
+	it := turnBy(kind)
+	it.ClientMsgID = id
+	return it
+}
+
+// openedAs records conv-side as opened by origin.
+func openedAs(origin map[string]any) func(*testing.T, *db.DB) {
+	return func(t *testing.T, d *db.DB) {
+		origin["machine_id"], origin["by"], origin["at"] = "m1", "start", time.Now()
+		if err := d.PutSetting(context.Background(), "assistant.origins", map[string]any{"conv-side": origin}); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// resumed records a turn of conv-side that a restart interrupted, started by the owner or by Persona, and claims its one
+// continuation, turn-resume:tok, as the recovery does.
+func resumed(owner bool) func(*testing.T, *db.DB) {
+	return func(t *testing.T, d *db.DB) {
+		ctx, input, record := context.Background(), "phone-1", d.RecordOwnerTurnInput
+		if !owner {
+			input, record = transcript.SystemTurnClientIDPrefix+"relay-1", d.RecordSystemTurnInput
+		}
+		err := errors.Join(d.AdoptConversation(ctx, "m1", "conv-side", "segment-1", "claude", "m1"), record(ctx, "m1", "conv-side", input, 1, make([]byte, 32), nil))
+		rows, readErr := d.RecoverableTurns(ctx, "m1", "conv-side", 1)
+		if err = errors.Join(err, readErr); err != nil || len(rows) != 1 {
+			t.Fatalf("interrupted turn: %d rows, %v", len(rows), err)
+		}
+		turn := rows[0]
+		if ok, err := d.MarkTurnCheckpoint(ctx, turn, 1, "ref", db.TurnRecoverable, ""); err != nil || !ok {
+			t.Fatalf("checkpoint: %v %v", ok, err)
+		}
+		claim, err := d.ClaimTurnResume(ctx, db.TurnResumeFence{Machine: "m1", Session: "conv-side", ClientMsgID: input, Epoch: 1, SegmentID: turn.SegmentID,
+			SegmentMachine: turn.SegmentMachine, SegmentSession: turn.SegmentSession, OwnerGeneration: turn.OwnerGeneration, StopGeneration: turn.StopGeneration,
+			CheckpointSeq: 1, CheckpointRef: "ref"}, "tok", time.Minute)
+		if err != nil || claim == nil || claim.Reason != db.TurnClaimOK {
+			t.Fatalf("claim: %+v %v", claim, err)
+		}
+	}
+}
+
 var typedByOwner = proto.Item{ClientMsgID: "phone-1"}
 
 // dispatched records conv-side as started by conv-main.
-func dispatched(t *testing.T) func(*db.DB) {
-	return func(d *db.DB) {
-		if err := d.PutCustody(context.Background(), db.CustodyRow{ChildMachine: "m1", ChildSession: "conv-side", ParentKind: db.CustodyParentConversation,
-			ParentMachine: "m1", ParentSession: "conv-main", Origin: "todo", TodoID: "todo_custody"}); err != nil {
-			t.Fatal(err)
-		}
+func dispatched(t *testing.T, d *db.DB) {
+	if err := d.PutCustody(context.Background(), db.CustodyRow{ChildMachine: "m1", ChildSession: "conv-side", ParentKind: db.CustodyParentConversation,
+		ParentMachine: "m1", ParentSession: "conv-main", Origin: "todo", TodoID: "todo_custody"}); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -77,6 +120,16 @@ func TestUnclassifiedAskInTheOwnersTurnRings(t *testing.T) {
 			e.resolve(cardOwnerDeviceToken, id, `{"answers":{"`+cardQuestion+`":"`+cardPicked+`"}}`)
 		})
 	}
+	t.Run("resumed after a restart", func(t *testing.T) {
+		e := scopeEnv(t, proto.Item{ClientMsgID: "turn-resume:tok"}, resumed(true))
+		e.ask("conv-side", nil)
+		e.ringsOnce("decision_owner_knows")
+	})
+	t.Run("the notice of the owner's answer to a card", func(t *testing.T) {
+		e := scopeEnv(t, proto.Item{Source: &proto.MessageSource{Kind: proto.SourceNotice, OwnerSubscribed: true}}, nil)
+		e.ask("conv-side", nil)
+		e.ringsOnce("decision_owner_knows")
+	})
 	t.Run("a waiting call", func(t *testing.T) {
 		e := scopeEnv(t, typedByOwner, nil)
 		got := make(chan string, 1)
@@ -108,13 +161,20 @@ func TestUnclassifiedAskElsewhereStaysQuietAndSaysSo(t *testing.T) {
 	for _, tc := range []struct {
 		name, session string
 		input         proto.Item
-		seed          func(*db.DB)
+		seed          func(*testing.T, *db.DB)
 	}{
 		{"supervision wake", "conv-main", turnBy(proto.SourceSupervision), nil},
 		{"scheduled run", "conv-side", turnBy(proto.SourcePatrol), nil},
 		{"another conversation", "conv-side", turnBy(proto.SourceConversation), nil},
-		{"dispatched", "conv-side", typedByOwner, dispatched(t)},
+		{"dispatched", "conv-side", typedByOwner, dispatched},
 		{"unknown sender", "conv-side", proto.Item{}, nil},
+		{"project review", "conv-side", sentBy("project_review", "project-review:1:1"), nil},
+		{"automatic continuation", "conv-side", sentBy(proto.SourceAutoContinue, "continue-1"), nil},
+		{"CI wake", "conv-side", proto.Item{ClientMsgID: "ci-0123456789abcdef"}, nil},
+		{"system turn resumed after a restart", "conv-side", proto.Item{ClientMsgID: "turn-resume:tok"}, resumed(false)},
+		{"resumed turn no record claims", "conv-side", proto.Item{ClientMsgID: "turn-resume:lost"}, resumed(true)},
+		{"opened for a visitor", "conv-side", typedByOwner, openedAs(map[string]any{"origin": "spawned", "ref": "conv-main", "visitor": true})},
+		{"opened by an extension", "conv-side", typedByOwner, openedAs(map[string]any{"origin": "user", "ext": "example"})},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := scopeEnv(t, tc.input, tc.seed)
@@ -151,8 +211,8 @@ func TestInternalAskInTheOwnersTurnStaysQuiet(t *testing.T) {
 func TestSignInLinkQuestionCountsAsInPerson(t *testing.T) {
 	for _, scope := range []string{"off", "all"} {
 		t.Run(scope, func(t *testing.T) {
-			e := scopeEnv(t, turnBy(proto.SourceConversation), func(d *db.DB) {
-				dispatched(t)(d)
+			e := scopeEnv(t, turnBy(proto.SourceConversation), func(t *testing.T, d *db.DB) {
+				dispatched(t, d)
 				if err := d.PutSetting(context.Background(), "assistant", map[string]any{"machine_id": "m1", "main": "conv-main", "timezone": "UTC", "agent_card_supervision": scope}); err != nil {
 					t.Fatal(err)
 				}

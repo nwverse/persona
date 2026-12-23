@@ -2394,32 +2394,34 @@ func (s *Service) Action(ctx context.Context, a Action) (ActionResult, error) {
 	}
 	s.questions.mu.Lock()
 	q := s.questions.m[a.InteractionID]
-	s.questions.mu.Unlock()
 	if q == nil {
+		s.questions.mu.Unlock()
 		return ActionResult{}, errGone(a.InteractionID)
 	}
-	if r.Cancel && (q.ix.Kind != proto.IxQuestion || !q.ix.CanCancel || !r.IsQuestionCancel()) {
+	ix, sourceFacts := q.ix, q.sourceFacts // letting go of the turn changes q.ix (releaseAsk)
+	s.questions.mu.Unlock()
+	if r.Cancel && (ix.Kind != proto.IxQuestion || !ix.CanCancel || !r.IsQuestionCancel()) {
 		return ActionResult{}, cardanswer.ErrInvalidQuestionCancel
 	}
-	if !editedAnswerAllowed(q.ix, r) {
+	if !editedAnswerAllowed(ix, r) {
 		return ActionResult{}, errInvalidEditedAnswer
 	}
-	if err := validateSenderSelection(q.ix, r); err != nil {
+	if err := validateSenderSelection(ix, r); err != nil {
 		return ActionResult{}, err
 	}
-	if err := outboundvoice.ValidateVoiceGateResolution(q.ix, r, q.sourceFacts); err != nil {
+	if err := outboundvoice.ValidateVoiceGateResolution(ix, r, sourceFacts); err != nil {
 		return ActionResult{}, err
 	}
-	r = honest(q.ix, r)
-	if err := s.ledgerCardDecisions(ctx, q.ix, r, "resolved"); err != nil {
+	r = honest(ix, r)
+	if err := s.ledgerCardDecisions(ctx, ix, r, "resolved"); err != nil {
 		return ActionResult{}, err
 	}
 	// Manager-owned ask_user cards answered through Action (the phone bridge and direct action calls) also record the
 	// task decision and clear/wake the task's owner wait; the entries ledger above is recorded strictly here, so only
 	// the todo-decision half runs. The fleet resolve path calls cardDecisions from InteractionResolved.
-	s.recordCardTodoDecisions(ctx, q.ix, r, "resolved")
+	s.recordCardTodoDecisions(ctx, ix, r, "resolved")
 	if !r.Cancel {
-		s.ownerHeard(q.ix.SessionID) // the owner's answer is their word in that conversation (ownerHeard)
+		s.ownerHeard(ix.SessionID) // the owner's answer is their word in that conversation (ownerHeard)
 	}
 	// Whether a call waits on it is read, and the answer handed to that call, under the lock a question that lets go of
 	// its turn takes to do so (ask_release.go): the answer goes to the call or is told as a message, never lost between.

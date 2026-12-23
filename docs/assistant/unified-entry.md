@@ -1303,7 +1303,13 @@ Internal execution questions from `ask_user` declare `decision_scope: "internal"
 | The owner started it, in a side chat, the main conversation or a leader, with nobody else over the conversation | The owner's (`only_owner_knows`): it rings once, as an ordinary Agent's question does there (`ownerTurnQuestion`) |
 | A conversation that was dispatched, or that an open task supervises, whoever wrote last | Internal: its supervisor has it, and passes up what is the owner's with `ask_escalate` |
 | A scheduled run, a supervision wake, another conversation's message, a guest's | Internal: nobody is there, and it must not ring |
-| One that cannot be read | Internal |
+| Any other message that names a source (a project review, an automatic continuation), or the CI wake, which names none | Internal. Only the notice that carries the owner's answer to a card counts as theirs (`cardpolicy.OwnerStartedTurn`) |
+| A turn resumed after a restart | Whoever started it, as the turn ledger recorded (`turnresume.ResumedForOwner`) |
+| In a conversation a visitor, the Inbox or an extension opened, or one an external event woke | Internal |
+| One that cannot be read, or whose conversation cannot be told to be the owner's | Internal |
+
+Who answers a permission is decided by `PermissionTurnItem`, which is less strict about sources; this default does not
+change it.
 
 The default never refuses a call. Requiring the field instead would cost a retry on every call that leaves it out, and
 a caller made to fill it in can write `internal` as easily as it left it out, which nothing could tell from a

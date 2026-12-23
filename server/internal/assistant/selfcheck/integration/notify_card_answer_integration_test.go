@@ -44,7 +44,7 @@ func newCardAnswerEnv(t *testing.T, conversations ...string) *cardAnswerEnv {
 }
 
 // newCardAnswerEnvOn is newCardAnswerEnv with the computer node, and what seed writes before the Manager starts.
-func newCardAnswerEnvOn(t *testing.T, node *grouptest.Node, seed func(*db.DB)) *cardAnswerEnv {
+func newCardAnswerEnvOn(t *testing.T, node *grouptest.Node, seed func(*testing.T, *db.DB)) *cardAnswerEnv {
 	t.Helper()
 	baseDSN := requireRealPostgres(t)
 	hubProc := newRealHubProc(t, baseDSN, []map[string]any{{"id": "m1", "name": "m1", "kind": "link"}}, func(ctx context.Context, d *db.DB) {
@@ -69,7 +69,7 @@ func newCardAnswerEnvOn(t *testing.T, node *grouptest.Node, seed func(*db.DB)) *
 	t.Cleanup(managerDB.Close)
 	realManagerSettings(t, managerDB)
 	if seed != nil {
-		seed(managerDB)
+		seed(t, managerDB)
 	}
 	store := repositorystore.New(managerDB)
 	hubProc.start()

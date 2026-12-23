@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1019,14 +1020,30 @@ func (e *routeEnv) returned(got <-chan string) string {
 	}
 }
 
-// Somebody else is over these conversations, so a question that does not say whose decision it is stays internal though
-// its turn looks typed by the owner. One nobody reviews rings nothing and tells the caller how to ask the owner.
+// unreadableGuests is a store whose guest book cannot be read.
+type unreadableGuests struct{ *db.DB }
+
+func (g unreadableGuests) Setting(ctx context.Context, key string, out any) (bool, error) {
+	if key == guestsKey {
+		return false, errors.New("timeout")
+	}
+	return g.DB.Setting(ctx, key, out)
+}
+
+// Somebody else is over these conversations, or whose they are cannot be told, so a question that does not say whose decision
+// it is stays internal though its turn looks typed by the owner. It rings nothing, and its caller is told how it was read.
 func TestUnclassifiedAskUnderASupervisorStaysInternal(t *testing.T) {
-	for asker, machine := range map[string]string{"worker-1": "mac", "lead1": "server", "guest1": "server"} {
+	for asker, machine := range map[string]string{"worker-1": "mac", "lead1": "server", "guest1": "server", "inbox1": "server", "woken1": "server", "unreadable1": "server"} {
 		t.Run(asker, func(t *testing.T) {
-			e := newRouteEnv(t, todoTestDB(t), true)
+			var st Store = todoTestDB(t)
+			if asker == "unreadable1" {
+				st = unreadableGuests{st.(*db.DB)}
+			}
+			e := newRouteEnv(t, st, true)
+			e.s.originSet(t.Context(), "server", "inbox1", OriginInbox, "item-1", "")
+			e.s.noteExternalWatchWake("server", "woken1", "watch-1", time.Now(), time.Now())
 			withTurn(t, e, ownerInput())
-			if err := e.s.guestSet(t.Context(), "server", "guest1", []string{"ask_user"}); err != nil {
+			if err := e.s.guestSet(t.Context(), "server", "guest1", []string{"ask_user"}); err != nil && asker == "guest1" {
 				t.Fatal(err)
 			}
 			todo, err := e.s.createTodo(t.Context(), "Lead the release", "", "conv1", "")
@@ -1137,6 +1154,27 @@ func TestAnswersWhileTheHoldEndsAreSafe(t *testing.T) {
 	}
 }
 
+// An answer that comes straight to the manager reads the question while a release changes it (run with -race).
+func TestActionDuringReleaseIsSafe(t *testing.T) {
+	for range 10 {
+		st := &heldRelease{DB: todoTestDB(t), reached: make(chan struct{}), resume: make(chan struct{})}
+		e := newRouteEnv(t, st, false)
+		ix, got := e.ask("server", "lead1", fmt.Sprintf(unclassifiedAsk, `"decision_scope":"internal",`, true))
+		var work sync.WaitGroup
+		work.Go(func() { e.s.askTick(time.Now().Add(askHoldFor + time.Second)) })
+		<-st.reached
+		answer := Action{Op: "answer", InteractionID: ix.ID, Answer: json.RawMessage(`{"answers":{"Which region?":"North"}}`)}
+		work.Go(func() { _, _ = e.s.Action(t.Context(), answer) })
+		close(st.resume)
+		work.Wait()
+		e.settle()
+		if text := e.returned(got); strings.Contains(text, "North") == slices.ContainsFunc(e.f.noticesTo("lead1"), func(n string) bool { return strings.Contains(n, "North") }) {
+			t.Fatalf("the answer was not told exactly once: the call got %q", text)
+		}
+		_ = e.s.resolve(ix.ID, proto.Resolution{Cancel: true}) // Action answered the question, not its card
+	}
+}
+
 // The call has taken the answer off its channel and not yet dropped the question: a release in between must see that it
 // is answered, or the same answer is told once more as a message.
 func TestAnswerTakenByTheCallIsNotReleased(t *testing.T) {
@@ -1167,9 +1205,14 @@ func TestAnswerTakenByTheCallIsNotReleased(t *testing.T) {
 // card nor runs a command, as it starts no turn; the owner's own does.
 func TestMentionChannelMessageWithoutOwnerAnswersNoCard(t *testing.T) {
 	e := newRouteEnv(t, todoTestDB(t), false)
+	var listed atomic.Bool
 	e.f.answerApp(AppChannels, ChannelsList, func(json.RawMessage) (any, error) {
-		return map[string]any{"channels": []channel.View{{ID: "examplechat", Name: "Example Chat", Kind: channel.KindMention, Source: channel.SourcePlugin,
-			Installed: true, Enabled: true, State: channel.StateConnected, Capabilities: channel.Capabilities{Asks: channel.AsksText}}}}, nil
+		views := []channel.View{{ID: "examplechat", Name: "Example Chat", Kind: channel.KindMention, Source: channel.SourcePlugin,
+			Installed: true, Enabled: true, State: channel.StateConnected, Capabilities: channel.Capabilities{Asks: channel.AsksText}}}
+		if !listed.Load() {
+			views = nil // its plugin reloads
+		}
+		return map[string]any{"channels": views}, nil
 	})
 	e.f.answerApp(AppChannels, ChannelsSend, func(json.RawMessage) (any, error) { return map[string]any{}, nil })
 	e.f.answerApp(AppInteractions, assistantwire.InteractionsOwnerAction, func(json.RawMessage) (any, error) { return map[string]any{"ok": true}, nil })
@@ -1187,8 +1230,14 @@ func TestMentionChannelMessageWithoutOwnerAnswersNoCard(t *testing.T) {
 		return err
 	}
 	for _, text := range []string{"North", "/status"} {
-		if err := receive(`{"id":"m-` + text + `","text":"` + text + `"}`); err == nil {
-			t.Errorf("%q from nobody in particular was taken as the owner's", text)
+		for _, from := range []string{"", `"owner":false,`, `"guest":{"sender_id":"u"},`} {
+			for _, on := range []bool{false, true} {
+				listed.Store(on)
+				relistChannels(e.s)
+				if err := receive(`{"id":"m-1",` + from + `"text":"` + text + `"}`); err == nil {
+					t.Errorf("%q from %q was taken as the owner's, plugin listed: %v", text, from, on)
+				}
+			}
 		}
 	}
 	if _, up := e.s.pendingIx(ix.ID); !up {

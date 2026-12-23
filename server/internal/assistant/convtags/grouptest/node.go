@@ -52,7 +52,7 @@ func (n *Node) DeviceCall(_ context.Context, p w.DeviceCall) (json.RawMessage, e
 		return json.RawMessage(`{"ok":false,"exists":false}`), nil
 	}
 	if p.Method == w.DeviceSessionItems && n.Items != nil {
-		return json.Marshal(map[string]any{"items": n.Items})
+		return json.Marshal(map[string]any{"items": n.Items, "history": "h1"})
 	}
 	return json.RawMessage(`{}`), nil
 }
