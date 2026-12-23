@@ -1,3 +1,5 @@
+import { VOICE_BARGE_GAP_MS, VOICE_BARGE_MIN_MS } from './VoiceBargeIn.ts';
+
 /** Device-local audio decisions. Durations are captured audio time, not callback arrival time. */
 export type AudioRouteKind = 'earpiece' | 'speaker' | 'wired_headset' | 'bluetooth_sco' |
   'bluetooth_a2dp' | 'usb_headset' | 'unknown';
@@ -24,8 +26,10 @@ interface RenderPeak {
 }
 
 export class VoiceBargeInController {
-  readonly confirmMs: number = 120;
-  readonly hangoverMs: number = 60;
+  // The rule the other clients and the extension use (#33179): 300 ms of voice, over pauses between words of up to
+  // 120 ms. The voice is ducked from the first voiced frame, so the wait is not heard as talking over the user.
+  readonly confirmMs: number = VOICE_BARGE_MIN_MS;
+  readonly hangoverMs: number = VOICE_BARGE_GAP_MS;
   generation: number = 0;
   playbackActive: boolean = false;
   aecEnabled: boolean = false;
