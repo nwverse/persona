@@ -1,5 +1,19 @@
 # Lessons: hub / node and networking
 
+## A write to a long-closed to-do must name it (#39374)
+
+The superseded cutoffs (`server/internal/assistant/fleetstate/cutoff_index.go`) are kept between changes of the to-do
+book. After a change they read again only the to-dos that are open, closed within seven days, or named by a write since.
+What an older closed to-do adds is kept until a write names it.
+
+- Moving the book's generation is enough for a change the cutoffs do not read, such as a title or a stage.
+- A write that changes a to-do's Agent links, or closes, reopens, adds or removes it, goes through `indexTodoLocked`,
+  `touched(id)` or `unlockMutated(id)` with the book locked. Without ids, the next read walks the whole book once: that
+  is safe, and it is the old cost.
+- Leaving old to-dos out of the walk without keeping what they add is wrong. An old session's stale wait would then ask
+  for the owner again.
+- `TestCutoffsFollowWritersOfALongClosedTodo` runs the writers against a whole walk. Add a new writer there.
+
 ## Metered totals and confirmed attribution need separate checkpoints (#38369)
 
 A provenance lookup failure is missing evidence, not proof of an unknown or manual owner. Advancing persisted
@@ -1292,7 +1306,7 @@ A working inference base need not expose model discovery beneath it: DeepSeek do
 
 ## Gateway model metadata: read shapes, keep "none" apart from "unknown" (#8778)
 
-- **One gateway, several list shapes.** A gateway may answer `GET /v1/models` in Anthropic's paginated envelope whenever the request carries any `anthropic-*` header (discovery always sends `anthropic-version`), a Codex manifest when asked with `?client_version=`, and its own flat list otherwise. The envelope carries no thinking levels, so levels for such a gateway come only from its separate capability report. Read every field by shape and test each shape with synthetic fixtures; never branch on which gateway answered.
+- **One gateway, several list shapes.** A gateway may answer `GET /v1/models` in Anthropic's paginated envelope whenever the request carries any `anthropic-*` header (only Anthropic Messages discovery sends `anthropic-version`; Responses, Chat Completions and Codex discovery omit it so multi-protocol gateways such as NewAPI do not filter out OpenAI-only models), a Codex manifest when asked with `?client_version=`, and its own flat list otherwise. The envelope carries no thinking levels, so levels for such a gateway come only from its separate capability report. Read every field by shape and test each shape with synthetic fixtures; never branch on which gateway answered.
 - **An empty list is an answer.** `reasoning_levels: []`, `reasoning: false` or a capability status `unsupported` say the model takes no level, while a missing field says nothing. `efforts` alone cannot carry that difference (empty there has always meant "unknown, offer every level", and older clients still read it so), hence `no_effort`. Catalog enrichment must check it before filling levels, and a catalog default must be one of the levels the gateway reported, or saving refuses the model.
 - **`max_tokens` is not an output limit everywhere.** Some lists use it for the whole context; one that pairs it with `max_input_tokens` may fill both with stand-ins for a model it doesn't know, which the list can't tell apart from real values. Read only names that mean one thing (`max_output_tokens`, `max_completion_tokens`, `limit.output`).
 - **An extra request breaks request-counting tests.** Adding the capability report changed the calls and headers several existing tests counted or asserted per path; route the new path explicitly in fixtures instead of loosening the counts.
@@ -3448,8 +3462,10 @@ computer every 2 s): the manager allocated 555 MB and used about 2.1 s of CPU a 
   What makes that safe is stated in the code and pinned by tests: every row is overwritten whole before it is
   decorated, so no decoration carries over; rows a shorter list leaves behind are cleared; one goroutine owns the
   arrays; and nothing built from a round keeps a row (`TestLiveRoundsOverKeptListsAreFreshRounds` runs every round
-  both ways and marshals each round's results again after the arrays were rewritten). Give the arrays back on the
-  slow tick, or a fleet gone quiet holds a second copy of its lists for good.
+  both ways and marshals each round's results again after the arrays were rewritten). The slow tick keeps them too
+  (#39826): giving them back there made a quiet fleet copy every list into new arrays every 15 s, the loop's main
+  allocation while nothing changed. What bounds the copy a quiet fleet holds is `keepList`, which gives back an array
+  more than twice its list, so it never stays sized for a larger fleet than the one there is now.
 
 ## The manager read its own session lists through their JSON (2026-11-13, #3197)
 
@@ -3899,6 +3915,14 @@ proxy. Container images must carry bubblewrap and allow its nested user namespac
 and mounts; test the actual runtime stage as a non-root user with no outer
 capabilities. Merely finding `bwrap` on PATH or skipping an unavailable real test
 is not evidence of isolation.
+
+A probe killed by its own deadline is not a refusal: on a loaded machine it kept every sandboxed extension stopped
+until someone restarted it. Keep "cut short" apart from "no", retry it, and never keep it for the process's life
+(`sync.Once`). Nor keep a success of which one part was cut short: extensions then ran without their resource limits.
+Only the deadline, SIGKILL and SIGTERM are "cut short"; SIGSYS or a crash comes again on every try. A retry that waited
+must check that it is still current under the same lock it acts under. The manager serves no route before every
+extension was applied, so a slow check in one extension's start holds every extension endpoint, also those that never
+run the check.
 
 ## Shared runner mirrors
 

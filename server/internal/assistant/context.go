@@ -25,6 +25,16 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+// viewErrors and ackViewErrors are the views' ViewErrors and AckViewErrors (views/view_errors.go): the view errors
+// Context tells a conversation's next message, and their ack once it is delivered.
+func (s *Service) viewErrors(ctx context.Context, p ContextParams) (string, []assistantwire.ViewErrorReceipt) {
+	return s.viewsComp().ViewErrors(ctx, p)
+}
+
+func (s *Service) ackViewErrors(ctx context.Context, p ContextParams) {
+	s.viewsComp().AckViewErrors(ctx, p)
+}
+
 func (s *Service) compactionProfile(ctx context.Context, p ContextParams) compaction.CompactionProfile {
 	_ = s.ensureTodosLoaded(ctx)
 	_, worker := s.openTodoOfAgent(p.MachineID, p.SessionID)
@@ -345,13 +355,13 @@ func (s *Service) contextSnapshotRev(ctx context.Context, scope string, backgrou
 	if main && !background {
 		s.addSourceSyncToSnapshot(ctx, &out)
 		if cfg.directPromptOn() { // the direct prompt profile's main conversation: the time and what needs the owner
-			return prompts.RenderSnapshotDirect(livesnapshot.Direct(out, "", false), out.Language), rev
+			return prompts.RenderSnapshotDirect(models.BriefingHintsSnapshot(ctx, s.models(), livesnapshot.Direct(out, "", false)), out.Language), rev
 		}
 	}
 	if leaderDirect && !main && !background {
 		// A direction leader under the direct prompt profile (leaderDirectOn): the direct snapshot of the tasks its scope
 		// shows. Without a main conversation the scope is "" and the leader sees every task, as under the standard profile.
-		return prompts.RenderSnapshotDirect(livesnapshot.Direct(out, scope, true), out.Language), rev
+		return prompts.RenderSnapshotDirect(models.BriefingHintsSnapshot(ctx, s.models(), livesnapshot.Direct(out, scope, true)), out.Language), rev
 	}
 	if cfg.collaborationRolesOn() {
 		s.addSnapshotRoles(ctx, &out)

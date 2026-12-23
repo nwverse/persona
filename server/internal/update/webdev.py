@@ -83,7 +83,7 @@ class RuntimePathSpec(NamedTuple):
     scope: str = "runtime"
 
 
-BACKUP_POLICY_VERSION = 6
+BACKUP_POLICY_VERSION = 9
 PREVIOUS_WEB = "web.prev/"
 # The Hub generates Manager IDs with six hex digits after m-.
 MANAGER_ID_SUFFIX = "-m-" + "[0-9a-f]" * 6 + "/"
@@ -130,6 +130,15 @@ RUNTIME_PATH_SPECS = (
     RuntimePathSpec("managers/*/health-assets/catalog/", "excluded", False, False, "manager_health_catalog", "Downloaded public exercise demonstrations for a local Manager survive in place."),
     RuntimePathSpec("managers/*/cache/", "excluded", False, False, "manager_cache", "Derived images and other rebuildable Manager caches."),
     RuntimePathSpec("managers/*/manager.log*", "excluded", False, False, "manager_logs", "Local Manager service logs are operational diagnostics."),
+    RuntimePathSpec("managers/*/bin/", "excluded", False, False, "manager_programs", "Programs under a local Manager's directory: node/ holds its resident Node's own copy, and the Manager's own is beside it where it is updated on its own."),
+    RuntimePathSpec("managers/*/node-attach.*", "excluded", False, False, "manager_node_attach", "Attach socket, locks, and log files of a local Manager's resident Node."),
+    RuntimePathSpec("managers/*/*.sock", "excluded", False, False, "manager_node_sockets", "Local sockets of a local Manager's resident Node."),
+    RuntimePathSpec("managers/*/run/", "excluded", False, False, "manager_runtime_processes", "Live process coordination of a local Manager's resident Node."),
+    RuntimePathSpec("managers/*/node-spool.jsonl*", "excluded", False, False, "manager_node_spool", "Delivery queue of a local Manager's resident Node, replayed by that Node."),
+    RuntimePathSpec("managers/*/owner-lines.json*", "excluded", False, False, "manager_node_owner_lines", "Queue of Agent session lines a local Manager's Node has for it, and its transcript read positions; replayed by that Node."),
+    RuntimePathSpec("managers/*/report-outbox/", "excluded", False, False, "manager_worker_report_outbox", "Worker reports a local Manager's Node has not delivered yet; never restored over newer reports."),
+    RuntimePathSpec("managers/*/start-requests/", "excluded", False, False, "manager_start_requests", "Agent start reservations and receipts of a local Manager's Node."),
+    RuntimePathSpec("managers/*/finished-terminal-tails/", "excluded", False, False, "manager_finished_terminal_tails", "Terminal tails a local Manager's Node saved before reclaiming finished Agent panes."),
     RuntimePathSpec("managers/*/manager.json.tmp-*", "excluded", False, False, "manager_config_staging", "An unfinished atomic write of the Manager configuration."),
     RuntimePathSpec("managers/*/.lock", "excluded", False, False, "manager_config_lock", "The Manager configuration lock file on Windows."),
     RuntimePathSpec("managers/*/.manager-update.lock", "excluded", False, False, "manager_update_lock", "Process lock used by the Manager updater."),
@@ -173,6 +182,7 @@ RUNTIME_PATH_SPECS = (
     RuntimePathSpec("*.sock", "excluded", False, False, "sockets", "Top-level Unix sockets and their filesystem placeholders."),
     RuntimePathSpec("runtime.pipe", "excluded", False, False, "runtime_pipe", "The Windows Node recreates its private runtime pipe discovery record on startup."),
     RuntimePathSpec("runtime.pipe.tmp-*", "excluded", False, False, "runtime_pipe_staging", "Temporary files used to publish the Windows runtime endpoint atomically."),
+    RuntimePathSpec(".heavy-disk-pressure.json*", "excluded", False, False, "host_pressure_snapshot", "The Manager's live host pressure snapshot and its temporary files, replaced every second while it runs."),
     RuntimePathSpec("*.lock", "excluded", False, False, "locks", "Top-level process locks belong to the running installation."),
     RuntimePathSpec("*.run", "excluded", False, False, "run_markers", "Top-level running-service markers are local process state."),
     RuntimePathSpec("node-attach.*", "excluded", False, False, "node_attach", "Resident Node's attach socket, locks, and log files."),
@@ -229,6 +239,7 @@ RUNTIME_PATH_SPECS = (
     RuntimePathSpec("agy-proxy", "excluded", False, False, "agy_proxy", "Node-local Antigravity bridge endpoint information."),
     RuntimePathSpec("agy-hooks.off", "excluded", False, False, "agy_hooks_opt_out", "Local preference to leave Antigravity hooks uninstalled."),
     RuntimePathSpec("cursor-hooks.off", "excluded", False, False, "cursor_hooks_opt_out", "Local preference to leave Cursor CLI hooks uninstalled."),
+    RuntimePathSpec("cursor-usage.off", "excluded", False, False, "cursor_usage_opt_out", "Local preference to skip Cursor CLI quota probes."),
     RuntimePathSpec("traex/", "excluded", False, False, "traex_runtime", "Files owned by the Node's local TraeX runtime."),
     RuntimePathSpec("attachments/mail/", "excluded", False, False, "mail_downloads", "Mail attachments downloaded on the Node can be fetched again."),
     RuntimePathSpec("browser-downloads/", "excluded", False, False, "browser_downloads", "Files downloaded by the browser tool live on the Node."),

@@ -65,56 +65,43 @@ func (h scheduleHost) ActiveExternalWatchWake(machine string, session string, no
 	mark, ok := h.s.activeExternalWatchWake(machine, session, now)
 	return mark.watchID, ok
 }
-
 func (h scheduleHost) ArmFanoutWake(w schedule.DelayedWait, persisted bool) {
 	h.s.armFanoutWake(w, persisted)
 }
-
 func (h scheduleHost) ArmReceiptRecheck(w schedule.DelayedWait, persisted bool) {
 	h.s.armReceiptRecheck(w, persisted)
 }
-
 func (h scheduleHost) Ask(ctx context.Context, ix proto.Interaction) (proto.Resolution, error) {
 	if r, ok := h.s.tryAutonomousRoutineCheck(ctx, ix); ok {
 		return r, nil
 	}
 	return h.s.ask(ctx, ix)
 }
-
 func (h scheduleHost) ClearConversationOriginDevice(sid string) {
 	h.s.clearConversationOriginDevice(sid)
 }
-
 func (h scheduleHost) ConfirmOutboundOrErr(ctx context.Context, machine string, self string, targetMachine string, targetSession string, tool string, text string, summary string, args json.RawMessage, nothing string) error {
 	return h.s.confirmOutboundOrErr(ctx, machine, self, targetMachine, targetSession, tool, text, summary, args, nothing)
 }
-
 func (h scheduleHost) CrossSpaceDenied(ctx context.Context, callerSpace string, targetSpace string) bool {
 	return h.s.crossSpaceDenied(ctx, callerSpace, targetSpace)
 }
-
 func (h scheduleHost) DefaultPermissionMode(ctx context.Context) string {
 	return h.s.defaultPermissionMode(ctx)
 }
-
 func (h scheduleHost) DeviceWithErr(ctx context.Context, id string) (assistantwire.Device, bool, error) {
 	return h.s.deviceWithErr(ctx, id)
 }
-
 func (h scheduleHost) DirectionClearInProgress(ctx context.Context, machine string, id string) bool {
 	return h.s.logicalHistory().DirectionClearInProgress(ctx, machine, id)
 }
-
 func (h scheduleHost) DirectionTaskPrompt(ctx context.Context, t schedule.Task, due time.Time, now time.Time, loc *time.Location, manual bool, kb bool) string {
 	return h.s.directionTaskPrompt(ctx, t, due, now, loc, manual, kb)
 }
-
 func (h scheduleHost) EnsureFanoutLoaded(ctx context.Context) { h.s.ensureFanoutLoaded(ctx) }
-
 func (h scheduleHost) ExitRedact(ctx context.Context, text string, sid string, space string) bool {
 	return h.s.exitRedact(ctx, text, sid, space)
 }
-
 func (h scheduleHost) FanoutSenderWindow(sender string, now time.Time) map[string]time.Time {
 	return h.s.fanoutSenderWindow(sender, now)
 }
@@ -261,6 +248,9 @@ func (h scheduleHost) RunRetry() time.Duration { return h.s.runRetry }
 func (h scheduleHost) SpaceDisabled(space string) bool {
 	return space == SpaceHealth && !h.s.healthOn()
 }
+func (h scheduleHost) HealthWorkoutsDisabled() bool {
+	return !h.s.legacyHealthOn() && !h.s.healthClaimed(context.Background())
+}
 
 func (h scheduleHost) ScheduleConclusionRelay(ctx context.Context) (string, *bool) {
 	v, _ := h.s.settingsLastGood(ctx) // not settings: its hello would ask the nodes after every run
@@ -344,6 +334,10 @@ func (h scheduleHost) StartTaskConversation(ctx context.Context, t schedule.Task
 // PageRoutineRunRecorded finalizes a pending startup grant after the initial durable run record exists.
 func (h scheduleHost) PageRoutineRunRecorded(ctx context.Context, routine, runID, machine, session string) {
 	h.s.pageRoutineRunRecorded(ctx, routine, runID, machine, session)
+}
+
+func (s *Service) pageRoutineRunRecorded(ctx context.Context, routine, runID, machine, session string) {
+	s.pageRoutine().RunRecorded(ctx, routine, runID, machine, session)
 }
 
 func (h scheduleHost) StoreInstalled() bool { return h.s.storeInstalled() }
@@ -469,7 +463,7 @@ func (s *Service) waitKey(machine, session string, c proto.Session) string {
 // quietTaskTurn: session is a quiet task's own conversation whose turn may go unpushed now
 // (assistantwire.QuietTaskFinish): the channels' mirror leaves it out, as the hub's finished push does.
 func (s *Service) quietTaskTurn(ctx context.Context, machine, session string) bool {
-	if s.meetingTurnNow(machine, session) { // a meeting's batch started it: a side exchange, mirrored nowhere (meeting_turns.go)
+	if s.meetingHooks().TurnNow(machine, session) { // a meeting's batch started it: a side exchange, mirrored nowhere (meeting_turns.go)
 		return true
 	}
 	if end, ok := ctx.Value(supervisionEndKey{}).(supervisionEnd); ok && !end.hold.At.IsZero() {

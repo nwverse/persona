@@ -37,6 +37,7 @@ internal/conversationlog/logwire
 internal/devicewire
 internal/dialogwire
 internal/extension/hostmodule
+internal/extension/hostpressure/pressurewire
 internal/extension/negotiation
 internal/extwire
 internal/githubwire
@@ -50,6 +51,7 @@ internal/mailwire
 internal/meetingsessionwire
 internal/meetingwire
 internal/modapi
+internal/modules/task-workspace/okr/okrwire
 internal/node/agentexec
 internal/node/agentexec/codex/focusbox/outboxwire
 internal/node/agentexec/termhost/orcahost/orcawire

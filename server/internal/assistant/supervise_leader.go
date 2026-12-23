@@ -420,14 +420,14 @@ func askedIn(list []prompts.SuperviseEntry) bool {
 // why, and the option the leader recommends. The user's decision card goes out as for any needs_user. held marks a
 // decision that is still held for the briefing with no phone push or card (#33596), so the digest renders the
 // can-wait variant instead of saying a card was sent.
-func (s *Service) escalateToMain(ctx context.Context, by string, t Todo, round int, why, recommend string, held, heldTimeout bool) {
+func (s *Service) escalateToMain(ctx context.Context, by string, t Todo, round int, askedAt time.Time, why, recommend string, held, heldTimeout bool) {
 	seat, _ := s.activeSupervisor(ctx, by)
 	if s.privateSupervisor(ctx, seat.Space) {
 		why, recommend = sigEscalated, ""
 	} else if seat.IsSpace() {
 		why = "[space:" + seat.Space + "] " + why
 	}
-	s.signal(superviseSignal{Todo: t.ID, Kind: sigEscalated, RaisedBy: by, SpaceSlug: seat.Space, To: s.settings(ctx).Main, Held: held, HeldTimeout: heldTimeout, Key: fmt.Sprintf("needs_user@%d@%s", round, time.Now().UTC().Format(time.RFC3339Nano)),
+	s.signal(superviseSignal{Todo: t.ID, Kind: sigEscalated, DecisionAskedAt: askedAt, RaisedBy: by, SpaceSlug: seat.Space, To: s.settings(ctx).Main, Held: held, HeldTimeout: heldTimeout, Key: fmt.Sprintf("needs_user@%d@%s", round, time.Now().UTC().Format(time.RFC3339Nano)),
 		Detail: clip(oneLine(why), 200), Ask: clip(oneLine(recommend), 200)})
 }
 
@@ -565,7 +565,7 @@ func (s *Service) leaderCandidateSession(ctx context.Context, cfg Settings, id s
 		if !ok || !c.Assistant || c.Archived || c.IsDeleted() {
 			return proto.Session{}, false
 		}
-		if c.Origin == OriginMeeting || isMeetingRoomCwd(c.Cwd) || s.isGuest(ctx, machine, id) {
+		if c.Origin == OriginMeeting || isMeetingRoomCwd(c.Cwd) || s.isGuest(ctx, machine, id) || isRouterSessionRestricted(ctx, s, id) {
 			return proto.Session{}, false
 		}
 		c.MachineID = cmp.Or(c.MachineID, machine)
@@ -621,6 +621,9 @@ func (s *Service) leaderList(ctx context.Context, cfg Settings, in []string) ([]
 		}
 		if id == cfg.BackgroundSupervisor {
 			return nil, errors.New("the background supervisor is built in and follows up the tasks no leader supervises: a leader is another side conversation")
+		}
+		if err := checkNotRouterRole(ctx, s, id, "a direction leader"); err != nil {
+			return nil, err
 		}
 		if d := s.directionOf(id); d != nil && d.Outside != nil {
 			list = append(list, id) // a created conversationless direction survives whole-list edits

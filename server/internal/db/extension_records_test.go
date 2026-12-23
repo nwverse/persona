@@ -107,6 +107,19 @@ func mustCommitRecords(t *testing.T, d *DB, fixture *recordFixtureSpace, guards 
 	return result
 }
 
+func TestExtensionStorageSpaceIDPinsInstallationGeneration(t *testing.T) {
+	d := open(t)
+	fixture := newRecordFixtureSpace(t, d, "fixture-records-space-id")
+	id, found, err := d.ExtensionStorageSpaceID(t.Context(), fixture.row.StorageKey(), fixture.row.InstalledAt)
+	if err != nil || !found || id != fixture.spaceID {
+		t.Fatalf("space id = %q, found=%v, err=%v; want %q", id, found, err, fixture.spaceID)
+	}
+	stale := fixture.row.InstalledAt.Add(time.Microsecond)
+	if id, found, err := d.ExtensionStorageSpaceID(t.Context(), fixture.row.StorageKey(), stale); err != nil || found || id != "" {
+		t.Fatalf("stale generation: id=%q found=%v err=%v", id, found, err)
+	}
+}
+
 func TestExtensionRecordsCommitGetAndScan(t *testing.T) {
 	d := open(t)
 	fixture := newRecordFixtureSpace(t, d, "fixture-records-basic")
@@ -941,7 +954,9 @@ func TestExtensionRecordsLifecycleRestrictionAndExplicitClear(t *testing.T) {
 
 	_, err := d.pool.Exec(ctx, `DELETE FROM extension_storage_spaces WHERE id=$1`, fixture.spaceID)
 	var pgErr *pgconn.PgError
-	if !errors.As(err, &pgErr) || pgErr.Code != "23503" {
+	// PostgreSQL 18 changed the SQLSTATE for a RESTRICT delete from 23503 to 23001.
+	if !errors.As(err, &pgErr) || (pgErr.Code != "23001" && pgErr.Code != "23503") ||
+		pgErr.ConstraintName != "extension_record_heads_space_id_fkey" {
 		t.Fatalf("old delete path was not restricted: %v", err)
 	}
 	tx, err := d.beginStorage(ctx)

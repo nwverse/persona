@@ -438,6 +438,9 @@ type Snapshot struct {
 	Language           string
 	CollaborationRoles bool
 	Roles              []SnapshotRole
+	// BriefingHints is the compact direct-profile view of roles with a non-default briefing style: one short line
+	// only, so autonomous/direct conversations see brief: outcome/guided without the full role catalog.
+	BriefingHints      []BriefingHint
 	DefaultRole        string // effective role for dispatch without a tier
 	SourceSyncHeading  string
 	SourceSync         []string
@@ -1485,6 +1488,7 @@ func RenderTodoDirection(d DirectionNotes) string {
 // SegmentHandoff continues the same logical conversation on a new engine.
 type SegmentHandoff struct {
 	Previous          EngineHandoffTranscript
+	Older             []EngineHandoffTranscript
 	Language          string
 	FromLauncher      string
 	FromModel         string
