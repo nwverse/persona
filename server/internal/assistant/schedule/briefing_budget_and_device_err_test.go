@@ -13,7 +13,7 @@ import (
 )
 
 type deviceErrTestHost struct {
-	*transientTestHost
+	*fallbackHost
 	deviceWithErr func(ctx context.Context, id string) (assistantwire.Device, bool, error)
 }
 
@@ -21,7 +21,7 @@ func (h *deviceErrTestHost) DeviceWithErr(ctx context.Context, id string) (assis
 	if h.deviceWithErr != nil {
 		return h.deviceWithErr(ctx, id)
 	}
-	d, ok := h.transientTestHost.Device(ctx, id)
+	d, ok := h.fallbackHost.Device(ctx, id)
 	return d, ok, nil
 }
 
@@ -51,7 +51,9 @@ func TestPrepareRoutineFactsBudgetIsolatesDispatchContext(t *testing.T) {
 	routineFactsTimeout = 40 * time.Millisecond
 	t.Cleanup(func() { routineFactsTimeout = prevTimeout })
 
-	_, baseHost, _ := newTransientHarness(t, "morning", context.Background())
+	runCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	_, fh := newFallbackHarness(t, false, runCtx)
 	var factsDeadlineOK bool
 	var factsCtxErr error
 	brief := blockingBriefing{
@@ -63,24 +65,17 @@ func TestPrepareRoutineFactsBudgetIsolatesDispatchContext(t *testing.T) {
 			return false
 		},
 	}
-	c := NewWithFeatures(baseHost, brief, nil, baseHost.PushRoutine)
+	c := NewWithFeatures(fh, brief, nil, fh.PushRoutine)
 	c.sched.Loaded = true
 	c.setTransientRandForTest(func(int64) int64 { return 0 })
 
 	now := time.Date(2026, 12, 10, 9, 0, 0, 0, time.UTC)
-	task := Task{
-		ID:                 "morning",
-		Title:              "Morning Briefing",
-		Prompt:             "Send morning summary",
-		Repeat:             RepeatDaily,
-		Time:               "09:00",
-		Enabled:            true,
-		Facts:              true,
-		ExecutionMachineID: "mac",
-	}
+	task := fallbackTask(now)
+	task.Facts = true
+	task.RunSessionID, task.RunLauncher = "", ""
 	c.sched.Tasks = []Task{task}
 
-	dispatch := &scheduledDispatchTracker{ctx: context.Background()}
+	dispatch := &scheduledDispatchTracker{ctx: runCtx}
 	res := c.runTaskOnce(task, now, now, false, false, 0, dispatch)
 	if !factsDeadlineOK {
 		t.Fatal("prepareRoutineFacts did not enforce an isolated timeout budget")
@@ -97,14 +92,12 @@ func TestPrepareRoutineFactsBudgetIsolatesDispatchContext(t *testing.T) {
 }
 
 func TestTaskExecutionDeviceQueryErrorsAreTransientNotOffline(t *testing.T) {
-	_, baseHost, _ := newTransientHarness(t, "morning", context.Background())
-	task := Task{
-		ID:                 "morning",
-		Title:              "Morning Briefing",
-		Repeat:             RepeatDaily,
-		Enabled:            true,
-		ExecutionMachineID: "mac",
-	}
+	runCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	_, fh := newFallbackHarness(t, false, runCtx)
+	now := time.Date(2026, 12, 10, 9, 0, 0, 0, time.UTC)
+	task := fallbackTask(now)
+	task.RunSessionID, task.RunLauncher = "", ""
 
 	cases := []struct {
 		name          string
@@ -120,7 +113,7 @@ func TestTaskExecutionDeviceQueryErrorsAreTransientNotOffline(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			h := &deviceErrTestHost{
-				transientTestHost: baseHost,
+				fallbackHost: fh,
 				deviceWithErr: func(context.Context, string) (assistantwire.Device, bool, error) {
 					return assistantwire.Device{}, false, tc.queryErr
 				},
@@ -146,14 +139,12 @@ func TestTaskExecutionDeviceQueryErrorsAreTransientNotOffline(t *testing.T) {
 }
 
 func TestTaskExecutionGenuineOfflineOrMissingStillReturnsOffline(t *testing.T) {
-	_, baseHost, _ := newTransientHarness(t, "morning", context.Background())
-	task := Task{
-		ID:                 "morning",
-		Title:              "Morning Briefing",
-		Repeat:             RepeatDaily,
-		Enabled:            true,
-		ExecutionMachineID: "mac",
-	}
+	runCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	_, fh := newFallbackHarness(t, false, runCtx)
+	now := time.Date(2026, 12, 10, 9, 0, 0, 0, time.UTC)
+	task := fallbackTask(now)
+	task.RunSessionID, task.RunLauncher = "", ""
 
 	cases := []struct {
 		name string
@@ -167,7 +158,7 @@ func TestTaskExecutionGenuineOfflineOrMissingStillReturnsOffline(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			h := &deviceErrTestHost{
-				transientTestHost: baseHost,
+				fallbackHost: fh,
 				deviceWithErr: func(context.Context, string) (assistantwire.Device, bool, error) {
 					return tc.dev, tc.ok, nil
 				},
@@ -187,10 +178,12 @@ func TestTaskExecutionGenuineOfflineOrMissingStillReturnsOffline(t *testing.T) {
 }
 
 func TestRunTaskRetriesTransientDeviceLookupErrorThenSucceeds(t *testing.T) {
-	_, baseHost, _ := newTransientHarness(t, "morning", context.Background())
+	runCtx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	_, fh := newFallbackHarness(t, false, runCtx)
 	var attempts atomic.Int32
 	h := &deviceErrTestHost{
-		transientTestHost: baseHost,
+		fallbackHost: fh,
 		deviceWithErr: func(_ context.Context, id string) (assistantwire.Device, bool, error) {
 			if attempts.Add(1) == 1 {
 				return assistantwire.Device{}, false, context.DeadlineExceeded
@@ -204,16 +197,8 @@ func TestRunTaskRetriesTransientDeviceLookupErrorThenSucceeds(t *testing.T) {
 	c.SetTransientRetryPolicy(2, 0, time.Millisecond, 5*time.Millisecond, 0, 0)
 
 	now := time.Date(2026, 12, 10, 9, 0, 0, 0, time.UTC)
-	task := Task{
-		ID:                 "morning",
-		Title:              "Morning Briefing",
-		Prompt:             "Send morning summary",
-		Repeat:             RepeatDaily,
-		Time:               "09:00",
-		Enabled:            true,
-		ExecutionMachineID: "mac",
-		LastRun:            now,
-	}
+	task := fallbackTask(now)
+	task.RunSessionID, task.RunLauncher = "", ""
 	c.sched.Tasks = []Task{task}
 
 	sess, err := c.RunTask(task, now, now, false, false)

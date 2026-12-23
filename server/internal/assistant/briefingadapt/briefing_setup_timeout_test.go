@@ -42,12 +42,12 @@ func TestPrepareDegradesSetupOnTimeoutWithoutCancellingParent(t *testing.T) {
 			}
 		},
 	}
-	r := New(h.store, tasks, h.todos, h.inbox, h.kb, h.feed, h.prompts, h.schedule, h.delivery, h.resolve, h.logf)
+	r := New(testResolve, h.t.Logf, tasks, h.todos, h.inbox, h.later, h.dayRecap, h.schedule, h.feed, h.delivery, h.prompts)
 
 	parentCtx, cancelParent := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancelParent()
 
-	now := time.Date(2026, 12, 10, 9, 0, 0, 0, time.UTC)
+	now := time.Now().UTC()
 	task := modapi.BriefTaskInfo{ID: "morning", Label: "Morning Briefing", Facts: true}
 	text, skipped, prepared := r.Prepare(parentCtx, task, now, nil)
 
@@ -85,7 +85,7 @@ func TestPreparePreservesSetupWhenWithinBudget(t *testing.T) {
 	h.tasks.setup = want
 	r := newRunner(h)
 
-	now := time.Date(2026, 12, 10, 9, 0, 0, 0, time.UTC)
+	now := time.Now().UTC()
 	task := modapi.BriefTaskInfo{ID: "morning", Label: "Morning Briefing", Facts: true}
 	text, skipped, prepared := r.Prepare(t.Context(), task, now, nil)
 	if skipped || !prepared || text == "" {
