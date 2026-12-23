@@ -20,7 +20,7 @@ import { observePageThemeTokens, readPageThemeTokens, type ThemeSnapshot } from 
 import { openPanel } from "../lib/panel";
 import { Icon } from "./icons";
 import { FileGlyph } from "../views/session/files/file-glyph";
-import { ReplyStreaming } from "./ReplyBlocks";
+import { ReplyStreaming } from "./reply-streaming";
 
 const ALLOWED_HTML_MIMES = [
   "text/html",
