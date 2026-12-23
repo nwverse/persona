@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1154,25 +1153,33 @@ func TestAnswersWhileTheHoldEndsAreSafe(t *testing.T) {
 	}
 }
 
-// An answer that comes straight to the manager reads the question while a release changes it (run with -race).
+// Answers that come straight to the manager read the question while a release changes it (run with -race). Refused ones
+// change nothing, and the one that counts reaches the conversation.
 func TestActionDuringReleaseIsSafe(t *testing.T) {
-	for range 10 {
-		st := &heldRelease{DB: todoTestDB(t), reached: make(chan struct{}), resume: make(chan struct{})}
-		e := newRouteEnv(t, st, false)
-		ix, got := e.ask("server", "lead1", fmt.Sprintf(unclassifiedAsk, `"decision_scope":"internal",`, true))
-		var work sync.WaitGroup
-		work.Go(func() { e.s.askTick(time.Now().Add(askHoldFor + time.Second)) })
-		<-st.reached
-		answer := Action{Op: "answer", InteractionID: ix.ID, Answer: json.RawMessage(`{"answers":{"Which region?":"North"}}`)}
-		work.Go(func() { _, _ = e.s.Action(t.Context(), answer) })
-		close(st.resume)
-		work.Wait()
-		e.settle()
-		if text := e.returned(got); strings.Contains(text, "North") == slices.ContainsFunc(e.f.noticesTo("lead1"), func(n string) bool { return strings.Contains(n, "North") }) {
-			t.Fatalf("the answer was not told exactly once: the call got %q", text)
-		}
-		_ = e.s.resolve(ix.ID, proto.Resolution{Cancel: true}) // Action answered the question, not its card
+	e := newRouteEnv(t, todoTestDB(t), false)
+	ix, got := e.ask("server", "lead1", fmt.Sprintf(unclassifiedAsk, `"decision_scope":"internal",`, true))
+	act := func(body string) error {
+		_, err := e.s.Action(t.Context(), Action{Op: "answer", InteractionID: ix.ID, Answer: json.RawMessage(body)})
+		return err
 	}
+	var over atomic.Bool
+	var refused sync.WaitGroup
+	for range 8 {
+		refused.Go(func() {
+			for !over.Load() {
+				if err := act(`{"edited_text":"North"}`); !errors.Is(err, errInvalidEditedAnswer) {
+					t.Errorf("an edit of a question: %v", err)
+				}
+			}
+		})
+	}
+	e.s.askTick(time.Now().Add(askHoldFor + time.Second))
+	over.Store(true)
+	refused.Wait()
+	if text, err := e.returned(got), act(`{"answers":{"Which region?":"North"}}`); err != nil || !strings.Contains(text, "no longer holds this turn") {
+		t.Fatalf("answer: %v, the call got %q", err, text)
+	}
+	e.noticeWith("lead1", "North")
 }
 
 // The call has taken the answer off its channel and not yet dropped the question: a release in between must see that it
