@@ -9,6 +9,8 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bgjobwire"
 	"github.com/nwverse/persona/server/internal/connectorwire"
+	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/extension/hostpressure/pressurewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
 	"github.com/nwverse/persona/server/internal/knowledgeuihost"
@@ -171,6 +173,36 @@ func (h knowledgeUIHost) JobWake(source string) {
 	case h.c.kb.history.jobWake <- source:
 	default:
 	}
+}
+
+// hostPressureForeground reads generic runtime pressure indicators (foreground DB pool waiting/utilization,
+// cumulative saturation and lock-not-available counters, and active foreground KB requests) for the process's
+// host pressure sampler, which grades them for host.pressure and the local snapshot file (extension/hostpressure).
+func (c *Component) hostPressureForeground() pressurewire.Foreground {
+	out := pressurewire.Foreground{Active: c.kb.foregroundActive.Load()}
+	st := c.host.Store()
+	if st == nil {
+		return out
+	}
+	stats, ok := st.(interface{ PoolStats() db.PoolStatsReport })
+	if !ok {
+		return out
+	}
+	rep := stats.PoolStats()
+	out.DBSaturatedTotal = rep.SaturatedTotal
+	out.DBLockNotAvailableTotal = rep.LockNotAvailableTotal
+	for _, p := range rep.Pools {
+		if p.Role != db.PoolForeground.String() && p.Role != "" {
+			continue
+		}
+		out.DBWaiting += p.Waiting
+		if p.MaxConns > 0 {
+			if util := int(p.Acquired * 100 / p.MaxConns); util > out.DBUtilizationPercent {
+				out.DBUtilizationPercent = util
+			}
+		}
+	}
+	return out
 }
 func (c *Component) JobWakes() <-chan string { return c.kb.history.jobWake }
 func (c *Component) JobSnapshots(ctx context.Context) []bgjobwire.JobSnapshot {

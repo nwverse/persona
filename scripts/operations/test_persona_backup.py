@@ -94,6 +94,7 @@ class ExcludePatternTests(unittest.TestCase):
         lines = pb.exclude_patterns(home, [kb])
         self.assertIn("/h/.persona/bin", lines)
         self.assertIn("/h/.persona/*.log", lines)
+        self.assertIn("/h/.persona/.heavy-disk-pressure.json*", lines)
         self.assertIn("/h/.persona/managers/*/cache", lines)
         self.assertIn("/srv/kb/.search", lines)
         self.assertIn("/srv/kb/recordings/*/attachments/audio", lines)
