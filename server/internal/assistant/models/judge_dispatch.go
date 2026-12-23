@@ -85,7 +85,7 @@ func (s *Component) dispatchQuestion(ctx context.Context, system, proposed strin
 func (s *Component) answersFor(ctx context.Context, binding assistantwire.ModelBinding, cfg ai.Config) bool {
 	own, err := s.ApiConfig(ctx, binding)
 	return err == nil && own.Model == cfg.Model && own.API == cfg.API && own.BaseURL == cfg.BaseURL &&
-		own.RunLauncher == cfg.RunLauncher && own.ViaMachine == cfg.ViaMachine
+		own.RunLauncher == cfg.RunLauncher && own.ViaMachine == cfg.ViaMachine && own.ReasoningEffort == cfg.ReasoningEffort
 }
 
 // JudgeDispatch keeps resolution inside the existing end-to-end deadline. The same question within dispatchAnswerFor
