@@ -38,9 +38,13 @@ func readForeground() (pressurewire.Foreground, bool) {
 // sources are where a Sampler reads. The zero value reads nothing; localSources reads this process and machine.
 type sources struct {
 	foreground func() (pressurewire.Foreground, bool)
-	readFile   func(string) ([]byte, error) // /proc/pressure/{io,cpu} and /proc/loadavg
 	cpus       int
-	memory     func() (live, limit uint64) // the live heap and the soft memory limit in bytes (limit 0: none)
+
+	// readFile reads /proc/pressure/{io,cpu} and /proc/loadavg.
+	readFile func(string) ([]byte, error)
+
+	// memory is the live heap and the soft memory limit in bytes (limit 0: none).
+	memory func() (live, limit uint64)
 }
 
 // localSources reads the registered foreground provider, Linux procfs (missing files read as zero elsewhere) and
@@ -110,8 +114,9 @@ func (s *Sampler) Current(now time.Time) pressurewire.Snapshot {
 	return s.last
 }
 
+// reading is one sample's readings (snap's tier and time are not set yet) and the pool's cumulative counters.
 type reading struct {
-	snap                pressurewire.Snapshot // the readings only
+	snap                pressurewire.Snapshot
 	fgKnown             bool
 	satTotal, lockTotal int64
 }
