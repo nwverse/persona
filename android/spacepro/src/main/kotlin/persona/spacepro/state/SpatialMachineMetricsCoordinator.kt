@@ -494,6 +494,10 @@ internal class SpatialMachineMetricsCoordinator(
         historyJobsByMachine[machineId]
     }
 
+    internal fun activeDashboardOwnersCountForTest(): Int = synchronized(hubStorageLock) {
+        activeDashboardOwnersByOrderSeq.size
+    }
+
     /** Captures continuous machine ownership for a live dashboard telemetry fetch. Caller MUST hold [hubStorageLock]. */
     fun onBeginDashboardTelemetryLocked(dashboardOrderSeq: Long) {
         val owners = HashMap<String, String?>()
@@ -510,10 +514,16 @@ internal class SpatialMachineMetricsCoordinator(
 
     /**
      * Returns true iff [machineId] remained continuously present under the same manager owner from dashboard
-     * request start through completion (or when called from a standalone non-live test snapshot).
+     * request start through completion. When [requireTracked] is true (live production parity fetches), missing
+     * tracking entries fail closed rather than falling back to acceptance.
      */
-    fun isDashboardMachineOwnerContinuousLocked(machineId: String, dashboardOrderSeq: Long): Boolean {
-        val tracked = activeDashboardOwnersByOrderSeq[dashboardOrderSeq] ?: return true
+    fun isDashboardMachineOwnerContinuousLocked(
+        machineId: String,
+        dashboardOrderSeq: Long,
+        requireTracked: Boolean = false,
+    ): Boolean {
+        val tracked = activeDashboardOwnersByOrderSeq[dashboardOrderSeq]
+            ?: return !requireTracked
         val live = state.value.deduplicatedMachines.firstOrNull { it.id == machineId } ?: return false
         val liveOwner = SpatialMachineManagementModel.normalizeManagerOwner(live.manager)
         return machineId in tracked && tracked[machineId] == liveOwner
@@ -613,7 +623,10 @@ internal class SpatialMachineMetricsCoordinator(
             pendingEmptyHourClearOrderSeqByMachine.remove(mid)
             pendingOmissionOrderSeqByMachine.remove(mid)
         }
-        onResetDashboardMetricsCacheLocked()
+        // Do NOT wipe HttpMachineMetricsApi.Cache globally here: resetting the shared multi-manager fallback cache
+        // on one machine's removal/reassignment would drop healthy other managers' cached snapshots and could make
+        // a subsequent partial 503 dashboard look membership-authoritative. Stale/reassigned machines' already-seen
+        // cached instances remain fenced by SpatialParityCoordinator.seenDashboardInstancesByMachine identity tracking.
         return TelemetryReconcileDelta(staleIds = staleIds)
     }
 
@@ -681,6 +694,32 @@ internal class SpatialMachineMetricsCoordinator(
     fun hasNewerInFlightHourHistoryForMachineLocked(machineId: String, dashboardOrderSeq: Long): Boolean =
         (historyOrderSeqByMachine[machineId] ?: 0L) > dashboardOrderSeq &&
             historyRangeByMachine[machineId] == MetricRange.Hour
+
+    /**
+     * Clears history state & watermarks on a deferred global `MetricsUnavailable` without wiping ownership
+     * tracking snapshots for any newer still-active dashboard requests (`orderSeq > unsupportedOrderSeq`).
+     */
+    private fun clearHistoryForDeferredUnsupportedLocked(unsupportedOrderSeq: Long) {
+        nextHistorySeq += 1L
+        historyJobsByMachine.values.forEach { it.cancel() }
+        historyJobsByMachine.clear()
+        historyInFlightSeqByMachine.clear()
+        historySeqByMachine.clear()
+        historyOrderSeqByMachine.clear()
+        historyRangeByMachine.clear()
+        historyOwnerByMachine.clear()
+        telemetryOwnerByMachine.clear()
+        activeDashboardOwnersByOrderSeq.keys.removeAll { it <= unsupportedOrderSeq }
+        latestAppliedHourOrderSeqByMachine.clear()
+        latestAppliedSampleOrderSeqByMachine.clear()
+        latestAppliedUsageOrderSeqByMachine.clear()
+        latestAppliedPresenceOrderSeqByMachine.clear()
+        pendingEmptyHourClearOrderSeqByMachine.clear()
+        pendingOmissionOrderSeqByMachine.clear()
+        visibleHistoryConsumersByMachine.clear()
+        latestAnySuccessTelemetryOrderSeq = 0L
+        pendingGlobalUnsupportedOrderSeq = null
+    }
 
     /** Cancels all active history loads and invalidates per-machine sequence tracking. Caller MUST hold [hubStorageLock]. */
     fun clearLocked() {
@@ -1139,9 +1178,9 @@ internal class SpatialMachineMetricsCoordinator(
                     applyDeferredGlobalUnsupported = deferredGlobalSeq != null &&
                         deferredGlobalSeq >= latestAnySuccessTelemetryOrderSeq &&
                         historyOrderSeqByMachine.values.none { it > deferredGlobalSeq }
-                    if (applyDeferredGlobalUnsupported) {
+                    if (applyDeferredGlobalUnsupported && deferredGlobalSeq != null) {
                         onResetDashboardMetricsCacheLocked()
-                        clearLocked()
+                        clearHistoryForDeferredUnsupportedLocked(deferredGlobalSeq)
                     } else {
                         val deferredOmissionSeq = pendingOmissionOrderSeqByMachine.remove(cleanId)
                         applyDeferredOmission = deferredOmissionSeq != null &&

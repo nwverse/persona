@@ -67,7 +67,7 @@ internal class SpatialParityCoordinator(
     private val onNextTelemetryOrderSeqLocked: () -> Long = { 0L },
     private val onBeginDashboardTelemetryLocked: (dashboardOrderSeq: Long) -> Unit = {},
     private val onFinishDashboardTelemetryLocked: (dashboardOrderSeq: Long) -> Unit = {},
-    private val onIsDashboardMachineOwnerContinuousLocked: (machineId: String, dashboardOrderSeq: Long) -> Boolean = { _, _ -> true },
+    private val onIsDashboardMachineOwnerContinuousLocked: (machineId: String, dashboardOrderSeq: Long, requireTracked: Boolean) -> Boolean = { _, _, _ -> true },
     private val onRecordTelemetryOwnersLocked: (machineIds: Set<String>) -> Unit = {},
     private val onCanApplyGlobalMetricsUnsupportedLocked: (dashboardOrderSeq: Long) -> Boolean = { true },
     private val onDeferGlobalMetricsUnsupportedLocked: (dashboardOrderSeq: Long) -> Unit = {},
@@ -778,6 +778,7 @@ internal class SpatialParityCoordinator(
                         fullMetrics = fullMetrics,
                         freshlyDecodedIds = freshlyDecodedIds,
                         metricsUnsupported = metricsUnsupported,
+                        requireTrackedOwners = true,
                     )
                     if (canPublishExtensionsRows && legacyConfirmedNoConcrete && extensionsListing != null) {
                         onLegacyExtensionsSyncedLocked(hubGen, extensionsListing.extensions, extensionsListingObsSeq)
@@ -812,6 +813,11 @@ internal class SpatialParityCoordinator(
                 }
             }
         }
+        job.invokeOnCompletion {
+            synchronized(hubStorageLock) {
+                onFinishDashboardTelemetryLocked(dashboardOrderSeq)
+            }
+        }
         val shouldStart = synchronized(hubStorageLock) {
             if (currentGenLocked() == hubGen &&
                 activeLiveConnectionLocked() === connection &&
@@ -823,6 +829,7 @@ internal class SpatialParityCoordinator(
                 if (paritySyncInFlightSeq == seq) {
                     paritySyncInFlightSeq = null
                 }
+                onFinishDashboardTelemetryLocked(dashboardOrderSeq)
                 job.cancel()
                 false
             }
@@ -855,10 +862,11 @@ internal class SpatialParityCoordinator(
         fullMetrics: Map<String, persona.core.contracts.MachineMetrics>? = null,
         freshlyDecodedIds: Set<String>? = null,
         metricsUnsupported: Boolean = false,
+        requireTrackedOwners: Boolean = false,
     ) {
         metricsCacheForHubLocked(hubGen)
         val filteredFullMetrics = fullMetrics?.filterKeys { id ->
-            onIsDashboardMachineOwnerContinuousLocked(id, dashboardOrderSeq)
+            onIsDashboardMachineOwnerContinuousLocked(id, dashboardOrderSeq, requireTrackedOwners)
         }
         val droppedMetricsForOwnership = fullMetrics != null && filteredFullMetrics != null &&
             filteredFullMetrics.size != fullMetrics.size

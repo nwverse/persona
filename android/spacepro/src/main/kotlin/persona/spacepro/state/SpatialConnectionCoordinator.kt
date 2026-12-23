@@ -1873,6 +1873,7 @@ internal class SpatialConnectionCoordinator(
         mainAssistantId: String? = null,
         expectedSnapshotSeq: Long? = null,
         sourceSocketGen: Long? = null,
+        snapshotStartRosterSeq: Long? = null,
     ): SnapshotReconcileResult {
         val isRevokedLive = (state.value.workspaceMode as? WorkspaceMode.Live)?.connectionState == ConnectionState.Revoked ||
             runtime.activeLiveConnection?.state?.value == ConnectionState.Revoked
@@ -1915,6 +1916,8 @@ internal class SpatialConnectionCoordinator(
                 curState = state.value,
                 machines = machines,
                 sourceSocketGen = sourceSocketGen,
+                isFromEventStream = false,
+                snapshotStartRosterSeq = snapshotStartRosterSeq,
             )
         } else {
             null
@@ -2130,6 +2133,7 @@ internal class SpatialConnectionCoordinator(
                 mainAssistantId = mainAssistantId,
                 expectedSnapshotSeq = fetchSnapshotSeq,
                 sourceSocketGen = startMachinesSocketGen,
+                snapshotStartRosterSeq = startRosterAuthoritySeq,
             )
             if (!result.applied) return false
             // R31-P2-13 / R37-P2-15: Record per-session full-snapshot coverage ONLY for sessions actually converged in

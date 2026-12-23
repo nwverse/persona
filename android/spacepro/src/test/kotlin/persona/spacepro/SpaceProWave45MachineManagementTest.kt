@@ -2655,4 +2655,232 @@ class SpaceProWave45MachineManagementTest {
         assertNull("Matching cancel token B must dismiss prompt B", h6.state.value.machineManagement.removePrompt)
         assertEquals(0, h6.coordinator.trackedBookkeepingSizeForTest())
     }
+
+    @Test
+    fun round13Hardening_provenanceInvalidationRetryDeployErrorPreDispatchReconnectTelemetryIsolationAndLazyParityCleanup() = runBlocking {
+        val m1A = testMachine("m1", name = "Node Alpha", online = true, manager = "manager-a")
+        val m1B = testMachine("m1", name = "Node Alpha", online = true, manager = "manager-b")
+        val m2B = testMachine("m2", name = "Node Beta", online = true, manager = "manager-b")
+
+        // 1) Round 13 P1-1: Unproven roster (delayed Socket 1 MachinesEvent before Socket 2 FIFO Hello OR HTTP snapshot without current gen)
+        // MUST NEVER inherit Socket 2's fresh destructive authority!
+        val h1 = Harness(
+            SpatialUiState(
+                workspaceMode = WorkspaceMode.Live("hub-1", "http://127.0.0.1:18499", ConnectionState.Online),
+                hubFeatures = setOf("machine_remove"),
+                machines = listOf(m1B),
+                machineManagement = SpatialMachineManagementState(hubGeneration = 60L),
+            ),
+        )
+        assertTrue(h1.state.value.machineManagement.liveRemovalAuthorized)
+        h1.coordinator.openRemoveConfirm("m1", expectedHubGen = 60L, expectedManagerOwner = "manager-b")
+        assertNotNull(h1.state.value.machineManagement.removePrompt)
+        // Simulate an event-stream roster update arriving before current-socket FIFO Hello (isFromEventStream = true, eventStreamHelloSocketGen == null)
+        synchronized(h1.lock) {
+            h1.state.value = h1.state.value.copy(machines = listOf(m1A))
+            h1.coordinator.onMachinesUpdatedLocked(60L, listOf(m1A), sourceSocketGen = null, isFromEventStream = true)
+        }
+        assertFalse("Unproven pre-Hello event roster must revoke liveRemovalAuthorized", h1.state.value.machineManagement.liveRemovalAuthorized)
+        assertNull("Unproven roster must clear open removePrompt", h1.state.value.machineManagement.removePrompt)
+        h1.coordinator.openRemoveConfirm("m1", expectedHubGen = 60L, expectedManagerOwner = "manager-a")
+        assertNull("Must not open remove confirm against unproven roster", h1.state.value.machineManagement.removePrompt)
+        // Re-establish freshness on socket gen 1, then verify an HTTP snapshot with sourceSocketGen=null does NOT inherit eventStreamHelloSocketGen!
+        synchronized(h1.lock) {
+            h1.coordinator.onEventStreamHelloDeliveredLocked(60L, null, 1L)
+            h1.coordinator.onMachinesUpdatedLocked(60L, listOf(m1B), sourceSocketGen = 1L, isFromEventStream = false)
+        }
+        assertTrue(h1.state.value.machineManagement.liveRemovalAuthorized)
+        synchronized(h1.lock) {
+            h1.coordinator.onMachinesUpdatedLocked(60L, listOf(m1A), sourceSocketGen = null, isFromEventStream = false)
+        }
+        assertFalse("HTTP snapshot with unknown socket gen must NOT inherit event-stream Hello provenance", h1.state.value.machineManagement.liveRemovalAuthorized)
+
+        // 2) Round 13 P2-4: Retrying a failed deployment whose prior deployError is still on the machine still reconciles timeout -> DeployStarted -> DeployCompleted!
+        val mFailedPrior = m1A.copy(deploying = false, deployError = "previous package timeout")
+        val h2 = Harness(
+            SpatialUiState(
+                workspaceMode = WorkspaceMode.Live("hub-1", "http://127.0.0.1:18499", ConnectionState.Online),
+                machines = listOf(mFailedPrior),
+                machineManagement = SpatialMachineManagementState(hubGeneration = 61L),
+            ),
+        )
+        h2.wire.deployHandler = { throw HubFailure(HubError.Timeout, detail = "read timed out") }
+        h2.coordinator.deployMachine("m1", expectedHubGen = 61L, expectedManagerOwner = "manager-a")
+        timed { h2.coordinator.awaitActiveJobsForTest() }
+        assertTrue(
+            "Timeout during retry of prior failed deploy must keep deployAmbiguousFailure=true",
+            h2.state.value.machineManagement.forMachine("m1").deployAmbiguousFailure,
+        )
+        assertEquals(SpatialMachineErrorKind.Offline, h2.state.value.machineManagement.forMachine("m1").feedback?.errorKind)
+        h2.applyAuthoritativeRosterLocked(listOf(mFailedPrior.copy(deploying = true, deployPhase = "transferring", deployError = null)))
+        assertEquals(SpatialMachineNoticeKind.DeployStarted, h2.state.value.machineManagement.forMachine("m1").feedback?.noticeKind)
+        h2.applyAuthoritativeRosterLocked(listOf(mFailedPrior.copy(deploying = false, deployPhase = null, deployError = null)))
+        assertEquals(SpatialMachineNoticeKind.DeployCompleted, h2.state.value.machineManagement.forMachine("m1").feedback?.noticeKind)
+
+        // 3) Round 13 P2-5: Pre-dispatch HTTP snapshot containing online=false CANNOT manufacture post-dispatch reconnect evidence!
+        val ctrlRec = SpatialAppController()
+        val recWire = FakeWire()
+        val recEntered = CompletableDeferred<Unit>()
+        val releaseRec = CompletableDeferred<Unit>()
+        recWire.reconnectHandler = {
+            recEntered.complete(Unit)
+            timed { releaseRec.await() }
+        }
+        ctrlRec.machineManagementWireOverrideForTest = recWire
+        ctrlRec.mutateStateForTest {
+            it.copy(
+                workspaceMode = WorkspaceMode.Live("hub-1", "http://127.0.0.1:18499", ConnectionState.Online),
+                machines = listOf(m1A),
+            )
+        }
+        val recHubGen = ctrlRec.state.value.machineManagement.hubGeneration
+        val preReconnectRosterSeq = ctrlRec.currentMachinesRosterAuthoritySeqForTest()
+        ctrlRec.reconnectMachine("m1", expectedHubGen = recHubGen, expectedManagerOwner = "manager-a")
+        timed { recEntered.await() }
+        // Deliver pre-dispatch HTTP snapshot carrying offline m1A -> MUST be rejected by roster authority fencing!
+        ctrlRec.reconcileLiveSnapshotForTest(
+            machines = listOf(m1A.copy(online = false)),
+            startRosterAuthoritySeq = preReconnectRosterSeq,
+        )
+        assertTrue("Pre-dispatch offline snapshot must not overwrite post-dispatch roster", ctrlRec.state.value.machines.first { it.id == "m1" }.online)
+        assertFalse("Pre-dispatch offline snapshot must not set reconnectObservedOffline", ctrlRec.state.value.machineManagement.forMachine("m1").reconnectObservedOffline)
+        releaseRec.complete(Unit)
+        ctrlRec.awaitMachineManagementJobsForTest()
+        assertEquals(
+            "Online computer reconnect must report Reconnecting (not Reconnected) when only pre-dispatch offline snapshot occurred",
+            SpatialMachineNoticeKind.Reconnecting,
+            ctrlRec.state.value.machineManagement.forMachine("m1").feedback?.noticeKind,
+        )
+
+        // 4) Round 13 P2-10: Going offline + deploying=true in the SAME roster update MUST STILL clear contradictory Reconnected!
+        val h4 = Harness(
+            SpatialUiState(
+                workspaceMode = WorkspaceMode.Live("hub-1", "http://127.0.0.1:18499", ConnectionState.Online),
+                machines = listOf(m1A),
+                machineManagement = SpatialMachineManagementState(
+                    hubGeneration = 64L,
+                    byMachine = mapOf(
+                        "m1" to persona.spacepro.state.SpatialMachineDetailManagementState(
+                            observedManagerOwner = "manager-a",
+                            ownerTracked = true,
+                            observedOnline = true,
+                            feedback = persona.spacepro.state.SpatialMachineFeedback(noticeKind = SpatialMachineNoticeKind.Reconnected),
+                        ),
+                    ),
+                ),
+            ),
+        )
+        h4.applyAuthoritativeRosterLocked(listOf(m1A.copy(online = false, deploying = true, deployPhase = "transferring")))
+        assertNull(
+            "Offline computer must never retain contradictory Reconnected notice even when deploy starts in the same roster update",
+            h4.state.value.machineManagement.forMachine("m1").feedback,
+        )
+        assertTrue(h4.state.value.machineManagement.forMachine("m1").deployObservedActive)
+
+        // 5) Round 13 P2-2, P2-9, P2-11: Untracked live dashboard fails closed, removing m1A preserves m2B telemetry,
+        // and superseding/cancelled lazy parity jobs leak ZERO activeDashboardOwnersByOrderSeq entries!
+        val ctrlPar = SpatialAppController()
+        val liveConn = persona.core.hub.OkHttpHubConnection(
+            config = persona.core.hub.HubConnectionConfig(
+                hubId = "hub-1",
+                fingerprint = null,
+                token = "tok",
+                endpoints = emptyList(),
+                version = "test",
+            ),
+            initialNetwork = persona.core.hub.HubNetwork(id = "test"),
+            connectOnCreation = false,
+        )
+        try {
+            ctrlPar.mutateStateForTest {
+                it.copy(
+                    workspaceMode = WorkspaceMode.Live("hub-1", "http://127.0.0.1:18499", ConnectionState.Online),
+                    machines = listOf(m1A, m2B),
+                )
+            }
+            val parHubGen = ctrlPar.state.value.machineManagement.hubGeneration
+            // P2-2: requireTrackedOwners=true MUST reject an untracked dashboardOrderSeq (e.g. after clearLocked)!
+            val untrackedSeq = ctrlPar.startDashboardMetricsOrderSeqForTest()
+            synchronized(ctrlPar.runtimeForTest().hubStorageLock) {
+                ctrlPar.parityCoordinatorForTest().applyParityResultLocked(
+                    hubGen = parHubGen,
+                    dashboardOrderSeq = untrackedSeq,
+                    fullMetrics = mapOf(
+                        "m1" to persona.core.contracts.MachineMetrics(
+                            machineId = "m1",
+                            latest = persona.core.contracts.MetricSample(t = 1_700_000_000L, cpu = 77.0),
+                        ),
+                    ),
+                    requireTrackedOwners = true,
+                )
+            }
+            assertNull("Untracked production dashboard must fail closed", ctrlPar.state.value.hubParity.machineMetrics["m1"])
+
+            // P2-9: Removing m1A drops m1A's telemetry while leaving unrelated m2B's telemetry intact!
+            val seqBoth = ctrlPar.startDashboardMetricsOrderSeqForTest()
+            ctrlPar.applyDashboardMetricsForTest(
+                fullMetrics = mapOf(
+                    "m1" to persona.core.contracts.MachineMetrics(
+                        machineId = "m1",
+                        latest = persona.core.contracts.MetricSample(t = 1_700_000_010L, cpu = 31.0),
+                    ),
+                    "m2" to persona.core.contracts.MachineMetrics(
+                        machineId = "m2",
+                        latest = persona.core.contracts.MetricSample(t = 1_700_000_010L, cpu = 52.0),
+                    ),
+                ),
+                dashboardOrderSeq = seqBoth,
+            )
+            assertNotNull(ctrlPar.state.value.hubParity.machineMetrics["m1"])
+            assertNotNull(ctrlPar.state.value.hubParity.machineMetrics["m2"])
+            ctrlPar.applyServerEventForTest(MachinesEvent(listOf(m2B)))
+            assertNull("Removed m1A telemetry must be pruned", ctrlPar.state.value.hubParity.machineMetrics["m1"])
+            assertNotNull("Unrelated m2B telemetry must survive m1A removal", ctrlPar.state.value.hubParity.machineMetrics["m2"])
+
+            // P2-11: Overlapping/cancelled lazy parity jobs clean up ALL activeDashboardOwnersByOrderSeq entries via invokeOnCompletion!
+            val gate1 = CompletableDeferred<Unit>()
+            val release1 = CompletableDeferred<Unit>()
+            val parityCoord = ctrlPar.parityCoordinatorForTest()
+            parityCoord.liveManagersProbeOverrideForTest = {
+                persona.spacepro.state.SpatialParityCoordinator.LiveManagersProbeOutcome(
+                    confirmed = true,
+                    defaultManagerOnline = true,
+                    defaultManagerId = "manager-b",
+                    liveManagerIds = setOf("manager-b"),
+                    onlineSinceById = mapOf("manager-b" to "2026-12-23T00:00:00Z"),
+                )
+            }
+            parityCoord.extensionsListingOverrideForTest = {
+                gate1.complete(Unit)
+                timed { release1.await() }
+                persona.core.contracts.api.ExtensionListing(extensions = emptyList())
+            }
+            synchronized(ctrlPar.runtimeForTest().hubStorageLock) {
+                ctrlPar.runtimeForTest().activeLiveConnection = liveConn
+            }
+            ctrlPar.refreshHubParity(automatic = false, expectedHubGen = parHubGen)
+            val job1 = ctrlPar.activeParitySyncJobForTest()!!
+            // Supersede immediately (cancelling job1 potentially before or during body execution)
+            ctrlPar.refreshHubParity(automatic = false, expectedHubGen = parHubGen)
+            val job2 = ctrlPar.activeParitySyncJobForTest()!!
+            ctrlPar.refreshHubParity(automatic = false, expectedHubGen = parHubGen)
+            val job3 = ctrlPar.activeParitySyncJobForTest()!!
+            release1.complete(Unit)
+            timed { job1.join() }
+            timed { job2.join() }
+            timed { job3.join() }
+            assertEquals(
+                "Cancelled and completed lazy parity jobs must leak 0 dashboard owner snapshots",
+                0,
+                ctrlPar.activeDashboardOwnersCountForTest(),
+            )
+        } finally {
+            ctrlPar.parityCoordinatorForTest().liveManagersProbeOverrideForTest = null
+            ctrlPar.parityCoordinatorForTest().extensionsListingOverrideForTest = null
+            synchronized(ctrlPar.runtimeForTest().hubStorageLock) {
+                ctrlPar.runtimeForTest().activeLiveConnection = null
+            }
+            liveConn.close()
+        }
+    }
 }

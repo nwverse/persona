@@ -364,6 +364,19 @@ internal class SpatialMachineManagementCoordinator(
         }
     }
 
+    /**
+     * Returns true iff the FIFO event stream has already delivered [Hello] for the active socket's
+     * current generation, proving subsequent `MachinesEvent` frames originate from the current socket.
+     */
+    fun isEventStreamHelloCurrentForSocketLocked(
+        expectedHubGen: Long,
+        conn: OkHttpHubConnection?,
+    ): Boolean {
+        if (currentGenLocked() != expectedHubGen || activeLiveConnectionLocked() !== conn || isDemoLocked()) return false
+        val liveGen = currentLiveSocketGenerationLocked() ?: return false
+        return eventStreamHelloSocketGen == liveGen
+    }
+
     internal data class ConnectionStateTransition(
         val clearRemovePrompt: Boolean,
         val liveRemovalAuthorized: Boolean,
@@ -573,18 +586,33 @@ internal class SpatialMachineManagementCoordinator(
         val observedActive: Boolean,
         val observedCompleted: Boolean,
         val ambiguousFailure: Boolean,
+        val baselineError: String?,
         val feedback: SpatialMachineFeedback?,
+        val updateFeedback: Boolean,
     )
 
     internal data class ReconnectStateUpdate(
         val observedOffline: Boolean,
+        val dispatchRosterSeq: Long,
         val feedback: SpatialMachineFeedback?,
+        val updateFeedback: Boolean,
     )
+
+    private fun isNewDeployFailure(
+        live: Machine,
+        row: SpatialMachineDetailManagementState,
+    ): Boolean {
+        if (live.deploying || live.deployError.isNullOrBlank()) return false
+        return row.deployObservedActive ||
+            row.deployBaselineError == null ||
+            live.deployError != row.deployBaselineError
+    }
 
     /** Immutable pure delta produced by [prepareMachinesReconcileLocked] and applied inside a single atomic `state.update`. */
     internal data class MachinesReconcileDelta(
         val noOp: Boolean = false,
         val liveRemovalAuthorizedUpdate: Boolean? = null,
+        val clearAllRemovingFlags: Boolean = false,
         val staleStateIds: Set<String> = emptySet(),
         val clearRename: Boolean = false,
         val clearRemove: Boolean = false,
@@ -617,6 +645,8 @@ internal class SpatialMachineManagementCoordinator(
         curState: SpatialUiState,
         machines: List<Machine>,
         sourceSocketGen: Long? = null,
+        isFromEventStream: Boolean = false,
+        snapshotStartRosterSeq: Long? = null,
     ): MachinesReconcileDelta {
         if (currentGenLocked() != expectedHubGen) return MachinesReconcileDelta(noOp = true)
         val liveById = LinkedHashMap<String, Machine>(machines.size)
@@ -624,14 +654,21 @@ internal class SpatialMachineManagementCoordinator(
         val liveIds = liveById.keys
         val mm = curState.machineManagement
 
+        var invalidatedRemovalForUnprovenRoster = false
         val liveRemovalAuthorizedUpdate: Boolean? = if (!isDemoLocked()) {
             val currentLiveSockGen = currentLiveSocketGenerationLocked()
-            val resolvedSourceSockGen = sourceSocketGen ?: eventStreamHelloSocketGen
+            // Strictly distinguish FIFO socket events (bound to eventStreamHelloSocketGen) from HTTP
+            // snapshots (bound to explicit sourceSocketGen): an unattributed or old-socket roster
+            // invalidates fresh destructive authority rather than inheriting a prior socket's freshness.
+            val resolvedSourceSockGen = if (isFromEventStream) eventStreamHelloSocketGen else sourceSocketGen
             if (resolvedSourceSockGen != null &&
                 resolvedSourceSockGen == readySocketGen &&
                 currentLiveSockGen == resolvedSourceSockGen
             ) {
                 freshRosterSocketGen = resolvedSourceSockGen
+            } else {
+                freshRosterSocketGen = null
+                invalidatedRemovalForUnprovenRoster = invalidateRemovalConsentLocked()
             }
             val nextAuth = isLiveOnlineLocked() &&
                 currentLiveSockGen != null &&
@@ -698,8 +735,10 @@ internal class SpatialMachineManagementCoordinator(
         val removePromptTarget = mm.removePrompt
         val removeTargetLive = removePromptTarget?.let { liveById[it.machineId] }
         val eventConfirmedDispatchedRemove = dispatchedRemoveTarget != null && dispatchedRemoveTarget!!.first !in liveIds
-        val clearRemove = removePromptTarget != null && (
-            removeTargetLive == null || !matchesRemoveTarget(removeTargetLive, removePromptTarget)
+        val clearRemove = invalidatedRemovalForUnprovenRoster || (
+            removePromptTarget != null && (
+                removeTargetLive == null || !matchesRemoveTarget(removeTargetLive, removePromptTarget)
+                )
             )
         if (clearRemove || eventConfirmedDispatchedRemove) {
             removeJob?.cancel(); removeJob = null; activeRemoveReqId = null; dispatchedRemoveTarget = null; removeConfirmSeq++
@@ -821,18 +860,17 @@ internal class SpatialMachineManagementCoordinator(
             }
             val kind = row.feedback?.noticeKind
             val deployDispatchedForMid = mid in dispatchedDeployMachines
-            if (live.deploying && (!row.deployObservedActive || row.deployObservedCompleted || row.deployAmbiguousFailure)) {
+            val newDeployFail = isNewDeployFailure(live, row)
+            if (live.deploying && (!row.deployObservedActive || row.deployObservedCompleted || row.deployAmbiguousFailure || row.deployBaselineError != null)) {
                 if (!row.deploying || deployDispatchedForMid) {
-                    val nextFeedback = if (row.deployAmbiguousFailure) {
-                        SpatialMachineFeedback(noticeKind = SpatialMachineNoticeKind.DeployStarted)
-                    } else {
-                        row.feedback
-                    }
+                    val upgradedFeedback = row.deployAmbiguousFailure
                     deployStateUpdates[mid] = DeployStateUpdate(
                         observedActive = true,
                         observedCompleted = false,
                         ambiguousFailure = false,
-                        feedback = nextFeedback,
+                        baselineError = null,
+                        feedback = if (upgradedFeedback) SpatialMachineFeedback(noticeKind = SpatialMachineNoticeKind.DeployStarted) else row.feedback,
+                        updateFeedback = upgradedFeedback,
                     )
                 }
             } else if (!live.deploying && row.deployObservedActive) {
@@ -842,7 +880,9 @@ internal class SpatialMachineManagementCoordinator(
                         observedActive = false,
                         observedCompleted = true,
                         ambiguousFailure = false,
+                        baselineError = null,
                         feedback = row.feedback,
+                        updateFeedback = false,
                     )
                 } else {
                     val nextFeedback = when {
@@ -859,44 +899,85 @@ internal class SpatialMachineManagementCoordinator(
                         observedActive = false,
                         observedCompleted = false,
                         ambiguousFailure = false,
+                        baselineError = null,
                         feedback = nextFeedback,
+                        updateFeedback = nextFeedback != row.feedback,
                     )
                 }
-            } else if (!live.deploying && !live.deployError.isNullOrBlank() && (row.deployObservedCompleted || row.deployAmbiguousFailure)) {
+            } else if (!live.deploying && newDeployFail && (row.deployObservedCompleted || row.deployAmbiguousFailure)) {
                 deployStateUpdates[mid] = DeployStateUpdate(
                     observedActive = false,
                     observedCompleted = false,
                     ambiguousFailure = false,
+                    baselineError = null,
                     feedback = null,
+                    updateFeedback = true,
+                )
+            } else if (!live.deploying && live.deployError.isNullOrBlank() && row.deployBaselineError != null) {
+                deployStateUpdates[mid] = DeployStateUpdate(
+                    observedActive = row.deployObservedActive,
+                    observedCompleted = row.deployObservedCompleted,
+                    ambiguousFailure = row.deployAmbiguousFailure,
+                    baselineError = null,
+                    feedback = row.feedback,
+                    updateFeedback = false,
                 )
             }
             val reconnectDispatchedForMid = mid in dispatchedReconnectMachines
-            if (reconnectDispatchedForMid || kind == SpatialMachineNoticeKind.Reconnecting) {
+            val snapshotPredatesReconnect = snapshotStartRosterSeq != null &&
+                row.reconnectDispatchRosterSeq > 0L &&
+                snapshotStartRosterSeq < row.reconnectDispatchRosterSeq
+            if (!snapshotPredatesReconnect && (reconnectDispatchedForMid || kind == SpatialMachineNoticeKind.Reconnecting)) {
                 if (!live.online && !row.reconnectObservedOffline) {
                     reconnectStateUpdates[mid] = ReconnectStateUpdate(
                         observedOffline = true,
+                        dispatchRosterSeq = row.reconnectDispatchRosterSeq,
                         feedback = row.feedback,
+                        updateFeedback = false,
                     )
                 } else if (live.online && row.reconnectObservedOffline && !reconnectDispatchedForMid && kind == SpatialMachineNoticeKind.Reconnecting) {
                     reconnectStateUpdates[mid] = ReconnectStateUpdate(
                         observedOffline = false,
+                        dispatchRosterSeq = 0L,
                         feedback = SpatialMachineFeedback(noticeKind = SpatialMachineNoticeKind.Reconnected),
+                        updateFeedback = true,
                     )
                 }
             }
-            if (kind != null && mid !in deployStateUpdates && mid !in reconnectStateUpdates) {
-                val contradicted = (kind == SpatialMachineNoticeKind.Reconnecting && live.online && !live.error.isNullOrBlank()) ||
-                    (kind == SpatialMachineNoticeKind.Reconnected && !live.online) ||
-                    (kind == SpatialMachineNoticeKind.DeployStarted && !live.deploying && !live.deployError.isNullOrBlank()) ||
-                    (kind == SpatialMachineNoticeKind.DeployCompleted && !live.deploying && !live.deployError.isNullOrBlank()) ||
-                    (kind == SpatialMachineNoticeKind.HerdrStarted && !live.online)
+            // Evaluate notice contradiction against the FINAL computed feedback independently of unrelated deploy/reconnect updates!
+            val deployUpdate = deployStateUpdates[mid]
+            val reconnectUpdate = reconnectStateUpdates[mid]
+            val effectiveFeedback = when {
+                reconnectUpdate?.updateFeedback == true -> reconnectUpdate.feedback
+                deployUpdate?.updateFeedback == true -> deployUpdate.feedback
+                else -> row.feedback
+            }
+            val effectiveDeployRow = if (deployUpdate != null) {
+                row.copy(
+                    deployObservedActive = deployUpdate.observedActive,
+                    deployObservedCompleted = deployUpdate.observedCompleted,
+                    deployAmbiguousFailure = deployUpdate.ambiguousFailure,
+                    deployBaselineError = deployUpdate.baselineError,
+                )
+            } else {
+                row
+            }
+            val effectiveKind = effectiveFeedback?.noticeKind
+            if (effectiveKind != null) {
+                val contradicted = (effectiveKind == SpatialMachineNoticeKind.Reconnecting && live.online && !live.error.isNullOrBlank()) ||
+                    (effectiveKind == SpatialMachineNoticeKind.Reconnected && !live.online) ||
+                    (effectiveKind == SpatialMachineNoticeKind.DeployStarted && isNewDeployFailure(live, effectiveDeployRow)) ||
+                    (effectiveKind == SpatialMachineNoticeKind.DeployCompleted && !live.deploying && !live.deployError.isNullOrBlank()) ||
+                    (effectiveKind == SpatialMachineNoticeKind.HerdrStarted && !live.online)
                 if (contradicted) staleNoticeIds.add(mid)
             }
         }
         val resetRemovingId = removePromptTarget?.machineId?.takeIf {
             clearRemove && it in liveIds && it !in reassignedIds && mm.byMachine[it]?.removing == true
         }
+        val clearAllRemovingFlags = invalidatedRemovalForUnprovenRoster && mm.byMachine.values.any { it.removing }
         val hasChange = liveRemovalAuthorizedUpdate != null ||
+            clearAllRemovingFlags ||
             staleStateIds.isNotEmpty() ||
             clearRename ||
             clearRemove ||
@@ -918,6 +999,7 @@ internal class SpatialMachineManagementCoordinator(
         return MachinesReconcileDelta(
             noOp = false,
             liveRemovalAuthorizedUpdate = liveRemovalAuthorizedUpdate,
+            clearAllRemovingFlags = clearAllRemovingFlags,
             staleStateIds = staleStateIds,
             clearRename = clearRename,
             clearRemove = clearRemove,
@@ -949,6 +1031,9 @@ internal class SpatialMachineManagementCoordinator(
         if (delta.noOp) return current
         val curMm = current.machineManagement
         var nextBy = if (delta.staleStateIds.isEmpty()) curMm.byMachine else curMm.byMachine - delta.staleStateIds
+        if (delta.clearAllRemovingFlags) {
+            nextBy = nextBy.mapValues { (_, row) -> if (row.removing) row.copy(removing = false) else row }
+        }
         if (delta.resetRemovingId != null && delta.resetRemovingId in nextBy) {
             nextBy = nextBy + (delta.resetRemovingId to nextBy.getValue(delta.resetRemovingId).copy(removing = false))
         }
@@ -1011,7 +1096,8 @@ internal class SpatialMachineManagementCoordinator(
                         deployObservedActive = update.observedActive,
                         deployObservedCompleted = update.observedCompleted,
                         deployAmbiguousFailure = update.ambiguousFailure,
-                        feedback = update.feedback,
+                        deployBaselineError = update.baselineError,
+                        feedback = if (update.updateFeedback) update.feedback else row.feedback,
                     )
                     )
             }
@@ -1022,7 +1108,8 @@ internal class SpatialMachineManagementCoordinator(
                 nextBy = nextBy + (
                     mid to row.copy(
                         reconnectObservedOffline = update.observedOffline,
-                        feedback = update.feedback,
+                        reconnectDispatchRosterSeq = update.dispatchRosterSeq,
+                        feedback = if (update.updateFeedback) update.feedback else row.feedback,
                     )
                     )
             }
@@ -1030,7 +1117,7 @@ internal class SpatialMachineManagementCoordinator(
         if (delta.staleNoticeIds.isNotEmpty()) {
             for (mid in delta.staleNoticeIds) {
                 val row = nextBy[mid] ?: continue
-                nextBy = nextBy + (mid to row.copy(feedback = null, reconnectObservedOffline = false))
+                nextBy = nextBy + (mid to row.copy(feedback = null, reconnectObservedOffline = false, reconnectDispatchRosterSeq = 0L))
             }
         }
         val nextGlobalFeedback = when {
@@ -1074,8 +1161,17 @@ internal class SpatialMachineManagementCoordinator(
         expectedHubGen: Long,
         machines: List<Machine>,
         sourceSocketGen: Long? = null,
+        isFromEventStream: Boolean = false,
+        snapshotStartRosterSeq: Long? = null,
     ) {
-        val delta = prepareMachinesReconcileLocked(expectedHubGen, state.value, machines, sourceSocketGen = sourceSocketGen)
+        val delta = prepareMachinesReconcileLocked(
+            expectedHubGen = expectedHubGen,
+            curState = state.value,
+            machines = machines,
+            sourceSocketGen = sourceSocketGen,
+            isFromEventStream = isFromEventStream,
+            snapshotStartRosterSeq = snapshotStartRosterSeq,
+        )
         if (!delta.noOp) {
             state.update { current -> applyMachinesReconcileDelta(current, delta) }
         }
@@ -1911,7 +2007,14 @@ internal class SpatialMachineManagementCoordinator(
             val reqId = ++nextRequestId
             activeReconnectReqByMachine[cleanId] = reqId
             updateMachineLocked(cleanId) {
-                it.copy(reconnecting = true, reconnectObservedOffline = false, deployAmbiguousFailure = false, feedback = null)
+                it.copy(
+                    reconnecting = true,
+                    reconnectObservedOffline = false,
+                    reconnectDispatchRosterSeq = 0L,
+                    deployAmbiguousFailure = false,
+                    deployBaselineError = null,
+                    feedback = null,
+                )
             }
             val created = scope.createLazyTrackedJob {
                 var succeeded = false
@@ -1924,10 +2027,17 @@ internal class SpatialMachineManagementCoordinator(
                             SpatialMachineManagementModel.normalizeManagerOwner(latest.manager) == expectedOwner &&
                             !state.value.machineManagement.forMachine(cleanId).removing
                         if (ok) {
+                            // Fence pre-dispatch HTTP machine snapshots so an older offline snapshot
+                            // finishing after dispatch cannot manufacture post-dispatch reconnect evidence.
+                            advanceMachinesRosterAuthoritySeqLocked()
+                            val dispatchRosterSeq = currentMachinesRosterAuthoritySeqLocked()
                             dispatchedReconnectMachines.add(cleanId)
                             val startedOffline = !latest.online
                             updateExistingMachineLocked(cleanId) {
-                                it.copy(reconnectObservedOffline = startedOffline)
+                                it.copy(
+                                    reconnectObservedOffline = startedOffline,
+                                    reconnectDispatchRosterSeq = dispatchRosterSeq,
+                                )
                             }
                         }
                         ok
@@ -1960,6 +2070,7 @@ internal class SpatialMachineManagementCoordinator(
                                 it.copy(
                                     reconnecting = false,
                                     reconnectObservedOffline = if (confirmedRecovered) false else it.reconnectObservedOffline,
+                                    reconnectDispatchRosterSeq = if (confirmedRecovered) 0L else it.reconnectDispatchRosterSeq,
                                     feedback = SpatialMachineFeedback(noticeKind = notice),
                                 )
                             }
@@ -1969,6 +2080,7 @@ internal class SpatialMachineManagementCoordinator(
                                 it.copy(
                                     reconnecting = false,
                                     reconnectObservedOffline = false,
+                                    reconnectDispatchRosterSeq = 0L,
                                     feedback = SpatialMachineFeedback(errorKind = kind, detail = detail),
                                 )
                             }
@@ -2038,6 +2150,7 @@ internal class SpatialMachineManagementCoordinator(
                     deployObservedActive = false,
                     deployObservedCompleted = false,
                     deployAmbiguousFailure = false,
+                    deployBaselineError = null,
                     feedback = null,
                 )
             }
@@ -2054,12 +2167,14 @@ internal class SpatialMachineManagementCoordinator(
                             latestMachine.canDeploy != false &&
                             !state.value.machineManagement.forMachine(cleanId).removing
                         if (ok) {
+                            val priorError = latestMachine.deployError?.takeIf(String::isNotBlank)
                             dispatchedDeployMachines.add(cleanId)
                             updateExistingMachineLocked(cleanId) {
                                 it.copy(
                                     deployObservedActive = false,
                                     deployObservedCompleted = false,
                                     deployAmbiguousFailure = false,
+                                    deployBaselineError = priorError,
                                 )
                             }
                         }
@@ -2081,8 +2196,8 @@ internal class SpatialMachineManagementCoordinator(
                         dispatchedDeployMachines.remove(cleanId)
                         res.onSuccess {
                             succeeded = true
-                            val alreadyFailed = !latestMachine.deploying && !latestMachine.deployError.isNullOrBlank()
                             updateMachineLocked(cleanId) {
+                                val alreadyFailed = isNewDeployFailure(latestMachine, it)
                                 val observedActive = it.deployObservedActive || latestMachine.deploying
                                 val completedDuringRequest = !alreadyFailed && !latestMachine.deploying && it.deployObservedCompleted
                                 it.copy(
@@ -2090,6 +2205,7 @@ internal class SpatialMachineManagementCoordinator(
                                     deployObservedActive = if (completedDuringRequest) false else observedActive,
                                     deployObservedCompleted = false,
                                     deployAmbiguousFailure = false,
+                                    deployBaselineError = if (alreadyFailed || completedDuringRequest || observedActive) null else it.deployBaselineError,
                                     feedback = when {
                                         alreadyFailed -> null
                                         completedDuringRequest -> SpatialMachineFeedback(noticeKind = SpatialMachineNoticeKind.DeployCompleted)
@@ -2106,8 +2222,8 @@ internal class SpatialMachineManagementCoordinator(
                                 HubError.ConnectionRefused,
                                 HubError.Transport,
                             )
-                            val alreadyFailedOnHub = !latestMachine.deploying && !latestMachine.deployError.isNullOrBlank()
                             updateMachineLocked(cleanId) {
+                                val alreadyFailedOnHub = isNewDeployFailure(latestMachine, it)
                                 if (ambiguousTransport) {
                                     when {
                                         alreadyFailedOnHub -> it.copy(
@@ -2115,6 +2231,7 @@ internal class SpatialMachineManagementCoordinator(
                                             deployObservedActive = false,
                                             deployObservedCompleted = false,
                                             deployAmbiguousFailure = false,
+                                            deployBaselineError = null,
                                             feedback = null,
                                         )
                                         latestMachine.deploying -> it.copy(
@@ -2122,6 +2239,7 @@ internal class SpatialMachineManagementCoordinator(
                                             deployObservedActive = true,
                                             deployObservedCompleted = false,
                                             deployAmbiguousFailure = false,
+                                            deployBaselineError = null,
                                             feedback = SpatialMachineFeedback(noticeKind = SpatialMachineNoticeKind.DeployStarted),
                                         )
                                         it.deployObservedCompleted -> it.copy(
@@ -2129,6 +2247,7 @@ internal class SpatialMachineManagementCoordinator(
                                             deployObservedActive = false,
                                             deployObservedCompleted = false,
                                             deployAmbiguousFailure = false,
+                                            deployBaselineError = null,
                                             feedback = SpatialMachineFeedback(noticeKind = SpatialMachineNoticeKind.DeployCompleted),
                                         )
                                         else -> it.copy(
@@ -2143,6 +2262,7 @@ internal class SpatialMachineManagementCoordinator(
                                         deployObservedActive = false,
                                         deployObservedCompleted = false,
                                         deployAmbiguousFailure = false,
+                                        deployBaselineError = null,
                                         feedback = SpatialMachineFeedback(errorKind = kind, detail = detail),
                                     )
                                 }
@@ -2796,7 +2916,9 @@ internal class SpatialMachineManagementCoordinator(
                 it.copy(
                     feedback = null,
                     deployAmbiguousFailure = false,
+                    deployBaselineError = null,
                     reconnectObservedOffline = false,
+                    reconnectDispatchRosterSeq = 0L,
                 )
             }
         }

@@ -47,6 +47,7 @@ internal class SpatialServerEventDispatcher(
     private val onApplyTerminalControlEvent: (TerminalControlEvent, Long?) -> Unit,
     private val onEventStreamHello: (Hello, Long?) -> Unit,
     private val onEventStreamHelloDeliveredLocked: (Hello, Long, OkHttpHubConnection?) -> Unit = { _, _, _ -> },
+    private val onIsEventStreamHelloCurrentForSocketLocked: (Long, OkHttpHubConnection) -> Boolean = { _, _ -> true },
     private val onEventStreamPong: (String?, Long?) -> Unit,
     private val onEnsureTerminalPreview: (SessionKey, Long?, Boolean) -> Unit,
     private val onRefreshLiveSnapshot: suspend (
@@ -183,6 +184,13 @@ internal class SpatialServerEventDispatcher(
                     if (runtime.activeLiveConnection !== liveConnection ||
                         liveConnState == persona.core.contracts.api.ConnectionState.Revoked ||
                         isRevokedLive
+                    ) {
+                        return
+                    }
+                    // Reject delayed MachinesEvent frames from a prior socket that reach the collector
+                    // before the replacement socket's FIFO Hello so they cannot overwrite fresher state.
+                    if (liveConnection.currentHello.value != null &&
+                        !onIsEventStreamHelloCurrentForSocketLocked(hubGen, liveConnection)
                     ) {
                         return
                     }
