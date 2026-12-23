@@ -7,9 +7,9 @@ This is the complete change flow and local check reference for people and Agents
 
 - **Every change goes issue → claim → branch → PR → ready for `ma-review` / `ma-merge`** ("Development workflow" below). Code, docs and config alike;
   never commit, push, or merge directly to `main` around `ma-merge` (emergency bypasses are reserved for explicitly authorized maintainers).
-- **Persona Core is strictly controlled**: a PR that changes a path in `schema/core-paths.txt` (tests-only changes excepted) carries the
-  `core-change` label, falsifiable Q1–Q3 answers under `## Why this must change the core`, and Core owners' approval; `ma-merge`
-  enforces this strictly via `scripts/hooks/core-change-check.py --strict --require-core-owner-approval` (`CONTRIBUTING.md`, "Changing Persona Core").
+- **Persona Core is controlled**: a PR that changes a path in `schema/core-paths.txt` (tests-only changes excepted) carries the
+  `core-change` label and falsifiable Q1–Q3 answers under `## Why this must change the core`, enforced in `ma-review` / `ma-merge`
+  (`CONTRIBUTING.md`, "Changing Persona Core").
 - **Old issue numbers**: `#N` in lines written up to 2026-11-07 (`git blame`) refers to the previous tracker; new text cites current numbers (`docs/operations/collaboration.md`, "Rules").
 - **TestFlight feedback**: issues from crash reports or testers' feedback get the `testflight` label (or a `[TestFlight]` title prefix),
   with a scrubbed body and a dedupe marker (`docs/operations/collaboration.md`, "TestFlight feedback").

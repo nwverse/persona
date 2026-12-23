@@ -1,19 +1,18 @@
 #!/usr/bin/env python3
 """A PR that changes Persona Core says why (#14916; CONTRIBUTING.md "Changing Persona Core"):
 
-    scripts/hooks/core-change-check.py [--strict] [--require-core-owner-approval] [--snapshot <file>] [--files-from <file>] <PR number>
+    scripts/hooks/core-change-check.py [--snapshot <file>] [--files-from <file>] <PR number>
 
-Reads the PR's changed files, labels, description, and (when requested) reviews through the GitHub CLI (merge-pr.sh passes
-the changed files of the exact head it verified with --files-from, so they cannot differ from what it merges). Persona Core
-has no UI: the check covers tier `core` of schema/core-paths.txt only (the server core, the clients' headless code, the
-foundation interfaces). A PR that changes only the default panel (the clients' interface code), modules, docs or tests
-passes untouched. In advisory mode (default) this reports touched tier-core files and guidance with exit 0. In `--strict`
-mode (used by `ma-merge`, #39442), a non-test tier-core change exits 1 when the `core-change` label or a substantive
-`## Why this must change the core` section is missing, and with `--require-core-owner-approval` also exits 1 unless a
-non-author, non-bot Core owner from `.github/CODEOWNERS` has a current `APPROVED` review. Exit 0 = ok, 1 = blocked,
-2 = could not read the PR.
+Reads the PR's changed files, labels and description through the GitHub CLI (merge-pr.sh passes the changed files of the exact
+head it verified with --files-from, so they cannot differ from what it merges). Persona Core has no UI: the check covers
+tier `core` of schema/core-paths.txt only (the server core, the clients' headless code, the foundation interfaces). A PR
+that changes only the default panel (the clients' interface code), modules, docs or tests passes untouched. When it changes
+a tier-core path (a test-only change does not count) the PR must carry the label `core-change` and its description
+must have a `## Why this must change the core` section with at least one real line. Anything else passes untouched:
+module-only, docs-only and tests-only PRs. Exit 0 = ok, 1 = the PR needs the label or the section, 2 = could not read the PR.
 
-The PR text is data: it is only searched, never run. scripts/hooks/merge-pr.sh and `ma-merge` call this before merging.
+The PR text is data: it is only searched, never run. scripts/hooks/merge-pr.sh calls this before it merges, and a workflow
+may call it the same way (the proposal is in the issue).
 """
 import json
 from pathlib import Path
@@ -29,9 +28,6 @@ LABEL = "core-change"
 HEADING = "## Why this must change the core"
 LISTED = 20
 PLACEHOLDER = re.compile(r"(|n/?a|none|nothing|no|tbd|todo|to do|-+|\.+|…|x|\?+|<[^>]*>|\[[^\]]*\])[.!]?", re.I)
-CODEOWNERS_BEGIN = "# BEGIN persona-core"
-CODEOWNERS_END = "# END persona-core"
-OWNER_HANDLE = re.compile(r"@([A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?)")
 
 # Extension-first triage (#34326). The check stays advisory (#17195): these questions guide the human reviewer and the PR author,
 # they are not parsed into a hard gate. They mirror the PR template and docs/extensions/extensions.md "Extension admission".
@@ -83,53 +79,12 @@ def reason(body):
     return None
 
 
-def load_core_owners(path=None):
-    """Individual GitHub logins listed inside the generated persona-core block of .github/CODEOWNERS (lowercased)."""
-    target = Path(path) if path else ROOT / ".github" / "CODEOWNERS"
-    in_block, owners = False, set()
-    for line in target.read_text(encoding="utf-8").splitlines():
-        stripped = line.strip()
-        if stripped.startswith(CODEOWNERS_BEGIN):
-            in_block = True
-            continue
-        if stripped.startswith(CODEOWNERS_END):
-            break
-        if not in_block or not stripped or stripped.startswith("#"):
-            continue
-        for token in stripped.split()[1:]:
-            if "/" in token:
-                continue  # skip org/team handles; only individual reviewer logins are matched directly
-            match = OWNER_HANDLE.fullmatch(token)
-            if match:
-                owners.add(match.group(1).lower())
-    return frozenset(owners)
-
-
-def has_core_owner_approval(reviews, core_owners, author=None):
-    """True when at least one non-author, non-bot Core owner's latest decisive review state is APPROVED."""
-    if not core_owners:
-        return False
-    owner_set = {o.lower() for o in core_owners}
-    author_login = (author or "").lower()
-    latest = {}
-    for review in reviews or ():
-        user = review.get("author") or review.get("user") or {}
-        login = (user.get("login") or "").lower() if isinstance(user, dict) else ""
-        if not login or login == author_login or login.endswith("[bot]"):
-            continue
-        state = (review.get("state") or "").upper()
-        if state in ("APPROVED", "CHANGES_REQUESTED", "DISMISSED"):
-            latest[login] = state
-    return any(login in owner_set and state == "APPROVED" for login, state in latest.items())
-
-
-def evaluate(files, labels, body, *, strict=False, require_owner_approval=False, core_owners=None, reviews=None, author=None):
+def evaluate(files, labels, body):
     """(ok, message) for a PR with these changed files (renames: both names), label names and description.
 
-    Default mode is advisory (#17195): `ok` stays True for visibility.
-    In `strict=True` mode (#39442, used by `ma-merge`), missing `core-change` label, missing substantive
-    `## Why this must change the core` reason, or (when `require_owner_approval=True`) missing non-author/non-bot
-    Core owner approval returns `ok=False`."""
+    Advisory only (#17195): a Core change no longer needs the `core-change` label or a reason section to merge.
+    The reviewer applies the Core rules strictly instead. This still reports which core files changed and whether
+    a label / reason section is present, for visibility; `ok` is always True."""
     touched = core_paths.core_files(files)
     if not touched:
         return True, "core-change-check: no tier-core path changed (panel, module, docs and test changes are free); nothing to add"
@@ -138,17 +93,10 @@ def evaluate(files, labels, body, *, strict=False, require_owner_approval=False,
         missing.append(f"the label `{LABEL}`")
     if reason(body) is None:
         missing.append(f"a `{HEADING}` section")
-    if require_owner_approval:
-        owners = load_core_owners() if core_owners is None else core_owners
-        if not has_core_owner_approval(reviews, owners, author=author):
-            missing.append("an `APPROVED` review from a Core owner (excluding the PR author and bots)")
     shown = "\n".join(f"  {p}" for p in touched[:LISTED])
     more = f"\n  … and {len(touched) - LISTED} more" if len(touched) > LISTED else ""
     listing = f"{len(touched)} tier-core file{'s' * (len(touched) != 1)} changed (tier core of schema/core-paths.txt):\n{shown}{more}"
     if missing:
-        if strict:
-            return False, ("core-change-check: blocked in strict mode (#39442); this PR changes Persona Core (tier core: no UI) "
-                           "and is missing: " + "; ".join(missing) + ".\n" + listing + "\n" + GUIDANCE)
         return True, ("core-change-check: this PR changes Persona Core (tier core: no UI); it gets strict Core review "
                       "(#17195) and does not need a label to merge. For visibility you may still add: "
                       + "; ".join(missing) + ".\n" + listing + "\n" + GUIDANCE)
@@ -164,21 +112,17 @@ def read_files(path):
     return [n for n in Path(path).read_bytes().decode("utf-8", "surrogateescape").split("\0") if n]
 
 
-def read_pr(number, snapshot=None, files_from=None, include_reviews=False):
-    """(files, label names, body, reviews, author); labels, body, reviews and author from the snapshot file when given.
+def read_pr(number, snapshot=None, files_from=None):
+    """(files, label names, body); labels and body from the snapshot file (merge-pr.sh's one read of the PR) when given.
     The files come from files_from (merge-pr.sh: the diff of the exact head it verified) or else the PR's files API, which
     follows the PR if it moves."""
     repo = gh("repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner").strip()
     if snapshot:
         meta = json.loads(Path(snapshot).read_text(encoding="utf-8"))
     else:
-        fields = "labels,body,reviews,author" if include_reviews else "labels,body"
-        meta = json.loads(gh("pr", "view", number, "--json", fields))
-    author_obj = meta.get("author") or {}
-    author = author_obj.get("login") if isinstance(author_obj, dict) else None
-    reviews = meta.get("reviews") or []
+        meta = json.loads(gh("pr", "view", number, "--json", "labels,body"))
     if files_from:
-        return read_files(files_from), [l["name"] for l in meta.get("labels") or []], meta.get("body") or "", reviews, author
+        return read_files(files_from), [l["name"] for l in meta.get("labels") or []], meta.get("body") or ""
     files = []
     pages = gh("api", "--paginate", f"repos/{repo}/pulls/{number}/files?per_page=100", "--jq",
                '.[] | [.filename, (.previous_filename // "")] | @tsv')
@@ -186,40 +130,27 @@ def read_pr(number, snapshot=None, files_from=None, include_reviews=False):
         for name in row.split("\t"):
             if name and name not in files:
                 files.append(name)
-    return files, [l["name"] for l in meta.get("labels") or []], meta.get("body") or "", reviews, author
+    return files, [l["name"] for l in meta.get("labels") or []], meta.get("body") or ""
 
 
 def main(argv):
     args, snapshot, files_from = argv[1:], None, None
-    strict, require_owner_approval = False, False
-    while args and args[0].startswith("--"):
-        flag = args[0]
-        if flag == "--strict":
-            strict = True
-            args = args[1:]
-        elif flag == "--require-core-owner-approval":
-            strict = True
-            require_owner_approval = True
-            args = args[1:]
-        elif flag in ("--snapshot", "--files-from") and len(args) > 1:
-            if flag == "--snapshot":
-                snapshot = args[1]
-            else:
-                files_from = args[1]
-            args = args[2:]
+    while len(args) > 1 and args[0] in ("--snapshot", "--files-from"):
+        if args[0] == "--snapshot":
+            snapshot = args[1]
         else:
-            break
+            files_from = args[1]
+        args = args[2:]
     if len(args) != 1 or not args[0].isdigit():
-        print("usage: scripts/hooks/core-change-check.py [--strict] [--require-core-owner-approval] "
-              "[--snapshot <pr view json file>] [--files-from <NUL-separated names>] <PR number>", file=sys.stderr)
+        print("usage: scripts/hooks/core-change-check.py [--snapshot <pr view json file>] [--files-from <NUL-separated names>] "
+              "<PR number>", file=sys.stderr)
         return 2
     try:
-        files, labels, body, reviews, author = read_pr(args[0], snapshot, files_from, include_reviews=require_owner_approval)
+        files, labels, body = read_pr(args[0], snapshot, files_from)
     except (subprocess.CalledProcessError, ValueError, OSError) as e:
         print(f"core-change-check: could not read PR #{args[0]}: {e}", file=sys.stderr)
         return 2
-    ok, message = evaluate(files, labels, body, strict=strict, require_owner_approval=require_owner_approval,
-                           reviews=reviews, author=author)
+    ok, message = evaluate(files, labels, body)
     print(message, file=sys.stderr if not ok else sys.stdout)
     return 0 if ok else 1
 

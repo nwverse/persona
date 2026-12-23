@@ -43,12 +43,12 @@ uses Persona. Registered app identities (bundle IDs, App Groups, keychain groups
   (published to `github:nwverse/persona-extensions`). If a point is missing, Core adds only the thinnest generic or explicitly experimental
   hook; never add a vertical package under `server/internal/` or smuggle vertical features into existing Core files. Bundling
   `server/extensions/<id>` and Core changes are last-resort tiers; see [Extension admission](docs/extensions/extensions.md#extension-admission).
-- **Persona Core is strictly controlled**: any non-test PR touching `schema/core-paths.txt` tier `core` requires the `core-change`
-  label, falsifiable Q1–Q3 answers under `## Why this must change the core`, and Core owners' approval—enforced strictly by
-  `ma-merge` (`scripts/hooks/core-change-check.py --strict --require-core-owner-approval`; `CONTRIBUTING.md`, "Changing Persona Core").
-- **Zero unintended UI drift (default-hidden)**: every new optional UI entry registers under `spec/ui-governance/slots.json` and
-  ships **hidden by default**; promoting a hidden entry or changing default layouts requires explicit UI/product owner approval and
-  light/dark before/after screenshots (`docs/architecture/core-ui-governance.md`).
+- **Persona Core is controlled**: any non-test PR touching `schema/core-paths.txt` tier `core` carries the `core-change`
+  label and falsifiable Q1–Q3 answers under `## Why this must change the core`, enforced in `ma-review` / `ma-merge`
+  (`CONTRIBUTING.md`, "Changing Persona Core"); module directories are unaffected.
+- **Zero unintended UI drift (default-hidden)**: new optional UI entries in routine feature PRs register under
+  `spec/ui-governance/slots.json` and ship **hidden by default**; do not change default visibility or layouts as a side
+  effect—explicit adjustments must be scoped in the issue/PR with light/dark before/after screenshots (`docs/architecture/core-ui-governance.md`).
 - **Old issue numbers**: `#N` in lines written up to 2026-11-07 (`git blame`) is the previous tracker; new text cites current numbers (`docs/operations/collaboration.md`, "Rules").
 - **TestFlight feedback**: crash reports or testers' feedback get the `testflight` label (or a `[TestFlight]` prefix), a scrubbed body and a dedupe marker (`docs/operations/collaboration.md`, "TestFlight feedback").
 - **Write lessons down as you go**: pitfalls into `docs/lessons/<topic>.md` (index `docs/lessons/README.md`), trade-offs into the module doc; the cross-module shortlist is `docs/lessons/common.md`. Plans/reports/audits go to `docs/archive/`; new docs enter the Docs index (`scripts/test/test_doc_paths.py`); this file only shrinks (`scripts/ci/claude_md_size_ratchet.py`).

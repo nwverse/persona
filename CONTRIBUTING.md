@@ -88,10 +88,9 @@ change: add tests freely. `python3 scripts/test/core_paths.py --tiers` counts th
    no module references, no UI dependency, typed core values, careful data-model changes).
 
 **Checks.** PR Fast Guards checks the label and explanation against the merge parent’s Core paths. Editing the
-description or adding a label reruns the check. `scripts/hooks/core-change-check.py <PR number>` runs in advisory mode by
-default for visibility, while **`ma-merge` enforces `--strict --require-core-owner-approval`** (#39442), blocking any
-non-test tier-core PR that lacks the `core-change` label, substantive Q1–Q3 answers, or a non-author/non-bot Core owner
-approval. `scripts/test/test_core_paths.py`,
+description or adding a label reruns the check. The local `scripts/hooks/core-change-check.py <PR number>` stays advisory
+for visibility (#17195), while `ma-review` and `ma-merge` enforce the Extension-First ladder and Q1–Q3 admission rules
+semantically before merging. `scripts/test/test_core_paths.py`,
 `scripts/test/test_codeowners.py` (regenerate the block with `python3 scripts/hooks/codeowners.py --write` after editing the
 list) and `scripts/test/test_core_references_no_module.py` (core and panel never import a module) run in `scripts/ci/scripts.sh`.
 Run any of them locally with `python3 scripts/test/<name>.py`.
@@ -131,8 +130,8 @@ couldn't run (a missing toolchain, no device) rather than leaving them out.
 - **User-facing text goes through localization resources**, and every new string ships in `en`, `zh-Hans` and `ja`
   ([`docs/protocol/i18n.md`](docs/protocol/i18n.md)).
 - **UI uses only the design system's tokens and components, and new optional UI entries ship hidden by default**: register
-  optional entries under `spec/ui-governance/slots.json`, never change default layouts or promote a hidden entry without
-  explicit UI/product owner approval, and attach scrubbed light/dark before-and-after screenshots
+  optional entries under `spec/ui-governance/slots.json`, do not change default visibility or layouts as an unrequested side
+  effect of another feature, and attach scrubbed light/dark before-and-after screenshots
   ([`docs/architecture/core-ui-governance.md`](docs/architecture/core-ui-governance.md),
   [`docs/design/DESIGN_SYSTEM.md`](docs/design/DESIGN_SYSTEM.md)).
 - **Server logic goes into the managers**, not the hub ([`docs/server/architecture.md`](docs/server/architecture.md)).

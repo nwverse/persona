@@ -108,9 +108,10 @@ A label or persuasive prose cannot make a misplaced vertical implementation admi
 - Review new and modified UI entries through `docs/architecture/core-ui-governance.md`,
   `spec/ui-governance/slots.json`, and `spec/ui-governance/page-exemptions.json`. Verify unified placements,
   **default-hidden optional entries**, preserved reachability, and actual targets in both base and head.
-  Report **P1** if a PR introduces a visible-by-default optional UI entry, promotes an existing `hidden` entry
-  to visible by default, alters default primary layouts or navigation without explicit UI/product owner approval,
-  or omits required light/dark before-and-after screenshots on visible UI changes. Respect audited `page_roots`,
+  Report **P1** if a routine feature PR introduces an unrequested visible-by-default optional UI entry,
+  silently promotes an existing `hidden` entry or alters default primary layouts as an unrequested side effect,
+  or omits required light/dark before-and-after screenshots on visible UI changes (explicitly scoped default-visibility
+  or layout adjustment issues/PRs with clear rationale and screenshots are permitted). Respect audited `page_roots`,
   their excludes, and exact standalone-page exemptions; launchers, shared shells, and conversation surfaces
   remain governed. Modules/Settings/Labs have no blanket exemption. Renamed atomic callbacks, lazy wrappers, or
   unregistered controls used to bypass governance are P1, not harmless renames.

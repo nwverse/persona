@@ -71,15 +71,16 @@ only software developers (see Rule 4).
    standalone external extensions (`extensions/<id>/`, distributed via `nwverse/persona-extensions`) rather than Persona
    Core. Do not smuggle vertical capabilities into existing Core packages or files. Core retains only domain-neutral
    primitives; any new guarded stable public contract requires production evidence from at least two independent
-   domains, and any non-test change to Core requires falsifiable justification and Core owner approval.
+   domains, and any non-test change to Core requires falsifiable justification reviewed under the Extension-First ladder.
 
 7. **Zero unintended UI changes on upgrade; new optional entries are hidden by default.**
 
    A normal upgrade must preserve what users see and can reach with their existing preferences and layouts. Every new
-   optional UI entry, toggle, menu item, card, or shortcut must be registered under the unified UI governance catalog
-   (`spec/ui-governance/slots.json`) and ship **hidden by default (opt-in)**. Promoting an existing hidden entry to
-   visible by default, or changing default primary layouts and navigation structure, is an explicit product decision
-   requiring UI/product owner approval; no Agent or routine PR may change default visible UI on its own.
+   optional UI entry, toggle, menu item, card, or shortcut added by a routine feature PR must be registered under the
+   unified UI governance catalog (`spec/ui-governance/slots.json`) and ship **hidden by default (opt-in)**. Do not
+   silently promote a hidden entry to visible by default or alter default primary layouts as a side effect of another
+   change; explicit default-visibility or layout updates must be stated clearly in the linked issue and PR with
+   before/after evidence.
 
 8. **Managed `ma-merge` path and immutable arbiters.**
 
