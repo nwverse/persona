@@ -13,6 +13,7 @@ describe("the first screen's part of the stylesheet", () => {
     expect(neededClasses(".w-1\\/2 .\\32 xl")).toEqual(["w-1/2", "2xl"]);
     expect(neededClasses("html[data-x='.y'] .a[href$=\".webp\"]:is(.b, [c='.d)'])")).toEqual(["a"]);
     expect(neededClasses(".a:-webkit-any(.b, .c)")).toEqual(["a"]);
+    expect(neededClasses(".a[href='x]y.z'] .b")).toEqual(["a", "b"]);
     expect(neededClasses("a:hover, *")).toEqual([]);
   });
 

@@ -15,14 +15,16 @@ const unescape = (name: string) => name.replace(/\\(?:([0-9a-fA-F]{1,6})\s?|(.))
 export function neededClasses(selector: string): string[] {
   let flat = "";
   let depth = 0;
-  let attribute = false;
+  let attribute = ""; // inside [ ]: "]", or the quote that closes its value
   for (let i = 0; i < selector.length; i++) {
     const c = selector[i];
     if (c === "\\") {
       if (!depth && !attribute) flat += selector.slice(i, i + 2);
       i++;
-    } else if (attribute) attribute = c !== "]";
-    else if (c === "[") attribute = true;
+    } else if (attribute) {
+      if (c === attribute) attribute = c === "]" ? "" : "]";
+      else if (attribute === "]" && (c === '"' || c === "'")) attribute = c;
+    } else if (c === "[") attribute = "]";
     else if (depth) depth += c === "(" ? 1 : c === ")" ? -1 : 0;
     else {
       const nested = c === ":" ? NESTED.exec(selector.slice(i, i + 14)) : null;

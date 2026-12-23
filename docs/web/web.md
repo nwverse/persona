@@ -536,7 +536,8 @@ messages. The second file is not cut down to the rules the first one lacks: rule
 order, so the part's rules that must win over a later-loaded one would have to be found and repeated, and the result
 would no longer be the stylesheet that was tested. The offline shell keeps both files, since `index.html` names them. On a
 navigation the service worker leaves the whole file to the page for up to 15 seconds (`laterIn` and `broughtByPage` in
-`src/lib/`), so it does not download beside the first screen after a deploy.
+`src/lib/`), so it does not download beside the first screen after a deploy. Only a browser's first visit ever, when the
+worker installs, fetches both at once.
 
 ## Subpaths (#2563)
 

@@ -36,4 +36,18 @@ describe("the whole stylesheet", () => {
     expect(restStyles()).not.toBe(first);
     expect(links()).toEqual(["./part.css", "./all.css"]);
   });
+
+  it("goes behind what is still on its way, but not once a press asked for it", async () => {
+    const part = '<link rel="stylesheet" href="./part.css" data-whole-href="./all.css">';
+    const priority = () => document.head.querySelector<HTMLLinkElement>('link[href="./all.css"]')!.fetchPriority;
+    document.head.innerHTML = part;
+    (await load())();
+    expect(priority()).toBe("low");
+    vi.resetModules();
+    document.head.innerHTML = part;
+    void (await import("./first-screen-gate")).deferMainRestCatalog();
+    window.dispatchEvent(new Event("pointerdown")); // a finger, too: a touch counts as an activation only when it lifts
+    (await load())();
+    expect(priority()).not.toBe("low");
+  });
 });
