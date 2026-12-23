@@ -6,6 +6,8 @@
 // The languages are the directories under ./locales: each holds its namespace files and _meta.json (its own name, the language subtags it is picked for). Adding a language is adding a
 // directory; nothing here lists them (docs/protocol/i18n.md "Adding a language").
 
+import { restStyles } from "../lib/rest-styles";
+
 /** A language code: a directory under ./locales (zh-Hans, en, ja…). */
 export type Lang = string;
 export type LangPreference = "system" | Lang;
@@ -191,7 +193,8 @@ export function i18nEarly(): Promise<void> | undefined {
 export function i18nRest(): Promise<void> | undefined {
   const parts = pending;
   if (!parts || parts.rest) return parts?.rest;
-  const fetchRest = restLoaders[lang];
+  // The whole stylesheet comes with it (lib/rest-styles.ts): what waits for the words waits for its rules too.
+  const fetchRest = () => Promise.all([restLoaders[lang](), restStyles()]).then(([module]) => module);
   return (parts.rest = Promise.all([
     loadEarly(parts),
     parts.gate ? parts.gate.then(() => parts.call === initCalls ? fetchRest() : undefined) : fetchRest(),
