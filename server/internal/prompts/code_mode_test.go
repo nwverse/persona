@@ -1,11 +1,21 @@
 package prompts
 
 import (
+	"encoding/json"
 	"path/filepath"
 	"testing"
 
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
+
+func TestGoldenCodeExecDefinition(t *testing.T) {
+	// The node advertises this tool locally, outside the hub's MCP list snapshots.
+	raw, err := json.MarshalIndent(Tool("code_exec", "en"), "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertGoldenFile(t, filepath.Join("testdata", "code_exec.golden"), string(raw)+"\n")
+}
 
 func TestGoldenCodeModeGuidance(t *testing.T) {
 	guidance := RenderCodeModeGuidance()

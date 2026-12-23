@@ -112,13 +112,17 @@ func TestAsyncReadWrappersResolveAndCatch(t *testing.T) {
 	})
 	exec := NewExecutor(caller, testCatalog())
 	out, err := exec.Execute(context.Background(), NewRequest(`
+		const search = tools.async.kb_search({id: 1});
 		const values = await Promise.all([
-			tools.async.kb_search({id: 1}),
+			search,
 			tools.async.plain_text_read({id: 2}),
 		]);
 		const caught = await tools.async.kb_search({fail: true}).catch(e => ({code: e.code, message: e.message}));
-		return {values, caught, frozen: Object.isFrozen(tools) && Object.isFrozen(tools.async)};
-	`))
+		const budget = await tools.async.kb_search({}).catch(e => e.code);
+		return {values, caught, budget, promise: search instanceof Promise,
+			frozen: Object.isFrozen(tools) && Object.isFrozen(tools.async),
+			readOnly: tools.async.task_update === undefined && tools.async.code_exec === undefined};
+	`).WithMaxCalls(3))
 	if err != nil || !out.OK() {
 		t.Fatalf("Execute failed: err=%v out=%s", err, out.JSON())
 	}
@@ -129,7 +133,10 @@ func TestAsyncReadWrappersResolveAndCatch(t *testing.T) {
 				Code    string `json:"code"`
 				Message string `json:"message"`
 			} `json:"caught"`
-			Frozen bool `json:"frozen"`
+			Frozen   bool   `json:"frozen"`
+			Promise  bool   `json:"promise"`
+			ReadOnly bool   `json:"readOnly"`
+			Budget   string `json:"budget"`
 		} `json:"result"`
 	}
 	if err := json.Unmarshal(out.JSON(), &env); err != nil {
@@ -141,33 +148,39 @@ func TestAsyncReadWrappersResolveAndCatch(t *testing.T) {
 	if env.Result.Caught.Code != "backend_failed" || env.Result.Caught.Message != "lookup failed" {
 		t.Fatalf("unexpected caught error: %+v", env.Result.Caught)
 	}
-	if !env.Result.Frozen {
-		t.Fatal("tools and tools.async must both be frozen")
+	if !env.Result.Frozen || !env.Result.Promise || !env.Result.ReadOnly {
+		t.Fatalf("unexpected async surface: %+v", env.Result)
 	}
-	if calls.Load() != 3 {
-		t.Fatalf("expected three async calls, got %d", calls.Load())
+	if calls.Load() != 3 || out.Calls() != 3 || out.FailedCalls() != 2 || env.Result.Budget != "budget_exceeded" {
+		t.Fatalf("async calls escaped their budget: calls=%d, result=%s", calls.Load(), out.JSON())
 	}
 }
 
 func TestStandardPromiseRejectionIncludesControlledErrorMessage(t *testing.T) {
-	exec := NewExecutor(nil, testCatalog())
-	for _, tc := range []struct {
-		name      string
-		errorType string
-		message   string
-	}{
-		{name: "type_error", errorType: "TypeError", message: "bad query"},
-		{name: "reference_error", errorType: "ReferenceError", message: "missing value"},
-		{name: "syntax_error", errorType: "SyntaxError", message: "unexpected token"},
+	exec := NewExecutor(CallerFunc(func(context.Context, string, json.RawMessage) (json.RawMessage, error) {
+		return json.RawMessage(`{"message":"fixture payload","name":"TypeError"}`), nil
+	}), testCatalog())
+	for _, tc := range []struct{ name, code, want string }{
+		{"type_error", `return Promise.reject(new TypeError("bad query"));`, "TypeError: bad query"},
+		{"reference_error", `throw new ReferenceError("missing value");`, "ReferenceError: missing value"},
+		{"syntax_error", `throw new SyntaxError("unexpected token");`, "SyntaxError: unexpected token"},
+		{"native_type_error", `return undefined.example;`, "TypeError:"},
+		{"skip_error_accessor", `const e = new TypeError(); Object.defineProperty(e, "message", {get() { return "fixture payload"; }}); throw e;`, "TypeError"},
+		{"skip_error_cause", `throw new TypeError("bad query", {cause: tools.kb_search({})});`, "TypeError: bad query"},
+		{"skip_tool_payload", `throw tools.kb_search({});`, "promise rejected"},
+		{"bound_message", `throw new TypeError("x".repeat(220));`, "TypeError: " + strings.Repeat("x", 197) + "..."},
+		{"skip_oversized_message", `throw new TypeError("x".repeat(513));`, "TypeError"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			out, err := exec.Execute(context.Background(), NewRequest(fmt.Sprintf(`return Promise.reject(new %s(%q));`, tc.errorType, tc.message)))
+			out, err := exec.Execute(t.Context(), NewRequest(tc.code))
 			if err != nil || out.OK() {
 				t.Fatalf("Execute = err=%v out=%s", err, out.JSON())
 			}
-			want := tc.errorType + ": " + tc.message
-			if !strings.Contains(out.Error(), want) || strings.Contains(out.Error(), "promise rejected") {
-				t.Fatalf("rejection = %q, want controlled %q", out.Error(), want)
+			message := strings.TrimPrefix(out.Error(), "script rejected: ")
+			if (tc.name != "native_type_error" && message != tc.want) ||
+				(tc.name == "native_type_error" && (!strings.HasPrefix(message, tc.want) || len(message) == len(tc.want))) ||
+				strings.Contains(string(out.JSON()), "fixture payload") {
+				t.Fatalf("rejection = %q, want %q", out.Error(), tc.want)
 			}
 		})
 	}

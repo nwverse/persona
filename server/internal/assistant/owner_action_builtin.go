@@ -192,8 +192,7 @@ func (s *Service) ownerActionDrafts(ctx context.Context, machine, session string
 			if err != nil {
 				return draft, err
 			}
-			switch tool {
-			case ownercard.LegacyTodoUpdateTool, ownercard.TaskUpdateTool:
+			if ownercard.IsTodoUpdateTool(tool) {
 				return s.prepareCodeTodo(ctx, machine, tool, input, draft)
 			}
 		}
@@ -213,7 +212,7 @@ func (s *Service) ownerActionDrafts(ctx context.Context, machine, session string
 }
 
 func (s *Service) prepareCodeTodo(ctx context.Context, machine, tool string, input json.RawMessage, draft ownerActionDraft) (ownerActionDraft, error) {
-	id, err := ownercard.ValidatePlan(tool, input)
+	id, err := ownercard.ValidateTaskEditPlan(tool, input)
 	if err != nil {
 		return draft, err
 	}

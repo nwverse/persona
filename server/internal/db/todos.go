@@ -604,6 +604,14 @@ type TodoEdit struct {
 	ItemType *string
 }
 
+// CheckRevision rejects a planned edit if the reviewed task has since changed.
+func (e TodoEdit) CheckRevision(updatedAt time.Time) error {
+	if e.ExpectedUpdatedAt != nil && !updatedAt.Equal(*e.ExpectedUpdatedAt) {
+		return errors.New("the to-do changed after it was reviewed")
+	}
+	return nil
+}
+
 // Apply makes the edit to cur at the moment at: done stamps done_at (once), not done reopens it (reopened_at, no
 // longer failed); ticking a failed start done records the owner’s completion instead of the v1 failure timestamp (#3713). A reminder at another moment is to be pushed again. The store and the
 // store-less memory both change a todo with it.
@@ -773,8 +781,8 @@ func EditTodoTx(ctx context.Context, tx pgx.Tx, id string, e TodoEdit, updatedAt
 	if err := checkAppointment(ctx, cur); err != nil {
 		return nil, err
 	}
-	if e.ExpectedUpdatedAt != nil && !cur.UpdatedAt.Equal(*e.ExpectedUpdatedAt) {
-		return nil, errors.New("the to-do changed after it was reviewed")
+	if err := e.CheckRevision(cur.UpdatedAt); err != nil {
+		return nil, err
 	}
 	if cur.Kind == KindConcern && cur.DoneAt == nil && e.Done != nil && *e.Done {
 		return nil, ErrConcernUnreported // only ReportConcern closes it

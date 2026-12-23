@@ -658,6 +658,9 @@ func (r *sandboxRun) runBatch(tasks []batchTask) []batchItemResult {
 
 type pristineBuiltins struct {
 	jsonParse     goja.Callable
+	getOwnDesc    goja.Callable
+	hasOwn        goja.Callable
+	errorNames    map[*goja.Object]string
 	setProto      *goja.Object
 	setSizeGetter goja.Callable
 	setForEach    goja.Callable
@@ -675,6 +678,10 @@ func capturePristineBuiltins(vm *goja.Runtime) *pristineBuiltins {
 	if jsonObj := vm.Get("JSON"); jsonObj != nil && !goja.IsUndefined(jsonObj) && !goja.IsNull(jsonObj) {
 		b.jsonParse, _ = goja.AssertFunction(jsonObj.ToObject(vm).Get("parse"))
 	}
+	if objCtor, ok := vm.Get("Object").(*goja.Object); ok {
+		b.getOwnDesc, _ = goja.AssertFunction(objCtor.Get("getOwnPropertyDescriptor"))
+		b.hasOwn, _ = goja.AssertFunction(objCtor.Get("hasOwn"))
+	}
 	getProto := func(name string) *goja.Object {
 		ctor := vm.Get(name)
 		if ctor == nil || goja.IsUndefined(ctor) || goja.IsNull(ctor) {
@@ -688,18 +695,10 @@ func capturePristineBuiltins(vm *goja.Runtime) *pristineBuiltins {
 		return obj
 	}
 	getPropGetter := func(proto *goja.Object, prop string) goja.Callable {
-		if proto == nil {
+		if proto == nil || b.getOwnDesc == nil {
 			return nil
 		}
-		objCtor := vm.Get("Object")
-		if objCtor == nil || goja.IsUndefined(objCtor) {
-			return nil
-		}
-		getOwnDesc, ok := goja.AssertFunction(objCtor.ToObject(vm).Get("getOwnPropertyDescriptor"))
-		if !ok {
-			return nil
-		}
-		desc, err := getOwnDesc(goja.Undefined(), proto, vm.ToValue(prop))
+		desc, err := b.getOwnDesc(goja.Undefined(), proto, vm.ToValue(prop))
 		if err != nil || desc == nil || goja.IsUndefined(desc) || goja.IsNull(desc) {
 			return nil
 		}
@@ -707,6 +706,12 @@ func capturePristineBuiltins(vm *goja.Runtime) *pristineBuiltins {
 		return fn
 	}
 
+	b.errorNames = make(map[*goja.Object]string)
+	for _, name := range []string{"Error", "AggregateError", "EvalError", "RangeError", "ReferenceError", "SyntaxError", "TypeError", "URIError"} {
+		if proto := getProto(name); proto != nil {
+			b.errorNames[proto] = name
+		}
+	}
 	b.setProto = getProto("Set")
 	if b.setProto != nil {
 		b.setSizeGetter = getPropGetter(b.setProto, "size")
@@ -996,54 +1001,44 @@ func exportUint8Array(x *goja.Object, b *exportBudget) (any, error) {
 	return encoded, nil
 }
 
-var standardJSErrorNames = map[string]struct{}{
-	"AggregateError": {},
-	"Error":          {},
-	"EvalError":      {},
-	"RangeError":     {},
-	"ReferenceError": {},
-	"SyntaxError":    {},
-	"TypeError":      {},
-	"URIError":       {},
+func (b *pristineBuiltins) errorMessage(vm *goja.Runtime, obj *goja.Object) string {
+	if obj.ExportType() == reflect.TypeFor[goja.Proxy]() || obj.ClassName() != "Error" {
+		return "promise rejected"
+	}
+	name := b.errorNames[obj.Prototype()]
+	if name == "" {
+		return "promise rejected"
+	}
+	// Never read the script's name, stack, cause or message accessor.
+	if b.getOwnDesc == nil || b.hasOwn == nil {
+		return name
+	}
+	descriptor, err := b.getOwnDesc(goja.Undefined(), obj, vm.ToValue("message"))
+	prop, ok := descriptor.(*goja.Object)
+	if err != nil || !ok {
+		return name
+	}
+	own, err := b.hasOwn(goja.Undefined(), prop, vm.ToValue("value"))
+	if err != nil || !own.ToBoolean() {
+		return name
+	}
+	message, ok := prop.Get("value").(goja.String)
+	if !ok || message.Length() > 512 {
+		return name
+	}
+	if text := sanitizePublicText(message.String(), "", 200); text != "" {
+		return name + ": " + text
+	}
+	return name
 }
 
-func safeJSErrorMessage(obj *goja.Object) (message string) {
-	message = "promise rejected"
-	defer func() {
-		if recover() != nil {
-			message = "promise rejected"
-		}
-	}()
-	if obj == nil || obj.ClassName() != "Error" {
-		return message
-	}
-	name, ok := obj.Get("name").(goja.String)
-	if !ok {
-		return message
-	}
-	nameText := name.String()
-	if _, ok := standardJSErrorNames[nameText]; !ok {
-		return message
-	}
-	errorMessage, ok := obj.Get("message").(goja.String)
-	if !ok || errorMessage.Length() == 0 {
-		return nameText
-	}
-	text := sanitizePublicText(errorMessage.String(), "", 200)
-	if text == "" {
-		return nameText
-	}
-	return truncateUTF8(nameText+": "+text, 240)
-}
-
-// safeRejectionMessage returns a bounded rejection message using an explicit
-// primitive whitelist without ever calling String() on Symbol, BigInt, or arbitrary JS objects.
-func safeRejectionMessage(v goja.Value) string {
+// safeRejectionMessage extracts bounded text without coercing JS objects.
+func safeRejectionMessage(vm *goja.Runtime, b *pristineBuiltins, v goja.Value) string {
 	if v == nil || goja.IsUndefined(v) || goja.IsNull(v) {
 		return "unknown error"
 	}
 	if obj, isObj := v.(*goja.Object); isObj {
-		return safeJSErrorMessage(obj)
+		return b.errorMessage(vm, obj)
 	}
 	if _, isSym := v.(*goja.Symbol); isSym {
 		return "promise rejected (symbol)"
@@ -1051,11 +1046,11 @@ func safeRejectionMessage(v goja.Value) string {
 	if goja.IsBigInt(v) {
 		return "promise rejected (bigint)"
 	}
-	if s, ok := v.(interface{ Length() int }); ok {
+	if s, ok := v.(goja.String); ok {
 		if s.Length() > 512 {
 			return "promise rejected (string exceeds 512 chars)"
 		}
-		return truncateUTF8(v.String(), 240)
+		return truncateUTF8(s.String(), 240)
 	}
 	switch exp := v.Export().(type) {
 	case bool, int64, float64:
@@ -1225,10 +1220,13 @@ func runInVM(execCtx context.Context, run *sandboxRun, argsJSON string, code str
 	if builtins.jsonParse == nil {
 		return nil, errors.New("JSON.parse unavailable in VM")
 	}
+	formatErr := func(err error) error {
+		return errors.New(formatRunError(err, execCtx, vm, builtins))
+	}
 
 	argsJS, err := builtins.jsonParse(goja.Undefined(), vm.ToValue(argsJSON))
 	if err != nil {
-		return nil, errors.New(formatRunError(err, execCtx))
+		return nil, formatErr(err)
 	}
 	_ = vm.GlobalObject().DefineDataProperty("args", argsJS, goja.FLAG_FALSE, goja.FLAG_FALSE, goja.FLAG_TRUE)
 	if _, err := vm.RunString(`(function deepFreeze(o) {
@@ -1237,7 +1235,7 @@ func runInVM(execCtx context.Context, run *sandboxRun, argsJSON string, code str
 			for (const k of Object.keys(o)) { deepFreeze(o[k]); }
 		}
 	})(args);`); err != nil {
-		return nil, errors.New(formatRunError(err, execCtx))
+		return nil, formatErr(err)
 	}
 
 	toJSValue := func(v any) goja.Value {
@@ -1314,6 +1312,7 @@ func runInVM(execCtx context.Context, run *sandboxRun, argsJSON string, code str
 
 	toolsObj := vm.NewObject()
 	asyncToolsObj := vm.NewObject()
+	_ = asyncToolsObj.SetPrototype(nil)
 	_ = toolsObj.Set("call", callFn)
 	_ = toolsObj.Set("list", listFn)
 	_ = toolsObj.Set("requestWrite", requestWriteFn)
@@ -1321,6 +1320,12 @@ func runInVM(execCtx context.Context, run *sandboxRun, argsJSON string, code str
 	_ = toolsObj.Set("batch", batchFn)
 	_ = toolsObj.Set("parallel", batchFn)
 
+	// The async function settles a native Promise on the VM thread.
+	factory, err := vm.RunString(`read => async args => read(args)`)
+	if err != nil {
+		return nil, formatErr(err)
+	}
+	wrapAsync, _ := goja.AssertFunction(factory)
 	for _, spec := range run.exec.readTools {
 		if !isSafeJSIdentifier(spec.name) {
 			continue
@@ -1329,28 +1334,15 @@ func runInVM(execCtx context.Context, run *sandboxRun, argsJSON string, code str
 			continue
 		}
 		toolName := spec.name
-		_ = toolsObj.Set(toolName, func(call goja.FunctionCall) goja.Value {
+		read := vm.ToValue(func(call goja.FunctionCall) goja.Value {
 			return invokeDirect(toolName, call.Arguments)
 		})
-		_ = asyncToolsObj.Set(toolName, func(call goja.FunctionCall) (ret goja.Value) {
-			promise, resolve, reject := vm.NewPromise()
-			defer func() {
-				if recovered := recover(); recovered != nil {
-					switch value := recovered.(type) {
-					case *goja.Exception:
-						_ = reject(value.Value())
-					case goja.Value:
-						_ = reject(value)
-					default:
-						panic(recovered)
-					}
-					ret = vm.ToValue(promise)
-				}
-			}()
-			result := invokeDirect(toolName, call.Arguments)
-			_ = resolve(result)
-			return vm.ToValue(promise)
-		})
+		asyncRead, err := wrapAsync(goja.Undefined(), read)
+		if err != nil {
+			return nil, formatErr(err)
+		}
+		_ = toolsObj.Set(toolName, read)
+		_ = asyncToolsObj.Set(toolName, asyncRead)
 	}
 	_ = toolsObj.Set("async", asyncToolsObj)
 
@@ -1361,13 +1353,13 @@ func runInVM(execCtx context.Context, run *sandboxRun, argsJSON string, code str
 	_ = vm.Set("requestWrite", requestWriteFn)
 	_ = vm.Set("plan", planObj)
 	if _, err := vm.RunString(`Object.freeze(tools.async); Object.freeze(tools);`); err != nil {
-		return nil, errors.New(formatRunError(err, execCtx))
+		return nil, formatErr(err)
 	}
 
 	wrapped := "(async function() {\n\"use strict\";\n" + code + "\n})()"
 	val, runErr := vm.RunString(wrapped)
 	if runErr != nil {
-		return nil, errors.New(formatRunError(runErr, execCtx))
+		return nil, formatErr(runErr)
 	}
 
 	targetVal := val
@@ -1377,7 +1369,7 @@ func runInVM(execCtx context.Context, run *sandboxRun, argsJSON string, code str
 			case goja.PromiseStateFulfilled:
 				targetVal = p.Result()
 			case goja.PromiseStateRejected:
-				return nil, fmt.Errorf("script rejected: %s", safeRejectionMessage(p.Result()))
+				return nil, fmt.Errorf("script rejected: %s", safeRejectionMessage(vm, builtins, p.Result()))
 			default:
 				return nil, errors.New("script returned an unsettled promise")
 			}
@@ -1387,7 +1379,7 @@ func runInVM(execCtx context.Context, run *sandboxRun, argsJSON string, code str
 	budget := newExportBudget(execCtx, builtins)
 	exported, err := exportBounded(vm, targetVal, 0, budget)
 	if err != nil {
-		return nil, errors.New(formatRunError(err, execCtx))
+		return nil, formatErr(err)
 	}
 	return exported, nil
 }
@@ -1410,7 +1402,7 @@ func isSafeJSIdentifier(s string) bool {
 	return true
 }
 
-func formatRunError(err error, execCtx context.Context) string {
+func formatRunError(err error, execCtx context.Context, vm *goja.Runtime, builtins *pristineBuiltins) string {
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(execCtx.Err(), context.DeadlineExceeded) {
 		return "execution timed out"
 	}
@@ -1423,7 +1415,7 @@ func formatRunError(err error, execCtx context.Context) string {
 	}
 	var jsEx *goja.Exception
 	if errors.As(err, &jsEx) {
-		return safeRejectionMessage(jsEx.Value())
+		return safeRejectionMessage(vm, builtins, jsEx.Value())
 	}
 	return truncateUTF8(err.Error(), 240)
 }

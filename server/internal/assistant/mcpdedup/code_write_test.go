@@ -13,7 +13,7 @@ func TestCodeWriteApprovalReceiptKeepsOneFlight(t *testing.T) {
 	d := New()
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
-	req := NewRequest("session", "op-1", "todo_update", json.RawMessage(`{"id":"todo_1"}`)).WithAssistant(true)
+	req := NewRequest("session", "op-1", "task_update", json.RawMessage(`{"id":"todo_1","notes":"updated"}`)).WithAssistant(true)
 	req.codeWriteHash = "1234567890abcdef"
 	approve := make(chan struct{})
 	advanced := make(chan error, 1)

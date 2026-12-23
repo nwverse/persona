@@ -645,13 +645,11 @@ func (s *Service) toolTodoUpdate(ctx context.Context, machine, self string, args
 			return "", err
 		}
 	}
-	var e db.TodoEdit
-	if revision, err := ownercard.ClaimTodoUpdate(ctx, machine, self, args); err != nil {
+	expected, err := ownercard.ClaimTaskEdit(ctx, machine, self, ownercard.LegacyTodoUpdateTool, args)
+	if err != nil {
 		return "", err
-	} else if revision != nil {
-		expected := time.Unix(0, *revision)
-		e.ExpectedUpdatedAt = &expected
 	}
+	e := db.TodoEdit{ExpectedUpdatedAt: expected}
 	changed := false
 	for _, f := range []struct {
 		name string
