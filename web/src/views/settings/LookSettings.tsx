@@ -11,29 +11,34 @@ import { contentThemeKey } from "../../ui/extension-theme-choice";
 import { PaletteContext } from "../../ui/extension-theme-provider";
 import { Icon } from "../../ui/icons";
 import {
-  ACCENT_PRESETS, accentTokens, PRESET_COLORS, setTextSize,
-  SURFACE_STYLES, TEXT_SIZES, useAccentChoice, useGlassTranslucency, usePersonaAccent, useSurfaceStyle, useTextSize,
+  ACCENT_PRESETS, accentTokens, PRESET_COLORS,
+  SURFACE_STYLES, TEXT_SIZES,
   type AccentChoice, type Pair, type SurfaceStyle, type TextSize,
-  TRAY_HEIGHTS, useTrayHeight, type TrayHeight,
-  setAccentChoice, setGlassTranslucency, setSurfaceStyle, setTrayHeight,
+  TRAY_HEIGHTS, type TrayHeight,
   CHAT_WIDTHS, CHAT_COMPOSER_WIDTHS, type ChatWidth, type ChatComposerWidth,
-  setReplyHighlight, useReplyHighlight,
 } from "../../ui/look";
+import {
+  setAccentChoice, setGlassTranslucency, setReplyHighlight, setSurfaceStyle, setTextSize, setTrayHeight,
+  useAccentChoice, useGlassTranslucency, usePersonaAccent, useReplyHighlight, useSurfaceStyle, useTextSize, useTrayHeight,
+} from "../../ui/look-controls";
 import { saveDisplayEdits, useDisplayLayout, useRecentChatsSetting, useTopicsBarSetting, visibilityEdit } from "../display-placement-edits";
 import { NAV_SIDEBAR_USAGE, projectSidebarFooter, SIDEBAR_FOOTER_REGION } from "../sidebar-placements";
 import { setChatComposerWidth, setChatWidth, useChatComposerWidth, useChatWidth } from "../../ui/look-chat";
 import { useSidebarConversationTreeEnabled, writeSidebarConversationTreeEnabled } from "../../lib/sidebar-conversation-tree";
-import { DIRECTIONS_MAX_VISIBLE_PRESETS, setDirectionsMaxVisible, useDirectionsMaxVisible } from "../../lib/sidebar-directions";
+import { useDirectionsMaxVisible } from "../../lib/sidebar-directions";
+import { DIRECTIONS_MAX_VISIBLE_PRESETS, setDirectionsMaxVisible } from "../../lib/sidebar-directions-settings";
 import {
-  DIRECTIONS_ORDER_OPTIONS,
-  setDirectionsOrder,
-  setSidebarTimeSort,
-  TIME_SORT_MODES,
   useDirectionsOrder,
   useSidebarTimeSort,
   type DirectionsOrder,
   type SidebarTimeSortMode,
 } from "../../lib/sidebar-time-sort";
+import {
+  DIRECTIONS_ORDER_OPTIONS,
+  setDirectionsOrder,
+  setSidebarTimeSort,
+  TIME_SORT_MODES,
+} from "../../lib/sidebar-time-sort-settings";
 import { USAGE_ALERT_MAX, USAGE_ALERT_MIN, useSidebarUsageMode, useUsageAlertAt, type SidebarUsageMode } from "../../lib/sidebar-usage";
 import { setSidebarUsageMode, setUsageAlertAt, SIDEBAR_USAGE_MODES, USAGE_ALERT_STEP } from "../../lib/sidebar-usage-settings";
 import { setSidebarIconMode, useSidebarIconMode } from "../../lib/sidebar-icons";

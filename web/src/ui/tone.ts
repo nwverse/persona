@@ -4,10 +4,10 @@
 // before the first paint. "dimmed" and "warm" keep the ids the dark-only picker saved (#19382), so earlier choices stay.
 import { useSyncExternalStore } from "react";
 import tokens from "../styles.css?page-tokens";
+import { TONES, type Tone } from "./tone-names";
 
 export type Scheme = "light" | "dark";
-export const TONES = ["default", "graphite", "dimmed", "warm", "midnight", "oled", "forest", "lavender", "paper"] as const;
-export type Tone = (typeof TONES)[number];
+export { TONES, type Tone };
 
 /** index.html reads these before the first paint. */
 export const TONE_KEYS: Record<Scheme, string> = { light: "persona.lightTheme", dark: "persona.darkTheme" };

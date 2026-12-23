@@ -28,12 +28,8 @@ import startupNamespaces from "../i18n/startup-namespaces.json";
 import { resetDirectionNames } from "../lib/direction-names";
 import { resetDirectionTree } from "../lib/direction-tree";
 import { setSidebarCollapsed } from "../lib/layout";
-import {
-  HIDDEN_NAV_PAGES_KEY,
-  resetHiddenNavPages,
-  resetSidebarRowDisplay,
-  ROW_DISPLAY_KEY,
-} from "../lib/sidebar-display";
+import { HIDDEN_NAV_PAGES_KEY, ROW_DISPLAY_KEY } from "../lib/sidebar-display";
+import { resetHiddenNavPages, resetSidebarRowDisplay } from "../lib/sidebar-display-settings";
 import { resetSidebarPrefs, setPageShown } from "../lib/sidebar-pages";
 import { refresh, reset } from "../lib/store";
 import { href } from "../lib/router";

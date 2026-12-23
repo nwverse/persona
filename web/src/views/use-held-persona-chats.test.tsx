@@ -6,7 +6,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import type { AgentMutes } from "../lib/agent-groups";
 import { groupPreview } from "../lib/conversation-groups";
-import { resetSidebarTimeSort, setSidebarTimeSort } from "../lib/sidebar-time-sort";
+import { resetSidebarTimeSort, setSidebarTimeSort } from "../lib/sidebar-time-sort-settings";
 import type { AssistantInfo, Session } from "../lib/types";
 import { personaChatOrder } from "./sidebar-persona-order";
 import { useHeldPersonaChats, type HeldPersonaChats } from "./use-held-persona-chats";

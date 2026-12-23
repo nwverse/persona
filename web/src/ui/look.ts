@@ -2,7 +2,6 @@
 // TextSize.swift; docs/web/web.md "Theme color and text size"). Both live in this browser only. The defaults add nothing to the page: no attribute,
 // no style element, so the page is what it was before these existed. An extension theme (ExtensionThemePicker) still
 // lays its colors over whichever theme color is chosen: its tokens are inline on <html>, above any stylesheet.
-import { useSyncExternalStore } from "react";
 import {
   ACCENT_KEY, DEFAULT_ACCENT, DEFAULT_SURFACE_STYLE, DEFAULT_TEXT_SIZE, DEFAULT_UI_PRESET,
   parseTheme, savedAppearanceChoice, SURFACE_STYLE_KEY, TEXT_SIZE_KEY, THEME_KEY, UI_PRESET_KEY,
@@ -10,7 +9,7 @@ import {
 import { isSafeUiMode } from "../lib/settings/safe-ui";
 import { SCHEME_ATTR } from "../lib/terminal-scheme-attr";
 import { meetContrast, MIN_ROLE_CONTRAST, MIN_TEXT_CONTRAST } from "./extension-theme";
-import { TONES, type Tone } from "./tone";
+import { TONES, type Tone } from "./tone-names";
 
 export { SURFACE_STYLE_KEY, TEXT_SIZE_KEY, UI_PRESET_KEY };
 
@@ -328,54 +327,10 @@ if (typeof window !== "undefined")
     notify();
   });
 
-export function setReplyHighlight(value: ReplyHighlight) {
-  saveLook(REPLY_HIGHLIGHT_KEY, value);
-}
-
 /** The chosen persona's accent (Persona.tsx, each time the hub's list or the choice changes); null: it brings none. */
 export function setPersonaAccent(p: Pair | null) {
   const before = read(PERSONA_ACCENT_KEY);
   const next = p ? JSON.stringify(p) : null;
   if (before === next) return;
   saveLook(PERSONA_ACCENT_KEY, next);
-}
-
-export function setSurfaceStyle(s: SurfaceStyle) {
-  saveLook(SURFACE_STYLE_KEY, s === DEFAULT_SURFACE_STYLE ? null : s);
-}
-
-export function setGlassTranslucency(value: number) {
-  const clamped = clampTranslucency(value);
-  saveLook(GLASS_TRANSLUCENCY_KEY, clamped === DEFAULT_GLASS_TRANSLUCENCY ? null : String(clamped));
-}
-
-export function setUiPreset(id: UiPreset) {
-  saveLook(UI_PRESET_KEY, id === DEFAULT_UI_PRESET ? null : id);
-}
-
-export function setAccentChoice(c: AccentChoice) {
-  saveLook(ACCENT_KEY, c === DEFAULT_ACCENT ? null : c);
-}
-
-export function setTextSize(s: TextSize) {
-  saveLook(TEXT_SIZE_KEY, s === DEFAULT_TEXT_SIZE ? null : s);
-}
-
-export const useAccentChoice = () => useSyncExternalStore(subscribe, accentChoice);
-export const useReplyHighlight = () => useSyncExternalStore(subscribe, replyHighlight);
-export const useTextSize = () => useSyncExternalStore(subscribe, textSize);
-export const useTrayHeight = () => useSyncExternalStore(subscribe, trayHeight);
-
-export function setTrayHeight(height: TrayHeight) {
-  saveLook(TRAY_HEIGHT_KEY, height === DEFAULT_TRAY_HEIGHT ? null : height);
-}
-
-export const useSurfaceStyle = () => useSyncExternalStore(subscribe, surfaceStyle);
-export const useGlassTranslucency = () => useSyncExternalStore(subscribe, glassTranslucency);
-export const useUiPreset = () => useSyncExternalStore(subscribe, uiPreset);
-/** Serialized so useSyncExternalStore sees the same value until it changes. */
-const personaAccentRaw = () => read(PERSONA_ACCENT_KEY);
-export function usePersonaAccent(): Pair | null {
-  useSyncExternalStore(subscribe, personaAccentRaw);
-  return savedPersonaAccent();
 }

@@ -18,7 +18,7 @@ import { resetDirectionNames } from "../lib/direction-names";
 import { DIRECTION_SESSIONS_FEATURE, resetDirectionSessions } from "../lib/direction-sessions";
 import { refreshDirectionTree, resetDirectionTree, type DirectionTree } from "../lib/direction-tree";
 import { writeSidebarConversationTreeEnabled } from "../lib/sidebar-conversation-tree";
-import { setSidebarRowDisplayOption } from "../lib/sidebar-display";
+import { setSidebarRowDisplayOption } from "../lib/sidebar-display-settings";
 import { SIDEBAR_KEEP_PLACE_KEY } from "../lib/labs-sidebar-keep-place";
 import { holdSidebarScroll, sidebarScrollHeld } from "../lib/sidebar-api";
 import { refresh, reset } from "../lib/store";

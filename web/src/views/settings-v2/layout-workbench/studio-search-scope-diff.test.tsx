@@ -25,7 +25,7 @@ vi.hoisted(() => {
 import { initI18n } from "../../../i18n";
 import * as extSlots from "../../../lib/extension-slots";
 import { loadPages } from "../../../lib/lazy-page";
-import { resetHiddenNavPages, resetSidebarRowDisplay, setNavPageHidden, setSidebarRowDisplayOption } from "../../../lib/sidebar-display";
+import { resetHiddenNavPages, resetSidebarRowDisplay, setNavPageHidden, setSidebarRowDisplayOption } from "../../../lib/sidebar-display-settings";
 import { resetSidebarPrefs } from "../../../lib/sidebar-pages";
 import * as client from "../../../lib/ui-placements-client";
 import {

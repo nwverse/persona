@@ -6,20 +6,8 @@ import { useLoadedArtifactsEnabled } from "../../../lib/artifacts-availability";
 import { useLoadedExtensionSlot } from "../../../lib/extension-slots";
 import { useChosenManager } from "../../../lib/manager-choice";
 import { useMessagesHome } from "../../../lib/messages-home";
-import {
-  DEFAULT_ROW_DISPLAY,
-  isProtectedNavPage,
-  resetHiddenNavPages,
-  resetSidebarRowDisplay,
-  restoreHiddenNavPages,
-  restoreSidebarRowDisplay,
-  setNavPageHidden,
-  setSidebarRowDisplayOption,
-  useHiddenNavPages,
-  useSidebarRowDisplay,
-  useSyncedSidebarVisibility,
-  type SidebarRowDisplayKey,
-} from "../../../lib/sidebar-display";
+import { DEFAULT_ROW_DISPLAY, isProtectedNavPage, useHiddenNavPages, useSidebarRowDisplay, useSyncedSidebarVisibility, type SidebarRowDisplayKey } from "../../../lib/sidebar-display";
+import { resetHiddenNavPages, resetSidebarRowDisplay, restoreHiddenNavPages, restoreSidebarRowDisplay, setNavPageHidden, setSidebarRowDisplayOption } from "../../../lib/sidebar-display-settings";
 import { useSidebarIconMode } from "../../../lib/sidebar-icons";
 import { arrangeSections, pageKey as canonicalPageKey, readSidebarOmitted, removePageGroup, placePage, sidebarPageEnabled, useSidebarOmitted, type SidebarPrefs } from "../../../lib/sidebar-pages";
 import { addPageGroup, movePage, renamePageGroup } from "../../../lib/sidebar-page-more";

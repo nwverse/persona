@@ -1,6 +1,7 @@
 import { t } from "../i18n";
 import { setConversationTopicsBarShown, useConversationTopicsBarShown } from "../lib/conversation-topics-bar";
-import { DEFAULT_ROW_DISPLAY, setSidebarRowDisplayOption, type SidebarRowDisplayKey } from "../lib/sidebar-display";
+import { DEFAULT_ROW_DISPLAY, type SidebarRowDisplayKey } from "../lib/sidebar-display";
+import { setSidebarRowDisplayOption } from "../lib/sidebar-display-settings";
 import { RECENT_COUNTS, RECENT_DEFAULT, setRecentCount, useRecentCount } from "../lib/sidebar-recent";
 import { sidebarUsageMode } from "../lib/sidebar-usage";
 import { setSidebarUsageMode } from "../lib/sidebar-usage-settings";

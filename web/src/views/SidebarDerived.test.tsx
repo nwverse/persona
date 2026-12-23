@@ -45,7 +45,7 @@ import { resetDirectionTree, type DirectionTree } from "../lib/direction-tree";
 import { getState, patchAssistant, refreshAssistant, reset, upsertSession } from "../lib/store";
 import { sidebarDerivedNav, writeSidebarDerivedNav } from "../lib/labs";
 import { clearSidebarLocate, locateInSidebar } from "../lib/sidebar-api";
-import { resetSidebarTimeSort, setSidebarTimeSort } from "../lib/sidebar-time-sort";
+import { resetSidebarTimeSort, setSidebarTimeSort } from "../lib/sidebar-time-sort-settings";
 import { t } from "../i18n";
 import type { AssistantInfo, Session } from "../lib/types";
 import { Icon } from "../ui/icons";

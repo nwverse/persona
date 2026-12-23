@@ -262,7 +262,8 @@ describe("sidebar entry visibility", () => {
     hub = { start: "inbox", pages, sidebar_omitted: ["inbox", "settings", "knowledge", "kb", "schedules", "token_usage", TODAY, "future", null, ""] };
     const client = await load();
     const { getSidebarOmitted, getSidebarPrefs, setPageShown } = await loadPages();
-    const { setNavPageHidden, getHiddenNavPages } = await import("./sidebar-display");
+    const { getHiddenNavPages } = await import("./sidebar-display");
+    const { setNavPageHidden } = await import("./sidebar-display-settings");
     setNavPageHidden("home", true);
     await client.hello(capable);
     expect([...getSidebarOmitted()]).toEqual(["inbox", "kb", "routines", "machines", TODAY, "future"]);
@@ -336,7 +337,8 @@ describe("sidebar entry visibility", () => {
   it("ignores stale PATCH responses, rejects missing receipts and falls back to local-only on a legacy hub", async () => {
     const client = await load();
     const { getSidebarOmitted } = await loadPages();
-    const { getHiddenNavPages, setNavPageHidden } = await import("./sidebar-display");
+    const { getHiddenNavPages } = await import("./sidebar-display");
+    const { setNavPageHidden } = await import("./sidebar-display-settings");
     setNavPageHidden("home", true);
     await client.hello(capable);
     let answer!: (response: Response) => void;

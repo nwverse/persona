@@ -381,7 +381,7 @@ let openPanel: typeof import("../lib/panel").openPanel;
 let SidePanel: typeof import("../views/shell/overlays/SidePanel").SidePanel;
 let Dialog: typeof import("./atoms").Dialog;
 let applyLook: typeof import("./look").applyLook;
-let setSurfaceStyle: typeof import("./look").setSurfaceStyle;
+let setSurfaceStyle: typeof import("./look-controls").setSurfaceStyle;
 let host: HTMLDivElement;
 let root: Root;
 
@@ -440,7 +440,8 @@ beforeAll(async () => {
   ({ closePanel, openPanel } = await import("../lib/panel"));
   ({ SidePanel } = await import("../views/shell/overlays/SidePanel"));
   ({ Dialog } = await import("./atoms"));
-  ({ applyLook, setSurfaceStyle } = await import("./look"));
+  ({ applyLook } = await import("./look"));
+  ({ setSurfaceStyle } = await import("./look-controls"));
 }, 30_000);
 
 beforeEach(() => {

@@ -7,8 +7,7 @@ import { timeMs } from "./times";
 // ── Directions ordering preference ──────────────────────────────────────────
 
 export const DIRECTIONS_ORDER_KEY = "persona.sidebar-directions-order";
-export const DIRECTIONS_ORDER_OPTIONS = ["manual", "recent"] as const;
-export type DirectionsOrder = (typeof DIRECTIONS_ORDER_OPTIONS)[number];
+export type DirectionsOrder = "manual" | "recent";
 export const DIRECTIONS_ORDER_DEFAULT: DirectionsOrder = "manual";
 
 export function parseDirectionsOrder(raw: string | null): DirectionsOrder {
@@ -20,7 +19,6 @@ let directionsOrderCached: { raw: string | null; value: DirectionsOrder } = {
   raw: null,
   value: DIRECTIONS_ORDER_DEFAULT,
 };
-let directionsOrderVolatile: DirectionsOrder | null = null;
 
 const notifyDirectionsOrder = () => directionsOrderListeners.forEach((l) => l());
 const subscribeDirectionsOrder = (l: () => void) => {
@@ -29,7 +27,6 @@ const subscribeDirectionsOrder = (l: () => void) => {
 };
 
 export function getDirectionsOrder(): DirectionsOrder {
-  if (directionsOrderVolatile !== null) return directionsOrderVolatile;
   let raw: string | null = null;
   try {
     raw = localStorage.getItem(DIRECTIONS_ORDER_KEY);
@@ -42,26 +39,6 @@ export function getDirectionsOrder(): DirectionsOrder {
   return directionsOrderCached.value;
 }
 
-export function setDirectionsOrder(order: DirectionsOrder): void {
-  const normalized: DirectionsOrder = order === "recent" ? "recent" : DIRECTIONS_ORDER_DEFAULT;
-  const raw = normalized === DIRECTIONS_ORDER_DEFAULT ? null : normalized;
-  try {
-    if (raw !== null) localStorage.setItem(DIRECTIONS_ORDER_KEY, raw);
-    else localStorage.removeItem(DIRECTIONS_ORDER_KEY);
-    directionsOrderVolatile = null;
-  } catch {
-    directionsOrderVolatile = normalized;
-  }
-  directionsOrderCached = { raw, value: normalized };
-  notifyDirectionsOrder();
-}
-
-export function resetDirectionsOrder(): DirectionsOrder {
-  const before = getDirectionsOrder();
-  setDirectionsOrder(DIRECTIONS_ORDER_DEFAULT);
-  return before;
-}
-
 export function useDirectionsOrder(): DirectionsOrder {
   return useSyncExternalStore(subscribeDirectionsOrder, getDirectionsOrder, () => DIRECTIONS_ORDER_DEFAULT);
 }
@@ -70,8 +47,7 @@ export function useDirectionsOrder(): DirectionsOrder {
 
 export const TIME_SORT_KEY = "persona.sidebar-time-sort";
 
-export const TIME_SORT_MODES = ["off", "minute", "hour", "day"] as const;
-export type SidebarTimeSortMode = (typeof TIME_SORT_MODES)[number];
+export type SidebarTimeSortMode = "off" | "minute" | "hour" | "day";
 export type TimeSortBucket = Exclude<SidebarTimeSortMode, "off">;
 export const TIME_SORT_DEFAULT: SidebarTimeSortMode = "off";
 
@@ -134,7 +110,6 @@ let timeSortCached: { raw: string | null; value: SidebarTimeSortMode } = {
   raw: null,
   value: TIME_SORT_DEFAULT,
 };
-let timeSortVolatile: SidebarTimeSortMode | null = null;
 
 const notifyTimeSort = () => timeSortListeners.forEach((l) => l());
 const subscribeTimeSort = (l: () => void) => {
@@ -143,7 +118,6 @@ const subscribeTimeSort = (l: () => void) => {
 };
 
 export function getSidebarTimeSort(): SidebarTimeSortMode {
-  if (timeSortVolatile !== null) return timeSortVolatile;
   let raw: string | null = null;
   try {
     raw = localStorage.getItem(TIME_SORT_KEY);
@@ -156,27 +130,6 @@ export function getSidebarTimeSort(): SidebarTimeSortMode {
   return timeSortCached.value;
 }
 
-export function setSidebarTimeSort(mode: SidebarTimeSortMode): void {
-  const normalized = normalizeTimeSortMode(mode);
-  const raw = serializeTimeSortMode(normalized);
-  try {
-    if (raw !== null) localStorage.setItem(TIME_SORT_KEY, raw);
-    else localStorage.removeItem(TIME_SORT_KEY);
-    timeSortVolatile = null;
-  } catch {
-    timeSortVolatile = normalized;
-  }
-  const changed = timeSortCached.value !== normalized || timeSortCached.raw !== raw;
-  timeSortCached = { raw, value: normalized };
-  if (changed) notifyTimeSort();
-}
-
-export function resetSidebarTimeSort(): SidebarTimeSortMode {
-  const before = getSidebarTimeSort();
-  setSidebarTimeSort(TIME_SORT_DEFAULT);
-  return before;
-}
-
 export function useSidebarTimeSort(): SidebarTimeSortMode {
   return useSyncExternalStore(subscribeTimeSort, getSidebarTimeSort, () => TIME_SORT_DEFAULT);
 }
@@ -185,12 +138,10 @@ export function useSidebarTimeSort(): SidebarTimeSortMode {
 if (typeof window !== "undefined") {
   window.addEventListener("storage", (e) => {
     if (e.key === null || e.key === DIRECTIONS_ORDER_KEY) {
-      directionsOrderVolatile = null;
       directionsOrderCached = { raw: null, value: DIRECTIONS_ORDER_DEFAULT };
       notifyDirectionsOrder();
     }
     if (e.key === null || e.key === TIME_SORT_KEY) {
-      timeSortVolatile = null;
       timeSortCached = { raw: null, value: TIME_SORT_DEFAULT };
       notifyTimeSort();
     }

@@ -5,7 +5,8 @@ import { t } from "../../i18n";
 import { isSafeUiMode } from "../../lib/settings/safe-ui";
 import { createSurfaceHost, type SurfaceState } from "../../lib/settings/surface-host";
 import { Button, Pill, toast } from "../../ui/atoms";
-import { applyUiPreset, setUiPreset, useUiPreset, type UiPreset } from "../../ui/look";
+import { applyUiPreset, type UiPreset } from "../../ui/look";
+import { setUiPreset, useUiPreset } from "../../ui/look-controls";
 import { Group, Row, Switch } from "../settings/SettingsParts";
 
 interface TokenPreset {

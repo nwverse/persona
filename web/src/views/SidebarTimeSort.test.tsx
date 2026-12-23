@@ -23,18 +23,20 @@ import { useStabilizedActivityOrder } from "../lib/agent-sort";
 import { resetDirectionNames } from "../lib/direction-names";
 import { resetDirectionTree, type DirectionTree } from "../lib/direction-tree";
 import { writeSidebarDerivedNav } from "../lib/labs";
-import { resetDirectionsMaxVisible, setDirectionsMaxVisible } from "../lib/sidebar-directions";
-import { resetSidebarRowDisplay } from "../lib/sidebar-display";
+import { resetDirectionsMaxVisible, setDirectionsMaxVisible } from "../lib/sidebar-directions-settings";
+import { resetSidebarRowDisplay } from "../lib/sidebar-display-settings";
 import {
   DIRECTIONS_ORDER_KEY,
   getDirectionsOrder,
   getSidebarTimeSort,
+  TIME_SORT_KEY,
+} from "../lib/sidebar-time-sort";
+import {
   resetDirectionsOrder,
   resetSidebarTimeSort,
   setDirectionsOrder,
   setSidebarTimeSort,
-  TIME_SORT_KEY,
-} from "../lib/sidebar-time-sort";
+} from "../lib/sidebar-time-sort-settings";
 import { getState, patchAssistant, refresh, reset } from "../lib/store";
 import type { AssistantInfo, Session } from "../lib/types";
 import { Toasts } from "../ui/atoms";

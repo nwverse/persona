@@ -1,13 +1,5 @@
-// Local display preferences for the Web sidebar (#27527):
-// 1. Per-row metadata visibility on Persona chats & pinned direction rows (machine badge, fork/origin icon, timestamp,
-//    and secondary status/count hints). Only the direction badge starts hidden.
-// 2. Per-entry visibility for primary navigation and More pages (built-in optional pages and installed extension
-//    nav_page entries), chosen in Settings › Appearance (views/settings/SidebarNavVisibility.tsx). Core recovery entries
-//    (Settings) are protected from being hidden; hiding only removes the sidebar/More entry while keeping direct routes
-//    and ⌘K quick search reachable.
-//
-// Stored in localStorage in this browser only, synchronized across tabs via the `storage` event, and removed when at
-// default (matching lib/sidebar-icons.ts and lib/sidebar-recent.ts).
+// Local display preferences for the Web sidebar (#27527). Read-only hooks & storage sync stay here for the first screen;
+// Settings/menu writers live in sidebar-display-settings.ts to keep them off FIRST_SCREEN_BUDGET.
 import { useSyncExternalStore } from "react";
 import { useStore } from "./store";
 import { usePublicUIPlacementsReadOnly } from "./ui-placements-client";
@@ -47,29 +39,23 @@ export const PROTECTED_NAV_PAGES: ReadonlySet<string> = new Set(["settings"]);
 
 export const isProtectedNavPage = (k: string): boolean => PROTECTED_NAV_PAGES.has(k);
 
-export const isDefaultRowDisplay = (prefs: SidebarRowDisplayPrefs): boolean =>
-  ROW_KEYS.every((key) => prefs[key] === DEFAULT_ROW_DISPLAY[key]);
-
 export function parseRowDisplay(raw: string | null): SidebarRowDisplayPrefs {
   if (!raw) return DEFAULT_ROW_DISPLAY;
   try {
     const o = JSON.parse(raw) as Record<string, unknown> | null;
     if (!o || typeof o !== "object") return DEFAULT_ROW_DISPLAY;
     const next = { ...DEFAULT_ROW_DISPLAY };
-    for (const key of ROW_KEYS) next[key] = typeof o[key] === "boolean" ? o[key] : DEFAULT_ROW_DISPLAY[key];
-    return isDefaultRowDisplay(next) ? DEFAULT_ROW_DISPLAY : next;
+    let changed = false;
+    for (const key of ROW_KEYS) {
+      if (typeof o[key] === "boolean") {
+        next[key] = o[key];
+        if (next[key] !== DEFAULT_ROW_DISPLAY[key]) changed = true;
+      }
+    }
+    return changed ? next : DEFAULT_ROW_DISPLAY;
   } catch {
     return DEFAULT_ROW_DISPLAY;
   }
-}
-
-export function serializeRowDisplay(p: SidebarRowDisplayPrefs): string | null {
-  if (isDefaultRowDisplay(p)) return null;
-  const out: Partial<SidebarRowDisplayPrefs> = {};
-  for (const k of ROW_KEYS) {
-    if (p[k] !== DEFAULT_ROW_DISPLAY[k]) out[k] = p[k];
-  }
-  return JSON.stringify(out);
 }
 
 const EMPTY_HIDDEN: ReadonlySet<string> = new Set();
@@ -86,16 +72,10 @@ export function parseHiddenNavPages(raw: string | null): ReadonlySet<string> {
   }
 }
 
-export function serializeHiddenNavPages(set: ReadonlySet<string>): string | null {
-  const cleaned = [...set].filter((k) => k.length > 0 && !PROTECTED_NAV_PAGES.has(k)).sort();
-  return cleaned.length > 0 ? JSON.stringify(cleaned) : null;
-}
-
 // ── row display store ────────────────────────────────────
 
 const rowListeners = new Set<() => void>();
 let rowCached: { raw: string | null; prefs: SidebarRowDisplayPrefs } = { raw: null, prefs: DEFAULT_ROW_DISPLAY };
-let rowVolatile: SidebarRowDisplayPrefs | null = null;
 
 const notifyRow = () => rowListeners.forEach((l) => l());
 const subscribeRow = (l: () => void) => {
@@ -104,7 +84,6 @@ const subscribeRow = (l: () => void) => {
 };
 
 export function getSidebarRowDisplay(): SidebarRowDisplayPrefs {
-  if (rowVolatile) return rowVolatile;
   let raw: string | null = null;
   try {
     raw = localStorage.getItem(ROW_DISPLAY_KEY);
@@ -113,41 +92,6 @@ export function getSidebarRowDisplay(): SidebarRowDisplayPrefs {
   }
   if (raw !== rowCached.raw) rowCached = { raw, prefs: parseRowDisplay(raw) };
   return rowCached.prefs;
-}
-
-function saveRowDisplay(next: SidebarRowDisplayPrefs) {
-  const normalized = isDefaultRowDisplay(next) ? DEFAULT_ROW_DISPLAY : { ...next };
-  const raw = serializeRowDisplay(normalized);
-  try {
-    if (raw !== null) localStorage.setItem(ROW_DISPLAY_KEY, raw);
-    else localStorage.removeItem(ROW_DISPLAY_KEY);
-    rowVolatile = null;
-  } catch {
-    rowVolatile = normalized;
-  }
-  rowCached = { raw, prefs: normalized };
-  notifyRow();
-}
-
-export function setSidebarRowDisplayOption(key: SidebarRowDisplayKey, visible: boolean) {
-  const cur = getSidebarRowDisplay();
-  if (cur[key] === visible) return;
-  saveRowDisplay({ ...cur, [key]: visible });
-}
-
-export function toggleSidebarRowDisplayOption(key: SidebarRowDisplayKey) {
-  const cur = getSidebarRowDisplay();
-  saveRowDisplay({ ...cur, [key]: !cur[key] });
-}
-
-export function restoreSidebarRowDisplay(prefs: SidebarRowDisplayPrefs) {
-  saveRowDisplay(prefs);
-}
-
-export function resetSidebarRowDisplay(): SidebarRowDisplayPrefs {
-  const before = getSidebarRowDisplay();
-  saveRowDisplay(DEFAULT_ROW_DISPLAY);
-  return before;
 }
 
 export function useSidebarRowDisplay(projected = DEFAULT_ROW_DISPLAY): SidebarRowDisplayPrefs {
@@ -159,7 +103,6 @@ export function useSidebarRowDisplay(projected = DEFAULT_ROW_DISPLAY): SidebarRo
 
 const navListeners = new Set<() => void>();
 let navCached: { raw: string | null; hidden: ReadonlySet<string> } = { raw: null, hidden: EMPTY_HIDDEN };
-let navVolatile: ReadonlySet<string> | null = null;
 
 const notifyNav = () => navListeners.forEach((l) => l());
 const subscribeNav = (l: () => void) => {
@@ -168,7 +111,6 @@ const subscribeNav = (l: () => void) => {
 };
 
 export function getHiddenNavPages(): ReadonlySet<string> {
-  if (navVolatile) return navVolatile;
   let raw: string | null = null;
   try {
     raw = localStorage.getItem(HIDDEN_NAV_PAGES_KEY);
@@ -179,51 +121,8 @@ export function getHiddenNavPages(): ReadonlySet<string> {
   return navCached.hidden;
 }
 
-function saveHiddenNavPages(keys: Iterable<string>) {
-  const nextSet = new Set<string>();
-  for (const k of keys) {
-    if (k && !PROTECTED_NAV_PAGES.has(k)) nextSet.add(k);
-  }
-  const normalized = nextSet.size > 0 ? nextSet : EMPTY_HIDDEN;
-  const raw = serializeHiddenNavPages(normalized);
-  try {
-    if (raw !== null) localStorage.setItem(HIDDEN_NAV_PAGES_KEY, raw);
-    else localStorage.removeItem(HIDDEN_NAV_PAGES_KEY);
-    navVolatile = null;
-  } catch {
-    navVolatile = normalized;
-  }
-  navCached = { raw, hidden: normalized };
-  notifyNav();
-}
-
 export function isNavPageHidden(key: string): boolean {
   return !PROTECTED_NAV_PAGES.has(key) && getHiddenNavPages().has(key);
-}
-
-export function setNavPageHidden(key: string, hidden: boolean) {
-  if (!key || PROTECTED_NAV_PAGES.has(key)) return;
-  const cur = getHiddenNavPages();
-  if (cur.has(key) === hidden) return;
-  const next = new Set(cur);
-  if (hidden) next.add(key);
-  else next.delete(key);
-  saveHiddenNavPages(next);
-}
-
-export function toggleNavPageHidden(key: string) {
-  if (!key || PROTECTED_NAV_PAGES.has(key)) return;
-  setNavPageHidden(key, !getHiddenNavPages().has(key));
-}
-
-export function restoreHiddenNavPages(keys: readonly string[]) {
-  saveHiddenNavPages(keys);
-}
-
-export function resetHiddenNavPages(): string[] {
-  const before = [...getHiddenNavPages()];
-  saveHiddenNavPages(EMPTY_HIDDEN);
-  return before;
 }
 
 export const hasSidebarVisibility = (features: readonly string[]) => features.includes("navigation_sidebar_visibility_v1");
@@ -238,12 +137,10 @@ export function useHiddenNavPages(): ReadonlySet<string> {
 if (typeof window !== "undefined") {
   window.addEventListener("storage", (e) => {
     if (e.key === null || e.key === ROW_DISPLAY_KEY) {
-      rowVolatile = null;
       rowCached = { raw: null, prefs: DEFAULT_ROW_DISPLAY };
       notifyRow();
     }
     if (e.key === null || e.key === HIDDEN_NAV_PAGES_KEY) {
-      navVolatile = null;
       navCached = { raw: null, hidden: EMPTY_HIDDEN };
       notifyNav();
     }
