@@ -15,10 +15,10 @@ type logicalPickStore interface {
 }
 
 func (s *Service) logicalExecutionMachine(ctx context.Context, machine, session string) string {
-	return convswitch.ExecutionMachine(ctx, s.store(), machine, session)
+	return convswitch.ExecutionMachine(ctx, s.store(), s.rootMachine(machine, session), session)
 }
 func (s *Service) logicalPickConversation(ctx context.Context, machine, session string) (*db.LogicalConversation, error) {
-	return convswitch.PickConversation(ctx, s.store(), machine, session)
+	return convswitch.PickConversation(ctx, s.store(), s.rootMachine(machine, session), session)
 }
 func (s *Service) logicalUpdatePick(ctx context.Context, session string, change func(models.ModelPick, bool) (*models.ModelPick, bool)) (bool, error) {
 	st, ok := s.store().(logicalPickStore)
@@ -53,7 +53,7 @@ func (s *Service) logicalUpdatePick(ctx context.Context, session string, change 
 			})
 			next = &r
 		}
-		if next.MachineID != c.MachineID {
+		if !s.sameConversationMachine(session, next.MachineID, c.MachineID) {
 			return true, db.ErrConversationEpoch
 		}
 		if picked || next.Launcher != a.Launcher {

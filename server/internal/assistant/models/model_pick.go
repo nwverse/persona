@@ -142,6 +142,7 @@ func (c *Component) ModelPickOf(ctx context.Context, machine, sid string) (Model
 // ReadModelPick distinguishes an absent selection from an unreadable one at delivery boundaries.
 // Store read errors (logical conversation lookup or model-picks book load) surface as the localized
 // assistant-model_pick.err_unreadable error rather than a raw database error.
+// A pick kept under another id of the conversation's computer is returned as machine's.
 func (s *Component) ReadModelPick(ctx context.Context, machine, sid string) (ModelPick, bool, error) {
 	if c, err := s.host.LogicalPickConversation(ctx, machine, sid); err != nil {
 		s.host.Logf("load conversation model pick (%s/%s): %v", machine, textfmt.Short(sid), err)
@@ -149,16 +150,27 @@ func (s *Component) ReadModelPick(ctx context.Context, machine, sid string) (Mod
 	} else if c != nil {
 		a, _ := c.Active()
 		route := c.Route(a.ID)
-		return ModelPick{MachineID: c.MachineID, Launcher: a.Launcher, Model: a.Model, Effort: a.Effort, Source: assistantwire.ModelPickSourceSwitch, Runtime: route.Runtime, Channel: route.Channel}, true, nil
+		return ModelPick{MachineID: machine, Launcher: a.Launcher, Model: a.Model, Effort: a.Effort, Source: assistantwire.ModelPickSourceSwitch, Runtime: route.Runtime, Channel: route.Channel}, true, nil
 	}
 	b := &s.modelPicks
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	if !s.modelPicksLocked(ctx) {
+		b.mu.Unlock()
 		return ModelPick{}, false, i18n.Err("assistant-model_pick.err_unreadable")
 	}
 	p, ok := b.m[sid]
-	return p, ok && p.MachineID == machine, nil
+	b.mu.Unlock() // the comparison below reads the conversation index
+	if !ok || !s.sameMachine(sid, p.MachineID, machine) {
+		return p, false, nil
+	}
+	p.MachineID = machine
+	return p, true, nil
+}
+
+// sameMachine says whether a and b name conversation sid's computer. A pick, pin or mark keeps the id it was made with,
+// and the next caller may use another id of that computer.
+func (c *Component) sameMachine(sid, a, b string) bool {
+	return a == b || c.host.SameConversationMachine(sid, a, b)
 }
 
 type ChatSendModel func(context.Context, string, string, map[string]any, i18n.Lang) error
@@ -456,7 +468,7 @@ func (c *Component) pickEffortSet(ctx context.Context, machine, sid, effort stri
 	}
 	err := c.UpdateModelPick(ctx, sid, func(p ModelPick, had bool) (*ModelPick, bool) {
 		// Logical reads annotate Source, while the segment writer omits it.
-		if !had || p.MachineID != machine || p.At != before.At || *p.ProtoPick() != *before.ProtoPick() {
+		if !had || !c.sameMachine(sid, p.MachineID, machine) || p.At != before.At || *p.ProtoPick() != *before.ProtoPick() {
 			return nil, false
 		}
 		p.Model, p.Effort, p.At = nextModel, nextEffort, time.Now().UTC()
@@ -656,8 +668,7 @@ func (c *Component) ResetLogicalPick(ctx context.Context, purpose string, follow
 func (s *Component) KeepsPickOn(ctx context.Context, sid, machine string) bool {
 	if cfg := s.host.Settings(ctx); cfg.main != "" && cfg.main == sid {
 		// The route may name the main conversation's computer by another id than its root is registered under.
-		return cfg.mainRouteMachine == machine || cfg.mainRouteMachine != "" && machine != "" &&
-			s.host.ConversationMachine(ctx, sid, cfg.mainRouteMachine) == s.host.ConversationMachine(ctx, sid, machine)
+		return s.sameMachine(sid, cfg.mainRouteMachine, machine)
 	}
 	c, ok := s.host.Session(ctx, machine, sid)
 	return ok && c.Assistant

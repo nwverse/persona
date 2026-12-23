@@ -658,12 +658,12 @@ func (s *Service) todoDirectionPolicy(_ context.Context, t Todo) assistantwire.A
 	return assistantwire.AutoReviewPolicyInherit
 }
 
-// conversationMachine is where conversation sid runs: machine when the app named one (as sid's root is registered), the
-// main conversation's machine for the main one, else the computer that lists it as the assistant's, else its persisted
-// direction machine when offline, else the assistant's own.
+// conversationMachine is where conversation sid runs: machine when the app named one, the main conversation's
+// machine for the main one, else the computer that lists it as the assistant's, else its persisted direction
+// machine when offline, else the assistant's own.
 func (s *Service) conversationMachine(ctx context.Context, sid, machine string) string {
 	if machine != "" {
-		return s.rootMachine(machine, sid)
+		return machine
 	}
 	return s.conversationMachineWithSettings(ctx, s.settings(ctx), sid)
 }
@@ -678,6 +678,9 @@ func (s *Service) lookupConversationMachine(ctx context.Context, cfg Settings, s
 		if s.devs != nil {
 			return swarmboard.CollectSessions(s.strictFleetMachines(), func(m fleetMachine) (string, proto.Session, bool, bool) {
 				sess, ok := s.devs.Session(m.ID, sid)
+				if ok {
+					m.ID = s.rootMachine(m.ID, sid) // every id of its computer finds a root
+				}
 				return m.ID, sess, m.isAssistant(sess) || sess.LogicalPlaceholder && sess.Assistant, ok
 			}, s.isAssistantRow, strict)
 		}

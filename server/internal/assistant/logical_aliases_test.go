@@ -6,10 +6,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/models"
 	"github.com/nwverse/persona/server/internal/conversationlog/logwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
@@ -276,18 +279,24 @@ func TestLogicalAliasKeepsTheRegisteredMachine(t *testing.T) {
 	ctx := t.Context()
 	for _, registered := range []string{"former", "current"} {
 		s, _ := aliasRootsFixture(t, registered)
+		if got := s.conversationMachine(ctx, "root", ""); got != registered {
+			t.Errorf("registered as %s, resolved without an id: %q", registered, got)
+		}
+		for _, same := range []struct {
+			session, a, b string
+			want          bool
+		}{{"root", "former", "current", true}, {"root", "former", "elsewhere", false}, {"root", "former", "", false},
+			{"split", "former", "current", false}, {"rootless", "former", "current", false}, {"rootless", "former", "former", true}} {
+			if s.sameConversationMachine(same.session, same.a, same.b) != same.want || s.sameConversationMachine(same.session, same.b, same.a) != same.want {
+				t.Errorf("%s on %q and %q: want %v", same.session, same.a, same.b, same.want)
+			}
+		}
 		for _, machine := range []string{"former", "current"} {
 			if got := s.confirmedMainMachine(ctx, Settings{Main: "root", MachineID: machine}); got != registered {
 				t.Errorf("main registered as %s, assistant on %s: confirmed on %q", registered, machine, got)
 			}
 			if got, _, ok := s.findSession(ctx, "root", machine); !ok || got != registered {
 				t.Errorf("registered as %s, found through %s: %q %v", registered, machine, got, ok)
-			}
-			if got := s.conversationMachine(ctx, "root", machine); got != registered {
-				t.Errorf("registered as %s, resolved through %s: %q", registered, machine, got)
-			}
-			if got := s.conversationMachine(ctx, "split", machine); got != machine {
-				t.Errorf("a conflicting root of %s became %q", machine, got)
 			}
 			setSettings(t, s, func(v *Settings) { v.Main, v.MachineID, v.MainMachineID = "root", machine, "" })
 			if !s.models().KeepsPickOn(ctx, "root", "former") || !s.models().KeepsPickOn(ctx, "root", "current") || s.models().KeepsPickOn(ctx, "root", "elsewhere") {
@@ -303,11 +312,214 @@ func TestLogicalAliasKeepsTheRegisteredMachine(t *testing.T) {
 			t.Errorf("main registered as %s, assistant elsewhere: confirmed on %q", registered, got)
 		}
 	}
-	s, _ := aliasRootsFixture(t, "former")
+	s, st := aliasRootsFixture(t, "former")
+	st.failReads.Store(2) // naming the computer and finding the root; the reads after them succeed
+	s.logicalChanged()
+	if err := s.deleteConversation(ctx, "former", "other"); err == nil {
+		t.Fatal("deleted without knowing the root")
+	}
+	if rows, err := s.deletedConversationsSnapshot(ctx); err != nil || len(rows) != 0 {
+		t.Fatalf("a refused deletion was kept: %v %v", rows, err)
+	}
+	st.failReads.Store(0)
+	s.logicalChanged()
 	if err := s.deleteConversation(ctx, "current", "other"); err != nil {
 		t.Fatal(err)
 	}
 	if row, ok, err := s.deletedConversation(ctx, "former", "other"); err != nil || !ok || row.Machine != "former" {
 		t.Fatalf("deletion kept under %q: %v %v", row.Machine, ok, err)
+	}
+}
+
+// absorbFormerServer makes s's fleet the one computer server, which rows run on and whose id former-server it absorbed.
+func absorbFormerServer(s *Service, f *fakeHub, rows []proto.Session) {
+	raw := &logicalAbsorbedDevices{&aliasDevs{fleetDevs: newFleetDevs(), alias: map[string]string{"former-server": "server"}}}
+	raw.add("server", "Computer").call = func(method string, params json.RawMessage) (any, error) {
+		return f.DeviceCall(context.Background(), DeviceCall{Device: "server", Method: method, Params: params})
+	}
+	raw.setSessions("server", rows)
+	f.mu.Lock()
+	f.devices = []Device{{ID: "server", Name: "Computer", Home: "/home/u", Online: true}, {ID: "former-server", Name: "Computer", Home: "/home/u", Online: true}}
+	f.mu.Unlock()
+	s.devs = logicalTestDevices(raw, s)
+	s.logicalChanged()
+}
+
+// aliasPickFixture is the computer server, which absorbed former-server, whose new messages run on the launcher gw unless
+// a conversation has a pick. "main" and "sup" are registered under registered; "other" keeps former-server listed.
+func aliasPickFixture(t *testing.T, registered string) *Service {
+	t.Helper()
+	f := newFakeHub().withMachine()
+	f.launcherList = []proto.Launcher{{Name: "claude"}}
+	var rows []proto.Session
+	st := &logicalExecutionMemStore{memStore: &memStore{}}
+	for id, machine := range map[string]string{"main": registered, "sup": registered, "other": "former-server"} {
+		rows = append(rows, proto.Session{SessionID: id, Cwd: "/home/u/.persona/assistant", Assistant: true, Launcher: "claude", Status: proto.StatusIdle, Rev: 1})
+		st.convs = append(st.convs, db.LogicalConversation{MachineID: machine, SessionID: id, Epoch: 1, Segments: []logwire.Segment{placeholderSegment(id, 1, machine, id, "claude", "active")}})
+	}
+	f.setSessions("server", rows...)
+	s := newServiceOn(t, f, st)
+	putLaunchers(t, s, models.StoredLauncher{ManagedLauncher: proto.ManagedLauncher{Name: "gw", BaseURL: "https://gw.example", Model: "m1"}})
+	setModel(t, s, "assistant", ModelBinding{Provider: "launcher.gw"})
+	absorbFormerServer(s, f, rows)
+	return s
+}
+
+// The model picked for a conversation is the one its next message runs on, whichever ids of its computer the root, the
+// settings, the pick and the message use.
+func TestLogicalAliasSendsOnThePickedModel(t *testing.T) {
+	ids := []string{"former-server", "server"}
+	runs := func(t *testing.T, step, launcher, model, effort string, p map[string]any, err error) {
+		t.Helper()
+		if err != nil || p["launcher"] != launcher || p["model"] != model || p["effort"] != effort {
+			t.Errorf("%s: launcher %v, model %v, effort %v, %v; want %s %s %s", step, p["launcher"], p["model"], p["effort"], err, launcher, model, effort)
+		}
+	}
+	for _, registered := range ids {
+		for _, route := range ids {
+			for _, client := range ids {
+				t.Run("root "+registered+", settings "+route+", client "+client, func(t *testing.T) {
+					s, ctx := aliasPickFixture(t, registered), t.Context()
+					setSettings(t, s, func(v *Settings) { v.Main, v.MachineID, v.MainMachineID = "main", route, route })
+					put := func(machine, body string) {
+						t.Helper()
+						if r := putPick(t, s, "main", `{"machine_id":"`+machine+`",`+body+`}`); r.Code != http.StatusOK {
+							t.Fatalf("PUT %s through %s: %d %s", body, machine, r.Code, r.Body)
+						}
+					}
+					send := func(machine string) (map[string]any, error) {
+						return s.SendParams(ctx, SendParams{MachineID: machine, SessionID: "main", Lang: "en", Params: map[string]any{"text": "hi"}})
+					}
+					put(client, `"launcher":"claude","model":"opus","effort":"high"`)
+					for _, machine := range append([]string{client}, ids...) {
+						p, err := send(machine)
+						runs(t, "picked, sent through "+machine, "claude", "opus", "high", p, err)
+					}
+					if p, ok := s.models().ModelPickOf(ctx, route, "main"); !ok || p.Model != "opus" || p.MachineID != route {
+						t.Errorf("clearing the main conversation would lose the pick: %+v %v", p, ok)
+					}
+					if _, ok := s.models().ModelPickOf(ctx, "elsewhere", "main"); ok {
+						t.Error("another computer took the pick")
+					}
+					put(client, `"change":"effort","effort":"low"`)
+					p, err := send(client)
+					runs(t, "effort changed", "claude", "opus", "low", p, err)
+					for _, machine := range ids {
+						effort := map[string]string{"former-server": "medium", "server": "high"}[machine]
+						release, commit, err := s.models().BeginPickEffort(ctx, machine, json.RawMessage(`{"session_id":"main","effort":"`+effort+`"}`))
+						if err != nil {
+							t.Fatal(err)
+						}
+						commit()
+						release()
+						p, err = send(client)
+						runs(t, "session.modes through "+machine, "claude", "opus", effort, p, err)
+					}
+					put(client, `"pinned":true`)
+					for _, machine := range ids { // picking again keeps the pin
+						put(machine, `"launcher":"claude","model":"opus"`)
+						picks, _ := s.models().ModelPicksSet()
+						if !s.models().ConversationPinned(ctx, client, "main") || !s.models().PinnedPicks(ctx, "main", nil, picks)["main"] {
+							t.Errorf("picked again through %s: no longer pinned", machine)
+						}
+					}
+				})
+			}
+		}
+	}
+	for _, registered := range ids { // a conversation whose recorded owner uses either id, reached without one
+		for _, owner := range ids {
+			for _, client := range ids {
+				s := aliasPickFixture(t, registered)
+				setSettings(t, s, func(v *Settings) {
+					v.Main, v.MachineID, v.BackgroundSupervisor, v.BackgroundSupervisorMachineID = "main", "server", "sup", owner
+				})
+				if r := putPick(t, s, "sup", `{"machine_id":"`+client+`","launcher":"claude","model":"opus","effort":"high"}`); r.Code != http.StatusOK {
+					t.Fatalf("PUT: %d %s", r.Code, r.Body)
+				}
+				p := map[string]any{"text": "hi"}
+				err := s.models().ApplyRelay(t.Context(), s.conversationMachine(t.Context(), "sup", ""), "sup", "", false, p)
+				runs(t, "relay, root "+registered+", owner "+owner+", picked through "+client, "claude", "opus", "high", p, err)
+			}
+		}
+	}
+}
+
+// Once the main conversation was switched, its pick is kept on the active segment: both ids write and read that one.
+func TestLogicalAliasPicksForTheActiveSegment(t *testing.T) {
+	ids := []string{"former-server", "server"}
+	for _, registered := range ids {
+		for _, route := range ids {
+			s, f, d, _ := historyFixture(t)
+			ctx := t.Context()
+			must := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			must(d.AdoptConversation(ctx, registered, "main-chat", "one", "claude", "h-one"))
+			must(d.AdoptConversation(ctx, "former-server", "other", "other-one", "claude", "h-other"))
+			must(d.BeginConversationSwitch(ctx, registered, "main-chat", db.ConversationSwitch{OperationID: "op", ExpectedEpoch: 1, SourceSegment: "one", Request: json.RawMessage(`{}`)}))
+			segment := placeholderSegment("two", 0, "server", "active-chat", "claude", "")
+			segment.SourceHistory, segment.Launcher, segment.Model = "h-two", "claude", "sonnet"
+			must(d.PrepareConversationSegment(ctx, registered, "main-chat", "op", segment, db.SegmentRoute{}, 0))
+			must(d.ActivateConversationSegment(ctx, registered, "main-chat", "op", 1))
+			must(d.ResolveConversationSwitch(ctx, registered, "main-chat", "op", "accepted", ""))
+			f.answerNode("assistant.segment.check", func(string, json.RawMessage) (any, error) {
+				return segmentTarget{Registered: true, Engine: "claude", SupervisionPolicy: true, Prepare: true}, nil
+			})
+			setSettings(t, s, func(v *Settings) { v.MachineID, v.MainMachineID = route, route })
+			absorbFormerServer(s, f, []proto.Session{{SessionID: "active-chat", Cwd: "/home/u/.persona/assistant", Assistant: true, Agent: "claude", Launcher: "claude", Status: proto.StatusIdle, Rev: 1}})
+			for client, model := range map[string]string{"former-server": "opus", "server": "haiku"} {
+				step := "root " + registered + ", settings " + route + ", client " + client
+				if r := putPick(t, s, "main-chat", `{"machine_id":"`+client+`","launcher":"claude","model":"`+model+`","effort":"high"}`); r.Code != http.StatusOK {
+					t.Errorf("%s: PUT %d %s", step, r.Code, r.Body)
+					continue
+				}
+				c, err := d.LogicalConversation(ctx, registered, "main-chat")
+				must(err)
+				if a, _ := c.Active(); a.Model != model || a.Effort != "high" {
+					t.Errorf("%s: segment kept %s %s", step, a.Model, a.Effort)
+				}
+				for _, machine := range ids {
+					if p, ok := s.models().ModelPickOf(ctx, machine, "main-chat"); !ok || p.Model != model || p.MachineID != machine {
+						t.Errorf("%s: read through %s: %+v %v", step, machine, p, ok)
+					}
+					p, err := s.SendParams(ctx, SendParams{MachineID: machine, SessionID: "main-chat", Lang: "en", Params: map[string]any{"text": "hi"}})
+					if err != nil || p["launcher"] != "claude" || p["model"] != model || p["effort"] != "high" {
+						t.Errorf("%s: sent through %s: %v %v %v %v", step, machine, p["launcher"], p["model"], p["effort"], err)
+					}
+				}
+			}
+		}
+	}
+}
+
+// The preview counts what the deletion removes, through either id of the computer.
+func TestLogicalAliasPreviewsTheDeletion(t *testing.T) {
+	for _, registered := range []string{"former-server", "server"} {
+		for _, machine := range []string{"former-server", "server"} {
+			s, f, d, _ := historyFixture(t)
+			for _, root := range [][2]string{{registered, "side-chat"}, {"former-server", "other"}} {
+				if err := d.AdoptConversation(t.Context(), root[0], root[1], "seg-"+root[1], "claude", "h-"+root[1]); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := d.CreateAssistantPage(t.Context(), db.NewAssistantPage{ID: "pg_0000000000000001", Title: "Page", OwnerKind: "conversation", OwnerMachine: registered, OwnerRef: "side-chat", View: json.RawMessage(`{}`), CreatedMachine: registered, CreatedSession: "side-chat", At: time.Now()}); err != nil {
+				t.Fatal(err)
+			}
+			absorbFormerServer(s, f, []proto.Session{{SessionID: "side-chat", Cwd: "/home/u/.persona/assistant", Assistant: true, Status: proto.StatusIdle, Rev: 1}})
+			w := serve(s, "GET", "/api/v1/assistant/conversations/side-chat/delete-preview?machine_id="+machine, "")
+			if w.Code != http.StatusOK || strings.TrimSpace(w.Body.String()) != `{"dashboard_count":1}` {
+				t.Errorf("root %s, preview through %s: %d %s", registered, machine, w.Code, w.Body)
+			}
+			if err := s.deleteConversation(t.Context(), machine, "side-chat"); err != nil {
+				t.Fatal(err)
+			}
+			if left, err := d.CountConversationAssistantPages(t.Context(), registered, "side-chat"); err != nil || left != 0 {
+				t.Errorf("root %s, deleted through %s: %d left, %v", registered, machine, left, err)
+			}
+		}
 	}
 }

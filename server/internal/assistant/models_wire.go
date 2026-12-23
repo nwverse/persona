@@ -90,6 +90,10 @@ func (h modelsHost) ConversationMachine(ctx context.Context, sid string, machine
 	return h.s.conversationMachine(ctx, sid, machine)
 }
 
+func (h modelsHost) SameConversationMachine(sid, a, b string) bool {
+	return h.s.sameConversationMachine(sid, a, b)
+}
+
 func (h modelsHost) DeviceLayer() models.DeviceLayer { return h.s.devs }
 
 func (h modelsHost) ExternalScope(ctx context.Context, machine string, sid string) bool {
