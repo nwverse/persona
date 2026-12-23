@@ -108,12 +108,8 @@ func (s *Service) logicalSwitchRoutes() {
 		}
 		ctx := r.Context()
 		machine, id := r.URL.Query().Get("machine_id"), r.PathValue("id")
-		if machine == "" {
-			apierr.Call(w, logicalRefusal(ctx, "unavailable"))
-			return
-		}
 		st, ok := s.store().(logicalhistory.LogicalSwitchStore)
-		if !ok {
+		if machine == "" || !ok {
 			apierr.Call(w, logicalRefusal(ctx, "unavailable"))
 			return
 		}
@@ -122,7 +118,7 @@ func (s *Service) logicalSwitchRoutes() {
 			apierr.Call(w, err)
 			return
 		}
-		machine = s.rootMachine(c, machine, id)
+		machine = s.logicalHistory().RootMachine(c, machine, id)
 		if !s.models().KeepsPickOn(ctx, id, machine) {
 			apierr.Call(w, logicalRefusal(ctx, "unavailable"))
 			return

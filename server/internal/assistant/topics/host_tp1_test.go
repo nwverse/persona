@@ -167,7 +167,6 @@ func (h *tp1Host) historySession(ctx context.Context, machine, sid string) (prot
 
 // The fake hub lists each physical machine under a single id.
 func (h *tp1Host) PhysicalAliases(machine string) []string { return []string{machine} }
-func (h *tp1Host) LinkMachine(machine string) string       { return machine }
 
 // SpaceConversationOnMachine is the root's spaceConversationOnMachine (conversations.go), which is its
 // lookupConversationOnMachines on the one machine: machine's listed assistant conversation id in the space in names

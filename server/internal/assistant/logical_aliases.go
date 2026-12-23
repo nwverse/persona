@@ -14,18 +14,6 @@ func (s *Service) physicalSameMachine(a, b string) bool {
 	return conversationhistory.SamePhysicalMachine(s.logicalHistory().PhysicalDevices(), a, b)
 }
 
-func (s *Service) rootMachine(c *db.LogicalConversation, machine, session string) string {
-	return conversationhistory.RootMachine(s.logicalHistory().PhysicalDevices(), c, machine, session)
-}
-
-// linkMachine is the id a link names machine by: the computer's current one. Opening either id reaches the conversation.
-func (s *Service) linkMachine(machine string) string {
-	if d := s.logicalHistory().PhysicalDevices(); d != nil {
-		return d.Canonical(machine)
-	}
-	return machine
-}
-
 func (s *Service) physicalAliases(machine string) []string {
 	return conversationhistory.PhysicalAliases(s.logicalHistory().PhysicalDevices(), machine)
 }
@@ -40,14 +28,7 @@ func (s *Service) physicalLogicalIndex(index map[[2]string]*db.LogicalConversati
 
 // logicalSessionRoot maps a physical segment to its public root for memory matching; ordinary or unreadable ids stay as-is.
 func (s *Service) logicalSessionRoot(ctx context.Context, session string) string {
-	_, index, err := s.logicalHistory().ReadLogicalIndex(false)
-	if err == nil {
-		c, err := conversationhistory.ResolveLogicalRoot(conversationhistory.IndexLookup(index, s.physicalAliases), s.physicalSameMachine, s.assistantMachines(ctx, s.settings(ctx)), session)
-		if err == nil && c != nil {
-			return c.SessionID
-		}
-	}
-	return session
+	return s.logicalHistory().SessionRoot(s.assistantMachines(ctx, s.settings(ctx)), session)
 }
 
 func (s *Service) explicitAssistantOwner(cfg Settings, sid string) string {

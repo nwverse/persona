@@ -45,7 +45,7 @@ func (s *Service) modulePorts() modapi.Ports {
 
 func (s *Service) newBriefing(resolve briefingadapt.Resolve) *briefingadapt.Runner {
 	tasks := briefTaskPort{s: s, CardPort: overviewdigest.NewCardPort(s, func() overviewdigest.CardSettings { return s.store() }),
-		BriefingPort: topicprogress.NewBriefingPort(s.schedule().TaskSpace, s.store, s.logf, conversationTopicJourneyReader(s), s.id)}
+		BriefingPort: topicprogress.NewBriefingPort(s.schedule().TaskSpace, s.store, s.logf, conversationTopicJourneyReader(s), s.id, func(m string) string { return s.logicalHistory().LinkMachine(m) })}
 	return briefingadapt.New(resolve, s.logf, tasks, briefTodoPort{s}, briefInboxPort{s}, briefLaterPort{s}, s.knowledge,
 		s.schedule(), briefFeedPort{s}, briefDeliveryPort{s}, briefPromptPort{})
 }
@@ -70,7 +70,6 @@ type briefTaskPort struct {
 	topicprogress.BriefingPort
 }
 
-func (p briefTaskPort) LinkMachine(machine string) string           { return p.s.linkMachine(machine) }
 func (p briefTaskPort) BotLang(ctx context.Context) string          { return string(p.s.botLang(ctx)) }
 func (p briefTaskPort) WebBase(ctx context.Context) string          { return p.s.webBase(ctx) }
 func (p briefTaskPort) Location(ctx context.Context) *time.Location { return p.s.location(ctx) }

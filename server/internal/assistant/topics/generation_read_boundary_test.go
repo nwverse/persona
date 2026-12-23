@@ -53,7 +53,6 @@ func (h *phase3Host) TodoViews(context.Context, []db.AssistantConversationTopicR
 }
 
 func (h *phase3Host) PhysicalAliases(machine string) []string { return []string{machine} }
-func (h *phase3Host) LinkMachine(machine string) string       { return machine }
 
 func (h *phase3Host) PhysicalSameMachine(a, b string) bool { return a == b }
 

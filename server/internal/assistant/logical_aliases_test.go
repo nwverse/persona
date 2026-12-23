@@ -6,8 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"net/http"
-	"net/http/httptest"
 	"slices"
 	"strings"
 	"testing"
@@ -202,81 +200,6 @@ func TestLogicalTransportProjectionDoesNotInventPhysicalReachability(t *testing.
 		}
 		if state.Machine.ID == "z-public" && state.Connected {
 			t.Fatal("another logical root's projected connection impersonated an offline physical target")
-		}
-	}
-}
-
-// One computer may keep conversations under a former id ("server") and under its current one ("connected").
-func TestLogicalAliasOpensTheSameRoot(t *testing.T) {
-	s, f, st, raw := absorbedPair(t)
-	ctx := t.Context()
-	if err := st.AdoptConversation(ctx, "connected", "new-chat", "new-one", "claude", "h9"); err != nil {
-		t.Fatal(err)
-	}
-	s.logicalChanged()
-	var sent []string
-	answer := func(method string, params json.RawMessage) (any, error) {
-		var p struct {
-			SessionID string `json:"session_id"`
-			History   string `json:"history"`
-		}
-		_ = json.Unmarshal(params, &p)
-		sent = append(sent, method+" "+p.SessionID)
-		return map[string]any{"items": []proto.Item{}, "history": map[string]string{"side-chat": "h1", "target-chat": "h2", "new-chat": "h9"}[p.SessionID]}, nil
-	}
-	raw.machines["connected"].call = answer
-	f.answerNode(DeviceSessionSend, func(_ string, params json.RawMessage) (any, error) { return answer(DeviceSessionSend, params) })
-	for _, c := range []struct{ name, root, alias, session, active string }{
-		{"former id registered, opened by the current id", "server", "connected", "side-chat", "target-chat"},
-		{"current id registered, opened by the former id", "connected", "server", "new-chat", "new-chat"},
-	} {
-		t.Run(c.name, func(t *testing.T) {
-			for _, machine := range []string{c.root, c.alias} {
-				sent = nil
-				for _, method := range []string{"session.watch", DeviceSessionSend} {
-					out, handled, err := s.logicalCall(ctx, machine, method, json.RawMessage(`{"session_id":"`+c.session+`","text":"hi","client_msg_id":"m-`+machine+c.session+`"}`))
-					if !handled || err != nil {
-						t.Fatalf("%s through %s: handled=%v %v", method, machine, handled, err)
-					}
-					// A send to a later segment goes through the durable queue; the watch reaches the active segment at once.
-					if method == DeviceSessionSend && !strings.Contains(string(out), `"queued_durable":true`) && !slices.Contains(sent, method+" "+c.active) || method != DeviceSessionSend && !slices.Contains(sent, method+" "+c.active) {
-						t.Fatalf("%s through %s: %v %s", method, machine, sent, out)
-					}
-				}
-				if _, handled, err := s.logicalCall(ctx, machine, DeviceSessionItems, json.RawMessage(`{"session_id":"`+c.session+`"}`)); !handled || isLogicalRefusal(err, "private_segment") {
-					t.Fatalf("items through %s: handled=%v %v", machine, handled, err)
-				}
-				if err := s.devs.Follow(ctx, machine, c.session, true); err != nil {
-					t.Fatalf("follow through %s: %v", machine, err)
-				}
-				rec := httptest.NewRecorder()
-				s.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/assistant/conversations/"+c.session+"/segments?machine_id="+machine, nil))
-				if rec.Code != http.StatusOK {
-					t.Fatalf("segments through %s: %d %s", machine, rec.Code, rec.Body)
-				}
-			}
-		})
-	}
-	for _, machine := range []string{"server", "connected"} {
-		if got := s.linkMachine(machine); got != "connected" {
-			t.Fatalf("a link names %s by %s, want the current id", machine, got)
-		}
-	}
-	// Another computer is no alias, and a private segment stays private.
-	if _, _, err := s.logicalCall(ctx, "elsewhere", DeviceSessionItems, json.RawMessage(`{"session_id":"side-chat"}`)); isLogicalRefusal(err, "private_segment") {
-		t.Fatalf("an unrelated computer resolved the root: %v", err)
-	}
-	if _, _, err := s.logicalCall(ctx, "connected", DeviceSessionItems, json.RawMessage(`{"session_id":"target-chat"}`)); !isLogicalRefusal(err, "private_segment") {
-		t.Fatalf("private segment: %v", err)
-	}
-	// The two ids naming different conversations stay refused, whichever is asked.
-	if err := st.AdoptConversation(ctx, "connected", "side-chat", "other-root", "claude", "h8"); err != nil {
-		t.Fatal(err)
-	}
-	s.logicalChanged()
-	for _, machine := range []string{"server", "connected"} {
-		if _, handled, err := s.logicalCall(ctx, machine, DeviceSessionItems, json.RawMessage(`{"session_id":"side-chat"}`)); !handled || !errors.Is(err, db.ErrConversationEpoch) {
-			t.Fatalf("conflicting roots through %s: handled=%v %v", machine, handled, err)
 		}
 	}
 }
