@@ -9,8 +9,8 @@
 //   5xx, 429) is tried again after RETRY_DELAYS_MS, sooner when the browser is back online, only while the page is
 //   shown, and once more after the hub or the computer comes back (MAX_REVIVALS);
 // - then the caller's own placeholder; its tile still opens the viewer, which loads the original by itself.
-// Each failed round leaves a breadcrumb and each given-up picture one warning a page load per kind, stage and status
-// (`PictureLoadError`), never a path, a name or a query.
+// The first failed round and the last leave a breadcrumb, and a given-up picture one warning a page load per kind,
+// stage and status (`PictureLoadError`, docs/web/web.md "Error reports"), never a path, a name or a query.
 import { useEffect, useRef, useState, type ComponentPropsWithoutRef, type ReactNode, type Ref } from "react";
 import { ApiError } from "../../lib/api";
 import { reportError, requestCrumb } from "../../lib/error-hook";
@@ -57,7 +57,7 @@ class PictureLoadError extends Error {
 
 const reported = new Set<string>();
 
-/** One warning a page load for each kind, trail and status; the breadcrumb for each round. */
+/** The round's breadcrumb, and once it gave up one warning a page load for each kind, trail and status. */
 function record(kind: PictureKind, s: Try, url: string | undefined, gaveUp: boolean) {
   const status = s.status === undefined ? "n/a" : s.status === 0 ? "network" : String(s.status);
   if (url && isHubApiURL(url)) requestCrumb("GET", toHubApiPath(url), s.status ?? 0);
