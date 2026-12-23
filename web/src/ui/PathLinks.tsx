@@ -60,6 +60,9 @@ export function pathHref(mid: string, cwd: string | undefined, path: string, lin
   return fileOpenRoutePath(fileDownloadURL(mid, resolved, cwd, { inline: true }));
 }
 
+/** A path that starts outside the computer's own folders and drives. */
+const ELSEWHERE = /^[\\/](?:[\\/]|\?\?)/;
+
 /** What a file link shows before and as its label, the same for every kind of file (MachinePathLink here, and Markdown.tsx's
  *  MarkdownReviewLink): the file's glyph, once the computer says the file is there. `path` is the link's address.
  *  A path found in the text was asked about before it became a link (`detected`). A written link asks for itself: its
@@ -70,7 +73,7 @@ export function useFileLabel({ mid, cwd, path, detected, children }: { mid: stri
   const written = path.split(/[?#]/, 1)[0].replace(PATH_LINE_END, "");
   const asked = detected ? path : windowsFilePath(written) || decodeURIComponentSafe(written);
   const streaming = useContext(ReplyStreaming);
-  usePathLinks(detected || streaming || asked.startsWith("\\\\") ? undefined : mid, cwd, [asked]);
+  usePathLinks(detected || streaming || ELSEWHERE.test(asked) ? undefined : mid, cwd, [asked]);
   const kind = pathStat(mid, cwd ?? "", asked)?.kind;
   const marked = detected || kind === "file" || kind === "dir";
   return {
