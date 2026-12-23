@@ -160,7 +160,8 @@ func TestTimelineHistoryRotationPG(t *testing.T) {
 		h.history = "agy:branch:::wake:2"
 		h.items[2*5+1].Text = "another answer"
 		run()
-		if want := ids(5, 8); !slices.Equal(h.asked, want) { // the turn and the two whose prev it is
+		// The turn, the two whose prev it is, and the two whose prev holds those two's summaries.
+		if want := ids(5, 10); !slices.Equal(h.asked, want) {
 			t.Errorf("asked %v, want %v", h.asked, want)
 		}
 		if got := slices.Sorted(maps.Keys(stored())); len(got) != turns {
