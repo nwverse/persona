@@ -362,6 +362,16 @@ describe("PendingCards", () => {
     expect(html).toContain("1 / 3");
   });
 
+  it("leaves a card its task's supervisor holds out of the position, listed all the same (#38758)", () => {
+    const held = { ...three[2], delegating: true };
+    const html = cards({ narrow: false, interactions: [three[0], three[1], held] });
+    expect(html).toContain("1 / 2");
+    expect(html).not.toContain("1 / 3");
+    // every card held: no number at all
+    const all = cards({ narrow: false, interactions: [held, { ...held, id: "d" }] });
+    expect(all).not.toMatch(/\d+ \/ \d+/);
+  });
+
   it("scrolls them in a box of their own on a narrow one, the first open and its position chip for the rest", () => {
     const html = cards({ narrow: true });
     expect(html).toMatch(/data-chat-cards[^>]*overflow-y-auto/);
@@ -386,6 +396,20 @@ describe("PendingCards", () => {
     const html = renderToStaticMarkup(<PendingCards interactions={three} answered={[]} narrow short keyboard={false} onDismissKeyboard={() => {}} />);
     expect(html).toContain("3 项待处理");
     expect(html).not.toContain("还有");
+  });
+
+  it("leaves a held card out of the folded line's count, the line kept when every card is held (#38758)", () => {
+    const held = { ...three[2], delegating: true };
+    const typing = cards({ narrow: true, keyboard: true, interactions: [three[0], held] });
+    expect(typing).toContain("1 项待处理");
+    expect(typing).not.toContain("2 项待处理");
+    const side = (interactions: Interaction[]) => renderToStaticMarkup(<PendingCards interactions={interactions} answered={[]} narrow short keyboard={false} onDismissKeyboard={() => {}} />);
+    expect(side([three[0], held])).toContain("1 项待处理");
+    const all = side([held, { ...held, id: "d" }]);
+    expect(all).not.toContain("项待处理");
+    expect(all).toContain("显示全部");
+    expect(all).not.toContain("data-fold-needs");
+    expect(side([three[0], held])).toContain("data-fold-needs");
   });
 
   it("is nothing without cards", () => {

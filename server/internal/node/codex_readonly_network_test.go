@@ -13,8 +13,9 @@ import (
 	"slices"
 	"testing"
 
-	"github.com/nwverse/persona/server/internal/agentexec/codex"
+	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/host"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -363,18 +364,9 @@ func TestCodexReadOnlyTerminalAndPreparedTurnOneEnableNetwork(t *testing.T) {
 				return nil, false
 			}
 			if !codexStartHasReadOnlyNetworkConfig(p) {
-				return map[string]any{
-					"thread": map[string]any{"id": remoteRaw}, "model": "example", "reasoningEffort": "low",
-					"sandbox": map[string]any{"type": "workspaceWrite"}, "approvalPolicy": "never",
-				}, true
+				return map[string]any{"thread": map[string]any{"id": remoteRaw}, "model": "example", "reasoningEffort": "low", "sandbox": map[string]any{"type": "workspaceWrite"}, "approvalPolicy": "never"}, true
 			}
-			return map[string]any{
-				"thread":          map[string]any{"id": remoteRaw},
-				"model":           "example",
-				"reasoningEffort": "low",
-				"sandbox":         map[string]any{"type": "readOnly", "networkAccess": true},
-				"approvalPolicy":  "never",
-			}, true
+			return map[string]any{"thread": map[string]any{"id": remoteRaw}, "model": "example", "reasoningEffort": "low", "sandbox": map[string]any{"type": "readOnly", "networkAccess": true}, "approvalPolicy": "never"}, true
 		}
 		rf.mu.Unlock()
 
@@ -424,6 +416,11 @@ func TestCodexReadOnlyTerminalAndPreparedTurnOneEnableNetwork(t *testing.T) {
 		tok, _ := env[nodeclient.ReadonlyReportTokenEnv].(string)
 		if len(tok) != 64 || cfg["shell_environment_policy.set."+nodeclient.ReadonlyReportTokenEnv] != "" || slices.Contains(ran, tok) {
 			t.Fatalf("prepared reporting isolation: cfg=%v token=%d ran=%q", cfg, len(tok), ran)
+		}
+		for _, name := range assistantwire.ReadonlyReportToolNames {
+			if cfg["mcp_servers.persona_reports.tools."+name+".approval_mode"] != "approve" || cfg["mcp_servers.persona_reports.default_tools_approval_mode"] != nil {
+				t.Fatalf("prepared reporting approval_mode for %s: %v", name, cfg)
+			}
 		}
 		if g, ok := n.readonlyRegistry().Grant(tok); !ok || g.Session() != s.SessionID || g.Pane() != "w1:p2" {
 			t.Fatalf("prepared thread grant = %+v ok=%v", g, ok)

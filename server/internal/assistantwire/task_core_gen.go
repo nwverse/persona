@@ -352,6 +352,12 @@ type TaskSummary struct {
 	CancelledAt time.Time `json:"cancelled_at,omitzero"`
 	// The task's due time; absent when no due time is set.
 	DueAt time.Time `json:"due_at,omitzero"`
+	// When the owner last looked, as TaskWritten.seen_at. Absent while unseen, and from older managers, which cannot say
+	// either way.
+	SeenAt time.Time `json:"seen_at,omitzero"`
+	// The parent task's id, on a subtask only. Absent on other tasks, from older managers, and for an extension's token
+	// that is not shown the parent. The parent may be on another page, or deleted since.
+	PartOf TaskID `json:"part_of,omitempty"`
 	// The slug of the project the task belongs to; absent when it belongs to no project.
 	Project string `json:"project,omitempty"`
 	// The effective direction id after the same explicit, supervisor, origin and parent-chain resolution as the To-dos
@@ -386,6 +392,27 @@ type TaskList struct {
 	Counts TaskListCounts `json:"counts"`
 	// Omitted on the last page.
 	NextCursor TaskPageCursor `json:"next_cursor,omitempty"`
+}
+
+// TaskRuntimeName: the engine an Agent runs on, by its id (claude, codex, …); an id a client does not know is shown
+// as it came.
+// It is free text, not a closed set of values.
+type TaskRuntimeName string
+
+// TaskModelName: A model by its id, as the launch names it.
+// It is free text, not a closed set of values.
+type TaskModelName string
+
+// TaskPlannedRun: who the plan names for a task no Agent has worked on: `planned_run` of the task on GET
+// /api/v1/tasks/{id}. The launch the manager worked out when it made the plan; placement may still move it. Absent
+// once an Agent works on the task, on a closed task, without a plan, for an extension's token and from older
+// managers.
+type TaskPlannedRun struct {
+	// The computer it will run on.
+	MachineID wireids.MachineID `json:"machine_id"`
+	Runtime   TaskRuntimeName   `json:"runtime"`
+	// Absent when the launch names none.
+	Model TaskModelName `json:"model,omitempty"`
 }
 
 // TaskWritten: the committed scalar row returned by a Core Task write (POST/PATCH/seen/Inbox commit/external-run),
@@ -654,6 +681,7 @@ var taskCoreDefs = map[string]func() any{
 	"TaskSummary":              func() any { return new(TaskSummary) },
 	"TaskListCounts":           func() any { return new(TaskListCounts) },
 	"TaskList":                 func() any { return new(TaskList) },
+	"TaskPlannedRun":           func() any { return new(TaskPlannedRun) },
 	"TaskWritten":              func() any { return new(TaskWritten) },
 	"RolePipelineSummarySwap":  func() any { return new(RolePipelineSummarySwap) },
 	"RolePipelineSummarySeat":  func() any { return new(RolePipelineSummarySeat) },

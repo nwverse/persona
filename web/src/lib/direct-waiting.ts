@@ -1,8 +1,8 @@
 import { needsAnswer } from "./format";
 import { decisionDismissed, reviewState } from "./supervision";
-import { decisionLaterKey, openSupervisorNeedsUser, taskAwaitsDecision, type NeedsYouItem } from "./assistant-entries";
+import { decisionLaterKey, hasOwnWait, openSupervisorNeedsUser, taskAwaitsDecision, type NeedsYouItem } from "./assistant-entries";
 import { decisionKey } from "./decision-pager";
-import { activeDecisionLater, heldDelivery, isClosedForHistory, openAsk } from "./todos";
+import { activeDecisionLater, heldDelivery, heldForBriefing, isClosedForHistory, openAsk } from "./todos";
 import { hubNeedsYou } from "./todo-triage";
 import type { Interaction } from "./types";
 
@@ -74,6 +74,8 @@ export function directUserWaiting(items: NeedsYouItem[], deferred: Record<string
     // A closed task is never an open request, even if its cached hub view or cards still say Needs you. A failed start
     // remains actionable until it is cancelled.
     if (item.kind === "task" && isClosedForHistory(item.todo)) continue;
+    // A decision held for the briefing is not a direct-user conversation row; a live Agent card alongside it still is.
+    if (item.kind === "task" && heldForBriefing(item.todo) && item.asks.length === 0 && heldDelivery(item.todo)?.unblock !== "user") continue;
     const hub = item.kind === "task" ? hubNeedsYou(item.todo, () => false) : undefined;
     if (item.kind === "task" && hub !== undefined) {
       // assistantEntries already selects the explicit review asks that belong in this tray.
@@ -87,13 +89,14 @@ export function directUserWaiting(items: NeedsYouItem[], deferred: Record<string
       ));
       const quietOwnerAsk = item.todo.quiet && item.todo.view?.section === "needs_you" && quietOwnerDecision;
       if (hub || quietOwnerAsk) {
-        out.push({ ...item, asks: item.asks.filter((ix) => hubTaskInteraction(item.todo, ix)) });
+        const asks = item.asks.filter((ix) => hubTaskInteraction(item.todo, ix));
+        const steps = item.steps && directUserWaiting(item.steps, deferred).filter((step) => step.kind === "task");
+        if (steps && !steps.length && !hasOwnWait({ ...item, asks })) continue;
+        out.push({ ...item, asks, ...(steps && { steps }) });
         continue;
       }
-      // A quiet main-chat task is left out of the global To-dos badge (`hubNeedsYou` returns false), and a cached
-      // `todo.view` may briefly lag a live `ask_escalate` push: still surface cards explicitly escalated to the owner.
-      // Unescalated Agent permissions, plans and terminal dialogs on quiet tasks stay with the supervisor (D19).
-      const asks = item.asks.filter((ix) => !ix.delegating && hasEscalationContext(ix));
+      // Live owner questions can precede the next task snapshot. Routine Agent approvals stay with the supervisor.
+      const asks = item.asks.filter(directUserInteraction);
       if (asks.length) out.push({ ...item, asks });
       continue;
     }
@@ -107,10 +110,27 @@ export function directUserWaiting(items: NeedsYouItem[], deferred: Record<string
   return out;
 }
 
-/** A request surfaced in chat can already have a home in a waiting row. Keep one entry for it in Needs you. */
+export function waitingAsks(item: NeedsYouItem): Interaction[] {
+  if (item.kind === "task" && item.steps?.length) return [...item.asks, ...item.steps.flatMap(waitingAsks)];
+  return "asks" in item ? item.asks : [];
+}
+
+/** A mirror locates a different card in chat but represents the same request in a count. */
+function requestKey(ix: Interaction): string {
+  return JSON.stringify([ix.manager ?? "", ix.mirror_of || ix.id]);
+}
+
 export function projectDirectWaiting(items: readonly NeedsYouItem[], ownAsks: readonly Interaction[]) {
-  const listed = new Set(items.flatMap((item) => "asks" in item ? item.asks.map(decisionKey) : []));
-  const ownRows = ownAsks.filter((ix) => directUserInteraction(ix) && !listed.has(decisionKey(ix)));
+  const cards = items.flatMap(waitingAsks);
+  const listed = new Set(cards.map(decisionKey));
+  const unlisted = ownAsks.filter((ix) => directUserInteraction(ix) && !listed.has(decisionKey(ix)));
+  const requests = new Set(cards.map(requestKey));
+  const ownRows = unlisted.filter((ix) => {
+    const key = requestKey(ix);
+    if (requests.has(key)) return false;
+    requests.add(key);
+    return true;
+  });
   return { ownAsks: ownRows, count: items.length + ownRows.length };
 }
 

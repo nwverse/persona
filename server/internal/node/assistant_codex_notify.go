@@ -6,7 +6,7 @@ import (
 	"io"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec/codex"
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
 	"github.com/nwverse/persona/server/internal/node/nodekit"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"

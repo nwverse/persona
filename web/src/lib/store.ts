@@ -26,6 +26,7 @@ import { dueMarks, heldRows, liveMarks, markOver, newMark, nextDue, seenCopy, se
 import { manualRead, onManualReadChange } from "./manual-read";
 import { probeEdge } from "./edge-auth";
 import { api, ApiError, CLIENT_FEATURES, CLIENT_PONG_TIMEOUT, CLIENT_PLATFORM, CLIENT_PROTOCOL, CLIENT_VERSION, enc, errorText, getToken, isCompatCode, isTemporaryViewSession, isWriteBlockedByCompat, MIN_HUB_PROTOCOL, noteClientCompatRefusal, notifyUnauthorized, onClientCompatRefusal, resetClientCompatRefusal, credentialOwner, invalidateInFlightGets, onCredentialChange, sessionPath, type ClientCompatCode, type ClientCompatRefusal } from "./api";
+import { ListBackoff } from "./read-backoff";
 import { takeEarlyAssistant } from "./early-reads";
 import { clientInstance, helloDeviceId } from "./device-id";
 import { currentLanguage, t } from "../i18n";
@@ -53,6 +54,7 @@ import {
   taskDetailToTodoRow,
   taskDomainBackboneEnabled,
   taskSummaryToTodo,
+  withLinkedAgents,
   TASK_INCLUDE_OWNER_ROWS,
   TASK_OWNER_ROWS_HEADER,
   PERSONAL_TODOS_MODULE_FEATURE,
@@ -314,12 +316,26 @@ function set(patch: Partial<State>) {
   }
   state = holdSeen(next, patch);
   state = settleLaunchState(state, patch);
+  if ("todos" in patch || "sessions" in patch || "sessionSummaries" in patch || "taskRows" in patch) state = linkTaskAgents(state);
   if (viewed.size && ("sessions" in patch || "sessionSummaries" in patch || "assistant" in patch)) seeViewed(false);
   if ("sessions" in patch || "sessionSummaries" in patch) {
     holdNotedSeen(changedSessionRows(state, patch));
   }
   if (pushing) notifySoon();
   else notify();
+}
+
+function* linkSessions(next: State) {
+  for (const rows of Object.values(next.sessions)) yield* rows;
+  yield* next.sessionSummaries;
+  yield* Object.values(next.taskRows);
+}
+
+/** Core summary rows get their Agents from the sessions' own task links (withLinkedAgents): the same rows while the
+ *  links stay the same. */
+function linkTaskAgents(next: State): State {
+  const todos = withLinkedAgents(next.todos, linkSessions(next));
+  return todos === next.todos ? next : { ...next, todos };
 }
 
 let handoffTimer: ReturnType<typeof setTimeout> | undefined;
@@ -1027,6 +1043,10 @@ function nonNegativeInt(value: unknown): number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : 0;
 }
 
+function stringField(value: unknown): string {
+  return typeof value === "string" ? value : "";
+}
+
 function helloProtocols(msg: Record<string, unknown>) {
   return {
     hubProtocol: nonNegativeInt(msg.protocol),
@@ -1469,23 +1489,22 @@ function onMessage(msg: Record<string, unknown>, refreshOnHello: () => Promise<v
       setPublishedImageLimits(msg.image_limits);
       // Manual mark as read (#7356): read the hub's switch again (another hub, or one that came back, may say otherwise)
       void import("./read-setting").then((m) => m.refreshReadSetting(), () => {});
-      setCompatibilityFeatures(Array.isArray(msg.features) ? msg.features as string[] : []);
+      const features = Array.isArray(msg.features) ? msg.features as string[] : [];
+      setCompatibilityFeatures(features);
       const mesh = (msg.mesh as { hubs?: MeshHub[] } | undefined)?.hubs;
       // a hub that folds side sessions into their parent's chat (#7944): set before the features, which redraw the lists
-      setSideFold(Array.isArray(msg.features) && (msg.features as unknown[]).includes(SESSIONS_SIDE_FOLD_FEATURE));
+      setSideFold(features.includes(SESSIONS_SIDE_FOLD_FEATURE));
       set({
         conn: "online",
         link: { ...state.link, nextTry: 0, restarting: false, networkUp: true, lastError: undefined },
         version: String(msg.server_version ?? ""),
-        hubProtocol: nonNegativeInt(msg.protocol),
-        minClientProtocol: nonNegativeInt(msg.min_client_protocol),
-        minAppBuild: nonNegativeInt(msg.min_app_build),
-        features: Array.isArray(msg.features) ? (msg.features as string[]) : [],
+        ...helloProtocols(msg),
+        features,
         pushGrading: msg.push_grading === true,
         readOnlySession: msg.read_only === true || isTemporaryViewSession(),
-        readOnlyExpiresAt: typeof msg.expires_at === "string" ? msg.expires_at : "",
-        sandboxOrigin: typeof msg.sandbox_origin === "string" ? msg.sandbox_origin : "",
-        hubName: typeof msg.hub_name === "string" ? msg.hub_name : "",
+        readOnlyExpiresAt: stringField(msg.expires_at),
+        sandboxOrigin: stringField(msg.sandbox_origin),
+        hubName: stringField(msg.hub_name),
         mesh: Array.isArray(mesh) ? mesh : [],
       });
       if (!state.features.includes("counts_view")) applyCountsView({ event: "unsupported", hub: currentCountsHub() });
@@ -2304,6 +2323,7 @@ function numbered(path: string) {
   let asked = 0;
   let applied = 0;
   return {
+    get revision() { return applied; },
     ask<T>(read: () => Promise<T>) {
       const n = ++asked;
       const owner = credentialOwner();
@@ -2538,7 +2558,7 @@ async function readTodosByDomains(dedupe: boolean, _kept: { etag: string } | nul
           // include=owner_rows keeps the closed owner-only rows and mints a cursor bound to that projection; the
           // matching loadOlderClosed replay sends the same include (the server rejects a cursor across projections).
           query: { filter: "closed", limit: TODO_LIST_CLOSED_LIMIT, include: TASK_INCLUDE_OWNER_ROWS },
-          dedupe: false,
+          dedupe,
           headers: stampedHeaders(manager),
         });
         for (const summary of Array.isArray(closedPage.tasks) ? closedPage.tasks : []) {
@@ -2622,6 +2642,8 @@ export function applyScopedTodoBoard(scopedTodoBoard: NonNullable<State["scopedT
 
 const todosAsked = numbered("/todos");
 const assistantAsked = numbered("/assistant");
+export const assistantReadRevision = () => assistantAsked.revision;
+const readBackoff = new ListBackoff();
 
 // The unmodified 200 body and its validator, partitioned by credential and route ("" for the default).
 type KeptAssistant = { owner: string; manager: string; etag: string; body: AssistantInfo; view?: AssistantInfo };
@@ -2631,6 +2653,16 @@ let sidebarRevision = 0;
 const sidebarUpdates = new Map<string, { revision: number; sidebar: NonNullable<AssistantInfo["sidebar"]> }>();
 // The pushed total a read was last sent for because the held answer fell short of it (#31841).
 let missingReadFor: number | undefined;
+let missingReadTimer: ReturnType<typeof setTimeout> | undefined;
+let missingReadPendingTotal: number | undefined;
+
+function clearMissingReadTimer() {
+  if (missingReadTimer !== undefined) {
+    clearTimeout(missingReadTimer);
+    missingReadTimer = undefined;
+  }
+  missingReadPendingTotal = undefined;
+}
 
 /** The hub's sidebar total counts a conversation the held answer does not list: one the assistant opened with
  *  conversation_new, whose list rows never brought it in (#31841; their way in, askAboutUnlisted, stops after three
@@ -2642,15 +2674,36 @@ function readMissingConversations(total: number) {
   if (!a) return;
   if (total <= heldChatCount(a)) {
     missingReadFor = undefined;
+    clearMissingReadTimer();
     return;
   }
   if (missingReadFor === total) return;
+  const wait = readBackoff.remainingMs("/assistant");
+  if (wait > 0) {
+    missingReadPendingTotal = Math.max(missingReadPendingTotal ?? 0, total);
+    if (missingReadTimer === undefined) {
+      missingReadTimer = setTimeout(() => {
+        missingReadTimer = undefined;
+        const pending = missingReadPendingTotal;
+        missingReadPendingTotal = undefined;
+        if (pending !== undefined) readMissingConversations(pending);
+      }, wait);
+    }
+    return;
+  }
+  clearMissingReadTimer();
   missingReadFor = total;
-  void refreshAssistant().catch(() => {});
+  void refreshAssistant().then((ok) => {
+    if (!ok && missingReadFor === total) missingReadFor = undefined;
+  }).catch(() => {
+    if (missingReadFor === total) missingReadFor = undefined;
+  });
 }
 
 function clearAssistantReads() {
   missingReadFor = undefined;
+  clearMissingReadTimer();
+  readBackoff.reset("/assistant");
   keptAssistants.clear();
   sidebarUpdates.clear();
   shownAssistantRead = undefined;
@@ -2933,6 +2986,7 @@ export function todosPushed() {
       () => todoReadsChanged("detail"),
       () => domainBackbone ? "/tasks/revision" : "/todos/revision",
       () => !domainBackbone,
+      () => readBackoff.remainingMs("/todos"),
     ]);
   });
 }
@@ -2944,6 +2998,7 @@ export function refreshTodos(opts?: { coalesce?: boolean; invalidate?: boolean; 
 /** The read result is for ensureTodo; the public refresh keeps its historical void result. */
 async function refreshTodosApplied(opts?: { coalesce?: boolean; invalidate?: boolean; invalidateDetails?: boolean }): Promise<boolean> {
   if (opts?.invalidate) {
+    readBackoff.reset("/todos");
     todosAsked.forget();
     keptTodos = null;
   }
@@ -2956,12 +3011,14 @@ async function refreshTodosApplied(opts?: { coalesce?: boolean; invalidate?: boo
   const asked = todosAsked.ask(() => readTodos(opts?.coalesce === true));
   try {
     const read = await asked.answer;
+    readBackoff.recordSuccess("/todos");
     if (asked.fresh()) {
       applyTodos(read);
       todoReadsChanged();
       applied = true;
     }
   } catch (reason) {
+    readBackoff.recordFailure("/todos", reason);
     if (!asked.fresh()) return false;
     if (reason instanceof ApiError && reason.status === 404) {
       keptTodos = null;
@@ -3040,7 +3097,8 @@ function clearTodoEnsureTimers() {
 export function patchAssistant(patch: Partial<Omit<AssistantInfo, "conversations">>) {
   const a = state.assistant;
   if (!a) return;
-  if (patch.settings_revision && patch.settings_revision !== a.settings_revision) assistantAsked.forget();
+  // The sidebar preference is not covered by settings_revision. Retire pre-write reads for it too.
+  if ("sidebar_derived_nav" in patch || (patch.settings_revision && patch.settings_revision !== a.settings_revision)) assistantAsked.forget();
   if ("leaders" in patch || "pinned_conversations" in patch || "main" in patch || "background_supervisor" in patch) {
     assistantRoleRev++;
   }
@@ -3188,6 +3246,7 @@ export async function refreshAssistant(opts?: { coalesce?: boolean; reconcile?: 
   const from = pageOf();
   const reconcile = opts?.reconcile;
   if (reconcile && (!reconcile.current() || shownManager() !== reconcile.manager)) return false;
+  if (reconcile) readBackoff.reset("/assistant");
   if (!state.assistant) {
     const kept = currentAssistantSnapshot(from);
     restoredAssistant = kept ? { page: from, manager: kept.manager } : null;
@@ -3288,8 +3347,10 @@ async function readAssistant(from: string, coalesce: boolean, reconcile?: Assist
     acceptDictation?.(assistant);
     showAssistant(assistant, true, accepted, owner);
     reconcile?.accept(assistant);
+    readBackoff.recordSuccess("/assistant");
     return true;
   } catch (err) {
+    readBackoff.recordFailure("/assistant", err);
     if (fresh()) {
       set({ assistantError: errorText(err) });
     }
@@ -3325,6 +3386,8 @@ onManagerChoice(() => {
   const same = page === drawnPage.page && (drawnPage.manager === null || manager === null || manager === drawnPage.manager);
   drawnPage = { page, manager };
   if (same) return;
+  clearMissingReadTimer();
+  readBackoff.reset("/assistant");
   resetSeenVisit();
   assistantAsked.forget();
   restoredAssistant = null;
@@ -3536,6 +3599,8 @@ function resendSeen() {
 
 export function reset() {
   invalidateInFlightGets();
+  clearMissingReadTimer();
+  readBackoff.reset();
   resetAgentsDisplay();
   resetClientCompatRefusal();
   resetSeenVisit();

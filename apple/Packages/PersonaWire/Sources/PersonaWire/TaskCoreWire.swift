@@ -473,6 +473,12 @@ public nonisolated struct TaskSummary: Codable, Hashable, Sendable {
     public var cancelledAt: String?
     /// The task's due time; absent when no due time is set.
     public var dueAt: String?
+    /// When the owner last looked, as TaskWritten.seen_at. Absent while unseen, and from older managers, which cannot
+    /// say either way.
+    public var seenAt: String?
+    /// The parent task's id, on a subtask only. Absent on other tasks, from older managers, and for an extension's
+    /// token that is not shown the parent. The parent may be on another page, or deleted since.
+    public var partOf: TaskID?
     /// The slug of the project the task belongs to; absent when it belongs to no project.
     public var project: String?
     /// The effective direction id after the same explicit, supervisor, origin and parent-chain resolution as the
@@ -494,7 +500,7 @@ public nonisolated struct TaskSummary: Codable, Hashable, Sendable {
     /// the legacy detail fallback.
     public var failedStartSuperseded: Bool?
 
-    public init(id: TaskID = TaskID(""), manager: TaskManagerID = TaskManagerID(""), title: TaskTitle = TaskTitle(""), phase: CoreTaskPhase = .unknown(""), updatedAt: String = "", wait: CoreTaskWait? = nil, idle: CoreTaskIdle? = nil, working: CoreTaskWorking? = nil, needs: CoreTaskNeeds? = nil, rolePipeline: RolePipelineSummary? = nil, createdAt: String? = nil, doneAt: String? = nil, cancelledAt: String? = nil, dueAt: String? = nil, project: String? = nil, effectiveDirectionId: ConversationID? = nil, effectiveDirectionName: String? = nil, askPending: Bool? = nil, quiet: Bool? = nil, priority: CoreTaskPriority? = nil, failedStartSuperseded: Bool? = nil) {
+    public init(id: TaskID = TaskID(""), manager: TaskManagerID = TaskManagerID(""), title: TaskTitle = TaskTitle(""), phase: CoreTaskPhase = .unknown(""), updatedAt: String = "", wait: CoreTaskWait? = nil, idle: CoreTaskIdle? = nil, working: CoreTaskWorking? = nil, needs: CoreTaskNeeds? = nil, rolePipeline: RolePipelineSummary? = nil, createdAt: String? = nil, doneAt: String? = nil, cancelledAt: String? = nil, dueAt: String? = nil, seenAt: String? = nil, partOf: TaskID? = nil, project: String? = nil, effectiveDirectionId: ConversationID? = nil, effectiveDirectionName: String? = nil, askPending: Bool? = nil, quiet: Bool? = nil, priority: CoreTaskPriority? = nil, failedStartSuperseded: Bool? = nil) {
         self.id = id
         self.manager = manager
         self.title = title
@@ -509,6 +515,8 @@ public nonisolated struct TaskSummary: Codable, Hashable, Sendable {
         self.doneAt = doneAt
         self.cancelledAt = cancelledAt
         self.dueAt = dueAt
+        self.seenAt = seenAt
+        self.partOf = partOf
         self.project = project
         self.effectiveDirectionId = effectiveDirectionId
         self.effectiveDirectionName = effectiveDirectionName
@@ -533,6 +541,8 @@ public nonisolated struct TaskSummary: Codable, Hashable, Sendable {
         case doneAt = "done_at"
         case cancelledAt = "cancelled_at"
         case dueAt = "due_at"
+        case seenAt = "seen_at"
+        case partOf = "part_of"
         case project
         case effectiveDirectionId = "effective_direction_id"
         case effectiveDirectionName = "effective_direction_name"
@@ -558,6 +568,8 @@ public nonisolated struct TaskSummary: Codable, Hashable, Sendable {
         self.doneAt = try c.decodeIfPresent(String.self, forKey: .doneAt)
         self.cancelledAt = try c.decodeIfPresent(String.self, forKey: .cancelledAt)
         self.dueAt = try c.decodeIfPresent(String.self, forKey: .dueAt)
+        self.seenAt = try c.decodeIfPresent(String.self, forKey: .seenAt)
+        self.partOf = try c.decodeIfPresent(TaskID.self, forKey: .partOf)
         self.project = try c.decodeIfPresent(String.self, forKey: .project)
         self.effectiveDirectionId = try c.decodeIfPresent(ConversationID.self, forKey: .effectiveDirectionId)
         self.effectiveDirectionName = try c.decodeIfPresent(String.self, forKey: .effectiveDirectionName)
@@ -617,6 +629,86 @@ public nonisolated struct TaskList: Codable, Hashable, Sendable {
         self.tasks = try c.decode([TaskSummary].self, forKey: .tasks)
         self.counts = try c.decode(TaskListCounts.self, forKey: .counts)
         self.nextCursor = try c.decodeIfPresent(TaskPageCursor.self, forKey: .nextCursor)
+    }
+}
+
+/// The engine an Agent runs on, by its id (claude, codex, …); an id a client does not know is shown as it came.
+/// It encodes as the bare string.
+public nonisolated struct TaskRuntimeName: RawRepresentable, Codable, Hashable, Sendable, CustomStringConvertible {
+    public let rawValue: String
+
+    public init(rawValue: String) {
+        self.rawValue = rawValue
+    }
+
+    public init(_ rawValue: String) {
+        self.rawValue = rawValue
+    }
+
+    public var description: String { rawValue }
+
+    public init(from decoder: Decoder) throws {
+        rawValue = try decoder.singleValueContainer().decode(String.self)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(rawValue)
+    }
+}
+
+/// A model by its id, as the launch names it.
+/// It encodes as the bare string.
+public nonisolated struct TaskModelName: RawRepresentable, Codable, Hashable, Sendable, CustomStringConvertible {
+    public let rawValue: String
+
+    public init(rawValue: String) {
+        self.rawValue = rawValue
+    }
+
+    public init(_ rawValue: String) {
+        self.rawValue = rawValue
+    }
+
+    public var description: String { rawValue }
+
+    public init(from decoder: Decoder) throws {
+        rawValue = try decoder.singleValueContainer().decode(String.self)
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.singleValueContainer()
+        try c.encode(rawValue)
+    }
+}
+
+/// Who the plan names for a task no Agent has worked on: `planned_run` of the task on GET /api/v1/tasks/{id}. The
+/// launch the manager worked out when it made the plan; placement may still move it. Absent once an Agent works on
+/// the task, on a closed task, without a plan, for an extension's token and from older managers.
+public nonisolated struct TaskPlannedRun: Codable, Hashable, Sendable {
+    /// The computer it will run on.
+    public var machineId: MachineID
+    public var runtime: TaskRuntimeName
+    /// Absent when the launch names none.
+    public var model: TaskModelName?
+
+    public init(machineId: MachineID = MachineID(""), runtime: TaskRuntimeName = TaskRuntimeName(""), model: TaskModelName? = nil) {
+        self.machineId = machineId
+        self.runtime = runtime
+        self.model = model
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case machineId = "machine_id"
+        case runtime
+        case model
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.machineId = try c.decode(MachineID.self, forKey: .machineId)
+        self.runtime = try c.decode(TaskRuntimeName.self, forKey: .runtime)
+        self.model = try c.decodeIfPresent(TaskModelName.self, forKey: .model)
     }
 }
 
