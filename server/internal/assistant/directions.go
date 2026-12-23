@@ -658,12 +658,12 @@ func (s *Service) todoDirectionPolicy(_ context.Context, t Todo) assistantwire.A
 	return assistantwire.AutoReviewPolicyInherit
 }
 
-// conversationMachine is where conversation sid runs: machine when the app named one, the main conversation's
-// machine for the main one, else the computer that lists it as the assistant's, else its persisted direction
-// machine when offline, else the assistant's own.
+// conversationMachine is where conversation sid runs: machine when the app named one (as sid's root is registered), the
+// main conversation's machine for the main one, else the computer that lists it as the assistant's, else its persisted
+// direction machine when offline, else the assistant's own.
 func (s *Service) conversationMachine(ctx context.Context, sid, machine string) string {
 	if machine != "" {
-		return machine
+		return s.rootMachine(machine, sid)
 	}
 	return s.conversationMachineWithSettings(ctx, s.settings(ctx), sid)
 }

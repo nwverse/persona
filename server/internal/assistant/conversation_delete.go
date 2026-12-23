@@ -306,7 +306,7 @@ func (s *Service) deleteConversation(ctx context.Context, machine, id string) er
 		return &rpc.Error{Code: "not_found", Message: i18n.T(s.lang(ctx), "devices-api.unknown_machine")}
 	}
 	if s.devs != nil {
-		machine = s.devs.Canonical(machine)
+		machine = s.rootMachine(s.devs.Canonical(machine), id)
 	}
 	if row, ok, err := s.deletedConversation(ctx, machine, id); err != nil {
 		return err

@@ -203,3 +203,111 @@ func TestLogicalTransportProjectionDoesNotInventPhysicalReachability(t *testing.
 		}
 	}
 }
+
+// aliasRootsFixture is one computer whose id former was absorbed by current. "root" is registered under registered and
+// runs in the private segment "segment"; "other" is a root under former, which keeps former a listed machine; "split"
+// names a different root under each id.
+func aliasRootsFixture(t *testing.T, registered string) (*Service, *logicalExecutionMemStore) {
+	t.Helper()
+	root := func(machine, session string, segments ...logwire.Segment) db.LogicalConversation {
+		return db.LogicalConversation{MachineID: machine, SessionID: session, Epoch: int64(len(segments)), Segments: segments}
+	}
+	st := &logicalExecutionMemStore{memStore: &memStore{}, convs: []db.LogicalConversation{
+		root(registered, "root", placeholderSegment("one", 1, registered, "root", "claude", "retired"), placeholderSegment("two", 2, "current", "segment", "claude", "active")),
+		root("former", "other", placeholderSegment("three", 1, "current", "other", "claude", "active")),
+		root("former", "split", placeholderSegment("four", 1, "former", "split-former", "claude", "active")),
+		root("current", "split", placeholderSegment("five", 1, "current", "split-current", "claude", "active")),
+	}}
+	raw := &logicalAbsorbedDevices{&aliasDevs{fleetDevs: newFleetDevs(), alias: map[string]string{"former": "current"}}}
+	raw.add("current", "Computer")
+	var rows []proto.Session
+	for _, id := range []string{"segment", "other", "split-former", "split-current"} {
+		rows = append(rows, proto.Session{SessionID: id, Cwd: "/home/u/.persona/assistant", Assistant: true, Agent: "claude", Status: proto.StatusWorking, Rev: 1})
+	}
+	rows[1].Status = proto.StatusIdle // "other" can be deleted
+	raw.setSessions("current", rows)
+	f := newFakeHub()
+	f.hello.Assistant.MachineID, f.hello.Assistant.Machines = "current", []string{"current", "former"}
+	f.devices = []Device{{ID: "current", Name: "Computer", Home: "/home/u", Online: true}, {ID: "former", Name: "Computer", Home: "/home/u", Online: true}}
+	s := New(Options{Hub: f, Store: func() Store { return st }, Logf: testLogf(t)})
+	s.devs = logicalTestDevices(raw, s)
+	s.logicalChanged()
+	return s, st
+}
+
+func TestLogicalAliasReadsTheSessionOfOneRoot(t *testing.T) {
+	for _, registered := range []string{"former", "current"} {
+		s, st := aliasRootsFixture(t, registered)
+		s.logicalHistory().RefreshLogicalIndex()
+		for _, machine := range []string{"former", "current"} {
+			t.Run(registered+" through "+machine, func(t *testing.T) {
+				row, ok, err := fetchSession(t.Context(), s, machine, "root") // session.get
+				if err != nil || !ok || row.MachineID != registered || row.SessionID != "root" || row.Status != proto.StatusWorking || row.State != proto.StateWorking {
+					t.Errorf("session.get: %s/%s %s %s %v %v", row.MachineID, row.SessionID, row.Status, row.State, ok, err)
+				}
+				if _, ok, _ := fetchSession(t.Context(), s, machine, "segment"); ok {
+					t.Error("session.get read a private segment")
+				}
+				if _, ok, err := fetchSession(t.Context(), s, machine, "split"); ok || !errors.Is(err, db.ErrConversationEpoch) {
+					t.Errorf("session.get of conflicting roots: %v %v", ok, err)
+				}
+				reads := st.reads.Load()
+				if row, ok := s.logicalHistory().NodeSessionNoDB(machine, "root"); !ok || row.MachineID != registered || row.SessionID != "root" || row.Status != proto.StatusWorking {
+					t.Errorf("NodeSessionNoDB: %s/%s %s %v", row.MachineID, row.SessionID, row.Status, ok)
+				}
+				for _, id := range []string{"segment", "split"} {
+					if row, ok := s.logicalHistory().NodeSessionNoDB(machine, id); ok {
+						t.Errorf("NodeSessionNoDB read %s: %+v", id, row)
+					}
+				}
+				if got := st.reads.Load(); got != reads {
+					t.Errorf("NodeSessionNoDB read the store: %d -> %d", reads, got)
+				}
+			})
+		}
+		if _, ok := s.session(t.Context(), "elsewhere", "root"); ok {
+			t.Error("another computer read the root")
+		}
+	}
+}
+
+// What is saved for a conversation keeps the id its root is registered under, whichever id found it.
+func TestLogicalAliasKeepsTheRegisteredMachine(t *testing.T) {
+	ctx := t.Context()
+	for _, registered := range []string{"former", "current"} {
+		s, _ := aliasRootsFixture(t, registered)
+		for _, machine := range []string{"former", "current"} {
+			if got := s.confirmedMainMachine(ctx, Settings{Main: "root", MachineID: machine}); got != registered {
+				t.Errorf("main registered as %s, assistant on %s: confirmed on %q", registered, machine, got)
+			}
+			if got, _, ok := s.findSession(ctx, "root", machine); !ok || got != registered {
+				t.Errorf("registered as %s, found through %s: %q %v", registered, machine, got, ok)
+			}
+			if got := s.conversationMachine(ctx, "root", machine); got != registered {
+				t.Errorf("registered as %s, resolved through %s: %q", registered, machine, got)
+			}
+			if got := s.conversationMachine(ctx, "split", machine); got != machine {
+				t.Errorf("a conflicting root of %s became %q", machine, got)
+			}
+			setSettings(t, s, func(v *Settings) { v.Main, v.MachineID, v.MainMachineID = "root", machine, "" })
+			if !s.models().KeepsPickOn(ctx, "root", "former") || !s.models().KeepsPickOn(ctx, "root", "current") || s.models().KeepsPickOn(ctx, "root", "elsewhere") {
+				t.Errorf("main registered as %s, assistant on %s: pick refused", registered, machine)
+			}
+			setSettings(t, s, func(v *Settings) { v.Main, v.MainMachineID = "split", machine })
+			if former, current := s.models().KeepsPickOn(ctx, "split", "former"), s.models().KeepsPickOn(ctx, "split", "current"); former != (machine == "former") || current != (machine == "current") {
+				t.Errorf("main on %s's conflicting root: former %v, current %v", machine, former, current)
+			}
+		}
+		// On a third computer, the one root its two ids answer to is no second copy.
+		if got := s.confirmedMainMachine(ctx, Settings{Main: "root", MachineID: "elsewhere"}); got != registered {
+			t.Errorf("main registered as %s, assistant elsewhere: confirmed on %q", registered, got)
+		}
+	}
+	s, _ := aliasRootsFixture(t, "former")
+	if err := s.deleteConversation(ctx, "current", "other"); err != nil {
+		t.Fatal(err)
+	}
+	if row, ok, err := s.deletedConversation(ctx, "former", "other"); err != nil || !ok || row.Machine != "former" {
+		t.Fatalf("deletion kept under %q: %v %v", row.Machine, ok, err)
+	}
+}

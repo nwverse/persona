@@ -655,7 +655,9 @@ func (c *Component) ResetLogicalPick(ctx context.Context, purpose string, follow
 // assistant conversation the computer has.
 func (s *Component) KeepsPickOn(ctx context.Context, sid, machine string) bool {
 	if cfg := s.host.Settings(ctx); cfg.main != "" && cfg.main == sid {
-		return cfg.mainRouteMachine == machine
+		// The route may name the main conversation's computer by another id than its root is registered under.
+		return cfg.mainRouteMachine == machine || cfg.mainRouteMachine != "" && machine != "" &&
+			s.host.ConversationMachine(ctx, sid, cfg.mainRouteMachine) == s.host.ConversationMachine(ctx, sid, machine)
 	}
 	c, ok := s.host.Session(ctx, machine, sid)
 	return ok && c.Assistant

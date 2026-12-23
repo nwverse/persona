@@ -48,7 +48,7 @@ func (s *Service) confirmedMainMachine(ctx context.Context, v Settings) string {
 		return v.MainMachineID
 	}
 	if c, ok := s.session(ctx, v.MachineID, v.Main); ok && c.Assistant && spaceOf(c) == "" {
-		return v.MachineID
+		return s.rootMachine(v.MachineID, v.Main)
 	}
 	var found string
 	for _, d := range s.devices(ctx) {
@@ -56,10 +56,11 @@ func (s *Service) confirmedMainMachine(ctx context.Context, v Settings) string {
 			continue
 		}
 		if c, ok := s.session(ctx, d.ID, v.Main); ok && c.Assistant && spaceOf(c) == "" {
-			if found != "" {
+			machine := s.rootMachine(d.ID, v.Main) // one root answers to every id of its computer
+			if found != "" && found != machine {
 				return "" // multiple legacy copies; neither is a confirmed binding
 			}
-			found = d.ID
+			found = machine
 		}
 	}
 	return found
