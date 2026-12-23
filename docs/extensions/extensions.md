@@ -373,7 +373,7 @@ Lives at the root of the extension package. Example (a connector for a fictional
 | `tools` | No | Command-line programs it needs (#4507); the hub installs them in the extension's own directory and puts them on its `PATH`, see "Command-line programs (tools)"; requires `runtime` |
 | `auth` | No | `{title, description?, page?}`: the extension needs a sign-in (#4507); the program implements `auth.*`, see "Sign-in (auth)"; requires a `runtime` that speaks the protocol |
 | `host_integrations` | No | `[{id, version}]`: a configured host CLI integration, by its closed ID and a semantic-version range. At most one; requires an RPC runtime. The program calls `cli.call`, see "Host CLI integrations". This grants no shell, arbitrary command, write or credential access |
-| `upgrade` | No | `{backup?, prepare?, health_check?, writer_drain?}`: what the extension asks of the hub around an automatic upgrade (#15238). `backup`: `auto` (default) / `required`; `prepare`: the hub calls the installed program's `upgrade.prepare` before backing up its data; `health_check`: the hub calls the new program's `upgrade.health` once it is up; `writer_drain`: the program persists writes, cursors or a computer lease and must finish draining before its package is replaced. `prepare` and `health_check` require a runtime that speaks the protocol. `prepare`, storage, connector inbox/event/archive/action, channel, memory-source and node declarations imply `writer_drain`; see "Replacing a stateful writer". Every marketplace extension is backed up before an automatic upgrade whether or not it has this; see "Backup before an upgrade". Hubs from before this field read manifests strictly, so extensions using it ask for a newer hub in `engines` |
+| `upgrade` | No | `{backup?, prepare?, health_check?, writer_drain?}`: what the extension asks of the hub around an automatic upgrade (#15238). `backup`: `auto` (default) / `required`; `prepare`: the hub calls the installed program's `upgrade.prepare` before backing up its data; `health_check`: the hub calls the new program's `upgrade.health` once it is up; `writer_drain`: the program persists writes, cursors or a computer lease and must finish draining before its package is replaced. `prepare` and `health_check` require a runtime that speaks the protocol. `prepare`, storage, connector inbox/event/archive/action, channel, memory-source and node declarations, write/mixed MCP tools and mutating API routes imply `writer_drain`; see "Replacing a stateful writer". Every marketplace extension is backed up before an automatic upgrade whether or not it has this; see "Backup before an upgrade". Hubs from before this field read manifests strictly, so extensions using it ask for a newer hub in `engines` |
 
 Manifests are at most 256 KB and are read strictly: an unknown field at any level means it can't be installed (a misspelled `permission` is not silently ignored).
 
@@ -2193,7 +2193,11 @@ extensions configured in `manager.json`, and `trust: owner` extensions included 
   computer (#12216): 404 `machine_not_found` for a computer that is not one of the hub's, 503 `machine_offline` with
   `Retry-After` for one that is off now, and on one that is on 409 `agent_not_listed`, with `Retry-After` (an Agent
   just started is answered before its computer lists it, so try again). Every to-do it is shown reads as a device reads it,
-  and the list's `counts` are a device's, which count, as numbers, the to-dos it is not shown too. What told a to-do's history stays: a run's link keeps a directory in the
+  naming another to-do only when it is shown that to-do too. The id of any other is left out (`part_of`, prerequisites and
+  blockers, `split_from`, `merged_into`, `covered_by`, a wait on another to-do's result, a review's follow-up, a brief's
+  `distinct_from`), and its title gives way to the words for a to-do that is not named, so a row still says that it waits
+  and a prerequisite is still counted. That holds in the list, the single to-do, the replies to its own writes, the Core
+  task reads and the plans of a chat's feed. The list's `counts` are a device's, which count, as numbers, the to-dos it is not shown too. What told a to-do's history stays: a run's link keeps a directory in the
   space when the run's shell leaves it, and a space's unlink, move or void releases such a link rather than delete it.
   Such a task's outcome is not written into a knowledge-base project's timeline or worker memory (`memory.jsonl`) either, where `kb.read` would read it:
   one that only cannot be told yet waits, is written once the task is told outside the space and is
@@ -3352,16 +3356,20 @@ own `cache` entry restores that entry. Extensions must handle a missing, empty, 
 
 Manual and automatic marketplace upgrades, including same-ID built-in handoffs, share one pre-replacement gate while the Manager's
 package lock is held. An extension is treated as a writer when its manifest declares `upgrade.writer_drain` or `upgrade.prepare`, storage, a computer
-runtime, a channel or memory source, an unrestricted or mutating API surface, or a connector with durable cursors,
+runtime, a channel or memory source, an unrestricted or mutating API surface, an MCP tool with `access: "write"` or `"mixed"` (or any value other than
+an explicit `read`), or a connector with durable cursors,
 archive/event/inbox state, settled items, write policies, user sends or recall. Any non-cache entry in its persistent data
-directory is also treated as possible writer state. Static pages, read-only tools, GET/HEAD-only API routes and connectors with
+directory is also treated as possible writer state. Static pages, read-only tools and MCP tools, GET/HEAD-only API routes and connectors with
 only status/catalog/options capabilities and an empty data directory keep the ordinary lightweight stop path.
 
 For every writer that has a running hub process, the Manager sends `drain` and then `status` until the program reports
 `drained: true`, `safe_to_cutover: true` and `committing: false`. The reply must come from the current process generation and the
-current registry revision; an absent or unsupported drain method, an empty or unfinished result, a process or revision change, a
-timeout, or an active stream refuses the package replacement. The Manager stops a writer only after those checks. If another
-target fails first, every process already paused receives `resume`; one already stopped is started again from the registry's current
+current registry revision; an empty or unfinished result, a process or revision change, a timeout, or an active stream refuses the package
+replacement. An unsupported drain method also refuses when the installed manifest explicitly declares `writer_drain` or `upgrade.prepare`.
+If only the manifest's inferred writer signals apply and the installed program predates the drain method, the Manager keeps the older
+lightweight stop path so the extension can still upgrade to a drain-capable release; implementing drain and declaring `writer_drain` makes
+later replacements strict. A running HTTP-only program has no RPC drain session, so its replacement is refused rather than killing an active
+request; stop or disable it before upgrading. The Manager stops a writer only after those checks. If another target fails first, every process already paused receives `resume`; one already stopped is started again from the registry's current
 version. A failed gate leaves the installed package and its data in place. Computer programs continue through the existing node
 selection, identity-revision and lease checks, and their callbacks are accepted only from the active package revision.
 
