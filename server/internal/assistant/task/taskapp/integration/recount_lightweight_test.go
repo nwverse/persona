@@ -27,14 +27,15 @@ import (
 
 type recountHub struct {
 	inboxHub
-	mu     sync.Mutex
-	views  []assistantwire.CountsView
-	trays  []assistantwire.ConversationTrayEvent
-	notify chan struct{}
+	mu         sync.Mutex
+	views      []assistantwire.CountsView
+	trays      []assistantwire.ConversationTrayEvent
+	notify     chan struct{}
+	trayNotify chan struct{}
 }
 
 func newRecountHub() *recountHub {
-	return &recountHub{notify: make(chan struct{}, 32)}
+	return &recountHub{notify: make(chan struct{}, 32), trayNotify: make(chan struct{}, 32)}
 }
 
 func (h *recountHub) Tell(event string, body any) error {
@@ -68,6 +69,10 @@ func (h *recountHub) Broadcast(_ context.Context, msg assistantwire.Broadcast) {
 		h.mu.Lock()
 		h.trays = append(h.trays, ev)
 		h.mu.Unlock()
+		select {
+		case h.trayNotify <- struct{}{}:
+		default:
+		}
 	}
 }
 
@@ -288,8 +293,9 @@ func TestLightweightRecountMatchesFullListAcrossTransitions(t *testing.T) {
 
 func (h *recountHub) waitTray(t *testing.T, conv wireids.ConversationID, timeout time.Duration) assistantwire.ConversationTray {
 	t.Helper()
-	deadline := time.Now().Add(timeout)
-	for time.Now().Before(deadline) {
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	for {
 		h.mu.Lock()
 		for i := len(h.trays) - 1; i >= 0; i-- {
 			if h.trays[i].Conversation == conv {
@@ -299,10 +305,12 @@ func (h *recountHub) waitTray(t *testing.T, conv wireids.ConversationID, timeout
 			}
 		}
 		h.mu.Unlock()
-		time.Sleep(25 * time.Millisecond)
+		select {
+		case <-h.trayNotify:
+		case <-deadline.C:
+			t.Fatalf("timed out waiting for tray broadcast for conversation %s", conv)
+		}
 	}
-	t.Fatalf("timed out waiting for tray broadcast for conversation %s", conv)
-	return assistantwire.ConversationTray{}
 }
 
 // TestTrayAndRecountEquivalenceWithFullList verifies on real Postgres-backed assistant.Service
