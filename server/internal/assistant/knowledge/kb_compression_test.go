@@ -53,14 +53,29 @@ func TestKBChatCompressionOffKeepsArchiveBrowseAndForget(t *testing.T) {
 	if n, err := archiveConnector(ctx, e, "example", &archiveFake{}, false); err != nil || n != 2 {
 		t.Fatalf("archive: %d lines, %v", n, err)
 	}
-	c.RunLane(ctx, e, compressionLane(t, c))
 	id := kb.ChatID("example", "example-org-example-repo-12")
+	chat, ok := e.Store.Chat(id)
+	if !ok {
+		t.Fatal("missing archived chat")
+	}
+	chat.CompressFailures = 1
+	chat.CompressRetryAt = time.Now().Add(time.Hour)
+	if err := e.Store.PutChat(chat); err != nil {
+		t.Fatal(err)
+	}
+	c.kbPressure.sample = func() kbResourceSample { return kbResourceSample{} }
+	c.kbStartupPasses(ctx, e)
+	if !c.kb.passed {
+		t.Fatal("archive startup passes did not finish")
+	}
+	c.RunLane(ctx, e, compressionLane(t, c))
 	view, err := kb.OpenReadOnly(e.Store.Dir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if chat, ok, err := view.ChatStrict(id); err != nil || !ok || chat.Pending != 2 || !chat.CompressedAt.IsZero() {
-		t.Fatalf("raw chat: %+v, %v, %v", chat, ok, err)
+	if raw, found, err := view.ChatStrict(id); err != nil || !found || raw.Pending != 2 || !raw.CompressedAt.IsZero() ||
+		raw.CompressFailures != 1 || !raw.CompressRetryAt.Equal(chat.CompressRetryAt) {
+		t.Fatalf("raw chat: %+v, %v, %v", raw, found, err)
 	}
 	if got := view.Since(id, time.Time{}, 10000); !strings.Contains(got, "Add the example") {
 		t.Fatalf("raw read: %q", got)
@@ -80,6 +95,25 @@ func TestKBChatCompressionOffKeepsArchiveBrowseAndForget(t *testing.T) {
 	}
 	if _, err := os.Stat(cursor); !os.IsNotExist(err) {
 		t.Fatalf("deleted cursor still present: %v", err)
+	}
+}
+
+func TestKBCompressionStartupPassesYieldToForegroundReads(t *testing.T) {
+	c := newKBService(t, newFakeHub())
+	e := kbEng(t, c)
+	e.Model, e.ModelFor = nil, nil
+	c.kbPressure.sample = func() kbResourceSample { return kbResourceSample{} }
+	c.kbPressure.noteInteraction(time.Now())
+	scans := &kbCompressionScans{}
+	c.kbCompressionLane(t.Context(), e, scans)
+	if scans.startupStep != 0 {
+		t.Fatalf("ran %d startup passes during foreground activity", scans.startupStep)
+	}
+	c.kbPressure.noteInteraction(time.Now().Add(-2 * kbForegroundQuiet))
+	scans.last = scans.last.Add(-kbScanEvery)
+	c.kbCompressionLane(t.Context(), e, scans)
+	if scans.startupStep != 2 {
+		t.Fatalf("ran %d startup passes after foreground activity ended, want 2", scans.startupStep)
 	}
 }
 

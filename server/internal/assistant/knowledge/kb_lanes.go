@@ -178,8 +178,8 @@ func (c *Component) LaneSet(r *Rounds) *kbLanes {
 
 type kbCompressionScans struct {
 	kbScans
-	writer     *chatCompressionWriter
-	maintained bool
+	writer      *chatCompressionWriter
+	startupStep int
 }
 
 func (c *Component) chatCompressionEnabled(ctx context.Context) bool {
@@ -206,21 +206,28 @@ func (c *Component) compressChats(ctx context.Context, e *kb.Engine, writer *cha
 	slot := &c.kb.chatCompression
 	compressor := writer.compressor
 	if writer.builtin {
-		if !scans.maintained {
+		for scans.startupStep < 2 {
+			if ctx.Err() != nil || memorypurge.CheckWork(ctx) != nil {
+				return true
+			}
+			if e.SearchActive() || c.kbPolicy(e).yieldIndex {
+				break
+			}
 			release, ok := slot.begin(writer)
 			if !ok {
 				return true
 			}
 			func() {
 				defer release()
-				if n := e.RetagMail(); n > 0 {
-					c.host.Logf("kb: %d mail chat(s) queued to be tagged again under the current rules", n)
-				}
-				if n := e.ClearStaleCompressBackoff(); n > 0 {
+				if scans.startupStep == 0 {
+					if n := e.RetagMail(); n > 0 {
+						c.host.Logf("kb: %d mail chat(s) queued to be tagged again under the current rules", n)
+					}
+				} else if n := e.ClearStaleCompressBackoff(); n > 0 {
 					c.host.Logf("kb: cleared stale compression backoff on %d chat(s) for re-run", n)
 				}
 			}()
-			scans.maintained = true
+			scans.startupStep++
 		}
 		compressor = e.ModelChatCompressor()
 	}
@@ -357,7 +364,7 @@ func (c *Component) kbIndexLane(ctx context.Context, e *kb.Engine, r *kbIndexRun
 	stats, err := e.UpdateSearchIndex(ctx)
 	r.last = time.Now()
 	switch {
-	case err != nil && ctx.Err() != nil: // stopped with the manager: neither done nor failed
+	case err != nil && (ctx.Err() != nil || errors.Is(err, memorypurge.ErrRevoked)): // shutdown or a purge stopped the run
 	case err != nil:
 		r.wait = min(max(2*r.wait, kbIndexRetry), kbIndexRetryMax)
 		r.failed++

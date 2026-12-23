@@ -545,7 +545,13 @@ var extraDirWalkHook func(path string)
 // SearchFilteredContext is SearchFiltered with foreground admission and cancellation. A canceled scan returns the
 // hits gathered before the next file boundary and no error; only a context that ends while waiting for a scan slot
 // returns ctx.Err before any file was read.
-func (e *Engine) SearchFilteredContext(ctx context.Context, query string, messages bool, limit int, skipPath func(rel string) bool, skip ...func(line string) bool) ([]Hit, error) {
+func (e *Engine) SearchFilteredContext(ctx context.Context, query string, messages bool, limit int, skipPath func(rel string) bool, skip ...func(line string) bool) (hits []Hit, err error) {
+	revision := memorypurge.Revision()
+	defer func() {
+		if revision != memorypurge.Revision() {
+			hits, err = nil, memorypurge.ErrRevoked
+		}
+	}()
 	release, err := e.beginSearch(ctx)
 	if err != nil {
 		return nil, err
@@ -672,7 +678,13 @@ func (e *Engine) SearchKindFiltered(query, kind string, messages bool, limit int
 }
 
 // SearchKindFilteredContext is SearchKindFiltered with foreground admission and cancellation.
-func (e *Engine) SearchKindFilteredContext(ctx context.Context, query, kind string, messages bool, limit int, skipPath func(rel string) bool, skip ...func(line string) bool) ([]Hit, error) {
+func (e *Engine) SearchKindFilteredContext(ctx context.Context, query, kind string, messages bool, limit int, skipPath func(rel string) bool, skip ...func(line string) bool) (hits []Hit, err error) {
+	revision := memorypurge.Revision()
+	defer func() {
+		if revision != memorypurge.Revision() {
+			hits, err = nil, memorypurge.ErrRevoked
+		}
+	}()
 	switch kind {
 	case KindProject, KindChat, KindPerson, KindDoc, KindMeeting, KindEvent, KindRecording, KindTopic:
 	default:

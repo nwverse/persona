@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
 	"github.com/nwverse/persona/server/internal/kbwire"
 )
 
@@ -149,8 +150,9 @@ func (e *Engine) SearchCoverage(query, kind string, messages bool, limit int, sk
 
 // SearchCoverageContext is SearchCoverage with foreground admission, a caller deadline and a partial result. partial
 // is true when the context ended before every candidate was visited; the returned hits are only those found before
-// the stop. err is set only when the call could not acquire a scan slot before its context ended.
+// the stop. A revoked purge generation discards the collected results.
 func (e *Engine) SearchCoverageContext(ctx context.Context, query, kind string, messages bool, limit int, skipPath func(string) bool, skip ...func(string) bool) (string, int, []string, bool, bool, bool, error) {
+	revision := memorypurge.Revision()
 	start := time.Now()
 	release, err := e.beginSearch(ctx)
 	if err != nil {
@@ -162,5 +164,9 @@ func (e *Engine) SearchCoverageContext(ctx context.Context, query, kind string, 
 	partial := ctx.Err() != nil
 	truncated := c.full() || c.total > len(report.Hits)
 	e.logSlowSearch(start, len(report.Hits), partial)
-	return formatScopedSearch(report, kind), c.total, c.ids, truncated, report.AliasExpanded, partial, nil
+	text := formatScopedSearch(report, kind)
+	if revision != memorypurge.Revision() {
+		return "", 0, nil, false, false, false, memorypurge.ErrRevoked
+	}
+	return text, c.total, c.ids, truncated, report.AliasExpanded, partial, nil
 }

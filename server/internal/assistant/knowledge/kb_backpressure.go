@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/memorycontrols/purge"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/kb"
 )
@@ -27,9 +28,8 @@ const (
 	kbForegroundQuiet      = 90 * time.Second
 	kbBackgroundPoll       = 250 * time.Millisecond
 
-	// kbHeavyLaneNormal is the global number of archive/topics/organize/titles/minutes/recap runs at once. Five
-	// always-on lanes and the optional organize lane used to start together; two keeps their model work moving
-	// without several full directory and metadata scans competing for one disk.
+	// kbHeavyLaneNormal is the global number of archive/compression/topics/organize/titles/minutes/recap runs at once.
+	// A limit of two keeps their model work moving without several full directory and metadata scans competing for one disk.
 	kbHeavyLaneNormal = 2
 	kbHeavyLaneBusy   = 1
 	// kbIndexEveryBusy stretches the periodic full stat scan while the machine is restricted. A first build or a
@@ -270,9 +270,20 @@ func (c *Component) kbPolicy(e *kb.Engine) kbPressurePolicy {
 // waitForKBBackground blocks an index run while a search is active or the base is under pressure. It is called only at
 // safe boundaries where the update holds no index lock. ctx is the manager's run context, so shutdown always wins.
 func (c *Component) waitForKBBackground(ctx context.Context, e *kb.Engine) error {
+	revision := memorypurge.Revision()
+	if err := memorypurge.CheckWork(ctx); err != nil {
+		return err
+	}
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		// The purge worker must be able to drain a lane that is waiting for foreground work to finish.
+		if next := memorypurge.Revision(); next != revision {
+			if err := memorypurge.CheckWork(ctx); err != nil {
+				return err
+			}
+			revision = next
 		}
 		p := c.kbPolicy(e)
 		if !p.yieldIndex && !e.SearchActive() {

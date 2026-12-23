@@ -583,14 +583,14 @@ func (c *Component) kbPrepare(ctx context.Context, e *kb.Engine) bool {
 
 // kbStartupPasses is the one-time maintenance that used to run before a newly opened engine was published. It now
 // runs in the archive lane, after searches can already use the engine, and stops between passes when the manager is
-// stopping. Each pass is independent of search correctness: the index and the ordinary archive steps converge later.
+// stopping. The compression lane owns its own startup passes. The index and ordinary archive steps converge later.
 func (c *Component) kbStartupPasses(ctx context.Context, e *kb.Engine) {
 	if c.kb.passed {
 		return
 	}
-	// Mail retagging and compression retry maintenance belong to the selected builtin compression writer.
+	// Compression maintenance belongs to the selected writer in the compression lane.
 	for step := c.kb.startupStep; step < 6; step++ {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || memorypurge.CheckWork(ctx) != nil {
 			return
 		}
 		// Each pass may list or rewrite the whole archive. Do not start the next one while a search is active, a
