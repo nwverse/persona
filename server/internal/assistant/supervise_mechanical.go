@@ -101,16 +101,12 @@ func (s *Service) restoreScreened(g superviseSignal, now, prev time.Time) {
 	s.restoreDigest([]superviseSignal{g}, now, prev)
 }
 
-// Unknown, actionable and conflicting evidence deliberately falls through to ordinary supervision.
-func (s *Service) mechanicalSignal(ctx context.Context, g superviseSignal, now time.Time) (bool, time.Time) {
-	return s.mechanicalCheckAt(ctx, &g, now, false, "first")
-}
-
 func (s *Service) logWakeWithheld(g *superviseSignal, boundary string, wake time.Time, conflict string) {
 	s.logf("supervise: idle withheld task=%s boundary=%s wake=%s conflict=%s", g.Todo, boundary, wake.Format(time.RFC3339Nano), conflict)
 }
 
-// mechanicalCheckAt is mechanicalSignal; wakeOnly stops before delivery reads, writes or automatic parking.
+// mechanicalCheckAt lets unknown, actionable and conflicting evidence through to ordinary supervision, on purpose;
+// wakeOnly stops before delivery reads, writes or automatic parking.
 func (s *Service) mechanicalCheckAt(ctx context.Context, g *superviseSignal, now time.Time, wakeOnly bool, boundary string) (bool, time.Time) {
 	g.stalledShell = ""
 	switch g.Kind {

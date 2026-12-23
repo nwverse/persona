@@ -732,7 +732,12 @@ func TestMatterWatchPostgres(t *testing.T) {
 	cache := machineSessions{}
 	check(now, "ok", cache)
 	failSupervisionIf(t, len(cache) != 0, "short read leaked into shared cache")
-	root.Agents = nil
+	root.Agents, root.Supervision = nil, &Supervision{Supervisor: "lead", Waits: &OwnerWait{At: old}}
+	putTodo(s, root)
+	s.signalAgain(ctx, superviseSignal{Todo: root.ID, Kind: sigOrphaned, Key: "held back"}, now)
+	failSupervisionIf(t, len(storedSupervisePending(t, s)) != 0, "a signal of a waiting task was raised")
+	check(now, "ok", nil) // a signal held back counts as a signal
+	root.Supervision = &Supervision{Supervisor: "lead", State: reviewRework, UpdatedAt: old}
 	check(now, "violation", nil)
 	pending := func(to string) superviseSignal {
 		t.Helper()
