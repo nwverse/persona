@@ -307,7 +307,7 @@ func (s *Service) reconnectedTurnEnd(machine string, sess proto.Session, observe
 func (s *Service) reconnectedTaskEnd(machine, todo string, conn time.Time, group []proto.Session, observedAt time.Time) {
 	ctx, now := context.Background(), time.Now()
 	for _, sess := range group {
-		if taskapp.SessionSettleVeto(sess, now) || taskapp.SessionPendingWorkVeto(sess) {
+		if taskapp.SessionSettleVeto(sess, now) || taskapp.SessionPendingWorkVeto(sess) || s.queuedFor(sess.SessionID) > 0 {
 			return
 		}
 	}
@@ -507,6 +507,7 @@ func (s *Service) publishListAtArchiveMarkLocked(machine string, fixed ...uint64
 	}
 	tagsKnownBefore := f.rep.tagsKnown()
 	list = s.decorateSessionSnapshot(machine, list, complete, markPublishedStates)
+	f.told.Listed(toldHost{s}, machine, list)
 	var archived archiveread.Part
 	if apart {
 		list, archived = s.splitArchivedList(machine, list, mark)
@@ -549,7 +550,11 @@ func (s *Service) publishListAtArchiveMarkLocked(machine string, fixed ...uint64
 	}
 	f.shown[machine] = fleetstate.AwaitingReply(s.withoutHubDeleted(machine, list))
 	f.shownMu.Unlock()
-	event, payload := f.sent.Prepare(s.toldList(machine, list, &f.spaces), hello.SessionsPatch)
+	msg := s.toldList(machine, list, &f.spaces)
+	if hello.TodosTold { // an older hub does not ask
+		msg.TodosTold = f.told.Named(toldHost{s}, machine, fleetinventory.RowTodos(list), fleetinventory.RowTodos(archived.Rows))
+	}
+	event, payload := f.sent.Prepare(msg, hello.SessionsPatch)
 	if event == "" {
 		if tagsKnownBefore {
 			f.rep.clearUnknownTag(machine)
@@ -878,12 +883,7 @@ func (s *Service) decorateInventory(machine string, list []proto.Session, comple
 
 // decoratedSession decorates one row alone: a live row via listedSession, or an archived row from its growing record (archivedRow), rather than rebuilding the machine's whole list for each finished turn.
 func (s *Service) decoratedSession(machine, sid string) (proto.Session, bool) {
-	return s.decoratedSessionIn(context.Background(), machine, sid)
-}
-
-// decoratedSessionIn is decoratedSession, its deletion record read in ctx, which may have it (permconfirm.ReadOffers).
-func (s *Service) decoratedSessionIn(ctx context.Context, machine, sid string) (proto.Session, bool) {
-	if row, ok, err := s.deletedConversation(ctx, machine, sid); err == nil && ok {
+	if row, ok, err := s.deletedConversation(context.Background(), machine, sid); err == nil && ok {
 		return s.deletedRow(context.Background(), row), true
 	}
 	if row, ok := s.listedSession(machine, sid); ok {

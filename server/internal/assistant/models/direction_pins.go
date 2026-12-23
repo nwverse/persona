@@ -65,24 +65,13 @@ func (c *Component) readDirectionPins(ctx context.Context) (map[string]assistant
 	return pins, 0, err
 }
 
-// shownDirectionPins are the pins for a caller that writes none; a preview reads them once (PreviewReads).
-func (c *Component) shownDirectionPins(ctx context.Context) (map[string]assistantwire.ModelDirectionPin, error) {
-	if st := c.host.Store(); st != nil && previewOf(ctx) != nil {
-		var pins map[string]assistantwire.ModelDirectionPin
-		_, err := previewSetting(ctx, st, DirectionPinsKey, &pins)
-		return pins, err
-	}
-	pins, _, err := c.readDirectionPins(ctx)
-	return pins, err
-}
-
 // DirectionModelPin is the pin of direction lead dir, when it has one and is still a lead.
 func (c *Component) DirectionModelPin(ctx context.Context, dir string) (assistantwire.ModelDirectionPin, bool) {
 	dir = strings.TrimSpace(dir)
 	if dir == "" {
 		return assistantwire.ModelDirectionPin{}, false
 	}
-	pins, err := c.shownDirectionPins(ctx)
+	pins, _, err := c.readDirectionPins(ctx)
 	if err != nil {
 		c.host.Logf("direction pins: %v", err)
 		return assistantwire.ModelDirectionPin{}, false

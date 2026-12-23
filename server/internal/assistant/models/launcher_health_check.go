@@ -708,7 +708,7 @@ func (c *Component) RecheckLauncherIf(ctx context.Context, machine, launcher str
 		return HealthResult{}, false, false
 	}
 	if run {
-		c.runHealthRecheck(outsidePreview(ctx), machine, launcher, rc, false, observed)
+		c.runHealthRecheck(ctx, machine, launcher, rc, false, observed)
 	}
 	select {
 	case <-rc.done:

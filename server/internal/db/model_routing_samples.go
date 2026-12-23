@@ -57,22 +57,16 @@ func (d *DB) ModelRoutingSamples(ctx context.Context, tier string, since, now ti
 	return out, rows.Err()
 }
 
-const modelRoutingColumns = `id, at, todo_id, plan_id, task_index, session_id, profile_id, active, tier, candidate, of,
-	launcher, model, effort, reason, detail`
-
-func scanModelRouting(row pgx.Row) (ModelRoutingRow, error) {
-	var r ModelRoutingRow
-	err := row.Scan(&r.ID, &r.At, &r.TodoID, &r.PlanID, &r.TaskIndex, &r.SessionID, &r.ProfileID, &r.Active, &r.Tier,
-		&r.Candidate, &r.Of, &r.Launcher, &r.Model, &r.Effort, &r.Reason, &r.Detail)
-	return r, err
-}
-
 // LatestModelRouting is todoID's latest dispatch decision of the profile in use (an active row); nil when there is
 // none. A continuation or retry keeps the candidate it names (docs/assistant/model-profiles.md "Continuations keep the
 // candidate").
 func (d *DB) LatestModelRouting(ctx context.Context, todoID string) (*ModelRoutingRow, error) {
-	r, err := scanModelRouting(d.pool.QueryRow(ctx, `SELECT `+modelRoutingColumns+` FROM model_routing
-		WHERE todo_id = $1 AND active ORDER BY at DESC, id DESC LIMIT 1`, todoID))
+	var r ModelRoutingRow
+	err := d.pool.QueryRow(ctx, `SELECT id, at, todo_id, plan_id, task_index, session_id, profile_id, active, tier,
+		candidate, of, launcher, model, effort, reason, detail FROM model_routing
+		WHERE todo_id = $1 AND active ORDER BY at DESC, id DESC LIMIT 1`, todoID).Scan(&r.ID, &r.At, &r.TodoID, &r.PlanID,
+		&r.TaskIndex, &r.SessionID, &r.ProfileID, &r.Active, &r.Tier, &r.Candidate, &r.Of, &r.Launcher, &r.Model, &r.Effort,
+		&r.Reason, &r.Detail)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -80,27 +74,4 @@ func (d *DB) LatestModelRouting(ctx context.Context, todoID string) (*ModelRouti
 		return nil, err
 	}
 	return &r, nil
-}
-
-// LatestModelRoutings are the LatestModelRouting of todoIDs in one read, by to-do; one with none is left out.
-func (d *DB) LatestModelRoutings(ctx context.Context, todoIDs []string) (map[string]ModelRoutingRow, error) {
-	out := map[string]ModelRoutingRow{}
-	if len(todoIDs) == 0 {
-		return out, nil
-	}
-	rows, err := d.pool.Query(ctx, `SELECT m.* FROM (SELECT DISTINCT unnest($1::text[]) AS id) t CROSS JOIN LATERAL (
-		SELECT `+modelRoutingColumns+` FROM model_routing
-		WHERE todo_id = t.id AND todo_id <> '' AND active ORDER BY at DESC, id DESC LIMIT 1) m`, todoIDs)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		r, err := scanModelRouting(rows)
-		if err != nil {
-			return nil, err
-		}
-		out[r.TodoID] = r
-	}
-	return out, rows.Err()
 }

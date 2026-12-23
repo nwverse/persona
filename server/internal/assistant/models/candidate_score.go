@@ -346,9 +346,7 @@ func (c *Component) CandidateTierStats(ctx context.Context, tier string, now tim
 	if !ok || tier == "" {
 		return TierStats{}
 	}
-	samples, err := previewOnce(ctx, "samples of "+tier, func() ([]db.ModelRoutingSample, error) {
-		return store.ModelRoutingSamples(ctx, tier, now.AddDate(0, 0, -candidateStatsDays), now, candidateStatsLimit)
-	})
+	samples, err := store.ModelRoutingSamples(ctx, tier, now.AddDate(0, 0, -candidateStatsDays), now, candidateStatsLimit)
 	if err != nil {
 		c.host.Logf("candidate stats %s: %v", tier, err)
 		return TierStats{}

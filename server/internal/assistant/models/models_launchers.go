@@ -282,14 +282,14 @@ func WithSettingsMemo(ctx context.Context) context.Context {
 func MemoSetting(ctx context.Context, st platform.Store, key string, out any) (bool, error) {
 	m, ok := ctx.Value(SettingsMemoKey{}).(*settingsMemo)
 	if !ok {
-		return previewSetting(ctx, st, key, out)
+		return st.Setting(ctx, key, out)
 	}
 	m.mu.Lock()
 	v, hit := m.vals[key]
 	m.mu.Unlock()
 	if !hit {
 		var raw json.RawMessage
-		found, err := previewSetting(ctx, st, key, &raw)
+		found, err := st.Setting(ctx, key, &raw)
 		if err != nil {
 			return false, err
 		}

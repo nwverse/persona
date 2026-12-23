@@ -29,7 +29,7 @@ func (b BindingSnapshot) Revisions() map[string]int64           { return maps.Cl
 type freshManagedReadKey struct{}
 
 func (c *Component) freshModelRead(ctx context.Context) context.Context {
-	ctx = c.host.WithoutRequestDeviceMemo(outsidePreview(ctx))
+	ctx = c.host.WithoutRequestDeviceMemo(ctx)
 	ctx = context.WithValue(ctx, ManagedSnapshotKey{}, nil)
 	ctx = context.WithValue(ctx, freshManagedReadKey{}, true)
 	return WithSettingsMemo(context.WithValue(ctx, SettingsMemoKey{}, nil))

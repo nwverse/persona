@@ -95,7 +95,11 @@ func (s *Service) writeScopePlans(ctx context.Context) ([]*TaskPlan, error) {
 		if err != nil {
 			return nil, err
 		}
-		return plansFromRows(rows), nil
+		plans := make([]*TaskPlan, 0, len(rows))
+		for _, row := range rows {
+			plans = append(plans, planFromRow(row))
+		}
+		return plans, nil
 	}
 	return s.planExecutionHistory(ctx)
 }

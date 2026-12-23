@@ -1485,9 +1485,16 @@ func (s *Service) taskKeep(ctx context.Context, t *PlanTask) *models.TierKeep {
 		d := *t.Dispatch
 		prev = &d
 	} else if st, ok := s.store().(models.ModelRoutingLatest); ok && todo != "" {
-		var err error
-		if prev, err = permconfirm.LatestDispatch(ctx, st, todo); err != nil {
+		read, cancel := context.WithTimeout(ctx, estimateReadTimeout)
+		row, err := st.LatestModelRouting(read, todo)
+		cancel()
+		if err != nil {
 			s.logf("task %s: previous dispatch: %v", todo, err)
+		}
+		if row != nil {
+			var detail models.ModelRoutingDetail
+			_ = json.Unmarshal(row.Detail, &detail)
+			prev = &models.TaskDispatch{Tier: row.Tier, Candidate: row.Candidate, Of: row.Of, Launcher: row.Launcher, Model: row.Model, Reason: row.Reason, Args: detail.Args}
 		}
 	}
 	if prev == nil || strings.TrimSpace(prev.Tier) == "" || models.PresetDispatch(prev.Args) {

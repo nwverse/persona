@@ -139,24 +139,6 @@ func (s *Service) todoAsks(ctx context.Context) map[string]todoAsk {
 	return s.todoAsksInZone(ctx, s.location(ctx), nil)
 }
 
-// withOfferReads is ctx for wording rounds, with what their decisions look up read at once.
-func (s *Service) withOfferReads(ctx context.Context, rounds []awaitingAccept) context.Context {
-	var offers permconfirm.Offers
-	for i := range rounds {
-		w := &rounds[i]
-		if !decideAsk(&w.ask) {
-			continue
-		}
-		task, _ := s.todoNow(w.todo)
-		offers.AddPlan(task.PlanID)
-		if w.ask.Answer == nil && permconfirm.WantsOffer(w.ask.Options) {
-			a, _ := permconfirm.Predecessor(task.Agents, TodoAgent.linked)
-			offers.AddAgent(w.todo, a.SessionID, s.canonical(a.MachineID), s.physicalAliases(a.MachineID))
-		}
-	}
-	return permconfirm.ReadOffers(ctx, s.store(), offers)
-}
-
 func (s *Service) todoAsksInZone(ctx context.Context, loc *time.Location, ids map[string]bool) map[string]todoAsk {
 	out := map[string]todoAsk{}
 	rounds := s.acceptanceRoundsOf(ctx, false, ids, true)
@@ -164,7 +146,6 @@ func (s *Service) todoAsksInZone(ctx context.Context, loc *time.Location, ids ma
 		s.addExpiredQuestionAsks(ctx, ids, out)
 		return out
 	}
-	ctx = s.withOfferReads(ctx, rounds)
 	l, web := s.botLang(ctx), s.webBase(ctx)
 	for _, w := range rounds {
 		a := todoAsk{TodoDecisionAsk: assistantwire.TodoDecisionAsk{
@@ -242,7 +223,7 @@ func (s *Service) todoAsksInZone(ctx context.Context, loc *time.Location, ids ma
 				}
 			}
 			if w.ask.Answer == nil {
-				a.Options = permconfirm.RefreshAskOptionOffers(a.Options, func() *assistantwire.TodoExecutionPermission {
+				a.Options = permconfirm.RefreshAskOptionOffers(ctx, w.todo, a.Options, func() *assistantwire.TodoExecutionPermission {
 					task, _ := s.todoNow(w.todo)
 					return s.executionOffer(ctx, task)
 				})

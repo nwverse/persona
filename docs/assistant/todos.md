@@ -356,16 +356,16 @@ A task that is written moves into the book, whole, and leaves the cache, so the 
 transaction reads is not kept, since it may not be committed. Each restart moves the seven days forward and so adds to
 the older tasks.
 
-**What a list looks up for its open decisions (#39863).** An option that grants execution shows the permission a start
-would get now, so a list works it out again at each read, for each decision that waits. That takes the deletion and
-custody records of the task's Agent, the task's latest dispatch, the started plans that name it, its own plan and the
-launch settings. `permconfirm.ReadOffers` reads the records for every decision of the list at once: one statement for
-each kind, for deletions one for each id the Agents' computers have had. Each setting is read once for all of them
-(`models.PreviewReads`). A request that checks the answer it kept and then builds a new one reads all this once
-(`ShareOffers`); the next request reads it again. Only the wording of the decisions gets these values. What a list read
-sets off besides, such as the next stage of a pipeline whose time is up, reads the database itself, and so does what
-fills the lists and records the manager keeps for everybody. The saved prerequisites of a request's pieces are read
-together too.
+**Saved states (#39893).** A list also needs every to-do's saved state, which holds the last review of its ledger, and to
+take the last one the database unpacks the ledger. So the manager keeps the states it has read, each with the versions
+of the rows it was read from (`xmin` and `ctid` of the to-do, its supervision and its repositories), and asks for the
+changed ones (`ListTodoStateChanges`): the database compares the versions and sends the states that differ, in one
+statement, so both are of one moment. Nothing has to tell the manager of a change: Postgres writes a new version of a row
+at every update, by whatever program, and a write that is rolled back leaves the old one. When the database's processes
+started is part of a version as well, since a database that was restored to an earlier moment, or lost its last commits
+in a crash, uses the same transaction numbers again; under a database role that may not see those processes nothing is
+kept. The state of a to-do that waits for the owner's decision is read each time, as it depends on the open decisions
+too. The states may take 8 MiB, in addition to the limits above; what does not fit is read each time.
 
 **Which to-dos are tasks.** A to-do is listed when it has task work: Agents, a plan, done-when criteria, pieces or a
 `part_of` request, prerequisites (`after`), a structured wait (`waiting_kind`), a task origin, repositories, an
@@ -2203,9 +2203,17 @@ they already do on seen (`docs/assistant/todo-status-sop.md` "Seen"):
   nobody asked for leave it as well: by a shared workspace, by a sub-Agent, after an engine switch, or by the creation id
   of a start that never answered.
   A start the hub keeps for a computer that is off takes the mark off when the Agent starts, also one put on meanwhile.
+  Resuming the to-do's stopped Agent on it (`agent_send` with `resume` and `todo_id`, #39777) takes it out once the
+  Agent has the message, not with the link, which is made before the owner is asked (`takeUpResumed`). A send that is
+  refused, declined or fails leaves the mark, and so does one whose answer never comes, though its link is kept.
+  A failed start that the resume reopened goes back to Someday with its failure.
+  The owner's hand-off to another engine or role (`POST /api/v1/todos/{id}/handoff` and its Task twin, #39784) takes it
+  out with the write that links the new Agent. The automatic starts on the same path do not: moving a computer's work,
+  the change of model after rework, and the dispatch executor. Both leave a mark put on after they were asked for: the
+  manager keeps the `state_revision` of each to-do's last Someday write (`taskapp.SomedayMarks`) and compares it, as
+  two marks with no date read the same.
   Other ways of putting an Agent on it leave the mark: those that go on with its work (a successor after its Agents
-  stopped, a checkpoint fork), resuming its stopped Agent (`agent_send`, #39777), and the owner's hand-off to another
-  engine or role (`POST /api/v1/todos/{id}/handoff`, #39784).
+  stopped, a checkpoint fork), and resuming an Agent that is still linked to it, without `todo_id`.
 - Neither is an edit: `updated_at` stays, as with seen. Both send the settled `{"type":"todos"}`.
 - The manager's `view` on every row of `GET /api/v1/todos` reads both (the redesign's status projection, the
   proposal's section 6.3, rows 12 and 13; `docs/assistant/todo-status-sop.md` "The hub's view"), but no client reads

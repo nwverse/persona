@@ -822,7 +822,6 @@ func (s *Component) LauncherModelResolution(ctx context.Context, machine, launch
 // explicitly declared it takes no effort (NoEffort). WithCustomModels adds remembered typed IDs afterwards.
 // Each row's price is its model's reference price (modelPrice: the catalog's, else OpenRouter's list).
 func (s *Component) AskLauncherModels(ctx context.Context, machine, name string, refresh bool) (proto.LauncherModels, error) {
-	ctx = outsidePreview(ctx) // callers keep the rows for everybody
 	started := time.Now()
 	res, err := s.LauncherModelRows(ctx, machine, name, refresh)
 	if err != nil {
@@ -1160,7 +1159,7 @@ func findListedChannelModel(ch proto.ChannelSupply, m proto.AgentModel) (proto.C
 // CachedLauncherList reads machine's launchers.list through the cache (assistant/launcherlist): shared by machine and
 // host, a stale answer while it refreshes, a recent failure at once; explicit refreshes and bypass reads ask the node.
 func (c *Component) CachedLauncherList(ctx context.Context, machine string, opts launcherlist.ReadOpts, out any) error {
-	return c.models.LauncherLists.Read(outsidePreview(c.host.WithoutRequestDeviceMemo(ctx)), launcherListHost{c}, machine, opts, out)
+	return c.models.LauncherLists.Read(c.host.WithoutRequestDeviceMemo(ctx), launcherListHost{c}, machine, opts, out)
 }
 
 // launcherListHost is the launcher list cache's Host.

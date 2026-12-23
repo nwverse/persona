@@ -182,7 +182,6 @@ func evictMemoSetting(ctx context.Context, key string) {
 		delete(m.vals, key)
 		m.mu.Unlock()
 	}
-	previewOf(ctx).forget(key)
 }
 
 func (c *Component) discoveredOptIn(ctx context.Context) discoveredOptInStore {
@@ -223,13 +222,12 @@ func (c *Component) seedGrandfatheredDiscovered(ctx context.Context) discoveredO
 		return normalizeDiscoveredStore(existing)
 	}
 
-	fresh := outsidePreview(ctx) // what is found here is stored, once
-	refs := c.discoveredActiveReferences(fresh)
+	refs := c.discoveredActiveReferences(ctx)
 	managed := map[string]bool{}
-	for _, m := range c.StoredLaunchers(fresh) {
+	for _, m := range c.StoredLaunchers(ctx) {
 		managed[m.Name] = true
 	}
-	seenByMachine := c.discoveredSeenSnapshot(fresh)
+	seenByMachine := c.discoveredSeenSnapshot(ctx)
 
 	now := time.Now().UTC()
 	entries := []discoveredOptInEntry{}
@@ -313,7 +311,7 @@ func (c *Component) discoveredSeenSnapshot(ctx context.Context) map[string][]pro
 	}
 	if st := c.host.Store(); st != nil {
 		var persisted map[string][]proto.Launcher
-		if found, err := previewSetting(ctx, st, LaunchersZshrcKey, &persisted); err == nil && found {
+		if found, err := st.Setting(ctx, LaunchersZshrcKey, &persisted); err == nil && found {
 			for mid, list := range persisted {
 				out[mid] = slices.Clone(list)
 			}
@@ -514,49 +512,6 @@ func (c *Component) pruneDisallowedHealthRecords(ctx context.Context, machineFil
 	if c.discoveredAllowAll {
 		return 0
 	}
-	if previewOf(ctx) != nil { // look with what the preview has read, and remove by what is stored now
-		if !c.anyDisallowedHealth(ctx, machineFilter) {
-			return 0
-		}
-		ctx = outsidePreview(ctx)
-	}
-	disallowed := c.disallowedHealth(ctx, machineFilter)
-
-	b := &c.health
-	b.Mu.Lock()
-	defer b.Mu.Unlock()
-	c.HealthLoadLocked(ctx)
-	removed := 0
-	for key, r := range b.Recs {
-		if disallowed(r) {
-			delete(b.Recs, key)
-			delete(b.RecheckAt, key)
-			removed++
-		}
-	}
-	if removed > 0 {
-		c.healthSaveLocked(ctx)
-	}
-	return removed
-}
-
-// anyDisallowedHealth says whether pruning would remove a record, by the settings ctx reads.
-func (c *Component) anyDisallowedHealth(ctx context.Context, machineFilter string) bool {
-	disallowed := c.disallowedHealth(ctx, machineFilter)
-	b := &c.health
-	b.Mu.Lock()
-	defer b.Mu.Unlock()
-	c.HealthLoadLocked(ctx)
-	for _, r := range b.Recs {
-		if disallowed(r) {
-			return true
-		}
-	}
-	return false
-}
-
-// disallowedHealth tells the health records of discovered launchers that may not run, by the settings ctx reads.
-func (c *Component) disallowedHealth(ctx context.Context, machineFilter string) func(*LauncherHealth) bool {
 	managed := map[string]bool{}
 	for _, m := range c.StoredLaunchers(ctx) {
 		managed[m.Name] = true
@@ -574,15 +529,32 @@ func (c *Component) disallowedHealth(ctx context.Context, machineFilter string) 
 		return proto.Launcher{Name: name, Agent: agent}
 	}
 
-	return func(r *LauncherHealth) bool {
+	b := &c.health
+	b.Mu.Lock()
+	defer b.Mu.Unlock()
+	c.HealthLoadLocked(ctx)
+	removed := 0
+	for key, r := range b.Recs {
 		if r == nil {
-			return false
+			continue
 		}
 		if machineFilter != "" && machineFilter != "*" && r.Machine != machineFilter && !c.host.SameMachine(r.Machine, machineFilter) {
-			return false
+			continue
 		}
-		return !managed[r.Launcher] && !c.isDiscoveredAllowedWith(r.Machine, findSeen(r.Machine, r.Launcher, r.Agent), hidden, cfg)
+		if managed[r.Launcher] {
+			continue
+		}
+		l := findSeen(r.Machine, r.Launcher, r.Agent)
+		if !c.isDiscoveredAllowedWith(r.Machine, l, hidden, cfg) {
+			delete(b.Recs, key)
+			delete(b.RecheckAt, key)
+			removed++
+		}
 	}
+	if removed > 0 {
+		c.healthSaveLocked(ctx)
+	}
+	return removed
 }
 
 func (c *Component) discoveredInventory(ctx context.Context) (devices []assistantwire.Device, devByID map[string]assistantwire.Device, seenMap map[string][]proto.Launcher, machineIDs []string) {

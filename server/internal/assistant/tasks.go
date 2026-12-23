@@ -85,7 +85,8 @@ type PlanTask struct {
 	schedulerForceAudited bool
 	startPlanCreatedAt    time.Time
 	startAllowOverlap     bool
-	noRecommendation      bool // a resumed session cannot move to another computer
+	handedOver            func(Todo) bool // of its Agent's link (todoAgentLinkMode): only for a to-do the owner hands on by hand (#39784)
+	noRecommendation      bool            // a resumed session cannot move to another computer
 	// prepareSpaceFirst marks an ordinary Space task bound to another computer before its managed workspace is made.
 	prepareSpaceFirst bool
 	shareDelegation   *devicewire.ShareDelegationRequest
@@ -670,7 +671,7 @@ func (s *Service) loadPlan(ctx context.Context, id string) (*TaskPlan, error) {
 		}
 		return clonePlan(p), nil
 	}
-	row, err := permconfirm.StoredPlan(ctx, st, id)
+	row, err := st.TaskPlan(ctx, id)
 	if errors.Is(err, db.ErrTaskPlanNotFound) {
 		return nil, errPlanNotFound
 	}
@@ -724,15 +725,6 @@ func marshalPlanTasks(tasks []PlanTask) json.RawMessage {
 	}
 	raw, _ := json.Marshal(stored)
 	return raw
-}
-
-// plansFromRows are the plans of rows, in their order.
-func plansFromRows(rows []db.TaskPlanRow) []*TaskPlan {
-	plans := make([]*TaskPlan, 0, len(rows))
-	for _, row := range rows {
-		plans = append(plans, planFromRow(row))
-	}
-	return plans
 }
 
 func planFromRow(row db.TaskPlanRow) *TaskPlan {
@@ -998,6 +990,7 @@ func (s *Service) appendFeedItem(ctx context.Context, id string, once bool, conv
 			return FeedItem{}, false, err
 		}
 	}
+	s.fleet.told.Wrote(toldHost{s}, kind, ref, conversation)
 	s.broadcastFeedItem(ctx, conversation, s.presentFeedItem(ctx, it, nil))
 	if kind == feedReceipt {
 		s.interruptsSoon() // a task went on after being cut off (interruptions.go)

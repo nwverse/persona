@@ -687,7 +687,11 @@ func (s *Service) readQueueCandidatePlans(ctx context.Context) ([]*TaskPlan, err
 	if err != nil {
 		return nil, err
 	}
-	return plansFromRows(rows), nil
+	plans := make([]*TaskPlan, 0, len(rows))
+	for _, row := range rows {
+		plans = append(plans, planFromRow(row))
+	}
+	return plans, nil
 }
 
 // queuedTodoTasks uses the execution binding, including reused to-dos whose PlanID is empty

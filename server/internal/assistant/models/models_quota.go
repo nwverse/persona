@@ -45,7 +45,7 @@ var (
 // read or says no is an entry with its cause.
 func (c *Component) LauncherQuota(ctx context.Context, name, machine string, refresh bool) (quotaEntry, error) {
 	sameMachine := func(e quotaEntry) bool { return machine == "" || machine == e.machine }
-	return c.models.quotas.Get(outsidePreview(ctx), quotaPolicy, name, name+"\x00"+machine, refresh, sameMachine, func(ctx context.Context) (quotaEntry, error) {
+	return c.models.quotas.Get(ctx, quotaPolicy, name, name+"\x00"+machine, refresh, sameMachine, func(ctx context.Context) (quotaEntry, error) {
 		return c.readLauncherQuota(ctx, name, machine)
 	})
 }

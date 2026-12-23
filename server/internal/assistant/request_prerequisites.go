@@ -8,7 +8,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/i18n"
 )
@@ -70,26 +69,13 @@ func (s *Service) requestBlockers(ctx context.Context, task PlanTask) []string {
 	return s.requestBlockersForIDs(ctx, task, cleanIDs(slices.Concat(task.After, piece.After)))
 }
 
-// pieceBlockers is requestBlockers for the request-gated pieces of list, whose saved prerequisites it reads at once. One
-// it did not read, or could not, is read by itself.
-func (s *Service) pieceBlockers(ctx context.Context, list []listedTodo) func(context.Context, PlanTask) []string {
-	var ids []string
-	for i := range list {
-		if list[i].PartOf != "" && s.hasRequestGate(list[i].PartOf) {
-			ids = append(ids, list[i].ID)
-		}
-	}
-	saved := taskapp.SavedBlockers(ctx, s.todoBlockerDB(), ids)
-	return func(ctx context.Context, task PlanTask) []string {
-		if rows, read := saved[task.TodoID]; read {
-			return s.requestBlockersForRows(ctx, task, rows)
-		}
-		return s.requestBlockers(ctx, task)
-	}
-}
-
 func (s *Service) requestBlockersForRows(ctx context.Context, task PlanTask, rows []db.TodoBlockerRow) []string {
-	ids := taskapp.LegacyPrerequisites(rows)
+	var ids []string
+	for _, edge := range rows {
+		if edge.LegacyAfter && edge.State != db.TodoBlockerStateCancelled {
+			ids = append(ids, edge.TargetRef)
+		}
+	}
 	// A saved approval still requires the dependencies that were reviewed with it.
 	// Edits invalidate that approval without rebuilding an edge from the plan.
 	for _, id := range task.After {
