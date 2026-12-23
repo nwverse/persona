@@ -17,15 +17,8 @@ type RoomMaterialReader interface {
 // RoomMaterialFactory makes the reader for one knowledge base's recordings.
 type RoomMaterialFactory = func(recordingwire.Core) RoomMaterialReader
 
-var roomMaterialPort = moduleswitch.NewPort[RoomMaterialFactory]("recordinghost.roommaterial")
-
-// ProvideRoomMaterial provides the recording module's reader under its id (init only; twice panics).
-func ProvideRoomMaterial(module string, factory RoomMaterialFactory) {
-	roomMaterialPort.Provide(module, factory)
-}
-
 // RoomMaterial is the module's reader factory; nil when the module is not in this build or s switched it off.
 func RoomMaterial(s moduleswitch.Set) RoomMaterialFactory {
-	factory, _ := roomMaterialPort.Get(s)
-	return factory
+	p, _ := port.Get(s)
+	return p.material
 }

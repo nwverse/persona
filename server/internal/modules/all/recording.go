@@ -48,8 +48,7 @@ func init() {
 	recordinghost.Provide(recording.Module{}.Info().ID,
 		func(h recordinghost.Host, knobs *recordinghost.Knobs) recordinghost.Layer {
 			return recording.New(h, knobs)
-		})
-	recordinghost.ProvideRoomMaterial(recording.Module{}.Info().ID,
+		},
 		func(core recordingwire.Core) recordinghost.RoomMaterialReader { return writers.New(core, nil) })
 
 	// Transitional registration for the standalone recording standard extension
