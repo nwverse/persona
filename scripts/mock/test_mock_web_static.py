@@ -30,7 +30,8 @@ class MockWebStaticTests(unittest.TestCase):
         assets.mkdir()
         Path(assets, "app.js").write_text("console.log(1)", encoding="utf-8")
         cls.port = free_port()
-        cls.hub = Mock(cls.port, MOCK_WEB=cls.root)
+        # MOCK_LARK_PINS makes /test/lark-pins/state a registered fixture route that must survive the SPA fallback.
+        cls.hub = Mock(cls.port, MOCK_WEB=cls.root, MOCK_LARK_PINS="1")
         cls.addClassCleanup(cls.hub.stop)
 
     def get(self, path, raw_path=None):
@@ -72,6 +73,13 @@ class MockWebStaticTests(unittest.TestCase):
             self.assertEqual(status, 200, path)
             self.assertIn("text/html", headers["content-type"], path)
             self.assertEqual(body, b"<html>spa</html>", path)
+
+    def test_test_fixture_routes_stay_json_when_lark_pins_enabled(self):
+        # The catch-all must not shadow /test/lark-pins/state (registered later in do_GET).
+        status, headers, body = self.get("/test/lark-pins/state")
+        self.assertEqual(status, 200)
+        self.assertIn("application/json", headers["content-type"])
+        self.assertTrue(body.lstrip().startswith(b"{"), body[:80])
 
     def test_path_traversal_cannot_read_outside_the_root(self):
         # Raw request line keeps the "../" segments; an ordinary client normalizes them away.

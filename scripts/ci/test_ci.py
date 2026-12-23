@@ -482,6 +482,7 @@ class ManualWorkflowTests(unittest.TestCase):
                 'web/src/views/Home.tsx',
                 'web/src/views/OverviewNeedsYouDecisions.tsx',
                 'web/src/views/TodosSplitGate.tsx',
+                'web/src/views/DirectionMarks.tsx',
                 'web/src/views/Sidebar*.tsx',
             ]}},
         }

@@ -27932,7 +27932,9 @@ class H(BaseHTTPRequestHandler):
         # MOCK_WEB serves the built client for same-origin browser checks. With a sync case case_route already serves
         # every non-API path; without one, assets are served from dist and any other GET falls back to index.html
         # (SPA routes such as /overview and /persona/<id>), so a Playwright spec can talk to the mock directly.
-        if MOCK_WEB and not p.startswith(("/api/", "/mock/")): return self.web_file(p)
+        # /test/* are mock control/fixture routes registered later (e.g. /test/lark-pins/state); they must stay JSON
+        # and never fall into the SPA static fallback when MOCK_WEB and a fixture switch are both on.
+        if MOCK_WEB and not p.startswith(("/api/", "/mock/", "/test/")): return self.web_file(p)
         if p == "/mock/screen-video": return screen_video_control(self, parse_qs(urlparse(self.path).query))
         if SCREEN_VIDEO["mode"] and p.startswith("/api/v1/machines/") and p.endswith("/screen/video/connect"):
             return screen_video_connect(self, p.split("/")[4])
