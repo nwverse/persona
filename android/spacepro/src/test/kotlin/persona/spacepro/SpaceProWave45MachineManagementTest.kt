@@ -1662,7 +1662,15 @@ class SpaceProWave45MachineManagementTest {
         )
         releaseDeploy.complete(Unit)
         timed { h.coordinator.awaitActiveJobsForTest() }
-        assertNull(h.state.value.machineManagement.forMachine("m2").feedback)
+        assertNull(
+            "Late deploy success after deployError must NOT publish DeployStarted",
+            h.state.value.machineManagement.forMachine("m2").feedbackByOwner[persona.spacepro.state.SpatialMachineFeedbackOwner.Deploy],
+        )
+        assertEquals(
+            "Independent Reconnected notice for online m2 must remain preserved",
+            SpatialMachineNoticeKind.Reconnected,
+            h.state.value.machineManagement.forMachine("m2").feedback?.noticeKind,
+        )
         assertEquals(0, h.coordinator.trackedBookkeepingSizeForTest())
 
         // Round 8 P2-3 + Round 9 P1-2: Manual Machines toolbar refresh triggers generation-fenced roster refresh
@@ -3118,70 +3126,161 @@ class SpaceProWave45MachineManagementTest {
     }
 
     @Test
-    fun round15Hardening_feedbackOwnershipIsolationAndTruncatedOrMalformedHttp200MetricsPartialDetection() = runBlocking {
+    fun round15And16Hardening_feedbackTokenArbitrationBothCompletionOrdersAndStructuralHttp200Validation() = runBlocking {
         val m1A = testMachine("m1", name = "Node Alpha", online = true, manager = "manager-a")
         val m2B = testMachine("m2", name = "Node Beta", online = true, manager = "manager-b")
 
-        // 1) Round 15 P2-1: Dismissing an unrelated Reconnect banner MUST NOT clear pending deployAmbiguousFailure / deployBaselineError!
+        // 1) Round 15/16 P2-1 & P2-2 Order A: Deploy suspended -> Reconnect publishes Reconnecting ->
+        //    Deploy times out (error wins arbitration) -> stale dismiss callback with Reconnecting token is REJECTED ->
+        //    offline->online records Reconnected without erasing Deploy error -> dismissing Deploy error reveals Reconnected!
         val mRetryErr = m1A.copy(deploying = false, deployError = "prior timeout")
-        val h1 = Harness(
+        val hOrderA = Harness(
             SpatialUiState(
                 workspaceMode = WorkspaceMode.Live("hub-1", "http://127.0.0.1:18499", ConnectionState.Online),
                 machines = listOf(mRetryErr),
                 machineManagement = SpatialMachineManagementState(hubGeneration = 80L),
             ),
         )
-        h1.wire.deployHandler = { throw HubFailure(HubError.Timeout, detail = "read timed out") }
-        h1.coordinator.deployMachine("m1", expectedHubGen = 80L, expectedManagerOwner = "manager-a")
-        timed { h1.coordinator.awaitActiveJobsForTest() }
-        assertTrue(h1.state.value.machineManagement.forMachine("m1").deployAmbiguousFailure)
-        // Reconnect replaces feedback with Reconnecting (Reconnect-owned), then user dismisses that Reconnecting banner!
-        h1.coordinator.reconnectMachine("m1", expectedHubGen = 80L, expectedManagerOwner = "manager-a")
-        timed { h1.coordinator.awaitActiveJobsForTest() }
-        assertEquals(SpatialMachineNoticeKind.Reconnecting, h1.state.value.machineManagement.forMachine("m1").feedback?.noticeKind)
-        h1.coordinator.dismissMachineFeedback("m1", expectedHubGen = 80L)
-        assertNull(h1.state.value.machineManagement.forMachine("m1").feedback)
-        assertTrue(
-            "Dismissing Reconnect-owned feedback must preserve deployAmbiguousFailure",
-            h1.state.value.machineManagement.forMachine("m1").deployAmbiguousFailure,
-        )
-        assertEquals("prior timeout", h1.state.value.machineManagement.forMachine("m1").deployBaselineError)
-        // Subsequent hub deploy progress still reconciles DeployStarted -> DeployCompleted!
-        h1.applyAuthoritativeRosterLocked(listOf(mRetryErr.copy(deploying = true, deployPhase = "transferring", deployError = null)))
-        assertEquals(SpatialMachineNoticeKind.DeployStarted, h1.state.value.machineManagement.forMachine("m1").feedback?.noticeKind)
-        h1.applyAuthoritativeRosterLocked(listOf(mRetryErr.copy(deploying = false, deployPhase = null, deployError = null)))
-        assertEquals(SpatialMachineNoticeKind.DeployCompleted, h1.state.value.machineManagement.forMachine("m1").feedback?.noticeKind)
+        val deployGate = CompletableDeferred<Unit>()
+        val releaseDeploy = CompletableDeferred<Unit>()
+        hOrderA.wire.deployHandler = {
+            deployGate.complete(Unit)
+            timed { releaseDeploy.await() }
+            throw HubFailure(HubError.Timeout, detail = "read timed out")
+        }
+        hOrderA.coordinator.deployMachine("m1", expectedHubGen = 80L, expectedManagerOwner = "manager-a")
+        timed { deployGate.await() }
+        // Reconnect completes FIRST while deploy is still suspended -> Reconnecting is rendered with token T_rec!
+        hOrderA.coordinator.reconnectMachine("m1", expectedHubGen = 80L, expectedManagerOwner = "manager-a")
+        timed {
+            hOrderA.state.first {
+                it.machineManagement.forMachine("m1").feedback?.noticeKind == SpatialMachineNoticeKind.Reconnecting
+            }
+        }
+        val staleRecToken = hOrderA.state.value.machineManagement.forMachine("m1").feedback!!.token
+        assertTrue(staleRecToken > 0L)
+        // Now deploy times out -> Deploy error wins arbitration over non-error Reconnecting while keeping Reconnecting in feedbackByOwner!
+        releaseDeploy.complete(Unit)
+        timed { hOrderA.coordinator.awaitActiveJobsForTest() }
+        val deployErrFb = hOrderA.state.value.machineManagement.forMachine("m1").feedback
+        assertEquals(SpatialMachineErrorKind.Offline, deployErrFb?.errorKind)
+        assertEquals(persona.spacepro.state.SpatialMachineFeedbackOwner.Deploy, deployErrFb?.owner)
+        assertTrue(hOrderA.state.value.machineManagement.forMachine("m1").deployAmbiguousFailure)
+        assertEquals("prior timeout", hOrderA.state.value.machineManagement.forMachine("m1").deployBaselineError)
 
-        // 2) Round 15 P2-2: Deploy failure reconciliation MUST NOT erase independent Reconnecting feedback or block eventual Reconnected!
-        val h2 = Harness(
+        // Stale Compose dismiss callback carrying rendered Reconnecting token MUST be rejected!
+        hOrderA.coordinator.dismissMachineFeedback("m1", expectedFeedbackToken = staleRecToken, expectedHubGen = 80L)
+        assertEquals(deployErrFb?.token, hOrderA.state.value.machineManagement.forMachine("m1").feedback?.token)
+        assertTrue("Stale dismiss must preserve deployAmbiguousFailure", hOrderA.state.value.machineManagement.forMachine("m1").deployAmbiguousFailure)
+        assertEquals("prior timeout", hOrderA.state.value.machineManagement.forMachine("m1").deployBaselineError)
+
+        // Subsequent offline->online cycle upgrades Reconnect slot to Reconnected WITHOUT erasing unseen Deploy error!
+        hOrderA.applyAuthoritativeRosterLocked(listOf(mRetryErr.copy(online = false)))
+        hOrderA.applyAuthoritativeRosterLocked(listOf(mRetryErr.copy(online = true)))
+        assertEquals(
+            "Unseen Deploy error must outrank Reconnected until user dismisses or deploy resolves",
+            SpatialMachineErrorKind.Offline,
+            hOrderA.state.value.machineManagement.forMachine("m1").feedback?.errorKind,
+        )
+        assertEquals(
+            SpatialMachineNoticeKind.Reconnected,
+            hOrderA.state.value.machineManagement.forMachine("m1").feedbackByOwner[persona.spacepro.state.SpatialMachineFeedbackOwner.Reconnect]?.noticeKind,
+        )
+        // Dismissing Deploy error with its exact token clears Deploy tracking AND immediately surfaces Reconnected underneath!
+        hOrderA.coordinator.dismissMachineFeedback("m1", expectedFeedbackToken = deployErrFb!!.token, expectedHubGen = 80L)
+        assertFalse(hOrderA.state.value.machineManagement.forMachine("m1").deployAmbiguousFailure)
+        assertNull(hOrderA.state.value.machineManagement.forMachine("m1").deployBaselineError)
+        assertEquals(
+            "Dismissing Deploy error must reveal preserved Reconnected notice",
+            SpatialMachineNoticeKind.Reconnected,
+            hOrderA.state.value.machineManagement.forMachine("m1").feedback?.noticeKind,
+        )
+
+        // 2) Round 15/16 P2-1 direct Reconnect dismissal + P2-2 Order B:
+        //    Deploy times out FIRST -> Reconnect finishes SECOND (Deploy error stays visible, Reconnecting preserved) ->
+        //    new hub deployError resolves Deploy slot -> Reconnecting immediately surfaces -> offline->online -> Reconnected!
+        val hOrderB = Harness(
             SpatialUiState(
                 workspaceMode = WorkspaceMode.Live("hub-1", "http://127.0.0.1:18499", ConnectionState.Online),
                 machines = listOf(m1A),
                 machineManagement = SpatialMachineManagementState(hubGeneration = 81L),
             ),
         )
-        h2.wire.deployHandler = { throw HubFailure(HubError.Timeout, detail = "read timed out") }
-        h2.coordinator.deployMachine("m1", expectedHubGen = 81L, expectedManagerOwner = "manager-a")
-        timed { h2.coordinator.awaitActiveJobsForTest() }
-        assertTrue(h2.state.value.machineManagement.forMachine("m1").deployAmbiguousFailure)
-        h2.coordinator.reconnectMachine("m1", expectedHubGen = 81L, expectedManagerOwner = "manager-a")
-        timed { h2.coordinator.awaitActiveJobsForTest() }
-        assertEquals(SpatialMachineNoticeKind.Reconnecting, h2.state.value.machineManagement.forMachine("m1").feedback?.noticeKind)
-        // Roster reports a new deploy error while Reconnecting is active -> deploy tracking clears, Reconnecting stays!
-        h2.applyAuthoritativeRosterLocked(listOf(m1A.copy(deploying = false, deployError = "new deploy failed")))
-        assertFalse(h2.state.value.machineManagement.forMachine("m1").deployAmbiguousFailure)
+        hOrderB.wire.deployHandler = { throw HubFailure(HubError.Timeout, detail = "read timed out") }
+        hOrderB.coordinator.deployMachine("m1", expectedHubGen = 81L, expectedManagerOwner = "manager-a")
+        timed { hOrderB.coordinator.awaitActiveJobsForTest() }
+        assertTrue(hOrderB.state.value.machineManagement.forMachine("m1").deployAmbiguousFailure)
+        hOrderB.coordinator.reconnectMachine("m1", expectedHubGen = 81L, expectedManagerOwner = "manager-a")
+        timed { hOrderB.coordinator.awaitActiveJobsForTest() }
+        // Deploy error wins arbitration while Reconnecting lives independently in feedbackByOwner!
+        assertEquals(SpatialMachineErrorKind.Offline, hOrderB.state.value.machineManagement.forMachine("m1").feedback?.errorKind)
         assertEquals(
-            "Deploy failure cleanup must NOT erase independent Reconnecting feedback",
             SpatialMachineNoticeKind.Reconnecting,
-            h2.state.value.machineManagement.forMachine("m1").feedback?.noticeKind,
+            hOrderB.state.value.machineManagement.forMachine("m1").feedbackByOwner[persona.spacepro.state.SpatialMachineFeedbackOwner.Reconnect]?.noticeKind,
+        )
+        // Hub reports a new deployError -> Deploy slot clears, revealing independent Reconnecting!
+        hOrderB.applyAuthoritativeRosterLocked(listOf(m1A.copy(deploying = false, deployError = "new deploy failed")))
+        assertFalse(hOrderB.state.value.machineManagement.forMachine("m1").deployAmbiguousFailure)
+        assertEquals(
+            "Deploy failure cleanup must reveal independent Reconnecting feedback",
+            SpatialMachineNoticeKind.Reconnecting,
+            hOrderB.state.value.machineManagement.forMachine("m1").feedback?.noticeKind,
         )
         // Subsequent offline -> online cycle completes reconnect -> publishes Reconnected!
-        h2.applyAuthoritativeRosterLocked(listOf(m1A.copy(online = false, deployError = "new deploy failed")))
-        h2.applyAuthoritativeRosterLocked(listOf(m1A.copy(online = true, deployError = "new deploy failed")))
-        assertEquals(SpatialMachineNoticeKind.Reconnected, h2.state.value.machineManagement.forMachine("m1").feedback?.noticeKind)
+        hOrderB.applyAuthoritativeRosterLocked(listOf(m1A.copy(online = false, deployError = "new deploy failed")))
+        hOrderB.applyAuthoritativeRosterLocked(listOf(m1A.copy(online = true, deployError = "new deploy failed")))
+        assertEquals(SpatialMachineNoticeKind.Reconnected, hOrderB.state.value.machineManagement.forMachine("m1").feedback?.noticeKind)
 
-        // 3) Round 15 P2-3: Truncated HTTP 200 stream (IOException during body read) AND HTTP 200 malformed JSON MUST
-        // both set partialFailure=true so unrelated Manager B's telemetry is never cleared by Manager A's empty 200!
+        // Direct Reconnect dismissal while a separate deploy retry is suspended preserves deployBaselineError!
+        val hDismissRec = Harness(
+            SpatialUiState(
+                workspaceMode = WorkspaceMode.Live("hub-1", "http://127.0.0.1:18499", ConnectionState.Online),
+                machines = listOf(mRetryErr),
+                machineManagement = SpatialMachineManagementState(hubGeneration = 82L),
+            ),
+        )
+        val deployGate2 = CompletableDeferred<Unit>()
+        val releaseDeploy2 = CompletableDeferred<Unit>()
+        hDismissRec.wire.deployHandler = {
+            deployGate2.complete(Unit)
+            timed { releaseDeploy2.await() }
+            throw HubFailure(HubError.Timeout, detail = "read timed out")
+        }
+        hDismissRec.coordinator.deployMachine("m1", expectedHubGen = 82L, expectedManagerOwner = "manager-a")
+        timed { deployGate2.await() }
+        hDismissRec.coordinator.reconnectMachine("m1", expectedHubGen = 82L, expectedManagerOwner = "manager-a")
+        timed {
+            hDismissRec.state.first {
+                it.machineManagement.forMachine("m1").feedback?.noticeKind == SpatialMachineNoticeKind.Reconnecting
+            }
+        }
+        val activeRecToken = hDismissRec.state.value.machineManagement.forMachine("m1").feedback!!.token
+        hDismissRec.coordinator.dismissMachineFeedback("m1", expectedFeedbackToken = activeRecToken, expectedHubGen = 82L)
+        assertNull(hDismissRec.state.value.machineManagement.forMachine("m1").feedback)
+        assertEquals("prior timeout", hDismissRec.state.value.machineManagement.forMachine("m1").deployBaselineError)
+        releaseDeploy2.complete(Unit)
+        timed { hDismissRec.coordinator.awaitActiveJobsForTest() }
+        assertTrue(hDismissRec.state.value.machineManagement.forMachine("m1").deployAmbiguousFailure)
+        // Global feedback dismissal also rejects stale tokens!
+        val hGlobal = Harness(
+            SpatialUiState(
+                workspaceMode = WorkspaceMode.Demo,
+                machines = listOf(m1A, m2B),
+                machineManagement = SpatialMachineManagementState(hubGeneration = 83L),
+            ),
+        )
+        hGlobal.coordinator.openRemoveConfirm("m2", expectedHubGen = 83L, expectedManagerOwner = "manager-b")
+        hGlobal.coordinator.confirmRemove("m2", hGlobal.state.value.machineManagement.removePrompt!!.confirmToken, expectedHubGen = 83L)
+        val globalTok = hGlobal.state.value.machineManagement.globalFeedback!!.token
+        hGlobal.coordinator.dismissGlobalFeedback(expectedFeedbackToken = globalTok + 999L, expectedHubGen = 83L)
+        assertNotNull("Stale global dismiss token must be ignored", hGlobal.state.value.machineManagement.globalFeedback)
+        hGlobal.coordinator.dismissGlobalFeedback(expectedFeedbackToken = globalTok, expectedHubGen = 83L)
+        assertNull("Matching global dismiss token must clear global feedback", hGlobal.state.value.machineManagement.globalFeedback)
+
+        // 3) Round 15/16 P2-3: Truncated HTTP 200 stream, malformed JSON, AND structurally corrupted HTTP 200
+        //    payloads (`{"machines":[{}]}`, `{}`, `{"machines":null}`, `{"machines":"bad"}`) ALL set partialFailure=true
+        //    and preserve unrelated Manager B's telemetry, while legitimate `{"machines":[]}` and malformed optional
+        //    sample fields remain structurally valid!
         val ctrlHttp = SpatialAppController()
         ctrlHttp.mutateStateForTest {
             it.copy(
@@ -3204,6 +3303,10 @@ class SpaceProWave45MachineManagementTest {
                         """{"machines":[]}""".toResponseBody(jsonMedia)
                     path.endsWith("/api/v1/metrics") && mgr == "manager-b" -> when (mgrBMode) {
                         "healthy" -> """{"machines":[{"machine_id":"m2","online":true,"latest":{"t":1700000010,"cpu":41.0},"points":[]}]}""".toResponseBody(jsonMedia)
+                        "bad_optional" -> """{"machines":[{"machine_id":"m2","online":true,"latest":"corrupted_optional_field","points":[]}]}""".toResponseBody(jsonMedia)
+                        "corrupt_entry" -> """{"machines":[{}]}""".toResponseBody(jsonMedia)
+                        "missing_field" -> """{"error":"proxy_200_error"}""".toResponseBody(jsonMedia)
+                        "null_machines" -> """{"machines":null}""".toResponseBody(jsonMedia)
                         "malformed" -> """{"machines":[{"machine_id":"m2", NOT_JSON""".toResponseBody(jsonMedia)
                         "truncated" -> object : okhttp3.ResponseBody() {
                             override fun contentType() = jsonMedia
@@ -3232,6 +3335,14 @@ class SpaceProWave45MachineManagementTest {
             }
             .build()
         val parCoord = ctrlHttp.parityCoordinatorForTest()
+        assertTrue(parCoord.isDashboardMembershipStructurallyValid("""{"machines":[]}"""))
+        assertTrue(parCoord.isDashboardMembershipStructurallyValid("""{"machines":[{"machine_id":"m2","latest":"bad_optional"}]}"""))
+        assertFalse(parCoord.isDashboardMembershipStructurallyValid("""{"machines":[{}]}"""))
+        assertFalse(parCoord.isDashboardMembershipStructurallyValid("""{}"""))
+        assertFalse(parCoord.isDashboardMembershipStructurallyValid("""{"machines":null}"""))
+        assertFalse(parCoord.isDashboardMembershipStructurallyValid("""{"machines":"bad"}"""))
+        assertFalse(parCoord.isDashboardMembershipStructurallyValid("""{"machines":[{"machine_id":123}]}"""))
+
         // Seed healthy m2/B (cpu=41)
         val s1 = ctrlHttp.startDashboardMetricsOrderSeqForTest()
         val o1 = parCoord.fetchDashboardWithPartialTracking(httpGen, "http://127.0.0.1:18499", "tok", fakeClient, { true })
@@ -3241,26 +3352,23 @@ class SpaceProWave45MachineManagementTest {
         }
         assertEquals(41.0, ctrlHttp.state.value.hubParity.machineMetrics["m2"]?.latest?.cpu)
 
-        // (a) Manager B returns HTTP 200 with truncated body stream (IOException) while Manager A returns 200 empty -> partialFailure MUST be true & m2/B preserved!
-        mgrBMode = "truncated"
-        val s2 = ctrlHttp.startDashboardMetricsOrderSeqForTest()
-        val o2 = parCoord.fetchDashboardWithPartialTracking(httpGen, "http://127.0.0.1:18499", "tok", fakeClient, { true })
-        assertTrue("Truncated HTTP 200 body must set partialFailure=true", o2.partialFailure)
-        assertTrue(o2.machines.isEmpty())
-        synchronized(ctrlHttp.runtimeForTest().hubStorageLock) {
-            parCoord.applyParityResultLocked(httpGen, s2, fullMetrics = o2.machines, freshlyDecodedIds = o2.freshlyDecodedIds, partialDashboardFailure = o2.partialFailure)
+        // All 5 corruption / failure modes from Manager B MUST set partialFailure=true and preserve m2/B telemetry!
+        for (mode in listOf("truncated", "malformed", "corrupt_entry", "missing_field", "null_machines")) {
+            mgrBMode = mode
+            val seq = ctrlHttp.startDashboardMetricsOrderSeqForTest()
+            val out = parCoord.fetchDashboardWithPartialTracking(httpGen, "http://127.0.0.1:18499", "tok", fakeClient, { true })
+            assertTrue("Mode '$mode' must set partialFailure=true", out.partialFailure)
+            assertTrue("Mode '$mode' must not return bogus metrics", out.machines.isEmpty())
+            synchronized(ctrlHttp.runtimeForTest().hubStorageLock) {
+                parCoord.applyParityResultLocked(httpGen, seq, fullMetrics = out.machines, freshlyDecodedIds = out.freshlyDecodedIds, partialDashboardFailure = out.partialFailure)
+            }
+            assertEquals("Mode '$mode' must preserve m2/B telemetry", 41.0, ctrlHttp.state.value.hubParity.machineMetrics["m2"]?.latest?.cpu)
         }
-        assertEquals("Truncated HTTP 200 body from manager-b must preserve m2/B telemetry", 41.0, ctrlHttp.state.value.hubParity.machineMetrics["m2"]?.latest?.cpu)
 
-        // (b) Manager B returns HTTP 200 with malformed JSON while Manager A returns 200 empty -> partialFailure MUST be true & m2/B preserved!
-        mgrBMode = "malformed"
-        val s3 = ctrlHttp.startDashboardMetricsOrderSeqForTest()
-        val o3 = parCoord.fetchDashboardWithPartialTracking(httpGen, "http://127.0.0.1:18499", "tok", fakeClient, { true })
-        assertTrue("Malformed HTTP 200 JSON must set partialFailure=true", o3.partialFailure)
-        assertTrue(o3.machines.isEmpty())
-        synchronized(ctrlHttp.runtimeForTest().hubStorageLock) {
-            parCoord.applyParityResultLocked(httpGen, s3, fullMetrics = o3.machines, freshlyDecodedIds = o3.freshlyDecodedIds, partialDashboardFailure = o3.partialFailure)
-        }
-        assertEquals("Malformed HTTP 200 JSON from manager-b must preserve m2/B telemetry", 41.0, ctrlHttp.state.value.hubParity.machineMetrics["m2"]?.latest?.cpu)
+        // Valid membership with malformed optional `latest` sample MUST still decode without partialFailure!
+        mgrBMode = "bad_optional"
+        val outOpt = parCoord.fetchDashboardWithPartialTracking(httpGen, "http://127.0.0.1:18499", "tok", fakeClient, { true })
+        assertFalse("Malformed optional sample field must preserve WireSerializer tolerance", outOpt.partialFailure)
+        assertTrue("m2" in outOpt.machines)
     }
 }

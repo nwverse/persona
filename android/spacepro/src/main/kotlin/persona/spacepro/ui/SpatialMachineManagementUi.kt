@@ -70,21 +70,22 @@ data class MachineManagementCallbacks(
     val onOpenRemoveConfirm: (machineId: String, expectedManagerOwner: String?) -> Unit = { _, _ -> },
     val onCloseRemoveConfirm: (confirmToken: Long) -> Unit = {},
     val onConfirmRemove: (machineId: String, confirmToken: Long) -> Unit = { _, _ -> },
-    val onDismissMachineFeedback: (machineId: String) -> Unit = {},
-    val onDismissGlobalFeedback: () -> Unit = {},
+    val onDismissMachineFeedback: (machineId: String, feedbackToken: Long) -> Unit = { _, _ -> },
+    val onDismissGlobalFeedback: (feedbackToken: Long) -> Unit = {},
 )
 
 /** Top-level feedback banner (for example after a computer has been removed from the list). */
 @Composable
 internal fun SpatialGlobalMachineFeedbackBanner(
     feedback: SpatialMachineFeedback?,
-    onDismiss: () -> Unit,
+    onDismiss: (feedbackToken: Long) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     if (feedback == null) return
+    val token = feedback.token
     SpatialMachineFeedbackBanner(
         feedback = feedback,
-        onDismiss = onDismiss,
+        onDismiss = { onDismiss(token) },
         modifier = modifier,
     )
 }
@@ -310,9 +311,10 @@ internal fun SpatialMachineManagementSection(
         detail.feedback?.takeUnless {
             detail.restartRequired && it.noticeKind == SpatialMachineNoticeKind.RemovedRestartRequired
         }?.let { fb ->
+            val fbToken = fb.token
             SpatialMachineFeedbackBanner(
                 feedback = fb,
-                onDismiss = { callbacks.onDismissMachineFeedback(mid) },
+                onDismiss = { callbacks.onDismissMachineFeedback(mid, fbToken) },
             )
         }
 

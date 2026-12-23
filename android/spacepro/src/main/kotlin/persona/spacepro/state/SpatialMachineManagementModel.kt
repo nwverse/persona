@@ -59,6 +59,7 @@ data class SpatialMachineFeedback(
     val detail: String? = null,
     val isError: Boolean = errorKind != null,
     val owner: SpatialMachineFeedbackOwner = SpatialMachineFeedbackOwner.None,
+    val token: Long = 0L,
 )
 
 /** Active inline rename draft bound to a single machine, normalized manager owner, and monotonic token. */
@@ -124,7 +125,47 @@ data class SpatialMachineDetailManagementState(
     val ownerTracked: Boolean = false,
     val observedOnline: Boolean? = null,
     val feedback: SpatialMachineFeedback? = null,
-)
+    val feedbackByOwner: Map<SpatialMachineFeedbackOwner, SpatialMachineFeedback> = emptyMap(),
+) {
+    /**
+     * Normalized owner-keyed feedback map, preserving backward compatibility with state snapshots
+     * that populate [feedback] directly without explicitly seeding [feedbackByOwner].
+     */
+    fun normalizedFeedbackByOwner(): Map<SpatialMachineFeedbackOwner, SpatialMachineFeedback> =
+        if (feedbackByOwner.isNotEmpty()) {
+            feedbackByOwner
+        } else if (feedback != null) {
+            mapOf(feedback.owner to feedback)
+        } else {
+            emptyMap()
+        }
+
+    /** Updates the independent feedback slot for [owner] and recomputes the arbitrated primary [feedback]. */
+    fun withOwnerFeedback(
+        owner: SpatialMachineFeedbackOwner,
+        next: SpatialMachineFeedback?,
+    ): SpatialMachineDetailManagementState {
+        val base = normalizedFeedbackByOwner()
+        val updated = if (next == null) base - owner else base + (owner to next)
+        return copy(
+            feedback = SpatialMachineManagementModel.selectPrimaryFeedback(updated),
+            feedbackByOwner = updated,
+        )
+    }
+
+    /** Removes all feedback slots for [owners] and recomputes the arbitrated primary [feedback]. */
+    fun withoutFeedbackOwners(
+        owners: Set<SpatialMachineFeedbackOwner>,
+    ): SpatialMachineDetailManagementState {
+        if (owners.isEmpty()) return this
+        val base = normalizedFeedbackByOwner()
+        val updated = base - owners
+        return copy(
+            feedback = SpatialMachineManagementModel.selectPrimaryFeedback(updated),
+            feedbackByOwner = updated,
+        )
+    }
+}
 
 /** Hub-wide gateway quota summary state (`GET /api/v1/launchers/quotas`). */
 data class SpatialGatewayQuotasState(
@@ -259,6 +300,29 @@ object SpatialMachineManagementModel {
 
     fun normalizeManagerOwner(raw: String?): String? =
         raw?.trim()?.takeIf(String::isNotEmpty)
+
+    /**
+     * Deterministic arbitration across concurrent action feedback slots:
+     * 1. Active errors (`isError == true`) always outrank non-error notices so an independent notice
+     *    cannot silently hide an unseen failure before the user sees or dismisses it.
+     * 2. Within the same priority tier, the highest monotonic [SpatialMachineFeedback.token] wins.
+     */
+    fun selectPrimaryFeedback(
+        byOwner: Map<SpatialMachineFeedbackOwner, SpatialMachineFeedback>,
+    ): SpatialMachineFeedback? {
+        if (byOwner.isEmpty()) return null
+        var best: SpatialMachineFeedback? = null
+        for (fb in byOwner.values) {
+            val cur = best
+            if (cur == null ||
+                (fb.isError && !cur.isError) ||
+                (fb.isError == cur.isError && fb.token > cur.token)
+            ) {
+                best = fb
+            }
+        }
+        return best
+    }
 
     /**
      * Validates a computer rename input per `docs/protocol/protocol.md` ("Renaming a computer"):

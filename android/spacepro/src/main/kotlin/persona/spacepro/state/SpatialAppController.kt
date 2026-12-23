@@ -3727,11 +3727,16 @@ class SpatialAppController(
     fun confirmRemoveMachine(machineId: String, confirmToken: Long, expectedHubGen: Long? = null) =
         machineManagementCoordinator.confirmRemove(machineId, confirmToken, expectedHubGen)
 
-    fun dismissMachineManagementFeedback(machineId: String, expectedHubGen: Long? = null) =
-        machineManagementCoordinator.dismissMachineFeedback(machineId, expectedHubGen)
+    fun dismissMachineManagementFeedback(
+        machineId: String,
+        expectedFeedbackToken: Long? = null,
+        expectedHubGen: Long? = null,
+    ) = machineManagementCoordinator.dismissMachineFeedback(machineId, expectedFeedbackToken, expectedHubGen)
 
-    fun dismissGlobalMachineManagementFeedback(expectedHubGen: Long? = null) =
-        machineManagementCoordinator.dismissGlobalFeedback(expectedHubGen)
+    fun dismissGlobalMachineManagementFeedback(
+        expectedFeedbackToken: Long? = null,
+        expectedHubGen: Long? = null,
+    ) = machineManagementCoordinator.dismissGlobalFeedback(expectedFeedbackToken, expectedHubGen)
 
     internal var terminalPanesOverrideForTest: persona.core.contracts.api.TerminalPanes?
         get() = terminalPanesCoordinator.terminalPanesOverride

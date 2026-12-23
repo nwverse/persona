@@ -166,12 +166,35 @@ internal class SpatialParityCoordinator(
     )
 
     /**
+     * Validates that an HTTP 200 `/api/v1/metrics` payload has a structurally valid `machines` array where
+     * every raw element survives tolerant `WireSerializer` decoding with a non-blank string `machine_id`.
+     * Preserves legitimate empty arrays (`{"machines":[]}`) and tolerance for malformed optional sample
+     * fields (`latest`/`points`/`usage`), while rejecting corrupted or discarded membership payloads
+     * (`{}`, `{"machines":null}`, `{"machines":[{}]}`, `{"machines":"bad"}`).
+     */
+    internal fun isDashboardMembershipStructurallyValid(bodyText: String): Boolean {
+        val root = runCatching { JsonCodec.parseToJsonElement(bodyText) }.getOrNull() as? JsonObject
+            ?: return false
+        val rawMachines = root["machines"] as? JsonArray ?: return false
+        val decoded = runCatching {
+            JsonCodec.decodeFromString<persona.core.contracts.MetricsDashboard>(bodyText)
+        }.getOrNull() ?: return false
+        if (decoded.machines.size != rawMachines.size) return false
+        return rawMachines.indices.all { idx ->
+            val rawObj = rawMachines[idx] as? JsonObject ?: return@all false
+            val idEl = rawObj["machine_id"] as? JsonPrimitive
+            idEl != null && idEl.isString && idEl.content.isNotBlank() && decoded.machines[idx].machineId == idEl.content
+        }
+    }
+
+    /**
      * Fetches live dashboard metrics through canonical [HttpMachineMetricsApi] using a fresh per-fetch
      * cache and an HTTP observer on `/api/v1/metrics` so:
      * 1. An unavailable prior manager's cached row can never shadow a replacement manager's fresh metrics
      *    in `HttpMachineMetricsApi.dashboard()`'s `distinctBy { it.machineId }`, and
-     * 2. Any per-manager non-2xx / transport failure marks `partialFailure = true`, preserving omission
-     *    protection for unrelated managers without coupling their fallback cache to single-machine removals.
+     * 2. Any per-manager non-2xx, transport/body-read error, malformed JSON, or structurally corrupted
+     *    membership payload marks `partialFailure = true`, preserving omission protection for unrelated
+     *    managers without coupling their fallback cache to single-machine removals.
      */
     internal suspend fun fetchDashboardWithPartialTracking(
         hubGen: Long,
@@ -209,8 +232,9 @@ internal class SpatialParityCoordinator(
                             sawPartialFailure.set(true)
                             return@Interceptor response
                         }
-                        // Buffer and validate MetricsDashboard JSON inside the observer so truncated HTTP 200
-                        // streams or malformed JSON payloads are reliably detected as partial manager failures!
+                        // Buffer and validate MetricsDashboard membership structure inside the observer so
+                        // truncated HTTP 200 streams, malformed JSON, or structurally corrupted `machines`
+                        // payloads (silently dropped by tolerant WireSerializer) mark partialFailure = true!
                         val contentType = rawBody.contentType()
                         val bodyBytes = try {
                             rawBody.use { it.bytes() }
@@ -219,12 +243,8 @@ internal class SpatialParityCoordinator(
                             throw err
                         }
                         val charset = contentType?.charset(Charsets.UTF_8) ?: Charsets.UTF_8
-                        val decodedOk = runCatching {
-                            JsonCodec.decodeFromString<persona.core.contracts.MetricsDashboard>(
-                                bodyBytes.toString(charset),
-                            )
-                        }.isSuccess
-                        if (!decodedOk) {
+                        val bodyText = bodyBytes.toString(charset)
+                        if (!isDashboardMembershipStructurallyValid(bodyText)) {
                             sawPartialFailure.set(true)
                         }
                         response.newBuilder()

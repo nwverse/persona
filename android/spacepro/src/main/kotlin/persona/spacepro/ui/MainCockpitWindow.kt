@@ -295,11 +295,18 @@ private fun CockpitContent(
             onConfirmRemove = { machineId, token ->
                 controller.confirmRemoveMachine(machineId, confirmToken = token, expectedHubGen = hubGen)
             },
-            onDismissMachineFeedback = { machineId ->
-                controller.dismissMachineManagementFeedback(machineId, expectedHubGen = hubGen)
+            onDismissMachineFeedback = { machineId, feedbackToken ->
+                controller.dismissMachineManagementFeedback(
+                    machineId = machineId,
+                    expectedFeedbackToken = feedbackToken,
+                    expectedHubGen = hubGen,
+                )
             },
-            onDismissGlobalFeedback = {
-                controller.dismissGlobalMachineManagementFeedback(expectedHubGen = hubGen)
+            onDismissGlobalFeedback = { feedbackToken ->
+                controller.dismissGlobalMachineManagementFeedback(
+                    expectedFeedbackToken = feedbackToken,
+                    expectedHubGen = hubGen,
+                )
             },
         )
     }

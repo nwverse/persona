@@ -98,11 +98,25 @@ internal class SpatialMachineManagementCoordinator(
     private var cachedLiveConnection: OkHttpHubConnection? = null
     private var cachedLiveWire: SpatialMachineManagementWire? = null
 
-    // Strictly monotonic global request/confirmation IDs — never reset, so removed/completed entries
+    // Strictly monotonic global request/confirmation/feedback IDs — never reset, so removed/completed entries
     // can be deleted cleanly from maps with zero risk of ID reuse and O(active) bounded memory.
     private var nextRequestId: Long = 0L
     private var renameDraftSeq: Long = 0L
     private var removeConfirmSeq: Long = 0L
+    private var feedbackSeq: Long = 0L
+
+    private fun newFeedbackLocked(
+        noticeKind: SpatialMachineNoticeKind? = null,
+        errorKind: SpatialMachineErrorKind? = null,
+        detail: String? = null,
+        owner: SpatialMachineFeedbackOwner = SpatialMachineFeedbackOwner.None,
+    ): SpatialMachineFeedback = SpatialMachineFeedback(
+        noticeKind = noticeKind,
+        errorKind = errorKind,
+        detail = detail,
+        owner = owner,
+        token = ++feedbackSeq,
+    )
 
     private var activeGatewayQuotasReqId: Long? = null
     private var gatewayQuotasJob: Job? = null
@@ -624,12 +638,13 @@ internal class SpatialMachineManagementCoordinator(
         val prunedQuotaKeysByMachine: Map<String, Set<String>> = emptyMap(),
         val deployStateUpdates: Map<String, DeployStateUpdate> = emptyMap(),
         val reconnectStateUpdates: Map<String, ReconnectStateUpdate> = emptyMap(),
-        val staleNoticeIds: Set<String> = emptySet(),
+        val staleNoticeOwnersByMachine: Map<String, Set<SpatialMachineFeedbackOwner>> = emptyMap(),
         val staleReconnectNoticeIds: Set<String> = emptySet(),
         val eventConfirmedDispatchedRemove: Boolean = false,
         val pendingRemovalsEmpty: Boolean = true,
         val clearPendingNoticeOnReassignmentOnly: Boolean = false,
         val publishRemovedNotice: Boolean = false,
+        val nextRemovedNoticeToken: Long = 0L,
         val gatewayInFlightInvalidated: Boolean = false,
         val prunedGatewayEntries: Boolean = false,
         val invalidateFilteredGatewayCache: Boolean = false,
@@ -835,7 +850,7 @@ internal class SpatialMachineManagementCoordinator(
         val prunedQuotaKeysByMachine = LinkedHashMap<String, Set<String>>()
         val deployStateUpdates = LinkedHashMap<String, DeployStateUpdate>()
         val reconnectStateUpdates = LinkedHashMap<String, ReconnectStateUpdate>()
-        val staleNoticeIds = HashSet<String>()
+        val staleNoticeOwnersByMachine = LinkedHashMap<String, Set<SpatialMachineFeedbackOwner>>()
         val staleReconnectNoticeIds = HashSet<String>()
         for ((mid, row) in mm.byMachine) {
             if (mid !in liveIds || mid in reassignedIds) continue
@@ -860,11 +875,12 @@ internal class SpatialMachineManagementCoordinator(
                     prunedQuotaKeysByMachine[mid] = invalidLauncherNames
                 }
             }
-            val kind = row.feedback?.noticeKind
-            val feedbackOwner = row.feedback?.owner
-            val isDeployOwnedFeedback = feedbackOwner == SpatialMachineFeedbackOwner.Deploy ||
-                kind == SpatialMachineNoticeKind.DeployStarted ||
-                kind == SpatialMachineNoticeKind.DeployCompleted
+            val currentByOwner = row.normalizedFeedbackByOwner()
+            val deployFeedback = currentByOwner[SpatialMachineFeedbackOwner.Deploy]
+                ?: currentByOwner.values.firstOrNull {
+                    it.noticeKind == SpatialMachineNoticeKind.DeployStarted || it.noticeKind == SpatialMachineNoticeKind.DeployCompleted
+                }
+            val deployNoticeKind = deployFeedback?.noticeKind
             val deployDispatchedForMid = mid in dispatchedDeployMachines
             val newDeployFail = isNewDeployFailure(live, row)
             if (live.deploying && (!row.deployObservedActive || row.deployObservedCompleted || row.deployAmbiguousFailure || row.deployBaselineError != null)) {
@@ -876,12 +892,12 @@ internal class SpatialMachineManagementCoordinator(
                         ambiguousFailure = false,
                         baselineError = null,
                         feedback = if (upgradedFeedback) {
-                            SpatialMachineFeedback(
+                            newFeedbackLocked(
                                 noticeKind = SpatialMachineNoticeKind.DeployStarted,
                                 owner = SpatialMachineFeedbackOwner.Deploy,
                             )
                         } else {
-                            row.feedback
+                            deployFeedback
                         },
                         updateFeedback = upgradedFeedback,
                     )
@@ -894,37 +910,37 @@ internal class SpatialMachineManagementCoordinator(
                         observedCompleted = true,
                         ambiguousFailure = false,
                         baselineError = null,
-                        feedback = row.feedback,
+                        feedback = deployFeedback,
                         updateFeedback = false,
                     )
                 } else {
-                    val nextFeedback = when {
-                        !live.deployError.isNullOrBlank() && isDeployOwnedFeedback -> null
+                    val nextDeployFeedback = when {
+                        !live.deployError.isNullOrBlank() && deployFeedback != null -> null
                         live.deployError.isNullOrBlank() &&
-                            (kind == SpatialMachineNoticeKind.DeployStarted || row.deployAmbiguousFailure) ->
-                            SpatialMachineFeedback(
+                            (deployNoticeKind == SpatialMachineNoticeKind.DeployStarted || row.deployAmbiguousFailure) ->
+                            newFeedbackLocked(
                                 noticeKind = SpatialMachineNoticeKind.DeployCompleted,
                                 owner = SpatialMachineFeedbackOwner.Deploy,
                             )
-                        else -> row.feedback
+                        else -> deployFeedback
                     }
                     deployStateUpdates[mid] = DeployStateUpdate(
                         observedActive = false,
                         observedCompleted = false,
                         ambiguousFailure = false,
                         baselineError = null,
-                        feedback = nextFeedback,
-                        updateFeedback = nextFeedback != row.feedback,
+                        feedback = nextDeployFeedback,
+                        updateFeedback = nextDeployFeedback != deployFeedback,
                     )
                 }
             } else if (!live.deploying && newDeployFail && (row.deployObservedCompleted || row.deployAmbiguousFailure)) {
-                val clearDeployFeedback = isDeployOwnedFeedback
+                val clearDeployFeedback = deployFeedback != null
                 deployStateUpdates[mid] = DeployStateUpdate(
                     observedActive = false,
                     observedCompleted = false,
                     ambiguousFailure = false,
                     baselineError = null,
-                    feedback = if (clearDeployFeedback) null else row.feedback,
+                    feedback = null,
                     updateFeedback = clearDeployFeedback,
                 )
             } else if (!live.deploying && live.deployError.isNullOrBlank() && row.deployBaselineError != null) {
@@ -933,14 +949,18 @@ internal class SpatialMachineManagementCoordinator(
                     observedCompleted = row.deployObservedCompleted,
                     ambiguousFailure = row.deployAmbiguousFailure,
                     baselineError = null,
-                    feedback = row.feedback,
+                    feedback = deployFeedback,
                     updateFeedback = false,
                 )
             }
+            val reconnectFeedback = currentByOwner[SpatialMachineFeedbackOwner.Reconnect]
+                ?: currentByOwner.values.firstOrNull {
+                    it.noticeKind == SpatialMachineNoticeKind.Reconnecting || it.noticeKind == SpatialMachineNoticeKind.Reconnected
+                }
             val reconnectDispatchedForMid = mid in dispatchedReconnectMachines
             val reconnectTrackingActive = reconnectDispatchedForMid ||
                 row.reconnectDispatchRosterSeq > 0L ||
-                kind == SpatialMachineNoticeKind.Reconnecting
+                reconnectFeedback?.noticeKind == SpatialMachineNoticeKind.Reconnecting
             val snapshotPredatesReconnect = snapshotStartRosterSeq != null &&
                 row.reconnectDispatchRosterSeq > 0L &&
                 snapshotStartRosterSeq < row.reconnectDispatchRosterSeq
@@ -949,14 +969,14 @@ internal class SpatialMachineManagementCoordinator(
                     reconnectStateUpdates[mid] = ReconnectStateUpdate(
                         observedOffline = true,
                         dispatchRosterSeq = row.reconnectDispatchRosterSeq,
-                        feedback = row.feedback,
+                        feedback = reconnectFeedback,
                         updateFeedback = false,
                     )
                 } else if (live.online && row.reconnectObservedOffline && !reconnectDispatchedForMid) {
                     reconnectStateUpdates[mid] = ReconnectStateUpdate(
                         observedOffline = false,
                         dispatchRosterSeq = 0L,
-                        feedback = SpatialMachineFeedback(
+                        feedback = newFeedbackLocked(
                             noticeKind = SpatialMachineNoticeKind.Reconnected,
                             owner = SpatialMachineFeedbackOwner.Reconnect,
                         ),
@@ -964,13 +984,19 @@ internal class SpatialMachineManagementCoordinator(
                     )
                 }
             }
-            // Evaluate notice contradiction against the FINAL computed feedback independently of unrelated deploy/reconnect updates!
+            // Evaluate notice contradiction independently per owner against the FINAL computed feedback map!
             val deployUpdate = deployStateUpdates[mid]
             val reconnectUpdate = reconnectStateUpdates[mid]
-            val effectiveFeedback = when {
-                reconnectUpdate?.updateFeedback == true -> reconnectUpdate.feedback
-                deployUpdate?.updateFeedback == true -> deployUpdate.feedback
-                else -> row.feedback
+            val effectiveByOwner = LinkedHashMap<SpatialMachineFeedbackOwner, SpatialMachineFeedback>(currentByOwner)
+            if (deployUpdate?.updateFeedback == true) {
+                val nextFb = deployUpdate.feedback
+                if (nextFb == null) effectiveByOwner.remove(SpatialMachineFeedbackOwner.Deploy)
+                else effectiveByOwner[SpatialMachineFeedbackOwner.Deploy] = nextFb
+            }
+            if (reconnectUpdate?.updateFeedback == true) {
+                val nextFb = reconnectUpdate.feedback
+                if (nextFb == null) effectiveByOwner.remove(SpatialMachineFeedbackOwner.Reconnect)
+                else effectiveByOwner[SpatialMachineFeedbackOwner.Reconnect] = nextFb
             }
             val effectiveDeployRow = if (deployUpdate != null) {
                 row.copy(
@@ -982,21 +1008,25 @@ internal class SpatialMachineManagementCoordinator(
             } else {
                 row
             }
-            val effectiveKind = effectiveFeedback?.noticeKind
-            if (effectiveKind != null) {
+            val contradictedOwners = LinkedHashSet<SpatialMachineFeedbackOwner>()
+            for ((ownerKey, fb) in effectiveByOwner) {
+                val effectiveKind = fb.noticeKind ?: continue
                 val contradicted = (effectiveKind == SpatialMachineNoticeKind.Reconnecting && live.online && !live.error.isNullOrBlank()) ||
                     (effectiveKind == SpatialMachineNoticeKind.Reconnected && !live.online) ||
                     (effectiveKind == SpatialMachineNoticeKind.DeployStarted && isNewDeployFailure(live, effectiveDeployRow)) ||
                     (effectiveKind == SpatialMachineNoticeKind.DeployCompleted && !live.deploying && !live.deployError.isNullOrBlank()) ||
                     (effectiveKind == SpatialMachineNoticeKind.HerdrStarted && !live.online)
                 if (contradicted) {
-                    staleNoticeIds.add(mid)
+                    contradictedOwners.add(ownerKey)
                     if (effectiveKind == SpatialMachineNoticeKind.Reconnecting ||
                         effectiveKind == SpatialMachineNoticeKind.Reconnected
                     ) {
                         staleReconnectNoticeIds.add(mid)
                     }
                 }
+            }
+            if (contradictedOwners.isNotEmpty()) {
+                staleNoticeOwnersByMachine[mid] = contradictedOwners
             }
         }
         val resetRemovingId = removePromptTarget?.machineId?.takeIf {
@@ -1020,9 +1050,10 @@ internal class SpatialMachineManagementCoordinator(
             prunedQuotaKeysByMachine.isNotEmpty() ||
             deployStateUpdates.isNotEmpty() ||
             reconnectStateUpdates.isNotEmpty() ||
-            staleNoticeIds.isNotEmpty() ||
+            staleNoticeOwnersByMachine.isNotEmpty() ||
             resetRemovingId != null
         if (!hasChange) return MachinesReconcileDelta(noOp = true)
+        val nextRemovedNoticeToken = if (eventConfirmedDispatchedRemove || publishRemovedNotice) ++feedbackSeq else 0L
         return MachinesReconcileDelta(
             noOp = false,
             liveRemovalAuthorizedUpdate = liveRemovalAuthorizedUpdate,
@@ -1038,12 +1069,13 @@ internal class SpatialMachineManagementCoordinator(
             prunedQuotaKeysByMachine = prunedQuotaKeysByMachine,
             deployStateUpdates = deployStateUpdates,
             reconnectStateUpdates = reconnectStateUpdates,
-            staleNoticeIds = staleNoticeIds,
+            staleNoticeOwnersByMachine = staleNoticeOwnersByMachine,
             staleReconnectNoticeIds = staleReconnectNoticeIds,
             eventConfirmedDispatchedRemove = eventConfirmedDispatchedRemove,
             pendingRemovalsEmpty = pendingRemovalsEmpty,
             clearPendingNoticeOnReassignmentOnly = clearPendingNoticeOnReassignmentOnly,
             publishRemovedNotice = publishRemovedNotice,
+            nextRemovedNoticeToken = nextRemovedNoticeToken,
             gatewayInFlightInvalidated = gatewayInFlightInvalidated,
             prunedGatewayEntries = prunedGatewayEntries,
             invalidateFilteredGatewayCache = invalidateFilteredGatewayCache,
@@ -1069,15 +1101,15 @@ internal class SpatialMachineManagementCoordinator(
             for (mid in delta.offlineHerdrIds) {
                 val row = nextBy[mid] ?: continue
                 val nextHerdr = if (row.herdr?.running == true) null else row.herdr
-                val nextFb = row.feedback?.takeUnless { it.noticeKind == SpatialMachineNoticeKind.HerdrStarted }
-                nextBy = nextBy + (
-                    mid to row.copy(
-                        herdr = nextHerdr,
-                        herdrLoading = false,
-                        herdrStarting = false,
-                        feedback = nextFb,
-                    )
-                    )
+                val herdrOwnersToClear = row.normalizedFeedbackByOwner()
+                    .filterValues { it.noticeKind == SpatialMachineNoticeKind.HerdrStarted }
+                    .keys
+                val updatedRow = row.withoutFeedbackOwners(herdrOwnersToClear).copy(
+                    herdr = nextHerdr,
+                    herdrLoading = false,
+                    herdrStarting = false,
+                )
+                nextBy = nextBy + (mid to updatedRow)
             }
         }
         if (delta.onlineReturnedIds.isNotEmpty()) {
@@ -1119,13 +1151,24 @@ internal class SpatialMachineManagementCoordinator(
         if (delta.deployStateUpdates.isNotEmpty()) {
             for ((mid, update) in delta.deployStateUpdates) {
                 val row = nextBy[mid] ?: continue
+                val withFb = if (update.updateFeedback) {
+                    val cleaned = row.withoutFeedbackOwners(
+                        row.normalizedFeedbackByOwner().filterValues {
+                            it.owner == SpatialMachineFeedbackOwner.Deploy ||
+                                it.noticeKind == SpatialMachineNoticeKind.DeployStarted ||
+                                it.noticeKind == SpatialMachineNoticeKind.DeployCompleted
+                        }.keys,
+                    )
+                    cleaned.withOwnerFeedback(SpatialMachineFeedbackOwner.Deploy, update.feedback)
+                } else {
+                    row
+                }
                 nextBy = nextBy + (
-                    mid to row.copy(
+                    mid to withFb.copy(
                         deployObservedActive = update.observedActive,
                         deployObservedCompleted = update.observedCompleted,
                         deployAmbiguousFailure = update.ambiguousFailure,
                         deployBaselineError = update.baselineError,
-                        feedback = if (update.updateFeedback) update.feedback else row.feedback,
                     )
                     )
             }
@@ -1133,22 +1176,32 @@ internal class SpatialMachineManagementCoordinator(
         if (delta.reconnectStateUpdates.isNotEmpty()) {
             for ((mid, update) in delta.reconnectStateUpdates) {
                 val row = nextBy[mid] ?: continue
+                val withFb = if (update.updateFeedback) {
+                    val cleaned = row.withoutFeedbackOwners(
+                        row.normalizedFeedbackByOwner().filterValues {
+                            it.owner == SpatialMachineFeedbackOwner.Reconnect ||
+                                it.noticeKind == SpatialMachineNoticeKind.Reconnecting ||
+                                it.noticeKind == SpatialMachineNoticeKind.Reconnected
+                        }.keys,
+                    )
+                    cleaned.withOwnerFeedback(SpatialMachineFeedbackOwner.Reconnect, update.feedback)
+                } else {
+                    row
+                }
                 nextBy = nextBy + (
-                    mid to row.copy(
+                    mid to withFb.copy(
                         reconnectObservedOffline = update.observedOffline,
                         reconnectDispatchRosterSeq = update.dispatchRosterSeq,
-                        feedback = if (update.updateFeedback) update.feedback else row.feedback,
                     )
                     )
             }
         }
-        if (delta.staleNoticeIds.isNotEmpty()) {
-            for (mid in delta.staleNoticeIds) {
+        if (delta.staleNoticeOwnersByMachine.isNotEmpty()) {
+            for ((mid, ownersToClear) in delta.staleNoticeOwnersByMachine) {
                 val row = nextBy[mid] ?: continue
                 val clearReconnect = mid in delta.staleReconnectNoticeIds
                 nextBy = nextBy + (
-                    mid to row.copy(
-                        feedback = null,
+                    mid to row.withoutFeedbackOwners(ownersToClear).copy(
                         reconnectObservedOffline = if (clearReconnect) false else row.reconnectObservedOffline,
                         reconnectDispatchRosterSeq = if (clearReconnect) 0L else row.reconnectDispatchRosterSeq,
                     )
@@ -1157,12 +1210,24 @@ internal class SpatialMachineManagementCoordinator(
         }
         val nextGlobalFeedback = when {
             delta.eventConfirmedDispatchedRemove && delta.pendingRemovalsEmpty ->
-                SpatialMachineFeedback(noticeKind = SpatialMachineNoticeKind.Removed)
+                SpatialMachineFeedback(
+                    noticeKind = SpatialMachineNoticeKind.Removed,
+                    owner = SpatialMachineFeedbackOwner.Remove,
+                    token = delta.nextRemovedNoticeToken,
+                )
             delta.eventConfirmedDispatchedRemove ->
-                SpatialMachineFeedback(noticeKind = SpatialMachineNoticeKind.RemovalRequested)
+                SpatialMachineFeedback(
+                    noticeKind = SpatialMachineNoticeKind.RemovalRequested,
+                    owner = SpatialMachineFeedbackOwner.Remove,
+                    token = delta.nextRemovedNoticeToken,
+                )
             delta.clearPendingNoticeOnReassignmentOnly -> null
             delta.publishRemovedNotice && curMm.globalFeedback?.noticeKind == SpatialMachineNoticeKind.RemovalRequested ->
-                SpatialMachineFeedback(noticeKind = SpatialMachineNoticeKind.Removed)
+                SpatialMachineFeedback(
+                    noticeKind = SpatialMachineNoticeKind.Removed,
+                    owner = SpatialMachineFeedbackOwner.Remove,
+                    token = delta.nextRemovedNoticeToken,
+                )
             else -> curMm.globalFeedback
         }
         val nextGatewayQuotas = if (delta.gatewayInFlightInvalidated || delta.prunedGatewayEntries || delta.invalidateFilteredGatewayCache) {
@@ -1270,17 +1335,21 @@ internal class SpatialMachineManagementCoordinator(
                 val demoState = demoHerdrByMachine[cleanId] ?: SpatialMachineManagementModel.demoHerdr(machine)
                 demoHerdrByMachine[cleanId] = demoState
                 updateMachineLocked(cleanId) {
-                    it.copy(
+                    val base = if (!demoState.running) {
+                        it.withoutFeedbackOwners(
+                            it.normalizedFeedbackByOwner()
+                                .filterValues { fb -> fb.noticeKind == SpatialMachineNoticeKind.HerdrStarted }
+                                .keys,
+                        )
+                    } else {
+                        it
+                    }
+                    base.copy(
                         herdr = demoState,
                         herdrLoading = false,
                         herdrUnsupported = false,
                         herdrError = null,
                         herdrFailed = false,
-                        feedback = if (!demoState.running && it.feedback?.noticeKind == SpatialMachineNoticeKind.HerdrStarted) {
-                            null
-                        } else {
-                            it.feedback
-                        },
                     )
                 }
                 return
@@ -1320,17 +1389,21 @@ internal class SpatialMachineManagementCoordinator(
                         res.onSuccess { herdrState ->
                             val reconciledHerdr = if (!latest.online && herdrState.running) null else herdrState
                             updateMachineLocked(cleanId) {
-                                it.copy(
+                                val base = if (reconciledHerdr?.running != true) {
+                                    it.withoutFeedbackOwners(
+                                        it.normalizedFeedbackByOwner()
+                                            .filterValues { fb -> fb.noticeKind == SpatialMachineNoticeKind.HerdrStarted }
+                                            .keys,
+                                    )
+                                } else {
+                                    it
+                                }
+                                base.copy(
                                     herdr = reconciledHerdr,
                                     herdrLoading = false,
                                     herdrUnsupported = false,
                                     herdrError = null,
                                     herdrFailed = false,
-                                    feedback = if ((reconciledHerdr?.running != true) && it.feedback?.noticeKind == SpatialMachineNoticeKind.HerdrStarted) {
-                                        null
-                                    } else {
-                                        it.feedback
-                                    },
                                 )
                             }
                         }.onFailure { failure ->
@@ -1380,29 +1453,28 @@ internal class SpatialMachineManagementCoordinator(
             if (cur.herdrStarting || cur.removing) return
             if (isDemoLocked()) {
                 if (!machine.online) {
+                    val fb = newFeedbackLocked(
+                        errorKind = SpatialMachineErrorKind.Offline,
+                        owner = SpatialMachineFeedbackOwner.Herdr,
+                    )
                     updateMachineLocked(cleanId) {
-                        it.copy(
-                            feedback = SpatialMachineFeedback(
-                                errorKind = SpatialMachineErrorKind.Offline,
-                                owner = SpatialMachineFeedbackOwner.Herdr,
-                            ),
-                        )
+                        it.withOwnerFeedback(SpatialMachineFeedbackOwner.Herdr, fb)
                     }
                     return
                 }
                 val prev = demoHerdrByMachine[cleanId] ?: SpatialMachineManagementModel.demoHerdr(machine)
                 val next = prev.copy(running = true, known = true)
                 demoHerdrByMachine[cleanId] = next
+                val fb = newFeedbackLocked(
+                    noticeKind = SpatialMachineNoticeKind.HerdrStarted,
+                    owner = SpatialMachineFeedbackOwner.Herdr,
+                )
                 updateMachineLocked(cleanId) {
-                    it.copy(
+                    it.withOwnerFeedback(SpatialMachineFeedbackOwner.Herdr, fb).copy(
                         herdr = next,
                         herdrStarting = false,
                         herdrError = null,
                         herdrFailed = false,
-                        feedback = SpatialMachineFeedback(
-                            noticeKind = SpatialMachineNoticeKind.HerdrStarted,
-                            owner = SpatialMachineFeedbackOwner.Herdr,
-                        ),
                     )
                 }
                 return
@@ -1410,13 +1482,12 @@ internal class SpatialMachineManagementCoordinator(
             val conn = activeLiveConnectionLocked()
             val wire = activeWireLocked() ?: return
             if (!machine.online) {
+                val fb = newFeedbackLocked(
+                    errorKind = SpatialMachineErrorKind.Offline,
+                    owner = SpatialMachineFeedbackOwner.Herdr,
+                )
                 updateMachineLocked(cleanId) {
-                    it.copy(
-                        feedback = SpatialMachineFeedback(
-                            errorKind = SpatialMachineErrorKind.Offline,
-                            owner = SpatialMachineFeedbackOwner.Herdr,
-                        ),
-                    )
+                    it.withOwnerFeedback(SpatialMachineFeedbackOwner.Herdr, fb)
                 }
                 return
             }
@@ -1426,7 +1497,11 @@ internal class SpatialMachineManagementCoordinator(
             val reqId = ++nextRequestId
             activeHerdrStartReqByMachine[cleanId] = reqId
             updateMachineLocked(cleanId) {
-                it.copy(herdrStarting = true, herdrError = null, herdrFailed = false, feedback = null)
+                it.withOwnerFeedback(SpatialMachineFeedbackOwner.Herdr, null).copy(
+                    herdrStarting = true,
+                    herdrError = null,
+                    herdrFailed = false,
+                )
             }
             val created = scope.createLazyTrackedJob {
                 try {
@@ -1456,45 +1531,46 @@ internal class SpatialMachineManagementCoordinator(
                                 // Authoritative roster marked computer offline while startHerdr was in flight:
                                 // do not publish HerdrStarted or stale running=true state onto an offline computer.
                                 updateMachineLocked(cleanId) {
-                                    it.copy(
-                                        herdrStarting = false,
-                                        feedback = it.feedback?.takeUnless { fb -> fb.noticeKind == SpatialMachineNoticeKind.HerdrStarted },
-                                    )
+                                    it.withoutFeedbackOwners(
+                                        it.normalizedFeedbackByOwner()
+                                            .filterValues { fb -> fb.noticeKind == SpatialMachineNoticeKind.HerdrStarted }
+                                            .keys,
+                                    ).copy(herdrStarting = false)
                                 }
                                 return@onSuccess
                             }
                             // Cancel & clear any lagging earlier GET /herdr so it cannot overwrite the freshly started state!
                             herdrJobByMachine.remove(cleanId)?.cancel()
                             activeHerdrReqByMachine.remove(cleanId)
+                            val startedFb = if (started.running) {
+                                newFeedbackLocked(
+                                    noticeKind = SpatialMachineNoticeKind.HerdrStarted,
+                                    owner = SpatialMachineFeedbackOwner.Herdr,
+                                )
+                            } else {
+                                null
+                            }
                             updateMachineLocked(cleanId) {
-                                it.copy(
+                                it.withOwnerFeedback(SpatialMachineFeedbackOwner.Herdr, startedFb).copy(
                                     herdr = started,
                                     herdrLoading = false,
                                     herdrStarting = false,
                                     herdrUnsupported = false,
                                     herdrError = null,
                                     herdrFailed = false,
-                                    feedback = if (started.running) {
-                                        SpatialMachineFeedback(
-                                            noticeKind = SpatialMachineNoticeKind.HerdrStarted,
-                                            owner = SpatialMachineFeedbackOwner.Herdr,
-                                        )
-                                    } else {
-                                        it.feedback?.takeUnless { fb -> fb.noticeKind == SpatialMachineNoticeKind.HerdrStarted }
-                                    },
                                 )
                             }
                         }.onFailure { failure ->
                             val (kind, detail) = SpatialMachineManagementModel.classifyFailure(failure, treat404AsNotFound = false)
+                            val errFb = newFeedbackLocked(
+                                errorKind = kind,
+                                detail = detail,
+                                owner = SpatialMachineFeedbackOwner.Herdr,
+                            )
                             updateMachineLocked(cleanId) {
-                                it.copy(
+                                it.withOwnerFeedback(SpatialMachineFeedbackOwner.Herdr, errFb).copy(
                                     herdrStarting = false,
                                     herdrUnsupported = kind == SpatialMachineErrorKind.Unsupported,
-                                    feedback = SpatialMachineFeedback(
-                                        errorKind = kind,
-                                        detail = detail,
-                                        owner = SpatialMachineFeedbackOwner.Herdr,
-                                    ),
                                 )
                             }
                         }
@@ -2026,9 +2102,13 @@ internal class SpatialMachineManagementCoordinator(
                     }
                     onReconcileMachinesLocked(current, nextMachines)
                 }
+                val demoReconnectedFb = newFeedbackLocked(
+                    noticeKind = SpatialMachineNoticeKind.Reconnected,
+                    owner = SpatialMachineFeedbackOwner.Reconnect,
+                )
                 updateMachineLocked(cleanId) {
                     if (wasOffline) {
-                        it.copy(
+                        it.withOwnerFeedback(SpatialMachineFeedbackOwner.Reconnect, demoReconnectedFb).copy(
                             reconnecting = false,
                             reconnectObservedOffline = false,
                             herdr = null,
@@ -2042,20 +2122,12 @@ internal class SpatialMachineManagementCoordinator(
                             quotaByLauncher = emptyMap(),
                             runtimeReloadGen = it.runtimeReloadGen + 1L,
                             observedOnline = true,
-                            feedback = SpatialMachineFeedback(
-                                noticeKind = SpatialMachineNoticeKind.Reconnected,
-                                owner = SpatialMachineFeedbackOwner.Reconnect,
-                            ),
                         )
                     } else {
-                        it.copy(
+                        it.withOwnerFeedback(SpatialMachineFeedbackOwner.Reconnect, demoReconnectedFb).copy(
                             reconnecting = false,
                             reconnectObservedOffline = false,
                             observedOnline = true,
-                            feedback = SpatialMachineFeedback(
-                                noticeKind = SpatialMachineNoticeKind.Reconnected,
-                                owner = SpatialMachineFeedbackOwner.Reconnect,
-                            ),
                         )
                     }
                 }
@@ -2068,12 +2140,11 @@ internal class SpatialMachineManagementCoordinator(
             val reqId = ++nextRequestId
             activeReconnectReqByMachine[cleanId] = reqId
             updateMachineLocked(cleanId) {
-                // Preserve independent deploy retry bookkeeping across concurrent reconnect initiation.
-                it.copy(
+                // Preserve independent deploy retry bookkeeping and feedback across concurrent reconnect initiation.
+                it.withOwnerFeedback(SpatialMachineFeedbackOwner.Reconnect, null).copy(
                     reconnecting = true,
                     reconnectObservedOffline = false,
                     reconnectDispatchRosterSeq = 0L,
-                    feedback = null,
                 )
             }
             val created = scope.createLazyTrackedJob {
@@ -2118,6 +2189,7 @@ internal class SpatialMachineManagementCoordinator(
                         dispatchedReconnectMachines.remove(cleanId)
                         res.onSuccess {
                             succeeded = true
+                            val recFeedbackToken = ++feedbackSeq
                             updateMachineLocked(cleanId) {
                                 // Require post-dispatch offline->online roster evidence before claiming Reconnected
                                 // so reconnecting an already-online computer never reports success from pre-request state.
@@ -2127,28 +2199,29 @@ internal class SpatialMachineManagementCoordinator(
                                 } else {
                                     SpatialMachineNoticeKind.Reconnecting
                                 }
-                                it.copy(
+                                val nextFb = SpatialMachineFeedback(
+                                    noticeKind = notice,
+                                    owner = SpatialMachineFeedbackOwner.Reconnect,
+                                    token = recFeedbackToken,
+                                )
+                                it.withOwnerFeedback(SpatialMachineFeedbackOwner.Reconnect, nextFb).copy(
                                     reconnecting = false,
                                     reconnectObservedOffline = if (confirmedRecovered) false else it.reconnectObservedOffline,
                                     reconnectDispatchRosterSeq = if (confirmedRecovered) 0L else it.reconnectDispatchRosterSeq,
-                                    feedback = SpatialMachineFeedback(
-                                        noticeKind = notice,
-                                        owner = SpatialMachineFeedbackOwner.Reconnect,
-                                    ),
                                 )
                             }
                         }.onFailure { failure ->
                             val (kind, detail) = SpatialMachineManagementModel.classifyFailure(failure)
+                            val errFb = newFeedbackLocked(
+                                errorKind = kind,
+                                detail = detail,
+                                owner = SpatialMachineFeedbackOwner.Reconnect,
+                            )
                             updateMachineLocked(cleanId) {
-                                it.copy(
+                                it.withOwnerFeedback(SpatialMachineFeedbackOwner.Reconnect, errFb).copy(
                                     reconnecting = false,
                                     reconnectObservedOffline = false,
                                     reconnectDispatchRosterSeq = 0L,
-                                    feedback = SpatialMachineFeedback(
-                                        errorKind = kind,
-                                        detail = detail,
-                                        owner = SpatialMachineFeedbackOwner.Reconnect,
-                                    ),
                                 )
                             }
                         }
@@ -2196,13 +2269,13 @@ internal class SpatialMachineManagementCoordinator(
                     }
                     onReconcileMachinesLocked(current, nextMachines)
                 }
+                val demoDeployFb = newFeedbackLocked(
+                    noticeKind = SpatialMachineNoticeKind.DeployCompleted,
+                    owner = SpatialMachineFeedbackOwner.Deploy,
+                )
                 updateMachineLocked(cleanId) {
-                    it.copy(
+                    it.withOwnerFeedback(SpatialMachineFeedbackOwner.Deploy, demoDeployFb).copy(
                         deploying = false,
-                        feedback = SpatialMachineFeedback(
-                            noticeKind = SpatialMachineNoticeKind.DeployCompleted,
-                            owner = SpatialMachineFeedbackOwner.Deploy,
-                        ),
                     )
                 }
                 return
@@ -2215,13 +2288,12 @@ internal class SpatialMachineManagementCoordinator(
             val reqId = ++nextRequestId
             activeDeployReqByMachine[cleanId] = reqId
             updateMachineLocked(cleanId) {
-                it.copy(
+                it.withOwnerFeedback(SpatialMachineFeedbackOwner.Deploy, null).copy(
                     deploying = true,
                     deployObservedActive = false,
                     deployObservedCompleted = false,
                     deployAmbiguousFailure = false,
                     deployBaselineError = null,
-                    feedback = null,
                 )
             }
             val created = scope.createLazyTrackedJob {
@@ -2266,28 +2338,30 @@ internal class SpatialMachineManagementCoordinator(
                         dispatchedDeployMachines.remove(cleanId)
                         res.onSuccess {
                             succeeded = true
+                            val deployFeedbackToken = ++feedbackSeq
                             updateMachineLocked(cleanId) {
                                 val alreadyFailed = isNewDeployFailure(latestMachine, it)
                                 val observedActive = it.deployObservedActive || latestMachine.deploying
                                 val completedDuringRequest = !alreadyFailed && !latestMachine.deploying && it.deployObservedCompleted
-                                val keepNonDeployFeedback = it.feedback != null && it.feedback.owner != SpatialMachineFeedbackOwner.Deploy
-                                it.copy(
+                                val nextDeployFb = when {
+                                    alreadyFailed -> null
+                                    completedDuringRequest -> SpatialMachineFeedback(
+                                        noticeKind = SpatialMachineNoticeKind.DeployCompleted,
+                                        owner = SpatialMachineFeedbackOwner.Deploy,
+                                        token = deployFeedbackToken,
+                                    )
+                                    else -> SpatialMachineFeedback(
+                                        noticeKind = SpatialMachineNoticeKind.DeployStarted,
+                                        owner = SpatialMachineFeedbackOwner.Deploy,
+                                        token = deployFeedbackToken,
+                                    )
+                                }
+                                it.withOwnerFeedback(SpatialMachineFeedbackOwner.Deploy, nextDeployFb).copy(
                                     deploying = false,
                                     deployObservedActive = if (completedDuringRequest) false else observedActive,
                                     deployObservedCompleted = false,
                                     deployAmbiguousFailure = false,
                                     deployBaselineError = if (alreadyFailed || completedDuringRequest || observedActive) null else it.deployBaselineError,
-                                    feedback = when {
-                                        alreadyFailed -> if (keepNonDeployFeedback) it.feedback else null
-                                        completedDuringRequest -> SpatialMachineFeedback(
-                                            noticeKind = SpatialMachineNoticeKind.DeployCompleted,
-                                            owner = SpatialMachineFeedbackOwner.Deploy,
-                                        )
-                                        else -> SpatialMachineFeedback(
-                                            noticeKind = SpatialMachineNoticeKind.DeployStarted,
-                                            owner = SpatialMachineFeedbackOwner.Deploy,
-                                        )
-                                    },
                                 )
                             }
                         }.onFailure { failure ->
@@ -2299,63 +2373,74 @@ internal class SpatialMachineManagementCoordinator(
                                 HubError.ConnectionRefused,
                                 HubError.Transport,
                             )
+                            val deployFeedbackToken = ++feedbackSeq
                             updateMachineLocked(cleanId) {
                                 val alreadyFailedOnHub = isNewDeployFailure(latestMachine, it)
-                                val keepNonDeployFeedback = it.feedback != null && it.feedback.owner != SpatialMachineFeedbackOwner.Deploy
                                 if (ambiguousTransport) {
                                     when {
-                                        alreadyFailedOnHub -> it.copy(
+                                        alreadyFailedOnHub -> it.withOwnerFeedback(SpatialMachineFeedbackOwner.Deploy, null).copy(
                                             deploying = false,
                                             deployObservedActive = false,
                                             deployObservedCompleted = false,
                                             deployAmbiguousFailure = false,
                                             deployBaselineError = null,
-                                            feedback = if (keepNonDeployFeedback) it.feedback else null,
                                         )
-                                        latestMachine.deploying -> it.copy(
+                                        latestMachine.deploying -> it.withOwnerFeedback(
+                                            SpatialMachineFeedbackOwner.Deploy,
+                                            SpatialMachineFeedback(
+                                                noticeKind = SpatialMachineNoticeKind.DeployStarted,
+                                                owner = SpatialMachineFeedbackOwner.Deploy,
+                                                token = deployFeedbackToken,
+                                            ),
+                                        ).copy(
                                             deploying = false,
                                             deployObservedActive = true,
                                             deployObservedCompleted = false,
                                             deployAmbiguousFailure = false,
                                             deployBaselineError = null,
-                                            feedback = SpatialMachineFeedback(
-                                                noticeKind = SpatialMachineNoticeKind.DeployStarted,
-                                                owner = SpatialMachineFeedbackOwner.Deploy,
-                                            ),
                                         )
-                                        it.deployObservedCompleted -> it.copy(
+                                        it.deployObservedCompleted -> it.withOwnerFeedback(
+                                            SpatialMachineFeedbackOwner.Deploy,
+                                            SpatialMachineFeedback(
+                                                noticeKind = SpatialMachineNoticeKind.DeployCompleted,
+                                                owner = SpatialMachineFeedbackOwner.Deploy,
+                                                token = deployFeedbackToken,
+                                            ),
+                                        ).copy(
                                             deploying = false,
                                             deployObservedActive = false,
                                             deployObservedCompleted = false,
                                             deployAmbiguousFailure = false,
                                             deployBaselineError = null,
-                                            feedback = SpatialMachineFeedback(
-                                                noticeKind = SpatialMachineNoticeKind.DeployCompleted,
-                                                owner = SpatialMachineFeedbackOwner.Deploy,
-                                            ),
                                         )
-                                        else -> it.copy(
-                                            deploying = false,
-                                            deployAmbiguousFailure = true,
-                                            feedback = SpatialMachineFeedback(
+                                        else -> it.withOwnerFeedback(
+                                            SpatialMachineFeedbackOwner.Deploy,
+                                            SpatialMachineFeedback(
                                                 errorKind = kind,
                                                 detail = detail,
                                                 owner = SpatialMachineFeedbackOwner.Deploy,
+                                                token = deployFeedbackToken,
                                             ),
+                                        ).copy(
+                                            deploying = false,
+                                            deployAmbiguousFailure = true,
                                         )
                                     }
                                 } else {
-                                    it.copy(
+                                    it.withOwnerFeedback(
+                                        SpatialMachineFeedbackOwner.Deploy,
+                                        SpatialMachineFeedback(
+                                            errorKind = kind,
+                                            detail = detail,
+                                            owner = SpatialMachineFeedbackOwner.Deploy,
+                                            token = deployFeedbackToken,
+                                        ),
+                                    ).copy(
                                         deploying = false,
                                         deployObservedActive = false,
                                         deployObservedCompleted = false,
                                         deployAmbiguousFailure = false,
                                         deployBaselineError = null,
-                                        feedback = SpatialMachineFeedback(
-                                            errorKind = kind,
-                                            detail = detail,
-                                            owner = SpatialMachineFeedbackOwner.Deploy,
-                                        ),
                                     )
                                 }
                             }
@@ -2515,6 +2600,10 @@ internal class SpatialMachineManagementCoordinator(
             val normalizedName = validated.normalizedName
             if (isDemo) {
                 advanceMachinesRosterAuthoritySeqLocked()
+                val renamedFb = newFeedbackLocked(
+                    noticeKind = SpatialMachineNoticeKind.Renamed,
+                    owner = SpatialMachineFeedbackOwner.Rename,
+                )
                 state.update { current ->
                     val mm = current.machineManagement
                     val prev = detailRowForLocked(current, cleanId)
@@ -2526,12 +2615,7 @@ internal class SpatialMachineManagementCoordinator(
                         machineManagement = mm.copy(
                             renameDraft = null,
                             byMachine = mm.byMachine + (
-                                cleanId to prev.copy(
-                                    feedback = SpatialMachineFeedback(
-                                        noticeKind = SpatialMachineNoticeKind.Renamed,
-                                        owner = SpatialMachineFeedbackOwner.Rename,
-                                    ),
-                                )
+                                cleanId to prev.withOwnerFeedback(SpatialMachineFeedbackOwner.Rename, renamedFb)
                                 ),
                         ),
                     )
@@ -2604,6 +2688,10 @@ internal class SpatialMachineManagementCoordinator(
                             if (canOptimisticallyApply) {
                                 advanceMachinesRosterAuthoritySeqLocked()
                             }
+                            val renamedFb = newFeedbackLocked(
+                                noticeKind = SpatialMachineNoticeKind.Renamed,
+                                owner = SpatialMachineFeedbackOwner.Rename,
+                            )
                             state.update { current ->
                                 val mm = current.machineManagement
                                 val prev = detailRowForLocked(current, cleanId)
@@ -2619,12 +2707,7 @@ internal class SpatialMachineManagementCoordinator(
                                     machineManagement = mm.copy(
                                         renameDraft = null,
                                         byMachine = mm.byMachine + (
-                                            cleanId to prev.copy(
-                                                feedback = SpatialMachineFeedback(
-                                                    noticeKind = SpatialMachineNoticeKind.Renamed,
-                                                    owner = SpatialMachineFeedbackOwner.Rename,
-                                                ),
-                                            )
+                                            cleanId to prev.withOwnerFeedback(SpatialMachineFeedbackOwner.Rename, renamedFb)
                                             ),
                                     ),
                                 )
@@ -2796,7 +2879,9 @@ internal class SpatialMachineManagementCoordinator(
                 current.copy(
                     machineManagement = mm.copy(
                         removePrompt = prompt.copy(removing = true, errorKind = null, errorDetail = null),
-                        byMachine = mm.byMachine + (cleanId to prev.copy(removing = true, feedback = null)),
+                        byMachine = mm.byMachine + (
+                            cleanId to prev.withOwnerFeedback(SpatialMachineFeedbackOwner.Remove, null).copy(removing = true)
+                            ),
                     ),
                 )
             }
@@ -2931,17 +3016,25 @@ internal class SpatialMachineManagementCoordinator(
         if (restartRequired) {
             pendingRemovalNoticeTargets.remove(machineId)
             if (state.value.deduplicatedMachines.none { it.id == machineId }) {
+                val restartGlobalFb = newFeedbackLocked(
+                    noticeKind = SpatialMachineNoticeKind.RemovedRestartRequired,
+                    owner = SpatialMachineFeedbackOwner.Remove,
+                )
                 state.update { current ->
                     val mm = current.machineManagement
                     current.copy(
                         machineManagement = mm.copy(
                             removePrompt = mm.removePrompt?.takeUnless { it.machineId == machineId },
-                            globalFeedback = SpatialMachineFeedback(noticeKind = SpatialMachineNoticeKind.RemovedRestartRequired),
+                            globalFeedback = restartGlobalFb,
                         ),
                     )
                 }
                 return
             }
+            val restartFb = newFeedbackLocked(
+                noticeKind = SpatialMachineNoticeKind.RemovedRestartRequired,
+                owner = SpatialMachineFeedbackOwner.Remove,
+            )
             state.update { current ->
                 val mm = current.machineManagement
                 val prev = detailRowForLocked(current, machineId)
@@ -2949,13 +3042,9 @@ internal class SpatialMachineManagementCoordinator(
                     machineManagement = mm.copy(
                         removePrompt = null,
                         byMachine = mm.byMachine + (
-                            machineId to prev.copy(
+                            machineId to prev.withOwnerFeedback(SpatialMachineFeedbackOwner.Remove, restartFb).copy(
                                 removing = false,
                                 restartRequired = true,
-                                feedback = SpatialMachineFeedback(
-                                    noticeKind = SpatialMachineNoticeKind.RemovedRestartRequired,
-                                    owner = SpatialMachineFeedbackOwner.Remove,
-                                ),
                             )
                             ),
                     ),
@@ -2968,6 +3057,10 @@ internal class SpatialMachineManagementCoordinator(
             if (state.value.machineManagement.renameDraft?.machineId == machineId) {
                 renameJob?.cancel(); renameJob = null; activeRenameReqId = null
             }
+            val removedFb = newFeedbackLocked(
+                noticeKind = SpatialMachineNoticeKind.Removed,
+                owner = SpatialMachineFeedbackOwner.Remove,
+            )
             state.update { current ->
                 val mm = current.machineManagement
                 val base = onReconcileMachinesLocked(current, current.machines.filterNot { it.id == machineId })
@@ -2978,7 +3071,7 @@ internal class SpatialMachineManagementCoordinator(
                         removePrompt = mm.removePrompt?.takeUnless { it.machineId == machineId },
                         renameDraft = mm.renameDraft?.takeUnless { it.machineId == machineId },
                         byMachine = mm.byMachine - machineId,
-                        globalFeedback = SpatialMachineFeedback(noticeKind = SpatialMachineNoticeKind.Removed),
+                        globalFeedback = removedFb,
                     ),
                 )
             }
@@ -2986,6 +3079,10 @@ internal class SpatialMachineManagementCoordinator(
             // Live mode: clear pending removal prompt & busy state and publish an accurate pending
             // notice bound to owner identity while waiting for authoritative roster confirmation.
             pendingRemovalNoticeTargets[machineId] = expectedOwner
+            val pendingFb = newFeedbackLocked(
+                noticeKind = SpatialMachineNoticeKind.RemovalRequested,
+                owner = SpatialMachineFeedbackOwner.Remove,
+            )
             state.update { current ->
                 val mm = current.machineManagement
                 val nextBy = if (machineId in mm.byMachine) {
@@ -2997,7 +3094,7 @@ internal class SpatialMachineManagementCoordinator(
                     machineManagement = mm.copy(
                         removePrompt = mm.removePrompt?.takeUnless { it.machineId == machineId },
                         byMachine = nextBy,
-                        globalFeedback = SpatialMachineFeedback(noticeKind = SpatialMachineNoticeKind.RemovalRequested),
+                        globalFeedback = pendingFb,
                     ),
                 )
             }
@@ -3006,22 +3103,24 @@ internal class SpatialMachineManagementCoordinator(
 
     fun dismissMachineFeedback(
         machineId: String,
+        expectedFeedbackToken: Long? = null,
         expectedHubGen: Long? = null,
     ) {
         synchronized(hubStorageLock) {
             val hubGen = currentGenLocked()
             if (expectedHubGen != null && hubGen != expectedHubGen) return
             val cur = state.value.machineManagement.byMachine[machineId] ?: return
-            if (cur.feedback == null) return
-            val clearDeployTracking = cur.feedback.owner == SpatialMachineFeedbackOwner.Deploy &&
+            val activeFb = cur.feedback ?: return
+            if (expectedFeedbackToken != null && activeFb.token != expectedFeedbackToken) return
+            val dismissedOwner = activeFb.owner
+            val clearDeployTracking = dismissedOwner == SpatialMachineFeedbackOwner.Deploy &&
                 !cur.deploying &&
                 machineId !in dispatchedDeployMachines
-            val clearReconnectTracking = cur.feedback.owner == SpatialMachineFeedbackOwner.Reconnect &&
+            val clearReconnectTracking = dismissedOwner == SpatialMachineFeedbackOwner.Reconnect &&
                 !cur.reconnecting &&
                 machineId !in dispatchedReconnectMachines
             updateExistingMachineLocked(machineId) {
-                it.copy(
-                    feedback = null,
+                it.withOwnerFeedback(dismissedOwner, null).copy(
                     deployAmbiguousFailure = if (clearDeployTracking) false else it.deployAmbiguousFailure,
                     deployBaselineError = if (clearDeployTracking) null else it.deployBaselineError,
                     reconnectObservedOffline = if (clearReconnectTracking) false else it.reconnectObservedOffline,
@@ -3031,12 +3130,16 @@ internal class SpatialMachineManagementCoordinator(
         }
     }
 
-    fun dismissGlobalFeedback(expectedHubGen: Long? = null) {
+    fun dismissGlobalFeedback(
+        expectedFeedbackToken: Long? = null,
+        expectedHubGen: Long? = null,
+    ) {
         synchronized(hubStorageLock) {
             val hubGen = currentGenLocked()
             if (expectedHubGen != null && hubGen != expectedHubGen) return
+            val curGlobal = state.value.machineManagement.globalFeedback ?: return
+            if (expectedFeedbackToken != null && curGlobal.token != expectedFeedbackToken) return
             pendingRemovalNoticeTargets.clear()
-            if (state.value.machineManagement.globalFeedback == null) return
             state.update { current ->
                 current.copy(
                     machineManagement = current.machineManagement.copy(globalFeedback = null),
