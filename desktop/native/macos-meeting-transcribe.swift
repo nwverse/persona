@@ -393,6 +393,12 @@ final class MeetingTranscriber: @unchecked Sendable {
         fileMode = false
         stateLock.unlock()
 
+        // Checked before the permission requests: they are pointless on a Mac that has nothing to record with.
+        guard hasAudioInputDevice() else {
+            fail("audio-capture", message: "No audio input device")
+            return
+        }
+
         let locale = Locale(identifier: normalizeLocaleIdentifier(rawLocale))
         AVCaptureDevice.requestAccess(for: .audio) { granted in
             DispatchQueue.main.async {
@@ -553,8 +559,8 @@ final class MeetingTranscriber: @unchecked Sendable {
     // MARK: - Live Capture Dispatch
 
     private func startLiveCapture(locale: Locale) {
-        // Checked before the speech assets, whose download can take over a minute; each mic path checks again
-        // right before its tap because the device can be unplugged in between.
+        // Checked again before the speech assets, whose download can take over a minute, and by each mic path right
+        // before its tap: the device can be unplugged while a permission prompt or the download is pending.
         guard hasAudioInputDevice() else {
             fail("audio-capture", message: "No audio input device")
             return

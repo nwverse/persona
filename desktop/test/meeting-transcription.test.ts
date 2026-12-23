@@ -236,7 +236,7 @@ test("the native helper reports failures and stops from its main queue without c
   const dir = mkdtempSync(join(tmpdir(), "persona-meeting-helper-"));
   try {
     const helper = join(dir, "helper");
-    const build = spawnSync("xcrun", ["swiftc", "-Onone", join("native", "macos-meeting-transcribe.swift"), "-o", helper], { encoding: "utf8" });
+    const build = spawnSync("xcrun", ["swiftc", "-Onone", join(import.meta.dirname, "..", "..", "native", "macos-meeting-transcribe.swift"), "-o", helper], { encoding: "utf8" });
     assert.equal(build.status, 0, build.stderr);
     const run = (command: string) => {
       const result = spawnSync(helper, [], { input: `${command}\n`, encoding: "utf8", timeout: 20_000 });
