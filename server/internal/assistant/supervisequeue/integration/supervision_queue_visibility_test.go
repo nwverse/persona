@@ -2,6 +2,7 @@ package integration_test
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -12,13 +13,23 @@ import (
 
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/modapi"
+	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
 type queueVisibilityHub struct {
 	*backlogHub
-	snapMu sync.Mutex
-	snaps  []assistant.Snapshot
+	snapMu      sync.Mutex
+	snaps       []assistant.Snapshot
+	doneDelayMS int64
+}
+
+func (h *queueVisibilityHub) Hello(ctx context.Context) (assistant.Hello, error) {
+	hello, err := h.backlogHub.Hello(ctx)
+	if h.doneDelayMS > 0 {
+		hello.DoneDelayMS = h.doneDelayMS
+	}
+	return hello, err
 }
 
 func (h *queueVisibilityHub) Snapshot(_ context.Context, snap assistant.Snapshot) (assistant.SnapshotResult, error) {
@@ -153,6 +164,86 @@ func TestSupervisionQueueOmittedFromSnapshotAndDeliveredWhenIdle(t *testing.T) {
 		}
 		if got := queueLenFor(st, "side-conv"); got != 2 {
 			t.Fatalf("persisted queue length = %d, want 2 (supervision + visible)", got)
+		}
+	})
+
+	t.Run("card-wake recovery waits for queued supervision digest even when Session.Queued is empty", func(t *testing.T) {
+		recent := time.Now().UTC()
+		wakeID := "relay-card-wake-1"
+		wakeText := prompts.RelayMessageText("owner answered card", &proto.MessageSource{Kind: proto.SourceNotice, Title: "Persona"}, wakeID)
+		st := newBacklogStore(false)
+		st.seedSetting("assistant.settings", assistant.Settings{MachineID: "server", Main: "main-conv"})
+		st.seedSetting(relaySettingKey, map[string]any{
+			"card_wakes": map[string]any{
+				wakeID: map[string]any{
+					"to":       "side-conv",
+					"delivery": wakeID,
+					"msg": map[string]any{
+						"from": "ix_card_1", "from_title": "Persona", "tool": "ask_answer",
+						"text": "owner answered card", "at": recent, "owner": true, "card": "ix_card_1",
+					},
+				},
+			},
+			"queue": map[string][]map[string]any{
+				"side-conv": {{
+					"from": "supervise", "from_title": "督办", "tool": "supervise",
+					"text": "queued supervision digest", "at": recent,
+				}},
+			},
+		})
+		baseHub := &backlogHub{
+			sessions: []proto.Session{
+				{SessionID: "main-conv", MachineID: "server", Assistant: true, Status: proto.StatusIdle},
+				{SessionID: "side-conv", MachineID: "server", Assistant: true, Status: proto.StatusIdle},
+			},
+			transcript: map[string][]proto.Item{
+				"side-conv": {
+					{Role: "user", Kind: proto.KindText, Text: wakeText, TS: recent},
+					{Role: "assistant", Kind: proto.KindText, Text: "No response requested.", TS: recent},
+				},
+			},
+		}
+		hub := &queueVisibilityHub{backlogHub: baseHub, doneDelayMS: 5}
+		svc := assistant.New(assistant.Options{
+			Hub:     hub,
+			Store:   func() assistant.Store { return st },
+			Modules: []modapi.Module{},
+			Logf:    t.Logf,
+		})
+
+		// Publish confirms SessionView.Queued is empty (supervision omitted from composer queue).
+		svc.Publish(ctx)
+		if sv, ok := hub.lastSessionView("side-conv"); ok && len(sv.Queued) != 0 {
+			t.Fatalf("supervision relay leaked into SessionView.Queued: %v", sv.Queued)
+		}
+
+		// TurnEnded triggers assistantTurnSettled -> recoverCardWakes -> drainIfIdle.
+		// recoverCardWakes must see the authoritative b.st.Queue[to] supervision entry and stand down
+		// instead of retrying/escalating the card wake ahead of the queued supervision digest.
+		svc.TurnEnded(ctx, assistant.SessionRef{MachineID: "server", SessionID: "side-conv"})
+		tick := time.NewTicker(15 * time.Millisecond)
+		defer tick.Stop()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if len(baseHub.snapshotSends()) > 0 {
+				break
+			}
+			<-tick.C
+		}
+		sends := baseHub.snapshotSends()
+		if len(sends) != 1 || !strings.Contains(sends[0].Text, "queued supervision digest") {
+			t.Fatalf("first delivered message after TurnEnded = %+v, want only queued supervision digest (no premature card-wake retry)", sends)
+		}
+		var doc struct {
+			CardWakes map[string]struct {
+				Done bool `json:"done"`
+			} `json:"card_wakes"`
+		}
+		if err := json.Unmarshal(st.rawSetting(relaySettingKey), &doc); err != nil {
+			t.Fatalf("decode relay state: %v", err)
+		}
+		if doc.CardWakes[wakeID].Done {
+			t.Fatalf("card wake %s was retired/retried while supervision was queued", wakeID)
 		}
 	})
 }
