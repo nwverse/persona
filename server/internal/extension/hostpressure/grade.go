@@ -3,6 +3,8 @@ package hostpressure
 import (
 	"math"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/extension/hostpressure/pressurewire"
 )
 
 // The thresholds follow the knowledge-history import's graded yielding (#39183) so that every background job reads
@@ -27,7 +29,7 @@ func (b band) level(v float64, current int) int {
 }
 
 var (
-	dbUtilBand   = band{l2: 85, l2Hold: 75, l1: 60, l1Hold: 45}
+	dbUtilBand   = band{l2: 0.85, l2Hold: 0.75, l1: 0.60, l1Hold: 0.45}
 	ioFullBand   = band{l2: 15, l2Hold: 10, l1: 5, l1Hold: 3}
 	ioSomeBand   = band{l2: 40, l2Hold: 30, l1: 15, l1Hold: 10}
 	cpuSomeBand  = band{l2: 50, l2Hold: 40, l1: 20, l1Hold: 12}
@@ -38,7 +40,7 @@ var (
 
 // grade is the raw tier of one sample relative to the current level: the level, whether it skips the debounce, and
 // the reasons, the highest signals first.
-func grade(r Readings, current int) (level int, immediate bool, reasons []string) {
+func grade(r pressurewire.Snapshot, current int) (level int, immediate bool, reasons []string) {
 	type signal struct {
 		reason string
 		level  int
@@ -49,26 +51,26 @@ func grade(r Readings, current int) (level int, immediate bool, reasons []string
 			got = append(got, signal{reason, l})
 		}
 	}
-	if r.DBForegroundWaiting > 0 {
-		add(ReasonDBForegroundWait, 2)
+	if r.DBFgWaiting > 0 {
+		add(pressurewire.ReasonDBForegroundWait, 2)
 		immediate = true
 	}
-	util := float64(r.DBForegroundUtilization)
-	add(ReasonDBForegroundUtil, dbUtilBand.level(util, current))
+	util := r.DBFgUtilization
+	add(pressurewire.ReasonDBForegroundUtil, dbUtilBand.level(util, current))
 	switch {
-	case r.DBSaturatedDelta > 0 && util >= 75:
-		add(ReasonDBPoolSaturated, 2)
-	case r.DBSaturatedDelta > 0 && util >= 45:
-		add(ReasonDBPoolSaturated, 1)
+	case r.DBSaturatedDelta > 0 && util >= 0.75:
+		add(pressurewire.ReasonDBPoolSaturated, 2)
+	case r.DBSaturatedDelta > 0 && util >= 0.45:
+		add(pressurewire.ReasonDBPoolSaturated, 1)
 	}
-	if r.DBLockContentionDelta > 0 && util >= 60 {
-		add(ReasonDBLockContention, 1)
+	if r.DBLockContentionDelta > 0 && util >= 0.60 {
+		add(pressurewire.ReasonDBLockContention, 1)
 	}
-	add(ReasonForegroundActive, activityBand.level(float64(r.ForegroundActive), current))
-	add(ReasonIOPSI, max(ioFullBand.level(r.IOFullAvg10, current), ioSomeBand.level(r.IOSomeAvg10, current)))
-	add(ReasonCPUPSI, cpuSomeBand.level(r.CPUSomeAvg10, current))
-	add(ReasonLoad, loadBand.level(r.LoadPerCPU, current))
-	add(ReasonMemorySoftLimit, memoryBand.level(r.MemorySoftLimitRatio, current))
+	add(pressurewire.ReasonForegroundActive, activityBand.level(float64(r.ForegroundActive), current))
+	add(pressurewire.ReasonIOPSI, max(ioFullBand.level(r.IOFullAvg10, current), ioSomeBand.level(r.IOSomeAvg10, current)))
+	add(pressurewire.ReasonCPUPSI, cpuSomeBand.level(r.CPUSomeAvg10, current))
+	add(pressurewire.ReasonLoad, loadBand.level(r.LoadPerCPU, current))
+	add(pressurewire.ReasonMemorySoftLimit, memoryBand.level(r.ManagerMemRatio, current))
 	for _, s := range got {
 		level = max(level, s.level)
 	}
@@ -139,8 +141,8 @@ func (c *controller) move(now time.Time, level int, reasons []string) {
 	}
 }
 
-// observe grades one sample taken at now and returns the effective snapshot.
-func (c *controller) observe(now time.Time, r Readings) Snapshot {
+// observe grades the readings of one sample taken at now and returns them with the effective tier.
+func (c *controller) observe(now time.Time, r pressurewire.Snapshot) pressurewire.Snapshot {
 	raw, immediate, reasons := grade(r, c.level)
 	switch {
 	case raw > c.level:
@@ -166,9 +168,9 @@ func (c *controller) observe(now time.Time, r Readings) Snapshot {
 		}
 	}
 	if c.level == 0 {
-		return newSnapshot(now, TierL0, nil, 0, r)
+		return stamp(r, now, 0, nil, 0)
 	}
-	return newSnapshot(now, tierAt(c.level), append([]string(nil), c.reasons...), c.retryAfter(now), r)
+	return stamp(r, now, c.level, append([]string(nil), c.reasons...), c.retryAfter(now))
 }
 
 // retryAfter is how long a caller holding back should wait before looking again: at least until the tier's dwell

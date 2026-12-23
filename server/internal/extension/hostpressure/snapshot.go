@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/extension/hostpressure/pressurewire"
 )
 
 // The snapshot file is for processes on the same machine that have no credentials, such as a host backup that
@@ -23,8 +25,6 @@ import (
 //   - It is not synced to disk: it describes the present, and a crash leaves either the previous or the new file.
 
 const (
-	// SnapshotName is the file's name in the runtime directory.
-	SnapshotName = ".heavy-disk-pressure.json"
 	// EnvSnapshot moves the file (an absolute path) or switches it off ("off").
 	EnvSnapshot = "PERSONA_HEAVY_DISK_PRESSURE"
 	// MaxSnapshotBytes bounds the file; a larger document is not written.
@@ -33,8 +33,8 @@ const (
 	SampleEvery = time.Second
 )
 
-// SnapshotPath is where the file goes: runtimeDir's SnapshotName, the override when it is an absolute path, or ""
-// (no file) when the override switches it off or names no usable path.
+// SnapshotPath is where the file goes: pressurewire.SnapshotName in runtimeDir, the override when it is an absolute
+// path, or "" (no file) when the override switches it off or names no usable path.
 func SnapshotPath(runtimeDir, override string) string {
 	override = strings.TrimSpace(override)
 	switch {
@@ -44,7 +44,7 @@ func SnapshotPath(runtimeDir, override string) string {
 		if runtimeDir == "" {
 			return ""
 		}
-		return filepath.Join(runtimeDir, SnapshotName)
+		return filepath.Join(runtimeDir, pressurewire.SnapshotName)
 	case !filepath.IsAbs(override):
 		return ""
 	}
@@ -60,7 +60,7 @@ func snapshotOff(override string) bool {
 }
 
 // writeSnapshot replaces path with snap (see the contract above).
-func writeSnapshot(path string, snap Snapshot) error {
+func writeSnapshot(path string, snap pressurewire.Snapshot) error {
 	body, err := json.Marshal(snap)
 	if err != nil {
 		return err
@@ -111,17 +111,16 @@ func globEscape(s string) string {
 	return strings.NewReplacer(`\`, `\\`, `*`, `\*`, `?`, `\?`, `[`, `\[`).Replace(s)
 }
 
-// Options configure Start.
-type Options struct {
-	RuntimeDir string // the snapshot file's default directory ("" with no override: no file)
-	Override   string // EnvSnapshot's value
-	Sources    *Sources
-	Logf       func(string, ...any)
-
-	// Test seams: the clock, the ticks (instead of a SampleEvery ticker) and a callback after each step.
-	now     func() time.Time
-	ticks   <-chan time.Time
-	stepped func(Snapshot, error)
+// options configure start. Tests set the seams: the sources, the clock, the ticks (instead of a SampleEvery ticker)
+// and a callback after each step.
+type options struct {
+	runtimeDir string // the snapshot file's default directory ("" with no override: no file)
+	override   string // EnvSnapshot's value
+	src        *sources
+	logf       func(string, ...any)
+	now        func() time.Time
+	ticks      <-chan time.Time
+	stepped    func(pressurewire.Snapshot, error)
 }
 
 // Running is a started sampler.
@@ -133,26 +132,30 @@ type Running struct {
 }
 
 // Start installs a sampler for this process (Current, host.pressure) and runs it until ctx ends or Stop, sampling
-// every SampleEvery and replacing the snapshot file when there is one. A write that fails is logged once, and again
-// when writing works again; the sampling goes on either way.
-func Start(ctx context.Context, o Options) *Running {
-	src := LocalSources()
-	if o.Sources != nil {
-		src = *o.Sources
+// every SampleEvery and replacing the snapshot file at SnapshotPath(runtimeDir, override) when there is one. A write
+// that fails is logged once, and again when writing works again; the sampling goes on either way.
+func Start(ctx context.Context, runtimeDir, override string, logf func(string, ...any)) *Running {
+	return start(ctx, options{runtimeDir: runtimeDir, override: override, logf: logf})
+}
+
+func start(ctx context.Context, o options) *Running {
+	src := localSources()
+	if o.src != nil {
+		src = *o.src
 	}
 	now := o.now
 	if now == nil {
 		now = time.Now
 	}
-	logf := o.Logf
+	logf := o.logf
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
-	s := NewSampler(src)
+	s := newSampler(src)
 	undo := Install(s)
 	ctx, cancel := context.WithCancel(ctx)
-	r := &Running{path: SnapshotPath(o.RuntimeDir, o.Override), cancel: cancel, done: make(chan struct{})}
-	if r.path == "" && strings.TrimSpace(o.Override) != "" && !snapshotOff(o.Override) {
+	r := &Running{path: SnapshotPath(o.runtimeDir, o.override), cancel: cancel, done: make(chan struct{})}
+	if r.path == "" && strings.TrimSpace(o.override) != "" && !snapshotOff(o.override) {
 		logf("host pressure: %s is neither an absolute path nor off; no snapshot file", EnvSnapshot)
 	}
 	ticks := o.ticks

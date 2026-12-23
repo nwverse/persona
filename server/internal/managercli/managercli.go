@@ -71,8 +71,7 @@ func Assistant(ctx context.Context, build update.Build, args []string, stdin io.
 	// One graded reading of how busy this machine's foreground is, for background work that steps aside: the
 	// extensions' host.pressure and the runtime directory's snapshot file (docs/extensions/extensions.md, "Host
 	// pressure: host.pressure").
-	pressure := hostpressure.Start(ctx, hostpressure.Options{RuntimeDir: identity.HomeDir(),
-		Override: identity.Getenv(hostpressure.EnvSnapshot), Logf: log.Printf})
+	pressure := hostpressure.Start(ctx, identity.HomeDir(), identity.Getenv(hostpressure.EnvSnapshot), log.Printf)
 	defer pressure.Stop()
 	// OTLP export when the environment or hub.json's "telemetry" names a Collector (internal/telemetry); the computers'
 	// names are added once the extensions' manager knows them (extmgr.Manager.Run).

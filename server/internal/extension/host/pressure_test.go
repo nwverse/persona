@@ -8,6 +8,7 @@ import (
 
 	"github.com/nwverse/persona/server/internal/extension"
 	"github.com/nwverse/persona/server/internal/extension/hostpressure"
+	"github.com/nwverse/persona/server/internal/extension/hostpressure/pressurewire"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
 
@@ -23,24 +24,24 @@ func TestHostPressureNeedsNoScope(t *testing.T) {
 	}
 	p := running(t, s)
 
-	var got hostpressure.Snapshot
+	var got pressurewire.Snapshot
 	if err := p.Call(context.Background(), "demo.pressure", nil, &got); err != nil {
 		t.Fatal(err)
 	}
-	if got.Tier != hostpressure.TierL0 || len(got.Reasons) != 1 || got.Reasons[0] != hostpressure.ReasonSamplerUnavailable {
+	if got.Tier != pressurewire.TierL0 || len(got.Reasons) != 1 || got.Reasons[0] != pressurewire.ReasonSamplerUnavailable {
 		t.Fatalf("without a sampler: %+v", got)
 	}
 
-	sampler := hostpressure.NewSampler(hostpressure.Sources{
-		Foreground: func() (hostpressure.Foreground, bool) { return hostpressure.Foreground{DBWaiting: 1}, true },
-	})
+	defer hostpressure.ProvideForeground(func() pressurewire.Foreground { return pressurewire.Foreground{DBWaiting: 1} })()
+	sampler := hostpressure.NewSampler()
 	want := sampler.Sample(time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC))
 	defer hostpressure.Install(sampler)()
-	got = hostpressure.Snapshot{}
+	got = pressurewire.Snapshot{}
 	if err := p.Call(context.Background(), "demo.pressure", nil, &got); err != nil {
 		t.Fatal(err)
 	}
-	if got.Tier != hostpressure.TierL2 || got.SampledAtUnixMS != want.SampledAtUnixMS || got.Reasons[0] != hostpressure.ReasonDBForegroundWait {
+	if got.Tier != pressurewire.TierL2 || got.SampledAtUnixMS != want.SampledAtUnixMS || got.Reasons[0] != pressurewire.ReasonDBForegroundWait ||
+		got.DBFgWaiting != 1 || !got.ForegroundKnown {
 		t.Fatalf("installed sampler: got %+v, want %+v", got, want)
 	}
 	select {

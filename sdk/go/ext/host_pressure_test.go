@@ -38,28 +38,29 @@ func TestHostPressureDecodesTheAnswer(t *testing.T) {
 		asked = method
 		return json.RawMessage(`{"version":1,"tier":"L2","reasons":["db_fg_wait","io_psi"],"retry_after_ms":15000,
 			"sampled_at":"2026-01-02T03:04:05Z","sampled_at_unix":1767323045,"sampled_at_unix_ms":1767323045000,
-			"readings":{"db_foreground_waiting":2,"io_full_avg10":20.5,"foreground_known":true},"future_field":true}`), nil
+			"db_fg_waiting":2,"db_fg_utilization":0.75,"io_full_avg10":20.5,"manager_mem_ratio":0.5,"foreground_known":true,
+			"future_field":true}`), nil
 	})
 	p, err := h.HostPressure(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
 	if asked != "host.pressure" || p.Tier != PressureL2 || len(p.Reasons) != 2 || p.RetryAfterMS != 15000 ||
-		p.SampledAtUnix != 1767323045 || p.Readings.DBForegroundWaiting != 2 || p.Readings.IOFullAvg10 != 20.5 ||
-		!p.Readings.ForegroundKnown {
+		p.SampledAtUnix != 1767323045 || p.DBFgWaiting != 2 || p.DBFgUtilization != 0.75 || p.IOFullAvg10 != 20.5 ||
+		p.ManagerMemRatio != 0.5 || !p.ForegroundKnown {
 		t.Fatalf("%+v", p)
 	}
 }
 
-// An empty tier reads as L0; a tier from a newer hub this SDK does not know reads as L2.
+// An empty tier, and a tier from a newer hub this SDK does not know, read as L0 (fail open).
 func TestHostPressureNormalizesTiers(t *testing.T) {
-	for raw, want := range map[string]PressureTier{`{}`: PressureL0, `{"tier":"L1"}`: PressureL1, `{"tier":"L9"}`: PressureL2} {
+	for raw, want := range map[string]PressureTier{`{}`: PressureL0, `{"tier":"L1"}`: PressureL1, `{"tier":"L9"}`: PressureL0} {
 		h := scriptedHub(t, func(string, json.RawMessage) (any, *Error) { return json.RawMessage(raw), nil })
 		p, err := h.HostPressure(context.Background())
 		if err != nil || p.Tier != want || p.Reasons == nil {
 			t.Fatalf("%s: %+v, %v", raw, p, err)
 		}
-		if want == PressureL2 && p.Reasons[len(p.Reasons)-1] != PressureReasonUnknownTier {
+		if raw == `{"tier":"L9"}` && p.Reasons[len(p.Reasons)-1] != PressureReasonUnknownTier {
 			t.Fatalf("%s: reasons %v", raw, p.Reasons)
 		}
 	}

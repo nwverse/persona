@@ -13,6 +13,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/nwverse/persona/server/internal/extension/hostpressure/pressurewire"
 )
 
 // checkSnapshotFile reads path the way a host script does and checks the file contract: a regular 0600 file that
@@ -71,15 +73,21 @@ func checkSnapshotFile(t *testing.T, path string) map[string]any {
 	if err != nil || parsed.Unix() != int64(doc["sampled_at_unix"].(float64)) {
 		t.Fatalf("sampled_at %q does not match sampled_at_unix %v (%v)", at, doc["sampled_at_unix"], err)
 	}
-	if _, ok := doc["readings"].(map[string]any); !ok {
-		t.Fatalf("readings %#v", doc["readings"])
+	for _, key := range []string{"db_fg_utilization", "io_some_avg10", "io_full_avg10", "cpu_some_avg10", "load_per_cpu",
+		"manager_mem_ratio", "foreground_active", "db_fg_waiting", "manager_mem_bytes", "manager_mem_soft_limit_bytes"} {
+		if _, ok := doc[key].(float64); !ok {
+			t.Fatalf("%s = %#v: want a number", key, doc[key])
+		}
+	}
+	if _, ok := doc["foreground_known"].(bool); !ok {
+		t.Fatalf("foreground_known %#v", doc["foreground_known"])
 	}
 	return doc
 }
 
 func noTemporaries(t *testing.T, dir string) {
 	t.Helper()
-	matches, _ := filepath.Glob(filepath.Join(dir, SnapshotName+".tmp-*"))
+	matches, _ := filepath.Glob(filepath.Join(dir, pressurewire.SnapshotName+".tmp-*"))
 	if len(matches) != 0 {
 		t.Fatalf("temporary files left: %v", matches)
 	}
@@ -87,10 +95,10 @@ func noTemporaries(t *testing.T, dir string) {
 
 func TestWriteSnapshotContract(t *testing.T) {
 	dir := t.TempDir()
-	path := filepath.Join(dir, SnapshotName)
+	path := filepath.Join(dir, pressurewire.SnapshotName)
 	c := newController(defaultPolicy())
-	c.observe(at(0), Readings{DBForegroundWaiting: 1})
-	snap := c.observe(at(time.Second), Readings{DBForegroundWaiting: 1, IOFullAvg10: 20})
+	c.observe(at(0), pressurewire.Snapshot{DBFgWaiting: 1})
+	snap := c.observe(at(time.Second), pressurewire.Snapshot{DBFgWaiting: 1, IOFullAvg10: 20})
 	if err := writeSnapshot(path, snap); err != nil {
 		t.Fatal(err)
 	}
@@ -98,7 +106,7 @@ func TestWriteSnapshotContract(t *testing.T) {
 	if doc["tier"] != "L2" || doc["retry_after_ms"].(float64) <= 0 || len(doc["reasons"].([]any)) != 2 {
 		t.Fatalf("%v", doc)
 	}
-	if err := writeSnapshot(path, newSnapshot(at(2*time.Second), TierL0, nil, 0, Readings{})); err != nil {
+	if err := writeSnapshot(path, stamp(pressurewire.Snapshot{}, at(2*time.Second), 0, nil, 0)); err != nil {
 		t.Fatal(err)
 	}
 	if doc := checkSnapshotFile(t, path); doc["tier"] != "L0" || len(doc["reasons"].([]any)) != 0 {
@@ -111,7 +119,7 @@ func TestWriteSnapshotContract(t *testing.T) {
 // what it pointed to is untouched; a hard-linked target leaves the other name as it was.
 func TestWriteSnapshotReplacesSymlinksAndHardLinks(t *testing.T) {
 	dir := t.TempDir()
-	path := filepath.Join(dir, SnapshotName)
+	path := filepath.Join(dir, pressurewire.SnapshotName)
 	victim := filepath.Join(dir, "victim")
 	if err := os.WriteFile(victim, []byte("keep"), 0o644); err != nil {
 		t.Fatal(err)
@@ -131,7 +139,7 @@ func TestWriteSnapshotReplacesSymlinksAndHardLinks(t *testing.T) {
 		t.Skip("no hard links here:", err)
 	}
 	before, _ := os.ReadFile(alias)
-	if err := writeSnapshot(path, newSnapshot(at(time.Second), TierL1, []string{ReasonLoad}, time.Second, Readings{})); err != nil {
+	if err := writeSnapshot(path, stamp(pressurewire.Snapshot{}, at(time.Second), 1, []string{pressurewire.ReasonLoad}, time.Second)); err != nil {
 		t.Fatal(err)
 	}
 	checkSnapshotFile(t, path) // single link again
@@ -143,7 +151,7 @@ func TestWriteSnapshotReplacesSymlinksAndHardLinks(t *testing.T) {
 
 func TestWriteSnapshotRefusesOversizeAndKeepsThePrevious(t *testing.T) {
 	dir := t.TempDir()
-	path := filepath.Join(dir, SnapshotName)
+	path := filepath.Join(dir, pressurewire.SnapshotName)
 	if err := writeSnapshot(path, Unavailable(at(0))); err != nil {
 		t.Fatal(err)
 	}
@@ -152,13 +160,13 @@ func TestWriteSnapshotRefusesOversizeAndKeepsThePrevious(t *testing.T) {
 	for i := range 2000 {
 		huge = append(huge, fmt.Sprintf("reason_%d", i))
 	}
-	if err := writeSnapshot(path, newSnapshot(at(time.Second), TierL2, huge, 0, Readings{})); err == nil {
+	if err := writeSnapshot(path, stamp(pressurewire.Snapshot{}, at(time.Second), 2, huge, 0)); err == nil {
 		t.Fatal("an oversize document must not be written")
 	}
 	if after, _ := os.ReadFile(path); !bytes.Equal(before, after) {
 		t.Fatal("previous snapshot changed")
 	}
-	if err := writeSnapshot(filepath.Join(dir, "missing", SnapshotName), Unavailable(at(0))); err == nil {
+	if err := writeSnapshot(filepath.Join(dir, "missing", pressurewire.SnapshotName), Unavailable(at(0))); err == nil {
 		t.Fatal("a missing directory must fail")
 	}
 	noTemporaries(t, dir)
@@ -167,7 +175,7 @@ func TestWriteSnapshotRefusesOversizeAndKeepsThePrevious(t *testing.T) {
 func TestSnapshotPath(t *testing.T) {
 	abs := filepath.Join(t.TempDir(), "elsewhere.json")
 	cases := []struct{ dir, override, want string }{
-		{"/r", "", filepath.Join("/r", SnapshotName)},
+		{"/r", "", filepath.Join("/r", pressurewire.SnapshotName)},
 		{"", "", ""},
 		{"/r", "off", ""},
 		{"/r", " OFF ", ""},
@@ -193,26 +201,26 @@ type harness struct {
 	stopped atomic.Bool
 }
 
-func startHarness(t *testing.T, ctx context.Context, o Options) *harness {
+func startHarness(t *testing.T, ctx context.Context, o options) *harness {
 	t.Helper()
 	h := &harness{ticks: make(chan time.Time), steps: make(chan error, 16)}
 	o.now = func() time.Time { return t0.Add(time.Duration(h.clock.Load()) * time.Millisecond) }
 	o.ticks = h.ticks
-	o.stepped = func(_ Snapshot, err error) {
+	o.stepped = func(_ pressurewire.Snapshot, err error) {
 		if h.stopped.Load() {
 			t.Error("a step ran after Stop")
 		}
 		h.steps <- err
 	}
-	o.Logf = func(f string, a ...any) {
+	o.logf = func(f string, a ...any) {
 		h.logMu.Lock()
 		defer h.logMu.Unlock()
 		h.logs = append(h.logs, fmt.Sprintf(f, a...))
 	}
-	if o.Sources == nil {
-		o.Sources = &Sources{}
+	if o.src == nil {
+		o.src = &sources{}
 	}
-	h.run = Start(ctx, o)
+	h.run = start(ctx, o)
 	t.Cleanup(h.stop)
 	return h
 }
@@ -233,11 +241,11 @@ func (h *harness) stop() {
 // answers Current while it runs, and Stop leaves no goroutine, no temporary file and no installed sampler.
 func TestStartWritesFreshSnapshotsAndStopsCleanly(t *testing.T) {
 	dir := t.TempDir()
-	h := startHarness(t, context.Background(), Options{RuntimeDir: dir})
+	h := startHarness(t, context.Background(), options{runtimeDir: dir})
 	if err := <-h.steps; err != nil { // the first sample is written at once
 		t.Fatal(err)
 	}
-	path := filepath.Join(dir, SnapshotName)
+	path := filepath.Join(dir, pressurewire.SnapshotName)
 	if h.run.Path() != path {
 		t.Fatalf("path %q", h.run.Path())
 	}
@@ -255,14 +263,14 @@ func TestStartWritesFreshSnapshotsAndStopsCleanly(t *testing.T) {
 	if c := Current(t0); c.SampledAtUnixMS != int64(last) {
 		t.Fatalf("Current is not the running sampler's: %+v", c)
 	}
-	stale := filepath.Join(dir, SnapshotName+".tmp-interrupted")
+	stale := filepath.Join(dir, pressurewire.SnapshotName+".tmp-interrupted")
 	if err := os.WriteFile(stale, []byte("{"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	h.stop()
 	h.run.Stop() // idempotent
 	noTemporaries(t, dir)
-	if c := Current(t0); len(c.Reasons) != 1 || c.Reasons[0] != ReasonSamplerUnavailable {
+	if c := Current(t0); len(c.Reasons) != 1 || c.Reasons[0] != pressurewire.ReasonSamplerUnavailable {
 		t.Fatalf("still installed after Stop: %+v", c)
 	}
 	checkSnapshotFile(t, path) // the last complete file stays for readers to age out
@@ -270,18 +278,18 @@ func TestStartWritesFreshSnapshotsAndStopsCleanly(t *testing.T) {
 
 func TestStartEndsWithItsContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
-	h := startHarness(t, ctx, Options{RuntimeDir: t.TempDir()})
+	h := startHarness(t, ctx, options{runtimeDir: t.TempDir()})
 	<-h.steps
 	cancel()
 	<-h.run.done
-	if c := Current(t0); c.Reasons[0] != ReasonSamplerUnavailable {
+	if c := Current(t0); c.Reasons[0] != pressurewire.ReasonSamplerUnavailable {
 		t.Fatalf("still installed: %+v", c)
 	}
 }
 
 func TestStartWithoutFile(t *testing.T) {
 	dir := t.TempDir()
-	h := startHarness(t, context.Background(), Options{RuntimeDir: dir, Override: "off"})
+	h := startHarness(t, context.Background(), options{runtimeDir: dir, override: "off"})
 	if err := <-h.steps; err != nil {
 		t.Fatal(err)
 	}
@@ -291,7 +299,7 @@ func TestStartWithoutFile(t *testing.T) {
 	if entries, _ := os.ReadDir(dir); len(entries) != 0 {
 		t.Fatalf("files written: %v", entries)
 	}
-	if c := Current(t0); c.Tier != TierL0 || len(c.Reasons) != 0 {
+	if c := Current(t0); c.Tier != pressurewire.TierL0 || len(c.Reasons) != 0 {
 		t.Fatalf("sampling goes on without a file: %+v", c)
 	}
 }
@@ -300,7 +308,7 @@ func TestStartWithoutFile(t *testing.T) {
 func TestStartLogsWriteFailuresOnce(t *testing.T) {
 	root := t.TempDir()
 	dir := filepath.Join(root, "later")
-	h := startHarness(t, context.Background(), Options{RuntimeDir: dir})
+	h := startHarness(t, context.Background(), options{runtimeDir: dir})
 	if err := <-h.steps; err == nil {
 		t.Fatal("want a failed write while the directory is missing")
 	}
@@ -313,7 +321,7 @@ func TestStartLogsWriteFailuresOnce(t *testing.T) {
 	if err := h.step(t); err != nil {
 		t.Fatal(err)
 	}
-	checkSnapshotFile(t, filepath.Join(dir, SnapshotName))
+	checkSnapshotFile(t, filepath.Join(dir, pressurewire.SnapshotName))
 	h.logMu.Lock()
 	defer h.logMu.Unlock()
 	if len(h.logs) != 2 || !strings.Contains(h.logs[0], "not written") || !strings.Contains(h.logs[1], "written again") {

@@ -24,35 +24,34 @@ const (
 const PressureReasonUnsupported = "unsupported"
 
 // PressureReasonUnknownTier is the reason HostPressure adds when a newer hub sends a tier this SDK does not know;
-// the tier is then read as L2, the cautious side.
+// the tier is then read as L0, like a hub that cannot say: a caller never holds back on a grade it cannot read.
 const PressureReasonUnknownTier = "unknown_tier"
 
-// PressureReadings are the raw values behind a tier; zero means the hub's machine does not expose that signal.
-type PressureReadings struct {
-	ForegroundActive        int64   `json:"foreground_active"`
-	DBForegroundWaiting     int64   `json:"db_foreground_waiting"`
-	DBForegroundUtilization int     `json:"db_foreground_utilization_pct"`
-	DBSaturatedDelta        int64   `json:"db_saturated_delta"`
-	DBLockContentionDelta   int64   `json:"db_lock_contention_delta"`
-	IOSomeAvg10             float64 `json:"io_some_avg10"`
-	IOFullAvg10             float64 `json:"io_full_avg10"`
-	CPUSomeAvg10            float64 `json:"cpu_some_avg10"`
-	LoadPerCPU              float64 `json:"load_per_cpu"`
-	MemorySoftLimitRatio    float64 `json:"memory_soft_limit_ratio"`
-	ForegroundKnown         bool    `json:"foreground_known"`
-}
-
 // Pressure is host.pressure's answer. Reasons are stable short strings (db_fg_wait, io_psi, load, …); ignore one
-// you do not know.
+// you do not know. The readings are the raw values behind the tier; zero means the hub's machine does not expose
+// that signal.
 type Pressure struct {
-	Version         int              `json:"version"`
-	Tier            PressureTier     `json:"tier"`
-	Reasons         []string         `json:"reasons"`
-	RetryAfterMS    int64            `json:"retry_after_ms"`
-	SampledAt       string           `json:"sampled_at"` // RFC 3339, UTC
-	SampledAtUnix   int64            `json:"sampled_at_unix"`
-	SampledAtUnixMS int64            `json:"sampled_at_unix_ms"`
-	Readings        PressureReadings `json:"readings"`
+	Version         int          `json:"version"`
+	Tier            PressureTier `json:"tier"`
+	Reasons         []string     `json:"reasons"`
+	RetryAfterMS    int64        `json:"retry_after_ms"`
+	SampledAt       string       `json:"sampled_at"` // RFC 3339, UTC
+	SampledAtUnix   int64        `json:"sampled_at_unix"`
+	SampledAtUnixMS int64        `json:"sampled_at_unix_ms"`
+
+	ForegroundKnown          bool    `json:"foreground_known"`
+	ForegroundActive         int64   `json:"foreground_active"`
+	DBFgWaiting              int64   `json:"db_fg_waiting"`
+	DBFgUtilization          float64 `json:"db_fg_utilization"` // 0-1
+	DBSaturatedDelta         int64   `json:"db_saturated_delta"`
+	DBLockContentionDelta    int64   `json:"db_lock_contention_delta"`
+	IOSomeAvg10              float64 `json:"io_some_avg10"`
+	IOFullAvg10              float64 `json:"io_full_avg10"`
+	CPUSomeAvg10             float64 `json:"cpu_some_avg10"`
+	LoadPerCPU               float64 `json:"load_per_cpu"`
+	ManagerMemBytes          uint64  `json:"manager_mem_bytes"`
+	ManagerMemSoftLimitBytes uint64  `json:"manager_mem_soft_limit_bytes"`
+	ManagerMemRatio          float64 `json:"manager_mem_ratio"`
 }
 
 // HostPressure asks the hub how busy its machine's foreground is. A hub from before host.pressure answers
@@ -76,7 +75,7 @@ func (h *Hub) HostPressure(ctx context.Context) (Pressure, error) {
 	case "":
 		p.Tier = PressureL0
 	default:
-		p.Tier, p.Reasons = PressureL2, append(p.Reasons, PressureReasonUnknownTier)
+		p.Tier, p.Reasons = PressureL0, append(p.Reasons, PressureReasonUnknownTier)
 	}
 	return p, nil
 }
