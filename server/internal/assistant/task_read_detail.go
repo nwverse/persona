@@ -73,7 +73,7 @@ type taskCardRow struct {
 	Supervision  *todoListSupervision `json:"supervision,omitempty"`
 }
 
-// taskCard is row's whole detail row and the short one its card carries in the list (assistantwire.TaskCard).
+// taskCard is row's whole detail row and the short one its card carries in the list (assistantwire.WaitingCard).
 func (s *Service) taskCard(ctx context.Context, row listedTodo) (taskDetailRow, taskCardRow) {
 	row.Todo = s.withBrief(row.Todo)
 	row.ResultReport = s.taskResultReport(ctx, row.Todo)

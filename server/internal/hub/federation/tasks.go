@@ -39,7 +39,7 @@ func collect(ctx context.Context, readers []Reader) []answer {
 
 func List(w http.ResponseWriter, request *http.Request, page assistantwire.TaskPage, readers []Reader) {
 	answers := collect(request.Context(), readers)
-	result := assistantwire.TaskCardList{TaskList: assistantwire.TaskList{Tasks: []assistantwire.TaskSummary{}}}
+	result := assistantwire.WaitingCardList{TaskList: assistantwire.TaskList{Tasks: []assistantwire.TaskSummary{}}}
 	more := false
 	// Every manager must prove it honored include=owner_rows; an older peer that
 	// ignores the parameter returns the default-pure set without the marker, in
@@ -55,7 +55,7 @@ func List(w http.ResponseWriter, request *http.Request, page assistantwire.TaskP
 		if page.OwnerRows() && http.Header(reply.Header).Get(assistantwire.TaskOwnerRowsHeader) != "1" {
 			ownerRowsHonored = false
 		}
-		var list assistantwire.TaskCardList
+		var list assistantwire.WaitingCardList
 		if reply.Status != http.StatusOK || json.Unmarshal(reply.Body, &list) != nil || list.Tasks == nil {
 			apierr.Write(w, http.StatusBadGateway, errors.New("the manager returned an invalid task page"))
 			return

@@ -50,7 +50,7 @@ type listRow struct {
 	summary assistantwire.TaskSummary
 	title   string
 	notes   string
-	card    *assistantwire.TaskCard
+	card    *assistantwire.WaitingCard
 }
 
 // ListSnapshot holds an immutable projected Core task list shared across filter, search, and cursor reads.
@@ -84,8 +84,8 @@ func (s *ListSnapshot) AddCard(detail, card any) error {
 		return err
 	}
 	sum := sha256.Sum256(whole)
-	row.card = &assistantwire.TaskCard{ID: row.summary.ID, Manager: row.summary.Manager,
-		Version: assistantwire.TaskCardVersion(hex.EncodeToString(sum[:8])), Task: short}
+	row.card = &assistantwire.WaitingCard{ID: row.summary.ID, Manager: row.summary.Manager,
+		Version: assistantwire.WaitingCardVersion(hex.EncodeToString(sum[:8])), Task: short}
 	return nil
 }
 
@@ -96,7 +96,7 @@ func ServeListPage(w http.ResponseWriter, r *http.Request, page assistantwire.Ta
 		w.Header().Set(assistantwire.TaskOwnerRowsHeader, "1")
 	}
 	tasks := make([]assistantwire.TaskSummary, 0, len(snapshot.rows))
-	var cards []assistantwire.TaskCard
+	var cards []assistantwire.WaitingCard
 	for _, row := range snapshot.rows {
 		if page.Shows(row.summary.Phase, row.title, row.notes) {
 			tasks = append(tasks, row.summary)
@@ -106,12 +106,12 @@ func ServeListPage(w http.ResponseWriter, r *http.Request, page assistantwire.Ta
 		}
 	}
 	tasks, next := page.Slice(tasks, false)
-	List(w, r, assistantwire.TaskCardList{TaskList: assistantwire.TaskList{Tasks: tasks, Counts: snapshot.counts, NextCursor: next},
+	List(w, r, assistantwire.WaitingCardList{TaskList: assistantwire.TaskList{Tasks: tasks, Counts: snapshot.counts, NextCursor: next},
 		Cards: assistantwire.CardsOf(tasks, cards)}, snapshot.revision)
 }
 
 // List writes the generated flat envelope and its page-specific validator.
-func List(w http.ResponseWriter, r *http.Request, result assistantwire.TaskCardList, revision string) {
+func List(w http.ResponseWriter, r *http.Request, result assistantwire.WaitingCardList, revision string) {
 	raw, err := json.Marshal(result)
 	if err != nil {
 		apierr.Write(w, http.StatusInternalServerError, err)

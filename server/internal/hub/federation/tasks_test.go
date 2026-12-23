@@ -189,10 +189,10 @@ func TestCardsFollowTheirTasks(t *testing.T) {
 		}}
 	}
 	carded := func(id assistantwire.TaskManagerID, list assistantwire.TaskList) Reader {
-		answer := assistantwire.TaskCardList{TaskList: list}
+		answer := assistantwire.WaitingCardList{TaskList: list}
 		for _, task := range list.Tasks {
-			answer.Cards = append(answer.Cards, assistantwire.TaskCard{ID: task.ID, Manager: "assistant",
-				Version: assistantwire.TaskCardVersion(id.String() + "-" + task.ID.String()), Task: json.RawMessage(`{}`)})
+			answer.Cards = append(answer.Cards, assistantwire.WaitingCard{ID: task.ID, Manager: "assistant",
+				Version: assistantwire.WaitingCardVersion(id.String() + "-" + task.ID.String()), Task: json.RawMessage(`{}`)})
 		}
 		body, err := json.Marshal(answer)
 		if err != nil {
@@ -208,7 +208,7 @@ func TestCardsFollowTheirTasks(t *testing.T) {
 	reply := httptest.NewRecorder()
 	List(reply, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/?"+query.Encode(), nil), parsed,
 		[]Reader{carded("personal", page(0)), carded("team", page(time.Minute)), healthy(t, "older", page(2*time.Minute))})
-	var got assistantwire.TaskCardList
+	var got assistantwire.WaitingCardList
 	if err := json.Unmarshal(reply.Body.Bytes(), &got); err != nil || len(got.Tasks) != 3 {
 		t.Fatalf("%d %s (%v)", reply.Code, reply.Body, err)
 	}

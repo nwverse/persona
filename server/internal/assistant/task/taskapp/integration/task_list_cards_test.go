@@ -77,19 +77,19 @@ func cardsHub(t testing.TB, waiting, working int) func(method, target, body, rol
 
 const cardsList = "/api/v1/tasks?filter=active&limit=200&include=owner_rows"
 
-func readCards(t testing.TB, do func(method, target, body, role string) *httptest.ResponseRecorder, target string) (w.TaskCardList, *httptest.ResponseRecorder) {
+func readCards(t testing.TB, do func(method, target, body, role string) *httptest.ResponseRecorder, target string) (w.WaitingCardList, *httptest.ResponseRecorder) {
 	t.Helper()
 	res := do(http.MethodGet, target, "", "full")
-	var list w.TaskCardList
+	var list w.WaitingCardList
 	if err := json.Unmarshal(res.Body.Bytes(), &list); err != nil || res.Code != http.StatusOK {
 		t.Fatalf("%s: %d %s (%v)", target, res.Code, res.Body, err)
 	}
 	return list, res
 }
 
-func cardOf(t testing.TB, list w.TaskCardList, id w.TaskID) w.TaskCard {
+func cardOf(t testing.TB, list w.WaitingCardList, id w.TaskID) w.WaitingCard {
 	t.Helper()
-	i := slices.IndexFunc(list.Cards, func(c w.TaskCard) bool { return c.ID == id })
+	i := slices.IndexFunc(list.Cards, func(c w.WaitingCard) bool { return c.ID == id })
 	if i < 0 {
 		t.Fatalf("no card of %s in %d cards", id, len(list.Cards))
 	}
@@ -104,7 +104,7 @@ func TestTaskListCardsAreForWaitingTasksAlone(t *testing.T) {
 		t.Fatalf("%d tasks, %d cards: %s", len(list.Tasks), len(list.Cards), res.Body)
 	}
 	for _, task := range list.Tasks {
-		if has := slices.ContainsFunc(list.Cards, func(c w.TaskCard) bool { return c.ID == task.ID }); has != task.WaitsOnOwner() {
+		if has := slices.ContainsFunc(list.Cards, func(c w.WaitingCard) bool { return c.ID == task.ID }); has != task.WaitsOnOwner() {
 			t.Errorf("%s in %s: card %v", task.ID, task.Phase, has)
 		}
 	}
