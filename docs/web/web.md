@@ -2269,6 +2269,7 @@ Two-column pages (Inbox, Knowledge) switch to one column according to their own 
     If the whole span does not exist, try paths within it (`` `/a.md 和 /b.md` ``, with 和 meaning "and"). URLs, version numbers, and `and/or` do not count. In replies, a backtick-wrapped path links the whole code span; code blocks, existing links, and formulas are untouched.
   - **Check before linking**: message candidates (at most 24) go to `path-presence`; candidates arriving within 60ms are combined by machine + cwd into one `GET /machines/{mid}/stat`. Link file / dir / denied (denied explains permissions on opening); cache presence for 30 minutes, absence for 2 minutes, unanswered requests for 1 minute before retrying.
     Before an answer, with old nodes lacking `stat`, or offline, paths remain plain text. Media / document cards below replies share this cache and do not repeat requests.
+  - **The file's icon** (#25303, #39882): a link to a file or folder that is there has its icon before the first letter, whatever the file is and however the reply names it. Every file link takes its label from one place (`useFileLabel` in `ui/PathLinks.tsx`; a Markdown file's link with its hover preview too). A link the reply writes itself (`[label](path)`) is a link before any answer. Once the reply is finished it asks about its own decoded path, on top of the 24 candidates above, so a name in any script, with a space or without a folder gets its icon as well. Which icon a name gets is one table (`views/session/files/file-kinds.ts`). It is not in the first screen's code and loads with the first file icon drawn: until it is in, and when it cannot load, a file has the plain file icon at the same size, so the text does not move.
   - **The assistant writes paths for this rule** (#5453): its instructions (`server/internal/prompts/assistant/claude_md.md`, and the health space's `health_claude_md.md`) put every path it shows the user in backticks, one path per span with an optional `:line`, a readable name before a file it wants opened, and never in a fenced block, so a path with spaces or Chinese still links.
 - **Local-path Markdown images and file links in chat** (#12288, aligned with iOS #12102; `lib/files.ts`, `ui/Markdown.tsx`, `ui/ReplyImages.tsx`, `ui/reply-images-plugin.ts`): in Agent and Assistant chats with a session machine (`mid`), Markdown images (`![alt](path)`) and file links (`[label](path)`) naming absolute paths (`/…`, `~/…`, Windows drive `C:\…` / `C:/…`) or session `cwd`-relative paths resolve against `cwd`. Local images load inline through authenticated `fileDownloadURL(mid, resolvedPath, cwd, { inline: true })` without triggering the third-party web consent gate, open in the full-screen `ImageViewer` on click for zoom/download, and on load error display a clear failure reason with a manual Retry button (no automatic retry loop, failure state preserved across remounts). Local Markdown file links use the same destinations as discovered paths, including full-screen preview for images and Files with `#L<line>` or `:line[:column]` for code; the suffix is removed before file reads, and the viewer navigates to the line (not the column). Windows file URIs (`file:///C:/workspace/images/example%20image.png`, including encoded backslashes and `localhost`) resolve on the session's node, never the browser's computer. File URIs with a remote authority, a non-drive path, or malformed escaping remain excluded. Unscoped, outward and share-preview Markdown do not enable file URIs. There is no configured local-editor handoff in Web: Cmd/Ctrl-click keeps the tokenless browser file route, including for remote nodes. `http://`, `https://`, `//…`, unsupported `file:` URIs, `data:`, `blob:`, `mailto:`, custom URI schemes, and hub internal routes (`/api/v1/…`) are strictly excluded so third-party `ExternalImageGate` privacy rules and hub attachment images remain unchanged. `lib/turn-images.ts` also recognizes `Path` tool arguments (such as Antigravity `read_file`).
 - **Sheets** (#1310, `session/files/SheetView.tsx`, `lib/sheets.ts`, `lib/sheets.worker.ts`; iOS / Mac #1294): CSV, TSV, xlsx / xlsm / xlsb / xls, ods, numbers open as spreadsheets.
@@ -2833,7 +2834,9 @@ lightweight `web/src/lib/labs-catalog.ts` and assistant state. The configuration
 
 The selected assistant shares **Keep the sidebar in place**, **New To verify drawer**,
 **Clearer task reviews**, **Code projects**, **Focus on active directions**, **Tabs in task details**,
-**RPG pixel role icons** and the main chat context menu preference across Web and desktop. Older hubs omit the fields and Web keeps
+**RPG pixel role icons**, the main chat context menu preference, **Topics inside topics**, **Right-hand workspace**,
+**Refined chat status line & session insights** and **Menu for selected words** across Web and desktop.
+Older hubs omit the fields and Web keeps
 the browser's existing choices. An upgraded hub sends null until a choice is saved. Web honors an existing browser
 opt-in until the hub stores an explicit value, which then takes precedence. The Code projects lens selection stays local.
 
@@ -2865,8 +2868,8 @@ runs in a lane outside the nodes, a label sits on one line beside its own edge, 
 labels). Graduation or removal of the rest is tracked in #30400. The plan (#36568): check #30400's exit conditions on
 2026-12-26 and, if they hold, make the rest the default on 2027-01-16, the first date the 30-day beta rule allows.
 
-**Menu for selected words** (#31799, `web/src/lib/labs-selection-menu.ts`) is a browser-local experiment outside the
-seen-tracking catalog, stored under `persona.labs.selection_menu`, off by default. On, a right click on words selected in a
+**Menu for selected words** (#31799, `web/src/lib/labs-selection-menu.ts`) is off by default.
+When enabled, a right click on words selected in a
 chat opens Persona's menu with the floating bar's actions instead of the browser's own, from the next right click (see
 "Comments", "The menu over selected words"); Shift + right click keeps the browser's. Off, the browser's menu is back at
 once and nothing is lost.
@@ -2876,8 +2879,8 @@ in sidebar** under Settings › Appearance › Icons & Navigation (`web/src/lib/
 and stored in this browser. Turning it on lets Main and ordinary chats, including pinned ones, expand to their open tasks and
 Agents, with progress on hover. Turning it off immediately restores the classic sidebar.
 
-**Right-hand workspace** (#30419, `web/src/lib/labs-workspace.ts`) is a browser-local experiment outside the seen-tracking
-catalog, off by default. Turning it on puts the panel beside an Agent or Persona chat under a row of tabs (see "Side
+**Right-hand workspace** (#30419, `web/src/lib/labs-workspace.ts`) is off by default.
+Turning it on puts the panel beside an Agent or Persona chat under a row of tabs (see "Side
 panels"), at once. Turning it off goes back to one panel at a time; nothing open is lost.
 
 **New To verify drawer** (#24095) is off by default.
@@ -2950,9 +2953,8 @@ uniform timeline rail immediately and stops all background model calls with zero
 Older hubs that omit boolean `timeline_highlights` degrade to a read-only row with an update hint. Graduation or
 removal is tracked in #18813.
 
-**Topics inside topics** (`web/src/lib/labs-kb-topic-tree.ts`) is a browser-local trial, off by default: the choice
-lives in this browser's storage (`persona.labs.kb_topic_tree`, `web/src/lib/labs.ts`), as the sidebar's keep-place lab
-does, and another browser or device keeps its own. On, the knowledge map's Topics view reads the topic list with
+**Topics inside topics** (`web/src/lib/labs-kb-topic-tree.ts`) is off by default.
+When enabled, the knowledge map's Topics view reads the topic list with
 `?groups=1`, which adds the groups above the listed topics (a group is a topic with no points of its own; the plain
 list, which every other client reads, still holds only topics with points), and draws each topic under the topic named
 by its row's string `parent`, at any depth, with stable node ids (`buildTopicTreeMap` in `web/src/lib/kb-map.ts`); a
