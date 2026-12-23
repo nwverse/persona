@@ -103,7 +103,7 @@ func (a *AutoReview) viewInput(todoID string, now time.Time) assistantwire.AutoR
 		WorkerLauncher: a.WorkerLauncher, WorkerModel: a.WorkerModel, SameModelWarning: a.SameModelWarning,
 		ReviewID: assistantwire.AutoReviewID(a.ID), StartedAt: a.StartedAt, DeadlineAt: a.DeadlineAt, Now: now, ReworkStartedAt: a.ReworkStartedAt,
 		Count: a.Count, Blocking: a.Blocking, ReworkRound: a.ReworkRound,
-		Turns: a.Turns, ToolCalls: a.ToolCalls, FailureText: a.Error, DedupJoined: a.DedupJoined,
+		Turns: a.Turns, ToolCalls: a.ToolCalls, FailureText: a.Error, Findings: a.Findings, DedupJoined: a.DedupJoined,
 	}
 }
 
@@ -293,7 +293,7 @@ func (s *Service) runAutoReview(ctx context.Context, todoID string, run AutoRevi
 	// Resolve and validate read-only reviewer (preferring a heterogeneous fallback) BEFORE worktree.snapshot.
 	candidates := codereview.LoadAutoReviewCandidates(ctx, s.models(), s.reviewConfig(ctx))
 	if len(candidates) == 0 {
-		s.endAutoReview(ctx, todoID, run.ID, reviewEnd{failed: whyReviewDisabled, outcome: assistantwire.AutoReviewOutcomeUnavailable})
+		s.endAutoReview(ctx, todoID, run.ID, reviewEnd{failed: codereview.WhyReviewDisabled, outcome: assistantwire.AutoReviewOutcomeUnavailable})
 		return
 	}
 	var workerFallback string
@@ -871,15 +871,31 @@ func (s *Service) runsOfReviewer(ctx context.Context, machine, sid string) []run
 	return out
 }
 
+type turnStartSource struct{ machine, session string }
+type turnStartSourceKey struct{}
+
+func withTurnStartSource(ctx context.Context, machine, session string) context.Context {
+	if machine == "" || session == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, turnStartSourceKey{}, turnStartSource{machine: machine, session: session})
+}
+
+func turnStartSourceFrom(ctx context.Context) turnStartSource {
+	src, _ := ctx.Value(turnStartSourceKey{}).(turnStartSource)
+	return src
+}
+
 // autoReviewWorking: one of supervised task t's agents started a turn: a review running on its last work is moot,
-// and a blocking/failed review sent back as rework is superseded only now that the new work round is confirmed.
+// and a blocking/failed review sent back as rework is superseded only now that the new work round is confirmed by the
+// task's own non-review worker session.
 func (s *Service) autoReviewWorking(ctx context.Context, t Todo) {
 	if v := t.Supervision; v != nil && v.AutoReview != nil {
 		a := v.AutoReview
 		switch {
 		case a.State == autoRunning:
 			s.endAutoReview(ctx, t.ID, a.ID, reviewEnd{cancelled: codereview.WhyAgentWorks})
-		case a.ReworkStartedAt.IsZero() && v.Round > a.Round && (a.State == autoBlocking || a.State == autoFailed):
+		case a.ReworkStartedAt.IsZero() && v.Round > a.Round && (a.State == autoBlocking || a.State == autoFailed) && s.reworkWorkerStarted(ctx, t, a, turnStartSourceFrom(ctx)):
 			id := a.ID
 			_, _, err := s.updateSupervisionGuarded(ctx, t.ID, func(cur Todo) bool { return cur.DoneAt == nil }, func(v *Supervision) bool {
 				if a := v.AutoReview; a != nil && a.ID == id && a.ReworkStartedAt.IsZero() && v.Round > a.Round && (a.State == autoBlocking || a.State == autoFailed) {
@@ -893,6 +909,39 @@ func (s *Service) autoReviewWorking(ctx context.Context, t Todo) {
 			}
 		}
 	}
+}
+
+// reworkWorkerStarted reports whether src is the task's active non-review worker session that carries the
+// review's rework, not the reviewer, an unrelated linked session or a read-only session.
+func (s *Service) reworkWorkerStarted(ctx context.Context, t Todo, a *AutoReview, src turnStartSource) bool {
+	if src.machine == "" || src.session == "" || a == nil {
+		return false
+	}
+	if a.SessionID != "" && src.session == a.SessionID && s.sameMachine(a.MachineID, src.machine) {
+		return false
+	}
+	if a.workerSessionID != "" && (src.session != a.workerSessionID || !s.sameMachine(a.MachineID, src.machine)) {
+		return false
+	}
+	matched, candidates := false, 0
+	for _, ag := range t.Agents {
+		if ag.ReleasedAt != nil || ag.DismissedAt != nil || ag.Source == sourceReview || ag.StartError != "" || ag.SessionID == "" {
+			continue
+		}
+		if a.workerSessionID == "" && a.Cwd != "" && ag.Cwd != "" &&
+			s.taskDirKey(ctx, ag.MachineID)(ag.Cwd) != s.taskDirKey(ctx, a.MachineID)(a.Cwd) {
+			continue
+		}
+		candidates++
+		if ag.SessionID != src.session || !s.sameMachine(ag.MachineID, src.machine) {
+			continue
+		}
+		if c, ok := s.session(ctx, ag.MachineID, ag.SessionID); ok && c.ReadOnlyReason != "" {
+			continue
+		}
+		matched = true
+	}
+	return matched && (a.workerSessionID != "" || candidates == 1)
 }
 
 // ---- the tick ----

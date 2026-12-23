@@ -153,6 +153,33 @@ func (d *DB) ListTodoSupervision(ctx context.Context) ([]TodoSupervisionRow, err
 	return out, rows.Err()
 }
 
+// GetTodoSupervisionTx reads one todo's supervision ledger inside the caller's transaction.
+func GetTodoSupervisionTx(ctx context.Context, tx pgx.Tx, todoID string) (TodoSupervisionRow, bool, error) {
+	var r TodoSupervisionRow
+	var when, auto, waits, ownerWork, criteria []byte
+	err := tx.QueryRow(ctx, `SELECT todo_id, supervisor, done_when, expect_minutes, state, round, reviews, auto_review, waits, owner_work, updated_at, criteria, pending_since, supervisor_source, cardless_told_at, investigation_findings, followed_up_at, resumed_at, quiet_until, quiet_since
+		FROM todo_supervision WHERE todo_id = $1`, todoID).Scan(&r.TodoID, &r.Supervisor, &when, &r.ExpectMinutes, &r.State, &r.Round, &r.Reviews, &auto, &waits, &ownerWork, &r.UpdatedAt, &criteria, &r.PendingSince, &r.SupervisorSource, &r.CardlessToldAt, &r.InvestigationFindings, &r.FollowedUpAt, &r.ResumedAt, &r.QuietUntil, &r.QuietSince)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return TodoSupervisionRow{}, false, nil
+	}
+	if err != nil {
+		return TodoSupervisionRow{}, false, err
+	}
+	if len(auto) > 0 {
+		r.AutoReview = auto
+	}
+	if len(waits) > 0 {
+		r.Waits = waits
+	}
+	if len(ownerWork) > 0 && string(ownerWork) != "[]" {
+		r.OwnerWork = ownerWork
+	}
+	_ = json.Unmarshal(when, &r.DoneWhen)
+	_ = json.Unmarshal(criteria, &r.Criteria)
+	r.Criteria = AlignTodoCriteria(r.DoneWhen, r.Criteria)
+	return r, true, nil
+}
+
 // TodoSupervisionGuard binds an asynchronous update or answer to its observed execution.
 type TodoSupervisionGuard struct {
 	Delivery         *TodoReviewGuard
@@ -323,6 +350,9 @@ type TodoReviewGuard struct {
 	PriorSupervisionAt *time.Time
 	Stage              *TodoReviewStage
 	CheckCompletion    func(TaskBriefRow, json.RawMessage) error
+	// CheckTx re-validates persisted facts (for example an owner decision) inside the close
+	// transaction after the tentative writes; a non-nil error rolls the whole close back.
+	CheckTx func(context.Context, pgx.Tx) error
 	// Pipeline writes the collaboration pipeline row in the same transaction as the task closure and ledger, so a
 	// conflict rolls the whole review back for a retryable result.
 	Pipeline *TodoRolePipelineWrite
@@ -384,6 +414,11 @@ func (d *DB) ReviewTodo(ctx context.Context, id, reason string, accepted bool, a
 		}
 		if closed && notice != nil {
 			if err := insertFeed(ctx, tx, *notice); err != nil {
+				return err
+			}
+		}
+		if expected.CheckTx != nil {
+			if err := expected.CheckTx(ctx, tx); err != nil {
 				return err
 			}
 		}

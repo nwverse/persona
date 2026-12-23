@@ -13,6 +13,12 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 )
 
+func mutateAnswerTodo(e *todoEnv, fn func(*Todo)) {
+	e.s.todos.mu.Lock()
+	defer e.s.todos.mu.Unlock()
+	fn(e.s.todos.todos["task"])
+}
+
 func dismissalAnswerEnv(t *testing.T) (*todoEnv, *memStore, taskReviewDismissal) {
 	t.Helper()
 	at := time.Now().UTC().Add(-time.Hour)
@@ -20,8 +26,8 @@ func dismissalAnswerEnv(t *testing.T) (*todoEnv, *memStore, taskReviewDismissal)
 	e := dismissalEnv(t, st, at, true)
 	feed := &planMemStore{memStore: st}
 	e.s.setStore(func() Store { return feed })
-	e.s.todos.todos["task"].Origin = "conversation"
-	e.s.todos.todos["task"].Agents = []TodoAgent{{MachineID: "server", SessionID: "worker"}}
+	mutateAnswerTodo(e, func(t *Todo) { t.Origin = "conversation" })
+	mutateAnswerTodo(e, func(t *Todo) { t.Agents = []TodoAgent{{MachineID: "server", SessionID: "worker"}} })
 	e.f.sessions["server"] = []proto.Session{{MachineID: "server", SessionID: "worker", Status: proto.StatusIdle}}
 	dismissReview(t, e, at)
 	return e, st, e.s.reviewDismissals.byTodo["task"]
@@ -46,12 +52,12 @@ func TestTaskReviewDismissalInvalidAcceptanceKeepsIt(t *testing.T) {
 				a.Recommend = ""
 			case "reopened":
 				at := a.AskedAt.Add(time.Second)
-				e.s.todos.todos["task"].ReopenedAt = &at
+				mutateAnswerTodo(e, func(t *Todo) { t.ReopenedAt = &at })
 			case "closed":
 				at := time.Now()
-				e.s.todos.todos["task"].DoneAt = &at
+				mutateAnswerTodo(e, func(t *Todo) { t.DoneAt = &at })
 			case "ended review":
-				e.s.todos.todos["task"].Supervision.State = reviewRework
+				mutateAnswerTodo(e, func(t *Todo) { t.Supervision.State = reviewRework })
 			case "ask read failure":
 				e.s.accept.loaded = false
 				st.FailKey(acceptanceKey, errors.New("ask read failed"))
@@ -81,7 +87,7 @@ func TestTaskReviewDismissalInvalidAnswersKeepIt(t *testing.T) {
 				case "stale ask":
 					if entry == "already told" {
 						at := a.AskedAt.Add(time.Second)
-						e.s.todos.todos["task"].ReopenedAt = &at
+						mutateAnswerTodo(e, func(t *Todo) { t.ReopenedAt = &at })
 					} else {
 						asked = a.AskedAt.Add(-time.Second).Format(timeKeyLayout)
 					}
@@ -89,9 +95,9 @@ func TestTaskReviewDismissalInvalidAnswersKeepIt(t *testing.T) {
 					a.AcceptedAt = time.Now()
 				case "closed":
 					at := time.Now()
-					e.s.todos.todos["task"].DoneAt = &at
+					mutateAnswerTodo(e, func(t *Todo) { t.DoneAt = &at })
 				case "ended review":
-					e.s.todos.todos["task"].Supervision.State = reviewRework
+					mutateAnswerTodo(e, func(t *Todo) { t.Supervision.State = reviewRework })
 				}
 				var ok bool
 				var err error

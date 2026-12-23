@@ -708,3 +708,36 @@ func TestLeaderReviewChecksWorkerStructuredCloseout(t *testing.T) {
 		t.Fatalf("disposed leader acceptance did not close worker: row=%+v err=%v", row, err)
 	}
 }
+
+func TestAcceptanceGapInitialCloseoutReadFailureIsRetryable(t *testing.T) {
+	fx := newDispositionFixture(t)
+	fx.setPolicy("autonomous")
+	const c1 = "Ship code fix"
+	fx.seedParentWithReport("todo_parent", "sess_parent", "Ship code fix", []string{c1}, closeoutReport("Missing", "Production validation"))
+	checks := []map[string]any{{"criterion": c1, "met": true, "evidence": "Tests pass"}}
+
+	fx.hub.itemsMu.Lock()
+	fx.hub.itemsErr = errors.New("session.items timeout")
+	fx.hub.itemsMu.Unlock()
+	res := fx.tool("conv1", "task_review", map[string]any{"todo_id": "todo_parent", "verdict": "accepted", "checks": checks, "note": "Done"})
+	if !res.IsError || !strings.Contains(toolResultText(res), "could not be read in full") || !strings.Contains(toolResultText(res), "retry task_review") {
+		t.Fatalf("initial closeout read failure was not refused retryably: %+v", res)
+	}
+	if row, err := fx.store.GetTodo(t.Context(), "todo_parent"); err != nil || row == nil || row.DoneAt != nil {
+		t.Fatalf("unverifiable initial read closed task: row=%+v err=%v", row, err)
+	}
+
+	fx.hub.itemsMu.Lock()
+	fx.hub.itemsErr = nil
+	fx.hub.itemsMu.Unlock()
+	res = fx.tool("conv1", "task_review", map[string]any{
+		"todo_id": "todo_parent", "verdict": "accepted", "checks": checks,
+		"note": "No follow-up: Production validation. Reason: Retired by owner decision.",
+	})
+	if res.IsError {
+		t.Fatalf("retry after initial read failure was refused: %s", toolResultText(res))
+	}
+	if row, err := fx.store.GetTodo(t.Context(), "todo_parent"); err != nil || row == nil || row.DoneAt == nil {
+		t.Fatalf("retried acceptance did not close task: row=%+v err=%v", row, err)
+	}
+}

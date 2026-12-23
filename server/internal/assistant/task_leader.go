@@ -861,7 +861,16 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 	}
 	var stillStopped func() bool
 	reviewFallback := codereview.BudgetLimits(s.reviewConfig(ctx)).MaxDuration
-	leaderDisposition := codereview.NewAcceptDisposition("", "", "", "", "", codereview.WaiverReason(a.AutoReviewWaiver), false)
+	var leaderReviewID assistantwire.AutoReviewID
+	leaderReviewRound, leaderTaskRound := 0, 0
+	if t.Supervision != nil {
+		leaderTaskRound = t.Supervision.Round
+		if ar := t.Supervision.AutoReview; ar != nil {
+			leaderReviewID, leaderReviewRound = assistantwire.AutoReviewID(ar.ID), ar.Round
+		}
+	}
+	leaderDisposition := codereview.NewAcceptDisposition("", "", "", "", "", codereview.WaiverReason(a.AutoReviewWaiver), false).
+		WithReviewTarget(leaderReviewID, leaderReviewRound, leaderTaskRound)
 	if a.Verdict == reviewAccepted {
 		if t.Supervision != nil && t.Supervision.AutoReview != nil {
 			if err := codereview.AcceptQualityRefusal(t.Supervision.AutoReview.viewInput(t.ID, time.Now().UTC()), t.Supervision.AutoReview.Round, t.Supervision.Round, leaderDisposition, reviewFallback); err != nil {
@@ -980,6 +989,9 @@ func (s *Service) leaderReview(ctx context.Context, lead TodoAgent, args json.Ra
 				return false
 			}
 			autoDisposition = codereview.AcceptDispositionRecord(in, v.AutoReview.Round, v.Round, leaderDisposition)
+			if closing != nil {
+				closing.expected.CheckTx = taskapp.AutoReviewAcceptTxCheck("", t.ID, t.CreatedAt, t.ReopenedAt, time.Time{}, string(leaderReviewID), leaderReviewRound, leaderTaskRound)
+			}
 		}
 		if verdict == reviewAccepted && v.ResumedAt != nil && (stillStopped == nil || !stillStopped()) {
 			// Re-read under the serialized write boundary's completionMu (#33827 P1).

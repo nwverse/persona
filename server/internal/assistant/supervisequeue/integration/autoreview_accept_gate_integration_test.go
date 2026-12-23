@@ -155,7 +155,7 @@ func TestAutoReviewAcceptGateRefusesSilentAcceptance(t *testing.T) {
 func TestAutoReviewAcceptGateAllowsExplicitDispositions(t *testing.T) {
 	now := time.Now().UTC()
 	failed := autoReviewSeed(t, "rv_failed", "failed", now.Add(-5*time.Minute), time.Time{}, now.Add(-4*time.Minute), assistantwire.AutoReviewOutcomeTimedOut, "timeout", 0)
-	blocking := autoReviewSeed(t, "rv_blocking", "blocking", now.Add(-5*time.Minute), time.Time{}, now.Add(-4*time.Minute), assistantwire.AutoReviewOutcomeBlocking, "", 0)
+	blocking := autoReviewSeedFindings(t, "rv_blocking", "blocking", now.Add(-5*time.Minute), time.Time{}, now.Add(-4*time.Minute), assistantwire.AutoReviewOutcomeBlocking, "", "P1 auth token refresh race in auth.go", 0)
 	clean := autoReviewSeed(t, "rv_clean", "clean", now.Add(-5*time.Minute), time.Time{}, now.Add(-4*time.Minute), assistantwire.AutoReviewOutcomeClean, "", 0)
 
 	t.Run("failed review with user_check", func(t *testing.T) {
@@ -181,13 +181,13 @@ func TestAutoReviewAcceptGateAllowsExplicitDispositions(t *testing.T) {
 		svc, st, _ := newAutoReviewEnv(t, autoReviewAcceptWorker(now), nil, blocking)
 		st.mu.Lock()
 		st.todos = append(st.todos, db.TodoRow{
-			ID: "todo_ar_follow", Title: "Follow up validation", PartOf: arTodoID, Origin: arMainConv,
+			ID: "todo_ar_follow", Title: "Follow up auth token refresh race", PartOf: arTodoID, Origin: arMainConv,
 			CreatedAt: now, UpdatedAt: now,
 		})
 		st.mu.Unlock()
 		text, isErr := acceptAutoReview(t, svc, map[string]any{
-			"todo_id": arTodoID, "verdict": "accepted", "note": "split remaining validation",
-			"deferred_scope": "Validate production release", "follow_up_todo_id": "todo_ar_follow", "checks": autoReviewAcceptChecks(),
+			"todo_id": arTodoID, "verdict": "accepted", "note": "split remaining review findings",
+			"deferred_scope": "Fix auth token refresh race", "follow_up_todo_id": "todo_ar_follow", "checks": autoReviewAcceptChecks(),
 		})
 		if isErr {
 			t.Fatalf("linked follow-up disposition refused: %s", text)
@@ -384,4 +384,19 @@ func TestAutoReviewAcceptGateReworkUnsentStaysBlockingUntilNewWorkConfirmed(t *t
 			t.Fatalf("confirmed new work round did not supersede old blocking review: %s", text)
 		}
 	})
+}
+
+func autoReviewSeedFindings(t *testing.T, id, state string, started, deadline, ended time.Time, outcome assistantwire.AutoReviewOutcome, errText, findings string, round int) json.RawMessage {
+	t.Helper()
+	raw := autoReviewSeed(t, id, state, started, deadline, ended, outcome, errText, round)
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	doc["findings"] = findings
+	out, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return out
 }

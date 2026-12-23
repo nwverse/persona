@@ -1,0 +1,229 @@
+package integration_test
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/codereview"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/db"
+	"github.com/nwverse/persona/server/internal/proto"
+)
+
+func TestAutoReviewAcceptGateHistoricalUnavailableFailsClosed(t *testing.T) {
+	now := time.Now().UTC()
+	t.Run("historical readonly_unsupported unavailable refused", func(t *testing.T) {
+		raw := autoReviewSeed(t, "rv_unavailable_old", "failed", now.Add(-5*time.Minute), time.Time{}, now.Add(-4*time.Minute),
+			assistantwire.AutoReviewOutcomeUnavailable, "评审员没开起来：launcher does not support enforced read-only reviews", 0) // i18n-ignore: historical persisted error
+		svc, _, _ := newAutoReviewEnv(t, autoReviewAcceptWorker(now), nil, raw)
+		text, failed := acceptAutoReview(t, svc, map[string]any{
+			"todo_id": arTodoID, "verdict": "accepted", "note": "ok", "checks": autoReviewAcceptChecks(),
+		})
+		if !failed || !strings.Contains(text, "independent auto-review is failed") {
+			t.Fatalf("historical unavailable failure was exempted: isErr=%v text=%s", failed, text)
+		}
+	})
+	for _, degradation := range []string{codereview.WhyReviewDisabled, codereview.WhyReviewNotConfigured} {
+		t.Run("explicit degradation exempt", func(t *testing.T) {
+			raw := autoReviewSeed(t, "rv_unavailable_degraded", "failed", now.Add(-5*time.Minute), time.Time{}, now.Add(-4*time.Minute),
+				assistantwire.AutoReviewOutcomeUnavailable, degradation, 0)
+			svc, _, _ := newAutoReviewEnv(t, autoReviewAcceptWorker(now), nil, raw)
+			if text, failed := acceptAutoReview(t, svc, map[string]any{
+				"todo_id": arTodoID, "verdict": "accepted", "note": "ok", "checks": autoReviewAcceptChecks(),
+			}); failed {
+				t.Fatalf("explicit disabled/unconfigured degradation was refused: %s", text)
+			}
+		})
+	}
+}
+
+func TestAutoReviewAcceptGateOwnerDecisionMustBindCurrentReview(t *testing.T) {
+	now := time.Now().UTC()
+	seed := func(t *testing.T, decisions ...db.TodoDecisionRow) (*assistant.Service, *autoReviewStore) {
+		t.Helper()
+		raw := autoReviewSeedFindings(t, "rv_owner_bind", "blocking", now.Add(-5*time.Minute), time.Time{}, now.Add(-4*time.Minute),
+			assistantwire.AutoReviewOutcomeBlocking, "", "P1 auth token refresh race in auth.go", 0)
+		svc, st, _ := newAutoReviewEnv(t, autoReviewAcceptWorker(now), nil, raw)
+		st.mu.Lock()
+		st.decisions = append(st.decisions, decisions...)
+		st.mu.Unlock()
+		return svc, st
+	}
+	card := func(id, choice string, at time.Time) db.TodoDecisionRow {
+		return db.TodoDecisionRow{ID: id, TodoID: arTodoID, Question: "Accept and close?", Choice: choice,
+			Source: db.DecisionCard, SourceMachine: "box", SourceSession: arMainConv, CreatedAt: at}
+	}
+	t.Run("decision predating the review cannot override it", func(t *testing.T) {
+		svc, _ := seed(t, card("dec_before_review", "通过，结项", now.Add(-10*time.Minute)))
+		text, failed := acceptAutoReview(t, svc, map[string]any{
+			"todo_id": arTodoID, "verdict": "accepted", "owner_delivery_decision_id": "dec_before_review",
+			"note": "ok", "checks": autoReviewAcceptChecks(),
+		})
+		if !failed || !strings.Contains(text, "independent auto-review is blocking") {
+			t.Fatalf("decision predating the review bypassed the gate: isErr=%v text=%s", failed, text)
+		}
+	})
+	t.Run("deployment-only decision after the review is not an acceptance override", func(t *testing.T) {
+		svc, _ := seed(t, card("dec_deploy", "确认部署", now.Add(-time.Minute)))
+		text, failed := acceptAutoReview(t, svc, map[string]any{
+			"todo_id": arTodoID, "verdict": "accepted", "owner_delivery_decision_id": "dec_deploy",
+			"note": "ok", "checks": autoReviewAcceptChecks(),
+		})
+		if !failed || !strings.Contains(text, "independent auto-review is blocking") {
+			t.Fatalf("deployment-only decision bypassed the gate: isErr=%v text=%s", failed, text)
+		}
+	})
+	t.Run("close decision after the review is accepted and persisted", func(t *testing.T) {
+		svc, st := seed(t, card("dec_close", "通过，结项", now.Add(-time.Minute)))
+		text, failed := acceptAutoReview(t, svc, map[string]any{
+			"todo_id": arTodoID, "verdict": "accepted", "owner_delivery_decision_id": "dec_close",
+			"note": "ok", "checks": autoReviewAcceptChecks(),
+		})
+		if failed {
+			t.Fatalf("review-bound close decision was refused: %s", text)
+		}
+		wantDisposition(t, st, "owner_decision", "rv_owner_bind", "")
+	})
+}
+
+func TestAutoReviewAcceptGateFollowUpMustCoverReviewFindings(t *testing.T) {
+	now := time.Now().UTC()
+	raw := autoReviewSeedFindings(t, "rv_follow_coverage", "blocking", now.Add(-5*time.Minute), time.Time{}, now.Add(-4*time.Minute),
+		assistantwire.AutoReviewOutcomeBlocking, "", "P1 auth token refresh race in auth.go", 0)
+	svc, st, _ := newAutoReviewEnv(t, autoReviewAcceptWorker(now), nil, raw)
+	st.mu.Lock()
+	st.todos = append(st.todos, db.TodoRow{
+		ID: "todo_ar_follow", Title: "Update README documentation", Notes: "Documentation polish",
+		PartOf: arTodoID, Origin: arMainConv, CreatedAt: now, UpdatedAt: now,
+	})
+	st.mu.Unlock()
+	text, failed := acceptAutoReview(t, svc, map[string]any{
+		"todo_id": arTodoID, "verdict": "accepted", "note": "split to follow-up",
+		"deferred_scope": "Documentation polish", "follow_up_todo_id": "todo_ar_follow", "checks": autoReviewAcceptChecks(),
+	})
+	if !failed || !strings.Contains(text, "do not cover the independent auto-review findings") {
+		t.Fatalf("unrelated follow-up bypassed blocking review: isErr=%v text=%s", failed, text)
+	}
+	if autoReviewTodoDone(st) {
+		t.Fatal("refused unrelated follow-up closed the task")
+	}
+}
+
+func TestAutoReviewAcceptGateOtherSessionDoesNotClearReworkBlock(t *testing.T) {
+	now := time.Now().UTC()
+	doc := map[string]any{
+		"id": "rv_rework_guard", "state": "blocking", "work": now.Add(-10 * time.Minute).Format(time.RFC3339Nano),
+		"round": 0, "rework_round": 1, "machine_id": "box", "cwd": arWorktree, "launcher": "codex", "model": "gpt-5",
+		"started_at": now.Add(-9 * time.Minute), "ended_at": now.Add(-5 * time.Minute),
+		"outcome": assistantwire.AutoReviewOutcomeBlocking, "worker_session_id": arWorkerSess,
+	}
+	raw, err := json.Marshal(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc, st, hub := newAutoReviewEnv(t, autoReviewAcceptWorker(now), nil, raw)
+	st.mu.Lock()
+	for i := range st.supervision {
+		if st.supervision[i].TodoID == arTodoID {
+			st.supervision[i].State = "rework"
+			st.supervision[i].Round = 1
+		}
+	}
+	st.agents = append(st.agents, db.TodoAgentRow{
+		TodoID: arTodoID, MachineID: "box", SessionID: "other-sess", Title: "Other linked session",
+		Cwd: arWorktree, Agent: "claude", LinkedAt: now.Add(-20 * time.Minute),
+	})
+	st.mu.Unlock()
+	hub.mu.Lock()
+	hub.sessions["box"] = append(hub.sessions["box"], proto.Session{
+		SessionID: "other-sess", MachineID: "box", Cwd: arWorktree, Status: proto.StatusIdle, UpdatedAt: now,
+	})
+	hub.mu.Unlock()
+
+	svc.TurnStarted(t.Context(), assistant.SessionRef{MachineID: "box", SessionID: "other-sess"})
+	if ar, ok := st.persistedAutoReview(arTodoID); !ok {
+		t.Fatal("missing persisted auto-review")
+	} else if _, has := ar["rework_started_at"]; has {
+		t.Fatalf("unrelated linked session stamped rework_started_at: %+v", ar)
+	}
+	svc.TurnStarted(t.Context(), assistant.SessionRef{MachineID: "box", SessionID: arWorkerSess})
+	waitAutoReview(t, hub, "worker session stamps rework_started_at", func() bool {
+		ar, ok := st.persistedAutoReview(arTodoID)
+		_, has := ar["rework_started_at"]
+		return ok && has
+	})
+}
+
+func TestAutoReviewAcceptGateCombinedFailureSequence(t *testing.T) {
+	now := time.Now().UTC()
+	raw := autoReviewSeedFindings(t, "rv_combined", "blocking", now.Add(-5*time.Minute), time.Time{}, now.Add(-4*time.Minute),
+		assistantwire.AutoReviewOutcomeBlocking, "", "P1 auth token refresh race in auth.go", 0)
+	svc, st, _ := newAutoReviewEnv(t, autoReviewAcceptWorker(now), nil, raw)
+	card := func(id, choice string, at time.Time) db.TodoDecisionRow {
+		return db.TodoDecisionRow{ID: id, TodoID: arTodoID, Question: "Accept and close?", Choice: choice,
+			Source: db.DecisionCard, SourceMachine: "box", SourceSession: arMainConv, CreatedAt: at}
+	}
+	st.mu.Lock()
+	st.todos = append(st.todos, db.TodoRow{
+		ID: "todo_combined_follow", Title: "Update README documentation", PartOf: arTodoID, Origin: arMainConv,
+		CreatedAt: now, UpdatedAt: now,
+	})
+	st.decisions = append(st.decisions,
+		card("dec_old", "通过，结项", now.Add(-10*time.Minute)),
+		card("dec_deploy", "确认部署", now.Add(-time.Minute)),
+		card("dec_valid", "通过，结项", now.Add(-time.Minute)),
+	)
+	st.mu.Unlock()
+
+	attempts := []struct {
+		name string
+		args map[string]any
+		want string
+	}{
+		{"bare accepted", map[string]any{"todo_id": arTodoID, "verdict": "accepted", "note": "ok", "checks": autoReviewAcceptChecks()}, "independent auto-review is blocking"},
+		{"ordinary reason", map[string]any{"todo_id": arTodoID, "verdict": "accepted", "reason": "Result delivered", "note": "Result delivered", "checks": autoReviewAcceptChecks()}, "independent auto-review is blocking"},
+		{"forged owner decision", map[string]any{"todo_id": arTodoID, "verdict": "accepted", "owner_delivery_decision_id": "dec_forged", "note": "ok", "checks": autoReviewAcceptChecks()}, "independent auto-review is blocking"},
+		{"decision predating review", map[string]any{"todo_id": arTodoID, "verdict": "accepted", "owner_delivery_decision_id": "dec_old", "note": "ok", "checks": autoReviewAcceptChecks()}, "independent auto-review is blocking"},
+		{"deployment-only decision", map[string]any{"todo_id": arTodoID, "verdict": "accepted", "owner_delivery_decision_id": "dec_deploy", "note": "ok", "checks": autoReviewAcceptChecks()}, "independent auto-review is blocking"},
+		{"unrelated follow-up", map[string]any{
+			"todo_id": arTodoID, "verdict": "accepted", "note": "split",
+			"deferred_scope": "Documentation polish", "follow_up_todo_id": "todo_combined_follow", "checks": autoReviewAcceptChecks(),
+		}, "do not cover the independent auto-review findings"},
+	}
+	for _, attempt := range attempts {
+		text, failed := acceptAutoReview(t, svc, attempt.args)
+		if !failed || !strings.Contains(text, attempt.want) {
+			t.Fatalf("%s: expected refusal containing %q, isErr=%v text=%s", attempt.name, attempt.want, failed, text)
+		}
+		if autoReviewTodoDone(st) {
+			t.Fatalf("%s closed the task", attempt.name)
+		}
+		if ar, ok := st.persistedAutoReview(arTodoID); !ok || ar["state"] != "blocking" {
+			t.Fatalf("%s mutated auto-review: %+v", attempt.name, ar)
+		}
+	}
+	if text, failed := acceptAutoReview(t, svc, map[string]any{
+		"todo_id": arTodoID, "verdict": "accepted", "owner_delivery_decision_id": "dec_valid",
+		"note": "owner approved close after review", "checks": autoReviewAcceptChecks(),
+	}); failed {
+		t.Fatalf("valid review-bound owner decision was refused: %s", text)
+	}
+	if !autoReviewTodoDone(st) {
+		t.Fatal("valid owner decision did not close the task")
+	}
+	wantDisposition(t, st, "owner_decision", "rv_combined", "")
+}
+
+func autoReviewTodoDone(st *autoReviewStore) bool {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	for _, row := range st.todos {
+		if row.ID == arTodoID {
+			return row.DoneAt != nil
+		}
+	}
+	return false
+}

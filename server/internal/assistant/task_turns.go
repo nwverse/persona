@@ -1551,7 +1551,9 @@ func deferUnconfirmedListStart(ctx context.Context, s *Service, t Todo, mid, sid
 			_, endedAt, _, hasTimer := s.tasks.settle.Lookup(SessionRef{MachineID: s.canonical(mid), SessionID: sid})
 			k, at, _ := supervisionTimes(cur.Supervision)
 			return heard || s.startBeforeTakenTurn(t.ID, mid, sid, row), hasTimer && !endedAt.Before(deferAt), k, at
-		}, func() { s.cancelTaskSettleTimer(mid, sid) }, func(pctx context.Context) { s.clearDoneProgress(pctx, cur.ID) }, func(pctx context.Context) { s.taskWorks(pctx, cur, row.NativeLoop || row.GoalTurn, false) })
+		}, func() { s.cancelTaskSettleTimer(mid, sid) }, func(pctx context.Context) { s.clearDoneProgress(pctx, cur.ID) }, func(pctx context.Context) {
+			s.taskWorks(withTurnStartSource(pctx, mid, sid), cur, row.NativeLoop || row.GoalTurn, false)
+		})
 }
 func sessionBlocksResumed(ctx context.Context, s *Service, c proto.Session, now time.Time) bool {
 	return taskapp.SessionBlocksResumedRecovery(c, logicalrow.HasPendingInput(&c) || s.queuedFor(c.SessionID) > 0, limitTakenUp(c, now), transientRateLimited(c), s.endHeld(ctx, c.MachineID, c.SessionID))
@@ -1963,7 +1965,7 @@ func startMissedTurn(ctx context.Context, s *Service, id string, nativeLoop bool
 	if b := t.currentRuntimeBlock(); b != nil && b.Closeout {
 		keepWait = b.Agent.MachineID == source.MachineID && b.Agent.SessionID == source.SessionID && b.Since.Equal(source.UpdatedAt)
 	}
-	s.taskWorks(ctx, t, nativeLoop, keepWait, reserved)
+	s.taskWorks(withTurnStartSource(ctx, source.MachineID, source.SessionID), t, nativeLoop, keepWait, reserved)
 	s.tasks.mu.Lock()
 	started := s.tasks.working[id]
 	s.tasks.mu.Unlock()

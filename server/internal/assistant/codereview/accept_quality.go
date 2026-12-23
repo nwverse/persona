@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/assistant/acceptgap"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -18,14 +19,23 @@ type AcceptDisposition struct {
 	outcome               string
 	followUpID            string
 	deferredScope         string
+	followUpTitle         string
+	followUpNotes         string
+	followUpCriteria      []string
 	coveredByID           string
+	coveredByTitle        string
+	coveredByNotes        string
 	verifiedOwnerDecision string
 	waiverReason          string
 	userCheck             bool
+	targetBound           bool
+	targetReviewID        assistantwire.AutoReviewID
+	targetReviewRound     int
+	targetTaskRound       int
 }
 
 // NewAcceptDisposition builds the structured disposition checked against independent auto-review state.
-// verifiedOwnerDecision must be an owner decision the caller already verified for this task; pass "" otherwise.
+// verifiedOwnerDecision must be an owner decision the caller already verified for this task and review; pass "" otherwise.
 func NewAcceptDisposition(outcome, followUpID, deferredScope, coveredByID, verifiedOwnerDecision, waiverReason string, userCheck bool) AcceptDisposition {
 	return AcceptDisposition{
 		outcome:               strings.TrimSpace(outcome),
@@ -36,6 +46,26 @@ func NewAcceptDisposition(outcome, followUpID, deferredScope, coveredByID, verif
 		waiverReason:          strings.TrimSpace(waiverReason),
 		userCheck:             userCheck,
 	}
+}
+
+// WithReviewTarget binds the disposition to the independent auto-review run and rounds observed at pre-check.
+func (d AcceptDisposition) WithReviewTarget(reviewID assistantwire.AutoReviewID, reviewRound, taskRound int) AcceptDisposition {
+	d.targetBound, d.targetReviewID, d.targetReviewRound, d.targetTaskRound = true, reviewID, reviewRound, taskRound
+	return d
+}
+
+// WithFollowUp attaches the linked follow-up's latest text so a blocking/failed review disposition is
+// checked against the review's findings at the write boundary.
+func (d AcceptDisposition) WithFollowUp(title, notes string, criteria ...string) AcceptDisposition {
+	d.followUpTitle, d.followUpNotes, d.followUpCriteria = title, notes, append([]string(nil), criteria...)
+	return d
+}
+
+// WithCoveredBy attaches the covered-by task's latest text so a blocking/failed review disposition is
+// checked against the review's findings at the write boundary.
+func (d AcceptDisposition) WithCoveredBy(title, notes string) AcceptDisposition {
+	d.coveredByTitle, d.coveredByNotes = title, notes
+	return d
 }
 
 func (d AcceptDisposition) cannot() bool { return d.outcome == "cannot" }
@@ -73,6 +103,22 @@ func (d AcceptDisposition) WaiverReason() string { return d.waiverReason }
 
 // OwnerDecisionID is the caller-verified owner decision authorizing acceptance, empty when none was given.
 func (d AcceptDisposition) OwnerDecisionID() string { return d.verifiedOwnerDecision }
+
+// TargetReviewID is the independent auto-review id the disposition was verified against, empty when unbound.
+func (d AcceptDisposition) TargetReviewID() assistantwire.AutoReviewID {
+	if !d.targetBound {
+		return ""
+	}
+	return d.targetReviewID
+}
+
+// TargetTaskRound is the task round the disposition was verified against, zero when unbound.
+func (d AcceptDisposition) TargetTaskRound() int {
+	if !d.targetBound {
+		return 0
+	}
+	return d.targetTaskRound
+}
 
 // NormalizeAutoReviewWaiver trims and validates the structured auto-review waiver argument.
 func NormalizeAutoReviewWaiver(verdict string, w *assistantwire.AutoReviewWaiver) error {
@@ -118,12 +164,13 @@ func acceptReviewBlocking(in assistantwire.AutoReviewViewInput) bool {
 }
 
 func acceptReviewFailed(in assistantwire.AutoReviewViewInput) bool {
-	if in.Outcome == assistantwire.AutoReviewOutcomeUnavailable {
+	if IsDisabledDegradation(in.FailureText) {
 		return false
 	}
 	switch in.Outcome {
 	case assistantwire.AutoReviewOutcomeFailed, assistantwire.AutoReviewOutcomeTimedOut,
-		assistantwire.AutoReviewOutcomeBudgetExceeded, assistantwire.AutoReviewOutcomePermissionBlocked:
+		assistantwire.AutoReviewOutcomeBudgetExceeded, assistantwire.AutoReviewOutcomePermissionBlocked,
+		assistantwire.AutoReviewOutcomeUnavailable:
 		return true
 	}
 	return in.RunState == assistantwire.AutoReviewRunStateFailed
@@ -146,6 +193,29 @@ func AcceptQualityGateApplies(in assistantwire.AutoReviewViewInput, reviewRound,
 	return !acceptReviewStale(in, reviewRound, currentRound) && (acceptReviewBlocking(in) || acceptReviewFailed(in))
 }
 
+func (d AcceptDisposition) reviewTargetChanged(in assistantwire.AutoReviewViewInput, reviewRound, currentRound int) bool {
+	if !d.targetBound {
+		return false
+	}
+	return d.targetReviewID != in.ReviewID || d.targetReviewRound != reviewRound || d.targetTaskRound != currentRound
+}
+
+func reviewDispositionCoverage(in assistantwire.AutoReviewViewInput, d AcceptDisposition) error {
+	if d.cannot() || d.userCheck || d.verifiedOwnerDecision != "" || d.waiverReason != "" {
+		return nil
+	}
+	if d.linkedFollowUp() {
+		if !acceptgap.ReviewCovered(d.deferredScope, d.followUpID, d.followUpTitle, d.followUpNotes, d.followUpCriteria, in.Findings, in.FailureText) {
+			return fmt.Errorf("cannot accept task %s: linked follow-up %s and deferred_scope do not cover the independent auto-review findings: name the review findings in the follow-up and deferred_scope, or use user_check, a verified owner decision, or an explicit auto_review_waiver", in.TodoID, d.followUpID)
+		}
+		return nil
+	}
+	if d.coveredByID != "" && !acceptgap.ReviewCovered("", d.coveredByID, d.coveredByTitle, d.coveredByNotes, nil, in.Findings, in.FailureText) {
+		return fmt.Errorf("cannot accept task %s: covered_by_todo_id %s does not cover the independent auto-review findings: name the task carrying the review findings, or use user_check, a verified owner decision, or an explicit auto_review_waiver", in.TodoID, d.coveredByID)
+	}
+	return nil
+}
+
 // AcceptQualityRefusal refuses a bare task_review(accepted) that would silently close or cancel
 // a started running independent auto-review (StartedAt non-zero), or silently accept a
 // current-round blocking or failed auto-review without an explicit structured disposition.
@@ -153,6 +223,12 @@ func AcceptQualityGateApplies(in assistantwire.AutoReviewViewInput, reviewRound,
 // is old only when a confirmed new work round started after it (ReworkStartedAt set), not
 // merely because the ledger round was bumped before the rework was sent or when sending failed.
 func AcceptQualityRefusal(in assistantwire.AutoReviewViewInput, reviewRound, currentRound int, d AcceptDisposition, fallbackTimeout time.Duration) error {
+	if d.reviewTargetChanged(in, reviewRound, currentRound) {
+		return fmt.Errorf(
+			"the independent auto-review for task %s changed while accepting (expected %s round %d/%d, found %s round %d/%d): nothing was written, retry task_review",
+			in.TodoID, d.targetReviewID, d.targetReviewRound, d.targetTaskRound, in.ReviewID, reviewRound, currentRound,
+		)
+	}
 	if in.RunState == "" && in.Outcome == "" || in.StartedAt.IsZero() {
 		return nil
 	}
@@ -173,12 +249,15 @@ func AcceptQualityRefusal(in assistantwire.AutoReviewViewInput, reviewRound, cur
 			in.TodoID, reviewer, elapsed, deadline.UTC().Format(time.RFC3339),
 		)
 	}
-	if acceptReviewStale(in, reviewRound, currentRound) || d.structuredDisposition() {
+	if acceptReviewStale(in, reviewRound, currentRound) {
 		return nil
 	}
 	blocking, failed := acceptReviewBlocking(in), acceptReviewFailed(in)
 	if !blocking && !failed {
 		return nil
+	}
+	if d.structuredDisposition() {
+		return reviewDispositionCoverage(in, d)
 	}
 	state := "failed"
 	if blocking {
@@ -187,8 +266,8 @@ func AcceptQualityRefusal(in assistantwire.AutoReviewViewInput, reviewRound, cur
 	return fmt.Errorf(
 		"cannot accept task %s while the current round's independent auto-review is %s (state=%s, outcome=%s): "+
 			"review it again, send the work back with rework, escalate needs_user, request owner verification (user_check=true), "+
-			"defer to a linked follow-up with deferred_scope and follow_up_todo_id, name an open covered_by_todo_id, "+
-			"name a verified owner decision, or record an explicit structured auto_review_waiver reason explaining acceptance",
+			"defer to a linked follow-up with deferred_scope and follow_up_todo_id that covers the review findings, "+
+			"name an open covered_by_todo_id that covers them, name a verified owner decision, or record an explicit structured auto_review_waiver reason explaining acceptance",
 		in.TodoID, state, in.RunState, in.Outcome,
 	)
 }

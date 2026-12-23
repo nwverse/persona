@@ -190,15 +190,12 @@ func TestP0D1AutonomousReversibleNeedsUserDoesNotPushRealTime(t *testing.T) {
 
 func TestP0D1DriftCheckDoesNotFireOnSingleRoundIdleSilence(t *testing.T) {
 	now := time.Now().UTC()
-	for _, tc := range []struct {
-		round int
-		want  bool
-	}{{1, false}, {2, true}} {
+	for round, want := range map[int]bool{1: false, 2: true} {
 		todo := Todo{ID: "todo_idle", CreatedAt: now.Add(-10 * time.Minute), StageKind: "code",
-			Supervision: &Supervision{Supervisor: "lead1", State: reviewRework, Round: tc.round}}
+			Supervision: &Supervision{Supervisor: "lead1", State: reviewRework, Round: round}}
 		ok, reason := shouldTriggerDriftCheck(todo, nil, superviseSignal{Todo: todo.ID, Kind: sigIdle}, now)
-		if ok != tc.want || ok && reason != "repeated_incomplete_stop" {
-			t.Fatalf("round %d: got (%v, %q), want repeated_incomplete_stop=%v", tc.round, ok, reason, tc.want)
+		if ok != want || ok && reason != "repeated_incomplete_stop" {
+			t.Fatalf("round %d: got (%v, %q), want repeated_incomplete_stop=%v", round, ok, reason, want)
 		}
 	}
 }

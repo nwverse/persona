@@ -93,10 +93,11 @@ func RefusalError(source string, checkIndex int, gapText, gapCriterion string) e
 	return fmt.Errorf("bare accepted refused: outstanding acceptance gap (%s) %q. Use rework, needs_user, deferred_scope naming the criterion or the linked follow-up's title/scope with an open linked follow_up_todo_id, or record No follow-up: <exact gap>. <reason> in note.%s nothing was written", location, textfmt.Clip(gapText, 300), criterionHint)
 }
 
-// UnverifiableCloseoutError refuses acceptance when an attributed final report was clipped and
-// its full text could not be read; nothing was written, so the caller may retry the acceptance.
+// UnverifiableCloseoutError refuses acceptance when an attributed final report could not be read
+// in full (its page read failed or a clipped item could not be re-fetched); nothing was written,
+// so the caller may retry the acceptance.
 func UnverifiableCloseoutError(todoID string) error {
-	return fmt.Errorf("task %s: its final Closeout report is clipped and could not be read in full; nothing was written, retry task_review once its computer answers", todoID)
+	return fmt.Errorf("task %s: its final Closeout report could not be read in full; nothing was written, retry task_review once its computer answers", todoID)
 }
 
 // StableCriterion only adopts a criterion from the current ledger. A caller cannot make arbitrary evidence easier to

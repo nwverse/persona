@@ -169,6 +169,7 @@ type AutoReviewViewInput struct {
 	Turns            int
 	ToolCalls        int
 	FailureText      string
+	Findings         string
 	DedupJoined      bool
 	// ReworkStartedAt is when the worker actually began a new work round after this review's rework.
 	ReworkStartedAt time.Time

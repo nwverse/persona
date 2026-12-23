@@ -51,12 +51,15 @@ func (s *Service) acceptedGapError(ctx context.Context, t Todo, checks []assista
 func (s *Service) acceptanceCloseoutGaps(ctx context.Context, t Todo) ([]acceptgap.Gap, error) {
 	var gaps []acceptgap.Gap
 	for _, agent := range t.Agents {
-		if agent.ReleasedAt != nil || agent.DismissedAt != nil {
+		if agent.ReleasedAt != nil || agent.DismissedAt != nil || agent.Source == sourceReview || agent.SessionID == "" {
 			continue
 		}
 		readCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-		items, _, clipped, attributed := s.attributedTaskTurn(readCtx, t, agent)
+		items, _, clipped, attributed, readFailed := s.attributedTaskTurn(readCtx, t, agent)
 		cancel()
+		if readFailed {
+			return nil, acceptgap.UnverifiableCloseoutError(t.ID)
+		}
 		if !attributed {
 			continue
 		}

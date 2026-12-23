@@ -14,7 +14,6 @@ import (
 	"github.com/nwverse/persona/server/internal/closeout"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/proto"
-	"github.com/nwverse/persona/server/internal/textfmt"
 )
 
 // A PR an agent names by number alone (#7921): "PR #7350", or "pushed to #7350" in a reply that speaks of a PR. prLink
@@ -24,13 +23,12 @@ import (
 // the agent's working copy (its repository root on that computer) pushes to. Anything ambiguous records nothing.
 
 var (
-	prNumbered            = lazyre.New(`(?i)\b(?:PR|pull request)\s*#(\d+)\b`) // i18n-ignore: match what the agent wrote
-	prBareRef             = lazyre.New(`(?:^|[^\w/&#])#(\d+)\b`)
-	prWords               = lazyre.New(`(?i)\bPRs?\b|pull requests?`) // i18n-ignore: match what the agent wrote
-	githubRepoLink        = lazyre.New(`https://github\.com/([\w.-]+/[\w.-]+)/(?:pull|issues)/\d+`)
-	closeoutApplicability = lazyre.New(`\b(merged|deployed)\s*=\s*"([^"]*)"`)
-	closeoutPRLine        = lazyre.New(`(?im)^[\t *-]*artifact\s*[:\x{ff1a}]\s*pr(?:\s|:|$)`)
-	replyPRNumber         = lazyre.New(`(?i)(?:^|[^\w/&#])(?:(build[ \t]*)|([\w.-]+/[\w.-]+))?#(\d+)\b`)
+	prNumbered     = lazyre.New(`(?i)\b(?:PR|pull request)\s*#(\d+)\b`) // i18n-ignore: match what the agent wrote
+	prBareRef      = lazyre.New(`(?:^|[^\w/&#])#(\d+)\b`)
+	prWords        = lazyre.New(`(?i)\bPRs?\b|pull requests?`) // i18n-ignore: match what the agent wrote
+	githubRepoLink = lazyre.New(`https://github\.com/([\w.-]+/[\w.-]+)/(?:pull|issues)/\d+`)
+	closeoutPRLine = lazyre.New(`(?im)^[\t *-]*artifact\s*[:\x{ff1a}]\s*pr(?:\s|:|$)`)
+	replyPRNumber  = lazyre.New(`(?i)(?:^|[^\w/&#])(?:(build[ \t]*)|([\w.-]+/[\w.-]+))?#(\d+)\b`)
 )
 
 // repoRootsKey keeps, per computer and repository root, the GitHub repository its agents' PRs went to.
@@ -154,30 +152,6 @@ func (s *Service) ownedReplyPR(ctx context.Context, t Todo, machine, session, te
 	return t.PRURL
 }
 
-// closeoutExplicitlyNA distinguishes an explicit n/a from absent, repeated, or unrecognized facts.
-func closeoutExplicitlyNA(block string) bool {
-	if report, ok := textfmt.FinalWorkReport(block); ok {
-		return report.Merged == "n/a" && report.Deployed == "n/a"
-	}
-	end := strings.IndexByte(block, '>')
-	if end < 0 {
-		return false
-	}
-	mergedNA, deployedNA := false, false
-	attrs := closeoutApplicability.FindAllStringSubmatch(block[:end], -1)
-	if len(attrs) != 2 {
-		return false
-	}
-	for _, a := range attrs {
-		if a[1] == "merged" {
-			mergedNA = strings.EqualFold(a[2], "n/a")
-		} else {
-			deployedNA = strings.EqualFold(a[2], "n/a")
-		}
-	}
-	return mergedNA && deployedNA
-}
-
 // githubRepoIn is the one GitHub repository ("owner/repo") the texts link an issue or PR of; "" for none or several.
 func githubRepoIn(texts ...string) string {
 	repo := ""
@@ -259,10 +233,10 @@ func (s *Service) numberedPRPreferred(ctx context.Context, t Todo, machine, sess
 // (the supervised agent's own final report). clipped reports a paged preview whose
 // full item must be re-fetched with taskAnswer; attribution still holds for it,
 // unlike a pre-link reply. Callers that cannot re-fetch stay conservative on clipped.
-func (s *Service) attributedTaskTurn(ctx context.Context, t Todo, a TodoAgent) (items []proto.Item, replyAt time.Time, clipped bool, ok bool) {
+func (s *Service) attributedTaskTurn(ctx context.Context, t Todo, a TodoAgent) (items []proto.Item, replyAt time.Time, clipped bool, ok bool, readFailed bool) {
 	items, readOK := s.lastTurnItems(ctx, a.MachineID, a.SessionID)
 	if !readOK {
-		return nil, time.Time{}, false, false
+		return nil, time.Time{}, false, false, true
 	}
 	_, items = splitLastTurn(items)
 	for j := len(items) - 1; j >= 0; j-- {
@@ -270,7 +244,7 @@ func (s *Service) attributedTaskTurn(ctx context.Context, t Todo, a TodoAgent) (
 			replyAt = it.TS
 			clipped = it.FullSize > 0
 			if !it.TS.IsZero() && it.TS.Before(a.LinkedAt) {
-				return items, replyAt, clipped, false
+				return items, replyAt, clipped, false, false
 			}
 			break
 		}
@@ -278,9 +252,9 @@ func (s *Service) attributedTaskTurn(ctx context.Context, t Todo, a TodoAgent) (
 	from, source := taskTurnSource(t, items)
 	ask, _ := turnread.Exchange(items)
 	if source != "" || from == "" && ask != "" && !taskapp.SameTaskRequest(ask, t.Notes) {
-		return items, replyAt, clipped, false
+		return items, replyAt, clipped, false, false
 	}
-	return items, replyAt, clipped, true
+	return items, replyAt, clipped, true, false
 }
 
 // reportedTaskPR reads explicit delivery artifacts hidden by clipped session previews. noPR is true only when
@@ -297,7 +271,7 @@ func (s *Service) reportedTaskPR(ctx context.Context, t Todo, current string) (p
 			continue
 		}
 		active++
-		items, replyAt, clipped, ok := s.attributedTaskTurn(ctx, t, a)
+		items, replyAt, clipped, ok, _ := s.attributedTaskTurn(ctx, t, a)
 		if !ok || clipped {
 			// A clipped preview cannot prove or disprove an explicit PR artifact;
 			// stay conservative exactly as before attribution was extracted.
@@ -333,7 +307,7 @@ func (s *Service) reportedTaskPR(ctx context.Context, t Todo, current string) (p
 				hasPR = hasPR || a.Kind == "pr"
 			}
 			noPR = noPR && !hasPR && len(artifacts) > 0 && c.Status == proto.CloseoutDone &&
-				c.Merged == "" && c.Deployed == "" && closeoutExplicitlyNA(block)
+				c.Merged == "" && c.Deployed == "" && closeout.ExplicitlyNA(block)
 			continue
 		}
 		noPR = false

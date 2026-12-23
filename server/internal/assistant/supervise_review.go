@@ -310,8 +310,8 @@ func readTaskReviewArgs(ctx context.Context, args json.RawMessage, modelLed bool
 		recommendedHasFollowUp: recommendedHasFollowUp}, nil
 }
 
-func (s *Service) verifiedOwnerAcceptanceDecision(ctx context.Context, t Todo, id string) string {
-	if id == "" || !taskapp.ValidOwnerDeliveryWaiver(ctx, s.todoDB(), id, t.ID, t.CreatedAt, t.ReopenedAt) {
+func (s *Service) verifiedOwnerAutoReviewDecision(ctx context.Context, t Todo, id string, reviewStartedAt time.Time) string {
+	if id == "" || reviewStartedAt.IsZero() || !taskapp.ValidOwnerAutoReviewOverrideDecision(ctx, s.todoDB(), id, t.ID, t.CreatedAt, t.ReopenedAt, reviewStartedAt) {
 		return ""
 	}
 	return id
@@ -577,15 +577,36 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 	var stillStopped func() bool
 	reviewFallback := codereview.BudgetLimits(s.reviewConfig(ctx)).MaxDuration
 	ownerDecisionID := ""
-	acceptDisposition := func(ownerDecision string) codereview.AcceptDisposition {
-		return codereview.NewAcceptDisposition(a.Outcome, a.FollowUpTodoID, a.DeferredScope, a.CoveredByTodoID, ownerDecision, codereview.WaiverReason(a.AutoReviewWaiver), a.UserCheck)
+	var autoTargetReviewID assistantwire.AutoReviewID
+	autoTargetReviewRound, autoTargetTaskRound := 0, 0
+	var autoTargetReviewStartedAt time.Time
+	if t.Supervision != nil {
+		autoTargetTaskRound = t.Supervision.Round
+		if ar := t.Supervision.AutoReview; ar != nil {
+			autoTargetReviewID, autoTargetReviewRound, autoTargetReviewStartedAt = assistantwire.AutoReviewID(ar.ID), ar.Round, ar.StartedAt
+		}
 	}
-	if verdict == reviewAccepted {
-		ownerDecisionID = s.verifiedOwnerAcceptanceDecision(ctx, t, a.OwnerDeliveryDecisionID)
-		if t.Supervision != nil && t.Supervision.AutoReview != nil {
-			if err := codereview.AcceptQualityRefusal(t.Supervision.AutoReview.viewInput(t.ID, time.Now().UTC()), t.Supervision.AutoReview.Round, t.Supervision.Round, acceptDisposition(ownerDecisionID), reviewFallback); err != nil {
-				return "", err
+	acceptDisposition := func(ownerDecision string) codereview.AcceptDisposition {
+		d := codereview.NewAcceptDisposition(a.Outcome, a.FollowUpTodoID, a.DeferredScope, a.CoveredByTodoID, ownerDecision, codereview.WaiverReason(a.AutoReviewWaiver), a.UserCheck).
+			WithReviewTarget(autoTargetReviewID, autoTargetReviewRound, autoTargetTaskRound)
+		if a.FollowUpTodoID != "" {
+			followUp, _ := s.todoNow(a.FollowUpTodoID)
+			var criteria []string
+			if followUp.Supervision != nil {
+				criteria = followUp.Supervision.DoneWhen
 			}
+			d = d.WithFollowUp(followUp.Title, followUp.Notes, criteria...)
+		}
+		if coverReg.targetID != "" {
+			target, _ := s.todoNow(coverReg.targetID)
+			d = d.WithCoveredBy(target.Title, target.Notes)
+		}
+		return d
+	}
+	if verdict == reviewAccepted && t.Supervision != nil && t.Supervision.AutoReview != nil {
+		ownerDecisionID = s.verifiedOwnerAutoReviewDecision(ctx, t, a.OwnerDeliveryDecisionID, autoTargetReviewStartedAt)
+		if err := codereview.AcceptQualityRefusal(t.Supervision.AutoReview.viewInput(t.ID, time.Now().UTC()), t.Supervision.AutoReview.Round, t.Supervision.Round, acceptDisposition(ownerDecisionID), reviewFallback); err != nil {
+			return "", err
 		}
 	}
 	if verdict == reviewAccepted {
@@ -892,8 +913,8 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 		if structuredDrop || selectorsResolved || a.FollowUpTodoID != "" || coverReg.targetID != "" || verdict == reviewParked || verdict == reviewAccepted || verdict == reviewCancelled {
 			guard = func(cur Todo) bool {
 				curOpen = cur.DoneAt == nil
-				if verdict == reviewAccepted && a.OwnerDeliveryDecisionID != "" {
-					ownerDecisionID = s.verifiedOwnerAcceptanceDecision(ctx, cur, a.OwnerDeliveryDecisionID)
+				if verdict == reviewAccepted && a.OwnerDeliveryDecisionID != "" && cur.Supervision != nil && cur.Supervision.AutoReview != nil {
+					ownerDecisionID = s.verifiedOwnerAutoReviewDecision(ctx, cur, a.OwnerDeliveryDecisionID, cur.Supervision.AutoReview.StartedAt)
 				}
 				if structuredDrop {
 					if findingErr = validateFindingDropOptions(cur, decision.Options, time.Time{}); findingErr != nil {
@@ -1020,6 +1041,9 @@ func (s *Service) toolTaskReview(ctx context.Context, self string, args json.Raw
 					return false
 				}
 				autoDisposition = codereview.AcceptDispositionRecord(in, v.AutoReview.Round, v.Round, disposition)
+				if closing != nil {
+					closing.expected.CheckTx = taskapp.AutoReviewAcceptTxCheck(ownerDecisionID, t.ID, t.CreatedAt, t.ReopenedAt, autoTargetReviewStartedAt, string(autoTargetReviewID), autoTargetReviewRound, autoTargetTaskRound)
+				}
 			}
 			if verdict == reviewAccepted && v.ResumedAt != nil && (stillStopped == nil || !stillStopped()) {
 				// Re-read under the write boundary's completionMu so a turn start

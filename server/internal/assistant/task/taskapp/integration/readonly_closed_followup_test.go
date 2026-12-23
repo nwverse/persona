@@ -20,6 +20,7 @@ type readonlyFollowupHub struct {
 	items      map[string][]proto.Item
 	fullItems  map[string]proto.Item
 	itemErr    error
+	itemsErr   error
 	beforeStop func()
 }
 
@@ -64,7 +65,11 @@ func (h *readonlyFollowupHub) DeviceCall(ctx context.Context, p assistant.Device
 		_ = json.Unmarshal(b, &in)
 		h.itemsMu.Lock()
 		items := append([]proto.Item(nil), h.items[in.SessionID]...)
+		itemsErr := h.itemsErr
 		h.itemsMu.Unlock()
+		if itemsErr != nil {
+			return nil, itemsErr
+		}
 		return json.Marshal(map[string]any{"items": items})
 	}
 	if p.Method == "session.item" {

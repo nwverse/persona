@@ -58,32 +58,138 @@ func TestAcceptQualityRefusalMatrix(t *testing.T) {
 
 	// Current-round blocking and failed reviews require an explicit structured disposition.
 	blocking := view(assistantwire.AutoReviewRunStateBlocking, assistantwire.AutoReviewOutcomeBlocking, start, time.Time{})
+	blocking.Findings = "P1 auth token refresh race in auth.go"
 	failed := view(assistantwire.AutoReviewRunStateFailed, assistantwire.AutoReviewOutcomeTimedOut, start, time.Time{})
+	failed.FailureText = WhyTimeout
 	refuse(t, blocking, 0, 0, empty, "blocking")
 	refuse(t, view(assistantwire.AutoReviewRunStateClean, assistantwire.AutoReviewOutcomeBlocking, start, time.Time{}), 0, 0, empty, "blocking")
 	refuse(t, view(assistantwire.AutoReviewRunStateClean, assistantwire.AutoReviewOutcomeReworkCapReached, start, time.Time{}), 0, 0, empty, "blocking")
 	refuse(t, failed, 0, 0, empty, "failed")
 	refuse(t, view(assistantwire.AutoReviewRunStateFailed, "", start, time.Time{}), 0, 0, empty, "failed")
-	refuse(t, view(assistantwire.AutoReviewRunStateFailed, assistantwire.AutoReviewOutcomeUnavailable, start, time.Time{}), 0, 0, empty, "")
+	refuse(t, view(assistantwire.AutoReviewRunStateFailed, assistantwire.AutoReviewOutcomeUnavailable, start, time.Time{}), 0, 0, empty, "failed")
+	// Historical failed/unavailable records fail closed, but the explicit disabled/unconfigured degradation stays exempt.
+	refuse(t, view(assistantwire.AutoReviewRunStateFailed, assistantwire.AutoReviewOutcomeUnavailable, start, time.Time{}), 0, 0, empty, "failed")
+	for _, degradation := range []string{WhyReviewDisabled, WhyReviewNotConfigured} {
+		exempt := view(assistantwire.AutoReviewRunStateFailed, assistantwire.AutoReviewOutcomeUnavailable, start, time.Time{})
+		exempt.FailureText = degradation
+		refuse(t, exempt, 0, 0, empty, "")
+	}
+	historical := view(assistantwire.AutoReviewRunStateFailed, assistantwire.AutoReviewOutcomeUnavailable, start, time.Time{})
+	historical.FailureText = "评审员没开起来：launcher does not support enforced read-only reviews"
+	refuse(t, historical, 0, 0, empty, "failed")
 	// A round bump alone does not make a blocking review old until new worker work is confirmed.
 	refuse(t, blocking, 1, 0, empty, "blocking")
 	refuse(t, failed, 1, 0, empty, "failed")
 	confirmed := view(assistantwire.AutoReviewRunStateBlocking, assistantwire.AutoReviewOutcomeBlocking, start, start.Add(time.Minute))
+	confirmed.Findings = blocking.Findings
 	refuse(t, confirmed, 1, 0, empty, "")
-	refuse(t, view(assistantwire.AutoReviewRunStateFailed, assistantwire.AutoReviewOutcomeTimedOut, start, start.Add(time.Minute)), 1, 0, empty, "")
+	failedConfirmed := view(assistantwire.AutoReviewRunStateFailed, assistantwire.AutoReviewOutcomeTimedOut, start, start.Add(time.Minute))
+	failedConfirmed.FailureText = failed.FailureText
+	refuse(t, failedConfirmed, 1, 0, empty, "")
 	for _, d := range []AcceptDisposition{
 		NewAcceptDisposition("cannot", "", "", "", "", "", false),
 		NewAcceptDisposition("", "", "", "", "", "", true),
 		NewAcceptDisposition("", "", "", "", "", "manually verified the diff", false),
-		NewAcceptDisposition("", "todo_follow", "remaining validation", "", "", "", false),
 		NewAcceptDisposition("", "", "", "", "dec_owner", "", false),
 	} {
 		refuse(t, blocking, 0, 0, d, "")
 		refuse(t, failed, 0, 0, d, "")
 	}
+	linked := NewAcceptDisposition("", "todo_follow", "Fix auth token refresh race", "", "", "", false).
+		WithFollowUp("Follow up auth token refresh race", "")
+	refuse(t, blocking, 0, 0, linked, "")
 	// A follow-up id or deferred_scope alone is not a linked deferral.
 	refuse(t, failed, 0, 0, NewAcceptDisposition("", "todo_follow", "", "", "", "", false), "failed")
 	refuse(t, failed, 0, 0, NewAcceptDisposition("", "", "remaining validation", "", "", "", false), "failed")
+}
+
+func TestAcceptQualityReviewTargetBinding(t *testing.T) {
+	now := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	view := assistantwire.AutoReviewViewInput{
+		TodoID: wireids.TodoID("t1"), ReviewID: assistantwire.AutoReviewID("rv_current"),
+		RunState: assistantwire.AutoReviewRunStateBlocking, Outcome: assistantwire.AutoReviewOutcomeBlocking,
+		StartedAt: now.Add(-time.Minute), Now: now, Findings: "P1 auth token refresh race in auth.go",
+	}
+	waiver := NewAcceptDisposition("", "", "", "", "", "manually verified the diff", false)
+	bound := waiver.WithReviewTarget("rv_current", 0, 1)
+	if err := AcceptQualityRefusal(view, 0, 1, bound, 30*time.Minute); err != nil {
+		t.Fatalf("bound matching disposition refused: %v", err)
+	}
+	for _, tc := range []struct {
+		name  string
+		d     AcceptDisposition
+		round int
+	}{
+		{"review id changed", waiver.WithReviewTarget("rv_old", 0, 1), 1},
+		{"review round changed", waiver.WithReviewTarget("rv_current", 1, 1), 1},
+		{"task round changed", waiver.WithReviewTarget("rv_current", 0, 0), 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := AcceptQualityRefusal(view, 0, tc.round, tc.d, 30*time.Minute)
+			if err == nil || !strings.Contains(err.Error(), "changed while accepting") || !strings.Contains(err.Error(), "retry task_review") {
+				t.Fatalf("stale bound disposition was not refused retryably: %v", err)
+			}
+		})
+	}
+}
+
+func TestAcceptQualityDispositionCarriersMustCoverReview(t *testing.T) {
+	now := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	view := assistantwire.AutoReviewViewInput{
+		TodoID: wireids.TodoID("t1"), RunState: assistantwire.AutoReviewRunStateBlocking,
+		Outcome: assistantwire.AutoReviewOutcomeBlocking, StartedAt: now.Add(-time.Minute), Now: now,
+		Findings: "P1 auth token refresh race in auth.go",
+	}
+	refused := func(t *testing.T, d AcceptDisposition, want string) {
+		t.Helper()
+		err := AcceptQualityRefusal(view, 0, 0, d, 30*time.Minute)
+		if err == nil || !strings.Contains(err.Error(), want) {
+			t.Fatalf("carrier was not refused with %q: %v", want, err)
+		}
+	}
+	t.Run("unrelated linked follow-up refused", func(t *testing.T) {
+		d := NewAcceptDisposition("", "todo_follow", "Documentation polish", "", "", "", false).
+			WithFollowUp("Update README documentation", "Polish examples")
+		refused(t, d, "do not cover the independent auto-review findings")
+	})
+	t.Run("matching linked follow-up accepted", func(t *testing.T) {
+		d := NewAcceptDisposition("", "todo_follow", "Fix auth token refresh race", "", "", "", false).
+			WithFollowUp("Follow up auth token refresh race", "")
+		if err := AcceptQualityRefusal(view, 0, 0, d, 30*time.Minute); err != nil {
+			t.Fatalf("matching linked follow-up refused: %v", err)
+		}
+	})
+	t.Run("unrelated covered-by refused", func(t *testing.T) {
+		d := NewAcceptDisposition("", "", "", "todo_other", "", "", false).
+			WithCoveredBy("Update README documentation", "Polish examples")
+		refused(t, d, "does not cover the independent auto-review findings")
+	})
+	t.Run("matching covered-by accepted", func(t *testing.T) {
+		d := NewAcceptDisposition("", "", "", "todo_other", "", "", false).
+			WithCoveredBy("Carry auth token refresh race fix", "")
+		if err := AcceptQualityRefusal(view, 0, 0, d, 30*time.Minute); err != nil {
+			t.Fatalf("matching covered-by refused: %v", err)
+		}
+	})
+	t.Run("empty review text fails closed for linked follow-up", func(t *testing.T) {
+		empty := view
+		empty.Findings = ""
+		d := NewAcceptDisposition("", "todo_follow", "Fix auth token refresh race", "", "", "", false).
+			WithFollowUp("Follow up auth token refresh race", "")
+		if err := AcceptQualityRefusal(empty, 0, 0, d, 30*time.Minute); err == nil {
+			t.Fatal("missing review findings must fail closed")
+		}
+	})
+	t.Run("failed review rejects unrelated follow-up", func(t *testing.T) {
+		failed := view
+		failed.RunState, failed.Outcome = assistantwire.AutoReviewRunStateFailed, assistantwire.AutoReviewOutcomeFailed
+		failed.Findings, failed.FailureText = "", "readonly_unsupported: launcher cannot enforce read-only reviews"
+		d := NewAcceptDisposition("", "todo_follow", "Documentation polish", "", "", "", false).
+			WithFollowUp("Update README documentation", "")
+		if err := AcceptQualityRefusal(failed, 0, 0, d, 30*time.Minute); err == nil || !strings.Contains(err.Error(), "do not cover") {
+			t.Fatalf("unrelated failed-review follow-up not refused: %v", err)
+		}
+	})
 }
 
 func TestAcceptQualityGateAppliesAndStructuredKinds(t *testing.T) {

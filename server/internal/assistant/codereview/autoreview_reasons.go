@@ -1,6 +1,8 @@
 package codereview
 
 import (
+	"strings"
+
 	"github.com/nwverse/persona/server/internal/assistantwire"
 )
 
@@ -21,6 +23,7 @@ const (
 	WhyNoReviewer          = "评审员没开起来"                                                                                                                        // i18n-ignore: supervisor prompt
 	WhyBlocked             = "隐藏评审员会话持续卡在无法审批的权限阻塞状态，已提前中止；如使用第三方 Anthropic-compatible 端点，可检查 manager.json 中 agents.review.permission: \"bypassPermissions\"" // i18n-ignore: supervisor prompt
 	WhyAutoDegradedStalled = "隐藏评审员会话在 auto 权限降级后持续阻塞或无输出，已提前中止；可检查 manager.json 中 agents.review.permission: \"bypassPermissions\""                           // i18n-ignore: supervisor prompt
+	WhyReviewDisabled      = "自动代码审查已关闭"                                                                                                                      // i18n-ignore: supervisor prompt
 )
 
 // IsAutoReviewPermissionBlockError reports whether an AutoReview.Error came from the hidden reviewer fast-fail path.
@@ -34,6 +37,13 @@ func IsAutoReviewPermissionBlockError(err string) bool {
 func ResolveStartOutcome(err error) assistantwire.AutoReviewOutcome {
 	_ = err
 	return assistantwire.AutoReviewOutcomeFailed
+}
+
+// IsDisabledDegradation reports whether failureText is the explicit not-enabled / not-configured
+// degradation rather than a failed review attempt persisted as unavailable.
+func IsDisabledDegradation(failureText string) bool {
+	text := strings.TrimSpace(failureText)
+	return text == WhyReviewDisabled || text == WhyReviewNotConfigured
 }
 
 // ClassifyAutoReviewEnd maps a finished automatic review's raw signal fields into its terminal run state,
@@ -54,6 +64,8 @@ func ClassifyAutoReviewEnd(
 		return assistantwire.AutoReviewRunStateSkipped, assistantwire.AutoReviewOutcomeSkipped, "", "", 0, 0
 	case failed != "":
 		switch {
+		case outcome == assistantwire.AutoReviewOutcomeUnavailable && !IsDisabledDegradation(failed):
+			out = assistantwire.AutoReviewOutcomeFailed
 		case outcome != "":
 			out = outcome
 		case failed == WhyTimeout:
@@ -78,4 +90,26 @@ func ClassifyAutoReviewEnd(
 		}
 		return state, out, "", findings, outCount, outBlocking
 	}
+}
+
+// NonCodeOrNoDiffPhase reports whether a task's phase needs no code-diff independent review:
+// skipped or no-change auto-review, a non-code stage/work mode, or a general/PR-less task without
+// a clean code review.
+func NonCodeOrNoDiffPhase(stageKind string, workMode assistantwire.WorkMode, prURL string, hasPRs bool, reviewState, reviewError string) bool {
+	if reviewState == "skipped" || reviewState == "failed" && reviewError == WhyNoChange {
+		return true
+	}
+	if strings.EqualFold(strings.TrimSpace(stageKind), "code") {
+		return false
+	}
+	switch workMode {
+	case assistantwire.WorkModeExecute:
+		return false
+	case assistantwire.WorkModeResearch, assistantwire.WorkModeCoordinate:
+		return true
+	}
+	if strings.EqualFold(strings.TrimSpace(stageKind), "general") {
+		return true
+	}
+	return prURL == "" && !hasPRs && (reviewState == "" || reviewState == "failed" || reviewState == "skipped")
 }
