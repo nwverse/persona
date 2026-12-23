@@ -838,7 +838,7 @@ func (s *Service) startConversationOn(ctx context.Context, p StartParams, main b
 		s.origins.holds.Begin(p.NewSessionID) // a start known not to have reached its computer takes the note back
 		defer func() { s.originRelease(context.WithoutCancel(ctx), p.NewSessionID) }()
 		if err = s.noteOrigin(ctx, p.NewSessionID, convOrigin{MachineID: machine, Origin: p.Origin, Ref: p.OriginRef, Visitor: p.Visitor, DM: p.DMVisitor}); err != nil {
-			return proto.Session{}, err
+			return proto.Session{}, larkxdm.RecordsUnavailable(err)
 		}
 	}
 	// MCP discovery and the first assistant.context can arrive before assistant.send returns its session ID.
@@ -921,7 +921,7 @@ func (s *Service) startConversationOn(ctx context.Context, p StartParams, main b
 		return sess, err
 	}
 	if err = s.noteOrigin(ctx, sess.SessionID, origin); err != nil && p.DMVisitor != "" {
-		return sess, err // a visitor's is noted theirs, or its start fails
+		return sess, larkxdm.RecordsUnavailable(err) // a visitor's is noted theirs, or its start fails
 	}
 	if err = finishProfile(s.canonical(sess.MachineID), sess.SessionID, nil); err != nil {
 		return sess, err

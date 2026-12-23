@@ -265,7 +265,7 @@ func (s *Service) KeepStart(ctx context.Context, root, from, machine, method str
 		which := func(time.Time) int { return k }
 		return "", func(id string) (bool, error) { return s.starts.ownerAnswered(s.host, which, id), nil }, nil
 	} else if p == nil || root == Unsure && from == "" {
-		return "", nil, refused("whose conversation this start is for cannot be told yet (what says so cannot be read); nothing was started, try again shortly")
+		return "", nil, refusedAs(ErrOwnershipUnavailable.Code, "whose conversation this start is for cannot be told yet (what says so cannot be read); nothing was started, try again shortly")
 	}
 	launcher, _ := p["launcher"].(string)
 	kind, _ := p["agent_type"].(string)
@@ -282,19 +282,19 @@ func (s *Service) KeepStart(ctx context.Context, root, from, machine, method str
 	needsBinding := kind != "claude" || ownID || agent == "codex" || launcher == "codex" || agent == "agy"
 	if piLauncher(p) || kind == "pi" || agent == "pi" {
 		if root == Unsure || kind != "pi" || agent != "pi" || !ownID || !piStartRoute(method, launcher) {
-			return "", nil, refused("this Pi route cannot prepare a visitor session safely; nothing was started")
+			return "", nil, refusedAs(codeVisitorUnsupported, "this Pi route cannot prepare a visitor session safely; nothing was started")
 		}
 	} else if needsBinding && !bind && (!codex || root == Unsure) {
 		if root == Unsure {
-			return "", nil, refused("whose conversation this start is for cannot be told yet (what says so cannot be read), and %s "+
+			return "", nil, refusedAs(ErrOwnershipUnavailable.Code, "whose conversation this start is for cannot be told yet (what says so cannot be read), and %s "+
 				"picks its own session id, so it could not be kept before it starts; nothing was started, try again shortly", cmp.Or(launcher, kind))
 		}
-		return "", nil, refused("a visitor's conversations and Agents need a launcher that takes the hub's session id or prepares "+
+		return "", nil, refusedAs(codeVisitorUnsupported, "a visitor's conversations and Agents need a launcher that takes the hub's session id or prepares "+
 			"a safely bound session before its first input; %s picks its own, so nothing was started", cmp.Or(launcher, kind))
 	}
 	known, err := before(ctx, machine)
 	if err != nil {
-		return "", nil, refused("what the hub knows of the sessions on %s cannot be read (%v), so a session a visitor's start makes "+
+		return "", nil, refusedAs(ErrOwnershipUnavailable.Code, "what the hub knows of the sessions on %s cannot be read (%v), so a session a visitor's start makes "+
 			"there could not be told from one already there; nothing was started, try again shortly", machine, err)
 	}
 	if id == "" {
@@ -349,7 +349,7 @@ func (s *Service) KeepStart(ctx context.Context, root, from, machine, method str
 		root = startedFrom + from
 	}
 	if err := s.keepStart(ctx, root, id); err != nil {
-		return "", nil, refused("a visitor's start is kept as theirs before it is made, and it could not be (%v); nothing was started", err)
+		return "", nil, refusedAs(ErrOwnershipUnavailable.Code, "a visitor's start is kept as theirs before it is made, and it could not be (%v); nothing was started", err)
 	}
 	return root, known, nil
 }
@@ -867,8 +867,13 @@ func SessionReusableCheck(archivedDirect, archivedEff, deleted bool, liveErr, mi
 
 // refused is a start this book does not let be made: the request's fault, not its launcher's (startfailure counts a
 // bad_request as the one attempt's).
-func refused(format string, a ...any) error {
-	return &rpc.Error{Code: "bad_request", Message: fmt.Sprintf(format, a...)}
+func refused(format string, a ...any) error { return refusedAs("bad_request", format, a...) }
+
+// codeVisitorUnsupported is also the node's: a visitor's session cannot be had that way (startfailure reads it as refused's).
+const codeVisitorUnsupported = "visitor_unsupported"
+
+func refusedAs(code, format string, a ...any) error {
+	return &rpc.Error{Code: code, Message: fmt.Sprintf(format, a...)}
 }
 
 // startedFrom marks a kept start whose tree could not be told when it was made: the rest is the session it came from.
