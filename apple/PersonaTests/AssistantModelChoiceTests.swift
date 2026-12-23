@@ -399,8 +399,8 @@ struct AssistantModelChoiceTests {
         #expect(AssistantModelChoice.switchNeeded(session: onAccount, target: wrapperA))
         #expect(AssistantModelChoice.switchNeeded(session: onAccount, target: agyTarget))
 
-        // A default on another local command does not move a running conversation, so the sheet shows what it runs on, and
-        // the default can still be picked or followed.
+        // A default on another local command moves a running conversation on a later message if at all, so the sheet shows
+        // what it runs on, and the default can still be picked or followed.
         for (session, runs) in [(agyWrapper, "agy-acct-a"), (agyNameless, "agy")] {
             let defaults = response(launchers: [agyTarget, wrapperA, wrapperB], default: def(launcher: "agy-acct-b", model: nil, effort: nil))
             let shown = AssistantModelChoice.effective(session: session, response: defaults, rule: .assistant)

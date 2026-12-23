@@ -94,8 +94,8 @@ nonisolated enum AssistantModelChoice {
     ) -> Bool {
         if let actual = sessionActualLauncher(session), actual == defaultLauncher { return false }
         if let target = response?.launchers.first(where: { $0.name == defaultLauncher }) {
-            // Another local Antigravity command as the default is not what the conversation runs on yet: the hub moves only
-            // Main chat with its own setting, on its next message, and the others not at all.
+            // Another local Antigravity command as the default is not what the conversation runs on: it stays on its own
+            // command until the hub moves it, on a later message if at all.
             return session.sourceInstanceID == "agy" || switchNeeded(session: session, target: target)
         }
         if let unavailable = response?.unavailable?.first(where: { $0.name == defaultLauncher }) {
