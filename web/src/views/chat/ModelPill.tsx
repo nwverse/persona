@@ -557,6 +557,7 @@ export const AssistantModelPill = memo(function AssistantModelPill({
           chat={chat}
           pendingSwitch={pendingSwitch}
           onSwitchRequested={(target) => setRequest({ source, target })}
+          onSwitchUndone={() => setRequest(undefined)}
           mid={mid}
           defaultMachineId={machineId ?? assistant?.machine_id}
           fixedMachine={fixedMachine}

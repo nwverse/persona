@@ -122,7 +122,7 @@ export function UndeliveredBubble({ mid, sid, m, compacting, work }: { mid: stri
   const [busy, run] = useOnce();
   const failed = m.state === "failed";
   const backgroundBlocked = isBackgroundBlocked(m);
-  const queued = !failed && (m.reason === "queued" || Boolean(m.queued && !m.reason));
+  const queued = !failed && (m.reason === "queued" || m.reason === "switch_pending" || Boolean(m.queued && !m.reason));
   const expired = m.reason === "receipt_expired";
   // a logical input still on its way goes by itself: nothing to delete until it expires
   const canDelete = !(m.reason && !failed);

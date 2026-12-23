@@ -94,7 +94,7 @@ vi.mock("../../lib/assistant-pick", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../lib/assistant-pick")>()),
   dropConversationPick: (...args: unknown[]) => mocks.dropConversationPick(...args),
 }));
-vi.mock("../../lib/conversation-switch-progress", () => ({ followConversationSwitch: mocks.followConversationSwitch }));
+vi.mock("../../lib/conversation-switch-progress", () => ({ followConversationSwitch: async (...args: unknown[]) => mocks.followConversationSwitch(...args) }));
 vi.mock("../../lib/conversation-switch", async (importOriginal) => ({
   ...(await importOriginal<typeof import("../../lib/conversation-switch")>()),
   conversationSwitchState: (...args: unknown[]) => mocks.conversationSwitchState(...args),
@@ -752,7 +752,9 @@ describe("AssistantModelPanel default fallback compatibility", () => {
     mocks.prepareConversationSwitch.mockResolvedValueOnce(request);
     mocks.submitConversationSwitch.mockResolvedValueOnce(undefined);
 
-    await mount({ chat: makeChat({ session }) });
+    const onSwitchUndone = vi.fn();
+    mocks.followConversationSwitch.mockResolvedValueOnce(true);
+    await mount({ chat: makeChat({ session }), onSwitchUndone });
     await flush();
 
     await act(async () => {
@@ -767,6 +769,7 @@ describe("AssistantModelPanel default fallback compatibility", () => {
     expect(mocks.submitConversationSwitch).toHaveBeenCalledWith(session, request);
     expect(mocks.toast).toHaveBeenCalledWith(t("chat-modelpanel.switch_requested", { name: "Codex · GPT Fast" }), undefined);
     expect(mocks.followConversationSwitch).toHaveBeenCalledWith(session, "default-op-1", "Codex · GPT Fast", expect.any(Function));
+    expect(onSwitchUndone).toHaveBeenCalledTimes(1);
     expect(mocks.refreshAssistant).toHaveBeenCalledTimes(1);
     expect(onClose).toHaveBeenCalledTimes(1);
   });
@@ -948,6 +951,7 @@ describe("AssistantModelPanel default fallback compatibility", () => {
     const onPrepareSwitch = vi.fn().mockResolvedValue(request);
     const onSubmitSwitch = vi.fn().mockResolvedValue(undefined);
     const onRefreshAssistant = vi.fn();
+    const notices: unknown[][] = [];
 
     // Hidden when only 1 computer exists (progressive disclosure).
     await mount({
@@ -1004,7 +1008,7 @@ describe("AssistantModelPanel default fallback compatibility", () => {
       onPrepareSwitch,
       onSubmitSwitch,
       onRefreshAssistant,
-      onNotice: vi.fn(),
+      onNotice: (...args) => notices.push(args),
     });
     const select = host.querySelector<HTMLButtonElement>("[data-testid=panel-computer-select]")!;
     expect(select).not.toBeNull();
@@ -1024,6 +1028,8 @@ describe("AssistantModelPanel default fallback compatibility", () => {
       "second-machine",
     );
     expect(onSubmitSwitch).toHaveBeenCalledWith(session, request);
+    // The connection stays, so the notice names the computer.
+    expect(notices).toEqual([[t("chat-modelpanel.switch_requested", { name: "Studio Mac" }), undefined]]);
     expect(onRefreshAssistant).toHaveBeenCalledTimes(1);
     expectNoDefaultSingletons();
   });
@@ -1031,6 +1037,7 @@ describe("AssistantModelPanel default fallback compatibility", () => {
   it.each([true, false])("requires an explicit target account and checks the target catalog before retaining an AGY model (listed=%s)", async listed => {
     const session = makeSession({ agent: "agy", launcher: "agy@work", model: "gemini", model_pick: { launcher: "agy@work", model: "gemini" } });
     const prepare = vi.fn().mockResolvedValue({ operation_id: "move" });
+    const onNotice = vi.fn();
     const accounts = [{ name: "agy@work", agent: "agy", assistant: true }];
     mocks.api.mockImplementation(async (path: string) => path.includes("/models")
       ? { agent: "agy", models: [{ id: listed ? "gemini" : "alternative" }] }
@@ -1041,7 +1048,7 @@ describe("AssistantModelPanel default fallback compatibility", () => {
       setup: { provider: "agy@work", model: "gemini", source: "own" },
       supervisionRequired: false, quotas: {}, getLatestSession: () => session,
       machines: [{ id: "example-machine", name: "Main Mac", online: true }, { id: "second-machine", name: "Studio Mac", online: true }],
-      onPrepareSwitch: prepare, onSubmitSwitch: vi.fn(), onRefreshAssistant: vi.fn(), onNotice: vi.fn(),
+      onPrepareSwitch: prepare, onSubmitSwitch: vi.fn(), onRefreshAssistant: vi.fn(), onNotice,
     });
     await chooseComputer(host.querySelector<HTMLButtonElement>("[data-testid=panel-computer-select]")!, "Studio Mac");
     const submit = () => dialogButton(t("chat-modelpanel.switch_confirm"));
@@ -1058,6 +1065,8 @@ describe("AssistantModelPanel default fallback compatibility", () => {
     if (!listed) await choose("[data-target-model]", "alternative");
     await act(async () => submit().click());
     expect(prepare).toHaveBeenCalledWith(session, { launcher: "agy@work", model: listed ? "gemini" : "alternative" }, "second-machine");
+    await flush();
+    expect(onNotice).toHaveBeenCalledWith(t("chat-modelpanel.switch_requested", { name: `Studio Mac · agy@work · ${listed ? "gemini" : "alternative"}` }), undefined);
   });
 
   it("shows execution_machine_id as the current computer and lets a switched conversation move back to its logical machine", async () => {

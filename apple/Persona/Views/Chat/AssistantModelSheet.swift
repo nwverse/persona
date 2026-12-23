@@ -695,6 +695,51 @@ nonisolated enum ConversationModelKeep: Equatable, Sendable {
     }
 }
 
+/// Follows the switches the server took to their ends (web `followConversationSwitch`).
+@MainActor enum SwitchFollower {
+    enum End: Equatable { case switched, undone }
+
+    /// The server undoes a switch that is not ready five minutes after it began; the last poll comes after that.
+    static let limit: TimeInterval = 330
+    /// The operation each conversation is followed to: a later switch ends the follow before it.
+    private static var latest: [SessionKey: String] = [:]
+
+    /// Tells `tell` how `accepted` ends, or nothing when this phone can't tell. The new connection takes messages from
+    /// "active" on, but the server still undoes the switch when that connection refuses the first one, so this goes on
+    /// until the switch is settled. A read that fails says nothing about the switch.
+    static func follow(_ accepted: AssistantModelPanelModel.AcceptedSwitch,
+                       status: (SessionKey, String) async throws -> APIClient.ConversationSwitchReceipt,
+                       now: () -> Date = { .now },
+                       pause: (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
+                       tell: (End) -> Void) async {
+        let began = now()
+        var told = false
+        latest[accepted.source] = accepted.operationID
+        defer { if latest[accepted.source] == accepted.operationID { latest[accepted.source] = nil } }
+        while true {
+            do { try await pause(.seconds(!told && now().timeIntervalSince(began) < 20 ? 1 : 5)) } catch { return }
+            var phase = ""
+            do {
+                phase = try await status(accepted.source, accepted.operationID).phase
+            } catch let error as APIError where [400, 401, 403, 404].contains(error.status) {
+                return
+            } catch {}
+            // A phone that slept, or another switch since, makes this answer old news.
+            guard latest[accepted.source] == accepted.operationID, now().timeIntervalSince(began) <= limit else { return }
+            switch phase {
+            case "rejected":
+                tell(.undone)
+                return
+            case "active", "accepted":
+                if !told { tell(.switched) }
+                told = true
+                if phase == "accepted" { return }
+            default: break
+            }
+        }
+    }
+}
+
 /// An Assistant conversation's model sheet model (#6542): the assistant computer's picker (`?purpose=assistant`), each launcher's
 /// `/model` list, and the picks kept on the hub (#5033).
 @Observable
@@ -1119,31 +1164,10 @@ final class AssistantModelPanelModel {
         let source: SessionKey
         let destination: String
     }
-    enum SwitchEnd: Equatable { case switched, undone }
     /// The latest switch that was saved as `.pending`.
     @ObservationIgnored private(set) var acceptedSwitch: AcceptedSwitch?
-
-    /// How `accepted` ends; nil when this phone can't tell. The server undoes a switch that is not ready five minutes
-    /// after it began, and the last poll comes after that. A read that fails says nothing about the switch.
-    func followSwitch(_ accepted: AcceptedSwitch,
-                      pause: (Duration) async throws -> Void = { try await Task.sleep(for: $0) }) async -> SwitchEnd? {
-        for poll in 0..<82 {
-            do { try await pause(.seconds(poll < 20 ? 1 : 5)) } catch { return nil }
-            guard isCurrent else { return nil }
-            do {
-                switch try await deps.switchStatus(accepted.source, accepted.operationID).phase {
-                case "active", "accepted": return .switched
-                case "rejected": return .undone
-                default: continue
-                }
-            } catch let error as APIError where [400, 401, 403, 404].contains(error.status) {
-                return nil
-            } catch {
-                continue
-            }
-        }
-        return nil
-    }
+    /// Reads how far a switch is, without the panel: what follows it outlives the sheet.
+    var switchStatus: (SessionKey, String) async throws -> APIClient.ConversationSwitchReceipt { deps.switchStatus }
 
     /// Claim the tap synchronously. The system dismisses the dialog independently of this operation.
     func confirmSwitch(session: Session?) -> Task<SwitchSave?, Never>? {
@@ -1691,18 +1715,22 @@ struct AssistantModelSheet: View {
         }
     }
 
-    /// Says that the conversation is moving, then how that ended. The first toast stays until the second takes its place;
-    /// the sheet is gone by then.
+    /// Says that the conversation is moving, then how that ended. The sheet is gone by then, so neither it nor its panel is
+    /// held. The toasts do not name the conversation, so an end is told only on its screen; the server writes a notice into
+    /// the conversation when a switch is undone.
     private func announce(_ accepted: AssistantModelPanelModel.AcceptedSwitch) {
         model.toast = Toast(String(localized: "Switching to \(accepted.destination). You can send messages now."),
                             duration: .seconds(10))
-        Task { [model, panel] in
-            switch await panel.followSwitch(accepted) {
-            case .switched:
-                model.toast = Toast(String(localized: "Switched to \(accepted.destination)"), style: .success)
-            case .undone:
-                model.toast = Toast(String(localized: "The switch didn't work. This chat still uses its earlier connection. You can try again."), style: .error)
-            case nil: break
+        let key = panel.key, status = panel.switchStatus
+        Task { [model] in
+            await SwitchFollower.follow(accepted, status: status) { end in
+                guard model.visibleSession == key else { return }
+                switch end {
+                case .switched:
+                    model.toast = Toast(String(localized: "Switched to \(accepted.destination)"), style: .success)
+                case .undone:
+                    model.toast = Toast(String(localized: "The switch didn't work. This chat still uses its earlier connection. You can try again."), style: .error)
+                }
             }
         }
     }

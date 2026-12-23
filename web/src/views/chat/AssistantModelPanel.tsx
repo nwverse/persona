@@ -222,6 +222,8 @@ export interface AssistantModelPanelProps {
   onSubmitSwitch?: (session: Session, request: ConversationSwitchRequest) => Promise<void>;
   pendingSwitch?: PillSetup;
   onSwitchRequested?: (target: PillSetup) => void;
+  /** A switch asked for here was undone: the chat stays on its earlier connection. */
+  onSwitchUndone?: () => void;
   onRefreshAssistant?: () => void | Promise<unknown>;
   /** Controlled known computers list skips `useStore(s => s.machines)`. */
   machines?: readonly Machine[];
@@ -460,6 +462,7 @@ function AssistantModelPanelView({
   onSubmitSwitch,
   pendingSwitch,
   onSwitchRequested,
+  onSwitchUndone,
   onRefreshAssistant,
   onNotice,
   onConfigure,
@@ -827,7 +830,7 @@ function AssistantModelPanelView({
       if (needsAccount) onSwitchRequested?.({ engine: "agy", provider: confirmedPick.launcher ?? "", model: confirmedPick.model ?? "" });
       else if (destination) onSwitchRequested?.(destination);
       notify(t("chat-modelpanel.switch_requested", { name: switchShortName }));
-      if (!onSubmitSwitch) void followConversationSwitch(session, request.operation_id, switchShortName, notify);
+      if (!onSubmitSwitch) void followConversationSwitch(session, request.operation_id, switchShortName, notify).then((undone) => { if (undone) onSwitchUndone?.(); });
       try {
         void Promise.resolve((onRefreshAssistant ?? refreshAssistant)()).catch(() => {});
       } catch {
@@ -843,8 +846,6 @@ function AssistantModelPanelView({
     }
     finally { switchFlight.current = false; setSwitching(false); }
   };
-  /** The connection and model, without the thinking level: what a passing notice has room for. */
-  const switchShortName = [destination?.launcherName || targetPick?.launcher || switchPick?.launcher, destination?.model || targetPick?.model || switchPick?.model].filter(Boolean).join(" · ");
   const cancelSwitch = () => {
     if (!switchFlight.current) {
       setSwitchPick(null);
@@ -1149,6 +1150,14 @@ function AssistantModelPanelView({
   }
 
   const activeQuotaTarget: QuotaTargets = [inspected.display, state.current];
+  /** What changes, without the thinking level, as far as a passing notice has room: the computer, then the connection and
+   *  model unless they stay. An account chosen on that computer comes before what was picked for this one. */
+  const switchShortName = [
+    ...(crossMachineSwitch ? [targetMachineName] : []),
+    ...(needsAccount ? [targetPick?.launcher || "Antigravity", targetPick?.model]
+      : destination ? [destination.launcherName, destination.model]
+      : crossMachineSwitch ? [] : [switchPick?.launcher, switchPick?.model]),
+  ].filter(Boolean).join(" · ");
   const switchDisplayName = needsAccount ? [targetPick?.launcher || "Antigravity", targetPick?.model].filter(Boolean).join(" · ")
     : destination ? switchSummary(destination) : named || switchPick?.launcher || "";
   // The sentence stays one entry, as i18n/rich keeps it, split around the name here: importing rich would add its chunk

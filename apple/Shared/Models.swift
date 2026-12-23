@@ -2853,8 +2853,9 @@ nonisolated struct UndeliveredMessage: Codable, Hashable, Sendable, Identifiable
 
     static let agentHoldFeature = "agent_message_hold"
     static let backgroundTasksBlocker = "background_tasks"
-    /// `reason` of a message that waits for the conversation to finish moving to another connection: it goes by itself.
-    static let switchPending = "switch_pending"
+    /// The `reason`s of a message that goes in by itself, with nothing in doubt: the conversation is still moving to
+    /// another connection, or the message is next in its queue.
+    static let queuedReasons: Set<String> = ["switch_pending", "queued"]
     static let maxBackgroundTasksListed = 3
 
     init(
@@ -2929,7 +2930,7 @@ nonisolated struct UndeliveredMessage: Codable, Hashable, Sendable, Identifiable
     }
 
     var gaveUp: Bool { state == "failed" }
-    var isQueued: Bool { (queued == true || reason == Self.switchPending) && !gaveUp }
+    var isQueued: Bool { (queued == true || reason.map(Self.queuedReasons.contains) == true) && !gaveUp }
     var canRetry: Bool { gaveUp && deleteOnly != true }
 
     /// True when this waiting assistant message is blocked only by running background tasks or monitors (#25101).
