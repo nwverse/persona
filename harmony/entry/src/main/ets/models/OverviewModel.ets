@@ -1,6 +1,6 @@
 import { common } from '@kit.AbilityKit';
 import { ClientModel } from './ClientModel';
-import { Wire } from './Wire';
+import { ResourceRow, Wire } from './Wire';
 import { HttpFailure } from '../platform/HubTransport';
 import { NativeCalendarEvents } from '../platform/NativeCalendarEvents';
 import { nativeLiveView } from '../platform/NativeLiveView';
@@ -33,8 +33,11 @@ import {
   parseOverviewDigestResponse,
   parseOverviewInteractionsList,
   parseOverviewRoutinesList,
-  parseOverviewTodosList
+  parseOverviewTodosList,
+  mergeOverviewTodoPages,
+  mergeOverviewTodoRows
 } from '../core/OverviewCore';
+import { readAllCursorPages, readCompleteCursorPages } from './TaskRouteCompat';
 import type {
   FleetCpuTrendSeries,
   OverviewAttentionMetricsData,
@@ -58,6 +61,20 @@ interface OwnedMachineRef {
   readonly owner: ClientModel;
   readonly scope: string;
   readonly gen: number;
+}
+
+/** Whether the target client advertises the Personal To-dos module (roster authoritative, hello fallback). */
+function overviewPersonalTodosEnabled(client: ClientModel): boolean {
+  const manager = client.profile?.manager || client.rosterDefaultId || '';
+  const roster = client.managers || [];
+  if (roster.length > 0) {
+    const entry = roster.find((row: ResourceRow): boolean => row.id === manager);
+    const features = entry ? Wire.strings(entry.data(), 'module_features') : [];
+    if (features.includes('module.personal-todos')) return true;
+    if (features.includes('modules')) return false;
+  }
+  const isDefault = !manager || manager === client.rosterDefaultId || roster.length === 0;
+  return isDefault && (client.features || []).includes('module.personal-todos');
 }
 
 @ObservedV2
@@ -100,26 +117,17 @@ export class OverviewModel {
   }
 
   private cachedTodosFromClient(client: ClientModel): OverviewRawTodo[] {
-    const out: OverviewRawTodo[] = [];
+    const rows: Record<string, Object>[] = [];
     for (const row of client.todos) {
       if (!row.id || !row.title) continue;
       const d = row.data();
-      const status = (row.state || Wire.text(d, 'status', 'open')).trim().toLowerCase();
-      const dueStr = Wire.text(d, 'due_at', Wire.text(d, 'due_date'));
-      const dueParsed = dueStr ? Date.parse(dueStr) : Number.NaN;
-      out.push({
-        id: row.id,
-        title: row.title,
-        subtitle: row.detail || Wire.text(d, 'summary'),
-        status,
-        needsYou: Wire.bool(d, 'needs_you') || status === 'waiting_user' || status === 'pending_review',
-        dueAtMs: Number.isFinite(dueParsed) ? dueParsed : null,
-        allDay: Wire.bool(d, 'all_day') || (/^\d{4}-\d{2}-\d{2}$/.test(dueStr.trim()) && !Wire.has(d, 'due_at')),
-        updatedAtMs: 0,
-        urgent: Wire.bool(d, 'urgent') || Wire.text(d, 'priority') === 'high'
-      });
+      d['id'] = row.id;
+      d['title'] = row.title;
+      if (row.state) d['status'] = row.state;
+      if (row.detail) d['summary'] = row.detail;
+      rows.push(d);
     }
-    return out;
+    return parseOverviewTodosList(rows);
   }
 
   private cachedInteractionsFromClient(client: ClientModel): OverviewRawInteraction[] {
@@ -273,6 +281,7 @@ export class OverviewModel {
     let quotaAccounts: ResourcesQuotaAccountInput[] = [];
     let windowsOk = false;
     let liveTodos: OverviewRawTodo[] = cachedTodos;
+    let openCount: number | undefined;
     let todosOk = false;
     let liveInteractions: OverviewRawInteraction[] = cachedInteractions;
     let interactionsOk = false;
@@ -417,9 +426,36 @@ export class OverviewModel {
 
     const todosTask = (async (): Promise<void> => {
       try {
-        const raw = await client.repo().call('/api/v1/todos', 'GET');
+        // H1 domain cutover + #38498 MA P2 #3/#5: page the canonical Core task list to completion (Core
+        // defaults to 50/page; follow next_cursor), and when Personal To-dos is advertised merge the owner
+        // reminder page so personal reminders survive the open count, needs-you and calendar projections.
+        // The parser accepts {tasks}/{todos}/{items} and the Core phase vocabulary. Any module failure
+        // degrades to Core-only; a Core failure keeps the existing caught-empty behavior.
+        const tasksRead = await readAllCursorPages('/api/v1/tasks', (path: string): Promise<Record<string, Object>> =>
+          client.repo().call(path, 'GET'));
+        if (!stillCurrent()) return;
+        const first = tasksRead.pages[0];
+        const coreOpen = Wire.number(Wire.object(first, 'counts'), 'open', -1);
+        if (Wire.has(first, 'tasks') && Number.isSafeInteger(coreOpen) && coreOpen >= 0) openCount = coreOpen;
+        if (tasksRead.capped) return;
+        let mergedRaw: OverviewRawTodo[] = parseOverviewTodosList(mergeOverviewTodoPages(tasksRead.pages));
+        if (overviewPersonalTodosEnabled(client)) {
+          try {
+            const personalRead = await readCompleteCursorPages('/api/v1/modules/personal-todos/items',
+              (path: string): Promise<Record<string, Object>> => client.repo().call(path, 'GET'));
+            if (stillCurrent() && personalRead.pages.length > 0 &&
+              (Wire.has(personalRead.pages[0], 'items') || Wire.has(personalRead.pages[0], 'todos'))) {
+              const personalRows = parseOverviewTodosList(mergeOverviewTodoPages(personalRead.pages));
+              const coreSize = mergedRaw.length;
+              mergedRaw = mergeOverviewTodoRows(mergedRaw, personalRows);
+              if (openCount !== undefined) openCount += countOpenOverviewTodos(mergedRaw.slice(coreSize));
+            }
+          } catch (_) {
+            // Module off / 403 / 500: Overview keeps the Core rows; the strict transport already retried absence.
+          }
+        }
         if (stillCurrent()) {
-          liveTodos = parseOverviewTodosList(raw);
+          liveTodos = mergedRaw;
           todosOk = true;
         }
       } catch (_) {}
@@ -551,8 +587,8 @@ export class OverviewModel {
     this.knowledge = nextKnowledge;
     this.knowledgeLoaded = nextKnowledgeLoaded;
     this.knowledgeError = nextKnowledgeError;
-    if (todosOk || this.lastLoadedMs === 0) {
-      this.openTodosCount = countOpenOverviewTodos(liveTodos);
+    if (openCount !== undefined || todosOk || this.lastLoadedMs === 0) {
+      this.openTodosCount = openCount ?? countOpenOverviewTodos(liveTodos);
     }
     if (todosOk || interactionsOk || this.lastLoadedMs === 0) {
       this.needsYou = buildOverviewNeedsYouItems(liveInteractions, liveTodos, 6);

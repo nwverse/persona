@@ -1,26 +1,38 @@
 #!/bin/bash
 # Build an extension for every platform its manifest names and pack it: dist/<id>-<version>.tar.gz (+ its sha256).
-#   ./scripts/package.sh <id>          the extension is extensions/<id>/
+#   ./scripts/extensions/package.sh <id>   the extension is extensions/<id>/
 # Install on the hub's machine: personad extension install file:/path/to/<id>-<version>.tar.gz
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 id="${1:?usage: scripts/extensions/package.sh <extension id>}"
 id="${id%/}"; id="${id#extensions/}"
 src="extensions/$id"
-# Release bundles build into their own temporary dist directory and select one Manager platform. Unset keeps
-# the standalone market-package behavior (every declared runtime platform, dist/ under the checkout).
+# Market packages always contain every declared runtime and skill platform. PERSONA_PACKAGE_DIST overrides the
+# output directory for isolated verification builds; relative paths stay anchored at the checkout.
 dist="${PERSONA_PACKAGE_DIST:-dist}"
 case "$dist" in /*) ;; *) dist="$PWD/$dist" ;; esac
-target="${PERSONA_PACKAGE_TARGET:-}"
-case "$target" in
-  ""|linux-amd64|linux-arm64|darwin-amd64|darwin-arm64) ;;
-  *) echo "PERSONA_PACKAGE_TARGET must be empty or one of linux-amd64, linux-arm64, darwin-amd64, darwin-arm64" >&2; exit 2 ;;
-esac
-if [ "$dist" = "/" ]; then echo "refusing to use / as the package dist directory" >&2; exit 2; fi
 manifest=$(scripts/extensions/manifest.py path "$id")
 version=$(scripts/extensions/manifest.py version "$id")
+dist=$(python3 -I - "$src" "$dist" "$version" <<'PY'
+import pathlib, sys
+
+src, dist = map(pathlib.Path, sys.argv[1:3])
+if dist.is_symlink():
+    raise SystemExit("refusing a symlink as the package dist directory")
+src, dist = src.resolve(strict=True), dist.resolve()
+out = dist / src.name
+if "\n" in str(dist) or dist == dist.parent or out == src or out in src.parents or src in out.parents:
+    raise SystemExit("unsafe package output directory")
+archive = f"{src.name}-{sys.argv[3]}.tar.gz"
+for name in (src.name, archive, archive + ".tmp", archive + ".sha256"):
+    if (dist / name).is_symlink():
+        raise SystemExit(f"refusing a symlink as package output: {name}")
+print(dist)
+PY
+)
 out="$dist/$id"
-rm -rf "${out:?}" && mkdir -p "$out/bin"
+rm -rf "${out:?}"
+mkdir -p "$out/bin"
 # The manifest goes in under both names, without source-only tags/replaces/icon (scripts/extensions/manifest.py packaged).
 # Hubs from before the rename to extensions (nwverse/persona#1844) read only persona-plugin.json, newer ones
 # prefer persona-extension.json, and
@@ -28,26 +40,6 @@ rm -rf "${out:?}" && mkdir -p "$out/bin"
 # stop writing persona-plugin.json once the compatibility period ends (docs/reference.md, "Compatibility").
 scripts/extensions/manifest.py packaged "$id" >"$out/persona-extension.json"
 cp "$out/persona-extension.json" "$out/persona-plugin.json"
-if [ -n "$target" ]; then
-  # A Manager bundle carries only its own runtime binary, but keeps every Node and skill program declared for
-  # other computers. Prune the packaged runtime map too, so the manifest and its file closure agree.
-  python3 -I - "$out/persona-extension.json" "$out/persona-plugin.json" "$target" <<'PY'
-import json, sys
-current, legacy, target = sys.argv[1:]
-with open(current, encoding="utf-8") as stream:
-    manifest = json.load(stream)
-runtime = manifest.get("runtime") or {}
-command = runtime.get("command")
-if isinstance(command, dict):
-    if target not in command:
-        raise SystemExit(f"{manifest['id']}: runtime.command has no {target} build")
-    runtime["command"] = {target: command[target]}
-data = json.dumps(manifest, ensure_ascii=False, indent=2) + "\n"
-for path in (current, legacy):
-    with open(path, "w", encoding="utf-8") as stream:
-        stream.write(data)
-PY
-fi
 build_manifest="$out/persona-extension.json"
 # Package source-owned assets (icons and their licenses) alongside skills, instructions, looks and translations.
 for extra in skills assistant looks assets l10n; do
@@ -295,19 +287,34 @@ if python3 -I -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1])).ge
     npm --prefix sdk/ts ci --ignore-scripts --registry=https://registry.npmjs.org --no-audit --no-fund
     npm --prefix "$src" ci --ignore-scripts --registry=https://registry.npmjs.org --no-audit --no-fund
   fi
-  npm --prefix "$src" run build:source
   python3 -I - "$src" "$out" <<'PY'
-import hashlib, json, pathlib, sys
+import hashlib, json, pathlib, shutil, subprocess, sys, tempfile
 src, out = map(pathlib.Path, sys.argv[1:])
-m = json.loads((src / "persona-extension.json").read_text())
+m = json.loads((out / "persona-extension.json").read_text())
 source = m["runtime"]["source"]
-bundle = src / source["bundle"]
-data = bundle.read_bytes()
+relative = pathlib.Path(source["bundle"])
+if relative.is_absolute() or ".." in relative.parts:
+    raise SystemExit("invalid source bundle path")
+
+def exclude_outputs(directory, names):
+    ignored = {"build", "node_modules"}
+    for name in set(names) - ignored:
+        if (pathlib.Path(directory) / name).is_symlink():
+            raise SystemExit("source symlinks are forbidden")
+    return ignored
+
+# Development builds update their own manifest. Give them a private copy at
+# the same depth as extensions/<id> so relative SDK imports still resolve.
+with tempfile.TemporaryDirectory(dir=".") as tmp:
+    work = pathlib.Path(tmp) / src.name
+    shutil.copytree(src, work, ignore=exclude_outputs)
+    if (src / "node_modules").is_dir():
+        (work / "node_modules").symlink_to((src / "node_modules").resolve(), target_is_directory=True)
+    subprocess.run(["npm", "--prefix", str(work), "run", "build:source"], check=True)
+    data = (work / relative).read_bytes()
 if not data or hashlib.sha256(data).hexdigest() != source["sha256"]:
     raise SystemExit("source bundle digest does not match the manifest")
-for name in ("persona-extension.json", "persona-plugin.json"):
-    (out / name).write_bytes((out / name).read_bytes())
-target = out / source["bundle"]
+target = out / relative
 target.parent.mkdir(parents=True, exist_ok=True)
 target.write_bytes(data)
 PY

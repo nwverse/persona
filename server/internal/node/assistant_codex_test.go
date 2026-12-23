@@ -6,7 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/nwverse/persona/server/internal/agentexec/modelpool"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	"io"
 	"log"
 	"maps"
@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/node/agentexec/codex"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/transcript"
@@ -179,7 +180,7 @@ func newFakeCodex(t *testing.T, n *Node, cwd string) (*assistantProc, *codexConn
 	c := &codexConn{n: n, p: p, key: "proc-test", pending: map[int64]chan codexReply{}, asks: map[string]context.CancelFunc{},
 		files: map[string][]string{}}
 	p.cx = c
-	f := &fakeAppServer{t: t, out: outW, replies: map[string]codexMessage{}, results: map[string]any{},
+	f := &fakeAppServer{t: t, out: outW, replies: map[string]codexMessage{}, results: map[string]any{"mcpServerStatus/list": json.RawMessage(`{"data":[{"name":"persona","tools":{"kb_search":1,"kb_get":1,"decisions_query":1}}]}`)},
 		waiting: map[string]chan codexMessage{}, ended: make(chan struct{})}
 	go f.serve(inR)
 	go c.read(outR)
@@ -464,6 +465,7 @@ type fakeHub struct {
 	onModel       func()                // called as assistant.model is asked, before it answers (model_restore_test.go)
 	onContext     func(context.Context) // optional isolated snapshot delay (assistant_send_latency_test.go)
 	pushed        map[string][]pushRow  // each row the node pushed (sessions.changed), by session id
+	byEvent       map[string][]string   // each event's params, by its name
 	// pushedSessions is the latest full row the node pushed for each session id (including Compaction), so tests
 	// can assert the exact state clients receive.
 	pushedSessions map[string]proto.Session
@@ -509,7 +511,7 @@ func withFakeHub(t *testing.T, n *Node) *fakeHub {
 	peer := rpc.New("n", n2hW)
 	n.peer = peer
 	hub := rpc.New("h", h2nW)
-	fh := &fakeHub{answer: func(proto.Interaction) proto.Resolution { yes := true; return proto.Resolution{Allow: &yes} }}
+	fh := &fakeHub{answer: func(proto.Interaction) proto.Resolution { yes := true; return proto.Resolution{Allow: &yes} }, byEvent: map[string][]string{}}
 	hub.OnRequest = func(ctx context.Context, method string, params json.RawMessage) (any, error) {
 		switch method {
 		case "assistant.lark":
@@ -609,7 +611,7 @@ func withFakeHub(t *testing.T, n *Node) *fakeHub {
 	}
 	hub.OnEvent = func(event string, params json.RawMessage) {
 		fh.mu.Lock()
-		fh.events = append(fh.events, event)
+		fh.events, fh.byEvent[event] = append(fh.events, event), append(fh.byEvent[event], string(params))
 		fh.mu.Unlock()
 		if event == proto.EventModeSet {
 			var e proto.ModeSetEvent
@@ -948,6 +950,11 @@ func TestResolveAssistantKey(t *testing.T) {
 	if got := n.resolveAssistantKey(testThread); got != testThread {
 		t.Errorf("session id → %s", got)
 	}
+}
+
+func codexSandboxPolicy(mode, memDir string) map[string]any {
+	_, sandbox := codexTurnPayload(codex.PolicyFor(mode).Turn(memDir))
+	return sandbox
 }
 
 func TestModeFromCodex(t *testing.T) {
