@@ -8,47 +8,182 @@ import (
 
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
-	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/kb"
 )
 
 // The knowledge base at a glance (docs/assistant/knowledge.md "App API", hub feature kb_stats): GET /api/v1/kb/stats,
-// for the Overview. The counts are the lists' own (Engine.List, in memory); the disk use is a walk of the data
-// directory with a stat a file, which takes about a second at a few hundred thousand files, so it is kept
-// kbStatsDiskEvery; the index's state is its manifest's.
+// for the Overview. The counts are the lists' own (Engine.List, in memory); the disk use is refreshed asynchronously
+// by a backpressure-gated background goroutine at most every kbStatsDiskEvery so HTTP requests always return the
+// latest snapshot in O(1) and never block on a full directory walk; the index's state is its manifest's.
 
-// kbStatsDiskEvery is how long a measure of the data directory's size is used again.
-const kbStatsDiskEvery = 10 * time.Minute
+const (
+	// kbStatsDiskEvery is how long a measure of the data directory's size is used again.
+	kbStatsDiskEvery = 10 * time.Minute
+	// kbStatsDiskRetry is the cooldown before retrying a failed background disk walk.
+	kbStatsDiskRetry = 30 * time.Second
+)
 
-// kbDiskUse is the data directory's last measure (kb.Store.DiskUse). mu is held through a walk, so requests that
-// come meanwhile wait for its answer instead of walking again.
+// kbDiskUse holds the latest completed disk-use snapshot (kb.Store.DiskUseWithYield). mu is held only for O(1)
+// snapshot reads and state transitions, never while walking the filesystem.
 type kbDiskUse struct {
 	mu           sync.Mutex
 	dir          string // the data directory measured
 	at           time.Time
 	files, index int64
+	refreshing   bool
+	lastFailed   time.Time
+	cancel       context.CancelFunc
+	done         chan struct{}
+
+	// Optional test hooks; nil in production.
+	measureFn func(context.Context, *kb.Store, func(context.Context) error) (int64, int64, error)
+	nowFn     func() time.Time
 }
 
-// measure is dir's size, measured again when the last measure is older than kbStatsDiskEvery or of another
-// directory.
-func (u *kbDiskUse) measure(ctx context.Context, st *kb.Store, now time.Time) (assistantwire.KBDiskUse, error) {
+func (u *kbDiskUse) staleLocked(dir string, now time.Time) bool {
+	if u.dir != dir || u.at.IsZero() {
+		return true
+	}
+	return now.Sub(u.at) >= kbStatsDiskEvery || now.Before(u.at)
+}
+
+func (u *kbDiskUse) coolingLocked(now time.Time) bool {
+	return !u.lastFailed.IsZero() && !now.Before(u.lastFailed) && now.Sub(u.lastFailed) < kbStatsDiskRetry
+}
+
+// snapshot returns the latest completed measurement for dir in O(1) and reports whether a background refresh is due.
+// On cold start (before the first walk finishes), it returns a zero KBDiskUse without blocking.
+func (u *kbDiskUse) snapshot(dir string, now time.Time) (snap assistantwire.KBDiskUse, needRefresh bool) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	if u.dir != st.Dir || u.at.IsZero() || now.Sub(u.at) >= kbStatsDiskEvery || now.Before(u.at) {
-		files, index, err := st.DiskUse(ctx)
-		if err != nil {
-			return assistantwire.KBDiskUse{}, err
-		}
-		u.dir, u.at, u.files, u.index = st.Dir, now, files, index
+	if u.dir == dir && !u.at.IsZero() {
+		snap = assistantwire.KBDiskUse{Bytes: u.files, IndexBytes: u.index, MeasuredAt: u.at.UTC()}
 	}
-	return assistantwire.KBDiskUse{Bytes: u.files, IndexBytes: u.index, MeasuredAt: u.at.UTC()}, nil
+	needRefresh = u.staleLocked(dir, now) && !u.refreshing && !u.coolingLocked(now)
+	return snap, needRefresh
 }
 
-// kbStats is GET /api/v1/kb/stats' answer from e.
-func (s *Component) kbStats(ctx context.Context, e *kb.Engine, now time.Time) (assistantwire.KBStats, error) {
-	disk, err := s.kbDisk.measure(ctx, e.Store, now)
+// stop cancels any in-flight background disk measurement and waits for it to exit.
+func (u *kbDiskUse) stop() {
+	u.mu.Lock()
+	cancel := u.cancel
+	done := u.done
+	u.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		<-done
+	}
+}
+
+// waitRefresh returns the completion channel of any currently running refresh, or nil if idle (tests).
+func (u *kbDiskUse) waitRefresh() <-chan struct{} {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	return u.done
+}
+
+// maybeRefreshKBDisk starts at most one backpressure-gated background disk walk when the snapshot is missing or stale.
+// It never blocks the caller and returns the in-flight completion channel (or nil when no refresh is needed).
+func (c *Component) maybeRefreshKBDisk(parent context.Context, e *kb.Engine, now time.Time) <-chan struct{} {
+	if e == nil || e.Store == nil {
+		return nil
+	}
+	u := &c.kbDisk
+	u.mu.Lock()
+	if u.refreshing {
+		done := u.done
+		u.mu.Unlock()
+		return done
+	}
+	if !u.staleLocked(e.Store.Dir, now) || u.coolingLocked(now) {
+		u.mu.Unlock()
+		return nil
+	}
+	if parent == nil {
+		parent = context.Background()
+	}
+	rctx, cancel := context.WithCancel(parent)
+	done := make(chan struct{})
+	u.refreshing = true
+	u.cancel = cancel
+	u.done = done
+	measureFn := u.measureFn
+	nowFn := u.nowFn
+	u.mu.Unlock()
+
+	go c.runKBDiskRefresh(rctx, e, now, done, measureFn, nowFn)
+	return done
+}
+
+func (c *Component) runKBDiskRefresh(
+	ctx context.Context,
+	e *kb.Engine,
+	triggeredAt time.Time,
+	done chan struct{},
+	measureFn func(context.Context, *kb.Store, func(context.Context) error) (int64, int64, error),
+	nowFn func() time.Time,
+) {
+	u := &c.kbDisk
+	defer func() {
+		u.mu.Lock()
+		if u.done == done {
+			u.refreshing = false
+			u.cancel = nil
+			u.done = nil
+		}
+		u.mu.Unlock()
+		close(done)
+	}()
+
+	yield := func(wctx context.Context) error {
+		return c.waitForKBBackground(wctx, e)
+	}
+	if err := yield(ctx); err != nil {
+		return
+	}
+	var (
+		files, index int64
+		err          error
+	)
+	if measureFn != nil {
+		files, index, err = measureFn(ctx, e.Store, yield)
+	} else {
+		files, index, err = e.Store.DiskUseWithYield(ctx, yield)
+	}
+	measuredAt := triggeredAt
+	if nowFn != nil {
+		measuredAt = nowFn()
+	} else if measuredAt.IsZero() {
+		measuredAt = time.Now()
+	}
 	if err != nil {
-		return assistantwire.KBStats{}, err
+		if ctx.Err() == nil {
+			if c.host != nil {
+				c.host.Logf("kb: stats: measuring the data directory: %v", err)
+			}
+			u.mu.Lock()
+			u.lastFailed = measuredAt
+			u.mu.Unlock()
+		}
+		return
+	}
+	u.mu.Lock()
+	u.dir = e.Store.Dir
+	u.at = measuredAt
+	u.files = files
+	u.index = index
+	u.lastFailed = time.Time{}
+	u.mu.Unlock()
+}
+
+// kbStats is GET /api/v1/kb/stats' O(1) answer from e. It returns the latest completed disk snapshot without blocking
+// and schedules a backpressure-gated background refresh when the snapshot is missing or stale.
+func (s *Component) kbStats(_ context.Context, e *kb.Engine, now time.Time) (assistantwire.KBStats, error) {
+	disk, needRefresh := s.kbDisk.snapshot(e.Store.Dir, now)
+	if needRefresh {
+		s.maybeRefreshKBDisk(context.Background(), e, now)
 	}
 	n := func(kind string) int { return len(e.List(kind, "")) }
 	c := assistantwire.KBEntryCounts{Projects: n(kb.KindProject), Topics: n(kb.KindTopic), Chats: n(kb.KindChat),
@@ -63,7 +198,7 @@ func (s *Component) kbStats(ctx context.Context, e *kb.Engine, now time.Time) (a
 }
 
 // kbStatsRoutes is GET /api/v1/kb/stats, with the other knowledge-base routes' answers while it is off or not open
-// (engine). A walk that fails is logged; the answer says only that the hub could not.
+// (engine).
 func (c *Component) kbStatsRoutes(engine func(http.ResponseWriter, *http.Request) *kb.Engine) {
 	c.route(assistantwire.KBStatsRoute, func(w http.ResponseWriter, r *http.Request) {
 		e := engine(w, r)
@@ -72,10 +207,7 @@ func (c *Component) kbStatsRoutes(engine func(http.ResponseWriter, *http.Request
 		}
 		out, err := c.kbStats(r.Context(), e, time.Now())
 		if err != nil {
-			if r.Context().Err() == nil {
-				c.host.Logf("kb: stats: measuring the data directory: %v", err)
-			}
-			apierr.Write(w, http.StatusInternalServerError, i18n.Err("http-status.internal"))
+			apierr.Write(w, http.StatusInternalServerError, err)
 			return
 		}
 		apierr.WriteJSON(w, out)

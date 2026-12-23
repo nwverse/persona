@@ -2,6 +2,7 @@ package kb
 
 import (
 	"bytes"
+	"container/list"
 	"context"
 	"crypto/sha256"
 	"os"
@@ -13,9 +14,19 @@ import (
 	"time"
 )
 
-// findCacheBytes bounds what findCache keeps of the files' text (raw and lowercased); files beyond it are read every
-// time, as without the cache.
-const findCacheBytes = 64 << 20
+// Cache byte limits bound findCache's live heap across file texts, directory listings, and known entry snapshots.
+// Each limit can be overridden with KB_FIND_*_CACHE_BYTES or Engine.SetFindCacheLimits.
+const (
+	findCacheBytes             = 32 << 20
+	defaultFindDirCacheBytes   = int64(16 << 20)
+	defaultFindKnownCacheBytes = int64(16 << 20)
+	findTextCacheEnvBytes      = "KB_FIND_TEXT_CACHE_BYTES"
+	findDirCacheEnvBytes       = "KB_FIND_DIR_CACHE_BYTES"
+	findKnownCacheEnvBytes     = "KB_FIND_KNOWN_CACHE_BYTES"
+	findTextFixedBytes         = int64(160)
+	dirListingFixedBytes       = int64(128)
+	dirEntFixedBytes           = int64(80)
+)
 
 // findSettle: a file changed this recently is not kept. A write within the same mtime tick and of the same size
 // would otherwise go unseen; once the mtime is this old, any later write gives a newer one.
@@ -40,30 +51,110 @@ type findText struct {
 	lower string // raw folded (fold): the same string unless raw has upper case or decomposed text
 	same  bool   // lower == raw, so Find matches the lines as written (see matchFolded)
 	gen   uint64 // the last search that saw the file (prune drops the ones no search saw since)
+	size  int64
+	elem  *list.Element
 }
 
 // findCache is what Find keeps between searches: each file's text, and the entries of the lists while no JSON file
 // changed. Everything is checked against a fresh stat on every search, so results are those of reading every file.
 type findCache struct {
-	mu    sync.Mutex
-	gen   uint64
-	texts map[string]*findText
-	bytes int
+	envOnce       sync.Once
+	maxTextBytes  atomic.Int64 // 0: findCacheBytes
+	maxDirBytes   atomic.Int64 // 0: defaultFindDirCacheBytes
+	maxKnownBytes atomic.Int64 // 0: defaultFindKnownCacheBytes
+
+	mu        sync.Mutex
+	gen       uint64
+	texts     map[string]*findText
+	textOrder *list.List // file paths, most recently used first
+	bytes     int64
 	// metas: the stats of the JSON files known was built from (sorted by path as files lists them).
 	metas []fileStat
 	known map[string]Entry
 
 	// The walk (files): each directory's listing while its mtime holds (adding, removing or renaming an entry
 	// changes it), and the sorted result while no listing changed.
-	walkMu  sync.Mutex
-	walkGen uint64
-	dirs    map[string]*dirListing
-	walked  bool
-	walk    *dirWalk
-	scratch [2][]*dirEnt // the files and days a walk gathers, reused by the next one
+	walkMu   sync.Mutex
+	walkGen  uint64
+	dirs     map[string]*dirListing
+	dirOrder *list.List // directory paths, most recently used first
+	dirBytes int64
+	walked   bool
+	walk     *dirWalk
+	scratch  [2][]*dirEnt // the files and days a walk gathers, reused by the next one
 
 	// reads counts the files text read from disk (tests tell by it what a search did not have to read).
 	reads atomic.Int64
+}
+
+func (c *findCache) ensureEnvLimits() {
+	c.envOnce.Do(func() {
+		if c.maxTextBytes.Load() <= 0 {
+			c.maxTextBytes.Store(itemMetaEnvLimit(findTextCacheEnvBytes, int64(findCacheBytes)))
+		}
+		if c.maxDirBytes.Load() <= 0 {
+			c.maxDirBytes.Store(itemMetaEnvLimit(findDirCacheEnvBytes, defaultFindDirCacheBytes))
+		}
+		if c.maxKnownBytes.Load() <= 0 {
+			c.maxKnownBytes.Store(itemMetaEnvLimit(findKnownCacheEnvBytes, defaultFindKnownCacheBytes))
+		}
+	})
+}
+
+func (c *findCache) textLimit() int64 {
+	c.ensureEnvLimits()
+	if v := c.maxTextBytes.Load(); v > 0 {
+		return v
+	}
+	return int64(findCacheBytes)
+}
+
+func (c *findCache) dirLimit() int64 {
+	c.ensureEnvLimits()
+	if v := c.maxDirBytes.Load(); v > 0 {
+		return v
+	}
+	return defaultFindDirCacheBytes
+}
+
+func (c *findCache) knownLimit() int64 {
+	c.ensureEnvLimits()
+	if v := c.maxKnownBytes.Load(); v > 0 {
+		return v
+	}
+	return defaultFindKnownCacheBytes
+}
+
+// SetFindCacheLimits configures byte-level LRU caps for findCache's file text, directory listing, and known-entry
+// caches, immediately evicting entries above the new bounds. Non-positive values restore the defaults.
+func (e *Engine) SetFindCacheLimits(textBytes, dirBytes, knownBytes int64) {
+	if textBytes <= 0 {
+		textBytes = int64(findCacheBytes)
+	}
+	if dirBytes <= 0 {
+		dirBytes = defaultFindDirCacheBytes
+	}
+	if knownBytes <= 0 {
+		knownBytes = defaultFindKnownCacheBytes
+	}
+	c := &e.find
+	c.maxTextBytes.Store(textBytes)
+	c.maxDirBytes.Store(dirBytes)
+	c.maxKnownBytes.Store(knownBytes)
+	c.ensureEnvLimits()
+
+	c.mu.Lock()
+	c.evictTextsLocked(textBytes)
+	if c.known != nil && knownCacheBytes(c.metas, c.known) > knownBytes {
+		c.metas, c.known = nil, nil
+	}
+	c.mu.Unlock()
+
+	c.walkMu.Lock()
+	if c.evictDirsLocked(dirBytes) {
+		c.walked = false
+	}
+	c.walkMu.Unlock()
 }
 
 // dirWalk is what one walk of the data dir found (files). Shared and read-only, but for search, which the first
@@ -80,6 +171,8 @@ type dirListing struct {
 	stat fileStat
 	ents []dirEnt
 	gen  uint64
+	size int64
+	elem *list.Element
 }
 
 // dirEnt is a directory's child with what the searches would otherwise work out for every file on every search.
@@ -157,19 +250,91 @@ func (c *findCache) probeDir(dir, rel string) *dirListing {
 	return l
 }
 
+func dirListingBytes(dir string, l *dirListing) int64 {
+	n := dirListingFixedBytes + int64(len(dir)) + int64(len(l.ents))*dirEntFixedBytes
+	for i := range l.ents {
+		n += int64(len(l.ents[i].rel))
+	}
+	return n
+}
+
+func (c *findCache) removeDirLocked(dir string) bool {
+	old, ok := c.dirs[dir]
+	if !ok {
+		return false
+	}
+	if old.elem != nil && c.dirOrder != nil {
+		c.dirOrder.Remove(old.elem)
+		old.elem = nil
+	}
+	c.dirBytes -= old.size
+	delete(c.dirs, dir)
+	return true
+}
+
+func (c *findCache) evictDirsLocked(limit int64) bool {
+	if c.dirOrder == nil {
+		return false
+	}
+	evicted := false
+	for c.dirOrder.Len() > 0 && c.dirBytes > limit {
+		oldest := c.dirOrder.Back()
+		key := oldest.Value.(string)
+		if c.removeDirLocked(key) {
+			evicted = true
+		} else {
+			c.dirOrder.Remove(oldest)
+		}
+	}
+	return evicted
+}
+
+func (c *findCache) pruneDirsLocked(gen uint64) bool {
+	pruned := false
+	for dir, l := range c.dirs {
+		if l.gen != gen {
+			if c.removeDirLocked(dir) {
+				pruned = true
+			}
+		}
+	}
+	return pruned
+}
+
 func (c *findCache) keepDir(dir string, l *dirListing) bool {
 	l.gen = c.walkGen
 	if c.dirs[dir] == l {
+		if l.elem != nil && c.dirOrder != nil {
+			c.dirOrder.MoveToFront(l.elem)
+		}
 		return false
 	}
 	if l.stat.path == "" {
-		delete(c.dirs, dir)
-	} else {
-		if c.dirs == nil {
-			c.dirs = map[string]*dirListing{}
-		}
-		c.dirs[dir] = l
+		c.removeDirLocked(dir)
+		return true
 	}
+	c.removeDirLocked(dir)
+	cost := dirListingBytes(dir, l)
+	limit := c.dirLimit()
+	if cost > limit {
+		return true
+	}
+	if c.dirs == nil {
+		c.dirs = map[string]*dirListing{}
+		c.dirOrder = list.New()
+	}
+	for c.dirOrder.Len() > 0 && c.dirBytes+cost > limit {
+		oldest := c.dirOrder.Back()
+		key := oldest.Value.(string)
+		if !c.removeDirLocked(key) {
+			c.dirOrder.Remove(oldest)
+		}
+		c.walked = false
+	}
+	l.size = cost
+	l.elem = c.dirOrder.PushFront(dir)
+	c.dirs[dir] = l
+	c.dirBytes += cost
 	return true
 }
 
@@ -205,6 +370,34 @@ func (e *Engine) searchText(p string, gen uint64, recording *recordingSearchCach
 	return e.find.text(p, gen)
 }
 
+func (c *findCache) removeTextLocked(p string) {
+	old, ok := c.texts[p]
+	if !ok {
+		return
+	}
+	if old.elem != nil && c.textOrder != nil {
+		c.textOrder.Remove(old.elem)
+		old.elem = nil
+	}
+	c.bytes -= old.size
+	delete(c.texts, p)
+}
+
+func (c *findCache) evictTextsLocked(limit int64) {
+	if c.textOrder == nil {
+		return
+	}
+	for c.textOrder.Len() > 0 && c.bytes > limit {
+		oldest := c.textOrder.Back()
+		key := oldest.Value.(string)
+		if _, ok := c.texts[key]; ok {
+			c.removeTextLocked(key)
+		} else {
+			c.textOrder.Remove(oldest)
+		}
+	}
+}
+
 // text returns a file's text and its stat, from the cache while the file is unchanged.
 func (c *findCache) text(p string, gen uint64) (*findText, fileStat, bool) {
 	fi, err := os.Stat(p)
@@ -216,6 +409,9 @@ func (c *findCache) text(p string, gen uint64) (*findText, fileStat, bool) {
 	t := c.texts[p]
 	if t != nil && t.stat == st {
 		t.gen = gen
+		if t.elem != nil && c.textOrder != nil {
+			c.textOrder.MoveToFront(t.elem)
+		}
 		c.mu.Unlock()
 		return t, st, true
 	}
@@ -234,19 +430,29 @@ func (c *findCache) text(p string, gen uint64) (*findText, fileStat, bool) {
 	if !kept || settling(st) {
 		return t, st, true // changing while read, or just now: used once, not kept
 	}
-	n := t.cost()
+	entrySize := int64(t.cost()) + int64(len(p)) + findTextFixedBytes
+	limit := c.textLimit()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if old := c.texts[p]; old != nil {
-		c.bytes -= old.cost()
-		delete(c.texts, p)
-	}
-	if c.bytes+n <= findCacheBytes {
+	c.removeTextLocked(p)
+	if entrySize <= limit {
 		if c.texts == nil {
 			c.texts = map[string]*findText{}
+			c.textOrder = list.New()
 		}
+		for c.textOrder.Len() > 0 && c.bytes+entrySize > limit {
+			oldest := c.textOrder.Back()
+			key := oldest.Value.(string)
+			if _, ok := c.texts[key]; ok {
+				c.removeTextLocked(key)
+			} else {
+				c.textOrder.Remove(oldest)
+			}
+		}
+		t.size = entrySize
+		t.elem = c.textOrder.PushFront(p)
 		c.texts[p] = t
-		c.bytes += n
+		c.bytes += entrySize
 	}
 	return t, st, true
 }
@@ -288,6 +494,9 @@ func (c *findCache) textAt(p string, gen uint64, st fileStat) (*findText, bool) 
 	c.mu.Lock()
 	if t := c.texts[p]; t != nil && t.stat == st {
 		t.gen = gen
+		if t.elem != nil && c.textOrder != nil {
+			c.textOrder.MoveToFront(t.elem)
+		}
 		c.mu.Unlock()
 		return t, true
 	}
@@ -327,10 +536,20 @@ func (c *findCache) prune(gen uint64) {
 	defer c.mu.Unlock()
 	for p, t := range c.texts {
 		if t.gen < gen {
-			c.bytes -= t.cost()
-			delete(c.texts, p)
+			c.removeTextLocked(p)
 		}
 	}
+}
+
+func knownCacheBytes(metas []fileStat, known map[string]Entry) int64 {
+	n := int64(len(metas)) * 96
+	for i := range metas {
+		n += int64(len(metas[i].path))
+	}
+	for k, en := range known {
+		n += int64(len(k)) + entryBytes(&en)
+	}
+	return n
 }
 
 // entries returns the lists' entries, built again by list unless metas (the JSON files' stats now) are those they
@@ -361,9 +580,14 @@ func (c *findCache) entriesContext(ctx context.Context, metas []fileStat, list f
 	if ctx.Err() != nil {
 		return known
 	}
+	withinBudget := knownCacheBytes(metas, known) <= c.knownLimit()
 	c.mu.Lock()
 	if ctx.Err() == nil {
-		c.metas, c.known = metas, known
+		if withinBudget {
+			c.metas, c.known = metas, known
+		} else {
+			c.metas, c.known = nil, nil
+		}
 	}
 	c.mu.Unlock()
 	return known

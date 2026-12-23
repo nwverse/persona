@@ -553,11 +553,8 @@ func (e *Engine) walkLocked() *dirWalk {
 	}
 	walk(e.Store.Dir, "")
 	c.scratch = [2][]*dirEnt{files, days}
-	for d, l := range c.dirs {
-		if l.gen != c.walkGen {
-			delete(c.dirs, d)
-			changed = true
-		}
+	if c.pruneDirsLocked(c.walkGen) {
+		changed = true
 	}
 	if !changed && c.walked {
 		return c.walk
