@@ -3083,6 +3083,10 @@ function ActiveChatView({ mid, sid, assistant, assistantManager, starting: launc
     };
   }, [mid, sid, stopDone]);
   const interrupt = useCallback(async () => {
+    // An offline hub cannot take a stop. The composer's Stop and Esc hide already; this same gate stays inside the
+    // callback so a caller that outlived the connection (a ⋯ menu opened while online, a row kept from the last working
+    // state) never posts an interrupt to a hub that cannot receive it.
+    if (getState().conn === "offline") return;
     const current = getSession(mid, sid);
     if (stopInFlight.current || !current || !canInterruptAgentRow(current, true)) return;
     const seq = ++stopSeq.current;
@@ -6365,7 +6369,10 @@ export const Header = memo(function Header({
     groupPlacement && groupPlacement.visibility !== "hidden" ? menu.anchor : null,
     menu.close,
   );
-  const allowed = session ? sessionMenuActions(session) : [];
+  // An offline hub cannot take a stop: the ⋯ Interrupt row hides with the composer's Stop, so a row kept from the last
+  // working state never offers an action that would post to an unreachable hub (ChatView interrupt gates it again).
+  const connOffline = useStore((s) => s.conn === "offline");
+  const allowed = (session ? sessionMenuActions(session) : []).filter((action) => !(connOffline && action === "stop"));
   // Live link loads with the click (lib/attach-live.ts), off the first screen
   const attach = () => session && import("../../../lib/attach-live").then((m) => m.attachLive(session));
   const manualRead = useManualRead();
@@ -7120,7 +7127,7 @@ export const Header = memo(function Header({
         )}
         {!editing && groups.group && (
           <span data-chat-title-group title={groups.group.tag} style={tagGroupCapsuleStyle(groups.group.color)}
-            className="ml-1 max-w-36 shrink-0 truncate rounded-full px-2 py-0.5 text-meta font-medium text-ink @max-sm:max-w-20">
+            className="ml-1 max-w-36 shrink-0 truncate rounded-chip px-2 py-0.5 text-meta font-medium text-ink @max-sm:max-w-20">
             <span className="sr-only">{t("chat-chatview.tag_group")} </span>{groups.group.tag}
           </span>
         )}
