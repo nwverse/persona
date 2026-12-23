@@ -76,12 +76,12 @@ export function LauncherRow({
           aria-description={why || undefined}
           title={why ? `${named}: ${why}` : named}
           aria-expanded={expanded}
-          disabled={frozen || Boolean(!product && (p.notLoggedIn || (p.unavailable && p.unavailableUntil)))}
+          disabled={frozen || Boolean(!product && ((p.notLoggedIn && !current) || (p.unavailable && p.unavailableUntil)))}
           onClick={onToggle}
           className={cx(
             "relative z-[1] flex min-h-11 min-w-0 flex-1 shrink-0 items-center gap-2 rounded-control px-3 py-2 text-left outline-none transition-colors duration-150 enabled:hover:bg-hover-2 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent disabled:cursor-not-allowed",
             why && "text-ink-3",
-            (frozen || (!product && p.notLoggedIn)) && "opacity-60",
+            (frozen || (!product && p.notLoggedIn && !current)) && "opacity-60",
           )}
         >
           <ProviderMark engine={p.engine} label={p.engineLabel} direct={p.direct} size={16} />

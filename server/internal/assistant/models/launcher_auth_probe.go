@@ -18,6 +18,8 @@ const (
 	nativeAuthSignedOutTTL = 60 * time.Second
 	nativeAuthSignedInTTL  = 5 * time.Minute
 	nativeAuthUnknownTTL   = 5 * time.Minute
+
+	nativeAuthStateLoggedIn = "logged_in"
 )
 
 var (
@@ -33,7 +35,7 @@ type nativeAuthKey struct {
 }
 
 type nativeAuthEntry struct {
-	state string // "" (unknown/fail-open) | "logged_in" | assistantwire.LauncherAuthNotLoggedIn
+	state string // "" (unknown/fail-open) | nativeAuthStateLoggedIn | assistantwire.LauncherAuthNotLoggedIn
 	at    time.Time
 }
 
@@ -54,7 +56,7 @@ func (b *nativeAuthBook) getFresh(key nativeAuthKey, now time.Time) (nativeAuthE
 	switch e.state {
 	case assistantwire.LauncherAuthNotLoggedIn:
 		ttl = nativeAuthSignedOutTTL
-	case "logged_in":
+	case nativeAuthStateLoggedIn:
 		ttl = nativeAuthSignedInTTL
 	}
 	if now.Sub(e.at) >= ttl {
@@ -72,26 +74,30 @@ func (b *nativeAuthBook) put(key nativeAuthKey, state string, now time.Time) {
 	b.entries[key] = nativeAuthEntry{state: state, at: now}
 }
 
-func isAssistantAuthPurpose(purpose string) bool {
-	switch purpose {
-	case "assistant", PurposeSupervise, "task", PurposeAgent:
-		return true
-	default:
-		return false
-	}
-}
-
+// nativeAuthKeyFor maps a picker purpose to the exact Claude profile key used when starting that purpose:
+//   - "assistant" / PurposeMain (interactive assistant, Space, and Health chats): assistant binding's config_dir
+//     (empty means Persona's private profile; matches WithNewConversationProfile).
+//   - "task" / PurposeSupervise (scheduled tasks and background supervisor): "legacy" (matches startConversation /
+//     startSignedIn -> meetingProfile).
+//   - PurposeAgent ("inbox.agent"): empty config_dir in assistant context (matches start.go:600 skipping implicit
+//     WithNewConversationProfile so inbox.agent never inherits assistant.config_dir).
+//   - "" / "agent.new" (terminal / New Agent): default machine login (purpose="", config_dir="").
 func (c *Component) nativeAuthKeyFor(ctx context.Context, machine, launcher, purpose string) nativeAuthKey {
 	id := cmp.Or(c.host.Canonical(machine), strings.TrimSpace(machine))
-	normPurpose := ""
-	configDir := ""
-	if isAssistantAuthPurpose(purpose) {
-		normPurpose = "assistant"
+	switch purpose {
+	case "assistant", PurposeMain:
+		configDir := ""
 		if b, err := c.ResolveModel(ctx, "assistant"); err == nil {
 			configDir = strings.TrimSpace(b.ConfigDir)
 		}
+		return nativeAuthKey{machine: id, launcher: launcher, purpose: "assistant", configDir: configDir}
+	case "task", PurposeSupervise:
+		return nativeAuthKey{machine: id, launcher: launcher, purpose: "assistant", configDir: AssistantConfigDirLegacy}
+	case PurposeAgent:
+		return nativeAuthKey{machine: id, launcher: launcher, purpose: "assistant", configDir: ""}
+	default:
+		return nativeAuthKey{machine: id, launcher: launcher}
 	}
-	return nativeAuthKey{machine: id, launcher: launcher, purpose: normPurpose, configDir: configDir}
 }
 
 func (c *Component) isNativeClaudeCandidate(ctx context.Context, machine string, l assistantwire.ConfiguredLauncher) bool {
@@ -105,22 +111,26 @@ func (c *Component) isNativeClaudeCandidate(ctx context.Context, machine string,
 	return target.channelKind == proto.ChannelNative
 }
 
-// NativeLauncherAuthStatus returns assistantwire.LauncherAuthNotLoggedIn when native claude on machine d is explicitly
-// reported as signed out for purpose, or "" when signed in, not applicable, or unknown (fail-open for older nodes).
-func (c *Component) NativeLauncherAuthStatus(ctx context.Context, d assistantwire.Device, l assistantwire.ConfiguredLauncher, purpose string) string {
+// probeNativeLauncherAuth returns assistantwire.LauncherAuthNotLoggedIn, nativeAuthStateLoggedIn, or "" (unknown /
+// fail-open) for a native Claude launcher under purpose. When refresh is true, cached auth entries and machine-level
+// signed-out shortcuts are bypassed so a fresh sign-in is reflected immediately.
+func (c *Component) probeNativeLauncherAuth(ctx context.Context, d assistantwire.Device, l assistantwire.ConfiguredLauncher, purpose string, refresh bool) string {
 	if !c.isNativeClaudeCandidate(ctx, d.ID, l) {
 		return ""
 	}
 	now := time.Now()
-	if r, ok := c.LauncherHealth(ctx, d.ID, l.Name); ok && r.SignedOut(now) {
-		return assistantwire.LauncherAuthNotLoggedIn
-	}
 	key := c.nativeAuthKeyFor(ctx, d.ID, l.Name, purpose)
-	if e, ok := c.nativeAuth.getFresh(key, now); ok {
-		if e.state == assistantwire.LauncherAuthNotLoggedIn {
-			return assistantwire.LauncherAuthNotLoggedIn
+	if !refresh {
+		// Machine-level LauncherHealth records come from default-login checks (launchers.check / terminal starts),
+		// so they may short-circuit only the default-login purpose, never isolated assistant profiles.
+		if key.purpose == "" {
+			if r, ok := c.LauncherHealth(ctx, d.ID, l.Name); ok && r.SignedOut(now) {
+				return assistantwire.LauncherAuthNotLoggedIn
+			}
 		}
-		return ""
+		if e, ok := c.nativeAuth.getFresh(key, now); ok {
+			return e.state
+		}
 	}
 	if !d.Online || !d.Reachable || d.ExternalInventory {
 		return ""
@@ -148,7 +158,16 @@ func (c *Component) NativeLauncherAuthStatus(ctx context.Context, d assistantwir
 	case <-ctx.Done():
 		return ""
 	}
-	if e, ok := b.getFresh(key, time.Now()); ok && e.state == assistantwire.LauncherAuthNotLoggedIn {
+	if e, ok := b.getFresh(key, time.Now()); ok {
+		return e.state
+	}
+	return ""
+}
+
+// NativeLauncherAuthStatus returns assistantwire.LauncherAuthNotLoggedIn when native claude on machine d is explicitly
+// reported as signed out for purpose, or "" when signed in, not applicable, or unknown (fail-open for older nodes).
+func (c *Component) NativeLauncherAuthStatus(ctx context.Context, d assistantwire.Device, l assistantwire.ConfiguredLauncher, purpose string) string {
+	if c.probeNativeLauncherAuth(ctx, d, l, purpose, false) == assistantwire.LauncherAuthNotLoggedIn {
 		return assistantwire.LauncherAuthNotLoggedIn
 	}
 	return ""
@@ -179,14 +198,11 @@ func (c *Component) runNativeClaudeAuthProbe(machine string, key nativeAuthKey, 
 	}
 	switch st.State {
 	case proto.ClaudeNotLoggedIn:
+		// Keep probe results inside the profile-keyed nativeAuth cache instead of writing machine-level
+		// LauncherHealth (which carries HealthSignedOutTrust = 1h across all purposes).
 		c.nativeAuth.put(key, assistantwire.LauncherAuthNotLoggedIn, now)
-		if key.purpose == "" {
-			c.RecordHealth(rpcCtx, machine, key.launcher, HealthResult{
-				Ok: false, NotLoggedIn: true, Agent: "claude", Err: "not logged in", Source: HealthSourceCheck,
-			})
-		}
 	case proto.ClaudeLoggedIn:
-		c.nativeAuth.put(key, "logged_in", now)
+		c.nativeAuth.put(key, nativeAuthStateLoggedIn, now)
 		if key.purpose == "" {
 			if r, ok := c.LauncherHealth(rpcCtx, machine, key.launcher); ok && r.State == HealthNotLoggedIn {
 				c.RecordHealth(rpcCtx, machine, key.launcher, HealthResult{
@@ -199,9 +215,10 @@ func (c *Component) runNativeClaudeAuthProbe(machine string, key nativeAuthKey, 
 	}
 }
 
-// NoteAssistantSignInRefusal records a structured signed-out refusal from an assistant or space conversation start so
-// subsequent picker reads disable that native launcher without affecting managed/gateway channels or unrelated start tests.
-func (c *Component) NoteAssistantSignInRefusal(ctx context.Context, machine, launcher string, err error) {
+// NoteAssistantSignInRefusal records a structured signed-out refusal from an assistant or space conversation start
+// against the exact profile (params["config_dir"]) that was refused, without polluting other profiles or managed
+// gateway channels.
+func (c *Component) NoteAssistantSignInRefusal(ctx context.Context, machine, launcher string, params map[string]any, err error) {
 	if err == nil || strings.TrimSpace(machine) == "" {
 		return
 	}
@@ -218,43 +235,84 @@ func (c *Component) NoteAssistantSignInRefusal(ctx context.Context, machine, lau
 		return
 	}
 	switch re.Code {
-	case proto.TurnErrorNotLoggedIn:
+	case proto.TurnErrorNotLoggedIn, proto.CodeClaudeNotLoggedIn:
 		if launcher == "claude" {
-			key := c.nativeAuthKeyFor(ctx, machine, launcher, "assistant")
+			id := cmp.Or(c.host.Canonical(machine), strings.TrimSpace(machine))
+			configDir, _ := params["config_dir"].(string)
+			key := nativeAuthKey{
+				machine:   id,
+				launcher:  launcher,
+				purpose:   "assistant",
+				configDir: strings.TrimSpace(configDir),
+			}
 			c.nativeAuth.put(key, assistantwire.LauncherAuthNotLoggedIn, time.Now())
 		}
-	case proto.CodeClaudeNotLoggedIn, proto.CodeCodexNotLoggedIn, proto.CodeAgyNotLoggedIn:
+	case proto.CodeCodexNotLoggedIn, proto.CodeAgyNotLoggedIn:
 		c.RecordHealth(ctx, machine, launcher, HealthResult{
 			Ok: false, NotLoggedIn: true, Agent: target.runtime, Err: re.Message, Source: HealthSourceStart,
 		})
 	}
 }
 
-// RefreshNativeAuthForPicker checks native launchers in list for machine d under purpose and returns the set of
-// launcher names explicitly found signed out.
-func (c *Component) RefreshNativeAuthForPicker(ctx context.Context, d assistantwire.Device, purpose string, list []assistantwire.ConfiguredLauncher) map[string]bool {
-	var signedOut map[string]bool
+// RefreshNativeAuthForPicker checks native launchers in list for machine d under purpose and returns the observed auth
+// state ("not_logged_in" or "logged_in") per native Claude launcher name.
+func (c *Component) RefreshNativeAuthForPicker(ctx context.Context, d assistantwire.Device, purpose string, list []assistantwire.ConfiguredLauncher, refresh bool) map[string]string {
+	var states map[string]string
 	for _, l := range list {
-		if c.NativeLauncherAuthStatus(ctx, d, l, purpose) == assistantwire.LauncherAuthNotLoggedIn {
-			if signedOut == nil {
-				signedOut = map[string]bool{}
+		if st := c.probeNativeLauncherAuth(ctx, d, l, purpose, refresh); st != "" {
+			if states == nil {
+				states = map[string]string{}
 			}
-			signedOut[l.Name] = true
+			states[l.Name] = st
 		}
 	}
-	return signedOut
+	return states
 }
 
 // WithHealthForPurpose combines WithHealth with purpose-scoped native sign-in status probing so unauthenticated native
-// launchers are separated into left (with structured auth_status: "not_logged_in") even before a failing start or when
-// periodic launcher health scans are off.
-func (c *Component) WithHealthForPurpose(ctx context.Context, d assistantwire.Device, purpose string, list []assistantwire.ConfiguredLauncher, keep string) (shown []LauncherWithHealth, left []UnhealthyLauncher) {
-	signedOut := c.RefreshNativeAuthForPicker(ctx, d, purpose, list)
+// launchers are separated into left (with structured auth_status: "not_logged_in") while a confirmed signed-in profile
+// is never falsely disabled by a machine-level default-login signed-out record.
+func (c *Component) WithHealthForPurpose(ctx context.Context, d assistantwire.Device, purpose string, list []assistantwire.ConfiguredLauncher, keep string, refresh bool) (shown []LauncherWithHealth, left []UnhealthyLauncher) {
+	authStates := c.RefreshNativeAuthForPicker(ctx, d, purpose, list, refresh)
 	shown, left = c.WithHealth(ctx, d.ID, list, keep)
 	now := time.Now().UTC()
+
+	// If a profile-scoped probe explicitly confirmed a native launcher is signed in, do not let a machine-level
+	// default-login HealthNotLoggedIn record eject or taint it in this purpose's picker.
+	if len(authStates) > 0 {
+		restored := map[string]assistantwire.ConfiguredLauncher{}
+		keptLeft := left[:0]
+		for _, item := range left {
+			if authStates[item.Name] == nativeAuthStateLoggedIn && item.Record.State == HealthNotLoggedIn {
+				restored[item.Name] = item.ConfiguredLauncher
+				continue
+			}
+			keptLeft = append(keptLeft, item)
+		}
+		left = keptLeft
+		if len(restored) > 0 {
+			byName := make(map[string]LauncherWithHealth, len(shown)+len(restored))
+			for _, item := range shown {
+				byName[item.Name] = item
+			}
+			for name, cl := range restored {
+				byName[name] = LauncherWithHealth{ConfiguredLauncher: cl}
+			}
+			rebuilt := make([]LauncherWithHealth, 0, len(byName))
+			for _, l := range list {
+				if item, ok := byName[l.Name]; ok {
+					rebuilt = append(rebuilt, item)
+					delete(byName, l.Name)
+				}
+			}
+			shown = rebuilt
+		}
+	}
+
 	filtered := shown[:0]
 	for _, item := range shown {
-		if signedOut[item.Name] {
+		switch authStates[item.Name] {
+		case assistantwire.LauncherAuthNotLoggedIn:
 			left = append(left, UnhealthyLauncher{
 				ConfiguredLauncher: item.ConfiguredLauncher,
 				Record: LauncherHealth{
@@ -270,9 +328,15 @@ func (c *Component) WithHealthForPurpose(ctx context.Context, d assistantwire.De
 				},
 			})
 			continue
-		}
-		if item.Health != nil && item.Health.State == HealthNotLoggedIn {
-			item.AuthStatus = assistantwire.LauncherAuthNotLoggedIn
+		case nativeAuthStateLoggedIn:
+			if item.Health != nil && item.Health.State == HealthNotLoggedIn {
+				item.Health = nil
+				item.AuthStatus = ""
+			}
+		default:
+			if item.Health != nil && item.Health.State == HealthNotLoggedIn {
+				item.AuthStatus = assistantwire.LauncherAuthNotLoggedIn
+			}
 		}
 		filtered = append(filtered, item)
 	}

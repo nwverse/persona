@@ -1055,7 +1055,7 @@ describe("direct API provider visual distinction", () => {
     expect(nativeOption.disabled).toBe(true);
     expect(nativeOption.querySelector("[data-launcher-not-logged-in]")?.textContent).toBe(t("ui-modelpanel.not_logged_in"));
 
-    // Narrow LauncherRow also disables signed-out launchers and renders the badge.
+    // Narrow LauncherRow disables non-current signed-out launchers and renders the badge.
     const onToggle = vi.fn();
     act(() => root.render(<LauncherRow provider={signedOutClaude} state={{ current: null, recommended: [] }} expanded={false} frozen={false} onToggle={onToggle} />));
     const narrowRow = host.querySelector<HTMLButtonElement>("[data-panel-launcher=claude]")!;
@@ -1063,5 +1063,25 @@ describe("direct API provider visual distinction", () => {
     expect(narrowRow.querySelector("[data-launcher-not-logged-in]")?.textContent).toBe(t("ui-modelpanel.not_logged_in"));
     act(() => narrowRow.click());
     expect(onToggle).not.toHaveBeenCalled();
+
+    // Narrow LauncherRow keeps the existing conversation's current launcher expandable so model/effort stay readable.
+    const currentSignedOut: PanelProvider = {
+      ...signedOutClaude,
+      models: [{ id: "claude-sonnet-4-6", name: "Claude Sonnet 4.6", efforts: ["medium", "high"] }],
+    };
+    act(() => root.render(
+      <LauncherRow
+        provider={currentSignedOut}
+        state={{ current: { provider: "claude", model: "claude-sonnet-4-6", effort: "high" }, recommended: [] }}
+        expanded={false}
+        frozen={false}
+        onToggle={onToggle}
+      />,
+    ));
+    const currentRow = host.querySelector<HTMLButtonElement>("[data-panel-launcher=claude]")!;
+    expect(currentRow.disabled).toBe(false);
+    expect(currentRow.querySelector("[data-launcher-not-logged-in]")?.textContent).toBe(t("ui-modelpanel.not_logged_in"));
+    act(() => currentRow.click());
+    expect(onToggle).toHaveBeenCalledTimes(1);
   });
 });

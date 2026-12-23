@@ -31,7 +31,7 @@ func (c *Component) BuildTrackLaunchers(
 		},
 		Launchers: []assistantwire.TrackLauncher{},
 	}
-	shown, left := c.WithHealthForPurpose(ctx, d, "assistant", list, "")
+	shown, left := c.WithHealthForPurpose(ctx, d, "assistant", list, out.Default.Launcher, false)
 	stored := c.StoredLaunchers(ctx)
 	displayOf := func(l assistantwire.ConfiguredLauncher) string {
 		if j := slices.IndexFunc(stored, func(m StoredLauncher) bool { return m.Name == l.Name }); j >= 0 && proto.CanonicalLauncherSource(l.Source) == "persona" && stored[j].DisplayName != "" {

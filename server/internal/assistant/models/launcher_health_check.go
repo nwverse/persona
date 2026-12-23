@@ -965,7 +965,13 @@ func (c *Component) SignedInStandIn(ctx context.Context, machine, name string, l
 		return ""
 	}
 	now := time.Now()
-	if r, ok := c.LauncherHealth(ctx, machine, name); name == "" || !ok || !r.SignedOut(now) {
+	signedOut := false
+	if r, ok := c.LauncherHealth(ctx, machine, name); ok && r.SignedOut(now) {
+		signedOut = true
+	} else if e, ok := c.nativeAuth.getFresh(c.nativeAuthKeyFor(ctx, machine, name, ""), now); ok && e.state == assistantwire.LauncherAuthNotLoggedIn {
+		signedOut = true
+	}
+	if name == "" || !signedOut {
 		return ""
 	}
 	kind := ReplacementAgentKind(name, c.launcherKindOn(ctx, machine, name))

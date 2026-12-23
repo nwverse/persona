@@ -140,13 +140,31 @@ export function assistantPanel(setup: AssistantSetup, info: AssistantLaunchers |
   for (const u of info?.unavailable ?? []) {
     if (providers.some((p) => p.id === u.name)) continue;
     const direct = u.kind === "api";
+    const notLoggedIn = isUnavailableNotLoggedIn(u);
+    const eng = direct ? "api" : agentId(providerAgent(u.agent || "claude", u.name));
+    let models: PanelModel[] | null = null;
+    let loading: boolean | undefined;
+    let error: string | undefined;
+    if (notLoggedIn && u.name === setup.provider) {
+      const e = listOf(u.name);
+      const rows = e.list
+        ? followDefault(e.list, eng, u.name).rows
+        : setup.model
+          ? [{ id: setup.model, name: modelLabel(setup.model), efforts: eng === "claude" ? ALL_EFFORTS : [] }]
+          : [];
+      models = e.list === undefined && !e.error && !setup.model ? null : rows;
+      loading = e.loading;
+      error = e.error;
+    }
     providers.push({
       id: u.name,
       name: providerTitle(u),
-      engine: direct ? "api" : agentId(providerAgent(u.agent || "claude", u.name)),
-      models: null,
+      engine: eng,
+      models,
+      ...(loading ? { loading } : {}),
+      ...(error ? { error } : {}),
       unavailable: u.reason,
-      ...(isUnavailableNotLoggedIn(u) ? { notLoggedIn: true } : {}),
+      ...(notLoggedIn ? { notLoggedIn: true } : {}),
       ...(u.resets_at ? { unavailableUntil: u.resets_at } : {}),
       ...(direct ? { direct: true } : {}),
     });
