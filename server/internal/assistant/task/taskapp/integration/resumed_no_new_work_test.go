@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/nwverse/persona/server/internal/assistant"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
@@ -15,6 +17,37 @@ import (
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/transcript"
 )
+
+func setupBackdatedResumedTask(t *testing.T, createdAt time.Time) (*db.DB, string, string) {
+	t.Helper()
+	database, dsn := openIsolatedManagerDBWithURL(t)
+	ctx := t.Context()
+	if err := database.PutSetting(ctx, "assistant", map[string]any{"machine_id": "server", "main": "main0001", "done_delay_ms": 1}); err != nil {
+		t.Fatal(err)
+	}
+	base := newSettleIntegrationHub(t, `{"verdict":"done","reason":"done"}`)
+	hub := &reopenDeadlockHub{settleIntegrationHub: base}
+	hub.setSessions("server", proto.Session{
+		SessionID: "main0001", MachineID: "server", Assistant: true,
+		Status: proto.StatusIdle, State: proto.StateIdle, Cwd: "/home/u/.persona/assistant",
+	})
+	s := assistant.New(assistant.Options{
+		Hub: hub, Devices: &settleIntegrationDevices{Devices: devices.New(devices.Options{}), hub: base},
+		Store: func() assistant.Store { return database }, Logf: safeTestLogf(t),
+	})
+	todoID, sid := startPlannedReopenTask(t, s, "Fix supervision state machine", nil)
+	s.Close()
+
+	conn, err := pgx.Connect(ctx, dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(ctx)
+	if tag, err := conn.Exec(ctx, `UPDATE todos SET created_at = $2 WHERE id = $1`, todoID, createdAt); err != nil || tag.RowsAffected() != 1 {
+		t.Fatalf("backdate todo created_at: tag=%v err=%v", tag, err)
+	}
+	return database, todoID, sid
+}
 
 func closedAgyItems(at time.Time, turnKey, reply string) []proto.Item {
 	return []proto.Item{
@@ -29,6 +62,7 @@ func closedAgyItems(at time.Time, turnKey, reply string) []proto.Item {
 
 type stuckResumedSeedOpts struct {
 	ledgerMode      string // "matched", "none", "unnamed", "old_failed", "new_unjudged", "interrupted_resumed"
+	seedRoundBase   bool
 	aliased         bool
 	followedAfter   bool
 	trailingCompact bool
@@ -50,15 +84,12 @@ type stuckResumedSeedOpts struct {
 
 func seedStuckResumedDeployTask(t *testing.T, opts stuckResumedSeedOpts) (*assistant.Service, *reopenDeadlockHub, *db.DB, string, string, string) {
 	t.Helper()
-	s, _, database, todoID, sid := setupReopenDeadlockEnv(t, `{"verdict":"done","reason":"done"}`)
 	ctx := t.Context()
-	// Stop the initial service before seeding pre-upgrade DB rows so background markRound writes cannot race the seed.
-	s.Close()
-
 	tDone := time.Now().UTC().Add(-72 * time.Hour).Truncate(time.Second)
 	tReview := tDone.Add(2*time.Minute + 17*time.Second)
 	tResumed := tDone.Add(11*time.Minute + 57*time.Second).Add(305049 * time.Microsecond)
 	tToday := time.Now().UTC().Truncate(time.Second)
+	database, todoID, sid := setupBackdatedResumedTask(t, tDone.Add(-11*time.Minute))
 
 	if _, err := database.LinkTodoAgent(ctx, todoID, "box", sid, "Upgrade Session Domain To 2.1.353", "/code/app", "agy", "", tDone.Add(-10*time.Minute)); err != nil {
 		t.Fatalf("backdate primary agent link: %v", err)
@@ -130,10 +161,18 @@ func seedStuckResumedDeployTask(t *testing.T, opts stuckResumedSeedOpts) (*assis
 		t.Fatalf("seed todo_stages: %v", err)
 	}
 
-	if err := database.PutSetting(ctx, "assistant.task_rounds", map[string]any{}); err != nil {
-		t.Fatalf("clear task_rounds: %v", err)
-	}
 	turnKey := "turn-1131#turn_duration"
+	roundsDoc := map[string]any{}
+	if opts.seedRoundBase {
+		roundsDoc[todoID] = map[string]any{
+			"links": []map[string]any{{
+				"machine": "box", "session": sid, "end": turnKey, "at": tReview.Add(time.Second),
+			}},
+		}
+	}
+	if err := database.PutSetting(ctx, "assistant.task_rounds", roundsDoc); err != nil {
+		t.Fatalf("seed task_rounds: %v", err)
+	}
 	switch opts.ledgerMode {
 	case "matched":
 		if err := database.PutSetting(ctx, "assistant.task_turns", map[string]any{
@@ -331,8 +370,8 @@ func TestResumedNoNewWorkAcceptsAfterUpgrade(t *testing.T) {
 			opts: stuckResumedSeedOpts{ledgerMode: "matched", aliased: true},
 		},
 		{
-			name: "no_ledger_zero_work_since_judge_unavailable",
-			opts: stuckResumedSeedOpts{ledgerMode: "none", judgeFails: true},
+			name: "no_ledger_with_round_base_judge_unavailable",
+			opts: stuckResumedSeedOpts{ledgerMode: "none", seedRoundBase: true, aliased: true, judgeFails: true},
 		},
 		{
 			name: "unnamed_ledger_zero_work_since",
@@ -563,6 +602,21 @@ func TestResumedNoNewWorkLeaderReviewAccepts(t *testing.T) {
 			}
 		}
 	}
+	if err := st.PutSetting(ctx, "assistant.task_turns", map[string]any{
+		"since": tDone.Add(-time.Hour),
+		"turns": map[string]any{
+			workerTodo.ID: map[string]any{
+				"machine": "box", "session": workerSID, "key": "turn-lead-w1#turn_duration", "rev": 15,
+				"seen": tDone, "state": "done", "work": tDone.Add(-5 * time.Minute), "at": tDone,
+				"judged": map[string]any{
+					"check": map[string]any{"verdict": "done", "reason": "done"},
+					"at":    tDone.Add(5 * time.Second),
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
 	hub.setItems(workerSID, closedAgyItems(tDone, "turn-lead-w1", "Worker done.")...)
 	hub.setSessions("box",
 		proto.Session{SessionID: leadSID, MachineID: "box", Agent: "claude", Title: "Lead feature",
@@ -574,12 +628,485 @@ func TestResumedNoNewWorkLeaderReviewAccepts(t *testing.T) {
 	s2 := assistant.New(assistant.Options{Hub: hub, Devices: devs, Store: func() assistant.Store { return st }, Logf: safeTestLogf(t)})
 	t.Cleanup(s2.Close)
 
+	beforeJudge := hub.judgeCalls.Load()
 	if res, err := runAgentToolOn(t, s2, "box", leadSID, "task_review", map[string]any{
 		"todo_id": workerTodo.ID, "verdict": "accepted", "note": "Verified", "checks": acceptChecks(),
 	}); err != nil {
 		t.Fatalf("leader task_review(accepted) failed: %v (%s)", err, res)
 	}
+	if got := hub.judgeCalls.Load() - beforeJudge; got != 0 {
+		t.Fatalf("expected 0 redundant judge calls for leader accept, got %d", got)
+	}
 	if cur := readStaleTodo(t, s2, workerTodo.ID); cur.DoneAt == nil || cur.Supervision.ResumedAt != nil {
 		t.Fatalf("leader accept did not close todo and clear resumed_at: done_at=%v sup=%+v", cur.DoneAt, cur.Supervision)
+	}
+}
+
+// Verifies that machine-written and agent-written review records (closeout park, todo_wait,
+// system timed_out, agent-recorded watch, wait_until, todo_handoff, outbound commitment
+// escalation, and automatic code-review rework) never act as a prior judgment boundary over an
+// unjudged work turn, while an explicit supervisor review still does.
+func TestResumedNoNewWorkRejectsMachineWrittenReviews(t *testing.T) {
+	base := time.Now().UTC().Add(-48 * time.Hour).Truncate(time.Second)
+	tRework := base.Add(5 * time.Minute)
+	tWorkStart := base.Add(6 * time.Minute)
+	tWorkEnd := base.Add(30 * time.Minute)
+	tAutoReview := base.Add(31 * time.Minute)
+	tResumed := base.Add(60 * time.Minute)
+
+	parkEv := func(recordedBy string) map[string]any {
+		ev := map[string]any{"kind": "external_event", "target": "release", "wake": "released", "next_actor": "external"}
+		if recordedBy != "" {
+			ev["recorded_by"] = recordedBy
+		}
+		return ev
+	}
+
+	for _, tc := range []struct {
+		name       string
+		review     map[string]any
+		withLedger bool
+		wantAccept bool
+	}{
+		{
+			name: "closeout_park_with_failed_judge",
+			review: map[string]any{
+				"at": tAutoReview, "verdict": "parked", "by": "closeout",
+				"reason": "waiting", "waiting_on": "external_event", "parks": 1,
+				"evidence": parkEv(""), "automatic": map[string]any{"dependency": "dep", "turn": "turn-2", "count": 1, "first_at": tAutoReview},
+			},
+			withLedger: true, wantAccept: false,
+		},
+		{
+			name: "closeout_park_without_ledger",
+			review: map[string]any{
+				"at": tAutoReview, "verdict": "parked", "by": "closeout",
+				"reason": "waiting", "waiting_on": "external_event", "parks": 1,
+				"evidence": parkEv(""), "automatic": map[string]any{"dependency": "dep", "turn": "turn-2", "count": 1, "first_at": tAutoReview},
+			},
+			withLedger: false, wantAccept: false,
+		},
+		{
+			name: "todo_wait_park",
+			review: map[string]any{
+				"at": tAutoReview, "verdict": "parked", "by": "todo_wait",
+				"reason": "waiting", "waiting_on": "external_event", "parks": 1, "evidence": parkEv(""),
+			},
+			withLedger: true, wantAccept: false,
+		},
+		{
+			name: "system_timed_out",
+			review: map[string]any{
+				"at": tAutoReview, "verdict": "timed_out", "by": "system",
+			},
+			withLedger: true, wantAccept: false,
+		},
+		{
+			name: "agent_self_watch",
+			review: map[string]any{
+				"at": tAutoReview, "verdict": "parked",
+				"reason": "waiting", "waiting_on": "external_event", "parks": 1, "evidence": parkEv("agent:wrk-1"),
+			},
+			withLedger: true, wantAccept: false,
+		},
+		{
+			name: "agent_wait_until",
+			review: map[string]any{
+				"at": tAutoReview, "verdict": "parked",
+				"reason": "waiting", "waiting_on": "external_event", "parks": 1, "evidence": parkEv(""),
+				"agent_wait": map[string]any{"machine": "box", "session": "wrk-1"},
+			},
+			withLedger: true, wantAccept: false,
+		},
+		{
+			name: "todo_handoff_park",
+			review: map[string]any{
+				"at": tAutoReview, "verdict": "parked", "reason": "handoff", "waiting_on": "todo_handoff", "parks": 1,
+				"handoff": map[string]any{"id": "ho-1", "round": 1},
+			},
+			withLedger: true, wantAccept: false,
+		},
+		{
+			name: "outbound_commitment_escalation",
+			review: map[string]any{
+				"at": tAutoReview, "verdict": "needs_user", "round": 1,
+				"outward_previous_state": "rework", "note": "outward-promise:reply-1",
+			},
+			withLedger: true, wantAccept: false,
+		},
+		{
+			name: "auto_review_rework",
+			review: map[string]any{
+				"at": tAutoReview, "verdict": "rework", "by": "reviewer", "round": 2, "note": "findings",
+			},
+			withLedger: true, wantAccept: false,
+		},
+		{
+			name: "supervisor_park_positive_control",
+			review: map[string]any{
+				"at": tAutoReview, "verdict": "parked",
+				"reason": "waiting", "waiting_on": "external_event", "parks": 1, "evidence": parkEv("main0001"),
+			},
+			withLedger: true, wantAccept: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _, database, todoID, sid := setupReopenDeadlockEnv(t, "")
+			ctx := t.Context()
+			s.Close()
+
+			if _, err := database.LinkTodoAgent(ctx, todoID, "box", sid, "Worker", "/code/app", "claude", "", base.Add(-10*time.Minute)); err != nil {
+				t.Fatal(err)
+			}
+			reviewsRaw, _ := json.Marshal([]map[string]any{
+				{"at": tRework, "verdict": "rework", "round": 1, "note": "fix migration"},
+				tc.review,
+			})
+			rows, err := database.ListTodoSupervision(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, r := range rows {
+				if r.TodoID != todoID {
+					continue
+				}
+				r.State = "rework"
+				r.ResumedAt = &tResumed
+				r.Reviews = reviewsRaw
+				r.FollowedUpAt = nil
+				r.UpdatedAt = tResumed
+				if err := database.PutTodoSupervision(ctx, r); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := database.PutSetting(ctx, "assistant.task_rounds", map[string]any{}); err != nil {
+				t.Fatal(err)
+			}
+			turns := map[string]any{}
+			if tc.withLedger {
+				turns[todoID] = map[string]any{
+					"machine": "box", "session": sid, "key": "turn-2", "rev": 20,
+					"seen": tWorkEnd, "state": "done", "work": tWorkStart, "at": tWorkEnd, "judge_failures": 3,
+				}
+			}
+			if err := database.PutSetting(ctx, "assistant.task_turns", map[string]any{"since": base.Add(-time.Hour), "turns": turns}); err != nil {
+				t.Fatal(err)
+			}
+
+			hub2 := &reopenDeadlockHub{settleIntegrationHub: newSettleIntegrationHub(t, "")}
+			hub2.setJudge("", true)
+			hub2.setSessions("server", proto.Session{
+				SessionID: "main0001", MachineID: "server", Assistant: true,
+				Status: proto.StatusIdle, State: proto.StateIdle, Cwd: "/home/u/.persona/assistant",
+			})
+			hub2.setItems(sid, closedClaudeItems(tWorkEnd, "turn-2", "Migration updated; tests still failing.")...)
+			hub2.setSessions("box", proto.Session{
+				SessionID: sid, MachineID: "box", Agent: "claude", Title: "Worker",
+				Status: proto.StatusDone, State: proto.StateUnread, Cwd: "/code/app",
+				Capabilities: &proto.SessionCapabilities{Read: true, Send: true}, UpdatedAt: tWorkEnd, Rev: 20,
+			})
+			devs2 := &reopenDeadlockDevices{
+				settleIntegrationDevices: &settleIntegrationDevices{Devices: devices.New(devices.Options{}), hub: hub2.settleIntegrationHub},
+				hub2:                     hub2,
+			}
+			s2 := assistant.New(assistant.Options{Hub: hub2, Devices: devs2, Store: func() assistant.Store { return database }, Logf: safeTestLogf(t)})
+			t.Cleanup(s2.Close)
+
+			view, err := runToolOn(t, s2, "server", "main0001", "task_get", map[string]any{"id": todoID})
+			if err != nil {
+				t.Fatalf("task_get: %v", err)
+			}
+			blocked := strings.Contains(view, "new_round_pending")
+			res, rerr := runToolOn(t, s2, "server", "main0001", "task_review", map[string]any{
+				"todo_id": todoID, "verdict": "accepted", "note": "verified", "checks": acceptChecks(),
+			})
+			accepted := rerr == nil && readReopenTodo(t, s2, todoID).DoneAt != nil
+			if accepted != tc.wantAccept || blocked == accepted {
+				t.Fatalf("%s: blocked=%v accepted=%v wantAccept=%v res=%q err=%v", tc.name, blocked, accepted, tc.wantAccept, res, rerr)
+			}
+		})
+	}
+}
+
+// Verifies that when a computer's clock runs behind the hub clock, a new unjudged round whose
+// transcript timestamps look earlier than the prior review is still refused (and falls back to the
+// completion judge when neither ledger nor round base proves it), including when a peer session is
+// listed under a canonical alias.
+func TestResumedNoNewWorkRejectsSlowComputerClock(t *testing.T) {
+	base := time.Now().UTC().Add(-48 * time.Hour).Truncate(time.Second)
+	tReview := base.Add(59 * time.Minute)
+	tResumed := base.Add(60 * time.Minute)
+	tSkewedEnd := tResumed.Add(4*time.Minute - 10*time.Minute) // 10 minutes behind hub clock
+	const peerSID = "wrk-skew-peer-01"
+
+	for _, tc := range []struct {
+		name       string
+		withPeer   bool
+		peerAlias  bool
+		withBases  bool
+		withLedger bool
+		judgeOK    bool
+		wantAccept bool
+	}{
+		{name: "single_10m_no_ledger_no_base_judge_fails", wantAccept: false},
+		{name: "single_10m_no_ledger_no_base_judge_succeeds", judgeOK: true, wantAccept: true},
+		{name: "peer_10m_no_base", withPeer: true, withLedger: true, wantAccept: false},
+		{name: "peer_10m_with_base_listed_under_alias", withPeer: true, peerAlias: true, withBases: true, withLedger: true, wantAccept: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			database, todoID, sid := setupBackdatedResumedTask(t, base.Add(-11*time.Minute))
+
+			linked := base.Add(-10 * time.Minute)
+			if _, err := database.LinkTodoAgent(ctx, todoID, "box", sid, "Primary", "/code/app", "claude", "", linked); err != nil {
+				t.Fatal(err)
+			}
+			if tc.withPeer {
+				if _, err := database.LinkTodoAgent(ctx, todoID, "box", peerSID, "Peer", "/code/app", "claude", "", linked); err != nil {
+					t.Fatal(err)
+				}
+			}
+			reviewsRaw, _ := json.Marshal([]map[string]any{
+				{"at": tReview, "verdict": "rework", "round": 1, "note": "follow up"},
+			})
+			rows, err := database.ListTodoSupervision(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, r := range rows {
+				if r.TodoID != todoID {
+					continue
+				}
+				r.State = "rework"
+				r.ResumedAt = &tResumed
+				r.Reviews = reviewsRaw
+				r.FollowedUpAt = nil
+				r.UpdatedAt = tResumed
+				if err := database.PutTodoSupervision(ctx, r); err != nil {
+					t.Fatal(err)
+				}
+			}
+			roundsDoc := map[string]any{}
+			if tc.withBases {
+				roundsDoc[todoID] = map[string]any{
+					"links": []map[string]any{
+						{"machine": "box", "session": sid, "end": "turn-1", "at": tReview.Add(time.Second)},
+						{"machine": "box", "session": peerSID, "end": "peer-1", "at": tReview.Add(time.Second)},
+					},
+				}
+			}
+			if err := database.PutSetting(ctx, "assistant.task_rounds", roundsDoc); err != nil {
+				t.Fatal(err)
+			}
+			turns := map[string]any{}
+			if tc.withLedger {
+				turns[todoID] = map[string]any{
+					"machine": "box", "session": sid, "key": "turn-1", "rev": 20,
+					"seen": base, "state": "done", "work": base.Add(-time.Minute), "at": base,
+					"judged": map[string]any{
+						"check": map[string]any{"verdict": "not_done", "reason": "needs rework"},
+						"at":    base.Add(time.Second),
+					},
+				}
+			}
+			if err := database.PutSetting(ctx, "assistant.task_turns", map[string]any{"since": base.Add(-time.Hour), "turns": turns}); err != nil {
+				t.Fatal(err)
+			}
+
+			judgeReply := ""
+			if tc.judgeOK {
+				judgeReply = `{"verdict":"done","reason":"done"}`
+			}
+			hub2 := &reopenDeadlockHub{settleIntegrationHub: newSettleIntegrationHub(t, judgeReply)}
+			if !tc.judgeOK {
+				hub2.setJudge("", true)
+			}
+			hub2.setSessions("server", proto.Session{
+				SessionID: "main0001", MachineID: "server", Assistant: true,
+				Status: proto.StatusIdle, State: proto.StateIdle, Cwd: "/home/u/.persona/assistant",
+			})
+			var boxRows []proto.Session
+			if tc.withPeer {
+				hub2.setItems(sid, closedClaudeItems(base, "turn-1", "Round one.")...)
+				boxRows = append(boxRows, proto.Session{
+					SessionID: sid, MachineID: "box", Agent: "claude", Title: "Primary",
+					Status: proto.StatusDone, State: proto.StateUnread, Cwd: "/code/app",
+					Capabilities: &proto.SessionCapabilities{Read: true, Send: true}, UpdatedAt: base, Rev: 20,
+				})
+				peerRow := proto.Session{
+					SessionID: peerSID, MachineID: "box", Agent: "claude", Title: "Peer",
+					Status: proto.StatusDone, State: proto.StateUnread, Cwd: "/code/app",
+					Capabilities: &proto.SessionCapabilities{Read: true, Send: true}, UpdatedAt: tSkewedEnd, Rev: 30,
+				}
+				if tc.peerAlias {
+					peerRow.SessionID = "canon-skew-peer"
+					peerRow.SetAliases([]string{peerSID})
+				}
+				peerItems := closedClaudeItems(tSkewedEnd, "peer-2", "New rework round done.")
+				hub2.setItems(peerSID, peerItems...)
+				hub2.setItems(peerRow.SessionID, peerItems...)
+				boxRows = append(boxRows, peerRow)
+			} else {
+				hub2.setItems(sid, closedClaudeItems(tSkewedEnd, "turn-2", "New rework round done.")...)
+				boxRows = append(boxRows, proto.Session{
+					SessionID: sid, MachineID: "box", Agent: "claude", Title: "Primary",
+					Status: proto.StatusDone, State: proto.StateUnread, Cwd: "/code/app",
+					Capabilities: &proto.SessionCapabilities{Read: true, Send: true}, UpdatedAt: tSkewedEnd, Rev: 30,
+				})
+			}
+			hub2.setSessions("box", boxRows...)
+			devs2 := &reopenDeadlockDevices{
+				settleIntegrationDevices: &settleIntegrationDevices{Devices: devices.New(devices.Options{}), hub: hub2.settleIntegrationHub},
+				hub2:                     hub2,
+			}
+			s2 := assistant.New(assistant.Options{Hub: hub2, Devices: devs2, Store: func() assistant.Store { return database }, Logf: safeTestLogf(t)})
+			t.Cleanup(s2.Close)
+
+			view, err := runToolOn(t, s2, "server", "main0001", "task_get", map[string]any{"id": todoID})
+			if err != nil {
+				t.Fatalf("task_get: %v", err)
+			}
+			if !strings.Contains(view, "new_round_pending") {
+				t.Fatalf("%s: task_get must keep new_round_pending without ledger/round-base proof: %s", tc.name, view)
+			}
+			res, rerr := runToolOn(t, s2, "server", "main0001", "task_review", map[string]any{
+				"todo_id": todoID, "verdict": "accepted", "note": "verified", "checks": acceptChecks(),
+			})
+			accepted := rerr == nil && readReopenTodo(t, s2, todoID).DoneAt != nil
+			if accepted != tc.wantAccept {
+				t.Fatalf("%s: accepted=%v want=%v res=%q err=%v", tc.name, accepted, tc.wantAccept, res, rerr)
+			}
+		})
+	}
+}
+
+// Verifies that an assisting peer agent that never ran (empty readable transcript) or was
+// interrupted before resumed_at does not block acceptance once the primary agent's turn is already
+// judged, while a peer interrupted at/after resumed_at or carrying an unjudged new round still
+// blocks both task_get and task_review(accepted).
+func TestResumedNoNewWorkAllowsInactiveOrPriorInterruptedPeer(t *testing.T) {
+	base := time.Now().UTC().Add(-48 * time.Hour).Truncate(time.Second)
+	tRework := base.Add(5 * time.Minute)
+	tPrimaryEnd := base.Add(30 * time.Minute)
+	tPark := base.Add(31 * time.Minute)
+	tResumed := base.Add(60 * time.Minute)
+	const peerSID = "wrk-helper-peer-01"
+
+	interruptedAt := func(at time.Time) []proto.Item {
+		return []proto.Item{
+			{ID: "u-p", Role: "user", Kind: proto.KindText, Text: "help", TS: at.Add(-time.Minute)},
+			{ID: "a-p", Role: "assistant", Kind: proto.KindText, Text: "on it", TS: at.Add(-30 * time.Second)},
+			{ID: "stop-p", Role: "system", Kind: proto.KindNotice, Text: transcript.InterruptedNotice, TS: at},
+		}
+	}
+
+	for _, tc := range []struct {
+		name       string
+		peerItems  []proto.Item
+		peerAt     time.Time
+		wantAccept bool
+	}{
+		{name: "peer_never_ran", peerItems: nil, peerAt: base, wantAccept: true},
+		{name: "peer_interrupted_before_resumed", peerItems: interruptedAt(base), peerAt: base, wantAccept: true},
+		{name: "peer_interrupted_after_resumed", peerItems: interruptedAt(tResumed.Add(time.Minute)), peerAt: tResumed.Add(time.Minute), wantAccept: false},
+		{name: "peer_unjudged_new_round", peerItems: closedClaudeItems(tResumed.Add(2*time.Minute), "peer-new", "New peer work."), peerAt: base, wantAccept: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _, database, todoID, sid := setupReopenDeadlockEnv(t, "")
+			ctx := t.Context()
+			s.Close()
+
+			linked := base.Add(-10 * time.Minute)
+			if _, err := database.LinkTodoAgent(ctx, todoID, "box", sid, "Primary", "/code/app", "claude", "", linked); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := database.LinkTodoAgent(ctx, todoID, "box", peerSID, "Helper", "/code/app", "claude", "", linked); err != nil {
+				t.Fatal(err)
+			}
+			reviewsRaw, _ := json.Marshal([]map[string]any{
+				{"at": tRework, "verdict": "rework", "round": 1},
+				{"at": tPark, "verdict": "parked", "reason": "waiting", "waiting_on": "external_event", "parks": 1,
+					"evidence": map[string]any{"kind": "external_event", "target": "deploy", "wake": "deployed", "next_actor": "external", "recorded_by": "main0001"}},
+			})
+			rows, err := database.ListTodoSupervision(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, r := range rows {
+				if r.TodoID != todoID {
+					continue
+				}
+				r.State = "pending_review"
+				r.ResumedAt = &tResumed
+				r.Reviews = reviewsRaw
+				r.FollowedUpAt = nil
+				r.UpdatedAt = tResumed
+				if err := database.PutTodoSupervision(ctx, r); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := database.PutSetting(ctx, "assistant.task_rounds", map[string]any{}); err != nil {
+				t.Fatal(err)
+			}
+			if err := database.PutSetting(ctx, "assistant.task_turns", map[string]any{
+				"since": base.Add(-time.Hour),
+				"turns": map[string]any{
+					todoID: map[string]any{
+						"machine": "box", "session": sid, "key": "turn-2", "rev": 20,
+						"seen": tPrimaryEnd, "state": "done", "work": tRework.Add(time.Minute), "at": tPrimaryEnd,
+						"judged": map[string]any{
+							"check": map[string]any{"verdict": "done", "reason": "done"},
+							"at":    tPrimaryEnd.Add(time.Second),
+						},
+					},
+				},
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			hub2 := &reopenDeadlockHub{settleIntegrationHub: newSettleIntegrationHub(t, "")}
+			hub2.setJudge("", true)
+			hub2.setSessions("server", proto.Session{
+				SessionID: "main0001", MachineID: "server", Assistant: true,
+				Status: proto.StatusIdle, State: proto.StateIdle, Cwd: "/home/u/.persona/assistant",
+			})
+			hub2.setItems(sid, closedClaudeItems(tPrimaryEnd, "turn-2", "Primary done.")...)
+			hub2.setItems(peerSID, tc.peerItems...)
+			hub2.setSessions("box",
+				proto.Session{
+					SessionID: sid, MachineID: "box", Agent: "claude", Title: "Primary",
+					Status: proto.StatusDone, State: proto.StateUnread, Cwd: "/code/app",
+					Capabilities: &proto.SessionCapabilities{Read: true, Send: true}, UpdatedAt: tPrimaryEnd, Rev: 20,
+				},
+				proto.Session{
+					SessionID: peerSID, MachineID: "box", Agent: "claude", Title: "Helper",
+					Status: proto.StatusDone, State: proto.StateUnread, Cwd: "/code/app",
+					Capabilities: &proto.SessionCapabilities{Read: true, Send: true}, UpdatedAt: tc.peerAt, Rev: 8,
+				},
+			)
+			devs2 := &reopenDeadlockDevices{
+				settleIntegrationDevices: &settleIntegrationDevices{Devices: devices.New(devices.Options{}), hub: hub2.settleIntegrationHub},
+				hub2:                     hub2,
+			}
+			s2 := assistant.New(assistant.Options{Hub: hub2, Devices: devs2, Store: func() assistant.Store { return database }, Logf: safeTestLogf(t)})
+			t.Cleanup(s2.Close)
+
+			view, err := runToolOn(t, s2, "server", "main0001", "task_get", map[string]any{"id": todoID})
+			if err != nil {
+				t.Fatalf("task_get: %v", err)
+			}
+			blocked := strings.Contains(view, "new_round_pending")
+			beforeJudge := hub2.judgeCalls.Load()
+			res, rerr := runToolOn(t, s2, "server", "main0001", "task_review", map[string]any{
+				"todo_id": todoID, "verdict": "accepted", "note": "verified", "checks": acceptChecks(),
+			})
+			accepted := rerr == nil && readReopenTodo(t, s2, todoID).DoneAt != nil
+			if accepted != tc.wantAccept || blocked == accepted {
+				t.Fatalf("%s: blocked=%v accepted=%v wantAccept=%v res=%q err=%v", tc.name, blocked, accepted, tc.wantAccept, res, rerr)
+			}
+			if tc.wantAccept && hub2.judgeCalls.Load() != beforeJudge {
+				t.Fatalf("%s: expected 0 judge calls, got %d", tc.name, hub2.judgeCalls.Load()-beforeJudge)
+			}
+		})
 	}
 }

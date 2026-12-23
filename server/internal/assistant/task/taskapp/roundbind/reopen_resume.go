@@ -790,33 +790,6 @@ func SetTimeFlag(m *map[string]time.Time, key string, at time.Time) bool {
 	return true
 }
 
-// CheckStaleAccept runs the stale-accept guard for task_review(accepted): when a task has a
-// resumed round or a persisted unconfirmed compaction list edge, it refuses while any active
-// non-compaction agent row is working or blocked, verifies an unconfirmed edge against its
-// transcript before clearing it (failing closed if unreachable, open, or newly finished), and
-// optionally reconciles stopped unjudged resumed rounds when allowReconcile is true.
-func CheckStaleAccept(hasResumed, suppressedWork, allowReconcile bool, activeWorking, confirmIdle func() bool, workingErr, refusal func() error, reconcile func()) error {
-	if !hasResumed && !suppressedWork {
-		return nil
-	}
-	if activeWorking() {
-		return workingErr()
-	}
-	if suppressedWork && !confirmIdle() {
-		return workingErr()
-	}
-	if !hasResumed {
-		return nil
-	}
-	if err := refusal(); err == nil {
-		return nil
-	}
-	if allowReconcile && reconcile != nil {
-		reconcile()
-	}
-	return refusal()
-}
-
 // CheckStaleAcceptWithFallback runs the active-work and unconfirmed-start guards first, checks
 // whether session evidence already proves no new work ran in the resumed round (avoiding redundant
 // reconciliation or re-judging of pre-resumed turns), then falls back to stopped-round
@@ -877,8 +850,32 @@ func CheckStaleAcceptWithFallback(
 	return stillStopped, nil
 }
 
+// LinkedSessionID returns the active linked session ID matching c (including session aliases),
+// falling back to c.SessionID when no active link matches.
+func LinkedSessionID(c proto.Session, count int, at func(int) (machine, sid string, active bool)) string {
+	for i := range count {
+		m, sid, active := at(i)
+		if active && m == c.MachineID && proto.SessionNamesID(c, sid) {
+			return sid
+		}
+	}
+	return c.SessionID
+}
+
+// IsSupervisorReviewBoundary reports whether a stored Supervision.Reviews entry reflects an
+// explicit supervisor or owner review rather than an automatic system park, timeout, code-review
+// rework, handoff wait, outbound commitment escalation, or agent self-registered wait.
+func IsSupervisorReviewBoundary(by, verdict, waitingOn, outwardPrev, note, recordedBy string, automatic, agentWait, handoff bool) bool {
+	if by != "" || verdict == "timed_out" || automatic || agentWait || handoff ||
+		waitingOn == "todo_handoff" || outwardPrev != "" ||
+		strings.HasPrefix(note, "outward-promise:") || strings.HasPrefix(recordedBy, "agent:") {
+		return false
+	}
+	return true
+}
+
 // PriorRoundBoundary returns the latest non-zero timestamp strictly before resumedAt among
-// roundClosedAt and the task's recorded reviews.
+// roundClosedAt and the task's supervisor-written reviews.
 func PriorRoundBoundary(resumedAt, roundClosedAt time.Time, reviewCount int, reviewAt func(int) time.Time) time.Time {
 	var bound time.Time
 	consider := func(at time.Time) {
@@ -924,13 +921,14 @@ func hasNonCompactionItemAtOrAfter(items []proto.Item, bound time.Time) bool {
 }
 
 // ResumedTurnHasNoNewWork reports whether a stopped session's readable transcript positively proves
-// no new work ran in the resumed round starting at resumedAt. It decides from round and transcript
-// evidence alone (never runtime name or elapsed time) and fails closed on open, awaiting-answer,
-// interrupted, empty, or newer turns.
+// no new work ran in the resumed round starting at resumedAt. It decides from covering checks,
+// exact ledger turn-key matches (judged cleanly or taken up by the hub before a supervisor review
+// boundary), and recorded round-start baselines — never from node-clock vs hub-clock inference,
+// runtime names, or elapsed time.
 func ResumedTurnHasNoNewWork(
 	resumedAt time.Time,
 	reopenedAt *time.Time,
-	priorBoundary, roundClosedAt time.Time,
+	priorBoundary time.Time,
 	checkCovers bool,
 	checkAt time.Time,
 	writesNativeEnd, hasNativeEnd, closed bool,
@@ -938,22 +936,25 @@ func ResumedTurnHasNoNewWork(
 	endAt time.Time,
 	awaitingAnswer, interrupted bool,
 	items []proto.Item,
-	ledgerMatchesSession, ledgerBefore, ledgerDone, ledgerInterrupted bool,
+	ledgerMatchesSession, ledgerBefore, ledgerDone, ledgerInterrupted, ledgerHasDeferred bool,
 	ledgerKey string,
 	ledgerAt time.Time,
 	ledgerJudgedClean bool,
 	ledgerJudgedAt time.Time,
 	ledgerSameUnnamed bool,
 	roundStart RoundStart,
-	baseReadAt time.Time,
 ) bool {
 	if resumedAt.IsZero() || len(items) == 0 || !closed || endKey == "" || awaitingAnswer || interrupted {
 		return false
 	}
-	ledgerMatchedClean := ledgerMatchesSession && !ledgerBefore && ledgerDone && ledgerJudgedClean &&
-		(ledgerKey != "" && ledgerKey == endKey || ledgerSameUnnamed) &&
+	keyMatches := ledgerMatchesSession && !ledgerBefore && ledgerDone &&
+		(ledgerKey != "" && ledgerKey == endKey || ledgerSameUnnamed)
+	ledgerMatchedClean := keyMatches && ledgerJudgedClean &&
 		(reopenedAt == nil || !ledgerJudgedAt.Before(*reopenedAt))
-	if writesNativeEnd && !hasNativeEnd && !ledgerMatchedClean {
+	ledgerMatchedBeforeReview := keyMatches && !ledgerHasDeferred &&
+		!priorBoundary.IsZero() && !ledgerAt.IsZero() && !ledgerAt.After(priorBoundary) &&
+		(reopenedAt == nil || !ledgerAt.Before(*reopenedAt))
+	if writesNativeEnd && !hasNativeEnd && !ledgerMatchedClean && !ledgerMatchedBeforeReview {
 		return false
 	}
 	if hasNativeEnd && transcript.HasOpenTurn(items) {
@@ -977,39 +978,55 @@ func ResumedTurnHasNoNewWork(
 	if roundStart.Counts() {
 		return false
 	}
-	if ledgerMatchedClean {
+	if ledgerMatchedClean || ledgerMatchedBeforeReview {
 		return true
 	}
-	if endAt.IsZero() || (reopenedAt != nil && !endAt.After(*reopenedAt)) {
-		return false
-	}
-	if roundStart.Earlier() && (!roundClosedAt.IsZero() && !roundClosedAt.Before(baseReadAt) || !priorBoundary.IsZero() && !endAt.After(priorBoundary)) {
-		return true
-	}
-	return !priorBoundary.IsZero() && !endAt.After(priorBoundary)
+	return roundStart.Earlier()
 }
 
 // RecoveredPeersBlockClear reports whether any listed peer agent other than target prevents
 // multi-agent accept recovery from clearing resumed_at on target's matched prior turn or covering
-// check (peer unreadable, not closed, open, awaiting an answer, interrupted, or has a closed turn
-// at or after resumedAt not covered by checkAt).
+// check. Peers that never ran (empty readable transcript), whose end matches the recorded round
+// start (roundStart.Earlier), or whose closed/interrupted turn predates resumedAt without a
+// conflicting round start do not block; unreadable, open, awaiting-answer, newly counted
+// (roundStart.Counts), or post-resumed turns block.
 func RecoveredPeersBlockClear(
 	agents []proto.Session,
 	target proto.Session,
 	resumedAt time.Time,
 	checkCovers bool,
 	checkAt time.Time,
-	readPeer func(proto.Session) (items []proto.Item, read bool, endAt time.Time, closed, awaitingAnswer, interrupted bool),
+	roundLink RoundLink,
+	readPeer func(proto.Session) (items []proto.Item, read bool, endKey string, endAt time.Time, closed, awaitingAnswer, interrupted bool),
 ) bool {
 	for _, peer := range agents {
 		if peer.MachineID == target.MachineID && peer.SessionID == target.SessionID {
 			continue
 		}
-		pItems, pRead, pAt, pClosed, pAwaiting, pInterrupted := readPeer(peer)
-		if !pRead || !pClosed || pAwaiting || transcript.HasOpenTurn(pItems) || pInterrupted {
+		pItems, pRead, pKey, pAt, pClosed, pAwaiting, pInterrupted := readPeer(peer)
+		if !pRead || pAwaiting || transcript.HasOpenTurn(pItems) {
+			return true
+		}
+		if roundLink != nil {
+			if _, rs := roundLink(peer, pKey); rs.Counts() {
+				return true
+			} else if rs.Earlier() {
+				continue
+			}
+		}
+		if len(pItems) == 0 {
+			continue
+		}
+		if !pClosed {
 			return true
 		}
 		if !pAt.IsZero() && !pAt.Before(resumedAt) && !(checkCovers && !pAt.After(checkAt)) {
+			return true
+		}
+		if hasNonCompactionItemAtOrAfter(pItems, resumedAt) && !(checkCovers && !hasNonCompactionItemAtOrAfter(pItems, checkAt.Add(time.Nanosecond))) {
+			return true
+		}
+		if pInterrupted && pAt.IsZero() {
 			return true
 		}
 	}
@@ -1025,7 +1042,7 @@ func ReviewNoNewWork(
 	reopenedAt *time.Time,
 	roundClosedAt time.Time,
 	reviewCount int,
-	reviewAt func(int) time.Time,
+	reviewInfo func(int) (at time.Time, supervisorBoundary, isRework bool),
 	followedUpAt *time.Time,
 	progKind string,
 	progAt, lastRev time.Time,
@@ -1033,7 +1050,7 @@ func ReviewNoNewWork(
 	checkCovers bool,
 	checkAt time.Time,
 	startInFlight, settling, turnStartHeard, hasSettleTimer, unconfirmedStart, autoReviewRunning bool,
-	known, ledgerBefore, ledgerDone, ledgerInterrupted, ledgerJudged, ledgerJudgedClean bool,
+	known, ledgerBefore, ledgerDone, ledgerInterrupted, ledgerJudgedClean bool,
 	ledgerMachine, ledgerSession, ledgerKey string,
 	ledgerWork, ledgerAt, ledgerJudgedAt time.Time,
 	ledgerFailures int,
@@ -1049,33 +1066,113 @@ func ReviewNoNewWork(
 	settledIn func([]proto.Session, proto.Session) bool,
 	readTurn func(proto.Session) (items []proto.Item, read bool, endKey string, endAt time.Time, closed, awaitingAnswer, interrupted, sameUnnamed bool),
 	roundLink RoundLink,
-	baseReadAt func(proto.Session) time.Time,
 	recheckTask func() bool,
 ) (func() bool, bool) {
 	if activeCount == 0 || resumedAt.IsZero() {
 		return nil, true
 	}
-	priorBound := PriorRoundBoundary(resumedAt, roundClosedAt, reviewCount, reviewAt)
+	var latestRework time.Time
+	priorBound := PriorRoundBoundary(resumedAt, roundClosedAt, reviewCount, func(i int) time.Time {
+		at, supervisorBoundary, isRework := reviewInfo(i)
+		if isRework && !at.IsZero() && at.Before(resumedAt) && at.After(latestRework) {
+			latestRework = at
+		}
+		if !supervisorBoundary {
+			return time.Time{}
+		}
+		return at
+	})
+	type deferredPeer struct {
+		row            proto.Session
+		provenInactive bool
+		endAt          time.Time
+	}
+	var (
+		hasCleanDirect  bool
+		hasAnchor       bool
+		anchorEndAt     time.Time
+		anchorUpdatedAt time.Time
+		pendingPeers    []deferredPeer
+	)
 	check := taskapp.ReviewResumedNoNewWork(ctx, activeCount, resumedAt,
 		startInFlight, settling, turnStartHeard, hasSettleTimer, unconfirmedStart, autoReviewRunning,
 		InterruptedSinceResumed(known, ledgerInterrupted, ledgerAt, resumedAt, progKind, progAt),
 		LastSendAfterReview(followedUpAt, lastRev, extraSends...).After(resumedAt),
-		UnjudgedResumedLedger(resumedAt, priorBound, known, ledgerDone, ledgerJudged, ledgerWork, ledgerAt, ledgerFailures, ledgerHasDeferred),
+		UnjudgedResumedLedger(resumedAt, priorBound, known, ledgerDone, ledgerJudgedClean, ledgerWork, ledgerAt, ledgerFailures, ledgerHasDeferred),
 		link, list, lookup, fresh, epoch, queued, blocked, recheckBlocked, settledIn,
 		func(c proto.Session) bool {
 			items, read, endKey, endAt, closed, awaiting, interrupted, sameUnnamed := readTurn(c)
-			if !read {
+			if !read || awaiting || transcript.HasOpenTurn(items) {
 				return false
 			}
 			nativeKey, _ := transcript.LastTurnEnd(items)
 			_, rs := roundLink(c, endKey)
-			return ResumedTurnHasNoNewWork(resumedAt, reopenedAt, priorBound, roundClosedAt, checkCovers, checkAt,
+			if rs.Counts() {
+				return false
+			}
+			matchesSess := known && ledgerMachine == c.MachineID && proto.SessionNamesID(c, ledgerSession)
+			if ResumedTurnHasNoNewWork(resumedAt, reopenedAt, priorBound, checkCovers, checkAt,
 				taskapp.WritesNativeTurnEnd(c), nativeKey != "", closed, endKey, endAt, awaiting, interrupted, items,
-				known && ledgerMachine == c.MachineID && proto.SessionNamesID(c, ledgerSession),
-				ledgerBefore, ledgerDone, ledgerInterrupted, ledgerKey, ledgerAt, ledgerJudgedClean, ledgerJudgedAt, sameUnnamed, rs, baseReadAt(c))
+				matchesSess, ledgerBefore, ledgerDone, ledgerInterrupted, ledgerHasDeferred, ledgerKey, ledgerAt, ledgerJudgedClean, ledgerJudgedAt, sameUnnamed, rs) {
+				hasCleanDirect = true
+				anchorOK := checkCovers
+				if !anchorOK && matchesSess && !ledgerBefore && ledgerDone && (ledgerKey != "" && ledgerKey == endKey || sameUnnamed) {
+					anchorAt := ledgerAt
+					if ledgerJudgedClean && !ledgerJudgedAt.IsZero() {
+						anchorAt = ledgerJudgedAt
+					}
+					anchorOK = latestRework.IsZero() || !anchorAt.Before(latestRework)
+				}
+				if anchorOK {
+					hasAnchor = true
+					if endAt.After(anchorEndAt) {
+						anchorEndAt = endAt
+					}
+					if c.UpdatedAt.After(anchorUpdatedAt) {
+						anchorUpdatedAt = c.UpdatedAt
+					}
+				}
+				return true
+			}
+			if activeCount <= 1 || matchesSess {
+				return false
+			}
+			// Assisting peer on a multi-agent task whose session is not the task's single ledger entry.
+			if len(items) == 0 {
+				pendingPeers = append(pendingPeers, deferredPeer{row: c, provenInactive: true})
+				return true
+			}
+			postResumedItem := hasNonCompactionItemAtOrAfter(items, resumedAt) &&
+				!(checkCovers && !hasNonCompactionItemAtOrAfter(items, checkAt.Add(time.Nanosecond)))
+			if postResumedItem {
+				return false
+			}
+			if rs.Earlier() {
+				pendingPeers = append(pendingPeers, deferredPeer{row: c, provenInactive: true})
+				return true
+			}
+			if !closed || endAt.IsZero() || !endAt.Before(resumedAt) {
+				return false
+			}
+			pendingPeers = append(pendingPeers, deferredPeer{row: c, endAt: endAt})
+			return true
 		})
 	if check == nil {
 		return nil, true
+	}
+	if len(pendingPeers) > 0 {
+		if !hasCleanDirect {
+			return nil, true
+		}
+		for _, p := range pendingPeers {
+			if p.provenInactive {
+				continue
+			}
+			if !hasAnchor || anchorEndAt.IsZero() || p.endAt.After(anchorEndAt) ||
+				(!p.row.UpdatedAt.IsZero() && !anchorUpdatedAt.IsZero() && p.row.UpdatedAt.After(anchorUpdatedAt)) {
+				return nil, true
+			}
+		}
 	}
 	current := func() bool { return recheckTask() && check() }
 	if !current() {

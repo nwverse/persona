@@ -3,7 +3,6 @@ package assistant
 import (
 	"context"
 	"slices"
-	"strings"
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
@@ -22,21 +21,8 @@ func taskTurnSource(t Todo, items []proto.Item) (from, source string) {
 		sup = t.Supervision.Supervisor
 	}
 	return taskapp.TaskTurnSource(sup, items, func(it proto.Item, src *proto.MessageSource) bool {
-		return ownTaskInput(t, it, src)
+		return taskapp.OwnTaskInput(taskStartIDPrefix, t.Origin, sup, t.Notes, it, src)
 	})
-}
-
-// ownTaskInput says whether a line with a conversation source (#26538) is the task's own input rather than another
-// conversation's: its start prompt (the start's client id, or its words), or words from the conversation that handed
-// it out or supervises it. The checks after the source (a side-conversation wrapping, a peer, an injection) still apply.
-func ownTaskInput(t Todo, it proto.Item, source *proto.MessageSource) bool {
-	switch id := source.ConversationID; {
-	case strings.HasPrefix(it.ClientMsgID, taskStartIDPrefix):
-		return true
-	case id != "" && (id == t.Origin || t.Supervision != nil && id == t.Supervision.Supervisor):
-		return true
-	}
-	return t.Notes != "" && taskapp.SameTaskRequest(it.Text, t.Notes)
 }
 
 func freshTaskDoneReport(t Todo, items []proto.Item, since time.Time) (text string, evidence []string, ok bool) {

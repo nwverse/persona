@@ -698,6 +698,19 @@ func WithPersonWait(
 	return agents
 }
 
+// OwnTaskInput reports whether a message with a conversation source (#26538) is the task's own
+// input rather than another conversation's: its start prompt, words from the conversation that
+// handed it out or supervises it, or words matching the task's notes.
+func OwnTaskInput(startIDPrefix, origin, supervisor, notes string, it proto.Item, source *proto.MessageSource) bool {
+	switch id := source.ConversationID; {
+	case strings.HasPrefix(it.ClientMsgID, startIDPrefix):
+		return true
+	case id != "" && (id == origin || supervisor != "" && id == supervisor):
+		return true
+	}
+	return notes != "" && SameTaskRequest(it.Text, notes)
+}
+
 // CurrentTaskAgents filters out superseded sessions listed in gone.
 func CurrentTaskAgents(agents []proto.Session, gone map[[2]string]bool) []proto.Session {
 	if len(gone) == 0 {

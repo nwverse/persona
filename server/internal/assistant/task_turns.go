@@ -1080,7 +1080,7 @@ func (s *Service) roundLink(ctx context.Context, t Todo) roundbind.RoundLink {
 	}
 	return roundbind.NewRoundLink(append(roundOpens(t), &closed, &judged), func(c proto.Session) (bool, time.Time, bool) {
 		for _, a := range t.Agents {
-			if a.active() && a.MachineID == c.MachineID && a.SessionID == c.SessionID {
+			if a.active() && a.MachineID == c.MachineID && proto.SessionNamesID(c, a.SessionID) {
 				return true, a.LinkedAt, a.Source == sourceSpawned
 			}
 		}
@@ -1453,16 +1453,14 @@ func (s *Service) recoverUnjudgedResumed(ctx context.Context, t Todo, curRaw []p
 	e, known := s.turnOf(ctx, cur.ID)
 	progKind, progAt, _ := supervisionTimes(cur.Supervision)
 	checkWork, matches, checkCovered := maxTime(maxTime(taskWorkingSince(s, cur.ID), resumedAt), checkAt), known && e.of(target, end), checkCovers && (!closed || !end.At.After(checkAt)) && s.taskWorkCurrent(cur.ID, checkAt)
-	if forAccept && len(agents) > 1 && (matches || checkCovered) && roundbind.RecoveredPeersBlockClear(agents, target, resumedAt, checkCovers, checkAt, func(peer proto.Session) ([]proto.Item, bool, time.Time, bool, bool, bool) {
-		pi, ok := s.lastTurnItems(ctx, peer.MachineID, peer.SessionID)
-		if !ok {
-			return nil, false, time.Time{}, false, false, false
-		}
-		pe, pc := turnEndForSession(peer, pi)
-		return pi, true, pe.At, pc, taskTurnAwaitingAnswer(pi), pc && taskapp.TurnEndInterrupted(pi)
+	if forAccept && len(agents) > 1 && (matches || checkCovered) && roundbind.RecoveredPeersBlockClear(agents, target, resumedAt, checkCovers, checkAt, s.roundLink(ctx, cur), func(peer proto.Session) ([]proto.Item, bool, string, time.Time, bool, bool, bool) {
+		return readResumedTurn(ctx, s, peer)
 	}) {
 		return
 	}
+	settleSID := roundbind.LinkedSessionID(target, len(cur.Agents), func(i int) (string, string, bool) {
+		return cur.Agents[i].MachineID, cur.Agents[i].SessionID, cur.Agents[i].active()
+	})
 	markLooked := func() {
 		roundbind.RunLocked(&b.mu, func() { b.proofs.SaveResumed(cur.ID, resumedAt, target, conn, gen) })
 	}
@@ -1472,7 +1470,7 @@ func (s *Service) recoverUnjudgedResumed(ctx context.Context, t Todo, curRaw []p
 	roundbind.DispatchRecoveredTurn(forAccept, closed, taskTurnAwaitingAnswer(items), closed && taskapp.TurnEndInterrupted(items), taskapp.ProvenStoppedRow(target),
 		matches, matches && e.State == turnInterrupted, matches && e.Silent == "" && !e.Receipt && e.Signal == nil, checkCovered, items,
 		func() { finishStoppedResumedAccept(ctx, s, cur, resumedAt, checkWork, progKind, progAt, checkCovers) }, markLooked, markRec,
-		func() { emitNativeInterruptedForTarget(ctx, s, cur, target, items) }, func() { _ = s.settleTurn(ctx, target.MachineID, target.SessionID, cur.ID) },
+		func() { emitNativeInterruptedForTarget(ctx, s, cur, target, items) }, func() { _ = s.settleTurn(ctx, target.MachineID, settleSID, cur.ID) },
 		func() {
 			workAt, jSkip, runCur := maxTime(e.Work, resumedAt), "", false
 			if e.Judged != nil {
@@ -1483,7 +1481,7 @@ func (s *Service) recoverUnjudgedResumed(ctx context.Context, t Todo, curRaw []p
 				func() { s.discardTurnJudgment(ctx, cur.ID, e.Work, false); e.Judged = nil }, func() { s.resumeTurn(ctx, cur, e) })
 		},
 		func() int {
-			if res := s.settleTurn(ctx, target.MachineID, target.SessionID, cur.ID); res != settleLater || !forAccept || len(activeUnsupersededAgents(cur, supersededAgents(cur, curRaw))) <= len(agents) {
+			if res := s.settleTurn(ctx, target.MachineID, settleSID, cur.ID); res != settleLater || !forAccept || len(activeUnsupersededAgents(cur, supersededAgents(cur, curRaw))) <= len(agents) {
 				return int(res)
 			}
 			_, _ = s.takeTurn(ctx, cur, target, items, end, true, maxTime(checkWork, end.At), turnDone)
@@ -1568,7 +1566,11 @@ func confirmUnconfirmedIdle(ctx context.Context, s *Service, tp *Todo, suppresse
 		func(c proto.Session) (string, bool, bool, bool, bool, bool, bool, []proto.Item) {
 			return readUnconfirmedTurn(ctx, s, t.ID, c)
 		},
-		func(gctx context.Context, c proto.Session) { _ = s.settleTurn(gctx, c.MachineID, c.SessionID, t.ID) },
+		func(gctx context.Context, c proto.Session) {
+			_ = s.settleTurn(gctx, c.MachineID, roundbind.LinkedSessionID(c, len(t.Agents), func(i int) (string, string, bool) {
+				return t.Agents[i].MachineID, t.Agents[i].SessionID, t.Agents[i].active()
+			}), t.ID)
+		},
 		func() (bool, func(context.Context)) {
 			var chosen func(context.Context)
 			return roundbind.PickUnlistedResumed(len(unlisted), s.tasks.turns.judging.Stopped, func(i int) (bool, bool, bool, time.Time, bool, bool, []proto.Item, bool, bool, bool, bool, func()) {
@@ -1614,6 +1616,14 @@ func resumedSendAndTimerState(s *Service, t Todo) (extra []time.Time, timer bool
 	})
 	return
 }
+func readResumedTurn(ctx context.Context, s *Service, c proto.Session) ([]proto.Item, bool, string, time.Time, bool, bool, bool) {
+	items, ok := s.lastTurnItems(ctx, c.MachineID, c.SessionID)
+	if !ok {
+		return nil, false, "", time.Time{}, false, false, false
+	}
+	end, closed := turnEndForSession(c, items)
+	return items, true, end.Key, end.At, closed, taskTurnAwaitingAnswer(items), closed && taskapp.TurnEndInterrupted(items)
+}
 func resumedNoNewWork(ctx context.Context, s *Service, t Todo) (func() bool, bool) {
 	if cur, ok := s.todoNow(t.ID); ok {
 		t = cur
@@ -1629,12 +1639,17 @@ func resumedNoNewWork(ctx context.Context, s *Service, t Todo) (func() bool, boo
 	progKind, progAt, lastRev := supervisionTimes(t.Supervision)
 	roundClosedAt, _ := roundClosed(ctx, s, t.ID, time.Time{})
 	checkCovers, checkAt := checkCoversTodo(t, &at)
-	_, baseOf := s.tasks.turns.rounds.Of(ctx, s.store(), t.ID)
 	return roundbind.ReviewNoNewWork(ctx, at, t.ReopenedAt, roundClosedAt, len(t.Supervision.Reviews),
-		func(i int) time.Time { return t.Supervision.Reviews[i].At }, t.Supervision.FollowedUpAt, progKind, progAt, lastRev, extra,
+		func(i int) (time.Time, bool, bool) {
+			r, recBy := t.Supervision.Reviews[i], ""
+			if r.Evidence != nil {
+				recBy = r.Evidence.RecordedBy
+			}
+			return r.At, roundbind.IsSupervisorReviewBoundary(r.By, r.Verdict, r.WaitingOn, r.OutwardPreviousState, r.Note, recBy, r.Automatic != nil, r.AgentWait != nil, r.Handoff != nil), r.Verdict == reviewRework
+		}, t.Supervision.FollowedUpAt, progKind, progAt, lastRev, extra,
 		checkCovers && s.taskWorkCurrent(t.ID, checkAt), checkAt, s.taskStartInFlight(t.ID), settling, heard, hasTimer, unconf,
 		t.Supervision.AutoReview != nil && t.Supervision.AutoReview.State == autoRunning,
-		known, e.State == turnBefore, e.State == turnDone, e.State == turnInterrupted, e.Judged != nil,
+		known, e.State == turnBefore, e.State == turnDone, e.State == turnInterrupted,
 		e.Judged != nil && e.Judged.Err == "" && e.Judged.Skip == "" && e.JudgeFailures == 0 && e.deferredAction() == nil,
 		e.Machine, e.Session, e.Key, e.Work, e.At, e.judgedAt(), e.JudgeFailures, e.deferredAction() != nil,
 		len(active), func(i int) (string, string, time.Time) {
@@ -1647,13 +1662,9 @@ func resumedNoNewWork(ctx context.Context, s *Service, t Todo) (func() bool, boo
 		func(c proto.Session) bool { return limitTakenUp(c, time.Now()) || transientRateLimited(c) },
 		func(all []proto.Session, c proto.Session) bool { return taskAgentSettledIn(t, all, c) },
 		func(c proto.Session) ([]proto.Item, bool, string, time.Time, bool, bool, bool, bool) {
-			_, items, err := fetchLastTurns(ctx, s, c.MachineID, c.SessionID, 1)
-			if err != nil {
-				return nil, false, "", time.Time{}, false, false, false, false
-			}
-			end, closed := turnEndForSession(c, items)
-			return items, true, end.Key, end.At, closed, taskTurnAwaitingAnswer(items), closed && taskapp.TurnEndInterrupted(items), e.sameUnnamed(c, items, end)
-		}, s.roundLink(ctx, t), func(c proto.Session) time.Time { _, r, _ := baseOf(c); return r },
+			items, ok, key, endAt, closed, awaiting, interrupted := readResumedTurn(ctx, s, c)
+			return items, ok, key, endAt, closed, awaiting, interrupted, ok && e.sameUnnamed(c, items, turnClose{Key: key, At: endAt})
+		}, s.roundLink(ctx, t),
 		func() bool { return resumedReviewStillCurrent(s, t.ID, at, active, mark, true) })
 }
 func reconcileStoppedResumedForAccept(ctx context.Context, s *Service, t Todo, readOnlyFallback bool) Todo {
