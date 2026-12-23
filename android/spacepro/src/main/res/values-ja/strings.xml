@@ -2277,7 +2277,9 @@
     <string name="spacepro_machine_mgmt_gateway_quotas_empty">ゲートウェイクォータの情報はありません。</string>
     <string name="spacepro_machine_mgmt_gateway_quotas_unsupported">この Persona サーバーではゲートウェイクォータの概要を利用できません。</string>
     <string name="spacepro_machine_mgmt_notice_reconnecting">再接続を要求しました。コンピューターのオンライン復帰を待っています。</string>
+    <string name="spacepro_machine_mgmt_notice_reconnected">コンピューターがオンラインに戻りました。</string>
     <string name="spacepro_machine_mgmt_notice_deploy_started">再デプロイを開始しました。進捗は自動的に表示されます。</string>
+    <string name="spacepro_machine_mgmt_notice_deploy_completed">再デプロイが完了しました。</string>
     <string name="spacepro_machine_mgmt_notice_renamed">コンピューター名を更新しました。</string>
     <string name="spacepro_machine_mgmt_notice_removal_requested">削除リクエストを送信しました。Persona サーバーがコンピューター一覧を更新するのを待っています。</string>
     <string name="spacepro_machine_mgmt_notice_removed">コンピューターを削除しました。</string>

@@ -2302,7 +2302,9 @@
     <string name="spacepro_machine_mgmt_gateway_quotas_empty">No gateway quotas reported.</string>
     <string name="spacepro_machine_mgmt_gateway_quotas_unsupported">Gateway quota summaries are unavailable on this Persona server.</string>
     <string name="spacepro_machine_mgmt_notice_reconnecting">Reconnect requested. Waiting for the computer to come back online.</string>
+    <string name="spacepro_machine_mgmt_notice_reconnected">Computer is back online.</string>
     <string name="spacepro_machine_mgmt_notice_deploy_started">Redeploy started. Progress will appear automatically.</string>
+    <string name="spacepro_machine_mgmt_notice_deploy_completed">Redeploy completed.</string>
     <string name="spacepro_machine_mgmt_notice_renamed">Computer name updated.</string>
     <string name="spacepro_machine_mgmt_notice_removal_requested">Removal requested. Waiting for the Persona server to update the computer list.</string>
     <string name="spacepro_machine_mgmt_notice_removed">Computer removed.</string>

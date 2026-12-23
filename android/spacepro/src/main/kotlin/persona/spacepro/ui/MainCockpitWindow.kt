@@ -1238,7 +1238,13 @@ private fun CockpitContent(
                                     SpatialWorkbenchPane(
                                         destination = dest,
                                         state = state,
-                                        onRefresh = { controller.refreshHubParity() },
+                                        onRefresh = {
+                                            if (dest == HubWebDestination.Machines) {
+                                                controller.refreshMachinesWorkbench(expectedHubGen = hubGen)
+                                            } else {
+                                                controller.refreshHubParity()
+                                            }
+                                        },
                                         onOpenWebView = { controller.openHubWebDestination(dest, forceWeb = true, expectedHubGen = hubGen) },
                                         onToggleInboxDone = controller::setInboxItemDone,
                                         onCreateTodo = controller::createTodo,

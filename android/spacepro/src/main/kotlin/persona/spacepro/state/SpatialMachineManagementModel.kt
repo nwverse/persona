@@ -19,7 +19,9 @@ import kotlin.math.roundToInt
 /** Notice kinds published by Wave 45 Native Machine Management actions. */
 enum class SpatialMachineNoticeKind {
     Reconnecting,
+    Reconnected,
     DeployStarted,
+    DeployCompleted,
     Renamed,
     RemovalRequested,
     Removed,
@@ -57,10 +59,11 @@ data class SpatialMachineRenameDraft(
     val errorDetail: String? = null,
 )
 
-/** Active 2-step remove confirmation bound to a single machine and monotonic token. */
+/** Active 2-step remove confirmation bound to a single machine, its normalized manager owner, and monotonic token. */
 data class SpatialMachineRemovePrompt(
     val machineId: String,
     val displayName: String,
+    val managerOwner: String? = null,
     val confirmToken: Long,
     val removing: Boolean = false,
     val errorKind: SpatialMachineErrorKind? = null,
@@ -218,6 +221,9 @@ object SpatialMachineManagementModel {
 
     fun canRemove(isDemo: Boolean, hubFeatures: Set<String>): Boolean =
         isDemo || FEATURE_MACHINE_REMOVE in hubFeatures
+
+    fun normalizeManagerOwner(raw: String?): String? =
+        raw?.trim()?.takeIf(String::isNotEmpty)
 
     /**
      * Validates a computer rename input per `docs/protocol/protocol.md` ("Renaming a computer"):

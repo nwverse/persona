@@ -1768,8 +1768,38 @@ class SpatialAppController(
     fun refreshHubParity(automatic: Boolean = false) {
         parityCoordinator.refreshHubParity(coalesceIfActive = automatic)
         machineMetricsCoordinator.refreshNonHourHistories(coalesceIfActive = automatic)
-        if (!automatic && _state.value.machineManagement.gatewayQuotas.expanded) {
-            machineManagementCoordinator.refreshGatewayQuotas(forceRefresh = true)
+    }
+
+    /**
+     * Explicit refresh for the Machines workbench toolbar: refreshes parity/telemetry, retries
+     * expanded gateway quotas, and triggers a generation- and revocation-fenced live snapshot
+     * refresh so any pending machine removal or roster drift recovers cleanly.
+     */
+    fun refreshMachinesWorkbench(expectedHubGen: Long? = null) {
+        val (genAllowed, liveRefreshGen) = synchronized(runtime.hubStorageLock) {
+            val curGen = runtime.lifecycleGen
+            if (expectedHubGen != null && curGen != expectedHubGen) {
+                false to null
+            } else {
+                val live = _state.value.workspaceMode as? WorkspaceMode.Live
+                val canRefreshLive = live != null &&
+                    live.connectionState != ConnectionState.Revoked &&
+                    runtime.activeLiveConnection?.state?.value != ConnectionState.Revoked
+                true to (if (canRefreshLive) curGen else null)
+            }
+        }
+        if (!genAllowed) return
+        refreshHubParity(automatic = false)
+        if (_state.value.machineManagement.gatewayQuotas.expanded) {
+            machineManagementCoordinator.refreshGatewayQuotas(forceRefresh = true, expectedHubGen = expectedHubGen)
+        }
+        if (liveRefreshGen != null) {
+            val testOverride = snapshotRefreshOverrideForTest
+            if (testOverride != null) {
+                testOverride(liveRefreshGen, null)
+            } else {
+                connectionCoordinator.requestLiveSnapshotRefresh(liveRefreshGen, null)
+            }
         }
     }
     fun setInboxItemDone(itemId: String, done: Boolean) = parityCoordinator.setInboxItemDone(itemId, done)

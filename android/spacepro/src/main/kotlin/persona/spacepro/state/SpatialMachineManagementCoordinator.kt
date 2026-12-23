@@ -96,6 +96,7 @@ internal class SpatialMachineManagementCoordinator(
 
     private var activeGatewayQuotasReqId: Long? = null
     private var gatewayQuotasJob: Job? = null
+    private var activeGatewayQuotasMachineIds: Set<String> = emptySet()
 
     private val activeHerdrReqByMachine = HashMap<String, Long>()
     private val herdrJobByMachine = HashMap<String, Job>()
@@ -117,6 +118,7 @@ internal class SpatialMachineManagementCoordinator(
     private var renameJob: Job? = null
     private var activeRemoveReqId: Long? = null
     private var removeJob: Job? = null
+    private var dispatchedRemoveMachineId: String? = null
     private val pendingRemovalNoticeMachineIds = LinkedHashSet<String>()
 
     // Stateful Demo overlays (reset cleanly in clearLocked()).
@@ -140,8 +142,10 @@ internal class SpatialMachineManagementCoordinator(
             activeDeployReqByMachine.size +
             deployJobByMachine.size +
             pendingRemovalNoticeMachineIds.size +
+            (if (dispatchedRemoveMachineId != null) 1 else 0) +
             (if (activeGatewayQuotasReqId != null) 1 else 0) +
             (if (gatewayQuotasJob != null) 1 else 0) +
+            activeGatewayQuotasMachineIds.size +
             (if (activeRenameReqId != null) 1 else 0) +
             (if (renameJob != null) 1 else 0) +
             (if (activeRemoveReqId != null) 1 else 0) +
@@ -244,7 +248,7 @@ internal class SpatialMachineManagementCoordinator(
      * strictly monotonic and never resets, cleared entries cannot be resurrected by late completions.
      */
     fun clearLocked() {
-        gatewayQuotasJob?.cancel(); gatewayQuotasJob = null; activeGatewayQuotasReqId = null
+        gatewayQuotasJob?.cancel(); gatewayQuotasJob = null; activeGatewayQuotasReqId = null; activeGatewayQuotasMachineIds = emptySet()
         herdrJobByMachine.values.forEach { it.cancel() }; herdrJobByMachine.clear(); activeHerdrReqByMachine.clear()
         herdrStartJobByMachine.values.forEach { it.cancel() }; herdrStartJobByMachine.clear(); activeHerdrStartReqByMachine.clear()
         launchersJobByMachine.values.forEach { it.cancel() }; launchersJobByMachine.clear(); activeLaunchersReqByMachine.clear()
@@ -252,7 +256,7 @@ internal class SpatialMachineManagementCoordinator(
         reconnectJobByMachine.values.forEach { it.cancel() }; reconnectJobByMachine.clear(); activeReconnectReqByMachine.clear()
         deployJobByMachine.values.forEach { it.cancel() }; deployJobByMachine.clear(); activeDeployReqByMachine.clear()
         renameJob?.cancel(); renameJob = null; activeRenameReqId = null
-        removeJob?.cancel(); removeJob = null; activeRemoveReqId = null
+        removeJob?.cancel(); removeJob = null; activeRemoveReqId = null; dispatchedRemoveMachineId = null
         pendingRemovalNoticeMachineIds.clear()
         removeConfirmSeq++
         demoHerdrByMachine.clear()
@@ -272,7 +276,7 @@ internal class SpatialMachineManagementCoordinator(
             renameJob?.cancel(); renameJob = null; activeRenameReqId = null
         }
         if (clearRemove) {
-            removeJob?.cancel(); removeJob = null; activeRemoveReqId = null; removeConfirmSeq++
+            removeJob?.cancel(); removeJob = null; activeRemoveReqId = null; dispatchedRemoveMachineId = null; removeConfirmSeq++
         }
         if (clearRename || clearRemove) {
             state.update { current ->
@@ -294,6 +298,10 @@ internal class SpatialMachineManagementCoordinator(
             }
         }
     }
+
+    private fun matchesRemoveTarget(machine: Machine, prompt: SpatialMachineRemovePrompt): Boolean =
+        machine.displayName == prompt.displayName &&
+            SpatialMachineManagementModel.normalizeManagerOwner(machine.manager) == prompt.managerOwner
 
     /**
      * Reconciles per-machine management drafts, prompts, in-flight jobs, and `selectedMachineFilterId`
@@ -330,26 +338,43 @@ internal class SpatialMachineManagementCoordinator(
             renameJob?.cancel(); renameJob = null; activeRenameReqId = null
         }
         val removePromptTarget = mm.removePrompt
+        val removeTargetLive = removePromptTarget?.let { liveById[it.machineId] }
+        val eventConfirmedDispatchedRemove = dispatchedRemoveMachineId != null && dispatchedRemoveMachineId !in liveIds
         val clearRemove = removePromptTarget != null && (
-            removePromptTarget.machineId !in liveIds ||
-                liveById[removePromptTarget.machineId]?.displayName != removePromptTarget.displayName
+            removeTargetLive == null || !matchesRemoveTarget(removeTargetLive, removePromptTarget)
             )
-        if (clearRemove) {
-            removeJob?.cancel(); removeJob = null; activeRemoveReqId = null; removeConfirmSeq++
+        if (clearRemove || eventConfirmedDispatchedRemove) {
+            removeJob?.cancel(); removeJob = null; activeRemoveReqId = null; dispatchedRemoveMachineId = null; removeConfirmSeq++
         }
         val clearFilter = curState.selectedMachineFilterId?.let { it !in liveIds } == true
         val confirmedRemovedIds = pendingRemovalNoticeMachineIds.filter { it !in liveIds }
         if (confirmedRemovedIds.isNotEmpty()) {
             pendingRemovalNoticeMachineIds.removeAll(confirmedRemovedIds.toSet())
         }
-        val upgradeRemovalNotice = confirmedRemovedIds.isNotEmpty() &&
-            pendingRemovalNoticeMachineIds.isEmpty() &&
-            mm.globalFeedback?.noticeKind == SpatialMachineNoticeKind.RemovalRequested
+        val publishRemovedNotice = eventConfirmedDispatchedRemove || (
+            confirmedRemovedIds.isNotEmpty() &&
+                pendingRemovalNoticeMachineIds.isEmpty() &&
+                mm.globalFeedback?.noticeKind == SpatialMachineNoticeKind.RemovalRequested
+            )
+        val gatewayInFlightInvalidated = activeGatewayQuotasReqId != null &&
+            activeGatewayQuotasMachineIds.any { it !in liveIds }
+        if (gatewayInFlightInvalidated) {
+            gatewayQuotasJob?.cancel(); gatewayQuotasJob = null
+            activeGatewayQuotasReqId = null
+            activeGatewayQuotasMachineIds = emptySet()
+        }
+        val filteredGateways = mm.gatewayQuotas.gateways.filter { ans ->
+            val mid = ans.machine?.trim()
+            mid.isNullOrEmpty() || mid in liveIds
+        }
+        val prunedGatewayEntries = filteredGateways.size != mm.gatewayQuotas.gateways.size
         val staleNoticeIds = mm.byMachine.entries.mapNotNullTo(HashSet()) { (mid, row) ->
             val live = liveById[mid] ?: return@mapNotNullTo null
             val kind = row.feedback?.noticeKind ?: return@mapNotNullTo null
             val contradicted = (kind == SpatialMachineNoticeKind.Reconnecting && live.online) ||
+                (kind == SpatialMachineNoticeKind.Reconnected && !live.online) ||
                 (kind == SpatialMachineNoticeKind.DeployStarted && !live.deploying && !live.deployError.isNullOrBlank()) ||
+                (kind == SpatialMachineNoticeKind.DeployCompleted && !live.deploying && !live.deployError.isNullOrBlank()) ||
                 (kind == SpatialMachineNoticeKind.HerdrStarted && !live.online)
             if (contradicted) mid else null
         }
@@ -360,7 +385,9 @@ internal class SpatialMachineManagementCoordinator(
             clearRename ||
             clearRemove ||
             clearFilter ||
-            upgradeRemovalNotice ||
+            publishRemovedNotice ||
+            gatewayInFlightInvalidated ||
+            prunedGatewayEntries ||
             staleNoticeIds.isNotEmpty() ||
             resetRemovingId != null
         ) {
@@ -376,13 +403,20 @@ internal class SpatialMachineManagementCoordinator(
                         nextBy = nextBy + (mid to row.copy(feedback = null))
                     }
                 }
-                val nextGlobalFeedback = if (
-                    upgradeRemovalNotice &&
-                    curMm.globalFeedback?.noticeKind == SpatialMachineNoticeKind.RemovalRequested
-                ) {
-                    SpatialMachineFeedback(noticeKind = SpatialMachineNoticeKind.Removed)
+                val nextGlobalFeedback = when {
+                    eventConfirmedDispatchedRemove -> SpatialMachineFeedback(noticeKind = SpatialMachineNoticeKind.Removed)
+                    publishRemovedNotice && curMm.globalFeedback?.noticeKind == SpatialMachineNoticeKind.RemovalRequested ->
+                        SpatialMachineFeedback(noticeKind = SpatialMachineNoticeKind.Removed)
+                    else -> curMm.globalFeedback
+                }
+                val nextGatewayQuotas = if (gatewayInFlightInvalidated || prunedGatewayEntries) {
+                    curMm.gatewayQuotas.copy(
+                        loading = if (gatewayInFlightInvalidated) false else curMm.gatewayQuotas.loading,
+                        loaded = if (prunedGatewayEntries || gatewayInFlightInvalidated) false else curMm.gatewayQuotas.loaded,
+                        gateways = if (prunedGatewayEntries) filteredGateways else curMm.gatewayQuotas.gateways,
+                    )
                 } else {
-                    curMm.globalFeedback
+                    curMm.gatewayQuotas
                 }
                 current.copy(
                     selectedMachineFilterId = if (clearFilter) null else current.selectedMachineFilterId,
@@ -390,6 +424,7 @@ internal class SpatialMachineManagementCoordinator(
                         byMachine = nextBy,
                         renameDraft = if (clearRename) null else curMm.renameDraft,
                         removePrompt = if (clearRemove) null else curMm.removePrompt,
+                        gatewayQuotas = nextGatewayQuotas,
                         globalFeedback = nextGlobalFeedback,
                     ),
                 )
@@ -597,13 +632,25 @@ internal class SpatialMachineManagementCoordinator(
                     val err = res.exceptionOrNull()
                     if (err is CancellationException) throw err
                     synchronized(hubStorageLock) {
+                        val latestMachine = state.value.deduplicatedMachines.firstOrNull { it.id == cleanId }
                         if (!isLiveAuthorityValidLocked(hubGen, conn) ||
                             activeHerdrStartReqByMachine[cleanId] != reqId ||
-                            state.value.deduplicatedMachines.none { it.id == cleanId }
+                            latestMachine == null
                         ) {
                             return@createLazyTrackedJob
                         }
                         res.onSuccess { started ->
+                            if (!latestMachine.online) {
+                                // Authoritative roster marked computer offline while startHerdr was in flight:
+                                // do not publish HerdrStarted or stale running=true state onto an offline computer.
+                                updateMachineLocked(cleanId) {
+                                    it.copy(
+                                        herdrStarting = false,
+                                        feedback = it.feedback?.takeUnless { fb -> fb.noticeKind == SpatialMachineNoticeKind.HerdrStarted },
+                                    )
+                                }
+                                return@onSuccess
+                            }
                             // Cancel & clear any lagging earlier GET /herdr so it cannot overwrite the freshly started state!
                             herdrJobByMachine.remove(cleanId)?.cancel()
                             activeHerdrReqByMachine.remove(cleanId)
@@ -968,6 +1015,7 @@ internal class SpatialMachineManagementCoordinator(
             gatewayQuotasJob?.cancel(); gatewayQuotasJob = null
             val reqId = ++nextRequestId
             activeGatewayQuotasReqId = reqId
+            activeGatewayQuotasMachineIds = state.value.deduplicatedMachines.mapTo(HashSet()) { it.id }
             state.update {
                 it.copy(
                     machineManagement = it.machineManagement.copy(
@@ -994,6 +1042,11 @@ internal class SpatialMachineManagementCoordinator(
                             return@createLazyTrackedJob
                         }
                         res.onSuccess { answers ->
+                            val liveIds = state.value.deduplicatedMachines.mapTo(HashSet()) { it.id }
+                            val filteredAnswers = answers.filter { ans ->
+                                val mid = ans.machine?.trim()
+                                mid.isNullOrEmpty() || mid in liveIds
+                            }
                             state.update {
                                 it.copy(
                                     machineManagement = it.machineManagement.copy(
@@ -1001,7 +1054,7 @@ internal class SpatialMachineManagementCoordinator(
                                             loading = false,
                                             loaded = true,
                                             unsupported = false,
-                                            gateways = answers,
+                                            gateways = filteredAnswers,
                                             error = null,
                                             failed = false,
                                         ),
@@ -1032,6 +1085,7 @@ internal class SpatialMachineManagementCoordinator(
                         if (currentGenLocked() == hubGen && activeLiveConnectionLocked() === conn && activeGatewayQuotasReqId == reqId) {
                             activeGatewayQuotasReqId = null
                             gatewayQuotasJob = null
+                            activeGatewayQuotasMachineIds = emptySet()
                             if (state.value.machineManagement.gatewayQuotas.loading) {
                                 state.update {
                                     it.copy(
@@ -1075,7 +1129,7 @@ internal class SpatialMachineManagementCoordinator(
                 updateMachineLocked(cleanId) {
                     it.copy(
                         reconnecting = false,
-                        feedback = SpatialMachineFeedback(noticeKind = SpatialMachineNoticeKind.Reconnecting),
+                        feedback = SpatialMachineFeedback(noticeKind = SpatialMachineNoticeKind.Reconnected),
                     )
                 }
                 return
@@ -1103,18 +1157,24 @@ internal class SpatialMachineManagementCoordinator(
                     val err = res.exceptionOrNull()
                     if (err is CancellationException) throw err
                     synchronized(hubStorageLock) {
+                        val latestMachine = state.value.deduplicatedMachines.firstOrNull { it.id == cleanId }
                         if (!isLiveAuthorityValidLocked(hubGen, conn) ||
                             activeReconnectReqByMachine[cleanId] != reqId ||
-                            state.value.deduplicatedMachines.none { it.id == cleanId }
+                            latestMachine == null
                         ) {
                             return@createLazyTrackedJob
                         }
                         res.onSuccess {
                             succeeded = true
+                            val notice = if (latestMachine.online) {
+                                SpatialMachineNoticeKind.Reconnected
+                            } else {
+                                SpatialMachineNoticeKind.Reconnecting
+                            }
                             updateMachineLocked(cleanId) {
                                 it.copy(
                                     reconnecting = false,
-                                    feedback = SpatialMachineFeedback(noticeKind = SpatialMachineNoticeKind.Reconnecting),
+                                    feedback = SpatialMachineFeedback(noticeKind = notice),
                                 )
                             }
                         }.onFailure { failure ->
@@ -1161,10 +1221,16 @@ internal class SpatialMachineManagementCoordinator(
             val cur = state.value.machineManagement.forMachine(cleanId)
             if (cur.removing || !SpatialMachineManagementModel.canTriggerDeploy(machine, cur.deploying)) return
             if (isDemoLocked()) {
+                state.update { current ->
+                    val nextMachines = current.machines.map { row ->
+                        if (row.id == cleanId) row.copy(deploying = false, deployError = null) else row
+                    }
+                    onReconcileMachinesLocked(current, nextMachines)
+                }
                 updateMachineLocked(cleanId) {
                     it.copy(
                         deploying = false,
-                        feedback = SpatialMachineFeedback(noticeKind = SpatialMachineNoticeKind.DeployStarted),
+                        feedback = SpatialMachineFeedback(noticeKind = SpatialMachineNoticeKind.DeployCompleted),
                     )
                 }
                 return
@@ -1195,18 +1261,24 @@ internal class SpatialMachineManagementCoordinator(
                     val err = res.exceptionOrNull()
                     if (err is CancellationException) throw err
                     synchronized(hubStorageLock) {
+                        val latestMachine = state.value.deduplicatedMachines.firstOrNull { it.id == cleanId }
                         if (!isLiveAuthorityValidLocked(hubGen, conn) ||
                             activeDeployReqByMachine[cleanId] != reqId ||
-                            state.value.deduplicatedMachines.none { it.id == cleanId }
+                            latestMachine == null
                         ) {
                             return@createLazyTrackedJob
                         }
                         res.onSuccess {
                             succeeded = true
+                            val alreadyFailed = !latestMachine.deploying && !latestMachine.deployError.isNullOrBlank()
                             updateMachineLocked(cleanId) {
                                 it.copy(
                                     deploying = false,
-                                    feedback = SpatialMachineFeedback(noticeKind = SpatialMachineNoticeKind.DeployStarted),
+                                    feedback = if (alreadyFailed) {
+                                        null
+                                    } else {
+                                        SpatialMachineFeedback(noticeKind = SpatialMachineNoticeKind.DeployStarted)
+                                    },
                                 )
                             }
                         }.onFailure { failure ->
@@ -1517,6 +1589,7 @@ internal class SpatialMachineManagementCoordinator(
                         removePrompt = SpatialMachineRemovePrompt(
                             machineId = cleanId,
                             displayName = machine.displayName,
+                            managerOwner = SpatialMachineManagementModel.normalizeManagerOwner(machine.manager),
                             confirmToken = token,
                         ),
                         renameDraft = if (current.machineManagement.renameDraft?.saving == true) {
@@ -1563,7 +1636,7 @@ internal class SpatialMachineManagementCoordinator(
             }
             if (state.value.machineManagement.renameDraft?.let { it.machineId == cleanId && it.saving } == true) return
             val machine = state.value.deduplicatedMachines.firstOrNull { it.id == cleanId } ?: return
-            if (machine.displayName != prompt.displayName) {
+            if (!matchesRemoveTarget(machine, prompt)) {
                 removeConfirmSeq++
                 state.update { current ->
                     current.copy(machineManagement = current.machineManagement.copy(removePrompt = null))
@@ -1599,14 +1672,19 @@ internal class SpatialMachineManagementCoordinator(
                 try {
                     val stillValid = synchronized(hubStorageLock) {
                         val activePrompt = state.value.machineManagement.removePrompt
-                        isLiveAuthorityValidLocked(hubGen, conn) &&
+                        val ok = isLiveAuthorityValidLocked(hubGen, conn) &&
                             SpatialMachineManagementModel.canRemove(isDemo = false, hubFeatures = currentHubFeaturesLocked()) &&
                             activeRemoveReqId == reqId &&
                             activePrompt != null &&
                             activePrompt.machineId == cleanId &&
                             activePrompt.confirmToken == expectedConfirmToken &&
                             activePrompt.removing &&
-                            state.value.deduplicatedMachines.firstOrNull { it.id == cleanId }?.displayName == activePrompt.displayName
+                            state.value.deduplicatedMachines.firstOrNull { it.id == cleanId }
+                                ?.let { matchesRemoveTarget(it, activePrompt) } == true
+                        if (ok) {
+                            dispatchedRemoveMachineId = cleanId
+                        }
+                        ok
                     }
                     if (!stillValid) return@createLazyTrackedJob
                     val res = runCatching { wire.remove(cleanId) }
@@ -1616,6 +1694,7 @@ internal class SpatialMachineManagementCoordinator(
                         if (!isLiveAuthorityValidLocked(hubGen, conn) || activeRemoveReqId != reqId) {
                             return@createLazyTrackedJob
                         }
+                        dispatchedRemoveMachineId = null
                         if (!SpatialMachineManagementModel.canRemove(isDemo = false, hubFeatures = currentHubFeaturesLocked())) {
                             removeConfirmSeq++
                             state.update { current ->
@@ -1673,6 +1752,7 @@ internal class SpatialMachineManagementCoordinator(
                         if (currentGenLocked() == hubGen && activeLiveConnectionLocked() === conn && activeRemoveReqId == reqId) {
                             activeRemoveReqId = null
                             removeJob = null
+                            dispatchedRemoveMachineId = null
                             val curMm = state.value.machineManagement
                             val needPromptReset = curMm.removePrompt?.machineId == cleanId && curMm.removePrompt.removing
                             val needRowReset = curMm.byMachine[cleanId]?.removing == true

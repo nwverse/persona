@@ -2277,7 +2277,9 @@
     <string name="spacepro_machine_mgmt_gateway_quotas_empty">暂无网关额度信息。</string>
     <string name="spacepro_machine_mgmt_gateway_quotas_unsupported">当前 Persona 服务器不支持网关额度汇总。</string>
     <string name="spacepro_machine_mgmt_notice_reconnecting">已发起重连请求，正在等待电脑恢复在线。</string>
+    <string name="spacepro_machine_mgmt_notice_reconnected">电脑已重新上线。</string>
     <string name="spacepro_machine_mgmt_notice_deploy_started">已开始重新部署，进度将自动更新。</string>
+    <string name="spacepro_machine_mgmt_notice_deploy_completed">重新部署已完成。</string>
     <string name="spacepro_machine_mgmt_notice_renamed">电脑名称已更新。</string>
     <string name="spacepro_machine_mgmt_notice_removal_requested">已提交移除请求，正在等待 Persona 服务器更新电脑列表。</string>
     <string name="spacepro_machine_mgmt_notice_removed">已移除该电脑。</string>
