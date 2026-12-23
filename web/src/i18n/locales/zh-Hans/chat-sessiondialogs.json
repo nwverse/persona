@@ -14,6 +14,7 @@
   "folder": "目录",
   "renamed": "已重命名",
   "change_failed": "未能保存更改：{error}",
+  "change_not_loaded": "没改成：页面有一部分没加载出来。请检查网络或刷新页面后再试。",
   "change_unconfirmed": "Persona 服务器在 95 秒内未返回确认结果。更改可能已生效，请先检查当前设置后再试。",
   "rename": "重命名",
   "name": "名称",

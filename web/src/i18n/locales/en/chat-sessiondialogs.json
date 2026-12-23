@@ -14,6 +14,7 @@
   "folder": "Folder",
   "renamed": "Renamed",
   "change_failed": "Couldn't change: {error}",
+  "change_not_loaded": "Not changed: part of the page didn't load. Check your connection or reload the page, then try again.",
   "change_unconfirmed": "The Persona server didn't confirm the change within 95 seconds. It may have been applied; check the current settings before trying again.",
   "rename": "Rename",
   "name": "Name",

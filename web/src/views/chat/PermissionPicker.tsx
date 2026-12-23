@@ -21,7 +21,7 @@ import { Icon } from "../../ui/icons";
 import { catalogSnapshot, subscribeCatalogs, t } from "../../i18n";
 
 export const PERMISSION_CHIP_BASE = "touch-hit flex h-[30px] min-w-0 max-w-full shrink items-center gap-1 rounded-full border border-transparent px-2.5 text-[13px] leading-none whitespace-nowrap transition-colors duration-150 hover:border-line-strong hover:bg-hover aria-expanded:border-line-strong aria-expanded:bg-hover focus-visible:rounded-full! @max-[300px]/composer:px-2";
-import { applyModes, useModeSet } from "./SessionDialogs";
+import { applyModes, preloadModeWrites, useModeSet } from "./SessionDialogs";
 
 const PLAN = "plan";
 
@@ -97,6 +97,9 @@ export const PermissionPicker = memo(function PermissionPicker({ session, assist
   useEffect(() => {
     if (unavailable && menu.anchor) menu.close();
   }, [unavailable, menu]);
+  useEffect(() => {
+    if (menu.anchor) preloadModeWrites();
+  }, [menu.anchor]);
   const key = `${session.machine_id}/${session.session_id}`;
   useEffect(() => unavailable ? undefined : onPermissionPicker(key, () => {
     setAll(true);
