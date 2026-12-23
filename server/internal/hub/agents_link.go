@@ -173,8 +173,8 @@ func (h *Hub) releaseExecutionPoolSlot(owner string, id assistantwire.ExecutionP
 	var out assistantwire.ExecutionPoolReleaseResult
 	err := h.callBus(ctx, owner, assistantwire.MethodExecutionPoolRelease, assistantwire.ExecutionPoolReleaseParams{
 		ReservationID: id,
-		MachineID:     machine,
-		SessionID:     sid,
+		MachineID:     wireids.MachineID(machine),
+		SessionID:     wireids.SessionID(sid),
 	}, &out)
 	if err != nil && !errors.Is(err, errBusOffline) {
 		h.logf("pool release %s on %s: %v", id, owner, err)
@@ -224,7 +224,7 @@ func (h *Hub) attachSessionLinks(ctx context.Context, owner, machineID, sessionI
 
 // agentStartParams selects the protocol once, on the connection that will take
 // the request. The manager cannot replace the admitted input in a typed plan.
-func (h *Hub) agentStartParams(ctx context.Context, owner string, m *Machine, p sessionStartRequest, params map[string]any, nameFrom string) (note string, results *busConn, err error) {
+func (h *Hub) agentStartParams(ctx context.Context, owner string, m *Machine, p sessionStartRequest, params map[string]any, nameFrom string, start assistantwire.StartKey) (note string, results *busConn, err error) {
 	if !h.waitManagerOf(ctx, owner) {
 		return "", nil, errManagerOffline
 	}
@@ -232,7 +232,7 @@ func (h *Hub) agentStartParams(ctx context.Context, owner string, m *Machine, p 
 	if conn == nil || h.machineOwner(m.cfg.ID) != owner {
 		return "", nil, errManagerOffline
 	}
-	req := assistantwire.AgentStartParams{MachineID: m.cfg.ID, NameFrom: nameFrom, Lang: string(h.contextLang(ctx))}
+	req := assistantwire.AgentStartParams{MachineID: m.cfg.ID, Start: start, NameFrom: nameFrom, Lang: string(h.contextLang(ctx))}
 	if p.TodoID == "" && slices.Contains(caps, assistantwire.CapabilityAgentStartPlan) {
 		if slices.Contains(caps, assistantwire.CapabilityAgentStartResults) {
 			results = conn
@@ -301,12 +301,12 @@ func (e *startRefused) Error() string { return e.msg }
 // applyResumeLauncher adds "New agent"'s launcher and model to p, a message that resumes sid on m (the manager's
 // agents.resume_params: asked with no params, what it answers goes over p's). Without the manager nothing is added:
 // the send that follows goes through it too and is answered 503 assistant_offline.
-func (h *Hub) applyResumeLauncher(ctx context.Context, m *Machine, sid string, p map[string]any) {
+func (h *Hub) applyResumeLauncher(ctx context.Context, owner string, m *Machine, sid string, p map[string]any) {
 	var res struct {
 		Params map[string]any `json:"params"`
 	}
 	err := errBusOffline
-	if owner := h.sessionOwner(m.cfg.ID, sid); h.waitManagerOf(ctx, owner) {
+	if h.waitManagerOf(ctx, owner) {
 		err = h.asstOf(owner).call(ctx, assistantwire.MethodAgentResumeParams, assistantwire.AgentResumeParams{MachineID: m.cfg.ID,
 			SessionID: sid, Params: map[string]any{}}, &res)
 	}

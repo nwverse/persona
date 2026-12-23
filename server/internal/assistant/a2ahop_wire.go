@@ -51,7 +51,6 @@ type (
 	inTurnNote      = a2ahop.Note
 	a2aWakeBook     = a2ahop.WakeBook
 	wakeInTurnClaim = a2ahop.WakeInTurnClaim
-	claimedWakeCard = a2ahop.ClaimedWakeCard
 )
 
 // ---- Error bridges (identity shared with the engine) ----------------------
@@ -89,17 +88,12 @@ const (
 	a2aExpired   = "unconfirmed"
 	a2aDiscarded = "discarded"
 
-	a2aMaxText   = 12000
-	a2aMaxEvents = 96
-
 	a2aConfirmFor = 10 * time.Minute
 )
 
 const (
 	a2aComputerOfflineWaitingReason  = relaypriority.ComputerOfflineWaitingReason
-	a2aNonAssistantOfflineReason     = relaypriority.NonAssistantOfflineReason
 	a2aAssistantStoppedWaitingReason = relaypriority.AssistantStoppedWaitingReason
-	a2aSessionStoppedWaitingReason   = relaypriority.SessionStoppedWaitingReason
 	a2aOwnerTurnWaitingReason        = relaypriority.OwnerTurnWaitingReason
 	a2aWakingWaitingReason           = relaypriority.WakingWaitingReason
 	a2aWakeCoalescedWaitingReason    = relaypriority.WakeCoalescedWaitingReason

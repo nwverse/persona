@@ -117,6 +117,9 @@
   "main_place": "主对话运行于",
   "main_runtime": "主对话运行工具",
   "cwd": "工作目录",
+  "timezone_follow": "跟随设备",
+  "timezone_hint": "此时区决定定时任务的执行时间，以及如何判断“今天”和“明天”。",
+  "timezone_failed": "时区保存失败。",
   "timezone": "时区",
   "saved_new_chats": "已保存，将对新对话生效",
   "about_save_failed": "未能保存「关于我」：{error}",
@@ -403,5 +406,7 @@
   "rework_escalation_action_retry": "重试",
   "rework_escalation_action_effort": "加一档强度",
   "rework_escalation_action_next": "下一候选",
-  "rework_escalation_action_stay": "保持"
+  "rework_escalation_action_stay": "保持",
+  "usage_task_outcomes": "用量明细中的任务效果",
+  "usage_task_outcomes_hint": "在「资源 → 今日 Token → 用量明细」中按任务展示归因、请求与实际模型对照及返工结果。默认关闭，不改变调度和 token 总量；关闭时隐藏入口且不发起额外查询。"
 }

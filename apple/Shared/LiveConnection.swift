@@ -644,6 +644,8 @@ final class LiveConnection {
     /// The socket went while connected and is not back yet (docs/operations/hub-restart.md): nil once it is, or after
     /// `disconnect`.
     private(set) var drop: LinkDrop?
+    /// The connected socket the app is replacing itself, until the new one says hello (`ws.switch`, #38434).
+    private(set) var switching: LinkSwitch?
     /// Within the drop's grace (8 s, 30 s after the hub said it was restarting): the app keeps looking connected and
     /// writes keep trying instead of waiting in the outbox. Off once connected again, or when the grace runs out.
     private(set) var inGrace = false { didSet { if inGrace != oldValue { onChange?() } } }
@@ -676,6 +678,8 @@ final class LiveConnection {
     @ObservationIgnored var onEvent: ((ServerEvent) -> Void)?
     /// Peer component broadcasts that have no built-in ServerEvent. Payloads stay on the socket.
     @ObservationIgnored var onUnhandledTopic: ((String) -> Void)?
+    /// Opaque relay frames are deliberately kept out of the shared `Envelope`; the relay session validates the whole JSON.
+    @ObservationIgnored var onDeviceRelayFrame: ((Data) -> Void)?
     /// The state or `stalled` changed.
     @ObservationIgnored var onChange: (() -> Void)?
     @ObservationIgnored var prepareEvent: (@Sendable (ServerEvent) -> Void)?
@@ -792,7 +796,7 @@ final class LiveConnection {
             clearIncompatibility()
         }
         backoff = 1
-        if state != .connected || stalled { open() }
+        if state != .connected || stalled { open(replacing: .stalled) }
     }
 
     /// The group's center answers again while the socket is on a member (AppModel.watchCenter): open a new socket,
@@ -800,7 +804,7 @@ final class LiveConnection {
     func reroute() {
         guard config != nil, route != nil, !suspended, incompatible == .ok else { return }
         backoff = 1
-        open()
+        open(replacing: .route)
     }
 
     /// Records an HTTP 409 `app_too_old` / `hub_too_old` refusal from Hub admission, retaining the update prompt
@@ -894,8 +898,11 @@ final class LiveConnection {
     var waitingForRouteForTests: Int { routeWaiters.count }
     #endif
 
-    private func open() {
+    /// Opens a socket, closing the one there is. Replacing a connected one starts a switch (`reason`: why the app does
+    /// it) that its successor's hello ends.
+    private func open(replacing reason: LinkSwitch.Reason = .config) {
         guard let config, !suspended else { return }
+        if state == .connected, drop == nil, switching == nil { switching = LinkSwitch(at: .now, reason: reason) }
         personaContracts = false
         trust(.untrusted)
         generation += 1
@@ -937,6 +944,9 @@ final class LiveConnection {
     /// drop and the attempts it took. A socket the app closed itself (the app went to the background, signed out) ends
     /// its drop without it.
     static var dropEnded: ((LinkDrop, Int) -> Void)?
+    /// A socket the app replaced while it was connected (a better route, a stalled link, another address) said hello
+    /// on its new connection (the app's telemetry, `SDKLink`, #38434).
+    static var switchEnded: ((LinkSwitch) -> Void)?
 
     /// The hub `route` picked for the next attempt.
     @ObservationIgnored var onRoute: ((ServerConfig) -> Void)?
@@ -1128,10 +1138,11 @@ final class LiveConnection {
             case .success(.data(let d)): d
             default: nil
             }
-            let event = data.flatMap(ServerEvent.decode)
-            let admissionError = data.flatMap(ServerEvent.decodeAdmissionError)
             let meta = data.map(FrameMeta.read) ?? FrameMeta()
-            let topic = event == nil && readsUnhandledTopics && meta.type.isEmpty ? data.map(FrameMeta.decode)?.type : meta.type
+            let isDeviceRelay = Self.deviceRelayFrameTypes.contains(meta.type)
+            let event = isDeviceRelay ? nil : data.flatMap(ServerEvent.decode)
+            let admissionError = data.flatMap(ServerEvent.decodeAdmissionError)
+            let topic = event == nil && !isDeviceRelay && readsUnhandledTopics && meta.type.isEmpty ? data.map(FrameMeta.decode)?.type : meta.type
             if let data { DevProbe.frame(type: meta.type, bytes: data.count) }
             if let event { prepare?(event) }
             Task { @MainActor in
@@ -1165,6 +1176,7 @@ final class LiveConnection {
         let first = state != .connected
         if first {
             if let ended = drop, config?.isDemo != true { Self.dropEnded?(ended, max(1, tries + fastTries)) }
+            if let replaced = switching, config?.isDemo != true { Self.switchEnded?(replaced) }
             endDrop()
         }
         if meta.type != "extension_ui_stream" { note(meta) } // private sessions have no broadcast cursor
@@ -1187,8 +1199,11 @@ final class LiveConnection {
             onConnected?()
         }
         extensionStreamFrame(data, event: event)
+        if Self.deviceRelayFrameTypes.contains(meta.type), let data {
+            onDeviceRelayFrame?(data)
+        }
         if let event, passes(event) { onEvent?(event) }
-        if event == nil, let topic, !topic.isEmpty { onUnhandledTopic?(topic) }
+        if event == nil, !Self.deviceRelayFrameTypes.contains(meta.type), let topic, !topic.isEmpty { onUnhandledTopic?(topic) }
     }
 
     /// Handles a WebSocket close/failure, honoring WS close 1008 (`policyViolation`) admission rejections
@@ -1217,7 +1232,9 @@ final class LiveConnection {
             return // never auto-reconnect an incompatible client/hub
         }
         let planned = restartNotice || (!closedQuiet && closeCode == .goingAway)
-        dropped(restart: planned)
+        // the heartbeat's own 1001 on a socket gone quiet is no close frame from the hub: no code then
+        dropped(restart: planned, closeCode: closedQuiet || closeCode == .invalid ? nil : closeCode.rawValue,
+                errorCode: (err as NSError).code)
         // The handshake's answer: 401 is the hub refusing this credential, not the hub being away.
         let refused = (response as? HTTPURLResponse)?.statusCode == 401
         if refused != rejected { rejected = refused }
@@ -1295,11 +1312,11 @@ final class LiveConnection {
 
     /// The socket failed. One that was connected starts a drop and its grace (a planned restart: the longer one);
     /// a failed attempt during a drop keeps it.
-    private func dropped(restart: Bool) {
+    private func dropped(restart: Bool, closeCode: Int? = nil, errorCode: Int? = nil) {
         restartNotice = false
         closedQuiet = false
         if drop == nil, state == .connected {
-            let d = LinkDrop(at: .now, restart: restart)
+            let d = LinkDrop(at: .now, restart: restart, closeCode: closeCode, errorCode: errorCode)
             drop = d
             fastTries = 0
             tries = 0
@@ -1323,8 +1340,10 @@ final class LiveConnection {
         }
     }
 
+    /// The drop, and a switch under way, are over: answered by a hello, or given up (`disconnect`, an incompatible hub).
     private func endDrop() {
         drop = nil
+        switching = nil
         graceOver = false
         inGrace = false
         restartNotice = false
@@ -1412,6 +1431,8 @@ final class LiveConnection {
     /// Main-conversation display copies are sent only to clients that deduplicate their aggregate views.
     nonisolated static let approvalMirrorsFeature = "approval_mirrors"
 
+    private static let deviceRelayFrameTypes: Set<String> = ["device_relay_call", "device_relay_cancel"]
+
     func send(_ object: [String: Any]) {
         if let local {
             local.receive(object)
@@ -1421,6 +1442,11 @@ final class LiveConnection {
               let data = try? JSONSerialization.data(withJSONObject: object),
               let s = String(data: data, encoding: .utf8) else { return }
         task.send(.string(s)) { _ in }
+    }
+
+    func sendDeviceRelayData(_ data: Data) {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
+        send(object)
     }
 
     func send<T: Encodable>(encodable: T) {

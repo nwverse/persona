@@ -3,6 +3,7 @@ package assistant
 import (
 	"cmp"
 	"context"
+	"github.com/nwverse/persona/server/internal/assistant/clientapps"
 	"strings"
 	"sync"
 	"time"
@@ -11,11 +12,12 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/inboxread"
 	"github.com/nwverse/persona/server/internal/assistant/livesnapshot"
 	"github.com/nwverse/persona/server/internal/assistant/logicalhistory"
+	"github.com/nwverse/persona/server/internal/assistant/logicalhistory/contextbudget"
 	"github.com/nwverse/persona/server/internal/assistant/memoryapp"
 	"github.com/nwverse/persona/server/internal/assistant/memrecall"
 	"github.com/nwverse/persona/server/internal/assistant/models"
 	assistantsettings "github.com/nwverse/persona/server/internal/assistant/settings"
-	"github.com/nwverse/persona/server/internal/assistant/taskconversation"
+	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/compaction"
 	"github.com/nwverse/persona/server/internal/connector"
@@ -89,17 +91,19 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 					text = appendSnapshotSection(text, s.topics().Section(ctx, p.MachineID, p.SessionID, track))
 				}
 			}
-			s.live.turnRecall.BeginTurnWithContext(p.SessionID, dedup, p.Query, p.Cwd)
+			s.beginRecallTurn(ctx, p, dedup)
 			return s.contextResult(ctx, p, text, "", false)
 		}
-		snapshot, revision = s.contextSnapshotRev(ctx, s.snapshotScope(ctx, p.SessionID), background, s.isMain(ctx, p.SessionID), leaderDirect, mainKnown, p.MachineID, p.SessionID, func() string {
+		contextbudget.Step(ctx, "snapshot")
+		snapshot, revision = s.contextSnapshotRev(ctx, s.snapshotScope(ctx, p.MachineID, p.SessionID), background, s.isMain(ctx, p.SessionID), leaderDirect, mainKnown, p.MachineID, p.SessionID, func() string {
 			return s.tierLookup(ctx, p.MachineID, p.SessionID, background)
 		})
+		contextbudget.Step(ctx, "memory")
 		switch {
 		case direct: // memory and topics are read with the tools
 		case leaderDirect:
 			// The owner's rules and decisions for the direction stay; memory, project notes and topics are read with the tools.
-			snapshot = appendSnapshotSection(snapshot, s.leaderRulebooksSectionWith(ctx, p.MachineID, p.SessionID, dedup))
+			snapshot = appendSnapshotSection(snapshot, s.rulebooks().LeaderSection(ctx, p.MachineID, p.SessionID, dedup, s.ownersPersonal, normalizeMemoryLine))
 			snapshot = appendSnapshotSection(snapshot, s.leaderDecisionsSection(ctx, p.MachineID, p.SessionID))
 		default:
 			snapshot = s.withStandingMemoryWith(ctx, p.MachineID, p.SessionID, snapshot, dedup)
@@ -110,7 +114,8 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 			}
 		}
 	}
-	s.live.turnRecall.BeginTurnWithContext(p.SessionID, dedup, p.Query, p.Cwd)
+	s.beginRecallTurn(ctx, p, dedup)
+	contextbudget.Step(ctx, "directions")
 	modelLed := s.modelLedOrchestration(ctx)
 	c := prompts.AssistantContext{ScheduledWorkPlan: cleanRound && s.settings(ctx).workGuideOn(), ModelLed: modelLed, Autonomous: s.autonomousOrchestration(ctx), Snapshot: snapshot, Owner: s.owner(ctx),
 		Main: s.isMain(ctx, p.SessionID), Leader: s.isLeader(ctx, p.SessionID), Background: background, Direct: direct || leaderDirect, Language: answerLanguage(s.hello(ctx).Locale)}
@@ -138,7 +143,7 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 	}
 	s.notePromptProfile(p.SessionID, c)
 	text := prompts.RenderAssistantContext(c)
-	if modelLed && (cleanRound || s.runsScheduledTask(ctx, p.SessionID)) {
+	if modelLed && (cleanRound || s.runsScheduledTask(ctx, p.SessionID)) && s.visitor(ctx, p.MachineID, p.SessionID) == "" { // not the owner's queue
 		if q := s.scheduledWorkQueueBlock(ctx, p.SessionID); q != "" {
 			text = strings.TrimRight(text, "\n") + "\n\n" + q
 		}
@@ -149,6 +154,12 @@ func (s *Service) Context(ctx context.Context, p ContextParams) ContextResult {
 	res := s.contextResult(ctx, p, text, c.BackgroundStarted, cleanRound)
 	res.Revision = revision
 	return res
+}
+
+func (s *Service) beginRecallTurn(ctx context.Context, p ContextParams, sent *memrecall.TurnDedup) {
+	contextbudget.BeginTurn(ctx, sent, func(sent *memrecall.TurnDedup) {
+		s.live.turnRecall.BeginTurnWithContext(p.SessionID, sent, p.Query, p.Cwd)
+	})
 }
 
 func (s *Service) directionClearSnapshot(ctx context.Context, machine, session string) string {
@@ -172,7 +183,7 @@ func (s *Service) directionClearSnapshotWith(ctx context.Context, machine, sessi
 	snapshot = livesnapshot.Visible(snapshot, s.privateSeats(ctx, session), nil)
 	text := livesnapshot.Fit(livesnapshot.Scope(snapshot, session), autonomy.SnapshotBudget(cfg.OrchestrationPolicy, snapshotBudget))
 	text = appendSnapshotSection(text, prompts.RenderDirectionNotes(s.directionPrompt(ctx, session)))
-	text = appendSnapshotSection(text, s.leaderRulebooksSectionWith(ctx, machine, session, dedup))
+	text = appendSnapshotSection(text, s.rulebooks().LeaderSection(ctx, machine, session, dedup, s.ownersPersonal, normalizeMemoryLine))
 	return appendSnapshotSection(text, s.leaderDecisionsSection(ctx, machine, session))
 }
 
@@ -180,6 +191,7 @@ func (s *Service) directionClearSnapshotWith(ctx context.Context, machine, sessi
 // background supervisor's announcement (backgroundStarted, "" for none) to confirm, the compaction instructions and,
 // unless this is a clean round, the compaction recovery.
 func (s *Service) contextResult(ctx context.Context, p ContextParams, text, backgroundStarted string, cleanRound bool) ContextResult {
+	contextbudget.Step(ctx, "receipts and recovery")
 	if !cleanRound && p.MachineID != "" && p.SessionID != "" {
 		text = appendSnapshotSection(text, s.approvalDurable().FormatOwnPendingMessageSends(ctx, p.MachineID, p.SessionID, s.physicalAliases))
 	}
@@ -206,7 +218,7 @@ type contextState struct {
 	at                  time.Time
 	took, wait, slowest time.Duration // took: how long the read snap came from took; wait, slowest: tests' snapshotWait, snapshotSlowest (0: the consts)
 	snapping            chan struct{} // closed when the snapshot being taken is in
-	rev                 contextRevisions
+	rev                 contextbudget.Revisions
 	turnRecall          memrecall.TurnRecallLedger
 	standing            memoryapp.Pins
 	phone               livesnapshot.PhoneActivity
@@ -256,7 +268,7 @@ func (s *Service) contextSnapshot(ctx context.Context, scope string, background 
 }
 
 // contextSnapshotRev is contextSnapshot (main: of the main conversation) and the revision the snapshot's live part was read at
-// (contextRevisions). leaderDirect: a direction leader under the direct prompt profile (leaderDirectOn), which gets
+// (contextbudget.Revisions). leaderDirect: a direction leader under the direct prompt profile (leaderDirectOn), which gets
 // the direct snapshot of its scope. mainKnown: only a conversation known to be in the main space may see its
 // schedule and notifications. machine/self ("" for none known) mark the questions this conversation itself asked.
 func (s *Service) contextSnapshotRev(ctx context.Context, scope string, background, main, leaderDirect, mainKnown bool, machine, self string, lookup func() string) (string, int64) {
@@ -276,8 +288,8 @@ func (s *Service) contextSnapshotRev(ctx context.Context, scope string, backgrou
 	if wait != nil {
 		limit := most
 		switch {
-		case snap == nil || time.Since(at) > snapshotStale:
-			limit = slowest // nothing usable yet: wait for the sources' own deadlines
+		case snap == nil || time.Since(at) > snapshotStale && time.Since(snap.Now) > snapshotStale:
+			limit = slowest // nothing usable yet (one marked outdated, at zero, is as old as its read): wait for the sources' own deadlines
 		case took > most:
 			limit = 0 // the last read came too late for a message: this one goes with the snapshot it read
 		}
@@ -312,7 +324,8 @@ func (s *Service) contextSnapshotRev(ctx context.Context, scope string, backgrou
 	if mainKnown {
 		s.notifiedView(ctx) // Warm the log before taking the revision lock.
 	}
-	rev := cs.rev.readLive(func() {
+	contextbudget.Step(ctx, "plans and notifications")
+	rev := cs.rev.ReadLive(ctx, func() {
 		if mainKnown {
 			s.schedule().FillSnapshot(ctx, "", &out)
 			var ok bool
@@ -359,7 +372,7 @@ func (s *Service) contextSnapshotRev(ctx context.Context, scope string, backgrou
 	if out.NoOverview && cs.phone.Active(machine, self, out.Now) && (!background || backgroundKeepsContext(cfg)) {
 		out.NoPhone, out.Apps = false, snap.Apps
 	}
-	return livesnapshot.Fit(out, autonomy.SnapshotBudget(s.settings(ctx).OrchestrationPolicy, snapshotBudget)), rev
+	return livesnapshot.Fit(livesnapshot.Visitor(out, s.visitor(ctx, machine, self) != ""), autonomy.SnapshotBudget(s.settings(ctx).OrchestrationPolicy, snapshotBudget)), rev // a visitor's: none of the owner's own life
 }
 
 func (s *Service) addSnapshotRoles(ctx context.Context, out *prompts.Snapshot) {
@@ -382,8 +395,10 @@ func (s *Service) tierLookup(ctx context.Context, machine, session string, backg
 	return livesnapshot.PickTierLookupTool(tools, tierLookupTools)
 }
 
-func (s *Service) snapshotScope(ctx context.Context, id string) string {
-	if id == "" || s.settings(ctx).Main == "" || s.isMain(ctx, id) || s.isBackgroundSession(ctx, id) || s.runsScheduledTask(ctx, id) {
+// snapshotScope: "" (every task) for main, the background supervisor, a scheduled task's own conversation and while
+// there is no main conversation; else, and always for a visitor's (on machine), id: the tasks it handed out (#8666).
+func (s *Service) snapshotScope(ctx context.Context, machine, id string) string {
+	if id == "" || s.visitor(ctx, machine, id) == "" && (s.settings(ctx).Main == "" || s.isMain(ctx, id) || s.isBackgroundSession(ctx, id) || s.runsScheduledTask(ctx, id)) {
 		return ""
 	}
 	return id
@@ -418,7 +433,7 @@ const (
 	// snapshotBudget: characters of rendered snapshot one message may carry (#3203). The block stays in the
 	// conversation, so its size is what every message adds to the context until the next compaction; the node sends
 	// only the sections that changed, but after a compaction or a restart it sends all of them again.
-	snapshotBudget = 6000
+	snapshotBudget = livesnapshot.DefaultSnapshotBudget
 )
 
 // takeSnapshot reads the sources and keeps the result for contextSnapshot; done is closed when it is in.
@@ -429,7 +444,7 @@ func (s *Service) takeSnapshot(done chan struct{}) {
 	loc := s.location(ctx)
 	now := time.Now().In(loc)
 	devices, phone, apps := s.devicesAndPhone(ctx)
-	snap := prompts.Snapshot{Now: now, Zone: loc.String(), PhoneOnline: phone, Apps: snapshotApps(apps)}
+	snap := prompts.Snapshot{Now: now, Zone: loc.String(), PhoneOnline: phone, Apps: clientapps.SnapshotApps(apps)}
 	var wg sync.WaitGroup
 	var connectors time.Duration
 	wg.Add(1)
@@ -556,9 +571,7 @@ func (s *Service) ProfileChanged(ctx context.Context) {
 const (
 	snapshotAgentOutside  = livesnapshot.AgentOutside
 	snapshotAgentNeedsYou = livesnapshot.AgentNeedsYou
-	snapshotAgentWorking  = livesnapshot.AgentWorking
 	snapshotAgentAwaiting = livesnapshot.AgentAwaiting
-	snapshotAgentWaiting  = livesnapshot.AgentWaiting
 	snapshotAgentDone     = livesnapshot.AgentDone
 	snapshotAgentUnread   = livesnapshot.AgentUnread
 )
@@ -751,12 +764,15 @@ func (s *Service) taskConversationContext(ctx context.Context, p ContextParams) 
 	if !found {
 		return ContextResult{}, false
 	}
-	space, _ := s.conversationSpace(ctx, p.SessionID)
+	space, _, known := s.contextSpace(ctx, p, false)
+	if !known || s.spaceProfile(ctx, space).ContextMode == "none" {
+		return s.contextResult(ctx, p, "", "", true), true
+	}
 	ctx = memoryapp.WithTurn(ctx, space, p.Query)
-	text := taskconversation.Context(answerLanguage(s.hello(ctx).Locale), task.ID, task.Title, task.Notes, task.DoneAt != nil || task.CancelledAt != nil)
+	text := taskapp.ConversationContext(answerLanguage(s.hello(ctx).Locale), task.ID, task.Title, task.Notes, task.DoneAt != nil || task.CancelledAt != nil)
 	dedup := memrecall.NewTurnDedup()
 	text = s.withStandingMemoryWith(ctx, p.MachineID, p.SessionID, text, dedup)
 	text = appendSnapshotSection(text, s.entityMemorySectionWith(ctx, p.MachineID, p.SessionID, p.Query, dedup))
-	s.live.turnRecall.BeginTurnWithContext(p.SessionID, dedup, p.Query, p.Cwd)
+	s.beginRecallTurn(ctx, p, dedup)
 	return s.contextResult(ctx, p, text, "", true), true
 }

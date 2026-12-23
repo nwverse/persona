@@ -2,6 +2,7 @@ package meetingroom
 
 import (
 	"context"
+	"sync"
 	"time"
 )
 
@@ -113,8 +114,11 @@ type Service struct {
 	rooms     *roomRegistry
 	asks      *askBook
 	guard     *meetingGuard
+	guardMu   sync.Mutex
+	guards    map[string]*meetingGuard
 	handoffs  *handoffBook
 	followups *followupBook
+	ends      *endBook
 	coalescer *eventCoalescer
 }
 
@@ -140,8 +144,10 @@ func New(opts ...Option) *Service {
 		rooms:            newRoomRegistry(),
 		asks:             newAskBook(),
 		guard:            newMeetingGuard(),
+		guards:           map[string]*meetingGuard{},
 		handoffs:         newHandoffBook(),
 		followups:        newFollowupBook(),
+		ends:             newEndBook(),
 		coalescer:        newEventCoalescer(cfg.clock),
 	}
 	return s

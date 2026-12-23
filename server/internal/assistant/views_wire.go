@@ -101,7 +101,7 @@ func (h viewsHost) DenyMainRead(ctx context.Context, space string) bool {
 }
 
 func (h viewsHost) DetachPendingApprovalsOnOwnerMessage(machine string, session string) {
-	h.s.detachPendingApprovalsOnOwnerMessage(machine, session)
+	clarifyFlow.DetachPendingOnOwnerMessage(clarifyPortFor(h.s), machine, session)
 }
 
 func (h viewsHost) ExitRedacts(ctx context.Context, text string, sid string, space string) bool {
@@ -140,6 +140,11 @@ func (h viewsHost) OpenTaskPlansForSession(ctx context.Context, session string) 
 
 func (h viewsHost) OutwardReader(ctx context.Context, machine string, session string) bool {
 	return h.s.outwardReader(ctx, machine, session)
+}
+
+func (h viewsHost) StartingPageScope(ctx context.Context, machine, session string) (outward, routine, starting bool) {
+	start, known, _ := h.s.startingToolCatalog(ctx, machine, session)
+	return known && (start.Outward() || h.s.visitor(ctx, machine, session) != ""), start.Origin() == OriginTask && known, known
 }
 
 func (h viewsHost) OwnerInterjects(id string, params map[string]any) { h.s.ownerInterjects(id, params) }

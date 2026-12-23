@@ -1,27 +1,33 @@
+import { ApiError, HubTimeoutError, isNetworkFailure } from "./api";
 import { acceptedPlacementOrder, scopeLayers } from "./ui-placements-projection";
 import { effectiveUIPlacements } from "./ui-placements-effective";
-import type { PublicPlacements } from "./ui-placements-client";
+import type { PublicPlacementPatchResult, PublicPlacementReadOnlyReason, PublicPlacements } from "./ui-placements-client";
 import {
   UIPLACEMENT_VISIBILITIES,
   uIPlacementPresetID,
   uIPlacementScope,
-  type UIPlacementAdoptRecommendation, type UIPlacementBucket, type UIPlacementConfirmation,
+  type UIPlacementAdoptRecommendation, type UIPlacementAdoptTimelineBaseline, type UIPlacementBucket,
+  type UIPlacementClearTimelineOverride, type UIPlacementConfirmation,
   type UIPlacementEntry, type UIPlacementEntryChoices, type UIPlacementID, type UIPlacementIndent,
   type UIPlacementLeaf, type UIPlacementOp, type UIPlacementPresetID, type UIPlacementRegionID,
-  type UIPlacementRevision, type UIPlacementScope, type UIPlacementTarget, type UIPlacementUndoGroupedAdoption,
+  type UIPlacementRevision, type UIPlacementScope, type UIPlacementSetTimelinePosition,
+  type UIPlacementSetTimelineScene, type UIPlacementTarget, type UIPlacementTimelineBucket,
+  type UIPlacementTimelineClassID, type UIPlacementTimelineLeaf, type UIPlacementUndoGroupedAdoption,
 } from "./ui-placements-wire";
 
 type LocalTarget = Omit<UIPlacementTarget, "scope"> & { scope?: UIPlacementScope };
 type ScopedEdit<Op extends UIPlacementOp> =
   Op extends UIPlacementAdoptRecommendation
     ? Omit<Op, "confirmed"> & { confirmed: readonly (Omit<UIPlacementConfirmation, "target"> & { target: LocalTarget })[] }
-    : Op extends UIPlacementUndoGroupedAdoption
+    : Op extends UIPlacementUndoGroupedAdoption | UIPlacementAdoptTimelineBaseline
       ? Op
       : Op extends { target: UIPlacementTarget }
         ? Omit<Op, "target"> & { target: LocalTarget }
-        : never;
+        : Op extends { scope: UIPlacementScope }
+          ? Omit<Op, "scope"> & { scope?: UIPlacementScope }
+          : never;
 
-/** The writer supplies the selected scope to every target in the atomic batch that omits an explicit scope. */
+/** The writer supplies the selected scope to every target or timeline op in the atomic batch that omits an explicit scope. */
 export type UIPlacementEdit = ScopedEdit<UIPlacementOp>;
 
 export function scopePlacementEdit(edit: UIPlacementEdit, scope: UIPlacementScope): UIPlacementOp {
@@ -31,8 +37,64 @@ export function scopePlacementEdit(edit: UIPlacementEdit, scope: UIPlacementScop
       confirmed: edit.confirmed.map((row) => ({ ...row, target: { ...row.target, scope: row.target.scope ?? scope } })),
     };
   }
-  if (edit.op === "undo_grouped_adoption") return edit;
-  return { ...edit, target: { ...edit.target, scope: edit.target.scope ?? scope } };
+  if ("target" in edit) return { ...edit, target: { ...edit.target, scope: edit.target.scope ?? scope } };
+  if ("revision" in edit) return edit;
+  return { ...edit, scope: edit.scope ?? scope };
+}
+
+type PatchConflictReason = Extract<PublicPlacementPatchResult, { status: "conflict" }>["reason"];
+
+export function patchConflict(error: unknown): PatchConflictReason | undefined {
+  if (error instanceof ApiError) {
+    switch (error.code) {
+      case "revision_conflict":
+      case "recommendation_conflict":
+      case "anchor_unavailable":
+        return error.code;
+    }
+    if (error.status === 409) return "conflict";
+    if (error.status >= 500) return "outcome_unknown";
+  }
+  if (error instanceof HubTimeoutError || isNetworkFailure(error)) return "outcome_unknown";
+}
+
+export async function resolveConflict(
+  initial: Extract<PublicPlacementPatchResult, { status: "conflict" }>,
+  base: PublicPlacements,
+  scoped: readonly UIPlacementOp[],
+  presetId: UIPlacementPresetID | undefined,
+  isCurrent: () => boolean,
+  getReadOnly: () => PublicPlacementReadOnlyReason | undefined,
+  readLatest: () => Promise<PublicPlacements | undefined>,
+  readOnlyFromError: (error: unknown) => PublicPlacementReadOnlyReason | undefined,
+  resend: (revision: UIPlacementRevision) => Promise<PublicPlacementPatchResult>,
+): Promise<PublicPlacementPatchResult> {
+  let result: PublicPlacementPatchResult = initial;
+  for (let replays = 0; result.status === "conflict"; replays++) {
+    let latest: PublicPlacements | undefined;
+    try {
+      latest = await readLatest();
+    } catch (refreshError) {
+      if (!isCurrent()) return { status: "read_only", reason: "owner_changed" };
+      const ro = readOnlyFromError(refreshError);
+      if (ro) return { status: "read_only", reason: ro };
+      return { ...result, refreshError };
+    }
+    if (!isCurrent()) return { status: "read_only", reason: "owner_changed" };
+    const ro = getReadOnly();
+    if (ro || !latest) return { status: "read_only", reason: ro ?? "not_ready" };
+    if (
+      replays > 0 ||
+      Boolean(presetId) ||
+      result.reason === "outcome_unknown" ||
+      result.reason === "recommendation_conflict" ||
+      !canReplayPlacementEdits(base, latest, scoped)
+    ) {
+      return { ...result, latest };
+    }
+    result = await resend(latest.layout.revision);
+  }
+  return result;
 }
 
 /** Return the server-protected single-step undo edit when the current revision carries a matching marker. */
@@ -42,6 +104,57 @@ export function buildUndoGroupedAdoptionEdit(
   if (!snapshot?.protected_undo) return undefined;
   if (snapshot.protected_undo.revision !== snapshot.layout.revision) return undefined;
   return { op: "undo_grouped_adoption", revision: snapshot.layout.revision };
+}
+
+/** Return the atomic baseline adoption edit for the negotiated timeline recommendation, if offered. */
+export function buildAdoptTimelineBaselineEdit(
+  snapshot: PublicPlacements | undefined,
+): UIPlacementAdoptTimelineBaseline | undefined {
+  if (!snapshot?.recommendation.timeline || !snapshot.layout.revision || !snapshot.recommendation.digest) {
+    return undefined;
+  }
+  return {
+    op: "adopt_timeline_baseline",
+    revision: snapshot.layout.revision,
+    recommendation_digest: snapshot.recommendation.digest,
+  };
+}
+
+/** Build exact-scope `clear_timeline_override` operations for every recognized timeline override at `scope`. */
+export function buildResetTimelineScopeOps(
+  snapshot: PublicPlacements | undefined,
+  scope: UIPlacementScope,
+): UIPlacementEdit[] {
+  const timeline = snapshot?.layout.timeline;
+  const rec = snapshot?.recommendation.timeline;
+  if (!timeline || !rec) return [];
+  const catalogIds = new Set<string>(rec.catalog.map((entry) => entry.class_id));
+  const ops: UIPlacementEdit[] = [];
+  const clearedClasses = new Set<string>();
+  let clearedDisclosure = false;
+  let clearedGrouping = false;
+  let clearedStyle = false;
+  for (const bucket of timeline.overrides) {
+    if (bucket.scope !== scope) continue;
+    for (const entry of bucket.entries ?? []) {
+      if (entry.position === undefined || !catalogIds.has(entry.class_id) || clearedClasses.has(entry.class_id)) continue;
+      clearedClasses.add(entry.class_id);
+      ops.push({ op: "clear_timeline_override", scope, leaf: "position", class_id: entry.class_id });
+    }
+    if (bucket.initial_disclosure !== undefined && !clearedDisclosure) {
+      clearedDisclosure = true;
+      ops.push({ op: "clear_timeline_override", scope, leaf: "initial_disclosure" });
+    }
+    if (bucket.grouping !== undefined && !clearedGrouping) {
+      clearedGrouping = true;
+      ops.push({ op: "clear_timeline_override", scope, leaf: "grouping" });
+    }
+    if (bucket.style !== undefined && !clearedStyle) {
+      clearedStyle = true;
+      ops.push({ op: "clear_timeline_override", scope, leaf: "style" });
+    }
+  }
+  return ops;
 }
 
 function placementHostsMatchScope(scope: UIPlacementScope, hosts: readonly string[]): boolean {
@@ -121,7 +234,10 @@ export function placementOrderEdits(
   return operations;
 }
 
-type LeafEdit = Exclude<UIPlacementOp, UIPlacementAdoptRecommendation | UIPlacementUndoGroupedAdoption>;
+type LeafEdit = Exclude<UIPlacementOp,
+  UIPlacementAdoptRecommendation | UIPlacementUndoGroupedAdoption |
+  UIPlacementAdoptTimelineBaseline | UIPlacementSetTimelinePosition |
+  UIPlacementSetTimelineScene | UIPlacementClearTimelineOverride>;
 const editedLeaf = {
   set_visibility: "visibility", move_before: "order", set_limit: "limit", set_variant: "variant",
   set_slot: "slot", set_entry_variant: "entry_variant", set_indent: "indent",
@@ -164,9 +280,104 @@ function observedLeaf(state: PublicPlacements, edit: LeafEdit, leaf: UIPlacement
   return { values: JSON.stringify([values, entryBinding, anchor]), anchorAvailable };
 }
 
+type TimelineLeafEdit = UIPlacementSetTimelinePosition | UIPlacementSetTimelineScene | UIPlacementClearTimelineOverride;
+
+function observedTimelineLeaf(state: PublicPlacements, edit: TimelineLeafEdit): { values: string; available: boolean } {
+  const rec = state.recommendation.timeline;
+  const timeline = state.layout.timeline;
+  if (!rec || !timeline) return { values: "", available: false };
+  const scopes = scopeLayers(edit.scope);
+  if (!scopes.length) return { values: "", available: false };
+  const atScope = (sheet: readonly UIPlacementTimelineBucket[]) =>
+    scopes.map((layer) => sheet.find((bucket) => bucket.scope === layer));
+  const recLayers = atScope(rec.baseline);
+  const baseLayers = atScope(timeline.baseline);
+  const overrideLayers = atScope(timeline.overrides);
+  const effective = state.effective_timeline?.find((bucket) => bucket.scope === edit.scope);
+
+  if (edit.op === "set_timeline_position" || (edit.op === "clear_timeline_override" && edit.leaf === "position")) {
+    const classId: UIPlacementTimelineClassID | undefined = edit.class_id;
+    const catalogEntry = classId ? rec.catalog.find((item) => item.class_id === classId) : undefined;
+    if (!classId || !catalogEntry) return { values: "", available: false };
+    const positions = (layers: readonly (UIPlacementTimelineBucket | undefined)[]) =>
+      layers.map((bucket) => bucket?.entries?.find((entry) => entry.class_id === classId)?.position);
+    const effectivePosition = effective?.entries?.find((entry) => entry.class_id === classId)?.position;
+    return {
+      available: true,
+      values: JSON.stringify([
+        Boolean(timeline.adopted),
+        catalogEntry.default_position,
+        catalogEntry.hosts,
+        positions(baseLayers),
+        positions(overrideLayers),
+        effectivePosition,
+      ]),
+    };
+  }
+
+  const sceneLeaves: UIPlacementTimelineLeaf[] =
+    edit.op === "clear_timeline_override"
+      ? [edit.leaf]
+      : [
+          ...(edit.initial_disclosure !== undefined ? (["initial_disclosure"] as const) : []),
+          ...(edit.grouping !== undefined ? (["grouping"] as const) : []),
+          ...(edit.style !== undefined ? (["style"] as const) : []),
+        ];
+  if (!sceneLeaves.length) return { values: "", available: false };
+
+  const observed = sceneLeaves.map((leaf) => {
+    if (leaf === "initial_disclosure") {
+      return [
+        rec.disclosures,
+        recLayers.map((b) => b?.initial_disclosure),
+        baseLayers.map((b) => b?.initial_disclosure),
+        overrideLayers.map((b) => b?.initial_disclosure),
+        effective?.initial_disclosure,
+      ];
+    }
+    if (leaf === "grouping") {
+      return [
+        rec.groupings,
+        recLayers.map((b) => b?.grouping),
+        baseLayers.map((b) => b?.grouping),
+        overrideLayers.map((b) => b?.grouping),
+        effective?.grouping,
+      ];
+    }
+    if (leaf === "style") {
+      return [
+        rec.styles,
+        recLayers.map((b) => b?.style),
+        baseLayers.map((b) => b?.style),
+        overrideLayers.map((b) => b?.style),
+        effective?.style,
+      ];
+    }
+    return null;
+  });
+
+  const choicesValid =
+    edit.op !== "set_timeline_scene" ||
+    ((edit.initial_disclosure === undefined || rec.disclosures.includes(edit.initial_disclosure)) &&
+      (edit.grouping === undefined || rec.groupings.includes(edit.grouping)) &&
+      (edit.style === undefined || rec.styles.includes(edit.style)));
+
+  return {
+    available: choicesValid,
+    values: JSON.stringify([Boolean(timeline.adopted), observed]),
+  };
+}
+
 export function canReplayPlacementEdits(previous: PublicPlacements, latest: PublicPlacements, operations: readonly UIPlacementOp[]) {
   return operations.every((edit) => {
-    if (edit.op === "adopt_recommendation" || edit.op === "undo_grouped_adoption") return false;
+    if (edit.op === "adopt_recommendation" || edit.op === "undo_grouped_adoption" || edit.op === "adopt_timeline_baseline") {
+      return false;
+    }
+    if (edit.op === "set_timeline_position" || edit.op === "set_timeline_scene" || edit.op === "clear_timeline_override") {
+      const before = observedTimelineLeaf(previous, edit);
+      const now = observedTimelineLeaf(latest, edit);
+      return before.available && now.available && before.values === now.values;
+    }
     const leaf = edit.op === "clear_override" ? edit.leaf : editedLeaf[edit.op];
     if (leaf === "slot" || leaf === "entry_variant") return false;
     const before = observedLeaf(previous, edit, leaf);
@@ -728,6 +939,109 @@ export function planRegionGroupedAdopt(
   };
 }
 
+/** Server PATCH upper bounds (`server/internal/assistant/uiplacements/uiplacementshttp/routes.go`). */
+export const MAX_UI_PLACEMENT_OPERATIONS = 64;
+export const MAX_UI_PLACEMENT_CONFIRMED_LEAVES = 256;
+
+export interface OverallAdoptionRegionGroup {
+  regionId: UIPlacementRegionID;
+  plan: RegionAdoptionPlan;
+  changes: readonly RegionAdoptionChange[];
+  safeCount: number;
+  overrideCount: number;
+}
+
+export interface OverallAdoptionPlan {
+  scope: UIPlacementScope;
+  revision: UIPlacementRevision;
+  recommendationDigest: string;
+  regions: readonly OverallAdoptionRegionGroup[];
+  totalChanges: number;
+  safeCount: number;
+  overrideCount: number;
+}
+
+export interface OverallAdoptionPlanOptions {
+  /** Optional per-region planning options (e.g. host-protected / visibility-locked entries). */
+  regionOptions?: (regionId: UIPlacementRegionID) => RegionAdoptionPlanOptions | undefined;
+}
+
+export interface AdoptOperationsBatchResult {
+  /** Atomic batch: one `adopt_recommendation` followed by `clear_override` ops for opted-in user overrides. */
+  operations: readonly UIPlacementEdit[];
+  /** Number of confirmed leaf entries inside `adopt_recommendation`. */
+  confirmedCount: number;
+  /** Number of explicit `clear_override` operations appended for opted-in user overrides. */
+  clearOverrideCount: number;
+  /** True when the batch breaches server `maxOperations` (64) or `maxConfirmedLeaves` (256). */
+  exceedsLimit: boolean;
+  /** Specific server limit exceeded when `exceedsLimit` is true. */
+  limitReason?: "max_operations" | "max_confirmed_leaves";
+}
+
+function buildAdoptOperationsFromChanges(
+  revision: UIPlacementRevision,
+  recommendationDigest: string,
+  changes: readonly RegionAdoptionChange[],
+  selectedKeys: ReadonlySet<string>,
+): AdoptOperationsBatchResult {
+  const confirmed: RegionAdoptionConfirmation[] = [];
+  const clearOps: UIPlacementEdit[] = [];
+  const seenClear = new Set<string>();
+
+  for (const change of changes) {
+    if (!selectedKeys.has(change.key)) continue;
+    confirmed.push(...change.confirmations);
+    if (!change.overwritesUserOverride) continue;
+    for (const conf of change.confirmations) {
+      // `binding` is never a clear_override leaf; only clear concrete override leaves at the exact scope.
+      if (conf.leaf === "binding") continue;
+      const dedupeKey = `${conf.target.scope ?? ""}\u001f${conf.target.region_id}\u001f${conf.target.id ?? ""}\u001f${conf.leaf}`;
+      if (seenClear.has(dedupeKey)) continue;
+      seenClear.add(dedupeKey);
+      clearOps.push({
+        op: "clear_override",
+        target: conf.target,
+        leaf: conf.leaf,
+      });
+    }
+  }
+
+  if (!confirmed.length) {
+    return {
+      operations: [],
+      confirmedCount: 0,
+      clearOverrideCount: 0,
+      exceedsLimit: false,
+    };
+  }
+
+  const operations: UIPlacementEdit[] = [
+    {
+      op: "adopt_recommendation",
+      revision,
+      recommendation_digest: recommendationDigest,
+      confirmed,
+    },
+    ...clearOps,
+  ];
+
+  const limitReason =
+    confirmed.length > MAX_UI_PLACEMENT_CONFIRMED_LEAVES
+      ? "max_confirmed_leaves"
+      : operations.length > MAX_UI_PLACEMENT_OPERATIONS
+        ? "max_operations"
+        : undefined;
+
+  return {
+    operations,
+    confirmedCount: confirmed.length,
+    clearOverrideCount: clearOps.length,
+    exceedsLimit: limitReason !== undefined,
+    limitReason,
+  };
+}
+
 /** Build one atomic `adopt_recommendation` edit for the user's selected changes in a region plan. */
 export function buildGroupedAdoptEdit(
   plan: RegionAdoptionPlan,
@@ -745,6 +1059,115 @@ export function buildGroupedAdoptEdit(
     recommendation_digest: plan.recommendationDigest,
     confirmed,
   };
+}
+
+/**
+ * Build the atomic PATCH operation list for a single region's selected recommendation updates:
+ * 1. One `adopt_recommendation` containing every selected confirmation.
+ * 2. One trailing `clear_override` per opted-in `overwritesUserOverride` leaf (excluding `binding`)
+ *    so existing exact-scope overrides never mask the newly adopted baseline and the entire batch
+ *    remains covered by a single server `protected_undo` checkpoint.
+ */
+export function buildGroupedAdoptOperations(
+  plan: RegionAdoptionPlan,
+  selectedKeys: ReadonlySet<string>,
+): AdoptOperationsBatchResult {
+  return buildAdoptOperationsFromChanges(
+    plan.revision,
+    plan.recommendationDigest,
+    plan.changes,
+    selectedKeys,
+  );
+}
+
+/**
+ * Plan effective recommendation updates across all writable regions at `scope`.
+ * - Reuses `planRegionGroupedAdopt` per region (all 8 leaf kinds) so single-region and overall previews agree 1:1.
+ * - Omits regions with zero effective diffs; returns `totalChanges: 0` when everything already matches.
+ * - When `regionIds` is omitted, derives candidate regions deterministically from `recommendation.baseline` along `scopeLayers(scope)`.
+ */
+export function planOverallLayoutAdoption(
+  snapshot: PublicPlacements | undefined,
+  scope: UIPlacementScope,
+  regionIds?: readonly UIPlacementRegionID[],
+  options?: OverallAdoptionPlanOptions,
+): OverallAdoptionPlan {
+  const empty: OverallAdoptionPlan = {
+    scope,
+    revision: snapshot?.layout.revision ?? ("" as UIPlacementRevision),
+    recommendationDigest: snapshot?.recommendation.digest ?? "",
+    regions: [],
+    totalChanges: 0,
+    safeCount: 0,
+    overrideCount: 0,
+  };
+  if (!snapshot) return empty;
+  const scopes = scopeLayers(scope);
+  if (!scopes.length) return empty;
+
+  const candidates: UIPlacementRegionID[] = [];
+  const seen = new Set<string>();
+  if (regionIds !== undefined) {
+    for (const regionId of regionIds) {
+      if (seen.has(regionId)) continue;
+      seen.add(regionId);
+      candidates.push(regionId);
+    }
+  } else {
+    for (const bucket of snapshot.recommendation.baseline) {
+      if (!scopes.includes(bucket.scope) || seen.has(bucket.region_id)) continue;
+      seen.add(bucket.region_id);
+      candidates.push(bucket.region_id);
+    }
+  }
+
+  const regions: OverallAdoptionRegionGroup[] = [];
+  let totalChanges = 0;
+  let safeCount = 0;
+  let overrideCount = 0;
+
+  for (const regionId of candidates) {
+    const plan = planRegionGroupedAdopt(snapshot, regionId, scope, options?.regionOptions?.(regionId));
+    if (!plan.changes.length) continue;
+    regions.push({
+      regionId,
+      plan,
+      changes: plan.changes,
+      safeCount: plan.safeCount,
+      overrideCount: plan.overrideCount,
+    });
+    totalChanges += plan.changes.length;
+    safeCount += plan.safeCount;
+    overrideCount += plan.overrideCount;
+  }
+
+  return {
+    scope,
+    revision: snapshot.layout.revision,
+    recommendationDigest: snapshot.recommendation.digest,
+    regions,
+    totalChanges,
+    safeCount,
+    overrideCount,
+  };
+}
+
+/**
+ * Build one atomic PATCH operation list across all selected regions/changes in an `OverallAdoptionPlan`.
+ * Emits 1 `adopt_recommendation` followed by exact-scope `clear_override` operations for any opted-in
+ * `overwritesUserOverride` leaves (excluding `binding`), while enforcing server batch bounds without silent drops.
+ */
+export function buildOverallAdoptOperations(
+  plan: OverallAdoptionPlan,
+  selectedKeys: ReadonlySet<string>,
+): AdoptOperationsBatchResult {
+  const allChanges = plan.regions.flatMap((group) => group.changes);
+  return buildAdoptOperationsFromChanges(
+    plan.revision,
+    plan.recommendationDigest,
+    allChanges,
+    selectedKeys,
+  );
 }
 
 export const COMPACT_FOCUS_PRESET_ID = uIPlacementPresetID("compact_focus");

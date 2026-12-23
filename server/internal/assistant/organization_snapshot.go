@@ -18,7 +18,6 @@ import (
 const organizationSnapshotRoute = assistantwire.OrganizationSnapshotPath
 
 type orgAvailability = organization.Availability
-type orgField[T any] = organization.Field[T]
 type orgNode = organization.Node
 type orgOpenTodo = organization.OpenTodo
 type orgSnapshot = organization.Snapshot
@@ -33,8 +32,6 @@ const (
 
 var (
 	orgObserved = organization.Observed
-	orgTime     = organization.Time
-	orgString   = organization.String
 )
 
 // Compatibility wrappers for the package-private helpers used by snapshot tests.
@@ -456,11 +453,7 @@ func (h *orgHost) Transcript(ctx context.Context, machine, session string, befor
 	}
 	return page.Items, page.Partial, page.More, page.HasMore, err
 }
-func (h *orgHost) SessionFacts(session proto.Session) (string, bool) {
-	return triageStateOf(session), treeGoing(session)
-}
 func (h *orgHost) SessionState(session proto.Session) string        { return triageStateOf(session) }
-func (h *orgHost) SessionGoing(session proto.Session) bool          { return treeGoing(session) }
 func (h *orgHost) ParseLeaderRef(ref string) (string, string, bool) { return parseLeaderRef(ref) }
 func (h *orgHost) DayStart(at time.Time) time.Time                  { return dayStart(at) }
 func (h *orgHost) AwaitingAcceptance(ctx context.Context) []organization.Acceptance {

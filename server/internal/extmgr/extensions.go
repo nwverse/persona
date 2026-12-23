@@ -33,6 +33,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extension/host"
 	"github.com/nwverse/persona/server/internal/extmgr/guestdm"
 	"github.com/nwverse/persona/server/internal/extmgr/mailhost"
+	"github.com/nwverse/persona/server/internal/extmgr/storage"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/githubwire"
 	"github.com/nwverse/persona/server/internal/i18n"
@@ -179,6 +180,10 @@ type hubExtension struct {
 	// proxyTransport is proxy's: closeIdle closes its idle connections.
 	proxyTransport *http.Transport
 
+	// recordingCaptureToken is the current run's shared credential injected only into trusted declared recording API
+	// requests after the caller's Authorization header has been removed. Generic page traffic never receives it.
+	recordingCaptureToken atomic.Pointer[string]
+
 	pending bool         // made before the plugins start (newExtensions): startExtensions runs it
 	proc    *host.Proc   // nil while it does not run (disabled, needs setup, incompatible, nothing to run)
 	conns   []*proc.Conn // its connectors
@@ -210,15 +215,28 @@ type hubExtension struct {
 func (p *hubExtension) healthy(ctx context.Context) bool { return p.proc != nil && p.proc.Healthy(ctx) }
 
 func (p *hubExtension) stop() {
+	p.stopGeneration(0)
+}
+
+// stopGeneration stops p only when it still runs gen (0 accepts any run). The package gate uses the compare-and-stop
+// form so a crash/restart between its receipt and the stop cannot leave an undrained new generation killed instead.
+func (p *hubExtension) stopGeneration(gen uint64) bool {
+	if p.proc != nil && gen != 0 && !p.proc.StopIfGeneration(gen) {
+		return false
+	}
+	if p.proc != nil && gen == 0 {
+		p.proc.Stop()
+	}
 	p.invalid.retire()
 	p.modelChannel.retire()
 	if p.proc != nil {
-		p.proc.Stop()
 		if release := p.proc.Spec().Release; release != nil {
 			release()
 		}
 	}
 	p.closeIdle()
+	p.recordingCaptureToken.Store(nil)
+	return true
 }
 
 type runtimeApplyLock struct {
@@ -243,6 +261,8 @@ type extensions struct {
 	dir        string      // the hub's data directory
 	root       string      // where the extensions are kept: <dir>/extensions (extensionsRoot)
 	reg        *extension.Registry
+	// quickTickets are the short-lived scoped-action permits issued by this manager process.
+	quickTickets quickTicketVault
 	// loadFailed records that reg.Load failed at startup so installed extension settings cannot be trusted.
 	loadFailed atomic.Bool
 	// logf is the hub's log, each line about an extension kept with its log too; journal only the hub's (the host's
@@ -255,7 +275,18 @@ type extensions struct {
 	switchMu sync.Mutex
 	// packageMu serializes package changes with automatic rollback and data restoration.
 	// Registry callbacks may take a runtime lock, but must not acquire packageMu.
-	packageMu sync.Mutex
+	packageMu   sync.Mutex
+	storageGate storage.PerPluginGate
+	// packageWriterForDrain substitutes a process in focused package-replacement drain tests. Production uses the
+	// current hubExtension's host process.
+	packageWriterForDrain func(*hubExtension) packageWriterProcess
+	// packageRevisionForDrain substitutes the registry revision read in the same focused tests.
+	packageRevisionForDrain func(string) *extension.Extension
+	// packageSwaps holds the old revisions whose runtimes a package replacement has paused. applyRuntime does not
+	// restart that old revision while the barrier is held; the registry's new revision still starts normally.
+	packageSwaps map[string]*extension.Extension
+	// packageSwapBlocked records that an apply was skipped by a barrier, so abort can reconcile that settings change.
+	packageSwapBlocked map[string]bool
 
 	h            *Manager
 	ctx          context.Context
@@ -1090,8 +1121,17 @@ func (ps *extensions) reconcileRuntime(ctx context.Context, id string, rollbackF
 	return ps.applyRuntime(ctx, id, rollbackFrom)
 }
 
+// recordingRuntimeEnabled applies the temporary C5b writer seal even when the stored row says enabled.
+func recordingRuntimeEnabled(id string, storedEnabled bool) bool {
+	return storedEnabled && id != recordingExtensionID
+}
+
 func (ps *extensions) applyRuntime(ctx context.Context, id string, rollbackFrom *extension.Extension) (*extension.Extension, *hubExtension) {
 	ctx = ps.runtimeContext(ctx)
+	if ps.packageSwapBlocksOldRuntime(id) {
+		// The replacement gate owns this stopped/paused old process until the package plan commits or aborts.
+		return nil, nil
+	}
 	var restore *pendingBackup
 	if rollbackFrom != nil {
 		if held, ok := ps.upgradeBackups.take(rollbackFrom.Record.StorageKey(), rollbackFrom.Record.Version, true); ok {
@@ -1155,6 +1195,9 @@ func (ps *extensions) applyRuntime(ctx context.Context, id string, rollbackFrom 
 		}
 		return nil, nil
 	}
+	// Defense in depth for an enabled recording row or a registry restored before KeepOff: C5b supplies host
+	// transports but does not cut recording traffic over to the candidate. Other extensions keep their stored state.
+	p.Record.Enabled = recordingRuntimeEnabled(id, p.Record.Enabled)
 	hp := &hubExtension{id: id, kind: p.Manifest.Kind(), stats: ps.stats.of(id), recordUpdatedAt: p.Record.UpdatedAt, settingsEpoch: &epoch}
 	hp.webBundleActions.most = 8
 	hp.webBundleActions.window = webBundleActionWindow
@@ -1212,6 +1255,8 @@ func (ps *extensions) applyRuntime(ctx context.Context, id string, rollbackFrom 
 			ps.h.bindAudioBridge(id, &spec)
 			// Wave C4a-1: meeting-session commands and reads reach the one resident Core book.
 			ps.h.bindSessionBridge(id, &spec)
+			// The declared recording API authenticates itself to the child with this run-scoped capture token.
+			ps.h.bindRecordingCaptureToken(hp, id, &spec)
 		}
 		if ps.h != nil {
 			name := func(l i18n.Lang) string { return p.L10n.Name(l, p.Full.Name) }
@@ -1325,6 +1370,11 @@ func (hp *hubExtension) setProxy(id string) {
 			q.Del("token")
 			r.Out.URL.RawQuery = q.Encode()
 			r.Out.Header.Del("Authorization")
+			if id == recordingExtensionID && trustedRecordingProxyRequest(r.In) {
+				if token := hp.recordingCaptureToken.Load(); token != nil && *token != "" {
+					r.Out.Header.Set("Authorization", "Bearer "+*token)
+				}
+			}
 			r.Out.Host = "plugin"
 		},
 		Transport:     hp.proxyTransport,
@@ -1555,7 +1605,7 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 			}
 			s.Args = rt.Args
 		}
-		s.Dir = p.Dir
+		s.Dir, s.Resources = p.Dir, rt.Resources
 		s.CleanEnv = id == imessageExtensionID || p.Record.UsesPublicRuntime() || p.Record.Source == extension.SourceDev // not the hub's own credentials
 		dataDir := ps.reg.DataDir(id)
 		if err := os.MkdirAll(dataDir, 0o700); err != nil {
@@ -1642,6 +1692,13 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 			Locale:       current.Locale,
 			Capabilities: append(extension.HubCapabilities(), current.Capabilities...)}, Extension: info,
 			Config: config, InboxVisibility: inboxVisibility, Secrets: secrets, Granted: p.Record.Granted, Active: map[string][]string{}}
+		if p.Record.Granted.Storage != nil && len(p.Record.Granted.Storage.Records) > 0 {
+			managerID := ""
+			if ps.h != nil {
+				managerID = ps.h.opts.ManagerID
+			}
+			params.Hub.OwnerRef, params.Hub.InstallationRef = recordInitializationRefs(managerID, p.Record.StorageKey())
+		}
 		if ps.h != nil && !ps.h.builtin() {
 			params.Hub.Manager = ps.h.opts.ManagerID
 		}
@@ -1707,11 +1764,15 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 	}
 	byID := map[string]*proc.Conn{}
 	s.Handle = func(ctx context.Context, method string, params json.RawMessage) (any, error) {
+		ctx = db.WithRole(ctx, db.PoolExtension) // whatever the program asks for never takes a request's connection
 		if !sameExtensionRevision(ps.reg.SnapshotExact(id), p) {
 			return nil, &rpc.Error{Code: extension.CodePermissionDenied, Message: "retired extension runtime"}
 		}
 		if id == mailID && strings.HasPrefix(method, "mailstore.") {
 			return ps.mailStoreCall(ctx, hp, p, method, params)
+		}
+		if strings.HasPrefix(method, "storage.records.") {
+			return ps.recordsCall(ctx, p, method, params)
 		}
 		if strings.HasPrefix(method, "storage.") {
 			// Keep this process's captured epoch/grants. Re-resolving after the
@@ -1885,7 +1946,10 @@ func (ps *extensions) specOf(ctx context.Context, p *extension.Extension, hp *hu
 		var secrets connector.Secrets
 		var kbase connector.KnowledgeBase
 		if ps.h != nil {
-			secrets, kbase = ps.h.secretsFor(c.ID), ps.h.kbFor(c.ID)
+			kbase = mailKnowledgeBase(c.ID, p, ps.h.kbFor(c.ID))
+			// connector.secrets is the legacy global store. Only the original built-in and a durable in-place
+			// successor receive it; a fresh Mail installation must use its scoped mailstore instead.
+			secrets = mailConnectorSecrets(c.ID, p, ps.h.secretsFor(c.ID))
 		}
 		for kind, d := range c.KindDescriptions {
 			extensionKinds.Store(c.ID+"/"+kind, d)
@@ -2249,8 +2313,6 @@ func (h *Manager) syncGitHubConnector() bool {
 	return true
 }
 
-const mailID = "mail"
-
 // The manager's stable service follows the currently admitted installation.
 // Connector actions and archive calls additionally pin their original runtime.
 func (h *Manager) mailClient(bound *hubExtension) hostedMail {
@@ -2300,7 +2362,7 @@ func (h *Manager) startMail() {
 
 func (ps *extensions) mailStoreCall(ctx context.Context, hp *hubExtension, p *extension.Extension, method string, raw json.RawMessage) (any, error) {
 	h := ps.h
-	db, ok := h.store.(mailStore)
+	store, ok := h.store.(mailStore)
 	if !ok || h.mail == nil || !h.trustedMail(ctx, p) {
 		return nil, extension.ErrIdentity
 	}
@@ -2316,7 +2378,21 @@ func (ps *extensions) mailStoreCall(ctx context.Context, hp *hubExtension, p *ex
 		MicrosoftClientID: sdkmail.OAuthClientID(h.cfg.Microsoft.ClientID),
 		MicrosoftRedirect: h.cfg.Microsoft.RedirectURI,
 	}
-	return mailhost.StoreCall(ctx, h.cfg.dir, db, h.secret, cfg, method, raw)
+	// The compiled built-in and a verified same-install predecessor keep the legacy global rows. A fresh
+	// marketplace package gets its own host-derived scope: its empty replacement can never wipe those accounts.
+	if !mailLegacyHistory(p) {
+		provider, ok := store.(installationScopeStore)
+		if !ok || p.Record.InstalledAt.IsZero() {
+			return nil, extension.ErrIdentity
+		}
+		scope := db.ExtensionInstallationScope(p.Record.StorageKey(), p.Record.InstalledAt)
+		scoped, err := provider.ForInstallation(scope)
+		if err != nil {
+			return nil, err
+		}
+		return mailhost.StoreCall(ctx, "", scoped, h.secret, cfg, method, raw, scope)
+	}
+	return mailhost.StoreCall(ctx, h.cfg.dir, store, h.secret, cfg, method, raw)
 }
 
 func (h *Manager) syncMailConnector() bool {

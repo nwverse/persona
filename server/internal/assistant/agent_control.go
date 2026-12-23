@@ -24,6 +24,7 @@ import (
 	"github.com/nwverse/persona/server/internal/assistant/task/taskapp"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/closeout"
+	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/prompts"
@@ -1081,17 +1082,8 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 	if err := codereview.RejectWorkerReviewSkip(args); err != nil {
 		return "", err
 	}
-	var a struct {
-		assistantwire.WorkerReportBase
-		ReportID   string                 `json:"report_id"`
-		ReportTask string                 `json:"report_todo_id"`
-		ReportedAt time.Time              `json:"reported_at"`
-		Criteria   []criterionReport      `json:"criteria"`
-		Handoff    *taskHandoffReceipt    `json:"handoff_receipt"`
-		Findings   *[]json.RawMessage     `json:"findings"`
-		Watch      *agentParkWatchRequest `json:"watch"`
-	}
-	if err := json.Unmarshal(args, &a); err != nil {
+	a, err := supervisequeue.DecodeWorkerReport(args)
+	if err != nil {
 		return "", supervisequeue.FormatReportArgsError(err)
 	}
 	readonlyStop, _ := ctx.Value(readonlyStopReportKey{}).(bool)
@@ -1151,8 +1143,11 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 	if session == "" {
 		return "Nobody receives this: the call came from outside an agent session.", errNoSupervisor
 	}
-	if a.Findings != nil && (a.Handoff != nil || a.Kind != upReportDone && a.Kind != upReportBlocked) {
-		return "", errors.New("investigation findings are for the task’s done or blocked report")
+	if err := supervisequeue.AdmitReportFindings(&a); err != nil {
+		return "", err
+	}
+	if a.Watch != nil && a.Kind != upReportBlocked {
+		return "", errors.New("watch is allowed only on a blocked report")
 	}
 	if a.Handoff != nil {
 		if phase != "" || a.PR != "" {
@@ -1180,6 +1175,11 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 	if !ok {
 		return "Nobody receives this: your work is not a task Persona supervises. Ask the user what you need the usual way.", errNoSupervisor
 	}
+
+	ctx, err = db.AuthorizeDispatchReport(ctx, s.store(), t.ID, s.canonical(machine), session)
+	if err != nil {
+		return "", err
+	}
 	var rejectionKey string
 	var reserved bool
 	defer func() {
@@ -1188,7 +1188,7 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 		}
 	}()
 	if a.ReportID != "" {
-		receiptKey, previous, finish, err := supervisequeue.BeginReport(ctx, s.store(), t.ID, machine, session, a.ReportID, a.ReportTask, a.ReportedAt, taskRepositoryAgentLinkedAt(t, machine, session))
+		receiptKey, previous, finish, err := supervisequeue.BeginReport(ctx, s.store(), t.ID, machine, session, string(a.ReportID), a.ReportTask, a.ReportedAt, taskRepositoryAgentLinkedAt(t, machine, session))
 		if finish == nil {
 			return previous, err
 		}
@@ -1222,7 +1222,7 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 		// A collaboration pipeline's stage receipt (role_pipeline.go). The stage's contract decides whether this
 		out := s.rolePipelineReport(ctx, t, machine, session, a.Kind, a.Head, a.ArtifactRef, a.Verdict, text, a.Evidence, nil, now)
 		if out.Handled {
-			if out.Refused {
+			if out.Refused || out.FollowUpFailed {
 				return out.Note, nil
 			}
 			if out.Note != "" {
@@ -1244,9 +1244,6 @@ func (s *Service) reportToSupervisor(ctx context.Context, machine, session strin
 		}
 	}
 	if a.Watch != nil {
-		if a.Kind != upReportBlocked {
-			return "", errors.New("watch is allowed only on a blocked report")
-		}
 		return s.parkAgentWatch(ctx, t, machine, session, *a.Watch, text, now)
 	}
 	reports, err := cleanCriterionReports(a.Criteria, t.Supervision.DoneWhen)
@@ -1456,7 +1453,7 @@ func (s *Service) reportLater(ctx context.Context, t Todo, machine, session, tex
 				return "Nobody receives this: your reporting conversation was stopped. Ask the user what you need the usual way.", true
 			}
 			body := reportBody{Kind: upReportQuestion, Text: text, Evidence: evidence, Later: true}
-			if err := s.appendReportFeed(ctx, t.Origin, t.ID, body); err != nil {
+			if err := s.appendReportFeed(db.WithDispatchWriter(ctx, t.ID, s.canonical(machine), session), t.Origin, t.ID, body); err != nil {
 				s.logf("task %s: reporting question feed: %v", t.ID, err)
 				return notKept("the reporting conversation could not keep the question"), false
 			}
@@ -1475,7 +1472,7 @@ func (s *Service) reportLater(ctx context.Context, t Todo, machine, session, tex
 		return "Already queued: the owner sees this question in the next morning or evening briefing. Go on with other work.", true
 	}
 	body := reportBody{Kind: upReportQuestion, Text: text, Evidence: evidence, Later: true}
-	if err := s.appendReportFeed(ctx, t.Supervision.Supervisor, t.ID, body); err != nil {
+	if err := s.appendReportFeed(db.WithDispatchWriter(ctx, t.ID, s.canonical(machine), session), t.Supervision.Supervisor, t.ID, body); err != nil {
 		s.logf("task %s: report feed: %v", t.ID, err)
 	}
 	s.logf("task %s: %s reports a question that can wait", t.ID, short(session))
@@ -1522,7 +1519,11 @@ func (s *Service) reportNowSignal(ctx context.Context, t Todo, machine, session,
 		}
 	}
 	if done {
-		s.recordBriefCompletion(ctx, t, briefCompletionReport, now)
+		src := t
+		if current.Supervision != nil {
+			src = current
+		}
+		s.recordBriefCompletion(ctx, src, briefCompletionReport, now)
 	}
 	s.progressReported(machine, session, len(evidence), step, now) // evidence or a later step is progress (supervise_progress.go)
 	g := superviseSignal{Todo: t.ID, Kind: sigReport, Key: now.UTC().Format(time.RFC3339Nano), At: now, Machine: machine, Session: session, Report: effectiveKind, Detail: signalText, Evidence: evidence, Step: step, Steps: steps, SourcePermission: devicewire.SourcePermissionFrom(ctx)}
@@ -1581,7 +1582,10 @@ func (s *Service) reportNowSignal(ctx context.Context, t Todo, machine, session,
 	// What it asks, what blocks it and its finish show in the supervisor's conversation too, so the user can follow
 	if effectiveKind != upReportProgress {
 		body := reportBody{Kind: effectiveKind, Text: text, Evidence: evidence, Step: step, Steps: steps}
-		if err := s.appendReportFeed(ctx, t.Supervision.Supervisor, t.ID, body); err != nil {
+		if err := s.appendReportFeed(db.WithDispatchWriter(ctx, t.ID, s.canonical(machine), session), t.Supervision.Supervisor, t.ID, body); err != nil {
+			if errors.Is(err, db.ErrTodoRunChanged) {
+				return "", err
+			}
 			if ctx.Value(queuedReportDeliveryKey{}) != nil {
 				return "", errors.Join(supervisequeue.ErrReportPending, err)
 			}

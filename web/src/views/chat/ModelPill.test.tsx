@@ -25,12 +25,15 @@ vi.hoisted(() => {
   g.matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
 });
 const panel = vi.hoisted(() => ({ props: null as ModelPanelProps | null }));
-vi.mock("../../ui/model-panel/ModelPanel", () => ({
-  ModelPanel: (p: ModelPanelProps) => {
-    panel.props = p;
-    return <div data-testid="panel">{p.currentExtra}</div>;
-  },
-}));
+vi.mock("../../ui/model-panel/ModelPanel", async (load) => {
+  const { ModelPanel } = await load<typeof import("../../ui/model-panel/ModelPanel")>();
+  return {
+    ModelPanel: (p: ModelPanelProps) => {
+      panel.props = p;
+      return p.effortFocus ? <ModelPanel {...p} /> : <div data-testid="panel">{p.currentExtra}</div>;
+    },
+  };
+});
 const toast = vi.hoisted(() => vi.fn());
 vi.mock("../../ui/atoms", async (orig) => ({ ...(await orig<typeof import("../../ui/atoms")>()), toast }));
 
@@ -46,7 +49,7 @@ const classOf = (html: string, attr: string) => new RegExp(`<[^>]*${attr}[^>]*cl
 describe("the pill's states", () => {
   it("normal: the engine's mark first, then model, effort, chevron; the tooltip and name say it all", () => {
     const html = markup(<ModelPill current={opus} onOpen={() => {}} />);
-    expect(html).toMatch(/^<button type="button" data-model-pill="ready" aria-haspopup="listbox" aria-expanded="false"/);
+    expect(html).toMatch(/^<button type="button" data-model-pill="ready" aria-haspopup="dialog" aria-expanded="false"/);
     expect(html).toContain(`aria-label="${t("chat-modelpill.aria_effort", { model: "Opus 5.5", effort: "High" })}"`);
     expect(html).toContain('title="Claude Code · Opus 5.5 · gateway · High"');
     // in this order: the engine's mark (#5497: no letter tile, drawn once), the name, the effort, then the chevron
@@ -204,6 +207,15 @@ describe("the pill's states", () => {
     expect(html).toContain(`aria-label="${t("chat-modelpill.aria_pending_effort", { agent: "work", model: "GLM 5.3", effort: "High" })}"`);
   });
 
+  it("a model picked while the Agent works (#38181): a clock, no launcher named, after this reply in the tooltip", () => {
+    const next = { engine: "claude", provider: "gateway", model: "Haiku 5.5", effort: "low", queued: true };
+    const html = markup(<ModelPill current={opus} pending={next} onOpen={() => {}} />);
+    expect(html).toContain('data-model-pill="pending"');
+    expect(html).not.toContain("data-pill-target");
+    expect(html).toContain(`title="${t("chat-modelpill.current_and_queued", { current: "Claude Code · Opus 5.5 · gateway · High", next: "Claude Code · Haiku 5.5 · gateway · Low" })}"`);
+    expect(html).toContain(`aria-label="${t("chat-modelpill.aria_queued_effort", { agent: "", model: "Haiku 5.5", effort: "Low" })}"`);
+  });
+
   it("disabled while a switch is on its way", () => {
     const html = markup(<ModelPill current={opus} disabled onOpen={() => {}} />);
     expect(html).toContain("disabled=\"\"");
@@ -314,7 +326,7 @@ describe("an Agent's pill", () => {
     await show(agent({ launcher: "claude" }));
     expect(pill()!.querySelector("[data-pill-target]")?.textContent).toBe("Claude Code");
     expect(pill()!.textContent).toContain("Opus 5.5");
-    expect(pill()!.querySelector("[data-pill-effort]")?.textContent).toBe("High");
+    expect(host.querySelector("button[data-model-pill] [data-effort-picker]")?.textContent).toBe("High");
     expect(modes()).toEqual([]);
   });
 
@@ -343,6 +355,45 @@ describe("an Agent's pill", () => {
     expect(pill()!.getAttribute("aria-label")).toContain("cx");
     expect(pill()!.querySelector("[data-pill-engine]")?.getAttribute("data-pill-engine")).toBe("codex");
     expect(modes()).toEqual([]);
+  });
+
+  it("names a model that waits for the turn from the session's own list, read on its host (#38181)", async () => {
+    const levels = ["low", "high", "xhigh"];
+    listAnswer = () => json({ agent: "agy", models: [
+      { id: "gemini-4-neon-high", name: "Gemini 4 Neon (High)", efforts: levels, default_effort: "high", default: true },
+      { id: "gemini-4-neon-xhigh", name: "Gemini 4 Neon (XHigh)", efforts: levels, default_effort: "xhigh" },
+    ] });
+    await show(agent({
+      source_kind: "runtime", source_instance_id: "agy", agent: "agy", agent_label: "Antigravity", launcher: "agy", pane_id: undefined,
+      status: "working", state: "working", model: "gemini-4-neon-high", effort: "high",
+      capabilities: { read: true, send: true, modes: true, model: true, model_queue: true },
+      pending_model: { model: "gemini-4-neon-xhigh", at: "2026-12-22T03:00:00Z" },
+    }));
+    expect(pill()!.dataset.modelPill).toBe("pending");
+    const next = pill()!.title.split("\n")[1] ?? "";
+    expect(next).toContain("Antigravity · Gemini 4 Neon");
+    expect(next).not.toContain("Xhigh");
+    expect(calls.filter((c) => c.url.includes("/models")).every((c) => c.url.includes("agy"))).toBe(true);
+  });
+
+  it("the collapsed composer names a model that waits from the same list, read on the session's host (#38384)", async () => {
+    const { CollapsedAgentModel } = await import("./CollapsedComposerModel");
+    const levels = ["low", "high", "xhigh"];
+    listAnswer = () => json({ agent: "agy", models: [
+      { id: "gemini-4-neon-high", name: "Gemini 4 Neon (High)", efforts: levels, default_effort: "high", default: true },
+      { id: "gemini-4-neon-xhigh", name: "Gemini 4 Neon (XHigh)", efforts: levels, default_effort: "xhigh" },
+    ] });
+    const s = agent({
+      source_kind: "runtime", source_instance_id: "agy", agent: "agy", agent_label: "Antigravity", launcher: "agy", pane_id: undefined,
+      status: "working", state: "working", model: "gemini-4-neon-high", effort: "high",
+      capabilities: { read: true, send: true, modes: true, model: true, model_queue: true },
+      pending_model: { model: "gemini-4-neon-xhigh", at: "2026-12-22T03:00:00Z" },
+    });
+    upsertSession(s);
+    act(() => root.render(<CollapsedAgentModel session={s} />));
+    await flush();
+    expect(host.textContent).toContain("Gemini 4 Neon");
+    expect(host.textContent).not.toContain("Xhigh");
   });
 
   it("reloads when the default manager becomes known or the credential owner changes", async () => {
@@ -441,7 +492,7 @@ describe("an Agent's pill", () => {
     await show(agent());
     await open();
     expect(await act(() => panel.props!.onPick({ provider: "gateway", model: "haiku", effort: "low" }))).toBe(true);
-    expect(modes()).toEqual([{ model: "haiku" }, { effort: "low" }]);
+    expect(modes()).toEqual([{ model: "haiku" }, { effort: "low", queue_effort: true }]);
     calls.length = 0;
     modesAnswer = () => json({ error: "dialog_open" }, 409);
     expect(await act(() => panel.props!.onPick({ provider: "gateway", model: "haiku", effort: "max" }))).toBe(false);
@@ -624,7 +675,7 @@ describe("an Agent's pill", () => {
 
     // Updating effort on the real session does not persist the display-only model into the store.
     expect(await act(() => panel.props!.onApplyCurrent!({ effort: "low" }))).toBe(true);
-    expect(modes()).toEqual([{ effort: "low" }]);
+    expect(modes()).toEqual([{ effort: "low", queue_effort: true }]);
     expect(getSession(s.machine_id, "s1")?.model).toBeUndefined();
 
     // Selecting the advertised model before the session reports a real model still clears pending_switch and sends the model request.
@@ -718,4 +769,38 @@ describe("an Agent's pill", () => {
     await show(agent({ status: "offline", state: "offline" }));
     expect(pill()).not.toBeNull();
   });
+});
+
+
+it("edits only the queued model's supported levels while an approval is outstanding", async () => {
+  modesAnswer = () => json({ queued: true });
+  await show(agent({ state: "needs_you", status: "blocked", pending_interactions: 1,
+    capabilities: { send: true, model: true, modes: true, model_queue: true } as Session["capabilities"], pending_model: { model: "haiku", effort: "high" } }));
+  expect(host.querySelectorAll("button[data-model-pill]")).toHaveLength(1);
+  const button = host.querySelector<HTMLElement>("button[data-model-pill] [data-effort-picker]")!;
+  await act(async () => button.click());
+  await act(async () => vi.dynamicImportSettled());
+  expect(document.querySelector("[data-panel-row]")).toBeNull();
+  const levels = [...document.querySelectorAll<HTMLButtonElement>("[data-panel-level]")];
+  expect(levels).toHaveLength(2);
+  expect(levels[1].getAttribute("aria-pressed")).toBe("false");
+  expect(levels[1].querySelector("[data-panel-level-waiting]")).not.toBeNull();
+  await act(async () => levels[0].click());
+  expect(modes()).toEqual([{ model: "haiku", effort: "low", queue: true }]);
+  expect(getSession(`mac-${machine}`, "s1")).toMatchObject({ pending_interactions: 1, effort: "high", pending_model: { model: "haiku", effort: "low" } });
+});
+
+it("opens the level column by keyboard and keeps a waiting level distinct from the active one", async () => {
+  await show(agent({ pending_effort: "low", effort: "high" }));
+  const button = pill()!;
+  expect(button.getAttribute("aria-keyshortcuts")).toBe("ArrowDown");
+  await act(async () => { button.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })); });
+  await act(async () => vi.dynamicImportSettled());
+  await flush();
+  expect(button.getAttribute("aria-expanded")).toBe("true");
+  expect(document.querySelector('[data-panel-level="high"]')?.getAttribute("aria-pressed")).toBe("true");
+  expect(document.querySelector('[data-panel-level="low"] [data-panel-level-waiting]')).not.toBeNull();
+  await act(async () => { window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })); });
+  expect(button.getAttribute("aria-expanded")).toBe("false");
+  expect(modes()).toEqual([]);
 });

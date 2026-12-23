@@ -20,11 +20,26 @@ type vecService struct {
 	// it again once that process has saved it since (loaded is the file as it was when last loaded).
 	readOnly bool
 	loaded   stamp
+	// afterCommit and beforeLastRefresh are deterministic commit-window test hooks, nil in production.
+	afterCommit, beforeLastRefresh func()
 }
 
 const vecRefreshEvery = 5 * time.Minute
 
 func newVecService() *vecService { return &vecService{refreshEveryLocal: 2 * time.Minute} }
+
+// Detach any in-flight refresh before removing indexes. A refresh that finishes
+// later must not write the previous sources back to the same file.
+func (v *vecService) detachIndex() {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if idx := v.idx; idx != nil {
+		idx.saveMu.Lock()
+		idx.path = ""
+		idx.saveMu.Unlock()
+		v.idx = nil
+	}
+}
 
 // configure applies the settings; a change of embedder opens that embedder's index (each has its own file).
 func (v *vecService) configure(dir, mode, url, model string) {
@@ -84,10 +99,19 @@ func (v *vecService) refresh(ctx context.Context, st *State, f *fleet) error {
 	if idx == nil {
 		return nil
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	local, _ := loadSessionsContext(ctx, st)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	sets := []sessionSet{{Machine: "", Sessions: local}}
 	if f.hasRemote() {
 		for _, t := range f.targets(ctx) {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if t.Local {
 				continue
 			}
@@ -96,12 +120,30 @@ func (v *vecService) refresh(ctx context.Context, st *State, f *fleet) error {
 			}
 		}
 	}
-	err := idx.refresh(ctx, sets)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	committed, err := idx.refresh(ctx, sets)
+	if !committed {
+		// No commit: no save and no lastRefresh update. In particular, cancellation before the index's single
+		// linearization point leaves both memory and disk untouched.
+		return err
+	}
+	// The index committed before any later cancellation. Do not reclassify the outcome in a subsequent window:
+	// finish the save and timestamp consistently with that committed in-memory state.
+	if v.afterCommit != nil {
+		v.afterCommit()
+	}
 	if serr := idx.save(); err == nil {
 		err = serr
 	}
+	if v.beforeLastRefresh != nil {
+		v.beforeLastRefresh()
+	}
 	v.mu.Lock()
-	v.lastRefresh = time.Now()
+	if v.idx == idx {
+		v.lastRefresh = time.Now()
+	}
 	v.mu.Unlock()
 	return err
 }

@@ -325,7 +325,7 @@ func TestSetupNewInstall(t *testing.T) {
 		}
 	}
 	if !strings.Contains(run, "--name persona-postgres") || !strings.Contains(run, "-v persona-pgdata:/var/lib/postgresql") ||
-		!strings.Contains(run, "-p 127.0.0.1:18661:5432") || !strings.HasSuffix(run, "postgres:18-alpine postgres -c wal_compression=lz4 -c checkpoint_timeout=15min") || strings.Contains(run, "POSTGRES_PASSWORD=") {
+		!strings.Contains(run, "-p 127.0.0.1:18661:5432") || !strings.HasSuffix(run, "postgres:18-alpine postgres -c wal_compression=lz4 -c checkpoint_timeout=15min -c checkpoint_completion_target=0.9 -c max_wal_size=1GB -c max_connections=200 -c superuser_reserved_connections=5 -c client_connection_check_interval=1s") || strings.Contains(run, "POSTGRES_PASSWORD=") {
 		t.Fatalf("docker run: %q", run)
 	}
 	if len(cmds.envs) != 3 || !strings.HasPrefix(cmds.envs[0], "POSTGRES_PASSWORD=") {
@@ -961,7 +961,7 @@ func TestAdminFirstSetupCodeFromTheLAN(t *testing.T) {
 	if code, out, _ := lan.do("POST", "/api/v1/admin/setup", `{"password":"a good password"}`); code != 403 || out["code"] != "setup_code_required" {
 		t.Fatalf("no code: %d %v", code, out)
 	}
-	setup, _ := h.newSetupCode()
+	setup, _ := h.adminCore().NewSetupCode()
 	if code, st, _ := lan.do("POST", "/api/v1/admin/setup", `{"password":"a good password","setup_code":"`+setup+`"}`); code != 200 || st["logged_in"] != true {
 		t.Fatalf("with the code: %d %v", code, st)
 	}

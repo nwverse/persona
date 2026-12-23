@@ -39,6 +39,8 @@ func TestMCPLegacyBytes(t *testing.T) {
 	// MCP protocol folding meta-tools (#23568): synthesized by personad mcp, their definitions live under
 	// mcp/fold/ and are loaded like every other MCP prompt.
 	newTools = append(newTools, "persona_tools_search", "persona_tool_call")
+	// Local read-only code aggregation tool (assistant.code_mode): synthesized by personad mcp, definition under mcp/code/.
+	newTools = append(newTools, "code_exec")
 	// The voice model's quick read-only tools and the bound conversation's controls (#33179).
 	newTools = append(newTools, "voice_kb_get", "voice_todo_list", "voice_schedule_list", "voice_get_status", "voice_stop_target", "voice_answer_card")
 	// The listen-only session's one tool (hybrid listening, #33626).
@@ -489,7 +491,7 @@ func TestListScopeSchemaAndBudget(t *testing.T) {
 
 // Pin the contract including both watch bounds, independent of localized guidance.
 func TestTaskReviewSchemaContract(t *testing.T) {
-	const want = "ea92a6b036ff0998b20eb462a5e9c45cd6a4a2f04da2b2fb7edd0b5d6f7c383a"
+	const want = "175a35b73e689c029626e64876b531161bfc3bd0dc2c1d2c8fea67e1d631e532"
 	var strip func(any)
 	strip = func(v any) {
 		switch x := v.(type) {

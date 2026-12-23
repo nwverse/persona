@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -51,6 +52,7 @@ type sessionBridgeBackend interface {
 	SessionTurnRunning(ctx context.Context, machine, session string) (bool, error)
 	SessionTurnAgentRunning(ctx context.Context, machine string) (bool, error)
 	SessionJustMeMark(machine, session string) func()
+	SessionJustMeMarkE(machine, session string) (func(), error)
 	GuestOf(ctx context.Context, machine, session string) ([]string, bool, error)
 	RoomOf(ctx context.Context, machine, session string) (string, bool, error)
 	GuestSetRoom(ctx context.Context, machine, id, domain string, tools ...string) error
@@ -73,6 +75,7 @@ type sessionBridge struct {
 	ln        net.Listener
 	srv       *http.Server
 	port      sessionBridgeBackend
+	mux       *http.ServeMux
 	logf      func(string, ...any)
 	consumers bridgeConsumers
 
@@ -82,6 +85,15 @@ type sessionBridge struct {
 	marks    map[string]sessionMark // mark id -> rollback and owning grant
 	markSeq  uint64
 	closed   bool
+
+	// C5c2 recording host ports: the current Assistant backend (or a dedicated provider) and the live models-scope
+	// check. Both are installed after the Assistant provider exists; a nil backend keeps each method at stable 503.
+	c5c2Mu    sync.RWMutex
+	c5c2      any
+	c5c2Scope func(extID, scope string) bool
+	// c5c2OwnerActions redeems OwnerActionRefs against the Manager's durable store. Nil in unit harnesses fails closed.
+	c5c2OwnerActions c5c2OwnerActions
+	c5c2RunBinding   func(extID string) (storageKey, generation string)
 }
 
 // StartSessionBridge starts the session seam on path (empty: the manager's data
@@ -128,6 +140,7 @@ func startSessionBridge(path string, port sessionBridgeBackend, logf func(string
 		marks:     map[string]sessionMark{},
 	}
 	mux := http.NewServeMux()
+	b.mux = mux
 	// These are the bridge's own Unix-socket endpoints, not Hub HTTP routes.
 	// A table keeps the independent listener's surface in one place and keeps
 	// the Hub route inventory from listing paths the Hub never serves.
@@ -148,6 +161,7 @@ func startSessionBridge(path string, port sessionBridgeBackend, logf func(string
 	} {
 		mux.HandleFunc(path, handle)
 	}
+	b.registerC5c2Routes(mux)
 	b.srv = &http.Server{Handler: mux}
 	go func() {
 		if err := b.srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) && b.logf != nil {
@@ -212,6 +226,20 @@ func (b *sessionBridge) issue(extID string) (socketPath, token string) {
 		old.revoke()
 	}
 	return b.path, raw
+}
+
+// generationOf returns the current per-run grant generation for extID, or "" before the first issue.
+func (b *sessionBridge) generationOf(extID string) string {
+	if b == nil {
+		return ""
+	}
+	b.mu.Lock()
+	seq := b.seqByExt[extID]
+	b.mu.Unlock()
+	if seq == 0 {
+		return ""
+	}
+	return strconv.FormatUint(seq, 10)
 }
 
 // revokeExtension revokes every live grant and drops every mark for extID.
@@ -536,7 +564,11 @@ func (b *sessionBridge) handleJustMeMark(w http.ResponseWriter, r *http.Request)
 	if !decodeSessionRequest(w, r, &req) {
 		return
 	}
-	rollback := b.port.SessionJustMeMark(req.Machine, req.Session)
+	rollback, err := b.port.SessionJustMeMarkE(req.Machine, req.Session)
+	if err != nil {
+		writeSessionBackendError(w, err)
+		return
+	}
 	if rollback == nil {
 		rollback = func() {}
 	}
@@ -548,13 +580,11 @@ func (b *sessionBridge) handleJustMeMark(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	b.markSeq++
-	for id, previous := range b.marks {
-		if previous.grant == g && previous.machine == req.Machine && previous.session == req.Session {
-			// The Service replaced the earlier provisional mark, so its
-			// rollback is already a no-op; forgetting the handle is enough.
-			delete(b.marks, id)
-		}
-	}
+	// Every mark keeps its own handle. Deduplicating by (grant, machine,
+	// session) here races concurrent requests: the backend calls finish before
+	// this lock, so an older request can install after a newer one and delete
+	// the newer handle. Explicit release/rollback and the per-grant bound
+	// converge retained marks instead.
 	b.marks[markID] = sessionMark{
 		grant:    g,
 		rollback: rollback,

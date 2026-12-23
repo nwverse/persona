@@ -177,7 +177,12 @@ func (s *Service) autoReviewBegin(ctx context.Context, t Todo, work time.Time, r
 		return true, ""
 	}
 	if s.rolePipelineOn(ctx) {
-		if p, err := s.loadRolePipeline(ctx, t.ID); err == nil && rolepipeline.HasVerdictStage(p) {
+		p, err := s.loadRolePipeline(ctx, t.ID)
+		if err != nil {
+			s.logf("task %s: check pipeline before automatic review: %v", t.ID, err)
+			return true, "collaboration pipeline unavailable"
+		}
+		if rolepipeline.HasVerdictStage(p) {
 			return false, "handled by collaboration role pipeline"
 		}
 	}
@@ -876,6 +881,11 @@ func (s *Service) autoReviewWorking(ctx context.Context, t Todo) {
 
 // autoReviewTick monitors running reviews (deadlines, hard budgets, blocked fast-fail, restart recovery) and cleans ended ones.
 func (s *Service) autoReviewTick(ctx context.Context, now time.Time) {
+	ctx, cancel := s.tasks.turns.judging.Ctx(ctx)
+	defer cancel()
+	if ctx.Err() != nil {
+		return
+	}
 	coord, host := s.codeReviewCoord(), s.codeReviewHost()
 	limits := codereview.BudgetLimits(s.reviewConfig(ctx))
 	runs := s.todosWhere(ctx, "*", func(t *Todo) bool { return t.Supervision != nil && t.Supervision.AutoReview != nil })

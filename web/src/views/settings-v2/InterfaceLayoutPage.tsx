@@ -26,15 +26,23 @@ const RegionAdoptionDialog = lazyPage(() =>
   import("./layout-workbench/RegionAdoptionDialog").then((m) => m.RegionAdoptionDialog),
 );
 
+const OverallAdoptionDialog = lazyPage(() =>
+  import("./layout-workbench/OverallAdoptionDialog").then((m) => m.OverallAdoptionDialog),
+);
+
 const PresetApplyDialog = lazyPage(() =>
   import("./layout-workbench/PresetApplyDialog").then((m) => m.PresetApplyDialog),
+);
+
+const TimelineWorkbenchScene = lazyPage(() =>
+  import("./layout-workbench/BackgroundScene").then((m) => m.TimelineWorkbenchScene),
 );
 
 export type { InterfaceLayoutPageProps } from "./layout-workbench/useWorkbenchNavigation";
 
 export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
   const controller = useWorkbenchController({ onNavigate });
-  const { navigation, layout, sidebar, restore, status, undo, protectedUndo, adoption, preset, edits } = controller;
+  const { navigation, layout, sidebar, restore, status, undo, protectedUndo, adoption, overallAdoption, preset, edits } = controller;
   const {
     formFactor,
     scene,
@@ -95,12 +103,14 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
   const handleStageSelectItem = useCallback(
     (regionId: string, itemId: string, anchor: HTMLElement | null) => {
       if (regionId === "core/message.process-blocks" && itemId === "core/message.background-activity") {
-        edits.handleToggleBackgroundActivity(anchor);
+        setFloatBar(null);
+        setRegionPopover(null);
+        navigation.setScene("timeline");
         return;
       }
       handleSelectItem(regionId, itemId, anchor);
     },
-    [edits, handleSelectItem],
+    [handleSelectItem, navigation, setFloatBar, setRegionPopover],
   );
 
   const statusBannerEl = (
@@ -160,6 +170,73 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
           </div>
         );
       })()}
+      {overallAdoption.canShowBanner && (
+        <div
+          className="uil-status-banner uil-overall-adopt-banner"
+          role="status"
+          data-testid="uil-overall-adopt-banner"
+          data-overall-adopt-digest={overallAdoption.plan.recommendationDigest}
+          data-overall-adopt-scope={overallAdoption.plan.scope}
+          data-overall-adopt-total={overallAdoption.plan.totalChanges}
+        >
+          <Icon name="spark" size={14} className="shrink-0 text-accent-ink" />
+          <div className="uil-overall-adopt-copy">
+            <span className="uil-overall-adopt-title">
+              {t("settings-ui-layout.overall_adopt_banner_title", {
+                count: overallAdoption.plan.totalChanges,
+              })}
+            </span>
+            <span className="uil-overall-adopt-meta">
+              <span>
+                {t("settings-ui-layout.overall_adopt_banner_regions", {
+                  count: overallAdoption.plan.regions.length,
+                })}
+              </span>
+              {overallAdoption.plan.safeCount > 0 && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span>
+                    {t("settings-ui-layout.adopt_banner_safe", {
+                      count: overallAdoption.plan.safeCount,
+                    })}
+                  </span>
+                </>
+              )}
+              {overallAdoption.plan.overrideCount > 0 && (
+                <>
+                  <span aria-hidden="true">·</span>
+                  <span>
+                    {t("settings-ui-layout.adopt_banner_custom_kept", {
+                      count: overallAdoption.plan.overrideCount,
+                    })}
+                  </span>
+                </>
+              )}
+            </span>
+          </div>
+          <div className="uil-overall-adopt-actions ml-auto">
+            <button
+              type="button"
+              className="uil-adopt-review-btn"
+              data-testid="uil-overall-adopt-trigger"
+              disabled={!canWritePlacements || status.busy}
+              aria-haspopup="dialog"
+              onClick={overallAdoption.expand}
+            >
+              {t("settings-ui-layout.overall_adopt_review_btn")}
+            </button>
+            <button
+              type="button"
+              className="uil-subtle-btn uil-overall-adopt-dismiss-btn"
+              data-testid="uil-overall-adopt-dismiss"
+              disabled={status.busy}
+              onClick={overallAdoption.dismiss}
+            >
+              {t("settings-ui-layout.overall_adopt_dismiss_btn")}
+            </button>
+          </div>
+        </div>
+      )}
     </>
   );
 
@@ -221,23 +298,42 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
           <div className="uil-fs-shell">
             {topbarEl}
             {statusBannerEl}
-            <div className="uil-fs-body">
-              <div className="uil-fs-stage-col">{stageEl}</div>
-              {inspectorOpen && (
-                <aside className="uil-fs-inspector-col">
-                  <WorkbenchInspector controller={controller} />
-                </aside>
-              )}
-            </div>
+            {scene === "timeline" ? (
+              <div className="uil-fs-body">
+                <Suspense fallback={null}>
+                  <TimelineWorkbenchScene
+                    controller={controller}
+                    previewDark={previewDark}
+                    fullscreen
+                    inspectorOpen={inspectorOpen}
+                  />
+                </Suspense>
+              </div>
+            ) : (
+              <div className="uil-fs-body">
+                <div className="uil-fs-stage-col">{stageEl}</div>
+                {inspectorOpen && (
+                  <aside className="uil-fs-inspector-col">
+                    <WorkbenchInspector controller={controller} />
+                  </aside>
+                )}
+              </div>
+            )}
           </div>
         ) : (
           <>
             {statusBannerEl}
             <div className="uil-workbench">
               {topbarEl}
-              {stageEl}
+              {scene === "timeline" ? (
+                <Suspense fallback={null}>
+                  <TimelineWorkbenchScene controller={controller} previewDark={previewDark} />
+                </Suspense>
+              ) : (
+                stageEl
+              )}
             </div>
-            <WorkbenchFeed controller={controller} />
+            {scene !== "timeline" && <WorkbenchFeed controller={controller} />}
           </>
         )}
       </div>
@@ -263,6 +359,20 @@ export function InterfaceLayoutPage({ onNavigate }: InterfaceLayoutPageProps) {
             busy={status.busy}
             onConfirm={(plan, selectedKeys) => void adoption.confirmAdoption(plan, selectedKeys)}
             onCancel={adoption.closePreview}
+            onDismiss={overallAdoption.dismiss}
+          />
+        </Suspense>
+      )}
+      {overallAdoption.open && (
+        <Suspense fallback={null}>
+          <OverallAdoptionDialog
+            plan={overallAdoption.plan}
+            regionsById={regionsById}
+            canWrite={canWritePlacements}
+            busy={status.busy}
+            conflictNotice={overallAdoption.conflictNotice}
+            onConfirm={(plan, selectedKeys) => void overallAdoption.confirm(plan, selectedKeys)}
+            onCancel={overallAdoption.closePreview}
           />
         </Suspense>
       )}

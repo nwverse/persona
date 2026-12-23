@@ -233,7 +233,28 @@ export interface TasksKernelLinkItem {
 export interface TasksKernelAskOption {
   readonly label: string;
   readonly leads_to: string;
+  readonly drops_findings?: string[];
+  readonly finding_drop_notice?: string;
   readonly execution_permission?: Record<string, Object>;
+}
+
+export function taskOptionEffect(option: TasksKernelAskOption): string {
+  const notice = option.finding_drop_notice;
+  if (!option.drops_findings?.length || !notice) return option.leads_to;
+  if (option.leads_to === notice) return ''; // The parser trims an empty effect's trailing newline.
+  const prefix = notice + '\n';
+  return option.leads_to.startsWith(prefix) ? option.leads_to.slice(prefix.length) : option.leads_to;
+}
+
+export function taskStructuredQuestion(ask: TasksKernelAskInfo): string {
+  let text = ask.question;
+  for (let i = ask.options.length - 1; i >= 0; i--) {
+    const opt = ask.options[i];
+    if (!opt.drops_findings?.length || !opt.finding_drop_notice) continue;
+    const suffix = '\n\n' + opt.finding_drop_notice;
+    if (text.endsWith(suffix)) text = text.slice(0, -suffix.length);
+  }
+  return text || ask.verdict || ask.summary;
 }
 
 export interface TasksKernelAskInfo {
@@ -1009,9 +1030,12 @@ export function parseCoreTasksListResponse(
 }
 
 export function parseCoreTaskDetailResponse(
-  raw: Record<string, Object> | undefined
+  raw: Record<string, Object> | undefined,
+  requestManager: string = ''
 ): TasksKernelDetailResponse | undefined {
-  const taskObj = asObj(raw ? raw['task'] : undefined);
+  // Canonical Core detail answers {task}; the strict N-1 /tasks/{id} absence retry answers the wide
+  // legacy {todo} envelope (#38498 MA P2 #7). Decode both so the kernel detail view keeps working on N-1 Hubs.
+  const taskObj = asObj(raw ? raw['task'] : undefined) || asObj(raw ? raw['todo'] : undefined);
   if (!taskObj) return undefined;
   const id = asStr(taskObj, 'id').trim();
   if (!id) return undefined;
@@ -1046,7 +1070,10 @@ export function parseCoreTaskDetailResponse(
     const label = asStr(optObj, 'label').trim();
     if (label) {
       const execRaw = asObj(optObj?.['execution_permission']);
+      const ids = optObj?.['drops_findings'];
       askOptions.push({
+        drops_findings: Array.isArray(ids) ? (ids as string[]).filter((id: string) => typeof id === 'string' && id.length > 0) : undefined,
+        finding_drop_notice: asStr(optObj, 'finding_drop_notice') || undefined,
         label,
         leads_to: asStr(optObj, 'leads_to').trim(),
         execution_permission: execRaw ? execRaw : undefined
@@ -1225,7 +1252,7 @@ export function parseCoreTaskDetailResponse(
   return {
     task: {
       id,
-      manager: asStr(taskObj, 'manager').trim(),
+      manager: asStr(taskObj, 'manager').trim() || requestManager,
       title: asStr(taskObj, 'title'),
       notes: asStr(taskObj, 'notes'),
       phase: detailPhase,
@@ -1276,7 +1303,7 @@ export function matchesCoreTaskFilter(
 ): boolean {
   const terminal = isTerminalCoreTaskPhase(task.phase);
   if (filter === 'active' && terminal) return false;
-  if (filter === 'needs_you' && task.phase !== 'needs_you') return false;
+  if (filter === 'needs_you' && task.phase !== 'needs_you' && task.phase !== 'pending_review') return false;
   if (filter === 'closed' && !terminal) return false;
 
   const q = query.trim().toLocaleLowerCase();
@@ -1327,13 +1354,13 @@ export function shouldContinueCoreTaskPaging(opts: {
   nextCursor?: string;
 }): boolean {
   if (!opts.nextCursor || !opts.nextCursor.trim()) return false;
-  if (opts.filter === 'active') {
-    return opts.tasks.filter((t: TasksKernelItemSummary) => !isTerminalCoreTaskPhase(t.phase)).length < opts.counts.open;
-  }
+  const matched = filterCoreTaskSummaries(opts.tasks, opts.filter).length;
+  // Only mixed pages prove the manager ignored the filter. Otherwise trust its cursor, even on an empty page.
+  if (matched === opts.tasks.length) return true;
   if (opts.filter === 'needs_you') {
-    return opts.tasks.filter((t: TasksKernelItemSummary) => t.phase === 'needs_you').length < opts.counts.needs_you;
+    return filterCoreTaskSummaries(opts.tasks, 'active').length < opts.counts.open;
   }
-  return opts.tasks.filter((t: TasksKernelItemSummary) => isTerminalCoreTaskPhase(t.phase)).length < opts.counts.closed;
+  return matched < (opts.filter === 'active' ? opts.counts.open : opts.counts.closed);
 }
 
 // ── Inbox linked-task progress projection, follow targets & TaskInboxRoutes (#23350 Stage 1/2/3) ──

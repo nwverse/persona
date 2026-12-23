@@ -42,6 +42,7 @@ import (
 	"github.com/nwverse/persona/server/internal/extmgr/jobrunner"
 	"github.com/nwverse/persona/server/internal/extwire"
 	"github.com/nwverse/persona/server/internal/i18n"
+	"github.com/nwverse/persona/server/internal/mcpwait"
 	"github.com/nwverse/persona/server/internal/moduleswitch"
 	"github.com/nwverse/persona/server/internal/prompts"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -114,9 +115,15 @@ type Options struct {
 	// AssistantSocket serves the assistant's WebSocket routes (assistantwire.SocketRoutes: a meeting's audio socket),
 	// which the hub relays here over a relay stream like the extensions' routes; nil: they are 404 (tests).
 	AssistantSocket http.HandlerFunc
+	// AudioStreamAdmission applies the Manager writer-lease gate before a migratable audio WebSocket is proxied to a
+	// candidate extension. The legacy Assistant socket applies the same gate itself. nil (tests) admits directly.
+	AudioStreamAdmission func() (release func(), ok bool)
 	// RecordingCapture returns the assistant's server-internal meeting capture port; nil when the recording module
 	// is absent or switched off (tests).
 	RecordingCapture func() recordinghost.Capture
+	// RecordingBridge returns the independent host-Ports provider for the recording UDS seams. It does not depend on
+	// a live legacy Capture; nil falls back to type-asserting RecordingCapture for older embedders.
+	RecordingBridge func() any
 	// TranscriptionChanged invalidates the assistant's availability cache after an extension registry change.
 	// It must not block or call back into the registry; nil means no observer.
 	TranscriptionChanged func()
@@ -359,8 +366,9 @@ type Manager struct {
 	// cuaSessions is what is known of the Cua Driver session labels the computer tools call under (computer_session.go).
 	cuaSessions cuaSessionBook
 
-	started chan struct{} // closed once Run started everything
-	stopped chan struct{}
+	starting atomic.Bool
+	started  chan struct{} // closed once Run started everything
+	stopped  chan struct{}
 
 	// schedules is the extension job arm/pause loop (#13402, schedules.go); created in New and started from Run.
 	schedules *scheduler
@@ -668,7 +676,13 @@ func (h *Manager) waitInteraction(ctx context.Context, ix proto.Interaction) (pr
 		return proto.Resolution{}, errAssistantOffline
 	}
 	r, err := h.opts.Ask(ctx, ix)
-	if r.Allow != nil && *r.Allow && !r.UserAllowed() && !proto.MaintenanceAllowed(ix, r, time.Now()) && !devicecontrol.SupervisorAllowed(ix, r, time.Now()) && !proto.AutonomousAllowed(ix, r, time.Now()) {
+	autoIx := ix
+	if ix.Kind == proto.IxQuestion {
+		if kind, ok := mcpwait.InteractionKindFrom(ctx, ix.ID); ok && kind == proto.MCPWaitApproval {
+			autoIx.Kind = proto.IxPermission
+		}
+	}
+	if r.Allow != nil && *r.Allow && !r.UserAllowed() && !proto.MaintenanceAllowed(ix, r, time.Now()) && !devicecontrol.SupervisorAllowed(ix, r, time.Now()) && !proto.AutonomousAllowed(autoIx, r, time.Now()) {
 		r.Allow = nil
 	}
 	if proto.InternalMaintenanceApproval(ix) && r.Remembered {

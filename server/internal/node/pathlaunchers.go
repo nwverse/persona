@@ -165,7 +165,7 @@ func scanPath(pathVar string, taken map[string]bool) *pathScan {
 				l.ReadonlyUnsupported = w.codexReadonlyUnsupported()
 				l.QuotaScope = quotaProfileScope("codex", literalConfigDir(w.env["CODEX_HOME"], userHome()))
 			} else if w.agent == agyAgent {
-				l.Agent = agyAgent
+				l.Agent, l.RunHere = agyAgent, true
 				l.RemoteAgent = slices.Contains(w.args, agyRemoteAgentFlag)
 				if env, ok := agyWrapperChannelEnv(w); ok {
 					s.agyEnvs[name] = env
@@ -289,7 +289,7 @@ func fixedAgyArgs(args []string, script bool) bool {
 	remote, project := false, false
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
-		if arg == "--dangerously-skip-permissions" || script && isScriptArgs(arg) {
+		if arg == "--sandbox" || arg == "--dangerously-skip-permissions" || script && isScriptArgs(arg) {
 			continue
 		}
 		if arg == agyRemoteAgentFlag {
@@ -368,7 +368,7 @@ var claudeSwitches = []string{"--dangerously-skip-permissions", "--allow-dangero
 	"--ide", "--strict-mcp-config", "--chrome", "--no-chrome", "--fork-session", "--replay-user-messages", "--include-partial-messages"}
 
 // claudeTextFlags accept values containing spaces, including a quoted settings path.
-var claudeTextFlags = []string{"--append-system-prompt", "--system-prompt", "--settings"}
+var claudeTextFlags = []string{"--append-system-prompt", "--append-system-prompt-file", "--system-prompt", "--settings"}
 
 // varRef is $NAME or ${NAME}; any other ${…} form (${A:-b}, ${A%/}) is left as written, which makes the value unknown.
 var varRef = lazyre.New(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)`)

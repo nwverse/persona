@@ -11,7 +11,8 @@
       },
       "required": []
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "ask_user",
@@ -150,7 +151,8 @@
           }
         }
       }
-    }
+    },
+    "access": "write"
   },
   {
     "name": "ask_user_withdraw",
@@ -169,11 +171,12 @@
         }
       }
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "notify_user",
-    "description": "Send a push notification (tapping opens this chat). By default only owner decisions, owner-subscribed scheduled/watch tasks, one-time owner-requested notices (with `owner_quote`), and P0 ring the phone; other notices stay silent in the App notification list. Under push grading or attention modes, non-P0 notices are held without re-pushing or adding to briefings; when held, treat the user as not alerted.\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
+    "description": "Send a push notification (tap opens this chat). Only owner decisions, owner-subscribed scheduled/watch tasks, and verified one-time `owner_quote` requests ring the phone; others stay in App notifications. Push grading/attention modes hold unverified P0 and unsubscribed notices without re-pushing or briefing entry; when held, the user was not alerted.\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
     "input_schema": {
       "type": "object",
       "required": [
@@ -193,7 +196,7 @@
             "P0",
             "P1"
           ],
-          "description": "Omit for default (rings if subscribed/quoted; else held). P1: hold under grading. P0: urgent item needing the user now."
+          "description": "Omit for default (rings if subscribed/quoted; else held). P1: hold under grading. P0 without verified subscription or owner_quote is held like P1."
         },
         "owner_quote": {
           "type": "string",
@@ -204,7 +207,8 @@
           "description": "Optional subject key (PR URL or to-do id) for 12h dedup and grouping under push grading."
         }
       }
-    }
+    },
+    "access": "write"
   },
   {
     "name": "supervision_finish",
@@ -230,7 +234,8 @@
         }
       },
       "additionalProperties": false
-    }
+    },
+    "access": "write"
   },
   {
     "name": "schedule_followup",
@@ -406,11 +411,12 @@
           ]
         }
       }
-    }
+    },
+    "access": "write"
   },
   {
     "name": "schedule_routine",
-    "description": "Create/edit routine (`id`: list_followups). `time` (HH:MM 24h)+`weekdays` (1=Mon-7=Sun; omit=daily) or `cron` (5-field or @hourly/@daily/@weekly/@monthly/@yearly) in the user's zone (≥5m; 0/7=Sun; Vixie OR; no seconds/@every/TZ=; check next runs). Inherits Main launcher/model/effort (`launcher` empty=Main; `model` id, empty=default); `tier` (role) replaces them. `fresh_each_run`: separate run chat + note. `todo_id`: supervised to-do (\"\"=clear; tracks progress/stalls). `page_id` (pg_): immutable dashboard; options enforced. `report`: daily north-star lines. `until`: RFC3339 or 30m/2h/1d; null clears. `run_if`: owner-approved pre-run shell check (0 runs/1 skips; null removes). Recurring writes need a card unless `user_requested` or `autonomous`; pause/delete need none. Clear a resolved current radar alert: only `id`, `ack_alert` (row's alert_id), optional audit `ack_note`; responsible supervisor only; later occurrences alert again.\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
+    "description": "Create/edit routine (`id`: list_followups). `time` (HH:MM 24h)+`weekdays` (1=Mon-7=Sun; omit=daily) or `cron` (5-field or @hourly/@daily/@weekly/@monthly/@yearly) in user TZ (≥5m; 0/7=Sun; Vixie OR; no seconds/@every/TZ=; check next runs). Main launcher/model/effort by default (empty resets); `tier` replaces all. `fresh_each_run`: separate run chat + note. `todo_id`: supervised to-do (\"\"=clear). `page_id` (pg_): fixed dashboard. `report`: daily north-star lines. `until`: RFC3339 or 30m/2h/1d; null clears. `run_if`: owner-approved pre-run shell check (0 runs/1 skips; null removes). Recurring writes need approval unless `user_requested`, `autonomous`, pause or delete. Clear resolved radar alert: only `id`, `ack_alert` (row's alert_id), optional `ack_note`; responsible supervisor only; may recur.\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
     "input_schema": {
       "type": "object",
       "properties": {
@@ -419,6 +425,10 @@
         },
         "page_id": {
           "type": "string"
+        },
+        "execution_machine_id": {
+          "type": "string",
+          "description": "Computer ID; empty=inherit"
         },
         "fresh_each_run": {
           "type": "boolean"
@@ -585,7 +595,8 @@
           "maxLength": 300
         }
       }
-    }
+    },
+    "access": "write"
   },
   {
     "name": "schedule_state_set",
@@ -605,7 +616,8 @@
         }
       }
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "schedule_run_quiet",
@@ -623,7 +635,8 @@
         }
       }
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "delete_routine",
@@ -639,7 +652,8 @@
         }
       }
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "list_followups",
@@ -660,7 +674,8 @@
           "type": "string"
         }
       }
-    }
+    },
+    "access": "read"
   },
   {
     "name": "cancel_followup",
@@ -675,7 +690,8 @@
           "type": "string"
         }
       }
-    }
+    },
+    "access": "write"
   },
   {
     "name": "list_places",
@@ -684,7 +700,8 @@
       "type": "object",
       "properties": {}
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "read"
   },
   {
     "name": "save_place",
@@ -717,7 +734,8 @@
         }
       }
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "machines_list",
@@ -736,7 +754,8 @@
         }
       }
     },
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "read"
   },
   {
     "name": "machine_redeploy",
@@ -752,7 +771,8 @@
         }
       }
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "agents_list",
@@ -795,7 +815,8 @@
         }
       }
     },
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "read"
   },
   {
     "name": "agent_read",
@@ -837,11 +858,12 @@
         }
       }
     },
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "read"
   },
   {
     "name": "agent_send",
-    "description": "Send the request; busy Agents may queue it. Give task with done_when for new work, or again on your open task (keeps title, updates criteria). For part_of/after use task_plan. Omit task for replies; same-feature follow-ups reuse this Agent. Failed sends create no task. /exit or /quit stops and keeps the tab.\n\ndialog_open: retry with dismiss_notice only when Enter alone closes it; permissions/pickers: tell the user or use interaction_answer.\n\nResume stopped Agents with resume+resume_why (owner/exit stops need the owner; todo_id returns it to its own to-do). For `handoff`, give commit `head` or non-code `artifact_ref` (receiver confirms). Node ack starts result wait.\n\n`wait_seconds` observes ≤50s after dispatch, inline: completed(this input's reply), question(pending interaction_id), timeout/cancelled/unavailable/interrupted/failed, input/session ids. Never answers questions, accepts tasks, resends, cancels. task_review still supervises. Older nodes time out, no wrong reply.\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
+    "description": "Busy Agents may queue sends. /exit or /quit stops but keeps the tab. Reuse this Agent for same-feature follow-ups.\n\ndialog_open: retry with dismiss_notice only if Enter alone closes it. For permissions/pickers notify user or use interaction_answer.\n\nFor handoff, receiver confirms head or artifact_ref. Node ack starts result wait.\n\n`wait_seconds`: observe ≤50s inline after dispatch. Input/session IDs plus completed (this input's reply), question (pending interaction_id), timeout/cancelled/unavailable/interrupted/failed. Never answers, accepts tasks, resends or cancels. task_review still supervises. Older nodes time out safely.\n\nOrdinary non-handoff `reply_wake`: immediate (default), deferred or none (no reply-only wake, read via agent_read). Completion, review, failure, blocked, question and decision signals unchanged.\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
     "input_schema": {
       "type": "object",
       "required": [
@@ -861,6 +883,29 @@
           "type": "integer",
           "minimum": 0,
           "description": "0/omitted: normal receipt"
+        },
+        "reply_wake": {
+          "type": "object",
+          "required": [
+            "mode"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "mode": {
+              "type": "string",
+              "enum": [
+                "immediate",
+                "deferred",
+                "none"
+              ]
+            },
+            "interval_seconds": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 21600,
+              "description": "deferred: default 600. immediate/none: reject before send"
+            }
+          }
         },
         "machine": {
           "type": "string"
@@ -883,27 +928,27 @@
             "max",
             "ultra"
           ],
-          "description": "Set running Agent's effort before sending (persists on session; e.g. max plan, high code, low diff/rebase)"
+          "description": "Set running Agent effort before send (persists)"
         },
         "inbox_item": {
           "type": "string",
-          "description": "Inbox ID to link to the task"
+          "description": "Link task to Inbox ID"
         },
         "resume": {
           "type": "boolean",
-          "description": "resume with its context; text is its first message"
+          "description": "Resume in context with text first. Requires resume_why. Only owner can resume owner/exit stops"
         },
         "resume_why": {
           "type": "string",
-          "description": "shown to the user"
+          "description": "User-visible reason"
         },
         "todo_id": {
           "type": "string",
-          "description": "with resume: re-link the stopped Agent's open/done to-do (done needs owner confirmation); omit to adopt"
+          "description": "Resume own open/done to-do (done needs owner confirmation) or omit to adopt"
         },
         "dismiss_notice": {
           "type": "boolean",
-          "description": "Press Enter first to close an \"Enter to continue\" notice; other dialogs still refuse"
+          "description": "Press Enter first. Other dialogs refused"
         },
         "attachments": {
           "type": "array",
@@ -911,7 +956,7 @@
           "items": {
             "type": "string"
           },
-          "description": "absolute paths of files/images from this conversation; copied and appended; others refused"
+          "description": "Only absolute paths to this chat's files/images. Copied and appended"
         },
         "handoff": {
           "type": "object",
@@ -935,15 +980,15 @@
             },
             "artifact_ref": {
               "type": "string",
-              "description": "URL or path of the verified artifact; non-code stages, instead of head"
+              "description": "Non-code: verified artifact URL/path instead of head"
             },
             "stage": {
               "type": "string",
-              "description": "research, proposal, docs, review, configuration, ..."
+              "description": "e.g. research, review"
             },
             "summary": {
               "type": "string",
-              "description": "what the gate covers, briefly"
+              "description": "Gate scope"
             },
             "deliverables": {
               "type": "array",
@@ -973,7 +1018,7 @@
             "object",
             "null"
           ],
-          "description": "new work: make it your supervised task first (main or a lead); null for a reply",
+          "description": "Main/lead: supervise new work first with done_when. Repeat on open task: keep title, update criteria. Failed sends create none. Replies: omit/null. part_of/after: task_plan",
           "additionalProperties": false,
           "properties": {
             "title": {
@@ -986,17 +1031,18 @@
               "items": {
                 "type": "string"
               },
-              "description": "checkable results (a merged PR, a sheet's link, the live system's answer)"
+              "description": "Verifiable results"
             },
             "expect_minutes": {
               "type": "integer",
-              "description": "minutes from now; longer without progress counts as stuck"
+              "description": "Minutes without progress until considered stuck"
             }
           }
         }
       }
     },
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "agent_modes",
@@ -1044,7 +1090,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "agent_switch",
@@ -1084,7 +1131,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "agents_switch",
@@ -1142,7 +1190,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "agent_interrupt",
@@ -1168,7 +1217,8 @@
         }
       }
     },
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "agent_start",
@@ -1356,7 +1406,8 @@
         }
       }
     },
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "agent_supervise",
@@ -1421,7 +1472,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "agent_transfer",
@@ -1449,7 +1501,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "agent_archive",
@@ -1487,7 +1540,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "agent_unarchive",
@@ -1510,7 +1564,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "agent_autoname",
@@ -1534,7 +1589,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "agent_autoname_receipt",
@@ -1568,7 +1624,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "interaction_answer",
@@ -1629,7 +1686,8 @@
           "description": "why; saved as task decision"
         }
       }
-    }
+    },
+    "access": "write"
   },
   {
     "name": "ask_escalate",
@@ -1701,7 +1759,8 @@
         }
       }
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "inbox_suggest",
@@ -1912,7 +1971,8 @@
         }
       }
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "inbox_draft",
@@ -1956,7 +2016,8 @@
         }
       }
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "inbox_folders",
@@ -1974,7 +2035,8 @@
         }
       }
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "read"
   },
   {
     "name": "inbox_move",
@@ -1999,7 +2061,8 @@
         }
       }
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "inbox_post",
@@ -2035,7 +2098,8 @@
         }
       }
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "inbox_replay",
@@ -2076,7 +2140,8 @@
       },
       "additionalProperties": false
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "message_send",
@@ -2168,7 +2233,8 @@
       ],
       "additionalProperties": false
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "kb_search",
@@ -2205,7 +2271,8 @@
           "description": "default 40, max 200"
         }
       }
-    }
+    },
+    "access": "read"
   },
   {
     "name": "kb_list",
@@ -2259,7 +2326,8 @@
           "default": 30
         }
       }
-    }
+    },
+    "access": "read"
   },
   {
     "name": "kb_get",
@@ -2322,7 +2390,8 @@
           "description": "Recordings only, exclusive"
         }
       }
-    }
+    },
+    "access": "read"
   },
   {
     "name": "kb_update",
@@ -2568,7 +2637,8 @@
           }
         }
       }
-    }
+    },
+    "access": "write"
   },
   {
     "name": "persona_settings",
@@ -2683,7 +2753,8 @@
       },
       "additionalProperties": false
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "secret_run",
@@ -2729,7 +2800,8 @@
       },
       "additionalProperties": false
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "skill_import",
@@ -2768,7 +2840,8 @@
         }
       }
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "model_profiles_list",
@@ -2777,7 +2850,8 @@
       "type": "object",
       "properties": {},
       "additionalProperties": false
-    }
+    },
+    "access": "read"
   },
   {
     "name": "model_profile_get",
@@ -2795,7 +2869,8 @@
         "id"
       ]
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "read"
   },
   {
     "name": "model_profile_switch",
@@ -2813,7 +2888,8 @@
         "id"
       ]
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "model_profile_rollback",
@@ -2823,7 +2899,8 @@
       "properties": {},
       "additionalProperties": false
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "model_profile_capture",
@@ -2841,7 +2918,8 @@
         "id"
       ]
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "model_profile_deactivate",
@@ -2851,7 +2929,8 @@
       "properties": {},
       "additionalProperties": false
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "model_profile_clear",
@@ -2861,7 +2940,8 @@
       "properties": {},
       "additionalProperties": false
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "model_probe",
@@ -2939,7 +3019,8 @@
         "samples"
       ]
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "launcher_import",
@@ -2978,7 +3059,8 @@
         "machine"
       ]
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "repositories_list",
@@ -3006,7 +3088,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "read"
   },
   {
     "name": "repository_get",
@@ -3027,7 +3110,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "read"
   },
   {
     "name": "repository_add",
@@ -3085,7 +3169,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "view_show",
@@ -3102,7 +3187,8 @@
         }
       }
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "view_update",
@@ -3130,7 +3216,8 @@
         }
       }
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "view_get",
@@ -3147,7 +3234,8 @@
         }
       }
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "read"
   },
   {
     "name": "conversations_list",
@@ -3190,7 +3278,8 @@
         }
       }
     },
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "read"
   },
   {
     "name": "conversations_switch",
@@ -3246,7 +3335,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "conversation_read",
@@ -3291,7 +3381,8 @@
         }
       }
     },
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "read"
   },
   {
     "name": "conversation_rename",
@@ -3338,7 +3429,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "conversation_archive",
@@ -3356,7 +3448,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "conversation_unarchive",
@@ -3374,7 +3467,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "conversation_tags_set",
@@ -3403,7 +3497,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "owner_messages",
@@ -3441,7 +3536,8 @@
         }
       }
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "read"
   },
   {
     "name": "conversation_new",
@@ -3485,7 +3581,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "conversation_send",
@@ -3529,11 +3626,12 @@
         }
       }
     },
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "task_plan",
-    "description": "Main/lead, readonly, user_requested, preapproved start now. Others/owner steps need 开始. Queued≠started. Edits: readonly=false. Honor org readonly. Explicit repo URL/path wins. Optional lookup only for repo work. See persona-work task-plan.md.\n\nwait_seconds only observes one immediate task dispatch inline ≤50s: completed(this input's reply), question(pending interaction_id), timeout/cancelled/unavailable/interrupted/failed, known input/session IDs. 0/omit: normal receipt. Never answers questions, accepts tasks, resends/cancels. task_review still supervises. Older nodes time out, no wrong reply.\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
+    "description": "Main/lead,readonly,user_requested,preapproved start now. Others/owner steps need 开始. Queued≠started. Edits: readonly=false. Honor org readonly. Explicit repo URL/path wins. Optional lookup only for repo work. persona-work task-plan.md.\n\nwait_seconds observes only one immediate task dispatch inline ≤50s: completed(this input's reply), question(pending interaction_id), timeout/cancelled/unavailable/interrupted/failed, known input/session IDs. 0/omit=usual receipt. Never answers questions, accepts tasks, resends/cancels. task_review still supervises. Older nodes time out, no wrong reply\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
     "input_schema": {
       "type": "object",
       "required": [
@@ -3565,6 +3663,21 @@
               "why"
             ],
             "properties": {
+              "task_type": {
+                "type": "string",
+                "enum": [
+                  "architecture",
+                  "complex_plan",
+                  "plan",
+                  "research",
+                  "development",
+                  "frontend",
+                  "review",
+                  "visual",
+                  "diagnose",
+                  "unknown"
+                ]
+              },
               "read_scopes": {
                 "type": "object",
                 "description": "New worker MCP reads only. Use connector:id, ext:id or group:id. No DMs or local scripts.",
@@ -3892,7 +4005,7 @@
                   "research",
                   "coordinate"
                 ],
-                "description": "research to check another PR (no delivery_pr)"
+                "description": "Research only"
               },
               "completion_mode": {
                 "type": "string",
@@ -3906,7 +4019,7 @@
               },
               "user_requested": {
                 "type": "boolean",
-                "description": "user's last msg asked"
+                "description": "last user msg asked"
               },
               "owner_step": {
                 "type": "string",
@@ -3926,7 +4039,7 @@
                 "items": {
                   "type": "string"
                 },
-                "description": "検証可能な完了条件（日本語）。 only guided writes need"
+                "description": "検証可能な完了条件（日本語）。; guided writes only"
               },
               "goal": {
                 "type": "string",
@@ -3946,7 +4059,7 @@
               },
               "continues": {
                 "type": "string",
-                "description": "prior todo+continues_why"
+                "description": "Prior todo"
               },
               "scope_revision": {
                 "type": "string"
@@ -3996,18 +4109,18 @@
               },
               "audience": {
                 "type": "string",
-                "description": "autonomous=caller; human=owner",
                 "enum": [
                   "human",
                   "autonomous"
-                ]
+                ],
+                "description": "Caller/owner"
               },
               "direction_id": {
                 "type": "string"
               },
               "part_of": {
                 "type": "string",
-                "description": "matter root; own acceptance"
+                "description": "Matter root"
               },
               "after": {
                 "type": "array",
@@ -4018,7 +4131,7 @@
               },
               "todo_id": {
                 "type": "string",
-                "description": "own todo, no live Agent"
+                "description": "Own todo"
               },
               "inbox_item": {
                 "type": "string",
@@ -4045,7 +4158,8 @@
         }
       }
     },
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "task_plan_withdraw",
@@ -4068,7 +4182,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "task_review",
@@ -4301,7 +4416,7 @@
             "external_event",
             "date"
           ],
-          "description": "parked; someone_else prefers wake_on; max 14d unless date target is RFC3339 owner decision ID"
+          "description": "someone_else: prefer wake_on; 14d max unless date target=RFC3339 owner decision ID"
         },
         "until": {
           "type": "string"
@@ -4353,6 +4468,12 @@
               },
               "grants_execute": {
                 "type": "boolean"
+              },
+              "drops_findings": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
               },
               "attests_delivery": {
                 "type": "boolean"
@@ -4412,12 +4533,10 @@
           }
         },
         "withdraw_needs_user": {
-          "type": "boolean",
-          "description": "silent"
+          "type": "boolean"
         },
         "delivery_review_key": {
-          "type": "string",
-          "description": "changed delivery"
+          "type": "string"
         },
         "user_check": {
           "type": "boolean"
@@ -4712,7 +4831,8 @@
         }
       }
     },
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "task_scope",
@@ -4786,7 +4906,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "task_decided",
@@ -4822,7 +4943,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "task_start_screen",
@@ -4844,7 +4966,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "task_start_keys",
@@ -4880,7 +5003,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "task_retry",
@@ -4911,7 +5035,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "todo_workspace",
@@ -4964,7 +5089,8 @@
       },
       "additionalProperties": false
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "todo_repositories_get",
@@ -4982,7 +5108,8 @@
       "additionalProperties": false
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "read"
   },
   {
     "name": "todo_repositories_set",
@@ -5085,7 +5212,8 @@
       "additionalProperties": false
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "todo_repository_links_set",
@@ -5152,7 +5280,8 @@
       "additionalProperties": false
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "todo_repository_links_add",
@@ -5213,7 +5342,8 @@
       "additionalProperties": false
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "todo_list",
@@ -5282,7 +5412,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "read"
   },
   {
     "name": "todo_get",
@@ -5300,7 +5431,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "read"
   },
   {
     "name": "todo_create",
@@ -5482,7 +5614,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "todo_update",
@@ -5585,7 +5718,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "todo_complete",
@@ -5603,7 +5737,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "todo_reopen",
@@ -5637,7 +5772,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "todo_delete",
@@ -5658,7 +5794,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "concern_report",
@@ -5681,7 +5818,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "direction_name",
@@ -5704,7 +5842,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "leader_progress",
@@ -5735,7 +5874,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "decision_record",
@@ -5771,11 +5911,12 @@
       },
       "additionalProperties": false
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "decisions_query",
-    "description": "channel auto|work|portrait|life|people|all。project は原則 work。scope.personal はプロフィール優先。tag=space:slug\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
+    "description": "channel auto|work|portrait|life|people|all project→work scope.personal→portrait tag=space:slug\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
     "input_schema": {
       "type": "object",
       "properties": {
@@ -5831,7 +5972,8 @@
       },
       "additionalProperties": false
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "rulebook_read",
@@ -5867,7 +6009,8 @@
       },
       "additionalProperties": false
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "read"
   },
   {
     "name": "propose_external_actions",
@@ -5920,7 +6063,8 @@
         }
       }
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "kb_history_plan",
@@ -5976,7 +6120,8 @@
         }
       }
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "kb_history_status",
@@ -5994,7 +6139,8 @@
         }
       }
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "read"
   },
   {
     "name": "kb_history_stop",
@@ -6008,11 +6154,12 @@
         }
       }
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "kb_history_resume",
-    "description": "Approve the selected plan and start or resume, clearing a stop. Only after the user saw kb_history_plan and explicitly asked; after a stop, check kb_history_status first. `slow` is the slowest pace for two hours. `requeue_deferred` retries deferred chats from saved positions when the source read mode changes or the user asks.\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
+    "description": "Approve the plan and resume, clearing a stop. Only after kb_history_plan and the user asked; after a stop, check kb_history_status. `slow:true` means the slowest pace for two hours; `slow:false` clears slow-response backoff; omitted preserves it. `requeue_deferred` retries deferred chats after a read-mode change or request.\n\nタイトル、理由、完了条件、メッセージなど、新たに生成するユーザー向けの引数は、ユーザーが別の言語を求める場合や元の表現が必要な項目を除き、日本語で書いてください。引用した原文、識別子、ツール名と引数名、列挙値、コマンドの接頭辞はそのまま保持してください。言語によって承認要件や権限の範囲が変わることはありません。",
     "input_schema": {
       "type": "object",
       "required": [
@@ -6033,7 +6180,8 @@
         }
       }
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "todo_split",
@@ -6109,7 +6257,8 @@
       },
       "additionalProperties": false
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "todo_merge",
@@ -6136,7 +6285,8 @@
       },
       "additionalProperties": false
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "todo_external_run",
@@ -6195,7 +6345,8 @@
       },
       "additionalProperties": false
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "todo_evidence_add",
@@ -6222,7 +6373,8 @@
       },
       "additionalProperties": false
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "bgjob_register",
@@ -6295,7 +6447,8 @@
       },
       "additionalProperties": false
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "bgjob_update",
@@ -6339,7 +6492,8 @@
       },
       "additionalProperties": false
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "bgjob_status",
@@ -6353,7 +6507,8 @@
       },
       "additionalProperties": false
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "read"
   },
   {
     "name": "bgjob_ack",
@@ -6379,7 +6534,8 @@
       },
       "additionalProperties": false
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "kb_graph",
@@ -6420,7 +6576,8 @@
         }
       }
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "read"
   },
   {
     "name": "kb_relations",
@@ -6509,7 +6666,8 @@
         }
       }
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "direction_get",
@@ -6522,7 +6680,8 @@
         }
       }
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "read"
   },
   {
     "name": "task_list",
@@ -6555,7 +6714,8 @@
         }
       }
     },
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "read"
   },
   {
     "name": "task_get",
@@ -6583,7 +6743,8 @@
         }
       }
     },
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "read"
   },
   {
     "name": "task_create",
@@ -6606,7 +6767,8 @@
         }
       }
     },
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "task_update",
@@ -6635,7 +6797,8 @@
         }
       }
     },
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "task_complete",
@@ -6653,7 +6816,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "task_reopen",
@@ -6683,7 +6847,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "task_delete",
@@ -6705,7 +6870,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "task_gates",
@@ -6750,7 +6916,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "task_links",
@@ -6813,7 +6980,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "task_decisions",
@@ -6852,7 +7020,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "task_external_run",
@@ -6917,7 +7086,8 @@
       }
     },
     "defer_loading": true,
-    "work_guide_tool": true
+    "work_guide_tool": true,
+    "access": "write"
   },
   {
     "name": "file_transfer",
@@ -6955,7 +7125,8 @@
         }
       }
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "inbox_reconcile",
@@ -7004,7 +7175,8 @@
         }
       }
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "write"
   },
   {
     "name": "inbox_list",
@@ -7039,7 +7211,8 @@
         }
       }
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "read"
   },
   {
     "name": "inbox_get",
@@ -7056,6 +7229,7 @@
         }
       }
     },
-    "defer_loading": true
+    "defer_loading": true,
+    "access": "read"
   }
 ]

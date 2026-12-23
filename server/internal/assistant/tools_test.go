@@ -239,6 +239,12 @@ func requireStartUnknownState(t *testing.T, s *Service, todoID string, want bool
 	}
 }
 
+func resetTaskTurns(s *Service) {
+	s.tasks.turns.mu.Lock()
+	s.tasks.turns.loaded, s.tasks.turns.doc = false, taskTurnsDoc{}
+	s.tasks.turns.mu.Unlock()
+}
+
 // Exact creation-id confirmation can arrive after the acknowledged outbox was cleared but before the first
 // post-restart ledger load. The ledger-only signal must be told without being gathered into a new outbox (#5732).
 func TestExactCreationConfirmationRetractsLedgerOnlyStartUnknownAfterRestart(t *testing.T) {
@@ -258,10 +264,8 @@ func TestExactCreationConfirmationRetractsLedgerOnlyStartUnknownAfterRestart(t *
 	}
 
 	simulateSupervisionRestart(t, s)
+	resetTaskTurns(s)
 	turns := &s.tasks.turns
-	turns.mu.Lock()
-	turns.loaded, turns.doc = false, taskTurnsDoc{}
-	turns.mu.Unlock()
 	session := proto.Session{SessionID: "s1", MachineID: "box", Cwd: "/code/app", Agent: "claude",
 		Hierarchy: &proto.SessionHierarchy{CreationID: todo.ID}, StartedByPersona: true, Status: proto.StatusDone,
 		State: proto.StateUnread, UpdatedAt: time.Now()}
@@ -335,10 +339,7 @@ func TestAgentStartConfirmationRetriesIncompleteLedgerRetraction(t *testing.T) {
 			markLeaderTurnSignalled(t, s, g)
 			s.signal(g)
 			simulateSupervisionRestart(t, s)
-			turns := &s.tasks.turns
-			turns.mu.Lock()
-			turns.loaded, turns.doc = false, taskTurnsDoc{}
-			turns.mu.Unlock()
+			resetTaskTurns(s)
 			if mode == "read" {
 				st.readFailure.Store(true)
 			} else {
@@ -358,9 +359,7 @@ func TestAgentStartConfirmationRetriesIncompleteLedgerRetraction(t *testing.T) {
 			st.readFailure.Store(false)
 			st.writeFailure.Store(false)
 			simulateSupervisionRestart(t, s)
-			turns.mu.Lock()
-			turns.loaded, turns.doc = false, taskTurnsDoc{}
-			turns.mu.Unlock()
+			resetTaskTurns(s)
 			s.watchTurn(ctx, todoNow(s, todo.ID), []proto.Session{session})
 			if got := storedSupervisePending(t, s)[g.id()]; got.Key == g.Key {
 				t.Errorf("the confirmed start-unknown replayed after the %s failure recovered", mode)
@@ -392,10 +391,7 @@ func TestAgentStartConfirmationCleansOutboxWhenToldPredatesRestart(t *testing.T)
 	}
 	// The process stopped after the ledger receipt but before the outbox cleanup. The exact link remains confirmed.
 	simulateSupervisionRestart(t, s)
-	turns := &s.tasks.turns
-	turns.mu.Lock()
-	turns.loaded, turns.doc = false, taskTurnsDoc{}
-	turns.mu.Unlock()
+	resetTaskTurns(s)
 	session := proto.Session{SessionID: "s1", MachineID: "box", Cwd: "/code/app", Agent: "claude", Status: proto.StatusDone,
 		State: proto.StateUnread, UpdatedAt: time.Now()}
 	s.watchTurn(ctx, todoNow(s, todo.ID), []proto.Session{session})
@@ -429,10 +425,7 @@ func TestSessionsChangedRetractsToldStartUnknownBeforeRelayDrain(t *testing.T) {
 		t.Fatal("the crash-boundary fixture did not persist told")
 	}
 	simulateSupervisionRestart(t, s)
-	turns := &s.tasks.turns
-	turns.mu.Lock()
-	turns.loaded, turns.doc = false, taskTurnsDoc{}
-	turns.mu.Unlock()
+	resetTaskTurns(s)
 	idle := proto.Session{SessionID: "conv1", MachineID: "box", Assistant: true, Status: proto.StatusIdle}
 	confirmed := proto.Session{SessionID: "s-confirmed", MachineID: "box", Cwd: "/code/app", Agent: "claude",
 		Hierarchy: &proto.SessionHierarchy{CreationID: todo.ID}, StartedByPersona: true, Status: proto.StatusDone, UpdatedAt: time.Now()}
@@ -472,9 +465,7 @@ func TestSessionsChangedDoesNotDrainAfterARelayReadFailure(t *testing.T) {
 		t.Fatal("the crash-boundary fixture did not persist told")
 	}
 	simulateSupervisionRestart(t, s)
-	s.tasks.turns.mu.Lock()
-	s.tasks.turns.loaded, s.tasks.turns.doc = false, taskTurnsDoc{}
-	s.tasks.turns.mu.Unlock()
+	resetTaskTurns(s)
 	idle := proto.Session{SessionID: "conv1", MachineID: "box", Assistant: true, Status: proto.StatusIdle}
 	confirmed := proto.Session{SessionID: "s-confirmed", MachineID: "box", Cwd: "/code/app", Agent: "claude",
 		Hierarchy: &proto.SessionHierarchy{CreationID: todo.ID}, StartedByPersona: true, Status: proto.StatusDone, UpdatedAt: time.Now()}
@@ -531,9 +522,7 @@ func TestToldOutboxRetractedBeforeDigest(t *testing.T) {
 				t.Fatal("the crash-boundary fixture did not persist told")
 			}
 			simulateSupervisionRestart(t, s)
-			s.tasks.turns.mu.Lock()
-			s.tasks.turns.loaded, s.tasks.turns.doc = false, taskTurnsDoc{}
-			s.tasks.turns.mu.Unlock()
+			resetTaskTurns(s)
 			idle := proto.Session{SessionID: "conv1", MachineID: "server", Assistant: true, Status: proto.StatusIdle}
 			if tc.startup {
 				s.todos.mu.Lock()
@@ -1372,61 +1361,26 @@ func TestAdoptStartedSessionFilters(t *testing.T) {
 	}
 }
 
-func TestParseAskUserQuestionBody(t *testing.T) {
-	for _, tc := range []struct {
-		name, bodyJSON, format, wantBody, wantFormat, wantError string
-	}{
-		{name: "omitted"},
-		{name: "plain", bodyJSON: `"A draft\nSecond line."`, format: " plain ", wantBody: "A draft\nSecond line."},
-		{name: "markdown", bodyJSON: `"**A draft**"`, format: " markdown\t", wantBody: "**A draft**", wantFormat: "markdown"},
-		{name: "other format", bodyJSON: `"<b>A draft</b>"`, format: "html", wantBody: "<b>A draft</b>"},
-		{name: "literal escape", bodyJSON: `"Example: \\u0000"`, wantBody: `Example: \u0000`},
-		{name: "paired surrogate", bodyJSON: `"\ud83d\ude80"`, wantBody: "\U0001f680"},
-		{name: "replacement character", bodyJSON: `"\ufffd"`, wantBody: "\ufffd"},
-		{name: "invalid UTF-8", bodyJSON: "\"\xff\"", wantError: "UTF-8"},
-		{name: "NUL", bodyJSON: `"A\u0000draft"`, wantError: "NUL"},
-		{name: "unpaired high surrogate", bodyJSON: `"\ud83dA"`, wantError: "paired UTF-16"},
-		{name: "unpaired low surrogate", bodyJSON: `"\ude80"`, wantError: "paired UTF-16"},
-		{name: "wrong type", bodyJSON: `42`, wantError: "body"},
-		{name: "byte limit", bodyJSON: "\"" + strings.Repeat("\u00e9", 8192) + "\"", wantBody: strings.Repeat("\u00e9", 8192)},
-		{name: "above byte limit", bodyJSON: "\"" + strings.Repeat("\u00e9", 8192) + "x\"", wantError: "16384 UTF-8 bytes"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			body := ""
-			if tc.bodyJSON != "" {
-				body = `,"body":` + tc.bodyJSON
-			}
-			format, err := json.Marshal(tc.format)
-			if err != nil {
-				t.Fatal(err)
-			}
-			args := json.RawMessage(`{"why_owner":"priority","questions":[{"question":"Review the draft?"` + body +
-				`,"body_format":` + string(format) + `}]}`)
-			got, _, _, err := parseAskUserArgs(args, time.Now())
-			if tc.wantError != "" {
-				if err == nil || !strings.Contains(err.Error(), tc.wantError) {
-					t.Fatalf("parse error = %v, want %q", err, tc.wantError)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			q := got.Questions[0]
-			if q.Question != "Review the draft?" || q.Body != tc.wantBody || q.BodyFormat != tc.wantFormat {
-				t.Fatalf("question = %q, body length = %d, format = %q", q.Question, len(q.Body), q.BodyFormat)
-			}
-		})
-	}
-}
-
 func TestOwnerAskUserRefusesMissingDecisionBrief(t *testing.T) {
-	raw := []byte(`{"why_owner":"priority","questions":[{"question":"Proceed?","options":[{"label":"Yes"},{"label":"No"}]}]}`)
+	// Irreversible redline owner decisions still enforce the full decision brief.
+	raw := []byte(`{"why_owner":"irreversible","questions":[{"question":"Proceed?","options":[{"label":"Yes"},{"label":"No"}]}]}`)
 	_, err := (&Service{}).toolAskUser(context.Background(), "server", "s", raw)
 	for _, want := range []string{"prior_decision", "new_context", "questions[0].recommend"} {
 		if err == nil || !strings.Contains(err.Error(), want) {
 			t.Fatalf("error = %v, want %s", err, want)
 		}
+	}
+}
+
+func TestBareAskUserStillRefusedDuringPrivateJustMeTurn(t *testing.T) {
+	needsRecordingModule(t)
+	s := newTestService(t, newFakeHub())
+	s.justMeSent("server", "s-priv")
+	s.justMeStarted("server", "s-priv", true, false)
+	raw := []byte(`{"questions":[{"question":"Pick option?","options":[{"label":"A"},{"label":"B"}]}]}`)
+	_, err := s.toolAskUser(context.Background(), "server", "s-priv", raw)
+	if err == nil || !strings.Contains(err.Error(), "private (Just me)") {
+		t.Fatalf("bare ask_user during private turn must be blocked by justMeNow isolation, got err=%v", err)
 	}
 }
 

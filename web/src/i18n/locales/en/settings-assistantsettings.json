@@ -120,6 +120,9 @@
   "main_place": "Main chat runs in",
   "main_runtime": "Main chat runs with",
   "cwd": "Working directory",
+  "timezone_follow": "Follow device",
+  "timezone_hint": "This time zone sets when scheduled tasks run and what “today” and “tomorrow” mean.",
+  "timezone_failed": "Couldn’t save the time zone.",
   "timezone": "Time zone",
   "saved_new_chats": "Saved. Applies to new chats",
   "about_save_failed": "Couldn't save About me: {error}",
@@ -407,5 +410,7 @@
   "rework_escalation_action_retry": "Retry",
   "rework_escalation_action_effort": "Raise effort",
   "rework_escalation_action_next": "Next candidate",
-  "rework_escalation_action_stay": "Stay"
+  "rework_escalation_action_stay": "Stay",
+  "usage_task_outcomes": "Task outcomes in token usage",
+  "usage_task_outcomes_hint": "Show per-task attribution, requested versus served models and rework outcomes in Resources → Today Token → Usage details. Off by default; does not change routing or token totals. The section stays hidden and sends no extra queries while off."
 }

@@ -17,14 +17,18 @@ import (
 	"sync"
 	"time"
 
-	"github.com/nwverse/persona/server/internal/agentexec"
 	"github.com/nwverse/persona/server/internal/extension/sandbox"
 	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/identity"
 	"github.com/nwverse/persona/server/internal/lazyre"
 	"github.com/nwverse/persona/server/internal/modelhttp"
+	"github.com/nwverse/persona/server/internal/modelhttp/sourceproxy"
+	"github.com/nwverse/persona/server/internal/node/agentexec"
+	"github.com/nwverse/persona/server/internal/node/agentexec/modelpool"
 	"github.com/nwverse/persona/server/internal/node/launchhook"
 	"github.com/nwverse/persona/server/internal/node/netdiag"
+	"github.com/nwverse/persona/server/internal/node/nodekit"
+	"github.com/nwverse/persona/server/internal/node/secgate/readonlyreport"
 	"github.com/nwverse/persona/server/internal/nodeclient"
 	"github.com/nwverse/persona/server/internal/osproc"
 	"github.com/nwverse/persona/server/internal/proto"
@@ -521,9 +525,10 @@ type launcherEnvResponse struct {
 }
 
 func (resp *launcherEnvResponse) claudeArgs(args []string, nodeDir string, warn func(string)) ([]string, error) {
+	launcherArgs := nodekit.LauncherArgsBesidePromptFile(runtime.GOOS, nodeDir, resp.Args, args)
 	// Translate gateway tiers before assembling the command, then use the arguments Claude will actually see.
 	args = gatewayModelArgsFor(args, resp.Env, resp.DisableOneMillionSuffix, warn)
-	launcherArgs := gatewayModelArgsFor(resp.Args, resp.Env, resp.DisableOneMillionSuffix, warn)
+	launcherArgs = gatewayModelArgsFor(launcherArgs, resp.Env, resp.DisableOneMillionSuffix, warn)
 	argv := launchArgv("claude", args, launcherArgs, "", "", nil, "")
 	argv, env, err := managedClaudeLaunchOverrideFor(argv, resp.Env, resp.Model, resp.ModelDefaults, resp.DisableOneMillionSuffix, nodeDir)
 	if err != nil {
@@ -656,6 +661,11 @@ func Launch(ctx context.Context, name string, args []string, ticket string) erro
 		}
 		argv, env = codexModelSource(argv, env, cwd, home)
 	}
+	if agent == agyAgent {
+		if hosts := adoptSourceHosts(resp.ModelSourceHosts); hosts != "" {
+			env = append(withoutEnv(env, []string{modelhttp.SourceHostsEnv}), hosts)
+		}
+	}
 	env = withOpGuardEnv(env, nodeDir)
 	exe, argv, env, _, err = launchExecWithHook(ctx, name, agent, exe, argv, env)
 	if err != nil {
@@ -664,6 +674,11 @@ func Launch(ctx context.Context, name string, args []string, ticket string) erro
 	if agent == "codex" {
 		if err := codexStartCommandLine(argv); err != nil {
 			return fmt.Errorf("%s %w", codexStartError, err)
+		}
+	}
+	if agent == agyAgent {
+		if handled, runErr := sourceproxy.RunLaunchChild(exe, argv, env); handled {
+			return runErr
 		}
 	}
 	return osproc.Exec(exe, argv, env)
@@ -695,6 +710,9 @@ func LaunchWithSecrets(ctx context.Context, ticket string, shell bool, argv []st
 	env := append(withoutEnv(os.Environ(), envNames(secrets)), secrets...)
 	env = withOpGuardEnv(env, nodeclient.DataDir())
 	if launchhook.Configured(env) {
+		if err := readonlyreport.LaunchHookGuard(env); err != nil {
+			return err
+		}
 		home, _ := os.UserHomeDir()
 		cwd, _ := os.Getwd()
 		agent := ""
@@ -907,7 +925,7 @@ func codexProviderArgs(args, env []string, catalog string) []string {
 	if base == "" {
 		return nil
 	}
-	if codexChoosesProvider(args) {
+	if modelpool.ChoosesProvider(args) { // the same reading as a model run's (#37664)
 		return nil
 	}
 	q := func(s string) string { b, _ := json.Marshal(s); return string(b) } // a JSON string is a TOML basic string
@@ -952,38 +970,6 @@ var codexValueFlags = map[string]bool{"-m": true, "--model": true, "-c": true, "
 	"--enable": true, "--disable": true, "--add-dir": true, "--local-provider": true, "--output-schema": true, "--color": true,
 	"-o": true, "--output-last-message": true}
 
-// codexChoosesProvider: Codex's options in args pick a model provider or profile themselves (-c model_provider=…, in
-// any spelling, -p / --profile, --oss). Options end at "--": what follows is the prompt, whatever it says.
-func codexChoosesProvider(args []string) bool {
-	for i := 0; i < len(args); i++ {
-		a := args[i]
-		if a == "--" {
-			return false
-		}
-		if !strings.HasPrefix(a, "-") || a == "-" {
-			continue
-		}
-		flag, val, attached := a, "", false
-		if strings.HasPrefix(a, "--") {
-			flag, val, attached = strings.Cut(a, "=")
-		} else if len(a) > 2 { // -cKEY=V, -pNAME: a short option with its value attached
-			flag, val, attached = a[:2], a[2:], true
-		}
-		if !attached && codexValueFlags[flag] && i+1 < len(args) {
-			i++
-			val = args[i]
-		}
-		key, _, _ := strings.Cut(val, "=")
-		switch {
-		case flag == "--oss", flag == "-p", flag == "--profile":
-			return true
-		case (flag == "-c" || flag == "--config") && strings.TrimSpace(key) == "model_provider":
-			return true
-		}
-	}
-	return false
-}
-
 // launchExec is what `personad launch` execs (exe, argv, env; argv[0] is the agent's name): in the agent sandbox when
 // it is on (agentsandbox.go), Claude and Codex only when their own sandbox is sure to be off, another agent not. Not
 // wrapped, they come back as they are, and the pane says why.
@@ -1022,6 +1008,9 @@ func launchExec(agent, exe string, argv, env []string) (string, []string, []stri
 // through. When the hook wraps the command, Persona's built-in agent sandbox is skipped to avoid nested sandboxing.
 func launchExecWithHook(ctx context.Context, launcher, agent, exe string, argv, env []string) (string, []string, []string, sandbox.AgentStatus, error) {
 	if launchhook.Configured(env) {
+		if err := readonlyreport.LaunchHookGuard(env); err != nil {
+			return "", nil, nil, sandbox.AgentStatus{}, err
+		}
 		if agent == "codex" {
 			guarded, err := ensureCodexNoSharedDaemon(ctx, exe, argv, env)
 			if err != nil {
@@ -1095,7 +1084,7 @@ func (n *Node) launcherEnv(name string) map[string]any {
 	if mergesNoProxy(l) {
 		out["no_proxy_merge"] = n.userNoProxy(l)
 	}
-	if hosts := strings.TrimSpace(os.Getenv(modelhttp.SourceHostsEnv)); hosts != "" && l.AgentType() == "codex" {
+	if hosts := strings.TrimSpace(os.Getenv(modelhttp.SourceHostsEnv)); hosts != "" && (l.AgentType() == "codex" || l.AgentType() == agyAgent) {
 		out["model_source_hosts"] = hosts // a pane's shell need not carry the node's allowlist (adoptSourceHosts)
 	}
 	return out

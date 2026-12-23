@@ -9,6 +9,7 @@ import (
 
 	"github.com/nwverse/persona/server/extensions/recording/audioport"
 	"github.com/nwverse/persona/server/extensions/recording/docwriter"
+	"github.com/nwverse/persona/server/extensions/recording/livealgo"
 	"github.com/nwverse/persona/server/extensions/recording/transcribeport"
 )
 
@@ -83,6 +84,7 @@ type config struct {
 	captionAsk      CaptionAskHandler
 	ownerAsked      OwnerAskedHandler
 	eventSink       LiveEventSink
+	hubSegments     HubSegmentsLoader
 	maxRequestBytes int64
 }
 
@@ -97,6 +99,16 @@ func WithAudioStore(store AudioStore) Option {
 	return func(c *config) { c.audio = store }
 }
 
+// WithAudioClient adapts the real audioport client to the narrow AudioStore
+// seam. C5c uses this instead of depending on host internals.
+func WithAudioClient(client *audioport.Client) Option {
+	return func(c *config) {
+		if client != nil {
+			c.audio = newAudioStore(client)
+		}
+	}
+}
+
 // WithDocWriter injects the document writer.
 func WithDocWriter(w DocWriter) Option {
 	return func(c *config) { c.docs = w }
@@ -105,6 +117,16 @@ func WithDocWriter(w DocWriter) Option {
 // WithTranscriber injects the transcription seam.
 func WithTranscriber(t Transcriber) Option {
 	return func(c *config) { c.transcriber = t }
+}
+
+// WithTranscriptionClient adapts the real transcribeport client to the narrow
+// Transcriber seam.
+func WithTranscriptionClient(client *transcribeport.Client) Option {
+	return func(c *config) {
+		if client != nil {
+			c.transcriber = newTranscriber(client)
+		}
+	}
 }
 
 // WithCaptionAskHandler enables the optional ask-from-captions capability.
@@ -120,6 +142,16 @@ func WithOwnerAskedHandler(h OwnerAskedHandler) Option {
 // WithLiveEventSink subscribes to every outgoing feed event.
 func WithLiveEventSink(sink LiveEventSink) Option {
 	return func(c *config) { c.eventSink = sink }
+}
+
+// HubSegmentsLoader returns the persisted hub transcript references a final
+// replay merges with the live PCM windows.
+type HubSegmentsLoader func(ctx context.Context, id string) ([]livealgo.TranscriptSegment, error)
+
+// WithHubSegments supplies the persistent hub_segments.json reader for
+// offset-aware final replay from durable PCM.
+func WithHubSegments(loader HubSegmentsLoader) Option {
+	return func(c *config) { c.hubSegments = loader }
 }
 
 // WithMaxRequestBytes overrides the request body cap (tests).

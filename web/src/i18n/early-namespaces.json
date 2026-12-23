@@ -230,7 +230,6 @@
   "chat-undeliveredbubbles.banner_behind",
   "chat-undeliveredbubbles.banner_expired",
   "chat-undeliveredbubbles.banner_queued",
-  "chat-undeliveredbubbles.confirm_send_now",
   "chat-undeliveredbubbles.failed",
   "chat-undeliveredbubbles.held_failed",
   "chat-undeliveredbubbles.held_placeholder",
@@ -493,6 +492,7 @@
   "lib-inbox-events.todo_added",
   "lib-model-config.effort",
   "lib-model-config.not_configured",
+  "lib-new-agent.outcome_unknown",
   "lib-start-retry.retry_launcher_unsupported",
   "lib-start-retry.start_code_directory_missing",
   "lib-start-retry.start_code_launcher_terminal",
@@ -584,5 +584,6 @@
   "ui-markdown.quote_more",
   "ui-markdown.share_image",
   "ui-markdown.toggle_wrap",
-  "ui-markdown.wrap"
+  "ui-markdown.wrap",
+  "ui-searchfield"
 ]

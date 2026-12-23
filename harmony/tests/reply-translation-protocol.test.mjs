@@ -444,7 +444,7 @@ test('Settings › Translation payload stays isolated to { translate } across al
 });
 
 test('#21232 HubTransport hello constants, HubCompat evaluation, and ClientModel hello compat banner state work accurately', () => {
-  assert.equal(CLIENT_PROTOCOL, 2);
+  assert.equal(CLIENT_PROTOCOL, 3);
   assert.equal(MIN_HUB_PROTOCOL, 1);
   const transportSrc = readEts('platform/HubTransport.ets');
   assert.match(transportSrc, /identity\['client_protocol'\]\s*=\s*CLIENT_PROTOCOL/);
@@ -457,6 +457,9 @@ test('#21232 HubTransport hello constants, HubCompat evaluation, and ClientModel
   assert.equal(evaluateHubCompat({ protocol: 1, min_app_build: 120 }, 100), 'appTooOld');
   assert.equal(evaluateHubCompat({ protocol: 1, min_app_build: 120 }, 0), 'appTooOld');
   assert.equal(evaluateHubCompat({ protocol: 2, min_app_build: 100 }, 100), 'ok');
+  // Protocol 3 is admitted by a Hub floor of 3; floor 4 rejects this client.
+  assert.equal(evaluateHubCompat({ protocol: 3, min_client_protocol: 3, min_app_build: 0 }, 100), 'ok');
+  assert.equal(evaluateHubCompat({ protocol: 3, min_client_protocol: 4, min_app_build: 0 }, 100), 'appTooOld');
 
   globalThis.rtpAppBuild = 100;
   const model = createClient();
@@ -611,6 +614,9 @@ test('#21829 neutral queued tones, source hygiene, Surpass-iOS Read Aloud transl
     'components/MarkdownText.ets',
     'components/AssistantMessage.ets',
     'components/Conversation.ets',
+    'components/ConversationMessageRow.ets',
+    'components/ConversationStreamOverlay.ets',
+    'models/ConversationMessages.ets',
     'components/ConversationMessageFooter.ets',
     'components/AdminWorkspacePage.ets'
   ];
@@ -631,8 +637,8 @@ test('#21829 neutral queued tones, source hygiene, Surpass-iOS Read Aloud transl
   assert.match(conv, /readAloudTranslation/);
   const footer = readEts('components/ConversationMessageFooter.ets');
   assert.match(footer, /chat\.translate\.read\./);
-  assert.match(conv, /onReadTranslation:.*this\.readAloudTranslation/);
-  assert.match(conv, /ttsLocaleForTarget/);
+  assert.match(conv, /onReadTranslation:.*this\.messages\.readAloudTranslation/);
+  assert.match(readEts('models/ConversationMessages.ets'), /ttsLocaleForTarget/);
   assert.match(conv + '\n' + readEts('components/ConversationInteractionHost.ets'), /formatHeldStatusLine/);
   assert.match(readEts('core/HeldMessagePresentation.ts'), /chat_undelivered_queued_default/);
   assert.match(footer, /!\s*\/?\^?\[a-z0-9_\]\+\$\/\.test\(trimmed\)/);
@@ -790,4 +796,89 @@ test('ReplyTranslationController prunes orphaned slots on layout change, cancels
   assert.equal(seq, 5, 'stale poll resolution must not reset goneRestarts and allow extra restart');
   assert.equal(goneCtrl.phase, 'failed');
   assert.equal(goneCtrl.error, 'translation_gone');
+});
+
+test('ReplyTranslation resets changed reused-ID slots, stops on terminal event, bounds empty-poll 404 restarts, and places slots before trailing newlines', async () => {
+  const flushMicrotasks = async () => {
+    for (let i = 0; i < 12; i++) await new Promise((resolve) => setImmediate(resolve));
+  };
+
+  // 1. Reused block ID whose source changed must reset stale ended state so new deltas are accepted
+  const reusedCtrl = new ReplyTranslationController('Updated text', 'zh-Hans', {
+    start: async () => ({ id: 'r1', events: [], next: 0 }),
+    poll: async () => ({ id: 'r1', events: [], next: 0 }),
+    cancel: async () => {}
+  });
+  reusedCtrl.applyEvents([
+    { type: 'start', blocks: [{ id: 'b0', kind: 'paragraph', prefix: '', source: 'Old text' }], suffix: '' },
+    { type: 'end', id: 'b0', text: '旧文本', kept: false }
+  ]);
+  assert.equal(reusedCtrl.slotState('b0').ended, true);
+  reusedCtrl.applyEvents([
+    { type: 'start', blocks: [{ id: 'b0', kind: 'paragraph', prefix: '', source: 'Updated text' }], suffix: '' },
+    { type: 'delta', id: 'b0', text: '新文本' }
+  ]);
+  assert.equal(reusedCtrl.slotState('b0').ended, false, 'changed block with reused ID must clear stale ended flag');
+  assert.equal(reusedCtrl.slotState('b0').text, '新文本', 'new deltas must not be dropped by stale ended slot');
+
+  // 2. applyEvents stops at the first terminal event and ignores trailing events in the same batch
+  const termCtrl = new ReplyTranslationController('Hello', 'zh-Hans', {
+    start: async () => ({ id: 'tm1', events: [], next: 0 }),
+    poll: async () => ({ id: 'tm1', events: [], next: 0 }),
+    cancel: async () => {}
+  });
+  const term = termCtrl.applyEvents([
+    { type: 'start', blocks: [{ id: 'b0', kind: 'paragraph', prefix: '', source: 'Hello' }], suffix: '' },
+    { type: 'error', code: 'model_refused', error: 'refused' },
+    { type: 'delta', id: 'b0', text: 'should_ignore' },
+    { type: 'done' }
+  ]);
+  assert.equal(term?.type, 'error', 'trailing done must not overwrite earlier error terminal');
+  assert.equal(term?.code, 'model_refused');
+  assert.equal(termCtrl.slotState('b0').text, '', 'trailing delta after terminal event must be ignored');
+
+  // 3. Empty long-poll responses must NOT reset goneRestarts and cause infinite 404 restart loops
+  let flapStarts = 0;
+  const pollCountById = new Map();
+  const flapCtrl = new ReplyTranslationController(
+    'Flapping hub',
+    'zh-Hans',
+    {
+      start: async () => {
+        flapStarts++;
+        if (flapStarts > 10) throw new Error('infinite_restart_loop');
+        return { id: 'fl-' + flapStarts, events: [], next: 0 };
+      },
+      poll: async (id) => {
+        const seen = (pollCountById.get(id) ?? 0) + 1;
+        pollCountById.set(id, seen);
+        if (seen === 1) return { id, events: [], next: 0 };
+        throw new HttpFailure(404, 'translation_gone');
+      },
+      cancel: async () => {}
+    },
+    () => {},
+    () => 'bilingual',
+    0
+  );
+  flapCtrl.show();
+  await flushMicrotasks();
+  assert.equal(flapStarts, 4, 'initial start + 3 MAX_GONE_RESTARTS must bound empty-poll 404 loops');
+  assert.equal(flapCtrl.phase, 'failed');
+  assert.equal(flapCtrl.error, 'translation_gone');
+
+  // 4. bilingualSlottedMarkdown keeps slot markers inside headings with trailing newlines and skips kind="code"
+  const slotted = bilingualSlottedMarkdown(
+    [
+      { id: 'h0', kind: 'heading', prefix: '# ', source: 'Release\n' },
+      { id: 'c1', kind: 'code', prefix: '\n', source: '    const x = 1;\n' },
+      { id: 'p2', kind: 'paragraph', prefix: '\n', source: 'Done.' }
+    ],
+    ''
+  );
+  const parsed = parseMarkdown(slotted, true);
+  assert.equal(parsed[0].kind, 'heading');
+  assert.equal(parsed[0].slotId, 'h0', 'slot marker must stay on heading line before trailing newline');
+  assert.equal(slotted.includes('\uE010c1\uE011'), false, 'indented kind=code blocks must not get slot markers');
+  assert.equal(parsed.some((b) => b.slotId === 'p2'), true);
 });

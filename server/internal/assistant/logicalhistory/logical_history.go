@@ -24,8 +24,8 @@ import (
 )
 
 // ReadConversation reads the authorized conversation's usual window or its persisted history.
-// Keep optional segment metadata separate so paging never clips it or shifts the transcript.
-func (s *Component) ReadConversation(ctx context.Context, c proto.Session, turns int, includeSegments bool, segment, query string) ([]proto.Item, string, error) {
+// Put the search notice first in the budgeted header. Keep segment metadata separate from paging.
+func (s *Component) ReadConversation(ctx context.Context, c proto.Session, turns int, includeSegments bool, segment, query string) (items []proto.Item, notice, segments string, err error) {
 	if turns <= 0 {
 		turns = 2
 	}
@@ -36,33 +36,31 @@ func (s *Component) ReadConversation(ctx context.Context, c proto.Session, turns
 	persisted := segment != "" || query != ""
 	if !persisted {
 		if err := s.host.Call(ctx, c.MachineID, assistantwire.DeviceSessionItems, map[string]any{"session_id": c.SessionID, "turns": min(turns, 10), "lazy_images": true}, &res); err != nil {
-			return nil, "", err
+			return nil, "", "", err
 		}
 		if !includeSegments {
-			return res.Items, "", nil
+			return res.Items, "", "", nil
 		}
 	}
 	var logical *db.LogicalConversation
 	st, ok := s.host.Store().(ports.LogicalConversationStore)
 	if ok {
-		var err error
 		logical, err = s.host.LogicalConversation(ctx, st, c.MachineID, c.SessionID)
 		if err != nil {
-			return nil, "", err
+			return nil, "", "", err
 		}
 	}
 	if persisted {
-		var err error
-		res.Items, err = s.persistedItems(ctx, st, c, logical, turns, segment, query)
+		res.Items, notice, err = s.persistedItems(ctx, st, c, logical, turns, segment, query)
 		if err != nil || !includeSegments {
-			return res.Items, "", err
+			return res.Items, notice, "", err
 		}
 	}
 	metadata, err := segmentList(c, logical)
 	if err != nil {
-		return nil, "", err
+		return nil, "", "", err
 	}
-	return res.Items, "\n\n" + string(metadata), nil
+	return res.Items, notice, "\n\n" + string(metadata), nil
 }
 
 func segmentList(c proto.Session, logical *db.LogicalConversation) ([]byte, error) {
@@ -371,11 +369,16 @@ func (s *Component) backgroundOpenPlanIDs(ctx context.Context, machine, sid stri
 }
 
 func (s *Component) page(ctx context.Context, st ports.LogicalConversationStore, c *db.LogicalConversation, p durablehistory.Params, handoff bool) (durablehistory.Page, error) {
-	if p.FoldBackground && len(p.PendingToolUseIDs) == 0 {
+	timeline := p.TimelineMeta || p.FoldClasses != ""
+	if timeline {
+		// Negotiated metadata and selected compression use the same additive authoritative union as durable history;
+		// a caller-supplied partial list cannot hide another live card.
+		p.PendingToolUseIDs = append(p.PendingToolUseIDs, s.backgroundPendingIDs(c.MachineID, c.SessionID)...)
+	} else if p.FoldBackground && len(p.PendingToolUseIDs) == 0 {
 		// O(1) live-card boundary from the manager fleet; absent injection keeps transcript-intrinsic boundaries.
 		p.PendingToolUseIDs = s.backgroundPendingIDs(c.MachineID, c.SessionID)
 	}
-	if p.FoldBackground {
+	if p.FoldBackground || timeline {
 		// Union the authoritative open-plan set so a caller-supplied list cannot hide a real awaiting plan; the fold
 		// deduplicates ids.
 		p.ActivePlanIDs = append(p.ActivePlanIDs, s.backgroundOpenPlanIDs(ctx, c.MachineID, c.SessionID)...)
@@ -397,7 +400,7 @@ func (s *Component) page(ctx context.Context, st ports.LogicalConversationStore,
 		}
 	}
 	limit := logicalPageLimit(p)
-	if p.FoldBackground && p.Turns > 0 && p.After == nil && p.Through == nil {
+	if (p.FoldBackground || p.FoldClasses != "") && p.Turns > 0 && p.After == nil && p.Through == nil {
 		// Background compression spends one slot per round, so the cross-segment raw budget matches the shared
 		// bounded scan cap instead of the 2000-row output limit.
 		limit = transcript.BackgroundRawScanLimit
@@ -463,7 +466,7 @@ func (s *Component) page(ctx context.Context, st ports.LogicalConversationStore,
 		}
 		if p.Turns > 0 && !forward {
 			params["turns"] = min(p.Turns, 10)
-			if p.FoldBackground {
+			if p.FoldBackground || p.FoldClasses != "" {
 				// Cross-segment background folding needs the wider raw scan at each physical source; the fold
 				// itself is built only after segments are combined below.
 				params["turn_raw_limit"] = transcript.BackgroundRawScanLimit
@@ -683,7 +686,7 @@ func (s *Component) page(ctx context.Context, st ports.LogicalConversationStore,
 		page.More = page.MoreAfter
 		page.MoreAfter = false
 	}
-	page.Items = durablehistory.FinalizeItems(page.Items, p)
+	page = durablehistory.FinalizePage(page, p)
 	if err := s.CheckRead(ctx, st, c); err != nil {
 		return page, err
 	}
@@ -760,7 +763,12 @@ func (s *Component) logicalUserInputs(ctx context.Context, st ports.LogicalConve
 			segCtx = histguard.WithoutLiveRead(ctx)
 		}
 		var source proto.UserInputIndex
-		if err := s.PhysicalCall(segCtx, seg.MachineID, assistantwire.DeviceSessionItems, params, &source); err != nil {
+		err := s.PhysicalCall(segCtx, seg.MachineID, assistantwire.DeviceSessionItems, params, &source)
+		if err != nil && seg.FrozenEnd != nil && s.host.MissingTranscript(err) {
+			// The retired segment's transcript is gone: its stored rows are the only copy, cut bodies included.
+			err = s.PhysicalCall(db.WithTruncatedNavigation(segCtx), seg.MachineID, assistantwire.DeviceSessionItems, params, &source)
+		}
+		if err != nil {
 			if s.host.MissingTranscript(err) && s.host.UnwrittenSegmentReadable(ctx, c, seg) {
 				continue
 			}

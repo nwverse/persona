@@ -350,6 +350,10 @@ export function summaryStamp(dbPath: string): string {
   return statSummaryDb(dbPath).stamp;
 }
 
+export function normalizeSummaryStatus(status: RawSummaryRow["status"]): RawSummaryRow["status"] {
+  return status === "IDLE" || status === "DONE" ? "CASCADE_RUN_STATUS_IDLE" : status;
+}
+
 function shapedRow(row: RawSummaryRow): SummaryStateRow {
   let workspaceUris: string[] = [];
   if (typeof row.workspace_uris === "string") {
@@ -365,11 +369,12 @@ function shapedRow(row: RawSummaryRow): SummaryStateRow {
   // A dispatcher envelope carries a run id and named arguments. Keep neither the
   // preview nor any argument in the cache or on the wire. A title is not evidence.
   const { preview, ...summary } = row;
+  summary.status = normalizeSummaryStatus(summary.status);
   const scheduledRun = typeof preview === "string" && SCHEDULED_RUN.test(preview);
   return { ...summary, WorkspaceURIs: workspaceUris, scheduledRun };
 }
 
-export function createSummaryStateStore(dbPath: string): SummaryStateStore {
+export function createSummaryStateStore(dbPath: string, { strict = false } = {}): SummaryStateStore {
   const stats: SummaryStoreStats = {
     opens: 0,
     closes: 0,
@@ -466,12 +471,14 @@ export function createSummaryStateStore(dbPath: string): SummaryStateStore {
     try {
       const conn = connection(info);
       if (!conn || !allStmt) {
+        if (strict) throw new Error("Native summary database unavailable");
         snapshot = new Map();
         snapshotStamp = stamp;
         return snapshot;
       }
       const rows = allStmt.all() as unknown as RawSummaryRow[];
       const map = new Map(rows.map((row) => [row.conversation_id, shapedRow(row)]));
+      if (strict && map.size !== rows.length) throw new Error("Duplicate native summary");
       for (const rawId of modes.keys()) if (!map.has(rawId)) modes.delete(rawId);
       stats.fullScans++;
       snapshot = map;
