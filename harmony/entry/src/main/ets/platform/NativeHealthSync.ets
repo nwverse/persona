@@ -11,6 +11,8 @@ import {
   buildHealthKitDailySummary,
   compareHealthCursor,
   dedupeAndSortWatchedSamples,
+  healthConsentKey,
+  LEGACY_CONSENT_LIMIT,
   isDemoHealthScope,
   isHealthSnapshotRefreshDue,
   nextHealthSyncBatch,
@@ -23,8 +25,6 @@ import type { HealthSummarySnapshot } from '../core/PhoneToolsCatalog';
 import { HEALTH_SNAPSHOT_REFRESH_MS, HEALTH_WATCH_WINDOW_DAYS, formatDayKey } from '../core/PhoneToolsCatalog';
 
 const HEALTH_SYNC_PREFS: string = 'persona_health_kit_sync';
-const OPT_IN_PREFIX: string = 'opt_in:';
-const AUTO_WORKOUT_REPORTS_PREFIX: string = 'auto_workout_reports:';
 const SNAPSHOT_SUMMARY_PREFIX: string = 'health:snapshot:';
 const WATCHED_TYPES_PREFIX: string = 'health:watch:types:';
 const WATCHED_SAMPLE_PREFIX: string = 'health:watch:snapshot:';
@@ -42,6 +42,8 @@ export interface HealthSnapshotBacking {
   get: (key: string) => Promise<string>;
   put: (key: string, value: string) => Promise<void>;
   remove: (key: string) => Promise<void>;
+  /** Explicit old-account cleanup: validates the key/epoch but not the retired live scope. */
+  removeForCleanup?: (key: string) => Promise<void>;
 }
 
 interface DailyRefresh {
@@ -254,11 +256,11 @@ class NativeHealthSyncController {
   }
 
   private prefKey(scope: string): string {
-    return OPT_IN_PREFIX + normalizeScope(scope);
+    return healthConsentKey(scope, false);
   }
 
   private workoutReportsKey(scope: string): string {
-    return AUTO_WORKOUT_REPORTS_PREFIX + normalizeScope(scope);
+    return healthConsentKey(scope, true);
   }
 
   async isOptedIn(context: common.Context | undefined, scope: string): Promise<boolean> {
@@ -322,9 +324,12 @@ class NativeHealthSyncController {
     }
   }
 
-  private async removeBacking(backing: HealthSnapshotBacking | undefined, key: string): Promise<void> {
+  private async removeBacking(backing: HealthSnapshotBacking | undefined, key: string, retiredScope: boolean = false): Promise<void> {
     if (backing) {
-      try { await backing.remove(key); } catch (_) { }
+      try {
+        if (retiredScope && backing.removeForCleanup) await backing.removeForCleanup(key);
+        else await backing.remove(key);
+      } catch (_) { }
     }
   }
 
@@ -505,11 +510,12 @@ class NativeHealthSyncController {
   async removeWatchedSampleSnapshot(
     backing: HealthSnapshotBacking | undefined,
     typeName: string,
-    scope: string = 'default'
+    scope: string = 'default',
+    retiredScope: boolean = false
   ): Promise<void> {
     const normScope = normalizeScope(scope);
     await this.runSerializedForScope<void>(normScope, async (): Promise<void> => {
-      await this.removeBacking(backing, watchedSampleKeyFor(normScope, typeName));
+      await this.removeBacking(backing, watchedSampleKeyFor(normScope, typeName), retiredScope);
     });
   }
 
@@ -627,7 +633,9 @@ class NativeHealthSyncController {
       if (!current() || !isHealthSnapshotRefreshDue(cursor, nowMs, HEALTH_SNAPSHOT_REFRESH_MS)) return false;
       // Locked phone tools also work independently of workspace sync, but an explicit opt-out wins.
       const prefs = await preferences.getPreferences(context, HEALTH_SYNC_PREFS);
-      if (await prefs.get(this.prefKey(normScope), true) !== true || !current()) return false;
+      // A truncated legacy key may hold an opt-out. Require fresh consent for those scopes.
+      const defaultAllowed = normScope.length <= LEGACY_CONSENT_LIMIT;
+      if (await prefs.get(this.prefKey(normScope), defaultAllowed) !== true || !current()) return false;
       const status = await this.checkStatus(context);
       if (!current()) return false;
       if (status !== 'ready') {
