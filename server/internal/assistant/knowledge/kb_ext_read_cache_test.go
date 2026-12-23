@@ -311,8 +311,16 @@ func TestKBExtReadCacheByteBoundEvictsLRU(t *testing.T) {
 func BenchmarkKBExtReadProjectListCachedVsUncached(b *testing.B) {
 	f := newFakeHub()
 	f.grants = map[string]DocGrant{"bench-ext": docGrant{}}
-	s := kbServiceOn(b, f, newKBStore(), b.TempDir(), nil)
-	e := kbEng(b, s)
+	f.SetStore(newKBStore())
+	f.hello.KB = &assistantwire.KBSettings{}
+	f.logf = testLogf(b)
+	s := New(f, Options{Dir: b.TempDir()})
+	s.kbPressure.sample = func() kbResourceSample { return kbResourceSample{} }
+	b.Cleanup(s.End)
+	e, err := s.Get(context.Background())
+	if err != nil {
+		b.Fatal(err)
+	}
 
 	now := time.Now().UTC().Truncate(time.Second)
 	chatIDs := make([]string, 0, 40)

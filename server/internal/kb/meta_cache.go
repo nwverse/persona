@@ -80,7 +80,7 @@ func metaEntryBytes(path string, typed any) int64 {
 		}
 	}
 	addTagging := func(t *Tagging) {
-		n += int64(len(t.Importance) + len(t.Category))
+		n += int64(len(t.Importance) + len(t.Pinned))
 		addStrings(t.Tags)
 		addStrings(t.SensitiveCategories)
 		addStrings(t.LockedFields)
@@ -104,7 +104,7 @@ func metaEntryBytes(path string, typed any) int64 {
 		addStrings(v.Projects)
 		addTagging(&v.Tagging)
 		for _, r := range v.ReactionRefs {
-			n += int64(len(r.Day)+len(r.Sender)+len(r.Excerpt)+len(r.MessageID)) + 64
+			n += int64(len(r.Sender)+len(r.Snippet)+len(r.MessageID)) + 64
 			addStrings(r.Reactions)
 		}
 	case Project:

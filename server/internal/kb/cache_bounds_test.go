@@ -227,7 +227,7 @@ func TestMetaCacheByteBoundAndChatFactsParity(t *testing.T) {
 			Messages:     100 + i,
 			LastAt:       now,
 			People:       []string{"alice", "bob", "carol"},
-			Note:         strings.Repeat("n", 512),
+			OneLine:      strings.Repeat("n", 512),
 			Tagging: Tagging{
 				Tags: []string{"t1", "t2"},
 				Provenance: map[string]kbwire.Provenance{
@@ -306,7 +306,7 @@ func BenchmarkChatFactsVsFullChatClone(b *testing.B) {
 			Excluded: map[string][]string{"projects": {"old-proj"}},
 		},
 		ReactionRefs: []ReactionRef{
-			{Day: "2026-12-23", Sender: "u1", Excerpt: "synthetic", MessageID: "m1", Reactions: []string{"thumbsup"}},
+			{At: now, Sender: "u1", Snippet: "synthetic", MessageID: "m1", Reactions: []string{"thumbsup"}},
 		},
 	}
 	if err := st.PutChat(c); err != nil {
