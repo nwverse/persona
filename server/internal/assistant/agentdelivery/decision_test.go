@@ -42,6 +42,24 @@ func TestDecisionResumeAliasMustNameOneSessionOnOriginalMachine(t *testing.T) {
 	}
 }
 
+func TestLegacyDecisionDoesNotProbeAnUnboundAgyPane(t *testing.T) {
+	r := agentdelivery.DecisionAnswerReceipt{NeedsReconcile: true, Delivery: "pending", RelayText: "Keep the original plan"}
+	probes := 0
+	call := func(_ context.Context, _ string, _ string, _ any, out any) error {
+		probes++
+		out.(*proto.SessionEchoStatus).State = proto.EchoSeen
+		return nil
+	}
+	persist := func(_, _ *agentdelivery.DecisionAnswerReceipt) error { return nil }
+	if err := r.ConfirmLegacy(t.Context(), "box", "agy-w1-p1", "answer", call, persist); err != nil || probes != 0 || r.ProbeID != "" {
+		t.Fatalf("a legacy pane can no longer prove its original owner: probes=%d receipt=%+v err=%v", probes, r, err)
+	}
+	const nativeID = "agy-188d8b74-0e65-4660-8392-be7c5d414db4"
+	if err := r.ConfirmLegacy(t.Context(), "box", nativeID, "answer", call, persist); err != nil || probes != 1 || r.ProbeID != "answer" {
+		t.Fatalf("original native address could not confirm delivery: probes=%d receipt=%+v err=%v", probes, r, err)
+	}
+}
+
 func TestObservedAnswerRequiresProofForEachSendPhase(t *testing.T) {
 	for _, tc := range []struct {
 		phase     proto.SessionDeliveryState
@@ -101,13 +119,13 @@ func TestObservedAnswerRequiresProofForEachSendPhase(t *testing.T) {
 				persisted = *next
 				return nil
 			})
-			if err := agentdelivery.PrepareDecisionProbe(ctx, "server", "other", "answer-key"); err == nil {
+			if err := agentdelivery.PrepareDecisionRecipient(ctx, proto.Session{MachineID: "server", SessionID: "other"}, "answer-key"); err == nil {
 				t.Fatal("retargeted the answer")
 			}
-			if err := agentdelivery.PrepareDecisionProbe(ctx, "server", "worker", "other-key"); err == nil {
+			if err := agentdelivery.PrepareDecisionRecipient(ctx, proto.Session{MachineID: "server", SessionID: "worker"}, "other-key"); err == nil {
 				t.Fatal("replaced the original send key")
 			}
-			if err := agentdelivery.PrepareDecisionProbe(ctx, "server", "worker", "answer-key"); err != nil {
+			if err := agentdelivery.PrepareDecisionRecipient(ctx, proto.Session{MachineID: "server", SessionID: "worker"}, "answer-key"); err != nil {
 				t.Fatal(err)
 			}
 			pending := errors.New("pending")
@@ -150,7 +168,7 @@ func TestObservedAnswerRetryNeverDowngradesAfterRefusal(t *testing.T) {
 			t.Fatalf("restart %d: %+v", i, r)
 		}
 		ctx := r.WithProbe(t.Context(), func(_, next *agentdelivery.DecisionAnswerReceipt) error { stored = *next; return nil })
-		if err := agentdelivery.PrepareDecisionProbe(ctx, "server", "worker", "answer"); err != nil {
+		if err := agentdelivery.PrepareDecisionRecipient(ctx, proto.Session{MachineID: "server", SessionID: "worker"}, "answer"); err != nil {
 			t.Fatal(err)
 		}
 		err := agentdelivery.SendTaskMessage(ctx, "server", assistantwire.DeviceSessionSend, nil, call, func(_ string, e error) error { return e })

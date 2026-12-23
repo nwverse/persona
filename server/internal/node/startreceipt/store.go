@@ -411,10 +411,10 @@ func finishRequest(path, target string, result any, startErr *error) error {
 		var coded *rpc.Error
 		if errors.As(*startErr, &coded) {
 			if target != "" && (proto.ResumeRetrySafe(coded.Code, coded.Data) || busyRefusal(&startRequestReceipt{Error: coded})) {
-				if err := os.Remove(path); err != nil {
-					return err
-				}
-				return syncDir(filepath.Dir(path))
+				// Nothing ran. Reopen dispatch for this session without ever
+				// freeing the key for a different session.
+				r.ResumePhase = resumePrepared
+				return writeReceipt(path, r, os.Rename)
 			}
 			if target == "" {
 				switch coded.Code {

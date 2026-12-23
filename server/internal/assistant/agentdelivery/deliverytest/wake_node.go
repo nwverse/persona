@@ -1,0 +1,84 @@
+package deliverytest
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"sync/atomic"
+	"testing"
+
+	"github.com/nwverse/persona/server/internal/assistant/agentdelivery"
+	"github.com/nwverse/persona/server/internal/assistantwire"
+	"github.com/nwverse/persona/server/internal/node/startreceipt"
+	"github.com/nwverse/persona/server/internal/proto"
+)
+
+type WakeCounts struct {
+	Calls, Wakes, Sends, Echoes atomic.Int32
+	Seen                        atomic.Bool
+}
+
+// InstallWakeNode drives a real node receipt store and checks the exact answer and wake addresses.
+func InstallWakeNode(t *testing.T, machine string, live proto.Session, compact bool, fault string, savedWakeKey func() string,
+	onWake func(func(string, json.RawMessage) (any, error)),
+	onNode func(string, func(string, json.RawMessage) (any, error)), becomeLive func(proto.Session)) *WakeCounts {
+	t.Helper()
+	entity := agentdelivery.DecisionEntity(live)
+	counts := new(WakeCounts)
+	nodeDir := t.TempDir()
+	var original atomic.Pointer[string]
+	var wakeKey atomic.Pointer[string]
+	onWake(func(computer string, raw json.RawMessage) (any, error) {
+		var in map[string]any
+		if json.Unmarshal(raw, &in) != nil || computer != machine || in["resume_session_id"] != entity || in["resume_key"] == nil || in["prompt"] != nil || in["client_msg_id"] != nil || in["idempotency_key"] != nil {
+			t.Errorf("wake must only resume the original session: %s %s", computer, raw)
+		}
+		key, _ := in["resume_key"].(string)
+		wakeKey.CompareAndSwap(nil, &key)
+		if key == "" || *wakeKey.Load() != key || fault == "before-rpc" && savedWakeKey() != key {
+			t.Errorf("wake reused a different key: %q, first %q, stored %q", key, *wakeKey.Load(), savedWakeKey())
+		}
+		attempt := counts.Calls.Add(1)
+		out, err := (&startreceipt.Store{}).Resume(t.Context(), nodeDir, raw, func(json.RawMessage) (any, error) {
+			counts.Wakes.Add(1)
+			return map[string]any{"session": live}, nil
+		})
+		if err == nil && fault == "lost-reply" && attempt == 1 {
+			return nil, context.DeadlineExceeded // keep the list stale and require exact node receipt replay
+		}
+		if err == nil {
+			becomeLive(live)
+		}
+		return out, err
+	})
+	onNode(assistantwire.DeviceSessionSend, func(computer string, raw json.RawMessage) (any, error) {
+		var in struct {
+			proto.SessionEchoParams
+			Compact bool `json:"compact_if_full"`
+		}
+		if json.Unmarshal(raw, &in) != nil || computer != machine || string(in.SessionID) != entity || in.ClientMsgID == "" || counts.Wakes.Load() != 1 || in.Compact != compact {
+			t.Errorf("answer must follow the original wake under its own key: %s %s", computer, raw)
+		}
+		key := string(in.ClientMsgID)
+		original.CompareAndSwap(nil, &key)
+		counts.Sends.Add(1)
+		return proto.SessionSendReceipt{OK: true, Queued: true, Compacted: in.Compact}, nil
+	})
+	onNode(proto.MethodSessionSendUnseen, func(string, json.RawMessage) (any, error) {
+		t.Error("a device-owned answer was resent")
+		counts.Sends.Add(1)
+		return nil, errors.New("unexpected guarded send")
+	})
+	onNode(proto.MethodSessionEchoStatus, func(computer string, raw json.RawMessage) (any, error) {
+		var in proto.SessionEchoParams
+		if key := original.Load(); json.Unmarshal(raw, &in) != nil || key == nil || string(in.ClientMsgID) != *key || computer != machine || string(in.SessionID) != entity {
+			t.Errorf("echo must use the exact original answer key: %s %s", computer, raw)
+		}
+		counts.Echoes.Add(1)
+		if counts.Seen.Load() {
+			return proto.SessionEchoStatus{State: proto.EchoSeen}, nil
+		}
+		return proto.SessionEchoStatus{State: proto.EchoUnknown}, nil
+	})
+	return counts
+}

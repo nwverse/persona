@@ -4,12 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/nwverse/persona/server/internal/link"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -80,34 +84,104 @@ func TestResumeReceiptTakesOverPreparedWakeOnce(t *testing.T) {
 }
 
 func TestResumeReceiptCompetingNodesConsumePreparedOnce(t *testing.T) {
-	ctx, dir := t.Context(), t.TempDir()
+	const childKey = "PERSONA_TEST_RESUME_KEY"
+	if key := os.Getenv(childKey); key != "" {
+		competeForPreparedResume(t, key)
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	dir := t.TempDir()
 	key := proto.NewStartIdempotencyKey(time.Now())
-	// Force both nodes past the read of the same prepared receipt before
-	// either makes its final claim. Each has a separate in-memory map.
-	ready := make(chan struct{})
-	results := make(chan error, 2)
-	for range 2 {
-		_, claim, err := (&Store{}).beginFor(ctx, dir, key, "placeholder")
-		if err != nil || claim == nil {
-			t.Fatalf("prepare: %v", err)
-		}
+	_, claim, err := (&Store{}).beginFor(ctx, dir, key, "placeholder")
+	if err != nil || claim == nil {
+		t.Fatalf("prepare: %v", err)
+	}
+	claim.release()
+
+	// Hold the real dispatch lock until both processes have read the same
+	// prepared receipt. Each must recheck ownership when it gets the lock.
+	release, err := link.LockFile(filepath.Join(dir, DirName, resumeDispatchLock), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock := sync.OnceFunc(release)
+	defer unlock()
+	const nodes = 2
+	results := make(chan error, nodes)
+	for range nodes {
+		cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestResumeReceiptCompetingNodesConsumePreparedOnce$")
+		cmd.Dir = dir
+		cmd.Env = append(cmd.Environ(), childKey+"="+string(key))
 		go func() {
-			defer claim.release()
-			<-ready
-			results <- claim.submitResume(ctx, key)
+			output, err := cmd.CombinedOutput()
+			if err != nil {
+				err = fmt.Errorf("%w: %s", err, output)
+			}
+			results <- err
 		}()
 	}
-	close(ready)
-	var accepted int
-	for range 2 {
-		if err := <-results; err == nil {
-			accepted++
-		} else if refusal, ok := errors.AsType[*rpc.Error](err); !ok || refusal.Code != proto.CodeStartOutcomeUnknown {
-			t.Fatalf("contending resume: %v", err)
+	for {
+		if ready, _ := filepath.Glob(filepath.Join(dir, "ready-*")); len(ready) == nodes {
+			break
+		}
+		select {
+		case err := <-results:
+			t.Fatalf("resume process exited before the lock was released: %v", err)
+		case <-ctx.Done():
+			t.Fatal("both processes did not reach the dispatch lock")
+		case <-time.After(5 * time.Millisecond):
 		}
 	}
-	if accepted != 1 {
-		t.Fatalf("dispatch claims = %d, want one", accepted)
+	unlock()
+	for range nodes {
+		if err := <-results; err != nil {
+			t.Errorf("resume child: %v", err)
+		}
+	}
+	if calls, err := filepath.Glob(filepath.Join(dir, "dispatch-*")); err != nil || len(calls) != 1 {
+		t.Fatalf("dispatcher calls = %v, want one: %v", calls, err)
+	}
+}
+
+func competeForPreparedResume(t *testing.T, key string) {
+	record := func(pattern string) error {
+		f, err := os.CreateTemp(".", pattern)
+		if err != nil {
+			return err
+		}
+		return f.Close()
+	}
+	store := &Store{}
+	raw, _ := json.Marshal(map[string]any{"resume_key": key, "resume_session_id": "placeholder", "resume_automatic": true})
+	done := make(chan error, 1)
+	go func() {
+		_, err := store.Resume(t.Context(), ".", raw, func(json.RawMessage) (any, error) {
+			return map[string]any{"session": proto.Session{SessionID: "placeholder"}}, record("dispatch-*")
+		})
+		done <- err
+	}()
+	for {
+		store.mu.Lock()
+		prepared := store.running[resumePrefix+key] != nil
+		store.mu.Unlock()
+		if prepared {
+			break
+		}
+		select {
+		case err := <-done:
+			t.Fatalf("resume returned before the parent released the lock: %v", err)
+		case <-time.After(time.Millisecond):
+		}
+	}
+	if err := record("ready-*"); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; err != nil {
+		if refusal, ok := errors.AsType[*rpc.Error](err); !ok || refusal.Code != proto.CodeStartOutcomeUnknown {
+			t.Fatalf("contending resume: %v", err)
+		}
 	}
 }
 
@@ -154,6 +228,7 @@ func TestResumeReceiptNeverTakesOverUnprovenReservation(t *testing.T) {
 func TestResumeReceiptReleasesOnlyConfirmedPreflightRefusals(t *testing.T) {
 	for _, refusal := range []*rpc.Error{
 		{Code: proto.CodeStaleRoute, Data: json.RawMessage(`{"delivered":"none"}`)},
+		{Code: proto.MachineUnhealthy, Data: json.RawMessage(`{"delivered":"none"}`)},
 		{Code: "runtime_busy", Data: json.RawMessage(`{"delivered":"none","retryable":true}`)},
 		{Code: "resume_not_allowed", Data: json.RawMessage(`{"delivered":"none","retryable":true}`)},
 		{Code: "resume_not_allowed", Data: json.RawMessage(`{"delivered":"none"}`)},
@@ -167,10 +242,16 @@ func TestResumeReceiptReleasesOnlyConfirmedPreflightRefusals(t *testing.T) {
 				t.Fatalf("initial refusal = %v", err)
 			}
 			wakes := 0
-			_, err = (&Store{}).Resume(t.Context(), dir, raw, func(json.RawMessage) (any, error) {
+			dispatch := func(json.RawMessage) (any, error) {
 				wakes++
 				return map[string]any{"session": proto.Session{SessionID: "placeholder"}}, nil
-			})
+			}
+			other, _ := json.Marshal(map[string]any{"resume_key": key, "resume_session_id": "other", "resume_automatic": true})
+			_, err = (&Store{}).Resume(t.Context(), dir, other, dispatch)
+			if conflict, ok := errors.AsType[*rpc.Error](err); !ok || conflict.Code != "invalid_params" || wakes != 0 {
+				t.Fatalf("refused resume changed target: wakes=%d, err=%v", wakes, err)
+			}
+			_, err = (&Store{}).Resume(t.Context(), dir, raw, dispatch)
 			permanent := refusal.Code == "resume_not_allowed" && string(refusal.Data) == `{"delivered":"none"}`
 			if permanent && (wakes != 0 || err == nil) || !permanent && (wakes != 1 || err != nil) {
 				t.Fatalf("preflight replay: wakes=%d, err=%v", wakes, err)

@@ -202,9 +202,13 @@ func TestManualNudgeUnsubmittedClaimSurvivesRestart(t *testing.T) {
 			}
 			h.restartManager(t)
 			done, replay, err := Recover(t.Context(), route, "t1", manualNudgeRequest(), op.NudgeRetryAt.Add(time.Second))
+			wantProbes := 0
+			if op.NudgeDispatching {
+				wantProbes = 1
+			}
 			if err != nil || !replay || HasPendingRecovery(done) || done.RecoveryOps[0].NudgeAttempts != 1 || done.RecoveryOps[0].NudgeDispatching ||
 				done.ReceiptNudge.Count != 1 || done.ReceiptNudge.LastKey != op.EffectKey || done.ReceiptNudge.SentAt.IsZero() ||
-				h.checks != 0 || h.admissions != 1 || h.writes != 1 || !slices.Equal(h.keys, []string{op.EffectKey}) {
+				h.checks != wantProbes || h.admissions != 1 || h.writes != 1 || !slices.Equal(h.keys, []string{op.EffectKey}) {
 				t.Fatalf("replay failed: %v replay=%v admissions=%d sends=%v state=%+v", err, replay, h.admissions, h.keys, done)
 			}
 		})
@@ -256,7 +260,7 @@ func TestReceiptNudgeLostLocalReceiptUsesHubGuard(t *testing.T) {
 						t.Fatalf("lost ambiguous manual dispatch: %+v", op)
 					}
 				}
-				if h.admissions != 1 || h.writes != 1 || h.checks != 0 {
+				if h.admissions != 1 || h.writes != 1 || h.checks != 1 {
 					t.Fatalf("local failure reached the hub: admissions=%d writes=%d probes=%d", h.admissions, h.writes, h.checks)
 				}
 				h.admissionErr = nil
@@ -279,7 +283,7 @@ func TestReceiptNudgeLostLocalReceiptUsesHubGuard(t *testing.T) {
 					if n == nil || n.SentAt.IsZero() == confirmed || h.writes != 1 || h.admissions != 2 || !slices.Equal(h.keys, []string{key}) {
 						t.Fatalf("lost receipt at %s: sends=%v hub calls=%d nudge=%+v", echo, h.keys, h.admissions, n)
 					}
-					if confirmed && (n.LastKey != key || n.Count != 1 || n.Attempts != 1 || HasPendingRecovery(cur) || h.checks != 2) {
+					if confirmed && (n.LastKey != key || n.Count != 1 || n.Attempts != 1 || HasPendingRecovery(cur) || h.checks != 4) {
 						t.Fatalf("confirmation did not settle the original input: %+v checks=%d", n, h.checks)
 					}
 				}
@@ -360,5 +364,49 @@ func TestReceiptNudgePreTransportFailuresNeverCharge(t *testing.T) {
 	if n.Count != 1 || n.Attempts != 1 || n.SentAt.IsZero() || n.DeferredChecks != 0 ||
 		n.LastKey != node.keys[0] || node.writes != 1 || node.checks != 0 {
 		t.Fatalf("first actual send: %+v calls=%v writes=%d probes=%d", n, node.keys, node.writes, node.checks)
+	}
+}
+
+func TestReceiptNudgeDispatchProbesWhileHeld(t *testing.T) {
+	for _, lane := range []string{"automatic", "manual"} {
+		t.Run(lane, func(t *testing.T) {
+			now := time.Now().UTC().Add(time.Hour)
+			_, h, route := manualFencedReminder(t, now)
+			h.afterClaim = func(*assistantwire.RolePipeline) { h.failWrites = true }
+			if lane == "automatic" {
+				p := stoppedStagePipeline(t, now)
+				h.testCASStore = newTestCASStore(p)
+				if err := SelfHealReceiptMissing(t.Context(), h, p, now); err != nil {
+					t.Fatal(err)
+				}
+			} else if _, _, err := Recover(t.Context(), route, "t1", manualNudgeRequest(), now); err == nil {
+				t.Fatal("lost settlement reported success")
+			}
+			if h.failedWrites == 0 || h.admissions != 1 || len(h.keys) != 1 || h.writes != 1 {
+				t.Fatalf("missing first write: %+v", h.keys)
+			}
+			key := h.keys[0]
+			p := h.restartManager(t)
+			h.facts.Waiting = true
+			route.TaskFactsFn = func(context.Context, string) TaskFacts { return h.facts }
+			for i, echo := range []proto.SessionEchoState{proto.EchoKnownUnseen, proto.EchoSeen} {
+				h.echo = echo
+				if lane == "automatic" {
+					p = h.poll(t, p.ReceiptNudge.NextAt.Add(time.Duration(i)*ReceiptNudgeDelay))
+				} else {
+					err := ReconcileRecovery(t.Context(), route, "t1", p.RecoveryOps[0].NudgeRetryAt)
+					if i == 0 && !errors.Is(err, ErrConflict) || i == 1 && err != nil {
+						t.Fatalf("reconcile at %s: %v", echo, err)
+					}
+					p, _ = h.load()
+				}
+				if h.writes != 1 || h.admissions != 1 || len(h.keys) != 1 || h.checks != i+1 || p.ReceiptNudge.SentAt.IsZero() != (i == 0) {
+					t.Fatalf("held dispatch at %s: %+v sends=%v probes=%d", echo, p.ReceiptNudge, h.keys, h.checks)
+				}
+			}
+			if n := p.ReceiptNudge; n.LastKey != key || n.Count != 1 || n.Attempts != 1 || n.Dispatching || HasPendingRecovery(p) {
+				t.Fatalf("original key did not settle: %+v", p)
+			}
+		})
 	}
 }

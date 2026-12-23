@@ -75,6 +75,18 @@ func pendingAutomaticNudge(p *assistantwire.RolePipeline) bool {
 		(n.Delivery.AwaitingReceipt() || n.Delivery == "")
 }
 
+func automaticNudgeNeedsProbe(p *assistantwire.RolePipeline) bool {
+	n := currentNudge(p)
+	return nudgeReceiptBound(p) && !pendingManualNudge(p) &&
+		(pendingAutomaticNudge(p) || n != nil && n.Dispatching && n.LastKey != "" && !n.Escalated && n.SentAt.IsZero())
+}
+
+// Eligibility to account for a message is independent of permission to send.
+func nudgeReceiptBound(p *assistantwire.RolePipeline) bool {
+	return currentBoundStage(p) && p.Delivery == nil && p.ArchivedAt.IsZero() &&
+		!p.HandedOffToSupervisor && !isTerminalState(p) && !parallelStageOf(p)
+}
+
 func nudgeScheduled(n *assistantwire.RolePipelineReceiptNudge) bool {
 	return n != nil && !n.Escalated && (n.Count > 0 || n.LastKey != "" &&
 		(n.Delivery == proto.SessionDeliveryPrepared || n.Delivery == proto.SessionDeliveryNotSent))
@@ -126,7 +138,7 @@ func spendReminderAttempt(n *assistantwire.RolePipelineReceiptNudge, now time.Ti
 // cannot mark a later retry delivered or send after another caller won.
 func recordAutomaticNudge(ctx context.Context, h DeliveryHost, expected *assistantwire.RolePipeline, now time.Time, status proto.SessionDeliveryState, probe bool) (*assistantwire.RolePipeline, error) {
 	saved, _, err := updateRound(ctx, h, now, func(cur *assistantwire.RolePipeline) (assistantwire.RolePipelineDecision, bool, error) {
-		if !nudgeSendable(cur) || !nudgeTargetMatches(cur, expected) {
+		if !nudgeTargetMatches(cur, expected) || !nudgeSendable(cur) && !(probe && automaticNudgeNeedsProbe(cur)) {
 			return assistantwire.RolePipelineDecision{}, false, ErrConflict
 		}
 		n := cur.ReceiptNudge
@@ -149,7 +161,9 @@ func recordAutomaticNudge(ctx context.Context, h DeliveryHost, expected *assista
 		case proto.SessionDeliveryDelivered:
 			n.SentAt, n.NextAt = now, now.Add(ReceiptNudgeDelay)
 		case proto.SessionDeliveryRejected:
-			escalateNudge(cur, n, now)
+			if nudgeSendable(cur) {
+				escalateNudge(cur, n, now)
+			}
 		}
 		cur.UpdatedAt = now
 		return assistantwire.RolePipelineDecision{}, true, nil
@@ -157,12 +171,19 @@ func recordAutomaticNudge(ctx context.Context, h DeliveryHost, expected *assista
 	return saved, err
 }
 
-// Reconciliation needs no idle session observation. A worker may already
-// be busy with the queued input when the manager restarts.
-func reconcileAutomaticNudge(ctx context.Context, h DeliveryHost, p *assistantwire.RolePipeline, now time.Time) error {
+// A lost dispatch outcome could hide a queued input. Only a positive
+// echo settles it. Every other result still requires the original guard.
+func dispatchConfirmed(ctx context.Context, h DeliveryHost, n *assistantwire.RolePipelineReceiptNudge) bool {
+	state, _ := probeReceiptReminder(ctx, h, n, proto.SessionDeliveryQueued)
+	return state == proto.SessionDeliveryDelivered
+}
+
+// A busy worker may already be processing the reminder. Only an interrupted
+// dispatch without confirmation can continue to the guarded send checks.
+func reconcileAutomaticNudge(ctx context.Context, h DeliveryHost, p *assistantwire.RolePipeline, now time.Time) (retry bool, err error) {
 	cur, err := h.Load(ctx)
-	if err != nil || !nudgeSendable(cur) || !nudgeTargetMatches(cur, p) {
-		return err
+	if err != nil || !automaticNudgeNeedsProbe(cur) || !nudgeTargetMatches(cur, p) {
+		return false, err
 	}
 	n := *cur.ReceiptNudge
 	if n.Delivery == "" {
@@ -171,13 +192,21 @@ func reconcileAutomaticNudge(ctx context.Context, h DeliveryHost, p *assistantwi
 		ss, _ := StageSessionFor(cur, cur.Current)
 		n.MachineID, n.SessionID = ss.MachineID, ss.SessionID
 	}
-	state, probeErr := probeReceiptReminder(ctx, h, &n, n.Delivery)
+	state := proto.SessionDeliveryDelivered
+	var probeErr error
+	if n.Dispatching {
+		if !dispatchConfirmed(ctx, h, &n) {
+			return true, nil
+		}
+	} else {
+		state, probeErr = probeReceiptReminder(ctx, h, &n, n.Delivery)
+	}
 	saved, err := recordAutomaticNudge(ctx, h, cur, now, state, true)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if state != proto.SessionDeliveryNotSent {
 		ScheduleReceiptNudge(ctx, h, saved)
 	}
-	return probeErr
+	return false, probeErr
 }

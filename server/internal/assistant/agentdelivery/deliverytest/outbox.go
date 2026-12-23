@@ -10,8 +10,8 @@ import (
 )
 
 type signal struct {
-	Todo, Kind, Key string
-	Handoff         bool
+	Todo, Kind, Key, Detail string
+	Handoff                 bool
 }
 
 func readPending(t *testing.T, database *db.DB) map[string]signal {

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/nwverse/persona/server/internal/assistant"
+	"github.com/nwverse/persona/server/internal/assistant/agentdelivery/deliverytest"
 	"github.com/nwverse/persona/server/internal/assistant/schedule"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/bus"
@@ -335,6 +336,26 @@ func TestAssistantLinkDeviceCall(t *testing.T) {
 	if err != nil || string(raw) != `{"ok":true}` || n.lastSend(t)["rename"] == nil {
 		t.Fatalf("a node method goes to the node: %s %v", raw, err)
 	}
+}
+
+func TestDecisionWakeDowngradeThroughHub(t *testing.T) {
+	deliverytest.CheckWakeDowngradeThroughHub(t, "m1", func(t *testing.T, handle func(context.Context, string, json.RawMessage) (any, error)) (
+		func(context.Context, assistantwire.DeviceCall) (json.RawMessage, error), func(bool)) {
+		h, m := newTestHub(t), newPipedMachine(t, handle)
+		h.bus.idents = &memIdents{}
+		peer := m.peer
+		m.hub = h
+		registerMachine(h, m)
+		client := dialAssistant(t, h, serveTestBusHub(t, h).URL, false, func(o *assistant.BusOptions) { o.Devices = nil })
+		return client.bh.DeviceCall, func(online bool) {
+			m.mu.Lock()
+			defer m.mu.Unlock()
+			m.peer = nil
+			if online {
+				m.peer = peer
+			}
+		}
+	})
 }
 
 // seedTasks gives the assistant its scheduled tasks as if it had saved them. It reads them on first use, so this is

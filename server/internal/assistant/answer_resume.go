@@ -27,7 +27,7 @@ func (s *Service) resumeForOwnerAnswer(ctx context.Context, t Todo, c proto.Sess
 	}
 	// The listed row may use a companion id while the task link keeps the pane/placeholder id. The node resolves
 	// that alias on session.start; keeping the stored id also makes supervision lookup and rollback exact.
-	entity := c.SessionID
+	entity := agentdelivery.DecisionEntity(c)
 	c = agentdelivery.PinDecisionSession(c, link.SessionID)
 	preflight := func(cause error) (FeedItem, bool, error) {
 		if at, ok := taskDecisionSend(ctx); ok && answerResumeCanTakeOver(cause) {
@@ -83,7 +83,7 @@ func (s *Service) resumeForOwnerAnswer(ctx context.Context, t Todo, c proto.Sess
 	}
 	if entity != c.SessionID && agentdelivery.HasDecisionProbe(ctx) {
 		answer.guard = func() error {
-			if _, found := agentdelivery.OriginalDecisionSession(s.decisionResumeSessions(ctx, c.MachineID), c.MachineID, c.SessionID, entity); !found {
+			if _, found := agentdelivery.OriginalDecisionSession(s.decisionRecipientSessions(ctx, c.MachineID), c.MachineID, c.SessionID, entity); !found {
 				return agentdelivery.ErrDecisionResumePending
 			}
 			return s.checkAnswerResumeGuard(t.ID, guard)

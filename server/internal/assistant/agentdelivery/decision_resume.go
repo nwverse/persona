@@ -42,7 +42,7 @@ func PinDecisionSession(row proto.Session, id string) proto.Session {
 	return row
 }
 
-func (r decisionAnswerReceipt) resumeEntity() string {
+func (r decisionAnswerReceipt) recipientEntity() string {
 	return cmp.Or(string(r.Resume.Entity), r.ProbeSession)
 }
 
@@ -63,10 +63,7 @@ func OwnerAnswerSendableAgents(live []proto.Session, last proto.Session) ([]prot
 }
 
 func PrepareDecisionResume(ctx context.Context, machine, session, entity, msgID string) error {
-	if entity == "" {
-		return errors.New("the decision resume has no original session")
-	}
-	return prepareDecisionProbe(ctx, machine, session, msgID, wireids.SessionID(entity))
+	return prepareDecisionProbe(ctx, machine, session, msgID, wireids.SessionID(entity), true)
 }
 
 func HasDecisionProbe(ctx context.Context) bool {
@@ -132,7 +129,9 @@ func StartDecisionSession(ctx context.Context, machine string, params map[string
 	first := !resume.Submitted
 	if first {
 		resume.Submitted, resume.Compact = true, resume.Compact || compact
-		if resume.Key == "" {
+		// Never commit a known-unwritten key outside the node's retry
+		// window. A restart after the commit must be able to use its key.
+		if resume.Key == "" || decisionWakeKeyExpired(resume.Key) {
 			resume.Key = proto.ResumeIdempotencyKey(proto.NewStartIdempotencyKey(time.Now()))
 		}
 	}
@@ -141,10 +140,20 @@ func StartDecisionSession(ctx context.Context, machine string, params map[string
 		return afterWrite(method, err)
 	}
 	params = maps.Clone(params)
-	params["resume_session_id"] = p.receipt.resumeEntity()
+	params["resume_session_id"] = p.receipt.recipientEntity()
 	keyed := maps.Clone(params)
 	keyed["resume_key"] = resume.Key
 	err := call(ctx, machine, devicewire.MethodResumeSessionOnce, keyed, &reply)
+	if first && decisionWakeKeyRefused(err) {
+		// The node can reach the age boundary first. Its refusal also
+		// proves this call did not dispatch, so one fresh key is safe.
+		resume.Key = proto.ResumeIdempotencyKey(proto.NewStartIdempotencyKey(time.Now()))
+		if err := p.saveResume(resume); err != nil {
+			return afterWrite(method, err)
+		}
+		keyed["resume_key"] = resume.Key
+		err = call(ctx, machine, devicewire.MethodResumeSessionOnce, keyed, &reply)
+	}
 	if first && resumeMethodMissing(err) {
 		// Old nodes positively refused the new RPC. Record the downgrade
 		// before the one unkeyed start. A later missing-method response cannot
@@ -158,7 +167,9 @@ func StartDecisionSession(ctx context.Context, machine string, params map[string
 	if err != nil {
 		_, busy := runtimebusy.Refusal(err)
 		refusal, coded := errors.AsType[*rpc.Error](err)
-		if busy || coded && proto.ResumeRetrySafe(refusal.Code, refusal.Data) || errors.Is(err, rpc.ErrNotSent) || errors.Is(err, rpc.ErrNotWritten) {
+		if busy || coded && proto.ResumeRetrySafe(refusal.Code, refusal.Data) ||
+			resume.Key != "" && decisionWakeKeyRefused(err) ||
+			callerror.SessionDelivery(proto.SessionSendReceipt{}, err) == proto.SessionDeliveryNotSent {
 			if first {
 				// This attempt could not run. An earlier uncertain attempt
 				// would still prevent an unkeyed fallback.
@@ -173,10 +184,20 @@ func StartDecisionSession(ctx context.Context, machine string, params map[string
 		}
 		return afterWrite(method, err)
 	}
-	if reply.Session.SessionID != p.receipt.resumeEntity() || reply.Session.MachineID != "" && reply.Session.MachineID != machine {
+	if DecisionEntity(reply.Session) != p.receipt.recipientEntity() || reply.Session.MachineID != "" && reply.Session.MachineID != machine {
 		return afterWrite(method, errors.New("the resumed session was not confirmed"))
 	}
 	return afterWrite(method, ObserveDecisionResume(ctx))
+}
+
+func decisionWakeKeyRefused(err error) bool {
+	refusal, ok := errors.AsType[*rpc.Error](err)
+	return ok && refusal.Code == proto.CodeStartIdempotencyExpired
+}
+
+func decisionWakeKeyExpired(key proto.ResumeIdempotencyKey) bool {
+	issued, issueErr := proto.StartIdempotencyKey(key).IssuedAt()
+	return issueErr == nil && time.Since(issued) >= proto.StartIdempotencyKeep
 }
 
 func resumeMethodMissing(err error) bool {

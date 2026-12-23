@@ -245,8 +245,8 @@ func (s *Service) resumeRolePipelineForDecisionReceipt(ctx context.Context, id s
 	if a.Answer != nil && a.Answer.Delivery == decisionAnswerSent && a.Answer.Attestation == nil && !a.AcceptedAt.IsZero() {
 		ctx = context.WithoutCancel(ctx)
 		r := *a.Answer
-		if r.Resume.Required {
-			if _, found := s.decisionResumeWorker(ctx, r); !found {
+		if r.RequiresRecipientCheck() {
+			if _, found := s.decisionRecipient(ctx, r); !found {
 				return
 			}
 		}

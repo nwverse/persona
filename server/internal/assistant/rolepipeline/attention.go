@@ -339,7 +339,7 @@ func NeedsReceiptWatch(p *assistantwire.RolePipeline) bool {
 // nextReceiptNudgeAt is the next moment the missing-receipt timer should fire when a persisted reminder needs a
 // retry or its escalation deadline is due. A brand-new stage without a nudge relies on the periodic sweep instead.
 func nextReceiptNudgeAt(p *assistantwire.RolePipeline, now time.Time) (time.Time, bool) {
-	if p == nil || !NeedsReceiptWatch(p) {
+	if !NeedsReceiptWatch(p) && !automaticNudgeNeedsProbe(p) {
 		return time.Time{}, false
 	}
 	n := currentNudge(p)

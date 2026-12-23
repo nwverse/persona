@@ -303,7 +303,7 @@ func ReconcileDelivery(ctx context.Context, h RecoveryHost, p *assistantwire.Rol
 		return nil
 	}
 	if p.Delivery == nil {
-		if NeedsReceiptWatch(p) {
+		if NeedsReceiptWatch(p) || automaticNudgeNeedsProbe(p) {
 			return SelfHealReceiptMissing(ctx, h, p, now)
 		}
 		return nil
@@ -492,7 +492,7 @@ func authorizeDecisionSend(ctx context.Context, h DeliveryHost, op *assistantwir
 func Outstanding(byTodo map[string]*assistantwire.RolePipeline) map[string]*assistantwire.RolePipeline {
 	var out map[string]*assistantwire.RolePipeline
 	for id, p := range byTodo {
-		if p != nil && (p.Delivery != nil || NeedsReceiptWatch(p) || hasPendingRecovery(p) || PendingParallelStarts(p)) {
+		if p != nil && (p.Delivery != nil || NeedsReceiptWatch(p) || automaticNudgeNeedsProbe(p) || hasPendingRecovery(p) || PendingParallelStarts(p)) {
 			if out == nil {
 				out = map[string]*assistantwire.RolePipeline{}
 			}

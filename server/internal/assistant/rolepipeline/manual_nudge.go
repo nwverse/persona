@@ -70,13 +70,14 @@ func manualNudgeExhausted(op *assistantwire.RolePipelineRecoveryOp) bool {
 
 // Charge observations against their own backoff. Once the reminder may be
 // inside the device, an unavailable echo never exhausts the send budget.
-func prepareManualNudge(p *assistantwire.RolePipeline, op *assistantwire.RolePipelineRecoveryOp, facts TaskFacts, now time.Time) error {
+func prepareManualNudge(p *assistantwire.RolePipeline, op *assistantwire.RolePipelineRecoveryOp, readFacts func() TaskFacts, now time.Time) error {
 	op.ClaimedAt, op.ClaimUntil = time.Time{}, time.Time{}
 	if recoveryTargetMatches(p, *op) && !manualNudgeExhausted(op) {
 		if op.NudgeDispatching || manualNudgeAwaitingReceipt(op) {
 			op.NudgeRetryAt = now.Add(ReceiptNudgeDelay * time.Duration(max(1, op.NudgeAttempts)))
 			return nil
 		}
+		facts := readFacts()
 		op.NudgeChecks++
 		op.NudgeRetryAt = now.Add(ReceiptNudgeDelay * time.Duration(op.NudgeChecks))
 		if manualNudgeAllowed(p, facts) {
@@ -121,7 +122,9 @@ func confirmManualNudge(p *assistantwire.RolePipeline, expected assistantwire.Ro
 	chargeManualAttempt(op)
 	op.NudgeSubmitted, op.NudgeDelivery = true, proto.SessionDeliveryDelivered
 	op.DeliveredAt, op.DeliveredSession, op.NudgeRetryAt = now, op.SessionID, time.Time{}
-	p.State = manualNudgeState(p)
+	if manualNudgeStage(p) && !p.BlockedAt.After(op.At) {
+		p.State = manualNudgeState(p)
+	}
 	p.ReceiptNudge = manualReminder(*op, now)
 	p.ReceiptNudge.Delivery = proto.SessionDeliveryDelivered
 	p.ReceiptNudge.SentAt, p.UpdatedAt = now, now
@@ -146,6 +149,9 @@ func sendManualReceiptNudge(ctx context.Context, h DeliveryHost, op assistantwir
 	}
 	if claim == nil {
 		return errRecoveryStale
+	}
+	if op.NudgeDispatching && dispatchConfirmed(ctx, h, manualReminder(op, now)) {
+		return recordManualNudge(context.WithoutCancel(ctx), h, op, now, proto.SessionDeliveryDelivered)
 	}
 	retryUnseen := op.NudgeRetryUnseen
 	if manualNudgeAwaitingReceipt(&op) {

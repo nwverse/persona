@@ -46,7 +46,17 @@ func (h *reminderNode) Call(_ context.Context, machine, method string, params, o
 	case proto.MethodSessionEchoStatus:
 		h.checks++
 		in := params.(proto.SessionEchoParams)
-		if in.SessionID != "s1" || len(h.keys) == 0 || string(in.ClientMsgID) != h.keys[0] {
+		if in.SessionID != "s1" || in.ClientMsgID == "" {
+			return errors.New("missing reminder echo target")
+		}
+		if len(h.keys) == 0 {
+			p, _ := h.load()
+			if n := currentNudge(p); n == nil || !n.Dispatching || n.LastKey != string(in.ClientMsgID) {
+				if len(p.RecoveryOps) == 0 || !p.RecoveryOps[0].NudgeDispatching || p.RecoveryOps[0].EffectKey != string(in.ClientMsgID) {
+					return errors.New("probe before a dispatch claim")
+				}
+			}
+		} else if string(in.ClientMsgID) != h.keys[0] {
 			return errors.New("wrong reminder echo key")
 		}
 		*out.(*proto.SessionEchoStatus) = proto.SessionEchoStatus{State: h.echo}
@@ -500,6 +510,10 @@ func checkInterruptedReminder(t *testing.T, disable bool) {
 				pendingAutomaticNudge(cur) || len(node.keys) != 0 || node.writes != 0 || node.checks != 0 {
 				t.Fatalf("interrupted observation spent a send or blocked recovery: %+v calls=%v", n, node.keys)
 			}
+			wantChecks := 0
+			if n.Dispatching {
+				wantChecks = 1
+			}
 			wantKey := n.LastKey
 			if path == "manual" {
 				saved, replayed, err := Recover(t.Context(), route, "t1", manualNudgeRequest(), now.Add(time.Second))
@@ -512,7 +526,7 @@ func checkInterruptedReminder(t *testing.T, disable bool) {
 			cur = node.poll(t, n.NextAt)
 			got := cur.ReceiptNudge
 			if got == nil || got.Count != 1 || got.Attempts != 1 || got.SentAt.IsZero() || got.Delivery != proto.SessionDeliveryDelivered ||
-				got.LastKey != wantKey || node.checks != 0 || node.writes != 1 || !slices.Equal(node.keys, []string{wantKey}) {
+				got.LastKey != wantKey || node.checks != wantChecks || node.writes != 1 || !slices.Equal(node.keys, []string{wantKey}) {
 				t.Fatalf("expected one real reminder after restart: %+v calls=%v probes=%d", got, node.keys, node.checks)
 			}
 		})

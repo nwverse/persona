@@ -13,6 +13,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/nwverse/persona/server/internal/assistant/agentdelivery/deliverytest"
 	"github.com/nwverse/persona/server/internal/assistant/repository"
 	"github.com/nwverse/persona/server/internal/botcard"
 	"github.com/nwverse/persona/server/internal/db"
@@ -507,51 +508,47 @@ func TestAcceptRouteReasonReadsInTheRequestLanguage(t *testing.T) {
 	}
 }
 
-// A decision answered in words on Lark is made even when its agent cannot take it now: recorded, out of needs_user,
-// its ask answered, and its supervisor told what to pass on. The hub does not resend it, so a later reply to the same
-// card finds it answered and nothing reaches the agent twice.
+// A reply on a Lark card claims this exact decision. Only proven non-delivery
+// permits handing it back, including after a manager restart.
 func TestDecisionAnsweredInWordsStaysDecidedWhenTheSendFails(t *testing.T) {
 	needsLarkLayer(t)
-	s, f, todo, _, notes := conclusionService(t, false)
-	ctx := context.Background()
-	waitsForReview(t, s, f, todo.ID, "两种走法：A 先灰度，B 直接全量。")
-	reviewTask(t, s, todo.ID, map[string]any{"prior_decision": "none in fixture", "new_context": "new fixture context", "verdict": "needs_user", "reason": "先灰度还是直接全量", "recommend": "先灰度 10%"})
-	a := askOf(s, todo.ID)
-	f.mu.Lock()
-	f.failSend = errors.New("a dialog is open")
-	f.mu.Unlock()
-	sent := len(sentToAgent(f))
-	if !s.acceptReply(ctx, "om_words", "直接全量吧", false, a.MessageID) {
-		t.Fatal("reply not taken")
-	}
-	if got := todoNow(s, todo.ID).Supervision.State; got == reviewNeedsUser {
-		t.Fatalf("still waits on the owner: %q", got)
-	}
-	if got := askOf(s, todo.ID); got.AcceptedAt.IsZero() {
-		t.Fatalf("ask not answered: %+v", got)
-	}
-	want := i18n.T(s.botLang(ctx), "assistant-reports.accept_decided_not_sent", i18n.Args{"error": "a dialog is open"})
-	if n := notes(); len(n) == 0 || n[len(n)-1] != want {
-		t.Fatalf("reply note %q", n)
-	}
-	key := "undelivered|" + a.AskedAt.UTC().Format(time.RFC3339Nano)
-	// digestMu: a digest that took the signal out of pending has marked it sent by the time it lets go (#17838).
-	s.supervise.digestMu.Lock()
-	s.supervise.mu.Lock()
-	g, pending := s.supervise.pending[decisionHandbackSlot(todo.ID, key)]
-	told := s.supervise.sent[decisionHandbackSlot(todo.ID, key)] == key
-	s.supervise.mu.Unlock()
-	s.supervise.digestMu.Unlock()
-	if !(pending && g.Key == key && strings.Contains(g.Detail, "直接全量") && strings.Contains(g.Detail, "a dialog is open")) && !told {
-		t.Fatalf("supervisor not told: %+v (told %v)", g, told)
-	}
-	f.mu.Lock()
-	f.failSend = nil
-	f.mu.Unlock()
-	s.acceptReply(ctx, "om_again", "直接全量吧", false, a.MessageID)
-	if n := len(sentToAgent(f)); n != sent {
-		t.Fatalf("%d sends after the failed one: the hub resent it", n-sent)
-	}
+	deliverytest.CheckFeishuReplies(t, todoTestDB, func(t *testing.T, database *db.DB) deliverytest.Feishu {
+		s, f, todo, _, notes := conclusionServiceOn(t, database, false)
+		waitsForReview(t, s, f, todo.ID, "Two options are ready.")
+		reviewTask(t, s, todo.ID, rolloutDecision())
+		s.stopSuperviseTimers()
+		agentAtWork(f, todo)
+		a, link := askOf(s, todo.ID), todo.Agents[0]
+		return deliverytest.Feishu{
+			Handback: deliverytest.Handback{Task: todo.ID, Machine: link.MachineID, Session: link.SessionID, AskedAt: a.AskedAt,
+				OnNode: func(method string, reply deliverytest.NodeReply) { f.answerNode(method, reply) },
+				Restart: func() {
+					s = newServiceOn(t, f, database)
+					s.stopSuperviseTimers()
+					setSettings(t, s, func(v *Settings) { v.Main = "conv1" })
+					if _, err := s.acceptAskLocked(todo.ID); err != nil {
+						t.Fatal(err)
+					}
+				},
+				Receipt: func() *decisionAnswerReceipt { return askOf(s, todo.ID).Answer },
+				Wake:    func() { wakeRound(s) },
+				Sent:    func() []map[string]any { return assistantSendsTo(f, "conv1") },
+			},
+			Lang: s.botLang(t.Context()), Notes: notes,
+			Reply: func(message, choice string) bool {
+				return s.acceptReply(t.Context(), message, choice, false, a.MessageID)
+			},
+			Answered: func() bool {
+				return !askOf(s, todo.ID).AcceptedAt.IsZero() && todoNow(s, todo.ID).Supervision.State != reviewNeedsUser
+			},
+			Reconcile: func() error {
+				if err := s.ensureTodosLoaded(t.Context()); err != nil {
+					return err
+				}
+				return s.deliverRecordedDecision(t.Context(), todo.ID, a.AskedAt)
+			},
+		}
+	})
 }
 
 func TestFeishuConclusionQuestionGoesToSupervisorWithoutAnswering(t *testing.T) {

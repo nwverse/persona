@@ -6,6 +6,7 @@ import (
 	"github.com/nwverse/persona/server/internal/apierr"
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/devicewire"
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -47,14 +48,14 @@ func sessionDeliveryError(err error) proto.SessionDeliveryState {
 	case "later", "queued", "kept", "pending":
 		return proto.SessionDeliveryQueued
 	}
-	if errors.Is(err, rpc.ErrNotSent) || errors.Is(err, rpc.ErrNotWritten) ||
+	if errors.Is(err, rpc.ErrNotSent) || errors.Is(err, rpc.ErrNotWritten) || errors.Is(err, rpc.ErrSuspended) ||
 		errors.Is(err, apierr.ErrOffline) || errors.Is(err, assistantwire.ErrNoDevice) {
 		return proto.SessionDeliveryNotSent
 	}
 	var re *rpc.Error
 	if errors.As(err, &re) {
 		switch re.Code {
-		case devicewire.CodeMachineOffline, devicewire.CodeNoDevice, devicewire.CodeNodeReconnecting:
+		case devicewire.CodeMachineOffline, devicewire.CodeNoDevice, devicewire.CodeNodeReconnecting, nodeproto.CodeRestarting:
 			return proto.SessionDeliveryNotSent
 		case proto.CodeAgentStopped, "dialog_open", "input_draft", "not_delivered":
 			return proto.SessionDeliveryRejected

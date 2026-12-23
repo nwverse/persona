@@ -6,8 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 	"time"
+
+	"github.com/google/uuid"
 
 	"github.com/nwverse/persona/server/internal/assistant/callerror"
 	"github.com/nwverse/persona/server/internal/assistantwire"
@@ -80,7 +83,7 @@ type decisionProbe struct {
 	receipt        *decisionAnswerReceipt
 	persist        func(previous, next *DecisionAnswerReceipt) error
 	retry          bool
-	handbackReason func(error, bool) string
+	handbackReason func(error, proto.SessionDeliveryState) string
 }
 
 // WithProbe installs the persistence step for the final target selected by the
@@ -92,15 +95,19 @@ func (r *decisionAnswerReceipt) WithProbe(ctx context.Context, persist func(prev
 // WithHandbackProbe applies the route's disposition to a definitive refusal
 // before its first durable write, including channels without a retry button.
 func (r *decisionAnswerReceipt) WithHandbackProbe(ctx context.Context, persist func(*DecisionAnswerReceipt, *DecisionAnswerReceipt) error,
-	handbackReason func(error, bool) string) context.Context {
+	handbackReason func(error, proto.SessionDeliveryState) string) context.Context {
 	return context.WithValue(ctx, probeKey{}, decisionProbe{receipt: r, persist: persist, retry: r.ProbeID != "", handbackReason: handbackReason})
 }
 
-func PrepareDecisionProbe(ctx context.Context, machine, session, msgID string) error {
-	return prepareDecisionProbe(ctx, machine, session, msgID, "")
+func PrepareDecisionRecipient(ctx context.Context, row proto.Session, msgID string) error {
+	entity := DecisionEntity(row)
+	if p, ok := ctx.Value(probeKey{}).(decisionProbe); ok && p.receipt.Resume.Required {
+		entity = p.receipt.recipientEntity() // the already-verified wake is routed under its original address
+	}
+	return prepareDecisionProbe(ctx, row.MachineID, row.SessionID, msgID, wireids.SessionID(entity), false)
 }
 
-func prepareDecisionProbe(ctx context.Context, machine, session, msgID string, entity wireids.SessionID) error {
+func prepareDecisionProbe(ctx context.Context, machine, session, msgID string, entity wireids.SessionID, resume bool) error {
 	p, ok := ctx.Value(probeKey{}).(decisionProbe)
 	if !ok {
 		return nil
@@ -108,18 +115,21 @@ func prepareDecisionProbe(ctx context.Context, machine, session, msgID string, e
 	if machine == "" || session == "" || msgID == "" {
 		return errors.New("decision relay is missing its target or message ID")
 	}
+	if entity == "" {
+		return ErrDecisionResumePending
+	}
 	r := p.receipt
 	if p.retry {
 		if r.HandbackPending() || r.phase() == proto.SessionDeliveryDelivered || r.phase() == proto.SessionDeliveryQueued ||
 			machine != r.ProbeMachine || session != r.ProbeSession || msgID != r.ProbeID ||
-			entity != "" && (!r.Resume.Required || string(entity) != r.resumeEntity()) {
+			resume && !r.Resume.Required || string(entity) != r.recipientEntity() {
 			return errors.New("decision relay target changed")
 		}
 		return nil
 	}
 	intent := *r
 	intent.ProbeMachine, intent.ProbeSession, intent.ProbeID = machine, session, msgID
-	intent.Resume.Required, intent.Resume.Entity = entity != "", entity
+	intent.Resume.Required, intent.Resume.Entity = resume, entity
 	intent.ProbePhase, intent.NeedsReconcile = proto.SessionDeliveryPrepared, true
 	var prior *decisionAnswerReceipt
 	if r.Delivery != Verifying { // a card already committed the answer and its pending receipt together
@@ -145,8 +155,8 @@ func (p decisionProbe) advance(phase proto.SessionDeliveryState, cause error) er
 		return p.handback(next, rejected.Code)
 	}
 	if cause != nil && p.handbackReason != nil && (phase == proto.SessionDeliveryRejected ||
-		!p.retry && (phase == proto.SessionDeliveryNotSent || phase == proto.SessionDeliveryUnknown)) {
-		if reason := p.handbackReason(cause, phase == proto.SessionDeliveryRejected); reason != "" {
+		phase == proto.SessionDeliveryNotSent && (!p.retry || next.FeishuReply())) {
+		if reason := p.handbackReason(cause, phase); reason != "" {
 			return p.receipt.RequestHandback(reason, p.persist)
 		}
 	}
@@ -422,6 +432,7 @@ func (r *decisionAnswerReceipt) ConfirmLegacy(ctx context.Context, machine, sess
 ) error {
 	if r.Observed != nil || !r.NeedsReconcile || r.Delivery != "pending" || r.RelayText == "" ||
 		r.ProbeID != "" || r.ProbeMachine != "" || r.ProbeSession != "" || r.ProbePhase != "" ||
+		DecisionEntity(proto.Session{SessionID: session}) == "" ||
 		decisionEcho(ctx, machine, session, msgID, call) != proto.EchoSeen {
 		return nil
 	}
@@ -455,7 +466,7 @@ func (r decisionAnswerReceipt) Observation(ctx context.Context, call func(contex
 		phase = proto.SessionDeliveryUnknown
 	}
 	if phase.AwaitingReceipt() {
-		phase = callerror.ReconcileSessionDelivery(phase, decisionEcho(ctx, r.ProbeMachine, r.resumeEntity(), r.ProbeID, call))
+		phase = callerror.ReconcileSessionDelivery(phase, decisionEcho(ctx, r.ProbeMachine, r.recipientEntity(), r.ProbeID, call))
 	}
 	return phase == proto.SessionDeliveryDelivered, phase == proto.SessionDeliveryPrepared ||
 		phase == proto.SessionDeliveryNotSent || phase == proto.SessionDeliveryRejected
@@ -497,13 +508,57 @@ func (r *decisionAnswerReceipt) Confirm(persist func(previous, next *DecisionAns
 
 // OriginalTarget restricts a prepared retry to the worker still linked to the task.
 func (r decisionAnswerReceipt) OriginalTarget(agents []proto.Session) (proto.Session, bool) {
-	return OriginalDecisionSession(agents, r.ProbeMachine, r.ProbeSession, r.resumeEntity())
+	return OriginalDecisionSession(agents, r.ProbeMachine, r.ProbeSession, r.recipientEntity())
+}
+
+func (r decisionAnswerReceipt) RequiresRecipientCheck() bool {
+	return r.Resume.Required || r.Resume.Entity != "" || strings.HasPrefix(r.ProbeSession, "agy-")
+}
+
+// DecisionEntity returns the native conversation ID even when a pane is the
+// primary row. A pane with no unique native ID cannot be bound durably.
+func DecisionEntity(row proto.Session) string {
+	if !strings.HasPrefix(row.SessionID, "agy-") {
+		return row.SessionID
+	}
+	entity := ""
+	for _, id := range slices.Concat([]string{row.SessionID}, row.Aliases()) {
+		raw, ok := strings.CutPrefix(id, "agy-")
+		if !ok || len(raw) != 36 || uuid.Validate(raw) != nil {
+			continue
+		}
+		if entity != "" && entity != id {
+			return ""
+		}
+		entity = id
+	}
+	return entity
 }
 
 // OriginalDecisionSession verifies the bound address still names the exact recipient.
 func OriginalDecisionSession(agents []proto.Session, machine, address, entity string) (proto.Session, bool) {
 	target, found := proto.UniqueSessionNamed(agents, machine, address)
-	return target, found && !target.IsSubagent && !target.IsDeleted() && target.SessionID == entity
+	if !found || entity == "" || target.IsSubagent || target.IsDeleted() || DecisionEntity(target) != entity {
+		return proto.Session{}, false
+	}
+	owner, unique := proto.UniqueSessionNamed(agents, machine, entity)
+	return target, unique && owner.SessionID == target.SessionID
+}
+
+func CheckDecisionRecipient(ctx context.Context, list func(context.Context, string) []proto.Session) error {
+	if p, ok := ctx.Value(probeKey{}).(decisionProbe); ok && p.receipt.recipientEntity() != p.receipt.ProbeSession {
+		if _, found := p.receipt.OriginalTarget(list(ctx, p.receipt.ProbeMachine)); !found {
+			return ErrDecisionResumePending
+		}
+	}
+	return nil
+}
+
+func DecisionRecipientAddress(ctx context.Context, fallback string) string {
+	if p, ok := ctx.Value(probeKey{}).(decisionProbe); ok {
+		return p.receipt.recipientEntity()
+	}
+	return fallback
 }
 
 // SendTaskMessage runs the same durable protocol for every ordinary decision
@@ -524,12 +579,12 @@ func SendTaskMessageWithReceipt(ctx context.Context, machine, method string, par
 		}
 		return call(ctx, machine, method, params, reply)
 	}
-	if r := p.receipt; r.Resume.Required {
-		if !r.Resume.Ready || machine != r.ProbeMachine || params["session_id"] != r.ProbeSession || params["client_msg_id"] != r.ProbeID {
+	if r := p.receipt; r.Resume.Required || r.Resume.Entity != "" {
+		if r.Resume.Required && !r.Resume.Ready || machine != r.ProbeMachine || params["session_id"] != r.ProbeSession || params["client_msg_id"] != r.ProbeID {
 			return afterWrite(method, errors.New("the original decision session is not ready for this answer"))
 		}
 		params = maps.Clone(params)
-		params["session_id"] = r.resumeEntity()
+		params["session_id"] = r.recipientEntity()
 	}
 	wireMethod := method
 	if p.receipt.GuardedRetry || p.receipt.phase().AwaitingReceipt() {
@@ -543,7 +598,10 @@ func SendTaskMessageWithReceipt(ctx context.Context, machine, method string, par
 		reply = new(proto.SessionSendReceipt)
 	}
 	err := call(ctx, machine, wireMethod, params, reply)
-	phase := callerror.SessionDelivery(*reply, err)
+	phase := decisionDelivery(*reply, err)
+	if phase == proto.SessionDeliveryRejected && err == nil {
+		err = i18n.Err("rpc-errors.not_delivered")
+	}
 	if saveErr := p.advance(phase, err); saveErr != nil {
 		return afterWrite(method, errors.Join(err, saveErr))
 	}

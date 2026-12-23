@@ -1653,7 +1653,7 @@ func (s *Service) sendToTaskAgent(ctx context.Context, conversation, todoID stri
 	var clientMsgID string
 	if askedAt, ok := taskDecisionSend(ctx); ok {
 		clientMsgID = decisionSendClientMsgID(todoID, askedAt, c.SessionID, text)
-		if err := agentdelivery.PrepareDecisionProbe(ctx, c.MachineID, c.SessionID, clientMsgID); err != nil {
+		if err := agentdelivery.PrepareDecisionRecipient(ctx, c, clientMsgID); err != nil {
 			return FeedItem{}, err
 		}
 		params["client_msg_id"] = clientMsgID
@@ -1673,13 +1673,17 @@ func (s *Service) sendToTaskAgent(ctx context.Context, conversation, todoID stri
 		todo, _ := s.todoNow(todoID)
 		s.autonomyEngine().PutContentTaint(params, s.autonomyEngine().PropagateTaskTaint(ctx, "", conversation, todo.InboxItem, "", text, time.Now()))
 	}
+	if err := agentdelivery.CheckDecisionRecipient(sctx, s.decisionRecipientSessions); err != nil {
+		note.sent(sctx, err)
+		return FeedItem{}, err
+	}
 	err = agentdelivery.SendTaskMessage(sctx, c.MachineID, DeviceSessionSend, params, s.call, afterNodeWrite)
 	reconciled := false
-	if err != nil && clientMsgID != "" && writeDelivered(err) == "unknown" {
+	if err != nil && clientMsgID != "" && writeDelivered(err) == "unknown" && agentdelivery.CheckDecisionRecipient(sctx, s.decisionRecipientSessions) == nil {
 		probeCtx, probeCancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 		var receipt proto.SessionEchoStatus
 		probe := s.call(probeCtx, c.MachineID, proto.MethodSessionEchoStatus,
-			proto.SessionEchoParams{SessionID: wireids.SessionID(c.SessionID), ClientMsgID: wireids.ClientMsgID(clientMsgID)}, &receipt)
+			proto.SessionEchoParams{SessionID: wireids.SessionID(agentdelivery.DecisionRecipientAddress(ctx, c.SessionID)), ClientMsgID: wireids.ClientMsgID(clientMsgID)}, &receipt)
 		probeCancel()
 		if probe == nil && receipt.State == proto.EchoSeen {
 			s.logf("task %s: decision send to %s/%s was unconfirmed (%v) but found in transcript", todoID, c.MachineID, short(c.SessionID), err)

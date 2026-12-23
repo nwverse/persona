@@ -735,9 +735,10 @@ func (n *Node) reportedWorkAgent(pane, kind string) (id string, ambiguous bool) 
 
 // paneMessage is the message content already decoded by the node's request dispatcher.
 type paneMessage struct {
-	Text   string
-	Images []proto.Image
-	Source *proto.MessageSource
+	Text        string
+	Images      []proto.Image
+	Source      *proto.MessageSource
+	EchoSession string // a companion address routed to this pane
 }
 
 // workAgentCalls serves a hub call for a Cursor or agy session herdr runs. A message goes through herdr's
@@ -811,6 +812,9 @@ func (n *Node) workAgentCalls(ctx context.Context, method, id string, a host.Age
 					}
 				}
 			}
+			if msg.EchoSession != "" && msg.EchoSession != agyAgent+"-"+n.agyConversation(id, a.PaneID) {
+				return refusal(proto.CodeStaleRoute, i18n.T(i18n.From(ctx), "rpc-errors.agent_stopped"), map[string]any{"delivered": "none"})
+			}
 			if err := n.hostPrompt(ctx, a.PaneID, text); err != nil {
 				if r := deliveryRefusal(err); r != nil {
 					if (errors.Is(err, host.ErrDialogOpen) || errors.Is(err, host.ErrAgentBlocked)) && beforeScreen != "" && screen.Choosing(beforeScreen) {
@@ -833,7 +837,7 @@ func (n *Node) workAgentCalls(ctx context.Context, method, id string, a host.Age
 		var err error
 		if a.Agent == agyAgent && opts.ClientMsgID != "" && !isSyntheticSegmentMsgID(opts.ClientMsgID) {
 			after := n.agyEchoBase(id, a.PaneID)
-			err = n.sendWithEcho(id, opts.ClientMsgID, rawText, imageCount, after, msg.Source, nil, sendFn)
+			err = n.sendWithEcho(cmp.Or(msg.EchoSession, id), opts.ClientMsgID, rawText, imageCount, after, msg.Source, nil, sendFn)
 		} else {
 			err = sendFn()
 		}

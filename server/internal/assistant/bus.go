@@ -863,7 +863,7 @@ func (b *BusHub) DeviceCall(ctx context.Context, p DeviceCall) (json.RawMessage,
 	if !devicewire.IsReadCallMethod(p.Method) {
 		release, err := b.opts.SideEffectGate.Acquire(ctx, "bus.device:"+p.Method)
 		if err != nil {
-			return nil, err
+			return nil, beforeNodeWrite(devicewire.SessionPolicyMethod(p.Method), err)
 		}
 		defer release()
 	}
@@ -876,6 +876,9 @@ func (b *BusHub) DeviceCall(ctx context.Context, p DeviceCall) (json.RawMessage,
 	if method == assistantwire.DeviceRetireMethod && nodeproto.FallsBackToLegacyCall(p.Method) &&
 		errors.As(err, &re) && re.Code == bus.CodeInvalidParams && strings.Contains(re.Message, "device.retire requires") {
 		out, err = buswire.Call(ctx, b.client, assistantwire.DeviceMethod, p)
+	}
+	if errors.Is(err, bus.ErrOffline) {
+		return nil, beforeNodeWrite(devicewire.SessionPolicyMethod(p.Method), err)
 	}
 	return out, busError(err)
 }

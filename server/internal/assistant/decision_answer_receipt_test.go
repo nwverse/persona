@@ -19,7 +19,6 @@ import (
 	"github.com/nwverse/persona/server/internal/assistantwire"
 	"github.com/nwverse/persona/server/internal/db"
 	"github.com/nwverse/persona/server/internal/devicewire"
-	"github.com/nwverse/persona/server/internal/node/startreceipt"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -483,6 +482,42 @@ func TestRecordedStoppedDecisionConfirmsDeliveryAfterRestart(t *testing.T) {
 	t.Run("alias/wake", func(t *testing.T) { testStoppedDecisionWake(t, "plain", "wake", true) })
 }
 
+func TestRecordedDecisionAGYIdentityAcrossRestart(t *testing.T) {
+	deliverytest.CheckAGYDecisionIdentity(t, func(t *testing.T, pane string) deliverytest.AGYDecisionFixture {
+		database := todoTestDB(t)
+		store := &interruptedDecisionResume{database: database, fail: "wake"}
+		s, f := newQuietServiceTimed(t, overrideDB(database, store), superviseTimings{gather: time.Hour, every: time.Hour, urgent: time.Hour})
+		todo := onBoxTask(t, s, pane, "conv1", false, "The change is reviewed")
+		if _, _, err := s.updateSupervision(t.Context(), todo.ID, func(v *Supervision) bool { v.State = reviewPending; return true }); err != nil {
+			t.Fatal(err)
+		}
+		reviewTask(t, s, todo.ID, ryokanDecision())
+		enablePipeline(t, s, nil)
+		p := saveTestPipeline(t, s, todo, []assistantwire.RolePipelineStage{{Role: "@dev", Prompt: "Continue the work"}})
+		now := time.Now().UTC()
+		rolepipeline.BindStageSession(p, assistantwire.RolePipelineStageSession{MachineID: "box", SessionID: assistantwire.RolePipelineSessionID(pane)}, now)
+		p.State, p.BlockedAt = assistantwire.RolePipelineNeedsUser, now
+		if _, err := s.saveRolePipeline(t.Context(), p, p.Revision, now); err != nil {
+			t.Fatal(err)
+		}
+		return deliverytest.AGYDecisionFixture{
+			OnNode: func(method string, fn func(string, json.RawMessage) (any, error)) { f.answerNode(method, fn) },
+			OnWake: func(fn func(string, json.RawMessage) (any, error)) {
+				f.answerNodeLoopback(devicewire.MethodResumeSessionOnce, fn)
+			},
+			List: func(rows ...proto.Session) { f.setSessions("box", rows...) },
+			Answer: func() (int, string) {
+				out := answerAsk(s, todo.ID, map[string]string{})
+				return out.Code, out.Body.String()
+			},
+			Receipt:         func() *decisionAnswerReceipt { return askOf(s, todo.ID).Answer },
+			Blocked:         func() bool { return mustRolePipeline(t, s, todo.ID).State == assistantwire.RolePipelineNeedsUser },
+			Restart:         func() { s = newServiceOn(t, f, database); setCollaborationRoles(t, s, true) },
+			WakeReceiptLost: store.cut.Load,
+		}
+	})
+}
+
 func testStoppedDecisionWake(t *testing.T, mode, fault string, alias bool) {
 	t.Helper()
 	ctx, database := t.Context(), todoTestDB(t)
@@ -514,63 +549,14 @@ func testStoppedDecisionWake(t *testing.T, mode, fault string, alias bool) {
 	live.Agent, live.Goal = stopped.Agent, stopped.Goal
 	live.SetAliases(stopped.Aliases())
 	live.Status, live.State = proto.StatusWorking, proto.StateWorking
-	nodeDir := t.TempDir()
-	var wakes, wakeCalls, sends, echoes atomic.Int32
-	var seen atomic.Bool
-	var original atomic.Pointer[string]
-	var wakeKey atomic.Pointer[string]
-	f.answerNodeLoopback(devicewire.MethodResumeSessionOnce, func(machine string, raw json.RawMessage) (any, error) {
-		var in map[string]any
-		if json.Unmarshal(raw, &in) != nil || machine != link.MachineID || in["resume_session_id"] != live.SessionID || in["resume_key"] == nil || in["prompt"] != nil || in["client_msg_id"] != nil || in["idempotency_key"] != nil {
-			t.Errorf("wake must only resume the original session: %s %s", machine, raw)
-		}
-		key, _ := in["resume_key"].(string)
-		wakeKey.CompareAndSwap(nil, &key)
-		if key == "" || *wakeKey.Load() != key || fault == "before-rpc" && string(store.key) != key {
-			t.Errorf("wake reused a different key: %q, first %q, stored %q", key, *wakeKey.Load(), store.key)
-		}
-		attempt := wakeCalls.Add(1)
-		out, err := (&startreceipt.Store{}).Resume(ctx, nodeDir, raw, func(json.RawMessage) (any, error) {
-			wakes.Add(1)
-			return map[string]any{"session": live}, nil
-		})
-		if err == nil && fault == "lost-reply" && attempt == 1 {
-			return nil, context.DeadlineExceeded // keep the list stale and require exact node receipt replay
-		}
-		if err == nil {
-			f.setSessions(link.MachineID, live)
-		}
-		return out, err
-	})
-	f.answerNode(DeviceSessionSend, func(machine string, raw json.RawMessage) (any, error) {
-		var in struct {
-			proto.SessionEchoParams
-			Compact bool `json:"compact_if_full"`
-		}
-		if json.Unmarshal(raw, &in) != nil || machine != link.MachineID || string(in.SessionID) != live.SessionID || in.ClientMsgID == "" || wakes.Load() != 1 || in.Compact != (mode != "plain") {
-			t.Errorf("answer must follow the original wake under its own key: %s %s", machine, raw)
-		}
-		key := string(in.ClientMsgID)
-		original.CompareAndSwap(nil, &key)
-		sends.Add(1)
-		return proto.SessionSendReceipt{OK: true, Queued: true, Compacted: in.Compact}, nil
-	})
-	f.answerNode(proto.MethodSessionSendUnseen, func(string, json.RawMessage) (any, error) {
-		t.Error("a device-owned answer was resent")
-		sends.Add(1)
-		return nil, errors.New("unexpected guarded send")
-	})
-	f.answerNode(proto.MethodSessionEchoStatus, func(machine string, raw json.RawMessage) (any, error) {
-		var in proto.SessionEchoParams
-		if key := original.Load(); json.Unmarshal(raw, &in) != nil || key == nil || string(in.ClientMsgID) != *key || machine != link.MachineID || string(in.SessionID) != live.SessionID {
-			t.Errorf("echo must use the exact original answer key: %s %s", machine, raw)
-		}
-		echoes.Add(1)
-		if seen.Load() {
-			return proto.SessionEchoStatus{State: proto.EchoSeen}, nil
-		}
-		return proto.SessionEchoStatus{State: proto.EchoUnknown}, nil
-	})
+	wire := deliverytest.InstallWakeNode(t, link.MachineID, live, mode != "plain", fault,
+		func() string { return string(store.key) },
+		func(fn func(string, json.RawMessage) (any, error)) {
+			f.answerNodeLoopback(devicewire.MethodResumeSessionOnce, fn)
+		},
+		func(method string, fn func(string, json.RawMessage) (any, error)) { f.answerNode(method, fn) },
+		func(row proto.Session) { f.setSessions(link.MachineID, row) })
+	wakes, wakeCalls, sends, echoes, seen := &wire.Wakes, &wire.Calls, &wire.Sends, &wire.Echoes, &wire.Seen
 	wantCut := fault == "before-rpc" || fault == "wake" || fault == "queue"
 	wantUnsent := fault == "before-rpc" || fault == "lost-reply" || fault == "wake"
 	if out := answerAsk(s, todo.ID, map[string]string{}); out.Code != http.StatusAccepted || (wakes.Load() == 0) != (fault == "before-rpc") || wakes.Load() > 1 || store.cut.Load() != wantCut || (sends.Load() == 0) != wantUnsent {

@@ -3,12 +3,57 @@ package agentdelivery
 import (
 	"context"
 	"errors"
+	"strings"
 
+	"github.com/nwverse/persona/server/internal/assistant/callerror"
+	"github.com/nwverse/persona/server/internal/i18n"
 	"github.com/nwverse/persona/server/internal/proto"
+	"github.com/nwverse/persona/server/internal/rpc"
 	"github.com/nwverse/persona/server/internal/wireids"
 )
 
 const supervisorHandoff = "supervisor"
+
+// Keep the two pre-execution refusals used before typed delivery receipts.
+// Explicit wire evidence, including uncertainty, always takes precedence.
+func decisionDelivery(reply proto.SessionSendReceipt, err error) proto.SessionDeliveryState {
+	phase := callerror.SessionDelivery(reply, err)
+	if phase == proto.SessionDeliveryUnknown {
+		switch failure := err.(type) {
+		case *i18n.Message:
+			if failure.Key == "assistant-tasks.route_offline" {
+				return proto.SessionDeliveryNotSent
+			}
+		case *rpc.Error:
+			legacy := (failure.Code == "" || failure.Code == "internal") &&
+				strings.EqualFold(strings.TrimSpace(failure.Message), "Authentication required")
+			if len(failure.Data) == 0 && (proto.IsAgySignInRefusal(failure.Code) || legacy) {
+				return proto.SessionDeliveryNotSent
+			}
+		}
+	}
+	return phase
+}
+
+func (r decisionAnswerReceipt) FeishuReply() bool {
+	return strings.HasPrefix(r.SourceMessage, "feishu-")
+}
+
+// MayHandBack uses the same evidence on the first receipt write and when
+// handling a route failure. Once a key exists no transport error string
+// can substitute for a negative receipt.
+func (r decisionAnswerReceipt) MayHandBack(phase proto.SessionDeliveryState, unavailable bool) bool {
+	if r.ProbeID == "" {
+		return unavailable // routing failed before a recipient was selected
+	}
+	switch phase {
+	case proto.SessionDeliveryNotSent:
+		return true
+	case proto.SessionDeliveryRejected:
+		return r.FeishuReply() // a card still offers an explicit retry
+	}
+	return false
+}
 
 // A later local preflight failure cannot rule out a previously submitted wake.
 var ErrDecisionResumePending = errors.New("the original session resume awaits confirmation")
@@ -23,7 +68,7 @@ func RefuseDecisionResume(ctx context.Context, machine, session, entity, id stri
 	}
 	next := *p.receipt
 	if next.Resume.Submitted || next.Resume.Ready || next.ProbeID != "" && (!next.Resume.Required ||
-		machine != next.ProbeMachine || session != next.ProbeSession || entity != next.resumeEntity() || id != next.ProbeID) {
+		machine != next.ProbeMachine || session != next.ProbeSession || entity != next.recipientEntity() || id != next.ProbeID) {
 		return ErrDecisionResumePending
 	}
 	next.ProbeMachine, next.ProbeSession, next.ProbeID = machine, session, id

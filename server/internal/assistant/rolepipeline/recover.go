@@ -607,8 +607,10 @@ func recoveryTargetMatches(cur *assistantwire.RolePipeline, op assistantwire.Rol
 		return cur.State == assistantwire.RolePipelineRunning || cur.State == assistantwire.RolePipelineStateRework
 	case assistantwire.RolePipelineRecoveryActionNudgeReceipt:
 		ss, ok := StageSessionFor(cur, cur.Current)
+		accounting := op.NudgeDispatching || manualNudgeAwaitingReceipt(&op) || !op.DeliveredAt.IsZero()
 		return ok && ss.MachineID == op.MachineID && ss.SessionID == op.SessionID &&
-			manualNudgeStage(cur) && len(cur.RecoveryOps) > 0 && recoveryOpIndex(cur, op) == len(cur.RecoveryOps)-1
+			(manualNudgeStage(cur) || accounting && nudgeReceiptBound(cur)) &&
+			len(cur.RecoveryOps) > 0 && recoveryOpIndex(cur, op) == len(cur.RecoveryOps)-1
 	}
 	return false
 }
@@ -674,7 +676,7 @@ func claimRecoveryOp(ctx context.Context, host RecoverHost, todoID string, expec
 		refused = nil
 		if op.Action == assistantwire.RolePipelineRecoveryActionNudgeReceipt && op.DeliveredAt.IsZero() &&
 			!recoveryEffectDone(p, *op, TaskFacts{}) {
-			if refused = prepareManualNudge(p, op, host.TaskFacts(ctx, todoID), now); refused != nil {
+			if refused = prepareManualNudge(p, op, func() TaskFacts { return host.TaskFacts(ctx, todoID) }, now); refused != nil {
 				return nil // persist the refusal or retry deadline without taking a lease
 			}
 		}

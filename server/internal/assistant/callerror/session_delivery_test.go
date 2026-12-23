@@ -6,6 +6,7 @@ import (
 	"errors"
 	"testing"
 
+	"github.com/nwverse/persona/server/internal/nodeproto"
 	"github.com/nwverse/persona/server/internal/proto"
 	"github.com/nwverse/persona/server/internal/rpc"
 )
@@ -34,6 +35,10 @@ func TestSessionDeliveryOnlyUsesDefinitiveWriteEvidence(t *testing.T) {
 		{"validation before write", proto.SessionSendReceipt{}, rpc.NotSent(context.DeadlineExceeded), proto.SessionDeliveryNotSent},
 		{"validation after write", proto.SessionSendReceipt{}, completedTestWrite{rpc.NotSent(context.DeadlineExceeded)}, proto.SessionDeliveryUnknown},
 		{"unwritten", proto.SessionSendReceipt{}, rpc.ErrNotWritten, proto.SessionDeliveryNotSent},
+		{"suspended before writing", proto.SessionSendReceipt{}, rpc.ErrSuspended, proto.SessionDeliveryNotSent},
+		{"closed after possible dispatch", proto.SessionSendReceipt{}, rpc.ErrClosed, proto.SessionDeliveryUnknown},
+		{"restart admission refusal", proto.SessionSendReceipt{}, &rpc.Error{Code: nodeproto.CodeRestarting}, proto.SessionDeliveryNotSent},
+		{"restart transport text", proto.SessionSendReceipt{}, &rpc.Error{Code: "internal", Message: "the node is restarting"}, proto.SessionDeliveryUnknown},
 		{"uncoded refusal", proto.SessionSendReceipt{}, &rpc.Error{Data: json.RawMessage(`{"delivered":"none"}`)}, proto.SessionDeliveryRejected},
 		{"legacy dialog", proto.SessionSendReceipt{}, &rpc.Error{Code: "dialog_open"}, proto.SessionDeliveryRejected},
 		{"partially typed dialog", proto.SessionSendReceipt{}, &rpc.Error{Code: "dialog_open", Data: json.RawMessage(`{"delivered":"unknown"}`)}, proto.SessionDeliveryUnknown},

@@ -214,14 +214,19 @@ func SendReceiptNudge(ctx context.Context, h DeliveryHost, p *assistantwire.Role
 // single stage that stopped normally without delivering its receipt. It is idempotent and safe to call from the
 // periodic sweep and from timers.
 func SelfHealReceiptMissing(ctx context.Context, h DeliveryHost, p *assistantwire.RolePipeline, now time.Time) error {
-	if p == nil || !h.On(ctx) || !NeedsReceiptWatch(p) {
+	if p == nil || !h.On(ctx) {
 		return nil
 	}
 	if n := currentNudge(p); n != nil && now.Before(n.NextAt) {
 		return nil
 	}
-	if pendingAutomaticNudge(p) {
-		return reconcileAutomaticNudge(ctx, h, p, now)
+	if automaticNudgeNeedsProbe(p) {
+		if retry, err := reconcileAutomaticNudge(ctx, h, p, now); err != nil || !retry {
+			return err
+		}
+	}
+	if !NeedsReceiptWatch(p) {
+		return nil
 	}
 	if facts := taskFactsOf(h, ctx); factsBlockAuto(facts) {
 		return nil
@@ -340,7 +345,7 @@ type receiptTimerTarget struct {
 }
 
 func receiptTimerMatches(cur *assistantwire.RolePipeline, t receiptTimerTarget) bool {
-	if cur == nil || !NeedsReceiptWatch(cur) || string(cur.TodoID) != t.todoID || !cur.CreatedAt.Equal(t.createdAt) ||
+	if (!NeedsReceiptWatch(cur) && !automaticNudgeNeedsProbe(cur)) || string(cur.TodoID) != t.todoID || !cur.CreatedAt.Equal(t.createdAt) ||
 		cur.Current != t.stage || cur.ReworkRounds+1 != t.round {
 		return false
 	}
