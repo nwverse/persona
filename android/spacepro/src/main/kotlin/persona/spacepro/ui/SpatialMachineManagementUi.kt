@@ -1173,6 +1173,7 @@ private fun resolveNoticeText(kind: SpatialMachineNoticeKind?, detail: String?):
     SpatialMachineNoticeKind.Reconnecting -> stringResource(R.string.spacepro_machine_mgmt_notice_reconnecting)
     SpatialMachineNoticeKind.DeployStarted -> stringResource(R.string.spacepro_machine_mgmt_notice_deploy_started)
     SpatialMachineNoticeKind.Renamed -> stringResource(R.string.spacepro_machine_mgmt_notice_renamed)
+    SpatialMachineNoticeKind.RemovalRequested -> stringResource(R.string.spacepro_machine_mgmt_notice_removal_requested)
     SpatialMachineNoticeKind.Removed -> stringResource(R.string.spacepro_machine_mgmt_notice_removed)
     SpatialMachineNoticeKind.RemovedRestartRequired -> stringResource(R.string.spacepro_machine_mgmt_restart_required_banner)
     SpatialMachineNoticeKind.HerdrStarted -> stringResource(R.string.spacepro_machine_mgmt_notice_herdr_started)

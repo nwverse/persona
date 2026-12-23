@@ -2279,6 +2279,7 @@
     <string name="spacepro_machine_mgmt_notice_reconnecting">已发起重连请求，正在等待电脑恢复在线。</string>
     <string name="spacepro_machine_mgmt_notice_deploy_started">已开始重新部署，进度将自动更新。</string>
     <string name="spacepro_machine_mgmt_notice_renamed">电脑名称已更新。</string>
+    <string name="spacepro_machine_mgmt_notice_removal_requested">已提交移除请求，正在等待 Persona 服务器更新电脑列表。</string>
     <string name="spacepro_machine_mgmt_notice_removed">已移除该电脑。</string>
     <string name="spacepro_machine_mgmt_notice_herdr_started">经典 herdr 已启动。</string>
     <string name="spacepro_machine_mgmt_notice_quotas_refreshed">网关额度已刷新。</string>

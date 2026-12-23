@@ -20,6 +20,7 @@ enum class SpatialMachineNoticeKind {
     Reconnecting,
     DeployStarted,
     Renamed,
+    RemovalRequested,
     Removed,
     RemovedRestartRequired,
     HerdrStarted,
@@ -178,15 +179,16 @@ object SpatialMachineManagementModel {
     private val urlUserinfoPattern = Regex(
         """(?i)\b([a-z][a-z0-9+.\-]*://)[^/\s@]+@""",
     )
-    // Fail-closed from any credential-bearing header, sensitive key-value/JSON field, or auth scheme to end of string (DOT_MATCHES_ALL).
+    // Fail-closed from any credential-bearing header, sensitive key-value/JSON field (including
+    // compound snake/kebab/dot/camel identifiers), or auth scheme to end of string (DOT_MATCHES_ALL).
     private val cookieHeaderPattern = Regex(
-        """(?is)(?:\\?["'])?(?:set-)?cookie(?:\\?["'])?\s*[:=].*$""",
+        """(?is)(?:\\?["']|(?<![a-z0-9_.\-]))[a-z0-9_.\-]*cookies?[a-z0-9_.\-]*(?:\\?["'])?\s*[:=].*$""",
     )
     private val authHeaderPattern = Regex(
-        """(?is)(?:\\?["'])?(?:proxy-)?authorization(?:\\?["'])?\s*[:=].*$""",
+        """(?is)(?:\\?["']|(?<![a-z0-9_.\-]))[a-z0-9_.\-]*authorization[a-z0-9_.\-]*(?:\\?["'])?\s*[:=].*$""",
     )
     private val kvSecretPattern = Regex(
-        """(?is)(?:\\?["'](?:access[_-]?token|refresh[_-]?token|id[_-]?token|api[_-]?key|x-api-key|client[_-]?secret|session[_-]?token|session[_-]?id|tokens?|secrets?|passwords?|passwd|auth[_-]?token)\\?["']|\b(?:access[_-]?token|refresh[_-]?token|id[_-]?token|api[_-]?key|x-api-key|client[_-]?secret|session[_-]?token|session[_-]?id|tokens?|secrets?|passwords?|passwd|auth[_-]?token)\b)\s*[:=].*$""",
+        """(?is)(?:\\?["']|(?<![a-z0-9_.\-]))[a-z0-9_.\-]*(?:tokens?|secrets?|passwords?|passwd|pwd|passphrases?|credentials?|apikeys?|api[_.\-]?keys?|access[_.\-]?keys?|private[_.\-]?keys?|signing[_.\-]?keys?|master[_.\-]?keys?|client[_.\-]?keys?|secret[_.\-]?keys?|encryption[_.\-]?keys?|session[_.\-]?ids?|auth[_.\-]?keys?|auth[_.\-]?headers?|jwts?)[a-z0-9_.\-]*(?:\\?["'])?\s*[:=].*$""",
     )
     private val schemeSecretPattern = Regex(
         """(?is)\b(?:bearer|basic|digest|negotiate|aws4-hmac-sha256)\s+.*$""",

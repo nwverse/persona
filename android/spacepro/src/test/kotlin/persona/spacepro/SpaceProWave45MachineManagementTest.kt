@@ -4,10 +4,12 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.TestScope
+import kotlinx.coroutines.withContext
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -410,6 +412,29 @@ class SpaceProWave45MachineManagementTest {
 
         val escapedSingleQuoteKey = """{\'token\': \'ESC_SINGLE_SENTINEL\'}"""
         assertFalse(SpatialMachineManagementModel.redactErrorText(escapedSingleQuoteKey)!!.contains("ESC_SINGLE_SENTINEL"))
+
+        // Round 6 counterexamples: compound underscore/kebab/camel sensitive keys (quoted & unquoted) + benign error preservation.
+        for (compoundLeak in listOf(
+            """{"api_token":"COMPOUND_SENTINEL"}""",
+            "oauth_token=COMPOUND_SENTINEL",
+            """{"signing_secret":"COMPOUND_SENTINEL"}""",
+            """{"db_password":"COMPOUND_SENTINEL"}""",
+            "private_key=COMPOUND_SENTINEL",
+            """{"master_key":"COMPOUND_SENTINEL"}""",
+            """{"access_key_id":"COMPOUND_SENTINEL"}""",
+            """{"session_cookie":"COMPOUND_SENTINEL"}""",
+            """{"x_auth_header":"COMPOUND_SENTINEL"}""",
+            """{"apiToken":"COMPOUND_SENTINEL"}""",
+            """{"x_proxy_authorization":"COMPOUND_SENTINEL"}""",
+            """{"raw":"{\"github_token\":\"COMPOUND_SENTINEL\"}"}""",
+        )) {
+            val redacted = SpatialMachineManagementModel.redactErrorText(compoundLeak)!!
+            assertFalse("Expected $compoundLeak to redact sentinel, got: $redacted", redacted.contains("COMPOUND_SENTINEL"))
+        }
+        val benignDiagnostic = """{"error":"rate limit exceeded"}"""
+        assertEquals(benignDiagnostic, SpatialMachineManagementModel.redactErrorText(benignDiagnostic))
+        val benignTokenPhrase = "Token expired: please re-authenticate"
+        assertEquals(benignTokenPhrase, SpatialMachineManagementModel.redactErrorText(benignTokenPhrase))
 
         val leakedCookie = "Cookie: sid=alpha123; auth_token=beta456; csrf=gamma789"
         val redactedCookie = SpatialMachineManagementModel.redactErrorText(leakedCookie)!!
@@ -1128,7 +1153,8 @@ class SpaceProWave45MachineManagementTest {
         assertTrue(h.state.value.machineManagement.forMachine("m1").restartRequired)
 
         // Live remove returning restartRequired=false DEFERS destructive local eviction until authoritative roster confirmation
-        // (protecting federated member_restart removals where the computer remains listed until the member hub restarts!).
+        // (protecting federated member_restart removals where the computer remains listed until the member hub restarts!)
+        // and reports RemovalRequested (NOT Removed) until authoritative disappearance is confirmed.
         h.wire.removeHandler = { MachineRemoveResult(restartRequired = false) }
         h.coordinator.openRemoveConfirm("m2", expectedHubGen = 5L)
         val m2Token = h.state.value.machineManagement.removePrompt!!.confirmToken
@@ -1136,7 +1162,7 @@ class SpaceProWave45MachineManagementTest {
         h.coordinator.awaitActiveJobsForTest()
         assertNull(h.state.value.machineManagement.removePrompt)
         assertFalse(h.state.value.machineManagement.forMachine("m2").removing)
-        assertEquals(SpatialMachineNoticeKind.Removed, h.state.value.machineManagement.globalFeedback?.noticeKind)
+        assertEquals(SpatialMachineNoticeKind.RemovalRequested, h.state.value.machineManagement.globalFeedback?.noticeKind)
         assertTrue("onMachinesChanged must trigger follow-up roster refresh", h.machinesChangedGens.contains(5L))
         // Before authoritative roster confirms disappearance (or when member_restart keeps m2 listed), m2 + targets stay intact!
         assertEquals(listOf("m1", "m2"), h.state.value.machines.map { it.id })
@@ -1144,19 +1170,24 @@ class SpaceProWave45MachineManagementTest {
         assertEquals("m2", h.state.value.activeRemoteScreenMachineId)
         assertTrue("m2" in h.state.value.remoteScreenTargets)
 
-        // Authoritative follow-up roster STILL containing m2 (member_restart case) retains m2 & remote screen targets!
+        // Authoritative follow-up roster STILL containing m2 (member_restart case) retains m2, remote screen targets,
+        // and keeps RemovalRequested (never falsely upgrading to Removed)!
         h.applyAuthoritativeRosterLocked(listOf(m1.copy(name = "Hub Primary"), m2))
         assertEquals(listOf("m1", "m2"), h.state.value.machines.map { it.id })
         assertEquals("m2", h.state.value.selectedMachineFilterId)
         assertTrue("m2" in h.state.value.remoteScreenTargets)
+        assertEquals(SpatialMachineNoticeKind.RemovalRequested, h.state.value.machineManagement.globalFeedback?.noticeKind)
 
-        // Authoritative roster confirming m2 disappeared cleanly evicts m2, filter, remote screen target & management row!
+        // Authoritative roster confirming m2 disappeared cleanly evicts m2, filter, remote screen target & management row,
+        // upgrades RemovalRequested -> Removed, and clears pending removal bookkeeping!
         h.applyAuthoritativeRosterLocked(listOf(m1.copy(name = "Hub Primary")))
         assertEquals(listOf("m1"), h.state.value.machines.map { it.id })
         assertNull(h.state.value.selectedMachineFilterId)
         assertNull(h.state.value.activeRemoteScreenMachineId)
         assertFalse("m2" in h.state.value.remoteScreenTargets)
         assertFalse("m2" in h.state.value.machineManagement.byMachine)
+        assertEquals(SpatialMachineNoticeKind.Removed, h.state.value.machineManagement.globalFeedback?.noticeKind)
+        assertEquals(0, h.coordinator.trackedBookkeepingSizeForTest())
     }
 
     @Test
@@ -1170,24 +1201,52 @@ class SpaceProWave45MachineManagementTest {
             ),
         )
 
-        // 1) Start a slow GET /herdr on "m-churn", remove "m-churn", reappear "m-churn" -> late completion from old instance MUST be rejected!
-        val entered = CompletableDeferred<Unit>()
+        // 1) Start a slow GET /herdr on "m-churn" whose wire call returns non-cancellably (so it actually
+        // reaches the coordinator's post-wire activeHerdrReqByMachine[cleanId] != reqId guard AND its finally
+        // block despite job cancellation), remove "m-churn", reappear "m-churn", and launch a REPLACEMENT
+        // loadHerdr on the reappeared ID before releasing the old call!
+        val oldEntered = CompletableDeferred<Unit>()
         val releaseOld = CompletableDeferred<Unit>()
+        val newEntered = CompletableDeferred<Unit>()
+        val releaseNew = CompletableDeferred<Unit>()
+        val herdrCallNum = AtomicInteger(0)
         h.wire.herdrHandler = {
-            entered.complete(Unit)
-            releaseOld.await()
-            HerdrState(autostart = true, running = false, known = true)
+            if (herdrCallNum.incrementAndGet() == 1) {
+                oldEntered.complete(Unit)
+                withContext(NonCancellable) { releaseOld.await() }
+                HerdrState(autostart = false, running = false, known = true)
+            } else {
+                newEntered.complete(Unit)
+                releaseNew.await()
+                HerdrState(autostart = true, running = true, known = true)
+            }
         }
         h.coordinator.loadHerdr("m-churn", forceRefresh = true, expectedHubGen = 11L)
-        entered.await()
+        oldEntered.await()
+        val oldJob = h.coordinator.activeTrackedJobsSnapshotForTest().single()
         h.applyAuthoritativeRosterLocked(emptyList())
         assertEquals(0, h.coordinator.trackedBookkeepingSizeForTest())
 
-        // Same-ID reappearance before the old coroutine finishes -> old completion cannot populate new machine!
+        // Same-ID reappearance + live replacement request while the old call is still finishing!
         h.applyAuthoritativeRosterLocked(listOf(m1))
+        h.coordinator.loadHerdr("m-churn", forceRefresh = true, expectedHubGen = 11L)
+        newEntered.await()
+        assertTrue(h.state.value.machineManagement.forMachine("m-churn").herdrLoading)
+        assertEquals(2, h.coordinator.trackedBookkeepingSizeForTest())
+
+        // Release old call FIRST and join oldJob deterministically -> stale running=false MUST NOT overwrite
+        // state, AND old finally MUST NOT clear the replacement's herdrLoading flag or active bookkeeping!
         releaseOld.complete(Unit)
-        h.coordinator.awaitActiveJobsForTest()
+        oldJob.join()
         assertNull(h.state.value.machineManagement.forMachine("m-churn").herdr)
+        assertTrue(h.state.value.machineManagement.forMachine("m-churn").herdrLoading)
+        assertEquals(2, h.coordinator.trackedBookkeepingSizeForTest())
+
+        // Now release replacement request -> commits running=true and returns bookkeeping cleanly to 0!
+        releaseNew.complete(Unit)
+        h.coordinator.awaitActiveJobsForTest()
+        assertEquals(true, h.state.value.machineManagement.forMachine("m-churn").herdr?.running)
+        assertFalse(h.state.value.machineManagement.forMachine("m-churn").herdrLoading)
         assertEquals(0, h.coordinator.trackedBookkeepingSizeForTest())
 
         // 2) Turnover across 25 distinct machines with herdr + launchers + quota calls -> bookkeeping returns cleanly to 0!
